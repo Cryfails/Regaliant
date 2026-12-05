@@ -570,7 +570,7 @@ mod tests {
             self.setter.map(|()| SetterFacts {
                 producer: fx::CB.producer, encoder: fx::ENCODER, encoder_cb: cb, invocation: 8, site: 19, index, table: fx::TABLE,
                 map_gen: fx::MAP_GEN, pair_address: fx::TABLE + 8 * u64::from(index), committed_pair: pair,
-                count_address: block + 12, committed_count: index + 1, cached_address: fx::ENCODER + 0xfc, cached_word: pair[1],
+                count_address: block + 12, committed_count: index + 1, cached_address: fx::ENCODER + 0xfc, cached_word: pair[1], data_cb: 0, data_begin: 0, data_end: 0,
             })
         }
 

@@ -57,6 +57,7 @@ pub(in crate::gpu) mod keyseam;
 mod keyseam;
 pub(in crate::gpu) mod reach;
 pub(in crate::gpu) mod sw;
+mod split;
 /// agc_cmd.rs names it from outside `crate::gpu` for its header patch writers (one re-export, no new logic).
 pub(crate) use sw::PatchField;
 #[allow(dead_code)] // The submit, producer and use owners wire the proof adapters.
@@ -836,6 +837,9 @@ pub(in crate::gpu::native_pass) fn arm(epoch: u64, ready: bool) {
     let table = TABLE.get_or_init(Table::new);
     table.clear();
     sw::reset_counts();
+    split::reset();
+    // The clock the split timers convert with, measured now: never on a hot path.
+    let _ = crate::gpu::threadcpu::tsc_hz();
     pw::reset_before_arm();
     for counter in COUNT.iter().chain(&UNSTAMPED).chain(&UNMAPPED)
         .chain(SHARED_WRITER.iter().flatten().flatten()).chain(LOOKUP_REFUSALS.iter().flatten())
@@ -920,6 +924,12 @@ fn receipts_in_use() -> u64 {
 
 pub(crate) fn construct(epoch: u64, cb: u64, begin: u64, end: u64) {
     if !sw::live(epoch) { return; }
+    let start = split::tsc();
+    construct_live(epoch, cb, begin, end);
+    split::timed(split::Kind::Construct, start);
+}
+
+fn construct_live(epoch: u64, cb: u64, begin: u64, end: u64) {
     let Some(table) = TABLE.get() else { return; };
     bump(CONSTRUCTS, 1);
     let valid = cb != 0 && begin != 0 && begin & 3 == 0 && end > begin && end - begin <= 1 << 30;
@@ -1008,6 +1018,17 @@ fn words_hash(address: u64, words: &[u32]) -> u64 {
 /// Pins the construction before the title can reserve or copy command words.
 pub(crate) fn begin_emit(epoch: u64, cb: u64) -> Option<sw::Emit> {
     if !sw::live(epoch) { return None; }
+    if !split::tick(split::Kind::Emit) {
+        split::set_part(None);
+        return begin_emit_live(epoch, cb);
+    }
+    let start = split::tsc();
+    let pin = begin_emit_live(epoch, cb);
+    split::set_part(Some(split::tsc().wrapping_sub(start)));
+    pin
+}
+
+fn begin_emit_live(epoch: u64, cb: u64) -> Option<sw::Emit> {
     if sw::legacy() { return None; }
     let slot = find(TABLE.get()?, cb)?;
     sw::Emit::begin(slot, epoch, cb)
@@ -1018,11 +1039,28 @@ pub(crate) fn begin_emit(epoch: u64, cb: u64) -> Option<sw::Emit> {
 /// lie in exactly one live generation (`sw::patch_header`). Nothing is read or written when the stamp is off.
 #[allow(dead_code)] // agc_cmd.rs calls it from its two patch writers (lane C2-W / the emit owner).
 pub(crate) fn patch_header(epoch: u64, cmd: u64, field: sw::PatchField, words: [u32; 2]) {
+    if !sw::live(epoch) { return; }
+    if !split::tick(split::Kind::Patch) {
+        sw::patch_header(epoch, cmd, field, words);
+        return;
+    }
+    let start = split::tsc();
     sw::patch_header(epoch, cmd, field, words);
+    split::sample(split::Kind::Patch, split::tsc().wrapping_sub(start));
 }
 
 pub(crate) fn finish_emit(pin: Option<sw::Emit>, epoch: u64, cb: u64, p: u64, dw: &[u32]) {
     if !sw::live(epoch) || dw.is_empty() { return; }
+    let Some(part) = split::take_part() else {
+        finish_emit_live(pin, epoch, cb, p, dw);
+        return;
+    };
+    let start = split::tsc();
+    finish_emit_live(pin, epoch, cb, p, dw);
+    split::sample(split::Kind::Emit, part.wrapping_add(split::tsc().wrapping_sub(start)));
+}
+
+fn finish_emit_live(pin: Option<sw::Emit>, epoch: u64, cb: u64, p: u64, dw: &[u32]) {
     #[cfg(test)]
     if sw::legacy() { legacy_emit(epoch, cb, p, dw); }
     #[cfg(not(test))]
@@ -1105,8 +1143,25 @@ fn dword(bytes: &[u8], at: usize) -> u32 { u32::from_le_bytes(bytes[at..at + 4].
 /// address of the pair-append helper call, which has stored the pair, the remaining
 /// count and the packet count by then. The receipt names the block, the pair index
 /// and the word.
-pub(in crate::gpu::native_pass) fn hook(epoch: u64, _site: u64, encoder: u64) {
+pub(in crate::gpu::native_pass) fn hook(epoch: u64, site: u64, encoder: u64) {
     if !sw::live(epoch) { return; }
+    let start = split::tsc();
+    hook_live(epoch, site, encoder);
+    split::timed(split::Kind::ClipHook, start);
+}
+
+/// The hook dispatcher's Submit subscriber loop, timed (split S4); the stamp off runs it bare.
+pub(in crate::gpu::native_pass) fn submit_scope(run: impl FnOnce()) {
+    if EPOCH.load(Relaxed) == 0 {
+        run();
+        return;
+    }
+    let start = split::tsc();
+    run();
+    split::timed(split::Kind::SubmitHook, start);
+}
+
+fn hook_live(epoch: u64, _site: u64, encoder: u64) {
     let Some(table) = TABLE.get() else { return; };
     bump(HOOKS_SEEN, 1);
     sw::work(sw::Work::Copy, 8);
@@ -1540,14 +1595,16 @@ impl Stream {
     /// those of every entry linked before it, down to the first whose submission is proven complete. `None`: one
     /// that cannot be named (a list that was lost, a submission with draws that are not linked, too many entries).
     /// Stops when `f` returns false.
-    fn visit_earlier(&self, draw: u64, facts: Option<&reach::Pinned>, f: &mut dyn FnMut(Option<reach::DrawKey>) -> bool) {
+    fn visit_earlier(
+        &self, draw: u64, facts: Option<&reach::Pinned>, scored: bool, f: &mut dyn FnMut(Option<reach::DrawKey>) -> bool,
+    ) {
         let complete_through = |queue| facts.map_or(0, |facts| facts.complete_through(queue));
         let before = if (self.region.base..self.region.end).contains(&draw) { draw } else { u64::MAX };
         if !self.region.visit_draws(before, &self.site(), f) { return; }
         if let Some(unlisted) = &self.unlisted {
             for &(queue, sequence) in unlisted.iter() {
                 if sequence > complete_through(queue) {
-                    if queue != crate::gpu::GFX { bump(REACH_UNLISTED_QUEUE, 1); }
+                    if scored && queue != crate::gpu::GFX { bump(REACH_UNLISTED_QUEUE, 1); }
                     f(None);
                     return;
                 }
@@ -1555,10 +1612,14 @@ impl Stream {
         }
         // Submissions applied since this stream was made: the lookup, not the stream, decides what is proven complete.
         // The graphics queue applies in order, so its later entries run after every draw here and add nothing.
-        let live = LIVE_UNLISTED.read().clone();
+        // A busy list (a writer on another thread) is unknown, never a wait.
+        let Some(live) = LIVE_UNLISTED.try_read().map(|live| live.clone()) else {
+            f(None);
+            return;
+        };
         for &(queue, sequence) in live.iter().flat_map(|live| live.iter()) {
             if queue != crate::gpu::GFX && sequence > complete_through(queue) {
-                bump(REACH_UNLISTED_QUEUE, 1);
+                if scored { bump(REACH_UNLISTED_QUEUE, 1); }
                 f(None);
                 return;
             }
@@ -1571,7 +1632,7 @@ impl Stream {
             if !entry.draws_any || entry.sequence <= complete { return; }
             hops += 1;
             if hops > REACH_HOPS {
-                bump(REACH_HOP_CAP, 1);
+                if scored { bump(REACH_HOP_CAP, 1); }
                 f(None);
                 return;
             }
@@ -1956,17 +2017,20 @@ fn prepare_entry(table: &'static Table, base: u64, words: u32, scratch: &mut Scr
     }
     let won = slot.submitted.compare_exchange(0, generation, Relaxed, Relaxed).is_ok();
     // The construction this prepare found, for the winner and the loser alike: apply notes the first use on it.
-    let claim = if sw::legacy() { None } else { sw::life::claim(slot, epoch, generation, base..end, won) };
+    let mut claim = if sw::legacy() { None } else { sw::life::claim(slot, epoch, generation, base..end, won) };
     if !won { return EntryResult { claim, ..refuse(first_gen, StampRefusal::Resubmitted) }; }
     for attempt in 0..RETRIES {
         let map_gen = MAP_GEN.load(Acquire);
         sw::clear_record_missing();
+        sw::life::clear_sealed_kids();
         match fold_entry(slot, generation, base, end, map_gen, scratch, false, true) {
             Err(StampRefusal::Mapping) if attempt + 1 != RETRIES => continue,
             outcome => {
                 if AUDIT.load(Relaxed) && outcome.is_ok() { audit_entry(slot, generation, base, end, map_gen, scratch, &outcome); }
                 let record_missing = sw::record_missing()
                     && matches!(outcome, Err(StampRefusal::UnmappedEntry)) && claim.as_ref().is_some_and(sw::life::Claim::won);
+                // The children the fold sealed ran through this entry: each is a use of its own that did not win.
+                if let Some(claim) = claim.as_mut() { claim.add_kids(sw::life::take_sealed_kids()); }
                 return EntryResult { map_gen, outcome, shadow: None, claim, record_missing };
             }
         }
@@ -2917,20 +2981,23 @@ fn read_now(at: u64) -> Option<u32> {
 }
 
 /// Whether the draws and dispatches ordered before `draw` in `stream` are proven not to write anything `ranges` names,
-/// over the pinned facts (`WalkStamp::reach`, and the bind-time credit, which has no walk of the fold's).
+/// over the pinned facts (`WalkStamp::reach`, and the bind-time credit, which has no walk of the fold's). Ok(true) is a
+/// deferral (`last` false only, the owner's precheck: a key's facts are pending): never proven, only the final
+/// lookup (`last`, which asks `fill`) gives Ok(false).
 fn reach_over(
-    stream: &Stream, facts: Option<&reach::Pinned>, draw: u64, ranges: &dyn Fn() -> Vec<Range<u64>>,
-) -> Result<(), StampRefusal> {
+    stream: &Stream, facts: Option<&reach::Pinned>, draw: u64, ranges: &dyn Fn() -> Vec<Range<u64>>, last: bool,
+) -> Result<bool, StampRefusal> {
     let start = flightrec::now();
     let current = || facts.is_none_or(reach::Pinned::is_current);
     let verdict = if current() {
-        reach::shader_writes_reach(facts, &|visit| stream.visit_earlier(draw, facts, visit), ranges)
+        reach::shader_writes_reach(facts, &|visit| stream.visit_earlier(draw, facts, last, visit), ranges, last)
     } else {
         reach::Reach::Unknown
     };
-    bump(REACH_TICKS, flightrec::now().saturating_sub(start));
+    if last { bump(REACH_TICKS, flightrec::now().saturating_sub(start)); }
     match verdict {
-        reach::Reach::ProvenNone if current() => Ok(()),
+        reach::Reach::ProvenNone if current() => Ok(false),
+        reach::Reach::Deferred if !last && current() => Ok(true),
         reach::Reach::BindingRangeUnproven if current() => Err(StampRefusal::BindingRangeUnproven),
         _ => Err(StampRefusal::ShaderWriteUnknown),
     }
@@ -2943,7 +3010,7 @@ impl WalkStamp {
         if COUNTED { bump(WALK_REACH_LOOKUPS, 1); }
         let Some(stream) = &self.stream else { return Err(StampRefusal::ShaderWriteUnknown); };
         if COUNTED { bump(SHADER_WRITE_CHECK_LOOKUPS, 1); }
-        reach_over(stream, self.facts.as_ref(), draw, &|| self.reach_ranges(stream))
+        reach_over(stream, self.facts.as_ref(), draw, &|| self.reach_ranges(stream), true).map(|_| ())
     }
 
     /// Every range of guest memory the recheck of a lookup reads: the SET words the values rest on, the 0x9F
@@ -2989,7 +3056,7 @@ impl WalkStamp {
     /// stretch from that origin to this walk. A change refuses this draw and every later one of the entry
     /// by name. A lookup off the main command processor (`worker`) may run ahead of the words in front of
     /// it: it reads from the walk's start, and moves no cursor.
-    fn reread(&self, ordinal: u64, draw: u64, worker: bool) -> Result<(), StampRefusal> {
+    fn reread(&self, ordinal: u64, draw: u64, worker: bool, scored: bool) -> Result<(), StampRefusal> {
         let Some(stream) = &self.stream else { return Ok(()); };
         let failed = stream.failed.load(Acquire);
         if failed != u64::MAX && failed >> 8 <= draw {
@@ -2998,13 +3065,15 @@ impl WalkStamp {
         let start = flightrec::now();
         let mut reads = Reads::default();
         let result = self.reread_words(stream, ordinal, draw, worker, &mut reads);
-        bump(DRAW_LOOKUPS, 1);
-        if reads.words != 0 || reads.blocks != 0 {
-            bump(DRAW_CHECKS, 1);
-            bump(DRAW_WORDS, reads.words);
-            bump(DRAW_BLOCKS, reads.blocks);
+        if scored {
+            bump(DRAW_LOOKUPS, 1);
+            if reads.words != 0 || reads.blocks != 0 {
+                bump(DRAW_CHECKS, 1);
+                bump(DRAW_WORDS, reads.words);
+                bump(DRAW_BLOCKS, reads.blocks);
+            }
+            bump(DRAW_TICKS, flightrec::now().saturating_sub(start));
         }
-        bump(DRAW_TICKS, flightrec::now().saturating_sub(start));
         if let Err(reason) = result {
             stream.failed.fetch_min(draw << 8 | (reason as u64 + 1), AcqRel);
         }
@@ -3141,7 +3210,7 @@ impl StampCell {
         walk.ue_use(Some(draw), if worker { ue::Use::Worker } else { ue::Use::Main })?;
         if COUNTED { *gates = walk.passed_gates(draw); }
         let value = walk.value_at(draw);
-        if let Val::Word(_, _, ordinal) = value { walk.reread(*ordinal, draw, worker)?; }
+        if let Val::Word(_, _, ordinal) = value { walk.reread(*ordinal, draw, worker, true)?; }
         match value {
             Val::Word(word, _, _) if word & BIT22 != 0 => Err(StampRefusal::Bit22),
             Val::Word(word, _, _) => {
@@ -3309,6 +3378,10 @@ fn render_why(out: &mut String, epoch: u64, hz: u64) {
         }
     }
     sw::append_row(out, epoch, hz);
+    let ue_ticks = ue::report_epoch(epoch).map_or(0, |armed| armed.submit_ticks());
+    let submit_all = COUNT[PREPARE_TICKS].load(Relaxed).saturating_add(COUNT[COMPUTE_BLIND_TICKS].load(Relaxed)).saturating_add(ue_ticks);
+    split::append_row(out, submit_all, hz);
+    sw::append_precheck(out);
     out.push('\n');
 }
 

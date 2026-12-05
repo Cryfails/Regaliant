@@ -870,9 +870,11 @@ extern "sysv64" fn dispatch<const SPOT: bool>(regs: *const u64, index: u32, gate
     if gate & SUBMIT != 0 && submit_enabled(gate, clip::stamp::armed_epoch()) {
         let regs = unsafe { &*regs.cast::<[u64; 16]>() };
         let args = HookArgs { regs, vectors, abi, epoch: tag, site: site.code.rva, registration: None };
-        for (_, handler) in &site.subscribers {
-            if let Handler::Submit(call) = *handler { call(&args); }
-        }
+        clip::stamp::submit_scope(|| {
+            for (_, handler) in &site.subscribers {
+                if let Handler::Submit(call) = *handler { call(&args); }
+            }
+        });
     }
     if gate & PACKET != 0 {
         use super::viewport_bind;

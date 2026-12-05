@@ -541,7 +541,7 @@ pub(in crate::gpu) mod tests {
             Ok(SetterFacts { producer: CB.producer, encoder: ENCODER, encoder_cb: CB.object, invocation: 8, site: 19, index,
                 table: self.table, map_gen: self.map_gen, pair_address: TABLE + 8 * u64::from(index) + self.shift,
                 committed_pair: pair, count_address: block + 12, committed_count: index + 1, cached_address: ENCODER + 0xfc,
-                cached_word: pair[1] })
+                cached_word: pair[1], data_cb: 0, data_begin: 0, data_end: 0 })
         }
         fn prior_writes(&self) -> DpCheck<Vec<dp::Write>> { Ok(Vec::new()) }
         fn draw_writes(&self, _: &DrawKey, at: dp::Occurrence, site: &DrawSite<'_>) -> Check<Vec<dp::Write>> {

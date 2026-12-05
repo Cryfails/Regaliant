@@ -75,6 +75,10 @@ pub(in crate::gpu::native_pass::clip::stamp) struct Claim {
     generation: Arc<Generation>,
     /// The other live constructions the entry ran words of (a crowded span): each is a use that did not win.
     others: Vec<Arc<Generation>>,
+    /// The children the root's fold sealed (`seal_children`), each with the span of its own words: the root's entry
+    /// ran them through its indirect buffers, so each is a use that did not win, and no later direct submission of
+    /// one is its first use.
+    kids: Vec<(Arc<Generation>, Range<u64>)>,
     span: Range<u64>,
     won: bool,
     step: Option<ue::serial::Step>,
@@ -89,7 +93,7 @@ pub(in crate::gpu::native_pass::clip::stamp) fn claim(
     let held = record(slot, epoch).ok()?;
     if held.key.id != generation || slot.generation.load(Acquire) != generation { return None; }
     let step = INPUT.get().and_then(|input| ue::serial::step(input.ordinal).ok());
-    Some(Claim { generation: held, others: Vec::new(), span, won, step })
+    Some(Claim { generation: held, others: Vec::new(), kids: Vec::new(), span, won, step })
 }
 
 /// The claim of an entry that is no submission claim of any construction (a compute entry, or a graphics entry whose
@@ -101,7 +105,7 @@ pub(in crate::gpu::native_pass::clip::stamp) fn lose_entry(epoch: u64, base: u64
     let end = base.checked_add(u64::from(words) * 4).filter(|&end| words != 0 && end > base)?;
     let span = base..end;
     match sole(epoch, &span) {
-        Ok((_, held)) => Some(Claim { generation: held, others: Vec::new(), span, won: false, step: None }),
+        Ok((_, held)) => Some(Claim { generation: held, others: Vec::new(), kids: Vec::new(), span, won: false, step: None }),
         Err(StampRefusal::SharedWriter) => crowd(epoch, span),
         // No construction of this epoch over the words, or the stamp is off.
         Err(StampRefusal::UnmappedEntry | StampRefusal::Unapplied) => None,
@@ -142,7 +146,7 @@ fn crowd(epoch: u64, span: Range<u64>) -> Option<Claim> {
     }
     let mut all = held.into_iter().map(|(_, generation)| generation);
     let generation = all.next()?;
-    Some(Claim { generation, others: all.collect(), span, won: false, step: None })
+    Some(Claim { generation, others: all.collect(), kids: Vec::new(), span, won: false, step: None })
 }
 
 impl Claim {
@@ -156,6 +160,17 @@ impl Claim {
                 submission: sequence, entry, queue, span: self.span.clone(), won: self.won, step: self.step, tail, map_gen,
             });
         }
+        for (kid, span) in &self.kids {
+            if kid.key.epoch != epoch { continue; }
+            let _ = kid.first.set(FirstUse {
+                submission: sequence, entry, queue, span: span.clone(), won: false, step: None, tail, map_gen,
+            });
+        }
+    }
+
+    /// The children the entry's fold sealed (`take_sealed_kids`), noted at apply with the rest.
+    pub(in crate::gpu::native_pass::clip::stamp) fn add_kids(&mut self, kids: Vec<(Arc<Generation>, Range<u64>)>) {
+        self.kids.extend(kids);
     }
 
     /// The entry held the submission claim of the construction it found.
@@ -212,6 +227,19 @@ pub(super) fn sole(epoch: u64, span: &Range<u64>) -> Result<(&'static Slot, Arc<
     Ok((slot, found))
 }
 
+thread_local! {
+    /// The children the fold on this thread sealed for the entry it folds now (`seal_children`), for its claim.
+    static SEALED_KIDS: RefCell<Vec<(Arc<Generation>, Range<u64>)>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Clears the list before a fold.
+pub(in crate::gpu::native_pass::clip::stamp) fn clear_sealed_kids() { SEALED_KIDS.with(|kids| kids.borrow_mut().clear()); }
+
+/// The children the fold that ran last on this thread sealed, with their spans (a refused fold's too: their words ran).
+pub(in crate::gpu::native_pass::clip::stamp) fn take_sealed_kids() -> Vec<(Arc<Generation>, Range<u64>)> {
+    SEALED_KIDS.with(|kids| std::mem::take(&mut *kids.borrow_mut()))
+}
+
 /// With no record, the fold seals the children from the sealed root's own words (`fold_entry`, `Found::Absent`).
 /// For each INDIRECT_BUFFER (a chained one too), the target and the dword count are that packet's game words. The
 /// child is the one construction `sole` finds over them, with its begin at the target. It is sealed first, and only
@@ -265,6 +293,7 @@ fn walk(
         ids[next] = child.key.id;
         // The seal comes before the child's words are read: a title write after it conflicts.
         child.seal(true)?;
+        SEALED_KIDS.with(|kids| kids.borrow_mut().push((Arc::clone(&child), child_span.clone())));
         walk(epoch, &child_span, map_gen, depth + 1, left, ids)?;
     }
     Ok(())
@@ -502,6 +531,27 @@ fn bound(epoch: u64, record: &Arc<dp::Record>, root: &TitleConstruction) -> Resu
     Ok(BindCredit { epoch, record: Arc::clone(record), root: found, kids, walk, map_gen, gate })
 }
 
+/// What `BindCredit::precheck` answers: the bits the walk gives at a draw before the pass is committed. It is no
+/// credit and cannot become one: no `From` or `Into`, no `Copy` or `Clone`, no public field, and nothing in 7B reads
+/// it. The owner can only ask whether the final credit gave the same bits (`agrees`), for its audit.
+#[derive(Debug)]
+#[must_use = "a precheck is never credit"]
+pub(in crate::gpu) struct Provisional {
+    bits: u8,
+    deferred: bool,
+}
+
+impl Provisional {
+    /// A key's write facts were still pending at the precheck: the draw's shader-write reach is not proven, and only
+    /// `at` (which asks `fill`) can settle it. A deferred precheck is no weaker a refusal of credit than any other.
+    #[allow(dead_code)] // The feed lands with lane C2-W's bind.
+    pub(in crate::gpu) fn deferred(&self) -> bool { self.deferred }
+
+    /// Whether the final credit (`BindCredit::at`) at the same draw gave these bits.
+    #[allow(dead_code)] // The feed lands with lane C2-W's bind.
+    pub(in crate::gpu) fn agrees(&self, credited: u8) -> bool { self.bits == credited }
+}
+
 impl BindCredit {
     /// The pass owner's publish returned Ok. This only opens this credit's own gate: `at` also needs the registry's
     /// entry committed (`commit_pass`), so a commit here alone credits nothing.
@@ -518,18 +568,42 @@ impl BindCredit {
     /// and the epoch's writes. Nothing is written: a refusal is returned, never published.
     #[allow(dead_code)] // The feed lands with lane C2-W's bind.
     pub(in crate::gpu) fn at(&self, draw: u64, map_gen: u64) -> Result<u8, StampRefusal> {
+        self.verdict(draw, map_gen, true).map(|(bits, _)| bits)
+    }
+
+    /// The same rules as `at`, before the owner's `commit_pass`: the registry's entry must exist (this record, not
+    /// replaced, not refused), but an open gate passes, and UE's check and the walk's check are the non-final ones.
+    /// A refusal is the name `at` would give for the same break; an Ok is never credit (`Provisional`). Nothing is
+    /// written, and the cost is `at`'s. The shader-write reach only peeks at the facts (`WriteFacts::peek`), so the
+    /// source changes nothing: a key whose facts are pending defers (`Provisional::deferred`), and only `at`, which
+    /// asks `fill`, can settle it.
+    #[allow(dead_code)] // The feed lands with lane C2-W's bind.
+    pub(in crate::gpu) fn precheck(&self, draw: u64, map_gen: u64) -> Result<Provisional, StampRefusal> {
+        let made = self.verdict(draw, map_gen, false).map(|(bits, deferred)| Provisional { bits, deferred });
+        // The only counters a precheck moves: the draw and reach rows count `at` and the walk (`scored`).
+        count_precheck(self.epoch, Precheck::Calls);
+        match &made {
+            Ok(provisional) if provisional.deferred => count_precheck(self.epoch, Precheck::Deferred),
+            Ok(_) => {}
+            Err(_) => count_precheck(self.epoch, Precheck::Refused),
+        }
+        made
+    }
+
+    /// The one body of `at` (`last`) and `precheck`. `last` makes the gates final: committed pass, committed gate.
+    fn verdict(&self, draw: u64, map_gen: u64, last: bool) -> Result<(u8, bool), StampRefusal> {
         let epoch = self.epoch;
         if !live(epoch) { return Err(StampRefusal::Unapplied); }
-        // G1: the registry's entry is mandatory (this record, committed, not replaced), and this credit's own gate
-        // adds to it. Neither is cached, so a withdrawal between two draws is seen by the second.
-        credit_gate(&self.record)?;
-        self.gate.check(true)?;
+        // G1: the registry's entry is mandatory (this record, committed when `last`, not replaced), and this credit's
+        // own gate adds to it. Neither is cached, so a withdrawal between two draws is seen by the second.
+        credit_gate(&self.record, last)?;
+        self.gate.check(last)?;
         if map_gen != self.map_gen || MAP_GEN.load(Acquire) != map_gen { return Err(StampRefusal::Mapping); }
         // G3: the whole construction state of the root and every child, not only the id.
         self.root.check()?;
         for kid in &self.kids { kid.check()?; }
-        ue::credit_at(&self.record, draw)?;
-        check_credit(&self.walk)?;
+        ue::credit_at(&self.record, draw, last)?;
+        if last { check_credit(&self.walk)?; } else { check_walk_with(&self.walk, false)?; }
         // G2: no stream means nothing to read again: never skipped.
         let Some(stream) = &self.walk.stream else { return Err(StampRefusal::StreamChanged); };
         let failed = stream.failed.load(Acquire);
@@ -537,13 +611,13 @@ impl BindCredit {
             return Err(StampRefusal::from_code((failed & 0xff) as u32).unwrap_or(StampRefusal::StreamChanged));
         }
         let value = self.walk.value_at(draw);
-        if let Val::Word(_, _, ordinal) = value { self.walk.reread(*ordinal, draw, false)?; }
+        if let Val::Word(_, _, ordinal) = value { self.walk.reread(*ordinal, draw, false, last)?; }
         match value {
             Val::Word(word, _, _) if word & BIT22 != 0 => Err(StampRefusal::Bit22),
             Val::Word(word, _, _) => {
-                reach_over(stream, self.walk.facts.as_ref(), draw, &|| self.walk.reach_ranges(stream))?;
+                let deferred = reach_over(stream, self.walk.facts.as_ref(), draw, &|| self.walk.reach_ranges(stream), last)?;
                 check_writes_at_use(epoch)?;
-                Ok(((word >> 26) & 3) as u8)
+                Ok((((word >> 26) & 3) as u8, deferred))
             }
             Val::Default => Err(StampRefusal::Default),
             Val::Unknown(reason) => Err(*reason),

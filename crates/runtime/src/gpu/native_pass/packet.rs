@@ -899,6 +899,8 @@ fn capture_setup_inner<const CAPTURE_SPOT: bool>(
     } else { memory };
     let image = crate::jobidle::image_base();
     let caller = title_rva(&memory, rsp, image);
+    let spot = CAPTURE_SPOT && site == BIND && spot::enabled(tag);
+    if spot && caller == 0 { spot::lose(tag); }
     let result = pool.producer(producer, site == BIND, |index, state| {
         if state.pass_epoch != tag {
             state.pass_epoch = tag;

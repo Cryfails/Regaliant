@@ -1987,6 +1987,9 @@ fn why_name(why: usize) -> String {
     }
 }
 
+/// RRES.30: command buffers the CP stopped reading part way (a bad header or a packet past its buffer).
+pub(in crate::gpu) static CP_ABANDONED: AtomicU64 = AtomicU64::new(0);
+
 impl Cp {
     /// One line (or a collapsed count) of the dump for the packet at `cur`.
     #[allow(clippy::too_many_arguments)]
@@ -9886,6 +9889,7 @@ impl Cp {
                         Self::observe_packet_disposition(cur, 1, h.into(), obs::U, obs::code::disposition::INVALID);
                     }
                     crate::error!("gpu[{}]: bad packet header {h:#010x} at {cur:#x}", self.name);
+                    CP_ABANDONED.fetch_add(1, Ordering::Relaxed);
                     break;
                 }
             }
@@ -9905,6 +9909,7 @@ impl Cp {
                     Self::observe_packet_disposition(cur, n + 1, h.into(), Self::observe_kind(opcode), obs::code::disposition::TRUNCATED);
                 }
                 crate::error!("gpu[{}]: packet {opcode:#x} at {cur:#x} overruns its buffer", self.name);
+                CP_ABANDONED.fetch_add(1, Ordering::Relaxed);
                 break;
             }
             if MARKED && matches!(opcode, op::INDIRECT_BUFFER | op::REWIND) {

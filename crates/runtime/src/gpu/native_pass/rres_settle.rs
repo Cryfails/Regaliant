@@ -7,6 +7,9 @@ use crate::gpu::exec::settled::{self, MAX_RANGES, Reads, Span};
 #[allow(dead_code)]
 pub(in crate::gpu::native_pass) const RRES_SETTLE_SOURCE: &str = "rres_transitional";
 
+/// Epoch stamps, unique across adapters (0 is never handed out).
+static SERIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
 #[allow(dead_code)]
 pub(in crate::gpu::native_pass) struct RresSettle<S: settled::SettleSource> {
     src: S,
@@ -23,7 +26,8 @@ impl<S: settled::SettleSource> RresSettle<S> {
 
 impl<S: settled::SettleSource> SettleSource for RresSettle<S> {
     fn settle_epoch(&mut self) -> SettleEpoch {
-        self.serial = self.serial.wrapping_add(1).max(1);
+        // Unique across adapters: one adapter never accepts another's epoch.
+        self.serial = SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed).max(1);
         let stamp = SettleEpoch::new(self.serial);
         self.held = Some((stamp, settled::settle_epoch(&self.src)));
         stamp
@@ -209,4 +213,14 @@ mod tests {
             Settled::Unknown(Unknown::MapMoved.name()),
         );
     }
-}
+
+    /// Review fix: one adapter never accepts an epoch another adapter handed out.
+    #[test]
+    fn rres_settle_epochs_are_unique_across_adapters() {
+        let mut a = RresSettle::new(TickSource { tick: 1, mapped: true, expected_ranges: 0 });
+        let mut b = RresSettle::new(TickSource { tick: 1, mapped: true, expected_ranges: 0 });
+        let ea = a.settle_epoch();
+        let eb = b.settle_epoch();
+        assert_ne!(ea, eb);
+        assert_eq!(b.settled(&ReadLog::default(), SpanKind::Point, &ea), Settled::Unknown("epoch_stale"));
+    }}

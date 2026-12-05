@@ -305,7 +305,11 @@ pub(in crate::gpu) fn settle<S: SettleSource>(src: &S, reads: Reads<'_>, span: S
         Span::Packets { packets, members } => {
             use crate::hle::libs::agc_cmd::op;
 
-            if packets.windows(2).any(|pair| pair[0].at >= pair[1].at) {
+            // Contiguous: each packet starts where the one before it ends (checked lengths), so no packet of the
+            // span can be left out between two listed ones; and every member is a listed packet.
+            if packets.windows(2).any(|pair| packet_end(&pair[0]) != Some(pair[1].at))
+                || members.iter().any(|m| !packets.iter().any(|p| p.at == *m))
+            {
                 return no(U::SpanUnread);
             }
             // The shadow state at span open is unknown.
@@ -393,6 +397,14 @@ impl Reads<'_> {
             true
         })
     }
+}
+
+/// Where a packet ends: a header-only packet (count 0x3fff) is one dword, any other is header plus count + 1
+/// payload dwords. None on overflow.
+pub(super) fn packet_end(p: &SpanPacket) -> Option<u64> {
+    let count = u64::from((p.header >> 16) & 0x3fff);
+    let dwords = if count == 0x3fff { 1 } else { count + 2 };
+    p.at.checked_add(4 * dwords)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -30,12 +30,13 @@ enum Refusal {
     CpWrites,
     DeferOn,
     NoQuietPoint,
+    CpAbandoned,
 }
 
 impl Refusal {
-    const NAMES: [&str; Refusal::NoQuietPoint as usize + 1] = [
+    const NAMES: [&str; Refusal::CpAbandoned as usize + 1] = [
         "none", "unarmed", "device_lost", "missed_rewind", "homes_on", "c4_on",
-        "lazy_mirror_on", "cp_writes", "defer_on", "no_quiet_point",
+        "lazy_mirror_on", "cp_writes", "defer_on", "no_quiet_point", "cp_abandoned",
     ];
 }
 
@@ -184,6 +185,9 @@ pub(in crate::gpu) fn arm() {
 fn obligation(slot: &TrackedQueue, done: u64) -> Refusal {
     if slot.missed_rewind.load(Ordering::Acquire) {
         Refusal::MissedRewind
+    } else if crate::gpu::cp::CP_ABANDONED.load(Ordering::Acquire) != 0 {
+        // A command buffer the CP stopped reading: its rest never ran, so no prefix is proven past it.
+        Refusal::CpAbandoned
     } else if tune::homes() || homes::CREATED.load(Ordering::Acquire) != 0 {
         // Turning homes off can leave a write-back owed after the home is removed.
         Refusal::HomesOn
@@ -207,10 +211,10 @@ pub(in crate::gpu) fn complete_through(queue: u32) -> u64 {
         return 0;
     }
     let Some((slot, q)) = tracked(queue) else { return 0 };
+    // Limit the scan to exits published before the completion, loss and obligation reads.
+    let cp_done = q.done.load(Ordering::Acquire);
     let done = done_seq();
     let lost = DEVICE_LOST.load(Ordering::Acquire);
-    // Limit the scan to exits published before the obligation checks.
-    let cp_done = q.done.load(Ordering::Acquire);
     let refusal = if lost { Refusal::None } else { obligation(slot, done) };
     slot.resolve(Some(slot.arm_index.load(Ordering::Relaxed)), cp_done, done, lost, refusal)
 }

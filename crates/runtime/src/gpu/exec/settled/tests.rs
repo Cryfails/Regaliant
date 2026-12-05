@@ -70,7 +70,7 @@ fn t3(opcode: u32, payload: u32) -> u32 {
 
 /// A plain type-3 packet at `at` with both payload dwords set to zero.
 fn pk(at: u64, opcode: u32) -> SpanPacket {
-    SpanPacket { at, header: t3(opcode, 2), first: 0, second: 0 }
+    SpanPacket { at, header: t3(opcode, 3), first: 0, second: 0 }
 }
 
 fn bit(i: usize) -> u32 {
@@ -341,7 +341,7 @@ cause!(settle_refuses_after_epoch_run_writes, 29);
 fn settle_all_clean_is_proven_with_the_fixtures_fields() {
     let e = epoch();
     assert_eq!(ask(0), Settled::Proven(Proof { executor: 7, batch: 3, epoch_done: 10, done: 12, next_seq: 40, map_gen: e.map_gen, span_packets: 0 }));
-    let span = [context_control(0x1ff0, SHADOW_DISABLE), pk(0x2000, op::SET_SH_REG), pk(0x2010, op::DRAW_INDEX_INDIRECT), pk(0x2024, op::NOP)];
+    let span = [context_control(0x1ff0, SHADOW_DISABLE), pk(0x2000, op::SET_SH_REG), pk(0x2010, op::DRAW_INDEX_INDIRECT), pk(0x2020, op::NOP)];
     let got = settle(&Fixture { dirty: 0 }, reads(), Span::Packets { packets: &span, members: &[0x2010] }, &e);
     assert!(matches!(got, Settled::Proven(Proof { span_packets: 4, .. })), "{got:?}");
 }
@@ -441,9 +441,9 @@ fn settle_refuses_a_span_writer_at_its_packet() {
     let e = epoch();
     let src = Fixture { dirty: 0 };
     for opcode in [op::WRITE_DATA, op::WAIT_REG_MEM, op::DISPATCH_DIRECT, op::INDIRECT_BUFFER, op::RELEASE_MEM, op::DMA_DATA, op::COND_EXEC, 0xFE] {
-        let span = [context_control(0x2ff0, SHADOW_DISABLE), pk(0x3000, op::SET_SH_REG), pk(0x3010, op::DRAW_INDEX_INDIRECT), pk(0x3024, opcode), pk(0x3040, op::NOP)];
+        let span = [context_control(0x2ff0, SHADOW_DISABLE), pk(0x3000, op::SET_SH_REG), pk(0x3010, op::DRAW_INDEX_INDIRECT), pk(0x3020, opcode), pk(0x3030, op::NOP)];
         let got = settle(&src, reads(), Span::Packets { packets: &span, members: &[0x3010] }, &e);
-        assert_eq!(got, Settled::Unknown(Unknown::InSpanWriter { at: 0x3024, opcode }), "{opcode:#x}");
+        assert_eq!(got, Settled::Unknown(Unknown::InSpanWriter { at: 0x3020, opcode }), "{opcode:#x}");
     }
     assert_eq!(settle(&src, reads(), Span::Unread, &e), Settled::Unknown(Unknown::SpanUnread));
     // The walk comes after the executor checks and before the writer checks.
@@ -541,16 +541,16 @@ fn rres293_shadowing_refuses_unordered_or_duplicate_addresses() {
 fn settle_refuses_a_draw_that_is_not_a_member() {
     let e = epoch();
     let src = Fixture { dirty: 0 };
-    let span = [context_control(0x2ff0, SHADOW_DISABLE), pk(0x3000, op::SET_SH_REG), pk(0x3010, op::DRAW_INDEX_INDIRECT), pk(0x3030, op::DRAW_INDEX_INDIRECT), pk(0x3050, op::NOP)];
+    let span = [context_control(0x2ff0, SHADOW_DISABLE), pk(0x3000, op::SET_SH_REG), pk(0x3010, op::DRAW_INDEX_INDIRECT), pk(0x3020, op::DRAW_INDEX_INDIRECT), pk(0x3030, op::NOP)];
     let got = settle(&src, reads(), Span::Packets { packets: &span, members: &[0x3010] }, &e);
-    assert_eq!(got, Settled::Unknown(Unknown::InSpanWriter { at: 0x3030, opcode: op::DRAW_INDEX_INDIRECT }));
+    assert_eq!(got, Settled::Unknown(Unknown::InSpanWriter { at: 0x3020, opcode: op::DRAW_INDEX_INDIRECT }));
     // The first draw is a non-member when the list names another position; with no members, any draw refuses.
-    let got = settle(&src, reads(), Span::Packets { packets: &span, members: &[0x3030] }, &e);
+    let got = settle(&src, reads(), Span::Packets { packets: &span, members: &[0x3020] }, &e);
     assert_eq!(got, Settled::Unknown(Unknown::InSpanWriter { at: 0x3010, opcode: op::DRAW_INDEX_INDIRECT }));
     let got = settle(&src, reads(), Span::Packets { packets: &span, members: &[] }, &e);
     assert_eq!(got, Settled::Unknown(Unknown::InSpanWriter { at: 0x3010, opcode: op::DRAW_INDEX_INDIRECT }));
     // Every listed member: Proven. Another draw opcode is never a member.
-    let got = settle(&src, reads(), Span::Packets { packets: &span, members: &[0x3010, 0x3030] }, &e);
+    let got = settle(&src, reads(), Span::Packets { packets: &span, members: &[0x3010, 0x3020] }, &e);
     assert!(matches!(got, Settled::Proven(Proof { span_packets: 5, .. })), "{got:?}");
     let multi = [SpanPacket { at: 0x3010, header: t3(op::DRAW_INDEX_INDIRECT_MULTI, 9), first: 0, second: 0 }];
     let got = settle(&src, reads(), Span::Packets { packets: &multi, members: &[0x3010] }, &e);
@@ -573,10 +573,10 @@ fn settle_refuses_an_empty_packet_list() {
 fn settle_refuses_a_ds_magic_nop_without_a_label() {
     let e = epoch();
     let src = Fixture { dirty: 0 };
-    let private = SpanPacket { at: 0x3024, header: t3(op::NOP, 3), first: DS_MAGIC, second: 0 };
-    let span = [context_control(0x2ff0, SHADOW_DISABLE), pk(0x3000, op::SET_SH_REG), private, pk(0x3040, op::NOP)];
+    let private = SpanPacket { at: 0x3010, header: t3(op::NOP, 3), first: DS_MAGIC, second: 0 };
+    let span = [context_control(0x2ff0, SHADOW_DISABLE), pk(0x3000, op::SET_SH_REG), private, pk(0x3020, op::NOP)];
     let got = settle(&src, reads(), Span::Packets { packets: &span, members: &[] }, &e);
-    assert_eq!(got, Settled::Unknown(Unknown::InSpanWriter { at: 0x3024, opcode: REPORT_PRIVATE_NOP }));
+    assert_eq!(got, Settled::Unknown(Unknown::InSpanWriter { at: 0x3010, opcode: REPORT_PRIVATE_NOP }));
     // The same NOP with an ordinary first dword is a plain NOP.
     let plain = [SpanPacket { first: DS_MAGIC ^ 1, ..private }];
     let got = settle(&src, reads(), Span::Packets { packets: &plain, members: &[] }, &e);
@@ -945,4 +945,19 @@ fn check_mode_ring_is_fixed_and_off_means_untouched() {
     assert_eq!((off.proven, off.live(), off.dropped), (0, 0, 0));
     off.note_if(true, &FULL, proof(1), || Some(1), || Some(2));
     assert_eq!((off.proven, off.live()), (1, 1));
+}
+
+/// Review fix: a span with a gap between two listed packets, or a member that is not listed, is not a listed span.
+#[test]
+fn settle_refuses_a_span_with_a_gap_or_an_unlisted_member() {
+    let e = epoch();
+    let src = Fixture { dirty: 0 };
+    let whole = [context_control(0x2ff0, SHADOW_DISABLE), pk(0x3000, op::SET_SH_REG), pk(0x3010, op::DRAW_INDEX_INDIRECT)];
+    assert!(matches!(settle(&src, reads(), Span::Packets { packets: &whole, members: &[0x3010] }, &e), Settled::Proven(_)));
+    let gap = [context_control(0x2ff0, SHADOW_DISABLE), pk(0x3000, op::SET_SH_REG), pk(0x3020, op::DRAW_INDEX_INDIRECT)];
+    assert_eq!(settle(&src, reads(), Span::Packets { packets: &gap, members: &[0x3020] }, &e), Settled::Unknown(Unknown::SpanUnread));
+    assert_eq!(settle(&src, reads(), Span::Packets { packets: &whole, members: &[0x3010, 0x3040] }, &e), Settled::Unknown(Unknown::SpanUnread));
+    let header_only = SpanPacket { at: 0x100, header: 0xC000_0000 | (0x3FFF << 16), first: 0, second: 0 };
+    assert_eq!(packet_end(&header_only), Some(0x104));
+    assert_eq!(packet_end(&SpanPacket { at: u64::MAX - 4, ..pk(0, op::NOP) }), None);
 }

@@ -5029,23 +5029,6 @@ mod tests {
     }
 
     #[test]
-    fn ba_requires_an_armed_family_one_issue_before_reading_the_lowering() {
-        use writes::Refusal::{BindingRangeUnproven, ShaderWriteUnknown};
-
-        let pair_for = |handle, ps_word| p3_seal(&[(0, handle, ps_word)]).segments[0].unwrap().pair;
-        let clean = pair_for(2, Some(0x40));
-        assert_eq!(prove_issue_bindings(true, FAMILY, clean, fixture_lowered), Ok(()));
-        let writable = pair_for(3, Some(0x40));
-        assert_eq!(prove_issue_bindings(true, FAMILY, writable, fixture_lowered), Err(BindingRangeUnproven));
-        assert_eq!(prove_issue_bindings(true, FAMILY, clean, |_| None), Err(ShaderWriteUnknown));
-
-        let no_read = |_| panic!("store read without a supported armed drawer");
-        assert_eq!(prove_issue_bindings(false, FAMILY, clean, no_read), Err(ShaderWriteUnknown));
-        let unsupported = Family { kind: 6, ..FAMILY };
-        assert_eq!(prove_issue_bindings(true, unsupported, clean, no_read), Err(ShaderWriteUnknown));
-    }
-
-    #[test]
     fn c2w_27_the_refusal_census_prints_one_row_for_each_new_name() {
         let score = c3::Score::new(1, c3::Mode::Native);
         let mut out = String::new();

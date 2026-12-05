@@ -2586,12 +2586,63 @@ pub(crate) fn copy_checked_walk(
 /// The native guest read. It ignores the old core's armed bit (write tracking: an armed page's
 /// bytes are current) and refuses only a held page (its newest words live in the mirror), before
 /// and after the copy. A refusal leaves `bytes` zeroed. Delete the held check with the old core.
+///
+/// A generation miss is retried once through the change log (`rebinding_walk`): the mapping
+/// generation is one global counter, and a remap anywhere else made the copy refuse.
 pub(crate) fn copy_checked_walk_current(
     start: u64, bytes: &mut [u8], expected_mapping: u64,
 ) -> Result<(), GuestCopyError> {
-    copy_checked_walk_current_with(start, bytes, expected_mapping, |start, end| {
-        crate::hosted::first_held_page(start, end).is_some()
-    })
+    let held = |start: u64, end: u64| crate::hosted::first_held_page(start, end).is_some();
+    rebinding_walk(
+        start, bytes.len(), expected_mapping,
+        |generation| copy_checked_walk_current_with(start, bytes, generation, held),
+        rebind_generation,
+    )
+}
+
+/// `walk` at `expected`; on a generation miss only, one more `walk` at the generation `rebind`
+/// names (never a third try). Any other result is final.
+fn rebinding_walk(
+    start: u64, len: usize, expected: u64,
+    mut walk: impl FnMut(u64) -> Result<(), GuestCopyError>,
+    rebind: impl FnOnce(u64, u64, u64) -> Option<u64>,
+) -> Result<(), GuestCopyError> {
+    let result = walk(expected);
+    if result != Err(GuestCopyError::Generation) {
+        return result;
+    }
+    let Ok(end) = walk_copy_end(start, len) else { return result };
+    match rebind(expected, start, end) {
+        Some(now) => walk(now),
+        None => result,
+    }
+}
+
+/// The generation a copy of [start, end) that missed `expected` may be made at: sections or mixed
+/// views on never (`rebind_with`).
+fn rebind_generation(expected: u64, start: u64, end: u64) -> Option<u64> {
+    rebind_with(
+        expected, start, end, crate::sections::on() || views_on(),
+        || MAP_GEN.load(std::sync::atomic::Ordering::SeqCst), table_view_held_for,
+    )
+}
+
+/// The generation now, if no change since `expected` touched [start, end) and the change log still
+/// reaches back to it (`unchanged`, as `table_view_held_for`); None otherwise.
+///
+/// Never while section-backed memory or mixed views are on (`remapped`): a split remaps a whole view
+/// window (fresh pages, contents copied back after), and the log names only the range asked for, so
+/// a copy at a later generation could read zeros as bytes. `now` is read before the log, and
+/// `MAP_GEN` has one writer that bumps under the log's write lock: every change up to `now` is listed.
+fn rebind_with(
+    expected: u64, start: u64, end: u64, remapped: bool,
+    now: impl FnOnce() -> u64, unchanged: impl FnOnce(u64, u64, u64) -> bool,
+) -> Option<u64> {
+    if remapped {
+        return None;
+    }
+    let now = now();
+    (now != expected && unchanged(expected, start, end)).then_some(now)
 }
 
 fn copy_checked_walk_current_with(
@@ -3080,6 +3131,97 @@ mod native_pass_walk_copy_tests {
             assert_eq!(checks.get(), 2, "held is checked before and after the copy");
             assert_eq!(bytes, [0; 4], "the copied bytes are not returned on a refusal");
         });
+    }
+
+    #[test]
+    fn rebinding_walk_with_a_matching_generation_walks_once_and_never_reads_the_log() {
+        let walks = Cell::new(0);
+        let no_log = |_, _, _| -> Option<u64> { panic!("the log is read only after a generation miss") };
+        let result = rebinding_walk(0x1000, 4, 7, |generation| {
+            walks.set(walks.get() + 1);
+            assert_eq!(generation, 7);
+            Ok(())
+        }, no_log);
+        assert_eq!((result, walks.get()), (Ok(()), 1));
+        // Every other refusal is final: one walk, the log untouched.
+        for error in [GuestCopyError::Table, GuestCopyError::Armed, GuestCopyError::Fault] {
+            walks.set(0);
+            let result = rebinding_walk(0x1000, 4, 7, |_| { walks.set(walks.get() + 1); Err(error) }, no_log);
+            assert_eq!((result, walks.get()), (Err(error), 1));
+        }
+        // The real copy returns what the single walk returns, bytes included.
+        np12_unarmed_fixture(|base, mapping| {
+            let (mut single, mut rebinding) = ([0u8; 8], [0u8; 8]);
+            let wanted = copy_checked_walk_current_with(base + 4090, &mut single, mapping, |_, _| false);
+            let got = rebinding_walk(base + 4090, 8, mapping, |g| copy_checked_walk_current_with(base + 4090, &mut rebinding, g, |_, _| false), no_log);
+            assert_eq!((got, rebinding), (wanted, single));
+            assert_eq!(wanted, Ok(()));
+        });
+    }
+
+    /// The production rule with the sections/views flag read as off, so the test does not depend on it.
+    fn rebind_by_log(expected: u64, start: u64, end: u64) -> Option<u64> {
+        rebind_with(expected, start, end, false, || MAP_GEN.load(std::sync::atomic::Ordering::SeqCst), table_view_held_for)
+    }
+
+    /// One real copy of 8 bytes at `base + 4090` that started at `mapping`: (result, bytes, generations tried).
+    fn rebinding_copy(base: u64, mapping: u64) -> (Result<(), GuestCopyError>, [u8; 8], Vec<u64>) {
+        let (mut bytes, tried) = ([0xeeu8; 8], std::cell::RefCell::new(Vec::new()));
+        let result = rebinding_walk(base + 4090, 8, mapping, |generation| {
+            tried.borrow_mut().push(generation);
+            copy_checked_walk_current_with(base + 4090, &mut bytes, generation, |_, _| false)
+        }, rebind_by_log);
+        (result, bytes, tried.into_inner())
+    }
+
+    #[test]
+    fn a_generation_miss_with_no_touching_change_copies_once_at_the_current_generation() {
+        np12_unarmed_fixture(|base, mapping| {
+            // A remap elsewhere (texture streaming) moved the one global counter.
+            bump_gen(base + 0x10_0000, base + 0x10_1000);
+            let now = MAP_GEN.load(std::sync::atomic::Ordering::SeqCst);
+            assert_ne!(now, mapping);
+            let (result, bytes, tried) = rebinding_copy(base, mapping);
+            assert_eq!((result, bytes, tried), (Ok(()), [0x37; 8], vec![mapping, now]));
+        });
+    }
+
+    #[test]
+    fn a_generation_miss_with_a_touching_change_or_a_lost_log_refuses_as_before() {
+        np12_unarmed_fixture(|base, mapping| {
+            // A change that touches the range (here its second half): refused, no second walk, no bytes.
+            bump_gen(base + 4094, base + 8192);
+            let (result, bytes, tried) = rebinding_copy(base, mapping);
+            assert_eq!((result, bytes, tried), (Err(GuestCopyError::Generation), [0; 8], vec![mapping]));
+        });
+        np12_unarmed_fixture(|base, mapping| {
+            // Changes elsewhere only, but so many that the log no longer reaches back to `mapping`.
+            for _ in 0..CHANGES_KEEP + 1 {
+                bump_gen(base + 0x10_0000, base + 0x10_1000);
+            }
+            let (result, bytes, tried) = rebinding_copy(base, mapping);
+            assert_eq!((result, bytes, tried), (Err(GuestCopyError::Generation), [0; 8], vec![mapping]));
+        });
+    }
+
+    #[test]
+    fn rebinding_never_happens_with_sections_or_views_and_never_makes_a_third_try() {
+        let (read_now, read_log) = (Cell::new(false), Cell::new(false));
+        let refused = rebind_with(5, 0x1000, 0x1004, true, || { read_now.set(true); 9 }, |_, _, _| { read_log.set(true); true });
+        assert_eq!((refused, read_now.get(), read_log.get()), (None, false, false), "sections or views on: nothing is read");
+        // The same miss through the walk: one try, the old refusal.
+        let walks = Cell::new(0);
+        let result = rebinding_walk(0x1000, 4, 5, |_| { walks.set(walks.get() + 1); Err(GuestCopyError::Generation) },
+            |e, s, end| rebind_with(e, s, end, true, || 9, |_, _, _| true));
+        assert_eq!((result, walks.get()), (Err(GuestCopyError::Generation), 1));
+        // Off: the log decides, asked for the range from the generation the copy started at.
+        assert_eq!(rebind_with(5, 0x1000, 0x1004, false, || 9, |g, s, e| { assert_eq!((g, s, e), (5, 0x1000, 0x1004)); true }), Some(9));
+        assert_eq!(rebind_with(5, 0x1000, 0x1004, false, || 9, |_, _, _| false), None);
+        assert_eq!(rebind_with(5, 0x1000, 0x1004, false, || 5, |_, _, _| panic!("nothing moved: nothing to rebind")), None);
+        // A second miss at the new generation is final: two walks, never a third.
+        let walks = Cell::new(0);
+        let result = rebinding_walk(0x1000, 4, 5, |_| { walks.set(walks.get() + 1); Err(GuestCopyError::Generation) }, |_, _, _| Some(9));
+        assert_eq!((result, walks.get()), (Err(GuestCopyError::Generation), 2));
     }
 
     #[test]

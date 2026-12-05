@@ -77,6 +77,9 @@ mod streams;
 pub(super) use streams::{compacted_start, in_compacted, renderer_global as stream_renderer_global};
 mod types;
 pub(super) use streams::{render as render_streams, set_switch as set_stream_switch};
+// The kept stream table and its refusals, read-only, for the CP side and the C2-W mapping.
+#[allow(unused_imports)]
+pub(super) use streams::{StreamTable, TableRefusal};
 pub(super) use indirect::{Comparison as A10Comparison, Failure as A10Failure, DrawRange, render as render_a10};
 pub(super) use shader::{HEADER_PAIR_GROUPS, HEADER_PAIR_REGISTERS};
 pub(super) use types::{Field, LowerLeaf, ProgramOrigin, ShaderStage, Source, Value, WalkTitle};

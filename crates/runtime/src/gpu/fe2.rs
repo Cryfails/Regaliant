@@ -6978,8 +6978,8 @@ pub fn c4_arm_control(what: &str) -> Result<String, String> {
             let mut g = C4_SYNC.lock();
             for (p, q) in runs {
                 g.push((p, q, false, std::sync::Arc::new(AtomicBool::new(false))));
-                C4_CENSUS[C4_BULK_RELEASE].fetch_add(1, Ordering::Relaxed);
             }
+            C4_CENSUS[C4_BULK_RELEASE].fetch_add(n, Ordering::Relaxed);
             Ok(format!("the rounds' arming off, {n} held pages it armed released"))
         }
         "on" => {
@@ -7650,7 +7650,6 @@ fn c4_release_thread() {
         }
         if all {
             if let Some(m) = HELD_MAP.get() {
-                C4_CENSUS[C4_BULK_RELEASE].fetch_add(1, Ordering::Relaxed);
                 // SAFETY: as `held_mark`.
                 let held = unsafe { std::slice::from_raw_parts(m.words as *const AtomicU32, HELD_MAP_WORDS) };
                 for (i, w) in held.iter().enumerate() {
@@ -7659,6 +7658,7 @@ fn c4_release_thread() {
                         let b = v.trailing_zeros() as u64;
                         v &= v - 1;
                         pages.push(MIRROR_BASE + (i as u64 * 32 + b) * PAGE);
+                        C4_CENSUS[C4_BULK_RELEASE].fetch_add(1, Ordering::Relaxed);
                     }
                 }
             }
@@ -7758,6 +7758,9 @@ fn c4_release_pages(pages: &[u64]) -> Result<(), String> {
     // that the release goes on beside it: exact unless that writer's
     // write-back stores a dword of the page between this copy's read and
     // its store of it (a microsecond window on the other queue; counted).
+    // (Which census counter a release beside its writer bumps, once its
+    // held bits are cleared.)
+    let mut beside: Option<usize> = None;
     let gate = loop {
         let g = super::exec::NOTE_GATE.write();
         if let Some(seq) = super::exec::inflight_latest(&ranges) {
@@ -7769,12 +7772,8 @@ fn c4_release_pages(pages: &[u64]) -> Result<(), String> {
                     C4X[X_WAIT_MS].fetch_add(t.elapsed().as_millis() as u64, Ordering::Relaxed);
                     continue;
                 }
-                WaitDoneResult::TimedOut => {
-                    C4_CENSUS[C4_WRITER_TIMEOUT].fetch_add(1, Ordering::Relaxed);
-                }
-                WaitDoneResult::Shutdown => {
-                    C4_CENSUS[C4_SHUTDOWN_RELEASE].fetch_add(1, Ordering::Relaxed);
-                }
+                WaitDoneResult::TimedOut => beside = Some(C4_WRITER_TIMEOUT),
+                WaitDoneResult::Shutdown => beside = Some(C4_SHUTDOWN_RELEASE),
             }
             if C4X[X_WAIT_TIMEOUTS].fetch_add(1, Ordering::Relaxed) < 8 {
                 crate::warn!("fe2: C4: batch {seq} writing held pages from {:#x} not done within 50 ms: released beside it", pages[0]);
@@ -7855,6 +7854,9 @@ fn c4_release_pages(pages: &[u64]) -> Result<(), String> {
     // From here the write-back stores these pages again.
     for &p in pages {
         held_mark(p, false);
+    }
+    if let Some(k) = beside {
+        C4_CENSUS[k].fetch_add(1, Ordering::Relaxed);
     }
     drop(c5_guard);
     let chunks: Vec<Option<&'static Chunk>> = pages.iter().map(|&p| chunk(p, false)).collect();

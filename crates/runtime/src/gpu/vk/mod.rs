@@ -2185,9 +2185,6 @@ impl Ctx {
                 self.device.destroy_buffer(buf, None);
                 return Err(format!("no memory type for imported host memory (bits {bits:#x})"));
             };
-            if !self.mem_props.memory_types[ty as usize].property_flags.contains(vk::MemoryPropertyFlags::HOST_COHERENT) {
-                C4_CENSUS[C4_IMPORT_NONCOHERENT].fetch_add(1, Ordering::Relaxed);
-            }
             if self.sim_host_fails(ty, size) {
                 self.device.destroy_buffer(buf, None);
                 return Err(format!("vkAllocateMemory(import {size:#x}): {} (DS_SIM_HOST_MIB)", vk::Result::ERROR_OUT_OF_DEVICE_MEMORY));
@@ -2209,6 +2206,9 @@ impl Ctx {
                 return Err(format!("bind imported buffer: {e}"));
             }
             let va = if self.device_addresses { self.device.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(buf)) } else { 0 };
+            if !self.mem_props.memory_types[ty as usize].property_flags.contains(vk::MemoryPropertyFlags::HOST_COHERENT) {
+                C4_CENSUS[C4_IMPORT_NONCOHERENT].fetch_add(1, Ordering::Relaxed);
+            }
             C4_CENSUS[C4_IMPORT_TOTAL].fetch_add(1, Ordering::Relaxed);
             Ok((buf, mem, va))
         }

@@ -2428,6 +2428,8 @@ impl C3Port for Cp {
         fetch?.draw_location()
     }
 
+    fn native_executor(&self) -> Option<&super::exec::Exec> { self.exec.as_deref() }
+
     fn claim_rendering(&mut self, uses: &NativeUses<'_>, writes: [bool; 2]) -> Result<Claimed, Stopped> {
         let Some(mut exec) = self.exec.take() else { return Err(Stopped::Refused(Refusal::Target)) };
         let claimed = exec.claim_native_rendering(self, uses, writes);
@@ -2451,7 +2453,7 @@ impl C3Port for Cp {
 
     fn live_reg(&mut self, space: Space, index: u32) -> u32 { Cp::reg(self, space, index) }
 
-    fn checked_state_word(&mut self, _: u64, word: super::native_pass::direct::part::StateWord) -> Option<u32> {
+    fn checked_state_word(&self, _: u64, word: super::native_pass::direct::part::StateWord) -> Option<u32> {
         use super::native_pass::direct::part::StateWord;
         match word { StateWord::Register(space, index) => self.checked_reg(space, index), StateWord::Wireframe => None }
     }

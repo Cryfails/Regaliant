@@ -23,7 +23,7 @@ pub(in crate::gpu) use super::whole_inputs::BindInputs;
 use crate::gpu::desc::Tsharp;
 use crate::gpu::native_pass::direct::{bindings::GuestWords, depth_slots::{SlotResolver, SlotStore}, ring::Uploaded, store_client::SettleSource};
 use crate::gpu::exec::open_pass::{DrawWitness, OpenPass, PassRefusal, ReadGen, ReadKey};
-use crate::gpu::exec::{Exec, open_pass, rres::{BackingHold, Placement, PlacementWalk, depth_pass::CloseInput, handback as hb}};
+use crate::gpu::exec::{Exec, open_pass, rres::{BackingHold, depth_pass::CloseInput, handback as hb}, settled::{Span, SpanPacket}};
 use crate::gpu::images::{ImageKey, ProvenTarget};
 use crate::gpu::native_pass::packet::{spot as seal, spot::SealWindow};
 use crate::gpu::native_pass::sw_feed;
@@ -201,6 +201,9 @@ pub(in crate::gpu) struct Scan {
     pub draws: u32,
     /// The dispatch packets (clear fills) the interval holds.
     pub dispatches: u32,
+    /// Every packet of the interval in the order the scan met them (the children's inside their call): its address, header
+    /// and first two payload dwords. The close lists the span from the bind to the last member draw from it.
+    pub packets: Vec<SpanPacket>,
 }
 
 const SCAN_DEPTH: u32 = 4;
@@ -223,7 +226,12 @@ fn scan_range(read: &dyn Fn(u64) -> Option<u32>, from: u64, to: u64, depth: u32,
         let Some(h) = read(at) else { scan.broken = true; return };
         match h >> 30 {
             // Type 2 filler: one dword, inert.
-            2 => { at += 4; scan.kinds.push(PacketKind::Nop); continue; }
+            2 => {
+                scan.packets.push(SpanPacket { at, header: h, first: 0, second: 0 });
+                at += 4;
+                scan.kinds.push(PacketKind::Nop);
+                continue;
+            }
             3 => {}
             _ => { scan.broken = true; return }
         }
@@ -232,6 +240,10 @@ fn scan_range(read: &dyn Fn(u64) -> Option<u32>, from: u64, to: u64, depth: u32,
         if end > to || *budget < (n + 1) as usize { scan.broken = true; return }
         *budget -= (n + 1) as usize;
         let p = |i: u64| read(at + 4 * (1 + i));
+        // The span's packet: the first two payload dwords (an absent one is zero). A payload dword that cannot be read is a
+        // packet the settle's rule could not classify: the window is not one the walk can vouch for.
+        let (Some(first), Some(second)) = (p(0), if n >= 2 { p(1) } else { Some(0) }) else { scan.broken = true; return };
+        scan.packets.push(SpanPacket { at, header: h, first, second });
         let opcode = (h >> 8) & 0xFF;
         if h & 1 != 0 {
             // A predicated packet: the old core does not apply the predicate, the replay would differ.
@@ -360,10 +372,23 @@ pub(in crate::gpu) struct SlotClose<'a> {
     pub map_gen: u64,
 }
 
-/// A resolver the close can run in the executor: the `SlotResolver` calls, then the end of its walk. `finish` gives the
-/// walk and the answers it placed, for the one commit (None: it placed nothing, there is nothing to commit).
+/// What the close's slot walk needs besides the draws: the settle's span, and the proofs `finish` needs.
+pub(in crate::gpu) struct SlotEnd<'a> {
+    /// The packets from the part's open (the bind) to its last member draw, in the scan's order. Empty: no span could be
+    /// listed (a member is not among the scanned packets), and the settle of the copied ranges refuses by its own name.
+    pub packets: &'a [SpanPacket],
+    /// The member draws' packet addresses, in packet order.
+    pub members: &'a [u64],
+    /// The pass's own write set: the target's depth, stencil and HTILE ranges. Err: not proven (by name).
+    pub written: Result<Vec<(u64, u64)>, &'static str>,
+    /// Streamout is off, proven by a register read on this path. Err: the name it refuses under.
+    pub streamout: Result<(), &'static str>,
+}
+
+/// A resolver the close can run in the executor: the `SlotResolver` calls, then the end of its walk. `finish` takes the
+/// pass's write set and gives the held answers for the one commit (None: it placed nothing, there is nothing to commit).
 pub(in crate::gpu) trait CloseResolver: SlotResolver + Sized {
-    fn finish(self) -> Option<(PlacementWalk, Vec<Placement>)>;
+    fn finish(self, written: &[(u64, u64)]) -> Result<Option<crate::gpu::native_pass::rres_slot::Closing>, &'static str>;
 }
 
 /// The executor's operations the pass needs, over its own state only.
@@ -387,10 +412,11 @@ pub(in crate::gpu) trait Backend {
     /// replay; the close still re-checks every call. A test backend with no executor has a resolver.
     fn slots_available(&self) -> Result<(), &'static str> { Ok(()) }
     /// The close's one placement walk: runs `resolve` with the walk's resolver, settle source, guest reader, store and
-    /// mapping generation (every draw's bindings are resolved inside it), then commits what the walk placed once. A
-    /// commit refusal is `slot_commit_<the refusal>`. A test backend with no executor runs nothing.
-    fn slot_walk(&mut self, resolve: &mut dyn FnMut(SlotClose<'_>) -> Result<(), &'static str>) -> Result<(), &'static str> {
-        let _ = resolve;
+    /// mapping generation (every draw's bindings are resolved inside it), then ends it: the write set and the streamout
+    /// proof (`end`), R-RES's `finish`, and its one commit (the settle of the copied ranges over `end`'s span, the
+    /// re-read, the batch check). A refusal keeps R-RES's own name. A test backend with no executor runs nothing.
+    fn slot_walk(&mut self, end: &SlotEnd<'_>, resolve: &mut dyn FnMut(SlotClose<'_>) -> Result<(), &'static str>) -> Result<(), &'static str> {
+        let _ = (end, resolve);
         Ok(())
     }
     /// Uploads the pass's packed SGPR words into the recording batch's ring (the part's one upload). A test backend
@@ -846,11 +872,19 @@ fn close_inner<P: Port>(port: &mut P, walk: &mut Walk<P::State>, id: u64, timing
         seal_wait_signal_or_submit: if walk.scan.wait_signal { Fact::Yes } else { Fact::Absent },
         flush_serves_wait: if ends_boundary { Fact::Absent } else { Fact::Unproved("a mid-pass batch end is not proved a boundary one") },
     };
+    // The close's walk end (the write set and the span are the bind's facts and the scan's words, built before anything is
+    // recorded): the target's depth, stencil and HTILE ranges, the packets from the bind to the last member draw, and the
+    // streamout proof, which no register read on this path gives.
+    let members: Vec<u64> = walk.draws.iter().map(|d| d.at).collect();
+    let end = SlotEnd {
+        packets: span_packets(&walk.scan.packets, &members), members: &members,
+        written: super::close_resolver::write_set(&target), streamout: Err(super::close_resolver::STREAMOUT_UNPROVEN),
+    };
     let record = be.record(handback, hold, target)?;
     // The slot bindings (fix 12), after the record and the backing recheck and before anything is uploaded or recorded:
     // one walk resolves every draw, one commit, the sampled list is filled, then the hazard check over it (F2).
     let t0 = tick(timing);
-    be.slot_walk(&mut |close| facts_ref.resolve_slots(close))?;
+    be.slot_walk(&end, &mut |close| facts_ref.resolve_slots(close))?;
     facts_ref.slots_committed();
     be.hazards(facts_ref.sampled(), &mut keys).map_err(PassRefusal::name)?;
     note(timing, C2Phase::Bindings, t0);
@@ -886,6 +920,18 @@ fn close_inner<P: Port>(port: &mut P, walk: &mut Walk<P::State>, id: u64, timing
     if let Ok(target) = facts_ref.target() { be.readback(&target); }
     note(timing, C2Phase::Close, t0);
     Ok(())
+}
+
+/// The packets from the part's open (the first scanned packet, the bind) to its last member draw, for the settle's
+/// `Span::Packets`. `members` are the draws' packet addresses in execution order, met in that order in `packets`. A member
+/// the scan did not meet (or no member at all) leaves nothing to list: empty, never a guess.
+fn span_packets<'a>(packets: &'a [SpanPacket], members: &[u64]) -> &'a [SpanPacket] {
+    let mut next = 0;
+    for &member in members {
+        let Some(found) = packets.get(next..).and_then(|rest| rest.iter().position(|p| p.at == member)) else { return &[] };
+        next += found + 1;
+    }
+    if members.is_empty() { &[] } else { &packets[..next] }
 }
 
 fn be_recheck(hold: &Option<BackingHold>) -> Result<(), &'static str> {
@@ -947,26 +993,39 @@ fn to_handback(rec: prep::PassRecord<(), ()>, hold: BackingHold, target: ProvenT
 }
 
 /// The close's one walk in the executor: `resolve` runs with the resolver, the settle source of this executor, a fresh
-/// guest reader and the live store; then what the resolver placed is committed once, `slot_commit_<refusal>` on a
-/// refusal (the walk's batch, mapping or backing moved).
-fn close_walk(exec: &mut Exec, resolve: &mut dyn FnMut(SlotClose<'_>) -> Result<(), &'static str>) -> Result<(), &'static str> {
+/// guest reader and the live store; then the walk ends (`close_resolver::finish`: the write set, the streamout proof,
+/// R-RES's `finish`) and its answers are committed once: the settle of the copied ranges over `end`'s span, the re-read
+/// of them, the batch check. Any refusal drops every answer and keeps R-RES's name.
+fn close_walk(exec: &Exec, end: &SlotEnd<'_>, resolve: &mut dyn FnMut(SlotClose<'_>) -> Result<(), &'static str>) -> Result<(), &'static str> {
+    use crate::gpu::native_pass::{direct::{bindings::Guest, store_client::{SettleSource, SpanKind}}, rres_settle::{RresSettle, settle_copied}, rres_slot};
     let mut arena = exec.rres_arena()?;
     // The resolver reads the guest through its own reader: the same mapping generation as the walk's, taken at the same
     // moment (a generation that moved between the two refuses `rres_copy_generation`).
-    let mut resolver_guest = crate::gpu::native_pass::direct::bindings::Guest::new();
+    let mut resolver_guest = Guest::new();
+    // The span from the part's open to its last member. None listed: `Unread`, and the settle of the copied ranges refuses
+    // by its own name (`rres_settle_span_unlisted`).
+    let span = if end.packets.is_empty() { Span::Unread } else { Span::Packets { packets: end.packets, members: end.members } };
+    // The copied ranges' settle is its own adapter (the draws' kept-words settle takes its epoch each time): its epoch is
+    // taken before the first copy, and `settle_copied` uses that one.
+    let mut copied_settle = RresSettle::with_span(exec.settle_source(), span);
+    let epoch = copied_settle.settle_epoch();
     let mut resolver = super::close_resolver::native(&mut arena, &mut resolver_guest);
     {
-        let mut guest = crate::gpu::native_pass::direct::bindings::Guest::new();
-        let mut settle = crate::gpu::native_pass::rres_settle::RresSettle::with_span(exec.settle_source(), crate::gpu::exec::settled::Span::Unread);
+        let mut guest = Guest::new();
+        let mut settle = RresSettle::with_span(exec.settle_source(), span);
         resolve(SlotClose {
             resolver: &mut resolver, settle: &mut settle, guest: &mut guest, store: &crate::gpu::native_pass::direct::depth_slots::LiveStore,
             map_gen: crate::mem::MAP_GEN.load(std::sync::atomic::Ordering::Acquire),
         })?;
     }
-    match resolver.finish() {
-        Some((walk, answers)) => open_pass::pass_ops::commit_slot_answers(exec, &walk, &answers),
-        None => Ok(()),
-    }
+    // The resolver ends here (its arena and guest borrows with it); the answers are held until the commit.
+    let closing = super::close_resolver::finish(resolver, end)?;
+    super::close_resolver::commit(
+        closing,
+        |reads| settle_copied(&mut copied_settle, reads, SpanKind::Packets, &epoch),
+        |copied| rres_slot::reread(copied, &arena, &mut resolver_guest),
+        || arena.check_current(exec),
+    )
 }
 
 fn window_fact(f: Fact) -> hb::Proved<()> {
@@ -993,11 +1052,11 @@ impl Backend for Exec {
     }
     fn hazards(&self, sampled: &[(Tsharp, u64)], keys: &mut Vec<ImageKey>) -> Result<(), PassRefusal> { self.pass_close_hazards_sampled(sampled, keys) }
     fn slots_available(&self) -> Result<(), &'static str> { super::close_resolver::available().map_err(|refusal| refusal.0) }
-    fn slot_walk(&mut self, resolve: &mut dyn FnMut(SlotClose<'_>) -> Result<(), &'static str>) -> Result<(), &'static str> {
+    fn slot_walk(&mut self, end: &SlotEnd<'_>, resolve: &mut dyn FnMut(SlotClose<'_>) -> Result<(), &'static str>) -> Result<(), &'static str> {
         // R-RES's resolver (`RresSlots`, behind `CloseSlots`) over this pass's upload arena and a guest reader: its names
-        // pass through, and so does the arena's own refusal. Today it answers no index (the close has no indirect
-        // record) and no image or sampler, so every call refuses by name.
-        close_walk(self, resolve)
+        // pass through, and so does the arena's own refusal. It answers an index (the draw's own args) and a plain vertex
+        // buffer; an image or sampler still refuses `rres_native_source_missing`.
+        close_walk(self, end, resolve)
     }
     fn stage_sgpr(&mut self, words: &[u32]) -> Result<Uploaded, &'static str> { self.stage_c2w_sgpr(words).map_err(|why| why.name()) }
     fn draw_end(&self) -> Option<(u64, u64)> { Some(self.pass_draw_end()) }
@@ -1160,6 +1219,11 @@ mod tests {
 
     thread_local! { static ORDER: RefCell<Vec<&'static str>> = const { RefCell::new(Vec::new()) }; }
 
+    /// What the close handed the slot walk (`SlotEnd`): the span's packets, the members, the write set, the streamout proof.
+    type EndSeen = (Vec<SpanPacket>, Vec<u64>, Result<Vec<(u64, u64)>, &'static str>, Result<(), &'static str>);
+
+    thread_local! { static ENDS: RefCell<Vec<EndSeen>> = const { RefCell::new(Vec::new()) }; }
+
     /// Notes one step of the close, in the order it ran.
     fn logged(step: &'static str) { ORDER.with_borrow_mut(|order| order.push(step)); }
 
@@ -1256,8 +1320,9 @@ mod tests {
         fn private(&self) -> bool { self.private }
         fn record(&self, _: prep::PassRecord<(), ()>, _: Option<BackingHold>, _: ProvenTarget) -> Result<(), &'static str> { logged("record"); Ok(()) }
         fn slots_available(&self) -> Result<(), &'static str> { self.slots_gone.map_or(Ok(()), Err) }
-        fn slot_walk(&mut self, resolve: &mut dyn FnMut(SlotClose<'_>) -> Result<(), &'static str>) -> Result<(), &'static str> {
+        fn slot_walk(&mut self, end: &SlotEnd<'_>, resolve: &mut dyn FnMut(SlotClose<'_>) -> Result<(), &'static str>) -> Result<(), &'static str> {
             logged("walk");
+            ENDS.with_borrow_mut(|ends| ends.push((end.packets.to_vec(), end.members.to_vec(), end.written.clone(), end.streamout)));
             resolve(SlotClose {
                 resolver: &mut super::super::close_resolver::RefuseAllResolver, settle: &mut Quiet, guest: &mut Guest::new(),
                 store: &LiveStore, map_gen: 1,
@@ -1328,13 +1393,15 @@ mod tests {
         pairs: Option<(u64, u64, Vec<u32>)>,
         /// The close's resolve refuses with this name.
         resolve_err: Option<&'static str>,
+        /// The target's proven planes (None: not proven).
+        planes: Option<crate::gpu::images::CheckedPlanes>,
     }
 
     impl Facts for FakeFacts {
         fn target(&self) -> Result<ProvenTarget, &'static str> {
             let key = ImageKey { base: 0x8000, format: vk::Format::D32_SFLOAT_S8_UINT, width: 96, height: 64, levels: 1, layers: 1,
                 ty3d: false, cube: false };
-            Ok(ProvenTarget { key, view_key: (key.format, vk::ImageViewType::TYPE_2D, 0, 0, 0, 0, [0; 4], 0), mip: 0, layer: 0, planes: None })
+            Ok(ProvenTarget { key, view_key: (key.format, vk::ImageViewType::TYPE_2D, 0, 0, 0, 0, [0; 4], 0), mip: 0, layer: 0, planes: self.planes })
         }
         fn clear_expected(&self) -> bool { self.clear }
         fn draw_reads(&mut self, _: u32, _: u64) -> Result<Vec<ReadKey>, &'static str> {
@@ -1383,12 +1450,15 @@ mod tests {
         saw_draws: Rc<Cell<usize>>,
         pairs: Option<(u64, u64, Vec<u32>)>,
         resolve_err: Option<&'static str>,
+        planes: Option<crate::gpu::images::CheckedPlanes>,
+        /// How many times the source was asked for facts.
+        asked: Rc<Cell<u32>>,
     }
 
     impl FakeSource {
         fn new() -> Self {
             Self { refuse: None, clear: true, lowered: Some(vec![(REG, 5)]), reads_err: false, saw_draws: Rc::default(), pairs: None,
-                resolve_err: None }
+                resolve_err: None, planes: None, asked: Rc::default() }
         }
     }
 
@@ -1396,10 +1466,11 @@ mod tests {
         fn facts(&self, win: &SealWindow, _: &mut dyn FnMut(Arc<seal::SpotPassCapture>) -> Result<BindInputs, &'static str>)
             -> Result<Box<dyn Facts>, &'static str>
         {
+            self.asked.set(self.asked.get() + 1);
             if let Some(why) = self.refuse { return Err(why); }
             Ok(Box::new(FakeFacts { key: sw_feed::PassKey { epoch: win.epoch, producer: win.producer, bind_serial: win.bind_serial },
                 clear: self.clear, lowered: self.lowered.clone(), reads_err: self.reads_err, appended: RefCell::default(),
-                saw_draws: self.saw_draws.clone(), pairs: self.pairs.clone(), resolve_err: self.resolve_err }))
+                saw_draws: self.saw_draws.clone(), pairs: self.pairs.clone(), resolve_err: self.resolve_err, planes: self.planes }))
         }
     }
 
@@ -1452,6 +1523,7 @@ mod tests {
         let _ = sw_feed::log::take();
         CLOSES.with_borrow_mut(Vec::clear);
         ORDER.with_borrow_mut(Vec::clear);
+        ENDS.with_borrow_mut(Vec::clear);
         guard
     }
 
@@ -1632,6 +1704,92 @@ mod tests {
         let trace = walk(&mut wcp, &mut port, &FakeSource::new(), &mem);
         assert_eq!(trace.executed.len(), 3);
         assert_eq!(totals(), (0, 0, 0, Vec::new()));
+    }
+
+    #[test]
+    fn off_adds_no_work_no_reads_no_facts_and_the_rows_stay_byte_equal() {
+        let _g = gate();
+        assert!(!armed());
+        // Off, the loop-top check never scans (the span's packet list is made by the scan, which only a bind runs), never
+        // reads a guest word and never asks for facts or a resolver.
+        let reads = Cell::new(0u32);
+        let counting = |_: u64| { reads.set(reads.get() + 1); Some(0u32) };
+        let mem = standard();
+        let source = FakeSource::new();
+        let mut wcp: WholeCp<Vec<u32>> = WholeCp::default();
+        let mut port = FakePort::new();
+        wcp.enter(BASE, mem.len() as u32);
+        for cur in (0..mem.len() as u64).map(|i| BASE + 4 * i) {
+            assert_eq!(wcp.step(&mut port, &source, cur, BASE + 4 * mem.len() as u64, &counting), Step::Go);
+        }
+        assert_eq!((reads.get(), source.asked.get()), (0, 0));
+        assert!(wcp.idle() && ENDS.with_borrow(Vec::is_empty) && ORDER.with_borrow(Vec::is_empty));
+        // The whole walk executes every packet as before and no row is made: the output is the same empty bytes it was, and
+        // a refusal name the close added never reaches a counter.
+        let trace = walk(&mut wcp, &mut port, &source, &mem);
+        assert_eq!(trace.executed.len(), 3);
+        let mut rows = String::new();
+        render_rows(&mut rows, "A", Some(1));
+        assert_eq!(rows.as_bytes(), b"");
+        assert_eq!(totals(), (0, 0, 0, Vec::new()));
+        assert!(port.restored.is_empty());
+    }
+
+    // ----- the settle span, the write set and streamout (items 1-3) -----
+
+    #[test]
+    fn the_scan_lists_every_packet_with_its_first_two_payload_words() {
+        let scan = scanned(&[state(7, 9), draw(), pkt(op::NOP, &[0x55]), vec![0x8000_0000]]);
+        let at = |i: u64| BASE + 4 * i;
+        assert_eq!(scan.packets, [
+            SpanPacket { at: at(0), header: state(7, 9)[0], first: 7, second: 9 },
+            SpanPacket { at: at(3), header: draw()[0], first: 3, second: 2 },
+            // One payload dword: the absent second is zero, never the next packet's header.
+            SpanPacket { at: at(6), header: pkt(op::NOP, &[0x55])[0], first: 0x55, second: 0 },
+            // A type 2 filler is one dword.
+            SpanPacket { at: at(8), header: 0x8000_0000, first: 0, second: 0 },
+        ]);
+        assert_eq!(scan.kinds.len(), scan.packets.len());
+        // A payload dword the CP cannot read is a window it cannot vouch for.
+        let mem = words(&[state(7, 9), draw()]);
+        let hole = |a: u64| if a == BASE + 8 { None } else { reader(&mem)(a) };
+        assert!(scan_interval(&hole, BASE, BASE + 4 * mem.len() as u64).broken);
+    }
+
+    #[test]
+    fn the_span_lists_the_packets_from_the_bind_to_the_last_member_or_nothing() {
+        let scan = scanned(&[state(1, 2), draw(), nop(), draw(), nop()]);
+        let (first, second) = (BASE + 12, BASE + 12 + 20);
+        assert_eq!((scan.packets[1].at, scan.packets[3].at), (first, second));
+        // Up to and including the last member; the packet after it is outside the span.
+        assert_eq!(span_packets(&scan.packets, &[first]), &scan.packets[..2]);
+        assert_eq!(span_packets(&scan.packets, &[first, second]), &scan.packets[..4]);
+        // A member the scan never met, a member out of order, and no member: nothing is listed.
+        assert!(span_packets(&scan.packets, &[first, BASE + 1]).is_empty());
+        assert!(span_packets(&scan.packets, &[second, first]).is_empty());
+        assert!(span_packets(&scan.packets, &[]).is_empty());
+        assert!(span_packets(&[], &[first]).is_empty());
+    }
+
+    #[test]
+    fn the_close_hands_the_walk_its_span_write_set_and_streamout_refusal() {
+        use crate::gpu::images::{CheckedPlanes, Plane};
+        let _g = gate();
+        // The target's planes are not proven (the fake's default): no write set, named.
+        let (steps, counts, _) = close_steps(|_, _| {});
+        assert_eq!(steps, CLOSE_ORDER);
+        assert_eq!(counts, vec![]);
+        let [(packets, members, written, streamout)] = <[EndSeen; 1]>::try_from(ENDS.take()).expect("one walk");
+        // The state packet and the one draw: from the bind to the last member.
+        assert_eq!((packets.iter().map(|p| p.at).collect::<Vec<_>>(), members), (vec![BASE, BASE + 12], vec![BASE + 12]));
+        assert_eq!(written, Err("slot_write_set_unproven"));
+        assert_eq!(streamout, Err("slot_streamout_unproven"));
+        // Proven planes: exactly the target's depth, stencil and HTILE ranges.
+        let range = |base, len| Plane::Range { base, len };
+        let planes = CheckedPlanes { depth: range(0x10_0000, 0x4000), stencil: Plane::Absent, htile: range(0x30_0000, 0x800) };
+        let _ = close_steps(|_, s| s.planes = Some(planes));
+        let [(_, _, written, _)] = <[EndSeen; 1]>::try_from(ENDS.take()).expect("one walk");
+        assert_eq!(written, Ok(vec![(0x10_0000, 0x4000), (0x30_0000, 0x800)]));
     }
 
     // ----- the close's order (fix 12) -----

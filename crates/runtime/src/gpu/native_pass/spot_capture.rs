@@ -1,6 +1,7 @@
 //! Producer evidence for one Spot light, before any command is consumed.
 use super::{BindTargets, Bounds, Memory, PassSlot, SPOT, dword, qword};
 use parking_lot::Mutex;
+use super::super::sw_feed;
 use std::{collections::{BTreeMap, BTreeSet, VecDeque}, sync::{Arc, OnceLock}};
 use std::sync::atomic::{AtomicU64, Ordering::{Acquire, Relaxed, Release}, fence};
 
@@ -243,7 +244,21 @@ impl SpotPassCapture {
     }
 }
 
+/// One closed Spot pass's place in its command buffer: the encoder's front cursor read at the bind hook (before the
+/// bind's packets) and at the fade-return hook (after the pass's last packet). The window `[bind, close)` is what the
+/// CP walks between its bind and its close. Both words are guest addresses in the encoder's command buffer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::gpu) struct SealWindow {
+    pub epoch: u64,
+    pub producer: u64,
+    pub bind_serial: u64,
+    pub cb: u64,
+    pub bind: u64,
+    pub close: u64,
+}
+
 struct OpenPass {
+    bind_cursor: Option<u64>,
     capture: SpotPassCapture,
     depth: Option<PairSlice>,
     companion: Option<PairSlice>,
@@ -264,6 +279,9 @@ struct Shard {
     epoch: u64,
     open: BTreeMap<u64, OpenPass>,
     closed: VecDeque<Arc<SpotPassCapture>>,
+    /// The encoder's front cursor at each closed pass's bind and close: the pass's window in its command buffer
+    /// (`SealWindow`), for the CP to find the pass's bind in its own stream.
+    windows: VecDeque<SealWindow>,
     viewport: VecDeque<Arc<ViewportWrite>>,
     counters: Counters,
     /// Producers that have seen an open or a close since arm. A producer runs one pass at a time, so only its
@@ -419,6 +437,44 @@ pub(in crate::gpu::native_pass) fn spot_pass(
         .cloned().ok_or(Refusal::PacketConsumedUnchecked)
 }
 
+/// The closed Spot passes of `epoch` whose bind cursor lies in `[lo, hi)`, sorted by bind cursor. A pass whose seal
+/// carries any refusal has no window (the CP never tries it), so this lists only passes the capture itself found whole.
+/// Takes each shard's lock without waiting (a busy shard contributes none: the pass runs old). Armed boots only.
+pub(in crate::gpu::native_pass) fn windows_in(epoch: u64, lo: u64, hi: u64) -> Vec<SealWindow> {
+    let Some(store) = STORE.get() else { return Vec::new() };
+    if !enabled(epoch) { return Vec::new(); }
+    let mut found = Vec::new();
+    for shard in &store.shards {
+        let Some(shard) = shard.try_lock() else { continue };
+        if shard.epoch != epoch { continue; }
+        found.extend(shard.windows.iter().filter(|w| w.epoch == epoch && lo <= w.bind && w.bind < hi).copied());
+    }
+    found.sort_by_key(|w| w.bind);
+    found
+}
+
+/// A guest submit of command buffers `buffers` (address, dwords): every pass of `epoch` still open whose bind lies in
+/// one of them is marked `spot_pass_unclosed` (its later close then yields no window) and returned once, for the
+/// caller to publish refused to 7B. Takes each shard's lock without waiting. Armed boots only.
+pub(in crate::gpu::native_pass) fn open_at_submit(epoch: u64, buffers: &[(u64, u32)]) -> Vec<sw_feed::PassKey> {
+    let Some(store) = STORE.get() else { return Vec::new() };
+    if !enabled(epoch) { return Vec::new(); }
+    let mut keys = Vec::new();
+    for shard in &store.shards {
+        let Some(mut shard) = shard.try_lock() else { continue };
+        if shard.epoch != epoch { continue; }
+        for (producer, pass) in shard.open.iter_mut() {
+            let Some(bind) = pass.bind_cursor else { continue };
+            if pass.capture.refusals.contains(&Refusal::SpotPassUnclosed) { continue; }
+            if buffers.iter().any(|&(addr, dwords)| addr <= bind && bind < addr + 4 * u64::from(dwords)) {
+                pass.capture.refuse(Refusal::SpotPassUnclosed);
+                keys.push(sw_feed::PassKey { epoch, producer: *producer, bind_serial: pass.capture.identity.bind_serial });
+            }
+        }
+    }
+    keys
+}
+
 /// The arming call: from `native_pass/report.rs`, when the capture window for `epoch` is armed with `view`.
 /// Passes that open afterwards record `view`; the window's counters and the in-flight classification restart.
 /// Does nothing when the capture is off.
@@ -514,6 +570,7 @@ pub(super) fn begin(epoch: u64, producer: u64, encoder: u64, serial: u64, memory
             return;
         }
         let mut open = OpenPass::new(identity);
+        open.bind_cursor = cb.and_then(|cb| Bounds::read(memory, cb).ok()).map(|b| b.cursor);
         open.capture.view = view;
         shard.counters.opens_seen += 1;
         shard.settled.insert(producer);
@@ -552,7 +609,7 @@ impl OpenPass {
         };
         if identity.generation.is_none() { capture.refuse(Refusal::SpotIdentityUnread); }
         Self {
-            capture, depth: None, companion: None, null_edge: false, owner_edge: false, colour_emit: None, colour: None, viewport_emit: false,
+            bind_cursor: None, capture, depth: None, companion: None, null_edge: false, owner_edge: false, colour_emit: None, colour: None, viewport_emit: false,
             viewport: None, bind_done: false, clear_done: false, pending_fill: None, raster_sources: None,
         }
     }
@@ -942,7 +999,20 @@ fn observe(
                 open.capture.refuse(Refusal::SpotIdentityUnread);
             }
             open.close(site);
+            let close_cursor = Bounds::read(memory, cb).ok().map(|b| b.cursor);
             let pass = shard.open.remove(&producer).unwrap();
+            if let (Some(bind), Some(close)) = (pass.bind_cursor, close_cursor)
+                && bind <= close && pass.capture.refusals.is_empty()
+            {
+                if shard.windows.len() == RETAINED { shard.windows.pop_front(); }
+                shard.windows.push_back(SealWindow { epoch: identity.epoch, producer, bind_serial: identity.bind_serial, cb, bind, close });
+            }
+            // The 7B feed (producer side, at the seal): whole, or refused by the capture's first refusal.
+            let key = sw_feed::PassKey { epoch: identity.epoch, producer, bind_serial: identity.bind_serial };
+            match pass.capture.refusals.first() {
+                None => sw_feed::publish_pass(key),
+                Some(why) => sw_feed::publish_refused(key, why.name()),
+            }
             shard.publish(pass, true);
             shard.counters.closes += 1;
         }

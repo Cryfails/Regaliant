@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use super::desc;
 pub(crate) mod clip;
+mod sw_feed;
 mod compare;
 pub(in crate::gpu) mod setters;
 pub(crate) mod fault;

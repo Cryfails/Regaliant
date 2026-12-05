@@ -1273,6 +1273,12 @@ fn poll_control(path: &Path, state: &mut ControlPoll) {
                 } else {
                     info!("status at flip {flip}:\n{}{}", thread_summary(), hle::libs::agc_cmd::emit_status());
                 }
+                // Native frame: the cumulative NFRAME rows (whole-boot totals), one log line each.
+                if gpu::native_frame::selected() {
+                    for row in gpu::native_frame::status_rows() {
+                        info!("{row}");
+                    }
+                }
                 Ok(())
             }
             "flightrec" => {

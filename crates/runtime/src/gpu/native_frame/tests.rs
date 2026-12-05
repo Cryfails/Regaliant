@@ -1,0 +1,943 @@
+//! Tests of the native reader: no game, no GPU; a sparse memory and hand-built PM4 streams.
+
+use super::effects::{Host, LabelBook, SparseHost};
+use super::reader::Reader;
+use super::regs::{CTX_BASE, Space};
+use super::trace::{self, SharedBuf, TraceWriter};
+use super::{Counts, FlipSink, QueueWindow, Skips, WindowEnd, name, render_rows};
+use crate::hle::libs::agc_cmd::{DS_MAGIC, op, pop};
+use parking_lot::Mutex;
+use std::sync::Arc;
+
+const BASE: u64 = 0x4_0000_0000;
+
+fn pkt(opcode: u32, payload: &[u32]) -> Vec<u32> {
+    let mut v = vec![(3 << 30) | (((payload.len() as u32) - 1) << 16) | (opcode << 8)];
+    v.extend_from_slice(payload);
+    v
+}
+
+fn private(operation: u32, args: &[u32]) -> Vec<u32> {
+    let mut payload = vec![DS_MAGIC, operation];
+    payload.extend_from_slice(args);
+    pkt(op::NOP, &payload)
+}
+
+fn lo(a: u64) -> u32 {
+    a as u32
+}
+
+fn hi(a: u64) -> u32 {
+    (a >> 32) as u32
+}
+
+fn indirect(addr: u64, size: u32, chain: bool) -> Vec<u32> {
+    pkt(op::INDIRECT_BUFFER, &[lo(addr), hi(addr), size | if chain { 1 << 20 } else { 0 }])
+}
+
+fn wait_eq(addr: u64, value: u32) -> Vec<u32> {
+    pkt(op::WAIT_REG_MEM, &[(1 << 4) | 3, lo(addr), hi(addr), value, 0xFFFF_FFFF, 10])
+}
+
+fn write_label(addr: u64, value: u32) -> Vec<u32> {
+    pkt(op::WRITE_DATA, &[5 << 8, lo(addr), hi(addr), value])
+}
+
+fn release(addr: u64, data: u64, data_sel: u32, int_sel: u32, ctx: u32) -> Vec<u32> {
+    pkt(op::RELEASE_MEM, &[0, (data_sel << 29) | (int_sel << 24), lo(addr), hi(addr), lo(data), hi(data), ctx])
+}
+
+fn cat(parts: &[Vec<u32>]) -> Vec<u32> {
+    parts.iter().flatten().copied().collect()
+}
+
+struct Rig {
+    host: Arc<SparseHost>,
+    reader: Reader,
+    next: u64,
+}
+
+impl Rig {
+    fn new() -> Rig {
+        Self::named("gpu-gfx", crate::gpu::GFX)
+    }
+
+    fn named(name: &str, queue: u32) -> Rig {
+        let host = Arc::new(SparseHost::new());
+        let reader = Reader::new(name, queue, queue != crate::gpu::GFX, host.clone(), Arc::new(LabelBook::default()));
+        Rig { host, reader, next: BASE }
+    }
+
+    /// Places a buffer in memory (page aligned) and returns its address.
+    fn place(&mut self, words: &[u32]) -> u64 {
+        let at = self.next;
+        self.host.put(at, words);
+        self.next += (4 * words.len() as u64 + 0x1FFF) & !0xFFF;
+        at
+    }
+
+    fn run(&mut self, words: &[u32]) {
+        let at = self.place(words);
+        self.reader.run(at, words.len() as u32);
+    }
+
+    fn counts(&self) -> Counts {
+        self.reader.counts
+    }
+
+    fn skip(&self, n: &str) -> u64 {
+        self.reader.skips.count(n)
+    }
+}
+
+#[test]
+fn native_frame_every_opcode_class_is_counted() {
+    let mut rig = Rig::new();
+    let label = BASE + 0x8_0000;
+    let src = BASE + 0x9_0000;
+    let dst = BASE + 0x9_1000;
+    rig.host.put(src, &[1, 2, 3, 4]);
+    let stream = cat(&[
+        pkt(op::NOP, &[0]),
+        pkt(op::SET_CONTEXT_REG, &[0x10, 0xAAAA, 0xBBBB]),
+        pkt(op::SET_SH_REG, &[0x20, 0xCCCC]),
+        pkt(op::SET_UCONFIG_REG, &[0x30, 0xDDDD]),
+        pkt(op::INDEX_TYPE, &[1]),
+        pkt(op::INDEX_BASE, &[lo(BASE), hi(BASE)]),
+        pkt(op::INDEX_BUFFER_SIZE, &[64]),
+        pkt(op::NUM_INSTANCES, &[3]),
+        pkt(op::SET_BASE, &[1, lo(BASE), hi(BASE)]),
+        pkt(op::SET_BASE, &[2, lo(BASE), hi(BASE)]),
+        // The eight draw forms and the private multi-instanced draw.
+        pkt(op::DRAW_INDEX_2, &[0, 0, 0, 6, 0]),
+        pkt(op::DRAW_INDEX_AUTO, &[3, 0]),
+        pkt(op::DRAW_INDEX_OFFSET_2, &[0, 0, 6, 0]),
+        pkt(op::DRAW_INDEX_MULTI_AUTO, &[0, 0, 0]),
+        pkt(op::DRAW_INDIRECT, &[0, 0, 0, 0]),
+        pkt(op::DRAW_INDEX_INDIRECT, &[0, 0, 0, 0]),
+        pkt(op::DRAW_INDIRECT_MULTI, &[0, 0, 0, 0, 0, 0, 0, 0]),
+        pkt(op::DRAW_INDEX_INDIRECT_MULTI, &[0, 0, 0, 0, 0, 0, 0, 0]),
+        private(pop::DRAW_INDEX_MULTI_INSTANCED, &[1, 0, 0, 0, 0, 1, 0]),
+        pkt(op::DISPATCH_DIRECT, &[1, 1, 1, 1]),
+        pkt(op::DISPATCH_INDIRECT, &[0, 0]),
+        pkt(op::EVENT_WRITE, &[0x14]),
+        pkt(op::ACQUIRE_MEM, &[0, 0, 0, 0, 0, 0]),
+        write_label(label, 7),
+        release(label + 8, 9, 1, 0, 0),
+        release(label + 16, 0, 3, 0, 0),
+        release(label + 24, 0, 0, 2, 5),
+        wait_eq(label, 7),
+        pkt(op::COPY_DATA, &[(2) | (5 << 8), lo(src), hi(src), lo(dst), hi(dst)]),
+        pkt(op::DMA_DATA, &[0, lo(src), hi(src), lo(dst + 0x100), hi(dst + 0x100), 16]),
+        pkt(op::DMA_DATA, &[2 << 29, 0xAB, 0, lo(dst + 0x200), hi(dst + 0x200), 32]),
+        private(pop::FLIP, &[1, 0, 0, 0, 0]),
+        private(pop::PUSH_MARKER, &[0, 0x6968]),
+        private(pop::POP_MARKER, &[]),
+        private(pop::WORKLOADS_ACTIVE, &[0, 0]),
+    ]);
+    rig.run(&stream);
+    let c = rig.counts();
+    assert_eq!(c.draws, 9, "eight packet forms and the multi-instanced private draw");
+    assert_eq!((c.draw_index_2, c.draw_index_auto, c.draw_index_offset_2, c.draw_multi_auto), (1, 1, 1, 1));
+    assert_eq!((c.draw_indirect, c.draw_index_indirect, c.draw_indirect_multi, c.draw_index_indirect_multi, c.draw_multi_instanced), (1, 1, 1, 1, 1));
+    assert_eq!(c.indirect_draws, 4);
+    assert_eq!((c.dispatches, c.indirect_dispatches), (2, 1));
+    assert_eq!(c.events, 2);
+    assert_eq!(c.write_data, 1);
+    assert_eq!(c.release_mem, 3);
+    assert_eq!(c.timestamps, 1);
+    assert_eq!(c.eop_interrupts, 1);
+    assert_eq!(rig.host.eops.load(std::sync::atomic::Ordering::Relaxed), 1);
+    assert_eq!(rig.host.last_eop_ctx.load(std::sync::atomic::Ordering::Relaxed), 5);
+    assert_eq!(c.labels, 2, "one WRITE_DATA label and one RELEASE_MEM data write");
+    assert_eq!(c.waits, 1);
+    assert_eq!(c.copy_data, 1);
+    assert_eq!((c.copies, c.fills), (2, 1), "COPY_DATA and the copying DMA_DATA, and the fill");
+    assert_eq!(c.dma_data, 2);
+    assert_eq!(c.flips, 1);
+    assert_eq!(rig.host.flips.load(std::sync::atomic::Ordering::Relaxed), 1);
+    assert_eq!(c.packets, stream_packets(&stream));
+    assert!(rig.reader.skips.is_empty(), "nothing refused: {:?}", rig.reader.skips);
+    // Effects: the registers, the labels, the copy and the fill.
+    assert_eq!(rig.reader.reg(Space::Ctx, 0x10), 0xAAAA);
+    assert_eq!(rig.reader.reg(Space::Ctx, 0x11), 0xBBBB);
+    assert_eq!(rig.reader.reg(Space::Sh, 0x20), 0xCCCC);
+    assert_eq!(rig.reader.reg(Space::Uc, 0x30), 0xDDDD);
+    assert_eq!(rig.reader.reg(Space::Uc, crate::hle::libs::agc_cmd::REG_VGT_INDEX_TYPE), 1);
+    assert_eq!(rig.host.get(label), 7);
+    assert_eq!(rig.host.get(label + 8), 9);
+    assert_ne!(rig.host.rd64(label + 16), 0, "the timestamp is the clock");
+    assert_eq!(rig.host.get(dst), 1);
+    assert_eq!(rig.host.get(dst + 0x100 + 12), 4);
+    assert_eq!(rig.host.get(dst + 0x200), 0xAB);
+    assert_eq!(rig.host.get(dst + 0x200 + 28), 0xAB);
+    assert_eq!(rig.host.get(dst + 0x200 + 32), 0);
+    assert_eq!(rig.reader.release_kinds[(1 * 8) as usize], 1);
+    assert_eq!(rig.reader.release_kinds[(0 * 8 + 2) as usize], 1);
+}
+
+/// Packets in a stream the way the walk counts them (type-3, no header-only NOP).
+fn stream_packets(words: &[u32]) -> u64 {
+    let (mut i, mut n) = (0usize, 0u64);
+    while i < words.len() {
+        let h = words[i];
+        let count = (h >> 16) & 0x3FFF;
+        assert_eq!(h >> 30, 3);
+        n += 1;
+        i += count as usize + 2;
+    }
+    n
+}
+
+#[test]
+fn native_frame_wait_on_a_label_written_earlier_in_the_stream_passes() {
+    let mut rig = Rig::new();
+    let label = BASE + 0x8_0000;
+    rig.host.set_wait_budget(std::time::Duration::from_millis(50));
+    let stream = cat(&[write_label(label, 0x55), wait_eq(label, 0x55), pkt(op::DRAW_INDEX_AUTO, &[3, 0])]);
+    rig.run(&stream);
+    assert_eq!(rig.counts().waits, 1);
+    assert_eq!(rig.counts().draws, 1, "the walk went on past the wait");
+    assert_eq!(rig.skip(name::WAIT_TIMEOUT) + rig.skip(name::WAIT_SHADER_WORD), 0);
+    // A 64-bit wait on a RELEASE_MEM label.
+    let l2 = label + 0x40;
+    let wide = pkt(op::WAIT_REG_MEM64, &[(1 << 4) | 5, lo(l2), hi(l2), 0x1234, 0, 0xFFFF_FFFF, 0, 10]);
+    rig.run(&cat(&[release(l2, 0x1234, 2, 0, 0), wide]));
+    assert_eq!(rig.counts().waits, 2);
+    assert_eq!(rig.skip(name::WAIT_TIMEOUT) + rig.skip(name::WAIT_SHADER_WORD), 0);
+}
+
+#[test]
+fn native_frame_wait_that_does_not_pass_is_refused_by_name() {
+    let mut rig = Rig::new();
+    let known = BASE + 0x8_0000;
+    let never = BASE + 0x8_0100;
+    // The known label holds another value; the other word nothing ever wrote.
+    let stream = cat(&[write_label(known, 1), wait_eq(known, 2), wait_eq(never, 9), pkt(op::DRAW_INDEX_AUTO, &[3, 0])]);
+    rig.run(&stream);
+    assert_eq!(rig.skip(name::WAIT_TIMEOUT), 1, "a word a reader queue wrote");
+    assert_eq!(rig.skip(name::WAIT_SHADER_WORD), 1, "a word no reader queue wrote");
+    assert_eq!(rig.counts().draws, 1, "the frame goes on");
+    assert_eq!(rig.counts().waits, 2);
+    assert!(rig.reader.stops.is_empty());
+}
+
+#[test]
+fn native_frame_wait_passes_when_another_thread_writes_the_label() {
+    let mut rig = Rig::new();
+    let label = BASE + 0x8_0000;
+    rig.host.set_wait_budget(std::time::Duration::from_secs(5));
+    let host = rig.host.clone();
+    let writer = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        host.wr32(label, 77);
+    });
+    rig.run(&cat(&[wait_eq(label, 77)]));
+    writer.join().unwrap();
+    assert_eq!(rig.skip(name::WAIT_TIMEOUT) + rig.skip(name::WAIT_SHADER_WORD), 0);
+    assert!(rig.counts().wait_ns > 0);
+}
+
+#[test]
+fn native_frame_wait_on_a_register_is_evaluated_against_the_register_file() {
+    let mut rig = Rig::new();
+    let reg_addr = CTX_BASE + 4 * 7;
+    let mut rig_stream = vec![];
+    rig_stream.extend(pkt(op::SET_CONTEXT_REG, &[7, 0x42]));
+    // Register space (bits 4-5 of the control are 0): the value matches, then does not.
+    rig_stream.extend(pkt(op::WAIT_REG_MEM, &[3, reg_addr, 0, 0x42, 0xFFFF_FFFF, 1]));
+    rig_stream.extend(pkt(op::WAIT_REG_MEM, &[3, reg_addr, 0, 0x43, 0xFFFF_FFFF, 1]));
+    rig.run(&rig_stream);
+    assert_eq!(rig.counts().waits, 2);
+    assert_eq!(rig.skip(name::WAIT_REG_UNMATCHED), 1);
+}
+
+#[test]
+fn native_frame_unknown_opcode_with_known_length_is_skipped_by_name() {
+    let mut rig = Rig::new();
+    let stream = cat(&[pkt(0x7E, &[1, 2, 3]), pkt(0x7E, &[1]), pkt(0x6F, &[9, 9]), pkt(op::DISPATCH_DIRECT, &[1, 1, 1, 1])]);
+    rig.run(&stream);
+    assert_eq!(rig.skip(name::UNKNOWN_OP_PREFIX), 3);
+    assert_eq!(rig.reader.skips.unknown_ops(), 3);
+    assert_eq!(rig.counts().dispatches, 1, "the walk went on at the next packet");
+    assert!(rig.reader.stops.is_empty(), "an unknown opcode with a known length is not a stop");
+    let mut named = std::collections::BTreeMap::new();
+    rig.reader.skips.add_into(&mut named);
+    assert_eq!(named.get("unknown_op_0x7e"), Some(&2));
+    assert_eq!(named.get("unknown_op_0x6f"), Some(&1));
+}
+
+#[test]
+fn native_frame_a_header_with_no_known_length_is_a_stop() {
+    let mut rig = Rig::new();
+    // A type-1 header: no length. The draw before it is counted, the one after it is not reached.
+    let stream = cat(&[pkt(op::DRAW_INDEX_AUTO, &[3, 0]), vec![0x4000_0000], pkt(op::DRAW_INDEX_AUTO, &[3, 0])]);
+    rig.run(&stream);
+    assert_eq!(rig.counts().draws, 1);
+    assert_eq!(rig.reader.stops, vec![name::STOP_BAD_HEADER]);
+    // The next buffer is read again (a stop ends the walk, not the reader).
+    rig.run(&pkt(op::DRAW_INDEX_AUTO, &[3, 0]));
+    assert_eq!(rig.counts().draws, 2);
+}
+
+#[test]
+fn native_frame_unreadable_stream_is_a_stop_by_name() {
+    // A packet reaching past the guest's address space.
+    let mut rig = Rig::new();
+    let at = rig.place(&cat(&[pkt(op::DRAW_INDEX_AUTO, &[3, 0]), pkt(op::DRAW_INDEX_2, &[0, 0, 0, 6, 0])]));
+    // The buffer ends inside the second packet, whose header claims more dwords than the guest's space holds.
+    rig.host.set_limits(at + 4 * 5, u64::MAX);
+    rig.reader.run(at, 3 + 2);
+    assert_eq!(rig.counts().draws, 1);
+    assert_eq!(rig.reader.stops, vec![name::STOP_PACKET_OVERRUN]);
+
+    // A command buffer that is not mapped.
+    let mut rig = Rig::new();
+    let at = rig.place(&pkt(op::DRAW_INDEX_AUTO, &[3, 0]));
+    rig.host.set_limits(u64::MAX, at);
+    rig.reader.run(at, 3);
+    assert_eq!(rig.reader.stops, vec![name::STOP_BUFFER_UNREADABLE]);
+    assert_eq!(rig.counts().packets, 0);
+
+    // The target of an indirect buffer that is not mapped: nested and chained.
+    for chain in [false, true] {
+        let mut rig = Rig::new();
+        let target = BASE + 0x20_0000;
+        let at = rig.place(&cat(&[pkt(op::DRAW_INDEX_AUTO, &[3, 0]), indirect(target, 8, chain)]));
+        rig.host.set_limits(u64::MAX, target);
+        rig.reader.run(at, 3 + 4);
+        assert_eq!(rig.counts().draws, 1);
+        assert_eq!(rig.reader.stops, vec![name::STOP_INDIRECT_UNREADABLE], "chain {chain}");
+    }
+}
+
+#[test]
+fn native_frame_indirect_buffers_are_followed_nested_and_chained() {
+    let mut rig = Rig::new();
+    let nested_words = cat(&[pkt(op::DISPATCH_DIRECT, &[1, 1, 1, 1]), pkt(op::DRAW_INDEX_AUTO, &[3, 0])]);
+    let nested = rig.place(&nested_words);
+    let tail_words = cat(&[pkt(op::DRAW_INDEX_AUTO, &[3, 0]), pkt(op::DRAW_INDEX_AUTO, &[3, 0])]);
+    let tail = rig.place(&tail_words);
+    let head = cat(&[
+        pkt(op::DRAW_INDEX_AUTO, &[3, 0]),
+        indirect(nested, nested_words.len() as u32, false),
+        pkt(op::DRAW_INDEX_AUTO, &[3, 0]),
+        indirect(tail, tail_words.len() as u32, true),
+        // Never reached: the chain replaces the rest of this buffer.
+        pkt(op::DRAW_INDEX_AUTO, &[3, 0]),
+    ]);
+    rig.run(&head);
+    let c = rig.counts();
+    // head: draw, nested (dispatch + draw), draw, chain (2 draws); the draw after the chain is not walked.
+    assert_eq!(c.draws, 1 + 1 + 1 + 2);
+    assert_eq!(c.dispatches, 1);
+    assert_eq!(c.packets, 1 + 1 + 2 + 1 + 1 + 2, "the indirect-buffer packets count too");
+    assert!(rig.reader.stops.is_empty(), "{:?}", rig.reader.stops);
+}
+
+#[test]
+fn native_frame_a_broken_indirect_chain_is_a_stop() {
+    let mut rig = Rig::new();
+    // The target is outside guest memory for a live host; the sparse host maps everything, so break the chain by depth.
+    let me = rig.next;
+    rig.next += 0x1000;
+    // A buffer that calls itself, nested: the nesting limit stops it.
+    rig.host.put(me, &cat(&[indirect(me, 4, false)]));
+    rig.reader.run(me, 4);
+    assert_eq!(rig.reader.stops, vec![name::STOP_INDIRECT_DEPTH]);
+}
+
+#[test]
+fn native_frame_cond_exec_skips_when_the_word_is_zero() {
+    let mut rig = Rig::new();
+    let w = BASE + 0x8_0000;
+    // COND_EXEC: address, then 2 dwords reserved, then the count of dwords to skip.
+    let skip_pkt = |addr: u64| pkt(op::COND_EXEC, &[lo(addr), hi(addr), 0, 6]);
+    let stream = cat(&[skip_pkt(w), pkt(op::DRAW_INDEX_AUTO, &[3, 0]), pkt(op::DRAW_INDEX_AUTO, &[3, 0]), pkt(op::DISPATCH_DIRECT, &[1, 1, 1, 1])]);
+    // Zero: the next 6 dwords (the two draws, 3 each) are skipped.
+    rig.host.put(w, &[0]);
+    rig.run(&stream);
+    assert_eq!(rig.counts().draws, 0, "the packets covered by the skip are not walked");
+    assert_eq!(rig.counts().dispatches, 1);
+    // Non-zero: nothing skipped.
+    let mut rig = Rig::new();
+    rig.host.put(w, &[1]);
+    rig.run(&stream);
+    assert_eq!(rig.counts().draws, 2);
+    assert_eq!(rig.counts().dispatches, 1);
+}
+
+#[test]
+fn native_frame_register_pairs_and_context_state_packets() {
+    let mut rig = Rig::new();
+    let table = BASE + 0xA_0000;
+    rig.host.put(table, &[5, 0x111, 6, 0x222]);
+    let stream = cat(&[
+        pkt(op::LOAD_CONTEXT_REG_INDEX, &[lo(table), hi(table), 2]),
+        private(pop::CONTEXT_STATE, &[1]), // push
+        pkt(op::SET_CONTEXT_REG, &[5, 0x999]),
+        private(pop::CONTEXT_STATE, &[2]), // pop
+        pkt(op::SET_SH_REG, &[9, 0x77]),
+        private(pop::ACB_RESET, &[0]),
+    ]);
+    rig.run(&stream);
+    assert_eq!(rig.reader.reg(Space::Ctx, 5), 0x111, "the pop restored the loaded value");
+    assert_eq!(rig.reader.reg(Space::Ctx, 6), 0x222);
+    assert_eq!(rig.reader.reg(Space::Sh, 9), 0, "ACB_RESET cleared the SH registers");
+    rig.run(&cat(&[private(pop::CONTEXT_STATE, &[2])]));
+    assert_eq!(rig.skip(name::CONTEXT_POP_EMPTY), 1);
+}
+
+/// What the sink was called with: (ordinal, address, width, height, format).
+type FlipCall = (u64, u64, u32, u32, u32);
+
+#[derive(Default)]
+struct Catch(Mutex<Vec<FlipCall>>);
+
+impl FlipSink for Catch {
+    fn flip(&self, ordinal: u64, address: u64, width: u32, height: u32, format: u32) {
+        self.0.lock().push((ordinal, address, width, height, format));
+    }
+}
+
+#[test]
+fn native_frame_a_flip_reaches_the_flip_sink() {
+    let mut rig = Rig::new();
+    let sink = Arc::new(Catch::default());
+    rig.reader.sink = Some(sink.clone());
+    rig.run(&cat(&[private(pop::FLIP, &[1, 2, 0, 0x55, 0]), private(pop::FLIP, &[1, 3, 0, 0x66, 0])]));
+    let got = sink.0.lock().clone();
+    assert_eq!(got.len(), 2);
+    assert_eq!((got[0].0, got[1].0), (1, 2), "ordinals count flips from 1");
+    assert_eq!((got[0].2, got[0].3), (1920, 1080));
+    assert_eq!(got[0].4, 0, "the format code");
+    assert_ne!(got[0].1, got[1].1, "each flip names its own display buffer");
+    assert_eq!(rig.host.flip_log.lock().as_slice(), &[(1, 2, 0x55), (1, 3, 0x66)]);
+    // A flip the port refuses is a refusal by name, not a flip.
+    let mut rig = Rig::new();
+    let sink = Arc::new(Catch::default());
+    rig.reader.sink = Some(sink.clone());
+    rig.host.fail_flips(&[0x8029_0004u32 as i32]);
+    rig.run(&private(pop::FLIP, &[1, 2, 0, 0, 0]));
+    assert_eq!(rig.skip(name::FLIP_FAILED), 1);
+    assert!(sink.0.lock().is_empty());
+    assert_eq!(rig.counts().flips, 1, "the packet is counted");
+}
+
+#[test]
+fn native_frame_a_full_flip_queue_waits_then_refuses_by_name() {
+    let mut rig = Rig::new();
+    let full = super::effects::ERR_FLIP_QUEUE_FULL;
+    rig.host.set_wait_budget(std::time::Duration::from_millis(100));
+    rig.host.fail_flips(&[full, full, full]);
+    rig.run(&private(pop::FLIP, &[1, 0, 0, 0, 0]));
+    assert_eq!(rig.skip(name::FLIP_QUEUE_FULL_TIMEOUT), 0, "the queue drained within the budget");
+    assert_eq!(rig.host.flips.load(std::sync::atomic::Ordering::Relaxed), 1);
+}
+
+#[test]
+fn native_frame_display_buffer_wait_ends_when_the_buffer_is_free() {
+    let mut rig = Rig::new();
+    rig.host.set_wait_budget(std::time::Duration::from_millis(200));
+    rig.host.set_display_busy(1, 4, 3);
+    rig.run(&private(pop::WAIT_SAFE_FOR_RENDERING, &[1, 4]));
+    assert_eq!(rig.counts().display_waits, 1);
+    assert_eq!(rig.skip(name::DISPLAY_BUFFER_WAIT_TIMEOUT), 0);
+    rig.host.set_display_busy(1, 5, 1_000_000);
+    rig.host.set_wait_budget(std::time::Duration::from_millis(20));
+    rig.run(&private(pop::WAIT_SAFE_FOR_RENDERING, &[1, 5]));
+    assert_eq!(rig.skip(name::DISPLAY_BUFFER_WAIT_TIMEOUT), 1);
+}
+
+#[test]
+fn native_frame_refusals_of_the_memory_packets_are_named() {
+    let mut rig = Rig::new();
+    let stream = cat(&[
+        pkt(op::WRITE_DATA, &[7 << 8, 0x1000, 0, 1]),
+        pkt(op::COPY_DATA, &[3 | (5 << 8), 0, 0, lo(BASE), hi(BASE)]),
+        pkt(op::COPY_DATA, &[0 | (3 << 8), 0, 0, lo(BASE), hi(BASE)]),
+        release(BASE + 0x100, 0, 7, 0, 0),
+        private(pop::LOD_STATS, &[lo(BASE), hi(BASE), 0x1000, 0]),
+        private(99, &[]),
+        pkt(op::SET_CONFIG_REG, &[0, 0]),
+        pkt(op::SET_SH_REG_OFFSET, &[0, 0]),
+    ]);
+    rig.run(&stream);
+    assert_eq!(rig.skip("write_data_dst_"), 1);
+    assert_eq!(rig.skip("copy_data_src_"), 1);
+    assert_eq!(rig.skip("copy_data_dst_"), 1);
+    assert_eq!(rig.skip(name::RELEASE_MEM_GDS_DATA), 1);
+    assert_eq!(rig.skip(name::LOD_STATS_NOT_WRITTEN), 1);
+    assert_eq!(rig.skip(name::UNKNOWN_PRIVATE_PREFIX), 1);
+    assert_eq!(rig.skip(name::SET_CONFIG_REG), 1);
+    assert_eq!(rig.skip(name::SET_SH_REG_OFFSET), 1);
+    let mut named = std::collections::BTreeMap::new();
+    rig.reader.skips.add_into(&mut named);
+    assert_eq!(named.get("write_data_dst_7"), Some(&1));
+    assert_eq!(named.get("unknown_private_op_99"), Some(&1));
+}
+
+#[test]
+fn native_frame_predicated_draws_are_counted_and_named() {
+    let mut rig = Rig::new();
+    let mut draw = pkt(op::DRAW_INDEX_AUTO, &[3, 0]);
+    draw[0] |= 1;
+    rig.run(&cat(&[draw.clone(), pkt(op::SET_PREDICATION, &[1 << 16, lo(BASE), hi(BASE), 4]), draw]));
+    assert_eq!(rig.counts().draws, 2);
+    assert_eq!(rig.skip(name::PREDICATION_NOT_APPLIED), 1, "only the draw after SET_PREDICATION");
+}
+
+#[test]
+fn native_frame_type0_and_filler_packets_are_not_packets() {
+    let mut rig = Rig::new();
+    // Type 0: base register + (count + 1) values (here count 1: two values); a type-2 filler.
+    let type0 = vec![(0 << 30) | (1 << 16) | 0x100, 1, 2];
+    let stream = cat(&[type0, vec![2 << 30], vec![(3 << 30) | (0x3FFF << 16)], pkt(op::DISPATCH_DIRECT, &[1, 1, 1, 1])]);
+    rig.run(&stream);
+    assert_eq!(rig.counts().packets, 1);
+    assert_eq!(rig.counts().dispatches, 1);
+    assert_eq!(rig.skip(name::TYPE0_PACKET), 1);
+}
+
+#[test]
+fn native_frame_a_submission_counts_its_buffers_and_the_busy_time() {
+    let mut rig = Rig::new();
+    let a = rig.place(&pkt(op::DRAW_INDEX_AUTO, &[3, 0]));
+    let b = rig.place(&pkt(op::DISPATCH_DIRECT, &[1, 1, 1, 1]));
+    rig.reader.run_submission(&[(a, 3), (b, 5)]);
+    assert_eq!(rig.counts().submits, 1);
+    assert_eq!((rig.counts().draws, rig.counts().dispatches), (1, 1));
+}
+
+#[test]
+fn native_frame_rows_have_a_stable_token_order() {
+    let mut c = Counts::default();
+    c.packets = 100;
+    c.draws = 9;
+    c.dispatches = 4;
+    c.indirect_draws = 3;
+    c.indirect_dispatches = 1;
+    c.copies = 5;
+    c.fills = 2;
+    c.labels = 7;
+    c.waits = 6;
+    c.flips = 2;
+    c.submits = 11;
+    c.busy_ns = 4_000_000;
+    let mut skips = Skips::default();
+    skips.note_detail(name::UNKNOWN_OP_PREFIX, 0x45);
+    skips.note_detail(name::UNKNOWN_OP_PREFIX, 0x45);
+    skips.note(name::WAIT_TIMEOUT);
+    let mut acb = c;
+    acb.busy_ns = 1_000_000;
+    let end = WindowEnd {
+        label: "A".into(),
+        epoch: 3,
+        intervals: 128,
+        flips: 2,
+        queues: vec![
+            QueueWindow { queue: "acb0x50".into(), counts: acb, skips: Skips::default() },
+            QueueWindow { queue: "gfx".into(), counts: c, skips },
+        ],
+        stops: vec![("gfx".into(), name::STOP_BAD_HEADER.into())],
+    };
+    let rows = render_rows(&end);
+    // The graphics queue first.
+    assert!(rows[0].starts_with(
+        "NFRAME READ queue=gfx packets=100 draws=9 dispatches=4 indirect_draws=3 indirect_dispatches=1 copies=5 fills=2 labels=7 waits=6 flips=2 submits=11 ms_per_flip=2.000 wait_ms=0.000 "
+    ), "{}", rows[0]);
+    assert!(rows[1].starts_with("NFRAME READ queue=acb0x50 packets=100 "), "{}", rows[1]);
+    assert!(rows[1].contains(" ms_per_flip=0.500 "), "{}", rows[1]);
+    assert_eq!(rows[2], "NFRAME SKIP name=unknown_op_0x45 count=2");
+    assert_eq!(rows[3], "NFRAME SKIP name=wait_timeout count=1");
+    assert_eq!(rows[4], "NFRAME STOP name=bad_packet_header queue=gfx");
+    assert_eq!(rows[5], "NFRAME WINDOW flips=2 unknown_ops=2 skips=3 stops=1 label=A epoch=3 intervals=128");
+    assert_eq!(rows.len(), 6);
+    // The appended tokens come after ms_per_flip, in a fixed order.
+    let tokens: Vec<&str> = rows[0].split(' ').skip(2).map(|t| t.split('=').next().unwrap()).collect();
+    assert_eq!(
+        tokens,
+        [
+            "queue", "packets", "draws", "dispatches", "indirect_draws", "indirect_dispatches", "copies", "fills", "labels", "waits", "flips", "submits", "ms_per_flip", "wait_ms",
+            "draw_index_2", "draw_index_auto", "draw_index_offset_2", "draw_multi_auto", "draw_indirect", "draw_index_indirect", "draw_indirect_multi",
+            "draw_index_indirect_multi", "draw_multi_instanced", "release_mem", "eop_interrupts", "timestamps", "write_data", "copy_data", "dma_data", "events", "display_waits"
+        ]
+    );
+}
+
+#[test]
+fn native_frame_trace_replays_to_the_same_counts() {
+    let buf = SharedBuf::default();
+    let writer = Arc::new(TraceWriter::with_writer(Box::new(buf.clone())).unwrap());
+    writer.set_active(true);
+    let mut rig = Rig::new();
+    rig.reader.trace = Some(writer.clone());
+    let label = BASE + 0x8_0000;
+    let nested_words = cat(&[pkt(op::DISPATCH_DIRECT, &[1, 1, 1, 1]), write_label(label, 3)]);
+    let nested = rig.place(&nested_words);
+    let tail_words = pkt(op::DRAW_INDEX_AUTO, &[3, 0]);
+    let tail = rig.place(&tail_words);
+    let top = cat(&[
+        pkt(op::SET_SH_REG, &[1, 2]),
+        indirect(nested, nested_words.len() as u32, false),
+        wait_eq(label, 3),
+        pkt(op::DRAW_INDEX_AUTO, &[3, 0]),
+        pkt(0x7E, &[1]),
+        indirect(tail, tail_words.len() as u32, true),
+    ]);
+    let top_at = rig.place(&top);
+    rig.reader.run_submission(&[(top_at, top.len() as u32)]);
+    writer.set_active(false);
+    let live = rig.counts();
+    assert_eq!(live.draws, 2);
+    assert_eq!(live.dispatches, 1);
+
+    let bytes = buf.0.lock().clone();
+    let records = trace::parse(&bytes).expect("a trace parses");
+    assert_eq!(records.iter().filter(|r| r.kind == trace::KIND_SUBMISSION_START).count(), 1);
+    assert_eq!(records.iter().filter(|r| r.kind == trace::KIND_SUBMISSION_BUFFER).count(), 1);
+    assert_eq!(records.iter().filter(|r| r.kind == trace::KIND_INDIRECT_BUFFER).count(), 2);
+    assert_eq!(records.last().unwrap().kind, trace::KIND_SUBMISSION_BUFFER, "the buffer comes after the ones it reaches");
+    assert_eq!(records.last().unwrap().base, top_at);
+    assert_eq!(records.last().unwrap().words, top);
+
+    let report = trace::replay(&records);
+    let c = trace::counts_of(&report, "gfx");
+    assert_eq!((c.packets, c.draws, c.dispatches, c.waits, c.labels, c.submits), (live.packets, live.draws, live.dispatches, live.waits, live.labels, live.submits));
+    assert_eq!(trace::skips_of(&report, "gfx").unknown_ops(), 1);
+    assert!(report.stops.is_empty());
+    let rows = report.rows();
+    assert!(rows[0].starts_with("NFRAME READ queue=gfx packets="), "{rows:?}");
+    // The file form too.
+    let path = std::env::temp_dir().join(format!("nframe-test-{}.trace", std::process::id()));
+    std::fs::write(&path, &bytes).unwrap();
+    let again = trace::replay_file(&path).unwrap();
+    let _ = std::fs::remove_file(&path);
+    assert_eq!(trace::counts_of(&again, "gfx").packets, live.packets);
+    assert!(trace::parse(b"nope").is_err());
+    assert!(trace::parse(&bytes[..bytes.len() - 2]).is_err());
+}
+
+#[test]
+fn native_frame_trace_is_taken_only_while_the_window_is_armed() {
+    let buf = SharedBuf::default();
+    let writer = Arc::new(TraceWriter::with_writer(Box::new(buf.clone())).unwrap());
+    let mut rig = Rig::new();
+    rig.reader.trace = Some(writer.clone());
+    rig.run(&pkt(op::DRAW_INDEX_AUTO, &[3, 0]));
+    assert_eq!(buf.0.lock().len(), trace::MAGIC.len(), "inactive: only the magic");
+    writer.set_active(true);
+    rig.run(&pkt(op::DRAW_INDEX_AUTO, &[3, 0]));
+    assert!(buf.0.lock().len() > trace::MAGIC.len());
+}
+
+#[test]
+fn native_frame_a_trace_replays_each_queue_with_its_own_reader() {
+    let buf = SharedBuf::default();
+    let writer = Arc::new(TraceWriter::with_writer(Box::new(buf.clone())).unwrap());
+    writer.set_active(true);
+    let mut gfx = Rig::new();
+    gfx.reader.trace = Some(writer.clone());
+    let mut acb = Rig::named("gpu-acb0x50", 0x50);
+    acb.reader.trace = Some(writer.clone());
+    acb.next = BASE + 0x40_0000;
+    gfx.run(&pkt(op::DRAW_INDEX_AUTO, &[3, 0]));
+    acb.run(&cat(&[pkt(op::DISPATCH_DIRECT, &[1, 1, 1, 1]), pkt(op::DISPATCH_INDIRECT, &[0, 0])]));
+    let report = trace::replay(&trace::parse(&buf.0.lock()).unwrap());
+    assert_eq!(trace::counts_of(&report, "gfx").draws, 1);
+    assert_eq!(trace::counts_of(&report, "acb0x50").dispatches, 2);
+    assert_eq!(trace::counts_of(&report, "acb0x50").indirect_dispatches, 1);
+}
+
+/// Replays a real trace file when `DS_NATIVE_FRAME_REPLAY=<path>` is set (no game): prints its rows.
+#[test]
+fn native_frame_replay_of_a_trace_file_named_in_the_environment() {
+    let Ok(path) = std::env::var("DS_NATIVE_FRAME_REPLAY") else { return };
+    let report = trace::replay_file(std::path::Path::new(&path)).expect("the trace replays");
+    for row in report.rows() {
+        println!("{row}");
+    }
+    assert!(report.stops.is_empty(), "the trace holds a stop: {:?}", report.stops);
+}
+
+#[test]
+fn native_frame_selector_off_changes_nothing() {
+    // Only the value 1 selects the native reader.
+    assert!(!super::enabled_by(None));
+    assert!(!super::enabled_by(Some("")));
+    assert!(!super::enabled_by(Some("0")));
+    assert!(!super::enabled_by(Some("true")));
+    assert!(!super::enabled_by(Some("2")));
+    assert!(super::enabled_by(Some("1")));
+    if std::env::var_os("DS_NATIVE_FRAME").is_none() {
+        assert!(!super::selected());
+    }
+    // gpu/mod.rs holds three calls into this module: the worker selector in `queue`, and in `submit` the
+    // selector and the intake it routes to. The old worker is the other branch of the first; the old
+    // preparation in `submit` follows the selector's early return, untouched.
+    let gpu_mod = include_str!("../mod.rs");
+    let calls: Vec<&str> = gpu_mod.lines().filter(|l| l.contains("native_frame::")).map(str::trim).collect();
+    assert_eq!(calls.len(), 3, "{calls:?}");
+    assert!(calls[0].contains("if native_frame::selected() { native_frame::worker(q, &name) } else { worker(q, &name) }"), "{}", calls[0]);
+    assert_eq!(calls[1], "if native_frame::selected() {");
+    assert_eq!(calls[2], "native_frame::intake(queue_id, buffers);");
+    assert_eq!(gpu_mod.lines().filter(|l| l.contains("mod native_frame;")).count(), 1);
+    let submit = &gpu_mod[gpu_mod.find("pub(crate) fn submit(").unwrap()..];
+    let selector = submit.find("native_frame::selected()").unwrap();
+    for old_prep in ["fe3_probe::note_submission", "native_pass::packet::prepare_submission", "native_pass::packet::whole::submit_cut",
+        "native_pass::clip::stamp::prepare_call", "native_pass::span::prepare_submission", "replay::hold()", "scout::kick"] {
+        let at = submit.find(old_prep).unwrap_or_else(|| panic!("{old_prep} left submit"));
+        assert!(selector < at, "{old_prep} runs before the native selector");
+    }
+    // The reader never touches the old command processor, its executor or its statics.
+    for (file, text) in [
+        ("reader.rs", include_str!("reader.rs")),
+        ("effects.rs", include_str!("effects.rs")),
+        ("regs.rs", include_str!("regs.rs")),
+        ("trace.rs", include_str!("trace.rs")),
+    ] {
+        for needle in ["cp::", "super::exec", "gpu::exec", "super::fe2", "super::precache", "native_pass::packet", "core2::"] {
+            let code: String = text.lines().filter(|l| !l.trim_start().starts_with("//")).collect::<Vec<_>>().join("\n");
+            assert!(!code.contains(needle), "{file} uses {needle}");
+        }
+    }
+}
+
+#[test]
+fn native_frame_running_the_reader_leaves_the_old_counters_alone() {
+    // The old command processor's totals are its own statics; a reader's counts are its own.
+    let before = (crate::gpu::cp::DRAWS.load(std::sync::atomic::Ordering::Relaxed), crate::gpu::cp::PACKETS.load(std::sync::atomic::Ordering::Relaxed));
+    let mut rig = Rig::new();
+    rig.run(&pkt(op::DRAW_INDEX_AUTO, &[3, 0]));
+    assert_eq!(rig.counts().draws, 1);
+    // (Other tests of the old processor may run beside this one; the reader added nothing of its own.)
+    let after = (crate::gpu::cp::DRAWS.load(std::sync::atomic::Ordering::Relaxed), crate::gpu::cp::PACKETS.load(std::sync::atomic::Ordering::Relaxed));
+    assert!(after.0 >= before.0 && after.1 >= before.1);
+}
+
+#[test]
+fn native_frame_counts_difference_and_skips_difference() {
+    let mut a = Counts::default();
+    a.draws = 10;
+    a.packets = 50;
+    let mut b = a;
+    b.draws = 14;
+    b.packets = 90;
+    let d = b.since(&a);
+    assert_eq!((d.draws, d.packets), (4, 40));
+    let mut s0 = Skips::default();
+    s0.note(name::WAIT_TIMEOUT);
+    let mut s1 = s0.clone();
+    s1.note(name::WAIT_TIMEOUT);
+    s1.note(name::FLIP_FAILED);
+    let ds = s1.since(&s0);
+    assert_eq!(ds.count(name::WAIT_TIMEOUT), 1);
+    assert_eq!(ds.count(name::FLIP_FAILED), 1);
+    let mut sum = a;
+    sum.add(&b);
+    assert_eq!(sum.draws, 24);
+}
+
+#[test]
+fn native_frame_the_flip_sink_is_a_noop_until_one_is_set() {
+    // The process's sink: replaced and cleared again (other tests give their reader its own sink).
+    struct Count(std::sync::atomic::AtomicU64);
+    impl FlipSink for Count {
+        fn flip(&self, _: u64, _: u64, _: u32, _: u32, _: u32) {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+    let probe = Arc::new(Count(Default::default()));
+    super::set_flip_sink(probe.clone());
+    let mut rig = Rig::new();
+    rig.run(&private(pop::FLIP, &[1, 0, 0, 0, 0]));
+    super::clear_flip_sink();
+    rig.run(&private(pop::FLIP, &[1, 0, 0, 0, 0]));
+    assert!(probe.0.load(std::sync::atomic::Ordering::Relaxed) >= 1);
+}
+
+#[test]
+fn native_frame_intake_numbers_and_queues_submissions_with_no_old_preparation() {
+    let q = super::super::Queue {
+        id: crate::gpu::GFX,
+        pending: Default::default(),
+        cv: Default::default(),
+        done: Default::default(),
+        submitted: Default::default(),
+        done_cv: Default::default(),
+        cp_waiting: Default::default(),
+        tid: Default::default(),
+    };
+    assert_eq!(super::enqueue(&q, Vec::new()), None, "an empty submission is dropped, not numbered");
+    assert_eq!(super::enqueue(&q, vec![(BASE, 4)]), Some(1));
+    assert_eq!(super::enqueue(&q, vec![(BASE + 64, 8), (BASE + 128, 2)]), Some(2));
+    let g = q.pending.lock();
+    assert_eq!(g.len(), 2);
+    assert_eq!((g[0].index, g[1].index), (1, 2));
+    assert_eq!(g[1].bufs, vec![(BASE + 64, 8), (BASE + 128, 2)]);
+    assert!(g.iter().all(|s| s.ctl.is_none() && s.native.is_none() && s.observed.is_none() && s.snap.is_none() && s.hashes.is_empty()));
+}
+
+/// The registry is one process-wide machine: the tests that drive it take turns.
+static REGISTRY_TURN: Mutex<()> = Mutex::new(());
+
+fn submission(rig: &mut Rig, words: &[u32]) {
+    let at = rig.place(words);
+    rig.reader.run_submission(&[(at, words.len() as u32)]);
+}
+
+/// Parses a row the way the lane T scorer does: `NFRAME <KIND>` then `key=value` tokens.
+fn fields(row: &str) -> (String, std::collections::HashMap<String, String>) {
+    let rest = row.strip_prefix("NFRAME ").expect("an NFRAME row");
+    let (kind, tail) = rest.split_once(' ').unwrap();
+    (kind.to_string(), tail.split(' ').filter_map(|t| t.split_once('=')).map(|(k, v)| (k.to_string(), v.to_string())).collect())
+}
+
+#[test]
+fn native_frame_window_opens_on_the_arm_closes_at_its_flips_and_reports_once() {
+    let _turn = REGISTRY_TURN.lock();
+    super::reset_registry();
+    let mut gfx = Rig::new();
+    let mut acb = Rig::named("gpu-acb0x50", 0x50);
+    let flip = || private(pop::FLIP, &[1, 0, 0, 0, 0]);
+    let draw = || pkt(op::DRAW_INDEX_AUTO, &[3, 0]);
+    // Before the window: a flip, draws, an unknown opcode (it stays in the cumulative skip list).
+    submission(&mut gfx, &cat(&[draw(), draw(), pkt(0x45, &[1]), flip()]));
+    let (rows, stops) = super::window_rows(&mut gfx.reader, true, 0, None);
+    assert!(rows.is_empty() && stops.is_empty(), "no window is armed");
+    // Armed: the next submission opens it (4 flips long, epoch 7).
+    let armed = Some((7, "A", 4));
+    let (rows, _) = super::window_rows(&mut gfx.reader, true, 7, armed);
+    assert!(rows.is_empty(), "opening prints nothing");
+    submission(&mut acb, &cat(&[pkt(op::DISPATCH_DIRECT, &[1, 1, 1, 1]), pkt(op::DISPATCH_DIRECT, &[1, 1, 1, 1])]));
+    let (rows, _) = super::window_rows(&mut acb.reader, false, 7, armed);
+    assert!(rows.is_empty(), "not at its flips yet");
+    for n in 1..=4 {
+        submission(&mut gfx, &cat(&[draw(), draw(), draw(), flip()]));
+        let (rows, _) = super::window_rows(&mut gfx.reader, false, 7, armed);
+        if n < 4 {
+            assert!(rows.is_empty(), "flip {n} of 4");
+            continue;
+        }
+        let parsed: Vec<_> = rows.iter().map(|r| fields(r)).collect();
+        let reads: Vec<_> = parsed.iter().filter(|(k, _)| k == "READ").collect();
+        let windows: Vec<_> = parsed.iter().filter(|(k, _)| k == "WINDOW").collect();
+        assert_eq!(reads.len(), 2, "one READ row per queue: {rows:?}");
+        assert_eq!(windows.len(), 1, "exactly one WINDOW row: {rows:?}");
+        let g = &reads.iter().find(|(_, f)| f["queue"] == "gfx").unwrap().1;
+        // Window totals: the pre-window draws and flip are not in the READ row.
+        assert_eq!((g["draws"].as_str(), g["flips"].as_str(), g["submits"].as_str()), ("12", "4", "4"));
+        let a = &reads.iter().find(|(_, f)| f["queue"] == "acb0x50").unwrap().1;
+        assert_eq!((a["dispatches"].as_str(), a["draws"].as_str(), a["flips"].as_str()), ("2", "0", "0"));
+        for key in ["packets", "draws", "dispatches", "indirect_draws", "indirect_dispatches", "copies", "fills", "labels", "waits", "flips", "submits", "ms_per_flip"] {
+            assert!(g.contains_key(key), "READ lacks {key}");
+        }
+        // The counted skip list is cumulative: the unknown opcode met before the window is in it.
+        let skip: Vec<_> = parsed.iter().filter(|(k, _)| k == "SKIP").collect();
+        assert_eq!(skip.len(), 1);
+        assert_eq!((skip[0].1["name"].as_str(), skip[0].1["count"].as_str()), ("unknown_op_0x45", "1"));
+        assert_eq!((windows[0].1["flips"].as_str(), windows[0].1["unknown_ops"].as_str()), ("4", "1"));
+        assert!(parsed.iter().all(|(k, _)| k != "STOP"));
+    }
+    // The window is reported: the same arm does not open it again, and no second WINDOW row appears.
+    submission(&mut gfx, &cat(&[draw(), flip()]));
+    assert!(super::window_rows(&mut gfx.reader, true, 7, armed).0.is_empty());
+    submission(&mut gfx, &cat(&[draw(), flip()]));
+    assert!(super::window_rows(&mut gfx.reader, false, 7, armed).0.is_empty());
+    super::reset_registry();
+}
+
+#[test]
+fn native_frame_a_stop_closes_the_window_at_once_and_prints_its_row() {
+    let _turn = REGISTRY_TURN.lock();
+    super::reset_registry();
+    let mut gfx = Rig::new();
+    let armed = Some((9, "A", 128));
+    assert!(super::window_rows(&mut gfx.reader, true, 9, armed).0.is_empty());
+    // A type-1 header: no known length, the stream cannot be followed.
+    submission(&mut gfx, &[0x4000_0000]);
+    let (rows, stops) = super::window_rows(&mut gfx.reader, false, 9, armed);
+    assert!(stops.is_empty(), "inside a window the stop is a window row");
+    let parsed: Vec<_> = rows.iter().map(|r| fields(r)).collect();
+    let stop: Vec<_> = parsed.iter().filter(|(k, _)| k == "STOP").collect();
+    assert_eq!(stop.len(), 1, "{rows:?}");
+    assert_eq!(stop[0].1["name"], name::STOP_BAD_HEADER);
+    assert_eq!(parsed.iter().filter(|(k, _)| k == "WINDOW").count(), 1);
+    // Outside a window a stop is its own row.
+    super::reset_registry();
+    let mut gfx = Rig::new();
+    submission(&mut gfx, &[0x4000_0000]);
+    let (rows, stops) = super::window_rows(&mut gfx.reader, false, 0, None);
+    assert!(rows.is_empty());
+    assert_eq!(stops, vec![format!("NFRAME STOP name={} queue=gfx", name::STOP_BAD_HEADER)]);
+    super::reset_registry();
+}
+
+#[test]
+fn native_frame_status_rows_are_whole_boot_totals_in_the_scorers_shape() {
+    let _turn = REGISTRY_TURN.lock();
+    super::reset_registry();
+    let mut gfx = Rig::new();
+    let mut acb = Rig::named("gpu-acb0x50", 0x50);
+    let flip = || private(pop::FLIP, &[1, 0, 0, 0, 0]);
+    let draw = || pkt(op::DRAW_INDEX_AUTO, &[3, 0]);
+    // No window is armed at all: the status rows still count from the boot's start.
+    for _ in 0..3 {
+        submission(&mut gfx, &cat(&[draw(), draw(), pkt(0x45, &[1]), flip()]));
+        assert!(super::window_rows(&mut gfx.reader, false, 0, None).0.is_empty());
+    }
+    submission(&mut acb, &cat(&[pkt(op::DISPATCH_DIRECT, &[1, 1, 1, 1])]));
+    let _ = super::window_rows(&mut acb.reader, false, 0, None);
+    let rows = super::status_rows();
+    let parsed: Vec<_> = rows.iter().map(|r| fields(r)).collect();
+    let reads: Vec<_> = parsed.iter().filter(|(k, _)| k == "READ").collect();
+    assert_eq!(reads.len(), 2, "{rows:?}");
+    let g = &reads.iter().find(|(_, f)| f["queue"] == "gfx").unwrap().1;
+    assert_eq!((g["draws"].as_str(), g["flips"].as_str(), g["submits"].as_str()), ("6", "3", "3"), "{rows:?}");
+    let a = &reads.iter().find(|(_, f)| f["queue"] == "acb0x50").unwrap().1;
+    assert_eq!((a["dispatches"].as_str(), a["submits"].as_str()), ("1", "1"));
+    let skip: Vec<_> = parsed.iter().filter(|(k, _)| k == "SKIP").collect();
+    assert_eq!((skip.len(), skip[0].1["name"].as_str(), skip[0].1["count"].as_str()), (1, "unknown_op_0x45", "3"));
+    let windows: Vec<_> = parsed.iter().filter(|(k, _)| k == "WINDOW").collect();
+    assert_eq!(windows.len(), 1, "exactly one WINDOW row");
+    assert_eq!((windows[0].1["flips"].as_str(), windows[0].1["unknown_ops"].as_str()), ("3", "3"));
+    // No present totals registered: no PRESENT row (a gap, not a made-up number), only a note the scorer does not read.
+    assert!(parsed.iter().all(|(k, _)| k != "PRESENT"), "{rows:?}");
+    assert!(rows.iter().any(|r| r.starts_with("NFRAME NOTE present_totals=unwired")));
+    // With the worker's totals: PRESENT carries flips_seen (the sink calls), presented and dropped.
+    super::set_present_totals(Arc::new(|| (5, 2)));
+    let rows = super::status_rows();
+    let present: Vec<_> = rows.iter().map(|r| fields(r)).filter(|(k, _)| k == "PRESENT").collect();
+    assert_eq!(present.len(), 1, "{rows:?}");
+    assert_eq!((present[0].1["presented"].as_str(), present[0].1["dropped"].as_str()), ("5", "2"));
+    assert!(present[0].1["flips_seen"].parse::<u64>().unwrap() >= 3, "the sink was called for each flip");
+    *super::PRESENT_TOTALS.write() = None;
+    // A stop is in the totals for good.
+    submission(&mut gfx, &[0x4000_0000]);
+    let _ = super::window_rows(&mut gfx.reader, false, 0, None);
+    assert!(super::status_rows().iter().any(|r| r == &format!("NFRAME STOP name={} queue=gfx", name::STOP_BAD_HEADER)));
+    super::reset_registry();
+}
+
+#[test]
+fn native_frame_agc_driver_submit_callers_skip_the_old_preparation_in_a_native_boot() {
+    // hle/libs/agcdriver.rs: both callers of `gpu::submit` take the selector before any old-core preparation.
+    let src = include_str!("../../hle/libs/agcdriver.rs");
+    let one = &src[src.find("fn submit_one(").unwrap()..src.find("/// `submit_many` in a native frame").unwrap()];
+    let many = &src[src.find("unsafe fn submit_many(").unwrap()..src.find("sysv! {").unwrap()];
+    let common = ["sealing_active", "obs::lower", "obs::enabled", "TickPair"];
+    for (which, body, extra) in [("submit_one", one, &["take_attempt"][..]), ("submit_many", many, &["submit_failed", "SubmitEntries"][..])] {
+        let selector = body.find("native_frame::selected()").unwrap_or_else(|| panic!("{which} has no native selector"));
+        for old in common.iter().chain(extra) {
+            let at = body.find(old).unwrap_or_else(|| panic!("{which} lost {old}"));
+            assert!(selector < at, "{which}: {old} runs before the native selector");
+        }
+    }
+    // The native path itself calls none of them.
+    let native = &src[src.find("unsafe fn submit_many_native(").unwrap()..src.find("unsafe fn submit_many(").unwrap()];
+    for old in ["sealing_active", "take_attempt", "obs::", "np::", "TickPair"] {
+        assert!(!native.contains(old), "submit_many_native uses {old}");
+    }
+    let selected_one = &one[one.find("native_frame::selected()").unwrap()..one.find("let entry;").unwrap()];
+    assert!(selected_one.contains("return;") && !selected_one.contains("take_attempt"));
+}

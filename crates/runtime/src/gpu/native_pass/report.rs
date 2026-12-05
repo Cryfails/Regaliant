@@ -181,6 +181,16 @@ pub(in crate::gpu) fn stop_stamp_for_replay() {
     super::clip::stamp::stop();
 }
 
+/// The armed window's epoch (0: none), for `gpu::native_frame`, which counts its own flips.
+pub(crate) fn armed_epoch() -> u64 {
+    EPOCH.load(Ordering::Acquire) & EPOCH_NUMBER
+}
+
+/// The armed window: its epoch, label and length in flips (`gpu::native_frame` reports its NFRAME rows for it).
+pub(crate) fn armed_window() -> Option<(u64, &'static str, usize)> {
+    CONTROL.lock().active.as_ref().map(|window| (window.epoch, window.label, window.intervals))
+}
+
 // The runner's control commands run outside the CP and display threads.
 pub(crate) fn reset() -> Result<(), &'static str> {
     require_measurement()?;

@@ -418,13 +418,15 @@ pub(in crate::gpu) struct CloseFacts {
 
 /// What the close's slot walk hands the facts: the resolver of the one placement walk, the settle source, a fresh guest
 /// reader (for the re-read of the bind's reads), the native store (looked up again at the close: the facts hold no
-/// handle) and the mapping generation now.
+/// handle), the mapping generation now and the pass's write set (`SlotEnd::written`), which no kept read may overlap.
 pub(in crate::gpu) struct SlotClose<'a> {
     pub resolver: &'a mut dyn SlotResolver,
     pub settle: &'a mut dyn SettleSource,
     pub guest: &'a mut dyn GuestWords,
     pub store: &'a dyn SlotStore,
     pub map_gen: u64,
+    /// The pass's own write set as (base, len), or the name it is not proven under (`slot_write_set_unproven`).
+    pub written: Result<&'a [(u64, u64)], &'static str>,
 }
 
 /// What the close's slot walk needs besides the draws: the settle's span, and the proofs `finish` needs.
@@ -557,6 +559,11 @@ pub(in crate::gpu) trait Facts {
     fn append(&self, cb: vk::CommandBuffer, ordinal: u64, cold: bool) -> prep::DrawPos;
     /// The seal's key (the 7B feed key).
     fn key(&self) -> sw_feed::PassKey;
+    /// After the pass published and 7B's `commit_pass` returned `committed`: 7B's credit is committed and asked at every
+    /// draw (`whole_feed::audit`). Err: the refusal's own name. Facts with no credit have nothing to ask.
+    fn credit(&self, committed: bool, map_gen: u64) -> Result<(), &'static str> { let _ = (committed, map_gen); Ok(()) }
+    /// Any refusal of the pass, by name: the credit is withdrawn (it only adds refusals to 7B's own gate).
+    fn withdraw(&self, why: &'static str) { let _ = why; }
 }
 
 /// Where facts come from: the live source or a test's.
@@ -578,7 +585,7 @@ impl FactsSource for LiveSource {
         let sealed = crate::gpu::native_pass::census::counted(win, seal::spot_pass(win.epoch, win.producer, win.bind_serial));
         let capture = sealed.map_err(seal::Refusal::name)?;
         let bound = inputs(Arc::clone(&capture))?;
-        Ok(Box::new(super::whole_facts::LiveFacts::live(win, capture, &bound)?))
+        Ok(Box::new(super::whole_facts::LiveFacts::live(win, capture, bound)?))
     }
 }
 
@@ -588,7 +595,7 @@ impl FactsSource for LiveSource {
 pub(in crate::gpu) fn live_inputs(win: &SealWindow, capture: Arc<seal::SpotPassCapture>, accepted: super::depth_pass::Accepted,
     read: &dyn Fn(u64) -> Option<u32>, map_gen: u64) -> Result<BindInputs, &'static str>
 {
-    super::whole_inputs::prewalk(win, capture, &super::whole_feed::production(), accepted, read, map_gen)
+    super::whole_inputs::prewalk(win, capture, &super::whole_feed::production(accepted, read), accepted, read, map_gen)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -831,7 +838,15 @@ impl<S> WholeCp<S> {
                         mip: t.mip, layer: t.layer, draws: walk.draws.len() as u32 });
                 }
                 // After publish only: 7B may credit the clip. Same thread, before the next packet.
-                sw_feed::commit_pass(walk.key);
+                let committed = sw_feed::commit_pass(walk.key);
+                // 7B's credit is committed only now (it adds refusals, never the commit), then asked at every draw. A
+                // refusal here arrives after the publish: it withdraws the credit and the registry's entry and is counted,
+                // but the published image stays (it cannot be taken back).
+                if let Err(why) = walk.facts.credit(committed, crate::mem::MAP_GEN.load(std::sync::atomic::Ordering::Acquire)) {
+                    count_refusal(why);
+                    walk.facts.withdraw(why);
+                    sw_feed::retire_pass(walk.key, Some(why));
+                }
                 Step::Published
             }
             Err(why) => Self::refuse(port, walk, why),
@@ -849,6 +864,7 @@ impl<S> WholeCp<S> {
     fn refuse<P: Port<State = S>>(port: &mut P, mut walk: Box<Walk<S>>, why: &'static str) -> Step {
         count_refusal(why);
         if let Some(be) = port.backend() { be.pass_drop(PassRefusal::NotOpen); }
+        walk.facts.withdraw(why);
         sw_feed::retire_pass(walk.key, Some(why));
         if let Some(t) = walk.timing.take() { t.refused(); }
         port.restore(&walk.state);
@@ -861,6 +877,7 @@ impl<S> WholeCp<S> {
         let Some(mut walk) = self.walk.take() else { return };
         count_refusal(name::CP_CHANGED);
         if let Some(be) = port.backend() { be.pass_drop(PassRefusal::NotOpen); }
+        walk.facts.withdraw(name::CP_CHANGED);
         sw_feed::retire_pass(walk.key, Some(name::CP_CHANGED));
         if let Some(t) = walk.timing.take() { t.refused(); }
     }
@@ -1106,6 +1123,7 @@ fn close_walk(exec: &Exec, end: &SlotEnd<'_>, resolve: &mut dyn FnMut(SlotClose<
         resolve(SlotClose {
             resolver: &mut resolver, settle: &mut settle, guest: &mut guest, store: &crate::gpu::native_pass::direct::depth_slots::LiveStore,
             map_gen: crate::mem::MAP_GEN.load(std::sync::atomic::Ordering::Acquire),
+            written: end.written.as_deref().map_err(|why| *why),
         })?;
     }
     // The resolver ends here (its arena and guest borrows with it); the answers are held until the commit.
@@ -1319,6 +1337,12 @@ mod tests {
         Vec<span_own::OwnPacket>, Result<(), &'static str>);
 
     thread_local! { static ENDS: RefCell<Vec<EndSeen>> = const { RefCell::new(Vec::new()) }; }
+    /// What each `Facts::credit` call saw: (the commit_pass answer it was given, whether 7B's commit was already logged).
+    thread_local! { static CREDIT_SEEN: RefCell<Vec<(bool, bool)>> = const { RefCell::new(Vec::new()) }; }
+    /// The reasons the credit was withdrawn with, in order.
+    thread_local! { static WITHDRAWN: RefCell<Vec<&'static str>> = const { RefCell::new(Vec::new()) }; }
+    /// The write set each `resolve_slots` call was handed (`SlotClose::written`).
+    thread_local! { static RESOLVE_WRITTEN: RefCell<Vec<Result<Vec<(u64, u64)>, &'static str>>> = const { RefCell::new(Vec::new()) }; }
 
     /// Notes one step of the close, in the order it ran.
     fn logged(step: &'static str) { ORDER.with_borrow_mut(|order| order.push(step)); }
@@ -1424,7 +1448,7 @@ mod tests {
             end.refused?;
             resolve(SlotClose {
                 resolver: &mut super::super::close_resolver::RefuseAllResolver, settle: &mut Quiet, guest: &mut Guest::new(),
-                store: &LiveStore, map_gen: 1,
+                store: &LiveStore, map_gen: 1, written: end.written.as_deref().map_err(|why| *why),
             })?;
             logged("commit");
             match self.commit_err { Some(why) => Err(why), None => Ok(()) }
@@ -1499,6 +1523,8 @@ mod tests {
         /// The record's veto (`span_gate`), and the own list with the streamout proof the facts give for the span.
         gate: Result<(), &'static str>,
         span: Result<span_own::OwnSpan, &'static str>,
+        /// The credit's audit answer (None: these facts hold no credit).
+        credit: Option<Result<(), &'static str>>,
     }
 
     impl Facts for FakeFacts {
@@ -1527,6 +1553,7 @@ mod tests {
         fn resolve_slots(&self, close: SlotClose<'_>) -> Result<(), &'static str> {
             logged("resolve");
             assert_eq!(close.map_gen, 1);
+            RESOLVE_WRITTEN.with_borrow_mut(|seen| seen.push(close.written.map(<[(u64, u64)]>::to_vec)));
             match self.resolve_err { Some(why) => Err(why), None => Ok(()) }
         }
         fn slots_committed(&self) { logged("sampled"); }
@@ -1546,6 +1573,13 @@ mod tests {
             if copy.2 == live { Ok(()) } else { Err("clip_pair_changed_at_use") }
         }
         fn key(&self) -> sw_feed::PassKey { self.key }
+        fn credit(&self, committed: bool, _: u64) -> Result<(), &'static str> {
+            let Some(answer) = self.credit else { return Ok(()) };
+            let logged = sw_feed::log::peek().contains(&Call::Commit(self.key));
+            CREDIT_SEEN.with_borrow_mut(|seen| seen.push((committed, logged)));
+            answer
+        }
+        fn withdraw(&self, why: &'static str) { if self.credit.is_some() { WITHDRAWN.with_borrow_mut(|w| w.push(why)); } }
     }
 
     struct FakeSource {
@@ -1560,6 +1594,7 @@ mod tests {
         planes: Option<crate::gpu::images::CheckedPlanes>,
         gate: Result<(), &'static str>,
         span: Result<span_own::OwnSpan, &'static str>,
+        credit: Option<Result<(), &'static str>>,
         /// How many times the source was asked for facts.
         asked: Rc<Cell<u32>>,
     }
@@ -1567,7 +1602,7 @@ mod tests {
     impl FakeSource {
         fn new() -> Self {
             Self { refuse: None, clear: true, lowered: Some(vec![(REG, 5)]), reads_err: false, saw_draws: Rc::default(), pairs: None,
-                pair_header: pm4_hdr(op::LOAD_CONTEXT_REG_INDEX, 3, false), resolve_err: None, planes: None, gate: Ok(()), span: Ok(span_own::OwnSpan::unproven()), asked: Rc::default() }
+                pair_header: pm4_hdr(op::LOAD_CONTEXT_REG_INDEX, 3, false), resolve_err: None, planes: None, gate: Ok(()), span: Ok(span_own::OwnSpan::unproven()), credit: None, asked: Rc::default() }
         }
     }
 
@@ -1580,7 +1615,7 @@ mod tests {
             Ok(Box::new(FakeFacts { key: sw_feed::PassKey { epoch: win.epoch, producer: win.producer, bind_serial: win.bind_serial },
                 clear: self.clear, lowered: self.lowered.clone(), reads_err: self.reads_err, appended: RefCell::default(),
                 saw_draws: self.saw_draws.clone(), pairs: self.pairs.clone(), pair_header: self.pair_header, resolve_err: self.resolve_err, planes: self.planes,
-                gate: self.gate, span: self.span.clone() }))
+                gate: self.gate, span: self.span.clone(), credit: self.credit }))
         }
     }
 
@@ -1634,6 +1669,9 @@ mod tests {
         CLOSES.with_borrow_mut(Vec::clear);
         ORDER.with_borrow_mut(Vec::clear);
         ENDS.with_borrow_mut(Vec::clear);
+        RESOLVE_WRITTEN.with_borrow_mut(Vec::clear);
+        CREDIT_SEEN.with_borrow_mut(Vec::clear);
+        WITHDRAWN.with_borrow_mut(Vec::clear);
         guard
     }
 
@@ -1895,6 +1933,8 @@ mod tests {
         // The state packet and the one draw: from the bind to the last member.
         assert_eq!((packets.iter().map(|p| p.at).collect::<Vec<_>>(), members), (vec![BASE, BASE + 12], vec![BASE + 12]));
         assert_eq!(written, Err("slot_write_set_unproven"));
+        // The same write set reaches the draws' kept-words settle through the close (the name it is unproven under).
+        assert_eq!(RESOLVE_WRITTEN.take(), vec![Err("slot_write_set_unproven")]);
         assert_eq!(streamout, Err("slot_streamout_unproven"));
         assert_eq!((own, refused), (vec![], Ok(())));
         // Proven planes: exactly the target's depth, stencil and HTILE ranges.
@@ -1903,6 +1943,7 @@ mod tests {
         let _ = close_steps(|_, s| s.planes = Some(planes));
         let [(_, _, written, _, _, _)] = <[EndSeen; 1]>::try_from(ENDS.take()).expect("one walk");
         assert_eq!(written, Ok(vec![(0x10_0000, 0x4000), (0x30_0000, 0x800)]));
+        assert_eq!(RESOLVE_WRITTEN.take(), vec![Ok(vec![(0x10_0000, 0x4000), (0x30_0000, 0x800)])]);
     }
 
     #[test]
@@ -2043,9 +2084,42 @@ NPASS SPOT_SPAN_WRITERS label=A view=1 passes=1 set_writers=1 load_writers=0 loa
         let mut wcp = pending(&mem);
         let _ = walk(&mut wcp, &mut port, &source, &mem);
         let counts = totals().3;
-        if !counts.is_empty() { assert_eq!(list_origin(), before, "a refusal leaves the batch list as it was"); }
+        // (A refusal that replayed leaves the list as it was; one that arrived after the publish, with no replay, cannot.)
+        if !counts.is_empty() && !port.restored.is_empty() { assert_eq!(list_origin(), before, "a refusal leaves the batch list as it was"); }
         let _ = defer::release();
         (ORDER.take(), counts, port.restored.len())
+    }
+
+    #[test]
+    fn the_credit_is_asked_only_after_commit_pass_and_a_refusal_after_it_withdraws_but_keeps_the_pass() {
+        let _g = gate();
+        // A published pass: `commit_pass` ran first (7B's own commit, logged), and only then the credit's audit.
+        let (steps, counts, restored) = close_steps(|_, s| s.credit = Some(Ok(())));
+        assert_eq!((steps, counts, restored), (CLOSE_ORDER.to_vec(), vec![], 0));
+        assert_eq!(CREDIT_SEEN.take(), vec![(false, true)], "asked once, after Commit(key) was logged");
+        assert_eq!(WITHDRAWN.take(), Vec::<&str>::new());
+        let key = sw_feed::PassKey { epoch: 1, producer: 2, bind_serial: 77 };
+        assert_eq!(sw_feed::log::take(), [Call::Commit(key)]);
+        // A refusal of the audit (the clip bits differ, a gate of 7B's ...): counted by its name, the credit withdrawn,
+        // 7B told, and the published pass stays: no replay.
+        let (steps, counts, restored) = close_steps(|_, s| s.credit = Some(Err("clip_stamp_shared_writer")));
+        assert_eq!((steps, counts, restored), (CLOSE_ORDER.to_vec(), vec![("clip_stamp_shared_writer", 1)], 0));
+        assert_eq!(WITHDRAWN.take(), vec!["clip_stamp_shared_writer"]);
+        assert_eq!(sw_feed::log::take(), [Call::Commit(key), Call::Retire(key, Some("clip_stamp_shared_writer"))]);
+    }
+
+    #[test]
+    fn a_pass_refused_before_its_publish_never_asks_the_credit_and_withdraws_it() {
+        let _g = gate();
+        let (_, counts, restored) = close_steps(|_, s| {
+            s.credit = Some(Ok(()));
+            s.resolve_err = Some("slot_resolver_unbuilt");
+        });
+        assert_eq!((counts, restored), (vec![("slot_resolver_unbuilt", 1)], 1));
+        assert_eq!(CREDIT_SEEN.take(), vec![], "no credit before a publish");
+        assert_eq!(WITHDRAWN.take(), vec!["slot_resolver_unbuilt"]);
+        let key = sw_feed::PassKey { epoch: 1, producer: 2, bind_serial: 77 };
+        assert_eq!(sw_feed::log::take(), [Call::Retire(key, Some("slot_resolver_unbuilt"))], "7B's commit is never called");
     }
 
     #[test]

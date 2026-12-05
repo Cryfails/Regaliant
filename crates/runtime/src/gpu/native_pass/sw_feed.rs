@@ -76,6 +76,25 @@ pub(in crate::gpu) fn retire_pass(key: PassKey, refusal: Option<&'static str>) {
     if let Some(accepted) = accepted(key) { sw::retire_pass(accepted, refusal.map(withdrawal)); }
 }
 
+/// The pass's finished record, handed to 7B's registry at the bind (`sw::publish_pass`), so that the bind-time credit
+/// (`sw::life::bind_credit`) has an entry the commit can open. The pass is open there: only `commit_pass` makes a credit
+/// final. A refusal is 7B's own name (a duplicate or a full registry).
+#[inline]
+pub(in crate::gpu) fn publish_record(record: &std::sync::Arc<dp::Record>) -> Result<(), StampRefusal> {
+    #[cfg(test)]
+    log::push(Call::PublishRecord(record.accepted()));
+    sw::publish_pass(std::sync::Arc::clone(record))
+}
+
+/// The pass owner is done with the record's pass (published and audited, or refused): its registry entry is removed, so
+/// a refused pass never fills the registry. After a withdrawal the entry has already refused by name.
+#[inline]
+pub(in crate::gpu) fn settle_record(accepted: dp::Accepted) {
+    #[cfg(test)]
+    log::push(Call::Settle(accepted));
+    sw::retire_pass(accepted, None);
+}
+
 /// The pass's native depth image is published and the CP goes on: 7B may credit the clip. Returns whether 7B
 /// committed it: false when 7B holds no record of the pass.
 #[inline]
@@ -108,6 +127,8 @@ pub(in crate::gpu) enum Call {
     Lifecycle(u64, u64, u64, Lifecycle),
     Retire(PassKey, Option<&'static str>),
     Commit(PassKey),
+    PublishRecord(dp::Accepted),
+    Settle(dp::Accepted),
 }
 
 #[cfg(test)]
@@ -121,6 +142,9 @@ pub(in crate::gpu) mod log {
 
     /// Takes the calls so far.
     pub(in crate::gpu) fn take() -> Vec<Call> { CALLS.with_borrow_mut(std::mem::take) }
+
+    /// The calls so far, left in place.
+    pub(in crate::gpu) fn peek() -> Vec<Call> { CALLS.with_borrow(Clone::clone) }
 }
 
 #[cfg(test)]

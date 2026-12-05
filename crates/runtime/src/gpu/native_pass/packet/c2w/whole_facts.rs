@@ -29,6 +29,7 @@ use super::prepare::spot::{self as prep, PacketKind, Proved};
 use super::span_own;
 use super::whole::{self, DrawRegs, Facts, SlotClose};
 use crate::gpu::exec::settled::SpanPacket;
+use super::whole_feed::{self, Credit};
 use super::whole_inputs::BindInputs;
 use crate::gpu::desc::Tsharp;
 use crate::gpu::exec::open_pass::ReadKey;
@@ -327,17 +328,22 @@ pub(in crate::gpu) struct LiveFacts {
     sampled: OnceCell<Vec<(Tsharp, u64)>>,
     part: RefCell<Option<Part>>,
     started: Cell<bool>,
+    /// 7B's bind-time credit (`whole_feed::Credit`), committed and asked at the close after the pass published.
+    credit: Option<Box<dyn Credit>>,
 }
 
 impl LiveFacts {
     /// Builds the facts at the bind: the seal's capture (looked up once, the census counts it), the record from
     /// `inputs`, then the lowering of every draw and the evaluation of its guest words. Nothing is resolved here: the
     /// bindings are the close's. A refusal names the first thing that is missing or does not hold.
-    pub(in crate::gpu) fn live(win: &SealWindow, capture: Arc<SpotPassCapture>, inputs: &BindInputs) -> Result<Self, &'static str> {
+    pub(in crate::gpu) fn live(win: &SealWindow, capture: Arc<SpotPassCapture>, inputs: BindInputs) -> Result<Self, &'static str> {
         // (The mapping generation before the reader's own: a move between them only makes the close refuse.)
         let map_gen = crate::mem::MAP_GEN.load(std::sync::atomic::Ordering::Acquire);
         let mut guest = Guest::new();
-        Self::build_over(depth_slots::armed(), win, Arc::clone(&inputs.record), capture, &LiveStore, &mut guest, map_gen)
+        let mut facts = Self::build_over(depth_slots::armed(), win, Arc::clone(&inputs.record), capture, &LiveStore, &mut guest, map_gen)?;
+        // (A refused build drops the credit with the inputs: the registry's entry goes with it.)
+        facts.credit = inputs.credit;
+        Ok(facts)
     }
 
     /// The build over an explicit record, store and guest words (a test's); `map_gen` is the mapping generation the
@@ -396,6 +402,7 @@ impl LiveFacts {
             key: sw_feed::PassKey { epoch: win.epoch, producer: win.producer, bind_serial: win.bind_serial },
             capture, record, target, clear, draws: lowered, packed, map_gen, resolved: OnceCell::new(),
             pending: RefCell::new(Vec::new()), sampled: OnceCell::new(), part: RefCell::new(None), started: Cell::new(false),
+            credit: None,
         })
     }
 }
@@ -519,13 +526,13 @@ impl Facts for LiveFacts {
     /// then every draw resolved in packet order into its run, the info words patched into a copy of the bind's block.
     /// A refusal is the lowering's or the resolver's own name; the runs and the block are made only if all hold.
     fn resolve_slots(&self, close: SlotClose<'_>) -> Result<(), &'static str> {
-        let SlotClose { resolver, settle, guest, store, map_gen } = close;
+        let SlotClose { resolver, settle, guest, store, map_gen, written } = close;
         if map_gen != self.map_gen { return Err(SlotRefusal::WordsUnsettled.name()); }
         if self.resolved.get().is_some() { return Err(whole::name::UNSUPPRESSIBLE); }
         let items: Vec<CloseDraw<'_>> = self.draws.iter()
             .map(|d| CloseDraw { draw: &d.draw, bound: &d.bound, words: &d.words, handle: d.handle }).collect();
         let mut packed = self.packed.clone();
-        let (runs, sampled) = depth_slots::close_draws(&items, store, resolver, settle, guest, &mut packed).map_err(refused_name)?;
+        let (runs, sampled) = depth_slots::close_draws(&items, store, resolver, settle, guest, &mut packed, written).map_err(refused_name)?;
         for (draw, run) in self.draws.iter().zip(runs) { *draw.run.borrow_mut() = Some(run); }
         // (The label of a sampled T# is for the hazard check's messages only; the bind keeps no T# address.)
         *self.pending.borrow_mut() = sampled.into_iter().map(|t| (t, 0)).collect();
@@ -584,6 +591,19 @@ impl Facts for LiveFacts {
     }
 
     fn key(&self) -> sw_feed::PassKey { self.key }
+
+    fn credit(&self, committed: bool, map_gen: u64) -> Result<(), &'static str> {
+        let Some(credit) = &self.credit else { return Ok(()) };
+        // Each draw's clip bits as the record holds them, in packet order (the order the draws were lowered in).
+        let draws: Vec<(u64, whole_feed::WantedBits)> = self.record.pass_draws()
+            .map(|draw| (draw.key.packet, draw.clip.map(|word| ((word.value >> 26) & 3) as u8).map_err(dp::Refusal::name)))
+            .collect();
+        whole_feed::audit(&**credit, committed, map_gen, &draws)
+    }
+
+    fn withdraw(&self, why: &'static str) {
+        if let Some(credit) = &self.credit { credit.withdraw(why); }
+    }
 }
 
 

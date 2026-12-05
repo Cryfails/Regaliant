@@ -14,26 +14,112 @@
 //! fetched packet one journal lookup and one copy of its words; per clip pair one lookup. Off, nothing here runs.
 //!
 //! What the lifetimes need besides `title_life` (the construction's identity in the stamp and order books, its
-//! bounds, the accepted range, the first use and the lifecycle) has no producer on this branch: 7B's `title_life` gives
-//! only the producer and the history, and no lookup gives the stamp generation of a buffer. `LifeSource` is that seam;
-//! its production value (`NoSource`) refuses `clip_stamp_unmapped_entry`, the name `Unwired` gave.
+//! bounds, the accepted range, the first use and the lifecycle) comes from `LifeSource`. Its production value is
+//! `SevenLives`, over 7B's getter for a command buffer with no record (`sw::life`):
+//!
+//! - at the prewalk: `title_construction(epoch, cb, begin, end, accepted)` for the root (begin and end are the cb
+//!   object's own header words, read once here), then `title_child(epoch, target, dwords, root)` for each indirect
+//!   buffer the root's words (and its children's) call. A refusal is given by its own name.
+//! - after `Builder::finish`: `bind_credit(epoch, record, root)`, then the record is handed to 7B's registry
+//!   (`sw_feed::publish_record`) so that its commit has an entry to open. A refusal refuses the pass.
+//! - after the pass published and `commit_pass` returned: `Credit::commit`, then `Credit::at(draw, map_gen)` for every
+//!   draw, which is mandatory and compared with the record's own clip bits (`audit`). `Credit::withdraw(reason)` on any
+//!   refusal. These only add refusals: the commit of the pass still happens only at `commit_pass`.
+//!
+//! What has no producer is refused by a local name (`name`): the root's draw ordinal is counted from the words before
+//! the pass only when nothing there can hide a draw, and a child needs its order book generation.
 #![allow(dead_code)] // The CP calls `production` through `whole::live_inputs`.
 
-use std::ops::Range;
+use std::{cell::RefCell, ops::Range, sync::Arc};
 
 use super::depth_pass as dp;
-use super::whole_inputs::{Check, DpCheck, Lives, Producers, Unwired, WindowFacts, Why};
+use super::whole_inputs::{Check, DpCheck, Lives, Producers, Unwired, WindowFacts, Why, root_start};
 use crate::gpu::native_pass::{
-    clip::stamp::{StampRefusal, reach::DrawKey, sw::{self, OwnedEmit, SetterFacts, TitleLife}},
+    clip::stamp::{StampRefusal, reach::{DrawKey, PATH}, sw::{self, OwnedEmit, SetterFacts, TitleLife, life::{BindCredit, TitleChild, TitleConstruction}}},
     direct::span::consumed::Storage,
-    packet::spot::{SealWindow, SpotPassCapture},
+    packet::spot::{Generation, SealWindow, SpotPassCapture},
+    sw_feed,
 };
+use crate::hle::libs::agc_cmd::op;
 
 /// 7B's three calls (the production value forwards to `clip::stamp::sw`; a test's records them).
 pub(in crate::gpu) trait TitleSide {
     fn title_life(&self, epoch: u64, cb: u64, generation: u64) -> Result<TitleLife, StampRefusal>;
     fn emit_receipt(&self, epoch: u64, cb: u64, generation: u64, address: u64, fetched: &[u32]) -> Result<OwnedEmit, StampRefusal>;
     fn setter_receipt(&self, epoch: u64, cb: u64, generation: u64, block: u64, index: u32) -> Result<SetterFacts, StampRefusal>;
+    /// The root of the pass as the title side proves it (`life::title_construction`).
+    fn title_construction(&self, epoch: u64, cb: u64, begin: u64, end: u64, accepted: dp::Accepted) -> Result<TitleConstruction, StampRefusal>;
+    /// An indirect child of `root` (`life::title_child`).
+    fn title_child(&self, epoch: u64, target: u64, dwords: u32, root: &TitleConstruction) -> Result<TitleChild, StampRefusal>;
+    /// The bind-time credit of the finished record (`life::bind_credit`), registered with 7B so its commit can open it.
+    fn bind_credit(&self, epoch: u64, record: &Arc<dp::Record>, root: &TitleConstruction) -> Result<Box<dyn Credit>, StampRefusal>;
+}
+
+/// The credit 7B gives the pass owner from its bind (`BindCredit`): the final clip bits at a draw, the owner's commit
+/// and its withdrawal. Refusals come back by their own names. `commit` and `withdraw` only add refusals to 7B's own
+/// gate: the registry's entry is committed by `commit_pass`, never here.
+pub(in crate::gpu) trait Credit {
+    /// Bits 26..27 of PA_CL_CLIP_CNTL at the draw packet at `draw`, final. The gate is mandatory: a refusal is returned.
+    fn at(&self, draw: u64, map_gen: u64) -> Result<u8, &'static str>;
+    /// The pass published and `commit_pass` returned: opens this credit's own gate. False when it was not open to open.
+    fn commit(&self) -> bool;
+    /// The owner's withdrawal, by the name of the refusal. The first one stays and every later `at` refuses by it.
+    fn withdraw(&self, reason: &'static str);
+}
+
+impl Credit for BindCredit {
+    fn at(&self, draw: u64, map_gen: u64) -> Result<u8, &'static str> { BindCredit::at(self, draw, map_gen).map_err(StampRefusal::name) }
+    fn commit(&self) -> bool { BindCredit::commit(self) }
+    fn withdraw(&self, reason: &'static str) { BindCredit::withdraw(self, StampRefusal::named(reason)) }
+}
+
+/// A credit whose record is in 7B's registry: the entry is removed when the owner is done with the pass (committed and
+/// audited, or refused and dropped), so a refused pass never fills the registry.
+struct Registered<C: Credit> {
+    credit: C,
+    accepted: dp::Accepted,
+}
+
+impl<C: Credit> Credit for Registered<C> {
+    fn at(&self, draw: u64, map_gen: u64) -> Result<u8, &'static str> { self.credit.at(draw, map_gen) }
+    fn commit(&self) -> bool { self.credit.commit() }
+    fn withdraw(&self, reason: &'static str) { self.credit.withdraw(reason) }
+}
+
+impl<C: Credit> Drop for Registered<C> {
+    fn drop(&mut self) { sw_feed::settle_record(self.accepted); }
+}
+
+/// What a draw's final clip bits must be, as the record holds them: the bits 26..27 of its clip word, or the name the
+/// record refuses the word under.
+pub(in crate::gpu) type WantedBits = Result<u8, &'static str>;
+
+/// The audit of the pass's draws after the pass published and 7B committed it (`committed`: `commit_pass`'s answer).
+/// Not committed by 7B: `clip_stamp_pass_uncommitted`. Then the credit's own commit, and for every draw, in order and
+/// stopping at the first refusal, `Credit::at` (its refusal by its own name), compared with the record's clip bits
+/// (`wanted`): a difference is `life_clip_bits_differ`.
+pub(in crate::gpu) fn audit(credit: &dyn Credit, committed: bool, map_gen: u64, draws: &[(u64, WantedBits)]) -> Result<(), &'static str> {
+    if !committed || !credit.commit() { return Err(StampRefusal::PassUncommitted.name()); }
+    for &(packet, wanted) in draws {
+        let bits = credit.at(packet, map_gen)?;
+        if bits != wanted? { return Err(name::CLIP_DIFFERS); }
+    }
+    Ok(())
+}
+
+/// The refusals of this feed that have no stamp or record name: what no producer proves.
+pub(in crate::gpu) mod name {
+    /// The cb object's header (begin, end, cursor) could not be read or is not a header.
+    pub const BOUNDS: &str = "life_bounds_unproven";
+    /// The draws before the pass in the accepted words cannot be counted (an indirect buffer, a predicate, a branch or
+    /// an unknown packet can hide one).
+    pub const ORDINAL: &str = "life_root_ordinal_unproven";
+    /// An indirect child that cannot be listed, bounded or given an order book generation.
+    pub const CHILD: &str = "life_child_unproven";
+    /// A bind credit asked for with no root: the lifetimes were not asked first.
+    pub const NO_ROOT: &str = "life_root_missing";
+    /// 7B's final clip bits at a draw are not the bits of the record's clip word.
+    pub const CLIP_DIFFERS: &str = "life_clip_bits_differ";
 }
 
 /// 7B's title side, as it is.
@@ -48,6 +134,21 @@ impl TitleSide for Seven {
 
     fn setter_receipt(&self, epoch: u64, cb: u64, generation: u64, block: u64, index: u32) -> Result<SetterFacts, StampRefusal> {
         sw::setter_receipt(epoch, cb, generation, block, index)
+    }
+
+    fn title_construction(&self, epoch: u64, cb: u64, begin: u64, end: u64, accepted: dp::Accepted) -> Result<TitleConstruction, StampRefusal> {
+        sw::life::title_construction(epoch, cb, begin, end, accepted)
+    }
+
+    fn title_child(&self, epoch: u64, target: u64, dwords: u32, root: &TitleConstruction) -> Result<TitleChild, StampRefusal> {
+        sw::life::title_child(epoch, target, dwords, root)
+    }
+
+    fn bind_credit(&self, epoch: u64, record: &Arc<dp::Record>, root: &TitleConstruction) -> Result<Box<dyn Credit>, StampRefusal> {
+        let credit = sw::life::bind_credit(epoch, record, root)?;
+        // The registry's entry the commit opens. A refusal of 7B's publish is the pass's refusal, by its own name.
+        sw_feed::publish_record(record)?;
+        Ok(Box::new(Registered { credit, accepted: record.accepted() }))
     }
 }
 
@@ -77,14 +178,163 @@ pub(in crate::gpu) struct SourceLives {
 
 /// Where the buffers' identity and extents come from.
 pub(in crate::gpu) trait LifeSource {
-    fn lives(&self, win: &SealWindow, capture: &SpotPassCapture) -> Check<SourceLives>;
+    fn lives(&self, title: &dyn TitleSide, win: &SealWindow, capture: &SpotPassCapture) -> Check<SourceLives>;
+
+    /// The bind-time credit of the finished record, after `lives` made the root. None: this source gives no credit.
+    fn credit(&self, title: &dyn TitleSide, record: &Arc<dp::Record>) -> Check<Option<Box<dyn Credit>>> {
+        let _ = (title, record);
+        Ok(None)
+    }
 }
 
-/// No producer of the buffers' identity exists yet: the missing history, as `Unwired` gave it.
+/// No producer of the buffers' identity: the missing history, as `Unwired` gave it.
 pub(in crate::gpu) struct NoSource;
 
 impl LifeSource for NoSource {
-    fn lives(&self, _: &SealWindow, _: &SpotPassCapture) -> Check<SourceLives> { Err(dp::Refusal::History.into()) }
+    fn lives(&self, _: &dyn TitleSide, _: &SealWindow, _: &SpotPassCapture) -> Check<SourceLives> { Err(dp::Refusal::History.into()) }
+}
+
+// ---------------------------------------------------------------------------------------------
+// SevenLives: the lifetimes from 7B's title construction getter
+
+/// The most indirect buffers one pass lists.
+const MAX_CHILDREN: usize = 32;
+/// The packet kinds that can hide a draw or a dispatch ahead of the pass, by their count or by control flow.
+const HIDING: [u32; 11] = [
+    op::INDIRECT_BUFFER, op::DRAW_INDIRECT, op::DRAW_INDEX_INDIRECT, op::DRAW_INDEX_INDIRECT_MULTI, op::DRAW_INDIRECT_MULTI,
+    op::DISPATCH_INDIRECT, op::COND_EXEC, op::SET_PREDICATION, op::REWIND, op::WAIT_REG_MEM, op::WAIT_REG_MEM64,
+];
+
+/// The command buffer object's header words: begin, end, cursor, ceiling (`packet::Bounds`), read once.
+struct Header {
+    begin: u64,
+    end: u64,
+    cursor: u64,
+}
+
+fn header(read: &dyn Fn(u64) -> Option<u32>, cb: u64) -> Option<Header> {
+    let mut words = [0u64; 4];
+    for (i, word) in words.iter_mut().enumerate() {
+        let at = cb.checked_add(8 * i as u64)?;
+        *word = u64::from(read(at)?) | u64::from(read(at.checked_add(4)?)?) << 32;
+    }
+    let [begin, end, cursor, ceiling] = words;
+    (begin != 0 && (begin | end | cursor | ceiling) & 3 == 0 && begin <= cursor && cursor <= ceiling && ceiling <= end)
+        .then_some(Header { begin, end, cursor })
+}
+
+/// The length in dwords of the packet whose header is `header` (a filler is one), or None.
+fn packet_len(header: u32) -> Option<u64> {
+    if header == 0x8000_0000 { Some(1) } else if header >> 30 == 3 { Some(u64::from((header >> 16) & 0x3fff) + 2) } else { None }
+}
+
+/// The draw and dispatch packets in `[from, to)`, or None when one thing there can hide a draw (`HIDING`), a packet is
+/// predicated, a word is unreadable or the range does not end on a packet.
+fn draws_before(read: &dyn Fn(u64) -> Option<u32>, from: u64, to: u64) -> Option<u32> {
+    let (mut at, mut draws) = (from, 0u32);
+    while at < to {
+        let header = read(at)?;
+        let len = packet_len(header)?;
+        if header != 0x8000_0000 {
+            let opcode = (header >> 8) & 0xff;
+            if header & 1 != 0 || HIDING.contains(&opcode) { return None; }
+            if matches!(opcode, op::DRAW_INDEX_2 | op::DRAW_INDEX_AUTO | op::DRAW_INDEX_OFFSET_2 | op::DISPATCH_DIRECT) {
+                draws = draws.checked_add(1)?;
+            }
+        }
+        at = at.checked_add(4 * len)?;
+    }
+    (at == to).then_some(draws)
+}
+
+/// The indirect buffers called by the packets of `[from, to)` as (target, dwords), in order. A call that chains ends
+/// the buffer (what follows never runs). None when the range cannot be read as packets.
+fn calls(read: &dyn Fn(u64) -> Option<u32>, from: u64, to: u64) -> Option<Vec<(u64, u32)>> {
+    let (mut at, mut found) = (from, Vec::new());
+    while at < to {
+        let header = read(at)?;
+        let len = packet_len(header)?;
+        if header != 0x8000_0000 && (header >> 8) & 0xff == op::INDIRECT_BUFFER {
+            if len != 4 { return None; }
+            let (lo, hi, control) = (read(at + 4)?, read(at + 8)?, read(at + 12)?);
+            found.push((u64::from(lo) | u64::from(hi) << 32, control & 0xf_ffff));
+            if control & (1 << 20) != 0 { break; }
+        }
+        at = at.checked_add(4 * len)?;
+    }
+    Some(found)
+}
+
+/// The lifetimes from 7B's getter: the root (`title_construction`) and each indirect child (`title_child`).
+pub(in crate::gpu) struct SevenLives<'a> {
+    accepted: dp::Accepted,
+    read: &'a dyn Fn(u64) -> Option<u32>,
+    /// The order book's generation of a command buffer object now (`order::generation`).
+    route: fn(u64, u64) -> Option<u64>,
+    /// The root `lives` proved, kept for the bind credit.
+    root: RefCell<Option<TitleConstruction>>,
+}
+
+impl<'a> SevenLives<'a> {
+    pub(in crate::gpu) fn new(accepted: dp::Accepted, read: &'a dyn Fn(u64) -> Option<u32>) -> Self {
+        Self { accepted, read, route: |epoch, cb| crate::gpu::native_pass::order::generation(epoch, cb).map(|(generation, _, _)| generation),
+            root: RefCell::new(None) }
+    }
+
+    /// Each child called from `[from, to)`, depth first, once each. `depth` counts the frames above this one.
+    fn children(
+        &self, title: &dyn TitleSide, root: &TitleConstruction, (from, to): (u64, u64), depth: usize, out: &mut Vec<BufferFacts>,
+    ) -> Check<()> {
+        let unproven = Why::Named(name::CHILD);
+        for (target, dwords) in calls(self.read, from, to).ok_or(unproven)? {
+            let end = target.checked_add(4 * u64::from(dwords)).ok_or(unproven)?;
+            if out.iter().any(|buffer| buffer.accepted == (target..end)) { continue; }
+            // The walk refuses a call this deep, and a pass lists a bounded number.
+            if depth + 1 >= PATH || out.len() > MAX_CHILDREN { return Err(unproven); }
+            let child = title.title_child(self.accepted.epoch, target, dwords, root).map_err(named)?;
+            let head = header(self.read, child.cb).ok_or(Why::Named(name::BOUNDS))?;
+            if (head.begin..head.end) != child.bounds || end > child.bounds.end { return Err(unproven); }
+            let route = (self.route)(self.accepted.epoch, child.cb).ok_or(unproven)?;
+            out.push(BufferFacts {
+                object: child.cb, id: child.stamp_generation, stamp_generation: child.stamp_generation, route_generation: route,
+                bounds: child.bounds, cursor: head.cursor, accepted: target..end, first_use: root.first_use,
+                lifecycle: Box::new([dp::Lifecycle::Construct]), storage: child.storage,
+            });
+            self.children(title, root, (target, end), depth + 1, out)?;
+        }
+        Ok(())
+    }
+}
+
+impl LifeSource for SevenLives<'_> {
+    fn lives(&self, title: &dyn TitleSide, win: &SealWindow, capture: &SpotPassCapture) -> Check<SourceLives> {
+        let (epoch, accepted, id) = (win.epoch, self.accepted, capture.identity);
+        if accepted.epoch != epoch || win.cb != id.cb { return Err(dp::Refusal::Identity.into()); }
+        // The route generation of the root is the capture's own, and a handed over construction names its handover.
+        let (route, handover) = match id.generation {
+            Some(Generation::Ordered(generation)) => (generation, None),
+            Some(Generation::Handover(construction, generation)) => (generation, Some(construction)),
+            None => return Err(dp::Refusal::History.into()),
+        };
+        let head = header(self.read, id.cb).ok_or(Why::Named(name::BOUNDS))?;
+        let root = title.title_construction(epoch, id.cb, head.begin, head.end, accepted).map_err(named)?;
+        let start = root_start(win, capture);
+        let ordinal = draws_before(self.read, root.accepted.start, start).ok_or(Why::Named(name::ORDINAL))?;
+        let mut buffers = vec![BufferFacts {
+            object: id.cb, id: root.stamp_generation, stamp_generation: root.stamp_generation, route_generation: route,
+            bounds: root.bounds.clone(), cursor: head.cursor, accepted: root.accepted.clone(), first_use: root.first_use,
+            lifecycle: Box::new([dp::Lifecycle::Construct]), storage: root.storage,
+        }];
+        self.children(title, &root, (start, win.close), 0, &mut buffers)?;
+        *self.root.borrow_mut() = Some(root);
+        Ok(SourceLives { accepted, root_draw_ordinal: ordinal, handover, buffers })
+    }
+
+    fn credit(&self, title: &dyn TitleSide, record: &Arc<dp::Record>) -> Check<Option<Box<dyn Credit>>> {
+        let root = self.root.borrow();
+        let root = root.as_ref().ok_or(Why::Named(name::NO_ROOT))?;
+        title.bind_credit(record.accepted().epoch, record, root).map(Some).map_err(named)
+    }
 }
 
 /// A stamp refusal as the bind's refusal: its own name.
@@ -95,12 +345,14 @@ pub(in crate::gpu) struct Live<T, L> {
     pub life: L,
 }
 
-/// The producers of the live bind.
-pub(in crate::gpu) fn production() -> Live<Seven, NoSource> { Live { title: Seven, life: NoSource } }
+/// The producers of the live bind for the accepted entry `accepted`, over the bind's reader of guest words.
+pub(in crate::gpu) fn production(accepted: dp::Accepted, read: &dyn Fn(u64) -> Option<u32>) -> Live<Seven, SevenLives<'_>> {
+    Live { title: Seven, life: SevenLives::new(accepted, read) }
+}
 
 impl<T: TitleSide, L: LifeSource> Producers for Live<T, L> {
     fn lifetimes(&self, win: &SealWindow, capture: &SpotPassCapture) -> Check<Lives> {
-        let source = self.life.lives(win, capture)?;
+        let source = self.life.lives(&self.title, win, capture)?;
         let mut items = Vec::with_capacity(source.buffers.len());
         for buffer in source.buffers {
             let life = self.title.title_life(win.epoch, buffer.object, buffer.stamp_generation).map_err(named)?;
@@ -133,20 +385,31 @@ impl<T: TitleSide, L: LifeSource> Producers for Live<T, L> {
     fn prior_writes(&self) -> DpCheck<Vec<dp::Write>> { Unwired.prior_writes() }
     fn draw_writes(&self, key: &DrawKey, at: dp::Occurrence) -> DpCheck<Vec<dp::Write>> { Unwired.draw_writes(key, at) }
     fn memory_writes(&self, at: dp::Occurrence) -> DpCheck<Vec<dp::Write>> { Unwired.memory_writes(at) }
+
+    fn bind_credit(&self, record: &Arc<dp::Record>) -> Check<Option<Box<dyn Credit>>> { self.life.credit(&self.title, record) }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use super::super::whole_inputs::tests as fx;
-    use std::cell::RefCell;
+    use crate::hle::libs::agc::pm4_hdr;
+    use std::{cell::RefCell, collections::HashMap, rc::Rc};
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     enum Call {
         Life(u64, u64, u64),
         Emit(u64, u64, u64, u64),
         Setter(u64, u64, u64, u64, u32),
+        Construction(u64, u64, u64, u64),
+        Child(u64, u64, u32),
+        Credit(u64),
     }
+
+    /// The root's accepted words start here in the fake title side.
+    const ROOT_START: u64 = 0x1000;
+    /// The fake root command buffer object (its header words are at this address).
+    const ROOT_CB: u64 = 0x400;
 
     /// A title side that records its calls and answers from its fields.
     struct Fake {
@@ -154,10 +417,51 @@ mod tests {
         life: Result<(u64, Result<(), StampRefusal>), StampRefusal>,
         emit: Result<(), StampRefusal>,
         setter: Result<(), StampRefusal>,
+        construction: Result<(), StampRefusal>,
+        /// The first word of the accepted entry the root reports.
+        accepted_start: u64,
+        /// The child refusals by target (a target not listed is proven).
+        children: HashMap<u64, StampRefusal>,
+        bind: Result<(), StampRefusal>,
+        credit: Rc<RefCell<Vec<CreditCall>>>,
     }
 
     impl Fake {
-        fn ok() -> Self { Self { calls: RefCell::default(), life: Ok((fx::CB.producer, Ok(()))), emit: Ok(()), setter: Ok(()) } }
+        fn ok() -> Self {
+            Self { calls: RefCell::default(), life: Ok((fx::CB.producer, Ok(()))), emit: Ok(()), setter: Ok(()), construction: Ok(()),
+                accepted_start: ROOT_START, children: HashMap::new(), bind: Ok(()), credit: Rc::default() }
+        }
+    }
+
+    /// What a fake credit was asked, in order.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum CreditCall {
+        Commit,
+        At(u64, u64),
+        Withdraw(&'static str),
+    }
+
+    /// A credit that records its calls and answers `at` from a table (a draw not listed gives bits 1).
+    struct FakeCredit {
+        calls: Rc<RefCell<Vec<CreditCall>>>,
+        commits: bool,
+        at: HashMap<u64, Result<u8, &'static str>>,
+    }
+
+    impl FakeCredit {
+        fn new(commits: bool) -> (Self, Rc<RefCell<Vec<CreditCall>>>) {
+            let calls = Rc::<RefCell<Vec<CreditCall>>>::default();
+            (Self { calls: Rc::clone(&calls), commits, at: HashMap::new() }, calls)
+        }
+    }
+
+    impl Credit for FakeCredit {
+        fn at(&self, draw: u64, map_gen: u64) -> Result<u8, &'static str> {
+            self.calls.borrow_mut().push(CreditCall::At(draw, map_gen));
+            self.at.get(&draw).copied().unwrap_or(Ok(1))
+        }
+        fn commit(&self) -> bool { self.calls.borrow_mut().push(CreditCall::Commit); self.commits }
+        fn withdraw(&self, reason: &'static str) { self.calls.borrow_mut().push(CreditCall::Withdraw(reason)); }
     }
 
     impl TitleSide for Fake {
@@ -180,13 +484,37 @@ mod tests {
                 count_address: block + 12, committed_count: index + 1, cached_address: fx::ENCODER + 0xfc, cached_word: pair[1],
             })
         }
+
+        fn title_construction(&self, epoch: u64, cb: u64, begin: u64, end: u64, accepted: dp::Accepted) -> Result<TitleConstruction, StampRefusal> {
+            self.calls.borrow_mut().push(Call::Construction(epoch, cb, begin, end));
+            self.construction.map(|()| TitleConstruction {
+                stamp_generation: fx::CB.stamp_generation, bounds: begin..end, accepted: self.accepted_start..ROOT_START + 0x100,
+                first_use: accepted, storage: fx::STREAM,
+            })
+        }
+
+        fn title_child(&self, epoch: u64, target: u64, dwords: u32, root: &TitleConstruction) -> Result<TitleChild, StampRefusal> {
+            self.calls.borrow_mut().push(Call::Child(epoch, target, dwords));
+            assert_eq!(root.stamp_generation, fx::CB.stamp_generation, "the child is asked under the root");
+            match self.children.get(&target) {
+                Some(refusal) => Err(*refusal),
+                None => Ok(TitleChild { cb: target >> 4, stamp_generation: 40 + (target >> 12), bounds: target..target + 0x100, storage: root.storage }),
+            }
+        }
+
+        fn bind_credit(&self, epoch: u64, record: &Arc<dp::Record>, root: &TitleConstruction) -> Result<Box<dyn Credit>, StampRefusal> {
+            self.calls.borrow_mut().push(Call::Credit(epoch));
+            assert_eq!(record.accepted().epoch, epoch);
+            assert_eq!(root.stamp_generation, fx::CB.stamp_generation, "the credit is over the root the lifetimes proved");
+            self.bind.map(|()| Box::new(FakeCredit { calls: Rc::clone(&self.credit), commits: true, at: HashMap::new() }) as Box<dyn Credit>)
+        }
     }
 
     /// A source with one buffer, the pass's root.
     struct Source;
 
     impl LifeSource for Source {
-        fn lives(&self, win: &SealWindow, _: &SpotPassCapture) -> Check<SourceLives> {
+        fn lives(&self, _: &dyn TitleSide, win: &SealWindow, _: &SpotPassCapture) -> Check<SourceLives> {
             let range = fx::ROOT..win.close;
             Ok(SourceLives {
                 accepted: fx::ACCEPTED, root_draw_ordinal: 0, handover: None,
@@ -293,6 +621,287 @@ mod tests {
         assert_eq!(inputs.record.blocks()[0].generation, Storage { allocation: fx::TABLE, generation: fx::MAP_GEN, mapping: fx::STREAM.mapping, version: 1 });
     }
 
+    // ----- SevenLives: the root, the children, the credit -----
+
+    fn put(words: &mut HashMap<u64, u32>, at: u64, data: &[u32]) {
+        for (i, word) in data.iter().enumerate() { words.insert(at + 4 * i as u64, *word); }
+    }
+
+    fn head(begin: u64, end: u64, cursor: u64) -> Vec<u32> {
+        [begin, end, cursor, cursor].iter().flat_map(|q| [*q as u32, (*q >> 32) as u32]).collect()
+    }
+
+    fn call(target: u64, dwords: u32, chain: bool) -> [u32; 4] {
+        [pm4_hdr(op::INDIRECT_BUFFER, 3, false), target as u32, (target >> 32) as u32, dwords | if chain { 1 << 20 } else { 0 }]
+    }
+
+    const FILLER: u32 = 0x8000_0000;
+
+    /// Guest words: the root cb's header, its window (a call to 0x8000, four fillers), the child at 0x8000 that calls the
+    /// one at 0x9000, and the children's cb headers (at `target >> 4`, where the fake title puts their cb).
+    fn guest() -> HashMap<u64, u32> {
+        let mut words = HashMap::new();
+        put(&mut words, ROOT_CB, &head(0x1000, 0x2000, 0x1100));
+        put(&mut words, 0x800, &head(0x8000, 0x8100, 0x8010));
+        put(&mut words, 0x900, &head(0x9000, 0x9100, 0x9008));
+        put(&mut words, 0x1000, &call(0x8000, 4, false));
+        put(&mut words, 0x1010, &[FILLER; 4]);
+        put(&mut words, 0x8000, &call(0x9000, 2, false));
+        put(&mut words, 0x9000, &[FILLER; 2]);
+        words
+    }
+
+    fn window() -> SealWindow { SealWindow { cb: ROOT_CB, bind: 0x1000, close: 0x1020, ..fx::window() } }
+
+    fn capture() -> SpotPassCapture {
+        let mut capture = Arc::try_unwrap(fx::capture()).ok().expect("one owner");
+        capture.identity.cb = ROOT_CB;
+        capture
+    }
+
+    fn lives_over<'a>(read: &'a dyn Fn(u64) -> Option<u32>) -> SevenLives<'a> {
+        SevenLives { route: |_, cb| Some(cb + 1000), ..SevenLives::new(fx::ACCEPTED, read) }
+    }
+
+    #[test]
+    fn the_lifetimes_ask_the_title_for_the_root_then_each_child_depth_first() {
+        let memory = guest();
+        let read = |at: u64| memory.get(&at).copied();
+        let fake = Fake::ok();
+        let lives = lives_over(&read);
+        let got = lives.lives(&fake, &window(), &capture()).ok().expect("a proved root and two children");
+        let epoch = fx::ACCEPTED.epoch;
+        assert_eq!(*fake.calls.borrow(), vec![
+            Call::Construction(epoch, ROOT_CB, 0x1000, 0x2000), Call::Child(epoch, 0x8000, 4), Call::Child(epoch, 0x9000, 2),
+        ]);
+        assert_eq!((got.accepted, got.root_draw_ordinal, got.handover.is_some()), (fx::ACCEPTED, 0, false));
+        assert_eq!(got.buffers.iter().map(|b| (b.object, b.route_generation, b.cursor)).collect::<Vec<_>>(), vec![
+            (ROOT_CB, fx::CB.route_generation, 0x1100), (0x800, 0x800 + 1000, 0x8010), (0x900, 0x900 + 1000, 0x9008),
+        ]);
+        assert_eq!(got.buffers.iter().map(|b| b.accepted.clone()).collect::<Vec<_>>(), vec![0x1000..0x1100, 0x8000..0x8010, 0x9000..0x9008]);
+        assert!(got.buffers.iter().all(|b| b.first_use == fx::ACCEPTED && *b.lifecycle == [dp::Lifecycle::Construct]));
+        assert_eq!(got.buffers[0].stamp_generation, fx::CB.stamp_generation);
+        // A second call of the same child lists it once.
+        let mut twice = guest();
+        put(&mut twice, 0x1010, &call(0x8000, 4, false));
+        let read = |at: u64| twice.get(&at).copied();
+        let fake = Fake::ok();
+        let got = lives_over(&read).lives(&fake, &window(), &capture()).ok().expect("one child listed once");
+        assert_eq!(got.buffers.len(), 3);
+        assert_eq!(fake.calls.borrow().iter().filter(|c| matches!(c, Call::Child(..))).count(), 2);
+    }
+
+    #[test]
+    fn every_unproven_fact_of_the_lifetimes_refuses_by_a_name_and_asks_nothing_further() {
+        let memory = guest();
+        let read = |at: u64| memory.get(&at).copied();
+        let name_of = |lives: &SevenLives<'_>, fake: &Fake, win: &SealWindow, capture: &SpotPassCapture| {
+            lives.lives(fake, win, capture).err().map(Why::name)
+        };
+        // The root's refusal is the title's own, before any child is asked.
+        let fake = Fake { construction: Err(StampRefusal::Grown), ..Fake::ok() };
+        assert_eq!(name_of(&lives_over(&read), &fake, &window(), &capture()), Some("clip_stamp_grown"));
+        assert_eq!(fake.calls.borrow().len(), 1);
+        // A child's refusal is the title's own too, and the walk stops at it.
+        let fake = Fake { children: HashMap::from([(0x9000, StampRefusal::SharedWriter)]), ..Fake::ok() };
+        assert_eq!(name_of(&lives_over(&read), &fake, &window(), &capture()), Some("clip_stamp_shared_writer"));
+        assert_eq!(fake.calls.borrow().len(), 3);
+        // An unreadable header, or one that is not a header: no title call at all.
+        let blind = |at: u64| if at == ROOT_CB { None } else { memory.get(&at).copied() };
+        let fake = Fake::ok();
+        assert_eq!(name_of(&lives_over(&blind), &fake, &window(), &capture()), Some(name::BOUNDS));
+        let mut bad = guest();
+        put(&mut bad, ROOT_CB, &head(0x1000, 0x2000, 0x3000));
+        let read_bad = |at: u64| bad.get(&at).copied();
+        assert_eq!(name_of(&lives_over(&read_bad), &fake, &window(), &capture()), Some(name::BOUNDS));
+        assert!(fake.calls.borrow().is_empty());
+        // A child whose header is not the bounds the title gave, one with no order book generation, one cut short.
+        let mut other = guest();
+        put(&mut other, 0x800, &head(0x8010, 0x8100, 0x8010));
+        let read_other = |at: u64| other.get(&at).copied();
+        assert_eq!(name_of(&lives_over(&read_other), &Fake::ok(), &window(), &capture()), Some(name::CHILD));
+        let unrouted = SevenLives { route: |_, _| None, ..SevenLives::new(fx::ACCEPTED, &read) };
+        assert_eq!(name_of(&unrouted, &Fake::ok(), &window(), &capture()), Some(name::CHILD));
+        let mut cut = guest();
+        cut.remove(&0x800c);
+        let read_cut = |at: u64| cut.get(&at).copied();
+        assert_eq!(name_of(&lives_over(&read_cut), &Fake::ok(), &window(), &capture()), Some(name::CHILD));
+        // Another window's cb, an accepted entry of another epoch, and a capture with no generation.
+        let elsewhere = SealWindow { cb: ROOT_CB + 8, ..window() };
+        assert_eq!(name_of(&lives_over(&read), &Fake::ok(), &elsewhere, &capture()), Some("clip_stamp_unmapped_entry"));
+        let late = SevenLives::new(dp::Accepted { epoch: 99, ..fx::ACCEPTED }, &read);
+        assert_eq!(name_of(&late, &Fake::ok(), &window(), &capture()), Some("clip_stamp_unmapped_entry"));
+        let mut ungenerated = capture();
+        ungenerated.identity.generation = None;
+        assert_eq!(name_of(&lives_over(&read), &Fake::ok(), &window(), &ungenerated), Some("clip_stamp_unmapped_entry"));
+    }
+
+    #[test]
+    fn the_roots_draw_ordinal_is_counted_from_the_accepted_words_or_refused() {
+        let at = |memory: &HashMap<u64, u32>, from: u64, to: u64| draws_before(&|a| memory.get(&a).copied(), from, to);
+        let mut words = HashMap::new();
+        let draw = [pm4_hdr(op::DRAW_INDEX_AUTO, 2, false), 3, 2];
+        put(&mut words, 0x1000, &draw);
+        put(&mut words, 0x100c, &[pm4_hdr(op::DISPATCH_DIRECT, 3, false), 1, 1, 1]);
+        put(&mut words, 0x101c, &[FILLER]);
+        put(&mut words, 0x1020, &[pm4_hdr(op::NOP, 1, false), 0]);
+        assert_eq!(at(&words, 0x1000, 0x1028), Some(2));
+        assert_eq!((at(&words, 0x1000, 0x1000), at(&words, 0x101c, 0x1028)), (Some(0), Some(0)));
+        // A range that ends inside a packet, or holds an unreadable word.
+        assert_eq!((at(&words, 0x1000, 0x1008), at(&words, 0x1000, 0x1030)), (None, None));
+        // Anything that can hide a draw: an indirect call, an indirect draw, a predicate, a branch, an unknown header.
+        for hiding in [
+            call(0x8000, 4, false).to_vec(), vec![pm4_hdr(op::DRAW_INDIRECT, 3, false), 0, 0, 0],
+            vec![pm4_hdr(op::DRAW_INDEX_AUTO, 2, false) | 1, 3, 2], vec![pm4_hdr(op::COND_EXEC, 3, false), 0, 0, 0],
+            vec![pm4_hdr(op::WAIT_REG_MEM, 6, false), 0, 0, 0, 0, 0, 0], vec![0x1234_5678],
+        ] {
+            let mut memory = words.clone();
+            put(&mut memory, 0x1000, &hiding);
+            let end = 0x1000 + 4 * hiding.len() as u64;
+            assert_eq!(at(&memory, 0x1000, end), None, "{hiding:x?}");
+        }
+        // Through the lifetimes: a draw ahead of the pass in the accepted words is the root's ordinal, a hidden one refuses.
+        let mut memory = guest();
+        put(&mut memory, 0x0ff4, &draw);
+        put(&mut memory, 0x1000, &call(0x8000, 4, false));
+        let (win, read) = (SealWindow { bind: 0x1000, ..window() }, |a: u64| memory.get(&a).copied());
+        let fake = Fake { accepted_start: 0x0ff4, ..Fake::ok() };
+        let got = lives_over(&read).lives(&fake, &win, &capture()).ok().expect("one draw ahead of the pass");
+        assert_eq!(got.root_draw_ordinal, 1);
+        put(&mut memory, 0x0ff4, &call(0x7000, 4, false));
+        let read = |a: u64| memory.get(&a).copied();
+        assert_eq!(lives_over(&read).lives(&fake, &win, &capture()).err().map(Why::name), Some(name::ORDINAL));
+    }
+
+    #[test]
+    fn a_chained_call_ends_the_buffer_and_a_malformed_one_is_not_listed() {
+        let mut words = HashMap::new();
+        put(&mut words, 0x1000, &call(0x8000, 4, true));
+        put(&mut words, 0x1010, &call(0x9000, 2, false));
+        assert_eq!(calls(&|a| words.get(&a).copied(), 0x1000, 0x1020), Some(vec![(0x8000, 4)]));
+        put(&mut words, 0x1000, &call(0x8000, 4, false));
+        assert_eq!(calls(&|a| words.get(&a).copied(), 0x1000, 0x1020), Some(vec![(0x8000, 4), (0x9000, 2)]));
+        // An indirect buffer packet of the wrong length, and an unreadable word: no list.
+        put(&mut words, 0x1000, &[pm4_hdr(op::INDIRECT_BUFFER, 2, false), 0x8000, 0]);
+        assert_eq!(calls(&|a| words.get(&a).copied(), 0x1000, 0x100c), None);
+        assert_eq!(calls(&|a| words.get(&a).copied(), 0x1000, 0x1030), None);
+    }
+
+    #[test]
+    fn the_bind_credit_is_asked_over_the_root_the_lifetimes_made_and_never_before() {
+        let memory = guest();
+        let read = |at: u64| memory.get(&at).copied();
+        let fake = Fake::ok();
+        let lives = lives_over(&read);
+        let record = fx::walk(&fx::proved(), &fx::Memory::new(), fx::MAP_GEN).ok().expect("the proved pass walks").record;
+        // No root yet: refused by a name, and 7B is not asked.
+        assert_eq!(lives.credit(&fake, &record).err(), Some(Why::Named(name::NO_ROOT)));
+        assert!(fake.calls.borrow().is_empty());
+        lives.lives(&fake, &window(), &capture()).ok().expect("lives");
+        let credit = lives.credit(&fake, &record).ok().expect("the bind credit").expect("a credit");
+        assert_eq!(fake.calls.borrow().last(), Some(&Call::Credit(fx::ACCEPTED.epoch)));
+        assert!(credit.commit());
+        assert_eq!(*fake.credit.borrow(), vec![CreditCall::Commit]);
+        // 7B's refusal at the bind is the pass's, by its own name.
+        let fake = Fake { bind: Err(StampRefusal::BlockWindow), ..Fake::ok() };
+        let again = lives_over(&read);
+        again.lives(&fake, &window(), &capture()).ok().expect("lives");
+        assert_eq!(again.credit(&fake, &record).err().map(Why::name), Some(StampRefusal::BlockWindow.name()));
+        // A source with no credit (the default) gives none.
+        assert!(Source.credit(&fake, &record).ok().expect("no refusal").is_none());
+    }
+
+    /// The proved pass's producers, with a bind credit that sees the record when it is asked.
+    struct Credited {
+        inner: fx::Proved,
+        asked: RefCell<Vec<(dp::Accepted, usize)>>,
+        answer: Result<Rc<RefCell<Vec<CreditCall>>>, Why>,
+    }
+
+    impl Producers for Credited {
+        fn lifetimes(&self, win: &SealWindow, capture: &SpotPassCapture) -> Check<Lives> { self.inner.lifetimes(win, capture) }
+        fn emit(&self, epoch: u64, c: dp::Construction, address: u64, words: &[u32]) -> Check<OwnedEmit> { self.inner.emit(epoch, c, address, words) }
+        fn pair_window(&self, at: dp::Occurrence, table: u64, count: u32) -> Option<WindowFacts> { self.inner.pair_window(at, table, count) }
+        fn setter(&self, epoch: u64, c: dp::Construction, block: u64, index: u32) -> Check<SetterFacts> { self.inner.setter(epoch, c, block, index) }
+        fn prior_writes(&self) -> DpCheck<Vec<dp::Write>> { Ok(Vec::new()) }
+        fn draw_writes(&self, _: &DrawKey, _: dp::Occurrence) -> DpCheck<Vec<dp::Write>> { Ok(Vec::new()) }
+        fn memory_writes(&self, _: dp::Occurrence) -> DpCheck<Vec<dp::Write>> { Ok(Vec::new()) }
+        fn bind_credit(&self, record: &Arc<dp::Record>) -> Check<Option<Box<dyn Credit>>> {
+            self.asked.borrow_mut().push((record.accepted(), record.pass_draws().count()));
+            match &self.answer {
+                Ok(calls) => Ok(Some(Box::new(FakeCredit { calls: Rc::clone(calls), commits: true, at: HashMap::new() }))),
+                Err(why) => Err(*why),
+            }
+        }
+    }
+
+    #[test]
+    fn the_prewalk_asks_for_the_credit_only_over_the_finished_record_and_a_refusal_refuses_the_pass() {
+        let memory = fx::Memory::new();
+        let calls = Rc::<RefCell<Vec<CreditCall>>>::default();
+        let producers = Credited { inner: fx::proved(), asked: RefCell::default(), answer: Ok(Rc::clone(&calls)) };
+        let inputs = fx::walk(&producers, &memory, fx::MAP_GEN).ok().expect("the proved pass walks");
+        // Asked once, with the record complete (its one draw is in it), for the accepted entry.
+        assert_eq!(*producers.asked.borrow(), vec![(fx::ACCEPTED, 1)]);
+        let credit = inputs.credit.expect("the inputs carry the credit to the close");
+        assert!(credit.commit() && calls.borrow().as_slice() == [CreditCall::Commit]);
+        // A refusal of the credit refuses the whole bind by that name.
+        let refused = Credited { inner: fx::proved(), asked: RefCell::default(), answer: Err(Why::Named("clip_stamp_block_count")) };
+        assert_eq!(fx::walk(&refused, &memory, fx::MAP_GEN).err(), Some("clip_stamp_block_count"));
+        // Producers that give no credit (the default) leave none.
+        assert!(fx::walk(&fx::proved(), &memory, fx::MAP_GEN).ok().expect("walks").credit.is_none());
+    }
+
+    /// The pass's draws as the audit sees them: (packet, the record's clip bits).
+    fn draws() -> Vec<(u64, WantedBits)> { vec![(0x1010, Ok(1)), (0x1030, Ok(1)), (0x1050, Ok(2))] }
+
+    #[test]
+    fn the_audit_commits_the_credit_then_asks_every_draw_in_order_and_compares_the_bits() {
+        let (credit, calls) = FakeCredit::new(true);
+        assert_eq!(audit(&credit, true, 9, &[(0x1010, Ok(1)), (0x1030, Ok(1))]), Ok(()));
+        assert_eq!(*calls.borrow(), vec![CreditCall::Commit, CreditCall::At(0x1010, 9), CreditCall::At(0x1030, 9)]);
+        // 7B did not commit the pass (`commit_pass` gave false): no commit, no draw asked, by its own name.
+        let (credit, calls) = FakeCredit::new(true);
+        assert_eq!(audit(&credit, false, 9, &draws()), Err("clip_stamp_pass_uncommitted"));
+        assert!(calls.borrow().is_empty());
+        // The credit's own gate was not open to open (already committed or withdrawn): the same name, no draw asked.
+        let (credit, calls) = FakeCredit::new(false);
+        assert_eq!(audit(&credit, true, 9, &draws()), Err("clip_stamp_pass_uncommitted"));
+        assert_eq!(*calls.borrow(), vec![CreditCall::Commit]);
+    }
+
+    #[test]
+    fn a_gate_refusal_of_the_credit_stops_the_audit_by_its_own_name_and_a_bit_difference_is_named() {
+        // The gate is mandatory at every draw: the second draw's refusal is the pass's, and the third is never asked.
+        let (mut credit, calls) = FakeCredit::new(true);
+        credit.at.insert(0x1030, Err("clip_stamp_shared_writer"));
+        assert_eq!(audit(&credit, true, 9, &draws()), Err("clip_stamp_shared_writer"));
+        assert_eq!(*calls.borrow(), vec![CreditCall::Commit, CreditCall::At(0x1010, 9), CreditCall::At(0x1030, 9)]);
+        // The credit's bits are not the record's clip bits: named, not mapped to a nearby refusal.
+        let (mut credit, _) = FakeCredit::new(true);
+        credit.at.insert(0x1050, Ok(3));
+        assert_eq!(audit(&credit, true, 9, &draws()), Err(name::CLIP_DIFFERS));
+        // A record word that is itself refused: its name, after the credit's own gate was asked.
+        let (credit, calls) = FakeCredit::new(true);
+        assert_eq!(audit(&credit, true, 9, &[(0x1010, Err("clip_stamp_default"))]), Err("clip_stamp_default"));
+        assert_eq!(calls.borrow().len(), 2);
+    }
+
+    #[test]
+    fn a_registered_credit_is_removed_from_7bs_registry_when_the_owner_is_done_with_it() {
+        let _ = sw_feed::log::take();
+        let accepted = fx::ACCEPTED;
+        // `Registered` passes every call through and settles its record's entry on drop, and only then (7B holds none here).
+        let (credit, calls) = FakeCredit::new(true);
+        let held = Registered { credit, accepted };
+        assert_eq!((held.commit(), held.at(0x1010, 4), held.at(0x1020, 4)), (true, Ok(1), Ok(1)));
+        held.withdraw("clip_stamp_grown");
+        assert!(sw_feed::log::peek().is_empty(), "nothing is settled while the pass is held");
+        drop(held);
+        assert_eq!(sw_feed::log::take(), [sw_feed::Call::Settle(accepted)]);
+        assert_eq!(*calls.borrow(), vec![CreditCall::Commit, CreditCall::At(0x1010, 4), CreditCall::At(0x1020, 4), CreditCall::Withdraw("clip_stamp_grown")]);
+    }
+
     #[test]
     fn seven_refuses_by_its_own_name_when_the_stamp_is_not_armed() {
         // No stamp epoch is live for this one: each of 7B's three calls refuses `clip_stamp_unapplied`, none panics.
@@ -300,5 +909,16 @@ mod tests {
         assert_eq!(Seven.title_life(epoch, 1, 1).err().map(StampRefusal::name), Some("clip_stamp_unapplied"));
         assert_eq!(Seven.emit_receipt(epoch, 1, 1, 0x1000, &[0]).err().map(StampRefusal::name), Some("clip_stamp_unapplied"));
         assert_eq!(Seven.setter_receipt(epoch, 1, 1, 0x1000, 0).err().map(StampRefusal::name), Some("clip_stamp_unapplied"));
+        // The three calls of the lifetimes' getter and the bind credit refuse the same way, and nothing is published.
+        let accepted = dp::Accepted { epoch, ..fx::ACCEPTED };
+        let root = Seven.title_construction(epoch, 1, 0x1000, 0x2000, accepted);
+        assert_eq!(root.as_ref().err().map(|r| r.name()), Some("clip_stamp_unapplied"));
+        let root = TitleConstruction { stamp_generation: 1, bounds: 0x1000..0x2000, accepted: 0x1000..0x1100, first_use: accepted, storage: fx::STREAM };
+        assert_eq!(Seven.title_child(epoch, 0x8000, 4, &root).err().map(|r| r.name()), Some("clip_stamp_unapplied"));
+        let _ = sw_feed::log::take();
+        let record = fx::walk(&fx::proved(), &fx::Memory::new(), fx::MAP_GEN).ok().expect("the proved pass walks").record;
+        let unarmed = Seven.bind_credit(epoch, &record, &root);
+        assert_eq!(unarmed.err().map(|r| r.name()), Some("clip_stamp_unapplied"));
+        assert!(sw_feed::log::take().is_empty(), "a refused bind credit publishes nothing to 7B");
     }
 }

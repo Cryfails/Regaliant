@@ -103,6 +103,12 @@ pub(in crate::gpu::native_pass) enum SlotRefusal {
     /// A draw's kept bind reads are not settled at the close (a GPU-ordered write may be pending, a byte changed since
     /// the bind, or the mapping moved).
     WordsUnsettled,
+    /// A draw's kept bind reads overlap a range the pass itself writes (its depth, stencil or HTILE planes): the bind
+    /// kept the bytes from before the pass's writes, which the hardware's draw would see after them. A local C2-W
+    /// name; the dp record has no variant for it.
+    WordsPassWritten,
+    /// The pass's write set is not proven, so no kept read can be shown disjoint from it.
+    WriteSetUnproven,
     /// A refusal the resolver gave, under the name it gave (`ResolveRefusal`).
     Resolver(&'static str),
     /// A refusal the shared lowering names.
@@ -114,6 +120,7 @@ impl SlotRefusal {
         Self::Off, Self::Slot0, Self::FadeWalk, Self::OptionalDrawer, Self::IndirectMulti, Self::UnknownSlot,
         Self::Technique, Self::StateUnread, Self::BindingUnproven, Self::ColourWrite, Self::StencilUnproven,
         Self::PairUnstored, Self::PairDiffers, Self::Topology, Self::IndexBounds, Self::IndexWidth, Self::WordsUnsettled,
+        Self::WordsPassWritten, Self::WriteSetUnproven,
     ];
 
     pub(in crate::gpu::native_pass) const fn name(self) -> &'static str {
@@ -135,6 +142,8 @@ impl SlotRefusal {
             Self::IndexBounds => "slot_index_bounds",
             Self::IndexWidth => "slot_index_width_unproven",
             Self::WordsUnsettled => "slot_words_unsettled",
+            Self::WordsPassWritten => "slot_words_pass_written",
+            Self::WriteSetUnproven => "slot_write_set_unproven",
             Self::Resolver(name) => name,
             Self::State(refusal) => refusal.name(),
         }
@@ -889,11 +898,23 @@ impl SlotDraw {
 /// ranges is pending, and a re-read finds the bytes the bind saw. The interval's own writes land in guest memory
 /// before the close, so the re-read sees them; a draw that logged no read has nothing to settle. Any other answer is
 /// `slot_words_unsettled`.
+///
+/// Before that, every kept read is tested against the pass's own write set (`written`: the depth, stencil and HTILE
+/// ranges as (base, len)). The pass's draws and fills are suppressed until the close, so the old core's logs and the
+/// re-read cannot see them: a read that overlaps one would be proven on the bytes from before the pass's writes.
+/// Overlap is `slot_words_pass_written`; a write set that is not proven (`Err`) is `slot_write_set_unproven`. One check
+/// covers the draws and the fills, because every in-pass guest write lies inside the write set.
 pub(in crate::gpu::native_pass) fn settle_words(
-    words: &PartWords, mem: &mut dyn GuestWords, source: &mut dyn SettleSource,
+    words: &PartWords, mem: &mut dyn GuestWords, source: &mut dyn SettleSource, written: Result<&[(u64, u64)], &'static str>,
 ) -> Check<()> {
     let unsettled = || Refused::new(SlotRefusal::WordsUnsettled, "bind.words");
     if words.reads.len() == 0 { return Ok(()); }
+    let written = written.map_err(|_| Refused::new(SlotRefusal::WriteSetUnproven, "bind.words"))?;
+    for (address, bytes) in words.reads.ranges() {
+        if written.iter().any(|&range| overlaps((address, bytes.len() as u64), range)) {
+            return Err(Refused::new(SlotRefusal::WordsPassWritten, "bind.words"));
+        }
+    }
     let epoch = source.settle_epoch();
     if source.settled(&words.reads, SpanKind::Point, &epoch) != Settled::Proven { return Err(unsettled()); }
     // The largest read is one group of loads.
@@ -904,6 +925,12 @@ pub(in crate::gpu::native_pass) fn settle_words(
         if again != first { return Err(unsettled()); }
     }
     Ok(())
+}
+
+/// Whether two (base, len) ranges share a byte. An empty range shares none.
+fn overlaps(a: (u64, u64), b: (u64, u64)) -> bool {
+    let (a_end, b_end) = (u128::from(a.0) + u128::from(a.1), u128::from(b.0) + u128::from(b.1));
+    a.1 != 0 && b.1 != 0 && u128::from(a.0) < b_end && u128::from(b.0) < a_end
 }
 
 /// One draw as the close sees it: its lowering, what the bind left of it and the pair handle it was lowered under.
@@ -917,12 +944,13 @@ pub(in crate::gpu::native_pass) struct CloseDraw<'a> {
 /// The close of a pass's draws, in packet order. Every draw's kept reads are settled first (a draw refused
 /// unsettled never reaches the resolver); then each draw's store entry is looked up again (the handle it was lowered
 /// under must be the one found: `slot_pair_differs`) and resolved. `packed` is the part's SGPR block, the info words
-/// patched in. Gives the runs in draw order and the T#s the draws sample.
+/// patched in. Gives the runs in draw order and the T#s the draws sample. `written` is the pass's write set, which no
+/// kept read may overlap (`settle_words`).
 pub(in crate::gpu::native_pass) fn close_draws(
     draws: &[CloseDraw<'_>], store: &(impl SlotStore + ?Sized), resolver: &mut dyn SlotResolver,
-    settle: &mut dyn SettleSource, mem: &mut dyn GuestWords, packed: &mut [u32],
+    settle: &mut dyn SettleSource, mem: &mut dyn GuestWords, packed: &mut [u32], written: Result<&[(u64, u64)], &'static str>,
 ) -> Check<(Vec<SlotRun>, Vec<Tsharp>)> {
-    for draw in draws { settle_words(draw.words, mem, settle)?; }
+    for draw in draws { settle_words(draw.words, mem, settle, written)?; }
     let mut runs = Vec::with_capacity(draws.len());
     let mut sampled = Vec::new();
     for draw in draws {
@@ -1529,9 +1557,15 @@ mod tests {
     }
 
     fn close(pass: &mut Pass, store: &Store, resolver: &mut Resolver, settle: &mut Settle) -> Check<(Vec<SlotRun>, Vec<Tsharp>)> {
+        close_written(pass, store, resolver, settle, Ok(&[]))
+    }
+
+    fn close_written(
+        pass: &mut Pass, store: &Store, resolver: &mut Resolver, settle: &mut Settle, written: Result<&[(u64, u64)], &'static str>,
+    ) -> Check<(Vec<SlotRun>, Vec<Tsharp>)> {
         let items: Vec<CloseDraw<'_>> = pass.draws.iter().zip(&pass.bound).zip(&pass.words)
             .map(|((draw, bound), words)| CloseDraw { draw, bound, words, handle: 3 }).collect();
-        close_draws(&items, store, resolver, settle, &mut pass.memory, &mut pass.packed)
+        close_draws(&items, store, resolver, settle, &mut pass.memory, &mut pass.packed, written)
     }
 
     #[test]
@@ -1576,8 +1610,46 @@ mod tests {
         assert_eq!(resolver.indexes.len(), 0, "every draw is settled before the first is resolved");
         // A draw that read nothing has nothing to settle (the source is never asked: its assert would fire).
         let mut empty = PartWords::default();
-        assert_eq!(settle_words(&empty, &mut Memory::default(), &mut Settle { answer: Settled::Unknown("x"), calls: 0 }), Ok(()));
+        let none: Result<&[(u64, u64)], &'static str> = Err("slot_write_set_unproven");
+        assert_eq!(settle_words(&empty, &mut Memory::default(), &mut Settle { answer: Settled::Unknown("x"), calls: 0 }, none), Ok(()));
         empty.clear();
+    }
+
+    #[test]
+    fn a_kept_read_inside_the_passes_write_set_is_refused_before_anything_is_settled_or_resolved() {
+        let first = |pass: &Pass| pass.words[0].reads.ranges().next().map(|(at, bytes)| (at, bytes.len() as u64)).unwrap();
+        // A write set that overlaps a read of the second draw refuses, and the source is never asked.
+        let mut pass = pass_of_two();
+        let (at, len) = pass.words[1].reads.ranges().last().map(|(at, bytes)| (at, bytes.len() as u64)).unwrap();
+        let mut resolver = Resolver::new();
+        let mut settle = Settle { answer: Settled::Proven, calls: 0 };
+        let overlapping = [(at + len - 1, 64)];
+        let refused = close_written(&mut pass, &Store::new(), &mut resolver, &mut settle, Ok(&overlapping)).err().unwrap();
+        assert_eq!((refused.name(), refused.field), ("slot_words_pass_written", "bind.words"));
+        assert_eq!((resolver.indexes.len(), resolver.resolved), (0, 0), "no draw is resolved");
+        assert!(settle.calls <= 1, "a draw refused for its overlap is never settled");
+        // A write set that contains a whole read refuses too, and one that lies inside it.
+        let mut pass = pass_of_two();
+        let (at, len) = first(&pass);
+        for range in [(at.saturating_sub(8), len + 16), (at + 1, 1)] {
+            let refused = close_written(&mut pass, &Store::new(), &mut Resolver::new(), &mut Settle { answer: Settled::Proven, calls: 0 }, Ok(&[range]));
+            assert_eq!(refused.err().map(Refused::name), Some("slot_words_pass_written"), "{range:x?}");
+        }
+        // No overlap: touching ranges, a far range and an empty one pass (the bytes are still settled as before).
+        let mut pass = pass_of_two();
+        let (at, len) = first(&pass);
+        let clear = [(at - 16, 16), (at + len + 0x10_0000, 0x1000), (at, 0)];
+        let mut settle = Settle { answer: Settled::Proven, calls: 0 };
+        let done = close_written(&mut pass, &Store::new(), &mut Resolver::new(), &mut settle, Ok(&clear));
+        assert_eq!(done.map(|(runs, _)| runs.len()), Ok(2));
+        assert_eq!(settle.calls, 2);
+        // The write set is not proven: nothing is compared, so nothing is proven.
+        let mut pass = pass_of_two();
+        let mut resolver = Resolver::new();
+        let mut settle = Settle { answer: Settled::Proven, calls: 0 };
+        let refused = close_written(&mut pass, &Store::new(), &mut resolver, &mut settle, Err("slot_write_set_unproven")).err().unwrap();
+        assert_eq!((refused.name(), refused.field), ("slot_write_set_unproven", "bind.words"));
+        assert_eq!((settle.calls, resolver.resolved), (0, 0));
     }
 
     #[test]
@@ -1586,7 +1658,7 @@ mod tests {
         let items: Vec<CloseDraw<'_>> = pass.draws.iter().zip(&pass.bound).zip(&pass.words)
             .map(|((draw, bound), words)| CloseDraw { draw, bound, words, handle: 9 }).collect();
         let refused = close_draws(&items, &Store::new(), &mut Resolver::new(), &mut Settle { answer: Settled::Proven, calls: 0 },
-            &mut pass.memory, &mut pass.packed);
+            &mut pass.memory, &mut pass.packed, Ok(&[]));
         assert_eq!(refused.err().map(|r| (r.name(), r.field)), Some(("slot_pair_differs", "pair")));
     }
 

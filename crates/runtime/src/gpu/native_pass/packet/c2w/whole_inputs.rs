@@ -52,6 +52,9 @@ pub(in crate::gpu) type DpCheck<T> = Result<T, dp::Refusal>;
 /// accepted-entry identity (`dp::Accepted`, the root buffer's `dp::Construction`).
 pub(in crate::gpu) struct BindInputs {
     pub record: Arc<dp::Record>,
+    /// 7B's bind-time credit over the record, when the producers give one (`Producers::bind_credit`). It is held to the
+    /// pass's close: committed after `commit_pass`, withdrawn on any refusal.
+    pub credit: Option<Box<dyn super::whole_feed::Credit>>,
     /// The root window's words as read at the bind (immutable; the record's own root words equal them).
     pub copy: Arc<Words>,
     pub accepted: dp::Accepted,
@@ -95,6 +98,12 @@ pub(in crate::gpu) trait Producers {
     fn draw_writes(&self, key: &DrawKey, at: dp::Occurrence) -> DpCheck<Vec<dp::Write>>;
     /// The writes of the memory packet (write data, copy data, DMA) `at`.
     fn memory_writes(&self, at: dp::Occurrence) -> DpCheck<Vec<dp::Write>>;
+    /// 7B's bind-time credit over the finished record, or none when the producers give none. A refusal refuses the
+    /// pass by its own name.
+    fn bind_credit(&self, record: &Arc<dp::Record>) -> Check<Option<Box<dyn super::whole_feed::Credit>>> {
+        let _ = record;
+        Ok(None)
+    }
 }
 
 /// The live producers on this branch: nothing is wired, so each refuses by the name of what is missing.
@@ -205,8 +214,9 @@ fn prewalk_with(
     let mut ordinal = lives.root_draw_ordinal;
     walk.range(0, start, win.close, &mut ordinal, 0)?;
     walk.bind_viewport()?;
-    let record = walk.builder.finish().map_err(|suffix| suffix.reason)?;
-    Ok(BindInputs { record: Arc::new(record), copy: copy.ok_or(dp::Refusal::Snapshot)?, accepted, construction })
+    let record = Arc::new(walk.builder.finish().map_err(|suffix| suffix.reason)?);
+    let credit = producers.bind_credit(&record)?;
+    Ok(BindInputs { record, credit, copy: copy.ok_or(dp::Refusal::Snapshot)?, accepted, construction })
 }
 
 impl Walk<'_> {

@@ -1421,6 +1421,158 @@ mod rres_try_tests {
     }
 
     #[test]
+    fn rres_checked_view_key_is_the_claims_rule() {
+        let (_images, _backing) = (IMAGES_TESTS.lock(), super::super::exec::rres::BACKING_TESTS.lock());
+        let f = vk::Format::D32_SFLOAT;
+        // In range: the plain attachment view of the mip and layer.
+        let key = ImageKey { levels: 3, ..depth_key(0x4000, 2) };
+        for (mip, layer) in [(0, 0), (0, 1), (2, 0), (2, 1)] {
+            assert_eq!(checked_attachment_view_key(&key, f, mip, layer), Ok(attachment_view_key(f, mip, layer)));
+        }
+        // Out of range: the mip past the levels, the layer past the layers.
+        for (mip, layer) in [(3, 0), (0, 2), (9, 9)] {
+            assert_eq!(checked_attachment_view_key(&key, f, mip, layer), Err(R::ViewUnknown));
+        }
+        // A 3D image: the layer is forced to 0, but it is still bounded by the depth (`layers`).
+        let key3d = ImageKey { ty3d: true, ..key };
+        assert_eq!(checked_attachment_view_key(&key3d, f, 1, 1), Ok(attachment_view_key(f, 1, 0)));
+        assert_eq!(checked_attachment_view_key(&key3d, f, 1, 2), Err(R::ViewUnknown));
+        assert_eq!(checked_attachment_view_key(&key3d, f, 3, 0), Err(R::ViewUnknown));
+        // The claim takes the key this function makes (and refuses any other, as before).
+        let mut im = images(true);
+        let key = depth_key(0x4000, 2);
+        add(&mut im, key, 1, 2);
+        let t = ProvenTarget { view_key: checked_attachment_view_key(&key, key.format, 0, 0).unwrap(), ..proven(key) };
+        assert!(im.backing_incarnation(&t).is_ok());
+    }
+
+    // The planes of a depth target (`depth_planes`): the measured shadow atlas, and a Z_16 + S8 target.
+    fn pair(a: u64) -> [u32; 2] {
+        [(a >> 8) as u32, (a >> 40) as u32]
+    }
+
+    const ATLAS_Z: u64 = 0x1_0000_0000;
+    const ATLAS_HTILE: u64 = 0x8_0000_0000;
+
+    /// The title's shadow atlas: D32, SW_MODE 24, 1024x1024, 80 slices, 1 mip, HTILE on, no stencil.
+    fn atlas() -> (ImageKey, DepthRegs) {
+        let key = ImageKey {
+            base: ATLAS_Z, format: vk::Format::D32_SFLOAT, width: 1024, height: 1024, layers: 80, levels: 1, ty3d: false, cube: false,
+        };
+        let regs = DepthRegs {
+            z_info: 0x2000_0183, stencil_info: 0, z_read: pair(ATLAS_Z), z_write: pair(ATLAS_Z), stencil_read: [0; 2], stencil_write: [0; 2],
+            size_xy: 1023 | (1023 << 16), view: 79 << 13, htile_base: pair(ATLAS_HTILE), htile_surface: 0x0004_0000,
+            owner_dims: Some([1, 80, 1]), owner_cube: Some(false), owner_stencil: Some(0),
+        };
+        (key, regs)
+    }
+
+    const S8_Z: u64 = 0x2_0000_0000;
+    const S8_STENCIL: u64 = 0x3_0000_0000;
+
+    /// Z_16 with an 8-bit stencil plane: 256x256, one slice. Its key is D32S8 (the old image cache's rule).
+    fn z16_s8() -> (ImageKey, DepthRegs) {
+        let key = ImageKey {
+            base: S8_Z, format: vk::Format::D32_SFLOAT_S8_UINT, width: 256, height: 256, layers: 1, levels: 1, ty3d: false, cube: false,
+        };
+        let regs = DepthRegs {
+            z_info: 0x181, stencil_info: 0x181, z_read: pair(S8_Z), z_write: pair(S8_Z), stencil_read: pair(S8_STENCIL), stencil_write: pair(S8_STENCIL),
+            size_xy: 255 | (255 << 16), view: 0, htile_base: [0; 2], htile_surface: 0,
+            owner_dims: Some([1, 1, 1]), owner_cube: Some(false), owner_stencil: Some(1),
+        };
+        (key, regs)
+    }
+
+    fn refused(case: (ImageKey, DepthRegs), change: impl FnOnce(&mut ImageKey, &mut DepthRegs), name: &str) {
+        let (mut key, mut regs) = case;
+        change(&mut key, &mut regs);
+        assert_eq!(depth_planes(&key, &regs).map_err(PlaneRefusal::name), Err(name));
+    }
+
+    #[test]
+    fn rres_depth_planes_the_measured_atlas() {
+        let (key, regs) = atlas();
+        let planes = depth_planes(&key, &regs).unwrap();
+        // 80 slices of one 1024x1024 D32 mip (4 MiB each), no stencil, one 64 KiB HTILE block a slice.
+        assert_eq!(planes.depth, Plane::Range { base: ATLAS_Z, len: 80 * (4 << 20) });
+        assert_eq!(planes.depth, Plane::Range { base: 0x1_0000_0000, len: 335_544_320 });
+        assert_eq!(planes.stencil, Plane::Absent);
+        assert_eq!(planes.htile, Plane::Range { base: ATLAS_HTILE, len: 80 * 65536 });
+        // The ranges are what `layout` sizes, and what the claim holds (the depth range starts at the key's base).
+        assert_eq!(tiling::layout(24, 2, 1024, 1024, 1, false).unwrap().size(80), 335_544_320);
+        // A base in the high word, and equal pairs for the write bases: the same ranges.
+        let high = (1u64 << 40) | ATLAS_Z;
+        let (mut key, mut regs) = atlas();
+        (key.base, regs.z_read, regs.z_write) = (high, pair(high), pair(high));
+        assert_eq!(depth_planes(&key, &regs).unwrap().depth, Plane::Range { base: high, len: 335_544_320 });
+        // The word the HTILE size was measured under: the console's defaults, DB_HTILE_SURFACE (0x2af) 0x00040000.
+        assert_eq!(ATLAS_HTILE_SURFACE, 0x0004_0000);
+        assert!(include_str!("../hle/libs/agc_defaults.rs").contains("(0x2af, 0x00040000)"));
+    }
+
+    #[test]
+    fn rres_depth_planes_z16_stencil_sizes_by_z_format_not_the_key() {
+        let (key, regs) = z16_s8();
+        let planes = depth_planes(&key, &regs).unwrap();
+        // Z_16 is 2 bytes a texel (not the D32S8 key's 8): 256x256x2 = 128 KiB. Stencil is its own 8-bit surface: 64 KiB.
+        assert_eq!(planes.depth, Plane::Range { base: S8_Z, len: 0x2_0000 });
+        assert_eq!(planes.stencil, Plane::Range { base: S8_STENCIL, len: 0x1_0000 });
+        assert_eq!(planes.htile, Plane::Absent);
+        // A D32 target with neither stencil nor HTILE: both Absent, and a cube owner's slices are 6 x layers.
+        let key = ImageKey { base: S8_Z, format: vk::Format::D32_SFLOAT, width: 128, height: 128, layers: 6, levels: 1, ty3d: false, cube: false };
+        let regs = DepthRegs {
+            z_info: 0x183, stencil_info: 0, view: 5 << 13, size_xy: 127 | (127 << 16), owner_dims: Some([1, 1, 1]), owner_cube: Some(true),
+            owner_stencil: Some(0), ..z16_s8().1
+        };
+        let planes = depth_planes(&key, &regs).unwrap();
+        assert_eq!(planes, CheckedPlanes { depth: Plane::Range { base: S8_Z, len: 6 * 0x1_0000 }, stencil: Plane::Absent, htile: Plane::Absent });
+    }
+
+    #[test]
+    fn rres_depth_planes_every_refusal_by_name() {
+        refused(atlas(), |k, _| k.width = 512, "plane_key_differs");
+        refused(atlas(), |_, r| r.z_info = (r.z_info & !3) | 2, "plane_depth_format_unproven");
+        refused(atlas(), |_, r| r.z_info |= 1 << 2, "plane_depth_format_unproven");
+        refused(atlas(), |_, r| r.z_write = pair(ATLAS_Z + 0x1_0000), "plane_base_split");
+        refused(atlas(), |k, r| (k.base, r.z_read, r.z_write) = (ATLAS_Z + 0x100, pair(ATLAS_Z + 0x100), pair(ATLAS_Z + 0x100)), "plane_base_unaligned");
+        refused(atlas(), |_, r| r.z_info = (r.z_info & !(31 << 4)) | (25 << 4), "plane_swizzle_unknown");
+        refused(atlas(), |_, r| r.owner_dims = None, "plane_slices_unproven");
+        refused(atlas(), |_, r| r.owner_cube = None, "plane_slices_unproven");
+        refused(atlas(), |_, r| r.owner_dims = Some([1, 80, 2]), "plane_slices_unproven");
+        refused(atlas(), |_, r| r.owner_dims = Some([2, 80, 1]), "plane_slices_unproven");
+        refused(atlas(), |_, r| r.owner_dims = Some([1, 0, 1]), "plane_slices_unproven");
+        // The view's last slice past the owner's (the key makes its layers from the view).
+        refused(atlas(), |k, r| (k.layers, r.view) = (81, 80 << 13), "plane_slices_unproven");
+        refused(z16_s8(), |_, r| r.owner_dims = Some([1, 8193, 1]), "plane_slices_unproven");
+        // A base whose end passes the 48-bit address space.
+        let top = (1u64 << 48) - 0x1_0000;
+        refused(atlas(), |k, r| (k.base, r.z_read, r.z_write) = (top, pair(top), pair(top)), "plane_extent_overflow");
+        refused(atlas(), |_, r| r.owner_stencil = Some(1), "stencil_plane_unproven");
+        refused(atlas(), |_, r| r.owner_stencil = None, "stencil_plane_unproven");
+        refused(z16_s8(), |_, r| r.owner_stencil = Some(0), "stencil_plane_unproven");
+        refused(z16_s8(), |_, r| (r.stencil_read, r.stencil_write) = ([0; 2], [0; 2]), "stencil_plane_unproven");
+        // The stencil bases are held as the Z ones are, and its swizzle as Z's.
+        refused(z16_s8(), |_, r| r.stencil_write = pair(S8_STENCIL + 0x1_0000), "plane_base_split");
+        refused(z16_s8(), |_, r| (r.stencil_read, r.stencil_write) = (pair(S8_STENCIL + 0x100), pair(S8_STENCIL + 0x100)), "plane_base_unaligned");
+        refused(z16_s8(), |_, r| r.stencil_info = (r.stencil_info & !(31 << 4)) | (9 << 4), "plane_swizzle_unknown");
+        refused(atlas(), |_, r| r.htile_surface = 0, "htile_extent_unproven");
+        refused(atlas(), |_, r| r.htile_surface = 0x0004_0001, "htile_extent_unproven");
+        refused(atlas(), |_, r| r.htile_base = [0; 2], "htile_extent_unproven");
+        refused(atlas(), |_, r| r.htile_base = pair(ATLAS_HTILE + 0x100), "htile_extent_unproven");
+        // HTILE on for a shape that was not measured (a 64x64 D32 target).
+        let small = ImageKey { width: 64, height: 64, layers: 1, ..atlas().0 };
+        refused(atlas(), |k, r| (*k, r.size_xy, r.view, r.owner_dims) = (small, 63 | (63 << 16), 0, Some([1, 1, 1])), "htile_extent_unproven");
+        refused(atlas(), |_, r| r.z_info |= 1 << 12, "plane_partial_resident");
+        refused(z16_s8(), |_, r| r.stencil_info |= 1 << 12, "plane_partial_resident");
+        refused(atlas(), |_, r| r.htile_base = pair(ATLAS_Z + 0x40_0000), "plane_ranges_overlap");
+        refused(z16_s8(), |_, r| (r.stencil_read, r.stencil_write) = (pair(S8_Z + 0x1_0000), pair(S8_Z + 0x1_0000)), "plane_ranges_overlap");
+        // The atlas with its HTILE bit off has no HTILE: Absent, not refused (whatever the HTILE words hold).
+        let (key, mut regs) = atlas();
+        regs.z_info &= !(1 << 29);
+        assert_eq!(depth_planes(&key, &regs).unwrap().htile, Plane::Absent);
+    }
+
+    #[test]
     fn rres_backing_alias_a_to_b_to_a_refuses_the_old_stamp() {
         let (_images, _backing) = (IMAGES_TESTS.lock(), super::super::exec::rres::BACKING_TESTS.lock());
         let mut im = images(true);
@@ -2372,6 +2524,18 @@ fn attachment_view_key(format: vk::Format, mip: u32, layer: u32) -> ViewKey {
     (format, vk::ImageViewType::TYPE_2D, mip, 1, layer, 1, [4u8, 5, 6, 7], 2u8)
 }
 
+/// The attachment view key of `key`'s image at one mip and layer, by the rule the backing claim
+/// holds a proven target to (`Images::backing_incarnation`): the layer is forced to 0 for a 3D
+/// image, the mip must be below `levels` and the layer below `layers`; anything else refuses
+/// `backing_view_unknown`. The only public form of the key: a caller cannot build one the claim refuses.
+#[allow(dead_code)] // C2-W's `target_of` calls it
+pub(in crate::gpu) fn checked_attachment_view_key(key: &ImageKey, format: vk::Format, mip: u32, layer: u32) -> Result<ViewKey, BackingRefusal> {
+    if mip >= key.levels || layer >= key.layers {
+        return Err(BackingRefusal::ViewUnknown);
+    }
+    Ok(attachment_view_key(format, mip, if key.ty3d { 0 } else { layer }))
+}
+
 /// One counter for backing incarnations, joins (`BackingStamp::binding`) and revocations: 0 is
 /// never issued, and at u64::MAX every id refuses `backing_id_exhausted`. Touched only when armed.
 static INCARNATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -2408,6 +2572,219 @@ pub(in crate::gpu) struct CheckedPlanes {
     pub depth: Plane,
     pub stencil: Plane,
     pub htile: Plane,
+}
+
+/// The raw words `depth_planes` reads, as the capture's depth pair table holds them, with the
+/// owner record's dims (`BindTargets.dims`, its cube kind bit and `stencil_present`). The owner
+/// fields are `None` off the Owner branch (a null-template pair is not a proven read of the
+/// allocation), and then no slice count is proved. Base pairs are [lo, hi].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)] // C2-W fills it
+pub(in crate::gpu) struct DepthRegs {
+    /// DB_Z_INFO (0x10): FORMAT 1:0, NUM_SAMPLES 3:2, SW_MODE 8:4, bit 12 PARTIALLY_RESIDENT, MAXMIP 19:16, TILE_SURFACE_ENABLE 29.
+    pub z_info: u32,
+    /// DB_STENCIL_INFO (0x11): FORMAT 0, SW_MODE 8:4, bit 12.
+    pub stencil_info: u32,
+    /// DB_Z_READ_BASE (0x12, 0x1a), DB_Z_WRITE_BASE (0x14, 0x1c).
+    pub z_read: [u32; 2],
+    pub z_write: [u32; 2],
+    /// DB_STENCIL_READ_BASE (0x13, 0x1b), DB_STENCIL_WRITE_BASE (0x15, 0x1d).
+    pub stencil_read: [u32; 2],
+    pub stencil_write: [u32; 2],
+    /// DB_DEPTH_SIZE_XY (0x07) and DB_DEPTH_VIEW (0x02).
+    pub size_xy: u32,
+    pub view: u32,
+    /// DB_HTILE_DATA_BASE (0x05, 0x1e) and DB_HTILE_SURFACE (0x2af).
+    pub htile_base: [u32; 2],
+    pub htile_surface: u32,
+    /// The owner record's raw dims [depth_extent, layers, mips].
+    pub owner_dims: Option<[u32; 3]>,
+    /// The owner's cube kind bit (its slices are 6 x layers).
+    pub owner_cube: Option<bool>,
+    /// The owner's `stencil_present`.
+    pub owner_stencil: Option<u8>,
+}
+
+/// Why a depth target's planes were not proven (`name()`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)]
+pub(in crate::gpu) enum PlaneRefusal {
+    /// The image key is not the one the words make (the old image cache's rules).
+    KeyDiffers,
+    /// Z FORMAT is not Z_16 or Z_32_FLOAT, or the target is multisampled.
+    DepthFormatUnproven,
+    /// A read base and its write base differ.
+    BaseSplit,
+    /// A base is 0, has bits past the address, or is not on the 64 KiB swizzle block.
+    BaseUnaligned,
+    /// SW_MODE is not 24 (64KB_Z_X), or the layout does not know it.
+    SwizzleUnknown,
+    /// The slice count, mips or view are not proved by the owner's dims.
+    SlicesUnproven,
+    /// A range's math fails, or is empty.
+    ExtentOverflow,
+    /// The stencil plane or its owner fact is not proved.
+    StencilUnproven,
+    /// HTILE is enabled with a shape or word not measured.
+    HtileExtentUnproven,
+    /// PARTIALLY_RESIDENT (bit 12) is set in DB_Z_INFO or DB_STENCIL_INFO.
+    PartialResident,
+    /// Two of the depth, stencil and HTILE ranges overlap.
+    RangesOverlap,
+}
+
+impl PlaneRefusal {
+    pub(in crate::gpu) const fn name(self) -> &'static str {
+        match self {
+            Self::KeyDiffers => "plane_key_differs",
+            Self::DepthFormatUnproven => "plane_depth_format_unproven",
+            Self::BaseSplit => "plane_base_split",
+            Self::BaseUnaligned => "plane_base_unaligned",
+            Self::SwizzleUnknown => "plane_swizzle_unknown",
+            Self::SlicesUnproven => "plane_slices_unproven",
+            Self::ExtentOverflow => "plane_extent_overflow",
+            Self::StencilUnproven => "stencil_plane_unproven",
+            Self::HtileExtentUnproven => "htile_extent_unproven",
+            Self::PartialResident => "plane_partial_resident",
+            Self::RangesOverlap => "plane_ranges_overlap",
+        }
+    }
+}
+
+/// DB_HTILE_SURFACE as the console's defaults set it (`hle::libs::agc_defaults`, 0x2af): the one word the
+/// shadow atlas's HTILE size was measured under. Whether bit 18 is PIPE_ALIGNED is not proven, so no other word
+/// is read as a size.
+const ATLAS_HTILE_SURFACE: u32 = 0x0004_0000;
+
+/// The guest ranges of a depth target's planes from its own DB words (every unknown refuses by name; an unknown
+/// never becomes a length). Each plane is the whole allocation (the owner's slices, not the view's), from the
+/// allocation's base, as `backing_incarnation` and the hand-back hold it. A plane is `Absent` only where its
+/// enable bit proves it off: Z_INFO bit 29 for HTILE, STENCIL FORMAT 0 for stencil.
+///
+/// The depth element size comes from Z FORMAT (Z_16: 2 bytes, Z_32_FLOAT: 4), never from `key.format`:
+/// the key is D32S8 for Z_16 with stencil, which is the old image cache's rule (compatibility, used only in the
+/// `KeyDiffers` check).
+#[allow(dead_code)] // C2-W's `target_of` calls it
+pub(in crate::gpu) fn depth_planes(key: &ImageKey, r: &DepthRegs) -> Result<CheckedPlanes, PlaneRefusal> {
+    use PlaneRefusal as P;
+    // The only DB swizzle: SW_64K_Z_X, a 64 KiB block.
+    const SW: u32 = 24;
+    const BLOCK: u64 = 1 << 16;
+    const ADDRESS_END: u64 = 1 << 48;
+    // A base pair: (lo << 8) | ((hi & 0xff) << 40); a hi word with bits past that is no address.
+    let address = |p: [u32; 2]| (p[1] >> 8 == 0).then(|| (u64::from(p[0]) << 8) | (u64::from(p[1]) << 40));
+    let aligned = |a: Option<u64>| a.filter(|&a| a != 0 && a % BLOCK == 0).ok_or(P::BaseUnaligned);
+    // One plane base: the read and write bases are one address, on the block.
+    let plane_base = |read: [u32; 2], write: [u32; 2]| {
+        let (read, write) = (address(read), address(write));
+        if read.is_some() && write.is_some() && read != write {
+            return Err(P::BaseSplit);
+        }
+        aligned(read).and(aligned(write))
+    };
+    let range = |base: u64, len: u64| {
+        let end = base.checked_add(len).filter(|&end| len != 0 && end <= ADDRESS_END).ok_or(P::ExtentOverflow)?;
+        Ok::<_, P>((Plane::Range { base, len }, base, end))
+    };
+
+    // Z FORMAT 1 is Z_16, 3 is Z_32_FLOAT (0 invalid; 2 is not proven); NUM_SAMPLES 0 is one sample.
+    let depth_elem_log2 = match (r.z_info & 3, (r.z_info >> 2) & 3) {
+        (1, 0) => 1,
+        (3, 0) => 2,
+        _ => return Err(P::DepthFormatUnproven),
+    };
+    if (r.z_info | r.stencil_info) & (1 << 12) != 0 {
+        return Err(P::PartialResident);
+    }
+    let z_base = plane_base(r.z_read, r.z_write)?;
+
+    // Compatibility, not layout: the old image cache's key for these words (`exec::draw::depth_surface`):
+    // D32S8 whenever stencil is on, even for Z_16; the view's last slice makes `layers`.
+    let stencil_on = r.stencil_info & 1 != 0;
+    let first = (r.view & 0x7ff) | (((r.view >> 11) & 3) << 11);
+    let last = ((r.view >> 13) & 0x7ff) | (((r.view >> 30) & 3) << 11);
+    let levels = ((r.z_info >> 16) & 15) + 1;
+    let (width, height) = ((r.size_xy & 0x3fff) + 1, ((r.size_xy >> 16) & 0x3fff) + 1);
+    let expected = ImageKey {
+        base: z_base,
+        format: match (stencil_on, depth_elem_log2) {
+            (true, _) => vk::Format::D32_SFLOAT_S8_UINT,
+            (false, 1) => vk::Format::D16_UNORM,
+            (false, _) => vk::Format::D32_SFLOAT,
+        },
+        width, height, layers: last.max(first) + 1, levels, ty3d: false, cube: false,
+    };
+    if *key != expected {
+        return Err(P::KeyDiffers);
+    }
+
+    // The stencil plane: on exactly when the owner says it is (STENCIL FORMAT 0 and `stencil_present` agree).
+    if r.owner_stencil != Some(u8::from(stencil_on)) {
+        return Err(P::StencilUnproven);
+    }
+    let stencil_base = if stencil_on {
+        let (read, write) = (address(r.stencil_read), address(r.stencil_write));
+        if read == Some(0) && write == Some(0) {
+            return Err(P::StencilUnproven);
+        }
+        Some(plane_base(r.stencil_read, r.stencil_write)?)
+    } else {
+        None
+    };
+
+    // Only SW_MODE 24, for Z and for stencil each, before any layout (`layout` sizes modes the DB cannot use).
+    if (r.z_info >> 4) & 31 != SW || (stencil_on && (r.stencil_info >> 4) & 31 != SW) {
+        return Err(P::SwizzleUnknown);
+    }
+
+    // The allocation's slices are the owner's (a cube owner's are 6 x layers), never the view's.
+    let [depth_extent, owner_layers, owner_mips] = r.owner_dims.ok_or(P::SlicesUnproven)?;
+    let cube = r.owner_cube.ok_or(P::SlicesUnproven)?;
+    let slices = owner_layers.checked_mul(if cube { 6 } else { 1 }).ok_or(P::SlicesUnproven)?;
+    // (`size` turns 0 slices into 1: 0 refuses here.)
+    if depth_extent != 1 || !(1..=8192).contains(&slices) || owner_mips != levels
+        || levels > width.max(height).ilog2() + 1 || first > last || last >= slices || ((r.view >> 26) & 15) >= levels
+    {
+        return Err(P::SlicesUnproven);
+    }
+
+    let size = |elem_log2: u32| tiling::layout(SW, elem_log2, width, height, levels, false).map(|l| l.size(slices)).ok_or(P::SwizzleUnknown);
+    let (depth, depth_base, depth_end) = range(z_base, size(depth_elem_log2)?)?;
+    let (stencil, stencil_span) = match stencil_base {
+        // (Addrlib lays stencil out as its own 8-bit surface.)
+        Some(base) => {
+            let (plane, base, end) = range(base, size(0)?)?;
+            (plane, Some((base, end)))
+        }
+        None => (Plane::Absent, None),
+    };
+    let (htile, htile_span) = if r.z_info & (1 << 29) == 0 {
+        (Plane::Absent, None)
+    } else {
+        // Only the measured shadow atlas (1024x1024, 80 slices, 1 mip, one 64 KiB block a slice) under the one
+        // DB_HTILE_SURFACE word it was measured with.
+        let base = address(r.htile_base).filter(|&a| a != 0 && a % BLOCK == 0);
+        match base {
+            Some(base) if [width, height, slices, levels] == [1024, 1024, 80, 1] && r.htile_surface == ATLAS_HTILE_SURFACE => {
+                let (plane, base, end) = range(base, 80 * BLOCK)?;
+                (plane, Some((base, end)))
+            }
+            _ => return Err(P::HtileExtentUnproven),
+        }
+    };
+
+    // Overlap would mean a size is wrong.
+    let spans = [Some((depth_base, depth_end)), stencil_span, htile_span];
+    for (i, a) in spans.iter().enumerate() {
+        for b in &spans[i + 1..] {
+            if let (Some(a), Some(b)) = (a, b) {
+                if a.0 < b.1 && b.0 < a.1 {
+                    return Err(P::RangesOverlap);
+                }
+            }
+        }
+    }
+    Ok(CheckedPlanes { depth, stencil, htile })
 }
 
 /// A target as the engine proved it: the image `target_of` resolved, its exact attachment view,
@@ -8436,8 +8813,7 @@ impl Images {
         let img = self.map.get(&t.key).ok_or(BackingRefusal::ViewUnknown)?;
         let view = *img.views.get(&t.view_key).ok_or(BackingRefusal::ViewUnknown)?;
         // (`target_of` clamps the mip and layer; the view must be the one they name.)
-        let layer = if t.key.ty3d { 0 } else { t.layer };
-        if t.mip >= t.key.levels || t.layer >= t.key.layers || attachment_view_key(t.view_key.0, t.mip, layer) != t.view_key {
+        if checked_attachment_view_key(&t.key, t.view_key.0, t.mip, t.layer)? != t.view_key {
             return Err(BackingRefusal::ViewUnknown);
         }
         let planes = t.planes.ok_or(BackingRefusal::PlanesUnchecked)?;

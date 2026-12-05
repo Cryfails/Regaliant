@@ -15,7 +15,6 @@ use rdna::translate::ResSpec;
 
 use super::direct::{
     bindings::{Descriptor, INFO_DWORDS},
-    depth_slots::SlotResolver,
     derive::Index,
     plan::{Kind, LoweredResource},
     walk::IndexBinding,
@@ -89,24 +88,6 @@ impl RresSlots {
 
     fn note(&mut self, refusal: SlotRefusal) {
         self.refused.get_or_insert(refusal.0);
-    }
-}
-
-/// The current trait gives no `ResSpec`, so every resource refuses `rres_spec_unproven` at best. A refusal returns
-/// None and its first name stays in `refused`.
-impl SlotResolver for RresSlots {
-    fn index(&mut self, index: Index) -> Option<IndexBinding> {
-        match self.resolve_index(index) {
-            Ok(binding) => Some(binding),
-            Err(refusal) => { self.note(refusal); None }
-        }
-    }
-
-    fn resource(&mut self, resource: &LoweredResource, pixel: bool, raw: &[u32]) -> Option<(Descriptor, [u32; INFO_DWORDS])> {
-        match self.resolve_resource(resource, None, pixel, raw) {
-            Ok(answer) => Some(answer),
-            Err(refusal) => { self.note(refusal); None }
-        }
     }
 }
 
@@ -255,22 +236,6 @@ mod tests {
         assert_eq!(buffer_name(&good, Some(&spec_buffer()), &buffer(), false), NATIVE_SOURCE_MISSING);
         assert_eq!(buffer_name(&tsharp(9), Some(&spec_image()), &image(), false), NATIVE_SOURCE_MISSING);
         assert_eq!(buffer_name(&[0; 4], Some(&ResSpec::Sampler), &sampler(), false), NATIVE_SOURCE_MISSING);
-    }
-
-    #[test]
-    fn rres_slot_adapter_keeps_the_first_refusal_name() {
-        let mut slots = RresSlots::new();
-        assert_eq!(slots.refused(), None);
-        assert!(SlotResolver::index(&mut slots, index(0x1000, 3, 8)).is_none());
-        assert_eq!(slots.refused(), Some(INDEX_WIDTH));
-        assert!(SlotResolver::resource(&mut slots, &buffer(), false, &vsharp(BASE, 16, 16, 3)).is_none());
-        assert!(SlotResolver::index(&mut slots, index(0x1000, 3, 2)).is_none());
-        assert_eq!(slots.refused(), Some(INDEX_WIDTH));
-        let mut slots = RresSlots::new();
-        assert!(SlotResolver::resource(&mut slots, &buffer(), false, &vsharp(BASE, 16, 16, 3)).is_none());
-        assert_eq!(slots.refused(), Some(SPEC_UNPROVEN));
-        assert!(SlotResolver::index(&mut slots, index(0, 3, 2)).is_none());
-        assert_eq!(slots.refused(), Some(SPEC_UNPROVEN));
     }
 
     #[test]

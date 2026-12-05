@@ -160,7 +160,10 @@ mod tests {
         let mut adapter = adapter(1);
         let epoch = adapter.settle_epoch();
         let log = read_log(1);
-        assert_eq!(adapter.settled(&log, SpanKind::Point, &SettleEpoch::new(0)), Settled::Unknown("epoch_stale"));
+        // (Serials start at 1 and never issue 0, so 0 is stale for every adapter.)
+        let stale = SettleEpoch::new(0);
+        assert_ne!(stale, epoch);
+        assert_eq!(adapter.settled(&log, SpanKind::Point, &stale), Settled::Unknown("epoch_stale"));
         assert_eq!(adapter.settled(&log, SpanKind::Point, &epoch), Settled::Unknown("epoch_stale"));
     }
 

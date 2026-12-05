@@ -204,9 +204,25 @@ fn capture_root(args: &HookArgs<'_>, capture: &Capture<State>) -> Result<(), Cap
     }
     let section = args.gpr(13);
     // A row draw has no walk frame: its consumer frame must be proven from the stack, else the layout
-    // refuses by the frame name. It carries no stream receipt (the run record is the walk's).
+    // refuses by the frame name. Its root call has its own receipt and record (streams::row_root), so no
+    // stream receipt rides in the walk's state.
     let row = returned == ROW_RETURN;
-    let frame = if row { read_row_frame(args, capture) } else { read_frame(args, capture) };
+    let (frame, join) = if row {
+        let join = read_row_join(args, capture);
+        (join.map(|join| (join.material, join.mask)), Some((row_regs(args), join)))
+    } else {
+        (read_frame(args, capture), None)
+    };
+    // The row path's gate is one relaxed load with the switch off and two unarmed, and reads nothing.
+    if let Some((regs, join)) = join {
+        streams::row_root(
+            args.epoch,
+            super::super::span::producer,
+            || row_call(regs, &join),
+            &mut |address: u64, bytes: &mut [u8]| capture.copy(address, bytes),
+            streams::renderer_global(),
+        );
+    }
     // RSI is the root. The state run record is S = R15 + RBX.
     let stream = (!row && streams::enabled()).then(|| {
         streams::capture(
@@ -214,7 +230,7 @@ fn capture_root(args: &HookArgs<'_>, capture: &Capture<State>) -> Result<(), Cap
             &mut |address: u64, bytes: &mut [u8]| capture.copy(address, bytes),
             streams::Run {
                 root: args.gpr(6),
-                run: args.gpr(15).wrapping_add(args.gpr(3)),
+                kind: streams::Kind::Walk { run: args.gpr(15).wrapping_add(args.gpr(3)) },
                 mask: frame.ok().map(|(_, mask)| mask),
                 renderer: streams::renderer_global(),
             },
@@ -356,8 +372,8 @@ fn row_join(image: u64, regs: RowRegs, read: &mut RowRead<'_>) -> Result<RowJoin
     .ok_or(ROOT_FRAME)
 }
 
-fn read_row_frame(args: &HookArgs<'_>, capture: &Capture<State>) -> Result<(u64, u32), TraceId> {
-    let regs = RowRegs {
+fn row_regs(args: &HookArgs<'_>) -> RowRegs {
+    RowRegs {
         frame: args.gpr(5),
         owner: args.gpr(3),
         encoder: args.gpr(7),
@@ -366,11 +382,31 @@ fn read_row_frame(args: &HookArgs<'_>, capture: &Capture<State>) -> Result<(u64,
         row: args.gpr(15),
         material: args.gpr(12),
         mask: args.gpr(14) as u32,
-    };
-    let join = row_join(crate::jobidle::image_base(), regs, &mut |address: u64, bytes: &mut [u8]| {
+    }
+}
+
+fn read_row_join(args: &HookArgs<'_>, capture: &Capture<State>) -> Result<RowJoin, TraceId> {
+    row_join(crate::jobidle::image_base(), row_regs(args), &mut |address: u64, bytes: &mut [u8]| {
         capture.copy(address, bytes)
-    })?;
-    Ok((join.material, join.mask))
+    })
+}
+
+/// The row root call as the stream table's record takes it: the game's own words the draw's guard is matched
+/// on (encoder E, owner C, Spot slot, row R, part P) and the root and mask the call already holds. A frame that
+/// was not proven gives none, and the record of this producer is invalidated.
+fn row_call(regs: RowRegs, join: &Result<RowJoin, TraceId>) -> Option<streams::RowCall> {
+    let join = join.as_ref().ok()?;
+    Some(streams::RowCall {
+        key: streams::RowKey {
+            encoder: regs.encoder,
+            owner: regs.owner,
+            slot: u64::from(join.slot),
+            row: regs.row,
+            part: regs.part,
+        },
+        root: regs.root,
+        mask: join.mask,
+    })
 }
 
 fn read_layout(
@@ -892,5 +928,155 @@ mod tests {
         let mut no_material = row_stack(0xa13041, 1);
         no_material.0.insert(0xa000 + 0x20, 0);
         assert_eq!(join(&no_material, row_regs()), Err(ROOT_FRAME));
+    }
+
+    // ---- the row root call's record (draft 7B-ROWSTREAM tests 12 to 14)
+
+    const PRODUCER: u64 = 0x7777;
+    const TABLE_ADDR: u64 = 0x30_0000;
+    const RENDERER: u64 = 0x60_0000;
+
+    struct Ranges(std::collections::HashMap<u64, Vec<u8>>);
+
+    impl Ranges {
+        fn read(&self, address: u64, bytes: &mut [u8]) -> Option<()> {
+            let (start, data) = self.0.iter().map(|(start, data)| (*start, data)).find(|(start, data)| {
+                address >= *start && address + bytes.len() as u64 <= *start + data.len() as u64
+            })?;
+            let at = (address - start) as usize;
+            bytes.copy_from_slice(&data[at..at + bytes.len()]);
+            Some(())
+        }
+    }
+
+    /// The row's root array at RSI (`root[0] = P`), P's 176 bytes, and the owner C with `u64[C+0xb0] = ctx`.
+    fn row_ranges(p: u64, ctx: u64) -> Ranges {
+        let mut ranges = std::collections::HashMap::new();
+        let mut root = vec![0u8; 0x40];
+        root[..8].copy_from_slice(&p.to_le_bytes());
+        ranges.insert(0xc000, root);
+        ranges.insert(p, vec![0u8; streams::TABLE_BYTES]);
+        let mut owner = vec![0u8; 0xc0];
+        owner[0xb0..0xb8].copy_from_slice(&ctx.to_le_bytes());
+        ranges.insert(OWNER, owner);
+        Ranges(ranges)
+    }
+
+    fn row_join_ok() -> Result<RowJoin, TraceId> {
+        join(&row_stack(0xa13041, 1), row_regs())
+    }
+
+    struct Stores {
+        last: streams::RowLast<8>,
+        kept: streams::Kept<8>,
+        lives: streams::Lives<8>,
+    }
+
+    impl Stores {
+        fn new() -> Self {
+            Self { last: streams::RowLast::new(), kept: streams::Kept::new(), lives: streams::Lives::new() }
+        }
+
+        fn root(&self, ranges: &Ranges, call: Option<streams::RowCall>) {
+            streams::row_root_with(
+                &self.last, &self.kept, &self.lives, 9, 3, Some(PRODUCER), call,
+                &mut |a: u64, b: &mut [u8]| ranges.read(a, b), RENDERER, || {},
+            );
+        }
+    }
+
+    // (12) an armed row root call writes E, slot, R, part (and C) from the row's registers and its proven join
+    #[test]
+    fn an_armed_row_root_call_writes_the_key_from_the_row_regs() {
+        let _serial = streams::serial();
+        let stores = Stores::new();
+        let ranges = row_ranges(TABLE_ADDR, TABLE_ADDR);
+        let call = row_call(row_regs(), &row_join_ok()).expect("a proven frame gives a call");
+        assert_eq!(
+            call.key,
+            streams::RowKey { encoder: ENCODER, owner: OWNER, slot: 1, row: ROW, part: PART }
+        );
+        assert_eq!((call.root, call.mask), (0xc000, 0x15b));
+        // Each Spot return passes its own slot.
+        for (spot_return, slot) in [(0xa1302a, 0), (0xa13041, 1), (0xa13084, 3)] {
+            let join = join(&row_stack(spot_return, slot), row_regs());
+            assert_eq!(row_call(row_regs(), &join).map(|call| call.key.slot), Some(slot));
+        }
+        stores.root(&ranges, Some(call));
+        let (state, _, key, table) = stores.last.peek(PRODUCER).expect("a record");
+        assert_eq!(state, streams::RowState::Fresh);
+        assert_eq!(key, call.key);
+        assert_eq!(table, TABLE_ADDR);
+        // A frame that was not proven gives no call, and the record of this producer is invalidated.
+        let unproven = join(&row_stack(0xa13050, 1), row_regs());
+        assert_eq!(unproven, Err(ROOT_FRAME));
+        assert!(row_call(row_regs(), &unproven).is_none());
+        stores.root(&ranges, row_call(row_regs(), &unproven));
+        assert_eq!(stores.last.peek(PRODUCER).map(|peek| peek.0), Some(streams::RowState::Consumed));
+    }
+
+    // (13) RSI[0] != C+0xb0
+    #[test]
+    fn a_root_word_that_is_not_the_owner_table_word_is_row_table_differs() {
+        let _serial = streams::serial();
+        let call = row_call(row_regs(), &row_join_ok()).expect("call");
+        let same = Stores::new();
+        same.root(&row_ranges(TABLE_ADDR, TABLE_ADDR), Some(call));
+        assert_ne!(same.last.peek(PRODUCER).map(|peek| peek.1), Some(streams::Verdict::RowTableDiffers));
+        let stores = Stores::new();
+        stores.root(&row_ranges(TABLE_ADDR, TABLE_ADDR + 0x1000), Some(call));
+        let (state, verdict, _, table) = stores.last.peek(PRODUCER).expect("a record");
+        assert_eq!((state, verdict, table), (streams::RowState::Fresh, streams::Verdict::RowTableDiffers, TABLE_ADDR));
+    }
+
+    // (14) off and unarmed: the gate loads and no reads
+    #[test]
+    fn off_costs_one_load_unarmed_two_and_neither_reads() {
+        let _serial = streams::serial();
+        let reads = std::cell::Cell::new(0u32);
+        let producers = std::cell::Cell::new(0u32);
+        let calls = std::cell::Cell::new(0u32);
+        let attempt = |epoch: u64| {
+            let before = streams::gate_loads();
+            streams::row_root(
+                epoch,
+                || {
+                    producers.set(producers.get() + 1);
+                    Some(PRODUCER)
+                },
+                || {
+                    calls.set(calls.get() + 1);
+                    None
+                },
+                &mut |_: u64, _: &mut [u8]| {
+                    reads.set(reads.get() + 1);
+                    None
+                },
+                RENDERER,
+            );
+            streams::gate_loads() - before
+        };
+        let untouched = || (reads.get(), producers.get(), calls.get(), streams::row_peek(PRODUCER));
+        // Switch off: exactly one relaxed load, whatever the epoch.
+        streams::set_switch(false);
+        streams::arm(9);
+        assert_eq!(attempt(9), 1);
+        assert_eq!(attempt(0), 1);
+        assert_eq!(untouched(), (0, 0, 0, None));
+        // Switch on, readers unarmed: two (the switch and the tag). With no epoch at all, the switch only.
+        streams::set_switch(true);
+        streams::arm(0);
+        assert_eq!(attempt(9), 2);
+        assert_eq!(attempt(0), 1);
+        streams::arm(8);
+        assert_eq!(attempt(9), 2);
+        assert_eq!(untouched(), (0, 0, 0, None));
+        // Armed: the gate opens, the producer and the call are asked for, and the record is invalidated or
+        // written only then.
+        streams::arm(9);
+        assert_eq!(attempt(9), 2);
+        assert_eq!((producers.get(), calls.get()), (1, 1));
+        streams::set_switch(false);
+        streams::arm(11);
     }
 }

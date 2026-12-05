@@ -12,9 +12,26 @@ pub(in crate::gpu) const CAPACITY: usize = 16_384;
 struct Window {
     map: Arc<KeyMap<super::KeyMapRecord>>,
     submitted_before_arm: u64,
+    /// C2-W's confirmed draw-writes provider for this window's epoch; 7B pins it at ordered apply.
+    facts: Option<Arc<dyn stamp::reach::WriteFacts>>,
 }
 
 static WINDOW: parking_lot::RwLock<Option<Window>> = parking_lot::RwLock::new(None);
+
+/// Arms a window whose provider a test chooses (none: the window has no provider).
+#[cfg(test)]
+pub(in crate::gpu) fn arm_window_fixture(
+    epoch: u64, facts: Option<Arc<dyn stamp::reach::WriteFacts>>,
+) -> Arc<KeyMap<super::KeyMapRecord>> {
+    let map = KeyMap::arm(epoch).unwrap();
+    *WINDOW.write() = Some(Window { map: Arc::clone(&map), submitted_before_arm: 0, facts });
+    map
+}
+
+#[cfg(test)]
+pub(in crate::gpu) fn clear_window_fixture() {
+    if let Some(old) = WINDOW.write().take() { old.map.invalidate(); }
+}
 
 pub(super) fn arm_window(epoch: u64) {
     let mut window = WINDOW.write();
@@ -24,7 +41,8 @@ pub(super) fn arm_window(epoch: u64) {
         // a stamp from the preceding window.
         let submitted_before_arm = crate::gpu::submitted_counts().into_iter()
             .find_map(|(queue, sequence)| (queue == crate::gpu::GFX).then_some(sequence)).unwrap_or(0);
-        *window = Some(Window { map, submitted_before_arm });
+        let facts = super::c2w::write_facts(epoch, &map);
+        *window = Some(Window { map, submitted_before_arm, facts });
     }
 }
 
@@ -32,6 +50,29 @@ pub(super) fn stop_window(epoch: u64) {
     let mut window = WINDOW.write();
     if window.as_ref().is_some_and(|window| window.map.epoch == epoch) {
         window.take().unwrap().map.invalidate();
+    }
+}
+
+/// What ordered apply pins for the shader-write check.
+pub(in crate::gpu) enum PinFacts {
+    /// No window is armed (the key map is off): the caller's own source decides.
+    NoWindow,
+    /// A window is armed but has no provider for this epoch: nothing is confirmed, every earlier draw refuses.
+    Refused,
+    /// The window's lock was busy and the caller may not wait.
+    Busy,
+    Source(Arc<dyn stamp::reach::WriteFacts>),
+}
+
+/// The armed window's provider if it is of the stamp's `epoch` and still current. One short read lock, taken only
+/// with the stamp on (`stamp::apply` returns before it with the stamp off).
+pub(in crate::gpu) fn pin_facts(epoch: u64, wait: bool) -> PinFacts {
+    let window = if wait { Some(WINDOW.read()) } else { WINDOW.try_read() };
+    let Some(window) = window else { return PinFacts::Busy; };
+    let Some(window) = window.as_ref() else { return PinFacts::NoWindow; };
+    match &window.facts {
+        Some(facts) if window.map.is_current(epoch) => PinFacts::Source(Arc::clone(facts)),
+        _ => PinFacts::Refused,
     }
 }
 

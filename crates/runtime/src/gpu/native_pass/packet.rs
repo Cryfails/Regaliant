@@ -793,6 +793,36 @@ impl BindTargets {
     }
 }
 
+// Spot and TG1 share one checked target read and one Arc. The depth append
+// reads its own destination, whose bytes can differ from the requested view.
+fn spot_bind(
+    tag: u64, producer: u64, pass: &mut PassSlot, memory: &Memory<'_>,
+    encoder: u64, caller: u32, set: u64, slot: Option<&BindTargetSlot>,
+) -> Result<(), BindFailure> {
+    spot::begin(tag, producer, encoder, pass.serial.wrapping_add(1), memory);
+    let (mut bytes, mut stencil) = (None, None);
+    let result = capture_bind_with(pass, memory, encoder, caller, set, |set, stencil_address| {
+        bytes = Some(set);
+        stencil = stencil_address;
+    });
+    let targets = stencil.and_then(|stencil| {
+        let depth = pass.depth;
+        let bases = [memory.u64(depth, 0x98)?, stencil, memory.u64(depth, 0xa8)?];
+        let dims = memory.read::<12>(depth, 0x26c)?;
+        let registers = memory.read::<0x88>(depth, 0x1dc)?;
+        let info = std::array::from_fn(|i| dword(&registers, i * 4));
+        ([info[0], info[2]] == [0x10, 0x11]).then(|| Arc::new(BindTargets {
+            bases, dims: std::array::from_fn(|i| dword(&dims, i * 4)), info, registers: Some(registers),
+        }))
+    });
+    if let Some(slot) = slot {
+        *slot.0.lock() = targets.as_ref().map(|targets| ((tag, producer, encoder, pass.serial), Arc::clone(targets)));
+        if targets.is_some() { pass.valid |= PassSlot::TARGETS_READ; }
+    }
+    spot::bind(tag, producer, *pass, bytes, stencil, targets);
+    result
+}
+
 // The owning SealTable selects the epoch. The producer slot may be reused.
 type BindKey = (u64, u64, u64, u64);
 

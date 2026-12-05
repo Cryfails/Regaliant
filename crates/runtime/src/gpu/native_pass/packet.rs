@@ -12,7 +12,7 @@ use super::viewport::{BIAS_CLAMP_RESET, PASS_VIEWPORT, ViewRows, console_words, 
 
 mod c2w;
 pub(super) mod c3;
-pub(in crate::gpu) use c2w::{given_up as c2_given_up, issue_native, old_attempt_stopped, skipped as c3_skipped, words_cmp_on, words_cmp_record};
+pub(in crate::gpu) use c2w::{given_up as c2_given_up, issue_native, old_attempt_stopped, skipped as c3_skipped, span_fault, words_cmp_on, words_cmp_record};
 
 mod accounting;
 mod settle;
@@ -3780,7 +3780,13 @@ fn try_match(pool: &Pool, id: usize, walk: &Walk, batch: &mut PendingBatch,
     let view = pool.view(walk);
     let mut draws = SpanDraws::new(walk.bounds.cursor, walk.span_end, view.members().map(|m| m.draw), view.len());
     let mut census = c3::Census::default();
-    let hash = if score.is_some() {
+    let mut packets = c2w::packet_capture(score.as_deref(), walk);
+    let hash = if let Some(words) = &mut packets {
+        hash_span_words(memory, walk.bounds.cursor, walk.span_end, |at, word| {
+            words.push(word);
+            census.visit(&mut draws, at, word);
+        })
+    } else if score.is_some() {
         hash_span_words(memory, walk.bounds.cursor, walk.span_end, |at, word| census.visit(&mut draws, at, word))
     } else {
         hash_span_words(memory, walk.bounds.cursor, walk.span_end, |at, word| draws.visit(at, word))
@@ -3821,6 +3827,7 @@ fn try_match(pool: &Pool, id: usize, walk: &Walk, batch: &mut PendingBatch,
     batch.push(pool, id, walk, selected, admission);
     if admission == Some(Ok(())) {
         c2w::seal_candidate(score.as_deref(), id, |need| c2w::seal_need(need, walk, access.view()));
+        if let Some(words) = packets { c2w::seal_packets(score.as_deref(), id, walk, words); }
     }
     if overlaps {
         unsafe { (*pool.slots[id].sealed.get()).assume_init_mut().overlap = true; }
@@ -4981,7 +4988,7 @@ fn note_member_readability(pool: &Pool, caller_rva: u32, readable: Read<()>) {
     }
 }
 
-// TRACE-PASS-SETUP Â§1d: direct rel32 scan to +0x912080 found 116
+// TRACE-PASS-SETUP Ã‚Â§1d: direct rel32 scan to +0x912080 found 116
 // caller returns. Allow the missing return (117); 512 slots (4.38x).
 const CALLERS: usize = 512;
 
@@ -5514,7 +5521,7 @@ pub(in crate::gpu) fn consume_bindings(
         let stages = [(Some(vs), waited_vs.filter(|_| same_generation)), (ps, waited_ps.filter(|_| same_generation))];
         let memory = Memory::current().with_legacy(walk.legacy_reads).for_site(pool, ReadSite::BindDestination);
         let memory = if pages.is_some() { memory.with_armed(pool, walk.epoch, pages) } else { memory };
-        // TRACE-5A Â§2: the proven constants slices and the captured 0x2d0-byte resource table.
+        // TRACE-5A Ã‚Â§2: the proven constants slices and the captured 0x2d0-byte resource table.
         for (i, (bit, regions)) in [(1, &[(0x2a0, 16), (0x978, 4)][..]), (8, &[(0, 0x2d0)][..])]
             .into_iter().enumerate()
         {

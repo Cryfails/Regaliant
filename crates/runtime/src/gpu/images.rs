@@ -1361,6 +1361,36 @@ mod rres_try_tests {
     }
 
     #[test]
+    fn rres_write_gen_of_reads_the_stored_generation_and_moves_nothing() {
+        let (_images, _backing) = (IMAGES_TESTS.lock(), super::super::exec::rres::BACKING_TESTS.lock());
+        let (mut im, key) = (images(true), depth_key(0x4000, 1));
+        add(&mut im, key, 1, 2);
+        // A known key: the stored field, 0 before any storage binding, then the bump of a write.
+        assert_eq!(im.write_gen_of(key), Some(im.map[&key].write_gen));
+        assert_eq!(im.write_gen_of(key), Some(0));
+        im.mark_storage(key, 0, 0x77);
+        let first = im.write_gen_of(key).unwrap();
+        assert_eq!(first, im.map[&key].write_gen);
+        assert_ne!(first, 0);
+        im.mark_storage(key, 0, 0x77);
+        assert!(im.write_gen_of(key).unwrap() > first);
+        // An unknown key (another base, another layer count, a format that was never added).
+        assert_eq!(im.write_gen_of(depth_key(0x9000, 1)), None);
+        assert_eq!(im.write_gen_of(depth_key(0x4000, 2)), None);
+        assert_eq!(im.write_gen_of(ImageKey { format: vk::Format::R32_SFLOAT, ..key }), None);
+        // The calls change no generation counter and no cached fact.
+        let before = facts(&im);
+        let wrote = im.map[&key].write_gen;
+        let gens = (LOOKUP_GEN.load(Relaxed), GPU_IMAGES_GEN.load(Relaxed));
+        for k in [key, depth_key(0x9000, 1)] {
+            let _ = im.write_gen_of(k);
+        }
+        assert_eq!(facts(&im), before);
+        assert_eq!(im.map[&key].write_gen, wrote);
+        assert_eq!((LOOKUP_GEN.load(Relaxed), GPU_IMAGES_GEN.load(Relaxed)), gens);
+    }
+
+    #[test]
     fn rres_backing_unknown_views_and_unchecked_planes_refuse_by_name() {
         let (_images, _backing) = (IMAGES_TESTS.lock(), super::super::exec::rres::BACKING_TESTS.lock());
         let (mut im, key) = (images(true), depth_key(0x4000, 2));
@@ -8447,6 +8477,13 @@ impl Images {
             return Err(BackingRefusal::Replaced);
         }
         Ok(())
+    }
+
+    /// The write generation of `key`'s image: its last binding as a storage image (`Image::write_gen`,
+    /// one `u64` for the whole image, 0 if never bound). None for an unknown key. Read-only: one map lookup.
+    #[allow(dead_code)]
+    pub(in crate::gpu) fn write_gen_of(&self, key: ImageKey) -> Option<u64> {
+        self.map.get(&key).map(|i| i.write_gen)
     }
 
     /// Hands a native depth pass's finished image to the old core (compatibility: the old core

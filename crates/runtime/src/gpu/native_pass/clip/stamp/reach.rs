@@ -13,8 +13,8 @@
 //! lookup that has an earlier draw is `Unknown`: no clip credit flows, as with every other gate shut until P3.
 //!
 //! Cost: one `fill` per earlier draw per lookup, at most `REACH_CAP`; the first earlier draw ends the lookup
-//! when there is no source. No GPU wait. The only lock is a short read lock on the source cell, taken once per
-//! lookup that has an earlier draw (a lookup with none takes none), and never from a mapping change.
+//! when there is no source. Ordered apply pins the source with one short read lock per graphics submission.
+//! Lookup uses that source directly and checks its epoch before and after consulting it.
 
 use std::ops::Range;
 use std::sync::Arc;
@@ -80,12 +80,26 @@ pub(in crate::gpu) struct DrawKey {
     pub callers: [u64; PATH],
 }
 
+impl DrawKey {
+    pub(super) fn at(self, packet: u64, ordinal: usize) -> Self {
+        Self { packet, ordinal: ordinal as u32, ..self }
+    }
+
+    pub(super) fn child(mut self, caller: u64) -> Option<Self> {
+        *self.callers.get_mut(usize::from(self.depth))? = caller;
+        self.depth += 1;
+        Some(self)
+    }
+}
+
 
 /// The facts a later P3a merge fills. Called on command-processor threads.
 pub(in crate::gpu) trait WriteFacts: Send + Sync {
+    /// The current generation of the source's records, readable without taking a lock.
+    fn epoch(&self) -> u64;
     /// Fills `out` (already cleared) with the writes of the execution of a draw or dispatch that `key` names, as
-    /// sealed and bound in its submission. False: no facts for it (not seen, not sealed or not bound yet).
-    fn fill(&self, key: &DrawKey, out: &mut DrawWrites) -> bool;
+    /// sealed and bound in its submission in `epoch`. False: no facts for that key and epoch.
+    fn fill(&self, key: &DrawKey, epoch: u64, out: &mut DrawWrites) -> bool;
     /// The newest submission sequence of `queue` whose GPU work is proven complete (0: none is).
     fn complete_through(&self, queue: u32) -> u64;
 }
@@ -97,11 +111,30 @@ pub(in crate::gpu) fn install(facts: Option<Arc<dyn WriteFacts>>) {
     *FACTS.write() = facts;
 }
 
-/// The newest submission of `queue` proven complete: 0 without a source.
-pub(super) fn complete_through(queue: u32) -> u64 {
-    // The guard is dropped before the source is called: no lock is held across a call into P3a.
-    let facts = FACTS.read().clone();
-    facts.map_or(0, |facts| facts.complete_through(queue))
+#[derive(Clone)]
+pub(super) struct Pinned {
+    source: Arc<dyn WriteFacts>,
+    epoch: u64,
+}
+
+impl Pinned {
+    pub(super) fn is_current(&self) -> bool { self.source.epoch() == self.epoch }
+
+    pub(super) fn complete_through(&self, queue: u32) -> u64 { self.source.complete_through(queue) }
+}
+
+pub(super) fn pin() -> Option<Pinned> {
+    #[cfg(test)]
+    PIN_READS.with(|reads| reads.set(reads.get() + 1));
+    // Drop the registry guard before calling into the provider.
+    let source = FACTS.read().clone()?;
+    let epoch = source.epoch();
+    Some(Pinned { source, epoch })
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static PIN_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]
@@ -109,7 +142,9 @@ struct AllZero;
 
 #[cfg(test)]
 impl WriteFacts for AllZero {
-    fn fill(&self, _key: &DrawKey, out: &mut DrawWrites) -> bool {
+    fn epoch(&self) -> u64 { 0 }
+
+    fn fill(&self, _key: &DrawKey, _epoch: u64, out: &mut DrawWrites) -> bool {
         *out = DrawWrites { no_address_stores: true, ..DrawWrites::default() };
         true
     }
@@ -153,26 +188,25 @@ fn disjoint(writes: &DrawWrites, ranges: &[(u64, u64)]) -> bool {
 /// the packet address of each draw ordered before the lookup, or `None` for one it cannot name; the visitor
 /// returns false to stop. `ranges` gives the guest ranges the lookup rereads, built only when a draw has a
 /// writable binding to test.
-pub(in crate::gpu) fn shader_writes_reach(
+pub(super) fn shader_writes_reach(
+    facts: Option<&Pinned>,
     earlier: &dyn Fn(&mut dyn FnMut(Option<DrawKey>) -> bool),
     ranges: &dyn Fn() -> Vec<Range<u64>>,
 ) -> Reach {
     let mut verdict = Reach::ProvenNone;
     let mut lookups = 0u64;
-    let mut facts: Option<Arc<dyn WriteFacts>> = None;
     let mut writes = DrawWrites::default();
     let mut merged: Option<Vec<(u64, u64)>> = None;
     earlier(&mut |item| {
         let Some(key) = item else { verdict = Reach::Unknown; return false; };
         lookups += 1;
         if lookups > REACH_CAP { verdict = Reach::Unknown; return false; }
-        if facts.is_none() { facts = FACTS.read().clone(); }
-        let Some(source) = &facts else { verdict = Reach::Unknown; return false; };
+        let Some(facts) = facts else { verdict = Reach::Unknown; return false; };
         writes.write_bits = [0; STAGES];
         writes.bindings.clear();
         writes.targets.clear();
         writes.no_address_stores = false;
-        if !source.fill(&key, &mut writes) { verdict = Reach::Unknown; return false; }
+        if !facts.source.fill(&key, facts.epoch, &mut writes) { verdict = Reach::Unknown; return false; }
         // A shader that may store through a raw address can write anywhere, whatever bindings and targets are listed.
         if !writes.no_address_stores { verdict = Reach::Unknown; return false; }
         if writes.write_bits.iter().all(|&bits| bits == 0) && writes.targets.is_empty() { return true; }

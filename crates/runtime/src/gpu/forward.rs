@@ -1232,21 +1232,31 @@ pub fn enable_here() {
     HERE.with(|h| h.set(1));
 }
 
+/// A thread that records commands ahead of its queue's in-order command processor (C2S.p3a.34a, 34c):
+/// what it reads of guest memory is not the draw's place in stream order, and its work may be dropped
+/// and recorded again.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RecordsAhead {
+    /// A parallel worker of a graphics or compute queue (`par::Pool::worker`).
+    Par,
+    /// A core2 recorder (`core2::recorder::thread_main`).
+    Core2,
+}
+
 thread_local! {
-    /// This thread is a graphics queue's parallel worker (`par::Pool::worker`): it records a chunk
-    /// while earlier chunks still record, and takes no hold (C2S.p3a.34a).
-    static PAR_WORKER: Cell<bool> = const { Cell::new(false) };
+    /// Set once, as the thread starts (`mark_records_ahead`); None on the in-order command processors.
+    static RECORDS_AHEAD: Cell<Option<RecordsAhead>> = const { Cell::new(None) };
 }
 
-/// The calling thread is a graphics queue's parallel worker (set once, as it starts, beside `enable_here`).
-pub fn mark_par_worker() {
-    PAR_WORKER.with(|p| p.set(true));
+/// The calling thread records ahead of its queue's command processor (set once, as it starts).
+pub fn mark_records_ahead(kind: RecordsAhead) {
+    RECORDS_AHEAD.with(|r| r.set(Some(kind)));
 }
 
-/// Whether the calling thread is a graphics parallel worker (`mark_par_worker`).
+/// What `mark_records_ahead` set on the calling thread.
 #[inline]
-pub(in crate::gpu) fn par_worker_here() -> bool {
-    PAR_WORKER.with(Cell::get)
+pub(in crate::gpu) fn records_ahead_here() -> Option<RecordsAhead> {
+    RECORDS_AHEAD.with(Cell::get)
 }
 
 /// The calling thread records for a compute queue (its command processor or

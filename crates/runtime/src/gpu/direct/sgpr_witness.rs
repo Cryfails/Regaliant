@@ -15,9 +15,9 @@
 //! is counted (`moved_since_fill`), never hidden, and the comparison still uses the fill's value. A
 //! range the fill never read refuses (`not_in_fill`); a forward generation that moved since the fill
 //! makes every forwarded word `Unknown` (`overlay_moved_since_fill`). A fill on a graphics parallel
-//! worker's thread (`forward::par_worker_here`) reads before the earlier chunks have recorded, and its
-//! stage may be dropped and recorded again: the whole stage is refused (`par_fill_unordered`), decided
-//! before anything is evaluated or credited.
+//! worker's thread or a core2 recorder's (`forward::records_ahead_here`) reads before the earlier work has
+//! recorded, and its stage may be dropped and recorded again: the whole stage is refused
+//! (`par_fill_unordered`, `core2_fill_unordered`), decided before anything is evaluated or credited.
 //!
 //! It feeds nothing back. It takes the old block, the fill's reads and words by shared reference and
 //! returns nothing; it gives the old path no value, refusal or state, and the native path none either
@@ -37,7 +37,7 @@ use parking_lot::Mutex;
 use super::bindings::{Cx, Guest, GuestWords, PartWords, StageEval, Tally, UserWords, evaluate_stage};
 use super::part::Refusal;
 use super::plan::{LoweredStage, PtrRef, Src};
-use crate::gpu::forward::{PacketState, PacketWord};
+use crate::gpu::forward::{PacketState, PacketWord, RecordsAhead, records_ahead_here};
 use crate::mem::GuestCopyError;
 
 static ENABLED: OnceLock<bool> = OnceLock::new();
@@ -275,16 +275,17 @@ struct FillGuest<'a> {
     moved: bool,
     /// The forward generation moved since the fill: forwarded words are `Unknown`.
     forward_moved: bool,
-    /// The fill ran on a graphics parallel worker's thread (`forward::par_worker_here`): the stage
-    /// is refused whole (`par_fill_unordered`).
-    par_fill: bool,
+    /// The fill ran on a thread that records ahead of its queue's command processor
+    /// (`forward::records_ahead_here`): the stage is refused whole (`par_fill_unordered`,
+    /// `core2_fill_unordered`).
+    ahead: Option<RecordsAhead>,
     /// The last copy that failed, if the copy just before the refusal did.
     bad: Option<Bad>,
 }
 
 impl<'a> FillGuest<'a> {
     fn new(fill: Fill<'a>, live: &'a mut dyn GuestWords, forward_now: fn() -> u64) -> Self {
-        Self { fill, live, forward_now, moved: false, forward_moved: false, par_fill: false, bad: None }
+        Self { fill, live, forward_now, moved: false, forward_moved: false, ahead: None, bad: None }
     }
 
     /// The copy asked for bytes the fill never read: refused, and named.
@@ -368,7 +369,7 @@ pub(in crate::gpu) fn observe(code_hash: u64, entry: u64, pixel: bool, old: &[u3
     let Some(&(program, name, stage)) = table().and_then(|table| table.get(&code_hash)) else { return };
     let mut live = Guest::at(fill.map_gen);
     let mut guest = FillGuest::new(fill, &mut live, crate::gpu::forward::generation);
-    guest.par_fill = crate::gpu::forward::par_worker_here();
+    guest.ahead = records_ahead_here();
     let mut local = Window::new();
     witness_stage(&mut local, program, name, stage, entry, pixel, old, &mut guest);
     WINDOW.lock().merge(local);
@@ -411,10 +412,14 @@ fn witness_stage(
     window: &mut Window, program: u64, name: &str, stage: &LoweredStage, entry: u64, pixel: bool, old: &[u32],
     mem: &mut FillGuest<'_>,
 ) {
-    // A fill on a graphics parallel worker reads at a point that is not the draw's place in stream order
-    // (earlier chunks still record, and a dropped chunk is recorded again by the main thread): refused
-    // whole, before anything is evaluated or credited (C2S.p3a.34a).
-    if mem.par_fill { return window.unevaluated("par_fill_unordered"); }
+    // A fill on a thread that records ahead of its queue's command processor (a parallel worker, a core2
+    // recorder) reads at a point that is not the draw's place in stream order (earlier work still records,
+    // and dropped work is recorded again): refused whole, before anything is evaluated or credited.
+    match mem.ahead {
+        Some(RecordsAhead::Par) => return window.unevaluated("par_fill_unordered"),
+        Some(RecordsAhead::Core2) => return window.unevaluated("core2_fill_unordered"),
+        None => {}
+    }
     if old.len() != usize::from(stage.dwords) { return window.unevaluated("layout"); }
     let Some(user) = user_words(stage.user_count, old) else { return window.unevaluated("user_words") };
     let mut words = PartWords::default();
@@ -814,53 +819,58 @@ mod tests {
     }
 
     #[test]
-    fn a_fill_on_a_par_worker_is_refused_whole_before_any_credit() {
+    fn a_fill_on_a_thread_that_records_ahead_is_refused_whole_before_any_credit() {
         let stage = family::stage();
         let mut memory = family_memory();
         let old = old_block(&mut memory);
         let logged = Logged::of(&mut memory);
-        // The control: the same fill on the main thread evaluates and credits.
+        // The control: the same fill on an in-order thread evaluates and credits.
         let mut window = Window::new();
         witness_stage(&mut window, 1, "vs", &stage, ENTRY, false, &old, &mut FillGuest::new(logged.fill(), &mut memory, now));
         assert_eq!((window.unevaluated, window.differ), (0, 0));
         assert!(window.words > 0 && window.copied > 0 && window.equal > 0 && window.expected > 0);
-        // On a par worker the stage is refused: it counts as a stage and a refusal and adds nothing else,
-        // even a fill whose words would all have been equal (and one whose block differs).
-        let mut wrong = old.clone();
-        wrong[4] = !old[4];
-        let mut window = Window::new();
-        for block in [&old, &wrong] {
+        for (kind, reason) in [(RecordsAhead::Par, "par_fill_unordered"), (RecordsAhead::Core2, "core2_fill_unordered")] {
+            // The stage is refused: it counts as a stage and a refusal and adds nothing else, even a fill whose
+            // words would all have been equal (and one whose block differs).
+            let mut wrong = old.clone();
+            wrong[4] = !old[4];
+            let mut window = Window::new();
+            for block in [&old, &wrong] {
+                let mut guest = FillGuest::new(logged.fill(), &mut memory, now);
+                guest.ahead = Some(kind);
+                witness_stage(&mut window, 1, "vs", &stage, ENTRY, false, block, &mut guest);
+                assert!(!guest.moved && guest.bad.is_none());
+            }
+            assert_eq!(
+                (window.stages, window.unevaluated, window.words, window.equal, window.differ, window.copied, window.derived_stages, window.moved, window.expected),
+                (2, 2, 0, 0, 0, 0, 0, 0, 0)
+            );
+            assert_eq!(window.reasons, [(reason, 2)]);
+            assert_eq!(window.rows(), format!("A7 SGPR_WITNESS stages=2 words=0 equal=0 differ=0 unevaluated=2 copied=0 derived_stages=0 moved_since_fill=0 expected_words=0\n\
+                A7 SGPR_WITNESS_UNEVALUATED reason={reason} count=2\n"));
+            // A layout that would refuse anyway is named by the thread first (decided before anything else).
+            let mut window = Window::new();
             let mut guest = FillGuest::new(logged.fill(), &mut memory, now);
-            guest.par_fill = true;
-            witness_stage(&mut window, 1, "vs", &stage, ENTRY, false, block, &mut guest);
-            assert!(!guest.moved && guest.bad.is_none());
+            guest.ahead = Some(kind);
+            witness_stage(&mut window, 1, "vs", &stage, ENTRY, false, &old[..30], &mut guest);
+            assert_eq!(window.reasons, [(reason, 1)]);
         }
-        assert_eq!(
-            (window.stages, window.unevaluated, window.words, window.equal, window.differ, window.copied, window.derived_stages, window.moved, window.expected),
-            (2, 2, 0, 0, 0, 0, 0, 0, 0)
-        );
-        assert_eq!(window.reasons, [("par_fill_unordered", 2)]);
-        assert_eq!(window.rows(), "A7 SGPR_WITNESS stages=2 words=0 equal=0 differ=0 unevaluated=2 copied=0 derived_stages=0 moved_since_fill=0 expected_words=0\n\
-            A7 SGPR_WITNESS_UNEVALUATED reason=par_fill_unordered count=2\n");
-        // A layout that would refuse anyway is named by the par worker first (decided before anything else).
-        let mut window = Window::new();
-        let mut guest = FillGuest::new(logged.fill(), &mut memory, now);
-        guest.par_fill = true;
-        witness_stage(&mut window, 1, "vs", &stage, ENTRY, false, &old[..30], &mut guest);
-        assert_eq!(window.reasons, [("par_fill_unordered", 1)]);
     }
 
     #[test]
-    fn the_par_worker_marker_is_set_by_the_worker_alone() {
-        use crate::gpu::forward::{mark_par_worker, par_worker_here};
-        // This thread is not a worker; a spawned thread that marks itself is, and the mark stays on it.
-        assert!(!par_worker_here());
+    fn the_records_ahead_marker_is_set_by_the_recording_thread_alone() {
+        // This thread is in order; a spawned thread that marks itself is not, and the mark stays on it.
+        assert_eq!(records_ahead_here(), None);
         std::thread::spawn(|| {
-            assert!(!par_worker_here());
-            mark_par_worker();
-            assert!(par_worker_here());
+            assert_eq!(records_ahead_here(), None);
+            crate::gpu::forward::mark_records_ahead(RecordsAhead::Core2);
+            assert_eq!(records_ahead_here(), Some(RecordsAhead::Core2));
         }).join().unwrap();
-        assert!(!par_worker_here());
+        std::thread::spawn(|| {
+            crate::gpu::forward::mark_records_ahead(RecordsAhead::Par);
+            assert_eq!(records_ahead_here(), Some(RecordsAhead::Par));
+        }).join().unwrap();
+        assert_eq!(records_ahead_here(), None);
     }
 
     #[test]

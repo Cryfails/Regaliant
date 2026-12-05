@@ -7,6 +7,7 @@ pub mod present;
 pub mod sharpen;
 pub mod window;
 
+use super::exec::submission_prefix::{C4_CENSUS, C4_IMPORT_NONCOHERENT, C4_IMPORT_TOTAL};
 use super::native_pass::direct::device as direct;
 use ash::vk;
 use parking_lot::Mutex;
@@ -2205,6 +2206,10 @@ impl Ctx {
                 return Err(format!("bind imported buffer: {e}"));
             }
             let va = if self.device_addresses { self.device.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(buf)) } else { 0 };
+            if !self.mem_props.memory_types[ty as usize].property_flags.contains(vk::MemoryPropertyFlags::HOST_COHERENT) {
+                C4_CENSUS[C4_IMPORT_NONCOHERENT].fetch_add(1, Ordering::Relaxed);
+            }
+            C4_CENSUS[C4_IMPORT_TOTAL].fetch_add(1, Ordering::Relaxed);
             Ok((buf, mem, va))
         }
     }

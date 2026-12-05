@@ -10421,9 +10421,9 @@ impl Cp {
                 super::native_pass::price::packet_begin(cur, n + 1, opcode, h);
             }
             let flow = if STREAMOUT {
-                self.packet_with_streamout::<A7>(opcode, h, cur, n, &p, limit)
+                self.packet_with_streamout::<CAPTURE>(opcode, h, cur, n, &p, limit)
             } else {
-                self.packet::<A7, false>(opcode, h, cur, n, &p, limit)
+                self.packet::<CAPTURE, false>(opcode, h, cur, n, &p, limit)
             };
             if rcs_pkt {
                 let command = command || matches!(opcode, op::DRAW_INDEX_INDIRECT_MULTI | op::DRAW_INDIRECT_MULTI);

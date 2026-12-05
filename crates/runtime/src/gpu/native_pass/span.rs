@@ -19,8 +19,7 @@ use crate::mem::{MAP_GEN, copy_checked_walk, copy_checked_walk_measured};
 pub(super) mod fam2;
 
 pub(crate) const ADMISSION: u32 = 1;
-/// The lifetimes bit of `GATE` (tests turn it off for their own run).
-pub(crate) const LIFETIMES: u32 = 2;
+const LIFETIMES: u32 = 2;
 pub(crate) const WITNESSES: u32 = 4;
 const HANDOVER: u32 = 8;
 pub(crate) const ORDER_WALKS: u32 = 16;
@@ -56,6 +55,14 @@ pub(crate) fn gate_address() -> u64 {
 #[inline(always)]
 pub(crate) fn lifetimes_active() -> bool {
     GATE.load(Relaxed) & LIFETIMES != 0
+}
+
+/// Tests: turns the lifetimes bit on or off for a run and returns whether it was on (the bit is process-wide and
+/// nothing else clears it, so a test of the lifetimes-off paths puts it back after).
+#[cfg(test)]
+pub(crate) fn test_set_lifetimes(on: bool) -> bool {
+    let before = if on { GATE.fetch_or(LIFETIMES, AcqRel) } else { GATE.fetch_and(!LIFETIMES, AcqRel) };
+    before & LIFETIMES != 0
 }
 
 #[inline(always)]

@@ -421,17 +421,17 @@ fn off_is_zero_work() {
 /// clears it): under a lock, the bit cleared for the run and put back after it. A test that finds the bit on again
 /// (another test installed the pass meanwhile) runs again; one that never gets a run with it off fails.
 fn with_lifetimes_off(test: impl Fn()) {
-    use crate::gpu::native_pass::span::{GATE, LIFETIMES};
+    use crate::gpu::native_pass::span::test_set_lifetimes;
     static HOLD: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
     let _hold = HOLD.lock();
-    let was_on = GATE.load(Relaxed) & LIFETIMES;
-    struct Back(u32);
+    let was_on = test_set_lifetimes(false);
+    struct Back(bool);
     impl Drop for Back {
-        fn drop(&mut self) { GATE.fetch_or(self.0, Release); }
+        fn drop(&mut self) { if self.0 { test_set_lifetimes(true); } }
     }
     let _back = Back(was_on);
     for _ in 0..50 {
-        GATE.fetch_and(!LIFETIMES, AcqRel);
+        test_set_lifetimes(false);
         test();
         if !crate::gpu::native_pass::lifetimes_active() { return; }
     }

@@ -179,6 +179,93 @@ impl SealNeed {
         Self { status: Err(Refusal::RoomUnknownP3), runs: 0, descriptors: 0, sgpr_dwords: 0, count: 0, segments: [None; SEAL_SEGMENTS] };
 }
 
+/// Full words captured at walk open from the same raster and depth owner reads.
+#[derive(Clone, Copy, Default)]
+pub(super) struct OpenEvidence {
+    raster_words: [Option<u32>; 3],
+    depth_words: Option<[u32; 2]>,
+}
+
+impl OpenEvidence {
+    pub(super) fn capture_raster(&mut self, matched: &[Read<RasterValue>; 3], slots: &[u8; 48]) {
+        self.raster_words = std::array::from_fn(|i| matched[i].ok().map(|_| dword(slots, i * 16 + 4)));
+    }
+
+    pub(super) fn finish(&mut self, memory: &Memory<'_>, pass: Read<PassSlot>,
+        raster: &[Read<RasterValue>; 3], byte_match: &[Read<RasterValue>; 3],
+    ) {
+        for (i, word) in self.raster_words.iter_mut().enumerate() {
+            if raster[i] != byte_match[i] { *word = None; }
+        }
+        // TRACE-PASS-SETUP: the depth bind copies the owner's register image.
+        self.depth_words = pass.ok().filter(|pass| pass.depth != 0).and_then(|pass| {
+            let pairs = memory.read::<16>(pass.depth, 0x1dc)?;
+            (dword(&pairs, 0) == 0x10 && dword(&pairs, 8) == 0x11)
+                .then(|| [dword(&pairs, 4), dword(&pairs, 12)])
+        });
+    }
+
+    // All slots with the run's sealed constructor must agree on the full word.
+    fn raster_word(&self, constructors: &[Read<RasterValue>; 3], raster: RasterValue) -> Option<u32> {
+        let mut words = constructors.iter().zip(self.raster_words)
+            .filter_map(|(value, word)| (*value == Ok(raster)).then_some(word));
+        let first = words.next()??;
+        words.all(|word| word == Some(first)).then_some(first)
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct SealRecord {
+    open: OpenEvidence,
+    pub(super) need: SealNeed,
+}
+
+impl Default for SealRecord {
+    fn default() -> Self { Self { open: OpenEvidence::default(), need: SealNeed::NONE } }
+}
+
+// The armed score owns one row per packet slot. A batch already retains its
+// score, so replay keeps the original rows alive even after a new arm.
+pub(super) struct SealTable(Box<[parking_lot::RwLock<SealRecord>]>);
+
+impl SealTable {
+    fn new() -> Self {
+        Self((0..SLOT_COUNT).map(|_| parking_lot::RwLock::new(SealRecord::default())).collect())
+    }
+
+    pub(super) fn capture_open(&self, id: usize, open: OpenEvidence) {
+        // Packet ownership pins the slot until its batch is done. A new walk
+        // at this slot replaces the open words and clears the previous need.
+        *self.0[id].write() = SealRecord { open, need: SealNeed::NONE };
+    }
+}
+
+pub(super) fn arm_seals(score: &c3::Score) {
+    if crate::gpu::native_pass::direct::store::startup::enabled() {
+        score.seals.get_or_init(SealTable::new);
+    }
+}
+
+pub(super) fn capture_score(epoch: u64) -> Option<Arc<c3::Score>> {
+    c3::WINDOW.read().as_ref().filter(|score| score.epoch == epoch).cloned()
+}
+
+pub(super) fn stop_seals(epoch: u64) {
+    let mut window = c3::WINDOW.write();
+    if window.as_ref().is_some_and(|score| score.epoch == epoch && score.seals.get().is_some()) {
+        // Report and retained batches have their own score references.
+        *window = None;
+    }
+}
+
+pub(super) fn seal_candidate(score: Option<&c3::Score>, id: usize, seal: impl FnOnce(&mut SealNeed)) {
+    if let Some(table) = score.and_then(|score| score.seals.get()) {
+        let mut need = SealNeed::NONE;
+        seal(&mut need);
+        table.0[id].write().need = need;
+    }
+}
+
 /// Walks sealed with the store on, those that sealed whole, and their elapsed clock ticks.
 /// Process totals: the seal runs at queue submit, outside any recorder's window.
 static SEAL_WALKS: AtomicU64 = AtomicU64::new(0);
@@ -283,7 +370,12 @@ fn need_with(seal: &SealNeed, head: &dyn Fn(StageReceipt) -> Option<u16>) -> Res
 }
 
 /// The walk's saved seal record.
-fn sealed_need(hit: &DrawHit<'_>) -> SealNeed { hit.sealed.p3 }
+pub(super) fn sealed_need(score: Option<&c3::Score>, id: usize, acceptance: c3::Acceptance) -> SealRecord {
+    if acceptance == c3::Acceptance::Candidate && let Some(table) = score.and_then(|score| score.seals.get()) {
+        return *table.0[id].read();
+    }
+    SealRecord::default()
+}
 
 /// What P3 gives the open step besides a plan: its sizing of the part, and the facts of each member's programs that the SH step
 /// reads (`seal_facts`, or a test's).
@@ -535,14 +627,16 @@ struct RunState {
 }
 
 impl StateInput {
-    fn from_run(walk: &Walk, run: &Run, boundary: u64, tunes_active: bool, census: Option<Summary>) -> Result<Self, Refusal> {
+    fn from_run(walk: &Walk, run: &Run, boundary: u64, evidence: &OpenEvidence, tunes_active: bool,
+        census: Option<Summary>,
+    ) -> Result<Self, Refusal> {
         if tunes_active { return Err(Refusal::DiagTune); }
         let pass = walk.values.pass.map_err(|_| Refusal::ViewportUnavailable)?;
         if !extent_in_range(pass.extent) { return Err(Refusal::ViewportUnavailable); }
         if pass.depth == 0 || !no_colour(pass) { return Err(Refusal::Target); }
         let raster = run.raster.map_err(|_| Refusal::RasterWitness)?;
         let wireframe = walk.values.polygon.map_err(|_| Refusal::PolygonModeUnread)?;
-        let mode = walk.values.raster_word(raster).ok_or(Refusal::RasterModeUnread)?;
+        let mode = evidence.raster_word(&walk.values.raster, raster).ok_or(Refusal::RasterModeUnread)?;
         let preset = walk.values.preset.map_err(|_| Refusal::PresetUnavailable)?;
         let raw_reset = |register| census.and_then(|census| census.raw_reset(register));
         // B3 (RPERF-R296) covers this depth-only pass family at both views.
@@ -561,7 +655,7 @@ impl StateInput {
             vte: raw_reset(0x206),
             viewport: None, // The pass extent alone cannot prove the effective Z transform.
             scissors: None, // The pass rectangle alone cannot prove the effective intersection.
-            depth: walk.values.depth_words,
+            depth: evidence.depth_words,
             controls: [dword(&preset, 4), dword(&preset, 12)],
             db_render: raw_reset(0x000),
             shader_control: None, // Needs the bound stage's full control at this run.
@@ -734,8 +828,9 @@ fn c2w_34_refusals() -> &'static [Refusal] {
 
 impl<'a> Part<'a> {
     /// Keep the sealed sources for each run. The checked port must agree before Vulkan state is derived.
-    fn build_states(&self, out: &mut Vec<Result<PendingState, Refusal>>, seal: &SealNeed, census: Option<Summary>) {
+    fn build_states(&self, out: &mut Vec<Result<PendingState, Refusal>>, record: &SealRecord, census: Option<Summary>) {
         out.clear();
+        let seal = &record.need;
         let mut last = None;
         let tunes_active = crate::gpu::exec::draw::state_tunes_active() || crate::gpu::tune::stencil_export() == 1;
         for ordinal in self.ordinals.clone() {
@@ -743,7 +838,7 @@ impl<'a> Part<'a> {
             let at = self.view.run_ordinal(member);
             let Some(run) = self.view.run_of(member) else { out.push(Err(Refusal::MemberUnsettled)); last = None; continue; };
             if last != Some(at) {
-                let state = StateInput::from_run(self.walk, run, member.draw, tunes_active, census).map(|mut input| {
+                let state = StateInput::from_run(self.walk, run, member.draw, &record.open, tunes_active, census).map(|mut input| {
                     if let Some(segment) = u32::try_from(at).ok().filter(|&at| seal.status.is_ok() && at < seal.runs)
                         .and_then(|at| segment_of(&seal.segments, at))
                     {
@@ -1664,15 +1759,15 @@ fn decide_native<'a>(at: u64, to: u64, worker: bool, command: impl Recorder<'a>)
                 let mut stage = |port: &mut dyn C3Port, record: &mut SpanRecord, sh: &[ShAction]| span_stage(&part, port, record, sh);
                 // P3's sizing first: a refused need refuses by name, and only a known one asks for a plan. A part with no
                 // plan reads no run record: nothing is copied before there is a plan to open.
-                let seal = sealed_need(&hit);
-                let need = need_for(&seal);
-                let plan = need.as_ref().ok().and_then(|need| plan_for(&part, &seal, need));
+                let record = sealed_need(origin.batch.c3.as_deref(), hit.hint.slot, hit.sealed.acceptance);
+                let need = need_for(&record.need);
+                let plan = need.as_ref().ok().and_then(|need| plan_for(&part, &record.need, need));
                 if plan.is_some() {
                     part.seal_runs(&mut local.runs);
                     // The recorder has no completed setter window for this part yet.
-                    part.build_states(&mut local.states, &seal, None);
+                    part.build_states(&mut local.states, &record, None);
                 }
-                let facts = |ordinal: usize| seal_facts(&part, &seal, ordinal, &Source::LIVE);
+                let facts = |ordinal: usize| seal_facts(&part, &record.need, ordinal, &Source::LIVE);
                 match local.open_native(port, part.tag, family, part.ordinals.clone(), member, Some(&mut stage), plan,
                     SealView { need, facts: &facts }, || part_writes(hit.walk, mode), worker && first_command)
                 {
@@ -1687,7 +1782,10 @@ fn decide_native<'a>(at: u64, to: u64, worker: bool, command: impl Recorder<'a>)
                     }
                     Open::Refused(reason) => reason,
                 }
-            } else { local.room_decision(part.ordinals.len(), need_for(&sealed_need(&hit))) };
+            } else {
+                let record = sealed_need(origin.batch.c3.as_deref(), hit.hint.slot, hit.sealed.acceptance);
+                local.room_decision(part.ordinals.len(), need_for(&record.need))
+            };
         local.refuse(&part, reason, worker && first_command);
         local.c3.old_entries += 1;
         local.price.note(C2Phase::Preflight, local.c3.time(1, start));
@@ -3136,18 +3234,19 @@ mod tests {
     fn c2w_34_only_uses_the_raw_word_with_the_same_sealed_constructor() {
         let raster = RasterValue { mode: 0x40, cull: 1, bias: [0; 2] };
         let part = PassSlot { bind_rva: SPOT, valid: 1, depth: 1, extent: [1024, 768], ..Default::default() };
-        let mut walk = Walk { caller_rva: SPOT, values: OpenValues {
-            pass: Ok(part), raster: [Ok(raster); 3], raster_words: [Some(0x0100_0249); 3],
+        let mut evidence = OpenEvidence { raster_words: [Some(0x0100_0249); 3], depth_words: None };
+        let walk = Walk { caller_rva: SPOT, values: OpenValues {
+            pass: Ok(part), raster: [Ok(raster); 3],
             polygon: Ok(0), preset: Ok([0; 32]), ..Default::default()
         }, ..Default::default() };
         let run = Run { raster: Ok(raster), ..Default::default() };
-        let input = StateInput::from_run(&walk, &run, 0x1000, false, None).ok().unwrap();
+        let input = StateInput::from_run(&walk, &run, 0x1000, &evidence, false, None).ok().unwrap();
         assert!(input.line_reset);
         assert_eq!(input.mode, 0x0100_0249);
         assert!(input.clip.is_none() && input.samples.is_none() && input.depth.is_none());
-        assert_eq!(StateInput::from_run(&walk, &run, 0x1000, true, None).err(), Some(Refusal::DiagTune));
-        walk.values.raster_words[2] = Some(0x0104_0249);
-        assert_eq!(StateInput::from_run(&walk, &run, 0x1000, false, None).err(), Some(Refusal::RasterModeUnread));
+        assert_eq!(StateInput::from_run(&walk, &run, 0x1000, &evidence, true, None).err(), Some(Refusal::DiagTune));
+        evidence.raster_words[2] = Some(0x0104_0249);
+        assert_eq!(StateInput::from_run(&walk, &run, 0x1000, &evidence, false, None).err(), Some(Refusal::RasterModeUnread));
     }
 
     #[test]
@@ -3815,4 +3914,47 @@ mod tests {
             assert!(out.contains(&format!("NPASS C2_REFUSE label=N phase=open reason={name} parts=0")), "{name}");
         }
     }
+}
+
+#[test]
+fn c2w_33c_unarmed_reserve_matches_trunk() {
+    let pool = Pool::new();
+    let reserved = super::super::readers::allocate_reservation(|| pool.bytes());
+    // d3b4c918: the reader state and projection reservations plus the fresh
+    // packet Pool, Producers and 16,384 Slots, using trunk's Walk and SealedLink.
+    assert_eq!(reserved, 1_398_261_400);
+}
+
+#[test]
+fn c2w_33c_armed_slots_keep_the_candidate_record_until_reused() {
+    let pool = Arc::new(Pool::new());
+    let mut pending = PendingBatch::default();
+    let id = super::tests::add_worker_walk_with_admission(&pool, &mut pending, 1, 0x1000, 1, Some(Ok(())));
+    let walk = unsafe { (*pool.slots[id].walk.get()).assume_init_ref() };
+    let score = Arc::new(c3::Score::new(walk.epoch, c3::Mode::Native));
+    let table = score.seals.get_or_init(SealTable::new);
+    pending.c3 = Some(Arc::clone(&score));
+    let open = OpenEvidence { raster_words: [Some(0x0100_0249); 3], depth_words: Some([7, 11]) };
+    let need = SealNeed { status: Ok(()), runs: 1, descriptors: 3, sgpr_dwords: 8, ..SealNeed::NONE };
+    table.capture_open(id, open);
+    seal_candidate(pending.c3.as_deref(), id, |out| *out = need);
+    println!("C2W seal table bytes={}", size_of_val(&*table.0));
+    let batch = pending.publish(&pool);
+    let retained = batch.retain_for_replay(|| false);
+    drop(batch);
+    drop(score);
+    let owner = retained.0.as_ref().unwrap();
+    let slot = &owner.pool.slots[id];
+    let sealed = unsafe { (*slot.sealed.get()).assume_init_ref() };
+    let stored = sealed_need(owner.c3.as_deref(), id, sealed.acceptance);
+    assert_eq!(stored.need, need);
+    assert_eq!(stored.open.raster_words, open.raster_words);
+    assert_eq!(stored.open.depth_words, open.depth_words);
+    assert_eq!(sealed_need(owner.c3.as_deref(), id, c3::Acceptance::Legacy).need, SealNeed::NONE);
+    let score = owner.c3.as_ref().unwrap().clone();
+    drop(retained);
+    score.seals.get().unwrap().capture_open(id, OpenEvidence::default());
+    let reused = sealed_need(Some(&score), id, c3::Acceptance::Candidate);
+    assert_eq!(reused.need, SealNeed::NONE);
+    assert!(reused.open.depth_words.is_none());
 }

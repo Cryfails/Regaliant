@@ -238,6 +238,7 @@ pub(in crate::gpu::native_pass) struct Score {
     pub(super) mode: Mode,
     pub(super) stop_trace: Option<Box<StopTrace>>,
     pub(super) opening: c2w::Totals,
+    pub(super) seals: std::sync::OnceLock<c2w::SealTable>,
     accepted: [AtomicU64; 2],
     reasons: [[AtomicU64; 3]; REASON_COUNT],
     opcodes: [AtomicU64; 256],
@@ -274,7 +275,8 @@ pub(in crate::gpu::native_pass) struct Score {
 
 impl Score {
     pub(in crate::gpu::native_pass) fn new(epoch: u64, mode: Mode) -> Self {
-        Self { epoch, mode, stop_trace: None, opening: c2w::Totals::new(), accepted: Default::default(),
+        Self { epoch, mode, stop_trace: None, opening: c2w::Totals::new(), seals: Default::default(),
+            accepted: Default::default(),
             reasons: [const { [const { AtomicU64::new(0) }; 3] }; REASON_COUNT],
             opcodes: [const { AtomicU64::new(0) }; 256], cost: Default::default(),
             old_entries: 0.into(), old_stops: 0.into(), skipped: 0.into(), sh_restores: 0.into(), binds_invalidated: 0.into(),

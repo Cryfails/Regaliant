@@ -12,12 +12,14 @@ pub(super) use pass::packet_color_formats;
 pub(super) use state::memory_usage as state_memory;
 
 fn install_reservation() {
-    super::memory::reserve(true, || {
-        state::install();
-        projection::install();
-        let (book, versions) = state::reservation_bytes();
-        book + versions + projection::reservation_bytes() + super::packet::install()
-    });
+    super::memory::reserve(true, || allocate_reservation(super::packet::install));
+}
+
+pub(in crate::gpu::native_pass) fn allocate_reservation(packet: impl FnOnce() -> usize) -> usize {
+    state::install();
+    projection::install();
+    let (book, versions) = state::reservation_bytes();
+    book + versions + projection::reservation_bytes() + packet()
 }
 
 pub(super) fn receipt_memory() -> (super::memory::Usage, super::memory::Usage, super::memory::Usage, super::memory::Usage) {

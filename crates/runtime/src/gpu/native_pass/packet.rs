@@ -1312,14 +1312,14 @@ struct CopyFailure {
     error: GuestCopyError,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 enum BindRead { AttachmentSet, Owner, DepthStencil, Extent, NoProducer, ProducerSlot }
 
 const BIND_READ_NAMES: [&str; 6] = [
     "attachment_set", "owner_0x60", "depth_stencil_0xa0", "extent_0x264", "no_producer", "producer_slot",
 ];
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 enum BindFailureKind {
     Copy(GuestCopyError),
     NullBase,

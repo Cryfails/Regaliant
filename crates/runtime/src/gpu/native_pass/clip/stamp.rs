@@ -2065,7 +2065,7 @@ fn walk_gap(start: u64, words: &[u32], forms: &mut Vec<Form>, packets: &mut u64)
 }
 
 /// The memory a packet writes, as wide as the packet can make it. An empty range: the packet writes none
-/// (a RELEASE_MEM without data). None: the words do not say (the packet is cut short).
+/// (a RELEASE_MEM without data). None: the write range cannot be determined or represented.
 fn memory_target(form: &Form) -> Option<Range<u64>> {
     let word = |index: usize| (index < form.len).then(|| form.head[index]);
     let payload = ((form.head[0] >> 16) & 0x3fff) as u64 + 1;
@@ -2073,17 +2073,30 @@ fn memory_target(form: &Form) -> Option<Range<u64>> {
     let ((low, high), bytes) = match code {
         code if code == op::WRITE_DATA => {
             if payload < 3 { return None; }
-            ((word(2)?, word(3)?), (payload - 3).max(1) * 4)
+            ((word(2)?, word(3)?), (payload - 3) * 4)
         }
         code if code == op::COPY_DATA => ((word(4)?, word(5)?), 8),
-        code if code == op::DMA_DATA => ((word(4)?, word(5)?), u64::from(word(6)? & 0x03ff_ffff)),
+        code if code == op::DMA_DATA => {
+            let control = word(6)?;
+            let mut bytes = u64::from(control & 0x03ff_ffff);
+            if (1..4).contains(&bytes) {
+                // The CP stores a dword for a fixed-destination immediate fill or a register/GDS source.
+                let stores_dword = match (word(1)? >> 29) & 3 {
+                    2 => control & (1 << 29) != 0,
+                    0 | 3 => control & (1 << 26) != 0,
+                    _ => true,
+                };
+                if stores_dword { bytes = 4; }
+            }
+            ((word(4)?, word(5)?), bytes)
+        }
         // data_sel (bits 29..31 of the control word): 0 none, 1..=4 a label, timestamp or counter, 5 GDS
         // data to memory (the data low word's bits 16..31 are the dword count, as `release_mem` in
         // agc_cmd.rs emits it). 6 and 7 are not named: the words do not say.
         code if code == op::RELEASE_MEM => match word(2)? >> 29 {
             0 => return Some(0..0),
-            1..=4 => ((word(3)?, word(4)?), 8),
-            5 => ((word(3)?, word(4)?), u64::from(word(5)? >> 16).max(1) * 4),
+            1..=4 => ((word(3)? & !3, word(4)?), 8),
+            5 => ((word(3)? & !3, word(4)?), u64::from(word(5)? >> 16).max(1) * 4),
             _ => return None,
         },
         // Event words, then the address: the largest dump an event makes is 16 render backends of 16 bytes.
@@ -2098,8 +2111,10 @@ fn memory_target(form: &Form) -> Option<Range<u64>> {
         }
         _ => return None,
     };
-    let start = u64::from(low & !3) | u64::from(high) << 32;
-    Some(start..start.saturating_add(bytes))
+    if bytes == 0 { return Some(0..0); }
+    let destination = u64::from(low) | u64::from(high) << 32;
+    let end = destination.checked_add(bytes)?.checked_next_multiple_of(4)?;
+    Some((destination & !3)..end)
 }
 
 /// What one folded region (an entry's own words, or an indirect buffer's) did.
@@ -2813,15 +2828,15 @@ impl StampCell {
         result
     }
 
-    /// Whether a stamp, where one was taken, lets the native pass take the walk. A walk
-    /// without a stamp (the stamp is off) is not held back.
-    pub(in crate::gpu) fn admits(&self) -> bool {
-        self.walk.get().is_none() || self.native_ok()
+    /// Whether the stamp lets the native pass take this draw. An absent verdict means the stamp is off.
+    pub(in crate::gpu) fn admits(&self, verdict: Option<Result<u8, StampRefusal>>) -> bool {
+        (verdict.is_none() && self.walk.get().is_none()) || self.native_ok(verdict)
     }
 
-    /// Whether the native pass could take the walk on this stamp: every draw
-    /// stamps the bits it assumes, and no draw of its entry failed a recheck.
-    pub(in crate::gpu) fn native_ok(&self) -> bool {
+    /// The draw must have stamped the assumed bits if a lookup ran. The whole walk still needs the same
+    /// bits throughout and no failed recheck of its entry.
+    pub(in crate::gpu) fn native_ok(&self, verdict: Option<Result<u8, StampRefusal>>) -> bool {
+        if verdict.is_some_and(|verdict| verdict != Ok(NATIVE_BITS)) { return false; }
         let Some(walk) = self.walk.get() else { return false; };
         let failed = walk.stream.as_ref().is_some_and(|stream| stream.failed.load(Acquire) >> 8 < walk.span.end);
         !failed && self.recheck() && std::iter::once(&walk.start).chain(walk.effects.iter().map(|(_, value)| value)).all(|value| {

@@ -160,6 +160,36 @@ fn stamp_clear_state_default_never_scored() {
 }
 
 #[test]
+fn stamp_refused_draw_has_no_a7_capture_origin() {
+    e1_test("stamp_refused_draw_has_no_a7_capture_origin", |f| {
+        sf_arm(f, true);
+        stamp::reach::install(None);
+        sf_prelude(f, SF_CLOSED);
+        capture_clip(clip::RESET, f.encoder, FIXTURE_EPOCH);
+        let first = sf_cursor(f);
+        let second = first + 20;
+        sf_walk(f, &[first, second], 0);
+
+        let entries = [(f.begin, ((sf_cursor(f) - f.begin) / 4) as u32)];
+        let batch = prepare_submission(crate::gpu::GFX, &entries);
+        let prepared = stamp::prepare(crate::gpu::GFX, &entries);
+        stamp::apply(1, &prepared, &batch);
+        let _buffer = batch.buffer(0, false).unwrap();
+
+        {
+            let _draw = begin_draw(first, false, || 0, || SF_CLOSED).0.unwrap();
+            assert!(current_capture_origin(first, Some(&_draw)).is_some(), "draw 1 has an A7 origin");
+            assert!(current_capture_origin(first, None).is_none(), "an armed draw needs a lookup verdict");
+        }
+        let _draw = begin_draw(second, false, || 0, || SF_CLOSED).0.unwrap();
+        let mut row = String::new();
+        stamp::render(&mut row, "K2", Some(6), FIXTURE_EPOCH, 1);
+        assert!(row.contains(" stamped=1 ") && row.contains(" unstamped_shader_write_unknown=1 "), "{row}");
+        assert!(current_capture_origin(second, Some(&_draw)).is_none(), "draw 2 refused by shader_write_unknown has an A7 origin");
+    });
+}
+
+#[test]
 fn counter_7b28_lookup_members() {
     e1_test("counter_7b28_lookup_members", |f| {
         sf_arm(f, true);

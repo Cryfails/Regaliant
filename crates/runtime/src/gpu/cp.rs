@@ -10434,8 +10434,8 @@ impl Cp {
                 || self.chunk_cmds as usize, || self.reg(Space::Ctx, 0x204))
         } else { (None, BeginRoute::Old) };
         let a7 = Self::a7_indexed_draw::<A7>(opcode, super::native_pass::direct::capture::enabled);
-        let _capture = if a7 && _packet.is_some() && c2_route != BeginRoute::RetryOld {
-            super::native_pass::direct::capture::CaptureScope::for_draw(at, self)
+        let _capture = if a7 && let Some(draw) = _packet.as_ref() && c2_route != BeginRoute::RetryOld {
+            super::native_pass::direct::capture::CaptureScope::for_draw(at, self, draw)
         } else { None };
         let (c2_end, stop_before) = match c2_route {
             BeginRoute::Old | BeginRoute::RetryOld => (0, None),

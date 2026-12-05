@@ -3394,12 +3394,12 @@ struct SealedLink {
 }
 
 impl SealedLink {
-    fn native_eligible(&self) -> bool {
+    fn native_eligible(&self, stamp: Option<Result<u8, clip::stamp::StampRefusal>>) -> bool {
         matches!(self.lane_proof.viewport, ViewportProof::Off | ViewportProof::Emitted) && match self.lane_proof.clip {
             ClipProof::Off => true,
             ClipProof::Closed => self.clip_witness.load(Acquire) == CLIP_WITNESS_MATCHES,
             _ => false,
-        } && self.clip_stamp.admits()
+        } && self.clip_stamp.admits(stamp)
     }
 
     fn read_clip_witness(&self, checks: &clip::Checks, word: impl FnOnce() -> u32) {
@@ -3875,12 +3875,17 @@ pub(in crate::gpu) fn current_origin() -> Option<WorkerCapture> {
 }
 
 /// Read the current sealed walk after begin_draw has validated the indexed command.
-pub(in crate::gpu) fn current_capture_origin(at: u64) -> Option<((u64, i32), Option<u8>, Option<[u8; 32]>)> {
-    if epoch() == 0 { return None; }
-    CURRENT.with_borrow(|current| capture_origin(current.origin.as_ref()?, at))
+pub(in crate::gpu) fn current_capture_origin(at: u64, draw: Option<&DrawScope>) -> Option<((u64, i32), Option<u8>, Option<[u8; 32]>)> {
+    let settings = ACTIVE.load(Relaxed);
+    if settings & WINDOW_BITS == 0 { return None; }
+    let stamp = draw.and_then(|draw| draw.stamp);
+    if settings & CLIP_STAMP != 0 && stamp.is_none() { return None; }
+    CURRENT.with_borrow(|current| capture_origin(current.origin.as_ref()?, at, stamp))
 }
 
-fn capture_origin(origin: &Origin, at: u64) -> Option<((u64, i32), Option<u8>, Option<[u8; 32]>)> {
+fn capture_origin(origin: &Origin, at: u64, stamp: Option<Result<u8, clip::stamp::StampRefusal>>)
+    -> Option<((u64, i32), Option<u8>, Option<[u8; 32]>)>
+{
     if origin.replay { return None; }
     let mut next = Some(origin.batch.first);
     while let Some(reference) = next {
@@ -3889,7 +3894,7 @@ fn capture_origin(origin: &Origin, at: u64) -> Option<((u64, i32), Option<u8>, O
         next = sealed.next;
         if sealed.span.accepted_ordinal as usize == origin.ordinal && sealed.span.walk.bytes.contains(&at) {
             let walk = unsafe { (*slot.walk.get()).assume_init_ref() };
-            if !sealed.native_eligible() { return None; }
+            if !sealed.native_eligible(stamp) { return None; }
             let colors = match walk.values.pass.and_then(pass_colours) {
                 Ok(Value::Formats(slots)) => Some(slots.iter().flatten().count() as u8),
                 _ => None,
@@ -4559,6 +4564,7 @@ thread_local! {
 
 pub(in crate::gpu) struct DrawScope {
     previous: Option<Lower>,
+    stamp: Option<Result<u8, clip::stamp::StampRefusal>>,
     rres: bool,
     attempt: Option<Arc<c3::Score>>,
     _retry: Option<c3::RetryScope>,
@@ -4600,7 +4606,7 @@ pub(in crate::gpu) fn begin_draw_in<P: Into<clip::stamp::Past>>(at: u64, worker:
     }) {
         if let Some(retry) = retry {
             let previous = LOWER.with(|lower| lower.replace(None));
-            return (Some(DrawScope { previous, rres: false, attempt: None, _retry: Some(retry) }),
+            return (Some(DrawScope { previous, stamp: None, rres: false, attempt: None, _retry: Some(retry) }),
                 BeginRoute::RetryOld);
         }
         return (None, BeginRoute::Replay);
@@ -4644,7 +4650,7 @@ pub(in crate::gpu) fn begin_draw_in<P: Into<clip::stamp::Past>>(at: u64, worker:
             viewport_proven: matches!(proof.viewport, ViewportProof::Off | ViewportProof::Emitted),
         };
         DrawScope { previous: LOWER.with(|lower| lower.replace(Some(current))),
-            rres: settings & RRES_W != 0, attempt, _retry: None }
+            stamp, rres: settings & RRES_W != 0, attempt, _retry: None }
     });
     drop(cost);
     // `clip_stamp_diag`: unscored, after the lookup and its timers; the old core's word is read only on this refusal.
@@ -6130,7 +6136,7 @@ mod tests {
         f.put(f.cb + 16, &f.draw.to_le_bytes());
         let begin = |at| {
             let scope = begin_draw(at, false, || 0, || 0x0400_0000).0.expect("comparison scope");
-            assert_eq!(current_capture_origin(at).is_none(), clip_image.is_some(), "native admission");
+            assert_eq!(current_capture_origin(at, Some(&scope)).is_none(), clip_image.is_some(), "native admission");
             scope
         };
         f.bind(SPOT);
@@ -6215,9 +6221,9 @@ mod tests {
                 seal();
                 let batch = submit();
                 let _buffer = batch.buffer(0, false).unwrap();
-                assert!(current_capture_origin(f.draw).is_none(), "the first draw has not witnessed clip yet");
+                assert!(current_capture_origin(f.draw, None).is_none(), "the first draw has not witnessed clip yet");
                 let _scope = begin_draw(f.draw, false, || 0, || clip::CLOSED_WORD).0.expect("comparison scope");
-                assert_eq!(current_capture_origin(f.draw).is_some(), closed && emitted);
+                assert_eq!(current_capture_origin(f.draw, Some(&_scope)).is_some(), closed && emitted);
                 decoded_draw(l2w_decoded(), || None);
                 compare_draw(l2w_rendering(None));
                 let after = equal();
@@ -6241,7 +6247,7 @@ mod tests {
                 let batch = submit();
                 let _buffer = batch.buffer(0, false).unwrap();
                 let _scope = begin_draw(f.draw, false, || 0, || 0).0.expect("clip disagreement still compares");
-                assert!(current_capture_origin(f.draw).is_none());
+                assert!(current_capture_origin(f.draw, Some(&_scope)).is_none());
                 decoded_draw(DecodedDraw { clip: 0, ..l2w_decoded() }, || None);
                 compare_draw(l2w_rendering(None));
             }
@@ -6683,7 +6689,7 @@ mod tests {
         assert_eq!(batch.first, Some(link(id)));
         let sealed = unsafe { (*slot.sealed.get()).assume_init_read() };
         assert_eq!(sealed.lane_proof.clip, ClipProof::Refused);
-        assert!(!sealed.native_eligible());
+        assert!(!sealed.native_eligible(None));
         pool.release(id);
         let mut out = String::new();
         pool.clip_checks.render_hooks(&mut out, "K2");
@@ -8159,8 +8165,8 @@ mod tests {
     #[test]
     fn packet_only_capture_origin_returns_the_sealed_family_and_colour_count() {
         let origin = capture_origin_fixture();
-        assert_eq!(capture_origin(&origin, 0x1000), Some(((0x122f28abf0, 2), Some(2), None)));
-        assert_eq!(capture_origin(&origin, 0x2000), None);
+        assert_eq!(capture_origin(&origin, 0x1000, None), Some(((0x122f28abf0, 2), Some(2), None)));
+        assert_eq!(capture_origin(&origin, 0x2000, None), None);
     }
 
     #[test]
@@ -8171,16 +8177,16 @@ mod tests {
         let mut bytes = [0u8; 32];
         bytes[5] = 0x7e;
         walk.values.preset = Ok(bytes);
-        assert_eq!(capture_origin(&origin, 0x1000).map(|found| found.2), Some(Some(bytes)));
+        assert_eq!(capture_origin(&origin, 0x1000, None).map(|found| found.2), Some(Some(bytes)));
         walk.values.preset = Err(Gap::Read);
-        assert_eq!(capture_origin(&origin, 0x1000).map(|found| found.2), Some(None));
+        assert_eq!(capture_origin(&origin, 0x1000, None).map(|found| found.2), Some(None));
     }
 
     #[test]
     fn replayed_packet_cannot_open_a_capture_origin() {
         let mut origin = capture_origin_fixture();
         origin.replay = true;
-        assert_eq!(capture_origin(&origin, 0x1000), None);
+        assert_eq!(capture_origin(&origin, 0x1000, None), None);
     }
 
     fn fixture_compare(at: u64, fail_hash: Option<u64>, worker: bool) -> bool {

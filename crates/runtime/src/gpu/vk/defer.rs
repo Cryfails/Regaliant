@@ -438,30 +438,48 @@ impl NativeRenderOp {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(in crate::gpu) struct NativeRenderingWork {
+    pub budget: NativeBudget,
+    pub begins: usize,
+    pub reused: bool,
+    pub barriers: usize,
+    pub clears: usize,
+}
+
 /// Rendering commands validated together in their execution order.
 pub(in crate::gpu) struct NativeRenderingCommands {
     ops: Vec<NativeRenderOp>,
-    budget: NativeBudget,
+    work: NativeRenderingWork,
 }
 
 impl NativeRenderingCommands {
     pub(in crate::gpu) fn new(open: bool, ops: Vec<NativeRenderOp>) -> Option<Self> {
         let mut rendering = open;
-        let mut budget = NativeBudget::default();
+        let mut work = NativeRenderingWork::default();
         for op in &ops {
             match op {
                 NativeRenderOp::End if rendering => rendering = false,
-                NativeRenderOp::Begin(_) if !rendering => rendering = true,
-                NativeRenderOp::Barrier(..) | NativeRenderOp::ClearDepth(..) if !rendering => {}
-                NativeRenderOp::ClearAttachments(..) if rendering => {}
+                NativeRenderOp::Begin(begin) if !rendering => {
+                    rendering = true;
+                    work.begins += 1;
+                    work.clears += std::iter::once(&begin.depth).chain(begin.stencil.as_ref())
+                        .filter(|attachment| attachment.load_op == vk::AttachmentLoadOp::CLEAR).count();
+                }
+                NativeRenderOp::Barrier(..) if !rendering => work.barriers += 1,
+                NativeRenderOp::ClearDepth(..) if !rendering => work.clears += 1,
+                NativeRenderOp::ClearAttachments(..) if rendering => work.clears += 1,
                 _ => return None,
             }
-            budget = budget.add(op.budget()?)?;
+            work.budget = work.budget.add(op.budget()?)?;
         }
-        rendering.then_some(Self { ops, budget })
+        work.reused = open && work.begins == 0;
+        rendering.then_some(Self { ops, work })
     }
 
-    pub(in crate::gpu) fn budget(&self) -> NativeBudget { self.budget }
+    pub(in crate::gpu) fn budget(&self) -> NativeBudget { self.work.budget }
+
+    pub(in crate::gpu) fn planned(&self) -> NativeRenderingWork { self.work }
 }
 
 /// A reservation stays with the exact list and never spends capacity beyond its logical budget.
@@ -503,12 +521,13 @@ pub(in crate::gpu) struct HeldNativeRendering<'a> {
 
 impl HeldNativeRendering<'_> {
     /// After CAS, append through the same thread and list with no intervening mutations.
-    pub(in crate::gpu) fn append(self) {
+    pub(in crate::gpu) fn append(self) -> NativeRenderingWork {
         LISTS.with_borrow_mut(|lists| {
             let list = lists[0].as_deref_mut().expect("held native list");
             debug_assert_eq!(room_snap(list, self.snap.cb), self.snap);
             for command in &self.commands.ops { command.append(list); }
         });
+        self.commands.planned()
     }
 }
 
@@ -1665,7 +1684,9 @@ mod tests {
             let _lost_cas = room.hold(&commands, draw, total).unwrap();
         }
         assert_eq!(native_snapshot(), Some(before));
-        room.hold(&commands, draw, total).unwrap().append();
+        let actual = room.hold(&commands, draw, total).unwrap().append();
+        assert_eq!(actual, commands.planned());
+        assert_eq!((actual.begins, actual.reused, actual.barriers, actual.clears), (1, false, 1, 2));
         unsafe { dev.cmd_draw_indexed(cb, 7, 3, 2, -1, 4); }
         let after = native_snapshot().unwrap();
         assert_eq!((after.ops_len - before.ops_len, after.words_len - before.words_len), (total.ops, total.words));

@@ -12,8 +12,9 @@
 //! evidence is unknown) refuse by their own name.
 //!
 //! What a pass that passes here still needs from outside is refused by name at the step that needs it:
-//! `slot_resolver_unbuilt` at the close's slot walk (`RefuseAllResolver`: no R-RES resolver answers the index and the
-//! resources yet) and the attachment, colour, clear, boundary and HTILE proofs of the spot input (`Proved::Unproved`).
+//! `rres_native_source_missing` at the bind (`close_resolver`: R-RES's resolver has no native source to answer the
+//! index and the resources from, checked before the claim; the close re-checks every call) and the attachment, colour,
+//! clear, boundary and HTILE proofs of the spot input (`Proved::Unproved`).
 //! The bind evaluates each draw's guest words once and keeps them with what it read (`LiveDraw::words`); the close
 //! settles those reads, resolves every draw's bindings in one walk and patches the info words (`resolve_slots`).
 //! native: all values are guest words read once at the bind; the old core's registers only compare.
@@ -25,18 +26,17 @@ use std::sync::Arc;
 use ash::vk;
 
 use super::prepare::spot::{self as prep, PacketKind, Proved};
-use super::whole::{self, CloseResolver, DrawRegs, Facts, SlotClose};
+use super::whole::{self, DrawRegs, Facts, SlotClose};
 use super::whole_inputs::BindInputs;
 use crate::gpu::desc::Tsharp;
 use crate::gpu::exec::open_pass::ReadKey;
-use crate::gpu::exec::rres::{Placement, PlacementWalk};
-use crate::gpu::images::{ImageKey, ProvenTarget};
+use crate::gpu::images::{self, DepthRegs, ImageKey, ProvenTarget};
 use crate::gpu::native_pass::clip::stamp::reach::DrawKey;
 use crate::gpu::native_pass::direct::{
     bindings::{Guest, GuestWords, PartWords},
     counts::C2Price,
-    depth_slots::{self, CloseDraw, LiveStore, PassForms, Refused, ResolveRefusal, SlotArgs, SlotBound, SlotColour, SlotDraw,
-        SlotPair, SlotPass, SlotRefusal, SlotResolver, SlotRun, SlotStore, SlotWords, Witness},
+    depth_slots::{self, CloseDraw, LiveStore, PassForms, Refused, SlotArgs, SlotBound, SlotColour, SlotDraw,
+        SlotPair, SlotPass, SlotRefusal, SlotRun, SlotStore, SlotWords, Witness},
     record::{Class, Field, VertexStream, Version},
     ring::Uploaded,
     walk::PartRecorder,
@@ -278,29 +278,6 @@ fn slot_words(record: &dp::Record, ctx: &Context<'_>, receipt: &DrawReceipt, cap
 }
 
 // ---------------------------------------------------------------------------------------------
-// The resolver (R-RES's native one is not built)
-
-/// The name every call of `RefuseAllResolver` refuses under.
-pub(in crate::gpu) const RESOLVER_UNBUILT: &str = "slot_resolver_unbuilt";
-
-/// The resolver production runs until R-RES's native resolver (rres_slot.rs) lands: it refuses every call by name and
-/// places nothing, so a pass reaching the close's slot walk refuses `slot_resolver_unbuilt`, never a guessed binding.
-pub(in crate::gpu) struct RefuseAllResolver;
-
-impl SlotResolver for RefuseAllResolver {
-    fn index(&mut self, _: crate::gpu::native_pass::direct::derive::Index)
-        -> Result<crate::gpu::native_pass::direct::walk::IndexBinding, ResolveRefusal> { Err(ResolveRefusal(RESOLVER_UNBUILT)) }
-
-    fn resource(&mut self, _: &crate::gpu::native_pass::direct::plan::LoweredResource, _: &rdna::translate::ResSpec, _: bool, _: &[u32])
-        -> Result<(crate::gpu::native_pass::direct::bindings::Descriptor, [u32; crate::gpu::native_pass::direct::bindings::INFO_DWORDS]), ResolveRefusal>
-    { Err(ResolveRefusal(RESOLVER_UNBUILT)) }
-}
-
-impl CloseResolver for RefuseAllResolver {
-    fn finish(self) -> Option<(PlacementWalk, Vec<Placement>)> { None }
-}
-
-// ---------------------------------------------------------------------------------------------
 // The facts
 
 struct LiveDraw {
@@ -429,18 +406,27 @@ fn same_pass(a: &SpotPassCapture, b: &SpotPassCapture) -> bool {
 
 /// The depth target from the capture's depth pair table (the title's own words, as `exec::draw::depth_surface` reads
 /// them from the CP), cross-checked with the record's DB_Z_INFO and DB_STENCIL_INFO words. The image cache's key is the
-/// surface's own (an aliased image would fail the claim by name). The view is the attachment view of the surface's mip
-/// and slice. The planes' lengths need the surface's guest extent, which no function here gives, so `planes` is None and
-/// the backing claim refuses `PlanesUnchecked` by R-RES's own name.
+/// surface's own (an aliased image would fail the claim by name). The view is `images::checked_attachment_view_key`
+/// (mip and layer in range, or `backing_view_unknown`). The planes are `images::depth_planes` over the pair table's
+/// words and, on the Owner branch only, the owner record's dims `[depth_extent, layers, mips]` (`BindTargets.dims`),
+/// its cube bit (type byte, low two bits 1: slices are 6 x layers) and `stencil_present`; off the Owner branch a
+/// null-template pair proves no allocation, so none is given and the slices are unproven. A plane refusal is the
+/// target's, by its own name (`plane_*`, `stencil_plane_unproven`, `htile_extent_unproven`).
 fn target_of(capture: &SpotPassCapture, ctx: &Context<'_>) -> Result<ProvenTarget, &'static str> {
-    let slice = match capture.depth.as_ref() {
-        Some(DepthBranch::Owner { depth: Some(slice), .. }) | Some(DepthBranch::NullTemplate { depth: Some(slice) }) => slice,
+    target_from(capture, &|register| ctx.word(register).map(|w| w.0))
+}
+
+/// `target_of` over the record's word of a register (None: nobody set it), so a test needs no record.
+fn target_from(capture: &SpotPassCapture, word: &dyn Fn(u16) -> Option<u32>) -> Result<ProvenTarget, &'static str> {
+    let (slice, owner) = match capture.depth.as_ref() {
+        Some(DepthBranch::Owner { depth: Some(slice), .. }) => (slice, true),
+        Some(DepthBranch::NullTemplate { depth: Some(slice) }) => (slice, false),
         _ => return Err(whole::name::TARGET_UNPROVED),
     };
     let reg = |tag: u32| slice.pairs.iter().find(|p| p[0] == tag).map(|p| p[1]);
     let get = |tag: u32| reg(tag).ok_or(whole::name::TARGET_UNPROVED);
     let (zinfo, sinfo) = (get(0x10)?, get(0x11)?);
-    if ctx.word(0x010).map(|w| w.0) != Some(zinfo) || ctx.word(0x011).map(|w| w.0) != Some(sinfo) {
+    if word(0x010) != Some(zinfo) || word(0x011) != Some(sinfo) {
         return Err(whole::name::TARGET_DIFFERS);
     }
     let format = match (zinfo & 3, sinfo & 1) {
@@ -449,18 +435,26 @@ fn target_of(capture: &SpotPassCapture, ctx: &Context<'_>) -> Result<ProvenTarge
         (_, 1) => vk::Format::D32_SFLOAT_S8_UINT,
         _ => return Err(whole::name::TARGET_UNPROVED),
     };
-    let stencil_base = (u64::from(get(0x13)?) << 8) | ((u64::from(get(0x1b)?) & 0xff) << 40);
-    let base = if zinfo & 3 != 0 { (u64::from(get(0x12)?) << 8) | ((u64::from(get(0x1a)?) & 0xff) << 40) } else { stencil_base };
-    let (size, view) = (get(0x07)?, get(0x02)?);
+    let regs = DepthRegs {
+        z_info: zinfo, stencil_info: sinfo,
+        z_read: [get(0x12)?, get(0x1a)?], z_write: [get(0x14)?, get(0x1c)?],
+        stencil_read: [get(0x13)?, get(0x1b)?], stencil_write: [get(0x15)?, get(0x1d)?],
+        size_xy: get(0x07)?, view: get(0x02)?,
+        htile_base: [get(0x05)?, get(0x1e)?], htile_surface: get(0x2af)?,
+        owner_dims: if owner { capture.targets.as_ref().map(|t| t.dims) } else { None },
+        owner_cube: owner.then(|| capture.bind.owners[8].kind & 3 == 1),
+        owner_stencil: owner.then(|| capture.bind.owners[8].stencil_present),
+    };
+    let (size, view) = (regs.size_xy, regs.view);
     let slice_first = (view & 0x7ff) | (((view >> 11) & 3) << 11);
     let slice_last = ((view >> 13) & 0x7ff) | (((view >> 30) & 3) << 11);
     let (mip, layer) = ((view >> 26) & 0xf, slice_first);
+    let base = (u64::from(regs.z_read[0]) << 8) | ((u64::from(regs.z_read[1]) & 0xff) << 40);
     let key = ImageKey { base, format, width: (size & 0x3fff) + 1, height: ((size >> 16) & 0x3fff) + 1,
         layers: slice_last.max(slice_first) + 1, levels: ((zinfo >> 16) & 0xf) + 1, ty3d: false, cube: false };
-    if base == 0 || mip >= key.levels || layer >= key.layers { return Err(whole::name::TARGET_UNPROVED); }
-    // (`images::attachment_view_key`: the attachment view of one mip and one layer.)
-    let view_key = (format, vk::ImageViewType::TYPE_2D, mip, 1, layer, 1, [4u8, 5, 6, 7], 2u8);
-    Ok(ProvenTarget { key, view_key, mip, layer, planes: None })
+    let view_key = images::checked_attachment_view_key(&key, format, mip, layer).map_err(|why| why.name())?;
+    let planes = images::depth_planes(&key, &regs).map_err(|why| why.name())?;
+    Ok(ProvenTarget { key, view_key, mip, layer, planes: Some(planes) })
 }
 
 impl Facts for LiveFacts {
@@ -669,20 +663,105 @@ mod tests {
     }
 
     #[test]
-    fn the_refuse_all_resolver_refuses_every_call_by_name_and_places_nothing() {
-        use crate::gpu::native_pass::direct::{derive::Index, plan::{Kind, LoweredResource}};
-        let mut resolver = RefuseAllResolver;
-        let unbuilt = Some(ResolveRefusal("slot_resolver_unbuilt"));
-        assert_eq!(RESOLVER_UNBUILT, "slot_resolver_unbuilt");
-        assert_eq!(resolver.index(Index { base: 0x4_0010_0000, width: 4, count: 256 }).err(), unbuilt);
-        let resource = LoweredResource { kind: Kind::Buffer, resource: 0, binding: 1, info_dst: 0, written: false, global: Some(false),
-            words: Box::new([]), descriptor: Box::new([]) };
-        let spec = rdna::translate::ResSpec::Buffer { format: 4, dst_sel: 0xfac };
-        for pixel in [false, true] {
-            assert_eq!(resolver.resource(&resource, &spec, pixel, &[0; 4]).err(), unbuilt);
+    fn a_resolver_refusal_is_reported_by_the_resolvers_own_name() {
+        // R-RES's names pass through the shim (`close_resolver`) as the lowering's `SlotRefusal::Resolver`.
+        for name in ["rres_native_source_missing", "rres_index_width", "slot_placement_walk_unwired"] {
+            assert_eq!(SlotRefusal::Resolver(name).name(), name);
         }
-        assert!(resolver.finish().is_none(), "nothing was placed: no commit");
-        assert_eq!(SlotRefusal::Resolver(RESOLVER_UNBUILT).name(), "slot_resolver_unbuilt");
+    }
+
+    // ----- the depth target (`target_from`) -----
+
+    const ATLAS_Z: u64 = 0x1_0000_0000;
+    const ATLAS_HTILE: u64 = 0x8_0000_0000;
+
+    fn pair(a: u64) -> [u32; 2] { [(a >> 8) as u32, (a >> 40) as u32] }
+
+    /// The depth pair table of the title's shadow atlas (D32, SW_MODE 24, 1024x1024, 80 slices, 1 mip, HTILE on).
+    fn atlas_pairs() -> Vec<[u32; 2]> {
+        let (z, h) = (pair(ATLAS_Z), pair(ATLAS_HTILE));
+        vec![[0x10, 0x2000_0183], [0x11, 0], [0x12, z[0]], [0x1a, z[1]], [0x14, z[0]], [0x1c, z[1]], [0x13, 0], [0x1b, 0],
+            [0x15, 0], [0x1d, 0], [0x07, 1023 | (1023 << 16)], [0x02, 79 << 13], [0x05, h[0]], [0x1e, h[1]], [0x2af, 0x0004_0000]]
+    }
+
+    /// A capture whose depth branch is `owner` (the Owner branch with the owner record's dims, or the null template),
+    /// over `pairs`.
+    fn depth_capture(owner: bool, dims: Option<[u32; 3]>, pairs: Vec<[u32; 2]>) -> SpotPassCapture {
+        use crate::gpu::native_pass::packet::{BindTargets, spot::PairSlice};
+        let slice = PairSlice { caller: 0, source: 0, block: 0, data_cb: 0, data_bounds: [0; 3], arena: 0, table_at_append: 0,
+            header_at_append: [0; 4], capacity: 0, remaining: 0, front_cursor: 0, first_pair: 0, position: 0, pairs: pairs.into() };
+        let mut capture = Arc::try_unwrap(fx::capture()).ok().expect("one owner");
+        capture.depth = Some(if owner { DepthBranch::Owner { depth: Some(slice), companion: None } } else { DepthBranch::NullTemplate { depth: Some(slice) } });
+        capture.targets = dims.map(|dims| Arc::new(BindTargets { bases: [0; 3], dims, info: [0x10, 0, 0x11, 0], registers: None }));
+        capture
+    }
+
+    fn words_of(pairs: &[[u32; 2]]) -> impl Fn(u16) -> Option<u32> + '_ {
+        move |register| pairs.iter().find(|p| p[0] == u32::from(register)).map(|p| p[1])
+    }
+
+    fn target(capture: &SpotPassCapture) -> Result<ProvenTarget, &'static str> {
+        let pairs = atlas_pairs();
+        target_from(capture, &words_of(&pairs))
+    }
+
+    #[test]
+    fn the_target_takes_the_checked_view_and_the_checked_planes_from_the_owner_record() {
+        let t = target(&depth_capture(true, Some([1, 80, 1]), atlas_pairs())).expect("the atlas is proven");
+        assert_eq!((t.key.base, t.key.layers, t.key.levels, t.mip, t.layer), (ATLAS_Z, 80, 1, 0, 0));
+        // The view is the one rule the backing claim holds a target to (`checked_attachment_view_key`).
+        assert_eq!(t.view_key, images::checked_attachment_view_key(&t.key, t.key.format, 0, 0).unwrap());
+        let planes = t.planes.expect("the planes are checked, not None");
+        assert_eq!(planes.depth, images::Plane::Range { base: ATLAS_Z, len: 80 * (4 << 20) });
+        assert_eq!((planes.stencil, planes.htile), (images::Plane::Absent, images::Plane::Range { base: ATLAS_HTILE, len: 80 * 65536 }));
+    }
+
+    #[test]
+    fn each_refusal_of_the_target_is_given_by_its_own_name() {
+        let tweak = |change: &dyn Fn(&mut Vec<[u32; 2]>)| {
+            let mut pairs = atlas_pairs();
+            change(&mut pairs);
+            // (The record's words are the table's own, so the cross-check holds and the planes are what refuse.)
+            target_from(&depth_capture(true, Some([1, 80, 1]), pairs.clone()), &words_of(&pairs)).err()
+        };
+        let set = |pairs: &mut Vec<[u32; 2]>, tag: u32, value: u32| pairs.iter_mut().find(|p| p[0] == tag).unwrap()[1] = value;
+        // The mip past the chain: the view key's refusal.
+        assert_eq!(tweak(&|p| set(p, 0x02, (79 << 13) | (1 << 26))), Some("backing_view_unknown"));
+        // HTILE on a shape that was not measured, a base off the block, a split base, an unknown swizzle: the plane's name.
+        assert_eq!(tweak(&|p| set(p, 0x2af, 0)), Some("htile_extent_unproven"));
+        assert_eq!(tweak(&|p| set(p, 0x12, pair(ATLAS_Z + 0x100)[0])), Some("plane_base_split"));
+        assert_eq!(tweak(&|p| { set(p, 0x12, pair(ATLAS_Z + 0x100)[0]); set(p, 0x14, pair(ATLAS_Z + 0x100)[0]); }), Some("plane_base_unaligned"));
+        assert_eq!(tweak(&|p| set(p, 0x10, 0x2000_0183 & !(31 << 4) | (25 << 4))), Some("plane_swizzle_unknown"));
+        // The words and the record's disagree: the target's own name.
+        let mut other = atlas_pairs();
+        other.iter_mut().find(|p| p[0] == 0x10).unwrap()[1] ^= 1 << 12;
+        assert_eq!(target_from(&depth_capture(true, Some([1, 80, 1]), atlas_pairs()), &words_of(&other)).err(), Some("depth_target_differs"));
+        // No depth table at all.
+        assert_eq!(target(&Arc::try_unwrap(fx::capture()).ok().unwrap()).err(), Some("depth_target_unproved"));
+    }
+
+    #[test]
+    fn the_owner_record_fields_reach_the_planes_and_are_none_off_the_owner_branch() {
+        let atlas = atlas_pairs();
+        // No owner dims: the slices are not proved.
+        assert_eq!(target(&depth_capture(true, None, atlas.clone())).err(), Some("plane_slices_unproven"));
+        // A dims word that is not the atlas's: slices unproven (3 layers where the view reaches slice 79).
+        assert_eq!(target(&depth_capture(true, Some([1, 3, 1]), atlas.clone())).err(), Some("plane_slices_unproven"));
+        assert_eq!(target(&depth_capture(true, Some([2, 80, 1]), atlas.clone())).err(), Some("plane_slices_unproven"));
+        // The cube bit (type byte, low two bits 1) multiplies the slices by 6, so the atlas's HTILE shape no longer holds.
+        let mut cube = depth_capture(true, Some([1, 80, 1]), atlas.clone());
+        cube.bind.owners[8].kind = 1;
+        assert_eq!(target(&cube).err(), Some("htile_extent_unproven"));
+        // A type byte of a layered 2D owner (|8) is not a cube.
+        let mut layered = depth_capture(true, Some([1, 80, 1]), atlas.clone());
+        layered.bind.owners[8].kind = 8;
+        assert!(target(&layered).is_ok());
+        // The owner's stencil_present must agree with STENCIL FORMAT.
+        let mut stencil = depth_capture(true, Some([1, 80, 1]), atlas.clone());
+        stencil.bind.owners[8].stencil_present = 1;
+        assert_eq!(target(&stencil).err(), Some("stencil_plane_unproven"));
+        // Off the Owner branch (a null-template pair is no proof of the allocation): no owner fact, none given.
+        assert_eq!(target(&depth_capture(false, Some([1, 80, 1]), atlas)).err(), Some("stencil_plane_unproven"));
     }
 
     #[test]

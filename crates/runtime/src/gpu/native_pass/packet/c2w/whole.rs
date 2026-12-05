@@ -368,6 +368,10 @@ pub(in crate::gpu) trait Backend {
     /// The hazard check over the target's key and the images the draws sample (`sampled`: each T# with its read
     /// generation), added to `keys`.
     fn hazards(&self, sampled: &[(Tsharp, u64)], keys: &mut Vec<ImageKey>) -> Result<(), PassRefusal>;
+    /// Whether the close's resolver can answer at all (cost fix): a static unavailability is the name every call of it
+    /// would refuse under. Checked at the bind, before the claim, so the interval runs old with nothing suppressed and no
+    /// replay; the close still re-checks every call. A test backend with no executor has a resolver.
+    fn slots_available(&self) -> Result<(), &'static str> { Ok(()) }
     /// The close's one placement walk: runs `resolve` with the walk's resolver, settle source, guest reader, store and
     /// mapping generation (every draw's bindings are resolved inside it), then commits what the walk placed once. A
     /// commit refusal is `slot_commit_<the refusal>`. A test backend with no executor runs nothing.
@@ -469,11 +473,12 @@ impl FactsSource for LiveSource {
 }
 
 /// The bind's inputs on the live branch (the `Port::bind_inputs` of the CP): the record over copies of the pass's words
-/// read at the bind, the producers being the unwired ones (each refuses by the name of what is missing).
+/// read at the bind, the producers being 7B's title side (`whole_feed::production`: a refusal of 7B's is given by its own
+/// name, and what no producer gives yet refuses by the name of what is missing).
 pub(in crate::gpu) fn live_inputs(win: &SealWindow, capture: Arc<seal::SpotPassCapture>, accepted: super::depth_pass::Accepted,
     read: &dyn Fn(u64) -> Option<u32>, map_gen: u64) -> Result<BindInputs, &'static str>
 {
-    super::whole_inputs::prewalk(win, capture, &super::whole_inputs::Unwired, accepted, read, map_gen)
+    super::whole_inputs::prewalk(win, capture, &super::whole_feed::production(), accepted, read, map_gen)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -618,6 +623,9 @@ impl<S> WholeCp<S> {
             let clear = facts.clear_expected();
             if let Some(t) = &mut timing { t.expect(clear); }
             let be = port.backend().ok_or(name::NOT_SERIAL)?;
+            // The close's resolver cannot answer anything (R-RES has no native source yet): refused here, by its name, so the
+            // interval runs old, never opened, claimed or suppressed (the close re-checks every call).
+            be.slots_available()?;
             // The Begin (or fused BeginClear) setup operation: the backing claim and the executor's pass.
             let phase = if clear { SetupPhase::BeginClear } else { SetupPhase::Begin };
             let opened = bracket(&mut timing, phase, || {
@@ -967,10 +975,11 @@ impl Backend for Exec {
         }
     }
     fn hazards(&self, sampled: &[(Tsharp, u64)], keys: &mut Vec<ImageKey>) -> Result<(), PassRefusal> { self.pass_close_hazards_sampled(sampled, keys) }
+    fn slots_available(&self) -> Result<(), &'static str> { super::close_resolver::native().available().map_err(|refusal| refusal.0) }
     fn slot_walk(&mut self, resolve: &mut dyn FnMut(SlotClose<'_>) -> Result<(), &'static str>) -> Result<(), &'static str> {
-        // Until R-RES's native resolver (rres_slot.rs) lands, no resolver answers: every pass that reaches this point
-        // refuses `slot_resolver_unbuilt`. The native one replaces `RefuseAllResolver` on this line and nothing else.
-        close_walk(self, super::whole_facts::RefuseAllResolver, resolve)
+        // R-RES's resolver (`RresSlots`, behind `CloseSlots`): its names pass through. Today it has no native source and
+        // refuses `rres_native_source_missing` for every input that passes its own checks.
+        close_walk(self, super::close_resolver::native(), resolve)
     }
     fn stage_sgpr(&mut self, words: &[u32]) -> Result<Uploaded, &'static str> { self.stage_c2w_sgpr(words).map_err(|why| why.name()) }
     fn draw_end(&self) -> Option<(u64, u64)> { Some(self.pass_draw_end()) }
@@ -1188,6 +1197,8 @@ mod tests {
         after: u32,
         leading: u32,
         claims: u32,
+        /// The close's resolver is statically unavailable under this name.
+        slots_gone: Option<&'static str>,
         /// The one commit of the slot walk refuses with this name.
         commit_err: Option<&'static str>,
     }
@@ -1195,7 +1206,8 @@ mod tests {
     impl FakeBe {
         fn new() -> Self {
             Self { slot: PassSlot::default(), claim_err: None, hazard: false, wgen: Cell::new(1), cb: Some(CBS[0]), sgpr_short: false,
-                room_calls: 0, private: false, publish_err: None, finish_err: None, after: 0, leading: 0, claims: 0, commit_err: None }
+                room_calls: 0, private: false, publish_err: None, finish_err: None, after: 0, leading: 0, claims: 0, slots_gone: None,
+                commit_err: None }
         }
     }
 
@@ -1228,10 +1240,11 @@ mod tests {
         fn batch(&self) -> u64 { 8 }
         fn private(&self) -> bool { self.private }
         fn record(&self, _: prep::PassRecord<(), ()>, _: Option<BackingHold>, _: ProvenTarget) -> Result<(), &'static str> { logged("record"); Ok(()) }
+        fn slots_available(&self) -> Result<(), &'static str> { self.slots_gone.map_or(Ok(()), Err) }
         fn slot_walk(&mut self, resolve: &mut dyn FnMut(SlotClose<'_>) -> Result<(), &'static str>) -> Result<(), &'static str> {
             logged("walk");
             resolve(SlotClose {
-                resolver: &mut super::super::whole_facts::RefuseAllResolver, settle: &mut Quiet, guest: &mut Guest::new(),
+                resolver: &mut super::super::close_resolver::RefuseAllResolver, settle: &mut Quiet, guest: &mut Guest::new(),
                 store: &LiveStore, map_gen: 1,
             })?;
             logged("commit");
@@ -1652,6 +1665,40 @@ mod tests {
         let (steps, counts, _) = close_steps(|p, _| p.be.hazard = true);
         assert_eq!(steps, ["record", "walk", "resolve", "commit", "sampled", "hazards"]);
         assert_eq!(counts, vec![("depth_overwrite_order_unproved", 1)]);
+    }
+
+    #[test]
+    fn a_resolver_with_no_native_source_refuses_at_the_bind_so_the_interval_runs_old() {
+        let _g = gate();
+        const GONE: &str = "rres_native_source_missing";
+        reset_counts();
+        claimed();
+        let _device = defer::test_device();
+        let mem = standard();
+        let mut port = FakePort::new();
+        port.be.slots_gone = Some(GONE);
+        let source = FakeSource::new();
+        let before = list_origin();
+        let mut wcp = pending(&mem);
+        let trace = walk(&mut wcp, &mut port, &source, &mem);
+        // Refused at the bind, by the resolver's own name: no claim, no executor pass, no suppressed draw, no replay.
+        assert_eq!(totals().3, vec![(GONE, 1)]);
+        assert_eq!((port.be.claims, port.restored.len()), (0, 0));
+        assert!(port.be.slot.open().is_none() && !trace.steps.iter().any(|s| matches!(s, Step::Replay { .. })));
+        assert_eq!(source.saw_draws.get(), 0, "no spot input was built");
+        assert!(!trace.executed.is_empty(), "the old core executed the interval");
+        assert_eq!(ORDER.take(), Vec::<&str>::new(), "nothing of the close ran");
+        assert_eq!(list_origin(), before);
+        let _ = defer::release();
+        // The same pass with an available resolver opens, claims and goes on to the close (strict: the close re-checks).
+        reset_counts();
+        claimed();
+        let _device = defer::test_device();
+        let mut port = FakePort::new();
+        let _ = walk(&mut pending(&mem), &mut port, &source, &mem);
+        assert_eq!(port.be.claims, 1);
+        let _ = defer::release();
+        let _ = ORDER.take();
     }
 
     #[test]

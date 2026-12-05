@@ -691,10 +691,11 @@ fn equivalent(a: &Ready, b: &Ready, arena: &[RecipeRow]) -> Result<(), Poison> {
 }
 
 impl Device {
-    pub(in crate::gpu::native_pass::direct) fn spot_pair_present(&self, id: u64, program: super::Program) -> bool {
-        let Some(store) = self.store.as_ref() else { return false };
-        store.programs.contains_key(&id) || tool::canonical_program(program).ok()
-            .is_some_and(|canonical| store.programs.contains_key(&canonical.id()))
+    /// None when no store is loaded, so the lookup never ran.
+    pub(in crate::gpu::native_pass::direct) fn spot_pair_present(&self, id: u64, program: super::Program) -> Option<bool> {
+        let store = self.store.as_ref()?;
+        Some(store.programs.contains_key(&id) || tool::canonical_program(program).ok()
+            .is_some_and(|canonical| store.programs.contains_key(&canonical.id())))
     }
 
     /// The C2 lookup uses the registration's native inputs. The caller can

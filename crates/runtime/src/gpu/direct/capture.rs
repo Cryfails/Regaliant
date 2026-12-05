@@ -1069,6 +1069,29 @@ struct RetainedPair {
     push: bool,
 }
 
+/// Whether a Spot pair's program is in the store. `Yes` and `No` are only
+/// printed after a lookup. A store that never loaded is `Unloaded`, and a
+/// pair whose program was never captured was not looked up at all.
+#[derive(Clone, Copy, Debug, Default, Eq, Ord, PartialEq, PartialOrd)]
+pub(in crate::gpu::native_pass) enum StoreState {
+    #[default]
+    Unlooked,
+    Unloaded,
+    Yes,
+    No,
+}
+
+impl StoreState {
+    pub(in crate::gpu::native_pass) fn name(self) -> &'static str {
+        match self {
+            Self::Unlooked => "unlooked",
+            Self::Unloaded => "unloaded",
+            Self::Yes => "yes",
+            Self::No => "no",
+        }
+    }
+}
+
 /// A published immutable pair can move with an executor between workers.
 #[derive(Clone, Copy)]
 pub(in crate::gpu) struct DrawPair(&'static RetainedPair);
@@ -1076,14 +1099,21 @@ pub(in crate::gpu) struct DrawPair(&'static RetainedPair);
 impl DrawPair {
     pub(in crate::gpu::native_pass) fn spot_key(self) -> usize { self.0 as *const RetainedPair as usize }
 
-    pub(in crate::gpu::native_pass) fn spot_identity(self) -> (u64, Option<u64>, Option<u64>, bool) {
+    pub(in crate::gpu::native_pass) fn spot_identity(self) -> (u64, Option<u64>, Option<u64>, StoreState) {
         let p = self.0;
         let key = PairKey { family: Family(0, 0), vs: p.vs.key(), ps: p.ps.as_ref().map(StageSample::key), push: p.push };
         let captured = STATE.get().and_then(|state| program(state, &key, &Sample { pair: self, draws: 1 }).ok());
         let id = captured.as_ref().map(Program::id);
-        let store = captured.zip(id).is_some_and(|(program, id)|
-            crate::gpu::vk::try_ctx().and_then(|ctx| ctx.direct.as_ref())
-                .is_some_and(|device| device.spot_pair_present(id, program)));
+        let store = match captured.zip(id) {
+            None => StoreState::Unlooked,
+            Some((program, id)) => match crate::gpu::vk::try_ctx().and_then(|ctx| ctx.direct.as_ref())
+                .and_then(|device| device.spot_pair_present(id, program))
+            {
+                None => StoreState::Unloaded,
+                Some(true) => StoreState::Yes,
+                Some(false) => StoreState::No,
+            },
+        };
         (p.vs.hash, p.ps.as_ref().map(|ps| ps.hash), id, store)
     }
 }

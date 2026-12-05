@@ -6,7 +6,7 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 
 use crate::patch::{GatedHandler, GatedHook, Patcher};
-use super::direct::capture::DrawPair;
+use super::direct::capture::{DrawPair, StoreState};
 
 const OPEN: u32 = 0xa12ed6;
 const CLEAR: u32 = 0xa12ef9;
@@ -185,7 +185,7 @@ struct Pair {
     id: Option<u64>,
     vs: Option<u64>,
     ps: Option<u64>,
-    store: bool,
+    store: StoreState,
     reason: &'static str,
 }
 
@@ -207,6 +207,12 @@ struct Window {
     flips_with_pass: u64,
     last_pass_flip: u32,
     open: Vec<Active>,
+    // Passes opened between arm and the first cut. They are never counted as
+    // opens: setup drops them, and only their closes are matched here.
+    lead: Vec<EncoderKey>,
+    lead_open: u64,
+    lead_close: u64,
+    lead_overflow: u64,
     opened: u64,
     batch_passes: Vec<PassBatches>,
     batch_samples: usize,
@@ -228,6 +234,35 @@ struct Window {
 
 impl Window {
     fn armed(&self) -> bool { !self.stopped }
+
+    // Between arm and the first flip cut.
+    fn leading(&self) -> bool { self.armed() && self.last_cut == 0 }
+
+    // A Spot open seen before the first cut. A missing producer cannot be keyed,
+    // so it counts as an overflow too.
+    fn note_lead(&mut self, epoch: u64, key: Option<EncoderKey>) {
+        if self.epoch != epoch || !self.leading() { return; }
+        self.lead_open += 1;
+        let Some(key) = key else {
+            self.lead_overflow += 1;
+            return;
+        };
+        if self.lead.contains(&key) {
+            // The same encoder opened again before closing: one entry stays.
+        } else if self.lead.len() < MAX_OPEN {
+            self.lead.push(key);
+        } else {
+            self.lead_overflow += 1;
+        }
+    }
+
+    // True when the close belongs to a pass that opened before the first cut.
+    fn lead_closed(&mut self, key: EncoderKey) -> bool {
+        let Some(index) = self.lead.iter().position(|entry| *entry == key) else { return false };
+        self.lead.swap_remove(index);
+        self.lead_close += 1;
+        true
+    }
 
     fn scored_flips(&self) -> u64 { u64::from(self.last_cut.saturating_sub(1)) }
 
@@ -265,6 +300,21 @@ impl Window {
         } else {
             self.orphan_close += 1;
         }
+    }
+
+    // A Spot close reached the hook. True when it was settled here.
+    // The window is replaced whole at arm and every open or lead key is put in
+    // it under this window's epoch, so a key that matches cannot come from an
+    // older window. A close that matches neither list is an orphan.
+    fn closing(&mut self, key: Option<EncoderKey>) -> bool {
+        let can_close = key.is_some_and(|key| self.open.iter().any(|active| active.key == key));
+        if self.flip == 0 && !can_close { return false; }
+        match key {
+            Some(key) if !can_close && self.lead_closed(key) => {}
+            Some(key) => self.close(key),
+            None => { self.orphan_close += 1; self.overflow += 1; }
+        }
+        true
     }
 
     fn issue(&mut self, address: u64, draw: Draw, programs: Programs, batch_pass: Option<usize>) {
@@ -340,6 +390,7 @@ impl Window {
             self.row(pending.draw, pair);
         }
         let (opened, closed, orphan_close, pass_flips) = (self.opened, self.closed, self.orphan_close, self.flips_with_pass);
+        let (lead_open, lead_close, lead_overflow) = (self.lead_open, self.lead_close, self.lead_overflow);
         let flips = self.scored_flips();
         let unclosed = self.unclosed + self.open.len() as u64;
         let mut batches_crossed_max = 0;
@@ -350,7 +401,7 @@ impl Window {
         }
         let batches_unread = opened - batches_crossed.iter().sum::<u64>();
         let [zero, one, many] = batches_crossed;
-        let _ = writeln!(out, "NPASS SPOT_PASS label={label} view={view} opened={opened} closed={closed} unclosed={unclosed} orphan_close={orphan_close} flips={flips} pass_flips={pass_flips} batches_crossed_max={batches_crossed_max} batches_crossed=0:{zero},1:{one},2+:{many} batches_unread={batches_unread}");
+        let _ = writeln!(out, "NPASS SPOT_PASS label={label} view={view} opened={opened} closed={closed} unclosed={unclosed} orphan_close={orphan_close} flips={flips} pass_flips={pass_flips} batches_crossed_max={batches_crossed_max} batches_crossed=0:{zero},1:{one},2+:{many} batches_unread={batches_unread} lead_open={lead_open} lead_close={lead_close} lead_overflow={lead_overflow}");
         for (&(draw, pair), &draws) in &self.rows {
             let Draw { caller, attributed, site, import, kind, masks, records } = draw;
             let form = match site {
@@ -367,7 +418,7 @@ impl Window {
             let kind = kind.map_or_else(|| "-".into(), |value| value.to_string());
             let pair_id = format_mask(pair.id);
             let (vs, ps) = (format_mask(pair.vs), format_mask(pair.ps));
-            let store = if pair.store { "yes" } else { "no" };
+            let store = pair.store.name();
             let attribution = if attributed { "known" } else { "other" };
             let reason = pair.reason;
             let records = draws * u64::from(records);
@@ -403,7 +454,16 @@ pub(super) fn setup(site: u64, encoder: u64, caller: u32, epoch: u64, depth_boun
     if (site, caller) != (0x912080, OPEN) && (site, caller) != (0x9133f0, CLEAR) { return; }
     let Some(capture) = CAPTURE.get() else { return };
     let mut window = capture.lock();
-    if window.epoch != epoch || window.flip == 0 { return; }
+    if window.epoch != epoch { return; }
+    if window.flip == 0 {
+        // A pass that opens before the first cut is not scored. Remember its
+        // key so its close after the cut is not an orphan. OPEN_COUNT stays
+        // untouched, so the draw guard never attributes into it.
+        if site == 0x912080 {
+            window.note_lead(epoch, super::span::producer().map(|producer| (producer, encoder)));
+        }
+        return;
+    }
     let Some(producer) = super::span::producer() else {
         window.overflow += 1;
         return;
@@ -427,12 +487,7 @@ extern "sysv64" fn close_hook(regs: *const u64, _: u32, _: u32, _: *const [u8; 1
         if window.armed() {
             let context = unsafe { *regs.add(3) }; // RBX is C at the fade return.
             let key = super::span::producer().zip(ptr(context));
-            let can_close = key.is_some_and(|key| window.open.iter().any(|active| active.key == key));
-            if window.flip != 0 || can_close {
-                match key {
-                    Some(key) => window.close(key),
-                    None => { window.orphan_close += 1; window.overflow += 1; }
-                }
+            if window.closing(key) {
                 OPEN_COUNT.store(window.open.len() as u32, Relaxed);
                 if window.flip == 0 && window.open.is_empty() { GATE.store(0, Relaxed); }
             }
@@ -702,6 +757,119 @@ mod tests {
         let mut out = String::new();
         window.render("A", 1, &mut out);
         assert!(out.contains("batches_crossed_max=2 batches_crossed=0:1,1:1,2+:1 batches_unread=2"), "{out}");
+    }
+
+    fn first_cut(window: &mut Window) {
+        window.last_cut = 1;
+        window.flip = 1;
+    }
+
+    #[test]
+    fn spot_lead_pass_closes_after_the_first_cut_without_counting_as_open_or_orphan() {
+        let mut window = Window { epoch: 4, ..Default::default() };
+        window.note_lead(4, Some((3, 7)));
+        window.note_lead(4, Some((3, 8)));
+        // A repeat open of one encoder keeps a single entry but counts as an open.
+        window.note_lead(4, Some((3, 8)));
+        assert_eq!((window.lead.len(), window.lead_open), (2, 3));
+        // Lead entries never join the open list, so nothing is attributed to them.
+        assert!(window.open.is_empty());
+        assert_eq!((window.opened, window.clear_unobserved), (0, 0));
+        first_cut(&mut window);
+        assert!(window.closing(Some((3, 7))));
+        assert_eq!((window.lead_close, window.lead.len()), (1, 1));
+        // A second close of the same pass is not a lead close.
+        assert!(window.closing(Some((3, 7))));
+        assert_eq!((window.lead_close, window.orphan_close, window.closed), (1, 1, 0));
+        let mut out = String::new();
+        window.render("A", 6, &mut out);
+        assert!(out.contains("opened=0 closed=0 unclosed=0 orphan_close=1 "), "{out}");
+        assert!(out.contains("lead_open=3 lead_close=1 lead_overflow=0"), "{out}");
+    }
+
+    #[test]
+    fn spot_lead_close_matches_an_open_entry_first() {
+        let mut window = Window { epoch: 1, ..Default::default() };
+        window.note_lead(1, Some((3, 7)));
+        first_cut(&mut window);
+        window.open((3, 7));
+        assert!(window.closing(Some((3, 7))));
+        assert_eq!((window.closed, window.lead_close, window.orphan_close), (1, 0, 0));
+        assert!(window.closing(Some((3, 7))));
+        assert_eq!((window.closed, window.lead_close, window.orphan_close), (1, 1, 0));
+    }
+
+    #[test]
+    fn spot_lead_list_is_bounded_and_counts_its_overflow() {
+        let mut window = Window { epoch: 1, ..Default::default() };
+        for encoder in 0..=MAX_OPEN as u64 {
+            window.note_lead(1, Some((9, encoder)));
+        }
+        window.note_lead(1, None);
+        assert_eq!(window.lead.len(), MAX_OPEN);
+        assert_eq!((window.lead_open, window.lead_overflow), (MAX_OPEN as u64 + 2, 2));
+        first_cut(&mut window);
+        // The key that did not fit is not remembered, so its close is an orphan.
+        assert!(window.closing(Some((9, MAX_OPEN as u64))));
+        assert_eq!((window.lead_close, window.orphan_close), (0, 1));
+        let mut out = String::new();
+        window.render("A", 6, &mut out);
+        assert!(out.contains(&format!("lead_open={} lead_close=0 lead_overflow=2", MAX_OPEN + 2)), "{out}");
+    }
+
+    #[test]
+    fn spot_close_matching_nothing_after_the_cut_is_still_an_orphan() {
+        let mut window = Window { epoch: 1, ..Default::default() };
+        window.note_lead(1, Some((3, 7)));
+        first_cut(&mut window);
+        // Opens after the first cut are not lead entries, and a pass that
+        // opened before arm has none either.
+        window.note_lead(1, Some((3, 9)));
+        assert_eq!((window.lead.len(), window.lead_open), (1, 1));
+        assert!(window.closing(Some((3, 9))));
+        assert!(window.closing(Some((5, 7))));
+        assert_eq!((window.orphan_close, window.lead_close, window.closed), (2, 0, 0));
+        // After the last cut a close with no open entry is not handled at all.
+        window.flip = 0;
+        window.last_cut = 128;
+        assert!(!window.closing(Some((3, 7))));
+        assert_eq!((window.orphan_close, window.lead_close), (2, 0));
+        assert!(window.lead.len() == 1);
+    }
+
+    #[test]
+    fn spot_lead_entries_belong_to_their_window_epoch() {
+        let mut window = Window { epoch: 1, ..Default::default() };
+        // A hook from another epoch cannot add a lead entry.
+        window.note_lead(2, Some((3, 7)));
+        assert_eq!((window.lead.len(), window.lead_open), (0, 0));
+        window.note_lead(1, Some((3, 7)));
+        // Arming the next window replaces this one whole, lead list included.
+        let mut next = Window { epoch: 2, ..Default::default() };
+        first_cut(&mut next);
+        assert!(next.closing(Some((3, 7))));
+        assert_eq!((next.lead_close, next.orphan_close), (0, 1));
+        // A stopped window takes no lead entries.
+        let mut stopped = Window { epoch: 2, stopped: true, ..Default::default() };
+        stopped.note_lead(2, Some((3, 7)));
+        assert_eq!(stopped.lead_open, 0);
+    }
+
+    #[test]
+    fn spot_store_state_prints_unloaded_unlooked_or_a_lookup_result() {
+        let mut window = Window { flip: 1, ..Default::default() };
+        let base = Pair { id: Some(1), vs: Some(2), ps: Some(3), reason: "-", ..Pair::default() };
+        for (store, name) in [
+            (StoreState::Unloaded, "unloaded"), (StoreState::Yes, "yes"),
+            (StoreState::No, "no"), (StoreState::Unlooked, "unlooked"),
+        ] {
+            window.row(draw(1, true, 0x91440c), Pair { store, ..base });
+            let mut out = String::new();
+            window.render("A", 1, &mut out);
+            assert!(out.contains(&format!(" store={name} ")), "{out}");
+            window.rows.clear();
+        }
+        assert_eq!(Pair::default().store, StoreState::Unlooked);
     }
 
     #[test]

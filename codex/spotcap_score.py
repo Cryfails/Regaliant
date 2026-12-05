@@ -13,7 +13,7 @@ VIEWS = {"42": (6, "4-2"), "11": (1, "1-1")}
 FIELDS = {
     "PASS": (
         "opened", "closed", "unclosed", "orphan_close", "flips", "pass_flips",
-        "batches_crossed_max", "batches_unread",
+        "batches_crossed_max", "batches_unread", "lead_open", "lead_close", "lead_overflow",
     ),
     "TOTAL": ("draws_in_pass", "attributed", "other", "overflow"),
     "DRAW": ("draws", "records"),
@@ -24,6 +24,10 @@ FORMS = {
     "DrawIndexOffset", "DrawIndexIndirectMulti", "walk_single_mask",
     "walk_dual_mask", "model_indirect", "other",
 }
+# A paired draw looked its program up, so it is yes, no, or unloaded when no
+# store was loaded. A pairless draw never looked anything up.
+PAIRED_STORE = {"yes", "no", "unloaded"}
+PAIRLESS_STORE = "unlooked"
 PASS_PAIRLESS = {"unsupported_draw_form", "no_fragment"}
 PAIRLESS_REASONS = PASS_PAIRLESS | {
     "recorder_unsettled", "packet_not_recorded", "multiple_record_pairs",
@@ -40,7 +44,7 @@ CRASH = re.compile(
 )
 CHECKS = {
     "boot": "Both boots completed without a crash and used distinct receipt-bound raw logs",
-    "pass": "At least one pass opened, all passes closed, and both windows captured 128 flips with batch counters",
+    "pass": "At least one pass opened, all passes closed with no orphan close or lead overflow, lead closes within lead opens, and both windows captured 128 flips with batch counters",
     "total": "Draw attribution balances and overflow is zero in every window",
     "draw": "Every SPOT_DRAW has valid metadata and shader hashes and the draw counts match the totals",
     "clear": "Each view has one complete SPOT_CLEAR for caller 0xa12ef4",
@@ -159,17 +163,17 @@ def draw_valid(draw):
         or any(mask != "-" and not HEX.fullmatch(mask) for mask in masks)
         or draw.get("import") in (None, "", "-")
         or draw.get("attribution") not in ("known", "other")
-        or store not in ("yes", "no")
+        or store not in PAIRED_STORE | {PAIRLESS_STORE}
     ):
         return False
     if pair == "-":
         return (
             reason not in ("", "-")
-            and store == "no"
+            and store == PAIRLESS_STORE
             and all(field == "-" or nonzero_hash(field) for field in (vs, ps))
             and (reason != "no_fragment" or (nonzero_hash(vs) and ps == "-"))
         )
-    return reason == "-" and all(nonzero_hash(field) for field in (pair, vs, ps))
+    return reason == "-" and store in PAIRED_STORE and all(nonzero_hash(field) for field in (pair, vs, ps))
 
 
 def only_row(found):
@@ -196,6 +200,8 @@ def score(captures):
                 int(pass_row["unclosed"]) == int(pass_row["orphan_close"]) == 0
                 and opened == int(pass_row["closed"])
                 and int(pass_row["flips"]) == 128
+                and int(pass_row["lead_overflow"]) == 0
+                and int(pass_row["lead_close"]) <= int(pass_row["lead_open"])
             )
 
         total = only_row(found["TOTAL"])
@@ -246,6 +252,10 @@ def report_lines(checks, table, reports):
                 f"batches_crossed_max={pass_row['batches_crossed_max']} "
                 f"batches_crossed={pass_row['batches_crossed']} batches_unread={pass_row['batches_unread']}"
             )
+            yield (
+                f"INFO {location} lead_open={pass_row['lead_open']} "
+                f"lead_close={pass_row['lead_close']} lead_overflow={pass_row['lead_overflow']}"
+            )
         if clear is not None:
             yield (
                 f"INFO {location} SPOT_CLEAR caller={clear['caller']} no_op={clear['no_op']} "
@@ -257,7 +267,7 @@ def report_lines(checks, table, reports):
 
     yield "\nArea  View  Caller  Pair  Draws  Store  Pairless reason"
     for (area, view, caller, pair, store, reason), draws in sorted(table.items()):
-        yield f"{area:4}  {view:4}  {caller}  {pair}  {draws:5}  {store:5}  {reason}"
+        yield f"{area:4}  {view:4}  {caller}  {pair}  {draws:5}  {store:8}  {reason}"
 
 
 def self_test():
@@ -276,7 +286,8 @@ def self_test():
         prefix = f"label=A view={view}"
         log = "\n".join((
             f"NPASS SPOT_PASS {prefix} opened=1 closed=1 unclosed=0 orphan_close=0 flips=128 "
-            "pass_flips=1 batches_crossed_max=4 batches_crossed=0:0,1:0,2+:1 batches_unread=3",
+            "pass_flips=1 batches_crossed_max=4 batches_crossed=0:0,1:0,2+:1 batches_unread=3 "
+            "lead_open=2 lead_close=1 lead_overflow=0",
             f"NPASS SPOT_TOTAL {prefix} draws_in_pass={n} attributed={n} other=0 overflow=0",
             f"NPASS SPOT_DRAW {prefix} caller=0x1 form=DrawIndexOffset kind=2 "
             f"mask=00000000000000ff pair=0123456789abcdef vs=0000000000000001 ps=0000000000000002 "
@@ -289,7 +300,7 @@ def self_test():
     raw, log, receipt = capture("42", 2)
     other = capture("11")
     paired, clear = log.splitlines()[2:]
-    pairless = log.replace("pair=0123456789abcdef", "pair=-").replace("store=yes", "store=no")
+    pairless = log.replace("pair=0123456789abcdef", "pair=-").replace("store=yes", "store=unlooked")
     cases = []
 
     def case(name, failed=(), expected_line=None, *, raw_path=raw, data=log, proof=receipt):
@@ -297,6 +308,7 @@ def self_test():
 
     case("complete", expected_line="INFO 4-2 view=6 pass_flips=1/128 batches_crossed_max=4 "
          "batches_crossed=0:0,1:0,2+:1 batches_unread=3")
+    case("lead counts reported", expected_line="INFO 4-2 view=6 lead_open=2 lead_close=1 lead_overflow=0")
     case("zero reasons reported per view", expected_line="INFO 1-1 view=1 pairless=recorder_unsettled draws=0")
     case("unobserved clear is INFO",
          expected_line="INFO 4-2 view=6 SPOT_CLEAR caller=0xa12ef4 no_op=0 "
@@ -312,6 +324,14 @@ def self_test():
          proof=receipt.replace("session-42; cap", "session-11; cap"))
     case("unclosed pass", ("pass",), data=log.replace("unclosed=0", "unclosed=1"))
     case("orphan close", ("pass",), data=log.replace("orphan_close=0", "orphan_close=1"))
+    case("lead close equal to lead open", data=log.replace("lead_close=1", "lead_close=2"))
+    case("lead close above lead open", ("pass",), data=log.replace("lead_close=1", "lead_close=3"))
+    case("lead overflow", ("pass",), data=log.replace("lead_overflow=0", "lead_overflow=1"))
+    for field in ("lead_open", "lead_close", "lead_overflow"):
+        case(f"missing {field}", ("pass",), data=re.sub(rf" {field}=\d+", "", log))
+        case(f"invalid {field}", ("pass",), data=re.sub(rf"\b{field}=\d+", f"{field}=-", log))
+        case(f"hex {field}", ("pass",), data=re.sub(rf"\b{field}=\d+", f"{field}=0x1", log))
+        case(f"duplicate {field}", ("pass",), data=log.replace("\nNPASS SPOT_TOTAL", f" {field}=0\nNPASS SPOT_TOTAL"))
     case("short window", ("pass",), data=log.replace("flips=128", "flips=127"))
     case("long window", ("pass",), data=log.replace("flips=128", "flips=129"))
     case("missing pass_flips", ("pass",), data=log.replace(" pass_flips=1", ""))
@@ -320,10 +340,19 @@ def self_test():
     case("missing batch histogram", ("pass",), data=log.replace(" batches_crossed=0:0,1:0,2+:1", ""))
     case("invalid batch histogram", ("pass",), data=log.replace("batches_crossed=0:0,1:0,2+:1", "batches_crossed=0:0,2+:1"))
     case("invalid batch unread", ("pass",), data=log.replace("batches_unread=3", "batches_unread=-"))
-    case("overflow", ("total",), data=log.replace("overflow=0", "overflow=1"))
+    case("overflow", ("total",), data=log.replace("other=0 overflow=0", "other=0 overflow=1"))
     case("attribution imbalance", ("total",), data=log.replace("attributed=2", "attributed=1"))
     case("missing draws", ("draw",), data=log.replace(paired + "\n", ""))
     case("pairless reason required", ("draw",), data=pairless)
+    case("paired store unloaded", data=log.replace("store=yes", "store=unloaded"))
+    case("paired store no", data=log.replace("store=yes", "store=no"))
+    case("paired store unlooked", ("draw",), data=log.replace("store=yes", "store=unlooked"))
+    case("unknown store state", ("draw",), data=log.replace("store=yes", "store=maybe"))
+    case("missing store state", ("draw",), data=log.replace(" store=yes", ""))
+    case("empty store state", ("draw",), data=log.replace("store=yes", "store="))
+    for store in ("no", "yes", "unloaded"):
+        case(f"pairless store {store}", ("draw",), data=pairless.replace("store=unlooked", f"store={store}")
+             .replace("pairless=-", "pairless=unsupported_draw_form"))
     for field in ("pair", "vs", "ps"):
         case(f"zero paired {field}", ("draw",),
              data=re.sub(rf"\b{field}=[a-f0-9]{{16}}", f"{field}={'0' * 16}", log))

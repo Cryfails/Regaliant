@@ -480,6 +480,9 @@ impl NativeRenderingCommands {
     pub(in crate::gpu) fn budget(&self) -> NativeBudget { self.work.budget }
 
     pub(in crate::gpu) fn planned(&self) -> NativeRenderingWork { self.work }
+
+    #[cfg(test)]
+    pub(in crate::gpu) fn test_ops(&self) -> &[NativeRenderOp] { &self.ops }
 }
 
 /// A reservation stays with the exact list and never spends capacity beyond its logical budget.
@@ -528,6 +531,93 @@ impl HeldNativeRendering<'_> {
             for command in &self.commands.ops { command.append(list); }
         });
         self.commands.planned()
+    }
+}
+
+/// R-RES finish closes the open scope and records one global memory barrier.
+/// The caller checks that close has no diagnostic stamps or other extra ops.
+pub(in crate::gpu) const NATIVE_DEPTH_CLOSE_BUDGET: NativeBudget = NativeBudget {
+    ops: 2,
+    words: std::mem::size_of::<vk::MemoryBarrier<'static>>().div_ceil(8),
+};
+
+impl NativeReservation {
+    /// Recheck the exact origin and budget before the pass claim. Off-path
+    /// recorders never call this and carry no transaction state.
+    pub(in crate::gpu) fn hold_pass(self, budget: NativeBudget) -> Result<NativePassAppend, RoomError> {
+        let now = native_snapshot().ok_or(RoomError::Unheld)?;
+        if (now.cb, now.generation) != (self.snap.cb, self.snap.generation) { return Err(RoomError::Unheld); }
+        if now != self.snap || budget != self.budget { return Err(RoomError::Short); }
+        Ok(NativePassAppend { start: now, budget, published: false, _thread: std::marker::PhantomData })
+    }
+}
+
+/// An exclusive, thread-local append window over the held list. Dropping it
+/// rolls back the appended suffix, including a speculative close.
+#[must_use]
+pub(in crate::gpu) struct NativePassAppend {
+    start: RoomSnap,
+    budget: NativeBudget,
+    published: bool,
+    _thread: std::marker::PhantomData<*const ()>,
+}
+
+impl NativePassAppend {
+    pub(in crate::gpu) fn cb(&self) -> vk::CommandBuffer { vk::CommandBuffer::from_raw(self.start.cb) }
+
+    /// The caller keeps this list and its claim exclusive until publish or
+    /// drop. Draw/finish shims must append only to this cb, and must never
+    /// flush, merge with the prefix, or mutate non-append list state.
+    pub(in crate::gpu) fn append_rendering(&mut self, commands: &NativeRenderingCommands) {
+        LISTS.with_borrow_mut(|lists| {
+            let list = lists[0].as_deref_mut().expect("held native pass list");
+            for op in &commands.ops { op.append(list); }
+        });
+    }
+
+    /// Check the complete append before invoking the publication hook.
+    pub(in crate::gpu) fn check_complete(&self) -> Result<(), RoomError> {
+        let now = native_snapshot().ok_or(RoomError::Unheld)?;
+        if (now.cb, now.generation) != (self.start.cb, self.start.generation) {
+            return Err(RoomError::Unheld);
+        }
+        if now.ops_len != self.start.ops_len + self.budget.ops || now.words_len != self.start.words_len + self.budget.words
+            || now.ops_cap != self.start.ops_cap || now.words_cap != self.start.words_cap
+        {
+            return Err(RoomError::Short);
+        }
+        LISTS.with_borrow_mut(|lists| {
+            let list = lists[0].as_deref_mut().ok_or(RoomError::Unheld)?;
+            let [.., Op::EndRendering, Op::Barrier(src, dst, dep, memory, buffers, images)] =
+                list.ops[self.start.ops_len..] else { return Err(RoomError::Short); };
+            let all = vk::PipelineStageFlags::ALL_COMMANDS;
+            if src != all || dst != all || !dep.is_empty() || memory.n != 1 || buffers.n != 0 || images.n != 0 {
+                return Err(RoomError::Short);
+            }
+            let barrier = &list.items::<vk::MemoryBarrier<'static>>(memory)[0];
+            use vk::AccessFlags as Access;
+            if barrier.src_access_mask != Access::MEMORY_WRITE
+                || barrier.dst_access_mask != (Access::MEMORY_READ | Access::MEMORY_WRITE)
+            {
+                return Err(RoomError::Short);
+            }
+            Ok(())
+        })
+    }
+
+    pub(in crate::gpu) fn published(mut self) { self.published = true; }
+}
+
+impl Drop for NativePassAppend {
+    fn drop(&mut self) {
+        if self.published { return; }
+        assert_eq!(CLAIMED.with(Cell::get)[0], self.start.cb);
+        assert_eq!(CLAIM_GEN.with(Cell::get), self.start.generation);
+        LISTS.with_borrow_mut(|lists| {
+            let list = lists[0].as_deref_mut().expect("held native pass list");
+            list.ops.truncate(self.start.ops_len);
+            list.arena.truncate(self.start.words_len);
+        });
     }
 }
 

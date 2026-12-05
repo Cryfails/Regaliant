@@ -102,7 +102,7 @@ impl Refusal {
 /// Call only under the armed prepare route. All resolutions and copies must
 /// already be accounted for; this lane only emits explicit clears.
 pub(super) fn decide<'a>(target: DrawAttachment, interval: Option<&CheckedInterval<'a>>) -> Result<Plan<'a>, Refusal> {
-    use Refusal::{RenderingBoundaryAndLoadStoreOrder as Order, SampleCountDiffers, SampleCountUnread};
+    use Refusal::RenderingBoundaryAndLoadStoreOrder as Order;
 
     let interval = interval.ok_or(Order)?;
     let depth_stencil = vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL;
@@ -114,15 +114,7 @@ pub(super) fn decide<'a>(target: DrawAttachment, interval: Option<&CheckedInterv
         return Err(Order);
     }
 
-    let Samples { constructor_selector: Some(selector), view: Some(view), raster: Some(raster) } = interval.samples
-    else { return Err(SampleCountUnread); };
-    // +0x9002bb writes selector 0. +0x1d139df..+0x1d13a41 packs one sample.
-    if selector != 0 || view != vk::SampleCountFlags::TYPE_1 || raster != view {
-        return Err(SampleCountDiffers);
-    }
-    if interval.resolve_and_copy_drained != Some(true) {
-        return Err(Refusal::ReachingAttachmentResolveOperation);
-    }
+    single_sample_no_resolve(interval.samples, interval.resolve_and_copy_drained)?;
     // STORE preserves every bound aspect, including stencil with tests disabled.
     if !interval.current.contains(target.aspects) {
         return Err(Order);
@@ -150,6 +142,52 @@ pub(super) fn decide<'a>(target: DrawAttachment, interval: Option<&CheckedInterv
         resolve_view: vk::ImageView::null(),
         due_clears: &interval.clears[first_due..],
     })
+}
+
+pub(super) fn single_sample_no_resolve(samples: Samples, drained: Option<bool>) -> Result<vk::SampleCountFlags, Refusal> {
+    let Samples { constructor_selector: Some(selector), view: Some(view), raster: Some(raster) } = samples
+    else { return Err(Refusal::SampleCountUnread); };
+    // +0x9002bb writes selector 0. +0x1d139df..+0x1d13a41 packs one sample.
+    if selector != 0 || view != vk::SampleCountFlags::TYPE_1 || raster != view {
+        return Err(Refusal::SampleCountDiffers);
+    }
+    if drained != Some(true) {
+        return Err(Refusal::ReachingAttachmentResolveOperation);
+    }
+    Ok(view)
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) enum SpotClear {
+    None,
+    Load,
+    Range(vk::ImageSubresourceRange),
+}
+
+/// The actual clear range is read in image coordinates. A complete fill
+/// can cover a different range than the rendering view.
+pub(super) fn spot_clear(area: &super::area::RenderingArea, range: Option<vk::ImageSubresourceRange>) -> SpotClear {
+    let Some(range) = range else { return SpotClear::None; };
+    if range.base_mip_level == area.mips.start && range.level_count == 1
+        && range.base_array_layer == area.slices.start && range.layer_count == area.layers
+        && range.aspect_mask == vk::ImageAspectFlags::DEPTH
+    {
+        SpotClear::Load
+    } else {
+        SpotClear::Range(range)
+    }
+}
+
+impl SpotClear {
+    pub(super) fn depth_load(self) -> vk::AttachmentLoadOp {
+        if matches!(self, Self::Load) { vk::AttachmentLoadOp::CLEAR } else { vk::AttachmentLoadOp::LOAD }
+    }
+
+    pub(super) fn attachment(view: vk::ImageView, load: vk::AttachmentLoadOp) -> vk::RenderingAttachmentInfo<'static> {
+        vk::RenderingAttachmentInfo::default().image_view(view).image_layout(vk::ImageLayout::GENERAL)
+            .load_op(load).store_op(vk::AttachmentStoreOp::STORE).resolve_mode(vk::ResolveModeFlags::NONE)
+            .clear_value(vk::ClearValue { depth_stencil: vk::ClearDepthStencilValue { depth: 0.0, stencil: 0 } })
+    }
 }
 
 impl OrderedClear {

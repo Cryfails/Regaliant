@@ -1421,6 +1421,32 @@ mod rres_try_tests {
     }
 
     #[test]
+    fn rres_checked_view_key_is_the_claims_rule() {
+        let (_images, _backing) = (IMAGES_TESTS.lock(), super::super::exec::rres::BACKING_TESTS.lock());
+        let f = vk::Format::D32_SFLOAT;
+        // In range: the plain attachment view of the mip and layer.
+        let key = ImageKey { levels: 3, ..depth_key(0x4000, 2) };
+        for (mip, layer) in [(0, 0), (0, 1), (2, 0), (2, 1)] {
+            assert_eq!(checked_attachment_view_key(&key, f, mip, layer), Ok(attachment_view_key(f, mip, layer)));
+        }
+        // Out of range: the mip past the levels, the layer past the layers.
+        for (mip, layer) in [(3, 0), (0, 2), (9, 9)] {
+            assert_eq!(checked_attachment_view_key(&key, f, mip, layer), Err(R::ViewUnknown));
+        }
+        // A 3D image: the layer is forced to 0, but it is still bounded by the depth (`layers`).
+        let key3d = ImageKey { ty3d: true, ..key };
+        assert_eq!(checked_attachment_view_key(&key3d, f, 1, 1), Ok(attachment_view_key(f, 1, 0)));
+        assert_eq!(checked_attachment_view_key(&key3d, f, 1, 2), Err(R::ViewUnknown));
+        assert_eq!(checked_attachment_view_key(&key3d, f, 3, 0), Err(R::ViewUnknown));
+        // The claim takes the key this function makes (and refuses any other, as before).
+        let mut im = images(true);
+        let key = depth_key(0x4000, 2);
+        add(&mut im, key, 1, 2);
+        let t = ProvenTarget { view_key: checked_attachment_view_key(&key, key.format, 0, 0).unwrap(), ..proven(key) };
+        assert!(im.backing_incarnation(&t).is_ok());
+    }
+
+    #[test]
     fn rres_backing_alias_a_to_b_to_a_refuses_the_old_stamp() {
         let (_images, _backing) = (IMAGES_TESTS.lock(), super::super::exec::rres::BACKING_TESTS.lock());
         let mut im = images(true);
@@ -2370,6 +2396,18 @@ pub(in crate::gpu) type ViewKey = (vk::Format, vk::ImageViewType, u32, u32, u32,
 /// The attachment view of one mip and one layer (`Images::target_of`).
 fn attachment_view_key(format: vk::Format, mip: u32, layer: u32) -> ViewKey {
     (format, vk::ImageViewType::TYPE_2D, mip, 1, layer, 1, [4u8, 5, 6, 7], 2u8)
+}
+
+/// The attachment view key of `key`'s image at one mip and layer, by the rule the backing claim
+/// holds a proven target to (`Images::backing_incarnation`): the layer is forced to 0 for a 3D
+/// image, the mip must be below `levels` and the layer below `layers`; anything else refuses
+/// `backing_view_unknown`. The only public form of the key: a caller cannot build one the claim refuses.
+#[allow(dead_code)] // C2-W's `target_of` calls it
+pub(in crate::gpu) fn checked_attachment_view_key(key: &ImageKey, format: vk::Format, mip: u32, layer: u32) -> Result<ViewKey, BackingRefusal> {
+    if mip >= key.levels || layer >= key.layers {
+        return Err(BackingRefusal::ViewUnknown);
+    }
+    Ok(attachment_view_key(format, mip, if key.ty3d { 0 } else { layer }))
 }
 
 /// One counter for backing incarnations, joins (`BackingStamp::binding`) and revocations: 0 is
@@ -8436,8 +8474,7 @@ impl Images {
         let img = self.map.get(&t.key).ok_or(BackingRefusal::ViewUnknown)?;
         let view = *img.views.get(&t.view_key).ok_or(BackingRefusal::ViewUnknown)?;
         // (`target_of` clamps the mip and layer; the view must be the one they name.)
-        let layer = if t.key.ty3d { 0 } else { t.layer };
-        if t.mip >= t.key.levels || t.layer >= t.key.layers || attachment_view_key(t.view_key.0, t.mip, layer) != t.view_key {
+        if checked_attachment_view_key(&t.key, t.view_key.0, t.mip, t.layer)? != t.view_key {
             return Err(BackingRefusal::ViewUnknown);
         }
         let planes = t.planes.ok_or(BackingRefusal::PlanesUnchecked)?;

@@ -334,6 +334,25 @@ impl PartEmitter {
     }
 }
 
+/// Price the state commands through exactly the same visit used by PartEmitter.
+fn opener_budget(state: &State, previous: Option<&State>, caps: Capabilities, bindings: usize) -> defer::NativeBudget {
+    let mut words = bindings;
+    let calls = state.visit(previous, caps, |command| {
+        words += match command {
+            Command::Viewports(_) => 3,
+            Command::Scissors(_) => 2,
+            _ => 0,
+        };
+    });
+    defer::NativeBudget { ops: 4 + calls.recorded as usize, words }
+}
+
+#[derive(Clone, Copy)]
+pub(in crate::gpu::native_pass) struct RunBudget {
+    pub cold: defer::NativeBudget,
+    pub changed: defer::NativeBudget,
+}
+
 /// One run of a part as the emitter binds it: its graphics state and its prepared bindings.
 struct PartRun {
     state: State,
@@ -364,6 +383,27 @@ impl PartRecorder {
 
     /// The next run of the part, with the graphics state its first member binds.
     pub(in crate::gpu::native_pass) fn push(&mut self, state: State, run: PreparedRun) { self.runs.push(PartRun { state, run }); }
+
+    /// Bind, descriptors, push bases and index, followed by the actual state delta.
+    /// Price a cold cut from the same absolute run even if its first draw was skipped.
+    pub(in crate::gpu::native_pass) fn budget(&self, out: &mut Vec<RunBudget>) {
+        out.clear();
+        let caps = self.emitter.caps;
+        let slots = 2 + usize::from(caps.geometry_shader);
+        let mut previous = None;
+        for part in &self.runs {
+            let bindings = super::plan::run_words(slots, part.run.descriptors.items().len());
+            let cold = opener_budget(&part.state, None, caps, bindings);
+            let changed = previous.map_or(cold, |previous|
+                opener_budget(&part.state, Some(previous), caps, bindings));
+            out.push(RunBudget { cold, changed });
+            previous = Some(&part.state);
+        }
+    }
+
+    pub(in crate::gpu::native_pass) fn check_samples(&self, samples: vk::SampleCountFlags) -> bool {
+        self.runs.iter().all(|run| run.state.samples == samples)
+    }
 
     /// Records member `draw` of run `run` into `cb`: false, and nothing recorded, for a run the part does not have.
     ///

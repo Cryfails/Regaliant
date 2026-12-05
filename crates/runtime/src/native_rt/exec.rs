@@ -5108,6 +5108,39 @@ impl RecRef {
 /// unlike it, and members the executor ran as any dispatch.
 static ITEM_RUNS_X: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 
+/// A dispatch's groups when USE_THREAD_DIMENSIONS (the initiator's bit 5) gives its sizes in
+/// threads: rounded up to whole groups of `local`, as main's renderer does. Before 2026-12-05
+/// native ran them as groups, `local` times too many (the title's buffer fills 64 times: their
+/// stores past the buffer's records dropped, the GPU's time not; NATIVE-FINDINGS.md 2026-12-05).
+/// A size that is not whole groups runs its last group's lanes past it, as in main's renderer, and
+/// is logged; an indirect one's arguments are read as groups (not converted yet), logged too.
+fn thread_groups(hash: u64, groups: Groups, local: [u32; 3], initiator: u32) -> Groups {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    static N: [AtomicU64; 3] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
+    static SEEN: parking_lot::Mutex<Option<std::collections::HashSet<(u64, [u32; 3], u8)>>> = parking_lot::Mutex::new(None);
+    let (out, kind, threads) = match groups {
+        Groups::Direct(t) => {
+            let partial = (0..3).any(|k| t[k] % local[k].max(1) != 0);
+            (Groups::Direct([0, 1, 2].map(|k| t[k].div_ceil(local[k].max(1)))), partial as u8, t)
+        }
+        Groups::Indirect(_) => (groups, 2, [0; 3]),
+    };
+    let n = N[kind as usize].fetch_add(1, Relaxed) + 1;
+    let first = {
+        let mut g = SEEN.lock();
+        let m = g.get_or_insert_with(std::collections::HashSet::new);
+        m.len() < 32 && m.insert((hash, if kind == 1 { threads } else { [0; 3] }, kind))
+    };
+    if first {
+        match (kind, out) {
+            (2, _) => crate::warn!("native exec: program {hash:016x}'s indirect dispatch with its sizes in threads (initiator {initiator:#x}): its arguments read as groups, not converted ({n} so far)"),
+            (_, Groups::Direct(g)) => crate::info!("native exec: program {hash:016x} dispatched with its sizes in threads {threads:?}, run as {g:?} groups of {local:?} (initiator {initiator:#x}){}; {n} so far", if kind == 1 { ", its last group partial: the lanes past it run" } else { "" }),
+            _ => {}
+        }
+    }
+    out
+}
+
 /// What the item runs' members cost against whole dispatches, by stage (nanoseconds and counts):
 /// the records' thread's member and whole dispatch records, the walk's members and whole
 /// dispatches, the executor's (an op from its start, its snapshot's part with it).
@@ -7166,6 +7199,7 @@ impl Front {
         if !self.active() {
             return;
         }
+        let groups = if initiator & (1 << 5) != 0 { thread_groups(prog.hash, groups, local, initiator) } else { groups };
         // (A run's member right after its run's dispatch: only what is its own, `dispatch_member`.)
         let tm = Tick::now();
         if pre.member.is_some() && self.member_walk_ok(&pre, prog, local, rsrc2, initiator, groups) {

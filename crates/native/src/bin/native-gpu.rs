@@ -26,6 +26,11 @@
 //!   it ends; with `MiB held`, that much video memory held and written once (the rainbow fault
 //!   came in boots with the GPU ~25% busy from the user's programs, ~1.1 GB of video memory
 //!   theirs, NATIVE-FINDINGS.md 2026-12-04 evening).
+//! - `gather-bw [pages] [reps]` (diagnosis): the write-back gather's speed into imported host
+//!   memory (`rdna::kernels::native_wb_gather`, every dword of `pages` pages marked), against a
+//!   copy by the transfer path of the same bytes, whole and page by page, and the gather into a
+//!   write-combined buffer: what the turn's ~26 MB of write-backs a flip could take (NATIVE-
+//!   FINDINGS.md 2026-12-05).
 //! - `image-test`: the executor's images: several formats, levels, layers
 //!   and a 3D image written level by level and read back.
 //! - `mark-time --hash <h> [--limit <s>] [--forms a,b] [<game folder>]`: the compute program
@@ -66,6 +71,7 @@ fn main() {
             gpu_load(pct, secs, groups, period, each, hold)
         }
         "mark-time" => mark_time(args.collect(), &cwd),
+        "gather-bw" => gather_bw(args.next().and_then(|v| v.parse().ok()).unwrap_or(1024), args.next().and_then(|v| v.parse().ok()).unwrap_or(20)),
         _ => {
             eprintln!("native-gpu compile-time [--every N] [<game folder>]");
             std::process::exit(2);
@@ -926,4 +932,152 @@ fn cross_lane_census(args: Vec<String>) {
     for (kind, (all, with, n)) in by {
         println!("kind {kind}: {all} programs, {with} with cross-lane instructions ({n} instructions)");
     }
+}
+
+/// `gather-bw`: see the module's comment. Each form `reps` times in one command buffer (the marks
+/// set again before each gather), timed by the wall clock around the submission, an empty one's
+/// time taken off.
+fn gather_bw(pages: u32, reps: u32) {
+    use ash::vk;
+    use rdna::kernels as k;
+    let gpu = match native::gpu::Gpu::new() {
+        Ok(g) => g,
+        Err(e) => {
+            eprintln!("native-gpu: {e}");
+            std::process::exit(1);
+        }
+    };
+    println!("device: {}; {pages} pages ({} MiB), {reps} times a form", gpu.name, pages as u64 * 4096 >> 20);
+    let bytes = pages as u64 * 4096;
+    let src = gpu.buffer(bytes, false).expect("source");
+    // (The destination: host memory imported, as guest memory is.)
+    let layout = std::alloc::Layout::from_size_align(bytes as usize, 1 << 16).expect("layout");
+    let host = unsafe { std::alloc::alloc_zeroed(layout) };
+    let dst = gpu.import_host(host as u64, bytes).expect("import");
+    let wc = gpu.buffer(bytes, true).expect("write-combined buffer");
+    let marks_bytes = k::MARK_TOTAL_WORDS as u64 * 4;
+    let marks = gpu.buffer_usage(marks_bytes, false, vk::BufferUsageFlags::INDIRECT_BUFFER).expect("marks");
+    let records = 1024u32;
+    let ring_bytes = (k::WB_GATHER_HEADER_DWORDS as u64 + records as u64 * k::WB_GATHER_RECORD_DWORDS as u64 + k::WB_LANDED_N as u64) * 4;
+    let (ring, _) = gpu.buffer_cached(ring_bytes).expect("ring");
+    let wanted_bytes = k::MARK_SPAN_BYTES / 4096 / 8;
+    let wanted = gpu.buffer(wanted_bytes, true).expect("wanted");
+    let table_bytes = k::MARK_SPAN_BYTES / (16 << 10) * 8;
+    let table = gpu.buffer(table_bytes, true).expect("table");
+    let list = gpu.buffer(4 * (4 + pages as u64), true).expect("list");
+    unsafe {
+        std::ptr::write_bytes(ring.ptr, 0, ring_bytes as usize);
+        std::ptr::write_bytes(wanted.ptr, 0, wanted_bytes as usize);
+        std::ptr::write_bytes(table.ptr, 0, table_bytes as usize);
+        let l = list.ptr as *mut u32;
+        l.write(pages);
+        l.add(1).write(1);
+        l.add(2).write(1);
+        l.add(3).write(0);
+        for i in 0..pages {
+            l.add(4 + i as usize).write(i);
+        }
+    }
+    let set_table = |base: u64| unsafe {
+        let t = table.ptr as *mut u64;
+        for b in 0..(pages as usize).div_ceil(4) {
+            t.add(b).write(base + 16384 * b as u64);
+        }
+    };
+    let binds = [
+        rdna::translate::Binding { binding: 0, kind: rdna::translate::BindingKind::Marks },
+        rdna::translate::Binding { binding: 1, kind: rdna::translate::BindingKind::Debug },
+        rdna::translate::Binding { binding: 2, kind: rdna::translate::BindingKind::Gds },
+        rdna::translate::Binding { binding: 3, kind: rdna::translate::BindingKind::Watchdog },
+    ];
+    let (set_layout, pl) = gpu.module_layout(&binds).expect("layout");
+    let (_pool, set) = gpu.buffer_set(set_layout, &[(0, vk::DescriptorType::STORAGE_BUFFER, marks.buffer, marks.size), (1, vk::DescriptorType::STORAGE_BUFFER, ring.buffer, ring.size), (2, vk::DescriptorType::STORAGE_BUFFER, wanted.buffer, wanted.size), (3, vk::DescriptorType::STORAGE_BUFFER, table.buffer, table.size)]).expect("set");
+    let (pipe, _) = gpu.compute_pipeline(&k::native_wb_gather(), pl).expect("pipeline");
+    let full = |d: &ash::Device, cb: vk::CommandBuffer| unsafe {
+        let mb = [vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::MEMORY_WRITE).dst_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE)];
+        d.cmd_pipeline_barrier(cb, vk::PipelineStageFlags::ALL_COMMANDS, vk::PipelineStageFlags::ALL_COMMANDS, vk::DependencyFlags::empty(), &mb, &[], &[]);
+    };
+    // (The source filled, the marks zeroed and the list set.)
+    gpu.run(|d, cb| unsafe {
+        d.cmd_fill_buffer(cb, src.buffer, 0, vk::WHOLE_SIZE, 0x3f80_0001);
+        d.cmd_fill_buffer(cb, marks.buffer, 0, vk::WHOLE_SIZE, 0);
+        full(d, cb);
+        d.cmd_copy_buffer(cb, list.buffer, marks.buffer, &[vk::BufferCopy { src_offset: 0, dst_offset: k::MARK_LIST_AT as u64 * 4, size: 4 * (4 + pages as u64) }]);
+        full(d, cb);
+    }).expect("setup");
+    let time = |f: &dyn Fn(&ash::Device, vk::CommandBuffer)| -> f64 {
+        let mut best = f64::MAX;
+        for _ in 0..3 {
+            let t = std::time::Instant::now();
+            gpu.run(|d, cb| f(d, cb)).expect("run");
+            best = best.min(t.elapsed().as_secs_f64());
+        }
+        best
+    };
+    let empty = time(&|d, cb| {
+        for _ in 0..reps {
+            full(d, cb);
+        }
+    });
+    let report = |what: &str, t: f64| {
+        let each = (t - empty).max(0.0) / reps as f64;
+        println!("{what}: {:.1} us each, {:.2} GB/s", each * 1e6, bytes as f64 / each / 1e9);
+    };
+    let marks_words = pages as u64 * 32 * 4;
+    let gather = |d: &ash::Device, cb: vk::CommandBuffer| unsafe {
+        d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, pipe);
+        d.cmd_bind_descriptor_sets(cb, vk::PipelineBindPoint::COMPUTE, pl, 0, &[set, gpu.heap_set], &[]);
+        let pc: Vec<u8> = [records - 1, src.address as u32, (src.address >> 32) as u32, 0].iter().flat_map(|w| w.to_le_bytes()).collect();
+        d.cmd_push_constants(cb, pl, vk::ShaderStageFlags::COMPUTE, 0, &pc);
+        for _ in 0..reps {
+            d.cmd_fill_buffer(cb, marks.buffer, 0, marks_words, u32::MAX);
+            full(d, cb);
+            d.cmd_dispatch(cb, pages, 1, 1);
+            full(d, cb);
+        }
+    };
+    set_table(dst.address);
+    let marks_only = time(&|d, cb| unsafe {
+        for _ in 0..reps {
+            d.cmd_fill_buffer(cb, marks.buffer, 0, marks_words, u32::MAX);
+            full(d, cb);
+            full(d, cb);
+        }
+    });
+    let t = time(&gather);
+    let each = (t - marks_only).max(0.0) / reps as f64;
+    println!("gather into imported host memory: {:.1} us each, {:.2} GB/s (the marks' refill taken off: {:.1} us)", each * 1e6, bytes as f64 / each / 1e9, (marks_only - empty) / reps as f64 * 1e6);
+    let ok = unsafe { std::slice::from_raw_parts(host as *const u32, (bytes / 4) as usize) }.iter().all(|&w| w == 0x3f80_0001);
+    println!("  the destination holds the source: {ok}");
+    set_table(wc.address);
+    let t = time(&gather);
+    let each = (t - marks_only).max(0.0) / reps as f64;
+    println!("gather into a write-combined buffer: {:.1} us each, {:.2} GB/s", each * 1e6, bytes as f64 / each / 1e9);
+    let t = time(&|d, cb| unsafe {
+        for _ in 0..reps {
+            d.cmd_copy_buffer(cb, src.buffer, dst.buffer, &[vk::BufferCopy { src_offset: 0, dst_offset: 0, size: bytes }]);
+            full(d, cb);
+        }
+    });
+    report("copy into imported host memory, whole", t);
+    let regions: Vec<vk::BufferCopy> = (0..pages as u64).map(|p| vk::BufferCopy { src_offset: p * 4096, dst_offset: p * 4096, size: 4096 }).collect();
+    let t = time(&|d, cb| unsafe {
+        for _ in 0..reps {
+            d.cmd_copy_buffer(cb, src.buffer, dst.buffer, &regions);
+            full(d, cb);
+        }
+    });
+    report("copy into imported host memory, page by page", t);
+    let t = time(&|d, cb| unsafe {
+        for _ in 0..reps {
+            d.cmd_copy_buffer(cb, src.buffer, wc.buffer, &[vk::BufferCopy { src_offset: 0, dst_offset: 0, size: bytes }]);
+            full(d, cb);
+        }
+    });
+    report("copy into a write-combined buffer, whole", t);
+    unsafe {
+        gpu.device.destroy_pipeline(pipe, None);
+    }
+    gpu.free_buffer(dst);
+    unsafe { std::alloc::dealloc(host, layout) };
 }

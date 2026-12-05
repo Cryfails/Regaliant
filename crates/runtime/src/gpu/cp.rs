@@ -10790,9 +10790,10 @@ impl Cp {
                         _ => return Flow::Next,
                     }
                 }
-                let _keymap_old = if gate & super::native_pass::PACKET_WALKS != 0 {
-                    super::native_pass::packet::begin_keymap_old(at, opcode == op::DRAW_INDEX_INDIRECT && n == 4)
-                } else { None };
+                let (_keymap_old, _old_draw_time) = if gate & super::native_pass::PACKET_WALKS != 0 {
+                    let old = super::native_pass::packet::begin_keymap_old(at, opcode == op::DRAW_INDEX_INDIRECT && n == 4);
+                    (old, super::native_pass::report::wholepass::enter_old_draw(at))
+                } else { (None, None) };
                 match opcode {
                     op::DRAW_INDIRECT => ia(IA_PK),
                     op::DRAW_INDEX_INDIRECT => ia(IA_PK + 1),

@@ -191,7 +191,7 @@ fn capture(root: &Cb, table: u64) -> Arc<SpotPassCapture> {
         identity: id, set: Some([0; 80]), bind: Default::default(), stencil_address: None, targets: None, depth: None,
         colours: Default::default(), viewport: Some(ViewportBranch::Emitted(Some(viewport))),
         clear: ClearCapture { fills: Vec::new(), outcome: Some(ClearOutcome::NoOp), ..Default::default() },
-        calls: Vec::new(), optional_drawer_taken: Some(false), raster: None, fade_return: Some(0xa130c1), refusals: Vec::new(),
+        calls: Vec::new(), optional_drawer_taken: Some(false), raster: None, fade_return: Some(0xa130c1), refusals: Vec::new(), view: 0,
     })
 }
 

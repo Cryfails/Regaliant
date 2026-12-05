@@ -176,6 +176,7 @@ fn capture(who: Who) -> Arc<SpotPassCapture> {
         raster: None,
         fade_return: Some(0xa130c1),
         refusals: Vec::new(),
+        view: 0,
     })
 }
 

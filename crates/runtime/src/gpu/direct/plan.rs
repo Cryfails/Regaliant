@@ -4,7 +4,7 @@
 //! from the recipe rows, the stage's `Spec` and the saved write bits; nothing is inferred. A
 //! recipe this module cannot represent exactly refuses as `program_interface`.
 
-use super::bindings::{MAX_PTRS, MAX_READS, ResourceKind, ResourceWriteBits, SgprWord, Word, read_count};
+use super::bindings::{Descriptor, MAX_PTRS, MAX_READS, ResourceKind, SgprBlock, ResourceWriteBits, SgprWord, Word, read_count};
 use super::super::readers::PacketHeader;
 use super::part::{GS_USER_DATA, Refusal};
 use super::store::kinds::{self, StoreKinds};
@@ -108,12 +108,34 @@ pub(in crate::gpu::native_pass) struct LoweredResource {
     pub descriptor: Box<[Word]>,
 }
 
+/// How a stage reaches its SGPR block (`Spec::sgpr_pc`, `Spec::sgpr_ubo`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(in crate::gpu::native_pass) enum SgprIface {
+    /// A storage block over the whole ring, read from a base the stage's push constant gives: `pc` is
+    /// the byte offset in the push constant range, 0 for the vertex stage and 4 for the pixel stage.
+    Push { pc: u8 },
+    /// A uniform block (std140, `uvec4 data[]`) of its own range, bound at the stage's slot. No push constant.
+    Uniform,
+}
+
+impl SgprIface {
+    pub(in crate::gpu::native_pass) fn name(self) -> &'static str {
+        match self {
+            Self::Push { .. } => "push",
+            Self::Uniform => "uniform",
+        }
+    }
+
+    pub(in crate::gpu::native_pass) fn is_uniform(self) -> bool {
+        self == Self::Uniform
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(in crate::gpu::native_pass) struct LoweredStage {
     pub code_hash: u64,
     pub dwords: u16,
-    /// Byte offset in the push constant range: 0 for the vertex stage, 4 for the pixel stage.
-    pub sgpr_pc: u8,
+    pub iface: SgprIface,
     pub sgpr_binding: u32,
     pub user_count: u8,
     /// User words that descriptors and scalar loads depend on (Stage row `b`).
@@ -146,6 +168,57 @@ pub(in crate::gpu::native_pass) struct LoweredStage {
     pub sgpr_words: Box<[SgprWord]>,
     /// Guest reads one evaluation makes: the pointer chain and the grouped loads.
     pub reads: u16,
+}
+
+/// Dwords of one uniform block slot: std140 `uvec4`, so a uniform block's range is a multiple of 16 bytes.
+const UBO_QUAD_DWORDS: usize = 4;
+
+impl LoweredStage {
+    /// The bytes of the stage's block, rounded up to 16: the range of a uniform block's descriptor.
+    pub(in crate::gpu::native_pass) fn block_range(&self) -> u32 {
+        (u32::from(self.dwords) * 4).next_multiple_of(16)
+    }
+
+    /// Words the stage's block takes in the part's SGPR scratch. A uniform block takes whole
+    /// `uvec4`s, so its range ends inside the ring; a storage block takes its dwords.
+    pub(in crate::gpu::native_pass) fn block_words(&self) -> usize {
+        match self.iface {
+            SgprIface::Uniform => usize::from(self.dwords).next_multiple_of(UBO_QUAD_DWORDS),
+            SgprIface::Push { .. } => usize::from(self.dwords),
+        }
+    }
+
+    /// Where the stage's block starts in the scratch when `len` words are already there: a uniform
+    /// block starts on a multiple of `ubo_align` bytes (the ring's base is one too), a storage block
+    /// right after them.
+    pub(in crate::gpu::native_pass) fn block_start(&self, len: usize, ubo_align: u32) -> usize {
+        match self.iface {
+            SgprIface::Uniform => len.next_multiple_of((ubo_align as usize / 4).max(UBO_QUAD_DWORDS)),
+            SgprIface::Push { .. } => len,
+        }
+    }
+
+    /// The stage's SGPR descriptor when its block starts `start` words into the part's block.
+    pub(in crate::gpu::native_pass) fn sgpr_descriptor(&self, start: u32) -> Descriptor {
+        let block = match self.iface {
+            SgprIface::Uniform => SgprBlock { uniform: true, offset: start * 4, range: self.block_range() },
+            SgprIface::Push { .. } => SgprBlock::STORAGE,
+        };
+        Descriptor::Sgpr(self.sgpr_binding, block)
+    }
+
+    /// The dword the program's code base (low half) is stored at.
+    pub(in crate::gpu::native_pass) fn code_base(&self) -> Option<u16> {
+        self.words.iter().find(|word| word.src == Src::CodeBase { high: false }).map(|word| word.dst)
+    }
+
+    /// The load row of the stage's SGPR layout: `A7 STORE_LOWERED_SGPR`. `range` is the block's own
+    /// bytes rounded to 16 (a uniform descriptor's range).
+    pub(in crate::gpu::native_pass) fn layout_row(&self, program: u64, stage: &str) -> String {
+        format!("A7 STORE_LOWERED_SGPR prog={program:016x} stage={stage} iface={} binding={} dwords={} range={} code_base={} users={}",
+            self.iface.name(), self.sgpr_binding, self.dwords, self.block_range(),
+            self.code_base().map_or(-1, i32::from), self.user_count)
+    }
 }
 
 /// The stage order of the 7B draw facts (`reach.rs` `STAGES`). P3a lowers the vertex and pixel
@@ -272,9 +345,9 @@ fn kind_of(flags: u16, resource: u16) -> Option<Kind> {
 
 /// Lower one stage's rows. Everything the draw's descriptor and SGPR layout needs that the
 /// recipe cannot give exactly refuses as `program_interface`:
-/// a `dep_loads` translation, a uniform SGPR block, no push constant offset, a storage image or
-/// per-mip binding, a descriptor count other than one, and a recipe that disagrees with its spec
-/// or write bits.
+/// a `dep_loads` translation, a uniform SGPR block the head row does not mark or one with a push
+/// constant, a storage block with no push constant offset, a storage image or per-mip binding, a
+/// descriptor count other than one, and a recipe that disagrees with its spec or write bits.
 pub(in crate::gpu::native_pass) fn lower_stage(
     rows: &[RecipeRow], spec: &Spec, write_bits: Option<&[ResourceWriteBits]>, code_hash: u64,
 ) -> Result<LoweredStage, Refusal> {
@@ -292,13 +365,16 @@ pub(in crate::gpu::native_pass) fn lower_stage(
     if head.op != Stage || sgpr.op != Sgpr
         || user_count != u32::from(spec.user_sgprs) || user_count > tr::SGPR_DATA_USER
         || head.c > u32::from(u16::MAX)
-        // A uniform block is written as a storage buffer by the draw's sink.
-        || sgpr.flags != 0
-        // `prepare_run` needs the stage's own push constant offset.
-        || sgpr.b == NONE || sgpr.b != tr::sgpr_pc_offset(spec.stage)
     {
         return refuse();
     }
+    // A storage block needs the stage's own push constant offset (`prepare_run`). A uniform block has
+    // none, and the head row says the translator chose it (`sgpr_ubo` bit 0, the stage flags >> 8).
+    let iface = match (sgpr.flags, sgpr.b) {
+        (0, pc) if pc != NONE && pc == tr::sgpr_pc_offset(spec.stage) => SgprIface::Push { pc: pc as u8 },
+        (1, NONE) if matches!(head.flags >> 8, 1 | 3) => SgprIface::Uniform,
+        _ => return refuse(),
+    };
     let dwords = head.c as usize;
     let mut taken = vec![false; dwords];
     let mut words: Vec<SrcWord> = Vec::new();
@@ -410,7 +486,7 @@ pub(in crate::gpu::native_pass) fn lower_stage(
         .filter(|&word| u32::from(word) < user_count)
         .map(|word| word as u8);
     Ok(LoweredStage {
-        code_hash, dwords: head.c as u16, sgpr_pc: sgpr.b as u8, sgpr_binding: sgpr.a,
+        code_hash, dwords: head.c as u16, iface, sgpr_binding: sgpr.a,
         user_count: user_count as u8, user_mask: head.b, words: words.into(), pointers: pointers.into(),
         descriptors: u16::try_from(1 + outputs.len()).map_err(|_| Refusal::ProgramInterface)?,
         resources: outputs.into(),
@@ -468,6 +544,10 @@ pub(in crate::gpu::native_pass) fn lower(
     let written_resource = written(vertex) || pixel.is_some_and(|(input, _)| written(input));
     let vertex = stage(vertex)?;
     let pixel = pixel.map(|(input, word)| stage(input).map(|stage| (stage, word))).transpose()?;
+    // The pair has one pipeline layout, with a push constant range or without: the stages share an interface.
+    if pixel.as_ref().is_some_and(|(stage, _)| stage.iface.is_uniform() != vertex.iface.is_uniform()) {
+        return refuse();
+    }
     // A store the recipe cannot place counts like a written resource: unknown is never "no write".
     let unproven = |stage: &LoweredStage| !stage.stores.is_some_and(StoreKinds::no_address_stores);
     let writes_resource = written_resource || unproven(&vertex) || pixel.as_ref().is_some_and(|(stage, _)| unproven(stage));
@@ -645,21 +725,22 @@ pub(in crate::gpu::native_pass) const PUSH_WORDS: usize = array_words(2 * 4, 1);
 pub(in crate::gpu::native_pass) const STATE_WORDS_MAX: usize = array_words(VIEWPORT_BYTES, 1) + array_words(RECT_BYTES, 1);
 
 /// Words a run opener records besides its state: the bind, `d_run` descriptors (the SGPR block's
-/// and each resource's) and the push constants. The members after it in the run record none.
-pub(in crate::gpu::native_pass) const fn run_words(stage_count: usize, d_run: usize) -> usize {
-    bind_words(stage_count) + DESCRIPTOR_WORDS * d_run + PUSH_WORDS
+/// and each resource's) and, for a pair with a push interface, the push constants. A uniform pair
+/// (`SgprIface::Uniform`) records none. The members after the opener in the run record none.
+pub(in crate::gpu::native_pass) const fn run_words(stage_count: usize, d_run: usize, push: bool) -> usize {
+    bind_words(stage_count) + DESCRIPTOR_WORDS * d_run + if push { PUSH_WORDS } else { 0 }
 }
 
 /// Ops a run opener records besides its state commands and draws: bind, push descriptors, push
-/// constants and the index binding.
+/// constants (a push pair only) and the index binding.
 pub(in crate::gpu::native_pass) const OPENER_OPS: usize = 4;
 /// Ops of each member's draw.
 pub(in crate::gpu::native_pass) const DRAW_OPS: usize = 1;
 
 /// Ops of a run opener without its state commands. One push-descriptors op carries all the
 /// descriptors, so the count does not depend on `d_run`.
-pub(in crate::gpu::native_pass) const fn run_ops(_d_run: usize) -> usize {
-    OPENER_OPS
+pub(in crate::gpu::native_pass) const fn run_ops(_d_run: usize, push: bool) -> usize {
+    if push { OPENER_OPS } else { OPENER_OPS - 1 }
 }
 
 #[cfg(test)]
@@ -721,7 +802,7 @@ mod tests {
     #[test]
     fn a_recipe_lowers_to_its_exact_layout() {
         let lowered = lower_stage(&rows(), &spec('v', 4), Some(&bits()), 0x77).unwrap();
-        assert_eq!((lowered.code_hash, lowered.dwords, lowered.sgpr_pc, lowered.sgpr_binding), (0x77, 54, 0, 7));
+        assert_eq!((lowered.code_hash, lowered.dwords, lowered.iface, lowered.sgpr_binding), (0x77, 54, SgprIface::Push { pc: 0 }, 7));
         assert_eq!((lowered.user_count, lowered.user_mask, lowered.descriptors), (4, 0b0011, 3));
         assert_eq!(&*lowered.pointers, [PtrRef::UserPtr(0)]);
         let word = |dst| lowered.words.iter().find(|word| word.dst == dst).map(|word| word.src);
@@ -757,12 +838,108 @@ mod tests {
         let vs = StageInput { rows: &vertex, spec: &vs_spec, write_bits: Some(&[]), code_hash: 1 };
         let ps = StageInput { rows: &rows, spec: &pixel, write_bits: Some(&[]), code_hash: 2 };
         let lowered = lower(vs, Some((ps, 0x50))).unwrap();
-        assert_eq!(lowered.vertex.sgpr_pc, 0);
+        assert_eq!(lowered.vertex.iface, SgprIface::Push { pc: 0 });
         let (stage, word) = lowered.pixel.unwrap();
-        assert_eq!((stage.sgpr_pc, word, stage.descriptors, lowered.writes_resource), (4, 0x50, 1, false));
+        assert_eq!((stage.iface, word, stage.descriptors, lowered.writes_resource), (SgprIface::Push { pc: 4 }, 0x50, 1, false));
         // The vertex stage's offset on a pixel stage refuses.
         let wrong = StageInput { rows: &vertex, spec: &pixel, write_bits: Some(&[]), code_hash: 2 };
         assert_eq!(lower(vs, Some((wrong, 0))), Err(Refusal::ProgramInterface));
+    }
+
+    /// `rows()` as the translator saves a uniform block: the head row marks `sgpr_ubo`, no push constant.
+    fn uniform_rows() -> Vec<RecipeRow> {
+        let mut rows = rows();
+        rows[0].flags = VERTEX | 1 << 8;
+        rows[1].flags = 1;
+        rows[1].b = u32::MAX;
+        rows
+    }
+
+    #[test]
+    fn a_uniform_block_lowers_with_the_same_words_and_no_push_constant() {
+        let (storage, uniform) = (lower_stage(&rows(), &spec('v', 4), Some(&bits()), 0x77).unwrap(), lower_stage(&uniform_rows(), &spec('v', 4), Some(&bits()), 0x77).unwrap());
+        assert_eq!((storage.iface, uniform.iface), (SgprIface::Push { pc: 0 }, SgprIface::Uniform));
+        // Everything but the interface is the same: the words, the resources, the write facts.
+        assert_eq!(LoweredStage { iface: SgprIface::Push { pc: 0 }, ..uniform.clone() }, storage);
+        // sgpr_ubo 3 (the other value the translator takes for a uniform block) lowers too.
+        let mut three = uniform_rows();
+        three[0].flags = VERTEX | 3 << 8;
+        assert_eq!(lower_stage(&three, &spec('v', 4), Some(&bits()), 0x77).unwrap(), uniform);
+        // A pixel stage has no offset to check either.
+        let mut pixel = uniform_rows();
+        pixel[0].flags = 16 | 1 << 8;
+        assert_eq!(lower_stage(&pixel, &spec('f', 4), Some(&bits()), 0x77).unwrap().iface, SgprIface::Uniform);
+        // The uniform block is std140: 54 dwords are 216 bytes, 224 rounded up to 16, in 56 words.
+        assert_eq!((uniform.block_range(), uniform.block_words(), storage.block_words(), storage.code_base()), (224, 56, 54, Some(44)));
+        assert_eq!(uniform.layout_row(0xab, "vs"),
+            "A7 STORE_LOWERED_SGPR prog=00000000000000ab stage=vs iface=uniform binding=7 dwords=54 range=224 code_base=44 users=4");
+        assert_eq!(storage.layout_row(0xab, "fs"),
+            "A7 STORE_LOWERED_SGPR prog=00000000000000ab stage=fs iface=push binding=7 dwords=54 range=224 code_base=44 users=4");
+    }
+
+    #[test]
+    fn the_refusals_of_the_sgpr_interface_stand() {
+        let refused = |edit: &dyn Fn(&mut Vec<RecipeRow>), spec: &Spec, why: &str| {
+            let mut rows = uniform_rows();
+            edit(&mut rows);
+            assert_eq!(lower_stage(&rows, spec, Some(&bits()), 0), Err(Refusal::ProgramInterface), "{why}");
+        };
+        let good = spec('v', 4);
+        refused(&|rows| rows[1].flags = 2, &good, "a block flag past 1");
+        refused(&|rows| rows[1].flags = 0, &good, "a storage block without a push constant");
+        refused(&|rows| rows[1].b = 0, &good, "a uniform block with a push constant");
+        refused(&|rows| rows[1].b = 4, &good, "a uniform block with a pixel push constant");
+        refused(&|rows| rows[0].flags = VERTEX, &good, "a uniform block the head row does not mark");
+        refused(&|rows| rows[0].flags = VERTEX | 2 << 8, &good, "an sgpr_ubo value the translator does not take for a uniform block");
+        refused(&|rows| rows[0].flags = VERTEX | 4 << 8, &good, "an sgpr_ubo value past 3");
+        refused(&|rows| rows[0].flags = VERTEX | 1 << 8 | 1 << 12, &good, "an sgpr_ubo value past 3 with bit 0 set");
+        refused(&|_| (), &spec('v', 3), "a user count that differs from the spec, as before");
+        assert!(lower_stage(&uniform_rows(), &good, Some(&bits()), 0).is_ok());
+        // The storage block's own rules are as they were.
+        let mut storage = rows();
+        storage[0].flags = VERTEX | 1 << 8;
+        assert_eq!(lower_stage(&storage, &good, Some(&bits()), 0).unwrap().iface, SgprIface::Push { pc: 0 });
+        storage[1].b = 4;
+        assert_eq!(lower_stage(&storage, &good, Some(&bits()), 0), Err(Refusal::ProgramInterface));
+    }
+
+    #[test]
+    fn a_pair_of_uniform_stages_lowers_and_a_mixed_pair_refuses() {
+        let (vs_spec, ps_spec) = (spec('v', 4), spec('f', 4));
+        let mut pixel_uniform = uniform_rows();
+        pixel_uniform[0].flags = 16 | 1 << 8;
+        let mut pixel_push = rows();
+        pixel_push[0].flags = 16;
+        pixel_push[1].b = 4;
+        let bits = bits();
+        let pair = |vs_rows: &[RecipeRow], ps_rows: &[RecipeRow]| {
+            let vs = StageInput { rows: vs_rows, spec: &vs_spec, write_bits: Some(&bits), code_hash: 1 };
+            lower(vs, Some((StageInput { rows: ps_rows, spec: &ps_spec, write_bits: Some(&bits), code_hash: 2 }, 0x50)))
+        };
+        let both = pair(&uniform_rows(), &pixel_uniform).unwrap();
+        assert_eq!((both.vertex.iface, both.pixel.as_ref().unwrap().0.iface), (SgprIface::Uniform, SgprIface::Uniform));
+        let push_pair = pair(&rows(), &pixel_push).unwrap();
+        assert_eq!((push_pair.vertex.iface, push_pair.pixel.as_ref().unwrap().0.iface), (SgprIface::Push { pc: 0 }, SgprIface::Push { pc: 4 }));
+        // A pair has one pipeline layout, with a push constant range or without: a pair that mixes refuses.
+        assert_eq!(pair(&uniform_rows(), &pixel_push), Err(Refusal::ProgramInterface));
+        assert_eq!(pair(&rows(), &pixel_uniform), Err(Refusal::ProgramInterface));
+        // A vertex-only uniform pair is a pair.
+        let vs = StageInput { rows: &uniform_rows(), spec: &vs_spec, write_bits: Some(&bits), code_hash: 1 };
+        assert!(lower(vs, None).is_ok());
+    }
+
+    #[test]
+    fn blocks_start_aligned_and_a_uniform_descriptor_carries_its_offset_and_range() {
+        let uniform = lower_stage(&uniform_rows(), &spec('v', 4), Some(&bits()), 0).unwrap();
+        let storage = lower_stage(&rows(), &spec('v', 4), Some(&bits()), 0).unwrap();
+        // A uniform block starts on a multiple of the ubo alignment (64 bytes: 16 words), a storage block where the last ended.
+        assert_eq!((uniform.block_start(0, 64), uniform.block_start(1, 64), uniform.block_start(16, 64), uniform.block_start(17, 64)), (0, 16, 16, 32));
+        assert_eq!((uniform.block_start(3, 16), uniform.block_start(5, 4)), (4, 8), "never under a uvec4");
+        assert_eq!((storage.block_start(17, 64), storage.block_start(3, 256)), (17, 3));
+        let Descriptor::Sgpr(binding, block) = uniform.sgpr_descriptor(16) else { panic!() };
+        assert_eq!((binding, block), (7, SgprBlock { uniform: true, offset: 64, range: 224 }));
+        let Descriptor::Sgpr(binding, block) = storage.sgpr_descriptor(16) else { panic!() };
+        assert_eq!((binding, block), (7, SgprBlock::STORAGE));
     }
 
     #[test]
@@ -885,7 +1062,7 @@ mod tests {
         assert!(defer::push_descriptors(cbs[0], vk::PipelineBindPoint::GRAPHICS, vk::PipelineLayout::null(), 0, &writes));
         let before_push = fill();
         let bind_and_descriptors = (before_state.1 - before.1) + (before_push.1 - after_state.1);
-        assert_eq!(bind_and_descriptors, run_ops(4) - 2);
+        assert_eq!(bind_and_descriptors, run_ops(4, true) - 2);
         unsafe {
             device.cmd_push_constants(cbs[0], vk::PipelineLayout::null(),
                 vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT, 0, &[0; 8]);
@@ -893,7 +1070,9 @@ mod tests {
         let after = fill();
         assert_eq!(PUSH_WORDS, 1);
         assert_eq!(after.0 - before_push.0, PUSH_WORDS);
-        assert_eq!(after.0 - before.0, run_words(3, 4) + STATE_WORDS_MAX);
+        assert_eq!(after.0 - before.0, run_words(3, 4, true) + STATE_WORDS_MAX);
+        assert_eq!(run_words(3, 4, false), run_words(3, 4, true) - PUSH_WORDS, "a uniform pair records no push word");
+        assert_eq!(run_ops(4, false), run_ops(4, true) - 1, "a uniform pair records no push constants op");
         assert_eq!((array_words(0, 3), array_words(1, 0), array_words(1, 1), array_words(8, 1), array_words(9, 1)), (0, 0, 1, 1, 2));
         defer::abandon();
     }

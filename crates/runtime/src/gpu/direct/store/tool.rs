@@ -10,7 +10,7 @@ use crate::gpu::native_pass::direct::store_id::{
     semantic_ps_input_controls,
 };
 use rdna::translate::MrtSpec;
-use crate::gpu::{exec, trcache, vk as runtime_vk};
+use crate::gpu::{spirv_code, trcache, vk as runtime_vk};
 use ash::vk;
 use std::fs;
 use std::io;
@@ -23,6 +23,8 @@ pub(super) const PIXEL_INPUT_DIFFERS: &str = "pixel_input_differs";
 
 pub(crate) struct Request {
     build: bool,
+    /// `prepare`: make the store ready for play (driver key, every pair built and verified, completion record).
+    prepare: bool,
     input: PathBuf,
     store: PathBuf,
     family: Family,
@@ -30,22 +32,24 @@ pub(crate) struct Request {
 
 impl Request {
     pub(crate) fn parse(args: &mut impl Iterator<Item = String>) -> Result<Self, String> {
-        let usage = "usage: --native-objects build|reload <input> <store> <family>";
-        let build = match args.next().as_deref() {
-            Some("build") => true,
-            Some("reload") => false,
+        let usage = "usage: --native-objects build|reload <input> <store> <family> | prepare <input> <store>";
+        let (build, prepare) = match args.next().as_deref() {
+            Some("build") => (true, false),
+            Some("reload") => (false, false),
+            Some("prepare") => (false, true),
             _ => return Err(usage.into()),
         };
         let input = args.next().filter(|p| !p.is_empty() && !p.starts_with("--")).ok_or(usage)?.into();
         let store = args.next().filter(|p| !p.is_empty() && !p.starts_with("--")).ok_or(usage)?.into();
-        let family = args.next().ok_or(usage)?.parse()?;
-        Ok(Self { build, input, store, family })
+        // The prepare verb covers every family of the capture, so it takes none.
+        let family = if prepare { Family(0, 0) } else { args.next().ok_or(usage)?.parse()? };
+        Ok(Self { build, prepare, input, store, family })
     }
 }
 
 pub(super) struct Folder {
-    dir: PathBuf,
-    identity: String,
+    pub(super) dir: PathBuf,
+    pub(super) identity: String,
 }
 
 pub(super) struct ModuleIndex {
@@ -83,7 +87,7 @@ impl Folder {
         Program::read(input, id).map_err(ReloadError::Failed)
     }
 
-    fn binary_path(&self, id: u64, stage: &str) -> Result<PathBuf, String> {
+    pub(super) fn binary_path(&self, id: u64, stage: &str) -> Result<PathBuf, String> {
         let driver = checksum(self.identity.as_bytes());
         child(&self.dir, format!("{id:016x}-{stage}-{driver:016x}.bin"))
     }
@@ -93,12 +97,12 @@ impl Folder {
         child(&self.dir, format!("{id:016x}-{stage}-{driver:016x}.spv"))
     }
 
-    fn index_path(&self, id: u64) -> Result<PathBuf, String> {
+    pub(super) fn index_path(&self, id: u64) -> Result<PathBuf, String> {
         let driver = checksum(self.identity.as_bytes());
         child(&self.dir, format!("{id:016x}-{driver:016x}.index"))
     }
 
-    fn publish_modules(&self, id: u64, program: &Program, modules: Modules, source: &Sources) -> Result<(), String> {
+    pub(super) fn publish_modules(&self, id: u64, program: &Program, modules: Modules, source: &Sources) -> Result<(), String> {
         let save = |stage, words: &[u32]| {
             let bytes: Vec<_> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
             atomic_write(&self.module_path(id, stage)?, &bytes).map_err(|e| e.to_string())
@@ -152,7 +156,7 @@ impl Folder {
         Ok(ModuleIndex { modules: Modules { vs_hash, fs }, ids })
     }
 
-    fn read(&self, id: u64, headers: Headers) -> Result<Binaries, ReloadError> {
+    pub(super) fn read(&self, id: u64, headers: Headers) -> Result<Binaries, ReloadError> {
         let read = |stage, header| {
             let path = self.binary_path(id, stage).map_err(ReloadError::Failed)?;
             match fs::symlink_metadata(&path) {
@@ -178,7 +182,7 @@ impl Folder {
         Ok(Binaries { vs, fs, recipes: Recipes { vs: vs_rows, fs: fs_rows } })
     }
 
-    fn write_pair(&self, id: u64, headers: Headers, binaries: Binaries) -> Result<(), String> {
+    pub(super) fn write_pair(&self, id: u64, headers: Headers, binaries: Binaries) -> Result<(), String> {
         fs::create_dir_all(&self.dir).map_err(|e| e.to_string())?;
         let pixel = match (headers.fs, binaries.fs.as_deref(), binaries.recipes.fs.as_deref()) {
             (Some(header), Some(fs), Some(rows)) => Some((header, fs, rows)),
@@ -192,12 +196,12 @@ impl Folder {
         Ok(())
     }
 
-    fn publish_identity(&self) -> Result<(), String> {
+    pub(super) fn publish_identity(&self) -> Result<(), String> {
         let path = child(&self.dir, "identity.txt")?;
         atomic_write(&path, self.identity.as_bytes()).map_err(|e| e.to_string())
     }
 
-    fn lock_writer(&self) -> Result<fs::File, String> {
+    pub(super) fn lock_writer(&self) -> Result<fs::File, String> {
         use std::os::windows::io::AsRawHandle;
         use windows_sys::Win32::Storage::FileSystem::{LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY, LockFileEx};
         use windows_sys::Win32::System::IO::OVERLAPPED;
@@ -231,7 +235,7 @@ pub(super) enum ReloadError {
 }
 
 impl ReloadError {
-    fn result(&self) -> String {
+    pub(super) fn result(&self) -> String {
         match self {
             Self::Missing => "failed:missing".into(),
             Self::Version(_) => "failed:binary_version".into(),
@@ -291,7 +295,7 @@ fn hex_id(text: &str) -> Option<u64> {
     (text.len() == 16).then(|| u64::from_str_radix(text, 16).ok()).flatten()
 }
 
-type Programs = Vec<(PairRow, Program)>;
+pub(super) type Programs = Vec<(PairRow, Program)>;
 
 pub(super) fn read_program(input: &Path, row: &PairRow) -> Result<Program, String> {
     canonical_row(Program::read(input, row.id)?, row)
@@ -380,7 +384,7 @@ pub(super) fn canonical_program(mut program: Program) -> Result<Program, String>
     Ok(program)
 }
 
-fn coalesce(programs: Programs) -> Result<Programs, String> {
+pub(super) fn coalesce(programs: Programs) -> Result<Programs, String> {
     use std::collections::{BTreeMap, btree_map::Entry};
 
     let mut by_pair = BTreeMap::<u64, (PairRow, Program)>::new();
@@ -430,11 +434,24 @@ fn coalesce(programs: Programs) -> Result<Programs, String> {
     Ok(by_pair.into_values().collect())
 }
 
-type CaptureIds = std::collections::BTreeMap<u64, Vec<u64>>;
+pub(super) type CaptureIds = std::collections::BTreeMap<u64, Vec<u64>>;
 
 fn load_programs(input: &Path, family: Family, reload: Option<&Folder>) -> Result<(Programs, CaptureIds), String> {
     let manifest = Manifest::read(input)?;
     let extra = Manifest::read_misses(input)?;
+    load_programs_with(
+        input, &manifest, &extra, family, reload,
+        &mut |line| println!("{line}"),
+        &mut |id, reason| eprintln!("A7 PROGRAM_REFUSED prog={id:016x} reason={reason}"),
+    )
+}
+
+/// `load_programs` over manifests the caller already read. `say` gets the PROGRAMS row; `refused` each
+/// pair the build refuses, by capture id and reason.
+pub(super) fn load_programs_with(
+    input: &Path, manifest: &Manifest, extra: &Manifest, family: Family, reload: Option<&Folder>,
+    say: &mut dyn FnMut(&str), refused: &mut dyn FnMut(u64, &str),
+) -> Result<(Programs, CaptureIds), String> {
     let original = manifest.complete(family)?;
     let mut selected = std::collections::BTreeMap::new();
     for row in extra.pairs.get(&family).into_iter().flatten().chain(original) {
@@ -458,7 +475,7 @@ fn load_programs(input: &Path, family: Family, reload: Option<&Folder>) -> Resul
             Ok(program) => good.push((row.clone(), program)),
             Err(ReloadError::Version(found)) => return Err(super::startup::version_warning(row.id, found)),
             Err(ReloadError::Failed(reason)) => {
-                eprintln!("A7 PROGRAM_REFUSED prog={:016x} reason={reason}", row.id);
+                refused(row.id, &reason);
                 missing.push(format!("{:016x}", row.id));
                 stopped |= refusal_stops_build(&reason);
             }
@@ -480,7 +497,7 @@ fn load_programs(input: &Path, family: Family, reload: Option<&Folder>) -> Resul
     }
     let line = format!("A7 PROGRAMS expected={} found={} missing={missing_ids} store_ids={} unformed={unformed}",
         rows.len(), good.len(), ids.len());
-    println!("{line}");
+    say(&line);
     if stopped || good.is_empty() {
         return Err(line);
     }
@@ -616,8 +633,41 @@ fn compile(
     c: &runtime_vk::Ctx, d: &Device, folder: &Folder,
     programs: &[(PairRow, Program)], measure: bool,
 ) -> Result<(), String> {
-    let sources = check_sources(programs, |line| println!("{line}"), |line| eprintln!("{line}"))?;
-    let nonce = measure.then(exec::fresh_module_nonce);
+    compile_sink(c, d, folder, programs, measure, &mut |line| println!("{line}"), &mut |line| eprintln!("{line}"))
+}
+
+/// `compile` with its rows sent to the caller: `out` for the build rows, `err` for the refusals.
+pub(super) fn compile_sink(
+    c: &runtime_vk::Ctx, d: &Device, folder: &Folder,
+    programs: &[(PairRow, Program)], measure: bool,
+    out: &mut dyn FnMut(&str), err: &mut dyn FnMut(&str),
+) -> Result<(), String> {
+    let mut first = |source: &Sources, program: &Program, modules: Modules| {
+        let id = program.id();
+        let headers = Headers::new(c, program, modules);
+        let (objects, create_us) = source.create(c, d, program, headers).map_err(|e| format!("shader create {id:016x}: {e}"))?;
+        let binaries = objects.binaries(&source.recipes).map_err(|e| format!("shader binary {id:016x}: {e}"))?;
+        Ok((headers, binaries, create_us))
+    };
+    let mut again = |source: &Sources, program: &Program| {
+        source.create(c, d, program, Headers::new(c, program, source.modules())).map(|(_, create_us)| create_us)
+    };
+    compile_with(folder, programs, measure, out, err, &mut first, &mut again)
+}
+
+/// The compile pass with the two device calls handed in: `create` makes a pair's objects from its SPIR-V
+/// and reads their binaries, `recreate` makes them again from the nonce-marked SPIR-V. Only `measure` runs
+/// the second pass, so only it adds a second set of SPIR-V objects.
+pub(super) fn compile_with(
+    folder: &Folder, programs: &[(PairRow, Program)], measure: bool,
+    out: &mut dyn FnMut(&str), err: &mut dyn FnMut(&str),
+    create: &mut dyn FnMut(&Sources, &Program, Modules) -> Result<(Headers, Binaries, u128), String>,
+    recreate: &mut dyn FnMut(&Sources, &Program) -> Result<u128, vk::Result>,
+) -> Result<(), String> {
+    let sources = check_sources(programs, |line| out(line), |line| err(line))?;
+    // From the first write on, no completion record may claim this folder is whole.
+    super::ready::remove_record(&folder.dir)?;
+    let nonce = measure.then(spirv_code::fresh_module_nonce);
     let mut translate_total = 0;
     let mut create_total = 0;
     let mut nonce_total = 0;
@@ -625,18 +675,16 @@ fn compile(
     for ((row, program), source) in programs.iter().zip(&sources) {
         let id = program.id();
         let modules = source.modules();
-        let headers = Headers::new(c, program, modules);
-        println!("A7 STORE_INDEX capture={:016x} prog={id:016x} store_ids={}", row.id, super::native::encode(&program.store_ids));
+        out(&format!("A7 STORE_INDEX capture={:016x} prog={id:016x} store_ids={}", row.id, super::native::encode(&program.store_ids)));
         if let Some(ps) = &program.ps {
-            println!("A7 PS_INPUTS capture={:016x} prog={id:016x} inputs={}", row.id, ps_inputs_text(&ps.key_spec()?.ps_inputs));
+            out(&format!("A7 PS_INPUTS capture={:016x} prog={id:016x} inputs={}", row.id, ps_inputs_text(&ps.key_spec()?.ps_inputs)));
         }
-        let (objects, create_us) = source.create(c, d, program, headers).map_err(|e| format!("shader create {id:016x}: {e}"))?;
-        let binaries = objects.binaries(&source.recipes).map_err(|e| format!("shader binary {id:016x}: {e}"))?;
+        let (headers, binaries, create_us) = create(source, program, modules)?;
         translate_total += source.translate_us;
         create_total += create_us;
         let (vs_words, ps_words) = (source.vs.len(), source.fs.as_ref().map_or(0, Vec::len));
         if measure {
-            println!("A7 COLD prog={id:016x} vs_words={vs_words} ps_words={ps_words} translate_us={} create_us={create_us}", source.translate_us);
+            out(&format!("A7 COLD prog={id:016x} vs_words={vs_words} ps_words={ps_words} translate_us={} create_us={create_us}", source.translate_us));
         }
         sizes.push((id, binaries.vs.len(), binaries.fs.as_ref().map_or(0, Vec::len)));
         folder.write_pair(id, headers, binaries)?;
@@ -646,17 +694,15 @@ fn compile(
     if let Some(nonce) = nonce {
         for ((row, program), mut source) in programs.iter().zip(sources) {
             source.nonce(nonce);
-            let (_, create_us) = source.create(c, d, program, Headers::new(c, program, source.modules()))
-                .map_err(|e| format!("nonce shader create {:016x}: {e}", row.id))?;
-            nonce_total += create_us;
+            nonce_total += recreate(&source, program).map_err(|e| format!("nonce shader create {:016x}: {e}", row.id))?;
         }
-        println!("A7 COLD total programs={} translate_us={translate_total} create_us={create_total} nonce_create_us={nonce_total}", programs.len());
+        out(&format!("A7 COLD total programs={} translate_us={translate_total} create_us={create_total} nonce_create_us={nonce_total}", programs.len()));
         let mut total = 0;
         for (id, vs, fs) in sizes {
-            println!("A7 SIZE prog={id:016x} vs_bytes={vs} fs_bytes={fs}");
+            out(&format!("A7 SIZE prog={id:016x} vs_bytes={vs} fs_bytes={fs}"));
             total += vs + fs;
         }
-        println!("A7 SIZE total bytes={total}");
+        out(&format!("A7 SIZE total bytes={total}"));
     }
     Ok(())
 }
@@ -744,6 +790,42 @@ fn reload(c: &runtime_vk::Ctx, d: &Device, folder: &Folder, programs: Programs, 
         eprintln!("{error}");
     }
     first_failure.map_or(Ok(()), Err)
+}
+
+/// The device side of the store's ready check: builds a pair into the folder, and proves a built pair
+/// by reading it back, checking its recipes and having the driver create (then destroy) its objects.
+pub(super) struct VkBackend<'a> {
+    pub c: &'a runtime_vk::Ctx,
+    pub d: &'a Device,
+    pub folder: &'a Folder,
+    /// Print the build rows (the tool verb); the game keeps them quiet.
+    pub echo: bool,
+}
+
+impl super::ready::Backend for VkBackend<'_> {
+    fn build(&mut self, entry: &super::ready::Entry) -> Result<(), String> {
+        let echo = self.echo;
+        compile_sink(
+            self.c, self.d, self.folder, std::slice::from_ref(&entry.pair), super::ready::PREPARE_MEASURE,
+            &mut |line| if echo { println!("{line}") }, &mut |line| if echo { eprintln!("{line}") },
+        )
+    }
+
+    fn verify(&mut self, entry: &super::ready::Entry) -> Result<(), String> {
+        let program = &entry.pair.1;
+        let id = program.id();
+        let index = self.folder.modules(id, &entry.captures, program.ps.is_some()).map_err(|e| e.result())?;
+        if !index.accepts(program) {
+            return Err("failed:index_annotations".into());
+        }
+        let headers = Headers::new(self.c, program, index.modules);
+        let tally = std::cell::Cell::new((0, 0));
+        let attempted = attempt(self.folder, id, headers, |b| reload_check(program, b, &tally), |binaries| {
+            vulkan::load(self.c, self.d, program, headers, &binaries.vs, binaries.fs.as_deref())
+        });
+        // The objects the driver made are destroyed here; only the proof is kept.
+        attempted.result.map(|_| ()).map_err(|e| e.result())
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -836,6 +918,16 @@ fn run(request: Request, protected: &Path, default_store: &Path) -> Result<(), S
         println!("A7 DRIVER uuid={} version={} vendor={:x} device={:x} driver_version={:x} driver_id={}",
             id.uuid_hex(), id.binary_version, id.vendor, id.device, id.driver_version, id.driver_id);
         let folder = Folder::new(&store, &id)?;
+        if request.prepare {
+            let env = super::ready::Env {
+                folder: &folder, input: &input, live_key: id.key_text(), rebuild: true, gate: None,
+            };
+            let outcome = super::ready::run(&env, &mut VkBackend { c, d, folder: &folder, echo: true });
+            for row in &outcome.rows {
+                println!("{}", row.text);
+            }
+            return if outcome.ready { Ok(()) } else { Err(format!("A7 STORE_READY ready=0 reason={}", outcome.reason)) };
+        }
         let (programs, captures) = load_programs(&input, request.family, (!request.build).then_some(&folder))?;
         if request.build {
             let _lock = folder.lock_writer()?;
@@ -869,6 +961,7 @@ pub(crate) fn entry(request: Result<Request, String>, protected: &Path, default_
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::gpu::exec;
     use super::super::BinaryHeader;
     use super::super::tests::Temp;
 
@@ -878,7 +971,7 @@ mod tests {
         let translation = crate::gpu::shaders::translate_code_unkept(
             &stage.code, stage.code_hash, stage.key_spec().unwrap(),
         ).unwrap();
-        let module = exec::module_code_for_objects(&translation.out.spirv);
+        let module = spirv_code::module_code_for_objects(&translation.out.spirv);
         stage.spirv_hash = super::super::words_hash(&module) ^ u64::from(different_hash);
         stage.write_bits = (!bad_recipe).then(Vec::new);
         (program.flags, program.sgpr_pc, program.bindings) = exec::draw::a7_layout(&translation, None, program.push);
@@ -949,6 +1042,75 @@ mod tests {
         }
     }
 
+    fn buildable() -> (PairRow, Program) {
+        let mut program = super::super::tests::sample();
+        let stage = &mut program.vs;
+        let translation = crate::gpu::shaders::translate_code_unkept(
+            &stage.code, stage.code_hash, stage.key_spec().unwrap(),
+        ).unwrap();
+        stage.spirv_hash = super::super::words_hash(&spirv_code::module_code_for_objects(&translation.out.spirv));
+        stage.write_bits = Some(Vec::new());
+        (program.flags, program.sgpr_pc, program.bindings) = exec::draw::a7_layout(&translation, None, program.push);
+        let row = PairRow { id: program.id(), vs: program.vs.id(), ps: None, draws: 1, store_ids: program.store_ids.clone() };
+        (row, program)
+    }
+
+    #[test]
+    fn only_a_measured_compile_makes_a_second_set_of_spirv_objects_and_every_compile_drops_the_record() {
+        use std::cell::Cell;
+        let root = Temp::new();
+        let folder = Folder::new(&root.0, &identity()).unwrap();
+        fs::create_dir_all(&folder.dir).unwrap();
+        let record = folder.dir.join(super::super::ready::RECORD_FILE);
+        let programs = [buildable()];
+        let (first, again) = (Cell::new(0), Cell::new(0));
+        let mut rows = Vec::new();
+        let mut compile = |measure: bool| {
+            fs::write(&record, "an old claim").unwrap();
+            let head = BinaryHeader { stage: 1, next_stage: 0, spirv_hash: 8, bindings_hash: 9, subgroup_size: 32, ps_facts: PsFacts::default() };
+            compile_with(&folder, &programs, measure, &mut |line| rows.push(line.to_owned()), &mut |_| {},
+                &mut |_, _, _| { first.set(first.get() + 1); Ok((Headers { vs: head, fs: None }, binary(7), 5)) },
+                &mut |_, _| { again.set(again.get() + 1); Ok(3) })
+        };
+        // The prepare flow's setting: one SPIR-V object set per program, no nonce pass, no cold-timing rows.
+        compile(super::super::ready::PREPARE_MEASURE).unwrap();
+        assert_eq!((first.get(), again.get()), (1, 0));
+        assert!(!record.exists(), "a build can never leave a stale completion record");
+        compile(true).unwrap();
+        assert_eq!((first.get(), again.get()), (2, 1));
+        assert!(!record.exists());
+        assert!(rows.iter().any(|row| row.starts_with("A7 COLD total programs=1 ")), "{rows:?}");
+        assert_eq!(rows.iter().filter(|row| row.starts_with("A7 COLD total")).count(), 1);
+        assert!(folder.read(programs[0].1.id(), Headers { vs: BinaryHeader { stage: 1, next_stage: 0, spirv_hash: 8, bindings_hash: 9, subgroup_size: 32, ps_facts: PsFacts::default() }, fs: None }).is_ok());
+    }
+
+    #[test]
+    fn a_compile_that_stops_before_its_first_write_leaves_the_record() {
+        let root = Temp::new();
+        let folder = Folder::new(&root.0, &identity()).unwrap();
+        fs::create_dir_all(&folder.dir).unwrap();
+        let record = folder.dir.join(super::super::ready::RECORD_FILE);
+        fs::write(&record, "claim").unwrap();
+        let (row, mut program) = buildable();
+        program.vs.spirv_hash ^= 1;
+        let result = compile_with(&folder, &[(row, program)], false, &mut |_| {}, &mut |_| {},
+            &mut |_, _, _| panic!("created"), &mut |_, _| panic!("recreated"));
+        assert!(result.is_err());
+        assert!(record.exists(), "nothing was written, so the record still tells the truth");
+    }
+
+    #[test]
+    fn the_prepare_verb_takes_an_input_and_a_store_but_no_family() {
+        let parse = |args: &[&str]| Request::parse(&mut args.iter().map(|a| a.to_string()));
+        let request = parse(&["prepare", "in", "out"]).ok().unwrap();
+        assert!(request.prepare && !request.build);
+        assert_eq!((request.input, request.store), (PathBuf::from("in"), PathBuf::from("out")));
+        assert!(parse(&["prepare", "in"]).is_err());
+        assert!(parse(&["reload", "in", "out"]).is_err());
+        let request = parse(&["build", "in", "out", "0x1:2"]).ok().unwrap();
+        assert!(request.build && !request.prepare);
+    }
+
     #[test]
     fn intact_b002_is_refused_before_validation_and_the_loader() {
         use super::super::{BINARY_MAGIC_V2, Bytes, put_bytes, put_u32, put_u64, seal};
@@ -1015,7 +1177,7 @@ mod tests {
         (program.flags, program.sgpr_pc, program.bindings) = exec::draw::a7_layout(&vs, Some(&fs), false);
         for (stage, t) in [(&mut program.vs, vs), (&mut ps, fs)] {
             stage.write_bits = Some(Vec::new());
-            stage.spirv_hash = super::super::words_hash(&exec::module_code_for_objects(&t.out.spirv));
+            stage.spirv_hash = super::super::words_hash(&spirv_code::module_code_for_objects(&t.out.spirv));
         }
         program.ps = Some(ps);
         program
@@ -1038,7 +1200,7 @@ mod tests {
         let translated = crate::gpu::shaders::translate_code_unkept(
             &ps.code, ps.code_hash, ps.key_spec().unwrap(),
         ).unwrap();
-        exec::module_code_for_objects(&translated.out.spirv).into_owned()
+        spirv_code::module_code_for_objects(&translated.out.spirv).into_owned()
     }
 
     #[test]
@@ -1382,7 +1544,7 @@ mod tests {
         (program.flags, program.sgpr_pc, program.bindings) = exec::draw::a7_layout(&vs, Some(&fs), true);
         program.push = true;
         for (stage, t) in [(&mut program.vs, &vs), (&mut ps, &fs)] {
-            stage.spirv_hash = super::super::words_hash(&exec::module_code_for_objects(&t.out.spirv));
+            stage.spirv_hash = super::super::words_hash(&spirv_code::module_code_for_objects(&t.out.spirv));
             stage.write_bits = Some(t.plan.resources.iter().map(|r| {
                 assert_eq!(r.kind, rdna::analysis::ResKind::Buffer);
                 super::super::ResourceWriteBits { written: r.written, global: Some(false) }
@@ -1467,7 +1629,7 @@ mod tests {
         stage.code_hash = crate::gpu::shaders::hash_words(&code);
         stage.code = code;
         let translation = crate::gpu::shaders::translate_code_unkept(&stage.code, stage.code_hash, stage.key_spec().unwrap()).unwrap();
-        let module = exec::module_code_for_objects(&translation.out.spirv);
+        let module = spirv_code::module_code_for_objects(&translation.out.spirv);
         stage.spirv_hash = spirv_hash.unwrap_or_else(|| super::super::words_hash(&module));
         stage.write_bits = Some(Vec::new());
         (program.flags, program.sgpr_pc, program.bindings) = exec::draw::a7_layout(&translation, None, program.push);
@@ -1483,7 +1645,7 @@ mod tests {
 
     #[test]
     fn the_stores_record_leaves_the_translators_spirv_byte_equal() {
-        // `GOLDEN` is `words_hash` of the module `exec::module_code_for_objects` makes for these
+        // `GOLDEN` is `words_hash` of the module `spirv_code::module_code_for_objects` makes for these
         // programs, taken at d3b4c918 (before the store record existed). The sample is a lone
         // `s_endpgm`; the stores are dropped by the translator, so both modules are the same.
         const GOLDEN: u64 = 0xdf8844a491b31817;
@@ -1494,7 +1656,7 @@ mod tests {
         for (code, expected, count) in cases {
             let program = program_of(code.clone(), Some(GOLDEN));
             let direct = crate::gpu::shaders::translate_code_unkept(&code, program.vs.code_hash, program.vs.key_spec().unwrap()).unwrap();
-            let module = exec::module_code_for_objects(&direct.out.spirv).into_owned();
+            let module = spirv_code::module_code_for_objects(&direct.out.spirv).into_owned();
             assert_eq!(super::super::words_hash(&module), GOLDEN, "the translation changed");
             let checked = Sources::check(&program).unwrap();
             assert!(checked.hashes_match, "the saved hash is the one from before the change");
@@ -1682,7 +1844,7 @@ mod tests {
         assert!(!output.exists(), "use a fresh B005 store folder");
         let reference_before = existing(&reference);
         for build in [true, false] {
-            run(Request { build, input: input.clone(), store: output.clone(), family }, &cache, &cache).unwrap();
+            run(Request { build, prepare: false, input: input.clone(), store: output.clone(), family }, &cache, &cache).unwrap();
         }
 
         let identity = Identity::query(runtime_vk::ctx());
@@ -1711,7 +1873,7 @@ mod tests {
                 ("fs", captured.ps.as_ref().unwrap(), loaded.recipes.fs.as_deref().unwrap()),
             ] {
                 let translation = crate::gpu::shaders::translate_code_unkept(&stage.code, stage.code_hash, stage.key_spec().unwrap()).unwrap();
-                let words = exec::module_code_for_objects(&translation.out.spirv);
+                let words = spirv_code::module_code_for_objects(&translation.out.spirv);
                 let hash = super::super::words_hash(&words);
                 // B004 stores opaque driver binaries. Reproduce its input and bind the
                 // reproduction to the hash in the checksummed B004 envelope.
@@ -1738,7 +1900,7 @@ mod tests {
 
     fn identity() -> Identity {
         Identity {
-            uuid: [0x1a; 16], binary_version: 11, vendor: 2, device: 3,
+            device_uuid: [0x2b; 16], uuid: [0x1a; 16], binary_version: 11, vendor: 2, device: 3,
             driver_version: 4, driver_id: 5, driver_info: "fake".into(),
             pipeline_cache_uuid: [0; 16], max_reconvergence: false, nan_preserve: false, nan_preserve_widths: 0,
         }

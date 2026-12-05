@@ -7,10 +7,10 @@ use ash::vk;
 
 use super::derive::{DerivedRun, Index, ProgramShape, card};
 use super::part::Refusal;
-use super::plan::{LoweredStage, PtrRef};
+use super::plan::{LoweredStage, PtrRef, SgprIface};
 use super::record::{NotOwned, ROOT_SLOTS, RootSlot, StateRun, View};
 use super::shaders::GraphicsShaders;
-use crate::gpu::forward::PacketWord;
+use crate::gpu::forward::{LocalCause, PacketWord};
 use crate::mem::GuestCopyError;
 
 pub const MAX_PUSH: usize = 64;
@@ -42,9 +42,10 @@ pub trait ProgramSource {
 pub struct StagePlan<'a> {
     pub code_hash: u64,
     pub dwords: u16,
-    /// Byte offset in the two-dword push constant range, 0 for VS, 4 for FS.
-    pub sgpr_pc: u8,
-    /// Binding for the whole storage ring in the program's push set.
+    /// A push stage: its byte offset in the two-dword push constant range, 0 for VS, 4 for FS. A
+    /// uniform stage: its own range of the ring, no push constant.
+    pub iface: SgprIface,
+    /// Binding of the stage's SGPR block in the program's push set.
     pub sgpr_binding: u32,
     pub words: &'a [SgprWord],
     pub resources: &'a [ResourceRead],
@@ -162,9 +163,24 @@ pub trait ResourceResolver {
     }
 }
 
+/// How an SGPR descriptor binds the ring: a storage block is the whole ring (the stage reads from a
+/// pushed base); a uniform block is its own range, `offset` bytes past the part's block base.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(in crate::gpu::native_pass) struct SgprBlock {
+    pub uniform: bool,
+    /// Bytes from the part's block base (uniform only).
+    pub offset: u32,
+    /// Bytes of the block rounded up to 16 (uniform only).
+    pub range: u32,
+}
+
+impl SgprBlock {
+    pub const STORAGE: Self = Self { uniform: false, offset: 0, range: 0 };
+}
+
 #[derive(Clone, Copy)]
 pub(in crate::gpu::native_pass) enum Descriptor {
-    Sgpr(u32),
+    Sgpr(u32, SgprBlock),
     Buffer(u32, vk::DescriptorBufferInfo),
     Image(u32, ResolvedView),
     Sampler(u32, vk::Sampler),
@@ -173,11 +189,12 @@ pub(in crate::gpu::native_pass) enum Descriptor {
 impl Descriptor {
     pub fn binding(self) -> u32 {
         match self {
-            Self::Sgpr(i) | Self::Buffer(i, _) | Self::Image(i, _) | Self::Sampler(i, _) => i,
+            Self::Sgpr(i, _) | Self::Buffer(i, _) | Self::Image(i, _) | Self::Sampler(i, _) => i,
         }
     }
 }
 
+#[derive(Clone)]
 pub(in crate::gpu::native_pass) struct Descriptors {
     words: [Descriptor; MAX_PUSH],
     len: usize,
@@ -186,7 +203,7 @@ pub(in crate::gpu::native_pass) struct Descriptors {
 impl Descriptors {
     pub fn new() -> Self {
         Self {
-            words: [Descriptor::Sgpr(0); MAX_PUSH],
+            words: [Descriptor::Sgpr(0, SgprBlock::STORAGE); MAX_PUSH],
             len: 0,
         }
     }
@@ -276,10 +293,11 @@ pub(super) fn lower_stage(
     stage: StagePlan<'_>,
     resolver: &impl ResourceResolver,
     words: &mut [u32],
+    block: SgprBlock,
     descs: &mut Descriptors,
     limit: usize,
 ) -> Result<(), NotOwned> {
-    descs.push(Descriptor::Sgpr(stage.sgpr_binding), limit)?;
+    descs.push(Descriptor::Sgpr(stage.sgpr_binding, block), limit)?;
     for &SgprWord { src, dst } in stage.words {
         *words
             .get_mut(usize::from(dst))
@@ -395,11 +413,16 @@ pub(super) fn read_count<'a>(
 
 /// The guest's memory as the evaluator reads it. A failed read is a refusal, never a value.
 pub trait GuestWords {
-    /// A checked copy of the guest's bytes (`mem::copy_checked_walk` in game).
+    /// A checked copy of the guest's bytes (`mem::copy_checked_walk_current` in game: the old core's armed bit is ignored, a held page is refused).
     fn copy(&mut self, address: u64, out: &mut [u8]) -> Result<(), GuestCopyError>;
     /// What the forward layer says about the dword at `address` whose guest value is `guest`.
     /// `Unknown` when forwarding cannot serve on this thread.
     fn forwarded(&mut self, address: u64, guest: u32) -> PacketWord;
+    /// `forwarded`, with the cause of an `Unknown` that came from the thread's local copy, when the
+    /// answer can name one (a measuring tool's; the default names none).
+    fn forwarded_cause(&mut self, address: u64, guest: u32) -> (PacketWord, Option<LocalCause>) {
+        (self.forwarded(address, guest), None)
+    }
 }
 
 /// The game's memory and the forward layer's read-only view, for one part open: one mapping
@@ -412,15 +435,24 @@ impl Guest {
     pub fn new() -> Self {
         Self { generation: crate::mem::MAP_GEN.load(Acquire) }
     }
+
+    /// The same, under a generation taken earlier (the witness reads under its fill's).
+    pub fn at(generation: u64) -> Self {
+        Self { generation }
+    }
 }
 
 impl GuestWords for Guest {
     fn copy(&mut self, address: u64, out: &mut [u8]) -> Result<(), GuestCopyError> {
-        crate::mem::copy_checked_walk(address, out, self.generation)
+        crate::mem::copy_checked_walk_current(address, out, self.generation)
     }
 
     fn forwarded(&mut self, address: u64, guest: u32) -> PacketWord {
-        crate::gpu::forward::packet_word(address, guest)
+        crate::gpu::forward::packet_word_current(address, guest)
+    }
+
+    fn forwarded_cause(&mut self, address: u64, guest: u32) -> (PacketWord, Option<LocalCause>) {
+        crate::gpu::forward::packet_word_current_cause(address, guest)
     }
 }
 
@@ -532,7 +564,7 @@ macro_rules! tally {
 tally!(
     parts, runs, record_words, slot_reads, guest_reads, read_bytes, settle_calls, settle_ranges,
     forwarded, overlay_unknown, witness_reads, witness_refused, later_runs_refused, user_unsourced,
-    instance_varies, armed_pages, order_moved, order_reread, order_gate, refused,
+    instance_varies, held_pages, order_moved, order_reread, order_gate, refused,
 );
 
 /// The cause of the last part the settled source refused, for the `order_gate_cause=` field of the row.
@@ -636,13 +668,13 @@ pub(in crate::gpu::native_pass) fn render(out: &mut String, label: &str, armed: 
     let _ = writeln!(out, " refused_other={other}");
 }
 
-/// The refusal of a failed copy: nothing is ever read as a default. A table or fault miss and an
-/// armed page are `bind_read`; a mapping that moved is `bind_unknown`.
+/// The refusal of a failed copy: nothing is ever read as a default. A table or fault miss and a
+/// held page are `bind_read`; a mapping that moved is `bind_unknown`.
 pub fn copy_refusal(tally: &mut Tally, error: GuestCopyError) -> Refusal {
     match error {
         GuestCopyError::Table | GuestCopyError::Fault => Refusal::BindRead,
         GuestCopyError::Armed => {
-            tally.armed_pages += 1;
+            tally.held_pages += 1;
             Refusal::BindRead
         }
         GuestCopyError::Generation => Refusal::BindUnknown,
@@ -914,6 +946,8 @@ pub(in crate::gpu::native_pass::direct) mod tests {
         pub forward: HashMap<u64, Forward>,
         /// Every word is `Unknown` to the forward layer.
         pub all_unknown: bool,
+        /// The cause an all-unknown answer names (a stand-in for the thread's local copy).
+        pub unknown_cause: Option<LocalCause>,
         /// Ask the real forward layer, which on this thread cannot serve.
         pub real_forward: bool,
         pub copies: usize,
@@ -968,6 +1002,12 @@ pub(in crate::gpu::native_pass::direct) mod tests {
                 Some(Forward::Unknown) => PacketWord::Unknown,
                 None => PacketWord::Uncovered,
             }
+        }
+
+        fn forwarded_cause(&mut self, address: u64, guest: u32) -> (PacketWord, Option<LocalCause>) {
+            let word = self.forwarded(address, guest);
+            let cause = if matches!(word, PacketWord::Unknown) { self.unknown_cause } else { None };
+            (word, cause)
         }
     }
 
@@ -1110,6 +1150,125 @@ pub(in crate::gpu::native_pass::direct) mod tests {
         assert!(old_fill(&unmapped, &family::stage(), &user).is_none());
     }
 
+    /// The three real saved programs of the uniform SGPR round (a boot's store), pinned by sha256: each
+    /// is a vertex and a pixel stage whose recipe saves a uniform block with no push constant.
+    const SAVED: [(u64, &str, &[u8], &str); 6] = [
+        (0x5c2a276e9ef02aae, "vs", include_bytes!("fixtures/sgpr_uniform/5c2a276e9ef02aae-vs.bin"), "5bdbcba04f341f69a93b76cec7be038a923a5e5653c8913050511028b85e96e8"),
+        (0x5c2a276e9ef02aae, "fs", include_bytes!("fixtures/sgpr_uniform/5c2a276e9ef02aae-fs.bin"), "6df0eca750447356424aad4da3bafd3f0945b1360cb41459eca011ab2ea35ad7"),
+        (0x634b8fe1a65a5ef5, "vs", include_bytes!("fixtures/sgpr_uniform/634b8fe1a65a5ef5-vs.bin"), "2907cc91ee835e86db8f988eeaa8d45ad9c6a85cc1aa4bd9e63c9250a8ebaf2b"),
+        (0x634b8fe1a65a5ef5, "fs", include_bytes!("fixtures/sgpr_uniform/634b8fe1a65a5ef5-fs.bin"), "7a4b04df9bc45f48f637ac539ccf690a8a491e4078c6d507d49617337dc4f0ae"),
+        (0xffc83c1905b27306, "vs", include_bytes!("fixtures/sgpr_uniform/ffc83c1905b27306-vs.bin"), "44a53eb9bc5c2a8bf9347f6b7511faf0ade69d48b685b21ada910cb9afc63cc9"),
+        (0xffc83c1905b27306, "fs", include_bytes!("fixtures/sgpr_uniform/ffc83c1905b27306-fs.bin"), "08e0f99884bab220044844a817681cbee27d6f4aa1513399c8be59d74528213f"),
+    ];
+
+    /// The layout of each saved stage (the trace's table): the row `A7 STORE_LOWERED_SGPR` prints, one per stage.
+    const SAVED_ROWS: [&str; 6] = [
+        "A7 STORE_LOWERED_SGPR prog=5c2a276e9ef02aae stage=vs iface=uniform binding=0 dwords=98 range=400 code_base=80 users=3",
+        "A7 STORE_LOWERED_SGPR prog=5c2a276e9ef02aae stage=fs iface=uniform binding=32 dwords=71 range=288 code_base=57 users=2",
+        "A7 STORE_LOWERED_SGPR prog=634b8fe1a65a5ef5 stage=vs iface=uniform binding=0 dwords=86 range=352 code_base=72 users=3",
+        "A7 STORE_LOWERED_SGPR prog=634b8fe1a65a5ef5 stage=fs iface=uniform binding=32 dwords=38 range=160 code_base=32 users=0",
+        "A7 STORE_LOWERED_SGPR prog=ffc83c1905b27306 stage=vs iface=uniform binding=0 dwords=86 range=352 code_base=72 users=3",
+        "A7 STORE_LOWERED_SGPR prog=ffc83c1905b27306 stage=fs iface=uniform binding=32 dwords=38 range=160 code_base=32 users=0",
+    ];
+
+    fn sha256(bytes: &[u8]) -> String {
+        let mut sha = dsconfig::sha::Sha256::new().unwrap();
+        sha.update(bytes).unwrap();
+        dsconfig::sha::hex(&sha.finish().unwrap())
+    }
+
+    /// A guest memory that serves every dword the stage's chains and loads read: each memory pointer's
+    /// cell holds a pointer into an arena of its own, every other dword a value made from its address.
+    fn saved_memory(stage: &LoweredStage, user: &[u32; 32]) -> Memory {
+        let mut memory = Memory::default();
+        let mut values: Vec<u64> = Vec::new();
+        for (i, &p) in stage.pointers.iter().enumerate() {
+            let value = match p {
+                PtrRef::UserPtr(k) => u64::from(user[k as usize]) | u64::from(user[k as usize + 1]) << 32,
+                PtrRef::Pc(offset) => ENTRY + offset,
+                PtrRef::Mem(parent, byte) => {
+                    let target = 0x1000_0000 + 0x10_0000 * i as u64;
+                    memory.put64(values[parent as usize] + u64::from(byte), target);
+                    target
+                }
+            };
+            values.push(value);
+        }
+        let fill = |address: u64, memory: &mut Memory| {
+            if memory.dword(address).is_none() {
+                memory.put32(address, (address as u32 ^ 0x5a5a_0000).wrapping_mul(0x9e37_79b1) | 1);
+            }
+        };
+        let pointer_of = |src: Src| match src {
+            Src::Load { ptr, byte } => stage.pointers.iter().position(|&known| known == ptr).map(|i| values[i] + u64::from(byte)),
+            _ => None,
+        };
+        for word in stage.words.iter().map(|word| word.src).chain(stage.resources.iter().flat_map(|resource| resource.words.iter().copied())) {
+            if let Some(address) = pointer_of(word) { fill(address, &mut memory); }
+        }
+        memory
+    }
+
+    #[test]
+    fn the_three_saved_uniform_programs_lower_and_the_evaluator_equals_the_old_fill() {
+        use super::super::plan::SgprIface;
+        use super::super::store::recipe::RecipeRow;
+        let mut checked = 0;
+        for (&(program, name, bytes, sha), expected) in SAVED.iter().zip(SAVED_ROWS) {
+            // The fixture is the very file the boot saved.
+            assert_eq!(sha256(bytes), sha, "{program:016x} {name}");
+            let rows: Vec<RecipeRow> = super::super::store::saved_rows(bytes).unwrap();
+            let head = rows[0];
+            // The recipe's own facts, as `store::recipe::validate` ties them to the spec.
+            let (pixel, users, base) = (head.flags & 0xff == 16, head.a >> 16, head.a & 0xffff);
+            assert_eq!(head.flags >> 8, 1, "sgpr_ubo");
+            assert_eq!((rows[1].flags, rows[1].b), (1, u32::MAX), "a uniform block, no push constant");
+            let mut spec = family::spec(users as u16);
+            spec.user_base = base as u16;
+            spec.base_instance_sgpr = None;
+            if pixel { spec.stage = rdna::translate::Stage::Fragment; }
+            let bits: Vec<ResourceWriteBits> = rows.iter().filter(|row| row.op == RecipeOp::Resource).map(|row| ResourceWriteBits {
+                written: row.flags & 0x10 != 0,
+                global: match row.flags & 3 { 0 => Some(false), 3 => Some(true), _ => None },
+            }).collect();
+            // The store lowers it, whatever the stage (the first stage refused before).
+            let stage = lower_stage(&rows, &spec, Some(&bits), program).unwrap();
+            assert_eq!(stage.iface, SgprIface::Uniform);
+            assert_eq!(stage.layout_row(program, name), expected);
+            // The block's words and every descriptor, from the record and guest memory, and from the old fill.
+            let mut user = [0u32; 32];
+            user[..2].copy_from_slice(&[ROOT as u32, (ROOT >> 32) as u32]);
+            let mut words = UserWords { count: users as u8, root: (users >= 2).then_some((0, [user[0], user[1]])), instance: None };
+            if users >= 3 {
+                user[2] = START;
+                words.instance = Some((2, START));
+            }
+            let mut memory = saved_memory(&stage, &user);
+            let (result, out, _) = evaluate(&mut memory, &stage, words);
+            assert_eq!(result, Ok(()), "{program:016x} {name}");
+            let (block, descriptors) = old_fill(&memory, &stage, &user).unwrap_or_else(|| panic!("{program:016x} {name}: the old fill reads a dword the memory lacks"));
+            let evaluated = out.sgpr(0, false).unwrap();
+            assert_eq!(evaluated.len(), usize::from(stage.dwords));
+            for word in stage.words.iter().filter(|word| !matches!(word.src, Src::Info { .. })) {
+                let dst = usize::from(word.dst);
+                assert_eq!(evaluated[dst], block[dst], "{program:016x} {name} dword {dst}");
+                checked += 1;
+            }
+            // The resolver's words stay zero in both until the bind.
+            for word in stage.words.iter().filter(|word| matches!(word.src, Src::Info { .. })) {
+                assert_eq!((evaluated[usize::from(word.dst)], block[usize::from(word.dst)]), (0, 0));
+            }
+            assert_eq!(stage.sgpr_words.len(), stage.words.iter().filter(|word| !matches!(word.src, Src::Info { .. })).count());
+            for (i, descriptor) in descriptors.iter().enumerate() {
+                assert_eq!(out.descriptor(0, false, i).map(|(_, words)| words), Some(&descriptor[..]), "{program:016x} {name} resource {i}");
+            }
+            // The block's range is whole uvec4s, inside what the ring hands out.
+            assert_eq!((stage.block_range() % 16, u32::from(stage.dwords) * 4 <= stage.block_range()), (0, true));
+        }
+        // Users, loads and the code base of the six stages: 41 + 21 + 2 * (37 + 2).
+        assert_eq!(checked, 140);
+    }
+
     #[test]
     fn the_old_fill_this_oracle_copies_is_still_in_shaders() {
         let text = include_str!("../shaders.rs");
@@ -1141,7 +1300,7 @@ pub(in crate::gpu::native_pass::direct) mod tests {
             memory.errors.insert(load + 4, error);
             let (result, _, tally) = evaluate(&mut memory, &stage, family_user());
             assert_eq!(result, Err(refusal), "{error:?}");
-            assert_eq!(tally.armed_pages, u64::from(error == GuestCopyError::Armed));
+            assert_eq!(tally.held_pages, u64::from(error == GuestCopyError::Armed));
         }
         // A pointer hop that fails stops the chain: nothing after it is read.
         let mut memory = family_memory();

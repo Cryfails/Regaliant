@@ -117,6 +117,7 @@ fn thread_main(i: usize, name: &str) {
     crate::exception::arm_watch_current_thread(false);
     super::super::profile_this_thread("par");
     super::super::forward::enable_here();
+    super::super::forward::mark_records_ahead(super::super::forward::RecordsAhead::Core2);
     let mut cp = Cp::new(name, false);
     if let Err(e) = cp.make_worker_exec() {
         crate::warn!("gpu[{name}]: no executor for a recorder ({e})");

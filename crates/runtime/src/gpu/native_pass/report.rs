@@ -1128,6 +1128,8 @@ pub(crate) fn report(explicit: bool) -> Result<(), &'static str> {
         // (RRES.29: rows only when the settled query was asked or its check mode is on.)
         crate::gpu::exec::settled::render_rows(&mut result);
         crate::gpu::exec::submission_prefix::render_rows(&mut result);
+        // (The L3 SGPR witness: its rows only when `DS_A7_SGPR_WITNESS=1`.)
+        crate::gpu::native_pass::direct::sgpr_witness::render_rows(&mut result);
         if window.meter_edges && window.label == "A" { control.oldcore_price.base = oldcore::cpu_per_flip(scored); }
         if window.options.oldcore_time == oldcore::Mode::Match { control.oldcore_price.matched = oldcore::cpu_per_flip(scored); }
         oldcore::stop();

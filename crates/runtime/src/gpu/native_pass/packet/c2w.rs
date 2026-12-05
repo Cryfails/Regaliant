@@ -164,6 +164,9 @@ const ROOM_WORDS_MAX: usize = 17;
 /// The largest known word need and SGPR dword need of a part.
 const ROOM_WORDS_NEED_MAX: usize = 18;
 const ROOM_SGPR_MAX: usize = 19;
+/// The padding a uniform SGPR block may need ahead of it: the most a device asks for (256 bytes) in dwords. The real
+/// alignment is the ring's (`ring::ubo_align`); the pack refuses what does not fit.
+const UBO_PAD_WORDS: u32 = 256 / 4;
 const ROOM_SUMS: usize = ROOM_OPS_MAX;
 const ROOM_SLOTS: usize = 20;
 
@@ -506,7 +509,12 @@ fn seal_need_with<'r, 'l>(out: &mut SealNeed, runs: impl Iterator<Item = &'r Run
             let stages = [Some(&lowered.vertex), lowered.pixel.as_ref().map(|(stage, _)| stage)];
             for stage in stages.into_iter().flatten() {
                 need.descriptors = need.descriptors.saturating_add(u32::from(stage.descriptors));
-                need.sgpr_dwords = need.sgpr_dwords.saturating_add(u32::from(stage.dwords));
+                // A uniform block takes whole uvec4s and starts on the ring's uniform alignment (at most UBO_PAD_WORDS words).
+                let words = match stage.iface {
+                    lowering::SgprIface::Uniform => stage.block_words() as u32 + UBO_PAD_WORDS,
+                    lowering::SgprIface::Push { .. } => u32::from(stage.dwords),
+                };
+                need.sgpr_dwords = need.sgpr_dwords.saturating_add(words);
             }
         }
         // A walk with no run has nothing to size.
@@ -528,7 +536,7 @@ fn need_for(seal: &SealNeed) -> Result<Need, Refusal> {
 fn need_words(runs: usize, descriptors: u32) -> usize {
     // DeferSink binds vertex and fragment, and also the geometry slot when the device supports it.
     // Each run adds its bind, push and state words, plus its descriptors. Use the sealed descriptor sum.
-    let opener_words = lowering::run_words(3, 0) + lowering::STATE_WORDS_MAX;
+    let opener_words = lowering::run_words(3, 0, true) + lowering::STATE_WORDS_MAX;
     part::words_known(0)
         .saturating_add(runs.saturating_mul(opener_words))
         .saturating_add((descriptors as usize).saturating_mul(lowering::DESCRIPTOR_WORDS))
@@ -4190,7 +4198,7 @@ mod tests {
 
     fn stage(descriptors: u16, dwords: u16, user_mask: u32) -> lowering::LoweredStage {
         lowering::LoweredStage {
-            code_hash: 1, dwords, sgpr_pc: 0, sgpr_binding: 0, user_count: 3, user_mask, words: Box::default(), pointers: Box::default(),
+            code_hash: 1, dwords, iface: lowering::SgprIface::Push { pc: 0 }, sgpr_binding: 0, user_count: 3, user_mask, words: Box::default(), pointers: Box::default(),
             resources: Box::default(), descriptors, write_slots: Some(0), bound_slots: Some(0), base_instance: None,
             stores: Some(StoreKinds(0)), sgpr_words: Box::default(), reads: 0,
         }
@@ -4286,7 +4294,7 @@ mod tests {
         // A good seal: three run openers, each with state and five descriptors.
         let good = seal_of(&[a, a, a], &low).0;
         let need = need_with(&good, &heads).unwrap();
-        assert_eq!(need, Need { words: part::words_known(0) + 3 * (lowering::run_words(3, 5) + lowering::STATE_WORDS_MAX), sgpr_dwords: 120 });
+        assert_eq!(need, Need { words: part::words_known(0) + 3 * (lowering::run_words(3, 5, true) + lowering::STATE_WORDS_MAX), sgpr_dwords: 120 });
         // The SGPR cap is the walk's ring: exactly the cap passes, one dword more is `sgpr_room_short`, before any head is read.
         let cap = (ring::RING_BYTES / 4) as u32;
         let mut big = good;
@@ -4313,7 +4321,7 @@ mod tests {
         // Even two bind slots can overrun the old allowance. The new bound covers all
         // three slots that DeferSink can bind and all five state words for each opener.
         let old = part::words_known(runs) + runs * 5 * lowering::DESCRIPTOR_WORDS;
-        assert!(old < runs * (lowering::run_words(2, 5) + lowering::STATE_WORDS_MAX));
+        assert!(old < runs * (lowering::run_words(2, 5, true) + lowering::STATE_WORDS_MAX));
         let need = need_with(&seal, &heads_ok).unwrap();
         assert_eq!(need.words, part::words_known(0) + runs * (5 + 5 * 11 + 1 + 5));
         let plan = P3Plan::from_parts(0, runs, &seal, need, Vec::new(), OK);

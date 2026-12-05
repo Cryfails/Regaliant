@@ -1302,7 +1302,7 @@ mod tests {
 
     // ----- round 9: a draw's writes (`draw_writes`), F1 to F3 of CHECK-C2W-DRAWWRITES -----
 
-    use crate::gpu::native_pass::direct::plan::LoweredStage;
+    use crate::gpu::native_pass::direct::plan::{LoweredStage, SgprIface};
     use crate::gpu::native_pass::direct::store::kinds::{self, StoreKinds};
     use crate::gpu::native_pass::packet::depth_pass::tests::{SpotFixture, SpotShape, spot_fixture};
     use crate::hle::libs::{agc::pm4_hdr, agc_cmd::op};
@@ -1425,7 +1425,7 @@ mod tests {
     }
 
     fn stage(stores: Option<StoreKinds>) -> LoweredStage {
-        LoweredStage { code_hash: 1, dwords: 0, sgpr_pc: 0, sgpr_binding: 0, user_count: 0, user_mask: 0, words: Box::new([]),
+        LoweredStage { code_hash: 1, dwords: 0, iface: SgprIface::Push { pc: 0 }, sgpr_binding: 0, user_count: 0, user_mask: 0, words: Box::new([]),
             pointers: Box::new([]), resources: Box::new([]), descriptors: 0, write_slots: Some(0), bound_slots: Some(0),
             base_instance: None, stores, sgpr_words: Box::new([]), reads: 0 }
     }

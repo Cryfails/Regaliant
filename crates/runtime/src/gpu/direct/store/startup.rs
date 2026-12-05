@@ -56,6 +56,11 @@ pub(in crate::gpu) fn enabled() -> bool {
     PATHS.get().is_some()
 }
 
+/// The configured store root and capture folder, once `configure` accepted them.
+pub(super) fn paths() -> Option<(&'static Path, &'static Path)> {
+    PATHS.get().map(|paths| (paths.store.as_path(), paths.input.as_path()))
+}
+
 pub(crate) fn stamp_enabled() -> bool {
     STAMP_ENABLED.load(Relaxed)
 }
@@ -290,6 +295,8 @@ pub(in crate::gpu) struct NativeStore {
     /// The pure lowering of each handle's recipes, by handle. A refusal keeps its name.
     lowered: Vec<Result<Lowered, Refusal>>,
     p7: P7StoreLoad,
+    /// The first stage that refused lowering, by handle; `-` for a pair that lowered.
+    lower_stages: Vec<&'static str>,
     mrt_classes: Vec<MrtClasses>,
     misses: AtomicU64,
 }
@@ -317,8 +324,17 @@ impl NativeStore {
             store.programs.len(), elapsed.as_micros(), elapsed.as_secs_f64());
         let stage_rows = store.programs.values().map(|pair| pair.vs_recipe.count.max(pair.ps_recipe.map_or(0, |r| r.count))).max().unwrap_or(0);
         crate::info!("A7 STORE_PLAN_CAP rows={}/{MAX_ARENA_ROWS} stage_rows={stage_rows}/{}", store.recipes.len(), recipe::MAX_ROWS);
+        // The SGPR witness's switch is read here once, at store load (it is off unless asked).
+        let _ = super::super::sgpr_witness::enabled();
         let lowered = store.lowered.iter().filter(|result| result.is_ok()).count();
         crate::info!("A7 STORE_LOWERED ok={lowered} refused={}", store.lowered.len() - lowered);
+        for row in lower_refused_rows(store.handles.iter().zip(&store.lowered).zip(&store.lower_stages)
+            .map(|((&id, result), &stage)| (id, result.as_ref().err().map(|&refusal| (refusal, stage))))) {
+            crate::info!("{row}");
+        }
+        for row in lowered_sgpr_rows(store.handles.iter().zip(&store.lowered).map(|(&id, result)| (id, result.as_ref().ok()))) {
+            crate::info!("{row}");
+        }
         crate::info!("{}", super::super::plan::PAIR_WRITES_COST.row());
         crate::info!("{}", super::super::plan::DESCRIPTOR_CHECK_COST.row());
         Some(store)
@@ -500,9 +516,14 @@ impl NativeStore {
             plan::check_descriptor_words(&mut lowered, (&program.vs.code, &vs_spec), pixel);
             lowered
         });
+        let (lowered, lower_stage) = match lowered {
+            Ok(lowered) => (Ok(lowered), "-"),
+            Err((refusal, stage)) => (Err(refusal), stage),
+        };
         self.by_layout.insert(prepared.set_layout, id);
         self.handles.push(id);
         self.lowered.push(lowered);
+        self.lower_stages.push(lower_stage);
         self.mrt_classes.push(mrt_classes);
         self.programs.insert(id, Ready {
             handle, prepared, headers, vs_key, ps_key, vs_spec, ps_spec,
@@ -564,6 +585,15 @@ impl NativeStore {
     pub(in crate::gpu::native_pass) fn binding_layout(&self, handle: u16) -> Option<(&Spec, Option<&Spec>, &[Binding])> {
         let ready = self.programs.get(self.handles.get(usize::from(handle))?)?;
         Some((&ready.vs_spec, ready.ps_spec.as_ref(), &ready.bindings))
+    }
+
+    /// Every lowered stage of the loaded handles with its program id and "vs" or "fs", for the SGPR
+    /// witness (`sgpr_witness`), a measuring tool. A refused handle has none.
+    pub(in crate::gpu) fn lowered_stages(&self) -> impl Iterator<Item = (u64, &'static str, &plan::LoweredStage)> + '_ {
+        self.handles.iter().zip(&self.lowered).filter_map(|(&id, result)| result.as_ref().ok().map(|lowered| (id, lowered)))
+            .flat_map(|(id, lowered)| {
+                std::iter::once((id, "vs", &lowered.vertex)).chain(lowered.pixel.as_ref().map(|(stage, _)| (id, "fs", stage)))
+            })
     }
 
     pub(in crate::gpu::native_pass) fn resource_plan(&self, handle: u16) -> Option<SavedPlan<'_>> {
@@ -667,17 +697,42 @@ struct StageSource<'a> {
 /// by name; nothing is guessed.
 fn lower_loaded(
     arena: &[RecipeRow], vertex: StageSource<'_>, pixel: Option<(StageSource<'_>, u32)>, has_pixel: bool,
-) -> Result<Lowered, Refusal> {
+) -> Result<Lowered, (Refusal, &'static str)> {
     fn input<'a>(arena: &'a [RecipeRow], source: StageSource<'a>) -> Result<StageInput<'a>, Refusal> {
         let range = source.range.ok_or(Refusal::ProgramInterface)?;
         Ok(StageInput { rows: range.rows(arena), spec: source.spec, write_bits: source.write_bits, code_hash: source.code_hash })
     }
+    let vs = input(arena, vertex).map_err(|refusal| (refusal, "vs"))?;
     let pixel = match (pixel, has_pixel) {
-        (Some((source, word)), _) => Some((input(arena, source)?, word)),
-        (None, true) => return Err(Refusal::ProgramInterface),
+        (Some((source, word)), _) => Some((input(arena, source).map_err(|refusal| (refusal, "fs"))?, word)),
+        (None, true) => return Err((Refusal::ProgramInterface, "fs")),
         (None, false) => None,
     };
-    plan::lower(input(arena, vertex)?, pixel)
+    // plan::lower lowers the vertex stage first; a refusal it returns is the pixel stage's only if the vertex lowers alone.
+    let (rows, spec, write_bits, code_hash) = (vs.rows, vs.spec, vs.write_bits, vs.code_hash);
+    plan::lower(vs, pixel).map_err(|refusal| {
+        let vertex_refuses = plan::lower_stage(rows, spec, write_bits, code_hash).is_err();
+        (refusal, if vertex_refuses { "vs" } else { "fs" })
+    })
+}
+
+/// One `A7 STORE_LOWER_REFUSED` row per refused handle: its program, the first failing stage and the reason.
+fn lower_refused_rows(handles: impl Iterator<Item = (u64, Option<(Refusal, &'static str)>)>) -> Vec<String> {
+    handles.filter_map(|(id, refused)| refused.map(|(refusal, stage)| {
+        format!("A7 STORE_LOWER_REFUSED prog={id:016x} stage={stage} reason={}", refusal.name())
+    })).collect()
+}
+
+/// One `A7 STORE_LOWERED_SGPR` row per stage of each lowered handle: how the stage reaches its SGPR
+/// block and where the block's words are (`plan::LoweredStage::layout_row`). Information only.
+fn lowered_sgpr_rows<'a>(handles: impl Iterator<Item = (u64, Option<&'a Lowered>)>) -> Vec<String> {
+    let mut rows = Vec::new();
+    for (id, lowered) in handles {
+        let Some(lowered) = lowered else { continue };
+        rows.push(lowered.vertex.layout_row(id, "vs"));
+        if let Some((pixel, _)) = &lowered.pixel { rows.push(pixel.layout_row(id, "fs")); }
+    }
+    rows
 }
 
 fn equivalent(a: &Ready, b: &Ready, arena: &[RecipeRow]) -> Result<(), Poison> {
@@ -743,6 +798,43 @@ impl Device {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn each_refused_handle_gets_one_lower_refused_row_and_a_lowered_one_none() {
+        let rows = lower_refused_rows([
+            (0x1122334455667788, Some((Refusal::ProgramInterface, "vs"))),
+            (7, None),
+            (0xa, Some((Refusal::ProgramInterface, "fs"))),
+        ].into_iter());
+        assert_eq!(rows, [
+            "A7 STORE_LOWER_REFUSED prog=1122334455667788 stage=vs reason=program_interface",
+            "A7 STORE_LOWER_REFUSED prog=000000000000000a stage=fs reason=program_interface",
+        ]);
+        assert!(lower_refused_rows(std::iter::empty()).is_empty());
+    }
+
+    #[test]
+    fn each_lowered_stage_gets_one_sgpr_layout_row_and_a_refused_handle_none() {
+        use rdna::translate::Stage;
+        let mut spec = super::super::tests::sample().vs.key_spec().unwrap();
+        spec.user_sgprs = 0;
+        // A vertex and a pixel stage with a uniform block: 38 dwords is 152 bytes, 160 rounded up to 16.
+        let rows = |flag: u16| vec![
+            RecipeRow { op: recipe::RecipeOp::Stage, flags: flag | 1 << 8, a: 0, b: 0, c: 38 },
+            RecipeRow { op: recipe::RecipeOp::Sgpr, flags: 1, a: if flag == 1 { 0 } else { 32 }, b: u32::MAX, c: 32 },
+        ];
+        let pixel_spec = Spec { stage: Stage::Fragment, ..spec.clone() };
+        let lowered = plan::lower(
+            StageInput { rows: &rows(1), spec: &spec, write_bits: Some(&[]), code_hash: 1 },
+            Some((StageInput { rows: &rows(16), spec: &pixel_spec, write_bits: Some(&[]), code_hash: 2 }, 0)),
+        ).unwrap();
+        let rows = lowered_sgpr_rows([(0xab, Some(&lowered)), (7, None)].into_iter());
+        assert_eq!(rows, [
+            "A7 STORE_LOWERED_SGPR prog=00000000000000ab stage=vs iface=uniform binding=0 dwords=38 range=160 code_base=32 users=0",
+            "A7 STORE_LOWERED_SGPR prog=00000000000000ab stage=fs iface=uniform binding=32 dwords=38 range=160 code_base=32 users=0",
+        ]);
+        assert!(lowered_sgpr_rows(std::iter::empty()).is_empty());
+    }
+
     use super::*;
     use crate::gpu::native_pass::direct::store_id::{HeaderInputs, RegisteredStage, VertexInputs};
     use std::collections::BTreeSet;
@@ -1013,7 +1105,7 @@ mod tests {
             }
             let base = tr::code_base_offset(&t.plan);
             assert_eq!((at(base), at(base + 1)), (Some(Src::CodeBase { high: false }), Some(Src::CodeBase { high: true })));
-            assert_eq!((lowered.sgpr_pc, lowered.user_count, lowered.descriptors), (0, user as u8, 2));
+            assert_eq!((lowered.iface, lowered.user_count, lowered.descriptors), (plan::SgprIface::Push { pc: 0 }, user as u8, 2));
             assert_eq!(lowered.sgpr_binding, t.out.bindings[0].binding);
             assert_eq!(lowered.resources[0].binding, t.out.bindings[1].binding);
             assert!(lowered.words.len() as u32 <= lowered.dwords as u32);
@@ -1045,8 +1137,8 @@ mod tests {
         let range = RecipeRange::append(&mut arena, rows.clone());
         let source = |range| StageSource { range, spec: &p.tr.spec, write_bits: Some(&bits), code_hash: 5 };
         assert_eq!(lower_loaded(&arena, source(Some(range)), None, false).unwrap().vertex.code_hash, 5);
-        assert_eq!(lower_loaded(&arena, source(None), None, false).err(), Some(Refusal::ProgramInterface));
-        assert_eq!(lower_loaded(&arena, source(Some(range)), None, true).err(), Some(Refusal::ProgramInterface));
+        assert_eq!(lower_loaded(&arena, source(None), None, false).err(), Some((Refusal::ProgramInterface, "vs")));
+        assert_eq!(lower_loaded(&arena, source(Some(range)), None, true).err(), Some((Refusal::ProgramInterface, "fs")));
         let pixel = lower_loaded(&arena, source(Some(range)), Some((source(Some(range)), 0x50)), true).unwrap();
         assert_eq!(pixel.pixel.map(|(_, word)| word), Some(0x50));
         let store = NativeStore::default();

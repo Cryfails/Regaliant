@@ -1549,6 +1549,7 @@ impl Pool {
                     // (The compute queues' workers sample as their own kind; their
                     // CPU counts as "par" in `threadcpu`.)
                     super::profile_this_thread(if compute { "cpar" } else { "par" });
+                    super::forward::mark_records_ahead(super::forward::RecordsAhead::Par);
                     if compute {
                         super::forward::enable_foreign();
                     }

@@ -31,9 +31,9 @@ use super::derive::Index;
 use super::device::{Capabilities, Device};
 use super::draw::Draw;
 use super::part::{self, DsRegs, EmitState, GS_USER_DATA, GameFixed, RasterEmission, RasterRegs, Refusal};
-use super::plan::{Kind, Lowered, LoweredResource, LoweredStage, Src, WRITE_STAGES};
+use super::plan::{Kind, Lowered, LoweredResource, LoweredStage, SgprIface, Src, WRITE_STAGES};
 use super::record::{Class, Field, VertexStream, Version};
-use super::ring::RING_BYTES;
+use super::ring::{self, RING_BYTES};
 use super::store::{Binding, PreparedObjects};
 use super::store_client::{self, SealedPair, SettleSource, Settled, SpanKind};
 use super::walk::{IndexBinding, PartRecorder, PreparedRun};
@@ -594,6 +594,8 @@ pub(in crate::gpu::native_pass) struct StoreLimits {
     pub caps: Capabilities,
     pub max_push: u32,
     pub push_constants: u32,
+    /// The ring's uniform block alignment in bytes (`ring::ubo_align`).
+    pub ubo_align: u32,
 }
 
 /// The native store as the lookup sees it. `LiveStore` is the production one.
@@ -634,6 +636,7 @@ impl SlotStore for LiveStore {
         let ctx = crate::gpu::vk::try_ctx()?;
         Some(StoreLimits {
             caps: ctx.direct.as_ref()?.capabilities, max_push: ctx.max_push, push_constants: ctx.limits.max_push_constants_size,
+            ubo_align: ring::ubo_align(ctx.limits.min_uniform_buffer_offset_alignment, ctx.limits.min_storage_buffer_offset_alignment) as u32,
         })
     }
 }
@@ -671,10 +674,19 @@ impl SlotDraw {
         let layout = store.layout(sealed.handle).ok_or_else(unstored)?;
         let limits = store.limits().ok_or_else(unstored)?;
         let program = Refused::state(Refusal::ProgramInterface, "pair.objects");
-        let [range] = objects.interface().push_ranges else { return Err(program) };
-        if range.offset != 0 || range.size != 8 || limits.push_constants < 8
-            || range.stage_flags != (vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT)
-            || !objects.push || !objects.sgpr_pc
+        // The pair has one pipeline layout: its stages share an interface. A push pair has the two-word push constant
+        // range; a uniform pair has none (its descriptors carry the block offsets).
+        let uniform = lowered.vertex.iface.is_uniform();
+        if lowered.pixel.as_ref().is_some_and(|(pixel, _)| pixel.iface.is_uniform() != uniform) { return Err(program); }
+        let ranges = objects.interface().push_ranges;
+        let range_ok = match (uniform, ranges) {
+            (true, []) => true,
+            (false, [range]) => range.offset == 0 && range.size == 8 && limits.push_constants >= 8
+                && range.stage_flags == (vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT),
+            _ => false,
+        };
+        if !range_ok
+            || !objects.push || objects.sgpr_pc == uniform
             || objects.set_layout == vk::DescriptorSetLayout::null() || objects.pipeline_layout == vk::PipelineLayout::null()
             || objects.shaders.geometry != vk::ShaderEXT::null()
             || (objects.shaders.fragment != vk::ShaderEXT::null()) != lowered.pixel.is_some()
@@ -740,10 +752,16 @@ fn root_slot(cx: &mut Cx<'_>, user_data: u64, count: u8) -> Result<u8, Refusal> 
     u8::try_from(slot).ok().filter(|&slot| u16::from(slot) + 2 <= u16::from(count)).ok_or(Refusal::ProgramInterface)
 }
 
-fn pack(packed: &mut Vec<u32>, words: &[u32]) -> Result<(u32, usize), Refusal> {
-    let first = packed.len();
+/// Append a stage's block to the part's SGPR words. A uniform block starts on the ring's uniform alignment (the upload's
+/// base is one too) and takes whole uvec4s; a push block follows the last. Returns the block's first word and index.
+fn pack(packed: &mut Vec<u32>, stage: &LoweredStage, words: &[u32], ubo_align: u32) -> Result<(u32, usize), Refusal> {
+    let first = stage.block_start(packed.len(), ubo_align);
     first.checked_add(words.len()).filter(|&end| end <= RING_BYTES / 4).ok_or(Refusal::SgprRoomShort)?;
+    let padded = first.checked_add(stage.block_words().max(words.len())).filter(|&end| end <= RING_BYTES / 4)
+        .ok_or(Refusal::SgprRoomShort)?;
+    packed.resize(first, 0);
     packed.extend_from_slice(words);
+    packed.resize(padded, 0);
     Ok((first as u32, first))
 }
 
@@ -829,14 +847,17 @@ impl SlotDraw {
         }
         // The shape check: each stage's layout, its blocks packed, its descriptors named by the recipe. A resource's
         // placement is the close's.
+        let ubo_align = stored.limits.ubo_align;
         let mut bound = SlotBound::default();
         for (pixel, stage, _) in headers.into_iter().flatten() {
             let i = usize::from(pixel);
-            if usize::from(stage.sgpr_pc) != i * 4 || usize::from(stage.descriptors) != 1 + stage.resources.len() {
+            if matches!(stage.iface, SgprIface::Push { pc } if usize::from(pc) != i * 4)
+                || usize::from(stage.descriptors) != 1 + stage.resources.len()
+            {
                 return Err(interface(Refusal::ProgramInterface));
             }
             let block = words.sgpr(0, pixel).ok_or(interface(Refusal::ProgramInterface))?;
-            let (base, at) = pack(packed, block).map_err(interface)?;
+            let (base, at) = pack(packed, stage, block, ubo_align).map_err(interface)?;
             bound.stages[i] = Some((base, at));
             for (index, resource) in stage.resources.iter().enumerate() {
                 let (id, raw) = words.descriptor(0, pixel, index).ok_or(interface(Refusal::ProgramInterface))?;
@@ -888,7 +909,8 @@ impl SlotDraw {
             let shader_stage = if pixel { vk::ShaderStageFlags::FRAGMENT } else { vk::ShaderStageFlags::VERTEX };
             let put = |descriptors: &mut Descriptors, descriptor: Descriptor| {
                 let kind = match descriptor {
-                    Descriptor::Sgpr(_) | Descriptor::Buffer(..) => vk::DescriptorType::STORAGE_BUFFER,
+                    Descriptor::Sgpr(_, block) if block.uniform => vk::DescriptorType::UNIFORM_BUFFER,
+                    Descriptor::Sgpr(..) | Descriptor::Buffer(..) => vk::DescriptorType::STORAGE_BUFFER,
                     Descriptor::Image(..) => vk::DescriptorType::SAMPLED_IMAGE,
                     Descriptor::Sampler(..) => vk::DescriptorType::SAMPLER,
                 };
@@ -899,7 +921,7 @@ impl SlotDraw {
                 }
                 descriptors.push(descriptor, limit).map_err(|_| interface(Refusal::ProgramInterface))
             };
-            put(&mut descriptors, Descriptor::Sgpr(stage.sgpr_binding))?;
+            put(&mut descriptors, stage.sgpr_descriptor(base))?;
             for (index, resource) in stage.resources.iter().enumerate() {
                 let (id, raw) = words.descriptor(0, pixel, index).ok_or(interface(Refusal::ProgramInterface))?;
                 if id != resource.resource || resource.written { return Err(interface(Refusal::ProgramInterface)); }
@@ -916,7 +938,7 @@ impl SlotDraw {
             }
         }
         if descriptors.items().len() != layout.len() { return Err(interface(Refusal::ProgramInterface)); }
-        let run = PreparedRun::new(objects.shaders, objects.pipeline_layout, descriptors, bases, index_binding);
+        let run = PreparedRun::new(objects.shaders, objects.pipeline_layout, descriptors, bases, !lowered.vertex.iface.is_uniform(), index_binding);
         Ok(SlotRun { state: self.state.clone(), run, handle: stored.handle })
     }
 }
@@ -1179,7 +1201,7 @@ mod tests {
         fn res_spec(&self, handle: u16, _: bool, _: u16) -> Option<ResSpec> {
             (handle == 3).then_some(ResSpec::Buffer { format: 4, dst_sel: 0xfac })
         }
-        fn limits(&self) -> Option<StoreLimits> { Some(StoreLimits { caps: CAPS, max_push: 32, push_constants: 128 }) }
+        fn limits(&self) -> Option<StoreLimits> { Some(StoreLimits { caps: CAPS, max_push: 32, push_constants: 128, ubo_align: 64 }) }
     }
 
     struct Resolver {

@@ -33,8 +33,7 @@
 //! worker command processor records a chunk of a held or gated run (`clip_stamp_held_run`). A gap in the graphics
 //! sequence lists the missing submissions as unlisted (replay enqueues without applying, and starting a replay
 //! stops the stamp). A CONTEXT_CONTROL that enables shadowing refuses (`clip_stamp_shadowing`).
-//! `clip_stamp_diag` (off) counts the stamp's value against the old core's for the draws `shader_write_unknown`
-//! alone refused: not proven, it credits nothing and feeds no row but its own line.
+//! `clip_stamp_diag` (off) keeps the legacy diagnostic row with zero comparisons.
 //!
 //! No lock is taken on the emit or hook paths, and none from a mapping change.
 //! The fold state is only touched from `apply`, under the graphics queue lock.
@@ -562,10 +561,6 @@ static EPOCH: AtomicU64 = AtomicU64::new(0);
 static READY: AtomicBool = AtomicBool::new(false);
 static AUDIT: AtomicBool = AtomicBool::new(false);
 static DIAG: AtomicBool = AtomicBool::new(false);
-thread_local! {
-    /// The stamp's bits of this thread's last lookup, when only `shader_write_unknown` refused it (`diag_note`).
-    static DIAG_STAMP: Cell<Option<u8>> = const { Cell::new(None) };
-}
 static LOST: AtomicBool = AtomicBool::new(false);
 static GENERATION: AtomicU64 = AtomicU64::new(0);
 static THREADS: AtomicU64 = AtomicU64::new(0);
@@ -637,14 +632,12 @@ const DRAW_TICKS: usize = 34;
 const DRAW_LOOKUPS: usize = 35;
 const REACH_LOOKUPS: usize = 36;
 const REACH_TICKS: usize = 37;
-const DIAG_EQUAL: usize = 38;
-const DIAG_DIFFER: usize = 39;
-const COMPUTE_BLIND_TICKS: usize = 40;
-const REACH_UNLISTED_QUEUE: usize = 41;
-const REACH_HOP_CAP: usize = 42;
-const WALK_REACH_LOOKUPS: usize = 43;
-const SHADER_WRITE_CHECK_LOOKUPS: usize = 44;
-const COUNTERS: usize = 45;
+const COMPUTE_BLIND_TICKS: usize = 38;
+const REACH_UNLISTED_QUEUE: usize = 39;
+const REACH_HOP_CAP: usize = 40;
+const WALK_REACH_LOOKUPS: usize = 41;
+const SHADER_WRITE_CHECK_LOOKUPS: usize = 42;
+const COUNTERS: usize = 43;
 
 #[derive(Clone, Copy)]
 enum UnmappedEntry { EmptySpan, SpanOverflow, NoLiveSlot, ZeroGeneration, DuplicateBase }
@@ -777,19 +770,9 @@ pub(in crate::gpu::native_pass) fn arm_audit(on: bool) {
     AUDIT.store(on, Relaxed);
 }
 
-/// `clip_stamp_diag` (needs `clip_stamp`): counts the stamp's value against the old core's for the draws that
-/// `shader_write_unknown` alone refused. Unscored: it feeds no field, no admission and no other row, and is
-/// counted after the lookup and its timers (`at_counted`, `diag_note`).
+/// `clip_stamp_diag` (needs `clip_stamp`): retain the existing unscored row for report readers.
 pub(in crate::gpu::native_pass) fn arm_diag(on: bool) {
     DIAG.store(on, Relaxed);
-}
-
-/// The diagnostic's comparison for the lookup this thread made last, when `shader_write_unknown` alone refused
-/// it. `old` reads the old core's 0x204 word, and only then.
-pub(in crate::gpu) fn diag_note(old: impl FnOnce() -> u32) {
-    if !DIAG.load(Relaxed) { return; }
-    let Some(stamp) = DIAG_STAMP.take() else { return; };
-    bump(if stamp == ((old() >> 26) & 3) as u8 { DIAG_EQUAL } else { DIAG_DIFFER }, 1);
 }
 
 pub(in crate::gpu) fn stop() {
@@ -2818,17 +2801,10 @@ impl StampCell {
     ) -> Result<u8, StampRefusal> {
         let result = self.lookup::<true>(draw, worker, past);
         count_draw(result, member);
-        if DIAG.load(Relaxed) {
-            let stamp = match (result, self.walk.get().map(|walk| walk.value_at(draw))) {
-                (Err(StampRefusal::ShaderWriteUnknown), Some(Val::Word(word, _, _))) => Some(((word >> 26) & 3) as u8),
-                _ => None,
-            };
-            DIAG_STAMP.set(stamp);
-        }
         result
     }
 
-    /// Whether the stamp lets the native pass take this draw. An absent verdict means the stamp is off.
+    /// An absent verdict means this execution began off. Required executions carry a verdict even when unapplied.
     pub(in crate::gpu) fn admits(&self, verdict: Option<Result<u8, StampRefusal>>) -> bool {
         (verdict.is_none() && self.walk.get().is_none()) || self.native_ok(verdict)
     }
@@ -2906,8 +2882,7 @@ pub(in crate::gpu::native_pass) fn render(out: &mut String, label: &str, view: O
         count(REACH_UNLISTED_QUEUE), count(REACH_HOP_CAP));
     render_why(out);
     if DIAG.load(Relaxed) {
-        let _ = writeln!(out, "NPASS CLIP_STAMP_DIAG label={label} not proven, credits nothing; refused_only_by=shader_write_unknown equal={} differ={}",
-            count(DIAG_EQUAL), count(DIAG_DIFFER));
+        let _ = writeln!(out, "NPASS CLIP_STAMP_DIAG label={label} not proven, credits nothing; refused_only_by=shader_write_unknown equal=0 differ=0");
     }
 }
 

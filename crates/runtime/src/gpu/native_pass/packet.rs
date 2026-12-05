@@ -3878,8 +3878,11 @@ pub(in crate::gpu) fn current_origin() -> Option<WorkerCapture> {
 pub(in crate::gpu) fn current_capture_origin(at: u64, draw: Option<&DrawScope>) -> Option<((u64, i32), Option<u8>, Option<[u8; 32]>)> {
     let settings = ACTIVE.load(Relaxed);
     if settings & WINDOW_BITS == 0 { return None; }
-    let stamp = draw.and_then(|draw| draw.stamp);
-    if settings & CLIP_STAMP != 0 && stamp.is_none() { return None; }
+    let stamp = match draw {
+        Some(draw) => draw.stamp,
+        None if settings & CLIP_STAMP != 0 => return None,
+        None => None,
+    };
     CURRENT.with_borrow(|current| capture_origin(current.origin.as_ref()?, at, stamp))
 }
 
@@ -4564,6 +4567,7 @@ thread_local! {
 
 pub(in crate::gpu) struct DrawScope {
     previous: Option<Lower>,
+    // None means this execution began with the stamp off.
     stamp: Option<Result<u8, clip::stamp::StampRefusal>>,
     rres: bool,
     attempt: Option<Arc<c3::Score>>,
@@ -4601,29 +4605,28 @@ pub(in crate::gpu) fn begin_draw_in<P: Into<clip::stamp::Past>>(at: u64, worker:
 ) -> (Option<DrawScope>, BeginRoute) {
     let settings = ACTIVE.load(Relaxed);
     let active = settings & WINDOW_BITS;
+    let stamp_required = settings & CLIP_STAMP != 0;
+    let unapplied = stamp_required.then_some(Err(clip::stamp::StampRefusal::Unapplied));
     if settings & C3_RETAINED != 0 && let Some(retry) = CURRENT.with_borrow(|current| {
         Some(c3::prior_claim(current.origin.as_ref()?, at)?.begin_retry())
     }) {
         if let Some(retry) = retry {
             let previous = LOWER.with(|lower| lower.replace(None));
-            return (Some(DrawScope { previous, stamp: None, rres: false, attempt: None, _retry: Some(retry) }),
+            return (Some(DrawScope { previous, stamp: unapplied, rres: false, attempt: None, _retry: Some(retry) }),
                 BeginRoute::RetryOld);
         }
         return (None, BeginRoute::Replay);
     }
     if active == 0 { return (None, BeginRoute::Old); }
-    // The old core's word is read at most once, by the clip witness or by `clip_stamp_diag`, whichever asks first.
-    let (source, word) = (std::cell::Cell::new(Some(clip_word)), std::cell::OnceCell::new());
-    let clip_word = || *word.get_or_init(|| source.take().expect("read at most once")());
     let cost = PacketTimer::start(Phase::PacketBegin, active);
     let Some((hint, legacy, consumed, proof, stamp)) = with_draw(at, DrawLookup::Begin { worker }, None,
         |hit| {
             let consumed = hit.member.consumed.load(Acquire);
             let unconsumed = consumed == 0;
             if hit.hint.member == 0 && unconsumed && settings & CLIP_CHECK != 0 {
-                hit.sealed.read_clip_witness(&hit.pool.clip_checks, &clip_word);
+                hit.sealed.read_clip_witness(&hit.pool.clip_checks, clip_word);
             }
-            let stamp = (unconsumed && settings & CLIP_STAMP != 0).then(|| {
+            let stamp = (unconsumed && stamp_required).then(|| {
                 // The matched member of this packet walk is proven family 1.
                 hit.sealed.clip_stamp.at_member_counted(at, worker, past().into(), || (hit.hint.member == 0, Some(1)))
             });
@@ -4650,11 +4653,9 @@ pub(in crate::gpu) fn begin_draw_in<P: Into<clip::stamp::Past>>(at: u64, worker:
             viewport_proven: matches!(proof.viewport, ViewportProof::Off | ViewportProof::Emitted),
         };
         DrawScope { previous: LOWER.with(|lower| lower.replace(Some(current))),
-            stamp, rres: settings & RRES_W != 0, attempt, _retry: None }
+            stamp: stamp.or(unapplied), rres: settings & RRES_W != 0, attempt, _retry: None }
     });
     drop(cost);
-    // `clip_stamp_diag`: unscored, after the lookup and its timers; the old core's word is read only on this refusal.
-    if stamp == Some(Err(clip::stamp::StampRefusal::ShaderWriteUnknown)) { clip::stamp::diag_note(&clip_word); }
 
     let command_index = if worker { command() } else { 0 };
     CURRENT.with_borrow(|current| {

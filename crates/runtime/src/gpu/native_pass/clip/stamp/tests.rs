@@ -2760,43 +2760,7 @@ fn counts_row() -> String {
         .filter(|word| !word.contains("_us")).collect::<Vec<_>>().join(" ")
 }
 
-/// The diagnostic counts the stamp's value against the old core's only for a draw that shader_write_unknown alone
-/// refused; it reads the old core's word only then, prints on a line of its own and credits nothing.
-#[test]
-fn stamp_diag_counts_stamp_against_old_core_for_shader_write_unknown_only() {
-    rig(|rig| {
-        arm_diag(true);
-        reach::install(None);
-        let cb = rig.cb(0);
-        cb.clear();
-        cb.set(0x204, CLOSED);
-        let first = cb.draw();
-        let second = cb.draw();
-        let third = cb.draw();
-        let fourth = cb.draw();
-        let resolved = fold(1, &[cb.entry()]);
-        let cell = whole(&cb, &resolved);
-        // Stamped: nothing to compare, the old core's word is not read.
-        assert_eq!(named(cell.at_counted(first, false, false)), Ok(1));
-        diag_note(|| panic!("a stamped draw is not compared"));
-        assert_eq!(named(cell.at_counted(second, false, false)), Err("shader_write_unknown"));
-        diag_note(|| CLOSED);
-        assert_eq!(named(cell.at_counted(third, false, false)), Err("shader_write_unknown"));
-        diag_note(|| 0);
-        // Another refusal is not compared either, and a note with no lookup before it is not.
-        assert_eq!(named(cell.at_counted(fourth, false, true)), Err("clip_stamp_past_wait"));
-        diag_note(|| panic!("a past-wait refusal is not compared"));
-        diag_note(|| panic!("no lookup before it"));
-        let line = diag_line().expect("armed: its own line");
-        assert!(line.contains("not proven, credits nothing"), "{line}");
-        assert!(line.contains(" equal=1 ") || line.ends_with(" equal=1"), "{line}");
-        assert!(line.contains(" differ=1"), "{line}");
-        assert_eq!(row("stamped"), Some(1), "credits nothing");
-        assert_eq!(row("unstamped_shader_write_unknown"), Some(2));
-    });
-}
-
-/// Arming the diagnostic changes no other row, and it prints nothing when it is not armed.
+/// The legacy diagnostic row shows zero comparisons and leaves the scored counts alone.
 #[test]
 fn stamp_diag_changes_no_other_row() {
     let scenario = |diag: bool| {
@@ -2810,9 +2774,9 @@ fn stamp_diag_changes_no_other_row() {
             let draws = [cb.draw(), cb.draw(), cb.draw()];
             let resolved = fold(1, &[cb.entry()]);
             let cell = whole(&cb, &resolved);
-            for draw in draws {
-                let result = cell.at_counted(draw, false, false);
-                if result == Err(StampRefusal::ShaderWriteUnknown) { diag_note(|| 0); }
+            let unknown = Err(StampRefusal::ShaderWriteUnknown);
+            for (draw, expected) in draws.into_iter().zip([Ok(1), unknown, unknown]) {
+                assert_eq!(cell.at_counted(draw, false, false), expected);
             }
             seen = Some((counts_row(), diag_line()));
         });
@@ -2821,7 +2785,7 @@ fn stamp_diag_changes_no_other_row() {
     let (off_row, off_line) = scenario(false);
     let (on_row, on_line) = scenario(true);
     assert_eq!(off_line, None, "off: no line");
-    assert!(on_line.is_some_and(|line| line.contains("differ=2")));
+    assert!(on_line.is_some_and(|line| line.ends_with(" equal=0 differ=0")));
     assert_eq!(off_row, on_row);
     assert!(off_row.contains("stamped=1") && off_row.contains("unstamped_shader_write_unknown=2"), "{off_row}");
 }

@@ -17,6 +17,11 @@
 //!    tables (`*_RBPLUS_PATINFO`, 15 groups of 5 rows) by group index; the mapping from the
 //!    GPU's pipe and packer counts to a group is NOT decided here (see `Pipes`).
 //!
+//! Proof gates (G230, proven reads only): the public `NativeLayout::new` refuses
+//! `detile_tail_rule_unproven` (256 B modes, several mips) and `detile_xor_unproven` (every case
+//! where the two rules differ). The ungated layout stays as `new_evidence`, test only, so the
+//! divergence evidence and its tests remain.
+//!
 //! Unchanged from the old core: block sizes, the mip chain with its tail block (except the 256 B
 //! modes, `LAYOUT_DIVERGENCE_256B`) and the 4x4 block element rule for BCn. Not covered (refused or absent, see `Refusal`): thick 3D volumes, the
 //! modes without a pattern table (3, 4, 7, 8, 11, 12..=15, 16, 19, 20, 23, 28..), MSAA, any
@@ -45,6 +50,13 @@ pub enum Refusal {
     LinearLevels,
     /// A tiled buffer too short for the elements written.
     BufferShort,
+    /// 256 B mode with more than one mip: where the tail holds its mips is not proven (the old
+    /// core and addrlib-from-memory disagree). The evidence stays in the test-only path.
+    TailRuleUnproven,
+    /// The XOR bits above the 64 KiB (or 4 KiB) block change the address here (the native rule
+    /// differs from the old core's): which side matches the PS5 is not proven by a GPU-written
+    /// image yet.
+    XorUnproven,
 }
 
 impl Refusal {
@@ -58,6 +70,8 @@ impl Refusal {
             Refusal::LinearPitchShort => "detile_linear_pitch_short",
             Refusal::LinearLevels => "detile_linear_levels",
             Refusal::BufferShort => "detile_buffer_short",
+            Refusal::TailRuleUnproven => "detile_tail_rule_unproven",
+            Refusal::XorUnproven => "detile_xor_unproven",
         }
     }
 }
@@ -299,7 +313,21 @@ fn shift_ceil(v: u32, s: u32) -> u32 {
 
 impl NativeLayout {
     /// The layout of `desc` under the pipe input, or the refusal by name.
+    ///
+    /// Refuses `detile_tail_rule_unproven` (256 B modes with several mips) and
+    /// `detile_xor_unproven` (every case where the full-coordinate rule differs from the old
+    /// core's in-block rule, see `high_terms`) until a GPU-written image proves a side.
     pub fn new(desc: &SurfaceDesc, pipes: Pipes) -> Result<NativeLayout, Refusal> {
+        Self::build(desc, pipes, true)
+    }
+
+    /// The same layout without the two proof gates: test evidence only, never a public path.
+    #[cfg(test)]
+    pub(crate) fn new_evidence(desc: &SurfaceDesc, pipes: Pipes) -> Result<NativeLayout, Refusal> {
+        Self::build(desc, pipes, false)
+    }
+
+    fn build(desc: &SurfaceDesc, pipes: Pipes, gated: bool) -> Result<NativeLayout, Refusal> {
         let (elem_log2, block) = format_elem(desc.format)?;
         let elems = |t: u32| if block { t.div_ceil(4) } else { t };
         let (width, height) = (elems(desc.width.max(1)), elems(desc.height.max(1)));
@@ -312,6 +340,14 @@ impl NativeLayout {
         }
         let block_log2 = block_log2(desc.sw_mode).ok_or(Refusal::ModeUnmapped)?;
         let p = pattern(desc.sw_mode, elem_log2, pipes)?;
+        if gated {
+            if LAYOUT_DIVERGENCE_256B.contains(&desc.sw_mode) && desc.levels > 1 {
+                return Err(Refusal::TailRuleUnproven);
+            }
+            if !high_terms(desc.sw_mode, elem_log2, pipes)?.is_empty() {
+                return Err(Refusal::XorUnproven);
+            }
+        }
         let (lw, lh) = thin_block(block_log2, elem_log2);
         let (bw, bh) = (1u32 << lw, 1u32 << lh);
         let blk = 1u64 << block_log2;
@@ -604,7 +640,7 @@ mod tests {
                     assert!(r.is_ok(), "mode {sw} elem {el}");
                 }
             }
-            let r = NativeLayout::new(&desc(sw, 56, 300, 200, 4), Pipes::Unproven);
+            let r = NativeLayout::new(&desc(sw, 56, 300, 200, 1), Pipes::Unproven);
             assert_eq!(r.is_err(), is_xor(sw), "mode {sw}");
             if let Err(e) = r {
                 assert_eq!(e.name(), "detile_pipes_unproven");
@@ -719,7 +755,7 @@ mod tests {
                     .chain((el == 4).then_some((FMT_BC16, true, 512, 256, 10, 1)))
                 {
                     let old = tiling::layout(sw, el, w, h, levels, block).unwrap();
-                    let new = NativeLayout::new(&desc(sw, fmt, w, h, levels), pipes).unwrap();
+                    let new = NativeLayout::new_evidence(&desc(sw, fmt, w, h, levels), pipes).unwrap();
                     if !same_layout(&old, &new) {
                         // Named layout divergence: the 256 B tail holds one mip, not two. It may
                         // only show in the 256 B modes with several levels.
@@ -780,7 +816,7 @@ mod tests {
         for pipes in inputs {
             for sw in MAPPED_MODES {
                 for el in 0..5usize {
-                    let l = NativeLayout::new(&desc(sw, FMT_BY_LOG2[el], 1024, 1024, 1), pipes).unwrap();
+                    let l = NativeLayout::new_evidence(&desc(sw, FMT_BY_LOG2[el], 1024, 1024, 1), pipes).unwrap();
                     for y in 0..l.block_h {
                         for x in 0..l.block_w {
                             assert_eq!(l.offset(0, 0, x, y), l.legacy_offset(0, 0, x, y), "{pipes:?} mode {sw} elem {el} ({x},{y})");
@@ -809,7 +845,7 @@ mod tests {
         for pipes in [Pipes::NonRbPlus { pipes_log2: 4 }, Pipes::NonRbPlus { pipes_log2: 6 }, Pipes::RbPlus { group: 10 }, Pipes::RbPlus { group: 14 }] {
             for sw in [9u32, 21, 22, 24, 25, 26, 27] {
                 for el in 0..5usize {
-                    let l = NativeLayout::new(&desc(sw, FMT_BY_LOG2[el], 512, 384, 1), pipes).unwrap();
+                    let l = NativeLayout::new_evidence(&desc(sw, FMT_BY_LOG2[el], 512, 384, 1), pipes).unwrap();
                     let m = &l.mips[0];
                     let mut seen = vec![false; (l.slice_size >> el) as usize];
                     for y in 0..m.height {
@@ -833,7 +869,7 @@ mod tests {
                 let block = el >= 3 && sw % 2 == 1; // some BCn too
                 let (fmt, w, h) = if block { (if el == 3 { FMT_BC8 } else { FMT_BC16 }, 700u32, 520u32) } else { (FMT_BY_LOG2[el], 300, 200) };
                 let old = tiling::layout(sw, el as u32, w, h, 9, block).unwrap();
-                let new = NativeLayout::new(&desc(sw, fmt, w, h, 9), pipes).unwrap();
+                let new = NativeLayout::new_evidence(&desc(sw, fmt, w, h, 9), pipes).unwrap();
                 // 256 B modes: a different mip layout (named); the old core is compared on the
                 // other modes.
                 let layout_differs = !same_layout(&old, &new);
@@ -887,7 +923,7 @@ mod tests {
                 // 4-, 8- and 16-byte elements, texel and BCn (BC1 8 bytes, BC7 16 bytes).
                 for fmt in [56u16, 64, 77, FMT_BC8, FMT_BC16, 1, 14] {
                     for (w, h, levels) in [(300u32, 200u32, 9u32), (517, 129, 1), (256, 256, 5)] {
-                        let l = NativeLayout::new(&desc(sw, fmt, w, h, levels), pipes).unwrap();
+                        let l = NativeLayout::new_evidence(&desc(sw, fmt, w, h, levels), pipes).unwrap();
                         let slices = 2u32;
                         let mut tiled = vec![0u8; l.size(slices) as usize];
                         let mut originals = Vec::new();
@@ -941,7 +977,7 @@ mod tests {
         let pipes = Pipes::NonRbPlus { pipes_log2: 6 };
         for sw in [21u32, 24, 25, 27] {
             for el in 0..5usize {
-                let l = NativeLayout::new(&desc(sw, FMT_BY_LOG2[el], 1024, 1024, 11), pipes).unwrap();
+                let l = NativeLayout::new_evidence(&desc(sw, FMT_BY_LOG2[el], 1024, 1024, 11), pipes).unwrap();
                 let mut tails = 0;
                 for (mip, m) in l.mips.iter().enumerate() {
                     if m.tail.is_some() {
@@ -957,5 +993,77 @@ mod tests {
                 assert!(tails > 0, "mode {sw} elem {el}");
             }
         }
+    }
+
+    #[test]
+    fn tail_rule_refusal_fires_for_256b_multi_mip_only() {
+        let px = Pipes::NonRbPlus { pipes_log2: 4 };
+        for sw in LAYOUT_DIVERGENCE_256B {
+            for fmt in [56u16, 64, FMT_BC16] {
+                let e = NativeLayout::new(&desc(*sw, fmt, 300, 200, 9), px).unwrap_err();
+                assert_eq!(e.name(), "detile_tail_rule_unproven", "mode {sw} fmt {fmt}");
+                // The evidence path still lays it out.
+                assert!(NativeLayout::new_evidence(&desc(*sw, fmt, 300, 200, 9), px).is_ok());
+                // One mip: unchanged.
+                let one = NativeLayout::new(&desc(*sw, fmt, 300, 200, 1), px).unwrap();
+                let lin = noise(one.mips[0].width as usize * one.mips[0].height as usize * (1usize << one.elem_log2), 5);
+                let mut tiled = vec![0u8; one.size(1) as usize];
+                one.tile_mip(&lin, 0, 0, &mut tiled).unwrap();
+                assert_eq!(one.detile_mip(&tiled, 0, 0), lin);
+            }
+        }
+    }
+
+    #[test]
+    fn xor_refusal_fires_exactly_where_native_and_old_core_diverge() {
+        let p16 = Pipes::NonRbPlus { pipes_log2: 4 };
+        let (mut refused, mut allowed) = (0, 0);
+        let mut inputs: Vec<Pipes> = (0..=6).map(|g| Pipes::NonRbPlus { pipes_log2: g }).collect();
+        inputs.extend((0..15).map(|group| Pipes::RbPlus { group }));
+        for pipes in inputs {
+            for sw in MAPPED_MODES {
+                if LAYOUT_DIVERGENCE_256B.contains(&sw) {
+                    continue; // single-mip below, multi-mip refuses for the tail rule
+                }
+                for el in 0..5usize {
+                    let diverges = !high_terms(sw, el as u32, pipes).unwrap().is_empty();
+                    let r = NativeLayout::new(&desc(sw, FMT_BY_LOG2[el], 1024, 1024, 3), pipes);
+                    if diverges {
+                        assert_eq!(r.unwrap_err().name(), "detile_xor_unproven", "{pipes:?} mode {sw} elem {el}");
+                        refused += 1;
+                    } else {
+                        assert!(r.is_ok(), "{pipes:?} mode {sw} elem {el}");
+                        allowed += 1;
+                    }
+                }
+            }
+        }
+        // The documented 16-pipe list is exactly what refuses there.
+        for &(sw, bytes, _) in DIVERGENCE_AT_16_PIPES {
+            let el = bytes.trailing_zeros() as usize;
+            assert_eq!(NativeLayout::new(&desc(sw, FMT_BY_LOG2[el], 512, 512, 1), p16).unwrap_err(), Refusal::XorUnproven);
+        }
+        assert!(refused > 0 && allowed > 0);
+        println!("XOR GATE: {refused} (pipe input, mode, element) cases refuse, {allowed} identical cases detile");
+    }
+
+    #[test]
+    fn identical_case_still_detiles_publicly() {
+        // Mode 25 (64K S_X), 4-byte elements, 16 pipes: no bit above the block, identical to the old core.
+        let p16 = Pipes::NonRbPlus { pipes_log2: 4 };
+        let l = NativeLayout::new(&desc(25, 56, 300, 200, 6), p16).unwrap();
+        let old = tiling::layout(25, 2, 300, 200, 6, false).unwrap();
+        let full = noise(l.size(1) as usize, 11);
+        for mip in 0..l.mips.len() {
+            let mut old_out = Vec::new();
+            old.detile(&full, mip, 0, &mut old_out);
+            assert_eq!(l.detile_mip(&full, mip, 0), old_out, "mip {mip}");
+        }
+        // And a 64K non-XOR mode with no pipe count at all.
+        let l = NativeLayout::new(&desc(9, 64, 300, 200, 4), Pipes::Unproven).unwrap();
+        let lin = noise(l.mips[0].width as usize * l.mips[0].height as usize * 8, 2);
+        let mut tiled = vec![0u8; l.size(1) as usize];
+        l.tile_mip(&lin, 0, 0, &mut tiled).unwrap();
+        assert_eq!(l.detile_mip(&tiled, 0, 0), lin);
     }
 }

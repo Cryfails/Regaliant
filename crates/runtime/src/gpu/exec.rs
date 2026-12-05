@@ -17258,6 +17258,9 @@ pub struct Exec {
     /// SPAN_GEN when its oldest batch not yet submitted began (u64::MAX:
     /// none), registered in EXEC_GENS (`reap_spans`).
     open_gen: std::sync::Arc<AtomicU64>,
+    /// A backing pass's pin: while set, submits keep `open_gen` at the claim batch's (`rres::BackingPin`).
+    /// None unless armed, so off every site below is one compare.
+    backing_pin: rres::BackingPinSlot,
     /// The graphics queue's family (command processor and parallel
     /// workers): batch-start copies are shared (`gpu::precache`).
     shares_pre: bool,
@@ -19561,6 +19564,7 @@ impl Exec {
                     EXEC_GEN_NAMES.lock().push(name.to_string());
                     g
                 },
+                backing_pin: rres::BackingPinSlot::none(),
                 shares_pre: true,
                 shared_pending: Vec::new(),
                 shared_kept: Vec::new(),
@@ -19833,6 +19837,10 @@ impl Exec {
         // search below; before the open generation is set, which a last apply would reset.)
         if self.parked > 0 {
             self.apply_parked();
+        }
+        // (A backing pin let go by its hold, or over the cap, no longer keeps the claim batch's generation.)
+        if self.backing_pin.is_set() && self.backing_pin.begin(self.batch_count) && self.closed.is_empty() && self.parked == 0 {
+            self.open_gen.store(u64::MAX, Ordering::SeqCst);
         }
         // Imports looked up from now on belong to this batch (`reap_spans`).
         if self.open_gen.load(Ordering::Relaxed) == u64::MAX {
@@ -20646,6 +20654,8 @@ impl Exec {
             }
             self.stage_used = 0;
             self.slots[i].seq = PENDING;
+            // (A batch closed under a backing pin: the pass refuses, as for a submit.)
+            let _ = self.backing_pin.keeps(true);
             self.pending_promises.clear();
             self.pending_log.clear();
             self.recording = false;
@@ -20760,7 +20770,11 @@ impl Exec {
             C42X[X_INFL_N].fetch_add(1, Ordering::Relaxed);
             C42X[X_INFL_MAX].fetch_max(k, Ordering::Relaxed);
         }
-        self.open_gen.store(u64::MAX, Ordering::SeqCst);
+        // (A live backing pin keeps the claim batch's generation, and the pass refuses: native work of
+        // an unpublished pass may be in this batch, or a cross-queue or CPU wait may serve work inside it.)
+        if !self.backing_pin.keeps(true) {
+            self.open_gen.store(u64::MAX, Ordering::SeqCst);
+        }
         if !self.fe2_up.is_empty() {
             if !pre_on_c {
                 // (`tune fuse_war` 4 and 5: before the pages count as current for later readers.)
@@ -20904,6 +20918,8 @@ impl Exec {
         obs::execution::BatchEvidence::note(self.observe_batch.take(), obs::U, obs::code::disposition::DISCARDED, obs::U);
         self.late_clear();
         self.label_close();
+        // (A backing pass loses its batch: broken, `backing_pass_batch_dropped`.)
+        self.backing_pin.release();
         if self.closed.is_empty() {
             self.open_gen.store(u64::MAX, Ordering::SeqCst);
         }
@@ -29216,6 +29232,8 @@ impl Exec {
             self.stopped = true;
             self.stop_why = why;
         }
+        // (A stopped executor ends a backing pass: broken, `backing_pass_batch_dropped`.)
+        self.backing_pin.release();
     }
 
     /// A level-3 split run's recording begins on this executor (`reg`: the run's writes by part,
@@ -29616,8 +29634,10 @@ impl Exec {
         if self.par_worker && !self.held && self.parked == 0 {
             self.held_promises.clear();
         }
-        // (Closed batches left, a held run's: their imports are still to be kept.)
-        if self.quiet() {
+        // (Closed batches left, a held run's: their imports are still to be kept; a live backing pin keeps
+        // the claim batch's generation, as `submit_for` does.)
+        let pinned = self.backing_pin.keeps(true);
+        if self.quiet() && !pinned {
             self.open_gen.store(u64::MAX, Ordering::SeqCst);
         }
         last
@@ -29748,6 +29768,8 @@ impl Exec {
             if self.par_worker && !self.held {
                 self.held_promises.clear();
             }
+            // (A backing pass cannot span parked batches: broken, `backing_pass_batch_dropped`.)
+            self.backing_pin.release();
             // (While it records, its older value stays: the safe side.)
             if !self.recording && self.closed.is_empty() {
                 self.open_gen.store(u64::MAX, Ordering::SeqCst);
@@ -29779,6 +29801,8 @@ impl Exec {
             self.discard_closed();
             return;
         }
+        // (A backing pass loses the batches it dropped: broken, `backing_pass_batch_dropped`.)
+        self.backing_pin.release();
         let tail = self.closed.split_off(keep.min(self.closed.len()));
         let c = ctx();
         for b in tail {
@@ -29843,6 +29867,7 @@ impl Exec {
         if self.parked == 0 {
             self.held_promises.clear();
         }
+        self.backing_pin.release();
         if !self.recording && self.parked == 0 {
             self.open_gen.store(u64::MAX, Ordering::SeqCst);
         }
@@ -33379,7 +33404,14 @@ impl Exec {
 
 impl Drop for Exec {
     fn drop(&mut self) {
+        // (The pin lets go before the flush, which would keep its generation, and the generation is
+        // reset after it: EXEC_GENS entries are never removed.)
+        let pinned = self.backing_pin.is_set();
+        self.backing_pin.release();
         self.flush();
+        if pinned {
+            self.open_gen.store(u64::MAX, Ordering::SeqCst);
+        }
         let c = ctx();
         // (Lane PUSH: the side ring's slots are freed the same way.)
         self.slots.append(&mut self.side_slots);

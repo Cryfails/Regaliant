@@ -56,6 +56,12 @@ const CARD_SLOT: [u8; 0x300] = {
 /// The context register file as a bit set (0x2000 registers), for `Record::unwritten`.
 const FILE_WORDS: usize = 0x2000 / 64;
 
+/// The streamout and stage-mode registers the own-packet span proof reads at each member draw (CHECK-SPAN-OWN fix 1):
+/// VGT_STRMOUT_CONFIG 0x2e5 and VGT_STRMOUT_BUFFER_CONFIG 0x2e6 (streamout), the stage-enable words 0x290 and 0x2d5.
+/// They are kept apart from `CARD_REGS` (the lowering's witness list is unchanged). A value is as set by a
+/// SET_CONTEXT_REG packet or a context pair load of the record, from the protected copy, and is never a default.
+pub(in crate::gpu) const STAGE_REGS: [u16; 4] = [0x2e5, 0x2e6, 0x290, 0x2d5];
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::gpu) enum Refusal {
     History, Identity, Grown, Resubmitted, SharedWriter, Secondary,
@@ -280,9 +286,11 @@ struct ContextWords {
     viewport: [Option<Word>; 6],
     /// The last word set for each of `CARD_REGS`, or none: unread, never a default.
     card: [Option<Word>; 43],
+    /// The last word set for each of `STAGE_REGS`, or none: unread, never a default.
+    stage: [Option<Word>; 4],
 }
 
-const FRESH: ContextWords = ContextWords { clip: Err(Refusal::DefaultClip), viewport: [None; 6], card: [None; 43] };
+const FRESH: ContextWords = ContextWords { clip: Err(Refusal::DefaultClip), viewport: [None; 6], card: [None; 43], stage: [None; 4] };
 
 pub(in crate::gpu) struct Write {
     pub at: Option<Occurrence>,
@@ -301,7 +309,15 @@ pub(in crate::gpu) struct Draw {
     pub veto: Check<()>,
     /// Each of `CARD_REGS` as set when the draw issued, or `Unseeded` (unread; the existing refusal for an unread word).
     context: [(u16, Check<Word>); 43],
+    /// Each of `STAGE_REGS` as set when the draw issued, or `Unseeded` (unread: the register is not proven off).
+    stage: [(u16, Check<Word>); 4],
     words: Check<DrawWords>,
+}
+
+impl Draw {
+    /// The streamout and stage-mode registers as the draw saw them, in `STAGE_REGS` order: the word that set each, or
+    /// `Unseeded` for a register no packet of the record set since the record began or the last context clear.
+    pub(in crate::gpu) fn stage(&self) -> &[(u16, Check<Word>); 4] { &self.stage }
 }
 
 pub(in crate::gpu) struct Input {
@@ -580,6 +596,7 @@ impl Builder {
         if let Some(&slot) = CARD_SLOT.get(register as usize).filter(|&&slot| slot != NONE) {
             self.state.card[usize::from(slot)] = Some(value);
         }
+        if let Some(slot) = STAGE_REGS.iter().position(|&r| u32::from(r) == register) { self.state.stage[slot] = Some(value); }
         if register == CLIP { self.state.clip = Ok(value); }
         if let Some(slot) = register.checked_sub(VIEWPORT).and_then(|i| self.state.viewport.get_mut(i as usize)) {
             *slot = Some(value);
@@ -885,8 +902,9 @@ impl Builder {
                     _ => Err(Refusal::Identity),
                 };
                 let context = std::array::from_fn(|i| (CARD_REGS[i], this.state.card[i].ok_or(Refusal::Unseeded)));
+                let stage = std::array::from_fn(|i| (STAGE_REGS[i], this.state.stage[i].ok_or(Refusal::Unseeded)));
                 let item = Draw { key, at, viewport: this.viewport(), clip: this.state.clip,
-                    prior_writes: this.record.writes.len(), veto: this.veto, context, words };
+                    prior_writes: this.record.writes.len(), veto: this.veto, context, stage, words };
                 if this.record.draws.insert((key.callers, key.packet), item).is_some() {
                     return Err(Refusal::Identity);
                 }
@@ -927,7 +945,7 @@ impl Builder {
 }
 
 #[cfg(test)]
-mod tests {
+pub(in crate::gpu) mod tests {
     use super::*;
     use crate::gpu::native_pass::direct::span::consumed::{AllWriters, ReadPin};
     use spot::{ClearCapture, Fill, Identity, PairSlice};
@@ -1018,6 +1036,115 @@ mod tests {
                 cached_address: ENCODER + 0xfc, cached_word: pair[1] });
             b.pair(at, index, pair, receipt).unwrap();
         }
+    }
+
+    /// What a `spot_fixture` pass holds, beyond the defaults (a pair load of the six viewport pairs, the clip set, one draw).
+    #[derive(Clone, Copy, Default)]
+    pub(in crate::gpu) struct SpotShape<'a> {
+        /// Extra context pairs of the pass's pair load.
+        pub pair_regs: &'a [[u32; 2]],
+        /// SET_CONTEXT_REG packets (register, value) before the clip.
+        pub set_regs: &'a [[u32; 2]],
+        /// A CLEAR_STATE after those sets.
+        pub reset: bool,
+        /// The prior-writes evidence is unknown: the record is vetoed.
+        pub veto: bool,
+        /// A clear fill dispatch before the first draw.
+        pub fill: bool,
+        /// A second draw after these SET_CONTEXT_REG packets.
+        pub second: Option<&'a [[u32; 2]]>,
+    }
+
+    /// A finished record of one Spot pass and the span's packets as the scan would list them (the pair load, the sets, the
+    /// clip, the fill, the draws): for the own-packet span tests of `c2w::span_own`.
+    pub(in crate::gpu) struct SpotFixture {
+        pub record: Record,
+        pub packets: Vec<crate::gpu::exec::settled::SpanPacket>,
+        pub load: u64,
+        pub draws: Vec<u64>,
+        pub fill: Option<u64>,
+    }
+
+    pub(in crate::gpu) fn spot_fixture(shape: SpotShape<'_>) -> SpotFixture {
+        let mut pairs = viewport_pairs().to_vec();
+        pairs.extend_from_slice(shape.pair_regs);
+        let set = |&[register, value]: &[u32; 2]| vec![pm4_hdr(op::SET_CONTEXT_REG, 2, false), register, value];
+        // The packets after the pair load, in order: (words, is a draw or dispatch).
+        let mut rest: Vec<(Vec<u32>, bool)> = shape.set_regs.iter().map(|r| (set(r), false)).collect();
+        if shape.reset { rest.push((vec![pm4_hdr(op::CLEAR_STATE, 1, false), 0], false)); }
+        rest.push((initial_clip().to_vec(), false));
+        if shape.fill { rest.push((CLEAR.to_vec(), true)); }
+        rest.push((DRAW.to_vec(), true));
+        if let Some(sets) = shape.second {
+            rest.extend(sets.iter().map(|r| (set(r), false)));
+            rest.push((DRAW.to_vec(), true));
+        }
+        let load = header(pairs.len() as u32).to_vec();
+        let mut at = ROOT + 4 * load.len() as u64;
+        let placed: Vec<(u64, &Vec<u32>, bool)> = rest.iter().map(|(words, issued)| {
+            let here = at;
+            at += 4 * words.len() as u64;
+            (here, words, *issued)
+        }).collect();
+        let fill = shape.fill.then(|| placed.iter().find(|(_, words, issued)| *issued && words[..] == CLEAR).unwrap().0);
+        let words: Vec<u32> = load.iter().chain(rest.iter().flat_map(|(words, _)| words.iter())).copied().collect();
+        let mut inp = input(words, &pairs, ROOT);
+        if shape.veto { inp.prior_writes = Err(Refusal::WritesUnknown); }
+        let mut b = Builder::new(capture(ROOT, false, fill), inp).unwrap();
+        read_pairs(&mut b, ROOT, &pairs, PairScope::Pass, false);
+        b.bind_viewport().unwrap();
+        let (mut ordinal, mut draws) = (0, Vec::new());
+        for &(address, words, issued) in &placed {
+            let occurrence = fetch(&mut b, address, words);
+            if !issued { continue; }
+            b.use_draw(occurrence, key(occurrence, ordinal), 1, Ok(Vec::new())).unwrap();
+            ordinal += 1;
+            if fill != Some(address) { draws.push(address); }
+        }
+        let record = b.finish().unwrap();
+        let listed = |address: u64, words: &[u32]| crate::gpu::exec::settled::SpanPacket {
+            at: address, header: words[0], first: words.get(1).copied().unwrap_or(0), second: words.get(2).copied().unwrap_or(0) };
+        let packets = std::iter::once(listed(ROOT, &load)).chain(placed.iter().map(|(a, w, _)| listed(*a, w))).collect();
+        SpotFixture { record, packets, load: ROOT, draws, fill }
+    }
+
+    impl Record {
+        /// Test only: keeps the first `keep` protected ranges (the rest are dropped, as if never copied).
+        pub(in crate::gpu) fn keep_protected(&mut self, keep: usize) { self.input.protected.truncate(keep); }
+    }
+
+    fn stage_values(record: &Record) -> Vec<[Check<u32>; 4]> {
+        record.pass_draws().map(|draw| draw.stage().each_ref().map(|(_, word)| word.map(|w| w.value))).collect()
+    }
+
+    #[test]
+    fn stage_registers_are_the_last_word_a_set_or_a_pair_load_gave_the_draw() {
+        assert_eq!(STAGE_REGS, [0x2e5, 0x2e6, 0x290, 0x2d5]);
+        let f = spot_fixture(SpotShape { pair_regs: &[[0x2e5, 0], [0x2e6, 0]], set_regs: &[[0x290, 1], [0x290, 0], [0x2d5, 1 << 23]], ..Default::default() });
+        assert_eq!(stage_values(&f.record), [[Ok(0), Ok(0), Ok(0), Ok(1 << 23)]]);
+        // The words are the record's: the pair loads' from the table copy, the sets' from the command buffer.
+        let draw = f.record.pass_draws().next().unwrap();
+        let words = draw.stage().each_ref().map(|(_, word)| word.unwrap().address);
+        assert_eq!(words[0], TABLE + 8 * 6 + 4);
+        assert_eq!(words[1], TABLE + 8 * 7 + 4);
+        assert!(words[2] >= ROOT + 16 + 12 && words[3] > words[2]);
+        assert!(draw.stage().iter().all(|(_, word)| f.record.word_storage(&word.unwrap()).is_some()));
+    }
+
+    #[test]
+    fn a_stage_register_nobody_set_is_unseeded_never_a_default_and_a_clear_drops_them() {
+        let f = spot_fixture(SpotShape { pair_regs: &[[0x2e5, 0]], ..Default::default() });
+        assert_eq!(stage_values(&f.record), [[Ok(0), Err(Refusal::Unseeded), Err(Refusal::Unseeded), Err(Refusal::Unseeded)]]);
+        let f = spot_fixture(SpotShape { set_regs: &[[0x2e5, 0], [0x2e6, 0], [0x290, 0], [0x2d5, 0]], reset: true, ..Default::default() });
+        assert_eq!(stage_values(&f.record), [[Err(Refusal::Unseeded); 4]]);
+        let f = spot_fixture(SpotShape { set_regs: &[[0x2e5, 0], [0x2e6, 0], [0x290, 0], [0x2d5, 0]], ..Default::default() });
+        assert_eq!(stage_values(&f.record), [[Ok(0); 4]]);
+    }
+
+    #[test]
+    fn each_draw_keeps_the_stage_registers_as_set_when_it_issued() {
+        let f = spot_fixture(SpotShape { set_regs: &[[0x2e5, 0], [0x2e6, 0], [0x290, 0], [0x2d5, 0]], second: Some(&[[0x2e5, 1]]), ..Default::default() });
+        assert_eq!(stage_values(&f.record), [[Ok(0); 4], [Ok(1), Ok(0), Ok(0), Ok(0)]]);
     }
 
     #[test]

@@ -4630,6 +4630,9 @@ impl Exec {
                     if only_depth { old::boundary(OldSegment::Emit); }
                     c.device.cmd_clear_attachments(cmd, &[ca], &[vk::ClearRect { rect: sc, base_array_layer: 0, layer_count: 1 }]);
                     if only_depth {
+                        if a.a7 && super::super::native_pass::direct::capture::spot_armed() {
+                            super::super::native_pass::spotcap::recorded(|| (self.race_id, self.batch_count), None);
+                        }
                         np::Batch::record_old(&mut self.native_batch, OldPath::Full);
                         np::Batch::record(&mut self.native_batch, || np::DrawEvidence {
                             target0: depth.as_ref().map(|target| target.key.base), clear_substitution: true,

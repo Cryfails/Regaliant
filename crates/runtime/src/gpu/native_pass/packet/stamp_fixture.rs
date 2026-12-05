@@ -193,9 +193,9 @@ fn stamp_armed_k2_rows_equal_off() {
     });
 }
 
-// The packet rows of the clip check fixture and the C3 rows of a walk with a foreign packet, as trunk d3b4c918
-// wrote them, which the stamp must not change when it is off (rows with a clock in them are cut).
-const SF_TRUNK_ROWS: &str = include_str!("stamp_off_trunk_rows_d3b4c918.txt");
+// The packet rows of the clip check fixture and the C3 rows of a walk with a foreign packet on trunk 8a5122c6.
+// These fixture paths produce the same rows as d3b4c918. Clock fields are excluded below.
+const SF_TRUNK_ROWS: &str = include_str!("stamp_off_trunk_rows_8a5122c6.txt");
 const SF_CLIP_ROW: &str = "NPASS PACKET_CLIP label=K2 view=unavailable reset_emits=0 opens=0 closes=0 close_unmatched=0 window_nested=0 window_open_at_walk=0 changed_in_walk=0 witness_differs=0 image_mismatch=0 walks=1 candidate_route_covered=0 words_01=0 words_00=0 words_other=0 bit22=0";
 
 #[test]

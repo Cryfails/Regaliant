@@ -282,6 +282,7 @@ struct ArmOptions {
     viewport_hooks: bool,
     view: Option<u32>,
     oldcore_time: oldcore::Mode,
+    oldcore_fail: bool,
 }
 
 impl ArmOptions {
@@ -321,6 +322,7 @@ impl ArmOptions {
                 "viewport_hooks" => options.viewport_hooks = true,
                 "oldcore_time=match" => options.oldcore_time = oldcore::Mode::Match,
                 "oldcore_time=timed" => options.oldcore_time = oldcore::Mode::Timed,
+                "oldcore_fail=1" => options.oldcore_fail = true,
                 word if word.starts_with("view=") => {
                     options.view = Some(word[5..].parse().map_err(|_| USAGE)?);
                 }
@@ -348,6 +350,7 @@ impl ArmOptions {
             "TM" => oldcore::Mode::Match, "T" => oldcore::Mode::Timed, _ => oldcore::Mode::Off,
         };
         if self.oldcore_time != expected_mode { return Err(USAGE); }
+        if self.oldcore_fail && expected_mode == oldcore::Mode::Off { return Err(USAGE); }
         Ok(self)
     }
 
@@ -581,6 +584,7 @@ fn arm_window<'a>(
     if meter_edges {
         if label == "A" { control.oldcore_price = oldcore::Price::default(); }
         if oldcore_only || label == "A" {
+            oldcore::arm_fail(options.oldcore_fail);
             oldcore::arm(epoch, options.oldcore_time, true, counters.as_ref());
         }
         tune_edge(label, "arm");
@@ -677,7 +681,7 @@ pub(super) fn readers_off(finish: impl FnOnce()) {
 }
 
 pub(crate) const USAGE: &str =
-    "usage: npass reset | npass arm <X|A|H|E1|A2|K|K2|K2T|N|U|F|R|TM|T|W|W0|W2|L|A3|P|A4|O1|O2|O3|S> <8|32|128> [seal_order=<0|1>] [cull_join=<0|1>] [lower_draw] [fam2_rows] [draw_sites=<0|1>] [reader_proof=<0|1>] [setters] [preset_hook] [armed_ro_reads|refuse_armed] [site_timers] [legacy_reads] [witness_b] [w0_sync_cause=1] [clip_check] [clip_hooks] [clip_stamp] [clip_stamp_audit] [clip_stamp_diag] [viewport_hooks] [native_emit=2|4] [c3_stop_trace] [oldcore_time=<match|timed>] [view=<n>] | npass report | npass switch stream_receipts <0|1> | npass fault_shadow <0|1>";
+    "usage: npass reset | npass arm <X|A|H|E1|A2|K|K2|K2T|N|U|F|R|TM|T|W|W0|W2|L|A3|P|A4|O1|O2|O3|S> <8|32|128> [seal_order=<0|1>] [cull_join=<0|1>] [lower_draw] [fam2_rows] [draw_sites=<0|1>] [reader_proof=<0|1>] [setters] [preset_hook] [armed_ro_reads|refuse_armed] [site_timers] [legacy_reads] [witness_b] [w0_sync_cause=1] [clip_check] [clip_hooks] [clip_stamp] [clip_stamp_audit] [clip_stamp_diag] [viewport_hooks] [native_emit=2|4] [c3_stop_trace] [oldcore_time=<match|timed>] [oldcore_fail=1] [view=<n>] | npass report | npass switch stream_receipts <0|1> | npass fault_shadow <0|1>";
 
 fn require_measurement() -> Result<(), &'static str> {
     if flightrec::measurement_owned_by(flightrec::MeasurementOwner::NativePass) {
@@ -989,12 +993,15 @@ pub(crate) fn report(explicit: bool) -> Result<(), &'static str> {
         if let Some((score, drain)) = window.w2.as_ref().zip(w2_drain) {
             super::rres_w2::render(&mut result, window.options.view, scored, score, submissions, drain);
         }
+        // (RRES.29: rows only when the settled query was asked or its check mode is on.)
+        crate::gpu::exec::settled::render_rows(&mut result);
+        crate::gpu::exec::submission_prefix::render_rows(&mut result);
         if window.meter_edges && window.label == "A" { control.oldcore_price.base = oldcore::cpu_per_flip(scored); }
         if window.options.oldcore_time == oldcore::Mode::Match { control.oldcore_price.matched = oldcore::cpu_per_flip(scored); }
         oldcore::stop();
         if let Some(counters) = &window.oldcore {
             oldcore::render(&mut result, window.label, window.options.view, window.options.oldcore_time, scored,
-                window.tsc_pair_ticks as u64, &control.oldcore_price, counters);
+                window.tsc_pair_ticks as u64, &control.oldcore_price, counters, window.options.oldcore_fail);
         }
         reader_cost::stop();
         let mut hook_rows = String::new();
@@ -1623,6 +1630,18 @@ mod tests {
             }
             assert!(ArmOptions::default().packet_options(label).is_err());
         }
+    }
+
+    #[test]
+    fn oldcore_fail_is_an_opt_in_on_the_meter_labels_only() {
+        assert!(!ArmOptions::parse(["oldcore_time=timed"]).unwrap().oldcore_fail);
+        for (label, word) in [("TM", "oldcore_time=match"), ("T", "oldcore_time=timed")] {
+            let on = ArmOptions::parse([word, "oldcore_fail=1"]).unwrap();
+            assert!(on.packet_options(label).unwrap().oldcore_fail);
+        }
+        assert!(ArmOptions::parse(["oldcore_fail=1"]).unwrap().packet_options("A").is_err());
+        assert!(ArmOptions::parse(["oldcore_fail=0"]).is_err());
+        assert!(USAGE.contains("[oldcore_fail=1]"));
     }
 
     #[test]

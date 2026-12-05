@@ -2,6 +2,7 @@
 
 use super::device::Capabilities;
 use super::derive::{DerivedRun, DerivedState, StencilFace};
+use super::part::{DsFacts, OLD_FIXED, RasterFacts, Seven};
 use super::shaders::GraphicsShaders;
 use crate::gpu::vk::defer::{self, ShaderState};
 use ash::vk;
@@ -136,6 +137,42 @@ impl State {
             colors, color_count: state.color_count, blend_constants: state.blend_constants,
             logic_enable: fixed.logic_op_enable, logic_op: state.logic_op,
         }
+    }
+
+    /// The native part's State from the shared decisions (C2W.27): the values the old draw records through the same pure
+    /// functions (`topology_of`, `viewport_of`, `scissor_of`, `DsRegs::facts`, `RasterRegs::facts`, `depth_clamp_of`), each
+    /// over sealed inputs, with the seven fields the old core has only as create-info defaults taken from the game
+    /// (`GameFixed::checked`, already compared with the old draw's). The four fields the old core fixes (`OLD_FIXED`:
+    /// discard, fill mode, line width, one sample) come from there. The native draw has no colour target and sets no blend
+    /// constants (inert, and `target_differs` refuses a part with a target).
+    pub(in crate::gpu) fn from_facts(
+        topology: vk::PrimitiveTopology, viewport: [u32; 6], scissor: vk::Rect2D, raster: &RasterFacts, ds: &DsFacts,
+        depth_clamp: bool, seven: &Seven,
+    ) -> Self {
+        Self {
+            viewport: Viewport(viewport), scissor, topology,
+            primitive_restart: raster.restart, rasterizer_discard: OLD_FIXED.rasterizer_discard,
+            polygon_mode: OLD_FIXED.polygon_mode, cull: raster.cull, front: raster.front,
+            line_width: OLD_FIXED.line_width.to_bits(), depth_bias_enable: raster.bias_on, depth_bias: raster.bias.unwrap_or([0; 3]),
+            depth_test: ds.z_test, depth_write: ds.z_write, depth_compare: raster.zop,
+            depth_bounds_test: seven.depth_bounds_test, depth_bounds: seven.depth_bounds,
+            depth_clamp, depth_clip: seven.depth_clip,
+            stencil_test: ds.s_test,
+            stencil: raster.stencil.map(|face| StencilFace {
+                ops: face.ops, compare_mask: face.compare_mask, write_mask: face.write_mask, reference: face.reference,
+            }),
+            samples: OLD_FIXED.samples, sample_mask: seven.sample_mask,
+            alpha_to_coverage: seven.alpha_to_coverage, alpha_to_one: seven.alpha_to_one,
+            colors: [BlendSlot::default(); 8], color_count: 0, blend_constants: None,
+            logic_enable: seven.logic_enable, logic_op: seven.logic_op,
+        }
+    }
+
+    /// Both stencil faces as plain values (ops, compare mask, write mask, reference), for tests outside `direct`, where
+    /// `StencilFace` is not nameable.
+    #[cfg(test)]
+    pub(in crate::gpu) fn stencil_values(&self) -> [((vk::StencilOp, vk::StencilOp, vk::StencilOp, vk::CompareOp), u32, u32, u32); 2] {
+        self.stencil.map(|f| (f.ops, f.compare_mask, f.write_mask, f.reference))
     }
 
     /// Check requirements that depend on the logical device before recording

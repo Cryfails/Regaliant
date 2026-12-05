@@ -1051,8 +1051,9 @@ mod tests {
         out.lines().find(|row| row.starts_with("NPASS HANDOVER label=S ")).unwrap().to_owned()
     }
 
-    // The same row as trunk d3b4c918 wrote it. The stamp is process-wide state, so the test runs in a child of its own.
-    const HANDOVER_S_TRUNK_ROW: &str = include_str!("packet/stamp_off_trunk_handover_row_d3b4c918.txt");
+    // Trunk 8a5122c6 uses the same fixture and row renderer as d3b4c918.
+    // The stamp is process-wide state, so the test runs in a child of its own.
+    const HANDOVER_S_TRUNK_ROW: &str = include_str!("packet/stamp_off_trunk_handover_row_8a5122c6.txt");
 
     #[test]
     fn stamp_off_and_armed_handover_s_row_match_base_trunk() {

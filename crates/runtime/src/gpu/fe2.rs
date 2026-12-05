@@ -6981,6 +6981,27 @@ pub fn c4_arm_control(what: &str) -> Result<String, String> {
     }
 }
 
+/// RRES.29 settled query (transitional: old-core source, removed with the old core): bumped (Release) once a release of
+/// held pages has written them (`c4_release_pages`).
+pub static C4_RELEASE_GEN: AtomicU64 = AtomicU64::new(0);
+
+/// Whether front end 4 may hold a page of the reads: with C4 on and no held map yet, unknown is held, never "not
+/// held" (`c4_any_held` answers false there); with C4 off nothing is held.
+pub fn c4_held_verdict(on: bool, map_set: bool, any_held: impl FnOnce() -> bool) -> bool {
+    if !on {
+        return false;
+    }
+    if !map_set {
+        return true;
+    }
+    any_held()
+}
+
+/// `c4_held_verdict` for `reads` (RRES.29, the settled query).
+pub fn c4_may_hold(reads: &[(u64, u64)]) -> bool {
+    c4_held_verdict(c4_on(), HELD_MAP.get().is_some(), || reads.iter().any(|&(a, n)| c4_any_held(a, a.saturating_add(n.max(1)))))
+}
+
 /// Whether a page of guest [lo, hi) is held (the bitmap; false without C4).
 pub fn c4_any_held(lo: u64, hi: u64) -> bool {
     if !c4_on() {
@@ -7865,6 +7886,8 @@ fn c4_release_pages(pages: &[u64]) -> Result<(), String> {
             c.device.free_memory(smem, None);
         }
     }
+    // (RRES.29: every page of this round is written now; a settled query whose epoch is older refuses.)
+    C4_RELEASE_GEN.fetch_add(1, Ordering::Release);
     drop(lock);
     drop(gate);
     C4X[X_ROUNDS].fetch_add(1, Ordering::Relaxed);

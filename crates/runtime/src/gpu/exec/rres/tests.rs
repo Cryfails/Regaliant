@@ -27,6 +27,7 @@ impl FakeExecutor {
             binding: (vk::Buffer::from_raw(9), base - MIRROR_BASE, PAGE),
             want: if base == B { 8 } else { 9 },
             update: Update::Late((base, base + PAGE)),
+            walk: 1,
         })
     }
 
@@ -113,4 +114,40 @@ fn rres_commit_map_refuses_before_the_claim_on_generation_change() {
     assert_eq!(check_commit_map(MAP, MAP + 1, None), Err(Refusal::MapMoved));
     assert_eq!(check_commit_map(MAP, MAP, Some(MAP - 1)), Err(Refusal::MapMoved));
     assert_eq!(check_commit_map(MAP, MAP, Some(MAP)), Ok(()));
+}
+
+/// RRES.31: a walk is good only on the executor that made it.
+#[test]
+fn rres31_walk_from_another_executor_refuses_batch() {
+    assert_eq!(check_walk_executor(7, 7), Ok(()));
+    assert_eq!(check_walk_executor(7, 8), Err(Refusal::Batch));
+}
+
+/// RRES.31: every answer must come from the walk it is committed with.
+#[test]
+fn rres31_answer_from_another_walk_refuses_batch() {
+    let exec = FakeExecutor::new();
+    let own = exec.place_try(A, true).unwrap();
+    assert_eq!(check_answers(1, &[own, own]), Ok(()));
+    let other = Placement { walk: 2, ..own };
+    assert_eq!(check_answers(1, &[own, other]), Err(Refusal::Batch));
+    assert_eq!(check_answers(1, &[]), Ok(()));
+}
+
+/// RRES.31: walk serials are never 0 and never repeat.
+#[test]
+fn rres31_walk_serials_are_unique() {
+    let a = PLACE_SERIAL.fetch_add(1, Relaxed).max(1);
+    let b = PLACE_SERIAL.fetch_add(1, Relaxed).max(1);
+    assert!(a != 0 && b > a);
+}
+
+/// RRES.31: commit checks the executor and the answers before anything else that could write.
+#[test]
+fn rres31_commit_checks_come_before_the_claim() {
+    let src = include_str!("../rres.rs");
+    let commit = &src[src.find("pub(in crate::gpu) fn commit(").unwrap()..];
+    let checks = commit.find("check_answers(walk.serial, answers)?").unwrap();
+    assert!(checks < commit.find("claim()").unwrap());
+    assert!(checks < commit.find("apply(answer").unwrap());
 }

@@ -365,7 +365,22 @@ fn code_slice(addr: u64) -> Option<&'static [u32]> {
     Some(unsafe { std::slice::from_raw_parts(addr as *const u32, size / 4) })
 }
 
-/// Decodes (and caches) the program at `addr`; returns it and its hash.
+/// Hash the same decoded extent as P3a when the recorded draw had no receipt.
+pub(in crate::gpu) fn spot_code_hash(addr: u64, registration: u64) -> Option<u64> {
+    use crate::hle::libs::agc;
+    if addr & 3 != 0 || agc::shader_registration(addr)? != registration { return None; }
+    let size = agc::shader_code_size(addr)?;
+    let mut bytes = vec![0; size];
+    crate::mem::copy_checked_diagnostic(addr, &mut bytes, crate::mem::MAP_GEN.load(std::sync::atomic::Ordering::Acquire))?;
+    if agc::shader_registration(addr)? != registration { return None; }
+    let words: Vec<_> = bytes.chunks_exact(4).map(|bytes| u32::from_le_bytes(bytes.try_into().unwrap())).collect();
+    let insts = rdna::decode_program(&words).ok()?;
+    let last = insts.last()?;
+    let count = (last.pc / 4 + u32::from(last.len)) as usize;
+    Some(hash_words(&words[..count.min(words.len())]))
+}
+
+/// Decodes (and caches) the program at the guest address; returns it and its hash.
 pub(crate) fn program(addr: u64) -> Result<(Arc<Vec<rdna::Inst>>, u64), String> {
     program_local(addr).map(|(p, h)| (Arc::clone(&p.0), h))
 }

@@ -1,0 +1,592 @@
+//! Capture the title's Spot occurrence before the attachment cache check.
+use std::cell::Cell;
+use std::collections::{BTreeMap, HashMap};
+use std::fmt::Write;
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+
+use crate::patch::{GatedHandler, GatedHook, Patcher};
+use super::direct::capture::DrawPair;
+
+const OPEN: u32 = 0xa12ed6;
+const CLEAR: u32 = 0xa12ef9;
+const CLOSE: u64 = 0xa130c1;
+const MAX_ROWS: usize = 512;
+const MAX_OPEN: usize = 128;
+const MAX_PENDING: usize = 32_768;
+const CALLERS: [u32; 6] = [0xa13025, 0xa1303c, 0xa1305e, 0xa1307f, 0xa1309c, 0xa130bc];
+
+static BOOT: OnceLock<bool> = OnceLock::new();
+static TITLE: OnceLock<Result<u64, (u64, String)>> = OnceLock::new();
+static CAPTURE: OnceLock<parking_lot::Mutex<Window>> = OnceLock::new();
+static GATE: AtomicU32 = AtomicU32::new(0);
+static OPEN_COUNT: AtomicU32 = AtomicU32::new(0);
+
+pub(super) fn gate() -> &'static AtomicU32 { &GATE }
+
+pub(crate) fn requested() -> bool {
+    *BOOT.get_or_init(|| std::env::var("DS_SPOTCAP").as_deref() == Ok("1"))
+}
+
+pub(crate) fn check_image(image: &[u8], reserved: &[(u64, usize)]) -> Result<(), (u64, String)> {
+    // The close replays both MOVs, entirely before the decompress call.
+    const FADE_AND_CLOSE: [u8; 12] = [
+        0xe8, 0xbf, 0x2f, 0x0a, 0x00, 0x48, 0x8b, 0x3b, 0x48, 0x8b, 0x75, 0x90,
+    ];
+    if crate::titlefix::overlaps_reserved((CLOSE, 7), reserved)
+        || image.get(CLOSE as usize - 5..CLOSE as usize + 7) != Some(&FADE_AND_CLOSE)
+    {
+        return Err((CLOSE, "Spot fade return mismatch".into()));
+    }
+    // The guard's caller metadata uses these frame layouts, including the
+    // saved mask pointers and descriptor in the two walk children.
+    for &(rva, len, hash) in FRAME_CHECKS {
+        if image.get(rva..rva + len).map(crate::titlefix::fnv1a) != Some(hash) {
+            return Err((rva as u64, "Spot draw frame mismatch".into()));
+        }
+    }
+    Ok(())
+}
+
+// Filled from the title image spans used by the frame reader below.
+const FRAME_CHECKS: &[(usize, usize, u64)] = &[
+    (0x912080, 0x40a, 0x8bf3edb9f74ec462),
+    (0xa12de0, 0x2f0, 0x4beb51bb0fba676a),
+    (0xab57d0, 0xb0, 0xd088b40e891c33e7),
+    (0xab6080, 0x28f, 0x571b2ef99456f249),
+    (0xa1f290, 0x159, 0x13960d7edfe529ac),
+    (0xa2a150, 0xc5, 0xa85570ba7b0055bb),
+    (0xa9c7e0, 0x206, 0x8d9292aa1269166e),
+    (0xa9c9e0, 0x301, 0x35e4d3842108fda8),
+    (0xad8bc0, 0x356, 0xa103a4af78aff72f),
+    (0xad92f0, 0x29c, 0x40827a0bac7486f9),
+];
+
+pub(crate) fn install(p: &mut Patcher<'_>, ranges: &[(u64, u64)], plan: Result<(), (u64, String)>) {
+    let _ = TITLE.set(plan.and_then(|()| {
+        p.hook_group(ranges, &[GatedHook {
+            rva: CLOSE, len: 7, handler: GatedHandler::Arguments {
+                call: close_hook, xmm: 0, xmm_gate: 0, timing_mask: 0,
+            }, arg: 0, gate: Some((GATE.as_ptr() as u64, u32::MAX)), timing: None,
+        }])?;
+        Ok(p.base)
+    }));
+}
+
+pub(super) fn require_hooks() -> Result<(), &'static str> {
+    if !requested() { return Ok(()); }
+    super::draw_sites::require_hooks()?;
+    if let Some(Err((rva, reason))) = TITLE.get() {
+        crate::warn!("NPASS SPOT_GAP rva={rva:#x} reason={reason:?}");
+    }
+    if !matches!(TITLE.get(), Some(Ok(_))) || !super::readers::spot_setup_ready() {
+        return Err("npass Spot boundary hooks unavailable");
+    }
+    Ok(())
+}
+
+pub(super) fn arm(epoch: u64) {
+    if requested() {
+        *CAPTURE.get_or_init(Default::default).lock() = Window { epoch, ..Window::default() };
+    }
+}
+
+pub(super) fn cut(epoch: u64, sequence: u64, first: u64, last: u64) {
+    let Some(window) = CAPTURE.get() else { return };
+    if last == 0 || !(first..=last).contains(&sequence) { return; }
+    let mut window = window.lock();
+    if window.epoch != epoch || !window.armed() { return; }
+    let flip = (sequence - first + 1) as u32;
+    if flip <= window.last_cut { return; }
+    window.last_cut = flip;
+    // The producer can still be inside its pass when the CP crosses a flip.
+    // Keep the occurrence on its opening flip and let that producer close it.
+    window.flip = if sequence == last { 0 } else { flip };
+    GATE.store(u32::from(window.flip != 0 || !window.open.is_empty()), Relaxed);
+}
+
+pub(super) fn stop() {
+    GATE.store(0, Relaxed);
+    OPEN_COUNT.store(0, Relaxed);
+    if let Some(window) = CAPTURE.get() {
+        let mut window = window.lock();
+        window.flip = 0;
+        window.stopped = true;
+    }
+}
+
+type EncoderKey = (u64, u64); // Producer lifetime and encoder.
+type Address = u64;
+type Programs = [Option<(u64, u64)>; 2];
+
+#[derive(Clone, Copy)]
+struct Active {
+    key: EncoderKey,
+    flip: u32,
+    clear_no_op: bool,
+}
+
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+struct Draw {
+    caller: u32,
+    attributed: bool,
+    site: u32,
+    import: &'static str,
+    kind: Option<u32>,
+    masks: [Option<u64>; 2],
+    records: u32,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, Ord, PartialEq, PartialOrd)]
+struct Pair {
+    id: Option<u64>,
+    vs: Option<u64>,
+    ps: Option<u64>,
+    store: bool,
+    reason: &'static str,
+}
+
+#[derive(Clone, Copy)]
+struct Pending {
+    serial: u64,
+    draw: Draw,
+    programs: Programs,
+    claimed: bool,
+}
+
+#[derive(Default)]
+struct Window {
+    epoch: u64,
+    flip: u32,
+    last_cut: u32,
+    stopped: bool,
+    flips_with_pass: u64,
+    last_pass_flip: u32,
+    open: Vec<Active>,
+    opened: u64,
+    closed: u64,
+    unclosed: u64,
+    orphan_close: u64,
+    clear_no_op: u64,
+    clear_unobserved: u64,
+    draws_in_pass: u64,
+    attributed: u64,
+    other: u64,
+    overflow: u64,
+    serial: u64,
+    pending: HashMap<Address, Pending>,
+    pairs: HashMap<usize, Pair>,
+    hashes: HashMap<(u64, u64), Option<u64>>,
+    rows: BTreeMap<(Draw, Pair), u64>,
+}
+
+impl Window {
+    fn armed(&self) -> bool { !self.stopped }
+
+    fn scored_flips(&self) -> u64 { u64::from(self.last_cut.saturating_sub(1)) }
+
+    fn open(&mut self, key: EncoderKey) {
+        self.opened += 1;
+        self.clear_unobserved += 1;
+        if self.last_pass_flip != self.flip {
+            self.last_pass_flip = self.flip;
+            self.flips_with_pass += 1;
+        }
+        if let Some(active) = self.open.iter_mut().find(|active| active.key == key) {
+            self.unclosed += 1;
+            *active = Active { key, flip: self.flip, clear_no_op: false };
+        } else if self.open.len() < MAX_OPEN {
+            self.open.push(Active { key, flip: self.flip, clear_no_op: false });
+        } else {
+            self.unclosed += 1;
+            self.overflow += 1;
+        }
+    }
+
+    fn close(&mut self, key: EncoderKey) {
+        if let Some(index) = self.open.iter().position(|active| active.key == key) {
+            self.open.swap_remove(index);
+            self.closed += 1;
+        } else {
+            self.orphan_close += 1;
+        }
+    }
+
+    fn issue(&mut self, address: u64, draw: Draw, programs: Programs) {
+        self.draws_in_pass += 1;
+        if draw.attributed { self.attributed += 1; } else { self.other += 1; }
+        if let Some(old) = self.pending.remove(&address) {
+            self.row(old.draw, Pair { reason: "packet_address_reused", ..Pair::default() });
+            self.overflow += 1;
+        }
+        if self.pending.len() == MAX_PENDING {
+            self.overflow += 1;
+            return;
+        }
+        self.serial += 1;
+        self.pending.insert(address, Pending { serial: self.serial, draw, programs, claimed: false });
+    }
+
+    fn row(&mut self, draw: Draw, pair: Pair) {
+        if let Some(count) = self.rows.get_mut(&(draw, pair)) {
+            *count += 1;
+        } else if self.rows.len() < MAX_ROWS {
+            self.rows.insert((draw, pair), 1);
+        } else {
+            self.overflow += 1;
+        }
+    }
+
+    fn identify(&mut self, pair: DrawPair) -> Pair {
+        let key = pair.spot_key();
+        if let Some(existing) = self.pairs.get(&key) { return *existing; }
+        let (vs, ps, id, store) = pair.spot_identity();
+        let row = Pair {
+            id, vs: Some(vs), ps, store,
+            reason: if id.is_some() { "-" } else { "p3a_program_refused" },
+        };
+        if self.pairs.len() < MAX_ROWS { self.pairs.insert(key, row); }
+        row
+    }
+
+    fn pairless(&mut self, programs: Programs, reason: &'static str) -> Pair {
+        let mut hash = |program: Option<(u64, u64)>| {
+            let (address, registration) = program?;
+            if let Some(hash) = self.hashes.get(&(address, registration)) { return *hash; }
+            let hash = crate::gpu::shaders::spot_code_hash(address, registration);
+            if self.hashes.len() < MAX_ROWS * 2 { self.hashes.insert((address, registration), hash); }
+            hash
+        };
+        Pair { vs: hash(programs[0]), ps: hash(programs[1]), reason, ..Pair::default() }
+    }
+
+    fn render(&mut self, label: &str, view: u64, out: &mut String) {
+        for (_, pending) in std::mem::take(&mut self.pending) {
+            let reason = if pending.claimed { "recorder_unsettled" }
+                else if pending.draw.import == "DrawIndexMultiInstanced" { "unsupported_draw_form" }
+                else { "packet_not_recorded" };
+            let pair = self.pairless(pending.programs, reason);
+            self.row(pending.draw, pair);
+        }
+        let (opened, closed, orphan_close, pass_flips) = (self.opened, self.closed, self.orphan_close, self.flips_with_pass);
+        let flips = self.scored_flips();
+        let unclosed = self.unclosed + self.open.len() as u64;
+        let _ = writeln!(out, "NPASS SPOT_PASS label={label} view={view} opened={opened} closed={closed} unclosed={unclosed} orphan_close={orphan_close} flips={flips} pass_flips={pass_flips}");
+        for (&(draw, pair), &draws) in &self.rows {
+            let Draw { caller, attributed, site, import, kind, masks, records } = draw;
+            let form = match site {
+                0x91440c => "DrawIndexOffset",
+                0xa2a20a => "DrawIndexIndirectMulti",
+                0xad8f11 => "walk_single_mask",
+                0xad9587 => "walk_dual_mask",
+                0xa9ccd1 => "model_indirect",
+                _ => "other",
+            };
+            let format_mask = |mask: Option<u64>| mask.map_or_else(|| "-".into(), |value| format!("{value:016x}"));
+            let mut mask = format_mask(masks[0]);
+            if site == 0xad9587 { let _ = write!(mask, ",{}", format_mask(masks[1])); }
+            let kind = kind.map_or_else(|| "-".into(), |value| value.to_string());
+            let pair_id = format_mask(pair.id);
+            let (vs, ps) = (format_mask(pair.vs), format_mask(pair.ps));
+            let store = if pair.store { "yes" } else { "no" };
+            let attribution = if attributed { "known" } else { "other" };
+            let reason = pair.reason;
+            let records = draws * u64::from(records);
+            let _ = writeln!(out, "NPASS SPOT_DRAW label={label} view={view} caller={caller:#x} form={form} kind={kind} mask={mask} pair={pair_id} vs={vs} ps={ps} store={store} draws={draws} records={records} attribution={attribution} site={site:#x} import={import} pairless={reason}");
+        }
+        let (draws_in_pass, attributed, other, overflow) = (self.draws_in_pass, self.attributed, self.other, self.overflow);
+        let _ = writeln!(out, "NPASS SPOT_TOTAL label={label} view={view} draws_in_pass={draws_in_pass} attributed={attributed} other={other} overflow={overflow}");
+        let _ = writeln!(out, "NPASS SPOT_CLEAR label={label} view={view} caller=0xa12ef4 no_op={} fills_emitted=unobserved partial=unobserved unobserved={}", self.clear_no_op, self.clear_unobserved);
+    }
+}
+
+pub(super) fn render(epoch: u64, label: &str, view: u64, out: &mut String) {
+    if let Some(window) = CAPTURE.get() {
+        let mut window = window.lock();
+        if window.epoch == epoch { window.render(label, view, out); }
+    }
+}
+
+fn read<const N: usize>(address: u64) -> Option<[u8; N]> {
+    let mut bytes = [0; N];
+    crate::mem::copy_checked_diagnostic(address, &mut bytes, crate::mem::MAP_GEN.load(Relaxed))?;
+    Some(bytes)
+}
+
+fn ptr(at: u64) -> Option<u64> { read(at).map(u64::from_le_bytes) }
+
+fn rva(base: u64, pc: u64) -> Option<u32> {
+    let offset = pc.checked_sub(base)?;
+    (offset < 0x1e7848c).then_some(offset as u32)
+}
+
+pub(super) fn setup(site: u64, encoder: u64, caller: u32, epoch: u64, depth_bound: Option<bool>) {
+    if (site, caller) != (0x912080, OPEN) && (site, caller) != (0x9133f0, CLEAR) { return; }
+    let Some(capture) = CAPTURE.get() else { return };
+    let mut window = capture.lock();
+    if window.epoch != epoch || window.flip == 0 { return; }
+    let Some(producer) = super::span::producer() else {
+        window.overflow += 1;
+        return;
+    };
+    let key = (producer, encoder);
+    if site == 0x912080 {
+        window.open(key);
+        OPEN_COUNT.store(window.open.len() as u32, Relaxed);
+    } else if depth_bound == Some(false)
+        && let Some(active) = window.open.iter_mut().find(|active| active.key == key && !active.clear_no_op)
+    {
+        active.clear_no_op = true;
+        window.clear_unobserved -= 1;
+        window.clear_no_op += 1;
+    }
+}
+
+extern "sysv64" fn close_hook(regs: *const u64, _: u32, _: u32, _: *const [u8; 16]) -> *const u64 {
+    if let Some(capture) = CAPTURE.get() {
+        let mut window = capture.lock();
+        if window.armed() {
+            let context = unsafe { *regs.add(3) }; // RBX is C at the fade return.
+            let key = super::span::producer().zip(ptr(context));
+            let can_close = key.is_some_and(|key| window.open.iter().any(|active| active.key == key));
+            if window.flip != 0 || can_close {
+                match key {
+                    Some(key) => window.close(key),
+                    None => { window.orphan_close += 1; window.overflow += 1; }
+                }
+                OPEN_COUNT.store(window.open.len() as u32, Relaxed);
+                if window.flip == 0 && window.open.is_empty() { GATE.store(0, Relaxed); }
+            }
+        }
+    }
+    std::ptr::null()
+}
+
+fn caller(base: u64, site: u32, frame: u64, return_rva: u32, ptr: impl Fn(u64) -> Option<u64>) -> (u32, bool) {
+    let frame_caller = |frame: u64| ptr(frame.checked_add(8)?).and_then(|pc| rva(base, pc));
+    let immediate = frame_caller(frame);
+    let expected = match (site, immediate) {
+        (0x91440c | 0xa2a20a, Some(0xab587e)) => &[0xa13025, 0xa1303c, 0xa1307f][..],
+        (0xa9ccd1, Some(0xa9c903 | 0xa9c985)) => &[0xa1305e],
+        (0xad8f11 | 0xad9587, Some(0xab630f)) => &[0xa1309c, 0xa130bc],
+        _ => &[],
+    };
+    if !expected.is_empty()
+        && let Some(call) = ptr(frame).and_then(frame_caller).and_then(|ret| ret.checked_sub(5))
+        && expected.contains(&call)
+    {
+        return (call, true);
+    }
+    (immediate.unwrap_or(return_rva), false)
+}
+
+fn walk(site: u32, frame: u64) -> (Option<u32>, [Option<u64>; 2]) {
+    // Record selectors in the game's mask table. Bases vary per section.
+    let saved = match site {
+        0xad8f11 => 0x10, // The single child saved the dispatcher's R14.
+        0xad9587 => 0x68, // The dual child saved the incoming descriptor.
+        _ => return (None, [None, None]),
+    };
+    let Some(d) = ptr(frame.wrapping_sub(saved)) else { return (None, [None, None]); };
+    let descriptor = |at| read::<8>(at).map(|bytes| {
+        let kind = u32::from_le_bytes(bytes[..4].try_into().unwrap());
+        let index = u64::from(u32::from_le_bytes(bytes[4..].try_into().unwrap()));
+        let mask = match kind {
+            0 => Some(index + 4),
+            1 => Some(1),
+            2 | 5 => Some(0),
+            3 => Some(2),
+            4 => Some(3),
+            6 => Some(index + 0x18),
+            _ => None,
+        };
+        (kind, mask)
+    });
+    let (kind, mask) = descriptor(d + 0x20).unzip();
+    let masks = if site == 0xad9587 {
+        let first = ptr(d + 8).and_then(|sub| descriptor(sub + 0x44)).and_then(|(_, mask)| mask);
+        // The dual child can override the second selector for kinds 1–5.
+        // Spot's kind 0/6 descriptors take the unmodified route.
+        let second = matches!(kind, Some(0 | 6)).then_some(mask.flatten()).flatten();
+        [first, second]
+    } else {
+        [mask.flatten(), None]
+    };
+    (kind, masks)
+}
+
+#[derive(Clone, Copy)]
+struct Guarded {
+    epoch: u64,
+    flip: u32,
+    cb: u64,
+    draw: Draw,
+    programs: Programs,
+}
+
+thread_local! {
+    static GUARD: Cell<Option<Guarded>> = const { Cell::new(None) };
+    static RECEIPT: Cell<Option<Receipt>> = const { Cell::new(None) };
+}
+
+pub(super) fn guard(cb: u64, frame: u64, return_pc: u64, import: &'static str, records: u32) {
+    if OPEN_COUNT.load(Relaxed) == 0 { return; }
+    GUARD.set(None);
+    let Some(capture) = CAPTURE.get() else { return };
+    let Some(&Ok(base)) = TITLE.get() else { return };
+    let (epoch, flip) = {
+        let window = capture.lock();
+        if !window.armed() || window.open.is_empty() { return; }
+        let Some(producer) = super::span::producer() else { return };
+        let Some(active) = window.open.iter().find(|active| active.key.0 == producer
+            && ptr(active.key.1) == Some(cb)) else { return; };
+        (window.epoch, active.flip)
+    };
+    let return_rva = rva(base, return_pc).unwrap_or(0);
+    let site = return_rva.saturating_sub(5);
+    let (caller, attributed) = caller(base, site, frame, return_rva, ptr);
+    debug_assert!(!attributed || CALLERS.contains(&caller));
+    let (kind, masks) = walk(site, frame);
+    let programs = super::readers::spot_programs(cb, &ptr, |at| read::<1>(at).map(|b| b[0]))
+        .map(|address| address.and_then(|addr| crate::hle::libs::agc::shader_registration(addr).map(|reg| (addr, reg))));
+    GUARD.set(Some(Guarded { epoch, flip, cb, draw: Draw { caller, attributed, site, import, kind, masks, records }, programs }));
+}
+
+pub(crate) fn take_guard(cb: u64) -> impl FnOnce(u64) {
+    let guard = GUARD.take().filter(|guard| guard.cb == cb);
+    move |address| {
+        let Some(guard) = guard.filter(|_| address != 0) else { return };
+        let mut window = CAPTURE.get().unwrap().lock();
+        if window.epoch == guard.epoch && window.armed() {
+            debug_assert!(guard.flip <= window.last_cut);
+            window.issue(address, guard.draw, guard.programs);
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Receipt {
+    pair: Option<DrawPair>,
+    mixed: bool,
+}
+
+pub(in crate::gpu) struct Scope {
+    epoch: u64,
+    address: u64,
+    serial: u64,
+    previous: Option<Receipt>,
+}
+
+impl Scope {
+    pub(in crate::gpu) fn begin(address: u64) -> Option<Self> {
+        let mut window = CAPTURE.get()?.lock();
+        let epoch = window.epoch;
+        let pending = window.pending.get_mut(&address)?;
+        if pending.claimed { return None; }
+        pending.claimed = true;
+        let previous = RECEIPT.replace(Some(Receipt { pair: None, mixed: false }));
+        Some(Self { epoch, address, serial: pending.serial, previous })
+    }
+}
+
+pub(in crate::gpu) fn scoped() -> bool { RECEIPT.get().is_some() }
+
+pub(super) fn accepted(pair: Option<DrawPair>) {
+    if let Some(pair) = pair && let Some(mut receipt) = RECEIPT.get() {
+        if receipt.pair.is_some_and(|first| first.spot_key() != pair.spot_key()) { receipt.mixed = true; }
+        receipt.pair = Some(pair);
+        RECEIPT.set(Some(receipt));
+    }
+}
+
+impl Drop for Scope {
+    fn drop(&mut self) {
+        let receipt = RECEIPT.replace(self.previous).unwrap();
+        let mut window = CAPTURE.get().unwrap().lock();
+        if window.epoch != self.epoch || window.pending.get(&self.address).is_none_or(|p| p.serial != self.serial) { return; }
+        let pending = window.pending.remove(&self.address).unwrap();
+        let pair = match receipt {
+            Receipt { mixed: true, .. } => window.pairless(pending.programs, "multiple_record_pairs"),
+            Receipt { pair: Some(pair), .. } => window.identify(pair),
+            _ => window.pairless(pending.programs, "no_p3a_receipt"),
+        };
+        window.row(pending.draw, pair);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn draw(caller: u32, attributed: bool, site: u32) -> Draw {
+        Draw { caller, attributed, site, import: "DrawIndexIndirect", kind: None, masks: [None; 2], records: 1 }
+    }
+
+    #[test]
+    fn spot_pass_captures_all_six_caller_frames_and_conserves_draws() {
+        let mut window = Window { flip: 1, last_cut: 1, ..Default::default() };
+        let key = (3, 7);
+        window.open(key);
+        let base = 0x1000_0000;
+        let frame = 0x2000;
+        let parent = 0x3000;
+        let sites = [0x91440c, 0xa2a20a, 0xa9ccd1, 0x91440c, 0xad8f11, 0xad9587];
+        let immediate = [0xab587e, 0xab587e, 0xa9c903, 0xab587e, 0xab630f, 0xab630f];
+        for (i, &call) in CALLERS.iter().enumerate() {
+            let load = |at| {
+                if at == frame { Some(parent) }
+                else if at == frame + 8 { Some(base + immediate[i]) }
+                else if at == parent + 8 { Some(base + u64::from(call) + 5) }
+                else { None }
+            };
+            assert_eq!(caller(base, sites[i], frame, sites[i] + 5, load), (call, true));
+            let mut issued = draw(call, true, sites[i]);
+            if sites[i] == 0xa2a20a { issued.records = 3; }
+            window.issue(i as u64, issued, [None; 2]);
+        }
+        let unrelated = caller(base, 0x91440c, frame, 0x914411, |at|
+            (at == frame + 8).then_some(base + 0xa25e9d));
+        assert_eq!(unrelated, (0xa25e9d, false));
+        window.issue(10, draw(unrelated.0, false, 0x91440c), [None; 2]);
+        // A CP cut during the same producer's pass keeps the opening flip.
+        window.flip = 2;
+        window.last_cut = 2;
+        assert_eq!(window.open[0].flip, 1);
+        window.close(key);
+        let mut out = String::new();
+        window.render("A", 6, &mut out);
+        assert_eq!(out.lines().filter(|line| line.starts_with("NPASS SPOT_DRAW ")).count(), 7);
+        assert!(out.contains("opened=1 closed=1 unclosed=0 orphan_close=0 flips=1 pass_flips=1"));
+        assert!(out.contains("draws_in_pass=7 attributed=6 other=1 overflow=0"));
+        assert!(out.lines().any(|line| line.contains("caller=0xa1303c ") && line.contains("records=3 ")));
+        assert!(out.contains("pairless=packet_not_recorded"));
+    }
+
+    #[test]
+    fn spot_rows_count_overflow_and_missing_boundaries() {
+        let mut window = Window { flip: 1, ..Default::default() };
+        window.open((2, 3));
+        window.close((2, 4));
+        for i in 0..=MAX_ROWS {
+            window.issue(i as u64, draw(i as u32, false, 0), [None; 2]);
+        }
+        let mut out = String::new();
+        window.render("A", 1, &mut out);
+        assert_eq!(window.rows.len(), MAX_ROWS);
+        assert_eq!(window.draws_in_pass, window.attributed + window.other);
+        assert_eq!(window.draws_in_pass, window.rows.values().sum::<u64>() + window.overflow);
+        assert_eq!(window.overflow, 1);
+        assert!(out.contains("opened=1 closed=0 unclosed=1 orphan_close=1"));
+    }
+
+    #[test]
+    fn spot_off_has_no_window_allocation_or_log_rows() {
+        assert!(!requested());
+        arm(1);
+        assert!(CAPTURE.get().is_none());
+        assert!(Scope::begin(42).is_none());
+        let mut rows = String::from("NPASS fixture bytes\n");
+        render(1, "A", 1, &mut rows);
+        assert_eq!(rows.as_bytes(), b"NPASS fixture bytes\n");
+    }
+}

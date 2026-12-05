@@ -35,6 +35,7 @@ const CLOSED: u64 = 1 << 63;
 const NO_REQUEST: u8 = 0;
 const INACTIVE: u8 = 1;
 const ARMED: u8 = 2;
+const SPOT_ARMED: u8 = 3;
 static CAPTURE_MODE: AtomicU8 = AtomicU8::new(NO_REQUEST);
 static STATE: OnceLock<Capture> = OnceLock::new();
 static REQUEST: OnceLock<Request> = OnceLock::new();
@@ -325,7 +326,7 @@ thread_local! {
 
 /// Select the capture-capable loops even when capture will activate later.
 pub(in crate::gpu) fn requested_at_startup() -> bool {
-    REQUEST.get().is_some()
+    REQUEST.get().is_some() || super::super::spotcap::requested()
 }
 
 /// None for a boot without capture. A configured session can pause and resume.
@@ -338,6 +339,7 @@ pub(crate) fn registration_capture() -> Option<bool> {
     match CAPTURE_MODE.load(Relaxed) {
         NO_REQUEST => None,
         ARMED => Some(crate::gpu::tune::native_pass() != 0),
+        SPOT_ARMED => Some(true),
         _ => Some(false),
     }
 }
@@ -348,7 +350,11 @@ pub(crate) fn enabled() -> bool {
     if TEST_CAPTURE.with(Cell::get).is_some() {
         return !TEST_CAPTURE_PAUSED.with(Cell::get);
     }
-    CAPTURE_MODE.load(Relaxed) == ARMED && crate::gpu::tune::native_pass() != 0
+    match CAPTURE_MODE.load(Relaxed) {
+        ARMED => crate::gpu::tune::native_pass() != 0,
+        SPOT_ARMED => true,
+        _ => false,
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1067,6 +1073,21 @@ struct RetainedPair {
 #[derive(Clone, Copy)]
 pub(in crate::gpu) struct DrawPair(&'static RetainedPair);
 
+impl DrawPair {
+    pub(in crate::gpu::native_pass) fn spot_key(self) -> usize { self.0 as *const RetainedPair as usize }
+
+    pub(in crate::gpu::native_pass) fn spot_identity(self) -> (u64, Option<u64>, Option<u64>, bool) {
+        let p = self.0;
+        let key = PairKey { family: Family(0, 0), vs: p.vs.key(), ps: p.ps.as_ref().map(StageSample::key), push: p.push };
+        let captured = STATE.get().and_then(|state| program(state, &key, &Sample { pair: self, draws: 1 }).ok());
+        let id = captured.as_ref().map(Program::id);
+        let store = captured.zip(id).is_some_and(|(program, id)|
+            crate::gpu::vk::try_ctx().and_then(|ctx| ctx.direct.as_ref())
+                .is_some_and(|device| device.spot_pair_present(id, program)));
+        (p.vs.hash, p.ps.as_ref().map(|ps| ps.hash), id, store)
+    }
+}
+
 struct Sample {
     pair: DrawPair,
     draws: u64,
@@ -1163,6 +1184,9 @@ struct CaptureState {
 }
 
 pub(crate) fn configure(existing: impl FnOnce() -> PathBuf, default_store: impl FnOnce() -> PathBuf, miss_input: Option<&Path>) -> Result<(), String> {
+    if super::super::spotcap::requested() {
+        return install_capture(PathBuf::new(), PathBuf::new(), true, SPOT_ARMED);
+    }
     let Some(setting) = std::env::var_os("DS_A7_CAPTURE") else { return Ok(()) };
     if setting == "0" {
         return Ok(());
@@ -1193,6 +1217,10 @@ fn arm(request: &Request) -> Result<(), String> {
     if !request.misses_only && child(&path, "manifest.txt")?.exists() {
         return Err("capture needs a fresh session directory".into());
     }
+    install_capture(path, boot_cache, request.misses_only, ARMED)
+}
+
+fn install_capture(path: PathBuf, boot_cache: PathBuf, misses_only: bool, mode: u8) -> Result<(), String> {
     let state = Capture {
         path,
         boot_cache,
@@ -1206,14 +1234,14 @@ fn arm(request: &Request) -> Result<(), String> {
         associations: Table::new(ASSOCIATION_CAP),
         decoded: Table::new(DECODE_CAP),
         decode_stamps: Table::new(DECODE_CAP),
-        shards: (0..SHARDS).map(|_| UnsafeCell::new(Shard::new())).collect(),
+        shards: (0..if mode == SPOT_ARMED { 0 } else { SHARDS }).map(|_| UnsafeCell::new(Shard::new())).collect(),
         next_shard: AtomicUsize::new(0),
         active: AtomicU64::new(0),
         overflow: AtomicBool::new(false),
-        misses_only: request.misses_only,
+        misses_only,
     };
     STATE.set(state).map_err(|_| "capture already armed")?;
-    CAPTURE_MODE.store(ARMED, Relaxed);
+    CAPTURE_MODE.store(mode, Relaxed);
     Ok(())
 }
 
@@ -1382,13 +1410,18 @@ pub(in crate::gpu) fn accepted_full(vs: &Prepared, ps: Option<&Prepared>, push: 
         pair.ok()
     } else {
         let flight = Capture::enter()?;
-        flight.0.retain(vs, ps, push).ok()
+        let pair = flight.0.retain(vs, ps, push).ok();
+        if spot_armed() { super::super::spotcap::accepted(pair); }
+        pair
     }
 }
 
+pub(in crate::gpu) fn spot_armed() -> bool { CAPTURE_MODE.load(Relaxed) == SPOT_ARMED }
+
 pub(in crate::gpu) fn accepted_reuse(a7: bool, pair: Option<DrawPair>) {
     if a7 {
-        accepted(pair.ok_or(DropReason::Unreadable), REUSE_NONE);
+        if spot_armed() { super::super::spotcap::accepted(pair); }
+        else { accepted(pair.ok_or(DropReason::Unreadable), REUSE_NONE); }
     }
 }
 
@@ -1417,7 +1450,7 @@ pub(super) fn header_hash(p: &Prepared) -> Option<u64> {
 }
 
 pub(super) fn miss(family: Family, vs: &Prepared, ps: Option<&Prepared>, push: bool) {
-    if !enabled() {
+    if !enabled() || spot_armed() {
         return;
     }
     let Some(flight) = Capture::enter() else { return };

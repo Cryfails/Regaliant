@@ -1194,6 +1194,7 @@ struct NativePassPlan {
     fam2: [bool; 2],
     rows: [bool; 2],
     draw: Result<(), (u64, String)>,
+    spot: Option<Result<(), (u64, String)>>,
     cb_init: bool,
     shared_cb_init: bool,
     readers: crate::gpu::native_pass::readers::Plan,
@@ -1244,6 +1245,7 @@ fn prepare_native_pass(image: &[u8], shared_cb_init: bool) -> Result<NativePassP
     let mut draw_reserved = reserved.clone();
     draw_reserved.extend(np::FAM2_ROW_SITES.iter().map(|site| (site.rva, site.len)));
     let draw = np::draw_sites::plan(image, &draw_reserved);
+    let spot = np::spotcap::requested().then(|| np::spotcap::check_image(image, &reader_reserved_sites()));
     let rows = np::fam2_rows_admit(fam2, |rva, len| {
         let at = rva as usize;
         image.get(at..at + len).map(<[u8]>::to_vec)
@@ -1255,6 +1257,7 @@ fn prepare_native_pass(image: &[u8], shared_cb_init: bool) -> Result<NativePassP
         fam2,
         rows,
         draw,
+        spot,
         cb_init: image.get(0x1d0a4fb..0x1d0a502).map(fnv1a) == Some(0xea3ec3f71d77b206),
         shared_cb_init,
         readers: np::readers::plan_sites(image, &reader_reserved_sites()),
@@ -1288,6 +1291,9 @@ fn install_native_pass(
             }
             install_native_pass_fam2(p, ranges, plan.fam2, plan.rows);
             np::draw_sites::install(p, ranges, plan.draw);
+            if let Some(spot) = plan.spot {
+                np::spotcap::install(p, ranges, spot);
+            }
             if !plan.shared_cb_init {
                 let spec = native_cb_init_spec();
                 if plan.cb_init {

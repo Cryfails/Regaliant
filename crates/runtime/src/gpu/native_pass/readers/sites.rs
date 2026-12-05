@@ -507,10 +507,13 @@ fn replay(rva: u64) -> HookReplay {
 }
 
 fn hook(physical: &Physical, index: usize, timed: bool) -> GatedHook {
+    let call = if super::super::spotcap::requested() && spot_setup_site(physical.code.rva) {
+        dispatch_spot
+    } else { dispatch };
     GatedHook {
         rva: physical.code.rva,
         len: physical.code.len,
-        handler: GatedHandler::Arguments { call: dispatch, xmm: physical.abi.xmm, xmm_gate: CAPTURE | ORDER | PACKET, timing_mask: CAPTURE | ORDER },
+        handler: GatedHandler::Arguments { call, xmm: physical.abi.xmm, xmm_gate: CAPTURE | ORDER | PACKET, timing_mask: CAPTURE | ORDER },
         arg: index as u32,
         gate: Some((physical.gate.as_ptr() as u64, ENABLES)),
         timing: (timed && physical.registration.is_none()).then(|| reader::diversion_addresses(index)),
@@ -643,6 +646,7 @@ pub(in crate::gpu::native_pass) fn arm(epoch: u64, capture: bool, counters: bool
     REGISTER_LOAD.get_or_init(load_census);
     let proof = super::proof::active() == epoch;
     let order = super::super::order::epoch() == epoch;
+    let spot = super::super::spotcap::requested();
     if capture { super::indirect::arm_counts(epoch); }
     super::streams::arm(if capture { epoch } else { 0 });
     let mut disabled_mask = [0; DISABLED_WORDS];
@@ -652,7 +656,8 @@ pub(in crate::gpu::native_pass) fn arm(epoch: u64, capture: bool, counters: bool
         let prove = proof && site.subscribers.iter().any(|(_, handler)| matches!(handler, Handler::Proof(_)));
         let count = counters && site.counter.is_some();
         let record = order && site.subscribers.iter().any(|(_, h)| matches!(h, Handler::Order(_)));
-        let packet = super::super::packet::setup_wanted(site.code.rva, epoch);
+        let packet = super::super::packet::setup_wanted(site.code.rva, epoch)
+            || spot && spot_setup_site(site.code.rva);
         let flags = u32::from(packet) * PACKET | u32::from(read) * CAPTURE | u32::from(count) * COUNTER
             | u32::from(prove) * PROOF | u32::from(record) * ORDER;
         if !read && capture && site.regular() {
@@ -701,6 +706,25 @@ pub(in crate::gpu::native_pass) fn stop() {
             site.gate.store(idle, Ordering::Release);
         }
     }
+}
+
+fn spot_setup_site(rva: u64) -> bool { matches!(rva, 0x912080 | 0x9133f0) }
+
+pub(in crate::gpu::native_pass) fn spot_setup_ready() -> bool {
+    registry().is_some_and(|r| [0x912080, 0x9133f0].into_iter().all(|rva|
+        r.physical.iter().any(|site| site.code.rva == rva)))
+}
+
+extern "sysv64" fn dispatch_spot(regs: *const u64, index: u32, gate: u32, vectors: *const [u8; 16]) -> *const u64 {
+    if gate & PACKET != 0 && let Some(site) = registry().and_then(|r| r.physical.get(index as usize)) {
+        let epoch = u64::from(gate >> FLAGS);
+        let regs = unsafe { &*regs.cast::<[u64; 16]>() };
+        let args = HookArgs { regs, vectors, abi: site.abi, epoch, site: site.code.rva, registration: None };
+        let encoder = args.gpr(7);
+        let depth = (site.code.rva == 0x9133f0).then(|| super::view_clear::spot_depth_bound(encoder)).flatten();
+        super::super::packet::spot_setup(site.code.rva, encoder, args.entry_rsp(), epoch, depth);
+    }
+    dispatch(regs, index, gate, vectors)
 }
 
 extern "sysv64" fn dispatch(regs: *const u64, index: u32, gate: u32, vectors: *const [u8; 16]) -> *const u64 {

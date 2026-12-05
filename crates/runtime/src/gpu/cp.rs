@@ -3972,11 +3972,16 @@ impl Cp {
 
     fn build(name: &str, compute: bool, scout: bool) -> Cp {
         use super::native_pass;
-        let packet_loops = match (native_pass::direct::capture::requested_at_startup(), native_pass::requested_at_boot()) {
-            (false, false) => PacketLoops::new::<false, false>(),
-            (true, false) => PacketLoops::new::<true, false>(),
-            (false, true) => PacketLoops::new::<false, true>(),
-            (true, true) => PacketLoops::new::<true, true>(),
+        let prepared = native_pass::requested_at_boot();
+        let packet_loops = if native_pass::spotcap::requested() {
+            if prepared { PacketLoops::new::<CAPTURE_SPOT, true>() } else { PacketLoops::new::<CAPTURE_SPOT, false>() }
+        } else {
+            match (native_pass::direct::capture::requested_at_startup(), prepared) {
+                (false, false) => PacketLoops::new::<CAPTURE_NONE, false>(),
+                (true, false) => PacketLoops::new::<CAPTURE_A7, false>(),
+                (false, true) => PacketLoops::new::<CAPTURE_NONE, true>(),
+                (true, true) => PacketLoops::new::<CAPTURE_A7, true>(),
+            }
         };
         Cp {
             name: name.to_string(),

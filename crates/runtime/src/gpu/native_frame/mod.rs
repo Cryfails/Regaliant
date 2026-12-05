@@ -23,7 +23,9 @@ pub(crate) mod detile;
 pub mod effects;
 pub mod reader;
 pub mod regs;
+pub(crate) mod present;
 pub mod trace;
+pub(crate) mod worker;
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -110,14 +112,19 @@ pub fn set_present_totals(f: PresentTotals) {
 /// Keeps lane P's worker alive for the process (the worker's drop ends its thread).
 static PRESENT_WORKER: parking_lot::Mutex<Option<Box<dyn std::any::Any + Send>>> = parking_lot::Mutex::new(None);
 
-/// The selector path's present start, called once when the first native reader starts. Lane P's merge
-/// replaces the body with
-/// `if let Some((worker, sink)) = worker::start() { *PRESENT_WORKER.lock() = Some(Box::new(worker)); set_flip_sink(sink); }`
-/// (`worker::start() -> Option<(Worker, Arc<dyn FlipSink>)>`); until then flips go to the no-op sink.
+/// The selector path's present start, called once when the first native reader starts. `worker::start` returns the
+/// present worker with its flip sink; the worker is kept in `PRESENT_WORKER` for the process, the sink goes to the
+/// reader's hook and the worker's cumulative (presented, dropped) to the status rows. When the worker refuses (no
+/// Vulkan, no presentation window, no thread) it has said why by name and flips go to the no-op sink; the status rows
+/// then print `NFRAME NOTE present_totals=unwired`.
 fn start_present() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
-        let _keep = &PRESENT_WORKER;
+        if let Some((worker, sink)) = worker::start() {
+            set_present_totals(present::totals());
+            *PRESENT_WORKER.lock() = Some(Box::new(worker));
+            set_flip_sink(sink);
+        }
     });
 }
 

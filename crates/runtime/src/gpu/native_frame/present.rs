@@ -12,19 +12,11 @@ use parking_lot::{Condvar, Mutex};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
-/// Merged with lane R's `FlipSink` (native_frame/mod.rs) at merge time: R's declaration wins, and this module is
-/// deleted. Only the call shape matters here: ordinal, display surface address, width, height, format.
-pub(crate) mod flip_sink_contract {
-    pub trait FlipSink: Send + Sync {
-        /// The game flipped: `ordinal` counts flips, `address` is the display surface, `format` its videoout format code.
-        fn flip(&self, ordinal: u64, address: u64, width: u32, height: u32, format: u32);
-    }
-}
-pub(crate) use flip_sink_contract::FlipSink;
+pub(crate) use super::FlipSink;
 
 /// The selector: the native frame runs only with `DS_NATIVE_FRAME=1`.
 pub(crate) fn enabled_from(value: Option<&str>) -> bool {
-    value.map(str::trim) == Some("1")
+    super::enabled_by(value)
 }
 
 pub(crate) fn enabled() -> bool {
@@ -145,6 +137,15 @@ static ARMED: AtomicBool = AtomicBool::new(false);
 /// The sink was started: only then does a window print a row.
 static STARTED: AtomicBool = AtomicBool::new(false);
 static WINDOW: Mutex<Option<Window>> = Mutex::new(None);
+/// Cumulative counts from the process start (the windowed counts above restart at each window): flips the swapchain
+/// took, and flips lost (replaced in the mailbox, refused for their size, failed, or not taken by the swapchain).
+static PRESENTED_TOTAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static DROPPED_TOTAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The cumulative (presented, dropped) pair, the shape `native_frame::set_present_totals` takes.
+pub(crate) fn totals() -> super::PresentTotals {
+    std::sync::Arc::new(|| (PRESENTED_TOTAL.load(Relaxed), DROPPED_TOTAL.load(Relaxed)))
+}
 
 pub(crate) fn mark_started(on: bool) {
     STARTED.store(on, Relaxed);
@@ -186,11 +187,17 @@ pub(crate) fn note_flip() {
 }
 
 pub(crate) fn note_dropped() {
+    DROPPED_TOTAL.fetch_add(1, Relaxed);
     with_window(|w| w.dropped += 1);
 }
 
 /// A present attempt ended at `now` (`ok`: the swapchain took the frame).
 pub(crate) fn note_present(ok: bool, times: PresentTimes, now: Instant) {
+    if ok {
+        PRESENTED_TOTAL.fetch_add(1, Relaxed);
+    } else {
+        DROPPED_TOTAL.fetch_add(1, Relaxed);
+    }
     with_window(|w| {
         if !ok {
             w.dropped += 1;
@@ -323,7 +330,7 @@ mod tests {
         assert!(!enabled_from(Some("0")));
         assert!(!enabled_from(Some("true")));
         assert!(enabled_from(Some("1")));
-        assert!(enabled_from(Some(" 1 ")));
+        assert!(!enabled_from(Some(" 1 ")), "the reader's selector takes exactly 1");
     }
 
     #[test]
@@ -371,6 +378,26 @@ mod tests {
             "NFRAME PRESENT flips_seen=0 presented=0 dropped=0 acquire_us_p50=0 present_us_p50=0 interval_ms_p50=0.00 interval_ms_p95=0.00"
         );
         mark_started(false);
+    }
+
+    #[test]
+    fn totals_count_with_no_window_open() {
+        let _g = SERIAL.lock();
+        mark_started(false);
+        let read = totals();
+        let (p0, d0) = read();
+        // No window armed: the windowed counts do not move, the cumulative ones do.
+        note_present(true, PresentTimes::default(), Instant::now());
+        note_present(true, PresentTimes::default(), Instant::now());
+        note_present(false, PresentTimes::default(), Instant::now());
+        note_dropped();
+        let mb = std::sync::Arc::new(Mailbox::new());
+        let sink = PresentSink::new(mb.clone());
+        sink.flip(1, 0, 8, 8, 0);
+        sink.flip(2, 0, 8, 8, 0); // replaces flip 1: dropped
+        let (p1, d1) = read();
+        assert_eq!((p1 - p0, d1 - d0), (2, 3));
+        assert!(WINDOW.lock().is_none());
     }
 
     #[test]

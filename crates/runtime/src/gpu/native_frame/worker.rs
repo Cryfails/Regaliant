@@ -25,7 +25,8 @@ pub(crate) struct Worker {
 }
 
 /// Starts the native frame's present worker and returns it with the reader's flip sink. None: `DS_NATIVE_FRAME` is
-/// not 1 (nothing is created, nothing runs), or Vulkan is not up (logged).
+/// not 1 (nothing is created, nothing runs), or Vulkan or the presentation window is not up (refused by name in the log:
+/// `vulkan_not_initialized`, `no_presentation_window`).
 pub(crate) fn start() -> Option<(Worker, Arc<dyn FlipSink>)> {
     if !present::enabled() {
         return None;
@@ -36,7 +37,11 @@ pub(crate) fn start() -> Option<(Worker, Arc<dyn FlipSink>)> {
 /// `start` without the selector (tests, and the selector's own call once it has decided).
 pub(crate) fn start_forced() -> Option<(Worker, Arc<dyn FlipSink>)> {
     if vk::try_ctx().is_none() {
-        crate::warn!("native frame: Vulkan is not initialized; no present worker");
+        crate::error!("native frame: present refused: vulkan_not_initialized (no present worker; flips are not shown)");
+        return None;
+    }
+    if !vk::present::active() {
+        crate::error!("native frame: present refused: no_presentation_window (the window or its swapchain was not created; no present worker; flips are not shown)");
         return None;
     }
     let mailbox = Arc::new(Mailbox::new());
@@ -44,7 +49,7 @@ pub(crate) fn start_forced() -> Option<(Worker, Arc<dyn FlipSink>)> {
     let thread = std::thread::Builder::new()
         .name("native-frame-present".into())
         .spawn(move || run(rx))
-        .map_err(|e| crate::warn!("native frame: present worker thread: {e}"))
+        .map_err(|e| crate::error!("native frame: present refused: worker_thread_not_started ({e})"))
         .ok()?;
     present::mark_started(true);
     crate::info!("native frame: present worker started (DS_NATIVE_FRAME=1)");

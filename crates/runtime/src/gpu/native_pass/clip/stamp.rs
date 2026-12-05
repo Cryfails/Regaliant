@@ -3379,6 +3379,7 @@ fn render_why(out: &mut String, epoch: u64, hz: u64) {
     let ue_ticks = ue::report_epoch(epoch).map_or(0, |armed| armed.submit_ticks());
     let submit_all = COUNT[PREPARE_TICKS].load(Relaxed).saturating_add(COUNT[COMPUTE_BLIND_TICKS].load(Relaxed)).saturating_add(ue_ticks);
     split::append_row(out, submit_all, hz);
+    sw::append_precheck(out);
     out.push('\n');
 }
 

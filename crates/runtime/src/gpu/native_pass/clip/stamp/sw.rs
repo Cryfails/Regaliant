@@ -1505,6 +1505,10 @@ pub(super) fn append_row(out: &mut String, epoch: u64, hz: u64) {
         ue::append_row(out, &armed, epoch, hz);
     }
     pw::render_fields(out, epoch);
+}
+
+/// The precheck's own counters: the last keys of the row, after the 7B.56 split keys.
+pub(super) fn append_precheck(out: &mut String) {
     let [calls, deferred, refused] = PRECHECKS.each_ref().map(|count| count.load(Relaxed));
     let _ = write!(out, " precheck_calls={calls} precheck_deferred={deferred} precheck_refused={refused}");
 }

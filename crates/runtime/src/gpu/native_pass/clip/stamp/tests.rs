@@ -3391,14 +3391,15 @@ fn split_7b56_row_appends_keys_last() {
         let line = out.lines().next().unwrap();
         let keys = ["emit_calls", "emit_us", "emit_samples", "patch_calls", "patch_us", "patch_samples", "construct_calls",
             "construct_us", "submit_hook_calls", "submit_hook_us", "clip_hook_calls", "clip_hook_us", "submit_all_us",
-            "split_slots_overflow"];
+            "split_slots_overflow", "precheck_calls", "precheck_deferred", "precheck_refused"];
         let mut at = line.find(" ue_bind_us=").unwrap().max(line.find(" pw_wait_linked=").unwrap());
         for key in keys {
             let found = line.find(&format!(" {key}=")).unwrap_or_else(|| panic!("no {key}: {line}"));
             assert!(found > at, "{key} out of order: {line}");
             at = found;
         }
-        assert!(line.ends_with(&format!(" split_slots_overflow={}", split::overflow())));
+        assert!(line.contains(&format!(" split_slots_overflow={} precheck_calls=", split::overflow())));
+        assert!(line.rsplit_once(" precheck_refused=").is_some_and(|(_, last)| last.bytes().all(|b| b.is_ascii_digit())));
         assert!(split_row_f64("submit_all_us") >= split_row_f64("submit_total_us"));
         assert_eq!(row("split_slots_overflow"), Some(0));
     });

@@ -3639,7 +3639,8 @@ mod tests {
 
     fn key_lower(hint: Option<DrawHint>) -> Lower {
         Lower { at: 1, draw_hint: hint, compared: false, operands: None, initiator: None, decoded: None, preset_epoch: 0, preset_draw: None,
-            bind: [Bind::Absent; 2], configured_depth: None, viewport: None, scissor: None, clip: None, first: false, c3: false, c3_recorded: false }
+            bind: [Bind::Absent; 2], configured_depth: None, viewport: None, scissor: None, clip: None,
+            compare_clip: true, clip_stamp: None, viewport_proven: true, first: false, c3: false, c3_recorded: false }
     }
 
     /// C2_WORDS_CMP (old side): the hook's key is the draw scope's hint, read only; outside a scope, or in a legacy walk
@@ -4937,11 +4938,11 @@ mod tests {
 fn c2w_33c_unarmed_reserve_matches_trunk() {
     let pool = Pool::new();
     let reserved = super::super::readers::allocate_reservation(|| pool.bytes());
-    // d3b4c918 pinned the reader and fresh packet reservations. P3a's B005
-    // removed two 24-byte StoredFields per slot from the 131,072-slot
-    // projection pool: spec.pixel.mrt_number_class and spec.pixel.early_ok.
+    // The c0ed6cb2 trunk boot reserved 1,398,787,576 bytes. B005 removed
+    // two 24-byte StoredFields per slot from the 131,072-slot projection pool:
+    // spec.pixel.mrt_number_class and spec.pixel.early_ok.
     let b005_removed_projection_bytes = 2 * 24 * 131_072;
-    assert_eq!(reserved + b005_removed_projection_bytes, 1_398_261_400);
+    assert_eq!(reserved + b005_removed_projection_bytes, 1_398_787_576);
 }
 
 #[test]

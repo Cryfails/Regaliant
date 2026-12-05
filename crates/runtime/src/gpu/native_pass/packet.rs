@@ -6615,7 +6615,7 @@ mod tests {
         let copy = lane_7b_walk_memory();
         let memory = Memory::fixture(&copy);
         let values = read_open(pool, &memory, 0, 0, pass.encoder,
-            reaching_pass(pass, true, pass.encoder), settings);
+            reaching_pass(pass, true, pass.encoder), settings, None);
         pool.producer(2, true, |index, state| {
             let bounds = Bounds { begin: 0x1000, end: 0x2000, cursor: 0x1100, ceiling: 0x1fff };
             let span_end = bounds.cursor + 20;

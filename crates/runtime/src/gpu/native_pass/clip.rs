@@ -141,6 +141,9 @@ pub(super) struct Checks {
     pub(super) walks: AtomicU64,
     pub(super) image_mismatch: AtomicU64,
     pub(super) candidate_route_covered: AtomicU64,
+    // 7B.54: Closed walks that reach the witness compare, and those the compare refuses. covered == closed - refused.
+    pub(super) candidate_route_closed: AtomicU64,
+    pub(super) candidate_route_closed_refused: AtomicU64,
     witness_differs: AtomicU64,
     reset_emits: AtomicU64,
     opens: AtomicU64,
@@ -165,6 +168,7 @@ pub(super) struct Checks {
 impl Checks {
     pub(super) fn reset(&self) {
         for count in [&self.walks, &self.image_mismatch, &self.witness_differs, &self.candidate_route_covered,
+            &self.candidate_route_closed, &self.candidate_route_closed_refused,
             &self.reset_emits, &self.opens, &self.closes, &self.close_unmatched, &self.window_nested,
             &self.window_open_at_walk, &self.window_unknown, &self.changed_in_walk,
             &self.no_local_event_walks, &self.no_local_event_witness_equal, &self.no_local_event_witness_differs,
@@ -275,6 +279,10 @@ impl Checks {
             let differs = load(&self.no_local_event_witness_differs);
             let unobserved = walks.saturating_sub(equal + differs);
             let _ = write!(out, " clip_no_local_event_walks={walks} clip_no_local_event_witness_equal={equal} clip_no_local_event_witness_differs={differs} clip_no_local_event_witness_unobserved={unobserved}");
+            // Closed proofs only exist with the hooks, so these keys ride the hooks suffix (the hook-free row is unchanged).
+            let closed = load(&self.candidate_route_closed);
+            let closed_refused = load(&self.candidate_route_closed_refused);
+            let _ = write!(out, " candidate_route_closed={closed} candidate_route_closed_refused={closed_refused}");
         }
         out.push('\n');
         super::packet::render_refusal(out, label, WITNESS_DIFFERS, witness_differs);

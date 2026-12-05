@@ -5058,7 +5058,10 @@ fn c2w_33c_unarmed_reserve_matches_trunk() {
     // two 24-byte StoredFields per slot from the 131,072-slot projection pool:
     // spec.pixel.mrt_number_class and spec.pixel.early_ok.
     let b005_removed_projection_bytes = 2 * 24 * 131_072;
-    assert_eq!(reserved + b005_removed_projection_bytes, 1_398_787_576);
+    // 7B.54 added the PACKET_BIND_CONTENTS identity table (512 keys and counts and an overflow count, 8200 bytes) and two
+    // clip route counters (16 bytes) to the pool. Nothing else moved.
+    let b754_added_bytes = 8200 + 16;
+    assert_eq!(reserved + b005_removed_projection_bytes - b754_added_bytes, 1_398_787_576);
 }
 
 #[test]

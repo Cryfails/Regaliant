@@ -2,6 +2,7 @@
 
 use std::num::NonZeroU64;
 use std::ops::Range;
+use rdna::translate::PsInput;
 
 #[derive(Clone, Copy)]
 pub(super) struct Fnv(u64);
@@ -196,6 +197,8 @@ fn word(bytes: &[u8], offset: usize) -> u32 {
 }
 
 const DB_SHADER_CONTROL_PAIR: u32 = 0x203;
+const SPI_PS_IN_CONTROL_PAIR: u32 = 0x1b6;
+const SPI_PS_INPUT_CNTL_0_PAIR: u32 = 0x191;
 const EXPORT_CONTROL_MASK: u32 = 0x187;
 
 fn unique_register(pairs: &[u8], id: u32) -> Option<u32> {
@@ -207,7 +210,7 @@ fn unique_register(pairs: &[u8], id: u32) -> Option<u32> {
 fn pixel_inputs(pairs: &[u8], depth: u32) -> Option<PixelInputs> {
     let register = |id| unique_register(pairs, id);
     Some(PixelInputs {
-        wave64: register(0x1b6)? & (1 << 15) == 0,
+        wave64: register(SPI_PS_IN_CONTROL_PAIR)? & (1 << 15) == 0,
         input_addr: register(0x1b4)?,
         export_formats: register(0x1c5)?,
         early_tests: depth & (1 << 12) != 0,
@@ -228,6 +231,23 @@ pub(super) fn recorded_shader_control(header: &[u8]) -> Option<u32> {
 
 pub(super) fn recorded_pixel_inputs(header: &[u8]) -> Option<PixelInputs> {
     pixel_inputs(recorded_pairs(header)?, recorded_shader_control(header)?)
+}
+
+/// Every interpolator declared by the shader header needs its own CX pair.
+pub(super) fn recorded_ps_input_controls(header: &[u8]) -> Option<Vec<PsInput>> {
+    let pairs = recorded_pairs(header)?;
+    let count = unique_register(pairs, SPI_PS_IN_CONTROL_PAIR)? & 0x3f;
+    if count > 32 {
+        return None;
+    }
+    (0..count).map(|index| {
+        let control = unique_register(pairs, SPI_PS_INPUT_CNTL_0_PAIR + index)?;
+        Some(PsInput {
+            param: (control & 0x1f) as u8,
+            flat: control & (1 << 10) != 0,
+            default: (control & 0x20 != 0).then_some(((control >> 8) & 3) as u8),
+        })
+    }).collect()
 }
 
 /// Decoded effective write flags for the selected +911ab0 preset.

@@ -5,7 +5,7 @@ use super::{BinaryReadError, Family, Manifest, NativeTag, PairRow, Program, PsFa
 use super::kinds::{self, StoreKinds};
 use super::recipe::{self, Recipes};
 use crate::gpu::native_pass::direct::device::Device;
-use crate::gpu::native_pass::direct::store_id::{MrtClass, recorded_pixel_inputs};
+use crate::gpu::native_pass::direct::store_id::{MrtClass, recorded_pixel_inputs, recorded_ps_input_controls};
 use rdna::translate::MrtSpec;
 use crate::gpu::{exec, trcache, vk as runtime_vk};
 use ash::vk;
@@ -13,6 +13,8 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{Instant, UNIX_EPOCH};
+
+pub(super) const PIXEL_INPUT_CONTROL: &str = "pixel_input_control";
 
 pub(crate) struct Request {
     build: bool,
@@ -65,6 +67,15 @@ impl Folder {
             .map(|path| super::older_magic(&path))
             .find(|&name| name != "unknown")
             .unwrap_or("unknown")
+    }
+
+    pub(super) fn read_capture(&self, input: &Path, id: u64, ps: bool) -> Result<Program, ReloadError> {
+        // Old stores used the capture ID. Read their envelope before decoding the capture.
+        let found = self.older_version(id, ps);
+        if found != "unknown" {
+            return Err(ReloadError::Version(found));
+        }
+        Program::read(input, id).map_err(ReloadError::Failed)
     }
 
     fn binary_path(&self, id: u64, stage: &str) -> Result<PathBuf, String> {
@@ -278,7 +289,10 @@ fn hex_id(text: &str) -> Option<u64> {
 type Programs = Vec<(PairRow, Program)>;
 
 pub(super) fn read_program(input: &Path, row: &PairRow) -> Result<Program, String> {
-    let program = Program::read(input, row.id)?;
+    canonical_row(Program::read(input, row.id)?, row)
+}
+
+fn canonical_row(program: Program, row: &PairRow) -> Result<Program, String> {
     validate_row(&program, row)?;
     canonical_program(program)
 }
@@ -320,8 +334,15 @@ pub(super) fn canonical_program(mut program: Program) -> Result<Program, String>
         let mut spec = stage.key_spec()?;
         spec.wave64 = inputs.wave64;
         spec.ps_input_addr = inputs.input_addr;
+        spec.ps_inputs = recorded_ps_input_controls(&stage.header).ok_or(PIXEL_INPUT_CONTROL)?;
+        let code = rdna::decode_program(&stage.code).map_err(|error| format!("decode stored code: {}", error.0))?;
+        if code.iter().any(|inst| inst.enc == rdna::Enc::Vintrp && inst.intrp_attr() as usize >= spec.ps_inputs.len()) {
+            return Err(PIXEL_INPUT_CONTROL.into());
+        }
         spec.early_tests = inputs.early_tests;
         spec.early_ok = false;
+        // Native recipes do not admit the LOD-statistics binding.
+        (spec.lod_stats, spec.lod_lean) = (false, false);
         spec.mrt = std::array::from_fn(|slot| {
             let export_format = ((inputs.export_formats >> (4 * slot)) & 0xf) as u8;
             let class = MrtClass::from_export(export_format).map_or(0, MrtClass::spec_value);
@@ -384,7 +405,7 @@ fn coalesce(programs: Programs) -> Result<Programs, String> {
 
 type CaptureIds = std::collections::BTreeMap<u64, Vec<u64>>;
 
-fn load_programs(input: &Path, family: Family) -> Result<(Programs, CaptureIds), String> {
+fn load_programs(input: &Path, family: Family, reload: Option<&Folder>) -> Result<(Programs, CaptureIds), String> {
     let manifest = Manifest::read(input)?;
     let extra = Manifest::read_misses(input)?;
     let original = manifest.complete(family)?;
@@ -400,12 +421,19 @@ fn load_programs(input: &Path, family: Family) -> Result<(Programs, CaptureIds),
     let mut good = Vec::with_capacity(rows.len());
     let mut missing = Vec::new();
     for row in &rows {
-        match read_program(input, row) {
+        let result = match reload {
+            Some(folder) => folder.read_capture(input, row.id, row.ps.is_some())
+                .and_then(|program| canonical_row(program, row).map_err(ReloadError::Failed)),
+            None => read_program(input, row).map_err(ReloadError::Failed),
+        };
+        match result {
             Ok(program) => good.push((row.clone(), program)),
-            Err(reason) => {
+            Err(ReloadError::Version(found)) => return Err(super::startup::version_warning(row.id, found)),
+            Err(ReloadError::Failed(reason)) => {
                 eprintln!("A7 PROGRAM_REFUSED prog={:016x} reason={reason}", row.id);
                 missing.push(format!("{:016x}", row.id));
             }
+            Err(error) => return Err(error.result()),
         }
     }
     let missing_ids = if missing.is_empty() { "-".into() } else { missing.join(",") };
@@ -757,8 +785,8 @@ fn run(request: Request, protected: &Path, default_store: &Path) -> Result<(), S
         let id = Identity::query(c);
         println!("A7 DRIVER uuid={} version={} vendor={:x} device={:x} driver_version={:x} driver_id={}",
             id.uuid_hex(), id.binary_version, id.vendor, id.device, id.driver_version, id.driver_id);
-        let (programs, captures) = load_programs(&input, request.family)?;
         let folder = Folder::new(&store, &id)?;
+        let (programs, captures) = load_programs(&input, request.family, (!request.build).then_some(&folder))?;
         if request.build {
             let _lock = folder.lock_writer()?;
             compile(c, d, &folder, &programs, true)
@@ -949,6 +977,101 @@ mod tests {
         capture.write(root).unwrap();
         let program = read_program(root, &row).unwrap();
         (row, program)
+    }
+
+    fn pixel_words(program: &Program) -> Vec<u32> {
+        let ps = program.ps.as_ref().unwrap();
+        let translated = crate::gpu::shaders::translate_code_unkept(
+            &ps.code, ps.code_hash, ps.key_spec().unwrap(),
+        ).unwrap();
+        exec::module_code_for_objects(&translated.out.spirv).into_owned()
+    }
+
+    #[test]
+    fn native_pixel_lod_policy_ignores_preset_writes_and_early_auto() {
+        use crate::gpu::{shaders, tune};
+        use crate::gpu::native_pass::direct::store_id::PresetWrites;
+        use rdna::translate::{ImageDim, NumClass, ResSpec};
+
+        // Each child gets its own tune settings. The test runner's env and tunes stay intact.
+        const CHILD: &str = "A7_LOD_POLICY_TEST_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            for auto in ["0", "1"] {
+                let output = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", "gpu::native_pass::direct::store::tool::tests::native_pixel_lod_policy_ignores_preset_writes_and_early_auto"])
+                    .env(CHILD, "1").env("DS_EARLY_AUTO", auto)
+                    .env("DS_LOD_STATS", "4").env("DS_LOD_LATE", "0")
+                    .output().unwrap();
+                assert!(output.status.success(), "DS_EARLY_AUTO={auto}: {}", String::from_utf8_lossy(&output.stdout));
+                assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+            }
+            return;
+        }
+
+        let mut capture = captured_ps(vec![0xf8000890, 0, 0xbf810000], 1 << 6, 0, false, 0);
+        let stage = capture.ps.as_mut().unwrap();
+        let sample_lz = rdna::tables::MIMG.iter().find(|(_, name)| *name == "image_sample_lz").unwrap().0 as u32;
+        stage.code.splice(..0, [(0x3c << 26) | (sample_lz << 18) | (0xf << 8) | (1 << 3), 4 << 8 | 2 << 21]);
+        stage.code_hash = shaders::hash_words(&stage.code);
+        let mut base = stage.key_spec().unwrap();
+        base.user_sgprs = 12;
+        base.resources = vec![
+            ResSpec::Image { dim: ImageDim::D2, class: NumClass::Float, depth: false },
+            ResSpec::Sampler,
+        ];
+        stage.spec = base.to_words();
+        let expected = pixel_words(&capture);
+        assert_eq!(tune::early_auto(), std::env::var("DS_EARLY_AUTO").unwrap() == "1");
+        assert_eq!(tune::lod_stats(), 4);
+        for depth_control in [0u32, 6, 1, 7] {
+            let mut preset = [0; 32];
+            preset[4..8].copy_from_slice(&depth_control.to_le_bytes());
+            let writes = PresetWrites::from_preset(&preset).unwrap();
+            let mut live = base.clone();
+            // The play path sees KILL_ENABLE, no depth/coverage exports and lod_late=0.
+            live.early_ok = tune::early_auto() && !(writes.z_write || writes.s_write);
+            live.lod_stats = live.early_ok && matches!(tune::lod_stats(), 3 | 4);
+            live.lod_lean = live.lod_stats && tune::lod_stats() == 4;
+            capture.ps.as_mut().unwrap().spec = live.to_words();
+            if live.lod_stats {
+                assert!(pixel_words(&capture) != expected, "the live LOD probe must change the pixel words");
+            }
+            let program = canonical_program(capture.clone()).unwrap();
+            assert!(pixel_words(&program) == expected, "native pixel words changed for preset {depth_control:#x}");
+        }
+    }
+
+    #[test]
+    fn native_pixel_inputs_use_registered_controls_or_refuse_by_name() {
+        use rdna::translate::PsInput;
+        let root = Temp::new();
+        // v_interp_mov_f32 v5, p0, attr0.w; exp mrt0 v5; s_endpgm
+        let mut capture = captured_ps(vec![0xc8160302, 0xf8001801, 5, 0xbf810000], 0, 4, false, 0);
+        let stage = capture.ps.as_mut().unwrap();
+        stage.header[0x1e + 8 + 4] |= 1; // SPI_PS_IN_CONTROL.NUM_INTERP
+        let missing = capture.clone();
+        let tags = "k2:000000000000000b:0000000000000016:0:-:0.00000000.00000004.0.0.0";
+        let stage = capture.ps.as_mut().unwrap();
+        stage.header[0x1b] += 1;
+        stage.header.extend_from_slice(&0x191u32.to_le_bytes());
+        stage.header.extend_from_slice(&(3u32 | 1 << 10).to_le_bytes());
+        let mut variants = Vec::new();
+        for param in [1, 7] {
+            let mut variant = capture.clone();
+            let stage = variant.ps.as_mut().unwrap();
+            let mut live = stage.key_spec().unwrap();
+            live.ps_inputs = vec![PsInput { param, flat: false, default: None }];
+            stage.spec = live.to_words();
+            variants.push(import_fixture(&root.0, variant, tags));
+        }
+        let [(a, first), (b, second)] = &variants[..] else { unreachable!() };
+        assert_ne!(a.id, b.id);
+        assert_eq!(first.id(), second.id());
+        assert_eq!(first.store_ids, second.store_ids);
+        assert!(pixel_words(first) == pixel_words(second));
+        assert_eq!(first.ps.as_ref().unwrap().key_spec().unwrap().ps_inputs,
+            [PsInput { param: 3, flat: true, default: None }]);
+        assert_eq!(canonical_program(missing).unwrap_err(), "pixel_input_control");
     }
 
     fn execution_modes(words: &[u32]) -> Vec<rspirv::spirv::ExecutionMode> {
@@ -1284,6 +1407,52 @@ mod tests {
         assert!(matches!(result, Err(ReloadError::Version("DSA7B004"))));
         let Err(error) = result else { unreachable!() };
         assert!(!error.needs_repair());
+    }
+
+    #[test]
+    fn both_reload_paths_check_b004_before_reading_a_pixel_capture() {
+        use super::super::{BINARY_MAGIC_V4, put_bytes, put_u32, put_u64, seal};
+        let root = Temp::new();
+        let input = root.0.join("capture");
+        let folder = Folder::new(&root.0.join("store"), &identity()).unwrap();
+        let mut capture = captured_ps(vec![0xf8000890, 0, 0xbf810000], 0, 0, false, 0);
+        let sources = Sources::check(&capture).unwrap().sources.unwrap();
+        let stage = capture.ps.as_mut().unwrap();
+        // The older capture is valid but its shader header lacks SPI_SHADER_Z_FORMAT.
+        stage.header.truncate(stage.header.len() - 8);
+        stage.header[0x1b] -= 1;
+        let row = PairRow {
+            id: capture.id(), vs: capture.vs.id(), ps: capture.ps.as_ref().map(super::super::StageRecord::id),
+            draws: 1, store_ids: capture.store_ids.clone(),
+        };
+        capture.write(&input).unwrap();
+        assert_eq!(read_program(&input, &row).unwrap_err(), "pixel_header");
+        let family = Family(1, 2);
+        let mut manifest = Manifest::default();
+        manifest.pairs.insert(family, vec![row.clone()]);
+        manifest.counts.insert(family, super::super::Counts {
+            draws: 1, recorded: 1, dropped: 0, busy: 0, cap: 0, unreadable: 0, missing: 0,
+        });
+        manifest.write(&input, false).unwrap();
+
+        let mut old = BINARY_MAGIC_V4.to_vec();
+        put_bytes(&mut old, folder.identity.as_bytes());
+        put_u32(&mut old, 16); // fragment
+        put_u32(&mut old, 0);
+        put_u64(&mut old, sources.modules().fs.unwrap().0);
+        put_u64(&mut old, 0);
+        put_u32(&mut old, 32);
+        put_u64(&mut old, row.id);
+        recipe::write(&mut old, sources.recipes.fs.as_ref().unwrap()).unwrap();
+        put_bytes(&mut old, &[42]);
+        seal(&mut old);
+        fs::create_dir_all(&folder.dir).unwrap();
+        fs::write(folder.binary_path(row.id, "fs").unwrap(), &old).unwrap();
+
+        // The CLI loader returns this warning. Startup uses the same capture read and logs the found version.
+        let warning = load_programs(&input, family, Some(&folder)).unwrap_err();
+        assert_eq!(warning, format!("A7 STORE_VERSION prog={:016x} found=DSA7B004 expected=DSA7B005", row.id));
+        assert!(matches!(folder.read_capture(&input, row.id, true), Err(ReloadError::Version("DSA7B004"))));
     }
 
     #[test]

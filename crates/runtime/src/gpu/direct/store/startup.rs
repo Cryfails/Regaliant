@@ -192,6 +192,7 @@ pub(in crate::gpu::native_pass) struct SavedPlan<'a> {
 enum Poison {
     Annotation,
     BinaryVersion,
+    PixelInputControl,
     MissingRecipe,
     Unavailable,
     ObjectsDiffer,
@@ -204,6 +205,7 @@ impl Poison {
         match self {
             Self::Annotation => "annotation_differs",
             Self::BinaryVersion => "binary_version",
+            Self::PixelInputControl => tool::PIXEL_INPUT_CONTROL,
             Self::MissingRecipe => "recipe_unavailable",
             Self::Unavailable => "candidate_unavailable",
             Self::ObjectsDiffer => "objects_differ",
@@ -296,11 +298,12 @@ impl NativeStore {
         let mut indexes = BTreeMap::new();
         let mut attempted = BTreeMap::new();
         for (captured, mut rows) in by_capture {
-            let raw = match super::Program::read(&paths.input, captured) {
+            let has_pixel = rows.iter().any(|(_, row)| row.ps.is_some());
+            let raw = match folder.read_capture(&paths.input, captured, has_pixel) {
                 Ok(raw) => raw,
-                Err(_) => {
-                    *missing += 1;
-                    for (_, row) in rows { self.index_row(row, Err(Poison::Unavailable)); }
+                Err(error) => {
+                    let reason = load_refusal(error, captured, incompatible, missing);
+                    for (_, row) in rows { self.index_row(row, Err(reason)); }
                     continue;
                 }
             };
@@ -312,9 +315,15 @@ impl NativeStore {
             if rows.is_empty() { continue; }
             let program = match tool::canonical_program(raw) {
                 Ok(program) => program,
-                Err(_) => {
+                Err(reason) => {
                     *missing += 1;
-                    for (_, row) in rows { self.index_row(row, Err(Poison::Annotation)); }
+                    let poison = if reason == tool::PIXEL_INPUT_CONTROL {
+                        crate::warn!("A7 PROGRAM_REFUSED prog={captured:016x} reason={reason}");
+                        Poison::PixelInputControl
+                    } else {
+                        Poison::Annotation
+                    };
+                    for (_, row) in rows { self.index_row(row, Err(poison)); }
                     continue;
                 }
             };
@@ -323,14 +332,6 @@ impl NativeStore {
                 folder.modules(id, &[captured], program.ps.is_some())
                     .map_err(|error| load_refusal(error, captured, incompatible, missing))
             });
-            // An earlier alias can lack binaries while this one names an older envelope.
-            if matches!(index, Err(Poison::MissingRecipe)) && id != captured {
-                let found = folder.older_version(captured, program.ps.is_some());
-                if found != "unknown" {
-                    *missing -= 1;
-                    *index = Err(load_refusal(ReloadError::Version(found), captured, incompatible, missing));
-                }
-            }
             let candidate = match index {
                 Ok(index) if index.accepts(&program) => match attempted.entry(id) {
                     std::collections::btree_map::Entry::Occupied(entry) => *entry.get(),

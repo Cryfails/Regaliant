@@ -8,6 +8,10 @@
 use super::super::images::ImageKey;
 use super::{Exec, Prepared, image_hazards};
 
+// The executor's close-time operations (they name Vulkan types, which this file may not).
+#[path = "pass_ops.rs"]
+pub(in crate::gpu) mod pass_ops;
+
 /// An open pass may span at most this many batches (counting its opening batch and any
 /// "native pass room" batch end).
 pub(in crate::gpu) const PASS_BATCH_CAP: u32 = 6;
@@ -277,6 +281,18 @@ impl Exec {
             return true;
         }
         keys.iter().any(|k| self.held_clears.contains_key(k) || self.held_over.contains(k))
+    }
+}
+
+impl Exec {
+    /// A draw's witness for the open pass (a no-op when none is open).
+    pub(in crate::gpu) fn pass_witness(&mut self, w: DrawWitness) {
+        if let Some(open) = self.pass.open_mut() { open.witness_draw(w); }
+    }
+
+    /// Vetoes the open pass (a no-op when none is open); the close refuses by `why`.
+    pub(in crate::gpu) fn pass_veto(&mut self, why: PassRefusal) {
+        if let Some(open) = self.pass.open_mut() { open.veto(why); }
     }
 }
 

@@ -389,6 +389,12 @@ impl Recorder {
 
     pub(in crate::gpu) fn records_members(&self) -> bool { self.members.is_some() }
 
+    /// The window's area view (None: not set).
+    pub(in crate::gpu) fn view(&self) -> Option<u32> { self.view }
+
+    /// The side this window measures.
+    pub(in crate::gpu) fn side(&self) -> Side { self.side }
+
     fn accepts(&self, pass: PassId) -> bool {
         self.view.is_none_or(|view| view == u32::from(pass.view)) && usize::from(pass.flip) < self.flips
     }

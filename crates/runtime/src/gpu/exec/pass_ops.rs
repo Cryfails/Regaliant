@@ -4,9 +4,9 @@
 //! native: not yet checked.
 use super::super::super::desc::Tsharp;
 use super::super::super::images::{self, BackingStamp, ImageKey, ProvenTarget};
-use super::super::rres::{BackingHold, PlaceConfig, Refusal as PlaceRefusal};
+use super::super::rres::{BackingHold, PlaceConfig, Placement, PlacementWalk, Refusal as PlaceRefusal};
 use super::super::Exec;
-use super::{ReadGen, ReadKey};
+use super::{PassRefusal, ReadGen, ReadKey};
 use ash::vk;
 
 /// A read key as the image cache keys it (the inverse of `ReadKey::from_image_key`).
@@ -28,24 +28,24 @@ pub(in crate::gpu) fn read_key_of_tsharp(t: &Tsharp) -> Option<ReadKey> {
 /// `image_hazards` for T# words: the keys of the sampled textures `ts` (the u64 is the T#'s guest address, a label
 /// only; a sampled read is never a storage binding) are added to `v` (the attachments' keys on entry, kept), and
 /// whether one of `v` may have a fast clear, reload or block copy pending. The checks are `image_hazards`' cache
-/// path, under one cache lock; a T# no cached image answers for adds nothing. Close time only (cold).
-pub(in crate::gpu) fn image_hazards_keys(ts: &[(Tsharp, u64)], v: &mut Vec<ImageKey>) -> bool {
+/// path, under one cache lock. A T# no cached image answers for is `hazard_key_unresolved`, never skipped. Close time
+/// only (cold).
+pub(in crate::gpu) fn image_hazards_keys(ts: &[(Tsharp, u64)], v: &mut Vec<ImageKey>) -> Result<bool, PassRefusal> {
     use super::super::super::tune;
     images::with(|im| {
-        sampled_hazards(ts, v, |t| im.resolved_key(t, false), |_| false)
-            || im.clears_pending(v) || im.overwrites_pending(v) || im.block_copies_possible(v) || (tune::depth_views() && im.depth_feed_possible(v))
+        Ok::<bool, PassRefusal>(sampled_hazards(ts, v, |t| im.resolved_key(t, false), |_| false)?
+            || im.clears_pending(v) || im.overwrites_pending(v) || im.block_copies_possible(v) || (tune::depth_views() && im.depth_feed_possible(v)))
     })
 }
 
 /// The pure part of `image_hazards_keys`: adds the key `resolve` gives each T# to `v`, then asks `pending` about the
-/// whole of `v` (attachments first).
-pub(in crate::gpu) fn sampled_hazards(ts: &[(Tsharp, u64)], v: &mut Vec<ImageKey>, mut resolve: impl FnMut(&Tsharp) -> Option<ImageKey>, pending: impl FnOnce(&[ImageKey]) -> bool) -> bool {
+/// whole of `v` (attachments first). A T# `resolve` has no key for refuses `hazard_key_unresolved` (nothing is asked
+/// of `pending`): the check never skips an image it cannot name.
+pub(in crate::gpu) fn sampled_hazards(ts: &[(Tsharp, u64)], v: &mut Vec<ImageKey>, mut resolve: impl FnMut(&Tsharp) -> Option<ImageKey>, pending: impl FnOnce(&[ImageKey]) -> bool) -> Result<bool, PassRefusal> {
     for (t, _) in ts {
-        if let Some(k) = resolve(t) {
-            v.push(k);
-        }
+        v.push(resolve(t).ok_or(PassRefusal::HazardKeyUnresolved)?);
     }
-    pending(v)
+    Ok(pending(v))
 }
 
 /// The generations a read has now (the witness compare's other side): the lookup generation and the image's write
@@ -68,6 +68,32 @@ fn place_name(why: PlaceRefusal) -> &'static str {
         PlaceRefusal::IndexCpw => "index_cp_write",
         PlaceRefusal::LateRoom => "resolver_late_room",
         PlaceRefusal::MapMoved => "resolver_map_moved",
+    }
+}
+
+/// The name of a refusal of the close's one commit of the resolver's answers (`Exec::commit`): `slot_commit_` and the
+/// placement refusal's own name, whatever its detail.
+pub(in crate::gpu) fn slot_commit_name(why: PlaceRefusal) -> &'static str {
+    match why {
+        PlaceRefusal::Batch => "slot_commit_resolver_batch",
+        PlaceRefusal::Fe2Off => "slot_commit_resolver_fe2_off",
+        PlaceRefusal::Config(_) => "slot_commit_resolver_config",
+        PlaceRefusal::Busy(_) => "slot_commit_resolver_busy",
+        PlaceRefusal::BufferPlace(_) => "slot_commit_resolver_buffer_place",
+        PlaceRefusal::BufferCpw => "slot_commit_resolver_buffer_cpw",
+        PlaceRefusal::IndexCpw => "slot_commit_index_cp_write",
+        PlaceRefusal::LateRoom => "slot_commit_resolver_late_room",
+        PlaceRefusal::MapMoved => "slot_commit_resolver_map_moved",
+    }
+}
+
+/// The close's one commit of the answers a resolver placed in its walk (none placed: nothing to commit and no call).
+/// There is no claim to take here (the backing claim was the bind's), so the claim step only agrees.
+pub(in crate::gpu) fn commit_slot_answers(exec: &mut Exec, walk: &PlacementWalk, answers: &[Placement]) -> Result<(), &'static str> {
+    match exec.commit(walk, answers, || true) {
+        Ok(true) => Ok(()),
+        Ok(false) => Err("slot_commit_claim_lost"),
+        Err(why) => Err(slot_commit_name(why)),
     }
 }
 
@@ -135,23 +161,58 @@ mod tests {
     /// pending question sees every key: a pending fast clear on a sampled key is a hit.
     #[test]
     fn sampled_keys_follow_the_attachments_and_a_pending_sampled_key_hits() {
-        let ts = [(tsharp(0x1000), 0), (tsharp(0x2000), 0), (tsharp(0x3000), 0)];
-        let resolve = |t: &Tsharp| (t.base != 0x2000).then(|| key(t.base));
+        let ts = [(tsharp(0x1000), 0), (tsharp(0x3000), 0)];
+        let resolve = |t: &Tsharp| Some(key(t.base));
         let mut v = vec![key(0x9000)];
         let seen = std::cell::RefCell::new(Vec::new());
         let hit = sampled_hazards(&ts, &mut v, resolve, |keys| {
             seen.borrow_mut().extend(keys.iter().map(|k| k.base));
             keys.iter().any(|k| k.base == 0x3000)
         });
-        assert!(hit);
+        assert_eq!(hit, Ok(true));
         assert_eq!(v.iter().map(|k| k.base).collect::<Vec<_>>(), vec![0x9000, 0x1000, 0x3000]);
         assert_eq!(*seen.borrow(), vec![0x9000, 0x1000, 0x3000]);
         // Nothing pending on any of them: no hit.
         let mut v = vec![key(0x9000)];
-        assert!(!sampled_hazards(&ts, &mut v, resolve, |_| false));
+        assert_eq!(sampled_hazards(&ts, &mut v, resolve, |_| false), Ok(false));
         // No sampled textures: only the attachments are asked about (the same answer as before).
         let mut v = vec![key(0x9000)];
-        assert!(sampled_hazards(&[], &mut v, resolve, |keys| keys.len() == 1));
+        assert_eq!(sampled_hazards(&[], &mut v, resolve, |keys| keys.len() == 1), Ok(true));
+    }
+
+    /// Fix 14: a T# no image key answers for is refused by name, never skipped, and the pending question is not asked.
+    #[test]
+    fn a_sampled_key_that_does_not_resolve_refuses_instead_of_being_skipped() {
+        let ts = [(tsharp(0x1000), 0), (tsharp(0x2000), 0), (tsharp(0x3000), 0)];
+        let resolve = |t: &Tsharp| (t.base != 0x2000).then(|| key(t.base));
+        let mut v = vec![key(0x9000)];
+        let asked = std::cell::Cell::new(false);
+        let refused = sampled_hazards(&ts, &mut v, resolve, |_| { asked.set(true); true });
+        assert_eq!(refused, Err(PassRefusal::HazardKeyUnresolved));
+        assert_eq!(refused.unwrap_err().name(), "hazard_key_unresolved");
+        assert!(!asked.get(), "a refused check asks nothing");
+        // The first miss stops the walk: the T# after it is not looked at.
+        assert_eq!(v.iter().map(|k| k.base).collect::<Vec<_>>(), vec![0x9000, 0x1000]);
+    }
+
+    /// Every refusal of the one commit has its own name, `slot_commit_` and the placement refusal's.
+    #[test]
+    fn every_commit_refusal_is_named_slot_commit_and_its_own() {
+        let all = [PlaceRefusal::Batch, PlaceRefusal::Fe2Off, PlaceRefusal::Config("x"), PlaceRefusal::Busy("y"),
+            PlaceRefusal::BufferPlace("z"), PlaceRefusal::BufferCpw, PlaceRefusal::IndexCpw, PlaceRefusal::LateRoom,
+            PlaceRefusal::MapMoved];
+        let mut names: Vec<&str> = all.iter().map(|&why| slot_commit_name(why)).collect();
+        assert!(names.iter().all(|name| name.starts_with("slot_commit_")));
+        // The inner name is the one `place_name` gives: only the prefix is added.
+        for (&why, name) in all.iter().zip(&names) {
+            assert_eq!(*name, format!("slot_commit_{}", place_name(why)), "{why:?}");
+        }
+        names.sort_unstable();
+        let count = names.len();
+        names.dedup();
+        assert_eq!(names.len(), count);
+        // The detail a refusal carries never changes the name.
+        assert_eq!(slot_commit_name(PlaceRefusal::Busy("mapping")), slot_commit_name(PlaceRefusal::Busy("backing")));
     }
 
     #[test]

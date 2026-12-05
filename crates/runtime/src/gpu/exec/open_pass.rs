@@ -29,6 +29,8 @@ pub(in crate::gpu) enum PassRefusal {
     BatchDropped,
     RoomNotRecording,
     DepthOverwriteOrderUnproved,
+    /// A sampled T# of a draw has no image key at the close: the hazard check cannot name the image, so it refuses.
+    HazardKeyUnresolved,
     ReadSetChanged,
     WitnessMismatch,
     NotOpen,
@@ -42,6 +44,7 @@ impl PassRefusal {
             PassRefusal::BatchDropped => "backing_pass_batch_dropped",
             PassRefusal::RoomNotRecording => "pass_room_not_recording",
             PassRefusal::DepthOverwriteOrderUnproved => "depth_overwrite_order_unproved",
+            PassRefusal::HazardKeyUnresolved => "hazard_key_unresolved",
             PassRefusal::ReadSetChanged => "read_set_changed",
             PassRefusal::WitnessMismatch => "pass_witness_mismatch",
             PassRefusal::NotOpen => "pass_not_open",
@@ -369,9 +372,10 @@ impl Exec {
 
     /// `pass_close_hazards` for the draws' sampled textures given as T# words (the whole-pass producer's, no
     /// `Prepared`): `keys` holds the attachments' keys on entry, the sampled ones are added. The same pure check.
-    /// `depth_overwrite_order_unproved` on a hit.
+    /// `depth_overwrite_order_unproved` on a hit; `hazard_key_unresolved` when a sampled T# has no image key (never
+    /// skipped: an image the check cannot name is an image it cannot clear).
     pub(in crate::gpu) fn pass_close_hazards_sampled(&self, sampled: &[(Tsharp, u64)], keys: &mut Vec<ImageKey>) -> Result<(), PassRefusal> {
-        let pending = pass_ops::image_hazards_keys(sampled, keys);
+        let pending = pass_ops::image_hazards_keys(sampled, keys)?;
         hazard_verdict(pending, self.held_hit_pure(keys))
     }
 

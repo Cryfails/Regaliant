@@ -1232,6 +1232,23 @@ pub fn enable_here() {
     HERE.with(|h| h.set(1));
 }
 
+thread_local! {
+    /// This thread is a graphics queue's parallel worker (`par::Pool::worker`): it records a chunk
+    /// while earlier chunks still record, and takes no hold (C2S.p3a.34a).
+    static PAR_WORKER: Cell<bool> = const { Cell::new(false) };
+}
+
+/// The calling thread is a graphics queue's parallel worker (set once, as it starts, beside `enable_here`).
+pub fn mark_par_worker() {
+    PAR_WORKER.with(|p| p.set(true));
+}
+
+/// Whether the calling thread is a graphics parallel worker (`mark_par_worker`).
+#[inline]
+pub(in crate::gpu) fn par_worker_here() -> bool {
+    PAR_WORKER.with(Cell::get)
+}
+
 /// The calling thread records for a compute queue (its command processor or
 /// one of its parallel workers): its stage reads may take forwarded words
 /// under `uncovered_foreign`'s conditions (`tune forward_compute`).

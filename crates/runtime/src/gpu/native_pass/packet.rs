@@ -24,6 +24,7 @@ pub(in crate::gpu) use c2w::depth_pass;
 pub(in crate::gpu) use c2w::{given_up as c2_given_up, issue_native, old_attempt_stopped, skipped as c3_skipped, span_fault, words_cmp_on, words_cmp_record};
 
 mod accounting;
+mod contents_ids;
 mod settle;
 mod storage;
 mod submissions;
@@ -586,6 +587,7 @@ pub(super) fn arm(epoch: u64, only: bool, preset: bool, armed_ro_reads: bool, si
     for check in pool.checks.iter().chain(&pool.header_checks) { check.store(0, Relaxed); }
     for (members, destinations) in &pool.bind_counts { members.store(0, Relaxed); destinations.store(0, Relaxed); }
     for count in &pool.bind_methods { count.store(0, Relaxed); }
+    pool.bind_contents.reset();
     for counter in [&totals.e1_fallback_walks, &totals.e1_fallback_members, &totals.e1_empty_captured]
         .into_iter().chain(&totals.e1_probe)
     { counter.store(0, Relaxed); }
@@ -1986,6 +1988,8 @@ struct Pool {
     header_checks: [AtomicU64; HeaderRead::COUNT],
     bind_counts: [(AtomicU64, AtomicU64); 8],
     bind_methods: [AtomicU64; 2],
+    // 7B.54: the destinations the "contents" bind bucket counted (count only; 8200 reserved bytes, see c2w_33c).
+    bind_contents: contents_ids::ContentsIds,
     read_failures: [[ReadFailureRow; ReadKind::COUNT]; ReadSite::COUNT],
     read_failure_ordinals: [AtomicUsize; ReadSite::COUNT],
     read_failure_samples: [[ReportSample<ReadFailureExample>; READ_FAILURE_SAMPLES_PER_SITE]; ReadSite::COUNT],
@@ -2035,6 +2039,7 @@ impl Pool {
             header_checks: [const { AtomicU64::new(0) }; HeaderRead::COUNT],
             bind_counts: [const { (AtomicU64::new(0), AtomicU64::new(0)) }; 8],
             bind_methods: [const { AtomicU64::new(0) }; 2],
+            bind_contents: contents_ids::ContentsIds::new(),
             read_failures: [const { [const { ReadFailureRow::new() }; ReadKind::COUNT] }; ReadSite::COUNT],
             read_failure_ordinals: [const { AtomicUsize::new(0) }; ReadSite::COUNT],
             read_failure_samples: [const { [const { ReportSample::new() }; READ_FAILURE_SAMPLES_PER_SITE] }; ReadSite::COUNT],
@@ -3598,6 +3603,11 @@ impl SealedLink {
         } else {
             checks.check_witness(word).is_ok()
         };
+        if proof == ClipProof::Closed {
+            // 7B.54, count only: every Closed walk that reached the compare, and the ones it refused.
+            checks.candidate_route_closed.fetch_add(1, Relaxed);
+            if !matches { checks.candidate_route_closed_refused.fetch_add(1, Relaxed); }
+        }
         if matches && proof == ClipProof::Closed {
             checks.candidate_route_covered.fetch_add(1, Relaxed);
         }
@@ -3738,7 +3748,7 @@ impl Drop for BatchOwner {
                 tally_epoch = walk.epoch;
                 let view = pool.view(walk);
                 let (readable, handed_over) = if walk.legacy_reads {
-                    fold_completed_walk(&pool.totals, view.members(), |_| {})
+                    fold_completed_walk(&pool.totals, view.members(), |_, _| {})
                 } else {
                     let clock = reader::SiteClock::start(site_timers(walk.epoch));
                     let result = tally_completed_walk(pool, walk.caller_rva, view);
@@ -3767,24 +3777,24 @@ impl Drop for BatchOwner {
 
 #[cfg(test)]
 fn note_completed_walk(totals: &Totals, members: &[MaybeUninit<Member>]) {
-    fold_completed_walk(totals, members.iter().map(|member| unsafe { member.assume_init_ref() }), |_| {});
+    fold_completed_walk(totals, members.iter().map(|member| unsafe { member.assume_init_ref() }), |_, _| {});
 }
 
-fn fold_completed_walk<'a>(totals: &Totals, members: impl Iterator<Item = &'a Member>, mut note: impl FnMut(&Member)) -> (u32, u32) {
+fn fold_completed_walk<'a>(totals: &Totals, members: impl Iterator<Item = &'a Member>, mut note: impl FnMut(&Member, usize)) -> (u32, u32) {
     let mut remaining = 0;
     let mut readable_members = 0;
     let mut handed_over = 0;
     let mut readable = true;
     let mut verified = true;
     let mut all_equal = true;
-    for member in members {
+    for (index, member) in members.enumerate() {
         let flags = member.consumed.load(Acquire);
         readable_members += u32::from(flags & MEMBER_READABLE != 0);
         handed_over += u32::from(flags & MEMBER_CLAIMED != 0);
         remaining += u64::from(flags & MEMBER_CLAIMED == 0);
         readable &= flags & MEMBER_READABLE != 0;
         verified &= flags & MEMBER_VERIFIED != 0;
-        if flags & MEMBER_CLAIMED != 0 { note(member); }
+        if flags & MEMBER_CLAIMED != 0 { note(member, index); }
         all_equal &= flags & MEMBER_ALL_EQUAL != 0;
     }
     totals.freed.fetch_add(remaining, Relaxed);
@@ -5542,7 +5552,7 @@ pub(in crate::gpu::native_pass) fn compare_draw(draw: DrawEvidence) -> Option<c3
     let lower = LOWER.with(|lower| lower.get())?;
     let cost = PacketTimer::start(Phase::PacketClaim, epoch());
     let hint = with_draw(lower.at, DrawLookup::Claim, lower.draw_hint, |hit| {
-        if (!lower.c3 || !lower.compared) && compare_member(hit.pool, hit.walk, hit.member, hit.run, lower, draw, hit.pages) {
+        if (!lower.c3 || !lower.compared) && compare_member(hit.pool, hit.walk, hit.member, hit.hint.member, hit.run, lower, draw, hit.pages) {
             LOWER.with(|local| local.set(Some(Lower { compared: true, ..lower })));
         }
         hit.hint
@@ -5575,7 +5585,7 @@ pub(in crate::gpu::native_pass) fn compare_draw(draw: DrawEvidence) -> Option<c3
     })
 }
 
-fn compare_member(pool: &Pool, walk: &Walk, member: &Member, run: &Run, lower: Lower, draw: DrawEvidence, pages: Option<&FaultedPages>) -> bool {
+fn compare_member(pool: &Pool, walk: &Walk, member: &Member, index: usize, run: &Run, lower: Lower, draw: DrawEvidence, pages: Option<&FaultedPages>) -> bool {
     if draw.clear_substitution {
         CURRENT.with_borrow(|current| current.note(ReachEvent::ClearSubstitution));
         return false;
@@ -5587,7 +5597,7 @@ fn compare_member(pool: &Pool, walk: &Walk, member: &Member, run: &Run, lower: L
     let words = lower.operands.and_then(|operands| operands.words);
     let cull_loss = uses_compacted_indices(walk.values.compacted_indices, draw.index, words);
     if walk.legacy_reads {
-        note_bindings(pool, lower.bind, run, cull_loss);
+        note_bindings_at(pool, lower.bind, run, cull_loss, Some((walk.caller_rva, index)));
         pool.totals.handed_over.fetch_add(1, Relaxed);
     }
     let verdict = {
@@ -6002,6 +6012,7 @@ pub(super) fn render(out: &mut String, label: &str, view: Option<u32>, compariso
         stats.render_walk_reasons(out, label, &view, &totals.sealed);
     }
     render_bindings(pool, label, out);
+    pool.bind_contents.render(out, label);
     if witness_b {
         let [waited, clean, unproven] = pool.sync_counts.each_ref().map(load);
         let _ = writeln!(out, "NPASS PACKET_SYNC label={label} waited={waited} clean={clean} unproven={unproven}");
@@ -6211,6 +6222,8 @@ struct WalkTallies {
     bind_counts: [(u64, u64); 8],
     bind_methods: [u64; 2],
     root: Option<Root>,
+    // 7B.54: which of the member's two destinations the last `bindings` call put in the "contents" row.
+    contents: [bool; 2],
     handed_over: u64,
     readable: u64,
     losses: [(u64, u64); Gap::ALL.len()],
@@ -6218,6 +6231,7 @@ struct WalkTallies {
 
 impl WalkTallies {
     fn bindings(&mut self, bindings: [Bind; 2], run: &Run, cull_loss: bool, witness_b: bool) {
+        self.contents = [false; 2];
         let root = run.root.and_then(|root| {
             if root.guards.contains(&Guard::Stale) { return Err(Gap::RootStale); }
             root.guards.contains(&Guard::Consumed).then_some(root).ok_or(Gap::Read)
@@ -6244,6 +6258,7 @@ impl WalkTallies {
                 };
                 self.bind_counts[row].0 += 1;
                 self.bind_counts[row].1 += u64::from(root.destinations[i].is_some() || row != 2);
+                self.contents[i] = row == 1;
             }
         } else {
             self.bind_counts[6].0 += 1;
@@ -6271,6 +6286,11 @@ impl WalkTallies {
 }
 
 fn note_bindings(pool: &Pool, bindings: [Bind; 2], run: &Run, cull_loss: bool) {
+    note_bindings_at(pool, bindings, run, cull_loss, None);
+}
+
+/// `site` is the caller rva and member index of the draw, to name the "contents" destinations (7B.54).
+fn note_bindings_at(pool: &Pool, bindings: [Bind; 2], run: &Run, cull_loss: bool, site: Option<(u32, usize)>) {
     let root = run.root.and_then(|root| {
         if root.guards.contains(&Guard::Stale) { return Err(Gap::RootStale); }
         root.guards.contains(&Guard::Consumed).then_some(root).ok_or(Gap::Read)
@@ -6301,6 +6321,7 @@ fn note_bindings(pool: &Pool, bindings: [Bind; 2], run: &Run, cull_loss: bool) {
             let (members, destinations) = &pool.bind_counts[row];
             members.fetch_add(1, Relaxed);
             destinations.fetch_add(1, Relaxed);
+            if row == 1 && let Some((rva, member)) = site { pool.bind_contents.note(rva, member, i); }
             if root.destinations[i].is_none() && row == 2 {
                 destinations.fetch_sub(1, Relaxed);
             }
@@ -6318,10 +6339,13 @@ fn note_bindings(pool: &Pool, bindings: [Bind; 2], run: &Run, cull_loss: bool) {
 fn tally_completed_walk(pool: &Pool, rva: u32, members: MemberView<'_>) -> (u32, u32) {
     let mut tally = WalkTallies::default();
     let witness_b = pool.witness_b.load(Relaxed);
-    let counts = fold_completed_walk(&pool.totals, members.members(), |member| {
+    let counts = fold_completed_walk(&pool.totals, members.members(), |member, index| {
         // The final batch owner runs this when no worker can access the slot.
         let Some(effect) = (unsafe { *member.handover.get() }) else { return; };
         tally.bindings(effect.bindings, members.run_of(member).unwrap(), effect.cull_loss, witness_b);
+        for (slot, _) in tally.contents.into_iter().enumerate().filter(|(_, hit)| *hit) {
+            pool.bind_contents.note(rva, index, slot);
+        }
         tally.handed_over += 1;
         match effect.readable {
             Ok(()) => tally.readable += 1,
@@ -6909,9 +6933,117 @@ mod tests {
         let mut out = String::new();
         pool.clip_checks.render(&mut out, "K2", "6", true);
         pool.clip_checks.render_hooks(&mut out, "K2");
-        assert_eq!(out.lines().next().unwrap(), "NPASS PACKET_CLIP label=K2 view=6 reset_emits=2 opens=4 closes=2 close_unmatched=1 window_nested=1 window_open_at_walk=1 changed_in_walk=0 witness_differs=0 image_mismatch=0 walks=9 candidate_route_covered=0 words_01=4 words_00=3 words_other=0 bit22=0 clip_no_local_event_walks=2 clip_no_local_event_witness_equal=0 clip_no_local_event_witness_differs=0 clip_no_local_event_witness_unobserved=2");
+        assert_eq!(out.lines().next().unwrap(), "NPASS PACKET_CLIP label=K2 view=6 reset_emits=2 opens=4 closes=2 close_unmatched=1 window_nested=1 window_open_at_walk=1 changed_in_walk=0 witness_differs=0 image_mismatch=0 walks=9 candidate_route_covered=0 words_01=4 words_00=3 words_other=0 bit22=0 clip_no_local_event_walks=2 clip_no_local_event_witness_equal=0 clip_no_local_event_witness_differs=0 clip_no_local_event_witness_unobserved=2 candidate_route_closed=0 candidate_route_closed_refused=0");
         assert!(out.contains("reason=depth_clip_word_unread count=1 "), "{out}");
         assert!(out.contains("reason=depth_clip_window_unknown count=5 "), "{out}");
+    }
+
+    fn lane_7b54_sealed(proof: ClipProof) -> SealedLink {
+        SealedLink {
+            span: super::super::span::Sealed::from_packet(0, 0..0, 0..0, 0, 0, 0, 0), route: SealRoute::Normal,
+            acceptance: c3::Acceptance::Legacy, refusal: None, execution_hash: AtomicU8::new(0),
+            start_seen: AtomicBool::new(false), lane_proof: LaneProof { clip: proof, viewport: ViewportProof::Off },
+            clip_witness: AtomicU8::new(CLIP_WITNESS_PENDING), clip_stamp: Default::default(), rres_first: None, next: None,
+        }
+    }
+
+    fn lane_7b54_row(checks: &clip::Checks) -> String {
+        let mut out = String::new();
+        checks.render(&mut out, "K2", "6", true);
+        out.lines().next().unwrap().to_string()
+    }
+
+    /// Closed walks reaching the compare (matching or not), each walk once; the other proofs are not Closed walks.
+    fn lane_7b54_mixed_walks(checks: &clip::Checks) {
+        let witness = |proof, word: u32, times: usize| for _ in 0..times {
+            let link = lane_7b54_sealed(proof);
+            link.read_clip_witness(checks, || word);
+            // A second read of the same walk never reaches the compare again.
+            link.read_clip_witness(checks, || word);
+        };
+        witness(ClipProof::Closed, clip::CLOSED_WORD, 5);
+        witness(ClipProof::Closed, 0, 2);
+        witness(ClipProof::WitnessOnly, 0, 3);
+        witness(ClipProof::NoLocalEvent, clip::CLOSED_WORD, 4);
+        witness(ClipProof::Off, 0, 6);
+    }
+
+    #[test]
+    fn lane_7b54_closed_counts_every_closed_walk_that_reaches_the_witness_compare() {
+        let checks = clip::Checks::default();
+        lane_7b54_mixed_walks(&checks);
+        let row = lane_7b54_row(&checks);
+        assert_eq!(e1_counts(&row, "NPASS PACKET_CLIP ", &["candidate_route_closed"]), [7], "{row}");
+        assert!(row.ends_with(" candidate_route_closed=7 candidate_route_closed_refused=2"), "{row}");
+    }
+
+    #[test]
+    fn lane_7b54_closed_refused_counts_only_the_closed_walks_the_witness_refuses() {
+        let checks = clip::Checks::default();
+        lane_7b54_mixed_walks(&checks);
+        let row = lane_7b54_row(&checks);
+        // witness_differs also counts the WitnessOnly walks (3 more); the Closed refusals are their own key.
+        assert_eq!(e1_counts(&row, "NPASS PACKET_CLIP ", &["witness_differs", "candidate_route_closed_refused"]), [5, 2], "{row}");
+        checks.reset();
+        assert!(lane_7b54_row(&checks).ends_with(" candidate_route_closed=0 candidate_route_closed_refused=0"));
+    }
+
+    #[test]
+    fn lane_7b54_covered_equals_closed_minus_refused_on_a_mixed_fixture() {
+        let checks = clip::Checks::default();
+        lane_7b54_mixed_walks(&checks);
+        let row = lane_7b54_row(&checks);
+        let [covered, closed, refused] = e1_counts(&row, "NPASS PACKET_CLIP ",
+            &["candidate_route_covered", "candidate_route_closed", "candidate_route_closed_refused"])[..] else { unreachable!() };
+        assert_eq!([covered, closed, refused], [5, 7, 2], "{row}");
+        assert_eq!(covered, closed - refused);
+    }
+
+    #[test]
+    fn lane_7b54_bind_contents_names_the_destinations_the_contents_row_counted() {
+        let pool = Pool::new();
+        let individual = Pool::new();
+        let root = Root { address: 0x4200, words: [0x4200, 0], guards: [Guard::Consumed, Guard::NotConsumed],
+            selection: Ok((1 << 1) | (1 << 8)), destinations: [Some(1), Some(2)] };
+        let run = Run { root: Ok(root), ..Default::default() };
+        let outcomes = [
+            HandoverOutcome { bindings: [Bind::NeedsWait, Bind::Different], cull_loss: false, readable: Ok(()) },
+            HandoverOutcome { bindings: [Bind::Guest, Bind::Overlay], cull_loss: false, readable: Ok(()) },
+            HandoverOutcome { bindings: [Bind::NeedsWait, Bind::Guest], cull_loss: false, readable: Ok(()) },
+        ];
+        for (index, effect) in outcomes.into_iter().enumerate() {
+            note_bindings_at(&individual, effect.bindings, &run, false, Some((SPOT, index)));
+        }
+        pool.producer(1, true, |index, state| {
+            let id = pool.reserve(index, state, Walk::default()).unwrap();
+            let walk = unsafe { (*pool.slots[id].walk.get()).assume_init_mut() };
+            for (i, effect) in outcomes.into_iter().enumerate() {
+                assert!(pool.ensure_room(id, walk));
+                if i == 0 { pool.push_run(id, walk, run); }
+                let mut member = fixture_member(1, MEMBER_CLAIMED | MEMBER_READABLE);
+                unsafe { *member.handover.get() = Some(effect); }
+                member.run = walk.run;
+                pool.push_member(id, walk, member);
+            }
+            tally_completed_walk(&pool, SPOT, pool.view(walk));
+            state.open = None;
+            pool.release(id);
+        }).unwrap();
+        let contents = |pool: &Pool| {
+            let mut text = String::new();
+            pool.bind_contents.render(&mut text, "K");
+            text.trim_end().to_string()
+        };
+        // Member 0 reached no contents; member 1 both destinations; member 2 its second.
+        let expected = format!("NPASS PACKET_BIND_CONTENTS label=K identities=3 overflow=0 contents=3 ids={0:#x}:1:0=1,{0:#x}:1:1=1,{0:#x}:2:1=1", SPOT);
+        assert_eq!(contents(&pool), expected);
+        assert_eq!(contents(&individual), expected, "the legacy per-draw path names the same destinations");
+        let mut text = String::new();
+        render_bindings(&pool, "K", &mut text);
+        let bucket = e1_counts(&text, "NPASS PACKET_BIND label=K members=3 readable=3 not_readable=0 reason=contents ", &["destinations"]);
+        assert_eq!(bucket, [3], "the identities add up to the contents row");
+        pool.bind_contents.reset();
+        assert!(contents(&pool).ends_with(" contents=0 ids=none"));
     }
 
     #[test]
@@ -7227,9 +7359,9 @@ mod tests {
         assert_eq!(flags, MEMBER_CLAIMED | MEMBER_READABLE | MEMBER_VERIFIED | 0x08);
         assert!(!claim_native(&legacy.consumed));
         let totals = Totals::default();
-        fold_completed_walk(&totals, std::iter::once(&native), |_| {});
+        fold_completed_walk(&totals, std::iter::once(&native), |_, _| {});
         assert_eq!(totals.all_equal.load(Relaxed), 0);
-        fold_completed_walk(&totals, std::iter::once(&legacy), |_| {});
+        fold_completed_walk(&totals, std::iter::once(&legacy), |_, _| {});
         assert_eq!(totals.all_equal.load(Relaxed), 1);
     }
 
@@ -8460,7 +8592,7 @@ mod tests {
         else { return false; };
         with_current_draw(at, FIXTURE_EPOCH, DrawLookup::Claim, Some(hint), hash_span, |hit| {
             let lower = Lower { at, draw_hint: Some(hint), ..l2w_lower() };
-            compare_member(hit.pool, hit.walk, hit.member, hit.run, lower, DrawEvidence::cached(None), hit.pages)
+            compare_member(hit.pool, hit.walk, hit.member, hit.hint.member, hit.run, lower, DrawEvidence::cached(None), hit.pages)
         }).unwrap_or(false)
     }
 

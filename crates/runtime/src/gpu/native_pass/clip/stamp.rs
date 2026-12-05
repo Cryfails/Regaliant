@@ -164,13 +164,13 @@ refusals! {
     BlockOffset = "clip_stamp_block_offset",
     HeldRun = "clip_stamp_held_run",
     Shadowing = "clip_stamp_shadowing",
+    BindingRangeUnproven = "binding_range_unproven",
     SwSecondaryClipWrite = "sw_secondary_clip_write",
     SwSubmitBudget = "sw_submit_budget",
     // The pass owner has not committed the pass: a provisional verdict only, no final credit.
     PassUncommitted = "clip_stamp_pass_uncommitted",
     // The pass was still open when its command buffer was submitted.
     SpotPassUnclosed = "spot_pass_unclosed",
-    BindingRangeUnproven = "binding_range_unproven",
 }
 
 impl StampRefusal {

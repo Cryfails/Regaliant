@@ -9485,8 +9485,8 @@ impl Cp {
     /// enable; count; count address lo/hi; stride; initiator. Each draw gets
     /// its base vertex, start instance and draw index in the user SGPRs the
     /// packet names. Returns the outcome summary.
-    fn draw_indirect_multi(&mut self, indexed: bool, p: &dyn Fn(u64) -> u32) -> String {
-        if let Some(r) = self.ind_card_multi(indexed, p) {
+    fn draw_indirect_multi(&mut self, indexed: bool, p: &dyn Fn(u64) -> u32, a7: bool) -> String {
+        if let Some(r) = self.ind_card_multi(indexed, p, a7) {
             return r;
         }
         // (A recorder never reads the records on the CPU: the walk planned this draw as read on the

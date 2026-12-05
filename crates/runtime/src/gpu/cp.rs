@@ -10854,7 +10854,7 @@ impl Cp {
                 let args = match opcode {
                     op::DRAW_INDIRECT | op::DRAW_INDEX_INDIRECT if multi.is_some() => None,
                     op::DRAW_INDIRECT | op::DRAW_INDEX_INDIRECT if card_single.is_some() => card_single,
-                    op::DRAW_INDEX_AUTO => Some(super::exec::DrawArgs { a7: false, count: p(0), instances, index: None, base_vertex: None, first_instance: 0, base_inst: None, card: None }),
+                    op::DRAW_INDEX_AUTO => Some(super::exec::DrawArgs { a7, count: p(0), instances, index: None, base_vertex: None, first_instance: 0, base_inst: None, card: None }),
                     op::DRAW_INDEX_2 => self.index_size().map(|sz| super::exec::DrawArgs { a7, count: p(3), instances, index: Some((addr64(p(1), p(2)), sz)), base_vertex: None, first_instance: 0, base_inst: None, card: None }),
                     op::DRAW_INDEX_OFFSET_2 => self.index_size().map(|sz| super::exec::DrawArgs { a7, count: p(2), instances, index: Some((self.index_base + p(1) as u64 * sz as u64, sz)), base_vertex: None, first_instance: 0, base_inst: None, card: None }),
                     op::DRAW_INDIRECT | op::DRAW_INDEX_INDIRECT => {

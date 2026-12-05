@@ -14185,7 +14185,7 @@ mod tests {
                 cp.new_submission();
                 assert_eq!(cp.stamp_past(), Past::No);
                 // A register wait exits without entering PastWait or reading a label.
-                let _ = cp.packet::<false>(opcode, 0, 0x100, 7, &|_| 0, 0x120);
+                let _ = cp.packet::<false, false>(opcode, 0, 0x100, 7, &|_| 0, 0x120);
                 assert!(cp.past_wait.is_none());
                 cp.chunk_start();
                 cp.sub_index += 1;

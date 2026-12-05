@@ -38,6 +38,8 @@ struct OldDraw {
     at: u64,
     timer: Option<DrawTimer>,
     timing: Option<DrawTiming>,
+    /// The CP gave this draw back: it credits nothing and cannot be armed again.
+    cancelled: bool,
 }
 
 /// Installed by the checked old route for one DRAW on its issuing thread.
@@ -54,12 +56,39 @@ pub(in crate::gpu) struct OldDrawArm;
 
 pub(in crate::gpu) fn enter_old_draw(at: u64) -> Option<OldDrawArm> {
     if !OLD_DRAW_ARMED.load(Ordering::Relaxed) { return None; }
+    enter_armed(at)
+}
+
+fn enter_armed(at: u64) -> Option<OldDrawArm> {
     OLD_DRAW.with_borrow_mut(|slot| {
         let draw = slot.as_mut()?;
-        if draw.at != at || draw.timer.is_some() || draw.timing.is_some() { return None; }
+        if draw.at != at || draw.cancelled || draw.timer.is_some() || draw.timing.is_some() { return None; }
         draw.timer = Some(DrawTimer::at(draw.pass, tsc()));
         Some(OldDrawArm)
     })
+}
+
+impl OldDrawArm {
+    /// The draw was given back (an indirect draw the card path refused): drop the timer with no timing.
+    /// Call before `ind_refused`, while the arm is still held. The drop that follows credits nothing.
+    pub(in crate::gpu) fn cancel(self) { cancel_armed(); }
+}
+
+/// `OldDrawArm::cancel` for a give-back site that cannot reach the arm (it lives in the caller's frame).
+/// One relaxed load when not armed.
+pub(in crate::gpu) fn cancel_old_draw() {
+    if !OLD_DRAW_ARMED.load(Ordering::Relaxed) { return; }
+    cancel_armed();
+}
+
+fn cancel_armed() {
+    OLD_DRAW.with_borrow_mut(|slot| {
+        if let Some(draw) = slot.as_mut() {
+            draw.timer = None;
+            draw.timing = None;
+            draw.cancelled = true;
+        }
+    });
 }
 
 impl Drop for OldDrawArm {
@@ -72,9 +101,15 @@ impl Drop for OldDrawArm {
     }
 }
 
-/// Bracket each actual stage sync. The startup gate must guard this call.
+/// Bracket each actual stage sync. Not armed: one relaxed load, then the action.
+#[inline]
 pub(in crate::gpu) fn old_stage_wait<T>(action: impl FnOnce() -> T) -> T {
     if !OLD_DRAW_ARMED.load(Ordering::Relaxed) { return action(); }
+    timed_stage_wait(action)
+}
+
+#[inline(never)]
+fn timed_stage_wait<T>(action: impl FnOnce() -> T) -> T {
     let excluded = OLD_DRAW.with_borrow(|slot| Some(slot.as_ref()?.timer.as_ref()?.excluded));
     let Some(excluded) = excluded else { return action(); };
     let start = tsc();
@@ -445,7 +480,7 @@ impl Writer {
         }
         OLD_DRAW.with_borrow_mut(|slot| {
             if slot.is_some() { self.drop_evidence(); return None; }
-            *slot = Some(OldDraw { pass, at, timer: None, timing: None });
+            *slot = Some(OldDraw { pass, at, timer: None, timing: None, cancelled: false });
             Some(OldDrawScope)
         })
     }
@@ -931,6 +966,73 @@ mod tests {
         assert_eq!(no_wait.ticks_at(5 + u64::from(u32::MAX)), None);
         no_wait.add_wait(5, 4, 0);
         assert_eq!(no_wait.ticks_at(8), None);
+    }
+
+    fn timed_draw(recorder: &Arc<Recorder>, at: u64, cancel: bool) -> Option<DrawTiming> {
+        let writer = recorder.writer().unwrap();
+        let scope = writer.old_draw_begin(pass(), at).unwrap();
+        let arm = enter_armed(at).unwrap();
+        assert_eq!(timed_stage_wait(|| 5), 5);
+        if cancel { arm.cancel(); } else { drop(arm); }
+        assert!(enter_armed(at).is_none());
+        scope.finish()
+    }
+
+    #[test]
+    fn wholepass_cancelled_old_draw_credits_nothing() {
+        let recorder = recorder(Side::Old, true);
+        assert!(timed_draw(&recorder, 9, true).is_none());
+        // The slot is clear again, and a stage wait after the cancel does not panic or record.
+        assert_eq!(timed_stage_wait(|| 6), 6);
+        let writer = recorder.writer().unwrap();
+        let scope = writer.old_draw_begin(pass(), 10).unwrap();
+        let arm = enter_armed(10).unwrap();
+        arm.cancel();
+        assert_eq!(timed_stage_wait(|| 7), 7);
+        assert!(scope.finish().is_none());
+        drop(writer);
+        // The members the given-back draw would have covered stay unpriced.
+        let mut writer = recorder.writer().unwrap();
+        writer.identity_append(|writer| writer.settled_member(member(0), value(0), Side::Old, None));
+        writer.complete_identity(1);
+        drop(writer);
+        let data = data(recorder, "IA", &mut String::new());
+        assert_eq!(data.old_draw_totals(|_| true), (1, 0, 0, 1));
+    }
+
+    #[test]
+    fn wholepass_finished_old_draw_credits_once_and_submitted_counts_reconcile() {
+        let recorder = recorder(Side::Old, true);
+        let timing = timed_draw(&recorder, 9, false).unwrap();
+        assert_eq!(timing.pairs, 2);
+        let (ticks, wait) = timing.ticks.unwrap();
+        assert!(wait <= ticks);
+        let mut writer = recorder.writer().unwrap();
+        let shared = timing.submitted_members(&mut writer, 2).unwrap();
+        writer.identity_append(|writer| {
+            writer.settled_member(member(0), value(0), Side::Old, Some(shared));
+            writer.settled_member(member(1), value(1), Side::Old, Some(shared));
+        });
+        writer.complete_identity(1);
+        writer.submitted_counts(pass(), 2, 0);
+        drop(writer);
+        let data = data(recorder, "IA", &mut String::new());
+        assert!(data.identities_complete());
+        assert_eq!(data.submitted().get(&pass()), Some(&(2, 0)));
+        // One shared interval, charged once for the two members.
+        assert_eq!(data.old_draw_totals(|_| true), (2, u64::from(ticks), u64::from(wait), 0));
+    }
+
+    #[test]
+    fn wholepass_not_armed_stage_wait_touches_nothing() {
+        // No old draw is installed on this thread: the action runs once and the slot stays empty.
+        let mut calls = 0;
+        assert_eq!(old_stage_wait(|| { calls += 1; 3 }), 3);
+        assert_eq!(timed_stage_wait(|| { calls += 1; 4 }), 4);
+        assert_eq!(calls, 2);
+        assert!(enter_armed(1).is_none());
+        cancel_armed();
+        assert!(OLD_DRAW.with_borrow(|slot| slot.is_none()));
     }
 
     #[test]

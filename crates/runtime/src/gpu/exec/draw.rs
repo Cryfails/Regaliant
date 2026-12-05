@@ -346,8 +346,10 @@ impl Repeat {
     }
 
     #[inline]
-    pub(in crate::gpu) fn capture_emitted(&self, a7: bool) {
-        super::super::native_pass::direct::capture::accepted_reuse(a7, self.a7);
+    pub(in crate::gpu) fn capture_emitted(
+        &self, a7: bool, batch: impl FnOnce() -> super::super::native_pass::spotcap::Batch,
+    ) {
+        super::super::native_pass::direct::capture::accepted_reuse(a7, self.a7, batch);
     }
 }
 

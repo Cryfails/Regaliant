@@ -430,6 +430,11 @@ impl Guest {
     pub fn new() -> Self {
         Self { generation: crate::mem::MAP_GEN.load(Acquire) }
     }
+
+    /// The same, under a generation taken earlier (the witness reads under its fill's).
+    pub fn at(generation: u64) -> Self {
+        Self { generation }
+    }
 }
 
 impl GuestWords for Guest {

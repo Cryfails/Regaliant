@@ -522,6 +522,8 @@ fn prepare_with(addr: u64, insts: &Instructions, code_hash: u64, user: &[u32], s
     let map_gen = crate::mem::MAP_GEN.load(Ordering::Acquire);
     let images_gen = super::super::images::GPU_IMAGES_GEN.load(Ordering::Acquire);
     let mut rd = Reader::lean(addr, lp.hints.get());
+    // The forward layer's generation the fill starts under, for the witness alone (`DS_A7_SGPR_WITNESS`).
+    let witness_fwd = super::super::native_pass::direct::sgpr_witness::enabled().then(super::super::forward::generation);
     rd.load_spans();
     let nodes_ref = lp.nodes.borrow();
     let nodes: &[(Ptr, Node)] = &nodes_ref;
@@ -729,8 +731,9 @@ fn prepare_with(addr: u64, insts: &Instructions, code_hash: u64, user: &[u32], s
     drop(trs);
     // The L3 SGPR witness (a measuring tool, off by default): the lean fill's finished block, once
     // (`DS_LEAN_CHECK` makes the full fill too, which the witness sees).
-    if super::super::native_pass::direct::sgpr_witness::enabled() && !check_on() {
-        super::super::native_pass::direct::sgpr_witness::observe(code_hash, addr, stage == Stage::Fragment, &sgpr_data);
+    if let Some(fwd_gen) = witness_fwd.filter(|_| !check_on()) {
+        let fill = super::super::native_pass::direct::sgpr_witness::Fill { reads: &rd.reads, words: &rd.words, map_gen, fwd_gen };
+        super::super::native_pass::direct::sgpr_witness::observe(code_hash, addr, stage == Stage::Fragment, &sgpr_data, fill);
     }
     mark(3);
     if repeats_on() {

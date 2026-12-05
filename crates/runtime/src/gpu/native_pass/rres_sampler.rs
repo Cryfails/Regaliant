@@ -136,6 +136,32 @@ const UNMAPPED: [&[(u32, &str)]; 4] = [
     &[(0xfff, "border_color_ptr"), (0x3_ffff << 12, "s3_reserved")],
 ];
 
+/// One nonzero field the decode does not read: the word it is in, the register field name, and the field's own bits
+/// (the word masked to the field, not shifted).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::gpu::native_pass) struct UnreadField {
+    pub word: usize,
+    pub name: &'static str,
+    pub bits: u32,
+}
+
+/// Names every nonzero field of a 4-word S# that the decode does not read, in word order then field order. Pure: it
+/// reads only the game's words. `decode` refuses on the first of these; this lists all of them, so a capture of real
+/// S# words says which fields to decode next.
+///
+/// native: not yet checked.
+pub(in crate::gpu::native_pass) fn unread_fields(s: [u32; 4]) -> Vec<UnreadField> {
+    let mut out = Vec::new();
+    for (word, (value, table)) in s.iter().zip(UNMAPPED.iter()).enumerate() {
+        for &(mask, name) in *table {
+            if value & mask != 0 {
+                out.push(UnreadField { word, name, bits: value & mask });
+            }
+        }
+    }
+    out
+}
+
 fn field(v: u32, lo: u32, n: u32) -> u32 {
     (v >> lo) & ((1 << n) - 1)
 }
@@ -509,6 +535,35 @@ mod tests {
         for (word, bit, name) in cases {
             let words = with(plain(), word, plain()[word] | bit);
             assert_eq!(refusal(decode(words, false, CAPS)), (BITS_UNMAPPED, name), "word {word} bit {bit:#x}");
+        }
+    }
+
+    #[test]
+    fn rres_sampler_unread_fields_names_every_nonzero_unread_field() {
+        // A sampler with only read fields names nothing.
+        assert!(unread_fields(plain()).is_empty());
+        assert!(unread_fields([0, 0, 0, 0]).is_empty());
+        // Several unread fields at once, across words: all named, in word then field order, with their own bits.
+        let words = [(1 << 15) | (5 << 16) | (1 << 31), 0xab << 24, (1 << 14) | (3 << 24) | (1 << 31), 0x123 | (1 << 20)];
+        let got = unread_fields(words);
+        let want = [
+            (0, "force_unnormalized", 1 << 15), (0, "aniso_threshold", 5 << 16), (0, "s0_bit31", 1 << 31),
+            (1, "perf_mip_z", 0xab << 24), (2, "lod_bias_sec", 1 << 14), (2, "z_filter", 3 << 24),
+            (2, "aniso_override", 1 << 31), (3, "border_color_ptr", 0x123), (3, "s3_reserved", 1 << 20),
+        ];
+        assert_eq!(got.iter().map(|f| (f.word, f.name, f.bits)).collect::<Vec<_>>(), want);
+        // `decode` refuses with the first name of the list.
+        assert_eq!(refusal(decode(words, false, CAPS)), (BITS_UNMAPPED, got[0].name));
+        // Fields the decode reads are never named, whatever their value.
+        let read = [0x7fff, 0x00ff_ffff, 0x3fff | 0xf << 20 | 0x3 << 26, 0xc000_0000];
+        assert!(unread_fields(read).is_empty());
+        // Every mask in the table is named by itself, so no unread bit is missed.
+        for (word, table) in UNMAPPED.iter().enumerate() {
+            for &(mask, name) in *table {
+                let mut s = [0; 4];
+                s[word] = mask;
+                assert_eq!(unread_fields(s), vec![UnreadField { word, name, bits: mask }]);
+            }
         }
     }
 

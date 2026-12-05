@@ -1298,3 +1298,81 @@ mod tests {
             census_space(hdr(op::SET_SH_REG, 2)), census_space(hdr(op::INDEX_BASE, 2))), (Some(Space::Ctx), Some(Space::Uc), None, None));
     }
 }
+
+// Protected input shared by the whole-pass inventory. A byte copy, map generation,
+// or equal hash is not evidence that a mutable guest range survived until use.
+pub(in crate::gpu) mod consumed {
+    use std::{ops::Range, sync::Arc};
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(in crate::gpu) struct Storage {
+        pub allocation: u64,
+        pub generation: u64,
+        pub mapping: u64,
+        pub version: u64,
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(in crate::gpu) enum PinFailure {
+        Unproven,
+        Changed,
+    }
+
+    /// The provider must cover CPU, DMA, shader and aliased writes, and retirement,
+    /// from construction. A lost, wrapped, open or replaced version cannot be pinned.
+    pub(in crate::gpu) trait AllWriters {
+        /// Return immediately. The pin prevents writes, remaps and reuse of the
+        /// extent until dropped. Never return a pin from a re-read or hash match.
+        fn try_pin(&self, storage: Storage, range: Range<u64>) -> Result<Box<dyn ReadPin>, PinFailure>;
+    }
+
+    pub(in crate::gpu) trait ReadPin: Send + Sync {}
+
+    pub(in crate::gpu) struct Words {
+        storage: Storage,
+        start: u64,
+        end: u64,
+        words: Arc<[u32]>,
+        _pin: Option<Box<dyn ReadPin>>,
+    }
+
+    impl Words {
+        /// Use for immutable command storage that the dispatcher actually consumes.
+        /// Its identity must name the retained construction, not a guest-memory copy
+        /// taken for comparison while execution reads elsewhere.
+        pub(in crate::gpu) fn immutable(storage: Storage, start: u64, words: Arc<[u32]>) -> Option<Self> {
+            let end = Self::checked_end(storage, start, words.len())?;
+            Some(Self { storage, start, end, words, _pin: None })
+        }
+
+        /// Pin the expected construction version before reading any words.
+        /// The returned storage retains that pin for every later use.
+        pub(in crate::gpu) fn versioned(
+            storage: Storage, start: u64, count: usize, writers: &dyn AllWriters,
+            read: impl FnOnce() -> Option<Arc<[u32]>>,
+        ) -> Result<Self, PinFailure> {
+            let end = Self::checked_end(storage, start, count).ok_or(PinFailure::Unproven)?;
+            let pin = writers.try_pin(storage, start..end)?;
+            let words = read().filter(|words| words.len() == count).ok_or(PinFailure::Unproven)?;
+            Ok(Self { storage, start, end, words, _pin: Some(pin) })
+        }
+
+        fn checked_end(storage: Storage, start: u64, count: usize) -> Option<u64> {
+            if storage.allocation == 0 || storage.generation == 0 || start == 0 || start & 3 != 0
+                || count == 0 || count > super::PacketSeal::MAX_WORDS
+            { return None; }
+            start.checked_add(4 * count as u64)
+        }
+
+        pub(in crate::gpu) fn storage(&self) -> Storage { self.storage }
+
+        pub(in crate::gpu) fn range(&self) -> Range<u64> { self.start..self.end }
+
+        pub(in crate::gpu) fn get(&self, at: u64, count: usize) -> Option<&[u32]> {
+            let offset = at.checked_sub(self.start)?;
+            if offset & 3 != 0 { return None; }
+            let first = usize::try_from(offset / 4).ok()?;
+            self.words.get(first..first.checked_add(count)?)
+        }
+    }
+}

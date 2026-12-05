@@ -115,12 +115,62 @@ pub struct Regs {
     pub ctx: Vec<u32>,
     pub sh: Vec<u32>,
     pub uc: Vec<u32>,
+    valid: [Vec<u64>; 3],
 }
 
 impl Regs {
     fn new() -> Regs {
-        Regs { ctx: vec![0; CTX_DWORDS], sh: vec![0; SH_DWORDS], uc: vec![0; UC_DWORDS] }
+        Regs { ctx: vec![0; CTX_DWORDS], sh: vec![0; SH_DWORDS], uc: vec![0; UC_DWORDS], valid: Default::default() }
     }
+
+    fn values_mut(&mut self, space: Space) -> &mut Vec<u32> {
+        match space { Space::Ctx => &mut self.ctx, Space::Sh => &mut self.sh, Space::Uc => &mut self.uc }
+    }
+
+    fn mark_written(&mut self, space: Space, first: usize, end: usize) {
+        let bits = &mut self.valid[space as usize];
+        let blocks = end.div_ceil(64);
+        if bits.len() < blocks { bits.resize(blocks, 0); }
+        for (block, word) in bits.iter_mut().enumerate().take(blocks).skip(first / 64) {
+            let low = first.saturating_sub(block * 64);
+            let high = (end - block * 64).min(64);
+            *word |= (u64::MAX << low) & (u64::MAX >> (64 - high));
+        }
+    }
+
+    fn forget(&mut self, space: Space, index: u32) {
+        if let Some(word) = self.valid[space as usize].get_mut(index as usize / 64) {
+            *word &= !(1 << (index % 64));
+        }
+    }
+
+    fn save_context(&self) -> ContextState {
+        ContextState { words: self.ctx.clone(), valid: self.valid[Space::Ctx as usize].clone() }
+    }
+
+    fn restore_context(&mut self, saved: ContextState) {
+        self.ctx = saved.words;
+        self.valid[Space::Ctx as usize] = saved.valid;
+    }
+
+    fn reset_context_validity(&mut self) {
+        self.valid[Space::Ctx as usize].clear();
+        for def in crate::hle::libs::agc_defaults::PUBLIC.iter().chain(crate::hle::libs::agc_defaults::INTERNAL) {
+            if matches!(def.table(), 0 | 3) {
+                for &(index, _) in def.regs {
+                    if (index as usize) < self.ctx.len() {
+                        self.mark_written(Space::Ctx, index as usize, index as usize + 1);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct ContextState {
+    words: Vec<u32>,
+    valid: Vec<u64>,
 }
 
 /// The highest register index written so far plus one, per space (context,
@@ -182,11 +232,12 @@ fn plan_check_states(a: &ChunkState, b: &ChunkState, at: u64) {
 
 /// Writes `count` registers of a snapshot from `first` (growing it) with the
 /// dwords at `a` (`put_reg` for each, in one copy).
-fn put_regs(v: &mut Vec<u32>, space: Space, cap: usize, first: usize, f: &Fetched, a: u64, count: usize) {
+fn put_regs(regs: &mut Regs, space: Space, cap: usize, first: usize, f: &Fetched, a: u64, count: usize) {
     if count == 0 || first >= cap {
         return;
     }
     let end = (first + count).min(cap);
+    let v = regs.values_mut(space);
     if end > v.len() {
         v.resize(end, 0);
     }
@@ -199,18 +250,21 @@ fn put_regs(v: &mut Vec<u32>, space: Space, cap: usize, first: usize, f: &Fetche
             }
         }
     }
+    regs.mark_written(space, first, end);
     note_high(space, end - 1);
 }
 
 /// Writes register `i` of a snapshot (growing it), notes the index.
-fn put_reg(v: &mut Vec<u32>, space: Space, cap: usize, i: usize, val: u32) {
+fn put_reg(regs: &mut Regs, space: Space, cap: usize, i: usize, val: u32) {
     if i >= cap {
         return;
     }
+    let v = regs.values_mut(space);
     if i >= v.len() {
         v.resize(i + 1, 0);
     }
     v[i] = val;
+    regs.mark_written(space, i, i + 1);
     note_high(space, i);
 }
 
@@ -348,7 +402,7 @@ pub struct Cp {
     dispatch_indirect_base: u64,
     native_span: super::native_pass::direct::span::SpanRecord,
     markers: Vec<String>,
-    ctx_stack: Vec<Vec<u32>>,
+    ctx_stack: Vec<ContextState>,
     /// A worker whose chunk began with a context stack (`ChunkState::stack`): its state at the
     /// chunk's end carries the stack too.
     stack_run: bool,
@@ -555,7 +609,7 @@ pub struct Cp {
 struct OvStretch {
     at: u64,
     state: ChunkState,
-    stack: Vec<Vec<u32>>,
+    stack: Vec<ContextState>,
     markers: Vec<String>,
     pred: Option<Pred>,
     fence_pending: bool,
@@ -722,12 +776,7 @@ fn walk_chunk_state_in<const CHECKED: bool>(st: &mut ChunkState, from: u64, to: 
         };
         match regs {
             Some((space, cap)) if n >= 2 => {
-                let v = match space {
-                    Space::Ctx => &mut st.regs.ctx,
-                    Space::Sh => &mut st.regs.sh,
-                    Space::Uc => &mut st.regs.uc,
-                };
-                put_regs(v, space, cap, (f.rd(at + 4) & 0xFFFF) as usize, &f, at + 8, (n - 1) as usize);
+                put_regs(&mut st.regs, space, cap, (f.rd(at + 4) & 0xFFFF) as usize, &f, at + 8, (n - 1) as usize);
             }
             _ if Cp::acts_on_state(opc) => Cp::apply_state::<false>(st, opc, n, &|i: u64| planner_word::<CHECKED>(&f, at, n, i)),
             _ => {}
@@ -755,17 +804,17 @@ fn context_defaults() -> &'static [(u32, u32)] {
 /// `clear_context` on a walked state.
 /// One context-state operation (`pop::CONTEXT_STATE`) on a chunk walk's state and stack, as
 /// `Cp::walk_packet` follows it (`tune run_cross` 2; `plan_scan` kept a pop from emptiness).
-fn walk_ctx_op(st: &mut ChunkState, stack: &mut Vec<Vec<u32>>, o: u32) {
+fn walk_ctx_op(st: &mut ChunkState, stack: &mut Vec<ContextState>, o: u32) {
     match o {
         0 => walk_clear(st),
-        1 => stack.push(st.regs.ctx.clone()),
+        1 => stack.push(st.regs.save_context()),
         2 => {
             if let Some(c) = stack.pop() {
-                st.regs.ctx = c;
+                st.regs.restore_context(c);
             }
         }
         3 => {
-            stack.push(st.regs.ctx.clone());
+            stack.push(st.regs.save_context());
             walk_clear(st);
         }
         _ => {}
@@ -774,8 +823,9 @@ fn walk_ctx_op(st: &mut ChunkState, stack: &mut Vec<Vec<u32>>, o: u32) {
 
 fn walk_clear(st: &mut ChunkState) {
     st.regs.ctx.fill(0);
+    st.regs.reset_context_validity();
     for &(i, val) in context_defaults() {
-        put_reg(&mut st.regs.ctx, Space::Ctx, CTX_DWORDS, i as usize, val);
+        put_reg(&mut st.regs, Space::Ctx, CTX_DWORDS, i as usize, val);
     }
 }
 
@@ -784,7 +834,7 @@ fn walk_clear(st: &mut ChunkState) {
 pub struct WalkState {
     pub st: ChunkState,
     /// The context-state stack (`pop::CONTEXT_STATE`).
-    pub stack: Vec<Vec<u32>>,
+    pub stack: Vec<ContextState>,
     /// SH registers indirect draws set from their arguments.
     pub unknown: Vec<u32>,
     /// Memory writes of the walked packets whose values are known before
@@ -833,7 +883,7 @@ pub struct ChunkState {
     dispatch_indirect_base: u64,
     /// The context-state stack (`pop::CONTEXT_STATE`), for the runs that cross context pushes and
     /// pops (`tune run_cross` 2); None: the command processor's own stays as it is.
-    stack: Option<Vec<Vec<u32>>>,
+    stack: Option<Vec<ContextState>>,
 }
 
 /// A parallel run in progress: chunk i + 1 starts at `starts[i]` and is
@@ -1155,7 +1205,7 @@ struct Past {
     end_unknown: Vec<u32>,
     /// Whether it may go on into the submission's later command buffers.
     across: bool,
-    stack: Vec<Vec<u32>>,
+    stack: Vec<ContextState>,
     markers: Vec<String>,
     pred: Option<Pred>,
     fence_pending: bool,
@@ -1177,7 +1227,7 @@ struct PastWait {
     buf: usize,
     sub: u64,
     state: ChunkState,
-    stack: Vec<Vec<u32>>,
+    stack: Vec<ContextState>,
     markers: Vec<String>,
     pred: Option<Pred>,
     fence_pending: bool,
@@ -4003,7 +4053,7 @@ impl Cp {
     pub fn chunk_state(&self) -> ChunkState {
         let (c, s, u) = if super::tune::lean_regs() { (high(Space::Ctx, CTX_DWORDS), high(Space::Sh, SH_DWORDS), high(Space::Uc, UC_DWORDS)) } else { (CTX_DWORDS, SH_DWORDS, UC_DWORDS) };
         ChunkState {
-            regs: Regs { ctx: self.regs.ctx[..c].to_vec(), sh: self.regs.sh[..s].to_vec(), uc: self.regs.uc[..u].to_vec() },
+            regs: Regs { ctx: self.regs.ctx[..c].to_vec(), sh: self.regs.sh[..s].to_vec(), uc: self.regs.uc[..u].to_vec(), valid: self.regs.valid.clone() },
             index_base: self.index_base,
             index_count: self.index_count,
             num_instances: self.num_instances,
@@ -4021,6 +4071,7 @@ impl Cp {
         copy_prefix(&mut self.regs.ctx, &s.regs.ctx, high(Space::Ctx, CTX_DWORDS));
         copy_prefix(&mut self.regs.sh, &s.regs.sh, high(Space::Sh, SH_DWORDS));
         copy_prefix(&mut self.regs.uc, &s.regs.uc, high(Space::Uc, UC_DWORDS));
+        self.regs.valid.clone_from(&s.regs.valid);
         self.index_base = s.index_base;
         self.index_count = s.index_count;
         self.num_instances = s.num_instances;
@@ -4034,8 +4085,8 @@ impl Cp {
                     .iter()
                     .map(|v| {
                         let mut v = v.clone();
-                        if v.len() < CTX_DWORDS {
-                            v.resize(CTX_DWORDS, 0);
+                        if v.words.len() < CTX_DWORDS {
+                            v.words.resize(CTX_DWORDS, 0);
                         }
                         v
                     })
@@ -5450,12 +5501,12 @@ impl Cp {
     }
 
     fn apply_state<const REC: bool>(st: &mut ChunkState, opcode: u32, n: u64, p: &dyn Fn(u64) -> u32) {
-        let set = |v: &mut Vec<u32>, space: Space, cap: usize, first: u32| {
+        let set = |v: &mut Regs, space: Space, cap: usize, first: u32| {
             for i in 1..n {
                 put_reg(v, space, cap, (first + (i - 1) as u32) as usize, p(i));
             }
         };
-        let load = |v: &mut Vec<u32>, space: Space, cap: usize, a: u64, count: u32| {
+        let load = |v: &mut Regs, space: Space, cap: usize, a: u64, count: u32| {
             if count == 0 || !valid(a, 8 * count as u64) {
                 return;
             }
@@ -5465,13 +5516,13 @@ impl Cp {
             }
         };
         match opcode {
-            op::SET_CONTEXT_REG | op::SET_CONTEXT_REG_INDEX => set(&mut st.regs.ctx, Space::Ctx, CTX_DWORDS, p(0) & 0xFFFF),
-            op::SET_SH_REG | op::SET_SH_REG_INDEX => set(&mut st.regs.sh, Space::Sh, SH_DWORDS, p(0) & 0xFFFF),
-            op::SET_UCONFIG_REG | op::SET_UCONFIG_REG_INDEX => set(&mut st.regs.uc, Space::Uc, UC_DWORDS, p(0) & 0xFFFF),
-            op::LOAD_CONTEXT_REG_INDEX => load(&mut st.regs.ctx, Space::Ctx, CTX_DWORDS, addr64(p(0), p(1)), p(2)),
-            op::LOAD_SH_REG_INDEX => load(&mut st.regs.sh, Space::Sh, SH_DWORDS, addr64(p(0), p(1)), p(2)),
-            op::LOAD_UCONFIG_REG => load(&mut st.regs.uc, Space::Uc, UC_DWORDS, addr64(p(0), p(1)), p(2)),
-            op::INDEX_TYPE => put_reg(&mut st.regs.uc, Space::Uc, UC_DWORDS, crate::hle::libs::agc_cmd::REG_VGT_INDEX_TYPE as usize, p(0)),
+            op::SET_CONTEXT_REG | op::SET_CONTEXT_REG_INDEX => set(&mut st.regs, Space::Ctx, CTX_DWORDS, p(0) & 0xFFFF),
+            op::SET_SH_REG | op::SET_SH_REG_INDEX => set(&mut st.regs, Space::Sh, SH_DWORDS, p(0) & 0xFFFF),
+            op::SET_UCONFIG_REG | op::SET_UCONFIG_REG_INDEX => set(&mut st.regs, Space::Uc, UC_DWORDS, p(0) & 0xFFFF),
+            op::LOAD_CONTEXT_REG_INDEX => load(&mut st.regs, Space::Ctx, CTX_DWORDS, addr64(p(0), p(1)), p(2)),
+            op::LOAD_SH_REG_INDEX => load(&mut st.regs, Space::Sh, SH_DWORDS, addr64(p(0), p(1)), p(2)),
+            op::LOAD_UCONFIG_REG => load(&mut st.regs, Space::Uc, UC_DWORDS, addr64(p(0), p(1)), p(2)),
+            op::INDEX_TYPE => put_reg(&mut st.regs, Space::Uc, UC_DWORDS, crate::hle::libs::agc_cmd::REG_VGT_INDEX_TYPE as usize, p(0)),
             op::INDEX_BASE => st.index_base = addr64(p(0), p(1)),
             op::INDEX_BUFFER_SIZE => st.index_count = p(0),
             op::NUM_INSTANCES => st.num_instances = p(0).max(1),
@@ -5507,10 +5558,12 @@ impl Cp {
                     crate::hle::libs::agc::instance_offset_slot(super::shaders::ngg_addr_of(&r)).map_or(0, |s| 0x8C + s)
                 };
                 if vtx_loc != 0 {
-                    put_reg(&mut st.regs.sh, Space::Sh, SH_DWORDS, vtx_loc as usize, bv);
+                    put_reg(&mut st.regs, Space::Sh, SH_DWORDS, vtx_loc as usize, bv);
+                    st.regs.forget(Space::Sh, vtx_loc);
                 }
                 if inst_loc != 0 {
-                    put_reg(&mut st.regs.sh, Space::Sh, SH_DWORDS, inst_loc as usize, si);
+                    put_reg(&mut st.regs, Space::Sh, SH_DWORDS, inst_loc as usize, si);
+                    st.regs.forget(Space::Sh, inst_loc);
                 }
             }
             op::DRAW_INDEX_INDIRECT_MULTI | op::DRAW_INDIRECT_MULTI => {
@@ -5526,7 +5579,8 @@ impl Cp {
                 if WALK_IND.with(|c| c.get()) && ind_eligible(st, opcode, p) {
                     // (The card reads the records: only the draw id is known, the last one.)
                     if id_enable && id_loc != 0 && p(3) & (1 << 30) == 0 && p(4) > 0 {
-                        put_reg(&mut st.regs.sh, Space::Sh, SH_DWORDS, id_loc as usize, p(4) - 1);
+                        put_reg(&mut st.regs, Space::Sh, SH_DWORDS, id_loc as usize, p(4) - 1);
+                        st.regs.forget(Space::Sh, id_loc);
                     }
                     return;
                 }
@@ -5555,13 +5609,16 @@ impl Cp {
                     crate::hle::libs::agc::instance_offset_slot(super::shaders::ngg_addr_of(&r)).map_or(0, |s| 0x8C + s)
                 };
                 if vtx_loc != 0 {
-                    put_reg(&mut st.regs.sh, Space::Sh, SH_DWORDS, vtx_loc as usize, bv);
+                    put_reg(&mut st.regs, Space::Sh, SH_DWORDS, vtx_loc as usize, bv);
+                    st.regs.forget(Space::Sh, vtx_loc);
                 }
                 if inst_loc != 0 {
-                    put_reg(&mut st.regs.sh, Space::Sh, SH_DWORDS, inst_loc as usize, si);
+                    put_reg(&mut st.regs, Space::Sh, SH_DWORDS, inst_loc as usize, si);
+                    st.regs.forget(Space::Sh, inst_loc);
                 }
                 if id_enable && id_loc != 0 {
-                    put_reg(&mut st.regs.sh, Space::Sh, SH_DWORDS, id_loc as usize, i);
+                    put_reg(&mut st.regs, Space::Sh, SH_DWORDS, id_loc as usize, i);
+                    st.regs.forget(Space::Sh, id_loc);
                 }
             }
             _ => {}
@@ -6029,7 +6086,7 @@ impl Cp {
         // (`tune plan_check`: the same a register at a time.)
         let mut check = super::tune::plan_check().then(|| self.chunk_state());
         // (`tune run_cross` 2: the run holds context pushes and pops: the stack at each start.)
-        let mut stack: Vec<Vec<u32>> = if ctx { self.ctx_stack.clone() } else { Vec::new() };
+        let mut stack: Vec<ContextState> = if ctx { self.ctx_stack.clone() } else { Vec::new() };
         let mut cstack = if ctx && check.is_some() { stack.clone() } else { Vec::new() };
         for &s in &starts {
             while c < s {
@@ -6065,12 +6122,7 @@ impl Cp {
                 };
                 match regs {
                     Some((space, cap)) if n >= 2 => {
-                        let v = match space {
-                            Space::Ctx => &mut st.regs.ctx,
-                            Space::Sh => &mut st.regs.sh,
-                            Space::Uc => &mut st.regs.uc,
-                        };
-                        put_regs(v, space, cap, (f.rd(at + 4) & 0xFFFF) as usize, f, at + 8, (n - 1) as usize);
+                        put_regs(&mut st.regs, space, cap, (f.rd(at + 4) & 0xFFFF) as usize, f, at + 8, (n - 1) as usize);
                     }
                     _ if timing && matches!(opc, op::DRAW_INDIRECT | op::DRAW_INDEX_INDIRECT | op::DRAW_INDEX_INDIRECT_MULTI | op::DRAW_INDIRECT_MULTI) => {
                         let t = Instant::now();
@@ -8236,7 +8288,7 @@ impl Cp {
         // VGT_PRIMITIVE_TYPE, for the draws' baked-state registers (`want_gfx`), and the
         // context-state stack a graphics scan follows (`pop::CONTEXT_STATE`, as `walk_state`).
         let mut prim = self.reg(Space::Uc, 0x242);
-        let mut stack: Vec<Vec<u32>> = if want_gfx { self.ctx_stack.clone() } else { Vec::new() };
+        let mut stack: Vec<Vec<u32>> = if want_gfx { self.ctx_stack.iter().map(|saved| saved.words.clone()).collect() } else { Vec::new() };
         let mut cmds: Vec<AheadCmd> = Vec::new();
         // The synchronization-free run being scanned: its first command's
         // index and its commands.
@@ -8797,6 +8849,7 @@ impl Cp {
     /// for ordinary draws).
     fn clear_context(&mut self) {
         self.regs.ctx.fill(0);
+        self.regs.reset_context_validity();
         self.ctx_dirty = true;
         for &(i, val) in context_defaults() {
             self.set_reg(Space::Ctx, i, val);
@@ -8867,13 +8920,13 @@ impl Cp {
                     }
                     pop::CONTEXT_STATE if n >= 3 => match p(2) {
                         0 => walk_clear(&mut w.st),
-                        1 => w.stack.push(w.st.regs.ctx.clone()),
+                        1 => w.stack.push(w.st.regs.save_context()),
                         2 => match w.stack.pop() {
-                            Some(c) => w.st.regs.ctx = c,
+                            Some(c) => w.st.regs.restore_context(c),
                             None => return Err("context state pop without push"),
                         },
                         3 => {
-                            w.stack.push(w.st.regs.ctx.clone());
+                            w.stack.push(w.st.regs.save_context());
                             walk_clear(&mut w.st);
                         }
                         _ => return Err("unknown context state operation"),
@@ -9549,6 +9602,7 @@ impl Cp {
                 self.ps_dirty = true;
             }
             v[index as usize] = value;
+            self.regs.mark_written(space, index as usize, index as usize + 1);
             note_high(space, index as usize);
         }
     }
@@ -9564,6 +9618,17 @@ impl Cp {
             Space::Uc => &self.regs.uc,
         };
         v.get(index as usize).copied().unwrap_or(0)
+    }
+
+    fn checked_reg(&self, space: Space, index: u32) -> Option<u32> {
+        let bits = self.regs.valid[space as usize].get(index as usize / 64)?;
+        if bits & (1 << (index % 64)) == 0 { return None; }
+        let values = match space {
+            Space::Ctx => &self.regs.ctx,
+            Space::Sh => &self.regs.sh,
+            Space::Uc => &self.regs.uc,
+        };
+        values.get(index as usize).copied()
     }
 
     /// Register read by absolute byte address (COPY_DATA/WRITE_DATA register forms).
@@ -12179,22 +12244,23 @@ impl Cp {
             pop::WORKLOADS_ACTIVE | pop::WORKLOAD_COMPLETE => {}
             pop::CONTEXT_STATE => match a(0) {
                 0 => self.clear_context(),
-                1 => self.ctx_stack.push(self.regs.ctx.clone()),
+                1 => self.ctx_stack.push(self.regs.save_context()),
                 2 => match self.ctx_stack.pop() {
                     Some(c) => {
-                        self.regs.ctx = c;
+                        self.regs.restore_context(c);
                         self.ctx_dirty = true;
                     }
                     None => crate::warn!("gpu[{}]: context state pop without push at {at:#x}", self.name),
                 },
                 3 => {
-                    self.ctx_stack.push(self.regs.ctx.clone());
+                    self.ctx_stack.push(self.regs.save_context());
                     self.clear_context();
                 }
                 other => crate::warn!("gpu[{}]: unknown context state operation {other}", self.name),
             },
             pop::ACB_RESET => {
                 self.regs.sh.fill(0);
+                self.regs.mark_written(Space::Sh, 0, SH_DWORDS);
             }
             pop::PUSH_MARKER | pop::SET_MARKER => {
                 let mut bytes = Vec::new();
@@ -13244,9 +13310,9 @@ impl Cp {
 
     fn core2_walk_reg(st: &mut ChunkState, r: u32, v: u32) {
         match r {
-            0x28000..=0x2FFFF => put_reg(&mut st.regs.ctx, Space::Ctx, CTX_DWORDS, ((r - CTX_BASE) / 4) as usize, v),
-            0xB000..=0xBFFF => put_reg(&mut st.regs.sh, Space::Sh, SH_DWORDS, ((r - SH_BASE) / 4) as usize, v),
-            0x30000..=0x3FFFF => put_reg(&mut st.regs.uc, Space::Uc, UC_DWORDS, ((r - UC_BASE) / 4) as usize, v),
+            0x28000..=0x2FFFF => put_reg(&mut st.regs, Space::Ctx, CTX_DWORDS, ((r - CTX_BASE) / 4) as usize, v),
+            0xB000..=0xBFFF => put_reg(&mut st.regs, Space::Sh, SH_DWORDS, ((r - SH_BASE) / 4) as usize, v),
+            0x30000..=0x3FFFF => put_reg(&mut st.regs, Space::Uc, UC_DWORDS, ((r - UC_BASE) / 4) as usize, v),
             _ if r < 0x10000 => Self::core2_walk_reg(st, r * 4, v),
             _ => {}
         }
@@ -14471,12 +14537,38 @@ mod tests {
         assert_eq!(dst, [1, 2, 3, 0, 0, 0, 7, 7]);
         // Writes to a snapshot grow it and raise the mark; beyond the file
         // they are ignored.
-        let mut v = vec![1u32, 2];
+        let mut v = Regs { sh: vec![1, 2], ..Regs::new() };
         put_reg(&mut v, Space::Sh, 4, 3, 9);
-        assert_eq!(v, [1, 2, 0, 9]);
+        assert_eq!(v.sh, [1, 2, 0, 9]);
         assert!(high(Space::Sh, SH_DWORDS) >= 4);
         put_reg(&mut v, Space::Sh, 4, 4, 5);
-        assert_eq!(v.len(), 4);
+        assert_eq!(v.sh.len(), 4);
+    }
+
+    #[test]
+    fn c2w35_witness_distinguishes_padding_and_written_zero() {
+        let mut cp = Cp::new("c2w35-validity", false);
+        assert_eq!(cp.reg(Space::Sh, 65), 0);
+        assert_eq!(cp.checked_reg(Space::Sh, 65), None);
+        cp.set_reg(Space::Sh, 65, 0);
+        assert_eq!(cp.checked_reg(Space::Sh, 65), Some(0));
+        assert_eq!(cp.checked_reg(Space::Sh, 64), None);
+
+        let mut snapshot = cp.chunk_state();
+        let fetch = Fetched { base: 0x1000, words: vec![0, 3], live: false, checked: true, fence_epoch: None };
+        put_regs(&mut snapshot.regs, Space::Sh, SH_DWORDS, 127, &fetch, 0x1000, 2);
+        cp.set_reg(Space::Sh, 126, 4);
+        cp.set_chunk_state(&snapshot);
+        assert_eq!(cp.checked_reg(Space::Sh, 126), None);
+        assert_eq!(cp.checked_reg(Space::Sh, 127), Some(0));
+        assert_eq!(cp.checked_reg(Space::Sh, 128), Some(3));
+
+        cp.set_reg(Space::Ctx, 0x1000, 5);
+        let saved = cp.regs.save_context();
+        cp.clear_context();
+        assert_eq!(cp.checked_reg(Space::Ctx, 0x1000), None);
+        cp.regs.restore_context(saved);
+        assert_eq!(cp.checked_reg(Space::Ctx, 0x1000), Some(5));
     }
 
     #[test]
@@ -14484,17 +14576,18 @@ mod tests {
         // A SET_*_REG payload at 0x1000 (fetched): registers 3.. get 10, 11,
         // 12; a range past the file's end stops at it.
         let f = Fetched { base: 0x1000, words: vec![10, 11, 12, 13, 14], live: false, checked: false, fence_epoch: None };
-        let mut a = vec![7u32; 2];
+        let mut a = Regs { ctx: vec![7; 2], ..Regs::new() };
         put_regs(&mut a, Space::Ctx, 64, 3, &f, 0x1000, 3);
-        let mut b = vec![7u32; 2];
+        let mut b = Regs { ctx: vec![7; 2], ..Regs::new() };
         for j in 0..3 {
             put_reg(&mut b, Space::Ctx, 64, 3 + j, 10 + j as u32);
         }
-        assert_eq!(a, b);
-        assert_eq!(a, [7, 7, 0, 10, 11, 12]);
-        let mut c = Vec::new();
+        assert_eq!(a.ctx, b.ctx);
+        assert_eq!(a.valid, b.valid);
+        assert_eq!(a.ctx, [7, 7, 0, 10, 11, 12]);
+        let mut c = Regs { ctx: Vec::new(), ..Regs::new() };
         put_regs(&mut c, Space::Ctx, 5, 3, &f, 0x1004, 4);
-        assert_eq!(c, [0, 0, 0, 11, 12]);
+        assert_eq!(c.ctx, [0, 0, 0, 11, 12]);
         assert_eq!(f.slice(0x1008, 3), Some(&[12u32, 13, 14][..]));
         assert_eq!(f.slice(0x1010, 2), None, "straddles the fetched words");
     }

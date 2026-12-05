@@ -843,13 +843,15 @@ pub(super) fn bind(
 ) {
     with_shard(epoch, producer, false, |shard| {
         let Some(open) = shard.open.get_mut(&producer) else { return };
+        let target_unread = pass.valid & 1 == 0 || set.is_none()
+            || pass.depth != 0 && (stencil_address.is_none() || targets.as_ref().and_then(|t| t.registers).is_none());
         if open.capture.identity.bind_serial != pass.serial || pass.bind_rva != SPOT {
             open.capture.refuse(Refusal::SpotIdentityUnread);
+            // (Not stored: the bind is not this pass's. The target condition is still counted, for the seal's layers.)
+            if target_unread { open.capture.refuse(Refusal::TargetRecordUnread); }
             return;
         }
-        if pass.valid & 1 == 0 || set.is_none()
-            || pass.depth != 0 && (stencil_address.is_none() || targets.as_ref().and_then(|t| t.registers).is_none())
-        {
+        if target_unread {
             open.capture.refuse(Refusal::TargetRecordUnread);
         }
         open.capture.set = set;
@@ -1260,6 +1262,7 @@ fn observe(
             open.close(site);
             let close_cursor = Bounds::read(memory, cb).ok().map(|b| b.cursor);
             let pass = shard.open.remove(&producer).unwrap();
+            count_layers(&pass, close_cursor);
             if let (Some(bind), Some(close)) = (pass.bind_cursor, close_cursor)
                 && bind <= close && pass.capture.refusals.is_empty()
             {
@@ -1303,6 +1306,23 @@ fn observe(
             open.call(site, call, [regs[7], regs[6], regs[2], regs[1], regs[8]], bias);
         }
     }
+}
+
+/// Every seal condition a closed pass fails, not only the first (armed window only; count only: the pass is refused by its
+/// first name as before): each of the capture's refusals (`seal_` and its name), and the cursors (an unread cursor, or a bind
+/// after the close). The conditions are all checked while the pass is open (a refusal never stops the others), so the list is
+/// whole when the close arrives.
+fn count_layers(pass: &OpenPass, close: Option<u64>) {
+    use super::whole::{name, spot_counting, spot_layers};
+    let id = pass.capture.identity;
+    if !spot_counting(id.epoch) { return; }
+    let mut failed: Vec<&'static str> = pass.capture.refusals.iter().map(|why| why.seal_name()).collect();
+    match (pass.bind_cursor, close) {
+        (Some(bind), Some(close)) if bind > close => failed.push(name::BIND_AFTER_CLOSE),
+        (Some(_), Some(_)) => {}
+        _ => failed.push(name::CURSOR_UNREAD),
+    }
+    spot_layers(id.epoch, &failed);
 }
 
 /// A closed pass that got no window (so the CP will never try it) is counted by name in the whole-pass row (armed window
@@ -2450,6 +2470,79 @@ mod tests {
         {
             assert_eq!(why.seal_name(), format!("seal_{}", why.name()));
         }
+    }
+
+    /// The library's cb init as the hook sees it: [cb] the object, [begin] in slot 6, [end] in slot 2.
+    fn cb_init(cb: u64) {
+        let mut regs = [0u64; 16];
+        (regs[0], regs[6], regs[2]) = (cb, 0x4000_0000, 0x4000_2000);
+        crate::engine::handover_cb_init(regs.as_ptr(), 0);
+    }
+
+    #[test]
+    fn the_construction_receipt_of_the_cbs_own_init_is_the_pass_identity_in_a_window_with_no_readers() {
+        use crate::gpu::native_pass::{order, span};
+        let _g = super::super::whole::quiet();
+        order::install();
+        order::stop();
+        let memory = Memory::fixture(&|_, _| None);
+        const EPOCH: u64 = 9101;
+        const OLD: u64 = 0x5000_0100;
+        const NEW: u64 = 0x5000_0200;
+        let identity = |cb: u64| Identity { epoch: EPOCH, producer: 1, encoder: 0x10, cb, mapping: 0, bind_serial: 1,
+            generation: generation(EPOCH, cb, &memory) };
+        // Unarmed: the hook takes no receipt, nothing is counted, nothing of the book is touched.
+        cb_init(OLD);
+        assert_eq!((order::construction_epoch(), order::cbinit_cost()), (0, (0, 0)));
+        assert!(identity(OLD).generation.is_none());
+        // A cb initialised before the arm has no receipt of this epoch: it refuses until its own next init (strict).
+        order::arm_constructions(EPOCH);
+        assert!(identity(OLD).generation.is_none());
+        assert_eq!(OpenPass::new(identity(OLD)).capture.refusals, [Refusal::SpotIdentityUnread]);
+        // The readers and the walks stay off: the order epoch and the walk gate are as they were.
+        assert_eq!((order::construction_epoch(), order::epoch()), (EPOCH, 0));
+        assert_eq!(span::GATE.load(Acquire) & span::ORDER_WALKS, 0);
+        // A cb initialised after the arm has the engine's receipt of that life: the identity the pass reads.
+        cb_init(NEW);
+        assert!(matches!(identity(NEW).generation, Some(Generation::Ordered(_))));
+        assert_eq!(OpenPass::new(identity(NEW)).capture.refusals, []);
+        assert_eq!(order::cbinit_cost().0, 1);
+        // The next init of the cb starts a new life: the earlier pass's identity is no longer current.
+        let first = identity(NEW);
+        cb_init(NEW);
+        assert!(!first.current() && identity(NEW).current());
+        assert_eq!((order::epoch(), span::GATE.load(Acquire) & span::ORDER_WALKS), (0, 0));
+        // Stop and end clear it (end only for its own epoch).
+        order::end(EPOCH + 1);
+        assert_eq!(order::construction_epoch(), EPOCH);
+        order::end(EPOCH);
+        assert_eq!(order::construction_epoch(), 0);
+        order::arm_constructions(EPOCH);
+        order::stop();
+        assert_eq!(order::construction_epoch(), 0);
+        let made = order::cbinit_cost();
+        cb_init(NEW);
+        assert_eq!(order::cbinit_cost(), made, "stopped: the hook takes no receipt");
+    }
+
+    #[test]
+    fn a_closed_pass_adds_to_every_seal_condition_it_fails_and_to_an_only_bucket_only_if_it_fails_one() {
+        let _g = super::super::whole::quiet();
+        let mut f = Fixture::new();
+        // Unarmed: nothing is counted.
+        run_to_close(&mut f, 1, None, None);
+        assert_eq!(super::super::whole::layers_for_test(), (0, vec![], vec![]));
+        super::super::whole::spot_arm_for_test(ACCOUNT_EPOCH);
+        // No generation and no cursor: two conditions, so both count and neither only_ bucket does.
+        run_to_close(&mut f, 2, None, None);
+        assert_eq!(super::super::whole::layers_for_test(),
+            (1, vec![("seal_spot_identity_unread", 1), ("spot_window_cursor_unread", 1)], vec![]));
+        // A generation and no cursor: the one condition counts, with its only_ bucket.
+        run_to_close(&mut f, 3, None, Some(Generation::Ordered(23)));
+        // A whole pass: counted as sealed, adds to no condition.
+        run_to_close(&mut f, 4, Some(0x1000), Some(Generation::Ordered(23)));
+        assert_eq!(super::super::whole::layers_for_test(),
+            (3, vec![("seal_spot_identity_unread", 1), ("spot_window_cursor_unread", 2)], vec![("spot_window_cursor_unread", 1)]));
     }
 
     #[test]

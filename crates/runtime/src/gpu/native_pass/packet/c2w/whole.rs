@@ -53,7 +53,9 @@ pub(in crate::gpu) fn set_armed(on: bool, epoch: u64, view: u32) {
         seal::arm_window(epoch, u64::from(view));
         SPOT_EPOCH.store(epoch, Relaxed);
     } else {
-        SPOT_EPOCH.store(0, Relaxed);
+        // Off: nothing of an earlier armed window stays to print as this window's `WHOLE_SPOT` counts (reset_counts also
+        // zeroes `SPOT_EPOCH`).
+        reset_counts();
     }
     // (The census arms and stops with the window; off it does nothing.)
     crate::gpu::native_pass::census::arm(on);
@@ -147,9 +149,12 @@ pub(in crate::gpu) mod name {
     pub const OPEN_AT_DISARM: &str = "spot_open_at_disarm";
     pub const UNRESOLVED: &str = "spot_window_unresolved";
 
-    pub const OWN: [&str; 18] = [NOT_SERIAL, NOT_CONTIGUOUS, WAIT_SIGNAL, INPUTS, CP_CHANGED, READS_UNREAD, CLAIM_LOST,
+    /// The store's binding layout of the pass's pair could not be read, so which resource kinds the pass binds is unknown.
+    pub const LAYOUT_UNREAD: &str = "slot_layout_unread";
+
+    pub const OWN: [&str; 19] = [NOT_SERIAL, NOT_CONTIGUOUS, WAIT_SIGNAL, INPUTS, CP_CHANGED, READS_UNREAD, CLAIM_LOST,
         UNSUPPRESSIBLE, DRAW_COUNT, NO_CB, UNCLOSED, TARGET_UNPROVED, TARGET_DIFFERS, PAIR_UNCOPIED, DRAW_OUTSIDE,
-        NOT_SUBMITTED, ISSUE_BATCH, BOUNDARY_UNPROVED];
+        NOT_SUBMITTED, ISSUE_BATCH, BOUNDARY_UNPROVED, LAYOUT_UNREAD];
 }
 
 #[derive(Default)]
@@ -166,10 +171,16 @@ struct Counts {
     /// The scanned intervals (the whole scan, bind to close) that hold at least one LOAD packet: how many Spot passes
     /// have a pair load at all.
     span_load_passes: u64,
+    /// The capture's seal, per closed pass (`spot_layers`): the passes sealed, the passes failing each seal condition (a
+    /// pass adds to every name it fails), and the passes whose one failure is that name.
+    layer_passes: u64,
+    layers: BTreeMap<&'static str, u64>,
+    layers_only: BTreeMap<&'static str, u64>,
 }
 
 static COUNTS: Mutex<Counts> = Mutex::new(Counts { opened: 0, published: 0, replayed: 0, refused: BTreeMap::new(),
-    span_passes: 0, span_set_writers: 0, span_load_writers: 0, span_load_passes: 0 });
+    span_passes: 0, span_set_writers: 0, span_load_writers: 0, span_load_passes: 0, layer_passes: 0, layers: BTreeMap::new(),
+    layers_only: BTreeMap::new() });
 
 fn reset_counts() {
     *COUNTS.lock() = Counts::default();
@@ -301,6 +312,24 @@ pub(in crate::gpu) fn spot_fate(epoch: u64, producer: u64, serial: u64, name: &'
     }
 }
 
+/// One closed pass's seal, every condition it fails (`failed`: names, each once; empty: the seal holds). Count only: the
+/// pass is still refused by its first name, and nothing else changes. A pass failing two conditions adds to both and to
+/// no `only_` bucket.
+pub(in crate::gpu) fn spot_layers(epoch: u64, failed: &[&'static str]) {
+    if !spot_counting(epoch) { return; }
+    let mut counts = COUNTS.lock();
+    counts.layer_passes += 1;
+    for &name in failed { *counts.layers.entry(name).or_insert(0) += 1; }
+    if let [only] = failed { *counts.layers_only.entry(only).or_insert(0) += 1; }
+}
+
+/// The seal's layers so far, for a test: (passes sealed, per condition, only conditions).
+#[cfg(test)]
+pub(in crate::gpu) fn layers_for_test() -> (u64, Vec<(&'static str, u64)>, Vec<(&'static str, u64)>) {
+    let c = COUNTS.lock();
+    (c.layer_passes, c.layers.iter().map(|(n, k)| (*n, *k)).collect(), c.layers_only.iter().map(|(n, k)| (*n, *k)).collect())
+}
+
 /// A pass dropped by name: counted as a token of the `WHOLE_SPOT` row and as the pass's outcome.
 pub(in crate::gpu) fn spot_drop(epoch: u64, producer: u64, serial: u64, name: &'static str) {
     if !spot_counting(epoch) { return; }
@@ -345,6 +374,12 @@ struct SpotState {
     open_unnamed: u64,
     outside_root: u64,
     unresolved: u64,
+    /// The seal's layers: passes sealed, and the per-condition and only-condition counts.
+    layer_passes: u64,
+    layers: Vec<(&'static str, u64)>,
+    layers_only: Vec<(&'static str, u64)>,
+    /// The receipts the cb-init hook made for this window's identity and the microseconds they took.
+    cbinit: (u64, u64),
 }
 
 impl SpotState {
@@ -363,7 +398,10 @@ fn spot_state(epoch: u64) -> SpotState {
     for key in queued.iter().filter(|k| !ledger.fates.contains_key(k)) {
         if ledger.found.contains(key) { unresolved += 1 } else { outside_root += 1 }
     }
-    SpotState { counters, open_at_disarm, opened: ledger.opened, fates, refated: ledger.refated, open_unnamed, outside_root, unresolved }
+    let counts = COUNTS.lock();
+    SpotState { counters, open_at_disarm, opened: ledger.opened, fates, refated: ledger.refated, open_unnamed, outside_root, unresolved,
+        layer_passes: counts.layer_passes, layers: counts.layers.iter().map(|(n, c)| (*n, *c)).collect(),
+        layers_only: counts.layers_only.iter().map(|(n, c)| (*n, *c)).collect(), cbinit: crate::gpu::native_pass::order::cbinit_cost() }
 }
 
 /// The capture's counters and the accounting, after the `WHOLE_SPOT` row (armed windows only). `NPASS SPOT_CAPTURE` has
@@ -374,8 +412,9 @@ fn spot_state(epoch: u64) -> SpotState {
 fn render_spot(out: &mut String, label: &str, view: &str, state: &SpotState) {
     use std::fmt::Write;
     let c = &state.counters;
-    let _ = writeln!(out, "NPASS SPOT_CAPTURE label={label} view={view} opens_seen={} closes={} skipped_in_flight={} orphan_closes={} passes_reopened={} passes_lost={} open_at_disarm={}",
-        c.opens_seen, c.closes, c.skipped_in_flight, c.orphan_closes, c.passes_reopened, c.passes_lost, state.open_at_disarm);
+    let _ = writeln!(out, "NPASS SPOT_CAPTURE label={label} view={view} opens_seen={} closes={} skipped_in_flight={} orphan_closes={} passes_reopened={} passes_lost={} open_at_disarm={} cbinit_receipts={} cbinit_us={}",
+        c.opens_seen, c.closes, c.skipped_in_flight, c.orphan_closes, c.passes_reopened, c.passes_lost, state.open_at_disarm,
+        state.cbinit.0, state.cbinit.1);
     let accounted = state.accounted();
     let _ = write!(out, "NPASS SPOT_ACCOUNT label={label} view={view} opened_by_capture={} accounted={accounted}", state.opened);
     let unaccounted = i128::from(state.opened) - i128::from(accounted);
@@ -386,6 +425,11 @@ fn render_spot(out: &mut String, label: &str, view: &str, state: &SpotState) {
         if count != 0 { *buckets.entry(name).or_insert(0) += count; }
     }
     for (name, count) in &buckets { let _ = write!(out, " {name}={count}"); }
+    let _ = writeln!(out);
+    // The seal's layers: every condition a closed pass fails, not only its first (a pass can add to several).
+    let _ = write!(out, "NPASS SPOT_LAYERS label={label} view={view} passes={}", state.layer_passes);
+    for (name, count) in &state.layers { let _ = write!(out, " {name}={count}"); }
+    for (name, count) in &state.layers_only { let _ = write!(out, " only_{name}={count}"); }
     let _ = writeln!(out);
 }
 
@@ -741,6 +785,10 @@ pub(in crate::gpu) trait Facts {
     fn draw_reads(&mut self, ordinal: u32, at: u64) -> Result<Vec<ReadKey>, &'static str>;
     /// The register words the lowering will witness, per draw, as the CP file held them: the registers it needs.
     fn witness_regs(&self) -> &'static [u16];
+    /// Whether any draw of the pass binds an image or a sampler, from the store's binding layout of its pair (the resolver's
+    /// native source then has to exist at the bind). Strict: the default is yes. Err: the layout could not be read
+    /// (`slot_layout_unread`); never assumed buffer-only.
+    fn needs_native_source(&self) -> Result<bool, &'static str> { Ok(true) }
     /// The spot input at the close (borrowed: the events and consumers live in the facts).
     /// `admitted`: every packet kind of the interval, for the boundary's own admission check.
     fn spot_input<'a>(&'a self, draws: &[DrawRegs], admitted: &'a [PacketKind]) -> Result<prep::SpotInput<'a>, &'static str>;
@@ -1005,9 +1053,10 @@ impl<S> WholeCp<S> {
             let clear = facts.clear_expected();
             if let Some(t) = &mut timing { t.expect(clear); }
             let be = port.backend().ok_or(name::NOT_SERIAL)?;
-            // The close's resolver cannot answer anything (R-RES has no native source yet): refused here, by its name, so the
-            // interval runs old, never opened, claimed or suppressed (the close re-checks every call).
-            be.slots_available()?;
+            // The close's resolver cannot answer an image or a sampler (R-RES has no native source yet): a pass that binds one
+            // is refused here, by its name, so the interval runs old, never opened, claimed or suppressed (the close
+            // re-checks every call). A pass whose layout binds neither skips the check; an unread layout refuses by its own name.
+            if facts.needs_native_source()? { be.slots_available()?; }
             // The Begin (or fused BeginClear) setup operation: the backing claim and the executor's pass.
             let phase = if clear { SetupPhase::BeginClear } else { SetupPhase::Begin };
             let opened = bracket(&mut timing, phase, || {
@@ -1867,9 +1916,12 @@ mod tests {
         last_draw: prep::DrawPos,
         /// What the commit's feed re-check answers.
         feed: Result<(), &'static str>,
+        /// What the store's layout says of the pass's resources: binds an image or a sampler, or is unread.
+        needs_source: Result<bool, &'static str>,
     }
 
     impl Facts for FakeFacts {
+        fn needs_native_source(&self) -> Result<bool, &'static str> { self.needs_source }
         fn feed_still_absent(&self) -> Result<(), &'static str> { self.feed }
         fn precheck(&self, at: u64, map_gen: u64) -> Result<(), &'static str> {
             PRECHECKED.with_borrow_mut(|seen| seen.push((at, map_gen, sw_feed::log::peek().len())));
@@ -1949,6 +2001,7 @@ mod tests {
         /// The last draw's position the boundary proof names, and what the commit's feed re-check answers.
         last_draw: prep::DrawPos,
         feed: Result<(), &'static str>,
+        needs_source: Result<bool, &'static str>,
         /// How many times the source was asked for facts.
         asked: Rc<Cell<u32>>,
     }
@@ -1957,7 +2010,7 @@ mod tests {
         fn new() -> Self {
             Self { refuse: None, clear: true, lowered: Some(vec![(REG, 5)]), reads_err: false, saw_draws: Rc::default(), pairs: None,
                 pair_header: pm4_hdr(op::LOAD_CONTEXT_REG_INDEX, 3, false), resolve_err: None, planes: None, gate: Ok(()), span: Ok(span_own::OwnSpan::unproven()), credit: None, precheck: Ok(()),
-                last_draw: fx::LAST, feed: Ok(()), asked: Rc::default() }
+                last_draw: fx::LAST, feed: Ok(()), needs_source: Ok(true), asked: Rc::default() }
         }
     }
 
@@ -1971,7 +2024,7 @@ mod tests {
                 clear: self.clear, lowered: self.lowered.clone(), reads_err: self.reads_err, appended: RefCell::default(),
                 saw_draws: self.saw_draws.clone(), pairs: self.pairs.clone(), pair_header: self.pair_header, resolve_err: self.resolve_err, planes: self.planes,
                 gate: self.gate, span: self.span.clone(), credit: self.credit, precheck: self.precheck,
-                last_draw: self.last_draw, feed: self.feed }))
+                last_draw: self.last_draw, feed: self.feed, needs_source: self.needs_source }))
         }
     }
 
@@ -2752,6 +2805,60 @@ NPASS SPOT_SPAN_WRITERS label=A view=1 passes=1 set_writers=1 load_writers=0 loa
         assert_eq!(totals().3, vec![(GONE, 1)]);
         let _ = defer::release();
         let _ = ORDER.take();
+    }
+
+    #[test]
+    fn the_bind_checks_the_native_source_only_for_a_pass_whose_layout_binds_an_image_or_a_sampler() {
+        let _g = gate();
+        const GONE: &str = "rres_native_source_missing";
+        let mem = standard();
+        // (needs_source, claims, the refusal): no image or sampler skips the check; a sampler keeps refusing by the resolver's
+        // name; an unread layout refuses by its own name and never assumes buffer-only.
+        for (needs, claims, refusal) in [
+            (Ok(false), 1, None), (Ok(true), 0, Some(GONE)), (Err(name::LAYOUT_UNREAD), 0, Some(name::LAYOUT_UNREAD)),
+        ] {
+            reset_counts();
+            claimed();
+            let _device = defer::test_device();
+            let mut port = FakePort::new();
+            port.be.slots_gone = Some(GONE);
+            let mut source = FakeSource::new();
+            source.needs_source = needs;
+            let _ = walk(&mut pending(&mem), &mut port, &source, &mem);
+            assert_eq!(port.be.claims, claims, "{needs:?}");
+            assert_eq!(totals().3.iter().find(|(n, _)| *n == GONE || *n == name::LAYOUT_UNREAD).map(|(n, _)| *n), refusal, "{needs:?}");
+            let _ = defer::release();
+            let _ = ORDER.take();
+        }
+    }
+
+    #[test]
+    fn an_unarmed_window_prints_no_whole_spot_counts_of_an_earlier_armed_one() {
+        let _g = gate();
+        spot_arm_for_test(1);
+        spot_opened(1);
+        spot_layers(1, &["seal_spot_identity_unread", "spot_window_cursor_unread"]);
+        count_refusal(name::NOT_SERIAL);
+        let mut rows = String::new();
+        render_rows(&mut rows, "N", Some(1));
+        assert!(rows.contains("NPASS WHOLE_SPOT label=N view=1 opened=0 published=0 replayed=0 refused=1 pass_cp_not_serial=1"), "{rows}");
+        assert!(rows.contains("NPASS SPOT_CAPTURE label=N view=1"), "{rows}");
+        assert!(rows.contains(" cbinit_receipts=") && rows.contains(" cbinit_us="), "{rows}");
+        // A pass failing two conditions adds to both and to neither only_ bucket; one failing a single condition adds to it.
+        spot_layers(1, &["seal_spot_call_unread"]);
+        spot_layers(1, &[]);
+        let mut rows = String::new();
+        render_rows(&mut rows, "N", Some(1));
+        assert!(rows.contains("NPASS SPOT_LAYERS label=N view=1 passes=3 seal_spot_call_unread=1 seal_spot_identity_unread=1 spot_window_cursor_unread=1 only_seal_spot_call_unread=1
+"), "{rows}");
+        // The next window is not armed for the whole pass (the report calls `set_armed(false)`): nothing of the earlier counts.
+        set_armed(false, 0, 0);
+        let mut rows = String::new();
+        render_rows(&mut rows, "F", Some(1));
+        assert!(!rows.contains("WHOLE_SPOT") && !rows.contains("SPOT_CAPTURE") && !rows.contains("SPOT_LAYERS"), "{rows}");
+        // Unarmed, a seal's layers are not counted at all.
+        spot_layers(1, &["seal_spot_call_unread"]);
+        assert_eq!(COUNTS.lock().layer_passes, 0);
     }
 
     #[test]

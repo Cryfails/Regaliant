@@ -4,6 +4,13 @@ use super::*;
 
 static EPOCH: AtomicU64 = AtomicU64::new(0);
 static SEAL_DROPS: AtomicU64 = AtomicU64::new(0);
+/// The epoch whose command-buffer lives the book takes receipts of without the readers: the whole-pass native window's
+/// (`arm_constructions`). 0 off. `EPOCH` and the walk gate stay off: only the library's own cb init at its existing hook
+/// writes the book (the receipt of each life is the generation the Spot capture reads).
+static CONSTRUCT_EPOCH: AtomicU64 = AtomicU64::new(0);
+/// The receipts made on the construction-only path this window, and the time they took (nanoseconds).
+static CBINIT_RECEIPTS: AtomicU64 = AtomicU64::new(0);
+static CBINIT_NS: AtomicU64 = AtomicU64::new(0);
 
 pub(in crate::gpu::native_pass) fn seal_dropped(epoch: u64) -> u64 {
     let count = SEAL_DROPS.load(Relaxed);
@@ -29,13 +36,50 @@ pub(in crate::gpu::native_pass) fn arm(epoch: u64) {
     }
 }
 
+/// Arms the book for the library's cb-init receipts only: no `EPOCH`, no walk gate, no reader. One relaxed load at the
+/// hook when off. A command buffer initialised before this call has no receipt of this epoch (it refuses until its next
+/// init: strict).
+pub(in crate::gpu::native_pass) fn arm_constructions(epoch: u64) {
+    if let Some(book) = BOOK.get() {
+        CBINIT_RECEIPTS.store(0, Relaxed);
+        CBINIT_NS.store(0, Relaxed);
+        book.arm(epoch);
+        CONSTRUCT_EPOCH.store(epoch, Release);
+        super::super::handover::set_order_init(true);
+    }
+}
+
+/// The epoch the cb-init hook takes receipts for when no order window is armed (0: none).
+#[inline]
+pub(crate) fn construction_epoch() -> u64 {
+    CONSTRUCT_EPOCH.load(Acquire)
+}
+
+/// A cb init's receipt on the construction-only path, counted and timed. Never waits: the book's own inserts are the
+/// lock-free ones `construct` makes.
+pub(crate) fn construct_counted(epoch: u64, object: u64, base: u64, end: u64) {
+    let started = std::time::Instant::now();
+    let held = BOOK.get().is_some_and(|book| book.construct(epoch, object, base, end, MAP_GEN.load(Acquire)).is_some());
+    if held { CBINIT_RECEIPTS.fetch_add(1, Relaxed); } else { lose(epoch); }
+    CBINIT_NS.fetch_add(started.elapsed().as_nanos() as u64, Relaxed);
+}
+
+/// The receipts and microseconds of the construction-only path since the last `arm_constructions`.
+pub(in crate::gpu::native_pass) fn cbinit_cost() -> (u64, u64) {
+    (CBINIT_RECEIPTS.load(Relaxed), CBINIT_NS.load(Relaxed) / 1000)
+}
+
 pub(in crate::gpu::native_pass) fn stop() {
+    CONSTRUCT_EPOCH.store(0, Release);
     EPOCH.store(0, Release);
     super::super::handover::set_order_init(false);
     super::super::span::GATE.fetch_and(!super::super::span::ORDER_WALKS, Release);
 }
 
 pub(in crate::gpu::native_pass) fn end(epoch: u64) {
+    if CONSTRUCT_EPOCH.compare_exchange(epoch, 0, Release, Relaxed).is_ok() {
+        super::super::handover::set_order_init(false);
+    }
     if EPOCH.compare_exchange(epoch, 0, Release, Relaxed).is_ok() {
         super::super::handover::set_order_init(false);
         super::super::span::GATE.fetch_and(!super::super::span::ORDER_WALKS, Release);

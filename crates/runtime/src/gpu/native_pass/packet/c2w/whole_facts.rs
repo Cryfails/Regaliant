@@ -40,7 +40,7 @@ use crate::gpu::native_pass::clip::stamp::reach::DrawKey;
 use crate::gpu::native_pass::direct::{
     bindings::{Guest, GuestWords, PartWords},
     counts::C2Price,
-    plan::Lowered,
+    plan::{Kind, Lowered, LoweredResource},
     depth_slots::{self, CloseDraw, LiveStore, PassForms, Refused, SlotArgs, SlotBound, SlotColour, SlotDraw,
         SlotPair, SlotPass, SlotRefusal, SlotRun, SlotStore, SlotWords, Witness},
     record::{Class, Field, VertexStream, Version},
@@ -524,6 +524,31 @@ pub(in crate::gpu) struct LiveFacts {
     seals: RefCell<Vec<Result<Sealed, &'static str>>>,
     /// Whether each draw was recorded into the held list (`append`'s answer, kept per draw).
     recorded: RefCell<Vec<bool>>,
+    /// Whether any draw's pair binds an image or a sampler, read from the store's binding layout at the bind; Err: a layout
+    /// that could not be read (`slot_layout_unread`).
+    needs_source: Result<bool, &'static str>,
+}
+
+/// Whether the pair binds an image or a sampler: any resource of its vertex or pixel stage whose lowered kind or whose
+/// store spec (`SlotStore::res_spec`, the translator's V#, T# or S# kind) is one. A spec the store cannot give is an
+/// unread layout (`slot_layout_unread`): never assumed buffer-only.
+fn binds_image_or_sampler(store: &impl SlotStore, handle: u16, lowered: &Lowered) -> Result<bool, &'static str> {
+    let stages = std::iter::once((false, &lowered.vertex)).chain(lowered.pixel.as_ref().map(|(stage, _)| (true, stage)));
+    any_image_or_sampler(stages.flat_map(|(pixel, stage)| stage.resources.iter().map(move |resource| (pixel, resource))),
+        |pixel, id| store.res_spec(handle, pixel, id))
+}
+
+/// `binds_image_or_sampler` over the pair's (pixel stage, resource) rows and the store's spec of each.
+fn any_image_or_sampler<'a>(
+    resources: impl Iterator<Item = (bool, &'a LoweredResource)>, spec: impl Fn(bool, u16) -> Option<rdna::translate::ResSpec>,
+) -> Result<bool, &'static str> {
+    use rdna::translate::ResSpec;
+    let mut binds = false;
+    for (pixel, resource) in resources {
+        let spec = spec(pixel, resource.resource).ok_or(whole::name::LAYOUT_UNREAD)?;
+        binds |= matches!(resource.kind, Kind::Image | Kind::Sampler { .. }) || matches!(spec, ResSpec::Image { .. } | ResSpec::Sampler);
+    }
+    Ok(binds)
 }
 
 impl LiveFacts {
@@ -609,11 +634,17 @@ impl LiveFacts {
 
         let mut lowered = Vec::with_capacity(draws.len());
         let mut packed = Vec::new();
+        let mut needs_source = Ok(false);
         for ((draw, receipt), ctx) in draws.iter().zip(&receipts).zip(&contexts) {
             let words = slot_words(&record, ctx, draw, receipt, &capture)?;
             let slot = SlotDraw::from_words_armed(armed, &pass, &words).map_err(|refused| draw_name(refused, &words, receipt))?;
             let stored = slot.lookup(store).map_err(refused_name)?;
             draw_write_proofs(&record, draw, stored.lowered)?;
+            // (The first unread layout is the pass's; otherwise any draw that binds an image or a sampler.)
+            needs_source = match (needs_source, binds_image_or_sampler(store, stored.handle, stored.lowered)) {
+                (Err(why), _) | (_, Err(why)) => Err(why),
+                (Ok(a), Ok(b)) => Ok(a || b),
+            };
             // The draw's own words, kept to the close (the bind only evaluates and checks the shape).
             let mut kept = PartWords::default();
             let bound = slot.bind(&stored, guest, &mut kept, &mut packed).map_err(refused_name)?;
@@ -626,7 +657,7 @@ impl LiveFacts {
             capture, record, target, clear, draws: lowered, packed, map_gen, resolved: OnceCell::new(),
             pending: RefCell::new(Vec::new()), sampled: OnceCell::new(), part: RefCell::new(None), started: Cell::new(false),
             credit: RefCell::new(None), closed_pairs: RefCell::new(Vec::new()), seals: RefCell::new(Vec::new()),
-            recorded: RefCell::new(Vec::new()),
+            recorded: RefCell::new(Vec::new()), needs_source,
         })
     }
 }
@@ -797,6 +828,8 @@ impl Facts for LiveFacts {
     }
 
     fn feed_still_absent(&self) -> Result<(), &'static str> { feed_holds(self.feed_possible()) }
+
+    fn needs_native_source(&self) -> Result<bool, &'static str> { self.needs_source }
 
     fn sgpr_need(&self) -> usize { 4 * self.packed.len() }
 
@@ -999,6 +1032,31 @@ mod tests {
         let mut capture = Arc::try_unwrap(fx::capture_with(draws)).ok().expect("one owner");
         depth_over(&mut capture, true, Some([1, 80, 1]), atlas_pairs());
         LiveFacts::build_over(armed, &fx::window(), Arc::clone(&inputs.record), Arc::new(capture), &LiveStore, &mut guest, 1)
+    }
+
+    fn resource(id: u16, kind: Kind) -> LoweredResource {
+        LoweredResource { kind, resource: id, binding: u32::from(id), info_dst: 0, written: false, global: None,
+            words: Box::new([]), descriptor: Box::new([]) }
+    }
+
+    #[test]
+    fn the_pass_binds_an_image_or_a_sampler_only_if_the_stores_layout_says_so_and_an_unread_layout_refuses_by_name() {
+        use rdna::translate::{ImageDim, NumClass, ResSpec};
+        let buffer = ResSpec::Buffer { format: 4, dst_sel: 0xfac };
+        let rows = [(false, resource(0, Kind::Buffer)), (true, resource(1, Kind::Buffer))];
+        let go = |rows: &[(bool, LoweredResource)], spec: &dyn Fn(bool, u16) -> Option<ResSpec>|
+            any_image_or_sampler(rows.iter().map(|(pixel, resource)| (*pixel, resource)), spec);
+        // Buffers only (or no resource at all): no image or sampler, the native source is not asked for.
+        assert_eq!(go(&rows, &|_, _| Some(buffer)), Ok(false));
+        assert_eq!(go(&[], &|_, _| None), Ok(false));
+        // A sampler or an image, by the store's spec or by the lowered kind: the pass binds one.
+        assert_eq!(go(&rows, &|pixel, _| Some(if pixel { ResSpec::Sampler } else { buffer })), Ok(true));
+        let image = ResSpec::Image { dim: ImageDim::D2, class: NumClass::Float, depth: false };
+        assert_eq!(go(&rows, &|pixel, _| Some(if pixel { image } else { buffer })), Ok(true));
+        assert_eq!(go(&[(true, resource(0, Kind::Sampler { compare: false }))], &|_, _| Some(buffer)), Ok(true));
+        // A spec the store cannot give: the layout is unread, never assumed buffer-only (even when a sampler was seen).
+        assert_eq!(go(&rows, &|pixel, _| (!pixel).then_some(buffer)), Err("slot_layout_unread"));
+        assert_eq!(go(&rows, &|_, _| None), Err("slot_layout_unread"));
     }
 
     #[test]

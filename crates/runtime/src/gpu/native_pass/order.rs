@@ -9,9 +9,9 @@ use book::{Book, BOOK};
 pub(super) use book::accepted_fixture;
 
 mod capture;
-pub(crate) use capture::{Attempt, construct, epoch, invalidate, take_attempt, wait};
+pub(crate) use capture::{Attempt, construct, construct_counted, construction_epoch, epoch, invalidate, take_attempt, wait};
 pub(super) use capture::{
-    accept, arm, cancel_walks, checked, draw, end, enter_walk, frame, generation,
+    accept, arm, arm_constructions, cbinit_cost, cancel_walks, checked, draw, end, enter_walk, frame, generation,
     install, leave_walk, lose, record, render, seal_dropped, stop, submit_route, word,
 };
 

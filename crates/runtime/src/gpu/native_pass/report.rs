@@ -650,8 +650,11 @@ fn arm_window<'a>(
     });
     wholepass::OLD_DRAW_ARMED.store(options.member_ids && identity_control(label), Ordering::Relaxed);
     // The whole Spot pass runs natively only in a native whole-pass window (off adds nothing).
-    super::packet::whole::set_armed(options.whole_pass && (options.member_ids || label == "F") && !(identity_control(label) || label == "U"),
-        epoch, options.view.unwrap_or(0));
+    let native_whole = options.whole_pass && (options.member_ids || label == "F") && !(identity_control(label) || label == "U");
+    super::packet::whole::set_armed(native_whole, epoch, options.view.unwrap_or(0));
+    // The Spot capture's identity is the engine's receipt of the cb's life (the library's own cb init, at its existing hook):
+    // the book takes those receipts for this window, with no reader and no walk (`seal_order` below arms the whole book).
+    if native_whole && !(seal_order || reader_proof) { super::order::arm_constructions(epoch); }
     // D1_KEYS: the old core's lookup entries count only in this window (N, U, F).
     super::direct::counts::arm_keys(c3.is_some());
     // C2_WORDS_CMP (old side): the recorder tables are made here, before the epoch store, and never on the draw path.

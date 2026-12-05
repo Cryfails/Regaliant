@@ -11,7 +11,7 @@ use super::{
     RepStamp, SLOT_REP_SLOTS, laps, memo_gens, page_memo_check_on, place_census_mode,
     place_memo_set, watch_range,
 };
-use super::open_pass::{PASS_BATCH_CAP, PassSlot};
+use super::open_pass::{PASS_BATCH_CAP, PassRefusal, PassSlot};
 use crate::gpu::{fe2, images, precache, resident, shaders, tune, verify};
 use images::BackingStamp;
 use handback::{FinishedDepth, HandbackRefusal, PassRecord};
@@ -187,6 +187,10 @@ pub(in crate::gpu) struct Recording {
     pass_id: Option<u64>,
     /// The open pass's batch count (`OpenPass::batches`); 0 with no open pass.
     pass_batches: u32,
+    /// Why the last open pass is gone (`PassSlot::gone_reason`), read before a take or the room batch
+    /// consumes it. Only `BatchesOverCap` is named (`backing_pass_batches_over_cap`); any other reason,
+    /// or None, with no open pass is `backing_pass_batch_dropped`.
+    pass_gone: Option<PassRefusal>,
     /// "native pass room" batch ends the close still owes and `batch` does not show yet: each counts
     /// toward the cap like a batch reached (F6). 0 when none, and always 0 once it has been taken.
     room_batch_ends: u64,
@@ -227,6 +231,7 @@ impl BackingHold {
             return Err(BackingRefusal::PassSpansBatches);
         }
         match now.pass_id {
+            None if now.pass_gone == Some(PassRefusal::BatchesOverCap) => return Err(BackingRefusal::PassBatchesOverCap),
             None => return Err(BackingRefusal::PassBatchDropped),
             Some(id) if self.pass_id.is_some_and(|mine| mine != id) => return Err(BackingRefusal::PassBatchDropped),
             Some(_) => {}
@@ -696,7 +701,7 @@ impl Exec {
         Recording {
             executor: self.race_id, batch: self.batch_count, open: self.placement_batch_open(),
             open_gen: self.open_gen.load(Relaxed), map_gen: mem::MAP_GEN.load(Acquire),
-            pass_id, pass_batches, room_batch_ends: 0,
+            pass_id, pass_batches, pass_gone: self.pass.gone_reason(), room_batch_ends: 0,
         }
     }
 

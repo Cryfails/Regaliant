@@ -178,6 +178,7 @@ pub(crate) fn reset() -> Result<(), &'static str> {
     readers::stop();
     super::order::stop();
     super::setters::stop();
+    super::setters::streamout_stop();
     reader_cost::stop();
     super::packet::stop();
     super::direct::counts::arm_keys(false);
@@ -923,6 +924,7 @@ pub(crate) fn report(explicit: bool) -> Result<(), &'static str> {
         readers::stop();
         super::order::stop();
         super::setters::stop();
+        super::setters::streamout_stop();
         super::witness::lower_draw::arm(0);
         EPOCH.store(0, Ordering::Release);
         let eligible = WALK_ORDER.swap(0, Ordering::Relaxed) & ORDINAL_MASK;
@@ -949,6 +951,7 @@ pub(crate) fn report(explicit: bool) -> Result<(), &'static str> {
         };
         let packet_tallies_complete = !packet_label(window.label) || super::packet::tallies_complete(window.epoch);
         let mut result = window.render(eligible, entered, closed, packet_tallies_complete, submissions);
+        super::setters::render_streamout_cost(&mut result, window.label, window.epoch);
         let scored = (LAST.load(Ordering::Relaxed) != 0 && flightrec::accepted_sequence() >= LAST.load(Ordering::Relaxed))
             .then_some(window.intervals).unwrap_or(0);
         if let Some((score, drain)) = window.w2.as_ref().zip(w2_drain) {

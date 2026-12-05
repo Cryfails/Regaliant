@@ -5592,6 +5592,9 @@ impl Exec {
     }
 
     fn draw_gpu_append_to(&mut self, r: &mut DrawRun, cp: &Cp, a: &DrawArgs, vs_addr: u64, ps_addr: u64) -> Result<Option<bool>, String> {
+        if a.a7 && r.a7.is_none() && crate::gpu::native_pass::spotcap::scoped() {
+            return Ok(None);
+        }
         old::boundary(OldSegment::AppendSetup);
         let stats = &super::GPU_DRAW_APPENDS;
         // Step times of appends (`DS_STEP_LAPS`): checks, imports, image

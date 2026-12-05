@@ -147,8 +147,8 @@ impl LifeSlot {
 const PROBES: usize = 8;
 /// Attempts at one consistent (born, died) pair before the read counts as retired.
 const LOOKUP_TRIES: usize = 8;
-/// A lifetime that could not be read consistently: no birth, a death that nothing precedes.
-const TORN: Life = Life { born: 0, died: u64::MAX };
+/// A lifetime that could not be read consistently: a birth no receipt can carry, a death that nothing precedes.
+const TORN: Life = Life { born: u64::MAX, died: u64::MAX };
 
 /// A bounded table of table-array lifetimes keyed by address. An install
 /// stamps a new birth sequence and clears the death. A retirement stamps the
@@ -1535,6 +1535,27 @@ mod tests {
         assert!(matches!(field_state(Some(receipt), Some(torn), true), FieldState::Unreadable(t) if t.reason == "stream_table_retired"));
         // Only an absent key is None.
         assert_eq!(lives.lookup(0x7777_0000), None);
+    }
+
+    #[test]
+    fn a_torn_projection_never_matches_a_receipt_with_no_birth() {
+        let (memory, _) = mesh();
+        let lives = Lives::<8>::new();
+        let store = Kept::<8>::new();
+        // The key is absent at the read: a Valid receipt with no birth.
+        let receipt = look_keep(&memory, &lives, &store, run());
+        assert_eq!((receipt.verdict, receipt.born), (Verdict::Valid, 0));
+        // It is installed later and the projection then reads a tear that never settles.
+        lives.install(TABLE);
+        let torn = lives.lookup_with(TABLE, || {
+            lives.retire(TABLE);
+            lives.install(TABLE);
+        });
+        let torn = torn.expect("a known key is never absent");
+        assert_ne!(torn.born, receipt.born);
+        assert!(stale(&receipt, Some(torn)));
+        assert!(matches!(field_state(Some(receipt), Some(torn), true), FieldState::Unreadable(t) if t.reason == "stream_table_retired"));
+        assert_eq!(stream_table(Some(&receipt), Some(torn), &store, true).unwrap_err().name(), "slot_binding_unproven");
     }
 
     #[test]

@@ -24,6 +24,8 @@ pub mod effects;
 pub mod reader;
 pub mod regs;
 pub(crate) mod present;
+pub mod save;
+pub mod savefmt;
 pub mod trace;
 pub(crate) mod worker;
 

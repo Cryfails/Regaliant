@@ -47,6 +47,25 @@ pub(super) struct Pred {
     pub op: u32,
 }
 
+/// A draw or dispatch the walk reached, with the state it runs under (the save tool's collector reads it).
+pub struct CommandCtx<'a> {
+    pub opcode: u32,
+    /// The packet's address.
+    pub at: u64,
+    /// The packet's payload dwords (at most 16).
+    pub payload: &'a [u32],
+    pub regs: &'a Regs,
+    pub index_base: u64,
+    pub index_count: u32,
+    pub draw_indirect_base: u64,
+    pub dispatch_indirect_base: u64,
+}
+
+/// Called for every draw and dispatch packet, after it is counted.
+pub trait CommandHook: Send {
+    fn command(&mut self, c: &CommandCtx);
+}
+
 /// A command buffer as the walk reads it: small buffers copied, larger ones read from memory.
 #[derive(Clone)]
 struct Fetched {
@@ -98,6 +117,8 @@ pub struct Reader {
     pub trace: Option<Arc<TraceWriter>>,
     /// Overrides the process's flip consumer (tests).
     pub sink: Option<Arc<dyn FlipSink>>,
+    /// Sees every draw and dispatch (the save tool); None in the live native reader.
+    pub hook: Option<Box<dyn CommandHook>>,
     pub(super) index_base: u64,
     pub(super) index_count: u32,
     pub(super) num_instances: u32,
@@ -131,6 +152,7 @@ impl Reader {
             wait_flag: None,
             trace: None,
             sink: None,
+            hook: None,
             index_base: 0,
             index_count: 0,
             num_instances: 1,
@@ -360,8 +382,14 @@ impl Reader {
                 self.pred = (pop != 0).then_some(Pred { op: pop });
             }
             op::DRAW_INDEX_2 | op::DRAW_INDEX_AUTO | op::DRAW_INDEX_OFFSET_2 | op::DRAW_INDIRECT | op::DRAW_INDEX_INDIRECT
-            | op::DRAW_INDIRECT_MULTI | op::DRAW_INDEX_INDIRECT_MULTI | op::DRAW_INDEX_MULTI_AUTO => self.draw(opcode, h),
-            op::DISPATCH_DIRECT | op::DISPATCH_INDIRECT => self.dispatch(opcode, h),
+            | op::DRAW_INDIRECT_MULTI | op::DRAW_INDEX_INDIRECT_MULTI | op::DRAW_INDEX_MULTI_AUTO => {
+                self.draw(opcode, h);
+                self.notify(opcode, at, n, p);
+            }
+            op::DISPATCH_DIRECT | op::DISPATCH_INDIRECT => {
+                self.dispatch(opcode, h);
+                self.notify(opcode, at, n, p);
+            }
             op::WRITE_DATA => self.write_data(n, p),
             op::COPY_DATA => self.copy_data(p),
             op::DMA_DATA => self.dma_data(p),
@@ -437,6 +465,23 @@ impl Reader {
         if h & 1 != 0 && self.pred.is_some() {
             self.skips.note(name::PREDICATION_NOT_APPLIED);
         }
+    }
+
+    /// Hands a draw or dispatch to the hook (one `Option` test when there is none).
+    fn notify(&mut self, opcode: u32, at: u64, n: u64, p: &dyn Fn(u64) -> u32) {
+        let Some(mut hook) = self.hook.take() else { return };
+        let payload: Vec<u32> = (0..n.min(16)).map(p).collect();
+        hook.command(&CommandCtx {
+            opcode,
+            at,
+            payload: &payload,
+            regs: &self.regs,
+            index_base: self.index_base,
+            index_count: self.index_count,
+            draw_indirect_base: self.draw_indirect_base,
+            dispatch_indirect_base: self.dispatch_indirect_base,
+        });
+        self.hook = Some(hook);
     }
 
     fn dispatch(&mut self, opcode: u32, h: u32) {

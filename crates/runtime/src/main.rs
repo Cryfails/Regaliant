@@ -1242,6 +1242,32 @@ fn poll_control(path: &Path, state: &mut ControlPoll) {
                     _ => Err("usage: replay <iterations 1-200> [<switch> <a> <b>] [timeline=<k>]".into()),
                 }
             }
+            "save" | "save-count" => {
+                // `save <dir> <n> [screen]`: the saved-frame tool (`gpu::native_frame::save`): from the next flip
+                // boundary, n frames in a row (commands, the guest memory they touch as at the frame start, the old
+                // core's picture) into <dir> (never over an existing save; a relative path is under the run
+                // directory). `save-count <n>`: only prints, per frame, the touched block count and bytes and the
+                // mapped GPU-visible bytes.
+                let counting = cmd == "save-count";
+                let dir = if counting {
+                    None
+                } else {
+                    let d = parts.next().unwrap_or("");
+                    let p = std::path::PathBuf::from(d);
+                    match (d.is_empty(), p.is_absolute(), run_dir()) {
+                        (true, ..) => None,
+                        (false, true, _) => Some(p),
+                        (false, false, Some(r)) => Some(r.join(p)),
+                        (false, false, None) => None,
+                    }
+                };
+                let n = parts.next().and_then(|v| v.parse::<u32>().ok()).filter(|n| (1..=60).contains(n));
+                let screen: String = parts.next().unwrap_or("unknown").chars().filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-')).collect();
+                match (n, counting || dir.is_some()) {
+                    (Some(n), true) => gpu::replay::start_save(dir, n, screen),
+                    _ => Err("usage: save <dir> <frames 1-60> [screen] | save-count <frames 1-60>".into()),
+                }
+            }
             "timeline" => {
                 // `timeline <flips>`: spans of command processing and GPU
                 // batches over the next flips (`gpu::timeline`).

@@ -14,6 +14,7 @@ use ash::vk;
 use parking_lot::Mutex;
 use super::fx::Map as HashMap;
 use super::exec::rres::BackingRefusal;
+use super::exec::rres::handback::{self, FinishedDepth, HandbackRefusal, PassRecord};
 
 /// Changes whenever what `Images::lookup` finds for a key may change (images
 /// added or removed, an image turning GPU-written, stencil links): the
@@ -1523,6 +1524,258 @@ mod rres_try_tests {
         drop(held);
         assert_eq!(counter(), before);
     }
+
+    // The hand-back of a native depth pass (`Images::publish_native_depth`), from a fixture record in
+    // place of (a). The images are made by hand: no device.
+    use super::handback::{fixture, AspectOps, ClearCapture, ClearValue, DrawPos, FillPos, FinishedDepth, GuestRange, PassRecord, Proved};
+
+    const META: u64 = 0xc000;
+
+    /// A proven target of `key` with HTILE at `META` (its owner must be set before the stamp).
+    fn proven_htile(key: ImageKey) -> ProvenTarget {
+        let mut t = proven(key);
+        t.planes = Some(CheckedPlanes { htile: Plane::Range { base: META, len: 0x1000 }, ..t.planes.unwrap() });
+        t
+    }
+
+    /// An armed cache with `key` (not yet GPU-owned: its guest source is the first upload), its HTILE
+    /// bound, `setup` applied, and the stamp claimed on it.
+    fn claimed_with(key: ImageKey, setup: impl FnOnce(&mut Images)) -> (Images, PassRecord, FinishedDepth) {
+        let mut im = images(true);
+        add(&mut im, key, 1, 2);
+        let img = im.map.get_mut(&key).unwrap();
+        img.gpu_written = false;
+        img.source = Some(3);
+        im.gpu_bases.clear();
+        im.set_meta_owner(META, key, [0; 2]);
+        setup(&mut im);
+        let target = proven_htile(key);
+        let stamp = im.backing_incarnation(&target).unwrap();
+        let rec = fixture::record(stamp, target);
+        let done = fixture::finished(&rec);
+        (im, rec, done)
+    }
+
+    fn claimed(key: ImageKey) -> (Images, PassRecord, FinishedDepth) {
+        claimed_with(key, |_| {})
+    }
+
+    fn capture(key: ImageKey) -> ClearCapture {
+        ClearCapture {
+            pass_id: 9, fills: vec![FillPos { base: META, len: 0x800, word: 0 }, FillPos { base: META + 0x800, len: 0x800, word: 0 }],
+            complete: true, value: ClearValue([0x3f80_0000, 0]), aspects: vk::ImageAspectFlags::DEPTH, layers: 0..1, owner_key: key,
+        }
+    }
+
+    /// Every old-core fact `publish_native_depth` may touch, and the process-wide generations.
+    fn facts(im: &Images) -> String {
+        let sorted = |mut v: Vec<String>| {
+            v.sort();
+            v
+        };
+        let globals = [
+            LOOKUP_GEN.load(Relaxed), GPU_IMAGES_GEN.load(Relaxed), NOTE_GEN.load(Relaxed),
+            base_gen(0x4000).load(Relaxed) as u64, base_gen(0x9000).load(Relaxed) as u64, counter(),
+        ];
+        format!("{:?}", (
+            sorted(im.map.iter().map(|(k, i)| format!("{k:?} {} {:?} {} {} {} {} {}", i.gpu_written, i.source, i.source_gen.is_some(), i.block_gen, i.revoked, i.incarnation, i.overwritten)).collect()),
+            sorted(im.gpu_bases.iter().map(|b| format!("{b:#x}")).collect()),
+            sorted(im.stencil_of.iter().map(|x| format!("{x:?}")).collect()),
+            im.meta_of.iter().map(|x| format!("{x:?}")).collect::<Vec<_>>(),
+            sorted(im.meta_now.iter().map(|x| format!("{x:?}")).collect()),
+            sorted(im.pending_clears.iter().map(|x| format!("{x:?}")).collect()),
+            (im.pending_overwrites, sorted(im.overwritten_keys.iter().map(|k| format!("{k:?}")).collect()), im.pending_change, im.pending_published),
+            (im.note_gen, sorted(im.owned.iter().map(|x| format!("{x:?}")).collect()), im.max_span),
+            sorted(im.depth_feeds.iter().map(|b| format!("{b:#x}")).collect()),
+            globals,
+        ))
+    }
+
+    /// `rec` refuses `want`, and nothing the old core reads moved.
+    fn refuses(im: &mut Images, rec: &PassRecord, done: &FinishedDepth, want: &str, what: &str) {
+        let before = facts(im);
+        let got = im.publish_native_depth(rec, done).map_err(|why| why.name());
+        assert_eq!(got, Err(want), "{what}");
+        assert_eq!(facts(im), before, "{what}: a refusal changed an old-core fact");
+    }
+
+    type Change = fn(&mut PassRecord);
+
+    fn change(what: &'static str, f: Change, want: &'static str) -> (&'static str, Change, &'static str) {
+        (what, f, want)
+    }
+
+    #[test]
+    fn rres_handback_a_fully_proved_record_publishes_and_a_lookup_selects_the_claimed_image() {
+        let (_images, _backing) = (IMAGES_TESTS.lock(), super::super::exec::rres::BACKING_TESTS.lock());
+        let key = depth_key(0x4000, 1);
+        let (mut im, mut rec, mut done) = claimed(key);
+        // The setup clear's fast-clear entry (metadata at the HTILE, the fill's word 0): the pass's own.
+        rec.setup_clear = Proved::Yes(capture(key));
+        done.pass_id = Some(9);
+        im.pending_clears.insert(key, (META, Some(0), None, 0));
+        im.pending_change += 1;
+        let r32 = ImageKey { format: vk::Format::R32_SFLOAT, ..key };
+        assert!(!im.map[&key].gpu_written);
+        let before = (LOOKUP_GEN.load(Relaxed), GPU_IMAGES_GEN.load(Relaxed), NOTE_GEN.load(Relaxed), im.pending_change);
+        assert_eq!(im.publish_native_depth(&rec, &done).map_err(|why| why.name()), Ok(()));
+        let img = &im.map[&key];
+        assert_eq!((img.gpu_written, img.source, img.source_gen.is_some()), (true, None, false));
+        assert!(im.gpu_bases.contains(&key.base));
+        assert_eq!(im.meta_of.get(&META), Some(&(key, [0x3f80_0000, 0])));
+        assert_eq!(im.meta_now.get(&key), Some(&(META, 5)));
+        // The consumed clear is gone; the pending sets move once; the generations moved.
+        assert!(im.pending_clears.is_empty());
+        assert_eq!(im.pending_change, before.3 + 1);
+        assert!(LOOKUP_GEN.load(Relaxed) > before.0 && GPU_IMAGES_GEN.load(Relaxed) > before.1 && NOTE_GEN.load(Relaxed) > before.2);
+        // A later lookup selects the claimed image, by its key and as the depth under a float view.
+        assert_eq!(im.lookup(&key, false), Some((key, "exact")));
+        assert_eq!(im.lookup(&r32, false), Some((key, "depth of")));
+    }
+
+    #[test]
+    fn rres_handback_each_unproved_or_absent_field_refuses_by_its_own_name_and_changes_nothing() {
+        let (_images, _backing) = (IMAGES_TESTS.lock(), super::super::exec::rres::BACKING_TESTS.lock());
+        let key = depth_key(0x4000, 1);
+        let (mut im, rec, done) = claimed(key);
+        let cases = vec![
+            change("area", |r| r.area = Proved::Unproved("x"), "depth_contents_unproved"),
+            change("layers", |r| r.layers = Proved::Absent, "depth_contents_unproved"),
+            change("samples", |r| r.samples = Proved::Unproved("x"), "depth_contents_unproved"),
+            change("resolve", |r| r.resolve = Proved::Unproved("x"), "depth_contents_unproved"),
+            change("depth ops", |r| r.depth = Proved::Absent, "depth_contents_unproved"),
+            change("stencil ops", |r| r.stencil = Proved::Unproved("x"), "depth_contents_unproved"),
+            change("preserved input", |r| r.depth = Proved::Yes(AspectOps { preserved_input: Proved::Unproved("x"), ..fixture::ops(vk::AttachmentLoadOp::LOAD) }), "depth_contents_unproved"),
+            change("last draw", |r| r.last_draw = Proved::Unproved("x"), "depth_contents_unproved"),
+            change("htile", |r| r.htile = Proved::Unproved("x"), "htile_state_unproved"),
+            change("htile proved absent while the target has one", |r| r.htile = Proved::Absent, "htile_state_unproved"),
+            change("setup clear", |r| r.setup_clear = Proved::Unproved("x"), "depth_overwrite_order_unproved"),
+            change("feed", |r| r.feed_gen = Proved::Unproved("x"), "depth_feed_order_unproved"),
+            change("guest writes", |r| r.guest_writes = Proved::Unproved("x"), "guest_writeback_unproved"),
+            change("guest writes unaccounted", |r| r.guest_writes = Proved::Yes(vec![GuestRange { base: 0x1000, len: 8 }]), "guest_writeback_unproved"),
+        ];
+        for (what, f, want) in cases {
+            let mut r = fixture::record(*rec.hold.stamp(), rec.target);
+            f(&mut r);
+            refuses(&mut im, &r, &done, want, what);
+        }
+        // (The finish of another pass is not this record's.)
+        let mut other = done.clone();
+        other.last_draw = DrawPos { batch: other.batch, uses: 1 };
+        refuses(&mut im, &rec, &other, "handback_commit_unproved", "another pass's finish");
+        // And the proved record does publish.
+        assert_eq!(im.publish_native_depth(&rec, &done).map_err(|why| why.name()), Ok(()));
+    }
+
+    #[test]
+    fn rres_handback_a_partial_setup_clear_refuses_setup_clear_partial() {
+        let (_images, _backing) = (IMAGES_TESTS.lock(), super::super::exec::rres::BACKING_TESTS.lock());
+        let key = depth_key(0x4000, 1);
+        let (mut im, mut rec, mut done) = claimed(key);
+        im.pending_clears.insert(key, (META, Some(0), None, 0));
+        im.pending_change += 1;
+        let mut partial = capture(key);
+        partial.complete = false;
+        rec.setup_clear = Proved::Yes(partial);
+        done.pass_id = Some(9);
+        refuses(&mut im, &rec, &done, "setup_clear_partial", "fills that do not cover the cleared range");
+        // (The old core's entry stays pending: it clears the image itself.)
+        assert_eq!(im.pending_clears.get(&key), Some(&(META, Some(0), None, 0)));
+    }
+
+    #[test]
+    fn rres_handback_pending_clears_and_overwrites_it_cannot_order_refuse() {
+        let (_images, _backing) = (IMAGES_TESTS.lock(), super::super::exec::rres::BACKING_TESTS.lock());
+        let key = depth_key(0x4000, 1);
+        let other = depth_key(0x8000, 1);
+        // A clear pending on the HTILE under another image.
+        let (mut im, rec, done) = claimed(key);
+        im.pending_clears.insert(other, (META, Some(0), None, 0));
+        refuses(&mut im, &rec, &done, "depth_overwrite_order_unproved", "a clear pending on the HTILE under another key");
+        // A clear pending for the key that the record does not account for.
+        let (mut im, rec, done) = claimed(key);
+        im.pending_clears.insert(key, (META, Some(0), None, 0));
+        refuses(&mut im, &rec, &done, "depth_overwrite_order_unproved", "a pending clear and no setup clear");
+        // An overwrite pending on the image.
+        let (mut im, rec, done) = claimed(key);
+        im.map.get_mut(&key).unwrap().overwritten = true;
+        im.overwritten_keys.insert(key);
+        refuses(&mut im, &rec, &done, "depth_overwrite_order_unproved", "an overwrite pending on the image");
+        // The pending entry is another event than the capture's: not its last fill's value, a fill
+        // replaced, another metadata, other layers.
+        for entry in [(META, Some(7), None, 0), (META, None, None, 0), (META, Some(0), Some(0), 0), (META + 4, Some(0), None, 0), (META, Some(0), None, 2)] {
+            let (mut im, mut rec, mut done) = claimed(key);
+            rec.setup_clear = Proved::Yes(capture(key));
+            done.pass_id = Some(9);
+            im.pending_clears.insert(key, entry);
+            refuses(&mut im, &rec, &done, "reaching_ordered_clear_events", &format!("the pending entry {entry:?}"));
+        }
+    }
+
+    #[test]
+    fn rres_handback_an_alias_or_a_changed_image_refuses() {
+        let (_images, _backing) = (IMAGES_TESTS.lock(), super::super::exec::rres::BACKING_TESTS.lock());
+        let key = depth_key(0x4000, 1);
+        // Another GPU-owned depth image answers for the address (same size, another format).
+        let (mut im, rec, done) = claimed_with(key, |im| add(im, ImageKey { format: vk::Format::D32_SFLOAT_S8_UINT, ..key }, 5, 6));
+        refuses(&mut im, &rec, &done, "depth_owner_unproved", "a competing exact alias");
+        // The image was replaced since the claim.
+        let (mut im, rec, done) = claimed(key);
+        add(&mut im, key, 1, 2);
+        refuses(&mut im, &rec, &done, "backing_replaced", "the claimed image replaced");
+    }
+
+    #[test]
+    fn rres_handback_a_depth_feed_is_published_only_as_the_generation_the_pass_consumed() {
+        let (_images, _backing) = (IMAGES_TESTS.lock(), super::super::exec::rres::BACKING_TESTS.lock());
+        let key = depth_key(0x4000, 1);
+        let feed_key = ImageKey { format: vk::Format::R32_SFLOAT, ..key };
+        let with_feed = |write_gen: u64| {
+            claimed_with(key, |im| {
+                add(im, feed_key, 5, 6);
+                im.map.get_mut(&feed_key).unwrap().write_gen = write_gen;
+                im.depth_feeds.insert(key.base);
+            })
+        };
+        // The pass consumed none while a newer feed is pending: an old draw would copy it over.
+        let (mut im, rec, done) = with_feed(5);
+        refuses(&mut im, &rec, &done, "depth_feed_order_unproved", "a pending feed the pass did not consume");
+        // Another generation than the one pending.
+        let (mut im, mut rec, done) = with_feed(5);
+        rec.feed_gen = Proved::Yes(4);
+        refuses(&mut im, &rec, &done, "depth_feed_order_unproved", "an older generation");
+        // The exact one: published, and no later copy.
+        let (mut im, mut rec, done) = with_feed(5);
+        rec.feed_gen = Proved::Yes(5);
+        assert_eq!(im.publish_native_depth(&rec, &done).map_err(|why| why.name()), Ok(()));
+        assert_eq!(im.map[&key].block_gen, 5);
+        assert!(im.depth_copies(&[key]).is_empty());
+        // A feed consumed where none exists.
+        let (mut im, mut rec, done) = claimed(key);
+        rec.feed_gen = Proved::Yes(3);
+        refuses(&mut im, &rec, &done, "depth_feed_order_unproved", "a feed that is not there");
+    }
+
+    #[test]
+    fn rres_handback_off_publishes_nothing_and_touches_no_counter() {
+        let (_images, _backing) = (IMAGES_TESTS.lock(), super::super::exec::rres::BACKING_TESTS.lock());
+        let key = depth_key(0x4000, 1);
+        let (mut armed, rec, done) = claimed(key);
+        let mut im = images(false);
+        add(&mut im, key, 1, 2);
+        im.set_meta_owner(META, key, [0; 2]);
+        let before = facts(&im);
+        assert_eq!(im.publish_native_depth(&rec, &done).map_err(|why| why.name()), Err("backing_unarmed"));
+        assert_eq!(facts(&im), before);
+        assert!(!backing_armed());
+        // (The process-wide entry answers before it takes the cache's lock: held here, it would say busy.)
+        let held = IMAGES.lock();
+        assert_eq!(publish_native_depth_try(&rec, &done).map_err(|why| why.name()), Err("backing_unarmed"));
+        drop(held);
+        assert_eq!(facts(&im), before);
+        // (The armed cache of the same record does publish.)
+        assert_eq!(armed.publish_native_depth(&rec, &done).map_err(|why| why.name()), Ok(()));
+    }
 }
 
 /// Whether block copies may be pending for `keys` (`block_copies_possible`
@@ -2170,6 +2423,46 @@ pub(in crate::gpu) fn backing_check_try(s: &BackingStamp) -> Result<(), BackingR
     }
     let g = IMAGES.try_lock().ok_or(BackingRefusal::Busy)?;
     g.as_ref().ok_or(BackingRefusal::Replaced)?.backing_valid(s)
+}
+
+/// `Images::publish_native_depth` for a hand-back (`Exec::publish_native_depth`, which holds the
+/// mapping lock), with the cache's lock taken without waiting, and the pending state `with`
+/// publishes after its closure.
+#[allow(dead_code)]
+pub(in crate::gpu) fn publish_native_depth_try(rec: &PassRecord, done: &FinishedDepth) -> Result<(), HandbackRefusal> {
+    if !backing_armed() {
+        return Err(BackingRefusal::Unarmed.into());
+    }
+    let mut g = IMAGES.try_lock().ok_or(BackingRefusal::Busy)?;
+    let im = g.as_mut().ok_or(BackingRefusal::Replaced)?;
+    im.publish_native_depth(rec, done)?;
+    // (As the end of `with`: what a taken clear or an overwrite changed.)
+    PENDING.store((im.pending_clears.len() + im.pending_overwrites) as u64, std::sync::atomic::Ordering::Release);
+    if im.pending_change != im.pending_published {
+        im.pending_published = im.pending_change;
+        let set: super::fx::Set<ImageKey> = im.pending_clears.keys().copied().chain(im.overwritten_keys.iter().copied()).collect();
+        *PENDING_SET.lock() = Some(std::sync::Arc::new(set));
+        let metas: super::fx::Set<u64> = im.pending_clears.values().map(|v| v.0).collect();
+        *PENDING_META_SET.lock() = Some(std::sync::Arc::new(metas));
+        PENDING_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
+    }
+    Ok(())
+}
+
+/// What `Images::publish_native_depth` decided, all of it, before it changes anything.
+#[allow(dead_code)]
+struct NativePublish {
+    key: ImageKey,
+    /// The stencil plane's guest base (proved by the record), if the pass has one.
+    stencil_base: Option<u64>,
+    /// The HTILE's base, clear words and bind frame (None: proved no HTILE).
+    meta: Option<(u64, [u32; 2], u64)>,
+    /// The setup clear's pending entry, matched to the capture: consumed.
+    take_clear: bool,
+    /// The storage-view feed the pass consumed: the image's block_gen from now on.
+    block_gen: Option<u64>,
+    /// A proved draw or clear wrote an aspect.
+    drawn: bool,
 }
 
 /// An image's use stamp: the frame of its last lookup, memoized lookups
@@ -8153,6 +8446,156 @@ impl Images {
             return Err(BackingRefusal::Replaced);
         }
         Ok(())
+    }
+
+    /// Hands a native depth pass's finished image to the old core (compatibility: the old core
+    /// finds it where its own bind would have left it). Every check runs first, on the proved
+    /// record and this cache's facts, with nothing changed; a refusal leaves every old-core fact
+    /// as it was. The caller holds the mapping lock (`Exec::publish_native_depth`).
+    #[allow(dead_code)]
+    pub(in crate::gpu) fn publish_native_depth(&mut self, rec: &PassRecord, done: &FinishedDepth) -> Result<(), HandbackRefusal> {
+        let plan = self.plan_native_publish(rec, done)?;
+        self.apply_native_publish(&plan);
+        Ok(())
+    }
+
+    /// The checks of `publish_native_depth`: read-only.
+    fn plan_native_publish(&self, rec: &PassRecord, done: &FinishedDepth) -> Result<NativePublish, HandbackRefusal> {
+        use HandbackRefusal as H;
+        if !self.backing {
+            return Err(BackingRefusal::Unarmed.into());
+        }
+        let shape = handback::check_record(rec)?;
+        handback::check_done(rec, done)?;
+        // The image, view and mapping are the ones claimed (the executor's part is the caller's).
+        self.backing_valid(rec.hold.stamp())?;
+        let key = rec.target.key;
+        let img = self.map.get(&key).ok_or(BackingRefusal::Replaced)?;
+
+        // Owner: no deferred first upload can land over it, and no other GPU-owned image answers
+        // in a lookup where it must: a second depth image at its address (the float view's
+        // `depth_alias` takes the deepest), an image the stencil plane's R8 view would find first.
+        // (A float storage image of the depth's size is a feed: `feed_gen`'s.)
+        let at = |base: u64| self.by_base.get(&base).into_iter().flatten();
+        if !at(key.base).any(|k| *k == key) || self.upload_pending(img.image) {
+            return Err(H::DepthOwnerUnproved);
+        }
+        let gpu = |k: &ImageKey| k.width == key.width && k.height == key.height && self.map.get(k).is_some_and(|i| i.gpu_written);
+        let rival_depth = at(key.base).any(|k| *k != key && gpu(k) && is_depth(k.format) && !k.ty3d);
+        let rival_stencil = shape
+            .stencil_base
+            .is_some_and(|base| at(base).any(|k| *k != key && gpu(k) && view_compatible(k.format, vk::Format::R8_UINT)));
+        if rival_depth || rival_stencil {
+            return Err(H::DepthOwnerUnproved);
+        }
+
+        // Overwrites and clears: nothing pending that could not be ordered against the pass.
+        let overwritten = |k: &ImageKey| self.overwritten_keys.contains(k) || self.map.get(k).is_some_and(|i| i.overwritten);
+        if at(key.base).any(|k| overwritten(k)) {
+            return Err(H::DepthOverwriteOrderUnproved);
+        }
+        if shape.htile.is_some_and(|h| self.pending_clears.iter().any(|(k, v)| *k != key && v.0 == h.base)) {
+            return Err(H::DepthOverwriteOrderUnproved);
+        }
+        // The setup clear: the entry the capture made, by its metadata, last fill, layers and no
+        // kept value; never every clear pending for the key.
+        let take_clear = match (shape.capture, self.pending_clears.get(&key)) {
+            (None, None) | (Some(_), None) => false,
+            (None, Some(_)) => return Err(H::DepthOverwriteOrderUnproved),
+            (Some(capture), Some(entry)) => {
+                let htile = shape.htile.ok_or(H::HtileStateUnproved)?;
+                if !handback::clear_matches(capture, htile, entry, key.layers) {
+                    return Err(H::Reader(handback::ReaderRefusal::ReachingOrderedClearEvents));
+                }
+                true
+            }
+        };
+
+        // A storage-view depth feed: the pass consumed the generation an old draw would copy in.
+        let feed = depth_feed_format(key.format).filter(|_| !key.ty3d && self.depth_feeds.contains(&key.base));
+        let newest = feed.and_then(|format| {
+            at(key.base)
+                .filter_map(|k| self.map.get(k))
+                .filter(|i| i.gpu_written && i.key.format == format && !i.key.ty3d && i.key.width == key.width && i.key.height == key.height)
+                .map(|i| i.write_gen)
+                .max()
+        });
+        let pending = newest.filter(|g| *g > img.block_gen);
+        let block_gen = match (feed.is_some(), shape.feed) {
+            (_, None) if pending.is_none() => None,
+            (true, Some(g)) if pending == Some(g) => Some(g),
+            (true, Some(g)) if pending.is_none() && g == img.block_gen => None,
+            _ => return Err(H::DepthFeedOrderUnproved),
+        };
+
+        let ops = |p: &handback::Proved<handback::AspectOps>| matches!(p, handback::Proved::Yes(o) if o.written);
+        Ok(NativePublish {
+            key,
+            stencil_base: shape.stencil_base,
+            meta: shape.htile.map(|h| (h.base, h.clear_words, h.bind_frame)),
+            take_clear,
+            block_gen,
+            drawn: ops(&rec.depth) || ops(&rec.stencil) || shape.capture.is_some(),
+        })
+    }
+
+    /// The mutations of `publish_native_depth`, all together, as the ordinary bind makes them
+    /// (`surface_image`, `bind_note`): nothing here fails.
+    fn apply_native_publish(&mut self, p: &NativePublish) {
+        let key = p.key;
+        let frame = super::frame_now();
+        let ownership_moved = {
+            let Some(img) = self.map.get_mut(&key) else { return };
+            img.used.stamp(frame);
+            if p.drawn {
+                img.used.stamp_drawn(frame);
+            }
+            let moved = !img.gpu_written;
+            // GPU-owned from now on: guest memory is no longer its source.
+            img.gpu_written = true;
+            img.source = None;
+            img.source_gen = None;
+            if let Some(feed) = p.block_gen {
+                img.block_gen = feed;
+            }
+            moved
+        };
+        let new_base = self.gpu_bases.insert(key.base);
+        if ownership_moved || new_base {
+            LOOKUP_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
+            gpu_images_changed();
+            base_gen(key.base).fetch_add(1, std::sync::atomic::Ordering::Release);
+        }
+        if let Some(base) = p.stencil_base {
+            let old = self.stencil_of.insert(base, key);
+            if old != Some(key) {
+                self.revoke_owners(old, key);
+                LOOKUP_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
+                gpu_images_changed();
+                self.gpu_bases.insert(base);
+                base_gen(base).fetch_add(1, std::sync::atomic::Ordering::Release);
+            }
+        }
+        match p.meta {
+            Some((base, clear, bind_frame)) => {
+                mark_note_pages(base, 4);
+                self.meta_now.insert(key, (base, bind_frame));
+                if self.set_meta_owner(base, key, clear) {
+                    self.note_gen += 1;
+                    NOTE_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
+                }
+            }
+            None => {
+                self.meta_now.insert(key, (0, frame));
+            }
+        }
+        if p.take_clear {
+            self.pending_clears.remove(&key);
+            self.pending_change += 1;
+            self.note_gen += 1;
+            NOTE_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
+        }
+        self.index_owned(key);
     }
 
     fn map_remove(&mut self, key: &ImageKey) -> Option<Image> {

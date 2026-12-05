@@ -2094,7 +2094,7 @@ static INCARNATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64:
 
 fn issue_backing_id(counter: &std::sync::atomic::AtomicU64) -> Result<u64, BackingRefusal> {
     use std::sync::atomic::Ordering::Relaxed;
-    counter.fetch_update(Relaxed, Relaxed, |n| (n != u64::MAX).then(|| n + 1)).map_err(|_| BackingRefusal::IdExhausted)
+    counter.try_update(Relaxed, Relaxed, |n| (n != u64::MAX).then(|| n + 1)).map_err(|_| BackingRefusal::IdExhausted)
 }
 
 fn backing_id() -> Result<u64, BackingRefusal> {

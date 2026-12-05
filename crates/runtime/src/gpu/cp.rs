@@ -4356,10 +4356,14 @@ impl Cp {
                 return Some(cur);
             }
             let h = f.rd(cur);
-            if BOUNDED && !planner_packet_fits(cur, to, h) { return Some(cur); }
+            if BOUNDED && !planner_packet_fits(cur, to, h) {
+                self.native_span_unchecked(cur);
+                return Some(cur);
+            }
             match h >> 30 {
                 3 => {}
                 2 => {
+                    self.native_span_unchecked(cur);
                     if obs::history(obs::group::LOWER) {
                         Self::observe_packet_disposition(cur, 1, h.into(), obs::U, obs::code::disposition::SKIPPED);
                     }
@@ -4367,6 +4371,7 @@ impl Cp {
                     continue;
                 }
                 _ => {
+                    self.native_span_unchecked(cur);
                     if obs::history(obs::group::LOWER) {
                         Self::observe_packet_disposition(cur, 1, h.into(), obs::U, obs::code::disposition::INVALID);
                     }
@@ -4376,6 +4381,7 @@ impl Cp {
             let count = (h >> 16) & 0x3FFF;
             let opcode = (h >> 8) & 0xFF;
             if count == 0x3FFF {
+                self.native_span_unchecked(cur);
                 if obs::history(obs::group::LOWER) {
                     Self::observe_packet_disposition(cur, 1, h.into(), obs::U, obs::code::disposition::SKIPPED);
                 }
@@ -4396,6 +4402,7 @@ impl Cp {
             // take otherwise: events, acquires, and WRITE_DATA to registers.)
             let through = self.core2_seg && !self.compute && next <= to && valid(cur, 4 * (n + 1)) && (matches!(opcode, op::EVENT_WRITE | op::ACQUIRE_MEM) || (opcode == op::WRITE_DATA && (f.rd(cur + 4) >> 8) & 0xF == 0));
             if next > to || !valid(cur, 4 * (n + 1)) || !(is_command(opcode) || is_state(opcode) || opcode == op::NOP || par_event(opcode, self.compute) || kept || multi || crossed || through) {
+                self.native_span_unchecked(cur);
                 if obs::history(obs::group::LOWER) {
                     let reason = if next > to || !valid(cur, 4 * (n + 1)) { obs::code::disposition::TRUNCATED } else { obs::code::disposition::SKIPPED };
                     Self::observe_packet_disposition(cur, n + 1, h.into(), Self::observe_kind(opcode), reason);
@@ -4418,6 +4425,7 @@ impl Cp {
             if self.core2_seg && opcode == op::RELEASE_MEM && !self.compute {
                 let c = p(1);
                 if matches!((c >> 29) & 7, 3 | 4) && matches!((c >> 24) & 7, 0 | 3) {
+                    self.native_span_unchecked(cur);
                     if let Some(e) = self.exec.as_mut() {
                         e.note_sync();
                     }
@@ -4434,6 +4442,7 @@ impl Cp {
             // A timestamp or label wait the run holds (`run_pass`); else it
             // and the rest go to the main command processor.
             if kept {
+                self.native_span_unchecked(cur);
                 let ok = if obs::history(obs::group::LOWER) {
                     let kind = Self::observe_kind(opcode);
                     let packet = obs::lower::packet(cur, n + 1, h.into(), kind);
@@ -9141,29 +9150,34 @@ impl Cp {
     /// C2-W: a state packet the open native span owns is skipped here and held in the span's record.
     /// One it does not expect hands back what the span holds, in order, and runs old with the rest.
     /// What the old core then runs inside the range is D1's (`native_span_old`): a skipped packet never gets there.
-    fn native_span_skip(&mut self, at: u64, h: u32, private: bool) -> bool {
-        use super::native_pass::direct::span::{Op, Own, census_space};
-        if at >= self.native_span.lo && !self.native_span.broken {
-            match self.native_span.own(at, h) {
-                Own::No => {}
-                Own::Yes(index) => {
-                    // (The setters census still sees the writes: it reads the record, no guest memory, no CP state.)
-                    if let Some(census) = census_space(h).and_then(|space| self.setter_packet(space)) {
-                        for write in self.native_span.writes_of(index) {
-                            if let Op::Reg { space, index, value } = *write { census.write(space, index, value); }
-                        }
+    fn native_span_skip(&mut self, at: u64, h: u32, n: u64, p: &dyn Fn(u64) -> u32) -> bool {
+        use super::native_pass::direct::span::{Fetch, Op, Own, census_space};
+        match self.native_span.own_fetch(at, Fetch { header: h, len: n, payload: p }) {
+            Own::No => {}
+            Own::Yes(index) => {
+                if let Some(census) = census_space(h).and_then(|space| self.setter_packet(space)) {
+                    for write in self.native_span.writes_of(index) {
+                        if let Op::Reg { space, index, value } = *write { census.write(space, index, value); }
                     }
-                    return true;
                 }
-                // The range stays open (the part ends at its next member), so the classifier sees this packet too.
-                Own::Differs => {
-                    self.native_span.break_here();
-                    let _ = C3Port::hand_back(self, false);
-                }
+                return true;
             }
+            Own::Differs => self.native_span_failed(Refusal::SpanStateDiffers),
+            Own::Unchecked => self.native_span_failed(Refusal::PacketConsumedUnchecked),
         }
-        self.native_span_old(at, h, private);
+        self.native_span_old(at, h, (h >> 8) & 0xff == op::NOP && n >= 2 && p(0) == DS_MAGIC);
         false
+    }
+
+    fn native_span_unchecked(&mut self, at: u64) {
+        if self.native_span.unchecked(at) { self.native_span_failed(Refusal::PacketConsumedUnchecked); }
+    }
+
+    fn native_span_failed(&mut self, reason: Refusal) {
+        self.native_span.break_with(reason);
+        if !super::native_pass::packet::span_fault(self, reason) {
+            let _ = C3Port::hand_back(self, false);
+        }
     }
 
     /// C3: a chunk ends with a span open (a late hand-back): what it holds goes to the CP before the chunk's state is read.
@@ -10637,7 +10651,8 @@ impl Cp {
                 if c2_end == u64::MAX { return Flow::Next; }
                 if c2_end != 0 {
                     use super::native_pass::direct::part::RuntimeRoute;
-                    match super::native_pass::packet::issue_native(at, c2_end, !self.main_gfx, (self.chunk_cmds == 0, self as &mut dyn C3Port)) {
+                    let fetch = super::native_pass::direct::span::Fetch { header: h, len: n, payload: p };
+                    match super::native_pass::packet::issue_native(at, c2_end, !self.main_gfx, (self.chunk_cmds == 0, self as &mut dyn C3Port, fetch)) {
                         RuntimeRoute::Old => self.native_span.note_old_draw(at),
                         RuntimeRoute::Issued => {
                             super::native_pass::packet::c2_given_up();

@@ -37,7 +37,7 @@ pub enum Outcome {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct IndexBinding {
+pub(in crate::gpu::native_pass) struct IndexBinding {
     pub buffer: vk::Buffer,
     pub offset: u64,
     pub format: vk::IndexType,
@@ -269,7 +269,7 @@ impl<F: FnOnce()> Sink for DeferSink<'_, F> {
     }
 }
 
-pub(super) struct PreparedRun {
+pub(in crate::gpu::native_pass) struct PreparedRun {
     shaders: GraphicsShaders,
     layout: vk::PipelineLayout,
     descriptors: Descriptors,
@@ -280,7 +280,7 @@ pub(super) struct PreparedRun {
 impl PreparedRun {
     /// A run's bindings: its shader objects and pipeline layout, its push descriptors, the SGPR block offsets
     /// (in words, from the part's block base) of its two stages, and its index binding.
-    pub(super) fn new(shaders: GraphicsShaders, layout: vk::PipelineLayout, descriptors: Descriptors,
+    pub(in crate::gpu::native_pass) fn new(shaders: GraphicsShaders, layout: vk::PipelineLayout, descriptors: Descriptors,
         relative_bases: [u32; 2], index: IndexBinding,
     ) -> Self {
         Self { shaders, layout, descriptors, relative_bases, index }
@@ -344,26 +344,26 @@ struct PartRun {
 /// block they share. It builds the sink over the executor's command buffer for each member and records nothing
 /// but what `PartEmitter::issue` records: a run's first member binds (shaders, state, descriptors, push
 /// constants, index), every other member of the run only draws.
-pub(super) struct PartRecorder {
+pub(in crate::gpu::native_pass) struct PartRecorder {
     emitter: PartEmitter,
     runs: Vec<PartRun>,
     uploaded: Uploaded,
 }
 
 impl PartRecorder {
-    pub(super) fn new(caps: Capabilities) -> Self {
+    pub(in crate::gpu::native_pass) fn new(caps: Capabilities) -> Self {
         Self { emitter: PartEmitter::new(caps), runs: Vec::new(), uploaded: Uploaded::default() }
     }
 
     /// A new part over the SGPR block `uploaded`: no runs, nothing bound. The run list keeps its capacity.
-    pub(super) fn start(&mut self, uploaded: Uploaded) {
+    pub(in crate::gpu::native_pass) fn start(&mut self, uploaded: Uploaded) {
         self.runs.clear();
         self.uploaded = uploaded;
         self.emitter.reset();
     }
 
     /// The next run of the part, with the graphics state its first member binds.
-    pub(super) fn push(&mut self, state: State, run: PreparedRun) { self.runs.push(PartRun { state, run }); }
+    pub(in crate::gpu::native_pass) fn push(&mut self, state: State, run: PreparedRun) { self.runs.push(PartRun { state, run }); }
 
     /// Records member `draw` of run `run` into `cb`: false, and nothing recorded, for a run the part does not have.
     ///

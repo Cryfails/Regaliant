@@ -69,6 +69,7 @@ refusals! {
     WitnessAbsent => "witness_absent", PacketConsumedUnchecked => "packet_consumed_unchecked",
     NumInstancesZero => "num_instances_zero", InstanceSlotReadDiffers => "instance_slot_read_differs",
     DrawInitiatorUnsupported => "draw_initiator_unsupported",
+    DrawLocationUnread => "draw_location_unread", DrawLocationDiffers => "draw_location_differs",
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -370,8 +371,7 @@ impl ProgramFacts {
     pub(in crate::gpu) const UNKNOWN: Self = Self { cpu_args: None, uses_base_word: None };
 }
 
-/// A member as the sealed walk holds it. The packet's location word is assumed 0 (Agc names no
-/// locations); the live word is compared at the claim.
+/// A member as the sealed walk holds it. The stage fallback is separate from the DRAW location.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(in crate::gpu) struct ShMember {
     pub record: [u32; 5],
@@ -426,10 +426,31 @@ impl ShSource for Frozen<'_> {
 pub(in crate::gpu) fn sh_decide(
     g: &ShGlobals, facts: ProgramFacts, m: &ShMember,
 ) -> Result<[Option<(u32, u32)>; 2], ShStop> {
+    sh_decide_inner(g, facts, m, 0)
+}
+
+pub(in crate::gpu::native_pass) fn instance_location(packed: u32, fallback: u32) -> u32 {
+    match packed >> 16 { 0 => fallback, location => location }
+}
+
+pub(in crate::gpu::native_pass) fn sh_decide_at(
+    g: &ShGlobals, facts: ProgramFacts, m: &ShMember, packed: u32,
+) -> Result<[Option<(u32, u32)>; 2], ShStop> {
+    let vertex = packed & 0xffff;
+    let instance = instance_location(packed, m.inst_loc);
+    if ![vertex, instance].into_iter().all(|slot| slot == 0 || (GS_USER_DATA..GS_USER_DATA + 32).contains(&slot)) {
+        return Err(ShStop::Unknown);
+    }
+    sh_decide_inner(g, facts, m, packed)
+}
+
+fn sh_decide_inner(g: &ShGlobals, facts: ProgramFacts, m: &ShMember, packed: u32) -> Result<[Option<(u32, u32)>; 2], ShStop> {
+    let vertex = packed & 0xffff;
+    let instance = instance_location(packed, m.inst_loc);
     let (base, count, bits) = m.index;
     let size = match bits / 8 { 2 => Some(2), 4 => Some(4), _ => None };
     let s = Frozen { g, facts, index: (size, count, base), unknown: std::cell::Cell::new(false) };
-    let card = card_check(&s, true, 0, m.inst_loc, m.rec_addr, 20);
+    let card = card_check(&s, true, vertex, instance, m.rec_addr, 20);
     if s.unknown.get() { return Err(ShStop::Unknown); }
     let path = match card {
         Ok(_) => DrawShPath::Card,
@@ -440,7 +461,7 @@ pub(in crate::gpu) fn sh_decide(
             if (count != 0 && w[2] as u64 + w[0] as u64 > count as u64) || size.is_none() {
                 return Err(ShStop::IndexBounds);
             }
-            let ok = base_ok(&s, 0, m.inst_loc);
+            let ok = base_ok(&s, vertex, instance);
             if s.unknown.get() { return Err(ShStop::Unknown); }
             if !ok {
                 DrawShPath::Cpu
@@ -453,7 +474,7 @@ pub(in crate::gpu) fn sh_decide(
             }
         }
     };
-    Ok(sh_writes(path, 0, m.inst_loc, m.record))
+    Ok(sh_writes(path, packed, m.inst_loc, m.record))
 }
 
 /// Commands a native part of `members` members can record: the 72 of the
@@ -618,7 +639,8 @@ pub(in crate::gpu) trait C3Port {
     /// The globals of the old arm's path predicates, read now.
     fn sh_globals(&mut self) -> ShGlobals;
     /// The location word (BASE_VTX_LOC, START_INST_LOC) of the DRAW packet at `at`.
-    fn live_location(&mut self, at: u64) -> u32;
+    fn fetched_location(&mut self, at: u64, fetch: Option<super::span::Fetch<'_>>) -> Option<u32>;
+    fn native_executor(&self) -> Option<&crate::gpu::exec::Exec> { None }
     /// Takes the rendering instance for a depth-only native draw with these per-aspect writes.
     fn claim_rendering(&mut self, uses: &NativeUses<'_>, writes: [bool; 2]) -> Result<Claimed, Stopped>;
     /// Batch, command buffer, rendering instance and target as they stand now.
@@ -632,7 +654,7 @@ pub(in crate::gpu) trait C3Port {
     fn live_reg(&mut self, space: crate::gpu::cp::Space, index: u32) -> u32;
     // C2W.35 supplies the validity-aware witness. A zero from live_reg is
     // insufficient because the CP can return it for an unwritten entry.
-    fn checked_state_word(&mut self, _at: u64, _word: StateWord) -> Option<u32> { None }
+    fn checked_state_word(&self, _at: u64, _word: StateWord) -> Option<u32> { None }
     /// The span met a state packet it did not expect: the part must end at its next member.
     fn span_broken(&mut self) -> bool;
     /// The recording ends before the part's last member: the span's range ends at `hi`, the DRAW of the

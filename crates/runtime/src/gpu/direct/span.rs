@@ -36,6 +36,7 @@ pub(in crate::gpu) enum Own {
     Yes(usize),
     /// A state packet the record does not expect here.
     Differs,
+    DrawLocation(Refusal),
     Unchecked,
 }
 
@@ -45,6 +46,13 @@ pub(in crate::gpu) struct Fetch<'a> {
     pub header: u32,
     pub len: u64,
     pub payload: &'a dyn Fn(u64) -> u32,
+}
+
+impl Fetch<'_> {
+    pub(in crate::gpu) fn draw_location(self) -> Option<u32> {
+        (self.len == 4 && self.header == crate::hle::libs::agc::pm4_hdr(op::DRAW_INDEX_INDIRECT, 4, false))
+            .then(|| (self.payload)(1))
+    }
 }
 
 /// A sequence taken from the accepted hash scan. Offsets index every packet
@@ -83,22 +91,26 @@ impl PacketSeal {
         Some(Self { generation, start, words: words.into_boxed_slice(), offsets: offsets.into_boxed_slice() })
     }
 
-    fn ordinal(&self, at: u64) -> Option<usize> {
+    pub(in crate::gpu::native_pass) fn ordinal(&self, at: u64) -> Option<usize> {
         let distance = at.checked_sub(self.start)?;
         if distance & 3 != 0 { return None; }
         self.offsets.binary_search(&u32::try_from(distance / 4).ok()?).ok()
             .filter(|&ordinal| ordinal + 1 < self.offsets.len())
     }
 
-    fn packet(&self, ordinal: usize) -> Option<(u64, &[u32])> {
+    pub(in crate::gpu::native_pass) fn packet(&self, ordinal: usize) -> Option<(u64, &[u32])> {
         let start = *self.offsets.get(ordinal)? as usize;
         let end = *self.offsets.get(ordinal + 1)? as usize;
         Some((self.start + 4 * start as u64, &self.words[start..end]))
     }
 
     pub fn draw_payload(&self, at: u64) -> Option<&[u32]> {
-        let (_, words) = self.packet(self.ordinal(at)?)?;
-        (words.len() == 5 && words[0] == crate::hle::libs::agc::pm4_hdr(op::DRAW_INDEX_INDIRECT, 4, false))
+        self.member_payload(self.ordinal(at)?, at)
+    }
+
+    pub(in crate::gpu::native_pass) fn member_payload(&self, ordinal: usize, at: u64) -> Option<&[u32]> {
+        let (address, words) = self.packet(ordinal)?;
+        (address == at && words.len() == 5 && words[0] == crate::hle::libs::agc::pm4_hdr(op::DRAW_INDEX_INDIRECT, 4, false))
             .then_some(&words[1..])
     }
 
@@ -206,8 +218,55 @@ pub(in crate::gpu) struct SpanRecord {
     pub broken: bool,
     proof: Option<Arc<PacketSeal>>,
     packet_next: usize,
+    program_words: bool,
     fault: Option<Refusal>,
     counts: Counts,
+}
+
+/// Last proved register writes at a run boundary. Each pass scans the
+/// ordered operations once, including earlier DRAWs' exact SH actions.
+pub(in crate::gpu::native_pass) struct BoundaryWords<'a> {
+    ops: &'a [Op],
+    cursor: usize,
+    at: Option<u64>,
+    sh: [Option<u32>; 0xca],
+    ctx: [Option<u32>; 0x300],
+}
+
+impl BoundaryWords<'_> {
+    pub(in crate::gpu::native_pass) fn before_draw(&mut self, at: u64, space: Space, index: u32) -> Option<u32> {
+        if self.at.is_some_and(|previous| at < previous) {
+            self.at = None;
+            self.cursor = 0;
+            self.sh.fill(None);
+            self.ctx.fill(None);
+        }
+        if self.at != Some(at) {
+            loop {
+                match *self.ops.get(self.cursor)? {
+                    Op::Draw { at: boundary, .. } if boundary == at => { self.at = Some(at); break; }
+                    Op::Draw { sh, .. } => for (slot, value) in sh.into_iter().flatten() {
+                        if let Some(word) = self.sh.get_mut(slot as usize) { *word = Some(value); }
+                    },
+                    Op::Reg { space, index, value } => {
+                        let word = match space {
+                            Space::Sh => self.sh.get_mut(index as usize),
+                            Space::Ctx => self.ctx.get_mut(index as usize),
+                            Space::Uc => None,
+                        };
+                        if let Some(word) = word { *word = Some(value); }
+                    }
+                    _ => {}
+                }
+                self.cursor += 1;
+            }
+        }
+        match space {
+            Space::Sh => self.sh.get(index as usize).copied().flatten(),
+            Space::Ctx => self.ctx.get(index as usize).copied().flatten(),
+            Space::Uc => None,
+        }
+    }
 }
 
 /// The state packets a span can own, by header: the opcodes the census admits between members.
@@ -259,6 +318,10 @@ impl SpanRecord {
     /// A staged range exists (or the span is open).
     pub(in crate::gpu) fn staged(&self) -> bool { self.hi != 0 }
 
+    pub(in crate::gpu::native_pass) fn witnesses(&self) -> BoundaryWords<'_> {
+        BoundaryWords { ops: &self.ops, cursor: 0, at: None, sh: [None; 0xca], ctx: [None; 0x300] }
+    }
+
     /// The part's first issued member is the DRAW at `at`: the span starts after it. Entries before
     /// that member are not the span's. False when no member has that address (the span stays closed).
     pub(in crate::gpu) fn open(&mut self, at: u64) -> bool {
@@ -289,7 +352,16 @@ impl SpanRecord {
     pub(in crate::gpu) fn own_fetch(&mut self, at: u64, fetch: Fetch<'_>) -> Own {
         if at < self.lo || at > self.hi || self.broken { return Own::No; }
         if let Some(proof) = &self.proof {
-            if proof.compare(self.packet_next, at, fetch).is_err() { return Own::Differs; }
+            if proof.compare(self.packet_next, at, fetch).is_err() {
+                if self.program_words && let Some(words) = proof.member_payload(self.packet_next, at) {
+                    match fetch.draw_location() {
+                        None => return Own::DrawLocation(Refusal::DrawLocationUnread),
+                        Some(location) if location != words[1] => return Own::DrawLocation(Refusal::DrawLocationDiffers),
+                        _ => {}
+                    }
+                }
+                return Own::Differs;
+            }
             let decision = self.own(at, fetch.header);
             if decision != Own::Differs { self.packet_next += 1; }
             return decision;
@@ -490,6 +562,16 @@ fn class(space: Space, index: u32) -> Class {
     }
 }
 
+// Only graphics program registers and their user data can be staged for
+// the all-run witness. Checked selectors and packet identity still apply.
+fn program_register(space: Space, index: u32) -> bool {
+    match space {
+        Space::Sh => matches!(index, 0x08..=0x09 | 0x0b..=0x2b | 0x8b..=0xab | 0xc8..=0xc9),
+        Space::Ctx => matches!(index, 0x203 | 0x1b4 | 0x1b6 | 0x1c4 | 0x1c5 | 0x2d5),
+        Space::Uc => false,
+    }
+}
+
 #[derive(Clone, Copy)]
 struct Pkt {
     op: u32,
@@ -510,6 +592,7 @@ struct Parse<'a> {
     sh: &'a [ShAction],
     reg: &'a mut dyn FnMut(Space, u32, u32) -> Result<(), Refusal>,
     checked: bool,
+    program_words: bool,
     /// The member whose DRAW comes next.
     next: usize,
     expect: u64,
@@ -581,7 +664,8 @@ impl Parse<'_> {
             if count != 3 || self.next >= self.members || (self.member)(self.next).draw != at {
                 return self.unowned(Kind::Op, code);
             }
-            self.rec.ops.push(Op::Draw { at, sh: self.sh.get(self.next).copied().unwrap_or([None; 2]), issued: false });
+            let Some(&sh) = self.sh.get(self.next) else { return self.stop(Refusal::ShActionUnknown, None); };
+            self.rec.ops.push(Op::Draw { at, sh, issued: false });
             self.next += 1;
         } else if state {
             self.rec.ops.push(Op::Packet { at, header: word, len: 0 });
@@ -666,6 +750,7 @@ impl Parse<'_> {
                     return self.stop(reason, Some((Kind::of(space), index)));
                 }
             }
+            Class::Unowned if self.program_words && program_register(space, index) => {},
             Class::Unowned => return self.unowned(Kind::of(space), index),
         }
         self.rec.ops.push(Op::Reg { space, index, value });
@@ -713,7 +798,7 @@ pub(in crate::gpu) fn stage(
     record: &mut SpanRecord, watched: bool, members: usize, member: &dyn Fn(usize) -> StageMember, sh: &[ShAction],
     reg: &mut dyn FnMut(Space, u32) -> u32, words: &mut dyn FnMut(u64, u64, &mut dyn FnMut(u64, u32) -> bool) -> bool,
 ) -> Result<(), Stop> {
-    stage_words(record, watched, members, member, sh, false,
+    stage_words(record, watched, members, member, sh, false, false,
         &mut |space, index, expected| if reg(space, index) == expected { Ok(()) } else { Err(Refusal::SpanTargetChanged) },
         words)
 }
@@ -721,6 +806,14 @@ pub(in crate::gpu) fn stage(
 pub(in crate::gpu) fn stage_sealed(
     record: &mut SpanRecord, watched: bool, members: usize, member: &dyn Fn(usize) -> StageMember, sh: &[ShAction],
     reg: &mut dyn FnMut(Space, u32, u32) -> Result<(), Refusal>, proof: Arc<PacketSeal>,
+) -> Result<(), Stop> {
+    stage_ordered(record, watched, members, member, sh, reg, proof, false)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(in crate::gpu::native_pass) fn stage_ordered(
+    record: &mut SpanRecord, watched: bool, members: usize, member: &dyn Fn(usize) -> StageMember, sh: &[ShAction],
+    reg: &mut dyn FnMut(Space, u32, u32) -> Result<(), Refusal>, proof: Arc<PacketSeal>, program_words: bool,
 ) -> Result<(), Stop> {
     record.clear();
     let unread = Stop { reason: Refusal::SpanStateUnread, what: None };
@@ -730,20 +823,21 @@ pub(in crate::gpu) fn stage_sealed(
     if proof.packet(ordinal).is_none_or(|(_, words)| words.len() != 5
         || words[0] != crate::hle::libs::agc::pm4_hdr(op::DRAW_INDEX_INDIRECT, 4, false))
     { return Err(unread); }
-    stage_words(record, watched, members, member, sh, true, reg, &mut |_, _, visit| {
+    stage_words(record, watched, members, member, sh, true, program_words, reg, &mut |_, _, visit| {
         for (i, &word) in words.iter().enumerate().skip(5) {
             if !visit(first + 4 * i as u64, word) { break; }
         }
         true
     })?;
     record.packet_next = ordinal;
+    record.program_words = program_words;
     record.proof = Some(proof);
     Ok(())
 }
 
 fn stage_words(
     record: &mut SpanRecord, watched: bool, members: usize, member: &dyn Fn(usize) -> StageMember, sh: &[ShAction],
-    checked: bool, reg: &mut dyn FnMut(Space, u32, u32) -> Result<(), Refusal>,
+    checked: bool, program_words: bool, reg: &mut dyn FnMut(Space, u32, u32) -> Result<(), Refusal>,
     words: &mut dyn FnMut(u64, u64, &mut dyn FnMut(u64, u32) -> bool) -> bool,
 ) -> Result<(), Stop> {
     record.clear();
@@ -755,7 +849,7 @@ fn stage_words(
     record.hi = last;
     if members > 1 {
         let (start, end) = (first + 20, last + 20);
-        let mut parse = Parse { rec: &mut *record, members, member, sh, reg, checked, next: 1, expect: start, pkt: None, err: None };
+        let mut parse = Parse { rec: &mut *record, members, member, sh, reg, checked, program_words, next: 1, expect: start, pkt: None, err: None };
         let read = words(start, end, &mut |at, word| parse.visit(at, word));
         let result = match parse.err.take() {
             // A refusal found while reading outranks a read that failed after it.
@@ -890,6 +984,29 @@ mod tests {
         assert_eq!(record.unapplied().iter().filter(|op| matches!(op, Op::IndexCount(100) | Op::Instances(3) | Op::Draw { issued: true, .. })).count(), 4);
         record.mark_applied();
         assert!(record.unapplied().is_empty());
+    }
+
+    #[test]
+    fn c2w_38_a_changed_high_half_is_refused_at_consumption() {
+        let layout = layout(&[set(op::SET_SH_REG, 0x8b, &[0x6000_0002])], &[]);
+        let [a, b, c] = layout.draws;
+        let mut record = SpanRecord::default();
+        assert!(stage_ordered(&mut record, true, 3, &members(layout.draws), &SH,
+            &mut |_, _, _| panic!("program writes witness the later run"), seal(&layout), true).is_ok());
+        let mut words = record.witnesses();
+        assert_eq!(words.before_draw(a, Space::Sh, 0x8b), None);
+        assert_eq!(words.before_draw(b, Space::Sh, 0x8b), Some(0x6000_0002));
+        assert_eq!(words.before_draw(a, Space::Sh, 0x8b), None);
+        assert!(record.open(a));
+        let program = set(op::SET_SH_REG, 0x8b, &[0x6000_0002]);
+        assert!(matches!(consume(&mut record, a + 20, &program), Own::Yes(_)));
+        assert_eq!(consume(&mut record, b, &draw()), Own::No);
+        let cursor = record.cursor();
+        let mut changed = draw();
+        changed[2] = 0x0091_0000;
+        assert_eq!(consume(&mut record, c, &changed), Own::DrawLocation(Refusal::DrawLocationDiffers));
+        assert_eq!(record.cursor(), cursor);
+        assert_eq!(record.take_counts().packets_owned, 1);
     }
 
     #[test]

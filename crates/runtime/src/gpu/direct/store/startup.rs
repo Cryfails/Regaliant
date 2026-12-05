@@ -499,6 +499,11 @@ impl NativeStore {
         self.lowered.get(usize::from(handle)).map(|result| result.as_ref().map_err(|refusal| *refusal))
     }
 
+    pub(in crate::gpu::native_pass) fn binding_layout(&self, handle: u16) -> Option<(&Spec, Option<&Spec>, &[Binding])> {
+        let ready = self.programs.get(self.handles.get(usize::from(handle))?)?;
+        Some((&ready.vs_spec, ready.ps_spec.as_ref(), &ready.bindings))
+    }
+
     pub(in crate::gpu::native_pass) fn resource_plan(&self, handle: u16) -> Option<SavedPlan<'_>> {
         let ready = self.programs.get(self.handles.get(usize::from(handle))?)?;
         let vertex = SavedStagePlan {

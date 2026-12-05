@@ -15,6 +15,8 @@ const MAX_ROWS: usize = 512;
 const MAX_OPEN: usize = 128;
 const MAX_PENDING: usize = 32_768;
 const MAX_BATCH_SAMPLES: usize = MAX_PENDING;
+// The only Spot shader pair that binds no image or sampler (KB rperf-r365).
+const PAIR_22D: (u64, u64) = (0x22d250101b38605c, 0x45295a6ac80f2c33);
 const CALLERS: [u32; 6] = [0xa13025, 0xa1303c, 0xa1305e, 0xa1307f, 0xa1309c, 0xa130bc];
 
 static BOOT: OnceLock<bool> = OnceLock::new();
@@ -199,9 +201,36 @@ struct PassBatches {
     closed: bool,
     issued: usize,
     samples: Vec<(u64, BatchSpan)>,
+    // Draws whose pair was proven by a receipt: the 22d pair, or any other pair.
+    // A draw with no proven pair counts as unresolved.
+    pair22d: usize,
+    other: usize,
+    unresolved: usize,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum PassMix { All22d, Mixed, None, Unresolved }
+
 impl PassBatches {
+    fn tally(&mut self, class: PairClass) {
+        match class {
+            PairClass::Pair22d => self.pair22d += 1,
+            PairClass::Other => self.other += 1,
+            PairClass::Unresolved => self.unresolved += 1,
+        }
+    }
+
+    // Unresolved unless the pass closed and every issued draw has a proven pair.
+    // A closed pass with no 22d draw (including one with no draws) is `None`.
+    fn mix(&self) -> PassMix {
+        if !self.closed || self.unresolved != 0 || self.issued != self.pair22d + self.other { return PassMix::Unresolved; }
+        match (self.pair22d, self.other) {
+            (0, _) => PassMix::None,
+            (_, 0) => PassMix::All22d,
+            _ => PassMix::Mixed,
+        }
+    }
+
     fn crossings(&mut self) -> Option<u64> {
         if !self.closed || self.issued != self.samples.len() { return None; }
         // Parallel recorders can settle the encoder's packets out of issue order.
@@ -234,6 +263,9 @@ struct Draw {
     records: u32,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum PairClass { Pair22d, Other, Unresolved }
+
 #[derive(Clone, Copy, Debug, Default, Eq, Ord, PartialEq, PartialOrd)]
 struct Pair {
     id: Option<u64>,
@@ -241,6 +273,13 @@ struct Pair {
     ps: Option<u64>,
     store: StoreState,
     reason: &'static str,
+}
+
+impl Pair {
+    // The class of a pair that `identify` read from a receipt.
+    fn proven_class(&self) -> PairClass {
+        if (self.vs, self.ps) == (Some(PAIR_22D.0), Some(PAIR_22D.1)) { PairClass::Pair22d } else { PairClass::Other }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -444,8 +483,15 @@ impl Window {
         Pair { vs: hash(programs[0]), ps: hash(programs[1]), reason, ..Pair::default() }
     }
 
+    // Count a draw into its pass. Only a pair read through `identify` is proven.
+    fn tally(&mut self, batch_pass: Option<usize>, class: PairClass) {
+        if let Some(index) = batch_pass { self.batch_passes[index].tally(class); }
+    }
+
     fn render(&mut self, label: &str, view: u64, out: &mut String) {
         for (_, pending) in std::mem::take(&mut self.pending) {
+            // The vs and ps here are code hashes, not receipt reads.
+            self.tally(pending.batch_pass, PairClass::Unresolved);
             let reason = if pending.claimed { "recorder_unsettled" }
                 else if pending.draw.import == "DrawIndexMultiInstanced" { "unsupported_draw_form" }
                 else { "packet_not_recorded" };
@@ -466,6 +512,13 @@ impl Window {
         let batches_unread = opened - batches_crossed.iter().sum::<u64>();
         let [zero, one, many] = batches_crossed;
         let _ = writeln!(out, "NPASS SPOT_PASS label={label} view={view} opened={opened} closed={closed} unclosed={unclosed} orphan_close={orphan_close} flips={flips} pass_flips={pass_flips} batches_crossed_max={batches_crossed_max} batches_crossed=0:{zero},1:{one},2+:{many} batches_unread={batches_unread} lead_open={lead_open} lead_close={lead_close} lead_overflow={lead_overflow} lead_close_after_cut={lead_close_after_cut}");
+        let mut mix = [0_u64; 4];
+        for pass in &self.batch_passes { mix[pass.mix() as usize] += 1; }
+        // A pass opened past the MAX_BATCH_SAMPLES cap has no counters at all.
+        mix[PassMix::Unresolved as usize] += opened - self.batch_passes.len() as u64;
+        let [all_22d, mixed, none, unresolved] = mix;
+        let passes = all_22d + mixed + none + unresolved;
+        let _ = writeln!(out, "NPASS SPOT_PASSMIX label={label} view={view} passes={passes} all_22d={all_22d} mixed={mixed} none={none} unresolved={unresolved}");
         for (&(draw, pair), &draws) in &self.rows {
             let Draw { caller, attributed, site, import, kind, masks, records } = draw;
             let form = match site {
@@ -732,11 +785,15 @@ impl Drop for Scope {
         if window.epoch != self.epoch || window.pending.get(&self.address).is_none_or(|p| p.serial != self.serial) { return; }
         let pending = window.pending.remove(&self.address).unwrap();
         window.record_batches(pending, receipt.batches);
-        let pair = match receipt {
-            Receipt { mixed: true, .. } => window.pairless(pending.programs, "multiple_record_pairs"),
-            Receipt { pair: Some(pair), incomplete: false, .. } => window.identify(pair),
-            _ => window.pairless(pending.programs, "no_p3a_receipt"),
+        let (pair, class) = match receipt {
+            Receipt { mixed: true, .. } => (window.pairless(pending.programs, "multiple_record_pairs"), PairClass::Unresolved),
+            Receipt { pair: Some(pair), incomplete: false, .. } => {
+                let pair = window.identify(pair);
+                (pair, pair.proven_class())
+            }
+            _ => (window.pairless(pending.programs, "no_p3a_receipt"), PairClass::Unresolved),
         };
+        window.tally(pending.batch_pass, class);
         window.row(pending.draw, pair);
     }
 }
@@ -1056,6 +1113,111 @@ A7 SPOTCAP_CALLER_READS view=6 reads="));
             window.rows.clear();
         }
         assert_eq!(Pair::default().store, StoreState::Unlooked);
+    }
+
+    fn passmix_row(window: &mut Window) -> String {
+        let mut out = String::new();
+        window.render("A", 6, &mut out);
+        let rows: Vec<_> = out.lines().filter(|line| line.starts_with("NPASS SPOT_PASSMIX ")).collect();
+        assert_eq!(rows.len(), 1, "{out}");
+        assert_eq!(out.lines().position(|line| line.starts_with("NPASS SPOT_PASSMIX ")),
+            out.lines().position(|line| line.starts_with("NPASS SPOT_PASS ")).map(|at| at + 1), "{out}");
+        rows[0].to_string()
+    }
+
+    // Open one pass and issue then settle one draw per class, as Scope::drop does. `close` ends it.
+    fn pass_of(window: &mut Window, key: EncoderKey, classes: &[PairClass], close: bool) {
+        window.open(key);
+        let index = window.batch_passes.len() - 1;
+        for (i, &class) in classes.iter().enumerate() {
+            let address = (index * 100 + i) as u64;
+            window.issue(address, draw(0, false, 0), [None; 2], Some(index));
+            let pending = window.pending.remove(&address).unwrap();
+            window.tally(pending.batch_pass, class);
+        }
+        if close { window.close(key); }
+    }
+
+    const P: PairClass = PairClass::Pair22d;
+    const O: PairClass = PairClass::Other;
+    const U: PairClass = PairClass::Unresolved;
+
+    #[test]
+    fn spot_passmix_counts_all_pair_mixed_and_none_passes() {
+        let mut window = Window { flip: 1, ..Default::default() };
+        pass_of(&mut window, (1, 1), &[P, P, P], true);
+        pass_of(&mut window, (1, 2), &[P, O, P], true);
+        pass_of(&mut window, (1, 3), &[O, O], true);
+        pass_of(&mut window, (1, 4), &[P], true);
+        assert_eq!(passmix_row(&mut window),
+            "NPASS SPOT_PASSMIX label=A view=6 passes=4 all_22d=2 mixed=1 none=1 unresolved=0");
+    }
+
+    #[test]
+    fn spot_passmix_a_pass_with_one_unresolved_draw_is_unresolved() {
+        let mut window = Window { flip: 1, ..Default::default() };
+        pass_of(&mut window, (1, 1), &[P, U, P], true);
+        pass_of(&mut window, (1, 2), &[O, U], true);
+        pass_of(&mut window, (1, 3), &[P, P], true);
+        assert_eq!(passmix_row(&mut window),
+            "NPASS SPOT_PASSMIX label=A view=6 passes=3 all_22d=1 mixed=0 none=0 unresolved=2");
+    }
+
+    #[test]
+    fn spot_passmix_a_draw_never_settled_leaves_its_pass_unresolved() {
+        let mut window = Window { flip: 1, ..Default::default() };
+        window.open((1, 1));
+        // Settled draw, then a draw left pending that render counts as pairless, then a reused address.
+        window.issue(1, draw(0, false, 0), [None; 2], Some(0));
+        let pending = window.pending.remove(&1).unwrap();
+        window.tally(pending.batch_pass, P);
+        window.issue(2, draw(0, false, 0), [None; 2], Some(0));
+        window.close((1, 1));
+        pass_of(&mut window, (1, 2), &[P], true);
+        window.issue(900, draw(0, false, 0), [None; 2], Some(1));
+        window.issue(900, draw(0, false, 0), [None; 2], Some(1));
+        assert_eq!(passmix_row(&mut window),
+            "NPASS SPOT_PASSMIX label=A view=6 passes=2 all_22d=0 mixed=0 none=0 unresolved=2");
+    }
+
+    #[test]
+    fn spot_passmix_a_capped_pass_with_no_batch_pass_is_unresolved() {
+        let mut window = Window { flip: 1, ..Default::default() };
+        // Fill the batch table with closed, drawless passes (each counts as none).
+        for _ in 0..MAX_BATCH_SAMPLES {
+            window.open((9, 9));
+            window.close((9, 9));
+        }
+        assert_eq!(window.batch_passes.len(), MAX_BATCH_SAMPLES);
+        window.open((9, 9));
+        assert_eq!(window.open.last().unwrap().batch_pass, None);
+        window.close((9, 9));
+        // The pass past the cap has no counters, so no draw of it was proven.
+        let row = passmix_row(&mut window);
+        assert_eq!(row, format!("NPASS SPOT_PASSMIX label=A view=6 passes={} all_22d=0 mixed=0 none={MAX_BATCH_SAMPLES} unresolved=1",
+            MAX_BATCH_SAMPLES + 1));
+    }
+
+    #[test]
+    fn spot_passmix_an_unclosed_pass_is_unresolved_and_a_drawless_closed_pass_is_none() {
+        let mut window = Window { flip: 1, ..Default::default() };
+        pass_of(&mut window, (1, 1), &[P, P], false);
+        pass_of(&mut window, (1, 2), &[], true);
+        // Opened again with the same key before closing: the first pass never closes.
+        pass_of(&mut window, (1, 3), &[P], false);
+        pass_of(&mut window, (1, 3), &[P], true);
+        assert_eq!(passmix_row(&mut window),
+            "NPASS SPOT_PASSMIX label=A view=6 passes=4 all_22d=1 mixed=0 none=1 unresolved=2");
+    }
+
+    #[test]
+    fn spot_passmix_classifies_a_proven_pair_only_by_both_hashes() {
+        let pair = |vs, ps| Pair { vs, ps, reason: "-", ..Pair::default() };
+        assert_eq!(pair(Some(PAIR_22D.0), Some(PAIR_22D.1)).proven_class(), P);
+        assert_eq!(pair(Some(PAIR_22D.0), Some(1)).proven_class(), O);
+        assert_eq!(pair(Some(1), Some(PAIR_22D.1)).proven_class(), O);
+        assert_eq!(pair(Some(PAIR_22D.0), None).proven_class(), O);
+        assert_eq!(pair(None, None).proven_class(), O);
     }
 
     #[test]

@@ -44,7 +44,7 @@ CHECKS = {
     "total": "Draw attribution balances and overflow is zero in every window",
     "draw": "Every SPOT_DRAW has valid metadata and shader hashes and the draw counts match the totals",
     "clear": "Each view has one complete SPOT_CLEAR for caller 0xa12ef4",
-    "pairless": "Every pairless draw has an allowed reason",
+    "pairless": "Every pairless draw has an allowed reason (unsupported_draw_form or no_fragment only)",
 }
 
 
@@ -352,6 +352,7 @@ def self_test():
             form_log = form_log.replace("mask=00000000000000ff", "mask=-,0000000000000000")
         case(f"valid form {form}", data=form_log)
     case("bad form", ("draw",), data=log.replace("form=DrawIndexOffset", "form=unknown"))
+    case("unread form", ("draw",), data=log.replace("form=DrawIndexOffset", "form=-"))
     case("known zero kind and unread mask", data=log.replace("kind=2", "kind=0").replace("mask=00000000000000ff", "mask=-"))
     case("unread kind", data=log.replace("kind=2", "kind=-"))
     case("invalid kind", ("draw",), data=log.replace("kind=2", "kind=0x2"))

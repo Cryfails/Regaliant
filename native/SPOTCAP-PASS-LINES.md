@@ -4,7 +4,7 @@ At least one view opened a spot pass. Every window has matching open and close c
 
 In every window, attributed plus other equals draws in pass, the `SPOT_DRAW` counts add up to draws in pass, and overflow is zero.
 
-Every `SPOT_DRAW` identifies the caller, site, import, and draw form. The import must be nonempty and different from `-`. The form is `DrawIndexOffset`, `DrawIndexIndirectMulti`, `walk_single_mask`, `walk_dual_mask`, `model_indirect`, or `other`. A known kind is decimal and a known mask is 16 hex digits. An unread kind or selector is `-`. Dual masks report both selectors separated by a comma.
+Every `SPOT_DRAW` identifies the caller, site, import, and draw form. The import must be nonempty and different from `-`. The form is `DrawIndexOffset`, `DrawIndexIndirectMulti`, `walk_single_mask`, `walk_dual_mask`, `model_indirect`, or `other`. A known kind is decimal and a known mask is 16 hex digits. Only `kind` and `mask` may print `-`, and they do so when unread. `form` and `import` never print `-`. Dual masks report both selectors separated by a comma.
 
 A paired `SPOT_DRAW` has nonzero 16-digit hex pair, VS, and PS hashes. A pairless draw has `-` for the pair, an explicit reason, and either `-` or a nonzero 16-digit hex hash for each shader stage. The stage hashes are witnesses only. They must never be used as native shader source. Paired rows use the retained old-core P3a code hashes. Pairless fallback uses the old core's `spot_code_hash`.
 

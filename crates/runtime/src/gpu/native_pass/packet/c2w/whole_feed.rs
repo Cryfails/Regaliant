@@ -33,11 +33,11 @@
 use std::{cell::RefCell, ops::Range, sync::Arc};
 
 use super::depth_pass as dp;
-use super::whole_inputs::{Check, DpCheck, Lives, Producers, Unwired, WindowFacts, Why, root_start};
+use super::whole_inputs::{Check, DpCheck, DrawSite, Lives, Producers, Unwired, WindowFacts, WindowSite, Why, root_start};
 use crate::gpu::native_pass::{
     clip::stamp::{StampRefusal, reach::{DrawKey, PATH}, sw::{self, OwnedEmit, SetterFacts, TitleLife, life::{BindCredit, TitleChild, TitleConstruction}}},
     direct::span::consumed::Storage,
-    packet::spot::{Generation, SealWindow, SpotPassCapture},
+    packet::spot::{ColourBranch, DepthBranch, Generation, PairSlice, SealWindow, SpotPassCapture, ViewportBranch},
     sw_feed,
 };
 use crate::hle::libs::agc_cmd::op;
@@ -340,6 +340,78 @@ impl LifeSource for SevenLives<'_> {
 /// A stamp refusal as the bind's refusal: its own name.
 fn named(refusal: StampRefusal) -> Why { Why::Named(refusal.name()) }
 
+// ---------------------------------------------------------------------------------------------
+// The pair window, from the capture's own game reads
+
+/// The pair slices of the capture, each with whether the pass made the append itself. The viewport the pass emitted, the
+/// depth and companion tables and a colour table are recorded only between the pass's open hook and its bind
+/// (`spot_capture::append`: `!bind_done`), so they were appended after the setup cursor was read; the viewport a skipped
+/// emit inherits is an earlier append of the same buffer (a candidate kept from before the open).
+fn slices(capture: &SpotPassCapture) -> Vec<(&PairSlice, bool)> {
+    let mut all = Vec::with_capacity(12);
+    match &capture.viewport {
+        Some(ViewportBranch::Emitted(Some(write))) => all.push((&*write.slice, true)),
+        Some(ViewportBranch::Skipped { predecessor_candidate: Some(write) }) => all.push((&*write.slice, false)),
+        _ => {}
+    }
+    match &capture.depth {
+        Some(DepthBranch::Owner { depth, companion }) => all.extend(depth.iter().chain(companion).map(|slice| (slice, true))),
+        Some(DepthBranch::NullTemplate { depth }) => all.extend(depth.iter().map(|slice| (slice, true))),
+        _ => {}
+    }
+    for colour in capture.colours.iter().flatten() {
+        if let ColourBranch::Emitted { pairs: Some(slice), .. } = colour { all.push((slice, true)); }
+    }
+    all
+}
+
+/// The pair window of the pair load `at` (its `count` pairs from `table`) as the capture's own reads prove it, or none.
+/// Every slice the capture holds for this very block (`slice.block == at.packet`) must agree with the load and with each
+/// other, from reads the game's append made (`spot_capture::append_slice`) against the words the bind copied:
+///
+/// - the load is in the root buffer (the slice's block is an address of the root buffer), a count above zero, and the
+///   header's words are the slice's (`header_at_append`: opcode, table; its count never above the load's);
+/// - the data window is one: the same data buffer and the same `[begin, end)` in every slice, 4-aligned, with the table
+///   inside it and the data buffer's back cursor not past the table (7B's own condition for its hook window);
+/// - each slice's pairs are at their place in the table (`position == table + 8 * first_pair`, inside the count) and
+///   equal the copied words, so the table was not written between the append and the bind;
+/// - the front cursor of the append is not before the setup cursor for a pass append, and before it for an inherited
+///   one (an equal cursor cannot tell which came first: not proven).
+///
+/// The scope: `Pass` when the pass itself appended to the block (its header was patched after the setup began, the
+/// `opened_before_setup` case when the header lies before the setup cursor), `Prefix` when only earlier appends are
+/// known and the load's count is the last of them (nothing was appended since). Anything else, in particular a window
+/// the capture's reads cannot reach, and `Shared`, is none: the walk refuses `clip_stamp_block_window`.
+/// 7B's data window cross-check is made in `whole_inputs::Walk::pairs`, where the hooks and this window meet.
+pub(super) fn window_of(at: dp::Occurrence, table: u64, count: u32, site: &WindowSite<'_>) -> Option<WindowFacts> {
+    let [header, lo, hi, loaded]: [u32; 4] = site.packet.try_into().ok()?;
+    let pairs = u64::from(count);
+    if at.buffer != 0 || at.depth != 0 || count == 0 || loaded != count || site.words.len() as u64 != 2 * pairs
+        || u64::from(lo) | u64::from(hi) << 32 != table
+    { return None; }
+    let end = table.checked_add(8 * pairs)?;
+    let bind = site.setup_cursor;
+    let (mut data, mut own, mut last) = (None, false, 0);
+    for (slice, appended) in slices(site.capture).into_iter().filter(|(slice, _)| slice.block == at.packet) {
+        let [begin, finish, back] = slice.data_bounds;
+        if *data.get_or_insert((slice.data_cb, begin, finish)) != (slice.data_cb, begin, finish) { return None; }
+        let first = usize::try_from(slice.first_pair).ok()?;
+        if slice.header_at_append[..3] != [header, lo, hi] || slice.table_at_append != table
+            || slice.header_at_append[3] > count || (begin | finish | back) & 3 != 0
+            || begin == 0 || begin > back || back > table || end > finish
+            || first.checked_add(slice.pairs.len())? > count as usize
+            || slice.position != table.checked_add(8 * first as u64)?
+            || slice.pairs.iter().enumerate().any(|(i, pair)| site.words[2 * (first + i)..][..2] != pair[..])
+            || if appended { slice.front_cursor < bind } else { slice.front_cursor >= bind }
+        { return None; }
+        own |= appended;
+        last = last.max(slice.header_at_append[3]);
+    }
+    let (_, begin, finish) = data?;
+    let scope = if own { dp::PairScope::Pass } else if last == count { dp::PairScope::Prefix } else { return None };
+    Some(WindowFacts { data_bounds: begin..finish, opened_before_setup: at.packet < bind, scope })
+}
+
 pub(in crate::gpu) struct Live<T, L> {
     pub title: T,
     pub life: L,
@@ -375,15 +447,18 @@ impl<T: TitleSide, L: LifeSource> Producers for Live<T, L> {
         self.title.emit_receipt(epoch, construction.object, construction.stamp_generation, address, words).map_err(named)
     }
 
-    // 7B has no pair window or write facts to give: the names `Unwired` gave stay.
-    fn pair_window(&self, at: dp::Occurrence, table: u64, count: u32) -> Option<WindowFacts> { Unwired.pair_window(at, table, count) }
+    // The pair window is C2-W's own (`window_of`, from the capture's game reads) and so are a draw's writes
+    // (`whole_facts::draw_writes`). 7B has no prior-writes or memory-write facts to give: the names `Unwired` gave stay.
+    fn pair_window(&self, at: dp::Occurrence, table: u64, count: u32, site: &WindowSite<'_>) -> Option<WindowFacts> {
+        window_of(at, table, count, site)
+    }
 
     fn setter(&self, epoch: u64, construction: dp::Construction, block: u64, index: u32) -> Check<SetterFacts> {
         self.title.setter_receipt(epoch, construction.object, construction.stamp_generation, block, index).map_err(named)
     }
 
     fn prior_writes(&self) -> DpCheck<Vec<dp::Write>> { Unwired.prior_writes() }
-    fn draw_writes(&self, key: &DrawKey, at: dp::Occurrence) -> DpCheck<Vec<dp::Write>> { Unwired.draw_writes(key, at) }
+    fn draw_writes(&self, _: &DrawKey, at: dp::Occurrence, site: &DrawSite<'_>) -> Check<Vec<dp::Write>> { super::whole_facts::draw_writes(at, site) }
     fn memory_writes(&self, at: dp::Occurrence) -> DpCheck<Vec<dp::Write>> { Unwired.memory_writes(at) }
 
     fn bind_credit(&self, record: &Arc<dp::Record>) -> Check<Option<Box<dyn Credit>>> { self.life.credit(&self.title, record) }
@@ -596,10 +671,10 @@ mod tests {
     impl Producers for Windowed<'_> {
         fn lifetimes(&self, win: &SealWindow, capture: &SpotPassCapture) -> Check<Lives> { self.0.lifetimes(win, capture) }
         fn emit(&self, epoch: u64, c: dp::Construction, address: u64, words: &[u32]) -> Check<OwnedEmit> { self.0.emit(epoch, c, address, words) }
-        fn pair_window(&self, at: dp::Occurrence, table: u64, count: u32) -> Option<WindowFacts> { fx::proved().pair_window(at, table, count) }
+        fn pair_window(&self, at: dp::Occurrence, table: u64, count: u32, site: &WindowSite<'_>) -> Option<WindowFacts> { fx::proved().pair_window(at, table, count, site) }
         fn setter(&self, epoch: u64, c: dp::Construction, block: u64, index: u32) -> Check<SetterFacts> { self.0.setter(epoch, c, block, index) }
         fn prior_writes(&self) -> DpCheck<Vec<dp::Write>> { Ok(Vec::new()) }
-        fn draw_writes(&self, _: &DrawKey, _: dp::Occurrence) -> DpCheck<Vec<dp::Write>> { Ok(Vec::new()) }
+        fn draw_writes(&self, _: &DrawKey, _: dp::Occurrence, _: &DrawSite<'_>) -> Check<Vec<dp::Write>> { Ok(Vec::new()) }
         fn memory_writes(&self, _: dp::Occurrence) -> DpCheck<Vec<dp::Write>> { Ok(Vec::new()) }
     }
 
@@ -619,6 +694,142 @@ mod tests {
             Call::Emit(epoch, fx::CB.object, fx::CB.stamp_generation, fx::ROOT + 16),
         ]);
         assert_eq!(inputs.record.blocks()[0].generation, Storage { allocation: fx::TABLE, generation: fx::MAP_GEN, mapping: fx::STREAM.mapping, version: 1 });
+    }
+
+    // ----- round 9: the pair window from the capture's own reads (`window_of`) -----
+
+    fn at(buffer: usize, depth: u8) -> dp::Occurrence { dp::Occurrence { ordinal: 0, buffer, packet: fx::ROOT, callers: [0; PATH], depth } }
+
+    fn table_words() -> Vec<u32> { fx::pairs().iter().flatten().copied().collect() }
+
+    fn facts(window: Option<WindowFacts>) -> Option<(Range<u64>, bool, dp::PairScope)> {
+        window.map(|w| (w.data_bounds, w.opened_before_setup, w.scope))
+    }
+
+    /// The window of the load at the root (seven pairs at the fixture's table), for a capture whose viewport slice is
+    /// the fixture's, `edit`ed, emitted by the pass or (`skipped`) inherited; the setup began after the load's header.
+    fn window_with(edit: impl FnOnce(&mut PairSlice), skipped: bool) -> Option<WindowFacts> {
+        let mut slice = fx::slice();
+        edit(&mut slice);
+        let capture = fx::capture_of(slice, skipped, Vec::new());
+        window_of(at(0, 0), fx::TABLE, 7, &WindowSite { capture: &capture, setup_cursor: fx::ROOT + 16, packet: &fx::header(7), words: &table_words() })
+    }
+
+    #[test]
+    fn a_pass_append_to_the_load_proves_its_window_as_pass_scope_and_the_data_buffers_bounds() {
+        let wanted = Some((fx::TABLE..fx::TABLE + 56, true, dp::PairScope::Pass));
+        assert_eq!(facts(window_with(|_| (), false)), wanted);
+        // The window is the data buffer's own bounds as the game read them, not the table's.
+        let wide = [fx::TABLE - 0x100, fx::TABLE + 0x200, fx::TABLE - 8];
+        assert_eq!(facts(window_with(|s| s.data_bounds = wide, false)), Some((fx::TABLE - 0x100..fx::TABLE + 0x200, true, dp::PairScope::Pass)));
+        // A load opened inside the pass (its header at or after the setup cursor) was not opened before the setup.
+        let capture = fx::capture_of(fx::slice(), false, Vec::new());
+        let inside = WindowSite { capture: &capture, setup_cursor: fx::ROOT, packet: &fx::header(7), words: &table_words() };
+        assert_eq!(facts(window_of(at(0, 0), fx::TABLE, 7, &inside)), Some((fx::TABLE..fx::TABLE + 56, false, dp::PairScope::Pass)));
+        // The depth table's append to the same block agrees with the viewport's: still proven; one for another block is no
+        // part of this window; one that disagrees (another data buffer, other bounds, another word) is none.
+        let with_depth = |edit: &dyn Fn(&mut PairSlice)| {
+            let mut depth = PairSlice { first_pair: 6, position: fx::TABLE + 48, pairs: Box::new([[0x204, 1 << 26]]), ..fx::slice() };
+            edit(&mut depth);
+            let mut capture = Arc::try_unwrap(fx::capture_of(fx::slice(), false, Vec::new())).ok().expect("one owner");
+            capture.depth = Some(DepthBranch::Owner { depth: Some(depth), companion: None });
+            window_of(at(0, 0), fx::TABLE, 7, &WindowSite { capture: &capture, setup_cursor: fx::ROOT + 16, packet: &fx::header(7), words: &table_words() })
+        };
+        assert_eq!(facts(with_depth(&|_| ())), wanted);
+        assert_eq!(facts(with_depth(&|d| d.block = fx::ROOT + 0x80)), wanted);
+        assert!(with_depth(&|d| d.data_cb = 0x6008).is_none());
+        assert!(with_depth(&|d| d.data_bounds = [fx::TABLE, fx::TABLE + 64, fx::TABLE]).is_none());
+        assert!(with_depth(&|d| d.pairs[0][1] ^= 1).is_none());
+    }
+
+    #[test]
+    fn a_window_the_captures_reads_do_not_prove_is_none() {
+        let none = |name: &str, edit: &dyn Fn(&mut PairSlice)| assert!(window_with(|s| edit(s), false).is_none(), "{name}");
+        // No append of the pass to this block, or one that is not the load's: the header, the table, the count.
+        none("block elsewhere", &|s| s.block = fx::ROOT + 0x40);
+        none("table at append", &|s| s.table_at_append = fx::TABLE + 8);
+        none("header opcode", &|s| s.header_at_append[0] ^= 1);
+        none("header table", &|s| s.header_at_append[2] = 1);
+        none("count above the load's", &|s| s.header_at_append[3] = 8);
+        // The data buffer's window: the table must be inside it, aligned, past the back cursor.
+        none("window starts after the table", &|s| s.data_bounds = [fx::TABLE + 8, fx::TABLE + 56, fx::TABLE + 8]);
+        none("window ends before the table's end", &|s| s.data_bounds = [fx::TABLE, fx::TABLE + 48, fx::TABLE]);
+        none("back cursor past the table", &|s| s.data_bounds = [fx::TABLE, fx::TABLE + 56, fx::TABLE + 8]);
+        none("unaligned window", &|s| s.data_bounds = [fx::TABLE, fx::TABLE + 57, fx::TABLE]);
+        none("no window start", &|s| s.data_bounds = [0, fx::TABLE + 56, 0]);
+        // The slice's place in the table and its words against the copy.
+        none("position", &|s| s.position = fx::TABLE + 8);
+        none("first pair past the count", &|s| s.first_pair = 2);
+        none("a word differs", &|s| s.pairs[0][1] ^= 1);
+        // The append's front cursor against the setup cursor: a pass append before it, or one with an equal cursor that
+        // is inherited, cannot be told from the other order.
+        none("pass append before the setup", &|s| s.front_cursor = fx::ROOT + 8);
+        assert!(window_with(|_| (), true).is_none(), "an inherited append at the setup cursor");
+        assert!(window_with(|s| s.front_cursor = fx::ROOT + 32, true).is_none(), "an inherited append after it");
+        // The load itself: the root buffer only, a count above zero, the header's own count and table, the copied words.
+        let capture = fx::capture_of(fx::slice(), false, Vec::new());
+        let words = table_words();
+        let site = |packet: &[u32], words: &[u32]| window_of(at(0, 0), fx::TABLE, 7, &WindowSite { capture: &capture, setup_cursor: fx::ROOT + 16, packet, words });
+        assert!(site(&fx::header(7), &words).is_some());
+        assert!(site(&fx::header(6), &words).is_none(), "the packet's count is not the load's");
+        assert!(site(&fx::header(7), &words[..12]).is_none(), "the copy is not the table");
+        assert!(site(&fx::header(7)[..3], &words).is_none(), "not a four-word packet");
+        let moved = [fx::header(7)[0], fx::TABLE as u32 + 8, 0, 7];
+        assert!(site(&moved, &words).is_none(), "the table is not the packet's");
+        let site_at = |at: dp::Occurrence, table: u64, count: u32| window_of(at, table, count, &WindowSite { capture: &capture, setup_cursor: fx::ROOT + 16,
+            packet: &[fx::header(7)[0], table as u32, 0, count], words: &words[..2 * count as usize] });
+        assert!(site_at(at(0, 0), fx::TABLE, 7).is_some());
+        assert!(site_at(at(1, 0), fx::TABLE, 7).is_none(), "a child buffer");
+        assert!(site_at(at(0, 1), fx::TABLE, 7).is_none(), "below the root");
+        assert!(site_at(at(0, 0), fx::TABLE, 0).is_none(), "no pairs");
+        assert!(site_at(at(0, 0), fx::TABLE, 6).is_none(), "a count the append's header does not fit");
+    }
+
+    #[test]
+    fn an_inherited_append_proves_a_prefix_window_only_while_it_is_the_last_append() {
+        // The viewport a skipped emit inherits was appended before the pass opened; the load's count is its header's.
+        let prefix = |s: &mut PairSlice| s.front_cursor = fx::ROOT + 8;
+        assert_eq!(facts(window_with(prefix, true)), Some((fx::TABLE..fx::TABLE + 56, true, dp::PairScope::Prefix)));
+        // Something was appended after it (the load holds more pairs than that header): not known, none.
+        assert!(window_with(|s| { prefix(s); s.header_at_append[3] = 6; }, true).is_none());
+        // `Shared` is never produced.
+        for skipped in [false, true] {
+            assert_ne!(facts(window_with(prefix, skipped)).map(|(_, _, scope)| scope), Some(dp::PairScope::Shared));
+        }
+    }
+
+    /// `Live` as the bind runs it, but for the facts 7B and the owner still owe (prior and memory writes are given as
+    /// proven, a draw's writes are empty): its pair window is `Live`'s own, from the capture.
+    struct Honest<'a>(&'a Live<Fake, Source>);
+
+    impl Producers for Honest<'_> {
+        fn lifetimes(&self, win: &SealWindow, capture: &SpotPassCapture) -> Check<Lives> { self.0.lifetimes(win, capture) }
+        fn emit(&self, epoch: u64, c: dp::Construction, address: u64, words: &[u32]) -> Check<OwnedEmit> { self.0.emit(epoch, c, address, words) }
+        fn pair_window(&self, at: dp::Occurrence, table: u64, count: u32, site: &WindowSite<'_>) -> Option<WindowFacts> { self.0.pair_window(at, table, count, site) }
+        fn setter(&self, epoch: u64, c: dp::Construction, block: u64, index: u32) -> Check<SetterFacts> { self.0.setter(epoch, c, block, index) }
+        fn prior_writes(&self) -> DpCheck<Vec<dp::Write>> { Ok(Vec::new()) }
+        fn draw_writes(&self, _: &DrawKey, _: dp::Occurrence, _: &DrawSite<'_>) -> Check<Vec<dp::Write>> { Ok(Vec::new()) }
+        fn memory_writes(&self, _: dp::Occurrence) -> DpCheck<Vec<dp::Write>> { Ok(Vec::new()) }
+    }
+
+    #[test]
+    fn the_walk_over_live_takes_its_window_from_the_capture_and_refuses_the_block_window_when_it_is_not_proven() {
+        let memory = fx::Memory::new();
+        let producers = live(Fake::ok());
+        let walk = |capture: Arc<SpotPassCapture>| super::super::whole_inputs::prewalk(&fx::window(), capture, &Honest(&producers), fx::ACCEPTED,
+            &|a| memory.read(a), fx::MAP_GEN);
+        let inputs = walk(fx::capture()).ok().expect("the proven window walks");
+        let window = &inputs.record.blocks()[0].window;
+        assert_eq!((window.data_bounds.clone(), window.opened_before_setup, window.scope, window.committed_count),
+            (fx::TABLE..fx::TABLE + 56, true, dp::PairScope::Pass, 7));
+        // A data window that does not reach the table's end: the walk refuses by the existing name.
+        let short = fx::capture_of(PairSlice { data_bounds: [fx::TABLE, fx::TABLE + 48, fx::TABLE], ..fx::slice() }, false, Vec::new());
+        assert_eq!(walk(short).err(), Some("clip_stamp_block_window"));
+        // The same capture as an inherited append at the setup cursor: not proven.
+        assert_eq!(walk(fx::capture_of(fx::slice(), true, Vec::new())).err(), Some("clip_stamp_block_window"));
+        // The unwired window is still none (the producers without a capture's reads).
+        assert!(Unwired.pair_window(at(0, 0), fx::TABLE, 7, &WindowSite { capture: &fx::capture(), setup_cursor: fx::ROOT + 16,
+            packet: &fx::header(7), words: &table_words() }).is_none());
     }
 
     // ----- SevenLives: the root, the children, the credit -----
@@ -821,10 +1032,10 @@ mod tests {
     impl Producers for Credited {
         fn lifetimes(&self, win: &SealWindow, capture: &SpotPassCapture) -> Check<Lives> { self.inner.lifetimes(win, capture) }
         fn emit(&self, epoch: u64, c: dp::Construction, address: u64, words: &[u32]) -> Check<OwnedEmit> { self.inner.emit(epoch, c, address, words) }
-        fn pair_window(&self, at: dp::Occurrence, table: u64, count: u32) -> Option<WindowFacts> { self.inner.pair_window(at, table, count) }
+        fn pair_window(&self, at: dp::Occurrence, table: u64, count: u32, site: &WindowSite<'_>) -> Option<WindowFacts> { self.inner.pair_window(at, table, count, site) }
         fn setter(&self, epoch: u64, c: dp::Construction, block: u64, index: u32) -> Check<SetterFacts> { self.inner.setter(epoch, c, block, index) }
         fn prior_writes(&self) -> DpCheck<Vec<dp::Write>> { Ok(Vec::new()) }
-        fn draw_writes(&self, _: &DrawKey, _: dp::Occurrence) -> DpCheck<Vec<dp::Write>> { Ok(Vec::new()) }
+        fn draw_writes(&self, _: &DrawKey, _: dp::Occurrence, _: &DrawSite<'_>) -> Check<Vec<dp::Write>> { Ok(Vec::new()) }
         fn memory_writes(&self, _: dp::Occurrence) -> DpCheck<Vec<dp::Write>> { Ok(Vec::new()) }
         fn bind_credit(&self, record: &Arc<dp::Record>) -> Check<Option<Box<dyn Credit>>> {
             self.asked.borrow_mut().push((record.accepted(), record.pass_draws().count()));

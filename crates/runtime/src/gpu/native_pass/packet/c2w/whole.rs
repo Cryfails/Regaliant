@@ -91,8 +91,12 @@ pub(in crate::gpu) mod name {
     /// values would be live and unproven. Not a `dp::Refusal` (7B matches those exhaustively); this module's own name.
     pub const PAIR_UNCOPIED: &str = "clip_pair_uncopied_at_use";
 
-    pub const OWN: [&str; 14] = [NOT_SERIAL, NOT_CONTIGUOUS, WAIT_SIGNAL, INPUTS, CP_CHANGED, READS_UNREAD, CLAIM_LOST,
-        UNSUPPRESSIBLE, DRAW_COUNT, NO_CB, UNCLOSED, TARGET_UNPROVED, TARGET_DIFFERS, PAIR_UNCOPIED];
+    /// A draw before the viewport bind: the draw is not a pass draw, so its depth table is not the capture's and no
+    /// write list can be made for it. Not a `dp::Refusal`; this module's own name.
+    pub const DRAW_OUTSIDE: &str = "draw_writes_outside_pass";
+
+    pub const OWN: [&str; 15] = [NOT_SERIAL, NOT_CONTIGUOUS, WAIT_SIGNAL, INPUTS, CP_CHANGED, READS_UNREAD, CLAIM_LOST,
+        UNSUPPRESSIBLE, DRAW_COUNT, NO_CB, UNCLOSED, TARGET_UNPROVED, TARGET_DIFFERS, PAIR_UNCOPIED, DRAW_OUTSIDE];
 }
 
 #[derive(Default)]

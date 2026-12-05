@@ -95,7 +95,7 @@ pub(in crate::gpu) fn gate(record: &dp::Record) -> Result<(), &'static str> {
 
 /// The value of a record word, proven: the word sits in protected storage with a generation, and the protected copy
 /// holds that value at its address.
-fn proven(record: &dp::Record, word: &dp::Word) -> Option<u32> {
+pub(super) fn proven(record: &dp::Record, word: &dp::Word) -> Option<u32> {
     let storage = record.word_storage(word)?;
     if record.generation(storage) == 0 { return None; }
     let held = record.protected().get(storage)?.get(word.address, 1)?;
@@ -104,7 +104,7 @@ fn proven(record: &dp::Record, word: &dp::Word) -> Option<u32> {
 
 /// The four registers' values at one member draw, each one a proven record word (set by a SET_CONTEXT_REG packet or a
 /// pair load). None: a value no protected record word proves.
-fn member_proof(record: &dp::Record, draw: &dp::Draw) -> Option<MemberProof> {
+pub(super) fn member_proof(record: &dp::Record, draw: &dp::Draw) -> Option<MemberProof> {
     let mut values = [0u32; 4];
     for (value, (_, word)) in values.iter_mut().zip(draw.stage()) {
         *value = word.as_ref().ok().and_then(|word| proven(record, word))?;
@@ -117,7 +117,7 @@ fn member_proof(record: &dp::Record, draw: &dp::Draw) -> Option<MemberProof> {
 /// The proof that streamout and the stage modes are off at one member draw: all four values proven, else
 /// `slot_streamout_unproven`; then 0x2e5 and 0x2e6 must be 0 (`own_streamout`), and 0x290 and 0x2d5 (but for one bit)
 /// must be 0 (`own_stages`).
-fn member_off(proof: Option<MemberProof>) -> Result<(), &'static str> {
+pub(super) fn member_off(proof: Option<MemberProof>) -> Result<(), &'static str> {
     let MemberProof { so_2e5, so_2e6, stage_290, stage_2d5 } = proof.ok_or(UNPROVEN)?;
     if so_2e5 != 0 || so_2e6 != 0 { return Err(OWN_STREAMOUT); }
     if stage_290 != 0 || stage_2d5 & !STAGE_ALLOWED != 0 { return Err(OWN_STAGES); }

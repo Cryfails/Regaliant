@@ -5,7 +5,7 @@
 //! pair tables from copies read at the same moment (the command words once, each table once), so the record and the
 //! CP's walk (registers set from the copies) read the same words; the replay reads live memory. Everything the record needs that no code produces yet comes through `Producers`:
 //! the accepted-entry lifetimes (7B's title primary and store attribution), the emission and setter receipts, the pair
-//! windows and the prior writes. The live producers (`whole_feed::Live`) call 7B's `title_life`, `emit_receipt` and
+//! windows (from the capture's own reads), a draw's writes (its target's planes) and the prior writes. The live producers (`whole_feed::Live`) call 7B's `title_life`, `emit_receipt` and
 //! `setter_receipt` and give a refusal of theirs under its own name (`Why`); `Unwired` refuses by the specific name of
 //! what is missing. Neither invents a value: `clip_stamp_unmapped_entry` (no lifetime with a proven producer history),
 //! `clip_stamp_shared_writer` (no emission receipt), `clip_stamp_block_window` (no pair window) and
@@ -71,11 +71,38 @@ pub(in crate::gpu) struct Lives {
     pub items: Vec<(dp::Lifetime, Storage)>,
 }
 
-/// A pair window as the store attribution proves it (the storage is the copy's, set by `prewalk`).
+/// A pair window as the producers prove it (the live one, from the capture's own game reads: `whole_feed::window_of`). The
+/// storage is the copy's, set by `prewalk`.
 pub(in crate::gpu) struct WindowFacts {
     pub data_bounds: Range<u64>,
     pub opened_before_setup: bool,
     pub scope: dp::PairScope,
+}
+
+/// What a draw's write list is judged against (CHECK-C2W-DRAWWRITES): the accepted entry the writes belong to, the
+/// capture's own game reads, whether the draw is a dispatch, whether the builder holds it in the pass, and the context
+/// words as the builder holds them at this draw (the state `Builder::use_draw` copies into the draw).
+pub(in crate::gpu) struct DrawSite<'a> {
+    pub accepted: dp::Accepted,
+    pub capture: &'a SpotPassCapture,
+    /// A DISPATCH_DIRECT: its writes are not the target's.
+    pub dispatch: bool,
+    /// The builder's own pending command lies in the pass (`Builder::in_pass_at`).
+    pub in_pass: bool,
+    /// The value of a context register now (`Builder::card_now`, `Builder::target_now`), None when nobody set it.
+    pub word: &'a dyn Fn(u16) -> Option<u32>,
+}
+
+/// What a pair window is judged against: the capture's own game reads of the pass's setup, the cursor the setup began
+/// at, the load packet's four words and the table's words as copied at the bind.
+pub(in crate::gpu) struct WindowSite<'a> {
+    pub capture: &'a SpotPassCapture,
+    /// The checked cursor before the setup bind (`SealWindow::bind`).
+    pub setup_cursor: u64,
+    /// The load packet's words: header, table low, table high, count.
+    pub packet: &'a [u32],
+    /// The table's `2 * count` dwords as copied at the bind (empty for a load with no pairs).
+    pub words: &'a [u32],
 }
 
 /// The sources of everything the record needs that is not a guest word read at the bind.
@@ -86,16 +113,18 @@ pub(in crate::gpu) trait Producers {
     /// The emission receipt of the packet at `address` (its bytes are `words`) of the buffer `construction` in the epoch
     /// `epoch`, or the refusal 7B's `emit_receipt` gave, by its own name.
     fn emit(&self, epoch: u64, construction: dp::Construction, address: u64, words: &[u32]) -> Check<OwnedEmit>;
-    /// The pair window of the pair-load packet `at` over `[table, table + 8 * count)`, or none.
-    fn pair_window(&self, at: dp::Occurrence, table: u64, count: u32) -> Option<WindowFacts>;
+    /// The pair window of the pair-load packet `at` over `[table, table + 8 * count)`, or none (the walk refuses it as
+    /// `clip_stamp_block_window`).
+    fn pair_window(&self, at: dp::Occurrence, table: u64, count: u32, site: &WindowSite<'_>) -> Option<WindowFacts>;
     /// The facts of the one hook the title completed for pair `index` of the load packet `block` (buffer `construction`),
     /// or the refusal 7B's `setter_receipt` gave, by its own name. The walk adds the occurrence, and the table storage
     /// only by the H4 rule.
     fn setter(&self, epoch: u64, construction: dp::Construction, block: u64, index: u32) -> Check<SetterFacts>;
     /// Writes before the window (other submissions). The prior-writes builder is blocked: refuses by name.
     fn prior_writes(&self) -> DpCheck<Vec<dp::Write>>;
-    /// The writes of the draw or dispatch packet `at` (its key is `key`).
-    fn draw_writes(&self, key: &DrawKey, at: dp::Occurrence) -> DpCheck<Vec<dp::Write>>;
+    /// The writes of the draw or dispatch packet `at` (its key is `key`). A `Why::Dp` refusal is the draw's veto, as the
+    /// record's own; a named one aborts the walk at the draw, by its own name.
+    fn draw_writes(&self, key: &DrawKey, at: dp::Occurrence, site: &DrawSite<'_>) -> Check<Vec<dp::Write>>;
     /// The writes of the memory packet (write data, copy data, DMA) `at`.
     fn memory_writes(&self, at: dp::Occurrence) -> DpCheck<Vec<dp::Write>>;
     /// 7B's bind-time credit over the finished record, or none when the producers give none. A refusal refuses the
@@ -112,10 +141,10 @@ pub(in crate::gpu) struct Unwired;
 impl Producers for Unwired {
     fn lifetimes(&self, _: &SealWindow, _: &SpotPassCapture) -> Check<Lives> { Err(dp::Refusal::History.into()) }
     fn emit(&self, _: u64, _: dp::Construction, _: u64, _: &[u32]) -> Check<OwnedEmit> { Err(dp::Refusal::SharedWriter.into()) }
-    fn pair_window(&self, _: dp::Occurrence, _: u64, _: u32) -> Option<WindowFacts> { None }
+    fn pair_window(&self, _: dp::Occurrence, _: u64, _: u32, _: &WindowSite<'_>) -> Option<WindowFacts> { None }
     fn setter(&self, _: u64, _: dp::Construction, _: u64, _: u32) -> Check<SetterFacts> { Err(dp::Refusal::PairReceipt.into()) }
     fn prior_writes(&self) -> DpCheck<Vec<dp::Write>> { Err(dp::Refusal::WritesUnknown) }
-    fn draw_writes(&self, _: &DrawKey, _: dp::Occurrence) -> DpCheck<Vec<dp::Write>> { Err(dp::Refusal::WritesUnknown) }
+    fn draw_writes(&self, _: &DrawKey, _: dp::Occurrence, _: &DrawSite<'_>) -> Check<Vec<dp::Write>> { Err(dp::Refusal::WritesUnknown.into()) }
     fn memory_writes(&self, _: dp::Occurrence) -> DpCheck<Vec<dp::Write>> { Err(dp::Refusal::WritesUnknown) }
 }
 
@@ -282,7 +311,18 @@ impl Walk<'_> {
                 op::DRAW_INDEX_2 | op::DRAW_INDEX_AUTO | op::DRAW_INDEX_OFFSET_2 | op::DISPATCH_DIRECT => {
                     let key = DrawKey { packet: occurrence.packet, sequence: self.accepted.submission, entry: self.accepted.entry,
                         ordinal: *ordinal, depth: occurrence.depth, callers: occurrence.callers };
-                    let writes = self.producers.draw_writes(&key, occurrence);
+                    let writes = {
+                        let word = |register: u16| self.builder.card_now(register).or_else(|| self.builder.target_now(register)).map(|w| w.value);
+                        let site = DrawSite { accepted: self.accepted, capture: self.capture, dispatch: opcode == op::DISPATCH_DIRECT,
+                            in_pass: self.builder.in_pass_at(occurrence).unwrap_or(false), word: &word };
+                        // A refusal of the record's own is the draw's veto (as an unwired producer gave); any other name
+                        // aborts the walk at this draw.
+                        match self.producers.draw_writes(&key, occurrence, &site) {
+                            Ok(writes) => Ok(writes),
+                            Err(Why::Dp(refusal)) => Err(refusal),
+                            Err(named) => return Err(named),
+                        }
+                    };
                     self.builder.use_draw(occurrence, key, 1, writes)?;
                     *ordinal += 1;
                 }
@@ -305,7 +345,8 @@ impl Walk<'_> {
         let [_, lo, hi, count] = words.try_into().map_err(|_| dp::Refusal::PairWindow)?;
         let table = u64::from(lo) | u64::from(hi) << 32;
         if count == 0 {
-            let window = self.producers.pair_window(at, table, 0).ok_or(dp::Refusal::PairWindow)?;
+            let site = WindowSite { capture: self.capture, setup_cursor: self.setup_cursor, packet: words, words: &[] };
+            let window = self.producers.pair_window(at, table, 0, &site).ok_or(dp::Refusal::PairWindow)?;
             return Ok(self.builder.pair_window(at, dp::PairWindow { data_bounds: window.data_bounds,
                 opened_before_setup: window.opened_before_setup, scope: window.scope, storage: 0, committed_count: 0 })?);
         }
@@ -349,7 +390,11 @@ impl Walk<'_> {
         let protected = Words::immutable(storage, table, Arc::clone(&copy)).ok_or(dp::Refusal::Snapshot)?;
         let index = self.builder.protect_pairs(at, table, protected)?;
         self.copied += 1;
-        let window = self.producers.pair_window(at, table, count).ok_or(dp::Refusal::PairWindow)?;
+        let site = WindowSite { capture: self.capture, setup_cursor: self.setup_cursor, packet: words, words: &copy };
+        let window = self.producers.pair_window(at, table, count, &site).ok_or(dp::Refusal::PairWindow)?;
+        // The one place for 7B's cross-check: `receipts` hold the hooks of the clip pairs, whose data window (data_cb,
+        // data_begin, data_end) 7B's `SetterFacts` will carry. Compare it with `window.data_bounds` here, a difference
+        // being `dp::Refusal::PairWindow`. Nothing is compared until `SetterFacts` has those fields.
         self.builder.pair_window(at, dp::PairWindow { data_bounds: window.data_bounds,
             opened_before_setup: window.opened_before_setup, scope: window.scope, storage: index, committed_count: count })?;
         let mut receipts = receipts.into_iter().peekable();
@@ -407,20 +452,38 @@ pub(in crate::gpu) mod tests {
         SealWindow { epoch: ACCEPTED.epoch, producer: CB.producer, bind_serial: 10, cb: ROOT, bind: ROOT + 16, close: ROOT + 28 }
     }
 
+    /// The window over a root whose words after the 4-word pair load are `rest` dwords (the setup bind is just after the load).
+    pub(in crate::gpu) fn window_over(rest: usize) -> SealWindow { SealWindow { close: ROOT + 16 + 4 * rest as u64, ..window() } }
+
     pub(in crate::gpu) fn capture() -> Arc<SpotPassCapture> { capture_with(Vec::new()) }
 
     /// The capture with the pass's draw receipts.
     pub(in crate::gpu) fn capture_with(draws: Vec<crate::gpu::native_pass::packet::spot::DrawReceipt>) -> Arc<SpotPassCapture> {
+        capture_of(slice(), false, draws)
+    }
+
+    /// The viewport's pair slice of the fixture pass: the six viewport pairs at the head of the pass's table, appended to the
+    /// load at `ROOT` (whose data window is the table's 56 bytes) with the front cursor at the setup bind.
+    pub(in crate::gpu) fn slice() -> PairSlice {
+        let table: [[u32; 2]; 6] = std::array::from_fn(|i| [VIEWPORT + i as u32, i as u32 + 20]);
+        PairSlice { caller: 0x911f3c, source: 0x7000, block: ROOT, data_cb: 0x6000,
+            data_bounds: [TABLE, TABLE + 56, TABLE], arena: TABLE, table_at_append: TABLE, header_at_append: header(7),
+            capacity: 7, remaining: 0, front_cursor: ROOT + 16, first_pair: 0, position: TABLE, pairs: Box::new(table) }
+    }
+
+    /// The capture whose viewport is `slice`: emitted by the pass, or (`skipped`) the candidate a skipped emit inherits.
+    pub(in crate::gpu) fn capture_of(
+        slice: PairSlice, skipped: bool, draws: Vec<crate::gpu::native_pass::packet::spot::DrawReceipt>,
+    ) -> Arc<SpotPassCapture> {
         let id = spot::Identity { epoch: ACCEPTED.epoch, producer: CB.producer, encoder: ENCODER, cb: CB.object,
             mapping: STREAM.mapping, generation: Some(spot::Generation::Ordered(CB.route_generation)), bind_serial: 10 };
         let table: [[u32; 2]; 6] = std::array::from_fn(|i| [VIEWPORT + i as u32, i as u32 + 20]);
-        let slice = Arc::new(PairSlice { caller: 0x911f3c, source: 0x7000, block: ROOT, data_cb: 0x6000,
-            data_bounds: [TABLE, TABLE + 56, TABLE], arena: TABLE, table_at_append: TABLE, header_at_append: header(7),
-            capacity: 7, remaining: 0, front_cursor: ROOT + 16, first_pair: 0, position: TABLE, pairs: Box::new(table) });
-        let viewport = Arc::new(ViewportWrite { identity: id, words: table.map(|p| p[1]), slice });
+        let viewport = Arc::new(ViewportWrite { identity: id, words: table.map(|p| p[1]), slice: Arc::new(slice) });
         Arc::new(SpotPassCapture {
             identity: id, set: Some([0; 80]), bind: Default::default(), stencil_address: None, targets: None,
-            depth: None, colours: Default::default(), viewport: Some(ViewportBranch::Emitted(Some(viewport))),
+            depth: None, colours: Default::default(),
+            viewport: Some(if skipped { ViewportBranch::Skipped { predecessor_candidate: Some(viewport) } }
+                else { ViewportBranch::Emitted(Some(viewport)) }),
             clear: ClearCapture { outcome: Some(ClearOutcome::NoOp), draw_log: spot::DrawLog::fixture(draws, Default::default()), ..Default::default() },
             calls: Vec::new(), optional_drawer_taken: Some(false), raster: None, fade_return: Some(0xa130c1), refusals: Vec::new(), view: 0,
         })
@@ -436,6 +499,13 @@ pub(in crate::gpu) mod tests {
             for (i, w) in pairs().iter().flatten().enumerate() { words.insert(TABLE + 4 * i as u64, *w); }
             Self { words, reads: RefCell::default() }
         }
+        /// Guest memory of a pass whose pair table is `pairs` and whose root words after the load are `rest`.
+        pub(in crate::gpu) fn with_root(pairs: &[[u32; 2]], rest: &[u32]) -> Self {
+            let mut words = HashMap::new();
+            for (i, w) in [&header(pairs.len() as u32)[..], rest].concat().into_iter().enumerate() { words.insert(ROOT + 4 * i as u64, w); }
+            for (i, w) in pairs.iter().flatten().enumerate() { words.insert(TABLE + 4 * i as u64, *w); }
+            Self { words, reads: RefCell::default() }
+        }
         pub(in crate::gpu) fn read(&self, address: u64) -> Option<u32> {
             *self.reads.borrow_mut().entry(address).or_insert(0) += 1;
             self.words.get(&address).copied()
@@ -446,7 +516,8 @@ pub(in crate::gpu) mod tests {
     /// Producers that prove everything the record needs, for the one pass; `shift` moves the receipt's pair address off
     /// the table (the copy's source is then not the receipt's pair), `table` and `map_gen` are the hook's table address
     /// and mapping generation, `setter` false is a hook the title never completed.
-    pub(in crate::gpu) struct Proved { pub shift: u64, pub table: u64, pub map_gen: u64, pub setter: bool }
+    /// `draws` hands the draws' write lists to the real `whole_facts::draw_writes`; false gives none (empty lists).
+    pub(in crate::gpu) struct Proved { pub shift: u64, pub table: u64, pub map_gen: u64, pub setter: bool, pub draws: bool }
 
     impl Producers for Proved {
         fn lifetimes(&self, win: &SealWindow, _: &SpotPassCapture) -> Check<Lives> {
@@ -458,7 +529,7 @@ pub(in crate::gpu) mod tests {
         fn emit(&self, _: u64, construction: dp::Construction, address: u64, words: &[u32]) -> Check<OwnedEmit> {
             Ok(OwnedEmit { producer: construction.producer, invocation: address, site: 0x100, destination: address, words: words.into() })
         }
-        fn pair_window(&self, _: dp::Occurrence, table: u64, count: u32) -> Option<WindowFacts> {
+        fn pair_window(&self, _: dp::Occurrence, table: u64, count: u32, _: &WindowSite<'_>) -> Option<WindowFacts> {
             Some(WindowFacts { data_bounds: table..table + 8 * u64::from(count), opened_before_setup: true, scope: dp::PairScope::Pass })
         }
         fn setter(&self, _: u64, _: dp::Construction, block: u64, index: u32) -> Check<SetterFacts> {
@@ -470,14 +541,23 @@ pub(in crate::gpu) mod tests {
                 cached_word: pair[1] })
         }
         fn prior_writes(&self) -> DpCheck<Vec<dp::Write>> { Ok(Vec::new()) }
-        fn draw_writes(&self, _: &DrawKey, _: dp::Occurrence) -> DpCheck<Vec<dp::Write>> { Ok(Vec::new()) }
+        fn draw_writes(&self, _: &DrawKey, at: dp::Occurrence, site: &DrawSite<'_>) -> Check<Vec<dp::Write>> {
+            if self.draws { super::super::whole_facts::draw_writes(at, site) } else { Ok(Vec::new()) }
+        }
         fn memory_writes(&self, _: dp::Occurrence) -> DpCheck<Vec<dp::Write>> { Ok(Vec::new()) }
     }
 
-    pub(in crate::gpu) fn proved() -> Proved { Proved { shift: 0, table: TABLE, map_gen: MAP_GEN, setter: true } }
+    pub(in crate::gpu) fn proved() -> Proved { Proved { shift: 0, table: TABLE, map_gen: MAP_GEN, setter: true, draws: false } }
 
     pub(in crate::gpu) fn walk(producers: &dyn Producers, memory: &Memory, map_gen: u64) -> Result<BindInputs, &'static str> {
         prewalk(&window(), capture(), producers, ACCEPTED, &|a| memory.read(a), map_gen)
+    }
+
+    /// The walk over an explicit window and capture.
+    pub(in crate::gpu) fn walk_over(
+        producers: &dyn Producers, memory: &Memory, win: &SealWindow, capture: Arc<SpotPassCapture>,
+    ) -> Result<BindInputs, &'static str> {
+        prewalk(win, capture, producers, ACCEPTED, &|a| memory.read(a), MAP_GEN)
     }
 
     #[test]
@@ -527,6 +607,16 @@ pub(in crate::gpu) mod tests {
         assert_eq!(walk(&Unwired, &memory, MAP_GEN).err(), Some("clip_stamp_unmapped_entry"));
         // The prior-writes builder is blocked on the owner: its refusal keeps its existing name.
         assert_eq!(Unwired.prior_writes().err().map(dp::Refusal::name), Some("clip_stamp_writes_unknown"));
+        // So do the draw and memory writes and the pair window (no producer: none, which the walk refuses as the block window).
+        let at = dp::Occurrence { ordinal: 1, buffer: 0, packet: ROOT + 16, callers: [0; crate::gpu::native_pass::clip::stamp::reach::PATH], depth: 0 };
+        let key = DrawKey { packet: at.packet, sequence: ACCEPTED.submission, entry: ACCEPTED.entry, ordinal: 0, depth: 0, callers: at.callers };
+        let shown = capture();
+        let site = DrawSite { accepted: ACCEPTED, capture: &shown, dispatch: false, in_pass: true, word: &|_| None };
+        assert_eq!(Unwired.draw_writes(&key, at, &site).err().map(Why::name), Some("clip_stamp_writes_unknown"));
+        assert_eq!(Unwired.memory_writes(at).err().map(dp::Refusal::name), Some("clip_stamp_writes_unknown"));
+        let words = [0u32; 14];
+        let site = WindowSite { capture: &shown, setup_cursor: ROOT + 16, packet: &header(7), words: &words };
+        assert!(Unwired.pair_window(at, TABLE, 7, &site).is_none());
         // An identity the CP does not hold is refused before anything is read.
         let other = dp::Accepted { entry: ACCEPTED.entry + 1, ..ACCEPTED };
         let untouched = Memory::new();

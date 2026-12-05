@@ -30,7 +30,7 @@ use super::span_own;
 use super::whole::{self, DrawRegs, Facts, SlotClose};
 use crate::gpu::exec::settled::SpanPacket;
 use super::whole_feed::{self, Credit};
-use super::whole_inputs::BindInputs;
+use super::whole_inputs::{BindInputs, Check, DrawSite, Why};
 use crate::gpu::desc::Tsharp;
 use crate::gpu::exec::open_pass::ReadKey;
 use crate::gpu::images::{self, DepthRegs, ImageKey, ProvenTarget};
@@ -38,6 +38,7 @@ use crate::gpu::native_pass::clip::stamp::reach::DrawKey;
 use crate::gpu::native_pass::direct::{
     bindings::{Guest, GuestWords, PartWords},
     counts::C2Price,
+    plan::Lowered,
     depth_slots::{self, CloseDraw, LiveStore, PassForms, Refused, SlotArgs, SlotBound, SlotColour, SlotDraw,
         SlotPair, SlotPass, SlotRefusal, SlotRun, SlotStore, SlotWords, Witness},
     record::{Class, Field, VertexStream, Version},
@@ -46,7 +47,7 @@ use crate::gpu::native_pass::direct::{
 };
 use crate::gpu::native_pass::packet::{
     depth_pass as dp,
-    spot::{DepthBranch, DrawReceipt, SealWindow, SpotPassCapture},
+    spot::{DepthBranch, DrawReceipt, PairSlice, SealWindow, SpotPassCapture},
 };
 use crate::gpu::native_pass::readers::{StreamTable, TableRefusal};
 use crate::gpu::native_pass::{setters, sw_feed};
@@ -391,6 +392,7 @@ impl LiveFacts {
             let words = slot_words(&record, ctx, receipt, &capture, &draw.key).map_err(refused_name)?;
             let slot = SlotDraw::from_words_armed(armed, &pass, &words).map_err(|refused| lowering_name(refused, receipt))?;
             let stored = slot.lookup(store).map_err(refused_name)?;
+            draw_write_proofs(&record, draw, stored.lowered)?;
             // The draw's own words, kept to the close (the bind only evaluates and checks the shape).
             let mut kept = PartWords::default();
             let bound = slot.bind(&stored, guest, &mut kept, &mut packed).map_err(refused_name)?;
@@ -405,6 +407,20 @@ impl LiveFacts {
             credit: None,
         })
     }
+}
+
+/// The proofs at the bind that one draw writes nothing its listed write set does not name (CHECK-C2W-DRAWWRITES): the
+/// shaders store to no memory (the store scan covers the vertex and pixel stages: `shader_write_unknown`), streamout and
+/// the extra stages are off at this very draw (F2: `slot_streamout_unproven`, `own_streamout`, `own_stages`, each proven from
+/// the record's protected words, as the close proves them for the span), and CB_COLOR_CONTROL's MODE is normal or
+/// disabled (F3: a fast-clear eliminate, resolve or decompress writes colour surfaces with no blend or mask state; an
+/// unset or unproven word refuses too). The colour and blend words themselves are the lowering's (`slot_colour_write`).
+fn draw_write_proofs(record: &dp::Record, draw: &dp::Draw, lowered: &Lowered) -> Result<(), &'static str> {
+    if !lowered.scans_prove_no_memory_stores() { return Err(super::writes::Refusal::ShaderWriteUnknown.name()); }
+    span_own::member_off(span_own::member_proof(record, draw))?;
+    let mode = draw.colour_control().as_ref().ok().and_then(|word| span_own::proven(record, word)).map(|word| (word >> 4) & 7);
+    if !matches!(mode, Some(0 | 1)) { return Err(SlotRefusal::ColourWrite.name()); }
+    Ok(())
 }
 
 /// The same producer pass: the identity the seal looked up and the one the record was built over.
@@ -425,13 +441,56 @@ fn target_of(capture: &SpotPassCapture, ctx: &Context<'_>) -> Result<ProvenTarge
     target_from(capture, &|register| ctx.word(register).map(|w| w.0))
 }
 
+/// The capture's depth pair table and whether it is the Owner branch's; no table is `depth_target_unproved`.
+fn depth_slice(capture: &SpotPassCapture) -> Result<(&PairSlice, bool), &'static str> {
+    match capture.depth.as_ref() {
+        Some(DepthBranch::Owner { depth: Some(slice), .. }) => Ok((slice, true)),
+        Some(DepthBranch::NullTemplate { depth: Some(slice) }) => Ok((slice, false)),
+        _ => Err(whole::name::TARGET_UNPROVED),
+    }
+}
+
+/// F1: the depth target at one draw. Every register the target proof takes from the title's depth table
+/// (`dp::TARGET_REGS`: the bases, size, view and HTILE words as well as 0x010 and 0x011) must stand, in the record's state
+/// at this draw, at the table's own value; a register missing from the table is `depth_target_unproved`, one unset or
+/// different at the draw is `depth_target_differs`. A word moved after the table's load (a SET_CONTEXT_REG or a second pair
+/// load) would put the draw's writes on planes the list does not name; with every word compared there is no such draw.
+fn target_at_draw(capture: &SpotPassCapture, word: &dyn Fn(u16) -> Option<u32>) -> Result<ProvenTarget, &'static str> {
+    let (slice, _) = depth_slice(capture)?;
+    let table = |tag: u16| slice.pairs.iter().find(|p| p[0] == u32::from(tag)).map(|p| p[1]);
+    if dp::TARGET_REGS.iter().any(|&tag| table(tag).is_none()) { return Err(whole::name::TARGET_UNPROVED); }
+    if dp::TARGET_REGS.iter().any(|&tag| word(tag) != table(tag)) { return Err(whole::name::TARGET_DIFFERS); }
+    target_from(capture, word)
+}
+
+/// The writes of one draw (round 9, `Producers::draw_writes`): the target's depth, stencil and HTILE planes
+/// (`close_resolver::write_set`, over `images::depth_planes`), each a `dp::Write` at this occurrence in the accepted
+/// entry's queue and submission. A plane listed with its write off is a superset: it can only add a veto (a write over
+/// the record's protected words), never hide one. Colour, shader stores, streamout and the extra stages are proven off per
+/// draw at the build (`draw_write_proofs`), not listed. A dispatch keeps the veto an unwired producer gave
+/// (`clip_stamp_writes_unknown`). A draw before the viewport bind is no pass draw (`draw_writes_outside_pass`: its
+/// table is not the capture's). An unproven target or write set is refused under its own name.
+pub(super) fn draw_writes(at: dp::Occurrence, site: &DrawSite<'_>) -> Check<Vec<dp::Write>> {
+    if site.dispatch { return Err(dp::Refusal::WritesUnknown.into()); }
+    if !site.in_pass { return Err(Why::Named(whole::name::DRAW_OUTSIDE)); }
+    let target = target_at_draw(site.capture, site.word).map_err(Why::Named)?;
+    plane_writes(&target, at, site.accepted).map_err(Why::Named)
+}
+
+/// The target's write set as `dp::Write`s of the draw `at` in the accepted entry's own queue and submission (the
+/// in-window shape `Builder::writes` holds a draw's evidence to). A plane with no range, a zero length or a range past the
+/// end of the address space is no proven set: `slot_write_set_unproven`.
+fn plane_writes(target: &ProvenTarget, at: dp::Occurrence, accepted: dp::Accepted) -> Result<Vec<dp::Write>, &'static str> {
+    super::close_resolver::write_set(target)?.into_iter().map(|(base, len)| {
+        let end = base.checked_add(len).filter(|_| len != 0).ok_or(super::close_resolver::WRITE_SET_UNPROVEN)?;
+        Ok(dp::Write { at: Some(at), queue: accepted.queue, submission: accepted.submission, range: base..end,
+            complete_through: accepted.submission })
+    }).collect()
+}
+
 /// `target_of` over the record's word of a register (None: nobody set it), so a test needs no record.
 fn target_from(capture: &SpotPassCapture, word: &dyn Fn(u16) -> Option<u32>) -> Result<ProvenTarget, &'static str> {
-    let (slice, owner) = match capture.depth.as_ref() {
-        Some(DepthBranch::Owner { depth: Some(slice), .. }) => (slice, true),
-        Some(DepthBranch::NullTemplate { depth: Some(slice) }) => (slice, false),
-        _ => return Err(whole::name::TARGET_UNPROVED),
-    };
+    let (slice, owner) = depth_slice(capture)?;
     let reg = |tag: u32| slice.pairs.iter().find(|p| p[0] == tag).map(|p| p[1]);
     let get = |tag: u32| reg(tag).ok_or(whole::name::TARGET_UNPROVED);
     let (zinfo, sinfo) = (get(0x10)?, get(0x11)?);
@@ -792,6 +851,188 @@ mod tests {
         assert_eq!(target(&stencil).err(), Some("stencil_plane_unproven"));
         // Off the Owner branch (a null-template pair is no proof of the allocation): no owner fact, none given.
         assert_eq!(target(&depth_capture(false, Some([1, 80, 1]), atlas)).err(), Some("stencil_plane_unproven"));
+    }
+
+    // ----- round 9: a draw's writes (`draw_writes`), F1 to F3 of CHECK-C2W-DRAWWRITES -----
+
+    use crate::gpu::native_pass::direct::plan::LoweredStage;
+    use crate::gpu::native_pass::direct::store::kinds::{self, StoreKinds};
+    use crate::gpu::native_pass::packet::depth_pass::tests::{SpotShape, spot_fixture};
+    use crate::hle::libs::{agc::pm4_hdr, agc_cmd::op};
+
+    fn atlas_capture() -> Arc<SpotPassCapture> { Arc::new(depth_capture(true, Some([1, 80, 1]), atlas_pairs())) }
+
+    /// The pass's pair table: the fixture's seven pairs (viewport and clip), then the atlas's depth table.
+    fn root_pairs() -> Vec<[u32; 2]> { [fx::pairs(), atlas_pairs()].concat() }
+
+    fn set(register: u32, value: u32) -> Vec<u32> { vec![pm4_hdr(op::SET_CONTEXT_REG, 2, false), register, value] }
+
+    fn draw() -> Vec<u32> { fx::DRAW.to_vec() }
+
+    /// The prewalk over the real `draw_writes`, prior writes proven (so a clean record is clean), the load of `pairs`, then `rest`.
+    fn drawn(capture: Arc<SpotPassCapture>, pairs: &[[u32; 2]], rest: &[u32]) -> Result<BindInputs, &'static str> {
+        fx::walk_over(&fx::Proved { draws: true, ..fx::proved() }, &fx::Memory::with_root(pairs, rest), &fx::window_over(rest.len()), capture)
+    }
+
+    fn occurrence() -> dp::Occurrence {
+        dp::Occurrence { ordinal: 1, buffer: 0, packet: fx::ROOT + 16, callers: [0; crate::gpu::native_pass::clip::stamp::reach::PATH], depth: 0 }
+    }
+
+    fn site<'a>(capture: &'a SpotPassCapture, word: &'a dyn Fn(u16) -> Option<u32>) -> DrawSite<'a> {
+        DrawSite { accepted: fx::ACCEPTED, capture, dispatch: false, in_pass: true, word }
+    }
+
+    #[test]
+    fn a_proven_draw_lists_the_targets_planes_and_a_clean_record_holds_them_as_its_writes() {
+        let inputs = drawn(atlas_capture(), &root_pairs(), &draw()).expect("the atlas draw walks");
+        let record = &inputs.record;
+        // Prior writes are proven here, so the record is clean: the draw's own list is the only write evidence.
+        assert_eq!(record.terminal_veto(), Ok(()));
+        let item = record.pass_draws().next().expect("one pass draw");
+        assert_eq!(item.veto, Ok(()));
+        let ranges: Vec<_> = record.writes().iter().map(|write| write.range.clone()).collect();
+        assert_eq!(ranges, [ATLAS_Z..ATLAS_Z + 80 * (4 << 20), ATLAS_HTILE..ATLAS_HTILE + 80 * 65536]);
+        for write in record.writes() {
+            assert_eq!((write.at, write.queue, write.submission, write.complete_through),
+                (Some(item.at), fx::ACCEPTED.queue, fx::ACCEPTED.submission, fx::ACCEPTED.submission));
+        }
+        // The same list straight from the producer: the planes of `write_set`, at this occurrence.
+        let pairs = atlas_pairs();
+        let word = words_of(&pairs);
+        let capture = atlas_capture();
+        let writes = draw_writes(occurrence(), &site(&capture, &word)).ok().expect("proven");
+        assert_eq!(writes.iter().map(|write| write.range.clone()).collect::<Vec<_>>(), ranges);
+        assert!(writes.iter().all(|write| write.at == Some(occurrence())));
+    }
+
+    #[test]
+    fn f1_every_register_the_target_proof_reads_is_compared_at_the_draw() {
+        let pairs = root_pairs();
+        assert!(drawn(atlas_capture(), &pairs, &draw()).is_ok(), "control: nothing moved");
+        for &tag in &dp::TARGET_REGS {
+            let current = atlas_pairs().iter().find(|p| p[0] == u32::from(tag)).unwrap()[1];
+            // A SET_CONTEXT_REG after the table's load moves the word the draw sees: the planes the list names are not
+            // the ones the draw writes.
+            let moved = [set(u32::from(tag), current ^ 1), draw()].concat();
+            assert_eq!(drawn(atlas_capture(), &pairs, &moved).err(), Some("depth_target_differs"), "{tag:#x}");
+            // The same value again, and a register that is none of the target's, change nothing.
+            let same = [set(u32::from(tag), current), set(0x205, 5), draw()].concat();
+            assert!(drawn(atlas_capture(), &pairs, &same).is_ok(), "{tag:#x}");
+        }
+        // The Z write base alone (0x014): the depth plane is written elsewhere.
+        let moved = [set(0x014, pair(ATLAS_Z + 0x1000)[0]), draw()].concat();
+        assert_eq!(drawn(atlas_capture(), &pairs, &moved).err(), Some("depth_target_differs"));
+        // A word nobody set (the record has no 0x2af) is not the table's: differs, never a default.
+        let unset: Vec<[u32; 2]> = [fx::pairs(), atlas_pairs().into_iter().filter(|p| p[0] != 0x2af).collect()].concat();
+        assert_eq!(drawn(atlas_capture(), &unset, &draw()).err(), Some("depth_target_differs"));
+        // A register the title's table lacks cannot be compared: unproved.
+        let lacking = Arc::new(depth_capture(true, Some([1, 80, 1]), atlas_pairs().into_iter().filter(|p| p[0] != 0x1d).collect()));
+        assert_eq!(drawn(lacking, &pairs, &draw()).err(), Some("depth_target_unproved"));
+    }
+
+    #[test]
+    fn each_refusal_of_a_draws_writes_is_given_by_its_own_name_and_a_named_one_aborts_the_walk() {
+        let pairs = root_pairs();
+        // No depth table in the capture: unproved, at the draw (the walk stops there, not at the close).
+        assert_eq!(drawn(fx::capture(), &pairs, &draw()).err(), Some("depth_target_unproved"));
+        // The planes' own names, with the record's words the table's own.
+        let both = |tag: u32, value: u32| {
+            let change = |mut pairs: Vec<[u32; 2]>| { pairs.iter_mut().find(|p| p[0] == tag).unwrap()[1] = value; pairs };
+            drawn(Arc::new(depth_capture(true, Some([1, 80, 1]), change(atlas_pairs()))), &[fx::pairs(), change(atlas_pairs())].concat(), &draw()).err()
+        };
+        assert_eq!(both(0x2af, 0), Some("htile_extent_unproven"));
+        assert_eq!(both(0x02, (79 << 13) | (1 << 26)), Some("backing_view_unknown"));
+        assert_eq!(both(0x12, pair(ATLAS_Z + 0x100)[0]), Some("plane_base_split"));
+        // A draw before the viewport bind is no pass draw: its table is not the capture's.
+        let early = SealWindow { bind: fx::ROOT + 28, close: fx::ROOT + 40, ..fx::window() };
+        let memory = fx::Memory::with_root(&pairs, &[draw(), draw()].concat());
+        let producers = fx::Proved { draws: true, ..fx::proved() };
+        assert_eq!(fx::walk_over(&producers, &memory, &early, atlas_capture()).err(), Some("draw_writes_outside_pass"));
+        assert_eq!(whole::name::DRAW_OUTSIDE, "draw_writes_outside_pass");
+        let capture = atlas_capture();
+        let word = words_of(&[]);
+        let outside = DrawSite { in_pass: false, ..site(&capture, &word) };
+        assert_eq!(draw_writes(occurrence(), &outside).err(), Some(Why::Named("draw_writes_outside_pass")));
+        // A dispatch keeps the veto an unwired producer gave (its write facts are round 10's), and the walk goes on.
+        let dispatch = [pm4_hdr(op::DISPATCH_DIRECT, 4, false), 1, 1, 1, 0];
+        let walked = drawn(atlas_capture(), &pairs, &[&dispatch[..], &draw()].concat()).expect("a vetoed record still walks");
+        assert_eq!(walked.record.terminal_veto().map_err(dp::Refusal::name), Err("clip_stamp_writes_unknown"));
+        let dispatched = DrawSite { dispatch: true, ..site(&capture, &word) };
+        assert_eq!(draw_writes(occurrence(), &dispatched).err(), Some(Why::Dp(dp::Refusal::WritesUnknown)));
+        // An unread word at the draw: differs.
+        assert_eq!(draw_writes(occurrence(), &site(&capture, &word)).err(), Some(Why::Named("depth_target_differs")));
+    }
+
+    #[test]
+    fn a_write_set_that_is_not_proven_is_slot_write_set_unproven() {
+        let proven = target(&depth_capture(true, Some([1, 80, 1]), atlas_pairs())).expect("the atlas is proven");
+        let planes = proven.planes.expect("planes");
+        let at = occurrence();
+        assert_eq!(plane_writes(&proven, at, fx::ACCEPTED).map(|writes| writes.len()), Ok(2));
+        let with = |planes: Option<images::CheckedPlanes>| plane_writes(&ProvenTarget { planes, ..proven }, at, fx::ACCEPTED).err();
+        assert_eq!(with(None), Some("slot_write_set_unproven"));
+        assert_eq!(with(Some(images::CheckedPlanes { depth: images::Plane::Absent, ..planes })), Some("slot_write_set_unproven"));
+        assert_eq!(with(Some(images::CheckedPlanes { depth: images::Plane::Range { base: ATLAS_Z, len: 0 }, ..planes })), Some("slot_write_set_unproven"));
+        assert_eq!(with(Some(images::CheckedPlanes { htile: images::Plane::Range { base: ATLAS_HTILE, len: 0 }, ..planes })), Some("slot_write_set_unproven"));
+        assert_eq!(with(Some(images::CheckedPlanes { depth: images::Plane::Range { base: u64::MAX - 7, len: 64 }, ..planes })), Some("slot_write_set_unproven"));
+    }
+
+    fn stage(stores: Option<StoreKinds>) -> LoweredStage {
+        LoweredStage { code_hash: 1, dwords: 0, sgpr_pc: 0, sgpr_binding: 0, user_count: 0, user_mask: 0, words: Box::new([]),
+            pointers: Box::new([]), resources: Box::new([]), descriptors: 0, write_slots: Some(0), bound_slots: Some(0),
+            base_instance: None, stores, sgpr_words: Box::new([]), reads: 0 }
+    }
+
+    fn lowered(vertex: Option<u32>, pixel: Option<Option<u32>>) -> Lowered {
+        Lowered { vertex: stage(vertex.map(StoreKinds)), pixel: pixel.map(|stores| (stage(stores.map(StoreKinds)), 0)),
+            writes_resource: false, writes: None }
+    }
+
+    const OFF: [[u32; 2]; 4] = [[0x2e5, 0], [0x2e6, 0], [0x290, 0], [0x2d5, 0]];
+
+    /// The proofs of the first draw of a pass whose SET_CONTEXT_REG packets are `OFF`, then `sets`.
+    fn proofs(sets: &[[u32; 2]], pairs: &[[u32; 2]], lowered: &Lowered) -> Result<(), &'static str> {
+        let all: Vec<[u32; 2]> = [&OFF[..], sets].concat();
+        let f = spot_fixture(SpotShape { set_regs: &all, pair_regs: pairs, ..Default::default() });
+        draw_write_proofs(&f.record, f.record.pass_draws().next().unwrap(), lowered)
+    }
+
+    #[test]
+    fn the_draws_own_proofs_cover_stores_streamout_stages_and_the_colour_mode() {
+        let clean = lowered(Some(0), None);
+        // A proven draw: no stores (an export-only pixel stage stores nothing), streamout and stages off, MODE normal or off.
+        assert_eq!(proofs(&[[0x202, 0x10]], &[], &clean), Ok(()));
+        assert_eq!(proofs(&[[0x202, 0x00]], &[], &clean), Ok(()));
+        assert_eq!(proofs(&[[0x202, 0x10 | 1 << 3 | 0xcc << 16]], &[], &lowered(Some(kinds::EXPORT), Some(Some(kinds::EXPORT)))), Ok(()));
+        // The stores come first, by 7B's name: a buffer store, an unknown store, a store record that is missing.
+        for bad in [lowered(Some(0), Some(Some(kinds::BUFFER_STORE))), lowered(Some(kinds::UNKNOWN), None), lowered(None, None),
+            lowered(Some(0), Some(None)), lowered(Some(kinds::GLOBAL_VADDR), None)] {
+            assert_eq!(proofs(&[[0x202, 0x10]], &[], &bad), Err("shader_write_unknown"));
+        }
+        // F2: streamout and the extra stages, at this very draw (the last word wins: a later set of 0x2e5 turns it on).
+        assert_eq!(proofs(&[[0x202, 0x10], [0x2e5, 1]], &[], &clean), Err("own_streamout"));
+        assert_eq!(proofs(&[[0x202, 0x10], [0x2e6, 1]], &[], &clean), Err("own_streamout"));
+        assert_eq!(proofs(&[[0x202, 0x10], [0x290, 1]], &[], &clean), Err("own_stages"));
+        assert_eq!(proofs(&[[0x202, 0x10], [0x2d5, 1 << 22]], &[], &clean), Err("own_stages"));
+        assert_eq!(proofs(&[[0x202, 0x10], [0x2d5, 1 << 23]], &[], &clean), Ok(()), "the one allowed bit");
+        // A register nobody set is not proven off: the same name the close gives.
+        let unset = spot_fixture(SpotShape { set_regs: &[[0x2e5, 0], [0x202, 0x10]], ..Default::default() });
+        assert_eq!(draw_write_proofs(&unset.record, unset.record.pass_draws().next().unwrap(), &clean), Err("slot_streamout_unproven"));
+        // F3: any mode but normal or disabled writes colour surfaces with no blend or mask state to prove. An unset word
+        // refuses too (strict).
+        for mode in 2..8u32 {
+            assert_eq!(proofs(&[[0x202, mode << 4]], &[], &clean), Err("slot_colour_write"), "mode {mode}");
+        }
+        assert_eq!(proofs(&[], &[], &clean), Err("slot_colour_write"));
+        // A pair load that sets the word is as good as a packet (a word of the protected table).
+        assert_eq!(proofs(&[], &[[0x202, 0x10]], &clean), Ok(()));
+        assert_eq!(proofs(&[], &[[0x202, 0x30]], &clean), Err("slot_colour_write"));
+        // Each draw is judged by what it saw: the second draw's own 0x202 turns the mode to a resolve.
+        let two = spot_fixture(SpotShape { set_regs: &[[0x2e5, 0], [0x2e6, 0], [0x290, 0], [0x2d5, 0], [0x202, 0x10]],
+            second: Some(&[[0x202, 0x30]]), ..Default::default() });
+        let results: Vec<_> = two.record.pass_draws().map(|item| draw_write_proofs(&two.record, item, &clean)).collect();
+        assert_eq!(results, [Ok(()), Err("slot_colour_write")]);
+        assert_eq!(SlotRefusal::ColourWrite.name(), "slot_colour_write");
     }
 
     #[test]

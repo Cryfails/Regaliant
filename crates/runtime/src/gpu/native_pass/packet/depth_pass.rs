@@ -62,6 +62,34 @@ const FILE_WORDS: usize = 0x2000 / 64;
 /// SET_CONTEXT_REG packet or a context pair load of the record, from the protected copy, and is never a default.
 pub(in crate::gpu) const STAGE_REGS: [u16; 4] = [0x2e5, 0x2e6, 0x290, 0x2d5];
 
+/// The registers of the depth target's table that the bind's target proof reads from the title's depth pair table
+/// (`c2w::whole_facts::target_from`, CHECK-C2W-DRAWWRITES F1): DB_Z_INFO 0x010 and DB_STENCIL_INFO 0x011, the depth read
+/// and write bases (0x012 0x01a, 0x014 0x01c), the stencil read and write bases (0x013 0x01b, 0x015 0x01d),
+/// DB_DEPTH_SIZE_XY 0x007, DB_DEPTH_VIEW 0x002, the HTILE base 0x005 0x01e and DB_HTILE_SURFACE 0x2af.
+pub(in crate::gpu) const TARGET_REGS: [u16; 15] =
+    [0x010, 0x011, 0x012, 0x01a, 0x014, 0x01c, 0x013, 0x01b, 0x015, 0x01d, 0x007, 0x002, 0x005, 0x01e, 0x2af];
+
+/// CB_COLOR_CONTROL: its MODE (bits 6:4) is normal (0) or a custom blend (1) for a pass that draws; the other modes (fast
+/// clear eliminate, resolve, decompress) write colour surfaces with no shader or blend state (CHECK-C2W-DRAWWRITES F3).
+pub(in crate::gpu) const COLOUR_CONTROL: u16 = 0x202;
+
+/// Every register `target_now` tracks: `TARGET_REGS`, then `COLOUR_CONTROL`. These are not in `CARD_REGS` (the lowering's
+/// witness list is unchanged); the builder keeps them apart like `STAGE_REGS`.
+const TRACKED_REGS: [u16; 16] = {
+    let mut regs = [COLOUR_CONTROL; 16];
+    let mut i = 0;
+    while i < 15 { regs[i] = TARGET_REGS[i]; i += 1; }
+    regs
+};
+
+/// Register to its index in `TRACKED_REGS`, or `NONE`.
+const TRACKED_SLOT: [u8; 0x300] = {
+    let mut table = [NONE; 0x300];
+    let mut i = 0;
+    while i < 16 { table[TRACKED_REGS[i] as usize] = i as u8; i += 1; }
+    table
+};
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::gpu) enum Refusal {
     History, Identity, Grown, Resubmitted, SharedWriter, Secondary,
@@ -288,9 +316,12 @@ struct ContextWords {
     card: [Option<Word>; 43],
     /// The last word set for each of `STAGE_REGS`, or none: unread, never a default.
     stage: [Option<Word>; 4],
+    /// The last word set for each of `TRACKED_REGS` (the depth target's table and CB_COLOR_CONTROL), or none.
+    target: [Option<Word>; 16],
 }
 
-const FRESH: ContextWords = ContextWords { clip: Err(Refusal::DefaultClip), viewport: [None; 6], card: [None; 43], stage: [None; 4] };
+const FRESH: ContextWords = ContextWords { clip: Err(Refusal::DefaultClip), viewport: [None; 6], card: [None; 43], stage: [None; 4],
+    target: [None; 16] };
 
 pub(in crate::gpu) struct Write {
     pub at: Option<Occurrence>,
@@ -311,6 +342,8 @@ pub(in crate::gpu) struct Draw {
     context: [(u16, Check<Word>); 43],
     /// Each of `STAGE_REGS` as set when the draw issued, or `Unseeded` (unread: the register is not proven off).
     stage: [(u16, Check<Word>); 4],
+    /// CB_COLOR_CONTROL (`COLOUR_CONTROL`) as set when the draw issued, or `Unseeded`.
+    colour_control: Check<Word>,
     words: Check<DrawWords>,
 }
 
@@ -318,6 +351,9 @@ impl Draw {
     /// The streamout and stage-mode registers as the draw saw them, in `STAGE_REGS` order: the word that set each, or
     /// `Unseeded` for a register no packet of the record set since the record began or the last context clear.
     pub(in crate::gpu) fn stage(&self) -> &[(u16, Check<Word>); 4] { &self.stage }
+
+    /// CB_COLOR_CONTROL as the draw saw it: the word that set it, or `Unseeded` (never a default).
+    pub(in crate::gpu) fn colour_control(&self) -> &Check<Word> { &self.colour_control }
 }
 
 pub(in crate::gpu) struct Input {
@@ -599,6 +635,9 @@ impl Builder {
             self.state.card[usize::from(slot)] = Some(value);
         }
         if let Some(slot) = STAGE_REGS.iter().position(|&r| u32::from(r) == register) { self.state.stage[slot] = Some(value); }
+        if let Some(&slot) = TRACKED_SLOT.get(register as usize).filter(|&&slot| slot != NONE) {
+            self.state.target[usize::from(slot)] = Some(value);
+        }
         if register == CLIP { self.state.clip = Ok(value); }
         if let Some(slot) = register.checked_sub(VIEWPORT).and_then(|i| self.state.viewport.get_mut(i as usize)) {
             *slot = Some(value);
@@ -836,6 +875,26 @@ impl Builder {
         Some([a, b, c, d, e, f])
     }
 
+    /// The word now current for a register of `CARD_REGS`, as a draw issued next would see it (the state `use_draw`
+    /// copies). None: nobody set it since the record began or the last context clear, or it is no such register. Read
+    /// only; it changes nothing and refuses nothing.
+    pub(in crate::gpu) fn card_now(&self, register: u16) -> Option<Word> {
+        let &slot = CARD_SLOT.get(usize::from(register)).filter(|&&slot| slot != NONE)?;
+        self.state.card[usize::from(slot)]
+    }
+
+    /// The word now current for a register of `TARGET_REGS` or `COLOUR_CONTROL`, as `card_now` gives `CARD_REGS`.
+    pub(in crate::gpu) fn target_now(&self, register: u16) -> Option<Word> {
+        let &slot = TRACKED_SLOT.get(usize::from(register)).filter(|&&slot| slot != NONE)?;
+        self.state.target[usize::from(slot)]
+    }
+
+    /// Whether the command fetched at `at` (the pending one) lies in the pass, as the record holds it. None: `at` is no
+    /// command of the record.
+    pub(in crate::gpu) fn in_pass_at(&self, at: Occurrence) -> Option<bool> {
+        self.record.commands.get(at.ordinal).filter(|command| command.at == at).map(|command| command.in_pass)
+    }
+
     fn writes(&mut self, at: Option<Occurrence>, evidence: Check<Vec<Write>>) -> Check<()> {
         let writes = match evidence {
             Ok(writes) => writes,
@@ -910,8 +969,9 @@ impl Builder {
                 };
                 let context = std::array::from_fn(|i| (CARD_REGS[i], this.state.card[i].ok_or(Refusal::Unseeded)));
                 let stage = std::array::from_fn(|i| (STAGE_REGS[i], this.state.stage[i].ok_or(Refusal::Unseeded)));
+                let colour_control = this.state.target[usize::from(TRACKED_SLOT[usize::from(COLOUR_CONTROL)])].ok_or(Refusal::Unseeded);
                 let item = Draw { key, at, viewport: this.viewport(), clip: this.state.clip,
-                    prior_writes: this.record.writes.len(), veto: this.veto, context, stage, words };
+                    prior_writes: this.record.writes.len(), veto: this.veto, context, stage, colour_control, words };
                 if this.record.draws.insert((key.callers, key.packet), item).is_some() {
                     return Err(Refusal::Identity);
                 }
@@ -1136,6 +1196,69 @@ pub(in crate::gpu) mod tests {
         assert_eq!(words[1], TABLE + 8 * 7 + 4);
         assert!(words[2] >= ROOT + 16 + 12 && words[3] > words[2]);
         assert!(draw.stage().iter().all(|(_, word)| f.record.word_storage(&word.unwrap()).is_some()));
+    }
+
+    #[test]
+    fn card_now_and_target_now_read_the_word_a_draw_would_see_and_nothing_else() {
+        let pairs = viewport_pairs();
+        let packets = [
+            set_regs(0x014, &[0x55]), set_regs(0x205, &[0x11]), state_op(1).to_vec(), set_regs(0x014, &[0x66]),
+            set_regs(0x2af, &[7]), state_op(2).to_vec(), set_regs(0x202, &[0x10]), state_op(0).to_vec(),
+        ];
+        let words = [header(6).to_vec(), packets.concat()].concat();
+        let mut b = Builder::new(capture(ROOT, false, None), input(words, &pairs, ROOT)).unwrap();
+        read_pairs(&mut b, ROOT, &pairs, PairScope::Pass, false);
+        b.bind_viewport().unwrap();
+        // Nobody set them yet: none, never a default. A register outside the list is none too (and a card register is no
+        // target register, and the other way round).
+        for register in [0x014, 0x202, 0x2af, 0x010] { assert_eq!(b.target_now(register), None, "{register:#x}"); }
+        assert_eq!((b.card_now(0x205), b.card_now(0x014), b.target_now(0x205), b.card_now(0x2ff), b.target_now(0x2ff)), (None, None, None, None, None));
+        let mut address = ROOT + 16;
+        let mut next = |b: &mut Builder, packet: &Vec<u32>| { let at = fetch(b, address, packet); address += 4 * packet.len() as u64; at };
+        let at = next(&mut b, &packets[0]);
+        assert_eq!(b.target_now(0x014), Some(Word { command: at.ordinal, address: at.packet + 8, value: 0x55 }));
+        assert_eq!(b.card_now(0x014), None);
+        assert_eq!(b.in_pass_at(at), Some(true));
+        assert_eq!(b.in_pass_at(Occurrence { ordinal: at.ordinal + 50, ..at }), None);
+        assert_eq!(b.in_pass_at(Occurrence { packet: at.packet + 4, ..at }), None);
+        let at = next(&mut b, &packets[1]);
+        assert_eq!(b.card_now(0x205).map(|w| (w.command, w.value)), Some((at.ordinal, 0x11)));
+        // A push, a set, a restore: the pushed word comes back. A pair-table register (0x2af) is tracked like the rest.
+        next(&mut b, &packets[2]);
+        next(&mut b, &packets[3]);
+        next(&mut b, &packets[4]);
+        assert_eq!((b.target_now(0x014).map(|w| w.value), b.target_now(0x2af).map(|w| w.value)), (Some(0x66), Some(7)));
+        next(&mut b, &packets[5]);
+        assert_eq!((b.target_now(0x014).map(|w| w.value), b.target_now(0x2af)), (Some(0x55), None));
+        // CB_COLOR_CONTROL is tracked beside them; a clear drops everything, the card words too.
+        next(&mut b, &packets[6]);
+        assert_eq!(b.target_now(COLOUR_CONTROL).map(|w| w.value), Some(0x10));
+        next(&mut b, &packets[7]);
+        assert_eq!((b.target_now(0x014), b.target_now(COLOUR_CONTROL), b.card_now(0x205)), (None, None, None));
+    }
+
+    #[test]
+    fn target_registers_are_the_ones_the_target_proof_reads_and_each_draw_keeps_its_colour_control() {
+        assert_eq!(TARGET_REGS.len(), 15);
+        let mut all = TARGET_REGS.to_vec();
+        all.push(COLOUR_CONTROL);
+        assert_eq!(all, TRACKED_REGS);
+        let mut sorted = all.clone();
+        sorted.sort_unstable();
+        assert!(sorted.windows(2).all(|pair| pair[0] != pair[1]), "a register twice");
+        for (i, &register) in all.iter().enumerate() { assert_eq!(TRACKED_SLOT[usize::from(register)], i as u8); }
+        assert_eq!(TRACKED_SLOT.iter().filter(|&&slot| slot != NONE).count(), 16);
+        let packets = [
+            OFFSET_DRAW.to_vec(), set_regs(COLOUR_CONTROL.into(), &[0x10]), OFFSET_DRAW.to_vec(),
+            state_op(1).to_vec(), set_regs(COLOUR_CONTROL.into(), &[0x30]), OFFSET_DRAW.to_vec(), state_op(2).to_vec(),
+            OFFSET_DRAW.to_vec(),
+        ];
+        let (record, at, _) = scenario(|_| (), &packets);
+        let seen: Vec<_> = record.pass_draws().map(|draw| draw.colour_control().map(|word| word.value)).collect();
+        assert_eq!(seen, [Err(Refusal::Unseeded), Ok(0x10), Ok(0x30), Ok(0x10)]);
+        // The word is the one the packet set, from the command buffer.
+        let first = record.pass_draws().nth(1).unwrap().colour_control().unwrap();
+        assert_eq!((first.command, first.address), (at[1].ordinal, at[1].packet + 8));
     }
 
     #[test]

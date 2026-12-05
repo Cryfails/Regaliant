@@ -18,6 +18,7 @@ use crate::gpu::native_pass::witness::Batch as WitnessBatch;
 use crate::gpu::vk::defer;
 use std::ops::Range;
 
+#[path = "depth_pass.rs"] pub(in crate::gpu) mod depth_pass;
 mod prepare;
 pub(crate) mod targets;
 

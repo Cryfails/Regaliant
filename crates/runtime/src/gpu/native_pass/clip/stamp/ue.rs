@@ -687,6 +687,13 @@ impl Armed {
         ok && active(epoch)
     }
 
+    /// `ue_prepare_us` plus `ue_bind_us`, in ticks (the split report's submit-all total).
+    pub(super) fn submit_ticks(&self) -> u64 {
+        ["ue_prepare_us", "ue_bind_us"].iter()
+            .filter_map(|name| COUNTER_NAMES.iter().position(|each| each == name))
+            .fold(0, |sum, index| sum.saturating_add(self.counts[index].load(Relaxed)))
+    }
+
     fn count(&self, index: usize, amount: u64) {
         if amount != 0 && active(self.epoch) {
             probe(Work::Counter);

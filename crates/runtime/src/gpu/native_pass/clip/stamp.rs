@@ -57,6 +57,7 @@ pub(in crate::gpu) mod keyseam;
 mod keyseam;
 pub(in crate::gpu) mod reach;
 pub(in crate::gpu) mod sw;
+mod split;
 /// agc_cmd.rs names it from outside `crate::gpu` for its header patch writers (one re-export, no new logic).
 pub(crate) use sw::PatchField;
 #[allow(dead_code)] // The submit, producer and use owners wire the proof adapters.
@@ -835,6 +836,9 @@ pub(in crate::gpu::native_pass) fn arm(epoch: u64, ready: bool) {
     let table = TABLE.get_or_init(Table::new);
     table.clear();
     sw::reset_counts();
+    split::reset();
+    // The clock the split timers convert with, measured now: never on a hot path.
+    let _ = crate::gpu::threadcpu::tsc_hz();
     pw::reset_before_arm();
     for counter in COUNT.iter().chain(&UNSTAMPED).chain(&UNMAPPED)
         .chain(SHARED_WRITER.iter().flatten().flatten()).chain(LOOKUP_REFUSALS.iter().flatten())
@@ -919,6 +923,12 @@ fn receipts_in_use() -> u64 {
 
 pub(crate) fn construct(epoch: u64, cb: u64, begin: u64, end: u64) {
     if !sw::live(epoch) { return; }
+    let start = split::tsc();
+    construct_live(epoch, cb, begin, end);
+    split::timed(split::Kind::Construct, start);
+}
+
+fn construct_live(epoch: u64, cb: u64, begin: u64, end: u64) {
     let Some(table) = TABLE.get() else { return; };
     bump(CONSTRUCTS, 1);
     let valid = cb != 0 && begin != 0 && begin & 3 == 0 && end > begin && end - begin <= 1 << 30;
@@ -1007,6 +1017,17 @@ fn words_hash(address: u64, words: &[u32]) -> u64 {
 /// Pins the construction before the title can reserve or copy command words.
 pub(crate) fn begin_emit(epoch: u64, cb: u64) -> Option<sw::Emit> {
     if !sw::live(epoch) { return None; }
+    if !split::tick(split::Kind::Emit) {
+        split::set_part(None);
+        return begin_emit_live(epoch, cb);
+    }
+    let start = split::tsc();
+    let pin = begin_emit_live(epoch, cb);
+    split::set_part(Some(split::tsc().wrapping_sub(start)));
+    pin
+}
+
+fn begin_emit_live(epoch: u64, cb: u64) -> Option<sw::Emit> {
     if sw::legacy() { return None; }
     let slot = find(TABLE.get()?, cb)?;
     sw::Emit::begin(slot, epoch, cb)
@@ -1017,11 +1038,28 @@ pub(crate) fn begin_emit(epoch: u64, cb: u64) -> Option<sw::Emit> {
 /// lie in exactly one live generation (`sw::patch_header`). Nothing is read or written when the stamp is off.
 #[allow(dead_code)] // agc_cmd.rs calls it from its two patch writers (lane C2-W / the emit owner).
 pub(crate) fn patch_header(epoch: u64, cmd: u64, field: sw::PatchField, words: [u32; 2]) {
+    if !sw::live(epoch) { return; }
+    if !split::tick(split::Kind::Patch) {
+        sw::patch_header(epoch, cmd, field, words);
+        return;
+    }
+    let start = split::tsc();
     sw::patch_header(epoch, cmd, field, words);
+    split::sample(split::Kind::Patch, split::tsc().wrapping_sub(start));
 }
 
 pub(crate) fn finish_emit(pin: Option<sw::Emit>, epoch: u64, cb: u64, p: u64, dw: &[u32]) {
     if !sw::live(epoch) || dw.is_empty() { return; }
+    let Some(part) = split::take_part() else {
+        finish_emit_live(pin, epoch, cb, p, dw);
+        return;
+    };
+    let start = split::tsc();
+    finish_emit_live(pin, epoch, cb, p, dw);
+    split::sample(split::Kind::Emit, part.wrapping_add(split::tsc().wrapping_sub(start)));
+}
+
+fn finish_emit_live(pin: Option<sw::Emit>, epoch: u64, cb: u64, p: u64, dw: &[u32]) {
     #[cfg(test)]
     if sw::legacy() { legacy_emit(epoch, cb, p, dw); }
     #[cfg(not(test))]
@@ -1104,8 +1142,25 @@ fn dword(bytes: &[u8], at: usize) -> u32 { u32::from_le_bytes(bytes[at..at + 4].
 /// address of the pair-append helper call, which has stored the pair, the remaining
 /// count and the packet count by then. The receipt names the block, the pair index
 /// and the word.
-pub(in crate::gpu::native_pass) fn hook(epoch: u64, _site: u64, encoder: u64) {
+pub(in crate::gpu::native_pass) fn hook(epoch: u64, site: u64, encoder: u64) {
     if !sw::live(epoch) { return; }
+    let start = split::tsc();
+    hook_live(epoch, site, encoder);
+    split::timed(split::Kind::ClipHook, start);
+}
+
+/// The hook dispatcher's Submit subscriber loop, timed (split S4); the stamp off runs it bare.
+pub(in crate::gpu::native_pass) fn submit_scope(run: impl FnOnce()) {
+    if EPOCH.load(Relaxed) == 0 {
+        run();
+        return;
+    }
+    let start = split::tsc();
+    run();
+    split::timed(split::Kind::SubmitHook, start);
+}
+
+fn hook_live(epoch: u64, _site: u64, encoder: u64) {
     let Some(table) = TABLE.get() else { return; };
     bump(HOOKS_SEEN, 1);
     sw::work(sw::Work::Copy, 8);
@@ -3307,6 +3362,9 @@ fn render_why(out: &mut String, epoch: u64, hz: u64) {
         }
     }
     sw::append_row(out, epoch, hz);
+    let ue_ticks = ue::report_epoch(epoch).map_or(0, |armed| armed.submit_ticks());
+    let submit_all = COUNT[PREPARE_TICKS].load(Relaxed).saturating_add(COUNT[COMPUTE_BLIND_TICKS].load(Relaxed)).saturating_add(ue_ticks);
+    split::append_row(out, submit_all, hz);
     out.push('\n');
 }
 

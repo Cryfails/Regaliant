@@ -3285,3 +3285,168 @@ fn stamp_diag_changes_no_other_row() {
     assert_eq!(off_row, on_row);
     assert!(off_row.contains("stamped=1") && off_row.contains("unstamped_shader_write_unknown=2"), "{off_row}");
 }
+
+// ---------------------------------------------------------------------------
+// Split timers (7B.56): count-only, per thread, behind the live epoch.
+
+use split::Kind;
+
+fn split_row_f64(name: &str) -> f64 {
+    let mut out = String::new();
+    render(&mut out, "K2", Some(6), E, 1);
+    out.split_whitespace().find_map(|word| word.strip_prefix(name)?.strip_prefix('=')?.parse().ok())
+        .unwrap_or_else(|| panic!("no {name} in {out}"))
+}
+
+/// S1: every `begin_emit` is one call; one in 16 is sampled and the sample is the begin and finish parts together.
+#[test]
+fn split_7b56_emit_counts_with_calls() {
+    rig(|rig| {
+        let cb = rig.cb(0);
+        cb.clear();
+        let before = split::mine_total(Kind::Emit);
+        for n in 1..=40u64 {
+            cb.hle(&[pm4_hdr(cmd::op::SET_CONTEXT_REG, 2, false), 0x204, n as u32]);
+        }
+        let (calls, ticks, samples) = split::mine_total(Kind::Emit);
+        assert_eq!(calls - before.0, 40);
+        assert_eq!(samples - before.2, calls / split::EVERY - before.0 / split::EVERY);
+        assert!(ticks > before.1);
+        assert_eq!(row("emit_calls"), Some(calls));
+        assert_eq!(row("emit_samples"), Some(samples));
+        // A begin without its finish adds a call and no sample, and leaves no part for a later finish.
+        let _ = begin_emit(E, cb.cb);
+        let _ = begin_emit(E, cb.cb);
+        assert_eq!(split::mine_total(Kind::Emit), (calls + 2, ticks, samples));
+    });
+}
+
+/// S2: every patch of a live epoch is one call, whether or not it finds its generation.
+#[test]
+fn split_7b56_patch_counts_with_calls() {
+    rig(|rig| {
+        let cb = rig.cb(0);
+        let before = split::mine_total(Kind::Patch);
+        for n in 0..33u64 {
+            patch_header(E, cb.begin + n * 4 % 64, sw::PatchField::Count, [n as u32, 0]);
+        }
+        let (calls, ticks, samples) = split::mine_total(Kind::Patch);
+        assert_eq!(calls - before.0, 33);
+        assert_eq!(samples - before.2, calls / split::EVERY - before.0 / split::EVERY);
+        assert!(ticks > before.1);
+        assert_eq!(row("patch_calls"), Some(calls));
+        assert_eq!(row("patch_samples"), Some(samples));
+    });
+}
+
+/// S3: every construct is one call and is timed.
+#[test]
+fn split_7b56_construct_counts_with_calls() {
+    rig(|rig| {
+        let before = split::mine_total(Kind::Construct).0;
+        for k in 0..7 { rig.cb(k); }
+        let (calls, ticks, _) = split::mine_total(Kind::Construct);
+        assert_eq!(calls - before, 7);
+        assert!(ticks > 0);
+        assert_eq!(row("construct_calls"), Some(calls));
+        let hooks = [row("constructs"), row("construct_calls")];
+        assert_eq!(hooks[0], hooks[1], "the older construct count agrees with the split count");
+    });
+}
+
+/// S4: every pass of the submit subscriber loop is one call.
+#[test]
+fn split_7b56_submit_hook_counts_with_calls() {
+    rig(|_| {
+        let mut ran = 0;
+        for _ in 0..9 { submit_scope(|| ran += 1); }
+        assert_eq!(ran, 9);
+        let (calls, ticks, _) = split::mine_total(Kind::SubmitHook);
+        assert_eq!(calls, 9);
+        assert!(ticks > 0);
+        assert_eq!(row("submit_hook_calls"), Some(9));
+    });
+}
+
+/// S5: every clip hook of a live epoch is one call.
+#[test]
+fn split_7b56_clip_hook_counts_with_calls() {
+    rig(|rig| {
+        let cb = rig.cb(0);
+        for _ in 0..5 { hook(E, crate::gpu::native_pass::clip::RESET, cb.encoder); }
+        let (calls, ticks, _) = split::mine_total(Kind::ClipHook);
+        assert_eq!(calls, 5);
+        assert!(ticks > 0);
+        assert_eq!(row("clip_hook_calls"), Some(5));
+        assert_eq!(row("hooks"), Some(5), "the older hook count agrees with the split count");
+    });
+}
+
+/// S6 and the row: the new keys come last, in order, and submit_all covers submit_total.
+#[test]
+fn split_7b56_row_appends_keys_last() {
+    rig(|_| {
+        let mut out = String::new();
+        render(&mut out, "K2", Some(6), E, 1);
+        let line = out.lines().next().unwrap();
+        let keys = ["emit_calls", "emit_us", "emit_samples", "patch_calls", "patch_us", "patch_samples", "construct_calls",
+            "construct_us", "submit_hook_calls", "submit_hook_us", "clip_hook_calls", "clip_hook_us", "submit_all_us",
+            "split_slots_overflow"];
+        let mut at = line.find(" ue_bind_us=").unwrap().max(line.find(" pw_wait_linked=").unwrap());
+        for key in keys {
+            let found = line.find(&format!(" {key}=")).unwrap_or_else(|| panic!("no {key}: {line}"));
+            assert!(found > at, "{key} out of order: {line}");
+            at = found;
+        }
+        assert!(line.ends_with(&format!(" split_slots_overflow={}", split::overflow())));
+        assert!(split_row_f64("submit_all_us") >= split_row_f64("submit_total_us"));
+        assert_eq!(row("split_slots_overflow"), Some(0));
+    });
+}
+
+/// The stamp off (no live epoch) counts nothing, times nothing and does not even claim a slot.
+#[test]
+fn split_7b56_off_does_zero_work() {
+    crate::mem::np12_unarmed_fixture(|base, _| {
+        stop();
+        let ran = std::thread::spawn(move || {
+            for epoch in [0, E] {
+                construct(epoch, base + 0x1000, base + 0x4000, base + 0x4400);
+                let pin = begin_emit(epoch, base + 0x1000);
+                finish_emit(pin, epoch, base + 0x1000, base + 0x4000, &[0xc003_2500, 0, 0, 0, 0]);
+                patch_header(epoch, base + 0x4000, sw::PatchField::Address, [1, 2]);
+                hook(epoch, crate::gpu::native_pass::clip::RESET, base + 0x8000);
+            }
+            let mut ran = 0;
+            for _ in 0..3 { submit_scope(|| ran += 1); }
+            let none = [Kind::Emit, Kind::Patch, Kind::Construct, Kind::SubmitHook, Kind::ClipHook];
+            (ran, !split::claimed_here(), none.map(split::mine_total))
+        }).join().unwrap();
+        assert_eq!(ran.0, 3, "the subscribers still run");
+        assert!(ran.1, "no slot claimed");
+        let spawned_none = ran.2.iter().all(|sum| sum.0 == 0 && sum.1 == 0 && sum.2 == 0);
+        assert!(spawned_none, "no counts: {:?}", ran.2);
+    });
+}
+
+/// Sampled splits scale by 16: 160 calls take 10 samples; the report prints their cycles times 16.
+#[test]
+fn split_7b56_sampling_scales_by_sixteen() {
+    rig(|_| {
+        let before = split::mine_total(Kind::Emit);
+        let mut sampled = 0;
+        for _ in 0..160 {
+            if split::tick(Kind::Emit) {
+                split::sample(Kind::Emit, 1000);
+                sampled += 1;
+            }
+        }
+        assert_eq!(sampled, 10);
+        let after = split::mine_total(Kind::Emit);
+        assert_eq!((after.0 - before.0, after.1 - before.1, after.2 - before.2), (160, 10_000, 10));
+        assert_eq!(split::EVERY, 16);
+        let expected = after.1 as f64 * 16.0 * 1e6 / crate::gpu::threadcpu::tsc_hz();
+        assert!((split_row_f64("emit_us") - expected).abs() < 0.06, "{} vs {expected}", split_row_f64("emit_us"));
+        assert_eq!(row("emit_samples"), Some(after.2));
+    });
+}

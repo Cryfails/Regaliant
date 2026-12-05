@@ -1209,7 +1209,15 @@ fn init_inner() -> Result<(), String> {
             );
         }
         if direct_boot && !tool {
-            let native = super::native_pass::direct::store::startup::NativeStore::load(&ctx);
+            use super::native_pass::direct::store::{ready, startup::NativeStore};
+            let started = ready::begin();
+            let native = if ready::prepare(&ctx) {
+                NativeStore::load(&ctx)
+            } else {
+                crate::info!("NATIVE OBJECTS loaded=0 compiled=0 incompatible=0 missing=0 us=0 startup_seconds=0.000000 by_store_id=0");
+                None
+            };
+            ready::report(started);
             if let Some(device) = &mut ctx.direct {
                 device.store = native;
             }

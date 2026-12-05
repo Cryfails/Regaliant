@@ -187,11 +187,19 @@ impl Snapshot {
         &self, end: &Self, out: &mut String, window: Arguments<'_>,
         first: u64, last: u64, complete: bool,
     ) {
+        self.render_span(end, out, "play", window, first, last, complete);
+    }
+
+    /// The change between two snapshots under any phase name (`play`, or `store` for the startup store work).
+    pub(in crate::gpu) fn render_span(
+        &self, end: &Self, out: &mut String, phase: &str, window: Arguments<'_>,
+        first: u64, last: u64, complete: bool,
+    ) {
         let deltas: [Counts; SITE_COUNT] = std::array::from_fn(|i| {
             std::array::from_fn(|field| end.counts[i][field].wrapping_sub(self.counts[i][field]))
         });
         let row = Row {
-            phase: "play", window, first, last,
+            phase, window, first, last,
             complete: complete && self.settled && end.settled,
             unobserved: self.upscaler != end.upscaler || Activity::in_flight(self.upscaler) != 0,
         };

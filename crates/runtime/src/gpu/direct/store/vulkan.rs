@@ -10,6 +10,7 @@ use ash::vk;
 use std::time::Instant;
 
 pub(in crate::gpu::native_pass::direct) struct Identity {
+    pub device_uuid: [u8; vk::UUID_SIZE],
     pub uuid: [u8; vk::UUID_SIZE],
     pub binary_version: u32,
     pub vendor: u32,
@@ -27,12 +28,15 @@ impl Identity {
     pub fn query(c: &runtime_vk::Ctx) -> Self {
         let mut object = vk::PhysicalDeviceShaderObjectPropertiesEXT::default();
         let mut driver = vk::PhysicalDeviceDriverProperties::default();
+        let mut card = vk::PhysicalDeviceIDProperties::default();
         let props = {
-            let mut all = vk::PhysicalDeviceProperties2::default().push_next(&mut object).push_next(&mut driver);
+            let mut all = vk::PhysicalDeviceProperties2::default()
+                .push_next(&mut object).push_next(&mut driver).push_next(&mut card);
             unsafe { c.instance.get_physical_device_properties2(c.pdev, &mut all) };
             all.properties
         };
         Self {
+            device_uuid: card.device_uuid,
             uuid: object.shader_binary_uuid,
             binary_version: object.shader_binary_version,
             vendor: props.vendor_id,
@@ -62,6 +66,30 @@ impl Identity {
             self.driver_info.escape_default(), hex(&self.pipeline_cache_uuid), rdna::SOURCE_HASH,
             self.max_reconvergence, self.nan_preserve, self.nan_preserve_widths,
         )
+    }
+}
+
+impl Identity {
+    /// The driver key file (`DSA7K001`): the card id and the driver fields, one `name=value` per line.
+    /// None when the card id or the shader binary id reads all zero, so the key proves nothing.
+    pub fn key_text(&self) -> Option<String> {
+        if self.device_uuid == [0; vk::UUID_SIZE] || self.uuid == [0; vk::UUID_SIZE] {
+            return None;
+        }
+        Some(format!(
+            "DSA7K001
+deviceUUID={}
+vendorID={:x}
+deviceID={:x}
+driverID={}
+driverVersion={:x}
+pipelineCacheUUID={}
+shaderBinaryUUID={}
+shaderBinaryVersion={}
+",
+            hex(&self.device_uuid), self.vendor, self.device, self.driver_id, self.driver_version,
+            hex(&self.pipeline_cache_uuid), self.uuid_hex(), self.binary_version,
+        ))
     }
 }
 
@@ -452,7 +480,7 @@ mod tests {
 
     pub(super) fn identity() -> Identity {
         Identity {
-            uuid: [0xab; 16], binary_version: 27,
+            device_uuid: [0xcd; 16], uuid: [0xab; 16], binary_version: 27,
             vendor: 1, device: 2, driver_version: 3, driver_id: 4, driver_info: "driver".into(),
             pipeline_cache_uuid: [0; 16], max_reconvergence: false, nan_preserve: false, nan_preserve_widths: 0,
         }
@@ -496,6 +524,31 @@ mod tests {
     fn binary_uuid_and_version_name_the_folder() {
         let id = identity();
         assert_eq!(id.folder_name(), "abababababababababababababababab-27");
+    }
+
+    #[test]
+    fn key_text_has_the_card_id_and_every_driver_field() {
+        let mut id = identity();
+        id.pipeline_cache_uuid = [0x11; 16];
+        assert_eq!(id.key_text().unwrap(), format!(
+            "DSA7K001
+deviceUUID={}
+vendorID=1
+deviceID=2
+driverID=4
+driverVersion=3
+pipelineCacheUUID={}
+shaderBinaryUUID={}
+shaderBinaryVersion=27
+",
+            "cd".repeat(16), "11".repeat(16), "ab".repeat(16)));
+        // The old identity text and with it every file name stay as they were.
+        assert!(!id.text().contains("deviceUUID"));
+        id.device_uuid = [0; 16];
+        assert_eq!(id.key_text(), None);
+        id.device_uuid = [1; 16];
+        id.uuid = [0; 16];
+        assert_eq!(id.key_text(), None);
     }
 
     #[test]

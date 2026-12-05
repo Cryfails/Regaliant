@@ -54,6 +54,11 @@ pub(in crate::gpu) fn enabled() -> bool {
     PATHS.get().is_some()
 }
 
+/// The configured store root and capture folder, once `configure` accepted them.
+pub(super) fn paths() -> Option<(&'static Path, &'static Path)> {
+    PATHS.get().map(|paths| (paths.store.as_path(), paths.input.as_path()))
+}
+
 pub(crate) fn stamp_enabled() -> bool {
     STAMP_ENABLED.load(Relaxed)
 }

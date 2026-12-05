@@ -4848,8 +4848,12 @@ mod tests {
         score.fold(&local);
         let mut out = String::new();
         render(&mut out, "N", Some(6), 32, 1.0, Some(&score));
-        assert_eq!(row(&out, "NPASS C2W_RENDER_REFUSE "),
-            "NPASS C2W_RENDER_REFUSE label=N view=6 reason=rendering_claim_unavailable detail=target_record_unread parts=1");
+        let rows: Vec<_> = out.lines().filter(|line| line.starts_with("NPASS C2W_RENDER_REFUSE ")).collect();
+        let expected: Vec<_> = RENDERING_REFUSALS.iter().map(|detail| {
+            let parts = usize::from(*detail == "target_record_unread");
+            format!("NPASS C2W_RENDER_REFUSE label=N view=6 reason=rendering_claim_unavailable detail={detail} parts={parts}")
+        }).collect();
+        assert_eq!(rows, expected);
     }
 
     #[test]

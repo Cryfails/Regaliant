@@ -1066,9 +1066,11 @@ pub fn device_for_store() -> bool {
     DEVICE_FOR_STORE.load(Ordering::Relaxed) && wanted()
 }
 
-/// The store's budget: `DS_NATIVE_STORE_MIB`, 2048 by default.
+/// The store's budget: `DS_NATIVE_STORE_MIB`, 4096 by default. (The preparation from the game's
+/// files puts ~2.1 GiB in it, its compute pipelines ~1.07: under 2048 the next start dropped part of
+/// it, 2026-12-05 night.)
 pub fn budget() -> u64 {
-    std::env::var("DS_NATIVE_STORE_MIB").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(2048) << 20
+    std::env::var("DS_NATIVE_STORE_MIB").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(4096) << 20
 }
 
 #[cfg(test)]

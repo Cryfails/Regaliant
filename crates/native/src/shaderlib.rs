@@ -19,6 +19,8 @@
 //! count +0x56, special sizes +0x58; u8 type +0x5a, CX count +0x5b, SH count
 //! +0x5c. Registers are (index, value) u32 pairs.
 
+use std::collections::HashMap;
+
 /// The `.csdr` folders of the game, relative to its root, and what they hold.
 pub const ROOTS: [(&str, Origin); 3] = [
     ("coredata/enginesupport/shaders/_ps5", Origin::Engine),
@@ -31,6 +33,8 @@ pub enum Origin {
     Engine,
     Material,
     Particle,
+    /// The executable's own shaders (`read_executable`).
+    Executable,
 }
 
 impl Origin {
@@ -39,6 +43,7 @@ impl Origin {
             Origin::Engine => "engine",
             Origin::Material => "material",
             Origin::Particle => "particle",
+            Origin::Executable => "executable",
         }
     }
 }
@@ -343,6 +348,110 @@ pub fn read_game(root: &std::path::Path) -> (Vec<Bundle>, Vec<(String, String)>)
     (out, bad)
 }
 
+/// The executable's own shaders, as one bundle (NATIVE-FINDINGS.md 2026-12-05 night: 84 in the
+/// 1.07 executable, 66 compute, 16 pixel and 2 vertex programs; ten of the eleven programs play met
+/// outside the shader library are among them). Its Agc objects lie back to back in its data, each
+/// the next's start at its header size, and their code after them in the same order, each program
+/// at the 256-byte boundary after the one before (the object's shader size). Where the code starts
+/// comes from the executable's relocations: the pointer pairs it relocates for its shader
+/// creations, an object's address and then its code's (eleven, every one at the place this order
+/// gives). The plain executable is `decrypted/eboot.bin` (else `eboot.bin` when it is plain ELF).
+pub fn read_executable(root: &std::path::Path) -> Result<Bundle, String> {
+    let (path, b) = ["decrypted/eboot.bin", "eboot.bin"]
+        .iter()
+        .find_map(|rel| {
+            let b = std::fs::read(root.join(rel)).ok()?;
+            (b.get(..4) == Some(b"\x7fELF".as_slice())).then(|| (rel.to_string(), b))
+        })
+        .ok_or("no plain executable (decrypted/eboot.bin)")?;
+    let bad = |what: &str| format!("{path}: {what}");
+    // The loaded segments (file offset, address, file size) and the dynamic table.
+    let phoff = rd64(&b, 0x20).ok_or_else(|| bad("no program headers"))? as usize;
+    let (phent, phnum) = (rd16(&b, 0x36).unwrap_or(0) as usize, rd16(&b, 0x38).unwrap_or(0) as usize);
+    let mut loads: Vec<(u64, u64, u64)> = Vec::new();
+    let mut dynamic = None;
+    for i in 0..phnum {
+        let h = phoff + i * phent;
+        let (Some(t), Some(off), Some(va), Some(fs)) = (rd32(&b, h), rd64(&b, h + 8), rd64(&b, h + 16), rd64(&b, h + 32)) else {
+            return Err(bad("a program header past the end"));
+        };
+        match t {
+            1 => loads.push((off, va, fs)),
+            2 => dynamic = Some((off, fs)),
+            _ => {}
+        }
+    }
+    let to_va = |o: u64| loads.iter().find(|&&(off, _, fs)| (off..off + fs).contains(&o)).map(|&(off, va, _)| va + (o - off));
+    let to_off = |v: u64| loads.iter().find(|&&(_, va, fs)| (va..va + fs).contains(&v)).map(|&(off, va, _)| off + (v - va));
+    // The objects (8-byte aligned), in one run.
+    let mut objs: Vec<(usize, usize)> = Vec::new();
+    let mut o = 0usize;
+    while o + 0x60 <= b.len() {
+        if rd32(&b, o) == Some(OBJECT_MAGIC) && rd32(&b, o + 4) == Some(OBJECT_VERSION) {
+            let size = rd32(&b, o + field::HEADER_SIZE).unwrap_or(0) as usize;
+            if size >= 0x60 && o + size <= b.len() {
+                objs.push((o, size));
+            }
+        }
+        o += 8;
+    }
+    if objs.is_empty() {
+        return Err(bad("no shader objects"));
+    }
+    if objs.windows(2).any(|w| w[0].0 + w[0].1 != w[1].0) {
+        return Err(bad("its shader objects are not one run"));
+    }
+    let sizes: Vec<u64> = objs.iter().map(|&(o, _)| rd32(&b, o + field::SHADER_SIZE).unwrap_or(0) as u64).collect();
+    let vas: Vec<u64> = objs.iter().map(|&(o, _)| to_va(o as u64)).collect::<Option<_>>().ok_or_else(|| bad("an object outside the loaded segments"))?;
+    // The relocated pointer pairs (R_X86_64_RELATIVE: where, what) naming an object, then its code.
+    let (doff, dsize) = dynamic.ok_or_else(|| bad("no dynamic table"))?;
+    let (mut rela, mut relasz) = (0u64, 0u64);
+    for i in 0..(dsize / 16) as usize {
+        let e = doff as usize + 16 * i;
+        match (rd64(&b, e), rd64(&b, e + 8)) {
+            (Some(0), _) | (None, _) => break,
+            (Some(7), Some(v)) => rela = v,
+            (Some(8), Some(v)) => relasz = v,
+            _ => {}
+        }
+    }
+    let ro = to_off(rela).ok_or_else(|| bad("no relocation table"))? as usize;
+    let mut rel: HashMap<u64, u64> = HashMap::new();
+    for i in 0..(relasz / 24) as usize {
+        let e = ro + 24 * i;
+        if let (Some(at), Some(info), Some(add)) = (rd64(&b, e), rd64(&b, e + 8), rd64(&b, e + 16)) {
+            if info & 0xFFFF_FFFF == 8 {
+                rel.insert(at, add);
+            }
+        }
+    }
+    let index: HashMap<u64, usize> = vas.iter().enumerate().map(|(i, &v)| (v, i)).collect();
+    let mut anchors: Vec<(usize, u64)> = rel.iter().filter_map(|(&at, &add)| Some((*index.get(&add)?, *rel.get(&(at + 8))?))).filter(|&(_, c)| !index.contains_key(&c)).collect();
+    anchors.sort_unstable();
+    anchors.dedup();
+    let &(k, c) = anchors.first().ok_or_else(|| bad("no relocated pointer to a shader's code"))?;
+    // Each program at the next 256-byte boundary: the code's addresses from the first anchor.
+    let step = |i: usize| (sizes[i] + 0xFF) & !0xFF;
+    let mut code = vec![0u64; objs.len()];
+    code[k] = c;
+    for i in k + 1..objs.len() {
+        code[i] = code[i - 1] + step(i - 1);
+    }
+    for i in (0..k).rev() {
+        code[i] = code[i + 1].checked_sub(step(i)).ok_or_else(|| bad("the code before its start"))?;
+    }
+    if let Some(&(i, c)) = anchors.iter().find(|&&(i, c)| code[i] != c) {
+        return Err(bad(&format!("object {i}'s code at {c:#x}, not at {:#x} as the order gives", code[i])));
+    }
+    let mut programs = Vec::with_capacity(objs.len());
+    for (i, &(o, size)) in objs.iter().enumerate() {
+        let at = to_off(code[i]).ok_or_else(|| bad(&format!("object {i}'s code outside the file")))? as usize;
+        let words = b.get(at..at + sizes[i] as usize).ok_or_else(|| bad(&format!("object {i}'s code past the end")))?;
+        programs.push(Program { stage: b[o + field::TYPE] as u32, flag: 0, code: words.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect(), object: b[o..o + size].to_vec() });
+    }
+    Ok(Bundle { path, origin: Origin::Executable, programs })
+}
+
 fn walk(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
     let Ok(rd) = std::fs::read_dir(dir) else { return };
     for e in rd.flatten() {
@@ -423,5 +532,82 @@ mod tests {
         assert!(read_bundle(&b).is_err());
         let b = sample();
         assert!(read_bundle(&b[..b.len() - 1]).is_err());
+    }
+    /// An executable of one segment (loaded 0x10000 above its file offsets) holding two shader
+    /// objects, their code at 256-byte boundaries after them, and a relocated pointer pair for each
+    /// (the object, then its code).
+    fn executable() -> Vec<u8> {
+        const VA: u64 = 0x10000;
+        let mut b = vec![0u8; 0x1000];
+        b[..4].copy_from_slice(b"ELF");
+        b[4] = 2;
+        b[5] = 1;
+        b[0x20..0x28].copy_from_slice(&0x40u64.to_le_bytes());
+        b[0x36..0x38].copy_from_slice(&56u16.to_le_bytes());
+        b[0x38..0x3a].copy_from_slice(&2u16.to_le_bytes());
+        let ph = |b: &mut Vec<u8>, at: usize, t: u32, off: u64, size: u64| {
+            b[at..at + 4].copy_from_slice(&t.to_le_bytes());
+            b[at + 8..at + 16].copy_from_slice(&off.to_le_bytes());
+            b[at + 16..at + 24].copy_from_slice(&(off + VA).to_le_bytes());
+            b[at + 32..at + 40].copy_from_slice(&size.to_le_bytes());
+        };
+        ph(&mut b, 0x40, 1, 0, 0x1000);
+        ph(&mut b, 0x78, 2, 0x100, 0x30);
+        // The dynamic table: the relocations at 0x140, two of 24 bytes.
+        let put = |b: &mut Vec<u8>, at: usize, v: u64| b[at..at + 8].copy_from_slice(&v.to_le_bytes());
+        put(&mut b, 0x100, 7);
+        put(&mut b, 0x108, 0x140 + VA);
+        put(&mut b, 0x110, 8);
+        put(&mut b, 0x118, 96);
+        // The objects at 0x200 and 0x260 (0x60 bytes each), the code at 0x300 and 0x400.
+        for (o, size, kind) in [(0x200usize, 8u32, 0u8), (0x260, 0x104, 1)] {
+            b[o..o + 4].copy_from_slice(&OBJECT_MAGIC.to_le_bytes());
+            b[o + 4..o + 8].copy_from_slice(&OBJECT_VERSION.to_le_bytes());
+            b[o + field::HEADER_SIZE..o + field::HEADER_SIZE + 4].copy_from_slice(&0x60u32.to_le_bytes());
+            b[o + field::SHADER_SIZE..o + field::SHADER_SIZE + 4].copy_from_slice(&size.to_le_bytes());
+            b[o + field::TYPE] = kind;
+        }
+        b[0x300..0x304].copy_from_slice(&0xBF81_0000u32.to_le_bytes());
+        b[0x400..0x404].copy_from_slice(&0x1234_5678u32.to_le_bytes());
+        b[0x500..0x504].copy_from_slice(&0xBF81_0000u32.to_le_bytes());
+        // The pairs: the second object's address at 0x800, its code's at 0x808; the first's at
+        // 0x810 and 0x818.
+        for (k, (at, to)) in [(0x800u64, 0x260u64), (0x808, 0x400), (0x810, 0x200), (0x818, 0x300)].into_iter().enumerate() {
+            let r = 0x140 + 24 * k;
+            put(&mut b, r, at + VA);
+            put(&mut b, r + 8, 8);
+            put(&mut b, r + 16, to + VA);
+        }
+        b
+    }
+
+    #[test]
+    fn reads_the_executables_shaders() {
+        let d = std::env::temp_dir().join(format!("shaderlib-exe-{}", std::process::id()));
+        std::fs::create_dir_all(d.join("decrypted")).unwrap();
+        std::fs::write(d.join("decrypted").join("eboot.bin"), executable()).unwrap();
+        let r = read_executable(&d);
+        let _ = std::fs::remove_dir_all(&d);
+        let b = r.unwrap();
+        assert_eq!(b.origin, Origin::Executable);
+        assert_eq!(b.programs.len(), 2);
+        assert_eq!(b.programs[0].code, vec![0xBF81_0000, 0]);
+        assert_eq!(b.programs[1].code.len(), 0x41);
+        assert_eq!(b.programs[1].code[0], 0x1234_5678);
+        assert_eq!(b.programs[1].code[0x40], 0xBF81_0000);
+        assert_eq!(Object::parse(&b.programs[1].object).unwrap().kind(), Kind::Pixel);
+    }
+
+    #[test]
+    fn refuses_an_executable_whose_pairs_disagree() {
+        let mut b = executable();
+        // (The second object's code named one boundary later than the order gives.)
+        b[0x140 + 24 + 16..0x140 + 24 + 24].copy_from_slice(&(0x500u64 + 0x10000).to_le_bytes());
+        let d = std::env::temp_dir().join(format!("shaderlib-exe2-{}", std::process::id()));
+        std::fs::create_dir_all(d.join("decrypted")).unwrap();
+        std::fs::write(d.join("decrypted").join("eboot.bin"), b).unwrap();
+        let r = read_executable(&d);
+        let _ = std::fs::remove_dir_all(&d);
+        assert!(r.is_err());
     }
 }

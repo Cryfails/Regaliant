@@ -2134,6 +2134,14 @@ fn general_on() -> bool {
     *ON.get_or_init(|| std::env::var("DS_NATIVE_GENERAL").ok().as_deref() != Some("0"))
 }
 
+/// `DS_NATIVE_BATCH_LATER=0`: a program made batched waits for its batched pipeline at its next
+/// dispatch, as before 2026-12-05 night. On by default: that pipeline made on a worker, the
+/// dispatches made alone meanwhile (`Exec::dispatch`).
+fn batch_later() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_NATIVE_BATCH_LATER").ok().as_deref() != Some("0"))
+}
+
 /// A command's classes without its variant's entries (`LOD_OFF`, `FMT_TAG`): its general form's.
 pub(super) fn general_classes(classes: &[(usize, rdna::translate::NumClass)]) -> Vec<(usize, rdna::translate::NumClass)> {
     classes.iter().copied().filter(|&(r, _)| r != LOD_OFF && r & FMT_TAG == 0).collect()
@@ -9434,6 +9442,8 @@ struct XStats {
     /// background (`general_on`).
     general_uses: u64,
     general_uses_gfx: u64,
+    /// Dispatches made alone while their program's batched pipeline was made (`batch_later`).
+    batch_later: u64,
     gfx_waits: u64,
     /// `Run::miss_ahead`: its scans of the queued ops, the pipelines it started on the workers,
     /// and its time.
@@ -13779,7 +13789,7 @@ impl Run {
                     crate::info!("native exec: compute pipelines so far: {} made on the executor's thread, {} taken built ahead of {} started (building {:.0} ms in all wherever it ran; the dispatches waiting {:.0} ms for the ones built ahead)", self.stats.pipes.saturating_sub(self.stats.prebuilt), self.stats.prebuilt, self.stats.prebuilds, self.stats.compile.as_secs_f64() * 1e3, self.stats.prebuild_wait.as_secs_f64() * 1e3);
                     crate::info!("native exec: graphics pipelines so far: {} made at their draw on the executor's thread ({:.0} ms), {} taken built ahead of {} started (the draws waiting {:.0} ms for the ones built ahead)", self.stats.gfx_pipes.saturating_sub(self.stats.gfx_prebuilt), self.stats.gfx_inline.as_secs_f64() * 1e3, self.stats.gfx_prebuilt, self.stats.gfx_prebuilds, self.stats.gfx_prebuild_wait.as_secs_f64() * 1e3);
                     if self.stats.miss_scans > 0 {
-                        crate::info!("native exec: pipelines started on the workers at a miss so far: {} for the work queued then ({} scans, {:.1} ms); dispatches and draws served by a general form while their variant was made: {} and {}", self.stats.miss_started, self.stats.miss_scans, self.stats.miss_time.as_secs_f64() * 1e3, self.stats.general_uses, self.stats.general_uses_gfx);
+                        crate::info!("native exec: pipelines started on the workers at a miss so far: {} for the work queued then ({} scans, {:.1} ms); dispatches and draws served by a general form while their variant was made: {} and {}; dispatches made alone while their batched pipeline was made: {}", self.stats.miss_started, self.stats.miss_scans, self.stats.miss_time.as_secs_f64() * 1e3, self.stats.general_uses, self.stats.general_uses_gfx, self.stats.batch_later);
                     }
                     if let Some(pb) = self.prebuild.as_ref().filter(|_| self.stats.prep_started > 0) {
                         let ready = pb.done.0.lock().keys().filter(|k| pb.prep_keys.contains(k)).count();
@@ -15050,7 +15060,28 @@ impl Run {
         } else {
             self.streak.1 = 0;
         }
-        let batched = small && runs_on() && alone() && self.batchable.contains(&pkey);
+        let mut batched = small && runs_on() && alone() && self.batchable.contains(&pkey);
+        // (A batched pipeline not made yet and not done on a worker: begun there, the dispatch made
+        // alone through the program's own pipeline meanwhile, the batched one taken at a later
+        // dispatch once done. A run only saves work: nothing waits for one (NATIVE-DESIGN.md 9:
+        // batched variants were 54 of the 3,321 compute variants play met, none prepared).)
+        if batched && batch_later() && !self.pipes.contains_key(&(pkey.0, pkey.1, pkey.2, pkey.3, pkey.4, true)) {
+            let k = PreKey::Cs((pkey.0, pkey.1, pkey.2, pkey.3, pkey.4, true));
+            let done = self.prebuild.as_ref().is_some_and(|p| p.done.0.lock().contains_key(&k));
+            if !done {
+                if self.prebuild.is_none() && prebuild_on() {
+                    self.prebuild = Some(Prebuild::start(self.ex.pipe_factory()));
+                }
+                let spec = self.pipe_spec(&d, &classes, true);
+                if let Some(pb) = self.prebuild.as_mut() {
+                    if !pb.inflight.contains(&k) && pb.begin(k, 3) {
+                        let _ = pb.tx_prep.send((k, PreJob::Cs(d.prog, spec)));
+                    }
+                    batched = false;
+                    self.stats.batch_later += 1;
+                }
+            }
+        }
         let mut key = (pkey.0, pkey.1, pkey.2, pkey.3, pkey.4, batched);
         // (Step 2, `general_on`: a variant not made yet and not done on a worker, its program's
         // general form used meanwhile (made here at its miss if new), the variant begun in the

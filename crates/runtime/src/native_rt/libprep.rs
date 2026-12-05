@@ -39,13 +39,33 @@ struct LibCs {
 /// size, group size and RSRC2 (the executor's `PipeKey` without the classes and batched mode).
 type Form = (u64, bool, [u32; 3], u32);
 
-/// The switches a spec may read: every `DS_` variable of the run but the preparation's own and
-/// the caches' folder, so a run with others prepares again (its programs then mostly read from the
-/// translations and the store).
+/// The switches a spec may read: every `DS_` variable of the run but the preparation's own, the
+/// caches' folder and the ones a run sets for itself (`DS_HOSTED`, the host's name with its process
+/// id: with it no run found an earlier one's notes), so a run with others prepares again (its
+/// programs then mostly read from the translations and the store).
 fn switches() -> String {
-    let mut v: Vec<String> = std::env::vars().filter(|(k, _)| k.starts_with("DS_") && !k.starts_with("DS_NATIVE_PREPARE") && k != "DS_NATIVE_CACHE_DIR").map(|(k, v)| format!("{k}={v}")).collect();
+    const OWN: [&str; 4] = ["DS_HOSTED", "DS_DIAGNOSTICS_SET", "DS_IME_TEXT", "DS_RUN_IGNORE_PIDS"];
+    let mut v: Vec<String> = std::env::vars().filter(|(k, _)| k.starts_with("DS_") && !k.starts_with("DS_NATIVE_PREPARE") && k != "DS_NATIVE_CACHE_DIR" && !OWN.contains(&k.as_str())).map(|(k, v)| format!("{k}={v}")).collect();
     v.sort();
     v.join(",")
+}
+
+/// The shader library and the executable's own shaders (`shaderlib::read_executable`), with the
+/// bundles that did not read.
+fn read_all(root: &std::path::Path) -> (Vec<::native::shaderlib::Bundle>, Vec<(String, String)>) {
+    let (mut bundles, mut bad) = ::native::shaderlib::read_game(root);
+    match ::native::shaderlib::read_executable(root) {
+        Ok(b) => {
+            let kinds = |k: ::native::shaderlib::Kind| b.programs.iter().filter(|p| ::native::shaderlib::Object::parse(&p.object).is_some_and(|o| o.kind() == k)).count();
+            crate::info!("native prepare: the executable's own shaders ({}): {} ({} compute, {} pixel, {} vertex)", b.path, b.programs.len(), kinds(::native::shaderlib::Kind::Compute), kinds(::native::shaderlib::Kind::Pixel), kinds(::native::shaderlib::Kind::Ngg));
+            bundles.push(b);
+        }
+        Err(e) => {
+            crate::warn!("native prepare: the executable's own shaders not read: {e}");
+            bad.push(("eboot.bin".into(), e));
+        }
+    }
+    (bundles, bad)
 }
 
 /// The library's compute programs, distinct by code and the object's registers.
@@ -90,7 +110,7 @@ pub fn run() -> i32 {
     // (The modules marked as play's: the store keys them with their marks.)
     let exact = super::exec::exact_for_preparation();
     let threads = std::env::var("DS_NATIVE_PREPARE_THREADS").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get().saturating_sub(2))).clamp(1, 32);
-    let (bundles, bad) = ::native::shaderlib::read_game(&root);
+    let (bundles, bad) = read_all(&root);
     crate::info!("native prepare: the shader library read in {:.1} s: {} bundles ({} not read)", t0.elapsed().as_secs_f64(), bundles.len(), bad.len());
     // The device, as the executor's: the store's, the driver's own cache off.
     ::native::store::set_device_for_store();
@@ -107,7 +127,8 @@ pub fn run() -> i32 {
         return 3;
     }
     ::native::exec::trcache::open(cache.join("native-translations"));
-    super::prep::open(cache.clone());
+    // (The check's variants: the ones the line's runs kept, wherever this run's caches are.)
+    super::prep::open(crate::paths().cache.clone());
     let Some(store) = g.store.clone() else { return 3 };
     for n in store.take_notes() {
         crate::info!("native prepare: {n}");
@@ -255,9 +276,10 @@ struct LibGfx {
     forms: Vec<super::draws::PsState>,
 }
 
-/// The base instance's user-data slots the vertex stages are prepared for: none, and the second
-/// (every kept draw's, 2026-12-05).
-const VS_BASE_INSTANCES: [Option<u16>; 2] = [None, Some(2)];
+/// The vertex stages' forms prepared: the base instance's user-data slot (none, and the third
+/// word: every kept draw's, 2026-12-05), and a rect list's (its geometry stage; 284 of the 5,908
+/// kept vertex variants, all without a base instance, 2026-12-05 night).
+const VS_FORMS: [(Option<u16>, bool); 3] = [(None, false), (Some(2), false), (None, true)];
 
 /// Each semantic's parameter in the library's vertex stages (`semantic`'s hardware mapping, as the
 /// port's linking gives a pixel stage's inputs, `hle::libs::agc::interpolant_mapping`): the most
@@ -347,12 +369,12 @@ fn gfx_library(bundles: &[::native::shaderlib::Bundle], params: &HashMap<u8, u8>
     out
 }
 
-/// The graphics part (NATIVE-DESIGN.md 9 steps 4 and 5): each vertex stage's library for each
-/// base instance of `VS_BASE_INSTANCES` and each pixel stage's for each of its states, made into
-/// the store (`GfxLibs::prepare_vertex`, `prepare_pixel`) as a draw's stages are specified
+/// The graphics part (NATIVE-DESIGN.md 9 steps 4 and 5): each vertex stage's library in each of
+/// `VS_FORMS` and each pixel stage's for each of its states, made into the store
+/// (`GfxLibs::prepare_vertex`, `prepare_pixel`) as a draw's stages are specified
 /// (`exec::vs_spec_of`, `ps_spec_of`: general classes, the vertex stage in waves of 64 with depth
-/// clamping and no rect list, as every kept draw but a few); then the check against the kept
-/// graphics variants (`check_gfx`).
+/// clamping, as every kept draw but a few); then the check against the kept graphics variants
+/// (`check_gfx`).
 fn prepare_gfx(f: &::native::exec::PipeFactory, store: &::native::store::Store, base: ::native::store::Key, part: bool, threads: usize, bundles: &[::native::shaderlib::Bundle]) {
     use std::hash::Hash;
     let Some(libs) = f.gfx_libs() else {
@@ -364,7 +386,7 @@ fn prepare_gfx(f: &::native::exec::PipeFactory, store: &::native::store::Store, 
     let stages = gfx_library(bundles, &params);
     let mut jobs: Vec<(usize, usize)> = Vec::new();
     for (i, s) in stages.iter().enumerate() {
-        let n = if s.kind == 2 { VS_BASE_INSTANCES.len() } else { s.forms.len() };
+        let n = if s.kind == 2 { VS_FORMS.len() } else { s.forms.len() };
         jobs.extend((0..n).map(|k| (i, k)));
     }
     jobs.sort_by_key(|&(i, _)| std::cmp::Reverse(stages[i].words.len()));
@@ -388,7 +410,7 @@ fn prepare_gfx(f: &::native::exec::PipeFactory, store: &::native::store::Store, 
         mk.words(&s.words);
         mk.u64(s.user_sgprs as u64);
         if s.kind == 2 {
-            VS_BASE_INSTANCES[k].hash(&mut mk);
+            VS_FORMS[k].hash(&mut mk);
         } else {
             s.forms[k].hash(&mut mk);
         }
@@ -407,7 +429,7 @@ fn prepare_gfx(f: &::native::exec::PipeFactory, store: &::native::store::Store, 
         }
         let t = Instant::now();
         let made = make_prog(s.kind, s.user_sgprs, &s.words).and_then(|(prog, _)| {
-            let spec = if s.kind == 2 { super::exec::vs_spec_of(&prog, &[], true, VS_BASE_INSTANCES[k], part) } else { super::exec::ps_spec_of(&prog, &[], &s.forms[k], part) };
+            let spec = if s.kind == 2 { super::exec::vs_spec_of(&prog, &[], true, VS_FORMS[k].0, part) } else { super::exec::ps_spec_of(&prog, &[], &s.forms[k], part) };
             let mut o = ::native::exec::trcache::translate(prog.hash, &prog.insts, &prog.plan, &spec)?;
             // (A stage whose marked module is past the limit made unmarked, as `build_gfx` makes
             // a pair's.)
@@ -415,7 +437,7 @@ fn prepare_gfx(f: &::native::exec::PipeFactory, store: &::native::store::Store, 
                 o = ::native::exec::trcache::translate(prog.hash, &prog.insts, &prog.plan, &::native::exec::unmarked(&spec))?;
             }
             if s.kind == 2 {
-                libs.prepare_vertex(f, &o, false, true)?;
+                libs.prepare_vertex(f, &o, VS_FORMS[k].1, true)?;
             } else {
                 libs.prepare_pixel(f, &o)?;
             }
@@ -476,12 +498,10 @@ fn check_gfx(ids: &HashMap<(u8, u64), HashSet<super::draws::PsState>>) {
             Some("vertex: its program not in the library")
         } else if ints(&vclasses) {
             Some("vertex: integer image classes")
-        } else if !VS_BASE_INSTANCES.contains(&base_instance) {
-            Some("vertex: another base instance")
+        } else if !VS_FORMS.contains(&(base_instance, desc.rect)) {
+            Some(if desc.rect { "vertex: a rect list with a base instance" } else { "vertex: another base instance" })
         } else if !vs_wave64 {
             Some("vertex: waves of 32")
-        } else if desc.rect {
-            Some("vertex: a rect list")
         } else if !desc.depth_clamp {
             Some("vertex: no depth clamping")
         } else {
@@ -538,8 +558,8 @@ fn ident(kind: u8, user_sgprs: u16, words: &[u32]) -> Option<u64> {
 fn check_only(root: &std::path::Path) -> i32 {
     use super::prep::Variant;
     let t0 = Instant::now();
-    super::prep::open(super::native_cache());
-    let (bundles, bad) = ::native::shaderlib::read_game(root);
+    super::prep::open(crate::paths().cache.clone());
+    let (bundles, bad) = read_all(root);
     // (kind, user SGPRs, code, the compute form's registers, bundle)
     let mut all: Vec<(u8, u16, &[u32], [u32; 3], u32, bool, usize)> = Vec::new();
     for (bi, b) in bundles.iter().enumerate() {

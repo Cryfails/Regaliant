@@ -612,7 +612,24 @@ pub fn build_gfx(f: &super::PipeFactory, vh: u64, ph: u64, vs: (&[rdna::Inst], &
     let mut marked = is_marked(&vo) || po.as_ref().is_some_and(is_marked);
     let blocks = super::spv_blocks(&vo.spirv) + po.as_ref().map_or(0, |p| super::spv_blocks(&p.spirv));
     let mut heavy = 0;
-    if marked && blocks > super::MARKED_BLOCKS_MAX {
+    // (By stage, each stage's own size decides, as the preparation makes its library (`libprep`):
+    // the pair's sum would ask for libraries the preparation never made. A pair left with one
+    // stage marked and the other made unmarked is made unmarked whole: its stores all by range.)
+    let by_stage = f.gfx_libs.is_some() && gpl_in_play();
+    if by_stage && marked {
+        let over = |o: &rdna::translate::Output| is_marked(o) && super::spv_blocks(&o.spirv) > super::MARKED_BLOCKS_MAX;
+        let (v_over, p_over) = (over(&vo), po.as_ref().is_some_and(over));
+        if v_over || p_over {
+            heavy = blocks;
+            if is_marked(&vo) {
+                vo = super::trcache::translate(vh, vs.0, vs.1, &super::unmarked(vs.2))?;
+            }
+            if let (true, Some(p)) = (po.as_ref().is_some_and(is_marked), ps) {
+                po = Some(super::trcache::translate(ph, p.0, p.1, &super::unmarked(p.2))?);
+            }
+            marked = false;
+        }
+    } else if marked && blocks > super::MARKED_BLOCKS_MAX {
         heavy = blocks;
         vo = super::trcache::translate(vh, vs.0, vs.1, &super::unmarked(vs.2))?;
         po = match ps {

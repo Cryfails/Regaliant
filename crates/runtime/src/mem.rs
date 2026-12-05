@@ -4217,6 +4217,7 @@ mod tests {
     /// Cached readable runs survive mapping changes that do not touch them.
     #[test]
     fn readable_runs_survive_unrelated_changes() {
+        let _mapping_lock = MEM.lock();
         let g0 = MAP_GEN.load(std::sync::atomic::Ordering::SeqCst);
         let mut runs = vec![(0x1_0000, 0x2_0000, true), (0x5_0000, 0x6_0000, false)];
         bump_gen(0x2_0000, 0x3_0000); // adjacent to the first run

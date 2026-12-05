@@ -155,7 +155,10 @@ mod tests {
         let mut adapter = adapter(1);
         let epoch = adapter.settle_epoch();
         let log = read_log(1);
-        assert_eq!(adapter.settled(&log, SpanKind::Point, &SettleEpoch::new(9)), Settled::Unknown("epoch_stale"));
+        // (The serial is global: any stamp but this adapter's own is stale.)
+        let stale = SettleEpoch::new(adapter.serial + 1);
+        assert_ne!(stale, epoch);
+        assert_eq!(adapter.settled(&log, SpanKind::Point, &stale), Settled::Unknown("epoch_stale"));
         assert_eq!(adapter.settled(&log, SpanKind::Point, &epoch), Settled::Unknown("epoch_stale"));
     }
 

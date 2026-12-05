@@ -34,6 +34,18 @@ pub(super) fn empty_bindings(pair: SealedPair, lowered: &Lowered) -> Result<[u64
     Ok(bits)
 }
 
+/// The pair's immutable lowering. Tests answer with their own (there is no store in a unit test).
+fn lowered_of(handle: u16) -> Option<Result<&'static Lowered, crate::gpu::native_pass::direct::part::Refusal>> {
+    #[cfg(test)]
+    if let Some(lowered) = TEST_LOWERED.with(std::cell::Cell::get) { return Some(Ok(lowered)); }
+    store_client::plan::lowered(handle)
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_LOWERED: std::cell::Cell<Option<&'static Lowered>> = const { std::cell::Cell::new(None) };
+}
+
 struct Provider {
     epoch: u64,
     map: Arc<KeyMap<KeyMapRecord>>,
@@ -55,7 +67,7 @@ impl Provider {
         let issued = VS | if record.pair.ps.is_some() { PS } else { 0 };
         if record.stages != issued || !record.targets.complete() { return Err(unknown); }
 
-        let lowered = store_client::plan::lowered(record.pair.handle).and_then(Result::ok).ok_or(unknown)?;
+        let lowered = lowered_of(record.pair.handle).and_then(Result::ok).ok_or(unknown)?;
         let bits = empty_bindings(record.pair, lowered)?;
         if !self.map.is_current(epoch) { return Err(unknown); }
         out.write_bits = bits;
@@ -144,5 +156,74 @@ mod tests {
         for queue in [0, 3, crate::gpu::GFX] {
             assert_eq!(provider.complete_through(queue), 0);
         }
+    }
+
+    use super::super::targets::{TargetKind, Targets};
+    use crate::gpu::native_pass::packet::keymap::{BindingsProof, IssueRecord};
+
+    const EPOCH: u64 = 9;
+
+    fn key() -> DrawKey { DrawKey { packet: 0x1000, sequence: 3, entry: 1, ordinal: 2, ..DrawKey::default() } }
+
+    /// A map with `key()` published as a confirmed vertex-only issue that writes `targets`, and a lowering the
+    /// provider finds for any handle.
+    fn confirmed(lowered: Lowered, targets: &[(TargetKind, std::ops::Range<u64>)]) -> (Arc<KeyMap<KeyMapRecord>>, Arc<dyn WriteFacts>) {
+        TEST_LOWERED.with(|slot| slot.set(Some(Box::leak(Box::new(lowered)))));
+        let map = KeyMap::arm(EPOCH).unwrap();
+        let ticket = map.reserve(EPOCH, Some(key())).unwrap().ticket();
+        let record = IssueRecord {
+            pair: pair(None), vs_generation: 1, ps_generation: None, stages: VS,
+            bindings_proof: BindingsProof { producer: 0, encoder: 0, serial: 0, words: Arc::from([]) },
+            targets: Targets::fixture(targets),
+        };
+        ticket.finish(&Ok(record)).unwrap();
+        let facts = provider(true, EPOCH, &map).unwrap();
+        (map, facts)
+    }
+
+    fn fill_of(facts: &Arc<dyn WriteFacts>, key: DrawKey) -> Option<DrawWrites> {
+        let mut out = DrawWrites::default();
+        facts.fill(&key, EPOCH, &mut out).then_some(out)
+    }
+
+    #[test]
+    fn ba_a_confirmed_draw_fills_its_targets_and_no_address_stores() {
+        let (_map, facts) = confirmed(NativeStore::p7_fixture_lowering(0, VERSION), &[(TargetKind::Color, 0x1000..0x2000)]);
+        let out = fill_of(&facts, key()).unwrap();
+        assert_eq!(out.targets, vec![0x1000..0x2000]);
+        assert!(out.no_address_stores && out.bindings.is_empty());
+    }
+
+    #[test]
+    fn ba_an_unproven_binding_range_fills_nothing() {
+        let mut lowered = NativeStore::p7_fixture_lowering(0, VERSION);
+        lowered.vertex.bound_slots = Some(1 << 63);
+        let (_map, facts) = confirmed(lowered, &[(TargetKind::Color, 0x1000..0x2000)]);
+        assert_eq!(fill_of(&facts, key()), None);
+    }
+
+    #[test]
+    fn ba_the_whole_key_must_match_a_confirmed_record() {
+        let (_map, facts) = confirmed(NativeStore::p7_fixture_lowering(0, VERSION), &[(TargetKind::Color, 0x1000..0x2000)]);
+        let mut caller = key();
+        caller.depth = 1;
+        caller.callers[0] = 0x500;
+        for other in [DrawKey { ordinal: 3, ..key() }, DrawKey { sequence: 4, ..key() }, DrawKey { entry: 2, ..key() },
+            DrawKey { packet: 0x1004, ..key() }, caller]
+        {
+            assert_eq!(fill_of(&facts, other), None, "{other:?}");
+        }
+    }
+
+    #[test]
+    fn ba_a_pending_or_stale_record_fills_nothing() {
+        TEST_LOWERED.with(|slot| slot.set(Some(Box::leak(Box::new(NativeStore::p7_fixture_lowering(0, VERSION))))));
+        let map = KeyMap::arm(EPOCH).unwrap();
+        let _reservation = map.reserve(EPOCH, Some(key())).unwrap();
+        let facts = provider(true, EPOCH, &map).unwrap();
+        assert_eq!(fill_of(&facts, key()), None, "reserved, not published");
+        let (map, facts) = confirmed(NativeStore::p7_fixture_lowering(0, VERSION), &[]);
+        map.invalidate();
+        assert_eq!(fill_of(&facts, key()), None);
     }
 }

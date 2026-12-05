@@ -19,6 +19,7 @@
 //! Rows (the NFRAME rows, once per armed NPASS window, token order append-only, lane T scores
 //! them): see `render_rows`.
 
+pub(crate) mod detile;
 pub mod effects;
 pub mod reader;
 pub mod regs;

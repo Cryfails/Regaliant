@@ -127,14 +127,19 @@ pub fn emit_status() -> String {
 }
 
 fn emit(cb: u64, dw: &[u32]) -> u64 {
+    use crate::gpu::native_pass::clip::stamp;
+    let epoch = stamp::epoch();
     if emit_census() {
         EMITS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
     if obs::capture(obs::group::CALLERS | obs::group::PACKETS) {
-        return emit_observed(cb, dw);
+        return emit_observed(cb, dw, epoch);
     }
+    let pin = if epoch != 0 { stamp::begin_emit(epoch, cb) } else { None };
     let p = alloc_dw(cb, dw.len() as u32);
     if p != 0 {
+        #[cfg(test)]
+        if let Some(after) = STAMP_AFTER_ALLOC.take() { after(); }
         use crate::gpu::native_pass::{handover_active, handover::{WriteOp, prepare_write}};
         let write = if handover_active() {
             prepare_write(Some(cb), p, dw.len() as u64 * 4, WriteOp::PacketCopy)
@@ -143,10 +148,19 @@ fn emit(cb: u64, dw: &[u32]) -> u64 {
         };
         unsafe { std::ptr::copy_nonoverlapping(dw.as_ptr(), p as *mut u32, dw.len()) };
         if let Some(write) = write { write.complete(); }
-        let stamp = crate::gpu::native_pass::clip::stamp::epoch();
-        if stamp != 0 { crate::gpu::native_pass::clip::stamp::emit(stamp, cb, p, dw); }
+        if epoch != 0 { stamp::finish_emit(pin, epoch, cb, p, dw); }
     }
     p
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static STAMP_AFTER_ALLOC: std::cell::Cell<Option<fn()>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn stamp_test_emit_observed(cb: u64, dw: &[u32]) -> u64 {
+    emit_observed(cb, dw, crate::gpu::native_pass::clip::stamp::epoch())
 }
 
 fn writer_kind(dw: &[u32]) -> (u64, Option<u64>) {
@@ -171,7 +185,8 @@ fn writer_kind(dw: &[u32]) -> (u64, Option<u64>) {
 }
 
 #[inline(never)]
-fn emit_observed(cb: u64, dw: &[u32]) -> u64 {
+fn emit_observed(cb: u64, dw: &[u32], epoch: u64) -> u64 {
+    use crate::gpu::native_pass::clip::stamp;
     let (kind, target) = writer_kind(dw);
     let collect = obs::isolated(obs::group::CALLERS);
     let counter = obs::CallerProbe::begin(collect);
@@ -185,9 +200,12 @@ fn emit_observed(cb: u64, dw: &[u32]) -> u64 {
     } else {
         upper::CallerWitness::unknown()
     };
+    let pin = if epoch != 0 { stamp::begin_emit(epoch, cb) } else { None };
     let (p, grew) = if packets { alloc_dw_observed(cb, dw.len() as u32) }
         else { (alloc_dw(cb, dw.len() as u32), false) };
     if p != 0 {
+        #[cfg(test)]
+        if let Some(after) = STAMP_AFTER_ALLOC.take() { after(); }
         use crate::gpu::native_pass::{handover_active, handover::{WriteOp, prepare_write}};
         let write = if handover_active() {
             prepare_write(Some(cb), p, dw.len() as u64 * 4, WriteOp::PacketCopy)
@@ -196,8 +214,7 @@ fn emit_observed(cb: u64, dw: &[u32]) -> u64 {
         };
         unsafe { std::ptr::copy_nonoverlapping(dw.as_ptr(), p as *mut u32, dw.len()) };
         if let Some(write) = write { write.complete(); }
-        let stamp = crate::gpu::native_pass::clip::stamp::epoch();
-        if stamp != 0 { crate::gpu::native_pass::clip::stamp::emit(stamp, cb, p, dw); }
+        if epoch != 0 { stamp::finish_emit(pin, epoch, cb, p, dw); }
     }
     if !packets {
         return p;

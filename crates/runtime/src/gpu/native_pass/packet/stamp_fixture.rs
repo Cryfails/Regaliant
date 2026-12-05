@@ -25,6 +25,7 @@ fn sf_data_window(f: &E1Fixture) -> u64 {
 }
 
 fn sf_arm(f: &E1Fixture, on: bool) {
+    stamp::sw::legacy_fixture(on);
     stop();
     stamp::stop();
     crate::gpu::tune::store_native_pass(1);

@@ -10622,8 +10622,15 @@ impl Cp {
                 || self.stamp_past(),
                 || self.chunk_cmds as usize, || self.reg(Space::Ctx, 0x204))
         } else { (None, BeginRoute::Old) };
-        let a7 = Self::a7_indexed_draw::<A7>(opcode, super::native_pass::direct::capture::enabled);
-        let _capture = if a7 && _packet.is_some() && c2_route != BeginRoute::RetryOld {
+        let spot = if CAPTURE == CAPTURE_SPOT && Self::observe_kind(opcode) == obs::code::kind::DRAW {
+            super::native_pass::spotcap::Scope::begin(at)
+        } else { None };
+        if spot.is_some() { self.repeat_ok = false; }
+        let a7 = if CAPTURE == CAPTURE_SPOT { spot.is_some() } else {
+            CAPTURE == CAPTURE_A7
+                && Self::a7_indexed_draw::<true>(opcode, super::native_pass::direct::capture::enabled)
+        };
+        let _capture = if CAPTURE == CAPTURE_A7 && a7 && _packet.is_some() && c2_route != BeginRoute::RetryOld {
             super::native_pass::direct::capture::CaptureScope::for_draw(at)
         } else { None };
         let (c2_end, stop_before) = match c2_route {

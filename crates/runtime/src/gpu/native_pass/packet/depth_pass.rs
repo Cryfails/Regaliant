@@ -20,6 +20,42 @@ const MAX_WRITES: usize = 4096;
 const CLIP: u32 = 0x204;
 const VIEWPORT: u32 = 0x10f;
 
+/// The context registers the slot lowering pushes into its witness, in the order it pushes them: the 27 pass words
+/// (`CheckedPass::check`, direct/depth_slots.rs: clip 0x204, DB_Z_INFO and DB_STENCIL_INFO 0x010/0x011, the four
+/// `SAMPLE_REGISTERS`, VTE 0x206, the viewport 0x10f..=0x114, the scissor pairs 0x00c/0x00d 0x081/0x082 0x090/0x091
+/// 0x094/0x095, the depth and stencil controls 0x200/0x10b, DB_RENDER_CONTROL 0x000, the stencil words 0x10c/0x10d)
+/// then the 7 draw words (`SlotDraw::from_words`: the raster mode 0x205, the shader control 0x203, the polygon
+/// offset words 0x2df..=0x2e3). The lowering pushes the stencil and polygon words only when they matter.
+pub(in crate::gpu) const WITNESS_REGS: [u16; 34] = [
+    0x204, 0x010, 0x011, 0x201, 0x292, 0x293, 0x2f8, 0x206, 0x10f, 0x110, 0x111, 0x112, 0x113, 0x114,
+    0x00c, 0x00d, 0x081, 0x082, 0x090, 0x091, 0x094, 0x095, 0x200, 0x10b, 0x000, 0x10c, 0x10d,
+    0x205, 0x203, 0x2df, 0x2e0, 0x2e1, 0x2e2, 0x2e3,
+];
+
+/// `WITNESS_REGS` plus the 9 colour words the draw's colour state reads as card data (`SlotColour`): CB_TARGET_MASK
+/// 0x08e and the eight CB blend controls 0x1e0..=0x1e7.
+pub(in crate::gpu) const CARD_REGS: [u16; 43] = {
+    let mut regs = [0u16; 43];
+    let mut i = 0;
+    while i < 34 { regs[i] = WITNESS_REGS[i]; i += 1; }
+    regs[34] = 0x08e;
+    let mut slot = 0;
+    while slot < 8 { regs[35 + slot] = 0x1e0 + slot as u16; slot += 1; }
+    regs
+};
+
+/// Register to its index in `CARD_REGS`, or `NONE`.
+const NONE: u8 = u8::MAX;
+const CARD_SLOT: [u8; 0x300] = {
+    let mut table = [NONE; 0x300];
+    let mut i = 0;
+    while i < 43 { table[CARD_REGS[i] as usize] = i as u8; i += 1; }
+    table
+};
+
+/// The context register file as a bit set (0x2000 registers), for `Record::unwritten`.
+const FILE_WORDS: usize = 0x2000 / 64;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::gpu) enum Refusal {
     History, Identity, Grown, Resubmitted, SharedWriter, Secondary,
@@ -228,11 +264,24 @@ pub(in crate::gpu) struct Word {
     pub value: u32,
 }
 
+/// The three words of a DRAW_INDEX_OFFSET_2 draw: [header, offset + count, offset, count, initiator], and the
+/// NUM_INSTANCES word current at the draw. Each is the exact word and the address it was read from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::gpu) struct DrawWords {
+    pub offset: Word,
+    pub count: Word,
+    pub instances: Word,
+}
+
 #[derive(Clone, Copy)]
 struct ContextWords {
     clip: Check<Word>,
     viewport: [Option<Word>; 6],
+    /// The last word set for each of `CARD_REGS`, or none: unread, never a default.
+    card: [Option<Word>; 43],
 }
+
+const FRESH: ContextWords = ContextWords { clip: Err(Refusal::DefaultClip), viewport: [None; 6], card: [None; 43] };
 
 pub(in crate::gpu) struct Write {
     pub at: Option<Occurrence>,
@@ -249,6 +298,9 @@ pub(in crate::gpu) struct Draw {
     pub clip: Check<Word>,
     pub prior_writes: usize,
     pub veto: Check<()>,
+    /// Each of `CARD_REGS` as set when the draw issued, or `Unseeded` (unread; the existing refusal for an unread word).
+    context: [(u16, Check<Word>); 43],
+    words: Check<DrawWords>,
 }
 
 pub(in crate::gpu) struct Input {
@@ -287,6 +339,8 @@ pub(in crate::gpu) struct Record {
     viewport_at_bind: Option<[Word; 6]>,
     clear: Vec<Occurrence>,
     terminal_veto: Check<()>,
+    /// Every context register any packet of the record set (SET_CONTEXT_REG and the context pair loads).
+    written: [u64; FILE_WORDS],
 }
 
 pub(in crate::gpu) struct Builder {
@@ -295,6 +349,8 @@ pub(in crate::gpu) struct Builder {
     callers: [u64; PATH],
     state: ContextWords,
     stack: Vec<(usize, ContextWords)>,
+    /// The NUM_INSTANCES word. Not context state: a push, a restore and a copy leave it, a clear drops it.
+    instances: Option<Word>,
     word_budget: usize,
     protected: BTreeMap<u64, u64>,
     pending: Option<Occurrence>,
@@ -388,10 +444,10 @@ impl Builder {
         let mut builder = Self {
             record: Record { capture, input, commands: Vec::new(), children: Vec::new(), blocks: Vec::new(), references: Vec::new(),
                 draws: BTreeMap::new(), writes: Vec::new(), first_pass: None, viewport_at_bind: None,
-                clear: Vec::new(), terminal_veto: Ok(()) },
+                clear: Vec::new(), terminal_veto: Ok(()), written: [0; FILE_WORDS] },
             frames: vec![Frame { buffer: 0, next, end, draw_ordinal, edge: None, in_pass: false }],
-            callers: [0; PATH], state: ContextWords { clip: Err(Refusal::Unseeded), viewport: [None; 6] },
-            stack: Vec::new(), word_budget: MAX_WORDS, protected, pending: None, pair_index: 0, returns: 0,
+            callers: [0; PATH], state: ContextWords { clip: Err(Refusal::Unseeded), ..FRESH },
+            stack: Vec::new(), instances: None, word_budget: MAX_WORDS, protected, pending: None, pair_index: 0, returns: 0,
             veto: Ok(()), failure: None,
         };
         builder.lifetime(0)?;
@@ -502,7 +558,10 @@ impl Builder {
                 | DISPATCH_DIRECT | DISPATCH_INDIRECT | WRITE_DATA | COPY_DATA | DMA_DATA) => return Ok(at),
             Some(COND_EXEC | SET_PREDICATION | REWIND | WAIT_REG_MEM | WAIT_REG_MEM64) => return Err(Refusal::Branch),
             Some(CONTEXT_CONTROL) if fetched.len() == 3 && fetched[1..] == [0, 0] => (),
-            Some(NOP | SET_BASE | INDEX_BUFFER_SIZE | INDEX_BASE | INDEX_TYPE | NUM_INSTANCES | SET_CONFIG_REG
+            Some(NUM_INSTANCES) => {
+                self.instances = (fetched.len() == 2).then(|| Word { command: ordinal, address: address + 4, value: fetched[1] });
+            }
+            Some(NOP | SET_BASE | INDEX_BUFFER_SIZE | INDEX_BASE | INDEX_TYPE | SET_CONFIG_REG
                 | SET_SH_REG | SET_SH_REG_INDEX | SET_UCONFIG_REG | SET_UCONFIG_REG_INDEX) | None => (),
             _ => return Err(Refusal::UnknownOpcode),
         }
@@ -511,6 +570,10 @@ impl Builder {
     }
 
     fn set(&mut self, register: u32, value: Word) {
+        if let Some(word) = self.record.written.get_mut(register as usize / 64) { *word |= 1 << (register % 64); }
+        if let Some(&slot) = CARD_SLOT.get(register as usize).filter(|&&slot| slot != NONE) {
+            self.state.card[usize::from(slot)] = Some(value);
+        }
         if register == CLIP { self.state.clip = Ok(value); }
         if let Some(slot) = register.checked_sub(VIEWPORT).and_then(|i| self.state.viewport.get_mut(i as usize)) {
             *slot = Some(value);
@@ -523,7 +586,8 @@ impl Builder {
             self.stack.push((at.ordinal, self.state));
         }
         if matches!(operation, 0 | 3) {
-            self.state = ContextWords { clip: Err(Refusal::DefaultClip), viewport: [None; 6] };
+            self.state = FRESH;
+            self.instances = None;
         }
         let context = match operation {
             0 => Context::Clear,
@@ -659,6 +723,39 @@ impl Builder {
         })
     }
 
+    /// F1: take the pair table at `table` (the block `at` loads) from the copy `words` made at the bind, as immutable
+    /// words. Returns the protected storage index for `PairWindow::storage`. Call after `fetch` and before
+    /// `pair_window`. The copy is the exact table, `8 * count` bytes in the block's mapping. A later live re-read is
+    /// compared by `Record::pair_live` (and by `pair`'s fetched words), and a difference is `PairChanged`. The same
+    /// table copied twice is one storage. A range that overlaps other protected words is `Snapshot`.
+    pub(in crate::gpu) fn protect_pairs(&mut self, at: Occurrence, table: u64, words: Words) -> Check<usize> {
+        self.checked(|this| {
+            let header: [u32; 4] = this.pending(at)?.try_into().map_err(|_| Refusal::PairWindow)?;
+            let is_pair = [op::LOAD_CONTEXT_REG_INDEX, op::LOAD_SH_REG_INDEX, op::LOAD_UCONFIG_REG]
+                .into_iter().any(|opcode| header[0] == pm4_hdr(opcode, 3, false));
+            let count = u64::from(header[3]);
+            let loaded = u64::from(header[1]) | u64::from(header[2]) << 32;
+            let range = words.range();
+            if !is_pair || count == 0 || table != loaded || range != (table..table + 8 * count) {
+                return Err(Refusal::PairWindow);
+            }
+            if words.storage().mapping != this.record.capture.identity.mapping { return Err(Refusal::Snapshot); }
+            let have = &this.record.input.protected;
+            if let Some(index) = have.iter().position(|w| w.range() == range) {
+                let same = have[index].storage() == words.storage()
+                    && have[index].get(table, 2 * count as usize) == words.get(table, 2 * count as usize);
+                return if same { Ok(index) } else { Err(Refusal::Snapshot) };
+            }
+            if have.len() >= MAX_RANGES || 2 * count as usize > MAX_WORDS { return Err(Refusal::Budget); }
+            if this.protected.range(..range.end).next_back().is_some_and(|(_, end)| *end > range.start) {
+                return Err(Refusal::Snapshot);
+            }
+            this.protected.insert(range.start, range.end);
+            this.record.input.protected.push(words);
+            Ok(this.record.input.protected.len() - 1)
+        })
+    }
+
     /// Record other consumed words, such as indirect draw arguments, before
     /// completing their command. The same hold owns the bytes and their identity.
     pub(in crate::gpu) fn reference(&mut self, at: Occurrence, storage: usize, address: u64, fetched: &[u32]) -> Check<()> {
@@ -773,8 +870,17 @@ impl Builder {
                 if this.record.commands[at.ordinal].in_pass && this.record.viewport_at_bind.is_none() {
                     return Err(Refusal::Viewport);
                 }
+                let words = match (opcode, this.pending(at)?) {
+                    (Some(op::DRAW_INDEX_OFFSET_2), &[_, _, offset, count, _]) => this.instances.ok_or(Refusal::Unseeded).map(|instances| DrawWords {
+                        offset: Word { command: at.ordinal, address: at.packet + 8, value: offset },
+                        count: Word { command: at.ordinal, address: at.packet + 12, value: count },
+                        instances,
+                    }),
+                    _ => Err(Refusal::Identity),
+                };
+                let context = std::array::from_fn(|i| (CARD_REGS[i], this.state.card[i].ok_or(Refusal::Unseeded)));
                 let item = Draw { key, at, viewport: this.viewport(), clip: this.state.clip,
-                    prior_writes: this.record.writes.len(), veto: this.veto };
+                    prior_writes: this.record.writes.len(), veto: this.veto, context, words };
                 if this.record.draws.insert((key.callers, key.packet), item).is_some() {
                     return Err(Refusal::Identity);
                 }
@@ -1058,6 +1164,281 @@ mod tests {
         assert_eq!(record.clip(ACCEPTED, children[1].2, &key(child_draw, 0)), Ok(1));
         assert_eq!(record.clip(ACCEPTED, CB, &key(child_draw, 0)), Err(Refusal::Identity));
     }
+
+    // ----- round 2 T2: the context-word table and the pair protection
+
+    const SET: u32 = op::SET_CONTEXT_REG;
+    const OFFSET_DRAW: [u32; 5] = [pm4_hdr(op::DRAW_INDEX_OFFSET_2, 4, false), 9, 4, 5, 0];
+
+    fn set_regs(first: u32, values: &[u32]) -> Vec<u32> {
+        [&[pm4_hdr(SET, 1 + values.len() as u32, false), first][..], values].concat()
+    }
+
+    fn num_instances(n: u32) -> [u32; 2] { [pm4_hdr(op::NUM_INSTANCES, 1, false), n] }
+
+    fn state_op(operation: u32) -> [u32; 4] { [pm4_hdr(op::NOP, 3, false), DS_MAGIC, pop::CONTEXT_STATE, operation] }
+
+    fn is_draw(words: &[u32]) -> bool {
+        matches!((words[0] >> 8) & 0xff, op::DRAW_INDEX_AUTO | op::DRAW_INDEX_OFFSET_2)
+    }
+
+    /// The viewport pair block, then `packets` in order; each draw packet is used. Returns the record, the packet
+    /// occurrences and the draw keys in order.
+    fn scenario(input_edit: impl FnOnce(&mut Input), packets: &[Vec<u32>]) -> (Record, Vec<Occurrence>, Vec<DrawKey>) {
+        let pairs = viewport_pairs();
+        let words = [header(6).to_vec(), packets.concat()].concat();
+        let mut input = input(words, &pairs, ROOT);
+        input_edit(&mut input);
+        let mut b = Builder::new(capture(ROOT, false, None), input).unwrap();
+        read_pairs(&mut b, ROOT, &pairs, PairScope::Pass, false);
+        b.bind_viewport().unwrap();
+        let (mut address, mut ordinal) = (ROOT + 16, 0);
+        let (mut occurrences, mut keys) = (Vec::new(), Vec::new());
+        for packet in packets {
+            let at = fetch(&mut b, address, packet);
+            if is_draw(packet) {
+                let k = key(at, ordinal);
+                b.use_draw(at, k, 1, Ok(Vec::new())).unwrap();
+                keys.push(k);
+                ordinal += 1;
+            }
+            occurrences.push(at);
+            address += 4 * packet.len() as u64;
+        }
+        (b.finish().unwrap(), occurrences, keys)
+    }
+
+    fn ctx(record: &Record, k: &DrawKey, register: u16) -> Check<Word> {
+        let table = record.draw_context(k).unwrap();
+        let (found, word) = table[CARD_REGS.iter().position(|&r| r == register).unwrap()];
+        assert_eq!(found, register);
+        word
+    }
+
+    #[test]
+    fn register_lists_are_the_lowering_lists() {
+        assert_eq!(WITNESS_REGS.len(), 34);
+        assert_eq!(CARD_REGS.len(), 43);
+        assert_eq!(WITNESS_REGS[..3], [0x204, 0x010, 0x011]);
+        assert_eq!(WITNESS_REGS[3..7], [0x201, 0x292, 0x293, 0x2f8]);
+        assert_eq!(WITNESS_REGS[8..14], [0x10f, 0x110, 0x111, 0x112, 0x113, 0x114]);
+        assert_eq!(WITNESS_REGS[26], 0x10d);
+        assert_eq!(WITNESS_REGS[27..], [0x205, 0x203, 0x2df, 0x2e0, 0x2e1, 0x2e2, 0x2e3]);
+        assert_eq!(CARD_REGS[..34], WITNESS_REGS);
+        assert_eq!(CARD_REGS[34..], [0x08e, 0x1e0, 0x1e1, 0x1e2, 0x1e3, 0x1e4, 0x1e5, 0x1e6, 0x1e7]);
+        let mut sorted = CARD_REGS;
+        sorted.sort_unstable();
+        assert!(sorted.windows(2).all(|pair| pair[0] != pair[1]), "a register twice");
+        for (i, &register) in CARD_REGS.iter().enumerate() {
+            assert_eq!(CARD_SLOT[usize::from(register)], i as u8);
+        }
+        assert_eq!(CARD_SLOT.iter().filter(|&&slot| slot != NONE).count(), 43);
+    }
+
+    #[test]
+    fn draw_context_and_words_carry_set_words_and_refuse_unread() {
+        let packets = [
+            set_regs(CLIP, &[CLIP_WORD]), set_regs(0x205, &[0x11]), set_regs(0x1e0, &[0, 0x4000_0000]),
+            num_instances(3).to_vec(), OFFSET_DRAW.to_vec(),
+        ];
+        let (record, at, keys) = scenario(|_| (), &packets);
+        let k = keys[0];
+        // A SET_CONTEXT_REG word keeps the address it was read from (the guest address).
+        assert_eq!(ctx(&record, &k, 0x205), Ok(Word { command: at[1].ordinal, address: at[1].packet + 8, value: 0x11 }));
+        assert_eq!(ctx(&record, &k, 0x1e1), Ok(Word { command: at[2].ordinal, address: at[2].packet + 12, value: 0x4000_0000 }));
+        assert_eq!(ctx(&record, &k, 0x204).map(|w| w.value), Ok(CLIP_WORD));
+        // A pair word (the viewport) is read from the table.
+        assert_eq!(ctx(&record, &k, 0x111).map(|w| (w.address, w.value)), Ok((TABLE + 8 * 2 + 4, 22)));
+        // Never set: unread, not a default.
+        for register in [0x203, 0x08e, 0x1e2, 0x2e3, 0x000, 0x10c] {
+            assert_eq!(ctx(&record, &k, register), Err(Refusal::Unseeded), "{register:#x}");
+        }
+        let words = record.draw_words(&k).unwrap();
+        assert_eq!((words.offset.value, words.count.value, words.instances.value), (4, 5, 3));
+        assert_eq!((words.offset.address, words.count.address), (at[4].packet + 8, at[4].packet + 12));
+        assert_eq!(words.instances.address, at[3].packet + 4);
+        assert_eq!(record.pass_draws().map(|d| d.key).collect::<Vec<_>>(), keys);
+        assert_eq!(Refusal::Unseeded.name(), "clip_stamp_unseeded");
+        assert_eq!(record.mapping(), STREAM.mapping);
+        assert_eq!(record.generation(0), STREAM.generation);
+        assert_eq!(record.generation(1), DATA.generation);
+        assert_eq!(record.generation(9), 0);
+        assert_eq!(record.word_storage(&ctx(&record, &k, 0x205).unwrap()), Some(0));
+        assert_eq!(record.word_storage(&ctx(&record, &k, 0x111).unwrap()), Some(1));
+    }
+
+    #[test]
+    fn context_words_follow_push_clear_restore_and_instances_follow_clear() {
+        let packets = [
+            set_regs(0x205, &[1]), num_instances(2).to_vec(), state_op(1).to_vec(),
+            vec![pm4_hdr(op::CLEAR_STATE, 1, false), 0], OFFSET_DRAW.to_vec(),
+            state_op(2).to_vec(), OFFSET_DRAW.to_vec(), num_instances(7).to_vec(), OFFSET_DRAW.to_vec(),
+        ];
+        let (record, at, keys) = scenario(|_| (), &packets);
+        assert_eq!(ctx(&record, &keys[0], 0x205), Err(Refusal::Unseeded));
+        assert_eq!(record.draw_words(&keys[0]), Err(Refusal::Unseeded));
+        assert_eq!(ctx(&record, &keys[1], 0x205).map(|w| (w.value, w.command)), Ok((1, at[0].ordinal)));
+        assert_eq!(record.draw_words(&keys[1]), Err(Refusal::Unseeded));
+        assert_eq!(record.draw_words(&keys[2]).map(|w| w.instances.value), Ok(7));
+        assert_eq!(record.pass_draws().count(), 3);
+    }
+
+    #[test]
+    fn written_registers_are_those_any_packet_set() {
+        let packets = [set_regs(0x205, &[1]), vec![pm4_hdr(op::CLEAR_STATE, 1, false), 0], OFFSET_DRAW.to_vec(), set_regs(0x2e0, &[4, 5])];
+        let packets = [vec![num_instances(1).to_vec()], packets.to_vec()].concat();
+        let (record, ..) = scenario(|_| (), &packets);
+        assert!(!record.unwritten(0x205));
+        assert!(!record.unwritten(0x2e0) && !record.unwritten(0x2e1));
+        // The context pair loads count (the viewport words came through the table).
+        assert!(!record.unwritten(0x10f) && !record.unwritten(0x114));
+        assert!(record.unwritten(0x203) && record.unwritten(0x2e2) && record.unwritten(0x201));
+        // A clear is not a write, and a register outside the file is never proven unwritten.
+        assert!(record.unwritten(0x2f8));
+        assert!(!record.unwritten(0x2000) && !record.unwritten(u16::MAX));
+    }
+
+    #[test]
+    fn draw_accessors_refuse_other_draws_wrong_keys_and_vetoed_evidence() {
+        let packets = [num_instances(1).to_vec(), DRAW.to_vec(), OFFSET_DRAW.to_vec()];
+        let (record, _, keys) = scenario(|_| (), &packets);
+        // An index-auto draw has no offset words; the context is still its own.
+        assert_eq!(record.draw_words(&keys[0]), Err(Refusal::Identity));
+        assert!(record.draw_context(&keys[0]).is_ok());
+        assert_eq!(record.draw_words(&keys[1]).map(|w| w.offset.value), Ok(4));
+        let stray = DrawKey { sequence: keys[1].sequence + 1, ..keys[1] };
+        assert_eq!(record.draw_words(&stray).err(), Some(Refusal::Identity));
+        assert_eq!(record.draw_context(&stray).err(), Some(Refusal::Identity));
+        let unknown = DrawKey { packet: keys[1].packet + 4, ..keys[1] };
+        assert_eq!(record.draw_context(&unknown).err(), Some(Refusal::Identity));
+        // No write evidence before the bind: the words are not proven to be the words the title issued.
+        let (vetoed, _, keys) = scenario(|input| input.prior_writes = Err(Refusal::WritesUnknown), &packets);
+        assert_eq!(vetoed.draw_context(&keys[1]).err(), Some(Refusal::WritesUnknown));
+        assert_eq!(vetoed.draw_words(&keys[1]).err(), Some(Refusal::WritesUnknown));
+    }
+
+    #[test]
+    fn a_draw_with_no_num_instances_is_unread() {
+        let (record, _, keys) = scenario(|_| (), &[OFFSET_DRAW.to_vec()]);
+        assert_eq!(record.draw_words(&keys[0]), Err(Refusal::Unseeded));
+        assert!(record.draw_context(&keys[0]).is_ok());
+    }
+
+    fn data_copy(pairs: &[[u32; 2]]) -> Words { Words::immutable(DATA, TABLE, pairs.as_flattened().into()).unwrap() }
+
+    fn header_builder() -> (Builder, Occurrence) {
+        let words = [&header(6)[..], &header(6)].concat();
+        let mut b = Builder::new(capture(ROOT, false, None), input(words, &[], ROOT)).unwrap();
+        let at = fetch(&mut b, ROOT, &header(6));
+        (b, at)
+    }
+
+    #[test]
+    fn protected_pair_copy_is_what_the_walk_and_the_record_read() {
+        let pairs = viewport_pairs();
+        let (mut b, at) = header_builder();
+        let storage = b.protect_pairs(at, TABLE, data_copy(&pairs)).unwrap();
+        assert_eq!(storage, 1);
+        b.pair_window(at, PairWindow { storage, ..window(6, PairScope::Pass, false) }).unwrap();
+        for (i, &pair) in pairs.iter().enumerate() {
+            let mut live = pair;
+            if i == 3 {
+                // The live re-read differs from the copy: the walk is vetoed, never silently using the live word.
+                live[1] += 1;
+                assert_eq!(b.pair(at, i as u32, live, None), Err(Refusal::PairChanged));
+                assert_eq!(Refusal::PairChanged.name(), "clip_pair_changed_at_use");
+                return;
+            }
+            b.pair(at, i as u32, live, None).unwrap();
+        }
+    }
+
+    #[test]
+    fn protected_pair_copy_records_and_compares_a_live_reread() {
+        let pairs = viewport_pairs();
+        let words = [&header(6)[..], &DRAW].concat();
+        let mut b = Builder::new(capture(ROOT, false, None), input(words, &[], ROOT)).unwrap();
+        let at = fetch(&mut b, ROOT, &header(6));
+        let storage = b.protect_pairs(at, TABLE, data_copy(&pairs)).unwrap();
+        b.pair_window(at, PairWindow { storage, ..window(6, PairScope::Pass, false) }).unwrap();
+        for (i, &pair) in pairs.iter().enumerate() { b.pair(at, i as u32, pair, None).unwrap(); }
+        b.bind_viewport().unwrap();
+        let draw = fetch(&mut b, ROOT + 16, &DRAW);
+        b.use_draw(draw, key(draw, 0), 1, Ok(Vec::new())).unwrap();
+        let record = b.finish().unwrap();
+        // The record's pairs are the copy, and the block's table, address and storage are the guest ones.
+        assert_eq!(record.pairs(0), Some(pairs.as_slice()));
+        assert_eq!(record.blocks()[0].window.storage, storage);
+        assert_eq!(record.blocks()[0].table, TABLE);
+        assert_eq!(record.generation(storage), DATA.generation);
+        let live = pairs.as_flattened();
+        assert_eq!(record.pair_live(0, live), Ok(()));
+        let mut changed = live.to_vec();
+        changed[11] ^= 1;
+        assert_eq!(record.pair_live(0, &changed), Err(Refusal::PairChanged));
+        assert_eq!(record.pair_live(0, &live[..10]), Err(Refusal::PairChanged));
+        assert_eq!(record.pair_live(1, live), Err(Refusal::PairWindow));
+        // The draw keeps the guest packet address.
+        assert_eq!(record.draw_context(&key(draw, 0)).map(|_| ()), Ok(()));
+        assert_eq!(record.word_storage(&record.draw_context(&key(draw, 0)).unwrap()[8].1.unwrap()), Some(storage));
+    }
+
+    #[test]
+    fn a_table_loaded_twice_is_one_copy_and_a_different_copy_is_refused() {
+        let pairs = viewport_pairs();
+        let (mut b, first) = header_builder();
+        let storage = b.protect_pairs(first, TABLE, data_copy(&pairs)).unwrap();
+        b.pair_window(first, PairWindow { storage, ..window(6, PairScope::Pass, false) }).unwrap();
+        for (i, &pair) in pairs.iter().enumerate() { b.pair(first, i as u32, pair, None).unwrap(); }
+        let second = fetch(&mut b, ROOT + 16, &header(6));
+        assert_eq!(b.protect_pairs(second, TABLE, data_copy(&pairs)), Ok(storage));
+        let mut other = pairs;
+        other[5][1] += 1;
+        assert_eq!(b.protect_pairs(second, TABLE, data_copy(&other)), Err(Refusal::Snapshot));
+    }
+
+    #[test]
+    fn protect_pairs_refuses_the_wrong_table_range_mapping_and_packet() {
+        let pairs = viewport_pairs();
+        let (mut b, at) = header_builder();
+        assert_eq!(b.protect_pairs(at, TABLE + 8, data_copy(&pairs)), Err(Refusal::PairWindow));
+        let (mut b, at) = header_builder();
+        let short = Words::immutable(DATA, TABLE, pairs[..5].as_flattened().into()).unwrap();
+        assert_eq!(b.protect_pairs(at, TABLE, short), Err(Refusal::PairWindow));
+        let (mut b, at) = header_builder();
+        let elsewhere = Words::immutable(Storage { mapping: 5, ..DATA }, TABLE, pairs.as_flattened().into()).unwrap();
+        assert_eq!(b.protect_pairs(at, TABLE, elsewhere), Err(Refusal::Snapshot));
+        // The copy may not overlap other protected words.
+        let words = [&header(6)[..], &header(6)].concat();
+        let mut crowded = input(words, &[], ROOT);
+        let neighbour = Storage { allocation: 3, ..STREAM };
+        crowded.protected.push(Words::immutable(neighbour, TABLE + 16, vec![0u32; 4].into()).unwrap());
+        let mut b = Builder::new(capture(ROOT, false, None), crowded).unwrap();
+        let at = fetch(&mut b, ROOT, &header(6));
+        assert_eq!(b.protect_pairs(at, TABLE, data_copy(&pairs)), Err(Refusal::Snapshot));
+        // Only a pair load packet takes a copy.
+        let words = [&header(6)[..], &DRAW].concat();
+        let mut b = Builder::new(capture(ROOT, false, None), input(words, &pairs, ROOT)).unwrap();
+        read_pairs(&mut b, ROOT, &pairs, PairScope::Pass, false);
+        let draw = fetch(&mut b, ROOT + 16, &DRAW);
+        assert_eq!(b.protect_pairs(draw, TABLE, data_copy(&pairs)), Err(Refusal::PairWindow));
+    }
+
+    #[test]
+    fn reference_words_come_from_the_protected_copy() {
+        let words = [&header(6)[..], &DRAW].concat();
+        let pairs = viewport_pairs();
+        let mut b = Builder::new(capture(ROOT, false, None), input(words, &pairs, ROOT)).unwrap();
+        read_pairs(&mut b, ROOT, &pairs, PairScope::Pass, false);
+        b.bind_viewport().unwrap();
+        let draw = fetch(&mut b, ROOT + 16, &DRAW);
+        b.reference(draw, 0, ROOT + 20, &DRAW[1..]).unwrap();
+        b.use_draw(draw, key(draw, 0), 1, Ok(Vec::new())).unwrap();
+        let record = b.finish().unwrap();
+        assert_eq!(record.reference_words(&record.references()[0]), Some(&DRAW[1..]));
+        let stray = Reference { command: draw, storage: 0, address: ROOT + 20, dwords: 40 };
+        assert_eq!(record.reference_words(&stray), None);
+    }
 }
 
 impl Record {
@@ -1074,6 +1455,73 @@ impl Record {
     pub(in crate::gpu) fn clear(&self) -> &[Occurrence] { &self.clear }
     pub(in crate::gpu) fn terminal_veto(&self) -> Check<()> { self.terminal_veto }
     pub(in crate::gpu::native_pass) fn capture(&self) -> &SpotPassCapture { &self.capture }
+
+    /// The in-pass draws in packet order (command order, child buffers in place).
+    pub(in crate::gpu) fn pass_draws(&self) -> impl Iterator<Item = &Draw> {
+        self.commands.iter().filter(|command| command.in_pass && command.issued == Some(1))
+            .filter_map(|command| self.draws.get(&(command.at.callers, command.at.packet)))
+    }
+
+    /// The draw of this key (identity as the dispatcher fed it) with no write evidence refusing it. Keyed by the
+    /// guest packet address, also when the commands run from a copy.
+    fn draw_of(&self, key: &DrawKey) -> Check<&Draw> {
+        let draw = self.draws.get(&(key.callers, key.packet)).ok_or(Refusal::Identity)?;
+        if *key != draw.key { return Err(Refusal::Identity); }
+        draw.veto?;
+        Ok(draw)
+    }
+
+    /// Each of `CARD_REGS`, in order, as set when the draw issued. A word nobody set since the record began or since
+    /// the last context clear is `Err(Unseeded)`, never a default.
+    pub(in crate::gpu) fn draw_context(&self, key: &DrawKey) -> Check<&[(u16, Check<Word>); 43]> {
+        Ok(&self.draw_of(key)?.context)
+    }
+
+    /// DRAW_INDEX_OFFSET_2 offset and count, and the NUM_INSTANCES word current at the draw. Another draw opcode is
+    /// `Identity`; no NUM_INSTANCES since the last clear is `Unseeded`.
+    pub(in crate::gpu) fn draw_words(&self, key: &DrawKey) -> Check<DrawWords> {
+        self.draw_of(key)?.words
+    }
+
+    /// No packet of the record sets this context register. A register outside the file is never proven unwritten.
+    pub(in crate::gpu) fn unwritten(&self, register: u16) -> bool {
+        self.written.get(usize::from(register) / 64).is_some_and(|word| word & 1 << (register % 64) == 0)
+    }
+
+    /// The generation of protected storage `storage`: the Reaching generation of every word read from it. Zero (never
+    /// a valid generation: `Words` refuses it) for an unknown storage.
+    pub(in crate::gpu) fn generation(&self, storage: usize) -> u64 {
+        self.input.protected.get(storage).map_or(0, |words| words.storage().generation)
+    }
+
+    /// The guest mapping every protected word was proven in (the capture's identity).
+    pub(in crate::gpu) fn mapping(&self) -> u64 { self.capture.identity.mapping }
+
+    /// The protected storage a `Word` was read from: the pair table copy for a pair word, else the DCB buffer.
+    pub(in crate::gpu) fn word_storage(&self, word: &Word) -> Option<usize> {
+        let command = self.commands.get(word.command)?;
+        let storage = match self.blocks.iter().find(|block| block.command == command.at) {
+            Some(block) if (block.table..block.table + 8 * u64::from(block.header[3])).contains(&word.address) => {
+                block.window.storage
+            }
+            _ => self.input.lifetimes.get(command.at.buffer)?.storage,
+        };
+        self.input.protected.get(storage)?.get(word.address, 1).map(|_| storage)
+    }
+
+    /// The words a `Builder::reference` recorded (for example a pixel shader's T# words).
+    pub(in crate::gpu) fn reference_words(&self, reference: &Reference) -> Option<&[u32]> {
+        self.input.protected.get(reference.storage)?.get(reference.address, reference.dwords)
+    }
+
+    /// F1: the live re-read of block `block`'s table at the packet (`8 * count` bytes as u32 words) against the copy
+    /// the record was built from. Any difference is `PairChanged`: the interval replays from live memory.
+    pub(in crate::gpu) fn pair_live(&self, block: usize, live: &[u32]) -> Check<()> {
+        let block = self.blocks.get(block).ok_or(Refusal::PairWindow)?;
+        let words = self.input.protected.get(block.window.storage).ok_or(Refusal::Snapshot)?;
+        let copy = words.get(block.table, 2 * block.header[3] as usize).ok_or(Refusal::Snapshot)?;
+        if copy == live { Ok(()) } else { Err(Refusal::PairChanged) }
+    }
 
     pub(in crate::gpu) fn command_words(&self, ordinal: usize) -> Option<&[u32]> {
         let command = self.commands.get(ordinal)?;

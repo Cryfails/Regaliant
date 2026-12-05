@@ -717,6 +717,11 @@ fn title_rva(memory: &Memory, rsp: Option<u64>, image: u64) -> u32 {
         .and_then(|rva| u32::try_from(rva).ok()).unwrap_or(0)
 }
 
+pub(super) fn spot_setup(site: u64, encoder: u64, rsp: Option<u64>, epoch: u64, depth_bound: Option<bool>) {
+    let caller = title_rva(&Memory::current(), rsp, crate::jobidle::image_base());
+    super::spotcap::setup(site, encoder, caller, epoch, depth_bound);
+}
+
 fn capture_bind(
     pass: &mut PassSlot, memory: &Memory, encoder: u64, caller: u32, set: u64,
 ) -> Result<(), BindFailure> {

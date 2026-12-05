@@ -1121,6 +1121,7 @@ row_counters! {
     G6r1PlainUnread => "g6r1_plain_unread",
     G6r1Buffered => "g6r1_buffered",
     G6r1Root0Diff => "g6r1_root0_diff",
+    G6r1Root0Compared => "g6r1_root0_compared",
 }
 
 const ROW_COUNTERS: usize = ROW_NAMES.len();
@@ -1353,7 +1354,7 @@ impl Drop for Held<'_> {
 }
 
 pub(super) enum Put {
-    Wrote { second: bool, init_differs: bool },
+    Wrote { second: bool, init_compared: bool, init_differs: bool },
     Dropped,
 }
 
@@ -1428,7 +1429,8 @@ impl<const N: usize> RowLast<N> {
         let Some(held) = self.hold(producer, Some(epoch), between) else { return Put::Dropped };
         let old = if held.mine { held.slot.load() } else { RowRecord::default() };
         let untaken = old.state == RowState::Fresh && old.epoch == epoch && old.generation == generation;
-        let init_differs = old.init_rax != 0 && receipt.table != 0 && old.init_rax != receipt.table;
+        let init_compared = old.init_rax != 0 && receipt.table != 0;
+        let init_differs = init_compared && old.init_rax != receipt.table;
         held.slot.store(&RowRecord {
             epoch,
             generation,
@@ -1441,7 +1443,7 @@ impl<const N: usize> RowLast<N> {
             verdict: receipt.verdict.code(),
             init_rax: 0,
         });
-        Put::Wrote { second: untaken, init_differs }
+        Put::Wrote { second: untaken, init_compared, init_differs }
     }
 
     /// Sets the producer's record to Consumed. Nothing is claimed: no record, nothing to take later.
@@ -1567,8 +1569,11 @@ pub(super) fn row_root_with<const L: usize, const K: usize, const N: usize>(
         row_bump(epoch, RowCount::PreArm);
     }
     match last.put(producer, epoch, generation, call.key, &receipt, between) {
-        Put::Wrote { init_differs, .. } => {
+        Put::Wrote { init_compared, init_differs, .. } => {
             row_bump(epoch, RowCount::Puts);
+            if init_compared {
+                row_bump(epoch, RowCount::G6r1Root0Compared);
+            }
             if init_differs {
                 row_bump(epoch, RowCount::G6r1Root0Diff);
             }
@@ -1774,12 +1779,17 @@ fn render_rows(out: &mut String, label: &str) {
         let _ = write!(line, " {name}={sum}");
     }
     let violations = row_sum(RowCount::G6r1PlainDiff) + row_sum(RowCount::G6r1Root0Diff);
-    let state = if row_sum(RowCount::G6r1Admitted) == 0 || row_sum(RowCount::G6r1PlainUnread) != 0 {
-        "undecided"
-    } else if violations == 0 {
-        "clean"
-    } else {
+    // A violation is decisive whatever else is missing. Clean needs a chain admitted, a root word compare done
+    // and nothing unread; anything else is undecided.
+    let state = if violations != 0 {
         "violations"
+    } else if row_sum(RowCount::G6r1Admitted) == 0
+        || row_sum(RowCount::G6r1Root0Compared) == 0
+        || row_sum(RowCount::G6r1PlainUnread) != 0
+    {
+        "undecided"
+    } else {
+        "clean"
     };
     let _ = writeln!(out, "{line} g6r1_state={state}");
 }
@@ -3062,10 +3072,13 @@ mod tests {
         // Admitted, equal: clean. Admitted, different: a violation.
         note(ROW_INIT_CHAIN, ITEM, TABLE, &memory);
         assert_eq!((row_sum(RowCount::G6r1Admitted), row_sum(RowCount::G6r1PlainDiff)), (1, 0));
-        assert!(state().trim_end().ends_with("g6r1_state=clean"));
+        // No root word compare was done yet: admitted alone never reads clean.
+        assert_eq!(row_sum(RowCount::G6r1Root0Compared), 0);
+        assert!(state().trim_end().ends_with("g6r1_state=undecided"), "{}", state());
         note(ROW_INIT_CHAIN, ITEM, TABLE + 8, &memory);
         assert_eq!(row_sum(RowCount::G6r1PlainDiff), 1);
         assert!(state().trim_end().ends_with("g6r1_state=violations"));
+        assert!(state().contains(" g6r1_root0_compared=0 "), "{}", state());
         // Unreadable chain: counted apart, and it keeps the state undecided.
         arm(EPOCH);
         note(ROW_INIT_CHAIN, ITEM + 0x1000, TABLE, &memory);
@@ -3083,9 +3096,24 @@ mod tests {
         note(ROW_INIT_CHAIN, ITEM, TABLE + 8, &memory);
         row_root(EPOCH, || Some(PRODUCER), || Some(call()), &mut |a: u64, b: &mut [u8]| rows.read(a, b), GLOBAL);
         assert_eq!(row_sum(RowCount::G6r1Root0Diff), 1, "RAX was not the root word of that row's root call");
+        assert_eq!(row_sum(RowCount::G6r1Root0Compared), 1);
         // It is compared once: the next root call has no word to compare.
         row_root(EPOCH, || Some(PRODUCER), || Some(call()), &mut |a: u64, b: &mut [u8]| rows.read(a, b), GLOBAL);
-        assert_eq!(row_sum(RowCount::G6r1Root0Diff), 1);
+        assert_eq!((row_sum(RowCount::G6r1Root0Diff), row_sum(RowCount::G6r1Root0Compared)), (1, 1));
+        // Clean needs admitted > 0, a compare done, and no violation.
+        arm(EPOCH);
+        note(ROW_INIT_CHAIN, ITEM, TABLE, &memory);
+        assert!(state().trim_end().ends_with("g6r1_state=undecided"), "admitted, not compared: {}", state());
+        row_root(EPOCH, || Some(PRODUCER), || Some(call()), &mut |a: u64, b: &mut [u8]| rows.read(a, b), GLOBAL);
+        assert_eq!((row_sum(RowCount::G6r1Root0Compared), row_sum(RowCount::G6r1Root0Diff)), (1, 0));
+        assert!(state().trim_end().ends_with("g6r1_state=clean"), "{}", state());
+        // Compared with nothing admitted: undecided.
+        arm(EPOCH);
+        note(ROW_INIT_CHAIN, ITEM, TABLE, &memory);
+        arm(EPOCH);
+        row_root(EPOCH, || Some(PRODUCER), || Some(call()), &mut |a: u64, b: &mut [u8]| rows.read(a, b), GLOBAL);
+        assert_eq!(row_sum(RowCount::G6r1Root0Compared), 1);
+        assert!(state().trim_end().ends_with("g6r1_state=undecided"), "{}", state());
         set_switch(false);
         arm(11);
     }

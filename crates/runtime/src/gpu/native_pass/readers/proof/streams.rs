@@ -668,14 +668,16 @@ mod tests {
         super::super::super::streams::arm(EPOCH);
         run(&stack(0xabc16c, 0xabc4c4, 0xab5952));
         assert_eq!(reads.get(), 0);
-        // Armed, the row chain: admitted rises, the state is clean only because the plain word agrees.
+        // Armed, the row chain: admitted rises.
         super::super::super::streams::set_switch(true);
         super::super::super::streams::arm(EPOCH);
         assert!(line().ends_with("g6r1_state=undecided"), "{}", line());
         run(&stack(0xabc16c, 0xabc4c4, 0xab5952));
         assert!(line().contains(" g6r1_admitted=1 g6r1_unadmitted=0 "), "{}", line());
         assert!(reads.get() > 0);
-        assert!(line().ends_with("g6r1_state=clean"), "{}", line());
+        // Admitted, but no root word compared yet: undecided, never clean.
+        assert!(line().contains(" g6r1_root0_compared=0 "), "{}", line());
+        assert!(line().ends_with("g6r1_state=undecided"), "{}", line());
         // The walk's chain (outer return 0xa2330c) and a stray caller are not the row chain.
         run(&stack(0xabc16c, 0xabc4c4, 0xa2330c));
         run(&stack(0xa23303, 0xabc4c4, 0xab5952));

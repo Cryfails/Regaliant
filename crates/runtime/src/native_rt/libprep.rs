@@ -274,6 +274,8 @@ struct LibGfx {
     words: Vec<u32>,
     user_sgprs: u16,
     forms: Vec<super::draws::PsState>,
+    /// Its semantic words (a pixel stage's inputs, a vertex stage's outputs), for the check.
+    sem: Vec<u32>,
 }
 
 /// The vertex stages' forms prepared: the base instance's user-data slot (none, and the third
@@ -305,12 +307,19 @@ fn semantic_params(bundles: &[::native::shaderlib::Bundle]) -> (HashMap<u8, u8>,
 /// sets from its object and the port's linking): its inputs at their semantics' parameters, its
 /// input enables, its outputs' formats, its early tests and wave size; what the object does not
 /// decide both ways: the early tests' freedom (the draw's depth and stencil writes) where it exports
-/// no depth, and an integer target behind a 32-bit export.
-fn ps_forms(o: &::native::shaderlib::Object, params: &HashMap<u8, u8>) -> Vec<super::draws::PsState> {
+/// no depth, and the integer targets behind 32-bit exports. A G-buffer stage's (single 32-bit
+/// exports to its first four targets) as the engine binds them: all four integer in its own pass,
+/// and the first float after the executable's own vertex stages, which output no semantics, so its
+/// inputs are the registers' defaults there (input n at parameter n, none flat). A stage of a bundle
+/// without vertex stages (`defaults_too`) gets the defaults' inputs too. (The kept variants,
+/// 2026-12-06 night: 3,005 of the G-buffer stages' all integer, the 267 after the executable's
+/// vertex stages the first float, none all float.)
+fn ps_forms(o: &::native::shaderlib::Object, params: &HashMap<u8, u8>, defaults_too: bool) -> Vec<super::draws::PsState> {
     let cx = |r: u32| o.cx(r).unwrap_or(0);
     let in_control = cx(0x1B6);
     let words = o.input_semantic_words();
-    let inputs: Vec<(u8, bool, Option<u8>)> = (0..(in_control & 0x3F).min(32))
+    let n_in = (in_control & 0x3F).min(32);
+    let linked: Vec<(u8, bool, Option<u8>)> = (0..n_in)
         .map(|n| match words.get(n as usize) {
             Some(&p) => {
                 let flat = (p >> 22) & 1 != 0 || (p >> 24) & 1 != 0;
@@ -322,6 +331,7 @@ fn ps_forms(o: &::native::shaderlib::Object, params: &HashMap<u8, u8>) -> Vec<su
             None => ((n & 0x1F) as u8, false, None),
         })
         .collect();
+    let defaults: Vec<(u8, bool, Option<u8>)> = (0..n_in).map(|n| ((n & 0x1F) as u8, false, None)).collect();
     let (input_addr, col, dsc) = (cx(0x1B4), cx(0x1C5), cx(0x203));
     let early = dsc & (1 << 12) != 0;
     let wave64 = (in_control >> 15) & 1 == 0;
@@ -329,12 +339,30 @@ fn ps_forms(o: &::native::shaderlib::Object, params: &HashMap<u8, u8>) -> Vec<su
     let fmt = |m: usize| ((col >> (4 * m)) & 0xF) as u8;
     let wide = |f: u8| matches!(f, 1 | 2 | 3 | 9);
     let any_wide = (0..8).any(|m| wide(fmt(m)));
+    let gbuffer = (0..4).all(|m| fmt(m) == 1);
+    // (inputs, which wide targets are integer: a bit a target)
+    let mut forms: Vec<(&Vec<(u8, bool, Option<u8>)>, u8)> = Vec::new();
+    if gbuffer {
+        forms.push((&linked, 0xFF));
+        forms.push((&defaults, 0xFE));
+    } else {
+        forms.push((&linked, 0));
+        if any_wide {
+            forms.push((&linked, 0xFF));
+        }
+        if defaults_too && defaults != linked {
+            forms.push((&defaults, 0));
+            if any_wide {
+                forms.push((&defaults, 0xFF));
+            }
+        }
+    }
     let mut out = Vec::new();
-    for uint in if any_wide { &[false, true][..] } else { &[false][..] } {
+    for (inputs, ints) in forms {
         let mut mrt = [(0u8, 0u8); 8];
         for (m, slot) in mrt.iter_mut().enumerate() {
             let f = fmt(m);
-            *slot = (f, if *uint && wide(f) { 2 } else { 0 });
+            *slot = (f, if ints & (1 << m) != 0 && wide(f) { 2 } else { 0 });
         }
         for early_ok in if exports { &[false][..] } else { &[true, false][..] } {
             out.push(super::draws::PsState { inputs: inputs.clone(), input_addr, mrt, early, early_ok: *early_ok, wave64 });
@@ -349,6 +377,9 @@ fn gfx_library(bundles: &[::native::shaderlib::Bundle], params: &HashMap<u8, u8>
     let mut seen = HashSet::new();
     let mut out = Vec::new();
     for b in bundles {
+        // (A bundle without vertex stages: its pixel stages follow the executable's own, full-screen
+        // passes, their inputs at the registers' defaults, `ps_forms`.)
+        let alone = !b.programs.iter().any(|p| ::native::shaderlib::Object::parse(&p.object).is_some_and(|o| o.kind() == ::native::shaderlib::Kind::Ngg));
         for p in &b.programs {
             let Some(o) = ::native::shaderlib::Object::parse(&p.object) else { continue };
             let kind = match o.kind() {
@@ -358,11 +389,12 @@ fn gfx_library(bundles: &[::native::shaderlib::Bundle], params: &HashMap<u8, u8>
             };
             let start = o.program_offset().unwrap_or(0) as usize / 4;
             let Some(words) = p.code.get(start..).filter(|w| !w.is_empty()) else { continue };
-            let forms = if kind == 1 { ps_forms(&o, params) } else { Vec::new() };
+            let forms = if kind == 1 { ps_forms(&o, params, alone) } else { Vec::new() };
             let mut h = std::collections::hash_map::DefaultHasher::new();
             forms.hash(&mut h);
             if seen.insert((kind, ::native::shaderlib::hash_words(words), o.user_sgprs(), h.finish())) {
-                out.push(LibGfx { kind, words: words.to_vec(), user_sgprs: o.user_sgprs(), forms });
+                let sem = if kind == 1 { o.input_semantic_words() } else { o.output_semantic_words() };
+                out.push(LibGfx { kind, words: words.to_vec(), user_sgprs: o.user_sgprs(), forms, sem });
             }
         }
     }
@@ -473,30 +505,51 @@ fn prepare_gfx(f: &::native::exec::PipeFactory, store: &::native::store::Store, 
     for e in fails.lock().unwrap_or_else(|e| e.into_inner()).iter() {
         crate::warn!("native prepare: failed: {e}");
     }
-    check_gfx(&ids.into_inner().unwrap_or_else(|e| e.into_inner()));
+    check_gfx(&ids.into_inner().unwrap_or_else(|e| e.into_inner()), &HashMap::new());
+}
+
+/// Whether a kept program's images of an integer class in `classes` are all ones it reads and
+/// writes with no sampler (loads, stores, atomics: no `image_sample` or `image_gather`), the images
+/// a general form could type at run time; None when the program does not read back.
+fn ints_unsampled(prog: u64, classes: &[(usize, rdna::translate::NumClass)]) -> Option<bool> {
+    let p = super::prep::program(prog)?;
+    let sampled = |r: usize| p.insts.iter().any(|i| p.plan.inst_res.get(&i.pc).is_some_and(|&(ri, _)| ri == r) && i.name().is_some_and(|n| n.starts_with("image_sample") || n.starts_with("image_gather")));
+    Some(super::exec::general_classes(classes).iter().filter(|&&(_, c)| c != rdna::translate::NumClass::Float).all(|&(r, _)| !sampled(r)))
 }
 
 /// The check against the graphics variants earlier runs kept (`prep`): how many of their stages'
 /// libraries the preparation made (the stage's program, its general classes, its state), and why
 /// the others are not.
-fn check_gfx(ids: &HashMap<(u8, u64), HashSet<super::draws::PsState>>) {
+fn check_gfx(ids: &HashMap<(u8, u64), HashSet<super::draws::PsState>>, sems: &HashMap<(u8, u64), Vec<u32>>) {
     use super::prep::Variant;
     let ints = |c: &[(usize, rdna::translate::NumClass)]| super::exec::general_classes(c).iter().any(|&(_, k)| k != rdna::translate::NumClass::Float);
     let (mut vn, mut vc, mut pn, mut pc) = (0u64, 0u64, 0u64, 0u64);
+    // (Integer classes: the variants, those whose integer images are all unsampled, unread.)
+    let mut int_un = [(0u64, 0u64, 0u64); 2];
     let mut why: HashMap<&'static str, (u64, Vec<String>)> = HashMap::new();
     let mut add = |k: &'static str, ex: String| {
         let e = why.entry(k).or_default();
         e.0 += 1;
-        if e.1.len() < 3 {
+        if e.1.len() < if k == "pixel: other inputs" || k == "pixel: other outputs" { 8 } else { 3 } {
             e.1.push(ex);
         }
     };
     for v in super::prep::variants() {
-        let Variant::Gfx { vs, ps, vclasses, pclasses, desc, ps_state, vs_wave64, base_instance } = v else { continue };
+        let Variant::Gfx { vs, ps, vclasses, pclasses, desc, mut ps_state, vs_wave64, base_instance } = v else { continue };
+        // (Variants kept before 2026-12-06 carry a class on targets the shader exports nothing to.)
+        for s in ps_state.mrt.iter_mut().filter(|s| s.0 == 0) {
+            s.1 = 0;
+        }
         vn += 1;
         let vwhy = if !ids.contains_key(&(2, vs)) {
             Some("vertex: its program not in the library")
         } else if ints(&vclasses) {
+            int_un[0].0 += 1;
+            match ints_unsampled(vs, &vclasses) {
+                Some(true) => int_un[0].1 += 1,
+                Some(false) => {}
+                None => int_un[0].2 += 1,
+            }
             Some("vertex: integer image classes")
         } else if !VS_FORMS.contains(&(base_instance, desc.rect)) {
             Some(if desc.rect { "vertex: a rect list with a base instance" } else { "vertex: another base instance" })
@@ -515,7 +568,15 @@ fn check_gfx(ids: &HashMap<(u8, u64), HashSet<super::draws::PsState>>) {
         pn += 1;
         let pwhy = match ids.get(&(1, ps)) {
             None => Some("pixel: its program not in the library"),
-            Some(_) if ints(&pclasses) => Some("pixel: integer image classes"),
+            Some(_) if ints(&pclasses) => {
+                int_un[1].0 += 1;
+                match ints_unsampled(ps, &pclasses) {
+                    Some(true) => int_un[1].1 += 1,
+                    Some(false) => {}
+                    None => int_un[1].2 += 1,
+                }
+                Some("pixel: integer image classes")
+            }
             Some(forms) if forms.contains(&ps_state) => None,
             Some(forms) => Some(if !forms.iter().any(|f| f.inputs == ps_state.inputs) {
                 "pixel: other inputs"
@@ -528,6 +589,15 @@ fn check_gfx(ids: &HashMap<(u8, u64), HashSet<super::draws::PsState>>) {
             }),
         };
         match pwhy {
+            Some(k) if k == "pixel: other inputs" && !sems.is_empty() => {
+                let hex = |v: Option<&Vec<u32>>| v.map_or("?".to_string(), |w| w.iter().map(|x| format!("{x:08x}")).collect::<Vec<_>>().join(" "));
+                let prepared: Vec<String> = ids.get(&(1, ps)).map(|f| f.iter().map(|x| format!("{:?}", x.inputs)).collect::<HashSet<_>>().into_iter().take(3).collect()).unwrap_or_default();
+                add(k, format!("{ps:016x} inputs {:?} (prepared {}; its semantics [{}]; the vertex stage {vs:016x}'s outputs [{}])", ps_state.inputs, prepared.join(" / "), hex(sems.get(&(1, ps))), hex(sems.get(&(2, vs)))))
+            }
+            Some(k) if k == "pixel: other outputs" && !sems.is_empty() => {
+                let prepared: Vec<String> = ids.get(&(1, ps)).map(|f| f.iter().map(|x| format!("{:?}", x.mrt)).collect::<HashSet<_>>().into_iter().take(3).collect()).unwrap_or_default();
+                add(k, format!("{ps:016x} outputs {:?} (prepared {}; the vertex stage {vs:016x})", ps_state.mrt, prepared.join(" / ")))
+            }
             Some(k) => add(k, format!("{ps:016x} {:?}", ps_state)),
             None => pc += 1,
         }
@@ -541,6 +611,7 @@ fn check_gfx(ids: &HashMap<(u8, u64), HashSet<super::draws::PsState>>) {
     for (k, (_, ex)) in &w {
         crate::info!("native prepare: {k}, for example: {}", ex.join("; "));
     }
+    crate::info!("native prepare: the graphics variants with integer image classes: vertex {} ({} with those images all unsampled, {} not read back), pixel {} ({}, {})", int_un[0].0, int_un[0].1, int_un[0].2, int_un[1].0, int_un[1].1, int_un[1].2);
 }
 
 /// A program's identity as the walk makes it (`shadow::make_prog`'s hash over the words its
@@ -558,7 +629,14 @@ fn ident(kind: u8, user_sgprs: u16, words: &[u32]) -> Option<u64> {
 fn check_only(root: &std::path::Path) -> i32 {
     use super::prep::Variant;
     let t0 = Instant::now();
-    super::prep::open(crate::paths().cache.clone());
+    // (`DS_NATIVE_PREPARE_FROM=<folder>`: the variants kept there, under local-data as
+    // `DS_NATIVE_CACHE_DIR`'s, a new player's walk's for one.)
+    let from = std::env::var_os("DS_NATIVE_PREPARE_FROM").filter(|d| !d.is_empty()).map(std::path::PathBuf::from);
+    super::prep::open(match from {
+        Some(d) if d.is_absolute() => d,
+        Some(d) => crate::paths().cache.join(d),
+        None => crate::paths().cache.clone(),
+    });
     let (bundles, bad) = read_all(root);
     // (kind, user SGPRs, code, the compute form's registers, bundle)
     let mut all: Vec<(u8, u16, &[u32], [u32; 3], u32, bool, usize)> = Vec::new();
@@ -655,6 +733,70 @@ fn check_only(root: &std::path::Path) -> i32 {
     for e in &ex {
         crate::info!("native prepare: check: a pair in different bundles: {e}");
     }
+    // (The pixel stages drawn after the executable's own vertex stages: where they come from.)
+    let exe_vs: HashSet<u64> = ids.iter().filter(|&&(i, _)| all[i].0 == 2 && bundles[all[i].6].origin == ::native::shaderlib::Origin::Executable).map(|&(_, id)| id).collect();
+    let mut exe_ps: HashMap<u64, u64> = HashMap::new();
+    for v in super::prep::variants() {
+        if let Variant::Gfx { vs, ps: Some(ps), .. } = v {
+            if exe_vs.contains(&vs) {
+                *exe_ps.entry(ps).or_default() += 1;
+            }
+        }
+    }
+    let mut by_origin: HashMap<&'static str, (u64, u64)> = HashMap::new();
+    let mut paths: Vec<String> = Vec::new();
+    for (ps, n) in &exe_ps {
+        let bs = where_.get(ps).cloned().unwrap_or_default();
+        let o = bs.iter().next().map_or("none", |&b| bundles[b].origin.name());
+        let e = by_origin.entry(o).or_default();
+        e.0 += 1;
+        e.1 += n;
+        if paths.len() < 12 {
+            paths.push(format!("{ps:016x} in {} bundles ({})", bs.len(), bs.iter().take(2).map(|&b| bundles[b].path.clone()).collect::<Vec<_>>().join(", ")));
+        }
+    }
+    crate::info!("native prepare: check: pixel stages after the executable's vertex stages: {} ({} variants), by origin: {:?}", exe_ps.len(), exe_ps.values().sum::<u64>(), by_origin);
+    // (The kept pixel variants' outputs, all and after the executable's vertex stages.)
+    let mut mrts: HashMap<(bool, Vec<(u8, u8)>), (u64, HashSet<u64>)> = HashMap::new();
+    for v in super::prep::variants() {
+        if let Variant::Gfx { vs, ps: Some(ps), ps_state, .. } = v {
+            let m: Vec<(u8, u8)> = ps_state.mrt.iter().copied().filter(|&(f, _)| f != 0).collect();
+            let e = mrts.entry((exe_vs.contains(&vs), m)).or_default();
+            e.0 += 1;
+            e.1.insert(ps);
+        }
+    }
+    let mut mv: Vec<_> = mrts.into_iter().collect();
+    mv.sort_by_key(|x| std::cmp::Reverse(x.1 .0));
+    for ((exe, m), (n, set)) in mv.iter().take(14) {
+        crate::info!("native prepare: check: kept pixel outputs {m:?}{}: {n} variants, {} stages", if *exe { " after the executable's vertex stages" } else { "" }, set.len());
+    }
+    for p in &paths {
+        crate::info!("native prepare: check: after the executable's vertex stage: {p}");
+    }
+    // (The graphics libraries as the preparation makes them, against the kept graphics variants,
+    // nothing built.)
+    let (params, _) = semantic_params(&bundles);
+    let stages = gfx_library(&bundles, &params);
+    let next = AtomicUsize::new(0);
+    let gids: Mutex<HashMap<(u8, u64), HashSet<super::draws::PsState>>> = Mutex::new(HashMap::new());
+    let sems: Mutex<HashMap<(u8, u64), Vec<u32>>> = Mutex::new(HashMap::new());
+    std::thread::scope(|sc| {
+        for _ in 0..threads {
+            sc.spawn(|| loop {
+                let i = next.fetch_add(1, Ordering::Relaxed);
+                let Some(st) = stages.get(i) else { break };
+                if let Some(id) = ident(st.kind, st.user_sgprs, &st.words) {
+                    gids.lock().unwrap_or_else(|e| e.into_inner()).entry((st.kind, id)).or_default().extend(st.forms.iter().cloned());
+                    sems.lock().unwrap_or_else(|e| e.into_inner()).insert((st.kind, id), st.sem.clone());
+                }
+            });
+        }
+    });
+    let nv = stages.iter().filter(|st| st.kind == 2).count();
+    let np: usize = stages.iter().map(|st| st.forms.len()).sum();
+    crate::info!("native prepare: check: graphics: {nv} vertex and {} pixel stages, {} libraries ({np} pixel)", stages.len() - nv, nv * VS_FORMS.len() + np);
+    check_gfx(&gids.into_inner().unwrap_or_else(|e| e.into_inner()), &sems.into_inner().unwrap_or_else(|e| e.into_inner()));
     crate::info!("native prepare: check done in {:.1} s", t0.elapsed().as_secs_f64());
     0
 }
@@ -672,6 +814,7 @@ fn check(forms: &[Form]) {
     let mut why: HashMap<&'static str, (u64, Vec<String>)> = HashMap::new();
     let mut programs: HashSet<u64> = HashSet::new();
     let mut covered_programs: HashSet<u64> = HashSet::new();
+    let mut int_un = (0u64, 0u64, 0u64);
     for v in super::prep::variants() {
         let Variant::Cs { prog, wave64, local, rsrc2, classes, batched } = v else { continue };
         total += 1;
@@ -690,6 +833,12 @@ fn check(forms: &[Form]) {
                 "another RSRC2"
             }
         } else if general != 0 {
+            int_un.0 += 1;
+            match ints_unsampled(prog, &classes) {
+                Some(true) => int_un.1 += 1,
+                Some(false) => {}
+                None => int_un.2 += 1,
+            }
             "integer image classes"
         } else if batched {
             "batched"
@@ -716,4 +865,5 @@ fn check(forms: &[Form]) {
     for (k, (_, ex)) in &w {
         crate::info!("native prepare: {k}, for example: {}", ex.join("; "));
     }
+    crate::info!("native prepare: the compute variants with integer image classes: {} ({} with those images all unsampled, {} not read back)", int_un.0, int_un.1, int_un.2);
 }

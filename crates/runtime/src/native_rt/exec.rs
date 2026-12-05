@@ -2155,6 +2155,12 @@ fn miss_ahead_on() -> bool {
 impl Prebuild {
     fn start(f: ::native::exec::PipeFactory) -> Prebuild {
         let n = std::env::var("DS_NATIVE_PREBUILD_WORKERS").ok().and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or_else(|| (std::thread::available_parallelism().map_or(8, |n| n.get()) / 4).clamp(2, 6));
+        // (The background's jobs on `bg_max` workers at most, the others kept for the look-ahead's:
+        // with every worker on a variant's ~0.4 s compile, its jobs built in 1-9 ms waited 0.4-1 s
+        // in the queue, 329 waits for 21.5 s of a new player's walk, run -223540.
+        // `DS_NATIVE_PREBUILD_BACKGROUND=<n>`: n.)
+        let bg_max = std::env::var("DS_NATIVE_PREBUILD_BACKGROUND").ok().and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(n.saturating_sub(2)).clamp(1, n.max(1));
+        let bg = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let (tx, rx) = std::sync::mpsc::channel::<(PreKey, PreJob)>();
         let (tx_prep, prx) = std::sync::mpsc::channel::<(PreKey, PreJob)>();
         let rx = std::sync::Arc::new(parking_lot::Mutex::new(rx));
@@ -2162,28 +2168,38 @@ impl Prebuild {
         let claimed: std::sync::Arc<parking_lot::Mutex<HashSet<PreKey>>> = Default::default();
         let done: std::sync::Arc<(parking_lot::Mutex<HashMap<PreKey, PreOut>>, parking_lot::Condvar)> = std::sync::Arc::new((parking_lot::Mutex::new(HashMap::new()), parking_lot::Condvar::new()));
         for k in 0..n {
-            let (rx, prx, claimed, done, f) = (rx.clone(), prx.clone(), claimed.clone(), done.clone(), f.clone());
+            let (rx, prx, claimed, done, f, bg) = (rx.clone(), prx.clone(), claimed.clone(), done.clone(), f.clone(), bg.clone());
             let _ = std::thread::Builder::new().name(format!("native-prebuild{k}")).spawn(move || loop {
-                // (The look-ahead's jobs first, the preparation's when none waits.)
+                // (The look-ahead's jobs first, the background's when none waits and fewer than
+                // `bg_max` workers have one.)
                 let job = match rx.lock().try_recv() {
                     Ok(j) => Some(j),
                     Err(std::sync::mpsc::TryRecvError::Disconnected) => return,
                     Err(std::sync::mpsc::TryRecvError::Empty) => None,
                 };
-                let job = match job {
-                    Some(j) => j,
-                    None => match prx.lock().try_recv() {
-                        Ok(j) => j,
-                        Err(_) => match rx.lock().recv_timeout(Duration::from_millis(20)) {
-                            Ok(j) => j,
-                            Err(RecvTimeoutError::Timeout) => continue,
-                            Err(RecvTimeoutError::Disconnected) => return,
-                        },
-                    },
+                let (job, background) = match job {
+                    Some(j) => (j, false),
+                    None => {
+                        let took = if bg.fetch_add(1, Ordering::AcqRel) < bg_max { prx.lock().try_recv().ok() } else { None };
+                        match took {
+                            Some(j) => (j, true),
+                            None => {
+                                bg.fetch_sub(1, Ordering::AcqRel);
+                                match rx.lock().recv_timeout(Duration::from_millis(20)) {
+                                    Ok(j) => (j, false),
+                                    Err(RecvTimeoutError::Timeout) => continue,
+                                    Err(RecvTimeoutError::Disconnected) => return,
+                                }
+                            }
+                        }
+                    }
                 };
                 let (key, job) = job;
                 // (A kept variant the look-ahead or the executor took on already: passed over.)
                 if matches!(job, PreJob::Prep(..)) && !claimed.lock().insert(key) {
+                    if background {
+                        bg.fetch_sub(1, Ordering::AcqRel);
+                    }
                     continue;
                 }
                 let r = match job {
@@ -2191,12 +2207,15 @@ impl Prebuild {
                     PreJob::Gfx(j) => PreOut::Gfx(::native::exec::build_gfx(&f, j.vs.hash, j.ps.as_ref().map_or(0, |x| x.0.hash), (&j.vs.insts, &j.vs.plan, &j.vspec), j.ps.as_ref().map(|(p, s)| (&p.insts[..], &p.plan, s)), &j.desc)),
                     PreJob::Prep(v, part) => build_prepared(&f, &v, part),
                 };
+                if background {
+                    bg.fetch_sub(1, Ordering::AcqRel);
+                }
                 let (m, cv) = &*done;
                 m.lock().insert(key, r);
                 cv.notify_all();
             });
         }
-        crate::info!("native exec: compute{} pipelines built ahead of their first use on {n} workers (DS_NATIVE_PREBUILD)", if prebuild_gfx_on() { " and graphics" } else { "" });
+        crate::info!("native exec: compute{} pipelines built ahead of their first use on {n} workers, the background's on {bg_max} at most (DS_NATIVE_PREBUILD)", if prebuild_gfx_on() { " and graphics" } else { "" });
         Prebuild { tx, tx_prep, done, claimed, inflight: HashSet::new(), prep_keys: HashSet::new(), prep_taken: 0, seen: HashSet::new(), seen_pairs: HashSet::new(), last_pair: (0, 0), began: HashMap::new(), unbegun: false }
     }
 

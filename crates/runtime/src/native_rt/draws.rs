@@ -380,7 +380,9 @@ pub fn plan_state(regs: &Regs, ps_exports: Option<u32>, writes_memory: bool, ind
             5 => 1,
             _ => 0,
         };
-        *slot = (((col_format >> (4 * m)) & 0xF) as u8, cls);
+        // (A target the shader exports nothing to keeps no class: nothing is written there.)
+        let f = ((col_format >> (4 * m)) & 0xF) as u8;
+        *slot = (f, if f == 0 { 0 } else { cls });
     }
     let ps = PsState { inputs, input_addr: r(0x286D0), mrt: mrt_spec, early: r(0x2880C) & (1 << 12) != 0, early_ok: early_ok(&r), wave64: (in_control >> 15) & 1 == 0 };
     let vs_wave64 = (r(0x28B54) >> 22) & 1 == 0;

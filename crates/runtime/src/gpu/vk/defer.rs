@@ -319,6 +319,20 @@ pub(in crate::gpu) fn native_reserve(ops: usize, words: usize) -> Result<RoomSna
     })
 }
 
+/// Whether the batch command list (slot 0) of `cb` can take `budget` more commands and words under the recycle
+/// caps. The pure form of `native_reserve`'s decision: it reads the list and changes nothing (no allocation, no
+/// claim, no record). `Unheld` when this thread has no claim on `cb` or its list is gone.
+pub(in crate::gpu) fn native_probe(cb: u64, budget: NativeBudget) -> Result<(), RoomError> {
+    if cb == 0 || CLAIMED.with(Cell::get)[0] != cb {
+        return Err(RoomError::Unheld);
+    }
+    LISTS.with(|lists| {
+        let lists = lists.borrow();
+        let list = lists[0].as_deref().ok_or(RoomError::Unheld)?;
+        if recycle_fits(list.ops.len(), budget.ops, list.arena.len(), budget.words) { Ok(()) } else { Err(RoomError::Short) }
+    })
+}
+
 /// Logical op and arena-word costs, independent of allocator slack.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(in crate::gpu) struct NativeBudget {
@@ -480,6 +494,9 @@ impl NativeRenderingCommands {
     pub(in crate::gpu) fn budget(&self) -> NativeBudget { self.work.budget }
 
     pub(in crate::gpu) fn planned(&self) -> NativeRenderingWork { self.work }
+
+    #[cfg(test)]
+    pub(in crate::gpu) fn test_ops(&self) -> &[NativeRenderOp] { &self.ops }
 }
 
 /// A reservation stays with the exact list and never spends capacity beyond its logical budget.
@@ -528,6 +545,164 @@ impl HeldNativeRendering<'_> {
             for command in &self.commands.ops { command.append(list); }
         });
         self.commands.planned()
+    }
+}
+
+/// R-RES finish closes the open scope and records one global memory barrier.
+/// The caller checks that close has no diagnostic stamps or other extra ops.
+pub(in crate::gpu) const NATIVE_DEPTH_CLOSE_BUDGET: NativeBudget = NativeBudget {
+    ops: 2,
+    words: std::mem::size_of::<vk::MemoryBarrier<'static>>().div_ceil(8),
+};
+
+/// The one global barrier a pass suffix may record before its first Begin (outside any rendering scope, as
+/// `NativeRenderingCommands::new` allows): it orders the pass after the earlier batches of the same queue.
+pub(in crate::gpu) const NATIVE_LEAD_BARRIER_BUDGET: NativeBudget = NativeBudget {
+    ops: 1,
+    words: std::mem::size_of::<vk::MemoryBarrier<'static>>().div_ceil(8),
+};
+
+impl NativeReservation {
+    /// Recheck the exact origin and budget before the pass claim. Off-path
+    /// recorders never call this and carry no transaction state.
+    pub(in crate::gpu) fn hold_pass(self, budget: NativeBudget) -> Result<NativePassAppend, RoomError> {
+        self.hold_pass_as(budget, false)
+    }
+
+    /// As `hold_pass` for a suffix that starts with the leading global barrier. `budget` counts that barrier
+    /// (`NATIVE_LEAD_BARRIER_BUDGET`), the close (`NATIVE_DEPTH_CLOSE_BUDGET`) and at least one more op; the
+    /// completed suffix must start with it (`check_complete`).
+    pub(in crate::gpu) fn hold_pass_led(self, budget: NativeBudget) -> Result<NativePassAppend, RoomError> {
+        let least = NATIVE_LEAD_BARRIER_BUDGET.add(NATIVE_DEPTH_CLOSE_BUDGET)
+            .and_then(|least| least.add(NativeBudget { ops: 1, words: 0 })).ok_or(RoomError::Short)?;
+        if !least.fits(budget) { return Err(RoomError::Short); }
+        self.hold_pass_as(budget, true)
+    }
+
+    fn hold_pass_as(self, budget: NativeBudget, lead: bool) -> Result<NativePassAppend, RoomError> {
+        let now = native_snapshot().ok_or(RoomError::Unheld)?;
+        if (now.cb, now.generation) != (self.snap.cb, self.snap.generation) { return Err(RoomError::Unheld); }
+        if now != self.snap || budget != self.budget { return Err(RoomError::Short); }
+        Ok(NativePassAppend { start: now, budget, lead, published: false, _thread: std::marker::PhantomData })
+    }
+}
+
+/// The last Begin of a pass suffix, read back from the recorded commands: the depth attachment's view and layout,
+/// the area and the layers. A hand-back recorder takes its open instance from it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(in crate::gpu) struct SuffixBegin {
+    pub view: vk::ImageView,
+    pub layout: vk::ImageLayout,
+    pub area: vk::Rect2D,
+    pub layers: u32,
+}
+
+/// What the recorded suffix itself says: the op index (counted from the suffix start) of its last draw, and its
+/// last Begin.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(in crate::gpu) struct SuffixFacts {
+    pub last_draw_op: Option<usize>,
+    pub begin: Option<SuffixBegin>,
+}
+
+/// A global memory barrier of the exact form the pass uses at its lead and its close: ALL_COMMANDS to ALL_COMMANDS,
+/// MEMORY_WRITE to MEMORY_READ|MEMORY_WRITE, one memory barrier and nothing else.
+fn is_global_barrier(list: &mut List, op: Op) -> bool {
+    let Op::Barrier(src, dst, dep, memory, buffers, images) = op else { return false; };
+    let all = vk::PipelineStageFlags::ALL_COMMANDS;
+    if src != all || dst != all || !dep.is_empty() || memory.n != 1 || buffers.n != 0 || images.n != 0 {
+        return false;
+    }
+    let barrier = &list.items::<vk::MemoryBarrier<'static>>(memory)[0];
+    use vk::AccessFlags as Access;
+    barrier.src_access_mask == Access::MEMORY_WRITE
+        && barrier.dst_access_mask == (Access::MEMORY_READ | Access::MEMORY_WRITE)
+}
+
+/// An exclusive, thread-local append window over the held list. Dropping it
+/// rolls back the appended suffix, including a speculative close.
+#[must_use]
+pub(in crate::gpu) struct NativePassAppend {
+    start: RoomSnap,
+    budget: NativeBudget,
+    /// The suffix starts with the leading global barrier (`hold_pass_led`).
+    lead: bool,
+    published: bool,
+    _thread: std::marker::PhantomData<*const ()>,
+}
+
+impl NativePassAppend {
+    pub(in crate::gpu) fn cb(&self) -> vk::CommandBuffer { vk::CommandBuffer::from_raw(self.start.cb) }
+
+    /// The caller keeps this list and its claim exclusive until publish or
+    /// drop. Draw/finish shims must append only to this cb, and must never
+    /// flush, merge with the prefix, or mutate non-append list state.
+    pub(in crate::gpu) fn append_rendering(&mut self, commands: &NativeRenderingCommands) {
+        LISTS.with_borrow_mut(|lists| {
+            let list = lists[0].as_deref_mut().expect("held native pass list");
+            for op in &commands.ops { op.append(list); }
+        });
+    }
+
+    /// Check the complete append before invoking the publication hook.
+    pub(in crate::gpu) fn check_complete(&self) -> Result<(), RoomError> {
+        let now = native_snapshot().ok_or(RoomError::Unheld)?;
+        if (now.cb, now.generation) != (self.start.cb, self.start.generation) {
+            return Err(RoomError::Unheld);
+        }
+        if now.ops_len != self.start.ops_len + self.budget.ops || now.words_len != self.start.words_len + self.budget.words
+            || now.ops_cap != self.start.ops_cap || now.words_cap != self.start.words_cap
+        {
+            return Err(RoomError::Short);
+        }
+        LISTS.with_borrow_mut(|lists| {
+            let list = lists[0].as_deref_mut().ok_or(RoomError::Unheld)?;
+            let n = list.ops.len();
+            if n < self.start.ops_len + 2 { return Err(RoomError::Short); }
+            let (end, close) = (list.ops[n - 2], list.ops[n - 1]);
+            if !matches!(end, Op::EndRendering) || !is_global_barrier(list, close) { return Err(RoomError::Short); }
+            // The lead barrier comes first, outside any scope, and is one of the budget's ops (the length check
+            // above already counted it): a led suffix without it, or with another op first, is incomplete.
+            let first = list.ops[self.start.ops_len];
+            if self.lead && !is_global_barrier(list, first) { return Err(RoomError::Short); }
+            Ok(())
+        })
+    }
+
+    /// The suffix's own last draw and last Begin, read from the recorded commands.
+    pub(in crate::gpu) fn suffix_facts(&self) -> SuffixFacts {
+        LISTS.with_borrow_mut(|lists| {
+            let Some(list) = lists[0].as_deref_mut() else { return SuffixFacts::default(); };
+            let from = self.start.ops_len;
+            let mut facts = SuffixFacts::default();
+            for at in from..list.ops.len() {
+                match list.ops[at] {
+                    Op::Draw(..) | Op::DrawIndexed(..) | Op::DrawIndirect(..) | Op::DrawIndexedIndirect(..)
+                    | Op::DrawIndirectCount(..) | Op::DrawIndexedIndirectCount(..) => facts.last_draw_op = Some(at - from),
+                    Op::BeginRendering(_, area, layers, _, _, depth, _) if depth != NONE => {
+                        let depth = list.items::<vk::RenderingAttachmentInfo<'static>>(Span { at: depth, n: 1 })[0];
+                        facts.begin = Some(SuffixBegin { view: depth.image_view, layout: depth.image_layout, area, layers });
+                    }
+                    _ => {}
+                }
+            }
+            facts
+        })
+    }
+
+    pub(in crate::gpu) fn published(mut self) { self.published = true; }
+}
+
+impl Drop for NativePassAppend {
+    fn drop(&mut self) {
+        if self.published { return; }
+        assert_eq!(CLAIMED.with(Cell::get)[0], self.start.cb);
+        assert_eq!(CLAIM_GEN.with(Cell::get), self.start.generation);
+        LISTS.with_borrow_mut(|lists| {
+            let list = lists[0].as_deref_mut().expect("held native pass list");
+            list.ops.truncate(self.start.ops_len);
+            list.arena.truncate(self.start.words_len);
+        });
     }
 }
 
@@ -1615,6 +1790,23 @@ pub(in crate::gpu) fn test_stats() -> [u64; 2] {
     [STATS[S_UNHELD].load(Ordering::Relaxed), STATS[S_FOREIGN].load(Ordering::Relaxed)]
 }
 
+/// The batch command list's content at one moment, for tests that compare a list before and after (`native_image`).
+#[cfg(test)]
+#[derive(Clone, Debug, PartialEq)]
+pub(in crate::gpu) struct ListImage {
+    ops: Vec<std::mem::Discriminant<Op>>,
+    arena: Vec<u64>,
+}
+
+/// Slot 0's commands (kinds) and arena words. Changes nothing (a reservation may move the data, so no pointers).
+#[cfg(test)]
+pub(in crate::gpu) fn native_image() -> Option<ListImage> {
+    LISTS.with(|lists| lists.borrow()[0].as_deref().map(|list| ListImage {
+        ops: list.ops.iter().map(std::mem::discriminant).collect(),
+        arena: list.arena.clone(),
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1700,6 +1892,105 @@ mod tests {
         let read = |list: &mut List, at| list.items::<vk::RenderingAttachmentInfo<'static>>(Span { at, n: 1 })[0].load_op;
         assert_eq!(read(list, depth_at), vk::AttachmentLoadOp::LOAD);
         assert_eq!(read(list, stencil_at), vk::AttachmentLoadOp::DONT_CARE);
+    }
+
+    #[test]
+    fn c2w_pba_native_probe_reads_without_changing_the_list() {
+        let want = |ops, words| NativeBudget { ops, words };
+        assert_eq!(native_probe(CBS[0], want(1, 1)), Err(RoomError::Unheld));
+        claim_test();
+        let cb = vk::CommandBuffer::from_raw(CBS[0]);
+        assert!(checkpoint(cb, 3));
+        assert!(label_begin(cb, "scope"));
+        let image = native_image().unwrap();
+        let snap = native_snapshot().unwrap();
+        assert_eq!(native_probe(CBS[0], want(1, 1)), Ok(()));
+        assert_eq!(native_probe(CBS[0], want(RECYCLE_OPS - snap.ops_len, RECYCLE_WORDS - snap.words_len)), Ok(()));
+        assert_eq!(native_probe(CBS[0], want(RECYCLE_OPS - snap.ops_len + 1, 0)), Err(RoomError::Short));
+        assert_eq!(native_probe(CBS[0], want(0, RECYCLE_WORDS - snap.words_len + 1)), Err(RoomError::Short));
+        assert_eq!(native_probe(CBS[0], want(usize::MAX, 0)), Err(RoomError::Short));
+        // Only the batch list (slot 0) of the claim counts.
+        assert_eq!(native_probe(CBS[1], want(1, 1)), Err(RoomError::Unheld));
+        assert_eq!(native_probe(0, want(1, 1)), Err(RoomError::Unheld));
+        assert_eq!(native_image().unwrap(), image);
+        assert_eq!(native_snapshot(), Some(snap));
+        abandon();
+    }
+
+    fn global_barrier_op() -> NativeRenderOp {
+        let memory = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::MEMORY_WRITE)
+            .dst_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE);
+        NativeRenderOp::Barrier(NativeBarrier { src: vk::PipelineStageFlags::ALL_COMMANDS,
+            dst: vk::PipelineStageFlags::ALL_COMMANDS, dependency: vk::DependencyFlags::empty(),
+            memory: vec![memory], buffers: Vec::new(), images: Vec::new() })
+    }
+
+    fn begin_op(view: u64) -> NativeRenderOp {
+        let area = vk::Rect2D { offset: vk::Offset2D { x: 0, y: 0 }, extent: vk::Extent2D { width: 16, height: 8 } };
+        let depth = vk::RenderingAttachmentInfo::default().image_view(vk::ImageView::from_raw(view))
+            .image_layout(vk::ImageLayout::GENERAL).load_op(vk::AttachmentLoadOp::LOAD)
+            .store_op(vk::AttachmentStoreOp::STORE);
+        NativeRenderOp::Begin(NativeBegin { flags: vk::RenderingFlags::empty(), area, layers: 2, view_mask: 0, depth, stencil: None })
+    }
+
+    fn close_suffix(dev: &ash::Device, cb: vk::CommandBuffer) {
+        let all = vk::PipelineStageFlags::ALL_COMMANDS;
+        let memory = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::MEMORY_WRITE)
+            .dst_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE);
+        unsafe {
+            dev.cmd_end_rendering(cb);
+            dev.cmd_pipeline_barrier(cb, all, all, vk::DependencyFlags::empty(), &[memory], &[], &[]);
+        }
+    }
+
+    #[test]
+    fn c2w_pba_lead_barrier_is_counted_checked_and_the_suffix_reads_back() {
+        claim_test();
+        let cb = vk::CommandBuffer::from_raw(CBS[0]);
+        let dev = test_device();
+        let draw = NativeBudget { ops: 1, words: 0 };
+        let led = NativeRenderingCommands::new(false, vec![global_barrier_op(), begin_op(21)]).unwrap();
+        assert_eq!(led.planned().barriers, 1);
+        let total = led.budget().add(draw).unwrap().add(NATIVE_DEPTH_CLOSE_BUDGET).unwrap();
+        // The budget must hold lead, close and one more op.
+        let short = NativeBudget { ops: 3, ..NATIVE_LEAD_BARRIER_BUDGET.add(NATIVE_DEPTH_CLOSE_BUDGET).unwrap() };
+        let room = NativeReservation::reserve(CBS[0], short).unwrap();
+        assert!(matches!(room.hold_pass_led(short), Err(RoomError::Short)));
+        let before = native_image().unwrap();
+
+        let mut append = NativeReservation::reserve(CBS[0], total).unwrap().hold_pass_led(total).unwrap();
+        append.append_rendering(&led);
+        unsafe { dev.cmd_draw_indexed(cb, 3, 1, 0, 0, 0); }
+        close_suffix(&dev, cb);
+        assert_eq!(append.check_complete(), Ok(()));
+        let facts = append.suffix_facts();
+        assert_eq!(facts.last_draw_op, Some(2));
+        let begin = facts.begin.unwrap();
+        assert_eq!((begin.view, begin.layout, begin.layers), (vk::ImageView::from_raw(21), vk::ImageLayout::GENERAL, 2));
+        assert_eq!(begin.area.extent, vk::Extent2D { width: 16, height: 8 });
+        drop(append);
+        assert_eq!(native_image().unwrap(), before);
+
+        // A led suffix with another op first is incomplete; the same suffix is complete without the lead rule.
+        let bare = NativeRenderingCommands::new(false, vec![begin_op(21)]).unwrap();
+        let total = bare.budget().add(draw).unwrap().add(NATIVE_DEPTH_CLOSE_BUDGET).unwrap();
+        let record = |append: &mut NativePassAppend| {
+            append.append_rendering(&bare);
+            unsafe { dev.cmd_draw_indexed(cb, 3, 1, 0, 0, 0); }
+            close_suffix(&dev, cb);
+        };
+        let mut append = NativeReservation::reserve(CBS[0], total).unwrap().hold_pass_led(total).unwrap();
+        record(&mut append);
+        assert_eq!(append.check_complete(), Err(RoomError::Short));
+        drop(append);
+        assert_eq!(native_image().unwrap(), before);
+        let mut append = NativeReservation::reserve(CBS[0], total).unwrap().hold_pass(total).unwrap();
+        record(&mut append);
+        assert_eq!(append.check_complete(), Ok(()));
+        assert_eq!(append.suffix_facts().last_draw_op, Some(1));
+        drop(append);
+        assert_eq!(native_image().unwrap(), before);
+        let _ = release();
     }
 
     #[test]

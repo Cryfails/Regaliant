@@ -91,6 +91,24 @@ pub(super) fn project(game: GameView, native: NativeView) -> Result<RenderingAre
     })
 }
 
+pub(super) fn project_spot(game: GameView, native: NativeView, key: crate::gpu::images::ImageKey)
+    -> Result<RenderingArea, AreaRefusal>
+{
+    use AreaRefusal::EffectiveAreaFromBoundSubresources as BadArea;
+    let area = project(game, native)?;
+    let mip = area.mips.start;
+    let aspects = crate::gpu::images::aspects(key.format);
+    if key.ty3d || key.width == 0 || key.height == 0 || area.mips.end > key.levels || area.slices.end > key.layers
+        || !aspects.contains(vk::ImageAspectFlags::DEPTH)
+        || native.range.is_none_or(|range| range.aspect_mask != aspects)
+        || area.area.extent.width != key.width.checked_shr(mip).ok_or(BadArea)?.max(1)
+        || area.area.extent.height != key.height.checked_shr(mip).ok_or(BadArea)?.max(1)
+    {
+        return Err(BadArea);
+    }
+    Ok(area)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

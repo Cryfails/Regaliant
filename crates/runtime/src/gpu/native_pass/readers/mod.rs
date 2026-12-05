@@ -80,6 +80,9 @@ pub(super) use streams::{render as render_streams, set_switch as set_stream_swit
 // The kept stream table and its refusals, read-only, for the CP side and the C2-W mapping.
 #[allow(unused_imports)]
 pub(super) use streams::{StreamTable, TableRefusal};
+// The row draw's stream table, taken at the draw's guard, and its discard for a guard that ends without a receipt.
+#[allow(unused_imports)]
+pub(super) use streams::{discard_row_stream, take_row_stream};
 pub(super) use indirect::{Comparison as A10Comparison, Failure as A10Failure, DrawRange, render as render_a10};
 pub(super) use shader::{HEADER_PAIR_GROUPS, HEADER_PAIR_REGISTERS};
 pub(super) use types::{Field, LowerLeaf, ProgramOrigin, ShaderStage, Source, Value, WalkTitle};

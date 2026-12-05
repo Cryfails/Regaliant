@@ -6,8 +6,10 @@
 //! refuses by name. A valid index or plain vertex-stage buffer is copied once, guest to arena, through
 //! `GuestWords::copy` (the checked walk pinned to the part's mapping generation) into bytes the pass reserved in a
 //! `PassBytes` arena. The answer points at the arena, never at the fe2 mirror or the old image cache (no `place_try`,
-//! `view_try` or `sampler_try` call). Image and sampler still refuse `rres_native_source_missing`; a pixel-stage
-//! resource still refuses `rres_pixel_words_unread` (F6).
+//! `view_try` or `sampler_try` call). An image still refuses `rres_native_source_missing`. A sampler is answered from
+//! the native frozen sampler store (`rres_sampler`, native: not yet checked) when the resolver was given one
+//! (`with_samplers`); without one it refuses `rres_native_source_missing` as before. A pixel-stage resource still
+//! refuses `rres_pixel_words_unread` (F6).
 //!
 //! No answer is staged until the pass is proven: `finish` checks the write set and hands back a `Closing` that holds
 //! every answer; `Closing::commit` runs the settle, the re-read and the batch check in that order and releases the
@@ -27,6 +29,7 @@ use std::collections::HashMap;
 use ash::vk;
 use rdna::translate::ResSpec;
 
+use super::rres_sampler::SamplerStore;
 use super::rres_settle::CopyStamp;
 use super::direct::{
     bindings::{Descriptor, GuestWords, INFO_DWORDS},
@@ -202,7 +205,7 @@ impl Closing {
 enum Checked {
     Buffer { v: Vsharp, size: u64 },
     Image,
-    Sampler,
+    Sampler { s: [u32; 4], compare: bool },
 }
 
 /// The seen-range key: (guest base, length, alignment, reserved range length). The reserved length tells an index copy
@@ -221,18 +224,26 @@ pub(in crate::gpu::native_pass) struct RresSlots<'a> {
     refused: Option<&'static str>,
     /// The copy stamp of the pass (its settle epoch was taken with it). None: nothing may be copied.
     stamp: Option<CopyStamp>,
+    /// The native sampler store. None: a sampler refuses `rres_native_source_missing`.
+    samplers: Option<&'a SamplerStore>,
 }
 
 impl<'a> RresSlots<'a> {
     /// A resolver with no copy stamp: it answers what needs no copy and refuses every copy
     /// (`rres_copy_epoch_missing`).
     pub(in crate::gpu::native_pass) fn new(bytes: &'a mut dyn PassBytes, mem: &'a mut dyn GuestWords) -> Self {
-        Self { bytes, mem, seen: HashMap::new(), out: SlotAnswers::default(), refused: None, stamp: None }
+        Self { bytes, mem, seen: HashMap::new(), out: SlotAnswers::default(), refused: None, stamp: None, samplers: None }
     }
 
     /// A resolver whose copies are settled by the epoch `stamp` came with (`CopySettle::begin`).
     pub(in crate::gpu::native_pass) fn with_stamp(bytes: &'a mut dyn PassBytes, mem: &'a mut dyn GuestWords, stamp: CopyStamp) -> Self {
         Self { stamp: Some(stamp), ..Self::new(bytes, mem) }
+    }
+
+    /// Answers samplers from the native frozen store `samplers` (native: not yet checked). Without it a sampler
+    /// refuses `rres_native_source_missing`.
+    pub(in crate::gpu::native_pass) fn with_samplers(self, samplers: &'a SamplerStore) -> Self {
+        Self { samplers: Some(samplers), ..self }
     }
 
     /// The first refusal name the adapter saw, if any.
@@ -260,8 +271,22 @@ impl<'a> RresSlots<'a> {
     ) -> Result<(Descriptor, [u32; INFO_DWORDS]), SlotRefusal> {
         match check_resource(resource, spec, pixel, raw)? {
             Checked::Buffer { v, size } => self.resolve_buffer(resource, &v, size),
-            Checked::Image | Checked::Sampler => Err(SlotRefusal(NATIVE_SOURCE_MISSING)),
+            Checked::Image => Err(SlotRefusal(NATIVE_SOURCE_MISSING)),
+            Checked::Sampler { s, compare } => self.resolve_sampler(resource, s, compare),
         }
+    }
+
+    /// A sampler is the native store's engine object for the game's exact words and the recipe's compare flag. Its
+    /// refusals keep their own `rres_sampler_*` names. The info words of a sampler are zero.
+    fn resolve_sampler(
+        &mut self, resource: &LoweredResource, s: [u32; 4], compare: bool,
+    ) -> Result<(Descriptor, [u32; INFO_DWORDS]), SlotRefusal> {
+        let store = self.samplers.ok_or(SlotRefusal(NATIVE_SOURCE_MISSING))?;
+        let sampler = store.get(s, compare).map_err(|refusal| SlotRefusal(refusal.name))?;
+        let descriptor = Descriptor::Sampler(resource.binding, sampler);
+        let info = [0; INFO_DWORDS];
+        self.out.answers.push(Answer::Resource(descriptor, info));
+        Ok((descriptor, info))
     }
 
     /// A buffer is copied to an arena offset aligned to the device's storage alignment, with the guest base's low bits
@@ -379,7 +404,7 @@ fn check_resource(resource: &LoweredResource, spec: Option<&ResSpec>, pixel: boo
             if rdna::translate::ImageDim::from_type(t.ty, t.depth) != Some(*dim) { return Err(SlotRefusal(SPEC_UNPROVEN)); }
             Ok(Checked::Image)
         }
-        (Kind::Sampler { .. }, ResSpec::Sampler) => Ok(Checked::Sampler),
+        (Kind::Sampler { compare }, ResSpec::Sampler) => Ok(Checked::Sampler { s: [raw[0], raw[1], raw[2], raw[3]], compare }),
         _ => Err(SlotRefusal(SPEC_UNPROVEN)),
     }
 }
@@ -913,5 +938,65 @@ mod tests {
         let done = done.unwrap_or_else(|r| panic!("refused {}", r.0));
         assert!(done.answers.is_empty() && done.reads.is_empty() && done.copied.is_empty() && done.sampled.is_empty());
         assert_eq!((rig.arena.reserves, rig.arena.used, rig.mem.copies), (0, 0, 0));
+    }
+
+    /// A trilinear wrap sampler's words, a recipe row with the compare flag, and the store built from them.
+    fn plain_words() -> [u32; 4] { [0, 2048 << 12, (2 << 26) | (1 << 22) | (1 << 20), 0] }
+
+    fn store_of(keys: &[([u32; 4], bool)]) -> super::SamplerStore {
+        use super::super::rres_sampler::{SamplerCaps, SamplerStore};
+        let caps = SamplerCaps { mirror_once: true, max_lod_bias: 15.0, max_anisotropy: 16.0 };
+        let mut made = 100u64;
+        SamplerStore::build(keys.iter().copied(), caps, 8, &mut |_| { made += 1; Ok(vk::Sampler::from_raw(made)) }).unwrap().0
+    }
+
+    #[test]
+    fn rres_slot_sampler_with_a_store_answers_the_games_exact_words() {
+        let store = store_of(&[(plain_words(), false), (plain_words(), true)]);
+        let mut rig = Rig::new();
+        let mut slots = rig.slots().with_samplers(&store);
+        let (descriptor, info) = slots.resolve_resource(&sampler(), Some(&ResSpec::Sampler), false, &plain_words()).unwrap();
+        assert_eq!(info, [0; INFO_DWORDS]);
+        match descriptor { Descriptor::Sampler(binding, handle) => assert_eq!((binding, handle), (1, vk::Sampler::from_raw(101))), _ => panic!("not a sampler") }
+        // The recipe row's compare flag is part of the key.
+        let compare = resource(Kind::Sampler { compare: true }, false, None);
+        match slots.resolve_resource(&compare, Some(&ResSpec::Sampler), false, &plain_words()).unwrap().0 {
+            Descriptor::Sampler(_, handle) => assert_eq!(handle, vk::Sampler::from_raw(102)),
+            _ => panic!("not a sampler"),
+        }
+        let closing = slots.finish(&[]).unwrap().commit(|_| Ok(()), |_| Ok(()), || Ok(())).unwrap();
+        assert_eq!(closing.answers.len(), 2);
+        // A sampler reads no guest bytes.
+        assert!(closing.reads.is_empty() && closing.copied.is_empty());
+        assert_eq!((rig.arena.reserves, rig.mem.copies), (0, 0));
+    }
+
+    #[test]
+    fn rres_slot_sampler_refusals_keep_the_stores_names() {
+        let store = store_of(&[(plain_words(), false)]);
+        let mut rig = Rig::new();
+        let mut slots = rig.slots().with_samplers(&store);
+        let mut run = |words: [u32; 4]| name(slots.resolve_resource(&sampler(), Some(&ResSpec::Sampler), false, &words));
+        assert_eq!(run([4, 0, 0, 0]), super::super::rres_sampler::ADDR_MODE);
+        assert_eq!(run([0, 0, 0, 3 << 30]), super::super::rres_sampler::BORDER_TABLE);
+        assert_eq!(run([1 << 15, 0, 0, 0]), super::super::rres_sampler::BITS_UNMAPPED);
+        assert_eq!(run([1, 0, 0, 0]), super::super::rres_sampler::UNLISTED);
+        assert!(slots.finish(&[]).unwrap().commit(|_| Ok(()), |_| Ok(()), || Ok(())).unwrap().answers.is_empty());
+    }
+
+    /// Changes nothing: no store given (the pass off, or no startup build) leaves the sampler arm as it was, and a
+    /// store does not move the pixel (F6) or image refusals.
+    #[test]
+    fn rres_slot_sampler_without_a_store_and_other_kinds_are_unchanged() {
+        assert!(super::super::rres_sampler::installed().is_none());
+        assert_eq!(buffer_name(&plain_words(), Some(&ResSpec::Sampler), &sampler(), false), NATIVE_SOURCE_MISSING);
+        let store = store_of(&[(plain_words(), false)]);
+        let mut rig = Rig::new();
+        let mut slots = rig.slots().with_samplers(&store);
+        assert_eq!(name(slots.resolve_resource(&sampler(), Some(&ResSpec::Sampler), true, &plain_words())), PIXEL_WORDS_UNREAD);
+        assert_eq!(name(slots.resolve_resource(&sampler(), None, false, &plain_words())), SPEC_UNPROVEN);
+        assert_eq!(name(slots.resolve_resource(&sampler(), Some(&ResSpec::Sampler), false, &[0; 8])), WORDS_SHAPE);
+        assert_eq!(name(slots.resolve_resource(&image(), Some(&spec_image()), false, &tsharp(9))), NATIVE_SOURCE_MISSING);
+        assert_eq!(rig.arena.reserves, 0);
     }
 }

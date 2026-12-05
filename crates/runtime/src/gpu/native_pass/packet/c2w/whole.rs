@@ -296,15 +296,9 @@ pub(in crate::gpu) trait Port {
     fn save(&self) -> Self::State;
     fn restore(&mut self, state: &Self::State);
     fn backend(&mut self) -> Option<&mut Self::B>;
-    /// The bind's inputs (F1): the pass's command words and every pair table copied now, the dp record built over the
-    /// copies. `capture` is the seal's (one lookup, counted by the census). A refusal names what is missing. A test
-    /// port has none.
-    fn bind_inputs(&mut self, win: &SealWindow, capture: Arc<seal::SpotPassCapture>, read: &dyn Fn(u64) -> Option<u32>)
-        -> Result<BindInputs, &'static str>
-    {
-        let _ = (win, capture, read);
-        Err(name::INPUTS)
-    }
+    /// The accepted entry the CP is in (the epoch is the seal's): the identity the bind's inputs are built for (F1).
+    /// A test port has none.
+    fn accepted(&self, epoch: u64) -> Option<super::depth_pass::Accepted> { let _ = epoch; None }
 }
 
 /// A fact that a window event did NOT happen (`handback::Window`'s `Proved<()>`).
@@ -422,7 +416,7 @@ pub(in crate::gpu) trait Facts {
 
 /// Where facts come from: the live source or a test's.
 pub(in crate::gpu) trait FactsSource {
-    /// `inputs` builds the bind's inputs from the seal's capture (the port's `bind_inputs`, called at most once).
+    /// `inputs` builds the bind's inputs from the seal's capture (called at most once).
     fn facts(&self, win: &SealWindow, inputs: &mut dyn FnMut(Arc<seal::SpotPassCapture>) -> Result<BindInputs, &'static str>)
         -> Result<Box<dyn Facts>, &'static str>;
 }
@@ -576,7 +570,13 @@ impl<S> WholeCp<S> {
             port.serial()?;
             let scan = scan_interval(read, win.bind, win.close);
             admit(&scan)?;
-            let facts = source.facts(win, &mut |capture| port.bind_inputs(win, capture, read))?;
+            // The inputs (F1) are built inside the facts, from the seal's one capture: the command words and every pair
+            // table are copied here, at the bind, the record is built over the copies.
+            let accepted = port.accepted(win.epoch);
+            let facts = source.facts(win, &mut |capture| {
+                let accepted = accepted.ok_or(name::INPUTS)?;
+                live_inputs(win, capture, accepted, read, crate::mem::MAP_GEN.load(std::sync::atomic::Ordering::Acquire))
+            })?;
             // Only the registers valid at the bind (the CP sets some of them later, inside the interval). The per-draw
             // compare at each draw and the strict compare at the close stay: a register the CP did not hold then is a
             // `witness_mismatch`.

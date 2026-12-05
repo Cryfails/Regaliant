@@ -10979,7 +10979,7 @@ impl Cp {
                         })
                     }
                     op::DRAW_INDIRECT_MULTI | op::DRAW_INDEX_INDIRECT_MULTI => {
-                        multi = Some(std::borrow::Cow::Owned(self.draw_indirect_multi(opcode == op::DRAW_INDEX_INDIRECT_MULTI, p)));
+                        multi = Some(std::borrow::Cow::Owned(self.draw_indirect_multi(opcode == op::DRAW_INDEX_INDIRECT_MULTI, p, a7)));
                         None
                     }
                     _ => {

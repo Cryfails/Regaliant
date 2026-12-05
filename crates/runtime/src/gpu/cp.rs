@@ -10062,6 +10062,10 @@ impl Cp {
         self.before_fetch(addr, 4 * size as u64);
         let mut f = Fetched::new(addr, size);
         f.checked = MARKED;
+        if super::replay::fetch_recording() && !f.words.is_empty() {
+            // (The saved-frame tool: the command words as this fetch took them.)
+            super::replay::note_fetch(addr, &f.words);
+        }
         if cb_census_on() {
             self.cb_note(addr, size);
         }

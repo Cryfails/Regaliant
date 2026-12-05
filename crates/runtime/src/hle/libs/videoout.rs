@@ -845,6 +845,14 @@ fn present_buffer(b: &DisplayBuffer) -> bool {
 
 /// Screenshot requested through the control channel (file name stem).
 pub static SHOT_REQUEST: Mutex<Option<String>> = Mutex::new(None);
+/// The saved-frame tool's request (`gpu::replay`): the next presented flip's picture is written to exactly this
+/// path (taken by `maybe_screenshot`, which then runs as for a named shot).
+pub static SHOT_PATH: Mutex<Option<std::path::PathBuf>> = Mutex::new(None);
+
+/// Flips queued at the video-out port and not shown yet.
+pub fn flips_pending() -> usize {
+    PORT.lock().as_ref().map_or(0, |p| p.pending.len())
+}
 
 /// A burst of shots of consecutive flips (`burst`: diagnosis of one-frame glitches): the name
 /// stem, the shots left, the next index and a crop (x, y, width, height) of the frame.
@@ -929,7 +937,8 @@ fn maybe_screenshot(b: &DisplayBuffer, flip: u64) {
             crate::info!("probe flip {flip}: {} image(s)\n    {}", lines.len(), lines.join("\n    "));
         }
     }
-    let mut requested = SHOT_REQUEST.lock().take();
+    let save_path = SHOT_PATH.lock().take();
+    let mut requested = if save_path.is_some() { Some(String::new()) } else { SHOT_REQUEST.lock().take() };
     let mut crop = None;
     let mut half = false;
     if requested.is_none() {
@@ -961,6 +970,9 @@ fn maybe_screenshot(b: &DisplayBuffer, flip: u64) {
             let (image, format, w, h) = im.rendered_at(b.addr, registered_size(b)).ok_or("nothing was rendered to the buffer")?;
             Ok((im.read_back(image, format, w, h)?, format, w, h))
         })?;
+        if let Some(p) = &save_path {
+            return Ok((raw, format, w, h, p.clone()));
+        }
         let dir = crate::run_dir().ok_or("no run directory")?;
         let name = match &requested {
             Some(n) if !n.is_empty() => format!("{n}.png"),

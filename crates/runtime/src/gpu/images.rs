@@ -9526,6 +9526,12 @@ impl Images {
         out
     }
 
+    /// Whether GPU work wrote an image cached at exactly `base`: its guest bytes are not its contents (the saved-frame
+    /// tool names such a base a hole instead of saving the stale bytes).
+    pub fn gpu_written_at(&self, base: u64) -> bool {
+        self.map.values().any(|i| i.key.base == base && i.gpu_written)
+    }
+
     /// The GPU image last rendered at `base` (display buffers).
     /// `size`: the size the buffer is registered with: an image of that
     /// size first (the title draws a display buffer at another size after

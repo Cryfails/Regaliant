@@ -1967,3 +1967,189 @@ fn rec_bind_credit_off_is_unapplied_and_does_no_work() {
         ue::serial::seam_producer(None);
     });
 }
+
+// ---------------------------------------------------------------------------
+// The bind's game order (7B.51b). The step the entry kept at prepare is the only receipt the bind may use, and the
+// call's first entry is ordered against the queue's tail as it stood before the submission.
+
+/// The production prologue of `submitted`, for the tests that submit several calls.
+fn production() {
+    fixture::occurrence(false);
+    ue::submit::edge_seam(false);
+    ue::serial::seam_producer(Some(Some(100)));
+    crate::mem::MAP_GEN.store(STREAM.mapping, Release);
+    ue::serial::switch();
+}
+
+/// The words of submit call `slot` over `cbs` (as the game wrote them): the base of the array and its sizes.
+fn call_words(rig: &Rig, slot: u64, cbs: &[&Cb]) -> ue::serial::GameCall {
+    let call = rig.base + 0xd000 + slot * 0x100;
+    for (k, cb) in cbs.iter().enumerate() {
+        let entry = cb.entry();
+        put64(call + 8 * k as u64, entry.0);
+        put32(call + 0x80 + 4 * k as u64, entry.1);
+    }
+    ue::serial::GameCall::Array { addrs: call, sizes: call + 0x80, count: cbs.len() as u32 }
+}
+
+/// Submit call `slot` over `cbs`, prepared with its words: it takes its place in the thread's chain.
+fn call_of(rig: &Rig, slot: u64, cbs: &[&Cb]) -> Prepared {
+    let entries: Vec<(u64, u32)> = cbs.iter().map(|cb| cb.entry()).collect();
+    prepare_call(GFX, &entries, call_words(rig, slot, cbs))
+}
+
+/// The record of the pass over `cb`, as entry `entry` of the call applied as `sequence`, and the root asked for.
+fn bound_as(rig: &Rig, cb: &Cb, sequence: u64, entry: u32) -> (Arc<dp::Record>, life::TitleConstruction) {
+    fixture::SUBMISSION.set(sequence);
+    let record = build_with(rig, &[cb], entry, false, |_| {});
+    let root = life::title_construction(E, cb.cb, cb.begin, cb.end, accepted(entry)).expect("the root");
+    (record, root)
+}
+
+fn bind(record: &Arc<dp::Record>, root: &life::TitleConstruction) -> Option<StampRefusal> {
+    life::bind_credit(E, record, root).err()
+}
+
+#[test]
+fn rec_bind_kept_step_none_refuses_unread_and_never_reads_the_threads_receipt() {
+    if !in_hooks_process("rec_bind_kept_step_none_refuses_unread_and_never_reads_the_threads_receipt") { return; }
+    rig(|rig| {
+        let (cb, _) = simple(rig, 0, CLOSED);
+        production();
+        // The call's words were not read (`GameCall::None`): the entry kept no step.
+        let prepared = prepare_call(GFX, &[cb.entry()], ue::serial::GameCall::None);
+        apply_walks(1, &prepared, &|_| {});
+        let (record, root) = bound_as(rig, &cb, 1, 0);
+        // Another call's valid receipt for this very entry is on the thread while the bind runs.
+        let built = ue::serial::build(E, call_words(rig, 1, &[&cb]), &[cb.entry()]);
+        assert!(built.is_ok());
+        assert_eq!(row("ue_serial_unread"), Some(0));
+        assert_eq!(ue::serial::with_receipt(&built, || bind(&record, &root)), Some(StampRefusal::UnmappedEntry));
+        assert_eq!(row("ue_serial_unread"), Some(1), "the refusal is UE's own name, from the kept step");
+        // And with nothing on the thread: the same name.
+        assert_eq!(bind(&record, &root), Some(StampRefusal::UnmappedEntry));
+        assert_eq!(row("ue_serial_unread"), Some(2));
+        ue::serial::seam_producer(None);
+    });
+}
+
+#[test]
+fn rec_bind_in_order_calls_bind_and_a_sequence_gap_refuses_by_its_name() {
+    if !in_hooks_process("rec_bind_in_order_calls_bind_and_a_sequence_gap_refuses_by_its_name") { return; }
+    rig(|rig| {
+        let (a, _) = simple(rig, 0, CLOSED);
+        let (b, _) = simple(rig, 1, CLOSED);
+        production();
+        let (first, second) = (call_of(rig, 0, &[&a]), call_of(rig, 1, &[&b]));
+        // The queue ran call 1, then the call after it as sequence 3: the engine enqueued one in between.
+        apply_walks(1, &first, &|_| {});
+        apply_walks(3, &second, &|_| {});
+        let (record, root) = bound_as(rig, &a, 1, 0);
+        assert_eq!(bind(&record, &root), None, "the first call is the start of the queue");
+        let (record, root) = bound_as(rig, &b, 3, 0);
+        assert_eq!(bind(&record, &root), Some(StampRefusal::SequenceGap));
+        ue::serial::seam_producer(None);
+    });
+}
+
+#[test]
+fn rec_bind_the_next_sequence_is_the_in_order_call() {
+    if !in_hooks_process("rec_bind_the_next_sequence_is_the_in_order_call") { return; }
+    rig(|rig| {
+        let (a, _) = simple(rig, 0, CLOSED);
+        let (b, _) = simple(rig, 1, CLOSED);
+        production();
+        let (first, second) = (call_of(rig, 0, &[&a]), call_of(rig, 1, &[&b]));
+        apply_walks(1, &first, &|_| {});
+        apply_walks(2, &second, &|_| {});
+        let (record, root) = bound_as(rig, &b, 2, 0);
+        assert_eq!(bind(&record, &root), None);
+        ue::serial::seam_producer(None);
+    });
+}
+
+#[test]
+fn rec_bind_a_tail_mismatch_is_serial_crossed() {
+    if !in_hooks_process("rec_bind_a_tail_mismatch_is_serial_crossed") { return; }
+    rig(|rig| {
+        let (a, _) = simple(rig, 0, CLOSED);
+        let (b, _) = simple(rig, 1, CLOSED);
+        let (c, _) = simple(rig, 2, CLOSED);
+        production();
+        let (first, _skipped, third) = (call_of(rig, 0, &[&a]), call_of(rig, 1, &[&b]), call_of(rig, 2, &[&c]));
+        // The game made the call of `b` between them, and the queue never ran it: the third names `b` as before it.
+        apply_walks(1, &first, &|_| {});
+        apply_walks(2, &third, &|_| {});
+        let (record, root) = bound_as(rig, &c, 2, 0);
+        assert_eq!(row("ue_serial_crossed"), Some(0));
+        assert_eq!(bind(&record, &root), Some(StampRefusal::UnmappedEntry));
+        assert_eq!(row("ue_serial_crossed"), Some(1));
+        ue::serial::seam_producer(None);
+    });
+}
+
+#[test]
+fn rec_bind_a_broken_call_pred_has_no_edge() {
+    if !in_hooks_process("rec_bind_a_broken_call_pred_has_no_edge") { return; }
+    rig(|rig| {
+        let (a, _) = simple(rig, 0, CLOSED);
+        let (b, _) = simple(rig, 1, CLOSED);
+        production();
+        let first = call_of(rig, 0, &[&a]);
+        // A fiber switch ends the chain: the next call names no predecessor, yet the queue ran something before it.
+        ue::serial::switch();
+        let second = call_of(rig, 1, &[&b]);
+        apply_walks(1, &first, &|_| {});
+        apply_walks(2, &second, &|_| {});
+        let (record, root) = bound_as(rig, &b, 2, 0);
+        assert_eq!(row("ue_serial_no_edge"), Some(0));
+        assert_eq!(bind(&record, &root), Some(StampRefusal::UnmappedEntry));
+        assert_eq!(row("ue_serial_no_edge"), Some(1));
+        ue::serial::seam_producer(None);
+    });
+}
+
+#[test]
+fn rec_bind_an_entry_past_the_first_takes_its_in_call_predecessor() {
+    if !in_hooks_process("rec_bind_an_entry_past_the_first_takes_its_in_call_predecessor") { return; }
+    rig(|rig| {
+        let (a, _) = simple(rig, 0, CLOSED);
+        let (b, _) = simple(rig, 1, CLOSED);
+        let (d, _) = simple(rig, 2, CLOSED);
+        production();
+        // A call the queue never ran comes first in the chain, so the two-entry call's first entry is out of order.
+        let _decoy = call_of(rig, 0, &[&d]);
+        let pair = call_of(rig, 1, &[&a, &b]);
+        apply_walks(1, &pair, &|_| {});
+        let (record, root) = bound_as(rig, &a, 1, 0);
+        assert_eq!(bind(&record, &root), Some(StampRefusal::UnmappedEntry), "entry 0 is ordered against the tail");
+        assert_eq!(row("ue_serial_crossed"), Some(1));
+        // Entry 1 follows entry 0 of its own call, which the game names: no tail is asked.
+        let (record, root) = bound_as(rig, &b, 1, 1);
+        assert_eq!(bind(&record, &root), None);
+        assert_eq!(row("ue_serial_crossed"), Some(1));
+        ue::serial::seam_producer(None);
+    });
+}
+
+#[test]
+fn rec_bind_a_draw_before_the_passes_own_first_clip_write_is_unseeded() {
+    if !in_hooks_process("rec_bind_a_draw_before_the_passes_own_first_clip_write_is_unseeded") { return; }
+    rig(|rig| {
+        reach::install_all_zero_done(1);
+        let cb = rig.cb(0);
+        cb.open(rig);
+        let before = cb.draw();
+        cb.set(CLOSED);
+        let after = cb.draw();
+        let (record, root) = submitted(rig, &[&cb]);
+        publish_pass(Arc::clone(&record)).unwrap();
+        assert!(commit_pass(accepted(0)));
+        let credit = life::bind_credit(E, &record, &root).expect("the bind");
+        assert!(credit.commit());
+        // The record starts from nothing: no word of the title's earlier passes is carried in.
+        assert_eq!(credit.at(before, map_now()), Err(StampRefusal::Unseeded));
+        assert_eq!(credit.at(after, map_now()), Ok(1));
+        ue::serial::seam_producer(None);
+    });
+}

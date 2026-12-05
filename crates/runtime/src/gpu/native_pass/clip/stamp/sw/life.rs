@@ -448,7 +448,7 @@ fn bound(epoch: u64, record: &Arc<dp::Record>, root: &TitleConstruction) -> Resu
     // The game's order of the entry, as the submit fold would have proven it: the receipt it kept at prepare, the
     // call's first entry against the queue's tail as it stood before the submission (`first.tail`).
     let input = AcceptedInput { queue: first.queue, ordinal: first.entry as usize };
-    let occurrence = accepted_occurrence(input, key, &span, Some(record), first.step)?;
+    let occurrence = accepted_occurrence(input, key, &span, Some(record), StepFrom::Kept(first.step))?;
     if let Some(game) = occurrence.and_then(|occurrence| occurrence.game) && accepted.entry == 0 {
         ue::serial::order(first.tail, game.call_pred, first.submission).map_err(|refusal| ue::serial::count(epoch, refusal))?;
     }

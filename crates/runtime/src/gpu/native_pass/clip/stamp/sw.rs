@@ -1759,9 +1759,16 @@ impl Site {
 /// `chain_order` asks the actual one at apply, and a pass accepted under another submission refuses there. The entry
 /// is the game's own array position (accepted ordinal), compared with the pass's by `lifetime`. A refused receipt
 /// refuses the entry by its name (`ue_serial_*`), counted once here.
+/// Where the game's receipt of an entry is read from: the submit call being prepared (this thread's), or the one
+/// prepare kept for the entry (`FirstUse.step`, which is `None` when the call had no receipt).
+#[derive(Clone, Copy)]
+enum StepFrom {
+    Now,
+    Kept(Option<ue::serial::Step>),
+}
+
 fn accepted_occurrence(
-    input: AcceptedInput, key: Construction, _span: &Range<u64>, pass: Option<&dp::Record>,
-    known: Option<ue::serial::Step>,
+    input: AcceptedInput, key: Construction, _span: &Range<u64>, pass: Option<&dp::Record>, from: StepFrom,
 ) -> Result<Option<Occurrence>, StampRefusal> {
     #[cfg(test)]
     if fixture::active() {
@@ -1781,9 +1788,13 @@ fn accepted_occurrence(
     let Some(pass) = pass.filter(|_| input.queue == crate::gpu::GFX) else { return Ok(None) };
     let entry = u32::try_from(input.ordinal).map_err(|_| no_predecessor(key.epoch))?;
     // The receipt of the submit call being prepared, or (at the bind, long after) the one prepare kept.
-    let step = match known {
-        Some(step) => step,
-        None => ue::serial::step(input.ordinal)
+    let step = match from {
+        StepFrom::Kept(Some(step)) => step,
+        // Never the receipt on this thread: at the bind it belongs to some other call. The kept step is the answer.
+        StepFrom::Kept(None) => {
+            return Err(ue::serial::count(key.epoch, ue::serial::Unproved::Unread.cause().into()));
+        }
+        StepFrom::Now => ue::serial::step(input.ordinal)
             .map_err(|unproved| ue::serial::count(key.epoch, unproved.cause().into()))?,
     };
     let submission = pass.accepted().submission;
@@ -2088,7 +2099,7 @@ pub(super) fn fold_entry(slot: &Slot, generation: u64, base: u64, end: u64, map_
         Found::Refused(reason) => return Err(reason),
     };
     let occurrence = match INPUT.get() {
-        Some(input) => accepted_occurrence(input, key, &span, pass.as_deref(), None)?,
+        Some(input) => accepted_occurrence(input, key, &span, pass.as_deref(), StepFrom::Now)?,
         None => None,
     };
     let site = Site::root(occurrence, key.id);

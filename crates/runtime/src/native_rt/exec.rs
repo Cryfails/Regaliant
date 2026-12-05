@@ -10155,8 +10155,9 @@ impl Run {
         }
         // (A shot: this picture read back as well.)
         if let Some((path, half)) = super::present::take_shot() {
-            if let Some((width, height, bgra)) = self.img.picture_at(&mut self.ex, a) {
-                super::present::write_shot(path, width, height, &bgra, half);
+            match self.img.picture_at(&mut self.ex, a) {
+                Some((width, height, bgra)) => super::present::write_shot(path, width, height, &bgra, half),
+                None => super::present::shot_dropped(),
             }
         }
         // (A slot is free once the window is done with its picture or a newer one: those are

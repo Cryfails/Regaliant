@@ -218,15 +218,36 @@ pub fn consumed() -> u64 {
     unsafe { c.device.get_semaphore_counter_value(imp.consumed) }.unwrap_or(0).max(stale)
 }
 
+/// Native shots asked for and not yet written (`request_shot` to `write_shot`'s file): the exit
+/// waits for them (`wait_shots`). A short test's last shot came ~0.7 s after its readback, and a
+/// process ending sooner lost it (2026-12-05: 4 of 12 boots without their second shot).
+static SHOTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// A shot of the next native picture shown, to `path` (beside the translated renderer's of the
 /// same flip, `videoout::maybe_screenshot`).
 pub fn request_shot(path: std::path::PathBuf, half: bool) {
-    SLOT.lock().shot = Some((path, half));
+    if SLOT.lock().shot.replace((path, half)).is_none() {
+        SHOTS.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    }
 }
 
-/// The shared form: a shot asked for, for the executor to read back and write itself.
+/// The shared form: a shot asked for, for the executor to read back and write itself (then
+/// `write_shot`, or `shot_dropped` where it has no picture).
 pub fn take_shot() -> Option<(std::path::PathBuf, bool)> {
     SLOT.lock().shot.take()
+}
+
+/// A shot taken (`take_shot`) that will not be written.
+pub fn shot_dropped() {
+    SHOTS.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+}
+
+/// Waits (at most 10 s) for the native shots asked for and not yet written.
+pub fn wait_shots() {
+    let t = std::time::Instant::now();
+    while SHOTS.load(std::sync::atomic::Ordering::Acquire) > 0 && t.elapsed() < std::time::Duration::from_secs(10) {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
 }
 
 /// Writes a picture read back as BGRA8 to `path` as PNG (on a thread of its own), at half the
@@ -258,6 +279,7 @@ pub fn write_shot(path: std::path::PathBuf, width: u32, height: u32, bgra: &[u8]
             Ok(()) => crate::info!("native present: shot of the native picture: {}", path.display()),
             Err(e) => crate::warn!("native present: shot {} unavailable: {e}", path.display()),
         }
+        SHOTS.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
     });
 }
 

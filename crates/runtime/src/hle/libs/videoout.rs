@@ -870,8 +870,9 @@ fn crop_rgba(rgba: &[u8], w: u32, h: u32, c: (u32, u32, u32, u32)) -> (Vec<u8>, 
 /// (`maybe_screenshot`); `wait_shots` waits for them at shutdown.
 static SHOTS_PENDING: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// Waits (at most 10 s) for the screenshots still being written.
+/// Waits (at most 10 s) for the screenshots still being written, the native renderer's with them.
 pub fn wait_shots() {
+    crate::native_rt::present::wait_shots();
     let t = std::time::Instant::now();
     while SHOTS_PENDING.load(std::sync::atomic::Ordering::Acquire) > 0 && t.elapsed() < std::time::Duration::from_secs(10) {
         std::thread::sleep(std::time::Duration::from_millis(20));

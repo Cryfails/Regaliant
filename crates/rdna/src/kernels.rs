@@ -256,6 +256,11 @@ pub const MARK_WORDS: u32 = (MARK_SPAN_BYTES / 128) as u32;
 pub const MARK_PAGE_BITS_AT: u32 = MARK_WORDS;
 pub const MARK_LIST_AT: u32 = MARK_PAGE_BITS_AT + (MARK_SPAN_BYTES / 4096 / 32) as u32;
 pub const MARK_LIST_CAP: u32 = 1 << 20;
+/// The list header's fourth dword (the indirect dispatch reads three): `native_wb_gather`'s count
+/// of the pages it stored straight into guest memory, counting up, the landed list's head. It
+/// lives here in video memory, its adds at the device's speed, and is copied into the gather's
+/// header dwords 5 and 7 after each gather (`Exec::wb_gather`).
+pub const MARK_LANDED_AT: u32 = MARK_LIST_AT + 3;
 /// Then one bit per page: the counting write-back's buckets
 /// (`mirror_scatter_counting`: WB_BUCKETS dword counts, then WB_BUCKETS
 /// page counts), else unused.
@@ -612,13 +617,6 @@ fn build_wb_gather() -> Result<Vec<u32>, rspirv::dr::Error> {
     let li = b.i_add(u32t, None, list_first, g)?;
     let pli = b.access_chain(p_u, None, marks, [c0, li])?;
     let page = b.load(u32t, None, pli, None, [])?;
-    let wpw = b.shift_right_logical(u32t, None, page, c5)?;
-    let pwant = b.access_chain(p_u, None, wanted, [c0, wpw])?;
-    let wword = b.load(u32t, None, pwant, None, [])?;
-    let wbit = b.bitwise_and(u32t, None, page, c31)?;
-    let wsh = b.shift_right_logical(u32t, None, wword, wbit)?;
-    let wone = b.bitwise_and(u32t, None, wsh, c1)?;
-    let want = b.i_not_equal(bool_, None, wone, c0)?;
     let p32 = b.i_mul(u32t, None, page, c32)?;
     let wi = b.i_add(u32t, None, p32, lid)?;
     let pm = b.access_chain(p_u, None, marks, [c0, wi])?;
@@ -705,12 +703,12 @@ fn build_wb_gather() -> Result<Vec<u32>, rspirv::dr::Error> {
         b.selection_merge(l_dcd, SelectionControl::NONE)?;
         b.branch_conditional(is0, l_dc, l_dcd, [])?;
         b.begin_block(Some(l_dc))?;
-        let c5_32 = c(&mut b, 5);
-        let pdir = b.access_chain(p_u, None, out, [c0, c5_32])?;
-        b.atomic_i_add(u32t, None, pdir, scope_dev, sem_none, c1)?;
-        // (The page listed after the ring for the host's landed stamps, `WB_LANDED_N`.)
-        let c7_32 = c(&mut b, 7);
-        let pland = b.access_chain(p_u, None, out, [c0, c7_32])?;
+        // (The page listed after the ring for the host's landed stamps, `WB_LANDED_N`, its slot
+        // from the landed count in video memory (`MARK_LANDED_AT`, copied into the header's dwords
+        // 5 and 7 after the gather). Two adds a page on the header in host memory, every
+        // workgroup's on the same two dwords, 2026-12-05 before.)
+        let land_at = c(&mut b, MARK_LANDED_AT);
+        let pland = b.access_chain(p_u, None, marks, [c0, land_at])?;
         let ln = b.atomic_i_add(u32t, None, pland, scope_dev, sem_none, c1)?;
         let lmask = c(&mut b, WB_LANDED_N - 1);
         let lslot = b.bitwise_and(u32t, None, ln, lmask)?;
@@ -725,6 +723,14 @@ fn build_wb_gather() -> Result<Vec<u32>, rspirv::dr::Error> {
     }
     b.branch(l_rd)?;
     b.begin_block(Some(l_ring))?;
+    // (Whether the host wants the page: its bit in binding 2, host memory, read on this path only.)
+    let wpw = b.shift_right_logical(u32t, None, page, c5)?;
+    let pwant = b.access_chain(p_u, None, wanted, [c0, wpw])?;
+    let wword = b.load(u32t, None, pwant, None, [])?;
+    let wbit = b.bitwise_and(u32t, None, page, c31)?;
+    let wsh = b.shift_right_logical(u32t, None, wword, wbit)?;
+    let wone = b.bitwise_and(u32t, None, wsh, c1)?;
+    let want = b.i_not_equal(bool_, None, wone, c0)?;
     // Lane 0 takes a record; the others learn its slot.
     let (l_t, l_td) = (b.id(), b.id());
     b.selection_merge(l_td, SelectionControl::NONE)?;

@@ -2392,8 +2392,12 @@ impl Exec {
         let cb = self.cb()?;
         unsafe {
             self.rc.cmd_fill_buffer(cb, marks, list, 4, 0);
-            // (The head after this gather, for its act.)
-            self.rc.cmd_copy_buffer(cb, ring, heads, &[vk::BufferCopy { src_offset: 0, dst_offset: (k % WB_HEADS) * 4, size: 4 }, vk::BufferCopy { src_offset: 7 * 4, dst_offset: (WB_HEADS + k % WB_HEADS) * 4, size: 4 }]);
+            // (The heads after this gather, for its act: the ring's from its header, the landed
+            // list's from its count in video memory, which the header's dwords 5 and 7 take too.)
+            let landed = rdna::kernels::MARK_LANDED_AT as u64 * 4;
+            self.rc.cmd_copy_buffer(cb, ring, heads, &[vk::BufferCopy { src_offset: 0, dst_offset: (k % WB_HEADS) * 4, size: 4 }]);
+            self.rc.cmd_copy_buffer(cb, marks, heads, &[vk::BufferCopy { src_offset: landed, dst_offset: (WB_HEADS + k % WB_HEADS) * 4, size: 4 }]);
+            self.rc.cmd_copy_buffer(cb, marks, ring, &[vk::BufferCopy { src_offset: landed, dst_offset: 5 * 4, size: 4 }, vk::BufferCopy { src_offset: landed, dst_offset: 7 * 4, size: 4 }]);
         }
         self.need_full();
         if let Some(g) = self.wbg.as_mut() {

@@ -224,7 +224,7 @@ fn generation_of_root(record: &dp::Record) -> u64 {
 /// area uses). No target is unreadable under the target's own name.
 fn extent_of(target: &Result<ProvenTarget, &'static str>, serial: u64) -> Field<[u32; 2]> {
     match target {
-        Ok(target) => title([(target.key.width >> target.mip).max(1), (target.key.height >> target.mip).max(1)], serial),
+        Ok(target) => title([target.key.width.checked_shr(target.mip).unwrap_or(0).max(1), target.key.height.checked_shr(target.mip).unwrap_or(0).max(1)], serial),
         Err(why) => unread("pass.extent", why),
     }
 }

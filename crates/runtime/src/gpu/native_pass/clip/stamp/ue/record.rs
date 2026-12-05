@@ -7,10 +7,41 @@
 //! evidence. A pass that was in flight when the capture armed has no record and stays
 //! refused. With the stamp off no hook does any work: each one tests the epoch first.
 //! With no record, or one whose feed points are not fed, each hook refuses by the
-//! name its ask row gives. Nothing here waits, locks or allocates.
+//! name its ask row gives. Nothing here waits or allocates; the one registry read per use (the pass's commit
+//! and withdrawal state) is a try-lock that refuses when busy.
 
 use super::*;
 use crate::gpu::native_pass::packet::depth_pass as dp;
+
+/// SW publishes a pass to its registry and calls this: the current armed UE binds the record's lifetimes.
+/// False when UE could not (no armed UE for the epoch, a contended history, a lifetime it cannot tell apart).
+pub(in crate::gpu::native_pass::clip::stamp) fn publish_current(epoch: u64, record: Option<&dp::Record>) -> bool {
+    if !active(epoch) {
+        return false;
+    }
+    let Some(current) = CURRENT.try_read() else {
+        sw::unknown_writes(epoch);
+        return false;
+    };
+    current.as_ref().filter(|armed| armed.epoch == epoch).is_some_and(|armed| armed.publish_record(epoch, record))
+}
+
+/// SW refuses a pass by a reason the record gave: when UE has a name for it (`ue_history_lost`,
+/// `ue_identity_ambiguous`, `ue_snapshot_unproven`, `ue_budget_exhausted`), UE counts it.
+pub(in crate::gpu::native_pass::clip::stamp) fn record_reason(epoch: u64, reason: dp::Refusal) {
+    if let Refusal::Ue(cause) = convert(reason) {
+        record_cause(epoch, cause);
+    }
+}
+
+pub(in crate::gpu::native_pass::clip::stamp) fn record_cause(epoch: u64, cause: Cause) {
+    if active(epoch)
+        && let Some(current) = CURRENT.try_read()
+        && let Some(armed) = current.as_ref().filter(|armed| armed.epoch == epoch)
+    {
+        armed.count_refusal(cause.into());
+    }
+}
 
 /// One record per accepted pass. The submit owner lists the records of its entries.
 pub(in crate::gpu) struct Shared<'a, O: Proofs> {
@@ -26,11 +57,13 @@ enum Pick {
     Unbound,
 }
 
-fn convert(reason: dp::Refusal) -> Refusal {
+pub(super) fn convert(reason: dp::Refusal) -> Refusal {
     use StampRefusal as S;
     use dp::Refusal as R;
     match reason {
-        R::History | R::Unclosed | R::Clear | R::Viewport => Cause::History.into(),
+        R::History | R::Clear | R::Viewport => Cause::History.into(),
+        // A pass still open at its submit has its own name, the capture's.
+        R::Unclosed => S::SpotPassUnclosed.into(),
         R::Identity => Cause::Identity.into(),
         R::Snapshot => Cause::Snapshot.into(),
         R::Budget => Cause::Budget.into(),
@@ -211,7 +244,7 @@ impl<'a, O: Proofs> Shared<'a, O> {
     }
 
     /// Both use stages: this draw's execution key, then the veto the record took at its issue.
-    fn veto(&self, occurrence: Occurrence, site: Site) -> Verdict<()> {
+    fn veto(&self, occurrence: Occurrence, site: Site, stage: Use) -> Verdict<()> {
         let record = match self.of(occurrence) {
             Ok(record) => record,
             Err(Pick::Absent) => return Err(StampRefusal::WritesUnknown.into()),
@@ -221,7 +254,10 @@ impl<'a, O: Proofs> Shared<'a, O> {
         let draw = record
             .draw(record.accepted(), generation, &key)
             .map_err(convert)?;
-        draw.veto.map_err(convert)
+        draw.veto.map_err(convert)?;
+        // The pass's current state in SW's registry, read at every use: a withdrawn pass refuses by its name,
+        // and only a committed pass (the owner's publish returned Ok) gives a credit that is final.
+        sw::pass_use(record.accepted(), matches!(stage, Use::Credit)).map_err(Refusal::from)
     }
 }
 
@@ -435,8 +471,8 @@ impl<O: Proofs> Proofs for Shared<'_, O> {
         self.use_veto_at(occurrence, site, stage)
     }
 
-    fn use_veto_at(&self, occurrence: Occurrence, site: Site, _: Use) -> Verdict<()> {
-        self.veto(occurrence, site)
+    fn use_veto_at(&self, occurrence: Occurrence, site: Site, stage: Use) -> Verdict<()> {
+        self.veto(occurrence, site, stage)
     }
 
     /// A word from another lease needs an executed predecessor the record proves.

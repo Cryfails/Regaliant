@@ -166,6 +166,10 @@ refusals! {
     Shadowing = "clip_stamp_shadowing",
     SwSecondaryClipWrite = "sw_secondary_clip_write",
     SwSubmitBudget = "sw_submit_budget",
+    // The pass owner has not committed the pass: a provisional verdict only, no final credit.
+    PassUncommitted = "clip_stamp_pass_uncommitted",
+    // The pass was still open when its command buffer was submitted.
+    SpotPassUnclosed = "spot_pass_unclosed",
 }
 
 impl StampRefusal {
@@ -3010,6 +3014,8 @@ impl StampCell {
         if epoch == 0 { return Err(StampRefusal::Unapplied); }
         let Some(walk) = self.walk.get() else { return Err(StampRefusal::Unapplied); };
         self.verdict(self.checked.load(Acquire))?;
+        // Final credit: every pass the walk rests on must be committed, and none withdrawn, right now.
+        sw::check_credit(walk)?;
         if let Some(stream) = &walk.stream {
             let failed = stream.failed.load(Acquire);
             if failed != u64::MAX && failed >> 8 <= draw {

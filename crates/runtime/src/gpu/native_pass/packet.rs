@@ -4081,7 +4081,11 @@ fn capture_origin(origin: &Origin, at: u64, stamp: Option<Result<u8, clip::stamp
         if sealed.span.accepted_ordinal as usize == origin.ordinal && sealed.span.walk.bytes.contains(&at) {
             let walk = unsafe { (*slot.walk.get()).assume_init_ref() };
             if !sealed.native_eligible(stamp) { return None; }
-            return Some(((walk.section, walk.draw_index), None, walk.values.preset.ok()));
+            let colors = match walk.values.pass.and_then(reported_pass_colours) {
+                Ok(Value::Formats(slots)) => Some(slots.iter().flatten().count() as u8),
+                _ => None,
+            };
+            return Some(((walk.section, walk.draw_index), colors, walk.values.preset.ok()));
         }
     }
     None
@@ -8406,11 +8410,25 @@ mod tests {
         let pool = Arc::new(Pool::new());
         let mut pending = PendingBatch::default();
         let id = add_worker_walk(&pool, &mut pending, 1, 0x1000, 1);
+        let mut pass = PassSlot::default();
+        pass.colours[0] = 0x2000;
+        pass.colours[3] = 0x3000;
+        pass.colours[6] = 0x4000;
+        pass.owners[0].usage = 1;
+        pass.owners[6].usage = 3;
         // The pending batch has not published the claimed slot yet.
         let walk = unsafe { (*pool.slots[id].walk.get()).assume_init_mut() };
         walk.section = 0x122f28abf0;
         walk.draw_index = 2;
+        walk.values.pass = Ok(pass);
         fixture_origin(&pending.publish(&pool))
+    }
+
+    #[test]
+    fn packet_only_capture_origin_returns_the_sealed_family_and_colour_count() {
+        let origin = capture_origin_fixture();
+        assert_eq!(capture_origin(&origin, 0x1000, None), Some(((0x122f28abf0, 2), Some(2), None)));
+        assert_eq!(capture_origin(&origin, 0x2000, None), None);
     }
 
     #[test]

@@ -71,14 +71,57 @@ const PASSES: usize = 32;
 #[derive(Clone)]
 enum Pass {
     Done(Arc<dp::Record>),
-    /// The record's builder refused the pass. Nothing of it can be credited, whatever its words say.
-    Refused { accepted: dp::Accepted, root: dp::Construction, suffix: dp::RefusedSuffix },
+    /// The pass cannot be credited, whatever its words say: its builder refused it, it was published already
+    /// refused, or its owner withdrew it later (`retire_pass`). `reason` is the name every use refuses by.
+    Refused { accepted: dp::Accepted, root: Option<dp::Construction>, reason: StampRefusal },
 }
 
 struct Entry {
     pass: Pass,
     /// A grow, reset or retire of a bound buffer after publication: the recorded generation is gone.
     replaced: bool,
+    /// Shared with every region folded from this pass: one atomic load per use, no registry lock.
+    gate: Arc<PassGate>,
+}
+
+const GATE_OPEN: u8 = 0;
+const GATE_COMMITTED: u8 = 1;
+/// A withdrawal: this plus the refusal's index.
+const GATE_WITHDRAWN: u8 = 2;
+
+/// The commit state of one pass. A pass is published open: lookups and admission give a provisional verdict.
+/// Only `commit_pass` (the owner's publish returned Ok) opens final credit, and a withdrawal wins for good.
+pub(super) struct PassGate(AtomicU8);
+
+impl PassGate {
+    fn new(refused: Option<StampRefusal>) -> Arc<Self> {
+        Arc::new(Self(AtomicU8::new(refused.map_or(GATE_OPEN, |reason| GATE_WITHDRAWN + reason as u8))))
+    }
+
+    /// `credit`: a use that makes a verdict final. Everything else is provisional and only a withdrawal refuses it.
+    pub(super) fn check(&self, credit: bool) -> Result<(), StampRefusal> {
+        match self.0.load(Acquire) {
+            GATE_COMMITTED => Ok(()),
+            GATE_OPEN if !credit => Ok(()),
+            GATE_OPEN => Err(StampRefusal::PassUncommitted),
+            state => Err(StampRefusal::ALL.get(usize::from(state - GATE_WITHDRAWN)).copied().unwrap_or(StampRefusal::PassUncommitted)),
+        }
+    }
+
+    fn commit(&self) -> bool {
+        self.0.compare_exchange(GATE_OPEN, GATE_COMMITTED, AcqRel, Acquire).is_ok()
+    }
+
+    /// The first reason stays.
+    fn withdraw(&self, reason: StampRefusal) {
+        let mut state = self.0.load(Acquire);
+        while state < GATE_WITHDRAWN {
+            match self.0.compare_exchange(state, GATE_WITHDRAWN + reason as u8, AcqRel, Acquire) {
+                Ok(_) => return,
+                Err(now) => state = now,
+            }
+        }
+    }
 }
 
 impl Pass {
@@ -89,7 +132,7 @@ impl Pass {
     fn root(&self) -> Option<dp::Construction> {
         match self {
             Self::Done(record) => record.lifetimes().first().map(|life| life.construction),
-            Self::Refused { root, .. } => Some(*root),
+            Self::Refused { root, .. } => *root,
         }
     }
 
@@ -98,7 +141,7 @@ impl Pass {
         match self {
             Self::Done(record) => record.lifetimes().iter()
                 .any(|life| life.construction.object == cb && life.construction.stamp_generation != generation),
-            Self::Refused { root, .. } => root.object == cb && root.stamp_generation != generation,
+            Self::Refused { root, .. } => root.is_some_and(|root| root.object == cb && root.stamp_generation != generation),
         }
     }
 }
@@ -107,32 +150,137 @@ static PASS_LIST: Mutex<Vec<Entry>> = Mutex::new(Vec::new());
 // Zero while nothing is published, so an unarmed record costs one relaxed load at each use.
 static PASS_COUNT: AtomicUsize = AtomicUsize::new(0);
 
-/// The pass owner calls this once with the finished record (`Builder::finish`).
+/// The pass owner calls this once with the finished record (`Builder::finish`). The pass is open: lookups and
+/// admission give a provisional verdict, and only `commit_pass` (the owner's publish returned Ok) lets a draw's
+/// credit become final. UE reads the same lifetimes (`Armed::publish_record`); a lifetime SW's own lifecycle
+/// publish already gave it is tolerated.
 #[allow(dead_code)] // The feed lands with lane C2-W's wave 4.
 pub(in crate::gpu) fn publish_pass(record: Arc<dp::Record>) -> Result<(), StampRefusal> {
-    let epoch = record.accepted().epoch;
-    publish(Pass::Done(record), epoch)
+    let accepted = record.accepted();
+    let epoch = accepted.epoch;
+    publish(Pass::Done(Arc::clone(&record)), epoch)?;
+    if !ue::publish_current(epoch, Some(&record)) {
+        // UE cannot bind this pass's lifetimes: refuse it by name, so the owner's publish is not Ok.
+        refuse_in_registry(accepted, None, StampRefusal::UnmappedEntry);
+        return Err(StampRefusal::UnmappedEntry);
+    }
+    Ok(())
 }
 
-/// The pass owner calls this when the builder refused the pass, with the suffix it returned.
+/// The pass owner calls this when the builder refused the pass, with the suffix it returned, and for a pass still
+/// open at its submit (`dp::Refusal::Unclosed`, which is `spot_pass_unclosed`). A pass already published as
+/// accepted is replaced by the refusal and every use of it refuses by that name from then on.
 #[allow(dead_code)] // The feed lands with lane C2-W's wave 4.
 pub(in crate::gpu) fn publish_refused(
     root: dp::Construction, accepted: dp::Accepted, suffix: dp::RefusedSuffix,
 ) -> Result<(), StampRefusal> {
-    let epoch = accepted.epoch;
-    let secondary = suffix.reason == dp::Refusal::Secondary;
-    publish(Pass::Refused { accepted, root, suffix }, epoch)?;
-    if secondary { count(epoch, Counter::Secondary); }
-    Ok(())
+    refuse_published(root, accepted, suffix, true)
 }
 
-/// The pass owner calls this when the pass is settled and its record is no longer read.
-#[allow(dead_code)] // The feed lands with lane C2-W's wave 4.
-pub(in crate::gpu) fn retire_pass(accepted: dp::Accepted) {
-    if PASS_COUNT.load(Relaxed) == 0 { return; }
+/// `count_ue`: UE counts the detail of the reason (`ue_history_lost` ...). The submission's own record counts it
+/// when it was refused too (`publish_finished`), so it is not counted twice.
+fn refuse_published(
+    root: dp::Construction, accepted: dp::Accepted, suffix: dp::RefusedSuffix, count_ue: bool,
+) -> Result<(), StampRefusal> {
+    let epoch = accepted.epoch;
+    if !live(epoch) { return Err(StampRefusal::Unapplied); }
+    if count_ue { ue::record_reason(epoch, suffix.reason); }
+    let reason = from_record(suffix.reason);
+    if suffix.reason == dp::Refusal::Secondary { count(epoch, Counter::Secondary); }
+    // The refusal must land, so this waits for the registry (the owner's thread, a short critical section).
     let mut list = PASS_LIST.lock();
-    list.retain(|held| held.pass.accepted() != accepted);
-    PASS_COUNT.store(list.len(), Relaxed);
+    if let Some(held) = list.iter_mut().find(|held| held.pass.accepted() == accepted) {
+        replace_with_refused(held, Some(root), reason);
+        return Ok(());
+    }
+    drop(list);
+    publish(Pass::Refused { accepted, root: Some(root), reason }, epoch)
+}
+
+/// The pass owner calls this when the pass's publish returned Ok: the one commit point. Returns whether the pass is
+/// now committed. A refused or withdrawn pass is never revived, and neither is one whose buffer was replaced.
+#[allow(dead_code)] // The feed lands with lane C2-W's wave 4.
+pub(in crate::gpu) fn commit_pass(accepted: dp::Accepted) -> bool {
+    if PASS_COUNT.load(Relaxed) == 0 { return false; }
+    let mut list = PASS_LIST.lock();
+    let Some(held) = list.iter_mut().find(|held| held.pass.accepted() == accepted) else { return false; };
+    if !matches!(held.pass, Pass::Done(_)) { return false; }
+    if held.replaced {
+        held.gate.withdraw(StampRefusal::Grown);
+        return false;
+    }
+    held.gate.commit()
+}
+
+/// The pass owner calls this when the pass is done with. With a refusal the pass is withdrawn: its entry becomes
+/// `Refused(reason)` and every later use (lookup, admission, PW, final credit, UE's check) refuses by that name,
+/// a credit not yet final never becomes final, and a later `commit_pass` changes nothing. Without one the pass is
+/// settled and its record is no longer read.
+#[allow(dead_code)] // The feed lands with lane C2-W's wave 4.
+pub(in crate::gpu) fn retire_pass(accepted: dp::Accepted, refusal: Option<StampRefusal>) {
+    if PASS_COUNT.load(Relaxed) == 0 { return; }
+    match refusal {
+        Some(reason) => refuse_in_registry(accepted, None, reason),
+        None => {
+            let mut list = PASS_LIST.lock();
+            list.retain(|held| held.pass.accepted() != accepted);
+            PASS_COUNT.store(list.len(), Relaxed);
+        }
+    }
+}
+
+fn refuse_in_registry(accepted: dp::Accepted, root: Option<dp::Construction>, reason: StampRefusal) {
+    let mut list = PASS_LIST.lock();
+    if let Some(held) = list.iter_mut().find(|held| held.pass.accepted() == accepted) {
+        replace_with_refused(held, root, reason);
+    }
+}
+
+fn replace_with_refused(entry: &mut Entry, root: Option<dp::Construction>, reason: StampRefusal) {
+    // The first reason stays: a later refusal of the same pass is not a new fact.
+    if matches!(entry.pass, Pass::Refused { .. }) { return; }
+    let root = root.or_else(|| entry.pass.root());
+    entry.pass = Pass::Refused { accepted: entry.pass.accepted(), root, reason };
+    entry.gate.withdraw(reason);
+}
+
+/// The one call that hands the finished pass over: the record (or its refusal) to the registry, which tells UE,
+/// and the refusal to this submission's record.
+#[allow(dead_code)] // The feed lands with lane C2-W's wave 4.
+pub(in crate::gpu) fn publish_finished(
+    finished: Result<Arc<dp::Record>, (dp::Construction, dp::Accepted, dp::RefusedSuffix)>,
+    submission: Option<&ue::SubmissionRecord>,
+) -> Result<(), StampRefusal> {
+    match finished {
+        Ok(record) => publish_pass(record),
+        Err((root, accepted, suffix)) => {
+            if let Some(submission) = submission { submission.refuse_pass(accepted.entry, suffix); }
+            refuse_published(root, accepted, suffix, submission.is_none())
+        }
+    }
+}
+
+/// The records now in the registry for this epoch, for `ue::Shared::new`. A busy registry gives none, and UE
+/// refuses every check by name for a pass without a record.
+#[allow(dead_code)] // The submit owner builds UE's proofs from it.
+pub(in crate::gpu) fn live_records(epoch: u64) -> Vec<Arc<dp::Record>> {
+    if PASS_COUNT.load(Relaxed) == 0 { return Vec::new(); }
+    let Some(list) = PASS_LIST.try_lock() else {
+        unknown_writes(epoch);
+        return Vec::new();
+    };
+    list.iter().filter_map(|held| match &held.pass {
+        Pass::Done(record) if record.accepted().epoch == epoch => Some(Arc::clone(record)),
+        _ => None,
+    }).collect()
+}
+
+/// UE's use of a pass (`ue::Shared`): the registry's current state of the pass. `credit` makes the verdict final.
+pub(super) fn pass_use(accepted: dp::Accepted, credit: bool) -> Result<(), StampRefusal> {
+    let missing = if credit { Err(StampRefusal::PassUncommitted) } else { Ok(()) };
+    if PASS_COUNT.load(Relaxed) == 0 { return missing; }
+    let Some(list) = PASS_LIST.try_lock() else { return Err(StampRefusal::WritesUnknown); };
+    list.iter().find(|held| held.pass.accepted() == accepted).map_or(missing, |held| held.gate.check(credit))
 }
 
 fn publish(pass: Pass, epoch: u64) -> Result<(), StampRefusal> {
@@ -150,7 +298,8 @@ fn publish(pass: Pass, epoch: u64) -> Result<(), StampRefusal> {
         return Err(StampRefusal::SwSubmitBudget);
     }
     if list.capacity() == list.len() { work(Work::Allocation, 1); }
-    list.push(Entry { pass, replaced: false });
+    let gate = PassGate::new(match &pass { Pass::Refused { reason, .. } => Some(*reason), Pass::Done(_) => None });
+    list.push(Entry { pass, replaced: false, gate });
     PASS_COUNT.store(list.len(), Relaxed);
     Ok(())
 }
@@ -161,7 +310,7 @@ enum Found {
     Busy,
     Ambiguous,
     Refused(StampRefusal),
-    Record(Arc<dp::Record>),
+    Record(Arc<dp::Record>, Arc<PassGate>),
 }
 
 fn find_pass(key: Construction) -> Found {
@@ -181,19 +330,22 @@ fn find_pass(key: Construction) -> Found {
         if !matches!(found, Found::Absent) { return Found::Ambiguous; }
         found = match &entry.pass {
             _ if entry.replaced => Found::Refused(StampRefusal::Grown),
-            Pass::Done(record) => Found::Record(Arc::clone(record)),
-            Pass::Refused { suffix, .. } => Found::Refused(from_record(suffix.reason)),
+            Pass::Done(_) if entry.gate.check(false).is_err() => Found::Refused(entry.gate.check(false).unwrap_err()),
+            Pass::Done(record) => Found::Record(Arc::clone(record), Arc::clone(&entry.gate)),
+            Pass::Refused { reason, .. } => Found::Refused(*reason),
         };
     }
     found
 }
 
 /// The record's refusal as the stamp's own, by the name the ask file gives it. A pass the record could not
-/// prove (viewport, clear, unclosed) has no record to read, so it is the missing history.
+/// prove (viewport, clear) has no record to read, so it is the missing history. A pass still open at its submit is
+/// `spot_pass_unclosed`, the name the capture gives it.
 fn from_record(reason: dp::Refusal) -> StampRefusal {
     use dp::Refusal as R;
     match reason {
-        R::History | R::Identity | R::Snapshot | R::Viewport | R::Clear | R::Unclosed => StampRefusal::UnmappedEntry,
+        R::History | R::Identity | R::Snapshot | R::Viewport | R::Clear => StampRefusal::UnmappedEntry,
+        R::Unclosed => StampRefusal::SpotPassUnclosed,
         R::Budget => StampRefusal::SwSubmitBudget,
         R::Grown => StampRefusal::Grown,
         R::Resubmitted => StampRefusal::Resubmitted,
@@ -847,11 +999,11 @@ fn lifetime(
 ) -> Result<usize, StampRefusal> {
     charge(2)?;
     // Missing history: no record, or none for this construction (`ue_history_lost`).
-    let Some(record) = pass else { return Err(StampRefusal::UnmappedEntry); };
-    let Some(index) = life_of(record, key) else { return Err(StampRefusal::UnmappedEntry); };
+    let Some(record) = pass else { return Err(no_history(key.epoch)); };
+    let Some(index) = life_of(record, key) else { return Err(no_history(key.epoch)); };
     let life = &record.lifetimes()[index];
     // A sticky conflict recorded before a reset or reuse keeps its own refusal.
-    life.producer_history.map_err(from_record)?;
+    life.producer_history.map_err(|reason| refuse_reason(key.epoch, reason))?;
     match &*life.lifecycle {
         [dp::Lifecycle::Construct] => {}
         [] => return Err(StampRefusal::UnmappedEntry),
@@ -1235,6 +1387,8 @@ pub(super) struct RegionProof {
     occurrence: Option<Occurrence>,
     failed: AtomicU8,
     next_wall_seen: Box<[AtomicU64]>,
+    /// The pass this region was folded from. Absent only for a fixture that has no pass.
+    gate: Option<Arc<PassGate>>,
 }
 
 impl RegionProof {
@@ -1248,8 +1402,21 @@ impl RegionProof {
             .is_some_and(|seen| seen.fetch_or(mask, Relaxed) & mask == 0)
     }
 
+    /// A use that makes the verdict final: the pass must be committed. Nothing is cached, so a withdrawal that
+    /// arrives between two uses is seen by the second.
+    fn check_credit(&self) -> Result<(), StampRefusal> {
+        match &self.gate {
+            Some(gate) => gate.check(true),
+            #[cfg(test)]
+            None if fixture::active() => Ok(()),
+            None => Err(StampRefusal::PassUncommitted),
+        }
+    }
+
     pub(super) fn check(&self) -> Result<(), StampRefusal> {
         self.record.check()?;
+        // A withdrawn pass refuses every use, whatever it already folded.
+        if let Some(gate) = &self.gate { gate.check(false)?; }
         if let Some(reason) = StampRefusal::from_code(u32::from(self.failed.load(Acquire))) {
             return Err(reason);
         }
@@ -1271,6 +1438,26 @@ fn check_region(region: &Region) -> Result<(), StampRefusal> {
     if let Some(proof) = &region.sw { proof.check()?; }
     for (_, child) in &region.children { check_region(child)?; }
     Ok(())
+}
+
+fn credit_region(region: &Region) -> Result<(), StampRefusal> {
+    if let Some(proof) = &region.sw { proof.check_credit()?; }
+    for (_, child) in &region.children { credit_region(child)?; }
+    Ok(())
+}
+
+/// A use that makes a verdict final (`credit_at`: PW's final credit, `walk_clip`). Every pass the walk rests on
+/// must be committed by its owner; a withdrawn one refuses by the withdrawal's name. One atomic load per region.
+pub(super) fn check_credit(walk: &WalkStamp) -> Result<(), StampRefusal> {
+    let Some(stream) = &walk.stream else { return Ok(()); };
+    if stream.region.sw.is_none() { return Ok(()); }
+    let oldest = walk.oldest.unwrap_or(stream.ordinal);
+    let mut at = stream.as_ref();
+    loop {
+        credit_region(&at.region)?;
+        if at.ordinal <= oldest { return Ok(()); }
+        at = at.prev.as_deref().ok_or(StampRefusal::StretchLost)?;
+    }
 }
 
 fn ordered_predecessors(fold: &Fold, entries: &[EntryResult]) -> bool {
@@ -1314,9 +1501,9 @@ pub(super) fn fold_entry(slot: &Slot, generation: u64, base: u64, end: u64, map_
     let span = base..end;
     let occurrence = INPUT.get().and_then(|input| accepted_occurrence(input, key, &span));
     let site = Site::root(occurrence, key.id);
-    let pass = match find_pass(key) {
-        Found::Record(record) => Some(record),
-        Found::Absent => None,
+    let (pass, gate) = match find_pass(key) {
+        Found::Record(record, gate) => (Some(record), Some(gate)),
+        Found::Absent => (None, None),
         Found::Busy => return Err(StampRefusal::WritesUnknown),
         Found::Ambiguous => return Err(no_predecessor(epoch)),
         Found::Refused(reason) => return Err(reason),
@@ -1324,7 +1511,7 @@ pub(super) fn fold_entry(slot: &Slot, generation: u64, base: u64, end: u64, map_
     if pass.is_some() { lifetime(pass.as_deref(), key, &span, occurrence)?; }
     let mut reads = Vec::new();
     let mut writes = Vec::new();
-    let local = scan(&record, span.clone(), map_gen, site, pass.as_ref(), &mut reads, &mut writes)?;
+    let local = scan(&record, span.clone(), map_gen, site, pass.as_ref(), gate.as_ref(), &mut reads, &mut writes)?;
     if MAP_GEN.load(Acquire) != map_gen { return Err(StampRefusal::Mapping); }
     record.check()?;
     if site.occurrence.is_none() { return Err(no_predecessor(epoch)); }
@@ -1348,6 +1535,18 @@ fn check_span(key: Construction, span: &Range<u64>, map_gen: u64) -> Result<(), 
         return Err(StampRefusal::Grown);
     }
     Ok(())
+}
+
+/// A pass with no record for this construction: UE's `ue_history_lost`, which SW refuses as the unmapped entry.
+fn no_history(epoch: u64) -> StampRefusal {
+    ue::record_reason(epoch, dp::Refusal::History);
+    StampRefusal::UnmappedEntry
+}
+
+/// The record's refusal by SW's name; the UE detail it has (`ue_snapshot_unproven` and the others) is counted.
+fn refuse_reason(epoch: u64, reason: dp::Refusal) -> StampRefusal {
+    ue::record_reason(epoch, reason);
+    from_record(reason)
 }
 
 fn no_predecessor(epoch: u64) -> StampRefusal {
@@ -1440,7 +1639,7 @@ struct Scan {
 
 fn scan(
     record: &Arc<Generation>, span: Range<u64>, map_gen: u64, site: Site, pass: Option<&Arc<dp::Record>>,
-    reads: &mut Vec<Range<u64>>, writes: &mut Vec<Range<u64>>,
+    gate: Option<&Arc<PassGate>>, reads: &mut Vec<Range<u64>>, writes: &mut Vec<Range<u64>>,
 ) -> Result<Scan, StampRefusal> {
     charge(2)?;
     let pass_ref = pass.map(|pass| &**pass);
@@ -1553,7 +1752,7 @@ fn scan(
                     if pass.is_some() { lifetime(pass_ref, child.key, &child_span, None)?; }
                     let child_site = child_site.bind(child.key.id)?;
                     child.seal(true)?;
-                    let mut child = scan(&child, child_span, map_gen, child_site, pass, reads, writes)?;
+                    let mut child = scan(&child, child_span, map_gen, child_site, pass, gate, reads, writes)?;
                     if child.region.sw.as_ref().and_then(|proof| proof.lease.as_deref())
                         .is_none_or(|lease| !consumption_ready(child_site, lease))
                     {
@@ -1602,6 +1801,7 @@ fn scan(
         children_done: AtomicU32::new(0),
         sw: Some(RegionProof {
             record: Arc::clone(record), lease, occurrence: site.occurrence, failed: AtomicU8::new(0), next_wall_seen,
+            gate: gate.map(Arc::clone),
         }),
     });
     Ok(Scan { effects, seen, region, has_pairs })

@@ -7,6 +7,7 @@ use super::*;
 
 mod record;
 pub(in crate::gpu) use record::Shared;
+pub(super) use record::{publish_current, record_cause, record_reason};
 
 const ENTRIES_MAX: usize = 32;
 const WORDS_MAX: usize = 4096;

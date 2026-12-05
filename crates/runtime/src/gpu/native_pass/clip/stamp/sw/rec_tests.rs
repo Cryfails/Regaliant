@@ -535,7 +535,7 @@ fn rec_refused_pass_keeps_its_named_refusal() {
             // One construction per reason: a second fold of one construction is a resubmission.
             let (cb, draw) = simple(rig, k as u64, CLOSED);
             let suffix = dp::RefusedSuffix { from: 0, reason, writes: dp::Refusal::WritesUnknown };
-            retire_pass(accepted(0));
+            retire_pass(accepted(0), None);
             publish_refused(construction(&cb), accepted(0), suffix).unwrap();
             assert_eq!(at(&cb, draw), Err(expected), "{reason:?}");
         }
@@ -553,8 +553,8 @@ fn rec_passes_are_keyed_by_construction() {
         publish_pass(build_with(rig, &[&a], 0, false, |_| {})).unwrap();
         publish_pass(build_with(rig, &[&b], 1, false, |_| {})).unwrap();
         // Two jobs interleave and each is found by its own construction.
-        assert!(matches!(budgeted(|| find_pass(a.key())), Found::Record(record) if record.accepted() == accepted(0)));
-        assert!(matches!(budgeted(|| find_pass(b.key())), Found::Record(record) if record.accepted() == accepted(1)));
+        assert!(matches!(budgeted(|| find_pass(a.key())), Found::Record(record, _) if record.accepted() == accepted(0)));
+        assert!(matches!(budgeted(|| find_pass(b.key())), Found::Record(record, _) if record.accepted() == accepted(1)));
         // A pass that was already running when the capture armed has no record: it stays old.
         assert!(matches!(budgeted(|| find_pass(c.key())), Found::Absent));
         let resolved = fold(&[a.entry(), b.entry(), c.entry()]);
@@ -618,7 +618,10 @@ fn rec_stamp_off_does_no_record_work() {
         assert_eq!(publish_refused(construction(&cb), accepted(0), dp::RefusedSuffix { from: 0, reason: dp::Refusal::Budget,
             writes: dp::Refusal::WritesUnknown }), Err(StampRefusal::Unapplied));
         publish_lifecycle(0, cb.cb, 1, cb.begin..cb.end);
-        retire_pass(accepted(0));
+        retire_pass(accepted(0), None);
+        retire_pass(accepted(0), Some(StampRefusal::MemoryWrite));
+        assert!(!commit_pass(accepted(0)));
+        assert!(live_records(E).is_empty());
         assert!(matches!(find_pass(cb.key()), Found::Absent));
         let prepared = prepare(GFX, &[cb.entry()]);
         apply(1, &prepared, &Default::default());
@@ -626,5 +629,161 @@ fn rec_stamp_off_does_no_record_work() {
         assert_eq!(PASS_LIST.lock().capacity(), capacity);
         assert_eq!(PASS_COUNT.load(Relaxed), 0);
         assert_eq!(COUNT.each_ref().map(|count| count.load(Relaxed)), counts);
+    });
+}
+
+// ---------------------------------------------------------------------------
+// The commit point, withdrawal, and the registry's refusals (7B.41)
+
+fn credit(cell: &StampCell, draw: u64) -> Result<u8, StampRefusal> {
+    walk_clip(cell, [draw].into_iter(), Past::No)
+}
+
+fn refused(reason: dp::Refusal) -> dp::RefusedSuffix {
+    dp::RefusedSuffix { from: 0, reason, writes: dp::Refusal::WritesUnknown }
+}
+
+#[test]
+fn rec_final_credit_waits_for_the_commit() {
+    if !in_hooks_process("rec_final_credit_waits_for_the_commit") { return; }
+    rig(|rig| {
+        let (cb, draw) = simple(rig, 0, CLOSED);
+        publish_pass(build(rig, &[&cb])).unwrap();
+        let cell = cell(&fold(&[cb.entry()]), 0, cb.span());
+        // Published and folded: lookup and admission are provisional and pass, final credit is not given.
+        assert_eq!(cell.at(draw), Ok(1));
+        assert!(cell.recheck());
+        assert_eq!(credit(&cell, draw), Err(StampRefusal::PassUncommitted));
+        assert_eq!(StampRefusal::PassUncommitted.name(), "clip_stamp_pass_uncommitted");
+        // The owner's publish returned Ok: the one commit point.
+        assert!(commit_pass(accepted(0)));
+        assert_eq!(credit(&cell, draw), Ok(1));
+        assert_eq!(cell.at(draw), Ok(1));
+        // An unknown pass is never committed.
+        assert!(!commit_pass(accepted(9)));
+    });
+}
+
+#[test]
+fn rec_withdrawal_refuses_every_use_by_its_name_and_commit_cannot_revive_it() {
+    if !in_hooks_process("rec_withdrawal_refuses_every_use_by_its_name_and_commit_cannot_revive_it") { return; }
+    rig(|rig| {
+        let (cb, draw) = simple(rig, 0, CLOSED);
+        publish_pass(build(rig, &[&cb])).unwrap();
+        let cell = cell(&fold(&[cb.entry()]), 0, cb.span());
+        assert_eq!(cell.at(draw), Ok(1));
+        assert!(cell.recheck());
+        // Execution refused after the fold: the owner withdraws the pass by name.
+        retire_pass(accepted(0), Some(StampRefusal::MemoryWrite));
+        assert_eq!(cell.at(draw), Err(StampRefusal::MemoryWrite));
+        assert_eq!(credit(&cell, draw), Err(StampRefusal::MemoryWrite));
+        assert!(!cell.recheck());
+        assert!(!cell.admits(Some(Ok(1))));
+        // A commit after the withdrawal changes nothing.
+        assert!(!commit_pass(accepted(0)));
+        assert_eq!(credit(&cell, draw), Err(StampRefusal::MemoryWrite));
+        assert_eq!(cell.at(draw), Err(StampRefusal::MemoryWrite));
+        // The entry is replaced, not dropped: a later lookup of the same construction refuses by the name too.
+        assert!(matches!(budgeted(|| find_pass(cb.key())), Found::Refused(StampRefusal::MemoryWrite)));
+    });
+}
+
+#[test]
+fn rec_withdrawal_after_the_commit_still_stops_later_credit() {
+    if !in_hooks_process("rec_withdrawal_after_the_commit_still_stops_later_credit") { return; }
+    rig(|rig| {
+        let (cb, draw) = simple(rig, 0, CLOSED);
+        publish_pass(build(rig, &[&cb])).unwrap();
+        let cell = cell(&fold(&[cb.entry()]), 0, cb.span());
+        assert!(commit_pass(accepted(0)));
+        assert_eq!(credit(&cell, draw), Ok(1));
+        retire_pass(accepted(0), Some(StampRefusal::ShaderWriteUnknown));
+        assert_eq!(credit(&cell, draw), Err(StampRefusal::ShaderWriteUnknown));
+        assert_eq!(cell.at(draw), Err(StampRefusal::ShaderWriteUnknown));
+        // The first reason stays.
+        retire_pass(accepted(0), Some(StampRefusal::Grown));
+        assert_eq!(credit(&cell, draw), Err(StampRefusal::ShaderWriteUnknown));
+    });
+}
+
+#[test]
+fn rec_retire_with_a_refusal_replaces_the_entry_and_without_one_settles_it() {
+    if !in_hooks_process("rec_retire_with_a_refusal_replaces_the_entry_and_without_one_settles_it") { return; }
+    rig(|rig| {
+        let (a, draw_a) = simple(rig, 0, CLOSED);
+        let (b, _) = simple(rig, 1, CLOSED);
+        publish_pass(build_with(rig, &[&a], 0, false, |_| {})).unwrap();
+        publish_pass(build_with(rig, &[&b], 1, false, |_| {})).unwrap();
+        retire_pass(accepted(0), Some(StampRefusal::Resubmitted));
+        // Refused(name), still there: PASS_COUNT keeps both, the same construction is not a gap to fold old.
+        assert_eq!(PASS_COUNT.load(Relaxed), 2);
+        assert!(matches!(budgeted(|| find_pass(a.key())), Found::Refused(StampRefusal::Resubmitted)));
+        assert_eq!(at(&a, draw_a), Err(StampRefusal::Resubmitted));
+        // Settled with no refusal: the record is no longer read.
+        retire_pass(accepted(1), None);
+        assert_eq!(PASS_COUNT.load(Relaxed), 1);
+        assert!(matches!(budgeted(|| find_pass(b.key())), Found::Absent));
+        // A refused entry is not a free slot for a record of the same acceptance.
+        assert_eq!(publish_pass(build_with(rig, &[&a], 0, false, |_| {})), Err(StampRefusal::UnmappedEntry));
+    });
+}
+
+#[test]
+fn rec_publish_refused_replaces_an_accepted_pass() {
+    if !in_hooks_process("rec_publish_refused_replaces_an_accepted_pass") { return; }
+    rig(|rig| {
+        let (cb, draw) = simple(rig, 0, CLOSED);
+        publish_pass(build(rig, &[&cb])).unwrap();
+        let cell = cell(&fold(&[cb.entry()]), 0, cb.span());
+        assert_eq!(cell.at(draw), Ok(1));
+        // The same acceptance arrives refused (a pass still open at its submit): it replaces, it does not fail.
+        assert_eq!(publish_refused(construction(&cb), accepted(0), refused(dp::Refusal::Unclosed)), Ok(()));
+        assert_eq!(PASS_COUNT.load(Relaxed), 1);
+        assert_eq!(cell.at(draw), Err(StampRefusal::SpotPassUnclosed));
+        assert_eq!(credit(&cell, draw), Err(StampRefusal::SpotPassUnclosed));
+        assert!(matches!(budgeted(|| find_pass(cb.key())), Found::Refused(StampRefusal::SpotPassUnclosed)));
+        // No commit revives it, and a second refusal keeps the first name.
+        assert!(!commit_pass(accepted(0)));
+        assert_eq!(publish_refused(construction(&cb), accepted(0), refused(dp::Refusal::Budget)), Ok(()));
+        assert!(matches!(budgeted(|| find_pass(cb.key())), Found::Refused(StampRefusal::SpotPassUnclosed)));
+        assert_eq!(credit(&cell, draw), Err(StampRefusal::SpotPassUnclosed));
+    });
+}
+
+#[test]
+fn rec_pass_open_at_submit_is_spot_pass_unclosed() {
+    if !in_hooks_process("rec_pass_open_at_submit_is_spot_pass_unclosed") { return; }
+    rig(|rig| {
+        assert_eq!(from_record(dp::Refusal::Unclosed), StampRefusal::SpotPassUnclosed);
+        assert_eq!(StampRefusal::SpotPassUnclosed.name(), "spot_pass_unclosed");
+        // The record's own name for it is another one, and the pass the record could not prove keep theirs.
+        assert_eq!(dp::Refusal::Unclosed.name(), "packet_consumed_unchecked");
+        assert_eq!(from_record(dp::Refusal::Viewport), StampRefusal::UnmappedEntry);
+        assert_eq!(from_record(dp::Refusal::Clear), StampRefusal::UnmappedEntry);
+        let (cb, draw) = simple(rig, 0, CLOSED);
+        publish_refused(construction(&cb), accepted(0), refused(dp::Refusal::Unclosed)).unwrap();
+        assert_eq!(at(&cb, draw), Err(StampRefusal::SpotPassUnclosed));
+    });
+}
+
+#[test]
+fn rec_missing_history_is_counted_by_ues_detail() {
+    if !in_hooks_process("rec_missing_history_is_counted_by_ues_detail") { return; }
+    rig(|rig| {
+        let (cb, _) = simple(rig, 0, CLOSED);
+        let span = cb.span();
+        assert_eq!(row("ue_history_lost"), Some(0));
+        // No record for the construction: SW refuses the unmapped entry, UE counts ue_history_lost.
+        assert_eq!(budgeted(|| lifetime(None, cb.key(), &span, None)), Err(StampRefusal::UnmappedEntry));
+        assert_eq!(row("ue_history_lost"), Some(1));
+        // A pass the record refused for an unproven snapshot, or its budget: UE's own detail names them.
+        assert_eq!(row("ue_snapshot_unproven"), Some(0));
+        publish_refused(construction(&cb), accepted(0), refused(dp::Refusal::Snapshot)).unwrap();
+        assert_eq!(row("ue_snapshot_unproven"), Some(1));
+        let (other, _) = simple(rig, 1, CLOSED);
+        assert_eq!(row("ue_budget_exhausted"), Some(0));
+        publish_refused(construction(&other), accepted(1), refused(dp::Refusal::Budget)).unwrap();
+        assert_eq!(row("ue_budget_exhausted"), Some(1));
+        assert_eq!(row("sw_submit_budget"), Some(0));
     });
 }

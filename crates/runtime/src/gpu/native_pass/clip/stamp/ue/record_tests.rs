@@ -827,10 +827,13 @@ isolated!(ue_rec_use_veto_is_the_records_veto_at_this_draws_issue, || {
 
 isolated!(ue_rec_check_use_is_checked_at_every_stage_for_the_same_draw, || {
     armed(|armed| {
-        let record = write_pass(FIRST, Ok(Vec::new()));
+        let record = Arc::new(write_pass(FIRST, Ok(Vec::new())));
         let outer = Outer(vec![seal_of(&record, Predecessor::Start)]);
+        // The pass's owner published it and its publish returned Ok: only then is a credit final.
+        sw::publish_pass(Arc::clone(&record)).unwrap();
+        assert!(sw::commit_pass(record.accepted()));
         let submission = bind(armed, &record, &outer);
-        let one = [&record];
+        let one = [&*record];
         let shared = Shared::new(&one, &outer);
         let (first, second) = (site(FIRST.root + 28), site(FIRST.root + 40));
         for stage in STAGES {
@@ -1013,5 +1016,138 @@ isolated!(ue_rec_off_does_no_work_and_armed_does, || {
         assert!(hooks(&shared).iter().filter(|result| result.is_ok()).count() >= 6);
         let work = WORK.with(Cell::get);
         assert!(work[1] > 0 && work[2] > 0 && work[4] > 0, "{work:?}");
+    });
+});
+
+// ---------------------------------------------------------------------------
+// The connection to SW's registry (7B.41)
+
+isolated!(ue_rec_sw_publish_binds_the_lifetimes_in_ue, || {
+    armed(|_| {
+        let current = report_epoch(EPOCH_A).unwrap();
+        let record = Arc::new(set_pass(FIRST));
+        assert!(current.state.lock().history.is_empty());
+        // The pass reaches SW's registry: UE binds the same lifetimes at that setup bind.
+        sw::publish_pass(Arc::clone(&record)).unwrap();
+        {
+            let state = current.state.lock();
+            assert_eq!(state.history.len(), 1);
+            assert_eq!(state.history[0].key, root_key(&record));
+        }
+        // SW's own lifetime publish may publish the same lifetime: nothing is bound twice.
+        assert!(current.publish_record(EPOCH_A, Some(&record)));
+        assert_eq!(current.state.lock().history.len(), 1);
+    });
+});
+
+isolated!(ue_rec_shared_built_from_the_registry_drives_prepare_apply_and_word_at, || {
+    armed(|_| {
+        let current = report_epoch(EPOCH_A).unwrap();
+        let record = Arc::new(pair_pass(FIRST, CLOSED));
+        let outer = Outer(vec![seal_of(&record, Predecessor::Start)]);
+        sw::publish_pass(Arc::clone(&record)).unwrap();
+        // Shared is built from the registry's records and handed to every call; the outer proofs keep the seal.
+        let held = sw::live_records(EPOCH_A);
+        assert_eq!(held.len(), 1);
+        let records: Vec<&dp::Record> = held.iter().map(|record| &**record).collect();
+        let shared = Shared::new(&records, &outer);
+        let mut submission = Submission::prepare(&current, &[entry_of(&record)], &shared).unwrap();
+        submission.apply(6, &[], &shared);
+        let draw = site(FIRST.root + 16);
+        // Lookup and admission are provisional; final credit waits for the owner's commit.
+        assert_eq!(submission.word_at(0, draw, Use::Main, &shared), Ok(CLOSED));
+        assert_eq!(submission.word_at(0, draw, Use::Admission, &shared), Ok(CLOSED));
+        assert_eq!(submission.word_at(0, draw, Use::Credit, &shared), Err(StampRefusal::PassUncommitted.into()));
+        assert_eq!(submission.record.check_use_at(0, draw, Use::Credit, &shared), Err(StampRefusal::PassUncommitted.into()));
+        assert!(sw::commit_pass(record.accepted()));
+        assert_eq!(submission.word_at(0, draw, Use::Credit, &shared), Ok(CLOSED));
+        assert_eq!(submission.lookup(0, draw, Use::Credit, &shared), Ok(1));
+        // A withdrawal refuses every use by its name, and a later commit changes nothing.
+        sw::retire_pass(record.accepted(), Some(StampRefusal::MemoryWrite));
+        for stage in STAGES {
+            assert_eq!(submission.word_at(0, draw, stage, &shared), Err(StampRefusal::MemoryWrite.into()));
+            assert_eq!(submission.record.check_use_at(0, draw, stage, &shared), Err(StampRefusal::MemoryWrite.into()));
+        }
+        assert!(!sw::commit_pass(record.accepted()));
+        assert_eq!(submission.word_at(0, draw, Use::Credit, &shared), Err(StampRefusal::MemoryWrite.into()));
+        // Settled and gone: no record, no credit.
+        sw::retire_pass(record.accepted(), None);
+        assert!(sw::live_records(EPOCH_A).is_empty());
+    });
+});
+
+isolated!(ue_rec_a_finished_pass_that_failed_refuses_the_submission_record_and_the_registry, || {
+    armed(|_| {
+        let current = report_epoch(EPOCH_A).unwrap();
+        let outer = Outer(Vec::new());
+        let words = [&SECOND.header(9000)[..], &DRAW].concat();
+        let mut b = builder(SECOND, Spec::new(words, &viewport_pairs(), SECOND.root));
+        let block = put(&mut b, SECOND, SECOND.root, &SECOND.header(9000));
+        let window = dp::PairWindow {
+            data_bounds: SECOND.table..SECOND.table + 9000 * 8,
+            opened_before_setup: false,
+            scope: dp::PairScope::Pass,
+            storage: 1,
+            committed_count: 9000,
+        };
+        assert_eq!(b.pair_window(block, window), Err(dp::Refusal::Budget));
+        let failure = b.finish().err().unwrap();
+        let none = Shared::new(&[], &outer);
+        let submission = Submission::prepare(&current, &[], &outer).unwrap();
+        let draw = site(SECOND.root + 28);
+        assert_eq!(submission.record.check_use_at(1, draw, Use::Main, &none), Err(Cause::Identity.into()));
+        assert!(!current.unknown_writes.load(Acquire));
+        // finish() returned the suffix: the submission's record and the registry both refuse it.
+        sw::publish_finished(Err((SECOND.cb, SECOND.accepted(), failure)), Some(&submission.record)).unwrap();
+        for stage in STAGES {
+            assert_eq!(submission.record.check_use_at(1, draw, stage, &none), Err(Cause::Budget.into()));
+        }
+        assert!(current.unknown_writes.load(Acquire));
+        assert_eq!(counter(&current, "ue_budget_exhausted"), 1);
+        assert_eq!(sw::pass_use(SECOND.accepted(), false), Err(StampRefusal::SwSubmitBudget));
+        assert!(!sw::commit_pass(SECOND.accepted()));
+    });
+});
+
+isolated!(ue_rec_credit_and_lookup_are_keyed_on_the_draws_site_not_its_address, || {
+    armed(|_| {
+        let current = report_epoch(EPOCH_A).unwrap();
+        let record = Arc::new(child_pass(FIRST));
+        let outer = Outer(vec![seal_of(&record, Predecessor::Start)]);
+        sw::publish_pass(Arc::clone(&record)).unwrap();
+        assert!(sw::commit_pass(record.accepted()));
+        let held = sw::live_records(EPOCH_A);
+        let records: Vec<&dp::Record> = held.iter().map(|record| &**record).collect();
+        let shared = Shared::new(&records, &outer);
+        let mut submission = Submission::prepare(&current, &[entry_of(&record)], &shared).unwrap();
+        submission.apply(6, &[], &shared);
+        let mut path = [0; MAX_DEPTH as usize];
+        path[0] = FIRST.root + 28;
+        let inner = Site { address: FIRST.child_at(), depth: 1, path };
+        // The draw in the indirect buffer is named by its call path: the site finds it, its bare address does not.
+        for stage in [Use::Main, Use::Credit] {
+            assert_eq!(submission.record.check_use_at(0, inner, stage, &shared), Ok(()));
+            assert_eq!(submission.record.check_use(0, FIRST.child_at(), stage, &shared), Err(Cause::Identity.into()));
+        }
+    });
+});
+
+isolated!(ue_rec_a_pass_open_at_submit_is_spot_pass_unclosed, || {
+    armed(|_| {
+        assert_eq!(super::record::convert(dp::Refusal::Unclosed), Refusal::Stamp(StampRefusal::SpotPassUnclosed));
+        assert_eq!(super::record::convert(dp::Refusal::Unclosed).stamp().name(), "spot_pass_unclosed");
+        // The ones the record cannot prove stay the missing history.
+        assert_eq!(super::record::convert(dp::Refusal::Viewport), Refusal::Ue(Cause::History));
+        assert_eq!(super::record::convert(dp::Refusal::Clear), Refusal::Ue(Cause::History));
+        let current = report_epoch(EPOCH_A).unwrap();
+        let outer = Outer(Vec::new());
+        let none = Shared::new(&[], &outer);
+        let submission = Submission::prepare(&current, &[], &outer).unwrap();
+        let failure = dp::RefusedSuffix { from: 0, reason: dp::Refusal::Unclosed, writes: dp::Refusal::WritesUnknown };
+        submission.record.refuse_pass(1, failure);
+        assert_eq!(
+            submission.record.check_use_at(1, site(0x1010), Use::Credit, &none),
+            Err(StampRefusal::SpotPassUnclosed.into())
+        );
     });
 });

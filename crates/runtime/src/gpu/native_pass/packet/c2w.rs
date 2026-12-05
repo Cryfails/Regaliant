@@ -22,6 +22,7 @@ mod area;
 mod loadop;
 #[path = "depth_pass.rs"] pub(in crate::gpu) mod depth_pass;
 mod prepare;
+pub(in crate::gpu) mod whole;
 pub(crate) mod targets;
 mod writes;
 
@@ -403,6 +404,11 @@ pub(super) fn arm_seals(score: &c3::Score) {
 
 pub(super) fn capture_score(epoch: u64) -> Option<Arc<c3::Score>> {
     c3::WINDOW.read().as_ref().filter(|score| score.epoch == epoch).cloned()
+}
+
+/// A whole-pass part's C2 phases, into the window's totals (the one price of the pass; its owner's thread).
+pub(super) fn fold_whole_price(epoch: u64, price: &C2Price) {
+    if let Some(score) = capture_score(epoch) { score.opening.price.fold(price); }
 }
 
 pub(super) fn stop_seals(epoch: u64) {
@@ -2169,6 +2175,7 @@ pub(super) fn render(out: &mut String, label: &str, view: Option<u32>, flips: u6
     if score.mode != c3::Mode::ForcedOld { render_native_cost(out, label, view, flips, hz, pair, &price); }
     totals.render_gate(out, label, view);
     render_open(out, label, view, Some(totals));
+    super::whole::render_rows(out, label, view);
     let rendering = totals.rendering_refusals.each_ref().map(|count| count.load(Relaxed));
     if rendering.iter().any(|&count| count != 0) {
         let view = view.map_or_else(|| "unavailable".to_owned(), |view| view.to_string());

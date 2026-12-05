@@ -868,6 +868,14 @@ pub(in crate::gpu::native_pass) mod spot {
         prepare_if(requested_at_boot(), input)
     }
 
+    /// `prepare_spot` as an armed boot runs it (the tests' process never requests the native hooks).
+    #[cfg(test)]
+    pub(in crate::gpu::native_pass) fn prepare_spot_armed<'a>(input: impl FnOnce() -> Result<SpotInput<'a>, &'static str>)
+        -> Result<Option<PreparedSpot<'a>>, &'static str>
+    {
+        prepare_if(true, input)
+    }
+
     fn prepare_if<'a>(armed: bool, input: impl FnOnce() -> Result<SpotInput<'a>, &'static str>)
         -> Result<Option<PreparedSpot<'a>>, &'static str>
     {
@@ -1139,16 +1147,16 @@ pub(in crate::gpu::native_pass) mod spot {
     }
 
     #[cfg(test)]
-    mod tests {
+    pub(in crate::gpu::native_pass) mod tests {
         use super::{Proved::*, *};
 
         const FILL: FillPos = FillPos { base: 0x1000, len: 0x80, word: 0x8a6c_001b };
         const DRAW_OPS: NativeBudget = NativeBudget { ops: 1, words: 0 };
-        const DRAW: Event = Event::Draw { ordinal: 23, budget: DRAW_OPS };
+        pub(in crate::gpu::native_pass) const DRAW: Event = Event::Draw { ordinal: 23, budget: DRAW_OPS };
         const SPLIT: Event = Event::Split { ordinal: 24 };
         const DRAW_2: Event = Event::Draw { ordinal: 25, budget: DRAW_OPS };
         const BOUNDS: ClearBounds = ClearBounds { slices: [0, 0], mips: [0, 0] };
-        const LAST: DrawPos = DrawPos { batch: 8, uses: 35 };
+        pub(in crate::gpu::native_pass) const LAST: DrawPos = DrawPos { batch: 8, uses: 35 };
         const CONSUMER: Consumer = Consumer {
             aspect: DEPTH, queue: 0, pos: DrawPos { batch: 8, uses: 36 }, writes: false, submit_after: Absent,
         };
@@ -1170,7 +1178,7 @@ pub(in crate::gpu::native_pass) mod spot {
             (close_plan(&plan), handback)
         }
 
-        fn input(events: &[Event], layers: u32, slice: u32) -> SpotInput<'_> {
+        pub(in crate::gpu::native_pass) fn input(events: &[Event], layers: u32, slice: u32) -> SpotInput<'_> {
             let key = ImageKey { base: 0x8000, format: vk::Format::D32_SFLOAT_S8_UINT, width: 96, height: 64,
                 levels: 1, layers, ty3d: false, cube: false };
             let extent = Some(vk::Extent2D { width: 96, height: 64 });

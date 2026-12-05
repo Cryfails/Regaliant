@@ -4609,9 +4609,9 @@ impl Cp {
                 self.compile_ctx.set(Some((f.base, next, to, f.checked, None)));
             }
             let flow = if STREAMOUT {
-                self.packet_with_streamout::<A7>(opcode, h, cur, n, &p, to)
+                self.packet_with_streamout::<CAPTURE>(opcode, h, cur, n, &p, to)
             } else {
-                self.packet::<A7, false>(opcode, h, cur, n, &p, to)
+                self.packet::<CAPTURE, false>(opcode, h, cur, n, &p, to)
             };
             if self.rcs_cls {
                 super::native_pass::price::packet_end(opcode, command);

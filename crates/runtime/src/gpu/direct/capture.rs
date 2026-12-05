@@ -742,8 +742,16 @@ fn reread_semantics(h: u64, stage: u8) -> (Option<usize>, Option<Vec<u32>>) {
         }
         let mut ptr = [0; 8];
         reader.read(h + field, &mut ptr).ok_or(())?;
+        let ptr = u64::from_le_bytes(ptr);
+        // The same bound read_semantics applies: the array lies inside the extent (u32 at H+0x40).
+        let mut extent = [0; 4];
+        reader.read(h + 0x40, &mut extent).ok_or(())?;
+        let end = ptr.checked_add(4 * n as u64).ok_or(())?;
+        if ptr < h || end > h.checked_add(u64::from(u32::from_le_bytes(extent))).ok_or(())? {
+            return Err(());
+        }
         let mut raw = vec![0; 4 * n];
-        reader.read(u64::from_le_bytes(ptr), &mut raw).ok_or(())?;
+        reader.read(ptr, &mut raw).ok_or(())?;
         Ok(raw.chunks_exact(4).map(|w| u32::from_le_bytes(w.try_into().unwrap())).collect())
     });
     (count, words.ok())

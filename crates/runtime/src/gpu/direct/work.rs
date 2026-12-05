@@ -177,9 +177,10 @@ impl Snapshot {
     }
 
     pub(in crate::gpu) fn render_totals(&self, out: &mut String, phase: &str) {
-        let row = Row { phase, window: format_args!("-"), first: 0, last: 0, complete: true,
+        let row = Row { phase, window: format_args!("-"), first: 0, last: 0, complete: self.settled,
             unobserved: Activity::in_flight(self.upscaler) != 0 };
-        row.write(out, format_args!("ALL"), self.totals(), 0);
+        let overlaps: u64 = self.activity.iter().map(|&activity| Activity::in_flight(activity)).sum();
+        row.write(out, format_args!("ALL"), self.totals(), overlaps);
     }
 
     pub(in crate::gpu) fn render_play(
@@ -340,6 +341,27 @@ mod tests {
             "A7 SHADER_WORK phase=play window=N:8 first=44 last=76 complete=0 site=Exec translate=0 modules=0 objects_spirv=0 objects_binary=0 gfx_pipelines=0 compute_pipelines=3 failed=0 overlaps=1 unobserved=0\n",
             "A7 SHADER_WORK phase=play window=N:8 first=44 last=76 complete=0 site=Draw translate=0 modules=1 objects_spirv=0 objects_binary=0 gfx_pipelines=0 compute_pipelines=0 failed=0 overlaps=1 unobserved=0\n",
         ));
+    }
+
+    #[test]
+    fn totals_row_uses_the_snapshots_own_settled_flag_and_open_calls() {
+        let sites = [const { Counters::new() }; SITE_COUNT];
+        let upscaler = Activity::new();
+        let draw = &sites[Site::Draw as usize];
+        draw.activity.begin();
+        let open = Snapshot::read(&sites, &upscaler);
+        let mut out = String::new();
+        open.render_totals(&mut out, "boot");
+        assert_eq!(out, "A7 SHADER_WORK phase=boot window=- first=0 last=0 complete=0 site=ALL translate=0 modules=0 objects_spirv=0 objects_binary=0 gfx_pipelines=0 compute_pipelines=0 failed=0 overlaps=1 unobserved=0
+");
+        draw.activity.end();
+        draw.add(Kind::Modules, 1);
+        draw.published.fetch_add(1, Relaxed);
+        let settled = Snapshot::read(&sites, &upscaler);
+        let mut out = String::new();
+        settled.render_totals(&mut out, "boot");
+        assert_eq!(out, "A7 SHADER_WORK phase=boot window=- first=0 last=0 complete=1 site=ALL translate=0 modules=1 objects_spirv=0 objects_binary=0 gfx_pipelines=0 compute_pipelines=0 failed=0 overlaps=0 unobserved=0
+");
     }
 
     #[test]

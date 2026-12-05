@@ -265,11 +265,35 @@ pub(super) fn recorded_semantics(header: &[u8]) -> Option<Vec<u32>> {
     (words.len() == 4 * count).then(|| words.chunks_exact(4).map(|w| u32::from_le_bytes(w.try_into().unwrap())).collect())
 }
 
+/// The registered SPI_PS_INPUT_CNTL_<i> values as raw words, strictly. `Ok(None)`: the header
+/// has no SPI_PS_IN_CONTROL pair at all. `Err`: that pair is duplicated or declares more than 32
+/// interpolators, or a control below the count is missing or duplicated.
+pub(super) fn recorded_ps_input_raw_controls(header: &[u8]) -> Result<Option<Vec<u32>>, ()> {
+    let pairs = recorded_pairs(header).ok_or(())?;
+    let find = |id: u32| {
+        let mut values = pairs.chunks_exact(8).filter(|p| word(p, 0) == id).map(|p| word(p, 4));
+        (values.next(), values.next())
+    };
+    let count = match find(SPI_PS_IN_CONTROL_PAIR) {
+        (None, _) => return Ok(None),
+        (Some(_), Some(_)) => return Err(()),
+        (Some(control), None) => control & 0x3f,
+    };
+    if count > 32 {
+        return Err(());
+    }
+    (0..count).map(|index| match find(SPI_PS_INPUT_CNTL_0_PAIR + index) {
+        (Some(control), None) => Ok(control),
+        _ => Err(()),
+    }).collect::<Result<Vec<_>, ()>>().map(Some)
+}
+
 /// PS input controls by the game's own interpolant-mapping rule (agc::input_control)
-/// over both saved arrays. `None`: an array was not saved. `Some(None)`: the arrays
-/// were saved but the count disagrees with SPI_PS_IN_CONTROL or a control uses a
-/// field the translator's PsInput cannot carry (FP16 halves).
-pub(super) fn semantic_ps_input_controls(vs: &[u8], ps: &[u8]) -> Option<Option<Vec<PsInput>>> {
+/// over both saved arrays, with the raw 32-bit controls the rule gives. `None`: an array
+/// was not saved. `Some(None)`: the arrays were saved but the count disagrees with
+/// SPI_PS_IN_CONTROL or a control uses a field the translator's PsInput cannot carry
+/// (FP16 halves).
+pub(super) fn semantic_ps_input_controls(vs: &[u8], ps: &[u8]) -> Option<Option<(Vec<PsInput>, Vec<u32>)>> {
     let outputs = recorded_semantics(vs)?;
     let inputs = recorded_semantics(ps)?;
     Some((|| {
@@ -279,12 +303,12 @@ pub(super) fn semantic_ps_input_controls(vs: &[u8], ps: &[u8]) -> Option<Option<
         }
         inputs.iter().map(|&input| {
             let control = crate::hle::libs::agc::input_control(input, outputs.iter().copied());
-            (control & !0x73f == 0).then_some(PsInput {
+            (control & !0x73f == 0).then_some((PsInput {
                 param: (control & 0x1f) as u8,
                 flat: control & (1 << 10) != 0,
                 default: (control & 0x20 != 0).then_some(((control >> 8) & 3) as u8),
-            })
-        }).collect()
+            }, control))
+        }).collect::<Option<Vec<_>>>().map(|both| both.into_iter().unzip())
     })())
 }
 
@@ -361,6 +385,32 @@ impl StoreId {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn registered_raw_input_controls_are_strict() {
+        let header = |pairs: &[(u32, u32)]| {
+            let mut bytes = vec![0; 0x1e];
+            bytes[0x1b] = pairs.len() as u8;
+            for (reg, value) in pairs {
+                bytes.extend(reg.to_le_bytes());
+                bytes.extend(value.to_le_bytes());
+            }
+            bytes
+        };
+        // No SPI_PS_IN_CONTROL pair at all: absent.
+        assert_eq!(recorded_ps_input_raw_controls(&header(&[(0x203, 0)])), Ok(None));
+        assert_eq!(recorded_ps_input_raw_controls(&header(&[])), Ok(None));
+        // Zero interpolators: an empty set. Raw words come back whole, FP16 bits included.
+        assert_eq!(recorded_ps_input_raw_controls(&header(&[(0x1b6, 1 << 15)])), Ok(Some(vec![])));
+        assert_eq!(recorded_ps_input_raw_controls(&header(&[(0x1b6, 2), (0x192, 0x1800_0400), (0x191, 7)])),
+            Ok(Some(vec![7, 0x1800_0400])));
+        // Duplicated declaration, duplicated or missing control, more than 32: refused.
+        assert_eq!(recorded_ps_input_raw_controls(&header(&[(0x1b6, 0), (0x1b6, 0)])), Err(()));
+        assert_eq!(recorded_ps_input_raw_controls(&header(&[(0x1b6, 1), (0x191, 1), (0x191, 1)])), Err(()));
+        assert_eq!(recorded_ps_input_raw_controls(&header(&[(0x1b6, 1)])), Err(()));
+        assert_eq!(recorded_ps_input_raw_controls(&header(&[(0x1b6, 2), (0x191, 1)])), Err(()));
+        assert_eq!(recorded_ps_input_raw_controls(&header(&[(0x1b6, 33)])), Err(()));
+    }
 
     #[test]
     fn registered_content_hash_test_vector() {

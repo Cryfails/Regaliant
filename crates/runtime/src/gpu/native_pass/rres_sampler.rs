@@ -567,6 +567,34 @@ mod tests {
         }
     }
 
+    /// The real S# words of the Spot passes (SPOT_SMPWORDS, c2wsc spotcap build 193ffaa2, views 4-2/6 and 1-1/1): the
+    /// 4 words, the binds that used them and the view they were seen in. Every one is unmapped by the current decode.
+    const REAL_SPOT_WORDS: [([u32; 4], u32, &str); 3] = [
+        ([0x0806_0000, 0x00ff_f000, 0x0650_0000, 0x4000_0000], 63 + 2944, "4-2 and 1-1"),
+        ([0x0806_0400, 0x00ff_f000, 0x0af0_0000, 0x4000_0000], 2365 + 13941, "4-2 and 1-1"),
+        ([0x0800_7492, 0x00ff_f000, 0x0af0_0000, 0x4000_0000], 128, "1-1"),
+    ];
+
+    #[test]
+    fn rres_sampler_real_spot_words_report_their_unread_fields() {
+        // Report only: no mapping is added and `decode` keeps refusing by the first field's name.
+        let want: [&[(usize, &str, u32)]; 3] = [
+            &[(0, "aniso_threshold", 3 << 17), (0, "trunc_coord", 1 << 27), (2, "z_filter", 1 << 25)],
+            &[(0, "aniso_threshold", 3 << 17), (0, "trunc_coord", 1 << 27), (2, "z_filter", 1 << 25)],
+            &[(0, "trunc_coord", 1 << 27), (2, "z_filter", 1 << 25)],
+        ];
+        for (i, (words, binds, views)) in REAL_SPOT_WORDS.iter().enumerate() {
+            let got = unread_fields(*words);
+            println!("REAL_S# {:08x},{:08x},{:08x},{:08x} binds={binds} views={views}", words[0], words[1], words[2], words[3]);
+            for f in &got {
+                println!("    unread word {} field {} bits {:#010x} (value {})", f.word, f.name, f.bits, f.bits >> f.bits.trailing_zeros());
+            }
+            assert_eq!(got.iter().map(|f| (f.word, f.name, f.bits)).collect::<Vec<_>>(), want[i], "{words:08x?}");
+            // Strict stays: the sampler still refuses by the first unread field's name.
+            assert_eq!(refusal(decode(*words, false, CAPS)), (BITS_UNMAPPED, got[0].name));
+        }
+    }
+
     #[test]
     fn rres_sampler_values_it_cannot_map_refuse_as_bits_unmapped() {
         assert_eq!(refusal(decode(with(plain(), 2, (3 << 26) | (1 << 22)), false, CAPS)), (BITS_UNMAPPED, "mip_filter"));

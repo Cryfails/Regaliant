@@ -859,6 +859,18 @@ impl BindTargetSlot {
 pub(super) fn capture_setup(
     site: u64, encoder: u64, second: u64, third: u64, rsp: Option<u64>, bias: Option<[u32; 2]>, tag: u64,
 ) {
+    capture_setup_inner::<false>(site, encoder, second, third, rsp, bias, tag)
+}
+
+pub(super) fn capture_spot_setup(
+    site: u64, encoder: u64, second: u64, third: u64, rsp: Option<u64>, bias: Option<[u32; 2]>, tag: u64,
+) {
+    capture_setup_inner::<true>(site, encoder, second, third, rsp, bias, tag)
+}
+
+fn capture_setup_inner<const CAPTURE_SPOT: bool>(
+    site: u64, encoder: u64, second: u64, third: u64, rsp: Option<u64>, bias: Option<[u32; 2]>, tag: u64,
+) {
     if !setup_wanted(site, tag) { return; }
     let timed = only() || site_timers(tag);
     let _cost = timed.then(|| PacketTimer::start(Phase::PacketSetup, tag)).flatten();

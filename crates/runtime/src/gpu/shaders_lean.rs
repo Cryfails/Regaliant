@@ -727,6 +727,11 @@ fn prepare_with(addr: u64, insts: &Instructions, code_hash: u64, user: &[u32], s
         }
     }
     drop(trs);
+    // The L3 SGPR witness (a measuring tool, off by default): the lean fill's finished block, once
+    // (`DS_LEAN_CHECK` makes the full fill too, which the witness sees).
+    if super::super::native_pass::direct::sgpr_witness::enabled() && !check_on() {
+        super::super::native_pass::direct::sgpr_witness::observe(code_hash, addr, stage == Stage::Fragment, &sgpr_data);
+    }
     mark(3);
     if repeats_on() {
         let mut last = lp.last.borrow_mut();

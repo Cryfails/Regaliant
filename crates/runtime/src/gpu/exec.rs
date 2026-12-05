@@ -30803,11 +30803,6 @@ impl Exec {
     /// Copies a stage's SGPR data into the ring (space reserved) and binds it;
     /// where it went (ring buffer, offset).
     fn bind_sgpr(&mut self, p: &Prepared, bound: &mut Bound) -> Result<(vk::Buffer, u64), String> {
-        // The L3 witness (`DS_A7_SGPR_WITNESS`, a measuring tool, off by default): reads the block and
-        // gives nothing back.
-        if super::native_pass::direct::sgpr_witness::enabled() {
-            super::native_pass::direct::sgpr_witness::observe(p.code_hash, p.addr, p.tr.spec.stage == rdna::translate::Stage::Fragment, &p.sgpr_data);
-        }
         // Little-endian dwords, as the shader reads them.
         let bytes: &[u8] = unsafe { std::slice::from_raw_parts(p.sgpr_data.as_ptr() as *const u8, 4 * p.sgpr_data.len()) };
         let vram = match super::tune::ring_vram() {

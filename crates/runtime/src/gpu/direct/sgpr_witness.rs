@@ -21,7 +21,9 @@ use std::sync::OnceLock;
 use parking_lot::Mutex;
 
 use super::bindings::{Cx, Guest, GuestWords, PartWords, StageEval, Tally, UserWords, evaluate_stage};
+use super::part::Refusal;
 use super::plan::{LoweredStage, PtrRef, Src};
+use crate::gpu::forward::PacketState;
 
 static ENABLED: OnceLock<bool> = OnceLock::new();
 
@@ -163,6 +165,19 @@ fn user_words(count: u8, old: &[u32]) -> Option<UserWords> {
     })
 }
 
+/// Why a read refused as `bind_overlay`: a word the forward layer covers (native refuses it until the
+/// C1 approval, `WORDS_FORWARD_APPROVED`), else the thread condition that made `packet_word` answer
+/// `Unknown` (`forward::packet_state`), else its local copy. Every one is still an unevaluated stage.
+fn overlay_reason(forwarded: u64, state: Option<PacketState>) -> &'static str {
+    match (forwarded, state) {
+        (1.., _) => "overlay_covered",
+        (0, Some(PacketState::Here)) => "overlay_unknown_here",
+        (0, Some(PacketState::View)) => "overlay_unknown_view",
+        (0, Some(PacketState::Held)) => "overlay_unknown_held",
+        (0, None) => "overlay_unknown_local",
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn witness_stage(
     window: &mut Window, program: u64, name: &str, stage: &LoweredStage, entry: u64, pixel: bool, old: &[u32],
@@ -178,6 +193,7 @@ fn witness_stage(
         evaluate_stage(&mut cx, StageEval { stage, entry, user }, values, 0, pixel)
     };
     match result {
+        Err(Refusal::BindOverlay) => window.unevaluated(overlay_reason(tally.forwarded, crate::gpu::forward::packet_state())),
         Err(refusal) => window.unevaluated(refusal.name()),
         Ok(()) => match words.sgpr(0, pixel) {
             Some(new) => window.compare(program, name, stage, old, new),
@@ -242,6 +258,31 @@ mod tests {
         let all_wrong: Vec<u32> = old.iter().enumerate().map(|(at, word)| if at < 3 { *word } else { !word }).collect();
         witness_stage(&mut window, 0xab, "vs", &stage, ENTRY, false, &all_wrong, &mut memory);
         assert_eq!((window.differ, window.diffs.len()), (non_info, MAX_DIFFS));
+    }
+
+    #[test]
+    fn a_bind_overlay_refusal_names_what_made_it() {
+        use crate::gpu::forward::PacketState::{Held, Here, View};
+        assert_eq!(overlay_reason(2, Some(Here)), "overlay_covered", "a covered word first, whatever the thread says");
+        assert_eq!(overlay_reason(1, None), "overlay_covered");
+        assert_eq!(
+            [Some(Here), Some(View), Some(Held), None].map(|state| overlay_reason(0, state)),
+            ["overlay_unknown_here", "overlay_unknown_view", "overlay_unknown_held", "overlay_unknown_local"]
+        );
+        // Through the evaluator: a covered word, and a word the forward layer cannot answer for (this test
+        // thread is not the walk's, so the probe says `here`). Both are unevaluated stages, none compared.
+        let stage = family::stage();
+        let mut memory = family_memory();
+        let old = old_block(&mut memory);
+        let mut covered = family_memory();
+        covered.forward.insert(0x30_0000 + 0xc4, super::super::bindings::tests::Forward::Covered(0x5555));
+        let mut unknown = family_memory();
+        unknown.all_unknown = true;
+        let mut window = Window::new();
+        witness_stage(&mut window, 1, "vs", &stage, ENTRY, false, &old, &mut covered);
+        witness_stage(&mut window, 1, "vs", &stage, ENTRY, false, &old, &mut unknown);
+        assert_eq!((window.stages, window.words, window.unevaluated), (2, 0, 2));
+        assert_eq!(window.reasons, [("overlay_covered", 1), ("overlay_unknown_here", 1)]);
     }
 
     #[test]

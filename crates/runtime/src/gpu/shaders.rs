@@ -5580,6 +5580,11 @@ fn prepare(addr: u64, insts: Instructions, code_hash: u64, user: &[u32], spec: &
             _ => {}
         }
     }
+    // The L3 SGPR witness (`DS_A7_SGPR_WITNESS`, a measuring tool, off by default): it reads the finished
+    // block and gives nothing back.
+    if super::native_pass::direct::sgpr_witness::enabled() {
+        super::native_pass::direct::sgpr_witness::observe(code_hash, addr, spec.stage == Stage::Fragment, &sgpr_data);
+    }
     prep_lap(8);
     prep_lap_volume(rd.words.len(), rd.reads.len(), rd.ptrs.len(), resources.len());
     if super::slotcensus::on() {

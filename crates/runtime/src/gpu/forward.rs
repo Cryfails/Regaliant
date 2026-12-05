@@ -1537,6 +1537,21 @@ pub(in crate::gpu) fn packet_word(address: u64, guest: u32) -> PacketWord {
     if GEN.load(Ordering::Acquire) == snapshot { result } else { PacketWord::Unknown }
 }
 
+/// Which of `packet_word`'s thread conditions makes it answer `Unknown`, for a measuring tool. It
+/// reads the same thread state `packet_word` reads and changes none of it: no refresh, no count, no
+/// entry ended, and no panic on a borrowed cell.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(in crate::gpu) enum PacketState { Here, View, Held }
+
+/// None: no thread condition refuses (an `Unknown` then comes from the local copy: a stale
+/// generation, a cover that disagrees with the guest word, or a cell borrowed).
+pub(in crate::gpu) fn packet_state() -> Option<PacketState> {
+    if HERE.with(|here| here.get()) != 1 { return Some(PacketState::Here); }
+    if VIEW_ON.with(|view| view.get()) { return Some(PacketState::View); }
+    if HELD.with(|held| held.try_borrow().map_or(true, |held| held.is_some())) { return Some(PacketState::Held); }
+    None
+}
+
 /// `reads` without the parts entries cover (the reader took the forwarded
 /// words there, so GPU work writing them need not complete first). None:
 /// nothing covered (use `reads` as they are).
@@ -2586,6 +2601,34 @@ pub fn status_line() -> String {
 #[cfg(test)]
 mod foreign_tests {
     use super::*;
+
+    #[test]
+    fn packet_state_names_the_thread_condition_and_changes_nothing() {
+        let _serial = SERIAL.lock();
+        let counters = || (GEN.load(Ordering::SeqCst), COUNT.load(Ordering::SeqCst), STATS.iter().map(|s| s.load(Ordering::SeqCst)).collect::<Vec<_>>());
+        let before = counters();
+        let thread = || (HERE.with(|h| h.get()), VIEW_ON.with(|v| v.get()), HELD.with(|h| h.borrow().is_some()));
+        let at_start = thread();
+        // A thread that is not the walk's: `here`, as `packet_word` answers Unknown.
+        HERE.with(|h| h.set(0));
+        assert_eq!(packet_state(), Some(PacketState::Here));
+        assert!(matches!(packet_word(0x1000, 0), PacketWord::Unknown));
+        HERE.with(|h| h.set(1));
+        VIEW_ON.with(|v| v.set(true));
+        assert_eq!(packet_state(), Some(PacketState::View));
+        assert!(matches!(packet_word(0x1000, 0), PacketWord::Unknown));
+        VIEW_ON.with(|v| v.set(false));
+        // A held cell, here a cell borrowed (the probe does not panic on it): `held`.
+        HELD.with(|held| {
+            let _borrowed = held.borrow_mut();
+            assert_eq!(packet_state(), Some(PacketState::Held));
+        });
+        // No thread condition: the walk's own thread with nothing held.
+        assert_eq!(packet_state(), None);
+        HERE.with(|h| h.set(at_start.0));
+        assert_eq!(thread(), at_start);
+        assert_eq!(counters(), before, "the probe refreshes nothing and bumps nothing");
+    }
 
     /// The entries are global: these tests run one at a time.
     static SERIAL: Mutex<()> = Mutex::new(());

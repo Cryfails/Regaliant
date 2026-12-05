@@ -2530,6 +2530,10 @@ impl Exec {
     ) {
         use crate::gpu::native_pass::witness as np;
         use np::lower_draw::Path;
+        // A buffered append has not established a separately issued draw.
+        if matches!(path, Path::RepeatCpu | Path::RepeatCard) {
+            crate::gpu::native_pass::packet::acknowledge_keymap_old();
+        }
         let old_path = match path {
             Path::RepeatCpu => OldPath::Repeat,
             Path::Append => OldPath::Append,
@@ -4946,6 +4950,7 @@ impl Exec {
                 }
             }
             }
+            crate::gpu::native_pass::packet::acknowledge_keymap_old();
             if a.a7 && a.index.is_some() && !rect && (class != 2 || ps.as_ref().is_none_or(|p| p.tr.out.bary_gs.is_none())) {
                 a7_pair = super::super::native_pass::direct::capture::accepted_full(&vs, ps.as_ref(), fixed.pipe.push);
                 if run_index.is_some() {

@@ -331,12 +331,12 @@ pub(super) struct SealRecord {
     open: OpenEvidence,
     pub(super) need: SealNeed,
     packets: Option<Arc<span::PacketSeal>>,
-    targets: Result<Arc<targets::Targets>, targets::TargetRefusal>,
+    target_candidate: Result<Arc<targets::Targets>, targets::TargetRefusal>,
 }
 
 impl Default for SealRecord {
     fn default() -> Self { Self { open: OpenEvidence::default(), need: SealNeed::NONE, packets: None,
-        targets: Err(targets::TargetRefusal::TargetRecordUnread) } }
+        target_candidate: Err(targets::TargetRefusal::TargetRecordUnread) } }
 }
 
 // The armed score owns one row per packet slot. A batch already retains its
@@ -345,6 +345,7 @@ pub(super) struct SealTable(
     Box<[parking_lot::RwLock<SealRecord>]>,
     // Allocated only with the armed seals.
     Box<[BindTargetSlot]>,
+    targets::WitnessCounts,
 );
 
 impl SealTable {
@@ -352,10 +353,16 @@ impl SealTable {
         Self(
             (0..SLOT_COUNT).map(|_| parking_lot::RwLock::new(SealRecord::default())).collect(),
             (0..PRODUCERS).map(|_| BindTargetSlot::default()).collect(),
+            targets::WitnessCounts::default(),
         )
     }
 
     pub(super) fn bind_slot(&self, index: usize) -> &BindTargetSlot { &self.1[index] }
+
+    fn target_hold(&self, id: usize, at: u64, port: &dyn C3Port, site: targets::WitnessSite) {
+        let bind = self.0[id].read().open.bind.clone();
+        let _ = targets::check_targets(bind.as_deref(), &mut |key| port.checked_state_word(at, key), &self.2, site);
+    }
 
     pub(super) fn capture_open(&self, id: usize, open: OpenEvidence) {
         // Packet ownership pins the slot until its batch is done. A new walk
@@ -404,7 +411,13 @@ pub(super) fn seal_packets(score: Option<&c3::Score>, id: usize, walk: &Walk, wo
     if let Some(table) = score.and_then(|score| score.seals.get()) {
         let mut seal = table.0[id].write();
         seal.packets = span::PacketSeal::new(generation(walk), walk.bounds.cursor, walk.span_end, words).map(Arc::new);
-        seal.targets = targets::draw_targets(walk, seal.open.bind.as_deref(), seal.packets.as_deref()).map(Arc::new);
+        // Keep the sealed ranges while streamout awaits the issue-time proof.
+        seal.target_candidate = targets::seal_targets(walk, seal.open.bind.as_deref(), seal.packets.as_deref()).map(Arc::new);
+        let status = match &seal.target_candidate {
+            Ok(candidate) => candidate.require_complete(),
+            Err(reason) => Err(*reason),
+        };
+        if let Err(reason) = status { table.2.note_seal_refusal(reason); }
     }
 }
 
@@ -1599,7 +1612,8 @@ impl Local {
     /// live location word), the claim, the SH writes, the issue; then a close when the part is done
     /// or this member ended it. `receipt` makes the member's settlement receipt after the claim.
     fn issue_member(&mut self, port: &mut dyn C3Port, ordinal: usize, at: u64, words: Option<DrawWords>, fetch: Option<span::Fetch<'_>>,
-        consumed: &AtomicU8, receipt: &mut dyn FnMut(&Arc<c3::NativePartReceipt>) -> Option<c3::Receipt>,
+        consumed: &AtomicU8, target_hold: Option<(&SealTable, usize)>,
+        receipt: &mut dyn FnMut(&Arc<c3::NativePartReceipt>) -> Option<c3::Receipt>,
     ) -> RuntimeRoute {
         let Some(mut active) = self.active.take() else { return RuntimeRoute::Old };
         let (tag, end) = (active.tag, active.end);
@@ -1641,6 +1655,9 @@ impl Local {
                 if sh.is_none() { return Err(Refusal::ShActionUnknown); }
                 // A state packet the span did not expect ran old: the part ends here, by name.
                 if port.span_broken() { return Err(Refusal::SpanStateDiffers); }
+                if let Some((seals, id)) = target_hold {
+                    seals.target_hold(id, at, &**port, targets::WitnessSite::MemberHold);
+                }
                 self.room[ROOM_HELD] += 1;
                 Ok(())
             },
@@ -2098,6 +2115,7 @@ pub(super) fn render(out: &mut String, label: &str, view: Option<u32>, flips: u6
     if score.mode != c3::Mode::ForcedOld { render_native_cost(out, label, view, flips, hz, pair, &price); }
     totals.render_gate(out, label, view);
     render_open(out, label, view, Some(totals));
+    if let Some(seals) = score.seals.get() { seals.2.render(out, label, view); }
 }
 
 fn render_open(out: &mut String, label: &str, view: Option<u32>, totals: Option<&Totals>) {
@@ -2332,6 +2350,9 @@ fn decide_native<'a>(at: u64, to: u64, worker: bool, command: impl Recorder<'a>)
                     return RuntimeRoute::Old;
                 }
                 if let (PartGate::Allowed(..), Ok(need)) = (&gate, need) {
+                    if let Some(seals) = score.and_then(|score| score.seals.get()) {
+                        seals.target_hold(hit.hint.slot, at, &*port, targets::WitnessSite::PartHold);
+                    }
                     let reason = local.prove_candidate(&part, port, &record, need, fetch, mode);
                     local.refuse(&part, reason, worker && first_command);
                     local.c3.old_entries += 1;
@@ -2500,7 +2521,8 @@ impl Local {
         });
         #[cfg(test)]
         let words = words.or_else(|| self.proof.is_none().then(|| hit.member.settled.and(hit.member.record).ok().map(DrawWords)).flatten());
-        let route = self.issue_member(port, hint.member, at, words, fetch, &hit.member.consumed, &mut |part| {
+        let target_hold = owner.c3.as_deref().and_then(|score| score.seals.get()).map(|seals| (seals, hint.slot));
+        let route = self.issue_member(port, hint.member, at, words, fetch, &hit.member.consumed, target_hold, &mut |part| {
             let made = c3::Receipt::new(owner, hint, c3::Execution::Native(Arc::clone(part)));
             recorded.set(made.is_some());
             made
@@ -2999,7 +3021,7 @@ mod tests {
     }
 
     fn step(local: &mut Local, port: &mut Rec, ordinal: usize, consumed: &AtomicU8) -> RuntimeRoute {
-        local.issue_member(port, ordinal, 0x1000, Some(DRAW), None, consumed, &mut |_| None)
+        local.issue_member(port, ordinal, 0x1000, Some(DRAW), None, consumed, None, &mut |_| None)
     }
 
     #[test]

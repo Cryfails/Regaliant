@@ -1,10 +1,12 @@
 //! Write destinations from the game's bind and sealed packets.
+use std::fmt::Write as _;
 use std::ops::Range;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 use crate::gpu::tiling;
 use crate::hle::libs::agc_cmd::{DS_MAGIC, op};
 
-use super::{BindTargets, PassSlot, Walk, dword, part};
+use super::{BindTargets, Ctx, PassSlot, Register, StateWitness, Walk, dword, part};
 use super::span::PacketSeal;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -29,6 +31,12 @@ pub(crate) struct Targets {
 impl Targets {
     pub(crate) fn complete(&self) -> bool { self.facts.iter().all(Option::is_some) }
 
+    pub(super) fn require_complete(&self) -> Result<(), TargetRefusal> {
+        // The only issue-dependent fact at this cut is TG2's streamout proof.
+        self.complete().then_some(()).ok_or(StreamoutUnproven)
+    }
+
+    #[allow(dead_code)] // The key map consumes these ranges once the proof is complete.
     pub(crate) fn intervals(&self) -> impl Iterator<Item = (TargetKind, Range<u64>)> + '_ {
         TargetKind::ALL.into_iter().zip(&self.facts).filter_map(|(kind, fact)| match fact {
             Some(TargetFact::Ranges(range)) => Some((kind, range.clone())),
@@ -47,6 +55,8 @@ pub(crate) enum TargetRefusal {
     StencilWriteUnread,
     StreamoutUnproven,
     RingUnproven,
+    TargetWitnessUnread(&'static str),
+    TargetWitnessDiffers(&'static str),
 }
 
 impl TargetRefusal {
@@ -60,20 +70,25 @@ impl TargetRefusal {
             Self::StencilWriteUnread => "stencil_write_unread",
             Self::StreamoutUnproven => "streamout_unproven",
             Self::RingUnproven => "ring_unproven",
+            Self::TargetWitnessUnread(_) => "target_witness_unread",
+            Self::TargetWitnessDiffers(_) => "target_witness_differs",
         }
     }
 }
 
 use TargetRefusal::*;
 
-#[allow(private_interfaces)]
+#[allow(dead_code, private_interfaces)] // The key map needs a complete proof.
 pub(crate) fn draw_targets(walk: &Walk, bind: Option<&BindTargets>, packets: Option<&PacketSeal>) -> Result<Targets, TargetRefusal> {
+    let candidate = seal_targets(walk, bind, packets)?;
+    candidate.require_complete()?;
+    Ok(candidate)
+}
+
+pub(super) fn seal_targets(walk: &Walk, bind: Option<&BindTargets>, packets: Option<&PacketSeal>) -> Result<Targets, TargetRefusal> {
     let pass = walk.values.pass.map_err(|_| TargetRecordUnread)?;
     let bind = bind.filter(|_| pass.valid & PassSlot::TARGETS_READ != 0).ok_or(TargetRecordUnread)?;
-    let proof = sealed_targets(pass, bind, packets, walk.count)?;
-    // TG2 must close the streamout gap with ordered game evidence at issue.
-    if !proof.complete() { return Err(StreamoutUnproven); }
-    Ok(proof)
+    sealed_targets(pass, bind, packets, walk.count)
 }
 
 impl BindTargets {
@@ -97,11 +112,12 @@ fn sealed_targets(pass: PassSlot, bind: &BindTargets, packets: Option<&PacketSea
     let [0x10, zinfo, 0x11, sinfo] = bind.info else { return Err(TargetRecordUnread); };
     let owner = pass.owners[8];
     let [width, height] = pass.extent;
-    let [_, layers, mips] = bind.dims;
+    let [depth_extent, layers, mips] = bind.dims;
     let slices = layers.checked_mul(if owner.kind & 1 == 0 { 1 } else { 6 }).ok_or(TargetLayoutUnknown)?;
     let swizzle = (zinfo >> 4) & 31;
     // Only the traced 2D/array and cube owner kinds and gfx10 single-sample 64K Z layout.
-    if owner.usage != 2 || owner.kind & !9 != 0 || zinfo & 15 != 3 || swizzle != 24
+    if owner.usage != 2 || owner.kind & !9 != 0 || depth_extent != 1
+        || zinfo & (1 << 12 | 15) != 3 || swizzle != 24
         || !(1..=16384).contains(&width) || !(1..=16384).contains(&height)
         || !(1..=8192).contains(&slices) || !(1..=width.max(height).ilog2() + 1).contains(&mips)
         || mips != ((zinfo >> 16) & 15) + 1 || z & 0xffff != 0
@@ -187,6 +203,126 @@ fn prove_modes(packets: &PacketSeal, draws: usize, stencil: bool) -> Result<(), 
     Ok(())
 }
 
+// Context indices in the gfx10 depth register image. Both Z bases are checked
+// because the old rendering path uses the read base to select the image.
+const CORE: [(u32, &str); 8] = [
+    (0x14, "z_write_lo"), (0x1c, "z_write_hi"), (0x12, "z_read_lo"), (0x1a, "z_read_hi"),
+    (0x07, "extent"), (0x10, "z_info"), (0x11, "stencil_info"), (0x02, "view"),
+];
+const HTILE: [(u32, &str); 2] = [(0x05, "htile_lo"), (0x1e, "htile_hi")];
+const STENCIL: [(u32, &str); 4] = [
+    (0x15, "stencil_write_lo"), (0x1d, "stencil_write_hi"),
+    (0x13, "stencil_read_lo"), (0x1b, "stencil_read_hi"),
+];
+const FIELDS: usize = CORE.len() + HTILE.len() + STENCIL.len();
+const SEAL_REFUSALS: [TargetRefusal; 8] = [
+    TargetRecordUnread, TargetViewDerived, TargetLayoutUnknown, TargetMetaUnproven,
+    ColourTargetUnread, StencilWriteUnread, StreamoutUnproven, RingUnproven,
+];
+
+#[derive(Clone, Copy)]
+pub(super) enum WitnessSite {
+    PartHold,
+    MemberHold,
+    #[allow(dead_code)] // The actual issue call belongs to C2W.41.
+    Issue,
+}
+
+impl WitnessSite {
+    const NAMES: [&str; 3] = ["part_hold", "member_hold", "issue"];
+}
+
+#[derive(Default)]
+pub(super) struct WitnessCounts {
+    // One row per field and hold: equal, different, game unread, witness unread.
+    fields: [[[AtomicU64; 4]; FIELDS]; WitnessSite::NAMES.len()],
+    checks: [[AtomicU64; 2]; WitnessSite::NAMES.len()],
+    seals: [AtomicU64; SEAL_REFUSALS.len()],
+}
+
+impl WitnessCounts {
+    pub(super) fn note_seal_refusal(&self, reason: TargetRefusal) {
+        if let Some(i) = SEAL_REFUSALS.iter().position(|&r| r == reason) {
+            self.seals[i].fetch_add(1, Relaxed);
+        }
+    }
+
+    pub(super) fn render(&self, out: &mut String, label: &str, view: Option<u32>) {
+        let view = view.map_or_else(|| "unavailable".to_owned(), |v| v.to_string());
+        for (reason, count) in SEAL_REFUSALS.into_iter().zip(&self.seals) {
+            let walks = count.load(Relaxed);
+            if walks != 0 {
+                let _ = writeln!(out, "NPASS C2W_TARGETS label={label} view={view} phase=seal reason={} walks={walks}", reason.name());
+            }
+        }
+        for (site, phase) in WitnessSite::NAMES.into_iter().enumerate() {
+            let [checks, covered] = self.checks[site].each_ref().map(|n| n.load(Relaxed));
+            if checks == 0 { continue; }
+            for ((_, field), counts) in CORE.into_iter().chain(HTILE).chain(STENCIL).zip(&self.fields[site]) {
+                let [equal, different, game_unread, witness_unread] = counts.each_ref().map(|n| n.load(Relaxed));
+                let unread = game_unread + witness_unread;
+                let _ = writeln!(out, "NPASS C2W_TARGETS label={label} view={view} phase={phase} field={field} equal={equal} different={different} unread={unread} game_unread={game_unread} witness_unread={witness_unread} checks={checks} covered={covered}");
+            }
+        }
+    }
+}
+
+impl BindTargets {
+    fn witness_word(&self, index: u32) -> Option<u32> {
+        if self.registers.is_some() { return self.word(index); }
+        match (index, self.info) {
+            (0x10, [0x10, zinfo, 0x11, _]) => Some(zinfo),
+            (0x11, [0x10, _, 0x11, sinfo]) => Some(sinfo),
+            _ => None,
+        }
+    }
+
+    // A tagged address must describe the same allocation as its owner.
+    fn owner_word_matches(&self, index: u32, game: u32) -> bool {
+        let (base, shift) = match index {
+            0x12 | 0x14 => (self.bases[0], 8),
+            0x1a | 0x1c => (self.bases[0], 40),
+            0x13 | 0x15 => (self.bases[1], 8),
+            0x1b | 0x1d => (self.bases[1], 40),
+            0x05 => (self.bases[2], 8),
+            0x1e => (self.bases[2], 40),
+            _ => return true,
+        };
+        let owner = (base >> shift) as u32;
+        base < (1 << 48) && base & 0xff == 0 && game == owner
+    }
+}
+
+/// Run against the validity-aware snapshot at the caller's current execution
+/// boundary. The current holds measure coverage. The emitter must recheck at issue.
+pub(super) fn check_targets(bind: Option<&BindTargets>, witness: &mut StateWitness<'_>,
+    counts: &WitnessCounts, site: WitnessSite,
+) -> Result<(), TargetRefusal> {
+    let site = site as usize;
+    let mut outcome = Ok(());
+    let htile = bind.and_then(|b| b.witness_word(0x10)).is_none_or(|word| word & (1 << 29) != 0);
+    let stencil = bind.and_then(|b| b.witness_word(0x11)).is_none_or(|word| word & 1 != 0);
+    for (i, (index, field)) in CORE.into_iter().chain(HTILE).chain(STENCIL).enumerate() {
+        if (CORE.len()..CORE.len() + HTILE.len()).contains(&i) && !htile
+            || i >= CORE.len() + HTILE.len() && !stencil
+        { continue; }
+        let (cell, result) = match bind.and_then(|b| b.witness_word(index).map(|word| (b, word))) {
+            None => (2, Err(TargetWitnessUnread(field))),
+            Some((bind, game)) => match witness(Register(Ctx, index)) {
+                None => (3, Err(TargetWitnessUnread(field))),
+                Some(live) if live == game && bind.owner_word_matches(index, game) =>
+                    (0, Ok(())),
+                Some(_) => (1, Err(TargetWitnessDiffers(field))),
+            },
+        };
+        counts.fields[site][i][cell].fetch_add(1, Relaxed);
+        outcome = outcome.and(result);
+    }
+    counts.checks[site][0].fetch_add(1, Relaxed);
+    if outcome.is_ok() { counts.checks[site][1].fetch_add(1, Relaxed); }
+    outcome
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -224,6 +360,14 @@ mod tests {
         let (pass, owner) = bind(1024, 1024, 80, true);
         let targets = sealed_targets(pass, &owner, Some(&packets), 1).unwrap();
         assert!(!targets.complete());
+        let mut complete = targets.clone();
+        complete.facts[TargetKind::Streamout as usize] = Some(TargetFact::None);
+        assert!(complete.complete());
+        for kind in TargetKind::ALL {
+            let mut missing = complete.clone();
+            missing.facts[kind as usize] = None;
+            assert!(!missing.complete(), "missing {kind:?}");
+        }
         assert_eq!(targets.intervals().collect::<Vec<_>>(), [
             (TargetKind::Depth, 0x10000..0x14010000),
             (TargetKind::Htile, 0x4000_0000..0x4050_0000),
@@ -235,6 +379,9 @@ mod tests {
         let walk = Walk { count: 1, values: super::super::OpenValues { pass: Ok(pass), ..Default::default() }, ..Default::default() };
         assert_eq!(draw_targets(&walk, Some(&owner), Some(&packets)), Err(StreamoutUnproven));
         assert_eq!(draw_targets(&walk, None, Some(&packets)), Err(TargetRecordUnread));
+        owner.dims[0] = 2;
+        assert_eq!(sealed_targets(pass, &owner, Some(&packets), 1), Err(TargetLayoutUnknown));
+        owner.dims[0] = 1;
         owner.bases[0] = 0;
         assert_eq!(sealed_targets(pass, &owner, Some(&packets), 1), Err(TargetViewDerived));
         owner.bases[0] = u64::MAX & !0xffff;
@@ -243,6 +390,36 @@ mod tests {
         assert_eq!(sealed_targets(pass, &owner, Some(&packets), 1), Err(TargetMetaUnproven));
         pass.colours[7] = 1;
         assert_eq!(sealed_targets(pass, &owner, Some(&packets), 1), Err(ColourTargetUnread));
+    }
+
+    #[test]
+    fn c2w_targets_witness_distinguishes_write_high_zero_and_unread() {
+        let (_, mut owner) = bind(2560, 1440, 1, false);
+        let mut expected = owner.registers.unwrap();
+        for (pair, (index, value)) in expected.chunks_exact_mut(8).skip(4).zip([
+            (0x14u32, 0x100u32), (0x1c, 0), (0x12, 0x100), (0x1a, 0),
+        ]) {
+            pair[..4].copy_from_slice(&index.to_le_bytes());
+            pair[4..].copy_from_slice(&value.to_le_bytes());
+        }
+        owner.registers = Some(expected);
+        let counts = WitnessCounts::default();
+        let check = |owner: &BindTargets, high: Option<u32>| {
+            check_targets(Some(owner), &mut |key| match key {
+                Register(Ctx, 0x1c) => high,
+                Register(Ctx, index) => owner.word(index),
+                _ => panic!("unexpected witness"),
+            }, &counts, WitnessSite::PartHold)
+        };
+        assert_eq!(check(&owner, Some(0)), Ok(()));
+        assert_eq!(check(&owner, Some(1)), Err(TargetWitnessDiffers("z_write_hi")));
+        assert_eq!(check(&owner, None), Err(TargetWitnessUnread("z_write_hi")));
+        owner.registers.as_mut().unwrap()[40] = 0xff;
+        assert_eq!(check(&owner, Some(0)), Err(TargetWitnessUnread("z_write_hi")));
+        let mut out = String::new();
+        counts.render(&mut out, "N", Some(6));
+        assert!(out.contains("phase=part_hold field=z_write_hi equal=1 different=1 unread=2 game_unread=1 witness_unread=1 checks=4 covered=1"));
+        assert!(out.contains("phase=part_hold field=z_read_hi equal=4 different=0 unread=0"));
     }
 
     #[test]

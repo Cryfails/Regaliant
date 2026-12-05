@@ -415,8 +415,8 @@ impl Window {
 /// batch recording then, Bk, where the pass's suffix is) and the suffix's own open instance (its
 /// Begin view, area and last draw: tree A's return), never the old core's open rendering.
 pub(in crate::gpu) struct Recorder {
-    /// The executor, Bk (`recording.batch`), whether it is open, the live pin's token and the
-    /// "native pass room" batch ends still owed (counted toward the cap).
+    /// The executor, Bk (`recording.batch`), whether it is open, its open pass (id and batch count)
+    /// and the "native pass room" batch ends still owed (counted toward the cap).
     pub recording: Recording,
     /// F1: the stamp's handles are compared below only with this proof.
     pub checked: StampChecked,
@@ -580,9 +580,10 @@ pub(in crate::gpu) mod fixture {
     pub const BATCH: u64 = 7;
     pub const LAST: DrawPos = DrawPos { batch: BATCH, uses: 40 };
 
-    /// The executor's recording state when the close is in `batch`: the fixture's executor and pin.
+    /// The executor's recording state when the close is in `batch`: the fixture's executor and its open
+    /// pass (id 1, opened in `BATCH`, so `batch - BATCH + 1` batches).
     pub fn recording(map_gen: u64, batch: u64) -> Recording {
-        Recording { executor: 1, batch, open: true, open_gen: 3, map_gen, pin_token: 1, room_batch_ends: 0 }
+        Recording { executor: 1, batch, open: true, open_gen: 3, map_gen, pass_id: Some(1), pass_batches: (batch.saturating_sub(BATCH) + 1) as u32, room_batch_ends: 0 }
     }
 
     /// Every window fact proved absent.
@@ -875,7 +876,7 @@ mod tests {
             rcase("a close not in its last draw's batch", |n| n.recording.batch = BATCH + 1, "depth_contents_unproved"),
             rcase("another executor", |n| n.recording.executor = 2, "backing_pass_spans_batches"),
             rcase("no batch open", |n| n.recording.open = false, "backing_pass_spans_batches"),
-            rcase("the claim's pin is not the executor's", |n| n.recording.pin_token = 2, "backing_pass_batch_dropped"),
+            rcase("the claim's pass is not the executor's open pass", |n| n.recording.pass_id = Some(2), "backing_pass_batch_dropped"),
             rcase("the mapping moved", |n| n.recording.map_gen += 1, "backing_remapped"),
             rcase("no barrier would be recorded", |n| n.drops_barrier = true, "handback_commit_unproved"),
         ];
@@ -892,6 +893,7 @@ mod tests {
         close_in(&mut rec, batch);
         let mut now = recorder(&rec);
         now.recording.batch = batch;
+        now.recording.pass_batches = (batch.saturating_sub(BATCH) + 1) as u32;
         now.last_draw = DrawPos { batch, uses: LAST.uses };
         (rec, now)
     }

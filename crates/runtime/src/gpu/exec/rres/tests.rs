@@ -1,6 +1,7 @@
 use super::*;
 use ash::vk::Handle;
 use crate::gpu::native_pass::direct::count_allocations;
+use super::super::open_pass::{PASS_BATCH_CAP, PassRefusal};
 
 const A: u64 = 0x10_0000_1000;
 const B: u64 = 0x10_0000_f000;
@@ -165,7 +166,7 @@ fn backing_stamp() -> BackingStamp {
 }
 
 fn recording(batch: u64, open_gen: u64) -> Recording {
-    Recording { executor: 3, batch, open: true, open_gen, map_gen: MAP, pin_token: PIN, room_batch_ends: 0 }
+    Recording { executor: 3, batch, open: true, open_gen, map_gen: MAP, pass_id: Some(PASS), pass_batches: (batch.saturating_sub(5) + 1) as u32, room_batch_ends: 0 }
 }
 
 #[test]
@@ -238,59 +239,20 @@ fn rres_backing_drop_during_a_held_pass_defers_destruction() {
     super::super::EXEC_GENS.lock().retain(|g| !std::sync::Arc::ptr_eq(g, &open));
 }
 
-/// The pin token `recording` carries, and the claim batch of the holds the tests make from it.
-const PIN: u64 = 9;
-
-fn pinned(hold: &BackingHold) -> BackingPinSlot {
-    let mut slot = BackingPinSlot::none();
-    slot.set(hold.pin.clone());
-    slot
-}
-
-/// The grave under a fake executor: `run` gets that executor's open generation (in EXEC_GENS, at the
-/// current SPAN_GEN, as a batch just begun) and the sequence its last batch will get (NEXT_SEQ is one
-/// past it). Nothing is destroyed: `done_seq` is below it and there is no device.
-fn with_grave(run: impl FnOnce(&std::sync::Arc<std::sync::atomic::AtomicU64>, u64)) {
-    use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
-    let _test = BACKING_TESTS.lock();
-    let open = std::sync::Arc::new(AtomicU64::new(super::super::SPAN_GEN.load(SeqCst)));
-    super::super::EXEC_GENS.lock().push(open.clone());
-    super::super::IMAGE_GRAVE.lock().clear();
-    let next = super::super::NEXT_SEQ.load(SeqCst);
-    let sequence = super::super::done_seq() + 10;
-    super::super::NEXT_SEQ.store(sequence + 1, SeqCst);
-    run(&open, sequence);
-    super::super::IMAGE_GRAVE.lock().clear();
-    super::super::IMAGE_GRAVE_LEN.store(0, SeqCst);
-    super::super::NEXT_SEQ.store(next, SeqCst);
-    super::super::EXEC_GENS.lock().retain(|g| !std::sync::Arc::ptr_eq(g, &open));
-}
-
-/// The cache drops the pass's image; then the reaper runs: the grave's one entry and its fence.
-fn bury_fake(stamp: &BackingStamp) {
-    // SAFETY: a plain handle and offsets; nothing reads them.
-    let mem = unsafe { std::mem::zeroed() };
-    super::super::bury_images(vec![crate::gpu::images::Evicted { image: stamp.image, mem, views: vec![stamp.view] }]);
-}
-
-fn reaped_fence() -> Option<u64> {
-    super::super::reap_dead_images();
-    let grave = super::super::IMAGE_GRAVE.lock();
-    assert_eq!(grave.len(), 1);
-    grave[0].seq
-}
+/// The id of the open pass `recording` carries (the claim's).
+const PASS: u64 = 9;
 
 #[test]
-fn rres_backing_pin_lets_a_pass_span_batches_up_to_the_cap() {
+fn rres_backing_open_pass_lets_a_pass_span_batches_up_to_the_cap() {
     use BackingRefusal::*;
     let hold = BackingHold::new(backing_stamp(), recording(5, 40));
     for batch in 5..5 + BACKING_PIN_BATCHES {
         assert_eq!(hold.recheck_with(recording(batch, 40)), Ok(()), "batch {batch}");
     }
     assert_eq!(hold.recheck_with(recording(5 + BACKING_PIN_BATCHES, 40)), Err(PassBatchesOverCap));
-    // (Another token, or none: the executor's pin is not this hold's.)
-    assert_eq!(hold.recheck_with(Recording { pin_token: PIN + 1, ..recording(6, 40) }), Err(PassBatchDropped));
-    assert_eq!(hold.recheck_with(Recording { pin_token: 0, ..recording(6, 40) }), Err(PassBatchDropped));
+    // (Another pass, or none: the executor's open pass is not this hold's.)
+    assert_eq!(hold.recheck_with(Recording { pass_id: Some(PASS + 1), ..recording(6, 40) }), Err(PassBatchDropped));
+    assert_eq!(hold.recheck_with(Recording { pass_id: None, pass_batches: 0, ..recording(6, 40) }), Err(PassBatchDropped));
     assert_eq!(hold.recheck_with(recording(4, 40)), Err(PassSpansBatches));
     // (The close's own room batch end counts like a batch reached: F6.)
     let room = |batch, ends| Recording { room_batch_ends: ends, ..recording(batch, 40) };
@@ -301,6 +263,7 @@ fn rres_backing_pin_lets_a_pass_span_batches_up_to_the_cap() {
     // (A remap between batches: the end compare names it.)
     assert_eq!(hold.recheck_with(Recording { map_gen: MAP + 1, ..recording(7, 40) }), Err(Remapped));
 }
+
 
 #[test]
 fn rres_backing_hold_refuses_another_executor_or_a_closed_batch_but_not_a_moved_generation() {
@@ -317,17 +280,11 @@ fn rres_backing_hold_refuses_another_executor_or_a_closed_batch_but_not_a_moved_
 }
 
 #[test]
-fn rres_backing_a_batch_submitted_or_closed_mid_pass_no_longer_refuses_by_itself() {
+fn rres_backing_a_batch_closed_mid_pass_no_longer_refuses_by_itself() {
     let hold = BackingHold::new(backing_stamp(), recording(5, 40));
-    let mut slot = pinned(&hold);
-    assert_eq!(slot.token(), PIN);
-    // (Asked for, not submitted: nothing is recorded; a pass ending in its claim batch is as before.)
-    assert!(slot.keeps(false));
-    assert_eq!(hold.recheck_with(recording(5, 40)), Ok(()));
-    // (A submit, or a close, or a closed list's submit: the pin keeps the generation and notes it. The
-    // batches before the close hold no native command of the pass, so the compare passes; what can
-    // make acceptance expose partial work is the window's proved facts, `handback::Window`.)
-    assert!(slot.keeps(true));
+    // (A submit, or a close, or a closed list's submit: the batches before the close hold no native
+    // command of the pass, so the compare passes; what can make acceptance expose partial work is the
+    // window's proved facts, `handback::Window`.)
     for batch in [5, 6] {
         assert_eq!(hold.recheck_with(recording(batch, 40)), Ok(()), "batch {batch}");
     }
@@ -337,117 +294,59 @@ fn rres_backing_a_batch_submitted_or_closed_mid_pass_no_longer_refuses_by_itself
     assert_eq!(hold.recheck_with(recording(5 + BACKING_PIN_BATCHES, 40)), Err(BackingRefusal::PassBatchesOverCap));
 }
 
-#[test]
-fn rres_backing_a_dropped_hold_releases_the_pin() {
-    let hold = BackingHold::new(backing_stamp(), recording(5, 40));
-    let mut slot = pinned(&hold);
-    assert!(slot.is_set() && slot.token() == PIN);
-    drop(hold);
-    assert_eq!(slot.token(), 0);
-    assert!(!slot.keeps(true), "a pin the hold let go of no longer keeps the generation");
-    assert!(!slot.is_set());
-    // (At the next batch begin the slot reports it let go, so the executor resets the generation.)
-    let hold = BackingHold::new(backing_stamp(), recording(5, 40));
-    let mut slot = pinned(&hold);
-    assert!(!slot.begin(6));
-    hold.end();
-    assert!(slot.begin(6) && !slot.is_set());
-    // (A second claim breaks the first pass: it refuses by name.)
-    let (first, second) = (BackingHold::new(backing_stamp(), recording(5, 40)), BackingHold::new(backing_stamp(), Recording { pin_token: PIN + 1, ..recording(5, 40) }));
-    let mut slot = pinned(&first);
-    slot.set(second.pin.clone());
-    assert_eq!(first.recheck_with(Recording { pin_token: PIN + 1, ..recording(5, 40) }), Err(BackingRefusal::PassBatchDropped));
-    assert_eq!(second.recheck_with(Recording { pin_token: PIN + 1, ..recording(5, 40) }), Ok(()));
+/// The recording the executor would report with `slot` as its pass slot, closing in the claim batch.
+fn recording_of(slot: &PassSlot) -> Recording {
+    let (pass_id, pass_batches) = pass_now(slot);
+    Recording { pass_id, pass_batches, ..recording(5, 40) }
 }
 
 #[test]
-fn rres_backing_pin_defers_a_burial_to_the_passs_last_batch() {
-    use std::sync::atomic::Ordering::SeqCst;
-    with_grave(|open, sequence| {
-        let stamp = backing_stamp();
-        let claim_gen = open.load(SeqCst);
-        let hold = BackingHold::new(stamp, recording(5, claim_gen));
-        let mut slot = pinned(&hold);
-        // B1 buries the image, then submits (its seq is `sequence`): the pin keeps the generation.
-        bury_fake(&stamp);
-        if !slot.keeps(true) {
-            open.store(u64::MAX, SeqCst);
-        }
-        assert_eq!(open.load(SeqCst), claim_gen);
-        assert!(super::super::IMAGE_GRAVE.lock()[0].generation > claim_gen);
-        // B2 begins and records: still open, seq still None, whatever B1's own sequence was.
-        assert!(!slot.begin(6));
-        assert_eq!(reaped_fence(), None);
-        // B2 (the pass's last batch) takes the next sequence; the pass ended in it; it submits.
-        super::super::NEXT_SEQ.store(sequence + 2, SeqCst);
-        drop(hold);
-        if !slot.keeps(true) {
-            open.store(u64::MAX, SeqCst);
-        }
-        assert_eq!(reaped_fence(), Some(sequence + 1), "the fence is B2's, not B1's");
-    });
-}
-
-#[test]
-fn rres_backing_a_discard_mid_span_refuses_batch_dropped_and_still_fences_the_image() {
-    use std::sync::atomic::Ordering::SeqCst;
-    with_grave(|open, sequence| {
-        let stamp = backing_stamp();
-        let hold = BackingHold::new(stamp, recording(5, open.load(SeqCst)));
-        let mut slot = pinned(&hold);
-        bury_fake(&stamp);
-        // B1 submits (kept), B2 begins, then B2 is discarded: the pin goes, then the generation (as `discard` does).
-        assert!(slot.keeps(true) && !slot.begin(6));
-        assert_eq!(reaped_fence(), None);
-        slot.release();
-        open.store(u64::MAX, SeqCst);
-        assert_eq!(hold.recheck_with(Recording { open: false, pin_token: slot.token(), ..recording(6, 40) }), Err(BackingRefusal::PassBatchDropped));
-        assert_eq!(reaped_fence(), Some(sequence), "B1's work still fences the image");
-    });
-}
-
-#[test]
-fn rres_backing_over_the_cap_refuses_and_releases_the_pin() {
-    use std::sync::atomic::Ordering::SeqCst;
-    with_grave(|open, sequence| {
-        let stamp = backing_stamp();
-        let hold = BackingHold::new(stamp, recording(5, open.load(SeqCst)));
-        let mut slot = pinned(&hold);
-        bury_fake(&stamp);
-        // Batches 6 through 10 are the pass's 2nd through 6th: within the cap.
-        for batch in 6..5 + BACKING_PIN_BATCHES {
-            assert!(slot.keeps(true) && !slot.begin(batch));
-        }
-        assert_eq!(reaped_fence(), None);
-        // Batch 11 would be the 7th: the pin lets go (the site then resets the generation).
-        assert!(slot.begin(5 + BACKING_PIN_BATCHES) && !slot.is_set());
-        open.store(u64::MAX, SeqCst);
-        assert_eq!(hold.recheck_with(recording(5 + BACKING_PIN_BATCHES, 40)), Err(BackingRefusal::PassBatchesOverCap));
-        // (Broken for good, whichever batch it is asked in.)
-        assert_eq!(hold.recheck_with(recording(6, 40)), Err(BackingRefusal::PassBatchesOverCap));
-        assert_eq!(reaped_fence(), Some(sequence));
-    });
-}
-
-#[test]
-fn rres_backing_off_resets_the_generation_and_never_sets_a_pin() {
-    use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
-    // (The tests' process never arms backing: `claim_backing` refuses `backing_unarmed` before it
-    // would set a pin, so the slot is None for the executor's whole life.)
-    assert!(!crate::gpu::images::backing_armed());
-    let open = AtomicU64::new(40);
-    let mut slot = BackingPinSlot::none();
-    // submit: the site's own test
-    if !slot.keeps(true) {
-        open.store(u64::MAX, SeqCst);
+fn rres_backing_recheck_reads_the_executors_open_pass() {
+    use BackingRefusal::*;
+    let mut slot = PassSlot::default();
+    // (No pass open yet: nothing to read.)
+    assert_eq!((pass_now(&slot), recording_of(&slot).pass_id), ((None, 0), None));
+    slot.begin(PASS, 10, 90, vec![], true).unwrap();
+    let hold = BackingHold::new(backing_stamp(), recording_of(&slot));
+    assert_eq!(pass_now(&slot), (Some(PASS), 1));
+    assert_eq!(hold.recheck_with(recording_of(&slot)), Ok(()));
+    // (Batches begun under the pass count, up to the cap; the cap's own batch is live.)
+    for _ in 1..PASS_BATCH_CAP {
+        slot.batch_begun();
     }
-    assert_eq!(open.load(SeqCst), u64::MAX);
-    // discard: the pin release is nothing, the reset is as before
-    open.store(41, SeqCst);
-    slot.release();
-    open.store(u64::MAX, SeqCst);
-    assert_eq!(open.load(SeqCst), u64::MAX);
-    // begin: nothing to let go of
-    assert!(!slot.begin(100));
-    assert!(!slot.is_set() && slot.token() == 0);
+    assert_eq!(pass_now(&slot), (Some(PASS), PASS_BATCH_CAP));
+    assert_eq!(hold.recheck_with(recording_of(&slot)), Ok(()));
+    // (An owed room batch end makes it one more than the cap.)
+    assert_eq!(hold.recheck_with(Recording { room_batch_ends: 1, ..recording_of(&slot) }), Err(PassBatchesOverCap));
+    // (One batch past the cap drops the pass: no open pass is a dropped claim.)
+    slot.batch_begun();
+    assert_eq!(pass_now(&slot), (None, 0));
+    assert_eq!(hold.recheck_with(recording_of(&slot)), Err(PassBatchDropped));
+}
+
+#[test]
+fn rres_backing_a_dropped_or_replaced_pass_refuses_batch_dropped() {
+    use BackingRefusal::*;
+    let mut slot = PassSlot::default();
+    slot.begin(PASS, 10, 90, vec![], true).unwrap();
+    let hold = BackingHold::new(backing_stamp(), recording_of(&slot));
+    // (A reset site drops the open pass: `pass_batch_dropped`.)
+    slot.drop_with(PassRefusal::BatchDropped);
+    assert_eq!(hold.recheck_with(recording_of(&slot)), Err(PassBatchDropped));
+    // (A later pass of the executor is not this claim's: the hold's id differs.)
+    slot.begin(PASS + 1, 10, 90, vec![], true).unwrap();
+    assert_eq!(hold.recheck_with(recording_of(&slot)), Err(PassBatchDropped));
+    let second = BackingHold::new(backing_stamp(), recording_of(&slot));
+    assert_eq!(second.recheck_with(recording_of(&slot)), Ok(()));
+    // (The pass is taken at its close: the claim is gone with it.)
+    slot.take(PASS + 1).unwrap();
+    assert_eq!(second.recheck_with(recording_of(&slot)), Err(PassBatchDropped));
+}
+
+#[test]
+fn rres_backing_off_reads_no_pass_and_claims_nothing() {
+    // (The tests' process never arms backing: `claim_backing` refuses `backing_unarmed` before it
+    // reads the pass, so nothing here ever runs for the executor.)
+    assert!(!crate::gpu::images::backing_armed());
+    assert_eq!(pass_now(&PassSlot::default()), (None, 0));
 }

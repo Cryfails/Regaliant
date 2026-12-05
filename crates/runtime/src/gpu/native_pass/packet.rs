@@ -13,6 +13,9 @@ use super::cost::reader::{self, PacketTimer, Phase};
 use super::viewport::{BIAS_CLAMP_RESET, PASS_VIEWPORT, ViewRows, console_words, extent_in_range, viewport_from_pass};
 
 mod c2w;
+#[path = "spot_capture.rs"]
+#[allow(dead_code)] // The wave-2 record consumes the immutable producer snapshots.
+pub(super) mod spot;
 pub(super) mod c3;
 #[path = "keymap.rs"]
 #[allow(dead_code)] // The 7B ordered apply and the C3 settlement hooks land separately.

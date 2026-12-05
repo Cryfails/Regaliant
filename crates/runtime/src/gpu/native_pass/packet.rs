@@ -762,11 +762,12 @@ fn capture_bind_with(
         pass.extent = [dword(&extent, 0), dword(&extent, 4)];
     }
     pass.valid = 1;
+    witness(bytes, stencil_address);
     Ok(())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct BindTargets {
+pub(super) struct BindTargets {
     bases: [u64; 3],
     dims: [u32; 3],
     info: [u32; 4],

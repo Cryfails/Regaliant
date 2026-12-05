@@ -837,7 +837,7 @@ pub(in crate::gpu::native_pass) enum C2Phase {
     Preflight, Sync, Bindings, Resolve, State, Issue, Close,
 }
 
-const C2_PHASES: [&str; 7] = ["preflight", "sync", "bindings", "resolve", "state", "issue", "close"];
+pub(in crate::gpu::native_pass) const C2_PHASES: [&str; 7] = ["preflight", "sync", "bindings", "resolve", "state", "issue", "close"];
 const C2_THREADS: usize = 64;
 
 #[derive(Clone, Copy, Default)]
@@ -867,6 +867,41 @@ pub(in crate::gpu::native_pass) struct C2Price {
     hits: [u64; C2_PHASES.len()],
     total_ticks: u64,
     work: C2Work,
+}
+
+/// Exclusive C2 phase measurements for a submitted whole-pass part.
+#[derive(Clone, Copy, Default)]
+pub(in crate::gpu) struct WholePassPrice {
+    pub(in crate::gpu::native_pass) ticks: [u64; C2_PHASES.len()],
+    pub(in crate::gpu::native_pass) pairs: [u64; C2_PHASES.len()],
+    pub(in crate::gpu::native_pass) wait_ticks: u64,
+    pub(in crate::gpu::native_pass) waited_parts: u64,
+    pub(in crate::gpu::native_pass) wait_pairs: u64,
+    pub(in crate::gpu::native_pass) thread: u32,
+    pub(in crate::gpu::native_pass) not_applicable: u8,
+}
+
+pub(in crate::gpu) struct PartPriceStart {
+    ticks: [u64; C2_PHASES.len()],
+    pairs: [u64; C2_PHASES.len()],
+    work: C2Work,
+    thread: u32,
+}
+
+impl WholePassPrice {
+    pub(in crate::gpu::native_pass) fn complete(self) -> bool {
+        use C2Phase::{Issue, Sync};
+        self.thread != 0
+            && self.pairs[Issue as usize] != 0
+            && self.pairs.iter().zip(self.ticks).enumerate().all(|(i, (&pairs, ticks))| {
+                (pairs != 0 && self.not_applicable & (1 << i) == 0)
+                    || (pairs == 0 && ticks == 0 && self.not_applicable & (1 << i) != 0)
+            })
+            && self.wait_pairs <= self.pairs[Sync as usize]
+            && self.wait_ticks <= self.ticks[Sync as usize]
+            && self.waited_parts == u64::from(self.wait_pairs > 0)
+            && (self.wait_pairs != 0 || self.wait_ticks == 0)
+    }
 }
 
 impl C2Price {
@@ -906,6 +941,38 @@ impl C2Price {
             self.work.sync_wait_ticks += self.ticks[C2Phase::Sync as usize] - before;
         }
         result
+    }
+
+    /// Start at the part's first charged operation, after rejected attempts.
+    pub(in crate::gpu::native_pass) fn whole_pass_begin(&self) -> Option<PartPriceStart> {
+        self.clock?;
+        Some(PartPriceStart {
+            ticks: self.ticks, pairs: self.hits, work: self.work,
+            thread: unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() },
+        })
+    }
+
+    /// Consume the start on the issuing worker before handing off to settlement.
+    /// Mark omitted phases only after checking that the part never needed them.
+    pub(in crate::gpu::native_pass) fn whole_pass(
+        &self, start: PartPriceStart, omitted: &[C2Phase],
+    ) -> Option<WholePassPrice> {
+        self.clock?;
+        let thread = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
+        if thread != start.thread || self.work.given_up != start.work.given_up { return None; }
+        let mut ticks = [0; C2_PHASES.len()];
+        let mut pairs = [0; C2_PHASES.len()];
+        for i in 0..C2_PHASES.len() {
+            ticks[i] = self.ticks[i].checked_sub(start.ticks[i])?;
+            pairs[i] = self.hits[i].checked_sub(start.pairs[i])?;
+        }
+        let wait_pairs = self.work.sync_waited.checked_sub(start.work.sync_waited)?;
+        Some(WholePassPrice {
+            ticks, pairs, wait_pairs, thread,
+            wait_ticks: self.work.sync_wait_ticks.checked_sub(start.work.sync_wait_ticks)?,
+            waited_parts: u64::from(wait_pairs != 0),
+            not_applicable: omitted.iter().fold(0, |mask, phase| mask | 1 << (*phase as usize)),
+        })
     }
 
     pub(super) fn prepared(&mut self) {

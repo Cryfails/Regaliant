@@ -3160,6 +3160,10 @@ thread_local! {
     static CUR_SUB: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
+/// The issuing CP's submission ordinal for an armed whole-pass origin.
+#[allow(dead_code)] // Called by the whole-pass origin integration.
+pub(in crate::gpu) fn current_submission() -> u64 { CUR_SUB.with(std::cell::Cell::get) }
+
 static LABEL_LOG: parking_lot::Mutex<std::collections::VecDeque<LabelEvent>> = parking_lot::Mutex::new(std::collections::VecDeque::new());
 static WAITED: parking_lot::Mutex<Option<HashSet<u64>>> = parking_lot::Mutex::new(None);
 
@@ -10786,9 +10790,10 @@ impl Cp {
                         _ => return Flow::Next,
                     }
                 }
-                let _keymap_old = if gate & super::native_pass::PACKET_WALKS != 0 {
-                    super::native_pass::packet::begin_keymap_old(at, opcode == op::DRAW_INDEX_INDIRECT && n == 4)
-                } else { None };
+                let (_keymap_old, _old_draw_time) = if gate & super::native_pass::PACKET_WALKS != 0 {
+                    let old = super::native_pass::packet::begin_keymap_old(at, opcode == op::DRAW_INDEX_INDIRECT && n == 4);
+                    (old, super::native_pass::report::wholepass::enter_old_draw(at))
+                } else { (None, None) };
                 match opcode {
                     op::DRAW_INDIRECT => ia(IA_PK),
                     op::DRAW_INDEX_INDIRECT => ia(IA_PK + 1),

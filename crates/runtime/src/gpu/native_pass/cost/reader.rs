@@ -805,6 +805,58 @@ fn packet_b7_phases(site_timers: bool) -> impl Iterator<Item = Phase> {
 }
 
 #[derive(Clone, Copy)]
+pub(in crate::gpu::native_pass) struct CaptureGroup {
+    pub name: &'static str,
+    pub starts: Option<u64>,
+    pub pairs: Option<u64>,
+    pub ticks: Option<u64>,
+    pub workers: Option<usize>,
+}
+
+/// Reuse the actual capture brackets, including their nested exclusions.
+/// The worker fold must reconcile to the same groups as the per-phase cuts.
+pub(in crate::gpu::native_pass) fn wholepass_capture(
+    edges: Option<(u64, u64)>, site_timers: bool, pair: f64,
+) -> Vec<CaptureGroup> {
+    let cuts = edges.and_then(|(first, last)| cut(first).zip(cut(last)));
+    let delta = |i: usize| cuts.as_ref().and_then(|(a, b)| b[i].checked_sub(a[i]));
+    let phases = packet_b7_phases(site_timers).collect::<Vec<_>>();
+    let threaded = cuts.as_ref().and_then(|(a, b)| {
+        if delta(THREAD_LOSS) != Some(0) || !pair.is_finite() || pair <= 0.0 { return None; }
+        let pair = pair as u64;
+        let mut balance = [0i128; 3];
+        for &phase in &phases {
+            let i = if matches!(phase, Phase::PacketRelease) { 2 }
+                else if PACKET_WALK.iter().any(|&walk| walk as usize == phase as usize) { 0 } else { 1 };
+            balance[i] += i128::from(delta(phase_word(phase, 4))?)
+                - i128::from(delta(phase_word(phase, 1))?) * i128::from(pair);
+        }
+        let mut workers = 0;
+        for thread in 0..THREADS {
+            let base = THREAD_BASE + thread * THREAD_WORDS;
+            let mut active = false;
+            for (i, sum) in balance.iter_mut().enumerate() {
+                let word = base + 4 + i;
+                let ticks = b[word].wrapping_sub(a[word]) as i64;
+                *sum -= i128::from(ticks);
+                active |= ticks != 0;
+            }
+            workers += usize::from(active);
+        }
+        (balance == [0; 3] && workers > 0).then_some(workers)
+    });
+    phases.into_iter().chain([Phase::PacketCompare]).map(|phase| {
+        let start = phase_word(phase, 0);
+        let starts = delta(start);
+        let pairs = delta(start + 1);
+        let balanced = cuts.as_ref().is_some_and(|(a, b)| a[start] == a[start + 1] && b[start] == b[start + 1]);
+        let ticks = delta(start + 4).filter(|_| balanced && starts == pairs && pairs.is_some_and(|hits| hits > 0) && threaded.is_some());
+        CaptureGroup { name: phase.name(), starts, pairs, ticks,
+            workers: threaded.filter(|_| !matches!(phase, Phase::PacketCompare)) }
+    }).collect()
+}
+
+#[derive(Clone, Copy)]
 struct PacketRaw {
     ticks: u64,
     hits: u64,

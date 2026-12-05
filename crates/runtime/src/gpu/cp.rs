@@ -9225,6 +9225,7 @@ impl Cp {
                 return true;
             }
             Own::Differs => self.native_span_failed(Refusal::SpanStateDiffers),
+            Own::DrawLocation(reason) => self.native_span_failed(reason),
             Own::Unchecked => self.native_span_failed(Refusal::PacketConsumedUnchecked),
         }
         self.native_span_old(at, h, (h >> 8) & 0xff == op::NOP && n >= 2 && p(0) == DS_MAGIC);

@@ -3569,15 +3569,18 @@ impl Exec {
         // waited for the guest word compare; one with words copied on the GPU proves nothing.)
         let packet_b = packet_bindings && packet::witness_b();
         let mut packet_states = [None; 2];
+        // (C2W whole-pass: each actual stage sync is bracketed for the armed old DRAW timer, one relaxed load when off.)
+        use crate::gpu::native_pass::report::wholepass::{old_stage_wait, old_stage_wait_not_applicable};
         let mut sync_stage = |exec: &mut Self, stage: &Prepared, index: usize| {
             let hash = packet_bindings.then(|| packet::stage_read_hash(stage));
             if !packet_b {
-                let waited = exec.sync_for_stage(&stage.reads, SYNC_DRAW_READS);
+                let waited = old_stage_wait(|| exec.sync_for_stage(&stage.reads, SYNC_DRAW_READS));
                 return (waited, hash.filter(|_| waited));
             }
             let state = if super::super::tune::skip_read_waits() {
+                old_stage_wait_not_applicable();
                 packet::SyncState::Unproven
-            } else if exec.sync_for_stage_enabled(&stage.reads, SYNC_DRAW_READS) {
+            } else if old_stage_wait(|| exec.sync_for_stage_enabled(&stage.reads, SYNC_DRAW_READS)) {
                 packet::SyncState::Waited
             } else if exec.rec2 && super::super::forward::uncovered_served(&stage.reads).is_some() {
                 packet::SyncState::Unproven

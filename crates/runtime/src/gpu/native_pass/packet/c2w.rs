@@ -851,7 +851,7 @@ impl StateInput {
             alpha_to_coverage_reset: allow(Field::AlphaToCoverage),
             line_word: None,
             line_reset: census.map_or(traced_family, |census| census.raw_reset(0x282) == Some(LINE_WIDTH_RESET)),
-            streamout_inactive: false, // T2 must account for opcode 0x34 and shader writes.
+            streamout_inactive: false, // Filled only by the issue-time target proof.
             clear_free: false, // Ordered clears require a native rendering proof.
         })
     }
@@ -1017,6 +1017,8 @@ impl<'a> Part<'a> {
     fn build_states(&self, out: &mut Vec<Result<PendingState, Refusal>>, record: &SealRecord, census: Option<Summary>) {
         out.clear();
         let seal = &record.need;
+        let streamout_inactive = self.view.member(self.ordinals.start).is_some_and(|first|
+            record.target_candidate.as_ref().is_ok_and(|targets| targets.complete_at(self.walk.epoch, first.draw).is_ok()));
         let mut last = None;
         let tunes_active = crate::gpu::exec::draw::state_tunes_active() || crate::gpu::tune::stencil_export() == 1;
         for ordinal in self.ordinals.clone() {
@@ -1025,6 +1027,7 @@ impl<'a> Part<'a> {
             let Some(run) = self.view.run_of(member) else { out.push(Err(Refusal::MemberUnsettled)); last = None; continue; };
             if last != Some(at) {
                 let state = StateInput::from_run(self.walk, run, member.draw, &record.open, tunes_active, census).map(|mut input| {
+                    input.streamout_inactive = streamout_inactive;
                     if let Some(segment) = u32::try_from(at).ok().filter(|&at| seal.status.is_ok() && at < seal.runs)
                         .and_then(|at| segment_of(&seal.segments, at))
                     {

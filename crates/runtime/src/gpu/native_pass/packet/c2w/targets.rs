@@ -26,6 +26,7 @@ pub(crate) enum TargetFact { None, Ranges(Range<u64>) }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Targets {
     facts: [Option<TargetFact>; TargetKind::ALL.len()],
+    preserves_streamout_disable: bool,
 }
 
 impl Targets {
@@ -34,6 +35,20 @@ impl Targets {
     pub(super) fn require_complete(&self) -> Result<(), TargetRefusal> {
         // The only issue-dependent fact at this cut is TG2's streamout proof.
         self.complete().then_some(()).ok_or(StreamoutUnproven)
+    }
+
+    /// An issuing draw must own this exact census cut. Later members can
+    /// inherit the disable only through the checked packet span.
+    pub(super) fn complete_at(&self, epoch: u64, at: u64) -> Result<Self, TargetRefusal> {
+        self.complete_streamout(crate::gpu::native_pass::setters::streamout_at(epoch, at))
+    }
+
+    fn complete_streamout(&self, disabled_at_issue: bool) -> Result<Self, TargetRefusal> {
+        if !disabled_at_issue || !self.preserves_streamout_disable { return Err(StreamoutUnproven); }
+        let mut targets = self.clone();
+        targets.facts[TargetKind::Streamout as usize] = Some(TargetFact::None);
+        targets.require_complete()?;
+        Ok(targets)
     }
 
     #[allow(dead_code)] // The key map consumes these ranges once the proof is complete.
@@ -79,10 +94,8 @@ impl TargetRefusal {
 use TargetRefusal::*;
 
 #[allow(dead_code, private_interfaces)] // The key map needs a complete proof.
-pub(crate) fn draw_targets(walk: &Walk, bind: Option<&BindTargets>, packets: Option<&PacketSeal>) -> Result<Targets, TargetRefusal> {
-    let candidate = seal_targets(walk, bind, packets)?;
-    candidate.require_complete()?;
-    Ok(candidate)
+pub(crate) fn draw_targets(walk: &Walk, bind: Option<&BindTargets>, packets: Option<&PacketSeal>, at: u64) -> Result<Targets, TargetRefusal> {
+    seal_targets(walk, bind, packets)?.complete_at(walk.epoch, at)
 }
 
 pub(super) fn seal_targets(walk: &Walk, bind: Option<&BindTargets>, packets: Option<&PacketSeal>) -> Result<Targets, TargetRefusal> {
@@ -148,21 +161,23 @@ fn sealed_targets(pass: PassSlot, bind: &BindTargets, packets: Option<&PacketSea
     if stencil_aspect != (stencil != 0) || u8::from(stencil_aspect) != owner.stencil_present {
         return Err(StencilWriteUnread);
     }
-    prove_modes(packets.ok_or(RingUnproven)?, draws, stencil_aspect)?;
+    let preserves_streamout_disable = prove_modes(packets.ok_or(RingUnproven)?, draws, stencil_aspect)?;
 
     let mut facts = [const { Some(TargetFact::None) }; TargetKind::ALL.len()];
     facts[TargetKind::Depth as usize] = Some(TargetFact::Ranges(depth));
     facts[TargetKind::Htile as usize] = Some(htile);
     facts[TargetKind::Streamout as usize] = None;
-    Ok(Targets { facts })
+    Ok(Targets { facts, preserves_streamout_disable })
 }
 
 /// Proof starts with unknown words. Accept only literal, unconditional context writes
 /// and packets whose effects on these registers are known. An inherited state is a gap.
-fn prove_modes(packets: &PacketSeal, draws: usize, stencil: bool) -> Result<(), TargetRefusal> {
+fn prove_modes(packets: &PacketSeal, draws: usize, stencil: bool) -> Result<bool, TargetRefusal> {
+    use crate::gpu::native_pass::setters::STREAMOUT_REGISTERS;
     const REGISTERS: [u32; 5] = [0x000, 0x200, 0x10b, 0x290, 0x2d5];
     let mut words = [None; REGISTERS.len()];
     let mut seen = 0;
+    let mut preserves_streamout_disable = true;
     for (_, packet) in (0..).map_while(|ordinal| packets.packet(ordinal)) {
         let [header, payload @ ..] = packet else { return Err(RingUnproven); };
         if header & 0xc000_00ff != 0xc000_0000 { return Err(RingUnproven); }
@@ -171,6 +186,11 @@ fn prove_modes(packets: &PacketSeal, draws: usize, stencil: bool) -> Result<(), 
                 let [first, values @ ..] = payload else { return Err(RingUnproven); };
                 if values.is_empty() || first.checked_add(values.len() as u32).is_none_or(|end| end > 0x2000) {
                     return Err(RingUnproven);
+                }
+                for index in STREAMOUT_REGISTERS {
+                    if index.checked_sub(*first).and_then(|i| values.get(i as usize)).is_some_and(|&word| word != 0) {
+                        preserves_streamout_disable = false;
+                    }
                 }
                 for (index, word) in REGISTERS.into_iter().zip(&mut words) {
                     if let Some(value) = index.checked_sub(*first).and_then(|i| values.get(i as usize)) {
@@ -200,7 +220,7 @@ fn prove_modes(packets: &PacketSeal, draws: usize, stencil: bool) -> Result<(), 
         }
     }
     if seen == 0 || seen != draws { return Err(RingUnproven); }
-    Ok(())
+    Ok(preserves_streamout_disable)
 }
 
 // Context indices in the gfx10 depth register image. Both Z bases are checked
@@ -360,8 +380,11 @@ mod tests {
         let (pass, owner) = bind(1024, 1024, 80, true);
         let targets = sealed_targets(pass, &owner, Some(&packets), 1).unwrap();
         assert!(!targets.complete());
-        let mut complete = targets.clone();
-        complete.facts[TargetKind::Streamout as usize] = Some(TargetFact::None);
+        assert_eq!(targets.complete_at(7, 0x1000), Err(StreamoutUnproven));
+        let complete = targets.complete_streamout(true).unwrap();
+        assert_eq!(complete.facts[TargetKind::Streamout as usize], Some(TargetFact::None));
+        let with_enable = Targets { preserves_streamout_disable: false, ..targets.clone() };
+        assert_eq!(with_enable.complete_streamout(true), Err(StreamoutUnproven));
         assert!(complete.complete());
         for kind in TargetKind::ALL {
             let mut missing = complete.clone();
@@ -377,8 +400,8 @@ mod tests {
         assert_eq!(target.intervals().collect::<Vec<_>>(), [(TargetKind::Depth, 0x10000..0xf10000)]);
         assert_eq!(range(0xf10000, 4, TargetLayoutUnknown).unwrap().start, target.intervals().next().unwrap().1.end);
         let walk = Walk { count: 1, values: super::super::OpenValues { pass: Ok(pass), ..Default::default() }, ..Default::default() };
-        assert_eq!(draw_targets(&walk, Some(&owner), Some(&packets)), Err(StreamoutUnproven));
-        assert_eq!(draw_targets(&walk, None, Some(&packets)), Err(TargetRecordUnread));
+        assert_eq!(draw_targets(&walk, Some(&owner), Some(&packets), 0x1000), Err(StreamoutUnproven));
+        assert_eq!(draw_targets(&walk, None, Some(&packets), 0x1000), Err(TargetRecordUnread));
         owner.dims[0] = 2;
         assert_eq!(sealed_targets(pass, &owner, Some(&packets), 1), Err(TargetLayoutUnknown));
         owner.dims[0] = 1;
@@ -390,6 +413,70 @@ mod tests {
         assert_eq!(sealed_targets(pass, &owner, Some(&packets), 1), Err(TargetMetaUnproven));
         pass.colours[7] = 1;
         assert_eq!(sealed_targets(pass, &owner, Some(&packets), 1), Err(ColourTargetUnread));
+    }
+
+    #[test]
+    fn c2w_tg2_streamout_requires_a_current_cut_and_preserves_cost_when_unarmed() {
+        use crate::gpu::native_pass::setters;
+        const CHILD: &str = "NPASS_STREAMOUT_FIXTURE";
+        if std::env::var_os(CHILD).is_none() {
+            let module = module_path!().split_once("::").unwrap().1;
+            let test = format!("{module}::c2w_tg2_streamout_requires_a_current_cut_and_preserves_cost_when_unarmed");
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", &test, "--nocapture"]).env(CHILD, "1")
+                .env("DS_NATIVE_PASS_HOOKS", "1").env("DS_NATIVE_PASS", "0").output().unwrap();
+            assert!(output.status.success(), "{}\n{}", String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr));
+            return;
+        }
+
+        const EPOCH: u64 = 7;
+        const AT: u64 = 0x1000;
+        let (pass, owner) = bind(1024, 1024, 80, true);
+        let safe = packets([modes(0, 0), DRAW.to_vec()].concat());
+        let enabled = packets([modes(0, 0), set(0x2e5, 1).to_vec(), DRAW.to_vec()].concat());
+        let safe = sealed_targets(pass, &owner, Some(&safe), 1).unwrap();
+        let enabled = sealed_targets(pass, &owner, Some(&enabled), 1).unwrap();
+        setters::cut(EPOCH, 200, 200, 208);
+        {
+            let _recording = setters::streamout_scope();
+            {
+                let _packet = setters::streamout_packet(op::SET_CONTEXT_REG, 0xc002_6900, AT - 16);
+                setters::streamout_write(crate::gpu::cp::Space::Ctx, 0x2e5, Some(0));
+                setters::streamout_write(crate::gpu::cp::Space::Ctx, 0x2e6, Some(0));
+            }
+            {
+                let _draw = setters::streamout_packet(op::DRAW_INDEX_INDIRECT, DRAW[0], AT);
+                let complete = safe.complete_at(EPOCH, AT).unwrap();
+                assert_eq!(complete.facts[TargetKind::Streamout as usize], Some(TargetFact::None));
+                assert_eq!(enabled.complete_at(EPOCH, AT), Err(StreamoutUnproven));
+                assert_eq!(safe.complete_at(EPOCH + 1, AT), Err(StreamoutUnproven));
+                assert_eq!(safe.complete_at(EPOCH, AT + 4), Err(StreamoutUnproven));
+            }
+            assert_eq!(safe.complete_at(EPOCH, AT), Err(StreamoutUnproven));
+            for _ in 0..2 {
+                let _update = setters::streamout_packet(0x34, 0xc000_3400, AT);
+            }
+            let _draw = setters::streamout_packet(op::DRAW_INDEX_INDIRECT, DRAW[0], AT);
+            assert_eq!(safe.complete_at(EPOCH, AT), Err(StreamoutUnproven));
+        }
+        setters::cut(EPOCH, 208, 200, 208);
+        let _update = setters::streamout_packet(0x34, 0xc000_3400, AT);
+        let mut row = String::new();
+        setters::render_streamout_cost(&mut row, "A", EPOCH);
+        assert!(row.starts_with("NPASS STREAMOUT_CENSUS_COST label=A calls=7 "), "{row}");
+        assert!(row.ends_with(" opcode_34=2\n"), "{row}");
+
+        let _recording = setters::streamout_scope();
+        {
+            let _packet = setters::streamout_packet(op::SET_CONTEXT_REG, 0xc002_6901, AT - 16);
+            setters::cut(EPOCH + 1, 300, 300, 308);
+            setters::streamout_write(crate::gpu::cp::Space::Ctx, 0x2e5, Some(0));
+            setters::streamout_write(crate::gpu::cp::Space::Ctx, 0x2e6, Some(0));
+        }
+        let _draw = setters::streamout_packet(op::DRAW_INDEX_INDIRECT, DRAW[0], AT);
+        assert_eq!(safe.complete_at(EPOCH + 1, AT), Err(StreamoutUnproven));
+        setters::streamout_stop();
     }
 
     #[test]
@@ -427,7 +514,7 @@ mod tests {
         let stencil = |render, control| [set(0, render), set(0x200, control), set(0x10b, 0)].concat();
         for (render, control, want) in [(0, 0x0070_0781, Ok(())), (2, 0, Err(StencilWriteUnread)), (0, 1, Err(StencilWriteUnread))] {
             let packets = packets([modes(0, 0), stencil(render, control), DRAW.to_vec()].concat());
-            assert_eq!(prove_modes(&packets, 1, true), want);
+            assert_eq!(prove_modes(&packets, 1, true).map(|_| ()), want);
         }
         let safe = [modes(0, 0), DRAW.to_vec()].concat();
         assert_eq!(prove_modes(&packets(safe.clone()), 1, true), Err(StencilWriteUnread));

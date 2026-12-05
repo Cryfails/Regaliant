@@ -11189,7 +11189,7 @@ impl Cp {
             // acquire (titles synchronize with those or RELEASE_MEM first).
             op::WRITE_DATA => self.write_data::<STREAMOUT>(n, p),
             op::COPY_DATA => self.copy_data::<STREAMOUT>(p),
-            op::DMA_DATA => self.dma_data(p),
+            op::DMA_DATA => self.dma_data::<STREAMOUT>(p),
             op::RELEASE_MEM => self.release_mem(p),
             op::WAIT_REG_MEM => {
                 if !super::tune::lazy_wait_submit() && self.held.is_none() {
@@ -11297,6 +11297,7 @@ impl Cp {
             return;
         }
         if !valid(a, 8 * n as u64) {
+            if STREAMOUT { super::native_pass::setters::streamout_gap(); }
             crate::error!("gpu[{}]: register pairs at {a:#x} ({n}) outside guest memory", self.name);
             return;
         }
@@ -11466,7 +11467,9 @@ impl Cp {
         let wide = (c >> 16) & 1 != 0;
         let src_v = addr64(p(1), p(2));
         let dst_a = addr64(p(3), p(4));
+        if STREAMOUT && dst == 0 && wide { super::native_pass::setters::streamout_gap(); }
         if matches!(src, 1 | 2) && !valid(src_v, 8) {
+            if STREAMOUT && dst == 0 { super::native_pass::setters::streamout_address(dst_a as u32, None); }
             crate::error!("gpu[{}]: COPY_DATA from {src_v:#x} outside guest memory", self.name);
             return;
         }
@@ -11530,7 +11533,7 @@ impl Cp {
         }
     }
 
-    fn dma_data(&mut self, p: &dyn Fn(u64) -> u32) {
+    fn dma_data<const STREAMOUT: bool>(&mut self, p: &dyn Fn(u64) -> u32) {
         let c1 = p(0);
         let c6 = p(5);
         let src_sel = (c1 >> 29) & 3;
@@ -11546,6 +11549,7 @@ impl Cp {
             return;
         }
         if dst_sel == 1 || das {
+            if STREAMOUT && das { super::native_pass::setters::streamout_gap(); }
             self.note("DMA_DATA to GDS/registers ignored");
             return;
         }

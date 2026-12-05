@@ -288,7 +288,7 @@ impl StreamoutEvidence {
             None => self.coverage_gap(),
         }
         if self.disabled == [true; 2] && self.coverage_start.is_none() && !self.gap {
-            self.coverage_start = Some(cut);
+            self.coverage_start = Some(self.through);
         }
     }
 
@@ -328,7 +328,7 @@ static STREAMOUT_COST: [CostShard; STREAMOUT_SHARDS] = [const {
 
 thread_local! {
     static STREAMOUT: RefCell<Option<StreamoutEvidence>> = const { RefCell::new(None) };
-    static STREAMOUT_DRAW: Cell<Option<(u64, u64, u64)>> = const { Cell::new(None) };
+    static STREAMOUT_STAMP: Cell<Option<StreamoutStamp>> = const { Cell::new(None) };
     static COST_SHARD: usize = NEXT_SHARD.fetch_add(1, Relaxed) as usize % STREAMOUT_SHARDS;
 }
 
@@ -370,26 +370,33 @@ fn measure_streamout<T>(opcode_34: bool, observe: impl FnOnce(u64, &mut Streamou
     Some(result)
 }
 
-pub(in crate::gpu) struct StreamoutPacket(Option<(u64, u64, u64)>);
+#[derive(Clone, Copy)]
+struct StreamoutStamp {
+    epoch: u64,
+    cut: u64,
+    draw: Option<u64>,
+}
+
+pub(in crate::gpu) struct StreamoutPacket(Option<StreamoutStamp>);
 
 pub(in crate::gpu) fn streamout_packet(opcode: u32, header: u32, at: u64) -> StreamoutPacket {
-    let draw = measure_streamout(opcode == STREAMOUT_BUFFER_UPDATE, |epoch, state| {
+    let stamp = measure_streamout(opcode == STREAMOUT_BUFFER_UPDATE, |epoch, state| {
         if header & 1 != 0 || !streamout_accounted(opcode) { state.coverage_gap(); }
         state.settled_packet(state.through + 1, opcode, []);
-        (opcode == op::DRAW_INDEX_INDIRECT && state.streamout_none(epoch, state.through).is_ok())
-            .then_some((epoch, at, state.through))
-    }).flatten();
-    StreamoutPacket(STREAMOUT_DRAW.replace(draw))
+        let draw = (opcode == op::DRAW_INDEX_INDIRECT).then_some(at);
+        StreamoutStamp { epoch, cut: state.through, draw }
+    });
+    StreamoutPacket(STREAMOUT_STAMP.replace(stamp))
 }
 
 impl Drop for StreamoutPacket {
-    fn drop(&mut self) { STREAMOUT_DRAW.set(self.0); }
+    fn drop(&mut self) { STREAMOUT_STAMP.set(self.0); }
 }
 
 pub(super) fn streamout_at(epoch: u64, at: u64) -> bool {
-    let Some((draw_epoch, draw_at, cut)) = STREAMOUT_DRAW.get() else { return false; };
-    epoch == draw_epoch && at == draw_at && STREAMOUT_ACTIVE.load(Acquire) == epoch
-        && STREAMOUT.with_borrow(|state| state.as_ref().is_some_and(|state| state.streamout_none(epoch, cut).is_ok()))
+    let Some(stamp) = STREAMOUT_STAMP.get() else { return false; };
+    epoch == stamp.epoch && stamp.draw == Some(at) && STREAMOUT_ACTIVE.load(Acquire) == epoch
+        && STREAMOUT.with_borrow(|state| state.as_ref().is_some_and(|state| state.streamout_none(epoch, stamp.cut).is_ok()))
 }
 
 pub(in crate::gpu) fn streamout_gap() {
@@ -399,7 +406,13 @@ pub(in crate::gpu) fn streamout_gap() {
 #[inline]
 pub(in crate::gpu) fn streamout_write(space: Space, register: u32, game_value: Option<u32>) {
     if space == Space::Ctx && STREAMOUT_REGISTERS.contains(&register) {
-        measure_streamout(false, |_, state| state.write(StreamoutWrite { space, register, game_value }));
+        measure_streamout(false, |epoch, state| {
+            // A packet can start before FIRST and finish inside the window.
+            // Its writes cannot establish coverage without its header and cut.
+            let game_value = STREAMOUT_STAMP.get().filter(|stamp| stamp.epoch == epoch && stamp.cut == state.through)
+                .and(game_value);
+            state.write(StreamoutWrite { space, register, game_value });
+        });
     }
 }
 

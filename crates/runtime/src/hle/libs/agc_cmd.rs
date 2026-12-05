@@ -1108,9 +1108,50 @@ const INDEXED_WITNESS_BITS: u32 = crate::gpu::native_pass::WITNESSES | crate::gp
 const INDEXED_ENTRY_BITS: u32 = INDEXED_WITNESS_BITS | crate::gpu::native_pass::PACKET_WALKS | crate::gpu::native_pass::OLDCORE_WALKS;
 const _: () = assert!(crate::gpu::native_pass::PACKET_WALKS > INDEXED_WITNESS_BITS);
 const _: () = assert!(crate::gpu::native_pass::OLDCORE_WALKS > INDEXED_WITNESS_BITS);
-#[unsafe(naked)]
-unsafe extern "sysv64" fn draw_index_indirect_entry(_: u64, _: u32, _: u64) -> u64 {
-    std::arch::naked_asm!(
+// The startup registry chooses these wrappers only for the Spot capture.
+// Take the guard before calling the writer because a buffer rollover can
+// call back into the title.
+macro_rules! spot_draw_imports {
+    ($(fn $spot:ident => $normal:ident ($cb:ident $(, $arg:ident : $ty:ty)*);)*) => {
+        $(
+            unsafe extern "sysv64" fn $spot($cb: u64 $(, $arg: $ty)*) -> u64 {
+                let finish = crate::gpu::native_pass::spotcap::take_guard($cb);
+                // The guest supplies the same arguments and obeys the original import's contract.
+                let packet = unsafe { $normal($cb $(, $arg)*) };
+                finish(packet);
+                packet
+            }
+        )*
+
+        fn register_spot_draw_imports(r: &mut Registry) {
+            $(r.func("libSceAgc", stringify!($normal), $spot as *const () as u64);)*
+            r.func("libSceAgc", "sceAgcDcbDrawIndexIndirect", spot_index_indirect_entry as *const () as u64);
+        }
+    };
+}
+spot_draw_imports! {
+    fn spot_index => sceAgcDcbDrawIndex(cb, count: u32, addr: u64, modifier: u64);
+    fn spot_auto => sceAgcDcbDrawIndexAuto(cb, count: u32, modifier: u64);
+    fn spot_offset => sceAgcDcbDrawIndexOffset(cb, offset: u32, count: u32, modifier: u64);
+    fn spot_indirect => sceAgcDcbDrawIndirect(cb, offset: u32, modifier: u64);
+    fn spot_indirect_multi => sceAgcDcbDrawIndirectMulti(cb, offset: u32, from_memory: u32, count: u32, count_addr: u64, stride: u32, modifier: u64);
+    fn spot_index_indirect_multi => sceAgcDcbDrawIndexIndirectMulti(cb, offset: u32, from_memory: u32, count: u32, count_addr: u64, stride: u32, modifier: u64);
+    fn spot_index_multi_instanced => sceAgcDcbDrawIndexMultiInstanced(cb, count: u32, addr: u64, ids: u64, instances: u32, modifier: u64);
+    fn spot_index_indirect => sceAgcDcbDrawIndexIndirect(cb, offset: u32, modifier: u64);
+}
+
+unsafe extern "sysv64" fn spot_index_identified(cb: u64, offset: u32, modifier: u64, bit: u64, frame: u64) -> u64 {
+    let finish = crate::gpu::native_pass::spotcap::take_guard(cb);
+    let packet = unsafe { draw_index_indirect_identified(cb, offset, modifier, bit, frame) };
+    finish(packet);
+    packet
+}
+
+macro_rules! indexed_entry {
+    ($entry:ident, $identified:ident, $original:ident) => {
+        #[unsafe(naked)]
+        unsafe extern "sysv64" fn $entry(_: u64, _: u32, _: u64) -> u64 {
+            std::arch::naked_asm!(
         "mov eax, dword ptr [rip + {gate}]",
         "and eax, {entry_bits}",
         // Either standalone capture bit suffices. The legacy gate requires both witness bits.
@@ -1128,10 +1169,14 @@ unsafe extern "sysv64" fn draw_index_indirect_entry(_: u64, _: u32, _: u64) -> u
         entry_bits = const INDEXED_ENTRY_BITS,
         witnesses = const INDEXED_WITNESS_BITS,
         caller = sym crate::gpu::native_pass::INDEXED_ISSUE_RETURN,
-        identified = sym draw_index_indirect_identified,
-        original = sym sceAgcDcbDrawIndexIndirect,
-    )
+                identified = sym $identified,
+                original = sym $original,
+            )
+        }
+    };
 }
+indexed_entry!(draw_index_indirect_entry, draw_index_indirect_identified, sceAgcDcbDrawIndexIndirect);
+indexed_entry!(spot_index_indirect_entry, spot_index_identified, spot_index_indirect);
 
 fn draw_index_indirect_import() -> unsafe extern "sysv64" fn(u64, u32, u64) -> u64 {
     if crate::gpu::native_pass::requested_at_boot() {
@@ -1183,6 +1228,7 @@ pub fn register(r: &mut Registry) {
         sceAgcDcbGetLodStats, sceAgcDcbGetLodStatsGetSize, sceAgcGetPacketSize, sceAgcGetDataPacketPayloadRange, sceAgcSuspendPoint,
         sceAgcDebugRaiseException,
     ]);
+    if crate::gpu::native_pass::spotcap::requested() { register_spot_draw_imports(r); }
     r.func_nid("libSceAgc", "-KRzWekV120", "-KRzWekV120 (unnamed: set VGT_INDEX_TYPE)", ds_agc_dcb_set_index_type as *const () as u64);
     r.func_nid("libSceAgc", "qj7QZpgr9Uw", "qj7QZpgr9Uw (unnamed: context state operation)", ds_agc_dcb_context_state_op as *const () as u64);
     r.func_nid("libSceAgc", "V++UgBtQhn0", "V++UgBtQhn0 (unnamed: data packet payload address)", ds_agc_get_data_packet_payload_address as *const () as u64);

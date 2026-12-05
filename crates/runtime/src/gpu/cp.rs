@@ -404,6 +404,10 @@ pub fn repeat_ends_line() -> String {
 type SerialPackets = fn(&mut Cp, u64, u32, Option<&mut super::native_pass::handover::Occurrence>);
 type ChunkPackets = fn(&mut Cp, u64, u64, &mut Option<Box<super::par::Splitter>>) -> Option<u64>;
 
+const CAPTURE_NONE: u8 = 0;
+const CAPTURE_A7: u8 = 1;
+const CAPTURE_SPOT: u8 = 2;
+
 struct PacketLoops {
     serial: SerialPackets,
     serial_marked: SerialPackets,
@@ -412,12 +416,12 @@ struct PacketLoops {
 }
 
 impl PacketLoops {
-    const fn new<const A7: bool, const STREAMOUT: bool>() -> Self {
+    const fn new<const CAPTURE: u8, const STREAMOUT: bool>() -> Self {
         Self {
-            serial: if STREAMOUT { Cp::run_body_with_streamout::<false, A7> } else { Cp::run_body::<false, A7, false> },
-            serial_marked: if STREAMOUT { Cp::run_body_with_streamout::<true, A7> } else { Cp::run_body::<true, A7, false> },
-            chunk: if STREAMOUT { Cp::run_chunk_in_with_streamout::<false, A7> } else { Cp::run_chunk_in::<false, A7, false> },
-            chunk_bounded: if STREAMOUT { Cp::run_chunk_in_with_streamout::<true, A7> } else { Cp::run_chunk_in::<true, A7, false> },
+            serial: if STREAMOUT { Cp::run_body_with_streamout::<false, CAPTURE> } else { Cp::run_body::<false, CAPTURE, false> },
+            serial_marked: if STREAMOUT { Cp::run_body_with_streamout::<true, CAPTURE> } else { Cp::run_body::<true, CAPTURE, false> },
+            chunk: if STREAMOUT { Cp::run_chunk_in_with_streamout::<false, CAPTURE> } else { Cp::run_chunk_in::<false, CAPTURE, false> },
+            chunk_bounded: if STREAMOUT { Cp::run_chunk_in_with_streamout::<true, CAPTURE> } else { Cp::run_chunk_in::<true, CAPTURE, false> },
         }
     }
 }
@@ -4014,11 +4018,16 @@ impl Cp {
 
     fn build(name: &str, compute: bool, scout: bool) -> Cp {
         use super::native_pass;
-        let packet_loops = match (native_pass::direct::capture::requested_at_startup(), native_pass::requested_at_boot()) {
-            (false, false) => PacketLoops::new::<false, false>(),
-            (true, false) => PacketLoops::new::<true, false>(),
-            (false, true) => PacketLoops::new::<false, true>(),
-            (true, true) => PacketLoops::new::<true, true>(),
+        let prepared = native_pass::requested_at_boot();
+        let packet_loops = if native_pass::spotcap::requested() {
+            if prepared { PacketLoops::new::<CAPTURE_SPOT, true>() } else { PacketLoops::new::<CAPTURE_SPOT, false>() }
+        } else {
+            match (native_pass::direct::capture::requested_at_startup(), prepared) {
+                (false, false) => PacketLoops::new::<CAPTURE_NONE, false>(),
+                (true, false) => PacketLoops::new::<CAPTURE_A7, false>(),
+                (false, true) => PacketLoops::new::<CAPTURE_NONE, true>(),
+                (true, true) => PacketLoops::new::<CAPTURE_A7, true>(),
+            }
         };
         Cp {
             name: name.to_string(),
@@ -4511,12 +4520,12 @@ impl Cp {
         stopped
     }
 
-    fn run_chunk_in_with_streamout<const BOUNDED: bool, const A7: bool>(&mut self, from: u64, to: u64, split: &mut Option<Box<super::par::Splitter>>) -> Option<u64> {
+    fn run_chunk_in_with_streamout<const BOUNDED: bool, const CAPTURE: u8>(&mut self, from: u64, to: u64, split: &mut Option<Box<super::par::Splitter>>) -> Option<u64> {
         let _streamout = super::native_pass::setters::streamout_scope();
-        self.run_chunk_in::<BOUNDED, A7, true>(from, to, split)
+        self.run_chunk_in::<BOUNDED, CAPTURE, true>(from, to, split)
     }
 
-    fn run_chunk_in<const BOUNDED: bool, const A7: bool, const STREAMOUT: bool>(&mut self, from: u64, to: u64, split: &mut Option<Box<super::par::Splitter>>) -> Option<u64> {
+    fn run_chunk_in<const BOUNDED: bool, const CAPTURE: u8, const STREAMOUT: bool>(&mut self, from: u64, to: u64, split: &mut Option<Box<super::par::Splitter>>) -> Option<u64> {
         use super::native_pass::{packet, rres_w};
         let w_chunk = rres_w::chunk(packet::w_epoch(), to);
         let mut f = Fetched::new(from, 0);
@@ -4706,9 +4715,9 @@ impl Cp {
                 self.compile_ctx.set(Some((f.base, next, to, f.checked, None)));
             }
             let flow = if STREAMOUT {
-                self.packet_with_streamout::<A7>(opcode, h, cur, n, &p, to)
+                self.packet_with_streamout::<CAPTURE>(opcode, h, cur, n, &p, to)
             } else {
-                self.packet::<A7, false>(opcode, h, cur, n, &p, to)
+                self.packet::<CAPTURE, false>(opcode, h, cur, n, &p, to)
             };
             if self.rcs_cls {
                 super::native_pass::price::packet_end(opcode, command);
@@ -9609,8 +9618,8 @@ impl Cp {
     /// enable; count; count address lo/hi; stride; initiator. Each draw gets
     /// its base vertex, start instance and draw index in the user SGPRs the
     /// packet names. Returns the outcome summary.
-    fn draw_indirect_multi(&mut self, indexed: bool, p: &dyn Fn(u64) -> u32) -> String {
-        if let Some(r) = self.ind_card_multi(indexed, p) {
+    fn draw_indirect_multi(&mut self, indexed: bool, p: &dyn Fn(u64) -> u32, a7: bool) -> String {
+        if let Some(r) = self.ind_card_multi(indexed, p, a7) {
             return r;
         }
         // (A recorder never reads the records on the CPU: the walk planned this draw as read on the
@@ -9719,9 +9728,9 @@ impl Cp {
                 ia_index(w[0], self.index_count, sz);
             }
             let (args, bv, si) = if indexed {
-                (super::exec::DrawArgs { a7: false, count: w[0], instances: w[1], index: Some((self.index_base + w[2] as u64 * sz as u64, sz)), base_vertex: Some(w[3] as i32), first_instance: w[4], base_inst: None, card: None }, w[3], w[4])
+                (super::exec::DrawArgs { a7, count: w[0], instances: w[1], index: Some((self.index_base + w[2] as u64 * sz as u64, sz)), base_vertex: Some(w[3] as i32), first_instance: w[4], base_inst: None, card: None }, w[3], w[4])
             } else {
-                (super::exec::DrawArgs { a7: false, count: w[0], instances: w[1], index: None, base_vertex: Some(w[2] as i32), first_instance: w[3], base_inst: None, card: None }, w[2], w[3])
+                (super::exec::DrawArgs { a7, count: w[0], instances: w[1], index: None, base_vertex: Some(w[2] as i32), first_instance: w[3], base_inst: None, card: None }, w[2], w[3])
             };
             if vtx_loc != 0 {
                 self.set_reg(Space::Sh, vtx_loc, bv);
@@ -9988,14 +9997,14 @@ impl Cp {
             || self.past.as_ref().is_some_and(|past| overlaps(&past.pr))
     }
 
-    fn run_body_with_streamout<const MARKED: bool, const A7: bool>(&mut self, addr: u64, size: u32,
+    fn run_body_with_streamout<const MARKED: bool, const CAPTURE: u8>(&mut self, addr: u64, size: u32,
         handover: Option<&mut super::native_pass::handover::Occurrence>,
     ) {
         let _streamout = super::native_pass::setters::streamout_scope();
-        self.run_body::<MARKED, A7, true>(addr, size, handover);
+        self.run_body::<MARKED, CAPTURE, true>(addr, size, handover);
     }
 
-    fn run_body<const MARKED: bool, const A7: bool, const STREAMOUT: bool>(&mut self, addr: u64, size: u32,
+    fn run_body<const MARKED: bool, const CAPTURE: u8, const STREAMOUT: bool>(&mut self, addr: u64, size: u32,
         mut handover: Option<&mut super::native_pass::handover::Occurrence>,
     ) {
         use super::native_pass::{handover::{HashError, Refusal}, setters};
@@ -10562,9 +10571,9 @@ impl Cp {
             let flow = if whole_live && self.whole.open() && self.whole_suppress(opcode, cur) {
                 Flow::Next
             } else if STREAMOUT {
-                self.packet_with_streamout::<A7>(opcode, h, cur, n, &p, limit)
+                self.packet_with_streamout::<CAPTURE>(opcode, h, cur, n, &p, limit)
             } else {
-                self.packet::<A7, false>(opcode, h, cur, n, &p, limit)
+                self.packet::<CAPTURE, false>(opcode, h, cur, n, &p, limit)
             };
             if rcs_pkt {
                 let command = command || matches!(opcode, op::DRAW_INDEX_INDIRECT_MULTI | op::DRAW_INDIRECT_MULTI);
@@ -10749,13 +10758,13 @@ impl Cp {
     }
 
     #[inline]
-    fn packet_with_streamout<const A7: bool>(&mut self, opcode: u32, h: u32, at: u64, n: u64, p: &dyn Fn(u64) -> u32, to: u64) -> Flow {
+    fn packet_with_streamout<const CAPTURE: u8>(&mut self, opcode: u32, h: u32, at: u64, n: u64, p: &dyn Fn(u64) -> u32, to: u64) -> Flow {
         use super::native_pass::setters;
         let _streamout = setters::streamout_packet(opcode, h, at);
-        self.packet::<A7, true>(opcode, h, at, n, p, to)
+        self.packet::<CAPTURE, true>(opcode, h, at, n, p, to)
     }
 
-    fn packet<const A7: bool, const STREAMOUT: bool>(&mut self, opcode: u32, h: u32, at: u64, n: u64, p: &dyn Fn(u64) -> u32, to: u64) -> Flow {
+    fn packet<const CAPTURE: u8, const STREAMOUT: bool>(&mut self, opcode: u32, h: u32, at: u64, n: u64, p: &dyn Fn(u64) -> u32, to: u64) -> Flow {
         let gate = super::native_pass::GATE.load(Ordering::Relaxed);
         let _native = super::native_pass::witness::begin_packet(gate, opcode, at, n + 1);
         use super::native_pass::packet::{BeginRoute, StopBefore};
@@ -10764,8 +10773,15 @@ impl Cp {
                 || self.stamp_past_at(at),
                 || self.chunk_cmds as usize, || self.reg(Space::Ctx, 0x204))
         } else { (None, BeginRoute::Old) };
-        let a7 = Self::a7_indexed_draw::<A7>(opcode, super::native_pass::direct::capture::enabled);
-        let _capture = if a7 && let Some(draw) = _packet.as_ref() && c2_route != BeginRoute::RetryOld {
+        let spot = if CAPTURE == CAPTURE_SPOT && Self::observe_kind(opcode) == obs::code::kind::DRAW {
+            super::native_pass::spotcap::Scope::begin(at)
+        } else { None };
+        if spot.is_some() { self.repeat_ok = false; }
+        let a7 = if CAPTURE == CAPTURE_SPOT { spot.is_some() } else {
+            CAPTURE == CAPTURE_A7
+                && Self::a7_indexed_draw::<true>(opcode, super::native_pass::direct::capture::enabled)
+        };
+        let _capture = if CAPTURE == CAPTURE_A7 && a7 && let Some(draw) = _packet.as_ref() && c2_route != BeginRoute::RetryOld {
             super::native_pass::direct::capture::CaptureScope::for_draw(at, draw)
         } else { None };
         let (c2_end, stop_before) = match c2_route {
@@ -10993,7 +11009,7 @@ impl Cp {
                 let args = match opcode {
                     op::DRAW_INDIRECT | op::DRAW_INDEX_INDIRECT if multi.is_some() => None,
                     op::DRAW_INDIRECT | op::DRAW_INDEX_INDIRECT if card_single.is_some() => card_single,
-                    op::DRAW_INDEX_AUTO => Some(super::exec::DrawArgs { a7: false, count: p(0), instances, index: None, base_vertex: None, first_instance: 0, base_inst: None, card: None }),
+                    op::DRAW_INDEX_AUTO => Some(super::exec::DrawArgs { a7, count: p(0), instances, index: None, base_vertex: None, first_instance: 0, base_inst: None, card: None }),
                     op::DRAW_INDEX_2 => self.index_size().map(|sz| super::exec::DrawArgs { a7, count: p(3), instances, index: Some((addr64(p(1), p(2)), sz)), base_vertex: None, first_instance: 0, base_inst: None, card: None }),
                     op::DRAW_INDEX_OFFSET_2 => self.index_size().map(|sz| super::exec::DrawArgs { a7, count: p(2), instances, index: Some((self.index_base + p(1) as u64 * sz as u64, sz)), base_vertex: None, first_instance: 0, base_inst: None, card: None }),
                     op::DRAW_INDIRECT | op::DRAW_INDEX_INDIRECT => {
@@ -11048,7 +11064,7 @@ impl Cp {
                             if super::capture::capturing() {
                                 indirect = Some(format!("args {w:?} locs {vtx_loc:#x}/{inst_loc:#x}"));
                             }
-                            Some((super::exec::DrawArgs { a7: false, count: w[0], instances: w[1], index: None, base_vertex: Some(w[2] as i32), first_instance: w[3], base_inst: None, card: None }, w[2], w[3]))
+                            Some((super::exec::DrawArgs { a7, count: w[0], instances: w[1], index: None, base_vertex: Some(w[2] as i32), first_instance: w[3], base_inst: None, card: None }, w[2], w[3]))
                         } else if let Some(w) = (opcode == op::DRAW_INDEX_INDIRECT && valid(a, 20)).then(|| unsafe { [rd32(a), rd32(a + 4), rd32(a + 8), rd32(a + 12), rd32(a + 16)] }).and_then(|w| self.checked_index_args(a, w)) {
                             if native_operands {
                                 // The guard may have reread the record.
@@ -11118,7 +11134,7 @@ impl Cp {
                         })
                     }
                     op::DRAW_INDIRECT_MULTI | op::DRAW_INDEX_INDIRECT_MULTI => {
-                        multi = Some(std::borrow::Cow::Owned(self.draw_indirect_multi(opcode == op::DRAW_INDEX_INDIRECT_MULTI, p)));
+                        multi = Some(std::borrow::Cow::Owned(self.draw_indirect_multi(opcode == op::DRAW_INDEX_INDIRECT_MULTI, p, a7)));
                         None
                     }
                     _ => {
@@ -13942,7 +13958,7 @@ impl Cp {
 
     /// The multi forms on the card: the count from the packet (a draw id register gets the known
     /// value i before each record's draw), or from memory when no draw id is needed. None: IndCpu.
-    fn ind_card_multi(&mut self, indexed: bool, p: &dyn Fn(u64) -> u32) -> Option<String> {
+    fn ind_card_multi(&mut self, indexed: bool, p: &dyn Fn(u64) -> u32, a7: bool) -> Option<String> {
         let (vtx_loc, mut inst_loc, id_loc) = (p(1) & 0xFFFF, p(2) & 0xFFFF, p(3) & 0xFFFF);
         if inst_loc == 0 {
             inst_loc = self.instance_offset_loc();
@@ -13972,7 +13988,7 @@ impl Cp {
         };
         let (index_base, index_count, base_inst) = (self.index_base, self.index_count, (indexed && inst_loc != 0).then(|| (inst_loc - 0x8C) as u16));
         let mk = |record: u64, n: u32, count_addr: u64| super::exec::DrawArgs {
-            a7: false,
+            a7,
             count: 1,
             instances: 1,
             index: indexed.then_some((index_base, sz)),
@@ -14295,7 +14311,7 @@ mod tests {
                 cp.new_submission();
                 assert_eq!(cp.stamp_past(), Past::No);
                 // A register wait exits without entering PastWait or reading a label.
-                let _ = cp.packet::<false, false>(opcode, 0, 0x100, 7, &|_| 0, 0x120);
+                let _ = cp.packet::<CAPTURE_NONE, false>(opcode, 0, 0x100, 7, &|_| 0, 0x120);
                 assert!(cp.past_wait.is_none());
                 cp.chunk_start();
                 cp.sub_index += 1;

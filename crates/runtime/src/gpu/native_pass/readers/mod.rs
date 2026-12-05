@@ -40,6 +40,8 @@ mod state;
 
 pub(crate) use sites::{install_sites, plan_sites, Plan};
 pub(super) use sites::{arm, end, registry, stop, Registry, MAX_EPOCH, MAX_SITES, DEFAULT_OFF, CULL_ON_DISABLES, ORDER_ON_DISABLES, ORDER_ON_CULL_OFF};
+pub(super) use sites::spot_setup_ready;
+pub(super) use shader::spot_programs;
 pub(super) use sites::{capture_registration, render_registration, render_registration_load};
 pub(super) use state::Loss;
 pub(super) use state::{book_counts, fixed_counts, prepare as prepare_book};

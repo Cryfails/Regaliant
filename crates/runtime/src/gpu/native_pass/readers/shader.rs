@@ -852,6 +852,16 @@ fn slot_header(read: &Read<'_>, cb: u64, slot: u8) -> Option<u64> {
     bytes(read, cb, CB_STAGES + u64::from(slot) * STRIDE).map(u64::from_le_bytes)
 }
 
+pub(in crate::gpu::native_pass) fn spot_programs(
+    cb: u64, ptr: &dyn Fn(u64) -> Option<u64>, byte: impl FnOnce(u64) -> Option<u8>,
+) -> [Option<u64>; 2] {
+    let entry = |slot: u8| {
+        let header = ptr(cb + CB_STAGES + u64::from(slot) * STRIDE)?;
+        if header == 0 { Some(0) } else { ptr(header + 0x10) }
+    };
+    [byte(cb + SELECTOR).and_then(|selector| entry(selector | PRIMARY_SLOT)), entry(PIXEL_SLOT)]
+}
+
 fn rebind(before: Option<u64>, prior: Binding, next: Binding) -> Binding {
     match next {
         // The slot update itself skips equal header pointers. A new lifetime

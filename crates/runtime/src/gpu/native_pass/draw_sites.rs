@@ -163,7 +163,7 @@ pub(crate) fn plan(image: &[u8], reserved: &[(u64, usize)]) -> Result<(), (u64, 
 }
 
 fn install_hooks(p: &mut Patcher<'_>, ranges: &[(u64, u64)]) -> Result<Title, (u64, String)> {
-    let hooks = hook_specs();
+    let hooks = if super::spotcap::requested() { spot_hook_specs() } else { hook_specs() };
     p.hook_group(ranges, &hooks)?;
     Ok(Title { base: p.base })
 }
@@ -172,6 +172,13 @@ pub(crate) fn hook_specs() -> [GatedHook; GUARDS.len()] {
     std::array::from_fn(|index| {
         let g = &GUARDS[index];
         guard_hook(g.rva, g.len, index as u32, &GATE, hit)
+    })
+}
+
+fn spot_hook_specs() -> [GatedHook; GUARDS.len()] {
+    std::array::from_fn(|index| {
+        let g = &GUARDS[index];
+        guard_hook(g.rva, g.len, index as u32, super::spotcap::gate(), hit_spot)
     })
 }
 
@@ -330,6 +337,23 @@ extern "sysv64" fn hit(regs: *const u64, guard: u32, gate: u32, _: *const [u8; 1
         });
     }
     std::ptr::null()
+}
+
+extern "sysv64" fn hit_spot(regs: *const u64, guard: u32, _: u32, vectors: *const [u8; 16]) -> *const u64 {
+    const IMPORTS: [&str; 8] = ["DrawIndexAuto", "DrawIndex", "DrawIndexOffset", "DrawIndirect",
+        "DrawIndirectMulti", "DrawIndexIndirectMulti", "DrawIndexIndirect", "DrawIndexMultiInstanced"];
+    const MODIFIER: [usize; 8] = [2, 1, 1, 2, 9, 9, 2, 9];
+    let i = guard as usize;
+    // Spot requires a passing modifier and an AGC packet address.
+    unsafe {
+        if *regs.add(MODIFIER[i]) & 0xe0000000 != 0 {
+            let records = if matches!(i, 4 | 5) { *regs.add(2) as u32 } else { 1 };
+            super::spotcap::guard(*regs.add(7), *regs.add(5),
+                *(entry_rsp(regs) as *const u64), IMPORTS[i], records);
+        }
+    }
+    let e1 = GATE.load(Relaxed);
+    if e1 & FLIP_MASK != 0 { hit(regs, guard, e1, vectors) } else { std::ptr::null() }
 }
 
 fn incremented(old: u64, epoch: u64) -> u64 {

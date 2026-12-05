@@ -15,6 +15,7 @@ pub(crate) mod fault;
 pub(crate) mod direct;
 pub(crate) mod cost;
 pub(crate) mod draw_sites;
+pub(crate) mod spotcap;
 mod game;
 pub(crate) mod handover;
 mod members;
@@ -89,6 +90,7 @@ fn boot_request() -> &'static BootRequest {
                 0
             })),
         };
+        spotcap::requested();
         let prepare = matches!(level, Some(1 | 3)) || std::env::var("DS_NATIVE_PASS_HOOKS").as_deref() == Ok("1");
         crate::hle::libs::fiber::set_boot_diagnostics(prepare);
         BootRequest { level, prepare }

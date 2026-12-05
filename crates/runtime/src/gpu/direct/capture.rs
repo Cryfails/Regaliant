@@ -35,6 +35,7 @@ const CLOSED: u64 = 1 << 63;
 const NO_REQUEST: u8 = 0;
 const INACTIVE: u8 = 1;
 const ARMED: u8 = 2;
+const SPOT_ARMED: u8 = 3;
 static CAPTURE_MODE: AtomicU8 = AtomicU8::new(NO_REQUEST);
 static STATE: OnceLock<Capture> = OnceLock::new();
 static REQUEST: OnceLock<Request> = OnceLock::new();
@@ -325,7 +326,7 @@ thread_local! {
 
 /// Select the capture-capable loops even when capture will activate later.
 pub(in crate::gpu) fn requested_at_startup() -> bool {
-    REQUEST.get().is_some()
+    REQUEST.get().is_some() || super::super::spotcap::requested()
 }
 
 /// None for a boot without capture. A configured session can pause and resume.
@@ -338,6 +339,7 @@ pub(crate) fn registration_capture() -> Option<bool> {
     match CAPTURE_MODE.load(Relaxed) {
         NO_REQUEST => None,
         ARMED => Some(crate::gpu::tune::native_pass() != 0),
+        SPOT_ARMED => Some(true),
         _ => Some(false),
     }
 }
@@ -348,7 +350,11 @@ pub(crate) fn enabled() -> bool {
     if TEST_CAPTURE.with(Cell::get).is_some() {
         return !TEST_CAPTURE_PAUSED.with(Cell::get);
     }
-    CAPTURE_MODE.load(Relaxed) == ARMED && crate::gpu::tune::native_pass() != 0
+    match CAPTURE_MODE.load(Relaxed) {
+        ARMED => crate::gpu::tune::native_pass() != 0,
+        SPOT_ARMED => true,
+        _ => false,
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1156,9 +1162,54 @@ struct RetainedPair {
     push: bool,
 }
 
+/// Whether a Spot pair's program is in the store. `Yes` and `No` are only
+/// printed after a lookup. A store that never loaded is `Unloaded`, and a
+/// pair whose program was never captured was not looked up at all.
+#[derive(Clone, Copy, Debug, Default, Eq, Ord, PartialEq, PartialOrd)]
+pub(in crate::gpu::native_pass) enum StoreState {
+    #[default]
+    Unlooked,
+    Unloaded,
+    Yes,
+    No,
+}
+
+impl StoreState {
+    pub(in crate::gpu::native_pass) fn name(self) -> &'static str {
+        match self {
+            Self::Unlooked => "unlooked",
+            Self::Unloaded => "unloaded",
+            Self::Yes => "yes",
+            Self::No => "no",
+        }
+    }
+}
+
 /// A published immutable pair can move with an executor between workers.
 #[derive(Clone, Copy)]
 pub(in crate::gpu) struct DrawPair(&'static RetainedPair);
+
+impl DrawPair {
+    pub(in crate::gpu::native_pass) fn spot_key(self) -> usize { self.0 as *const RetainedPair as usize }
+
+    pub(in crate::gpu::native_pass) fn spot_identity(self) -> (u64, Option<u64>, Option<u64>, StoreState) {
+        let p = self.0;
+        let key = PairKey { family: Family(0, 0), vs: p.vs.key(), ps: p.ps.as_ref().map(StageSample::key), push: p.push };
+        let captured = STATE.get().and_then(|state| program(state, &key, &Sample { pair: self, draws: 1 }).ok());
+        let id = captured.as_ref().map(Program::id);
+        let store = match captured.zip(id) {
+            None => StoreState::Unlooked,
+            Some((program, id)) => match crate::gpu::vk::try_ctx().and_then(|ctx| ctx.direct.as_ref())
+                .and_then(|device| device.spot_pair_present(id, program))
+            {
+                None => StoreState::Unloaded,
+                Some(true) => StoreState::Yes,
+                Some(false) => StoreState::No,
+            },
+        };
+        (p.vs.hash, p.ps.as_ref().map(|ps| ps.hash), id, store)
+    }
+}
 
 struct Sample {
     pair: DrawPair,
@@ -1256,6 +1307,9 @@ struct CaptureState {
 }
 
 pub(crate) fn configure(existing: impl FnOnce() -> PathBuf, default_store: impl FnOnce() -> PathBuf, miss_input: Option<&Path>) -> Result<(), String> {
+    if super::super::spotcap::requested() {
+        return install_capture(PathBuf::new(), PathBuf::new(), true, SPOT_ARMED);
+    }
     let Some(setting) = std::env::var_os("DS_A7_CAPTURE") else { return Ok(()) };
     if setting == "0" {
         return Ok(());
@@ -1286,6 +1340,10 @@ fn arm(request: &Request) -> Result<(), String> {
     if !request.misses_only && child(&path, "manifest.txt")?.exists() {
         return Err("capture needs a fresh session directory".into());
     }
+    install_capture(path, boot_cache, request.misses_only, ARMED)
+}
+
+fn install_capture(path: PathBuf, boot_cache: PathBuf, misses_only: bool, mode: u8) -> Result<(), String> {
     let state = Capture {
         path,
         boot_cache,
@@ -1299,14 +1357,14 @@ fn arm(request: &Request) -> Result<(), String> {
         associations: Table::new(ASSOCIATION_CAP),
         decoded: Table::new(DECODE_CAP),
         decode_stamps: Table::new(DECODE_CAP),
-        shards: (0..SHARDS).map(|_| UnsafeCell::new(Shard::new())).collect(),
+        shards: (0..if mode == SPOT_ARMED { 0 } else { SHARDS }).map(|_| UnsafeCell::new(Shard::new())).collect(),
         next_shard: AtomicUsize::new(0),
         active: AtomicU64::new(0),
         overflow: AtomicBool::new(false),
-        misses_only: request.misses_only,
+        misses_only,
     };
     STATE.set(state).map_err(|_| "capture already armed")?;
-    CAPTURE_MODE.store(ARMED, Relaxed);
+    CAPTURE_MODE.store(mode, Relaxed);
     Ok(())
 }
 
@@ -1481,20 +1539,32 @@ fn record(shard: &mut Shard, family: Family, pair: DrawPair) -> Result<(), DropR
 
 /// The common receipt for a full indexed draw. Keep its pair even if this
 /// packet has no origin so that an ensuing family repeat can reuse it.
-pub(in crate::gpu) fn accepted_full(vs: &Prepared, ps: Option<&Prepared>, push: bool) -> Option<DrawPair> {
+pub(in crate::gpu) fn accepted_full(
+    vs: &Prepared, ps: Option<&Prepared>, push: bool, batch: impl FnOnce() -> super::super::spotcap::Batch,
+) -> Option<DrawPair> {
     if let Some(packet) = CAPTURE_SCOPE.with(Cell::get) {
         let pair = packet.state.retain(vs, ps, push);
         accepted(pair, RETAIN);
         pair.ok()
     } else {
-        let flight = Capture::enter()?;
-        flight.0.retain(vs, ps, push).ok()
+        let flight = Capture::enter();
+        let pair = flight.as_ref().and_then(|flight| flight.0.retain(vs, ps, push).ok());
+        if spot_armed() { super::super::spotcap::recorded(batch, pair); }
+        pair
     }
 }
 
-pub(in crate::gpu) fn accepted_reuse(a7: bool, pair: Option<DrawPair>) {
+pub(in crate::gpu) fn spot_armed() -> bool { CAPTURE_MODE.load(Relaxed) == SPOT_ARMED }
+
+pub(in crate::gpu) fn accepted_reuse(
+    a7: bool, pair: Option<DrawPair>, batch: impl FnOnce() -> super::super::spotcap::Batch,
+) {
     if a7 {
-        accepted(pair.ok_or(DropReason::Unreadable), REUSE_NONE);
+        if spot_armed() {
+            super::super::spotcap::recorded(batch, pair);
+        } else {
+            accepted(pair.ok_or(DropReason::Unreadable), REUSE_NONE);
+        }
     }
 }
 
@@ -1523,7 +1593,7 @@ pub(super) fn header_hash(p: &Prepared) -> Option<u64> {
 }
 
 pub(super) fn miss(family: Family, vs: &Prepared, ps: Option<&Prepared>, push: bool) {
-    if !enabled() {
+    if !enabled() || spot_armed() {
         return;
     }
     let Some(flight) = Capture::enter() else { return };
@@ -1927,7 +1997,7 @@ mod tests {
         let before = with_diagnostics(Diagnostics::rows);
         assert!(matches!(super::super::store_client::read_registered_stage(0, 0),
             Err(Unformed::RegisteredBytes)));
-        accepted_reuse(false, None);
+        accepted_reuse(false, None, || unreachable!());
         assert_eq!(with_diagnostics(Diagnostics::rows), before);
     }
 
@@ -2117,7 +2187,7 @@ mod tests {
             assert_eq!(state.retain(&missing, None, false).err(), Some(DropReason::Missing));
             assert!(state.associations.used() < state.associations.cells.len());
             let _packet = CaptureScope::open(Capture::enter_state(state).unwrap(), 0, FAMILY);
-            assert!(accepted_full(&missing, None, false).is_none());
+            assert!(accepted_full(&missing, None, false, || unreachable!()).is_none());
         });
         drain(state).unwrap();
         let manifest = Manifest::read(&temp.0).unwrap();
@@ -2662,7 +2732,7 @@ mod tests {
 
     fn full_indexed_draw(state: &'static Capture, stage: &Prepared) -> DrawPair {
         let _packet = CaptureScope::open(Capture::enter_state(state).unwrap(), 0, FAMILY);
-        accepted_full(stage, None, false).expect("full indexed draw retained")
+        accepted_full(stage, None, false, || unreachable!()).expect("full indexed draw retained")
     }
 
     fn check_manifest(path: &Path, expected: u64) {
@@ -2682,7 +2752,7 @@ mod tests {
         let repeat = Repeat::new(Selection::UNKNOWN, 0, 2, vk::Buffer::null(), 0, Some(pair));
         {
             let _packet = CaptureScope::open(Capture::enter_state(state).unwrap(), 0, FAMILY);
-            repeat.capture_emitted(true);
+            repeat.capture_emitted(true, || unreachable!());
         }
         drain(state).unwrap();
         check_manifest(&temp.0, 2);
@@ -2698,7 +2768,7 @@ mod tests {
         let args = DrawArgs::card_single(true, card, Some((0x3000, 2)), Some(2));
         {
             let _packet = CaptureScope::open(Capture::enter_state(state).unwrap(), 0, FAMILY);
-            repeat.capture_emitted(args.a7);
+            repeat.capture_emitted(args.a7, || unreachable!());
         }
         drain(state).unwrap();
         check_manifest(&temp.0, 2);
@@ -2839,7 +2909,7 @@ mod tests {
             ps.stage = rdna::translate::Stage::Fragment;
             state.insert_association(((ps_addr, registration), ps.code_hash)).unwrap();
             let _packet = CaptureScope::open(Capture::enter_state(state).unwrap(), 0, FAMILY);
-            assert!(accepted_full(&vs, Some(&ps), false).is_some());
+            assert!(accepted_full(&vs, Some(&ps), false, || unreachable!()).is_some());
         }
         let shard = unsafe { &*state.shards[0].get() };
         let draws = (PROBE + 1) as u64;
@@ -2857,8 +2927,8 @@ mod tests {
         let (state, stage) = fixture(&temp.0);
         // The capture exists but this thread entered none (DS_A7_CAPTURE is unset in a game
         // that does not capture): the draw hooks find no scope and record nothing.
-        assert!(accepted_full(&stage, None, false).is_none());
-        accepted_reuse(true, None);
+        assert!(accepted_full(&stage, None, false, || unreachable!()).is_none());
+        accepted_reuse(true, None, || unreachable!());
         let shard = unsafe { &*state.shards[0].get() };
         assert_eq!((shard.pairs.iter().flatten().count(), shard.counts.iter().flatten().count()), (0, 0));
     }

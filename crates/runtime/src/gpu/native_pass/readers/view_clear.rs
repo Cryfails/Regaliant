@@ -382,6 +382,13 @@ fn clip_pop(args: &HookArgs<'_>, capture: &Capture<State>) -> Result<(), Capture
     })
 }
 
+pub(super) fn spot_depth_bound(encoder: u64) -> Option<bool> {
+    let mut bytes = [0; 8];
+    crate::mem::copy_checked_diagnostic(at(encoder, 0xa0)?, &mut bytes,
+        crate::mem::MAP_GEN.load(std::sync::atomic::Ordering::Acquire))?;
+    Some(u64::from_le_bytes(bytes) != 0)
+}
+
 fn lane(vector: [u8; 16], index: usize) -> u32 {
     dword(&vector, index)
 }

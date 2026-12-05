@@ -191,6 +191,7 @@ pub(crate) fn reset() -> Result<(), &'static str> {
     cost::stop_diversions();
     super::statefn::stop();
     draw_sites::stop();
+    super::spotcap::stop();
     super::span::fam2::rows::stop();
     readers::stop();
     super::order::stop();
@@ -565,6 +566,7 @@ fn arm_window<'a>(
         return Err("clip_stamp_replay");
     }
     require_hooks(options)?;
+    super::spotcap::require_hooks()?;
     if label == "W2" && tune::draw_repeat() { return Err("npass arm W2 requires draw_repeat=0"); }
     let oldcore_only = options.oldcore_time != oldcore::Mode::Off;
     if oldcore_only && (!tune::draw_repeat() || intervals != LONG_INTERVALS
@@ -717,6 +719,7 @@ fn arm_window<'a>(
             clip_image, viewport_image, options.clip_hooks);
     }
     readers::arm(epoch, reader_capture && level == 1, level == 1 && !packet_only && !oldcore_only, reader_disables);
+    super::spotcap::arm(epoch);
     if draw_sites {
         draw_sites::arm(epoch);
     }
@@ -973,6 +976,7 @@ pub(in crate::gpu) fn capture_cut(sequence: u64) {
     }
     let first = FIRST.load(Ordering::Relaxed);
     draw_sites::cut(epoch & EPOCH_NUMBER, sequence, first, last);
+    super::spotcap::cut(epoch & EPOCH_NUMBER, sequence, first, last);
     super::setters::cut(epoch & EPOCH_NUMBER, sequence, first, last);
     let _cost = TickPair::start(Group::FlipCut);
     oldcore::cut_cpu(sequence, first, last);
@@ -1051,6 +1055,7 @@ pub(crate) fn report(explicit: bool) -> Result<(), &'static str> {
         cost::stop_diversions();
         super::statefn::stop();
         draw_sites::stop();
+        super::spotcap::stop();
         super::span::fam2::rows::stop();
         readers::stop();
         super::order::stop();
@@ -1129,6 +1134,11 @@ pub(crate) fn report(explicit: bool) -> Result<(), &'static str> {
         readers::render_registration(&mut registration, window.label, window.epoch, window.intervals);
         let (header, detail) = result.split_once('\n').expect("NPASS WINDOW header");
         crate::info!("{header}\n{shader_rows}{detail}{hook_rows}{registration}{mem}");
+        if super::spotcap::requested() {
+            let mut rows = String::new();
+            super::spotcap::render(window.epoch, window.label, u64::from(window.options.view.unwrap_or(0)), &mut rows);
+            if !rows.is_empty() { crate::info!("{}", rows.trim_end()); }
+        }
         if window.draw_sites {
             let mut rows = String::new();
             draw_sites::render(window.label, window.epoch, window.intervals, &mut rows);

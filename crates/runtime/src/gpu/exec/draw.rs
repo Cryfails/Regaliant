@@ -347,8 +347,10 @@ impl Repeat {
     }
 
     #[inline]
-    pub(in crate::gpu) fn capture_emitted(&self, a7: bool) {
-        super::super::native_pass::direct::capture::accepted_reuse(a7, self.a7);
+    pub(in crate::gpu) fn capture_emitted(
+        &self, a7: bool, batch: impl FnOnce() -> super::super::native_pass::spotcap::Batch,
+    ) {
+        super::super::native_pass::direct::capture::accepted_reuse(a7, self.a7, batch);
     }
 }
 
@@ -2611,7 +2613,7 @@ impl Exec {
             }
             c.device.cmd_draw_indexed(cmd, count, instances, 0, base_vertex, first_instance);
         }
-        r.capture_emitted(a7);
+        r.capture_emitted(a7, || (self.race_id, self.batch_count));
         if witness {
             self.w_sync_batch();
             w::index_bound(index.0, bytes, ih.0.as_raw(), ih.1);
@@ -2753,7 +2755,7 @@ impl Exec {
                 r.index_off = o;
             }
             self.card_emit(cmd, c, &p, Some(sz));
-            r.capture_emitted(a7);
+            r.capture_emitted(a7, || (self.race_id, self.batch_count));
             self.record_inherited_draw(index, crate::gpu::native_pass::witness::lower_draw::Path::RepeatCard);
             if obs::history(obs::group::LOWER) {
                 let args = DrawArgs { a7: false, count: 0, instances: 0, index, base_vertex: None, first_instance: 0, base_inst: None, card: Some(*c) };
@@ -4636,6 +4638,9 @@ impl Exec {
                     if only_depth { old::boundary(OldSegment::Emit); }
                     c.device.cmd_clear_attachments(cmd, &[ca], &[vk::ClearRect { rect: sc, base_array_layer: 0, layer_count: 1 }]);
                     if only_depth {
+                        if a.a7 && super::super::native_pass::direct::capture::spot_armed() {
+                            super::super::native_pass::spotcap::recorded(|| (self.race_id, self.batch_count), None);
+                        }
                         np::Batch::record_old(&mut self.native_batch, OldPath::Full);
                         np::Batch::record(&mut self.native_batch, || np::DrawEvidence {
                             target0: depth.as_ref().map(|target| target.key.base), clear_substitution: true,
@@ -4954,11 +4959,16 @@ impl Exec {
                 }
             }
             }
-            if a.a7 && a.index.is_some() && !rect && (class != 2 || ps.as_ref().is_none_or(|p| p.tr.out.bary_gs.is_none())) {
-                a7_pair = super::super::native_pass::direct::capture::accepted_full(&vs, ps.as_ref(), fixed.pipe.push);
+            if a.a7 && (a.index.is_some() && !rect && (class != 2 || ps.as_ref().is_none_or(|p| p.tr.out.bary_gs.is_none()))
+                || crate::gpu::native_pass::spotcap::scoped())
+            {
+                a7_pair = super::super::native_pass::direct::capture::accepted_full(
+                    &vs, ps.as_ref(), fixed.pipe.push, || (self.race_id, self.batch_count),
+                );
                 if run_index.is_some() {
                     if let Some(run) = &mut self.draw_run {
                         run.a7 = a7_pair;
+                        run.a7_tex = super::super::native_pass::spotcap::snapshot();
                     }
                 }
             }
@@ -5244,6 +5254,8 @@ const DRAW_RUN_MAX: u32 = 64;
 /// context state, translations, images and index buffer append to.
 pub(crate) struct DrawRun {
     a7: Option<super::super::native_pass::direct::capture::DrawPair>,
+    /// What the draw that opened the run read at its binds (`DS_SPOTCAP`): appended draws read the same.
+    a7_tex: Option<std::sync::Arc<super::super::native_pass::spotcap::TexReceipt>>,
     observe_first: obs::signature::Selection,
     batch: u64,
     /// `cmd_uses` right after it (or its last append) was recorded; `fresh`
@@ -5275,22 +5287,23 @@ impl DrawRun {
     #[inline]
     unsafe fn accept_append(
         n: &mut u32, count: *mut u32, a7: bool, pair: Option<super::super::native_pass::direct::capture::DrawPair>,
+        batch: impl FnOnce() -> super::super::native_pass::spotcap::Batch,
     ) {
         *n += 1;
         unsafe { count.write(*n) };
-        super::super::native_pass::direct::capture::accepted_reuse(a7, pair);
+        super::super::native_pass::direct::capture::accepted_reuse(a7, pair, batch);
     }
 
     #[cfg(test)]
     pub(in crate::gpu) fn append_fixture(a7: super::super::native_pass::direct::capture::DrawPair) {
         let mut count = 1;
         let mut run = Self {
-            a7: Some(a7), observe_first: obs::signature::Selection::UNKNOWN, batch: 0, uses: 0,
+            a7: Some(a7), a7_tex: None, observe_first: obs::signature::Selection::UNKNOWN, batch: 0, uses: 0,
             fresh: false, ring: vk::Buffer::null(), ps_ring: vk::Buffer::null(), count: &mut count, args: std::ptr::null_mut(),
             table: std::ptr::null_mut(), n: 1, max: 2, index: Some((vk::Buffer::null(), 2, 0)),
             appendable: true, gpu: None, seq: 0,
         };
-        unsafe { Self::accept_append(&mut run.n, run.count, true, run.a7) };
+        unsafe { Self::accept_append(&mut run.n, run.count, true, run.a7, || unreachable!()) };
         assert_eq!(count, 2);
     }
 }
@@ -5559,6 +5572,7 @@ impl Exec {
             }
             self.draw_run = Some(DrawRun {
                 a7: None,
+                a7_tex: None,
                 observe_first: obs::signature::Selection::UNKNOWN,
                 batch: self.batch_count,
                 uses: 0,
@@ -5599,6 +5613,9 @@ impl Exec {
     }
 
     fn draw_gpu_append_to(&mut self, r: &mut DrawRun, cp: &Cp, a: &DrawArgs, vs_addr: u64, ps_addr: u64) -> Result<Option<bool>, String> {
+        if a.a7 && r.a7.is_none() && crate::gpu::native_pass::spotcap::scoped() {
+            return Ok(None);
+        }
         old::boundary(OldSegment::AppendSetup);
         let stats = &super::GPU_DRAW_APPENDS;
         // Step times of appends (`DS_STEP_LAPS`): checks, imports, image
@@ -5775,7 +5792,8 @@ impl Exec {
             let t = r.table.add(rdna::translate::BATCH_DRAW_ENTRY_DWORDS as usize * n);
             t.write((items[0] / 4) as u32);
             t.add(1).write((items[1] / 4) as u32);
-            DrawRun::accept_append(&mut r.n, r.count, a.a7, r.a7);
+            DrawRun::accept_append(&mut r.n, r.count, a.a7, r.a7, || (self.race_id, self.batch_count));
+            if a.a7 { super::super::native_pass::spotcap::reused(r.a7_tex.as_deref()); }
         }
         if r.seq != 0 {
             run_log_note(r.seq, a, first, base_vertex, r.n - 1);

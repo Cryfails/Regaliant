@@ -2129,6 +2129,30 @@ pub fn guest_size(t: &Tsharp) -> Option<u64> {
     tiling::layout(t.sw_mode, el, key.width, key.height, key.levels, is_block(t.format)).map(|l| l.size(key.layers))
 }
 
+/// Where the image cache stands for a sampled T# (Spot capture tool only).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum SpotTexture {
+    /// Resident, uploaded from guest memory, no upload pending.
+    Ready,
+    /// The GPU wrote it (storage binding, render target alias, block copies).
+    GpuWritten,
+    /// No resident image yet.
+    Cold,
+    /// Its upload is left for after the lock or not recorded yet.
+    Uploading,
+    /// The cache lock is held elsewhere (the capture never waits for it).
+    Busy,
+    /// The T#'s format has no image key.
+    Unkeyed,
+}
+
+/// `Images::spot_state` for `t`, without waiting on the cache.
+pub(super) fn spot_texture_state(t: &Tsharp) -> SpotTexture {
+    let Some(key) = Images::key_of(t) else { return SpotTexture::Unkeyed };
+    let Some(guard) = IMAGES.try_lock() else { return SpotTexture::Busy };
+    guard.as_ref().map_or(SpotTexture::Cold, |images| images.spot_state(&key))
+}
+
 pub fn elem_log2(fmt: u16) -> Option<u32> {
     let f = rdna::format::gfx10(fmt)?;
     Some(f.bytes().trailing_zeros())
@@ -7051,6 +7075,20 @@ impl Images {
             Some((k, _)) => !self.map.get(&k).is_some_and(|i| i.gpu_written),
             None => true,
         }
+    }
+
+    /// What the cache holds for the image a sampled T# names, for the Spot capture tool
+    /// (`native_pass::spotcap`). Read only: nothing is made, refreshed or stamped.
+    fn spot_state(&self, key: &ImageKey) -> SpotTexture {
+        let Some((k, how)) = self.lookup(key, false) else { return SpotTexture::Cold };
+        let Some(img) = self.map.get(&k) else { return SpotTexture::Cold };
+        if how != "exact" || img.gpu_written || !img.gpu_parts.is_empty() {
+            return SpotTexture::GpuWritten;
+        }
+        if self.refreshing.contains_key(&k) || self.upload_pending(img.image) {
+            return SpotTexture::Uploading;
+        }
+        SpotTexture::Ready
     }
 
     fn lookup(&self, key: &ImageKey, storage: bool) -> Option<(ImageKey, &'static str)> {

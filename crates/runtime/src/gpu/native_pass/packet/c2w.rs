@@ -19,6 +19,7 @@ use crate::gpu::vk::defer;
 use std::ops::Range;
 
 mod prepare;
+mod targets;
 
 pub(super) struct Part<'a> {
     pub(super) tag: Tag,
@@ -101,6 +102,19 @@ fn mrt_refusal(reason: store_client::mrt::Refusal) -> Refusal {
         Mrt::TargetClassUnknown { .. } => Refusal::MrtTargetClassUnknown,
     }
 }
+
+// The TG lane owns the sealed target data. Keep the seam call here so the merge
+// can wire its bind capture without adding a second target source.
+fn rendering_targets(part: &Part<'_>, record: &SealRecord) -> Result<targets::Targets, &'static str> {
+    targets::draw_targets(part.walk, record.packets.as_deref()).map_err(|reason| reason.name())
+}
+
+const RENDERING_REFUSALS: &[&str] = &[
+    "target_record_unread", "target_view_derived", "target_layout_unknown", "target_meta_unproven",
+    "colour_target_unread", "stencil_write_unread", "streamout_unproven", "ring_unproven",
+    "target_witness_unread", "target_witness_differs", "effective_attachments_unread",
+    "attachment_backing_generation_unread", "hazard_order_unproven", "target_refusal_unmapped",
+];
 
 static RECORDINGS: AtomicU64 = AtomicU64::new(1);
 
@@ -1147,6 +1161,7 @@ pub(super) struct Local {
     opening: [Row; Refusal::C2_ALL.len()],
     gate: [u64; GateRefusal::NAMES.len() + 1],
     open_counts: OpenCounts<u64>,
+    rendering_refusals: [u64; RENDERING_REFUSALS.len()],
     room: [u64; ROOM_SLOTS],
     closing: [[u64; CLOSE_CELLS]; Refusal::C2_ALL.len()],
     price: C2Price,
@@ -1182,6 +1197,7 @@ impl Local {
             opening: [Row::default(); Refusal::C2_ALL.len()], gate: [0; GateRefusal::NAMES.len() + 1],
             open_counts: OpenCounts { work: [0; OpenWork::Retired as usize + 1], hold: [[0; HoldOutcome::GiveBack as usize + 1]; 2],
                 refused: [[0; Refusal::C2_ALL.len()]; RefusalPhase::NAMES.len()] },
+            rendering_refusals: [0; RENDERING_REFUSALS.len()],
             room: [0; ROOM_SLOTS],
             closing: [[0; CLOSE_CELLS]; Refusal::C2_ALL.len()], price: C2Price::new(true), active: None, sh: Vec::new(), starts: Vec::new(), runs: Vec::new(), states: Vec::new(),
             span: SpanRecord::default(), spans: [0; SPAN_SLOTS], first_unowned: 0, first_state_fault: 0, first_word_fault: 0, proof: None, resolved_members: [0; 2], c3: Default::default() }
@@ -1253,13 +1269,26 @@ impl Local {
         opened
     }
 
+    fn rendering_refusal(&mut self, phase: RefusalPhase, detail: &str) -> Refusal {
+        let cell = RENDERING_REFUSALS.iter().position(|&reason| reason == detail)
+            .unwrap_or(RENDERING_REFUSALS.len() - 1);
+        self.rendering_refusals[cell] += 1;
+        let reason = Refusal::RenderingUnavailable;
+        self.open_counts.refuse(phase, reason);
+        reason
+    }
+
     fn prove_candidate(
         &mut self, part: &Part<'_>, port: &mut dyn C3Port, record: &SealRecord,
         need: Need, fetch: Option<span::Fetch<'_>>, mode: c3::Mode,
     ) -> Refusal {
         if let Err(reason) = self.check_draw_preflight(|| part.mrt_preflight(&record.need)) { return reason; }
+        let targets = match rendering_targets(part, record) {
+            Ok(targets) => targets,
+            Err(detail) => return self.rendering_refusal(RefusalPhase::PreOpen, detail),
+        };
         let mut scratch = self.proof.take().unwrap_or_default();
-        let result = self.prepare_candidate(&mut scratch, part, port, record, need, fetch, mode);
+        let result = self.prepare_candidate(&mut scratch, part, port, record, need, fetch, mode, &targets);
         scratch.clear();
         self.proof = Some(scratch);
         self.span.clear();
@@ -1273,6 +1302,7 @@ impl Local {
     fn prepare_candidate(
         &mut self, scratch: &mut prepare::Scratch, part: &Part<'_>, port: &mut dyn C3Port,
         record: &SealRecord, need: Need, fetch: Option<span::Fetch<'_>>, mode: c3::Mode,
+        targets: &targets::Targets,
     ) -> Refusal {
         let seal = &record.need;
         let mut tally = [0; 2];
@@ -1296,8 +1326,7 @@ impl Local {
             return reason;
         }
 
-        let room = self.room_decision(part.ordinals.len(), Ok(need));
-        if room != Refusal::EmitMissing { return room; }
+        self.note_need(Ok(need));
         part.seal_runs(&mut self.runs);
         part.build_states(&mut self.states, record, None);
         let mut boundary = self.span.witnesses();
@@ -1334,6 +1363,9 @@ impl Local {
             self.open_counts.refuse(RefusalPhase::Prepare, reason);
             return reason;
         }
+        if let Err(detail) = scratch.rendering_inputs(targets) {
+            return self.rendering_refusal(RefusalPhase::Prepare, detail);
+        }
         self.resolved_members[0] += scratch.draws.len() as u64;
         for (i, run) in self.runs.iter().enumerate() {
             if matches!(run.stages[1], Ok(Some(_))) {
@@ -1343,7 +1375,7 @@ impl Local {
         }
         self.open_counts.work[OpenWork::Prepared as usize] += 1;
         self.open_counts.work[OpenWork::Retired as usize] += 1;
-        room
+        Refusal::EmitMissing
     }
 
     fn check_draw_preflight(&mut self, check: impl FnOnce() -> Result<(), Refusal>) -> Result<(), Refusal> {
@@ -1835,6 +1867,9 @@ impl Local {
         if self.active.as_ref().is_some_and(|active| !active.first_outcome) {
             total.work[OpenWork::Retired as usize].fetch_add(1, Relaxed);
         }
+        for (total, count) in totals.rendering_refusals.iter().zip(self.rendering_refusals) {
+            if count != 0 { total.fetch_add(count, Relaxed); }
+        }
         totals.price.fold(&self.price);
         for (slot, (total, count)) in totals.room.iter().zip(self.room).enumerate() {
             if count == 0 { continue; }
@@ -1874,6 +1909,7 @@ pub(super) struct Totals {
     rows: [[AtomicU64; 5]; Refusal::C2_ALL.len()],
     gate: [AtomicU64; GateRefusal::NAMES.len() + 1],
     open_counts: OpenCounts<AtomicU64>,
+    rendering_refusals: [AtomicU64; RENDERING_REFUSALS.len()],
     comparison_only: bool,
     room: [AtomicU64; ROOM_SLOTS],
     closing: [[AtomicU64; CLOSE_CELLS]; Refusal::C2_ALL.len()],
@@ -1895,6 +1931,7 @@ impl Totals {
             open_counts: OpenCounts { work: [const { AtomicU64::new(0) }; OpenWork::Retired as usize + 1],
                 hold: [const { [const { AtomicU64::new(0) }; HoldOutcome::GiveBack as usize + 1] }; 2],
                 refused: [const { [const { AtomicU64::new(0) }; Refusal::C2_ALL.len()] }; RefusalPhase::NAMES.len()] },
+            rendering_refusals: [const { AtomicU64::new(0) }; RENDERING_REFUSALS.len()],
             comparison_only: false, room: [const { AtomicU64::new(0) }; ROOM_SLOTS],
             closing: [const { [const { AtomicU64::new(0) }; CLOSE_CELLS] }; Refusal::C2_ALL.len()],
             span: [const { AtomicU64::new(0) }; SPAN_SLOTS], first_unowned: AtomicU64::new(0), first_state_fault: AtomicU64::new(0), first_word_fault: AtomicU64::new(0),
@@ -2082,6 +2119,13 @@ pub(super) fn render(out: &mut String, label: &str, view: Option<u32>, flips: u6
     if score.mode != c3::Mode::ForcedOld { render_native_cost(out, label, view, flips, hz, pair, &price); }
     totals.render_gate(out, label, view);
     render_open(out, label, view, Some(totals));
+    let rendering = totals.rendering_refusals.each_ref().map(|count| count.load(Relaxed));
+    if rendering.iter().any(|&count| count != 0) {
+        let view = view.map_or_else(|| "unavailable".to_owned(), |view| view.to_string());
+        for (detail, parts) in RENDERING_REFUSALS.iter().zip(rendering) {
+            let _ = writeln!(out, "NPASS C2W_RENDER_REFUSE label={label} view={view} reason=rendering_claim_unavailable detail={detail} parts={parts}");
+        }
+    }
 }
 
 fn render_open(out: &mut String, label: &str, view: Option<u32>, totals: Option<&Totals>) {
@@ -4779,6 +4823,33 @@ mod tests {
         let globals = port.globals;
         let opened = local.claim_part(&mut port, TAG, FAMILY, 0..3, Box::new(plan), globals, [true, false], true, || Ok(()));
         (local, port, opened)
+    }
+
+    #[test]
+    fn c2w_40_unread_target_refuses_before_open_or_claim() {
+        let pool = Pool::new();
+        let mut pending = PendingBatch::default();
+        let slot = super::super::tests::add_worker_walk_with_admission(&pool, &mut pending, 1, 0x1000, 1, Some(Ok(())));
+        let walk = unsafe { (*pool.slots[slot].walk.get()).assume_init_ref() };
+        let part = Part { tag: TAG, walk, view: pool.view(walk), ordinals: 0..1 };
+        let mut local = Local::new();
+        let record = SealRecord::default();
+        assert_eq!(part.mrt_preflight(&record.need), Ok(()));
+        let need = Need { words: 0, sgpr_dwords: 0 };
+        defer::claim(CBS.map(ash::vk::CommandBuffer::from_raw));
+        let before = defer::native_snapshot();
+        let reason = local.prove_candidate(&part, &mut Never, &record, need, None, c3::Mode::Native);
+        assert_eq!(reason, Refusal::RenderingUnavailable);
+        assert_eq!(defer::native_snapshot(), before);
+        let _ = defer::release();
+        assert_eq!(local.open_counts.work[OpenWork::Attempts as usize], 0);
+        assert!(local.proof.is_none() && local.active.is_none());
+        let score = c3::Score::new(1, c3::Mode::Native);
+        score.fold(&local);
+        let mut out = String::new();
+        render(&mut out, "N", Some(6), 32, 1.0, Some(&score));
+        assert_eq!(row(&out, "NPASS C2W_RENDER_REFUSE "),
+            "NPASS C2W_RENDER_REFUSE label=N view=6 reason=rendering_claim_unavailable detail=target_record_unread parts=1");
     }
 
     #[test]

@@ -3,7 +3,7 @@ use crate::gpu::cp::Space::{self, Sh};
 use crate::gpu::exec::{Exec, rres::{PlaceConfig, Placement, PlacementKind, PlacementWalk}, settled::{Span, SpanPacket}};
 use crate::gpu::native_pass::direct::{
     bindings::{Descriptor, Descriptors, INFO_DWORDS, ResolvedView},
-    walk::{IndexBinding, PartRecorder, PreparedRun},
+    walk::{IndexBinding, PartRecorder, PreparedRun, RunBudget},
 };
 use crate::gpu::native_pass::rres_settle::RresSettle;
 use ash::vk;
@@ -30,7 +30,8 @@ pub(super) struct Scratch {
     reads: Vec<(u64, u64)>,
     sampled: Vec<vk::Image>,
     stencil: Vec<vk::Image>,
-    bases: Vec<u32>,
+    prices: Vec<RunBudget>,
+    room: DrawRoom,
     sgpr: Vec<u32>,
 }
 
@@ -51,7 +52,8 @@ impl Scratch {
         self.reads.clear();
         self.sampled.clear();
         self.stencil.clear();
-        self.bases.clear();
+        self.prices.clear();
+        self.room.runs.clear();
         self.sgpr.clear();
     }
 
@@ -165,6 +167,24 @@ impl Scratch {
         store_client::evaluate_part_ordered(&mut plan.words, &plan.inputs, sh, starts, kind, witness, &mut settle)
     }
 
+    pub(super) fn rendering_inputs(&self, targets: &targets::Targets) -> Result<(), &'static str> {
+        use targets::{TargetFact, TargetKind};
+        if !targets.complete() { return Err("streamout_unproven"); }
+        if !matches!(targets.fact(TargetKind::Color), TargetFact::None) { return Err("colour_target_unread"); }
+        if !matches!(targets.fact(TargetKind::Depth), TargetFact::Ranges(_)) { return Err("target_record_unread"); }
+        for (_, written) in targets.intervals() {
+            for &(start, bytes) in &self.reads {
+                let end = start.checked_add(bytes).ok_or("hazard_order_unproven")?;
+                if start < written.end && written.start < end && start < end {
+                    return Err("hazard_order_unproven");
+                }
+            }
+        }
+        // The attachment owner is configured state. The depth family still
+        // needs the effective view and its backing lifetime at the DRAW.
+        Err("effective_attachments_unread")
+    }
+
     pub(super) fn vulkan(
         &mut self, runs: &[SealedRun], states: &[Result<PendingState, Refusal>], exec: &Exec,
     ) -> Result<(), Refusal> {
@@ -243,27 +263,102 @@ impl Scratch {
                 }
             }
             if descriptors.items().len() != layout.len() { return Err(Refusal::ProgramInterface); }
-            self.bases.push(u32::try_from(lowering::run_words(if device.capabilities.geometry_shader { 3 } else { 2 },
-                descriptors.items().len()) + lowering::STATE_WORDS_MAX).map_err(|_| Refusal::ProgramInterface)?);
             self.resolved_runs.push((state.state.clone(),
                 PreparedRun::new(objects.shaders, objects.pipeline_layout, descriptors, bases, index)));
         }
         // One upload after every present stage has its resolved Info words. The slot
         // keeps the occupied range even if the rest of preparation refuses.
         let uploaded = exec.stage_c2w_sgpr(&self.sgpr)?;
-        let mut suffix = 0u32;
-        for words in self.bases.iter_mut().rev() {
-            suffix = suffix.checked_add(*words).ok_or(Refusal::ProgramInterface)?;
-            *words = suffix;
-        }
         let recorder = self.recorder.get_or_insert_with(|| PartRecorder::new(device.capabilities));
         recorder.start(uploaded);
         for (state, run) in self.resolved_runs.drain(..) {
             recorder.push(state, run);
         }
+        recorder.budget(&mut self.prices);
+        let end = self.draws.last().ok_or(Refusal::MemberUnsettled)?.ordinal.checked_add(1)
+            .ok_or(Refusal::PartExtended)?;
+        self.room.price(runs.iter().map(|run| run.first), end, &self.prices)?;
         self.placement = Some(walk);
         Ok(())
     }
+}
+
+const DRAW: defer::NativeBudget = defer::NativeBudget { ops: 1, words: 0 };
+
+struct DrawCost {
+    members: Range<usize>,
+    opener: RunBudget,
+    after: defer::NativeBudget,
+}
+
+#[derive(Default)]
+struct DrawRoom {
+    runs: Vec<DrawCost>,
+}
+
+impl DrawRoom {
+    fn price(&mut self, starts: impl DoubleEndedIterator<Item = usize> + ExactSizeIterator, end: usize,
+        prices: &[RunBudget],
+    ) -> Result<(), Refusal> {
+        self.runs.clear();
+        if starts.len() != prices.len() { return Err(Refusal::ProgramInterface); }
+        let mut next = end;
+        let mut after = defer::NativeBudget::default();
+        for (start, &opener) in starts.zip(prices).rev() {
+            if start >= next { return Err(Refusal::ProgramInterface); }
+            self.runs.push(DrawCost { members: start..next, opener, after });
+            after = add(add(after, opener.changed)?, defer::NativeBudget { ops: next - start, words: 0 })?;
+            next = start;
+        }
+        self.runs.reverse();
+        Ok(())
+    }
+
+    /// The caller supplies the currently bound ordinal, if it has not retired the prefix.
+    /// With a cold cut the new first member pays the full opener for its actual run.
+    fn at(&self, ordinal: usize, bound: Option<usize>) -> Result<(defer::NativeBudget, defer::NativeBudget), Refusal> {
+        let run = self.runs.partition_point(|run| run.members.end <= ordinal);
+        let current = self.runs.get(run).filter(|cost| cost.members.contains(&ordinal)).ok_or(Refusal::PartMoved)?;
+        let opener = match bound {
+            Some(last) if last == run => defer::NativeBudget::default(),
+            Some(last) if last.checked_add(1) == Some(run) => current.opener.changed,
+            _ => current.opener.cold,
+        };
+        let member = add(opener, DRAW)?;
+        let suffix = add(add(current.after, opener)?, defer::NativeBudget { ops: current.members.end - ordinal, words: 0 })?;
+        Ok((member, suffix))
+    }
+}
+
+impl DrawRoom {
+    /// Plan the exact first/cold suffix with the rendering transition included.
+    /// The hold consumer in .41 rechecks the same transition and list before CAS.
+    #[allow(dead_code)]
+    fn reserve(&self, cb: u64, first: usize, rendering: &defer::NativeRenderingCommands)
+        -> Result<defer::NativeReservation, Refusal>
+    {
+        let (_, suffix) = self.at(first, None)?;
+        defer::NativeReservation::reserve(cb, add(rendering.budget(), suffix)?).map_err(room_error)
+    }
+
+    #[allow(dead_code)]
+    fn hold<'a>(&self, room: &defer::NativeReservation, ordinal: usize, bound: Option<usize>,
+        rendering: &'a defer::NativeRenderingCommands,
+    ) -> Result<defer::HeldNativeRendering<'a>, Refusal> {
+        let (member, suffix) = self.at(ordinal, bound)?;
+        room.hold(rendering, member, add(rendering.budget(), suffix)?).map_err(room_error)
+    }
+}
+
+fn room_error(error: defer::RoomError) -> Refusal {
+    match error {
+        defer::RoomError::Unheld => Refusal::Unheld,
+        defer::RoomError::Short => Refusal::DeferRoomShort,
+    }
+}
+
+fn add(a: defer::NativeBudget, b: defer::NativeBudget) -> Result<defer::NativeBudget, Refusal> {
+    a.add(b).ok_or(Refusal::DeferRoomShort)
 }
 
 fn pack_stage<'a>(packed: &'a mut Vec<u32>, words: &[u32]) -> Result<(u32, &'a mut [u32]), Refusal> {
@@ -376,6 +471,22 @@ mod tests {
 
     fn draw(location: u32, initiator: u32) -> [u32; 5] {
         [crate::hle::libs::agc::pm4_hdr(DRAW_INDEX_INDIRECT, 4, false), 0, location, 0, initiator]
+    }
+
+    #[test]
+    fn c2w_40_draw_suffix_reprices_an_absolute_cold_cut() {
+        let budget = |ops, words| defer::NativeBudget { ops, words };
+        let mut room = DrawRoom::default();
+        let prices = [
+            RunBudget { cold: budget(32, 19), changed: budget(32, 19) },
+            RunBudget { cold: budget(32, 21), changed: budget(6, 18) },
+        ];
+        room.price([5, 7].into_iter(), 8, &prices).unwrap();
+        assert_eq!(room.at(5, None), Ok((budget(33, 19), budget(41, 37))));
+        assert_eq!(room.at(6, Some(0)), Ok((budget(1, 0), budget(8, 18))));
+        assert_eq!(room.at(7, Some(0)), Ok((budget(7, 18), budget(7, 18))));
+        assert_eq!(room.at(7, None), Ok((budget(33, 21), budget(33, 21))));
+        assert_eq!(room.at(8, None), Err(Refusal::PartMoved));
     }
 
     #[test]

@@ -47,6 +47,23 @@ impl Refusal {
             Self::SpotDrawUnread => "spot_draw_unread",
         }
     }
+
+    /// The name a closed pass this refusal kept out of the window list counts under in the whole-pass row (`seal_` and
+    /// its own name: the capture's seal refused it, before the CP ever saw it).
+    pub(in crate::gpu::native_pass) fn seal_name(self) -> &'static str {
+        match self {
+            Self::TargetRecordUnread => "seal_target_record_unread",
+            Self::EffectiveAttachmentsUnread => "seal_effective_attachments_unread",
+            Self::ClearIntentUnread => "seal_clear_intent_unread",
+            Self::ClearPending => "seal_clear_pending",
+            Self::PacketConsumedUnchecked => "seal_packet_consumed_unchecked",
+            Self::SpotPassUnclosed => "seal_spot_pass_unclosed",
+            Self::SpotCallUnread => "seal_spot_call_unread",
+            Self::SpotIdentityUnread => "seal_spot_identity_unread",
+            Self::SpotCaptureCapacity => "seal_spot_capture_capacity",
+            Self::SpotDrawUnread => "seal_spot_draw_unread",
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -566,23 +583,36 @@ pub(in crate::gpu::native_pass) fn enabled(epoch: u64) -> bool {
     STORE.get().is_some() && epoch != 0 && super::epoch() == epoch
 }
 
-fn with_shard(epoch: u64, producer: u64, opens_pass: bool, update: impl FnOnce(&mut Shard)) {
-    let Some(store) = STORE.get() else { return };
-    with_shard_in(store, epoch, producer, opens_pass, update);
+/// Whether a shard update ran. The whole-pass accounting names a Spot open that did not (`begin`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Ran {
+    Yes,
+    /// The shard lock was busy: the hook was dropped.
+    Busy,
+    /// The shard already belongs to a later epoch.
+    Stale,
+    /// No store: the capture is not installed.
+    Off,
+}
+
+fn with_shard(epoch: u64, producer: u64, opens_pass: bool, update: impl FnOnce(&mut Shard)) -> Ran {
+    let Some(store) = STORE.get() else { return Ran::Off };
+    with_shard_in(store, epoch, producer, opens_pass, update)
 }
 
 /// `opens_pass` marks a Spot open: if its hook is dropped on a busy lock, that pass is counted as lost.
-fn with_shard_in(store: &Store, epoch: u64, producer: u64, opens_pass: bool, update: impl FnOnce(&mut Shard)) {
+fn with_shard_in(store: &Store, epoch: u64, producer: u64, opens_pass: bool, update: impl FnOnce(&mut Shard)) -> Ran {
     let at = producer as usize % SHARDS;
     let Some(mut shard) = store.shards[at].try_lock() else {
         store.lost.fetch_max(epoch, Relaxed);
         if opens_pass { store.dropped_opens.fetch_add(1, Relaxed); }
-        return;
+        return Ran::Busy;
     };
-    if shard.epoch > epoch { return; }
+    if shard.epoch > epoch { return Ran::Stale; }
     if shard.epoch != epoch { *shard = Shard { epoch, ..Shard::default() }; }
     update(&mut shard);
     store.slots[at].sync(&mut shard);
+    Ran::Yes
 }
 
 /// Wave 2 looks up a completed producer snapshot. Open and evicted entries fail closed.
@@ -609,7 +639,7 @@ pub(in crate::gpu::native_pass) fn windows_in(epoch: u64, lo: u64, hi: u64) -> V
     if !enabled(epoch) { return Vec::new(); }
     let mut found = Vec::new();
     for shard in &store.shards {
-        let Some(shard) = shard.try_lock() else { continue };
+        let Some(shard) = shard.try_lock() else { super::whole::spot_event(epoch, super::whole::name::SHARD_BUSY); continue };
         if shard.epoch != epoch { continue; }
         found.extend(shard.windows.iter().filter(|w| w.epoch == epoch && lo <= w.bind && w.bind < hi).copied());
     }
@@ -645,6 +675,27 @@ pub(in crate::gpu::native_pass) fn open_at_submit(epoch: u64, buffers: &[(u64, u
 pub(in crate::gpu::native_pass) fn arm(epoch: u64, view: u64) {
     if !enabled(epoch) { return; }
     if let Some(store) = STORE.get() { arm_in(store, epoch, view); }
+}
+
+/// The window's arming from `whole::set_armed`, before the packet window publishes its epoch (so `enabled` cannot be
+/// asked yet): the capture takes the real `view`, and its counters restart. Does nothing when the capture is not installed.
+pub(in crate::gpu::native_pass) fn arm_window(epoch: u64, view: u64) {
+    if epoch == 0 { return; }
+    if let Some(store) = STORE.get() { arm_in(store, epoch, view); }
+}
+
+/// The keys (producer, bind serial) of the passes of `epoch` still open, and of the windows still queued: what the
+/// whole-pass accounting finds at the report when no CP outcome named them. Report time only (takes the shard locks).
+pub(in crate::gpu::native_pass) fn pass_keys(epoch: u64) -> (Vec<(u64, u64)>, Vec<(u64, u64)>) {
+    let (mut open, mut queued) = (Vec::new(), Vec::new());
+    let Some(store) = STORE.get() else { return (open, queued) };
+    for shard in &store.shards {
+        let shard = shard.lock();
+        if shard.epoch != epoch { continue; }
+        open.extend(shard.open.iter().map(|(producer, pass)| (*producer, pass.capture.identity.bind_serial)));
+        queued.extend(shard.windows.iter().filter(|w| w.epoch == epoch).map(|w| (w.producer, w.bind_serial)));
+    }
+    (open, queued)
 }
 
 fn arm_in(store: &Store, epoch: u64, view: u64) {
@@ -745,19 +796,37 @@ pub(super) fn begin(epoch: u64, producer: u64, encoder: u64, serial: u64, memory
     let store = STORE.get();
     let view = store.filter(|s| s.armed.load(Relaxed) == epoch).map_or(0, |s| s.view.load(Relaxed));
     let bind_cursor = cb.and_then(|cb| Bounds::read(memory, cb).ok()).map(|b| b.cursor);
-    with_shard(epoch, producer, true, |shard| {
+    // The whole-pass accounting (armed window only): this open is one pass the capture saw; a hook that never ran names it.
+    let counting = super::whole::spot_counting(epoch);
+    if counting { super::whole::spot_opened(epoch); }
+    let ran = with_shard(epoch, producer, true, |shard| {
         open_in(shard, epoch, producer, identity, view);
         if let Some(open) = shard.open.get_mut(&producer) { open.bind_cursor = bind_cursor; }
     });
+    if counting {
+        use super::whole::name;
+        let lost = match ran {
+            Ran::Yes => return,
+            Ran::Busy => name::OPEN_BUSY,
+            Ran::Stale => name::OPEN_STALE,
+            Ran::Off => name::OPEN_NO_STORE,
+        };
+        super::whole::spot_drop(epoch, producer, serial, lost);
+    }
 }
 
 fn open_in(shard: &mut Shard, epoch: u64, producer: u64, identity: Identity, view: u64) {
     if let Some(previous) = shard.open.remove(&producer) {
         shard.counters.passes_reopened += 1;
+        // (A pass the submit cut marked was named `spot_pass_unclosed` there.)
+        if !previous.capture.refusals.contains(&Refusal::SpotPassUnclosed) {
+            super::whole::spot_drop(epoch, producer, previous.capture.identity.bind_serial, super::whole::name::REOPENED);
+        }
         shard.publish(previous, false);
     }
     if shard.open.len() == OPEN {
         shard.counters.passes_lost += 1;
+        super::whole::spot_drop(epoch, producer, identity.bind_serial, super::whole::name::OPEN_CAP);
         lose(epoch);
         return;
     }
@@ -1194,8 +1263,12 @@ fn observe(
             if let (Some(bind), Some(close)) = (pass.bind_cursor, close_cursor)
                 && bind <= close && pass.capture.refusals.is_empty()
             {
-                if shard.windows.len() == RETAINED { shard.windows.pop_front(); }
+                if shard.windows.len() == RETAINED {
+                    if let Some(old) = shard.windows.pop_front() { super::whole::spot_evicted(identity.epoch, &old); }
+                }
                 shard.windows.push_back(SealWindow { epoch: identity.epoch, producer, bind_serial: identity.bind_serial, cb, bind, close });
+            } else {
+                count_no_window(&pass, close_cursor);
             }
             // The 7B feed (producer side, at the seal): whole, or refused by the capture's first refusal.
             let key = sw_feed::PassKey { epoch: identity.epoch, producer, bind_serial: identity.bind_serial };
@@ -1230,6 +1303,23 @@ fn observe(
             open.call(site, call, [regs[7], regs[6], regs[2], regs[1], regs[8]], bias);
         }
     }
+}
+
+/// A closed pass that got no window (so the CP will never try it) is counted by name in the whole-pass row (armed window
+/// only): the capture's first refusal (`seal_` and its name), else an unread cursor or a bind after the close. A pass the
+/// submit cut marked was counted as `spot_pass_unclosed` there.
+fn count_no_window(pass: &OpenPass, close: Option<u64>) {
+    use super::whole::{name, spot_counting, spot_drop};
+    let id = pass.capture.identity;
+    if !spot_counting(id.epoch) { return; }
+    let refusals = &pass.capture.refusals;
+    if refusals.contains(&Refusal::SpotPassUnclosed) { return; }
+    let why = match (refusals.first(), pass.bind_cursor, close) {
+        (Some(why), ..) => why.seal_name(),
+        (None, Some(bind), Some(close)) if bind > close => name::BIND_AFTER_CLOSE,
+        _ => name::CURSOR_UNREAD,
+    };
+    spot_drop(id.epoch, id.producer, id.bind_serial, why);
 }
 
 /// The producer of the Spot pass open on this thread, or None. Lock-free: a draw outside any Spot pass costs the
@@ -2298,6 +2388,88 @@ mod tests {
         assert_eq!(g.capture().draws().len(), 1);
         assert_eq!(g.capture().receipt_at(UP).map(|d| d.slot), Some(1));
         assert_eq!(g.capture().wireframe_override(), Some(true));
+    }
+
+    /// An epoch no other test uses: the whole-pass accounting of these tests counts only passes of this epoch, so the
+    /// tests that run beside them (epoch 7) add nothing to it.
+    const ACCOUNT_EPOCH: u64 = 4242;
+
+    /// A pass opened under `ACCOUNT_EPOCH` with the bind cursor `bind` and the serial `serial`, then run to its close.
+    fn run_to_close(f: &mut Fixture, serial: u64, bind: Option<u64>, generation: Option<Generation>) {
+        f.pair_offset = 4;
+        f.start(SPOT, OWNER);
+        {
+            let open = f.shard.open.get_mut(&PRODUCER).unwrap();
+            open.bind_cursor = bind;
+            open.capture.identity.epoch = ACCOUNT_EPOCH;
+            open.capture.identity.bind_serial = serial;
+            open.capture.identity.generation = generation;
+        }
+        f.viewport(true);
+        f.colours(true);
+        f.depth(Some(true));
+        f.clear(&[0x1700, 0x1720], 0, OWNER);
+        f.finish(true, true);
+    }
+
+    fn whole_tokens() -> Vec<(&'static str, u64)> { super::super::whole::totals().3 }
+
+    #[test]
+    fn a_closed_pass_with_no_window_counts_its_first_refusal_or_its_cursor_by_name() {
+        let _g = super::super::whole::quiet();
+        let mut f = Fixture::new();
+        // Unarmed (the whole pass off, or its window not armed): no pass is counted, whatever its close found.
+        run_to_close(&mut f, 1, Some(0x1000), None);
+        assert_eq!(f.capture().refusals, [Refusal::SpotIdentityUnread]);
+        assert!(f.shard.windows.is_empty());
+        assert_eq!(whole_tokens(), []);
+        // Armed: a capture with no generation that closes is counted as the seal's identity refusal, once.
+        super::super::whole::spot_arm_for_test(ACCOUNT_EPOCH);
+        run_to_close(&mut f, 2, Some(0x1000), None);
+        assert_eq!(whole_tokens(), [("seal_spot_identity_unread", 1)]);
+        assert!(f.shard.windows.is_empty());
+        // A whole pass whose cursors were not both read, or whose bind lies after its close, has a name of its own.
+        run_to_close(&mut f, 3, None, Some(Generation::Ordered(23)));
+        run_to_close(&mut f, 4, Some(u64::MAX), Some(Generation::Ordered(23)));
+        assert_eq!(f.capture().refusals, []);
+        assert_eq!(whole_tokens(), [("seal_spot_identity_unread", 1), ("spot_bind_after_close", 1), ("spot_window_cursor_unread", 1)]);
+        assert!(f.shard.windows.is_empty());
+        // A pass the submit cut marked is counted by the submit cut, not again at its close.
+        f.start(SPOT, OWNER);
+        {
+            let open = f.shard.open.get_mut(&PRODUCER).unwrap();
+            open.capture.identity.epoch = ACCOUNT_EPOCH;
+            open.capture.refuse(Refusal::SpotPassUnclosed);
+        }
+        f.fire(CLOSE, &[(3, CONTEXT)], None);
+        assert_eq!(whole_tokens(), [("seal_spot_identity_unread", 1), ("spot_bind_after_close", 1), ("spot_window_cursor_unread", 1)]);
+        // Every refusal has a seal token made of its own name.
+        for why in [Refusal::TargetRecordUnread, Refusal::EffectiveAttachmentsUnread, Refusal::ClearIntentUnread, Refusal::ClearPending,
+            Refusal::PacketConsumedUnchecked, Refusal::SpotPassUnclosed, Refusal::SpotCallUnread, Refusal::SpotIdentityUnread,
+            Refusal::SpotCaptureCapacity, Refusal::SpotDrawUnread]
+        {
+            assert_eq!(why.seal_name(), format!("seal_{}", why.name()));
+        }
+    }
+
+    #[test]
+    fn the_sixty_fifth_window_of_a_shard_counts_the_evicted_one_unless_a_lookup_found_it() {
+        let _g = super::super::whole::quiet();
+        super::super::whole::spot_arm_for_test(ACCOUNT_EPOCH);
+        let mut f = Fixture::new();
+        for serial in 1..=RETAINED as u64 {
+            run_to_close(&mut f, serial, Some(0x1000), Some(Generation::Ordered(23)));
+        }
+        assert_eq!(f.shard.windows.len(), RETAINED);
+        assert_eq!(whole_tokens(), []);
+        run_to_close(&mut f, RETAINED as u64 + 1, Some(0x1000), Some(Generation::Ordered(23)));
+        assert_eq!(f.shard.windows.len(), RETAINED);
+        assert_eq!(whole_tokens(), [("spot_window_evicted", 1)]);
+        // The next oldest window was found by a lookup: its eviction is not a pass nobody saw.
+        let oldest = *f.shard.windows.front().unwrap();
+        super::super::whole::spot_found_for_test(&[oldest]);
+        run_to_close(&mut f, RETAINED as u64 + 2, Some(0x1000), Some(Generation::Ordered(23)));
+        assert_eq!(whole_tokens(), [("spot_window_evicted", 1)]);
     }
 
     #[test]

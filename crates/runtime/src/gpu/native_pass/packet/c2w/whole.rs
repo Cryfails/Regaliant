@@ -36,7 +36,7 @@ use crate::gpu::flightrec;
 use crate::hle::libs::{agc::pm4_hdr, agc_cmd::{DS_MAGIC, op}};
 use ash::vk;
 use parking_lot::Mutex;
-use std::{collections::BTreeMap, sync::{Arc, atomic::{AtomicBool, Ordering::Relaxed}}};
+use std::{collections::{BTreeMap, BTreeSet, btree_map::Entry}, sync::{Arc, atomic::{AtomicBool, AtomicU64, Ordering::Relaxed}}};
 
 // ---------------------------------------------------------------------------------------------
 // Arming and counts
@@ -44,9 +44,17 @@ use std::{collections::BTreeMap, sync::{Arc, atomic::{AtomicBool, Ordering::Rela
 static ARMED: AtomicBool = AtomicBool::new(false);
 
 /// The whole-pass window arming (`report` sets it for a native window armed with `whole_pass`). Off it stays false.
-pub(in crate::gpu) fn set_armed(on: bool) {
+/// Armed, it also arms the Spot capture with the window's `epoch` and `view` (so every pass gets its real view) and
+/// starts the accounting of every Spot pass the capture opens (`spot_counting`); off, the accounting stays off.
+pub(in crate::gpu) fn set_armed(on: bool, epoch: u64, view: u32) {
     ARMED.store(on, Relaxed);
-    if on { reset_counts(); }
+    if on {
+        reset_counts();
+        seal::arm_window(epoch, u64::from(view));
+        SPOT_EPOCH.store(epoch, Relaxed);
+    } else {
+        SPOT_EPOCH.store(0, Relaxed);
+    }
     // (The census arms and stops with the window; off it does nothing.)
     crate::gpu::native_pass::census::arm(on);
 }
@@ -109,6 +117,36 @@ pub(in crate::gpu) mod name {
     /// (the spot input runs before the append, so its `last_draw` is a prediction until the real one agrees).
     pub const BOUNDARY_UNPROVED: &str = "boundary_unproved";
 
+    /// A pending window the cursor was already past when the CP looked at it (its bind was never met).
+    pub const BIND_PASSED: &str = "pass_bind_passed";
+    /// A window the CP found in its root buffer that was still pending when the next root buffer began (a chain or a
+    /// skip carried the cursor past its bind, or the walk ended first).
+    pub const BIND_UNREACHED: &str = "pass_bind_unreached";
+    /// The 65th window of a shard pushed out the oldest one before any root buffer had found it.
+    pub const EVICTED: &str = "spot_window_evicted";
+    /// A shard lock was busy at a root buffer's window lookup (an event: the shard's windows wait for the next lookup).
+    pub const SHARD_BUSY: &str = "spot_shard_busy";
+    /// A closed pass's window that no root buffer's lookup ever found (its bind lay in no depth-1 buffer the CP entered),
+    /// counted once at the report.
+    pub const OUTSIDE_ROOT: &str = "spot_bind_outside_root";
+    /// A Spot open dropped on a busy shard lock, on a later epoch's shard, or with no store.
+    pub const OPEN_BUSY: &str = "spot_open_busy";
+    pub const OPEN_STALE: &str = "spot_open_stale_epoch";
+    pub const OPEN_NO_STORE: &str = "spot_open_no_store";
+    /// A Spot open dropped because its shard already held the most open passes it can.
+    pub const OPEN_CAP: &str = "spot_open_cap";
+    /// A pass replaced by a later open of the same producer before its close arrived (published unclosed).
+    pub const REOPENED: &str = "spot_pass_reopened";
+    /// A closed pass whose cursors were not both read, or whose bind lay after its close, with no refusal of its own.
+    pub const CURSOR_UNREAD: &str = "spot_window_cursor_unread";
+    pub const BIND_AFTER_CLOSE: &str = "spot_bind_after_close";
+    /// The accounting's buckets that are not refusals.
+    pub const PUBLISHED: &str = "published";
+    pub const REPLAYED: &str = "replayed";
+    /// Found at the report: still open, or queued with no outcome yet.
+    pub const OPEN_AT_DISARM: &str = "spot_open_at_disarm";
+    pub const UNRESOLVED: &str = "spot_window_unresolved";
+
     pub const OWN: [&str; 18] = [NOT_SERIAL, NOT_CONTIGUOUS, WAIT_SIGNAL, INPUTS, CP_CHANGED, READS_UNREAD, CLAIM_LOST,
         UNSUPPRESSIBLE, DRAW_COUNT, NO_CB, UNCLOSED, TARGET_UNPROVED, TARGET_DIFFERS, PAIR_UNCOPIED, DRAW_OUTSIDE,
         NOT_SUBMITTED, ISSUE_BATCH, BOUNDARY_UNPROVED];
@@ -135,6 +173,8 @@ static COUNTS: Mutex<Counts> = Mutex::new(Counts { opened: 0, published: 0, repl
 
 fn reset_counts() {
     *COUNTS.lock() = Counts::default();
+    *LEDGER.lock() = Ledger::default();
+    SPOT_EPOCH.store(0, Relaxed);
     SLICES.lock().clear();
     super::issues::reset();
 }
@@ -219,6 +259,140 @@ pub(in crate::gpu) fn totals() -> (u64, u64, u64, Vec<(&'static str, u64)>) {
     (c.opened, c.published, c.replayed, c.refused.iter().map(|(n, c)| (*n, *c)).collect())
 }
 
+// ---------------------------------------------------------------------------------------------
+// Every Spot pass the capture opened ends in one named bucket (round 12)
+
+/// The epoch of the window whose Spot passes are being accounted (set by `set_armed`); 0 off. Every hook below tests
+/// it first, so off nothing runs but that one relaxed load.
+static SPOT_EPOCH: AtomicU64 = AtomicU64::new(0);
+
+type PassAt = (u64, u64);
+
+/// The accounting. `opened` counts the passes the capture opened (every Spot open it was asked for, lost ones included).
+/// `fates` holds each pass's one outcome by (producer, bind serial): published, replayed, or a refusal's name. A pass named
+/// twice keeps its first outcome and counts in `refated`, which the report prints. `found` holds the windows some root
+/// buffer's lookup returned.
+#[derive(Default)]
+struct Ledger {
+    opened: u64,
+    fates: BTreeMap<PassAt, &'static str>,
+    found: BTreeSet<PassAt>,
+    refated: u64,
+}
+
+static LEDGER: Mutex<Ledger> = Mutex::new(Ledger { opened: 0, fates: BTreeMap::new(), found: BTreeSet::new(), refated: 0 });
+
+/// Whether `epoch` is the window being accounted.
+#[inline]
+pub(in crate::gpu) fn spot_counting(epoch: u64) -> bool { epoch != 0 && SPOT_EPOCH.load(Relaxed) == epoch }
+
+/// The capture opened one more pass (before it knows whether the open held).
+pub(in crate::gpu) fn spot_opened(epoch: u64) {
+    if spot_counting(epoch) { LEDGER.lock().opened += 1; }
+}
+
+/// One outcome for the pass `(producer, serial)`: kept if it is the pass's first.
+pub(in crate::gpu) fn spot_fate(epoch: u64, producer: u64, serial: u64, name: &'static str) {
+    if !spot_counting(epoch) { return; }
+    let mut ledger = LEDGER.lock();
+    match ledger.fates.entry((producer, serial)) {
+        Entry::Vacant(slot) => { slot.insert(name); }
+        Entry::Occupied(_) => ledger.refated += 1,
+    }
+}
+
+/// A pass dropped by name: counted as a token of the `WHOLE_SPOT` row and as the pass's outcome.
+pub(in crate::gpu) fn spot_drop(epoch: u64, producer: u64, serial: u64, name: &'static str) {
+    if !spot_counting(epoch) { return; }
+    count_refusal(name);
+    spot_fate(epoch, producer, serial, name);
+}
+
+/// An event with no pass of its own (a busy shard at a lookup): counted as a token only.
+pub(in crate::gpu) fn spot_event(epoch: u64, name: &'static str) {
+    if spot_counting(epoch) { count_refusal(name); }
+}
+
+/// The windows a root buffer's lookup returned: found by some CP, so a later eviction is not a window nobody saw.
+fn spot_found(windows: &[SealWindow]) {
+    let Some(first) = windows.first() else { return };
+    if !spot_counting(first.epoch) { return; }
+    let mut ledger = LEDGER.lock();
+    ledger.found.extend(windows.iter().map(|w| (w.producer, w.bind_serial)));
+}
+
+/// `spot_found` for a test of the capture's eviction.
+#[cfg(test)]
+pub(in crate::gpu) fn spot_found_for_test(windows: &[SealWindow]) { spot_found(windows); }
+
+/// The oldest window of a full shard was pushed out. Only a window no lookup ever found is a pass lost: a found window has
+/// its own outcome (or is still pending in a CP, which will name it).
+pub(in crate::gpu) fn spot_evicted(epoch: u64, window: &SealWindow) {
+    if !spot_counting(epoch) { return; }
+    let seen = LEDGER.lock().found.contains(&(window.producer, window.bind_serial));
+    if !seen { spot_drop(epoch, window.producer, window.bind_serial, name::EVICTED); }
+}
+
+/// What the report finds in the capture once the window ended, and the accounting's sums.
+struct SpotState {
+    counters: seal::Counters,
+    open_at_disarm: u64,
+    opened: u64,
+    /// Outcomes by name, from the passes' own fates.
+    fates: BTreeMap<&'static str, u64>,
+    refated: u64,
+    /// Passes still open with no outcome, queued windows no lookup found, queued windows found but with no outcome yet.
+    open_unnamed: u64,
+    outside_root: u64,
+    unresolved: u64,
+}
+
+impl SpotState {
+    fn accounted(&self) -> u64 { self.fates.values().sum::<u64>() + self.open_unnamed + self.outside_root + self.unresolved }
+}
+
+fn spot_state(epoch: u64) -> SpotState {
+    let counters = seal::counters(epoch);
+    let open_at_disarm = seal::open_at_disarm(epoch);
+    let (open, queued) = seal::pass_keys(epoch);
+    let ledger = LEDGER.lock();
+    let mut fates = BTreeMap::new();
+    for name in ledger.fates.values() { *fates.entry(*name).or_insert(0u64) += 1; }
+    let open_unnamed = open.iter().filter(|k| !ledger.fates.contains_key(k)).count() as u64;
+    let (mut outside_root, mut unresolved) = (0, 0);
+    for key in queued.iter().filter(|k| !ledger.fates.contains_key(k)) {
+        if ledger.found.contains(key) { unresolved += 1 } else { outside_root += 1 }
+    }
+    SpotState { counters, open_at_disarm, opened: ledger.opened, fates, refated: ledger.refated, open_unnamed, outside_root, unresolved }
+}
+
+/// The capture's counters and the accounting, after the `WHOLE_SPOT` row (armed windows only). `NPASS SPOT_CAPTURE` has
+/// every field of the capture's counters, zero or not, and `open_at_disarm`. `NPASS SPOT_ACCOUNT` checks the sum: every
+/// pass the capture opened (`opened_by_capture`) is `accounted` in exactly one bucket (published, replayed, a refusal's name,
+/// or found at the report still open or still queued); a difference prints as `unaccounted=` (signed, never hidden), and
+/// a pass named twice as `refated=`.
+fn render_spot(out: &mut String, label: &str, view: &str, state: &SpotState) {
+    use std::fmt::Write;
+    let c = &state.counters;
+    let _ = writeln!(out, "NPASS SPOT_CAPTURE label={label} view={view} opens_seen={} closes={} skipped_in_flight={} orphan_closes={} passes_reopened={} passes_lost={} open_at_disarm={}",
+        c.opens_seen, c.closes, c.skipped_in_flight, c.orphan_closes, c.passes_reopened, c.passes_lost, state.open_at_disarm);
+    let accounted = state.accounted();
+    let _ = write!(out, "NPASS SPOT_ACCOUNT label={label} view={view} opened_by_capture={} accounted={accounted}", state.opened);
+    let unaccounted = i128::from(state.opened) - i128::from(accounted);
+    if unaccounted != 0 { let _ = write!(out, " unaccounted={unaccounted}"); }
+    let _ = write!(out, " refated={}", state.refated);
+    let mut buckets = state.fates.clone();
+    for (name, count) in [(name::OPEN_AT_DISARM, state.open_unnamed), (name::OUTSIDE_ROOT, state.outside_root), (name::UNRESOLVED, state.unresolved)] {
+        if count != 0 { *buckets.entry(name).or_insert(0) += count; }
+    }
+    for (name, count) in &buckets { let _ = write!(out, " {name}={count}"); }
+    let _ = writeln!(out);
+}
+
+/// Arms the accounting for a test (the epoch of the test's windows).
+#[cfg(test)]
+pub(in crate::gpu) fn spot_arm_for_test(epoch: u64) { SPOT_EPOCH.store(epoch, Relaxed); }
+
 /// The window's whole-pass rows. Nothing off (no pass was seen). `NPASS WHOLE_SPOT` counts every outcome by name.
 /// `NPASS SPOT_DEPTH` is the scored Spot depth slice row for the proof's picture check (PROOF1 line 4): one per
 /// published pass, with the pass id, flip, the image's key and the draw count. `saved=1` with the readback's
@@ -226,9 +400,16 @@ pub(in crate::gpu) fn totals() -> (u64, u64, u64, Vec<(&'static str, u64)>) {
 /// readback failed); the scorer reads an unsaved row as present but unsaved.
 pub(in crate::gpu) fn render_rows(out: &mut String, label: &str, view: Option<u32>) {
     use std::fmt::Write;
-    let (opened, published, replayed, refused) = totals();
+    let (opened, published, replayed, mut refused) = totals();
     let view = view.map_or_else(|| "unknown".to_owned(), |v| v.to_string());
-    if opened == 0 && refused.is_empty() {
+    // The accounting (armed windows only): what the report finds in the capture, and the lookups' never-found windows.
+    let epoch = SPOT_EPOCH.load(Relaxed);
+    let spot = (epoch != 0).then(|| spot_state(epoch));
+    if let Some(state) = spot.as_ref().filter(|s| s.outside_root != 0) {
+        refused.push((name::OUTSIDE_ROOT, state.outside_root));
+        refused.sort_by_key(|(name, _)| *name);
+    }
+    if opened == 0 && refused.is_empty() && spot.is_none() {
         // (A key map lookup can be refused with no pass open: the row stands alone, and prints nothing with no count.)
         super::issues::render_row(out, label, &view);
         return;
@@ -237,6 +418,7 @@ pub(in crate::gpu) fn render_rows(out: &mut String, label: &str, view: Option<u3
     let _ = write!(out, "NPASS WHOLE_SPOT label={label} view={view} opened={opened} published={published} replayed={replayed} refused={total}");
     for (name, count) in &refused { let _ = write!(out, " {name}={count}"); }
     let _ = writeln!(out);
+    if let Some(state) = &spot { render_spot(out, label, &view, state); }
     // The register-writing packets the settle's `Packets` rule refuses in the scanned spans (nothing before a bind).
     let (passes, sets, loads, load_passes) = span_writer_totals();
     if passes != 0 || load_passes != 0 {
@@ -743,9 +925,11 @@ impl<S> WholeCp<S> {
             return;
         }
         self.occurrence = 0;
-        self.pending.clear();
+        // (A window the last buffer's walk never reached is named, not forgotten.)
+        for win in self.pending.drain(..) { spot_drop(win.epoch, win.producer, win.bind_serial, name::BIND_UNREACHED); }
         let epoch = super::super::epoch();
         self.pending = seal::windows_in(epoch, addr, addr + 4 * u64::from(size));
+        spot_found(&self.pending);
         // (The windows are sorted by bind cursor; the CP meets them in order.)
         self.pending.reverse();
     }
@@ -773,12 +957,17 @@ impl<S> WholeCp<S> {
             return Step::Go;
         }
         while let Some(win) = self.pending.last().copied() {
-            if win.bind < cur { self.pending.pop(); continue; }
+            if win.bind < cur {
+                self.pending.pop();
+                spot_drop(win.epoch, win.producer, win.bind_serial, name::BIND_PASSED);
+                continue;
+            }
             if win.bind != cur { break; }
             self.pending.pop();
             self.occurrence += 1;
             if let Some(why) = self.bind(port, source, &win, read) {
                 count_refusal(why);
+                spot_fate(win.epoch, win.producer, win.bind_serial, why);
             }
             break;
         }
@@ -923,6 +1112,7 @@ impl<S> WholeCp<S> {
         match close_pass(port, &mut walk) {
             Ok(()) => {
                 count_published();
+                spot_fate(walk.key.epoch, walk.key.producer, walk.key.bind_serial, name::PUBLISHED);
                 if let Ok(t) = walk.facts.target() {
                     let k = t.key;
                     note_slice(Slice { pass, seq: flightrec::accepted_sequence(), key: (k.base, k.format.as_raw(), k.width, k.height, k.layers),
@@ -964,6 +1154,7 @@ impl<S> WholeCp<S> {
     /// registers go back to the bind and the interval runs once on the old core.
     fn refuse<P: Port<State = S>>(port: &mut P, mut walk: Box<Walk<S>>, why: &'static str) -> Step {
         count_refusal(why);
+        spot_fate(walk.key.epoch, walk.key.producer, walk.key.bind_serial, name::REPLAYED);
         if let Some(be) = port.backend() { be.pass_drop(PassRefusal::NotOpen); }
         walk.facts.withdraw(why);
         sw_feed::retire_pass(walk.key, Some(why));
@@ -977,6 +1168,7 @@ impl<S> WholeCp<S> {
     pub(in crate::gpu) fn abandon<P: Port<State = S>>(&mut self, port: &mut P) {
         let Some(mut walk) = self.walk.take() else { return };
         count_refusal(name::CP_CHANGED);
+        spot_fate(walk.key.epoch, walk.key.producer, walk.key.bind_serial, name::CP_CHANGED);
         if let Some(be) = port.backend() { be.pass_drop(PassRefusal::NotOpen); }
         walk.facts.withdraw(name::CP_CHANGED);
         sw_feed::retire_pass(walk.key, Some(name::CP_CHANGED));
@@ -1422,6 +1614,7 @@ pub(in crate::gpu) fn submit_cut(queue_id: u32, buffers: &[(u64, u32)]) {
     for key in seal::open_at_submit(epoch, buffers) {
         sw_feed::publish_refused(key, name::UNCLOSED);
         count_refusal(name::UNCLOSED);
+        spot_fate(key.epoch, key.producer, key.bind_serial, name::UNCLOSED);
     }
 }
 
@@ -2087,6 +2280,110 @@ mod tests {
         // (Off, no bind runs: the span-writer count is zero and prints no row.)
         assert_eq!(span_writer_totals(), (0, 0, 0, 0));
         assert!(port.restored.is_empty());
+    }
+
+    // ----- every Spot pass the capture opened ends in one named bucket (round 12) -----
+
+    /// One pass through the mini CP as the accounting sees it: the capture opened it (`spot_opened`), the window is
+    /// `(producer 2, serial)`, `setup` shapes the port and the facts.
+    fn accounted_pass(serial: u64, setup: impl FnOnce(&mut FakePort, &mut FakeSource)) -> Trace {
+        spot_opened(1);
+        claimed();
+        let _device = defer::test_device();
+        let mem = standard();
+        let mut wcp = pending(&mem);
+        wcp.pending[0].bind_serial = serial;
+        let mut port = FakePort::new();
+        let mut source = FakeSource::new();
+        setup(&mut port, &mut source);
+        let trace = walk(&mut wcp, &mut port, &source, &mem);
+        let _ = defer::release();
+        trace
+    }
+
+    #[test]
+    fn a_walk_that_starts_past_a_pending_bind_counts_pass_bind_passed() {
+        let _g = gate();
+        spot_arm_for_test(1);
+        let mem = standard();
+        let end = BASE + 4 * mem.len() as u64;
+        let read = reader(&mem);
+        let mut wcp = pending(&mem);
+        let mut port = FakePort::new();
+        spot_opened(1);
+        // The cursor is already past the window's bind (it was not at the bind when the check ran).
+        assert_eq!(wcp.step(&mut port, &FakeSource::new(), BASE + 8, end, &read), Step::Go);
+        assert!(wcp.idle());
+        assert_eq!(totals().3, [(name::BIND_PASSED, 1)]);
+        let mut rows = String::new();
+        render_rows(&mut rows, "A", Some(1));
+        assert!(rows.contains(" pass_bind_passed=1"), "{rows}");
+        assert!(rows.contains("opened_by_capture=1 accounted=1 refated=0 pass_bind_passed=1"), "{rows}");
+    }
+
+    #[test]
+    fn every_pass_the_capture_opened_ends_in_one_named_bucket_and_a_leak_prints_unaccounted() {
+        let _g = gate();
+        spot_arm_for_test(1);
+        // Published, replayed after the open (the executor refused at the publish), refused at the bind, passed by the
+        // cursor, lost at the open, evicted before any lookup found it.
+        let published = accounted_pass(1, |_, _| {});
+        assert_eq!(published.steps, [Step::Published]);
+        let replayed = accounted_pass(2, |port, _| port.be.publish_err = Some("handback_commit_unproved"));
+        assert_eq!(replayed.steps, [Step::Replay { at: BASE }]);
+        let refused = accounted_pass(3, |_, source| source.refuse = Some("depth_target_unproved"));
+        assert_eq!(refused.steps, []);
+        spot_opened(1);
+        let mem = standard();
+        let mut wcp = pending(&mem);
+        wcp.pending[0].bind_serial = 4;
+        let _ = wcp.step(&mut FakePort::new(), &FakeSource::new(), BASE + 8, BASE + 4 * mem.len() as u64, &reader(&mem));
+        spot_opened(1);
+        spot_drop(1, 2, 5, name::OPEN_BUSY);
+        spot_opened(1);
+        spot_evicted(1, &SealWindow { bind_serial: 6, ..window(&mem) });
+        let mut rows = String::new();
+        render_rows(&mut rows, "M", Some(1));
+        let line = rows.lines().find(|l| l.starts_with("NPASS SPOT_ACCOUNT ")).unwrap_or_default();
+        assert!(line.contains(" opened_by_capture=6 accounted=6 refated=0 "), "{rows}");
+        assert!(!rows.contains("unaccounted="), "{rows}");
+        for bucket in ["published=1", "replayed=1", "depth_target_unproved=1", "pass_bind_passed=1", "spot_open_busy=1", "spot_window_evicted=1"] {
+            assert!(line.contains(&format!(" {bucket}")), "{bucket}: {rows}");
+        }
+        // The counters row prints every field, zero or not, beside the whole-pass row.
+        assert!(rows.contains("NPASS SPOT_CAPTURE label=M view=1 opens_seen=0 closes=0 skipped_in_flight=0 orphan_closes=0 passes_reopened=0 passes_lost=0 open_at_disarm=0"), "{rows}");
+        // A pass the capture opened that no bucket names is never hidden.
+        spot_opened(1);
+        let mut rows = String::new();
+        render_rows(&mut rows, "M", Some(1));
+        assert!(rows.contains(" opened_by_capture=7 accounted=6 unaccounted=1 "), "{rows}");
+        // A pass named twice keeps its first name and shows as `refated`.
+        spot_drop(1, 2, 5, name::OPEN_CAP);
+        let mut rows = String::new();
+        render_rows(&mut rows, "M", Some(1));
+        assert!(rows.contains(" refated=1 "), "{rows}");
+    }
+
+    #[test]
+    fn unarmed_the_accounting_counts_nothing_and_prints_nothing_new() {
+        let _g = gate();
+        assert!(!spot_counting(1));
+        spot_opened(1);
+        spot_drop(1, 2, 3, name::OPEN_BUSY);
+        spot_fate(1, 2, 4, name::PUBLISHED);
+        spot_event(1, name::SHARD_BUSY);
+        spot_evicted(1, &window(&[0]));
+        spot_found(&[window(&[0])]);
+        // The CP's own paths: a bind passed, a window met no bind.
+        let mem = standard();
+        let mut wcp = pending(&mem);
+        let _ = wcp.step(&mut FakePort::new(), &FakeSource::new(), BASE + 8, BASE + 4 * mem.len() as u64, &reader(&mem));
+        assert_eq!(totals(), (0, 0, 0, Vec::new()));
+        let mut rows = String::new();
+        render_rows(&mut rows, "A", Some(1));
+        assert_eq!(rows, "");
+        let ledger = LEDGER.lock();
+        assert_eq!((ledger.opened, ledger.fates.len(), ledger.found.len(), ledger.refated), (0, 0, 0, 0));
     }
 
     // ----- the settle span, the write set and streamout (items 1-3) -----

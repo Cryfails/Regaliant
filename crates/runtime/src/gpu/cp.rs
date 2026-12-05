@@ -3160,6 +3160,10 @@ thread_local! {
     static CUR_SUB: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
+/// The issuing CP's submission ordinal for an armed whole-pass origin.
+#[allow(dead_code)] // Called by the whole-pass origin integration.
+pub(in crate::gpu) fn current_submission() -> u64 { CUR_SUB.with(std::cell::Cell::get) }
+
 static LABEL_LOG: parking_lot::Mutex<std::collections::VecDeque<LabelEvent>> = parking_lot::Mutex::new(std::collections::VecDeque::new());
 static WAITED: parking_lot::Mutex<Option<HashSet<u64>>> = parking_lot::Mutex::new(None);
 

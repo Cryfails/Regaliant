@@ -61,7 +61,7 @@ pub(in crate::gpu) enum Refusal {
     History, Identity, Grown, Resubmitted, SharedWriter, Secondary,
     Snapshot, StreamChanged, PairChanged, PairWindow, PairReceipt, CachedWord, Offset,
     Budget, WritesUnknown, ShaderWrites, MemoryWrite, UnknownOpcode, Predicate,
-    Branch, StackUnderflow, StackOverflow, Unseeded, DefaultClip, Bit22, Viewport, Clear, Unclosed,
+    Branch, StackUnderflow, StackOverflow, Unseeded, DefaultClip, Bit22, Viewport, Clear, Unclosed, BlockCount,
 }
 
 impl Refusal {
@@ -92,6 +92,7 @@ impl Refusal {
             Self::Viewport => "effective_attachments_unread",
             Self::Clear => "clear_intent_unread",
             Self::Unclosed => "packet_consumed_unchecked",
+            Self::BlockCount => "clip_stamp_block_count",
         }
     }
 

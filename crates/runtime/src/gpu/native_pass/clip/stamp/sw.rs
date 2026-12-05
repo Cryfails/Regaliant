@@ -368,6 +368,7 @@ fn from_record(reason: dp::Refusal) -> StampRefusal {
         R::Unseeded => StampRefusal::Unseeded,
         R::DefaultClip => StampRefusal::Default,
         R::Bit22 => StampRefusal::Bit22,
+        R::BlockCount => StampRefusal::BlockCount,
     }
 }
 

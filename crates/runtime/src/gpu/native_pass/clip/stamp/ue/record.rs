@@ -88,6 +88,7 @@ pub(super) fn convert(reason: dp::Refusal) -> Refusal {
         R::Unseeded => S::Unseeded.into(),
         R::DefaultClip => S::Default.into(),
         R::Bit22 => S::Bit22.into(),
+        R::BlockCount => S::BlockCount.into(),
     }
 }
 

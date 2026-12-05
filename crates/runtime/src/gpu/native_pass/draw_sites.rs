@@ -52,7 +52,18 @@ const TEXT_END: u32 = 0x1e7848c;
 const CALLER_BITS: u32 = 25;
 const CALLER_MASK: u32 = (1 << CALLER_BITS) - 1;
 const FLIP_MASK: u32 = 0xff;
-const EPOCH_SHIFT: u32 = 8;
+/// The Spot capture's own enable. Separate from the census flips: the census counts every guard entry, the Spot
+/// capture reads the DrawIndexOffset call at 0x91440c (`SITE_DRAW`) and counts the indirect multi call
+/// (`SITE_INDIRECT`) while a Spot pass is open on the thread.
+const SPOT_BIT: u32 = 1 << 8;
+/// The census is armed (flips may follow). Without it a cut must not turn the census on.
+const CENSUS_BIT: u32 = 1 << 9;
+const EPOCH_SHIFT: u32 = 10;
+/// What the trampoline tests: the census flip or the Spot enable.
+const TRAMPOLINE_MASK: u32 = FLIP_MASK | SPOT_BIT;
+/// `SITES` entries the Spot capture uses: the guard call at 0x91440c and the indirect multi call at 0xa2a20a.
+const SITE_DRAW: usize = 1;
+const SITE_INDIRECT: usize = 4;
 pub(super) const MAX_EPOCH: u64 = (u32::MAX >> EPOCH_SHIFT) as u64;
 const FLIPS: usize = super::report::LONG_INTERVALS;
 const THREAD_SLOTS: usize = 32;
@@ -62,7 +73,7 @@ const UNUSED: usize = 1;
 const DROPPED: usize = 2;
 
 // High bits identify the arm, even when pending. The trampoline tests only
-// the low bits, which are zero off and otherwise name the current flip + 1.
+// the low nine bits: the census flip + 1 (zero off) and the Spot enable.
 static GATE: AtomicU32 = AtomicU32::new(0);
 static TITLE: OnceLock<Result<Title, (u64, String)>> = OnceLock::new();
 static NEXT_THREAD: AtomicUsize = AtomicUsize::new(0);
@@ -82,6 +93,16 @@ impl Title {
     fn text_rva(&self, pc: u64) -> Option<u32> {
         let rva = pc.checked_sub(self.base)?;
         (rva < u64::from(TEXT_END)).then_some(rva as u32)
+    }
+
+    /// The `SITES` index of a used guard's call, or None for any other return.
+    fn site_index(&self, guard: usize, return_pc: u64) -> Option<usize> {
+        if !GUARDS[guard].used {
+            return None;
+        }
+        let rva = self.text_rva(return_pc)?.checked_sub(CALL_LEN)?;
+        let index = SITES.binary_search_by_key(&rva, |s| s.0).ok()?;
+        (SITES[index].1 == guard).then_some(index)
     }
 
     fn classify(&self, guard: usize, return_pc: u64, caller_pc: impl FnOnce() -> u64) -> Hit {
@@ -160,7 +181,7 @@ pub(super) fn guard_hook(
 ) -> GatedHook {
     GatedHook {
         rva, len, handler: GatedHandler::Arguments { call, xmm: 0, xmm_gate: 0, timing_mask: 0 },
-        arg: index, gate: Some((gate as *const AtomicU32 as u64, FLIP_MASK)), timing: None,
+        arg: index, gate: Some((gate as *const AtomicU32 as u64, TRAMPOLINE_MASK)), timing: None,
     }
 }
 
@@ -177,11 +198,60 @@ pub(super) fn require_hooks() -> Result<(), &'static str> {
 }
 
 pub(super) fn arm(epoch: u64) {
-    GATE.store((epoch as u32) << EPOCH_SHIFT, Relaxed);
+    arm_in(&GATE, epoch);
 }
 
+fn arm_in(gate: &AtomicU32, epoch: u64) {
+    // The census arm keeps this epoch's Spot enable, and drops any other epoch's.
+    let _ = gate.fetch_update(Relaxed, Relaxed, |old| {
+        let spot = if u64::from(old >> EPOCH_SHIFT) == epoch { old & SPOT_BIT } else { 0 };
+        Some(((epoch as u32) << EPOCH_SHIFT) | CENSUS_BIT | spot)
+    });
+}
+
+/// Stops both the census and the Spot capture.
 pub(super) fn stop() {
     GATE.store(0, Relaxed);
+}
+
+/// The Spot capture's enable for `epoch`: on when `on`, else off. Called when the readers arm. Nothing else
+/// changes: the census flips of this epoch stay as they are. An epoch that does not fit the gate stays off.
+pub(in crate::gpu::native_pass) fn spot_gate(epoch: u64, on: bool) {
+    spot_gate_in(&GATE, epoch, on);
+}
+
+fn spot_gate_in(gate: &AtomicU32, epoch: u64, on: bool) {
+    if !on {
+        spot_off_in(gate, epoch);
+        return;
+    }
+    if epoch == 0 || epoch > MAX_EPOCH {
+        return;
+    }
+    let _ = gate.fetch_update(Relaxed, Relaxed, |old| {
+        let keep = if u64::from(old >> EPOCH_SHIFT) == epoch { old } else { (epoch as u32) << EPOCH_SHIFT };
+        Some(keep | SPOT_BIT)
+    });
+}
+
+/// The window of `epoch` ended: its Spot enable goes, and the whole gate when nothing else holds it.
+pub(in crate::gpu::native_pass) fn spot_off(epoch: u64) {
+    spot_off_in(&GATE, epoch);
+}
+
+fn spot_off_in(gate: &AtomicU32, epoch: u64) {
+    let _ = gate.fetch_update(Relaxed, Relaxed, |old| {
+        if old & SPOT_BIT == 0 || u64::from(old >> EPOCH_SHIFT) != epoch {
+            return None;
+        }
+        let next = old & !SPOT_BIT;
+        Some(if next & (CENSUS_BIT | FLIP_MASK) == 0 { 0 } else { next })
+    });
+}
+
+/// A reset or a level-zero transition: both enables go.
+pub(in crate::gpu::native_pass) fn spot_stop() {
+    stop();
 }
 
 pub(super) fn cut(epoch: u64, sequence: u64, first: u64, last: u64) {
@@ -190,11 +260,14 @@ pub(super) fn cut(epoch: u64, sequence: u64, first: u64, last: u64) {
 
 fn advance(gate: &AtomicU32, epoch: u64, sequence: u64, first: u64, last: u64) {
     let old = gate.load(Relaxed);
-    if old == 0 || u64::from(old >> EPOCH_SHIFT) != epoch || last == 0 || sequence < first {
+    if old & CENSUS_BIT == 0 || u64::from(old >> EPOCH_SHIFT) != epoch || last == 0 || sequence < first {
         return;
     }
     let next = if sequence < last {
         (old & !FLIP_MASK) | (sequence - first + 1) as u32
+    } else if old & SPOT_BIT != 0 {
+        // The census window ended; a Spot capture of the same epoch goes on.
+        old & !(FLIP_MASK | CENSUS_BIT)
     } else {
         0
     };
@@ -211,14 +284,31 @@ fn entry_rsp(regs: *const u64) -> u64 {
 extern "sysv64" fn hit(regs: *const u64, guard: u32, gate: u32, _: *const [u8; 16]) -> *const u64 {
     let Some(Ok(title)) = TITLE.get() else { return std::ptr::null() };
     let guard = guard as usize;
+    let census = gate & FLIP_MASK != 0;
+    // Only the two guards the Spot capture reads matter when the census is off.
+    if !census && !matches!(guard, 2 | 5) {
+        return std::ptr::null();
+    }
     let rsp = entry_rsp(regs);
     let return_pc = if GUARDS[guard].used { unsafe { *(rsp as *const u64) } } else { 0 };
+    let epoch = u64::from(gate >> EPOCH_SHIFT);
+    if gate & SPOT_BIT != 0 {
+        use super::packet::spot;
+        match title.site_index(guard, return_pc) {
+            // Every register is the trampoline's saved bank, as the census reads it.
+            Some(SITE_DRAW) => spot::draw(epoch, unsafe { &*regs.cast::<[u64; 16]>() }),
+            Some(SITE_INDIRECT) => spot::indirect_multi(epoch),
+            _ => {}
+        }
+    }
+    if !census {
+        return std::ptr::null();
+    }
     let hit = title.classify(guard, return_pc, || {
         // The checked call belongs to a shared helper with a live RBP frame.
         // Keep its immediate return RVA, as E1 lists it for this first frame.
         unsafe { *((*regs.add(5) + 8) as *const u64) }
     });
-    let epoch = u64::from(gate >> EPOCH_SHIFT);
     let flip = ((gate & FLIP_MASK) - 1) as usize;
     let thread = THREAD_SLOT.with(|cell| {
         let index = cell.get();
@@ -398,7 +488,7 @@ mod tests {
     #[test]
     fn gate_opens_only_between_scored_flip_boundaries() {
         let epoch = 3;
-        let pending = (epoch as u32) << EPOCH_SHIFT;
+        let pending = ((epoch as u32) << EPOCH_SHIFT) | CENSUS_BIT;
         let gate = AtomicU32::new(pending);
         advance(&gate, epoch, 10, 10, 0);
         advance(&gate, epoch, 9, 10, 138);
@@ -411,6 +501,67 @@ mod tests {
         advance(&gate, epoch, 138, 10, 138);
         advance(&gate, epoch, 10, 10, 138);
         assert_eq!(gate.load(Relaxed), 0);
+    }
+
+    #[test]
+    fn spot_sites_are_the_draw_call_and_the_indirect_multi_call() {
+        let title = Title { base: 0x1000_0000 };
+        assert_eq!((SITES[SITE_DRAW].0, SITES[SITE_DRAW].1), (0x91440c, 2));
+        assert_eq!((SITES[SITE_INDIRECT].0, SITES[SITE_INDIRECT].1), (0xa2a20a, 5));
+        let at = |rva: u32| title.base + u64::from(rva);
+        assert_eq!(title.site_index(2, at(0x914411)), Some(SITE_DRAW));
+        assert_eq!(title.site_index(5, at(0xa2a20f)), Some(SITE_INDIRECT));
+        // The other guard-2 calls, a wrong guard, an unused guard and a return outside the text are no Spot site.
+        assert_eq!(title.site_index(2, at(0x9144eb)), Some(2));
+        assert_eq!(title.site_index(3, at(0x914411)), None);
+        assert_eq!(title.site_index(1, at(0x914411)), None);
+        assert_eq!(title.site_index(2, at(0x914412)), None);
+        assert_eq!(title.site_index(2, title.base + u64::from(TEXT_END) + 0x914411), None);
+        assert_eq!(title.site_index(2, 0), None);
+    }
+
+    #[test]
+    fn spot_enable_is_separate_from_the_census_flips() {
+        let epoch = 5;
+        let tag = (epoch as u32) << EPOCH_SHIFT;
+        let gate = AtomicU32::new(0);
+        // Off: no word, so the trampoline never calls.
+        assert_eq!(gate.load(Relaxed) & TRAMPOLINE_MASK, 0);
+        // Spot alone: the trampoline calls, the census has no flip and no arm for a cut to continue.
+        spot_gate_in(&gate, epoch, true);
+        assert_eq!(gate.load(Relaxed), tag | SPOT_BIT);
+        advance(&gate, epoch, 10, 10, 138);
+        assert_eq!(gate.load(Relaxed), tag | SPOT_BIT);
+        assert_eq!(gate.load(Relaxed) & FLIP_MASK, 0);
+        // The census arm of the same epoch keeps the Spot enable, and a cut then adds flips.
+        arm_in(&gate, epoch);
+        assert_eq!(gate.load(Relaxed), tag | CENSUS_BIT | SPOT_BIT);
+        advance(&gate, epoch, 10, 10, 138);
+        assert_eq!(gate.load(Relaxed), tag | CENSUS_BIT | SPOT_BIT | 1);
+        // The census window ends, the Spot capture goes on.
+        advance(&gate, epoch, 138, 10, 138);
+        assert_eq!(gate.load(Relaxed), tag | SPOT_BIT);
+        // The Spot end clears only its own epoch.
+        spot_off_in(&gate, epoch + 1);
+        assert_eq!(gate.load(Relaxed), tag | SPOT_BIT);
+        spot_off_in(&gate, epoch);
+        assert_eq!(gate.load(Relaxed), 0);
+        // Census armed, Spot on then off: the census arm stays.
+        arm_in(&gate, epoch);
+        spot_gate_in(&gate, epoch, true);
+        spot_gate_in(&gate, epoch, false);
+        assert_eq!(gate.load(Relaxed), tag | CENSUS_BIT);
+        // A census arm of a later epoch drops the old Spot enable.
+        spot_gate_in(&gate, epoch, true);
+        arm_in(&gate, epoch + 1);
+        assert_eq!(gate.load(Relaxed), ((epoch as u32 + 1) << EPOCH_SHIFT) | CENSUS_BIT);
+        // An epoch that does not fit stays off.
+        let gate = AtomicU32::new(0);
+        spot_gate_in(&gate, MAX_EPOCH + 1, true);
+        spot_gate_in(&gate, 0, true);
+        assert_eq!(gate.load(Relaxed), 0);
+        spot_gate_in(&gate, MAX_EPOCH, true);
+        assert_eq!(gate.load(Relaxed), (MAX_EPOCH as u32) << EPOCH_SHIFT | SPOT_BIT);
     }
 
     #[test]

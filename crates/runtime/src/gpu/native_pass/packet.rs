@@ -3130,11 +3130,14 @@ fn link(id: usize) -> std::num::NonZeroUsize {
     std::num::NonZeroUsize::new(id + 1).unwrap()
 }
 
+// Overlapped seals are pruned, so they need no retained routing refusal.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SealRoute { Normal, Overlap, ForcedOld, Legacy }
+
 struct SealedLink {
     span: super::span::Sealed,
-    overlap: bool,
+    route: SealRoute,
     acceptance: c3::Acceptance,
-    old_gate: Option<c2w::GateRefusal>,
     refusal: Option<c3::WalkRefusal>,
     execution_hash: AtomicU8,
     start_seen: AtomicBool,
@@ -3153,13 +3156,13 @@ impl PendingBatch {
             next = sealed.next;
             if let Some(score) = &self.c3 {
                 let walk = unsafe { (*slot.walk.get()).assume_init_ref() };
-                if sealed.overlap {
+                if sealed.route == SealRoute::Overlap {
                     score.refusal(c3::Reason::Overlap, walk.count, walk.caller_rva);
                 } else if let Some(reason) = sealed.refusal {
                     score.refusal(reason, walk.count, walk.caller_rva);
                 }
             }
-            if sealed.overlap {
+            if sealed.route == SealRoute::Overlap {
                 unsafe { (*slot.sealed.get()).assume_init_drop(); }
                 pool.totals.unmatched.fetch_add(1, Relaxed);
                 pool.release(id);
@@ -3188,9 +3191,9 @@ impl PendingBatch {
         if let Some(parts) = &self.w_parts { parts[id].store(0, Relaxed); }
         if let Some(w2) = &self.w2 { w2.reset(pool.view(walk).handles()); }
         unsafe { (*pool.slots[id].sealed.get()).write(SealedLink {
-            span, overlap: false, execution_hash: AtomicU8::new(0), start_seen: AtomicBool::new(false),
+            span, route: SealRoute::Normal, execution_hash: AtomicU8::new(0), start_seen: AtomicBool::new(false),
             acceptance: if admission == Some(Ok(())) { c3::Acceptance::Candidate } else { c3::Acceptance::Legacy },
-            old_gate: None, refusal: admission.and_then(Result::err).map(c3::WalkRefusal::from),
+            refusal: admission.and_then(Result::err).map(c3::WalkRefusal::from),
             rres_first: self.w_parts.as_ref().map(|_| AtomicU8::new(0)), next: self.first,
         }); }
         self.first = Some(link(id));
@@ -3807,9 +3810,9 @@ fn try_match(pool: &Pool, id: usize, walk: &Walk, batch: &mut PendingBatch,
     // Acceptance exclusively owns the initialized chain until publication.
     let mut access = unsafe { pool.bank().accept(walk.chain, walk.count, walk.run_count) };
     settle_members_profiled(pool, &mut access, memory, !walk.legacy_reads, k2t_observes(walk.epoch));
-    let old_gate = score.as_ref().and_then(|score| c2w::old_gate(score.mode, walk.legacy_reads));
+    let route = score.as_ref().map_or(SealRoute::Normal, |score| c2w::seal_route(score.mode, walk.legacy_reads));
     let admission = score.as_ref().map(|_| {
-        if old_gate.is_some() { return Err(c3::Reason::Arm); }
+        if route != SealRoute::Normal { return Err(c3::Reason::Arm); }
         span.and_then(|()| c3::check_walk(walk, access.view()))
     });
     // Only a verified span can make another verified span ambiguous.
@@ -3821,21 +3824,19 @@ fn try_match(pool: &Pool, id: usize, walk: &Walk, batch: &mut PendingBatch,
         if span.accepted_ordinal == selected.0 as u32
             && overlap(walk.bounds.cursor, walk.span_end, span.walk.bytes.start, span.walk.bytes.end)
         {
-            other.overlap = true;
+            other.route = SealRoute::Overlap;
             overlaps = true;
         }
         next = other.next;
     }
     batch.push(pool, id, walk, selected, admission);
-    if old_gate.is_some() {
-        unsafe { (*pool.slots[id].sealed.get()).assume_init_mut().old_gate = old_gate; }
-    }
     if admission == Some(Ok(())) {
         c2w::seal_candidate(score.as_deref(), id, |need| c2w::seal_need(need, walk, access.view()));
         if let Some(words) = packets { c2w::seal_packets(score.as_deref(), id, walk, words); }
     }
-    if overlaps {
-        unsafe { (*pool.slots[id].sealed.get()).assume_init_mut().overlap = true; }
+    let route = if overlaps { SealRoute::Overlap } else { route };
+    if route != SealRoute::Normal {
+        unsafe { (*pool.slots[id].sealed.get()).assume_init_mut().route = route; }
     }
     true
 }

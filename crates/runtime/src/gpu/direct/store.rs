@@ -25,7 +25,10 @@ pub(super) use native::{NativeTag, NativeTags};
 #[cfg(test)]
 pub(super) mod tests;
 
-const PROGRAM_MAGIC: &[u8; 8] = b"DSA7P003";
+// P004 (owner approval 2026-12-05, RPERF-D141): a stage header may end with the
+// stage's saved semantic words (store_id::recorded_semantics). The layout is P003's.
+const PROGRAM_MAGIC: &[u8; 8] = b"DSA7P004";
+const PROGRAM_MAGIC_V3: &[u8; 8] = b"DSA7P003";
 const PROGRAM_MAGIC_V2: &[u8; 8] = b"DSA7P002";
 const PROGRAM_MAGIC_V1: &[u8; 8] = b"DSA7P001";
 const BINARY_MAGIC: &[u8; 8] = b"DSA7B005";
@@ -34,7 +37,9 @@ const BINARY_MAGIC_V3: &[u8; 8] = b"DSA7B003";
 const BINARY_MAGIC_V1: &[u8; 8] = b"DSA7B001";
 const BINARY_MAGIC_V2: &[u8; 8] = b"DSA7B002";
 pub(super) const MAX_CODE_WORDS: usize = 65_536;
-pub(super) const MAX_HEADER_BYTES: usize = 0x1e + 2 * 255 * 8;
+/// The most semantic words a stage header may carry (PS inputs are at most 32).
+pub(super) const MAX_SEMANTICS: usize = 64;
+pub(super) const MAX_HEADER_BYTES: usize = 0x1e + 2 * 255 * 8 + 4 * MAX_SEMANTICS;
 const MAX_SPEC_BYTES: usize = 256 * 1024;
 pub(super) const MAX_BINDINGS: usize = 512;
 // The final analysis visits each instruction once and records at most
@@ -300,6 +305,8 @@ impl Program {
     fn decode(bytes: &[u8]) -> Result<Self, String> {
         let magic = if bytes.starts_with(PROGRAM_MAGIC) {
             PROGRAM_MAGIC
+        } else if bytes.starts_with(PROGRAM_MAGIC_V3) {
+            PROGRAM_MAGIC_V3
         } else if bytes.starts_with(PROGRAM_MAGIC_V2) {
             PROGRAM_MAGIC_V2
         } else {
@@ -327,7 +334,7 @@ impl Program {
         } else {
             native::legacy()
         };
-        if magic == PROGRAM_MAGIC {
+        if magic == PROGRAM_MAGIC || magic == PROGRAM_MAGIC_V3 {
             vs.decode_write_bits(&mut input)?;
             if let Some(ps) = &mut ps {
                 ps.decode_write_bits(&mut input)?;

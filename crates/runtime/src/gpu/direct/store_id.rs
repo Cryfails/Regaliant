@@ -250,6 +250,44 @@ pub(super) fn recorded_ps_input_controls(header: &[u8]) -> Option<Vec<PsInput>> 
     }).collect()
 }
 
+/// The stage's semantic words saved after its register pairs (record P004, Header::read
+/// in capture.rs): PS input words for a pixel header, VS output words for a vertex header.
+/// `None` when the header does not carry them (a P003 header with a nonempty array).
+pub(super) fn recorded_semantics(header: &[u8]) -> Option<Vec<u32>> {
+    let half = |at: usize| Some(u16::from_le_bytes(header.get(at..at + 2)?.try_into().ok()?));
+    let count = match *header.get(0x1a)? {
+        1 => u32::from_le_bytes(header.get(0x10..0x14)?.try_into().ok()?) as usize,
+        2 => usize::from(half(0x16)?),
+        _ => return None,
+    };
+    let pairs = usize::from(*header.get(0x1b)?) + usize::from(*header.get(0x1c)?);
+    let words = header.get(0x1e + 8 * pairs..)?;
+    (words.len() == 4 * count).then(|| words.chunks_exact(4).map(|w| u32::from_le_bytes(w.try_into().unwrap())).collect())
+}
+
+/// PS input controls by the game's own interpolant-mapping rule (agc::input_control)
+/// over both saved arrays. `None`: an array was not saved. `Some(None)`: the arrays
+/// were saved but the count disagrees with SPI_PS_IN_CONTROL or a control uses a
+/// field the translator's PsInput cannot carry (FP16 halves).
+pub(super) fn semantic_ps_input_controls(vs: &[u8], ps: &[u8]) -> Option<Option<Vec<PsInput>>> {
+    let outputs = recorded_semantics(vs)?;
+    let inputs = recorded_semantics(ps)?;
+    Some((|| {
+        let declared = unique_register(recorded_pairs(ps)?, SPI_PS_IN_CONTROL_PAIR)? & 0x3f;
+        if declared as usize != inputs.len() || inputs.len() > 32 {
+            return None;
+        }
+        inputs.iter().map(|&input| {
+            let control = crate::hle::libs::agc::input_control(input, outputs.iter().copied());
+            (control & !0x73f == 0).then_some(PsInput {
+                param: (control & 0x1f) as u8,
+                flat: control & (1 << 10) != 0,
+                default: (control & 0x20 != 0).then_some(((control >> 8) & 3) as u8),
+            })
+        }).collect()
+    })())
+}
+
 /// Decoded effective write flags for the selected +911ab0 preset.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub(in crate::gpu::native_pass) struct PresetWrites {

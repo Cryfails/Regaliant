@@ -5,7 +5,9 @@ use super::{BinaryReadError, Family, Manifest, NativeTag, PairRow, Program, PsFa
 use super::kinds::{self, StoreKinds};
 use super::recipe::{self, Recipes};
 use crate::gpu::native_pass::direct::device::Device;
-use crate::gpu::native_pass::direct::store_id::{MrtClass, recorded_pixel_inputs, recorded_ps_input_controls};
+use crate::gpu::native_pass::direct::store_id::{
+    MrtClass, recorded_pixel_inputs, recorded_ps_input_controls, semantic_ps_input_controls,
+};
 use rdna::translate::MrtSpec;
 use crate::gpu::{exec, trcache, vk as runtime_vk};
 use ash::vk;
@@ -15,6 +17,8 @@ use std::path::{Path, PathBuf};
 use std::time::{Instant, UNIX_EPOCH};
 
 pub(super) const PIXEL_INPUT_CONTROL: &str = "pixel_input_control";
+/// The saved semantic arrays and the registered input controls disagree. Stops a build.
+pub(super) const PIXEL_INPUT_DIFFERS: &str = "pixel_input_differs";
 
 pub(crate) struct Request {
     build: bool,
@@ -308,6 +312,17 @@ pub(super) fn validate_row(program: &Program, row: &PairRow) -> Result<(), Strin
     Ok(())
 }
 
+/// The pixel inputs of a registered pair. The game's own interpolant-mapping rule over the
+/// saved semantic arrays (record P004) and the registered SPI_PS_INPUT_CNTL pairs must agree
+/// where both exist; either one alone is used; neither refuses by name.
+fn pixel_input_controls(vs: &[u8], ps: &[u8]) -> Result<Vec<rdna::translate::PsInput>, String> {
+    match (semantic_ps_input_controls(vs, ps), recorded_ps_input_controls(ps)) {
+        (Some(None), _) | (None, None) => Err(PIXEL_INPUT_CONTROL.into()),
+        (Some(Some(semantic)), Some(registered)) if semantic != registered => Err(PIXEL_INPUT_DIFFERS.into()),
+        (Some(Some(inputs)), _) | (None, Some(inputs)) => Ok(inputs),
+    }
+}
+
 pub(super) fn canonical_program(mut program: Program) -> Result<Program, String> {
     program.vs.original_modules.push((program.vs.spec.clone(), program.vs.spirv_hash));
     if let Some(ps) = &mut program.ps {
@@ -324,6 +339,7 @@ pub(super) fn canonical_program(mut program: Program) -> Result<Program, String>
         vertex = Some(id.spec.vertex);
     }
     program.store_ids = program.store_ids.into_iter().map(NativeTag::projected).collect();
+    let ps_inputs = program.ps.as_ref().map(|ps| pixel_input_controls(&program.vs.header, &ps.header)).transpose()?;
     if let Some(inputs) = vertex {
         let mut spec = program.vs.key_spec()?;
         spec.wave64 = inputs.wave64;
@@ -334,7 +350,7 @@ pub(super) fn canonical_program(mut program: Program) -> Result<Program, String>
         let mut spec = stage.key_spec()?;
         spec.wave64 = inputs.wave64;
         spec.ps_input_addr = inputs.input_addr;
-        spec.ps_inputs = recorded_ps_input_controls(&stage.header).ok_or(PIXEL_INPUT_CONTROL)?;
+        spec.ps_inputs = ps_inputs.clone().unwrap_or_default();
         let code = rdna::decode_program(&stage.code).map_err(|error| format!("decode stored code: {}", error.0))?;
         if code.iter().any(|inst| inst.enc == rdna::Enc::Vintrp && inst.intrp_attr() as usize >= spec.ps_inputs.len()) {
             return Err(PIXEL_INPUT_CONTROL.into());
@@ -572,6 +588,15 @@ fn reload_check(program: &Program, binaries: &Binaries, tally: &std::cell::Cell<
     same.then_some(()).ok_or_else(|| "recipe_store_kinds_differ".into())
 }
 
+/// `param:flat|smooth:default|-` per input, comma-joined; `-` for none.
+fn ps_inputs_text(inputs: &[rdna::translate::PsInput]) -> String {
+    if inputs.is_empty() {
+        return "-".into();
+    }
+    inputs.iter().map(|input| format!("{}:{}:{}", input.param, if input.flat { "flat" } else { "smooth" },
+        input.default.map_or("-".into(), |value| value.to_string()))).collect::<Vec<_>>().join(",")
+}
+
 fn kinds_check_line(tally: (u32, u32)) -> String {
     format!("A7 STORE_KINDS_CHECK same={} differ={}", tally.0, tally.1)
 }
@@ -591,6 +616,9 @@ fn compile(
         let modules = source.modules();
         let headers = Headers::new(c, program, modules);
         println!("A7 STORE_INDEX capture={:016x} prog={id:016x} store_ids={}", row.id, super::native::encode(&program.store_ids));
+        if let Some(ps) = &program.ps {
+            println!("A7 PS_INPUTS capture={:016x} prog={id:016x} inputs={}", row.id, ps_inputs_text(&ps.key_spec()?.ps_inputs));
+        }
         let (objects, create_us) = source.create(c, d, program, headers).map_err(|e| format!("shader create {id:016x}: {e}"))?;
         let binaries = objects.binaries(&source.recipes).map_err(|e| format!("shader binary {id:016x}: {e}"))?;
         translate_total += source.translate_us;
@@ -1081,6 +1109,69 @@ mod tests {
         assert_eq!(first.ps.as_ref().unwrap().key_spec().unwrap().ps_inputs,
             [PsInput { param: 3, flat: true, default: None }]);
         assert_eq!(canonical_program(missing).unwrap_err(), "pixel_input_control");
+    }
+
+    #[test]
+    fn native_pixel_inputs_follow_the_games_mapping_rule_over_saved_arrays() {
+        use rdna::translate::PsInput;
+        // v_interp_mov_f32 v5, p0, attr0.w; exp mrt0 v5; s_endpgm
+        let mut capture = captured_ps(vec![0xc8160302, 0xf8001801, 5, 0xbf810000], 0, 4, false, 0);
+        capture.ps.as_mut().unwrap().header[0x1e + 8 + 4] |= 1; // SPI_PS_IN_CONTROL.NUM_INTERP = 1
+        // AGC stage types at H+0x5a: pixel 1, vertex (NGG) 2.
+        capture.ps.as_mut().unwrap().header[0x1a] = 1;
+        capture.vs.header[0x1a] = 2;
+        let inputs = |program: Program| program.ps.unwrap().key_spec().unwrap().ps_inputs;
+        // Record P004: one VS output word and one PS input word after the register pairs.
+        let arrays = |capture: &Program, outputs: &[u32], ps_in: &[u32]| {
+            let mut program = capture.clone();
+            program.vs.header[0x16..0x18].copy_from_slice(&(outputs.len() as u16).to_le_bytes());
+            program.vs.header.extend(outputs.iter().flat_map(|word| word.to_le_bytes()));
+            let ps = program.ps.as_mut().unwrap();
+            ps.header[0x10..0x14].copy_from_slice(&(ps_in.len() as u32).to_le_bytes());
+            ps.header.extend(ps_in.iter().flat_map(|word| word.to_le_bytes()));
+            program
+        };
+        // Semantic 0x0c at hardware slot 0, PS input flat: parameter 0, flat, no default (eb531919's 0x400).
+        let flat = PsInput { param: 0, flat: true, default: None };
+        assert_eq!(inputs(canonical_program(arrays(&capture, &[0x0000_000c], &[0x0040_000c])).unwrap()), [flat]);
+        // The first output with the same semantic wins; its hardware slot is the parameter.
+        assert_eq!(inputs(canonical_program(arrays(&capture, &[0x0000_0109, 0x0000_030c, 0x0000_050c], &[0x0040_000c])).unwrap()),
+            [PsInput { param: 3, flat: true, default: None }]);
+        // No producer: the default value (bits 29:28 of the PS word) with OFFSET bit 5.
+        assert_eq!(inputs(canonical_program(arrays(&capture, &[0x0000_000d], &[0x2000_000c])).unwrap()),
+            [PsInput { param: 0, flat: false, default: Some(2) }]);
+        // FP16 halves cannot be carried: refused by name.
+        assert_eq!(canonical_program(arrays(&capture, &[0x0000_000c], &[0x0010_000c])).unwrap_err(), PIXEL_INPUT_CONTROL);
+        // The array count must equal SPI_PS_IN_CONTROL.NUM_INTERP.
+        assert_eq!(canonical_program(arrays(&capture, &[0x0000_000c], &[0x0040_000c, 0x0040_000d])).unwrap_err(), PIXEL_INPUT_CONTROL);
+        // Where the registered pair exists too, both must agree exactly.
+        let mut registered = arrays(&capture, &[0x0000_000c], &[0x0040_000c]);
+        let ps = registered.ps.as_mut().unwrap();
+        let at = 0x1e + 8 * usize::from(ps.header[0x1b]);
+        ps.header[0x1b] += 1;
+        ps.header.splice(at..at, 0x191u32.to_le_bytes().into_iter().chain(0x400u32.to_le_bytes()));
+        assert_eq!(inputs(canonical_program(registered.clone()).unwrap()), [flat]);
+        let ps = registered.ps.as_mut().unwrap();
+        ps.header[at + 4] = 1; // registered parameter 1
+        assert_eq!(canonical_program(registered).unwrap_err(), PIXEL_INPUT_DIFFERS);
+        assert!(refusal_stops_build(PIXEL_INPUT_DIFFERS));
+        // A P003 header (count declared, words not saved) falls back to the registered pairs: refused here.
+        let mut p003 = arrays(&capture, &[0x0000_000c], &[0x0040_000c]);
+        for stage in [&mut p003.vs, p003.ps.as_mut().unwrap()] {
+            let len = stage.header.len();
+            stage.header.truncate(len - 4);
+        }
+        assert_eq!(canonical_program(p003).unwrap_err(), PIXEL_INPUT_CONTROL);
+        // Empty arrays with no interpolants (202dbe71, f222b5de): no inputs, as from their registered pairs.
+        // exp mrt0 v5; s_endpgm: no interpolation instruction.
+        let mut empty = captured_ps(vec![0xf8001801, 5, 0xbf810000], 0, 4, false, 0);
+        empty.ps.as_mut().unwrap().header[0x1a] = 1;
+        empty.vs.header[0x1a] = 2;
+        let empty = canonical_program(arrays(&empty, &[], &[]));
+        let empty = empty.unwrap();
+        assert_eq!(empty.ps.as_ref().unwrap().key_spec().unwrap().ps_inputs, []);
+        assert_eq!(ps_inputs_text(&[]), "-");
+        assert_eq!(ps_inputs_text(&[flat, PsInput { param: 4, flat: false, default: Some(1) }]), "0:flat:-,4:smooth:1");
     }
 
     #[test]

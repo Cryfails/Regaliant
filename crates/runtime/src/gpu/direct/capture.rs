@@ -670,9 +670,42 @@ impl Header {
             }
         }
         normalize_header(&mut data.bytes[..data.len], cx, program_lo).ok_or(())?;
+        data.len = read_semantics(h, &mut data.bytes, data.len, reader)?;
         data.hash = checksum(&data.bytes[..data.len]);
         Ok(data)
     }
+}
+
+/// Record P004: append the stage's semantic words after its register pairs, the PS
+/// input array (count u32 at H+0x50, pointer H+0x30) or the VS output array (count
+/// u16 at H+0x56, pointer H+0x38), as the game's interpolant-mapping call reads them.
+/// The array must lie inside the header's declared extent (u32 at H+0x40). Runs after
+/// relocation, so the pointer is absolute. Other stages and empty arrays add nothing.
+fn read_semantics(h: u64, bytes: &mut [u8], len: usize, reader: &mut CaptureReader) -> Result<usize, ()> {
+    use crate::hle::libs::agc::shader::{INPUT_SEMANTICS, OUTPUT_SEMANTICS, TYPE};
+    let at = |offset: u64| (offset - 0x40) as usize;
+    let (count, field) = match bytes[at(TYPE)] {
+        1 => (u32::from_le_bytes(bytes[at(0x50)..at(0x54)].try_into().unwrap()) as usize, INPUT_SEMANTICS),
+        2 => (usize::from(u16::from_le_bytes(bytes[at(0x56)..at(0x58)].try_into().unwrap())), OUTPUT_SEMANTICS),
+        _ => return Ok(len),
+    };
+    if count == 0 {
+        return Ok(len);
+    }
+    if count > super::store::MAX_SEMANTICS {
+        return Err(());
+    }
+    let mut ptr = [0; 8];
+    reader.read(h + field, &mut ptr).ok_or(())?;
+    let ptr = u64::from_le_bytes(ptr);
+    let extent = u64::from(u32::from_le_bytes(bytes[..4].try_into().unwrap()));
+    let end = ptr.checked_add(4 * count as u64).ok_or(())?;
+    if ptr < h || end > h.checked_add(extent).ok_or(())? {
+        return Err(());
+    }
+    let out = len + 4 * count;
+    reader.read(ptr, bytes.get_mut(len..out).ok_or(())?).ok_or(())?;
+    Ok(out)
 }
 
 /// A writer either publishes an immutable cell or releases it unused.

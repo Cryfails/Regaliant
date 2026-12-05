@@ -1079,4 +1079,3 @@ mod tests {
         assert_eq!(spot_pass(0, PRODUCER, 1).unwrap_err(), Refusal::PacketConsumedUnchecked);
     }
 }
-

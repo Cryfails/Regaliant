@@ -151,6 +151,11 @@ pub(crate) fn mark_started(on: bool) {
     STARTED.store(on, Relaxed);
 }
 
+/// The present worker runs (`DS_NATIVE_FRAME=1` and `worker::start` succeeded): it is the only presenter of flips.
+pub(crate) fn started() -> bool {
+    STARTED.load(Relaxed)
+}
+
 /// The NPASS window opens: counts start from zero. A no-op while the native frame is not started.
 pub(crate) fn arm_window(epoch: u64) {
     if !STARTED.load(Relaxed) {

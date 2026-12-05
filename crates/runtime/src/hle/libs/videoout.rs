@@ -794,6 +794,11 @@ fn registered_size(b: &DisplayBuffer) -> Option<(u32, u32)> {
 /// the buffer's address (`DS_GPU=1`), else a black frame of the buffer's size
 /// (never raw guest memory, which is tiled).
 fn present_buffer(b: &DisplayBuffer) -> bool {
+    // Native frame (`DS_NATIVE_FRAME=1`): its present worker shows each flip on the same swapchain; a black frame
+    // presented here too would alternate with its clear and share its acquire and present times.
+    if crate::gpu::native_frame::present::started() {
+        return false;
+    }
     if crate::gpu::vk::try_ctx().is_none() {
         return false;
     }

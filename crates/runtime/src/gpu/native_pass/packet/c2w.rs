@@ -23,6 +23,8 @@ mod loadop;
 #[path = "depth_pass.rs"] pub(in crate::gpu) mod depth_pass;
 mod prepare;
 pub(in crate::gpu) mod whole;
+pub(in crate::gpu) mod whole_facts;
+pub(in crate::gpu) mod whole_inputs;
 pub(crate) mod targets;
 mod writes;
 

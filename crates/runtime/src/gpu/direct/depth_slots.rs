@@ -266,7 +266,7 @@ impl SlotPass {
     /// The pass-level checks. `slot_off` when the native pass is not armed, with no field read.
     pub(in crate::gpu::native_pass) fn check(&self) -> Check<CheckedPass> { self.check_armed(armed()) }
 
-    fn check_armed(&self, armed: bool) -> Check<CheckedPass> {
+    pub(in crate::gpu::native_pass) fn check_armed(&self, armed: bool) -> Check<CheckedPass> {
         if !armed { return Err(Refused::new(SlotRefusal::Off, "")); }
         self.forms.check()?;
         let [width, height] = take(self.extent, "pass.extent")?;
@@ -440,7 +440,7 @@ impl SlotDraw {
         Self::from_words_armed(armed(), pass, words)
     }
 
-    fn from_words_armed(armed: bool, pass: &CheckedPass, w: &SlotWords) -> Check<Self> {
+    pub(in crate::gpu::native_pass) fn from_words_armed(armed: bool, pass: &CheckedPass, w: &SlotWords) -> Check<Self> {
         if !armed { return Err(Refused::new(SlotRefusal::Off, "")); }
         let expected = match w.slot {
             SLOT_0 => return Err(Refused::new(SlotRefusal::Slot0, "slot")),

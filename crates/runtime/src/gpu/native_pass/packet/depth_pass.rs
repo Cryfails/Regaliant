@@ -381,6 +381,11 @@ fn kind(words: &[u32]) -> Check<Option<u32>> {
     Ok(Some((header >> 8) & 0xff))
 }
 
+/// The builder over `capture` and `input`, with no boot gate: the whole-pass bind decides for itself (`whole::armed`).
+pub(in crate::gpu) fn builder(capture: Arc<SpotPassCapture>, input: Input) -> Result<Builder, RefusedSuffix> {
+    Builder::new(capture, input).map_err(|reason| RefusedSuffix { from: 0, reason, writes: Refusal::WritesUnknown })
+}
+
 #[inline]
 pub(in crate::gpu::native_pass) fn arm(
     stamp_or_keymap: bool, capture: impl FnOnce() -> Check<Arc<SpotPassCapture>>,

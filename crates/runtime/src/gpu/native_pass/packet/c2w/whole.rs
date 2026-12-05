@@ -8,14 +8,18 @@
 //! Three seams keep the flow testable without a GPU or a live CP: `Port` (the CP: registers, snapshot, guest
 //! words, its executor), `Backend` (the executor's pass, backing and recording operations) and `Facts` (what the
 //! producer side proves: the target, the spot input, the draws' lowering). `Cp` and `Exec` implement the first two;
-//! `Facts` is produced by `FactsSource`, and the live source refuses `pass_inputs_unproduced`: no code on this
-//! branch yet produces the reader receipts (SlotPass, SlotWords, PassForms) or the accepted-entry join (the dp
-//! `Input`) that the lowering needs, so an armed live run counts that refusal at every bind and the interval runs
+//! `Facts` is produced by `FactsSource`: the live source (`whole_facts::LiveFacts`) joins the producer seal's draw
+//! receipts, the dp record built at the bind over copies of the pass's words (`whole_inputs`) and the accepted entry,
+//! by equal packet address. Whatever no producer yet gives (the title's lifetimes, the emission and setter receipts,
+//! the pair windows, the prior writes, the resource resolver) refuses by its own name at the bind, and the interval runs
 //! old, which is the strict outcome.
 //! native: pass completion on the CP. Not yet checked.
 #![allow(dead_code)] // The CP hooks and the live facts source land with the producer lanes.
 
 use super::prepare::spot::{self as prep, PacketKind, PassWindow, PreparedSpot, SgprRoom};
+pub(in crate::gpu) use super::whole_inputs::BindInputs;
+use crate::gpu::desc::Tsharp;
+use crate::gpu::native_pass::direct::ring::Uploaded;
 use crate::gpu::exec::open_pass::{DrawWitness, OpenPass, PassRefusal, ReadGen, ReadKey};
 use crate::gpu::exec::{Exec, open_pass, rres::{BackingHold, depth_pass::CloseInput, handback as hb}};
 use crate::gpu::images::{ImageKey, ProvenTarget};
@@ -27,7 +31,7 @@ use crate::gpu::flightrec;
 use crate::hle::libs::agc_cmd::{DS_MAGIC, op};
 use ash::vk;
 use parking_lot::Mutex;
-use std::{collections::BTreeMap, sync::atomic::{AtomicBool, Ordering::Relaxed}};
+use std::{collections::BTreeMap, sync::{Arc, atomic::{AtomicBool, Ordering::Relaxed}}};
 
 // ---------------------------------------------------------------------------------------------
 // Arming and counts
@@ -38,6 +42,8 @@ static ARMED: AtomicBool = AtomicBool::new(false);
 pub(in crate::gpu) fn set_armed(on: bool) {
     ARMED.store(on, Relaxed);
     if on { reset_counts(); }
+    // (The census arms and stops with the window; off it does nothing.)
+    crate::gpu::native_pass::census::arm(on);
 }
 
 /// Whether whole passes may run: the boot's native hooks, the backing stamps, and the window's arming.
@@ -74,8 +80,12 @@ pub(in crate::gpu) mod name {
     /// The buffer ended, or the cursor passed the close, with the pass still open (the producer's own name).
     pub const UNCLOSED: &str = "spot_pass_unclosed";
 
-    pub const OWN: [&str; 11] = [NOT_SERIAL, NOT_CONTIGUOUS, WAIT_SIGNAL, INPUTS, CP_CHANGED, READS_UNREAD, CLAIM_LOST,
-        UNSUPPRESSIBLE, DRAW_COUNT, NO_CB, UNCLOSED];
+    /// The depth target is not the one the title's depth table and the record's words agree on.
+    pub const TARGET_UNPROVED: &str = "depth_target_unproved";
+    pub const TARGET_DIFFERS: &str = "depth_target_differs";
+
+    pub const OWN: [&str; 13] = [NOT_SERIAL, NOT_CONTIGUOUS, WAIT_SIGNAL, INPUTS, CP_CHANGED, READS_UNREAD, CLAIM_LOST,
+        UNSUPPRESSIBLE, DRAW_COUNT, NO_CB, UNCLOSED, TARGET_UNPROVED, TARGET_DIFFERS];
 }
 
 #[derive(Default)]
@@ -129,9 +139,9 @@ pub(in crate::gpu) fn totals() -> (u64, u64, u64, Vec<(&'static str, u64)>) {
 
 /// The window's whole-pass rows. Nothing off (no pass was seen). `NPASS WHOLE_SPOT` counts every outcome by name.
 /// `NPASS SPOT_DEPTH` is the scored Spot depth slice row for the proof's picture check (PROOF1 line 4): one per
-/// published pass, with the pass id, flip, the image's key and the draw count. `saved=0` and `pixels=unavailable`:
-/// this branch has no readback of the native depth image, so the row names the slice and does not hold its pixels;
-/// the scorer reads it as present but unsaved until a readback lands.
+/// published pass, with the pass id, flip, the image's key and the draw count. `saved=1` with the readback's
+/// statistics when `pass_readback`'s row finished (T4), else `saved=0 pixels=unavailable` (with `why=` when the
+/// readback failed); the scorer reads an unsaved row as present but unsaved.
 pub(in crate::gpu) fn render_rows(out: &mut String, label: &str, view: Option<u32>) {
     use std::fmt::Write;
     let (opened, published, replayed, refused) = totals();
@@ -141,11 +151,22 @@ pub(in crate::gpu) fn render_rows(out: &mut String, label: &str, view: Option<u3
     let _ = write!(out, "NPASS WHOLE_SPOT label={label} view={view} opened={opened} published={published} replayed={replayed} refused={total}");
     for (name, count) in &refused { let _ = write!(out, " {name}={count}"); }
     let _ = writeln!(out);
+    // The readback rows finished so far (T4: `pass_readback` recorded the copy after each publish), matched to the
+    // slices in publish order by the image key, mip and layer.
+    let mut rows = crate::gpu::exec::open_pass::pass_readback::take_rows();
     for s in SLICES.lock().iter() {
         let pass = s.pass.map_or_else(|| "unknown".to_owned(), |p| p.to_string());
         let (base, format, w, h, layers) = s.key;
-        let _ = writeln!(out, "NPASS SPOT_DEPTH label={label} view={view} pass_id={pass} seq={} base={base:#x} format={format} width={w} height={h} layers={layers} mip={} layer={} draws={} published=1 saved=0 pixels=unavailable", s.seq, s.mip, s.layer, s.draws);
+        let row = rows.iter().position(|r| r.key == s.key && r.mip == s.mip && r.layer == s.layer).map(|i| rows.remove(i));
+        let pixels = match row.map(|r| r.outcome) {
+            Some(crate::gpu::exec::open_pass::pass_readback::Outcome::Saved(stats)) => format!("saved=1 {}", stats.detail()),
+            Some(crate::gpu::exec::open_pass::pass_readback::Outcome::Failed(why)) => format!("saved=0 pixels=unavailable why={why}"),
+            None => "saved=0 pixels=unavailable".to_owned(),
+        };
+        let _ = writeln!(out, "NPASS SPOT_DEPTH label={label} view={view} pass_id={pass} seq={} base={base:#x} format={format} width={w} height={h} layers={layers} mip={} layer={} draws={} published=1 {pixels}", s.seq, s.mip, s.layer, s.draws);
     }
+    // The census rows (T6), after this window's own: nothing without an attempt.
+    crate::gpu::native_pass::census::render_rows(out, label, &view);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -275,6 +296,15 @@ pub(in crate::gpu) trait Port {
     fn save(&self) -> Self::State;
     fn restore(&mut self, state: &Self::State);
     fn backend(&mut self) -> Option<&mut Self::B>;
+    /// The bind's inputs (F1): the pass's command words and every pair table copied now, the dp record built over the
+    /// copies. `capture` is the seal's (one lookup, counted by the census). A refusal names what is missing. A test
+    /// port has none.
+    fn bind_inputs(&mut self, win: &SealWindow, capture: Arc<seal::SpotPassCapture>, read: &dyn Fn(u64) -> Option<u32>)
+        -> Result<BindInputs, &'static str>
+    {
+        let _ = (win, capture, read);
+        Err(name::INPUTS)
+    }
 }
 
 /// A fact that a window event did NOT happen (`handback::Window`'s `Proved<()>`).
@@ -322,7 +352,17 @@ pub(in crate::gpu) trait Backend {
     fn pass_witness(&mut self, w: DrawWitness);
     /// The backing claim at the bind (R-RES `claim_backing`). Never `Ok(None)` except in a test backend.
     fn claim(&mut self, facts: &dyn Facts) -> Result<Option<BackingHold>, &'static str>;
-    fn hazards(&self, keys: &mut Vec<ImageKey>) -> Result<(), PassRefusal>;
+    /// The hazard check over the target's key and the images the draws sample (`sampled`: each T# with its read
+    /// generation), added to `keys`.
+    fn hazards(&self, sampled: &[(Tsharp, u64)], keys: &mut Vec<ImageKey>) -> Result<(), PassRefusal>;
+    /// Uploads the pass's packed SGPR words into the recording batch's ring (the part's one upload). A test backend
+    /// has no ring.
+    fn stage_sgpr(&mut self, words: &[u32]) -> Result<Uploaded, &'static str> { let _ = words; Ok(Uploaded::default()) }
+    /// The position (batch, command-buffer uses) a native draw is recorded at, as the executor keeps it for its own
+    /// last draw. None: the facts' own.
+    fn draw_end(&self) -> Option<(u64, u64)> { None }
+    /// After a published pass: the row-sampled readback of its depth image (a row outcome, never a refusal).
+    fn readback(&mut self, target: &ProvenTarget) { let _ = target; }
     /// The generations a read has now (None: the image is gone).
     fn read_gen(&self, key: &ReadKey) -> Option<ReadGen>;
     /// The recording command buffer (Bk), if the executor records.
@@ -362,6 +402,18 @@ pub(in crate::gpu) trait Facts {
     /// The lowering's witness words of draw `ordinal`: (context register, word). Compared with the CP's.
     fn lowered_witness(&self, ordinal: u32) -> Option<Vec<(u16, u32)>>;
     fn sgpr_need(&self) -> usize;
+    /// The packed SGPR words of the pass (staged once, at the close).
+    fn sgpr_words(&self) -> &[u32] { &[] }
+    /// The images the draws sample (T# and its read generation), for the close's hazard check.
+    fn sampled(&self) -> &[(Tsharp, u64)] { &[] }
+    /// Makes the part from the staged upload: every draw's run pushed, before the draws are appended.
+    fn start_part(&self, uploaded: Uploaded) -> Result<(), &'static str> { let _ = uploaded; Ok(()) }
+    /// F1: the copy of the register-pair table the packet at `at` loads: (table address, its words). None: the pass
+    /// holds no copy for that packet (the CP loads from live memory).
+    fn pair_copy(&self, at: u64) -> Option<(u64, Vec<u32>)> { let _ = at; None }
+    /// F1: the live re-read of that table, once at the packet, against the copy. A difference is
+    /// `clip_pair_changed_at_use`.
+    fn pair_check(&self, at: u64, live: &[u32]) -> Result<(), &'static str> { let _ = (at, live); Ok(()) }
     /// Appends draw `ordinal` to the held list; its position. Infallible (everything was prepared).
     fn append(&self, cb: vk::CommandBuffer, ordinal: u64, cold: bool) -> prep::DrawPos;
     /// The seal's key (the 7B feed key).
@@ -370,22 +422,33 @@ pub(in crate::gpu) trait Facts {
 
 /// Where facts come from: the live source or a test's.
 pub(in crate::gpu) trait FactsSource {
-    fn facts(&self, win: &SealWindow) -> Result<Box<dyn Facts>, &'static str>;
+    /// `inputs` builds the bind's inputs from the seal's capture (the port's `bind_inputs`, called at most once).
+    fn facts(&self, win: &SealWindow, inputs: &mut dyn FnMut(Arc<seal::SpotPassCapture>) -> Result<BindInputs, &'static str>)
+        -> Result<Box<dyn Facts>, &'static str>;
 }
 
-/// The live source's refusal: the seal's own name when the capture is not whole, else `pass_inputs_unproduced`.
-fn live_refusal(sealed: Result<(), &'static str>) -> &'static str {
-    match sealed { Err(name) => name, Ok(()) => name::INPUTS }
-}
-
-/// The live source: the seal must be closed (named refusals from the capture), and then the producers of the
-/// lowering's inputs do not exist on this branch yet, so it refuses `pass_inputs_unproduced`. Nothing is guessed.
+/// The live source: the seal must be closed (named refusals from the capture, one lookup the census counts), the bind's
+/// inputs built over copies of the pass's words, and then `LiveFacts` joins the receipts, the record and the accepted
+/// entry. Whatever is missing refuses by its own name (see `whole_facts`). Nothing is guessed.
 pub(in crate::gpu) struct LiveSource;
 
 impl FactsSource for LiveSource {
-    fn facts(&self, win: &SealWindow) -> Result<Box<dyn Facts>, &'static str> {
-        Err(live_refusal(seal::spot_pass(win.epoch, win.producer, win.bind_serial).map(|_| ()).map_err(seal::Refusal::name)))
+    fn facts(&self, win: &SealWindow, inputs: &mut dyn FnMut(Arc<seal::SpotPassCapture>) -> Result<BindInputs, &'static str>)
+        -> Result<Box<dyn Facts>, &'static str>
+    {
+        let sealed = crate::gpu::native_pass::census::counted(win, seal::spot_pass(win.epoch, win.producer, win.bind_serial));
+        let capture = sealed.map_err(seal::Refusal::name)?;
+        let bound = inputs(Arc::clone(&capture))?;
+        Ok(Box::new(super::whole_facts::LiveFacts::live(win, capture, &bound)?))
     }
+}
+
+/// The bind's inputs on the live branch (the `Port::bind_inputs` of the CP): the record over copies of the pass's words
+/// read at the bind, the producers being the unwired ones (each refuses by the name of what is missing).
+pub(in crate::gpu) fn live_inputs(win: &SealWindow, capture: Arc<seal::SpotPassCapture>, accepted: super::depth_pass::Accepted,
+    read: &dyn Fn(u64) -> Option<u32>, map_gen: u64) -> Result<BindInputs, &'static str>
+{
+    super::whole_inputs::prewalk(win, capture, &super::whole_inputs::Unwired, accepted, read, map_gen)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -414,6 +477,9 @@ pub(in crate::gpu) struct Walk<S> {
     /// Dispatches suppressed so far (the scan's count must be met at the close).
     dispatches: u32,
     timing: Option<Timing>,
+    /// A refusal the packets of the interval found (F1: a pair table that changed since the bind): the pass is refused at
+    /// the next packet boundary and the interval replays from live memory.
+    veto: Option<&'static str>,
 }
 
 /// The CP's whole-pass bookkeeping. `idle()` is true off and between passes: the CP checks it once per packet.
@@ -480,6 +546,8 @@ impl<S> WholeCp<S> {
     /// close: the close sequence. A buffer end with the pass open: `spot_pass_unclosed`, replay.
     pub(in crate::gpu) fn step<P: Port<State = S>>(&mut self, port: &mut P, source: &dyn FactsSource, cur: u64, end: u64, read: &dyn Fn(u64) -> Option<u32>) -> Step {
         if let Some(walk) = &self.walk {
+            // A pair table that changed since the bind (F1): refused at once, the interval replays from live memory.
+            if let Some(why) = walk.veto { return self.abort(port, why); }
             if cur == walk.close { return self.close(port, cur); }
             if cur >= end || cur > walk.close {
                 return self.abort(port, name::UNCLOSED);
@@ -508,9 +576,11 @@ impl<S> WholeCp<S> {
             port.serial()?;
             let scan = scan_interval(read, win.bind, win.close);
             admit(&scan)?;
-            let facts = source.facts(win)?;
+            let facts = source.facts(win, &mut |capture| port.bind_inputs(win, capture, read))?;
+            // Only the registers valid at the bind (the CP sets some of them later, inside the interval). The per-draw
+            // compare at each draw and the strict compare at the close stay: a register the CP did not hold then is a
+            // `witness_mismatch`.
             let regs: Vec<(u32, u32)> = facts.witness_regs().iter().filter_map(|&r| port.ctx(u32::from(r)).map(|w| (u32::from(r), w))).collect();
-            if regs.len() != facts.witness_regs().len() { return Err(name::READS_UNREAD); }
             let state = port.save();
             let open = u32::try_from(win.bind).unwrap_or(u32::MAX);
             let close = u32::try_from(win.close).unwrap_or(u32::MAX);
@@ -525,7 +595,7 @@ impl<S> WholeCp<S> {
                 Ok::<_, &'static str>(hold)
             })?;
             Ok(Box::new(Walk { key: facts.key(), id: win.bind_serial, bind: win.bind, close: win.close, state, hold: opened,
-                facts, scan, draws: Vec::new(), dispatches: 0, timing: None }))
+                facts, scan, draws: Vec::new(), dispatches: 0, timing: None, veto: None }))
         })();
         match result {
             Ok(mut walk) => {
@@ -559,6 +629,28 @@ impl<S> WholeCp<S> {
             Err(_) => be.pass_veto(PassRefusal::ReadSetChanged),
         }
         true
+    }
+
+    /// A register-pair load packet at `at` (table `table`, `count` pairs) inside an open pass (F1): the pass's copy of
+    /// the table, which the CP sets its registers from, after one live re-read compared with the copy. None: no pass
+    /// is open, none holds a copy for that packet, or the live table differs (the pass is then vetoed with
+    /// `clip_pair_changed_at_use` and the CP loads from live memory, as the replay will).
+    pub(in crate::gpu) fn pair_load(&mut self, at: u64, table: u64, count: u32, read: &dyn Fn(u64) -> Option<u32>) -> Option<Vec<u32>> {
+        let walk = self.walk.as_mut()?;
+        let (copied, words) = walk.facts.pair_copy(at)?;
+        let changed = super::depth_pass::Refusal::PairChanged.name();
+        if copied != table || words.len() != 2 * count as usize {
+            walk.veto.get_or_insert(changed);
+            return None;
+        }
+        let checked = match super::whole_inputs::live_table(read, table, count) {
+            Some(live) => walk.facts.pair_check(at, &live),
+            None => Err(changed),
+        };
+        match checked {
+            Ok(()) => Some(words),
+            Err(why) => { walk.veto.get_or_insert(why); None }
+        }
     }
 
     /// A packet the interval may not run (`dispatch`): suppressed too; only counts. False when no pass is open.
@@ -646,7 +738,7 @@ fn close_inner<P: Port>(port: &mut P, walk: &mut Walk<P::State>, id: u64, timing
     let target = facts_ref.target()?;
     let mut keys = vec![target.key];
     keys.extend(open.draws().iter().flat_map(|d| d.reads.iter().map(|(k, _)| open_pass::pass_ops::key_of(k))));
-    be.hazards(&mut keys).map_err(PassRefusal::name)?;
+    be.hazards(facts_ref.sampled(), &mut keys).map_err(PassRefusal::name)?;
     open.check_read_set(|k| be.read_gen(k)).map_err(PassRefusal::name)?;
     if walk.draws.len() as u32 != walk.scan.draws || open.draws().len() != walk.draws.len() {
         return Err(name::DRAW_COUNT);
@@ -691,19 +783,29 @@ fn close_inner<P: Port>(port: &mut P, walk: &mut Walk<P::State>, id: u64, timing
     note(timing, C2Phase::Resolve, t0);
 
     // 4. The suffix: the leading end of the old rendering, reserve, hold, the draws, the close.
-    let batch_ends = open.batches() > 1;
+    // The batch ends the executor noted inside the interval (`submit_for`'s why-hook): only boundary ends pass, and a
+    // batch that began inside with no end noted means the hook missed it.
+    let ends = open.ends();
+    let ends_boundary = if open.batches() > 1 { ends.any() && ends.boundary_only() } else { ends.boundary_only() };
     let window_facts = WindowFacts {
-        batch_end_unproved: if batch_ends { Fact::Unproved("a batch ended inside the interval") } else { Fact::Absent },
+        batch_end_unproved: if ends_boundary { Fact::Absent } else { Fact::Unproved("a batch ended inside the interval") },
         closing_private: if be.private() { Fact::Yes } else { Fact::Absent },
         seal_wait_signal_or_submit: if walk.scan.wait_signal { Fact::Yes } else { Fact::Absent },
-        flush_serves_wait: if batch_ends { Fact::Unproved("a mid-pass batch end is not proved a boundary one") } else { Fact::Absent },
+        flush_serves_wait: if ends_boundary { Fact::Absent } else { Fact::Unproved("a mid-pass batch end is not proved a boundary one") },
     };
     let record = be.record(handback, hold, target)?;
+    // The part: one upload of the packed SGPR words, then every draw's run pushed (before any recording).
+    let uploaded = be.stage_sgpr(facts_ref.sgpr_words())?;
+    facts_ref.start_part(uploaded)?;
     let t0 = tick(timing);
     be.leading_end();
     let room = rendering.reserve_spot(cb)?;
     let held = rendering.hold_spot(room)?;
-    let finished = held.record_spot_draws(|cb, ordinal, cold| facts_ref.append(cb, ordinal, cold));
+    let finished = held.record_spot_draws(|cb, ordinal, cold| {
+        let pos = facts_ref.append(cb, ordinal, cold);
+        // The position as the executor keeps it for its own draws, when the backend knows it.
+        be.draw_end().map_or(pos, |(batch, uses)| prep::DrawPos { batch, uses })
+    });
     let mut setup = 0u64;
     let done = finished.finish_spot(|cb, suffix| {
         let begin = suffix.facts.begin;
@@ -720,6 +822,8 @@ fn close_inner<P: Port>(port: &mut P, walk: &mut Walk<P::State>, id: u64, timing
     let t0 = tick(timing);
     done.publish_spot(|d| be.publish(&record, d))?;
     be.after_publish();
+    // The row-sampled readback of the published depth image (a row outcome, never a refusal; off, no pass publishes).
+    if let Ok(target) = facts_ref.target() { be.readback(&target); }
     note(timing, C2Phase::Close, t0);
     Ok(())
 }
@@ -804,7 +908,10 @@ impl Backend for Exec {
             None => Err(name::CLAIM_LOST),
         }
     }
-    fn hazards(&self, keys: &mut Vec<ImageKey>) -> Result<(), PassRefusal> { self.pass_close_hazards(&[], keys) }
+    fn hazards(&self, sampled: &[(Tsharp, u64)], keys: &mut Vec<ImageKey>) -> Result<(), PassRefusal> { self.pass_close_hazards_sampled(sampled, keys) }
+    fn stage_sgpr(&mut self, words: &[u32]) -> Result<Uploaded, &'static str> { self.stage_c2w_sgpr(words).map_err(|why| why.name()) }
+    fn draw_end(&self) -> Option<(u64, u64)> { Some(self.pass_draw_end()) }
+    fn readback(&mut self, target: &ProvenTarget) { let _ = self.pass_readback(target); }
     fn read_gen(&self, key: &ReadKey) -> Option<ReadGen> { open_pass::pass_ops::read_gen_now(key) }
     fn cb(&self) -> Option<vk::CommandBuffer> { self.pass_cb() }
     fn sgpr_free(&self) -> usize { self.pass_sgpr_free() }
@@ -1027,7 +1134,7 @@ mod tests {
             self.claims += 1;
             match self.claim_err { Some(why) => Err(why), None => Ok(None) }
         }
-        fn hazards(&self, keys: &mut Vec<ImageKey>) -> Result<(), PassRefusal> {
+        fn hazards(&self, _: &[(Tsharp, u64)], keys: &mut Vec<ImageKey>) -> Result<(), PassRefusal> {
             assert!(!keys.is_empty(), "the target's key seeds the hazard check");
             if self.hazard { Err(PassRefusal::DepthOverwriteOrderUnproved) } else { Ok(()) }
         }
@@ -1063,15 +1170,18 @@ mod tests {
         regs: Vec<u32>,
         restored: Vec<Vec<u32>>,
         be: FakeBe,
-        /// The register file holds no valid word (the bind cannot read the witness registers).
+        /// The register file holds no valid word, ever (the CP never held the witness registers).
         invalid: bool,
+        /// The register file holds no valid word until the interval's first state packet sets one (the witness registers
+        /// are not valid at the bind, valid at the draws).
+        unseeded: bool,
     }
 
     impl FakePort {
         fn new() -> Self {
             let mut regs = vec![0; 0x40];
             regs[usize::from(REG)] = 3;
-            Self { serial: Ok(()), regs, restored: Vec::new(), be: FakeBe::new(), invalid: false }
+            Self { serial: Ok(()), regs, restored: Vec::new(), be: FakeBe::new(), invalid: false, unseeded: false }
         }
     }
 
@@ -1080,7 +1190,7 @@ mod tests {
         type B = FakeBe;
         fn serial(&self) -> Result<(), &'static str> { self.serial }
         fn place(&self) -> (u32, u32) { (0, 0) }
-        fn ctx(&self, index: u32) -> Option<u32> { if self.invalid { None } else { self.regs.get(index as usize).copied() } }
+        fn ctx(&self, index: u32) -> Option<u32> { if self.invalid || self.unseeded { None } else { self.regs.get(index as usize).copied() } }
         fn save(&self) -> Vec<u32> { self.regs.clone() }
         fn restore(&mut self, state: &Vec<u32>) { self.restored.push(state.clone()); self.regs = state.clone(); }
         fn backend(&mut self) -> Option<&mut FakeBe> { Some(&mut self.be) }
@@ -1094,6 +1204,8 @@ mod tests {
         reads_err: bool,
         appended: RefCell<Vec<u64>>,
         saw_draws: Rc<Cell<usize>>,
+        /// (packet, table, words) of the one pair load the pass copied.
+        pairs: Option<(u64, u64, Vec<u32>)>,
     }
 
     impl Facts for FakeFacts {
@@ -1124,6 +1236,13 @@ mod tests {
             self.appended.borrow_mut().push(ordinal);
             prep::DrawPos { batch: 8, uses: 100 + ordinal }
         }
+        fn pair_copy(&self, at: u64) -> Option<(u64, Vec<u32>)> {
+            self.pairs.as_ref().filter(|p| p.0 == at).map(|p| (p.1, p.2.clone()))
+        }
+        fn pair_check(&self, at: u64, live: &[u32]) -> Result<(), &'static str> {
+            let copy = self.pairs.as_ref().filter(|p| p.0 == at).ok_or("clip_pair_window_unproven")?;
+            if copy.2 == live { Ok(()) } else { Err("clip_pair_changed_at_use") }
+        }
         fn key(&self) -> sw_feed::PassKey { self.key }
     }
 
@@ -1133,20 +1252,23 @@ mod tests {
         lowered: Option<Vec<(u16, u32)>>,
         reads_err: bool,
         saw_draws: Rc<Cell<usize>>,
+        pairs: Option<(u64, u64, Vec<u32>)>,
     }
 
     impl FakeSource {
         fn new() -> Self {
-            Self { refuse: None, clear: true, lowered: Some(vec![(REG, 5)]), reads_err: false, saw_draws: Rc::default() }
+            Self { refuse: None, clear: true, lowered: Some(vec![(REG, 5)]), reads_err: false, saw_draws: Rc::default(), pairs: None }
         }
     }
 
     impl FactsSource for FakeSource {
-        fn facts(&self, win: &SealWindow) -> Result<Box<dyn Facts>, &'static str> {
+        fn facts(&self, win: &SealWindow, _: &mut dyn FnMut(Arc<seal::SpotPassCapture>) -> Result<BindInputs, &'static str>)
+            -> Result<Box<dyn Facts>, &'static str>
+        {
             if let Some(why) = self.refuse { return Err(why); }
             Ok(Box::new(FakeFacts { key: sw_feed::PassKey { epoch: win.epoch, producer: win.producer, bind_serial: win.bind_serial },
                 clear: self.clear, lowered: self.lowered.clone(), reads_err: self.reads_err, appended: RefCell::default(),
-                saw_draws: self.saw_draws.clone() }))
+                saw_draws: self.saw_draws.clone(), pairs: self.pairs.clone() }))
         }
     }
 
@@ -1186,7 +1308,7 @@ mod tests {
             };
             if !suppressed {
                 trace.executed.push((cur, opcode));
-                if opcode == op::SET_CONTEXT_REG { port.regs[mem[at + 1] as usize] = mem[at + 2]; }
+                if opcode == op::SET_CONTEXT_REG { port.regs[mem[at + 1] as usize] = mem[at + 2]; port.unseeded = false; }
             }
             cur += 4 * (n + 1);
         }
@@ -1411,7 +1533,9 @@ mod tests {
         assert_eq!(refused_with(&chained, |_, _| {}), one(name::NOT_CONTIGUOUS));
         assert_eq!(refused_with(&words(&[pkt(op::WRITE_DATA, &[0, 0, 0]), draw()]), |_, _| {}).len(), 1);
         assert_eq!(refused_with(&mem, |_, s| s.refuse = Some(name::INPUTS)), one(name::INPUTS));
-        assert_eq!(refused_with(&mem, |p, _| p.invalid = true), one(name::READS_UNREAD));
+        // A register the CP never held does not stop the bind (the witness is taken from the registers valid then); the
+        // strict compare at the close refuses it.
+        assert_eq!(refused_with(&mem, |p, _| p.invalid = true), one("pass_witness_mismatch"));
         assert_eq!(refused_with(&mem, |p, _| p.be.claim_err = Some(name::CLAIM_LOST)), one(name::CLAIM_LOST));
         // -- the executor's own pass: a bind while another is open --
         assert_eq!(refused_with(&mem, |p, _| { p.be.slot.begin(1, 0, 1, Vec::new(), true).unwrap(); }), one("pass_nested"));
@@ -1480,9 +1604,94 @@ mod tests {
     }
 
     #[test]
-    fn the_live_source_names_the_seal_first_then_the_missing_producers() {
-        assert_eq!(live_refusal(Err("spot_pass_unclosed")), "spot_pass_unclosed");
-        assert_eq!(live_refusal(Ok(())), name::INPUTS);
+    fn a_witness_register_valid_only_at_the_draws_does_not_stop_the_bind() {
+        // The CP sets the register inside the interval: the bind keeps only the registers valid then (none), the draw's
+        // own compare and the strict compare at the close hold the pass to the lowering's word.
+        let _g = gate();
+        let mem = standard();
+        let run = |lowered: u32| {
+            claimed();
+            let _device = defer::test_device();
+            let mut source = FakeSource::new();
+            source.lowered = Some(vec![(REG, lowered)]);
+            let mut wcp = pending(&mem);
+            let mut port = FakePort::new();
+            port.unseeded = true;
+            let trace = walk(&mut wcp, &mut port, &source, &mem);
+            let counts = totals().3;
+            reset_counts();
+            let _ = defer::release();
+            (trace.steps, counts)
+        };
+        assert_eq!(run(5), (vec![Step::Published], vec![]));
+        // A lowered word the draw does not hold still refuses.
+        assert_eq!(run(6).1, vec![("pass_witness_mismatch", 1)]);
+    }
+
+    const TABLE: u64 = 0x9000;
+
+    /// A pass open at `BASE` whose facts copied the pair table at `TABLE` for the load at `BASE + 4`.
+    fn with_pairs(copy: &[u32]) -> (WholeCp<Vec<u32>>, FakePort, FakeSource, Vec<u32>) {
+        let mem = standard();
+        let mut source = FakeSource::new();
+        source.pairs = Some((BASE + 4, TABLE, copy.to_vec()));
+        let mut wcp = pending(&mem);
+        let mut port = FakePort::new();
+        let end = BASE + 4 * mem.len() as u64;
+        assert_eq!(wcp.step(&mut port, &source, BASE, end, &reader(&mem)), Step::Go);
+        assert!(wcp.open());
+        (wcp, port, source, mem)
+    }
+
+    #[test]
+    fn a_pair_load_inside_the_pass_takes_the_copy_when_the_live_table_still_equals_it() {
+        let _g = gate();
+        let copy = [0x204, 7, 0x205, 8];
+        let (mut wcp, _port, _source, _mem) = with_pairs(&copy);
+        let live = |a: u64| copy.get(((a - TABLE) / 4) as usize).copied();
+        // The copy, once the live table was re-read and equal.
+        assert_eq!(wcp.pair_load(BASE + 4, TABLE, 2, &live), Some(copy.to_vec()));
+        assert_eq!(wcp.walk.as_ref().unwrap().veto, None);
+        // A packet the pass holds no copy for loads live (no veto).
+        assert_eq!(wcp.pair_load(BASE + 8, TABLE, 2, &live), None);
+        assert_eq!(wcp.walk.as_ref().unwrap().veto, None);
+    }
+
+    #[test]
+    fn a_pair_table_that_changed_since_the_bind_vetoes_the_pass_and_the_interval_replays_from_live() {
+        let _g = gate();
+        let copy = [0x204, 7, 0x205, 8];
+        let (mut wcp, mut port, source, mem) = with_pairs(&copy);
+        let end = BASE + 4 * mem.len() as u64;
+        let read = reader(&mem);
+        let changed = [0x204, 7, 0x205, 9];
+        let live = |a: u64| changed.get(((a - TABLE) / 4) as usize).copied();
+        // The live words are the CP's to load (None); the pass is vetoed and refused at the next boundary.
+        assert_eq!(wcp.pair_load(BASE + 4, TABLE, 2, &live), None);
+        assert_eq!(wcp.walk.as_ref().unwrap().veto, Some("clip_pair_changed_at_use"));
+        assert_eq!(wcp.step(&mut port, &source, BASE + 4, end, &read), Step::Replay { at: BASE });
+        assert!(wcp.idle());
+        assert_eq!(totals().3, vec![("clip_pair_changed_at_use", 1)]);
+        // An unreadable live table is a change too; a different table address or count is a copy that is not this load's.
+        let (mut wcp, ..) = with_pairs(&copy);
+        assert_eq!(wcp.pair_load(BASE + 4, TABLE, 2, &|_| None), None);
+        assert!(wcp.walk.as_ref().unwrap().veto.is_some());
+        let (mut wcp, ..) = with_pairs(&copy);
+        assert_eq!(wcp.pair_load(BASE + 4, TABLE + 8, 2, &live), None);
+        assert!(wcp.walk.as_ref().unwrap().veto.is_some());
+        // Off (no pass open): nothing is copied.
+        let mut idle = WholeCp::<Vec<u32>>::default();
+        assert_eq!(idle.pair_load(BASE + 4, TABLE, 2, &live), None);
+    }
+
+    #[test]
+    fn the_live_source_names_the_seal_first_and_builds_no_inputs_without_one() {
+        // A window the seal never saw: the seal's own name, and the port's inputs are never built.
+        let win = SealWindow { epoch: u64::MAX, producer: 1, bind_serial: 1, cb: BASE, bind: BASE, close: BASE + 8 };
+        let built = Cell::new(false);
+        let refused = LiveSource.facts(&win, &mut |_| { built.set(true); Err(name::INPUTS) }).err();
+        assert!(refused.is_some_and(|why| why != name::INPUTS));
+        assert!(!built.get());
     }
 
     // ----- the room probe, the window facts, the feed -----

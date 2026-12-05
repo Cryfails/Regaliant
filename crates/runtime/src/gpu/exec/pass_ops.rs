@@ -100,6 +100,11 @@ impl Exec {
     /// The batch recording now.
     pub(in crate::gpu) fn pass_batch(&self) -> u64 { self.batch_count }
 
+    /// The position the executor keeps for a draw it records now: (batch, command-buffer uses). A native suffix is
+    /// recorded into the held list and does not step the use count, so its draws are at the position the executor's
+    /// own next draw would continue from.
+    pub(in crate::gpu) fn pass_draw_end(&self) -> (u64, u64) { (self.batch_count, self.cmd_uses.get()) }
+
     /// Core2, a held stretch or a past run records the executor's work: not the CP's own recording.
     pub(in crate::gpu) fn pass_private(&self) -> bool { self.rec2 || self.held || self.past }
 

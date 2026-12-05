@@ -256,6 +256,12 @@ pub(in crate::gpu::native_pass) struct DrawLog {
     forms: FormCounts,
 }
 
+#[cfg(test)]
+impl DrawLog {
+    /// A log of fixed receipts (a test's capture; the producer is the only other writer).
+    pub(in crate::gpu::native_pass) fn fixture(draws: Vec<DrawReceipt>, forms: FormCounts) -> Self { Self { draws, forms } }
+}
+
 static RECEIPT_SERIAL: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Default)]

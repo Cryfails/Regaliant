@@ -288,12 +288,16 @@ pub(in crate::gpu) fn release(exec: &mut Exec) {
     if !release_wanted(USED.load(Relaxed), crate::gpu::shutting_down()) {
         return;
     }
-    exec.apply_parked();
     let removed = remove_race(&mut ARENAS.lock(), exec.race_id);
+    if removed.is_empty() {
+        return;
+    }
+    exec.apply_parked();
     let c = ctx();
     for (key, arena) in removed {
-        let idle = exec.slots.iter().find(|s| s.cpool == key.1).is_some_and(|s| proven_idle(s.seq, || wait_released(s, None)));
-        if !idle || arena.mapped.is_null() {
+        // An arena still out with a live `ArenaPass` is never freed: that pass holds its mapped pointer.
+        let idle = || exec.slots.iter().find(|s| s.cpool == key.1).is_some_and(|s| proven_idle(s.seq, || wait_released(s, None)));
+        if leaks_at_release(arena.out, arena.mapped.is_null(), idle) {
             LEAKED.fetch_add(1, Relaxed);
             continue;
         }
@@ -304,6 +308,13 @@ pub(in crate::gpu) fn release(exec: &mut Exec) {
         }
         freed(&mut ARENAS.lock());
     }
+}
+
+/// `release` leaves an arena to device teardown (counted in `arena_leaked=`) when it is still out with a live
+/// `ArenaPass`, was never mapped, or its pool is not proven idle. The idle check runs last, only for an arena
+/// that could be freed.
+fn leaks_at_release(out: bool, mapped_null: bool, idle: impl FnOnce() -> bool) -> bool {
+    out || mapped_null || !idle()
 }
 
 /// One pass's bump allocation in the pool's arena. Inherent methods match M1's `PassBytes`.
@@ -568,6 +579,16 @@ mod tests {
         assert!(!proven_idle(PENDING, never));
         assert!(proven_idle(12, || true));
         assert!(!proven_idle(12, || false));
+    }
+
+    #[test]
+    fn rres_arena_still_out_is_leaked_not_freed() {
+        let never = || -> bool { panic!("an arena still out is never waited on") };
+        assert!(leaks_at_release(true, false, never));
+        assert!(leaks_at_release(true, true, never));
+        assert!(leaks_at_release(false, true, never));
+        assert!(leaks_at_release(false, false, || false));
+        assert!(!leaks_at_release(false, false, || true));
     }
 
     #[test]

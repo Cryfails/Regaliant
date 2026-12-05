@@ -2583,6 +2583,25 @@ pub(crate) fn copy_checked_walk(
     copy_checked_walk_with(start, bytes, expected_mapping, crate::hosted::range_armed, |copy| copy())
 }
 
+/// The native guest read. It ignores the old core's armed bit (write tracking: an armed page's
+/// bytes are current) and refuses only a held page (its newest words live in the mirror), before
+/// and after the copy. A refusal leaves `bytes` zeroed. Delete the held check with the old core.
+pub(crate) fn copy_checked_walk_current(
+    start: u64, bytes: &mut [u8], expected_mapping: u64,
+) -> Result<(), GuestCopyError> {
+    copy_checked_walk_current_with(start, bytes, expected_mapping, |start, end| {
+        crate::hosted::first_held_page(start, end).is_some()
+    })
+}
+
+fn copy_checked_walk_current_with(
+    start: u64, bytes: &mut [u8], expected_mapping: u64, held: impl Fn(u64, u64) -> bool,
+) -> Result<(), GuestCopyError> {
+    let result = copy_checked_walk_with(start, bytes, expected_mapping, held, |copy| copy());
+    if result.is_err() { bytes.fill(0); }
+    result
+}
+
 pub(crate) fn copy_checked_walk_observed(
     start: u64, bytes: &mut [u8], expected_mapping: u64,
     refusing_page: &std::cell::Cell<Option<(u64, bool)>>,
@@ -3011,6 +3030,56 @@ mod native_pass_walk_copy_tests {
             assert_eq!(checked_walk_copy(protected.0, 4, || true, |_, _| true, |_, _| true,
                 || panic!("the strict path attempted a protected read")), Err(GuestCopyError::Armed));
         }
+    }
+
+    #[test]
+    fn current_walk_copy_matches_the_strict_copy_on_an_unarmed_unheld_range() {
+        np12_unarmed_fixture(|base, mapping| {
+            let (mut strict, mut current) = ([0u8; 8], [0u8; 8]);
+            let wanted = copy_checked_walk(base + 4090, &mut strict, mapping);
+            assert_eq!(copy_checked_walk_current_with(base + 4090, &mut current, mapping, |_, _| false), wanted);
+            assert_eq!((wanted, strict), (Ok(()), [0x37; 8]));
+            assert_eq!(current, strict);
+        });
+    }
+
+    #[test]
+    fn current_walk_copy_reads_an_armed_range_that_is_not_held() {
+        np12_unarmed_fixture(|base, mapping| {
+            // The strict walk refuses a range its armed bit marks; the native read asks only for held.
+            assert_eq!(checked_walk_copy(base, 4, || true, |_, _| true, |_, _| true, || panic!("armed")),
+                Err(GuestCopyError::Armed));
+            let mut bytes = [0u8; 4];
+            assert_eq!(copy_checked_walk_current_with(base, &mut bytes, mapping, |_, _| false), Ok(()));
+            assert_eq!(bytes, [0x37; 4]);
+        });
+    }
+
+    #[test]
+    fn current_walk_copy_refuses_a_held_range_before_the_copy_without_bytes() {
+        np12_unarmed_fixture(|base, mapping| {
+            let mut bytes = [0xeeu8; 4];
+            assert_eq!(copy_checked_walk_current_with(base, &mut bytes, mapping, |_, _| true), Err(GuestCopyError::Armed));
+            assert_eq!(bytes, [0; 4]);
+            // The pre-copy refusal never attempts the read at all.
+            assert_eq!(checked_walk_copy(base, 4, || true, |_, _| true, |_, _| true, || panic!("held read")),
+                Err(GuestCopyError::Armed));
+        });
+    }
+
+    #[test]
+    fn current_walk_copy_refuses_a_page_held_during_the_copy_without_bytes() {
+        np12_unarmed_fixture(|base, mapping| {
+            let checks = Cell::new(0);
+            let mut bytes = [0xeeu8; 4];
+            let result = copy_checked_walk_current_with(base, &mut bytes, mapping, |_, _| {
+                checks.set(checks.get() + 1);
+                checks.get() > 1
+            });
+            assert_eq!(result, Err(GuestCopyError::Armed));
+            assert_eq!(checks.get(), 2, "held is checked before and after the copy");
+            assert_eq!(bytes, [0; 4], "the copied bytes are not returned on a refusal");
+        });
     }
 
     #[test]

@@ -413,7 +413,7 @@ pub(super) fn read_count<'a>(
 
 /// The guest's memory as the evaluator reads it. A failed read is a refusal, never a value.
 pub trait GuestWords {
-    /// A checked copy of the guest's bytes (`mem::copy_checked_walk` in game).
+    /// A checked copy of the guest's bytes (`mem::copy_checked_walk_current` in game: the old core's armed bit is ignored, a held page is refused).
     fn copy(&mut self, address: u64, out: &mut [u8]) -> Result<(), GuestCopyError>;
     /// What the forward layer says about the dword at `address` whose guest value is `guest`.
     /// `Unknown` when forwarding cannot serve on this thread.
@@ -439,7 +439,7 @@ impl Guest {
 
 impl GuestWords for Guest {
     fn copy(&mut self, address: u64, out: &mut [u8]) -> Result<(), GuestCopyError> {
-        crate::mem::copy_checked_walk(address, out, self.generation)
+        crate::mem::copy_checked_walk_current(address, out, self.generation)
     }
 
     fn forwarded(&mut self, address: u64, guest: u32) -> PacketWord {
@@ -555,7 +555,7 @@ macro_rules! tally {
 tally!(
     parts, runs, record_words, slot_reads, guest_reads, read_bytes, settle_calls, settle_ranges,
     forwarded, overlay_unknown, witness_reads, witness_refused, later_runs_refused, user_unsourced,
-    instance_varies, armed_pages, order_moved, order_reread, order_gate, refused,
+    instance_varies, held_pages, order_moved, order_reread, order_gate, refused,
 );
 
 /// The cause of the last part the settled source refused, for the `order_gate_cause=` field of the row.
@@ -654,13 +654,13 @@ pub(in crate::gpu::native_pass) fn render(out: &mut String, label: &str, armed: 
     let _ = writeln!(out, " refused_other={other}");
 }
 
-/// The refusal of a failed copy: nothing is ever read as a default. A table or fault miss and an
-/// armed page are `bind_read`; a mapping that moved is `bind_unknown`.
+/// The refusal of a failed copy: nothing is ever read as a default. A table or fault miss and a
+/// held page are `bind_read`; a mapping that moved is `bind_unknown`.
 pub fn copy_refusal(tally: &mut Tally, error: GuestCopyError) -> Refusal {
     match error {
         GuestCopyError::Table | GuestCopyError::Fault => Refusal::BindRead,
         GuestCopyError::Armed => {
-            tally.armed_pages += 1;
+            tally.held_pages += 1;
             Refusal::BindRead
         }
         GuestCopyError::Generation => Refusal::BindUnknown,
@@ -1278,7 +1278,7 @@ pub(in crate::gpu::native_pass::direct) mod tests {
             memory.errors.insert(load + 4, error);
             let (result, _, tally) = evaluate(&mut memory, &stage, family_user());
             assert_eq!(result, Err(refusal), "{error:?}");
-            assert_eq!(tally.armed_pages, u64::from(error == GuestCopyError::Armed));
+            assert_eq!(tally.held_pages, u64::from(error == GuestCopyError::Armed));
         }
         // A pointer hop that fails stops the chain: nothing after it is read.
         let mut memory = family_memory();

@@ -13863,6 +13863,8 @@ impl Cp {
 
     /// A recorder's indirect draw the card path refused (any reason): the piece is given back at it.
     fn ind_refused(&mut self) {
+        // (An armed old-draw timer for this draw credits nothing: the draw was given back. One relaxed load off.)
+        super::native_pass::report::wholepass::cancel_old_draw();
         if let Some(e) = self.exec.as_mut() {
             e.stop_held("indirect draw the card path refused");
         }

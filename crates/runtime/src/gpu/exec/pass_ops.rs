@@ -7,6 +7,7 @@ use super::super::super::images::{self, BackingStamp, ImageKey, ProvenTarget};
 use super::super::rres::{BackingHold, PlaceConfig, Refusal as PlaceRefusal};
 use super::super::Exec;
 use super::{PassRefusal, ReadGen, ReadKey};
+use crate::gpu::native_pass::{packet::keymap::Settlement, witness::Batch};
 use ash::vk;
 
 /// A read key as the image cache keys it (the inverse of `ReadKey::from_image_key`).
@@ -115,6 +116,14 @@ impl Exec {
 
     /// The batch recording now.
     pub(in crate::gpu) fn pass_batch(&self) -> u64 { self.batch_count }
+
+    /// The pass's settlement goes on the batch recording now, when that is batch `expect` (the batch its draws were
+    /// recorded in). Err: it is not; the settlement comes back, attached to nothing.
+    pub(in crate::gpu) fn pass_attach_issue(&mut self, expect: u64, issue: Box<dyn Settlement>) -> Result<(), Box<dyn Settlement>> {
+        if self.batch_count != expect { return Err(issue); }
+        Batch::attach_issue(&mut self.native_batch, issue);
+        Ok(())
+    }
 
     /// The position the executor keeps for a draw it records now: (batch, command-buffer uses). A native suffix is
     /// recorded into the held list and does not step the use count, so its draws are at the position the executor's

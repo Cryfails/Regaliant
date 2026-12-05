@@ -265,10 +265,12 @@ pub(super) fn recorded_semantics(header: &[u8]) -> Option<Vec<u32>> {
     (words.len() == 4 * count).then(|| words.chunks_exact(4).map(|w| u32::from_le_bytes(w.try_into().unwrap())).collect())
 }
 
-/// The registered SPI_PS_INPUT_CNTL_<i> values as raw words, strictly. `Ok(None)`: the header
-/// has no SPI_PS_IN_CONTROL pair at all. `Err`: that pair is duplicated or declares more than 32
-/// interpolators, or a control below the count is missing or duplicated.
-pub(super) fn recorded_ps_input_raw_controls(header: &[u8]) -> Result<Option<Vec<u32>>, ()> {
+/// The registered SPI_PS_INPUT_CNTL_<i> values as raw words, one slot per declared interpolator
+/// (`None`: that pair is absent, which is allowed). The outer `Ok(None)`: the header has no
+/// SPI_PS_IN_CONTROL pair at all. `Err`: that pair is duplicated, declares more than 32
+/// interpolators, a SPI_PS_INPUT_CNTL_<i> pair is duplicated, or one is present with i at or
+/// above the declared count.
+pub(super) fn recorded_ps_input_raw_controls(header: &[u8]) -> Result<Option<Vec<Option<u32>>>, ()> {
     let pairs = recorded_pairs(header).ok_or(())?;
     let find = |id: u32| {
         let mut values = pairs.chunks_exact(8).filter(|p| word(p, 0) == id).map(|p| word(p, 4));
@@ -282,10 +284,17 @@ pub(super) fn recorded_ps_input_raw_controls(header: &[u8]) -> Result<Option<Vec
     if count > 32 {
         return Err(());
     }
-    (0..count).map(|index| match find(SPI_PS_INPUT_CNTL_0_PAIR + index) {
-        (Some(control), None) => Ok(control),
-        _ => Err(()),
-    }).collect::<Result<Vec<_>, ()>>().map(Some)
+    let mut controls = Vec::with_capacity(count as usize);
+    for index in 0..32 {
+        match find(SPI_PS_INPUT_CNTL_0_PAIR + index) {
+            (_, Some(_)) => return Err(()),
+            (Some(control), None) if index < count => controls.push(Some(control)),
+            (Some(_), None) => return Err(()),
+            (None, None) if index < count => controls.push(None),
+            (None, None) => {}
+        }
+    }
+    Ok(Some(controls))
 }
 
 /// PS input controls by the game's own interpolant-mapping rule (agc::input_control)
@@ -403,12 +412,15 @@ mod tests {
         // Zero interpolators: an empty set. Raw words come back whole, FP16 bits included.
         assert_eq!(recorded_ps_input_raw_controls(&header(&[(0x1b6, 1 << 15)])), Ok(Some(vec![])));
         assert_eq!(recorded_ps_input_raw_controls(&header(&[(0x1b6, 2), (0x192, 0x1800_0400), (0x191, 7)])),
-            Ok(Some(vec![7, 0x1800_0400])));
-        // Duplicated declaration, duplicated or missing control, more than 32: refused.
+            Ok(Some(vec![Some(7), Some(0x1800_0400)])));
+        // A control that is absent is simply absent.
+        assert_eq!(recorded_ps_input_raw_controls(&header(&[(0x1b6, 1)])), Ok(Some(vec![None])));
+        assert_eq!(recorded_ps_input_raw_controls(&header(&[(0x1b6, 2), (0x191, 1)])), Ok(Some(vec![Some(1), None])));
+        // Duplicated declaration, duplicated control, a control at or above the count, more than 32: refused.
         assert_eq!(recorded_ps_input_raw_controls(&header(&[(0x1b6, 0), (0x1b6, 0)])), Err(()));
         assert_eq!(recorded_ps_input_raw_controls(&header(&[(0x1b6, 1), (0x191, 1), (0x191, 1)])), Err(()));
-        assert_eq!(recorded_ps_input_raw_controls(&header(&[(0x1b6, 1)])), Err(()));
-        assert_eq!(recorded_ps_input_raw_controls(&header(&[(0x1b6, 2), (0x191, 1)])), Err(()));
+        assert_eq!(recorded_ps_input_raw_controls(&header(&[(0x1b6, 2), (0x193, 1)])), Err(()));
+        assert_eq!(recorded_ps_input_raw_controls(&header(&[(0x1b6, 1), (0x192, 1)])), Err(()));
         assert_eq!(recorded_ps_input_raw_controls(&header(&[(0x1b6, 33)])), Err(()));
     }
 

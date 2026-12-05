@@ -315,15 +315,19 @@ pub(super) fn validate_row(program: &Program, row: &PairRow) -> Result<(), Strin
 
 /// The pixel inputs of a registered pair. Where the saved semantic arrays exist (record P004),
 /// the game's own interpolant-mapping rule over them gives the inputs, and the registered
-/// SPI_PS_INPUT_CNTL pairs must equal its raw controls exactly (FP16 bits included); a registered
-/// set that is malformed (duplicated or missing pairs) refuses as differing. Without the arrays,
+/// SPI_PS_INPUT_CNTL pairs that are present must equal its raw controls exactly (FP16 bits included);
+/// an absent pair is not compared, a malformed set (duplicated pairs, a pair past the count, more
+/// than 32) refuses as differing. Without the arrays,
 /// the registered pairs alone are used; neither refuses by name.
 fn pixel_input_controls(vs: &[u8], ps: &[u8]) -> Result<Vec<rdna::translate::PsInput>, String> {
     match semantic_ps_input_controls(vs, ps) {
         Some(None) => Err(PIXEL_INPUT_CONTROL.into()),
         Some(Some((inputs, raw))) => match recorded_ps_input_raw_controls(ps) {
             Err(()) => Err(PIXEL_INPUT_DIFFERS.into()),
-            Ok(Some(registered)) if registered != raw => Err(PIXEL_INPUT_DIFFERS.into()),
+            // An absent pair is not compared; every present one must equal the rule's control.
+            Ok(Some(registered)) if registered.len() != raw.len()
+                || registered.iter().zip(&raw).any(|(registered, raw)| registered.is_some_and(|r| r != *raw)) =>
+                Err(PIXEL_INPUT_DIFFERS.into()),
             Ok(_) => Ok(inputs),
         },
         None => recorded_ps_input_controls(ps).ok_or_else(|| PIXEL_INPUT_CONTROL.into()),
@@ -753,9 +757,11 @@ fn existing(root: &Path) -> io::Result<Existing> {
     let mut stats = Existing::default();
     let mut dirs = vec![root.to_owned()];
     while let Some(path) = dirs.pop() {
-        let entries = match fs::read_dir(path) {
+        // The protected root itself must be readable; only entries below it may vanish.
+        let is_root = path == root;
+        let entries = match fs::read_dir(&path) {
             Ok(entries) => entries,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) if !is_root && e.kind() == io::ErrorKind::NotFound => continue,
             Err(e) => return Err(e),
         };
         for entry in entries {
@@ -1142,23 +1148,14 @@ mod tests {
             ps.header.extend(ps_in.iter().flat_map(|word| word.to_le_bytes()));
             program
         };
-        // The registered SPI_PS_INPUT_CNTL_0 pair, inserted after the saved register pairs.
-        let with_cntl = |mut program: Program, control: u32| {
-            let ps = program.ps.as_mut().unwrap();
-            let at = 0x1e + 8 * usize::from(ps.header[0x1b]);
-            ps.header[0x1b] += 1;
-            ps.header.splice(at..at, 0x191u32.to_le_bytes().into_iter().chain(control.to_le_bytes()));
-            program
-        };
         // Semantic 0x0c at hardware slot 0, PS input flat: parameter 0, flat, no default (eb531919's 0x400).
         let flat = PsInput { param: 0, flat: true, default: None };
-        assert_eq!(inputs(canonical_program(with_cntl(arrays(&capture, &[0x0000_000c], &[0x0040_000c]), 0x400)).unwrap()), [flat]);
+        assert_eq!(inputs(canonical_program(arrays(&capture, &[0x0000_000c], &[0x0040_000c])).unwrap()), [flat]);
         // The first output with the same semantic wins; its hardware slot is the parameter.
-        assert_eq!(inputs(canonical_program(with_cntl(
-            arrays(&capture, &[0x0000_0109, 0x0000_030c, 0x0000_050c], &[0x0040_000c]), 0x403)).unwrap()),
+        assert_eq!(inputs(canonical_program(arrays(&capture, &[0x0000_0109, 0x0000_030c, 0x0000_050c], &[0x0040_000c])).unwrap()),
             [PsInput { param: 3, flat: true, default: None }]);
         // No producer: the default value (bits 29:28 of the PS word) with OFFSET bit 5.
-        assert_eq!(inputs(canonical_program(with_cntl(arrays(&capture, &[0x0000_000d], &[0x2000_000c]), 0x220)).unwrap()),
+        assert_eq!(inputs(canonical_program(arrays(&capture, &[0x0000_000d], &[0x2000_000c])).unwrap()),
             [PsInput { param: 0, flat: false, default: Some(2) }]);
         // FP16 halves cannot be carried: refused by name.
         assert_eq!(canonical_program(arrays(&capture, &[0x0000_000c], &[0x0010_000c])).unwrap_err(), PIXEL_INPUT_CONTROL);
@@ -1225,8 +1222,33 @@ mod tests {
         assert_eq!(controls(&with_pairs(&[(0x191, 0x400 | 1 << 20)])), Err(PIXEL_INPUT_DIFFERS.to_string()));
         // A duplicated SPI_PS_INPUT_CNTL_0 pair, even with equal values: differs.
         assert_eq!(controls(&with_pairs(&[(0x191, 0x400), (0x191, 0x400)])), Err(PIXEL_INPUT_DIFFERS.to_string()));
-        // SPI_PS_IN_CONTROL declares one interpolator but CNTL_0 is missing: differs.
-        assert_eq!(controls(&capture), Err(PIXEL_INPUT_DIFFERS.to_string()));
+        // SPI_PS_IN_CONTROL declares one interpolator and CNTL_0 is absent (eb531919): nothing to compare, the semantic input is used.
+        assert_eq!(controls(&capture), Ok(vec![flat]));
+        // A present CNTL_1 at count 1 is past the count: differs.
+        assert_eq!(controls(&with_pairs(&[(0x191, 0x400), (0x192, 0x401)])), Err(PIXEL_INPUT_DIFFERS.to_string()));
+        // A duplicated SPI_PS_IN_CONTROL already fails the semantic side (no unique count): refused by name.
+        assert_eq!(controls(&with_pairs(&[(0x1b6, 1)])), Err(PIXEL_INPUT_CONTROL.to_string()));
+        // Two interpolators: CNTL_0 present, CNTL_1 absent: Ok; a present CNTL_1 that differs: differs.
+        let mut two = capture.clone();
+        two.ps.as_mut().unwrap().header[0x1e + 8 + 4] += 1; // NUM_INTERP = 2
+        two.ps.as_mut().unwrap().header[0x10..0x14].copy_from_slice(&2u32.to_le_bytes());
+        two.ps.as_mut().unwrap().header.extend(0x0040_000du32.to_le_bytes());
+        two.vs.header[0x16..0x18].copy_from_slice(&2u16.to_le_bytes());
+        two.vs.header.extend(0x0000_010du32.to_le_bytes());
+        let with_two = |pairs: &[(u32, u32)]| {
+            let mut program = two.clone();
+            let ps = program.ps.as_mut().unwrap();
+            let at = 0x1e + 8 * usize::from(ps.header[0x1b]);
+            ps.header[0x1b] += pairs.len() as u8;
+            let bytes = pairs.iter().flat_map(|(reg, value)| reg.to_le_bytes().into_iter().chain(value.to_le_bytes()));
+            ps.header.splice(at..at, bytes.collect::<Vec<_>>());
+            program
+        };
+        let second = PsInput { param: 1, flat: true, default: None };
+        assert_eq!(controls(&with_two(&[(0x191, 0x400)])), Ok(vec![flat, second]));
+        assert_eq!(controls(&with_two(&[(0x191, 0x400), (0x192, 0x401)])), Ok(vec![flat, second]));
+        assert_eq!(controls(&with_two(&[(0x192, 0x401)])), Ok(vec![flat, second]));
+        assert_eq!(controls(&with_two(&[(0x191, 0x400), (0x192, 0x400)])), Err(PIXEL_INPUT_DIFFERS.to_string()));
         // A different registered parameter still differs.
         assert_eq!(controls(&with_pairs(&[(0x191, 0x401)])), Err(PIXEL_INPUT_DIFFERS.to_string()));
         // Without saved arrays (no P004 words), today's path: the registered pairs alone.
@@ -1822,5 +1844,20 @@ mod tests {
         let new_time = std::time::SystemTime::now() + std::time::Duration::from_secs(2);
         fs::OpenOptions::new().write(true).open(&file).unwrap().set_modified(new_time).unwrap();
         assert!(!existing_line(&before, &existing(&dir.0)).1);
+    }
+
+    #[test]
+    fn existing_store_check_needs_a_readable_root() {
+        let dir = Temp::new();
+        let missing = dir.0.join("missing");
+        assert_eq!(existing(&missing).unwrap_err().kind(), io::ErrorKind::NotFound);
+        assert!(!existing_line(&existing(&missing), &existing(&missing)).1);
+        let empty = dir.0.join("empty");
+        fs::create_dir(&empty).unwrap();
+        let stats = existing(&empty).unwrap();
+        assert_eq!(stats.files, 0);
+        // A subfolder that vanishes below the root is still skipped.
+        fs::create_dir(empty.join("sub")).unwrap();
+        assert_eq!(existing(&empty).unwrap().files, 0);
     }
 }

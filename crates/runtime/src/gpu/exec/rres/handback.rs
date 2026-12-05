@@ -583,7 +583,7 @@ pub(in crate::gpu) mod fixture {
     /// The executor's recording state when the close is in `batch`: the fixture's executor and its open
     /// pass (id 1, opened in `BATCH`, so `batch - BATCH + 1` batches).
     pub fn recording(map_gen: u64, batch: u64) -> Recording {
-        Recording { executor: 1, batch, open: true, open_gen: 3, map_gen, pass_id: Some(1), pass_batches: (batch.saturating_sub(BATCH) + 1) as u32, room_batch_ends: 0 }
+        Recording { executor: 1, batch, open: true, open_gen: 3, map_gen, pass_id: Some(1), pass_batches: (batch.saturating_sub(BATCH) + 1) as u32, pass_gone: None, room_batch_ends: 0 }
     }
 
     /// Every window fact proved absent.

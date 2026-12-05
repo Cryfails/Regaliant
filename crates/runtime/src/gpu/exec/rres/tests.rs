@@ -166,7 +166,7 @@ fn backing_stamp() -> BackingStamp {
 }
 
 fn recording(batch: u64, open_gen: u64) -> Recording {
-    Recording { executor: 3, batch, open: true, open_gen, map_gen: MAP, pass_id: Some(PASS), pass_batches: (batch.saturating_sub(5) + 1) as u32, room_batch_ends: 0 }
+    Recording { executor: 3, batch, open: true, open_gen, map_gen: MAP, pass_id: Some(PASS), pass_batches: (batch.saturating_sub(5) + 1) as u32, pass_gone: None, room_batch_ends: 0 }
 }
 
 #[test]
@@ -322,6 +322,26 @@ fn rres_backing_recheck_reads_the_executors_open_pass() {
     slot.batch_begun();
     assert_eq!(pass_now(&slot), (None, 0));
     assert_eq!(hold.recheck_with(recording_of(&slot)), Err(PassBatchDropped));
+}
+
+#[test]
+fn rres_backing_a_pass_dropped_over_the_cap_refuses_batches_over_cap() {
+    use BackingRefusal::*;
+    let gone = |slot: &PassSlot| Recording { pass_gone: slot.gone_reason(), ..recording_of(slot) };
+    let mut slot = PassSlot::default();
+    slot.begin(PASS, 10, 90, vec![], true).unwrap();
+    let hold = BackingHold::new(backing_stamp(), recording_of(&slot));
+    for _ in 1..PASS_BATCH_CAP {
+        slot.batch_begun();
+    }
+    assert_eq!(slot.batch_begun(), Some(PASS));
+    assert_eq!(slot.gone_reason(), Some(PassRefusal::BatchesOverCap));
+    assert_eq!(hold.recheck_with(gone(&slot)), Err(PassBatchesOverCap));
+    // (An ordinary drop is still a dropped batch.)
+    slot.begin(PASS + 1, 10, 90, vec![], true).unwrap();
+    let hold = BackingHold::new(backing_stamp(), recording_of(&slot));
+    assert_eq!(slot.drop_with(PassRefusal::BatchDropped), Some(PASS + 1));
+    assert_eq!(hold.recheck_with(gone(&slot)), Err(PassBatchDropped));
 }
 
 #[test]

@@ -2608,7 +2608,7 @@ impl Exec {
             }
             c.device.cmd_draw_indexed(cmd, count, instances, 0, base_vertex, first_instance);
         }
-        r.capture_emitted(a7);
+        r.capture_emitted(a7, || (self.race_id, self.batch_count));
         if witness {
             self.w_sync_batch();
             w::index_bound(index.0, bytes, ih.0.as_raw(), ih.1);

@@ -936,6 +936,39 @@ impl WalkState {
     }
 }
 
+/// The limit the run planners take at `cur` in a buffer whose run limit is `limit`, with the whole Spot pass's state:
+/// `live` (a pass is pending or open in this root buffer), `next_bind` (the next pending bind) and `open` (a pass is open).
+/// Off (`live` false) the limit is unchanged, so planning is as it was. With a pass open nothing is planned (None): a run
+/// across the close would leave a stretch the close could not settle. At depth 1 with a bind ahead of `cur` inside the
+/// limit, the limit is the bind (the same clip as the diagnostic handover edge): every planned run ends at or before it, so
+/// the CP reaches the bind with at most a settled stretch. A bind at `cur` is the loop-top step's, not a clip.
+#[inline]
+fn bind_plan_limit(limit: u64, cur: u64, depth: u32, live: bool, next_bind: Option<u64>, open: bool) -> Option<u64> {
+    if !live { return Some(limit); }
+    if open { return None; }
+    match next_bind {
+        Some(bind) if depth == 1 && bind > cur && bind < limit => Some(bind),
+        _ => Some(limit),
+    }
+}
+
+/// What the CP does at a pending bind that lies at `cur` (depth 1, a pass pending), before the pass is tried.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BindStop {
+    /// Nothing to settle (no bind here, or no stretch): the pass is tried as it is.
+    Leave,
+    /// A stretch past a parallel run is open: it settles first (the run's chunks collected and checked, the stretch
+    /// committed or dropped).
+    Settle,
+}
+
+/// The stop at a pending bind: only a stretch past a run settles. A label-wait or overlap stretch is not forced (the
+/// pass is refused as `pass_cp_not_serial`, as a diagnostic boundary never forces a label wait either).
+#[inline]
+fn bind_stop(next_bind: Option<u64>, cur: u64, past: bool, past_wait: bool, ov: bool) -> BindStop {
+    if next_bind == Some(cur) && past && !past_wait && !ov { BindStop::Settle } else { BindStop::Leave }
+}
+
 /// The CP as the whole Spot pass needs it (`native_pass::packet::whole::Port`).
 impl super::native_pass::packet::whole::Port for Cp {
     type State = ChunkState;
@@ -10082,6 +10115,31 @@ impl Cp {
             if whole_live {
                 // (The whole Spot pass: its bind opens it, its close records it, a refusal replays from the bind.)
                 if self.depth == 1 {
+                    // (A stretch past a run settles at a pending bind: the pass binds only in the plain serial state.)
+                    if bind_stop(self.whole.next_bind(), cur, self.past.is_some(), self.past_wait.is_some(), self.ov.is_some()) == BindStop::Settle {
+                        use super::native_pass::packet::whole;
+                        let t = Instant::now();
+                        self.held_stop("spot bind", cur);
+                        let settled = self.past_settle();
+                        whole::count_bind_settle(t.elapsed().as_micros() as u64);
+                        match settled {
+                            Some(c) if c == cur => {
+                                // (A run planned in the stretch, gated, waits at the bind: the interval runs old.)
+                                if self.par.is_some() { self.whole.refuse_next(whole::name::BIND_INSIDE_RUN); }
+                            }
+                            Some(c) if c < cur => {
+                                // (The stretch was dropped: the CP walks again from the run's end, its plan clipped at the bind.)
+                                cur = c;
+                                continue;
+                            }
+                            Some(c) => {
+                                self.whole.refuse_next(whole::name::BIND_SETTLE_PAST);
+                                cur = c;
+                                continue;
+                            }
+                            None => break,
+                        }
+                    }
                     if let super::native_pass::packet::whole::Step::Replay { at } = self.whole_step(cur, end) {
                         cur = at;
                         continue;
@@ -10248,8 +10306,18 @@ impl Cp {
                 limit = end;
                 f.fence_epoch = None;
             }
-            let skip = self.par_skip.0 == limit && cur < self.par_skip.1;
-            if self.past.is_some() && self.par.is_none() && !skip && is_command(opcode) && h & 1 == 0 && f.words.is_empty() && !f.live && super::par::workers() > 0 && self.plan_ahead(&f, cur, limit) {
+            // (The planners' limit: with a whole Spot pass pending it is the next bind, and with one open there is no
+            // planning. Off (`whole_live` false) it is `limit` and `plan_ok`, so nothing changes.)
+            let (plan_ok, plan_limit) = match bind_plan_limit(limit, cur, self.depth, whole_live, if whole_live { self.whole.next_bind() } else { None }, whole_live && self.whole.open()) {
+                Some(l) => (true, l),
+                None => (false, limit),
+            };
+            let clipped = plan_limit < limit;
+            let skip = self.par_skip.0 == plan_limit && cur < self.par_skip.1;
+            if plan_ok && self.past.is_some() && self.par.is_none() && !skip && is_command(opcode) && h & 1 == 0 && f.words.is_empty() && !f.live && super::par::workers() > 0 && self.plan_ahead(&f, cur, plan_limit) {
+                if clipped && self.pre_plan.is_some() && self.par_skip.0 == plan_limit && self.par_skip.1 >= plan_limit {
+                    super::native_pass::packet::whole::count_bind_cut();
+                }
                 // `tune pipe_runs` (read at each stop): 1 and 3 hand the next run out now, gated,
                 // while the run before it may still record (`pipe_not`: when nothing it needs
                 // waits for that run's collect); 2 the census of it, planned after the settle.
@@ -10267,7 +10335,7 @@ impl Cp {
                         None if matches!(mode, 1 | 3) => {
                             let t = class_start(classes);
                             self.gating = mode as u8;
-                            self.par_plan(&f, cur, limit);
+                            self.par_plan(&f, cur, plan_limit);
                             self.gating = 0;
                             class_end(7, t);
                             if self.par.is_none() {
@@ -10295,10 +10363,13 @@ impl Cp {
                     }
                 }
             }
-            if self.par.is_none() && !self.core2 && !skip && is_command(opcode) && h & 1 == 0 && f.words.is_empty() && !f.live && self.exec.is_some() && (self.held.is_none() || self.held_runs_ok()) && (if self.compute { compute_workers() > 0 } else { super::par::workers() > 0 }) && !super::capture::capturing() {
+            if plan_ok && self.par.is_none() && !self.core2 && !skip && is_command(opcode) && h & 1 == 0 && f.words.is_empty() && !f.live && self.exec.is_some() && (self.held.is_none() || self.held_runs_ok()) && (if self.compute { compute_workers() > 0 } else { super::par::workers() > 0 }) && !super::capture::capturing() {
                 let t = class_start(classes);
-                self.par_plan(&f, cur, limit);
+                self.par_plan(&f, cur, plan_limit);
                 class_end(7, t);
+                if clipped && self.par.is_some() && self.par_skip.0 == plan_limit && self.par_skip.1 >= plan_limit {
+                    super::native_pass::packet::whole::count_bind_cut();
+                }
                 // (Held: planning stopped the stretch before this command.)
                 if self.held.is_some() && self.par.is_none() && self.held_halted(cur) {
                     match self.settle_held() {
@@ -10417,7 +10488,7 @@ impl Cp {
                     0
                 } else if f.live {
                     1
-                } else if self.par_skip.0 == limit && cur < self.par_skip.1 {
+                } else if self.par_skip.0 == plan_limit && cur < self.par_skip.1 {
                     match self.par_skip_n {
                         0 | 1 => 2,
                         2..=7 => 3,
@@ -10439,7 +10510,7 @@ impl Cp {
                     0
                 } else if f.live {
                     1
-                } else if self.par_skip.0 == limit && cur < self.par_skip.1 {
+                } else if self.par_skip.0 == plan_limit && cur < self.par_skip.1 {
                     match self.par_skip_n {
                         0 | 1 => 2,
                         2..=7 => 3,
@@ -10536,7 +10607,7 @@ impl Cp {
                     };
                     if cmd {
                         // (Why its run was left serial: the plan that passed it, if one did.)
-                        let planned = self.par_skip.0 == limit && cur < self.par_skip.1 && self.par_skip_why != usize::MAX;
+                        let planned = self.par_skip.0 == plan_limit && cur < self.par_skip.1 && self.par_skip_why != usize::MAX;
                         fr::count(fr::C_WHY + if planned { serial_why(self.par_skip_why, self.par_skip_n) } else { 0 });
                     }
                     (k, fr::C_SERIAL)
@@ -10550,7 +10621,7 @@ impl Cp {
             let ov_armed = (dispatch || self.ov_cen.is_some()) && self.ov_pre(opcode, n, &p, f.live);
             if let Some(chunk) = &w_chunk { chunk.bound(limit); }
             if DUMP_STATE.load(Ordering::Relaxed) == 2 && self.main_gfx && !self.compute {
-                let tag = if self.par_skip.0 == limit && cur < self.par_skip.1 { "serial" } else if self.held.is_some() { "held" } else if self.past_wait.is_some() { "pastwait" } else { "walk" };
+                let tag = if self.par_skip.0 == plan_limit && cur < self.par_skip.1 { "serial" } else if self.held.is_some() { "held" } else if self.past_wait.is_some() { "pastwait" } else { "walk" };
                 self.dump_packet(f.base, cur, opcode, n, &p, tag, 0);
             }
             let rcs_pkt = self.rcs_cls && opcode != op::INDIRECT_BUFFER;
@@ -14282,6 +14353,58 @@ impl Cp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // ---- the CP's stop at a pending Spot bind (round 15) ----
+
+    #[test]
+    fn a_planned_run_spanning_a_pending_bind_is_clipped_at_the_bind() {
+        // Armed, depth 1, a bind ahead of the cursor inside the run's limit: the planners take the bind as their limit.
+        assert_eq!(bind_plan_limit(0x400, 0x100, 1, true, Some(0x180), false), Some(0x180));
+        // The bind at the limit or past it clips nothing; the bind at the cursor is the loop-top step's.
+        assert_eq!(bind_plan_limit(0x400, 0x100, 1, true, Some(0x400), false), Some(0x400));
+        assert_eq!(bind_plan_limit(0x400, 0x100, 1, true, Some(0x800), false), Some(0x400));
+        assert_eq!(bind_plan_limit(0x400, 0x100, 1, true, Some(0x100), false), Some(0x400));
+        assert_eq!(bind_plan_limit(0x400, 0x100, 1, true, None, false), Some(0x400));
+        // A child buffer holds no bind (binds lie in root buffers): unchanged at depth 2.
+        assert_eq!(bind_plan_limit(0x400, 0x100, 2, true, Some(0x180), false), Some(0x400));
+        // An open pass plans nothing, at any depth.
+        assert_eq!(bind_plan_limit(0x400, 0x100, 1, true, Some(0x180), true), None);
+        assert_eq!(bind_plan_limit(0x400, 0x100, 2, true, None, true), None);
+        // The handover edge's own clip is kept: the bind clips the already clipped limit, never widens it.
+        assert_eq!(bind_plan_limit(0x140, 0x100, 1, true, Some(0x180), false), Some(0x140));
+    }
+
+    #[test]
+    fn a_stretch_past_a_run_is_settled_at_a_pending_bind_and_a_label_wait_stretch_is_not() {
+        // Past a run, at the bind: settles. (cur, past, past_wait, ov)
+        assert_eq!(bind_stop(Some(0x180), 0x180, true, false, false), BindStop::Settle);
+        // A label-wait or overlap stretch is never forced here: the pass refuses as `pass_cp_not_serial`.
+        assert_eq!(bind_stop(Some(0x180), 0x180, false, true, false), BindStop::Leave);
+        assert_eq!(bind_stop(Some(0x180), 0x180, true, true, false), BindStop::Leave);
+        assert_eq!(bind_stop(Some(0x180), 0x180, true, false, true), BindStop::Leave);
+        // No stretch, no bind, or the bind not at the cursor: nothing to settle.
+        assert_eq!(bind_stop(Some(0x180), 0x180, false, false, false), BindStop::Leave);
+        assert_eq!(bind_stop(None, 0x180, true, false, false), BindStop::Leave);
+        assert_eq!(bind_stop(Some(0x1c0), 0x180, true, false, false), BindStop::Leave);
+    }
+
+    #[test]
+    fn unarmed_planning_is_what_it_was() {
+        // No pass pending or open: the limit is the run's own, for every cursor, depth and bind the CP could hold.
+        for depth in [1, 2, 3] {
+            for next_bind in [None, Some(0x100), Some(0x180), Some(0x400)] {
+                assert_eq!(bind_plan_limit(0x400, 0x100, depth, false, next_bind, false), Some(0x400));
+            }
+        }
+        // A fresh CP holds no pass: its loop never reads the pass state, and the stop at a bind has none.
+        let cp = Cp::new("gpu-gfx", false);
+        assert!(cp.whole.idle() && cp.whole.next_bind().is_none() && !cp.whole.open());
+        assert_eq!(bind_stop(cp.whole.next_bind(), 0x180, true, false, false), BindStop::Leave);
+        // The loop reads the pass state only behind `whole_live`, and plans with the limit it computed, never the bind.
+        let src = include_str!("cp.rs");
+        assert!(src.contains("bind_plan_limit(limit, cur, self.depth, whole_live, if whole_live { self.whole.next_bind() } else { None }"));
+        assert!(src.contains("self.plan_ahead(&f, cur, plan_limit)") && src.contains("self.par_plan(&f, cur, plan_limit);"));
+    }
 
     #[test]
     fn native_pass_pw_dispatch_marks_an_unproven_wait_at_both_widths() {

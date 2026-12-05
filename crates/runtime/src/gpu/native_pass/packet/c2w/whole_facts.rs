@@ -718,6 +718,10 @@ impl Facts for LiveFacts {
     fn withdraw(&self, why: &'static str) {
         if let Some(credit) = &*self.credit.borrow() { credit.withdraw(why); }
     }
+
+    fn precheck(&self, at: u64, map_gen: u64) -> Result<(), &'static str> {
+        match &*self.credit.borrow() { Some(credit) => credit.precheck(at, map_gen), None => Ok(()) }
+    }
 }
 
 impl LiveFacts {
@@ -1173,6 +1177,7 @@ mod tests {
 
     impl Credit for Watched {
         fn at(&self, _: u64, _: u64) -> Result<u8, &'static str> { Ok(0) }
+        fn precheck(&self, _: u64, _: u64) -> Result<(), &'static str> { Ok(()) }
         fn commit(&self) -> bool { true }
         fn withdraw(&self, why: &'static str) { self.0.lock().push(format!("withdraw:{why}")); }
     }

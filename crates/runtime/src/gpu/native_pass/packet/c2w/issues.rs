@@ -457,6 +457,7 @@ mod tests {
             self.events.lock().push(format!("at:{held}"));
             self.answer
         }
+        fn precheck(&self, _: u64, _: u64) -> Result<(), &'static str> { Ok(()) }
         fn commit(&self) -> bool { self.events.lock().push("commit".into()); true }
         fn withdraw(&self, why: &'static str) { self.withdrawn.store(true, Release); self.events.lock().push(format!("withdraw:{why}")); }
     }

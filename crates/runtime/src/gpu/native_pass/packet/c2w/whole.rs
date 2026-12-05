@@ -602,6 +602,10 @@ pub(in crate::gpu) trait Facts {
     }
     /// Any refusal of the pass, by name: the credit is withdrawn (it only adds refusals to 7B's own gate).
     fn withdraw(&self, why: &'static str) { let _ = why; }
+    /// 7B's pre-commit check of the draw packet at `at` (`Credit::precheck`), asked by the CP at that draw's own issue and
+    /// never earlier, before the close and `commit_pass`. Ok is never credit (`settlement`'s audit still asks `at` in full).
+    /// Err: the refusal's own name, which refuses the pass. No credit (the key map off, a test): nothing to ask.
+    fn precheck(&self, at: u64, map_gen: u64) -> Result<(), &'static str> { let _ = (at, map_gen); Ok(()) }
 }
 
 /// Where facts come from: the live source or a test's.
@@ -849,6 +853,13 @@ impl<S> WholeCp<S> {
         let place = port.accepted(walk.key.epoch).zip(port.ib_path())
             .map(|(accepted, (depth, callers))| Place { sequence: accepted.submission, entry: accepted.entry, depth, callers });
         walk.draws.push(DrawRegs { ordinal, at, words, place });
+        // 7B's credit is prechecked here, at this draw's own CP issue and never earlier (its reread advances cursors `at`
+        // relies on), before the close and `commit_pass`. Ok is never credit: the audit at the Submitted settle still asks
+        // `at` in full. A refusal (its own name) is the pass's: the next packet boundary withdraws the credit, retires the
+        // pass and replays, as every other veto does. The first veto stays, so a later draw asks nothing.
+        if walk.veto.is_none() {
+            if let Err(why) = walk.facts.precheck(at, crate::mem::MAP_GEN.load(std::sync::atomic::Ordering::Acquire)) { walk.veto = Some(why); }
+        }
         let reads = walk.facts.draw_reads(ordinal, at);
         let Some(be) = port.backend() else { return true };
         match reads {
@@ -1430,6 +1441,8 @@ mod tests {
     thread_local! { static ENDS: RefCell<Vec<EndSeen>> = const { RefCell::new(Vec::new()) }; }
     // What each `Facts::credit` call saw: (the commit_pass answer it was given, whether 7B's commit was already logged).
     thread_local! { static CREDIT_SEEN: RefCell<Vec<(bool, bool)>> = const { RefCell::new(Vec::new()) }; }
+    /// The draws the credit's precheck was asked at, in order: (packet, map generation, 7B calls logged so far).
+    thread_local! { static PRECHECKED: RefCell<Vec<(u64, u64, usize)>> = const { RefCell::new(Vec::new()) }; }
     /// The reasons the credit was withdrawn with, in order.
     thread_local! { static WITHDRAWN: RefCell<Vec<&'static str>> = const { RefCell::new(Vec::new()) }; }
     /// The settlements the close put on the batch (the batch it was attached for, the settlement), in order.
@@ -1442,6 +1455,7 @@ mod tests {
 
     impl Credit for FakeCredit {
         fn at(&self, _: u64, _: u64) -> Result<u8, &'static str> { CREDIT_EVENTS.with_borrow_mut(|e| e.push("at")); self.answer.map(|()| 0) }
+        fn precheck(&self, _: u64, _: u64) -> Result<(), &'static str> { CREDIT_EVENTS.with_borrow_mut(|e| e.push("precheck")); self.answer }
         fn commit(&self) -> bool { CREDIT_EVENTS.with_borrow_mut(|e| e.push("commit")); true }
         fn withdraw(&self, why: &'static str) { WITHDRAWN.with_borrow_mut(|w| w.push(why)); CREDIT_EVENTS.with_borrow_mut(|e| e.push("withdraw")); }
     }
@@ -1640,9 +1654,15 @@ mod tests {
         span: Result<span_own::OwnSpan, &'static str>,
         /// The credit's audit answer (None: these facts hold no credit).
         credit: Option<Result<(), &'static str>>,
+        /// What the credit's precheck answers at each draw.
+        precheck: Result<(), &'static str>,
     }
 
     impl Facts for FakeFacts {
+        fn precheck(&self, at: u64, map_gen: u64) -> Result<(), &'static str> {
+            PRECHECKED.with_borrow_mut(|seen| seen.push((at, map_gen, sw_feed::log::peek().len())));
+            self.precheck
+        }
         fn span_gate(&self) -> Result<(), &'static str> { self.gate }
         fn own_span(&self, _: &[SpanPacket]) -> Result<span_own::OwnSpan, &'static str> { self.span.clone() }
         fn target(&self) -> Result<ProvenTarget, &'static str> {
@@ -1712,6 +1732,8 @@ mod tests {
         gate: Result<(), &'static str>,
         span: Result<span_own::OwnSpan, &'static str>,
         credit: Option<Result<(), &'static str>>,
+        /// What the credit's precheck answers at each draw.
+        precheck: Result<(), &'static str>,
         /// How many times the source was asked for facts.
         asked: Rc<Cell<u32>>,
     }
@@ -1719,7 +1741,7 @@ mod tests {
     impl FakeSource {
         fn new() -> Self {
             Self { refuse: None, clear: true, lowered: Some(vec![(REG, 5)]), reads_err: false, saw_draws: Rc::default(), pairs: None,
-                pair_header: pm4_hdr(op::LOAD_CONTEXT_REG_INDEX, 3, false), resolve_err: None, planes: None, gate: Ok(()), span: Ok(span_own::OwnSpan::unproven()), credit: None, asked: Rc::default() }
+                pair_header: pm4_hdr(op::LOAD_CONTEXT_REG_INDEX, 3, false), resolve_err: None, planes: None, gate: Ok(()), span: Ok(span_own::OwnSpan::unproven()), credit: None, precheck: Ok(()), asked: Rc::default() }
         }
     }
 
@@ -1732,7 +1754,7 @@ mod tests {
             Ok(Box::new(FakeFacts { key: sw_feed::PassKey { epoch: win.epoch, producer: win.producer, bind_serial: win.bind_serial },
                 clear: self.clear, lowered: self.lowered.clone(), reads_err: self.reads_err, appended: RefCell::default(),
                 saw_draws: self.saw_draws.clone(), pairs: self.pairs.clone(), pair_header: self.pair_header, resolve_err: self.resolve_err, planes: self.planes,
-                gate: self.gate, span: self.span.clone(), credit: self.credit }))
+                gate: self.gate, span: self.span.clone(), credit: self.credit, precheck: self.precheck }))
         }
     }
 
@@ -1791,6 +1813,7 @@ mod tests {
         WITHDRAWN.with_borrow_mut(Vec::clear);
         ATTACHED.with_borrow_mut(Vec::clear);
         CREDIT_EVENTS.with_borrow_mut(Vec::clear);
+        PRECHECKED.with_borrow_mut(Vec::clear);
         guard
     }
 
@@ -2278,6 +2301,64 @@ NPASS SPOT_SPAN_WRITERS label=A view=1 passes=1 set_writers=1 load_writers=0 loa
             assert_eq!(CREDIT_EVENTS.take(), ["drop"]);
             reset_counts();
         }
+    }
+
+    #[test]
+    fn the_credit_is_prechecked_at_each_draws_own_cp_issue_and_not_before_nor_after() {
+        let _g = gate();
+        let map_gen = crate::mem::MAP_GEN.load(std::sync::atomic::Ordering::Acquire);
+        // Hand-driven: the bind opens the pass and asks nothing; the draw's issue asks once, with the draw's own packet and the
+        // map generation then, and before any 7B call (no `commit_pass`, no retire).
+        claimed();
+        let _device = defer::test_device();
+        let mem = standard();
+        let (end, read) = (BASE + 4 * mem.len() as u64, reader(&mem));
+        let source = FakeSource::new();
+        let mut port = FakePort::new();
+        let mut wcp = pending(&mem);
+        assert_eq!(wcp.step(&mut port, &source, BASE, end, &read), Step::Go);
+        assert!(wcp.open());
+        assert_eq!(PRECHECKED.take(), Vec::<(u64, u64, usize)>::new(), "the bind asks nothing");
+        assert!(wcp.suppress_draw(&mut port, BASE + 12));
+        assert_eq!(PRECHECKED.take(), vec![(BASE + 12, map_gen, 0)], "asked at the draw's issue, before any 7B call");
+        wcp.abandon(&mut port);
+        let _ = (defer::release(), sw_feed::log::take(), CREDIT_EVENTS.take());
+        // The whole interval, through the close (where `commit_pass` runs): asked once, at the draw, before any 7B call.
+        let (steps, counts, restored) = close_steps(|_, s| s.credit = Some(Ok(())));
+        assert_eq!((steps, counts, restored), (CLOSE_ORDER.to_vec(), vec![], 0));
+        assert_eq!(PRECHECKED.take(), vec![(BASE + 12, map_gen, 0)]);
+        assert_eq!(sw_feed::log::take(), [Call::Commit(KEY)], "commit_pass came after the precheck");
+        drop(attached());
+        // No pass open (off, or between passes): the draw is not suppressed and nothing is asked.
+        let mut idle: WholeCp<Vec<u32>> = WholeCp::default();
+        assert!(!idle.suppress_draw(&mut FakePort::new(), BASE + 12));
+        assert_eq!(PRECHECKED.take(), Vec::<(u64, u64, usize)>::new());
+    }
+
+    #[test]
+    fn a_precheck_refusal_refuses_the_pass_by_its_own_name_withdraws_and_retires_it_and_it_never_commits() {
+        let _g = gate();
+        let why = "clip_stamp_shared_writer";
+        let (steps, counts, restored) = close_steps(|_, s| { s.credit = Some(Ok(())); s.precheck = Err(why); });
+        // The interval replays (once, from the bind) and the close never ran: no record walk, no commit_pass.
+        assert_eq!((steps, counts, restored), (Vec::new(), vec![(why, 1)], 1));
+        assert_eq!(PRECHECKED.take().len(), 1);
+        assert_eq!(WITHDRAWN.take(), vec![why]);
+        assert_eq!(sw_feed::log::take(), [Call::Retire(KEY, Some(why))], "retired by the refusal's name, never committed");
+        assert!(ATTACHED.take().is_empty(), "no settlement: nothing was published");
+    }
+
+    #[test]
+    fn an_ok_precheck_is_never_credit_the_audit_still_asks_at_in_full_after_the_commit() {
+        let _g = gate();
+        let (steps, counts, restored) = close_steps(|_, s| { s.credit = Some(Ok(())); s.precheck = Ok(()); });
+        assert_eq!((steps, counts, restored), (CLOSE_ORDER.to_vec(), vec![], 0));
+        assert_eq!(PRECHECKED.take().len(), 1);
+        let (_, settlement) = attached();
+        settlement.settle(BatchDisposition::Submitted);
+        // The settle's own commit and `at` ran in full (the fake credit's precheck is not in this settlement).
+        assert_eq!(CREDIT_EVENTS.take(), ["commit", "at"]);
+        assert_eq!(totals().3, Vec::<(&'static str, u64)>::new());
     }
 
     #[test]

@@ -22,6 +22,8 @@
 //!   buffer the root's words (and its children's) call. A refusal is given by its own name.
 //! - after `Builder::finish`: `bind_credit(epoch, record, root)`, then the record is handed to 7B's registry
 //!   (`sw_feed::publish_record`) so that its commit has an entry to open. A refusal refuses the pass.
+//! - at each draw's own CP issue (never earlier), before the close: `Credit::precheck(draw, map_gen)`. An Ok is never credit;
+//!   a refusal refuses the pass by its own name (withdraw, `retire_pass`, replay).
 //! - after the pass published and `commit_pass` returned: `Credit::commit`, then `Credit::at(draw, map_gen)` for every
 //!   draw, which is mandatory and compared with the record's own clip bits (`audit`). `Credit::withdraw(reason)` on any
 //!   refusal. These only add refusals: the commit of the pass still happens only at `commit_pass`.
@@ -61,6 +63,10 @@ pub(in crate::gpu) trait TitleSide {
 pub(in crate::gpu) trait Credit: Send + Sync {
     /// Bits 26..27 of PA_CL_CLIP_CNTL at the draw packet at `draw`, final. The gate is mandatory: a refusal is returned.
     fn at(&self, draw: u64, map_gen: u64) -> Result<u8, &'static str>;
+    /// 7B's pre-commit check of the draw at `draw` (`BindCredit::precheck`), asked once at that draw's own CP issue, before
+    /// the pass publishes and `commit_pass` runs. An Ok is never credit: `at` still runs in full at the Submitted settle.
+    /// A refusal is returned by its own name and refuses the pass.
+    fn precheck(&self, draw: u64, map_gen: u64) -> Result<(), &'static str>;
     /// The pass published and `commit_pass` returned: opens this credit's own gate. False when it was not open to open.
     fn commit(&self) -> bool;
     /// The owner's withdrawal, by the name of the refusal. The first one stays and every later `at` refuses by it.
@@ -69,6 +75,10 @@ pub(in crate::gpu) trait Credit: Send + Sync {
 
 impl Credit for BindCredit {
     fn at(&self, draw: u64, map_gen: u64) -> Result<u8, &'static str> { BindCredit::at(self, draw, map_gen).map_err(StampRefusal::name) }
+    fn precheck(&self, draw: u64, map_gen: u64) -> Result<(), &'static str> {
+        // (The provisional bits are dropped: a precheck is never credit.)
+        BindCredit::precheck(self, draw, map_gen).map(drop).map_err(StampRefusal::name)
+    }
     fn commit(&self) -> bool { BindCredit::commit(self) }
     fn withdraw(&self, reason: &'static str) { BindCredit::withdraw(self, StampRefusal::named(reason)) }
 }
@@ -82,6 +92,7 @@ struct Registered<C: Credit> {
 
 impl<C: Credit> Credit for Registered<C> {
     fn at(&self, draw: u64, map_gen: u64) -> Result<u8, &'static str> { self.credit.at(draw, map_gen) }
+    fn precheck(&self, draw: u64, map_gen: u64) -> Result<(), &'static str> { self.credit.precheck(draw, map_gen) }
     fn commit(&self) -> bool { self.credit.commit() }
     fn withdraw(&self, reason: &'static str) { self.credit.withdraw(reason) }
 }
@@ -527,6 +538,7 @@ mod tests {
     enum CreditCall {
         Commit,
         At(u64, u64),
+        Precheck(u64, u64),
         Withdraw(&'static str),
     }
 
@@ -548,6 +560,10 @@ mod tests {
         fn at(&self, draw: u64, map_gen: u64) -> Result<u8, &'static str> {
             self.calls.borrow_mut().push(CreditCall::At(draw, map_gen));
             self.at.get(&draw).copied().unwrap_or(Ok(1))
+        }
+        fn precheck(&self, draw: u64, map_gen: u64) -> Result<(), &'static str> {
+            self.calls.borrow_mut().push(CreditCall::Precheck(draw, map_gen));
+            Ok(())
         }
         fn commit(&self) -> bool { self.calls.borrow_mut().push(CreditCall::Commit); self.commits }
         fn withdraw(&self, reason: &'static str) { self.calls.borrow_mut().push(CreditCall::Withdraw(reason)); }
@@ -1034,6 +1050,17 @@ mod tests {
         assert_eq!(again.credit(&fake, &record).err().map(Why::name), Some(StampRefusal::BlockWindow.name()));
         // A source with no credit (the default) gives none.
         assert!(Source.credit(&fake, &record).ok().expect("no refusal").is_none());
+    }
+
+    #[test]
+    fn a_registered_credit_forwards_the_precheck_and_an_ok_precheck_leaves_the_audit_to_ask_at_in_full() {
+        let (credit, calls) = FakeCredit::new(true);
+        let registered = Registered { credit, accepted: fx::ACCEPTED };
+        assert_eq!(registered.precheck(0x40, 7), Ok(()));
+        assert_eq!(*calls.borrow(), vec![CreditCall::Precheck(0x40, 7)]);
+        // A precheck is no credit: the audit's own commit and `at` still run, for every draw.
+        assert_eq!(audit(&registered, true, 7, &[(0x40, Ok(1))]), Ok(()));
+        assert_eq!(*calls.borrow(), vec![CreditCall::Precheck(0x40, 7), CreditCall::Commit, CreditCall::At(0x40, 7)]);
     }
 
     /// The proved pass's producers, with a bind credit that sees the record when it is asked.

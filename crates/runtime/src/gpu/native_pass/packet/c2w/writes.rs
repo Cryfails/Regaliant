@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use crate::gpu::native_pass::clip::stamp::reach::{DrawKey, DrawWrites, FillRefusal, STAGES, WriteFacts};
+use crate::gpu::native_pass::clip::stamp::reach::{DrawKey, DrawWrites, FillRefusal, Peek as Peeking, STAGES, WriteFacts};
 use crate::gpu::native_pass::direct::{plan::Lowered, store_client::{self, SealedPair}};
 
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -80,7 +80,6 @@ pub(super) fn reset_unknown_counts() { for count in &UNKNOWN_BY_REASON { count.s
 
 /// What a read that must not close a slot found (`Provider::peek`).
 #[derive(Debug, Eq, PartialEq)]
-#[allow(dead_code)] // 7B's `WriteFacts::peek` (the credit's precheck) lands separately and calls `Provider::peek`.
 pub(super) enum Peek {
     /// The confirmed facts, written to `out`.
     Facts,
@@ -121,7 +120,6 @@ impl Provider {
 
     /// `fill_checked` for a reader that is not final: the slot is read, never closed. A pending slot is `Pending` (7B's
     /// `WriteFacts::peek` defers it to the credit's own `at`), anything refused or unknown is `Refused`. Counts nothing.
-    #[allow(dead_code)] // (see `Peek`)
     pub(super) fn peek(&self, key: &DrawKey, epoch: u64, out: &mut DrawWrites) -> Peek {
         if epoch != self.epoch { return Peek::Refused(FillRefusal::Unknown); }
         match self.map.peek(epoch, key) {
@@ -153,6 +151,18 @@ impl WriteFacts for Provider {
 
     fn fill_checked(&self, key: &DrawKey, epoch: u64, out: &mut DrawWrites) -> Result<(), FillRefusal> {
         self.fill_confirmed(key, epoch, out).map_err(fill_refusal)
+    }
+
+    /// The credit's precheck read (7B's `WriteFacts::peek`): `Provider::peek`, a pure load. No compare-and-swap, no counter
+    /// and no state a later `fill` reads: a pending slot stays pending and is deferred to the credit's own `at`. Whatever
+    /// `Provider::peek` refuses (an unknown key, a stale epoch, an unproven binding range) is `Unknown` here: 7B's `Peek`
+    /// has no binding-range answer, so the precheck names it `shader_write_unknown` where the final read would name it.
+    fn peek(&self, key: &DrawKey, epoch: u64, out: &mut DrawWrites) -> Peeking {
+        match Provider::peek(self, key, epoch, out) {
+            Peek::Facts => Peeking::Facts,
+            Peek::Pending => Peeking::Pending,
+            Peek::Refused(_) => Peeking::Unknown,
+        }
     }
 
     fn complete_through(&self, _queue: u32) -> u64 { 0 }
@@ -308,6 +318,37 @@ mod tests {
         map.invalidate();
         assert_eq!(concrete(&map).peek(&key(), EPOCH, &mut out), Peek::Refused(FillRefusal::Unknown));
         assert_eq!(unknown_counts(), Vec::<(&str, u64)>::new(), "no peek counted a reason");
+    }
+
+    #[test]
+    fn the_write_facts_peek_answers_facts_pending_and_unknown_and_has_no_side_effect() {
+        let _g = super::super::whole::quiet();
+        TEST_LOWERED.with(|slot| slot.set(Some(Box::leak(Box::new(NativeStore::p7_fixture_lowering(0, VERSION))))));
+        let map = KeyMap::arm(EPOCH).unwrap();
+        let reservation = map.reserve(EPOCH, Some(key())).unwrap();
+        let facts = provider(true, EPOCH, &map).unwrap();
+        let mut out = DrawWrites::default();
+        reset_unknown_counts();
+        // Pending (twice: a peek closes nothing), and the slot is still publishable and then final-readable.
+        assert_eq!(facts.peek(&key(), EPOCH, &mut out), Peeking::Pending);
+        assert_eq!(facts.peek(&key(), EPOCH, &mut out), Peeking::Pending);
+        assert_eq!(map.refusal_count(KmRefusal::IssueFactsUnproven), 0);
+        assert_eq!(reservation.ticket().finish(&Ok(record(&[(TargetKind::Depth, 0x4000..0x5000)]))), Ok(()));
+        // Facts: the same writes the final read gives, with the final read still working after any number of peeks.
+        assert_eq!(facts.peek(&key(), EPOCH, &mut out), Peeking::Facts);
+        assert_eq!((out.targets.clone(), out.no_address_stores), (vec![0x4000..0x5000], true));
+        let mut finalout = DrawWrites::default();
+        assert!(facts.fill(&key(), EPOCH, &mut finalout));
+        assert_eq!((finalout.targets, finalout.write_bits), (out.targets.clone(), out.write_bits));
+        // Unknown: an unreserved key, another epoch, an unproven binding range; and a source with no peek is Unknown.
+        assert_eq!(facts.peek(&DrawKey { ordinal: 9, ..key() }, EPOCH, &mut out), Peeking::Unknown);
+        assert_eq!(facts.peek(&key(), EPOCH + 1, &mut out), Peeking::Unknown);
+        let mut lowered = NativeStore::p7_fixture_lowering(0, VERSION);
+        lowered.vertex.bound_slots = Some(1 << 63);
+        let (_, ranged) = confirmed(lowered, &[(TargetKind::Color, 0x1000..0x2000)]);
+        assert_eq!(ranged.peek(&key(), EPOCH, &mut out), Peeking::Unknown);
+        // Only the one final read above counted anything (it found a record: no reason counted).
+        assert_eq!(unknown_counts(), Vec::<(&str, u64)>::new(), "no peek counted a keymap reason");
     }
 
     #[test]

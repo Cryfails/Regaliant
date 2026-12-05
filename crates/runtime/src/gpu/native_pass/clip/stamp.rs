@@ -33,8 +33,7 @@
 //! worker command processor records a chunk of a held or gated run (`clip_stamp_held_run`). A gap in the graphics
 //! sequence lists the missing submissions as unlisted (replay enqueues without applying, and starting a replay
 //! stops the stamp). A CONTEXT_CONTROL that enables shadowing refuses (`clip_stamp_shadowing`).
-//! `clip_stamp_diag` (off) counts the stamp's value against the old core's for the draws `shader_write_unknown`
-//! alone refused: not proven, it credits nothing and feeds no row but its own line.
+//! `clip_stamp_diag` (off) keeps the legacy diagnostic row with zero comparisons.
 //!
 //! No lock is taken on the emit or hook paths, and none from a mapping change.
 //! The fold state is only touched from `apply`, under the graphics queue lock.
@@ -562,10 +561,6 @@ static EPOCH: AtomicU64 = AtomicU64::new(0);
 static READY: AtomicBool = AtomicBool::new(false);
 static AUDIT: AtomicBool = AtomicBool::new(false);
 static DIAG: AtomicBool = AtomicBool::new(false);
-thread_local! {
-    /// The stamp's bits of this thread's last lookup, when only `shader_write_unknown` refused it (`diag_note`).
-    static DIAG_STAMP: Cell<Option<u8>> = const { Cell::new(None) };
-}
 static LOST: AtomicBool = AtomicBool::new(false);
 static GENERATION: AtomicU64 = AtomicU64::new(0);
 static THREADS: AtomicU64 = AtomicU64::new(0);
@@ -637,14 +632,12 @@ const DRAW_TICKS: usize = 34;
 const DRAW_LOOKUPS: usize = 35;
 const REACH_LOOKUPS: usize = 36;
 const REACH_TICKS: usize = 37;
-const DIAG_EQUAL: usize = 38;
-const DIAG_DIFFER: usize = 39;
-const COMPUTE_BLIND_TICKS: usize = 40;
-const REACH_UNLISTED_QUEUE: usize = 41;
-const REACH_HOP_CAP: usize = 42;
-const WALK_REACH_LOOKUPS: usize = 43;
-const SHADER_WRITE_CHECK_LOOKUPS: usize = 44;
-const COUNTERS: usize = 45;
+const COMPUTE_BLIND_TICKS: usize = 38;
+const REACH_UNLISTED_QUEUE: usize = 39;
+const REACH_HOP_CAP: usize = 40;
+const WALK_REACH_LOOKUPS: usize = 41;
+const SHADER_WRITE_CHECK_LOOKUPS: usize = 42;
+const COUNTERS: usize = 43;
 
 #[derive(Clone, Copy)]
 enum UnmappedEntry { EmptySpan, SpanOverflow, NoLiveSlot, ZeroGeneration, DuplicateBase }
@@ -777,19 +770,9 @@ pub(in crate::gpu::native_pass) fn arm_audit(on: bool) {
     AUDIT.store(on, Relaxed);
 }
 
-/// `clip_stamp_diag` (needs `clip_stamp`): counts the stamp's value against the old core's for the draws that
-/// `shader_write_unknown` alone refused. Unscored: it feeds no field, no admission and no other row, and is
-/// counted after the lookup and its timers (`at_counted`, `diag_note`).
+/// `clip_stamp_diag` (needs `clip_stamp`): retain the existing unscored row for report readers.
 pub(in crate::gpu::native_pass) fn arm_diag(on: bool) {
     DIAG.store(on, Relaxed);
-}
-
-/// The diagnostic's comparison for the lookup this thread made last, when `shader_write_unknown` alone refused
-/// it. `old` reads the old core's 0x204 word, and only then.
-pub(in crate::gpu) fn diag_note(old: impl FnOnce() -> u32) {
-    if !DIAG.load(Relaxed) { return; }
-    let Some(stamp) = DIAG_STAMP.take() else { return; };
-    bump(if stamp == ((old() >> 26) & 3) as u8 { DIAG_EQUAL } else { DIAG_DIFFER }, 1);
 }
 
 pub(in crate::gpu) fn stop() {
@@ -2065,7 +2048,7 @@ fn walk_gap(start: u64, words: &[u32], forms: &mut Vec<Form>, packets: &mut u64)
 }
 
 /// The memory a packet writes, as wide as the packet can make it. An empty range: the packet writes none
-/// (a RELEASE_MEM without data). None: the words do not say (the packet is cut short).
+/// (a RELEASE_MEM without data). None: the write range cannot be determined or represented.
 fn memory_target(form: &Form) -> Option<Range<u64>> {
     let word = |index: usize| (index < form.len).then(|| form.head[index]);
     let payload = ((form.head[0] >> 16) & 0x3fff) as u64 + 1;
@@ -2073,17 +2056,30 @@ fn memory_target(form: &Form) -> Option<Range<u64>> {
     let ((low, high), bytes) = match code {
         code if code == op::WRITE_DATA => {
             if payload < 3 { return None; }
-            ((word(2)?, word(3)?), (payload - 3).max(1) * 4)
+            ((word(2)?, word(3)?), (payload - 3) * 4)
         }
         code if code == op::COPY_DATA => ((word(4)?, word(5)?), 8),
-        code if code == op::DMA_DATA => ((word(4)?, word(5)?), u64::from(word(6)? & 0x03ff_ffff)),
+        code if code == op::DMA_DATA => {
+            let control = word(6)?;
+            let mut bytes = u64::from(control & 0x03ff_ffff);
+            if (1..4).contains(&bytes) {
+                // The CP stores a dword for a fixed-destination immediate fill or a register/GDS source.
+                let stores_dword = match (word(1)? >> 29) & 3 {
+                    2 => control & (1 << 29) != 0,
+                    0 | 3 => control & (1 << 26) != 0,
+                    _ => true,
+                };
+                if stores_dword { bytes = 4; }
+            }
+            ((word(4)?, word(5)?), bytes)
+        }
         // data_sel (bits 29..31 of the control word): 0 none, 1..=4 a label, timestamp or counter, 5 GDS
         // data to memory (the data low word's bits 16..31 are the dword count, as `release_mem` in
         // agc_cmd.rs emits it). 6 and 7 are not named: the words do not say.
         code if code == op::RELEASE_MEM => match word(2)? >> 29 {
             0 => return Some(0..0),
-            1..=4 => ((word(3)?, word(4)?), 8),
-            5 => ((word(3)?, word(4)?), u64::from(word(5)? >> 16).max(1) * 4),
+            1..=4 => ((word(3)? & !3, word(4)?), 8),
+            5 => ((word(3)? & !3, word(4)?), u64::from(word(5)? >> 16).max(1) * 4),
             _ => return None,
         },
         // Event words, then the address: the largest dump an event makes is 16 render backends of 16 bytes.
@@ -2098,8 +2094,10 @@ fn memory_target(form: &Form) -> Option<Range<u64>> {
         }
         _ => return None,
     };
-    let start = u64::from(low & !3) | u64::from(high) << 32;
-    Some(start..start.saturating_add(bytes))
+    if bytes == 0 { return Some(0..0); }
+    let destination = u64::from(low) | u64::from(high) << 32;
+    let end = destination.checked_add(bytes)?.checked_next_multiple_of(4)?;
+    Some((destination & !3)..end)
 }
 
 /// What one folded region (an entry's own words, or an indirect buffer's) did.
@@ -2803,25 +2801,18 @@ impl StampCell {
     ) -> Result<u8, StampRefusal> {
         let result = self.lookup::<true>(draw, worker, past);
         count_draw(result, member);
-        if DIAG.load(Relaxed) {
-            let stamp = match (result, self.walk.get().map(|walk| walk.value_at(draw))) {
-                (Err(StampRefusal::ShaderWriteUnknown), Some(Val::Word(word, _, _))) => Some(((word >> 26) & 3) as u8),
-                _ => None,
-            };
-            DIAG_STAMP.set(stamp);
-        }
         result
     }
 
-    /// Whether a stamp, where one was taken, lets the native pass take the walk. A walk
-    /// without a stamp (the stamp is off) is not held back.
-    pub(in crate::gpu) fn admits(&self) -> bool {
-        self.walk.get().is_none() || self.native_ok()
+    /// An absent verdict means this execution began off. Required executions carry a verdict even when unapplied.
+    pub(in crate::gpu) fn admits(&self, verdict: Option<Result<u8, StampRefusal>>) -> bool {
+        (verdict.is_none() && self.walk.get().is_none()) || self.native_ok(verdict)
     }
 
-    /// Whether the native pass could take the walk on this stamp: every draw
-    /// stamps the bits it assumes, and no draw of its entry failed a recheck.
-    pub(in crate::gpu) fn native_ok(&self) -> bool {
+    /// The draw must have stamped the assumed bits if a lookup ran. The whole walk still needs the same
+    /// bits throughout and no failed recheck of its entry.
+    pub(in crate::gpu) fn native_ok(&self, verdict: Option<Result<u8, StampRefusal>>) -> bool {
+        if verdict.is_some_and(|verdict| verdict != Ok(NATIVE_BITS)) { return false; }
         let Some(walk) = self.walk.get() else { return false; };
         let failed = walk.stream.as_ref().is_some_and(|stream| stream.failed.load(Acquire) >> 8 < walk.span.end);
         !failed && self.recheck() && std::iter::once(&walk.start).chain(walk.effects.iter().map(|(_, value)| value)).all(|value| {
@@ -2891,8 +2882,7 @@ pub(in crate::gpu::native_pass) fn render(out: &mut String, label: &str, view: O
         count(REACH_UNLISTED_QUEUE), count(REACH_HOP_CAP));
     render_why(out);
     if DIAG.load(Relaxed) {
-        let _ = writeln!(out, "NPASS CLIP_STAMP_DIAG label={label} not proven, credits nothing; refused_only_by=shader_write_unknown equal={} differ={}",
-            count(DIAG_EQUAL), count(DIAG_DIFFER));
+        let _ = writeln!(out, "NPASS CLIP_STAMP_DIAG label={label} not proven, credits nothing; refused_only_by=shader_write_unknown equal=0 differ=0");
     }
 }
 

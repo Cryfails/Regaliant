@@ -160,6 +160,77 @@ fn stamp_clear_state_default_never_scored() {
 }
 
 #[test]
+fn stamp_armed_empty_cell_refuses_capture() {
+    e1_test("stamp_armed_empty_cell_refuses_capture", |f| {
+        for required in [true, false] {
+            sf_arm(f, required);
+            sf_prelude(f, SF_CLOSED);
+            capture_clip(clip::RESET, f.encoder, FIXTURE_EPOCH);
+            let at = sf_cursor(f);
+            sf_walk(f, &[at], 0);
+            let entries = [(f.begin, ((sf_cursor(f) - f.begin) / 4) as u32)];
+            let batch = prepare_submission(crate::gpu::GFX, &entries);
+            stamp::stop();
+            let prepared = stamp::prepare(crate::gpu::GFX, &entries);
+            if required { stamp::arm(FIXTURE_EPOCH, true); }
+            stamp::apply(1, &prepared, &batch);
+            let _buffer = batch.buffer(0, false).unwrap();
+
+            let (draw, route) = begin_draw(at, false, || 0, || SF_CLOSED);
+            assert_eq!(route, BeginRoute::Old);
+            let draw = draw.unwrap();
+            let unapplied = Some(Err(stamp::StampRefusal::Unapplied));
+            assert_eq!(draw.stamp, if required { unapplied } else { None });
+            drop(draw);
+
+            // A C3 old-core settlement scope skips the already counted lookup.
+            with_draw(at, DrawLookup::Begin { worker: false }, None, |hit| {
+                hit.member.consumed.store(MEMBER_CLAIMED, Relaxed);
+            }).unwrap();
+            ACTIVE.fetch_or(C2W, Relaxed);
+            let draw = begin_draw(at, false, || 0, || panic!("already witnessed")).0.unwrap();
+            ACTIVE.fetch_xor(CLIP_STAMP, Relaxed);
+            assert_eq!(current_capture_origin(at, Some(&draw)).is_none(), required,
+                "admission must use the draw's original stamp requirement (required={required})");
+            assert_eq!(draw.stamp, if required { unapplied } else { None });
+        }
+    });
+}
+
+#[test]
+fn stamp_refused_draw_has_no_a7_capture_origin() {
+    e1_test("stamp_refused_draw_has_no_a7_capture_origin", |f| {
+        sf_arm(f, true);
+        stamp::arm_diag(true);
+        stamp::reach::install(None);
+        sf_prelude(f, SF_CLOSED);
+        capture_clip(clip::RESET, f.encoder, FIXTURE_EPOCH);
+        let first = sf_cursor(f);
+        let second = first + 20;
+        sf_walk(f, &[first, second], 0);
+
+        let entries = [(f.begin, ((sf_cursor(f) - f.begin) / 4) as u32)];
+        let batch = prepare_submission(crate::gpu::GFX, &entries);
+        let prepared = stamp::prepare(crate::gpu::GFX, &entries);
+        stamp::apply(1, &prepared, &batch);
+        let _buffer = batch.buffer(0, false).unwrap();
+
+        {
+            let _draw = begin_draw(first, false, || 0, || SF_CLOSED).0.unwrap();
+            assert!(current_capture_origin(first, Some(&_draw)).is_some(), "draw 1 has an A7 origin");
+            assert!(current_capture_origin(first, None).is_none(), "an armed draw needs a lookup verdict");
+        }
+        let _draw = begin_draw(second, false, || 0, || {
+            panic!("shader_write_unknown must not read the old core's clip word")
+        }).0.unwrap();
+        let mut row = String::new();
+        stamp::render(&mut row, "K2", Some(6), FIXTURE_EPOCH, 1);
+        assert!(row.contains(" stamped=1 ") && row.contains(" unstamped_shader_write_unknown=1 "), "{row}");
+        assert!(current_capture_origin(second, Some(&_draw)).is_none(), "draw 2 refused by shader_write_unknown has an A7 origin");
+    });
+}
+
+#[test]
 fn counter_7b28_lookup_members() {
     e1_test("counter_7b28_lookup_members", |f| {
         sf_arm(f, true);

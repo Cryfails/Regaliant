@@ -13420,6 +13420,63 @@ struct SlotReset {
     state: std::sync::Arc<AtomicU64>,
 }
 
+/// C2-W's host-coherent SGPR storage for one command pool.
+struct C2wSgprSlot {
+    buffer: vk::Buffer,
+    memory: vk::DeviceMemory,
+    mapped: *mut u8,
+    batch: u64,
+    used: usize,
+}
+
+impl C2wSgprSlot {
+    /// The caller proved this pool is recording after completion or discard.
+    fn upload(&mut self, batch: u64, words: &[u32]) -> Option<u64> {
+        use super::native_pass::direct::ring::RING_BYTES;
+        if self.batch != batch {
+            self.batch = batch;
+            self.used = 0;
+        }
+        let start = self.used;
+        let bytes = std::mem::size_of_val(words);
+        let end = start.checked_add(bytes).filter(|&end| end <= RING_BYTES)?;
+        unsafe { std::ptr::copy_nonoverlapping(words.as_ptr().cast(), self.mapped.add(start), bytes) };
+        self.used = end;
+        Some(start as u64)
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn c2w_39_sgpr_ring_charges_a_refused_part_and_reuses_only_the_selected_slot() {
+    use super::native_pass::direct::ring::RING_BYTES;
+
+    let mut a = vec![0u32; RING_BYTES / 4];
+    let mut b = vec![0u32; RING_BYTES / 4];
+    let slot = |data: &mut [u32]| C2wSgprSlot {
+        buffer: vk::Buffer::null(), memory: vk::DeviceMemory::null(), mapped: data.as_mut_ptr().cast(),
+        batch: 0, used: 0,
+    };
+    let mut first = slot(&mut a);
+    let mut second = slot(&mut b);
+
+    // The first part's upload is charged even if its later preparation refused.
+    assert_eq!(first.upload(1, &[1, 2, 3]), Some(0));
+    assert_eq!(first.upload(1, &[4, 5]), Some(12));
+    let rest = vec![6; a.len() - 5];
+    assert_eq!(first.upload(1, &rest), Some(20));
+    assert_eq!(first.upload(1, &[7]), None);
+    assert_eq!(second.upload(2, &[8, 9]), Some(0));
+    assert_eq!(&a[..5], &[1, 2, 3, 4, 5]);
+    assert_eq!(a[a.len() - 1], 6);
+
+    // The executor has proved only the first slot reusable for batch 3.
+    assert_eq!(first.upload(3, &[10]), Some(0));
+    assert_eq!(second.upload(2, &[11]), Some(8));
+    assert_eq!(a[0], 10);
+    assert_eq!(&b[..3], &[8, 9, 11]);
+}
+
 /// Batch slots made and the buffers they hold (status line `batch slots`):
 /// [slots, shadow bytes, batch-start copy segment bytes, snapshot bytes
 /// (video memory the CPU writes), SGPR rings in video memory, host rings
@@ -16702,6 +16759,8 @@ pub fn shader_profile() -> String {
 pub struct Exec {
     observe_batch: Option<super::native_observe::execution::BatchEvidence>,
     native_batch: Option<super::native_pass::witness::Batch>,
+    // Key by pool, so rotating or swapping slot arrays cannot move a ring to another slot.
+    c2w_sgpr: std::cell::RefCell<HashMap<vk::CommandPool, C2wSgprSlot>>,
     /// The queue families of the slots' command pools (`Slot::new`): this
     /// queue's, the copy queue's (none without one).
     family: u32,
@@ -19387,6 +19446,7 @@ impl Exec {
                 ubo_align: c.limits.min_uniform_buffer_offset_alignment.max(c.limits.min_storage_buffer_offset_alignment).max(16),
                 observe_batch: None,
                 native_batch: None,
+                c2w_sgpr: Default::default(),
                 recording: false,
                 begun_at: std::time::Instant::now(),
                 clock_tick: std::sync::atomic::AtomicU32::new(0),
@@ -19676,6 +19736,35 @@ impl Exec {
         self.repeat = None;
         self.draw_same = false;
         self.draw_same_ctx = false;
+    }
+
+    /// Uploads into the selected, already recording slot. Its sequence is cleared only
+    /// after completion/reset or a never-submitted discard. Shutdown can bypass the wait.
+    pub(in crate::gpu) fn stage_c2w_sgpr(&self, words: &[u32])
+        -> Result<super::native_pass::direct::ring::Uploaded, super::native_pass::direct::part::Refusal>
+    {
+        use super::native_pass::direct::{part::Refusal, ring::{RING_BYTES, Uploaded}};
+        let slot = self.slots.get(self.cur).ok_or(Refusal::RoomBatchChanged)?;
+        if !self.w_batch_open() || slot.seq != 0 || slot.reset_pending
+            || super::shutting_down() || DEVICE_LOST.load(Ordering::Acquire)
+        {
+            return Err(Refusal::RoomBatchChanged);
+        }
+        if std::mem::size_of_val(words) > RING_BYTES {
+            return Err(Refusal::SgprRoomShort);
+        }
+        use std::collections::hash_map::Entry;
+        let mut rings = self.c2w_sgpr.borrow_mut();
+        let ring = match rings.entry(slot.cpool) {
+            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(entry) => {
+                let (buffer, memory, mapped) = ctx().host_buffer(RING_BYTES as u64, vk::BufferUsageFlags::STORAGE_BUFFER)
+                    .map_err(|_| Refusal::SgprRoomShort)?;
+                entry.insert(C2wSgprSlot { buffer, memory, mapped, batch: self.batch_count, used: 0 })
+            }
+        };
+        let sgpr_base = ring.upload(self.batch_count, words).ok_or(Refusal::SgprRoomShort)?;
+        Ok(Uploaded { sgpr: ring.buffer, sgpr_base, sgpr_range: RING_BYTES as u64, ..Uploaded::default() })
     }
 
     /// The recording slot's shadow buffer.
@@ -33382,6 +33471,22 @@ impl Drop for Exec {
         let c = ctx();
         // (Lane PUSH: the side ring's slots are freed the same way.)
         self.slots.append(&mut self.side_slots);
+        if !self.c2w_sgpr.get_mut().is_empty() && !super::shutting_down() {
+            self.apply_parked();
+            let rings = self.c2w_sgpr.get_mut();
+            for slot in &self.slots {
+                let Some(ring) = rings.remove(&slot.cpool) else { continue; };
+                // A packed slot can still be awaiting submission. Leave its allocation
+                // to device teardown if its completion cannot be established.
+                if slot.seq != PENDING && (slot.seq == 0 || wait_released(slot, None)) {
+                    unsafe {
+                        c.device.unmap_memory(ring.memory);
+                        c.device.destroy_buffer(ring.buffer, None);
+                        c.device.free_memory(ring.memory, None);
+                    }
+                }
+            }
+        }
         unsafe {
             for s in &self.slots {
                 // The completion thread must not reset what is destroyed.

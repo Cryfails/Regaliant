@@ -388,3 +388,165 @@ pub(in crate::gpu) fn title_child(
         storage: Storage { allocation: key.begin, generation: key.id, mapping: root.storage.mapping, version: found.invocations.load(Relaxed) },
     })
 }
+
+// ---------------------------------------------------------------------------
+// The bind-time read-only credit (7B.51)
+//
+// The record of a pass exists only at the command processor's bind, after the submit-time fold, so the checks that
+// need it (the record-dependent half of `fold_entry` and `scan`) run here, once, at C2-W's bind: `bind_credit`. It
+// writes nothing of 7B's (`ReadOnly`): no poison, no sticky failure, no seal, no registry, journal, cell, fold or UE
+// history. Every lock is a try-lock and a busy one refuses `writes_unknown`. `BindCredit::at` is the per-draw use.
+
+/// What the pass owner holds from its bind to the pass's last draw: the walk the record proves, the generations it
+/// rests on, and its own gate. The owner's commit and withdrawal go to the gate here and only add refusals: the
+/// registry's entry (`credit_gate`) must be committed too, so this commits nothing by itself.
+#[allow(dead_code)] // The feed lands with lane C2-W's bind.
+pub(in crate::gpu) struct BindCredit {
+    epoch: u64,
+    record: Arc<dp::Record>,
+    root: Arc<Generation>,
+    kids: Vec<Arc<Generation>>,
+    walk: WalkStamp,
+    map_gen: u64,
+    gate: Arc<PassGate>,
+}
+
+/// The record's pass, once, at the bind: the record-dependent checks `fold_entry` could not make at submit, over
+/// the root `root` the getter proved. Read only.
+#[allow(dead_code)] // The feed lands with lane C2-W's bind.
+pub(in crate::gpu) fn bind_credit(
+    epoch: u64, record: &Arc<dp::Record>, root: &TitleConstruction,
+) -> Result<BindCredit, StampRefusal> {
+    if !live(epoch) { return Err(StampRefusal::Unapplied); }
+    let _read_only = ReadOnly::enter();
+    let mut budget = Budget::new(epoch);
+    let made = with_budget(&mut budget, || bound(epoch, record, root));
+    count(epoch, if made.is_ok() { Counter::BindCredit } else { Counter::BindRefused });
+    made
+}
+
+fn bound(epoch: u64, record: &Arc<dp::Record>, root: &TitleConstruction) -> Result<BindCredit, StampRefusal> {
+    charge(1)?;
+    ready()?;
+    let accepted = record.accepted();
+    if accepted.epoch != epoch || accepted.queue != crate::gpu::GFX { return Err(StampRefusal::UnmappedEntry); }
+    let top = record.lifetimes().first().ok_or_else(|| no_history(epoch))?.construction;
+    if top.stamp_generation != root.stamp_generation { return Err(StampRefusal::Grown); }
+    let (slot, found) = own(epoch, top.object)?;
+    let key = found.key;
+    if key.id != top.stamp_generation { return Err(StampRefusal::Grown); }
+    standing(slot, &found)?;
+    if found.phase.load(Acquire) & SEALED == 0 { return Err(StampRefusal::UnmappedEntry); }
+    // The first use of the root is this pass's entry, and it held the submission claim.
+    let first = found.first.get().ok_or(StampRefusal::UnmappedEntry)?;
+    if !first.won || (first.queue, first.submission, first.entry) != (accepted.queue, accepted.submission, accepted.entry) {
+        return Err(StampRefusal::Resubmitted);
+    }
+    let span = first.span.clone();
+    if span.start != key.begin || span.end > key.end { return Err(StampRefusal::Grown); }
+    let map_gen = MAP_GEN.load(Acquire);
+    // The game's order of the entry, as the submit fold would have proven it: the receipt it kept at prepare, the
+    // call's first entry against the queue's tail as it stood before the submission (`first.tail`).
+    let input = AcceptedInput { queue: first.queue, ordinal: first.entry as usize };
+    let occurrence = accepted_occurrence(input, key, &span, Some(record), first.step)?;
+    if let Some(game) = occurrence.and_then(|occurrence| occurrence.game) && accepted.entry == 0 {
+        ue::serial::order(first.tail, game.call_pred, first.submission).map_err(|refusal| ue::serial::count(epoch, refusal))?;
+    }
+    let site = Site::root(occurrence, key.id);
+    lifetime(Some(&**record), key, &span, occurrence)?;
+    // Every other lifetime of the record is a child it saw reached: a live generation, sealed, that the slot holds.
+    let mut kids = Vec::new();
+    for life in record.lifetimes().iter().skip(1) {
+        let (slot, kid) = own(epoch, life.construction.object)?;
+        if kid.key.id != life.construction.stamp_generation { return Err(StampRefusal::Grown); }
+        standing(slot, &kid)?;
+        if kid.phase.load(Acquire) & SEALED == 0 { return Err(StampRefusal::WritesUnknown); }
+        kids.push(kid);
+    }
+    let gate = PassGate::new(None);
+    let mut reads = Vec::new();
+    let mut writes = Vec::new();
+    let local = scan(&found, span.clone(), map_gen, site, Some(record), Some(&gate), &mut reads, &mut writes)?;
+    if MAP_GEN.load(Acquire) != map_gen { return Err(StampRefusal::Mapping); }
+    found.check()?;
+    for kid in &kids { kid.check()?; }
+    if site.occurrence.is_none() { return Err(no_predecessor(epoch)); }
+    let Some(lease) = local.region.sw.as_ref().and_then(|proof| proof.lease.as_deref()) else {
+        return Err(unstable(epoch, local.has_pairs));
+    };
+    charge(1)?;
+    if !consumption_ready(site, lease) { return Err(unstable(epoch, local.has_pairs)); }
+    charge(1)?;
+    lease.validate()?;
+    // The fold's writes since the submit (a superset of what ran before this entry): none may be in what the pass
+    // read, and none may be unknown. Read only, and a busy fold is a plain `writes_unknown`.
+    let fold = FOLD.try_lock().ok_or(StampRefusal::WritesUnknown)?;
+    if fold.unknown { return Err(StampRefusal::WritesUnknown); }
+    charge(reads.len() + record.protected().len() + 1)?;
+    for read in reads.iter().cloned().chain(record.protected().iter().map(|words| words.range())) {
+        if fold.writes.hits(&read) { return Err(StampRefusal::MemoryWrite); }
+    }
+    // The values of the walk: the pass's own words only (what it inherits is `unseeded`), in the order the fold uses.
+    let ordinal = fold.ordinal + 1;
+    let mut values = Fold::new();
+    let effects = local.effects.iter().map(|(at, effect)| {
+        values.apply(effect, ordinal);
+        (*at, values.val.clone())
+    }).collect();
+    let stream = Arc::new(Stream::new(
+        Arc::clone(&local.region), ordinal, fold.tail.clone(), accepted.submission, accepted.entry, fold.unlisted.clone(),
+    ));
+    drop(fold);
+    let resolved = Resolved { start: Val::Unknown(StampRefusal::Unseeded), effects, seen: local.seen, stream: Some(stream) };
+    let walk = walk_stamp(&resolved, &span, reach::try_pin()?);
+    Ok(BindCredit { epoch, record: Arc::clone(record), root: found, kids, walk, map_gen, gate })
+}
+
+impl BindCredit {
+    /// The pass owner's publish returned Ok. This only opens this credit's own gate: `at` also needs the registry's
+    /// entry committed (`commit_pass`), so a commit here alone credits nothing.
+    #[allow(dead_code)] // The feed lands with lane C2-W's bind.
+    pub(in crate::gpu) fn commit(&self) -> bool { self.gate.commit() }
+
+    /// The owner's withdrawal. The first reason stays, and every later `at` refuses by it.
+    #[allow(dead_code)] // The feed lands with lane C2-W's bind.
+    pub(in crate::gpu) fn withdraw(&self, reason: StampRefusal) { self.gate.withdraw(reason); }
+
+    /// Bits 26..27 of PA_CL_CLIP_CNTL at the draw at `draw`, final: the gates of `credit_at` (the registry's entry
+    /// and this credit's own), the construction of the root and of every child (`check`: retired, failed, conflicted
+    /// or the epoch's writes unknown), UE's credit check over the record, the walk's reread, the shader-write reach
+    /// and the epoch's writes. Nothing is written: a refusal is returned, never published.
+    #[allow(dead_code)] // The feed lands with lane C2-W's bind.
+    pub(in crate::gpu) fn at(&self, draw: u64, map_gen: u64) -> Result<u8, StampRefusal> {
+        let epoch = self.epoch;
+        if !live(epoch) { return Err(StampRefusal::Unapplied); }
+        // G1: the registry's entry is mandatory (this record, committed, not replaced), and this credit's own gate
+        // adds to it. Neither is cached, so a withdrawal between two draws is seen by the second.
+        credit_gate(&self.record)?;
+        self.gate.check(true)?;
+        if map_gen != self.map_gen || MAP_GEN.load(Acquire) != map_gen { return Err(StampRefusal::Mapping); }
+        // G3: the whole construction state of the root and every child, not only the id.
+        self.root.check()?;
+        for kid in &self.kids { kid.check()?; }
+        ue::credit_at(&self.record, draw)?;
+        check_credit(&self.walk)?;
+        // G2: no stream means nothing to read again: never skipped.
+        let Some(stream) = &self.walk.stream else { return Err(StampRefusal::StreamChanged); };
+        let failed = stream.failed.load(Acquire);
+        if failed != u64::MAX && failed >> 8 <= draw {
+            return Err(StampRefusal::from_code((failed & 0xff) as u32).unwrap_or(StampRefusal::StreamChanged));
+        }
+        let value = self.walk.value_at(draw);
+        if let Val::Word(_, _, ordinal) = value { self.walk.reread(*ordinal, draw, false)?; }
+        match value {
+            Val::Word(word, _, _) if word & BIT22 != 0 => Err(StampRefusal::Bit22),
+            Val::Word(word, _, _) => {
+                reach_over(stream, self.walk.facts.as_ref(), draw, &|| self.walk.reach_ranges(stream))?;
+                check_writes_at_use(epoch)?;
+                Ok(((word >> 26) & 3) as u8)
+            }
+            Val::Default => Err(StampRefusal::Default),
+            Val::Unknown(reason) => Err(*reason),
+        }
+    }
+}

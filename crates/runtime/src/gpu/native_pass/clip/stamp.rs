@@ -2903,6 +2903,25 @@ fn read_now(at: u64) -> Option<u32> {
     None
 }
 
+/// Whether the draws and dispatches ordered before `draw` in `stream` are proven not to write anything `ranges` names,
+/// over the pinned facts (`WalkStamp::reach`, and the bind-time credit, which has no walk of the fold's).
+fn reach_over(
+    stream: &Stream, facts: Option<&reach::Pinned>, draw: u64, ranges: &dyn Fn() -> Vec<Range<u64>>,
+) -> Result<(), StampRefusal> {
+    let start = flightrec::now();
+    let current = || facts.is_none_or(reach::Pinned::is_current);
+    let verdict = if current() {
+        reach::shader_writes_reach(facts, &|visit| stream.visit_earlier(draw, facts, visit), ranges)
+    } else {
+        reach::Reach::Unknown
+    };
+    bump(REACH_TICKS, flightrec::now().saturating_sub(start));
+    match verdict {
+        reach::Reach::ProvenNone if current() => Ok(()),
+        _ => Err(StampRefusal::ShaderWriteUnknown),
+    }
+}
+
 impl WalkStamp {
     /// Whether the draws and dispatches ordered before the draw at `draw` are proven not to write anything this
     /// walk's recheck reads (reach.rs). A walk with no stream has no draw list: refused.
@@ -2910,19 +2929,7 @@ impl WalkStamp {
         if COUNTED { bump(WALK_REACH_LOOKUPS, 1); }
         let Some(stream) = &self.stream else { return Err(StampRefusal::ShaderWriteUnknown); };
         if COUNTED { bump(SHADER_WRITE_CHECK_LOOKUPS, 1); }
-        let start = flightrec::now();
-        let facts = self.facts.as_ref();
-        let current = || facts.is_none_or(reach::Pinned::is_current);
-        let verdict = if current() {
-            reach::shader_writes_reach(facts, &|visit| stream.visit_earlier(draw, facts, visit), &|| self.reach_ranges(stream))
-        } else {
-            reach::Reach::Unknown
-        };
-        bump(REACH_TICKS, flightrec::now().saturating_sub(start));
-        match verdict {
-            reach::Reach::ProvenNone if current() => Ok(()),
-            _ => Err(StampRefusal::ShaderWriteUnknown),
-        }
+        reach_over(stream, self.facts.as_ref(), draw, &|| self.reach_ranges(stream))
     }
 
     /// Every range of guest memory the recheck of a lookup reads: the SET words the values rest on, the 0x9F

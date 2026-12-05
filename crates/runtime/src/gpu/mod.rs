@@ -20,6 +20,7 @@ pub mod scout;
 pub mod slotcensus;
 pub mod hitch;
 pub(crate) mod native_observe;
+pub(crate) mod native_frame;
 pub(crate) mod native_pass;
 use native_observe as obs;
 pub mod runprobe;

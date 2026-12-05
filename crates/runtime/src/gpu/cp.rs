@@ -2423,9 +2423,9 @@ impl C3Port for Cp {
         }
     }
 
-    fn live_location(&mut self, at: u64) -> u32 {
-        // The DRAW packet's second payload word: BASE_VTX_LOC [15:0], START_INST_LOC [31:16].
-        if valid(at + 8, 4) { unsafe { rd32(at + 8) } } else { u32::MAX }
+    fn fetched_location(&mut self, at: u64, fetch: Option<super::native_pass::direct::span::Fetch<'_>>) -> Option<u32> {
+        if self.cur_packet != at || !valid(at.checked_add(8)?, 4) { return None; }
+        fetch?.draw_location()
     }
 
     fn claim_rendering(&mut self, uses: &NativeUses<'_>, writes: [bool; 2]) -> Result<Claimed, Stopped> {

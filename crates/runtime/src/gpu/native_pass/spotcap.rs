@@ -89,6 +89,9 @@ pub(super) fn require_hooks() -> Result<(), &'static str> {
 pub(super) fn arm(epoch: u64) {
     if requested() {
         *CAPTURE.get_or_init(Default::default).lock() = Window { epoch, ..Window::default() };
+        // The close hook runs from arm so a lead pass that closes before the
+        // first cut is settled. OPEN_COUNT stays 0, so the draw guard returns at once.
+        GATE.store(1, Relaxed);
     }
 }
 
@@ -267,6 +270,10 @@ impl Window {
     fn scored_flips(&self) -> u64 { u64::from(self.last_cut.saturating_sub(1)) }
 
     fn open(&mut self, key: EncoderKey) {
+        // An open after the cut that reuses a lead key replaces that lead entry.
+        if let Some(index) = self.lead.iter().position(|entry| *entry == key) {
+            self.lead.swap_remove(index);
+        }
         self.opened += 1;
         self.clear_unobserved += 1;
         if self.last_pass_flip != self.flip {
@@ -308,6 +315,8 @@ impl Window {
     // older window. A close that matches neither list is an orphan.
     fn closing(&mut self, key: Option<EncoderKey>) -> bool {
         let can_close = key.is_some_and(|key| self.open.iter().any(|active| active.key == key));
+        // Before the first cut only a lead match settles; it leaves the lead list.
+        if self.leading() && !can_close { return key.is_some_and(|key| self.lead_closed(key)); }
         if self.flip == 0 && !can_close { return false; }
         match key {
             Some(key) if !can_close && self.lead_closed(key) => {}
@@ -489,7 +498,7 @@ extern "sysv64" fn close_hook(regs: *const u64, _: u32, _: u32, _: *const [u8; 1
             let key = super::span::producer().zip(ptr(context));
             if window.closing(key) {
                 OPEN_COUNT.store(window.open.len() as u32, Relaxed);
-                if window.flip == 0 && window.open.is_empty() { GATE.store(0, Relaxed); }
+                if window.flip == 0 && window.open.is_empty() && !window.leading() { GATE.store(0, Relaxed); }
             }
         }
     }
@@ -796,7 +805,34 @@ mod tests {
         assert!(window.closing(Some((3, 7))));
         assert_eq!((window.closed, window.lead_close, window.orphan_close), (1, 0, 0));
         assert!(window.closing(Some((3, 7))));
-        assert_eq!((window.closed, window.lead_close, window.orphan_close), (1, 1, 0));
+        // The open after the cut replaced the lead entry, so a second close is an orphan.
+        assert_eq!((window.closed, window.lead_close, window.orphan_close), (1, 0, 1));
+    }
+
+    #[test]
+    fn spot_lead_pass_closing_before_the_cut_leaves_the_list_so_a_later_close_is_an_orphan() {
+        let mut window = Window { epoch: 1, ..Default::default() };
+        window.note_lead(1, Some((3, 7)));
+        // Leading: the close settles the lead entry.
+        assert!(window.closing(Some((3, 7))));
+        assert_eq!((window.lead_close, window.orphan_close, window.lead.len()), (1, 0, 0));
+        // Leading with no lead match is not handled.
+        assert!(!window.closing(Some((3, 7))));
+        first_cut(&mut window);
+        // The key is reused every frame; a later unmatched close is a real orphan.
+        assert!(window.closing(Some((3, 7))));
+        assert_eq!((window.lead_close, window.orphan_close), (1, 1));
+    }
+
+    #[test]
+    fn spot_open_after_the_cut_reusing_a_lead_key_drops_the_lead_entry() {
+        let mut window = Window { epoch: 1, ..Default::default() };
+        window.note_lead(1, Some((3, 7)));
+        window.note_lead(1, Some((3, 8)));
+        first_cut(&mut window);
+        window.open((3, 7));
+        assert_eq!(window.lead, vec![(3, 8)]);
+        assert_eq!((window.opened, window.lead_open), (1, 2));
     }
 
     #[test]

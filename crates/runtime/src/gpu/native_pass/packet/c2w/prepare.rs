@@ -283,6 +283,97 @@ impl Scratch {
     }
 }
 
+/// Identity of a retained target view, from the target and pass proof owners.
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct Attachment {
+    image: vk::Image,
+    view: vk::ImageView,
+    backing_generation: u64,
+    format: vk::Format,
+    swizzle: u32,
+    aspects: vk::ImageAspectFlags,
+    mips: Range<u32>,
+    slices: Range<u32>,
+    layout: vk::ImageLayout,
+    load: vk::AttachmentLoadOp,
+    store: vk::AttachmentStoreOp,
+    clear: [u32; 2],
+}
+
+impl Attachment {
+    fn info(&self) -> vk::RenderingAttachmentInfo<'static> {
+        let clear = vk::ClearDepthStencilValue { depth: f32::from_bits(self.clear[0]), stencil: self.clear[1] };
+        vk::RenderingAttachmentInfo::default()
+            .image_view(self.view).image_layout(self.layout).load_op(self.load).store_op(self.store)
+            .clear_value(vk::ClearValue { depth_stencil: clear })
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct RenderingIdentity {
+    bind_serial: u64,
+    range_record: Vec<(u8, Range<u64>)>,
+    depth: Attachment,
+    stencil: Option<Attachment>,
+    area: vk::Rect2D,
+    layers: u32,
+    samples: vk::SampleCountFlags,
+    flags: vk::RenderingFlags,
+    view_mask: u32,
+    hazard_serial: u64,
+    effect_serial: u64,
+}
+
+struct Transition {
+    /// Ordered commands backed by the proved completion prefix.
+    outside: Vec<defer::NativeRenderOp>,
+    inside: Vec<defer::NativeRenderOp>,
+    order_proven: bool,
+    pending_alias: bool,
+    clear_substitution: bool,
+    resolve_absent: bool,
+    load_clear_applied: bool,
+}
+
+impl RenderingIdentity {
+    /// A complete pass proof is required to build this plan. The plan can be
+    /// held or dropped without changing the live scope or applying a clear.
+    #[allow(dead_code)] // The armed route refuses while the effective view record is unread.
+    fn plan(&self, open: Option<&Self>, transition: Transition, recorder: &PartRecorder)
+        -> Result<defer::NativeRenderingCommands, Refusal>
+    {
+        use defer::NativeRenderOp as Op;
+        if transition.clear_substitution { return Err(Refusal::ClearSubstitution); }
+        if transition.pending_alias { return Err(Refusal::ClearPending); }
+        if !transition.order_proven || !transition.resolve_absent { return Err(Refusal::RenderingUnavailable); }
+        if !recorder.check_samples(self.samples) { return Err(Refusal::SampleCountDiffers); }
+        if !self.depth.aspects.contains(vk::ImageAspectFlags::DEPTH)
+            || self.stencil.as_ref().is_some_and(|stencil| !stencil.aspects.contains(vk::ImageAspectFlags::STENCIL))
+        { return Err(Refusal::Target); }
+        let reuse = open == Some(self) && transition.outside.is_empty();
+        let mut commands = Vec::new();
+        if !reuse {
+            let load_clear = std::iter::once(&self.depth).chain(self.stencil.as_ref())
+                .any(|attachment| attachment.load == vk::AttachmentLoadOp::CLEAR);
+            // A cold restart requires an independently proved resume record
+            // with LOAD if a previous begin already applied this clear.
+            if load_clear && transition.load_clear_applied { return Err(Refusal::ClearPending); }
+            if open.is_some() { commands.push(Op::End); }
+            commands.extend(transition.outside);
+            commands.push(Op::Begin(defer::NativeBegin {
+                flags: self.flags, area: self.area, layers: self.layers, view_mask: self.view_mask,
+                depth: self.depth.info(), stencil: self.stencil.as_ref().map(Attachment::info),
+            }));
+        } else if !transition.load_clear_applied
+            && std::iter::once(&self.depth).chain(self.stencil.as_ref()).any(|a| a.load == vk::AttachmentLoadOp::CLEAR)
+        {
+            return Err(Refusal::ClearPending);
+        }
+        commands.extend(transition.inside);
+        defer::NativeRenderingCommands::new(open.is_some(), commands).ok_or(Refusal::RenderingUnavailable)
+    }
+}
+
 const DRAW: defer::NativeBudget = defer::NativeBudget { ops: 1, words: 0 };
 
 struct DrawCost {
@@ -471,6 +562,46 @@ mod tests {
 
     fn draw(location: u32, initiator: u32) -> [u32; 5] {
         [crate::hle::libs::agc::pm4_hdr(DRAW_INDEX_INDIRECT, 4, false), 0, location, 0, initiator]
+    }
+
+    #[test]
+    fn c2w_40_reuse_checks_handle_area_generation_and_clear_effect() {
+        use ash::vk::Handle;
+        let recorder = PartRecorder::new(Default::default());
+        let proof = RenderingIdentity {
+            bind_serial: 1, range_record: vec![(1, 0x1000..0x2000)],
+            depth: Attachment {
+                image: vk::Image::from_raw(2), view: vk::ImageView::from_raw(3), backing_generation: 4,
+                format: vk::Format::D32_SFLOAT, swizzle: 24, aspects: vk::ImageAspectFlags::DEPTH,
+                mips: 0..1, slices: 0..1, layout: vk::ImageLayout::GENERAL,
+                load: vk::AttachmentLoadOp::CLEAR, store: vk::AttachmentStoreOp::STORE, clear: [0, 0],
+            },
+            stencil: None,
+            area: vk::Rect2D { offset: vk::Offset2D::default(), extent: vk::Extent2D { width: 32, height: 32 } },
+            layers: 1, samples: vk::SampleCountFlags::TYPE_1, flags: vk::RenderingFlags::empty(),
+            view_mask: 0, hazard_serial: 5, effect_serial: 6,
+        };
+        let facts = || Transition { outside: Vec::new(), inside: Vec::new(), order_proven: true,
+            pending_alias: false, clear_substitution: false, resolve_absent: true, load_clear_applied: false };
+        let before = proof.plan(None, facts(), &recorder).unwrap().planned();
+        assert_eq!((before.begins, before.clears), (1, 1));
+        let applied = || Transition { load_clear_applied: true, ..facts() };
+        let reuse = proof.plan(Some(&proof), applied(), &recorder).unwrap().planned();
+        assert_eq!((reuse.reused, reuse.budget.ops, reuse.clears), (true, 0, 0));
+        assert!(matches!(proof.plan(None, applied(), &recorder), Err(Refusal::ClearPending)));
+        let mut load = proof.clone();
+        load.depth.load = vk::AttachmentLoadOp::LOAD;
+        for next in [
+            RenderingIdentity { depth: Attachment { image: vk::Image::from_raw(9),
+                view: vk::ImageView::from_raw(10), ..load.depth.clone() }, ..load.clone() },
+            RenderingIdentity { area: vk::Rect2D { offset: vk::Offset2D { x: 1, y: 0 }, ..load.area }, ..load.clone() },
+            RenderingIdentity { depth: Attachment { backing_generation: 7, ..load.depth.clone() }, ..load.clone() },
+        ] {
+            let planned = next.plan(Some(&load), facts(), &recorder).unwrap().planned();
+            assert_eq!((planned.reused, planned.begins, planned.budget.ops), (false, 1, 2));
+        }
+        assert!(matches!(load.plan(Some(&load), Transition { pending_alias: true, ..facts() }, &recorder),
+            Err(Refusal::ClearPending)));
     }
 
     #[test]

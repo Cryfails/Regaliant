@@ -1,8 +1,10 @@
 //! transitional: old-core source, removed with the old core
 
+use super::clip::stamp::reach::DrawWrites;
 use super::direct::bindings::ReadLog;
 use super::direct::store_client::{SettleEpoch, SettleSource, Settled, SpanKind};
-use crate::gpu::exec::settled::{self, GuestRange, MAX_RANGES, Reads, Span};
+use super::rres_slot::CopyReads;
+use crate::gpu::exec::settled::{self, GuestRange, MAX_RANGES, OwnPacket, Reads, Span, SpanPacket};
 
 #[allow(dead_code)]
 pub(in crate::gpu::native_pass) const RRES_SETTLE_SOURCE: &str = "rres_transitional";
@@ -87,13 +89,15 @@ macro_rules! refusal_names {
 refusal_names!(
     "range", "epoch_foreign", "recorder2", "exec_state",
     "config_skip_read_waits", "config_rc3_rdexact", "config_foreign_gpu_wait", "config_gpu_stage_words", "config_other",
-    "map_moved", "span_unread", "in_span_writer", "held_page", "home_stale",
+    "map_moved", "span_unread", "in_span_writer",
+    "own_absent", "own_duplicate", "own_shape", "own_streamout", "own_stages", "own_fill_overlap", "own_fill_unproven",
+    "held_page", "home_stale",
     "busy_write_log", "busy_cp_log", "busy_homes", "busy_homes_snap", "busy_other",
     "open_batch", "closed_batch", "parked_batch", "cpw_open", "own_inflight", "queue_inflight", "cp_deferred",
     "run_writes", "earlier_part", "native_writer",
     "after_epoch_own_batch", "after_epoch_completed", "after_epoch_cp_log", "after_epoch_home_write_back",
     "after_epoch_held_release", "after_epoch_run_writes", "after_epoch_other",
-    "epoch_stale", "span_unlisted", "too_many_ranges",
+    "epoch_stale", "span_unlisted", "too_many_ranges", "copy_stamp",
 );
 
 /// The exact guest ranges of `reads`: sorted by base, empty ranges dropped, ranges that overlap or touch merged.
@@ -135,60 +139,138 @@ fn image_gate(ranges: &[GuestRange], query: impl FnOnce(&[GuestRange]) -> Result
     }
 }
 
-/// Settles the copied guest ranges of a whole pass (part open to the last member). `span` must be `Packets`: a point
-/// refuses `rres_settle_span_point`. No reads: Ok. `Ok(())` is a proof that no GPU-ordered write precedes or follows
-/// the reads inside the span, and no image the old cache holds GPU-written covers them. Any other answer is a refusal
-/// name. Nothing runs unless a caller calls it.
+/// The one-use token of a pass's copy settle: it comes out of `CopySettle::begin` with the settle's epoch and goes
+/// through the resolver (`RresSlots::with_stamp`) and the close (`CopyReads`) back to `CopySettle::settle_copied`,
+/// which refuses any other. Neither `Clone` nor `Copy`: there is no second one of a pass's.
 #[allow(dead_code)]
-pub(in crate::gpu::native_pass) fn settle_copied<S: settled::SettleSource>(
-    a: &mut RresSettle<'_, S>,
-    reads: &[GuestRange],
-    span: SpanKind,
-    epoch: &SettleEpoch,
-) -> Result<(), &'static str> {
-    // (Compatibility query: the old image cache, try-locked.)
-    settle_copied_with(a, reads, span, epoch, crate::gpu::images::gpu_written_overlap_try)
+#[derive(Debug, PartialEq, Eq)]
+pub(in crate::gpu::native_pass) struct CopyStamp(u64);
+
+impl CopyStamp {
+    fn issue() -> Self {
+        // Unique across settles (0 is never handed out).
+        Self(SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed).max(1))
+    }
+
+    /// A stamp with a chosen number, for tests of the resolver. Never in a build that runs.
+    #[cfg(test)]
+    pub(in crate::gpu::native_pass) fn test(n: u64) -> Self {
+        Self(n)
+    }
 }
 
-fn settle_copied_with<S: settled::SettleSource>(
-    a: &mut RresSettle<'_, S>,
-    reads: &[GuestRange],
-    span: SpanKind,
-    epoch: &SettleEpoch,
-    image_query: impl FnOnce(&[GuestRange]) -> Result<bool, ()>,
-) -> Result<(), &'static str> {
-    if matches!(span, SpanKind::Point) {
-        return Err("rres_settle_span_point");
+/// The settle of a pass's copied ranges. `begin` takes the source's epoch at once (before any copy), so the epoch
+/// is the pass's, not the settle's moment; the copies are settled once, by `settle_copied`, which consumes it.
+#[allow(dead_code)]
+pub(in crate::gpu::native_pass) struct CopySettle<S: settled::SettleSource> {
+    src: S,
+    epoch: S::Epoch,
+    stamp: CopyStamp,
+}
+
+/// The span a copy settle covers. `Point` and `Unread` refuse (`rres_settle_span_point`, `rres_settle_span_unlisted`);
+/// `Own` is the part from its open to its last member, with the packets the caller owns by exact address and role.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug)]
+pub(in crate::gpu::native_pass) enum CopySpan<'a> {
+    Unread,
+    Point,
+    Own { packets: &'a [SpanPacket], own: &'a [OwnPacket<'a>] },
+}
+
+#[allow(dead_code)]
+impl<S: settled::SettleSource> CopySettle<S> {
+    /// Takes the epoch now. Call it before the first copy of the pass; the stamp goes to the resolver.
+    pub(in crate::gpu::native_pass) fn begin(src: S) -> (Self, CopyStamp) {
+        let epoch = settled::settle_epoch(&src);
+        let stamp = CopyStamp::issue();
+        let theirs = CopyStamp(stamp.0);
+        (Self { src, epoch, stamp }, theirs)
     }
-    if reads.is_empty() {
-        return Ok(());
+
+    /// Settles the copied guest ranges of a whole pass (part open to the last member). `c.stamp` must be this settle's
+    /// (`rres_settle_copy_stamp`). A point refuses `rres_settle_span_point`, an unlisted span `rres_settle_span_unlisted`.
+    /// No reads: Ok. `Ok(())` is a proof that no GPU-ordered write precedes or follows the reads inside the span, and
+    /// no image the old cache holds GPU-written covers them. Any other answer is a refusal name. Nothing runs unless a
+    /// caller calls it.
+    pub(in crate::gpu::native_pass) fn settle_copied(self, c: CopyReads<'_>, span: CopySpan<'_>) -> Result<(), &'static str> {
+        // (Compatibility query: the old image cache, try-locked.)
+        self.settle_copied_with(c, span, crate::gpu::images::gpu_written_overlap_try)
     }
-    let Some((stamp, source_epoch)) = a.held.take() else {
-        return Err(refusal("epoch_stale"));
-    };
-    if stamp != *epoch {
-        return Err(refusal("epoch_stale"));
+
+    fn settle_copied_with(
+        self,
+        c: CopyReads<'_>,
+        span: CopySpan<'_>,
+        image_query: impl FnOnce(&[GuestRange]) -> Result<bool, ()>,
+    ) -> Result<(), &'static str> {
+        if c.stamp.as_ref() != Some(&self.stamp) {
+            return Err(refusal("copy_stamp"));
+        }
+        let (packets, own) = match span {
+            CopySpan::Point => return Err("rres_settle_span_point"),
+            CopySpan::Unread => return Err(refusal("span_unlisted")),
+            CopySpan::Own { packets, own } => (packets, own),
+        };
+        if c.reads.is_empty() {
+            return Ok(());
+        }
+        let ranges = coalesce(c.reads)?;
+        if ranges.is_empty() {
+            return Ok(());
+        }
+        image_gate(&ranges, image_query)?;
+        // Every copied range is a guest read without forwarding credit.
+        let reads = Reads { full: &ranges, uncovered: &ranges };
+        match settled::settled(&self.src, reads, Span::Own { packets, own }, &self.epoch) {
+            settled::Settled::Proven(_) => Ok(()),
+            settled::Settled::Unknown(why) => Err(refusal(why.name())),
+        }
     }
-    let ranges = coalesce(reads)?;
-    if ranges.is_empty() {
-        return Ok(());
+}
+
+/// The write set of a fill dispatch, from the write facts of that exact dispatch: every range its shaders can store to
+/// through a binding and every range its fixed-function part writes, each inside `planes` (the pass's target planes).
+/// `rres_settle_own_fill_unproven`: a shader may store through a raw address, a writing binding has no range, a range
+/// is malformed, or the dispatch writes nothing. `rres_settle_own_fill_overlap`: a range is not inside one plane.
+/// The result is the `writes` of `OwnRole::Fill`; the rule then refuses a copied range over it.
+#[allow(dead_code)]
+pub(in crate::gpu::native_pass) fn fill_writes(facts: &DrawWrites, planes: &[GuestRange]) -> Result<Vec<GuestRange>, &'static str> {
+    if !facts.no_address_stores {
+        return Err(refusal("own_fill_unproven"));
     }
-    image_gate(&ranges, image_query)?;
-    let span = match a.span {
-        span @ Span::Packets { .. } => span,
-        _ => return Err(refusal("span_unlisted")),
-    };
-    // Every copied range is a guest read without forwarding credit.
-    let reads = Reads { full: &ranges, uncovered: &ranges };
-    match settled::settled(&a.src, reads, span, &source_epoch) {
-        settled::Settled::Proven(_) => Ok(()),
-        settled::Settled::Unknown(why) => Err(refusal(why.name())),
+    // Every binding a stage writes through has its range.
+    for (stage, bits) in facts.write_bits.iter().enumerate() {
+        for slot in 0..64u8 {
+            if bits >> slot & 1 != 0 && !facts.bindings.iter().any(|b| usize::from(b.stage) == stage && b.slot == slot) {
+                return Err(refusal("own_fill_unproven"));
+            }
+        }
     }
+    let inside = |start: u64, end: u64| planes.iter().any(|&(b, n)| b <= start && u128::from(end) <= u128::from(b) + u128::from(n));
+    let mut writes = Vec::with_capacity(facts.bindings.len() + facts.targets.len());
+    for r in facts.bindings.iter().map(|b| &b.range).chain(facts.targets.iter()) {
+        if r.start > r.end {
+            return Err(refusal("own_fill_unproven"));
+        }
+        if r.start == r.end {
+            continue;
+        }
+        if !inside(r.start, r.end) {
+            return Err(refusal("own_fill_overlap"));
+        }
+        writes.push((r.start, r.end - r.start));
+    }
+    if writes.is_empty() {
+        return Err(refusal("own_fill_unproven"));
+    }
+    Ok(writes)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::gpu::exec::settled::SettleSource as _;
     use crate::gpu::exec::settled::{EpochFacts, GuestRange, Moved, Unknown};
     use crate::gpu::forward::PacketWord;
     use crate::mem::GuestCopyError;
@@ -411,45 +493,167 @@ mod tests {
         assert_eq!(coalesce(&reads).map(|v| v.len()), Ok(64));
     }
 
-    fn draw_span() -> ([crate::gpu::exec::settled::SpanPacket; 1], [u64; 1]) {
-        use crate::gpu::exec::settled::SpanPacket;
-        use crate::hle::libs::agc_cmd::op::DRAW_INDEX_INDIRECT;
+    fn member_span() -> ([SpanPacket; 1], [OwnPacket<'static>; 1]) {
+        use crate::gpu::exec::settled::{MemberProof, OwnRole};
+        use crate::hle::libs::agc_cmd::op::DRAW_INDEX_OFFSET_2;
         let at = 0x2000;
-        ([SpanPacket { at, header: crate::hle::libs::agc::pm4_hdr(DRAW_INDEX_INDIRECT, 4, false), first: 0, second: 0 }], [at])
+        let proof = MemberProof { so_2e5: 0, so_2e6: 0, stage_290: 0, stage_2d5: 0 };
+        (
+            [SpanPacket { at, header: crate::hle::libs::agc::pm4_hdr(DRAW_INDEX_OFFSET_2, 4, false), first: 0, second: 0 }],
+            [OwnPacket { at, role: OwnRole::Member { proof: Some(proof) } }],
+        )
     }
 
     fn clear(_: &[GuestRange]) -> Result<bool, ()> {
         Ok(false)
     }
 
-    #[test]
-    fn m3_settle_copied_refuses_a_point_without_asking_anything() {
-        let mut a = adapter(1);
-        let epoch = a.settle_epoch();
-        let never = |_: &[GuestRange]| -> Result<bool, ()> { panic!("a point never reaches the image query") };
-        assert_eq!(settle_copied_with(&mut a, &[(0x1000, 4)], SpanKind::Point, &epoch, never), Err("rres_settle_span_point"));
-        // Even with no reads, and the epoch is left held.
-        assert_eq!(settle_copied_with(&mut a, &[], SpanKind::Point, &epoch, clear), Err("rres_settle_span_point"));
-        assert!(a.held.is_some());
+    /// A copy settle begun on `src`, its own stamp, settled over `reads` and `span` with `query`.
+    fn copy_with<S: settled::SettleSource>(
+        src: S,
+        reads: &[GuestRange],
+        span: CopySpan<'_>,
+        query: impl FnOnce(&[GuestRange]) -> Result<bool, ()>,
+    ) -> Result<(), &'static str> {
+        let (copy, stamp) = CopySettle::begin(src);
+        copy.settle_copied_with(CopyReads { stamp: Some(stamp), reads, written: &[] }, span, query)
+    }
+
+    fn own_span<'a>(packets: &'a [SpanPacket], own: &'a [OwnPacket<'a>]) -> CopySpan<'a> {
+        CopySpan::Own { packets, own }
+    }
+
+    /// A source whose clock a test moves after the settle began, and that counts its epoch takes.
+    struct Moving<'a> {
+        tick: &'a std::cell::Cell<u64>,
+        takes: &'a std::cell::Cell<u32>,
+        expected_ranges: usize,
+    }
+
+    impl Moving<'_> {
+        fn at_now(&self) -> TickSource {
+            TickSource { tick: self.tick.get(), mapped: true, expected_ranges: self.expected_ranges }
+        }
+    }
+
+    impl settled::SettleSource for Moving<'_> {
+        type Epoch = u64;
+        fn take_epoch(&self) -> u64 { self.takes.set(self.takes.get() + 1); self.tick.get() }
+        fn facts(&self, e: &u64) -> EpochFacts { self.at_now().facts(e) }
+        fn clock(&self) -> (u64, u64) { self.at_now().clock() }
+        fn foreign(&self, e: &u64) -> bool { self.at_now().foreign(e) }
+        fn recorder2(&self) -> bool { false }
+        fn exec_state(&self) -> bool { false }
+        fn config(&self) -> Option<&'static str> { None }
+        fn map_moved(&self, _: &u64) -> bool { false }
+        fn held_page(&self, _: &[GuestRange]) -> bool { false }
+        fn home_stale(&self, _: &[GuestRange]) -> Result<bool, &'static str> { Ok(false) }
+        fn open_batch(&self, _: &[GuestRange]) -> bool { false }
+        fn closed_batch(&self, _: &[GuestRange]) -> bool { false }
+        fn parked_batch(&self, _: &[GuestRange]) -> bool { false }
+        fn cpw_open(&self, _: &[GuestRange]) -> bool { false }
+        fn own_inflight(&self, _: &[GuestRange]) -> Option<u64> { None }
+        fn queue_inflight(&self, _: &[GuestRange]) -> Result<Option<u64>, &'static str> { Ok(None) }
+        fn cp_deferred(&self, _: &[GuestRange]) -> Result<Option<u64>, &'static str> { Ok(None) }
+        fn run_writes(&self, full: &[GuestRange], uncovered: &[GuestRange]) -> bool { self.at_now().run_writes(full, uncovered) }
+        fn earlier_part(&self, _: &[GuestRange]) -> bool { false }
+        fn native_writer(&self) -> bool { false }
+        fn moved(&self, _: Moved, _: &u64, _: &[GuestRange]) -> Result<bool, &'static str> { Ok(false) }
     }
 
     #[test]
-    fn m3_settle_copied_no_reads_is_ok_and_proves_packets() {
-        let (packets, members) = draw_span();
-        let mut a = RresSettle::with_span(TickSource { tick: 5, mapped: true, expected_ranges: 0 }, Span::Packets { packets: &packets, members: &members });
-        let epoch = a.settle_epoch();
-        assert_eq!(settle_copied_with(&mut a, &[], SpanKind::Packets, &epoch, clear), Ok(()));
+    fn copy_settle_takes_its_epoch_at_begin() {
+        use std::cell::Cell;
+        let (tick, takes) = (Cell::new(5), Cell::new(0));
+        let (packets, own) = member_span();
+        let source = || Moving { tick: &tick, takes: &takes, expected_ranges: 1 };
+        let reads = [(0x1000, 4)];
+        let (copy, stamp) = CopySettle::begin(source());
+        assert_eq!(takes.get(), 1, "the epoch is taken at begin");
+        // The clock moves before the settle: the epoch is the pass's, so it is foreign now.
+        tick.set(6);
+        let got = copy.settle_copied_with(CopyReads { stamp: Some(stamp), reads: &reads, written: &[] }, own_span(&packets, &own), clear);
+        assert_eq!(got, Err("rres_settle_epoch_foreign"));
+        assert_eq!(takes.get(), 1, "the settle takes no epoch of its own");
+        // The same pass with the clock where it was proves.
+        tick.set(5);
+        let (copy, stamp) = CopySettle::begin(source());
+        let got = copy.settle_copied_with(CopyReads { stamp: Some(stamp), reads: &reads, written: &[] }, own_span(&packets, &own), clear);
+        assert_eq!((got, takes.get()), (Ok(()), 2));
+    }
 
-        // Two disjoint reads reach the source as they are (test_range(0) and test_range(1)).
-        let mut a = RresSettle::with_span(TickSource { tick: 5, mapped: true, expected_ranges: 2 }, Span::Packets { packets: &packets, members: &members });
+    #[test]
+    fn copy_settle_survives_the_slot_settle() {
+        use std::cell::Cell;
+        let (tick, takes) = (Cell::new(5), Cell::new(0));
+        let (packets, own) = member_span();
+        let source = || Moving { tick: &tick, takes: &takes, expected_ranges: 1 };
+        let (copy, stamp) = CopySettle::begin(source());
+        // A slot settle on the same clock proves a point; its held epoch is consumed.
+        let mut slot = RresSettle::new(source());
+        let epoch = slot.settle_epoch();
+        assert_eq!(slot.settled(&read_log(1), SpanKind::Point, &epoch), Settled::Proven);
+        assert_eq!(slot.settled(&read_log(1), SpanKind::Point, &epoch), Settled::Unknown("epoch_stale"));
+        assert_eq!(takes.get(), 2);
+        let got = copy.settle_copied_with(CopyReads { stamp: Some(stamp), reads: &[(0x1000, 4)], written: &[] }, own_span(&packets, &own), clear);
+        assert_eq!(got, Ok(()));
+    }
+
+    #[test]
+    fn copy_settle_refuses_a_foreign_or_missing_stamp() {
+        let (packets, own) = member_span();
+        let source = || TickSource { tick: 5, mapped: true, expected_ranges: 1 };
+        let never = |_: &[GuestRange]| -> Result<bool, ()> { panic!("a refused stamp never reaches the image query") };
+        let reads = [(0x1000, 4)];
+        // Another settle's stamp, none, and a number no settle issued: all refuse first, whatever the span.
+        let (a, stamp_a) = CopySettle::begin(source());
+        let (b, _stamp_b) = CopySettle::begin(source());
+        let got = b.settle_copied_with(CopyReads { stamp: Some(stamp_a), reads: &reads, written: &[] }, own_span(&packets, &own), never);
+        assert_eq!(got, Err("rres_settle_copy_stamp"));
+        let got = a.settle_copied_with(CopyReads { stamp: None, reads: &reads, written: &[] }, CopySpan::Point, never);
+        assert_eq!(got, Err("rres_settle_copy_stamp"));
+        let (c, _) = CopySettle::begin(source());
+        let got = c.settle_copied_with(CopyReads { stamp: Some(CopyStamp::test(0)), reads: &[], written: &[] }, CopySpan::Unread, never);
+        assert_eq!(got, Err("rres_settle_copy_stamp"));
+        // Stamps are never zero, and are never equal.
+        let (_, one) = CopySettle::begin(source());
+        let (_, two) = CopySettle::begin(source());
+        assert!(one != two && one != CopyStamp::test(0) && two != CopyStamp::test(0));
+    }
+
+    #[test]
+    fn copy_settle_span_kinds() {
+        let never = |_: &[GuestRange]| -> Result<bool, ()> { panic!("a point or an unlisted span never reaches the image query") };
+        let source = || TickSource { tick: 5, mapped: true, expected_ranges: 1 };
+        // A point refuses, with reads or without; so does an unlisted span.
+        assert_eq!(copy_with(source(), &[(0x1000, 4)], CopySpan::Point, never), Err("rres_settle_span_point"));
+        assert_eq!(copy_with(source(), &[], CopySpan::Point, never), Err("rres_settle_span_point"));
+        assert_eq!(copy_with(source(), &[(0x1000, 4)], CopySpan::Unread, never), Err("rres_settle_span_unlisted"));
+        assert_eq!(copy_with(source(), &[], CopySpan::Unread, never), Err("rres_settle_span_unlisted"));
+    }
+
+    /// The C2 adapter never runs the own rule: an own span under `SpanKind::Packets` is not a listed span.
+    #[test]
+    fn c2_adapter_never_runs_the_own_rule() {
+        let (packets, own) = member_span();
+        let mut a = RresSettle::with_span(TickSource { tick: 5, mapped: true, expected_ranges: 1 }, Span::Own { packets: &packets, own: &own });
         let epoch = a.settle_epoch();
-        assert_eq!(settle_copied_with(&mut a, &[(0x1000, 4), (0x1010, 8)], SpanKind::Packets, &epoch, clear), Ok(()));
+        assert_eq!(a.settled(&read_log(1), SpanKind::Packets, &epoch), Settled::Unknown("span_unlisted"));
+    }
+
+    #[test]
+    fn m3_settle_copied_no_reads_is_ok_and_proves_own_packets() {
+        let (packets, own) = member_span();
+        let span = || own_span(&packets, &own);
+        assert_eq!(copy_with(TickSource { tick: 5, mapped: true, expected_ranges: 0 }, &[], span(), clear), Ok(()));
+        // Two disjoint reads reach the source as they are (test_range(0) and test_range(1)).
+        assert_eq!(copy_with(TickSource { tick: 5, mapped: true, expected_ranges: 2 }, &[(0x1000, 4), (0x1010, 8)], span(), clear), Ok(()));
     }
 
     #[test]
     fn m3_settle_copied_merges_before_asking_the_source() {
-        struct Seen(std::cell::RefCell<Vec<GuestRange>>);
-        impl settled::SettleSource for Seen {
+        struct Seen<'a>(&'a std::cell::RefCell<Vec<GuestRange>>);
+        impl settled::SettleSource for Seen<'_> {
             type Epoch = u64;
             fn take_epoch(&self) -> u64 { 5 }
             fn facts(&self, e: &u64) -> EpochFacts { EpochFacts { executor: 1, batch: 2, done: *e, map_gen: 3 } }
@@ -473,49 +677,28 @@ mod tests {
             fn native_writer(&self) -> bool { false }
             fn moved(&self, _: Moved, _: &u64, _: &[GuestRange]) -> Result<bool, &'static str> { Ok(false) }
         }
-        let (packets, members) = draw_span();
-        let mut a = RresSettle::with_span(Seen(Default::default()), Span::Packets { packets: &packets, members: &members });
-        let epoch = a.settle_epoch();
+        let (packets, own) = member_span();
+        let seen = std::cell::RefCell::new(Vec::new());
         let reads = [(0x1010, 8), (0x1000, 4), (0x1004, 4), (0x1006, 8)];
-        assert_eq!(settle_copied_with(&mut a, &reads, SpanKind::Packets, &epoch, clear), Ok(()));
-        assert_eq!(*a.src.0.borrow(), vec![(0x1000, 14), (0x1010, 8)]);
+        assert_eq!(copy_with(Seen(&seen), &reads, own_span(&packets, &own), clear), Ok(()));
+        assert_eq!(*seen.borrow(), vec![(0x1000, 14), (0x1010, 8)]);
     }
 
     #[test]
     fn m3_settle_copied_refuses_over_the_range_cap_and_a_bad_range() {
-        let (packets, members) = draw_span();
-        let mut a = RresSettle::with_span(TickSource { tick: 5, mapped: true, expected_ranges: 0 }, Span::Packets { packets: &packets, members: &members });
-        let epoch = a.settle_epoch();
+        let (packets, own) = member_span();
+        let source = || TickSource { tick: 5, mapped: true, expected_ranges: 0 };
         let reads: Vec<GuestRange> = (0..65).map(|i| (0x1000 + 0x100 * i, 4)).collect();
-        assert_eq!(settle_copied_with(&mut a, &reads, SpanKind::Packets, &epoch, clear), Err("rres_settle_ranges_over_cap"));
-        let mut a = RresSettle::with_span(TickSource { tick: 5, mapped: true, expected_ranges: 0 }, Span::Packets { packets: &packets, members: &members });
-        let epoch = a.settle_epoch();
-        assert_eq!(settle_copied_with(&mut a, &[(u64::MAX, 2)], SpanKind::Packets, &epoch, clear), Err("rres_settle_range"));
-    }
-
-    #[test]
-    fn m3_settle_copied_refuses_a_stale_epoch_and_an_unlisted_span() {
-        let (packets, members) = draw_span();
-        let mut a = RresSettle::with_span(TickSource { tick: 5, mapped: true, expected_ranges: 1 }, Span::Packets { packets: &packets, members: &members });
-        let epoch = a.settle_epoch();
-        let reads = [(0x1000, 4)];
-        assert_eq!(settle_copied_with(&mut a, &reads, SpanKind::Packets, &SettleEpoch::new(0), clear), Err("rres_settle_epoch_stale"));
-        // The held epoch was taken: it is one use.
-        assert_eq!(settle_copied_with(&mut a, &reads, SpanKind::Packets, &epoch, clear), Err("rres_settle_epoch_stale"));
-        // An adapter with no listed span.
-        let mut a = adapter(1);
-        let epoch = a.settle_epoch();
-        assert_eq!(settle_copied_with(&mut a, &reads, SpanKind::Packets, &epoch, clear), Err("rres_settle_span_unlisted"));
+        assert_eq!(copy_with(source(), &reads, own_span(&packets, &own), clear), Err("rres_settle_ranges_over_cap"));
+        assert_eq!(copy_with(source(), &[(u64::MAX, 2)], own_span(&packets, &own), clear), Err("rres_settle_range"));
     }
 
     #[test]
     fn m3_settle_copied_refuses_an_image_written_and_a_busy_cache() {
-        let (packets, members) = draw_span();
+        let (packets, own) = member_span();
         let reads = [(0x1000, 4)];
         let run = |query: fn(&[GuestRange]) -> Result<bool, ()>| {
-            let mut a = RresSettle::with_span(TickSource { tick: 5, mapped: true, expected_ranges: 1 }, Span::Packets { packets: &packets, members: &members });
-            let epoch = a.settle_epoch();
-            settle_copied_with(&mut a, &reads, SpanKind::Packets, &epoch, query)
+            copy_with(TickSource { tick: 5, mapped: true, expected_ranges: 1 }, &reads, own_span(&packets, &own), query)
         };
         assert_eq!(run(|_| Ok(false)), Ok(()));
         assert_eq!(run(|_| Ok(true)), Err("rres_settle_image_written"));
@@ -527,17 +710,20 @@ mod tests {
 
     #[test]
     fn m3_settle_copied_names_the_source_refusals() {
-        use crate::gpu::exec::settled::SpanPacket;
         use crate::hle::libs::agc_cmd::op::WRITE_DATA;
-        let (packets, members) = draw_span();
+        let (packets, own) = member_span();
         let reads = [(0x1000, 4)];
-        let mut a = RresSettle::with_span(TickSource { tick: 5, mapped: false, expected_ranges: 1 }, Span::Packets { packets: &packets, members: &members });
-        let epoch = a.settle_epoch();
-        assert_eq!(settle_copied_with(&mut a, &reads, SpanKind::Packets, &epoch, clear), Err("rres_settle_map_moved"));
-        let writer = [SpanPacket { header: crate::hle::libs::agc::pm4_hdr(WRITE_DATA, 4, false), ..packets[0] }];
-        let mut a = RresSettle::with_span(TickSource { tick: 5, mapped: true, expected_ranges: 1 }, Span::Packets { packets: &writer, members: &members });
-        let epoch = a.settle_epoch();
-        assert_eq!(settle_copied_with(&mut a, &reads, SpanKind::Packets, &epoch, clear), Err("rres_settle_in_span_writer"));
+        let got = copy_with(TickSource { tick: 5, mapped: false, expected_ranges: 1 }, &reads, own_span(&packets, &own), clear);
+        assert_eq!(got, Err("rres_settle_map_moved"));
+        // An unowned packet keeps the existing writer name: a CP write after the member.
+        let end = packets[0].at + 20;
+        let writer = [packets[0], SpanPacket { at: end, header: crate::hle::libs::agc::pm4_hdr(WRITE_DATA, 4, false), first: 0, second: 0 }];
+        let got = copy_with(TickSource { tick: 5, mapped: true, expected_ranges: 1 }, &reads, own_span(&writer, &own), clear);
+        assert_eq!(got, Err("rres_settle_in_span_writer"));
+        // An own refusal keeps its own name, with the settle's prefix.
+        let bare = [OwnPacket { role: settled::OwnRole::Member { proof: None }, ..own[0] }];
+        let got = copy_with(TickSource { tick: 5, mapped: true, expected_ranges: 1 }, &reads, own_span(&packets, &bare), clear);
+        assert_eq!(got, Err("rres_settle_own_streamout"));
     }
 
     /// Every cause the rule can return maps to its own name, through a source that answers one fact.
@@ -578,27 +764,65 @@ mod tests {
 
     #[test]
     fn m3_settle_copied_maps_each_unknown_cause_to_its_name() {
-        let (packets, members) = draw_span();
+        let (packets, own) = member_span();
         let causes = [
             "epoch_foreign", "recorder2", "exec_state", "config_skip_read_waits", "map_moved", "held_page", "home_stale",
             "busy_homes", "open_batch", "closed_batch", "parked_batch", "cpw_open", "own_inflight", "queue_inflight",
             "cp_deferred", "run_writes", "earlier_part", "native_writer", "after_epoch_cp_log", "busy_homes_snap",
         ];
         for cause in causes {
-            let mut a = RresSettle::with_span(CauseSource(cause), Span::Packets { packets: &packets, members: &members });
-            let epoch = a.settle_epoch();
-            let got = settle_copied_with(&mut a, &[(0x1000, 4)], SpanKind::Packets, &epoch, clear);
+            let got = copy_with(CauseSource(cause), &[(0x1000, 4)], own_span(&packets, &own), clear);
             assert_eq!(got.err().map(str::to_owned), Some(format!("rres_settle_{cause}")), "{cause}");
         }
         // And with nothing set, the same source proves.
-        let mut a = RresSettle::with_span(CauseSource("none"), Span::Packets { packets: &packets, members: &members });
-        let epoch = a.settle_epoch();
-        assert_eq!(settle_copied_with(&mut a, &[(0x1000, 4)], SpanKind::Packets, &epoch, clear), Ok(()));
+        assert_eq!(copy_with(CauseSource("none"), &[(0x1000, 4)], own_span(&packets, &own), clear), Ok(()));
+    }
+
+    #[test]
+    fn fill_writes_come_from_the_dispatch_facts() {
+        use super::super::clip::stamp::reach::WritableBinding;
+        let planes = [(0x9000, 0x1000), (0xB000, 0x100)];
+        let facts = |bindings: Vec<(u8, u8, std::ops::Range<u64>)>, targets: Vec<std::ops::Range<u64>>| {
+            let mut w = DrawWrites { no_address_stores: true, targets, ..Default::default() };
+            for (stage, slot, range) in bindings {
+                w.write_bits[usize::from(stage)] |= 1 << slot;
+                w.bindings.push(WritableBinding { stage, slot, range });
+            }
+            w
+        };
+        // Inside the planes: the write set is the bindings and targets, as (base, len).
+        let w = facts(vec![(5, 0, 0x9000..0x9400), (5, 2, 0xB000..0xB040)], vec![0x9800..0x9900]);
+        assert_eq!(fill_writes(&w, &planes), Ok(vec![(0x9000, 0x400), (0xB000, 0x40), (0x9800, 0x100)]));
+        // A shader that may store through an address, and a writing binding with no range, are unproven.
+        let mut raw = w.clone();
+        raw.no_address_stores = false;
+        assert_eq!(fill_writes(&raw, &planes), Err("rres_settle_own_fill_unproven"));
+        let mut bare = w.clone();
+        bare.write_bits[5] |= 1 << 9;
+        assert_eq!(fill_writes(&bare, &planes), Err("rres_settle_own_fill_unproven"));
+        // Nothing written, and a backwards range, are unproven too.
+        assert_eq!(fill_writes(&facts(vec![], vec![]), &planes), Err("rres_settle_own_fill_unproven"));
+        assert_eq!(fill_writes(&facts(vec![(5, 0, 0x9400..0x9000)], vec![]), &planes), Err("rres_settle_own_fill_unproven"));
+        // A range out of the planes (past the end, across two planes, unbounded) is an overlap with the rest of the pass.
+        for range in [0x9000..0xA001, 0x8FFF..0x9010, 0x9F00..0xB040, 0..u64::MAX] {
+            assert_eq!(fill_writes(&facts(vec![(5, 0, range.clone())], vec![]), &planes), Err("rres_settle_own_fill_overlap"), "{range:?}");
+        }
+        assert_eq!(fill_writes(&facts(vec![], vec![0x7000..0x7004]), &planes), Err("rres_settle_own_fill_overlap"));
+        // The write set feeds the rule: a copy over it refuses, one beside it does not.
+        let writes = fill_writes(&w, &planes).unwrap();
+        let (member, own_member) = member_span();
+        // The fill is 5 dwords, ending where the member starts.
+        let fill_at = member[0].at - 20;
+        let fill = SpanPacket { at: fill_at, header: crate::hle::libs::agc::pm4_hdr(crate::hle::libs::agc_cmd::op::DISPATCH_DIRECT, 4, true), first: 0, second: 0 };
+        let own = [OwnPacket { at: fill_at, role: settled::OwnRole::Fill { writes: &writes } }, own_member[0]];
+        let packets = [fill, member[0]];
+        assert_eq!(copy_with(CauseSource("none"), &[(0x9100, 4)], own_span(&packets, &own), clear), Err("rres_settle_own_fill_overlap"));
+        assert_eq!(copy_with(CauseSource("none"), &[(0x9600, 4)], own_span(&packets, &own), clear), Ok(()));
     }
 
     #[test]
     fn m3_every_unknown_name_has_a_refusal_name() {
-        for name in Unknown::ALL.iter().chain(["epoch_stale", "span_unlisted", "too_many_ranges"].iter()) {
+        for name in Unknown::ALL.iter().chain(["epoch_stale", "span_unlisted", "too_many_ranges", "copy_stamp"].iter()) {
             assert_eq!(refusal(name), format!("rres_settle_{name}"), "{name}");
         }
         assert_eq!(refusal("something_new"), "rres_settle_unknown");

@@ -13,6 +13,10 @@
 //! every answer; `Closing::commit` runs the settle, the re-read and the batch check in that order and releases the
 //! answers only if all three pass. Any refusal drops every answer.
 //!
+//! A copy needs the copy stamp the pass's settle epoch came with (`rres_settle::CopySettle::begin`), given to
+//! `RresSlots::with_stamp`: without one every copy refuses `rres_copy_epoch_missing`, before anything is reserved.
+//! `Closing::commit` hands the settle that stamp, the reads and the write set.
+//!
 //! Off is zero work: nothing builds an `RresSlots` unless the caller does, and no caller is wired yet.
 //! The refusal names come first from the check order below; none defaults a width, a size, a format or a layout.
 
@@ -23,6 +27,7 @@ use std::collections::HashMap;
 use ash::vk;
 use rdna::translate::ResSpec;
 
+use super::rres_settle::CopyStamp;
 use super::direct::{
     bindings::{Descriptor, GuestWords, INFO_DWORDS},
     derive::Index,
@@ -80,6 +85,9 @@ pub(in crate::gpu::native_pass) const PIXEL_WORDS_UNREAD: &str = "rres_pixel_wor
 pub(in crate::gpu::native_pass) const SPEC_UNPROVEN: &str = "rres_spec_unproven";
 /// Every input is valid, and there is no native source for the answer.
 pub(in crate::gpu::native_pass) const NATIVE_SOURCE_MISSING: &str = "rres_native_source_missing";
+/// A copy was asked of a resolver built without a copy stamp (`RresSlots::new`): no settle epoch was taken at the
+/// pass's open, so nothing may be copied.
+pub(in crate::gpu::native_pass) const COPY_EPOCH_MISSING: &str = "rres_copy_epoch_missing";
 /// The copy read a range the MEM table does not hold readable.
 pub(in crate::gpu::native_pass) const COPY_TABLE: &str = "rres_copy_table";
 /// The mapping moved since the part opened.
@@ -153,10 +161,20 @@ pub(in crate::gpu::native_pass) struct SlotAnswers {
     pub sampled: Vec<ImageKey>,
 }
 
+/// What the settle of a close is handed: the stamp the resolver was built with (none: it had none), the distinct guest
+/// ranges read, and the write set `finish` was given.
+pub(in crate::gpu::native_pass) struct CopyReads<'a> {
+    pub stamp: Option<CopyStamp>,
+    pub reads: &'a [(u64, u64)],
+    pub written: &'a [(u64, u64)],
+}
+
 /// The close after `finish`: its answers are held back. Run the settle on `reads`, the re-read on `copied`, then the
-/// batch check, through `commit`.
+/// batch check, through `commit`. It keeps the copy stamp and the write set for the settle.
 pub(in crate::gpu::native_pass) struct Closing {
     out: SlotAnswers,
+    stamp: Option<CopyStamp>,
+    written: Vec<(u64, u64)>,
 }
 
 impl Closing {
@@ -164,16 +182,16 @@ impl Closing {
 
     pub(in crate::gpu::native_pass) fn copied(&self) -> &[Copied] { &self.out.copied }
 
-    /// Runs `settle` (on the reads), then `reread` (on the copies), then `batch`, stopping at the first refusal. Only
-    /// when all three pass are the answers given out; any refusal drops every one. A `&'static str` refusal keeps its
-    /// own name.
+    /// Runs `settle` (on the stamp, the reads and the write set), then `reread` (on the copies), then `batch`, stopping
+    /// at the first refusal. Only when all three pass are the answers given out; any refusal drops every one. A
+    /// `&'static str` refusal keeps its own name.
     pub(in crate::gpu::native_pass) fn commit(
         self,
-        settle: impl FnOnce(&[(u64, u64)]) -> Result<(), &'static str>,
+        settle: impl FnOnce(CopyReads<'_>) -> Result<(), &'static str>,
         reread: impl FnOnce(&[Copied]) -> Result<(), SlotRefusal>,
         batch: impl FnOnce() -> Result<(), &'static str>,
     ) -> Result<SlotAnswers, SlotRefusal> {
-        settle(&self.out.reads).map_err(SlotRefusal)?;
+        settle(CopyReads { stamp: self.stamp, reads: &self.out.reads, written: &self.written }).map_err(SlotRefusal)?;
         reread(&self.out.copied)?;
         batch().map_err(SlotRefusal)?;
         Ok(self.out)
@@ -201,11 +219,20 @@ pub(in crate::gpu::native_pass) struct RresSlots<'a> {
     out: SlotAnswers,
     /// The first refusal the `SlotResolver` adapter saw.
     refused: Option<&'static str>,
+    /// The copy stamp of the pass (its settle epoch was taken with it). None: nothing may be copied.
+    stamp: Option<CopyStamp>,
 }
 
 impl<'a> RresSlots<'a> {
+    /// A resolver with no copy stamp: it answers what needs no copy and refuses every copy
+    /// (`rres_copy_epoch_missing`).
     pub(in crate::gpu::native_pass) fn new(bytes: &'a mut dyn PassBytes, mem: &'a mut dyn GuestWords) -> Self {
-        Self { bytes, mem, seen: HashMap::new(), out: SlotAnswers::default(), refused: None }
+        Self { bytes, mem, seen: HashMap::new(), out: SlotAnswers::default(), refused: None, stamp: None }
+    }
+
+    /// A resolver whose copies are settled by the epoch `stamp` came with (`CopySettle::begin`).
+    pub(in crate::gpu::native_pass) fn with_stamp(bytes: &'a mut dyn PassBytes, mem: &'a mut dyn GuestWords, stamp: CopyStamp) -> Self {
+        Self { stamp: Some(stamp), ..Self::new(bytes, mem) }
     }
 
     /// The first refusal name the adapter saw, if any.
@@ -259,6 +286,8 @@ impl<'a> RresSlots<'a> {
     /// and the pad after, and copies `len` guest bytes at `bias`. Bytes reserved before a refusal stay charged. Returns
     /// the offset of the reserved range.
     fn copy(&mut self, base: u64, len: u64, align: u64, bias: u64, range: u64) -> Result<u64, SlotRefusal> {
+        // No stamp, no copy: checked before the seen lookup and before anything is reserved.
+        if self.stamp.is_none() { return Err(SlotRefusal(COPY_EPOCH_MISSING)); }
         let key = (base, len, align, range);
         if let Some(&offset) = self.seen.get(&key) { return Ok(offset); }
         let (offset, slice) = self.bytes.reserve(range, align)?;
@@ -282,7 +311,7 @@ impl<'a> RresSlots<'a> {
                 return Err(SlotRefusal(COPY_PASS_WRITTEN));
             }
         }
-        Ok(Closing { out: self.out })
+        Ok(Closing { out: self.out, stamp: self.stamp, written: written.to_vec() })
     }
 
     fn note(&mut self, refusal: SlotRefusal) {
@@ -461,7 +490,7 @@ mod tests {
 
     impl Rig {
         fn new() -> Self { Self { arena: Arena::new(1 << 16, 16, 1 << 20), mem: Pattern::default() } }
-        fn slots(&mut self) -> RresSlots<'_> { RresSlots::new(&mut self.arena, &mut self.mem) }
+        fn slots(&mut self) -> RresSlots<'_> { RresSlots::with_stamp(&mut self.arena, &mut self.mem, CopyStamp::test(7)) }
     }
 
     fn args(first: u32, count: u32) -> Option<IndexArgs> { Some(IndexArgs { first, count }) }
@@ -804,6 +833,34 @@ mod tests {
     }
 
     #[test]
+    fn rres_slot_copy_without_a_stamp_refuses() {
+        let mut rig = Rig::new();
+        let mut bare = RresSlots::new(&mut rig.arena, &mut rig.mem);
+        assert_eq!(name(bare.resolve_index(index(BASE, 3, 2), args(0, 3))), COPY_EPOCH_MISSING);
+        assert_eq!(name(bare.resolve_resource(&buffer(), Some(&spec_buffer()), false, &vsharp(BASE, 0, 10, 3))), COPY_EPOCH_MISSING);
+        let closing = bare.finish(&[]).unwrap();
+        assert!(closing.reads().is_empty() && closing.copied().is_empty());
+        // Nothing reserved, nothing copied; a bare resolver still refuses the input checks first.
+        assert_eq!((rig.arena.reserves, rig.arena.used, rig.mem.copies), (0, 0, 0));
+        let mut bare = RresSlots::new(&mut rig.arena, &mut rig.mem);
+        assert_eq!(name(bare.resolve_index(index(BASE, 3, 3), args(0, 3))), INDEX_WIDTH);
+        // The stamp comes out of `commit` with the reads and finish's write set; a bare resolver hands none.
+        let seen = |stamped: bool| {
+            let mut rig = Rig::new();
+            let mut slots = if stamped { rig.slots() } else { RresSlots::new(&mut rig.arena, &mut rig.mem) };
+            let _ = slots.resolve_index(index(BASE, 4, 4), args(0, 4));
+            let got = std::cell::Cell::new(None);
+            let _ = slots.finish(&[(0x10, 4), (0x20, 8)]).unwrap().commit(
+                |c| { got.set(Some((c.stamp.is_some(), c.reads.len(), c.written.to_vec()))); Err("stop") },
+                |_| Ok(()), || Ok(()),
+            );
+            got.take()
+        };
+        assert_eq!(seen(true), Some((true, 1, vec![(0x10, 4), (0x20, 8)])));
+        assert_eq!(seen(false), Some((false, 0, vec![(0x10, 4), (0x20, 8)])));
+    }
+
+    #[test]
     fn rres_slot_a_later_refusal_discards_the_answers() {
         use std::cell::RefCell;
         let calls = RefCell::new(Vec::new());
@@ -815,7 +872,7 @@ mod tests {
             slots.resolve_resource(&buffer(), Some(&spec_buffer()), false, &vsharp(BASE + 0x1000, 0, 100, 3)).unwrap();
             let closing = slots.finish(&[]).unwrap();
             closing.commit(
-                |reads| { calls.borrow_mut().push(format!("settle {}", reads.len())); settle },
+                |c| { calls.borrow_mut().push(format!("settle {}", c.reads.len())); settle },
                 |copied| { calls.borrow_mut().push(format!("reread {}", copied.len())); again },
                 || { calls.borrow_mut().push("batch".to_string()); batch },
             )
@@ -852,7 +909,7 @@ mod tests {
         let mut rig = Rig::new();
         let mut slots = rig.slots();
         let _ = slots.resolve_index(index(0x1000, 3, 2), None);
-        let done = slots.finish(&[(BASE, 100)]).unwrap().commit(|r| { assert!(r.is_empty()); Ok(()) }, |c| { assert!(c.is_empty()); Ok(()) }, || Ok(()));
+        let done = slots.finish(&[(BASE, 100)]).unwrap().commit(|r| { assert!(r.reads.is_empty() && r.stamp == Some(CopyStamp::test(7)) && r.written == [(BASE, 100)]); Ok(()) }, |c| { assert!(c.is_empty()); Ok(()) }, || Ok(()));
         let done = done.unwrap_or_else(|r| panic!("refused {}", r.0));
         assert!(done.answers.is_empty() && done.reads.is_empty() && done.copied.is_empty() && done.sampled.is_empty());
         assert_eq!((rig.arena.reserves, rig.arena.used, rig.mem.copies), (0, 0, 0));

@@ -10865,9 +10865,9 @@ impl Cp {
             op::SET_UCONFIG_REG | op::SET_UCONFIG_REG_INDEX => self.set_range::<false>(Space::Uc, p(0) & 0xFFFF, n, p),
             op::SET_CONFIG_REG => self.note("SET_CONFIG_REG ignored"),
             op::SET_SH_REG_OFFSET => self.note("SET_SH_REG_OFFSET ignored"),
-            op::LOAD_CONTEXT_REG_INDEX => { let copy = self.whole_pairs(at, addr64(p(0), p(1)), p(2)); self.load_pairs::<STREAMOUT>(Space::Ctx, addr64(p(0), p(1)), p(2), copy.as_deref()) }
-            op::LOAD_SH_REG_INDEX => { let copy = self.whole_pairs(at, addr64(p(0), p(1)), p(2)); self.load_pairs::<false>(Space::Sh, addr64(p(0), p(1)), p(2), copy.as_deref()) }
-            op::LOAD_UCONFIG_REG => { let copy = self.whole_pairs(at, addr64(p(0), p(1)), p(2)); self.load_pairs::<false>(Space::Uc, addr64(p(0), p(1)), p(2), copy.as_deref()) }
+            op::LOAD_CONTEXT_REG_INDEX => { let copy = self.whole_pairs(at, op::LOAD_CONTEXT_REG_INDEX, addr64(p(0), p(1)), p(2)); self.load_pairs::<STREAMOUT>(Space::Ctx, addr64(p(0), p(1)), p(2), copy.as_deref()) }
+            op::LOAD_SH_REG_INDEX => { let copy = self.whole_pairs(at, op::LOAD_SH_REG_INDEX, addr64(p(0), p(1)), p(2)); self.load_pairs::<false>(Space::Sh, addr64(p(0), p(1)), p(2), copy.as_deref()) }
+            op::LOAD_UCONFIG_REG => { let copy = self.whole_pairs(at, op::LOAD_UCONFIG_REG, addr64(p(0), p(1)), p(2)); self.load_pairs::<false>(Space::Uc, addr64(p(0), p(1)), p(2), copy.as_deref()) }
             op::CLEAR_STATE => self.clear_context(),
             op::CONTEXT_CONTROL => {}
             op::PFP_SYNC_ME => obs::execution::note_disposition(obs::code::kind::SIDE_EFFECT, obs::code::disposition::NO_OP),
@@ -11469,12 +11469,12 @@ impl Cp {
 
     /// Our indirect register packets: memory holds `n` {offset, value} pairs.
     /// A register-pair load inside an open whole pass (F1): the pass's copy of the table, after one live re-read equal to
-    /// it. None (no pass open, no copy for this packet, or the table changed: the pass is vetoed): load from memory.
+    /// it. None (no pass open, or the pass is vetoed: no copy for this packet, another opcode, or the table changed): load from memory.
     #[inline]
-    fn whole_pairs(&mut self, at: u64, a: u64, n: u32) -> Option<Vec<u32>> {
+    fn whole_pairs(&mut self, at: u64, opcode: u32, a: u64, n: u32) -> Option<Vec<u32>> {
         if !self.whole.open() { return None; }
         let read = |a: u64| valid(a, 4).then(|| unsafe { rd32(a) });
-        self.whole.pair_load(at, a, n, &read)
+        self.whole.pair_load(at, opcode, a, n, &read)
     }
 
     /// `copy`: the register words (offset, value per pair) a whole pass copied at its bind, in place of the live table.

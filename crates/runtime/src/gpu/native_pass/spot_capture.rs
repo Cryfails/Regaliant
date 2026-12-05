@@ -1,6 +1,8 @@
 //! Producer evidence for one Spot light, before any command is consumed.
 use super::{BindTargets, Bounds, Memory, PassSlot, SPOT, dword, qword};
 use super::super::readers::{PacketHeader, StreamTable, TableRefusal};
+#[cfg(not(test))]
+use super::super::readers::{discard_row_stream, take_row_stream};
 use parking_lot::Mutex;
 use super::super::sw_feed;
 use std::{collections::{BTreeMap, BTreeSet, VecDeque}, sync::{Arc, OnceLock}};
@@ -1232,11 +1234,43 @@ pub(in crate::gpu::native_pass) fn draw(epoch: u64, regs: &[u64; 16]) {
 /// The indirect multi draw call (0xa2a20a, guard 0x1d0b0d0) while a Spot pass is open: a form the lowering does not own.
 pub(in crate::gpu::native_pass) fn indirect_multi(epoch: u64) {
     let Some((producer, store)) = open_producer(epoch) else { return };
-    with_shard_in(store, epoch, producer, false, |shard| {
-        if let Some(open) = shard.open.get_mut(&producer) {
-            open.capture.clear.draw_log.forms.add(Form::IndirectMulti);
-        }
-    });
+    with_shard_in(store, epoch, producer, false, |shard| indirect_multi_in(shard, producer));
+}
+
+fn indirect_multi_in(shard: &mut Shard, producer: u64) {
+    if let Some(open) = shard.open.get_mut(&producer) {
+        open.capture.clear.draw_log.forms.add(Form::IndirectMulti);
+        // This guard entry ends without a row receipt: no record is left for the next draw to take.
+        stream_discard(producer);
+    }
+}
+
+/// 7B's row stream calls, armed Spot path only. Under test the calls are only logged (7B's records and counters are
+/// process-wide and other tests render them): take answers its switch-off refusal, discard does nothing.
+fn stream_take(producer: u64, encoder: u64, owner: u64, slot: u64, row: u64, part: u64) -> Result<StreamTable, TableRefusal> {
+    #[cfg(test)]
+    {
+        STREAM_CALLS.with(|calls| calls.borrow_mut().push(StreamCall::Take([producer, encoder, owner, slot, row, part])));
+        Err(TableRefusal::StateUnread)
+    }
+    #[cfg(not(test))]
+    take_row_stream(producer, encoder, owner, slot, row, part)
+}
+
+fn stream_discard(producer: u64) {
+    #[cfg(test)]
+    STREAM_CALLS.with(|calls| calls.borrow_mut().push(StreamCall::Discard(producer)));
+    #[cfg(not(test))]
+    discard_row_stream(producer);
+}
+
+#[cfg(test)]
+#[derive(Debug, PartialEq, Eq)]
+enum StreamCall { Take([u64; 6]), Discard(u64) }
+
+#[cfg(test)]
+thread_local! {
+    static STREAM_CALLS: std::cell::RefCell<Vec<StreamCall>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 enum Seen {
@@ -1245,7 +1279,8 @@ enum Seen {
     Unread(Option<Form>),
     /// The packet needs the command buffer to grow.
     Grew,
-    Draw(DrawReceipt),
+    /// The receipt and the owner C the guard read (R-0x28).
+    Draw(DrawReceipt, u64),
 }
 
 fn draw_in(shard: &mut Shard, producer: u64, regs: &[u64; 16], memory: &Memory<'_>, image: u64) {
@@ -1257,9 +1292,16 @@ fn draw_in(shard: &mut Shard, producer: u64, regs: &[u64; 16], memory: &Memory<'
         Seen::Unread(form) => {
             if let Some(form) = form { open.capture.clear.draw_log.forms.add(form); }
             open.capture.refuse(Refusal::SpotDrawUnread);
+            stream_discard(producer);
         }
-        Seen::Grew => open.capture.refuse(Refusal::SpotDrawUnread),
-        Seen::Draw(mut receipt) => {
+        Seen::Grew => {
+            open.capture.refuse(Refusal::SpotDrawUnread);
+            stream_discard(producer);
+        }
+        Seen::Draw(mut receipt, owner) => {
+            // The root call's table, taken once for this draw (every outcome consumes the record); a refusal
+            // keeps its own name for the consumer.
+            receipt.stream = Some(stream_take(producer, identity.encoder, owner, u64::from(receipt.slot), receipt.row, receipt.part));
             let log = &mut open.capture.clear.draw_log;
             if receipt.slot == 0 { log.forms.add(Form::Slot0); }
             if log.draws.len() == MAX_SPOT_DRAWS {
@@ -1325,13 +1367,13 @@ fn read_draw(memory: &Memory<'_>, image: u64, regs: &[u64; 16], identity: &Ident
                 return Some(None);
             }
         }
-        Some(Some(DrawReceipt {
+        Some(Some((DrawReceipt {
             serial: 0, slot, packet: up, emitted, row, part, technique, row_flags, encoder_flags, primitive,
             draw_range, root: None, index: None, stream: None, pair: None,
-        }))
+        }, c)))
     })() else { return unread };
     match receipt {
-        Some(receipt) => Seen::Draw(receipt),
+        Some((receipt, c)) => Seen::Draw(receipt, c),
         None => Seen::Grew,
     }
 }
@@ -1936,6 +1978,51 @@ mod tests {
         fn pass(&self) -> &SpotPassCapture { &self.shard.open[&PRODUCER].capture }
     }
 
+    fn stream_calls() -> Vec<StreamCall> { STREAM_CALLS.with(|calls| calls.take()) }
+
+    #[test]
+    fn spot_draw_discards_the_row_stream_when_no_receipt_comes_and_takes_it_on_every_receipt() {
+        // Unread: the consumer's slot word disagrees.
+        let mut f = drawing(SLOT_1, 1);
+        f.put(DF - 0x730, &3u64.to_le_bytes());
+        stream_calls();
+        f.hit(MODIFIER);
+        assert_eq!(stream_calls(), [StreamCall::Discard(PRODUCER)]);
+        // Grew: the packet does not fit the command buffer.
+        let mut f = drawing(SLOT_1, 1);
+        f.put(CB + 0x18, &(UP + 8).to_le_bytes());
+        stream_calls();
+        f.hit(MODIFIER);
+        assert_eq!(f.pass().refusals, [Refusal::SpotDrawUnread]);
+        assert_eq!(stream_calls(), [StreamCall::Discard(PRODUCER)]);
+        // Not a slot form: no stream call at all.
+        let mut f = drawing(FADE_RETURN, 0);
+        stream_calls();
+        f.hit(MODIFIER);
+        assert_eq!(stream_calls(), []);
+        // A draw takes once, also the draw that finds the log full (the record is consumed either way).
+        let mut f = drawing(SLOT_1, 1);
+        stream_calls();
+        for i in 0..MAX_SPOT_DRAWS as u64 + 1 {
+            f.put(CB + 0x10, &(UP + 20 * i).to_le_bytes());
+            f.hit(MODIFIER);
+        }
+        let calls = stream_calls();
+        assert_eq!(calls.len(), MAX_SPOT_DRAWS + 1);
+        assert!(calls.iter().all(|call| matches!(call, StreamCall::Take(_))));
+    }
+
+    #[test]
+    fn spot_indirect_multi_discards_the_row_stream_only_with_a_pass_open() {
+        let mut f = drawing(SLOT_1, 1);
+        stream_calls();
+        indirect_multi_in(&mut f.shard, PRODUCER);
+        assert_eq!(f.pass().forms().indirect_multi, 1);
+        assert_eq!(stream_calls(), [StreamCall::Discard(PRODUCER)]);
+        indirect_multi_in(&mut f.shard, PRODUCER + 1);
+        assert_eq!(stream_calls(), []);
+    }
+
     fn drawing(consumer_return: u64, slot: u64) -> Fixture {
         let mut f = Fixture::new();
         f.start(SPOT, OWNER);
@@ -1965,8 +2052,12 @@ mod tests {
         assert_eq!((draw.row, draw.part), (DROW, DPART));
         assert_eq!((draw.technique, draw.row_flags, draw.encoder_flags, draw.primitive), (0xc, 8, 4, 4));
         assert_eq!(draw.draw_range, [6, 36]);
-        // No proven read on this path: left for the consumer to mark Unreadable.
-        assert_eq!((draw.root, draw.index, draw.stream, draw.pair), (None, None, None, None));
+        // No proven read on this path: left for the consumer to mark Unreadable. The stream is taken at the draw: with
+        // 7B's switch off the table's own refusal stands.
+        assert_eq!((draw.root, draw.index, draw.pair), (None, None, None));
+        assert_eq!(draw.stream, Some(Err(TableRefusal::StateUnread)));
+        assert_eq!(draw.stream.unwrap().unwrap_err().name(), "slot_state_unread");
+        assert_eq!(stream_calls(), [StreamCall::Take([PRODUCER, ENCODER, DC, 1, DROW, DPART])]);
         assert_ne!(draw.serial, 0);
         assert_eq!(pass.receipt_at(UP), Some(draw));
         // The address must equal the packet's, not lie inside its five dwords.

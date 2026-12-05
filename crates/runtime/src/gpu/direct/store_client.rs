@@ -18,6 +18,54 @@ use super::store_id::{MrtClass, MrtClasses, RegisteredStage, StoreId, Unformed};
 pub(crate) struct StageStamp {
     header_hash: u64,
     registered: RegisteredStage,
+    program: Option<ProgramStamp>,
+}
+
+#[derive(Clone, Copy)]
+pub(in crate::gpu::native_pass) struct ProgramStamp {
+    pub entry: u64,
+    pub sh: [(u32, u32); 3],
+    pub ctx: [(u32, u32); 5],
+    pub ctx_len: usize,
+}
+
+fn program_words(h: u64, entry: u64, kind: u8, read: &dyn Fn(u64, &mut [u8]) -> Option<()>) -> Option<ProgramStamp> {
+    let mut prefix = [0; 0x60];
+    read(h, &mut prefix)?;
+    let word = |bytes: &[u8], at| u32::from_le_bytes(bytes[at..][..4].try_into().unwrap());
+    let ptr = |at| u64::from_le_bytes(prefix[at..][..8].try_into().unwrap());
+    let end = h.checked_add(u64::from(word(&prefix, 0x40)))?;
+    let section = |address: u64, dst: &mut [u8]| {
+        if address < h + 0x60 || address.checked_add(dst.len() as u64)? > end { return None; }
+        read(address, dst)
+    };
+    let unique = |bytes: &[u8], reg| {
+        let mut values = bytes.chunks_exact(8).filter(|pair| word(pair, 0) == reg);
+        let value = word(values.next()?, 4);
+        values.next().is_none().then_some((reg, value))
+    };
+    let mut pairs = [0; 255 * 8];
+    let sh = &mut pairs[..usize::from(prefix[0x5c]) * 8];
+    section(ptr(0x20), sh)?;
+    let (pgm, rsrc2) = if kind == 2 { (VERTEX_PGM_LO, 0x8b) } else { (PIXEL_PGM_LO, 0x0b) };
+    let sh = [unique(sh, pgm)?, unique(sh, pgm + 1)?, unique(sh, rsrc2)?];
+    if (u64::from(sh[0].1) << 8 | u64::from(sh[1].1 & 0xff) << 40) != entry { return None; }
+    let mut ctx = [(0, 0); 5];
+    let ctx_len = if kind == 2 {
+        let mut specials = [0; 0x30];
+        section(ptr(0x28), &mut specials)?;
+        if word(&specials, 8) != 0x2d5 { return None; }
+        ctx[0] = (0x2d5, word(&specials, 12));
+        1
+    } else {
+        let pairs = &mut pairs[..usize::from(prefix[0x5b]) * 8];
+        section(ptr(0x18), pairs)?;
+        for (slot, reg) in ctx.iter_mut().zip([0x203, 0x1b6, 0x1b4, 0x1c5, 0x1c4]) {
+            *slot = unique(pairs, reg)?;
+        }
+        ctx.len()
+    };
+    Some(ProgramStamp { entry, sh, ctx, ctx_len })
 }
 
 const REGISTRATION_CAP: usize = 32_768;
@@ -96,7 +144,9 @@ pub(crate) fn check_stamp(h: u64, entry: u64, kind: u8, registered: RegisteredSt
     let generation = crate::mem::MAP_GEN.load(std::sync::atomic::Ordering::Acquire);
     let read = |addr, dst: &mut [u8]| crate::mem::copy_checked_diagnostic(addr, dst, generation);
     let header = packet_header(h, kind, &read, &read).ok()?;
-    (header.complete && header.entry == entry).then_some(StageStamp { header_hash: header.hash, registered })
+    (header.complete && header.entry == entry).then(|| StageStamp {
+        header_hash: header.hash, registered, program: program_words(h, entry, kind, &read),
+    })
 }
 
 fn checked_stage(header: PacketHeader, stamp: Option<StageStamp>, failure: Unformed) -> Result<RegisteredStage, Unformed> {
@@ -252,7 +302,7 @@ pub(in crate::gpu::native_pass) fn mrt_check(
     check_mrt_classes(classes, bound)
 }
 
-fn check_mrt_classes(classes: &MrtClasses, bound: &[Option<ash::vk::Format>; 8]) -> Result<(), mrt::Refusal> {
+pub(in crate::gpu::native_pass) fn check_mrt_classes(classes: &MrtClasses, bound: &[Option<ash::vk::Format>; 8]) -> Result<(), mrt::Refusal> {
     for (slot, (&expected, &format)) in classes.iter().zip(bound).enumerate() {
         let (Some(expected), Some(format)) = (expected, format) else { continue };
         let slot = slot as u8;
@@ -399,8 +449,10 @@ pub(in crate::gpu::native_pass) fn resolve_at_seal(
     let device = crate::gpu::vk::try_ctx().and_then(|ctx| ctx.direct.as_ref());
     let lookup = |id: &StoreId| device.and_then(|device| device.prepared_objects_by_store_id(id).ok()).map(|(handle, _)| handle);
     let saved_word = |handle| plan::resource_facts(handle).map(|saved| saved.pixel.map(|(_, word)| word));
+    let refused = |id: &StoreId| device.and_then(|device| device.store.as_ref())
+        .map_or(Refusal::StoreMiss, |store| store.p7_pair_refusal(id));
     seal(registrations, pairs, vs, ps,
-        device.map(|_| &lookup as &dyn Fn(&StoreId) -> Option<u16>), &saved_word)
+        device.map(|_| &lookup as &dyn Fn(&StoreId) -> Option<u16>), &saved_word, refused)
 }
 
 /// `resolve_at_seal` over explicit tables. `lookup` is None without a device;
@@ -409,6 +461,7 @@ pub(in crate::gpu::native_pass) fn resolve_at_seal(
 fn seal(
     registrations: &Registrations, pairs: &Pairs, vs: PacketHeader, ps: Option<PacketHeader>,
     lookup: Option<&dyn Fn(&StoreId) -> Option<u16>>, saved_word: &dyn Fn(u16) -> Option<Option<u32>>,
+    refused: impl FnOnce(&StoreId) -> Refusal,
 ) -> Result<SealedPair, Refusal> {
     let (vs_receipt, vs_generation, vs_stamp) = registrations.receipt_stamp(vs)?;
     let pixel = match ps {
@@ -429,7 +482,7 @@ fn seal(
         lookup(&id).map_or(Resolved::Miss, Resolved::Handle)
     }) {
         Resolved::Handle(handle) => handle,
-        Resolved::Miss => return Err(Refusal::StoreMiss),
+        Resolved::Miss => return Err(refused(&id)),
         Resolved::WaysFull => return Err(Refusal::PairWaysFull),
         Resolved::HeaderChanged => return Err(Refusal::HeaderChanged),
         Resolved::Unformed(_) => return Err(Refusal::StoreUnformed),
@@ -531,25 +584,21 @@ pub(in crate::gpu::native_pass) enum Settled {
     Unknown(&'static str),
 }
 
-/// Transitional settle source: R-RES settled query.
-///
-/// The one seam through which a part's guest reads become values. `settle_epoch` is taken once, before
-/// the part's first guest read; `settled` is asked once, after its last, with every range the part read
-/// (with the bytes seen), the span kind and that epoch: `Proven` or `Unknown(cause)` out. R-RES's
-/// settled query plugs in here; until it exists the only implementation, `NoSettleSource`, answers
-/// `Unknown("none")`, so every part that needs a guest read refuses and no value from a guest read
-/// leaves `evaluate_part`.
+/// R-RES takes an epoch before the first read and checks all logged ranges
+/// against that epoch after the last read. A proved answer still needs a reread.
 pub(in crate::gpu::native_pass) trait SettleSource {
     fn settle_epoch(&mut self) -> SettleEpoch;
     fn settled(&mut self, log: &ReadLog, span: SpanKind, epoch: &SettleEpoch) -> Settled;
 }
 
-/// The only production settle source today: nothing can prove a range settled.
+/// Fixture source with no settled proof.
+#[cfg(test)]
 struct NoSettleSource;
 
 /// The `settle_source=` label of the production source in the `C2_WORDS` row.
 pub(in crate::gpu::native_pass) const SETTLE_SOURCE: &str = "none";
 
+#[cfg(test)]
 impl SettleSource for NoSettleSource {
     fn settle_epoch(&mut self) -> SettleEpoch { SettleEpoch::new(0) }
 
@@ -629,6 +678,7 @@ impl Settle for ReRead {
 /// them: it returns whether `(space, index)` holds `want`, and a mismatch refuses. `sh` is each
 /// member's SH action from the part's first member: it must agree with the draw words, and gives no
 /// value. Any refusal leaves `out` empty.
+#[cfg(test)]
 pub(in crate::gpu::native_pass) fn evaluate_part(
     out: &mut PartWords, runs: &[RunInput<'_>], sh: &[ShAction], starts: &[u32], span: SpanKind,
     witness: &mut dyn FnMut(Space, u32, u32) -> bool,
@@ -644,6 +694,29 @@ pub(in crate::gpu::native_pass) fn evaluate_part(
     result
 }
 
+pub(in crate::gpu::native_pass) fn evaluate_part_ordered(
+    out: &mut PartWords, runs: &[RunInput<'_>], sh: &[ShAction], starts: &[u32], span: SpanKind,
+    witness: &mut dyn FnMut(usize, Space, u32, u32) -> bool, source: &mut dyn SettleSource,
+) -> Result<(), Refusal> {
+    let begin = crate::gpu::flightrec::now();
+    let mut tally = Tally::default();
+    let mut gate = Gate::new(source, span);
+    out.clear();
+    gate.begin();
+    let result = open_words_at(out, runs, sh, starts, witness, &mut Guest::new(), &mut gate, &mut tally, true);
+    if let Err(reason) = result {
+        out.clear();
+        tally.refusal(reason);
+    }
+    tally.parts = 1;
+    tally.runs = runs.len() as u64;
+    tally.reads_max = tally.guest_reads + tally.slot_reads;
+    tally.open.add(crate::gpu::flightrec::now().saturating_sub(begin));
+    tally.flush();
+    result
+}
+
+#[cfg(test)]
 fn evaluate(
     out: &mut PartWords, runs: &[RunInput<'_>], sh: &[ShAction], starts: &[u32],
     witness: &mut dyn FnMut(Space, u32, u32) -> bool, mem: &mut dyn GuestWords, settle: &mut dyn Settle,
@@ -660,10 +733,20 @@ fn evaluate(
     result
 }
 
+#[cfg(test)]
 fn open_words(
     out: &mut PartWords, runs: &[RunInput<'_>], sh: &[ShAction], starts: &[u32],
     witness: &mut dyn FnMut(Space, u32, u32) -> bool, mem: &mut dyn GuestWords, settle: &mut dyn Settle,
     tally: &mut Tally,
+) -> Result<(), Refusal> {
+    open_words_at(out, runs, sh, starts, &mut |_, space, index, word| witness(space, index, word), mem, settle, tally, false)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn open_words_at(
+    out: &mut PartWords, runs: &[RunInput<'_>], sh: &[ShAction], starts: &[u32],
+    witness: &mut dyn FnMut(usize, Space, u32, u32) -> bool, mem: &mut dyn GuestWords, settle: &mut dyn Settle,
+    tally: &mut Tally, ordered: bool,
 ) -> Result<(), Refusal> {
     // The runs cover the part's members, in order, from the first.
     let sound = !runs.is_empty() && runs[0].first == 0 && sh.len() == starts.len()
@@ -675,8 +758,9 @@ fn open_words(
     for (index, run) in runs.iter().enumerate() {
         let end = runs.get(index + 1).map_or(starts.len(), |next| next.first);
         let mut cx = Cx { mem: &mut *mem, log: &mut *reads, tally: &mut *tally };
+        let mut at = |space, register, word| witness(index, space, register, word);
         let placed = evaluate_run(&mut cx, values, index, run, run.first..end, sh, starts,
-            (index == 0).then_some(&mut *witness), first.as_ref());
+            (ordered || index == 0).then_some(&mut at), if ordered { None } else { first.as_ref() }, ordered);
         match placed {
             Ok(placed) => if index == 0 { first = Some(placed) },
             Err(reason) => {
@@ -723,7 +807,7 @@ fn root_slot(cx: &mut Cx<'_>, user_data: u64, count: u8) -> Result<u8, Refusal> 
 fn evaluate_run(
     cx: &mut Cx<'_>, values: &mut Values, index: usize, run: &RunInput<'_>, members: std::ops::Range<usize>,
     sh: &[ShAction], starts: &[u32], mut witness: Option<&mut dyn FnMut(Space, u32, u32) -> bool>,
-    earlier: Option<&Placed>,
+    earlier: Option<&Placed>, ordered: bool,
 ) -> Result<Placed, Refusal> {
     let lowered = run.lowered;
     let StageHeader::Header(vs) = run.stages[0] else { return Err(Refusal::ProgramInterface); };
@@ -758,8 +842,11 @@ fn evaluate_run(
     // The old arm's SH action for each member is a witness of the draw words, never a value.
     for member in members {
         let [base_vertex, instance] = sh.get(member).ok_or(Refusal::ProgramInterface)?;
-        let agrees = base_vertex.is_none()
-            && instance.is_none_or(|(register, value)| register == location && value == starts[member]);
+        let unused = |register: u32| register.checked_sub(GS_USER_DATA)
+            .is_some_and(|slot| slot < 32 && slot >= u32::from(vertex.user_count));
+        let agrees = base_vertex.is_none_or(|(register, _)| ordered && unused(register))
+            && instance.is_none_or(|(register, value)| value == starts[member]
+                && (register == location || (ordered && vertex.base_instance.is_none() && unused(register))));
         if !agrees { return Err(Refusal::ShActionDiffers); }
     }
     // C2-W's rule (`SealedRun::root_words`): a stale guard on either stage refuses the run, even when that stage
@@ -769,8 +856,9 @@ fn evaluate_run(
     for (pixel, stage, header) in stages.into_iter().flatten() {
         let inst = if pixel { None } else { word };
         let root = if (0..stage.user_count).any(|k| Some(k) != inst) {
-            let record = run.root.ok_or(Refusal::Root)?;
-            if record.guards[usize::from(pixel)] != RootGuard::Consumed { return Err(Refusal::Root); }
+            let unproven = if ordered { Refusal::ProgramInterface } else { Refusal::Root };
+            let record = run.root.ok_or(unproven)?;
+            if record.guards[usize::from(pixel)] != RootGuard::Consumed { return Err(unproven); }
             let slot = root_slot(cx, header.root_user, stage.user_count)?;
             if inst.is_some_and(|k| k == slot || k == slot + 1) { return Err(Refusal::ProgramInterface); }
             // Between the members of a part no SH write happens, so a later run's root is the first's.
@@ -811,6 +899,15 @@ pub(in crate::gpu::native_pass) fn receipt_head(receipt: StageReceipt) -> Option
     REGISTRATIONS.get()?.receipt_head(receipt)
 }
 
+pub(in crate::gpu::native_pass) fn program_stamp(header: PacketHeader, receipt: StageReceipt) -> Option<ProgramStamp> {
+    let registrations = REGISTRATIONS.get()?;
+    if registrations.receipt_head(receipt)? != receipt.version_index.get() { return None; }
+    let (_, stamp) = registrations.versions.get(usize::from(receipt.version_index.get()) - 1)?.get()?;
+    let stamp = *stamp;
+    checked_stage(header, Some(stamp), Unformed::RegisteredBytes).ok()?;
+    stamp.program.filter(|program| program.entry == header.entry)
+}
+
 pub(in crate::gpu::native_pass) fn receipt_generation(receipt: StageReceipt) -> Option<u64> {
     REGISTRATIONS.get()?.receipt_generation(receipt)
 }
@@ -835,7 +932,7 @@ mod tests {
             ps_shader_control: None,
             inputs: HeaderInputs::Vertex(VertexInputs { wave64: false, instance_location: None }),
         };
-        let stamp = Some(StageStamp { header_hash: header.hash, registered });
+        let stamp = Some(StageStamp { header_hash: header.hash, registered, program: None });
         assert_eq!(checked_stage(header, stamp, Unformed::VertexHeader), Ok(registered));
         let edited = PacketHeader { hash: 0x11, ..header };
         assert_eq!(checked_stage(edited, stamp, Unformed::VertexHeader), Err(Unformed::VertexHeader));
@@ -851,7 +948,7 @@ mod tests {
             content: std::num::NonZeroU64::new(0x42).unwrap(), ps_shader_control: None,
             inputs: HeaderInputs::Vertex(VertexInputs { wave64: false, instance_location: None }),
         };
-        let stamp = StageStamp { header_hash: header.hash, registered };
+        let stamp = StageStamp { header_hash: header.hash, registered, program: None };
         let id = StoreId::new(registered, None).unwrap();
         let pairs = Pairs::new(4);
         rows.publish(header.entry, 1, Some(stamp));
@@ -880,7 +977,7 @@ mod tests {
             content: std::num::NonZeroU64::new(1).unwrap(), ps_shader_control: None,
             inputs: HeaderInputs::Vertex(VertexInputs { wave64: false, instance_location: None }),
         };
-        let stamp = StageStamp { header_hash: header.hash, registered };
+        let stamp = StageStamp { header_hash: header.hash, registered, program: None };
         assert!(rows.receipt(header).is_none());
         rows.publish(header.entry, 10, Some(stamp));
         let first = rows.receipt(header).unwrap();
@@ -942,8 +1039,8 @@ mod tests {
 
         fn tables(word: Option<u32>) -> (Registrations, Pairs) {
             let rows = Registrations::new(8, 8);
-            rows.publish(0x100, 1, Some(StageStamp { header_hash: header().hash, registered: vertex() }));
-            rows.publish(0x200, 2, Some(StageStamp { header_hash: ps_header().hash, registered: pixel(word) }));
+            rows.publish(0x100, 1, Some(StageStamp { header_hash: header().hash, registered: vertex(), program: None }));
+            rows.publish(0x200, 2, Some(StageStamp { header_hash: ps_header().hash, registered: pixel(word), program: None }));
             (rows, Pairs::new(8))
         }
 
@@ -953,7 +1050,7 @@ mod tests {
             saved: Option<Option<u32>>, seen: &RefCell<Vec<StoreId>>,
         ) -> Result<SealedPair, Refusal> {
             let lookup = |id: &StoreId| { seen.borrow_mut().push(*id); Some(5) };
-            seal(rows, pairs, header(), ps.then(ps_header), Some(&lookup), &|_| saved)
+            seal(rows, pairs, header(), ps.then(ps_header), Some(&lookup), &|_| saved, |_| Refusal::StoreMiss)
         }
 
         #[test]
@@ -966,6 +1063,22 @@ mod tests {
                 assert!(sealed.ps.is_some());
             }
             assert_eq!(*seen.borrow(), [StoreId::new(vertex(), Some(pixel(Some(PS_WORD)))).unwrap()]);
+        }
+
+        #[test]
+        fn a_cached_pair_miss_retains_its_named_draw_refusal() {
+            for reason in [Refusal::MrtExportClassUnknown, Refusal::PixelInputControl] {
+                let (rows, pairs) = tables(Some(PS_WORD));
+                let lookups = std::cell::Cell::new(0);
+                let lookup = |_: &StoreId| { lookups.set(lookups.get() + 1); None };
+                let id = StoreId::new(vertex(), Some(pixel(Some(PS_WORD)))).unwrap();
+                for _ in 0..2 {
+                    let named = |seen: &StoreId| { assert_eq!(*seen, id); reason };
+                    assert_eq!(seal(&rows, &pairs, header(), Some(ps_header()), Some(&lookup),
+                        &|_| panic!("saved word read on miss"), named), Err(reason));
+                }
+                assert_eq!(lookups.get(), 1);
+            }
         }
 
         #[test]
@@ -991,18 +1104,18 @@ mod tests {
         fn misses_and_a_moved_header_refuse_by_name() {
             let (rows, pairs) = tables(Some(PS_WORD));
             let seen: RefCell<Vec<StoreId>> = RefCell::new(Vec::new());
-            let ps = |header| seal(&rows, &pairs, header, None, Some(&|_| Some(1)), &|_| Some(None));
+            let ps = |header| seal(&rows, &pairs, header, None, Some(&|_| Some(1)), &|_| Some(None), |_| Refusal::StoreMiss);
             assert_eq!(ps(PacketHeader { entry: 0x300, ..header() }), Err(Refusal::StoreMiss));
             assert_eq!(ps(PacketHeader { hash: 1, ..header() }), Err(Refusal::HeaderChanged));
             assert_eq!(ps(header()).map(|sealed| sealed.handle), Ok(1));
-            let no_device = seal(&rows, &pairs, header(), None, None, &|_| Some(None));
+            let no_device = seal(&rows, &pairs, header(), None, None, &|_| Some(None), |_| Refusal::StoreMiss);
             assert_eq!(no_device.err(), Some(Refusal::StoreMiss));
             assert!(seen.borrow().is_empty());
             let full = Pairs::new(1);
-            let other = StageStamp { header_hash: 9, registered: vertex() };
+            let other = StageStamp { header_hash: 9, registered: vertex(), program: None };
             rows.publish(0x400, 3, Some(other));
             let seal_at = |entry| seal(&rows, &full, PacketHeader { entry, hash: if entry == 0x400 { 9 } else { header().hash }, ..header() },
-                None, Some(&|_| Some(1)), &|_| Some(None));
+                None, Some(&|_| Some(1)), &|_| Some(None), |_| Refusal::StoreMiss);
             assert!(seal_at(0x100).is_ok());
             assert_eq!(seal_at(0x400).err(), Some(Refusal::PairWaysFull));
         }
@@ -1014,16 +1127,16 @@ mod tests {
             let sealed = run(&rows, &pairs, true, Some(Some(PS_WORD)), &seen).unwrap();
             let ps = sealed.ps.unwrap();
             assert_eq!(recorder_check(Some(&rows), ps, sealed.ps_word, PS_WORD), Ok(()));
-            rows.publish(0x200, 3, Some(StageStamp { header_hash: ps_header().hash, registered: pixel(Some(PS_WORD)) }));
+            rows.publish(0x200, 3, Some(StageStamp { header_hash: ps_header().hash, registered: pixel(Some(PS_WORD)), program: None }));
             assert_eq!(recorder_check(Some(&rows), ps, sealed.ps_word, PS_WORD), Err(Refusal::HeaderChanged));
             assert_eq!(recorder_check(None, ps, sealed.ps_word, PS_WORD), Err(Refusal::HeaderChanged));
             // A registration replaced while the seal resolves is caught by its last read.
             let (rows, pairs) = tables(Some(PS_WORD));
             let replace = |_: &StoreId| {
-                rows.publish(0x200, 3, Some(StageStamp { header_hash: ps_header().hash, registered: pixel(Some(PS_WORD)) }));
+                rows.publish(0x200, 3, Some(StageStamp { header_hash: ps_header().hash, registered: pixel(Some(PS_WORD)), program: None }));
                 Some(5)
             };
-            let sealed = seal(&rows, &pairs, header(), Some(ps_header()), Some(&replace), &|_| Some(Some(PS_WORD)));
+            let sealed = seal(&rows, &pairs, header(), Some(ps_header()), Some(&replace), &|_| Some(Some(PS_WORD)), |_| Refusal::StoreMiss);
             assert_eq!(sealed, Err(Refusal::HeaderChanged));
         }
 

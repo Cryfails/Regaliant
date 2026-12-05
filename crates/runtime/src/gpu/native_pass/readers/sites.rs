@@ -220,6 +220,7 @@ impl HookArgs<'_> {
 #[derive(Clone, Copy)]
 pub(super) enum Handler {
     Packet,
+    Spot,
     Order(fn(&HookArgs<'_>) -> Result<bool, super::state::Loss>),
     Proof(usize),
     Lifetime(fn(&HookArgs<'_>) -> Result<(), super::state::Failure>),
@@ -243,7 +244,7 @@ pub(super) struct Site {
 }
 
 impl Handler {
-    fn regular(self) -> bool { !matches!(self, Self::Proof(_) | Self::Packet) }
+    fn regular(self) -> bool { !matches!(self, Self::Proof(_) | Self::Packet | Self::Spot) }
 }
 
 pub(super) struct Sites {
@@ -444,6 +445,102 @@ fn conflict(site: &Site, code: Fingerprint, abi: Abi) -> Option<&'static str> {
     }
 }
 
+const SPOT_GROUP: &str = "packet_spot_capture";
+
+const fn spot_fingerprint(rva: u64, len: usize, hash: u64) -> Fingerprint {
+    Fingerprint { rva, len, hash }
+}
+
+const SPOT_HOOKS: &[Fingerprint] = &[
+    spot_fingerprint(0x9133f0, 6, 0x82d75a35aabe38aa),
+    spot_fingerprint(0x912668, 7, 0x9358cd287c802e63),
+    spot_fingerprint(0x912604, 5, 0xbb287a66cce6b561),
+    spot_fingerprint(0x912558, 5, 0x4fc4a695ea2aa8fc),
+    spot_fingerprint(0x91281a, 5, 0xefbf529e4060658d),
+    spot_fingerprint(0x912839, 8, 0x66c3fd7c6b94ea61),
+    spot_fingerprint(0x911f72, 8, 0xe3f9847c35d49b03),
+    spot_fingerprint(0x911f07, 7, 0x2376d60821841b42),
+    spot_fingerprint(0x1d18444, 7, 0xe655672d0f24567f),
+    spot_fingerprint(0x91342e, 6, 0x5633e2cd0c7fc8c8),
+    spot_fingerprint(0x91350f, 5, 0x899c547791adb7ba),
+    spot_fingerprint(0x1d25449, 7, 0x7517ce820a45e73e),
+    spot_fingerprint(0x91351c, 5, 0xb4ec08126b39052a),
+    spot_fingerprint(0x913a8a, 11, 0xe9effb4da1908df8),
+    spot_fingerprint(0xa12ef9, 5, 0x9d73012dc443ceb4),
+    spot_fingerprint(0x1d20cd8, 7, 0xd82dd55227e2f02e),
+    spot_fingerprint(0x1d2132e, 7, 0x2ecca05bdc5456c8),
+    spot_fingerprint(0x1d21381, 7, 0x2ecca05bdc5456c8),
+    spot_fingerprint(0x1d27ddf, 9, 0x2585165595c98e84),
+    spot_fingerprint(0x1d2378e, 10, 0x90790ac2a94328ee),
+    spot_fingerprint(0xa12fd4, 12, 0xb5e4586b72d4a6ac),
+    spot_fingerprint(0xa130c1, 7, 0x07dbc91d6f41c331),
+    spot_fingerprint(0x1d20f2e, 5, 0x0f9f9de7a9c3430a),
+    spot_fingerprint(0x1d2103e, 5, 0xf1dc3781fa21f6a1),
+    spot_fingerprint(0x1d212e4, 5, 0x444673f99c7e4311),
+    spot_fingerprint(0x1d21329, 5, 0xee7ac138061a196d),
+    spot_fingerprint(0x1d2137c, 5, 0x26661a30e51a3b1c),
+    spot_fingerprint(0x1d27dda, 5, 0xeaeed2be930cba30),
+    spot_fingerprint(0x1d23789, 5, 0x4ef68219996a09d9),
+    spot_fingerprint(0xa12efe, 5, 0xac5cab06a3fed4a8),
+    spot_fingerprint(0xa12f27, 5, 0x773fe5a5cc814dbc),
+    spot_fingerprint(0xa12f55, 5, 0xbe83dc235492754f),
+    spot_fingerprint(0xa12f83, 5, 0x353bb417068b6359),
+    spot_fingerprint(0xa12ffc, 5, 0xb26f6dfa1627c6dc),
+    spot_fingerprint(0xa13025, 5, 0x921157bfdf73aa96),
+    spot_fingerprint(0xa1303c, 5, 0x268f6cef91a4386f),
+    spot_fingerprint(0xa1305e, 5, 0xfd3f48368e5fe515),
+    spot_fingerprint(0xa1307f, 5, 0xcef57cc6a84aff38),
+    spot_fingerprint(0xa1309c, 5, 0xe324325479c78857),
+    spot_fingerprint(0xa130bc, 5, 0xb6c5f57393ee93f7),
+    spot_fingerprint(0xa13008, 10, 0x314ebb4c15d448cc),
+    spot_fingerprint(0xa13063, 10, 0xb18eaae80b4f7200),
+    spot_fingerprint(0xa13084, 10, 0x314ebb4c15d448cc),
+    spot_fingerprint(0xa130a1, 10, 0xb18eaae80b4f7200),
+];
+
+const SPOT_CHECKS: &[Fingerprint] = &[
+    spot_fingerprint(0x912080, 6, 0x82d75a35aabe38aa),
+    spot_fingerprint(0xa12ed1, 5, 0xe241791f4736eeb8),
+    spot_fingerprint(0xa12ef4, 5, 0xf946551c0ac87f51),
+    spot_fingerprint(0x1d182f0, 358, 0xa68698ac58338a27),
+    spot_fingerprint(0x91251f, 39, 0x59f60ec156db9a09),
+    spot_fingerprint(0x9126ff, 26, 0x42085d15902b9f09),
+    spot_fingerprint(0x911ea1, 85, 0x2b746936bae3e8f4),
+    spot_fingerprint(0x913427, 30, 0x072df8773bfeaf34),
+    spot_fingerprint(0x1d253cd, 124, 0x59b09c181c665ed9),
+    spot_fingerprint(0x1d0a900, 13, 0xd09848802fc44da9),
+    spot_fingerprint(0x1d1f480, 284, 0xa7dbb55ff0df8752),
+    spot_fingerprint(0x912481, 5, 0x2860bf113e1a67c0),
+    spot_fingerprint(0x91259e, 5, 0x6d9b0bc0284aa3de),
+    spot_fingerprint(0x912650, 5, 0x2bd4e08c633fb01b),
+    spot_fingerprint(0x912822, 5, 0x89985d098fe8b5d3),
+    spot_fingerprint(0x1d21a5b, 5, 0x8d543461db1121e5),
+    spot_fingerprint(0x1d226d1, 5, 0x677ca0669017a14f),
+    spot_fingerprint(0x911f37, 5, 0xd196d44b27dbe511),
+    spot_fingerprint(0xa12e48, 14, 0xa6fcb32053e12223),
+    spot_fingerprint(0x912541, 9, 0xe62c808b9817c4a7),
+    spot_fingerprint(0xa12f91, 0x68, 0xeddf40330053726d),
+    spot_fingerprint(0xa13041, 0x22, 0x4e4e30f46d2e2a01),
+    spot_fingerprint(0x9133f0, 0x6b9, 0xdb245616ddadb99b),
+    spot_fingerprint(0x1d25310, 0xd00, 0x457f7493076c90b6),
+    spot_fingerprint(0x1d26010, 0x470, 0xff48dd25a187422c),
+    spot_fingerprint(0x1d26480, 0x81, 0x0c13385a50727c4a),
+    spot_fingerprint(0x1d20be0, 0x7cb, 0x5d5a19bdf27ab6af),
+    spot_fingerprint(0x1d27800, 0x6a4, 0x618ba5c823ca89f1),
+];
+
+fn spot_sites() -> Sites {
+    let hooks = SPOT_HOOKS.iter().map(|&code| {
+        let xmm = match code.rva {
+            0x9133f0 => 0b111,
+            0xa12f27 | 0xa12f55 | 0xa12f83 => 0b11,
+            _ => 0,
+        };
+        Site { code, abi: Abi { xmm, prologue_stack_bytes: 0 }, handler: Handler::Spot, optional: false }
+    }).collect();
+    Sites { name: SPOT_GROUP, hooks, callers: SPOT_CHECKS }
+}
+
 pub(crate) fn plan_sites(image: &[u8], reserved: &[(u64, usize)]) -> Plan {
     let lane_7b = std::env::var("DS_NPASS_7B").as_deref() == Ok("1");
     let mut plan = Plan { admitted: Vec::new(), refused: Vec::new(),
@@ -494,6 +591,13 @@ pub(crate) fn plan_sites(image: &[u8], reserved: &[(u64, usize)]) -> Plan {
         }
     }
     plan_clip(&mut plan, image, reserved);
+    if super::super::requested_at_boot() {
+        let group = spot_sites();
+        match validate(image, reserved, &group) {
+            Ok(()) => plan.admitted.push(group),
+            Err(failed) => plan.refused.push(failed),
+        }
+    }
     plan
 }
 
@@ -501,16 +605,26 @@ fn replay(rva: u64) -> HookReplay {
     match rva {
         0xad8e6f | 0xade6d6 | 0x1d18f4a => HookReplay::TailCall { prefix: 0 },
         0x913136 | 0x91509e | 0xada5fa | 0xadaaa4 => HookReplay::TailCall { prefix: 3 },
-        0xa0e45a | 0xa2b6cd => HookReplay::WholeSpan,
+        0xa0e45a | 0xa2b6cd | 0xa12fd4 => HookReplay::WholeSpan,
+        0x1d20f2e | 0x1d2103e | 0x1d212e4 | 0x1d21329 | 0x1d2137c | 0x1d27dda | 0x1d23789
+        | 0xa12efe | 0xa12f27 | 0xa12f55 | 0xa12f83 | 0xa12ffc | 0xa13025
+        | 0xa1303c | 0xa1305e | 0xa1307f | 0xa1309c | 0xa130bc | 0x91350f => HookReplay::TailCall { prefix: 0 },
         _ => HookReplay::Plain,
     }
 }
 
 fn hook(physical: &Physical, index: usize, timed: bool) -> GatedHook {
+    let call = if super::super::requested_at_boot() && (physical.code.rva == 0x912080
+        || SPOT_HOOKS.iter().any(|code| code.rva == physical.code.rva))
+    {
+        dispatch::<true>
+    } else {
+        dispatch::<false>
+    };
     GatedHook {
         rva: physical.code.rva,
         len: physical.code.len,
-        handler: GatedHandler::Arguments { call: dispatch, xmm: physical.abi.xmm, xmm_gate: CAPTURE | ORDER | PACKET, timing_mask: CAPTURE | ORDER },
+        handler: GatedHandler::Arguments { call, xmm: physical.abi.xmm, xmm_gate: CAPTURE | ORDER | PACKET, timing_mask: CAPTURE | ORDER },
         arg: index as u32,
         gate: Some((physical.gate.as_ptr() as u64, ENABLES)),
         timing: (timed && physical.registration.is_none()).then(|| reader::diversion_addresses(index)),
@@ -552,7 +666,7 @@ fn add_group(
         };
         subscriptions.push((index, site.handler));
     }
-    let timed = !matches!(group.name, super::proof::GROUP | super::viewport_bind::GROUP | clip::GROUP);
+    let timed = !matches!(group.name, super::proof::GROUP | super::viewport_bind::GROUP | clip::GROUP | SPOT_GROUP);
     let hooks: Vec<_> = additions.iter().enumerate().map(|(i, site)| hook(site, start + i, timed)).collect();
     let result = if group.name == clip::GROUP {
         install_clip(p, ranges, &hooks)
@@ -611,8 +725,11 @@ pub(crate) fn install_sites(
         }
     }
     for group in plan.admitted {
-        if let Err(failed) = add_group(p, ranges, &mut registry, group) {
-            registry.refused.push(failed);
+        let spot = group.name == SPOT_GROUP;
+        match add_group(p, ranges, &mut registry, group) {
+            Ok(()) if spot => super::super::packet::spot::install(),
+            Ok(()) => {}
+            Err(failed) => registry.refused.push(failed),
         }
     }
     super::install_reservation();
@@ -645,6 +762,7 @@ pub(in crate::gpu::native_pass) fn arm(epoch: u64, capture: bool, counters: bool
     let order = super::super::order::epoch() == epoch;
     if capture { super::indirect::arm_counts(epoch); }
     super::streams::arm(if capture { epoch } else { 0 });
+    let spot = super::super::requested_at_boot() && super::super::packet::spot::enabled(epoch);
     let mut disabled_mask = [0; DISABLED_WORDS];
     for (index, site) in registry.physical.iter().enumerate() {
         let read = site.registration.is_some() || capture && site.regular()
@@ -652,7 +770,8 @@ pub(in crate::gpu::native_pass) fn arm(epoch: u64, capture: bool, counters: bool
         let prove = proof && site.subscribers.iter().any(|(_, handler)| matches!(handler, Handler::Proof(_)));
         let count = counters && site.counter.is_some();
         let record = order && site.subscribers.iter().any(|(_, h)| matches!(h, Handler::Order(_)));
-        let packet = super::super::packet::setup_wanted(site.code.rva, epoch);
+        let packet = super::super::packet::setup_wanted(site.code.rva, epoch)
+            || spot && site.subscribers.iter().any(|(_, h)| matches!(h, Handler::Spot));
         let flags = u32::from(packet) * PACKET | u32::from(read) * CAPTURE | u32::from(count) * COUNTER
             | u32::from(prove) * PROOF | u32::from(record) * ORDER;
         if !read && capture && site.regular() {
@@ -703,7 +822,7 @@ pub(in crate::gpu::native_pass) fn stop() {
     }
 }
 
-extern "sysv64" fn dispatch(regs: *const u64, index: u32, gate: u32, vectors: *const [u8; 16]) -> *const u64 {
+extern "sysv64" fn dispatch<const SPOT: bool>(regs: *const u64, index: u32, gate: u32, vectors: *const [u8; 16]) -> *const u64 {
     let Some(site) = registry().and_then(|r| r.physical.get(index as usize)) else { return std::ptr::null() };
     let tag = u64::from(gate >> FLAGS);
     let mut abi = site.abi;
@@ -724,6 +843,15 @@ extern "sysv64" fn dispatch(regs: *const u64, index: u32, gate: u32, vectors: *c
         let regs = unsafe { &*regs.cast::<[u64; 16]>() };
         let args = HookArgs { regs, vectors, abi, epoch: tag, site: site.code.rva, registration: None };
         match site.code.rva {
+            rva if SPOT && rva != 0x912080 => {
+                let clear = (rva == 0x9133f0).then(|| super::view_clear::spot_request(&args)).flatten();
+                let bias = if matches!(rva, 0xa12f27 | 0xa12f55 | 0xa12f83) {
+                    args.xmm(0).zip(args.xmm(1)).map(|(a, b)| {
+                        [u32::from_le_bytes(a[..4].try_into().unwrap()), u32::from_le_bytes(b[..4].try_into().unwrap())]
+                    })
+                } else { None };
+                packet::spot::hook(tag, rva, regs, args.entry_rsp(), clear, bias);
+            }
             clip::RESET | clip::OPEN | clip::CLOSE => {
                 packet::capture_clip(site.code.rva, args.gpr(14), tag);
                 clip::stamp::hook(tag, site.code.rva, args.gpr(14));
@@ -734,9 +862,8 @@ extern "sysv64" fn dispatch(regs: *const u64, index: u32, gate: u32, vectors: *c
                 let bias = args.xmm(0).zip(args.xmm(1)).map(|(a, b)| {
                     [u32::from_le_bytes(a[..4].try_into().unwrap()), u32::from_le_bytes(b[..4].try_into().unwrap())]
                 });
-                packet::capture_setup(
-                    site.code.rva, args.gpr(7), args.gpr(6), args.gpr(2), args.entry_rsp(), bias, tag,
-                );
+                let setup = if SPOT { packet::capture_spot_setup } else { packet::capture_setup };
+                setup(site.code.rva, args.gpr(7), args.gpr(6), args.gpr(2), args.entry_rsp(), bias, tag);
             }
         }
     }
@@ -775,7 +902,7 @@ extern "sysv64" fn dispatch(regs: *const u64, index: u32, gate: u32, vectors: *c
                     if result.is_err() { super::super::order::lose(tag); }
                     result.map(|_| ()).map_err(|why| (why, true))
                 }
-                Handler::Proof(_) | Handler::Packet => continue,
+                Handler::Proof(_) | Handler::Packet | Handler::Spot => continue,
                 _ if !read => continue,
                 Handler::Lifetime(call) => call(&args).map_err(|failure| (failure.why, failure.first)),
                 Handler::Group { index, call } => call(index, &args).map_err(|failure| {
@@ -963,7 +1090,7 @@ mod tests {
         let gate = AtomicU32::new(0);
         let specs = clip::SITES.map(|rva| GatedHook {
             rva, len: clip::ORIGINAL.len(), arg: 0,
-            handler: GatedHandler::Arguments { call: dispatch, xmm: 0, xmm_gate: PACKET, timing_mask: 0 },
+            handler: GatedHandler::Arguments { call: dispatch::<false>, xmm: 0, xmm_gate: PACKET, timing_mask: 0 },
             gate: Some((gate.as_ptr() as u64, PACKET)), timing: None,
         });
         let mut tramp = [0; 16 * 1024];
@@ -1430,7 +1557,7 @@ mod tests {
         let mut extra: Vec<_> = (0..np::FAM2_ROW_SITES.len()).map(np::fam2_row_spec).collect();
         static GATE: AtomicU32 = AtomicU32::new(0);
         for (index, (rva, len)) in np::draw_sites::guard_spans().enumerate() {
-            extra.push(np::draw_sites::guard_hook(rva, len, index as u32, &GATE, dispatch));
+            extra.push(np::draw_sites::guard_hook(rva, len, index as u32, &GATE, dispatch::<false>));
         }
         extra.extend(walk);
         let mut spans = BTreeMap::new();

@@ -246,6 +246,12 @@ pub(in crate::gpu) fn native_room(cb: vk::CommandBuffer, ops: usize, words: usiz
 pub(in crate::gpu) const RECYCLE_OPS: usize = 1 << 20;
 const RECYCLE_WORDS: usize = 1 << 24;
 
+/// Whether a list holding `ops_len` commands and `words_len` arena words stays under the recycle caps after `ops` more
+/// commands and `words` more words. The one decision `native_reserve` and the open step's room check share.
+pub(in crate::gpu) fn recycle_fits(ops_len: usize, ops: usize, words_len: usize, words: usize) -> bool {
+    ops_len.saturating_add(ops) <= RECYCLE_OPS && words_len.saturating_add(words) <= RECYCLE_WORDS
+}
+
 /// A batch command list's fill at one moment (`native_snapshot`). The
 /// capacities say whether the list has grown since a reservation: while they
 /// are equal, a push within the spare room cannot reallocate.
@@ -304,13 +310,225 @@ pub(in crate::gpu) fn native_reserve(ops: usize, words: usize) -> Result<RoomSna
         let Some(list) = lists[0].as_deref_mut() else {
             return Err(RoomError::Unheld);
         };
-        if list.ops.len().saturating_add(ops) > RECYCLE_OPS || list.arena.len().saturating_add(words) > RECYCLE_WORDS {
+        if !recycle_fits(list.ops.len(), ops, list.arena.len(), words) {
             return Err(RoomError::Short);
         }
         list.ops.try_reserve(ops).map_err(|_| RoomError::Short)?;
         list.arena.try_reserve(words).map_err(|_| RoomError::Short)?;
         Ok(room_snap(list, cb))
     })
+}
+
+/// Logical op and arena-word costs, independent of allocator slack.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(in crate::gpu) struct NativeBudget {
+    pub ops: usize,
+    pub words: usize,
+}
+
+impl NativeBudget {
+    pub(in crate::gpu) fn add(self, other: Self) -> Option<Self> {
+        Some(Self { ops: self.ops.checked_add(other.ops)?, words: self.words.checked_add(other.words)? })
+    }
+
+    pub(in crate::gpu) fn fits(self, room: Self) -> bool {
+        self.ops <= room.ops && self.words <= room.words
+    }
+}
+
+pub(in crate::gpu) struct NativeBegin {
+    pub flags: vk::RenderingFlags,
+    pub area: vk::Rect2D,
+    pub layers: u32,
+    pub view_mask: u32,
+    pub depth: vk::RenderingAttachmentInfo<'static>,
+    pub stencil: Option<vk::RenderingAttachmentInfo<'static>>,
+}
+
+pub(in crate::gpu) struct NativeBarrier {
+    pub src: vk::PipelineStageFlags,
+    pub dst: vk::PipelineStageFlags,
+    pub dependency: vk::DependencyFlags,
+    pub memory: Vec<vk::MemoryBarrier<'static>>,
+    pub buffers: Vec<vk::BufferMemoryBarrier<'static>>,
+    pub images: Vec<vk::ImageMemoryBarrier<'static>>,
+}
+
+pub(in crate::gpu) enum NativeRenderOp {
+    End,
+    Barrier(NativeBarrier),
+    ClearDepth(vk::Image, vk::ImageLayout, vk::ClearDepthStencilValue, Vec<vk::ImageSubresourceRange>),
+    Begin(NativeBegin),
+    ClearAttachments(Vec<vk::ClearAttachment>, Vec<vk::ClearRect>),
+}
+
+fn arena_words<T>(count: usize) -> Option<usize> {
+    u32::try_from(count).ok()?;
+    count.checked_mul(std::mem::size_of::<T>()).map(|bytes| bytes.div_ceil(8))
+}
+
+impl NativeRenderOp {
+    /// Only the depth-family forms encoded below have a native append path.
+    pub(in crate::gpu) fn budget(&self) -> Option<NativeBudget> {
+        let words = match self {
+            Self::End => 0,
+            Self::Barrier(barrier) => {
+                if barrier.src.is_empty() || barrier.dst.is_empty()
+                    || barrier.memory.iter().any(|item| !item.p_next.is_null())
+                    || barrier.buffers.iter().any(|item| !item.p_next.is_null() || item.buffer == vk::Buffer::null())
+                    || barrier.images.iter().any(|item| !item.p_next.is_null() || item.image == vk::Image::null())
+                { return None; }
+                arena_words::<vk::MemoryBarrier<'static>>(barrier.memory.len())?
+                    .checked_add(arena_words::<vk::BufferMemoryBarrier<'static>>(barrier.buffers.len())?)?
+                    .checked_add(arena_words::<vk::ImageMemoryBarrier<'static>>(barrier.images.len())?)?
+            }
+            Self::ClearDepth(image, layout, _, ranges) => {
+                if *image == vk::Image::null() || !matches!(*layout, vk::ImageLayout::TRANSFER_DST_OPTIMAL | vk::ImageLayout::GENERAL)
+                    || ranges.is_empty()
+                { return None; }
+                arena_words::<vk::ImageSubresourceRange>(ranges.len())?
+            }
+            Self::Begin(begin) => {
+                if !begin.flags.is_empty() || begin.view_mask != 0 || begin.layers == 0
+                    || begin.area.offset.x < 0 || begin.area.offset.y < 0
+                    || begin.area.extent.width == 0 || begin.area.extent.height == 0
+                    || std::iter::once(&begin.depth).chain(begin.stencil.as_ref()).any(|attachment|
+                        !attachment.p_next.is_null() || attachment.image_view == vk::ImageView::null()
+                            || attachment.image_layout == vk::ImageLayout::UNDEFINED
+                            || attachment.resolve_mode != vk::ResolveModeFlags::NONE
+                            || attachment.resolve_image_view != vk::ImageView::null())
+                { return None; }
+                arena_words::<vk::RenderingAttachmentInfo<'static>>(1 + usize::from(begin.stencil.is_some()))?
+            }
+            Self::ClearAttachments(attachments, rects) => {
+                if attachments.is_empty() || rects.is_empty() { return None; }
+                arena_words::<vk::ClearAttachment>(attachments.len())?
+                    .checked_add(arena_words::<vk::ClearRect>(rects.len())?)?
+            }
+        };
+        Some(NativeBudget { ops: 1, words })
+    }
+
+    fn append(&self, list: &mut List) {
+        let op = match self {
+            Self::End => Op::EndRendering,
+            Self::Barrier(barrier) => {
+                let memory = list.put(barrier.memory.as_ptr(), barrier.memory.len() as u32);
+                let buffers = list.put(barrier.buffers.as_ptr(), barrier.buffers.len() as u32);
+                let images = list.put(barrier.images.as_ptr(), barrier.images.len() as u32);
+                Op::Barrier(barrier.src, barrier.dst, barrier.dependency, memory, buffers, images)
+            }
+            Self::ClearDepth(image, layout, value, ranges) => {
+                let ranges = list.put(ranges.as_ptr(), ranges.len() as u32);
+                Op::ClearDepthStencilImage(*image, *layout, *value, ranges)
+            }
+            Self::Begin(begin) => {
+                let colors = list.put::<u8>(null(), 0);
+                let depth = list.put(&begin.depth, 1).at;
+                let stencil = begin.stencil.as_ref().map_or(NONE, |stencil| list.put(stencil, 1).at);
+                Op::BeginRendering(begin.flags, begin.area, begin.layers, begin.view_mask, colors, depth, stencil)
+            }
+            Self::ClearAttachments(attachments, rects) => {
+                let attachments = list.put(attachments.as_ptr(), attachments.len() as u32);
+                let rects = list.put(rects.as_ptr(), rects.len() as u32);
+                Op::ClearAttachments(attachments, rects)
+            }
+        };
+        list.ops.push(op);
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(in crate::gpu) struct NativeRenderingWork {
+    pub budget: NativeBudget,
+    pub begins: usize,
+    pub reused: bool,
+    pub barriers: usize,
+    pub clears: usize,
+}
+
+/// Rendering commands validated together in their execution order.
+pub(in crate::gpu) struct NativeRenderingCommands {
+    ops: Vec<NativeRenderOp>,
+    work: NativeRenderingWork,
+}
+
+impl NativeRenderingCommands {
+    pub(in crate::gpu) fn new(open: bool, ops: Vec<NativeRenderOp>) -> Option<Self> {
+        let mut rendering = open;
+        let mut work = NativeRenderingWork::default();
+        for op in &ops {
+            match op {
+                NativeRenderOp::End if rendering => rendering = false,
+                NativeRenderOp::Begin(begin) if !rendering => {
+                    rendering = true;
+                    work.begins += 1;
+                    work.clears += std::iter::once(&begin.depth).chain(begin.stencil.as_ref())
+                        .filter(|attachment| attachment.load_op == vk::AttachmentLoadOp::CLEAR).count();
+                }
+                NativeRenderOp::Barrier(..) if !rendering => work.barriers += 1,
+                NativeRenderOp::ClearDepth(..) if !rendering => work.clears += 1,
+                NativeRenderOp::ClearAttachments(..) if rendering => work.clears += 1,
+                _ => return None,
+            }
+            work.budget = work.budget.add(op.budget()?)?;
+        }
+        work.reused = open && work.begins == 0;
+        rendering.then_some(Self { ops, work })
+    }
+
+    pub(in crate::gpu) fn budget(&self) -> NativeBudget { self.work.budget }
+
+    pub(in crate::gpu) fn planned(&self) -> NativeRenderingWork { self.work }
+}
+
+/// A reservation stays with the exact list and never spends capacity beyond its logical budget.
+#[derive(Debug)]
+pub(in crate::gpu) struct NativeReservation {
+    snap: RoomSnap,
+    budget: NativeBudget,
+}
+
+impl NativeReservation {
+    pub(in crate::gpu) fn reserve(cb: u64, budget: NativeBudget) -> Result<Self, RoomError> {
+        if native_snapshot().is_none_or(|snap| snap.cb != cb) { return Err(RoomError::Unheld); }
+        let snap = native_reserve(budget.ops, budget.words)?;
+        Ok(Self { snap, budget })
+    }
+
+    /// The owner can check again before CAS without changing or extending the reservation.
+    pub(in crate::gpu) fn hold<'a>(&self, rendering: &'a NativeRenderingCommands, draw: NativeBudget,
+        suffix: NativeBudget,
+    ) -> Result<HeldNativeRendering<'a>, RoomError> {
+        let member = rendering.budget().add(draw).ok_or(RoomError::Short)?;
+        let now = native_snapshot().ok_or(RoomError::Unheld)?;
+        if (now.cb, now.generation) != (self.snap.cb, self.snap.generation) { return Err(RoomError::Unheld); }
+        let limit = NativeBudget {
+            ops: (self.snap.ops_len + self.budget.ops).checked_sub(now.ops_len).ok_or(RoomError::Short)?,
+            words: (self.snap.words_len + self.budget.words).checked_sub(now.words_len).ok_or(RoomError::Short)?,
+        };
+        let space = NativeBudget { ops: now.ops_cap - now.ops_len, words: now.words_cap - now.words_len };
+        if !member.fits(suffix) || !suffix.fits(limit) || !suffix.fits(space) { return Err(RoomError::Short); }
+        Ok(HeldNativeRendering { snap: now, commands: rendering })
+    }
+}
+
+#[must_use]
+pub(in crate::gpu) struct HeldNativeRendering<'a> {
+    snap: RoomSnap,
+    commands: &'a NativeRenderingCommands,
+}
+
+impl HeldNativeRendering<'_> {
+    /// After CAS, append through the same thread and list with no intervening mutations.
+    pub(in crate::gpu) fn append(self) -> NativeRenderingWork {
+        LISTS.with_borrow_mut(|lists| {
+            let list = lists[0].as_deref_mut().expect("held native list");
+            debug_assert_eq!(room_snap(list, self.snap.cb), self.snap);
+            for command in &self.commands.ops { command.append(list); }
+        });
+        self.commands.planned()
+    }
 }
 
 static INSTALLED: AtomicBool = AtomicBool::new(false);
@@ -1417,6 +1635,74 @@ mod tests {
     }
 
     #[test]
+    fn c2w_40_held_rendering_counts_exact_ops_and_words() {
+        claim_test();
+        let cb = vk::CommandBuffer::from_raw(CBS[0]);
+        let image = vk::Image::from_raw(11);
+        let area = vk::Rect2D { offset: vk::Offset2D { x: 2, y: 4 }, extent: vk::Extent2D { width: 32, height: 64 } };
+        let depth = vk::RenderingAttachmentInfo::default().image_view(vk::ImageView::from_raw(21))
+            .image_layout(vk::ImageLayout::GENERAL).load_op(vk::AttachmentLoadOp::LOAD)
+            .store_op(vk::AttachmentStoreOp::STORE);
+        let stencil = depth.load_op(vk::AttachmentLoadOp::DONT_CARE);
+        let range = vk::ImageSubresourceRange::default().aspect_mask(vk::ImageAspectFlags::DEPTH)
+            .level_count(1).layer_count(1);
+        let value = vk::ClearDepthStencilValue { depth: 0.75, stencil: 0 };
+        let make_begin = |depth| NativeRenderOp::Begin(NativeBegin {
+            flags: vk::RenderingFlags::empty(), area, layers: 1, view_mask: 0, depth, stencil: Some(stencil),
+        });
+        let make_clear = || NativeRenderOp::ClearDepth(image, vk::ImageLayout::GENERAL, value, vec![range]);
+        assert!(NativeRenderingCommands::new(true, vec![make_clear()]).is_none());
+        let chained = vk::RenderingAttachmentInfo { p_next: std::ptr::dangling(), ..depth };
+        assert!(NativeRenderingCommands::new(false, vec![make_begin(chained)]).is_none());
+
+        let dev = test_device();
+        unsafe { dev.cmd_begin_rendering(cb, &vk::RenderingInfo::default().render_area(area).layer_count(1)); }
+        let commands = NativeRenderingCommands::new(true, vec![
+            NativeRenderOp::End,
+            NativeRenderOp::Barrier(NativeBarrier {
+                src: vk::PipelineStageFlags::LATE_FRAGMENT_TESTS, dst: vk::PipelineStageFlags::TRANSFER,
+                dependency: vk::DependencyFlags::empty(), memory: Vec::new(), buffers: Vec::new(),
+                images: vec![vk::ImageMemoryBarrier::default().image(image).subresource_range(range)],
+            }),
+            make_clear(),
+            make_begin(depth),
+            NativeRenderOp::ClearAttachments(vec![vk::ClearAttachment::default().aspect_mask(vk::ImageAspectFlags::DEPTH)],
+                vec![vk::ClearRect::default().rect(area).layer_count(1)]),
+        ]).unwrap();
+        let draw = NativeBudget { ops: 1, words: 0 };
+        let total = commands.budget().add(draw).unwrap();
+        for short in [NativeBudget { ops: total.ops - 1, ..total }, NativeBudget { words: total.words - 1, ..total }] {
+            let room = NativeReservation::reserve(CBS[0], short).unwrap();
+            let before = native_snapshot().unwrap();
+            assert!(matches!(room.hold(&commands, draw, total), Err(RoomError::Short)));
+            assert_eq!(native_snapshot(), Some(before));
+        }
+
+        let room = NativeReservation::reserve(CBS[0], total).unwrap();
+        let before = native_snapshot().unwrap();
+        {
+            let _lost_cas = room.hold(&commands, draw, total).unwrap();
+        }
+        assert_eq!(native_snapshot(), Some(before));
+        let actual = room.hold(&commands, draw, total).unwrap().append();
+        assert_eq!(actual, commands.planned());
+        assert_eq!((actual.begins, actual.reused, actual.barriers, actual.clears), (1, false, 1, 2));
+        unsafe { dev.cmd_draw_indexed(cb, 7, 3, 2, -1, 4); }
+        let after = native_snapshot().unwrap();
+        assert_eq!((after.ops_len - before.ops_len, after.words_len - before.words_len), (total.ops, total.words));
+        let mut lists = release();
+        let list = lists.0[0].1.as_deref_mut().unwrap();
+        let [Op::EndRendering, Op::Barrier(_, _, _, _, _, images), Op::ClearDepthStencilImage(_, _, clear, ranges),
+            Op::BeginRendering(_, actual, 1, 0, _, depth_at, stencil_at), Op::ClearAttachments(_, _), Op::DrawIndexed(7, 3, 2, -1, 4)] =
+            list.ops[before.ops_len..] else { panic!("unexpected rendering sequence") };
+        assert_eq!((images.n, ranges.n, clear.depth.to_bits(), actual), (1, 1, value.depth.to_bits(), area));
+        assert_ne!(depth_at, stencil_at);
+        let read = |list: &mut List, at| list.items::<vk::RenderingAttachmentInfo<'static>>(Span { at, n: 1 })[0].load_op;
+        assert_eq!(read(list, depth_at), vk::AttachmentLoadOp::LOAD);
+        assert_eq!(read(list, stencil_at), vk::AttachmentLoadOp::DONT_CARE);
+    }
+
+    #[test]
     fn native_snapshot_reads_without_changing_the_list() {
         assert_eq!(native_snapshot(), None);
         assert_eq!(native_reserve(1, 1), Err(RoomError::Unheld));
@@ -1490,6 +1776,22 @@ mod tests {
         assert_eq!((snap.ops_len, snap.words_len), (4, 1));
         assert_eq!(test_stats(), stats);
         let _ = release();
+    }
+
+    #[test]
+    fn recycle_fits_is_the_reserve_decision_at_both_edges() {
+        assert!(recycle_fits(0, RECYCLE_OPS, 0, RECYCLE_WORDS));
+        assert!(!recycle_fits(0, RECYCLE_OPS + 1, 0, 0));
+        assert!(!recycle_fits(0, 0, 0, RECYCLE_WORDS + 1));
+        assert!(recycle_fits(RECYCLE_OPS - 5, 5, RECYCLE_WORDS - 7, 7));
+        assert!(!recycle_fits(RECYCLE_OPS - 5, 6, 0, 0));
+        assert!(!recycle_fits(0, 0, RECYCLE_WORDS - 7, 8));
+        assert!(!recycle_fits(usize::MAX, 1, 0, 0));
+        // reserve agrees past the edges (no allocation: a refused reserve takes nothing).
+        claim_test();
+        assert_eq!(native_reserve(RECYCLE_OPS + 1, 0).is_ok(), recycle_fits(0, RECYCLE_OPS + 1, 0, 0));
+        assert_eq!(native_reserve(0, RECYCLE_WORDS + 1).is_ok(), recycle_fits(0, 0, 0, RECYCLE_WORDS + 1));
+        abandon();
     }
 
     #[test]

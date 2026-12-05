@@ -13,8 +13,14 @@ use super::cost::reader::{self, PacketTimer, Phase};
 use super::viewport::{BIAS_CLAMP_RESET, PASS_VIEWPORT, ViewRows, console_words, extent_in_range, viewport_from_pass};
 
 mod c2w;
+#[path = "spot_capture.rs"]
+#[allow(dead_code)] // The wave-2 record consumes the immutable producer snapshots.
+pub(super) mod spot;
 pub(super) mod c3;
-pub(in crate::gpu) use c2w::{given_up as c2_given_up, issue_native, old_attempt_stopped, skipped as c3_skipped};
+#[path = "keymap.rs"]
+#[allow(dead_code)] // The 7B ordered apply and the C3 settlement hooks land separately.
+pub(in crate::gpu) mod keymap;
+pub(in crate::gpu) use c2w::{given_up as c2_given_up, issue_native, old_attempt_stopped, skipped as c3_skipped, span_fault, words_cmp_on, words_cmp_record};
 
 mod accounting;
 mod settle;
@@ -421,6 +427,7 @@ impl PassSlot {
     // Bits 1 through 3 mark the records. The corresponding high bits mark repeats
     // within this bind, so overwriting a record cannot hide a duplicate call.
     const RASTER_REPEAT_SHIFT: u32 = 24;
+    const TARGETS_READ: u32 = 1 << 5;
 
     fn capture_raster(&mut self, slot: usize, record: Raster, check_order: bool) {
         let valid = 2 << slot;
@@ -474,11 +481,12 @@ const RRES_W2: u64 = 1 << 54;
 const K2_PRESET: u64 = 1 << 53;
 const C2W: u64 = 1 << 52;
 const C3_STOP_TRACE: u64 = 1 << 51;
+const C2W_SEALS: u64 = 1 << 50;
 // Report epochs fit in the low 32 bits. Each retained owner pins at least
-// one pool slot until its destructor starts, so the count cannot reach C3_STOP_TRACE.
+// one pool slot until its destructor starts, so the count cannot reach C2W_SEALS.
 const C3_OWNER: u64 = 1 << 32;
-const C3_RETAINED: u64 = C3_STOP_TRACE - C3_OWNER;
-const _: () = assert!((SLOT_COUNT as u64) < C3_STOP_TRACE / C3_OWNER);
+const C3_RETAINED: u64 = C2W_SEALS - C3_OWNER;
+const _: () = assert!((SLOT_COUNT as u64) < C2W_SEALS / C3_OWNER);
 // Lane 7B flags sit in the top bits of the low 32, above every report epoch (below 1 << 26).
 // Bits 32 and up belong to C2W and the retained-owner count.
 pub(super) const EPOCH_LIMIT: u64 = (1 << 26) - 1;
@@ -494,7 +502,7 @@ const LANE_7B: u64 = LANE_7B_HOOKS | VIEWPORT_BAD_IMAGE | CLIP_CHECK | CLIP_BAD_
 const _: () = assert!(LANE_7B & EPOCH_LIMIT == 0 && LANE_7B <= u32::MAX as u64);
 const WINDOW_BITS: u64 = !(K2_PRESET | PRESET_SWITCH | PACKET_ONLY | ARMED_RO_READS | SITE_TIMERS
     | LEGACY_READS | K2T_OBSERVE | WITNESS_B | CAPTURE_FAMILY | RRES_W | RRES_W2 | C2W
-    | C3_STOP_TRACE | C3_RETAINED | LANE_7B);
+    | C3_STOP_TRACE | C2W_SEALS | C3_RETAINED | LANE_7B);
 
 fn k2t_observes(epoch: u64) -> bool {
     let settings = ACTIVE.load(Relaxed);
@@ -566,9 +574,12 @@ pub(super) fn arm(epoch: u64, only: bool, preset: bool, armed_ro_reads: bool, si
     }
     if rres_w2 { super::rres_w::reset(epoch); }
     if rres_w || rres_w2 { submissions::RRES.arm(epoch); }
-    if let Some(score) = c3 {
+    let seals = if let Some(score) = c3 {
+        c2w::arm_seals(&score);
+        let seals = score.seals.get().is_some();
         *c3::WINDOW.write() = Some(score);
-    }
+        seals
+    } else { false };
     totals.k2.reset(epoch);
     for (hits, rva) in &pool.loss { hits.store(0, Relaxed); rva.store(0, Relaxed); }
     for check in pool.checks.iter().chain(&pool.header_checks) { check.store(0, Relaxed); }
@@ -606,7 +617,10 @@ pub(super) fn arm(epoch: u64, only: bool, preset: bool, armed_ro_reads: bool, si
         lane_7b |= CLIP_CHECK;
         if !ok { lane_7b |= CLIP_BAD_IMAGE; }
         if clip_hooks { lane_7b |= CLIP_HOOKS; }
-        if clip_hooks && clip::stamp::epoch() == epoch { lane_7b |= CLIP_STAMP; }
+        if clip_hooks && clip::stamp::epoch() == epoch {
+            if c2w { keymap::arm_window(epoch); }
+            lane_7b |= CLIP_STAMP;
+        }
     }
     if let Some(ok) = viewport_image {
         pool.viewport_binds.reset();
@@ -628,6 +642,7 @@ pub(super) fn arm(epoch: u64, only: bool, preset: bool, armed_ro_reads: bool, si
         | if rres_w2 { RRES_W2 } else { 0 }
         | lane_7b
         | if trace_stops { C3_STOP_TRACE } else { 0 }
+        | if seals { C2W_SEALS } else { 0 }
         | if c2w { C2W } else { 0 };
     let _ = ACTIVE.fetch_update(Release, Relaxed, |old| Some(settings | old & C3_RETAINED));
     super::span::GATE.fetch_or(super::span::PACKET_WALKS, Release);
@@ -647,6 +662,8 @@ pub(super) fn stop() {
     if settings & (RRES_W | RRES_W2) != 0 { submissions::RRES.close(active); }
     super::span::GATE.fetch_and(!super::span::PACKET_WALKS, Release);
     if settings & RRES_W != 0 { pool.stop_w_parts(active); }
+    if settings & C2W_SEALS != 0 { c2w::stop_seals(active); }
+    if settings & (CLIP_STAMP | C2W) == CLIP_STAMP | C2W { keymap::stop_window(active); }
     for (index, producer) in pool.producers.iter().enumerate() {
         if let Some(mut guard) = producer.claim() && let Some(id) = guard.state().open.take() {
             pool.release(id);
@@ -713,8 +730,17 @@ fn title_rva(memory: &Memory, rsp: Option<u64>, image: u64) -> u32 {
 fn capture_bind(
     pass: &mut PassSlot, memory: &Memory, encoder: u64, caller: u32, set: u64,
 ) -> Result<(), BindFailure> {
+    capture_bind_with(pass, memory, encoder, caller, set, |_, _| {})
+}
+
+#[inline]
+fn capture_bind_with(
+    pass: &mut PassSlot, memory: &Memory, encoder: u64, caller: u32, set: u64,
+    witness: impl FnOnce([u8; 80], Option<u64>),
+) -> Result<(), BindFailure> {
     *pass = PassSlot { serial: pass.serial.wrapping_add(1), encoder, bind_rva: caller, ..Default::default() };
     let bytes = memory.bind_read::<80>(set, 0, BindRead::AttachmentSet)?;
+    let mut stencil_address = None;
     for (i, owner) in pass.colours.iter_mut().enumerate() { *owner = qword(&bytes, i * 8); }
     pass.depth = qword(&bytes, 0x40);
     pass.set_flags = dword(&bytes, 0x48);
@@ -723,6 +749,7 @@ fn capture_bind(
         let [format, kind, usage, aa, flags] = memory.bind_read(address, 0x60, BindRead::Owner)?;
         let stencil_present = if i == 8 {
             let stencil = u64::from_le_bytes(memory.bind_read(address, 0xa0, BindRead::DepthStencil)?);
+            stencil_address = Some(stencil);
             u8::from(stencil != 0)
         } else { 0 };
         pass.owners[i] = Owner { format, kind, usage, aa, flags, stencil_present, pad: [0; 2] };
@@ -735,10 +762,113 @@ fn capture_bind(
         pass.extent = [dword(&extent, 0), dword(&extent, 4)];
     }
     pass.valid = 1;
+    witness(bytes, stencil_address);
     Ok(())
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct BindTargets {
+    bases: [u64; 3],
+    dims: [u32; 3],
+    info: [u32; 4],
+    // TG4 looks up tagged write-base and other witness words in this image.
+    registers: Option<[u8; 0x88]>,
+}
+
+impl BindTargets {
+    fn read(memory: &Memory<'_>, depth: u64) -> Option<Self> {
+        let bases = memory.read::<24>(depth, 0x98)?;
+        let dims = memory.read::<12>(depth, 0x26c)?;
+        let info = memory.read::<16>(depth, 0x1dc)?;
+        let info = std::array::from_fn(|i| dword(&info, 4 * i));
+        if [info[0], info[2]] != [0x10, 0x11] { return None; }
+        let registers = memory.read::<0x88>(depth, 0x1dc).filter(|words| {
+            info.iter().enumerate().all(|(i, &word)| dword(words, 4 * i) == word)
+        });
+        Some(Self {
+            bases: std::array::from_fn(|i| qword(&bases, 8 * i)),
+            dims: std::array::from_fn(|i| dword(&dims, 4 * i)),
+            info, registers,
+        })
+    }
+}
+
+// Spot and TG1 share one checked target read and one Arc. The depth append
+// reads its own destination, whose bytes can differ from the requested view.
+fn spot_bind(
+    tag: u64, producer: u64, pass: &mut PassSlot, memory: &Memory<'_>,
+    encoder: u64, caller: u32, set: u64, slot: Option<&BindTargetSlot>,
+) -> Result<(), BindFailure> {
+    spot::begin(tag, producer, encoder, pass.serial.wrapping_add(1), memory);
+    let (mut bytes, mut stencil) = (None, None);
+    let result = capture_bind_with(pass, memory, encoder, caller, set, |set, stencil_address| {
+        bytes = Some(set);
+        stencil = stencil_address;
+    });
+    let targets = stencil.and_then(|stencil| {
+        let depth = pass.depth;
+        let bases = [memory.u64(depth, 0x98)?, stencil, memory.u64(depth, 0xa8)?];
+        let dims = memory.read::<12>(depth, 0x26c)?;
+        let registers = memory.read::<0x88>(depth, 0x1dc)?;
+        let info = std::array::from_fn(|i| dword(&registers, i * 4));
+        ([info[0], info[2]] == [0x10, 0x11]).then(|| Arc::new(BindTargets {
+            bases, dims: std::array::from_fn(|i| dword(&dims, i * 4)), info, registers: Some(registers),
+        }))
+    });
+    if let Some(slot) = slot {
+        *slot.0.lock() = targets.as_ref().map(|targets| ((tag, producer, encoder, pass.serial), Arc::clone(targets)));
+        if targets.is_some() { pass.valid |= PassSlot::TARGETS_READ; }
+    }
+    spot::bind(tag, producer, *pass, bytes, stencil, targets);
+    result
+}
+
+// The owning SealTable selects the epoch. The producer slot may be reused.
+type BindKey = (u64, u64, u64, u64);
+
+#[derive(Default)]
+struct BindTargetSlot(parking_lot::Mutex<Option<(BindKey, Arc<BindTargets>)>>);
+
+impl BindTargetSlot {
+    fn bind(&self, epoch: u64, producer: u64, pass: &mut PassSlot, memory: &Memory<'_>,
+        encoder: u64, caller: u32, set: u64,
+    ) -> Result<(), BindFailure> {
+        let mut entry = self.0.lock();
+        *entry = None;
+        capture_bind(pass, memory, encoder, caller, set)?;
+        if pass.depth != 0 && let Some(targets) = BindTargets::read(memory, pass.depth) {
+            *entry = Some(((epoch, producer, encoder, pass.serial), Arc::new(targets)));
+            pass.valid |= PassSlot::TARGETS_READ;
+        }
+        Ok(())
+    }
+
+    fn invalidate(&self, epoch: u64, matches: impl FnOnce(BindKey) -> bool) {
+        let mut entry = self.0.lock();
+        if entry.as_ref().is_some_and(|(key, _)| key.0 == epoch && matches(*key)) { *entry = None; }
+    }
+
+    fn get(&self, epoch: u64, producer: u64, pass: PassSlot) -> Option<Arc<BindTargets>> {
+        if pass.valid & PassSlot::TARGETS_READ == 0 { return None; }
+        let entry = self.0.lock();
+        let (key, targets) = entry.as_ref()?;
+        (*key == (epoch, producer, pass.encoder, pass.serial)).then(|| Arc::clone(targets))
+    }
+}
+
 pub(super) fn capture_setup(
+    site: u64, encoder: u64, second: u64, third: u64, rsp: Option<u64>, bias: Option<[u32; 2]>, tag: u64,
+) {
+    capture_setup_inner::<false>(site, encoder, second, third, rsp, bias, tag)
+}
+
+pub(super) fn capture_spot_setup(
+    site: u64, encoder: u64, second: u64, third: u64, rsp: Option<u64>, bias: Option<[u32; 2]>, tag: u64,
+) {
+    capture_setup_inner::<true>(site, encoder, second, third, rsp, bias, tag)
+}
+
+fn capture_setup_inner<const CAPTURE_SPOT: bool>(
     site: u64, encoder: u64, second: u64, third: u64, rsp: Option<u64>, bias: Option<[u32; 2]>, tag: u64,
 ) {
     if !setup_wanted(site, tag) { return; }
@@ -747,7 +877,18 @@ pub(super) fn capture_setup(
     let _counts = (!timed).then(|| reader::PacketReadScope::count(Phase::PacketSetup, tag)).flatten();
     let Some(pool) = POOL.get() else { return; };
     let Some(producer) = super::span::producer() else {
-        if site == BIND { pool.drop_bind(tag, BindFailure::unavailable(BindRead::NoProducer, second)); }
+        if site == BIND {
+            if CAPTURE_SPOT && spot::enabled(tag) { spot::lose(tag); }
+            // With no producer key, any capture for this encoder might be stale.
+            if ACTIVE.load(Relaxed) & C2W_SEALS != 0 && let Some(score) = c2w::capture_score(tag)
+                && let Some(seals) = score.seals.get()
+            {
+                for index in 0..PRODUCERS {
+                    seals.bind_slot(index).invalidate(tag, |key| key.2 == encoder);
+                }
+            }
+            pool.drop_bind(tag, BindFailure::unavailable(BindRead::NoProducer, second));
+        }
         return;
     };
     let settings = ACTIVE.load(Relaxed);
@@ -758,7 +899,9 @@ pub(super) fn capture_setup(
     } else { memory };
     let image = crate::jobidle::image_base();
     let caller = title_rva(&memory, rsp, image);
-    let result = pool.producer(producer, site == BIND, |_, state| {
+    let spot = CAPTURE_SPOT && site == BIND && spot::enabled(tag);
+    if spot && caller == 0 { spot::lose(tag); }
+    let result = pool.producer(producer, site == BIND, |index, state| {
         if state.pass_epoch != tag {
             state.pass_epoch = tag;
             state.pass.valid = 0;
@@ -767,7 +910,15 @@ pub(super) fn capture_setup(
         let pass = &mut state.pass;
         match site {
             BIND => {
-                let result = capture_bind(pass, &memory, encoder, caller, second);
+                let score = if settings & C2W_SEALS != 0 { c2w::capture_score(tag) } else { None };
+                let slot = score.as_ref().and_then(|score| score.seals.get()).map(|seals| seals.bind_slot(index));
+                let result = if spot && caller == SPOT {
+                    spot_bind(tag, producer, pass, &memory, encoder, caller, second, slot)
+                } else if let Some(slot) = slot {
+                    slot.bind(tag, producer, pass, &memory, encoder, caller, second)
+                } else {
+                    capture_bind(pass, &memory, encoder, caller, second)
+                };
                 if settings & (VIEWPORT_BIND | VIEWPORT_BAD_IMAGE) == VIEWPORT_BIND {
                     pool.viewport_binds.binds.fetch_add(1, Relaxed);
                 }
@@ -792,6 +943,12 @@ pub(super) fn capture_setup(
         }
     });
     if site == BIND && result.is_none() {
+        if spot && caller == SPOT { spot::lose(tag); }
+        if settings & C2W_SEALS != 0 && let Some(score) = c2w::capture_score(tag)
+            && let Some(seals) = score.seals.get() && let Some(index) = pool.producer_index(producer, false)
+        {
+            seals.bind_slot(index).invalidate(tag, |key| key.1 == producer);
+        }
         pool.drop_bind(tag, BindFailure::unavailable(BindRead::ProducerSlot, second));
     }
 }
@@ -2195,7 +2352,9 @@ fn preset_content(bytes: &[u8; 32]) -> bool {
         && dword(bytes, 12) & 0x00ff_ffff == 0
 }
 
-fn read_open(pool: &Pool, memory: &Memory, image: u64, c: u64, e: u64, pass: Read<PassSlot>, settings: u64) -> OpenValues {
+fn read_open(pool: &Pool, memory: &Memory, image: u64, c: u64, e: u64, pass: Read<PassSlot>, settings: u64,
+    mut evidence: Option<&mut c2w::OpenEvidence>,
+) -> OpenValues {
     let switch = settings & PRESET_SWITCH != 0;
     let k2_preset = settings & K2_PRESET != 0;
     let viewport = (settings & VIEWPORT_BIND != 0).then(|| pass.map_or(ViewportOutcome::Unseen, |pass| pass.viewport));
@@ -2209,8 +2368,12 @@ fn read_open(pool: &Pool, memory: &Memory, image: u64, c: u64, e: u64, pass: Rea
         let slots = raster_memory.read_reason::<48>(e, 0x1d8, Gap::Read)?;
         let template = raster_memory.word_reason(image, 0x27831a8, Gap::Read)?;
         let fallback = if polygon != 0 { Some(raster_memory.read_reason::<16>(renderer?, 0x168, Gap::Read)?) } else { None };
-        Ok(match_raster(pass, std::array::from_fn(|i| slots[i * 16..i * 16 + 16].try_into().unwrap()),
-            template, polygon, fallback))
+        let matched = match_raster(pass, std::array::from_fn(|i| slots[i * 16..i * 16 + 16].try_into().unwrap()),
+            template, polygon, fallback);
+        if let Some(evidence) = evidence.as_deref_mut() {
+            evidence.capture_raster(&matched, &slots);
+        }
+        Ok(matched)
     })().unwrap_or_else(|why| [Err(why); 3]);
     let (raster, raster_check) = if k2_preset {
         let ordered = pass.and_then(|pass| polygon.map(|polygon|
@@ -2249,6 +2412,9 @@ fn read_open(pool: &Pool, memory: &Memory, image: u64, c: u64, e: u64, pass: Rea
     let compacted_indices = super::readers::compacted_start(
         &mut |address, bytes| memory.copy(address, bytes).ok(), super::readers::stream_renderer_global(),
     );
+    if let Some(evidence) = evidence {
+        evidence.finish(memory, pass, &raster, &byte_match);
+    }
     OpenValues { pass, viewport, raster, polygon, preset, stencil, witness_label: !switch, raster_check, compacted_indices }
 }
 
@@ -2664,6 +2830,14 @@ fn walk_open_from(
         let empty_caller = if empty_witness.is_some() { EmptyCaller::Expected } else { EmptyCaller::Ordinary };
         let settings = ACTIVE.load(Relaxed);
         if settings & WINDOW_BITS != active { return; }
+        let score = if settings & C2W_SEALS != 0 {
+            // The arm may have ended since the settings read.
+            let Some(score) = c2w::capture_score(active) else { return; };
+            Some(score)
+        } else { None };
+        let mut capture = score.as_ref().and_then(|score| score.seals.get())
+            .map(|seals| (seals, c2w::OpenEvidence::with_bind(
+                pass.ok().and_then(|pass| seals.bind_slot(index).get(active, producer, pass)))));
         let clip_open = if settings & CLIP_HOOKS != 0 {
             match pool.clip_checks.check_open(&state.clip, encoder, active, settings & CLIP_BAD_IMAGE == 0) {
                 Ok(()) => ClipProof::Closed,
@@ -2671,8 +2845,8 @@ fn walk_open_from(
                 Err(_) => ClipProof::Refused,
             }
         } else { ClipProof::Off };
-        let read_values = |probe: &Memory| read_open(pool, probe, crate::jobidle::image_base(), context,
-            encoder, pass, settings);
+        let mut read_values = |probe: &Memory| read_open(pool, probe, crate::jobidle::image_base(), context,
+            encoder, pass, settings, capture.as_mut().map(|(_, evidence)| evidence));
         let before_reserve = (memory.legacy && empty_caller == EmptyCaller::Ordinary).then(|| {
             let probe = if armed_ro_reads { memory.with_armed(pool, active, legacy_pages.as_deref()) } else { memory };
             read_values(&probe)
@@ -2701,6 +2875,9 @@ fn walk_open_from(
                     pool.checks[4 + usize::from(!passed)].fetch_add(1, Relaxed);
                 }
                 if pass.is_err() { pool.totals.pass_missing.fetch_add(1, Relaxed); }
+            }
+            if let Some((seals, evidence)) = capture {
+                seals.capture_open(id, evidence);
             }
             pool.totals.opened.fetch_add(1, Relaxed);
             pool.totals.profile.open_admitted.fetch_add(1, Relaxed);
@@ -3345,6 +3522,10 @@ fn link(id: usize) -> std::num::NonZeroUsize {
     std::num::NonZeroUsize::new(id + 1).unwrap()
 }
 
+// Overlapped seals are pruned, so they need no retained routing refusal.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SealRoute { Normal, Overlap, ForcedOld, Legacy }
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum ClipProof {
     #[default]
@@ -3381,7 +3562,7 @@ const CLIP_WITNESS_REFUSED: u8 = 3;
 
 struct SealedLink {
     span: super::span::Sealed,
-    overlap: bool,
+    route: SealRoute,
     acceptance: c3::Acceptance,
     refusal: Option<c3::WalkRefusal>,
     execution_hash: AtomicU8,
@@ -3434,16 +3615,17 @@ impl PendingBatch {
             next = sealed.next;
             if let Some(score) = &self.c3 {
                 let walk = unsafe { (*slot.walk.get()).assume_init_ref() };
-                if sealed.overlap {
+                if sealed.route == SealRoute::Overlap {
                     score.refusal(c3::Reason::Overlap, walk.count, walk.caller_rva);
                 } else if let Some(reason) = sealed.refusal {
                     score.refusal(reason, walk.count, walk.caller_rva);
                 }
             }
+            let overlaps = sealed.route == SealRoute::Overlap;
             if sealed.lane_proof.armed() {
-                slot.note_walk_reason(if sealed.overlap { accounting::WalkReason::Overlap } else { accounting::WalkReason::Matched });
+                slot.note_walk_reason(if overlaps { accounting::WalkReason::Overlap } else { accounting::WalkReason::Matched });
             }
-            if sealed.overlap {
+            if overlaps {
                 unsafe { (*slot.sealed.get()).assume_init_drop(); }
                 pool.totals.unmatched.fetch_add(1, Relaxed);
                 pool.release(id);
@@ -3470,7 +3652,7 @@ impl PendingBatch {
         if let Some(parts) = &self.w_parts { parts[id].store(0, Relaxed); }
         if let Some(w2) = &self.w2 { w2.reset(pool.view(walk).handles()); }
         unsafe { (*pool.slots[id].sealed.get()).write(SealedLink {
-            span, overlap: false, execution_hash: AtomicU8::new(0), start_seen: AtomicBool::new(false),
+            span, route: SealRoute::Normal, execution_hash: AtomicU8::new(0), start_seen: AtomicBool::new(false),
             acceptance: if admission == Some(Ok(())) { c3::Acceptance::Candidate } else { c3::Acceptance::Legacy },
             refusal: admission.and_then(Result::err).map(c3::WalkRefusal::from),
             lane_proof, clip_witness: AtomicU8::new(CLIP_WITNESS_PENDING), clip_stamp: Default::default(),
@@ -3898,11 +4080,7 @@ fn capture_origin(origin: &Origin, at: u64, stamp: Option<Result<u8, clip::stamp
         if sealed.span.accepted_ordinal as usize == origin.ordinal && sealed.span.walk.bytes.contains(&at) {
             let walk = unsafe { (*slot.walk.get()).assume_init_ref() };
             if !sealed.native_eligible(stamp) { return None; }
-            let colors = match walk.values.pass.and_then(pass_colours) {
-                Ok(Value::Formats(slots)) => Some(slots.iter().flatten().count() as u8),
-                _ => None,
-            };
-            return Some(((walk.section, walk.draw_index), colors, walk.values.preset.ok()));
+            return Some(((walk.section, walk.draw_index), None, walk.values.preset.ok()));
         }
     }
     None
@@ -4019,6 +4197,9 @@ pub(in crate::gpu) fn prepare_submission(queue: u32, buffers: &[(u64, u32)]) -> 
         batch.c3 = c3::WINDOW.try_read().and_then(|window| {
             window.as_ref().filter(|score| score.epoch == active).cloned()
         });
+        if settings & C2W_SEALS != 0 && batch.c3.is_none() {
+            return Batch::default();
+        }
     }
     let _submission = if settings & (RRES_W | RRES_W2) != 0 {
         let Some((submission, (parts, score))) = submissions::RRES.measure(active, || {
@@ -4088,7 +4269,13 @@ fn try_match(pool: &Pool, id: usize, walk: &Walk, batch: &mut PendingBatch,
     let mut draws = SpanDraws::new(walk.bounds.cursor, walk.span_end, view.members().map(|m| m.draw), view.len());
     // The checked 0x9F read in the census belongs to the armed clip stamp; with it off the opcode stays foreign.
     let mut census = c3::Census::new(settings & CLIP_STAMP == 0);
-    let hash = if score.is_some() {
+    let mut packets = c2w::packet_capture(score.as_deref(), walk);
+    let hash = if let Some(words) = &mut packets {
+        hash_span_words(memory, walk.bounds.cursor, walk.span_end, |at, word| {
+            words.push(word);
+            census.visit(&mut draws, at, word);
+        })
+    } else if score.is_some() {
         hash_span_words(memory, walk.bounds.cursor, walk.span_end, |at, word| census.visit(&mut draws, at, word))
     } else {
         hash_span_words(memory, walk.bounds.cursor, walk.span_end, |at, word| draws.visit(at, word))
@@ -4113,8 +4300,9 @@ fn try_match(pool: &Pool, id: usize, walk: &Walk, batch: &mut PendingBatch,
     // Acceptance exclusively owns the initialized chain until publication.
     let mut access = unsafe { pool.bank().accept(walk.chain, walk.count, walk.run_count) };
     settle_members_profiled(pool, &mut access, memory, !walk.legacy_reads, k2t_observes(walk.epoch));
-    let admission = score.as_ref().map(|score| {
-        if score.mode == c3::Mode::ForcedOld || walk.legacy_reads { return Err(c3::Reason::Arm); }
+    let route = score.as_ref().map_or(SealRoute::Normal, |score| c2w::seal_route(score.mode, walk.legacy_reads));
+    let admission = score.as_ref().map(|_| {
+        if route != SealRoute::Normal { return Err(c3::Reason::Arm); }
         span.and_then(|()| c3::check_walk(walk, access.view()))
     });
     // Only a verified span can make another verified span ambiguous.
@@ -4126,14 +4314,19 @@ fn try_match(pool: &Pool, id: usize, walk: &Walk, batch: &mut PendingBatch,
         if span.accepted_ordinal == selected.0 as u32
             && overlap(walk.bounds.cursor, walk.span_end, span.walk.bytes.start, span.walk.bytes.end)
         {
-            other.overlap = true;
+            other.route = SealRoute::Overlap;
             overlaps = true;
         }
         next = other.next;
     }
     batch.push(pool, id, walk, selected, admission, lane_proof);
-    if overlaps {
-        unsafe { (*pool.slots[id].sealed.get()).assume_init_mut().overlap = true; }
+    if admission == Some(Ok(())) {
+        c2w::seal_candidate(score.as_deref(), id, |need| c2w::seal_need(need, access.view()));
+        if let Some(words) = packets { c2w::seal_packets(score.as_deref(), id, walk, words); }
+    }
+    let route = if overlaps { SealRoute::Overlap } else { route };
+    if route != SealRoute::Normal {
+        unsafe { (*pool.slots[id].sealed.get()).assume_init_mut().route = route; }
     }
     true
 }
@@ -4633,7 +4826,10 @@ pub(in crate::gpu) fn begin_draw_in<P: Into<clip::stamp::Past>>(at: u64, worker:
             (hit.hint, hit.walk.legacy_reads, consumed, hit.sealed.lane_proof, stamp)
         }) else { return (None, BeginRoute::Old); };
     let unconsumed = consumed == 0;
-    let c3_old = settings & C2W != 0 && !legacy && consumed & MEMBER_NATIVE == 0;
+    let c3_old = if settings & C2W != 0 {
+        if legacy { c2w::note_legacy_gate(at, hint); }
+        !legacy && consumed & MEMBER_NATIVE == 0
+    } else { false };
     let scope = (unconsumed || c3_old).then(|| {
         let attempt = if c3_old {
             CURRENT.with_borrow(|current| Some(current.origin.as_ref()?.batch.c3.as_ref()?.begin_attempt()))
@@ -4749,6 +4945,48 @@ pub(super) fn rres_matched_members() -> u64 {
 
 pub(in crate::gpu) fn lower_active() -> bool {
     epoch() != 0 && LOWER.with(|lower| lower.get().is_some())
+}
+
+/// C2_WORDS_CMP: the member in scope as (slot, serial, member, epoch), read only. None outside a draw scope and for a legacy walk.
+fn draw_key() -> Option<(usize, u64, usize, u64)> {
+    LOWER.with(|lower| lower.get().and_then(|draw| draw.draw_hint).map(|hint| (hint.slot, hint.serial, hint.member, hint.epoch)))
+}
+
+type TargetsFact = c2w::targets::Targets;
+type KeyMapRecord = keymap::IssueRecord<TargetsFact>;
+
+#[inline]
+pub(in crate::gpu) fn begin_keymap_old(at: u64, indexed_indirect: bool) -> Option<keymap::OldScope> {
+    let epoch = clip::stamp::epoch();
+    if epoch == 0 { return None; }
+    let ticket = indexed_indirect.then(|| keymap_old_ticket(at, epoch)).flatten();
+    keymap::begin_old_route(ticket)
+}
+
+fn keymap_old_ticket(_at: u64, _epoch: u64) -> Option<keymap::IssueTicket<KeyMapRecord>> {
+    // A recording needs the canonical key from ordered apply. The local
+    // draw_key() tuple cannot prove its submission, entry, or caller path.
+    None
+}
+
+#[inline]
+pub(in crate::gpu) fn acknowledge_keymap_old() {
+    if clip::stamp::epoch() == 0 { return; }
+    keymap::acknowledge_old();
+}
+
+/// The normal and retry recording receipts take their own acknowledgement.
+/// C3 must carry the resulting IssueAttempt on the same receipt to settlement.
+#[allow(dead_code)] // C3 receipt attachment needs its own clearance.
+fn take_keymap_old_ack() -> Option<keymap::OldAck<TargetsFact>> {
+    if clip::stamp::epoch() == 0 { return None; }
+    keymap::take_old_ack()
+}
+
+fn publish_keymap_issue<T: Clone + Send + Sync + 'static>(
+    ticket: &keymap::IssueTicket<keymap::IssueRecord<T>>, result: &Result<keymap::IssueRecord<T>, keymap::KmRefusal>,
+) -> Result<(), keymap::KmRefusal> {
+    ticket.finish(result)
 }
 
 pub(super) enum DrawRecord { None, Compare, Retry(c3::Retry) }
@@ -5024,9 +5262,27 @@ fn depth_format(pass: PassSlot) -> Read<Value> {
         .map(|format| Value::format(Some(format.as_raw()))).map_err(|_| Gap::Read)
 }
 
-fn pass_colours(pass: PassSlot) -> Read<Value> {
+fn reported_pass_colours(pass: PassSlot) -> Read<Value> {
     super::readers::packet_color_formats(pass.colours, pass.owners.map(|owner| [owner.format, owner.usage]), pass.set_flags)
         .map(Value::Formats).ok_or(Gap::Read)
+}
+
+fn walk_colours(pass: Read<PassSlot>) -> [Option<ash::vk::Format>; 8] {
+    use ash::vk::Format;
+    let Ok(pass) = pass else { return [Some(Format::UNDEFINED); 8]; };
+    let owners = pass.owners.map(|owner| [owner.format, owner.usage]);
+    let decode = |colours| super::readers::packet_color_formats(colours, owners, pass.set_flags);
+    decode(pass.colours).map_or_else(|| std::array::from_fn(|slot| {
+        let mut colours = [0; 8];
+        colours[slot] = pass.colours[slot];
+        decode(colours).map_or(Some(Format::UNDEFINED), |formats| formats[slot].map(Format::from_raw))
+    }), |formats| formats.map(|format| format.map(Format::from_raw)))
+}
+
+fn pass_colours(
+    handle: u16, colours: &[Option<ash::vk::Format>; 8],
+) -> Result<(), super::direct::store_client::mrt::Refusal> {
+    super::direct::store_client::mrt_check(handle, colours)
 }
 
 fn track_old_coverage(field: usize) -> bool { matches!(field, 1 | 32 | 35 | 40) }
@@ -5102,7 +5358,7 @@ fn fields_with(pool: &Pool, walk: &Walk, member: &Member, run: &Run, lower: Lowe
             pool.fields[i].note_not_compared(why);
         }
     };
-    record(0, pass.and_then(pass_colours), colours.map(Value::Formats).ok_or(Gap::Lower), false);
+    record(0, pass.and_then(reported_pass_colours), colours.map(Value::Formats).ok_or(Gap::Lower), false);
     if wb {
         // TRACE-DEPTH-WITNESS section 4: field 1 in Vulkan terms, the format of the depth
         // attachment the old core's rendering instance bound. No bound attachment is `different`.
@@ -6555,7 +6811,7 @@ mod tests {
         let copy = lane_7b_walk_memory();
         let memory = Memory::fixture(&copy);
         let values = read_open(pool, &memory, 0, 0, pass.encoder,
-            reaching_pass(pass, true, pass.encoder), settings);
+            reaching_pass(pass, true, pass.encoder), settings, None);
         pool.producer(2, true, |index, state| {
             let bounds = Bounds { begin: 0x1000, end: 0x2000, cursor: 0x1100, ceiling: 0x1fff };
             let span_end = bounds.cursor + 20;
@@ -7002,7 +7258,7 @@ mod tests {
         add_worker_walk_with_admission(pool, batch, who, start, count, None)
     }
 
-    fn add_worker_walk_with_admission(pool: &Pool, batch: &mut PendingBatch, who: u64, start: u64, count: usize,
+    pub(super) fn add_worker_walk_with_admission(pool: &Pool, batch: &mut PendingBatch, who: u64, start: u64, count: usize,
         admission: Option<Result<(), c3::Reason>>,
     ) -> usize {
         pool.producer(who, true, |index, state| {
@@ -8149,25 +8405,11 @@ mod tests {
         let pool = Arc::new(Pool::new());
         let mut pending = PendingBatch::default();
         let id = add_worker_walk(&pool, &mut pending, 1, 0x1000, 1);
-        let mut pass = PassSlot::default();
-        pass.colours[0] = 0x2000;
-        pass.colours[3] = 0x3000;
-        pass.colours[6] = 0x4000;
-        pass.owners[0].usage = 1;
-        pass.owners[6].usage = 3;
         // The pending batch has not published the claimed slot yet.
         let walk = unsafe { (*pool.slots[id].walk.get()).assume_init_mut() };
         walk.section = 0x122f28abf0;
         walk.draw_index = 2;
-        walk.values.pass = Ok(pass);
         fixture_origin(&pending.publish(&pool))
-    }
-
-    #[test]
-    fn packet_only_capture_origin_returns_the_sealed_family_and_colour_count() {
-        let origin = capture_origin_fixture();
-        assert_eq!(capture_origin(&origin, 0x1000, None), Some(((0x122f28abf0, 2), Some(2), None)));
-        assert_eq!(capture_origin(&origin, 0x2000, None), None);
     }
 
     #[test]
@@ -9061,7 +9303,7 @@ mod tests {
         for preset_hook in [false, true] {
             let pool = Pool::new();
             let open = read_open(&pool, &memory, 0, 0, 0, Err(Gap::PassSetup),
-                if preset_hook { PRESET_SWITCH | K2_PRESET } else { 0 });
+                if preset_hook { PRESET_SWITCH | K2_PRESET } else { 0 }, None);
             let fields = [const { FieldCounts::new() }; FIELD_NAMES.len()];
             let value = Ok(Value::u32(0));
             assert_eq!(fields[27].compare(value, value, open.witness_label, false).readable, Ok(()));
@@ -9593,6 +9835,12 @@ mod tests {
                 f.exit();
                 {
                     let batch = prepare_submission(crate::gpu::GFX, &[(f.begin, 1024)]);
+                    let owner = batch.0.as_ref().unwrap();
+                    let slot = &owner.pool.slots[owner.first.get() - 1];
+                    let sealed = unsafe { (*slot.sealed.get()).assume_init_ref() };
+                    assert_eq!(sealed.acceptance, c3::Acceptance::Legacy);
+                    let record = c2w::sealed_need(owner.c3.as_deref(), owner.first.get() - 1, sealed.acceptance);
+                    assert_eq!(record.need, c2w::SealNeed::NONE);
                     let _buffer = batch.buffer(0, false).unwrap();
                     let capture = current_origin().unwrap();
                     let _worker = enter_worker_chunk(Some(&capture), f.draw, f.draw + 20, || 1).unwrap();
@@ -9613,9 +9861,28 @@ mod tests {
                 }).map(str::to_owned).collect::<Vec<_>>()
             };
             assert_eq!(run(false), run(true));
-            let mut c2 = String::new();
+
+            // The clip gate still refuses live candidates. Exercise the store-off seal on a candidate fixture.
+            assert!(!super::super::direct::store::startup::enabled());
+            let pool = Arc::new(Pool::new());
+            let mut pending = PendingBatch::default();
+            let id = add_worker_walk_with_admission(&pool, &mut pending, 1, 0x1000, 1, Some(Ok(())));
+            let slot = &pool.slots[id];
+            let walk = unsafe { (*slot.walk.get()).assume_init_ref() };
+            let sealed = unsafe { (*slot.sealed.get()).assume_init_ref() };
+            assert_eq!(sealed.acceptance, c3::Acceptance::Candidate);
             let score = c3::WINDOW.read().as_ref().unwrap().clone();
+            assert!(score.seals.get().is_none());
+            assert_eq!(ACTIVE.load(Relaxed) & C2W_SEALS, 0);
+            c2w::seal_candidate(Some(&score), id, |need| c2w::seal_need(need, pool.view(walk)));
+            assert_eq!(c2w::sealed_need(Some(&score), id, sealed.acceptance).need, c2w::SealNeed::NONE);
+            drop(pending.publish(&pool));
+
+            let mut c2 = String::new();
             render_c2w(&mut c2, "K2", Some(6), 32, 0.0, Some(&score));
+            super::super::direct::store_client::render(&mut c2, "K2");
+            assert_eq!(e1_counts(&c2, "NPASS C2_STORE label=K2 ", &["store_lookups"]), [0]);
+            assert!(c2.contains("NPASS C2W_NEED label=K2 view=6 seal_walks=0 seal_ok=0 seal_ns=0 need_known=0 fits=0 need_refused=0 words_need_max=0 sgpr_need_max=0 seal_ns_per_walk=0\n"), "{c2}");
             assert!(c2.contains("reason=part_small parts=0 members=0"));
             assert!(c2.contains("split_draws=0 sync_waited_parts=0"));
         });
@@ -10141,7 +10408,7 @@ mod tests {
                 f.put(f.encoder + 0xf4, &[5]);
                 let pass = f.bind(caller);
                 let memory = Memory::fixture(&copy).with_legacy(legacy);
-                let expected = read_open(f.pool(), &memory, f.base, f.context, f.encoder, Ok(pass), 0);
+                let expected = read_open(f.pool(), &memory, f.base, f.context, f.encoder, Ok(pass), 0, None);
                 assert!(expected.preset.is_err());
                 assert_eq!(expected.stencil, Ok(Some([3, 5])));
                 f.reads.set(0);
@@ -11334,6 +11601,80 @@ mod tests {
         pool.caps(&mut text, "K");
         assert!(text.contains("table=pending_per_producer size=256 hits=1 high_water=256"));
         assert!(text.contains("table=producers size=64 hits=0 high_water=1"));
+    }
+
+    #[test]
+    fn c2w_targets_bind_captures_and_invalidates_without_changing_legacy_fields() {
+        const SET: u64 = 0x1000;
+        const DEPTH: u64 = 0x2000;
+        let mut bytes = [0; 0x300];
+        let bases = [0x1111_1111_1111_1100u64, 0x2222_2222_2222_2200, 0x3333_3333_3333_3300];
+        let dims = [17u32, 80, 1];
+        let info = [0x10u32, 0xaabb_ccdd, 0x11, 0x1234_5678];
+        for (slot, value) in bytes[0x98..0xb0].chunks_exact_mut(8).zip(bases) {
+            slot.copy_from_slice(&value.to_le_bytes());
+        }
+        for (at, words) in [(0x26c, dims.as_slice()), (0x1dc, info.as_slice())] {
+            for (slot, value) in bytes[at..at + 4 * words.len()].chunks_exact_mut(4).zip(words) {
+                slot.copy_from_slice(&value.to_le_bytes());
+            }
+        }
+        let fixture = |at, out: &mut [u8]| {
+            if at == SET {
+                out.fill(0);
+                out[0x40..0x48].copy_from_slice(&DEPTH.to_le_bytes());
+            } else {
+                let offset = usize::try_from(at - DEPTH).ok()?;
+                out.copy_from_slice(bytes.get(offset..offset + out.len())?);
+            }
+            Some(())
+        };
+        let mut legacy = PassSlot::default();
+        assert!(capture_bind(&mut legacy, &Memory::fixture(&fixture), 4, SPOT, SET).is_ok());
+        let slot = BindTargetSlot::default();
+        let mut pass = PassSlot::default();
+        assert!(slot.bind(2, 3, &mut pass, &Memory::fixture(&fixture), 4, SPOT, SET).is_ok());
+        assert_eq!(pass.valid, 1 | PassSlot::TARGETS_READ);
+        assert_eq!(PassSlot { valid: 1, ..pass }, legacy);
+        let targets = slot.get(2, 3, pass).unwrap();
+        assert_eq!((targets.bases, targets.dims, targets.info), (bases, dims, info));
+        assert!(slot.get(1, 3, pass).is_none());
+        assert!(slot.get(2, 5, pass).is_none());
+        assert!(slot.get(2, 3, PassSlot { encoder: 5, ..pass }).is_none());
+        assert!(slot.get(2, 3, PassSlot { serial: 0, ..pass }).is_none());
+
+        for (at, size) in [(DEPTH + 0x98, 24), (DEPTH + 0x26c, 12), (DEPTH + 0x1dc, 16), (SET, 80)] {
+            assert!(slot.bind(2, 3, &mut pass, &Memory::fixture(&fixture), 4, SPOT, SET).is_ok());
+            let previous = pass;
+            let failed = |addr, out: &mut [u8]| {
+                if (addr, out.len()) == (at, size) { None } else { fixture(addr, out) }
+            };
+            let memory = Memory::fixture(&failed);
+            legacy.serial = pass.serial;
+            let legacy_result = capture_bind(&mut legacy, &memory, 4, SPOT, SET);
+            let result = slot.bind(2, 3, &mut pass, &memory, 4, SPOT, SET);
+            assert_eq!(result.is_ok(), legacy_result.is_ok());
+            assert_eq!(pass, legacy);
+            assert!(slot.get(2, 3, pass).is_none());
+            assert!(slot.get(2, 3, previous).is_none());
+        }
+        let bad_tag = |addr, out: &mut [u8]| {
+            fixture(addr, out)?;
+            if addr == DEPTH + 0x1dc { out[8] = 0x12; }
+            Some(())
+        };
+        assert!(slot.bind(2, 3, &mut pass, &Memory::fixture(&bad_tag), 4, SPOT, SET).is_ok());
+        assert_eq!(pass.valid, 1);
+        assert!(slot.get(2, 3, pass).is_none());
+
+        assert!(slot.bind(2, 3, &mut pass, &Memory::fixture(&fixture), 4, SPOT, SET).is_ok());
+        slot.invalidate(2, |key| key.1 == 3);
+        assert!(slot.get(2, 3, pass).is_none());
+        assert!(slot.bind(2, 3, &mut pass, &Memory::fixture(&fixture), 4, SPOT, SET).is_ok());
+        slot.invalidate(2, |key| key.2 == 5);
+        assert!(slot.get(2, 3, pass).is_some());
+        slot.invalidate(2, |key| key.2 == 4);
+        assert!(slot.get(2, 3, pass).is_none());
     }
 
     #[test]

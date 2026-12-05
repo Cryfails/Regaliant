@@ -9,13 +9,11 @@ pub(in crate::gpu) fn armed() -> bool {
     })) {
         return true;
     }
-    false
+    crate::gpu::native_pass::packet::keymap::armed()
 }
 
 // The merge with C2-W points this at keymap::reserve.
 pub(in crate::gpu) fn reserve(walk_ordinal: u32, member: u32, key: Option<reach::DrawKey>) -> bool {
-    #[cfg(not(test))]
-    let _ = (walk_ordinal, member, key);
     #[cfg(test)]
     if TRACE.with_borrow_mut(|trace| trace.as_mut().is_some_and(|trace| {
         trace.reservations.push((walk_ordinal, member, key, trace.cells_set));
@@ -23,7 +21,7 @@ pub(in crate::gpu) fn reserve(walk_ordinal: u32, member: u32, key: Option<reach:
     })) {
         return true;
     }
-    false
+    crate::gpu::native_pass::packet::keymap::reserve(walk_ordinal, member, key)
 }
 
 #[cfg(test)]

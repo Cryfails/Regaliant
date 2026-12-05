@@ -163,7 +163,7 @@ pub trait ResourceResolver {
 }
 
 #[derive(Clone, Copy)]
-pub(super) enum Descriptor {
+pub(in crate::gpu::native_pass) enum Descriptor {
     Sgpr(u32),
     Buffer(u32, vk::DescriptorBufferInfo),
     Image(u32, ResolvedView),
@@ -178,7 +178,7 @@ impl Descriptor {
     }
 }
 
-pub(super) struct Descriptors {
+pub(in crate::gpu::native_pass) struct Descriptors {
     words: [Descriptor; MAX_PUSH],
     len: usize,
 }
@@ -195,7 +195,7 @@ impl Descriptors {
         &self.words[..self.len]
     }
 
-    fn push(&mut self, desc: Descriptor, limit: usize) -> Result<(), NotOwned> {
+    pub(in crate::gpu::native_pass) fn push(&mut self, desc: Descriptor, limit: usize) -> Result<(), NotOwned> {
         if self.len >= limit.min(MAX_PUSH) {
             return Err(NotOwned::reason("push_descriptor_capacity"));
         }
@@ -618,7 +618,12 @@ pub(in crate::gpu::native_pass) fn render(out: &mut String, label: &str, armed: 
     for (name, value) in totals() {
         let _ = write!(out, " {name}={value}");
     }
-    let _ = write!(out, " settle_source={}", super::store_client::SETTLE_SOURCE);
+    let source = if armed && crate::gpu::tune::c2w_emit() {
+        crate::gpu::native_pass::rres_settle::RRES_SETTLE_SOURCE
+    } else {
+        super::store_client::SETTLE_SOURCE
+    };
+    let _ = write!(out, " settle_source={source}");
     let _ = write!(out, " order_gate_cause={}", LAST_GATE_CAUSE.lock().unwrap_or("-"));
     let _ = write!(out, " reads_per_part_max={}", TOTALS.reads_max.load(Relaxed));
     for (name, hist) in [("open", &TOTALS.open), ("read", &TOTALS.read)] {

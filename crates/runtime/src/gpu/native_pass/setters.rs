@@ -1,6 +1,9 @@
 //! Explicit register writes between the accepted flip cuts.
 
+use std::cell::{Cell, RefCell};
 use std::fmt::Write;
+
+use crate::hle::libs::agc_cmd::op;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::*};
 
 use crate::gpu::cp::Space;
@@ -53,7 +56,7 @@ impl Field {
             Self::LogicOp => (0, "CB_COLOR_CONTROL 0x202, agc_defaults.rs:73; corroborated: the five title writers +0x1d21dea, +0x1d2250d, +0x1d229ca, +0x1d22e2f, +0x1d232f5 all write 0xCC"),
             Self::Discard => (0, "PA_CL_CLIP_CNTL bit 22, agc_defaults.rs:94 (public research table); corroborated: the old core skips a draw with the bit set and the frame draws"),
             Self::BiasClamp => (0, "PA_SU_POLY_OFFSET_CLAMP context 0x2df, agc_defaults.rs:136 (public research table, float +0.0)"),
-            Self::LineWidth => (line_width_bits(0x0000_0008) as u64, "PA_SU_LINE_CNTL context 0x282 (0x28A08), agc_defaults.rs:129 reset 0x00000008. INFERRED width in pixels from Mesa radeonsi si_state.c: WIDTH[15:0] = si_pack_float_12p4(line_width / 2)"),
+            Self::LineWidth => (line_width_bits(LINE_WIDTH_RESET) as u64, "PA_SU_LINE_CNTL context 0x282 (0x28A08), agc_defaults.rs:129 reset 0x00000008. INFERRED width in pixels from Mesa radeonsi si_state.c: WIDTH[15:0] = si_pack_float_12p4(line_width / 2)"),
         }
     }
 }
@@ -61,6 +64,19 @@ impl Field {
 const fn line_width_bits(word: u32) -> u32 {
     ((word & 0xffff) as f32 / 8.0).to_bits()
 }
+
+// Full context reset words, with both the register and value from agc_defaults.rs.
+// A write of any value invalidates this evidence, including a write of the reset.
+const RAW_RESETS: [(u32, u32); 6] = [
+    (0x000, 0),          // DB_RENDER_CONTROL
+    (0x201, 0),          // DB_EQAA
+    (0x206, 0x43f),      // PA_CL_VTE_CNTL
+    (0x292, 2),          // PA_SC_MODE_CNTL_0
+    (0x293, 0x0602_0000), // PA_SC_MODE_CNTL_1
+    (0x2f8, 0),          // PA_SC_AA_CONFIG
+];
+
+pub(super) const LINE_WIDTH_RESET: u32 = 8;
 
 const FIELDS: usize = Field::ALL.len();
 const VALUE_FIELDS: usize = Field::BiasClamp as usize;
@@ -74,6 +90,7 @@ struct Counts {
     clip_pairs: [AtomicU64; 4],
     bias_clamp: AtomicU64,
     line_width: AtomicU64,
+    raw_writes: [AtomicU64; RAW_RESETS.len()],
 }
 
 impl Counts {
@@ -84,6 +101,7 @@ impl Counts {
             clip_pairs: [const { AtomicU64::new(0) }; 4],
             bias_clamp: AtomicU64::new(0),
             line_width: AtomicU64::new(0),
+            raw_writes: [const { AtomicU64::new(0) }; RAW_RESETS.len()],
         }
     }
 
@@ -111,6 +129,12 @@ impl Counts {
                 self.clip_pairs[pair as usize].fetch_add(1, Relaxed);
                 (Field::Discard, 0, value & (1 << 22) != 0)
             }
+            (Space::Ctx, register) => {
+                if let Some(index) = RAW_RESETS.iter().position(|&(raw, _)| raw == register) {
+                    self.raw_writes[index].fetch_add(1, Relaxed);
+                }
+                return;
+            }
             _ => return,
         };
         self.writes[field as usize][index].fetch_add(1, Relaxed);
@@ -130,7 +154,8 @@ impl Counts {
         violating[Field::BiasClamp as usize] = bias_clamp;
         writes[Field::LineWidth as usize][0] = line_width;
         violating[Field::LineWidth as usize] = line_width;
-        Totals { writes, violating, clip_pairs: self.clip_pairs.each_ref().map(|word| word.load(Relaxed)) }
+        Totals { writes, violating, clip_pairs: self.clip_pairs.each_ref().map(|word| word.load(Relaxed)),
+            raw_writes: self.raw_writes.each_ref().map(|word| word.load(Relaxed)) }
     }
 }
 
@@ -139,6 +164,7 @@ struct Totals {
     writes: [[u64; 2]; FIELDS],
     violating: [u64; FIELDS],
     clip_pairs: [u64; 4],
+    raw_writes: [u64; RAW_RESETS.len()],
 }
 
 #[derive(Clone, Copy, Default)]
@@ -169,6 +195,15 @@ impl Summary {
         }
     }
 
+    pub(super) fn raw_reset(self, register: u32) -> Option<u32> {
+        let totals = self.totals.filter(|_| self.armed)?;
+        if register == 0x282 {
+            return (totals.writes[Field::LineWidth as usize][0] == 0).then_some(LINE_WIDTH_RESET);
+        }
+        RAW_RESETS.iter().zip(totals.raw_writes)
+            .find_map(|(&(index, reset), writes)| (index == register && writes == 0).then_some(reset))
+    }
+
     pub(super) fn render(self, out: &mut String, label: &str) {
         if !self.armed { return; }
         let number = |value: Option<u64>| value.map_or_else(|| "unavailable".into(), |n| n.to_string());
@@ -195,6 +230,234 @@ impl Summary {
     }
 }
 
+
+/// The two gfx10 context registers that enable fixed-function streamout.
+pub(super) const STREAMOUT_REGISTERS: [u32; 2] = [0x2e5, 0x2e6];
+const STREAMOUT_BUFFER_UPDATE: u32 = 0x34;
+
+/// Only a settled write with a game-proven source carries a value. A register
+/// copy can name the same destination without proving the value it writes.
+#[derive(Clone, Copy)]
+pub(super) struct StreamoutWrite {
+    pub(super) space: Space,
+    pub(super) register: u32,
+    pub(super) game_value: Option<u32>,
+}
+
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub(super) struct StreamoutCounts {
+    pub(super) writes: [u64; 2],
+    pub(super) violating: u64,
+    pub(super) opcode_34: u64,
+}
+
+/// Evidence belongs to one ordered execution stream within one arm epoch.
+/// The observer supplies only accepted packets, in their execution order.
+pub(super) struct StreamoutEvidence {
+    epoch: u64,
+    through: u64,
+    coverage_start: Option<u64>,
+    disabled: [bool; 2],
+    gap: bool,
+    counts: StreamoutCounts,
+}
+
+impl StreamoutEvidence {
+    pub(super) fn new(epoch: u64, before: u64) -> Self {
+        Self { epoch, through: before, coverage_start: None, disabled: [false; 2],
+            gap: false, counts: StreamoutCounts::default() }
+    }
+
+    pub(super) fn settled_packet(&mut self, cut: u64, opcode: u32, writes: impl IntoIterator<Item = StreamoutWrite>) {
+        if self.through.checked_add(1) != Some(cut) { self.coverage_gap(); }
+        self.through = cut;
+        if opcode == STREAMOUT_BUFFER_UPDATE { self.counts.opcode_34 += 1; }
+        for write in writes { self.write(write); }
+    }
+
+    fn write(&mut self, StreamoutWrite { space, register, game_value }: StreamoutWrite) {
+        if space != Space::Ctx { return; }
+        let Some(index) = STREAMOUT_REGISTERS.iter().position(|&reg| reg == register) else { return; };
+        self.counts.writes[index] += 1;
+        match game_value {
+            Some(0) => self.disabled[index] = true,
+            Some(_) => {
+                self.disabled[index] = false;
+                self.counts.violating += 1;
+            }
+            None => self.coverage_gap(),
+        }
+        if self.disabled == [true; 2] && self.coverage_start.is_none() && !self.gap {
+            self.coverage_start = Some(self.through);
+        }
+    }
+
+    /// A restore, skipped writer, or untracked adoption breaks the prefix.
+    pub(super) fn coverage_gap(&mut self) { self.gap = true; }
+
+    pub(super) fn counts(&self) -> StreamoutCounts { self.counts }
+
+    pub(super) fn streamout_none(&self, epoch: u64, issue_prefix: u64) -> Result<(), &'static str> {
+        let counts = self.counts();
+        (epoch != 0 && epoch == self.epoch && issue_prefix == self.through
+            && self.coverage_start.is_some_and(|start| start <= issue_prefix)
+            && !self.gap && counts.violating == 0 && counts.opcode_34 == 0)
+            .then_some(()).ok_or("streamout_unproven")
+    }
+}
+
+// Independent of the existing setter census and the native-route arm. Both
+// comparison sides collect and pay for the same hooks between FIRST and LAST.
+static STREAMOUT_ACTIVE: AtomicU64 = AtomicU64::new(0);
+const STREAMOUT_SHARDS: usize = 64;
+static NEXT_SHARD: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Default)]
+struct StreamoutCost {
+    epoch: u64,
+    calls: u64,
+    ticks: u64,
+    opcode_34: u64,
+}
+
+#[repr(align(64))]
+struct CostShard(parking_lot::Mutex<StreamoutCost>);
+static STREAMOUT_COST: [CostShard; STREAMOUT_SHARDS] = [const {
+    CostShard(parking_lot::Mutex::new(StreamoutCost { epoch: 0, calls: 0, ticks: 0, opcode_34: 0 }))
+}; STREAMOUT_SHARDS];
+
+thread_local! {
+    static STREAMOUT: RefCell<Option<StreamoutEvidence>> = const { RefCell::new(None) };
+    static STREAMOUT_STAMP: Cell<Option<StreamoutStamp>> = const { Cell::new(None) };
+    static COST_SHARD: usize = NEXT_SHARD.fetch_add(1, Relaxed) as usize % STREAMOUT_SHARDS;
+}
+
+pub(in crate::gpu) struct StreamoutScope(Option<StreamoutEvidence>);
+
+pub(in crate::gpu) fn streamout_scope() -> StreamoutScope {
+    // An independently executed chunk starts with inherited, unknown state.
+    // Nested recording also breaks the parent's ordered prefix.
+    let mut parent = STREAMOUT.replace(None);
+    if let Some(parent) = &mut parent { parent.coverage_gap(); }
+    StreamoutScope(parent)
+}
+
+impl Drop for StreamoutScope {
+    fn drop(&mut self) { STREAMOUT.replace(self.0.take()); }
+}
+
+fn measure_streamout<T>(opcode_34: bool, observe: impl FnOnce(u64, &mut StreamoutEvidence) -> T) -> Option<T> {
+    let epoch = STREAMOUT_ACTIVE.load(Acquire);
+    if epoch == 0 { return None; }
+    use crate::gpu::core2::tsc;
+    let start = tsc();
+    let result = STREAMOUT.with_borrow_mut(|state| {
+        if state.as_ref().is_none_or(|state| state.epoch != epoch) {
+            *state = Some(StreamoutEvidence::new(epoch, 0));
+        }
+        observe(epoch, state.as_mut().unwrap())
+    });
+    COST_SHARD.with(|&shard| {
+        let mut cost = STREAMOUT_COST[shard].0.lock();
+        if STREAMOUT_ACTIVE.load(Acquire) != epoch { return; }
+        if cost.epoch != epoch {
+            *cost = StreamoutCost { epoch, ..StreamoutCost::default() };
+        }
+        cost.calls += 1;
+        cost.opcode_34 += u64::from(opcode_34);
+        cost.ticks += tsc().saturating_sub(start);
+    });
+    Some(result)
+}
+
+#[derive(Clone, Copy)]
+struct StreamoutStamp {
+    epoch: u64,
+    cut: u64,
+    draw: Option<u64>,
+}
+
+pub(in crate::gpu) struct StreamoutPacket(Option<StreamoutStamp>);
+
+pub(in crate::gpu) fn streamout_packet(opcode: u32, header: u32, at: u64) -> StreamoutPacket {
+    let stamp = measure_streamout(opcode == STREAMOUT_BUFFER_UPDATE, |epoch, state| {
+        if header & 1 != 0 || !streamout_accounted(opcode) { state.coverage_gap(); }
+        state.settled_packet(state.through + 1, opcode, []);
+        let draw = (opcode == op::DRAW_INDEX_INDIRECT).then_some(at);
+        StreamoutStamp { epoch, cut: state.through, draw }
+    });
+    StreamoutPacket(STREAMOUT_STAMP.replace(stamp))
+}
+
+impl Drop for StreamoutPacket {
+    fn drop(&mut self) { STREAMOUT_STAMP.set(self.0); }
+}
+
+pub(super) fn streamout_at(epoch: u64, at: u64) -> bool {
+    let Some(stamp) = STREAMOUT_STAMP.get() else { return false; };
+    epoch == stamp.epoch && stamp.draw == Some(at) && STREAMOUT_ACTIVE.load(Acquire) == epoch
+        && STREAMOUT.with_borrow(|state| state.as_ref().is_some_and(|state| state.streamout_none(epoch, stamp.cut).is_ok()))
+}
+
+pub(in crate::gpu) fn streamout_gap() {
+    measure_streamout(false, |_, state| state.coverage_gap());
+}
+
+#[inline]
+pub(in crate::gpu) fn streamout_write(space: Space, register: u32, game_value: Option<u32>) {
+    if space == Space::Ctx && STREAMOUT_REGISTERS.contains(&register) {
+        measure_streamout(false, |epoch, state| {
+            // A packet can start before FIRST and finish inside the window.
+            // Its writes cannot establish coverage without its header and cut.
+            let game_value = STREAMOUT_STAMP.get().filter(|stamp| stamp.epoch == epoch && stamp.cut == state.through)
+                .and(game_value);
+            state.write(StreamoutWrite { space, register, game_value });
+        });
+    }
+}
+
+#[inline]
+pub(in crate::gpu) fn streamout_address(address: u32, game_value: Option<u32>) {
+    use crate::gpu::cp::CTX_BASE;
+    let address = if (1..=0xffff).contains(&address) { address * 4 } else { address };
+    if (CTX_BASE..0x30000).contains(&address) {
+        streamout_write(Space::Ctx, (address - CTX_BASE) / 4, game_value);
+    }
+}
+
+/// Unknown writers, resets and rewinds break coverage. The decoded CP paths
+/// supply the actual writes for the accounted context setters and copies.
+fn streamout_accounted(opcode: u32) -> bool {
+    matches!(opcode,
+        op::NOP | op::SET_BASE | op::INDEX_BUFFER_SIZE | op::DISPATCH_DIRECT | op::DISPATCH_INDIRECT
+        | op::SET_PREDICATION | op::COND_EXEC | op::DRAW_INDIRECT | op::DRAW_INDEX_INDIRECT
+        | op::INDEX_BASE | op::DRAW_INDEX_2 | op::INDEX_TYPE | op::DRAW_INDIRECT_MULTI
+        | op::DRAW_INDEX_AUTO | op::NUM_INSTANCES | op::DRAW_INDEX_OFFSET_2 | op::WRITE_DATA
+        | op::DRAW_INDEX_INDIRECT_MULTI | op::WAIT_REG_MEM | op::COPY_DATA | op::PFP_SYNC_ME
+        | op::EVENT_WRITE | op::RELEASE_MEM | op::DMA_DATA | op::ACQUIRE_MEM | op::LOAD_UCONFIG_REG
+        | op::SET_CONTEXT_REG | op::SET_CONTEXT_REG_INDEX | op::SET_SH_REG | op::SET_SH_REG_OFFSET
+        | op::SET_UCONFIG_REG | op::SET_UCONFIG_REG_INDEX | op::WAIT_REG_MEM64 | op::SET_SH_REG_INDEX
+        | op::LOAD_CONTEXT_REG_INDEX | op::LOAD_SH_REG_INDEX | STREAMOUT_BUFFER_UPDATE)
+}
+
+pub(super) fn streamout_stop() { STREAMOUT_ACTIVE.store(0, Release); }
+
+pub(super) fn render_streamout_cost(out: &mut String, label: &str, epoch: u64) {
+    if !super::requested_at_boot() { return; }
+    let mut totals = StreamoutCost::default();
+    for shard in &STREAMOUT_COST {
+        let cost = shard.0.lock();
+        if cost.epoch != epoch { continue; }
+        totals.calls += cost.calls;
+        totals.ticks += cost.ticks;
+        totals.opcode_34 += cost.opcode_34;
+    }
+    let StreamoutCost { calls, ticks, opcode_34, .. } = totals;
+    let ns_total = ticks as f64 * 1e9 / crate::hle::kernel::time::tsc_hz().max(1) as f64;
+    let ns_per_call = ns_total / calls.max(1) as f64;
+    let _ = writeln!(out, "NPASS STREAMOUT_CENSUS_COST label={label} calls={calls} ns_total={ns_total:.3} ns_per_call={ns_per_call:.3} opcode_34={opcode_34}");
+}
+
 static ARMED: AtomicU64 = AtomicU64::new(0);
 static ACTIVE: AtomicU64 = AtomicU64::new(0);
 static FINISHED: AtomicU64 = AtomicU64::new(0);
@@ -217,6 +480,9 @@ pub(super) fn stop() {
 }
 
 pub(super) fn cut(epoch: u64, sequence: u64, first: u64, last: u64) {
+    if last != 0 && (sequence == first || sequence == last) && super::requested_at_boot() {
+        STREAMOUT_ACTIVE.store(if sequence == first { epoch } else { 0 }, Release);
+    }
     if ARMED.load(Relaxed) != epoch || last == 0 { return; }
     if sequence == first {
         let start = STARTED_PACKETS.load(Acquire);
@@ -224,7 +490,7 @@ pub(super) fn cut(epoch: u64, sequence: u64, first: u64, last: u64) {
         // No old writers can be admitted between the reset and publication.
         if settled {
             for cell in COUNTS.writes.iter().flatten().chain(&COUNTS.violating).chain(&COUNTS.clip_pairs)
-                .chain([&COUNTS.bias_clamp, &COUNTS.line_width])
+                .chain([&COUNTS.bias_clamp, &COUNTS.line_width]).chain(&COUNTS.raw_writes)
             {
                 cell.store(0, Relaxed);
             }
@@ -325,6 +591,68 @@ mod tests {
             }
             stop();
         });
+    }
+
+    fn streamout_write(register: u32, game_value: Option<u32>) -> StreamoutWrite {
+        StreamoutWrite { space: Space::Ctx, register, game_value }
+    }
+
+    #[test]
+    fn streamout_requires_two_game_disables_and_the_current_ordered_cut() {
+        let mut evidence = StreamoutEvidence::new(7, 100);
+        let refused = Err("streamout_unproven");
+        evidence.settled_packet(101, 0x69, [streamout_write(0x2e5, Some(0))]);
+        assert_eq!(evidence.streamout_none(7, 101), refused);
+        evidence.settled_packet(102, 0x69, [streamout_write(0x2e6, Some(0))]);
+        evidence.settled_packet(103, 0x10, []);
+        assert_eq!(evidence.streamout_none(7, 103), Ok(()));
+        assert_eq!(evidence.streamout_none(7, 102), refused);
+        assert_eq!(evidence.streamout_none(7, 104), refused);
+        assert_eq!(evidence.streamout_none(8, 103), refused);
+        assert_eq!(evidence.counts(), StreamoutCounts { writes: [1, 1], violating: 0, opcode_34: 0 });
+    }
+
+    #[test]
+    fn streamout_refuses_unsettled_sources_and_counts_repeated_updates() {
+        let clean = || {
+            let mut evidence = StreamoutEvidence::new(7, 100);
+            evidence.settled_packet(101, 0x69, STREAMOUT_REGISTERS.map(|reg| streamout_write(reg, Some(0))));
+            evidence
+        };
+        let refused = Err("streamout_unproven");
+        for register in STREAMOUT_REGISTERS {
+            let mut evidence = clean();
+            evidence.settled_packet(102, 0x40, [streamout_write(register, None)]);
+            assert_eq!(evidence.streamout_none(7, 102), refused);
+            let mut evidence = clean();
+            evidence.settled_packet(102, 0x69, [streamout_write(register, Some(1))]);
+            evidence.settled_packet(103, 0x69, [streamout_write(register, Some(0))]);
+            assert_eq!(evidence.counts().violating, 1);
+            assert_eq!(evidence.streamout_none(7, 103), refused);
+        }
+        let mut evidence = clean();
+        evidence.settled_packet(102, 0x34, []);
+        evidence.settled_packet(103, 0x34, []);
+        assert_eq!(evidence.counts().opcode_34, 2);
+        assert_eq!(evidence.streamout_none(7, 103), refused);
+        let mut evidence = clean();
+        evidence.coverage_gap();
+        assert_eq!(evidence.streamout_none(7, 101), refused);
+        let mut evidence = clean();
+        evidence.settled_packet(103, 0x10, []);
+        assert_eq!(evidence.streamout_none(7, 103), refused);
+    }
+
+    #[test]
+    fn raw_state_reset_needs_a_complete_census_without_a_write() {
+        let counts = Counts::new();
+        for (register, reset) in RAW_RESETS.into_iter().chain([(0x282, LINE_WIDTH_RESET)]) {
+            assert_eq!(Summary::default().raw_reset(register), None);
+            assert_eq!(Summary { armed: true, totals: None }.raw_reset(register), None);
+            assert_eq!(Summary { armed: true, totals: Some(counts.read()) }.raw_reset(register), Some(reset));
+            counts.write(Space::Ctx, register, reset);
+            assert_eq!(Summary { armed: true, totals: Some(counts.read()) }.raw_reset(register), None);
+        }
     }
 
     #[test]

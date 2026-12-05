@@ -2538,6 +2538,10 @@ impl Exec {
         };
         np::Batch::record_old(&mut self.native_batch, old_path);
         np::Batch::record(&mut self.native_batch, || {
+            // A buffered append has not established a separately issued draw.
+            if matches!(path, Path::RepeatCpu | Path::RepeatCard) {
+                crate::gpu::native_pass::packet::acknowledge_keymap_old();
+            }
             let epoch = np::lower_draw::epoch();
             let lower_draw = (epoch != 0).then_some(np::lower_draw::Stamp::new(epoch, path));
             let pipeline = if lower_draw.is_some() {
@@ -3559,6 +3563,8 @@ impl Exec {
         let fwd_g0 = super::super::forward::generation();
         use crate::gpu::native_pass::packet;
         let packet_bindings = packet::lower_active();
+        // (C2_WORDS_CMP, old side: off, this is the one not-taken branch below; `words_cmp` arms it.)
+        let words_cmp = packet_bindings && packet::words_cmp_on();
         // (L2W witness_b, B0: a stage whose sync found nothing in flight is as good as one that
         // waited for the guest word compare; one with words copied on the GPU proves nothing.)
         let packet_b = packet_bindings && packet::witness_b();
@@ -4483,6 +4489,13 @@ impl Exec {
             bounds.push(b);
             lap.mark(10 + k.min(1));
         }
+        // (C2_WORDS_CMP, old side: every CP user-data write of the draw is done and the stages' SGPR blocks are final; the
+        // GPU reads them only when the command buffer runs. Which stages' load words the GPU copies after the draw (`sw_hits`) is
+        // noted with the block. Recorded once, keyed by the draw scope's hint.)
+        if words_cmp {
+            let gpu_words = [0u8, 1].map(|stage| self.sw_hits.iter().any(|hit| hit.stage == stage));
+            packet::words_cmp_record(&vs, ps.as_ref(), gpu_words);
+        }
         // (`tune run_guard`: the draw notes its stages' storage writes into the image cache when it
         // ends (below); in a guarded run a helper stops here, nothing recorded yet.)
         if self.run_guard != 0 && !self.held && bounds.iter().any(|b| !b.sized_writes.is_empty() && crate::gpu::images::may_note(&b.sized_writes)) && self.guard_site(super::RG_DRAW) {
@@ -4985,6 +4998,7 @@ impl Exec {
             np::Batch::record_old(&mut self.native_batch, OldPath::Full);
             np::Batch::record(&mut self.native_batch, || {
                 use np::lower_draw::{Path, Stamp};
+                crate::gpu::native_pass::packet::acknowledge_keymap_old();
                 let path = if was_delta { Path::Delta } else if rebound { Path::FullBind } else { Path::FullUnchanged };
                 let lower_draw = (lower_epoch != 0).then_some(Stamp::new(lower_epoch, path));
                 let pipeline = if lower_draw.is_some() {

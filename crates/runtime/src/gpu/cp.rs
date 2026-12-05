@@ -110,16 +110,104 @@ pub fn sync_summary() -> String {
 }
 
 /// Register file of one queue.
-#[derive(Clone)]
 pub struct Regs {
     pub ctx: Vec<u32>,
     pub sh: Vec<u32>,
     pub uc: Vec<u32>,
+    track_validity: bool,
+    valid: [Vec<u64>; 3],
+}
+
+impl Clone for Regs {
+    fn clone(&self) -> Self {
+        self.snapshot(self.ctx.len(), self.sh.len(), self.uc.len())
+    }
 }
 
 impl Regs {
     fn new() -> Regs {
-        Regs { ctx: vec![0; CTX_DWORDS], sh: vec![0; SH_DWORDS], uc: vec![0; UC_DWORDS] }
+        Regs {
+            ctx: vec![0; CTX_DWORDS],
+            sh: vec![0; SH_DWORDS],
+            uc: vec![0; UC_DWORDS],
+            track_validity: super::native_pass::requested_at_boot(),
+            valid: Default::default(),
+        }
+    }
+
+    fn snapshot(&self, ctx: usize, sh: usize, uc: usize) -> Self {
+        Self {
+            ctx: self.ctx[..ctx].to_vec(),
+            sh: self.sh[..sh].to_vec(),
+            uc: self.uc[..uc].to_vec(),
+            track_validity: self.track_validity,
+            valid: if self.track_validity { self.valid.clone() } else { Default::default() },
+        }
+    }
+
+    fn values_mut(&mut self, space: Space) -> &mut Vec<u32> {
+        match space { Space::Ctx => &mut self.ctx, Space::Sh => &mut self.sh, Space::Uc => &mut self.uc }
+    }
+
+    fn mark_written(&mut self, space: Space, first: usize, end: usize) {
+        let bits = &mut self.valid[space as usize];
+        let blocks = end.div_ceil(64);
+        if bits.len() < blocks { bits.resize(blocks, 0); }
+        for (block, word) in bits.iter_mut().enumerate().take(blocks).skip(first / 64) {
+            let low = first.saturating_sub(block * 64);
+            let high = (end - block * 64).min(64);
+            *word |= (u64::MAX << low) & (u64::MAX >> (64 - high));
+        }
+    }
+
+    fn forget(&mut self, space: Space, index: u32) {
+        if let Some(word) = self.valid[space as usize].get_mut(index as usize / 64) {
+            *word &= !(1 << (index % 64));
+        }
+    }
+
+    fn save_context(&self) -> ContextState {
+        ContextState {
+            words: self.ctx.clone(),
+            valid: if self.track_validity { self.valid[Space::Ctx as usize].clone() } else { Vec::new() },
+        }
+    }
+
+    fn restore_context(&mut self, saved: ContextState) {
+        self.ctx = saved.words;
+        if self.track_validity {
+            self.valid[Space::Ctx as usize] = saved.valid;
+        }
+    }
+
+    fn reset_context_validity(&mut self) {
+        if !self.track_validity {
+            return;
+        }
+        self.valid[Space::Ctx as usize].clear();
+        for def in crate::hle::libs::agc_defaults::PUBLIC.iter().chain(crate::hle::libs::agc_defaults::INTERNAL) {
+            if matches!(def.table(), 0 | 3) {
+                for &(index, _) in def.regs {
+                    if (index as usize) < self.ctx.len() {
+                        self.mark_written(Space::Ctx, index as usize, index as usize + 1);
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub struct ContextState {
+    words: Vec<u32>,
+    valid: Vec<u64>,
+}
+
+impl Clone for ContextState {
+    fn clone(&self) -> Self {
+        Self {
+            words: self.words.clone(),
+            valid: if self.valid.is_empty() { Vec::new() } else { self.valid.clone() },
+        }
     }
 }
 
@@ -170,7 +258,12 @@ fn plan_check_states(a: &ChunkState, b: &ChunkState, at: u64) {
             }
         }
     }
-    let other = (a.index_base, a.index_count, a.num_instances, a.draw_indirect_base, a.dispatch_indirect_base) != (b.index_base, b.index_count, b.num_instances, b.draw_indirect_base, b.dispatch_indirect_base) || a.stack != b.stack;
+    let stack_differs = match (&a.stack, &b.stack) {
+        (Some(a), Some(b)) => a.len() != b.len() || a.iter().zip(b).any(|(a, b)| a.words != b.words),
+        (None, None) => false,
+        _ => true,
+    };
+    let other = (a.index_base, a.index_count, a.num_instances, a.draw_indirect_base, a.dispatch_indirect_base) != (b.index_base, b.index_count, b.num_instances, b.draw_indirect_base, b.dispatch_indirect_base) || stack_differs;
     if !diff.is_empty() || other {
         if bad.fetch_add(1, Ordering::Relaxed) < 20 {
             crate::warn!("gpu: plan_check: chunk start at {at:#x}: {} (other fields differ: {other})", diff.join(", "));
@@ -182,11 +275,12 @@ fn plan_check_states(a: &ChunkState, b: &ChunkState, at: u64) {
 
 /// Writes `count` registers of a snapshot from `first` (growing it) with the
 /// dwords at `a` (`put_reg` for each, in one copy).
-fn put_regs(v: &mut Vec<u32>, space: Space, cap: usize, first: usize, f: &Fetched, a: u64, count: usize) {
+fn put_regs(regs: &mut Regs, space: Space, cap: usize, first: usize, f: &Fetched, a: u64, count: usize) {
     if count == 0 || first >= cap {
         return;
     }
     let end = (first + count).min(cap);
+    let v = regs.values_mut(space);
     if end > v.len() {
         v.resize(end, 0);
     }
@@ -199,18 +293,35 @@ fn put_regs(v: &mut Vec<u32>, space: Space, cap: usize, first: usize, f: &Fetche
             }
         }
     }
+    if regs.track_validity {
+        regs.mark_written(space, first, end);
+    }
     note_high(space, end - 1);
 }
 
 /// Writes register `i` of a snapshot (growing it), notes the index.
-fn put_reg(v: &mut Vec<u32>, space: Space, cap: usize, i: usize, val: u32) {
+#[inline]
+fn put_reg(regs: &mut Regs, space: Space, cap: usize, i: usize, val: u32) {
+    put_reg_with_witness::<true>(regs, space, cap, i, val);
+}
+
+// Indirect draws predict SH values from memory. Those writes invalidate any prior witness.
+#[inline]
+fn put_reg_with_witness<const WITNESSED: bool>(regs: &mut Regs, space: Space, cap: usize, i: usize, val: u32) {
     if i >= cap {
         return;
     }
+    let v = regs.values_mut(space);
     if i >= v.len() {
         v.resize(i + 1, 0);
     }
     v[i] = val;
+    if regs.track_validity {
+        regs.mark_written(space, i, i + 1);
+        if !WITNESSED {
+            regs.forget(space, i as u32);
+        }
+    }
     note_high(space, i);
 }
 
@@ -301,12 +412,12 @@ struct PacketLoops {
 }
 
 impl PacketLoops {
-    const fn new<const A7: bool>() -> Self {
+    const fn new<const A7: bool, const STREAMOUT: bool>() -> Self {
         Self {
-            serial: Cp::run_body::<false, A7>,
-            serial_marked: Cp::run_body::<true, A7>,
-            chunk: Cp::run_chunk_in::<false, A7>,
-            chunk_bounded: Cp::run_chunk_in::<true, A7>,
+            serial: if STREAMOUT { Cp::run_body_with_streamout::<false, A7> } else { Cp::run_body::<false, A7, false> },
+            serial_marked: if STREAMOUT { Cp::run_body_with_streamout::<true, A7> } else { Cp::run_body::<true, A7, false> },
+            chunk: if STREAMOUT { Cp::run_chunk_in_with_streamout::<false, A7> } else { Cp::run_chunk_in::<false, A7, false> },
+            chunk_bounded: if STREAMOUT { Cp::run_chunk_in_with_streamout::<true, A7> } else { Cp::run_chunk_in::<true, A7, false> },
         }
     }
 }
@@ -348,7 +459,7 @@ pub struct Cp {
     dispatch_indirect_base: u64,
     native_span: super::native_pass::direct::span::SpanRecord,
     markers: Vec<String>,
-    ctx_stack: Vec<Vec<u32>>,
+    ctx_stack: Vec<ContextState>,
     /// A worker whose chunk began with a context stack (`ChunkState::stack`): its state at the
     /// chunk's end carries the stack too.
     stack_run: bool,
@@ -561,7 +672,7 @@ pub struct Cp {
 struct OvStretch {
     at: u64,
     state: ChunkState,
-    stack: Vec<Vec<u32>>,
+    stack: Vec<ContextState>,
     markers: Vec<String>,
     pred: Option<Pred>,
     fence_pending: bool,
@@ -728,12 +839,7 @@ fn walk_chunk_state_in<const CHECKED: bool>(st: &mut ChunkState, from: u64, to: 
         };
         match regs {
             Some((space, cap)) if n >= 2 => {
-                let v = match space {
-                    Space::Ctx => &mut st.regs.ctx,
-                    Space::Sh => &mut st.regs.sh,
-                    Space::Uc => &mut st.regs.uc,
-                };
-                put_regs(v, space, cap, (f.rd(at + 4) & 0xFFFF) as usize, &f, at + 8, (n - 1) as usize);
+                put_regs(&mut st.regs, space, cap, (f.rd(at + 4) & 0xFFFF) as usize, &f, at + 8, (n - 1) as usize);
             }
             _ if Cp::acts_on_state(opc) => Cp::apply_state::<false>(st, opc, n, &|i: u64| planner_word::<CHECKED>(&f, at, n, i)),
             _ => {}
@@ -761,17 +867,17 @@ fn context_defaults() -> &'static [(u32, u32)] {
 /// `clear_context` on a walked state.
 /// One context-state operation (`pop::CONTEXT_STATE`) on a chunk walk's state and stack, as
 /// `Cp::walk_packet` follows it (`tune run_cross` 2; `plan_scan` kept a pop from emptiness).
-fn walk_ctx_op(st: &mut ChunkState, stack: &mut Vec<Vec<u32>>, o: u32) {
+fn walk_ctx_op(st: &mut ChunkState, stack: &mut Vec<ContextState>, o: u32) {
     match o {
         0 => walk_clear(st),
-        1 => stack.push(st.regs.ctx.clone()),
+        1 => stack.push(st.regs.save_context()),
         2 => {
             if let Some(c) = stack.pop() {
-                st.regs.ctx = c;
+                st.regs.restore_context(c);
             }
         }
         3 => {
-            stack.push(st.regs.ctx.clone());
+            stack.push(st.regs.save_context());
             walk_clear(st);
         }
         _ => {}
@@ -780,8 +886,9 @@ fn walk_ctx_op(st: &mut ChunkState, stack: &mut Vec<Vec<u32>>, o: u32) {
 
 fn walk_clear(st: &mut ChunkState) {
     st.regs.ctx.fill(0);
+    st.regs.reset_context_validity();
     for &(i, val) in context_defaults() {
-        put_reg(&mut st.regs.ctx, Space::Ctx, CTX_DWORDS, i as usize, val);
+        put_reg(&mut st.regs, Space::Ctx, CTX_DWORDS, i as usize, val);
     }
 }
 
@@ -790,7 +897,7 @@ fn walk_clear(st: &mut ChunkState) {
 pub struct WalkState {
     pub st: ChunkState,
     /// The context-state stack (`pop::CONTEXT_STATE`).
-    pub stack: Vec<Vec<u32>>,
+    pub stack: Vec<ContextState>,
     /// SH registers indirect draws set from their arguments.
     pub unknown: Vec<u32>,
     /// Memory writes of the walked packets whose values are known before
@@ -839,7 +946,7 @@ pub struct ChunkState {
     dispatch_indirect_base: u64,
     /// The context-state stack (`pop::CONTEXT_STATE`), for the runs that cross context pushes and
     /// pops (`tune run_cross` 2); None: the command processor's own stays as it is.
-    stack: Option<Vec<Vec<u32>>>,
+    stack: Option<Vec<ContextState>>,
 }
 
 /// A parallel run in progress: chunk i + 1 starts at `starts[i]` and is
@@ -1161,7 +1268,7 @@ struct Past {
     end_unknown: Vec<u32>,
     /// Whether it may go on into the submission's later command buffers.
     across: bool,
-    stack: Vec<Vec<u32>>,
+    stack: Vec<ContextState>,
     markers: Vec<String>,
     pred: Option<Pred>,
     fence_pending: bool,
@@ -1183,7 +1290,7 @@ struct PastWait {
     buf: usize,
     sub: u64,
     state: ChunkState,
-    stack: Vec<Vec<u32>>,
+    stack: Vec<ContextState>,
     markers: Vec<String>,
     pred: Option<Pred>,
     fence_pending: bool,
@@ -1515,7 +1622,7 @@ fn chunk_states_equal(a: &ChunkState, b: &ChunkState, sh_skip: &[u32]) -> bool {
         && a.draw_indirect_base == b.draw_indirect_base
         && a.dispatch_indirect_base == b.dispatch_indirect_base
         && match (&a.stack, &b.stack) {
-            (Some(x), Some(y)) => x.len() == y.len() && x.iter().zip(y).all(|(u, v)| same(u, v)),
+            (Some(x), Some(y)) => x.len() == y.len() && x.iter().zip(y).all(|(u, v)| same(&u.words, &v.words)),
             _ => true,
         }
 }
@@ -2322,10 +2429,12 @@ impl C3Port for Cp {
         }
     }
 
-    fn live_location(&mut self, at: u64) -> u32 {
-        // The DRAW packet's second payload word: BASE_VTX_LOC [15:0], START_INST_LOC [31:16].
-        if valid(at + 8, 4) { unsafe { rd32(at + 8) } } else { u32::MAX }
+    fn fetched_location(&mut self, at: u64, fetch: Option<super::native_pass::direct::span::Fetch<'_>>) -> Option<u32> {
+        if self.cur_packet != at || !valid(at.checked_add(8)?, 4) { return None; }
+        fetch?.draw_location()
     }
+
+    fn native_executor(&self) -> Option<&super::exec::Exec> { self.exec.as_deref() }
 
     fn claim_rendering(&mut self, uses: &NativeUses<'_>, writes: [bool; 2]) -> Result<Claimed, Stopped> {
         let Some(mut exec) = self.exec.take() else { return Err(Stopped::Refused(Refusal::Target)) };
@@ -2349,6 +2458,11 @@ impl C3Port for Cp {
     }
 
     fn live_reg(&mut self, space: Space, index: u32) -> u32 { Cp::reg(self, space, index) }
+
+    fn checked_state_word(&self, _: u64, word: super::native_pass::direct::part::StateWord) -> Option<u32> {
+        use super::native_pass::direct::part::StateWord;
+        match word { StateWord::Register(space, index) => self.checked_reg(space, index), StateWord::Wireframe => None }
+    }
 
     fn span_broken(&mut self) -> bool { self.native_span.broken }
 
@@ -3856,10 +3970,12 @@ impl Cp {
     }
 
     fn build(name: &str, compute: bool, scout: bool) -> Cp {
-        let packet_loops = if super::native_pass::direct::capture::requested_at_startup() {
-            PacketLoops::new::<true>()
-        } else {
-            PacketLoops::new::<false>()
+        use super::native_pass;
+        let packet_loops = match (native_pass::direct::capture::requested_at_startup(), native_pass::requested_at_boot()) {
+            (false, false) => PacketLoops::new::<false, false>(),
+            (true, false) => PacketLoops::new::<true, false>(),
+            (false, true) => PacketLoops::new::<false, true>(),
+            (true, true) => PacketLoops::new::<true, true>(),
         };
         Cp {
             name: name.to_string(),
@@ -4019,7 +4135,7 @@ impl Cp {
     pub fn chunk_state(&self) -> ChunkState {
         let (c, s, u) = if super::tune::lean_regs() { (high(Space::Ctx, CTX_DWORDS), high(Space::Sh, SH_DWORDS), high(Space::Uc, UC_DWORDS)) } else { (CTX_DWORDS, SH_DWORDS, UC_DWORDS) };
         ChunkState {
-            regs: Regs { ctx: self.regs.ctx[..c].to_vec(), sh: self.regs.sh[..s].to_vec(), uc: self.regs.uc[..u].to_vec() },
+            regs: self.regs.snapshot(c, s, u),
             index_base: self.index_base,
             index_count: self.index_count,
             num_instances: self.num_instances,
@@ -4037,6 +4153,11 @@ impl Cp {
         copy_prefix(&mut self.regs.ctx, &s.regs.ctx, high(Space::Ctx, CTX_DWORDS));
         copy_prefix(&mut self.regs.sh, &s.regs.sh, high(Space::Sh, SH_DWORDS));
         copy_prefix(&mut self.regs.uc, &s.regs.uc, high(Space::Uc, UC_DWORDS));
+        // Regs::new fixes this guard from the native-hook startup request.
+        if self.regs.track_validity {
+            super::native_pass::setters::streamout_gap();
+            self.regs.valid.clone_from(&s.regs.valid);
+        }
         self.index_base = s.index_base;
         self.index_count = s.index_count;
         self.num_instances = s.num_instances;
@@ -4050,8 +4171,8 @@ impl Cp {
                     .iter()
                     .map(|v| {
                         let mut v = v.clone();
-                        if v.len() < CTX_DWORDS {
-                            v.resize(CTX_DWORDS, 0);
+                        if v.words.len() < CTX_DWORDS {
+                            v.words.resize(CTX_DWORDS, 0);
                         }
                         v
                     })
@@ -4315,7 +4436,12 @@ impl Cp {
         stopped
     }
 
-    fn run_chunk_in<const BOUNDED: bool, const A7: bool>(&mut self, from: u64, to: u64, split: &mut Option<Box<super::par::Splitter>>) -> Option<u64> {
+    fn run_chunk_in_with_streamout<const BOUNDED: bool, const A7: bool>(&mut self, from: u64, to: u64, split: &mut Option<Box<super::par::Splitter>>) -> Option<u64> {
+        let _streamout = super::native_pass::setters::streamout_scope();
+        self.run_chunk_in::<BOUNDED, A7, true>(from, to, split)
+    }
+
+    fn run_chunk_in<const BOUNDED: bool, const A7: bool, const STREAMOUT: bool>(&mut self, from: u64, to: u64, split: &mut Option<Box<super::par::Splitter>>) -> Option<u64> {
         use super::native_pass::{packet, rres_w};
         let w_chunk = rres_w::chunk(packet::w_epoch(), to);
         let mut f = Fetched::new(from, 0);
@@ -4349,10 +4475,14 @@ impl Cp {
                 return Some(cur);
             }
             let h = f.rd(cur);
-            if BOUNDED && !planner_packet_fits(cur, to, h) { return Some(cur); }
+            if BOUNDED && !planner_packet_fits(cur, to, h) {
+                self.native_span_unchecked(cur);
+                return Some(cur);
+            }
             match h >> 30 {
                 3 => {}
                 2 => {
+                    self.native_span_unchecked(cur);
                     if obs::history(obs::group::LOWER) {
                         Self::observe_packet_disposition(cur, 1, h.into(), obs::U, obs::code::disposition::SKIPPED);
                     }
@@ -4360,6 +4490,7 @@ impl Cp {
                     continue;
                 }
                 _ => {
+                    self.native_span_unchecked(cur);
                     if obs::history(obs::group::LOWER) {
                         Self::observe_packet_disposition(cur, 1, h.into(), obs::U, obs::code::disposition::INVALID);
                     }
@@ -4369,6 +4500,7 @@ impl Cp {
             let count = (h >> 16) & 0x3FFF;
             let opcode = (h >> 8) & 0xFF;
             if count == 0x3FFF {
+                self.native_span_unchecked(cur);
                 if obs::history(obs::group::LOWER) {
                     Self::observe_packet_disposition(cur, 1, h.into(), obs::U, obs::code::disposition::SKIPPED);
                 }
@@ -4389,6 +4521,7 @@ impl Cp {
             // take otherwise: events, acquires, and WRITE_DATA to registers.)
             let through = self.core2_seg && !self.compute && next <= to && valid(cur, 4 * (n + 1)) && (matches!(opcode, op::EVENT_WRITE | op::ACQUIRE_MEM) || (opcode == op::WRITE_DATA && (f.rd(cur + 4) >> 8) & 0xF == 0));
             if next > to || !valid(cur, 4 * (n + 1)) || !(is_command(opcode) || is_state(opcode) || opcode == op::NOP || par_event(opcode, self.compute) || kept || multi || crossed || through) {
+                self.native_span_unchecked(cur);
                 if obs::history(obs::group::LOWER) {
                     let reason = if next > to || !valid(cur, 4 * (n + 1)) { obs::code::disposition::TRUNCATED } else { obs::code::disposition::SKIPPED };
                     Self::observe_packet_disposition(cur, n + 1, h.into(), Self::observe_kind(opcode), reason);
@@ -4411,6 +4544,7 @@ impl Cp {
             if self.core2_seg && opcode == op::RELEASE_MEM && !self.compute {
                 let c = p(1);
                 if matches!((c >> 29) & 7, 3 | 4) && matches!((c >> 24) & 7, 0 | 3) {
+                    self.native_span_unchecked(cur);
                     if let Some(e) = self.exec.as_mut() {
                         e.note_sync();
                     }
@@ -4427,6 +4561,7 @@ impl Cp {
             // A timestamp or label wait the run holds (`run_pass`); else it
             // and the rest go to the main command processor.
             if kept {
+                self.native_span_unchecked(cur);
                 let ok = if obs::history(obs::group::LOWER) {
                     let kind = Self::observe_kind(opcode);
                     let packet = obs::lower::packet(cur, n + 1, h.into(), kind);
@@ -4495,7 +4630,11 @@ impl Cp {
             if command && ((matches!(opcode, op::DISPATCH_DIRECT | op::DISPATCH_INDIRECT) && super::compile::at_first_uses()) || (matches!(opcode, op::DRAW_INDEX_2 | op::DRAW_INDEX_AUTO | op::DRAW_INDEX_OFFSET_2 | op::DRAW_INDIRECT | op::DRAW_INDEX_INDIRECT | op::DRAW_INDEX_INDIRECT_MULTI | op::DRAW_INDIRECT_MULTI) && super::compile::gfx_ahead())) {
                 self.compile_ctx.set(Some((f.base, next, to, f.checked, None)));
             }
-            let flow = self.packet::<A7>(opcode, h, cur, n, &p, to);
+            let flow = if STREAMOUT {
+                self.packet_with_streamout::<A7>(opcode, h, cur, n, &p, to)
+            } else {
+                self.packet::<A7, false>(opcode, h, cur, n, &p, to)
+            };
             if self.rcs_cls {
                 super::native_pass::price::packet_end(opcode, command);
                 super::core2::rcsc::pkt_post(opcode, command, super::core2::rcsc::is_draw(opcode));
@@ -5520,12 +5659,12 @@ impl Cp {
     }
 
     fn apply_state<const REC: bool>(st: &mut ChunkState, opcode: u32, n: u64, p: &dyn Fn(u64) -> u32) {
-        let set = |v: &mut Vec<u32>, space: Space, cap: usize, first: u32| {
+        let set = |v: &mut Regs, space: Space, cap: usize, first: u32| {
             for i in 1..n {
                 put_reg(v, space, cap, (first + (i - 1) as u32) as usize, p(i));
             }
         };
-        let load = |v: &mut Vec<u32>, space: Space, cap: usize, a: u64, count: u32| {
+        let load = |v: &mut Regs, space: Space, cap: usize, a: u64, count: u32| {
             if count == 0 || !valid(a, 8 * count as u64) {
                 return;
             }
@@ -5535,13 +5674,13 @@ impl Cp {
             }
         };
         match opcode {
-            op::SET_CONTEXT_REG | op::SET_CONTEXT_REG_INDEX => set(&mut st.regs.ctx, Space::Ctx, CTX_DWORDS, p(0) & 0xFFFF),
-            op::SET_SH_REG | op::SET_SH_REG_INDEX => set(&mut st.regs.sh, Space::Sh, SH_DWORDS, p(0) & 0xFFFF),
-            op::SET_UCONFIG_REG | op::SET_UCONFIG_REG_INDEX => set(&mut st.regs.uc, Space::Uc, UC_DWORDS, p(0) & 0xFFFF),
-            op::LOAD_CONTEXT_REG_INDEX => load(&mut st.regs.ctx, Space::Ctx, CTX_DWORDS, addr64(p(0), p(1)), p(2)),
-            op::LOAD_SH_REG_INDEX => load(&mut st.regs.sh, Space::Sh, SH_DWORDS, addr64(p(0), p(1)), p(2)),
-            op::LOAD_UCONFIG_REG => load(&mut st.regs.uc, Space::Uc, UC_DWORDS, addr64(p(0), p(1)), p(2)),
-            op::INDEX_TYPE => put_reg(&mut st.regs.uc, Space::Uc, UC_DWORDS, crate::hle::libs::agc_cmd::REG_VGT_INDEX_TYPE as usize, p(0)),
+            op::SET_CONTEXT_REG | op::SET_CONTEXT_REG_INDEX => set(&mut st.regs, Space::Ctx, CTX_DWORDS, p(0) & 0xFFFF),
+            op::SET_SH_REG | op::SET_SH_REG_INDEX => set(&mut st.regs, Space::Sh, SH_DWORDS, p(0) & 0xFFFF),
+            op::SET_UCONFIG_REG | op::SET_UCONFIG_REG_INDEX => set(&mut st.regs, Space::Uc, UC_DWORDS, p(0) & 0xFFFF),
+            op::LOAD_CONTEXT_REG_INDEX => load(&mut st.regs, Space::Ctx, CTX_DWORDS, addr64(p(0), p(1)), p(2)),
+            op::LOAD_SH_REG_INDEX => load(&mut st.regs, Space::Sh, SH_DWORDS, addr64(p(0), p(1)), p(2)),
+            op::LOAD_UCONFIG_REG => load(&mut st.regs, Space::Uc, UC_DWORDS, addr64(p(0), p(1)), p(2)),
+            op::INDEX_TYPE => put_reg(&mut st.regs, Space::Uc, UC_DWORDS, crate::hle::libs::agc_cmd::REG_VGT_INDEX_TYPE as usize, p(0)),
             op::INDEX_BASE => st.index_base = addr64(p(0), p(1)),
             op::INDEX_BUFFER_SIZE => st.index_count = p(0),
             op::NUM_INSTANCES => st.num_instances = p(0).max(1),
@@ -5577,10 +5716,10 @@ impl Cp {
                     crate::hle::libs::agc::instance_offset_slot(super::shaders::ngg_addr_of(&r)).map_or(0, |s| 0x8C + s)
                 };
                 if vtx_loc != 0 {
-                    put_reg(&mut st.regs.sh, Space::Sh, SH_DWORDS, vtx_loc as usize, bv);
+                    put_reg_with_witness::<false>(&mut st.regs, Space::Sh, SH_DWORDS, vtx_loc as usize, bv);
                 }
                 if inst_loc != 0 {
-                    put_reg(&mut st.regs.sh, Space::Sh, SH_DWORDS, inst_loc as usize, si);
+                    put_reg_with_witness::<false>(&mut st.regs, Space::Sh, SH_DWORDS, inst_loc as usize, si);
                 }
             }
             op::DRAW_INDEX_INDIRECT_MULTI | op::DRAW_INDIRECT_MULTI => {
@@ -5596,7 +5735,7 @@ impl Cp {
                 if WALK_IND.with(|c| c.get()) && ind_eligible(st, opcode, p) {
                     // (The card reads the records: only the draw id is known, the last one.)
                     if id_enable && id_loc != 0 && p(3) & (1 << 30) == 0 && p(4) > 0 {
-                        put_reg(&mut st.regs.sh, Space::Sh, SH_DWORDS, id_loc as usize, p(4) - 1);
+                        put_reg_with_witness::<false>(&mut st.regs, Space::Sh, SH_DWORDS, id_loc as usize, p(4) - 1);
                     }
                     return;
                 }
@@ -5625,13 +5764,13 @@ impl Cp {
                     crate::hle::libs::agc::instance_offset_slot(super::shaders::ngg_addr_of(&r)).map_or(0, |s| 0x8C + s)
                 };
                 if vtx_loc != 0 {
-                    put_reg(&mut st.regs.sh, Space::Sh, SH_DWORDS, vtx_loc as usize, bv);
+                    put_reg_with_witness::<false>(&mut st.regs, Space::Sh, SH_DWORDS, vtx_loc as usize, bv);
                 }
                 if inst_loc != 0 {
-                    put_reg(&mut st.regs.sh, Space::Sh, SH_DWORDS, inst_loc as usize, si);
+                    put_reg_with_witness::<false>(&mut st.regs, Space::Sh, SH_DWORDS, inst_loc as usize, si);
                 }
                 if id_enable && id_loc != 0 {
-                    put_reg(&mut st.regs.sh, Space::Sh, SH_DWORDS, id_loc as usize, i);
+                    put_reg_with_witness::<false>(&mut st.regs, Space::Sh, SH_DWORDS, id_loc as usize, i);
                 }
             }
             _ => {}
@@ -6099,7 +6238,7 @@ impl Cp {
         // (`tune plan_check`: the same a register at a time.)
         let mut check = super::tune::plan_check().then(|| self.chunk_state());
         // (`tune run_cross` 2: the run holds context pushes and pops: the stack at each start.)
-        let mut stack: Vec<Vec<u32>> = if ctx { self.ctx_stack.clone() } else { Vec::new() };
+        let mut stack: Vec<ContextState> = if ctx { self.ctx_stack.clone() } else { Vec::new() };
         let mut cstack = if ctx && check.is_some() { stack.clone() } else { Vec::new() };
         for &s in &starts {
             while c < s {
@@ -6135,12 +6274,7 @@ impl Cp {
                 };
                 match regs {
                     Some((space, cap)) if n >= 2 => {
-                        let v = match space {
-                            Space::Ctx => &mut st.regs.ctx,
-                            Space::Sh => &mut st.regs.sh,
-                            Space::Uc => &mut st.regs.uc,
-                        };
-                        put_regs(v, space, cap, (f.rd(at + 4) & 0xFFFF) as usize, f, at + 8, (n - 1) as usize);
+                        put_regs(&mut st.regs, space, cap, (f.rd(at + 4) & 0xFFFF) as usize, f, at + 8, (n - 1) as usize);
                     }
                     _ if timing && matches!(opc, op::DRAW_INDIRECT | op::DRAW_INDEX_INDIRECT | op::DRAW_INDEX_INDIRECT_MULTI | op::DRAW_INDIRECT_MULTI) => {
                         let t = Instant::now();
@@ -8314,7 +8448,7 @@ impl Cp {
         // VGT_PRIMITIVE_TYPE, for the draws' baked-state registers (`want_gfx`), and the
         // context-state stack a graphics scan follows (`pop::CONTEXT_STATE`, as `walk_state`).
         let mut prim = self.reg(Space::Uc, 0x242);
-        let mut stack: Vec<Vec<u32>> = if want_gfx { self.ctx_stack.clone() } else { Vec::new() };
+        let mut stack: Vec<Vec<u32>> = if want_gfx { self.ctx_stack.iter().map(|saved| saved.words.clone()).collect() } else { Vec::new() };
         let mut cmds: Vec<AheadCmd> = Vec::new();
         // The synchronization-free run being scanned: its first command's
         // index and its commands.
@@ -8875,6 +9009,7 @@ impl Cp {
     /// for ordinary draws).
     fn clear_context(&mut self) {
         self.regs.ctx.fill(0);
+        self.regs.reset_context_validity();
         self.ctx_dirty = true;
         for &(i, val) in context_defaults() {
             self.set_reg(Space::Ctx, i, val);
@@ -8945,13 +9080,13 @@ impl Cp {
                     }
                     pop::CONTEXT_STATE if n >= 3 => match p(2) {
                         0 => walk_clear(&mut w.st),
-                        1 => w.stack.push(w.st.regs.ctx.clone()),
+                        1 => w.stack.push(w.st.regs.save_context()),
                         2 => match w.stack.pop() {
-                            Some(c) => w.st.regs.ctx = c,
+                            Some(c) => w.st.regs.restore_context(c),
                             None => return Err("context state pop without push"),
                         },
                         3 => {
-                            w.stack.push(w.st.regs.ctx.clone());
+                            w.stack.push(w.st.regs.save_context());
                             walk_clear(&mut w.st);
                         }
                         _ => return Err("unknown context state operation"),
@@ -9161,29 +9296,42 @@ impl Cp {
     /// C2-W: a state packet the open native span owns is skipped here and held in the span's record.
     /// One it does not expect hands back what the span holds, in order, and runs old with the rest.
     /// What the old core then runs inside the range is D1's (`native_span_old`): a skipped packet never gets there.
-    fn native_span_skip(&mut self, at: u64, h: u32, private: bool) -> bool {
-        use super::native_pass::direct::span::{Op, Own, census_space};
-        if at >= self.native_span.lo && !self.native_span.broken {
-            match self.native_span.own(at, h) {
-                Own::No => {}
-                Own::Yes(index) => {
-                    // (The setters census still sees the writes: it reads the record, no guest memory, no CP state.)
-                    if let Some(census) = census_space(h).and_then(|space| self.setter_packet(space)) {
-                        for write in self.native_span.writes_of(index) {
-                            if let Op::Reg { space, index, value } = *write { census.write(space, index, value); }
+    fn native_span_skip<const STREAMOUT: bool>(&mut self, at: u64, h: u32, n: u64, p: &dyn Fn(u64) -> u32) -> bool {
+        use super::native_pass::direct::span::{Fetch, Op, Own, census_space};
+        match self.native_span.own_fetch(at, Fetch { header: h, len: n, payload: p }) {
+            Own::No => {}
+            Own::Yes(index) => {
+                if STREAMOUT {
+                    for write in self.native_span.writes_of(index) {
+                        if let Op::Reg { space, index, value } = *write {
+                            super::native_pass::setters::streamout_write(space, index, Some(value));
                         }
                     }
-                    return true;
                 }
-                // The range stays open (the part ends at its next member), so the classifier sees this packet too.
-                Own::Differs => {
-                    self.native_span.break_here();
-                    let _ = C3Port::hand_back(self, false);
+                if let Some(census) = census_space(h).and_then(|space| self.setter_packet(space)) {
+                    for write in self.native_span.writes_of(index) {
+                        if let Op::Reg { space, index, value } = *write { census.write(space, index, value); }
+                    }
                 }
+                return true;
             }
+            Own::Differs => self.native_span_failed(Refusal::SpanStateDiffers),
+            Own::DrawLocation(reason) => self.native_span_failed(reason),
+            Own::Unchecked => self.native_span_failed(Refusal::PacketConsumedUnchecked),
         }
-        self.native_span_old(at, h, private);
+        self.native_span_old(at, h, (h >> 8) & 0xff == op::NOP && n >= 2 && p(0) == DS_MAGIC);
         false
+    }
+
+    fn native_span_unchecked(&mut self, at: u64) {
+        if self.native_span.unchecked(at) { self.native_span_failed(Refusal::PacketConsumedUnchecked); }
+    }
+
+    fn native_span_failed(&mut self, reason: Refusal) {
+        self.native_span.break_with(reason);
+        if !super::native_pass::packet::span_fault(self, reason) {
+            let _ = C3Port::hand_back(self, false);
+        }
     }
 
     /// C3: a chunk ends with a span open (a late hand-back): what it holds goes to the CP before the chunk's state is read.
@@ -9627,6 +9775,9 @@ impl Cp {
                 self.ps_dirty = true;
             }
             v[index as usize] = value;
+            if self.regs.track_validity {
+                self.regs.mark_written(space, index as usize, index as usize + 1);
+            }
             note_high(space, index as usize);
         }
     }
@@ -9642,6 +9793,17 @@ impl Cp {
             Space::Uc => &self.regs.uc,
         };
         v.get(index as usize).copied().unwrap_or(0)
+    }
+
+    fn checked_reg(&self, space: Space, index: u32) -> Option<u32> {
+        let bits = self.regs.valid[space as usize].get(index as usize / 64)?;
+        if bits & (1 << (index % 64)) == 0 { return None; }
+        let values = match space {
+            Space::Ctx => &self.regs.ctx,
+            Space::Sh => &self.regs.sh,
+            Space::Uc => &self.regs.uc,
+        };
+        values.get(index as usize).copied()
     }
 
     /// Register read by absolute byte address (COPY_DATA/WRITE_DATA register forms).
@@ -9751,10 +9913,17 @@ impl Cp {
             || self.past.as_ref().is_some_and(|past| overlaps(&past.pr))
     }
 
-    fn run_body<const MARKED: bool, const A7: bool>(&mut self, addr: u64, size: u32,
+    fn run_body_with_streamout<const MARKED: bool, const A7: bool>(&mut self, addr: u64, size: u32,
+        handover: Option<&mut super::native_pass::handover::Occurrence>,
+    ) {
+        let _streamout = super::native_pass::setters::streamout_scope();
+        self.run_body::<MARKED, A7, true>(addr, size, handover);
+    }
+
+    fn run_body<const MARKED: bool, const A7: bool, const STREAMOUT: bool>(&mut self, addr: u64, size: u32,
         mut handover: Option<&mut super::native_pass::handover::Occurrence>,
     ) {
-        use super::native_pass::handover::{HashError, Refusal};
+        use super::native_pass::{handover::{HashError, Refusal}, setters};
         if self.depth > 8 {
             crate::error!("gpu[{}]: indirect buffer nesting too deep at {addr:#x}", self.name);
             return;
@@ -9946,6 +10115,7 @@ impl Cp {
                     continue;
                 }
                 0 => {
+                    if STREAMOUT { setters::streamout_gap(); }
                     // Type-0: base register + (count + 1) values.
                     let n = ((h >> 16) & 0x3FFF) as u64 + 1;
                     if obs::history(obs::group::LOWER) {
@@ -10299,7 +10469,11 @@ impl Cp {
                 super::core2::rcsc::pkt_pre_serial();
                 super::native_pass::price::packet_begin(cur, n + 1, opcode, h);
             }
-            let flow = self.packet::<A7>(opcode, h, cur, n, &p, limit);
+            let flow = if STREAMOUT {
+                self.packet_with_streamout::<A7>(opcode, h, cur, n, &p, limit)
+            } else {
+                self.packet::<A7, false>(opcode, h, cur, n, &p, limit)
+            };
             if rcs_pkt {
                 let command = command || matches!(opcode, op::DRAW_INDEX_INDIRECT_MULTI | op::DRAW_INDIRECT_MULTI);
                 super::native_pass::price::packet_end(opcode, command);
@@ -10482,7 +10656,13 @@ impl Cp {
     }
 
     #[inline]
-    fn packet<const A7: bool>(&mut self, opcode: u32, h: u32, at: u64, n: u64, p: &dyn Fn(u64) -> u32, to: u64) -> Flow {
+    fn packet_with_streamout<const A7: bool>(&mut self, opcode: u32, h: u32, at: u64, n: u64, p: &dyn Fn(u64) -> u32, to: u64) -> Flow {
+        use super::native_pass::setters;
+        let _streamout = setters::streamout_packet(opcode, h, at);
+        self.packet::<A7, true>(opcode, h, at, n, p, to)
+    }
+
+    fn packet<const A7: bool, const STREAMOUT: bool>(&mut self, opcode: u32, h: u32, at: u64, n: u64, p: &dyn Fn(u64) -> u32, to: u64) -> Flow {
         let gate = super::native_pass::GATE.load(Ordering::Relaxed);
         let _native = super::native_pass::witness::begin_packet(gate, opcode, at, n + 1);
         use super::native_pass::packet::{BeginRoute, StopBefore};
@@ -10506,18 +10686,18 @@ impl Cp {
             BeginRoute::Replay => (u64::MAX, None),
         };
         if !obs::history(obs::group::LOWER) {
-            return self.oldcore_packet_body(gate, opcode, h, at, n, p, a7, c2_end, stop_before);
+            return self.oldcore_packet_body::<STREAMOUT>(gate, opcode, h, at, n, p, a7, c2_end, stop_before);
         }
         let kind = Self::observe_kind(opcode);
         let packet = obs::lower::packet(at, n + 1, h.into(), kind);
         if packet == 0 {
-            return self.oldcore_packet_body(gate, opcode, h, at, n, p, a7, c2_end, stop_before);
+            return self.oldcore_packet_body::<STREAMOUT>(gate, opcode, h, at, n, p, a7, c2_end, stop_before);
         }
         let _scope = obs::scope(packet);
         let shared = matches!(opcode, op::DRAW_INDIRECT_MULTI | op::DRAW_INDEX_INDIRECT_MULTI);
         let _timing = obs::timing::Timer::begin(packet, kind, if shared { obs::U } else { 0 }, shared);
         let operands = obs::lower::Operands::new(packet);
-        let flow = self.oldcore_packet_body(gate, opcode, h, at, n, &|i| operands.read(i, p(i)), a7, c2_end, stop_before);
+        let flow = self.oldcore_packet_body::<STREAMOUT>(gate, opcode, h, at, n, &|i| operands.read(i, p(i)), a7, c2_end, stop_before);
         match flow {
             Flow::Skip(_) => obs::lower::packet_disposition(packet, kind, obs::code::disposition::CONDITIONAL),
             Flow::Chain(base, size, _) => return Flow::Chain(base, size, packet),
@@ -10528,16 +10708,16 @@ impl Cp {
     }
 
     #[inline]
-    fn oldcore_packet_body(&mut self, gate: u32, opcode: u32, h: u32, at: u64, n: u64, p: &dyn Fn(u64) -> u32,
+    fn oldcore_packet_body<const STREAMOUT: bool>(&mut self, gate: u32, opcode: u32, h: u32, at: u64, n: u64, p: &dyn Fn(u64) -> u32,
         a7: bool, c2_end: u64, stop_before: Option<super::native_pass::packet::StopBefore>) -> Flow
     {
         let _w2_packet = if gate & super::native_pass::PACKET_WALKS != 0 {
             super::native_pass::rres_w2::packet(at, opcode)
         } else { None };
-        if gate & super::native_pass::PACKET_WALKS != 0 && at < self.native_span.hi && self.native_span_skip(at, h, opcode == op::NOP && n >= 2 && p(0) == DS_MAGIC) { return Flow::Next; }
+        if gate & super::native_pass::PACKET_WALKS != 0 && at <= self.native_span.hi && self.native_span_skip::<STREAMOUT>(at, h, n, p) { return Flow::Next; }
         let flow = if gate & super::native_pass::OLDCORE_WALKS != 0 {
-            super::native_pass::oldcore::packet(opcode, n, at, self.main_gfx, || { let flow = self.packet_body(gate, opcode, h, at, n, p, a7, c2_end); super::native_pass::oldcore::note_stop(|| (self.exec.as_ref().filter(|e| e.stopped).map(|e| e.stop_why), self.stretch_open())); flow })
-        } else { self.packet_body(gate, opcode, h, at, n, p, a7, c2_end) };
+            super::native_pass::oldcore::packet(opcode, n, at, self.main_gfx, || { let flow = self.packet_body::<STREAMOUT>(gate, opcode, h, at, n, p, a7, c2_end); super::native_pass::oldcore::note_stop(|| (self.exec.as_ref().filter(|e| e.stopped).map(|e| e.stop_why), self.stretch_open())); flow })
+        } else { self.packet_body::<STREAMOUT>(gate, opcode, h, at, n, p, a7, c2_end) };
         if c2_end != 0 && c2_end != u64::MAX && let Some(exec) = &self.exec && exec.stopped {
             super::native_pass::packet::old_attempt_stopped();
             if let Some(before) = stop_before {
@@ -10547,7 +10727,7 @@ impl Cp {
         flow
     }
 
-    fn packet_body(&mut self, gate: u32, opcode: u32, h: u32, at: u64, n: u64, p: &dyn Fn(u64) -> u32, a7: bool, c2_end: u64) -> Flow {
+    fn packet_body<const STREAMOUT: bool>(&mut self, gate: u32, opcode: u32, h: u32, at: u64, n: u64, p: &dyn Fn(u64) -> u32, a7: bool, c2_end: u64) -> Flow {
         if super::flipw::on() {
             super::flipw::set_packet(at);
         }
@@ -10587,17 +10767,20 @@ impl Cp {
                             obs::words(parent, obs::code::words::PRIVATE_OP, &[operation.into()]);
                         }
                     }
+                    if STREAMOUT && operation == pop::CONTEXT_STATE {
+                        super::native_pass::setters::streamout_gap();
+                    }
                     return self.private(operation, at, n - 2, &|i| p(2 + i));
                 }
             }
-            op::SET_CONTEXT_REG | op::SET_CONTEXT_REG_INDEX => self.set_range(Space::Ctx, p(0) & 0xFFFF, n, p),
-            op::SET_SH_REG | op::SET_SH_REG_INDEX => self.set_range(Space::Sh, p(0) & 0xFFFF, n, p),
-            op::SET_UCONFIG_REG | op::SET_UCONFIG_REG_INDEX => self.set_range(Space::Uc, p(0) & 0xFFFF, n, p),
+            op::SET_CONTEXT_REG | op::SET_CONTEXT_REG_INDEX => self.set_range::<STREAMOUT>(Space::Ctx, p(0) & 0xFFFF, n, p),
+            op::SET_SH_REG | op::SET_SH_REG_INDEX => self.set_range::<false>(Space::Sh, p(0) & 0xFFFF, n, p),
+            op::SET_UCONFIG_REG | op::SET_UCONFIG_REG_INDEX => self.set_range::<false>(Space::Uc, p(0) & 0xFFFF, n, p),
             op::SET_CONFIG_REG => self.note("SET_CONFIG_REG ignored"),
             op::SET_SH_REG_OFFSET => self.note("SET_SH_REG_OFFSET ignored"),
-            op::LOAD_CONTEXT_REG_INDEX => self.load_pairs(Space::Ctx, addr64(p(0), p(1)), p(2)),
-            op::LOAD_SH_REG_INDEX => self.load_pairs(Space::Sh, addr64(p(0), p(1)), p(2)),
-            op::LOAD_UCONFIG_REG => self.load_pairs(Space::Uc, addr64(p(0), p(1)), p(2)),
+            op::LOAD_CONTEXT_REG_INDEX => self.load_pairs::<STREAMOUT>(Space::Ctx, addr64(p(0), p(1)), p(2)),
+            op::LOAD_SH_REG_INDEX => self.load_pairs::<false>(Space::Sh, addr64(p(0), p(1)), p(2)),
+            op::LOAD_UCONFIG_REG => self.load_pairs::<false>(Space::Uc, addr64(p(0), p(1)), p(2)),
             op::CLEAR_STATE => self.clear_context(),
             op::CONTEXT_CONTROL => {}
             op::PFP_SYNC_ME => obs::execution::note_disposition(obs::code::kind::SIDE_EFFECT, obs::code::disposition::NO_OP),
@@ -10650,7 +10833,8 @@ impl Cp {
                 if c2_end == u64::MAX { return Flow::Next; }
                 if c2_end != 0 {
                     use super::native_pass::direct::part::RuntimeRoute;
-                    match super::native_pass::packet::issue_native(at, c2_end, !self.main_gfx, (self.chunk_cmds == 0, self as &mut dyn C3Port)) {
+                    let fetch = super::native_pass::direct::span::Fetch { header: h, len: n, payload: p };
+                    match super::native_pass::packet::issue_native(at, c2_end, !self.main_gfx, (self.chunk_cmds == 0, self as &mut dyn C3Port, fetch)) {
                         RuntimeRoute::Old => self.native_span.note_old_draw(at),
                         RuntimeRoute::Issued => {
                             super::native_pass::packet::c2_given_up();
@@ -10660,6 +10844,9 @@ impl Cp {
                         _ => return Flow::Next,
                     }
                 }
+                let _keymap_old = if gate & super::native_pass::PACKET_WALKS != 0 {
+                    super::native_pass::packet::begin_keymap_old(at, opcode == op::DRAW_INDEX_INDIRECT && n == 4)
+                } else { None };
                 match opcode {
                     op::DRAW_INDIRECT => ia(IA_PK),
                     op::DRAW_INDEX_INDIRECT => ia(IA_PK + 1),
@@ -11078,15 +11265,15 @@ impl Cp {
             // acquire (titles synchronize with those or RELEASE_MEM first).
             op::WRITE_DATA => {
                 Self::stamp_writer(at, opcode);
-                self.write_data(n, p);
+                self.write_data::<STREAMOUT>(n, p);
             }
             op::COPY_DATA => {
                 Self::stamp_writer(at, opcode);
-                self.copy_data(p);
+                self.copy_data::<STREAMOUT>(p);
             }
             op::DMA_DATA => {
                 Self::stamp_writer(at, opcode);
-                self.dma_data(p);
+                self.dma_data::<STREAMOUT>(p);
             }
             op::RELEASE_MEM => {
                 Self::stamp_writer(at, opcode);
@@ -11167,10 +11354,13 @@ impl Cp {
         Flow::Next
     }
 
-    fn set_range(&mut self, space: Space, first: u32, n: u64, p: &dyn Fn(u64) -> u32) {
+    fn set_range<const STREAMOUT: bool>(&mut self, space: Space, first: u32, n: u64, p: &dyn Fn(u64) -> u32) {
         let Some(census) = self.setter_packet(space) else {
             for i in 1..n {
-                self.set_reg(space, first + (i - 1) as u32, p(i));
+                let register = first + (i - 1) as u32;
+                let value = p(i);
+                self.set_reg(space, register, value);
+                if STREAMOUT { super::native_pass::setters::streamout_write(space, register, Some(value)); }
             }
             return;
         };
@@ -11179,6 +11369,7 @@ impl Cp {
             let value = p(i);
             census.write(space, register, value);
             self.set_reg(space, register, value);
+            if STREAMOUT { super::native_pass::setters::streamout_write(space, register, Some(value)); }
         }
     }
 
@@ -11189,11 +11380,12 @@ impl Cp {
     }
 
     /// Our indirect register packets: memory holds `n` {offset, value} pairs.
-    fn load_pairs(&mut self, space: Space, a: u64, n: u32) {
+    fn load_pairs<const STREAMOUT: bool>(&mut self, space: Space, a: u64, n: u32) {
         if n == 0 {
             return;
         }
         if !valid(a, 8 * n as u64) {
+            if STREAMOUT { super::native_pass::setters::streamout_gap(); }
             crate::error!("gpu[{}]: register pairs at {a:#x} ({n}) outside guest memory", self.name);
             return;
         }
@@ -11206,7 +11398,9 @@ impl Cp {
         let Some(census) = self.setter_packet(space) else {
             for i in 0..n as u64 {
                 let (o, v) = unsafe { (rd32(a + 8 * i), rd32(a + 8 * i + 4)) };
-                self.set_reg(space, o & 0xFFFF, v);
+                let register = o & 0xFFFF;
+                self.set_reg(space, register, v);
+                if STREAMOUT { super::native_pass::setters::streamout_write(space, register, None); }
             }
             return;
         };
@@ -11215,12 +11409,13 @@ impl Cp {
             let register = o & 0xFFFF;
             census.write(space, register, v);
             self.set_reg(space, register, v);
+            if STREAMOUT { super::native_pass::setters::streamout_write(space, register, None); }
         }
     }
 
     #[cfg(test)]
     pub(in crate::gpu) fn load_context_pairs_fixture(&mut self, address: u64) {
-        self.load_pairs(Space::Ctx, address, 1);
+        self.load_pairs::<false>(Space::Ctx, address, 1);
     }
 
     fn stamp_writer(at: u64, opcode: u32) {
@@ -11229,7 +11424,7 @@ impl Cp {
         if epoch != 0 { pw::record_writer(epoch, at, opcode); }
     }
 
-    fn write_data(&mut self, n: u64, p: &dyn Fn(u64) -> u32) {
+    fn write_data<const STREAMOUT: bool>(&mut self, n: u64, p: &dyn Fn(u64) -> u32) {
         let c = p(0);
         let dst = (c >> 8) & 0xF;
         let no_incr = (c >> 16) & 1 != 0;
@@ -11332,7 +11527,9 @@ impl Cp {
                 let census = self.setter_packet(Space::Ctx);
                 for i in 0..count {
                     let r = (a as u32).wrapping_add(if no_incr { 0 } else { 4 * i as u32 });
-                    self.write_reg_addr(r, p(3 + i), census.as_ref());
+                    let value = p(3 + i);
+                    self.write_reg_addr(r, value, census.as_ref());
+                    if STREAMOUT { super::native_pass::setters::streamout_address(r, Some(value)); }
                 }
             }
             _ => {
@@ -11357,14 +11554,16 @@ impl Cp {
         self.set_reg(space, index, v);
     }
 
-    fn copy_data(&mut self, p: &dyn Fn(u64) -> u32) {
+    fn copy_data<const STREAMOUT: bool>(&mut self, p: &dyn Fn(u64) -> u32) {
         let c = p(0);
         let src = c & 0xF;
         let dst = (c >> 8) & 0xF;
         let wide = (c >> 16) & 1 != 0;
         let src_v = addr64(p(1), p(2));
         let dst_a = addr64(p(3), p(4));
+        if STREAMOUT && dst == 0 && wide { super::native_pass::setters::streamout_gap(); }
         if matches!(src, 1 | 2) && !valid(src_v, 8) {
+            if STREAMOUT && dst == 0 { super::native_pass::setters::streamout_address(dst_a as u32, None); }
             crate::error!("gpu[{}]: COPY_DATA from {src_v:#x} outside guest memory", self.name);
             return;
         }
@@ -11417,6 +11616,9 @@ impl Cp {
                 }
                 let census = self.setter_packet(Space::Ctx);
                 self.write_reg_addr(dst_a as u32, v as u32, census.as_ref());
+                if STREAMOUT {
+                    super::native_pass::setters::streamout_address(dst_a as u32, (src == 5).then_some(v as u32));
+                }
             }
             _ => {
                 obs::execution::note_disposition(obs::code::kind::SIDE_EFFECT, obs::code::disposition::UNSUPPORTED);
@@ -11425,7 +11627,7 @@ impl Cp {
         }
     }
 
-    fn dma_data(&mut self, p: &dyn Fn(u64) -> u32) {
+    fn dma_data<const STREAMOUT: bool>(&mut self, p: &dyn Fn(u64) -> u32) {
         let c1 = p(0);
         let c6 = p(5);
         let src_sel = (c1 >> 29) & 3;
@@ -11441,6 +11643,7 @@ impl Cp {
             return;
         }
         if dst_sel == 1 || das {
+            if STREAMOUT && das { super::native_pass::setters::streamout_gap(); }
             self.note("DMA_DATA to GDS/registers ignored");
             return;
         }
@@ -12305,22 +12508,25 @@ impl Cp {
             pop::WORKLOADS_ACTIVE | pop::WORKLOAD_COMPLETE => {}
             pop::CONTEXT_STATE => match a(0) {
                 0 => self.clear_context(),
-                1 => self.ctx_stack.push(self.regs.ctx.clone()),
+                1 => self.ctx_stack.push(self.regs.save_context()),
                 2 => match self.ctx_stack.pop() {
                     Some(c) => {
-                        self.regs.ctx = c;
+                        self.regs.restore_context(c);
                         self.ctx_dirty = true;
                     }
                     None => crate::warn!("gpu[{}]: context state pop without push at {at:#x}", self.name),
                 },
                 3 => {
-                    self.ctx_stack.push(self.regs.ctx.clone());
+                    self.ctx_stack.push(self.regs.save_context());
                     self.clear_context();
                 }
                 other => crate::warn!("gpu[{}]: unknown context state operation {other}", self.name),
             },
             pop::ACB_RESET => {
                 self.regs.sh.fill(0);
+                if self.regs.track_validity {
+                    self.regs.mark_written(Space::Sh, 0, SH_DWORDS);
+                }
             }
             pop::PUSH_MARKER | pop::SET_MARKER => {
                 let mut bytes = Vec::new();
@@ -13370,9 +13576,9 @@ impl Cp {
 
     fn core2_walk_reg(st: &mut ChunkState, r: u32, v: u32) {
         match r {
-            0x28000..=0x2FFFF => put_reg(&mut st.regs.ctx, Space::Ctx, CTX_DWORDS, ((r - CTX_BASE) / 4) as usize, v),
-            0xB000..=0xBFFF => put_reg(&mut st.regs.sh, Space::Sh, SH_DWORDS, ((r - SH_BASE) / 4) as usize, v),
-            0x30000..=0x3FFFF => put_reg(&mut st.regs.uc, Space::Uc, UC_DWORDS, ((r - UC_BASE) / 4) as usize, v),
+            0x28000..=0x2FFFF => put_reg(&mut st.regs, Space::Ctx, CTX_DWORDS, ((r - CTX_BASE) / 4) as usize, v),
+            0xB000..=0xBFFF => put_reg(&mut st.regs, Space::Sh, SH_DWORDS, ((r - SH_BASE) / 4) as usize, v),
+            0x30000..=0x3FFFF => put_reg(&mut st.regs, Space::Uc, UC_DWORDS, ((r - UC_BASE) / 4) as usize, v),
             _ if r < 0x10000 => Self::core2_walk_reg(st, r * 4, v),
             _ => {}
         }
@@ -14087,7 +14293,7 @@ mod tests {
 
     fn t8_feed(cp: &mut Cp, gate: u32, at: u64, header: u32, payload: &[u32]) {
         let p = |i: u64| payload[i as usize];
-        let flow = cp.oldcore_packet_body(gate, (header >> 8) & 0xff, header, at, payload.len() as u64, &p, false, 0, None);
+        let flow = cp.oldcore_packet_body::<false>(gate, (header >> 8) & 0xff, header, at, payload.len() as u64, &p, false, 0, None);
         assert!(matches!(flow, Flow::Next));
     }
 
@@ -14291,7 +14497,7 @@ mod tests {
     /// A packet through the old core's body, as the packet loop hands it over.
     fn feed(cp: &mut Cp, gate: u32, at: u64, code: u32, payload: &[u32]) -> Flow {
         let h = 3 << 30 | (payload.len() as u32 - 1) << 16 | code << 8;
-        cp.oldcore_packet_body(gate, code, h, at, payload.len() as u64, &|i| payload[i as usize], false, 0, None)
+        cp.oldcore_packet_body::<false>(gate, code, h, at, payload.len() as u64, &|i| payload[i as usize], false, 0, None)
     }
 
     /// The state packets of a part's span, one after another from 0x1014: SH 0x90, INDEX_BASE, context 0x205.
@@ -14660,12 +14866,77 @@ mod tests {
         assert_eq!(dst, [1, 2, 3, 0, 0, 0, 7, 7]);
         // Writes to a snapshot grow it and raise the mark; beyond the file
         // they are ignored.
-        let mut v = vec![1u32, 2];
+        let mut v = Regs { sh: vec![1, 2], ..Regs::new() };
         put_reg(&mut v, Space::Sh, 4, 3, 9);
-        assert_eq!(v, [1, 2, 0, 9]);
+        assert_eq!(v.sh, [1, 2, 0, 9]);
         assert!(high(Space::Sh, SH_DWORDS) >= 4);
         put_reg(&mut v, Space::Sh, 4, 4, 5);
-        assert_eq!(v.len(), 4);
+        assert_eq!(v.sh.len(), 4);
+    }
+
+    #[test]
+    fn c2w35_unprepared_has_no_register_validity() {
+        use crate::gpu::native_pass::direct::part::StateWord;
+
+        let mut cp = Cp::new("c2w35-unprepared", false);
+        assert_eq!(cp.regs.track_validity, crate::gpu::native_pass::requested_at_boot());
+        cp.regs.track_validity = false;
+        cp.private(pop::ACB_RESET, 0, 0, &|_| 0);
+        cp.set_reg(Space::Ctx, 0x1000, 5);
+        put_reg(&mut cp.regs, Space::Sh, SH_DWORDS, 65, 4);
+        put_reg_with_witness::<false>(&mut cp.regs, Space::Sh, SH_DWORDS, 65, 7);
+        let fetch = Fetched { base: 0x1000, words: vec![0, 3], live: false, checked: true, fence_epoch: None };
+        put_regs(&mut cp.regs, Space::Uc, UC_DWORDS, 127, &fetch, 0x1000, 2);
+        assert_eq!(cp.reg(Space::Sh, 65), 7);
+        assert_eq!(cp.reg(Space::Uc, 128), 3);
+
+        let saved = cp.regs.save_context();
+        assert!(saved.valid.is_empty());
+        assert_eq!(saved.valid.capacity(), 0);
+        cp.clear_context();
+        assert!(cp.regs.valid.iter().all(|bits| bits.is_empty() && bits.capacity() == 0));
+        cp.regs.restore_context(saved);
+        assert_eq!(cp.reg(Space::Ctx, 0x1000), 5);
+        let snapshot = cp.chunk_state();
+        cp.set_chunk_state(&snapshot);
+        for regs in [&cp.regs, &snapshot.regs] {
+            assert!(regs.valid.iter().all(|bits| bits.is_empty() && bits.capacity() == 0));
+        }
+
+        for (space, index) in [(Space::Ctx, 0x1000), (Space::Sh, 65), (Space::Uc, 128), (Space::Sh, 64)] {
+            assert_eq!(C3Port::checked_state_word(&mut cp, 0, StateWord::Register(space, index)), None);
+        }
+    }
+
+    #[test]
+    fn c2w35_witness_distinguishes_padding_and_written_zero() {
+        let mut cp = Cp::new("c2w35-validity", false);
+        cp.regs.track_validity = true;
+        assert_eq!(cp.reg(Space::Sh, 65), 0);
+        assert_eq!(cp.checked_reg(Space::Sh, 65), None);
+        cp.set_reg(Space::Sh, 65, 0);
+        assert_eq!(cp.checked_reg(Space::Sh, 65), Some(0));
+        assert_eq!(cp.checked_reg(Space::Sh, 64), None);
+
+        let mut snapshot = cp.chunk_state();
+        let fetch = Fetched { base: 0x1000, words: vec![0, 3], live: false, checked: true, fence_epoch: None };
+        put_regs(&mut snapshot.regs, Space::Sh, SH_DWORDS, 127, &fetch, 0x1000, 2);
+        cp.set_reg(Space::Sh, 126, 4);
+        cp.set_chunk_state(&snapshot);
+        assert_eq!(cp.checked_reg(Space::Sh, 126), None);
+        assert_eq!(cp.checked_reg(Space::Sh, 127), Some(0));
+        assert_eq!(cp.checked_reg(Space::Sh, 128), Some(3));
+
+        put_reg_with_witness::<false>(&mut cp.regs, Space::Sh, SH_DWORDS, 128, 6);
+        assert_eq!(cp.reg(Space::Sh, 128), 6);
+        assert_eq!(cp.checked_reg(Space::Sh, 128), None);
+
+        cp.set_reg(Space::Ctx, 0x1000, 5);
+        let saved = cp.regs.save_context();
+        cp.clear_context();
+        assert_eq!(cp.checked_reg(Space::Ctx, 0x1000), None);
+        cp.regs.restore_context(saved);
+        assert_eq!(cp.checked_reg(Space::Ctx, 0x1000), Some(5));
     }
 
     #[test]
@@ -14673,17 +14944,18 @@ mod tests {
         // A SET_*_REG payload at 0x1000 (fetched): registers 3.. get 10, 11,
         // 12; a range past the file's end stops at it.
         let f = Fetched { base: 0x1000, words: vec![10, 11, 12, 13, 14], live: false, checked: false, fence_epoch: None };
-        let mut a = vec![7u32; 2];
+        let mut a = Regs { ctx: vec![7; 2], track_validity: true, ..Regs::new() };
         put_regs(&mut a, Space::Ctx, 64, 3, &f, 0x1000, 3);
-        let mut b = vec![7u32; 2];
+        let mut b = Regs { ctx: vec![7; 2], track_validity: true, ..Regs::new() };
         for j in 0..3 {
             put_reg(&mut b, Space::Ctx, 64, 3 + j, 10 + j as u32);
         }
-        assert_eq!(a, b);
-        assert_eq!(a, [7, 7, 0, 10, 11, 12]);
-        let mut c = Vec::new();
+        assert_eq!(a.ctx, b.ctx);
+        assert_eq!(a.valid, b.valid);
+        assert_eq!(a.ctx, [7, 7, 0, 10, 11, 12]);
+        let mut c = Regs { ctx: Vec::new(), ..Regs::new() };
         put_regs(&mut c, Space::Ctx, 5, 3, &f, 0x1004, 4);
-        assert_eq!(c, [0, 0, 0, 11, 12]);
+        assert_eq!(c.ctx, [0, 0, 0, 11, 12]);
         assert_eq!(f.slice(0x1008, 3), Some(&[12u32, 13, 14][..]));
         assert_eq!(f.slice(0x1010, 2), None, "straddles the fetched words");
     }

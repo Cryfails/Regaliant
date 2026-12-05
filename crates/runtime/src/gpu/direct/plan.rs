@@ -452,8 +452,40 @@ pub(in crate::gpu::native_pass) fn lower(
     // A store the recipe cannot place counts like a written resource: unknown is never "no write".
     let unproven = |stage: &LoweredStage| !stage.stores.is_some_and(StoreKinds::no_address_stores);
     let writes_resource = written_resource || unproven(&vertex) || pixel.as_ref().is_some_and(|(stage, _)| unproven(stage));
+    let start = std::time::Instant::now();
     let writes = pair_writes(&vertex, pixel.as_ref().map(|(stage, _)| stage));
+    PAIR_WRITES_COST.record(start.elapsed());
     Ok(Lowered { vertex, pixel, writes_resource, writes })
+}
+
+/// Information: what building PairWrites costs at store load (once per lowered pair, never per draw).
+pub(in crate::gpu::native_pass) static PAIR_WRITES_COST: LoadCost = LoadCost::new();
+
+pub(in crate::gpu::native_pass) struct LoadCost {
+    count: std::sync::atomic::AtomicU64,
+    total_ns: std::sync::atomic::AtomicU64,
+    max_ns: std::sync::atomic::AtomicU64,
+}
+
+impl LoadCost {
+    const fn new() -> Self {
+        use std::sync::atomic::AtomicU64;
+        Self { count: AtomicU64::new(0), total_ns: AtomicU64::new(0), max_ns: AtomicU64::new(0) }
+    }
+
+    fn record(&self, took: std::time::Duration) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let ns = u64::try_from(took.as_nanos()).unwrap_or(u64::MAX);
+        self.count.fetch_add(1, Relaxed);
+        self.total_ns.fetch_add(ns, Relaxed);
+        self.max_ns.fetch_max(ns, Relaxed);
+    }
+
+    pub(in crate::gpu::native_pass) fn row(&self) -> String {
+        use std::sync::atomic::Ordering::Relaxed;
+        format!("A7 PAIR_WRITES_COST pairs={} total_ns={} max_ns={}",
+            self.count.load(Relaxed), self.total_ns.load(Relaxed), self.max_ns.load(Relaxed))
+    }
 }
 
 /// Whether the stage reads user word `inst_loc - GS_USER_DATA`, as the old arm's
@@ -552,6 +584,15 @@ pub(in crate::gpu::native_pass) const fn run_ops(_d_run: usize) -> usize {
 mod tests {
     use super::*;
     use super::super::store::kinds;
+
+    #[test]
+    fn pair_writes_cost_row_counts_each_build_and_keeps_the_maximum() {
+        let cost = LoadCost::new();
+        assert_eq!(cost.row(), "A7 PAIR_WRITES_COST pairs=0 total_ns=0 max_ns=0");
+        cost.record(std::time::Duration::from_nanos(70));
+        cost.record(std::time::Duration::from_nanos(30));
+        assert_eq!(cost.row(), "A7 PAIR_WRITES_COST pairs=2 total_ns=100 max_ns=70");
+    }
 
     fn spec(stage: char, user: u16) -> Spec {
         let mut spec = super::super::store::tests::sample().vs.key_spec().unwrap();

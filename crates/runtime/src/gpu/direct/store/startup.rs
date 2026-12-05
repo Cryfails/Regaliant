@@ -276,6 +276,7 @@ impl NativeStore {
         crate::info!("A7 STORE_PLAN_CAP rows={}/{MAX_ARENA_ROWS} stage_rows={stage_rows}/{}", store.recipes.len(), recipe::MAX_ROWS);
         let lowered = store.lowered.iter().filter(|result| result.is_ok()).count();
         crate::info!("A7 STORE_LOWERED ok={lowered} refused={}", store.lowered.len() - lowered);
+        crate::info!("{}", super::super::plan::PAIR_WRITES_COST.row());
         Some(store)
     }
 

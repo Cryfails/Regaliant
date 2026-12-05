@@ -3424,11 +3424,13 @@ mod tests {
         local.states = vec![Ok(PendingState::Sources(state_input()))];
         let globals = port.globals;
         let opened = local.claim_part(&mut port, TAG, FAMILY, 0..2, Box::new(Fake::new(false, Default::default())), globals, [true, false], true);
-        assert!(matches!(opened, Open::Refused(Refusal::PrimitiveTypeUnread)));
+        assert!(matches!(opened, Open::Refused(Refusal::WitnessAbsent)));
         assert_eq!(port.count("claim_rendering"), 0);
         assert_eq!(local.room[ROOM_WITNESS_READS], 3);
         assert_eq!(local.room[ROOM_WITNESS_DIFFERS], 0);
-        assert_counted_open_refusal(&mut local, Refusal::PrimitiveTypeUnread);
+        assert_eq!(local.first_state_fault, witness_fault(0, Register(Uc, 0x242), Refusal::PrimitiveTypeUnread));
+        assert_eq!(local.first_word_fault, witness_fault(2, Register(Uc, 0x242), Refusal::WitnessAbsent));
+        assert_counted_open_refusal(&mut local, Refusal::WitnessAbsent);
 
         let first = state_input();
         let next = StateInput { boundary: 0x2000, ..state_input() };

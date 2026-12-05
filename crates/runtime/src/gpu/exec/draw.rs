@@ -5779,7 +5779,7 @@ impl Exec {
             let t = r.table.add(rdna::translate::BATCH_DRAW_ENTRY_DWORDS as usize * n);
             t.write((items[0] / 4) as u32);
             t.add(1).write((items[1] / 4) as u32);
-            DrawRun::accept_append(&mut r.n, r.count, a.a7, r.a7);
+            DrawRun::accept_append(&mut r.n, r.count, a.a7, r.a7, || (self.race_id, self.batch_count));
         }
         if r.seq != 0 {
             run_log_note(r.seq, a, first, base_vertex, r.n - 1);

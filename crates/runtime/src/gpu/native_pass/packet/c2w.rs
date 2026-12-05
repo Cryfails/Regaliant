@@ -19,6 +19,7 @@ use crate::gpu::vk::defer;
 use std::ops::Range;
 
 mod prepare;
+pub(crate) mod targets;
 
 pub(super) struct Part<'a> {
     pub(super) tag: Tag,
@@ -330,10 +331,12 @@ pub(super) struct SealRecord {
     open: OpenEvidence,
     pub(super) need: SealNeed,
     packets: Option<Arc<span::PacketSeal>>,
+    targets: Result<Arc<targets::Targets>, targets::TargetRefusal>,
 }
 
 impl Default for SealRecord {
-    fn default() -> Self { Self { open: OpenEvidence::default(), need: SealNeed::NONE, packets: None } }
+    fn default() -> Self { Self { open: OpenEvidence::default(), need: SealNeed::NONE, packets: None,
+        targets: Err(targets::TargetRefusal::TargetRecordUnread) } }
 }
 
 // The armed score owns one row per packet slot. A batch already retains its
@@ -399,8 +402,9 @@ fn generation(walk: &Walk) -> (u64, u64, u64) { (walk.epoch, walk.producer, walk
 
 pub(super) fn seal_packets(score: Option<&c3::Score>, id: usize, walk: &Walk, words: Vec<u32>) {
     if let Some(table) = score.and_then(|score| score.seals.get()) {
-        table.0[id].write().packets =
-            span::PacketSeal::new(generation(walk), walk.bounds.cursor, walk.span_end, words).map(Arc::new);
+        let mut seal = table.0[id].write();
+        seal.packets = span::PacketSeal::new(generation(walk), walk.bounds.cursor, walk.span_end, words).map(Arc::new);
+        seal.targets = targets::draw_targets(walk, seal.open.bind.as_deref(), seal.packets.as_deref()).map(Arc::new);
     }
 }
 

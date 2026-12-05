@@ -424,6 +424,12 @@ pub(in crate::gpu) trait Proofs {
     fn inherited(&self, _: Occurrence, _: Content) -> Verdict<()> {
         Err(Cause::Snapshot.into())
     }
+    /// SW. An entry whose pass has no record yet, but whose construction is sealed (root and children) and whose
+    /// writes were walked from the game's own words: those writes, and whether the words hold a draw or a dispatch.
+    /// Only a complete walk is returned; an unwalked entry has none, and its writes are unknown.
+    fn sealed_writes(&self, _: Occurrence) -> Option<(&[Range<u64>], bool)> {
+        None
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -700,6 +706,12 @@ impl Armed {
 
     pub(in crate::gpu) fn possible_unlisted(&self) -> bool {
         active(self.epoch) && self.possible_unlisted.load(Acquire)
+    }
+
+    /// Tests read whether UE published the epoch's writes as unknown.
+    #[cfg(test)]
+    pub(in crate::gpu) fn writes_poisoned(&self) -> bool {
+        self.unknown_writes.load(Acquire)
     }
 }
 
@@ -1440,12 +1452,23 @@ impl Submission {
                 .content
                 .is_some_and(|content| check_content(proofs, content).is_ok());
         let unknown_before = self.record.armed.unknown_writes.load(Acquire);
+        // No record for the entry: nothing of UE's own scan is execution-covered. A sealed construction's writes
+        // that SW walked from the game's words are known all the same, as for any other refused entry.
+        let sealed = if known || receipt.is_ok() { None } else { proofs.sealed_writes(entry.occurrence) };
         if known && state.writes.len() + plan.writes.len() <= WRITE_RANGES {
             self.budget.visit(plan.writes.len())?;
             state
                 .writes
                 .extend_from_slice(&self.writes[plan.writes.clone()]);
             if plan.draws && receipt.is_err() && active(self.record.armed.epoch) {
+                self.record.armed.possible_unlisted.store(true, Release);
+            }
+        } else if let Some((writes, draws)) = sealed
+            && state.writes.len() + writes.len() <= WRITE_RANGES
+        {
+            self.budget.visit(writes.len())?;
+            state.writes.extend_from_slice(writes);
+            if draws && active(self.record.armed.epoch) {
                 self.record.armed.possible_unlisted.store(true, Release);
             }
         } else {

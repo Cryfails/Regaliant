@@ -1699,6 +1699,11 @@ struct EntryResult {
     shadow: Option<Shadow>,
     /// The construction the entry ran, kept by prepare for `apply_walks` (the getter's first use), if it has one.
     claim: Option<sw::life::Claim>,
+    /// The entry was refused as `clip_stamp_unmapped_entry` only because its pass has no record yet: it holds the
+    /// submission claim of a construction that was sealed from the game's own words (root and children). Its words
+    /// are as readable as any refused entry's, so its writes are walked like theirs. Every other unmapped entry (no
+    /// construction at its base, an empty or overflowing span, a child with no construction) stays unproven.
+    record_missing: bool,
 }
 
 /// What the packets of an entry that was not folded write.
@@ -1787,7 +1792,7 @@ pub(in crate::gpu) fn prepare_call(queue: u32, buffers: &[(u64, u32)], call: Gam
             let mut scratch = scratch.borrow_mut();
             buffers.iter().map(|&(base, words)| EntryResult {
                 map_gen: 0, outcome: Err(StampRefusal::Unapplied), shadow: Some(entry_writes(base, words, &mut scratch)),
-                claim: None,
+                claim: None, record_missing: false,
             }).collect::<Vec<_>>()
         });
         bump(COMPUTE_ENTRIES, buffers.len() as u64);
@@ -1816,7 +1821,7 @@ pub(in crate::gpu) fn prepare_call(queue: u32, buffers: &[(u64, u32)], call: Gam
 }
 
 fn refuse(map_gen: u64, reason: StampRefusal) -> EntryResult {
-    EntryResult { map_gen, outcome: Err(reason), shadow: None, claim: None }
+    EntryResult { map_gen, outcome: Err(reason), shadow: None, claim: None, record_missing: false }
 }
 
 /// The memory the packets of the entry at `base` (`words` dwords) write, from a raw walk of its headers
@@ -1942,11 +1947,14 @@ fn prepare_entry(table: &'static Table, base: u64, words: u32, scratch: &mut Scr
     if !won { return EntryResult { claim, ..refuse(first_gen, StampRefusal::Resubmitted) }; }
     for attempt in 0..RETRIES {
         let map_gen = MAP_GEN.load(Acquire);
+        sw::clear_record_missing();
         match fold_entry(slot, generation, base, end, map_gen, scratch, false, true) {
             Err(StampRefusal::Mapping) if attempt + 1 != RETRIES => continue,
             outcome => {
                 if AUDIT.load(Relaxed) && outcome.is_ok() { audit_entry(slot, generation, base, end, map_gen, scratch, &outcome); }
-                return EntryResult { map_gen, outcome, shadow: None, claim };
+                let record_missing = sw::record_missing()
+                    && matches!(outcome, Err(StampRefusal::UnmappedEntry)) && claim.as_ref().is_some_and(sw::life::Claim::won);
+                return EntryResult { map_gen, outcome, shadow: None, claim, record_missing };
             }
         }
     }
@@ -2670,7 +2678,10 @@ fn fold_entries(fold: &mut Fold, sequence: u64, prepared: &Prepared) -> Vec<Reso
             }
             Err(reason) => {
                 // The refused entry still runs: its writes count from here, or are unknown.
-                if *reason == StampRefusal::UnmappedEntry && prepared.sw.is_some() {
+                // A record-less entry of a sealed construction whose writes were walked is no unproved write: only
+                // a shadow that could not be walked (Unknown) poisons the epoch.
+                let walked = entry.record_missing && matches!(entry.shadow, Some(Shadow::Known(..)));
+                if *reason == StampRefusal::UnmappedEntry && prepared.sw.is_some() && !walked {
                     ue::record_unproved_writes(prepared.epoch);
                 }
                 let shadow = if *reason == StampRefusal::UnmappedEntry && prepared.sw.is_none() {

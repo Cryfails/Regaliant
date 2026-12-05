@@ -257,27 +257,6 @@ fn the_getter_reaches_root_and_child_with_the_fixture_off_and_no_record() {
     });
 }
 
-/// What the production flow does today with a hooked pair in the root and no record. Not a wish: the record-less fold
-/// refuses `clip_stamp_unmapped_entry` (F1), and `fold_entries` then publishes the epoch's writes as unknown
-/// (stamp.rs `ue::record_unproved_writes`), which every title-side answer refuses by name.
-#[test]
-fn today_a_record_less_unmapped_refusal_makes_the_epoch_writes_unknown() {
-    rig(|rig| {
-        let root = rig.cb(0);
-        let mut block = root.open(rig);
-        root.pair(&mut block, 0x204, CLIP, true);
-        root.draw();
-        let prepared = rig.prepare(&[&root]);
-        assert_eq!(prepared.entries[0].outcome.as_ref().err(), Some(&StampRefusal::UnmappedEntry));
-        assert!(!writes_unknown(E));
-        apply_walks(1, &prepared, &|_| {});
-        assert!(writes_unknown(E));
-        assert_eq!(root_of(&root, 1).err(), Some(StampRefusal::WritesUnknown));
-        // The title's own journal has no failure from it (F1): only the epoch is poisoned.
-        assert_eq!(generation(root.cb).failure.load(Acquire), 0);
-    });
-}
-
 #[test]
 fn a_loser_that_applies_first_refuses_the_winner_and_itself() {
     rig(|rig| {
@@ -612,4 +591,132 @@ fn off_is_zero_work_and_every_getter_is_unapplied() {
         assert_eq!(WORK.get(), [0; 6], "the getter or the claims did work with the stamp off");
         assert_eq!(ue::serial::touched(), 0);
     });
+}
+
+/// A root with a hooked pair (the title's helper stored it and the hook fired) and a draw: with no record the fold
+/// refuses it as the missing history (`clip_stamp_unmapped_entry`, F1).
+fn hooked_root(rig: &Rig, k: u64) -> Cb {
+    let root = rig.cb(k);
+    let mut block = root.open(rig);
+    root.pair(&mut block, 0x204, CLIP, true);
+    root.draw();
+    root
+}
+
+#[test]
+fn a_record_less_sealed_root_folds_its_known_writes_and_the_next_root_gets_its_getter() {
+    rig(|rig| {
+        let root = hooked_root(rig, 0);
+        let first = rig.prepare(&[&root]);
+        assert_eq!(first.entries[0].outcome.as_ref().err(), Some(&StampRefusal::UnmappedEntry));
+        // Its words are the game's own and were all read: the writes are known (a draw, no memory write).
+        assert!(matches!(&first.entries[0].shadow, Some(Shadow::Known(writes, true)) if writes.is_empty()));
+        apply_walks(1, &first, &|_| {});
+        assert!(!writes_unknown(E));
+        assert!(!ue::report_epoch(E).unwrap().writes_poisoned());
+        assert!(root_of(&root, 1).is_ok());
+        // The next root, in the same epoch, is not refused for the first one.
+        let second = submitted(rig, 1, 2);
+        assert!(root_of(&second, 2).is_ok());
+        assert!(root_of(&root, 1).is_ok());
+    });
+}
+
+#[test]
+fn a_record_less_root_whose_shadow_is_unknown_still_poisons_the_epoch() {
+    rig(|rig| {
+        let root = rig.cb(0);
+        let mut block = root.open(rig);
+        root.pair(&mut block, 0x204, CLIP, true);
+        // A wait that writes a register or memory (operation 1): the writes of these words are not provable.
+        root.hle(&[pm4_hdr(op::WAIT_REG_MEM, 6, false), 1 << 6, 0, 0, 0, 0, 0]);
+        root.draw();
+        let prepared = rig.prepare(&[&root]);
+        assert_eq!(prepared.entries[0].outcome.as_ref().err(), Some(&StampRefusal::UnmappedEntry));
+        assert!(matches!(prepared.entries[0].shadow, Some(Shadow::Unknown)));
+        assert!(!writes_unknown(E));
+        apply_walks(1, &prepared, &|_| {});
+        assert!(writes_unknown(E));
+        assert!(ue::report_epoch(E).unwrap().writes_poisoned());
+        assert_eq!(root_of(&root, 1).err(), Some(StampRefusal::WritesUnknown));
+    });
+}
+
+#[test]
+fn a_record_less_entry_that_is_no_won_claim_keeps_the_poison() {
+    rig(|rig| {
+        // The words are the same, but the entry starts mid-construction (no claim of its own, never a won one).
+        let root = hooked_root(rig, 0);
+        let (begin, words) = root.entry();
+        let tail = prepare_call(GFX, &[(begin + 4, words - 1)], rig.call(&[(begin + 4, words - 1)]));
+        assert_eq!(tail.entries[0].outcome.as_ref().err(), Some(&StampRefusal::UnmappedEntry));
+        assert!(matches!(tail.entries[0].shadow, Some(Shadow::Unknown)));
+        apply_walks(1, &tail, &|_| {});
+        assert!(writes_unknown(E));
+    });
+}
+
+#[test]
+fn a_compute_entry_over_crowded_words_marks_every_construction_it_ran() {
+    rig(|rig| {
+        let cb = rig.cb(0);
+        cb.fill();
+        // Ring memory: another live command buffer object over part of the same words with another begin.
+        let other = rig.base + 0xe000;
+        construct(E, other, cb.begin + 8, cb.end + 8);
+        let (begin, words) = cb.entry();
+        let compute = prepare_call(0x20, &[(begin, words)], GameCall::None);
+        let graphics = rig.prepare(&[&cb]);
+        apply_walks(1, &compute, &|_| {});
+        apply_walks(2, &graphics, &|_| {});
+        // The compute entry ran these words first, whatever sat over them: neither was first used by its winner.
+        assert!(!writes_unknown(E));
+        assert_eq!(generation(cb.cb).first.get().map(|first| (first.submission, first.won)), Some((1, false)));
+        assert_eq!(generation(other).first.get().map(|first| (first.submission, first.won)), Some((1, false)));
+        assert_eq!(root_of(&cb, 2).err(), Some(StampRefusal::Resubmitted));
+    });
+}
+
+#[test]
+fn a_compute_entry_over_words_it_cannot_map_poisons_the_epoch() {
+    rig(|rig| {
+        let cb = rig.cb(0);
+        cb.fill();
+        let other = rig.base + 0xe000;
+        construct(E, other, cb.begin + 8, cb.end + 8);
+        // A busy slot: its generation cannot be marked without waiting, so the epoch's writes are unknown.
+        let held = slot_of(other).sw.lock();
+        let (begin, words) = cb.entry();
+        assert!(!writes_unknown(E));
+        let compute = prepare_call(0x20, &[(begin, words)], GameCall::None);
+        drop(held);
+        assert!(writes_unknown(E));
+        apply_walks(1, &compute, &|_| {});
+    });
+}
+
+fn first_use(submission: u64) -> life::FirstUse {
+    life::FirstUse {
+        submission, entry: 0, queue: GFX, span: 0..4, won: true, step: None, tail: ue::serial::Tail::UNKNOWN, map_gen: 1,
+    }
+}
+
+#[test]
+fn the_first_use_is_published_by_one_compare_and_swap_and_never_waits() {
+    let cell = life::FirstCell::new();
+    assert!(cell.get().is_none());
+    assert!(cell.set(first_use(1)));
+    assert!(!cell.set(first_use(2)));
+    assert_eq!(cell.get().map(|first| first.submission), Some(1));
+    // Eight threads race to set it: exactly one wins, and every reader sees that one.
+    let cell = std::sync::Arc::new(life::FirstCell::new());
+    let wins: Vec<bool> = std::thread::scope(|scope| {
+        let threads: Vec<_> = (1..=8u64).map(|n| {
+            let cell = std::sync::Arc::clone(&cell);
+            scope.spawn(move || cell.set(first_use(n)))
+        }).collect();
+        threads.into_iter().map(|thread| thread.join().unwrap()).collect()
+    });
+    assert_eq!(wins.iter().filter(|won| **won).count(), 1);
+    assert!(cell.get().is_some_and(|first| (1..=8).contains(&first.submission)));
 }

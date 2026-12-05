@@ -34,9 +34,47 @@ pub(super) struct FirstUse {
     pub(super) map_gen: u64,
 }
 
+/// The one-time first use of a construction, published by a compare-and-swap of a pointer: no thread ever waits for
+/// another to finish setting it (a `OnceLock` blocks a second setter while the first is inside it). The first value
+/// published stays for the life of the construction; a loser drops its own.
+pub(super) struct FirstCell(AtomicPtr<FirstUse>);
+
+impl FirstCell {
+    pub(super) const fn new() -> Self { Self(AtomicPtr::new(std::ptr::null_mut())) }
+
+    pub(super) fn get(&self) -> Option<&FirstUse> {
+        // SAFETY: the pointer is null or a leaked `Box` that is freed only by `drop` (`&mut self`), so it outlives
+        // every shared borrow of the cell, and nothing writes through it after the publication.
+        unsafe { self.0.load(Acquire).as_ref() }
+    }
+
+    /// Whether this value is the one that was published.
+    pub(super) fn set(&self, value: FirstUse) -> bool {
+        let raw = Box::into_raw(Box::new(value));
+        match self.0.compare_exchange(std::ptr::null_mut(), raw, AcqRel, Acquire) {
+            Ok(_) => true,
+            Err(_) => {
+                // SAFETY: `raw` came from `Box::into_raw` just above and was never shared.
+                drop(unsafe { Box::from_raw(raw) });
+                false
+            }
+        }
+    }
+}
+
+impl Drop for FirstCell {
+    fn drop(&mut self) {
+        let raw = *self.0.get_mut();
+        // SAFETY: a non-null pointer is a leaked `Box` set once, and this is the last reference to the cell.
+        if !raw.is_null() { drop(unsafe { Box::from_raw(raw) }); }
+    }
+}
+
 /// What `prepare` found for one entry: the construction itself, not a name to look up again at apply.
 pub(in crate::gpu::native_pass::clip::stamp) struct Claim {
     generation: Arc<Generation>,
+    /// The other live constructions the entry ran words of (a crowded span): each is a use that did not win.
+    others: Vec<Arc<Generation>>,
     span: Range<u64>,
     won: bool,
     step: Option<ue::serial::Step>,
@@ -51,17 +89,60 @@ pub(in crate::gpu::native_pass::clip::stamp) fn claim(
     let held = record(slot, epoch).ok()?;
     if held.key.id != generation || slot.generation.load(Acquire) != generation { return None; }
     let step = INPUT.get().and_then(|input| ue::serial::step(input.ordinal).ok());
-    Some(Claim { generation: held, span, won, step })
+    Some(Claim { generation: held, others: Vec::new(), span, won, step })
 }
 
 /// The claim of an entry that is no submission claim of any construction (a compute entry, or a graphics entry whose
-/// base is no construction's base): the one live construction over its words, with `won = false`. None when there is
-/// not exactly one (`sole`).
+/// base is no construction's base): the one live construction over its words, with `won = false`. Over a crowded
+/// span (`shared_writer`) every live construction it intersects gets the same unwon use, so a later entry that
+/// starts one of them is no first use. A span that cannot be walked, or a slot that cannot be read without waiting,
+/// poisons the epoch's writes instead. None when there is no construction at all.
 pub(in crate::gpu::native_pass::clip::stamp) fn lose_entry(epoch: u64, base: u64, words: u32) -> Option<Claim> {
     let end = base.checked_add(u64::from(words) * 4).filter(|&end| words != 0 && end > base)?;
     let span = base..end;
-    let (_, held) = sole(epoch, &span).ok()?;
-    Some(Claim { generation: held, span, won: false, step: None })
+    match sole(epoch, &span) {
+        Ok((_, held)) => Some(Claim { generation: held, others: Vec::new(), span, won: false, step: None }),
+        Err(StampRefusal::SharedWriter) => crowd(epoch, span),
+        // No construction of this epoch over the words, or the stamp is off.
+        Err(StampRefusal::UnmappedEntry | StampRefusal::Unapplied) => None,
+        // A busy slot has poisoned the epoch already (`record`); the rest cannot be marked: not provable.
+        Err(_) => {
+            unknown_writes(epoch);
+            None
+        }
+    }
+}
+
+/// Every live construction over a crowded span, for `lose_entry`: the same walk as `sole`, collecting them. A slot
+/// that cannot be read, or a generation the slot does not hold, poisons the epoch.
+fn crowd(epoch: u64, span: Range<u64>) -> Option<Claim> {
+    let table = TABLE.get()?;
+    let (first, last) = (span.start >> PAGE_SHIFT, (span.end - 1) >> PAGE_SHIFT);
+    let mut held: Vec<(usize, Arc<Generation>)> = Vec::new();
+    for page in first..=last {
+        for cell in bucket(page) {
+            work(Work::Scan, 1);
+            let value = cell.load(Acquire);
+            if value == 0 || value >> 12 != page { continue; }
+            let index = (value & 0xfff) as usize - 1;
+            let slot = &table.slots[index];
+            // A busy slot has poisoned the epoch (`record`); no construction of this epoch in it is nothing to mark.
+            let Ok(found) = record(slot, epoch) else { continue; };
+            if found.retired() { continue; }
+            if slot.generation.load(Acquire) != found.key.id {
+                unknown_writes(epoch);
+                continue;
+            }
+            if found.key.end <= span.start || found.key.begin >= span.end { continue; }
+            if !held.iter().any(|(known, _)| *known == index) {
+                work(Work::Allocation, 1);
+                held.push((index, found));
+            }
+        }
+    }
+    let mut all = held.into_iter().map(|(_, generation)| generation);
+    let generation = all.next()?;
+    Some(Claim { generation, others: all.collect(), span, won: false, step: None })
 }
 
 impl Claim {
@@ -69,11 +150,16 @@ impl Claim {
     pub(in crate::gpu::native_pass::clip::stamp) fn note(
         &self, epoch: u64, sequence: u64, queue: u32, entry: u32, map_gen: u64, tail: ue::serial::Tail,
     ) {
-        if self.generation.key.epoch != epoch { return; }
-        let _ = self.generation.first.set(FirstUse {
-            submission: sequence, entry, queue, span: self.span.clone(), won: self.won, step: self.step, tail, map_gen,
-        });
+        for generation in std::iter::once(&self.generation).chain(&self.others) {
+            if generation.key.epoch != epoch { continue; }
+            let _ = generation.first.set(FirstUse {
+                submission: sequence, entry, queue, span: self.span.clone(), won: self.won, step: self.step, tail, map_gen,
+            });
+        }
     }
+
+    /// The entry held the submission claim of the construction it found.
+    pub(in crate::gpu::native_pass::clip::stamp) fn won(&self) -> bool { self.won }
 }
 
 /// The one live construction over every word of `span`, with its slot. Every page of the span is walked

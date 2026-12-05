@@ -274,6 +274,10 @@ impl<O: Proofs> Proofs for Shared<'_, O> {
         self.outer.receipts_complete(call)
     }
 
+    fn sealed_writes(&self, occurrence: Occurrence) -> Option<(&[Range<u64>], bool)> {
+        self.outer.sealed_writes(occurrence)
+    }
+
     /// Setup bind and each reached child: complete, unconflicted history of this very lifetime.
     fn producer_complete(&self, occurrence: Occurrence, lifetime: Lifetime) -> bool {
         let Ok(record) = self.of(occurrence) else {

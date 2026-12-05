@@ -654,9 +654,10 @@ fn rec_unarmed_record_refuses_every_check() {
         let only_draw_at = only_draw.draw();
         assert_eq!(at(&only_draw, only_draw_at), Err(StampRefusal::StreamChanged));
         // F1: a hook the record cannot vouch for, with no record at all, is the missing history (no sticky failure).
-        // Last: the unmapped refusal makes the epoch's writes unknown (`fold_entries`), which every check then names.
+        // The sealed construction's own writes were walked (a draw, no memory write), so the epoch stays known.
         assert_eq!(at(&cb, draw), Err(StampRefusal::UnmappedEntry));
         assert_eq!(generation.failure.load(Acquire), 0);
+        assert!(!writes_unknown(E));
     });
 }
 

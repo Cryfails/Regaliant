@@ -574,7 +574,7 @@ pub(super) fn prepare_bounded(
                     }
                     result
                 };
-                if matches!(result.outcome, Err(StampRefusal::UnmappedEntry)) {
+                if matches!(result.outcome, Err(StampRefusal::UnmappedEntry)) && !result.record_missing {
                     // UE cannot lease this occurrence. An observer scan cannot make its writes known.
                     result.shadow = Some(Shadow::Unknown);
                 } else if compute || matches!(result.outcome, Err(reason) if !matches!(reason, StampRefusal::Image | StampRefusal::HookLost)) {
@@ -729,7 +729,14 @@ pub(super) fn apply_bounded(
     // UE's record checks decide before SW folds: an entry UE refuses is refused in the fold by UE's name.
     let sw_ok = prepared.entries.iter().take(u32::BITS as usize).enumerate()
         .fold(0u32, |mask, (index, entry)| mask | u32::from(entry.outcome.is_ok()) << index);
-    ue::submit::apply(&prepared.ue, epoch, sequence, sw_ok, walks, tail);
+    // The entries whose pass has no record yet but whose sealed words were walked: UE counts those writes as known.
+    let mut missing = [None; ue::submit::ENTRIES];
+    for (slot, entry) in missing.iter_mut().zip(&prepared.entries) {
+        if let (true, Some(Shadow::Known(writes, draws))) = (entry.record_missing, &entry.shadow) {
+            *slot = Some((writes.as_slice(), *draws));
+        }
+    }
+    ue::submit::apply(&prepared.ue, epoch, sequence, sw_ok, &missing, walks, tail);
     let resolved = fold_entries(&mut fold, sequence, prepared);
     drop(fold);
     if !live(epoch) { return; }
@@ -957,7 +964,7 @@ pub(super) struct Generation {
     /// An entry of this construction was written by a job that is not `primary` (or by none).
     foreign: AtomicBool,
     /// The first accepted entry of the queue over these words (`apply_walks`), for the getter (`life`).
-    first: OnceLock<life::FirstUse>,
+    first: life::FirstCell,
 }
 
 impl Generation {
@@ -965,7 +972,7 @@ impl Generation {
         work(Work::Allocation, 1);
         Self { key, phase: AtomicU32::new(0), failure: AtomicU32::new(0), journal: Mutex::new(Journal::default()),
             primary: title_producer(), invocations: AtomicU64::new(0), foreign: AtomicBool::new(false),
-            first: OnceLock::new() }
+            first: life::FirstCell::new() }
     }
 
     fn next_invocation(&self) -> u64 { self.invocations.fetch_add(1, Relaxed) + 1 }
@@ -1653,7 +1660,17 @@ struct AcceptedInput {
 
 thread_local! {
     static INPUT: Cell<Option<AcceptedInput>> = const { Cell::new(None) };
+    /// Set by `fold_entry` for the entry it folds now: the sealed construction was proven but the pass has no record
+    /// yet (the record exists only at the command processor's bind, after this fold).
+    static RECORD_MISSING: Cell<bool> = const { Cell::new(false) };
 }
+
+/// Clears the flag before a fold.
+pub(super) fn clear_record_missing() { RECORD_MISSING.set(false); }
+
+/// Whether the fold that ran last on this thread reached its record-dependent checks with a sealed construction
+/// (root and every child sealed from the game's own words) and no record.
+pub(super) fn record_missing() -> bool { RECORD_MISSING.get() }
 
 #[derive(Clone, Copy)]
 struct Site {
@@ -2007,6 +2024,7 @@ pub(super) fn fold_entry(slot: &Slot, generation: u64, base: u64, end: u64, map_
         Found::Absent => {
             // No record: the children are sealed from the sealed root's own words (the record's edges are not here).
             life::seal_children(&record, &span, map_gen)?;
+            RECORD_MISSING.set(true);
             (None, None)
         }
         Found::Busy => return Err(StampRefusal::WritesUnknown),

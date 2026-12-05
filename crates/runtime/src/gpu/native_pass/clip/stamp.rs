@@ -638,7 +638,9 @@ const REACH_TICKS: usize = 37;
 const DIAG_EQUAL: usize = 38;
 const DIAG_DIFFER: usize = 39;
 const COMPUTE_BLIND_TICKS: usize = 40;
-const COUNTERS: usize = 41;
+const REACH_UNLISTED_QUEUE: usize = 41;
+const REACH_HOP_CAP: usize = 42;
+const COUNTERS: usize = 43;
 
 static COUNT: [AtomicU64; COUNTERS] = [const { AtomicU64::new(0) }; COUNTERS];
 // Reset and charge under FOLD so an admitted compute apply cannot charge the next arm.
@@ -1290,14 +1292,22 @@ impl Stream {
         if !self.region.visit_draws(before, &self.site(), f) { return; }
         if let Some(unlisted) = &self.unlisted {
             for &(queue, sequence) in unlisted.iter() {
-                if sequence > reach::complete_through(queue) { f(None); return; }
+                if sequence > reach::complete_through(queue) {
+                    if queue != crate::gpu::GFX { bump(REACH_UNLISTED_QUEUE, 1); }
+                    f(None);
+                    return;
+                }
             }
         }
         // Submissions applied since this stream was made: the lookup, not the stream, decides what is proven complete.
         // The graphics queue applies in order, so its later entries run after every draw here and add nothing.
         let live = LIVE_UNLISTED.read().clone();
         for &(queue, sequence) in live.iter().flat_map(|live| live.iter()) {
-            if queue != crate::gpu::GFX && sequence > reach::complete_through(queue) { f(None); return; }
+            if queue != crate::gpu::GFX && sequence > reach::complete_through(queue) {
+                bump(REACH_UNLISTED_QUEUE, 1);
+                f(None);
+                return;
+            }
         }
         let Some(first) = self.prev.as_ref().filter(|prev| prev.draws_any) else { return; };
         let complete = reach::complete_through(crate::gpu::GFX);
@@ -1306,7 +1316,11 @@ impl Stream {
             // Nothing at or before an entry that holds no draw lists one.
             if !entry.draws_any || entry.sequence <= complete { return; }
             hops += 1;
-            if hops > REACH_HOPS { f(None); return; }
+            if hops > REACH_HOPS {
+                bump(REACH_HOP_CAP, 1);
+                f(None);
+                return;
+            }
             if !entry.region.visit_draws(u64::MAX, &entry.site(), f) { return; }
             node = entry.prev.as_ref();
         }
@@ -2784,7 +2798,8 @@ pub(in crate::gpu::native_pass) fn render(out: &mut String, label: &str, view: O
         let _ = write!(out, " {name}_us={micros:.1}");
         if flips != 0 { let _ = write!(out, " {name}_us_per_flip={:.3}", micros / flips as f64); }
     }
-    out.push('\n');
+    let _ = writeln!(out, " reach_unlisted_queue={} reach_hop_cap={}",
+        count(REACH_UNLISTED_QUEUE), count(REACH_HOP_CAP));
     if DIAG.load(Relaxed) {
         let _ = writeln!(out, "NPASS CLIP_STAMP_DIAG label={label} not proven, credits nothing; refused_only_by=shader_write_unknown equal={} differ={}",
             count(DIAG_EQUAL), count(DIAG_DIFFER));

@@ -131,7 +131,7 @@ impl Cb<'_> {
 fn row(name: &str) -> Option<u64> {
     let mut out = String::new();
     render(&mut out, "K2", Some(6), E, 1);
-    out.split(' ').find_map(|word| word.strip_prefix(name)?.strip_prefix('=')?.parse().ok())
+    out.split_whitespace().find_map(|word| word.strip_prefix(name)?.strip_prefix('=')?.parse().ok())
 }
 
 fn fold(sequence: u64, entries: &[(u64, u32)]) -> Vec<Resolved> {
@@ -993,7 +993,7 @@ fn stamp_compute_apply_overlapping_rearm_keeps_new_timer_zero() {
         });
         let mut out = String::new();
         render(&mut out, "K2", Some(6), E + 1, 1);
-        assert!(out.ends_with(" compute_apply_us=0.0 compute_apply_us_per_flip=0.000\n"), "{out}");
+        assert!(out.ends_with(" compute_apply_us=0.0 compute_apply_us_per_flip=0.000 reach_unlisted_queue=0 reach_hop_cap=0\n"), "{out}");
     });
 }
 
@@ -1042,7 +1042,7 @@ fn stamp_disjoint_submit_timers() {
         apply(2, &old, &batch);
         let mut out = String::new();
         render(&mut out, "K2", Some(6), E + 1, 1);
-        assert!(out.ends_with(" compute_apply_us=0.0 compute_apply_us_per_flip=0.000\n"), "{out}");
+        assert!(out.contains(" compute_apply_us=0.0 compute_apply_us_per_flip=0.000 "), "{out}");
     });
 }
 
@@ -2139,6 +2139,72 @@ fn stamp_a_compute_submission_applied_after_the_entry_blocks_its_draw_until_prov
         let resolved = fold(1, &[fresh.entry()]);
         install(Facts { others_zero: true, complete: 0, ..Facts::default() });
         assert_eq!(named(whole(&fresh, &resolved).at(again)), Ok(1));
+    });
+}
+
+#[test]
+fn stamp_counts_reach_unlisted_queue_refusals() {
+    rig(|rig| {
+        reach::install(None);
+        let gfx = rig.cb(0);
+        gfx.clear();
+        gfx.set(0x204, CLOSED);
+        let first = gfx.draw();
+        let second = gfx.draw();
+        let resolved = fold(1, &[gfx.entry()]);
+        let before_compute = whole(&gfx, &resolved);
+
+        let compute = rig.cb(1);
+        compute.raw(&[pm4_hdr(cmd::op::DISPATCH_DIRECT, 4, false), 1, 1, 1, 0]);
+        fold_on(COMPUTE, 1, &[compute.entry()]);
+        assert_eq!(before_compute.at_counted(first, false, false), Err(StampRefusal::ShaderWriteUnknown));
+        assert_eq!(before_compute.at_counted(second, false, false), Err(StampRefusal::ShaderWriteUnknown));
+
+        let later = rig.cb(2);
+        let draw = later.draw();
+        let resolved = fold(2, &[later.entry()]);
+        let after_compute = whole(&later, &resolved);
+        assert_eq!(after_compute.at_counted(draw, false, false), Err(StampRefusal::ShaderWriteUnknown));
+        install(Facts { complete: 1, ..Facts::default() });
+        assert_eq!(after_compute.at_counted(draw, false, false), Ok(1));
+
+        assert_eq!(row("unstamped_shader_write_unknown"), Some(3));
+        assert_eq!(row("reach_unlisted_queue"), Some(2), "live and saved listings, but the second draw stops at missing facts");
+        assert_eq!(row("reach_hop_cap"), Some(0));
+    });
+}
+
+#[test]
+fn stamp_counts_reach_hop_cap_refusals() {
+    rig(|rig| {
+        reach::install(None);
+        let older = rig.cb(0);
+        older.clear();
+        older.set(0x204, CLOSED);
+        older.draw();
+        fold(1, &[older.entry()]);
+
+        let hops = u64::from(REACH_HOPS);
+        for sequence in 2..=hops + 1 {
+            let quiet = rig.cb(1);
+            quiet.raw(&[0x8000_0000]);
+            fold(sequence, &[quiet.entry()]);
+        }
+        let newer = rig.cb(2);
+        newer.clear();
+        newer.set(0x204, CLOSED);
+        let draw = newer.draw();
+        let resolved = fold(hops + 2, &[newer.entry()]);
+        assert_eq!(row("entries_refused"), Some(0));
+        let cell = whole(&newer, &resolved);
+        assert_eq!(cell.at_counted(draw, false, false), Err(StampRefusal::ShaderWriteUnknown));
+        install(Facts { complete: 1, ..Facts::default() });
+        assert_eq!(cell.at_counted(draw, false, false), Ok(1), "the older draw is complete after exactly REACH_HOPS entries");
+
+        assert_eq!(row("unstamped_shader_write_unknown"), Some(1));
+        assert_eq!(row("shader_reach_lookups"), Some(0));
+        assert_eq!(row("reach_hop_cap"), Some(1));
+        assert_eq!(row("reach_unlisted_queue"), Some(0));
     });
 }
 

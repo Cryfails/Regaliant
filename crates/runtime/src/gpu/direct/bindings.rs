@@ -448,11 +448,11 @@ impl GuestWords for Guest {
     }
 
     fn forwarded(&mut self, address: u64, guest: u32) -> PacketWord {
-        crate::gpu::forward::packet_word(address, guest)
+        crate::gpu::forward::packet_word_current(address, guest)
     }
 
     fn forwarded_cause(&mut self, address: u64, guest: u32) -> (PacketWord, Option<LocalCause>) {
-        crate::gpu::forward::packet_word_cause(address, guest)
+        crate::gpu::forward::packet_word_current_cause(address, guest)
     }
 }
 

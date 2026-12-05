@@ -73,12 +73,33 @@ pub(in crate::gpu) const TARGET_REGS: [u16; 15] =
 /// clear eliminate, resolve, decompress) write colour surfaces with no shader or blend state (CHECK-C2W-DRAWWRITES F3).
 pub(in crate::gpu) const COLOUR_CONTROL: u16 = 0x202;
 
-/// Every register `target_now` tracks: `TARGET_REGS`, then `COLOUR_CONTROL`. These are not in `CARD_REGS` (the lowering's
-/// witness list is unchanged); the builder keeps them apart like `STAGE_REGS`.
-const TRACKED_REGS: [u16; 16] = {
-    let mut regs = [COLOUR_CONTROL; 16];
+/// PA_SC_WINDOW_OFFSET (context 0x080): shifts the window, generic and vport scissor rectangles unless their disable bit
+/// is set, and the vertices with PA_SU_SC_MODE_CNTL bit 16. The slot lowering's scissor math takes no offset, so the
+/// build refuses a draw whose offset is not proven zero (`window_offset_unproven`, `window_offset_nonzero`).
+pub(in crate::gpu) const WINDOW_OFFSET: u16 = 0x080;
+
+/// VGT_INDX_OFFSET (context 0x102): the draw's vertex offset (DRAW_INDEX_OFFSET_2 carries none of its own).
+pub(in crate::gpu) const INDX_OFFSET: u16 = 0x102;
+
+/// DB_STENCIL_CLEAR (0x28028, context 0x00a) and DB_DEPTH_CLEAR (0x2802C, context 0x00b): the clear words the game's
+/// HTILE state holds (R-RES's `HtileState::clear_words` is the depth word, then the stencil word).
+pub(in crate::gpu) const STENCIL_CLEAR: u16 = 0x00a;
+pub(in crate::gpu) const DEPTH_CLEAR: u16 = 0x00b;
+
+/// How many registers `TRACKED_REGS` holds.
+const TRACKED: usize = 20;
+
+/// Every register `target_now` tracks: `TARGET_REGS`, then `COLOUR_CONTROL`, the window offset, the vertex offset, and the
+/// depth and stencil clear words. These are not in `CARD_REGS` (the lowering's witness list is unchanged); the builder
+/// keeps them apart like `STAGE_REGS`. `TARGET_REGS` stays the 15 the depth table's compare covers.
+const TRACKED_REGS: [u16; TRACKED] = {
+    let mut regs = [COLOUR_CONTROL; TRACKED];
     let mut i = 0;
     while i < 15 { regs[i] = TARGET_REGS[i]; i += 1; }
+    regs[16] = WINDOW_OFFSET;
+    regs[17] = INDX_OFFSET;
+    regs[18] = DEPTH_CLEAR;
+    regs[19] = STENCIL_CLEAR;
     regs
 };
 
@@ -86,7 +107,38 @@ const TRACKED_REGS: [u16; 16] = {
 const TRACKED_SLOT: [u8; 0x300] = {
     let mut table = [NONE; 0x300];
     let mut i = 0;
-    while i < 16 { table[TRACKED_REGS[i] as usize] = i as u8; i += 1; }
+    while i < TRACKED { table[TRACKED_REGS[i] as usize] = i as u8; i += 1; }
+    table
+};
+
+/// The registers whose console reset the pass may take under D101 (the owner's standing ruling: console reset defaults are
+/// approved for values the game does not set): PA_SC_AA_MASK 0x30e and 0x30f, and DB_ALPHA_TO_MASK 0x2dc.
+pub(in crate::gpu) const RESET_REGS: [u16; 3] = [0x30e, 0x30f, 0x2dc];
+
+/// The SH registers the record tracks, as dword offsets from 0x2c00 (the packets' own numbering): the pixel stage's
+/// program address 0x08 and 0x09 (SPI_SHADER_PGM_LO/HI_PS) and user data 0x0c to 0x2b, the vertex stage's program address
+/// 0xc8 and 0xc9 (ES, where the game's vertex stage runs) and its GS user data 0x8c to 0xab.
+const SH_N: usize = 68;
+pub(in crate::gpu) const SH_PS_PGM: u16 = 0x08;
+pub(in crate::gpu) const SH_PS_USER: u16 = 0x0c;
+pub(in crate::gpu) const SH_VS_PGM: u16 = 0xc8;
+pub(in crate::gpu) const SH_VS_USER: u16 = 0x8c;
+const SH_REGS: [u16; SH_N] = {
+    let mut regs = [0u16; SH_N];
+    regs[0] = SH_PS_PGM;
+    regs[1] = SH_PS_PGM + 1;
+    regs[2] = SH_VS_PGM;
+    regs[3] = SH_VS_PGM + 1;
+    let mut k = 0;
+    while k < 32 { regs[4 + k] = SH_PS_USER + k as u16; regs[36 + k] = SH_VS_USER + k as u16; k += 1; }
+    regs
+};
+
+/// SH register offset to its index in `SH_REGS`, or `NONE`.
+const SH_SLOT: [u8; 0x100] = {
+    let mut table = [NONE; 0x100];
+    let mut i = 0;
+    while i < SH_N { table[SH_REGS[i] as usize] = i as u8; i += 1; }
     table
 };
 
@@ -316,12 +368,17 @@ struct ContextWords {
     card: [Option<Word>; 43],
     /// The last word set for each of `STAGE_REGS`, or none: unread, never a default.
     stage: [Option<Word>; 4],
-    /// The last word set for each of `TRACKED_REGS` (the depth target's table and CB_COLOR_CONTROL), or none.
-    target: [Option<Word>; 16],
+    /// The last word set for each of `TRACKED_REGS` (the depth target's table, CB_COLOR_CONTROL, the window and vertex
+    /// offsets and the clear words), or none.
+    target: [Option<Word>; TRACKED],
+    /// A CLEAR_STATE (or push-clear) is on this context chain: the console's reset values stand for what nothing wrote.
+    cleared: bool,
+    /// The registers of `RESET_REGS` a packet wrote since the clear (bit i: `RESET_REGS[i]`).
+    reset_written: u8,
 }
 
 const FRESH: ContextWords = ContextWords { clip: Err(Refusal::DefaultClip), viewport: [None; 6], card: [None; 43], stage: [None; 4],
-    target: [None; 16] };
+    target: [None; TRACKED], cleared: false, reset_written: 0 };
 
 pub(in crate::gpu) struct Write {
     pub at: Option<Occurrence>,
@@ -342,8 +399,14 @@ pub(in crate::gpu) struct Draw {
     context: [(u16, Check<Word>); 43],
     /// Each of `STAGE_REGS` as set when the draw issued, or `Unseeded` (unread: the register is not proven off).
     stage: [(u16, Check<Word>); 4],
-    /// CB_COLOR_CONTROL (`COLOUR_CONTROL`) as set when the draw issued, or `Unseeded`.
-    colour_control: Check<Word>,
+    /// Each of `TRACKED_REGS` (CB_COLOR_CONTROL first among the non-target ones) as set when the draw issued, or `Unseeded`.
+    tracked: [Check<Word>; TRACKED],
+    /// Each of `SH_REGS` as set when the draw issued: the last SET_SH_REG, SET_SH_REG_INDEX (index 0) or SH pair word, or
+    /// none (never set, or not a plain set). SH state is not context state: a clear or a restore leaves it.
+    sh: [Option<Word>; SH_N],
+    /// A CLEAR_STATE is on the draw's context chain, and which of `RESET_REGS` a packet wrote since it.
+    cleared: bool,
+    reset_written: u8,
     words: Check<DrawWords>,
 }
 
@@ -353,7 +416,31 @@ impl Draw {
     pub(in crate::gpu) fn stage(&self) -> &[(u16, Check<Word>); 4] { &self.stage }
 
     /// CB_COLOR_CONTROL as the draw saw it: the word that set it, or `Unseeded` (never a default).
-    pub(in crate::gpu) fn colour_control(&self) -> &Check<Word> { &self.colour_control }
+    pub(in crate::gpu) fn colour_control(&self) -> &Check<Word> { &self.tracked[usize::from(TRACKED_SLOT[usize::from(COLOUR_CONTROL)])] }
+
+    /// The word that set a register of `TRACKED_REGS` as the draw saw it (the depth table's words, CB_COLOR_CONTROL, the
+    /// window offset, the vertex offset, the clear words). None: nobody set it since the record began or the last context
+    /// clear, or it is not one of them. The word is a record word: prove its value with `span_own::proven`.
+    pub(in crate::gpu) fn tracked(&self, register: u16) -> Option<Word> {
+        let &slot = TRACKED_SLOT.get(usize::from(register)).filter(|&&slot| slot != NONE)?;
+        self.tracked[usize::from(slot)].ok()
+    }
+
+    /// The word that set SH register `register` (a dword offset from 0x2c00 of `SH_REGS`) as the draw saw it. None: never
+    /// set by a plain packet or pair load of the record, or not a tracked register.
+    pub(in crate::gpu) fn sh_word(&self, register: u16) -> Option<Word> {
+        let &slot = SH_SLOT.get(usize::from(register)).filter(|&&slot| slot != NONE)?;
+        self.sh[usize::from(slot)]
+    }
+
+    /// A CLEAR_STATE is on this draw's context chain.
+    pub(in crate::gpu) fn cleared(&self) -> bool { self.cleared }
+
+    /// A CLEAR_STATE is on this draw's context chain and no packet wrote `register` (one of `RESET_REGS`) after it: the
+    /// console's reset value of that register stands at the draw.
+    pub(in crate::gpu) fn cleared_unwritten(&self, register: u16) -> bool {
+        self.cleared && RESET_REGS.iter().position(|&r| r == register).is_some_and(|i| self.reset_written & 1 << i == 0)
+    }
 }
 
 pub(in crate::gpu) struct Input {
@@ -403,6 +490,8 @@ pub(in crate::gpu) struct Builder {
     frames: Vec<Frame>,
     callers: [u64; PATH],
     state: ContextWords,
+    /// The SH registers (`SH_REGS`): not context state, so no clear, push or restore touches them.
+    sh: [Option<Word>; SH_N],
     stack: Vec<(usize, ContextWords)>,
     /// The NUM_INSTANCES word. Not context state: a push, a restore and a copy leave it, a clear drops it.
     instances: Option<Word>,
@@ -506,7 +595,7 @@ impl Builder {
                 draws: BTreeMap::new(), dispatches: BTreeMap::new(), writes: Vec::new(), first_pass: None, viewport_at_bind: None,
                 clear: Vec::new(), terminal_veto: Ok(()), written: [0; FILE_WORDS] },
             frames: vec![Frame { buffer: 0, next, end, draw_ordinal, edge: None, in_pass: false }],
-            callers: [0; PATH], state: ContextWords { clip: Err(Refusal::Unseeded), ..FRESH },
+            callers: [0; PATH], state: ContextWords { clip: Err(Refusal::Unseeded), ..FRESH }, sh: [None; SH_N],
             stack: Vec::new(), instances: None, word_budget: MAX_WORDS, protected, pending: None, pair_index: 0, returns: 0,
             veto: Ok(()), failure: None,
         };
@@ -621,16 +710,33 @@ impl Builder {
             Some(NUM_INSTANCES) => {
                 self.instances = (fetched.len() == 2).then(|| Word { command: ordinal, address: address + 4, value: fetched[1] });
             }
+            Some(opcode @ (SET_SH_REG | SET_SH_REG_INDEX)) => {
+                // The CP takes the offset from the low 16 bits for both (`p(0) & 0xFFFF`). An index other than 0 is not a
+                // plain set: its registers are unseeded, never read.
+                if fetched.len() < 3 { return Err(Refusal::Offset); }
+                let first = (fetched[1] & 0xffff) as usize;
+                let plain = opcode == SET_SH_REG || fetched[1] >> 28 == 0;
+                for (i, &value) in fetched[2..].iter().enumerate() {
+                    let word = plain.then_some(Word { command: ordinal, address: address + 4 * (i as u64 + 2), value });
+                    self.set_sh(first + i, word);
+                }
+            }
             Some(NOP | SET_BASE | INDEX_BUFFER_SIZE | INDEX_BASE | INDEX_TYPE | SET_CONFIG_REG
-                | SET_SH_REG | SET_SH_REG_INDEX | SET_UCONFIG_REG | SET_UCONFIG_REG_INDEX) | None => (),
+                | SET_UCONFIG_REG | SET_UCONFIG_REG_INDEX) | None => (),
             _ => return Err(Refusal::UnknownOpcode),
         }
         self.complete(at);
         Ok(at)
     }
 
+    /// The SH register `register` now holds `word` (None: it was set by something that is not a plain write).
+    fn set_sh(&mut self, register: usize, word: Option<Word>) {
+        if let Some(&slot) = SH_SLOT.get(register).filter(|&&slot| slot != NONE) { self.sh[usize::from(slot)] = word; }
+    }
+
     fn set(&mut self, register: u32, value: Word) {
         if let Some(word) = self.record.written.get_mut(register as usize / 64) { *word |= 1 << (register % 64); }
+        if let Some(i) = RESET_REGS.iter().position(|&r| u32::from(r) == register) { self.state.reset_written |= 1 << i; }
         if let Some(&slot) = CARD_SLOT.get(register as usize).filter(|&&slot| slot != NONE) {
             self.state.card[usize::from(slot)] = Some(value);
         }
@@ -650,7 +756,7 @@ impl Builder {
             self.stack.push((at.ordinal, self.state));
         }
         if matches!(operation, 0 | 3) {
-            self.state = FRESH;
+            self.state = ContextWords { cleared: true, ..FRESH };
             self.instances = None;
         }
         let context = match operation {
@@ -781,7 +887,8 @@ impl Builder {
             }
             let last = index + 1 == block.header[3];
             this.pair_index += 1;
-            if context { this.set(fetched[0], Word { command: at.ordinal, address: address + 4, value: fetched[1] }); }
+            let word = Word { command: at.ordinal, address: address + 4, value: fetched[1] };
+            if context { this.set(fetched[0], word); } else if opcode == op::LOAD_SH_REG_INDEX { this.set_sh(fetched[0] as usize, Some(word)); }
             if last { this.complete(at); }
             Ok(())
         })
@@ -969,9 +1076,10 @@ impl Builder {
                 };
                 let context = std::array::from_fn(|i| (CARD_REGS[i], this.state.card[i].ok_or(Refusal::Unseeded)));
                 let stage = std::array::from_fn(|i| (STAGE_REGS[i], this.state.stage[i].ok_or(Refusal::Unseeded)));
-                let colour_control = this.state.target[usize::from(TRACKED_SLOT[usize::from(COLOUR_CONTROL)])].ok_or(Refusal::Unseeded);
+                let tracked = std::array::from_fn(|i| this.state.target[i].ok_or(Refusal::Unseeded));
                 let item = Draw { key, at, viewport: this.viewport(), clip: this.state.clip,
-                    prior_writes: this.record.writes.len(), veto: this.veto, context, stage, colour_control, words };
+                    prior_writes: this.record.writes.len(), veto: this.veto, context, stage, tracked, sh: this.sh,
+                    cleared: this.state.cleared, reset_written: this.state.reset_written, words };
                 if this.record.draws.insert((key.callers, key.packet), item).is_some() {
                     return Err(Refusal::Identity);
                 }
@@ -987,6 +1095,8 @@ impl Builder {
             if !matches!(kind(this.pending(at)?)?, Some(op::WRITE_DATA | op::COPY_DATA | op::DMA_DATA)) {
                 return Err(Refusal::Identity);
             }
+            // A CP write may land in a register: no SH word is proven past it.
+            this.sh = [None; SH_N];
             this.writes(Some(at), writes)?;
             this.complete(at);
             Ok(())
@@ -1241,13 +1351,13 @@ pub(in crate::gpu) mod tests {
     fn target_registers_are_the_ones_the_target_proof_reads_and_each_draw_keeps_its_colour_control() {
         assert_eq!(TARGET_REGS.len(), 15);
         let mut all = TARGET_REGS.to_vec();
-        all.push(COLOUR_CONTROL);
+        all.extend([COLOUR_CONTROL, WINDOW_OFFSET, INDX_OFFSET, DEPTH_CLEAR, STENCIL_CLEAR]);
         assert_eq!(all, TRACKED_REGS);
         let mut sorted = all.clone();
         sorted.sort_unstable();
         assert!(sorted.windows(2).all(|pair| pair[0] != pair[1]), "a register twice");
         for (i, &register) in all.iter().enumerate() { assert_eq!(TRACKED_SLOT[usize::from(register)], i as u8); }
-        assert_eq!(TRACKED_SLOT.iter().filter(|&&slot| slot != NONE).count(), 16);
+        assert_eq!(TRACKED_SLOT.iter().filter(|&&slot| slot != NONE).count(), 20);
         let packets = [
             OFFSET_DRAW.to_vec(), set_regs(COLOUR_CONTROL.into(), &[0x10]), OFFSET_DRAW.to_vec(),
             state_op(1).to_vec(), set_regs(COLOUR_CONTROL.into(), &[0x30]), OFFSET_DRAW.to_vec(), state_op(2).to_vec(),
@@ -1259,6 +1369,85 @@ pub(in crate::gpu) mod tests {
         // The word is the one the packet set, from the command buffer.
         let first = record.pass_draws().nth(1).unwrap().colour_control().unwrap();
         assert_eq!((first.command, first.address), (at[1].ordinal, at[1].packet + 8));
+    }
+
+    fn set_sh(first: u32, values: &[u32]) -> Vec<u32> {
+        [&[pm4_hdr(op::SET_SH_REG, 1 + values.len() as u32, false), first][..], values].concat()
+    }
+
+    #[test]
+    fn sh_words_are_tracked_apart_from_the_context_and_survive_a_clear_and_a_restore() {
+        let packets = [
+            OFFSET_DRAW.to_vec(), set_sh(0x8c + 2, &[7, 8]), set_sh(0xc8, &[0x1234, 0x56]), set_sh(0x0c, &[0xaa]), OFFSET_DRAW.to_vec(),
+            state_op(3).to_vec(), OFFSET_DRAW.to_vec(), state_op(2).to_vec(), set_sh(0x8c + 2, &[9]), OFFSET_DRAW.to_vec(),
+        ];
+        let (record, at, _) = scenario(|_| (), &packets);
+        let value = |draw: &Draw, register| draw.sh_word(register).map(|word| word.value);
+        let draws: Vec<_> = record.pass_draws().collect();
+        // Before any set: unseeded, never a default.
+        assert_eq!((value(draws[0], 0x8e), value(draws[0], 0xc8), value(draws[0], 0x0c)), (None, None, None));
+        assert_eq!((value(draws[1], 0x8e), value(draws[1], 0x8f), value(draws[1], 0xc8), value(draws[1], 0xc9), value(draws[1], 0x0c)),
+            (Some(7), Some(8), Some(0x1234), Some(0x56), Some(0xaa)));
+        // A push-clear is a context clear: the SH words stand (they are not context state).
+        assert_eq!((value(draws[2], 0x8e), value(draws[2], 0x0c)), (Some(7), Some(0xaa)));
+        // The restore does not bring older SH values back: the last set stands.
+        assert_eq!(value(draws[3], 0x8e), Some(9));
+        // The word is the packet's own, from the command buffer; a register outside the tracked set is none.
+        let first = draws[1].sh_word(0x8e).unwrap();
+        assert_eq!((first.command, first.address), (at[1].ordinal, at[1].packet + 8));
+        assert_eq!(draws[1].sh_word(0x30), None);
+    }
+
+    #[test]
+    fn a_set_sh_reg_index_with_an_index_and_a_cp_register_write_unseed_the_sh_words() {
+        let indexed = |first: u32, value: u32| vec![pm4_hdr(op::SET_SH_REG_INDEX, 2, false), first, value];
+        let packets = [set_sh(0x8e, &[7]), OFFSET_DRAW.to_vec(), indexed(0x8e, 8), OFFSET_DRAW.to_vec(), indexed(0x8e | 1 << 28, 9),
+            OFFSET_DRAW.to_vec()];
+        let (record, _, _) = scenario(|_| (), &packets);
+        let seen: Vec<_> = record.pass_draws().map(|draw| draw.sh_word(0x8e).map(|word| word.value)).collect();
+        assert_eq!(seen, [Some(7), Some(8), None], "index 0 is a plain set; any other index leaves the register unseeded");
+    }
+
+    #[test]
+    fn the_reset_gate_needs_a_clear_on_the_chain_and_no_write_after_it() {
+        let regs = [0x30e, 0x30f, 0x2dc];
+        let gate = |record: &Record| regs.map(|r| record.cleared_unwritten(r));
+        // No clear anywhere: nothing stands, written or not.
+        let f = spot_fixture(SpotShape::default());
+        assert_eq!((f.record.cleared(), gate(&f.record)), (false, [false; 3]));
+        // A clear before the draw, nothing written: all three stand.
+        let f = spot_fixture(SpotShape { reset: true, ..Default::default() });
+        assert_eq!((f.record.cleared(), gate(&f.record)), (true, [true; 3]));
+        // A write before the clear is wiped by it; a write after it is not.
+        let f = spot_fixture(SpotShape { set_regs: &[[0x30e, 1], [0x2dc, 1]], reset: true, ..Default::default() });
+        assert_eq!(gate(&f.record), [true; 3]);
+        let f = spot_fixture(SpotShape { pair_regs: &[[0x30f, !0]], reset: true, ..Default::default() });
+        assert_eq!(gate(&f.record), [true; 3], "the pair load comes before the clear too");
+        let f = spot_fixture(SpotShape { reset: true, second: Some(&[[0x2dc, 1]]), ..Default::default() });
+        assert_eq!(gate(&f.record), [true, true, false], "a write after the clear, seen by the second draw");
+        // A register outside the three is never proven.
+        assert!(!f.record.cleared_unwritten(0x205));
+        // The clear is on the context chain: a restore past it loses it.
+        let packets = [state_op(1).to_vec(), state_op(0).to_vec(), OFFSET_DRAW.to_vec(), state_op(2).to_vec(), OFFSET_DRAW.to_vec()];
+        let (record, _, _) = scenario(|_| (), &packets);
+        let seen: Vec<_> = record.pass_draws().map(Draw::cleared).collect();
+        assert_eq!(seen, [true, false]);
+        assert!(!record.cleared() && !record.cleared_unwritten(0x30e));
+    }
+
+    #[test]
+    fn the_window_vertex_and_clear_registers_are_tracked_words_of_the_draw() {
+        let packets = [
+            OFFSET_DRAW.to_vec(), set_regs(WINDOW_OFFSET.into(), &[0]), set_regs(INDX_OFFSET.into(), &[3]),
+            set_regs(DEPTH_CLEAR.into(), &[0x3f80_0000]), set_regs(STENCIL_CLEAR.into(), &[0]), OFFSET_DRAW.to_vec(),
+        ];
+        let (record, _, _) = scenario(|_| (), &packets);
+        let draws: Vec<_> = record.pass_draws().collect();
+        for register in [WINDOW_OFFSET, INDX_OFFSET, DEPTH_CLEAR, STENCIL_CLEAR] { assert_eq!(draws[0].tracked(register), None); }
+        assert_eq!([WINDOW_OFFSET, INDX_OFFSET, DEPTH_CLEAR, STENCIL_CLEAR].map(|r| draws[1].tracked(r).map(|w| w.value)),
+            [Some(0), Some(3), Some(0x3f80_0000), Some(0)]);
+        // A register that is not tracked is none, even when set.
+        assert_eq!(draws[1].tracked(0x205), None);
     }
 
     #[test]
@@ -1766,6 +1955,20 @@ impl Record {
     /// `Identity`; no NUM_INSTANCES since the last clear is `Unseeded`.
     pub(in crate::gpu) fn draw_words(&self, key: &DrawKey) -> Check<DrawWords> {
         self.draw_of(key)?.words
+    }
+
+    /// Every pass draw has a CLEAR_STATE on its context chain (and there is a pass draw).
+    pub(in crate::gpu) fn cleared(&self) -> bool {
+        let mut any = false;
+        self.pass_draws().all(|draw| { any = true; draw.cleared() }) && any
+    }
+
+    /// D101's gate for a console reset value: every pass draw has a CLEAR_STATE on its context chain and no packet wrote
+    /// `register` (one of `RESET_REGS`) after it. Nothing here says what the reset value is: that is the public table's,
+    /// taken by the caller under D101 and only for a register this holds for.
+    pub(in crate::gpu) fn cleared_unwritten(&self, register: u16) -> bool {
+        let mut any = false;
+        self.pass_draws().all(|draw| { any = true; draw.cleared_unwritten(register) }) && any
     }
 
     /// No packet of the record sets this context register. A register outside the file is never proven unwritten.

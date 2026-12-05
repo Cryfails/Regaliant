@@ -92,7 +92,7 @@ pub(in crate::gpu::native_pass) enum SlotRefusal {
     StencilUnproven,
     /// The pair has no store entry.
     PairUnstored,
-    /// The capture's pair id and the store's resolution of the stage headers name different objects.
+    /// The close's resolution of the stage headers gives another store entry than the bind's lookup did.
     PairDiffers,
     /// Not a triangle list.
     Topology,
@@ -109,6 +109,10 @@ pub(in crate::gpu::native_pass) enum SlotRefusal {
     WordsPassWritten,
     /// The pass's write set is not proven, so no kept read can be shown disjoint from it.
     WriteSetUnproven,
+    /// The SH user-data words at the root slot of a stage are not proven (unseeded, or not a proven record word).
+    RootShUnread,
+    /// The SH user-data words at the root slot of a stage are not the root table address the draw was lowered with.
+    RootShDiffers,
     /// A refusal the resolver gave, under the name it gave (`ResolveRefusal`).
     Resolver(&'static str),
     /// A refusal the shared lowering names.
@@ -120,7 +124,7 @@ impl SlotRefusal {
         Self::Off, Self::Slot0, Self::FadeWalk, Self::OptionalDrawer, Self::IndirectMulti, Self::UnknownSlot,
         Self::Technique, Self::StateUnread, Self::BindingUnproven, Self::ColourWrite, Self::StencilUnproven,
         Self::PairUnstored, Self::PairDiffers, Self::Topology, Self::IndexBounds, Self::IndexWidth, Self::WordsUnsettled,
-        Self::WordsPassWritten, Self::WriteSetUnproven,
+        Self::WordsPassWritten, Self::WriteSetUnproven, Self::RootShUnread, Self::RootShDiffers,
     ];
 
     pub(in crate::gpu::native_pass) const fn name(self) -> &'static str {
@@ -144,6 +148,8 @@ impl SlotRefusal {
             Self::WordsUnsettled => "slot_words_unsettled",
             Self::WordsPassWritten => "slot_words_pass_written",
             Self::WriteSetUnproven => "slot_write_set_unproven",
+            Self::RootShUnread => "root_sh_unread",
+            Self::RootShDiffers => "root_sh_differs",
             Self::Resolver(name) => name,
             Self::State(refusal) => refusal.name(),
         }
@@ -381,13 +387,21 @@ pub(in crate::gpu::native_pass) struct SlotColour {
     pub blend_enable: u8,
 }
 
-/// The pair as the capture computes it and as the game registered its stages.
+/// The pair as the game's stage headers name it (the draw's own program headers, read at the guard). The store's entry is
+/// named by the headers' resolution (`SlotStore::resolve`); the capture's pair id is not a game value and is not carried
+/// (ACK-P3A-PAIRID, option 2).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::gpu::native_pass) struct SlotPair {
-    /// `capture::Program::id()`: the pair id the capture rows and the store's programs are keyed by.
-    pub id: u64,
     pub vs: PacketHeader,
     pub ps: Option<PacketHeader>,
+}
+
+/// The SH user-data words the draw saw, each a proven record word or none (unseeded, or not a plain write): the vertex
+/// stage's GS_USER_DATA (0x8C + k) and the pixel stage's PS_USER_DATA (0x0C + k), k below 32.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::gpu::native_pass) struct ShUser {
+    /// `[vertex, pixel]`.
+    pub words: [[Option<u32>; 32]; 2],
 }
 
 /// The checked words of one slot draw.
@@ -413,6 +427,8 @@ pub(in crate::gpu::native_pass) struct SlotWords {
     pub args: Field<SlotArgs>,
     /// The root pair the setter `0x9819d0` was given: the address of the per-draw root table.
     pub root: Field<[u32; 2]>,
+    /// The SH user-data words the draw saw: the root slot's words are compared with `root` at the bind.
+    pub sh: Field<ShUser>,
     /// PA_SU_SC_MODE_CNTL (0x205) the material's raster preset selected.
     pub raster_mode: Field<u32>,
     /// `u8[u64[C+0x68]+0xd86]`: the wireframe override.
@@ -437,6 +453,7 @@ pub(in crate::gpu::native_pass) struct SlotDraw {
     pub args: SlotArgs,
     pub stream: VertexStream,
     pub root: [u32; 2],
+    pub sh: Field<ShUser>,
     pub pair: SlotPair,
     pub state: EmitState,
     pub ds: DsRegs,
@@ -562,7 +579,7 @@ impl SlotDraw {
             for (register, word) in (0x2df..=0x2e3).zip(poly) { witness.push(register, word); }
         }
         Ok(Self {
-            slot: w.slot, technique, index, first_index, index_count, args, stream, root, pair: w.pair, state, ds: ds_regs,
+            slot: w.slot, technique, index, first_index, index_count, args, stream, root, sh: w.sh, pair: w.pair, state, ds: ds_regs,
             extent: pass.extent, witness,
             draw: Draw::Expanded(index_count, args.instances, first_index, args.base_vertex, args.start_instance),
         })
@@ -584,8 +601,6 @@ pub(in crate::gpu::native_pass) trait SlotStore {
     /// The stage headers' resolution (the registered stages, then the store by their ids).
     fn resolve(&self, vs: PacketHeader, ps: Option<PacketHeader>) -> Result<SealedPair, Refusal>;
     fn objects(&self, handle: u16) -> Option<PreparedObjects>;
-    /// The store's program of a capture pair id.
-    fn by_pair_id(&self, id: u64) -> Option<PreparedObjects>;
     fn lowered(&self, handle: u16) -> Option<Result<&'static Lowered, Refusal>>;
     fn layout(&self, handle: u16) -> Option<&'static [Binding]>;
     /// The translator's spec of resource `id` of the pair's vertex or pixel stage: the V#, T# or S# kind the resolver
@@ -602,10 +617,6 @@ impl SlotStore for LiveStore {
     }
 
     fn objects(&self, handle: u16) -> Option<PreparedObjects> { store_client::objects(handle) }
-
-    fn by_pair_id(&self, id: u64) -> Option<PreparedObjects> {
-        crate::gpu::vk::try_ctx()?.direct.as_ref()?.store.as_ref()?.lookup_pair(id)
-    }
 
     fn lowered(&self, handle: u16) -> Option<Result<&'static Lowered, Refusal>> { store_client::plan::lowered(handle) }
 
@@ -639,8 +650,8 @@ pub(in crate::gpu::native_pass) struct Stored {
 }
 
 impl SlotDraw {
-    /// The store entry of the draw's pair, or `slot_pair_unstored`. The capture's pair id and the stage headers'
-    /// resolution must name the same objects. Nothing is read from the guest.
+    /// The store entry of the draw's pair, or `slot_pair_unstored`. The stage headers' resolution names the objects (the
+    /// close resolves them again and must find the same handle: `slot_pair_differs`). Nothing is read from the guest.
     pub(in crate::gpu::native_pass) fn lookup(&self, store: &(impl SlotStore + ?Sized)) -> Check<Stored> {
         let pair = self.pair;
         let sealed = store.resolve(pair.vs, pair.ps).map_err(|refusal| match refusal {
@@ -649,10 +660,6 @@ impl SlotDraw {
         })?;
         let unstored = || Refused::new(SlotRefusal::PairUnstored, "pair");
         let objects = store.objects(sealed.handle).ok_or_else(unstored)?;
-        let by_id = store.by_pair_id(pair.id).ok_or_else(unstored)?;
-        if by_id.shaders != objects.shaders || by_id.pipeline_layout != objects.pipeline_layout {
-            return Err(Refused::new(SlotRefusal::PairDiffers, "pair.id"));
-        }
         let lowered = store.lowered(sealed.handle).ok_or_else(unstored)?
             .map_err(|refusal| Refused::state(refusal, "pair.lowered"))?;
         // A depth-only draw cannot write a resource: the pair must be proven to store nothing.
@@ -771,6 +778,19 @@ impl SlotDraw {
         result
     }
 
+    /// The stage's SH user words at its root slot and the next are the root table address the draw was lowered with
+    /// (proven record words, compared as the hardware's own user data): unseeded is `root_sh_unread`, another value
+    /// `root_sh_differs`.
+    fn root_in_sh(&self, pixel: bool, slot: u8) -> Check<()> {
+        let unread = || Refused::new(SlotRefusal::RootShUnread, "draw.sh");
+        let sh = take(self.sh, "draw.sh").map_err(|_| unread())?;
+        let user = &sh.words[usize::from(pixel)];
+        let slot = usize::from(slot);
+        let (Some(&Some(lo)), Some(&Some(hi))) = (user.get(slot), user.get(slot + 1)) else { return Err(unread()) };
+        if [lo, hi] != self.root { return Err(Refused::new(SlotRefusal::RootShDiffers, "draw.sh")); }
+        Ok(())
+    }
+
     fn bind_stages(
         &self, stored: &Stored, mem: &mut dyn GuestWords, words: &mut PartWords, packed: &mut Vec<u32>,
     ) -> Check<SlotBound> {
@@ -799,6 +819,7 @@ impl SlotDraw {
             let root = if (0..stage.user_count).any(|k| Some(k) != instance) {
                 let slot = root_slot(&mut cx, header.root_user, stage.user_count).map_err(interface)?;
                 if instance.is_some_and(|k| k == slot || k == slot + 1) { return Err(interface(Refusal::ProgramInterface)); }
+                self.root_in_sh(pixel, slot)?;
                 Some((slot, self.root))
             } else {
                 None
@@ -1017,7 +1038,6 @@ mod tests {
         fill_mode_non_solid: true, wide_lines: true,
     };
     const INDEX_BASE: u64 = 0x4_0010_0000;
-    const PAIR_ID: u64 = 0x0291_bbcc_0f2b_3b5b;
     const USER_DATA: u64 = 0x50_0000;
     const SLOT_TABLE: u64 = 0x51_0000;
     const MODE: u32 = 0x24a;
@@ -1077,13 +1097,22 @@ mod tests {
             stream: title(stream()),
             args: title(SlotArgs { instances: 2, start_instance: START, base_vertex: 0 }),
             root: title([ROOT as u32, (ROOT >> 32) as u32]),
+            sh: title(sh_user()),
             raster_mode: title(MODE),
             wireframe: title(0),
             poly: unread("draw.poly"),
             colour: title(SlotColour { target_mask: 0, blend_enable: 0 }),
             shader_control: title(0),
-            pair: SlotPair { id: PAIR_ID, vs: header(USER_DATA), ps: None },
+            pair: SlotPair { vs: header(USER_DATA), ps: None },
         }
+    }
+
+    /// The SH user words of the fixture draw: the root slot 0 holds the root table address, the instance word (k = 2) the
+    /// start instance.
+    fn sh_user() -> ShUser {
+        let mut words = [[None; 32]; 2];
+        words[0][..3].copy_from_slice(&[Some(ROOT as u32), Some((ROOT >> 32) as u32), Some(START)]);
+        ShUser { words }
     }
 
     fn unread<T>(name: &'static str) -> Field<T> { Field::unreadable(name, "fixture_missing", 0x123) }
@@ -1126,16 +1155,15 @@ mod tests {
     }
 
     struct Store {
-        id: u64,
         miss: bool,
-        by_id: Option<PreparedObjects>,
+        unstored: bool,
         lowered: &'static Lowered,
         layout: &'static [Binding],
     }
 
     impl Store {
         fn new() -> Self {
-            Self { id: PAIR_ID, miss: false, by_id: Some(objects()), lowered: Box::leak(Box::new(family::lowered())), layout: layout() }
+            Self { miss: false, unstored: false, lowered: Box::leak(Box::new(family::lowered())), layout: layout() }
         }
     }
 
@@ -1145,8 +1173,7 @@ mod tests {
             let receipt = store_client::StageReceipt { address_slot: 1, version_index: std::num::NonZeroU16::new(1).unwrap() };
             Ok(SealedPair { handle: 3, vs: receipt, ps: None, ps_word: 0 })
         }
-        fn objects(&self, handle: u16) -> Option<PreparedObjects> { (handle == 3).then(objects) }
-        fn by_pair_id(&self, id: u64) -> Option<PreparedObjects> { (id == self.id).then_some(self.by_id).flatten() }
+        fn objects(&self, handle: u16) -> Option<PreparedObjects> { (handle == 3 && !self.unstored).then(objects) }
         fn lowered(&self, handle: u16) -> Option<Result<&'static Lowered, Refusal>> { (handle == 3).then_some(Ok(self.lowered)) }
         fn layout(&self, handle: u16) -> Option<&'static [Binding]> { (handle == 3).then_some(self.layout) }
         fn res_spec(&self, handle: u16, _: bool, _: u16) -> Option<ResSpec> {
@@ -1242,7 +1269,7 @@ mod tests {
         assert_eq!((draw.slot, draw.technique), (SLOT_1, 0));
         assert_eq!(draw.draw, Draw::Expanded(30, 2, 6, 0, START));
         assert_eq!((draw.index.base, draw.index.width, draw.index.count), (INDEX_BASE, 4, 256));
-        assert_eq!((draw.first_index, draw.index_count, draw.root, draw.pair.id), (6, 30, [ROOT as u32, 0], PAIR_ID));
+        assert_eq!((draw.first_index, draw.index_count, draw.root), (6, 30, [ROOT as u32, 0]));
         let state = &draw.state;
         let (viewport, approximated) = part::viewport_of(VTE_DIRECT, bits([512.0, 512.0, -512.0, 512.0, 1.0, 0.0]), (1024, 1024));
         assert!(!approximated);
@@ -1395,16 +1422,14 @@ mod tests {
     }
 
     #[test]
-    fn a_pair_with_no_store_entry_refuses_and_a_foreign_id_is_not_the_stores() {
+    fn a_pair_with_no_store_entry_refuses_by_name() {
         let draw = draw(&words()).unwrap();
         let stored = draw.lookup(&Store::new()).unwrap();
         assert_eq!((stored.handle, stored.objects.shaders.vertex), (3, vk::ShaderEXT::from_raw(0x11)));
         assert_eq!(refusal(draw.lookup(&Store { miss: true, ..Store::new() })), "slot_pair_unstored");
-        // The capture's id has no program in the store.
-        assert_eq!(refusal(draw.lookup(&Store { id: 1, ..Store::new() })), "slot_pair_unstored");
-        // The id names other objects than the headers' resolution.
-        let other = PreparedObjects { pipeline_layout: vk::PipelineLayout::from_raw(5), ..objects() };
-        assert_eq!(refusal(draw.lookup(&Store { by_id: Some(other), ..Store::new() })), "slot_pair_differs");
+        // The headers resolve to a handle the store holds no objects for: unstored (the stage headers' resolution is the
+        // only key; the capture has no pair id any more).
+        assert_eq!(refusal(draw.lookup(&Store { unstored: true, ..Store::new() })), "slot_pair_unstored");
         // A pair whose recipe reads a pixel stage the draw has none of, or that may write, is not lowered.
         let mut lowered = family::lowered();
         lowered.writes_resource = true;
@@ -1427,6 +1452,30 @@ mod tests {
         // Root slot table (2 reads) plus the family recipe's 7 reads.
         assert_eq!(memory.copies, 2 + 7);
         assert_eq!(run.state, draw.state);
+    }
+
+    #[test]
+    fn the_roots_sh_words_must_be_the_root_the_draw_was_lowered_with() {
+        // The bind compares the SH user words at the root slot (and the next) with the root table address, per stage.
+        let bind = |change: &dyn Fn(&mut SlotWords)| {
+            let mut w = words();
+            change(&mut w);
+            let draw = draw(&w).unwrap();
+            let stored = draw.lookup(&Store::new()).unwrap();
+            draw.bind(&stored, &mut memory(), &mut PartWords::default(), &mut Vec::new()).err().map(|r| (r.name(), r.field))
+        };
+        let sh = |edit: &dyn Fn(&mut [[Option<u32>; 32]; 2])| { let mut words = sh_user().words; edit(&mut words); title(ShUser { words }) };
+        assert_eq!(bind(&|_| ()), None, "the proven words are the root: nothing changes");
+        assert_eq!(bind(&|w| w.sh = sh(&|x| x[0][0] = Some(ROOT as u32 + 8))), Some(("root_sh_differs", "draw.sh")));
+        assert_eq!(bind(&|w| w.sh = sh(&|x| x[0][1] = Some(1))), Some(("root_sh_differs", "draw.sh")));
+        // An unseeded word, or no proven SH words at all, is unread (never a default of zero).
+        assert_eq!(bind(&|w| w.sh = sh(&|x| x[0][0] = None)), Some(("root_sh_unread", "draw.sh")));
+        assert_eq!(bind(&|w| w.sh = sh(&|x| x[0][1] = None)), Some(("root_sh_unread", "draw.sh")));
+        assert_eq!(bind(&|w| w.sh = unread("draw.sh")), Some(("root_sh_unread", "draw.sh")));
+        // The pixel stage's words are not the vertex stage's: a wrong pixel row changes nothing for a vertex-only pair.
+        assert_eq!(bind(&|w| w.sh = sh(&|x| x[1][0] = Some(5))), None);
+        assert_eq!(SlotRefusal::RootShUnread.name(), "root_sh_unread");
+        assert_eq!(SlotRefusal::RootShDiffers.name(), "root_sh_differs");
     }
 
     #[test]
@@ -1507,7 +1556,6 @@ mod tests {
         impl SlotStore for NoSpec {
             fn resolve(&self, vs: PacketHeader, ps: Option<PacketHeader>) -> Result<SealedPair, Refusal> { self.0.resolve(vs, ps) }
             fn objects(&self, handle: u16) -> Option<PreparedObjects> { self.0.objects(handle) }
-            fn by_pair_id(&self, id: u64) -> Option<PreparedObjects> { self.0.by_pair_id(id) }
             fn lowered(&self, handle: u16) -> Option<Result<&'static Lowered, Refusal>> { self.0.lowered(handle) }
             fn layout(&self, handle: u16) -> Option<&'static [Binding]> { self.0.layout(handle) }
             fn res_spec(&self, _: u16, _: bool, _: u16) -> Option<ResSpec> { None }
@@ -1671,9 +1719,31 @@ mod tests {
         let mut pass = pass_of_two();
         let items: Vec<CloseDraw<'_>> = pass.draws.iter().zip(&pass.bound).zip(&pass.words)
             .map(|((draw, bound), words)| CloseDraw { draw, bound, words, handle: 9 }).collect();
-        let refused = close_draws(&items, &Store::new(), &mut Resolver::new(), &mut Settle { answer: Settled::Proven, calls: 0 },
+        // The close's resolve of the stage headers gives handle 3, the bind's lookup gave 9: nothing is resolved or pushed
+        // (the capture has no pair id: the headers' resolution is the only key, compared by handle).
+        let mut resolver = Resolver::new();
+        let refused = close_draws(&items, &Store::new(), &mut resolver, &mut Settle { answer: Settled::Proven, calls: 0 },
             &mut pass.memory, &mut pass.packed, Ok(&[]));
         assert_eq!(refused.err().map(|r| (r.name(), r.field)), Some(("slot_pair_differs", "pair")));
+        assert_eq!(resolver.resolved, 0, "no run was made");
+        // The handle the bind used (3) is the one the close finds: nothing changes.
+        let items: Vec<CloseDraw<'_>> = pass.draws.iter().zip(&pass.bound).zip(&pass.words)
+            .map(|((draw, bound), words)| CloseDraw { draw, bound, words, handle: 3 }).collect();
+        let same = close_draws(&items, &Store::new(), &mut Resolver::new(), &mut Settle { answer: Settled::Proven, calls: 0 },
+            &mut pass.memory, &mut pass.packed, Ok(&[]));
+        assert_eq!(same.map(|(runs, _, _)| runs.len()).ok(), Some(2));
+    }
+
+    #[test]
+    fn a_handle_with_no_objects_at_the_close_is_unstored_and_pushes_no_run() {
+        let mut pass = pass_of_two();
+        let items: Vec<CloseDraw<'_>> = pass.draws.iter().zip(&pass.bound).zip(&pass.words)
+            .map(|((draw, bound), words)| CloseDraw { draw, bound, words, handle: 3 }).collect();
+        let mut resolver = Resolver::new();
+        let refused = close_draws(&items, &Store { unstored: true, ..Store::new() }, &mut resolver,
+            &mut Settle { answer: Settled::Proven, calls: 0 }, &mut pass.memory, &mut pass.packed, Ok(&[]));
+        assert_eq!(refused.err().map(|r| (r.name(), r.field)), Some(("slot_pair_unstored", "pair")));
+        assert_eq!(resolver.resolved, 0, "no run was made");
     }
 
     #[test]

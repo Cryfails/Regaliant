@@ -190,8 +190,9 @@ const DRAW_DWORDS: u64 = 5;
 
 /// What the DrawIndexOffset guard (0x1d0b070 entered from 0x91440c, return 0x914411) showed at one draw of a Spot
 /// pass. Every field is a read of the title's own stack and structs at that call (see the C2W round 2 draft, section 1).
-/// `root`, `index`, `stream` and `pair` have no proven read on this path, so they are never filled here: a consumer
-/// builds `Field::Unreadable` from `None`. The root setter's table (return 0xab586f) joins by the consumer frame.
+/// `root` and `index` have no proven read on this path, so they are never filled here: a consumer builds
+/// `Field::Unreadable` from `None`. The root setter's table (return 0xab586f) joins by the consumer frame. `pair` and
+/// `header_at` are the stage headers the encoder and the command buffer both name (TRACE-C2W-UNREAD-FIELDS #1).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(in crate::gpu::native_pass) struct DrawReceipt {
     /// Unique per receipt in the process: the receipt version of a title field.
@@ -216,7 +217,30 @@ pub(in crate::gpu::native_pass) struct DrawReceipt {
     /// 7B's kept stream table of this draw's root call (`readers::StreamTable`), or the refusal it names. `None`:
     /// no table was looked up for the draw (the guard path never fills it; a row draw's root call has no receipt).
     pub stream: Option<Result<StreamTable, TableRefusal>>,
-    pub pair: Option<(u64, PacketHeader, Option<PacketHeader>)>,
+    /// The vertex and pixel stage headers the draw runs, decoded at the guard: `u64[E+0x1d0]` (vertex) must equal
+    /// `u64[cb+0x118]`, and `u64[E+0x1c8]` (pixel; 0 means no pixel stage) `u64[cb+0xa8]`. None: a pointer pair did not
+    /// agree or a header could not be decoded. Whether the headers are the programs the hardware runs is the consumer's
+    /// to prove (the SH program words).
+    pub pair: Option<(PacketHeader, Option<PacketHeader>)>,
+    /// The guest addresses the two headers were read from, `[vertex, pixel]` (0: no pixel stage). Set with `pair`; 7B's
+    /// G6 proof of the row vertex stage reads the header `H` from here.
+    pub header_at: Option<[u64; 2]>,
+}
+
+/// The vertex and pixel stage headers of the guard's encoder `e` and command buffer `cb` (the pairs of encoder words
+/// `0x1d0` and `0x1c8` and the buffer's copies `0x118` and `0xa8`), decoded as the walk decodes them. None when a pair
+/// does not agree or a header does not decode: the draw keeps no pair, which the consumer refuses by name.
+fn guard_pair(memory: &Memory<'_>, e: u64, cb: u64) -> Option<((PacketHeader, Option<PacketHeader>), [u64; 2])> {
+    use super::super::readers::packet_header;
+    let word = |base: u64, offset: u64| memory.read::<8>(base, offset).map(u64::from_le_bytes);
+    let read = |at: u64, bytes: &mut [u8]| memory.probe(at, bytes);
+    let vs_at = word(e, 0x1d0)?;
+    if word(cb, 0x118)? != vs_at || vs_at == 0 { return None; }
+    let ps_at = word(e, 0x1c8)?;
+    if word(cb, 0xa8)? != ps_at { return None; }
+    let vs = packet_header(vs_at, 2, &read, &read).ok().filter(|h| h.complete)?;
+    let ps = if ps_at == 0 { None } else { Some(packet_header(ps_at, 1, &read, &read).ok().filter(|h| h.complete)?) };
+    Some(((vs, ps), [vs_at, ps_at]))
 }
 
 /// The draws of one pass by form. The slot-0, fade-walk, optional-drawer and indirect-multi counts are draws the
@@ -1361,9 +1385,10 @@ fn read_draw(memory: &Memory<'_>, image: u64, regs: &[u64; 16], identity: &Ident
                 return Some(None);
             }
         }
+        let (pair, header_at) = guard_pair(memory, e, cb).unzip();
         Some(Some((DrawReceipt {
             serial: 0, slot, packet: up, emitted, row, part, technique, row_flags, encoder_flags, primitive,
-            draw_range, root: None, index: None, stream: None, pair: None,
+            draw_range, root: None, index: None, stream: None, pair, header_at,
         }, c)))
     })() else { return unread };
     match receipt {

@@ -204,10 +204,15 @@ fn forms_of(capture: &SpotPassCapture) -> PassForms {
     }
 }
 
-/// The console-reset evidence of a setter field and no record write to its registers (CardData: reset stands).
+/// The console-reset evidence of a setter field (D101, owner ruling: a console reset default stands for a value the
+/// game does not set, so the pass takes it as proven). Three things must hold: the setters census allows the field
+/// (`console_reset_unproved`), a CLEAR_STATE is on every pass draw's context chain (`console_reset_uncleared`), and no
+/// packet wrote the registers after it (`register_written`: `Record::cleared_unwritten`, per draw). CardData: the reset
+/// stands.
 fn reset_of(record: &dp::Record, epoch: u64, field: setters::Field, registers: &[u16], name: &'static str) -> Field<bool> {
     if setters::summary(true, epoch, true).allow(field).is_err() { return unread(name, "console_reset_unproved"); }
-    if !registers.iter().all(|&r| record.unwritten(r)) { return unread(name, "register_written"); }
+    if !record.cleared() { return unread(name, "console_reset_uncleared"); }
+    if !registers.iter().all(|&r| record.cleared_unwritten(r)) { return unread(name, "register_written"); }
     card(true, record.mapping(), generation_of_root(record))
 }
 
@@ -215,12 +220,37 @@ fn generation_of_root(record: &dp::Record) -> u64 {
     record.lifetimes().first().map_or(0, |life| record.generation(life.storage))
 }
 
-/// The pass-level state from the first draw's words. `extent` and the colour slots have no traced source (F5).
-fn slot_pass(record: &dp::Record, ctx: &Context<'_>, capture: &SpotPassCapture) -> SlotPass {
+/// The render area from the proven depth target: the depth view's mip of the surface (the same expression the begin's
+/// area uses). No target is unreadable under the target's own name.
+fn extent_of(target: &Result<ProvenTarget, &'static str>, serial: u64) -> Field<[u32; 2]> {
+    match target {
+        Ok(target) => title([(target.key.width >> target.mip).max(1), (target.key.height >> target.mip).max(1)], serial),
+        Err(why) => unread("pass.extent", why),
+    }
+}
+
+/// Whether the capture's eight colour slots are all null: each `Emitted` with nothing selected (and its pairs read) is
+/// null, any selected slot is not. A slot the capture did not see leaves it unread.
+fn colours_of(capture: &SpotPassCapture) -> Field<bool> {
+    use crate::gpu::native_pass::packet::spot::ColourBranch;
+    let serial = capture.identity.bind_serial;
+    let mut all_null = true;
+    for slot in &capture.colours {
+        match slot {
+            Some(ColourBranch::Emitted { selected: 0, pairs: Some(_) }) => {}
+            Some(ColourBranch::Emitted { selected, pairs: Some(_) }) if *selected != 0 => all_null = false,
+            _ => return unread("pass.colours", "colour_slots_unread"),
+        }
+    }
+    title(all_null, serial)
+}
+
+/// The pass-level state from the first draw's words, the proven target (the extent) and the capture's colour slots.
+fn slot_pass(record: &dp::Record, ctx: &Context<'_>, capture: &SpotPassCapture, target: &Result<ProvenTarget, &'static str>) -> SlotPass {
     SlotPass {
         forms: forms_of(capture),
-        extent: unread("pass.extent", "render_extent_untraced"),
-        colours_null: unread("pass.colours", "colour_slots_untraced"),
+        extent: extent_of(target, capture.identity.bind_serial),
+        colours_null: colours_of(capture),
         clip: ctx.one(0x204, "pass.clip"),
         vte: ctx.one(0x206, "pass.vte"),
         viewport: ctx.field([0x10f, 0x110, 0x111, 0x112, 0x113, 0x114], "pass.viewport"),
@@ -235,19 +265,160 @@ fn slot_pass(record: &dp::Record, ctx: &Context<'_>, capture: &SpotPassCapture) 
     }
 }
 
+/// The reason an unreadable field names, for the fields whose reason is the refusal's name (the target's, the colour
+/// slots', the reset evidence's, the arguments').
+fn trace_of<T>(field: &Field<T>) -> Option<&'static str> {
+    match field {
+        Field::Unreadable { trace, .. } => Some(trace.reason),
+        Field::Read { .. } => None,
+    }
+}
+
+/// The name of a pass-level refusal: an unreadable extent, colour or reset field is shown by its own reason (the
+/// target's name, `colour_slots_unread`, `console_reset_*`, `register_written`); any other keeps the lowering's name.
+fn pass_name(refused: Refused, pass: &SlotPass) -> &'static str {
+    if refused.reason == SlotRefusal::StateUnread {
+        let reason = match refused.field {
+            "pass.extent" => trace_of(&pass.extent),
+            "pass.colours" => trace_of(&pass.colours_null),
+            "pass.sample_mask" => trace_of(&pass.sample_mask_reset),
+            "pass.alpha_to_coverage" => trace_of(&pass.alpha_to_coverage_reset),
+            _ => None,
+        };
+        if let Some(reason) = reason { return reason; }
+    }
+    refused.name()
+}
+
+/// The name of a draw-level refusal: an unreadable argument field is shown by its own reason (`num_instances_unread`,
+/// `start_instance_*`, `base_vertex_unread`); the stream and the rest are `lowering_name`'s.
+fn draw_name(refused: Refused, words: &SlotWords, receipt: &DrawReceipt) -> &'static str {
+    if refused.reason == SlotRefusal::StateUnread && refused.field == "draw.args" {
+        if let Some(reason) = trace_of(&words.args) { return reason; }
+    }
+    lowering_name(refused, receipt)
+}
+
+// ---------------------------------------------------------------------------------------------
+// The close's facts the engine states (the clear's fills, the depth feed)
+
+/// The record's clear and the capture's fills do not pair one to one.
+const CLEAR_FILL_MISMATCH: &str = "clear_fill_mismatch";
+/// A storage-view depth feed can exist (or the question could not be asked): its order against the pass is not proved.
+const DEPTH_FEED_ORDER_UNPROVED: &str = "depth_feed_order_unproved";
+
+/// The record's clear occurrences (`Record::clear`: one per emitted fill, each the fill's own packet) matched 1:1 with the
+/// capture's fills, in order, by the packet each fill was returned at. A pass with a fill that has no occurrence, an
+/// occurrence no fill made, or the same fills in another order, is `clear_fill_mismatch`: the fills the capture saw are
+/// then not the clear the record walked. A pass with no emitted fill must have no occurrence and a no-op outcome.
+fn clear_fills_match(capture: &SpotPassCapture, record: &dp::Record) -> Result<(), &'static str> {
+    use crate::gpu::native_pass::packet::spot::{ClearOutcome, FillResult};
+    let emitted: Vec<u64> = capture.clear.fills.iter()
+        .filter_map(|fill| match fill.result { FillResult::Emitted { position, .. } => Some(position), _ => None }).collect();
+    let recorded: Vec<u64> = record.clear().iter().map(|at| at.packet).collect();
+    let paired = match capture.clear.outcome {
+        Some(ClearOutcome::Fills) => !emitted.is_empty() && recorded == emitted,
+        Some(ClearOutcome::NoOp) => emitted.is_empty() && recorded.is_empty(),
+        _ => false,
+    };
+    if paired { Ok(()) } else { Err(CLEAR_FILL_MISMATCH) }
+}
+
+/// `feed_gen` from whether a storage-view depth feed can exist for the target (engine state, `images::depth_copies_possible`;
+/// not a game value): none is Absent, one is never a generation made up for it but unproved by name. A question that could not
+/// be asked (no target) is unproved too.
+fn feed_of(possible: Option<bool>) -> Proved<u64> {
+    match possible {
+        Some(false) => Proved::Absent,
+        _ => Proved::Unproved(DEPTH_FEED_ORDER_UNPROVED),
+    }
+}
+
+/// The commit's re-check of an Absent feed: only a still false answer holds it.
+fn feed_holds(possible: Option<bool>) -> Result<(), &'static str> {
+    if possible == Some(false) { Ok(()) } else { Err(DEPTH_FEED_ORDER_UNPROVED) }
+}
+
 // ---------------------------------------------------------------------------------------------
 // One draw
 
+/// A tracked or SH record word of the draw, proven against the protected copy (None: nobody set it, or no proof).
+fn proven_word(record: &dp::Record, word: Option<dp::Word>) -> Option<u32> {
+    word.and_then(|word| span_own::proven(record, &word))
+}
+
+/// The program address a pair of SH words (`lo`, `hi`: dword offsets of SPI_SHADER_PGM_LO and _HI) hold: the 256-byte
+/// shifted 40-bit address, from proven record words.
+fn program_at(record: &dp::Record, draw: &dp::Draw, lo: u16) -> Option<u64> {
+    let (lo, hi) = (proven_word(record, draw.sh_word(lo))?, proven_word(record, draw.sh_word(lo + 1))?);
+    Some((u64::from(lo) | (u64::from(hi & 0xff) << 32)) << 8)
+}
+
+/// The pair the guard read from the encoder (`DrawReceipt::pair`) against the program words the draw's SH state holds:
+/// the vertex header's entry is the program the ES/VS pgm words name, and so is the pixel header's for the pixel pgm
+/// words. An unproven word is `pair_program_unproven`, a different program `pair_program_differs`.
+fn pair_programs(record: &dp::Record, draw: &dp::Draw, pair: &SlotPair) -> Result<(), &'static str> {
+    let vs = program_at(record, draw, dp::SH_VS_PGM).ok_or(PAIR_PROGRAM_UNPROVEN)?;
+    if vs != pair.vs.entry { return Err(PAIR_PROGRAM_DIFFERS); }
+    if let Some(ps) = pair.ps {
+        let at = program_at(record, draw, dp::SH_PS_PGM).ok_or(PAIR_PROGRAM_UNPROVEN)?;
+        if at != ps.entry { return Err(PAIR_PROGRAM_DIFFERS); }
+    }
+    Ok(())
+}
+
+/// The draw's PA_SC_WINDOW_OFFSET (0x080) is no proven word, or a proven nonzero one (the lowering adds no offset).
+const WINDOW_OFFSET_UNPROVEN: &str = "window_offset_unproven";
+const WINDOW_OFFSET_NONZERO: &str = "window_offset_nonzero";
+
+const PAIR_PROGRAM_UNPROVEN: &str = "pair_program_unproven";
+const PAIR_PROGRAM_DIFFERS: &str = "pair_program_differs";
+
+/// The SH user words of the draw (the vertex GS_USER_DATA and the pixel PS_USER_DATA, k below 32), each a proven record
+/// word. The field is unreadable when the record's root generation is 0 (no storage to version it under).
+fn sh_field(record: &dp::Record, draw: &dp::Draw) -> Field<depth_slots::ShUser> {
+    let generation = generation_of_root(record);
+    if generation == 0 { return unread("draw.sh", "sh_generation_unread"); }
+    let user = |base: u16| -> [Option<u32>; 32] {
+        std::array::from_fn(|k| proven_word(record, draw.sh_word(base + k as u16)))
+    };
+    card(depth_slots::ShUser { words: [user(dp::SH_VS_USER), user(dp::SH_PS_USER)] }, record.mapping(), generation)
+}
+
+/// `draw.args`: NUM_INSTANCES, the start instance and the vertex offset. The start instance is 0 when the vertex header
+/// names no location, else the proven SH word the location names; the vertex offset is the proven VGT_INDX_OFFSET word.
+/// Each missing proof is its own reason; nothing defaults.
+fn args_field(record: &dp::Record, draw: &dp::Draw, pair: &SlotPair, instances: Option<Field<u32>>) -> Field<SlotArgs> {
+    let Some(Field::Read { value: instances, class, version }) = instances else {
+        return unread("draw.args", "num_instances_unread");
+    };
+    let start_instance = match pair.vs.instance {
+        None => return unread("draw.args", "start_instance_location_unread"),
+        Some(0) => 0,
+        Some(location) => {
+            let Some(word) = u16::try_from(location).ok().and_then(|l| proven_word(record, draw.sh_word(l))) else {
+                return unread("draw.args", "start_instance_unread");
+            };
+            word
+        }
+    };
+    let Some(base_vertex) = proven_word(record, draw.tracked(dp::INDX_OFFSET)) else {
+        return unread("draw.args", "base_vertex_unread");
+    };
+    Field::Read { value: SlotArgs { instances, start_instance, base_vertex: base_vertex as i32 }, class, version }
+}
+
 /// The words of one slot draw: the receipt's Title words, the record's CardData words. Nothing here defaults.
-fn slot_words(record: &dp::Record, ctx: &Context<'_>, receipt: &DrawReceipt, capture: &SpotPassCapture,
-    key: &DrawKey) -> Result<SlotWords, Refused>
+fn slot_words(record: &dp::Record, ctx: &Context<'_>, draw: &dp::Draw, receipt: &DrawReceipt, capture: &SpotPassCapture)
+    -> Result<SlotWords, &'static str>
 {
     let serial = receipt.serial;
-    let words = record.draw_words(key).map_err(|_| unread_refusal("draw.range"))?;
+    let words = record.draw_words(&draw.key).map_err(|_| unread_refusal("draw.range").name())?;
     // The title's draw record and the packet it wrote must agree: a draw whose range differs is vetoed.
-    if receipt.draw_range != [words.offset.value, words.count.value] { return Err(unread_refusal("draw.range")); }
-    let pair = receipt.pair.as_ref().ok_or_else(|| unread_refusal("pair"))?;
-    let slot_pair = SlotPair { id: pair.0, vs: pair.1, ps: pair.2 };
+    if receipt.draw_range != [words.offset.value, words.count.value] { return Err(unread_refusal("draw.range").name()); }
+    let (vs, ps) = receipt.pair.ok_or_else(|| unread_refusal("pair").name())?;
+    let slot_pair = SlotPair { vs, ps };
+    pair_programs(record, draw, &slot_pair)?;
     let mapping = record.mapping();
     let instances = record.word_storage(&words.instances).map(|s| record.generation(s)).filter(|&g| g != 0)
         .map(|g| card(words.instances.value, mapping, g));
@@ -278,13 +449,11 @@ fn slot_words(record: &dp::Record, ctx: &Context<'_>, receipt: &DrawReceipt, cap
         // F7: 7B's kept stream table of the draw's root call (the title receipt only compares; the table is the game's
         // own 176 bytes, live and bound to its receipt), or its refusal by name.
         stream: stream_field(receipt.stream.as_ref(), mapping),
-        // The instance count is the record's NUM_INSTANCES word; the start instance and the vertex offset have no
-        // traced source, so the arguments are unreadable as a whole.
-        args: match instances {
-            Some(_) => unread::<SlotArgs>("draw.args", "start_instance_untraced"),
-            None => unread::<SlotArgs>("draw.args", "num_instances_unread"),
-        },
+        // The instance count is the record's NUM_INSTANCES word, the start instance the proven SH word the vertex header's
+        // instance location names (0: none), the vertex offset the proven VGT_INDX_OFFSET word.
+        args: args_field(record, draw, &slot_pair, instances),
         root: receipt.root.map_or_else(|| unread("draw.root", "root_table_untraced"), |root| title(root, serial)),
+        sh: sh_field(record, draw),
         raster_mode: ctx.one(0x205, "draw.raster_mode"),
         wireframe,
         poly: ctx.field([0x2df, 0x2e0, 0x2e1, 0x2e2, 0x2e3], "draw.poly"),
@@ -358,6 +527,12 @@ pub(in crate::gpu) struct LiveFacts {
 }
 
 impl LiveFacts {
+    /// Whether a storage-view depth feed can exist for the target now (the image cache's own answer, asked on the calling
+    /// thread): None when the target is unproven, so no key can be asked about.
+    fn feed_possible(&self) -> Option<bool> {
+        self.target.as_ref().ok().map(|target| images::depth_copies_possible(&[target.key]))
+    }
+
     /// Builds the facts at the bind: the seal's capture (looked up once, the census counts it), the record from
     /// `inputs`, then the lowering of every draw and the evaluation of its guest words. Nothing is resolved here: the
     /// bindings are the close's. A refusal names the first thing that is missing or does not hold.
@@ -412,15 +587,31 @@ impl LiveFacts {
         let pass_words = first.pass_words();
         if contexts.iter().skip(1).any(|c| c.pass_words() != pass_words) { return Err(unread_refusal("pass.words").name()); }
 
-        let pass = slot_pass(&record, first, &capture).check_armed(armed).map_err(refused_name)?;
-        let target = target_of(&capture, first);
+        // Everything below reads words only the armed native pass uses: off, the pass ends here with nothing read.
+        if !armed { return Err(Refused { reason: SlotRefusal::Off, field: "" }.name()); }
+        // F1: the depth target at every pass draw (each tracked word proven against the protected copy), the first draw's
+        // refusal by its own name; F3: the window offset at every draw is a proven 0 (the lowering never adds it).
+        let mut target = Err(whole::name::TARGET_UNPROVED);
+        for (i, (draw, ctx)) in draws.iter().zip(&contexts).enumerate() {
+            let at_draw = target_at_draw(&capture, &|register| {
+                ctx.word(register).map(|w| w.0).or_else(|| proven_word(&record, draw.tracked(register)))
+            });
+            if i == 0 || target.is_ok() { target = at_draw; }
+            match proven_word(&record, draw.tracked(dp::WINDOW_OFFSET)) {
+                Some(0) => {}
+                Some(_) => return Err(WINDOW_OFFSET_NONZERO),
+                None => return Err(WINDOW_OFFSET_UNPROVEN),
+            }
+        }
+        let unchecked = slot_pass(&record, first, &capture, &target);
+        let pass = unchecked.check_armed(armed).map_err(|refused| pass_name(refused, &unchecked))?;
         let clear = capture.clear.outcome == Some(crate::gpu::native_pass::packet::spot::ClearOutcome::Fills) && !record.clear().is_empty();
 
         let mut lowered = Vec::with_capacity(draws.len());
         let mut packed = Vec::new();
         for ((draw, receipt), ctx) in draws.iter().zip(&receipts).zip(&contexts) {
-            let words = slot_words(&record, ctx, receipt, &capture, &draw.key).map_err(refused_name)?;
-            let slot = SlotDraw::from_words_armed(armed, &pass, &words).map_err(|refused| lowering_name(refused, receipt))?;
+            let words = slot_words(&record, ctx, draw, receipt, &capture)?;
+            let slot = SlotDraw::from_words_armed(armed, &pass, &words).map_err(|refused| draw_name(refused, &words, receipt))?;
             let stored = slot.lookup(store).map_err(refused_name)?;
             draw_write_proofs(&record, draw, stored.lowered)?;
             // The draw's own words, kept to the close (the bind only evaluates and checks the shape).
@@ -460,17 +651,14 @@ fn same_pass(a: &SpotPassCapture, b: &SpotPassCapture) -> bool {
         && a.identity.cb == b.identity.cb && a.identity.mapping == b.identity.mapping
 }
 
-/// The depth target from the capture's depth pair table (the title's own words, as `exec::draw::depth_surface` reads
-/// them from the CP), cross-checked with the record's DB_Z_INFO and DB_STENCIL_INFO words. The image cache's key is the
-/// surface's own (an aliased image would fail the claim by name). The view is `images::checked_attachment_view_key`
-/// (mip and layer in range, or `backing_view_unknown`). The planes are `images::depth_planes` over the pair table's
-/// words and, on the Owner branch only, the owner record's dims `[depth_extent, layers, mips]` (`BindTargets.dims`),
-/// its cube bit (type byte, low two bits 1: slices are 6 x layers) and `stencil_present`; off the Owner branch a
-/// null-template pair proves no allocation, so none is given and the slices are unproven. A plane refusal is the
-/// target's, by its own name (`plane_*`, `stencil_plane_unproven`, `htile_extent_unproven`).
-fn target_of(capture: &SpotPassCapture, ctx: &Context<'_>) -> Result<ProvenTarget, &'static str> {
-    target_from(capture, &|register| ctx.word(register).map(|w| w.0))
-}
+// The target proof (`target_from`, `target_at_draw`): The depth target from the capture's depth pair table (the title's own words, as `exec::draw::depth_surface` reads
+// them from the CP), cross-checked with the record's DB_Z_INFO and DB_STENCIL_INFO words. The image cache's key is the
+// surface's own (an aliased image would fail the claim by name). The view is `images::checked_attachment_view_key`
+// (mip and layer in range, or `backing_view_unknown`). The planes are `images::depth_planes` over the pair table's
+// words and, on the Owner branch only, the owner record's dims `[depth_extent, layers, mips]` (`BindTargets.dims`),
+// its cube bit (type byte, low two bits 1: slices are 6 x layers) and `stencil_present`; off the Owner branch a
+// null-template pair proves no allocation, so none is given and the slices are unproven. A plane refusal is the
+// target's, by its own name (`plane_*`, `stencil_plane_unproven`, `htile_extent_unproven`).
 
 /// The capture's depth pair table and whether it is the Owner branch's; no table is `depth_target_unproved`.
 fn depth_slice(capture: &SpotPassCapture) -> Result<(&PairSlice, bool), &'static str> {
@@ -575,6 +763,9 @@ impl Facts for LiveFacts {
         let _ = admitted;
         if draws.len() != self.draws.len() { return Err(whole::name::DRAW_COUNT); }
         if draws.iter().zip(&self.draws).any(|(d, l)| d.at != l.packet) { return Err("spot_draw_unread"); }
+        // The clear: the fills the capture saw are the record's clear occurrences, one to one (the FillPos of the executed
+        // clear come from them; an unpaired fill leaves the clear unproved by this name, not by `clear_unproved`).
+        clear_fills_match(&self.capture, &self.record)?;
         let identity = self.capture.identity;
         let z_written = self.draws.iter().any(|d| d.draw.ds.facts().z_write);
         let s_written = self.draws.iter().any(|d| d.draw.ds.facts().s_write);
@@ -596,7 +787,7 @@ impl Facts for LiveFacts {
             draw_stencil_written: Proved::Yes(s_written),
             htile: Proved::Unproved("htile_state_unproved"),
             consumers: Proved::Absent,
-            feed_gen: Proved::Unproved("depth_feed_order_unproved"),
+            feed_gen: feed_of(self.feed_possible()),
             guest_writes: Proved::Yes(&[]),
         })
     }
@@ -604,6 +795,8 @@ impl Facts for LiveFacts {
     fn lowered_witness(&self, ordinal: u32) -> Option<Vec<(u16, u32)>> {
         self.draws.get(ordinal as usize).map(|d| d.witness.words().to_vec())
     }
+
+    fn feed_still_absent(&self) -> Result<(), &'static str> { feed_holds(self.feed_possible()) }
 
     fn sgpr_need(&self) -> usize { 4 * self.packed.len() }
 
@@ -786,30 +979,86 @@ mod tests {
 
     fn receipt(packet: u64, emitted: bool) -> DrawReceipt {
         DrawReceipt { serial: 1, slot: 1, packet, emitted, row: 0, part: 0, technique: 0, row_flags: 0, encoder_flags: 0,
-            primitive: 4, draw_range: [0, 3], root: None, index: None, stream: None, pair: None }
+            primitive: 4, draw_range: [0, 3], root: None, index: None, stream: None, pair: None, header_at: None }
     }
 
     /// The pass's one draw packet (after the 16-byte pair header).
     const DRAW_AT: u64 = fx::ROOT + 16;
 
-    fn build(armed: bool, draws: Vec<DrawReceipt>) -> Result<LiveFacts, &'static str> {
-        let memory = fx::Memory::new();
+    /// The fixture's pair table with PA_SC_WINDOW_OFFSET (0x080) proven zero (a pair word of the protected table).
+    fn offset_pairs(offset: u32) -> Vec<[u32; 2]> { [fx::pairs(), atlas_pairs(), vec![[0x080, offset]]].concat() }
+
+    fn build(armed: bool, draws: Vec<DrawReceipt>) -> Result<LiveFacts, &'static str> { build_with(armed, draws, &offset_pairs(0)) }
+
+    /// The build over a pass whose pair table is `pairs` (the fixture's, the atlas's depth table, then the window offset)
+    /// and whose capture holds the atlas's depth table: the target is proven, so the first fact still missing is another.
+    fn build_with(armed: bool, draws: Vec<DrawReceipt>, pairs: &[[u32; 2]]) -> Result<LiveFacts, &'static str> {
+        let memory = fx::Memory::with_root(pairs, &fx::DRAW);
         let inputs = fx::walk(&fx::proved(), &memory, fx::MAP_GEN).expect("the proved pass walks");
         let mut guest = Guest::new();
-        LiveFacts::build_over(armed, &fx::window(), Arc::clone(&inputs.record), fx::capture_with(draws), &LiveStore, &mut guest, 1)
+        let mut capture = Arc::try_unwrap(fx::capture_with(draws)).ok().expect("one owner");
+        depth_over(&mut capture, true, Some([1, 80, 1]), atlas_pairs());
+        LiveFacts::build_over(armed, &fx::window(), Arc::clone(&inputs.record), Arc::new(capture), &LiveStore, &mut guest, 1)
     }
 
     #[test]
     fn the_join_is_by_equal_packet_address_or_the_pass_refuses_spot_draw_unread() {
-        // A receipt at the draw's own address joins: the pass goes on to the facts the receipts and the record cannot yet
-        // give (F5: the render extent has no traced source), and refuses by that field's own name.
-        assert_eq!(build(true, vec![receipt(DRAW_AT, true)]).err(), Some("slot_state_unread"));
+        // A receipt at the draw's own address joins: the pass goes on (the fixture's window offset is a proven zero, and its
+        // depth table gives the extent) to the first fact the receipts and the record cannot yet give, the capture's colour
+        // slots, and refuses by that field's own name.
+        assert_eq!(build(true, vec![receipt(DRAW_AT, true)]).err(), Some("colour_slots_unread"));
         // A receipt near the packet, not at it, is not a join (equality, never "lies in the range").
         assert_eq!(build(true, vec![receipt(DRAW_AT + 4, true)]).err(), Some("spot_draw_unread"));
         // A draw the title issued that wrote no packet, a draw the record never saw, and a pass with none: no join.
         assert_eq!(build(true, vec![receipt(DRAW_AT, false)]).err(), Some("spot_draw_unread"));
         assert_eq!(build(true, vec![receipt(DRAW_AT, true), receipt(DRAW_AT + 40, true)]).err(), Some("spot_draw_unread"));
         assert_eq!(build(true, Vec::new()).err(), Some("spot_draw_unread"));
+    }
+
+    #[test]
+    fn a_window_offset_that_is_not_a_proven_zero_refuses_by_name_and_a_proven_zero_goes_on() {
+        let go = |pairs: &[[u32; 2]]| build_with(true, vec![receipt(DRAW_AT, true)], pairs).err();
+        // A proven zero (a pair word of the protected table) is no refusal of its own: the build goes on to the next fact.
+        assert_eq!(go(&offset_pairs(0)), Some("colour_slots_unread"));
+        // Any other proven value: the slot lowering takes no offset.
+        for offset in [1, 0x0001_0000, 0x7fff_7fff] {
+            assert_eq!(go(&offset_pairs(offset)), Some("window_offset_nonzero"), "{offset:#x}");
+        }
+        // Nobody set it in the record: unproven, never a zero made up for it.
+        let unset = [fx::pairs(), atlas_pairs()].concat();
+        assert_eq!(go(&unset), Some("window_offset_unproven"));
+        // Off, none of it is read: the lowering's own `slot_off`.
+        assert_eq!(build_with(false, vec![receipt(DRAW_AT, true)], &unset).err(), Some("slot_off"));
+    }
+
+    #[test]
+    fn the_records_clear_pairs_one_to_one_with_the_captures_fills_or_refuses_clear_fill_mismatch() {
+        let none = spot_fixture(SpotShape::default());
+        let one = spot_fixture(SpotShape { fill: true, ..Default::default() });
+        let shifted = spot_fixture(SpotShape { fill: true, set_regs: &[[0x205, 0]], ..Default::default() });
+        let paired = |capture: &SpotFixture, record: &SpotFixture| clear_fills_match(capture.record.capture(), &record.record);
+        // Nothing to pair, or the same fill on both sides: nothing changes.
+        assert_eq!(paired(&none, &none), Ok(()));
+        assert_eq!(paired(&one, &one), Ok(()));
+        // A fill the capture saw with no occurrence in the record, an occurrence no fill made, and a fill returned at another
+        // packet than the occurrence: none is a clear.
+        assert_eq!(paired(&one, &none), Err("clear_fill_mismatch"));
+        assert_eq!(paired(&none, &one), Err("clear_fill_mismatch"));
+        assert_eq!(paired(&one, &shifted), Err("clear_fill_mismatch"));
+        assert_eq!(paired(&shifted, &one), Err("clear_fill_mismatch"));
+    }
+
+    #[test]
+    fn a_depth_feed_is_absent_only_while_none_can_exist_and_never_a_generation() {
+        // No feed can exist: absent. One can: unproved by name, never a made-up generation. The question not asked (no
+        // target): unproved too.
+        assert_eq!(feed_of(Some(false)), Proved::Absent);
+        assert_eq!(feed_of(Some(true)), Proved::Unproved("depth_feed_order_unproved"));
+        assert_eq!(feed_of(None), Proved::Unproved("depth_feed_order_unproved"));
+        // The commit asks again: only a still-false answer holds.
+        assert_eq!(feed_holds(Some(false)), Ok(()));
+        assert_eq!(feed_holds(Some(true)), Err("depth_feed_order_unproved"));
+        assert_eq!(feed_holds(None), Err("depth_feed_order_unproved"));
     }
 
     fn table_words() -> [[u32; 4]; 11] { std::array::from_fn(|i| [i as u32, 0x10 + i as u32, 0x20, 0x30]) }
@@ -888,13 +1137,18 @@ mod tests {
     /// A capture whose depth branch is `owner` (the Owner branch with the owner record's dims, or the null template),
     /// over `pairs`.
     fn depth_capture(owner: bool, dims: Option<[u32; 3]>, pairs: Vec<[u32; 2]>) -> SpotPassCapture {
+        let mut capture = Arc::try_unwrap(fx::capture()).ok().expect("one owner");
+        depth_over(&mut capture, owner, dims, pairs);
+        capture
+    }
+
+    /// `capture` with its depth branch (and the owner record's dims) set.
+    fn depth_over(capture: &mut SpotPassCapture, owner: bool, dims: Option<[u32; 3]>, pairs: Vec<[u32; 2]>) {
         use crate::gpu::native_pass::packet::{BindTargets, spot::PairSlice};
         let slice = PairSlice { caller: 0, source: 0, block: 0, data_cb: 0, data_bounds: [0; 3], arena: 0, table_at_append: 0,
             header_at_append: [0; 4], capacity: 0, remaining: 0, front_cursor: 0, first_pair: 0, position: 0, pairs: pairs.into() };
-        let mut capture = Arc::try_unwrap(fx::capture()).ok().expect("one owner");
         capture.depth = Some(if owner { DepthBranch::Owner { depth: Some(slice), companion: None } } else { DepthBranch::NullTemplate { depth: Some(slice) } });
         capture.targets = dims.map(|dims| Arc::new(BindTargets { bases: [0; 3], dims, info: [0x10, 0, 0x11, 0], registers: None }));
-        capture
     }
 
     fn words_of(pairs: &[[u32; 2]]) -> impl Fn(u16) -> Option<u32> + '_ {
@@ -969,7 +1223,7 @@ mod tests {
 
     use crate::gpu::native_pass::direct::plan::LoweredStage;
     use crate::gpu::native_pass::direct::store::kinds::{self, StoreKinds};
-    use crate::gpu::native_pass::packet::depth_pass::tests::{SpotShape, spot_fixture};
+    use crate::gpu::native_pass::packet::depth_pass::tests::{SpotFixture, SpotShape, spot_fixture};
     use crate::hle::libs::{agc::pm4_hdr, agc_cmd::op};
 
     fn atlas_capture() -> Arc<SpotPassCapture> { Arc::new(depth_capture(true, Some([1, 80, 1]), atlas_pairs())) }
@@ -1158,8 +1412,8 @@ mod tests {
         let none = receipt(DRAW_AT, true);
         assert!(matches!(stream_field(none.stream.as_ref(), 3), Field::Unreadable { trace, .. } if trace.reason == "slot_state_unread"));
         assert_eq!(lowering_name(Refused { reason: SlotRefusal::StateUnread, field: "draw.stream" }, &none), "slot_state_unread");
-        // The build over a receipt with a refused table still goes on to the first missing fact (F5), by its own name.
-        assert_eq!(build(true, vec![draw]).err(), Some("slot_state_unread"));
+        // The build over a receipt with a refused table still goes on to the first missing fact (the colour slots), by its own name.
+        assert_eq!(build(true, vec![draw]).err(), Some("colour_slots_unread"));
     }
 
     #[test]

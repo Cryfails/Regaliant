@@ -105,9 +105,13 @@ pub(in crate::gpu) mod name {
     /// (a batch ended in between): the settlement cannot be put on the batch that submits the draws. Own name.
     pub const ISSUE_BATCH: &str = "pass_issue_batch_changed";
 
-    pub const OWN: [&str; 17] = [NOT_SERIAL, NOT_CONTIGUOUS, WAIT_SIGNAL, INPUTS, CP_CHANGED, READS_UNREAD, CLAIM_LOST,
+    /// The last draw's position after the draws were appended is not the position the boundary proof named before them
+    /// (the spot input runs before the append, so its `last_draw` is a prediction until the real one agrees).
+    pub const BOUNDARY_UNPROVED: &str = "boundary_unproved";
+
+    pub const OWN: [&str; 18] = [NOT_SERIAL, NOT_CONTIGUOUS, WAIT_SIGNAL, INPUTS, CP_CHANGED, READS_UNREAD, CLAIM_LOST,
         UNSUPPRESSIBLE, DRAW_COUNT, NO_CB, UNCLOSED, TARGET_UNPROVED, TARGET_DIFFERS, PAIR_UNCOPIED, DRAW_OUTSIDE,
-        NOT_SUBMITTED, ISSUE_BATCH];
+        NOT_SUBMITTED, ISSUE_BATCH, BOUNDARY_UNPROVED];
 }
 
 #[derive(Default)]
@@ -600,6 +604,10 @@ pub(in crate::gpu) trait Facts {
         let _ = (draws, committed, map_gen);
         None
     }
+    /// Whether the spot input's `feed_gen` (Absent: no storage-view depth feed can exist) still holds at the commit, asked on
+    /// the CP thread right before the publish, since the answer is engine state that moves (`images::depth_copies_possible`).
+    /// Err: `depth_feed_order_unproved`. A test's facts have no feed.
+    fn feed_still_absent(&self) -> Result<(), &'static str> { Ok(()) }
     /// Any refusal of the pass, by name: the credit is withdrawn (it only adds refusals to 7B's own gate).
     fn withdraw(&self, why: &'static str) { let _ = why; }
     /// 7B's pre-commit check of the draw packet at `at` (`Credit::precheck`), asked by the CP at that draw's own issue and
@@ -1077,6 +1085,8 @@ fn close_inner<P: Port>(port: &mut P, walk: &mut Walk<P::State>, id: u64, timing
     let end = SlotEnd {
         packets, members: &members, own: &own, written: super::close_resolver::write_set(&target), streamout, refused,
     };
+    // (What the boundary proof predicted for the last draw, before the draws exist: the real one is compared after the append.)
+    let predicted = handback.last_draw;
     let record = be.record(handback, hold, target)?;
     // The slot bindings (fix 12), after the record and the backing recheck and before anything is uploaded or recorded:
     // one walk resolves every draw, one commit, the sampled list is filled, then the hazard check over it (F2).
@@ -1103,6 +1113,9 @@ fn close_inner<P: Port>(port: &mut P, walk: &mut Walk<P::State>, id: u64, timing
     let mut last_batch = None;
     let done = finished.finish_spot(|cb, suffix| {
         last_batch = Some(suffix.last_draw.batch);
+        // The spot input ran before the append, so its last draw is a prediction: the position the append gave the last draw
+        // must be the one the boundary proof named, or the boundary is not proved (never a position made to agree).
+        if predicted != prep::Proved::Yes(suffix.last_draw) { return Err(name::BOUNDARY_UNPROVED); }
         let begin = suffix.facts.begin;
         let area = begin.map_or((0, 0), |b| (b.area.extent.width, b.area.extent.height));
         let close = CloseFacts { view: begin.map(|b| b.view), area, last_draw: (suffix.last_draw.batch, suffix.last_draw.uses),
@@ -1115,7 +1128,8 @@ fn close_inner<P: Port>(port: &mut P, walk: &mut Walk<P::State>, id: u64, timing
     note_less(timing, C2Phase::Issue, t0, setup);
 
     let t0 = tick(timing);
-    done.publish_spot(|d| be.publish(&record, d))?;
+    // The commit: the feed that `feed_gen` proved absent is asked again here (engine state moves between the spot input and now).
+    done.publish_spot(|d| { facts_ref.feed_still_absent()?; be.publish(&record, d) })?;
     // (The batch the draws sit in: the settlement goes on that batch only.)
     walk.recorded_in = last_batch;
     be.after_publish();
@@ -1656,9 +1670,14 @@ mod tests {
         credit: Option<Result<(), &'static str>>,
         /// What the credit's precheck answers at each draw.
         precheck: Result<(), &'static str>,
+        /// The last draw's position the boundary proof names (the append gives `fx::LAST` too).
+        last_draw: prep::DrawPos,
+        /// What the commit's feed re-check answers.
+        feed: Result<(), &'static str>,
     }
 
     impl Facts for FakeFacts {
+        fn feed_still_absent(&self) -> Result<(), &'static str> { self.feed }
         fn precheck(&self, at: u64, map_gen: u64) -> Result<(), &'static str> {
             PRECHECKED.with_borrow_mut(|seen| seen.push((at, map_gen, sw_feed::log::peek().len())));
             self.precheck
@@ -1679,7 +1698,7 @@ mod tests {
         fn spot_input<'a>(&'a self, draws: &[DrawRegs], admitted: &'a [PacketKind]) -> Result<prep::SpotInput<'a>, &'static str> {
             self.saw_draws.set(draws.len());
             let mut input = fx::input(&[fx::DRAW], 1, 0);
-            input.boundary = prep::Proved::Yes(prep::Boundary { bind: 20, close: 30, events: &[fx::DRAW], last_draw: fx::LAST, queue: 0,
+            input.boundary = prep::Proved::Yes(prep::Boundary { bind: 20, close: 30, events: &[fx::DRAW], last_draw: self.last_draw, queue: 0,
                 admission: admitted });
             Ok(input)
         }
@@ -1698,7 +1717,7 @@ mod tests {
             let device = defer::test_device();
             unsafe { device.cmd_draw_indexed(cb, 3, 1, 0, 0, ordinal as u32); }
             self.appended.borrow_mut().push(ordinal);
-            prep::DrawPos { batch: 8, uses: 100 + ordinal }
+            fx::LAST
         }
         fn pair_copy(&self, at: u64) -> Option<(u64, Vec<u32>, u32)> {
             self.pairs.as_ref().filter(|p| p.0 == at).map(|p| (p.1, p.2.clone(), self.pair_header))
@@ -1734,6 +1753,9 @@ mod tests {
         credit: Option<Result<(), &'static str>>,
         /// What the credit's precheck answers at each draw.
         precheck: Result<(), &'static str>,
+        /// The last draw's position the boundary proof names, and what the commit's feed re-check answers.
+        last_draw: prep::DrawPos,
+        feed: Result<(), &'static str>,
         /// How many times the source was asked for facts.
         asked: Rc<Cell<u32>>,
     }
@@ -1741,7 +1763,8 @@ mod tests {
     impl FakeSource {
         fn new() -> Self {
             Self { refuse: None, clear: true, lowered: Some(vec![(REG, 5)]), reads_err: false, saw_draws: Rc::default(), pairs: None,
-                pair_header: pm4_hdr(op::LOAD_CONTEXT_REG_INDEX, 3, false), resolve_err: None, planes: None, gate: Ok(()), span: Ok(span_own::OwnSpan::unproven()), credit: None, precheck: Ok(()), asked: Rc::default() }
+                pair_header: pm4_hdr(op::LOAD_CONTEXT_REG_INDEX, 3, false), resolve_err: None, planes: None, gate: Ok(()), span: Ok(span_own::OwnSpan::unproven()), credit: None, precheck: Ok(()),
+                last_draw: fx::LAST, feed: Ok(()), asked: Rc::default() }
         }
     }
 
@@ -1754,7 +1777,8 @@ mod tests {
             Ok(Box::new(FakeFacts { key: sw_feed::PassKey { epoch: win.epoch, producer: win.producer, bind_serial: win.bind_serial },
                 clear: self.clear, lowered: self.lowered.clone(), reads_err: self.reads_err, appended: RefCell::default(),
                 saw_draws: self.saw_draws.clone(), pairs: self.pairs.clone(), pair_header: self.pair_header, resolve_err: self.resolve_err, planes: self.planes,
-                gate: self.gate, span: self.span.clone(), credit: self.credit, precheck: self.precheck }))
+                gate: self.gate, span: self.span.clone(), credit: self.credit, precheck: self.precheck,
+                last_draw: self.last_draw, feed: self.feed }))
         }
     }
 
@@ -1901,7 +1925,7 @@ mod tests {
             seal_wait_signal_or_submit: Fact::Absent, flush_serves_wait: Fact::Absent });
         assert_eq!(close.room_batch_ends, 0);
         assert!(close.view.is_some());
-        assert_eq!(close.last_draw, (8, 123));
+        assert_eq!(close.last_draw, (8, 35));
         // 7B: commit only after the publish, nothing retired.
         let key = sw_feed::PassKey { epoch: 1, producer: 2, bind_serial: 77 };
         assert_eq!(sw_feed::log::take(), [Call::Commit(key)]);
@@ -1947,6 +1971,44 @@ mod tests {
         assert_eq!((opened, published, replayed), (1, 0, 1));
         assert_eq!(refused, [("handback_commit_unproved", 1)]);
         let _ = defer::release();
+    }
+
+    /// One armed walk of the standard interval over `source` that the close refuses under `why`: the pass replays once, the
+    /// batch list is as it was, and 7B hears one retire under that name.
+    fn refused_at_the_close(source: &FakeSource, why: &'static str) {
+        let _g = gate();
+        claimed();
+        let _device = defer::test_device();
+        let mem = standard();
+        let before = list_origin();
+        let mut wcp = pending(&mem);
+        let mut port = FakePort::new();
+        let trace = walk(&mut wcp, &mut port, source, &mem);
+        assert_eq!(trace.steps, [Step::Replay { at: BASE }], "{why}");
+        assert_eq!(list_origin(), before, "the suffix was truncated, never published");
+        assert!(port.be.slot.open().is_none());
+        assert_eq!(port.be.after, 0);
+        let key = sw_feed::PassKey { epoch: 1, producer: 2, bind_serial: 77 };
+        assert_eq!(sw_feed::log::take(), [Call::Retire(key, Some(why))]);
+        assert_eq!(totals().3, [(why, 1)]);
+        let _ = defer::release();
+    }
+
+    #[test]
+    fn a_last_draw_that_moved_between_the_spot_input_and_the_append_refuses_boundary_unproved() {
+        // The spot input runs before the append: its last draw is a prediction, the append gave (8, 35).
+        let moved = FakeSource { last_draw: prep::DrawPos { batch: 8, uses: 34 }, ..FakeSource::new() };
+        refused_at_the_close(&moved, name::BOUNDARY_UNPROVED);
+        assert_eq!(name::BOUNDARY_UNPROVED, "boundary_unproved");
+        // Another batch is another position too.
+        let other = FakeSource { last_draw: prep::DrawPos { batch: 7, uses: 35 }, ..FakeSource::new() };
+        refused_at_the_close(&other, name::BOUNDARY_UNPROVED);
+    }
+
+    #[test]
+    fn a_depth_feed_that_appeared_after_the_spot_input_refuses_depth_feed_order_unproved_at_the_commit() {
+        let feed = FakeSource { feed: Err("depth_feed_order_unproved"), ..FakeSource::new() };
+        refused_at_the_close(&feed, "depth_feed_order_unproved");
     }
 
     #[test]

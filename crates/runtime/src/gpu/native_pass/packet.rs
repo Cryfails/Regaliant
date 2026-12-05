@@ -745,7 +745,7 @@ impl BindTargetSlot {
 
     fn invalidate(&self, epoch: u64, producer: u64) {
         let mut entry = self.0.lock();
-        if entry.is_some_and(|(key, _)| (key.0, key.1) == (epoch, producer)) { *entry = None; }
+        if entry.as_ref().is_some_and(|(key, _)| (key.0, key.1) == (epoch, producer)) { *entry = None; }
     }
 
     fn get(&self, epoch: u64, producer: u64, pass: PassSlot) -> Option<Arc<BindTargets>> {

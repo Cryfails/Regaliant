@@ -17,6 +17,18 @@ const ARMED: u8 = 2;
 static ARM_STATE: AtomicU8 = AtomicU8::new(OFF);
 static TRACKED: [TrackedQueue; QUEUE_COUNT] = [const { TrackedQueue::new() }; QUEUE_COUNT];
 
+pub(in crate::gpu) static C4_CENSUS: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
+pub(in crate::gpu) const C4_FAULT_CLEAR: usize = 0;
+pub(in crate::gpu) const C4_SPLIT_SETTLED: usize = 1;
+pub(in crate::gpu) const C4_PREDECOMMIT: usize = 2;
+pub(in crate::gpu) const C4_WRITER_TIMEOUT: usize = 3;
+pub(in crate::gpu) const C4_BULK_RELEASE: usize = 4;
+pub(in crate::gpu) const C4_SHUTDOWN_RELEASE: usize = 5;
+pub(in crate::gpu) const C4_FALLBACK_FILTERED: usize = 6;
+pub(in crate::gpu) const C4_FALLBACK_HANDOFF: usize = 7;
+pub(in crate::gpu) const C4_IMPORT_NONCOHERENT: usize = 8;
+pub(in crate::gpu) const C4_IMPORT_TOTAL: usize = 9;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 enum Refusal {
@@ -234,6 +246,28 @@ pub(in crate::gpu) fn render_rows(out: &mut String) {
         let refused = Refusal::NAMES[slot.refused.load(Ordering::Relaxed) as usize];
         let _ = writeln!(out, "NPASS RRES_PREFIX queue={} armed=1 submitted={submitted} done={done} complete={complete} lag={lag} sealed_quiet={quiet} sealed_pending={pending} refused={refused}", q.id);
     }
+    render_c4_census(out);
+}
+
+fn render_c4_census(out: &mut String) {
+    let _ = writeln!(
+        out,
+        concat!(
+            "NPASS RRES_C4_CENSUS fault_clear={} split_settled={} predecommit={}",
+            " writer_timeout={} bulk_release={} shutdown_release={}",
+            " fallback_filtered={} fallback_handoff={} import_noncoherent={} import_total={}",
+        ),
+        C4_CENSUS[C4_FAULT_CLEAR].load(Ordering::Relaxed),
+        C4_CENSUS[C4_SPLIT_SETTLED].load(Ordering::Relaxed),
+        C4_CENSUS[C4_PREDECOMMIT].load(Ordering::Relaxed),
+        C4_CENSUS[C4_WRITER_TIMEOUT].load(Ordering::Relaxed),
+        C4_CENSUS[C4_BULK_RELEASE].load(Ordering::Relaxed),
+        C4_CENSUS[C4_SHUTDOWN_RELEASE].load(Ordering::Relaxed),
+        C4_CENSUS[C4_FALLBACK_FILTERED].load(Ordering::Relaxed),
+        C4_CENSUS[C4_FALLBACK_HANDOFF].load(Ordering::Relaxed),
+        C4_CENSUS[C4_IMPORT_NONCOHERENT].load(Ordering::Relaxed),
+        C4_CENSUS[C4_IMPORT_TOTAL].load(Ordering::Relaxed),
+    );
 }
 
 #[cfg(test)]
@@ -242,6 +276,26 @@ mod tests {
 
     fn clear(q: &TrackedQueue, cp_done: u64, done: u64) -> u64 {
         q.resolve(Some(0), cp_done, done, false, Refusal::None)
+    }
+
+    #[test]
+    fn c4_census_row_order_and_off_gate() {
+        let mut out = String::new();
+        render_rows(&mut out);
+        assert!(out.is_empty());
+
+        render_c4_census(&mut out);
+        let row = out.strip_prefix("NPASS RRES_C4_CENSUS ").unwrap().strip_suffix('\n').unwrap();
+        let names: Vec<_> = row.split(' ').map(|field| {
+            let (name, value) = field.split_once('=').unwrap();
+            assert!(value.parse::<u64>().is_ok());
+            name
+        }).collect();
+        assert_eq!(names, [
+            "fault_clear", "split_settled", "predecommit", "writer_timeout",
+            "bulk_release", "shutdown_release", "fallback_filtered",
+            "fallback_handoff", "import_noncoherent", "import_total",
+        ]);
     }
 
     #[test]

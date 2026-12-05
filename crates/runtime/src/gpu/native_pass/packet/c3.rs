@@ -3,6 +3,7 @@
 
 use super::*;
 use crate::gpu::native_pass::direct::part::Tag;
+use crate::gpu::native_pass::clip::indirect;
 use crate::hle::libs::agc_cmd::{op, DS_MAGIC};
 
 #[allow(dead_code)] // The price join awaits production native issue timings.
@@ -32,6 +33,9 @@ pub(super) enum Reason {
     Arm, Extent, Hash, Overlap, MembersMissing, Unreadable(Gap), Unsettled,
     Copy, BatchEnd(u8), Foreign(u8), Pass(Gap), Colour, DepthAbsent, DepthEnum,
     Stencil, Opaque, Cull, ViewportImage, EarlyOk, DepthClip, Preset, Clamp, Viewport, Store,
+    // A 0x9F block the checked read refused: `BlockRefusal::code` and, for a register other than
+    // the clip register, that register's offset (0 for every other refusal).
+    Indirect(u8, u16),
 }
 
 const WALK_REASONS: [&str; 21] = [
@@ -60,6 +64,8 @@ impl Reason {
             Self::EarlyOk => 16, Self::DepthClip => 17, Self::Preset => 18, Self::Clamp => 19,
             Self::Viewport => 20, Self::Store => STORE,
             Self::Unreadable(gap) => UNREAD + gap.index(), Self::Pass(gap) => PASS + gap.index(),
+            // Counted with the foreign opcodes until the counters give it a row of its own.
+            Self::Indirect(..) => FOREIGN,
         }
     }
 }
@@ -70,6 +76,10 @@ impl Reason {
 pub(super) struct WalkRefusal {
     row: std::num::NonZeroU8,
     opcode: u8,
+    // The block refusal code and register offset of a 0x9F refusal (`Reason::Indirect`), else 0.
+    // They name the report's `span_indirect:<register>` row.
+    code: u8,
+    register: u16,
 }
 
 impl From<Reason> for WalkRefusal {
@@ -77,9 +87,14 @@ impl From<Reason> for WalkRefusal {
         let row = std::num::NonZeroU8::new((reason.index() + 1) as u8).unwrap();
         let opcode = match reason {
             Reason::Foreign(opcode) | Reason::BatchEnd(opcode) => opcode,
+            Reason::Indirect(..) => op::LOAD_CONTEXT_REG_INDEX as u8,
             _ => 0,
         };
-        Self { row, opcode }
+        let (code, register) = match reason {
+            Reason::Indirect(code, register) => (code, register),
+            _ => (0, 0),
+        };
+        Self { row, opcode, code, register }
     }
 }
 
@@ -98,14 +113,42 @@ pub(super) fn opcode(opcode: u8, payload: Option<u32>) -> Result<(), Reason> {
     }
 }
 
+/// The most 0x9F packets one walk's census keeps.
+const INDIRECT_PACKETS: usize = 8;
+/// The distinct `span_indirect` rows a window keeps.
+const INDIRECT_ROWS: usize = 16;
+
+// A 0x9F packet being read: its address, its four words and how many arrived.
+struct IndirectRead {
+    packet: u64,
+    words: [u32; 4],
+    have: usize,
+}
+
 #[derive(Default)]
 pub(super) struct Census {
     first: Option<Reason>,
     nop_payload: Option<u64>,
+    start: Option<u64>,
+    reading: Option<IndirectRead>,
+    indirect: Vec<(u64, [u32; 4])>,
+    /// Set while the clip stamp is off: a 0x9F packet is a foreign opcode, as before the checked read.
+    foreign_indirect: bool,
 }
 
 impl Census {
+    pub(super) fn new(foreign_indirect: bool) -> Self { Self { foreign_indirect, ..Default::default() } }
+
     pub(super) fn visit(&mut self, draws: &mut SpanDraws<impl Iterator<Item = u64>>, at: u64, word: u32) {
+        self.start.get_or_insert(at);
+        if let Some(read) = &mut self.reading && at == read.packet + 4 * read.have as u64 {
+            read.words[read.have] = word;
+            read.have += 1;
+            if read.have == read.words.len() {
+                let read = self.reading.take().unwrap();
+                self.indirect.push((read.packet, read.words));
+            }
+        }
         if self.first.is_none() && self.nop_payload == Some(at) {
             self.first = opcode(op::NOP as u8, Some(word)).err();
             self.nop_payload = None;
@@ -124,6 +167,15 @@ impl Census {
             3 if count == 0x3fff && u32::from(op) == op::NOP => None,
             3 if u32::from(op) == op::DRAW_INDEX_INDIRECT && count == 3 && draws.matched != matched => None,
             3 if u32::from(op) == op::NOP && count == 0 => None,
+            // LOAD_CONTEXT_REG_INDEX with its three payload words: its pairs are read at `finish`.
+            3 if u32::from(op) == op::LOAD_CONTEXT_REG_INDEX && count == 2 && !self.foreign_indirect => {
+                if self.indirect.len() + usize::from(self.reading.is_some()) == INDIRECT_PACKETS {
+                    Some(Reason::Foreign(op))
+                } else {
+                    self.reading = Some(IndirectRead { packet: at, words: [word, 0, 0, 0], have: 1 });
+                    None
+                }
+            }
             3 if u32::from(op) == op::NOP => { self.nop_payload = Some(at + 4); None }
             3 => opcode(op, None).err(),
             _ => Some(Reason::Foreign(op)),
@@ -135,6 +187,12 @@ impl Census {
         if !draws.valid || draws.next_header != draws.end { return Err(Reason::Extent); }
         if draws.total != draws.member_count || draws.matched != draws.member_count {
             return Err(Reason::MembersMissing);
+        }
+        // A 0x9F block that stopped short of its fourth word ended the span.
+        if self.reading.is_some() { return Err(Reason::Extent); }
+        let span = self.start.unwrap_or(draws.end)..draws.end;
+        for (packet, words) in self.indirect {
+            indirect::census_block(packet, words, span.clone(), &[]).map_err(|refusal| Reason::Indirect(refusal.code(), refusal.register().unwrap_or(0)))?;
         }
         Ok(())
     }
@@ -171,6 +229,8 @@ pub(super) fn check_walk(walk: &Walk, view: MemberView<'_>) -> Result<(), Reason
     if walk.values.stencil.map_err(Reason::Unreadable)?.is_some() { return Err(Reason::Stencil); }
     // The approved writer interval is still required for clip. A captured
     // constructor preset does not supply that interval or a shader plan.
+    // A later step takes it from `clip::stamp::walk_clip`, once that equals the
+    // native preset bits and the clip proof lands.
     Err(Reason::DepthClip)
 }
 
@@ -241,6 +301,10 @@ pub(in crate::gpu::native_pass) struct Score {
     accepted: [AtomicU64; 2],
     reasons: [[AtomicU64; 3]; REASON_COUNT],
     opcodes: [AtomicU64; 256],
+    /// The `span_indirect` rows: per (code, register) the walks a 0x9F block refused, `[key, walks]` with key 0
+    /// for a free slot. A refusal past `INDIRECT_ROWS` distinct ones counts in `indirect_other`.
+    indirect: [[AtomicU64; 2]; INDIRECT_ROWS],
+    indirect_other: AtomicU64,
     cost: [[AtomicU64; 3]; 4],
     old_entries: AtomicU64,
     old_stops: AtomicU64,
@@ -276,7 +340,9 @@ impl Score {
     pub(in crate::gpu::native_pass) fn new(epoch: u64, mode: Mode) -> Self {
         Self { epoch, mode, stop_trace: None, opening: c2w::Totals::new(), accepted: Default::default(),
             reasons: [const { [const { AtomicU64::new(0) }; 3] }; REASON_COUNT],
-            opcodes: [const { AtomicU64::new(0) }; 256], cost: Default::default(),
+            opcodes: [const { AtomicU64::new(0) }; 256],
+            indirect: [const { [const { AtomicU64::new(0) }; 2] }; INDIRECT_ROWS], indirect_other: 0.into(),
+            cost: Default::default(),
             old_entries: 0.into(), old_stops: 0.into(), skipped: 0.into(), sh_restores: 0.into(), binds_invalidated: 0.into(),
             rendering_begun: 0.into(), rendering_reused: 0.into(), old_state_in_covered: 0.into(), old_core_in_covered: 0.into(),
             helper_in_covered: 0.into(), covered_parts: 0.into(), given_back_in_covered: 0.into(), first_old: 0.into(),
@@ -325,6 +391,19 @@ impl Score {
         if matches!(index, FOREIGN | BATCH_END) {
             self.opcodes[usize::from(reason.opcode)].fetch_add(1, Relaxed);
         }
+        if reason.code != 0 { self.note_indirect(reason.code, reason.register); }
+    }
+
+    fn note_indirect(&self, code: u8, register: u16) {
+        let key = 1 << 32 | u64::from(code) << 16 | u64::from(register);
+        for [slot, walks] in &self.indirect {
+            match slot.compare_exchange(0, key, Relaxed, Relaxed) {
+                Ok(_) => { walks.fetch_add(1, Relaxed); return; }
+                Err(held) if held == key => { walks.fetch_add(1, Relaxed); return; }
+                Err(_) => {}
+            }
+        }
+        self.indirect_other.fetch_add(1, Relaxed);
     }
 
     pub(super) fn cost(&self, phase: usize, hits: u64, ticks: u64) {
@@ -653,6 +732,17 @@ pub(super) fn render(out: &mut String, label: &str, view: Option<u32>, flips: us
             let _ = writeln!(out, "NPASS C3_REFUSED label={label} phase=walk reason={prefix}:{opcode:#04x} walks={walks}");
         }
     }
+    for [key, count] in &score.indirect {
+        let (key, walks) = (load(key), load(count));
+        if key == 0 { continue; }
+        let (code, register) = ((key >> 16) as u8, key as u16);
+        let name = if code == indirect::REGISTER_CODE { format!("{register:#x}") } else { indirect::code_name(code).to_owned() };
+        let _ = writeln!(out, "NPASS C3_REFUSED label={label} phase=walk reason=span_indirect:{name} walks={walks}");
+    }
+    let other = load(&score.indirect_other);
+    if other != 0 {
+        let _ = writeln!(out, "NPASS C3_REFUSED label={label} phase=walk reason=span_indirect:other walks={other}");
+    }
     let high = score.reasons.iter().filter(|row| load(&row[0]) != 0).count();
     let _ = writeln!(out, "NPASS C3_CAP label={label} table=refusal_reasons size={REASON_COUNT} hits=0 high_water={high}");
     let high_water = load(&score.pending_high).max(receipts);
@@ -721,4 +811,92 @@ fn c3_t10_reports_zero_refusals_caps_and_costs() {
     assert!(out.contains("receipts_pending=0 receipts_lost=0 verdict=fail"));
     assert!(out.contains("reason=span_foreign:0x25 walks=1"));
     assert!(out.contains("reason=member_unreadable:checked_read walks=1 parts=0 members=3"));
+}
+
+// DIAG-SPAN-FOREIGN section 5: a walk's own LOAD_CONTEXT_REG_INDEX block. A table with a register
+// other than the clip register ends the census as `Indirect`, never `Ok`; the clip register alone
+// passes it, and `check_walk` then ends at `DepthClip` as before.
+#[cfg(test)]
+#[test]
+fn c3_load_context_reg_index_names_register() {
+    use crate::hle::libs::agc::pm4_hdr;
+    crate::mem::np12_unarmed_fixture(|base, _| {
+        let table = base + 0x8000;
+        let put = |at: u64, word: u32| unsafe { (at as *mut u32).write_unaligned(word) };
+        let check = |registers: &[u32]| {
+            for (i, &register) in registers.iter().enumerate() {
+                put(table + 8 * i as u64, register);
+                put(table + 8 * i as u64 + 4, 0);
+            }
+            let prefix = [pm4_hdr(op::LOAD_CONTEXT_REG_INDEX, 3, false), table as u32, (table >> 32) as u32, registers.len() as u32];
+            let start = base + 0x1000;
+            let at = start + 4 * prefix.len() as u64;
+            let mut draws = SpanDraws::new(start, at + 20, std::iter::once(at), 1);
+            let mut census = Census::default();
+            for (i, word) in prefix.iter().copied().chain([0xc003_2500, 0, 0, 0, 0]).enumerate() {
+                census.visit(&mut draws, start + 4 * i as u64, word);
+            }
+            census.finish(&draws)
+        };
+        assert_eq!(check(&[0x204]), Ok(()));
+        // The register's offset is in the refusal, so two registers are two different refusals.
+        let code = indirect::BlockRefusal::Register(0x28c).code();
+        assert_eq!(check(&[0x204, 0x28c]), Err(Reason::Indirect(code, 0x28c)));
+        assert_eq!(check(&[0x204, 0x2a0]), Err(Reason::Indirect(code, 0x2a0)));
+        assert_ne!(check(&[0x28c]), check(&[0x2a0]));
+        let refusal = WalkRefusal::from(Reason::Indirect(code, 0x28c));
+        assert_eq!((refusal.opcode, refusal.register), (op::LOAD_CONTEXT_REG_INDEX as u8, 0x28c));
+        assert_eq!(WalkRefusal::from(Reason::Foreign(0x25)).register, 0);
+        // The table must stay out of the span it is read for.
+        let inside = base + 0x1000;
+        put(inside, 0x204);
+        put(inside + 4, 0);
+        let prefix = [pm4_hdr(op::LOAD_CONTEXT_REG_INDEX, 3, false), inside as u32, (inside >> 32) as u32, 1];
+        let mut draws = SpanDraws::new(inside, inside + 36, std::iter::once(inside + 16), 1);
+        let mut census = Census::default();
+        for (i, word) in prefix.iter().copied().chain([0xc003_2500, 0, 0, 0, 0]).enumerate() {
+            census.visit(&mut draws, inside + 4 * i as u64, word);
+        }
+        assert_eq!(census.finish(&draws), Err(Reason::Indirect(indirect::BlockRefusal::TableInSpan.code(), 0)));
+    });
+}
+
+// With the clip stamp off the census leaves 0x9F a foreign opcode, as before the checked read; the
+// `span_indirect:<register>` rows name each refused register once and count the rest.
+#[cfg(test)]
+#[test]
+fn c3_span_indirect_rows_and_stamp_off_foreign() {
+    use crate::hle::libs::agc::pm4_hdr;
+    let words = [pm4_hdr(op::LOAD_CONTEXT_REG_INDEX, 3, false), 0x9000, 0, 1, 0xc003_2500, 0, 0, 0, 0];
+    let run = |foreign_indirect: bool| {
+        let (start, at) = (0x1000, 0x1000 + 16);
+        let mut draws = SpanDraws::new(start, at + 20, std::iter::once(at), 1);
+        let mut census = Census::new(foreign_indirect);
+        for (i, word) in words.iter().copied().enumerate() { census.visit(&mut draws, start + 4 * i as u64, word); }
+        census.first
+    };
+    assert_eq!(run(true), Some(Reason::Foreign(op::LOAD_CONTEXT_REG_INDEX as u8)));
+    assert_eq!(run(false), None, "armed: the block is read at `finish`, not refused as an opcode");
+
+    let pool = Pool::new();
+    let score = Score::new(1, Mode::Native);
+    let register = indirect::BlockRefusal::Register(0).code();
+    for (register_offset, rva) in [(0x28c, 0x10), (0x28c, 0x20), (0x2a0, 0x30)] {
+        score.refusal(Reason::Indirect(register, register_offset), 2, rva);
+    }
+    score.refusal(Reason::Indirect(indirect::BlockRefusal::TableInSpan.code(), 0), 1, 0x40);
+    let mut out = String::new();
+    render(&mut out, "N", Some(6), 0, 0.0, &score, &pool);
+    for row in ["reason=span_indirect:0x28c walks=2", "reason=span_indirect:0x2a0 walks=1",
+        "reason=span_indirect:table_in_span walks=1", "reason=span_foreign:0x9f walks=4"]
+    {
+        assert!(out.contains(&format!("phase=walk {row}")), "{row}
+{out}");
+    }
+    assert!(out.contains("reason=span_foreign walks=4 parts=0 members=7 "), "{out}");
+    assert!(!out.contains("span_indirect:other"));
+    for offset in 0..INDIRECT_ROWS as u16 { score.refusal(Reason::Indirect(register, 0x300 + offset), 1, 0); }
+    let mut out = String::new();
+    render(&mut out, "N", Some(6), 0, 0.0, &score, &pool);
+    assert!(out.lines().any(|row| row.ends_with("reason=span_indirect:other walks=3")), "{out}");
 }

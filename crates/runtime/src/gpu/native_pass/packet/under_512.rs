@@ -25,7 +25,7 @@ fn packet_under_512_report() {
             let w = matches!(label, "W" | "W0");
             let w2 = (label == "W2").then(|| rres_w2::arm.fixture_arm(epoch));
             arm(epoch, label != "L", label == "K2", false, false, false, label,
-                matches!(label, "K" | "K2"), w, w2.is_some(), None);
+                matches!(label, "K" | "K2"), w, w2.is_some(), None, None, None, false);
             window_report::score_fixture_entry(epoch);
             f.bind(SPOT);
             f.pool().producer(f.producer, false, |_, state| state.pass_epoch = epoch).unwrap();
@@ -38,6 +38,9 @@ fn packet_under_512_report() {
                 stop();
                 if w2.is_some() { rres_w2::stop(); }
                 let packet = f.report(label);
+                assert!(!packet.lines().any(|line| line.starts_with("NPASS PACKET_CLIP ")
+                    || line.starts_with("NPASS PACKET_VIEWPORT ") && line.contains(" binds=")
+                    || line.starts_with("NPASS PACKET_WALK_FINAL")));
                 assert_eq!(e1_counts(&packet, "NPASS PACKET ", &["walks_empty", "members"]), [1, 65]);
                 assert_eq!(e1_counts(&packet, "NPASS PACKET_MATCH ", &["handed_over"]), [65]);
                 report.push_str(&packet);
@@ -82,7 +85,7 @@ fn under_512_walks(f: &E1Fixture) {
         let _recording = rres_w::chunk(w_epoch(), start + 65 * 20);
         for i in 0..65 {
             let draw = start + i * 20;
-            let _scope = begin_draw(draw, false, || 0).0.unwrap();
+            let _scope = begin_draw(draw, false, || 0, || panic!("clip check is off")).0.unwrap();
             begin_operands(draw, false, None);
             compare_draw(DrawEvidence::cached(None));
         }

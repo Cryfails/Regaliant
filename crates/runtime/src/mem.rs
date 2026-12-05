@@ -3760,7 +3760,7 @@ fn section_split(v: &Vma, at: u64, why: usize) {
         .and_then(|_| sec::map_view(v.start, lo, which, off, win_prot(v.prot)))
         .and_then(|_| sec::map_view(at, v.end() - at, which, off + lo, win_prot(v.prot)));
     sec::split_end();
-    crate::gpu::resident::settled(v.start, v.size);
+    crate::gpu::resident::settled_with_split(v.start, v.size, r.is_ok());
     if let Err(e) = r {
         crate::error!("mem: splitting the view {:#x}+{:#x} at {at:#x}: {e}", v.start, v.size);
     }

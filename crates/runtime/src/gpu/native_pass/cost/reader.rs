@@ -1004,13 +1004,14 @@ fn sample_cost(
     Some((total / flips as f64, status))
 }
 
-pub(super) struct CostResult {
+pub(in crate::gpu::native_pass) struct CostResult {
     pub(super) full_ms: Option<f64>,
     pub(super) member_ticks: u64,
 }
 
-pub(super) fn render(
+pub(in crate::gpu::native_pass) fn render(
     out: &mut String, label: &str, window: &Window, flips: usize, pair_ticks: f64,
+    registry: Option<&readers::Registry>,
 ) -> CostResult {
     let cuts = window.edges.and_then(|(first, last)| cut(first).zip(cut(last)));
     let delta = |i: usize| cuts.as_ref().and_then(|(a, b)| b[i].checked_sub(a[i]));
@@ -1056,7 +1057,7 @@ pub(super) fn render(
     let mut measured_sites = 0;
     let mut missing_sites = 0;
     if window.legacy {
-    if let Some(registry) = readers::registry() {
+    if let Some(registry) = registry {
         for refused in registry.refused.iter().filter(|site| site.group != readers::proof::GROUP) {
             if refused.optional {
                 let status = if window.disables.contains(&refused.rva) { "disabled" } else { "unavailable" };
@@ -1128,6 +1129,9 @@ pub(super) fn render(
             setter_tsc += ticks;
             counter_qpc += counter_ticks;
             measured_sites += 1;
+        }
+        for (group, rva) in registry.packet_installs() {
+            let _ = writeln!(out, "NPASS READER_INSTALL label={label} group={group} rva={rva:#x} status=installed reason=none");
         }
     } else {
         missing_sites += 1;

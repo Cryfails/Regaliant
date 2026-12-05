@@ -1465,6 +1465,8 @@ pub struct Exec {
     /// buffer is `defer::deferred_cb`, the worker records its list and batches into one.
     rc: defer::Recorder,
     defer: bool,
+    /// `DS_NATIVE_PROBE_SPIN` (a probe): the spin kernel's pipeline, layout, set and buffer (`spin`).
+    spin: Option<(vk::Pipeline, vk::PipelineLayout, vk::DescriptorSet, Buffer)>,
 }
 
 impl Exec {
@@ -1531,7 +1533,7 @@ impl Exec {
         let period = unsafe { gpu.instance.get_physical_device_properties(gpu.pdev) }.limits.timestamp_period as f64;
         let tq = unsafe { gpu.device.create_query_pool(&vk::QueryPoolCreateInfo::default().query_type(vk::QueryType::TIMESTAMP).query_count(2 * TQ_PAIRS), None) }.ok().map(|p| (p, period));
         let rc = defer::Recorder::new(gpu.device.clone(), gpu.cond.clone(), gpu.ckpt.clone(), gpu.marker.clone());
-        Ok(Exec { gpu, mirror, ring, ring_head: 0, staging, st_head: 0, st_marks: RingMarks::default(), ring_marks: RingMarks::default(), zero, zero_ready: false, lod_rb, gds, watch, debug, pool, cb: None, dirty: false, dirty_light: false, marks_open: Vec::new(), light_uploads: true, timeline, value: 0, bind_timeline, bind_value: 0, in_flight: VecDeque::new(), retire_pending: Vec::new(), released_pins: Vec::new(), retire_queue: VecDeque::new(), retire_mem_pending: Vec::new(), retire_mem_queue: VecDeque::new(), free: Vec::new(), stats: Stats::default(), images: ImageArena::default(), serial: false, serial_dispatches: false, when: None, rec_loads: [Vec::new(), Vec::new()], stencil_probe: false, batch: None, draw_writes: false, draw_join: (false, None, None), cb_serial: 0, gfx_state: GfxCache::default(), wb: None, wmarks: None, wbg: None, wb_head: 0, wb_inflight: VecDeque::new(), wb_released: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)), marks: Vec::new(), marked: 0, guard: None, share: None, probes, probe_free: (0..PROBE_SLOTS).rev().collect(), tq, tq_next: 0, cb_slot: None, tq_covered: 0, gprof: None, last_groups: 0, cbind: None, crun: None, disp_writes: Vec::new(), gq: 0, batch_spare: Vec::new(), draw_copies: Vec::new(), istretch: None, rec_ctx: None, rec: None, rec_failed: false, segs: Vec::new(), lane: 0, lane_other: None, ring_base: 0, ring_size: RING_BYTES, st_base: 0, st_size: STAGING_BYTES, l1_timeline: vk::Semaphore::null(), l1_value: 0, tl_done: [0; 2], l1_in_flight: VecDeque::new(), waits: [None, None], waited_l1: 0, waited_sub: [0, 0], marked_since: [false, false], mdi_last_sig: 0, ring_vram, ring_dev, ring_copied: 0, ring_pending: Vec::new(), wbc: None, wbc_on: false, wbc_tag: 0, sub: None, join, bind_waited: [0, 0], rc, defer: false })
+        Ok(Exec { gpu, mirror, ring, ring_head: 0, staging, st_head: 0, st_marks: RingMarks::default(), ring_marks: RingMarks::default(), zero, zero_ready: false, lod_rb, gds, watch, debug, pool, cb: None, dirty: false, dirty_light: false, marks_open: Vec::new(), light_uploads: true, timeline, value: 0, bind_timeline, bind_value: 0, in_flight: VecDeque::new(), retire_pending: Vec::new(), released_pins: Vec::new(), retire_queue: VecDeque::new(), retire_mem_pending: Vec::new(), retire_mem_queue: VecDeque::new(), free: Vec::new(), stats: Stats::default(), images: ImageArena::default(), serial: false, serial_dispatches: false, when: None, rec_loads: [Vec::new(), Vec::new()], stencil_probe: false, batch: None, draw_writes: false, draw_join: (false, None, None), cb_serial: 0, gfx_state: GfxCache::default(), wb: None, wmarks: None, wbg: None, wb_head: 0, wb_inflight: VecDeque::new(), wb_released: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)), marks: Vec::new(), marked: 0, guard: None, share: None, probes, probe_free: (0..PROBE_SLOTS).rev().collect(), tq, tq_next: 0, cb_slot: None, tq_covered: 0, gprof: None, last_groups: 0, cbind: None, crun: None, disp_writes: Vec::new(), gq: 0, batch_spare: Vec::new(), draw_copies: Vec::new(), istretch: None, rec_ctx: None, rec: None, rec_failed: false, segs: Vec::new(), lane: 0, lane_other: None, ring_base: 0, ring_size: RING_BYTES, st_base: 0, st_size: STAGING_BYTES, l1_timeline: vk::Semaphore::null(), l1_value: 0, tl_done: [0; 2], l1_in_flight: VecDeque::new(), waits: [None, None], waited_l1: 0, waited_sub: [0, 0], marked_since: [false, false], mdi_last_sig: 0, ring_vram, ring_dev, ring_copied: 0, ring_pending: Vec::new(), wbc: None, wbc_on: false, wbc_tag: 0, sub: None, join, bind_waited: [0, 0], rc, defer: false, spin: None })
     }
 
     /// The pipeline of a program for these group size, RSRC2 and wave size
@@ -3524,6 +3526,38 @@ impl Exec {
         unsafe { self.rc.cmd_update_buffer(cb, self.mirror.buffer, guest - self.mirror.base, &bytes) };
         self.need_full();
         self.stats.writes += 1;
+        Ok(())
+    }
+
+    /// A probe (`DS_NATIVE_PROBE_SPIN=<steps>`): one workgroup of a dependent integer chain of
+    /// `steps` steps (`rdna::kernels::latency_test`) between two full barriers, GPU time added
+    /// where the caller records it.
+    pub fn spin(&mut self, steps: u32) -> Result<(), String> {
+        if self.spin.is_none() {
+            let binds = [rdna::translate::Binding { binding: 0, kind: rdna::translate::BindingKind::Debug }];
+            let (set_layout, layout) = self.gpu.module_layout(&binds)?;
+            let b = self.gpu.buffer(4 * 64 * 2, false)?;
+            let (_pool, set) = self.gpu.buffer_set(set_layout, &[(0, vk::DescriptorType::STORAGE_BUFFER, b.buffer, b.size)])?;
+            let (pipeline, _) = self.gpu.compute_pipeline(&rdna::kernels::latency_test(0x5e1), layout)?;
+            self.spin = Some((pipeline, layout, set, b));
+        }
+        let (pipeline, layout, set) = match self.spin.as_ref() {
+            Some(s) => (s.0, s.1, s.2),
+            None => return Err("no spin kernel".into()),
+        };
+        self.need_full();
+        let cb = self.cb()?;
+        let heap = self.gpu.heap_set;
+        let pc: Vec<u8> = [steps, 0u32].iter().flat_map(|w| w.to_le_bytes()).collect();
+        unsafe {
+            let d = &self.rc;
+            d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, pipeline);
+            d.cmd_bind_descriptor_sets(cb, vk::PipelineBindPoint::COMPUTE, layout, 0, &[set, heap], &[]);
+            self.cbind = None;
+            d.cmd_push_constants(cb, layout, vk::ShaderStageFlags::ALL, 0, &pc);
+            d.cmd_dispatch(cb, 1, 1, 1);
+        }
+        self.need_full();
         Ok(())
     }
 

@@ -3748,6 +3748,20 @@ fn chain_report(window: &str) {
 /// Alone mode's diagnosis: guest effects sent by the executor and made by the guest thread (the
 /// first 30 of each logged), and the last time the scheduler's blocked queues were logged.
 static GUEST_SENT: AtomicU64 = AtomicU64::new(0);
+
+/// `DS_NATIVE_PROBE_SPIN=<steps>` (a probe): GPU time added before the gathers of the first gather
+/// point after each flip (the title's first wait), `Exec::spin`; armed at each flip.
+fn probe_spin() -> u32 {
+    static N: OnceLock<u32> = OnceLock::new();
+    *N.get_or_init(|| {
+        let n = std::env::var("DS_NATIVE_PROBE_SPIN").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+        if n > 0 {
+            crate::info!("native exec: DS_NATIVE_PROBE_SPIN={n}: a spin of {n} steps before the gathers of the first gather point after each flip (a probe)");
+        }
+        n
+    })
+}
+static PROBE_ARMED: AtomicBool = AtomicBool::new(false);
 /// Labels read back from the mirror for a wait (alone mode).
 static MIRROR_LABELS: AtomicU64 = AtomicU64::new(0);
 static GUEST_MADE: AtomicU64 = AtomicU64::new(0);
@@ -11195,6 +11209,11 @@ impl Run {
             }
             self.ex.wbc_tag = (self.flips << 32) | (point_kind << 24) | ((self.cur_queue as u64 & 0xffff) << 8) | (self.stats.wbc_idx.1 & 0xff);
             self.stats.wbc_idx.1 += 1;
+        }
+        if point_kind == 1 {
+            PROBE_ARMED.store(true, Ordering::Relaxed);
+        } else if gathered && probe_spin() > 0 && PROBE_ARMED.swap(false, Ordering::Relaxed) {
+            self.ex.spin(probe_spin())?;
         }
         let gathers = if gathered { self.ex.gather_lanes(MARKS_BASE)? } else { Vec::new() };
         if acts.is_empty() && wbs.is_empty() && !gathered {

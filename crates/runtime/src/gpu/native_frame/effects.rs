@@ -10,6 +10,7 @@
 //! pages for the offline trace replay and the tests (no game).
 
 use super::reader::{Flow, Reader};
+use super::submit::{Effect, Stop, WaitEnd, WaitReq};
 use super::name;
 use crate::hle::libs::agc_cmd::op;
 use parking_lot::Mutex;
@@ -400,6 +401,24 @@ impl Reader {
                 if count == 0 {
                     return;
                 }
+                if let Some((s, slot)) = self.spine.clone() {
+                    // Lane S: the words are written in order behind the queue's pending effects (or at once when none is).
+                    let words: Vec<(u64, u32)> = (0..count).map(|i| (if no_incr { a } else { a + 4 * i }, p(3 + i))).collect();
+                    let label = if count == 1 {
+                        Some((a, p(3) as u64, false))
+                    } else if count == 2 && !no_incr {
+                        Some((a, p(3) as u64 | (p(4) as u64) << 32, true))
+                    } else {
+                        None
+                    };
+                    if label.is_some() {
+                        self.counts.labels += 1;
+                    }
+                    if let Err(Stop(n)) = s.write_words(slot, words, label) {
+                        self.stop(n, self.cur_packet);
+                    }
+                    return;
+                }
                 for i in 0..count {
                     let d = if no_incr { a } else { a + 4 * i };
                     self.host.wr32(d, p(3 + i));
@@ -433,6 +452,7 @@ impl Reader {
         let dst_a = addr64(p(3), p(4));
         self.counts.copies += 1;
         self.counts.copy_data += 1;
+        self.spine_note_copy();
         if matches!(src, 1 | 2) && !self.host.mapped(src_v, if wide { 8 } else { 4 }) {
             self.skips.note(name::COPY_DATA_SRC_UNREADABLE);
             return;
@@ -488,6 +508,7 @@ impl Reader {
         let src = addr64(p(1), p(2));
         let dst = addr64(p(3), p(4));
         self.counts.dma_data += 1;
+        self.spine_note_copy();
         if bytes == 0 {
             return;
         }
@@ -557,6 +578,41 @@ impl Reader {
             self.skips.note(name::RELEASE_MEM_GDS_DATA);
         }
         let write = matches!(data_sel, 1..=4);
+        if let Some((s, slot)) = self.spine.clone() {
+            // Lane S: the label, the clock stamp and the interrupt are effects of the queue's next batch, written by the
+            // completion thread once the queue's timeline passes it. Counted here as the step 1 path counts them.
+            let mut effects = Vec::new();
+            if write {
+                if !self.host.mapped(a, 8) {
+                    self.skips.note(name::RELEASE_MEM_OUTSIDE_MEMORY);
+                    return;
+                }
+                match data_sel {
+                    1 => {
+                        effects.push(Effect::Label { addr: a, value: data as u32 as u64, wide: false });
+                        self.counts.labels += 1;
+                    }
+                    2 => {
+                        effects.push(Effect::Label { addr: a, value: data, wide: true });
+                        self.counts.labels += 1;
+                    }
+                    _ => {
+                        effects.push(Effect::Stamp { addr: a });
+                        self.counts.timestamps += 1;
+                    }
+                }
+            }
+            if int_sel != 0 && int_sel != 3 {
+                self.counts.eop_interrupts += 1;
+                effects.push(Effect::Eop { ctx });
+            }
+            if !effects.is_empty() {
+                if let Err(Stop(n)) = s.release(slot, effects) {
+                    self.stop(n, self.cur_packet);
+                }
+            }
+            return;
+        }
         if write {
             if !self.host.mapped(a, 8) {
                 self.skips.note(name::RELEASE_MEM_OUTSIDE_MEMORY);
@@ -604,6 +660,9 @@ impl Reader {
         if !self.host.mapped(a, 8) {
             self.skips.note(name::WAIT_LABEL_UNREADABLE);
             return Flow::Next;
+        }
+        if let Some((s, slot)) = self.spine.clone() {
+            return self.wait_mem_spine(&s, slot, WaitReq { addr: a, wide, func, mask, reference });
         }
         let host = self.host.clone();
         let read = || if wide { host.rd64(a) } else { host.rd32(a) as u64 };
@@ -659,9 +718,19 @@ impl Reader {
         let index = a(1) as i32;
         let arg = addr64(a(3), a(4)) as i64;
         self.counts.flips += 1;
+        if let Some((s, slot)) = self.spine.clone() {
+            // Lane S: the flip closes the queue's batch and submits everything it holds (the present follows on the same queue).
+            if let Err(Stop(n)) = s.at_flip(slot) {
+                self.stop(n, self.cur_packet);
+                return;
+            }
+        }
         let host = self.host.clone();
         let mut r = host.flip(handle, index, arg);
         if r == Err(ERR_FLIP_QUEUE_FULL) {
+            if !self.spine_before_block() {
+                return;
+            }
             // A full flip queue stalls the queue, as on hardware; the vblank thread drains it.
             let start = Instant::now();
             let budget = host.wait_budget();
@@ -701,12 +770,66 @@ impl Reader {
         }
     }
 
+    /// Lane S: a COPY_DATA or DMA_DATA ran at once (counted when an effect of the queue is pending).
+    fn spine_note_copy(&self) {
+        if let Some((s, slot)) = &self.spine {
+            s.note_copy(*slot);
+        }
+    }
+
+    /// Lane S: before the reader blocks in a wait, everything its queue holds is submitted. False: S failed (a stop is recorded).
+    fn spine_before_block(&mut self) -> bool {
+        if let Some((s, slot)) = self.spine.clone() {
+            if let Err(Stop(n)) = s.before_block(slot) {
+                self.stop(n, self.cur_packet);
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Lane S: WAIT_REG_MEM against guest memory, on the queue's timeline. A wait that cannot be met ends by name.
+    fn wait_mem_spine(&mut self, s: &super::submit::Spine, slot: usize, req: WaitReq) -> Flow {
+        let start = Instant::now();
+        let end = s.wait_mem(slot, req, self.wait_flag);
+        let waited = start.elapsed().as_nanos() as u64;
+        self.counts.wait_ns += waited;
+        self.in_wait_ns += waited;
+        match end {
+            WaitEnd::Met { .. } => Flow::Next,
+            WaitEnd::Timeout(n) => {
+                if self.skips.count(n) < 4 {
+                    crate::warn!(
+                        "native_frame[{}]: WAIT_REG_MEM at {:#x}: [{:#x}] & {:#x} func {} ref {:#x} not met after {} ms ({n})",
+                        self.name,
+                        self.cur_packet,
+                        req.addr,
+                        req.mask,
+                        req.func,
+                        req.reference,
+                        waited / 1_000_000
+                    );
+                }
+                self.skips.note(n);
+                Flow::Next
+            }
+            WaitEnd::Shutdown => Flow::Stop,
+            WaitEnd::Failed(Stop(n)) => {
+                self.stop(n, self.cur_packet);
+                Flow::Stop
+            }
+        }
+    }
+
     /// The private WAIT_SAFE_FOR_RENDERING: until the display buffer is neither shown nor queued.
     pub(super) fn wait_safe_for_rendering(&mut self, handle: i32, index: i32) -> Flow {
         self.counts.display_waits += 1;
         let host = self.host.clone();
         if !host.display_busy(handle, index) {
             return Flow::Next;
+        }
+        if !self.spine_before_block() {
+            return Flow::Stop;
         }
         let start = Instant::now();
         let budget = host.wait_budget();
@@ -736,6 +859,10 @@ impl Reader {
     pub(super) fn wait_rewind_valid(&mut self, at: u64) -> bool {
         let host = self.host.clone();
         if host.rd32(at + 4) & (1 << 31) != 0 {
+            return true;
+        }
+        if !self.spine_before_block() {
+            // (The stop is recorded; the walk ends at its next packet.)
             return true;
         }
         let start = Instant::now();

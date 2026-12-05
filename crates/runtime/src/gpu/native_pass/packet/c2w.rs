@@ -288,13 +288,16 @@ impl SealNeed {
 }
 
 /// Full words captured at walk open from the same raster and depth owner reads.
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Default)]
 pub(super) struct OpenEvidence {
     raster_words: [Option<u32>; 3],
     depth_words: Option<[u32; 2]>,
+    bind: Option<Arc<BindTargets>>,
 }
 
 impl OpenEvidence {
+    pub(super) fn with_bind(bind: Option<Arc<BindTargets>>) -> Self { Self { bind, ..Self::default() } }
+
     pub(super) fn capture_raster(&mut self, matched: &[Read<RasterValue>; 3], slots: &[u8; 48]) {
         self.raster_words = std::array::from_fn(|i| matched[i].ok().map(|_| dword(slots, i * 16 + 4)));
     }
@@ -335,12 +338,21 @@ impl Default for SealRecord {
 
 // The armed score owns one row per packet slot. A batch already retains its
 // score, so replay keeps the original rows alive even after a new arm.
-pub(super) struct SealTable(Box<[parking_lot::RwLock<SealRecord>]>);
+pub(super) struct SealTable(
+    Box<[parking_lot::RwLock<SealRecord>]>,
+    // Allocated only with the armed seals.
+    Box<[BindTargetSlot]>,
+);
 
 impl SealTable {
     fn new() -> Self {
-        Self((0..SLOT_COUNT).map(|_| parking_lot::RwLock::new(SealRecord::default())).collect())
+        Self(
+            (0..SLOT_COUNT).map(|_| parking_lot::RwLock::new(SealRecord::default())).collect(),
+            (0..PRODUCERS).map(|_| BindTargetSlot::default()).collect(),
+        )
     }
+
+    pub(super) fn bind_slot(&self, index: usize) -> &BindTargetSlot { &self.1[index] }
 
     pub(super) fn capture_open(&self, id: usize, open: OpenEvidence) {
         // Packet ownership pins the slot until its batch is done. A new walk
@@ -3971,7 +3983,7 @@ mod tests {
     fn c2w_34_only_uses_the_raw_word_with_the_same_sealed_constructor() {
         let raster = RasterValue { mode: 0x40, cull: 1, bias: [0; 2] };
         let part = PassSlot { bind_rva: SPOT, valid: 1, depth: 1, extent: [1024, 768], ..Default::default() };
-        let mut evidence = OpenEvidence { raster_words: [Some(0x0100_0249); 3], depth_words: None };
+        let mut evidence = OpenEvidence { bind: None, raster_words: [Some(0x0100_0249); 3], depth_words: None };
         let walk = Walk { caller_rva: SPOT, values: OpenValues {
             pass: Ok(part), raster: [Ok(raster); 3],
             polygon: Ok(0), preset: Ok([0; 32]), ..Default::default()
@@ -4953,9 +4965,9 @@ fn c2w_33c_armed_slots_keep_the_candidate_record_until_reused() {
     let score = Arc::new(c3::Score::new(walk.epoch, c3::Mode::Native));
     let table = score.seals.get_or_init(SealTable::new);
     pending.c3 = Some(Arc::clone(&score));
-    let open = OpenEvidence { raster_words: [Some(0x0100_0249); 3], depth_words: Some([7, 11]) };
+    let open = OpenEvidence { bind: None, raster_words: [Some(0x0100_0249); 3], depth_words: Some([7, 11]) };
     let need = SealNeed { status: Ok(()), runs: 1, descriptors: 3, sgpr_dwords: 8, ..SealNeed::NONE };
-    table.capture_open(id, open);
+    table.capture_open(id, open.clone());
     seal_candidate(pending.c3.as_deref(), id, |out| *out = need);
     println!("C2W seal table bytes={}", size_of_val(&*table.0));
     let batch = pending.publish(&pool);

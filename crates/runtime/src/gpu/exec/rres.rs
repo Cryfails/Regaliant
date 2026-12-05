@@ -13,6 +13,7 @@ use super::{
 };
 use crate::gpu::{fe2, images, precache, resident, shaders, tune, verify};
 use images::BackingStamp;
+use handback::{FinishedDepth, HandbackRefusal, PassRecord};
 use crate::gpu::resident::{MIRROR_BASE, PAGE};
 use crate::mem;
 use super::{Bound, Prepared, Resolved, BindingKind};
@@ -21,6 +22,7 @@ use ash::vk::Handle as _;
 
 pub(in crate::gpu) mod snapshot;
 mod clear;
+pub(in crate::gpu) mod handback;
 pub(in crate::gpu) mod whole;
 #[cfg(test)]
 mod tests;
@@ -653,6 +655,21 @@ impl Exec {
         }
         // (The epoch the commit just proved current, held under MEM.)
         Ok(claimed.then(|| BackingHold::new(*stamp, Recording { map_gen: stamp.mapping_epoch, ..self.recording_state() })))
+    }
+
+    /// Hands the finished native depth image (`finish_native_depth`) to the old core's image cache.
+    /// Under the mapping lock the hold's executor part is rechecked and the executor's own pending
+    /// state is checked; then the cache checks and publishes in one step (`Images::publish_native_depth`).
+    /// Every check precedes every change; a refusal changes nothing the old core reads. Off (not
+    /// armed at boot): refuses before any lock or lookup.
+    pub(in crate::gpu) fn publish_native_depth(&self, rec: &PassRecord, done: &FinishedDepth) -> Result<(), HandbackRefusal> {
+        if !images::backing_armed() {
+            return Err(BackingRefusal::Unarmed.into());
+        }
+        let _mapping = mem::MEM.try_lock().ok_or(BackingRefusal::Busy)?;
+        rec.hold.recheck_with(self.recording_state())?;
+        handback::exec_order(self, rec)?;
+        images::publish_native_depth_try(rec, done)
     }
 }
 

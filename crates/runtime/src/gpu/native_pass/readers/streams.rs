@@ -145,6 +145,10 @@ impl LifeSlot {
 }
 
 const PROBES: usize = 8;
+/// Attempts at one consistent (born, died) pair before the read counts as retired.
+const LOOKUP_TRIES: usize = 8;
+/// A lifetime that could not be read consistently: no birth, a death that nothing precedes.
+const TORN: Life = Life { born: 0, died: u64::MAX };
 
 /// A bounded table of table-array lifetimes keyed by address. An install
 /// stamps a new birth sequence and clears the death. A retirement stamps the
@@ -182,10 +186,18 @@ impl<const N: usize> Lives<N> {
 
     /// False when the table is full for this key. The caller counts the drop.
     pub(super) fn install(&self, key: u64) -> bool {
+        self.install_with(key, || {})
+    }
+
+    /// `between` runs between the two stores of a birth.
+    fn install_with(&self, key: u64, between: impl FnOnce()) -> bool {
         let Some(slot) = (key != 0).then(|| self.find(key, true)).flatten() else { return false };
         let seq = self.seq.fetch_add(1, Relaxed) + 1;
-        slot.died.store(0, Release);
+        // The birth first, then the clear of the death: a reader between the two stores sees the new birth
+        // with the old death, which looks retired, never the old birth looking live.
         slot.born.store(seq, Release);
+        between();
+        slot.died.store(0, Release);
         true
     }
 
@@ -200,14 +212,21 @@ impl<const N: usize> Lives<N> {
         self.lookup_with(key, || {})
     }
 
-    /// `between` runs after the first read of the birth. A rebirth stores the death, then the birth, so a
-    /// reader that sees one birth before and another after has read a pair that never existed together.
+    /// `between` runs after the first read of the birth of each attempt. A pair is returned only when both
+    /// reads of the birth agree. Only an absent key is `None`: a read that does not settle within the bound
+    /// is a retired birth (`TORN`), which every check refuses.
     fn lookup_with(&self, key: u64, mut between: impl FnMut()) -> Option<Life> {
         let slot = (key != 0).then(|| self.find(key, false)).flatten()?;
-        let born = slot.born.load(Acquire);
-        between();
-        let died = slot.died.load(Acquire);
-        (slot.born.load(Acquire) == born).then_some(Life { born, died })
+        for _ in 0..LOOKUP_TRIES {
+            let born = slot.born.load(Acquire);
+            between();
+            let died = slot.died.load(Acquire);
+            if slot.born.load(Acquire) == born {
+                return Some(Life { born, died });
+            }
+            std::hint::spin_loop();
+        }
+        Some(TORN)
     }
 
     pub(super) fn now(&self) -> u64 {
@@ -279,6 +298,7 @@ struct KeptSlot {
     seq: AtomicU64,
     table: AtomicU64,
     born: AtomicU64,
+    digest: AtomicU64,
     /// Length of the copy in bytes in the low 32 bits, bit 32 = stable across the copy.
     meta: AtomicU64,
     words: [AtomicU64; KEPT_WORDS],
@@ -290,6 +310,7 @@ impl KeptSlot {
             seq: AtomicU64::new(0),
             table: AtomicU64::new(0),
             born: AtomicU64::new(0),
+            digest: AtomicU64::new(0),
             meta: AtomicU64::new(0),
             words: [const { AtomicU64::new(0) }; KEPT_WORDS],
         }
@@ -319,8 +340,10 @@ impl<const N: usize> Kept<N> {
         (((table >> 3).wrapping_mul(0x9e37_79b9_7f4a_7c15)) >> 40) as usize % N
     }
 
-    /// The copy of `bytes` (its length is recorded as given, at most 176 are stored). False when dropped.
-    pub(super) fn put(&self, table: u64, born: u64, stable: bool, bytes: &[u8]) -> bool {
+    /// The copy of `bytes` (its length is recorded as given, at most 176 are stored), bound to the receipt's
+    /// digest. A copy already held under the same (table, birth, digest) keeps an unstable mark. False when
+    /// dropped.
+    pub(super) fn put(&self, table: u64, born: u64, digest: u64, stable: bool, bytes: &[u8]) -> bool {
         if table == 0 {
             return false;
         }
@@ -328,12 +351,12 @@ impl<const N: usize> Kept<N> {
         let mut choice = None;
         for step in 0..KEPT_PROBES.min(N) {
             let slot = &self.slots[(start + step) % N];
-            let (key, stamp) = (slot.table.load(Relaxed), slot.born.load(Relaxed));
-            if (key, stamp) == (table, born) {
+            let key = (slot.table.load(Relaxed), slot.born.load(Relaxed), slot.digest.load(Relaxed));
+            if key == (table, born, digest) {
                 choice = Some(slot);
                 break;
             }
-            if key == 0 && choice.is_none() {
+            if key.0 == 0 && choice.is_none() {
                 choice = Some(slot);
             }
         }
@@ -342,11 +365,16 @@ impl<const N: usize> Kept<N> {
         if seq & 1 != 0 || slot.seq.compare_exchange(seq, seq + 1, AcqRel, Relaxed).is_err() {
             return false;
         }
+        // The data stores must not move above the odd sequence word.
+        std::sync::atomic::fence(Release);
+        let held = (slot.table.load(Relaxed), slot.born.load(Relaxed), slot.digest.load(Relaxed)) == (table, born, digest);
+        let stable = stable && (!held || slot.meta.load(Relaxed) >> 32 & 1 != 0);
         let mut padded = [0u8; TABLE_BYTES];
         let used = bytes.len().min(TABLE_BYTES);
         padded[..used].copy_from_slice(&bytes[..used]);
         slot.table.store(table, Relaxed);
         slot.born.store(born, Relaxed);
+        slot.digest.store(digest, Relaxed);
         slot.meta.store(bytes.len() as u64 | u64::from(stable) << 32, Relaxed);
         for (cell, chunk) in slot.words.iter().zip(padded.chunks_exact(8)) {
             cell.store(u64::from_le_bytes(chunk.try_into().unwrap()), Relaxed);
@@ -355,7 +383,7 @@ impl<const N: usize> Kept<N> {
         true
     }
 
-    pub(super) fn get(&self, table: u64, born: u64) -> Option<KeptCopy> {
+    pub(super) fn get(&self, table: u64, born: u64, digest: u64) -> Option<KeptCopy> {
         if table == 0 {
             return None;
         }
@@ -363,7 +391,11 @@ impl<const N: usize> Kept<N> {
         for step in 0..KEPT_PROBES.min(N) {
             let slot = &self.slots[(start + step) % N];
             let before = slot.seq.load(Acquire);
-            if before & 1 != 0 || slot.table.load(Relaxed) != table || slot.born.load(Relaxed) != born {
+            if before & 1 != 0
+                || slot.table.load(Relaxed) != table
+                || slot.born.load(Relaxed) != born
+                || slot.digest.load(Relaxed) != digest
+            {
                 continue;
             }
             let meta = slot.meta.load(Relaxed);
@@ -504,8 +536,9 @@ pub(super) fn observe<const N: usize, const K: usize>(
     if let (Some(before), Verdict::Valid) = (before, receipt.verdict) {
         // One fixed copy of the bytes already read. Stable: the same birth before and after, not retired.
         let stable = before == life && life.is_some_and(|life| life.born != 0 && life.died == 0);
-        kept.put(table, receipt.born, stable, &raw);
-        KEPT_COPIES.fetch_add(1, Relaxed);
+        if kept.put(table, receipt.born, receipt.digest, stable, &raw) {
+            KEPT_COPIES.fetch_add(1, Relaxed);
+        }
     }
     receipt
 }
@@ -616,7 +649,7 @@ pub(super) fn stream_table<const K: usize>(
 ) -> Result<StreamTable, TableRefusal> {
     use TableRefusal::{BindingUnproven, StateUnread};
     let receipt = receipt.ok_or(StateUnread)?;
-    let Some(kept) = store.get(receipt.table, receipt.born) else {
+    let Some(kept) = store.get(receipt.table, receipt.born, receipt.digest) else {
         return Err(match receipt.verdict {
             Verdict::Valid | Verdict::Unreadable | Verdict::NullTable | Verdict::Bit6Unreadable => StateUnread,
             _ => BindingUnproven,
@@ -1347,7 +1380,7 @@ mod tests {
         // A receipt taken without arming keeps nothing and refuses by name.
         let empty = Kept::<8>::new();
         let plain = look(&memory, &lives, run());
-        assert!(empty.get(TABLE, plain.born).is_none());
+        assert!(empty.get(TABLE, plain.born, plain.digest).is_none());
         assert_eq!(stream_table(Some(&plain), lives.lookup(TABLE), &empty, true).unwrap_err().name(), "slot_state_unread");
         // The receipt is not widened: its size is part of the reserved pool.
         assert!(std::mem::size_of::<Receipt>() <= 112);
@@ -1363,18 +1396,18 @@ mod tests {
         put(&mut memory, TABLE, &table[..100]);
         let partial = look_keep(&memory, &lives, &store, run());
         assert_eq!(partial.verdict, Verdict::Unreadable);
-        assert!(store.get(TABLE, 1).is_none());
+        assert!(store.get(TABLE, 1, partial.digest).is_none());
         assert_eq!(stream_table(Some(&partial), lives.lookup(TABLE), &store, true).unwrap_err().name(), "slot_state_unread");
         assert_eq!(stream_table(None, None, &store, true).unwrap_err().name(), "slot_state_unread");
         // A kept copy whose length is not exactly 11 entries is refused.
         put(&mut memory, TABLE, &table);
         let receipt = look_keep(&memory, &lives, &store, run());
         for len in [0usize, 175, 177] {
-            assert!(store.put(TABLE, 1, true, &vec![0xaa; len]));
+            assert!(store.put(TABLE, 1, receipt.digest, true, &vec![0xaa; len]));
             assert_eq!(stream_table(Some(&receipt), lives.lookup(TABLE), &store, true).unwrap_err().name(), "slot_binding_unproven", "{len}");
         }
         // A compare against a short game table refuses.
-        assert!(store.put(TABLE, 1, true, &table));
+        assert!(store.put(TABLE, 1, receipt.digest, true, &table));
         let kept = stream_table(Some(&receipt), lives.lookup(TABLE), &store, true).unwrap();
         assert_eq!(kept.compare(&table[..175]).unwrap_err().name(), "slot_binding_unproven");
     }
@@ -1411,13 +1444,18 @@ mod tests {
         let (memory, _) = mesh();
         let lives = Lives::<8>::new();
         lives.install(TABLE);
-        // The lookup never returns a pair read across a rebirth.
-        let torn = lives.lookup_with(TABLE, || {
-            lives.retire(TABLE);
-            lives.install(TABLE);
+        // A rebirth during the first attempt is retried: the pair returned is one that existed together.
+        let mut reborn = false;
+        let settled = lives.lookup_with(TABLE, || {
+            if !reborn {
+                reborn = true;
+                lives.retire(TABLE);
+                lives.install(TABLE);
+            }
         });
-        assert_eq!(torn, None);
-        assert_eq!(lives.lookup(TABLE).map(|life| life.died), Some(0));
+        assert!(reborn);
+        assert_eq!(settled, lives.lookup(TABLE));
+        assert_eq!(settled.map(|life| life.died), Some(0));
         // A rebirth during the 176 byte copy leaves the copy unproven.
         let lives = Lives::<8>::new();
         let store = Kept::<8>::new();
@@ -1456,6 +1494,106 @@ mod tests {
             true,
         );
         assert_eq!(stream_table(Some(&receipt), lives.lookup(TABLE), &store, true).unwrap_err().name(), "slot_binding_unproven");
+    }
+
+    #[test]
+    fn a_lookup_between_the_two_install_stores_reads_retired() {
+        let lives = Lives::<8>::new();
+        lives.install(TABLE);
+        lives.retire(TABLE);
+        let retired = lives.lookup(TABLE).unwrap();
+        assert!(retired.died != 0);
+        // The lookup lands exactly between the birth store and the death clear of the rebirth.
+        let mut seen = None;
+        assert!(lives.install_with(TABLE, || seen = lives.lookup(TABLE)));
+        let torn = seen.expect("known key");
+        assert!(torn.died != 0, "a torn read must look retired, saw {torn:?}");
+        assert_eq!(lives.lookup(TABLE).map(|life| life.died), Some(0));
+    }
+
+    #[test]
+    fn a_torn_read_of_a_known_key_is_never_absent_or_live() {
+        let (memory, _) = mesh();
+        let lives = Lives::<8>::new();
+        let store = Kept::<8>::new();
+        lives.install(TABLE);
+        let receipt = look_keep(&memory, &lives, &store, run());
+        assert_eq!(receipt.verdict, Verdict::Valid);
+        // A tear that never settles within the bound is not absent: it reads as a retired birth.
+        let mut attempts = 0;
+        let torn = lives.lookup_with(TABLE, || {
+            attempts += 1;
+            lives.retire(TABLE);
+            lives.install(TABLE);
+        });
+        assert!(attempts > 1 && attempts <= 16, "bounded retries, {attempts}");
+        let torn = torn.expect("a known key is never absent");
+        assert!(torn.died != 0);
+        assert_eq!(late_verdict(&receipt, Some(torn)), Verdict::Stale);
+        assert!(stale(&receipt, Some(torn)));
+        assert_eq!(stream_table(Some(&receipt), Some(torn), &store, true).unwrap_err().name(), "slot_binding_unproven");
+        assert!(matches!(field_state(Some(receipt), Some(torn), true), FieldState::Unreadable(t) if t.reason == "stream_table_retired"));
+        // Only an absent key is None.
+        assert_eq!(lives.lookup(0x7777_0000), None);
+    }
+
+    #[test]
+    fn a_copy_belongs_to_its_own_receipt() {
+        let (mut memory, table) = mesh();
+        let lives = Lives::<8>::new();
+        let store = Kept::<8>::new();
+        lives.install(TABLE);
+        let first = look_keep(&memory, &lives, &store, run());
+        // The game's words change with no lifetime event: a second receipt on the same key.
+        let mut changed = table;
+        changed[3 * 16] ^= 0x55;
+        put(&mut memory, TABLE, &changed);
+        let second = look_keep(&memory, &lives, &store, run());
+        assert_eq!((first.table, first.born), (second.table, second.born));
+        assert_ne!(first.digest, second.digest);
+        let own = stream_table(Some(&first), lives.lookup(TABLE), &store, true);
+        assert!(own.as_ref().map_or(true, |kept| kept.bytes() == &table), "R1 never gets R2's copy");
+        let other = stream_table(Some(&second), lives.lookup(TABLE), &store, true).unwrap();
+        assert_eq!(other.bytes(), &changed);
+        // An unstable receipt never borrows the stable flag of a later one on the same copy.
+        let lives = Lives::<8>::new();
+        let store = Kept::<8>::new();
+        lives.install(TABLE);
+        put(&mut memory, TABLE, &table);
+        let mut reborn = false;
+        let unstable = observe(
+            &mut |address: u64, bytes: &mut [u8]| {
+                if address == TABLE && !reborn {
+                    reborn = true;
+                    lives.retire(TABLE);
+                    lives.install(TABLE);
+                }
+                memory.read(address, bytes)
+            },
+            &lives,
+            &store,
+            run(),
+            true,
+        );
+        let later = look_keep(&memory, &lives, &store, run());
+        assert_eq!((unstable.born, unstable.digest), (later.born, later.digest));
+        for receipt in [&unstable, &later] {
+            assert_eq!(stream_table(Some(receipt), lives.lookup(TABLE), &store, true).unwrap_err().name(), "slot_binding_unproven");
+        }
+    }
+
+    #[test]
+    fn a_dropped_put_is_not_counted_as_a_copy() {
+        let _serial = serial();
+        let (memory, _) = mesh();
+        let lives = Lives::<8>::new();
+        let busy = Kept::<1>::new();
+        busy.slots[0].seq.store(1, Relaxed);
+        let before = kept_copies();
+        let receipt = observe(&mut |a: u64, b: &mut [u8]| memory.read(a, b), &lives, &busy, run(), true);
+        assert_eq!(receipt.verdict, Verdict::Valid);
+        assert_eq!(kept_copies(), before);
+        assert_eq!(stream_table(Some(&receipt), None, &busy, true).unwrap_err().name(), "slot_state_unread");
     }
 
     #[test]
@@ -1501,7 +1639,7 @@ mod tests {
         // Armed: exactly one 176 byte copy per receipt.
         let armed = capture_once(9);
         assert_eq!(kept_copies(), before + 1);
-        assert_eq!(KEPT.get(TABLE, armed.born).map(|copy| copy.len), Some(176));
+        assert_eq!(KEPT.get(TABLE, armed.born, armed.digest).map(|copy| copy.len), Some(176));
         set_switch(false);
         arm(11);
     }

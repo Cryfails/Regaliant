@@ -299,6 +299,10 @@ struct RowRegs {
     part: u64,
     /// R15: the row.
     row: u64,
+    /// R12: the material the consumer already read.
+    material: u64,
+    /// R14D: the slot mask it already read.
+    mask: u32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -324,7 +328,7 @@ fn row_join(image: u64, regs: RowRegs, read: &mut RowRead<'_>) -> Result<RowJoin
         read(at?, &mut raw)?;
         Some(u64::from_le_bytes(raw))
     }
-    let RowRegs { frame, owner, encoder, root, part, row } = regs;
+    let RowRegs { frame, owner, encoder, root, part, row, material: claimed, mask: claimed_mask } = regs;
     (|| {
         if frame == 0 || owner == 0 || encoder == 0 || root == 0 || part == 0 || row == 0 {
             return None;
@@ -340,12 +344,14 @@ fn row_join(image: u64, regs: RowRegs, read: &mut RowRead<'_>) -> Result<RowJoin
         }
         let geometry = word(read, Some(part))?;
         let material = word(read, geometry.checked_add(0x20))?;
-        if material == 0 {
+        // The consumer already holds the material in R12 and its mask in R14D: both must agree with the words.
+        if material == 0 || material != claimed {
             return None;
         }
         let mut mask = [0; 4];
         read(material.checked_add(0x3f4)?, &mut mask)?;
-        Some(RowJoin { slot: slot as u8, material, mask: u32::from_le_bytes(mask) })
+        let mask = u32::from_le_bytes(mask);
+        (mask == claimed_mask).then_some(RowJoin { slot: slot as u8, material, mask })
     })()
     .ok_or(ROOT_FRAME)
 }
@@ -358,6 +364,8 @@ fn read_row_frame(args: &HookArgs<'_>, capture: &Capture<State>) -> Result<(u64,
         root: args.gpr(6),
         part: args.gpr(13),
         row: args.gpr(15),
+        material: args.gpr(12),
+        mask: args.gpr(14) as u32,
     };
     let join = row_join(crate::jobidle::image_base(), regs, &mut |address: u64, bytes: &mut [u8]| {
         capture.copy(address, bytes)
@@ -838,7 +846,7 @@ mod tests {
     }
 
     fn row_regs() -> RowRegs {
-        RowRegs { frame: FRAME, owner: OWNER, encoder: ENCODER, root: 0xc000, part: PART, row: ROW }
+        RowRegs { frame: FRAME, owner: OWNER, encoder: ENCODER, root: 0xc000, part: PART, row: ROW, material: MATERIAL, mask: 0x15b }
     }
 
     fn join(stack: &Stack, regs: RowRegs) -> Result<RowJoin, TraceId> {
@@ -873,6 +881,8 @@ mod tests {
             RowRegs { frame: FRAME + 16, ..row_regs() },
             RowRegs { frame: 0, ..row_regs() },
             RowRegs { owner: 0, ..row_regs() },
+            RowRegs { material: MATERIAL + 8, ..row_regs() },
+            RowRegs { mask: 0x15f, ..row_regs() },
         ] {
             assert_eq!(join(&good, regs), Err(ROOT_FRAME), "{regs:?}");
         }

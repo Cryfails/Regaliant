@@ -1165,6 +1165,7 @@ impl Reg {
                 }
             }
         }
+        let t_made = std::time::Instant::now();
         let shared_from = if super::exec::shares_textures() && !self.no_share.contains(&grown) { Some(self.share(ex, &grown, &d, false)) } else { None };
         let (n, share_at) = match shared_from {
             Some(Ok((n, at))) => (n, Some(at)),
@@ -1176,6 +1177,8 @@ impl Reg {
             }
             None => (ex.make_image(&d)?, None),
         };
+        // (The hitch census, NATIVE-DESIGN.md 9 step 1: an image made at its first use.)
+        crate::gpu::hitch::note_since(crate::gpu::hitch::Kind::Image, t_made, || format!("{:#x} {}x{}x{} {:?} ({} levels) made at flip {}", grown.base, grown.width, grown.height, grown.layers, grown.format, grown.levels, self.title_flip));
         self.stats.images += 1;
         let base = key.base;
         let others = self.at_base.get(&base).cloned().unwrap_or_default();
@@ -1480,7 +1483,10 @@ impl Reg {
         let filled = planned.and_then(|(raw, plan)| {
             let region = super::watch::watch(key.base, plan.size).ok_or("its memory not watchable")?;
             let img = &self.images.get(key).ok_or("no image")?.n;
-            match super::tex::first_fill(ex, img, key.base, &plan, region) {
+            let t_fill = std::time::Instant::now();
+            let r = super::tex::first_fill(ex, img, key.base, &plan, region);
+            crate::gpu::hitch::note_since(crate::gpu::hitch::Kind::Upload, t_fill, || format!("texture {:#x} {}x{}x{} {:?} filled at its first use at flip {}", key.base, key.width, key.height, key.layers, key.format, self.title_flip));
+            match r {
                 Ok(zeroed) => Ok((raw, plan, region, zeroed)),
                 Err(e) => {
                     super::watch::unwatch(region);
@@ -1559,7 +1565,10 @@ impl Reg {
             if n.generation != r.generation {
                 continue;
             }
-            if let Err(e) = super::tex::apply(ex, &img.n, &n.plan, &r) {
+            let t_apply = std::time::Instant::now();
+            let applied = super::tex::apply(ex, &img.n, &n.plan, &r);
+            crate::gpu::hitch::note_since(crate::gpu::hitch::Kind::Upload, t_apply, || format!("texture {:#x} {}x{}x{} {:?}: its changed parts copied in", r.key.base, r.key.width, r.key.height, r.key.layers, r.key.format));
+            if let Err(e) = applied {
                 static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
                 if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 20 {
                     crate::warn!("native exec: native texture {:#x} {}x{}x{} {:?}: its changed parts not copied in: {e}", r.key.base, r.key.width, r.key.height, r.key.layers, r.key.format);

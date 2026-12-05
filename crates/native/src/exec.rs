@@ -126,6 +126,16 @@ const WB_BYTES: u64 = 32 << 20;
 /// usable dropped pages there, the fault family's marker (NATIVE-FINDINGS.md 2026-12-04).
 pub const WB_RING_RECORDS: u32 = 32768;
 
+/// The runtime's hitch census (its `gpu::hitch`, NATIVE-DESIGN.md 9 step 1): a wait of the
+/// executor's thread for its GPU, from `t0` to now, with what it waited for.
+pub static HITCH_GPU_WAIT: std::sync::OnceLock<fn(Instant, &str)> = std::sync::OnceLock::new();
+
+fn note_gpu_wait(t0: Instant, what: &str) {
+    if let Some(f) = HITCH_GPU_WAIT.get() {
+        f(t0, what);
+    }
+}
+
 /// The ring's records as made (`enable_marks`; a power of two): the guest thread's apply reads it.
 pub static WB_RING_N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(WB_RING_RECORDS);
 /// Whether the gather's ring is in cached host memory (`Gpu::buffer_cached`; logged by the runtime).
@@ -1977,6 +1987,7 @@ impl Exec {
                 let vals = [last.value];
                 vkr(unsafe { self.gpu.device.wait_semaphores(&vk::SemaphoreWaitInfo::default().semaphores(&sems).values(&vals), 20_000_000_000) }, "wait for the executor's work")?;
                 self.stats.wait_ns += t.elapsed().as_nanos() as u64;
+                note_gpu_wait(t, "all of the executor's work done (its command buffers back)");
             }
             // (The join's last value: both lanes' work.)
             if let Some((s, v)) = self.join.as_ref().map(|j| (j.sem, j.value)).filter(|&(_, v)| v > 0) {
@@ -1984,6 +1995,7 @@ impl Exec {
                 let (sems, vals) = ([s], [v]);
                 vkr(unsafe { self.gpu.device.wait_semaphores(&vk::SemaphoreWaitInfo::default().semaphores(&sems).values(&vals), 20_000_000_000) }, "wait for the lanes' work")?;
                 self.stats.wait_ns += t.elapsed().as_nanos() as u64;
+                note_gpu_wait(t, "the lanes' work done");
             }
         }
         let done = vkr(unsafe { self.gpu.device.get_semaphore_counter_value(self.timeline) }, "timeline value")?;
@@ -2276,6 +2288,7 @@ impl Exec {
             }
             self.stats.wb_waits += 1;
             self.stats.wb_wait_ns += t.elapsed().as_nanos() as u64;
+            note_gpu_wait(t, "a write-back's gather released");
         }
     }
 
@@ -3289,6 +3302,7 @@ impl Exec {
         self.tl_done[l] = self.tl_done[l].max(v);
         self.stats.wait_ns += t.elapsed().as_nanos() as u64;
         self.stats.ring_waits += 1;
+        note_gpu_wait(t, "a ring's bytes free (the GPU behind)");
         Ok(())
     }
 

@@ -51,10 +51,37 @@ pub enum Kind {
     /// uploads) and armings (`gpu::fe2`), a file read waiting for an
     /// arming, a mapping change waiting for the guest memory's readers.
     Mirror,
+    /// The native executor waiting for a pipeline another thread builds (a
+    /// prebuild worker's): which one and why it was not ready in its line.
+    PipeWait,
+    /// An image made at its first use (the native executor's: its memory,
+    /// the image and its views).
+    Image,
+    /// One command of the native front's stages (the pre-walk, the records,
+    /// the walk) taking long: a program's first decoding among them.
+    Walk,
+    /// The presenter waiting (its frame's fence, a swapchain image).
+    Present,
 }
 
-const KINDS: usize = 8;
-const NAMES: [&str; KINDS + 1] = ["pipeline", "translation", "upload", "GPU wait", "CP wait", "file", "recording", "memory", "unexplained"];
+const KINDS: usize = 12;
+const NAMES: [&str; KINDS + 1] = ["pipeline", "translation", "upload", "GPU wait", "CP wait", "file", "recording", "memory", "pipeline wait", "image", "walk", "present", "unexplained"];
+
+/// Work shorter than `MIN_US` is not kept as an event: its time is added up by kind for the
+/// frame it fell in (`ACC`, taken at each presented flip into a hitch's causes) and for the
+/// window (`WIN_US`, `WIN_N`: all work noted, the census of the windows' hitches' causes;
+/// the native line's census, NATIVE-DESIGN.md 9 step 1).
+static ACC: [AtomicU64; KINDS] = [const { AtomicU64::new(0) }; KINDS];
+static WIN_US: [AtomicU64; KINDS] = [const { AtomicU64::new(0) }; KINDS];
+static WIN_N: [AtomicU64; KINDS] = [const { AtomicU64::new(0) }; KINDS];
+
+/// Short work of `kind` (`us`), added up (`ACC`).
+fn accrue(kind: Kind, us: u64) {
+    let k = kind as usize;
+    ACC[k].fetch_add(us, Ordering::Relaxed);
+    WIN_US[k].fetch_add(us, Ordering::Relaxed);
+    WIN_N[k].fetch_add(1, Ordering::Relaxed);
+}
 
 /// Work shorter than this is not kept (us).
 const MIN_US: u64 = 2_000;
@@ -391,9 +418,13 @@ pub fn now_us() -> u64 {
 /// for the hitch reports (kept if at least 2 ms long; `what` is called only
 /// then).
 pub fn note(kind: Kind, start: u64, end: u64, what: impl FnOnce() -> String) {
-    if end.saturating_sub(start) < MIN_US {
+    let us = end.saturating_sub(start);
+    if us < MIN_US {
+        accrue(kind, us);
         return;
     }
+    WIN_US[kind as usize].fetch_add(us, Ordering::Relaxed);
+    WIN_N[kind as usize].fetch_add(1, Ordering::Relaxed);
     let e = Event { start, end, kind, thread: crate::log::thread_name(), what: what() };
     let mut s = STATE.lock();
     if s.events.len() >= KEEP {
@@ -415,6 +446,7 @@ pub fn note_since(kind: Kind, t0: std::time::Instant, what: impl FnOnce() -> Str
     // thread's track: what a recording thread was doing inside a command.)
     let tl = us >= 100 && super::timeline::on();
     if us < MIN_US && !tl {
+        accrue(kind, us);
         return;
     }
     let text = what();
@@ -422,6 +454,7 @@ pub fn note_since(kind: Kind, t0: std::time::Instant, what: impl FnOnce() -> Str
         super::timeline::span_ago(us, || format!("{}: {text}", NAMES[kind as usize]));
     }
     if us < MIN_US {
+        accrue(kind, us);
         return;
     }
     let end = now_us();
@@ -433,6 +466,10 @@ pub fn note_since(kind: Kind, t0: std::time::Instant, what: impl FnOnce() -> Str
 /// over it is a hitch: logged with the work that overlapped it (from a
 /// median before its start, as work just before a frame delays it too).
 pub fn flip(n: u64, us: u64) {
+    // (The frame's short work by kind, `accrue`.)
+    let acc: [u64; KINDS] = std::array::from_fn(|k| ACC[k].swap(0, Ordering::Relaxed));
+    // (The native executor's totals at this present, for a hitch's split.)
+    crate::native_rt::exec::present_mark(us);
     let mut s = STATE.lock();
     let prev = s.last_flip;
     s.last_flip = us;
@@ -466,7 +503,7 @@ pub fn flip(n: u64, us: u64) {
         spans[e.kind as usize].push((a, b));
         over.push((b - a, e));
     }
-    let mut sum = [0u64; KINDS];
+    let mut sum = acc;
     for (k, v) in spans.iter_mut().enumerate() {
         v.sort_unstable();
         let mut end = 0u64;
@@ -485,7 +522,7 @@ pub fn flip(n: u64, us: u64) {
     // The four longest, and the longest on a command processor when none
     // of them is (background compiles at a level load crowd out what the
     // command processors met).
-    let background = |e: &Event| e.thread.starts_with("gpu-compile") || e.thread.starts_with("gpu-async") || e.thread.starts_with("gpu-precompile");
+    let background = |e: &Event| e.thread.starts_with("gpu-compile") || e.thread.starts_with("gpu-async") || e.thread.starts_with("gpu-precompile") || e.thread.starts_with("native-prebuild");
     let n_shown = shown_top();
     let mut shown: Vec<&(u64, &Event)> = over.iter().take(n_shown).collect();
     if shown.iter().all(|x| background(x.1)) {
@@ -499,6 +536,11 @@ pub fn flip(n: u64, us: u64) {
         if kinds.is_empty() { "no long work noted meanwhile".to_string() } else { kinds.join(", ") },
         if longest.is_empty() { String::new() } else { format!("longest: {}", longest.join("; ")) }
     );
+    // (The native executor's split of the frame: its time by kind of op, idle and blocked, its
+    // GPU, its pipelines and images, NATIVE-DESIGN.md 9 step 1.)
+    if let Some(t) = crate::native_rt::exec::explain_frame(prev, us) {
+        crate::info!("hitch native: flip {n}: {t}");
+    }
     // The title's main thread meanwhile (`DS_HITCH_TRACE=1`).
     if let Some(t) = crate::guestprof::explain(prev, us) {
         crate::info!("hitch title: flip {n}: {t}");
@@ -535,6 +577,14 @@ pub fn window_report_and_reset() -> String {
         let w: Vec<String> = s.worst.iter().take(3).map(|&(d, f)| format!("{:.0} ms (flip {f})", d as f64 / 1e3)).collect();
         format!("{} hitches, {:.0} ms over the median (by cause, ms: {}); longest {}", s.hitches, s.excess as f64 / 1e3, by.join(", "), w.join(", "))
     };
+    // (All the work noted in the window by kind, hitch or not: ms and pieces.)
+    let noted: Vec<String> = (0..KINDS)
+        .filter_map(|k| {
+            let (t, c) = (WIN_US[k].swap(0, Ordering::Relaxed), WIN_N[k].swap(0, Ordering::Relaxed));
+            (c > 0).then(|| format!("{} {:.0} ({c})", NAMES[k], t as f64 / 1e3))
+        })
+        .collect();
+    let line = format!("{line}; work noted (ms, pieces): {}", if noted.is_empty() { "none".to_string() } else { noted.join(", ") });
     s.hitches = 0;
     s.excess = 0;
     s.by_kind = [0; KINDS + 1];

@@ -1302,6 +1302,8 @@ fn program(st: &mut State, kind: u8, addr: u64, user_sgprs: u16) -> Option<(&'st
     };
     st.frame.prep_ns += t.elapsed().as_nanos() as u64;
     st.frame.new_progs += 1;
+    // (The hitch census, NATIVE-DESIGN.md 9 step 1: a program's first decoding in the front.)
+    crate::gpu::hitch::note_since(crate::gpu::hitch::Kind::Walk, t, || format!("stage {kind} program at {addr:#x} decoded at its first sight ({})", made.map_or("failed".to_string(), |(p, _)| format!("{:016x}", p.hash))));
     st.progs.insert((addr, kind, user_sgprs), made);
     if prewalk_mode() != 0 {
         PRE_PROGS.write().get_or_insert_with(Default::default).insert((addr, kind, user_sgprs), made);

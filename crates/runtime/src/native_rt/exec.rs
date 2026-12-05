@@ -1865,6 +1865,75 @@ static WINDOW_MARK_EXEC: parking_lot::Mutex<Option<String>> = parking_lot::Mutex
 static WINDOW_MARK_WALK: parking_lot::Mutex<Option<String>> = parking_lot::Mutex::new(None);
 static WINDOWS: AtomicBool = AtomicBool::new(false);
 
+/// The executor's running totals (the hitch census, NATIVE-DESIGN.md 9 step 1): its time busy,
+/// idle and blocked, by kind of op, its GPU's busy time and its waits for it, its pipelines made
+/// on its thread and its waits for the workers' (counts, times), its draws and dispatches, and
+/// the title's reads of GPU results that waited (count, us). Published by the executor's thread
+/// (`Run::publish`, `LIVE`), copied at each presented flip (`present_mark`); `explain_frame`
+/// takes the difference over a frame.
+#[derive(Clone, Copy)]
+struct ExecSample {
+    flips: u64,
+    busy: Duration,
+    idle: Duration,
+    blocked: Duration,
+    kinds: [Duration; 16],
+    gpu_ns: u64,
+    wait_ns: u64,
+    cs: [u64; 2],
+    cs_t: [Duration; 2],
+    gfx: [u64; 2],
+    gfx_t: [Duration; 2],
+    draws: u64,
+    dispatches: u64,
+    reads: [u64; 2],
+}
+
+static LIVE: parking_lot::Mutex<Option<ExecSample>> = parking_lot::Mutex::new(None);
+static AT_PRESENTS: parking_lot::Mutex<VecDeque<(u64, ExecSample)>> = parking_lot::Mutex::new(VecDeque::new());
+static PUBLISH_N: AtomicU64 = AtomicU64::new(0);
+
+/// A presented flip at `us` (`gpu::hitch::flip`): the executor's totals now kept for it.
+pub fn present_mark(us: u64) {
+    let Some(x) = *LIVE.lock() else { return };
+    let mut g = AT_PRESENTS.lock();
+    if g.len() >= 256 {
+        g.pop_front();
+    }
+    g.push_back((us, x));
+}
+
+/// The executor's split of a presented frame [a, b] (the presents' times, us on
+/// `gpu::hitch::now_us`'s clock; a hitch's line, `gpu::hitch::flip`): its totals at the two
+/// presents' marks, differenced.
+pub fn explain_frame(a: u64, b: u64) -> Option<String> {
+    let g = AT_PRESENTS.lock();
+    let y = g.iter().rev().find(|(t, _)| *t <= b)?.1;
+    let x = g.iter().rev().find(|(t, _)| *t <= a)?.1;
+    let ms = |d: Duration| d.as_secs_f64() * 1e3;
+    let mut k: Vec<(usize, Duration)> = (0..16).map(|i| (i, y.kinds[i].saturating_sub(x.kinds[i]))).filter(|v| v.1 >= Duration::from_micros(500)).collect();
+    k.sort_by(|p, q| q.1.cmp(&p.1));
+    let kinds: Vec<String> = k.iter().take(5).map(|(i, t)| format!("{} {:.1}", OP_KINDS[*i], ms(*t))).collect();
+    let pipes = |n: [u64; 2], m: [u64; 2], t: [Duration; 2], u: [Duration; 2]| format!("{} made on its thread ({:.0} ms), {} waited for ({:.0} ms)", n[0] - m[0], ms(t[0].saturating_sub(u[0])), n[1] - m[1], ms(t[1].saturating_sub(u[1])));
+    Some(format!(
+        "the executor's flips {}..{}: busy {:.1} ms ({}), idle {:.1}, blocked {:.1}; {} draws, {} dispatches; its GPU busy {:.1} ms, its waits for it {:.1} ms; compute pipelines {}; graphics {}; the title's reads of GPU results waiting {} ({:.1} ms)",
+        x.flips,
+        y.flips,
+        ms(y.busy.saturating_sub(x.busy)),
+        if kinds.is_empty() { "-".to_string() } else { kinds.join(", ") },
+        ms(y.idle.saturating_sub(x.idle)),
+        ms(y.blocked.saturating_sub(x.blocked)),
+        y.draws - x.draws,
+        y.dispatches - x.dispatches,
+        y.gpu_ns.saturating_sub(x.gpu_ns) as f64 / 1e6,
+        y.wait_ns.saturating_sub(x.wait_ns) as f64 / 1e6,
+        pipes(y.cs, x.cs, y.cs_t, x.cs_t),
+        pipes(y.gfx, x.gfx, y.gfx_t, x.gfx_t),
+        y.reads[0] - x.reads[0],
+        y.reads[1].saturating_sub(x.reads[1]) as f64 / 1e3
+    ))
+}
+
 /// A frame window's mark (`WINDOW_MARK_EXEC`).
 pub fn window_mark(name: &str) {
     WINDOWS.store(true, Ordering::Relaxed);
@@ -1909,6 +1978,40 @@ struct Prebuild {
     seen: HashSet<u64>,
     seen_pairs: HashSet<(u64, u64)>,
     last_pair: (u64, u64),
+    /// When each key was handed to the workers and by whom (`BEGUN_BY`): a wait's or an inline
+    /// build's cause in the hitch census (NATIVE-DESIGN.md 9 step 1).
+    began: HashMap<PreKey, (Instant, u8)>,
+    /// The last `take` found the preparation's job for its key not yet begun by a worker (the
+    /// executor makes it).
+    unbegun: bool,
+}
+
+/// Who handed a pipeline to the workers (`Prebuild::began`).
+const BEGUN_BY: [&str; 3] = ["the look-ahead", "the queued work at a miss", "the preparation"];
+
+/// The hitch census (NATIVE-DESIGN.md 9 step 1): the executor's wait of `waited` for a pipeline a
+/// worker builds, with when and by whom it was begun and its build's time.
+fn note_pipe_wait(what: &str, waited: Duration, began: Option<(Instant, u8)>, built: Duration) {
+    use crate::gpu::hitch;
+    let t0 = Instant::now().checked_sub(waited).unwrap_or_else(Instant::now);
+    hitch::note_since(hitch::Kind::PipeWait, t0, || {
+        let by = match began {
+            Some((at, b)) => format!("begun {:.0} ms before its use by {}", at.elapsed().saturating_sub(waited).as_secs_f64() * 1e3, BEGUN_BY[b as usize % 3]),
+            None => "begun by ?".to_string(),
+        };
+        format!("{what}: {by}, built in {:.0} ms on a worker", built.as_secs_f64() * 1e3)
+    });
+}
+
+/// The hitch census: a pipeline made just now on the executor's thread in `made` (its
+/// translation `translated` of it first, then the driver's part), and why it was not begun ahead.
+fn note_pipe_inline(what: &str, made: Duration, translated: Duration, why: &str) {
+    use crate::gpu::hitch;
+    let end = hitch::now_us();
+    let start = end.saturating_sub(made.as_micros() as u64);
+    let mid = (start + translated.as_micros() as u64).min(end);
+    hitch::note(hitch::Kind::Translate, start, mid, || format!("{what} on the executor's thread ({why})"));
+    hitch::note(hitch::Kind::Pipeline, mid, end, || format!("{what} on the executor's thread ({why})"));
 }
 
 /// A pipeline the workers build (`Prebuild`): a dispatch's by its key, a draw's by its key's hash
@@ -2063,26 +2166,33 @@ impl Prebuild {
             });
         }
         crate::info!("native exec: compute{} pipelines built ahead of their first use on {n} workers (DS_NATIVE_PREBUILD)", if prebuild_gfx_on() { " and graphics" } else { "" });
-        Prebuild { tx, tx_prep, done, claimed, inflight: HashSet::new(), prep_keys: HashSet::new(), prep_taken: 0, seen: HashSet::new(), seen_pairs: HashSet::new(), last_pair: (0, 0) }
+        Prebuild { tx, tx_prep, done, claimed, inflight: HashSet::new(), prep_keys: HashSet::new(), prep_taken: 0, seen: HashSet::new(), seen_pairs: HashSet::new(), last_pair: (0, 0), began: HashMap::new(), unbegun: false }
     }
 
-    /// Whether the look-ahead should start `key` on a worker now: not begun by anyone (a kept
-    /// variant still queued is taken on here, the preparation passing it over). (`start`, its
-    /// name before, makes the workers.)
-    fn begin(&mut self, key: PreKey) -> bool {
+    /// Whether the look-ahead (`by` 0) or the queued work at a miss (1) should start `key` on a
+    /// worker now: not begun by anyone (a kept variant still queued is taken on here, the
+    /// preparation passing it over). (`start`, its name before, makes the workers.)
+    fn begin(&mut self, key: PreKey, by: u8) -> bool {
         self.inflight.insert(key);
-        self.claimed.lock().insert(key)
+        let b = self.claimed.lock().insert(key);
+        if b {
+            self.began.insert(key, (Instant::now(), by));
+        }
+        b
     }
 
     /// The pipeline built for `key`, waiting for it while it is being built; None when none was
-    /// started, or a kept variant's build had not begun (the caller makes it).
+    /// started, or a kept variant's build had not begun (the caller makes it: `unbegun`).
     fn take(&mut self, key: &PreKey) -> Option<(PreOut, Duration)> {
+        self.unbegun = false;
         if !self.inflight.contains(key) {
             return None;
         }
         if self.claimed.lock().insert(*key) {
             self.inflight.remove(key);
             self.prep_keys.remove(key);
+            self.began.remove(key);
+            self.unbegun = true;
             return None;
         }
         let t = Instant::now();
@@ -2091,6 +2201,7 @@ impl Prebuild {
         loop {
             if let Some(r) = g.remove(key) {
                 self.inflight.remove(key);
+                self.began.remove(key);
                 if self.prep_keys.remove(key) && !matches!(r, PreOut::Missing) {
                     self.prep_taken += 1;
                 }
@@ -9265,6 +9376,12 @@ struct XStats {
     gfx_prebuild_wait: Duration,
     /// The time the graphics pipelines made at their draw took (the executor's thread).
     gfx_inline: Duration,
+    /// The compute pipelines made on the executor's thread and their time, and the waits of 0.1 ms
+    /// or more for the workers' (compute, graphics): `explain_frame`'s split.
+    cs_inline: Duration,
+    cs_inline_n: u64,
+    cs_waits: u64,
+    gfx_waits: u64,
     /// `Run::miss_ahead`: its scans of the queued ops, the pipelines it started on the workers,
     /// and its time.
     miss_scans: u64,
@@ -9815,7 +9932,7 @@ impl Run {
                     let pb = self.prebuild.as_mut().unwrap();
                     pb.seen_pairs.insert(pair);
                     pb.last_pair = pair;
-                    if !self.gfx.contains_key(&key) && pb.begin(PreKey::Gfx(key)) {
+                    if !self.gfx.contains_key(&key) && pb.begin(PreKey::Gfx(key), 0) {
                         let job = GfxJob { vs: d.vs.0, vspec, ps: d.ps.as_ref().map(|x| x.0).zip(pspec), desc: d.plan.desc };
                         let _ = pb.tx.send((PreKey::Gfx(key), PreJob::Gfx(Box::new(job))));
                         self.stats.gfx_prebuilds += 1;
@@ -9839,7 +9956,7 @@ impl Run {
                     }
                     let pb = self.prebuild.as_mut().unwrap();
                     pb.seen.insert(pid);
-                    if !self.pipes.contains_key(&key) && pb.begin(PreKey::Cs(key)) {
+                    if !self.pipes.contains_key(&key) && pb.begin(PreKey::Cs(key), 0) {
                         let _ = pb.tx.send((PreKey::Cs(key), PreJob::Cs(d.prog, spec)));
                         self.stats.prebuilds += 1;
                     }
@@ -11017,7 +11134,18 @@ impl Run {
                 self.chunk_t = Some(t);
             }
         }
-        self.stats.busy += t.elapsed();
+        let took = t.elapsed();
+        self.stats.busy += took;
+        if took >= Duration::from_micros(200) || PUBLISH_N.fetch_add(1, Ordering::Relaxed) & 63 == 0 {
+            self.publish();
+        }
+    }
+
+    /// The hitch census: the executor's running totals published (`LIVE`, `explain_frame`).
+    fn publish(&self) {
+        let st = &self.stats;
+        let x = ExecSample { flips: self.flips, busy: st.busy, idle: st.idle, blocked: st.blocked, kinds: st.t_kinds, gpu_ns: self.ex.stats.gpu_busy_ns, wait_ns: self.ex.stats.wait_ns, cs: [st.cs_inline_n, st.cs_waits], cs_t: [st.cs_inline, st.prebuild_wait], gfx: [st.gfx_pipes.saturating_sub(st.gfx_prebuilt), st.gfx_waits], gfx_t: [st.gfx_inline, st.gfx_prebuild_wait], draws: st.draws, dispatches: st.dispatches, reads: [ALONE_READ_WAITS[0].load(Ordering::Relaxed), ALONE_READ_WAITS[1].load(Ordering::Relaxed)] };
+        *LIVE.lock() = Some(x);
     }
 
     /// A wait blocked over `FORCE_AFTER` while nothing runs passes when guest
@@ -12737,6 +12865,10 @@ impl Run {
             }
             std::thread::sleep(Duration::from_micros(100));
         }
+        // (The hitch census, NATIVE-DESIGN.md 9 step 1: the executor waiting for the guest
+        // thread to apply the GPU's results.)
+        let site_k = self.drain_note.as_ref().map_or(0, |n| n[0].min(3) as usize);
+        crate::gpu::hitch::note_since(crate::gpu::hitch::Kind::Mirror, t, || format!("a drain for {} (the GPU's results into guest memory first)", ["?", "a take's pages", "a snapshot's spans", "an upload"][site_k]));
         // (One of 20 ms or more logged with its cause, the first 60: at the level's first frame a
         // take's drain took ~1 s, the title's reads of GPU results timing out meanwhile, run -014514.)
         if let Some(n) = self.drain_note.take() {
@@ -13161,6 +13293,8 @@ impl Run {
                     }
                     *g = Some((tf0, self.stats.t_kinds, self.stats.blocked, self.stats.idle, xs));
                 }
+                // (The hitch census's totals, `explain_frame`.)
+                self.publish();
                 // (An A/B phase ended by a switch change: its flips, the GPU's busy time and the
                 // executor's a flip.)
                 let g = SWITCH_GEN.load(Ordering::Relaxed);
@@ -13896,6 +14030,22 @@ impl Run {
     /// A dispatch's compute pipeline spec (`dispatch`, and the look-ahead in `take`): the program's,
     /// with its group size, RSRC2, wave size, batched mode, its images' classes, a probe asked for,
     /// and alone mode's write marks.
+    /// Why a pipeline made at its use on the executor's thread was not begun ahead (the hitch
+    /// census, `note_pipe_inline`): `seen`, whether the look-ahead met its program or pair of
+    /// stages (`unit`) before; after `Prebuild::take`.
+    fn unbegun_why(&self, seen: bool, unit: &str) -> String {
+        let Some(p) = self.prebuild.as_ref() else { return "not begun ahead: no workers".to_string() };
+        if p.unbegun {
+            return "not begun ahead: the preparation's job not yet taken by a worker".to_string();
+        }
+        let prep = if super::prep::on() { "not in the preparation, " } else { "" };
+        if seen {
+            format!("not begun ahead: {prep}a variant the look-ahead does not start (its {unit} met before)")
+        } else {
+            format!("not begun ahead: {prep}its {unit} met first at its use")
+        }
+    }
+
     /// A pipeline missing at its use whose build is not done (`draw`, `dispatch`, before it is
     /// made or waited for): `miss_ahead`.
     fn miss_note(&mut self, k: PreKey) {
@@ -13983,7 +14133,7 @@ impl Run {
             }
             if let Some(pb) = self.prebuild.as_mut() {
                 for (_, k, job) in jobs {
-                    if pb.begin(k) {
+                    if pb.begin(k, 1) {
                         let _ = pb.tx.send((k, job));
                         self.stats.miss_started += 1;
                     }
@@ -14032,6 +14182,7 @@ impl Run {
             };
             if pb.inflight.insert(key) {
                 pb.prep_keys.insert(key);
+                pb.began.insert(key, (Instant::now(), 2));
                 let _ = pb.tx_prep.send((key, PreJob::Prep(Box::new(v), part)));
             }
         }
@@ -14751,10 +14902,13 @@ impl Run {
             let spec = self.pipe_spec(&d, &classes, batched);
             CUR_PIPE_PROG.store(d.prog.hash, Ordering::Relaxed);
             // (Built ahead on a worker, `Prebuild`: taken, or waited for while it is being built.)
+            let (began, seen) = self.prebuild.as_ref().map_or((None, false), |p| (p.began.get(&PreKey::Cs(key)).copied(), p.seen.contains(&d.prog.id)));
             let pre = self.prebuild.as_mut().and_then(|p| p.take(&PreKey::Cs(key))).and_then(|(o, w)| match o {
                 PreOut::Cs(r) => Some((r, w)),
                 PreOut::Gfx(_) | PreOut::Missing => None,
             });
+            let what = || format!("cs {:016x} (group {:?}{})", d.prog.hash, d.local, if batched { ", batched" } else { "" });
+            let inline = pre.is_none();
             let made = match pre {
                 Some((r, waited)) => {
                     self.stats.prebuilt += 1;
@@ -14762,12 +14916,21 @@ impl Run {
                     if self.stats.prebuilt <= 40 || waited >= Duration::from_millis(50) && self.stats.prebuilt % 10 == 0 {
                         crate::info!("native exec: program {:016x}'s pipeline taken built ahead at flip {} (waited {:.1} ms for it; built in {:.1} ms on a worker)", d.prog.hash, self.flips, waited.as_secs_f64() * 1e3, r.as_ref().map_or(0.0, |b| b.made_in.as_secs_f64() * 1e3));
                     }
+                    if waited >= Duration::from_micros(100) {
+                        self.stats.cs_waits += 1;
+                        note_pipe_wait(&what(), waited, began, r.as_ref().map_or(Duration::ZERO, |b| b.made_in));
+                    }
                     r.and_then(|b| self.ex.pipe_from(b))
                 }
                 None => self.ex.pipe(d.prog.hash, &d.prog.insts, &d.prog.plan, &spec),
             };
             let p = match made {
                 Ok(p) => {
+                    if inline {
+                        self.stats.cs_inline += p.made_in;
+                        self.stats.cs_inline_n += 1;
+                        note_pipe_inline(&what(), p.made_in, p.translated_in, &self.unbegun_why(seen, "program"));
+                    }
                     self.stats.pipes += 1;
                     self.stats.compile += p.made_in;
                     self.stats.translate += p.translated_in;
@@ -15055,10 +15218,13 @@ impl Run {
             super::prep::note(&super::prep::Variant::Gfx { vs: d.vs.0.id, ps: d.ps.as_ref().map(|x| x.0.id), vclasses: vclasses.clone(), pclasses: pclasses.clone(), desc: p.desc, ps_state: p.ps.clone(), vs_wave64: p.vs_wave64, base_instance: p.base_instance });
             let (vspec, pspec) = self.gfx_specs(&d, &vclasses, &pclasses);
             // (Built ahead on a worker, `Prebuild`: taken, or waited for while it is being built.)
+            let pair = (d.vs.0.id, d.ps.as_ref().map_or(0, |x| x.0.id));
+            let (began, seen) = self.prebuild.as_ref().map_or((None, false), |x| (x.began.get(&PreKey::Gfx(key)).copied(), x.seen_pairs.contains(&pair)));
             let pre = self.prebuild.as_mut().and_then(|x| x.take(&PreKey::Gfx(key))).and_then(|(o, w)| match o {
                 PreOut::Gfx(r) => Some((r, w)),
                 PreOut::Cs(_) | PreOut::Missing => None,
             });
+            let what = || format!("vs {:016x} ps {:016x}", d.vs.0.hash, d.ps.as_ref().map_or(0, |x| x.0.hash));
             let inline = pre.is_none();
             let r = match pre {
                 Some((r, waited)) => {
@@ -15066,6 +15232,10 @@ impl Run {
                     self.stats.gfx_prebuild_wait += waited;
                     if waited >= Duration::from_millis(20) {
                         crate::info!("native exec: vs {:016x} ps {:016x}: its pipeline taken built ahead at flip {} (waited {:.1} ms for it)", d.vs.0.hash, d.ps.as_ref().map_or(0, |x| x.0.hash), self.flips, waited.as_secs_f64() * 1e3);
+                    }
+                    if waited >= Duration::from_micros(100) {
+                        self.stats.gfx_waits += 1;
+                        note_pipe_wait(&what(), waited, began, r.as_ref().map_or(Duration::ZERO, |b| b.made_in));
                     }
                     r.and_then(|b| self.ex.gfx_from(b))
                 }
@@ -15077,6 +15247,7 @@ impl Run {
                     self.stats.compile += g.made_in;
                     if inline {
                         self.stats.gfx_inline += g.made_in;
+                        note_pipe_inline(&what(), g.made_in, g.translated_in, &self.unbegun_why(seen, "pair of stages"));
                     }
                     self.stats.translate += g.translated_in;
                     if g.heavy > 0 {
@@ -15978,6 +16149,8 @@ fn run(rx: Receiver<Msg>) {
         }
     };
     crate::info!("native exec: the records' ring in {}; compute modules declare maximal reconvergence: {}", ex.ring_place(), ex.gpu.max_reconv);
+    // (The hitch census: the executor's waits for its GPU noted, NATIVE-DESIGN.md 9 step 1.)
+    let _ = ::native::exec::HITCH_GPU_WAIT.set(|t0, what| crate::gpu::hitch::note_since(crate::gpu::hitch::Kind::GpuWait, t0, || what.to_string()));
     let _ = NATIVE_BUDGET.set(ex.gpu.budget());
     let mut ex = ex;
     ex.serial = std::env::var("DS_NATIVE_EXEC_BARRIERS").ok().as_deref() == Some("all");
@@ -16282,6 +16455,7 @@ fn run(rx: Receiver<Msg>) {
         } else {
             r.stats.blocked += tw.elapsed();
         }
+        r.publish();
         match got {
             Ok(Msg::Sub(s)) => r.take(s),
             Ok(Msg::Frame(v)) => {

@@ -880,7 +880,11 @@ fn own_show(p: Picture, hdr: bool) -> Option<Picture> {
         let f = o.frame % OWN_FRAMES;
         o.frame += 1;
         let d = o.device.clone();
+        // (The hitch census, NATIVE-DESIGN.md 9 step 1: the presenter's waits.)
+        let tw = std::time::Instant::now();
         d.wait_for_fences(&[o.fences[f]], true, u64::MAX).ok();
+        crate::gpu::hitch::note_since(crate::gpu::hitch::Kind::Present, tw, || "its frame's fence (the presenter's copy before)".to_string());
+        let tw = std::time::Instant::now();
         // (On the executor's queue the image is taken with a fence, waited for here: the queue's
         // submission below waits for nothing of the window system's.)
         let (acq_sem, acq_fence) = if o.shared { (vk::Semaphore::null(), o.acq_fence) } else { (o.acquire[f], vk::Fence::null()) };
@@ -903,6 +907,7 @@ fn own_show(p: Picture, hdr: bool) -> Option<Picture> {
                 return Some(p);
             }
         };
+        crate::gpu::hitch::note_since(crate::gpu::hitch::Kind::Present, tw, || "a swapchain image".to_string());
         d.reset_fences(&[o.fences[f]]).ok();
         let cmd = o.cmds[f];
         d.reset_command_buffer(cmd, vk::CommandBufferResetFlags::empty()).ok();

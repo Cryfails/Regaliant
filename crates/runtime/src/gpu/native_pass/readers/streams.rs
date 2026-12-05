@@ -145,6 +145,10 @@ impl LifeSlot {
 }
 
 const PROBES: usize = 8;
+/// Attempts at one consistent (born, died) pair before the read counts as retired.
+const LOOKUP_TRIES: usize = 8;
+/// A lifetime that could not be read consistently: a birth no receipt can carry, a death that nothing precedes.
+const TORN: Life = Life { born: u64::MAX, died: u64::MAX };
 
 /// A bounded table of table-array lifetimes keyed by address. An install
 /// stamps a new birth sequence and clears the death. A retirement stamps the
@@ -182,10 +186,18 @@ impl<const N: usize> Lives<N> {
 
     /// False when the table is full for this key. The caller counts the drop.
     pub(super) fn install(&self, key: u64) -> bool {
+        self.install_with(key, || {})
+    }
+
+    /// `between` runs between the two stores of a birth.
+    fn install_with(&self, key: u64, between: impl FnOnce()) -> bool {
         let Some(slot) = (key != 0).then(|| self.find(key, true)).flatten() else { return false };
         let seq = self.seq.fetch_add(1, Relaxed) + 1;
-        slot.died.store(0, Release);
+        // The birth first, then the clear of the death: a reader between the two stores sees the new birth
+        // with the old death, which looks retired, never the old birth looking live.
         slot.born.store(seq, Release);
+        between();
+        slot.died.store(0, Release);
         true
     }
 
@@ -197,8 +209,24 @@ impl<const N: usize> Lives<N> {
     }
 
     pub(super) fn lookup(&self, key: u64) -> Option<Life> {
+        self.lookup_with(key, || {})
+    }
+
+    /// `between` runs after the first read of the birth of each attempt. A pair is returned only when both
+    /// reads of the birth agree. Only an absent key is `None`: a read that does not settle within the bound
+    /// is a retired birth (`TORN`), which every check refuses.
+    fn lookup_with(&self, key: u64, mut between: impl FnMut()) -> Option<Life> {
         let slot = (key != 0).then(|| self.find(key, false)).flatten()?;
-        Some(Life { born: slot.born.load(Acquire), died: slot.died.load(Acquire) })
+        for _ in 0..LOOKUP_TRIES {
+            let born = slot.born.load(Acquire);
+            between();
+            let died = slot.died.load(Acquire);
+            if slot.born.load(Acquire) == born {
+                return Some(Life { born, died });
+            }
+            std::hint::spin_loop();
+        }
+        Some(TORN)
     }
 
     pub(super) fn now(&self) -> u64 {
@@ -252,6 +280,140 @@ pub(super) struct Receipt {
     pub(super) bind: Option<Bind>,
 }
 
+// ---------------------------------------------------------- kept tables
+
+/// Copies of the table kept. It moves only when the receipt is armed.
+static KEPT_COPIES: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(test)]
+pub(super) fn kept_copies() -> u64 {
+    KEPT_COPIES.load(Relaxed)
+}
+
+const KEPT_WORDS: usize = TABLE_BYTES / 8;
+const KEPT_PROBES: usize = 4;
+
+/// One kept copy, behind a sequence word: even is stable, odd is being written.
+struct KeptSlot {
+    seq: AtomicU64,
+    table: AtomicU64,
+    born: AtomicU64,
+    digest: AtomicU64,
+    /// Length of the copy in bytes in the low 32 bits, bit 32 = stable across the copy.
+    meta: AtomicU64,
+    words: [AtomicU64; KEPT_WORDS],
+}
+
+impl KeptSlot {
+    const fn new() -> Self {
+        Self {
+            seq: AtomicU64::new(0),
+            table: AtomicU64::new(0),
+            born: AtomicU64::new(0),
+            digest: AtomicU64::new(0),
+            meta: AtomicU64::new(0),
+            words: [const { AtomicU64::new(0) }; KEPT_WORDS],
+        }
+    }
+}
+
+/// A copy of one table array's 176 bytes as the game wrote them, in a static bounded store keyed by (table
+/// address, birth). The receipt itself is not widened: its size is part of the reserved pool. Nothing here
+/// allocates, locks or waits. A writer that finds a slot busy drops its copy, and a reader that sees a slot
+/// change gets nothing, so a lost or replaced copy refuses as unread.
+pub(super) struct Kept<const N: usize> {
+    slots: [KeptSlot; N],
+}
+
+pub(super) struct KeptCopy {
+    pub(super) bytes: [u8; TABLE_BYTES],
+    pub(super) len: u32,
+    pub(super) stable: bool,
+}
+
+impl<const N: usize> Kept<N> {
+    pub(super) const fn new() -> Self {
+        Self { slots: [const { KeptSlot::new() }; N] }
+    }
+
+    fn start(table: u64) -> usize {
+        (((table >> 3).wrapping_mul(0x9e37_79b9_7f4a_7c15)) >> 40) as usize % N
+    }
+
+    /// The copy of `bytes` (its length is recorded as given, at most 176 are stored), bound to the receipt's
+    /// digest. A copy already held under the same (table, birth, digest) keeps an unstable mark. False when
+    /// dropped.
+    pub(super) fn put(&self, table: u64, born: u64, digest: u64, stable: bool, bytes: &[u8]) -> bool {
+        if table == 0 {
+            return false;
+        }
+        let start = Self::start(table);
+        let mut choice = None;
+        for step in 0..KEPT_PROBES.min(N) {
+            let slot = &self.slots[(start + step) % N];
+            let key = (slot.table.load(Relaxed), slot.born.load(Relaxed), slot.digest.load(Relaxed));
+            if key == (table, born, digest) {
+                choice = Some(slot);
+                break;
+            }
+            if key.0 == 0 && choice.is_none() {
+                choice = Some(slot);
+            }
+        }
+        let slot = choice.unwrap_or(&self.slots[start]);
+        let seq = slot.seq.load(Acquire);
+        if seq & 1 != 0 || slot.seq.compare_exchange(seq, seq + 1, AcqRel, Relaxed).is_err() {
+            return false;
+        }
+        // The data stores must not move above the odd sequence word.
+        std::sync::atomic::fence(Release);
+        let held = (slot.table.load(Relaxed), slot.born.load(Relaxed), slot.digest.load(Relaxed)) == (table, born, digest);
+        let stable = stable && (!held || slot.meta.load(Relaxed) >> 32 & 1 != 0);
+        let mut padded = [0u8; TABLE_BYTES];
+        let used = bytes.len().min(TABLE_BYTES);
+        padded[..used].copy_from_slice(&bytes[..used]);
+        slot.table.store(table, Relaxed);
+        slot.born.store(born, Relaxed);
+        slot.digest.store(digest, Relaxed);
+        slot.meta.store(bytes.len() as u64 | u64::from(stable) << 32, Relaxed);
+        for (cell, chunk) in slot.words.iter().zip(padded.chunks_exact(8)) {
+            cell.store(u64::from_le_bytes(chunk.try_into().unwrap()), Relaxed);
+        }
+        slot.seq.store(seq + 2, Release);
+        true
+    }
+
+    pub(super) fn get(&self, table: u64, born: u64, digest: u64) -> Option<KeptCopy> {
+        if table == 0 {
+            return None;
+        }
+        let start = Self::start(table);
+        for step in 0..KEPT_PROBES.min(N) {
+            let slot = &self.slots[(start + step) % N];
+            let before = slot.seq.load(Acquire);
+            if before & 1 != 0
+                || slot.table.load(Relaxed) != table
+                || slot.born.load(Relaxed) != born
+                || slot.digest.load(Relaxed) != digest
+            {
+                continue;
+            }
+            let meta = slot.meta.load(Relaxed);
+            let mut bytes = [0u8; TABLE_BYTES];
+            for (chunk, cell) in bytes.chunks_exact_mut(8).zip(&slot.words) {
+                chunk.copy_from_slice(&cell.load(Relaxed).to_le_bytes());
+            }
+            std::sync::atomic::fence(Acquire);
+            if slot.seq.load(Relaxed) == before {
+                return Some(KeptCopy { bytes, len: meta as u32, stable: meta >> 32 & 1 != 0 });
+            }
+        }
+        None
+    }
+}
+
+static KEPT: Kept<512> = Kept::new();
+
 impl Receipt {
     fn new(verdict: Verdict) -> Self {
         Self {
@@ -304,7 +466,13 @@ pub(in crate::gpu::native_pass) fn in_compacted(start: u64, bytes: u64, compacte
 
 /// Reads and checks one root call. The order of the checks is the order of
 /// the exclusive verdict counters.
-pub(super) fn observe<const N: usize>(read: &mut Read<'_>, lives: &Lives<N>, run: Run) -> Receipt {
+pub(super) fn observe<const N: usize, const K: usize>(
+    read: &mut Read<'_>,
+    lives: &Lives<N>,
+    kept: &Kept<K>,
+    run: Run,
+    keep: bool,
+) -> Receipt {
     let mut receipt = Receipt::new(Verdict::Unreadable);
     let mut run_words = [0; DESCRIPTOR_BYTES];
     if read(run.run.wrapping_add(8), &mut run_words).is_none() {
@@ -317,6 +485,8 @@ pub(super) fn observe<const N: usize>(read: &mut Read<'_>, lives: &Lives<N>, run
         return receipt;
     }
     let mut raw = [0; TABLE_BYTES];
+    // The table's lifetime just before the one checked copy, to prove it did not change across it.
+    let before = keep.then(|| lives.lookup(table));
     if read(table, &mut raw).is_none() {
         return receipt;
     }
@@ -363,6 +533,13 @@ pub(super) fn observe<const N: usize>(read: &mut Read<'_>, lives: &Lives<N>, run
     } else {
         Verdict::CompactedUnchecked
     };
+    if let (Some(before), Verdict::Valid) = (before, receipt.verdict) {
+        // One fixed copy of the bytes already read. Stable: the same birth before and after, not retired.
+        let stable = before == life && life.is_some_and(|life| life.born != 0 && life.died == 0);
+        if kept.put(table, receipt.born, receipt.digest, stable, &raw) {
+            KEPT_COPIES.fetch_add(1, Relaxed);
+        }
+    }
     receipt
 }
 
@@ -376,6 +553,131 @@ fn late_verdict(receipt: &Receipt, life: Option<Life>) -> Verdict {
     } else {
         Verdict::Valid
     }
+}
+
+// --------------------------------------------------------------- table API
+
+/// Why the kept table cannot be used. Names are the lane's existing refusal names.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)]
+pub(in crate::gpu::native_pass) enum TableRefusal {
+    /// No receipt, or a read that failed or was partial.
+    StateUnread,
+    /// A table whose lifetime is unknown or retired, whose length is not 11 entries, or that differs.
+    BindingUnproven,
+    /// The G6 and G7 proof is not in.
+    AwaitingProof,
+}
+
+#[allow(dead_code)]
+impl TableRefusal {
+    pub(in crate::gpu::native_pass) const fn name(self) -> &'static str {
+        match self {
+            Self::StateUnread => "slot_state_unread",
+            Self::BindingUnproven => "slot_binding_unproven",
+            Self::AwaitingProof => AWAITING.reason,
+        }
+    }
+}
+
+/// The game's own 176 table bytes with where they were read and which table version they belong to. The title
+/// receipt only compares: the draw never takes its value from here. `generation()` is the birth stamp of the
+/// table array (`LIVES`), the identity the Reaching version of the field is built on; the table was live (not
+/// retired) at the read and still is when this is returned.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)]
+pub(in crate::gpu::native_pass) struct StreamTable {
+    source: u64,
+    bytes: [u8; TABLE_BYTES],
+    born: u64,
+    seq: u64,
+}
+
+#[allow(dead_code)]
+impl StreamTable {
+    /// Address the 176 bytes were read from (`u64[root]`).
+    pub(in crate::gpu::native_pass) fn source(&self) -> u64 {
+        self.source
+    }
+    pub(in crate::gpu::native_pass) fn bytes(&self) -> &[u8; TABLE_BYTES] {
+        &self.bytes
+    }
+    /// Always 176: 11 descriptors of 16 bytes.
+    pub(in crate::gpu::native_pass) fn len(&self) -> usize {
+        TABLE_BYTES
+    }
+    /// The birth stamp of the table array this was read from. Never 0.
+    pub(in crate::gpu::native_pass) fn born(&self) -> u64 {
+        self.born
+    }
+    pub(in crate::gpu::native_pass) fn generation(&self) -> u64 {
+        self.born
+    }
+    /// The lifetime clock when the copy was taken.
+    pub(in crate::gpu::native_pass) fn seq(&self) -> u64 {
+        self.seq
+    }
+    /// The 11 V# as 4 little-endian words each, in table order.
+    pub(in crate::gpu::native_pass) fn words(&self) -> [[u32; 4]; DESCRIPTORS] {
+        std::array::from_fn(|entry| {
+            std::array::from_fn(|word| {
+                let at = entry * DESCRIPTOR_BYTES + word * 4;
+                u32::from_le_bytes([self.bytes[at], self.bytes[at + 1], self.bytes[at + 2], self.bytes[at + 3]])
+            })
+        })
+    }
+    /// Compares the game's words (the copy the draw uses) with the kept ones. Only the exact 176 bytes pass.
+    pub(in crate::gpu::native_pass) fn compare(&self, game: &[u8]) -> Result<(), TableRefusal> {
+        if game.len() == TABLE_BYTES && game == self.bytes {
+            Ok(())
+        } else {
+            Err(TableRefusal::BindingUnproven)
+        }
+    }
+}
+
+/// The kept table of a receipt, or the named refusal. `life_now` is the table's lifetime now. `proved` is the
+/// G6 and G7 result. A read that failed, was partial or never happened is `slot_state_unread`. A lifetime that
+/// is unknown, retired, reborn or changed across the copy, a length that is not 11 entries, or a bind that
+/// disagrees is `slot_binding_unproven`. While G6 and G7 are unproved nothing is credited.
+#[allow(dead_code)]
+pub(super) fn stream_table<const K: usize>(
+    receipt: Option<&Receipt>,
+    life_now: Option<Life>,
+    store: &Kept<K>,
+    proved: bool,
+) -> Result<StreamTable, TableRefusal> {
+    use TableRefusal::{BindingUnproven, StateUnread};
+    let receipt = receipt.ok_or(StateUnread)?;
+    let Some(kept) = store.get(receipt.table, receipt.born, receipt.digest) else {
+        return Err(match receipt.verdict {
+            Verdict::Valid | Verdict::Unreadable | Verdict::NullTable | Verdict::Bit6Unreadable => StateUnread,
+            _ => BindingUnproven,
+        });
+    };
+    let live = life_now.is_some_and(|life| life.born == receipt.born && life.died == 0);
+    if receipt.verdict != Verdict::Valid
+        || kept.len as usize != TABLE_BYTES
+        || !kept.stable
+        || receipt.born == 0
+        || !live
+        || stale(receipt, life_now)
+        || receipt.bind.is_some_and(|bind| {
+            bind.compacted || bind.base != receipt.index.base || bind.count != receipt.index.count
+        })
+    {
+        return Err(BindingUnproven);
+    }
+    if !proved {
+        return Err(TableRefusal::AwaitingProof);
+    }
+    Ok(StreamTable { source: receipt.table, bytes: kept.bytes, born: receipt.born, seq: receipt.seq })
+}
+
+/// The receipt's table against the table's lifetime now, under the G6 and G7 result of this tree.
+#[allow(dead_code)]
+pub(in crate::gpu::native_pass) fn stream_table_now(receipt: Option<&Receipt>) -> Result<StreamTable, TableRefusal> {
+    stream_table(receipt, receipt.and_then(|receipt| LIVES.lookup(receipt.table)), &KEPT, g6_g7_proved())
 }
 
 // ------------------------------------------------------------ field state
@@ -588,7 +890,8 @@ fn verdict_count(verdict: Verdict) -> Count {
 
 /// The root call hook. Reads, checks, counts, and returns the receipt.
 pub(super) fn capture(epoch: u64, read: &mut Read<'_>, run: Run) -> Receipt {
-    let receipt = observe(read, &LIVES, run);
+    let keep = enabled() && epoch != 0 && TAG.load(Relaxed) == epoch;
+    let receipt = observe(read, &LIVES, &KEPT, run, keep);
     bump(epoch, Count::Hits);
     bump(epoch, verdict_count(receipt.verdict));
     if receipt.slot0_equal == Some(true) {
@@ -760,7 +1063,18 @@ mod tests {
     }
 
     fn look(memory: &Memory, lives: &Lives<8>, run: Run) -> Receipt {
-        observe(&mut |a: u64, b: &mut [u8]| memory.read(a, b), lives, run)
+        observe(&mut |a: u64, b: &mut [u8]| memory.read(a, b), lives, &Kept::<8>::new(), run, false)
+    }
+
+    fn look_keep(memory: &Memory, lives: &Lives<8>, kept: &Kept<8>, run: Run) -> Receipt {
+        observe(&mut |a: u64, b: &mut [u8]| memory.read(a, b), lives, kept, run, true)
+    }
+
+    /// The statics (switch, tag, work counter) are shared by the tests that arm them.
+    static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn serial() -> std::sync::MutexGuard<'static, ()> {
+        SERIAL.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     #[test]
@@ -1005,6 +1319,7 @@ mod tests {
 
     #[test]
     fn switch_counters_and_projection_share_one_serial_test() {
+        let _serial = serial();
         let sum = |which: Count| -> u64 {
             COUNTS.iter().map(|stripe| stripe.0[which as usize].load(Relaxed)).sum()
         };
@@ -1041,6 +1356,313 @@ mod tests {
         arm(11);
         render(&mut out, "T", 11);
         assert!(out.is_empty());
+    }
+
+    // ---- the kept table (item 5)
+
+    #[test]
+    fn the_table_is_kept_and_matches_the_game_words() {
+        let (memory, table) = mesh();
+        let lives = Lives::<8>::new();
+        let store = Kept::<8>::new();
+        lives.install(TABLE);
+        let receipt = look_keep(&memory, &lives, &store, run());
+        let kept = stream_table(Some(&receipt), lives.lookup(TABLE), &store, true).expect("kept");
+        assert_eq!((kept.source(), kept.len(), kept.born()), (TABLE, 176, 1));
+        assert_eq!(kept.bytes(), &table);
+        assert_eq!(kept.compare(&table), Ok(()));
+        let words = kept.words();
+        assert_eq!(words[0], [0x8000_0000, 2 << 16, 300, 0x1a]);
+        assert_eq!(words[10][3], 0x10 + 10);
+        let mut other = table;
+        other[17 * 4] ^= 1;
+        assert_eq!(kept.compare(&other).unwrap_err().name(), "slot_binding_unproven");
+        // A receipt taken without arming keeps nothing and refuses by name.
+        let empty = Kept::<8>::new();
+        let plain = look(&memory, &lives, run());
+        assert!(empty.get(TABLE, plain.born, plain.digest).is_none());
+        assert_eq!(stream_table(Some(&plain), lives.lookup(TABLE), &empty, true).unwrap_err().name(), "slot_state_unread");
+        // The receipt is not widened: its size is part of the reserved pool.
+        assert!(std::mem::size_of::<Receipt>() <= 112);
+    }
+
+    #[test]
+    fn a_short_or_failed_read_refuses() {
+        let (mut memory, table) = mesh();
+        let lives = Lives::<8>::new();
+        let store = Kept::<8>::new();
+        lives.install(TABLE);
+        // Only 100 of the 176 bytes are mapped: the checked read fails, nothing is kept.
+        put(&mut memory, TABLE, &table[..100]);
+        let partial = look_keep(&memory, &lives, &store, run());
+        assert_eq!(partial.verdict, Verdict::Unreadable);
+        assert!(store.get(TABLE, 1, partial.digest).is_none());
+        assert_eq!(stream_table(Some(&partial), lives.lookup(TABLE), &store, true).unwrap_err().name(), "slot_state_unread");
+        assert_eq!(stream_table(None, None, &store, true).unwrap_err().name(), "slot_state_unread");
+        // A kept copy whose length is not exactly 11 entries is refused.
+        put(&mut memory, TABLE, &table);
+        let receipt = look_keep(&memory, &lives, &store, run());
+        for len in [0usize, 175, 177] {
+            assert!(store.put(TABLE, 1, receipt.digest, true, &vec![0xaa; len]));
+            assert_eq!(stream_table(Some(&receipt), lives.lookup(TABLE), &store, true).unwrap_err().name(), "slot_binding_unproven", "{len}");
+        }
+        // A compare against a short game table refuses.
+        assert!(store.put(TABLE, 1, receipt.digest, true, &table));
+        let kept = stream_table(Some(&receipt), lives.lookup(TABLE), &store, true).unwrap();
+        assert_eq!(kept.compare(&table[..175]).unwrap_err().name(), "slot_binding_unproven");
+    }
+
+    #[test]
+    fn an_unknown_or_retired_lifetime_refuses() {
+        let (memory, _) = mesh();
+        // Never installed since the arm: the version is unknown.
+        let lives = Lives::<8>::new();
+        let store = Kept::<8>::new();
+        let unknown = look_keep(&memory, &lives, &store, run());
+        assert_eq!(unknown.born, 0);
+        assert_eq!(stream_table(Some(&unknown), lives.lookup(TABLE), &store, true).unwrap_err().name(), "slot_binding_unproven");
+        // Retired before the read.
+        lives.install(TABLE);
+        lives.retire(TABLE);
+        let retired = look_keep(&memory, &lives, &store, run());
+        assert_eq!(stream_table(Some(&retired), lives.lookup(TABLE), &store, true).unwrap_err().name(), "slot_binding_unproven");
+        // Live at the read, retired or reborn before the CP uses it.
+        let lives = Lives::<8>::new();
+        let store = Kept::<8>::new();
+        lives.install(TABLE);
+        let live = look_keep(&memory, &lives, &store, run());
+        assert!(stream_table(Some(&live), lives.lookup(TABLE), &store, true).is_ok());
+        lives.retire(TABLE);
+        assert_eq!(stream_table(Some(&live), lives.lookup(TABLE), &store, true).unwrap_err().name(), "slot_binding_unproven");
+        lives.install(TABLE);
+        assert_eq!(stream_table(Some(&live), lives.lookup(TABLE), &store, true).unwrap_err().name(), "slot_binding_unproven");
+        assert_eq!(stream_table(Some(&live), None, &store, true).unwrap_err().name(), "slot_binding_unproven");
+    }
+
+    #[test]
+    fn a_rebirth_between_the_reads_refuses() {
+        let (memory, _) = mesh();
+        let lives = Lives::<8>::new();
+        lives.install(TABLE);
+        // A rebirth during the first attempt is retried: the pair returned is one that existed together.
+        let mut reborn = false;
+        let settled = lives.lookup_with(TABLE, || {
+            if !reborn {
+                reborn = true;
+                lives.retire(TABLE);
+                lives.install(TABLE);
+            }
+        });
+        assert!(reborn);
+        assert_eq!(settled, lives.lookup(TABLE));
+        assert_eq!(settled.map(|life| life.died), Some(0));
+        // A rebirth during the 176 byte copy leaves the copy unproven.
+        let lives = Lives::<8>::new();
+        let store = Kept::<8>::new();
+        lives.install(TABLE);
+        let mut reborn = false;
+        let receipt = observe(
+            &mut |address: u64, bytes: &mut [u8]| {
+                if address == TABLE && !reborn {
+                    reborn = true;
+                    lives.retire(TABLE);
+                    lives.install(TABLE);
+                }
+                memory.read(address, bytes)
+            },
+            &lives,
+            &store,
+            run(),
+            true,
+        );
+        assert!(reborn);
+        assert_eq!(stream_table(Some(&receipt), lives.lookup(TABLE), &store, true).unwrap_err().name(), "slot_binding_unproven");
+        // A retirement during the copy does too.
+        let lives = Lives::<8>::new();
+        let store = Kept::<8>::new();
+        lives.install(TABLE);
+        let receipt = observe(
+            &mut |address: u64, bytes: &mut [u8]| {
+                if address == TABLE {
+                    lives.retire(TABLE);
+                }
+                memory.read(address, bytes)
+            },
+            &lives,
+            &store,
+            run(),
+            true,
+        );
+        assert_eq!(stream_table(Some(&receipt), lives.lookup(TABLE), &store, true).unwrap_err().name(), "slot_binding_unproven");
+    }
+
+    #[test]
+    fn a_lookup_between_the_two_install_stores_reads_retired() {
+        let lives = Lives::<8>::new();
+        lives.install(TABLE);
+        lives.retire(TABLE);
+        let retired = lives.lookup(TABLE).unwrap();
+        assert!(retired.died != 0);
+        // The lookup lands exactly between the birth store and the death clear of the rebirth.
+        let mut seen = None;
+        assert!(lives.install_with(TABLE, || seen = lives.lookup(TABLE)));
+        let torn = seen.expect("known key");
+        assert!(torn.died != 0, "a torn read must look retired, saw {torn:?}");
+        assert_eq!(lives.lookup(TABLE).map(|life| life.died), Some(0));
+    }
+
+    #[test]
+    fn a_torn_read_of_a_known_key_is_never_absent_or_live() {
+        let (memory, _) = mesh();
+        let lives = Lives::<8>::new();
+        let store = Kept::<8>::new();
+        lives.install(TABLE);
+        let receipt = look_keep(&memory, &lives, &store, run());
+        assert_eq!(receipt.verdict, Verdict::Valid);
+        // A tear that never settles within the bound is not absent: it reads as a retired birth.
+        let mut attempts = 0;
+        let torn = lives.lookup_with(TABLE, || {
+            attempts += 1;
+            lives.retire(TABLE);
+            lives.install(TABLE);
+        });
+        assert!(attempts > 1 && attempts <= 16, "bounded retries, {attempts}");
+        let torn = torn.expect("a known key is never absent");
+        assert!(torn.died != 0);
+        assert_eq!(late_verdict(&receipt, Some(torn)), Verdict::Stale);
+        assert!(stale(&receipt, Some(torn)));
+        assert_eq!(stream_table(Some(&receipt), Some(torn), &store, true).unwrap_err().name(), "slot_binding_unproven");
+        assert!(matches!(field_state(Some(receipt), Some(torn), true), FieldState::Unreadable(t) if t.reason == "stream_table_retired"));
+        // Only an absent key is None.
+        assert_eq!(lives.lookup(0x7777_0000), None);
+    }
+
+    #[test]
+    fn a_torn_projection_never_matches_a_receipt_with_no_birth() {
+        let (memory, _) = mesh();
+        let lives = Lives::<8>::new();
+        let store = Kept::<8>::new();
+        // The key is absent at the read: a Valid receipt with no birth.
+        let receipt = look_keep(&memory, &lives, &store, run());
+        assert_eq!((receipt.verdict, receipt.born), (Verdict::Valid, 0));
+        // It is installed later and the projection then reads a tear that never settles.
+        lives.install(TABLE);
+        let torn = lives.lookup_with(TABLE, || {
+            lives.retire(TABLE);
+            lives.install(TABLE);
+        });
+        let torn = torn.expect("a known key is never absent");
+        assert_ne!(torn.born, receipt.born);
+        assert!(stale(&receipt, Some(torn)));
+        assert!(matches!(field_state(Some(receipt), Some(torn), true), FieldState::Unreadable(t) if t.reason == "stream_table_retired"));
+        assert_eq!(stream_table(Some(&receipt), Some(torn), &store, true).unwrap_err().name(), "slot_binding_unproven");
+    }
+
+    #[test]
+    fn a_copy_belongs_to_its_own_receipt() {
+        let (mut memory, table) = mesh();
+        let lives = Lives::<8>::new();
+        let store = Kept::<8>::new();
+        lives.install(TABLE);
+        let first = look_keep(&memory, &lives, &store, run());
+        // The game's words change with no lifetime event: a second receipt on the same key.
+        let mut changed = table;
+        changed[3 * 16] ^= 0x55;
+        put(&mut memory, TABLE, &changed);
+        let second = look_keep(&memory, &lives, &store, run());
+        assert_eq!((first.table, first.born), (second.table, second.born));
+        assert_ne!(first.digest, second.digest);
+        let own = stream_table(Some(&first), lives.lookup(TABLE), &store, true);
+        assert!(own.as_ref().map_or(true, |kept| kept.bytes() == &table), "R1 never gets R2's copy");
+        let other = stream_table(Some(&second), lives.lookup(TABLE), &store, true).unwrap();
+        assert_eq!(other.bytes(), &changed);
+        // An unstable receipt never borrows the stable flag of a later one on the same copy.
+        let lives = Lives::<8>::new();
+        let store = Kept::<8>::new();
+        lives.install(TABLE);
+        put(&mut memory, TABLE, &table);
+        let mut reborn = false;
+        let unstable = observe(
+            &mut |address: u64, bytes: &mut [u8]| {
+                if address == TABLE && !reborn {
+                    reborn = true;
+                    lives.retire(TABLE);
+                    lives.install(TABLE);
+                }
+                memory.read(address, bytes)
+            },
+            &lives,
+            &store,
+            run(),
+            true,
+        );
+        let later = look_keep(&memory, &lives, &store, run());
+        assert_eq!((unstable.born, unstable.digest), (later.born, later.digest));
+        for receipt in [&unstable, &later] {
+            assert_eq!(stream_table(Some(receipt), lives.lookup(TABLE), &store, true).unwrap_err().name(), "slot_binding_unproven");
+        }
+    }
+
+    #[test]
+    fn a_dropped_put_is_not_counted_as_a_copy() {
+        let _serial = serial();
+        let (memory, _) = mesh();
+        let lives = Lives::<8>::new();
+        let busy = Kept::<1>::new();
+        busy.slots[0].seq.store(1, Relaxed);
+        let before = kept_copies();
+        let receipt = observe(&mut |a: u64, b: &mut [u8]| memory.read(a, b), &lives, &busy, run(), true);
+        assert_eq!(receipt.verdict, Verdict::Valid);
+        assert_eq!(kept_copies(), before);
+        assert_eq!(stream_table(Some(&receipt), None, &busy, true).unwrap_err().name(), "slot_state_unread");
+    }
+
+    #[test]
+    fn the_receipt_is_not_credited_while_g6_g7_is_unproved() {
+        let (memory, _) = mesh();
+        let lives = Lives::<8>::new();
+        let store = Kept::<8>::new();
+        lives.install(TABLE);
+        let receipt = look_keep(&memory, &lives, &store, run());
+        assert!(!g6_g7_proved());
+        let refused = stream_table(Some(&receipt), lives.lookup(TABLE), &store, false).unwrap_err();
+        assert_eq!((refused, refused.name()), (TableRefusal::AwaitingProof, "awaiting_g6_g7_proof"));
+        // The production entry reads the shared life table and the shared store.
+        let _serial = serial();
+        LIVES.install(TABLE);
+        let shared = observe(&mut |a: u64, b: &mut [u8]| memory.read(a, b), &LIVES, &KEPT, run(), true);
+        assert_eq!(stream_table_now(Some(&shared)).unwrap_err().name(), "awaiting_g6_g7_proof");
+        // The field itself still answers the same.
+        assert_eq!(field_state(Some(receipt), lives.lookup(TABLE), false), FieldState::Unreadable(AWAITING));
+        // Structural refusals come first.
+        assert_eq!(stream_table(None, None, &store, false).unwrap_err().name(), "slot_state_unread");
+    }
+
+    #[test]
+    fn off_and_unarmed_do_zero_table_work() {
+        let _serial = serial();
+        let (memory, _) = mesh();
+        let capture_once = |epoch: u64| {
+            capture(epoch, &mut |a: u64, b: &mut [u8]| memory.read(a, b), run())
+        };
+        let before = kept_copies();
+        // Switch off.
+        set_switch(false);
+        arm(9);
+        capture_once(9);
+        // Switch on, readers unarmed (epoch 0, and an epoch that is not the armed one).
+        set_switch(true);
+        arm(0);
+        capture_once(0);
+        arm(9);
+        capture_once(8);
+        assert_eq!(kept_copies(), before);
+        // Armed: exactly one 176 byte copy per receipt.
+        let armed = capture_once(9);
+        assert_eq!(kept_copies(), before + 1);
+        assert_eq!(KEPT.get(TABLE, armed.born, armed.digest).map(|copy| copy.len), Some(176));
+        set_switch(false);
+        arm(11);
     }
 
     #[test]

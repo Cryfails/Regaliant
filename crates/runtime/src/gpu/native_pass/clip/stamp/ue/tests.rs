@@ -705,6 +705,8 @@ fn ue_regression_off_work() {
         assert_eq!(status(&stale, 0), Err(StampRefusal::Unapplied.into()));
         assert_eq!(WORK.with(Cell::get), [0; 8]);
         arm(EPOCH_A + 1, true);
+        assert_eq!(WORK.with(Cell::get), [0, 0, 0, 1, 0, 0, 0, 0]);
+        WORK.set([0; 8]);
         assert!(!rig.armed.publish(EPOCH_A, Lifecycle::Conflict(life)));
         stale.apply(1, &[], &facts);
         assert_eq!(WORK.with(Cell::get), [0; 8]);

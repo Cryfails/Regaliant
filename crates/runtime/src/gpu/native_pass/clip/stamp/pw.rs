@@ -10,7 +10,7 @@ use std::sync::atomic::{
 
 use parking_lot::{Mutex, RwLock};
 
-use super::{EPOCH, Past, StampCell, StampRefusal, count_draw};
+use super::{EPOCH, Past, StampCell, StampRefusal, count_draw, sw};
 use crate::hle::libs::agc_cmd::op;
 
 pub(in crate::gpu) const CAPACITY: usize = 64;
@@ -146,6 +146,10 @@ fn live(epoch: u64) -> bool {
 
 // This marker does not depend on a queue's reservation, handoff or reporting storage.
 static UNKNOWN_WRITES: AtomicU64 = AtomicU64::new(0);
+
+pub(super) fn reset_before_arm() {
+    UNKNOWN_WRITES.store(0, Relaxed);
+}
 
 fn publish_unknown_writes(epoch: u64) {
     if live(epoch) {
@@ -387,12 +391,13 @@ pub(in crate::gpu) fn arm_fixture(epoch: u64) {
     publish_epoch(epoch, || vec![(crate::gpu::GFX, 0)]);
 }
 
-pub(in crate::gpu) fn render_fields(out: &mut String) {
-    let epoch = active_epoch();
+pub(in crate::gpu) fn render_fields(out: &mut String, epoch: u64) {
     if epoch == 0 {
         return;
     }
-    let storage = storage(epoch);
+    // The report renders after stop. Keep the ended epoch's counters until the next arm.
+    let storage = STORAGE.read();
+    let storage = storage.as_ref().filter(|storage| storage.epoch == epoch);
     for (index, name) in FIELD_NAMES.into_iter().enumerate() {
         let count = storage
             .as_ref()
@@ -829,7 +834,7 @@ pub(in crate::gpu) fn settle_ticket(
         {
             storage.bump(1);
         }
-        count_draw(Err(refusal), member);
+        count_draw(epoch, Err(refusal), sw::GatePasses::default(), member, || false);
     }
 }
 
@@ -902,9 +907,9 @@ fn retry_with<R>(
     if ticket.is_some() && !claimed {
         publish_unknown_writes(epoch);
     }
-    let mut finish = Some(|result| {
+    let mut finish = Some(|result, gates| {
         if live(epoch) {
-            count_draw(result, member);
+            count_draw(epoch, result, gates, member, || cell.claim_next_wall(draw.at));
         }
         issue(result)
     });
@@ -920,13 +925,10 @@ fn retry_with<R>(
                     return None;
                 }
                 storage.bump(4);
-                let result = fresh_stamp(cell, draw.at);
-                let result = if live(epoch) {
-                    result
-                } else {
-                    Err(StampRefusal::PastWait)
-                };
-                Some(finish.take().expect("one issue")(result))
+                let mut gates = sw::GatePasses::default();
+                let result = fresh_stamp(cell, draw.at, &mut gates);
+                let result = if live(epoch) { result } else { Err(StampRefusal::PastWait) };
+                Some(finish.take().expect("one issue")(result, gates))
             });
             if let Some(Some(issued)) = issued {
                 return Some(issued);
@@ -935,12 +937,14 @@ fn retry_with<R>(
     }
     Some(finish.take().expect("one issue")(
         cell.lookup::<false>(draw.at, true, past),
+        sw::GatePasses::default(),
     ))
 }
 
-fn fresh_stamp(cell: &StampCell, at: u64) -> Result<u8, StampRefusal> {
+fn fresh_stamp(cell: &StampCell, at: u64, gates: &mut sw::GatePasses) -> Result<u8, StampRefusal> {
     let walk = cell.walk.get().ok_or(StampRefusal::Unapplied)?;
     cell.verdict(cell.checked.load(Acquire))?;
+    *gates = walk.passed_gates(at);
     if let Some(stream) = &walk.stream {
         let failed = stream.failed.load(Acquire);
         if failed != u64::MAX && failed >> 8 <= at {
@@ -1271,6 +1275,7 @@ mod tests {
             early: Box::new([]),
             inside: Box::new([(base, word)]),
             stream,
+            facts: None,
             span: base..end,
             oldest: None,
             early_done: AtomicBool::new(false),

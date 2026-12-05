@@ -37,7 +37,7 @@ pub(super) fn count(epoch: u64, counter: Counter) {
 }
 
 pub(super) fn reset_counts() {
-    for counter in COUNTS.iter().chain(&NEXT_WALL).chain([&UE_AMBIGUOUS]) { counter.store(0, Relaxed); }
+    for counter in COUNTS.iter().chain(&NEXT_WALL) { counter.store(0, Relaxed); }
     UNKNOWN_EPOCH.store(0, Release);
 }
 
@@ -167,7 +167,10 @@ pub(super) fn prepare_bounded(
                     if result.outcome.is_err() { bump(ENTRIES_REFUSED, 1); }
                     result
                 };
-                if compute || matches!(result.outcome, Err(reason) if !matches!(reason, StampRefusal::Image | StampRefusal::HookLost)) {
+                if matches!(result.outcome, Err(StampRefusal::UnmappedEntry)) {
+                    // UE cannot lease this occurrence. An observer scan cannot make its writes known.
+                    result.shadow = Some(Shadow::Unknown);
+                } else if compute || matches!(result.outcome, Err(reason) if !matches!(reason, StampRefusal::Image | StampRefusal::HookLost)) {
                     let start = flightrec::now();
                     if let Some(StampRefusal::SwSubmitBudget) = result.outcome.as_ref().err() {
                         suffix = Some(StampRefusal::SwSubmitBudget);
@@ -242,11 +245,11 @@ pub(super) fn try_ordered_fold(epoch: u64) -> Result<parking_lot::MutexGuard<'st
     })
 }
 
-fn refusal_walk(span: Range<u64>, reason: StampRefusal) -> WalkStamp {
+pub(super) fn refusal_walk(span: Range<u64>, reason: StampRefusal) -> WalkStamp {
     WalkStamp {
         start: Val::Unknown(reason), effects: Box::new([]), blocks: Box::new([]), early: Box::new([]),
         inside: Box::new([]), stream: None, span, oldest: None,
-        early_done: AtomicBool::new(false), inside_done: AtomicU32::new(0),
+        facts: None, early_done: AtomicBool::new(false), inside_done: AtomicU32::new(0),
     }
 }
 
@@ -258,7 +261,7 @@ fn publish_errors(
         if !live(epoch) { return; }
         let reason = prepared.entries.get(ordinal as usize)
             .and_then(|entry| entry.outcome.as_ref().err()).copied().unwrap_or(reason);
-        cell.set(refusal_walk(span, reason));
+        let _ = cell.publish(ordinal, refusal_walk(span, reason), &mut || true);
     });
 }
 
@@ -277,7 +280,7 @@ pub(super) fn apply_bounded(
         }
     };
     if !live(epoch) { return; }
-    if writes_unknown(epoch) { fold.unknown = true; }
+    if writes_unknown(epoch) || pw::unknown_writes(epoch) { fold.unknown = true; }
     if suffix.is_some() {
         // The skipped entries still run. Their writes cannot be recovered from prepared data.
         fold.unknown = true;
@@ -322,16 +325,23 @@ pub(super) fn apply_bounded(
     let resolved = fold_entries(&mut fold, sequence, prepared);
     drop(fold);
     if !live(epoch) { return; }
+    let facts = match reach::try_pin() {
+        Ok(facts) => facts,
+        Err(reason) => {
+            publish_errors(epoch, prepared, batch, reason);
+            return;
+        }
+    };
     bump(APPLIED, 1);
     bump(APPLY_TICKS, flightrec::now().saturating_sub(start));
     batch.for_each_walk(|ordinal, span, cell| {
         if !live(epoch) { return; }
         let Some(resolved) = resolved.get(ordinal as usize) else {
-            if let Some(reason) = suffix { cell.set(refusal_walk(span, reason)); }
+            if let Some(reason) = suffix { let _ = cell.publish(ordinal, refusal_walk(span, reason), &mut || true); }
             return;
         };
         if resolved.stream.is_none() && let Val::Unknown(reason) = resolved.start {
-            cell.set(refusal_walk(span, reason));
+            let _ = cell.publish(ordinal, refusal_walk(span, reason), &mut || true);
             return;
         }
         let effects = resolved.effects.len();
@@ -339,9 +349,12 @@ pub(super) fn apply_bounded(
             .saturating_add(resolved.seen.len());
         if budget.charge(cost).is_err() {
             unknown_writes(epoch);
-            cell.set(refusal_walk(span, StampRefusal::SwSubmitBudget));
+            let _ = cell.publish(ordinal, refusal_walk(span, StampRefusal::SwSubmitBudget), &mut || true);
         } else {
-            cell.set(walk_stamp(resolved, &span));
+            let stamp = walk_stamp(resolved, &span, facts.clone());
+            if !cell.publish(ordinal, stamp, &mut || budget.charge(1).is_ok()) {
+                unknown_writes(epoch);
+            }
         }
     });
     if live(epoch) { bump(LOCK_TICKS, flightrec::now().saturating_sub(start)); }
@@ -544,7 +557,7 @@ impl Pin {
     }
 }
 
-pub(super) fn append_row(out: &mut String) {
+pub(super) fn append_row(out: &mut String, epoch: u64, hz: u64) {
     for (name, count) in NAMES.into_iter().zip(&COUNTS) {
         let _ = write!(out, " {name}={}", count.load(Relaxed));
     }
@@ -552,14 +565,11 @@ pub(super) fn append_row(out: &mut String) {
         let count = count.load(Relaxed);
         if count != 0 { let _ = write!(out, " sw_next_wall_{}={count}", reason.label()); }
     }
-    let _ = write!(out, " ue_identity_ambiguous={}", UE_AMBIGUOUS.load(Relaxed));
-    append_ue_row(out);
-    append_pw_row(out);
+    if let Some(armed) = ue::report_epoch(epoch) {
+        ue::append_row(out, &armed, epoch, hz);
+    }
+    pw::render_fields(out, epoch);
 }
-
-// The merge wires these to the row renderers of the other pieces.
-fn append_ue_row(_out: &mut String) {}
-fn append_pw_row(_out: &mut String) {}
 
 #[derive(Clone, Copy, Default)]
 pub(in crate::gpu) struct GatePasses {
@@ -568,22 +578,8 @@ pub(in crate::gpu) struct GatePasses {
     pub(in crate::gpu) pw: bool,
 }
 
-thread_local! {
-    static GATES: Cell<Option<(u64, GatePasses)>> = const { Cell::new(None) };
-}
-
-/// PW calls this only for the final counted lookup, after checking its exact draw.
-#[allow(dead_code)]
-pub(in crate::gpu) fn mark_gate_passes(epoch: u64, gates: GatePasses) {
-    if live(epoch) { GATES.set(Some((epoch, gates))); }
-}
-
-pub(super) fn take_gate_pass() -> GatePasses {
-    GATES.take().filter(|(epoch, _)| live(*epoch)).map_or_else(GatePasses::default, |(_, gates)| gates)
-}
-
-pub(super) fn count_next_wall(epoch: u64, gates: GatePasses, reason: StampRefusal) {
-    if gates.sw && gates.ue && gates.pw && live(epoch) {
+pub(super) fn count_next_wall(epoch: u64, gates: GatePasses, reason: StampRefusal, first: impl FnOnce() -> bool) {
+    if gates.sw && gates.ue && gates.pw && live(epoch) && first() {
         work(Work::Counter, 1);
         NEXT_WALL[reason as usize].fetch_add(1, Relaxed);
     }
@@ -776,9 +772,20 @@ pub(super) struct RegionProof {
     lease: Option<Box<dyn Lease>>,
     occurrence: Option<Occurrence>,
     failed: AtomicU8,
+    next_wall_seen: Box<[AtomicU64]>,
 }
 
 impl RegionProof {
+    pub(super) fn has_binding(&self) -> bool {
+        self.lease.is_some() && self.occurrence.is_some()
+    }
+
+    pub(super) fn claim_next_wall(&self, draw_index: usize) -> bool {
+        let mask = 1 << (draw_index % 64);
+        self.next_wall_seen.get(draw_index / 64)
+            .is_some_and(|seen| seen.fetch_or(mask, Relaxed) & mask == 0)
+    }
+
     pub(super) fn check(&self) -> Result<(), StampRefusal> {
         self.record.check()?;
         if let Some(reason) = StampRefusal::from_code(u32::from(self.failed.load(Acquire))) {
@@ -873,13 +880,8 @@ fn check_span(key: Construction, span: &Range<u64>, map_gen: u64) -> Result<(), 
     Ok(())
 }
 
-static UE_AMBIGUOUS: AtomicU64 = AtomicU64::new(0);
-
 fn no_predecessor(epoch: u64) -> StampRefusal {
-    if live(epoch) {
-        work(Work::Counter, 1);
-        UE_AMBIGUOUS.fetch_add(1, Relaxed);
-    }
+    ue::record_identity(epoch);
     StampRefusal::UnmappedEntry
 }
 
@@ -1089,6 +1091,9 @@ fn scan(
     record.check()?;
     charge(words.len() + parts.draws.len() + parts.blocks.len() + parts.children.len() + 1)?;
     work(Work::Allocation, 1);
+    let next_wall_words = if site.occurrence.is_some() && lease.is_some() { parts.draws.len().div_ceil(64) } else { 0 };
+    charge(next_wall_words)?;
+    let next_wall_seen = (0..next_wall_words).map(|_| AtomicU64::new(0)).collect();
     let mut sums = Sums::new(span.start, span.end);
     sums.add(span.start, &words);
     let any_draws = !parts.draws.is_empty() || parts.children.iter().any(|(_, child)| child.any_draws);
@@ -1098,7 +1103,7 @@ fn scan(
         chunks_done: AtomicU32::new(0), through_done: AtomicU64::new(0), blocks_done: AtomicU32::new(0),
         children_done: AtomicU32::new(0),
         sw: Some(RegionProof {
-            record: Arc::clone(record), lease, occurrence: site.occurrence, failed: AtomicU8::new(0),
+            record: Arc::clone(record), lease, occurrence: site.occurrence, failed: AtomicU8::new(0), next_wall_seen,
         }),
     });
     Ok(Scan { effects, seen, region, has_pairs })
@@ -1170,7 +1175,7 @@ fn indexed_pairs(
 }
 
 #[cfg(test)]
-pub(super) mod fixture {
+pub(in crate::gpu::native_pass) mod fixture {
     use super::*;
 
     thread_local! {
@@ -1181,7 +1186,7 @@ pub(super) mod fixture {
         static PENDING: RefCell<Option<PendingHook>> = const { RefCell::new(None) };
     }
 
-    pub(in crate::gpu::native_pass::clip::stamp) fn with<R>(f: impl FnOnce(&AtomicU64) -> R) -> R {
+    pub(in crate::gpu::native_pass) fn with<R>(f: impl FnOnce(&AtomicU64) -> R) -> R {
         struct Reset;
         impl Drop for Reset {
             fn drop(&mut self) {

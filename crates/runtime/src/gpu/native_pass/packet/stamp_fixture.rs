@@ -121,6 +121,67 @@ fn stamp_7b33_apply_reserves_before_publishing_and_only_when_on() {
     });
 }
 
+#[test]
+fn stamp_7b35_merge_sw_pins_dk_provider_before_publication() {
+    e1_test("stamp_7b35_merge_sw_pins_dk_provider_before_publication", |f| {
+        sf_arm(f, true);
+        stamp::sw::legacy_fixture(false);
+        stamp::sw::fixture::with(|_| {
+            stamp::construct(FIXTURE_EPOCH, f.cb, f.begin, sf_qword(f, f.cb + 8));
+            unsafe { cmd::sceAgcDcbSetCxRegisterDirect(f.cb, 0x204 | (u64::from(SF_CLOSED) << 32)); }
+            let first = sf_cursor(f);
+            let second = first + 20;
+            sf_walk(f, &[first, second], 0);
+            let entries = [(f.begin, ((sf_cursor(f) - f.begin) / 4) as u32)];
+            let batch = prepare_submission(crate::gpu::GFX, &entries);
+            let prepared = stamp::prepare(crate::gpu::GFX, &entries);
+            let trace = stamp::keyseam::trace(|| stamp::apply(1, &prepared, &batch));
+            assert_eq!((trace.armed_checks, trace.cells_set), (1, 1));
+            assert!(trace.reservations.iter().map(|(_, _, key, set)| (key.unwrap().packet, *set))
+                .eq([(first, 0), (second, 0)]));
+
+            stamp::reach::install(None);
+            let _buffer = batch.buffer(0, false).unwrap();
+            let (draw, _) = begin_draw(second, false, || 0, || SF_CLOSED);
+            assert_eq!(draw.unwrap().stamp, Some(Ok(1)));
+        });
+    });
+}
+
+#[test]
+fn stamp_7b35_merge_next_wall_uses_the_counted_draws_proofs() {
+    e1_test("stamp_7b35_merge_next_wall_uses_the_counted_draws_proofs", |f| {
+        sf_arm(f, true);
+        stamp::sw::legacy_fixture(false);
+        stamp::reach::install(None);
+        stamp::sw::fixture::with(|_| {
+            stamp::construct(FIXTURE_EPOCH, f.cb, f.begin, sf_qword(f, f.cb + 8));
+            unsafe { cmd::sceAgcDcbSetCxRegisterDirect(f.cb, 0x204 | (u64::from(SF_CLOSED) << 32)); }
+            let first = sf_cursor(f);
+            let second = first + 20;
+            sf_walk(f, &[first, second], 0);
+            let entries = [(f.begin, ((sf_cursor(f) - f.begin) / 4) as u32)];
+            let batch = prepare_submission(crate::gpu::GFX, &entries);
+            let prepared = stamp::prepare(crate::gpu::GFX, &entries);
+            stamp::apply(1, &prepared, &batch);
+            let _buffer = batch.buffer(0, false).unwrap();
+            let (draw, _) = begin_draw_in(second, true, || stamp::Past::HeldRun, || 0, || SF_CLOSED);
+            assert_eq!(draw.unwrap().stamp, Some(Err(stamp::StampRefusal::HeldRun)));
+            for _ in 0..2 {
+                let (draw, _) = begin_draw(second, false, || 0, || SF_CLOSED);
+                assert_eq!(draw.unwrap().stamp, Some(Err(stamp::StampRefusal::ShaderWriteUnknown)));
+            }
+            batch.for_each_walk(|_, _, cell| {
+                assert_eq!(cell.at(second), Err(stamp::StampRefusal::ShaderWriteUnknown));
+            });
+            let mut out = String::new();
+            stamp::render(&mut out, "K2", Some(6), FIXTURE_EPOCH, 1);
+            assert!(out.contains(" sw_next_wall_shader_write_unknown=1 "), "{out}");
+            assert!(!out.contains(" sw_next_wall_held_run="), "{out}");
+        });
+    });
+}
+
 fn sf_direct_write_case(hle: bool) {
     e1_test(if hle { "stamp_direct_write_between_members_restamps_hle" } else { "stamp_direct_write_between_members_restamps" }, |f| {
         sf_arm(f, true);
@@ -260,6 +321,36 @@ fn stamp_refused_draw_has_no_a7_capture_origin() {
         stamp::render(&mut row, "K2", Some(6), FIXTURE_EPOCH, 1);
         assert!(row.contains(" stamped=1 ") && row.contains(" unstamped_shader_write_unknown=1 "), "{row}");
         assert!(current_capture_origin(second, Some(&_draw)).is_none(), "draw 2 refused by shader_write_unknown has an A7 origin");
+    });
+}
+
+#[test]
+fn stamp_7b35_merge_pw_unknown_writes_veto_fx_capture_and_credit() {
+    e1_test("stamp_7b35_merge_pw_unknown_writes_veto_fx_capture_and_credit", |f| {
+        sf_arm(f, true);
+        sf_prelude(f, SF_CLOSED);
+        capture_clip(clip::RESET, f.encoder, FIXTURE_EPOCH);
+        let at = sf_cursor(f);
+        sf_walk(f, &[at], 0);
+        let entries = [(f.begin, ((sf_cursor(f) - f.begin) / 4) as u32)];
+        let batch = prepare_submission(crate::gpu::GFX, &entries);
+        let prepared = stamp::prepare(crate::gpu::GFX, &entries);
+        stamp::apply(1, &prepared, &batch);
+        let _buffer = batch.buffer(0, false).unwrap();
+        let (draw, _) = begin_draw(at, false, || 0, || SF_CLOSED);
+        let draw = draw.unwrap();
+        assert!(current_capture_origin(at, Some(&draw)).is_some());
+        let mut timeline = stamp::pw::Timeline::default();
+        assert_eq!(stamp::pw::record_wait(&mut timeline, at, false), FIXTURE_EPOCH);
+        assert!(current_capture_origin(at, Some(&draw)).is_none());
+        batch.for_each_walk(|_, _, cell| {
+            assert_eq!(cell.at(at), Err(stamp::StampRefusal::WritesUnknown));
+            assert_eq!(stamp::walk_clip(cell, [at].into_iter(), stamp::Past::No), Err(stamp::StampRefusal::WritesUnknown));
+        });
+        drop(draw);
+        // The packet's earlier live wait veto still wins over the epoch-wide write veto.
+        let (draw, _) = begin_draw_in(at, true, || stamp::Past::Wait, || 0, || SF_CLOSED);
+        assert_eq!(draw.unwrap().stamp, Some(Err(stamp::StampRefusal::PastWait)));
     });
 }
 

@@ -468,6 +468,39 @@ pub(in crate::gpu) struct Armed {
     counts: [AtomicU64; COUNTER_NAMES.len()],
 }
 
+// The report keeps the last armed epoch after stop. Runtime paths must use `active`.
+static CURRENT: RwLock<Option<Arc<Armed>>> = RwLock::new(None);
+
+pub(super) fn publish_epoch(epoch: u64) {
+    if let Some(armed) = Armed::new(epoch) {
+        *CURRENT.write() = Some(armed);
+    }
+}
+
+pub(super) fn report_epoch(epoch: u64) -> Option<Arc<Armed>> {
+    CURRENT.read().as_ref().filter(|armed| armed.epoch == epoch).cloned()
+}
+
+pub(super) fn record_identity(epoch: u64) {
+    if active(epoch)
+        && let Some(current) = CURRENT.try_read()
+        && let Some(armed) = current.as_ref().filter(|armed| armed.epoch == epoch)
+    {
+        armed.count_refusal(Cause::Identity.into());
+    }
+}
+
+pub(super) fn record_unproved_writes(epoch: u64) {
+    if !active(epoch) { return; }
+    // Publish the veto even if the UE history and telemetry are contended.
+    sw::unknown_writes(epoch);
+    if let Some(current) = CURRENT.try_read()
+        && let Some(armed) = current.as_ref().filter(|armed| armed.epoch == epoch)
+    {
+        armed.unknown();
+    }
+}
+
 impl Armed {
     pub(in crate::gpu) fn new(epoch: u64) -> Option<Arc<Self>> {
         if !active(epoch) {

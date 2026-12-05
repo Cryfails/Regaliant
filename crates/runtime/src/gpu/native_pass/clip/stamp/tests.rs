@@ -562,19 +562,41 @@ fn sw_next_wall_only_counts_family_one_with_all_gates() {
             sw::GatePasses { sw: true, ue: false, pw: true },
             sw::GatePasses { sw: true, ue: true, pw: false },
         ] {
-            sw::mark_gate_passes(E, gates);
-            count_draw(Err(reason), || (false, Some(1)));
+            count_draw(E, Err(reason), gates, || (false, Some(1)), || true);
         }
         let all = sw::GatePasses { sw: true, ue: true, pw: true };
-        sw::mark_gate_passes(E, all);
-        count_draw(Ok(1), || unreachable!());
-        sw::mark_gate_passes(E, all);
-        count_draw(Err(reason), || (false, Some(2)));
+        count_draw(E, Ok(1), all, || unreachable!(), || unreachable!());
+        count_draw(E, Err(reason), all, || (false, Some(2)), || unreachable!());
         assert_eq!(row(name), None);
-        sw::mark_gate_passes(E, all);
-        count_draw(Err(reason), || (false, Some(1)));
-        count_draw(Err(reason), || (false, Some(1)));
+        count_draw(E, Err(reason), all, || (false, Some(1)), || true);
+        count_draw(E, Err(reason), sw::GatePasses::default(), || (false, Some(1)), || true);
         assert_eq!(row(name), Some(1));
+    });
+}
+
+#[test]
+fn stamp_7b35_merge_reports_ue_and_pw_after_stop() {
+    rig(|rig| {
+        sw::legacy_fixture(false);
+        let cb = rig.cb(0);
+        cb.draw();
+        let prepared = prepare(GFX, &[cb.entry()]);
+        assert!(matches!(prepared.entries[0].outcome, Err(StampRefusal::UnmappedEntry)));
+        apply(1, &prepared, &Default::default());
+        assert!(sw::writes_unknown(E));
+        pw::record_cause(E, || pw::Cause::Promise);
+        stop();
+
+        assert_eq!(row("ue_identity_ambiguous"), Some(1));
+        assert_eq!(row("ue_snapshot_words"), Some(0));
+        assert_eq!(row("ue_shadow_unknown"), Some(1));
+        assert_eq!(row("pw_cause_promise"), Some(1));
+        let mut out = String::new();
+        render(&mut out, "K2", Some(6), E, 1);
+        let line = out.lines().next().unwrap();
+        assert_eq!(line.matches(" ue_identity_ambiguous=").count(), 1);
+        assert!(line.find(" sw_submit_budget=") < line.find(" ue_identity_ambiguous="));
+        assert!(line.find(" ue_bind_us=") < line.find(" pw_wait_linked="));
     });
 }
 
@@ -1480,7 +1502,7 @@ fn stamp_compute_apply_contended_live_list_keeps_new_timer_zero() {
         let cb = rig.cb(0);
         cb.raw(&write_data(rig.base + 0x800));
         let compute = prepare(COMPUTE, &[cb.entry()]);
-        count_draw(Err(StampRefusal::Unapplied), || (false, None));
+        count_draw(E, Err(StampRefusal::Unapplied), sw::GatePasses::default(), || (false, None), || false);
         std::thread::scope(|scope| {
             // Applying with a busy live list must return with the write veto.
             let hold = LIVE_UNLISTED.read();

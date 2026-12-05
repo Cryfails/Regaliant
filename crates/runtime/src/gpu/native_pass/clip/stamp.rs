@@ -706,17 +706,17 @@ fn bump(counter: usize, by: u64) {
     COUNT[counter].fetch_add(by, Relaxed);
 }
 
-fn count_draw(result: Result<u8, StampRefusal>, member: impl FnOnce() -> (bool, Option<u8>)) {
-    let epoch = EPOCH.load(Acquire);
-    if epoch == 0 { return; }
-    let gates = sw::take_gate_pass();
+fn count_draw(epoch: u64, result: Result<u8, StampRefusal>, gates: sw::GatePasses,
+    member: impl FnOnce() -> (bool, Option<u8>), first_wall: impl FnOnce() -> bool,
+) {
+    if !sw::live(epoch) { return; }
     sw::work(sw::Work::Counter, 1);
     match result {
         Ok(_) => bump(STAMPED, 1),
         Err(reason) => {
             UNSTAMPED[reason as usize].fetch_add(1, Relaxed);
             let (first, proven_family) = member();
-            if proven_family == Some(1) { sw::count_next_wall(epoch, gates, reason); }
+            if proven_family == Some(1) { sw::count_next_wall(epoch, gates, reason, first_wall); }
             let family = match proven_family { Some(1) => 0, Some(_) => 1, None => 2 };
             LOOKUP_REFUSALS[reason as usize][family * 2 + usize::from(!first)].fetch_add(1, Relaxed);
         }
@@ -771,9 +771,11 @@ pub(crate) fn epoch() -> u64 { EPOCH.load(Relaxed) }
 
 pub(in crate::gpu::native_pass) fn arm(epoch: u64, ready: bool) {
     EPOCH.store(0, Release);
+    if epoch == 0 { return; }
     let table = TABLE.get_or_init(Table::new);
     table.clear();
     sw::reset_counts();
+    pw::reset_before_arm();
     for counter in COUNT.iter().chain(&UNSTAMPED).chain(&UNMAPPED)
         .chain(SHARED_WRITER.iter().flatten().flatten()).chain(LOOKUP_REFUSALS.iter().flatten())
     {
@@ -794,9 +796,12 @@ pub(in crate::gpu::native_pass) fn arm(epoch: u64, ready: bool) {
     // stamp off): each queue's submitted count at this point is a submission that may still be running, so it is
     // unlisted until the source proves it complete. Read after the epoch is stored: a submission numbered later
     // is applied, and listed there (`admit`). Cost: one read of each queue per arm.
-    for (queue, submitted) in queue_counts() {
+    let queues = queue_counts();
+    for &(queue, submitted) in &queues {
         if submitted != 0 { fold.note_unlisted(queue, submitted); }
     }
+    pw::publish_epoch(epoch, || queues);
+    ue::publish_epoch(epoch);
 }
 
 /// Each queue's newest submission sequence at this moment.
@@ -1298,18 +1303,20 @@ impl Region {
     /// Names the part of this region covered by a walk and the draws of its calls in that span.
     fn visit_walk_draws(
         &self, span: &Range<u64>, site: Option<reach::DrawKey>,
+        charge: &mut dyn FnMut() -> bool,
         f: &mut dyn FnMut(Option<reach::DrawKey>) -> bool,
     ) -> bool {
+        if !charge() { return false; }
         if !self.any_draws { return true; }
         if self.draws_lost.is_some_and(|from| from < span.end) && !f(None) { return false; }
         let first = self.draws.partition_point(|&at| at < span.start);
         for (offset, &at) in self.draws[first..].iter().take_while(|&&at| at < span.end).enumerate() {
-            if !f(site.map(|site| site.at(at, first + offset))) { return false; }
+            if !charge() || !f(site.map(|site| site.at(at, first + offset))) { return false; }
         }
         let first = self.children.partition_point(|&(at, _)| at < span.start);
         for (at, child) in self.children[first..].iter().take_while(|child| child.0 < span.end) {
             let inner = site.and_then(|site| site.child(*at));
-            if !child.visit_walk_draws(&(child.base..child.end), inner, f) { return false; }
+            if !child.visit_walk_draws(&(child.base..child.end), inner, charge, f) { return false; }
         }
         true
     }
@@ -2569,7 +2576,10 @@ fn fold_entries(fold: &mut Fold, sequence: u64, prepared: &Prepared) -> Vec<Reso
             }
             Err(reason) => {
                 // The refused entry still runs: its writes count from here, or are unknown.
-                let shadow = if *reason == StampRefusal::UnmappedEntry {
+                if *reason == StampRefusal::UnmappedEntry && prepared.sw.is_some() {
+                    ue::record_unproved_writes(prepared.epoch);
+                }
+                let shadow = if *reason == StampRefusal::UnmappedEntry && prepared.sw.is_none() {
                     // The legacy caller has no execution-content lease for this scan.
                     ue::unmapped_shadow(prepared.epoch)
                 } else { entry.shadow.as_ref() };
@@ -2680,10 +2690,7 @@ pub(in crate::gpu) fn apply(sequence: u64, prepared: &Prepared, batch: &crate::g
     batch.for_each_walk(|ordinal, span, cell| {
         if let Some(resolved) = resolved.get(ordinal as usize) {
             let stamp = walk_stamp(resolved, &span, facts.clone());
-            if keyseam::armed() {
-                stamp.walk_draw_keys(&mut |member, key| keyseam::reserve(ordinal, member, key));
-            }
-            cell.set(stamp);
+            let _ = cell.publish(ordinal, stamp, &mut || true);
         }
     });
     bump(LOCK_TICKS, flightrec::now().saturating_sub(lock_start));
@@ -2718,13 +2725,25 @@ pub(in crate::gpu) struct WalkStamp {
 }
 
 impl WalkStamp {
+    /// SW publishes a lease-backed region only after matching UE's ordered predecessor.
+    /// Call after validating the lease and clearing the draw's wait veto.
+    fn passed_gates(&self, draw: u64) -> sw::GatePasses {
+        let bound = self.span.contains(&draw) && self.stream.as_ref()
+            .and_then(|stream| stream.region.sw.as_ref()).is_some_and(sw::RegionProof::has_binding);
+        sw::GatePasses { sw: bound, ue: bound, pw: true }
+    }
+
     /// The canonical keys of the draws in this walk's span, in the order used by `visit_draws`.
     /// The visitor gets a zero-based member index and `None` where the execution cannot be named.
     /// Returns false if the visitor stopped.
     pub(in crate::gpu) fn walk_draw_keys(&self, f: &mut dyn FnMut(u32, Option<reach::DrawKey>) -> bool) -> bool {
+        self.visit_draw_keys(&mut || true, f)
+    }
+
+    fn visit_draw_keys(&self, charge: &mut dyn FnMut() -> bool, f: &mut dyn FnMut(u32, Option<reach::DrawKey>) -> bool) -> bool {
         let Some(stream) = &self.stream else { return f(0, None); };
         let mut member = 0;
-        stream.region.visit_walk_draws(&self.span, Some(stream.site()), &mut |key| {
+        stream.region.visit_walk_draws(&self.span, Some(stream.site()), charge, &mut |key| {
             let keep_going = f(member, key);
             member += 1;
             keep_going
@@ -2878,6 +2897,22 @@ impl StampCell {
         keyseam::note_cell_set();
     }
 
+    fn publish(&self, ordinal: u32, stamp: WalkStamp, charge_visit: &mut dyn FnMut() -> bool) -> bool {
+        let mut exhausted = false;
+        if keyseam::armed() {
+            stamp.visit_draw_keys(&mut || {
+                exhausted = !charge_visit();
+                !exhausted
+            }, &mut |member, key| keyseam::reserve(ordinal, member, key));
+        }
+        if exhausted {
+            self.set(sw::refusal_walk(stamp.span, StampRefusal::SwSubmitBudget));
+        } else {
+            self.set(stamp);
+        }
+        !exhausted
+    }
+
     fn verdict(&self, state: u8) -> Result<(), StampRefusal> {
         match state.checked_sub(FAILED) {
             Some(index) => Err(StampRefusal::from_code(u32::from(index) + 1).unwrap_or(StampRefusal::PairChangedAtUse)),
@@ -2889,6 +2924,12 @@ impl StampCell {
         self.checked.store(FAILED + reason as u8, Release);
     }
 
+    fn claim_next_wall(&self, draw: u64) -> bool {
+        let Some(region) = self.walk.get().and_then(|walk| walk.stream.as_ref()).map(|stream| &stream.region) else { return false; };
+        let Some(proof) = region.sw.as_ref() else { return false; };
+        region.draws.binary_search(&draw).is_ok_and(|index| proof.claim_next_wall(index))
+    }
+
     /// The whole-walk recheck of every pair block this walk's stamp rests on or read inside the walk
     /// (clip pair or not) and of every SET word its values came from: the first-use call of the packet
     /// module takes it, once. A changed one refuses the whole walk. It is not what refuses a draw: each draw
@@ -2896,13 +2937,13 @@ impl StampCell {
     /// first draw and before a later table or word of the same walk is seen at the later draw. Safe to call
     /// often; the answer is cached.
     pub(in crate::gpu) fn recheck(&self) -> bool {
+        if EPOCH.load(Acquire) == 0 { return self.walk.get().is_none(); }
         self.checked_once().is_ok()
     }
 
     fn checked_once(&self) -> Result<(), StampRefusal> {
         match self.checked.load(Acquire) {
-            CHECKED_OK => return Ok(()),
-            state if state >= FAILED => return self.verdict(state),
+            state if state >= CHECKED_OK => return self.verdict(state),
             _ => {}
         }
         let Some(walk) = self.walk.get() else { return Ok(()); };
@@ -2920,6 +2961,7 @@ impl StampCell {
     /// (the native path takes the answer as proof, so a word or table that changed after a draw must show).
     /// A change sticks.
     pub(in crate::gpu) fn recheck_now(&self) -> Result<(), StampRefusal> {
+        if EPOCH.load(Acquire) == 0 { return Err(StampRefusal::Unapplied); }
         let Some(walk) = self.walk.get() else { return Ok(()); };
         let start = flightrec::now();
         let result = walk.verify().and_then(|()| walk.fresh());
@@ -2934,17 +2976,26 @@ impl StampCell {
     }
 
     fn lookup<const COUNTED: bool>(&self, draw: u64, worker: bool, past: Past) -> Result<u8, StampRefusal> {
+        self.lookup_with_gates::<COUNTED>(EPOCH.load(Acquire), draw, worker, past, &mut sw::GatePasses::default())
+    }
+
+    fn lookup_with_gates<const COUNTED: bool>(&self, epoch: u64, draw: u64, worker: bool, past: Past,
+        gates: &mut sw::GatePasses,
+    ) -> Result<u8, StampRefusal> {
+        if !sw::live(epoch) { return Err(StampRefusal::Unapplied); }
         let Some(walk) = self.walk.get() else { return Err(StampRefusal::Unapplied); };
         // A recording flag or its inherited queue dependency can veto this draw.
         // The protected pre-issue callback is the only place that can discharge a dependency.
         if let Some(reason) = past.refusal() { return Err(reason); }
         self.verdict(self.checked.load(Acquire))?;
+        if COUNTED { *gates = walk.passed_gates(draw); }
         let value = walk.value_at(draw);
         if let Val::Word(_, _, ordinal) = value { walk.reread(*ordinal, draw, worker)?; }
         match value {
             Val::Word(word, _, _) if word & BIT22 != 0 => Err(StampRefusal::Bit22),
             Val::Word(word, _, _) => {
                 walk.reach::<COUNTED>(draw)?;
+                check_writes_at_use(epoch)?;
                 Ok(((word >> 26) & 3) as u8)
             }
             Val::Default => Err(StampRefusal::Default),
@@ -2955,6 +3006,8 @@ impl StampCell {
     /// `at` for a use that credits, after `recheck_now` read everything fresh: it reads only. The cursors the
     /// draws of the main command processor depend on do not move.
     fn credit_at(&self, draw: u64) -> Result<u8, StampRefusal> {
+        let epoch = EPOCH.load(Acquire);
+        if epoch == 0 { return Err(StampRefusal::Unapplied); }
         let Some(walk) = self.walk.get() else { return Err(StampRefusal::Unapplied); };
         self.verdict(self.checked.load(Acquire))?;
         if let Some(stream) = &walk.stream {
@@ -2967,6 +3020,7 @@ impl StampCell {
             Val::Word(word, _, _) if word & BIT22 != 0 => Err(StampRefusal::Bit22),
             Val::Word(word, _, _) => {
                 walk.reach::<false>(draw)?;
+                check_writes_at_use(epoch)?;
                 Ok(((word >> 26) & 3) as u8)
             }
             Val::Default => Err(StampRefusal::Default),
@@ -2978,8 +3032,10 @@ impl StampCell {
     pub(in crate::gpu) fn at_member_counted(
         &self, draw: u64, worker: bool, past: Past, member: impl FnOnce() -> (bool, Option<u8>),
     ) -> Result<u8, StampRefusal> {
-        let result = self.lookup::<true>(draw, worker, past);
-        count_draw(result, member);
+        let epoch = EPOCH.load(Acquire);
+        let mut gates = sw::GatePasses::default();
+        let result = self.lookup_with_gates::<true>(epoch, draw, worker, past, &mut gates);
+        count_draw(epoch, result, gates, member, || self.claim_next_wall(draw));
         result
     }
 
@@ -2991,13 +3047,21 @@ impl StampCell {
     /// The draw must have stamped the assumed bits if a lookup ran. The whole walk still needs the same
     /// bits throughout and no failed recheck of its entry.
     pub(in crate::gpu) fn native_ok(&self, verdict: Option<Result<u8, StampRefusal>>) -> bool {
-        if verdict.is_some_and(|verdict| verdict != Ok(NATIVE_BITS)) { return false; }
+        if verdict != Some(Ok(NATIVE_BITS)) { return false; }
+        let epoch = EPOCH.load(Acquire);
+        if check_writes_at_use(epoch).is_err() { return false; }
         let Some(walk) = self.walk.get() else { return false; };
         let failed = walk.stream.as_ref().is_some_and(|stream| stream.failed.load(Acquire) >> 8 < walk.span.end);
         !failed && self.recheck() && std::iter::once(&walk.start).chain(walk.effects.iter().map(|(_, value)| value)).all(|value| {
             matches!(value, Val::Word(word, _, _) if word & BIT22 == 0 && ((word >> 26) & 3) as u8 == NATIVE_BITS)
-        })
+        }) && check_writes_at_use(epoch).is_ok()
     }
+}
+
+fn check_writes_at_use(epoch: u64) -> Result<(), StampRefusal> {
+    if !sw::live(epoch) { return Err(StampRefusal::Unapplied); }
+    if sw::writes_unknown(epoch) || pw::unknown_writes(epoch) { return Err(StampRefusal::WritesUnknown); }
+    Ok(())
 }
 
 /// The bits every draw of a walk shares, or the reason it has none.
@@ -3036,7 +3100,8 @@ pub(in crate::gpu::native_pass) fn render(out: &mut String, label: &str, view: O
         count(COMPUTE_ENTRIES), count(BLIND_ENTRIES), count(BLIND_UNKNOWN), count(GOVERNING_WORDS),
         count(CHAIN_FOLLOWED), count(CHAIN_WORDS), count(DRAW_LOOKUPS), count(DRAW_CHECKS), count(DRAW_WORDS), count(DRAW_BLOCKS),
         count(REACH_LOOKUPS));
-    let hz = flightrec::frequency_hz().max(1) as f64;
+    let clock_hz = flightrec::frequency_hz().max(1);
+    let hz = clock_hz as f64;
     let prepare = count(PREPARE_TICKS);
     let compute_blind = count(COMPUTE_BLIND_TICKS);
     let gfx_shadow = count(GFX_SHADOW_TICKS);
@@ -3059,13 +3124,13 @@ pub(in crate::gpu::native_pass) fn render(out: &mut String, label: &str, view: O
     }
     let _ = write!(out, " reach_unlisted_queue={} reach_hop_cap={}",
         count(REACH_UNLISTED_QUEUE), count(REACH_HOP_CAP));
-    render_why(out);
+    render_why(out, epoch, clock_hz);
     if DIAG.load(Relaxed) {
         let _ = writeln!(out, "NPASS CLIP_STAMP_DIAG label={label} not proven, credits nothing; refused_only_by=shader_write_unknown equal=0 differ=0");
     }
 }
 
-fn render_why(out: &mut String) {
+fn render_why(out: &mut String, epoch: u64, hz: u64) {
     let _ = write!(out, " walk_reach_lookups={} shader_write_check_lookups={}",
         COUNT[WALK_REACH_LOOKUPS].load(Relaxed), COUNT[SHADER_WRITE_CHECK_LOOKUPS].load(Relaxed));
     for (name, count) in UNMAPPED_NAMES.into_iter().zip(&UNMAPPED) {
@@ -3088,7 +3153,7 @@ fn render_why(out: &mut String) {
             let _ = write!(out, " lookup_{}_{name}={count}", reason.label());
         }
     }
-    sw::append_row(out);
+    sw::append_row(out, epoch, hz);
     out.push('\n');
 }
 

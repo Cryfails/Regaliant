@@ -1,0 +1,429 @@
+//! Counts application-visible shader work at the translation and Vulkan boundaries.
+
+use ash::{ext::shader_object, vk};
+use std::fmt::{Arguments, Write};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::{Acquire, Relaxed, Release}, fence};
+
+#[derive(Clone, Copy, Debug)]
+pub(in crate::gpu) enum Site {
+    Exec, Draw, Fe2, Images, Pcache, Reconv, Upmerge, Sharpen, Zk, Dispbench, Direct, Translate,
+    #[cfg(test)]
+    Test,
+}
+
+impl Site {
+    const ALL: &'static [Self] = &[
+        Self::Exec, Self::Draw, Self::Fe2, Self::Images, Self::Pcache, Self::Reconv,
+        Self::Upmerge, Self::Sharpen, Self::Zk, Self::Dispbench, Self::Direct, Self::Translate,
+        #[cfg(test)]
+        Self::Test,
+    ];
+
+    fn counters(self) -> &'static Counters {
+        &SITES[self as usize]
+    }
+}
+
+#[repr(usize)]
+#[derive(Clone, Copy)]
+enum Kind { Translate, Modules, Spirv, Binary, Graphics, Compute, Failed }
+
+const FIELDS: usize = Kind::Failed as usize + 1;
+const SITE_COUNT: usize = Site::ALL.len();
+type Counts = [u64; FIELDS];
+
+// Keep the number of starts and the number still in flight in the same atomic.
+// The start count lets a snapshot detect changes even when in_flight is back to zero.
+#[derive(Default)]
+struct Activity(AtomicU64);
+
+impl Activity {
+    const fn new() -> Self { Self(AtomicU64::new(0)) }
+
+    fn begin(&self) { self.0.fetch_add((1 << 32) | 1, Relaxed); }
+    fn end(&self) { self.0.fetch_sub(1, Relaxed); }
+    fn read(&self) -> u64 { self.0.load(Relaxed) }
+    fn started(value: u64) -> u32 { (value >> 32) as u32 }
+    fn in_flight(value: u64) -> u64 { u64::from(value as u32) }
+}
+
+struct Counters {
+    activity: Activity,
+    published: AtomicU32,
+    counts: [AtomicU64; FIELDS],
+}
+
+impl Counters {
+    const fn new() -> Self {
+        Self { activity: Activity::new(), published: AtomicU32::new(0), counts: [const { AtomicU64::new(0) }; FIELDS] }
+    }
+
+    fn add(&self, kind: Kind, count: usize) {
+        if count != 0 {
+            self.counts[kind as usize].fetch_add(count as u64, Relaxed);
+        }
+    }
+
+    fn create<T, E>(
+        &self,
+        kind: Kind,
+        count: usize,
+        call: impl FnOnce() -> Result<T, E>,
+    ) -> Result<T, E> {
+        self.observe(count, call, |counters| counters.add(kind, count))
+    }
+
+    fn observe<T, E>(
+        &self,
+        requested: usize,
+        call: impl FnOnce() -> Result<T, E>,
+        count: impl FnOnce(&Self),
+    ) -> Result<T, E> {
+        self.activity.begin();
+        let result = call();
+        self.activity.end();
+        count(self);
+        if result.is_err() {
+            self.add(Kind::Failed, requested);
+        }
+        fence(Release);
+        self.published.fetch_add(1, Relaxed);
+        result
+    }
+}
+
+static SITES: [Counters; SITE_COUNT] = [const { Counters::new() }; SITE_COUNT];
+static UPSCALER: Activity = Activity::new();
+
+pub(in crate::gpu) trait DeviceWork {
+    unsafe fn work_shader_module(&self, info: &vk::ShaderModuleCreateInfo<'_>,
+        alloc: Option<&vk::AllocationCallbacks<'_>>, site: Site) -> Result<vk::ShaderModule, vk::Result>;
+    unsafe fn work_graphics_pipelines(&self, cache: vk::PipelineCache, infos: &[vk::GraphicsPipelineCreateInfo<'_>],
+        alloc: Option<&vk::AllocationCallbacks<'_>>, site: Site) -> Result<Vec<vk::Pipeline>, (Vec<vk::Pipeline>, vk::Result)>;
+    unsafe fn work_compute_pipelines(&self, cache: vk::PipelineCache, infos: &[vk::ComputePipelineCreateInfo<'_>],
+        alloc: Option<&vk::AllocationCallbacks<'_>>, site: Site) -> Result<Vec<vk::Pipeline>, (Vec<vk::Pipeline>, vk::Result)>;
+}
+
+impl DeviceWork for ash::Device {
+    unsafe fn work_shader_module(&self, info: &vk::ShaderModuleCreateInfo<'_>,
+        alloc: Option<&vk::AllocationCallbacks<'_>>, site: Site) -> Result<vk::ShaderModule, vk::Result> {
+        site.counters().create(Kind::Modules, 1, || unsafe { self.create_shader_module(info, alloc) })
+    }
+
+    unsafe fn work_graphics_pipelines(&self, cache: vk::PipelineCache, infos: &[vk::GraphicsPipelineCreateInfo<'_>],
+        alloc: Option<&vk::AllocationCallbacks<'_>>, site: Site) -> Result<Vec<vk::Pipeline>, (Vec<vk::Pipeline>, vk::Result)> {
+        site.counters().create(Kind::Graphics, infos.len(), || unsafe { self.create_graphics_pipelines(cache, infos, alloc) })
+    }
+
+    unsafe fn work_compute_pipelines(&self, cache: vk::PipelineCache, infos: &[vk::ComputePipelineCreateInfo<'_>],
+        alloc: Option<&vk::AllocationCallbacks<'_>>, site: Site) -> Result<Vec<vk::Pipeline>, (Vec<vk::Pipeline>, vk::Result)> {
+        site.counters().create(Kind::Compute, infos.len(), || unsafe { self.create_compute_pipelines(cache, infos, alloc) })
+    }
+}
+
+pub(in crate::gpu) unsafe fn shader_objects(
+    loader: &shader_object::Device,
+    infos: &[vk::ShaderCreateInfoEXT<'_>],
+    alloc: Option<&vk::AllocationCallbacks<'_>>,
+    site: Site,
+) -> Result<Vec<vk::ShaderEXT>, (Vec<vk::ShaderEXT>, vk::Result)> {
+    site.counters().observe(infos.len(), || unsafe { loader.create_shaders(infos, alloc) }, |counters| {
+        let binary = infos.iter().filter(|info| info.code_type == vk::ShaderCodeTypeEXT::BINARY).count();
+        counters.add(Kind::Binary, binary);
+        counters.add(Kind::Spirv, infos.len() - binary);
+    })
+}
+
+pub(in crate::gpu) fn translate_entry() {
+    Site::Translate.counters().add(Kind::Translate, 1);
+}
+
+/// Pair a vendor SDK start with its teardown. Retired contexts can coexist with new ones.
+pub(in crate::gpu) fn upscaler_unobserved(on: bool) {
+    if on { UPSCALER.begin(); } else { UPSCALER.end(); }
+}
+
+#[derive(Default)]
+pub(in crate::gpu) struct Snapshot {
+    counts: [Counts; SITE_COUNT],
+    activity: [u64; SITE_COUNT],
+    settled: bool,
+    upscaler: u64,
+}
+
+impl Snapshot {
+    pub(in crate::gpu) fn take() -> Self {
+        Self::read(&SITES, &UPSCALER)
+    }
+
+    fn read(sites: &[Counters; SITE_COUNT], upscaler: &Activity) -> Self {
+        let activity = std::array::from_fn(|i| sites[i].activity.read());
+        let upscaler = upscaler.read();
+        let published: [u32; SITE_COUNT] = std::array::from_fn(|i| sites[i].published.load(Acquire));
+        let counts = std::array::from_fn(|i| sites[i].counts.each_ref().map(|count| count.load(Relaxed)));
+        fence(Acquire);
+        // A call may have returned from ash without publishing its counters yet.
+        // A cut through an active update cannot certify a zero window.
+        let settled = sites.iter().zip(activity).zip(published).all(|((site, before), published)| {
+            before == site.activity.read()
+                && Activity::in_flight(before) == 0
+                && Activity::started(before) == published
+        });
+        Self { counts, activity, settled, upscaler }
+    }
+
+    fn totals(&self) -> Counts {
+        std::array::from_fn(|field| self.counts.iter().map(|site| site[field]).sum())
+    }
+
+    pub(in crate::gpu) fn render_totals(&self, out: &mut String, phase: &str) {
+        let row = Row { phase, window: format_args!("-"), first: 0, last: 0, complete: self.settled,
+            unobserved: Activity::in_flight(self.upscaler) != 0 };
+        let overlaps: u64 = self.activity.iter().map(|&activity| Activity::in_flight(activity)).sum();
+        row.write(out, format_args!("ALL"), self.totals(), overlaps);
+    }
+
+    pub(in crate::gpu) fn render_play(
+        &self, end: &Self, out: &mut String, window: Arguments<'_>,
+        first: u64, last: u64, complete: bool,
+    ) {
+        let deltas: [Counts; SITE_COUNT] = std::array::from_fn(|i| {
+            std::array::from_fn(|field| end.counts[i][field].wrapping_sub(self.counts[i][field]))
+        });
+        let row = Row {
+            phase: "play", window, first, last,
+            complete: complete && self.settled && end.settled,
+            unobserved: self.upscaler != end.upscaler || Activity::in_flight(self.upscaler) != 0,
+        };
+        let totals = std::array::from_fn(|field| deltas.iter().map(|site| site[field]).sum());
+        let overlaps = self.activity.map(Activity::in_flight);
+        row.write(out, format_args!("ALL"), totals, overlaps.iter().sum());
+        for ((site, counts), overlaps) in Site::ALL.iter().zip(deltas).zip(overlaps) {
+            if counts != [0; FIELDS] || overlaps != 0 {
+                row.write(out, format_args!("{site:?}"), counts, overlaps);
+            }
+        }
+    }
+}
+
+struct Row<'a> {
+    phase: &'a str,
+    window: Arguments<'a>,
+    first: u64,
+    last: u64,
+    complete: bool,
+    unobserved: bool,
+}
+
+impl Row<'_> {
+    fn write(&self, out: &mut String, site: Arguments<'_>, counts: Counts, overlaps: u64) {
+        let [translate, modules, objects_spirv, objects_binary, gfx_pipelines, compute_pipelines, failed] = counts;
+        let _ = writeln!(out,
+            "A7 SHADER_WORK phase={} window={} first={} last={} complete={} site={site} translate={translate} modules={modules} objects_spirv={objects_spirv} objects_binary={objects_binary} gfx_pipelines={gfx_pipelines} compute_pipelines={compute_pipelines} failed={failed} overlaps={overlaps} unobserved={}",
+            self.phase, self.window, self.first, self.last, u8::from(self.complete), u8::from(self.unobserved));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ash::vk::Handle;
+    use std::ffi::{CStr, c_char, c_void};
+    use std::path::Path;
+
+    #[test]
+    fn vulkan_wrappers_count_requests_and_preserve_handles_and_errors() {
+        unsafe extern "system" fn module(
+            _: vk::Device, _: *const vk::ShaderModuleCreateInfo<'_>,
+            _: *const vk::AllocationCallbacks<'_>, out: *mut vk::ShaderModule,
+        ) -> vk::Result {
+            unsafe { out.write(vk::ShaderModule::from_raw(11)) };
+            vk::Result::SUCCESS
+        }
+
+        unsafe extern "system" fn graphics(
+            _: vk::Device, _: vk::PipelineCache, count: u32, _: *const vk::GraphicsPipelineCreateInfo<'_>,
+            _: *const vk::AllocationCallbacks<'_>, out: *mut vk::Pipeline,
+        ) -> vk::Result {
+            for i in 0..count as usize {
+                unsafe { out.add(i).write(vk::Pipeline::from_raw(21 + i as u64)) };
+            }
+            vk::Result::SUCCESS
+        }
+
+        unsafe extern "system" fn compute(
+            _: vk::Device, _: vk::PipelineCache, count: u32, _: *const vk::ComputePipelineCreateInfo<'_>,
+            _: *const vk::AllocationCallbacks<'_>, out: *mut vk::Pipeline,
+        ) -> vk::Result {
+            for i in 0..count as usize {
+                let handle = if i == 0 { vk::Pipeline::from_raw(31) } else { vk::Pipeline::null() };
+                unsafe { out.add(i).write(handle) };
+            }
+            vk::Result::ERROR_OUT_OF_DEVICE_MEMORY
+        }
+
+        unsafe extern "system" fn shaders(
+            _: vk::Device, count: u32, _: *const vk::ShaderCreateInfoEXT<'_>,
+            _: *const vk::AllocationCallbacks<'_>, out: *mut vk::ShaderEXT,
+        ) -> vk::Result {
+            for i in 0..count as usize {
+                unsafe { out.add(i).write(vk::ShaderEXT::from_raw(41 + i as u64)) };
+            }
+            vk::Result::SUCCESS
+        }
+
+        unsafe extern "system" fn get_device_proc(_: vk::Device, name: *const c_char) -> vk::PFN_vkVoidFunction {
+            if unsafe { CStr::from_ptr(name) } == c"vkCreateShadersEXT" {
+                Some(unsafe { std::mem::transmute::<vk::PFN_vkCreateShadersEXT, unsafe extern "system" fn()>(shaders) })
+            } else {
+                None
+            }
+        }
+
+        let instance = unsafe { ash::Instance::load_with(|name| {
+            if name == c"vkGetDeviceProcAddr" { get_device_proc as *const c_void } else { std::ptr::null() }
+        }, vk::Instance::null()) };
+        let device = unsafe { ash::Device::load_with(|name| match name.to_bytes() {
+            b"vkCreateShaderModule" => module as *const c_void,
+            b"vkCreateGraphicsPipelines" => graphics as *const c_void,
+            b"vkCreateComputePipelines" => compute as *const c_void,
+            _ => std::ptr::null(),
+        }, vk::Device::null()) };
+        let loader = shader_object::Device::new(&instance, &device);
+        let cache = vk::PipelineCache::null();
+        let site = Site::Test;
+
+        unsafe {
+            assert_eq!(device.work_shader_module(&Default::default(), None, site), Ok(vk::ShaderModule::from_raw(11)));
+            assert_eq!(device.work_graphics_pipelines(cache, &[Default::default(); 3], None, site),
+                Ok([21, 22, 23].map(vk::Pipeline::from_raw).to_vec()));
+            assert_eq!(device.work_compute_pipelines(cache, &[Default::default(); 2], None, site),
+                Err((vec![vk::Pipeline::from_raw(31), vk::Pipeline::null()], vk::Result::ERROR_OUT_OF_DEVICE_MEMORY)));
+            let infos = [vk::ShaderCodeTypeEXT::BINARY, vk::ShaderCodeTypeEXT::SPIRV, vk::ShaderCodeTypeEXT::BINARY]
+                .map(|kind| vk::ShaderCreateInfoEXT::default().code_type(kind));
+            assert_eq!(shader_objects(&loader, &infos, None, site), Ok([41, 42, 43].map(vk::ShaderEXT::from_raw).to_vec()));
+        }
+        let after = Snapshot::take();
+        assert_eq!(after.counts[site as usize], [0, 1, 1, 2, 3, 2, 2]);
+        assert_eq!(Activity::in_flight(after.activity[site as usize]), 0);
+    }
+
+    #[test]
+    fn zero_window_has_exact_all_row_and_no_site_rows() {
+        let sites = [const { Counters::new() }; SITE_COUNT];
+        let snapshot = Snapshot::read(&sites, &Activity::new());
+        let mut out = String::new();
+        snapshot.render_play(&snapshot, &mut out, format_args!("N:7"), 12, 44, true);
+        assert_eq!(out, "A7 SHADER_WORK phase=play window=N:7 first=12 last=44 complete=1 site=ALL translate=0 modules=0 objects_spirv=0 objects_binary=0 gfx_pipelines=0 compute_pipelines=0 failed=0 overlaps=0 unobserved=0\n");
+    }
+
+    #[test]
+    fn calls_open_at_window_start_count_as_overlaps() {
+        let sites = [const { Counters::new() }; SITE_COUNT];
+        let upscaler = Activity::new();
+        let draw = &sites[Site::Draw as usize];
+        let exec = &sites[Site::Exec as usize];
+        draw.activity.begin();
+        exec.activity.begin();
+        let start = Snapshot::read(&sites, &upscaler);
+        draw.activity.end();
+        draw.add(Kind::Modules, 1);
+        draw.published.fetch_add(1, Relaxed);
+        exec.activity.end();
+        exec.add(Kind::Compute, 3);
+        exec.published.fetch_add(1, Relaxed);
+        let end = Snapshot::read(&sites, &upscaler);
+
+        let mut out = String::new();
+        start.render_play(&end, &mut out, format_args!("N:8"), 44, 76, true);
+        assert_eq!(out, concat!(
+            "A7 SHADER_WORK phase=play window=N:8 first=44 last=76 complete=0 site=ALL translate=0 modules=1 objects_spirv=0 objects_binary=0 gfx_pipelines=0 compute_pipelines=3 failed=0 overlaps=2 unobserved=0\n",
+            "A7 SHADER_WORK phase=play window=N:8 first=44 last=76 complete=0 site=Exec translate=0 modules=0 objects_spirv=0 objects_binary=0 gfx_pipelines=0 compute_pipelines=3 failed=0 overlaps=1 unobserved=0\n",
+            "A7 SHADER_WORK phase=play window=N:8 first=44 last=76 complete=0 site=Draw translate=0 modules=1 objects_spirv=0 objects_binary=0 gfx_pipelines=0 compute_pipelines=0 failed=0 overlaps=1 unobserved=0\n",
+        ));
+    }
+
+    #[test]
+    fn totals_row_uses_the_snapshots_own_settled_flag_and_open_calls() {
+        let sites = [const { Counters::new() }; SITE_COUNT];
+        let upscaler = Activity::new();
+        let draw = &sites[Site::Draw as usize];
+        draw.activity.begin();
+        let open = Snapshot::read(&sites, &upscaler);
+        let mut out = String::new();
+        open.render_totals(&mut out, "boot");
+        assert_eq!(out, "A7 SHADER_WORK phase=boot window=- first=0 last=0 complete=0 site=ALL translate=0 modules=0 objects_spirv=0 objects_binary=0 gfx_pipelines=0 compute_pipelines=0 failed=0 overlaps=1 unobserved=0
+");
+        draw.activity.end();
+        draw.add(Kind::Modules, 1);
+        draw.published.fetch_add(1, Relaxed);
+        let settled = Snapshot::read(&sites, &upscaler);
+        let mut out = String::new();
+        settled.render_totals(&mut out, "boot");
+        assert_eq!(out, "A7 SHADER_WORK phase=boot window=- first=0 last=0 complete=1 site=ALL translate=0 modules=1 objects_spirv=0 objects_binary=0 gfx_pipelines=0 compute_pipelines=0 failed=0 overlaps=0 unobserved=0
+");
+    }
+
+    #[test]
+    fn a_return_pending_publication_and_a_short_lived_vendor_context_are_visible() {
+        let sites = [const { Counters::new() }; SITE_COUNT];
+        let upscaler = Activity::new();
+        let start = Snapshot::read(&sites, &upscaler);
+        sites[Site::Exec as usize].activity.begin();
+        sites[Site::Exec as usize].activity.end();
+        upscaler.begin();
+        upscaler.end();
+        let end = Snapshot::read(&sites, &upscaler);
+        let mut out = String::new();
+        start.render_play(&end, &mut out, format_args!("N:9"), 76, 108, true);
+        assert_eq!(out, "A7 SHADER_WORK phase=play window=N:9 first=76 last=108 complete=0 site=ALL translate=0 modules=0 objects_spirv=0 objects_binary=0 gfx_pipelines=0 compute_pipelines=0 failed=0 overlaps=0 unobserved=1\n");
+    }
+
+    fn scan(path: &Path, source: &str, violations: &mut Vec<String>) {
+        const CALLS: &[&str] = &["create_shader_module", "create_graphics_pipelines", "create_compute_pipelines", "create_shaders"];
+        let mut rest = source;
+        while let Some(start) = rest.find(|c: char| c.is_alphanumeric() || c == '_') {
+            rest = &rest[start..];
+            let end = rest.find(|c: char| !(c.is_alphanumeric() || c == '_')).unwrap_or(rest.len());
+            let (word, tail) = rest.split_at(end);
+            if word.starts_with("create_ray_tracing_pipelines") || CALLS.contains(&word) && tail.trim_start().starts_with('(') {
+                let line = source[..source.len() - rest.len()].bytes().filter(|&b| b == b'\n').count() + 1;
+                violations.push(format!("{}:{line}: {word}", path.display()));
+            }
+            rest = tail;
+        }
+    }
+
+    fn scan_dir(dir: &Path, wrapper: &Path, violations: &mut Vec<String>) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let entry = entry.unwrap();
+            let path = entry.path();
+            if entry.file_type().unwrap().is_dir() {
+                scan_dir(&path, wrapper, violations);
+            } else if path != wrapper && path.extension().is_some_and(|ext| ext == "rs") {
+                scan(&path, &std::fs::read_to_string(&path).unwrap(), violations);
+            }
+        }
+    }
+
+    #[test]
+    fn all_runtime_creation_sites_use_work_wrappers() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut violations = Vec::new();
+        scan_dir(&root, &root.join("gpu/direct/work.rs"), &mut violations);
+        violations.sort();
+        assert!(violations.is_empty(), "raw Vulkan creation calls:\n{}", violations.join("\n"));
+    }
+
+    #[test]
+    fn scan_rejects_a_planted_raw_call() {
+        let path = Path::new("planted.rs");
+        let mut copy = String::from("fn example() {\n    device.work_shader_module(info, None, site);\n");
+        let mut violations = Vec::new();
+        scan(path, &copy, &mut violations);
+        assert!(violations.is_empty());
+        copy.push_str("    device.create_shader_module\n        (info, None);\n}\n");
+        scan(path, &copy, &mut violations);
+        assert_eq!(violations, ["planted.rs:3: create_shader_module"]);
+    }
+}

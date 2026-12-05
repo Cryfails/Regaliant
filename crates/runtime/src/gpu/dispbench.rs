@@ -8,6 +8,7 @@
 //! once or pushed per dispatch; each case timed by timestamps (median of a
 //! few submissions), one dispatch alone for reference.
 
+use crate::gpu::native_pass::direct::work::{DeviceWork, Site};
 use super::vk::ctx;
 use ash::vk;
 
@@ -361,10 +362,10 @@ fn bench() -> Result<(), String> {
         let playout = d.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&[push_layout]).push_constant_ranges(&range), None).map_err(|e| format!("push layout: {e}"))?;
         let make = |salt: u32, layout: vk::PipelineLayout| -> Result<vk::Pipeline, String> {
             let code = rdna::kernels::latency_test(salt);
-            let module = d.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None).map_err(|e| format!("module: {e}"))?;
+            let module = d.work_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None, Site::Dispbench).map_err(|e| format!("module: {e}"))?;
             let stage = vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::COMPUTE).module(module).name(c"main");
             let ci = vk::ComputePipelineCreateInfo::default().stage(stage).layout(layout);
-            let p = d.create_compute_pipelines(vk::PipelineCache::null(), &[ci], None).map_err(|(_, e)| format!("pipeline: {e}"))?[0];
+            let p = d.work_compute_pipelines(vk::PipelineCache::null(), &[ci], None, Site::Dispbench).map_err(|(_, e)| format!("pipeline: {e}"))?[0];
             d.destroy_shader_module(module, None);
             Ok(p)
         };

@@ -8,6 +8,7 @@ use crate::gpu::{cp, exec, flightrec, tune};
 use crate::patch::hook_stack;
 
 use super::cost::{self, Group, TickPair, reader as reader_cost};
+use super::direct::work;
 use super::draw_sites;
 use super::members::{self, Sample};
 use super::{oldcore, price, readers};
@@ -127,6 +128,7 @@ fn render_late(out: &mut String, label: &str, epoch: u64) {
 static CUTS: OnceLock<Box<[flightrec::MeasurementSlot<CUT_FIELDS>]>> = OnceLock::new();
 
 struct Window {
+    shader_work: work::Snapshot,
     oldcore: Option<std::sync::Arc<oldcore::Counters>>,
     w2: Option<std::sync::Arc<super::rres_w2::Score>>,
     c3: Option<std::sync::Arc<super::packet::c3::Score>>,
@@ -553,7 +555,15 @@ fn arm_window<'a>(
     let c3 = options.c2w.then(|| std::sync::Arc::new(Score::new(epoch, match label {
         "U" => Mode::ForcedOld, "F" => Mode::DepthWritesOff, _ => Mode::Native,
     }).with_stop_trace(options.c3_stop_trace)));
+    let shader_work = work::Snapshot::take();
+    static SHADER_BOOT_REPORTED: OnceLock<()> = OnceLock::new();
+    SHADER_BOOT_REPORTED.get_or_init(|| {
+        let mut rows = String::new();
+        shader_work.render_totals(&mut rows, "boot");
+        crate::info!("{rows}");
+    });
     control.active = Some(Window {
+        shader_work,
         oldcore: counters.clone(),
         w2,
         c3: c3.clone(),
@@ -951,6 +961,7 @@ pub(crate) fn report(explicit: bool) -> Result<(), &'static str> {
     require_measurement()?;
     let mut control = CONTROL.lock();
     if let Some(window) = control.active.take() {
+        let shader_work_end = work::Snapshot::take();
         if window.meter_edges { tune_edge(window.label, "end"); }
         hook_stack::stop();
         price::stop();
@@ -987,7 +998,9 @@ pub(crate) fn report(explicit: bool) -> Result<(), &'static str> {
             Default::default()
         };
         let packet_tallies_complete = !packet_label(window.label) || super::packet::tallies_complete(window.epoch);
-        let mut result = window.render(eligible, entered, closed, packet_tallies_complete, submissions);
+        let mut shader_rows = String::new();
+        let mut result = window.render(eligible, entered, closed, packet_tallies_complete, submissions,
+            &shader_work_end, &mut shader_rows);
         let scored = (LAST.load(Ordering::Relaxed) != 0 && flightrec::accepted_sequence() >= LAST.load(Ordering::Relaxed))
             .then_some(window.intervals).unwrap_or(0);
         if let Some((score, drain)) = window.w2.as_ref().zip(w2_drain) {
@@ -1011,7 +1024,8 @@ pub(crate) fn report(explicit: bool) -> Result<(), &'static str> {
         let mut registration = String::new();
         readers::render_registration_load(&mut registration);
         readers::render_registration(&mut registration, window.label, window.epoch, window.intervals);
-        crate::info!("{result}{hook_rows}{registration}{mem}");
+        let (header, detail) = result.split_once('\n').expect("NPASS WINDOW header");
+        crate::info!("{header}\n{shader_rows}{detail}{hook_rows}{registration}{mem}");
         if window.draw_sites {
             let mut rows = String::new();
             draw_sites::render(window.label, window.epoch, window.intervals, &mut rows);
@@ -1037,8 +1051,11 @@ fn share_value(value: Option<f64>) -> String {
 }
 
 impl Window {
-    fn render(&self, eligible: u64, entered: u64, closed: u64, packet_tallies_complete: bool, submissions: super::packet::SubmissionStatus) -> String {
-        self.render_with_edges(eligible, entered, closed, packet_tallies_complete, submissions, flightrec::accepted, flightrec::presentation, cut)
+    fn render(&self, eligible: u64, entered: u64, closed: u64, packet_tallies_complete: bool,
+        submissions: super::packet::SubmissionStatus, shader_work_end: &work::Snapshot, shader_rows: &mut String,
+    ) -> String {
+        self.render_with_edges(eligible, entered, closed, packet_tallies_complete, submissions,
+            flightrec::accepted, flightrec::presentation, cut, Some((shader_work_end, shader_rows)))
     }
 
     fn render_with_edges(
@@ -1051,6 +1068,7 @@ impl Window {
         accepted_flip: impl Fn(u64) -> Option<flightrec::AcceptedFlip>,
         presentation: impl Fn(u64) -> Option<flightrec::PresentedFlip>,
         cut: impl Fn(u64) -> Option<[u64; CUT_FIELDS]>,
+        shader_work: Option<(&work::Snapshot, &mut String)>,
     ) -> String {
         let mut rows = String::new();
         let (after, origin_tick) = self.origin.unwrap_or((0, 0));
@@ -1165,6 +1183,11 @@ impl Window {
             flightrec::frequency_hz(),
             u8::from(complete)
         );
+        if let Some((end, rows)) = shader_work {
+            self.shader_work.render_play(end, rows, format_args!("{}:{}", self.label, self.epoch),
+                if self.origin.is_some() { first } else { 0 },
+                if self.origin.is_some() { last } else { 0 }, complete);
+        }
         let _ = writeln!(
             out,
             "NPASS WINDOW_GAP label={} origin={} guard_before={} guard_after={} accepted={} shown={} pending=unavailable settled_counts=unavailable prepared_measurement=1",
@@ -1383,6 +1406,7 @@ mod tests {
                 })));
                 let intervals = if c3.is_some() { 32 } else if level == 3 { SHORT_INTERVALS } else { LONG_INTERVALS };
                 let window = Window {
+                    shader_work: Default::default(),
                     oldcore: None, w2: None, c3, meter_edges: false, label, epoch, level, rcs, sample,
                     reader_capture, seal_order: false, lower_draw: false, reader_proof: false,
                     draw_sites: false, options, reader_disables, tsc_pair_ticks: 2.0,
@@ -1403,7 +1427,7 @@ mod tests {
                     fields[4..UPLOADS].copy_from_slice(&[level, rcs, 0, sample]);
                     Some(fields)
                 };
-                let report = window.render_with_edges(0, 0, 0, true, Default::default(), edges, shown, cut);
+                let report = window.render_with_edges(0, 0, 0, true, Default::default(), edges, shown, cut, None);
                 println!("BEGIN C2 WINDOW {label}\n{report}END C2 WINDOW {label}");
             }
             return;
@@ -1509,19 +1533,19 @@ mod tests {
             cuts[sequence as usize % CUT_SLOTS].write(sequence, fields);
         }
         let read = |sequence| cuts[sequence as usize % CUT_SLOTS].read(sequence);
-        let report = window.render_with_edges(0, 0, 0, true, Default::default(), edges, shown, read);
+        let report = window.render_with_edges(0, 0, 0, true, Default::default(), edges, shown, read, None);
         let header = report.lines().next().unwrap();
         assert!(header.contains("shown=129 intervals=128 frame_ticks=1280"));
         assert!(header.contains("complete=1"));
         assert_eq!(report.lines().filter(|line| line.starts_with("NPASS FLIP ")).count(), 128);
-        let unfinished = window.render_with_edges(0, 0, 0, false, Default::default(), edges, shown, read);
+        let unfinished = window.render_with_edges(0, 0, 0, false, Default::default(), edges, shown, read, None);
         assert!(unfinished.lines().next().unwrap().contains("complete=0"));
         let submissions = super::super::packet::SubmissionStatus { losses: 0, in_flight: 1 };
-        let unfinished = window.render_with_edges(0, 0, 0, true, submissions, edges, shown, read);
+        let unfinished = window.render_with_edges(0, 0, 0, true, submissions, edges, shown, read, None);
         assert!(unfinished.lines().next().unwrap().contains("complete=0"));
 
         let missing_guard = |ordinal| (ordinal != after + 131).then(|| shown(ordinal)).flatten();
-        let report = window.render_with_edges(0, 0, 0, true, Default::default(), edges, missing_guard, read);
+        let report = window.render_with_edges(0, 0, 0, true, Default::default(), edges, missing_guard, read, None);
         assert!(report.lines().next().unwrap().contains("complete=0"));
     }
 

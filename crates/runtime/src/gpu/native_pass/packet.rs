@@ -4658,9 +4658,27 @@ fn depth_format(pass: PassSlot) -> Read<Value> {
         .map(|format| Value::format(Some(format.as_raw()))).map_err(|_| Gap::Read)
 }
 
-fn pass_colours(pass: PassSlot) -> Read<Value> {
+fn reported_pass_colours(pass: PassSlot) -> Read<Value> {
     super::readers::packet_color_formats(pass.colours, pass.owners.map(|owner| [owner.format, owner.usage]), pass.set_flags)
         .map(Value::Formats).ok_or(Gap::Read)
+}
+
+fn walk_colours(pass: Read<PassSlot>) -> [Option<ash::vk::Format>; 8] {
+    use ash::vk::Format;
+    let Ok(pass) = pass else { return [Some(Format::UNDEFINED); 8]; };
+    let owners = pass.owners.map(|owner| [owner.format, owner.usage]);
+    let decode = |colours| super::readers::packet_color_formats(colours, owners, pass.set_flags);
+    decode(pass.colours).map_or_else(|| std::array::from_fn(|slot| {
+        let mut colours = [0; 8];
+        colours[slot] = pass.colours[slot];
+        decode(colours).map_or(Some(Format::UNDEFINED), |formats| formats[slot].map(Format::from_raw))
+    }), |formats| formats.map(|format| format.map(Format::from_raw)))
+}
+
+fn pass_colours(
+    handle: u16, colours: &[Option<ash::vk::Format>; 8],
+) -> Result<(), super::direct::store_client::mrt::Refusal> {
+    super::direct::store_client::mrt_check(handle, colours)
 }
 
 fn track_old_coverage(field: usize) -> bool { matches!(field, 1 | 32 | 35 | 40) }
@@ -4733,7 +4751,7 @@ fn fields_with(pool: &Pool, walk: &Walk, member: &Member, run: &Run, lower: Lowe
             pool.fields[i].note_not_compared(why);
         }
     };
-    record(0, pass.and_then(pass_colours), colours.map(Value::Formats).ok_or(Gap::Lower), false);
+    record(0, pass.and_then(reported_pass_colours), colours.map(Value::Formats).ok_or(Gap::Lower), false);
     if wb {
         // TRACE-DEPTH-WITNESS section 4: field 1 in Vulkan terms, the format of the depth
         // attachment the old core's rendering instance bound. No bound attachment is `different`.
@@ -4997,7 +5015,7 @@ fn note_member_readability(pool: &Pool, caller_rva: u32, readable: Read<()>) {
     }
 }
 
-// TRACE-PASS-SETUP Â§1d: direct rel32 scan to +0x912080 found 116
+// TRACE-PASS-SETUP Ã‚Â§1d: direct rel32 scan to +0x912080 found 116
 // caller returns. Allow the missing return (117); 512 slots (4.38x).
 const CALLERS: usize = 512;
 
@@ -5530,7 +5548,7 @@ pub(in crate::gpu) fn consume_bindings(
         let stages = [(Some(vs), waited_vs.filter(|_| same_generation)), (ps, waited_ps.filter(|_| same_generation))];
         let memory = Memory::current().with_legacy(walk.legacy_reads).for_site(pool, ReadSite::BindDestination);
         let memory = if pages.is_some() { memory.with_armed(pool, walk.epoch, pages) } else { memory };
-        // TRACE-5A Â§2: the proven constants slices and the captured 0x2d0-byte resource table.
+        // TRACE-5A Ã‚Â§2: the proven constants slices and the captured 0x2d0-byte resource table.
         for (i, (bit, regions)) in [(1, &[(0x2a0, 16), (0x978, 4)][..]), (8, &[(0, 0x2d0)][..])]
             .into_iter().enumerate()
         {

@@ -37,6 +37,20 @@ const NAMES: [&str; 11] = [
     "sw_bind_refused",
 ];
 static COUNTS: [AtomicU64; NAMES.len()] = [const { AtomicU64::new(0) }; NAMES.len()];
+/// The owner's prechecks (`BindCredit::precheck`): calls, those that deferred, those that refused. They are the only
+/// counters a precheck moves; the rows of the draw lookups and the reach count `at` and the walk alone.
+#[derive(Clone, Copy)]
+pub(super) enum Precheck { Calls, Deferred, Refused }
+
+static PRECHECKS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+pub(super) fn count_precheck(epoch: u64, which: Precheck) {
+    if live(epoch) {
+        work(Work::Counter, 1);
+        PRECHECKS[which as usize].fetch_add(1, Relaxed);
+    }
+}
+
 static NEXT_WALL: [AtomicU64; StampRefusal::ALL.len()] =
     [const { AtomicU64::new(0) }; StampRefusal::ALL.len()];
 
@@ -98,7 +112,7 @@ pub(super) fn count(epoch: u64, counter: Counter) {
 }
 
 pub(super) fn reset_counts() {
-    for counter in COUNTS.iter().chain(&NEXT_WALL) { counter.store(0, Relaxed); }
+    for counter in COUNTS.iter().chain(&NEXT_WALL).chain(&PRECHECKS) { counter.store(0, Relaxed); }
     UNKNOWN_EPOCH.store(0, Release);
     if PASS_COUNT.swap(0, Relaxed) != 0 { *PASS_LIST.lock() = Vec::new(); }
 }
@@ -1491,6 +1505,8 @@ pub(super) fn append_row(out: &mut String, epoch: u64, hz: u64) {
         ue::append_row(out, &armed, epoch, hz);
     }
     pw::render_fields(out, epoch);
+    let [calls, deferred, refused] = PRECHECKS.each_ref().map(|count| count.load(Relaxed));
+    let _ = write!(out, " precheck_calls={calls} precheck_deferred={deferred} precheck_refused={refused}");
 }
 
 #[derive(Clone, Copy, Default)]
@@ -1979,7 +1995,11 @@ impl RegionProof {
         }
     }
 
-    pub(super) fn check(&self) -> Result<(), StampRefusal> {
+    pub(super) fn check(&self) -> Result<(), StampRefusal> { self.check_with(true) }
+
+    /// `check`. Unscored (the owner's precheck) it only reads: a lease failure is returned, never published as this
+    /// region's sticky failure and never counted, so the final use finds and counts it as it does today.
+    fn check_with(&self, scored: bool) -> Result<(), StampRefusal> {
         self.record.check()?;
         // A withdrawn pass refuses every use, whatever it already folded.
         if let Some(gate) = &self.gate { gate.check(false)?; }
@@ -1988,6 +2008,7 @@ impl RegionProof {
         }
         let result = self.lease.as_deref().map_or(Err(StampRefusal::StreamChanged), Lease::validate);
         if let Err(reason) = result
+            && scored
             && self.failed.compare_exchange(0, reason as u8 + 1, AcqRel, Acquire).is_ok()
         {
             match reason {
@@ -2000,9 +2021,9 @@ impl RegionProof {
     }
 }
 
-fn check_region(region: &Region) -> Result<(), StampRefusal> {
-    if let Some(proof) = &region.sw { proof.check()?; }
-    for (_, child) in &region.children { check_region(child)?; }
+fn check_region(region: &Region, scored: bool) -> Result<(), StampRefusal> {
+    if let Some(proof) = &region.sw { proof.check_with(scored)?; }
+    for (_, child) in &region.children { check_region(child, scored)?; }
     Ok(())
 }
 
@@ -2068,14 +2089,17 @@ fn chain_order(
 
 /// PW and FX call this at each decision. All participating leases must also
 /// cover consumption itself before `consumption_ready` can be wired to pass.
-pub(super) fn check_walk(walk: &WalkStamp) -> Result<(), StampRefusal> {
+pub(super) fn check_walk(walk: &WalkStamp) -> Result<(), StampRefusal> { check_walk_with(walk, true) }
+
+/// `check_walk`; unscored (the owner's precheck) it publishes and counts nothing (`RegionProof::check_with`).
+pub(super) fn check_walk_with(walk: &WalkStamp, scored: bool) -> Result<(), StampRefusal> {
     let Some(stream) = &walk.stream else { return Ok(()); };
     if stream.region.sw.is_none() { return Ok(()); } // Preexisting observer fixtures only.
     if EPOCH.load(Acquire) == 0 { return Err(StampRefusal::Unapplied); }
     let oldest = walk.oldest.unwrap_or(stream.ordinal);
     let mut at = stream.as_ref();
     loop {
-        check_region(&at.region)?;
+        check_region(&at.region, scored)?;
         if at.ordinal <= oldest { return Ok(()); }
         at = at.prev.as_deref().ok_or(StampRefusal::StretchLost)?;
     }

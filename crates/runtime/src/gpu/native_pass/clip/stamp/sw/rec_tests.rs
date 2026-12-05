@@ -2447,3 +2447,63 @@ fn rec_a_busy_live_unlisted_list_is_unknown_never_a_wait() {
         ue::serial::seam_producer(None);
     });
 }
+
+// ---------------------------------------------------------------------------
+// N2 (7B.55c): a precheck moves only its own counters. The rows of the draw lookups and the reach count `at` and the
+// walk's use exactly as before.
+
+/// Every `key=value` of the row.
+fn row_pairs() -> Vec<(String, String)> {
+    let mut out = String::new();
+    render(&mut out, "K2", Some(6), E, 1);
+    out.split_whitespace().filter_map(|word| word.split_once('=')).map(|(key, value)| (key.to_string(), value.to_string())).collect()
+}
+
+/// The row without the precheck's own counters.
+fn scored() -> Vec<(String, String)> {
+    row_pairs().into_iter().filter(|(key, _)| !key.starts_with("precheck_")).collect()
+}
+
+#[test]
+fn rec_precheck_moves_only_its_own_counters() {
+    if !in_hooks_process("rec_precheck_moves_only_its_own_counters") { return; }
+    rig(|rig| {
+        let source = Recording::install(true);
+        let (credit, _first, second) = two_draws(rig);
+        let before = scored();
+        let counted = |name: &str| row(name).expect("a row key");
+        assert_eq!((counted("precheck_calls"), counted("precheck_deferred"), counted("precheck_refused")), (0, 0, 0));
+        // A precheck that does the reach lookup and the reread of the walk's words: no existing key moves.
+        assert!(credit.precheck(second, map_now()).is_ok());
+        assert!(source.counts().1 > 0, "the reach was asked");
+        assert_eq!(scored(), before);
+        // A refused one and a deferred one, the same.
+        assert_eq!(credit.precheck(second, map_now() + 1).err(), Some(StampRefusal::Mapping));
+        source.confirmed.store(false, Relaxed);
+        assert_eq!(credit.precheck(second, map_now()).map(|p| p.deferred()), Ok(true));
+        assert_eq!(scored(), before);
+        assert_eq!((counted("precheck_calls"), counted("precheck_deferred"), counted("precheck_refused")), (3, 1, 1));
+        // The final use counts in the rows as it does today.
+        source.confirmed.store(true, Relaxed);
+        assert!(commit_pass(accepted(0)));
+        let (lookups, reach) = (counted("draw_lookups"), counted("shader_reach_lookups"));
+        assert_eq!(credit.at(second, map_now()), Ok(1));
+        assert_eq!(counted("draw_lookups"), lookups + 1);
+        assert!(counted("shader_reach_lookups") > reach);
+        assert_eq!(counted("precheck_calls"), 3, "`at` is no precheck");
+        ue::serial::seam_producer(None);
+    });
+}
+
+#[test]
+fn rec_precheck_off_counts_nothing() {
+    if !in_hooks_process("rec_precheck_off_counts_nothing") { return; }
+    rig(|rig| {
+        reach::install_all_zero_done(1);
+        let (credit, _first, second) = two_draws(rig);
+        stop();
+        assert_eq!(credit.precheck(second, map_now()).err(), Some(StampRefusal::Unapplied));
+        assert_eq!(row("precheck_calls"), Some(0));
+        ue::serial::seam_producer(None);
+    });
+}

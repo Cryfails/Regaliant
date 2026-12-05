@@ -579,7 +579,15 @@ impl BindCredit {
     /// asks `fill`, can settle it.
     #[allow(dead_code)] // The feed lands with lane C2-W's bind.
     pub(in crate::gpu) fn precheck(&self, draw: u64, map_gen: u64) -> Result<Provisional, StampRefusal> {
-        self.verdict(draw, map_gen, false).map(|(bits, deferred)| Provisional { bits, deferred })
+        let made = self.verdict(draw, map_gen, false).map(|(bits, deferred)| Provisional { bits, deferred });
+        // The only counters a precheck moves: the draw and reach rows count `at` and the walk (`scored`).
+        count_precheck(self.epoch, Precheck::Calls);
+        match &made {
+            Ok(provisional) if provisional.deferred => count_precheck(self.epoch, Precheck::Deferred),
+            Ok(_) => {}
+            Err(_) => count_precheck(self.epoch, Precheck::Refused),
+        }
+        made
     }
 
     /// The one body of `at` (`last`) and `precheck`. `last` makes the gates final: committed pass, committed gate.
@@ -595,7 +603,7 @@ impl BindCredit {
         self.root.check()?;
         for kid in &self.kids { kid.check()?; }
         ue::credit_at(&self.record, draw, last)?;
-        if last { check_credit(&self.walk)?; } else { check_walk(&self.walk)?; }
+        if last { check_credit(&self.walk)?; } else { check_walk_with(&self.walk, false)?; }
         // G2: no stream means nothing to read again: never skipped.
         let Some(stream) = &self.walk.stream else { return Err(StampRefusal::StreamChanged); };
         let failed = stream.failed.load(Acquire);
@@ -603,7 +611,7 @@ impl BindCredit {
             return Err(StampRefusal::from_code((failed & 0xff) as u32).unwrap_or(StampRefusal::StreamChanged));
         }
         let value = self.walk.value_at(draw);
-        if let Val::Word(_, _, ordinal) = value { self.walk.reread(*ordinal, draw, false)?; }
+        if let Val::Word(_, _, ordinal) = value { self.walk.reread(*ordinal, draw, false, last)?; }
         match value {
             Val::Word(word, _, _) if word & BIT22 != 0 => Err(StampRefusal::Bit22),
             Val::Word(word, _, _) => {

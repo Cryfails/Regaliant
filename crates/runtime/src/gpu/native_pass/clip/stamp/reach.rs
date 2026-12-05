@@ -286,6 +286,7 @@ pub(super) fn shader_writes_reach(
         verdict = Reach::Unknown;
         false
     });
-    if lookups != 0 { bump(REACH_LOOKUPS, lookups.min(REACH_CAP)); }
+    // Scored: the row counts the final lookups and the walk's, never the owner's precheck.
+    if last && lookups != 0 { bump(REACH_LOOKUPS, lookups.min(REACH_CAP)); }
     if deferred && verdict == Reach::ProvenNone { Reach::Deferred } else { verdict }
 }

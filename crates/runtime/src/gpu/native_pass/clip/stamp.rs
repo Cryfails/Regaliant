@@ -1539,14 +1539,16 @@ impl Stream {
     /// those of every entry linked before it, down to the first whose submission is proven complete. `None`: one
     /// that cannot be named (a list that was lost, a submission with draws that are not linked, too many entries).
     /// Stops when `f` returns false.
-    fn visit_earlier(&self, draw: u64, facts: Option<&reach::Pinned>, f: &mut dyn FnMut(Option<reach::DrawKey>) -> bool) {
+    fn visit_earlier(
+        &self, draw: u64, facts: Option<&reach::Pinned>, scored: bool, f: &mut dyn FnMut(Option<reach::DrawKey>) -> bool,
+    ) {
         let complete_through = |queue| facts.map_or(0, |facts| facts.complete_through(queue));
         let before = if (self.region.base..self.region.end).contains(&draw) { draw } else { u64::MAX };
         if !self.region.visit_draws(before, &self.site(), f) { return; }
         if let Some(unlisted) = &self.unlisted {
             for &(queue, sequence) in unlisted.iter() {
                 if sequence > complete_through(queue) {
-                    if queue != crate::gpu::GFX { bump(REACH_UNLISTED_QUEUE, 1); }
+                    if scored && queue != crate::gpu::GFX { bump(REACH_UNLISTED_QUEUE, 1); }
                     f(None);
                     return;
                 }
@@ -1561,7 +1563,7 @@ impl Stream {
         };
         for &(queue, sequence) in live.iter().flat_map(|live| live.iter()) {
             if queue != crate::gpu::GFX && sequence > complete_through(queue) {
-                bump(REACH_UNLISTED_QUEUE, 1);
+                if scored { bump(REACH_UNLISTED_QUEUE, 1); }
                 f(None);
                 return;
             }
@@ -1574,7 +1576,7 @@ impl Stream {
             if !entry.draws_any || entry.sequence <= complete { return; }
             hops += 1;
             if hops > REACH_HOPS {
-                bump(REACH_HOP_CAP, 1);
+                if scored { bump(REACH_HOP_CAP, 1); }
                 f(None);
                 return;
             }
@@ -2932,11 +2934,11 @@ fn reach_over(
     let start = flightrec::now();
     let current = || facts.is_none_or(reach::Pinned::is_current);
     let verdict = if current() {
-        reach::shader_writes_reach(facts, &|visit| stream.visit_earlier(draw, facts, visit), ranges, last)
+        reach::shader_writes_reach(facts, &|visit| stream.visit_earlier(draw, facts, last, visit), ranges, last)
     } else {
         reach::Reach::Unknown
     };
-    bump(REACH_TICKS, flightrec::now().saturating_sub(start));
+    if last { bump(REACH_TICKS, flightrec::now().saturating_sub(start)); }
     match verdict {
         reach::Reach::ProvenNone if current() => Ok(false),
         reach::Reach::Deferred if !last && current() => Ok(true),
@@ -2997,7 +2999,7 @@ impl WalkStamp {
     /// stretch from that origin to this walk. A change refuses this draw and every later one of the entry
     /// by name. A lookup off the main command processor (`worker`) may run ahead of the words in front of
     /// it: it reads from the walk's start, and moves no cursor.
-    fn reread(&self, ordinal: u64, draw: u64, worker: bool) -> Result<(), StampRefusal> {
+    fn reread(&self, ordinal: u64, draw: u64, worker: bool, scored: bool) -> Result<(), StampRefusal> {
         let Some(stream) = &self.stream else { return Ok(()); };
         let failed = stream.failed.load(Acquire);
         if failed != u64::MAX && failed >> 8 <= draw {
@@ -3006,13 +3008,15 @@ impl WalkStamp {
         let start = flightrec::now();
         let mut reads = Reads::default();
         let result = self.reread_words(stream, ordinal, draw, worker, &mut reads);
-        bump(DRAW_LOOKUPS, 1);
-        if reads.words != 0 || reads.blocks != 0 {
-            bump(DRAW_CHECKS, 1);
-            bump(DRAW_WORDS, reads.words);
-            bump(DRAW_BLOCKS, reads.blocks);
+        if scored {
+            bump(DRAW_LOOKUPS, 1);
+            if reads.words != 0 || reads.blocks != 0 {
+                bump(DRAW_CHECKS, 1);
+                bump(DRAW_WORDS, reads.words);
+                bump(DRAW_BLOCKS, reads.blocks);
+            }
+            bump(DRAW_TICKS, flightrec::now().saturating_sub(start));
         }
-        bump(DRAW_TICKS, flightrec::now().saturating_sub(start));
         if let Err(reason) = result {
             stream.failed.fetch_min(draw << 8 | (reason as u64 + 1), AcqRel);
         }
@@ -3149,7 +3153,7 @@ impl StampCell {
         walk.ue_use(Some(draw), if worker { ue::Use::Worker } else { ue::Use::Main })?;
         if COUNTED { *gates = walk.passed_gates(draw); }
         let value = walk.value_at(draw);
-        if let Val::Word(_, _, ordinal) = value { walk.reread(*ordinal, draw, worker)?; }
+        if let Val::Word(_, _, ordinal) = value { walk.reread(*ordinal, draw, worker, true)?; }
         match value {
             Val::Word(word, _, _) if word & BIT22 != 0 => Err(StampRefusal::Bit22),
             Val::Word(word, _, _) => {

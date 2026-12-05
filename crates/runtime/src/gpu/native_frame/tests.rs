@@ -536,8 +536,8 @@ fn native_frame_rows_have_a_stable_token_order() {
         intervals: 128,
         flips: 2,
         queues: vec![
-            QueueWindow { queue: "acb0x50".into(), counts: acb, skips: Skips::default() },
-            QueueWindow { queue: "gfx".into(), counts: c, skips },
+            QueueWindow { queue: "acb0x50".into(), counts: acb, skips: Skips::default(), cs: Default::default() },
+            QueueWindow { queue: "gfx".into(), counts: c, skips, cs: Default::default() },
         ],
         stops: vec![("gfx".into(), name::STOP_BAD_HEADER.into())],
     };
@@ -779,7 +779,7 @@ fn native_frame_intake_numbers_and_queues_submissions_with_no_old_preparation() 
 }
 
 /// The registry is one process-wide machine: the tests that drive it take turns.
-static REGISTRY_TURN: Mutex<()> = Mutex::new(());
+pub(super) static REGISTRY_TURN: Mutex<()> = Mutex::new(());
 
 fn submission(rig: &mut Rig, words: &[u32]) {
     let at = rig.place(words);

@@ -19,6 +19,7 @@
 //! Rows (the NFRAME rows, once per armed NPASS window, token order append-only, lane T scores
 //! them): see `render_rows`.
 
+pub mod compute;
 pub mod effects;
 pub mod reader;
 pub mod regs;
@@ -274,6 +275,8 @@ pub struct QueueWindow {
     pub queue: String,
     pub counts: Counts,
     pub skips: Skips,
+    /// Dispatch counts by program, cumulative since the readers started.
+    pub cs: compute::CsCounts,
 }
 
 /// What a window closed with.
@@ -300,6 +303,8 @@ pub struct WindowEnd {
 ///
 /// `NFRAME SKIP name=<refusal> count=` (one row per name, CUMULATIVE since the readers started, all
 /// queues added), `NFRAME STOP name=<name> queue=<queue>` (only an unreadable stream),
+/// `NFRAME CS ...` and `NFRAME SKIP class=dispatch ...` (dispatch counts by program, CUMULATIVE like SKIP,
+/// all queues added; see `compute::CsCounts::rows`; none when no dispatch was counted),
 /// `NFRAME WINDOW flips= unknown_ops=` (exactly one, at window close; `unknown_ops` is cumulative, the
 /// sum of the `unknown_op_*` and `unknown_private_op_*` SKIP counts) then the appended
 /// `skips= stops= label= epoch= intervals=`. The READ counts are WINDOW totals.
@@ -312,6 +317,7 @@ pub fn render_rows(end: &WindowEnd) -> Vec<String> {
     queues.sort_by_key(|q| (q.queue != "gfx", q.queue.clone()));
     let mut skips: BTreeMap<String, u64> = BTreeMap::new();
     let mut unknown_ops = 0;
+    let mut cs = compute::CsCounts::default();
     for q in &queues {
         let c = &q.counts;
         let busy = c.busy_ns as f64 / 1e6;
@@ -324,11 +330,13 @@ pub fn render_rows(end: &WindowEnd) -> Vec<String> {
             c.events, c.display_waits,
         ));
         q.skips.add_into(&mut skips);
+        cs.add(&q.cs);
         unknown_ops += q.skips.unknown_ops();
     }
     for (n, c) in &skips {
         rows.push(format!("NFRAME SKIP name={n} count={c}"));
     }
+    rows.extend(cs.rows());
     for (queue, n) in &end.stops {
         rows.push(format!("NFRAME STOP name={n} queue={queue}"));
     }
@@ -348,6 +356,8 @@ struct Slot {
     name: String,
     counts: Counts,
     skips: Skips,
+    /// Dispatch counts by program, cumulative (the reader publishes what it counted since the last step).
+    cs: compute::CsCounts,
 }
 
 struct OpenWindow {
@@ -415,6 +425,9 @@ fn window_rows(reader: &mut Reader, begin: bool, armed: u64, info: Option<(u64, 
             let s = slot_of(&mut reg.slots, short(&reader.name));
             s.counts = reader.counts;
             s.skips = reader.skips.clone();
+            if let Some(cs) = reader.cs.as_mut() {
+                s.cs.add(&cs.take_pending());
+            }
         }
         for stop in reader.stops.drain(..) {
             let q = short(&reader.name).to_string();
@@ -466,6 +479,7 @@ fn close_window(slots: &[Slot], w: OpenWindow) -> WindowEnd {
                 counts: s.counts.since(&b.map(|b| b.counts).unwrap_or_default()),
                 // Cumulative since the reader started: the counted list is the whole boot's.
                 skips: s.skips.clone(),
+                cs: s.cs.clone(),
             }
         })
         .collect();
@@ -539,6 +553,7 @@ pub(super) fn worker(q: &'static super::Queue, name: &str) {
     let mut reader = Reader::new(name, q.id, q.id != super::GFX, Arc::new(LiveHost::new()), LABELS.get_or_init(Default::default).clone());
     reader.wait_flag = Some(&q.cp_waiting);
     reader.trace = trace::global();
+    reader.cs = Some(compute::ComputeBook::live());
     loop {
         super::prio::apply();
         let batch = {
@@ -565,3 +580,5 @@ pub(super) fn worker(q: &'static super::Queue, name: &str) {
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod compute_tests;

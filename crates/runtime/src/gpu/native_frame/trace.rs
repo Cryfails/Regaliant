@@ -197,7 +197,7 @@ pub fn replay(records: &[Record]) -> ReplayReport {
         if rd.queue == crate::gpu::GFX {
             flips = rd.counts.flips;
         }
-        queues.push(QueueWindow { queue: q, counts: rd.counts, skips: rd.skips.clone() });
+        queues.push(QueueWindow { queue: q, counts: rd.counts, skips: rd.skips.clone(), cs: Default::default() });
     }
     ReplayReport { queues, stops, flips }
 }

@@ -11,27 +11,24 @@ pub(in crate::gpu::native_pass) const RRES_SETTLE_SOURCE: &str = "rres_transitio
 static SERIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 #[allow(dead_code)]
-pub(in crate::gpu::native_pass) struct RresSettle<'a, S: settled::SettleSource> {
+pub(in crate::gpu::native_pass) struct RresSettle<S: settled::SettleSource> {
     src: S,
-    span: Span<'a>,
+    serial: u64,
     held: Option<(SettleEpoch, S::Epoch)>,
 }
 
-impl<'a, S: settled::SettleSource> RresSettle<'a, S> {
+impl<S: settled::SettleSource> RresSettle<S> {
     #[allow(dead_code)]
     pub(in crate::gpu::native_pass) fn new(src: S) -> Self {
-        Self::with_span(src, Span::Unread)
-    }
-
-    pub(in crate::gpu::native_pass) fn with_span(src: S, span: Span<'a>) -> Self {
-        Self { src, span, held: None }
+        Self { src, serial: 0, held: None }
     }
 }
 
-impl<S: settled::SettleSource> SettleSource for RresSettle<'_, S> {
+impl<S: settled::SettleSource> SettleSource for RresSettle<S> {
     fn settle_epoch(&mut self) -> SettleEpoch {
         // Unique across adapters: one adapter never accepts another's epoch.
-        let stamp = SettleEpoch::new(SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed).max(1));
+        self.serial = SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed).max(1);
+        let stamp = SettleEpoch::new(self.serial);
         self.held = Some((stamp, settled::settle_epoch(&self.src)));
         stamp
     }
@@ -43,11 +40,9 @@ impl<S: settled::SettleSource> SettleSource for RresSettle<'_, S> {
         if stamp != *epoch {
             return Settled::Unknown("epoch_stale");
         }
-        let span = match (span, self.span) {
-            (SpanKind::Point, _) => Span::Point,
-            (SpanKind::Packets, span @ Span::Packets { .. }) => span,
-            (SpanKind::Packets, _) => return Settled::Unknown("span_unlisted"),
-        };
+        if span == SpanKind::Packets {
+            return Settled::Unknown("span_unlisted");
+        }
         let len = log.len();
         if len > MAX_RANGES {
             return Settled::Unknown("too_many_ranges");
@@ -60,7 +55,7 @@ impl<S: settled::SettleSource> SettleSource for RresSettle<'_, S> {
         // Treat every logged range as a guest read without forwarding credit.
         let full = &ranges[..len];
         let reads = Reads { full, uncovered: full };
-        match settled::settled(&self.src, reads, span, &source_epoch) {
+        match settled::settled(&self.src, reads, Span::Point, &source_epoch) {
             settled::Settled::Proven(_) => Settled::Proven,
             settled::Settled::Unknown(why) => Settled::Unknown(why.name()),
         }
@@ -151,7 +146,7 @@ mod tests {
         log
     }
 
-    fn adapter(expected_ranges: usize) -> RresSettle<'static, TickSource> {
+    fn adapter(expected_ranges: usize) -> RresSettle<TickSource> {
         RresSettle::new(TickSource { tick: 5, mapped: true, expected_ranges })
     }
 
@@ -160,7 +155,7 @@ mod tests {
         let mut adapter = adapter(1);
         let epoch = adapter.settle_epoch();
         let log = read_log(1);
-        assert_eq!(adapter.settled(&log, SpanKind::Point, &SettleEpoch::new(0)), Settled::Unknown("epoch_stale"));
+        assert_eq!(adapter.settled(&log, SpanKind::Point, &SettleEpoch::new(9)), Settled::Unknown("epoch_stale"));
         assert_eq!(adapter.settled(&log, SpanKind::Point, &epoch), Settled::Unknown("epoch_stale"));
     }
 
@@ -198,24 +193,6 @@ mod tests {
         let mut adapter = adapter(1);
         let epoch = adapter.settle_epoch();
         assert_eq!(adapter.settled(&read_log(1), SpanKind::Packets, &epoch), Settled::Unknown("span_unlisted"));
-    }
-
-    #[test]
-    fn c2w_38_rres_checks_the_ordered_packets_and_member_addresses() {
-        use crate::gpu::exec::settled::SpanPacket;
-        use crate::hle::libs::agc_cmd::op::{DRAW_INDEX_INDIRECT, WRITE_DATA};
-        let at = 0x2000;
-        let packet = |opcode| SpanPacket { at, header: crate::hle::libs::agc::pm4_hdr(opcode, 4, false), first: 0, second: 0 };
-        let members = [at];
-        let source = || TickSource { tick: 5, mapped: true, expected_ranges: 1 };
-        let draw = [packet(DRAW_INDEX_INDIRECT)];
-        let mut proven = RresSettle::with_span(source(), Span::Packets { packets: &draw, members: &members });
-        let epoch = proven.settle_epoch();
-        assert_eq!(proven.settled(&read_log(1), SpanKind::Packets, &epoch), Settled::Proven);
-        let writer = [packet(WRITE_DATA)];
-        let mut unknown = RresSettle::with_span(source(), Span::Packets { packets: &writer, members: &members });
-        let epoch = unknown.settle_epoch();
-        assert_eq!(unknown.settled(&read_log(1), SpanKind::Packets, &epoch), Settled::Unknown("in_span_writer"));
     }
 
     #[test]

@@ -4960,6 +4960,7 @@ impl Exec {
                 if run_index.is_some() {
                     if let Some(run) = &mut self.draw_run {
                         run.a7 = a7_pair;
+                        run.a7_tex = super::super::native_pass::spotcap::snapshot();
                     }
                 }
             }
@@ -5244,6 +5245,8 @@ const DRAW_RUN_MAX: u32 = 64;
 /// context state, translations, images and index buffer append to.
 pub(crate) struct DrawRun {
     a7: Option<super::super::native_pass::direct::capture::DrawPair>,
+    /// What the draw that opened the run read at its binds (`DS_SPOTCAP`): appended draws read the same.
+    a7_tex: Option<std::sync::Arc<super::super::native_pass::spotcap::TexReceipt>>,
     observe_first: obs::signature::Selection,
     batch: u64,
     /// `cmd_uses` right after it (or its last append) was recorded; `fresh`
@@ -5286,7 +5289,7 @@ impl DrawRun {
     pub(in crate::gpu) fn append_fixture(a7: super::super::native_pass::direct::capture::DrawPair) {
         let mut count = 1;
         let mut run = Self {
-            a7: Some(a7), observe_first: obs::signature::Selection::UNKNOWN, batch: 0, uses: 0,
+            a7: Some(a7), a7_tex: None, observe_first: obs::signature::Selection::UNKNOWN, batch: 0, uses: 0,
             fresh: false, ring: vk::Buffer::null(), ps_ring: vk::Buffer::null(), count: &mut count, args: std::ptr::null_mut(),
             table: std::ptr::null_mut(), n: 1, max: 2, index: Some((vk::Buffer::null(), 2, 0)),
             appendable: true, gpu: None, seq: 0,
@@ -5560,6 +5563,7 @@ impl Exec {
             }
             self.draw_run = Some(DrawRun {
                 a7: None,
+                a7_tex: None,
                 observe_first: obs::signature::Selection::UNKNOWN,
                 batch: self.batch_count,
                 uses: 0,
@@ -5780,6 +5784,7 @@ impl Exec {
             t.write((items[0] / 4) as u32);
             t.add(1).write((items[1] / 4) as u32);
             DrawRun::accept_append(&mut r.n, r.count, a.a7, r.a7, || (self.race_id, self.batch_count));
+            if a.a7 { super::super::native_pass::spotcap::reused(r.a7_tex.as_deref()); }
         }
         if r.seq != 0 {
             run_log_note(r.seq, a, first, base_vertex, r.n - 1);

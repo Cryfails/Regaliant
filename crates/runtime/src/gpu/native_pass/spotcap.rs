@@ -1,11 +1,16 @@
 //! Capture the title's Spot occurrence before the attachment cache check.
-use std::cell::Cell;
-use std::collections::{BTreeMap, HashMap};
+use std::cell::{Cell, RefCell};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::{Acquire, Relaxed}};
 
+use crate::gpu::desc::Tsharp;
+use crate::gpu::images::{self, SpotTexture};
+use crate::gpu::shaders::{Found, Resolved};
 use crate::patch::{GatedHandler, GatedHook, Patcher};
+use rdna::analysis::Prov;
+use rdna::translate::BindingKind;
 use super::direct::capture::{DrawPair, StoreState};
 
 const OPEN: u32 = 0xa12ed6;
@@ -15,6 +20,9 @@ const MAX_ROWS: usize = 512;
 const MAX_OPEN: usize = 128;
 const MAX_PENDING: usize = 32_768;
 const MAX_BATCH_SAMPLES: usize = MAX_PENDING;
+// Distinct textures and samplers one window keeps, and ready images one pass keeps.
+const MAX_SEEN: usize = 65_536;
+const MAX_PASS_TEX: usize = 256;
 // The only Spot shader pair that binds no image or sampler (KB rperf-r365).
 const PAIR_22D: (u64, u64) = (0x22d250101b38605c, 0x45295a6ac80f2c33);
 const CALLERS: [u32; 6] = [0xa13025, 0xa1303c, 0xa1305e, 0xa1307f, 0xa1309c, 0xa130bc];
@@ -206,10 +214,166 @@ struct PassBatches {
     pair22d: usize,
     other: usize,
     unresolved: usize,
+    // The flip the pass opened in.
+    flip: u32,
+    // Draws whose textures and samplers were read at their binds (proven), draws among them
+    // with a texture, the worst refusal of any texture, and the images (base, bytes) of textures
+    // with no refusal.
+    tex_resolved: usize,
+    tex_draws: usize,
+    tex_refusal: Option<Refusal>,
+    tex_ready: Vec<(u64, u64)>,
+    tex_overflow: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum PassMix { All22d, Mixed, None, Unresolved }
+
+/// Why a sampled texture cannot be a native view over an image the old core already holds
+/// (the draft's first texture step). Ordered: a pass reports its first refusal in this order.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+enum Refusal { GpuWritten, XorSw, FmtUnmapped, MetaWords, Other }
+
+/// The bucket of one pass. Every pass is in exactly one.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum TexMix { NoTex, Ready, GpuWritten, XorSw, FmtUnmapped, MetaWords, Other, Unresolved }
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum SamplerSource { Const, Load, User, Other }
+
+/// One texture or sampler a bind read, kept for the window's distinct counts.
+#[derive(Clone, Debug)]
+enum Seen {
+    Texture { words: [u32; 8], base: u64, span: u64, ready: bool },
+    Sampler { words: [u32; 4], source: SamplerSource, unmapped: bool },
+}
+
+/// What the binds of one draw read: the stages bound, the textures among their bindings, the
+/// worst refusal, and whether any read is unproven.
+#[derive(Clone, Debug, Default)]
+pub(in crate::gpu) struct TexReceipt {
+    stages: u8,
+    textures: u16,
+    refusal: Option<Refusal>,
+    unresolved: bool,
+    seen: Vec<Seen>,
+}
+
+thread_local! {
+    static TEX: RefCell<TexReceipt> = RefCell::new(TexReceipt::default());
+}
+
+/// S# bits the old core's `Images::sampler` reads: s0[0:15), s1[0:24), s2[0:14), s2[20:24),
+/// s2[26:28), s3[30:32).
+const SAMPLER_MAPPED: [u32; 4] = [0x7fff, 0x00ff_ffff, 0x3fff | 0xf << 20 | 0x3 << 26, 0xc000_0000];
+
+fn sampler_unmapped(words: &[u32; 4]) -> bool {
+    words.iter().zip(SAMPLER_MAPPED).any(|(&word, mapped)| word & !mapped != 0)
+}
+
+fn sampler_source(dwords: Option<&[Prov]>) -> SamplerSource {
+    let Some(dwords) = dwords.filter(|dwords| !dwords.is_empty()) else { return SamplerSource::Other };
+    if dwords.iter().any(|prov| matches!(prov, Prov::Mem(..) | Prov::Table(..))) {
+        SamplerSource::Load
+    } else if dwords.iter().any(|prov| matches!(prov, Prov::Unknown | Prov::PtrLo(..) | Prov::PtrHi(..))) {
+        SamplerSource::Other
+    } else if dwords.iter().all(|prov| matches!(prov, Prov::Const(_))) {
+        SamplerSource::Const
+    } else {
+        SamplerSource::User
+    }
+}
+
+/// The first refusal of a sampled texture, or None when a native view over the old core's
+/// image could be made: types 9 to 13, no min_lod, a known guest size, resident and settled.
+fn texture_refusal(t: &Tsharp, state: SpotTexture, span: Option<u64>) -> Option<Refusal> {
+    if state == SpotTexture::GpuWritten {
+        Some(Refusal::GpuWritten)
+    } else if crate::gpu::tiling::is_xor(t.sw_mode) {
+        Some(Refusal::XorSw)
+    } else if images::vk_format(t.format).is_none() {
+        Some(Refusal::FmtUnmapped)
+    } else if t.raw[6] != 0 || t.raw[7] != 0 {
+        Some(Refusal::MetaWords)
+    } else if !(9..=13).contains(&t.ty) || t.min_lod != 0 || span.is_none_or(|span| span == 0) || state != SpotTexture::Ready {
+        Some(Refusal::Other)
+    } else {
+        None
+    }
+}
+
+impl TexReceipt {
+    fn refuse(&mut self, why: Refusal) {
+        self.refusal = Some(self.refusal.map_or(why, |old| old.min(why)));
+    }
+
+    fn add_texture(&mut self, t: &Tsharp, state: SpotTexture, span: Option<u64>) {
+        let why = texture_refusal(t, state, span);
+        if let Some(why) = why { self.refuse(why); }
+        self.textures = self.textures.saturating_add(1);
+        self.seen.push(Seen::Texture { words: t.raw, base: t.base, span: span.unwrap_or(0), ready: why.is_none() });
+    }
+
+    // A storage binding: the shader writes the image.
+    fn add_storage(&mut self, t: &Tsharp) {
+        self.refuse(Refusal::GpuWritten);
+        self.textures = self.textures.saturating_add(1);
+        self.seen.push(Seen::Texture { words: t.raw, base: t.base, span: 0, ready: false });
+    }
+
+    // An image table: entries picked at run time, no single texture.
+    fn add_table(&mut self) {
+        self.refuse(Refusal::Other);
+        self.textures = self.textures.saturating_add(1);
+    }
+
+    fn add_sampler(&mut self, words: [u32; 4], dwords: Option<&[Prov]>) {
+        self.seen.push(Seen::Sampler { words, source: sampler_source(dwords), unmapped: sampler_unmapped(&words) });
+    }
+
+    // One bound stage. A binding whose resource is missing or of another kind is unproven.
+    fn stage(&mut self, found: &Found, real: impl Fn(BindingKind, usize, &Tsharp) -> bool) {
+        self.stages = self.stages.saturating_add(1);
+        if !found.unread.is_empty() { self.unresolved = true; }
+        for b in &found.tr.out.bindings {
+            let Some(i) = b.kind_resource() else { continue };
+            match (b.kind, found.resources.get(i)) {
+                (BindingKind::Image(_) | BindingKind::ImageAlt(_), Some(Resolved::Image(t))) => {
+                    // A binding the translation does not read binds a dummy image.
+                    if real(b.kind, i, t) {
+                        self.add_texture(t, images::spot_texture_state(t), images::guest_size(t));
+                    }
+                }
+                (BindingKind::StorageImage(_) | BindingKind::StorageImageMips(_), Some(Resolved::Image(t))) => self.add_storage(t),
+                (BindingKind::ImageArray(_), Some(Resolved::ImageTable(_))) => self.add_table(),
+                (BindingKind::Sampler(_) | BindingKind::CompareSampler(_), Some(Resolved::Sampler(words))) => {
+                    self.add_sampler(*words, found.tr.plan.resources.get(i).map(|resource| resource.dwords.as_slice()));
+                }
+                (BindingKind::Image(_) | BindingKind::ImageAlt(_) | BindingKind::StorageImage(_) | BindingKind::StorageImageMips(_)
+                    | BindingKind::ImageArray(_) | BindingKind::Sampler(_) | BindingKind::CompareSampler(_), _) => self.unresolved = true,
+                _ => {}
+            }
+        }
+    }
+}
+
+/// A stage of the draw in this thread's Spot scope was bound (`bind_stage`).
+pub(in crate::gpu) fn stage(found: &Found, real: impl Fn(BindingKind, usize, &Tsharp) -> bool) {
+    if scoped() { TEX.with_borrow_mut(|tex| tex.stage(found, real)); }
+}
+
+/// What the draw's binds read so far, for a run that later draws append to.
+pub(in crate::gpu) fn snapshot() -> Option<Arc<TexReceipt>> {
+    scoped().then(|| Arc::new(TEX.with_borrow(Clone::clone)))
+}
+
+/// A draw appended to a run binds nothing: it reads what the run's first draw read, which the
+/// append checks (the same roots and guest memory) keep valid. A run with no snapshot proves nothing.
+pub(in crate::gpu) fn reused(tex: Option<&TexReceipt>) {
+    if scoped() {
+        TEX.set(tex.cloned().unwrap_or(TexReceipt { unresolved: true, ..TexReceipt::default() }));
+    }
+}
 
 impl PassBatches {
     fn tally(&mut self, class: PairClass) {
@@ -228,6 +392,20 @@ impl PassBatches {
             (0, _) => PassMix::None,
             (_, 0) => PassMix::All22d,
             _ => PassMix::Mixed,
+        }
+    }
+
+    // Unresolved unless the pass closed and the binds of every issued draw were proven.
+    fn tex_mix(&self) -> TexMix {
+        if !self.closed || self.tex_resolved != self.issued || self.tex_overflow { return TexMix::Unresolved; }
+        match self.tex_refusal {
+            Some(Refusal::GpuWritten) => TexMix::GpuWritten,
+            Some(Refusal::XorSw) => TexMix::XorSw,
+            Some(Refusal::FmtUnmapped) => TexMix::FmtUnmapped,
+            Some(Refusal::MetaWords) => TexMix::MetaWords,
+            Some(Refusal::Other) => TexMix::Other,
+            None if self.tex_draws == 0 => TexMix::NoTex,
+            None => TexMix::Ready,
         }
     }
 
@@ -325,6 +503,12 @@ struct Window {
     pairs: HashMap<usize, Pair>,
     hashes: HashMap<(u64, u64), Option<u64>>,
     rows: BTreeMap<(Draw, Pair), u64>,
+    // Every distinct T# and S# a bind read, the source classes of each S# (a bit per
+    // SamplerSource) and whether it has an unmapped bit set, and the reads dropped once a set
+    // was full.
+    tex_seen: HashSet<[u32; 8]>,
+    smp_seen: HashMap<[u32; 4], (u8, bool)>,
+    seen_dropped: u64,
 }
 
 impl Window {
@@ -375,7 +559,7 @@ impl Window {
         }
         let batch_pass = (self.batch_passes.len() < MAX_BATCH_SAMPLES).then(|| {
             let index = self.batch_passes.len();
-            self.batch_passes.push(PassBatches::default());
+            self.batch_passes.push(PassBatches { flip: self.flip, ..PassBatches::default() });
             index
         });
         let occurrence = Active { key, flip: self.flip, batch_pass, clear_no_op: false };
@@ -488,6 +672,43 @@ impl Window {
         if let Some(index) = batch_pass { self.batch_passes[index].tally(class); }
     }
 
+    // Count what a draw's binds read. `stages` is how many stages the draw has, known only when
+    // its pair was proven. Anything else leaves the draw, and so its pass, unresolved.
+    fn tally_tex(&mut self, batch_pass: Option<usize>, tex: &TexReceipt, stages: Option<u8>) {
+        for seen in &tex.seen {
+            match seen {
+                Seen::Texture { words, .. } => {
+                    if self.tex_seen.len() < MAX_SEEN { self.tex_seen.insert(*words); }
+                    else if !self.tex_seen.contains(words) { self.seen_dropped += 1; }
+                }
+                Seen::Sampler { words, source, unmapped } => {
+                    if self.smp_seen.len() >= MAX_SEEN && !self.smp_seen.contains_key(words) {
+                        self.seen_dropped += 1;
+                    } else {
+                        let entry = self.smp_seen.entry(*words).or_default();
+                        entry.0 |= 1 << *source as u8;
+                        entry.1 |= *unmapped;
+                    }
+                }
+            }
+        }
+        let Some(index) = batch_pass else { return };
+        if stages != Some(tex.stages) || tex.unresolved { return; }
+        let pass = &mut self.batch_passes[index];
+        pass.tex_resolved += 1;
+        pass.tex_draws += usize::from(tex.textures > 0);
+        if let Some(why) = tex.refusal {
+            pass.tex_refusal = Some(pass.tex_refusal.map_or(why, |old| old.min(why)));
+        }
+        for seen in &tex.seen {
+            if let &Seen::Texture { base, span, ready: true, .. } = seen
+                && !pass.tex_ready.contains(&(base, span))
+            {
+                if pass.tex_ready.len() < MAX_PASS_TEX { pass.tex_ready.push((base, span)); } else { pass.tex_overflow = true; }
+            }
+        }
+    }
+
     fn render(&mut self, label: &str, view: u64, out: &mut String) {
         for (_, pending) in std::mem::take(&mut self.pending) {
             // The vs and ps here are code hashes, not receipt reads.
@@ -519,6 +740,26 @@ impl Window {
         let [all_22d, mixed, none, unresolved] = mix;
         let passes = all_22d + mixed + none + unresolved;
         let _ = writeln!(out, "NPASS SPOT_PASSMIX label={label} view={view} passes={passes} all_22d={all_22d} mixed={mixed} none={none} unresolved={unresolved}");
+        let mut tex = [0_u64; 8];
+        for pass in &self.batch_passes { tex[pass.tex_mix() as usize] += 1; }
+        tex[TexMix::Unresolved as usize] += opened - self.batch_passes.len() as u64;
+        let [no_tex, tex_ready_all, gpu_written, xor_sw, fmt_unmapped, meta_words, other_refused, tex_unresolved] = tex;
+        let passes = tex.iter().sum::<u64>();
+        // The guest bytes a hash of each distinct image costs once per flip, over the passes
+        // with every texture ready.
+        let mut hashed = HashSet::new();
+        let mut bytes = 0_u64;
+        for pass in self.batch_passes.iter().filter(|pass| pass.tex_mix() == TexMix::Ready) {
+            for &(base, span) in &pass.tex_ready {
+                if hashed.insert((pass.flip, base, span)) { bytes += span; }
+            }
+        }
+        let bytes_per_flip = if flips == 0 { 0 } else { bytes / flips };
+        let (distinct_t, distinct_s, seen_dropped) = (self.tex_seen.len(), self.smp_seen.len(), self.seen_dropped);
+        let from = |source: SamplerSource| self.smp_seen.values().filter(|(bits, _)| bits & (1 << source as u8) != 0).count();
+        let (s_const, s_load, s_user, s_other) = (from(SamplerSource::Const), from(SamplerSource::Load), from(SamplerSource::User), from(SamplerSource::Other));
+        let s_nonzero_unmapped = self.smp_seen.values().filter(|(_, unmapped)| *unmapped).count();
+        let _ = writeln!(out, "NPASS SPOT_TEXMIX label={label} view={view} passes={passes} no_tex={no_tex} tex_ready_all={tex_ready_all} gpu_written={gpu_written} xor_sw={xor_sw} fmt_unmapped={fmt_unmapped} meta_words={meta_words} other_refused={other_refused} unresolved={tex_unresolved} distinct_t={distinct_t} bytes_per_flip={bytes_per_flip} distinct_s={distinct_s} s_const={s_const} s_load={s_load} s_user={s_user} s_other={s_other} s_nonzero_unmapped={s_nonzero_unmapped} seen_dropped={seen_dropped}");
         for (&(draw, pair), &draws) in &self.rows {
             let Draw { caller, attributed, site, import, kind, masks, records } = draw;
             let form = match site {
@@ -744,6 +985,7 @@ pub(in crate::gpu) struct Scope {
     address: u64,
     serial: u64,
     previous: Option<Receipt>,
+    previous_tex: TexReceipt,
 }
 
 impl Scope {
@@ -754,7 +996,7 @@ impl Scope {
         if pending.claimed { return None; }
         pending.claimed = true;
         let previous = RECEIPT.replace(Some(Receipt { batches: None, pair: None, mixed: false, incomplete: false }));
-        Some(Self { epoch, address, serial: pending.serial, previous })
+        Some(Self { epoch, address, serial: pending.serial, previous, previous_tex: TEX.take() })
     }
 }
 
@@ -781,6 +1023,7 @@ pub(in crate::gpu) fn recorded(batch: impl FnOnce() -> Batch, pair: Option<DrawP
 impl Drop for Scope {
     fn drop(&mut self) {
         let receipt = RECEIPT.replace(self.previous).unwrap();
+        let tex = TEX.replace(std::mem::take(&mut self.previous_tex));
         let mut window = CAPTURE.get().unwrap().lock();
         if window.epoch != self.epoch || window.pending.get(&self.address).is_none_or(|p| p.serial != self.serial) { return; }
         let pending = window.pending.remove(&self.address).unwrap();
@@ -794,6 +1037,9 @@ impl Drop for Scope {
             _ => (window.pairless(pending.programs, "no_p3a_receipt"), PairClass::Unresolved),
         };
         window.tally(pending.batch_pass, class);
+        // A draw's stages are its vertex stage and its pixel stage when its pair has one.
+        let stages = (class != PairClass::Unresolved).then(|| 1 + u8::from(pair.ps.is_some()));
+        window.tally_tex(pending.batch_pass, &tex, stages);
         window.row(pending.draw, pair);
     }
 }
@@ -1230,5 +1476,195 @@ A7 SPOTCAP_CALLER_READS view=6 reads="));
         let mut rows = String::from("NPASS fixture bytes\n");
         render(1, "A", 1, &mut rows);
         assert_eq!(rows.as_bytes(), b"NPASS fixture bytes\n");
+    }
+
+    #[test]
+    fn spot_texmix_off_reads_and_keeps_nothing() {
+        assert!(!requested());
+        // No Spot scope: no snapshot, and a run's receipt is not put into this thread's state.
+        assert!(!scoped());
+        assert!(snapshot().is_none());
+        let seen = TexReceipt { stages: 2, textures: 1, ..TexReceipt::default() };
+        reused(Some(&seen));
+        reused(None);
+        TEX.with_borrow(|tex| assert!(tex.stages == 0 && !tex.unresolved && tex.seen.is_empty()));
+        // A window that saw no bind prints no distinct texture or sampler.
+        let mut window = Window { flip: 1, ..Default::default() };
+        assert_eq!(texmix_row(&mut window),
+            "NPASS SPOT_TEXMIX label=A view=6 passes=0 no_tex=0 tex_ready_all=0 gpu_written=0 xor_sw=0 fmt_unmapped=0 meta_words=0 other_refused=0 unresolved=0 distinct_t=0 bytes_per_flip=0 distinct_s=0 s_const=0 s_load=0 s_user=0 s_other=0 s_nonzero_unmapped=0 seen_dropped=0");
+    }
+
+    fn texmix_row(window: &mut Window) -> String {
+        let mut out = String::new();
+        window.render("A", 6, &mut out);
+        let rows: Vec<_> = out.lines().filter(|line| line.starts_with("NPASS SPOT_TEXMIX ")).collect();
+        assert_eq!(rows.len(), 1, "{out}");
+        assert_eq!(out.lines().position(|line| line.starts_with("NPASS SPOT_TEXMIX ")),
+            out.lines().position(|line| line.starts_with("NPASS SPOT_PASSMIX ")).map(|at| at + 1), "{out}");
+        rows[0].to_string()
+    }
+
+    // A T# of R8G8B8A8 (format 56), 2D (type 9) and linear (swizzle 0) unless a field is set.
+    fn tsharp(base: u64, format: u16, sw_mode: u32, ty: u32) -> Tsharp {
+        let w = [(base >> 8) as u32, u32::from(format) << 20, 63, sw_mode << 20 | ty << 28, 0, 0, 0, 0];
+        Tsharp::decode(&w)
+    }
+
+    const KB: u64 = 1024;
+
+    // What one draw's binds read: `stages` stages bound and these textures (state, bytes).
+    fn bound(stages: u8, textures: &[(Tsharp, SpotTexture, Option<u64>)]) -> TexReceipt {
+        let mut tex = TexReceipt { stages, ..TexReceipt::default() };
+        for (t, state, span) in textures { tex.add_texture(t, *state, *span); }
+        tex
+    }
+
+    fn ready(base: u64, bytes: u64) -> (Tsharp, SpotTexture, Option<u64>) {
+        (tsharp(base, 56, 0, 9), SpotTexture::Ready, Some(bytes))
+    }
+
+    // Open one pass, issue and settle one draw per receipt as `Scope::drop` does (a proven pair
+    // of the other class with `stages` stages), and close it if asked.
+    fn tex_pass(window: &mut Window, key: EncoderKey, draws: &[TexReceipt], close: bool) {
+        window.open(key);
+        let index = window.batch_passes.len() - 1;
+        for (i, tex) in draws.iter().enumerate() {
+            let address = (index * 100 + i) as u64;
+            window.issue(address, draw(0, false, 0), [None; 2], Some(index));
+            let pending = window.pending.remove(&address).unwrap();
+            window.tally(pending.batch_pass, O);
+            window.tally_tex(pending.batch_pass, tex, Some(2));
+        }
+        if close { window.close(key); }
+    }
+
+    #[test]
+    fn spot_texmix_counts_one_pass_per_bucket() {
+        let mut window = Window { flip: 1, last_cut: 2, ..Default::default() };
+        tex_pass(&mut window, (1, 1), &[bound(2, &[ready(0x1000, 4 * KB)])], true);
+        tex_pass(&mut window, (1, 2), &[bound(2, &[])], true);
+        tex_pass(&mut window, (1, 3), &[bound(2, &[(tsharp(0x2000, 56, 0, 9), SpotTexture::GpuWritten, Some(KB))])], true);
+        tex_pass(&mut window, (1, 4), &[bound(2, &[(tsharp(0x3000, 56, 20, 9), SpotTexture::Ready, Some(KB))])], true);
+        tex_pass(&mut window, (1, 5), &[bound(2, &[(tsharp(0x4000, 0, 0, 9), SpotTexture::Unkeyed, None)])], true);
+        let mut metadata = tsharp(0x5000, 56, 0, 9);
+        metadata.raw[7] = 1;
+        tex_pass(&mut window, (1, 6), &[bound(2, &[(metadata, SpotTexture::Ready, Some(KB))])], true);
+        tex_pass(&mut window, (1, 7), &[bound(2, &[(tsharp(0x6000, 56, 0, 9), SpotTexture::Cold, Some(KB))])], true);
+        let row = texmix_row(&mut window);
+        assert!(row.starts_with("NPASS SPOT_TEXMIX label=A view=6 passes=7 no_tex=1 tex_ready_all=1 gpu_written=1 xor_sw=1 fmt_unmapped=1 meta_words=1 other_refused=1 unresolved=0 "), "{row}");
+    }
+
+    #[test]
+    fn spot_texmix_a_pass_takes_its_first_refusal_over_its_draws() {
+        let mut window = Window { flip: 1, last_cut: 2, ..Default::default() };
+        let xor = (tsharp(0x3000, 56, 20, 9), SpotTexture::Ready, Some(KB));
+        let written = (tsharp(0x2000, 56, 0, 9), SpotTexture::GpuWritten, Some(KB));
+        // One ready draw and one refused draw: refused. Two refusals: the earlier in order.
+        tex_pass(&mut window, (1, 1), &[bound(2, &[ready(0x1000, KB)]), bound(2, &[xor.clone()])], true);
+        tex_pass(&mut window, (1, 2), &[bound(2, &[xor.clone(), written.clone()])], true);
+        tex_pass(&mut window, (1, 3), &[bound(2, &[ready(0x1000, KB)]), bound(2, &[written])], true);
+        let row = texmix_row(&mut window);
+        assert!(row.contains(" passes=3 no_tex=0 tex_ready_all=0 gpu_written=2 xor_sw=1 "), "{row}");
+        // The other refusals: min_lod, types outside 9 to 13, an unknown size, a texture
+        // still uploading, and a cache that was busy.
+        let mut lod = tsharp(0x1000, 56, 0, 9);
+        lod.min_lod = 1;
+        let mut window = Window { flip: 1, last_cut: 2, ..Default::default() };
+        for (n, t) in [
+            (lod, SpotTexture::Ready, Some(KB)),
+            (tsharp(0x1000, 56, 0, 14), SpotTexture::Ready, Some(KB)),
+            (tsharp(0x1000, 56, 0, 9), SpotTexture::Ready, None),
+            (tsharp(0x1000, 56, 0, 9), SpotTexture::Uploading, Some(KB)),
+            (tsharp(0x1000, 56, 0, 9), SpotTexture::Busy, Some(KB)),
+        ].into_iter().enumerate() {
+            tex_pass(&mut window, (1, n as u64), &[bound(2, &[t])], true);
+        }
+        let row = texmix_row(&mut window);
+        assert!(row.contains(" passes=5 no_tex=0 tex_ready_all=0 gpu_written=0 xor_sw=0 fmt_unmapped=0 meta_words=0 other_refused=5 unresolved=0 "), "{row}");
+    }
+
+    #[test]
+    fn spot_texmix_a_bind_not_proven_leaves_its_pass_unresolved() {
+        let mut window = Window { flip: 1, last_cut: 2, ..Default::default() };
+        // A draw that bound one stage of two, one with a read that is not proven, one whose
+        // run had no receipt, and a pass with an unclosed pass among its draws.
+        tex_pass(&mut window, (1, 1), &[bound(2, &[ready(0x1000, KB)]), bound(1, &[ready(0x1000, KB)])], true);
+        let mut unread = bound(2, &[ready(0x1000, KB)]);
+        unread.unresolved = true;
+        tex_pass(&mut window, (1, 2), &[unread], true);
+        tex_pass(&mut window, (1, 3), &[TexReceipt { unresolved: true, ..TexReceipt::default() }], true);
+        tex_pass(&mut window, (1, 4), &[bound(2, &[ready(0x1000, KB)])], false);
+        // A draw whose pair is not proven (no stage count), and one never settled.
+        window.open((1, 5));
+        window.issue(500, draw(0, false, 0), [None; 2], Some(4));
+        let pending = window.pending.remove(&500).unwrap();
+        window.tally(pending.batch_pass, U);
+        window.tally_tex(pending.batch_pass, &bound(2, &[ready(0x1000, KB)]), None);
+        window.close((1, 5));
+        window.open((1, 6));
+        window.issue(600, draw(0, false, 0), [None; 2], Some(5));
+        window.close((1, 6));
+        // Control: a proven pass.
+        tex_pass(&mut window, (1, 7), &[bound(2, &[ready(0x1000, KB)])], true);
+        let row = texmix_row(&mut window);
+        assert!(row.contains(" passes=7 no_tex=0 tex_ready_all=1 gpu_written=0 xor_sw=0 fmt_unmapped=0 meta_words=0 other_refused=0 unresolved=6 "), "{row}");
+    }
+
+    #[test]
+    fn spot_texmix_a_pass_past_the_cap_is_unresolved() {
+        let mut window = Window { flip: 1, ..Default::default() };
+        for _ in 0..MAX_BATCH_SAMPLES {
+            window.open((9, 9));
+            window.close((9, 9));
+        }
+        window.open((9, 9));
+        window.close((9, 9));
+        let row = texmix_row(&mut window);
+        assert!(row.contains(&format!(" passes={} no_tex={MAX_BATCH_SAMPLES} tex_ready_all=0 ", MAX_BATCH_SAMPLES + 1)), "{row}");
+        assert!(row.contains(" other_refused=0 unresolved=1 "), "{row}");
+    }
+
+    #[test]
+    fn spot_texmix_hash_bytes_are_once_per_image_and_flip_over_ready_passes() {
+        let mut window = Window { flip: 1, last_cut: 3, ..Default::default() };
+        // Flip 1: image A twice (two passes) and a refused pass's image C, which is not hashed.
+        tex_pass(&mut window, (1, 1), &[bound(2, &[ready(0x1000, 1000), ready(0x1000, 1000)])], true);
+        tex_pass(&mut window, (1, 2), &[bound(2, &[ready(0x1000, 1000)])], true);
+        tex_pass(&mut window, (1, 3), &[bound(2, &[ready(0x9000, 7000), (tsharp(0x2000, 56, 20, 9), SpotTexture::Ready, Some(1))])], true);
+        // Flip 2: A again and B.
+        window.flip = 2;
+        tex_pass(&mut window, (1, 4), &[bound(2, &[ready(0x1000, 1000)]), bound(2, &[ready(0x8000, 500)])], true);
+        let row = texmix_row(&mut window);
+        // 2 scored flips: (1000 + 1000 + 500) / 2.
+        assert!(row.contains(" tex_ready_all=3 ") && row.contains(" bytes_per_flip=1250 "), "{row}");
+        // Distinct T#s: A (the same words every time), the image at 0x9000, the refused one at 0x2000, and B.
+        assert!(row.contains(" distinct_t=4 "), "{row}");
+    }
+
+    #[test]
+    fn spot_texmix_counts_distinct_samplers_by_source_and_unmapped_bits() {
+        let mut window = Window { flip: 1, last_cut: 2, ..Default::default() };
+        let (a, b, c, d) = ([1, 2, 3, 0], [9, 0, 0, 0], [0, 0, 0, 0x4000_0000], [0, 0, 0, 0x100]);
+        let mut tex = bound(2, &[]);
+        tex.add_sampler(a, Some(&[Prov::Const(1), Prov::Const(2), Prov::Const(3), Prov::Const(0)]));
+        tex.add_sampler(b, Some(&[Prov::User(4), Prov::Const(0), Prov::Const(0), Prov::Const(0)]));
+        tex.add_sampler(c, Some(&[Prov::Const(0), Prov::Const(0), Prov::Const(0), Prov::Table(3, 0)]));
+        tex.add_sampler(d, None);
+        // The same S# again, and once more from memory: one entry with two source classes.
+        tex.add_sampler(a, Some(&[Prov::Table(1, 0), Prov::Const(2), Prov::Const(3), Prov::Const(0)]));
+        tex_pass(&mut window, (1, 1), &[tex], true);
+        let row = texmix_row(&mut window);
+        assert!(row.contains(" distinct_s=4 s_const=1 s_load=2 s_user=1 s_other=1 s_nonzero_unmapped=1 "), "{row}");
+    }
+
+    #[test]
+    fn spot_texmix_names_the_bits_the_old_core_reads_as_mapped() {
+        assert!(!sampler_unmapped(&[0x7fff, 0x00ff_ffff, 0x3fff | 0xf << 20 | 0x3 << 26, 0xc000_0000]));
+        assert!(sampler_unmapped(&[0x8000, 0, 0, 0]));
+        assert!(sampler_unmapped(&[0, 0x0100_0000, 0, 0]));
+        assert!(sampler_unmapped(&[0, 0, 0x4000, 0]));
+        assert!(sampler_unmapped(&[0, 0, 1 << 24, 0]));
+        assert!(sampler_unmapped(&[0, 0, 1 << 28, 0]));
+        assert!(sampler_unmapped(&[0, 0, 0, 1]));
     }
 }

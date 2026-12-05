@@ -29955,6 +29955,10 @@ impl Exec {
         // What the preparation found (its own block, shared with its cache
         // entry), apart from the SGPR data written below.
         let found = p.found.clone();
+        // (`DS_SPOTCAP` only: what the stage's textures and samplers are, for the capture's row.)
+        if only.is_none() && super::native_pass::direct::capture::spot_armed() {
+            super::native_pass::spotcap::stage(&found, |kind, i, t| d3or2d_bound(&found.tr.spec, kind, i, t));
+        }
         // (`tune draw_trace`, `DS_DRAW_TRACE_PROGS`: the vertex stage of a listed program, as read.)
         if self.dt.is_some() && p.stage == rdna::translate::Stage::Vertex {
             let kind = if self.past_grow {

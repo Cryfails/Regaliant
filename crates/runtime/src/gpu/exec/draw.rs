@@ -4950,7 +4950,6 @@ impl Exec {
                 }
             }
             }
-            crate::gpu::native_pass::packet::acknowledge_keymap_old();
             if a.a7 && a.index.is_some() && !rect && (class != 2 || ps.as_ref().is_none_or(|p| p.tr.out.bary_gs.is_none())) {
                 a7_pair = super::super::native_pass::direct::capture::accepted_full(&vs, ps.as_ref(), fixed.pipe.push);
                 if run_index.is_some() {
@@ -4998,6 +4997,7 @@ impl Exec {
             np::Batch::record_old(&mut self.native_batch, OldPath::Full);
             np::Batch::record(&mut self.native_batch, || {
                 use np::lower_draw::{Path, Stamp};
+                crate::gpu::native_pass::packet::acknowledge_keymap_old();
                 let path = if was_delta { Path::Delta } else if rebound { Path::FullBind } else { Path::FullUnchanged };
                 let lower_draw = (lower_epoch != 0).then_some(Stamp::new(lower_epoch, path));
                 let pipeline = if lower_draw.is_some() {

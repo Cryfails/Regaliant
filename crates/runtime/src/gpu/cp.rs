@@ -220,7 +220,12 @@ fn plan_check_states(a: &ChunkState, b: &ChunkState, at: u64) {
             }
         }
     }
-    let other = (a.index_base, a.index_count, a.num_instances, a.draw_indirect_base, a.dispatch_indirect_base) != (b.index_base, b.index_count, b.num_instances, b.draw_indirect_base, b.dispatch_indirect_base) || a.stack != b.stack;
+    let stack_differs = match (&a.stack, &b.stack) {
+        (Some(a), Some(b)) => a.len() != b.len() || a.iter().zip(b).any(|(a, b)| a.words != b.words),
+        (None, None) => false,
+        _ => true,
+    };
+    let other = (a.index_base, a.index_count, a.num_instances, a.draw_indirect_base, a.dispatch_indirect_base) != (b.index_base, b.index_count, b.num_instances, b.draw_indirect_base, b.dispatch_indirect_base) || stack_differs;
     if !diff.is_empty() || other {
         if bad.fetch_add(1, Ordering::Relaxed) < 20 {
             crate::warn!("gpu: plan_check: chunk start at {at:#x}: {} (other fields differ: {other})", diff.join(", "));
@@ -1559,7 +1564,7 @@ fn chunk_states_equal(a: &ChunkState, b: &ChunkState, sh_skip: &[u32]) -> bool {
         && a.draw_indirect_base == b.draw_indirect_base
         && a.dispatch_indirect_base == b.dispatch_indirect_base
         && match (&a.stack, &b.stack) {
-            (Some(x), Some(y)) => x.len() == y.len() && x.iter().zip(y).all(|(u, v)| same(u, v)),
+            (Some(x), Some(y)) => x.len() == y.len() && x.iter().zip(y).all(|(u, v)| same(&u.words, &v.words)),
             _ => true,
         }
 }

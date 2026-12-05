@@ -837,7 +837,7 @@ pub(in crate::gpu::native_pass) enum C2Phase {
     Preflight, Sync, Bindings, Resolve, State, Issue, Close,
 }
 
-const C2_PHASES: [&str; 7] = ["preflight", "sync", "bindings", "resolve", "state", "issue", "close"];
+pub(in crate::gpu::native_pass) const C2_PHASES: [&str; 7] = ["preflight", "sync", "bindings", "resolve", "state", "issue", "close"];
 const C2_THREADS: usize = 64;
 
 #[derive(Clone, Copy, Default)]
@@ -867,6 +867,17 @@ pub(in crate::gpu::native_pass) struct C2Price {
     hits: [u64; C2_PHASES.len()],
     total_ticks: u64,
     work: C2Work,
+}
+
+/// Exclusive C2 phase measurements for a submitted whole-pass part.
+#[derive(Clone, Copy, Default)]
+pub(in crate::gpu) struct WholePassPrice {
+    pub(in crate::gpu::native_pass) ticks: [u64; C2_PHASES.len()],
+    pub(in crate::gpu::native_pass) pairs: [u64; C2_PHASES.len()],
+    pub(in crate::gpu::native_pass) wait_ticks: u64,
+    pub(in crate::gpu::native_pass) waited_parts: u64,
+    pub(in crate::gpu::native_pass) wait_pairs: u64,
+    pub(in crate::gpu::native_pass) thread: u32,
 }
 
 impl C2Price {
@@ -906,6 +917,19 @@ impl C2Price {
             self.work.sync_wait_ticks += self.ticks[C2Phase::Sync as usize] - before;
         }
         result
+    }
+
+    /// Capture on the issuing worker, before the receipt moves to settlement.
+    pub(in crate::gpu::native_pass) fn whole_pass(&self) -> Option<WholePassPrice> {
+        self.clock?;
+        Some(WholePassPrice {
+            ticks: self.ticks,
+            pairs: self.hits,
+            wait_ticks: self.work.sync_wait_ticks,
+            waited_parts: u64::from(self.work.sync_waited != 0),
+            wait_pairs: self.work.sync_waited,
+            thread: unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() },
+        })
     }
 
     pub(super) fn prepared(&mut self) {

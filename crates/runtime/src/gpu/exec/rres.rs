@@ -11,7 +11,8 @@ use super::{
     RepStamp, SLOT_REP_SLOTS, laps, memo_gens, page_memo_check_on, place_census_mode,
     place_memo_set, watch_range,
 };
-use crate::gpu::{fe2, precache, resident, shaders, tune, verify};
+use crate::gpu::{fe2, images, precache, resident, shaders, tune, verify};
+use images::BackingStamp;
 use crate::gpu::resident::{MIRROR_BASE, PAGE};
 use crate::mem;
 use super::{Bound, Prepared, Resolved, BindingKind};
@@ -66,6 +67,120 @@ impl std::fmt::Display for Refusal {
         }
     }
 }
+
+/// Why a backing stamp, claim or hold refused (`name()`). Apart from `Refusal`, which the
+/// resolver's reason table matches exhaustively (`rres_w::Reason::place`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::gpu) enum BackingRefusal {
+    /// Backing stamps are off (the boot request did not arm them).
+    Unarmed,
+    /// No image, view, or mip and layer in range, for the proven target.
+    ViewUnknown,
+    /// The target's planes were not checked, or not for this image.
+    PlanesUnchecked,
+    /// The image was replaced, dropped, grown, or its owner moved since the join.
+    Replaced,
+    IdExhausted,
+    /// The guest mapping moved since the join.
+    Remapped,
+    /// A lock the claim takes without waiting was not free.
+    Busy,
+    /// The batch the pass claimed in is no longer the recording one.
+    PassSpansBatches,
+}
+
+impl BackingRefusal {
+    pub(in crate::gpu) const fn name(self) -> &'static str {
+        match self {
+            Self::Unarmed => "backing_unarmed",
+            Self::ViewUnknown => "backing_view_unknown",
+            Self::PlanesUnchecked => "backing_planes_unchecked",
+            Self::Replaced => "backing_replaced",
+            Self::IdExhausted => "backing_id_exhausted",
+            Self::Remapped => "backing_remapped",
+            Self::Busy => "backing_busy",
+            Self::PassSpansBatches => "backing_pass_spans_batches",
+        }
+    }
+}
+
+impl std::fmt::Display for BackingRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
+impl From<Refusal> for BackingRefusal {
+    /// A refusal of the commit's guards, as the claim names it.
+    fn from(refusal: Refusal) -> Self {
+        match refusal {
+            Refusal::MapMoved => Self::Remapped,
+            Refusal::Batch => Self::PassSpansBatches,
+            _ => Self::Busy,
+        }
+    }
+}
+
+/// The stamp joined at this mapping epoch is still of the current mapping.
+fn check_backing_epoch(stamp_epoch: u64, current: u64) -> Result<(), BackingRefusal> {
+    if stamp_epoch != current {
+        return Err(BackingRefusal::Remapped);
+    }
+    Ok(())
+}
+
+/// What a pass holds from its claim to its end: the stamp, and the batch it was claimed in. Its
+/// image and views stay alive while that batch is open and until its GPU work completes, because
+/// the cache buries a dropped image (`bury_images`) and `reap_dead_images` destroys it only once
+/// every batch open at the burial was submitted and completed. That covers ONE batch: a pass whose
+/// work reaches another batch refuses `backing_pass_spans_batches` (`recheck`). Not Clone, not Send.
+pub(in crate::gpu) struct BackingHold {
+    stamp: BackingStamp,
+    executor: u64,
+    batch: u64,
+    /// SPAN_GEN when that batch began (`Exec::open_gen`).
+    open_gen: u64,
+    map_gen: u64,
+    _thread: std::marker::PhantomData<*const ()>,
+}
+
+/// The executor's recording state, as `BackingHold::recheck_with` compares it.
+#[derive(Clone, Copy)]
+struct Recording {
+    executor: u64,
+    batch: u64,
+    open: bool,
+    open_gen: u64,
+    map_gen: u64,
+}
+
+impl BackingHold {
+    fn new(stamp: BackingStamp, now: Recording) -> Self {
+        Self { stamp, executor: now.executor, batch: now.batch, open_gen: now.open_gen, map_gen: now.map_gen, _thread: std::marker::PhantomData }
+    }
+
+    pub(in crate::gpu) fn stamp(&self) -> &BackingStamp {
+        &self.stamp
+    }
+
+    /// At pass end: the same batch still records, the mapping did not move, and the image is still
+    /// the one claimed. A different batch refuses `backing_pass_spans_batches`, never extends.
+    pub(in crate::gpu) fn recheck(&self, exec: &Exec) -> Result<(), BackingRefusal> {
+        self.recheck_with(exec.recording_state())?;
+        images::backing_check_try(&self.stamp)
+    }
+
+    fn recheck_with(&self, now: Recording) -> Result<(), BackingRefusal> {
+        if now.executor != self.executor || now.batch != self.batch || !now.open || now.open_gen != self.open_gen {
+            return Err(BackingRefusal::PassSpansBatches);
+        }
+        check_backing_epoch(self.map_gen, now.map_gen)
+    }
+}
+
+/// Serializes the tests that mint backing ids or bury images.
+#[cfg(test)]
+pub(in crate::gpu) static BACKING_TESTS: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
 
 #[derive(Clone, Copy)]
 pub(in crate::gpu) struct PlaceConfig {
@@ -506,6 +621,38 @@ impl Exec {
             }
             Ok(true)
         }).ok_or(Refusal::Busy("backing"))?
+    }
+}
+
+impl Exec {
+    fn recording_state(&self) -> Recording {
+        Recording {
+            executor: self.race_id, batch: self.batch_count, open: self.placement_batch_open(),
+            open_gen: self.open_gen.load(Relaxed), map_gen: mem::MAP_GEN.load(Acquire),
+        }
+    }
+
+    /// Claims `stamp` for the whole pass, through the commit's guards (executor, batch, MEM,
+    /// MAP_GEN, the mirror's backing) and, under them, the stamp's mapping epoch and image owner.
+    /// `claim` is the owner's disposition CAS. Ok(None): the CAS was lost, nothing is held. The
+    /// hold ends at pass end (`BackingHold::recheck`).
+    pub(in crate::gpu) fn claim_backing(&mut self, walk: &PlacementWalk, stamp: &BackingStamp, claim: impl FnOnce() -> bool) -> Result<Option<BackingHold>, BackingRefusal> {
+        if !images::backing_armed() {
+            return Err(BackingRefusal::Unarmed);
+        }
+        let mut failed = None;
+        let claimed = self.commit(walk, &[], || {
+            if let Err(why) = check_backing_epoch(stamp.mapping_epoch, mem::MAP_GEN.load(Acquire)).and_then(|()| images::backing_check_try(stamp)) {
+                failed = Some(why);
+                return false;
+            }
+            claim()
+        })?;
+        if let Some(why) = failed {
+            return Err(why);
+        }
+        // (The epoch the commit just proved current, held under MEM.)
+        Ok(claimed.then(|| BackingHold::new(*stamp, Recording { map_gen: stamp.mapping_epoch, ..self.recording_state() })))
     }
 }
 

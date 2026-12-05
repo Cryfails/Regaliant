@@ -25,6 +25,10 @@ fn rig(test: impl FnOnce(&Rig)) {
         struct Seeds;
         impl Drop for Seeds { fn drop(&mut self) { set_test_seeds(&[]); } }
         let _seeds = Seeds;
+        struct Legacy;
+        impl Drop for Legacy { fn drop(&mut self) { sw::legacy_fixture(false); } }
+        let _legacy = Legacy;
+        sw::legacy_fixture(true);
         set_test_seeds(&[]);
         let data = base + 0xc000;
         put64(data, base + 0xc100);
@@ -79,8 +83,9 @@ impl Cb<'_> {
 
     /// A packet the title wrote through an HLE function: written and emitted.
     fn hle(&self, words: &[u32]) -> u64 {
+        let pin = begin_emit(E, self.cb);
         let at = self.raw(words);
-        emit(E, self.cb, at, words);
+        finish_emit(pin, E, self.cb, at, words);
         at
     }
 
@@ -103,15 +108,16 @@ impl Cb<'_> {
 
     /// The title appends a pair and its hook fires with the cached word.
     fn pair_with(&self, block: &mut Block, register: u32, word: u32, cached: Option<u32>) {
-        put32(block.table + u64::from(block.n) * 8, register);
-        put32(block.table + u64::from(block.n) * 8 + 4, word);
-        put32(block.packet + 12, block.n + 1);
         if let Some(cached) = cached {
             put32(self.encoder + 0xfc, cached);
             put32(self.cb + 0x218 + 0x24, 16 - (block.n + 1));
             put32(self.cb + 0x218 + 0x34, 16);
             hook(E, crate::gpu::native_pass::clip::RESET, self.encoder);
         }
+        put32(block.table + u64::from(block.n) * 8, register);
+        put32(block.table + u64::from(block.n) * 8 + 4, word);
+        put32(block.packet + 12, block.n + 1);
+        if sw::fixture::active() { sw::fixture::finish_hook(); }
         block.n += 1;
     }
 
@@ -150,9 +156,11 @@ fn counter_7b28_shared_writer() {
         let (cb, cursor, encoder) = (emit_cb.cb, emit_cb.cursor(), hook_cb.encoder);
         std::thread::scope(|scope| {
             std::thread::Builder::new().name("gpu-submit".into()).spawn_scoped(scope, || {
+                sw::legacy_fixture(true);
                 emit(E, cb, cursor, &[0xc003_2500, 0, 0, 0, 0]);
             }).unwrap().join().unwrap();
             std::thread::Builder::new().name("gpu-gfx-par0".into()).spawn_scoped(scope, || {
+                sw::legacy_fixture(true);
                 hook(E, crate::gpu::native_pass::clip::RESET, encoder);
             }).unwrap().join().unwrap();
         });
@@ -222,6 +230,338 @@ fn cell(resolved: &[Resolved], ordinal: usize, span: Range<u64>) -> StampCell {
 
 fn whole(cb: &Cb<'_>, resolved: &[Resolved]) -> StampCell {
     cell(resolved, 0, cb.begin..cb.cursor())
+}
+
+// No title-producer, append-completion, or execution-stability witness is supplied here.
+#[test]
+fn sw_red_unattributed_equal_store() {
+    rig(|rig| {
+        sw::legacy_fixture(false);
+        let cb = rig.cb(0);
+        let packet = cb.set(0x204, CLOSED);
+        put32(packet + 8, CLOSED);
+        let draw = cb.draw();
+        let cell = whole(&cb, &fold(1, &[cb.entry()]));
+        assert_eq!(cell.at(draw), Err(StampRefusal::SharedWriter));
+    });
+    rig(|rig| {
+        sw::legacy_fixture(false);
+        sw::fixture::with(|version| {
+            let cb = rig.cb(0);
+            let packet = cb.set(0x204, CLOSED);
+            put32(packet + 8, CLOSED);
+            version.fetch_add(1, Release);
+            let draw = cb.draw();
+            assert_eq!(whole(&cb, &fold(1, &[cb.entry()])).at(draw), Err(StampRefusal::SharedWriter));
+        });
+    });
+}
+
+#[test]
+fn sw_red_unwitnessed_child() {
+    rig(|rig| {
+        sw::legacy_fixture(false);
+        let cb = rig.cb(0);
+        let child = rig.cb(1);
+        child.raw_set(0x204, CLOSED);
+        cb.hle(&jump(child.begin, words_of(&child), false));
+        let draw = cb.draw();
+        assert_eq!(whole(&cb, &fold(1, &[cb.entry()])).at(draw), Err(StampRefusal::SharedWriter));
+    });
+}
+
+#[test]
+fn sw_red_unwitnessed_hook_completion() {
+    rig(|rig| {
+        sw::legacy_fixture(false);
+        let cb = rig.cb(0);
+        cb.clip_block(CLOSED);
+        let draw = cb.draw();
+        assert_eq!(whole(&cb, &fold(1, &[cb.entry()])).at(draw), Err(StampRefusal::SharedWriter));
+    });
+}
+
+#[test]
+fn sw_red_reused_generation() {
+    rig(|rig| {
+        sw::legacy_fixture(false);
+        sw::fixture::with(|_| {
+            let cb = rig.cb(0);
+            cb.set(0x204, CLOSED);
+            let draw = cb.draw();
+            let cell = whole(&cb, &fold(1, &[cb.entry()]));
+            assert_eq!(cell.at(draw), Ok(1));
+            construct(E, cb.cb, cb.begin, cb.begin + 0x400);
+            assert_eq!(cell.at_counted(draw, false, false), Err(StampRefusal::Grown));
+            assert_eq!(cell.credit_at(draw), Err(StampRefusal::Grown));
+        });
+    });
+}
+
+#[test]
+fn sw_red_unwitnessed_predecessor() {
+    rig(|rig| {
+        sw::legacy_fixture(false);
+        let cb = rig.cb(0);
+        let next = rig.cb(1);
+        cb.set(0x204, CLOSED);
+        cb.draw();
+        let draw = next.draw();
+        fold(1, &[cb.entry()]);
+        assert_eq!(whole(&next, &fold(2, &[next.entry()])).at(draw), Err(StampRefusal::UnmappedEntry));
+    });
+}
+
+#[test]
+fn sw_red_stamp_off_lifecycle_work() {
+    rig(|rig| {
+        sw::legacy_fixture(false);
+        let cb = rig.cb(0);
+        stop();
+        sw::WORK.set([0; 6]);
+        let counts = COUNT.each_ref().map(|count| count.load(Relaxed));
+        let slots = slots_in_use();
+        construct(0, rig.base + 0x1000, rig.base + 0x4000, rig.base + 0x4400);
+        invalidate(0, cb.cb);
+        hook(0, crate::gpu::native_pass::clip::RESET, cb.encoder);
+        let set = cb.set(0x204, CLOSED);
+        assert_eq!(get32(set + 8), CLOSED);
+        let observed = cmd::stamp_test_emit_observed(cb.cb, &[0x8000_0000]);
+        assert_eq!(get32(observed), 0x8000_0000);
+        cb.hle(&jump(cb.begin, 3, false));
+        let prepared = prepare(GFX, &[cb.entry()]);
+        apply(1, &prepared, &Default::default());
+        let _ = StampCell::default().at_counted(set, false, false);
+        assert_eq!(sw::WORK.get(), [0; 6]);
+        assert_eq!((COUNT.each_ref().map(|count| count.load(Relaxed)), slots_in_use()), (counts, slots));
+        for observed in [false, true] {
+            let emit = |cb: &Cb<'_>| {
+                if observed {
+                    cmd::stamp_test_emit_observed(cb.cb, &[pm4_hdr(cmd::op::SET_CONTEXT_REG, 2, false), 0x204, CLOSED])
+                } else {
+                    cb.set(0x204, CLOSED)
+                }
+            };
+            cmd::STAMP_AFTER_ALLOC.set(Some(|| arm(E, true)));
+            let address = emit(&cb);
+            assert_eq!(get32(address + 8), CLOSED);
+            assert_eq!(sw::WORK.get(), [0; 6], "emit started off before arm");
+            stop();
+        }
+        arm(E, true);
+        let armed = rig.cb(1);
+        armed.set(0x204, CLOSED);
+        let _ = prepare(GFX, &[armed.entry()]);
+        assert!(sw::WORK.get().iter().all(|&count| count > 0));
+    });
+}
+
+#[test]
+fn sw_producers_match_packets_in_game_order() {
+    rig(|rig| {
+        sw::legacy_fixture(false);
+        sw::fixture::with(|_| {
+            let cb = rig.cb(0);
+            let words = [pm4_hdr(cmd::op::SET_CONTEXT_REG, 2, false), 0x204, CLOSED,
+                0x8000_0000, pm4_hdr(cmd::op::SET_CONTEXT_REG, 2, false), 0x204, 0];
+            let first = begin_emit(E, cb.cb);
+            let at = cb.raw(&words);
+            sw::fixture::PRODUCER.set(2);
+            let secondary = begin_emit(E, cb.cb);
+            let disjoint = cb.raw(&[0x8000_0000]);
+            finish_emit(secondary, E, cb.cb, disjoint, &[0x8000_0000]);
+            finish_emit(first, E, cb.cb, at, &words);
+            let draw = cb.draw();
+            assert_eq!(whole(&cb, &fold(1, &[cb.entry()])).at(draw), Ok(0));
+        });
+    });
+}
+
+#[test]
+fn sw_secondary_set_and_saved_state_ops_are_refused() {
+    for (opcode, payload) in [
+        (cmd::op::SET_CONTEXT_REG, vec![0x203, 0, CLOSED]),
+        (cmd::op::SET_CONTEXT_REG, vec![0x204, CLOSED, 0]),
+        (cmd::op::CLEAR_STATE, vec![0]),
+        (cmd::op::NOP, vec![DS_MAGIC, pop::CONTEXT_STATE, 0]),
+        (cmd::op::NOP, vec![DS_MAGIC, pop::CONTEXT_STATE, 1]),
+        (cmd::op::NOP, vec![DS_MAGIC, pop::CONTEXT_STATE, 2]),
+        (cmd::op::NOP, vec![DS_MAGIC, pop::CONTEXT_STATE, 3]),
+    ] {
+        rig(|rig| {
+            sw::legacy_fixture(false);
+            sw::fixture::with(|_| {
+                let cb = rig.cb(0);
+                cb.set(0x204, CLOSED);
+                sw::fixture::PRODUCER.set(2);
+                let mut words = vec![pm4_hdr(opcode, payload.len() as u32, false)];
+                words.extend(payload);
+                cb.hle(&words);
+                sw::fixture::PRODUCER.set(1);
+                cb.op(2);
+                let draw = cb.draw();
+                assert_eq!(whole(&cb, &fold(1, &[cb.entry()])).at(draw), Err(StampRefusal::SwSecondaryClipWrite));
+                assert_eq!(row("sw_secondary_clip_write"), Some(1));
+            });
+        });
+    }
+}
+
+#[test]
+fn sw_duplicate_receipt_and_raw_set_refuse() {
+    rig(|rig| {
+        sw::legacy_fixture(false);
+        sw::fixture::with(|_| {
+            let duplicate = rig.cb(0);
+            let words = [pm4_hdr(cmd::op::SET_CONTEXT_REG, 2, false), 0x204, CLOSED];
+            let at = duplicate.hle(&words);
+            emit(E, duplicate.cb, at, &words);
+            let draw = duplicate.draw();
+            assert_eq!(whole(&duplicate, &fold(1, &[duplicate.entry()])).at(draw), Err(StampRefusal::SharedWriter));
+            let raw = rig.cb(1);
+            raw.raw_set(0x204, CLOSED);
+            let draw = raw.draw();
+            assert_eq!(whole(&raw, &fold(2, &[raw.entry()])).at(draw), Err(StampRefusal::SharedWriter));
+        });
+    });
+}
+
+#[test]
+fn sw_committed_pair_order_and_warm_lease() {
+    rig(|rig| {
+        sw::legacy_fixture(false);
+        sw::fixture::with(|version| {
+            let cb = rig.cb(0);
+            let mut block = cb.block();
+            cb.pair(&mut block, 0x204, 0);
+            cb.pair(&mut block, 0x204, CLOSED);
+            let draw = cb.draw();
+            let cell = whole(&cb, &fold(1, &[cb.entry()]));
+            assert_eq!(cell.at(draw), Ok(1));
+            assert_eq!(cell.credit_at(draw), Ok(1));
+            put32(block.table + 4, CLOSED);
+            put32(block.table + 4, 0);
+            version.fetch_or(1 << 63, Release);
+            assert_eq!(cell.at_counted(draw, false, false), Err(StampRefusal::PairChangedAtUse));
+            assert_eq!(cell.credit_at(draw), Err(StampRefusal::PairChangedAtUse));
+            assert_eq!(row("sw_pair_unstable"), Some(1));
+        });
+    });
+}
+
+#[test]
+fn sw_child_call_chain_and_pair_receipt() {
+    for (chained, missing_pair) in [(false, false), (true, false), (false, true)] {
+        rig(|rig| {
+            sw::legacy_fixture(false);
+            sw::fixture::with(|_| {
+                let parent = rig.cb(0);
+                let child = rig.cb(1);
+                let grandchild = rig.cb(2);
+                let mut block = grandchild.block();
+                grandchild.pair_with(&mut block, 0x204, CLOSED, (!missing_pair).then_some(CLOSED));
+                child.set(0x204, 0);
+                child.hle(&jump(grandchild.begin, words_of(&grandchild), chained));
+                child.set(0x204, 0);
+                parent.hle(&jump(child.begin, words_of(&child), false));
+                let draw = parent.draw();
+                let expected = if missing_pair { Err(StampRefusal::PairUnreceipted) } else { Ok(u8::from(chained)) };
+                assert_eq!(whole(&parent, &fold(1, &[parent.entry()])).at(draw), expected);
+                assert_eq!(row("sw_child_sealed"), Some(2));
+            });
+        });
+    }
+}
+
+#[test]
+fn sw_seal_while_hook_is_open_and_late_writer_stick() {
+    rig(|rig| {
+        sw::legacy_fixture(false);
+        sw::fixture::with(|_| {
+            let cb = rig.cb(0);
+            let block = cb.block();
+            put32(cb.encoder + 0xfc, CLOSED);
+            put32(cb.cb + 0x218 + 0x24, 15);
+            put32(cb.cb + 0x218 + 0x34, 16);
+            hook(E, crate::gpu::native_pass::clip::RESET, cb.encoder);
+            put32(block.table, 0x204);
+            put32(block.table + 4, CLOSED);
+            let draw = cb.draw();
+            let cell = whole(&cb, &fold(1, &[cb.entry()]));
+            assert_eq!(cell.at(draw), Err(StampRefusal::SharedWriter));
+            put32(block.packet + 12, 1);
+            sw::fixture::finish_hook();
+            assert!(begin_emit(E, cb.cb).is_none());
+            assert_eq!(cell.at(draw), Err(StampRefusal::SharedWriter));
+            assert_eq!(row("sw_writer_busy_or_late"), Some(1));
+        });
+    });
+}
+
+#[test]
+fn sw_consumer_missing_lease_refuses_before_publication() {
+    rig(|rig| {
+        sw::legacy_fixture(false);
+        sw::fixture::with(|_| {
+            sw::fixture::CONSUME.set(false);
+            let cb = rig.cb(0);
+            cb.set(0x204, CLOSED);
+            let draw = cb.draw();
+            assert_eq!(whole(&cb, &fold(1, &[cb.entry()])).at(draw), Err(StampRefusal::StreamChanged));
+            assert_eq!(row("sw_stream_unstable"), Some(1));
+            let other = rig.cb(1);
+            other.clip_block(CLOSED);
+            let draw = other.draw();
+            assert_eq!(whole(&other, &fold(2, &[other.entry()])).at(draw), Err(StampRefusal::PairChangedAtUse));
+            assert_eq!(row("sw_pair_unstable"), Some(1));
+        });
+    });
+}
+
+#[test]
+fn sw_submit_budget_and_ordered_contention() {
+    rig(|rig| {
+        sw::legacy_fixture(false);
+        let mut budget = sw::Budget::new(E);
+        assert_eq!(budget.charge(65_536), Ok(()));
+        assert_eq!(budget.charge(1), Err(StampRefusal::SwSubmitBudget));
+        assert_eq!(budget.charge(1), Err(StampRefusal::SwSubmitBudget));
+        assert_eq!(row("sw_submit_budget"), Some(1));
+        let table = TABLE.get().unwrap();
+        let entries = vec![(rig.base, 0); 65_537];
+        let (prefix, _, suffix) = sw::prepare_bounded(table, GFX, &entries, E);
+        assert!(prefix.len() < entries.len());
+        assert_eq!(suffix, Some(StampRefusal::SwSubmitBudget));
+        let _held = FOLD.lock();
+        assert!(matches!(sw::try_ordered_fold(E), Err(StampRefusal::WritesUnknown)));
+        assert!(sw::writes_unknown(E));
+    });
+}
+
+#[test]
+fn sw_next_wall_only_counts_family_one_with_all_gates() {
+    rig(|_| {
+        let reason = StampRefusal::ShaderWriteUnknown;
+        let name = "sw_next_wall_shader_write_unknown";
+        for gates in [
+            sw::GatePasses { sw: false, ue: true, pw: true },
+            sw::GatePasses { sw: true, ue: false, pw: true },
+            sw::GatePasses { sw: true, ue: true, pw: false },
+        ] {
+            sw::mark_gate_passes(E, gates);
+            count_draw(Err(reason), || (false, Some(1)));
+        }
+        let all = sw::GatePasses { sw: true, ue: true, pw: true };
+        sw::mark_gate_passes(E, all);
+        count_draw(Ok(1), || unreachable!());
+        sw::mark_gate_passes(E, all);
+        count_draw(Err(reason), || (false, Some(2)));
+        assert_eq!(row(name), None);
+        sw::mark_gate_passes(E, all);
+        count_draw(Err(reason), || (false, Some(1)));
+        count_draw(Err(reason), || (false, Some(1)));
+        assert_eq!(row(name), Some(1));
+    });
 }
 
 #[test]
@@ -751,7 +1091,10 @@ fn stamp_second_writer_thread_and_receipt_overflow_refuse() {
         cb.clear();
         let (cb_addr, at) = (cb.cb, cb.cursor());
         // Another thread writes into the same buffer.
-        std::thread::spawn(move || emit(E, cb_addr, at, &[0xc003_2500, 0, 0, 0, 0])).join().unwrap();
+        std::thread::spawn(move || {
+            sw::legacy_fixture(true);
+            emit(E, cb_addr, at, &[0xc003_2500, 0, 0, 0, 0]);
+        }).join().unwrap();
         let draw = cb.draw();
         let resolved = fold(1, &[cb.entry()]);
         assert_eq!(whole(&cb, &resolved).at(draw), Err(StampRefusal::SharedWriter));
@@ -1099,7 +1442,7 @@ fn fold_on(queue: u32, sequence: u64, entries: &[(u64, u32)]) -> Vec<Resolved> {
 const COMPUTE: u32 = GFX - 1;
 
 #[test]
-fn stamp_compute_apply_overlapping_rearm_keeps_new_timer_zero() {
+fn stamp_compute_apply_contended_live_list_keeps_new_timer_zero() {
     fn wait_until(ready: impl Fn() -> bool) {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         while !ready() {
@@ -1109,20 +1452,28 @@ fn stamp_compute_apply_overlapping_rearm_keeps_new_timer_zero() {
     }
 
     rig(|rig| {
+        sw::legacy_fixture(false);
         let cb = rig.cb(0);
         cb.raw(&write_data(rig.base + 0x800));
         let compute = prepare(COMPUTE, &[cb.entry()]);
         count_draw(Err(StampRefusal::Unapplied), || (false, None));
         std::thread::scope(|scope| {
-            // Hold the old apply in note_unlisted, after admission and inside FOLD.
+            // Applying with a busy live list must return with the write veto.
             let hold = LIVE_UNLISTED.read();
-            scope.spawn(|| apply(1, &compute, &Default::default()));
-            wait_until(|| LIVE_UNLISTED.try_read().is_none());
+            let (sender, receiver) = std::sync::mpsc::channel();
+            scope.spawn(move || {
+                apply(1, &compute, &Default::default());
+                let _ = sender.send(());
+            });
+            assert!(receiver.recv_timeout(std::time::Duration::from_secs(10)).is_ok(),
+                "compute apply waited for the live list");
+            assert!(sw::writes_unknown(E));
             scope.spawn(|| arm(E + 1, true));
             wait_until(|| UNSTAMPED[StampRefusal::Unapplied as usize].load(Relaxed) == 0);
             drop(hold);
         });
         let mut out = String::new();
+        assert!(!sw::writes_unknown(E + 1));
         render(&mut out, "K2", Some(6), E + 1, 1);
         let stamp = out.lines().find(|line| line.starts_with("NPASS CLIP_STAMP ")).unwrap();
         assert!(stamp.contains(" compute_apply_us=0.0 compute_apply_us_per_flip=0.000 reach_unlisted_queue=0 reach_hop_cap=0 "), "{out}");

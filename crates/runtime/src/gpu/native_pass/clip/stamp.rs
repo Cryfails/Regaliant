@@ -56,6 +56,7 @@ pub(in crate::gpu) mod keyseam;
 #[cfg(not(test))]
 mod keyseam;
 pub(in crate::gpu) mod reach;
+pub(in crate::gpu) mod sw;
 
 const SLOTS: usize = 1024;
 const BY_BASE: usize = 2048;
@@ -159,6 +160,8 @@ refusals! {
     BlockOffset = "clip_stamp_block_offset",
     HeldRun = "clip_stamp_held_run",
     Shadowing = "clip_stamp_shadowing",
+    SwSecondaryClipWrite = "sw_secondary_clip_write",
+    SwSubmitBudget = "sw_submit_budget",
 }
 
 impl StampRefusal {
@@ -423,6 +426,7 @@ struct Slot {
     draw_count: AtomicU32,
     draw_lost: AtomicU64,
     draws: [AtomicU32; DRAWS],
+    sw: Mutex<Option<Arc<sw::Generation>>>,
 }
 
 impl Slot {
@@ -438,6 +442,7 @@ impl Slot {
             hooks: [const { [const { AtomicU64::new(0) }; 6] }; HOOKS],
             draw_count: AtomicU32::new(0), draw_lost: AtomicU64::new(0),
             draws: [const { AtomicU32::new(0) }; DRAWS],
+            sw: Mutex::new(None),
         }
     }
 
@@ -445,7 +450,8 @@ impl Slot {
         let _ = self.failed.compare_exchange(0, reason as u32 + 1, Relaxed, Relaxed);
     }
 
-    fn owned(&self) -> bool {
+    #[cfg(test)]
+    fn legacy_owned(&self) -> bool {
         let me = thread_id();
         match self.owner.load(Relaxed) {
             owner if owner == me => true,
@@ -456,7 +462,8 @@ impl Slot {
 
     /// Clears the slot for a new construction of `cb`. The generation reads 0
     /// while it changes, so a concurrent reader refuses.
-    fn reset(&self, cb: u64, start: u64, end: u64) {
+    fn reset(&self, current: &mut Option<Arc<sw::Generation>>, cb: u64, start: u64, end: u64) {
+        if let Some(old) = current.take() { old.retire(); }
         self.generation.store(0, Release);
         self.cb.store(cb, Relaxed);
         self.owner.store(0, Relaxed);
@@ -487,6 +494,7 @@ impl Table {
 
     fn clear(&self) {
         for slot in self.slots.iter() {
+            if let Some(old) = slot.sw.lock().take() { old.retire(); }
             slot.generation.store(0, Relaxed);
             slot.cb.store(0, Relaxed);
         }
@@ -675,11 +683,16 @@ fn bump(counter: usize, by: u64) {
 }
 
 fn count_draw(result: Result<u8, StampRefusal>, member: impl FnOnce() -> (bool, Option<u8>)) {
+    let epoch = EPOCH.load(Acquire);
+    if epoch == 0 { return; }
+    let gates = sw::take_gate_pass();
+    sw::work(sw::Work::Counter, 1);
     match result {
         Ok(_) => bump(STAMPED, 1),
         Err(reason) => {
             UNSTAMPED[reason as usize].fetch_add(1, Relaxed);
             let (first, proven_family) = member();
+            if proven_family == Some(1) { sw::count_next_wall(epoch, gates, reason); }
             let family = match proven_family { Some(1) => 0, Some(_) => 1, None => 2 };
             LOOKUP_REFUSALS[reason as usize][family * 2 + usize::from(!first)].fetch_add(1, Relaxed);
         }
@@ -736,6 +749,7 @@ pub(in crate::gpu::native_pass) fn arm(epoch: u64, ready: bool) {
     EPOCH.store(0, Release);
     let table = TABLE.get_or_init(Table::new);
     table.clear();
+    sw::reset_counts();
     for counter in COUNT.iter().chain(&UNSTAMPED).chain(&UNMAPPED)
         .chain(SHARED_WRITER.iter().flatten().flatten()).chain(LOOKUP_REFUSALS.iter().flatten())
     {
@@ -806,30 +820,43 @@ fn receipts_in_use() -> u64 {
 // Producer side: construct, grow, emit, hook. No locks.
 
 pub(crate) fn construct(epoch: u64, cb: u64, begin: u64, end: u64) {
-    if epoch != EPOCH.load(Relaxed) { return; }
+    if !sw::live(epoch) { return; }
     let Some(table) = TABLE.get() else { return; };
     bump(CONSTRUCTS, 1);
-    // An earlier use of this address ends here, even if the new one is malformed.
-    if let Some(old) = table.probe(cb) { table.slots[old].fail(StampRefusal::Grown); }
-    if cb == 0 || begin == 0 || begin & 3 != 0 || end <= begin || end - begin > 1 << 30 {
-        if let Some(old) = table.probe(cb) { table.slots[old].reset(0, 0, 0); }
-        return;
-    }
+    let valid = cb != 0 && begin != 0 && begin & 3 == 0 && end > begin && end - begin <= 1 << 30;
+    if cb == 0 || (!valid && table.probe(cb).is_none()) { return; }
     let Ok(index) = table.claim(cb) else {
         bump(TABLE_FULL, 1);
         return;
     };
     let slot = &table.slots[index];
-    slot.reset(cb, begin, end);
+    let Some(mut current) = slot.sw.try_lock() else {
+        sw::unknown_writes(epoch);
+        return;
+    };
+    if !sw::live(epoch) { return; }
+    if !valid {
+        slot.reset(&mut current, 0, 0, 0);
+        return;
+    }
+    slot.reset(&mut current, cb, begin, end);
     if table.index_base(begin, index).is_err() { slot.fail(StampRefusal::TableFull); }
-    slot.generation.store(GENERATION.fetch_add(1, Relaxed) + 1, Release);
+    let id = GENERATION.fetch_add(1, Relaxed) + 1;
+    *current = Some(Arc::new(sw::Generation::new(sw::Construction { epoch, cb, id, begin, end })));
+    sw::publish_lifecycle(epoch, cb, id, begin..end);
+    slot.generation.store(id, Release);
 }
 
 /// The command buffer changed its storage (grow callback): its words moved.
 pub(crate) fn invalidate(epoch: u64, cb: u64) {
-    if epoch != EPOCH.load(Relaxed) { return; }
+    if !sw::live(epoch) { return; }
     let Some(table) = TABLE.get() else { return; };
-    if let Some(index) = table.probe(cb) { table.slots[index].fail(StampRefusal::Grown); }
+    if let Some(index) = table.probe(cb) {
+        let slot = &table.slots[index];
+        if let Ok(record) = sw::record(slot, epoch) { record.retire(); }
+        slot.fail(StampRefusal::Grown);
+        sw::publish_lifecycle(epoch, cb, 0, 0..0);
+    }
 }
 
 fn find(table: &'static Table, cb: u64) -> Option<&'static Slot> {
@@ -878,14 +905,35 @@ fn words_hash(address: u64, words: &[u32]) -> u64 {
     sum
 }
 
-/// One HLE packet written at `p` in `cb`. Extends the buffer's coverage run (and the run's hash)
-/// and keeps a receipt when the packet can touch the clip register.
-pub(crate) fn emit(epoch: u64, cb: u64, p: u64, dw: &[u32]) {
-    if epoch != EPOCH.load(Relaxed) || dw.is_empty() { return; }
+/// Pins the construction before the title can reserve or copy command words.
+pub(crate) fn begin_emit(epoch: u64, cb: u64) -> Option<sw::Emit> {
+    if !sw::live(epoch) { return None; }
+    if sw::legacy() { return None; }
+    let slot = find(TABLE.get()?, cb)?;
+    sw::Emit::begin(slot, epoch, cb)
+}
+
+pub(crate) fn finish_emit(pin: Option<sw::Emit>, epoch: u64, cb: u64, p: u64, dw: &[u32]) {
+    if !sw::live(epoch) || dw.is_empty() { return; }
+    #[cfg(test)]
+    if sw::legacy() { legacy_emit(epoch, cb, p, dw); }
+    #[cfg(not(test))]
+    let _ = cb;
+    if let Some(pin) = pin { pin.publish(p, dw); }
+}
+
+#[cfg(test)]
+fn emit(epoch: u64, cb: u64, p: u64, dw: &[u32]) {
+    finish_emit(begin_emit(epoch, cb), epoch, cb, p, dw);
+}
+
+#[cfg(test)]
+fn legacy_emit(epoch: u64, cb: u64, p: u64, dw: &[u32]) {
+    if !sw::live(epoch) || dw.is_empty() { return; }
     let Some(table) = TABLE.get() else { return; };
     let Some(slot) = find(table, cb) else { return; };
     if slot.failed.load(Relaxed) != 0 { return; }
-    if !slot.owned() {
+    if !slot.legacy_owned() {
         slot.fail(StampRefusal::SharedWriter);
         note_shared_writer(Some(dw[0]));
         return;
@@ -948,9 +996,10 @@ fn dword(bytes: &[u8], at: usize) -> u32 { u32::from_le_bytes(bytes[at..at + 4].
 /// before it appends that pair to the open block: the receipt names the block,
 /// the pair index and the word.
 pub(in crate::gpu::native_pass) fn hook(epoch: u64, _site: u64, encoder: u64) {
-    if epoch == 0 || epoch != EPOCH.load(Relaxed) { return; }
+    if !sw::live(epoch) { return; }
     let Some(table) = TABLE.get() else { return; };
     bump(HOOKS_SEEN, 1);
+    sw::work(sw::Work::Copy, 8);
     let map_gen = MAP_GEN.load(Acquire);
     let Some(cb) = checked::<8>(encoder, map_gen).map(u64::from_le_bytes) else {
         // Without the command buffer there is no slot to refuse: the window is lost.
@@ -959,12 +1008,22 @@ pub(in crate::gpu::native_pass) fn hook(epoch: u64, _site: u64, encoder: u64) {
     };
     let Some(slot) = find(table, cb) else { return; };
     if slot.failed.load(Relaxed) != 0 { return; }
-    if !slot.owned() {
+    #[cfg(test)]
+    if sw::legacy() && !slot.legacy_owned() {
         slot.fail(StampRefusal::SharedWriter);
         note_shared_writer(None);
         return;
     }
+    let pin = if sw::legacy() { None } else {
+        let Some(pin) = sw::Emit::begin(slot, epoch, cb) else { return; };
+        if checked::<8>(encoder, map_gen).map(u64::from_le_bytes) != Some(cb) {
+            pin.fail(StampRefusal::HookCapture);
+            return;
+        }
+        Some(pin)
+    };
     let capture = (|| {
+        sw::work(sw::Work::Copy, 4 + 8 + 32 + 0x38 + 8);
         let word = checked::<4>(encoder.checked_add(0xfc)?, map_gen).map(u32::from_le_bytes)?;
         let data_cb = checked::<8>(cb.checked_add(0x200)?, map_gen).map(u64::from_le_bytes)?;
         let data = checked::<32>(data_cb, map_gen)?;
@@ -982,9 +1041,14 @@ pub(in crate::gpu::native_pass) fn hook(epoch: u64, _site: u64, encoder: u64) {
         Some([block, pairs, u64::from(pair) | u64::from(word) << 32, data_cb, data_begin, data_end])
     })();
     let Some(receipt) = capture else {
-        slot.fail(StampRefusal::HookCapture);
+        if let Some(pin) = pin { pin.fail(StampRefusal::HookCapture); }
+        else { slot.fail(StampRefusal::HookCapture); }
         return;
     };
+    if let Some(pin) = pin {
+        sw::await_hook_completion(pin, _site, encoder, receipt, map_gen);
+        return;
+    }
     let at = slot.hook_count.load(Relaxed) as usize;
     if at == HOOKS {
         slot.fail(StampRefusal::ReceiptOverflow);
@@ -1172,6 +1236,7 @@ pub(in crate::gpu) struct Region {
     through_done: AtomicU64,
     blocks_done: AtomicU32,
     children_done: AtomicU32,
+    sw: Option<sw::RegionProof>,
 }
 
 impl Region {
@@ -1185,6 +1250,7 @@ impl Region {
             base, end, first: sums.first, sums: sums.sums.into(), blocks: parts.blocks.into(), children: parts.children.into(),
             draws: parts.draws.into(), draws_lost: parts.draws_lost, any_draws,
             chunks_done: AtomicU32::new(0), through_done: AtomicU64::new(0), blocks_done: AtomicU32::new(0), children_done: AtomicU32::new(0),
+            sw: None,
         }
     }
 
@@ -1466,7 +1532,12 @@ impl Fold {
             None => list.push((queue, sequence)),
         }
         self.unlisted = Some(list.into());
-        *LIVE_UNLISTED.write() = self.unlisted.clone();
+        if let Some(mut live) = LIVE_UNLISTED.try_write() {
+            *live = self.unlisted.clone();
+        } else {
+            sw::unknown_writes(EPOCH.load(Acquire));
+            self.unknown = true;
+        }
     }
 
     fn lose(&mut self, reason: StampRefusal) {
@@ -1513,6 +1584,7 @@ pub(in crate::gpu) struct Prepared {
     /// A compute queue's submission: its packets are never folded, only their memory writes are kept.
     compute: bool,
     queue: u32,
+    sw: Option<(sw::Budget, Option<StampRefusal>)>,
 }
 
 struct EntryResult {
@@ -1573,10 +1645,23 @@ struct HookReceipt {
 
 pub(in crate::gpu) fn prepare(queue: u32, buffers: &[(u64, u32)]) -> Prepared {
     let epoch = EPOCH.load(Relaxed);
-    let none = Prepared { epoch: 0, entries: Vec::new(), compute: false, queue };
+    let none = Prepared { epoch: 0, entries: Vec::new(), compute: false, queue, sw: None };
     if epoch == 0 { return none; }
     let Some(table) = TABLE.get() else { return none; };
     let start = flightrec::now();
+    if !sw::legacy() {
+        let compute = queue != crate::gpu::GFX;
+        let (entries, budget, suffix) = sw::prepare_bounded(table, queue, buffers, epoch);
+        if sw::live(epoch) {
+            if compute {
+                bump(COMPUTE_ENTRIES, entries.len() as u64);
+                bump(COMPUTE_BLIND_TICKS, flightrec::now().saturating_sub(start));
+            } else {
+                bump(PREPARE_TICKS, flightrec::now().saturating_sub(start));
+            }
+        }
+        return Prepared { epoch, entries, compute, queue, sw: Some((budget, suffix)) };
+    }
     if queue != crate::gpu::GFX {
         // A compute queue's packets are never folded. They still write memory, and a later graphics entry
         // may have read what they write: the headers are walked for the write targets only.
@@ -1588,7 +1673,7 @@ pub(in crate::gpu) fn prepare(queue: u32, buffers: &[(u64, u32)]) -> Prepared {
         });
         bump(COMPUTE_ENTRIES, buffers.len() as u64);
         bump(COMPUTE_BLIND_TICKS, flightrec::now().saturating_sub(start));
-        return Prepared { epoch, entries, compute: true, queue };
+        return Prepared { epoch, entries, compute: true, queue, sw: None };
     }
     let entries = SCRATCH.with(|scratch| {
         let mut scratch = scratch.borrow_mut();
@@ -1608,7 +1693,7 @@ pub(in crate::gpu) fn prepare(queue: u32, buffers: &[(u64, u32)]) -> Prepared {
     bump(ENTRIES, buffers.len() as u64);
     bump(ENTRIES_REFUSED, entries.iter().filter(|entry| entry.outcome.is_err()).count() as u64);
     bump(PREPARE_TICKS, flightrec::now().saturating_sub(start));
-    Prepared { epoch, entries, compute: false, queue }
+    Prepared { epoch, entries, compute: false, queue, sw: None }
 }
 
 fn refuse(map_gen: u64, reason: StampRefusal) -> EntryResult {
@@ -1877,6 +1962,7 @@ fn verify_runs(
 fn fold_entry(
     slot: &Slot, generation: u64, base: u64, end: u64, map_gen: u64, scratch: &mut Scratch, full: bool, count: bool,
 ) -> Folded {
+    if !sw::legacy() { return sw::fold_entry(slot, generation, base, end, map_gen); }
     if end > slot.end.load(Relaxed) { return Err(StampRefusal::Grown); }
     let cb = slot.cb.load(Relaxed);
     let header = checked::<24>(cb, map_gen).ok_or_else(|| {
@@ -2530,7 +2616,20 @@ fn walk_stamp(resolved: &Resolved, span: &Range<u64>, facts: Option<reach::Pinne
 /// Folds one accepted submission and hands each sealed walk its stamp.
 pub(in crate::gpu) fn apply(sequence: u64, prepared: &Prepared, batch: &crate::gpu::native_pass::packet::Batch) {
     // Stamp off: one relaxed load. (A submission prepared with it off but applied with it on is `admit`'s.)
-    if EPOCH.load(Relaxed) == 0 { return; }
+    let epoch = EPOCH.load(Acquire);
+    if epoch == 0 { return; }
+    if !sw::legacy() && prepared.epoch != epoch {
+        sw::unknown_writes(epoch);
+        return;
+    }
+    if let Some((budget, suffix)) = prepared.sw {
+        sw::apply_bounded(sequence, prepared, batch, budget, suffix);
+        return;
+    }
+    if !sw::legacy() {
+        sw::unknown_writes(EPOCH.load(Acquire));
+        return;
+    }
     let lock_start = flightrec::now();
     let mut fold = FOLD.lock();
     match admit(&mut fold, sequence, prepared) {
@@ -2751,7 +2850,7 @@ impl StampCell {
     fn verdict(&self, state: u8) -> Result<(), StampRefusal> {
         match state.checked_sub(FAILED) {
             Some(index) => Err(StampRefusal::from_code(u32::from(index) + 1).unwrap_or(StampRefusal::PairChangedAtUse)),
-            None => Ok(()),
+            None => self.walk.get().map_or(Ok(()), |walk| sw::check_walk(walk)),
         }
     }
 
@@ -2892,7 +2991,7 @@ pub(in crate::gpu::native_pass) fn render(out: &mut String, label: &str, view: O
     let count = |index: usize| COUNT[index].load(Relaxed);
     let view = view.map_or_else(|| "unavailable".into(), |view| view.to_string());
     let _ = write!(out, "NPASS CLIP_STAMP label={label} view={view} mode=hash stamped={}", count(STAMPED));
-    for &reason in StampRefusal::ALL {
+    for &reason in &StampRefusal::ALL[..StampRefusal::SwSecondaryClipWrite as usize] {
         let draws = UNSTAMPED[reason as usize].load(Relaxed);
         if reason == StampRefusal::Default {
             let _ = write!(out, " default={draws}");
@@ -2952,13 +3051,14 @@ fn render_why(out: &mut String) {
             }
         }
     }
-    for (reason, buckets) in StampRefusal::ALL.iter().zip(&LOOKUP_REFUSALS) {
+    for (reason, buckets) in StampRefusal::ALL[..StampRefusal::SwSecondaryClipWrite as usize].iter().zip(&LOOKUP_REFUSALS) {
         let counts = buckets.each_ref().map(|count| count.load(Relaxed));
         if counts.iter().all(|&count| count == 0) { continue; }
         for (name, count) in LOOKUP_BUCKETS.into_iter().zip(counts) {
             let _ = write!(out, " lookup_{}_{name}={count}", reason.label());
         }
     }
+    sw::append_row(out);
     out.push('\n');
 }
 

@@ -2750,7 +2750,7 @@ impl Exec {
                 r.index_off = o;
             }
             self.card_emit(cmd, c, &p, Some(sz));
-            r.capture_emitted(a7);
+            r.capture_emitted(a7, || (self.race_id, self.batch_count));
             self.record_inherited_draw(index, crate::gpu::native_pass::witness::lower_draw::Path::RepeatCard);
             if obs::history(obs::group::LOWER) {
                 let args = DrawArgs { a7: false, count: 0, instances: 0, index, base_vertex: None, first_instance: 0, base_inst: None, card: Some(*c) };

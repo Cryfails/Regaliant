@@ -458,6 +458,8 @@ pub struct Cp {
     draw_indirect_base: u64,
     dispatch_indirect_base: u64,
     native_span: super::native_pass::direct::span::SpanRecord,
+    /// The whole Spot depth pass (`native_pass::packet::whole`): idle unless an armed window found a pass in this buffer.
+    whole: super::native_pass::packet::whole::WholeCp<ChunkState>,
     markers: Vec<String>,
     ctx_stack: Vec<ContextState>,
     /// A worker whose chunk began with a context stack (`ChunkState::stack`): its state at the
@@ -929,6 +931,31 @@ impl WalkState {
             && self.stack.len() == other.stack.len();
         (out, fields)
     }
+}
+
+/// The CP as the whole Spot pass needs it (`native_pass::packet::whole::Port`).
+impl super::native_pass::packet::whole::Port for Cp {
+    type State = ChunkState;
+    type B = super::exec::Exec;
+
+    fn serial(&self) -> Result<(), &'static str> {
+        use super::native_pass::packet::whole::name::NOT_SERIAL;
+        let plain = self.main_gfx && !self.compute && self.depth == 1 && self.par.is_none() && self.past.is_none()
+            && self.past_wait.is_none() && self.ov.is_none() && self.held.is_none() && self.rewind.is_none()
+            && self.rewind_sub.is_none() && self.native_span.hi == 0;
+        let exec = self.exec.as_ref().filter(|e| !e.stopped && !e.is_deferred());
+        if plain && exec.is_some() { Ok(()) } else { Err(NOT_SERIAL) }
+    }
+
+    fn place(&self) -> (u32, u32) { (self.cur_buf as u32, current_submission() as u32) }
+
+    fn ctx(&self, index: u32) -> Option<u32> { self.checked_reg(Space::Ctx, index) }
+
+    fn save(&self) -> ChunkState { self.chunk_state() }
+
+    fn restore(&mut self, state: &ChunkState) { self.set_chunk_state(state) }
+
+    fn backend(&mut self) -> Option<&mut super::exec::Exec> { self.exec.as_deref_mut() }
 }
 
 /// The command-processor state a chunk of a parallel run starts from and
@@ -3997,6 +4024,7 @@ impl Cp {
             draw_indirect_base: 0,
             dispatch_indirect_base: 0,
             native_span: Default::default(),
+            whole: Default::default(),
             markers: Vec::new(),
             ctx_stack: Vec::new(),
             stack_run: false,
@@ -4129,6 +4157,37 @@ impl Cp {
     /// the submissions it runs through meanwhile (`take_rewind_sub`).
     pub fn holds_across(&self) -> bool {
         self.past_wait.is_some() || (super::tune::past_subs() && self.past.is_some())
+    }
+
+    /// The whole pass's loop-top check at `cur` (root buffer ends at `end`).
+    fn whole_step(&mut self, cur: u64, end: u64) -> super::native_pass::packet::whole::Step {
+        let mut whole = std::mem::take(&mut self.whole);
+        let read = |a: u64| valid(a, 4).then(|| unsafe { rd32(a) });
+        let step = whole.step(self, &super::native_pass::packet::whole::LiveSource, cur, end, &read);
+        self.whole = whole;
+        step
+    }
+
+    /// A packet while a whole pass is open: a draw or dispatch is suppressed (true), anything else runs as usual.
+    fn whole_suppress(&mut self, opcode: u32, at: u64) -> bool {
+        match opcode {
+            op::DISPATCH_DIRECT | op::DISPATCH_INDIRECT => self.whole.suppress_dispatch(),
+            op::DRAW_INDEX_2 | op::DRAW_INDEX_AUTO | op::DRAW_INDEX_OFFSET_2 | op::DRAW_INDIRECT | op::DRAW_INDEX_INDIRECT
+            | op::DRAW_INDIRECT_MULTI | op::DRAW_INDEX_INDIRECT_MULTI | op::DRAW_INDEX_MULTI_AUTO => {
+                let mut whole = std::mem::take(&mut self.whole);
+                let suppressed = whole.suppress_draw(self, at);
+                self.whole = whole;
+                suppressed
+            }
+            _ => false,
+        }
+    }
+
+    /// The CP leaves its root buffer with a whole pass open: dropped, nothing replays.
+    fn whole_abandon(&mut self) {
+        let mut whole = std::mem::take(&mut self.whole);
+        whole.abandon(self);
+        self.whole = whole;
     }
 
     pub fn chunk_state(&self) -> ChunkState {
@@ -9875,6 +9934,7 @@ impl Cp {
             return;
         }
         self.depth += 1;
+        if self.depth == 1 { self.whole.enter(addr, size); }
         let mut cur = addr;
         let mut end = addr + 4 * size as u64;
         let w_chunk = super::native_pass::rres_w::chunk(super::native_pass::packet::w_epoch(), end);
@@ -9944,6 +10004,13 @@ impl Cp {
                     f.fence_epoch = Some(occurrence.epoch());
                 } else {
                     f.fence_epoch = None;
+                }
+            }
+            if self.depth == 1 && !self.whole.idle() {
+                // (The whole Spot pass: its bind opens it, its close records it, a refusal replays from the bind.)
+                if let super::native_pass::packet::whole::Step::Replay { at } = self.whole_step(cur, end) {
+                    cur = at;
+                    continue;
                 }
             }
             if cur >= end {
@@ -10544,6 +10611,7 @@ impl Cp {
         if self.shape() {
             crate::info!("cb shape: leave at {cur:#x}, depth {}{}", self.depth, self.held_tag());
         }
+        if self.depth == 1 && self.whole.open() { self.whole_abandon(); }
         self.depth -= 1;
         if self.depth == 0 {
             // The batch stays open into the next command buffer when that one
@@ -10609,6 +10677,8 @@ impl Cp {
     }
 
     fn packet<const A7: bool, const STREAMOUT: bool>(&mut self, opcode: u32, h: u32, at: u64, n: u64, p: &dyn Fn(u64) -> u32, to: u64) -> Flow {
+        // (An open whole Spot pass runs no draw or dispatch: the close records them, a refusal replays them.)
+        if self.whole.open() && self.whole_suppress(opcode, at) { return Flow::Next; }
         let gate = super::native_pass::GATE.load(Ordering::Relaxed);
         let _native = super::native_pass::witness::begin_packet(gate, opcode, at, n + 1);
         use super::native_pass::packet::{BeginRoute, StopBefore};

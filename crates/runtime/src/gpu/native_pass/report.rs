@@ -208,8 +208,10 @@ pub(crate) fn reset() -> Result<(), &'static str> {
     if control.active.as_ref().is_some_and(|window| rres_label(window.label)) {
         super::rres_w::discard_ranges();
     }
-    if let Some(recorder) = control.active.take().and_then(|window| window.wholepass) {
-        recorder.seal();
+    wholepass::OLD_DRAW_ARMED.store(false, Ordering::Relaxed);
+    if let Some(window) = control.active.take() {
+        control.wholepass = None;
+        if let Some(recorder) = window.wholepass { recorder.seal(); }
     }
     super::span::reset();
     Ok(())
@@ -289,6 +291,7 @@ struct ArmOptions {
     c2_fault: bool,
     c3_stop_trace: bool,
     member_ids: bool,
+    whole_pass: bool,
     /// C2_WORDS_CMP, old side: the draw hook records each member's SGPR words (native_emit=2 only).
     words_cmp: bool,
     clip_check: bool,
@@ -327,6 +330,7 @@ impl ArmOptions {
                 "w0_sync_cause=1" => options.w0_sync_cause = true,
                 "c3_stop_trace" => options.c3_stop_trace = true,
                 "member_ids" => options.member_ids = true,
+                "whole_pass" => options.whole_pass = true,
                 "words_cmp" => options.words_cmp = true,
                 "native_emit=2" | "native_emit=4" => {
                     if options.c2w { return Err(USAGE); }
@@ -367,7 +371,9 @@ impl ArmOptions {
         if self.c3_stop_trace && (!c3_label(label) || self.site_timers) { return Err(USAGE); }
         if identity_control(label) && !(self.member_ids && self.preset_hook) { return Err(USAGE); }
         if self.member_ids && !(identity_control(label) || matches!(label, "N" | "U")) { return Err(USAGE); }
-        if self.member_ids && self.view.is_none() { return Err(USAGE); }
+        if self.whole_pass && !matches!(label, "A" | "A2" | "F") && !self.member_ids { return Err(USAGE); }
+        self.whole_pass |= self.member_ids;
+        if self.whole_pass && self.view.is_none() { return Err(USAGE); }
         self.armed_ro_reads = packet_label(label) && !self.refuse_armed;
         let expected_mode = match label {
             "TM" => oldcore::Mode::Match, "T" => oldcore::Mode::Timed, _ => oldcore::Mode::Off,
@@ -392,7 +398,7 @@ impl ArmOptions {
         }
         if (level == 3 && intervals != SHORT_INTERVALS)
             || (self.lower_draw && !reader_capture) || (self.draw_sites && level != 1)
-            || (self.member_ids && intervals != LONG_INTERVALS)
+            || ((self.whole_pass || self.member_ids) && intervals != LONG_INTERVALS)
             || (self.c3_stop_trace && intervals != 32 && intervals != LONG_INTERVALS)
         {
             return Err(USAGE);
@@ -523,6 +529,9 @@ fn arm_window<'a>(
     if intervals == 32 && !c3_label(label) { return Err(USAGE); }
     let options = ArmOptions::parse(words)?.packet_options(label)?;
     options.validate(level, reader_capture, intervals)?;
+    if options.whole_pass && !super::boot_request().prepare {
+        return Err("whole_pass requires startup native-pass hooks");
+    }
     require_measurement()?;
     let ArmOptions { lower_draw, fam2_rows, draw_sites, reader_proof, .. } = options;
     let seal_order = options.seal_order || options.cull_join == Some(true);
@@ -621,13 +630,14 @@ fn arm_window<'a>(
         price: if rcs == 2 { price::arm(epoch) } else { None },
         handover,
         origin: None,
-        wholepass: if (options.member_ids || options.c2w && label != "U") && super::boot_request().prepare {
+        wholepass: if options.whole_pass && (options.member_ids || label == "F") {
             let side = if identity_control(label) || label == "U" { wholepass::Side::Old } else { wholepass::Side::Native };
             Some(wholepass::Recorder::new(epoch, side, options.view, intervals, options.member_ids))
         } else {
             None
         },
     });
+    wholepass::OLD_DRAW_ARMED.store(options.member_ids && identity_control(label), Ordering::Relaxed);
     // D1_KEYS: the old core's lookup entries count only in this window (N, U, F).
     super::direct::counts::arm_keys(c3.is_some());
     // C2_WORDS_CMP (old side): the recorder tables are made here, before the epoch store, and never on the draw path.
@@ -734,7 +744,7 @@ pub(super) fn readers_off(finish: impl FnOnce()) {
 }
 
 pub(crate) const USAGE: &str =
-    "usage: npass reset | npass arm <X|A|H|E1|A2|K|K2|K2T|IA|N|IA2|U|F|R|TM|T|W|W0|W2|L|A3|P|A4|O1|O2|O3|S> <8|32|128> [seal_order=<0|1>] [cull_join=<0|1>] [lower_draw] [fam2_rows] [draw_sites=<0|1>] [reader_proof=<0|1>] [setters] [preset_hook] [armed_ro_reads|refuse_armed] [site_timers] [legacy_reads] [witness_b] [w0_sync_cause=1] [clip_check] [clip_hooks] [clip_stamp] [clip_stamp_audit] [clip_stamp_diag] [viewport_hooks] [native_emit=2|4] [words_cmp] [member_ids] [c3_stop_trace] [oldcore_time=<match|timed>] [oldcore_fail=1] [view=<n>] | npass report | npass switch stream_receipts <0|1> | npass fault_shadow <0|1>";
+    "usage: npass reset | npass arm <X|A|H|E1|A2|K|K2|K2T|IA|N|IA2|U|F|R|TM|T|W|W0|W2|L|A3|P|A4|O1|O2|O3|S> <8|32|128> [seal_order=<0|1>] [cull_join=<0|1>] [lower_draw] [fam2_rows] [draw_sites=<0|1>] [reader_proof=<0|1>] [setters] [preset_hook] [armed_ro_reads|refuse_armed] [site_timers] [legacy_reads] [witness_b] [w0_sync_cause=1] [clip_check] [clip_hooks] [clip_stamp] [clip_stamp_audit] [clip_stamp_diag] [viewport_hooks] [native_emit=2|4] [words_cmp] [member_ids] [whole_pass] [c3_stop_trace] [oldcore_time=<match|timed>] [oldcore_fail=1] [view=<n>] | npass report | npass switch stream_receipts <0|1> | npass fault_shadow <0|1>";
 
 fn require_measurement() -> Result<(), &'static str> {
     if flightrec::measurement_owned_by(flightrec::MeasurementOwner::NativePass) {
@@ -1055,15 +1065,24 @@ pub(crate) fn report(explicit: bool) -> Result<(), &'static str> {
             Default::default()
         };
         let packet_tallies_complete = !packet_label(window.label) || super::packet::tallies_complete(window.epoch);
-        let wholepass_plain = matches!(window.label, "A" | "A2") && window.intervals == LONG_INTERVALS;
         let mut frame = wholepass::Frame::default();
-        let wholepass = window.wholepass.is_some() || wholepass_plain
-            && (window.options.view.is_some() || control.wholepass.is_some());
+        let wholepass = window.options.whole_pass;
         let mut result = window.render(eligible, entered, closed, packet_tallies_complete, submissions,
             wholepass.then_some(&mut frame));
         if wholepass {
+            let tsc_hz = window.wholepass.as_ref().map_or(0.0, |_| crate::hle::kernel::time::tsc_hz() as f64);
+            let capture = if identity_control(window.label) {
+                let edges = window.origin.and_then(|(sequence, ..)| {
+                    let first = sequence.checked_add(2)?;
+                    Some((first, first.checked_add(window.intervals as u64)?))
+                });
+                reader_cost::wholepass_capture(edges.filter(|_| packet_tallies_complete), window.options.site_timers, window.tsc_pair_ticks)
+            } else { Vec::new() };
             control.wholepass.get_or_insert_with(Default::default).report(&mut result, window.label, window.options.view,
-                window.wholepass.clone(), frame, flightrec::frequency_hz(), window.pair_ticks);
+                window.wholepass.clone(), frame, flightrec::frequency_hz(), window.pair_ticks, window.tsc_pair_ticks, tsc_hz, &capture);
+            wholepass::OLD_DRAW_ARMED.store(false, Ordering::Relaxed);
+        } else {
+            control.wholepass = None;
         }
         super::setters::render_streamout_cost(&mut result, window.label, window.epoch);
         let scored = (LAST.load(Ordering::Relaxed) != 0 && flightrec::accepted_sequence() >= LAST.load(Ordering::Relaxed))
@@ -1865,114 +1884,146 @@ mod tests {
 }
 
 mod wholepass_report {
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, BTreeSet};
     use std::fmt::Write;
     use std::sync::{Arc, atomic::Ordering};
 
-    use super::super::direct::counts::{C2_PHASES, C2Phase};
-    use super::wholepass::{Event, Frame, MemberId, Recorder, Settled, Side, WindowData, per, view_field};
+    use super::super::direct::counts::C2_PHASES;
+    use super::wholepass::{Event, Frame, MemberId, PassId, Recorder, Settled, Setup, Side, WindowData, field, per, view_field};
 
     #[derive(Default)]
-    struct NativeCost {
+    struct NativePass {
         parts: u64,
         members: u64,
-        ticks: [f64; C2_PHASES.len()],
-        setups: [f64; 4],
-        passes: usize,
+        phases: [f64; C2_PHASES.len()],
+        setup: [f64; 4],
+        setup_available: bool,
         waited: u64,
         wait: f64,
-        largest: f64,
-        timer_overhead: f64,
-        refused_capture: u64,
-        refused_preflight: u64,
+        overhead: f64,
         bad: bool,
     }
 
-    impl NativeCost {
-        fn collect(data: &WindowData) -> Self {
-            let mut cost = Self::default();
-            let mut threads = BTreeMap::<_, f64>::new();
-            let mut setups = data.setups();
-            let owned = data.owned();
-            let pair = data.pair;
-            for event in data.events() {
-                match event {
-                    Event::Owned { members, price, .. } => {
-                        cost.bad |= price.pairs[C2Phase::Issue as usize] == 0;
-                        cost.parts += 1;
-                        cost.members += u64::from(members);
-                        cost.waited += price.waited_parts;
-                        cost.wait += (price.wait_ticks as f64 - price.wait_pairs as f64 * pair).max(0.0);
-                        for (i, sum) in cost.ticks.iter_mut().enumerate() {
-                            let overhead = price.pairs[i] as f64 * pair;
-                            let net = (price.ticks[i] as f64 - overhead).max(0.0);
-                            cost.timer_overhead += overhead;
-                            *sum += net;
-                            *threads.entry(price.thread).or_default() += net;
-                        }
-                    }
-                    Event::Refused { capture, preflight } => {
-                        cost.refused_capture += capture;
-                        cost.refused_preflight += preflight;
-                    }
-                    _ => {}
-                }
-            }
-            for (&pass, &(_, expected, consistent)) in &owned {
-                let Some(setup) = setups.remove(&pass) else { cost.bad = true; continue; };
-                cost.bad |= !consistent || !setup.matches(expected);
-                cost.passes += 1;
-                cost.timer_overhead += setup.pairs.iter().sum::<u64>() as f64 * pair;
-                for (sum, net) in cost.setups.iter_mut().zip(setup.net(pair)) { *sum += net; }
-            }
-            // Each setup belongs to the thread that actually recorded the operation.
-            for event in data.events() {
-                if let Event::Setup { pass, ticks: Some(ticks), thread, .. } = event {
-                    if owned.contains_key(&pass) {
-                        *threads.entry(thread).or_default() += (ticks as f64 - pair).max(0.0);
+    impl NativePass {
+        fn phases_us(&self) -> f64 { self.phases.iter().sum() }
+        fn total_us(&self) -> f64 { self.phases_us() + self.setup.iter().sum::<f64>() }
+    }
+
+    fn keyed_row(out: &mut String, label: &str, data: &WindowData, pass: PassId, side: &str,
+        members: u64, setup: Option<f64>, draw: Option<f64>, wait: Option<f64>, total: Option<f64>,
+    ) {
+        let _ = writeln!(out, "NPASS D1_PASS_COST label={label} view={} pass_id={pass} side={side} members={members} setup_available={} draw_us={} setup_us={} sync_wait_us={} total_us={}",
+            view_field(data.recorder.view), u8::from(setup.is_some()), field(draw), field(setup), field(wait), field(total));
+    }
+
+    fn native_cost(out: &mut String, label: &str, data: &WindowData, hz: u64, retained: usize) -> Option<(f64, f64, f64)> {
+        let mut passes = BTreeMap::<_, NativePass>::new();
+        let mut threads = BTreeMap::<_, f64>::new();
+        let mut refused = (None::<u64>, None::<u64>);
+        let mut refused_bad = [false; 2];
+        let scale = 1e6 / hz as f64;
+        let qpc_valid = hz > 0 && data.pair.is_finite() && data.pair > 0.0;
+        let tsc = data.tsc_scale();
+        let owned = data.owned();
+        let submitted = data.submitted();
+        let mut setups = data.setups();
+        for event in data.events() {
+            match event {
+                Event::Owned { pass, members, price, .. } => {
+                    let row = passes.entry(pass).or_default();
+                    row.parts += 1;
+                    row.members += u64::from(members);
+                    row.bad |= !price.complete();
+                    row.waited += price.waited_parts;
+                    row.wait += (price.wait_ticks as f64 - price.wait_pairs as f64 * data.pair).max(0.0) * scale;
+                    for (i, sum) in row.phases.iter_mut().enumerate() {
+                        let overhead = price.pairs[i] as f64 * data.pair;
+                        let net = (price.ticks[i] as f64 - overhead).max(0.0) * scale;
+                        row.overhead += overhead * scale;
+                        *sum += net;
+                        *threads.entry(price.thread).or_default() += net;
                     }
                 }
-            }
-            if data.recorder.records_members() {
-                let mut native = BTreeMap::<_, u64>::new();
-                for row in data.members() {
-                    if row.side == Side::Native { *native.entry(row.member.id.pass).or_default() += 1; }
-                    else if owned.contains_key(&row.member.id.pass) { cost.bad = true; }
+                Event::Refused { capture, preflight } => {
+                    refused_bad[0] |= capture.is_none();
+                    refused_bad[1] |= preflight.is_none();
+                    if let Some(ticks) = capture { *refused.0.get_or_insert(0) += ticks; }
+                    if let Some(ticks) = preflight { *refused.1.get_or_insert(0) += ticks; }
                 }
-                cost.bad |= native.len() != owned.len()
-                    || owned.iter().any(|(pass, &(members, _, _))| native.get(pass) != Some(&members));
+                _ => {}
             }
-            cost.bad |= !setups.is_empty() || data.dropped() != 0
-                || !pair.is_finite() || pair <= 0.0;
-            cost.largest = threads.values().copied().fold(0.0, f64::max);
-            cost
+        }
+        for event in data.events() {
+            if let Event::Setup { pass, ticks: Some(ticks), thread, .. } = event
+                && owned.contains_key(&pass) && let Some(tsc) = tsc
+            {
+                *threads.entry(thread).or_default() += (ticks as f64 - data.tsc_pair).max(0.0) * tsc;
+            }
         }
 
-        fn total(&self) -> f64 { self.ticks.iter().chain(&self.setups).sum() }
-
-        fn render(&self, data: &WindowData, label: &str, hz: u64, retained: usize) -> String {
-            let mut out = String::new();
-            let view = view_field(data.recorder.view);
-            let flips = data.frame.flips as u64;
-            let scale = if hz == 0 { 0.0 } else { 1e6 / hz as f64 };
-            let total = self.total() * scale;
-            let wait = self.wait * scale;
-            let status = if self.members == 0 { "HOLD" }
-                else if self.bad || !data.frame.complete || hz == 0 { "NOT_RUN" } else { "OK" };
-            let _ = write!(out, "NPASS NATIVE_COST label={label} view={view} flips={flips} owned_parts={} owned_members={} status={status} c2_us_per_member={:.3} c2_us_per_flip={:.3}",
-                self.parts, self.members, per(total, self.members), per(total, flips));
-            for (name, ticks) in C2_PHASES.into_iter().zip(self.ticks) {
-                let _ = write!(out, " {name}_us={:.3}", ticks * scale);
+        let mut all = NativePass::default();
+        let mut setup_passes = 0;
+        let identities_valid = !data.recorder.records_members() || data.identities_complete();
+        let mut bad = !data.complete() || !qpc_valid || tsc.is_none()
+            || !identities_valid
+            || submitted.iter().any(|(pass, &(_, native))| native > 0 && !owned.contains_key(pass));
+        for (&pass, row) in &mut passes {
+            let (_, expected, consistent) = owned[&pass];
+            let setup = setups.remove(&pass);
+            if let (Some(setup), Some(tsc)) = (setup, tsc) {
+                row.setup_available = setup.matches(expected) && consistent && data.complete();
+                row.setup = setup.net(data.tsc_pair).map(|ticks| ticks * tsc);
+                row.overhead += setup.pairs.iter().sum::<u64>() as f64 * data.tsc_pair * tsc;
             }
-            let [begin, clear, fused, close] = self.setups.map(|ticks| ticks * scale);
-            let high = data.recorder.memory_high.load(Ordering::Relaxed);
-            let storage = data.recorder.storage_bytes() + retained;
-            let _ = writeln!(out, " setup_passes={} setup_us={:.3} setup_begin_us={begin:.3} setup_clear_us={clear:.3} setup_fused_us={fused:.3} setup_close_us={close:.3} sync_waited_parts={} sync_wait_us={wait:.3} sync_wait_us_per_member={:.3} largest_thread_us={:.3} timer_pair_overhead_us={:.3} refused_capture_us={:.3} refused_preflight_us={:.3} working_high_water_bytes={} memory_high_water_bytes={} recorder_bytes={} dropped={}",
-                self.passes, begin + clear + fused + close, self.waited, per(wait, self.members), per(self.largest * scale, flips),
-                self.timer_overhead * scale, self.refused_capture as f64 * scale, self.refused_preflight as f64 * scale,
-                high, high.saturating_add(storage), storage, data.dropped());
-            out
+            row.bad |= submitted.get(&pass) != Some(&(0, row.members));
+            let phases_proved = !row.bad && data.complete() && qpc_valid
+                && identities_valid;
+            let setup = row.setup_available.then(|| row.setup.iter().sum());
+            keyed_row(out, label, data, pass, "native", row.members, setup,
+                phases_proved.then(|| row.phases_us()), phases_proved.then_some(row.wait),
+                (phases_proved && setup.is_some()).then(|| row.total_us()));
+
+            bad |= !row.setup_available || row.bad;
+            setup_passes += usize::from(row.setup_available);
+            all.parts += row.parts;
+            all.members += row.members;
+            all.waited += row.waited;
+            all.wait += row.wait;
+            all.overhead += row.overhead;
+            for (sum, net) in all.phases.iter_mut().zip(row.phases) { *sum += net; }
+            for (sum, net) in all.setup.iter_mut().zip(row.setup) { *sum += net; }
         }
+        bad |= !setups.is_empty();
+        let status = if all.members == 0 { "HOLD" } else if bad { "NOT_RUN" } else { "OK" };
+        let ok = status == "OK";
+        let flips = data.frame.flips as u64;
+        let price = |n| field(ok.then_some(n));
+        let total = all.total_us();
+        let mut line = String::new();
+        let _ = write!(line, "NPASS NATIVE_COST label={label} view={} flips={flips} owned_parts={} owned_members={} status={status} c2_us_per_member={} c2_us_per_flip={}",
+            view_field(data.recorder.view), all.parts, all.members, price(per(total, all.members)), price(per(total, flips)));
+        for (name, us) in C2_PHASES.into_iter().zip(all.phases) {
+            let _ = write!(line, " {name}_us={}", price(us));
+        }
+        let [begin, clear, fused, close] = all.setup;
+        let high = data.recorder.memory_high.load(Ordering::Relaxed).checked_sub(1);
+        let storage = data.recorder.storage_bytes() + retained;
+        let memory = |bytes: Option<usize>| bytes.filter(|_| ok).map_or_else(|| "unavailable".into(), |n| n.to_string());
+        let refusal = |ticks: Option<u64>, bad: bool| field(ticks.filter(|_| ok && !bad).map(|ticks| ticks as f64 * scale));
+        let waited = memory(Some(all.waited as usize));
+        let largest = threads.values().copied().reduce(f64::max);
+        let _ = writeln!(line, " setup_passes={setup_passes} setup_available={} setup_us={} setup_begin_us={} setup_clear_us={} setup_fused_us={} setup_close_us={} sync_waited_parts={waited} sync_wait_us={} sync_wait_us_per_member={} largest_thread_us={} timer_pair_overhead_us={} refused_capture_us={} refused_preflight_us={} working_high_water_bytes={} memory_high_water_bytes={} recorder_bytes={storage} dropped={}",
+            u8::from(ok), price(begin + clear + fused + close), price(begin), price(clear), price(fused), price(close),
+            price(all.wait), price(per(all.wait, all.members)), field(largest.filter(|_| ok).map(|us| per(us, flips))),
+            price(all.overhead), refusal(refused.0, refused_bad[0]), refusal(refused.1, refused_bad[1]),
+            memory(high), memory(high.and_then(|bytes| bytes.checked_add(storage))), data.dropped());
+        if let Some(start) = out.find("NPASS NATIVE_COST ") {
+            let len = out[start..].find('\n').map_or(out.len() - start, |end| end + 1);
+            out.replace_range(start..start + len, &line);
+        } else {
+            out.push_str(&line);
+        }
+        ok.then(|| (per(all.phases_us(), all.members), per(total, all.members), per(all.wait, all.members)))
     }
 
     #[derive(Default)]
@@ -2000,47 +2051,39 @@ mod wholepass_report {
         members
     }
 
-    #[derive(Default)]
-    struct OldTime {
-        members: u64,
-        gross_draw: u64,
-        wait: u64,
-        setup: f64,
-        missing: u64,
+    fn old_setup_us(data: &WindowData, setup: Option<&Setup>, expected: Option<super::wholepass::SetupExpected>) -> Option<f64> {
+        let (setup, expected, scale) = (setup?, expected?, data.tsc_scale()?);
+        (data.complete() && setup.matches(expected)).then(|| setup.ticks.iter().sum::<u64>() as f64 * scale)
     }
 
-    impl OldTime {
-        fn member(&mut self, row: Settled) {
-            self.members += 1;
-            if let (Side::Old, Some((ticks, wait))) = (row.side, row.member.old_ticks()) {
-                self.gross_draw += ticks;
-                self.wait += wait;
-            } else {
-                self.missing += 1;
-            }
+    pub(super) fn old_supplement(out: &mut String, label: &str, data: &WindowData, _hz: u64) {
+        let by_pass = data.old_draw_by_pass(|_| true);
+        let (members, draw, wait, missing) = by_pass.values().fold((0, 0, 0, 0), |a, b| {
+            (a.0 + b.0, a.1 + b.1, a.2 + b.2, a.3 + b.3)
+        });
+        let verified = data.identities_complete() && members != 0;
+        let scale = data.tsc_scale().filter(|_| verified && missing == 0);
+        let setups = data.setups();
+        let expected = data.expected_setups();
+        let submitted = data.submitted();
+        let mut total_setup = verified.then_some(0.0)
+            .filter(|_| setups.len() == submitted.len() && expected.len() == submitted.len());
+        for (pass, (old, native)) in submitted {
+            let (count, draw, wait, missing) = by_pass.get(&pass).copied().unwrap_or_default();
+            let draw_scale = data.tsc_scale().filter(|_| verified && native == 0 && count == old && missing == 0);
+            let setup = old_setup_us(data, setups.get(&pass), expected.get(&pass).copied().flatten());
+            total_setup = total_setup.zip(setup).map(|(sum, setup)| sum + setup);
+            let draw = draw_scale.map(|us| draw as f64 * us);
+            let wait = draw_scale.map(|us| wait as f64 * us);
+            keyed_row(out, label, data, pass, "old", count, setup, draw, wait,
+                draw.zip(setup).map(|(draw, setup)| draw + setup));
         }
-
-        fn us_per_member(&self, hz: u64) -> Option<(f64, f64)> {
-            if self.members == 0 || self.missing != 0 || hz == 0 { return None; }
-            let scale = 1e6 / hz as f64 / self.members as f64;
-            Some(((self.gross_draw as f64 + self.setup) * scale, self.wait as f64 * scale))
-        }
-    }
-
-    fn field(value: Option<f64>) -> String { value.map_or_else(|| "unavailable".into(), |value| format!("{value:.3}")) }
-
-    pub(super) fn old_supplement(out: &mut String, label: &str, data: &WindowData, hz: u64) {
-        let mut raw = OldTime::default();
-        for row in data.members() { raw.member(row); }
-        for setup in data.setups().into_values() {
-            raw.setup += setup.ticks.iter().sum::<u64>() as f64;
-            raw.missing += u64::from(setup.bad);
-        }
-        let values = raw.us_per_member(hz);
-        let scale = if hz == 0 { 0.0 } else { 1e6 / hz as f64 };
-        let _ = writeln!(out, "NPASS D1_OLD_TIME_SUPPLEMENT label={label} view={} members={} draw_ticks={} wait_ticks={} setup_ticks={:.0} setup_us={:.3} old_member_us={} old_sync_wait_us={} unpriceable={} dropped={}",
-            view_field(data.recorder.view), raw.members, raw.gross_draw, raw.wait, raw.setup, raw.setup * scale,
-            field(values.map(|v| v.0)), field(values.map(|v| v.1)), raw.missing, data.dropped());
+        let integer = |ticks: u64| scale.map_or_else(|| "unavailable".into(), |_| ticks.to_string());
+        let _ = writeln!(out, "NPASS D1_OLD_TIME_SUPPLEMENT label={label} view={} members={members} draw_ticks={} wait_ticks={} setup_available={} setup_ticks={} setup_us={} old_member_us={} old_sync_wait_us={} unpriceable={missing} dropped={}",
+            view_field(data.recorder.view), integer(draw), integer(wait), u8::from(total_setup.is_some()),
+            total_setup.map_or_else(|| "unavailable".into(), |us| format!("{:.0}", us / data.tsc_scale().unwrap())),
+            field(total_setup), field(scale.map(|us| per(draw as f64 * us, members))),
+            field(scale.map(|us| per(wait as f64 * us, members))), data.dropped());
     }
 
     #[derive(Default)]
@@ -2048,12 +2091,17 @@ mod wholepass_report {
         pub(super) members: u64,
         pub(super) raw: Option<(f64, f64)>,
         pub(super) parity: bool,
+        pub(super) setup_us: f64,
         pub(super) ia_mean: Option<f64>,
         pub(super) ia_members_per_flip: f64,
         pub(super) thread_bound: Option<f64>,
     }
 
     pub(super) fn join_control(out: &mut String, label: &str, n: &WindowData, old: &WindowData, hz: u64) -> ControlCost {
+        join(out, "N", label, n, old, hz)
+    }
+
+    fn join(out: &mut String, label: &str, control: &str, n: &WindowData, old: &WindowData, hz: u64) -> ControlCost {
         let native = index(n);
         let old_rows = index(old);
         let owned = n.owned();
@@ -2063,12 +2111,12 @@ mod wholepass_report {
             dropped: n.dropped() + old.dropped(),
             ..Default::default()
         };
-        let mut raw = OldTime::default();
+        let mut selected = BTreeSet::new();
         for (id, a) in &native {
             match (a, old_rows.get(id)) {
                 (Some(a), Some(Some(b))) if a.member.value == b.member.value => {
                     parity.matched += 1;
-                    if a.side == Side::Native && owned.contains_key(&id.pass) { raw.member(*b); }
+                    if a.side == Side::Native && owned.contains_key(&id.pass) { selected.insert(*id); }
                 }
                 (Some(_), Some(Some(_))) => { parity.unmatched += 1; parity.value_different += 1; }
                 (_, None) => parity.unmatched += 1,
@@ -2076,46 +2124,54 @@ mod wholepass_report {
             }
         }
         parity.unmatched += old_rows.keys().filter(|id| !native.contains_key(id)).count() as u64;
-        let mut setups = old.setups();
-        for (&pass, &(_, expected, _)) in &owned {
-            match setups.remove(&pass) {
-                Some(setup) if setup.matches(expected) => raw.setup += setup.ticks.iter().sum::<u64>() as f64,
-                _ => raw.missing += 1,
+        let proved = parity.proved() && n.identities_complete() && old.identities_complete()
+            && n.recorder.view.is_some() && n.recorder.view == old.recorder.view
+            && old.submitted().values().all(|&(_, native)| native == 0)
+            && (label != "U" || n.submitted().values().all(|&(_, native)| native == 0));
+        let (members, draw, wait, missing) = old.old_draw_totals(|id| selected.contains(&id));
+        let setups = old.setups();
+        let expected = old.expected_setups();
+        let setup_us = owned.iter().try_fold(0.0, |sum, (pass, &(_, required, consistent))| {
+            if !consistent || !expected.get(pass).copied().flatten().is_some_and(|seen| seen.bits() == required.bits()) {
+                return None;
             }
-        }
-        let _ = writeln!(out, "NPASS PARITY label=N vs={label} view={} matched={} unmatched={} ambiguous={} duplicate={} value_different={} dropped={} owned={}",
+            Some(sum + old_setup_us(old, setups.get(pass), Some(required))?)
+        });
+        let raw = old.tsc_scale().filter(|_| label == "N" && proved && members != 0 && missing == 0
+            && setup_us.is_some() && members == owned.values().map(|&(members, _, _)| members).sum::<u64>())
+            .map(|us| (per(draw as f64 * us, members), per(wait as f64 * us, members)));
+        let _ = writeln!(out, "NPASS PARITY label={label} vs={control} view={} matched={} unmatched={} ambiguous={} duplicate={} value_different={} dropped={} owned={members} complete={} old_member_us={} old_sync_wait_us={}",
             view_field(n.recorder.view), parity.matched, parity.unmatched, parity.ambiguous, parity.duplicate,
-            parity.value_different, parity.dropped, raw.members);
-        let members = old.members().count() as u64;
+            parity.value_different, parity.dropped, u8::from(proved), field(raw.map(|v| v.0)), field(raw.map(|v| v.1)));
         ControlCost {
-            members: raw.members,
-            raw: raw.us_per_member(hz),
-            parity: parity.proved() && n.frame.complete && old.frame.complete,
-            ia_mean: old.frame.mean_us(hz),
-            ia_members_per_flip: per(members as f64, old.frame.flips as u64),
-            thread_bound: old.thread_bound(members, hz),
+            members, raw, parity: proved, setup_us: per(setup_us.unwrap_or(0.0), members), ia_mean: old.frame.mean_us(hz),
+            ia_members_per_flip: per(old.members().count() as f64, old.frame.flips as u64),
+            thread_bound: old.thread_bound,
         }
     }
 
     pub(super) fn frame_bound(a: Option<f64>, ia: Option<f64>, a2: Option<f64>, members_per_flip: f64) -> Option<f64> {
         let (a, ia, a2) = (a?, ia?, a2?);
-        (members_per_flip > 0.0).then(|| (ia - a.min(a2) + (a - a2).abs()).max(0.0) / members_per_flip)
+        (members_per_flip > 0.0).then(|| ((ia - a.min(a2)).max(0.0) + (a - a2).abs()) / members_per_flip)
     }
 
     impl ControlCost {
-        pub(super) fn render(&self, out: &mut String, label: &str, view: u32, a: Option<f64>, a2: Option<f64>, native: Option<(f64, f64)>) -> &'static str {
+        pub(super) fn render(&self, out: &mut String, label: &str, view: u32, a: Option<f64>, a2: Option<f64>, native: Option<(f64, f64, f64)>) -> &'static str {
             let frame = frame_bound(a, self.ia_mean, a2, self.ia_members_per_flip);
             let bound = frame.zip(self.thread_bound).map(|(f, t)| f.max(t).max(0.0));
             let corrected = self.raw.zip(bound).filter(|_| self.parity)
-                .map(|((raw, wait), bound)| ((raw - bound).max(0.0), (wait - bound).max(0.0)));
+                .map(|((raw, wait), bound)| ((raw - bound).max(0.0), (wait - bound).max(0.0),
+                    (raw + self.setup_us - bound).max(0.0)));
             let status = if bound.is_none() { "NOT_RUN" }
                 else if !self.parity || self.members == 0 { "HOLD" }
-                else if let Some(((cost, wait), (n_cost, n_wait))) = corrected.zip(native) {
-                    if n_cost < cost && n_wait <= wait { "PASS" } else { "FAIL" }
+                else if let Some(((draw, wait, cost), (n_draw, n_cost, n_wait))) = corrected.zip(native) {
+                    if n_draw < draw && n_cost < cost && n_wait <= wait { "PASS" } else { "FAIL" }
                 } else { "NOT_RUN" };
-            let _ = writeln!(out, "NPASS D1_OLD_COST label={label} view={view} members={} status={status} old_member_us={} old_sync_wait_us={} bound_frame_us={} bound_thread_us={} bound_us={} old_member_us_corr={} old_sync_wait_us_corr={}",
-                self.members, field(self.raw.map(|v| v.0)), field(self.raw.map(|v| v.1)), field(frame), field(self.thread_bound),
-                field(bound), field(corrected.map(|v| v.0)), field(corrected.map(|v| v.1)));
+            let price = |value: Option<f64>| field(value.filter(|_| matches!(status, "PASS" | "FAIL")));
+            let _ = writeln!(out, "NPASS D1_OLD_COST label={label} view={view} members={} status={status} old_member_us={} old_sync_wait_us={} bound_frame_us={} bound_thread_us={} bound_us={} old_member_us_corr={} old_sync_wait_us_corr={} old_setup_us_per_member={} old_total_us_corr={}",
+                self.members, price(self.raw.map(|v| v.0)), price(self.raw.map(|v| v.1)), price(frame), price(self.thread_bound),
+                price(bound), price(corrected.map(|v| v.0)), price(corrected.map(|v| v.1)),
+                price(self.raw.map(|_| self.setup_us)), price(corrected.map(|v| v.2)));
             status
         }
     }
@@ -2124,87 +2180,70 @@ mod wholepass_report {
     pub(super) struct Proof {
         baseline: Option<(u32, Option<f64>)>,
         ia: Option<WindowData>,
-        saw_ia2: bool,
         n: Option<WindowData>,
-        native: Option<(f64, f64)>,
+        native: Option<(f64, f64, f64)>,
         bounds: Option<[ControlCost; 2]>,
+        ia2: Option<WindowData>,
+        expected: Option<&'static str>,
+        entered: bool,
     }
 
     impl Proof {
         pub(super) fn report(&mut self, out: &mut String, label: &str, view: Option<u32>,
-            recorder: Option<Arc<Recorder>>, frame: Frame, hz: u64, pair: f64,
+            recorder: Option<Arc<Recorder>>, frame: Frame, hz: u64, pair: f64, tsc_pair: f64, tsc_hz: f64,
+            capture: &[super::reader_cost::CaptureGroup],
         ) {
+            if label == "A" {
+                *self = Self { baseline: view.map(|view| (view, frame.mean_us(hz))), expected: Some("IA"), ..Default::default() };
+                return;
+            }
+            let same_view = self.baseline.is_some_and(|(v, _)| Some(v) == view);
+            let ordered = same_view && self.expected == Some(label);
+            self.expected = if ordered {
+                match label { "IA" => Some("N"), "N" => Some("IA2"), "IA2" => Some("A2"), "A2" => Some("U"), _ => None }
+            } else { None };
+
             let Some(recorder) = recorder else {
-                if label == "A" {
-                    *self = Self { baseline: view.map(|view| (view, frame.mean_us(hz))), ..Default::default() };
-                } else if label == "A2" {
-                    let baseline = self.baseline.take();
-                    let proof_armed = self.bounds.is_some() || self.ia.is_some() || self.n.is_some() || self.saw_ia2;
-                    if !proof_armed {
-                        *self = Self::default();
-                        return;
-                    }
-                    let reported_view = view;
-                    let view = baseline.map(|(view, _)| view).or(view).unwrap_or(0);
-                    let a = baseline.and_then(|(_, mean)| mean);
-                    let a2 = frame.mean_us(hz).filter(|_| baseline.is_some_and(|(v, _)| v == view)
-                        && Some(view) == reported_view);
+                if label == "A2" && (self.entered || ordered) {
+                    let scored_view = view.unwrap_or(0);
+                    let a = self.baseline.and_then(|(_, mean)| mean).filter(|_| ordered);
+                    let a2 = frame.mean_us(hz).filter(|_| ordered);
                     let [ia, ia2] = self.bounds.take().unwrap_or_default();
-                    let left = ia.render(out, "IA", view, a, a2, self.native);
-                    let right = ia2.render(out, "IA2", view, a, a2, self.native);
+                    let left = ia.render(out, "IA", scored_view, a, a2, self.native);
+                    let right = ia2.render(out, "IA2", scored_view, a, a2, self.native);
                     let status = if left == "FAIL" || right == "FAIL" { "FAIL" }
                         else if left == "NOT_RUN" || right == "NOT_RUN" { "NOT_RUN" }
                         else if left == "HOLD" || right == "HOLD" { "HOLD" } else { "PASS" };
-                    let _ = writeln!(out, "NPASS D1_COST label=N view={view} status={status} ia={left} ia2={right}");
-                    *self = Self::default();
+                    let _ = writeln!(out, "NPASS D1_COST label=N view={scored_view} status={status} ia={left} ia2={right}");
+                    self.entered = false;
                 }
                 return;
             };
+
             let drained = recorder.seal();
-            let data = WindowData { recorder, frame, pair, drained };
+            let mut data = WindowData { recorder, frame, pair, tsc_pair, tsc_hz, drained, thread_bound: None };
+            self.entered |= matches!(label, "IA" | "N" | "IA2");
             data.member_row(out, label);
-            data.identity_cost_row(out, label, hz);
+            data.thread_bound = data.group_cost_rows(out, label, capture);
             if data.recorder.side == Side::Native {
-                let cost = NativeCost::collect(&data);
                 let retained = self.ia.as_ref().map_or(0, |ia| ia.recorder.storage_bytes());
-                // Replace the old window's row in place. C2_PRICE and the other existing rows stay byte-identical.
-                let row = cost.render(&data, label, hz, retained);
-                if let Some(start) = out.find("NPASS NATIVE_COST ") {
-                    let len = out[start..].find('\n').map_or(out.len() - start, |end| end + 1);
-                    out.replace_range(start..start + len, &row);
-                } else {
-                    out.push_str(&row);
-                }
-                if label == "N" && data.recorder.records_members() {
-                    self.native = None;
-                    if !cost.bad && frame.complete && cost.members > 0 && hz > 0 {
-                        let scale = 1e6 / hz as f64 / cost.members as f64;
-                        self.native = Some((cost.total() * scale, cost.wait * scale));
-                    }
+                let price = native_cost(out, label, &data, hz, retained);
+                if label == "N" && ordered {
+                    self.native = price;
                     self.n = Some(data);
                 }
             } else if matches!(label, "IA" | "IA2") {
                 old_supplement(out, label, &data, hz);
-                match label {
-                    "IA" => {
-                        self.ia = Some(data);
-                        self.n = None;
-                        self.native = None;
-                        self.bounds = None;
-                        self.saw_ia2 = false;
+                if label == "IA" && ordered {
+                    self.ia = Some(data);
+                } else if label == "IA2" && ordered {
+                    if let (Some(ia), Some(n)) = (self.ia.take(), self.n.take()) {
+                        self.bounds = Some([join_control(out, "IA", &n, &ia, hz), join_control(out, "IA2", &n, &data, hz)]);
                     }
-                    "IA2" => {
-                        self.saw_ia2 = true;
-                        self.bounds = None;
-                        if let (Some(ia), Some(n)) = (self.ia.take(), self.n.take()) {
-                            if n.recorder.view == ia.recorder.view && n.recorder.view == data.recorder.view
-                               {
-                                self.bounds = Some([join_control(out, "IA", &n, &ia, hz), join_control(out, "IA2", &n, &data, hz)]);
-                            }
-                        }
-                    }
-                    _ => {}
+                    self.ia2 = Some(data);
                 }
+            } else if label == "U" && ordered && let Some(ia2) = self.ia2.take() {
+                join(out, "U", "IA2", &data, &ia2, hz);
             }
         }
     }

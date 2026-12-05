@@ -54,13 +54,19 @@ pub(super) fn join(parts: &[NativePart<'_>], old: [&[TimedMember]; 2]) -> [Bucke
             }
             let out = &mut buckets[index];
             out.owned += 1;
-            out.native += u64::from(member.ticks);
-            out.unpriceable += u64::from(member.id.pass != part.pass || member.wait_ticks > member.ticks);
+            if let Some((ticks, _)) = member.old_ticks().filter(|_| member.id.pass == part.pass) {
+                out.native += ticks;
+            } else {
+                out.unpriceable += 1;
+            }
             for (i, rows) in old.iter().enumerate() {
                 match rows.get(&member.id) {
                     Some(Some(found)) if found.value == member.value => {
-                        out.old[i] += u64::from(found.ticks);
-                        out.unpriceable += u64::from(found.wait_ticks > found.ticks);
+                        if let Some((ticks, _)) = found.old_ticks() {
+                            out.old[i] += ticks;
+                        } else {
+                            out.unpriceable += 1;
+                        }
                     }
                     Some(None) => out.ambiguous[i] += 1,
                     _ => out.unmatched[i] += 1,

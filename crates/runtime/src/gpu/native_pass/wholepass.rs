@@ -2,18 +2,104 @@
 #![allow(dead_code)] // The whole-pass integration supplies the CP and executor call sites.
 
 use std::cell::{RefCell, UnsafeCell};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 use std::mem::MaybeUninit;
-use std::sync::{Arc, atomic::{AtomicU8, AtomicUsize, Ordering}};
+use std::sync::{Arc, atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering}};
 use std::time::Duration;
 
-use crate::gpu::flightrec;
 use crate::gpu::native_pass::direct::counts::WholePassPrice;
 
 const MEMBER_CAP: usize = 131_072;
 const EVENT_CAP: usize = 16_384;
 const BLOCK: usize = 64;
+const SHARED_DRAW: u32 = u32::MAX;
+const MISSING_DRAW: u32 = u32::MAX - 1;
+
+#[inline]
+fn tsc() -> u64 {
+    use std::arch::x86_64::{_mm_lfence, _rdtsc};
+    unsafe {
+        _mm_lfence();
+        let value = _rdtsc();
+        _mm_lfence();
+        value
+    }
+}
+
+pub(super) static OLD_DRAW_ARMED: AtomicBool = AtomicBool::new(false);
+
+thread_local! {
+    static OLD_DRAW: RefCell<Option<OldDraw>> = const { RefCell::new(None) };
+}
+
+struct OldDraw {
+    pass: PassId,
+    at: u64,
+    timer: Option<DrawTimer>,
+    timing: Option<DrawTiming>,
+}
+
+/// Installed by the checked old route for one DRAW on its issuing thread.
+pub(in crate::gpu) struct OldDrawScope;
+
+impl Drop for OldDrawScope {
+    fn drop(&mut self) {
+        OLD_DRAW.with_borrow_mut(|slot| { slot.take(); });
+    }
+}
+
+/// The CP enters this after old capture. Drop closes every exit from the arm.
+pub(in crate::gpu) struct OldDrawArm;
+
+pub(in crate::gpu) fn enter_old_draw(at: u64) -> Option<OldDrawArm> {
+    if !OLD_DRAW_ARMED.load(Ordering::Relaxed) { return None; }
+    OLD_DRAW.with_borrow_mut(|slot| {
+        let draw = slot.as_mut()?;
+        if draw.at != at || draw.timer.is_some() || draw.timing.is_some() { return None; }
+        draw.timer = Some(DrawTimer::at(draw.pass, tsc()));
+        Some(OldDrawArm)
+    })
+}
+
+impl Drop for OldDrawArm {
+    fn drop(&mut self) {
+        OLD_DRAW.with_borrow_mut(|slot| {
+            if let Some(draw) = slot.as_mut() && let Some(timer) = draw.timer.take() {
+                draw.timing = Some(timer.finish_at(tsc()));
+            }
+        });
+    }
+}
+
+/// Bracket each actual stage sync. The startup gate must guard this call.
+pub(in crate::gpu) fn old_stage_wait<T>(action: impl FnOnce() -> T) -> T {
+    if !OLD_DRAW_ARMED.load(Ordering::Relaxed) { return action(); }
+    let excluded = OLD_DRAW.with_borrow(|slot| Some(slot.as_ref()?.timer.as_ref()?.excluded));
+    let Some(excluded) = excluded else { return action(); };
+    let start = tsc();
+    let result = action();
+    let end = tsc();
+    OLD_DRAW.with_borrow_mut(|slot| {
+        if let Some(timer) = slot.as_mut().and_then(|draw| draw.timer.as_mut()) {
+            if let Some(excluded) = timer.excluded.checked_sub(excluded) {
+                timer.add_wait(start, end, excluded);
+            } else {
+                timer.valid = false;
+            }
+        }
+    });
+    result
+}
+
+pub(in crate::gpu) fn old_stage_wait_not_applicable() {
+    if !OLD_DRAW_ARMED.load(Ordering::Relaxed) { return; }
+    OLD_DRAW.with_borrow_mut(|slot| {
+        if let Some(timer) = slot.as_mut().and_then(|draw| draw.timer.as_mut()) {
+            timer.no_wait = true;
+        }
+    });
+}
 const SEALED: usize = 1 << (usize::BITS - 1);
 static NEXT_RECORDER: AtomicUsize = AtomicUsize::new(1);
 
@@ -38,6 +124,12 @@ pub(in crate::gpu) struct PassId {
     submission: u32,
     buffer: u32,
     occurrence: u32,
+}
+
+impl std::fmt::Display for PassId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}:{}:{}:{}:{}", self.view, self.flip, self.submission, self.buffer, self.occurrence)
+    }
 }
 
 impl PassId {
@@ -69,8 +161,8 @@ pub(in crate::gpu) struct TimedMember {
 }
 
 impl TimedMember {
-    pub(super) fn old_ticks(self) -> Option<(u64, u64)> {
-        (self.wait_ticks <= self.ticks).then_some((self.ticks.into(), self.wait_ticks.into()))
+    pub(in crate::gpu::native_pass) fn old_ticks(self) -> Option<(u64, u64)> {
+        (self.wait_ticks < MISSING_DRAW && self.wait_ticks <= self.ticks).then_some((self.ticks.into(), self.wait_ticks.into()))
     }
 }
 
@@ -110,25 +202,20 @@ pub(in crate::gpu) struct DrawTimer {
     excluded: u64,
     last_setup_end: u64,
     wait_pairs: u64,
+    no_wait: bool,
     valid: bool,
 }
 
 impl DrawTimer {
     fn at(pass: PassId, start: u64) -> Self {
-        Self { pass, start, wait: 0, excluded: 0, last_setup_end: start, wait_pairs: 0, valid: true }
+        Self { pass, start, wait: 0, excluded: 0, last_setup_end: start, wait_pairs: 0, no_wait: false, valid: true }
     }
 
-    /// Wrap each actual sync_stage call, including calls that return without blocking.
-    pub(in crate::gpu) fn stage_wait<T>(&mut self, action: impl FnOnce() -> T) -> T {
-        let start = flightrec::now();
-        let value = action();
-        self.add_wait(start, flightrec::now());
-        value
-    }
-
-    fn add_wait(&mut self, start: u64, end: u64) {
+    fn add_wait(&mut self, start: u64, end: u64, excluded: u64) {
         self.wait_pairs += 1;
-        match end.checked_sub(start).and_then(|elapsed| self.wait.checked_add(elapsed)) {
+        match end.checked_sub(start).and_then(|elapsed| elapsed.checked_sub(excluded))
+            .and_then(|elapsed| self.wait.checked_add(elapsed))
+        {
             Some(wait) => self.wait = wait,
             None => self.valid = false,
         }
@@ -136,7 +223,7 @@ impl DrawTimer {
 
     fn exclude_setup(&mut self, setup: SetupTimer, end: u64) {
         let start = setup.start.max(self.start);
-        if start < self.last_setup_end || end < start {
+        if setup.pass != self.pass || start < self.last_setup_end || end < start {
             self.valid = false;
             return;
         }
@@ -146,31 +233,48 @@ impl DrawTimer {
 
     fn ticks_at(&self, end: u64) -> Option<(u32, u32)> {
         let ticks = end.checked_sub(self.start)?.checked_sub(self.excluded)?;
-        if !self.valid || self.wait > ticks { return None; }
+        if !self.valid || self.wait > ticks || self.no_wait == (self.wait_pairs != 0)
+            || self.wait >= u64::from(MISSING_DRAW)
+        { return None; }
         Some((ticks.try_into().ok()?, self.wait.try_into().ok()?))
     }
 
-    /// Finish at the old DRAW arm's exit. Settlement can happen on another thread.
-    pub(in crate::gpu) fn finish(self, writer: &mut Writer) -> DrawTiming {
-        let end = flightrec::now();
-        writer.overhead.pairs += 1 + self.wait_pairs;
-        DrawTiming { pass: self.pass, ticks: self.ticks_at(end) }
+    fn finish_at(self, end: u64) -> DrawTiming {
+        DrawTiming { pass: self.pass, ticks: self.ticks_at(end), pairs: 1 + self.wait_pairs }
     }
 }
 
 pub(in crate::gpu) struct DrawTiming {
     pass: PassId,
     ticks: Option<(u32, u32)>,
+    pairs: u64,
+}
+
+#[derive(Clone, Copy)]
+pub(in crate::gpu) struct OldSample {
+    pass: PassId,
+    ticks: u32,
+    wait_ticks: u32,
 }
 
 impl DrawTiming {
-    /// A single old DRAW may issue several records in this pass. Attribute its
-    /// time once and propagate an invalid sample to every record it covered.
-    pub(in crate::gpu) fn submitted_members(self, count: u32) -> impl Iterator<Item = Self> {
-        (0..count).map(move |i| Self {
-            pass: self.pass,
-            ticks: if i == 0 { self.ticks } else { self.ticks.map(|_| (0, 0)) },
-        })
+    /// Copy this token to each submitted member. Partial groups cannot price.
+    pub(in crate::gpu) fn submitted_members(self, writer: &mut Writer, count: u32) -> Option<OldSample> {
+        writer.note_producer();
+        writer.extra_pairs += self.pairs;
+        let (ticks, wait_ticks) = self.ticks?;
+        if count == 0 || !writer.recorder.accepts(self.pass) { return None; }
+        if count == 1 { return Some(OldSample { pass: self.pass, ticks, wait_ticks }); }
+        let group = writer.recorder.next_group.fetch_add(1, Ordering::Relaxed).try_into().ok()?;
+        writer.event(Event::DrawGroup { pass: self.pass, group, count, ticks, wait_ticks });
+        Some(OldSample { pass: self.pass, ticks: group, wait_ticks: SHARED_DRAW })
+    }
+}
+
+impl OldDrawScope {
+    /// Finish after the CP's old arm has returned and before leaving this thread.
+    pub(in crate::gpu) fn finish(self) -> Option<DrawTiming> {
+        OLD_DRAW.with_borrow_mut(|slot| slot.as_mut()?.timing.take())
     }
 }
 
@@ -178,20 +282,21 @@ impl DrawTiming {
 pub(super) struct Settled { pub(super) member: TimedMember, pub(super) side: Side }
 
 #[derive(Clone, Copy, Default)]
-pub(super) struct Overhead {
-    identity: Option<u64>,
-    identity_pairs: u64,
-    identity_thread: Option<u32>,
-    capture: Option<u64>,
+struct Group {
+    ticks: u64,
     pairs: u64,
+    bad: bool,
 }
 
 #[derive(Clone, Copy)]
 pub(super) enum Event {
     Setup { pass: PassId, phase: SetupPhase, ticks: Option<u64>, thread: u32 },
     Owned { pass: PassId, members: u32, setup: SetupExpected, price: WholePassPrice },
-    Refused { capture: u64, preflight: u64 },
-    Overhead(Overhead),
+    Refused { capture: Option<u64>, preflight: Option<u64> },
+    ExpectedSetup { pass: PassId, setup: SetupExpected },
+    Submitted { pass: PassId, old: u32, native: u32 },
+    DrawGroup { pass: PassId, group: u32, count: u32, ticks: u32, wait_ticks: u32 },
+    Overhead { thread: u32, group: (u64, u64, bool), expected: Option<u64>, extra_pairs: u64 },
 }
 
 struct Slot<T: Copy>(UnsafeCell<MaybeUninit<T>>);
@@ -256,6 +361,7 @@ pub(in crate::gpu) struct Recorder {
     leases: AtomicUsize,
     dropped: AtomicUsize,
     pub(super) memory_high: AtomicUsize,
+    next_group: AtomicUsize,
 }
 
 impl Recorder {
@@ -267,7 +373,7 @@ impl Recorder {
     fn with_caps(epoch: u64, side: Side, view: Option<u32>, flips: usize, members: usize, events: usize) -> Arc<Self> {
         Arc::new(Self { epoch, tag: NEXT_RECORDER.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |tag| tag.checked_add(1))
                 .expect("whole-pass recorder generation exhausted"), side, view, flips, members: (members != 0).then(|| Table::new(members)),
-            events: Table::new(events), leases: 0.into(), dropped: 0.into(), memory_high: 0.into() })
+            events: Table::new(events), leases: 0.into(), dropped: 0.into(), memory_high: 0.into(), next_group: 0.into() })
     }
 
     #[allow(deprecated)] // fetch_update is available on the workspace Rust version.
@@ -278,7 +384,7 @@ impl Recorder {
             if cached.tag == self.tag { std::mem::take(cached) }
             else { Cursors { tag: self.tag, ..Default::default() } }
         });
-        Some(Writer { recorder: Arc::clone(self), cursors, overhead: Overhead::default() })
+        Some(Writer { recorder: Arc::clone(self), cursors, identity: Group::default(), expected: None, thread: None, extra_pairs: 0, appending: false })
     }
 
     pub(in crate::gpu) fn records_members(&self) -> bool { self.members.is_some() }
@@ -311,7 +417,11 @@ impl Recorder {
 pub(in crate::gpu) struct Writer {
     recorder: Arc<Recorder>,
     cursors: Cursors,
-    overhead: Overhead,
+    appending: bool,
+    identity: Group,
+    expected: Option<u64>,
+    thread: Option<u32>,
+    extra_pairs: u64,
 }
 
 impl Writer {
@@ -320,14 +430,24 @@ impl Writer {
     /// Mark missing checked identity, timing provenance, or an unrecordable settled execution.
     pub(in crate::gpu) fn drop_evidence(&self) { self.recorder.dropped.fetch_add(1, Ordering::Relaxed); }
 
-    /// Take the old DRAW timer only on an armed identity-control route.
-    pub(in crate::gpu) fn old_draw_begin(&self, pass: PassId) -> Option<DrawTimer> {
+    /// Arm one checked old DRAW. Its CP and executor seams run on this thread.
+    pub(in crate::gpu) fn old_draw_begin(&self, pass: PassId, at: u64) -> Option<OldDrawScope> {
         if self.recorder.side != Side::Old || !self.recorder.records_members() { return None; }
         if !self.recorder.accepts(pass) {
             self.drop_evidence();
             return None;
         }
-        Some(DrawTimer::at(pass, flightrec::now()))
+        OLD_DRAW.with_borrow_mut(|slot| {
+            if slot.is_some() { self.drop_evidence(); return None; }
+            *slot = Some(OldDraw { pass, at, timer: None, timing: None });
+            Some(OldDrawScope)
+        })
+    }
+
+    /// Declare the setup required by the checked pass record, even if a read is lost.
+    pub(in crate::gpu) fn expect_setup(&mut self, pass: PassId, setup: SetupExpected) {
+        if self.recorder.accepts(pass) { self.event(Event::ExpectedSetup { pass, setup }); }
+        else { self.drop_evidence(); }
     }
 
     /// Call only at the actual pass operation. Use BeginClear for a fused load-op clear.
@@ -337,57 +457,81 @@ impl Writer {
             self.drop_evidence();
             return None;
         }
-        Some(SetupTimer { pass, phase, start: flightrec::now() })
+        Some(SetupTimer { pass, phase, start: tsc() })
     }
 
     /// Supply the old DRAW timer only when this setup operation overlaps that DRAW.
     pub(in crate::gpu) fn pass_setup_end(&mut self, timer: SetupTimer, draw: Option<&mut DrawTimer>) {
-        let end = flightrec::now();
-        if let Some(draw) = draw { draw.exclude_setup(timer, end); }
-        if self.recorder.side == Side::Old { self.overhead.pairs += 1; }
+        let end = tsc();
+        if let Some(draw) = draw {
+            draw.exclude_setup(timer, end);
+        } else if self.recorder.side == Side::Old {
+            OLD_DRAW.with_borrow_mut(|slot| {
+                if let Some(draw) = slot.as_mut().and_then(|draw| draw.timer.as_mut()) {
+                    draw.exclude_setup(timer, end);
+                }
+            });
+        }
+        if self.recorder.side == Side::Old { self.extra_pairs += 1; }
         self.event(Event::Setup { pass: timer.pass, phase: timer.phase, ticks: end.checked_sub(timer.start),
             thread: unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() } });
     }
 
     /// Copy only submitted executions. Native windows include kept old executions too.
     pub(in crate::gpu) fn settled_member(
-        &mut self, id: MemberId, value: MemberValue, side: Side, old: Option<DrawTiming>,
+        &mut self, id: MemberId, value: MemberValue, side: Side, old: Option<OldSample>,
     ) {
-        let Some(table) = &self.recorder.members else { return; };
+        if !self.recorder.records_members() { return; }
         if !self.recorder.accepts(id.pass) {
             self.drop_evidence();
             return;
         }
         let (ticks, wait_ticks) = if self.recorder.side == Side::Old {
-            old.filter(|timing| timing.pass == id.pass).and_then(|timing| timing.ticks).unwrap_or((0, 1))
+            old.filter(|timing| timing.pass == id.pass).map(|timing| (timing.ticks, timing.wait_ticks)).unwrap_or((0, MISSING_DRAW))
         } else {
             (0, 0)
         };
+        if !self.appending { self.drop_evidence(); }
+        let table = self.recorder.members.as_ref().unwrap();
         table.append(&mut self.cursors.members, TimedMember { id, value, ticks, wait_ticks }, side as u8);
     }
 
-    /// Wrap the settled copy-out loop outside the existing scored timers.
-    pub(in crate::gpu) fn identity_append<T>(&mut self, append: impl FnOnce(&mut Self) -> T) -> T {
-        if !self.recorder.records_members() { return append(self); }
-        let start = flightrec::now();
+    fn note_producer(&mut self) {
         let thread = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
-        if self.overhead.identity_pairs == 0 { self.overhead.identity_thread = Some(thread); }
-        else if self.overhead.identity_thread != Some(thread) { self.overhead.identity_thread = None; }
+        if self.thread.is_some_and(|previous| previous != thread) { self.drop_evidence(); }
+        self.thread = Some(thread);
+    }
+
+    /// Wrap the submitted copy-out loop outside the existing scored timers.
+    pub(in crate::gpu) fn identity_append<T>(&mut self, append: impl FnOnce(&mut Self) -> T) -> T {
+        self.note_producer();
+        let start = tsc();
+        self.appending = true;
         let result = append(self);
-        let end = flightrec::now();
-        let totals = end.checked_sub(start).and_then(|ticks| self.overhead.identity.unwrap_or(0).checked_add(ticks));
-        if totals.is_none() { self.drop_evidence(); }
-        self.overhead.identity = totals;
-        self.overhead.identity_pairs += 1;
-        self.overhead.pairs += 1;
+        self.appending = false;
+        self.identity.pairs += 1;
+        match tsc().checked_sub(start).and_then(|elapsed| self.identity.ticks.checked_add(elapsed)) {
+            Some(ticks) => self.identity.ticks = ticks,
+            None => self.identity.bad = true,
+        }
         result
     }
 
-    /// All IA/IA2 capture groups, in flightrec ticks, with the number of timer pairs.
-    pub(in crate::gpu) fn capture_overhead(&mut self, ticks: u64, pairs: u64) {
-        self.overhead.capture = self.overhead.capture.unwrap_or(0).checked_add(ticks);
-        if self.overhead.capture.is_none() || pairs == 0 { self.drop_evidence(); }
-        self.overhead.pairs += pairs;
+    /// Count copy-out batches independently of the timing wrapper.
+    /// Zero attests that this producer only supplies counts or timing tokens.
+    pub(in crate::gpu) fn complete_identity(&mut self, batches: u64) {
+        if self.expected.replace(batches).is_some() { self.drop_evidence(); }
+        self.note_producer();
+    }
+
+    /// Record queue-confirmed Spot totals independently of the identity copies.
+    pub(in crate::gpu) fn submitted_counts(&mut self, pass: PassId, old: u32, native: u32) {
+        if !self.recorder.accepts(pass) || (old == 0 && native == 0) {
+            self.drop_evidence();
+            return;
+        }
+        if self.recorder.side == Side::Old { self.note_producer(); }
+        self.event(Event::Submitted { pass, old, native });
     }
 
     /// Credit only an owned, submitted part. C2 phases must exclude separately timed setup.
@@ -399,18 +543,25 @@ impl Writer {
         }
     }
 
-    pub(in crate::gpu) fn refused(&mut self, capture_ticks: u64, preflight_ticks: u64) {
+    pub(in crate::gpu) fn refused(&mut self, capture_ticks: Option<u64>, preflight_ticks: Option<u64>) {
         self.event(Event::Refused { capture: capture_ticks, preflight: preflight_ticks });
     }
 
     pub(in crate::gpu) fn note_memory_high_water(&self, bytes: usize) {
-        self.recorder.memory_high.fetch_max(bytes, Ordering::Relaxed);
+        if let Some(encoded) = bytes.checked_add(1) {
+            self.recorder.memory_high.fetch_max(encoded, Ordering::Relaxed);
+        } else { self.drop_evidence(); }
     }
 }
 
 impl Drop for Writer {
     fn drop(&mut self) {
-        if self.overhead.pairs != 0 { self.event(Event::Overhead(self.overhead)); }
+        if let Some(thread) = self.thread {
+            self.event(Event::Overhead { thread, expected: self.expected, extra_pairs: self.extra_pairs,
+                group: (self.identity.ticks, self.identity.pairs, self.identity.bad) });
+        } else if self.extra_pairs != 0 {
+            self.drop_evidence();
+        }
         let _ = CURSORS.try_with(|cache| {
             let mut cached = cache.borrow_mut();
             if cached.tag != self.cursors.tag { *cached = Cursors { tag: self.cursors.tag, ..Default::default() }; }
@@ -465,10 +616,23 @@ pub(super) struct WindowData {
     pub(super) recorder: Arc<Recorder>,
     pub(super) frame: Frame,
     pub(super) pair: f64,
+    pub(super) tsc_pair: f64,
+    pub(super) tsc_hz: f64,
+    pub(super) thread_bound: Option<f64>,
     pub(super) drained: bool,
 }
 
 impl WindowData {
+    pub(super) fn expected_setups(&self) -> BTreeMap<PassId, Option<SetupExpected>> {
+        let mut expected = BTreeMap::new();
+        for event in self.events() {
+            if let Event::ExpectedSetup { pass, setup } = event {
+                expected.entry(pass).and_modify(|value| *value = None).or_insert(Some(setup));
+            }
+        }
+        expected
+    }
+
     pub(super) fn setups(&self) -> BTreeMap<PassId, Setup> {
         let mut setups = BTreeMap::<_, Setup>::new();
         for event in self.events() {
@@ -515,43 +679,144 @@ impl WindowData {
         let _ = writeln!(out, "NPASS MEMBER_ID label={label} view={view} flips={flips} rows={rows} table_bytes={table_bytes} dropped={dropped}");
     }
 
-    pub(super) fn identity_cost_row(&self, out: &mut String, label: &str, hz: u64) {
-        if !self.recorder.records_members() { return; }
-        let (mut hits, mut ticks) = (0, 0);
-        let mut threads = BTreeMap::<u32, u64>::new();
-        let mut known_threads = true;
-        for event in self.events() {
-            if let Event::Overhead(overhead) = event {
-                let Some(elapsed) = overhead.identity else { continue; };
-                hits += overhead.identity_pairs;
-                ticks += elapsed;
-                if let Some(thread) = overhead.identity_thread { *threads.entry(thread).or_default() += elapsed; }
-                else { known_threads = false; }
-            }
-        }
-        if hits == 0 || hz == 0 { return; }
-        let pair = self.pair;
-        let net = (ticks as f64 - hits as f64 * pair).max(0.0);
-        let per_unit = per(net * 1e9 / hz as f64, hits);
-        let per_flip = per(net * 1e6 / hz as f64, self.frame.flips as u64);
-        let largest = if known_threads {
-            format!("{:.3}", threads.values().copied().max().unwrap_or(0) as f64 * 1e6 / hz as f64)
-        } else { "unavailable".into() };
-        let _ = writeln!(out, "NPASS C3_COST label={label} group=identity_append hits={hits} ticks={ticks} timer_pair_ticks={pair:.3} per_unit_ns={per_unit:.3} us_per_flip={per_flip:.3} largest_thread_us={largest}");
+    pub(super) fn complete(&self) -> bool {
+        self.dropped() == 0 && self.frame.complete && self.frame.flips == self.recorder.flips
     }
 
-    pub(super) fn thread_bound(&self, members: u64, hz: u64) -> Option<f64> {
-        let (mut identity, mut capture, mut pairs) = (None, None, 0u64);
+    pub(super) fn submitted(&self) -> BTreeMap<PassId, (u64, u64)> {
+        let mut counts = BTreeMap::<_, (u64, u64)>::new();
         for event in self.events() {
-            if let Event::Overhead(oh) = event {
-                if let Some(ticks) = oh.identity { identity = Some(identity.unwrap_or(0u64).checked_add(ticks)?); }
-                if let Some(ticks) = oh.capture { capture = Some(capture.unwrap_or(0u64).checked_add(ticks)?); }
-                pairs = pairs.checked_add(oh.pairs)?;
+            if let Event::Submitted { pass, old, native } = event {
+                let total = counts.entry(pass).or_default();
+                total.0 += u64::from(old);
+                total.1 += u64::from(native);
             }
         }
-        if self.dropped() != 0 || members == 0 || hz == 0 || !self.pair.is_finite() || self.pair <= 0.0 { return None; }
-        Some((identity?.checked_add(capture?)? as f64 + self.pair * pairs as f64) * 1e6 / hz as f64 / members as f64)
+        counts
     }
+
+    pub(super) fn identities_complete(&self) -> bool {
+        let mut ids = BTreeSet::new();
+        let mut seen = BTreeMap::<_, (u64, u64)>::new();
+        for row in self.members() {
+            if !ids.insert(row.member.id) { return false; }
+            let counts = seen.entry(row.member.id.pass).or_default();
+            match row.side { Side::Old => counts.0 += 1, Side::Native => counts.1 += 1 }
+        }
+        !seen.is_empty() && self.complete() && seen == self.submitted()
+    }
+
+    pub(super) fn group_cost_rows(
+        &self, out: &mut String, label: &str, capture: &[super::super::cost::reader::CaptureGroup],
+    ) -> Option<f64> {
+        if !self.recorder.records_members() { return None; }
+        let (mut ticks, mut pairs, mut expected, mut extra_pairs) = (0, 0, 0, 0);
+        let mut valid = self.complete();
+        let mut by_thread = BTreeMap::<_, u64>::new();
+        for event in self.events() {
+            if let Event::Overhead { thread, group: (raw, hits, bad), expected: batches, extra_pairs: extra } = event {
+                valid &= !bad && batches == Some(hits);
+                ticks += raw;
+                pairs += hits;
+                expected += batches.unwrap_or(0);
+                extra_pairs += extra;
+                if hits > 0 { *by_thread.entry(thread).or_default() += raw; }
+            }
+        }
+        let count = |n: Option<u64>| n.map_or_else(|| "unavailable".into(), |n| n.to_string());
+        let view = view_field(self.recorder.view);
+        valid &= pairs > 0 && expected == pairs;
+        let identity = super::super::cost::reader::CaptureGroup {
+            name: "identity_append", starts: Some(expected), pairs: Some(pairs), ticks: valid.then_some(ticks),
+            workers: Some(by_thread.len()),
+        };
+        let groups = || std::iter::once(&identity).chain(capture);
+        for group in groups() {
+            let _ = writeln!(out, "NPASS D1_GROUP label={label} view={view} group={} complete={} pairs={} expected_pairs={} workers={}",
+                group.name, u8::from(group.ticks.is_some() && self.complete()), count(group.pairs), count(group.starts),
+                count(group.workers.map(|n| n as u64)));
+        }
+        let calibrated = self.tsc_scale().filter(|_| self.complete());
+        for group in groups() {
+            let measured = calibrated.zip(group.ticks).zip(group.pairs).map(|((us, ticks), pairs)| {
+                let net = (ticks as f64 - pairs as f64 * self.tsc_pair).max(0.0);
+                (per(net * us * 1e3, pairs), per(net * us, self.frame.flips as u64))
+            });
+            let largest = calibrated.zip(by_thread.values().copied().max())
+                .filter(|_| group.name == "identity_append" && measured.is_some()).map(|(us, ticks)| us * ticks as f64);
+            let _ = writeln!(out, "NPASS C3_COST label={label} group={} hits={} ticks={} timer_pair_ticks={} per_unit_ns={} us_per_flip={} largest_thread_us={}",
+                group.name, count(group.pairs), count(group.ticks.filter(|_| measured.is_some())),
+                field(measured.map(|_| self.tsc_pair)), field(measured.map(|v| v.0)), field(measured.map(|v| v.1)), field(largest));
+        }
+        let members = self.members().count() as u64;
+        let scale = calibrated.filter(|_| valid && !capture.is_empty() && self.identities_complete() && members != 0)?;
+        let ticks = groups().try_fold(0.0, |sum, group| {
+            Some(sum + group.ticks? as f64 + group.pairs? as f64 * self.tsc_pair)
+        })?;
+        Some(per((ticks + extra_pairs as f64 * self.tsc_pair) * scale, members))
+    }
+
+    pub(super) fn tsc_scale(&self) -> Option<f64> {
+        (self.tsc_hz.is_finite() && self.tsc_hz > 0.0 && self.tsc_pair.is_finite() && self.tsc_pair > 0.0)
+            .then(|| 1e6 / self.tsc_hz)
+    }
+
+    /// Price only if each selected shared interval includes its entire submitted group.
+    pub(super) fn old_draw_totals(&self, select: impl Fn(MemberId) -> bool) -> (u64, u64, u64, u64) {
+        self.old_draw_by_pass(select).into_values().fold((0, 0, 0, 0), |a, b| {
+            (a.0 + b.0, a.1 + b.1, a.2 + b.2, a.3 + b.3)
+        })
+    }
+
+    pub(super) fn old_draw_by_pass(
+        &self, select: impl Fn(MemberId) -> bool,
+    ) -> BTreeMap<PassId, (u64, u64, u64, u64)> {
+        let mut totals = BTreeMap::<_, (u64, u64, u64, u64)>::new();
+        let mut selected = BTreeMap::<_, (u64, PassId)>::new();
+        let mut all = BTreeMap::<_, u64>::new();
+        for row in self.members() {
+            let shared = row.member.wait_ticks == SHARED_DRAW;
+            let group = row.member.ticks;
+            if shared { *all.entry(group).or_default() += 1; }
+            if !select(row.member.id) { continue; }
+            let pass = row.member.id.pass;
+            let (members, draw, wait, missing) = totals.entry(pass).or_default();
+            *members += 1;
+            if row.side != Side::Old {
+                *missing += 1;
+            } else if shared {
+                let item = selected.entry(group).or_insert((0, pass));
+                item.0 += 1;
+                *missing += u64::from(item.1 != pass);
+            } else if let Some((ticks, wait_ticks)) = row.member.old_ticks() {
+                *draw += ticks;
+                *wait += wait_ticks;
+            } else {
+                *missing += 1;
+            }
+        }
+        for event in self.events() {
+            if let Event::DrawGroup { pass, group, count, ticks, wait_ticks } = event
+                && let Some((picked, member_pass)) = selected.remove(&group)
+            {
+                let (_, draw, wait, missing) = totals.get_mut(&member_pass).unwrap();
+                if picked == u64::from(count) && all.get(&group) == Some(&picked) && pass == member_pass {
+                    *draw += u64::from(ticks);
+                    *wait += u64::from(wait_ticks);
+                } else {
+                    *missing += picked;
+                }
+            }
+        }
+        for (count, pass) in selected.into_values() {
+            totals.get_mut(&pass).unwrap().3 += count;
+        }
+        totals
+    }
+}
+
+pub(super) fn field(value: Option<f64>) -> String {
+    value.filter(|value| value.is_finite()).map_or_else(|| "unavailable".into(), |value| format!("{value:.3}"))
 }
 
 pub(super) fn view_field(view: Option<u32>) -> String { view.map_or_else(|| "unknown".into(), |value| value.to_string()) }
@@ -562,6 +827,7 @@ pub(super) fn per(total: f64, count: u64) -> f64 { if count == 0 { 0.0 } else { 
 mod tests {
     use super::*;
     use super::super::wholepass_report::{ControlCost, Proof, frame_bound, join_control, old_supplement};
+    use crate::gpu::native_pass::direct::counts::{C2Phase, C2Price};
 
     const HZ: u64 = 1_000_000;
     const FRAME: Frame = Frame { flips: 128, ticks: 1_280_000, complete: true };
@@ -578,219 +844,232 @@ mod tests {
     fn value(index: u32) -> MemberValue { MemberValue { caller: 7, run: 8, words: [1, 2, 3, 4, index] } }
 
     fn setup(writer: &mut Writer) {
+        writer.expect_setup(pass(), EXPECTED);
         for (phase, ticks) in [(SetupPhase::BeginClear, 7), (SetupPhase::Close, 5)] {
             writer.event(Event::Setup { pass: pass(), phase, ticks: Some(ticks), thread: 1 });
         }
     }
 
-    fn old(indices: &[u32]) -> Arc<Recorder> {
+    fn old(indices: &[u32], complete: bool) -> Arc<Recorder> {
         let recorder = recorder(Side::Old, true);
         let mut writer = recorder.writer().unwrap();
+        writer.appending = true;
         for &index in indices {
             writer.settled_member(member(index), value(index), Side::Old,
-                Some(DrawTiming { pass: pass(), ticks: Some((100, 20)) }));
+                Some(OldSample { pass: pass(), ticks: 100, wait_ticks: 20 }));
         }
         setup(&mut writer);
-        writer.event(Event::Overhead(Overhead { identity: Some(2), identity_pairs: 1, identity_thread: Some(1), capture: Some(3), pairs: 4 }));
+        writer.submitted_counts(pass(), indices.len() as u32, 0);
+        writer.complete_identity(u64::from(complete));
+        writer.identity = Group { ticks: 2, pairs: 1, bad: false };
         drop(writer);
         recorder
     }
 
-    fn native(indices: &[u32], owned: u32) -> Arc<Recorder> {
+    fn native(indices: &[u32], parts: u32, price: WholePassPrice) -> Arc<Recorder> {
         let recorder = recorder(Side::Native, true);
         let mut writer = recorder.writer().unwrap();
+        writer.appending = true;
         for &index in indices {
             writer.settled_member(member(index), value(index), Side::Native, None);
         }
-        if owned != 0 {
+        if parts != 0 {
             setup(&mut writer);
-            writer.owned_part(pass(), owned, EXPECTED, WholePassPrice {
-                ticks: [5, 4, 3, 2, 5, 20, 4], pairs: [1; 7], wait_ticks: 4, wait_pairs: 1,
-                waited_parts: 1, thread: 1,
-            });
+            writer.submitted_counts(pass(), 0, indices.len() as u32);
+            for _ in 0..parts {
+                writer.owned_part(pass(), indices.len() as u32 / parts, EXPECTED, price);
+            }
         }
-        writer.refused(13, 17);
+        writer.refused(Some(13), Some(17));
         writer.note_memory_high_water(4096);
         drop(writer);
         recorder
     }
 
-    fn data(recorder: Arc<Recorder>) -> WindowData {
+    fn price() -> WholePassPrice {
+        WholePassPrice { ticks: [5, 4, 3, 2, 5, 20, 4], pairs: [1; 7], wait_ticks: 4, wait_pairs: 1,
+            waited_parts: 1, thread: 1, not_applicable: 0 }
+    }
+
+    fn capture() -> [super::super::super::cost::reader::CaptureGroup; 2] {
+        ["packet_open", "packet_compare"].map(|name| super::super::super::cost::reader::CaptureGroup {
+            name, starts: Some(2), pairs: Some(2), ticks: Some(3), workers: Some(1),
+        })
+    }
+
+    fn data(recorder: Arc<Recorder>, label: &str, out: &mut String) -> WindowData {
         let drained = recorder.seal();
-        WindowData { recorder, frame: FRAME, pair: 1.0, drained }
+        let mut data = WindowData { recorder, frame: FRAME, pair: 1.0, tsc_pair: 1.0, tsc_hz: HZ as f64,
+            drained, thread_bound: None };
+        data.thread_bound = data.group_cost_rows(out, label, &capture());
+        data
+    }
+
+    fn report(proof: &mut Proof, out: &mut String, label: &str, view: u32, recorder: Option<Arc<Recorder>>) {
+        proof.report(out, label, Some(view), recorder, FRAME, HZ, 1.0, 1.0, HZ as f64, &capture());
     }
 
     #[test]
-    fn wholepass_draw_removes_fused_setup_and_times_both_stage_calls() {
+    fn wholepass_draw_excludes_setup_and_measures_wait() {
         assert_eq!(size_of::<TimedMember>(), 64);
         let mut draw = DrawTimer::at(pass(), 100);
+        assert_eq!(draw.ticks_at(110), None);
         draw.exclude_setup(SetupTimer { pass: pass(), phase: SetupPhase::BeginClear, start: 95 }, 115);
-        draw.add_wait(120, 128);
-        draw.add_wait(135, 146);
+        draw.add_wait(120, 128, 0);
+        draw.add_wait(135, 149, 3);
         assert_eq!(draw.ticks_at(160), Some((45, 19)));
-        let mut setup = Setup::default();
-        setup.note(SetupPhase::BeginClear, Some(20));
-        setup.note(SetupPhase::Close, Some(6));
-        assert!(setup.matches(EXPECTED));
-        assert_eq!(setup.net(1.0), [0.0, 0.0, 19.0, 5.0]);
-        setup.note(SetupPhase::Clear, Some(3));
-        assert!(!setup.matches(EXPECTED));
+
+        let mut no_wait = DrawTimer::at(pass(), 4);
+        no_wait.no_wait = true;
+        assert_eq!(no_wait.ticks_at(4 + u64::from(u32::MAX)), Some((u32::MAX, 0)));
+        assert_eq!(no_wait.ticks_at(5 + u64::from(u32::MAX)), None);
+        no_wait.add_wait(5, 4, 0);
+        assert_eq!(no_wait.ticks_at(8), None);
     }
 
     #[test]
-    fn wholepass_timing_overflow_and_invalid_wait_unpriceable() {
-        let mut draw = DrawTimer::at(pass(), 4);
-        assert_eq!(draw.ticks_at(4 + u64::from(u32::MAX)), Some((u32::MAX, 0)));
-        assert_eq!(draw.ticks_at(5 + u64::from(u32::MAX)), None);
-        draw.add_wait(4, 5 + u64::from(u32::MAX));
-        assert_eq!(draw.ticks_at(6 + u64::from(u32::MAX)), None);
-        draw.add_wait(5, 4);
-        assert_eq!(draw.ticks_at(8), None);
-        let shared = DrawTiming { pass: pass(), ticks: Some((8, 2)) };
-        assert_eq!(shared.submitted_members(3).map(|part| part.ticks).collect::<Vec<_>>(),
-            [Some((8, 2)), Some((0, 0)), Some((0, 0))]);
-
-        let old = recorder(Side::Old, true);
-        old.writer().unwrap().settled_member(member(0), value(0), Side::Old, None);
-        let old = data(old);
-        let mut out = String::new();
-        old_supplement(&mut out, "IA", &old, HZ);
-        assert!(out.contains("old_member_us=unavailable old_sync_wait_us=unavailable unpriceable=1"));
+    fn wholepass_shared_draw_requires_all_submitted_members() {
+        let recorder = recorder(Side::Old, true);
+        let mut writer = recorder.writer().unwrap();
+        let draw = DrawTiming { pass: pass(), ticks: Some((80, 20)), pairs: 2 };
+        let shared = draw.submitted_members(&mut writer, 2).unwrap();
+        writer.identity_append(|writer| {
+            writer.settled_member(member(0), value(0), Side::Old, Some(shared));
+            writer.settled_member(member(1), value(1), Side::Old, Some(shared));
+        });
+        writer.complete_identity(1);
+        drop(writer);
+        let data = data(recorder, "IA", &mut String::new());
+        assert_eq!(data.old_draw_totals(|_| true), (2, 80, 20, 0));
+        assert_eq!(data.old_draw_totals(|id| id.member == 1), (1, 0, 0, 1));
     }
 
     #[test]
-    fn wholepass_member_and_supplement_rows_and_bidirectional_parity() {
-        let n = data(native(&[0, 1], 2));
-        let ia = data(old(&[1, 0]));
-        let ia2 = data(old(&[0, 1]));
+    fn wholepass_controls_keep_draw_and_setup_separate_and_check_group_pairs() {
         let mut out = String::new();
+        let native = data(native(&[0, 1], 1, price()), "N", &mut out);
+        let ia = data(old(&[1, 0], true), "IA", &mut out);
         ia.member_row(&mut out, "IA");
         old_supplement(&mut out, "IA", &ia, HZ);
-        old_supplement(&mut out, "IA2", &ia2, HZ);
-        ia.identity_cost_row(&mut out, "IA", HZ);
-        assert!(out.contains("NPASS C3_COST label=IA group=identity_append hits=1 ticks=2"));
-        let a = join_control(&mut out, "IA", &n, &ia, HZ);
-        let a2 = join_control(&mut out, "IA2", &n, &ia2, HZ);
-        assert!(a.parity && a2.parity);
-        assert_eq!(a.raw, Some((106.0, 20.0)));
-        assert_eq!(a.thread_bound, Some(4.5));
-        assert!(out.contains("NPASS MEMBER_ID label=IA view=6 flips=128 rows=2 table_bytes="));
-        assert!(out.contains("NPASS D1_OLD_TIME_SUPPLEMENT label=IA2 view=6 members=2 draw_ticks=200 wait_ticks=40 setup_ticks=12"));
-        assert!(out.contains("vs=IA2 view=6 matched=2 unmatched=0 ambiguous=0 duplicate=0 value_different=0 dropped=0 owned=2"));
+        let control = join_control(&mut out, "IA", &native, &ia, HZ);
+        assert!(control.parity);
+        assert_eq!(control.raw, Some((100.0, 20.0)));
+        assert_eq!(control.thread_bound, Some(6.5));
+        assert!(out.contains("pass_id=6:0:1:2:3 side=old members=2 setup_available=1 draw_us=200.000 setup_us=12.000"));
+        assert!(out.contains("draw_ticks=200 wait_ticks=40 setup_available=1 setup_ticks=12"));
+        let a = out.find("group=packet_compare complete=1 pairs=2").unwrap();
+        let b = out.find("C3_COST label=IA group=identity_append").unwrap();
+        assert!(a < b);
+
+        let incomplete = data(old(&[0, 1], false), "IA2", &mut out);
+        assert!(incomplete.thread_bound.is_none());
+        assert!(out.contains("group=identity_append complete=0 pairs=1 expected_pairs=0"));
     }
 
     #[test]
-    fn wholepass_detects_drops_repeated_ids_different_words_and_old_only_rows() {
-        let n = data(native(&[0, 0, 1, 3], 4));
-        let old = old(&[0, 2, 2, 5]);
+    fn wholepass_join_rejects_missing_duplicates_and_different_values() {
+        let mut out = String::new();
+        let n = data(native(&[0, 0, 1, 3], 1, price()), "N", &mut out);
+        let old = old(&[0, 2, 2, 5], true);
         let mut writer = old.writer().unwrap();
-        writer.settled_member(member(1), value(9), Side::Old, None);
+        writer.identity_append(|writer| writer.settled_member(member(1), value(9), Side::Old, None));
+        writer.complete_identity(1);
         writer.drop_evidence();
         drop(writer);
-
-        let mut out = String::new();
-        let control = join_control(&mut out, "IA", &n, &data(old), HZ);
+        let control = join_control(&mut out, "IA", &n, &data(old, "IA", &mut String::new()), HZ);
         assert!(!control.parity);
         assert!(out.contains("matched=0 unmatched=4 ambiguous=1 duplicate=1 value_different=1 dropped=1"));
+        assert!(out.contains("old_member_us=unavailable old_sync_wait_us=unavailable"));
     }
 
     #[test]
-    fn wholepass_cost_bound_uses_max_and_floors_both_corrected_costs() {
+    fn wholepass_drift_floor_and_strict_cost() {
         let mut out = String::new();
         let control = ControlCost { members: 2, raw: Some((11.0, 2.0)), parity: true,
-            ia_mean: Some(21.0), ia_members_per_flip: 2.0, thread_bound: Some(4.0) };
-        assert_eq!(frame_bound(Some(9.0), Some(4.0), Some(11.0), 2.0), Some(0.0));
-        assert_eq!(control.render(&mut out, "IA", 6, Some(9.0), Some(11.0), Some((3.0, 0.0))), "PASS");
+            ia_mean: Some(21.0), ia_members_per_flip: 2.0, thread_bound: Some(4.0), ..Default::default() };
+        assert_eq!(frame_bound(Some(9.0), Some(4.0), Some(11.0), 2.0), Some(1.0));
+        assert_eq!(control.render(&mut out, "IA", 6, Some(9.0), Some(11.0), Some((3.0, 3.0, 0.0))), "PASS");
         assert!(out.contains("bound_frame_us=7.000 bound_thread_us=4.000 bound_us=7.000 old_member_us_corr=4.000 old_sync_wait_us_corr=0.000"));
         let second = ControlCost { thread_bound: Some(12.0), ..control };
-        assert_eq!(second.render(&mut out, "IA2", 6, Some(9.0), Some(11.0), Some((0.0, 0.0))), "FAIL");
-        assert!(out.contains("bound_us=12.000 old_member_us_corr=0.000 old_sync_wait_us_corr=0.000"));
+        assert_eq!(second.render(&mut out, "IA2", 6, Some(9.0), Some(11.0), Some((0.0, 0.0, 0.0))), "FAIL");
+        let missing = ControlCost { thread_bound: None, ..second };
+        assert_eq!(missing.render(&mut out, "IA2", 6, Some(9.0), Some(11.0), Some((0.0, 0.0, 0.0))), "NOT_RUN");
+        assert!(out.lines().last().unwrap().contains("bound_frame_us=unavailable bound_thread_us=unavailable bound_us=unavailable"));
     }
 
     #[test]
-    fn wholepass_missing_bound_or_missing_raw_are_not_run() {
-        let mut out = String::new();
-        let control = ControlCost { members: 2, raw: Some((11.0, 3.0)), parity: true,
-            ia_mean: Some(21.0), ia_members_per_flip: 2.0, thread_bound: None };
-        assert_eq!(control.render(&mut out, "IA", 6, Some(9.0), Some(11.0), Some((1.0, 0.0))), "NOT_RUN");
-        assert!(out.contains("bound_frame_us=7.000 bound_thread_us=unavailable bound_us=unavailable"));
-        let control = ControlCost { thread_bound: Some(5.0), raw: None, ..control };
-        assert_eq!(control.render(&mut out, "IA2", 6, Some(9.0), Some(11.0), Some((1.0, 0.0))), "NOT_RUN");
-        assert_eq!(control.render(&mut out, "IA2", 6, None, Some(11.0), Some((1.0, 0.0))), "NOT_RUN");
-    }
-
-    #[test]
-    fn wholepass_native_cost_keeps_one_row_and_charges_refusals_separately() {
+    fn wholepass_native_keeps_one_row_and_charges_setup_once() {
         let mut proof = Proof::default();
-        let recorder = native(&[0, 1], 2);
-        let mut out = String::from("NPASS C2_PRICE old=1\nNPASS NATIVE_COST old=2\nNPASS C3 old=3\n");
-        proof.report(&mut out, "N", Some(6), Some(recorder), FRAME, HZ, 1.0);
+        let mut out = String::from("NPASS C2_PRICE old=1
+NPASS NATIVE_COST old=2
+NPASS C3 old=3
+");
+        report(&mut proof, &mut out, "N", 6, Some(native(&[0, 1], 2, price())));
         assert_eq!(out.matches("NPASS NATIVE_COST").count(), 1);
-        assert!(out.starts_with("NPASS C2_PRICE old=1\nNPASS NATIVE_COST label=N view=6 flips=128 owned_parts=1 owned_members=2 status=OK c2_us_per_member=23.000"));
-        assert!(out.contains("setup_passes=1 setup_us=10.000 setup_begin_us=0.000 setup_clear_us=0.000 setup_fused_us=6.000 setup_close_us=4.000"));
-        assert!(out.contains("sync_wait_us=3.000 sync_wait_us_per_member=1.500"));
+        assert!(out.starts_with("NPASS C2_PRICE old=1
+NPASS NATIVE_COST label=N view=6 flips=128 owned_parts=2 owned_members=2 status=OK c2_us_per_member=41.000"));
+        assert!(out.contains("setup_passes=1 setup_available=1 setup_us=10.000"));
+        assert!(out.contains("sync_wait_us=6.000 sync_wait_us_per_member=3.000"));
         assert!(out.contains("refused_capture_us=13.000 refused_preflight_us=17.000 working_high_water_bytes=4096"));
-        assert!(out.contains("memory_high_water_bytes="));
-        assert!(out.contains("NPASS C3 old=3\n"));
+        assert!(out.contains("NPASS C3 old=3
+"));
     }
 
     #[test]
-    fn wholepass_setup_is_charged_once_when_a_pass_owns_two_parts() {
-        let recorder = recorder(Side::Native, false);
-        let mut writer = recorder.writer().unwrap();
-        setup(&mut writer);
-        let mut price = WholePassPrice::default();
-        price.pairs[crate::gpu::native_pass::direct::counts::C2Phase::Issue as usize] = 1;
-        writer.owned_part(pass(), 1, EXPECTED, price);
-        writer.owned_part(pass(), 1, EXPECTED, price);
-        drop(writer);
+    fn wholepass_missing_price_and_no_owned_parts_never_print_prices() {
+        let mut proof = Proof::default();
         let mut out = String::new();
-        Proof::default().report(&mut out, "N", Some(6), Some(recorder), FRAME, HZ, 1.0);
-        assert!(out.contains("owned_parts=2 owned_members=2 status=OK c2_us_per_member=5.000"));
-        assert!(out.contains("setup_passes=1 setup_us=10.000"));
+        let mut partial = price();
+        partial.ticks[0] = 0;
+        partial.pairs[0] = 0;
+        report(&mut proof, &mut out, "N", 6, Some(native(&[0], 1, partial)));
+        assert!(out.contains("status=NOT_RUN c2_us_per_member=unavailable c2_us_per_flip=unavailable"));
+        report(&mut proof, &mut out, "F", 6, Some(recorder(Side::Native, false)));
+        assert!(out.contains("status=HOLD c2_us_per_member=unavailable c2_us_per_flip=unavailable"));
+        assert!(out.contains("refused_capture_us=unavailable refused_preflight_us=unavailable working_high_water_bytes=unavailable"));
     }
 
     #[test]
-    fn wholepass_writers_reuse_blocks_and_report_capacity_loss() {
-        let recorder = Recorder::with_caps(2, Side::Old, Some(6), 128, BLOCK, BLOCK);
+    fn wholepass_part_excludes_earlier_refusals_and_requires_explicit_omissions() {
+        let mut price = C2Price::with_clock(true, || 0);
+        price.note(C2Phase::Preflight, 90);
+        let start = price.whole_pass_begin().unwrap();
+        price.note(C2Phase::Issue, 31);
+        let measured = price.whole_pass(start, &[C2Phase::Preflight, C2Phase::Sync, C2Phase::Bindings,
+            C2Phase::Resolve, C2Phase::State, C2Phase::Close]).unwrap();
+        assert!(measured.complete());
+        assert_eq!(measured.ticks, [0, 0, 0, 0, 0, 31, 0]);
+    }
+
+    #[test]
+    fn wholepass_blocks_and_submitted_totals_detect_omissions() {
+        let recorder = Recorder::with_caps(2, Side::Old, Some(6), 128, BLOCK, BLOCK * 2);
         for index in 0..=BLOCK as u32 {
             let mut writer = recorder.writer().unwrap();
-            writer.settled_member(member(index), value(index), Side::Old,
-                Some(DrawTiming { pass: pass(), ticks: Some((8, 2)) }));
+            writer.appending = true;
+            writer.settled_member(member(index), value(index), Side::Old, None);
         }
-        let data = data(recorder);
+        recorder.writer().unwrap().submitted_counts(pass(), BLOCK as u32 + 1, 0);
+        let data = data(recorder, "IA", &mut String::new());
         assert_eq!(data.members().count(), BLOCK);
+        assert!(!data.identities_complete());
         assert_eq!(data.dropped(), 1);
         assert!(data.recorder.writer().is_none());
     }
 
     #[test]
-    fn wholepass_native_zero_members_holds_with_refusal_cost_and_no_identity_table() {
+    fn wholepass_proof_requires_order_view_and_both_controls() {
         let mut out = String::new();
-        let recorder = recorder(Side::Native, false);
-        recorder.writer().unwrap().refused(13, 17);
-        Proof::default().report(&mut out, "F", Some(6), Some(recorder), FRAME, HZ, 1.0);
-        assert!(out.contains("label=F view=6 flips=128 owned_parts=0 owned_members=0 status=HOLD"));
-        assert!(out.contains("refused_capture_us=13.000 refused_preflight_us=17.000"));
-        assert!(!out.contains("MEMBER_ID"));
-    }
-
-    #[test]
-    fn wholepass_off_keeps_bytes_and_armed_sequence_requires_both_controls() {
-        let mut proof = Proof::default();
-        let mut out = String::from("NPASS FLIP label=A j=1\n");
-        proof.report(&mut out, "A", None, None, FRAME, HZ, 1.0);
-        assert_eq!(out, "NPASS FLIP label=A j=1\n");
-        proof.report(&mut out, "A", Some(6), None, FRAME, HZ, 1.0);
-        proof.report(&mut out, "IA", Some(6), Some(old(&[0, 1])), FRAME, HZ, 1.0);
-        proof.report(&mut out, "N", Some(6), Some(native(&[0, 1], 2)), FRAME, HZ, 1.0);
-        proof.report(&mut out, "IA2", Some(6), Some(old(&[0, 1])), FRAME, HZ, 1.0);
-        proof.report(&mut out, "A2", Some(6), None, FRAME, HZ, 1.0);
-        assert!(out.contains("NPASS D1_COST label=N view=6 status=PASS ia=PASS ia2=PASS"));
-
-        proof.report(&mut out, "A", Some(6), None, FRAME, HZ, 1.0);
-        proof.report(&mut out, "IA", Some(6), Some(old(&[0, 1])), FRAME, HZ, 1.0);
-        proof.report(&mut out, "A2", Some(6), None, FRAME, HZ, 1.0);
-        assert!(out.contains("NPASS D1_COST label=N view=6 status=NOT_RUN ia=NOT_RUN ia2=NOT_RUN"));
+        for view in [6, 1] {
+            let mut proof = Proof::default();
+            report(&mut proof, &mut out, "A", 6, None);
+            report(&mut proof, &mut out, "IA", 6, Some(old(&[0, 1], true)));
+            report(&mut proof, &mut out, "N", 6, Some(native(&[0, 1], 1, price())));
+            report(&mut proof, &mut out, "IA2", 6, Some(old(&[0, 1], true)));
+            report(&mut proof, &mut out, "A2", view, None);
+            assert!(out.lines().last().unwrap().contains(if view == 6 {
+                "status=PASS ia=PASS ia2=PASS"
+            } else { "status=NOT_RUN ia=NOT_RUN ia2=NOT_RUN" }));
+        }
     }
 }

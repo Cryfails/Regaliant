@@ -416,12 +416,12 @@ struct PacketLoops {
 }
 
 impl PacketLoops {
-    const fn new<const A7: bool, const STREAMOUT: bool>() -> Self {
+    const fn new<const CAPTURE: u8, const STREAMOUT: bool>() -> Self {
         Self {
-            serial: if STREAMOUT { Cp::run_body_with_streamout::<false, A7> } else { Cp::run_body::<false, A7, false> },
-            serial_marked: if STREAMOUT { Cp::run_body_with_streamout::<true, A7> } else { Cp::run_body::<true, A7, false> },
-            chunk: if STREAMOUT { Cp::run_chunk_in_with_streamout::<false, A7> } else { Cp::run_chunk_in::<false, A7, false> },
-            chunk_bounded: if STREAMOUT { Cp::run_chunk_in_with_streamout::<true, A7> } else { Cp::run_chunk_in::<true, A7, false> },
+            serial: if STREAMOUT { Cp::run_body_with_streamout::<false, CAPTURE> } else { Cp::run_body::<false, CAPTURE, false> },
+            serial_marked: if STREAMOUT { Cp::run_body_with_streamout::<true, CAPTURE> } else { Cp::run_body::<true, CAPTURE, false> },
+            chunk: if STREAMOUT { Cp::run_chunk_in_with_streamout::<false, CAPTURE> } else { Cp::run_chunk_in::<false, CAPTURE, false> },
+            chunk_bounded: if STREAMOUT { Cp::run_chunk_in_with_streamout::<true, CAPTURE> } else { Cp::run_chunk_in::<true, CAPTURE, false> },
         }
     }
 }

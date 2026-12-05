@@ -12,28 +12,31 @@
 //! evidence is unknown) refuse by their own name.
 //!
 //! What a pass that passes here still needs from outside is refused by name at the step that needs it:
-//! `slot_binding_unproven` at `bind.index` (no R-RES resolver answers the index and the resources yet) and the
-//! attachment, colour, clear, boundary and HTILE proofs of the spot input (`Proved::Unproved`).
+//! `slot_resolver_unbuilt` at the close's slot walk (`RefuseAllResolver`: no R-RES resolver answers the index and the
+//! resources yet) and the attachment, colour, clear, boundary and HTILE proofs of the spot input (`Proved::Unproved`).
+//! The bind evaluates each draw's guest words once and keeps them with what it read (`LiveDraw::words`); the close
+//! settles those reads, resolves every draw's bindings in one walk and patches the info words (`resolve_slots`).
 //! native: all values are guest words read once at the bind; the old core's registers only compare.
 #![allow(dead_code)] // The live bind calls `LiveFacts::build`; the executor-side steps run only with a device.
 
-use std::cell::{Cell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::sync::Arc;
 
 use ash::vk;
 
 use super::prepare::spot::{self as prep, PacketKind, Proved};
-use super::whole::{self, DrawRegs, Facts};
+use super::whole::{self, CloseResolver, DrawRegs, Facts, SlotClose};
 use super::whole_inputs::BindInputs;
 use crate::gpu::desc::Tsharp;
 use crate::gpu::exec::open_pass::ReadKey;
+use crate::gpu::exec::rres::{Placement, PlacementWalk};
 use crate::gpu::images::{ImageKey, ProvenTarget};
 use crate::gpu::native_pass::clip::stamp::reach::DrawKey;
 use crate::gpu::native_pass::direct::{
     bindings::{Guest, GuestWords, PartWords},
     counts::C2Price,
-    depth_slots::{self, LiveStore, PassForms, Refused, SlotArgs, SlotColour, SlotDraw, SlotPair, SlotPass, SlotRefusal,
-        SlotResolver, SlotRun, SlotStore, SlotWords, Witness},
+    depth_slots::{self, CloseDraw, LiveStore, PassForms, Refused, ResolveRefusal, SlotArgs, SlotBound, SlotColour, SlotDraw,
+        SlotPair, SlotPass, SlotRefusal, SlotResolver, SlotRun, SlotStore, SlotWords, Witness},
     record::{Class, Field, VertexStream, Version},
     ring::Uploaded,
     walk::PartRecorder,
@@ -84,6 +87,28 @@ fn stream_field(stream: Option<&Result<StreamTable, TableRefusal>>, mapping: u64
         None => Field::unreadable("draw.stream", TableRefusal::StateUnread.name(), STREAM_RVA),
     }
 }
+
+/// The index V# of one draw (fix 13): word 0 of 7B's kept stream table of the draw's root call, the one proven read of
+/// it (the title's own 176 bytes, live and bound to its receipt, versioned by the table's birth stamp). The receipt's
+/// own `index` is never taken: no producer proves it. A refused table is the draw's refusal under the table's name; no
+/// table is `index_vsharp_unproven`, never a default.
+fn index_field(stream: Option<&Result<StreamTable, TableRefusal>>, mapping: u64) -> Field<[u32; 4]> {
+    match stream {
+        Some(Ok(table)) => vertex_index(table.words()[0], table.generation(), mapping),
+        Some(Err(why)) => Field::unreadable("draw.index", why.name(), STREAM_RVA),
+        None => Field::unreadable("draw.index", INDEX_UNPROVEN, STREAM_RVA),
+    }
+}
+
+/// The index V# of a kept table's slot 0, versioned by the table's birth stamp (0 is no identity: unreadable). Pure over
+/// the parts, so a test needs no table.
+fn vertex_index(words: [u32; 4], generation: u64, mapping: u64) -> Field<[u32; 4]> {
+    if generation == 0 { return Field::unreadable("draw.index", TableRefusal::BindingUnproven.name(), STREAM_RVA); }
+    card(words, mapping, generation)
+}
+
+/// The reason of an index V# with no proven read.
+const INDEX_UNPROVEN: &str = "index_vsharp_unproven";
 
 /// The name a refusal of the lowering is reported under. The lowering sees an unreadable `draw.stream` as
 /// `slot_state_unread`; when the table refused, the table's own name stands (`slot_binding_unproven`,
@@ -231,7 +256,8 @@ fn slot_words(record: &dp::Record, ctx: &Context<'_>, receipt: &DrawReceipt, cap
         dynamic_vertex: unread("draw.dynamic_vertex", "dynamic_vertex_untraced"),
         primitive: title(receipt.primitive, serial),
         draw_range: title(receipt.draw_range, serial),
-        index: receipt.index.map_or_else(|| unread("draw.index", "index_vsharp_untraced"), |index| title(index, serial)),
+        // Fix 13: the index V# comes from a proven read (the kept stream table's slot 0) or is unreadable.
+        index: index_field(receipt.stream.as_ref(), mapping),
         // F7: 7B's kept stream table of the draw's root call (the title receipt only compares; the table is the game's
         // own 176 bytes, live and bound to its receipt), or its refusal by name.
         stream: stream_field(receipt.stream.as_ref(), mapping),
@@ -252,16 +278,26 @@ fn slot_words(record: &dp::Record, ctx: &Context<'_>, receipt: &DrawReceipt, cap
 }
 
 // ---------------------------------------------------------------------------------------------
-// The resolver (no R-RES answer exists yet)
+// The resolver (R-RES's native one is not built)
 
-/// Answers nothing: the index and the resources need R-RES's walk, which this branch does not give the whole pass.
-/// The lowering then refuses `slot_binding_unproven` at `bind.index`, never guessing a binding.
-struct NoResolver;
+/// The name every call of `RefuseAllResolver` refuses under.
+pub(in crate::gpu) const RESOLVER_UNBUILT: &str = "slot_resolver_unbuilt";
 
-impl SlotResolver for NoResolver {
-    fn index(&mut self, _: crate::gpu::native_pass::direct::derive::Index) -> Option<crate::gpu::native_pass::direct::walk::IndexBinding> { None }
-    fn resource(&mut self, _: &crate::gpu::native_pass::direct::plan::LoweredResource, _: bool, _: &[u32])
-        -> Option<(crate::gpu::native_pass::direct::bindings::Descriptor, [u32; crate::gpu::native_pass::direct::bindings::INFO_DWORDS])> { None }
+/// The resolver production runs until R-RES's native resolver (rres_slot.rs) lands: it refuses every call by name and
+/// places nothing, so a pass reaching the close's slot walk refuses `slot_resolver_unbuilt`, never a guessed binding.
+pub(in crate::gpu) struct RefuseAllResolver;
+
+impl SlotResolver for RefuseAllResolver {
+    fn index(&mut self, _: crate::gpu::native_pass::direct::derive::Index)
+        -> Result<crate::gpu::native_pass::direct::walk::IndexBinding, ResolveRefusal> { Err(ResolveRefusal(RESOLVER_UNBUILT)) }
+
+    fn resource(&mut self, _: &crate::gpu::native_pass::direct::plan::LoweredResource, _: &rdna::translate::ResSpec, _: bool, _: &[u32])
+        -> Result<(crate::gpu::native_pass::direct::bindings::Descriptor, [u32; crate::gpu::native_pass::direct::bindings::INFO_DWORDS]), ResolveRefusal>
+    { Err(ResolveRefusal(RESOLVER_UNBUILT)) }
+}
+
+impl CloseResolver for RefuseAllResolver {
+    fn finish(self) -> Option<(PlacementWalk, Vec<Placement>)> { None }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -273,6 +309,15 @@ struct LiveDraw {
     /// The register words the lowering took (compared with the CP's, per draw).
     witness: Witness,
     draw: SlotDraw,
+    /// The store handle the draw was lowered under; the close's lookup must find the same one. A number, not a handle
+    /// to anything: the open pass holds no store reference.
+    handle: u16,
+    /// What the bind evaluated and read for this draw, kept to the close: settled there, then the resolve takes its
+    /// descriptors' raw words from it (fix 11).
+    words: PartWords,
+    /// Where the bind packed the draw's stage blocks.
+    bound: SlotBound,
+    /// The run the close's resolve made; `start_part` takes it.
     run: RefCell<Option<SlotRun>>,
     /// A pixel stage with resources: their T# words have no read through `Builder::reference`.
     reads_unread: bool,
@@ -291,24 +336,36 @@ pub(in crate::gpu) struct LiveFacts {
     target: Result<ProvenTarget, &'static str>,
     clear: bool,
     draws: Vec<LiveDraw>,
+    /// The part's SGPR block as the bind packed it (info words zero): its length is the room the pass needs.
     packed: Vec<u32>,
-    sampled: Vec<(Tsharp, u64)>,
+    /// The mapping generation the bind read the words under: the close refuses a pass whose mapping moved.
+    map_gen: u64,
+    /// The block with the info words patched in, made by the close's resolve: what is staged and uploaded.
+    resolved: OnceCell<Vec<u32>>,
+    /// The T#s the resolve found, waiting for the commit.
+    pending: RefCell<Vec<(Tsharp, u64)>>,
+    /// The T#s the draws sample, filled after the commit (`slots_committed`).
+    sampled: OnceCell<Vec<(Tsharp, u64)>>,
     part: RefCell<Option<Part>>,
     started: Cell<bool>,
 }
 
 impl LiveFacts {
     /// Builds the facts at the bind: the seal's capture (looked up once, the census counts it), the record from
-    /// `inputs`, then the lowering of every draw. A refusal names the first thing that is missing or does not hold.
+    /// `inputs`, then the lowering of every draw and the evaluation of its guest words. Nothing is resolved here: the
+    /// bindings are the close's. A refusal names the first thing that is missing or does not hold.
     pub(in crate::gpu) fn live(win: &SealWindow, capture: Arc<SpotPassCapture>, inputs: &BindInputs) -> Result<Self, &'static str> {
+        // (The mapping generation before the reader's own: a move between them only makes the close refuse.)
+        let map_gen = crate::mem::MAP_GEN.load(std::sync::atomic::Ordering::Acquire);
         let mut guest = Guest::new();
-        Self::build_over(depth_slots::armed(), win, Arc::clone(&inputs.record), capture, &LiveStore, &mut NoResolver, &mut guest)
+        Self::build_over(depth_slots::armed(), win, Arc::clone(&inputs.record), capture, &LiveStore, &mut guest, map_gen)
     }
 
-    /// The build over an explicit record, store, resolver and guest words (a test's).
+    /// The build over an explicit record, store and guest words (a test's); `map_gen` is the mapping generation the
+    /// guest words are read under.
     pub(in crate::gpu) fn build_over<S: SlotStore>(
         armed: bool, win: &SealWindow, record: Arc<dp::Record>, capture: Arc<SpotPassCapture>, store: &S,
-        resolver: &mut dyn SlotResolver, guest: &mut dyn GuestWords,
+        guest: &mut dyn GuestWords, map_gen: u64,
     ) -> Result<Self, &'static str> {
         // The record was built over this very capture (the join is by identity, not by lookup order).
         if !std::ptr::eq(record.capture(), &*capture) && !same_pass(record.capture(), &capture) { return Err(dp::Refusal::Identity.name()); }
@@ -345,19 +402,21 @@ impl LiveFacts {
 
         let mut lowered = Vec::with_capacity(draws.len());
         let mut packed = Vec::new();
-        let mut part_words = PartWords::default();
         for ((draw, receipt), ctx) in draws.iter().zip(&receipts).zip(&contexts) {
             let words = slot_words(&record, ctx, receipt, &capture, &draw.key).map_err(refused_name)?;
             let slot = SlotDraw::from_words_armed(armed, &pass, &words).map_err(|refused| lowering_name(refused, receipt))?;
             let stored = slot.lookup(store).map_err(refused_name)?;
-            let run = slot.bind(&stored, guest, resolver, &mut part_words, &mut packed).map_err(refused_name)?;
+            // The draw's own words, kept to the close (the bind only evaluates and checks the shape).
+            let mut kept = PartWords::default();
+            let bound = slot.bind(&stored, guest, &mut kept, &mut packed).map_err(refused_name)?;
             let reads_unread = stored.lowered.pixel.as_ref().is_some_and(|(stage, _)| !stage.resources.is_empty());
-            lowered.push(LiveDraw { packet: draw.key.packet, witness: slot.witness, draw: slot, run: RefCell::new(Some(run)), reads_unread });
+            lowered.push(LiveDraw { packet: draw.key.packet, witness: slot.witness, draw: slot, handle: stored.handle, words: kept,
+                bound, run: RefCell::new(None), reads_unread });
         }
         Ok(Self {
             key: sw_feed::PassKey { epoch: win.epoch, producer: win.producer, bind_serial: win.bind_serial },
-            capture, record, target, clear, draws: lowered, packed, sampled: Vec::new(), part: RefCell::new(None),
-            started: Cell::new(false),
+            capture, record, target, clear, draws: lowered, packed, map_gen, resolved: OnceCell::new(),
+            pending: RefCell::new(Vec::new()), sampled: OnceCell::new(), part: RefCell::new(None), started: Cell::new(false),
         })
     }
 }
@@ -455,9 +514,32 @@ impl Facts for LiveFacts {
 
     fn sgpr_need(&self) -> usize { 4 * self.packed.len() }
 
-    fn sgpr_words(&self) -> &[u32] { &self.packed }
+    /// The block with the info words patched: empty until the close's resolve made it (nothing stages the bind's).
+    fn sgpr_words(&self) -> &[u32] { self.resolved.get().map_or(&[], Vec::as_slice) }
 
-    fn sampled(&self) -> &[(Tsharp, u64)] { &self.sampled }
+    fn sampled(&self) -> &[(Tsharp, u64)] { self.sampled.get().map_or(&[], Vec::as_slice) }
+
+    /// The close's resolve: the draws' kept reads settled first (the mapping must be the one they were read under),
+    /// then every draw resolved in packet order into its run, the info words patched into a copy of the bind's block.
+    /// A refusal is the lowering's or the resolver's own name; the runs and the block are made only if all hold.
+    fn resolve_slots(&self, close: SlotClose<'_>) -> Result<(), &'static str> {
+        let SlotClose { resolver, settle, guest, store, map_gen } = close;
+        if map_gen != self.map_gen { return Err(SlotRefusal::WordsUnsettled.name()); }
+        if self.resolved.get().is_some() { return Err(whole::name::UNSUPPRESSIBLE); }
+        let items: Vec<CloseDraw<'_>> = self.draws.iter()
+            .map(|d| CloseDraw { draw: &d.draw, bound: &d.bound, words: &d.words, handle: d.handle }).collect();
+        let mut packed = self.packed.clone();
+        let (runs, sampled) = depth_slots::close_draws(&items, store, resolver, settle, guest, &mut packed).map_err(refused_name)?;
+        for (draw, run) in self.draws.iter().zip(runs) { *draw.run.borrow_mut() = Some(run); }
+        // (The label of a sampled T# is for the hazard check's messages only; the bind keeps no T# address.)
+        *self.pending.borrow_mut() = sampled.into_iter().map(|t| (t, 0)).collect();
+        self.resolved.set(packed).map_err(|_| whole::name::UNSUPPRESSIBLE)
+    }
+
+    /// After the one commit: the T#s the draws sample are the hazard check's list.
+    fn slots_committed(&self) {
+        let _ = self.sampled.set(std::mem::take(&mut *self.pending.borrow_mut()));
+    }
 
     fn start_part(&self, uploaded: Uploaded) -> Result<(), &'static str> {
         let ctx = crate::gpu::vk::try_ctx().ok_or("pass_no_device")?;
@@ -519,7 +601,7 @@ mod tests {
         let memory = fx::Memory::new();
         let inputs = fx::walk(&fx::proved(), &memory, fx::MAP_GEN).expect("the proved pass walks");
         let mut guest = Guest::new();
-        LiveFacts::build_over(armed, &fx::window(), Arc::clone(&inputs.record), fx::capture_with(draws), &LiveStore, &mut NoResolver, &mut guest)
+        LiveFacts::build_over(armed, &fx::window(), Arc::clone(&inputs.record), fx::capture_with(draws), &LiveStore, &mut guest, 1)
     }
 
     #[test]
@@ -562,6 +644,45 @@ mod tests {
         let mut draw = receipt(DRAW_AT, true);
         draw.stream = Some(Err(TableRefusal::BindingUnproven));
         assert_eq!(lowering_name(Refused { reason: SlotRefusal::StateUnread, field: "draw.stream" }, &draw), "slot_binding_unproven");
+    }
+
+    #[test]
+    fn the_index_vsharp_is_a_proven_read_or_unreadable_by_name() {
+        // Fix 13: slot 0 of the kept table, versioned by its birth stamp (the same read as the stream's).
+        let words = table_words()[0];
+        assert_eq!(vertex_index(words, 7, 3), Field::Read {
+            value: words, class: Class::CardData, version: Version::Reaching { mapping: 3, generation: 7 },
+        });
+        assert!(matches!(vertex_index(words, 0, 3),
+            Field::Unreadable { field: "draw.index", trace: crate::gpu::native_pass::game::TraceId { reason: "slot_binding_unproven", .. } }));
+        // No table looked up: unreadable under its own name. The receipt's own `index` is never a proof.
+        let mut draw = receipt(DRAW_AT, true);
+        draw.index = Some(words);
+        assert!(matches!(index_field(draw.stream.as_ref(), 3),
+            Field::Unreadable { field: "draw.index", trace } if trace.reason == "index_vsharp_unproven"));
+        // A refused table is the draw's refusal under the table's name.
+        for why in [TableRefusal::StateUnread, TableRefusal::BindingUnproven, TableRefusal::AwaitingProof] {
+            draw.stream = Some(Err(why));
+            assert!(matches!(index_field(draw.stream.as_ref(), 3),
+                Field::Unreadable { field: "draw.index", trace } if trace.reason == why.name()));
+        }
+    }
+
+    #[test]
+    fn the_refuse_all_resolver_refuses_every_call_by_name_and_places_nothing() {
+        use crate::gpu::native_pass::direct::{derive::Index, plan::{Kind, LoweredResource}};
+        let mut resolver = RefuseAllResolver;
+        let unbuilt = Some(ResolveRefusal("slot_resolver_unbuilt"));
+        assert_eq!(RESOLVER_UNBUILT, "slot_resolver_unbuilt");
+        assert_eq!(resolver.index(Index { base: 0x4_0010_0000, width: 4, count: 256 }).err(), unbuilt);
+        let resource = LoweredResource { kind: Kind::Buffer, resource: 0, binding: 1, info_dst: 0, written: false, global: Some(false),
+            words: Box::new([]), descriptor: Box::new([]) };
+        let spec = rdna::translate::ResSpec::Buffer { format: 4, dst_sel: 0xfac };
+        for pixel in [false, true] {
+            assert_eq!(resolver.resource(&resource, &spec, pixel, &[0; 4]).err(), unbuilt);
+        }
+        assert!(resolver.finish().is_none(), "nothing was placed: no commit");
+        assert_eq!(SlotRefusal::Resolver(RESOLVER_UNBUILT).name(), "slot_resolver_unbuilt");
     }
 
     #[test]

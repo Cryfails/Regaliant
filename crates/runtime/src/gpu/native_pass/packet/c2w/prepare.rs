@@ -212,16 +212,18 @@ impl Scratch {
                 || (objects.shaders.fragment != vk::ShaderEXT::null()) != input.lowered.pixel.is_some()
             { return Err(Refusal::ProgramInterface); }
             state.state.validate(device.capabilities, objects.shaders).map_err(|_| Refusal::ProgramInterface)?;
-            let (base, count, width) = sealed(run.index)?;
-            let size = u64::from(count) * u64::from(width / 8);
+            let (base, count, bits) = sealed(run.index)?;
+            // The sealed width is in bits; the size and alignment are in bytes (never `bits` as bytes, never a default).
+            let (bytes, format) = index_width_bits(bits)?;
+            let size = u64::from(count) * bytes;
             let answer = exec.place_try(&walk, PlacementKind::Index, base, size).map_err(|_| Refusal::BindUnknown)?;
             let (buffer, offset, range) = answer.binding;
-            if buffer == vk::Buffer::null() || offset % u64::from(width / 8) != 0 || range < size {
+            if buffer == vk::Buffer::null() || offset % bytes != 0 || range < size {
                 return Err(Refusal::IndexBounds);
             }
             self.answers.push(answer);
             self.reads.push((base, size));
-            let index = IndexBinding { buffer, offset, format: if width == 16 { vk::IndexType::UINT16 } else { vk::IndexType::UINT32 } };
+            let index = IndexBinding { buffer, offset, format };
             let mut descriptors = Descriptors::new();
             let mut bases = [0; 2];
             for (i, stage) in [Some(&input.lowered.vertex), input.lowered.pixel.as_ref().map(|(stage, _)| stage)].into_iter().enumerate() {
@@ -1636,6 +1638,17 @@ fn selected_use(mask: u32, packed: u32, fallback: u32) -> Result<Option<bool>, R
     Ok(selected_use)
 }
 
+/// The index width in bytes and its Vulkan type, from the sealed run's width in BITS (16 or 32). Any other width refuses
+/// `IndexBounds`: it is never read as bytes and never defaulted to 4. (The slot lowering's `Index.width` is already in
+/// bytes, 2 or 4, and refuses any other stride by its own name.)
+fn index_width_bits(bits: u32) -> Result<(u64, vk::IndexType), Refusal> {
+    match bits {
+        16 => Ok((2, vk::IndexType::UINT16)),
+        32 => Ok((4, vk::IndexType::UINT32)),
+        _ => Err(Refusal::IndexBounds),
+    }
+}
+
 fn index_range((base, count, width): (u64, u32, u32), words: DrawWords) -> Result<(), Refusal> {
     let (indices, _, first, _, _) = words.expanded();
     if !matches!(width, 16 | 32) { return Err(Refusal::IndexBounds); }
@@ -1723,6 +1736,16 @@ mod tests {
 
     fn draw(location: u32, initiator: u32) -> [u32; 5] {
         [crate::hle::libs::agc::pm4_hdr(DRAW_INDEX_INDIRECT, 4, false), 0, location, 0, initiator]
+    }
+
+    #[test]
+    fn a_sealed_index_width_in_bits_is_two_or_four_bytes_and_nothing_else() {
+        assert_eq!(index_width_bits(16), Ok((2, vk::IndexType::UINT16)));
+        assert_eq!(index_width_bits(32), Ok((4, vk::IndexType::UINT32)));
+        // Bytes read as bits, or any other width, is refused (the old code made 2 a size of 0 and 8 a 1 byte UINT32).
+        for bits in [0, 1, 2, 4, 8, 24, 64] {
+            assert_eq!(index_width_bits(bits), Err(Refusal::IndexBounds), "{bits}");
+        }
     }
 
     #[test]

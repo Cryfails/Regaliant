@@ -12,13 +12,18 @@
 //! 1. `SlotPass::check` (pass inventory forms, inherited state) gives a `CheckedPass`.
 //! 2. `SlotDraw::from_words(&checked, &words)` gives the draw, or a `Refused`.
 //! 3. `SlotDraw::lookup(&store)` gives the `Stored` pair, or `slot_pair_unstored`.
-//! 4. `SlotDraw::bind(..)` evaluates the guest words and resolves the resources into a `SlotRun`.
-//! 5. `SlotRun::push` adds the run to the part's `PartRecorder` after its `start`; `append` records one draw.
+//! 4. `SlotDraw::bind(..)` (at the bind) evaluates the guest words, keeps them and what it read (`PartWords`) and checks
+//!    the shape: no resolver, no handle. It gives a `SlotBound`.
+//! 5. `close_draws(..)` (at the close, after the dp record and the backing recheck, before the SGPR upload) settles every
+//!    draw's kept reads (`slot_words_unsettled`), then resolves each draw's index and resources through a `SlotResolver`
+//!    into a `SlotRun`, patching the info words into the part's block. The store handle is looked up again there.
+//! 6. `SlotRun::push` adds the run to the part's `PartRecorder` after its `start`; `append` records one draw.
 //!
 //! Nothing here runs unless `native_pass::boot_request().prepare` is set (`armed`): `from_words`, `check` and the
 //! recorder entry points return `slot_off` first, before reading a field, a guest word or the store.
 
 use ash::vk;
+use rdna::translate::ResSpec;
 
 use super::bindings::{Cx, Descriptor, Descriptors, GuestWords, INFO_DWORDS, PartWords, StageEval, Tally, UserWords, evaluate_stage};
 use super::counts::C2Price;
@@ -26,12 +31,13 @@ use super::derive::Index;
 use super::device::{Capabilities, Device};
 use super::draw::Draw;
 use super::part::{self, DsRegs, EmitState, GS_USER_DATA, GameFixed, RasterEmission, RasterRegs, Refusal};
-use super::plan::{Lowered, LoweredResource, LoweredStage, Src, WRITE_STAGES};
+use super::plan::{Kind, Lowered, LoweredResource, LoweredStage, Src, WRITE_STAGES};
 use super::record::{Class, Field, VertexStream, Version};
 use super::ring::RING_BYTES;
 use super::store::{Binding, PreparedObjects};
-use super::store_client::{self, SealedPair};
+use super::store_client::{self, SealedPair, SettleSource, Settled, SpanKind};
 use super::walk::{IndexBinding, PartRecorder, PreparedRun};
+use crate::gpu::desc::Tsharp;
 use super::super::{readers::PacketHeader, tables};
 
 pub(in crate::gpu::native_pass) const SLOT_0: u8 = 0;
@@ -91,6 +97,13 @@ pub(in crate::gpu::native_pass) enum SlotRefusal {
     Topology,
     /// The index range is empty, unaligned or outside the geometry's index buffer.
     IndexBounds,
+    /// The index V#'s stride is neither 2 nor 4 bytes: no index width is proven, and none is defaulted.
+    IndexWidth,
+    /// A draw's kept bind reads are not settled at the close (a GPU-ordered write may be pending, a byte changed since
+    /// the bind, or the mapping moved).
+    WordsUnsettled,
+    /// A refusal the resolver gave, under the name it gave (`ResolveRefusal`).
+    Resolver(&'static str),
     /// A refusal the shared lowering names.
     State(Refusal),
 }
@@ -99,7 +112,7 @@ impl SlotRefusal {
     pub(in crate::gpu::native_pass) const OWN: &[Self] = &[
         Self::Off, Self::Slot0, Self::FadeWalk, Self::OptionalDrawer, Self::IndirectMulti, Self::UnknownSlot,
         Self::Technique, Self::StateUnread, Self::BindingUnproven, Self::ColourWrite, Self::StencilUnproven,
-        Self::PairUnstored, Self::PairDiffers, Self::Topology, Self::IndexBounds,
+        Self::PairUnstored, Self::PairDiffers, Self::Topology, Self::IndexBounds, Self::IndexWidth, Self::WordsUnsettled,
     ];
 
     pub(in crate::gpu::native_pass) const fn name(self) -> &'static str {
@@ -119,6 +132,9 @@ impl SlotRefusal {
             Self::PairDiffers => "slot_pair_differs",
             Self::Topology => "slot_topology_unsupported",
             Self::IndexBounds => "slot_index_bounds",
+            Self::IndexWidth => "slot_index_width_unproven",
+            Self::WordsUnsettled => "slot_words_unsettled",
+            Self::Resolver(name) => name,
             Self::State(refusal) => refusal.name(),
         }
     }
@@ -418,12 +434,18 @@ pub(in crate::gpu::native_pass) struct SlotDraw {
     pub witness: Witness,
 }
 
-fn index_of(words: [u32; 4]) -> Index {
-    Index {
-        base: u64::from(words[0]) | (u64::from(words[1] & 0xffff) << 32),
-        width: if words[1] & 0x3fff_0000 == 0x4_0000 { 4 } else { 2 },
-        count: words[2],
-    }
+/// The index buffer's base address of a V#'s words.
+fn index_base(words: [u32; 4]) -> u64 { u64::from(words[0]) | (u64::from(words[1] & 0xffff) << 32) }
+
+/// The index range of a V#'s words. The width is the V#'s stride in bytes: 2 or 4. Any other stride is no index width
+/// the lowering knows, so it refuses `slot_index_width_unproven`; it is never defaulted.
+fn index_of(words: [u32; 4]) -> Check<Index> {
+    let width = match (words[1] >> 16) & 0x3fff {
+        2 => 2,
+        4 => 4,
+        _ => return Err(Refused::new(SlotRefusal::IndexWidth, "draw.index")),
+    };
+    Ok(Index { base: index_base(words), width, count: words[2] })
 }
 
 fn polygon_fill(wireframe: u8, mode: u32) -> Check<()> {
@@ -464,7 +486,7 @@ impl SlotDraw {
         }
         let [first_index, index_count] = take(w.draw_range, "draw.range")?;
         let index_words = take(w.index, "draw.index")?;
-        let index = index_of(index_words);
+        let index = index_of(index_words)?;
         let bytes = u64::from(index.width);
         if index_count == 0 || index.base == 0 || index.base % bytes != 0
             || first_index.checked_add(index_count).is_none_or(|end| end > index.count)
@@ -473,7 +495,7 @@ impl SlotDraw {
             return Err(Refused::new(SlotRefusal::IndexBounds, "draw.index"));
         }
         let stream = take(w.stream, "draw.stream")?;
-        if stream.pointer == 0 || stream.vsharp[1] != stream.vsharp[9] || index_of(stream.vsharp[0]).base != index.base {
+        if stream.pointer == 0 || stream.vsharp[1] != stream.vsharp[9] || index_base(stream.vsharp[0]) != index.base {
             return Err(Refused::new(SlotRefusal::BindingUnproven, "draw.stream"));
         }
         let args = take(w.args, "draw.args")?;
@@ -556,6 +578,9 @@ pub(in crate::gpu::native_pass) trait SlotStore {
     fn by_pair_id(&self, id: u64) -> Option<PreparedObjects>;
     fn lowered(&self, handle: u16) -> Option<Result<&'static Lowered, Refusal>>;
     fn layout(&self, handle: u16) -> Option<&'static [Binding]>;
+    /// The translator's spec of resource `id` of the pair's vertex or pixel stage: the V#, T# or S# kind the resolver
+    /// must answer for.
+    fn res_spec(&self, handle: u16, pixel: bool, id: u16) -> Option<ResSpec>;
     fn limits(&self) -> Option<StoreLimits>;
 }
 
@@ -576,6 +601,12 @@ impl SlotStore for LiveStore {
 
     fn layout(&self, handle: u16) -> Option<&'static [Binding]> {
         crate::gpu::vk::try_ctx()?.direct.as_ref()?.store.as_ref()?.binding_layout(handle).map(|(_, _, layout)| layout)
+    }
+
+    fn res_spec(&self, handle: u16, pixel: bool, id: u16) -> Option<ResSpec> {
+        let (vertex, pixel_spec, _) = crate::gpu::vk::try_ctx()?.direct.as_ref()?.store.as_ref()?.binding_layout(handle)?;
+        let spec = if pixel { pixel_spec? } else { vertex };
+        spec.resources.get(usize::from(id)).copied()
     }
 
     fn limits(&self) -> Option<StoreLimits> {
@@ -600,7 +631,7 @@ pub(in crate::gpu::native_pass) struct Stored {
 impl SlotDraw {
     /// The store entry of the draw's pair, or `slot_pair_unstored`. The capture's pair id and the stage headers'
     /// resolution must name the same objects. Nothing is read from the guest.
-    pub(in crate::gpu::native_pass) fn lookup(&self, store: &impl SlotStore) -> Check<Stored> {
+    pub(in crate::gpu::native_pass) fn lookup(&self, store: &(impl SlotStore + ?Sized)) -> Check<Stored> {
         let pair = self.pair;
         let sealed = store.resolve(pair.vs, pair.ps).map_err(|refusal| match refusal {
             Refusal::StoreMiss => Refused::new(SlotRefusal::PairUnstored, "pair"),
@@ -647,13 +678,22 @@ impl SlotDraw {
 // ---------------------------------------------------------------------------------------------
 // Bindings
 
+/// A resolver's refusal: the name it gives a miss, a busy lock or an input it cannot prove. The lowering reports it
+/// under that name (`SlotRefusal::Resolver`) at `bind.index` or `bind.resource`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::gpu::native_pass) struct ResolveRefusal(pub &'static str);
+
 /// The engine's resources for a draw: the index range's placement and each resource's descriptor. The integration
-/// answers these from its R-RES walk. A miss is a refusal; the answer never comes from the old core's binds.
+/// answers these from its R-RES walk, at the close and in one walk (the answers are tied to one batch and one mapping
+/// generation). A miss is a refusal by name; the answer never comes from the old core's binds, and a width, size,
+/// format or layout is never defaulted.
 pub(in crate::gpu::native_pass) trait SlotResolver {
-    /// The index buffer binding that holds `index`'s range from its first element.
-    fn index(&mut self, index: Index) -> Option<IndexBinding>;
-    /// The descriptor and the translator's info words of one resource, from its raw V#, T# or S# words.
-    fn resource(&mut self, resource: &LoweredResource, pixel: bool, raw: &[u32]) -> Option<(Descriptor, [u32; INFO_DWORDS])>;
+    /// The index buffer binding that holds `index`'s range from its first element. `index.width` is in bytes (2 or 4).
+    fn index(&mut self, index: Index) -> Result<IndexBinding, ResolveRefusal>;
+    /// The descriptor and the translator's info words of one resource, from its raw V#, T# or S# words and the spec
+    /// the store holds for it (`pixel` names the stage).
+    fn resource(&mut self, resource: &LoweredResource, spec: &ResSpec, pixel: bool, raw: &[u32])
+        -> Result<(Descriptor, [u32; INFO_DWORDS]), ResolveRefusal>;
 }
 
 /// One draw's prepared run: the state its first member binds and its bindings. The SGPR words it points at are in
@@ -688,16 +728,24 @@ fn pack(packed: &mut Vec<u32>, words: &[u32]) -> Result<(u32, usize), Refusal> {
     Ok((first as u32, first))
 }
 
+/// What the bind leaves of one draw for the close: where each stage's SGPR block sits in the part's `packed` words
+/// (the stage's base word in the part's upload, its first index in `packed`). The close patches the info words there.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(in crate::gpu::native_pass) struct SlotBound {
+    stages: [Option<(u32, usize)>; 2],
+}
+
 impl SlotDraw {
-    /// Value the draw's guest words and resolve its resources. `mem` is the checked reader; its reads are logged in
-    /// `words.reads` for the settle check the integration owns. `packed` is the part's SGPR block, appended to. On a
+    /// Value the draw's guest words at the bind and check the shape of its stages. `mem` is the checked reader; its
+    /// reads are logged in `words.reads`, and `words` is kept by the caller to the close, where `settle_words` proves
+    /// them and `resolve` takes the descriptors' raw words from it. `packed` is the part's SGPR block, appended to:
+    /// the stage blocks go in with their info words zero. Nothing is resolved and no handle is taken here. On a
     /// refusal nothing is left in `words`; `packed` is cut back to its length at entry.
     pub(in crate::gpu::native_pass) fn bind(
-        &self, stored: &Stored, mem: &mut dyn GuestWords, resolver: &mut dyn SlotResolver, words: &mut PartWords,
-        packed: &mut Vec<u32>,
-    ) -> Check<SlotRun> {
+        &self, stored: &Stored, mem: &mut dyn GuestWords, words: &mut PartWords, packed: &mut Vec<u32>,
+    ) -> Check<SlotBound> {
         let before = packed.len();
-        let result = self.bind_stages(stored, mem, resolver, words, packed);
+        let result = self.bind_stages(stored, mem, words, packed);
         if result.is_err() {
             words.clear();
             packed.truncate(before);
@@ -706,13 +754,10 @@ impl SlotDraw {
     }
 
     fn bind_stages(
-        &self, stored: &Stored, mem: &mut dyn GuestWords, resolver: &mut dyn SlotResolver, words: &mut PartWords,
-        packed: &mut Vec<u32>,
-    ) -> Check<SlotRun> {
+        &self, stored: &Stored, mem: &mut dyn GuestWords, words: &mut PartWords, packed: &mut Vec<u32>,
+    ) -> Check<SlotBound> {
         let interface = |refusal| Refused::state(refusal, "bind");
         let lowered = stored.lowered;
-        let layout = stored.layout;
-        let objects = stored.objects;
         words.clear();
         let mut tally = Tally::default();
         let headers = [Some((false, &lowered.vertex, self.pair.vs)),
@@ -743,43 +788,22 @@ impl SlotDraw {
             let user = UserWords { count: stage.user_count, root, instance: instance.map(|k| (k, self.args.start_instance)) };
             evaluate_stage(&mut cx, StageEval { stage, entry: header.entry, user }, values, 0, pixel).map_err(interface)?;
         }
-        let index_binding = resolver.index(self.index).filter(|binding| binding.buffer != vk::Buffer::null()
-            && binding.offset % u64::from(self.index.width) == 0)
-            .ok_or(Refused::new(SlotRefusal::BindingUnproven, "bind.index"))?;
-        let mut descriptors = Descriptors::new();
-        let mut bases = [0; 2];
-        let limit = stored.limits.max_push as usize;
+        // The shape check: each stage's layout, its blocks packed, its descriptors named by the recipe. A resource's
+        // placement is the close's.
+        let mut bound = SlotBound::default();
         for (pixel, stage, _) in headers.into_iter().flatten() {
             let i = usize::from(pixel);
             if usize::from(stage.sgpr_pc) != i * 4 || usize::from(stage.descriptors) != 1 + stage.resources.len() {
                 return Err(interface(Refusal::ProgramInterface));
             }
-            let stages = if pixel { vk::ShaderStageFlags::FRAGMENT } else { vk::ShaderStageFlags::VERTEX };
-            let put = |descriptors: &mut Descriptors, descriptor: Descriptor| {
-                let kind = match descriptor {
-                    Descriptor::Sgpr(_) | Descriptor::Buffer(..) => vk::DescriptorType::STORAGE_BUFFER,
-                    Descriptor::Image(..) => vk::DescriptorType::SAMPLED_IMAGE,
-                    Descriptor::Sampler(..) => vk::DescriptorType::SAMPLER,
-                };
-                if !layout.iter().any(|b| b.slot == descriptor.binding() && b.kind == kind.as_raw() as u32
-                    && b.count == 1 && b.stages == stages.as_raw())
-                {
-                    return Err(interface(Refusal::ProgramInterface));
-                }
-                descriptors.push(descriptor, limit).map_err(|_| interface(Refusal::ProgramInterface))
-            };
-            put(&mut descriptors, Descriptor::Sgpr(stage.sgpr_binding))?;
             let block = words.sgpr(0, pixel).ok_or(interface(Refusal::ProgramInterface))?;
             let (base, at) = pack(packed, block).map_err(interface)?;
-            bases[i] = base;
+            bound.stages[i] = Some((base, at));
             for (index, resource) in stage.resources.iter().enumerate() {
                 let (id, raw) = words.descriptor(0, pixel, index).ok_or(interface(Refusal::ProgramInterface))?;
-                if id != resource.resource || resource.written { return Err(interface(Refusal::ProgramInterface)); }
-                let (descriptor, info) = resolver.resource(resource, pixel, raw)
-                    .ok_or(Refused::state(Refusal::BindUnknown, "bind.resource"))?;
-                put(&mut descriptors, descriptor)?;
-                let dst = at + usize::from(resource.info_dst);
-                packed.get_mut(dst..dst + INFO_DWORDS).ok_or(interface(Refusal::ProgramInterface))?.copy_from_slice(&info);
+                if id != resource.resource || resource.written || raw.len() != resource.descriptor.len() {
+                    return Err(interface(Refusal::ProgramInterface));
+                }
             }
             for word in stage.words.iter() {
                 if let Src::Info { resource, .. } = word.src
@@ -789,10 +813,120 @@ impl SlotDraw {
                 }
             }
         }
+        Ok(bound)
+    }
+
+    /// The close-time half of the binding: the index range and every resource of the draw resolved through
+    /// `resolver` (the walk the close began), the descriptors put against the store's layout, the info words patched
+    /// into `packed` and the run made. `words` is what the bind kept, already settled (`settle_words`). A T# resource
+    /// adds its words to `sampled` (the hazard check's list). A refusal is the lowering's or the resolver's own name.
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::gpu::native_pass) fn resolve(
+        &self, stored: &Stored, bound: &SlotBound, words: &PartWords, store: &(impl SlotStore + ?Sized),
+        resolver: &mut dyn SlotResolver, packed: &mut [u32], sampled: &mut Vec<Tsharp>,
+    ) -> Check<SlotRun> {
+        let interface = |refusal| Refused::state(refusal, "bind");
+        let lowered = stored.lowered;
+        let layout = stored.layout;
+        let objects = stored.objects;
+        let stages = [Some((false, &lowered.vertex)), lowered.pixel.as_ref().map(|(stage, _)| (true, stage))];
+        let refused = |field| move |why: ResolveRefusal| Refused::new(SlotRefusal::Resolver(why.0), field);
+        let index_binding = resolver.index(self.index).map_err(refused("bind.index"))?;
+        let format = if self.index.width == 4 { vk::IndexType::UINT32 } else { vk::IndexType::UINT16 };
+        if index_binding.buffer == vk::Buffer::null() || index_binding.format != format
+            || index_binding.offset % u64::from(self.index.width) != 0
+        {
+            return Err(Refused::new(SlotRefusal::BindingUnproven, "bind.index"));
+        }
+        let mut descriptors = Descriptors::new();
+        let mut bases = [0; 2];
+        let limit = stored.limits.max_push as usize;
+        for (pixel, stage) in stages.into_iter().flatten() {
+            let i = usize::from(pixel);
+            let (base, at) = bound.stages[i].ok_or(interface(Refusal::ProgramInterface))?;
+            bases[i] = base;
+            let shader_stage = if pixel { vk::ShaderStageFlags::FRAGMENT } else { vk::ShaderStageFlags::VERTEX };
+            let put = |descriptors: &mut Descriptors, descriptor: Descriptor| {
+                let kind = match descriptor {
+                    Descriptor::Sgpr(_) | Descriptor::Buffer(..) => vk::DescriptorType::STORAGE_BUFFER,
+                    Descriptor::Image(..) => vk::DescriptorType::SAMPLED_IMAGE,
+                    Descriptor::Sampler(..) => vk::DescriptorType::SAMPLER,
+                };
+                if !layout.iter().any(|b| b.slot == descriptor.binding() && b.kind == kind.as_raw() as u32
+                    && b.count == 1 && b.stages == shader_stage.as_raw())
+                {
+                    return Err(interface(Refusal::ProgramInterface));
+                }
+                descriptors.push(descriptor, limit).map_err(|_| interface(Refusal::ProgramInterface))
+            };
+            put(&mut descriptors, Descriptor::Sgpr(stage.sgpr_binding))?;
+            for (index, resource) in stage.resources.iter().enumerate() {
+                let (id, raw) = words.descriptor(0, pixel, index).ok_or(interface(Refusal::ProgramInterface))?;
+                if id != resource.resource || resource.written { return Err(interface(Refusal::ProgramInterface)); }
+                let spec = store.res_spec(stored.handle, pixel, id)
+                    .ok_or(Refused::state(Refusal::ProgramInterface, "bind.resource"))?;
+                let (descriptor, info) = resolver.resource(resource, &spec, pixel, raw).map_err(refused("bind.resource"))?;
+                put(&mut descriptors, descriptor)?;
+                if matches!(resource.kind, Kind::Image) {
+                    if raw.len() != 8 { return Err(interface(Refusal::ProgramInterface)); }
+                    sampled.push(Tsharp::decode(raw));
+                }
+                let dst = at + usize::from(resource.info_dst);
+                packed.get_mut(dst..dst + INFO_DWORDS).ok_or(interface(Refusal::ProgramInterface))?.copy_from_slice(&info);
+            }
+        }
         if descriptors.items().len() != layout.len() { return Err(interface(Refusal::ProgramInterface)); }
         let run = PreparedRun::new(objects.shaders, objects.pipeline_layout, descriptors, bases, index_binding);
         Ok(SlotRun { state: self.state.clone(), run, handle: stored.handle })
     }
+}
+
+/// The settle step of one draw's kept bind reads, at the close (fix 11): the source proves no GPU-ordered write to the
+/// ranges is pending, and a re-read finds the bytes the bind saw. The interval's own writes land in guest memory
+/// before the close, so the re-read sees them; a draw that logged no read has nothing to settle. Any other answer is
+/// `slot_words_unsettled`.
+pub(in crate::gpu::native_pass) fn settle_words(
+    words: &PartWords, mem: &mut dyn GuestWords, source: &mut dyn SettleSource,
+) -> Check<()> {
+    let unsettled = || Refused::new(SlotRefusal::WordsUnsettled, "bind.words");
+    if words.reads.len() == 0 { return Ok(()); }
+    let epoch = source.settle_epoch();
+    if source.settled(&words.reads, SpanKind::Point, &epoch) != Settled::Proven { return Err(unsettled()); }
+    // The largest read is one group of loads.
+    let mut again = [0u8; 64];
+    for (address, first) in words.reads.ranges() {
+        let again = again.get_mut(..first.len()).ok_or_else(unsettled)?;
+        mem.copy(address, again).map_err(|_| unsettled())?;
+        if again != first { return Err(unsettled()); }
+    }
+    Ok(())
+}
+
+/// One draw as the close sees it: its lowering, what the bind left of it and the pair handle it was lowered under.
+pub(in crate::gpu::native_pass) struct CloseDraw<'a> {
+    pub draw: &'a SlotDraw,
+    pub bound: &'a SlotBound,
+    pub words: &'a PartWords,
+    pub handle: u16,
+}
+
+/// The close of a pass's draws, in packet order. Every draw's kept reads are settled first (a draw refused
+/// unsettled never reaches the resolver); then each draw's store entry is looked up again (the handle it was lowered
+/// under must be the one found: `slot_pair_differs`) and resolved. `packed` is the part's SGPR block, the info words
+/// patched in. Gives the runs in draw order and the T#s the draws sample.
+pub(in crate::gpu::native_pass) fn close_draws(
+    draws: &[CloseDraw<'_>], store: &(impl SlotStore + ?Sized), resolver: &mut dyn SlotResolver,
+    settle: &mut dyn SettleSource, mem: &mut dyn GuestWords, packed: &mut [u32],
+) -> Check<(Vec<SlotRun>, Vec<Tsharp>)> {
+    for draw in draws { settle_words(draw.words, mem, settle)?; }
+    let mut runs = Vec::with_capacity(draws.len());
+    let mut sampled = Vec::new();
+    for draw in draws {
+        let stored = draw.draw.lookup(store)?;
+        if stored.handle != draw.handle { return Err(Refused::new(SlotRefusal::PairDiffers, "pair")); }
+        runs.push(draw.draw.resolve(&stored, draw.bound, draw.words, store, resolver, packed, &mut sampled)?);
+    }
+    Ok((runs, sampled))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -831,6 +965,8 @@ mod tests {
     use super::super::record_tests::title;
     use super::super::ring::Uploaded;
     use super::super::shaders::GraphicsShaders;
+    use super::super::bindings::ReadLog;
+    use super::super::store_client::SettleEpoch;
     use crate::gpu::vk::defer;
     use ash::{ext, vk::Handle};
 
@@ -972,25 +1108,68 @@ mod tests {
         fn by_pair_id(&self, id: u64) -> Option<PreparedObjects> { (id == self.id).then_some(self.by_id).flatten() }
         fn lowered(&self, handle: u16) -> Option<Result<&'static Lowered, Refusal>> { (handle == 3).then_some(Ok(self.lowered)) }
         fn layout(&self, handle: u16) -> Option<&'static [Binding]> { (handle == 3).then_some(self.layout) }
+        fn res_spec(&self, handle: u16, _: bool, _: u16) -> Option<ResSpec> {
+            (handle == 3).then_some(ResSpec::Buffer { format: 4, dst_sel: 0xfac })
+        }
         fn limits(&self) -> Option<StoreLimits> { Some(StoreLimits { caps: CAPS, max_push: 32, push_constants: 128 }) }
     }
 
     struct Resolver {
         misses: bool,
         resolved: usize,
+        /// The index calls and the specs the resources were asked with.
+        indexes: Vec<Index>,
+        specs: Vec<ResSpec>,
+        /// The index binding to give: the offset, the buffer and the format (None: the width's own).
+        index_offset: u64,
+        index_buffer: u64,
+        index_format: Option<vk::IndexType>,
+        index_miss: bool,
+    }
+
+    impl Resolver {
+        fn new() -> Self {
+            Self { misses: false, resolved: 0, indexes: Vec::new(), specs: Vec::new(), index_offset: 32, index_buffer: 12,
+                index_format: None, index_miss: false }
+        }
+
+        fn missing() -> Self { Self { misses: true, ..Self::new() } }
     }
 
     impl SlotResolver for Resolver {
-        fn index(&mut self, _: Index) -> Option<IndexBinding> {
-            Some(IndexBinding { buffer: vk::Buffer::from_raw(12), offset: 32, format: vk::IndexType::UINT32 })
+        fn index(&mut self, index: Index) -> Result<IndexBinding, ResolveRefusal> {
+            self.indexes.push(index);
+            if self.index_miss { return Err(ResolveRefusal("fixture_index_miss")); }
+            let format = self.index_format.unwrap_or(if index.width == 4 { vk::IndexType::UINT32 } else { vk::IndexType::UINT16 });
+            Ok(IndexBinding { buffer: vk::Buffer::from_raw(self.index_buffer), offset: self.index_offset, format })
         }
 
-        fn resource(&mut self, resource: &LoweredResource, _: bool, raw: &[u32]) -> Option<(Descriptor, [u32; INFO_DWORDS])> {
-            if self.misses { return None; }
+        fn resource(&mut self, resource: &LoweredResource, spec: &ResSpec, _: bool, raw: &[u32])
+            -> Result<(Descriptor, [u32; INFO_DWORDS]), ResolveRefusal>
+        {
+            if self.misses { return Err(ResolveRefusal("fixture_resource_miss")); }
             self.resolved += 1;
+            self.specs.push(*spec);
             assert_eq!(raw.len(), 4);
             let info = vk::DescriptorBufferInfo { buffer: vk::Buffer::from_raw(99), offset: 0, range: 512 };
-            Some((Descriptor::Buffer(resource.binding, info), [10 * self.resolved as u32, 20, 30, 40]))
+            Ok((Descriptor::Buffer(resource.binding, info), [10 * self.resolved as u32, 20, 30, 40]))
+        }
+    }
+
+    /// The settle source a test scripts: the answer it gives and how often it was asked.
+    struct Settle {
+        answer: Settled,
+        calls: usize,
+    }
+
+    impl SettleSource for Settle {
+        fn settle_epoch(&mut self) -> SettleEpoch { SettleEpoch::new(1) }
+
+        fn settled(&mut self, log: &ReadLog, span: SpanKind, _: &SettleEpoch) -> Settled {
+            assert!(log.len() > 0, "a draw that read nothing has nothing to settle");
+            assert_eq!(span, SpanKind::Point);
+            self.calls += 1;
+            self.answer
         }
     }
 
@@ -1001,11 +1180,15 @@ mod tests {
         memory
     }
 
+    /// The bind then the close's resolve of one draw, in the part's block that already holds one word.
     fn bound(draw: &SlotDraw) -> (Check<SlotRun>, Vec<u32>, Memory) {
         let stored = draw.lookup(&Store::new()).unwrap();
         let mut memory = memory();
         let mut packed = vec![0xaaaa];
-        let result = draw.bind(&stored, &mut memory, &mut Resolver { misses: false, resolved: 0 }, &mut PartWords::default(), &mut packed);
+        let mut words = PartWords::default();
+        let result = draw.bind(&stored, &mut memory, &mut words, &mut packed).and_then(|bound| {
+            draw.resolve(&stored, &bound, &words, &Store::new(), &mut Resolver::new(), &mut packed, &mut Vec::new())
+        });
         (result, packed, memory)
     }
 
@@ -1078,7 +1261,7 @@ mod tests {
         assert_eq!(with(|w| w.primitive = title(5)), "slot_topology_unsupported");
         assert_eq!(with(|w| w.draw_range = title([250, 7])), "slot_index_bounds");
         assert_eq!(with(|w| w.draw_range = title([0, 0])), "slot_index_bounds");
-        assert_eq!(with(|w| w.index = title([0, 0, 256, 0])), "slot_index_bounds");
+        assert_eq!(with(|w| w.index = title([0, 0x4_0000, 256, 0])), "slot_index_bounds");
         assert_eq!(with(|w| w.stream = title(VertexStream { pointer: 0, ..stream() })), "slot_binding_unproven");
         assert_eq!(with(|w| w.root = title([0, 0])), "slot_binding_unproven");
         assert_eq!(with(|w| w.args = title(SlotArgs { instances: 0, start_instance: START, base_vertex: 0 })), "num_instances_zero");
@@ -1203,25 +1386,198 @@ mod tests {
     }
 
     #[test]
-    fn a_bind_that_cannot_resolve_leaves_nothing_behind() {
+    fn a_bind_that_cannot_read_or_shape_leaves_nothing_behind() {
         let draw = draw(&words()).unwrap();
         let stored = draw.lookup(&Store::new()).unwrap();
         let mut packed = vec![1, 2];
         let mut scratch = PartWords::default();
-        let missing = draw.bind(&stored, &mut memory(), &mut Resolver { misses: true, resolved: 0 }, &mut scratch, &mut packed);
-        assert_eq!(missing.err().map(Refused::name), Some("bind_unknown"));
-        assert_eq!((packed, scratch.stage_count(), scratch.reads.len()), (vec![1, 2], 0, 0));
         // A guest word that cannot be read is a named refusal, not a value.
         let mut memory = memory();
         memory.bytes.remove(&(SLOT_TABLE + 2));
-        let refused = draw.bind(&stored, &mut memory, &mut Resolver { misses: false, resolved: 0 }, &mut scratch, &mut vec![]);
+        let refused = draw.bind(&stored, &mut memory, &mut scratch, &mut packed);
         assert_eq!(refused.err().map(Refused::name), Some("bind_read"));
+        assert_eq!((packed.clone(), scratch.stage_count(), scratch.reads.len()), (vec![1, 2], 0, 0));
         // A root pair that is not the root slot's, in a header whose range is not the stage's.
         let mut other = words();
         other.pair.vs.user_end_plus_one = std::num::NonZeroU8::new(9);
         let draw = self::draw(&other).unwrap();
-        let refused = draw.bind(&stored, &mut self::memory(), &mut Resolver { misses: false, resolved: 0 }, &mut scratch, &mut vec![]);
+        let refused = draw.bind(&stored, &mut self::memory(), &mut scratch, &mut packed);
         assert_eq!(refused.err().map(Refused::name), Some("program_interface"));
+        assert_eq!((packed, scratch.stage_count(), scratch.reads.len()), (vec![1, 2], 0, 0));
+    }
+
+    #[test]
+    fn the_bind_resolves_nothing_and_the_close_resolves_and_patches_the_info_words() {
+        let draw = draw(&words()).unwrap();
+        let stored = draw.lookup(&Store::new()).unwrap();
+        let mut packed = vec![0xaaaa];
+        let mut words = PartWords::default();
+        // The bind has no resolver to call: it keeps the words, the reads and the shape.
+        let bound = draw.bind(&stored, &mut memory(), &mut words, &mut packed).unwrap();
+        assert_eq!(bound.stages[0], Some((1, 1)));
+        assert_eq!(bound.stages[1], None);
+        assert_eq!(packed.len(), 1 + 31);
+        assert_eq!(&packed[1 + 21..1 + 29], &[0; 8], "the info words are the close's");
+        assert!(words.reads.len() > 0 && words.stage_count() == 1, "the reads and the values are kept for the close");
+        // The close: the index once (bytes), each resource with the store's spec, the info words patched in.
+        let mut resolver = Resolver::new();
+        let run = draw.resolve(&stored, &bound, &words, &Store::new(), &mut resolver, &mut packed, &mut Vec::new()).unwrap();
+        assert_eq!(run.handle, 3);
+        assert_eq!(resolver.indexes.len(), 1);
+        assert_eq!((resolver.indexes[0].width, resolver.indexes[0].base, resolver.indexes[0].count), (4, INDEX_BASE, 256));
+        assert_eq!(resolver.resolved, 2);
+        assert!(resolver.specs.iter().all(|spec| *spec == ResSpec::Buffer { format: 4, dst_sel: 0xfac }));
+        assert_eq!(&packed[1 + 21..1 + 25], &[10, 20, 30, 40]);
+        assert_eq!(&packed[1 + 25..1 + 29], &[20, 20, 30, 40]);
+    }
+
+    #[test]
+    fn a_resolver_refusal_keeps_its_own_name_and_the_field_it_stopped_at() {
+        let draw = draw(&words()).unwrap();
+        let stored = draw.lookup(&Store::new()).unwrap();
+        let mut packed = vec![0xaaaa];
+        let mut words = PartWords::default();
+        let bound = draw.bind(&stored, &mut memory(), &mut words, &mut packed).unwrap();
+        let close = |resolver: &mut Resolver| {
+            draw.resolve(&stored, &bound, &words, &Store::new(), resolver, &mut packed.clone(), &mut Vec::new())
+        };
+        let missed = close(&mut Resolver::missing()).err().unwrap();
+        assert_eq!((missed.name(), missed.field), ("fixture_resource_miss", "bind.resource"));
+        let index = close(&mut Resolver { index_miss: true, ..Resolver::new() }).err().unwrap();
+        assert_eq!((index.name(), index.field), ("fixture_index_miss", "bind.index"));
+        // An index binding that does not hold the width's range is not a binding: null buffer, misaligned offset, the
+        // wrong index type for the width.
+        for resolver in [Resolver { index_buffer: 0, ..Resolver::new() }, Resolver { index_offset: 34, ..Resolver::new() },
+            Resolver { index_format: Some(vk::IndexType::UINT16), ..Resolver::new() }]
+        {
+            let mut resolver = resolver;
+            let refused = close(&mut resolver).err().unwrap();
+            assert_eq!((refused.name(), refused.field), ("slot_binding_unproven", "bind.index"));
+            assert_eq!(resolver.resolved, 0, "no resource is asked for after a refused index");
+        }
+        // The store has no spec for a resource of the stage: a program interface refusal, not a default.
+        struct NoSpec(Store);
+        impl SlotStore for NoSpec {
+            fn resolve(&self, vs: PacketHeader, ps: Option<PacketHeader>) -> Result<SealedPair, Refusal> { self.0.resolve(vs, ps) }
+            fn objects(&self, handle: u16) -> Option<PreparedObjects> { self.0.objects(handle) }
+            fn by_pair_id(&self, id: u64) -> Option<PreparedObjects> { self.0.by_pair_id(id) }
+            fn lowered(&self, handle: u16) -> Option<Result<&'static Lowered, Refusal>> { self.0.lowered(handle) }
+            fn layout(&self, handle: u16) -> Option<&'static [Binding]> { self.0.layout(handle) }
+            fn res_spec(&self, _: u16, _: bool, _: u16) -> Option<ResSpec> { None }
+            fn limits(&self) -> Option<StoreLimits> { self.0.limits() }
+        }
+        let refused = draw.resolve(&stored, &bound, &words, &NoSpec(Store::new()), &mut Resolver::new(), &mut packed.clone(), &mut Vec::new());
+        assert_eq!(refused.err().map(|r| (r.name(), r.field)), Some(("program_interface", "bind.resource")));
+    }
+
+    #[test]
+    fn the_index_width_is_the_strides_two_or_four_bytes_and_nothing_else() {
+        let words_of = |stride: u32| [INDEX_BASE as u32, (INDEX_BASE >> 32) as u32 | (stride << 16), 256, 0];
+        assert_eq!(index_of(words_of(4)).map(|i| (i.base, i.width, i.count)).ok(), Some((INDEX_BASE, 4, 256)));
+        assert_eq!(index_of(words_of(2)).map(|i| i.width).ok(), Some(2));
+        // Never a default: 0, 1, 3, 8 and the field's top value refuse by name, at the draw's index word.
+        for stride in [0, 1, 3, 8, 0x3fff] {
+            let refused = index_of(words_of(stride)).err().unwrap();
+            assert_eq!((refused.name(), refused.field), ("slot_index_width_unproven", "draw.index"));
+        }
+        // The lowering takes the refusal; a 2 byte index lowers and is placed as 2 bytes.
+        assert_eq!(with(|w| w.index = title(words_of(3))), "slot_index_width_unproven");
+        let mut w = words();
+        w.index = title(words_of(2));
+        let draw = draw(&w).unwrap();
+        assert_eq!(draw.index.width, 2);
+        let stored = draw.lookup(&Store::new()).unwrap();
+        let mut packed = vec![];
+        let mut kept = PartWords::default();
+        let bound = draw.bind(&stored, &mut memory(), &mut kept, &mut packed).unwrap();
+        let mut resolver = Resolver::new();
+        draw.resolve(&stored, &bound, &kept, &Store::new(), &mut resolver, &mut packed, &mut Vec::new()).unwrap();
+        assert_eq!(resolver.indexes[0].width, 2);
+    }
+
+    /// Two draws bound into one block, each with its own kept words (the close's input).
+    struct Pass {
+        draws: Vec<SlotDraw>,
+        bound: Vec<SlotBound>,
+        words: Vec<PartWords>,
+        packed: Vec<u32>,
+        memory: Memory,
+    }
+
+    fn pass_of_two() -> Pass {
+        let mut second_words = words();
+        second_words.draw_range = title([36, 12]);
+        let draws = vec![draw(&words()).unwrap(), draw(&second_words).unwrap()];
+        let stored = draws[0].lookup(&Store::new()).unwrap();
+        let (mut bound, mut kept, mut packed, mut memory) = (Vec::new(), Vec::new(), Vec::new(), memory());
+        for draw in &draws {
+            let mut words = PartWords::default();
+            bound.push(draw.bind(&stored, &mut memory, &mut words, &mut packed).unwrap());
+            kept.push(words);
+        }
+        Pass { draws, bound, words: kept, packed, memory }
+    }
+
+    fn close(pass: &mut Pass, store: &Store, resolver: &mut Resolver, settle: &mut Settle) -> Check<(Vec<SlotRun>, Vec<Tsharp>)> {
+        let items: Vec<CloseDraw<'_>> = pass.draws.iter().zip(&pass.bound).zip(&pass.words)
+            .map(|((draw, bound), words)| CloseDraw { draw, bound, words, handle: 3 }).collect();
+        close_draws(&items, store, resolver, settle, &mut pass.memory, &mut pass.packed)
+    }
+
+    #[test]
+    fn the_bind_keeps_each_draws_words_and_the_close_settles_them_before_anything_resolves() {
+        // Each draw kept its own words: the root slot table and the recipe's reads, one log per draw.
+        let mut pass = pass_of_two();
+        assert!(pass.words.iter().all(|w| w.reads.len() == 9 && w.stage_count() == 1));
+        // Settled and unchanged: both draws are resolved, in order, once each.
+        let mut resolver = Resolver::new();
+        let mut settle = Settle { answer: Settled::Proven, calls: 0 };
+        let (runs, sampled) = close(&mut pass, &Store::new(), &mut resolver, &mut settle).unwrap();
+        assert_eq!((runs.len(), sampled.len(), settle.calls, resolver.indexes.len(), resolver.resolved), (2, 0, 2, 2, 4));
+        // An answer that is not Proven (the source's own cause is not a name here) refuses before the resolver is asked.
+        let mut pass = pass_of_two();
+        let mut resolver = Resolver::new();
+        let mut settle = Settle { answer: Settled::Unknown("gpu_write_pending"), calls: 0 };
+        let refused = close(&mut pass, &Store::new(), &mut resolver, &mut settle).err().unwrap();
+        assert_eq!((refused.name(), refused.field), ("slot_words_unsettled", "bind.words"));
+        assert_eq!((settle.calls, resolver.indexes.len(), resolver.resolved), (1, 0, 0));
+        // A byte that changed between the bind and the close (the interval's own write): refused by the re-read, and the
+        // second draw's words are not enough to save the first.
+        let mut pass = pass_of_two();
+        pass.memory.put16(SLOT_TABLE + 2, 7);
+        let mut resolver = Resolver::new();
+        let mut settle = Settle { answer: Settled::Proven, calls: 0 };
+        let refused = close(&mut pass, &Store::new(), &mut resolver, &mut settle).err().unwrap();
+        assert_eq!(refused.name(), "slot_words_unsettled");
+        assert_eq!((resolver.indexes.len(), resolver.resolved), (0, 0));
+        // A guest range that cannot be read again is not settled either.
+        let mut pass = pass_of_two();
+        pass.memory.bytes.remove(&(SLOT_TABLE + 2));
+        let refused = close(&mut pass, &Store::new(), &mut Resolver::new(), &mut Settle { answer: Settled::Proven, calls: 0 });
+        assert_eq!(refused.err().map(Refused::name), Some("slot_words_unsettled"));
+        // The second draw's change refuses the pass before the first draw is resolved.
+        let mut pass = pass_of_two();
+        let at = pass.words[1].reads.ranges().last().unwrap().0;
+        let byte = pass.memory.bytes[&at];
+        pass.memory.bytes.insert(at, !byte);
+        let mut resolver = Resolver::new();
+        let refused = close(&mut pass, &Store::new(), &mut resolver, &mut Settle { answer: Settled::Proven, calls: 0 });
+        assert_eq!(refused.err().map(Refused::name), Some("slot_words_unsettled"));
+        assert_eq!(resolver.indexes.len(), 0, "every draw is settled before the first is resolved");
+        // A draw that read nothing has nothing to settle (the source is never asked: its assert would fire).
+        let mut empty = PartWords::default();
+        assert_eq!(settle_words(&empty, &mut Memory::default(), &mut Settle { answer: Settled::Unknown("x"), calls: 0 }), Ok(()));
+        empty.clear();
+    }
+
+    #[test]
+    fn a_pair_that_is_not_the_one_the_draw_was_lowered_under_is_refused_at_the_close() {
+        let mut pass = pass_of_two();
+        let items: Vec<CloseDraw<'_>> = pass.draws.iter().zip(&pass.bound).zip(&pass.words)
+            .map(|((draw, bound), words)| CloseDraw { draw, bound, words, handle: 9 }).collect();
+        let refused = close_draws(&items, &Store::new(), &mut Resolver::new(), &mut Settle { answer: Settled::Proven, calls: 0 },
+            &mut pass.memory, &mut pass.packed);
+        assert_eq!(refused.err().map(|r| (r.name(), r.field)), Some(("slot_pair_differs", "pair")));
     }
 
     #[test]
@@ -1249,7 +1605,7 @@ mod tests {
         let mut names: Vec<&str> = SlotRefusal::OWN.iter().map(|r| r.name()).collect();
         for wanted in ["slot_pair_unstored", "slot_state_unread", "slot_binding_unproven", "slot_colour_write",
             "slot_stencil_unproven", "fade_walk_unsupported", "optional_drawer_unsupported", "indirect_multi_unsupported",
-            "slot0_unsupported"]
+            "slot0_unsupported", "slot_index_width_unproven", "slot_words_unsettled"]
         {
             assert!(names.contains(&wanted), "{wanted}");
         }
@@ -1258,6 +1614,7 @@ mod tests {
         names.dedup();
         assert_eq!(names.len(), count);
         assert_eq!(SlotRefusal::State(Refusal::StoreMiss).name(), "store_miss");
+        assert_eq!(SlotRefusal::Resolver("rres_view_busy").name(), "rres_view_busy");
     }
 
     fn direct_device(device: &ash::Device) -> Device {

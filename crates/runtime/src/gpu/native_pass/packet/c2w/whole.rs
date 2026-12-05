@@ -11,17 +11,19 @@
 //! `Facts` is produced by `FactsSource`: the live source (`whole_facts::LiveFacts`) joins the producer seal's draw
 //! receipts, the dp record built at the bind over copies of the pass's words (`whole_inputs`) and the accepted entry,
 //! by equal packet address. Whatever no producer yet gives (the title's lifetimes, the emission and setter receipts,
-//! the pair windows, the prior writes, the resource resolver) refuses by its own name at the bind, and the interval runs
-//! old, which is the strict outcome.
+//! the pair windows, the prior writes, the resource resolver) refuses by its own name, and the interval runs old, which
+//! is the strict outcome. The slot bindings are resolved at the close (`close_inner`): after the dp record and the
+//! backing recheck and before the SGPR upload, in one walk (`Backend::slot_walk`), then one commit, then the sampled
+//! list, then the hazard check.
 //! native: pass completion on the CP. Not yet checked.
 #![allow(dead_code)] // The CP hooks and the live facts source land with the producer lanes.
 
 use super::prepare::spot::{self as prep, PacketKind, PassWindow, PreparedSpot, SgprRoom};
 pub(in crate::gpu) use super::whole_inputs::BindInputs;
 use crate::gpu::desc::Tsharp;
-use crate::gpu::native_pass::direct::ring::Uploaded;
+use crate::gpu::native_pass::direct::{bindings::GuestWords, depth_slots::{SlotResolver, SlotStore}, ring::Uploaded, store_client::SettleSource};
 use crate::gpu::exec::open_pass::{DrawWitness, OpenPass, PassRefusal, ReadGen, ReadKey};
-use crate::gpu::exec::{Exec, open_pass, rres::{BackingHold, depth_pass::CloseInput, handback as hb}};
+use crate::gpu::exec::{Exec, open_pass, rres::{BackingHold, Placement, PlacementWalk, depth_pass::CloseInput, handback as hb}};
 use crate::gpu::images::{ImageKey, ProvenTarget};
 use crate::gpu::native_pass::packet::{spot as seal, spot::SealWindow};
 use crate::gpu::native_pass::sw_feed;
@@ -333,6 +335,23 @@ pub(in crate::gpu) struct CloseFacts {
     pub room_batch_ends: u64,
 }
 
+/// What the close's slot walk hands the facts: the resolver of the one placement walk, the settle source, a fresh guest
+/// reader (for the re-read of the bind's reads), the native store (looked up again at the close: the facts hold no
+/// handle) and the mapping generation now.
+pub(in crate::gpu) struct SlotClose<'a> {
+    pub resolver: &'a mut dyn SlotResolver,
+    pub settle: &'a mut dyn SettleSource,
+    pub guest: &'a mut dyn GuestWords,
+    pub store: &'a dyn SlotStore,
+    pub map_gen: u64,
+}
+
+/// A resolver the close can run in the executor: the `SlotResolver` calls, then the end of its walk. `finish` gives the
+/// walk and the answers it placed, for the one commit (None: it placed nothing, there is nothing to commit).
+pub(in crate::gpu) trait CloseResolver: SlotResolver + Sized {
+    fn finish(self) -> Option<(PlacementWalk, Vec<Placement>)>;
+}
+
 /// The executor's operations the pass needs, over its own state only.
 pub(in crate::gpu) trait Backend {
     /// The proved record of the pass (R-RES `PassRecord`, with the claim and the target).
@@ -349,6 +368,13 @@ pub(in crate::gpu) trait Backend {
     /// The hazard check over the target's key and the images the draws sample (`sampled`: each T# with its read
     /// generation), added to `keys`.
     fn hazards(&self, sampled: &[(Tsharp, u64)], keys: &mut Vec<ImageKey>) -> Result<(), PassRefusal>;
+    /// The close's one placement walk: runs `resolve` with the walk's resolver, settle source, guest reader, store and
+    /// mapping generation (every draw's bindings are resolved inside it), then commits what the walk placed once. A
+    /// commit refusal is `slot_commit_<the refusal>`. A test backend with no executor runs nothing.
+    fn slot_walk(&mut self, resolve: &mut dyn FnMut(SlotClose<'_>) -> Result<(), &'static str>) -> Result<(), &'static str> {
+        let _ = resolve;
+        Ok(())
+    }
     /// Uploads the pass's packed SGPR words into the recording batch's ring (the part's one upload). A test backend
     /// has no ring.
     fn stage_sgpr(&mut self, words: &[u32]) -> Result<Uploaded, &'static str> { let _ = words; Ok(Uploaded::default()) }
@@ -398,8 +424,13 @@ pub(in crate::gpu) trait Facts {
     fn sgpr_need(&self) -> usize;
     /// The packed SGPR words of the pass (staged once, at the close).
     fn sgpr_words(&self) -> &[u32] { &[] }
-    /// The images the draws sample (T# and its read generation), for the close's hazard check.
+    /// The images the draws sample (T# and its label), for the close's hazard check. Empty until `slots_committed`.
     fn sampled(&self) -> &[(Tsharp, u64)] { &[] }
+    /// The close's resolve (inside `Backend::slot_walk`): every draw's kept bind reads settled, then every draw's index
+    /// and resources resolved and the info words patched into the SGPR words. The answers wait for the commit.
+    fn resolve_slots(&self, close: SlotClose<'_>) -> Result<(), &'static str> { let _ = close; Ok(()) }
+    /// After the one commit succeeded: fills `sampled` and makes the SGPR words final.
+    fn slots_committed(&self) {}
     /// Makes the part from the staged upload: every draw's run pushed, before the draws are appended.
     fn start_part(&self, uploaded: Uploaded) -> Result<(), &'static str> { let _ = uploaded; Ok(()) }
     /// F1: the copy of the register-pair table the packet at `at` loads: (table address, its words). None: the pass
@@ -731,14 +762,14 @@ fn close_inner<P: Port>(port: &mut P, walk: &mut Walk<P::State>, id: u64, timing
     let be = port.backend().ok_or(name::NOT_SERIAL)?;
     if let Some(t) = timing { t.start(); }
 
-    // 1. The executor's pass, then hazards (F2), the read set (F3) and the witnesses.
+    // 1. The executor's pass, then the read set (F3) and the witnesses (the hazards (F2) follow the slot walk).
     let t0 = tick(timing);
     let open = be.pass_take(id).map_err(PassRefusal::name)?;
     let facts_ref: &dyn Facts = &*walk.facts;
     let target = facts_ref.target()?;
     let mut keys = vec![target.key];
     keys.extend(open.draws().iter().flat_map(|d| d.reads.iter().map(|(k, _)| open_pass::pass_ops::key_of(k))));
-    be.hazards(facts_ref.sampled(), &mut keys).map_err(PassRefusal::name)?;
+    // (The hazard check runs after the slot walk: its sampled list is the walk's answer.)
     open.check_read_set(|k| be.read_gen(k)).map_err(PassRefusal::name)?;
     if walk.draws.len() as u32 != walk.scan.draws || open.draws().len() != walk.draws.len() {
         return Err(name::DRAW_COUNT);
@@ -794,6 +825,13 @@ fn close_inner<P: Port>(port: &mut P, walk: &mut Walk<P::State>, id: u64, timing
         flush_serves_wait: if ends_boundary { Fact::Absent } else { Fact::Unproved("a mid-pass batch end is not proved a boundary one") },
     };
     let record = be.record(handback, hold, target)?;
+    // The slot bindings (fix 12), after the record and the backing recheck and before anything is uploaded or recorded:
+    // one walk resolves every draw, one commit, the sampled list is filled, then the hazard check over it (F2).
+    let t0 = tick(timing);
+    be.slot_walk(&mut |close| facts_ref.resolve_slots(close))?;
+    facts_ref.slots_committed();
+    be.hazards(facts_ref.sampled(), &mut keys).map_err(PassRefusal::name)?;
+    note(timing, C2Phase::Bindings, t0);
     // The part: one upload of the packed SGPR words, then every draw's run pushed (before any recording).
     let uploaded = be.stage_sgpr(facts_ref.sgpr_words())?;
     facts_ref.start_part(uploaded)?;
@@ -886,6 +924,26 @@ fn to_handback(rec: prep::PassRecord<(), ()>, hold: BackingHold, target: ProvenT
     }
 }
 
+/// The close's one walk in the executor: `resolve` runs with the resolver, the settle source of this executor, a fresh
+/// guest reader and the live store; then what the resolver placed is committed once, `slot_commit_<refusal>` on a
+/// refusal (the walk's batch, mapping or backing moved).
+fn close_walk<R: CloseResolver>(
+    exec: &mut Exec, mut resolver: R, resolve: &mut dyn FnMut(SlotClose<'_>) -> Result<(), &'static str>,
+) -> Result<(), &'static str> {
+    {
+        let mut guest = crate::gpu::native_pass::direct::bindings::Guest::new();
+        let mut settle = crate::gpu::native_pass::rres_settle::RresSettle::with_span(exec.settle_source(), crate::gpu::exec::settled::Span::Unread);
+        resolve(SlotClose {
+            resolver: &mut resolver, settle: &mut settle, guest: &mut guest, store: &crate::gpu::native_pass::direct::depth_slots::LiveStore,
+            map_gen: crate::mem::MAP_GEN.load(std::sync::atomic::Ordering::Acquire),
+        })?;
+    }
+    match resolver.finish() {
+        Some((walk, answers)) => open_pass::pass_ops::commit_slot_answers(exec, &walk, &answers),
+        None => Ok(()),
+    }
+}
+
 fn window_fact(f: Fact) -> hb::Proved<()> {
     match f { Fact::Absent => hb::Proved::Absent, Fact::Yes => hb::Proved::Yes(()), Fact::Unproved(why) => hb::Proved::Unproved(why) }
 }
@@ -909,6 +967,11 @@ impl Backend for Exec {
         }
     }
     fn hazards(&self, sampled: &[(Tsharp, u64)], keys: &mut Vec<ImageKey>) -> Result<(), PassRefusal> { self.pass_close_hazards_sampled(sampled, keys) }
+    fn slot_walk(&mut self, resolve: &mut dyn FnMut(SlotClose<'_>) -> Result<(), &'static str>) -> Result<(), &'static str> {
+        // Until R-RES's native resolver (rres_slot.rs) lands, no resolver answers: every pass that reaches this point
+        // refuses `slot_resolver_unbuilt`. The native one replaces `RefuseAllResolver` on this line and nothing else.
+        close_walk(self, super::whole_facts::RefuseAllResolver, resolve)
+    }
     fn stage_sgpr(&mut self, words: &[u32]) -> Result<Uploaded, &'static str> { self.stage_c2w_sgpr(words).map_err(|why| why.name()) }
     fn draw_end(&self) -> Option<(u64, u64)> { Some(self.pass_draw_end()) }
     fn readback(&mut self, target: &ProvenTarget) { let _ = self.pass_readback(target); }
@@ -1064,6 +1127,22 @@ mod tests {
     use ash::vk::Handle;
     use std::cell::{Cell, RefCell};
     use std::rc::Rc;
+    use crate::gpu::native_pass::direct::{
+        bindings::{Guest, ReadLog}, depth_slots::LiveStore, store_client::{SettleEpoch, Settled, SpanKind},
+    };
+
+    thread_local! { static ORDER: RefCell<Vec<&'static str>> = const { RefCell::new(Vec::new()) }; }
+
+    /// Notes one step of the close, in the order it ran.
+    fn logged(step: &'static str) { ORDER.with_borrow_mut(|order| order.push(step)); }
+
+    /// A settle source that proves everything (the fake close reads nothing).
+    struct Quiet;
+
+    impl SettleSource for Quiet {
+        fn settle_epoch(&mut self) -> SettleEpoch { SettleEpoch::new(1) }
+        fn settled(&mut self, _: &ReadLog, _: SpanKind, _: &SettleEpoch) -> Settled { Settled::Proven }
+    }
 
     /// The counters and the slice list are process-wide: the tests that read them run one at a time.
     static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
@@ -1109,12 +1188,14 @@ mod tests {
         after: u32,
         leading: u32,
         claims: u32,
+        /// The one commit of the slot walk refuses with this name.
+        commit_err: Option<&'static str>,
     }
 
     impl FakeBe {
         fn new() -> Self {
             Self { slot: PassSlot::default(), claim_err: None, hazard: false, wgen: Cell::new(1), cb: Some(CBS[0]), sgpr_short: false,
-                room_calls: 0, private: false, publish_err: None, finish_err: None, after: 0, leading: 0, claims: 0 }
+                room_calls: 0, private: false, publish_err: None, finish_err: None, after: 0, leading: 0, claims: 0, commit_err: None }
         }
     }
 
@@ -1135,6 +1216,7 @@ mod tests {
             match self.claim_err { Some(why) => Err(why), None => Ok(None) }
         }
         fn hazards(&self, _: &[(Tsharp, u64)], keys: &mut Vec<ImageKey>) -> Result<(), PassRefusal> {
+            logged("hazards");
             assert!(!keys.is_empty(), "the target's key seeds the hazard check");
             if self.hazard { Err(PassRefusal::DepthOverwriteOrderUnproved) } else { Ok(()) }
         }
@@ -1145,7 +1227,17 @@ mod tests {
         fn leading_end(&mut self) { self.leading += 1; }
         fn batch(&self) -> u64 { 8 }
         fn private(&self) -> bool { self.private }
-        fn record(&self, _: prep::PassRecord<(), ()>, _: Option<BackingHold>, _: ProvenTarget) -> Result<(), &'static str> { Ok(()) }
+        fn record(&self, _: prep::PassRecord<(), ()>, _: Option<BackingHold>, _: ProvenTarget) -> Result<(), &'static str> { logged("record"); Ok(()) }
+        fn slot_walk(&mut self, resolve: &mut dyn FnMut(SlotClose<'_>) -> Result<(), &'static str>) -> Result<(), &'static str> {
+            logged("walk");
+            resolve(SlotClose {
+                resolver: &mut super::super::whole_facts::RefuseAllResolver, settle: &mut Quiet, guest: &mut Guest::new(),
+                store: &LiveStore, map_gen: 1,
+            })?;
+            logged("commit");
+            match self.commit_err { Some(why) => Err(why), None => Ok(()) }
+        }
+        fn stage_sgpr(&mut self, _: &[u32]) -> Result<Uploaded, &'static str> { logged("stage_sgpr"); Ok(Uploaded::default()) }
         fn finish(&self, cb: vk::CommandBuffer, _: &(), close: CloseFacts) -> Result<(), &'static str> {
             let device = defer::test_device();
             let all = vk::PipelineStageFlags::ALL_COMMANDS;
@@ -1206,6 +1298,8 @@ mod tests {
         saw_draws: Rc<Cell<usize>>,
         /// (packet, table, words) of the one pair load the pass copied.
         pairs: Option<(u64, u64, Vec<u32>)>,
+        /// The close's resolve refuses with this name.
+        resolve_err: Option<&'static str>,
     }
 
     impl Facts for FakeFacts {
@@ -1229,6 +1323,13 @@ mod tests {
         }
         fn lowered_witness(&self, _: u32) -> Option<Vec<(u16, u32)>> { self.lowered.clone() }
         fn sgpr_need(&self) -> usize { 64 }
+        fn resolve_slots(&self, close: SlotClose<'_>) -> Result<(), &'static str> {
+            logged("resolve");
+            assert_eq!(close.map_gen, 1);
+            match self.resolve_err { Some(why) => Err(why), None => Ok(()) }
+        }
+        fn slots_committed(&self) { logged("sampled"); }
+        fn start_part(&self, _: Uploaded) -> Result<(), &'static str> { logged("start_part"); Ok(()) }
         fn append(&self, cb: vk::CommandBuffer, ordinal: u64, cold: bool) -> prep::DrawPos {
             assert!(cold);
             let device = defer::test_device();
@@ -1253,11 +1354,13 @@ mod tests {
         reads_err: bool,
         saw_draws: Rc<Cell<usize>>,
         pairs: Option<(u64, u64, Vec<u32>)>,
+        resolve_err: Option<&'static str>,
     }
 
     impl FakeSource {
         fn new() -> Self {
-            Self { refuse: None, clear: true, lowered: Some(vec![(REG, 5)]), reads_err: false, saw_draws: Rc::default(), pairs: None }
+            Self { refuse: None, clear: true, lowered: Some(vec![(REG, 5)]), reads_err: false, saw_draws: Rc::default(), pairs: None,
+                resolve_err: None }
         }
     }
 
@@ -1268,7 +1371,7 @@ mod tests {
             if let Some(why) = self.refuse { return Err(why); }
             Ok(Box::new(FakeFacts { key: sw_feed::PassKey { epoch: win.epoch, producer: win.producer, bind_serial: win.bind_serial },
                 clear: self.clear, lowered: self.lowered.clone(), reads_err: self.reads_err, appended: RefCell::default(),
-                saw_draws: self.saw_draws.clone(), pairs: self.pairs.clone() }))
+                saw_draws: self.saw_draws.clone(), pairs: self.pairs.clone(), resolve_err: self.resolve_err }))
         }
     }
 
@@ -1320,6 +1423,7 @@ mod tests {
         reset_counts();
         let _ = sw_feed::log::take();
         CLOSES.with_borrow_mut(Vec::clear);
+        ORDER.with_borrow_mut(Vec::clear);
         guard
     }
 
@@ -1500,6 +1604,64 @@ mod tests {
         let trace = walk(&mut wcp, &mut port, &FakeSource::new(), &mem);
         assert_eq!(trace.executed.len(), 3);
         assert_eq!(totals(), (0, 0, 0, Vec::new()));
+    }
+
+    // ----- the close's order (fix 12) -----
+
+    const CLOSE_ORDER: [&str; 8] = ["record", "walk", "resolve", "commit", "sampled", "hazards", "stage_sgpr", "start_part"];
+
+    /// Runs the standard interval with `setup` and returns (the close's steps, the refusal counts, the registers restored).
+    fn close_steps(setup: impl FnOnce(&mut FakePort, &mut FakeSource)) -> (Vec<&'static str>, Vec<(&'static str, u64)>, usize) {
+        reset_counts();
+        claimed();
+        let _device = defer::test_device();
+        let mem = standard();
+        let mut port = FakePort::new();
+        let mut source = FakeSource::new();
+        setup(&mut port, &mut source);
+        let before = list_origin();
+        let mut wcp = pending(&mem);
+        let _ = walk(&mut wcp, &mut port, &source, &mem);
+        let counts = totals().3;
+        if !counts.is_empty() { assert_eq!(list_origin(), before, "a refusal leaves the batch list as it was"); }
+        let _ = defer::release();
+        (ORDER.take(), counts, port.restored.len())
+    }
+
+    #[test]
+    fn the_close_resolves_after_the_record_then_commits_once_fills_sampled_hazards_then_stages_the_sgpr() {
+        let _g = gate();
+        let (steps, counts, restored) = close_steps(|_, _| {});
+        assert_eq!(steps, CLOSE_ORDER);
+        assert_eq!((counts, restored), (vec![], 0));
+    }
+
+    #[test]
+    fn a_refusal_at_the_walk_stops_the_close_there_and_the_interval_replays() {
+        let _g = gate();
+        // The resolve refuses (the resolver is unbuilt, a read is unsettled ...): no commit, no sampled list, no hazards,
+        // nothing staged or recorded.
+        let (steps, counts, restored) = close_steps(|_, s| s.resolve_err = Some("slot_resolver_unbuilt"));
+        assert_eq!(steps, ["record", "walk", "resolve"]);
+        assert_eq!((counts, restored), (vec![("slot_resolver_unbuilt", 1)], 1));
+        // The one commit refuses `slot_commit_<refusal>`: the resolve ran, nothing after it did.
+        let (steps, counts, restored) = close_steps(|p, _| p.be.commit_err = Some("slot_commit_resolver_map_moved"));
+        assert_eq!(steps, ["record", "walk", "resolve", "commit"]);
+        assert_eq!((counts, restored), (vec![("slot_commit_resolver_map_moved", 1)], 1));
+        // The hazard check runs on the committed list and before the upload: a hit stops there.
+        let (steps, counts, _) = close_steps(|p, _| p.be.hazard = true);
+        assert_eq!(steps, ["record", "walk", "resolve", "commit", "sampled", "hazards"]);
+        assert_eq!(counts, vec![("depth_overwrite_order_unproved", 1)]);
+    }
+
+    #[test]
+    fn a_refusal_before_the_record_never_reaches_the_walk() {
+        let _g = gate();
+        // The room probe and the close-time attachment come first, and the read set and witnesses before them.
+        let (steps, _, _) = close_steps(|_, s| s.lowered = Some(vec![(REG, 6)]));
+        assert_eq!(steps, Vec::<&str>::new());
+        let (steps, _, _) = close_steps(|p, _| p.be.cb = None);
+        assert_eq!(steps, Vec::<&str>::new());
     }
 
     // ----- every refusal, by name -----

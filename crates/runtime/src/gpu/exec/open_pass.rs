@@ -148,6 +148,15 @@ impl PassSlot {
         self.open.as_mut()
     }
 
+    /// Why the last open pass is gone: `BatchesOverCap` for the cap, `BatchDropped` for a release
+    /// site, the recorded reason otherwise. `None` while a pass is open, after a clean close, or
+    /// when nothing was ever opened. Set where the pass goes, cleared on the next open. A close
+    /// that reports the reason (`take`, the room batch) consumes it.
+    #[inline]
+    pub(in crate::gpu) fn gone_reason(&self) -> Option<PassRefusal> {
+        self.gone.map(|(_, why)| why)
+    }
+
     /// Opens a pass. `batch_recording`: the executor records a batch now (it counts as the first).
     /// A pass already open: both refuse (F5), the open one is dropped and its id returned in the
     /// refusal so the caller sends its interval to the old core.
@@ -215,6 +224,12 @@ impl Exec {
     /// The close: takes the pass (`PassSlot::take`).
     pub(in crate::gpu) fn pass_take(&mut self, pass_id: u64) -> Result<OpenPass, PassRefusal> {
         self.pass.take(pass_id)
+    }
+
+    /// Why the last open pass is gone (`PassSlot::gone_reason`).
+    #[inline]
+    pub(in crate::gpu) fn pass_gone_reason(&self) -> Option<PassRefusal> {
+        self.pass.gone_reason()
     }
 
     /// A refusal before the close: drops the pass; its id so the caller routes the interval old.
@@ -398,6 +413,40 @@ mod tests {
         open(&mut s, 3, true).unwrap();
         assert_eq!(s.take(4).unwrap_err(), PassRefusal::NotOpen);
         assert!(!s.is_open());
+    }
+
+    #[test]
+    fn gone_reason_tells_over_cap_from_release_drop() {
+        let mut s = PassSlot::default();
+        assert_eq!(s.gone_reason(), None);
+        open(&mut s, 1, true).unwrap();
+        assert_eq!(s.gone_reason(), None);
+        for _ in 0..5 {
+            s.batch_begun();
+        }
+        assert_eq!(s.gone_reason(), None);
+        assert_eq!(s.batch_begun(), Some(1));
+        assert_eq!(s.gone_reason(), Some(PassRefusal::BatchesOverCap));
+
+        open(&mut s, 2, true).unwrap();
+        assert_eq!(s.drop_with(PassRefusal::BatchDropped), Some(2));
+        assert_eq!(s.gone_reason(), Some(PassRefusal::BatchDropped));
+        open(&mut s, 3, true).unwrap();
+        assert_eq!(s.drop_with(PassRefusal::RoomNotRecording), Some(3));
+        assert_eq!(s.gone_reason(), Some(PassRefusal::RoomNotRecording));
+    }
+
+    #[test]
+    fn gone_reason_cleared_on_next_open() {
+        let mut s = PassSlot::default();
+        open(&mut s, 1, true).unwrap();
+        s.drop_with(PassRefusal::BatchDropped);
+        assert_eq!(s.gone_reason(), Some(PassRefusal::BatchDropped));
+        open(&mut s, 2, true).unwrap();
+        assert!(s.is_open());
+        assert_eq!(s.gone_reason(), None);
+        s.take(2).unwrap();
+        assert_eq!(s.gone_reason(), None);
     }
 
     #[test]

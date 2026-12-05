@@ -16,6 +16,7 @@ use crate::gpu::native_pass::direct::{
     plan::{Kind, LoweredResource},
     walk::IndexBinding,
 };
+use crate::gpu::native_pass::rres_settle::CopyStamp;
 use crate::gpu::native_pass::rres_slot::{self, Closing, IndexArgs, PassBytes, RresSlots, SlotRefusal};
 use crate::gpu::forward::PacketWord;
 use crate::mem::GuestCopyError;
@@ -23,7 +24,10 @@ use crate::mem::GuestCopyError;
 pub(in crate::gpu) struct Slots<'a>(RresSlots<'a>);
 
 impl<'a> Slots<'a> {
-    pub(in crate::gpu) fn new(bytes: &'a mut dyn PassBytes, mem: &'a mut dyn GuestWords) -> Self { Self(RresSlots::new(bytes, mem)) }
+    /// The resolver of a pass's close, holding the copy stamp of its settle.
+    pub(in crate::gpu) fn new(bytes: &'a mut dyn PassBytes, mem: &'a mut dyn GuestWords, stamp: CopyStamp) -> Self {
+        Self(RresSlots::with_stamp(bytes, mem, stamp))
+    }
 }
 
 impl NativeSlots for Slots<'_> {
@@ -108,7 +112,7 @@ mod tests {
     fn the_static_missing_source_is_unavailable_by_rress_name_and_inputs_keep_their_names() {
         assert_eq!(available(), Err("rres_native_source_missing"));
         let (mut arena, mut memory) = (Arena { mem: vec![0; 4096], used: 0 }, Memory);
-        let mut slots = Slots::new(&mut arena, &mut memory);
+        let mut slots = Slots::new(&mut arena, &mut memory, CopyStamp::test(1));
         // A bad input is refused by R-RES's own check name, through the adapter.
         let bad = Index { base: 0x1000, count: 3, width: 8 };
         assert_eq!(slots.resolve_index(bad, None).err(), Some("rres_index_width"));
@@ -119,9 +123,18 @@ mod tests {
     }
 
     #[test]
+    fn a_resolver_with_no_stamp_copies_nothing_and_the_adapter_keeps_the_name() {
+        let (mut arena, mut memory) = (Arena { mem: vec![0; 4096], used: 0 }, Memory);
+        let mut slots = Slots(RresSlots::new(&mut arena, &mut memory));
+        let good = Index { base: 0x4_0000_1000, count: 3, width: 4 };
+        assert_eq!(slots.resolve_index(good, Some(IndexArgs { first: 0, count: 3 })).err(), Some("rres_copy_epoch_missing"));
+        assert_eq!(arena.used, 0);
+    }
+
+    #[test]
     fn an_index_with_its_args_is_answered_from_the_arena() {
         let (mut arena, mut memory) = (Arena { mem: vec![0; 4096], used: 0 }, Memory);
-        let mut slots = Slots::new(&mut arena, &mut memory);
+        let mut slots = Slots::new(&mut arena, &mut memory, CopyStamp::test(1));
         let good = Index { base: 0x4_0000_1000, count: 3, width: 4 };
         let args = Some(IndexArgs { first: 0, count: 3 });
         assert!(slots.resolve_index(good, args).is_ok());

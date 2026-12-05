@@ -351,6 +351,8 @@ pub(in crate::gpu) struct Record {
     blocks: Vec<Block>,
     references: Vec<Reference>,
     draws: BTreeMap<([u64; PATH], u64), Draw>,
+    /// The key of each issued DISPATCH_DIRECT, as `use_draw` checked it against the occurrence (a dispatch is no `Draw`).
+    dispatches: BTreeMap<([u64; PATH], u64), DrawKey>,
     writes: Vec<Write>,
     first_pass: Option<usize>,
     viewport_at_bind: Option<[Word; 6]>,
@@ -465,7 +467,7 @@ impl Builder {
         let prior = std::mem::replace(&mut input.prior_writes, Ok(Vec::new()));
         let mut builder = Self {
             record: Record { capture, input, commands: Vec::new(), children: Vec::new(), blocks: Vec::new(), references: Vec::new(),
-                draws: BTreeMap::new(), writes: Vec::new(), first_pass: None, viewport_at_bind: None,
+                draws: BTreeMap::new(), dispatches: BTreeMap::new(), writes: Vec::new(), first_pass: None, viewport_at_bind: None,
                 clear: Vec::new(), terminal_veto: Ok(()), written: [0; FILE_WORDS] },
             frames: vec![Frame { buffer: 0, next, end, draw_ordinal, edge: None, in_pass: false }],
             callers: [0; PATH], state: ContextWords { clip: Err(Refusal::Unseeded), ..FRESH },
@@ -886,6 +888,11 @@ impl Builder {
             { return Err(Refusal::Identity); }
             frame.draw_ordinal = frame.draw_ordinal.checked_add(1).ok_or(Refusal::Identity)?;
             this.record.commands[at.ordinal].issued = Some(issued);
+            // The key of an issued fill dispatch (checked equal to the occurrence's just above): the own-packet span's
+            // fill write facts are asked for exactly this execution.
+            if opcode == Some(op::DISPATCH_DIRECT) && issued == 1
+                && this.record.dispatches.insert((key.callers, key.packet), key).is_some()
+            { return Err(Refusal::Identity); }
             // Existing DrawKey differentiates packets, but has no subdraw
             // identity. Sharing it between issued records would double-credit.
             if issued > 1 { return Err(Refusal::Identity); }
@@ -1129,6 +1136,23 @@ pub(in crate::gpu) mod tests {
         assert_eq!(words[1], TABLE + 8 * 7 + 4);
         assert!(words[2] >= ROOT + 16 + 12 && words[3] > words[2]);
         assert!(draw.stage().iter().all(|(_, word)| f.record.word_storage(&word.unwrap()).is_some()));
+    }
+
+    #[test]
+    fn the_fill_dispatch_keeps_the_key_use_draw_checked_and_nothing_else_has_one() {
+        let f = spot_fixture(SpotShape { fill: true, ..Default::default() });
+        let fill = *f.record.clear().first().unwrap();
+        assert_eq!(fill.packet, f.fill.unwrap());
+        // The fill is the first draw or dispatch of the root buffer: ordinal 0, the draw after it is ordinal 1.
+        assert_eq!(f.record.dispatch_key(fill), Some(key(fill, 0)));
+        let draw = f.record.pass_draws().next().unwrap();
+        assert_eq!(draw.key, key(draw.at, 1));
+        // A draw is no dispatch; an occurrence that is not the fill's (another depth) has no key.
+        assert_eq!(f.record.dispatch_key(draw.at), None);
+        assert_eq!(f.record.dispatch_key(Occurrence { depth: 1, ..fill }), None);
+        // No fill: no dispatch key.
+        let f = spot_fixture(SpotShape::default());
+        assert!(f.record.dispatches.is_empty());
     }
 
     #[test]
@@ -1586,6 +1610,11 @@ impl Record {
     pub(in crate::gpu) fn first_pass(&self) -> Option<usize> { self.first_pass }
     pub(in crate::gpu) fn viewport_at_bind(&self) -> Option<[Word; 6]> { self.viewport_at_bind }
     pub(in crate::gpu) fn clear(&self) -> &[Occurrence] { &self.clear }
+    /// The key of the DISPATCH_DIRECT issued at `at` (identity as the dispatcher fed it, checked when it was used). None:
+    /// no issued dispatch of the record is at that occurrence.
+    pub(in crate::gpu) fn dispatch_key(&self, at: Occurrence) -> Option<DrawKey> {
+        self.dispatches.get(&(at.callers, at.packet)).copied().filter(|key| key.depth == at.depth)
+    }
     pub(in crate::gpu) fn terminal_veto(&self) -> Check<()> { self.terminal_veto }
     pub(in crate::gpu::native_pass) fn capture(&self) -> &SpotPassCapture { &self.capture }
 

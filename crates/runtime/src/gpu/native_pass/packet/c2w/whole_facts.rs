@@ -577,7 +577,11 @@ impl Facts for LiveFacts {
 
     fn span_gate(&self) -> Result<(), &'static str> { span_own::gate(&self.record) }
 
-    fn own_span(&self, span: &[SpanPacket]) -> Result<span_own::OwnSpan, &'static str> { span_own::own_span(&self.record, span) }
+    fn own_span(&self, span: &[SpanPacket]) -> Result<span_own::OwnSpan, &'static str> {
+        // A fill's write set is the write facts of its own dispatch, every range inside the target's planes (read only for
+        // a listed fill).
+        span_own::own_span(&self.record, span, &|key| span_own::fill_writes_live(key, &super::close_resolver::write_set(&self.target?)?))
+    }
 
     fn key(&self) -> sw_feed::PassKey { self.key }
 }

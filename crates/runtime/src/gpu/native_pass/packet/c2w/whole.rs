@@ -1058,7 +1058,7 @@ fn to_handback(rec: prep::PassRecord<(), ()>, hold: BackingHold, target: ProvenT
 /// R-RES's `finish`) and its answers are committed once: the settle of the copied ranges over `end`'s span, the re-read
 /// of them, the batch check. Any refusal drops every answer and keeps R-RES's name.
 fn close_walk(exec: &Exec, end: &SlotEnd<'_>, resolve: &mut dyn FnMut(SlotClose<'_>) -> Result<(), &'static str>) -> Result<(), &'static str> {
-    use crate::gpu::native_pass::{direct::{bindings::Guest, store_client::{SettleSource, SpanKind}}, rres_settle::{RresSettle, settle_copied}, rres_slot};
+    use crate::gpu::native_pass::{direct::bindings::Guest, rres_settle::{CopySettle, CopySpan, RresSettle}, rres_slot};
     // No span could be listed (the record's veto, or an unprotected own packet): refused by that name before anything is
     // reserved or resolved.
     end.refused?;
@@ -1069,11 +1069,11 @@ fn close_walk(exec: &Exec, end: &SlotEnd<'_>, resolve: &mut dyn FnMut(SlotClose<
     // The span from the part's open to its last member. None listed: `Unread`, and the settle of the copied ranges refuses
     // by its own name (`rres_settle_span_unlisted`).
     let span = if end.packets.is_empty() { Span::Unread } else { Span::Packets { packets: end.packets, members: end.members } };
-    // The copied ranges' settle is its own adapter (the draws' kept-words settle takes its epoch each time): its epoch is
-    // taken before the first copy, and `settle_copied` uses that one.
-    let mut copied_settle = RresSettle::with_span(exec.settle_source(), span);
-    let epoch = copied_settle.settle_epoch();
-    let mut resolver = super::close_resolver::native(&mut arena, &mut resolver_guest);
+    // The copied ranges' settle is its own (the draws' kept-words settle takes its epoch each time): its epoch is taken
+    // here, before the resolver exists and so before the first copy (`CopySettle::begin`), and the stamp it hands back goes
+    // to the resolver and returns through the close to `settle_copied`, which refuses any other.
+    let (copy_settle, stamp) = CopySettle::begin(exec.settle_source());
+    let mut resolver = super::close_resolver::native(&mut arena, &mut resolver_guest, stamp);
     {
         let mut guest = Guest::new();
         let mut settle = RresSettle::with_span(exec.settle_source(), span);
@@ -1084,9 +1084,13 @@ fn close_walk(exec: &Exec, end: &SlotEnd<'_>, resolve: &mut dyn FnMut(SlotClose<
     }
     // The resolver ends here (its arena and guest borrows with it); the answers are held until the commit.
     let closing = super::close_resolver::finish(resolver, end)?;
+    // The copied ranges are settled over the own-packet span: every packet listed, the owned ones by exact address and
+    // role. No span listed: `Unread`, and the settle refuses by its own name (`rres_settle_span_unlisted`).
+    let own: Vec<_> = end.own.iter().map(span_own::OwnPacket::rres).collect();
+    let copy_span = if end.packets.is_empty() { CopySpan::Unread } else { CopySpan::Own { packets: end.packets, own: &own } };
     super::close_resolver::commit(
         closing,
-        |reads| settle_copied(&mut copied_settle, reads, SpanKind::Packets, &epoch),
+        |copied| copy_settle.settle_copied(copied, copy_span),
         |copied| rres_slot::reread(copied, &arena, &mut resolver_guest),
         || arena.check_current(exec),
     )
@@ -1896,7 +1900,7 @@ mod tests {
     #[test]
     fn a_proven_streamout_and_the_own_list_reach_the_walks_end_beside_the_span() {
         let _g = gate();
-        let own = vec![span_own::OwnPacket { at: BASE + 12, role: span_own::OwnRole::Member { off: Ok(()) } }];
+        let own = vec![span_own::OwnPacket { at: BASE + 12, role: span_own::OwnRole::Member { off: Ok(()), proof: None } }];
         let _ = close_steps(|_, s| s.span = Ok(span_own::OwnSpan { own: own.clone(), streamout: Ok(()) }));
         let [(packets, _, _, streamout, listed, refused)] = <[EndSeen; 1]>::try_from(ENDS.take()).expect("one walk");
         assert_eq!(packets.iter().map(|p| p.at).collect::<Vec<_>>(), vec![BASE, BASE + 12]);

@@ -5,14 +5,18 @@
 //! record word proves is `slot_streamout_unproven`, a packet or table outside the protected words is `own_unprotected`,
 //! a vetoed record is refused by the veto's own name.
 //!
-//! The lists go to R-RES's own-packet span rule when that API lands (`Span::Own`, in R-RES's tree); until then the
-//! settle still runs the `Packets` rule, and these lists and proofs are the close's own (`SlotEnd`). The fill
-//! dispatch's `WriteFacts` are not supplied here: they need the dispatch's `DrawKey` and R-RES's `fill_writes` input.
+//! The lists go to R-RES's own-packet span rule (`Span::Own`, `OwnPacket`/`OwnRole`): the close maps each entry with
+//! `OwnPacket::rres`. A member carries R-RES's `MemberProof` when all four registers are proven (else none); a pair load is
+//! a `PairLoad`; a fill carries its `writes`, from the write facts of the fill's own dispatch (the dp record keeps the
+//! dispatch's `DrawKey`, `Record::dispatch_key`) and R-RES's `fill_writes` over the target's planes. A fill whose facts
+//! cannot be read is `fill_writes_unread`. The local refusals stay in front of the rule's own (`end.streamout`
+//! refuses for every member of the record, with or without a copied range).
 //! native: every compared value is a word read from the dp record's protected copy (the command words and the pair
-//! tables copied at the bind).
+//! tables copied at the bind); the fill's writes are the pinned provider's facts for that exact key.
 #![allow(dead_code)]
 
-use crate::gpu::exec::settled::SpanPacket;
+use crate::gpu::exec::settled::{self, GuestRange, MemberProof, SpanPacket};
+use crate::gpu::native_pass::clip::stamp::reach::{DrawKey, DrawWrites, WriteFacts};
 use crate::gpu::native_pass::packet::depth_pass::{self as dp, STAGE_REGS};
 use crate::hle::libs::agc::pm4_hdr;
 use crate::hle::libs::agc_cmd::op;
@@ -27,24 +31,41 @@ pub(in crate::gpu) const OWN_STAGES: &str = "own_stages";
 /// protected copy's). A refusal local to the C2-W resolver path, like `slot_streamout_unproven`.
 pub(in crate::gpu) const OWN_UNPROTECTED: &str = "own_unprotected";
 
+/// The fill dispatch's write facts cannot be read: the dp record holds no key for it, or the pinned provider has no
+/// confirmed facts for that key and epoch (or its binding range is unproven). A refusal local to the C2-W resolver path.
+pub(in crate::gpu) const FILL_WRITES_UNREAD: &str = "fill_writes_unread";
+
 /// The one bit of 0x2d5 a member may have set (the shader-stage word's 1 << 23).
 const STAGE_ALLOWED: u32 = 1 << 23;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(in crate::gpu) enum OwnRole {
     /// A member draw. `off` is the proof that streamout and the stage modes are off at this draw (the registers'
-    /// protected values, pair loads included), or the name of what is missing or on.
-    Member { off: Result<(), &'static str> },
+    /// protected values, pair loads included), or the name of what is missing or on. `proof`: the four register values
+    /// R-RES's rule compares, present only when all four are proven record words.
+    Member { off: Result<(), &'static str>, proof: Option<MemberProof> },
     /// A context register-pair load of the pass (LOAD_CONTEXT_REG_INDEX); its table is protected.
     PairLoad,
-    /// A clear fill dispatch.
-    Fill,
+    /// A clear fill dispatch and the guest ranges its own write facts say it writes (inside the target's planes).
+    Fill { writes: Vec<GuestRange> },
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(in crate::gpu) struct OwnPacket {
     pub at: u64,
     pub role: OwnRole,
+}
+
+impl OwnPacket {
+    /// The entry as R-RES's own-packet rule takes it (the fill's writes borrowed).
+    pub(in crate::gpu) fn rres(&self) -> settled::OwnPacket<'_> {
+        let role = match &self.role {
+            OwnRole::Member { proof, .. } => settled::OwnRole::Member { proof: *proof },
+            OwnRole::PairLoad => settled::OwnRole::PairLoad,
+            OwnRole::Fill { writes } => settled::OwnRole::Fill { writes },
+        };
+        settled::OwnPacket { at: self.at, role }
+    }
 }
 
 /// The own list of one span and the streamout proof over all its members.
@@ -81,18 +102,25 @@ fn proven(record: &dp::Record, word: &dp::Word) -> Option<u32> {
     (held == [word.value]).then_some(word.value)
 }
 
-/// The proof that streamout and the stage modes are off at one member draw: the four registers' values, each one a
-/// proven record word (set by a SET_CONTEXT_REG packet or a pair load), else `slot_streamout_unproven`; then 0x2e5 and
-/// 0x2e6 must be 0 (`own_streamout`), and 0x290 and 0x2d5 (but for one bit) must be 0 (`own_stages`).
-fn member_off(record: &dp::Record, draw: &dp::Draw) -> Result<(), &'static str> {
+/// The four registers' values at one member draw, each one a proven record word (set by a SET_CONTEXT_REG packet or a
+/// pair load). None: a value no protected record word proves.
+fn member_proof(record: &dp::Record, draw: &dp::Draw) -> Option<MemberProof> {
     let mut values = [0u32; 4];
     for (value, (_, word)) in values.iter_mut().zip(draw.stage()) {
-        *value = word.as_ref().ok().and_then(|word| proven(record, word)).ok_or(UNPROVEN)?;
+        *value = word.as_ref().ok().and_then(|word| proven(record, word))?;
     }
     debug_assert_eq!(STAGE_REGS, [0x2e5, 0x2e6, 0x290, 0x2d5]);
-    let [strmout_config, strmout_buffers, stages_a, stages_b] = values;
-    if strmout_config != 0 || strmout_buffers != 0 { return Err(OWN_STREAMOUT); }
-    if stages_a != 0 || stages_b & !STAGE_ALLOWED != 0 { return Err(OWN_STAGES); }
+    let [so_2e5, so_2e6, stage_290, stage_2d5] = values;
+    Some(MemberProof { so_2e5, so_2e6, stage_290, stage_2d5 })
+}
+
+/// The proof that streamout and the stage modes are off at one member draw: all four values proven, else
+/// `slot_streamout_unproven`; then 0x2e5 and 0x2e6 must be 0 (`own_streamout`), and 0x290 and 0x2d5 (but for one bit)
+/// must be 0 (`own_stages`).
+fn member_off(proof: Option<MemberProof>) -> Result<(), &'static str> {
+    let MemberProof { so_2e5, so_2e6, stage_290, stage_2d5 } = proof.ok_or(UNPROVEN)?;
+    if so_2e5 != 0 || so_2e6 != 0 { return Err(OWN_STREAMOUT); }
+    if stage_290 != 0 || stage_2d5 & !STAGE_ALLOWED != 0 { return Err(OWN_STAGES); }
     Ok(())
 }
 
@@ -115,8 +143,11 @@ fn table_protected(record: &dp::Record, block: &dp::Block) -> bool {
 /// proof. Fix 3 first (`gate`); then each owned packet found in the span, in the record's three lists (member draws,
 /// context pair loads, clear fills), is checked inside the protected words (fix 4: `own_unprotected`); a pair load's table
 /// too. An owned packet the span does not list is not owned (it keeps its ordinary class in the settle). An empty span
-/// lists nothing and proves nothing.
-pub(in crate::gpu) fn own_span(record: &dp::Record, span: &[SpanPacket]) -> Result<OwnSpan, &'static str> {
+/// lists nothing and proves nothing. `fill_writes` gives the write set of a listed fill dispatch from its own key
+/// (`fill_writes_unread` when it cannot); a fill the record holds no key for is `fill_writes_unread` too.
+pub(in crate::gpu) fn own_span(
+    record: &dp::Record, span: &[SpanPacket], fill_writes: &dyn Fn(&DrawKey) -> Result<Vec<GuestRange>, &'static str>,
+) -> Result<OwnSpan, &'static str> {
     gate(record)?;
     if span.is_empty() { return Ok(OwnSpan::unproven()); }
     let listed = |at: u64| span.iter().find(|p| p.at == at);
@@ -124,7 +155,8 @@ pub(in crate::gpu) fn own_span(record: &dp::Record, span: &[SpanPacket]) -> Resu
     // The streamout proof covers every draw of the record, listed or not: a member the span does not list is no proof.
     let (mut streamout, mut members) = (Ok(()), 0);
     for draw in record.pass_draws() {
-        let off = member_off(record, draw);
+        let proof = member_proof(record, draw);
+        let off = member_off(proof);
         members += 1;
         match (streamout, off) {
             // An unproven member outranks one that is on: the proof is missing, not refuted.
@@ -135,7 +167,7 @@ pub(in crate::gpu) fn own_span(record: &dp::Record, span: &[SpanPacket]) -> Resu
         }
         let Some(p) = listed(draw.at.packet) else { continue };
         if !packet_protected(record, p) { return Err(OWN_UNPROTECTED); }
-        own.push(OwnPacket { at: p.at, role: OwnRole::Member { off } });
+        own.push(OwnPacket { at: p.at, role: OwnRole::Member { off, proof } });
     }
     if members == 0 { streamout = Err(UNPROVEN); }
     let load = pm4_hdr(op::LOAD_CONTEXT_REG_INDEX, 3, false);
@@ -147,10 +179,34 @@ pub(in crate::gpu) fn own_span(record: &dp::Record, span: &[SpanPacket]) -> Resu
     for at in record.clear() {
         let Some(p) = listed(at.packet) else { continue };
         if !packet_protected(record, p) { return Err(OWN_UNPROTECTED); }
-        own.push(OwnPacket { at: p.at, role: OwnRole::Fill });
+        let key = record.dispatch_key(*at).ok_or(FILL_WRITES_UNREAD)?;
+        own.push(OwnPacket { at: p.at, role: OwnRole::Fill { writes: fill_writes(&key)? } });
     }
     own.sort_unstable_by_key(|packet| packet.at);
     Ok(OwnSpan { own, streamout })
+}
+
+/// The write set of a fill dispatch from a facts source: the facts of that exact key in the source's current epoch
+/// (read again after, so a source that moved is refused), then R-RES's `fill_writes` over `planes` (the pass's target
+/// planes). `fill_writes_unread` when the source has no confirmed facts or moved; R-RES's own name when the facts
+/// are unsafe (`rres_settle_own_fill_unproven`: a raw-address store or a binding with no range; `..._overlap`: a range
+/// outside the planes).
+pub(in crate::gpu) fn fill_writes_from(source: &dyn WriteFacts, key: &DrawKey, planes: &[GuestRange]) -> Result<Vec<GuestRange>, &'static str> {
+    let epoch = source.epoch();
+    let mut facts = DrawWrites::default();
+    source.fill_checked(key, epoch, &mut facts).map_err(|_| FILL_WRITES_UNREAD)?;
+    if source.epoch() != epoch { return Err(FILL_WRITES_UNREAD); }
+    crate::gpu::native_pass::rres_settle::fill_writes(&facts, planes)
+}
+
+/// `fill_writes_from` the armed key-map window's provider (`keymap::pin_facts`, not waiting for its lock). No window, no
+/// provider of the stamp's epoch, or a busy lock: `fill_writes_unread`.
+pub(in crate::gpu) fn fill_writes_live(key: &DrawKey, planes: &[GuestRange]) -> Result<Vec<GuestRange>, &'static str> {
+    use crate::gpu::native_pass::{clip::stamp, packet::keymap::{self, PinFacts}};
+    match keymap::pin_facts(stamp::epoch(), false) {
+        PinFacts::Source(source) => fill_writes_from(&*source, key, planes),
+        PinFacts::NoWindow | PinFacts::Refused | PinFacts::Busy => Err(FILL_WRITES_UNREAD),
+    }
 }
 
 /// The register-writing packets of a listed span that the settle's `Packets` rule refuses as writers (`in_span_writer`):
@@ -188,42 +244,54 @@ mod tests {
     /// Every one of the four registers proven off (two from the pair load, two from sets).
     fn off() -> SpotShape<'static> { SpotShape { pair_regs: &OFF_PAIRS, set_regs: &OFF_SETS, ..Default::default() } }
 
-    fn member(at: u64, off: Result<(), &'static str>) -> OwnPacket { OwnPacket { at, role: OwnRole::Member { off } } }
+    /// The four registers' values of `off()`: the proof a clean member carries.
+    const OFF_PROOF: MemberProof = MemberProof { so_2e5: 0, so_2e6: 0, stage_290: 0, stage_2d5: 1 << 23 };
+
+    fn member(at: u64, off: Result<(), &'static str>, proof: Option<MemberProof>) -> OwnPacket { OwnPacket { at, role: OwnRole::Member { off, proof } } }
+
+    const FILL_WRITES: [GuestRange; 1] = [(0x9000, 16)];
+
+    /// A fill source that proves the fill writes `FILL_WRITES`.
+    fn fills(_: &DrawKey) -> Result<Vec<GuestRange>, &'static str> { Ok(FILL_WRITES.to_vec()) }
 
     #[test]
     fn the_own_list_is_the_load_the_fill_and_the_draw_in_address_order_with_streamout_proven_off() {
         let f = spot_fixture(SpotShape { fill: true, ..off() });
-        let span = own_span(&f.record, &f.packets).unwrap();
+        let span = own_span(&f.record, &f.packets, &fills).unwrap();
         // (The sets and the clip are no owned packets.)
-        assert_eq!(span.own, [OwnPacket { at: f.load, role: OwnRole::PairLoad }, OwnPacket { at: f.fill.unwrap(), role: OwnRole::Fill },
-            member(f.draws[0], Ok(()))]);
+        assert_eq!(span.own, [OwnPacket { at: f.load, role: OwnRole::PairLoad },
+            OwnPacket { at: f.fill.unwrap(), role: OwnRole::Fill { writes: FILL_WRITES.to_vec() } },
+            member(f.draws[0], Ok(()), Some(OFF_PROOF))]);
         assert_eq!(span.streamout, Ok(()));
-        // No fill: no fill entry. One bit of 0x2d5 (the 1 << 23) is allowed, and it is the only one.
+        // No fill: no fill entry, and the fill source is never asked. One bit of 0x2d5 (the 1 << 23) is allowed, and it is
+        // the only one.
         let f = spot_fixture(off());
-        let span = own_span(&f.record, &f.packets).unwrap();
-        assert_eq!(span.own.iter().map(|p| p.role).collect::<Vec<_>>(), [OwnRole::PairLoad, OwnRole::Member { off: Ok(()) }]);
+        let span = own_span(&f.record, &f.packets, &|_| panic!("no fill")).unwrap();
+        assert_eq!(span.own.iter().map(|p| p.role.clone()).collect::<Vec<_>>(),
+            [OwnRole::PairLoad, OwnRole::Member { off: Ok(()), proof: Some(OFF_PROOF) }]);
     }
 
     #[test]
     fn a_register_no_record_word_proves_keeps_the_streamout_refusal() {
         // 0x290 and 0x2d5 were never set: unproven, not assumed off. The own list is still built.
         let f = spot_fixture(SpotShape { pair_regs: &OFF_PAIRS, ..Default::default() });
-        let span = own_span(&f.record, &f.packets).unwrap();
+        let span = own_span(&f.record, &f.packets, &fills).unwrap();
         assert_eq!(span.streamout, Err("slot_streamout_unproven"));
-        assert_eq!(span.own[1], member(f.draws[0], Err("slot_streamout_unproven")));
+        // No proof is handed to R-RES's rule: it is None, never a guess from the registers that were proven.
+        assert_eq!(span.own[1], member(f.draws[0], Err("slot_streamout_unproven"), None));
         // Nothing set at all, and a context clear after the sets: the same.
         let f = spot_fixture(SpotShape::default());
-        assert_eq!(own_span(&f.record, &f.packets).unwrap().streamout, Err("slot_streamout_unproven"));
+        assert_eq!(own_span(&f.record, &f.packets, &fills).unwrap().streamout, Err("slot_streamout_unproven"));
         let f = spot_fixture(SpotShape { reset: true, ..off() });
-        assert_eq!(own_span(&f.record, &f.packets).unwrap().streamout, Err("slot_streamout_unproven"));
+        assert_eq!(own_span(&f.record, &f.packets, &fills).unwrap().streamout, Err("slot_streamout_unproven"));
         // No span, no members: nothing is proven.
-        assert_eq!(own_span(&f.record, &[]).unwrap(), OwnSpan::unproven());
+        assert_eq!(own_span(&f.record, &[], &fills).unwrap(), OwnSpan::unproven());
     }
 
     #[test]
     fn a_proven_value_that_is_on_is_named_streamout_or_stages() {
         let shape = |sets: &'static [[u32; 2]], pairs: &'static [[u32; 2]]| SpotShape { pair_regs: pairs, set_regs: sets, ..Default::default() };
-        let streamout = |f: &crate::gpu::native_pass::packet::depth_pass::tests::SpotFixture| own_span(&f.record, &f.packets).unwrap().streamout;
+        let streamout = |f: &crate::gpu::native_pass::packet::depth_pass::tests::SpotFixture| own_span(&f.record, &f.packets, &fills).unwrap().streamout;
         // 0x2e5 or 0x2e6 not 0 (from the pair load): own_streamout.
         for pairs in [&[[0x2e5, 1], [0x2e6, 0]], &[[0x2e5, 0], [0x2e6, 4]]] {
             assert_eq!(streamout(&spot_fixture(shape(&OFF_SETS, pairs))), Err("own_streamout"));
@@ -236,9 +304,10 @@ mod tests {
         assert_eq!(streamout(&spot_fixture(shape(&[[0x290, 1], [0x2d5, 0]], &[[0x2e5, 1], [0x2e6, 0]]))), Err("own_streamout"));
         // A later set turns it off for the later draw only: the first draw's value stands for the first draw.
         let f = spot_fixture(SpotShape { second: Some(&[[0x2e5, 0]]), pair_regs: &[[0x2e5, 1], [0x2e6, 0]], set_regs: &OFF_SETS, ..Default::default() });
-        let span = own_span(&f.record, &f.packets).unwrap();
-        assert_eq!(span.own.iter().filter_map(|p| match p.role { OwnRole::Member { off } => Some(off), _ => None }).collect::<Vec<_>>(),
-            [Err("own_streamout"), Ok(())]);
+        let span = own_span(&f.record, &f.packets, &fills).unwrap();
+        // The proof is the values the draw saw, the first with streamout on and the second with it set off again.
+        let proofs: Vec<_> = span.own.iter().filter_map(|p| match &p.role { OwnRole::Member { off, proof } => Some((*off, *proof)), _ => None }).collect();
+        assert_eq!(proofs, [(Err("own_streamout"), Some(MemberProof { so_2e5: 1, ..OFF_PROOF })), (Ok(()), Some(OFF_PROOF))]);
         assert_eq!(span.streamout, Err("own_streamout"));
     }
 
@@ -246,12 +315,12 @@ mod tests {
     fn an_unproven_member_outranks_one_that_is_on_and_every_record_draw_counts_even_when_unlisted() {
         // The first draw has no 0x2d5 (unproven); the second has it and streamout on.
         let f = spot_fixture(SpotShape { pair_regs: &OFF_PAIRS, set_regs: &[[0x290, 0]], second: Some(&[[0x2d5, 0], [0x2e5, 1]]), ..Default::default() });
-        assert_eq!(own_span(&f.record, &f.packets).unwrap().streamout, Err("slot_streamout_unproven"));
+        assert_eq!(own_span(&f.record, &f.packets, &fills).unwrap().streamout, Err("slot_streamout_unproven"));
         // A span that stops before the second (proven) draw still counts its stage registers: the first draw is not listed
         // and its on-value is the proof's refusal.
         let f = spot_fixture(SpotShape { pair_regs: &[[0x2e5, 1], [0x2e6, 0]], set_regs: &OFF_SETS, ..Default::default() });
-        let span = own_span(&f.record, &f.packets[..2]).unwrap();
-        assert_eq!(span.own.iter().map(|p| p.role).collect::<Vec<_>>(), [OwnRole::PairLoad]);
+        let span = own_span(&f.record, &f.packets[..2], &fills).unwrap();
+        assert_eq!(span.own.iter().map(|p| p.role.clone()).collect::<Vec<_>>(), [OwnRole::PairLoad]);
         assert_eq!(span.streamout, Err("own_streamout"));
     }
 
@@ -261,7 +330,7 @@ mod tests {
         assert_eq!(f.record.terminal_veto(), Err(dp::Refusal::WritesUnknown));
         assert!(f.record.pass_draws().all(|draw| draw.veto.is_err()));
         assert_eq!(gate(&f.record), Err("clip_stamp_writes_unknown"));
-        assert_eq!(own_span(&f.record, &f.packets), Err("clip_stamp_writes_unknown"));
+        assert_eq!(own_span(&f.record, &f.packets, &fills), Err("clip_stamp_writes_unknown"));
         // The clean record passes the gate.
         let f = spot_fixture(off());
         assert_eq!(gate(&f.record), Ok(()));
@@ -272,23 +341,105 @@ mod tests {
         // The pair table's copy is not protected: the load's table is outside.
         let mut f = spot_fixture(off());
         f.record.keep_protected(1);
-        assert_eq!(own_span(&f.record, &f.packets), Err("own_unprotected"));
+        assert_eq!(own_span(&f.record, &f.packets, &fills), Err("own_unprotected"));
         // Nothing protected: the packets themselves are.
         f.record.keep_protected(0);
-        assert_eq!(own_span(&f.record, &f.packets), Err("own_unprotected"));
+        assert_eq!(own_span(&f.record, &f.packets, &fills), Err("own_unprotected"));
         // The listed packet is not the protected one (a word the scan read differs): not the packet the record proved.
         let mut f = spot_fixture(off());
         let draw = f.draws[0];
         f.packets.iter_mut().find(|p| p.at == draw).unwrap().first ^= 1;
-        assert_eq!(own_span(&f.record, &f.packets), Err("own_unprotected"));
+        assert_eq!(own_span(&f.record, &f.packets, &fills), Err("own_unprotected"));
         // A header that claims more words than the protected range holds (the extent must fit in full).
         let mut f = spot_fixture(off());
         f.packets.iter_mut().find(|p| p.at == draw).unwrap().header |= 0x3000 << 16;
-        assert_eq!(own_span(&f.record, &f.packets), Err("own_unprotected"));
+        assert_eq!(own_span(&f.record, &f.packets, &fills), Err("own_unprotected"));
         // A packet the span does not list is not owned and is not checked.
         let mut f = spot_fixture(off());
         f.record.keep_protected(1);
-        assert_eq!(own_span(&f.record, &f.packets[2..]).unwrap().own, [member(f.draws[0], Err("slot_streamout_unproven"))]);
+        assert_eq!(own_span(&f.record, &f.packets[2..], &fills).unwrap().own, [member(f.draws[0], Err("slot_streamout_unproven"), None)]);
+    }
+
+    #[test]
+    fn the_fill_is_asked_for_by_the_key_the_record_kept_and_its_refusal_refuses_the_span() {
+        let f = spot_fixture(SpotShape { fill: true, ..off() });
+        let fill = *f.record.clear().first().unwrap();
+        let asked = std::cell::RefCell::new(Vec::new());
+        let span = own_span(&f.record, &f.packets, &|key| { asked.borrow_mut().push(*key); Ok(FILL_WRITES.to_vec()) }).unwrap();
+        assert_eq!(*asked.borrow(), [f.record.dispatch_key(fill).unwrap()], "once, for the fill's own execution");
+        assert_eq!(asked.borrow()[0].packet, f.fill.unwrap());
+        assert!(span.own.iter().any(|p| p.at == f.fill.unwrap()));
+        // A fill with no readable facts refuses the span by that name (the whole close refuses before it reserves anything).
+        assert_eq!(own_span(&f.record, &f.packets, &|_| Err(FILL_WRITES_UNREAD)), Err("fill_writes_unread"));
+        // R-RES's names pass through.
+        assert_eq!(own_span(&f.record, &f.packets, &|_| Err("rres_settle_own_fill_overlap")), Err("rres_settle_own_fill_overlap"));
+        // A fill the span does not list is not asked for.
+        let span = own_span(&f.record, &f.packets[f.packets.iter().position(|p| p.at == f.fill.unwrap()).unwrap() + 1..], &|_| panic!("not listed")).unwrap();
+        assert!(span.own.iter().all(|p| !matches!(p.role, OwnRole::Fill { .. })));
+        // An unprotected fill packet is named before its facts are asked for.
+        let mut g = spot_fixture(SpotShape { fill: true, ..off() });
+        let at = g.fill.unwrap();
+        g.packets.iter_mut().find(|p| p.at == at).unwrap().second ^= 1;
+        assert_eq!(own_span(&g.record, &g.packets, &|_| panic!("unprotected first")), Err("own_unprotected"));
+    }
+
+    #[test]
+    fn the_entries_map_to_rres_roles_with_the_proof_and_the_fill_writes() {
+        use settled::OwnRole as R;
+        let proof = Some(OFF_PROOF);
+        assert_eq!(member(0x10, Ok(()), proof).rres(), settled::OwnPacket { at: 0x10, role: R::Member { proof } });
+        // An unproven member has no proof, whatever `off` says.
+        assert_eq!(member(0x20, Err("slot_streamout_unproven"), None).rres().role, R::Member { proof: None });
+        assert_eq!(OwnPacket { at: 0x30, role: OwnRole::PairLoad }.rres().role, R::PairLoad);
+        let fill = OwnPacket { at: 0x40, role: OwnRole::Fill { writes: FILL_WRITES.to_vec() } };
+        assert_eq!(fill.rres().role, R::Fill { writes: &FILL_WRITES });
+    }
+
+    /// A facts source with one answer: `answer` (None: no facts for the key), and an epoch that moves after the fill if asked.
+    struct Facts { answer: Option<DrawWrites>, moves: bool, reads: std::sync::atomic::AtomicU64 }
+
+    impl WriteFacts for Facts {
+        fn epoch(&self) -> u64 {
+            let n = self.reads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if self.moves && n > 0 { 8 } else { 7 }
+        }
+        fn fill(&self, _: &DrawKey, epoch: u64, out: &mut DrawWrites) -> bool {
+            assert_eq!(epoch, 7, "the epoch the source gave");
+            self.answer.as_ref().is_some_and(|facts| { *out = facts.clone(); true })
+        }
+        fn complete_through(&self, _: u32) -> u64 { 0 }
+    }
+
+    fn facts(answer: Option<DrawWrites>, moves: bool) -> Facts { Facts { answer, moves, reads: Default::default() } }
+
+    #[test]
+    fn the_fill_writes_come_from_the_facts_of_its_key_inside_the_planes_or_refuse_by_name() {
+        use crate::gpu::native_pass::clip::stamp::reach::WritableBinding;
+        let planes = [(0x1000, 0x1000), (0x8000, 0x100)];
+        let key = DrawKey { packet: 0x40, ..Default::default() };
+        let proved = |targets: Vec<std::ops::Range<u64>>| DrawWrites { targets, no_address_stores: true, ..Default::default() };
+        // Facts with every range inside a plane: those ranges, as (base, len).
+        assert_eq!(fill_writes_from(&facts(Some(proved(vec![0x1000..0x1800, 0x8000..0x8040])), false), &key, &planes),
+            Ok(vec![(0x1000, 0x800), (0x8000, 0x40)]));
+        // A binding the shader writes through counts, with its range.
+        let bound = DrawWrites { write_bits: [1, 0, 0, 0, 0, 0], bindings: vec![WritableBinding { stage: 0, slot: 0, range: 0x1100..0x1200 }],
+            no_address_stores: true, ..Default::default() };
+        assert_eq!(fill_writes_from(&facts(Some(bound), false), &key, &planes), Ok(vec![(0x1100, 0x100)]));
+        // No facts for the key: unread.
+        assert_eq!(fill_writes_from(&facts(None, false), &key, &planes), Err("fill_writes_unread"));
+        // The source moved while it was asked: unread.
+        assert_eq!(fill_writes_from(&facts(Some(proved(vec![0x1000..0x1800])), true), &key, &planes), Err("fill_writes_unread"));
+        // A raw-address store, or no write at all: R-RES's unproven. A range outside the planes: its overlap.
+        let raw = DrawWrites { targets: vec![0x1000..0x1800], ..Default::default() };
+        assert_eq!(fill_writes_from(&facts(Some(raw), false), &key, &planes), Err("rres_settle_own_fill_unproven"));
+        assert_eq!(fill_writes_from(&facts(Some(proved(Vec::new())), false), &key, &planes), Err("rres_settle_own_fill_unproven"));
+        assert_eq!(fill_writes_from(&facts(Some(proved(vec![0x1800..0x2800])), false), &key, &planes), Err("rres_settle_own_fill_overlap"));
+    }
+
+    #[test]
+    fn no_armed_window_is_fill_writes_unread() {
+        // A unit test has no key-map window: nothing is confirmed, so nothing is read.
+        assert_eq!(fill_writes_live(&DrawKey::default(), &[(0, 16)]), Err("fill_writes_unread"));
     }
 
     fn packet(at: u64, op: u32, first: u32, second: u32) -> SpanPacket {

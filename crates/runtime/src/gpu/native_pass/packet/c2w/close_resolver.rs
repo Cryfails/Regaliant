@@ -28,7 +28,8 @@ use crate::gpu::native_pass::direct::{
     plan::LoweredResource,
     walk::IndexBinding,
 };
-use crate::gpu::native_pass::rres_slot::{Closing, Copied, IndexArgs, PassBytes, SlotRefusal};
+use crate::gpu::native_pass::rres_settle::CopyStamp;
+use crate::gpu::native_pass::rres_slot::{Closing, CopyReads, Copied, IndexArgs, PassBytes, SlotRefusal};
 
 /// Streamout is not proven off. The only other proof in the tree (`setters::streamout_at`) is a stamp the CP's packet
 /// hook takes at a DRAW_INDEX_INDIRECT draw; a Spot member is a DRAW_INDEX_OFFSET_2 and the close runs at the close
@@ -67,7 +68,7 @@ pub(in crate::gpu) fn finish<R: CloseResolver>(resolver: R, end: &SlotEnd<'_>) -
 /// when all three pass, and dropped on the first refusal, which keeps R-RES's own name.
 pub(in crate::gpu) fn commit(
     closing: Option<Closing>,
-    settle: impl FnOnce(&[(u64, u64)]) -> Result<(), &'static str>,
+    settle: impl FnOnce(CopyReads<'_>) -> Result<(), &'static str>,
     reread: impl FnOnce(&[Copied]) -> Result<(), SlotRefusal>,
     batch: impl FnOnce() -> Result<(), &'static str>,
 ) -> Result<(), &'static str> {
@@ -115,9 +116,10 @@ impl<N: NativeSlots> CloseResolver for CloseSlots<N> {
 /// and reads no guest memory.
 pub(in crate::gpu) fn available() -> Result<(), ResolveRefusal> { super::rres_native::available().map_err(ResolveRefusal) }
 
-/// The resolver production runs: R-RES's `RresSlots`, over the walk's arena and guest reader.
-pub(in crate::gpu) fn native<'a>(bytes: &'a mut dyn PassBytes, mem: &'a mut dyn GuestWords) -> CloseSlots<super::rres_native::Slots<'a>> {
-    CloseSlots::new(super::rres_native::Slots::new(bytes, mem))
+/// The resolver production runs: R-RES's `RresSlots`, over the walk's arena and guest reader, holding the copy stamp of
+/// the pass's settle (taken before it exists: no stamp, no copy).
+pub(in crate::gpu) fn native<'a>(bytes: &'a mut dyn PassBytes, mem: &'a mut dyn GuestWords, stamp: CopyStamp) -> CloseSlots<super::rres_native::Slots<'a>> {
+    CloseSlots::new(super::rres_native::Slots::new(bytes, mem, stamp))
 }
 
 /// A resolver that refuses every call by name and places nothing (a test's stand-in for "no resolver").
@@ -288,7 +290,7 @@ mod tests {
     /// One draw's index resolved (12 bytes copied from `BASE`), the walk ended with `written` and `streamout`.
     fn ended(written: Result<Vec<(u64, u64)>, &'static str>, streamout: Result<(), &'static str>) -> Result<Option<Closing>, &'static str> {
         let (mut arena, mut memory) = (Arena { mem: vec![0; 4096], used: 0 }, Memory);
-        let mut slots = native(&mut arena, &mut memory);
+        let mut slots = native(&mut arena, &mut memory, CopyStamp::test(1));
         assert!(slots.index(Index { base: BASE, count: 3, width: 4 }, IndexArgs { first: 0, count: 3 }).is_ok());
         finish(slots, &SlotEnd { packets: &[], members: &[], own: &[], written, streamout, refused: Ok(()) })
     }
@@ -342,7 +344,12 @@ mod tests {
             order.borrow_mut().clear();
             let closing = ended(Ok(Vec::new()), Ok(())).unwrap();
             commit(closing,
-                |reads| { assert_eq!(reads, &[(BASE, 12)], "the settle sees the copied guest range"); order.borrow_mut().push("settle"); settle },
+                |copied| {
+                    assert_eq!(copied.reads, &[(BASE, 12)], "the settle sees the copied guest range");
+                    assert_eq!(copied.stamp, Some(CopyStamp::test(1)), "and the stamp the resolver was built with");
+                    order.borrow_mut().push("settle");
+                    settle
+                },
                 |copied| { assert_eq!(copied.len(), 1); order.borrow_mut().push("reread"); reread },
                 || { order.borrow_mut().push("batch"); batch })
         };

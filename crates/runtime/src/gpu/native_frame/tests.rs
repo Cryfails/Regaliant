@@ -687,6 +687,28 @@ fn native_frame_replay_of_a_trace_file_named_in_the_environment() {
 }
 
 #[test]
+fn live_frame_asks_for_the_shader_object_device_on_its_own() {
+    use super::live_device_wanted_by as wanted;
+    // DS_NATIVE_FRAME=1 with DS_NATIVE_STORE: the device gets the shader-object features, and the old native_pass level (DS_NATIVE_PASS=0,
+    // no startup store, no old route) takes no part in it.
+    assert!(wanted(Some("1"), Some("store")));
+    assert!(crate::gpu::vk::direct_boot(false, wanted(Some("1"), Some("store")), false));
+    // Must change nothing: with DS_NATIVE_FRAME unset (or not 1) the decision is the old one, whatever DS_NATIVE_STORE says.
+    for frame in [None, Some(""), Some("0"), Some("true"), Some("2")] {
+        for store in [None, Some(""), Some("  "), Some("store")] {
+            assert!(!wanted(frame, store), "{frame:?} {store:?}");
+        }
+    }
+    // The selected frame without live consumers asked for leaves the device as it was.
+    assert!(!wanted(Some("1"), None) && !wanted(Some("1"), Some("")) && !wanted(Some("1"), Some("  ")));
+    // The decision itself: each route on its own, none by default.
+    for (tool, live, old) in [(false, false, false), (true, false, false), (false, true, false), (false, false, true), (true, true, true)] {
+        assert_eq!(crate::gpu::vk::direct_boot(tool, live, old), tool || live || old);
+    }
+    assert!(!crate::gpu::vk::direct_boot(false, wanted(None, Some("store")), false));
+}
+
+#[test]
 fn native_frame_selector_off_changes_nothing() {
     // Only the value 1 selects the native reader.
     assert!(!super::enabled_by(None));

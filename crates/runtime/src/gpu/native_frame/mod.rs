@@ -86,6 +86,38 @@ pub fn enabled_by(value: Option<&str>) -> bool {
     value == Some("1")
 }
 
+/// Whether the Vulkan device is made with the shader-object features for the live native frame: the native reader is
+/// selected (`DS_NATIVE_FRAME=1`) and live consumers are asked for (`DS_NATIVE_STORE` set to a non-empty value, as
+/// `live::install` reads it). Nothing else decides it: not the old native_pass level, not its hooks. Pure on its inputs.
+pub fn live_device_wanted_by(frame: Option<&str>, store: Option<&str>) -> bool {
+    enabled_by(frame) && live::store_path_from(store).is_some()
+}
+
+/// `live_device_wanted_by` on the process environment: asked by `vk::init` before the device is made (the window's
+/// startup calls it ahead of `exec::enabled`, so `live::before_device` there comes too late).
+pub fn live_device_wanted() -> bool {
+    selected() && live::store_path_from(std::env::var("DS_NATIVE_STORE").ok().as_deref()).is_some()
+}
+
+/// The one boot line of the live native frame (the first queue worker's install result decides it): whether the
+/// shader-object device is up, whether the live consumers are installed and the store loaded, or the named reason not.
+/// `took` is that worker's install time (the store load is in it; the other queues wait on the same load).
+fn boot_line(result: &Result<bool, String>, took: std::time::Duration) {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let device = if crate::gpu::vk::try_ctx().is_some_and(|c| c.direct.is_some()) { "shader_object" } else { "none" };
+        let ms = took.as_millis();
+        match result {
+            Ok(true) => crate::info!("NFRAME LIVE boot: device={device} consumers=installed store=loaded install_ms={ms}"),
+            Ok(false) => {
+                let why = if live::store_path_from(std::env::var("DS_NATIVE_STORE").ok().as_deref()).is_none() { "DS_NATIVE_STORE is not set" } else { "the reader has no spine slot or compute book" };
+                crate::info!("NFRAME LIVE boot: device={device} consumers=not installed store=not loaded reason={why}");
+            }
+            Err(e) => crate::info!("NFRAME LIVE boot: device={device} consumers=not installed store=not loaded reason={e} install_ms={ms}"),
+        }
+    });
+}
+
 // ---------------------------------------------------------------------------------------------
 // Present hook (lane P)
 // ---------------------------------------------------------------------------------------------
@@ -685,7 +717,10 @@ pub(super) fn worker(q: &'static super::Queue, name: &str) {
     cs.spine = reader.spine.clone();
     reader.cs = Some(cs);
     // M3: with DS_NATIVE_STORE set, the readback compute runs live (a draw is named, not run); unset, nothing is installed.
-    match live::install(&mut reader) {
+    let installing = std::time::Instant::now();
+    let installed = live::install(&mut reader);
+    boot_line(&installed, installing.elapsed());
+    match installed {
         Ok(true) => crate::info!("native_frame[{name}]: live consumers installed"),
         Ok(false) => {}
         Err(e) => crate::error!("native_frame[{name}]: live consumers not installed: {e}"),

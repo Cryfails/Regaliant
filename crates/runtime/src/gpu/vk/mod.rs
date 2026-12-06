@@ -130,6 +130,12 @@ pub struct Ctx {
     pub pbin: Option<pbin::Fns>,
 }
 
+/// Whether the device is made with the shader-object features: for a tool, for the live native frame or for the old
+/// native_pass store's route, each on its own.
+pub(crate) fn direct_boot(tool: bool, live_frame: bool, old_route: bool) -> bool {
+    tool || live_frame || old_route
+}
+
 /// The pipeline store keeps the driver's pipeline binaries (VK_KHR_pipeline_binary,
 /// `gpu::pcache`) where the device has them (since 2026-11-08; `DS_PIPELINE_BINARIES=0`: cache
 /// data only); read when the device is made. Binaries hold the compiled code themselves; the
@@ -1150,7 +1156,11 @@ fn init_inner() -> Result<(), String> {
         let mut pb_feat = pbin::Features { s_type: pbin::ST_FEATURES, p_next: std::ptr::null_mut(), pipeline_binaries: 1 };
         let mut pb_cache = pbin::CacheControl { s_type: pbin::ST_CACHE_CONTROL, p_next: std::ptr::null(), disable_internal_cache: 1 };
         crate::gpu::upscale::apply_features(&mut features, &mut f11, &mut f12, &mut f13, &up_dev);
-        let direct_boot = tool || (super::native_pass::direct::store::startup::enabled() && super::native_pass::nonzero_level_at_boot());
+        // The shader-object device: the tools' (`tool`), the live native frame's (`DS_NATIVE_FRAME=1` with `DS_NATIVE_STORE`,
+        // whatever the old native_pass level is) or the old native_pass store's (`old_route`).
+        let live_frame = !tool && crate::gpu::native_frame::live_device_wanted();
+        let old_route = !tool && super::native_pass::direct::store::startup::enabled() && super::native_pass::nonzero_level_at_boot();
+        let direct_boot = direct_boot(tool, live_frame, old_route);
         let mut direct_features = direct_boot.then(|| direct::Enable::query(&instance, pdev, dev_has, &features, &props.limits)).flatten();
         if let Some(enabled) = &direct_features {
             enabled.add_extensions(&mut dexts);
@@ -1294,6 +1304,9 @@ fn init_inner() -> Result<(), String> {
             }
         }
         let direct = if direct_boot { direct::Enable::finish(direct_features, &instance, pdev, &device) } else { None };
+        if live_frame && direct.is_none() {
+            crate::warn!("native_frame live: VK_EXT_shader_object (or its shaderObject feature) is not offered by this card: the live consumers are refused");
+        }
         let mut ctx = Ctx {
             direct,
             pbin,
@@ -1365,7 +1378,7 @@ fn init_inner() -> Result<(), String> {
                 ctx.limits.max_memory_allocation_count
             );
         }
-        if direct_boot && !tool {
+        if old_route {
             use super::native_pass::direct::store::{ready, startup::NativeStore};
             let started = ready::begin();
             let native = if ready::prepare(&ctx) {

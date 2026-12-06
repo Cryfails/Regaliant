@@ -877,8 +877,12 @@ mod seam_consumer {
 
     impl Rig {
         fn dispatch(&mut self, d: &DispatchPacket, program: u64, regs: &Regs) -> Verdict {
+            self.dispatch_at(&at(), d, program, regs)
+        }
+
+        fn dispatch_at(&mut self, at: &At, d: &DispatchPacket, program: u64, regs: &Regs) -> Verdict {
             let mut cx = Ctx { io: Io { arena: &self.arena, rec: &mut self.rec, holes: &mut self.holes }, images: &mut self.images, shaders: &self.store };
-            self.c.dispatch(&at(), d, program, regs, &mut cx)
+            self.c.dispatch(at, d, program, regs, &mut cx)
         }
 
         fn frame_end(&mut self) {
@@ -992,18 +996,81 @@ mod seam_consumer {
     }
 
     #[test]
-    fn a_descriptor_an_earlier_dispatch_wrote_is_not_the_cpus_to_read() {
+    fn a_descriptor_an_earlier_dispatch_wrote_is_asked_of_the_walk_and_read_once_it_is_in_the_cpu_view() {
         let mut t = rig(vec![]);
         // The writer's V# covers the reader's table.
         let v = t.dispatch(&direct_packet([4, 1, 1], 0), hash_of(&WRITER), &regs_for(WRITER_AT, TABLE + 0x800));
         assert_eq!(v, Verdict::Done, "{:?}", t.holes.0);
         assert_eq!(t.rec.log, vec!["buffer 0x1000+0x100 Write".to_string()]);
+        assert!(t.c.take_wants().is_empty(), "a write asks for nothing");
+        // The reader skips without a hole and asks for the table.
         let v = t.dispatch(&direct_packet([4, 1, 1], 0), hash_of(&READER), &regs_for(READER_AT, TABLE));
         assert_eq!(v, Verdict::Skip(refusal::DESC_BLOCK_GPU_WRITTEN));
-        assert_eq!(t.holes.0[0].name, refusal::DESC_BLOCK_GPU_WRITTEN);
-        // A new frame forgets what was written.
+        assert!(t.holes.0.is_empty(), "{:?}", t.holes.0);
+        assert_eq!(t.c.take_wants(), vec![GuestRange { base: TABLE, len: 0x100 }]);
+        assert!(t.c.take_wants().is_empty(), "taken once");
+        // The walk put the device's bytes in the CPU view; the same command is called again.
+        put(&mut t.arena.bytes, TABLE + 0x10, &[0x5678]);
+        let v = t.dispatch(&direct_packet([4, 1, 1], 0), hash_of(&READER), &regs_for(READER_AT, TABLE));
+        assert_eq!(v, Verdict::Done, "{:?}", t.holes.0);
+        assert!(t.holes.0.is_empty());
+        assert_eq!(t.gpu.lock().blocks.last().unwrap()[36], 0x5678);
+        // Another writer dispatch makes the table stale again: the reader asks again.
+        assert_eq!(t.dispatch(&direct_packet([4, 1, 1], 0), hash_of(&WRITER), &regs_for(WRITER_AT, TABLE + 0x800)), Verdict::Done);
+        let v = t.dispatch(&direct_packet([4, 1, 1], 0), hash_of(&READER), &regs_for(READER_AT, TABLE));
+        assert_eq!(v, Verdict::Skip(refusal::DESC_BLOCK_GPU_WRITTEN));
+        assert_eq!(t.c.take_wants(), vec![GuestRange { base: TABLE, len: 0x100 }]);
+        assert!(t.holes.0.is_empty());
+        // A new frame forgets what was written and what was asked.
         t.c.new_frame();
         assert_eq!(t.dispatch(&direct_packet([4, 1, 1], 0), hash_of(&READER), &regs_for(READER_AT, TABLE)), Verdict::Done);
+    }
+
+    /// An arena whose bytes in `stale` the walk keeps refusing (the walk's own `Written` set, which a read back
+    /// would have cleared).
+    struct StaleArena {
+        run: OneRun,
+        stale: GuestRange,
+    }
+
+    impl Arena for StaleArena {
+        fn locate(&self, r: GuestRange) -> Result<BufRef, &'static str> {
+            self.run.locate(r)
+        }
+        fn read(&self, r: GuestRange, out: &mut [u8]) -> Result<(), &'static str> {
+            if r.base < self.stale.base + self.stale.len && self.stale.base < r.base + r.len {
+                return Err(refusal::DESC_BLOCK_GPU_WRITTEN);
+            }
+            self.run.read(r, out)
+        }
+        fn save_hole(&self, r: GuestRange) -> Option<&str> {
+            self.run.save_hole(r)
+        }
+    }
+
+    #[test]
+    fn asking_the_same_word_twice_names_the_hole() {
+        let mut t = rig(vec![]);
+        let arena = StaleArena { run: memory(vec![]), stale: GuestRange { base: TABLE + 8, len: 8 } };
+        let d = direct_packet([1, 1, 1], 0);
+        let regs = regs_for(READER_AT, TABLE);
+        let call = |t: &mut Rig, at: &At| {
+            let mut cx = Ctx { io: Io { arena: &arena, rec: &mut t.rec, holes: &mut t.holes }, images: &mut t.images, shaders: &t.store };
+            t.c.dispatch(at, &d, hash_of(&READER), &regs, &mut cx)
+        };
+        // The word is the walk's to refuse, and no dispatch of the frame wrote it: asked as one dword.
+        assert_eq!(call(&mut t, &at()), Verdict::Skip(refusal::DESC_BLOCK_GPU_WRITTEN));
+        assert!(t.holes.0.is_empty());
+        assert_eq!(t.c.take_wants(), vec![GuestRange { base: TABLE + 8, len: 4 }]);
+        // The walk could not put it in the CPU view: the same word again is the hole, and nothing more is asked.
+        assert_eq!(call(&mut t, &at()), Verdict::Skip(refusal::DESC_BLOCK_GPU_WRITTEN));
+        assert_eq!(t.holes.0.len(), 1);
+        assert_eq!((t.holes.0[0].name.as_str(), t.holes.0[0].addr), (refusal::DESC_BLOCK_GPU_WRITTEN, TABLE + 8));
+        assert!(t.c.take_wants().is_empty());
+        // Another command may ask for it again.
+        assert_eq!(call(&mut t, &At { seq: at().seq + 1, ..at() }), Verdict::Skip(refusal::DESC_BLOCK_GPU_WRITTEN));
+        assert_eq!(t.holes.0.len(), 1);
+        assert_eq!(t.c.take_wants().len(), 1);
     }
 
     #[test]
@@ -1024,14 +1091,46 @@ mod seam_consumer {
         assert_eq!(t.dispatch(&indirect, p, &regs_for(READER_AT, TABLE)), Verdict::Done);
         assert_eq!(t.rec.log, vec!["buffer 0x2000+0x40 Read".to_string(), "buffer 0x3000+0xc Indirect".to_string()]);
         assert_eq!(t.gpu.lock().runs[0].1, Launch::Indirect { buffer: vk::Buffer::null(), offset: 0x3000 });
-        // A start offset cannot be an indirect dispatch: the arguments are read back, the groups counted from the start.
+        // A start offset cannot be an indirect dispatch: the arguments are read as guest words, the groups counted
+        // from the start. Nothing is read back by the consumer.
         t.rec.log.clear();
-        t.rec.back = [8, 1, 1];
+        put(&mut t.arena.bytes, ARGS, &[8, 1, 1]);
         let mut r = regs_for(READER_AT, TABLE);
         r.set(Space::Sh, REG_START_X, 2);
         assert_eq!(t.dispatch(&indirect, p, &r), Verdict::Done);
-        assert_eq!(t.rec.log[0], "read_back 0x3000+0xc");
+        assert!(!t.rec.log.iter().any(|l| l.starts_with("read_back")), "{:?}", t.rec.log);
         assert_eq!(t.gpu.lock().runs[1].1, Launch::Base { start: [2, 0, 0], count: [6, 1, 1] });
+        // Thread dimensions the same way.
+        put(&mut t.arena.bytes, ARGS, &[100, 3, 1]);
+        let d = DispatchPacket { initiator: INITIATOR_USE_THREAD_DIMENSIONS, ..indirect };
+        assert_eq!(t.dispatch(&d, p, &regs_for(READER_AT, TABLE)), Verdict::Done);
+        assert_eq!(t.gpu.lock().runs[2].1, Launch::Direct([2, 3, 1]));
+    }
+
+    #[test]
+    fn indirect_arguments_in_a_save_hole_or_a_shaders_write_are_not_read() {
+        let indirect = DispatchPacket { groups: None, indirect: Some(GuestRange { base: ARGS, len: 12 }), initiator: INITIATOR_USE_THREAD_DIMENSIONS, predicated: false };
+        let p = hash_of(&READER);
+        // A save hole: named by its kind, nothing recorded.
+        let mut t = rig(vec![(GuestRange { base: ARGS + 4, len: 4 }, "cpu_write_during_frame".into())]);
+        assert_eq!(t.dispatch(&indirect, p, &regs_for(READER_AT, TABLE)), Verdict::Skip(refusal::DESC_NOT_PROVEN));
+        assert_eq!((t.holes.0[0].name.as_str(), t.holes.0[0].addr), ("cpu_write_during_frame", ARGS + 4));
+        assert!(t.gpu.lock().runs.is_empty());
+        // Written by an earlier dispatch: asked of the walk (the writer's V# covers the arguments).
+        let mut t = rig(vec![]);
+        put(&mut t.arena.bytes, TABLE + 0x800, &vsharp(ARGS, 0x40));
+        assert_eq!(t.dispatch(&direct_packet([1, 1, 1], 0), hash_of(&WRITER), &regs_for(WRITER_AT, TABLE + 0x800)), Verdict::Done);
+        assert_eq!(t.dispatch(&indirect, p, &regs_for(READER_AT, TABLE)), Verdict::Skip(refusal::DESC_BLOCK_GPU_WRITTEN));
+        assert!(t.holes.0.is_empty());
+        assert_eq!(t.c.take_wants(), vec![GuestRange { base: ARGS, len: 0x40 }]);
+    }
+
+    #[test]
+    fn the_compute_consumer_does_not_read_back() {
+        let src = include_str!("compute.rs");
+        // The one read back is the loop watchdog's own buffer at the frame's end (not guest memory).
+        assert_eq!(src.matches(".read_back(").count(), 1, "a consumer asks the walk or names a hole");
+        assert!(src.contains("self.gpu.watchdog().and_then(|buffer| cx.io.rec.read_back("));
     }
 
     #[test]
@@ -1230,5 +1329,72 @@ mod seam_consumer {
         assert!(z.buf.is_none());
         assert_eq!(c.place(&a, BUFFER, Some(1 << 29)).err().unwrap().hole, "buffer_over_device_range");
         let _ = a.save_hole(GuestRange { base: 0, len: 1 });
+    }
+
+    /// Atomic program: s_load_dwordx4 s[4:7], s[0:1], 0; buffer_atomic_<op> v1, v0, s[4:7] (OFFEN; GLC returns the old value).
+    fn atomic_words(op: u32, glc: bool) -> [u32; 6] {
+        [0xf4080100, 0xfa000000, 0xbf8cc07f, 0xe0001000 | op << 18 | u32::from(glc) << 14, 0x80010100, 0xbf810000]
+    }
+
+    fn order_matters(words: &[u32]) -> bool {
+        wave_order_can_matter(&rdna::decode_program(words).unwrap())
+    }
+
+    #[test]
+    fn only_returnless_integer_atomics_of_one_kind_leave_the_order_free() {
+        let (add, sub, smin, umin, smax, umax, and, or, xor, add2) = (0x32, 0x33, 0x35, 0x36, 0x37, 0x38, 0x39, 0x3a, 0x3b, 0x52);
+        for op in [add, sub, smin, umin, smax, umax, and, or, xor, add2] {
+            assert!(!order_matters(&atomic_words(op, false)), "op {op:#x} without a return value is order free");
+            assert!(order_matters(&atomic_words(op, true)), "op {op:#x} with a return value depends on the order");
+        }
+        // swap, cmpswap, csub, inc, dec, float compare-swap, float min and max: never order free.
+        for op in [0x30, 0x31, 0x34, 0x3c, 0x3d, 0x3e, 0x3f, 0x40, 0x50, 0x51] {
+            assert!(order_matters(&atomic_words(op, false)), "op {op:#x}");
+        }
+        // Two kinds in one program, or a store and a load only: kinds are the operation, signedness and width.
+        let two = |a: u32, b: u32| [atomic_words(a, false)[..5].to_vec(), atomic_words(b, false)[3..].to_vec()].concat();
+        assert!(order_matters(&two(add, sub)));
+        assert!(order_matters(&two(smin, umin)));
+        assert!(order_matters(&two(add, add2)));
+        assert!(!order_matters(&two(add, add)));
+        assert!(!order_matters(&WRITER) && !order_matters(&READER), "no atomic: nothing depends on the order");
+    }
+
+    /// A rig whose program at WRITER_AT's slot is `words`; the program's hash.
+    fn atomic_rig(words: &[u32]) -> (Rig, u64) {
+        let mut t = rig(vec![]);
+        let p = hash_of(words);
+        put(&mut t.arena.bytes, WRITER_AT, words);
+        t.store.0.insert(p, program(vec![buffer(0, true)]));
+        let mut s = Slots::default();
+        s.0.insert(p, ComputeSlots { sgpr: 0, res: vec![slot(0, 1, raw_buffer())], watchdog: None, bindings: 2 });
+        t.c = SeamCompute::new(Arc::new(s), Box::new(FakeGpu(t.gpu.clone())));
+        (t, p)
+    }
+
+    #[test]
+    fn a_graphics_queue_dispatch_with_a_returning_atomic_is_refused_and_the_same_program_on_async_compute_runs() {
+        let gfx = At { queue: crate::gpu::GFX, ..at() };
+        let (mut t, p) = atomic_rig(&atomic_words(0x32, true));
+        let v = t.dispatch_at(&gfx, &direct_packet([1, 1, 1], 0), p, &regs_for(WRITER_AT, TABLE + 0x800));
+        assert_eq!(v, Verdict::Skip(refusal::GFX_DISPATCH_ORDER_UNPROVEN));
+        assert_eq!((t.holes.0[0].name.as_str(), t.holes.0[0].addr), (refusal::GFX_DISPATCH_ORDER_UNPROVEN, WRITER_AT));
+        assert!(t.gpu.lock().runs.is_empty(), "nothing was recorded");
+        // The same program on an asynchronous compute queue (the launch order is unordered there, as in Vulkan).
+        let v = t.dispatch(&direct_packet([1, 1, 1], 0), p, &regs_for(WRITER_AT, TABLE + 0x800));
+        assert_eq!(v, Verdict::Done);
+        assert_eq!(t.gpu.lock().runs.len(), 1);
+    }
+
+    #[test]
+    fn a_graphics_queue_dispatch_without_a_returning_atomic_changes_nothing() {
+        let gfx = At { queue: crate::gpu::GFX, ..at() };
+        // A program with a returnless add: order free.
+        let (mut t, p) = atomic_rig(&atomic_words(0x32, false));
+        assert_eq!(t.dispatch_at(&gfx, &direct_packet([1, 1, 1], 0), p, &regs_for(WRITER_AT, TABLE + 0x800)), Verdict::Done);
+        // A program with no atomic at all (the writer).
+        let mut t = rig(vec![]);
+        assert_eq!(t.dispatch_at(&gfx, &direct_packet([1, 1, 1], 0), hash_of(&WRITER), &regs_for(WRITER_AT, TABLE + 0x800)), Verdict::Done);
+        assert!(t.holes.0.is_empty());
     }
 }

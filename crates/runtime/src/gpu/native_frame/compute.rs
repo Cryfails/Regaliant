@@ -41,9 +41,15 @@ pub const MAX_USER_SGPRS: u32 = 16;
 /// DISPATCH_INITIATOR bits the old core reads and acts on: USE_THREAD_DIMENSIONS (5) and CS_W32_EN (15).
 /// Two more are accepted because every dispatch of the saved title frame sets exactly them (0x41, and 0x61 with
 /// USE_THREAD_DIMENSIONS) and the old core runs them without reading them: COMPUTE_SHADER_EN (0, the enable of the
-/// dispatch itself) and ORDER_MODE (6, the order the hardware launches groups in; Vulkan promises no order between
-/// groups, and no program here is proven to rely on one). Any other set bit is refused `initiator_bits_unknown`
-/// with the bits as detail.
+/// dispatch itself) and ORDER_MODE (6). Any other set bit is refused `initiator_bits_unknown` with the bits as detail.
+///
+/// ORDER_MODE, proven from AMD's own code: bit 6 = 1 is "unordered mode", set "to allow waves launch faster", and it
+/// "only applies to asynchronous compute pipe and the graphics pipe simply ignores it" (PAL,
+/// src/core/hw/gfxip/gfx9/gfx9CmdUtil.cpp, lines 1228-1231, commit c5e800072a32f68b6ccc4422936d96167c6e0728).
+/// So on an asynchronous compute queue the game gets no launch-order promise, which is what Vulkan gives too. On the
+/// graphics queue the bit is ignored and the launch order the game gets there is unproven: a dispatch on the graphics
+/// queue whose program's result can depend on the order its waves run is refused `gfx_dispatch_order_unproven`
+/// (`wave_order_can_matter`).
 pub const INITIATOR_USE_THREAD_DIMENSIONS: u32 = 1 << 5;
 pub const INITIATOR_W32: u32 = 1 << 15;
 pub const INITIATOR_COMPUTE_SHADER_EN: u32 = 1;
@@ -57,6 +63,10 @@ pub mod refusal {
     /// Registered, but its code is not mapped.
     pub const PGM_UNREADABLE: &str = "cs_pgm_unreadable";
     pub const PGM_UNDECODABLE: &str = "cs_pgm_undecodable";
+    /// A dispatch on the graphics queue, whose program's result can depend on the order its waves run in (a memory
+    /// atomic that returns a value, a swap, compare-swap or float atomic, more than one kind of memory atomic, or
+    /// anything the decoder cannot classify). The graphics pipe ignores ORDER_MODE; the order it gives is unproven.
+    pub const GFX_DISPATCH_ORDER_UNPROVEN: &str = "gfx_dispatch_order_unproven";
     pub const PGM_EMPTY: &str = "cs_pgm_empty";
     /// The registration changed twice while it was read.
     pub const PGM_REGISTRATION_MOVED: &str = "cs_pgm_registration_moved";
@@ -765,6 +775,7 @@ impl ComputeConsumer {
 // What only the lowering knows (the descriptor binding of each resource and the specialization it was lowered
 // with) comes through `ComputeSlotSource`, which lane F's store implements next to `ComputeStore`.
 
+use super::issue::arena::RangeSet;
 use super::issue::seam::{Arena, BufRef, Ctx, DispatchConsumer, Hole, Surface, Use, hole};
 use crate::gpu::desc::{Tsharp, Vsharp};
 use rdna::analysis::{Plan, Prov, Ptr, ResKind};
@@ -777,6 +788,10 @@ pub const LAYOUT_WRITE: vk::ImageLayout = vk::ImageLayout::GENERAL;
 
 /// An unbounded base pointer is bound as far as the arena holds bytes behind it, at most this many.
 pub const UNBOUNDED_MAX: u64 = 256 << 20;
+/// The most ranges a consumer asks the walk to read back for one dispatch.
+pub const MAX_ASKS: usize = 16;
+/// The largest range one ask names: the 1 MiB window of the refused word.
+pub const READ_BACK_MAX: u64 = 1 << 20;
 /// The words of the SGPR block a uniform binding holds (`translate::SGPR_UBO_MAX_DWORDS`).
 const SGPR_BLOCK_MAX: u32 = tr::SGPR_UBO_MAX_DWORDS;
 /// The per-frame ring the SGPR blocks are copied into (one block per dispatch, 256-byte aligned).
@@ -892,6 +907,8 @@ impl Why {
 struct Guest<'a> {
     arena: &'a dyn Arena,
     written: &'a [GuestRange],
+    /// What dispatches wrote that the CPU view has not been given yet (read back by the walk when asked).
+    stale: &'a RangeSet,
 }
 
 fn overlaps(a: GuestRange, b: GuestRange) -> bool {
@@ -915,11 +932,14 @@ fn covered(written: &[GuestRange], r: GuestRange) -> bool {
 impl Guest<'_> {
     fn word(&self, addr: u64) -> Result<u32, Why> {
         let r = GuestRange { base: addr, len: 4 };
-        if self.written.iter().any(|w| overlaps(*w, r)) {
+        if self.stale.overlaps(addr, addr + 4) {
             return Err(Why::at(refusal::DESC_BLOCK_GPU_WRITTEN, addr));
         }
-        if let Some(kind) = self.arena.save_hole(r) {
-            return Err(Why::named(refusal::DESC_NOT_PROVEN, kind, addr));
+        // A word a dispatch wrote and the walk read back is the device's, whatever the save says of the frame start.
+        if !covered(self.written, r) {
+            if let Some(kind) = self.arena.save_hole(r) {
+                return Err(Why::named(refusal::DESC_NOT_PROVEN, kind, addr));
+            }
         }
         let mut b = [0u8; 4];
         self.arena.read(r, &mut b).map_err(|n| Why::at(n, addr))?;
@@ -993,18 +1013,74 @@ enum Bound {
     Sampler { binding: u32, sampler: vk::Sampler },
 }
 
+/// Whether the result of the program can depend on the order its waves run in. True for a memory atomic that returns
+/// a value (GLC = 1), a swap, compare-swap or float atomic, any atomic other than integer add, sub, min, max, and, or
+/// xor, more than one kind of memory atomic in the program (a kind is the operation, its signedness and its width),
+/// a global-data-share, GWS or ordered-count instruction, and any instruction of a memory encoding the decoder cannot
+/// name. The memory atomics are the buffer, global, flat and image ones; the local data share is the work-group's own.
+/// Integer add, sub, min, max, and, or and xor without a return value, all of one kind, give the same memory in any
+/// order. Only decoded words are read.
+pub fn wave_order_can_matter(insts: &[rdna::Inst]) -> bool {
+    use rdna::Enc;
+    let mut kind: Option<&str> = None;
+    for i in insts {
+        let memory = matches!(i.enc, Enc::Smem | Enc::Mubuf | Enc::Mtbuf | Enc::Mimg | Enc::Flat | Enc::Global | Enc::Scratch);
+        let Some(name) = i.name() else {
+            if memory || i.enc == Enc::Ds {
+                return true;
+            }
+            continue;
+        };
+        if i.enc == Enc::Ds {
+            if i.ds_gds() || name.contains("gws") || name.contains("ordered") {
+                return true;
+            }
+            continue;
+        }
+        if !memory {
+            continue;
+        }
+        if !name.contains("atomic") {
+            continue;
+        }
+        // A scalar-memory atomic is not one of the four the rule names: not classified.
+        let Some((_, op)) = name.split_once("_atomic_") else { return true };
+        if i.enc == Enc::Smem || i.glc() {
+            return true;
+        }
+        let base = op.strip_suffix("_x2").unwrap_or(op);
+        if !matches!(base, "add" | "sub" | "smin" | "umin" | "smax" | "umax" | "and" | "or" | "xor") {
+            return true;
+        }
+        match kind {
+            None => kind = Some(op),
+            Some(k) if k == op => {}
+            Some(_) => return true,
+        }
+    }
+    false
+}
+
 /// The program's plan, the one its dispatches share.
-type Facts = Result<Arc<Plan>, &'static str>;
+type Facts = Result<(Arc<Plan>, bool), &'static str>;
 
 /// The consumer lane G adds to the M1 walk: one per frame replay, on the walk's thread.
 pub struct SeamCompute {
     slots: Arc<dyn ComputeSlotSource>,
     gpu: Box<dyn CsGpu>,
     facts: HashMap<(u64, u64, u32), Facts>,
-    /// Guest ranges the frame's dispatches wrote so far (their bytes are not the CPU's to read).
+    /// Guest ranges the frame's dispatches wrote so far.
     written: Vec<GuestRange>,
     /// The dispatch that holds each watchdog slot of the frame in use, by slot (the frame's first one filled them all with 0).
     watchdog: Vec<At>,
+    /// The part of `written` the CPU view does not hold yet (its bytes are not the CPU's to read until asked for).
+    stale: RangeSet,
+    /// Ranges asked of the walk by the last call, for `take_wants`.
+    wants: Vec<GuestRange>,
+    /// The command the asks below belong to.
+    asking: Option<At>,
+    /// The refused addresses already asked for in that command.
+    asked: Vec<u64>,
 }
 
 /// Program words are read in these sizes, the smallest first: a program ends at its own s_endpgm.
@@ -1012,7 +1088,7 @@ const CODE_READS: [u64; 5] = [512, 2048, 8192, 32768, 131072];
 
 impl SeamCompute {
     pub fn new(slots: Arc<dyn ComputeSlotSource>, gpu: Box<dyn CsGpu>) -> SeamCompute {
-        SeamCompute { slots, gpu, facts: HashMap::new(), written: Vec::new(), watchdog: Vec::new() }
+        SeamCompute { slots, gpu, facts: HashMap::new(), written: Vec::new(), watchdog: Vec::new(), stale: RangeSet::default(), wants: Vec::new(), asking: None, asked: Vec::new() }
     }
 
     /// On the process's Vulkan device.
@@ -1024,11 +1100,16 @@ impl SeamCompute {
     pub fn new_frame(&mut self) {
         self.written.clear();
         self.watchdog.clear();
+        self.stale = RangeSet::default();
+        self.wants.clear();
+        self.asking = None;
+        self.asked.clear();
         self.gpu.reset();
     }
 
-    /// The analysis plan of the program at `addr`, proven to be the program the walk named by its hash.
-    fn plan(&mut self, arena: &dyn Arena, program: u64, addr: u64, user_sgprs: u32) -> Result<Arc<Plan>, Why> {
+    /// The analysis plan of the program at `addr`, proven to be the program the walk named by its hash, and whether
+    /// its result can depend on the order its waves run in (`wave_order_can_matter`).
+    fn plan(&mut self, arena: &dyn Arena, program: u64, addr: u64, user_sgprs: u32) -> Result<(Arc<Plan>, bool), Why> {
         let key = (program, addr, user_sgprs);
         if let Some(f) = self.facts.get(&key) {
             return f.clone().map_err(|n| Why::at(n, addr));
@@ -1053,7 +1134,8 @@ impl SeamCompute {
             }
             let insts = rdna::decode_program(&words[..n]).map_err(|_| refusal::PGM_UNDECODABLE)?;
             let plan = rdna::analysis::analyze_opts(&insts, user_sgprs as u16, 0, false);
-            return if plan.errors.is_empty() { Ok(Arc::new(plan)) } else { Err(refusal::PLAN_ERRORS) };
+            let order = wave_order_can_matter(&insts);
+            return if plan.errors.is_empty() { Ok((Arc::new(plan), order)) } else { Err(refusal::PLAN_ERRORS) };
         }
         Err(if read_any { refusal::PGM_HASH_DIFFERS } else { refusal::PGM_UNREADABLE })
     }
@@ -1143,7 +1225,8 @@ impl SeamCompute {
         }
 
         // The launch: direct groups, or the arguments. Arguments the device cannot use as they are (thread
-        // dimensions, a start offset) are read back after everything recorded so far is done.
+        // dimensions, a start offset) are read as guest words: the CPU view, or what the walk read back of a
+        // range a shader wrote.
         let start = [regs.get(Space::Sh, REG_START_X), regs.get(Space::Sh, REG_START_X + 1), regs.get(Space::Sh, REG_START_X + 2)];
         let thread_dims = d.initiator & INITIATOR_USE_THREAD_DIMENSIONS != 0;
         let mut args: Option<BufRef> = None;
@@ -1152,10 +1235,8 @@ impl SeamCompute {
             (None, Some(r)) => {
                 let buf = cx.io.arena.locate(r).map_err(|n| Why::named(refusal::BUFFER_UNRESOLVED, n, r.base))?;
                 if thread_dims || start != [0, 0, 0] {
-                    let mut raw = [0u8; 12];
-                    cx.io.rec.read_back(BufRef { len: 12, ..buf }, &mut raw).map_err(|n| Why::named(refusal::BUFFER_UNRESOLVED, n, r.base))?;
-                    let w = |i: usize| u32::from_le_bytes([raw[4 * i], raw[4 * i + 1], raw[4 * i + 2], raw[4 * i + 3]]);
-                    [w(0), w(1), w(2)]
+                    let g = Guest { arena: cx.io.arena, written: &self.written, stale: &self.stale };
+                    [g.word(r.base)?, g.word(r.base + 4)?, g.word(r.base + 8)?]
                 } else {
                     args = Some(BufRef { len: 12, ..buf });
                     [0; 3]
@@ -1177,7 +1258,12 @@ impl SeamCompute {
 
         // The program's resources, as its own code names them.
         let code_base = program_address(regs);
-        let plan = self.plan(cx.io.arena, program, code_base, user_sgprs)?;
+        let (plan, order_matters) = self.plan(cx.io.arena, program, code_base, user_sgprs)?;
+        // The graphics pipe ignores ORDER_MODE: what order it launches the waves in is unproven (`INITIATOR_ORDER_MODE`).
+        // An asynchronous compute queue is unordered, as Vulkan is.
+        if at.queue == crate::gpu::GFX && order_matters {
+            return Err(Why::at(refusal::GFX_DISPATCH_ORDER_UNPROVEN, code_base));
+        }
         let same = plan.resources.len() == prog.bindings.len()
             && plan.resources.iter().zip(&prog.bindings).enumerate().all(|(i, (r, b))| {
                 let kind = match r.kind {
@@ -1200,7 +1286,7 @@ impl SeamCompute {
             return Err(Why::new(refusal::SGPR_BLOCK_TOO_LARGE));
         }
         let user: Vec<u32> = (0..user_sgprs).map(|i| regs.get(Space::Sh, REG_USER_DATA + i)).collect();
-        let guest = Guest { arena: cx.io.arena, written: &self.written };
+        let guest = Guest { arena: cx.io.arena, written: &self.written, stale: &self.stale };
 
         // The SGPR block: user data, scalar loads the CPU resolves, resource info, the program's address.
         let mut block = vec![0u32; (block_dwords as usize).next_multiple_of(4).max(tr::SGPR_DATA_USER as usize)];
@@ -1351,6 +1437,7 @@ impl SeamCompute {
             if let Bound::Buffer { placed, written: true, .. } = b {
                 if placed.range.len > 0 {
                     self.written.push(placed.range);
+                    self.stale.add(placed.range.base, placed.range.base + placed.range.len);
                 }
             }
         }
@@ -1358,21 +1445,59 @@ impl SeamCompute {
     }
 }
 
+impl SeamCompute {
+    /// A descriptor or argument word a dispatch (or a draw) wrote: the range to ask the walk to read back, if this
+    /// word was not asked for in this command yet and the command has asks left. The asked part is then no longer
+    /// stale here (the walk puts the device's bytes in the CPU view, or the dispatch is refused again by name).
+    fn ask_for(&mut self, why: &Why) -> Option<GuestRange> {
+        if why.verdict != refusal::DESC_BLOCK_GPU_WRITTEN || self.asked.len() >= MAX_ASKS {
+            return None;
+        }
+        let a = why.addr?;
+        if self.asked.contains(&a) {
+            return None;
+        }
+        let window = a & !(READ_BACK_MAX - 1);
+        let (lo, hi) = match self.stale.span_at(a) {
+            Some((s, e)) => (s.max(window), e.min(window + READ_BACK_MAX)),
+            None => (a, a + 4),
+        };
+        self.stale.remove(lo, hi);
+        self.asked.push(a);
+        let ask = GuestRange { base: lo, len: hi - lo };
+        self.wants.push(ask);
+        Some(ask)
+    }
+}
+
 impl DispatchConsumer for SeamCompute {
     fn dispatch(&mut self, at: &At, d: &DispatchPacket, program: u64, regs: &Regs, cx: &mut Ctx<'_>) -> Verdict {
+        if self.asking != Some(*at) {
+            self.asking = Some(*at);
+            self.asked.clear();
+        }
         let mut notes = Vec::new();
         match self.run(at, d, program, regs, cx, &mut notes) {
             Ok(()) => {
+                self.asked.clear();
                 for h in notes {
                     cx.io.holes.hole(h);
                 }
                 Verdict::Done
             }
             Err(why) => {
+                // Asking names no hole for this call: the walk calls again once the range is in the CPU view.
+                if self.ask_for(&why).is_some() {
+                    return why.verdict();
+                }
                 cx.io.holes.hole(Hole { name: why.hole.clone(), addr: why.addr.unwrap_or(at.packet), at: Some(*at), area: None });
                 why.verdict()
             }
         }
+    }
+
+    fn take_wants(&mut self) -> Vec<GuestRange> {
+        std::mem::take(&mut self.wants)
     }
 
     /// Reads the frame's watchdog slots back once. A slot whose first dword is not 0 holds a stopped loop: the

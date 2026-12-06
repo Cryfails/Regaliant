@@ -253,6 +253,38 @@ impl World {
         Ok(())
     }
 
+    /// Reads a range the recorded work wrote back into the CPU view, for a consumer that asked for it: the recorded
+    /// work is submitted and waited (a segment end), the bytes a shader or draw wrote (the stale pieces) come from
+    /// the device, the others stay the CPU's. Each stale piece is then the CPU view's. Costs one submit and one wait.
+    pub fn read_back_view(&mut self, host: &FileHost, r: GuestRange) -> Result<(), &'static str> {
+        if r.len == 0 {
+            return Ok(());
+        }
+        self.flush_pending();
+        self.close_draw();
+        let start = r.base & !3;
+        let end = r.base.checked_add(r.len).and_then(|e| e.checked_add(3)).ok_or(hole::ARENA_GAP)? & !3;
+        let b = self.arena.locate(GuestRange { base: start, len: end - start })?;
+        let mut dev = vec![0u8; (end - start) as usize];
+        self.rec.read_back(b, &mut dev)?;
+        let stale = self.arena.written.pieces(start, end);
+        if !stale.is_empty() {
+            let mut cpu = vec![0u8; dev.len()];
+            host.read_bytes(start, &mut cpu);
+            let bytes = splice(start, &dev, &cpu, &stale);
+            for (i, d) in bytes.chunks_exact(4).enumerate() {
+                let a = start + 4 * i as u64;
+                if stale.iter().any(|&(s, e)| s < a + 4 && a < e) {
+                    host.wr32(a, u32::from_le_bytes([d[0], d[1], d[2], d[3]]));
+                }
+            }
+            for &(s, e) in &stale {
+                self.arena.written.clear(s, e);
+            }
+        }
+        Ok(())
+    }
+
     /// Notes a CP write of `words` at `addr`; adjacent dwords join the run held back.
     fn cp_write(&mut self, addr: u64, words: &[u32]) {
         if let Some((a, w)) = &mut self.pending {
@@ -265,6 +297,21 @@ impl World {
         self.pending = Some((addr, words.to_vec()));
     }
 
+}
+
+/// The bytes of `base..base + dev.len()`: the device's where a stale piece (guest range) covers them, the CPU's
+/// elsewhere. `dev` and `cpu` are the same length and start at `base`.
+pub fn splice(base: u64, dev: &[u8], cpu: &[u8], stale: &[(u64, u64)]) -> Vec<u8> {
+    let mut out = cpu.to_vec();
+    for &(s, e) in stale {
+        let lo = s.max(base);
+        let hi = e.min(base + dev.len() as u64);
+        if lo < hi {
+            let (a, b) = ((lo - base) as usize, (hi - base) as usize);
+            out[a..b].copy_from_slice(&dev[a..b]);
+        }
+    }
+    out
 }
 
 /// `World` holds trait objects of the lanes that are not `Send`. The baton lets one thread at a time run, and every
@@ -489,10 +536,28 @@ impl DispatchSink for DispatchAdapter {
         self.sh.baton.progress();
         let mut w = self.sh.world();
         w.flush_pending();
-        let v = w.with_ctx(|cx, draw, dispatch| {
+        let mut v = w.with_ctx(|cx, draw, dispatch| {
             draw.close(cx);
             dispatch.dispatch(at, d, program, regs, cx)
         });
+        // A consumer that asks for ranges is called again once they are in the CPU view (it bounds its own asks).
+        loop {
+            let wants = w.dispatch.take_wants();
+            if wants.is_empty() {
+                break;
+            }
+            for r in wants {
+                if let Err(n) = w.read_back_view(&self.sh.host, r) {
+                    let mut h = Hole::new(n, r.base);
+                    h.at = Some(*at);
+                    w.holes.hole(h);
+                }
+            }
+            v = w.with_ctx(|cx, draw, dispatch| {
+                draw.close(cx);
+                dispatch.dispatch(at, d, program, regs, cx)
+            });
+        }
         w.dispatches.note(v);
         v
     }
@@ -839,6 +904,20 @@ mod tests {
             3,
         );
         assert_eq!(log, vec!["2 gave 1", "1 gave 2", "0 met"]);
+    }
+
+    #[test]
+    fn splice_takes_device_bytes_only_where_a_stale_piece_lies() {
+        let dev = [0xD0u8; 16];
+        let cpu = [0xC0u8; 16];
+        let out = splice(0x100, &dev, &cpu, &[(0x102, 0x105), (0x10e, 0x120)]);
+        let mut want = [0xC0u8; 16];
+        want[2..5].fill(0xD0);
+        want[14..].fill(0xD0);
+        assert_eq!(out, want.to_vec(), "pieces are cut to the range, bytes inside one dword stay split");
+        assert_eq!(splice(0x100, &dev, &cpu, &[]), cpu.to_vec());
+        assert_eq!(splice(0x100, &dev, &cpu, &[(0x50, 0x100), (0x110, 0x120)]), cpu.to_vec(), "pieces outside the range change nothing");
+        assert_eq!(splice(0x100, &dev, &cpu, &[(0x0, 0x1000)]), dev.to_vec());
     }
 
     #[test]

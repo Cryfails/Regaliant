@@ -724,7 +724,7 @@ fn a_stage_with_a_loop_takes_a_zeroed_slot_of_the_lanes_watchdog_buffer_for_each
     bytes[at + 4..at + 8].copy_from_slice(&0x89be_d400u32.to_le_bytes());
     bytes[at + 8..at + 12].copy_from_slice(&0x10u32.to_le_bytes());
     r.rec.readback = Some(bytes);
-    let mut cx = Ctx { io: Io { arena: &r.arena, rec: &mut r.rec, holes: &mut r.holes }, images: &mut r.imgs, shaders: &r.store };
+    let mut cx = Ctx { io: Io { arena: &r.arena, rec: &mut r.rec, holes: &mut r.holes }, images: &mut r.imgs, shaders: &r.store, unrun: &mut r.unrun };
     r.lane.frame_end(&mut cx);
     let holes: Vec<String> = r.holes.0.iter().map(|h| h.to_string()).collect();
     assert_eq!(holes, ["hole loop_watchdog_stopped 0x1089bed400 q0 #3"]);
@@ -737,7 +737,7 @@ fn a_frame_with_no_loop_has_no_watchdog_buffer_use_and_no_readback() {
     assert_eq!(r.auto(&regs_with(0x10d0980000)), Verdict::Done);
     let log = r.take();
     assert!(!log.iter().any(|l| l.starts_with("fill ") || l.contains("Write")), "{log:?}");
-    let mut cx = Ctx { io: Io { arena: &r.arena, rec: &mut r.rec, holes: &mut r.holes }, images: &mut r.imgs, shaders: &r.store };
+    let mut cx = Ctx { io: Io { arena: &r.arena, rec: &mut r.rec, holes: &mut r.holes }, images: &mut r.imgs, shaders: &r.store, unrun: &mut r.unrun };
     r.lane.frame_end(&mut cx);
     assert!(r.holes.0.is_empty());
 }
@@ -757,7 +757,7 @@ fn a_watchdog_binding_the_store_did_not_name_is_store_bindings_differ_and_a_read
     r.store = Store(Ok(Arc::new(p)));
     assert_eq!(r.auto(&regs_with(0x10d0980000)), Verdict::Done);
     // No read back possible (the fake's default): the frame names it.
-    let mut cx = Ctx { io: Io { arena: &r.arena, rec: &mut r.rec, holes: &mut r.holes }, images: &mut r.imgs, shaders: &r.store };
+    let mut cx = Ctx { io: Io { arena: &r.arena, rec: &mut r.rec, holes: &mut r.holes }, images: &mut r.imgs, shaders: &r.store, unrun: &mut r.unrun };
     r.lane.frame_end(&mut cx);
     assert_eq!(r.holes.0.last().map(|h| h.name.as_str()), Some("loop_watchdog_unread"));
 }

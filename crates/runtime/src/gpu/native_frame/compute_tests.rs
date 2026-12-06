@@ -972,14 +972,14 @@ mod seam_consumer {
         let mut t = rig(vec![]);
         t.store.0.clear();
         let store = Refusing(std::mem::take(&mut t.store));
-        let mut cx = Ctx { io: Io { arena: &t.arena, rec: &mut t.rec, holes: &mut t.holes }, images: &mut t.images, shaders: &store };
+        let mut cx = Ctx { io: Io { arena: &t.arena, rec: &mut t.rec, holes: &mut t.holes }, images: &mut t.images, shaders: &store, unrun: &mut t.unrun };
         let v = t.c.dispatch(&at(), &direct_packet([1, 1, 1], 0), hash_of(&READER), &regs_for(READER_AT, TABLE), &mut cx);
         assert_eq!(v, Verdict::Skip("wave_mode_unproven:per_lane"));
         assert_eq!(t.holes.0[0].to_string(), format!("hole wave_mode_unproven:per_lane {BASE:#x} q{} #{}", at().queue, at().seq));
         // A packet the input did not refuse stays a plain miss.
         let mut other = at();
         other.packet += 4;
-        let mut cx = Ctx { io: Io { arena: &t.arena, rec: &mut t.rec, holes: &mut t.holes }, images: &mut t.images, shaders: &store };
+        let mut cx = Ctx { io: Io { arena: &t.arena, rec: &mut t.rec, holes: &mut t.holes }, images: &mut t.images, shaders: &store, unrun: &mut t.unrun };
         assert_eq!(t.c.dispatch(&other, &direct_packet([1, 1, 1], 0), hash_of(&READER), &regs_for(READER_AT, TABLE), &mut cx), Verdict::Skip(refusal::STORE_MISS));
     }
 

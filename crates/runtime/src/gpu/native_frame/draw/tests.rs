@@ -86,7 +86,15 @@ impl DrawDevice for FakeDev {
 /// Stages scripted by the test.
 struct FakeStages(Rc<RefCell<Option<Result<(StageIo, Option<StageIo>), &'static str>>>>, Rc<Cell<Instance>>);
 
+thread_local! {
+    /// What `Stages::code_only` answers (None: the trait's default, a refusal).
+    static CODE_ONLY: RefCell<Option<Result<Vec<CodeStore>, &'static str>>> = const { RefCell::new(None) };
+}
+
 impl Stages for FakeStages {
+    fn code_only(&mut self, _regs: &Regs, _mem: &StageMem<'_>) -> Result<Vec<CodeStore>, &'static str> {
+        CODE_ONLY.with(|c| c.borrow().clone()).unwrap_or(Err("draw_stages_unprepared"))
+    }
     fn prepare(&mut self, _regs: &Regs, _mem: &StageMem<'_>) -> Result<StagePair, &'static str> {
         match self.0.borrow().clone().expect("a stage script") {
             Ok((vertex, pixel)) => Ok(StagePair { vertex, pixel, instance: self.1.get(), header: None, key: None, key_indirect: None }),
@@ -423,6 +431,7 @@ fn io(code_hash: u64, bindings: Vec<tr::Binding>, resources: Vec<Resolved>) -> S
         batched: false,
         sample_uses: Vec::new(),
         image_uses: Vec::new(),
+        unbounded_store: None,
     }
 }
 
@@ -2342,4 +2351,57 @@ fn a_draw_whose_test_can_discard_pixels_overwrites_nothing() {
     set(&mut regs, 0x28800, zctl(7));
     assert_eq!(r.auto(&regs), Verdict::Done);
     assert_eq!(r.auto(&blend), Verdict::Done);
+}
+
+/// A buffer store of a refused stage's code: V# words given as constants (base 0x100100, stride 4, 16 records).
+fn code_buffer_store() -> CodeStore {
+    use rdna::analysis::{Prov, ResKind};
+    CodeStore { kind: ResKind::Buffer, dwords: vec![Prov::Const(0x10_0100), Prov::Const(4 << 16), Prov::Const(16), Prov::Const(0)], user: [0; 32], code_base: 0 }
+}
+
+#[test]
+fn a_skipped_draw_whose_stages_did_not_prepare_is_bounded_by_what_its_code_writes() {
+    let regs = regs_with(0x10d0980000);
+    let refused = || {
+        let mut r = indexed_rig();
+        *r.script.borrow_mut() = Some(Err(refusal::STAGE_PREPARE_FAILED));
+        r
+    };
+    // Code that stores nothing: nothing is unknown, the targets are noted.
+    CODE_ONLY.with(|c| *c.borrow_mut() = Some(Ok(vec![])));
+    let mut r = refused();
+    r.auto(&regs);
+    assert_eq!((r.unrun.unknown, r.unrun.images.len()), (0, 1), "{:?}", r.unrun.why);
+    // Code that stores to a buffer: its V# range is on the book.
+    CODE_ONLY.with(|c| *c.borrow_mut() = Some(Ok(vec![code_buffer_store()])));
+    let mut r = refused();
+    r.auto(&regs);
+    assert_eq!(r.unrun.unknown, 0, "{:?}", r.unrun.why);
+    assert!(r.unrun.ranges.overlaps(0x10_0100, 0x10_0101));
+    // Where it must change nothing: a store no descriptor bounds, a descriptor word that is not a constant or user
+    // word (unresolved), and a pointer store each still raise, once, under their own names.
+    CODE_ONLY.with(|c| *c.borrow_mut() = Some(Err("store_flat")));
+    let mut r = refused();
+    r.auto(&regs);
+    assert_eq!((r.unrun.unknown, r.unrun.why.get("store_flat")), (1, Some(&1)));
+    let mut unproven = code_buffer_store();
+    unproven.dwords[2] = rdna::analysis::Prov::Unknown;
+    CODE_ONLY.with(|c| *c.borrow_mut() = Some(Ok(vec![unproven])));
+    let mut r = refused();
+    r.auto(&regs);
+    assert_eq!(r.unrun.unknown, 1, "{:?}", r.unrun.why);
+    let pointer = CodeStore { kind: rdna::analysis::ResKind::Global, dwords: vec![rdna::analysis::Prov::Const(0x1000), rdna::analysis::Prov::Const(0)], user: [0; 32], code_base: 0 };
+    CODE_ONLY.with(|c| *c.borrow_mut() = Some(Ok(vec![pointer])));
+    let mut r = refused();
+    r.auto(&regs);
+    assert_eq!((r.unrun.unknown, r.unrun.why.get("stage_store_pointer")), (1, Some(&1)));
+    // A prepared stage whose code has an unbounded write raises too.
+    CODE_ONLY.with(|c| *c.borrow_mut() = None);
+    let mut r = indexed_rig();
+    r.store = Store(Err(hole::STORE_MISS));
+    let (mut vs, ps, _) = textured(0x1000, 0x10_0100);
+    vs.unbounded_store = Some("store_global_vaddr");
+    *r.script.borrow_mut() = Some(Ok((vs, ps)));
+    r.auto(&regs);
+    assert_eq!((r.unrun.unknown, r.unrun.why.get("store_global_vaddr")), (1, Some(&1)));
 }

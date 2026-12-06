@@ -757,6 +757,55 @@ fn writes_pair(name: &str) -> bool {
 
 /// Runs the analysis. User-data dword `i` (of `user_sgprs`) is loaded into
 /// SGPR `user_base + i` (8 for merged/NGG shaders, 0 otherwise).
+/// Whether the instruction writes memory (or an atomic updates it): a buffer, tbuffer or image store or atomic, a
+/// flat, global or scratch store or atomic, a scalar store, or any GDS operation. LDS writes (the DS GDS field
+/// clear: "0 = LDS, 1 = GDS", RDNA2 ISA) and exports are not memory the program's descriptors name.
+fn writes_memory(ins: &Inst) -> bool {
+    let Some(name) = ins.base_name() else { return false };
+    match ins.enc {
+        Enc::Mubuf | Enc::Mtbuf => name.contains("_store") || name.contains("_atomic"),
+        Enc::Mimg => name.starts_with("image_store") || name.starts_with("image_atomic"),
+        Enc::Flat => name.starts_with("flat_store") || name.starts_with("flat_atomic"),
+        Enc::Global => name.starts_with("global_store") || name.starts_with("global_atomic"),
+        Enc::Scratch => name.starts_with("scratch_store"),
+        Enc::Smem => name.starts_with("s_store") || name.starts_with("s_scratch_store") || name.starts_with("s_buffer_store") || name.starts_with("s_atomic") || name.starts_with("s_buffer_atomic"),
+        Enc::Ds => ins.ds_gds() || is_gds_only(name),
+        _ => false,
+    }
+}
+
+/// The DS operations that only exist on GDS (RDNA2 ISA: DS_ORDERED_COUNT is GDS-only, DS_GWS_* are GDS only).
+fn is_gds_only(name: &str) -> bool {
+    name.starts_with("ds_gws_") || name == "ds_ordered_count"
+}
+
+/// Whether the code writes memory at all (see `writes_memory`).
+pub fn has_store(code: &[Inst]) -> bool {
+    code.iter().any(writes_memory)
+}
+
+/// The first write in the code that no descriptor bounds, by name: a flat store or atomic (a flat address may be
+/// video, system, LDS or scratch memory, and takes no V#), a scratch store, a global store whose SADDR is NULL (the
+/// address is a VGPR plus the instruction offset), any GDS operation, or a scalar store (RDNA2 has none: a guard).
+/// A global store with an SGPR base is the plan's `Global` resource and a buffer or image store is its descriptor's.
+pub fn unbounded_store(code: &[Inst]) -> Option<&'static str> {
+    for ins in code {
+        if !writes_memory(ins) {
+            continue;
+        }
+        let why = match ins.enc {
+            Enc::Flat => "store_flat",
+            Enc::Scratch => "store_scratch",
+            Enc::Global if ins.flat_saddr() == crate::OP_NULL => "store_global_vaddr",
+            Enc::Ds => "store_gds",
+            Enc::Smem => "store_scalar",
+            _ => continue,
+        };
+        return Some(why);
+    }
+    None
+}
+
 pub fn analyze(code: &[Inst], user_sgprs: u16, user_base: u16) -> Plan {
     analyze_opts(code, user_sgprs, user_base, false)
 }
@@ -1370,5 +1419,28 @@ mod tests {
         // 15 * 32 + 12 + 4.
         assert_eq!(extent(false), Some(496));
         assert_eq!(extent(true), None);
+    }
+    /// `unbounded_store` names the writes no descriptor bounds and passes the ones a V# or a base pointer bounds
+    /// (RDNA2 ISA: flat addresses take no V#, a global address with SADDR NULL is VGPR plus offset, scratch is private
+    /// memory, DS GDS bit 1 = GDS). Each program is one store and s_endpgm.
+    #[test]
+    fn unbounded_store_names_what_no_descriptor_bounds() {
+        let end = 0xbf810000;
+        let one = |w0: u32, w1: u32, name: &str| {
+            let code = crate::decode_program(&[w0, w1, end]).unwrap();
+            assert_eq!(code[0].base_name(), Some(name));
+            (unbounded_store(&code), has_store(&code))
+        };
+        assert_eq!(one(0xdc700000, 0x007d0100, "flat_store_dword"), (Some("store_flat"), true));
+        assert_eq!(one(0xdc704000, 0x007d0100, "scratch_store_dword"), (Some("store_scratch"), true));
+        assert_eq!(one(0xdc708000, 0x007d0100, "global_store_dword"), (Some("store_global_vaddr"), true));
+        assert_eq!(one(0xd8360000, 0x00000100, "ds_write_b32"), (Some("store_gds"), true));
+        // Bounded: a global store from an SGPR base, a buffer store, an LDS write.
+        assert_eq!(one(0xdc708000, 0x00020100, "global_store_dword"), (None, true));
+        assert_eq!(one(0xe0701000, 0x00000100, "buffer_store_dword"), (None, true));
+        assert_eq!(one(0xd8340000, 0x00000100, "ds_write_b32"), (None, false));
+        // No store at all.
+        let code = crate::decode_program(&[end]).unwrap();
+        assert_eq!((unbounded_store(&code), has_store(&code)), (None, false));
     }
 }

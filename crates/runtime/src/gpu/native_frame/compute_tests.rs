@@ -865,7 +865,7 @@ mod seam_consumer {
     }
 
     fn slot(res: u32, binding: u32, spec: ResSpec) -> ResSlot {
-        ResSlot { res, binding, spec, unsupported: None }
+        ResSlot { res, binding, spec, unsupported: None, mips: false }
     }
 
     fn raw_buffer() -> ResSpec {

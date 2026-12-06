@@ -105,7 +105,13 @@ pub mod refusal {
     pub const DESC_UNRESOLVED: &str = "descriptor_unresolved";
     /// A descriptor or scalar-load word lies in guest memory the save does not prove (the hole's name is the save kind).
     pub const DESC_NOT_PROVEN: &str = "desc_not_proven";
-    pub const IMAGE_TABLE: &str = "image_table_unsupported";
+    /// An image table's length is not proven: a V# with no range check, or a pointer the analysis saw no entry loaded through.
+    pub const IMAGE_TABLE_EXTENT: &str = "image_table_extent_unknown";
+    /// An image table of no entry, or of more than the `IMAGE_TABLE_LEN` entries the translation indexes.
+    pub const IMAGE_TABLE_ENTRIES: &str = "image_table_entries_out_of_range";
+    /// A storage image with per-mip views that the dispatch cannot bind: a read of it, a view range over `MIP_VIEWS`, or
+    /// levels the program's stores do not prove (`mipproof.rs`).
+    pub const STORAGE_MIPS: &str = "storage_mips_unbindable";
     /// The store lowered a binding the dispatch cannot bind (a second image view, a comparing sampler, per-mip views).
     pub const BINDING_UNSUPPORTED: &str = "compute_binding_unsupported";
     pub const SGPR_BLOCK_TOO_LARGE: &str = "sgpr_block_too_large";
@@ -593,6 +599,8 @@ pub enum BindKind {
     Buffer,
     Image,
     Sampler,
+    /// A table of T#s read by index (`ResKind::ImageTable`): one binding of `IMAGE_TABLE_LEN` sampled images.
+    ImageTable,
 }
 
 /// One resource of a stored program (DRAFT-S2-COMPUTE-STORE section 5: `bindings`).
@@ -669,6 +677,7 @@ impl ResourceResolver for Unresolved {
             BindKind::Buffer => refusal::BUFFER_UNRESOLVED,
             BindKind::Image => refusal::IMAGE_UNRESOLVED,
             BindKind::Sampler => refusal::SAMPLER_UNRESOLVED,
+            BindKind::ImageTable => refusal::IMAGE_UNRESOLVED,
         })
     }
 }
@@ -878,6 +887,8 @@ pub struct ResSlot {
     pub spec: ResSpec,
     /// A binding the lowering made that a dispatch cannot fill (`image_alt`, `compare_sampler`, `storage_mips`).
     pub unsupported: Option<&'static str>,
+    /// The binding is the per-mip array of a storage image (`BindingKind::StorageImageMips`): `MIP_VIEWS` storage views.
+    pub mips: bool,
 }
 
 /// What the lowering knows of a stored program's descriptor set, beyond `CsProgram`.
@@ -911,6 +922,10 @@ pub enum Desc {
     Storage { binding: u32, buffer: vk::Buffer, offset: u64, range: u64 },
     Sampled { binding: u32, view: vk::ImageView, layout: vk::ImageLayout },
     StorageImage { binding: u32, view: vk::ImageView },
+    /// The sampled images of an image table, each in its layout; a view past the table's entries is null.
+    SampledTable { binding: u32, views: [vk::ImageView; tr::IMAGE_TABLE_LEN as usize], layouts: [vk::ImageLayout; tr::IMAGE_TABLE_LEN as usize] },
+    /// The storage views of a mip-selecting storage image, one per level from the T#'s base level.
+    StorageMips { binding: u32, views: [vk::ImageView; tr::MIP_VIEWS as usize] },
     Sampler { binding: u32, sampler: vk::Sampler },
 }
 
@@ -982,7 +997,23 @@ pub(super) struct Placed {
 enum Bound {
     Buffer { binding: u32, placed: Placed, stride: u32, limit: u32, written: bool },
     Image { binding: u32, surface: Surface, written: bool, words: [u32; 8] },
+    /// A storage image bound one view per level from the T#'s base: the view of each level (the last repeats past the T#'s
+    /// last level) and the levels, counted from the base, the program's stores are proven to write.
+    Mips { binding: u32, surfaces: Vec<Surface>, levels: Vec<u32>, words: [u32; 8] },
+    /// The entries of an image table, read through its array binding.
+    Table { binding: u32, surfaces: Vec<Surface> },
     Sampler { binding: u32, sampler: vk::Sampler },
+}
+
+impl Bound {
+    /// The surfaces an image binding holds.
+    fn surfaces(&self) -> &[Surface] {
+        match self {
+            Bound::Image { surface, .. } => std::slice::from_ref(surface),
+            Bound::Mips { surfaces, .. } | Bound::Table { surfaces, .. } => surfaces,
+            Bound::Buffer { .. } | Bound::Sampler { .. } => &[],
+        }
+    }
 }
 
 /// Whether the result of the program can depend on the order its waves run in.
@@ -1076,6 +1107,9 @@ pub struct Analysed {
     pub fill: Result<super::fillproof::FillShape, &'static str>,
     /// A write of the code that no descriptor bounds (`rdna::analysis::unbounded_store`), by name.
     pub unbounded_store: Option<&'static str>,
+    /// For each image resource the program writes: the levels its stores write, counted from the T#'s base level
+    /// (`mipproof.rs`), or why they are not proven.
+    pub store_levels: Vec<Result<Vec<u32>, &'static str>>,
 }
 
 /// The consumer lane G adds to the M1 walk: one per frame replay, on the walk's thread.
@@ -1172,7 +1206,10 @@ impl SeamCompute {
             let image_uses = super::images::image_uses(&insts, &plan);
             let fill = super::fillproof::prove(&insts, user_sgprs as u16);
             let unbounded_store = rdna::analysis::unbounded_store(&insts);
-            return Ok(Arc::new(Analysed { plan, image_uses, order_matters, fill, unbounded_store }));
+            let store_levels = plan.resources.iter().enumerate().map(|(i, r)| {
+                if r.kind == ResKind::Image && r.written { super::mipproof::written_levels(&insts, &plan, i) } else { Ok(Vec::new()) }
+            }).collect();
+            return Ok(Arc::new(Analysed { plan, image_uses, order_matters, fill, unbounded_store, store_levels }));
         }
         Err(if read_any { refusal::PGM_HASH_DIFFERS } else { refusal::PGM_UNREADABLE })
     }
@@ -1378,14 +1415,11 @@ impl SeamCompute {
                     ResKind::Buffer | ResKind::Global => BindKind::Buffer,
                     ResKind::Image => BindKind::Image,
                     ResKind::Sampler => BindKind::Sampler,
-                    ResKind::ImageTable => return false,
+                    ResKind::ImageTable => BindKind::ImageTable,
                 };
                 b.res as usize == i && b.kind == kind && b.writes == r.written
             });
         if !same {
-            if plan.resources.iter().any(|r| r.kind == ResKind::ImageTable) {
-                return Err(Why::new(refusal::IMAGE_TABLE));
-            }
             return Err(Why::new(refusal::PLAN_DIFFERS_STORE));
         }
         let slots = match &specs {
@@ -1487,51 +1521,68 @@ impl SeamCompute {
                         return Err(Why::at(refusal::SPEC_DIFFERS, t.base));
                     }
                     let uses = analysed.image_uses.get(i).copied().unwrap_or_default();
-                    let surface = cx.images.texture_used(&mut cx.io, &w, res.written, uses).map_err(|n| Why::named(refusal::IMAGE_UNRESOLVED, n, t.base))?;
-                    // This read made a surface's image larger (more layers than an earlier bind named): a handle an earlier
-                    // binding of this dispatch holds on that base is the image that was replaced.
-                    if cx.images.grown() != grown {
-                        grown = cx.images.grown();
-                        if bound.iter().any(|b| matches!(b, Bound::Image { surface: s, .. } if s.base == surface.base)) {
-                            return Err(Why::named(refusal::IMAGE_UNRESOLVED, super::images::name::SURFACE_GROWN_IN_FETCH, t.base));
+                    if slot.mips {
+                        // A storage image the program stores to at levels its stores name: one view per level from the T#'s base.
+                        // A read of it, more levels than views, or levels no proof names are refused by name (the dispatch's
+                        // writes would not be known).
+                        let named = |n: &'static str| Why::named(refusal::STORAGE_MIPS, n, t.base);
+                        if !res.written || res.read {
+                            return Err(named("storage_mips_read"));
                         }
+                        if t.last_level < t.base_level || t.last_level - t.base_level >= tr::MIP_VIEWS {
+                            return Err(named("storage_mips_views"));
+                        }
+                        let levels = analysed.store_levels.get(i).cloned().ok_or_else(|| named("storage_mips_levels_absent"))?.map_err(named)?;
+                        let mut surfaces = Vec::new();
+                        for level in t.base_level..=t.last_level {
+                            // The view of level `level`: the T# with its base level there (the store's one-level storage view).
+                            let mut wk = w;
+                            wk[3] = (wk[3] & !(0xf << 12)) | (level << 12);
+                            surfaces.push(take_image(&mut *cx.images, &mut cx.io, &cx.unrun, &wk, true, false, uses, run_all, &mut grown, &bound, &mut unrun_read, &mut taints)?);
+                        }
+                        bound.push(Bound::Mips { binding: slot.binding, surfaces, levels, words: w });
+                    } else {
+                        let surface = take_image(&mut *cx.images, &mut cx.io, &cx.unrun, &w, res.written, res.read, uses, run_all, &mut grown, &bound, &mut unrun_read, &mut taints)?;
+                        bound.push(Bound::Image { binding: slot.binding, surface, written: res.written, words: w });
                     }
-                    // A texture a skipped buffer write may have overwritten (an image a skipped command would have
-                    // written is the image store's: `read_before_write` by the surface's base).
-                    let bytes = super::images::texture_bytes(&w).ok();
-                    if bytes.is_some_and(|r| cx.unrun.covers_memory(r)) {
-                        unrun_read.get_or_insert((hole::READ_BEFORE_WRITE, t.base, None));
-                        if run_all {
-                            taints.push((hole::READ_BEFORE_WRITE, t.base, super::draw::image_roots(cx, t.base, bytes)));
-                        }
-                    }
-                    // The image's own contents, level by level (the view's levels; a storage view is its base level only,
-                    // as the surface's view is): the save proves them, or a command that ran wrote them this frame with no
-                    // refused or skipped writer since (a replay's record; a live engine runs every command and has none).
-                    // A read of anything else is refused by name with the first level.
-                    let (lo, hi) = if res.written { (t.base_level, t.base_level) } else { (t.base_level, t.last_level) };
-                    if res.read && cx.unrun.is_replay() {
-                        if let Some((name, level)) = cx.images.unproven_contents(t.base, lo, hi, super::images::texture_layers(&w)) {
-                            unrun_read.get_or_insert((name, t.base, Some(level)));
-                        }
-                        if run_all {
-                            if let Some((name, _, refused)) = cx.images.unproven_contents_why(t.base, lo, hi, super::images::texture_layers(&w)) {
-                                taints.push((name, t.base, if refused { super::draw::image_roots(cx, t.base, bytes) } else { Vec::new() }));
-                            }
-                            // Something tainted or refused wrote the surface, whatever the ledger says of it now.
-                            if let Some(roots) = cx.unrun.image_taint_roots(t.base) {
-                                taints.push((hole::READ_BEFORE_WRITE, t.base, roots));
-                            }
-                        }
-                    }
-                    bound.push(Bound::Image { binding: slot.binding, surface, written: res.written, words: w });
                 }
                 ResKind::Sampler => {
                     let s = [w[0], w[1], w[2], w[3]];
                     let sampler = cx.images.sampler(&s).map_err(|n| Why::named(refusal::SAMPLER_UNRESOLVED, n, at.packet))?;
                     bound.push(Bound::Sampler { binding: slot.binding, sampler });
                 }
-                ResKind::ImageTable => return Err(Why::new(refusal::IMAGE_TABLE)),
+                ResKind::ImageTable => {
+                    // The table: T#s of 32 bytes from the table's base, its length the V#'s range, or from a pointer the
+                    // bytes the analysis saw loaded at constant offsets (`Resource::extent`). The shader indexes it by a
+                    // run-time offset, so every entry is bound, and every entry is a T# of the stored program's spec whose
+                    // image this dispatch may read, as any texture is.
+                    let (tbase, bytes) = if res.dwords.len() == 2 {
+                        (u64::from(w[0]) | (u64::from(w[1]) << 32), res.extent.map(u64::from))
+                    } else {
+                        let v = Vsharp::decode(&w);
+                        (v.base, v.byte_size())
+                    };
+                    let bytes = bytes.ok_or(Why::at(refusal::IMAGE_TABLE_EXTENT, tbase))?;
+                    let entries = bytes / 32;
+                    if res.written || entries == 0 || entries > u64::from(tr::IMAGE_TABLE_LEN) {
+                        return Err(Why::at(refusal::IMAGE_TABLE_ENTRIES, tbase));
+                    }
+                    let uses = analysed.image_uses.get(i).copied().unwrap_or_default();
+                    let mut surfaces = Vec::with_capacity(entries as usize);
+                    for k in 0..entries {
+                        let mut tw = [0u32; 8];
+                        for (j, dw) in tw.iter_mut().enumerate() {
+                            *dw = guest.word(tbase + 32 * k + 4 * j as u64)?;
+                        }
+                        let t = Tsharp::decode(&tw);
+                        let want = image_spec(&t).map_err(|n| Why::named(refusal::SPEC_DIFFERS, n, t.base))?;
+                        if want != slot.spec {
+                            return Err(Why::at(refusal::SPEC_DIFFERS, t.base));
+                        }
+                        surfaces.push(take_image(&mut *cx.images, &mut cx.io, &cx.unrun, &tw, false, true, uses, run_all, &mut grown, &bound, &mut unrun_read, &mut taints)?);
+                    }
+                    bound.push(Bound::Table { binding: slot.binding, surfaces });
+                }
             }
         }
 
@@ -1593,6 +1644,15 @@ impl SeamCompute {
                     Some(e) => e.1 |= *written,
                     None => images.push((*surface, *written)),
                 },
+                Bound::Mips { surfaces, .. } | Bound::Table { surfaces, .. } => {
+                    let written = matches!(b, Bound::Mips { .. });
+                    for surface in surfaces {
+                        match images.iter_mut().find(|(s, _)| s.image == surface.image) {
+                            Some(e) => e.1 |= written,
+                            None => images.push((*surface, written)),
+                        }
+                    }
+                }
                 Bound::Sampler { .. } => {}
             }
         }
@@ -1625,6 +1685,24 @@ impl SeamCompute {
                         Desc::Sampled { binding: *binding, view: surface.view, layout: if write { LAYOUT_WRITE } else if surface.image_aspect.intersects(vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL) { LAYOUT_DEPTH_READ } else { LAYOUT_READ } }
                     }
                 }
+                Bound::Mips { binding, surfaces, .. } => {
+                    // The views past the T#'s last level repeat the last (`BindingKind::StorageImageMips`).
+                    let mut views = [vk::ImageView::null(); tr::MIP_VIEWS as usize];
+                    for (k, view) in views.iter_mut().enumerate() {
+                        *view = surfaces[k.min(surfaces.len() - 1)].view;
+                    }
+                    Desc::StorageMips { binding: *binding, views }
+                }
+                Bound::Table { binding, surfaces } => {
+                    let mut views = [vk::ImageView::null(); tr::IMAGE_TABLE_LEN as usize];
+                    let mut layouts = [LAYOUT_READ; tr::IMAGE_TABLE_LEN as usize];
+                    for (k, surface) in surfaces.iter().enumerate() {
+                        let write = images.iter().any(|(s, w)| s.image == surface.image && *w);
+                        views[k] = surface.view;
+                        layouts[k] = if write { LAYOUT_WRITE } else if surface.image_aspect.intersects(vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL) { LAYOUT_DEPTH_READ } else { LAYOUT_READ };
+                    }
+                    Desc::SampledTable { binding: *binding, views, layouts }
+                }
                 Bound::Sampler { binding, sampler } => Desc::Sampler { binding: *binding, sampler: *sampler },
             });
         }
@@ -1643,6 +1721,14 @@ impl SeamCompute {
         for b in &bound {
             if let Bound::Image { written: true, words, surface, .. } = b {
                 cx.images.mark_written_levels(surface.base, Tsharp::decode(words).base_level, Tsharp::decode(words).base_level, super::images::texture_layers(words));
+            }
+            if let Bound::Mips { words, surfaces, levels, .. } = b {
+                // The levels the stores are proven to name that the T# has (a level past its last is not written: the
+                // translation guards each mip store by it).
+                let t = Tsharp::decode(words);
+                for &level in levels.iter().filter(|&&l| t.base_level + l <= t.last_level) {
+                    cx.images.mark_written_levels(surfaces[0].base, t.base_level + level, t.base_level + level, super::images::texture_layers(words));
+                }
             }
         }
         for b in &bound {
@@ -1975,6 +2061,8 @@ impl CsGpu for VkGpu {
         let c = crate::gpu::vk::ctx();
         let mut buffers = vec![vk::DescriptorBufferInfo::default(); descs.len()];
         let mut images = vec![vk::DescriptorImageInfo::default(); descs.len()];
+        // The arrays of an image table and a per-mip storage image: their descriptors, by the descriptor's index.
+        let mut arrays: Vec<Vec<vk::DescriptorImageInfo>> = vec![Vec::new(); descs.len()];
         for (i, d) in descs.iter().enumerate() {
             match *d {
                 Desc::Uniform { buffer, offset, range, .. } | Desc::Storage { buffer, offset, range, .. } => {
@@ -1982,6 +2070,12 @@ impl CsGpu for VkGpu {
                 }
                 Desc::Sampled { view, layout, .. } => images[i] = vk::DescriptorImageInfo { sampler: vk::Sampler::null(), image_view: view, image_layout: layout },
                 Desc::StorageImage { view, .. } => images[i] = vk::DescriptorImageInfo { sampler: vk::Sampler::null(), image_view: view, image_layout: LAYOUT_WRITE },
+                Desc::SampledTable { views, layouts, .. } => {
+                    arrays[i] = views.iter().zip(layouts.iter()).map(|(&image_view, &image_layout)| vk::DescriptorImageInfo { sampler: vk::Sampler::null(), image_view, image_layout }).collect();
+                }
+                Desc::StorageMips { views, .. } => {
+                    arrays[i] = views.iter().map(|&image_view| vk::DescriptorImageInfo { sampler: vk::Sampler::null(), image_view, image_layout: LAYOUT_WRITE }).collect();
+                }
                 Desc::Sampler { sampler, .. } => images[i] = vk::DescriptorImageInfo { sampler, image_view: vk::ImageView::null(), image_layout: vk::ImageLayout::UNDEFINED },
             }
         }
@@ -1995,6 +2089,8 @@ impl CsGpu for VkGpu {
                     Desc::Storage { binding, .. } => w.dst_binding(binding).descriptor_type(vk::DescriptorType::STORAGE_BUFFER).buffer_info(std::slice::from_ref(&buffers[i])),
                     Desc::Sampled { binding, .. } => w.dst_binding(binding).descriptor_type(vk::DescriptorType::SAMPLED_IMAGE).image_info(std::slice::from_ref(&images[i])),
                     Desc::StorageImage { binding, .. } => w.dst_binding(binding).descriptor_type(vk::DescriptorType::STORAGE_IMAGE).image_info(std::slice::from_ref(&images[i])),
+                    Desc::SampledTable { binding, .. } => w.dst_binding(binding).descriptor_type(vk::DescriptorType::SAMPLED_IMAGE).image_info(&arrays[i]),
+                    Desc::StorageMips { binding, .. } => w.dst_binding(binding).descriptor_type(vk::DescriptorType::STORAGE_IMAGE).image_info(&arrays[i]),
                     Desc::Sampler { binding, .. } => w.dst_binding(binding).descriptor_type(vk::DescriptorType::SAMPLER).image_info(std::slice::from_ref(&images[i])),
                 }
             })
@@ -2044,6 +2140,67 @@ impl CsGpu for VkGpu {
     fn reset(&mut self) {
         self.at = 0;
     }
+}
+
+/// The surface a dispatch binds for the T# `w` (the words of its descriptor or table entry), with the checks every bound
+/// image meets: the image store makes it (refusing by its own names), a handle an earlier binding of this dispatch holds
+/// on its base is not stale (`grown`), what a skipped command may have written over its memory is named (`unrun_read`,
+/// `--run-all` also `taints`), and the contents it reads are proven (the save, or a command that ran wrote them; a store-only
+/// image reads nothing).
+#[allow(clippy::too_many_arguments)]
+fn take_image(
+    images: &mut dyn super::issue::seam::ImageStore, io: &mut super::issue::seam::Io<'_>, unrun: &super::issue::seam::UnrunBook<'_>, w: &[u32; 8], written: bool, read: bool, uses: super::issue::seam::ImageUses, run_all: bool, grown: &mut u64,
+    bound: &[Bound], unrun_read: &mut Option<(&'static str, u64, Option<u32>)>, taints: &mut Vec<(&'static str, u64, Vec<u64>)>,
+) -> Result<Surface, Why> {
+    let t = Tsharp::decode(w);
+    let surface = images.texture_used(io, w, written, uses).map_err(|n| Why::named(refusal::IMAGE_UNRESOLVED, n, t.base))?;
+    // This read made a surface's image larger (more layers than an earlier bind named): a handle an earlier
+    // binding of this dispatch holds on that base is the image that was replaced.
+    if images.grown() != *grown {
+        *grown = images.grown();
+        if bound.iter().any(|b| b.surfaces().iter().any(|s| s.base == surface.base)) {
+            return Err(Why::named(refusal::IMAGE_UNRESOLVED, super::images::name::SURFACE_GROWN_IN_FETCH, t.base));
+        }
+    }
+    // A texture a skipped buffer write may have overwritten (an image a skipped command would have
+    // written is the image store's: `read_before_write` by the surface's base).
+    let bytes = super::images::texture_bytes(w).ok();
+    // (The roots of a taint: the commands that wrote the image or the memory.)
+    let roots = |base: u64, range: Option<GuestRange>| {
+        let mut v = unrun.image_taint_roots(base).unwrap_or_default();
+        if let Some(r) = range {
+            v.extend(unrun.roots(r));
+        }
+        v.sort_unstable();
+        v.dedup();
+        v
+    };
+    if bytes.is_some_and(|r| unrun.covers_memory(r)) {
+        unrun_read.get_or_insert((hole::READ_BEFORE_WRITE, t.base, None));
+        if run_all {
+            taints.push((hole::READ_BEFORE_WRITE, t.base, roots(t.base, bytes)));
+        }
+    }
+    // The image's own contents, level by level (the view's levels; a storage view is its base level only,
+    // as the surface's view is): the save proves them, or a command that ran wrote them this frame with no
+    // refused or skipped writer since (a replay's record; a live engine runs every command and has none).
+    // A read of anything else is refused by name with the first level.
+    let (lo, hi) = if written { (t.base_level, t.base_level) } else { (t.base_level, t.last_level) };
+    if read && unrun.is_replay() {
+        if let Some((name, level)) = images.unproven_contents(t.base, lo, hi, super::images::texture_layers(w)) {
+            unrun_read.get_or_insert((name, t.base, Some(level)));
+        }
+        if run_all {
+            if let Some((name, _, refused)) = images.unproven_contents_why(t.base, lo, hi, super::images::texture_layers(w)) {
+                taints.push((name, t.base, if refused { roots(t.base, bytes) } else { Vec::new() }));
+            }
+            // Something tainted or refused wrote the surface, whatever the ledger says of it now.
+            if let Some(r) = unrun.image_taint_roots(t.base) {
+                taints.push((hole::READ_BEFORE_WRITE, t.base, r));
+            }
+        }
+    }
+    Ok(surface)
 }
 
 mod survey;

@@ -31,6 +31,7 @@ mod guest;
 pub mod images;
 pub mod issue;
 pub mod metaclear;
+pub mod mipproof;
 pub(crate) mod offscreen;
 pub mod reader;
 pub mod regs;

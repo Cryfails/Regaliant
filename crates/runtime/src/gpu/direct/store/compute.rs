@@ -103,7 +103,6 @@ pub(crate) mod refusal {
     pub const TRANSLATOR_WARNING: &str = "translator_warning";
     pub const BINDING_UNSUPPORTED: &str = "compute_binding_unsupported";
     pub const SGPR_BLOCK_NOT_UNIFORM: &str = "sgpr_block_not_uniform";
-    pub const IMAGE_TABLE: &str = "compute_image_table";
     /// The dispatch's resources are not the ones the program's own analysis lists (their kinds or count differ).
     pub const RESOURCE_PLAN_DIFFERS: &str = "resource_plan_differs";
 }
@@ -374,8 +373,7 @@ fn binding_refusal(kind: BindingKind) -> Option<&'static str> {
         // recipe does not (`ComputeProgram::watchdog`), and whoever records the dispatch binds a buffer there.
         BindingKind::SgprData | BindingKind::SgprUniform | BindingKind::Buffer(_) | BindingKind::Image(_)
             | BindingKind::ImageAlt(_) | BindingKind::StorageImage(_) | BindingKind::StorageImageMips(_)
-            | BindingKind::Sampler(_) | BindingKind::CompareSampler(_) | BindingKind::Watchdog => return None,
-        BindingKind::ImageArray(_) => "image_array",
+            | BindingKind::ImageArray(_) | BindingKind::Sampler(_) | BindingKind::CompareSampler(_) | BindingKind::Watchdog => return None,
         BindingKind::Gds => "gds",
         BindingKind::Debug => "debug",
         BindingKind::LodStats => "lod_stats",
@@ -418,6 +416,22 @@ fn default_resource(res: &rdna::analysis::Resource) -> Option<ResSpec> {
     }
 }
 
+/// The image spec an image table's entries share: `image_spec` of each T# the capture resolved, all one spec (the
+/// dispatch consumer checks every entry of the table against it again). A table with no entry, or whose entries differ
+/// in dimension or number class, has none.
+fn table_spec(entries: &[Option<crate::gpu::desc::Tsharp>]) -> Result<ResSpec, &'static str> {
+    let mut found: Option<ResSpec> = None;
+    for t in entries.iter().flatten() {
+        let spec = image_spec(t)?;
+        match found {
+            None => found = Some(spec),
+            Some(first) if first != spec => return Err("image_table_specs_differ"),
+            Some(_) => {}
+        }
+    }
+    found.ok_or("image_table_no_entry")
+}
+
 /// The resource specs of a dispatch's resolved descriptors, in the plan's order (the plan the lowering makes of the
 /// capture), by the rules the dispatch consumer checks them with (`buffer_spec`, `image_spec`). A resource the dispatch resolved as another kind than the plan names, or an image table, refuses.
 pub(crate) fn resource_specs(capture: &ComputeCapture, resolved: &[Resolved]) -> Result<Vec<ResSpec>, Refusal> {
@@ -431,7 +445,7 @@ pub(crate) fn resource_specs(capture: &ComputeCapture, resolved: &[Resolved]) ->
         return Err(Refusal::with(refusal::RESOURCE_PLAN_DIFFERS, format!("{} for {}", resolved.len(), plan.resources.len())));
     }
     plan.resources.iter().zip(resolved).enumerate().map(|(i, (res, got))| match (res.kind, got) {
-        (ResKind::ImageTable, _) => Err(Refusal::new(refusal::IMAGE_TABLE)),
+        (ResKind::ImageTable, Resolved::ImageTable(entries)) => table_spec(entries).map_err(|n| Refusal::with(n, i.to_string())),
         (ResKind::Buffer, Resolved::Buffer(v)) => Ok(buffer_spec(res.formatted, v)),
         (ResKind::Global, Resolved::Global(..)) => Ok(ResSpec::Global),
         (ResKind::Sampler, Resolved::Sampler(_)) => Ok(ResSpec::Sampler),
@@ -526,7 +540,7 @@ pub(crate) fn lower(capture: &ComputeCapture, wave64: bool, resources: Option<&[
             ResKind::Buffer | ResKind::Global => contract::BindKind::Buffer,
             ResKind::Image => contract::BindKind::Image,
             ResKind::Sampler => contract::BindKind::Sampler,
-            ResKind::ImageTable => return Err(Refusal::new(refusal::IMAGE_TABLE)),
+            ResKind::ImageTable => contract::BindKind::ImageTable,
         };
         kinds.push(Resource { res: index as u32, kind, writes: res.written });
     }
@@ -842,7 +856,7 @@ pub(crate) struct ComputeIndex {
 }
 
 /// The SGPR block's descriptor slot, and (slot, resource index, why a dispatch cannot fill it) of each binding.
-type DispatchSlots = (u32, Vec<(u32, u32, Option<&'static str>)>);
+type DispatchSlots = (u32, Vec<(u32, u32, Option<&'static str>, bool)>);
 
 impl ComputeIndex {
     pub(crate) fn new() -> Self {
@@ -941,9 +955,9 @@ impl ComputeIndex {
 
     fn slots_of(&self, facts: &Facts) -> Result<ComputeSlots, &'static str> {
         let (sgpr, rows) = self.slots.get(&facts.program_id).ok_or(lookup::STORE_NOT_READY)?;
-        let res = rows.iter().map(|&(binding, res, unsupported)| {
+        let res = rows.iter().map(|&(binding, res, unsupported, mips)| {
             let spec = facts.resources.get(res as usize).copied().ok_or("compute_slot_without_spec")?;
-            Ok(ResSlot { res, binding, spec, unsupported })
+            Ok(ResSlot { res, binding, spec, unsupported, mips })
         }).collect::<Result<Vec<_>, &'static str>>()?;
         Ok(ComputeSlots { sgpr: *sgpr, res, watchdog: facts.watchdog, bindings: facts.layout.len() as u32 })
     }

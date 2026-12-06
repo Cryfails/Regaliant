@@ -784,8 +784,22 @@ impl LiveCp for LiveQueue {
         Ok(StreamWords { recorded, batch: Some(batch), refused })
     }
 
-    fn cpu_words(&self, words: &[(u64, u32)], batch: u64) {
+    fn cpu_words(&self, words: &[(u64, u32)], batch: u64, stream: bool) -> Result<(), &'static str> {
         self.shared.arena.note_cp_words(words, self.slot, batch);
+        if !stream {
+            return Ok(());
+        }
+        for (addr, vals) in runs(words) {
+            let r = GuestRange { base: addr, len: 4 * vals.len() as u64 };
+            let done = (|| {
+                let b = self.locate(r)?;
+                self.rec.lock().cp_write(b, &vals)
+            })();
+            if let Err(n) = done {
+                return Err(self.unrecorded(r, if n == hole::ARENA_GAP { name::CP_NOT_RECORDED } else { n }));
+            }
+        }
+        Ok(())
     }
 
     fn copy(&self, dst: u64, src: u64, bytes: u64) -> Result<(), &'static str> {

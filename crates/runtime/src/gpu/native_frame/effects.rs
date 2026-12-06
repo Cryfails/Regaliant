@@ -109,9 +109,6 @@ pub trait Host: Send + Sync {
     fn wait_budget(&self) -> Duration;
 }
 
-/// M3 (live consumers, `live.rs`): one queue's CP operations that go in its command stream, so that they keep their place
-/// among the GPU work recorded around them (a dispatch's result reaches the words a later copy reads, a label behind the
-/// work it follows). Held by a reader with live consumers only; every other reader runs its CP operations on the CPU.
 /// What `LiveCp::stream_words` put in the stream.
 #[derive(Debug, Default)]
 pub struct StreamWords {
@@ -122,6 +119,9 @@ pub struct StreamWords {
     pub refused: Option<&'static str>,
 }
 
+/// M3 (live consumers, `live.rs`): one queue's CP operations that go in its command stream, so that they keep their place
+/// among the GPU work recorded around them (a dispatch's result reaches the words a later copy reads, a label behind the
+/// work it follows). Held by a reader with live consumers only; every other reader runs its CP operations on the CPU.
 pub trait LiveCp: Send + Sync {
     /// Whether the queue holds recorded GPU work that is not done. A CP operation behind none is run on the CPU as before.
     fn recording(&self) -> bool;
@@ -131,9 +131,11 @@ pub trait LiveCp: Send + Sync {
     /// batch is done the arena answers them from its overlay. `recorded` leading words went in the stream; the rest were not
     /// (`refused`: named, the range is on the book): the caller gives those a CPU effect (words the GPU does not write).
     fn stream_words(&self, words: &[(u64, u32)], label: Option<(u64, u64, bool)>) -> Result<StreamWords, Stop>;
-    /// Words the stream does not write, deferred as a CPU effect that made `batch`: the arena answers them from its overlay
-    /// until the batch is done.
-    fn cpu_words(&self, words: &[(u64, u32)], batch: u64);
+    /// Words deferred as a CPU effect that made `batch`: the arena answers them from its overlay until the batch is done.
+    /// `stream`: the words are also written in the stream at their place, for the GPU work recorded after them (a word a
+    /// pending CPU effect of the queue also writes: the CPU effect, in order after that one, is the final writer). Err: the
+    /// stream does not hold them (named; the range is on the book).
+    fn cpu_words(&self, words: &[(u64, u32)], batch: u64, stream: bool) -> Result<(), &'static str>;
     /// A copy of guest memory in the stream (COPY_DATA, DMA_DATA). Err: not recorded (named; the destination is on the book).
     fn copy(&self, dst: u64, src: u64, bytes: u64) -> Result<(), &'static str>;
     /// A fill of guest memory with `value` in the stream (DMA_DATA). Err: not recorded (named).
@@ -506,11 +508,16 @@ impl Reader {
     /// stream is their ONE writer, at their place in the command stream (the game's CPU sees them when the batch is done);
     /// no CPU effect writes them again, so a game rewrite after the batch is not undone. The words the stream does not
     /// write keep the CPU effect: those the stream refused (named), and those a CPU effect still pending in the queue writes
-    /// to the same address (the later word must not land ahead of it).
+    /// to the same address (the later word must not land ahead of it: the CPU effect stays their final writer, and the
+    /// stream also writes them at their place for the GPU work recorded after them).
     fn put_words(&mut self, s: &Arc<super::submit::Spine>, slot: usize, words: Vec<(u64, u32)>, label: Option<(u64, u64, bool)>) -> Result<(), Stop> {
         let mut from = 0;
-        if let Some(l) = self.live.clone() {
-            if s.would_defer_words(slot) && !s.cpu_effect_over(slot, &words) {
+        let mut also_stream = false;
+        if let Some(l) = self.live.clone().filter(|_| s.would_defer_words(slot)) {
+            if s.cpu_effect_over(slot, &words) {
+                // The GPU work recorded after these words still reads them from the stream (as before this slice).
+                also_stream = true;
+            } else {
                 let r = l.stream_words(&words, label)?;
                 if let Some(n) = r.refused {
                     self.skips.note(n);
@@ -524,7 +531,9 @@ impl Reader {
         let rest = words[from..].to_vec();
         let batch = s.write_words(slot, rest.clone(), if from == 0 { label } else { None })?;
         if let (Some(l), Some(b)) = (&self.live, batch) {
-            l.cpu_words(&rest, b);
+            if let Err(n) = l.cpu_words(&rest, b, also_stream) {
+                self.skips.note(n);
+            }
         }
         Ok(())
     }

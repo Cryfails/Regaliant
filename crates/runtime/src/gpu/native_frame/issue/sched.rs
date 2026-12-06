@@ -16,7 +16,7 @@
 
 use super::arena::{GpuArena, RunTable, Written};
 use super::barrier::VkRecorder;
-use super::seam::{Arena, Ctx, DispatchConsumer, DrawConsumer, Hole, HoleSink, ImageStore, Io, Recorder, ShaderStore, hole};
+use super::seam::{Arena, BufRef, Ctx, DispatchConsumer, DrawConsumer, Hole, HoleSink, ImageStore, Io, Recorder, ShaderStore, hole};
 use crate::gpu::native_frame::compute::{At, ComputeBook, DispatchPacket, DispatchSink, GuestRange, Lookup, ProgramRegistry, Verdict};
 use crate::gpu::native_frame::effects::{FlipInfo, Host, LabelBook};
 use crate::gpu::native_frame::file_host::FileHost;
@@ -236,10 +236,21 @@ impl World {
         let Some((addr, words)) = self.pending.take() else { return };
         self.close_draw();
         let r = GuestRange { base: addr, len: 4 * words.len() as u64 };
-        let done = self.arena.locate(r).and_then(|b| self.rec.cp_write(b, &words));
-        if let Err(n) = done {
+        if let Err(n) = self.cp_op(r, |rec, b| rec.cp_write(b, &words)) {
             self.holes.hole(Hole::new(n, addr));
         }
+    }
+
+    /// Runs a CP op on `r`: finds its device place (a new frame-space block is mapped into the recorder), runs `op`,
+    /// and notes the bytes as written only after `op` succeeded.
+    fn cp_op(&mut self, r: GuestRange, op: impl FnOnce(&mut VkRecorder, BufRef) -> Result<(), &'static str>) -> Result<(), &'static str> {
+        let (b, added) = self.arena.cp_target(r)?;
+        if let Some((buffer, base, len)) = added {
+            self.rec.add_run(buffer, base, len);
+        }
+        op(&mut self.rec, b)?;
+        self.arena.note_cp_written(r);
+        Ok(())
     }
 
     /// Notes a CP write of `words` at `addr`; adjacent dwords join the run held back.
@@ -275,7 +286,7 @@ impl Shared {
     pub fn new(world: World, host: Arc<FileHost>, queues: usize) -> Arc<Shared> {
         let table = world.arena.table();
         let written = world.arena.written.clone();
-        let registry = Arc::new(SavedRegistry::new(host.clone(), table.clone()));
+        let registry = Arc::new(SavedRegistry::new(host.clone(), table.clone()).with_headerless(world.shaders.headerless_compute()));
         Arc::new(Shared { world: Mutex::new(Guarded(world)), host, written, baton: Baton::new(queues), book: Arc::new(LabelBook::default()), registry })
     }
 
@@ -363,7 +374,7 @@ impl Host for QueueHost {
         w.flush_pending();
         w.close_draw();
         let r = GuestRange { base: a, len: 4 * dwords };
-        if let Err(n) = w.arena.locate(r).and_then(|b| w.rec.cp_fill(b, v)) {
+        if let Err(n) = w.cp_op(r, |rec, b| rec.cp_fill(b, v)) {
             w.holes.hole(Hole::new(n, a));
         }
     }
@@ -374,15 +385,13 @@ impl Host for QueueHost {
         let mut w = self.sh.world();
         w.flush_pending();
         w.close_draw();
-        let located = (w.arena.locate(GuestRange { base: src, len: bytes }), w.arena.locate(GuestRange { base: dst, len: bytes }));
-        match located {
-            (Ok(s), Ok(d)) => {
-                if let Err(n) = w.rec.cp_copy(s, d) {
+        match w.arena.locate(GuestRange { base: src, len: bytes }) {
+            Err(n) => w.holes.hole(Hole::new(n, src)),
+            Ok(s) => {
+                if let Err(n) = w.cp_op(GuestRange { base: dst, len: bytes }, |rec, d| rec.cp_copy(s, d)) {
                     w.holes.hole(Hole::new(n, dst));
                 }
             }
-            (Err(n), _) => w.holes.hole(Hole::new(n, src)),
-            (_, Err(n)) => w.holes.hole(Hole::new(n, dst)),
         }
         // What was copied from a range a shader wrote is that range's device copy, which the CPU view has not seen.
         if self.sh.written.overlaps(src, src + bytes) {
@@ -501,6 +510,9 @@ pub struct SavedRegistry {
     table: Arc<RunTable>,
     cache: Mutex<HashMap<u64, Lookup>>,
     next: AtomicU64,
+    /// Content hashes of programs the store holds with no shader object (eboot-resident): a program no header names
+    /// is accepted if its code hashes to one of them.
+    headerless: Vec<u64>,
 }
 
 const HEADER_MAGIC: u32 = crate::hle::libs::agc::shader::MAGIC;
@@ -508,7 +520,35 @@ const HEADER_VERSION: u32 = crate::hle::libs::agc::shader::VERSION;
 
 impl SavedRegistry {
     pub fn new(host: Arc<FileHost>, table: Arc<RunTable>) -> SavedRegistry {
-        SavedRegistry { host, table, cache: Mutex::new(HashMap::new()), next: AtomicU64::new(1) }
+        SavedRegistry { host, table, cache: Mutex::new(HashMap::new()), next: AtomicU64::new(1), headerless: Vec::new() }
+    }
+
+    pub fn with_headerless(mut self, hashes: Vec<u64>) -> SavedRegistry {
+        self.headerless = hashes;
+        self
+    }
+
+    /// A program with no header laid out after its code (the eboot's own): read as the old core reads an unregistered
+    /// program (the words from its address up to its `s_endpgm`), and taken only if its content hash is one the
+    /// store built from dispatch registers. Absent otherwise.
+    fn find_headerless(&self, code: u64) -> Lookup {
+        use super::super::compute::{content_hash, program_extent};
+        for words in [128u64, 512, 2048, 8192] {
+            if !self.table.contains(code, 4 * words) {
+                continue;
+            }
+            let w: Vec<u32> = (0..words).map(|i| self.host.rd32(code + 4 * i)).collect();
+            let Ok(n) = program_extent(&w) else { continue };
+            if n as u64 == words {
+                // No s_endpgm inside what was read: a longer read may find it.
+                continue;
+            }
+            if !self.headerless.contains(&content_hash(&w[..n])) {
+                return Lookup::Absent;
+            }
+            return Lookup::Registered { number: self.next.fetch_add(1, Ordering::Relaxed), size: 4 * n };
+        }
+        Lookup::Absent
     }
 
     /// A dword of the saved memory; None when it is outside the saved blocks (a header search never makes holes).
@@ -571,7 +611,10 @@ impl ProgramRegistry for SavedRegistry {
         if let Some(l) = self.cache.lock().get(&addr) {
             return *l;
         }
-        let l = self.find(addr);
+        let l = match self.find(addr) {
+            Lookup::Absent if !self.headerless.is_empty() => self.find_headerless(addr),
+            l => l,
+        };
         self.cache.lock().insert(addr, l);
         l
     }

@@ -1,0 +1,276 @@
+//! The device side of the native compute store (lane F2): shape to program record to driver binary, and the
+//! loader that gives `ComputeIndex` its device objects.
+//!
+//! `build` lowers every shape of an input folder's `compute` directory (`compute::ComputeShape`), writes the
+//! program record beside the store (`compute/<id>.a7cp`), has the driver create the program's compute shader
+//! object from the SPIR-V, saves the driver's binary in the card's folder (`<id>-cs-<driver>.bin`, the
+//! graphics binary envelope with the recipe rows), and proves it: the binary is read back, its recipe is
+//! checked against the record, and the driver creates the object again from the binary alone. A shape the
+//! lowering, the record or the driver cannot take is a named refusal; nothing is guessed.
+//!
+//! `load` is what a boot does: the records, each lowered again as a check, then the binaries, then the
+//! objects handed to `ComputeIndex` (`ComputeStore::compute` answers from them). No compile happens.
+//!
+//! Layout: one push-descriptor set (the program's bindings, all compute stage) and a pipeline layout with no
+//! push range (the native compute form takes a uniform SGPR block: `sgpr_pc` is false or the program is
+//! refused `compute_sgpr_push`).
+
+use super::compute::{self, Census, ComputeIndex, ComputeProgram, Lowered, Refusal, contract::ComputeObject};
+use super::tool::Folder;
+use super::vulkan::Aligned;
+use super::{BinaryHeader, PsFacts, bindings_hash, read_binary, recipe, write_binary};
+use crate::gpu::native_pass::direct::device::Device;
+use crate::gpu::native_pass::direct::shaders::Interface;
+use crate::gpu::vk as runtime_vk;
+use ash::vk;
+use std::collections::BTreeSet;
+use std::path::Path;
+use std::time::Instant;
+
+pub(crate) mod refusal {
+    pub const SGPR_PUSH: &str = "compute_sgpr_push";
+    pub const LAYOUT: &str = "compute_layout_refused";
+    pub const CREATE: &str = "compute_create_failed";
+    pub const BINARY: &str = "compute_binary_failed";
+    pub const BINARY_UNREADABLE: &str = "compute_binary_unreadable";
+    pub const RECIPE_DIFFERS: &str = "compute_recipe_differs";
+    pub const RELOAD: &str = "compute_reload_failed";
+    pub const RECORD_WRITE: &str = "compute_record_write_failed";
+}
+
+/// What one shape became.
+#[derive(Clone, Debug)]
+pub(crate) struct BuildRow {
+    pub shape: u64,
+    /// The registered content hash.
+    pub cs: u64,
+    pub wave64: bool,
+    /// The program record's id (None: the shape was refused before a record existed).
+    pub program: Option<u64>,
+    /// `Ok(note)`: built and proven (the note names a caveat, or is empty); `Err`: the refusal.
+    pub result: Result<String, Refusal>,
+    pub create_us: u128,
+}
+
+impl BuildRow {
+    pub(crate) fn text(&self) -> String {
+        let program = self.program.map_or("-".to_string(), |p| format!("{p:016x}"));
+        let (verdict, name, detail) = match &self.result {
+            Ok(note) => ("built", note.as_str(), ""),
+            Err(r) => ("refused", r.name.as_str(), r.detail.as_str()),
+        };
+        format!("shape {:016x} cs {:016x} wave64 {} program {program} {verdict} {} [{detail}] create_us {}",
+            self.shape, self.cs, u8::from(self.wave64), if name.is_empty() { "-" } else { name }, self.create_us)
+    }
+}
+
+fn header(c: &runtime_vk::Ctx, program: &ComputeProgram) -> BinaryHeader {
+    BinaryHeader {
+        stage: vk::ShaderStageFlags::COMPUTE.as_raw(),
+        next_stage: 0,
+        spirv_hash: program.cs.spirv_hash,
+        bindings_hash: bindings_hash(program.flags, &program.bindings),
+        subgroup_size: if c.wants_subgroup32(vk::ShaderStageFlags::COMPUTE) { 32 } else { 0 },
+        ps_facts: PsFacts::default(),
+    }
+}
+
+fn layouts(c: &runtime_vk::Ctx, program: &ComputeProgram) -> Result<(vk::DescriptorSetLayout, vk::PipelineLayout), Refusal> {
+    let bad = |why: &str| Refusal::with(refusal::LAYOUT, why);
+    let mut slots = BTreeSet::new();
+    let mut total = 0u32;
+    let mut bindings = Vec::with_capacity(program.bindings.len());
+    for b in &program.bindings {
+        let kind = vk::DescriptorType::from_raw(b.kind as i32);
+        if b.count == 0 || !slots.insert(b.slot) || b.stages != vk::ShaderStageFlags::COMPUTE.as_raw()
+            || !matches!(kind, vk::DescriptorType::STORAGE_BUFFER | vk::DescriptorType::UNIFORM_BUFFER
+                | vk::DescriptorType::SAMPLED_IMAGE | vk::DescriptorType::STORAGE_IMAGE | vk::DescriptorType::SAMPLER)
+        {
+            return Err(bad("binding"));
+        }
+        total = total.checked_add(b.count).ok_or_else(|| bad("count"))?;
+        bindings.push(vk::DescriptorSetLayoutBinding::default()
+            .binding(b.slot).descriptor_type(kind).descriptor_count(b.count).stage_flags(vk::ShaderStageFlags::COMPUTE));
+    }
+    if program.push && total > c.max_push {
+        return Err(bad("push_descriptors_over_limit"));
+    }
+    let flags = vk::DescriptorSetLayoutCreateFlags::from_raw(program.flags);
+    let set_layout = unsafe { c.device.create_descriptor_set_layout(
+        &vk::DescriptorSetLayoutCreateInfo::default().flags(flags).bindings(&bindings), None,
+    ) }.map_err(|e| Refusal::with(refusal::LAYOUT, format!("{e:?}")))?;
+    let set_layouts = [set_layout];
+    let info = vk::PipelineLayoutCreateInfo::default().set_layouts(&set_layouts);
+    match unsafe { c.device.create_pipeline_layout(&info, None) } {
+        Ok(layout) => Ok((set_layout, layout)),
+        Err(e) => {
+            unsafe { c.device.destroy_descriptor_set_layout(set_layout, None) };
+            Err(Refusal::with(refusal::LAYOUT, format!("{e:?}")))
+        }
+    }
+}
+
+/// The program's compute shader object, from SPIR-V or from the driver's binary (16-byte aligned bytes).
+fn create(c: &runtime_vk::Ctx, d: &Device, program: &ComputeProgram, code_type: vk::ShaderCodeTypeEXT, bytes: &[u8]) -> Result<ComputeObject, Refusal> {
+    if program.sgpr_pc {
+        return Err(Refusal::new(refusal::SGPR_PUSH));
+    }
+    let regs = program.regs()?;
+    let (set_layout, pipeline_layout) = layouts(c, program)?;
+    let set_layouts = [set_layout];
+    let interface = Interface { set_layouts: &set_layouts, push_ranges: &[], layout_generation: 0 };
+    let subgroup = c.wants_subgroup32(vk::ShaderStageFlags::COMPUTE).then_some(32);
+    match unsafe { d.create_stage(&interface, vk::ShaderStageFlags::COMPUTE, vk::ShaderStageFlags::empty(), code_type, bytes, subgroup) } {
+        Ok(shader) => Ok(ComputeObject {
+            shader, set_layout, pipeline_layout, push: program.push, sgpr_pc: program.sgpr_pc,
+            local_size: [regs.num_thread[0] & 0xFFFF, regs.num_thread[1] & 0xFFFF, regs.num_thread[2] & 0xFFFF],
+        }),
+        Err(e) => {
+            destroy_layouts(c, set_layout, pipeline_layout);
+            Err(Refusal::with(refusal::CREATE, format!("{e:?}")))
+        }
+    }
+}
+
+fn destroy_layouts(c: &runtime_vk::Ctx, set_layout: vk::DescriptorSetLayout, pipeline_layout: vk::PipelineLayout) {
+    unsafe {
+        c.device.destroy_pipeline_layout(pipeline_layout, None);
+        c.device.destroy_descriptor_set_layout(set_layout, None);
+    }
+}
+
+pub(crate) fn destroy(c: &runtime_vk::Ctx, d: &Device, object: ComputeObject) {
+    unsafe { d.shaders.destroy_shader(object.shader, None) };
+    destroy_layouts(c, object.set_layout, object.pipeline_layout);
+}
+
+fn binary_of(c: &runtime_vk::Ctx, d: &Device, shader: vk::ShaderEXT) -> Result<Vec<u8>, vk::Result> {
+    let f = d.shaders.fp().get_shader_binary_data_ext;
+    let device = c.device.handle();
+    let mut size = 0;
+    let rc = unsafe { f(device, shader, &mut size, std::ptr::null_mut()) };
+    if rc != vk::Result::SUCCESS {
+        return Err(rc);
+    }
+    if size == 0 || size > super::MAX_BINARY_BYTES {
+        return Err(vk::Result::ERROR_UNKNOWN);
+    }
+    let mut data = Aligned::new(size);
+    let rc = unsafe { f(device, shader, &mut size, data.bytes_mut().as_mut_ptr().cast()) };
+    if rc != vk::Result::SUCCESS {
+        return Err(rc);
+    }
+    if size != data.bytes().len() {
+        return Err(vk::Result::ERROR_UNKNOWN);
+    }
+    Ok(data.bytes().into())
+}
+
+fn words_as_bytes(words: &[u32]) -> &[u8] {
+    unsafe { std::slice::from_raw_parts(words.as_ptr().cast(), std::mem::size_of_val(words)) }
+}
+
+/// Saves `lowered`'s driver binary under the card's folder and proves it by reading it back and having the
+/// driver create the object from it. Returns the microseconds the first creation took.
+fn make_binary(c: &runtime_vk::Ctx, d: &Device, folder: &Folder, lowered: &Lowered) -> Result<u128, Refusal> {
+    let program = &lowered.program;
+    let start = Instant::now();
+    let object = create(c, d, program, vk::ShaderCodeTypeEXT::SPIRV, words_as_bytes(&lowered.spirv))?;
+    let create_us = start.elapsed().as_micros();
+    let binary = binary_of(c, d, object.shader);
+    destroy(c, d, object);
+    let binary = binary.map_err(|e| Refusal::with(refusal::BINARY, format!("{e:?}")))?;
+    let path = folder.binary_path(program.id(), "cs").map_err(|e| Refusal::with(refusal::BINARY, e))?;
+    std::fs::create_dir_all(&folder.dir).map_err(|e| Refusal::with(refusal::BINARY, e.to_string()))?;
+    write_binary(&path, &folder.identity, header(c, program), program.id(), &lowered.recipe, &binary)
+        .map_err(|e| Refusal::with(refusal::BINARY, e))?;
+    let again = reload(c, d, folder, program).map_err(|r| Refusal::with(refusal::RELOAD, r.to_string()))?;
+    destroy(c, d, again);
+    Ok(create_us)
+}
+
+/// The object of a stored program from its saved binary (checked against the record).
+fn reload(c: &runtime_vk::Ctx, d: &Device, folder: &Folder, program: &ComputeProgram) -> Result<ComputeObject, Refusal> {
+    let path = folder.binary_path(program.id(), "cs").map_err(|e| Refusal::with(refusal::BINARY_UNREADABLE, e))?;
+    let (rows, binary) = read_binary(&path, &folder.identity, header(c, program), program.id())
+        .map_err(|e| Refusal::with(refusal::BINARY_UNREADABLE, match e {
+            super::BinaryReadError::Version => "version".to_string(),
+            super::BinaryReadError::Record(why) => why,
+        }))?;
+    let spec = program.cs.key_spec().map_err(|e| Refusal::with(refusal::RECIPE_DIFFERS, e))?;
+    recipe::validate(&rows, &spec, &program.cs, &program.recipe_bindings()).map_err(|e| Refusal::with(refusal::RECIPE_DIFFERS, e))?;
+    let aligned = Aligned::from_bytes(&binary);
+    create(c, d, program, vk::ShaderCodeTypeEXT::BINARY, aligned.bytes())
+}
+
+/// Builds every shape of `input`'s `compute` directory into `store` (records) and `folder` (binaries). One
+/// row per shape. A program two shapes share is built once.
+pub(crate) fn build(c: &runtime_vk::Ctx, d: &Device, folder: &Folder, input: &Path, store: &Path) -> Result<Vec<BuildRow>, String> {
+    let shapes = compute::read_shapes(input)?;
+    let mut census = Census::default();
+    let mut rows = Vec::with_capacity(shapes.len());
+    let mut done: std::collections::HashMap<u64, Result<u128, Refusal>> = std::collections::HashMap::new();
+    for shape in &shapes {
+        let mut row = BuildRow { shape: shape.id(), cs: shape.capture.code_hash, wave64: shape.wave64, program: None, result: Ok(String::new()), create_us: 0 };
+        let lowered = shape.lower();
+        census.note(&lowered);
+        row.result = match lowered {
+            Err(r) => Err(r),
+            Ok(lowered) => {
+                let id = lowered.program.id();
+                row.program = Some(id);
+                let made = done.entry(id).or_insert_with(|| {
+                    lowered.program.write(store).map_err(|e| Refusal::with(refusal::RECORD_WRITE, e))
+                        .and_then(|()| make_binary(c, d, folder, &lowered))
+                }).clone();
+                match made {
+                    Ok(us) => {
+                        row.create_us = us;
+                        Ok(String::new())
+                    }
+                    Err(r) => Err(r),
+                }
+            }
+        };
+        rows.push(row);
+    }
+    Ok(rows)
+}
+
+/// What `load` found.
+#[derive(Debug, Default)]
+pub(crate) struct LoadReport {
+    pub census: Census,
+    pub loaded: usize,
+    pub failed: Vec<(u64, Refusal)>,
+    pub create_us: u128,
+}
+
+/// The store's compute programs with their device objects (no compile): the records lowered again, the
+/// binaries read and checked, the objects created and given to the index.
+pub(crate) fn load(c: &runtime_vk::Ctx, d: &Device, folder: &Folder, store: &Path) -> Result<(ComputeIndex, LoadReport), String> {
+    let (programs, census) = compute::load_programs(store)?;
+    let mut report = LoadReport { census, ..Default::default() };
+    let mut index = ComputeIndex::new();
+    for lowered in &programs {
+        let program = &lowered.program;
+        let start = Instant::now();
+        match reload(c, d, folder, program) {
+            Ok(object) => {
+                report.create_us += start.elapsed().as_micros();
+                match index.insert(program, &lowered.resources).and_then(|()| index.set_recipe(program.id(), &lowered.recipe).map_err(String::from)) {
+                    Ok(()) => {
+                        index.set_object(program.id(), object);
+                        report.loaded += 1;
+                    }
+                    Err(e) => {
+                        destroy(c, d, object);
+                        report.failed.push((program.id(), Refusal::with("compute_index_refused", e)));
+                    }
+                }
+            }
+            Err(r) => report.failed.push((program.id(), r)),
+        }
+    }
+    Ok((index, report))
+}

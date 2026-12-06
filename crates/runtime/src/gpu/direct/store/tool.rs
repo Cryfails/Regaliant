@@ -25,6 +25,8 @@ pub(crate) struct Request {
     build: bool,
     /// `prepare`: make the store ready for play (driver key, every pair built and verified, completion record).
     prepare: bool,
+    /// `compute`: build the compute shapes of the input's `compute` folder (`computevk::build`) and prove them.
+    compute: bool,
     input: PathBuf,
     store: PathBuf,
     family: Family,
@@ -32,18 +34,19 @@ pub(crate) struct Request {
 
 impl Request {
     pub(crate) fn parse(args: &mut impl Iterator<Item = String>) -> Result<Self, String> {
-        let usage = "usage: --native-objects build|reload <input> <store> <family> | prepare <input> <store>";
-        let (build, prepare) = match args.next().as_deref() {
-            Some("build") => (true, false),
-            Some("reload") => (false, false),
-            Some("prepare") => (false, true),
+        let usage = "usage: --native-objects build|reload <input> <store> <family> | prepare <input> <store> | compute <input> <store>";
+        let (build, prepare, compute) = match args.next().as_deref() {
+            Some("build") => (true, false, false),
+            Some("reload") => (false, false, false),
+            Some("prepare") => (false, true, false),
+            Some("compute") => (false, false, true),
             _ => return Err(usage.into()),
         };
         let input = args.next().filter(|p| !p.is_empty() && !p.starts_with("--")).ok_or(usage)?.into();
         let store = args.next().filter(|p| !p.is_empty() && !p.starts_with("--")).ok_or(usage)?.into();
         // The prepare verb covers every family of the capture, so it takes none.
-        let family = if prepare { Family(0, 0) } else { args.next().ok_or(usage)?.parse()? };
-        Ok(Self { build, prepare, input, store, family })
+        let family = if prepare || compute { Family(0, 0) } else { args.next().ok_or(usage)?.parse()? };
+        Ok(Self { build, prepare, compute, input, store, family })
     }
 }
 
@@ -921,6 +924,9 @@ fn run(request: Request, protected: &Path, default_store: &Path) -> Result<(), S
         println!("A7 DRIVER uuid={} version={} vendor={:x} device={:x} driver_version={:x} driver_id={}",
             id.uuid_hex(), id.binary_version, id.vendor, id.device, id.driver_version, id.driver_id);
         let folder = Folder::new(&store, &id)?;
+        if request.compute {
+            return compute_verb(c, d, &folder, &input, &store);
+        }
         if request.prepare {
             let env = super::ready::Env {
                 folder: &folder, input: &input, live_key: id.key_text(), rebuild: true, gate: None,
@@ -942,6 +948,48 @@ fn run(request: Request, protected: &Path, default_store: &Path) -> Result<(), S
     let (line, unchanged) = existing_line(&before, &existing(protected));
     println!("{line}");
     result.and_then(|()| unchanged.then_some(()).ok_or(line))
+}
+
+/// `--native-objects compute <input> <store>`: builds and proves the input's compute shapes, then loads the
+/// store back as a boot would and asks the index for every program (lane F2). Rows are `A7 COMPUTE ...`; the
+/// per-shape table is also written to `<store>/compute/build-rows.txt`.
+fn compute_verb(c: &runtime_vk::Ctx, d: &Device, folder: &Folder, input: &Path, store: &Path) -> Result<(), String> {
+    use super::computevk;
+    let _lock = folder.lock_writer()?;
+    let rows = computevk::build(c, d, folder, input, store)?;
+    let mut table = String::new();
+    for row in &rows {
+        table.push_str(&row.text());
+        table.push('\n');
+    }
+    let dir = child(store, "compute")?;
+    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    atomic_write(&child(&dir, "build-rows.txt")?, table.as_bytes()).map_err(|e| e.to_string())?;
+    let built = rows.iter().filter(|r| r.result.is_ok()).count();
+    println!("A7 COMPUTE built shapes={} built={built} refused={}", rows.len(), rows.len() - built);
+    let (index, report) = computevk::load(c, d, folder, store)?;
+    println!("A7 COMPUTE load programs={} loaded={} failed={} census_refused={:?} create_us={}",
+        report.loaded + report.failed.len(), report.loaded, report.failed.len(), report.census.refused, report.create_us);
+    for (id, why) in &report.failed {
+        println!("A7 COMPUTE load_failed program={id:016x} {why}");
+    }
+    // The lookup the dispatch consumer makes, for each (content hash, wave size) the shapes name.
+    let (mut ready, mut missed) = (0u32, std::collections::BTreeMap::<&'static str, u32>::new());
+    let mut seen = std::collections::BTreeSet::new();
+    for row in rows.iter().filter(|r| r.result.is_ok()) {
+        let Some(cs) = std::num::NonZeroU64::new(row.cs) else { continue };
+        if !seen.insert((row.cs, row.wave64)) {
+            continue;
+        }
+        let id = crate::gpu::native_frame::compute::ComputeId { cs, spec: crate::gpu::native_frame::compute::ComputeSpec { wave64: row.wave64 } };
+        match crate::gpu::native_frame::compute::ComputeStore::compute(&index, &id) {
+            Ok(_) => ready += 1,
+            Err(name) => *missed.entry(name).or_default() += 1,
+        }
+    }
+    println!("A7 COMPUTE lookup ids={} ready={ready} refused={missed:?}", seen.len());
+    // A shape the build refused is a named hole, not a failure of the tool; a built program that does not load back is.
+    if report.failed.is_empty() { Ok(()) } else { Err(format!("A7 COMPUTE load_failed={}", report.failed.len())) }
 }
 
 pub(crate) fn entry(request: Result<Request, String>, protected: &Path, default_store: &Path) -> i32 {
@@ -1873,7 +1921,7 @@ mod tests {
         assert!(!output.exists(), "use a fresh B005 store folder");
         let reference_before = existing(&reference);
         for build in [true, false] {
-            run(Request { build, prepare: false, input: input.clone(), store: output.clone(), family }, &cache, &cache).unwrap();
+            run(Request { build, prepare: false, compute: false, input: input.clone(), store: output.clone(), family }, &cache, &cache).unwrap();
         }
 
         let identity = Identity::query(runtime_vk::ctx());

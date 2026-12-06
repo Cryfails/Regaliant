@@ -257,6 +257,7 @@ fn replay(a: &ReplayArgs) -> Result<(), String> {
             consumers.draw = Box::new(super::draw::DrawLane::live().map_err(|e| format!("draw lane: {e}"))?);
             if let Some(s) = &shaders {
                 consumers.shaders = Box::new(s.clone());
+                consumers.dispatch = Box::new(super::compute::SeamCompute::on_device(s.clone()));
             }
         } else {
             println!("frame {i}: not the first frame of this run: its draws stay not_drawn_yet (give --frame)");

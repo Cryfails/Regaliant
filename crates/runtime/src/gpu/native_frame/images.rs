@@ -53,6 +53,8 @@ pub use sheet::hook as sheet_hook;
 pub mod name {
     /// The T# has a nonzero bit the decode does not read (w6, w7, the gaps and the unread fields).
     pub const TEXTURE_WORDS: &str = "texture_words_unmapped";
+    /// The T# resource level (word 2 bit 31) is 0: AMD's RDNA2 ISA (Table 45) says "set to 1" and gives 0 no meaning.
+    pub const TEXTURE_RESOURCE_LEVEL_ZERO: &str = "texture_resource_level_zero";
     /// The T# min lod is nonzero (no `VK_EXT_image_view_min_lod` here).
     pub const TEXTURE_MIN_LOD: &str = "texture_min_lod";
     /// 1D, 1D array, MSAA or no type.
@@ -81,6 +83,8 @@ pub mod name {
     pub const IMAGE_UPLOAD: &str = "image_upload_failed";
     /// Frame-start colour contents are DCC compressed (native does not use DCC).
     pub const TARGET_DCC: &str = "target_dcc";
+    /// Frame-start texture contents are DCC compressed (native does not use DCC).
+    pub const TEXTURE_DCC: &str = "texture_dcc";
     /// Frame-start depth contents are HTILE compressed (native does not use HTILE).
     pub const TARGET_HTILE: &str = "target_htile";
     /// The stencil plane's frame-start contents are not read yet.
@@ -100,21 +104,31 @@ pub fn hole_name_of_save_kind(kind: &str) -> String {
 // T# decode (pure)
 // ---------------------------------------------------------------------------------------------
 
-/// The bits of each T# word the decode does not read, with the field's name (the same table the R-RES decode of
-/// the pass close uses). Every dword not listed is read whole.
+/// The bits of each T# word the decode does not read, with the field's name. This is not the R-RES table of the pass
+/// close: w2 bit 31 (resource level, ISA Table 45 "set to 1": 1 is read, 0 refuses `texture_resource_level_zero`) and
+/// w5 bits 22:20 (perf_mod, which only scales sampler fields that are refused when nonzero) are read here. Every dword not listed is read whole.
 const UNMAPPED: [&[(u32, &str)]; 8] = [
     &[],
     &[(1 << 29, "format_bit29")],
-    &[(0x3 << 12, "width_hi_gap"), (0xf << 28, "perf_mod_and_up")],
+    &[(0x3 << 12, "width_hi_gap"), (0x3 << 28, "height_hi_gap"), (1 << 30, "w2_bit30")],
     &[(0x7 << 25, "bc_swizzle")],
     &[(0x7 << 13, "w4_gap"), (0x7 << 29, "w4_upper")],
-    &[(0xf, "array_pitch"), (!0xff, "w5_upper")],
+    &[(0xf, "array_pitch"), (!0xff & !(0x7 << 20), "w5_upper")],
     &[(!0, "w6")],
     &[(!0, "w7")],
 ];
 
+/// T# word 6 bit 21: delta colour compression on (RDNA2 ISA Table 45, "compression enable"). DCC is lossless, so a
+/// texture fetch returns the values written; with it set, the DCC fields (w6 bits 15 and up, all of w7) are read.
+pub const DCC_ENABLE: u32 = 1 << 21;
+
 /// The first nonzero unread T# bit, as (field name, bits). For the rows; the refusal itself is [`name::TEXTURE_WORDS`].
 pub fn unread_field(words: &[u32; 8]) -> Option<(&'static str, u32)> {
+    let mut words = *words;
+    if words[6] & DCC_ENABLE != 0 {
+        words[6] &= 0x7fff;
+        words[7] = 0;
+    }
     for (w, table) in words.iter().zip(UNMAPPED.iter()) {
         for &(mask, field) in *table {
             if w & mask != 0 {
@@ -150,6 +164,7 @@ pub struct TextureSpec {
     pub view_layers: u32,
     pub swizzle: vk::ComponentMapping,
     pub layout: Result<NativeLayout, Refusal>,
+    pub dcc: bool,
 }
 
 fn component(sel: u16) -> Option<vk::ComponentSwizzle> {
@@ -177,7 +192,7 @@ pub fn swizzle_of(dst_sel: u16) -> Option<vk::ComponentMapping> {
 pub const IDENTITY: vk::ComponentMapping = vk::ComponentMapping { r: vk::ComponentSwizzle::IDENTITY, g: vk::ComponentSwizzle::IDENTITY, b: vk::ComponentSwizzle::IDENTITY, a: vk::ComponentSwizzle::IDENTITY };
 
 /// The pure T# decode: the 8 words in, a checked description or a named refusal out. Checks run in this order:
-/// unread bits, min lod, type, format, swizzle, mip range. The layout (`detile.rs`, the console's own pipe count) is
+/// unread bits, resource level, min lod, type, format, swizzle, mip range. The layout (`detile.rs`, the console's own pipe count) is
 /// not a refusal here: a surface `detile.rs` cannot lay out is a hole.
 pub fn texture_spec(words: &[u32; 8]) -> Result<TextureSpec, &'static str> {
     texture_spec_with(words, false)
@@ -188,6 +203,10 @@ pub fn texture_spec(words: &[u32; 8]) -> Result<TextureSpec, &'static str> {
 pub fn texture_spec_with(words: &[u32; 8], lax: bool) -> Result<TextureSpec, &'static str> {
     if !lax && unread_field(words).is_some() {
         return Err(name::TEXTURE_WORDS);
+    }
+    // Resource level (w2 bit 31): the ISA says "set to 1"; no source gives 0 a meaning, so 0 is not proven (strict).
+    if !lax && words[2] >> 31 == 0 {
+        return Err(name::TEXTURE_RESOURCE_LEVEL_ZERO);
     }
     let t = Tsharp::decode(words);
     if t.min_lod != 0 {
@@ -222,7 +241,7 @@ pub fn texture_spec_with(words: &[u32; 8], lax: bool) -> Result<TextureSpec, &'s
     };
     let desc = SurfaceDesc { sw_mode: t.sw_mode, format: t.format, width: t.width, height: t.height, levels, slices: layers, linear_pitch: None };
     let layout = NativeLayout::for_game(&desc);
-    Ok(TextureSpec { t, format, dim, levels, layers, base_level: t.base_level, view_levels: t.last_level - t.base_level + 1, base_layer, view_layers, swizzle, layout })
+    Ok(TextureSpec { t, format, dim, levels, layers, base_level: t.base_level, view_levels: t.last_level - t.base_level + 1, base_layer, view_layers, swizzle, layout, dcc: words[6] & DCC_ENABLE != 0 })
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -408,6 +427,40 @@ enum Purpose {
     Depth,
 }
 
+/// Which surfaces the frame's recorded work wrote, apart from which ones a writer only tried to write. A target is
+/// made by the draw that renders into it, and that draw can still be refused afterwards (or refused before it got
+/// that far), so making a target proves nothing: only work that was recorded counts as a write.
+#[derive(Default)]
+struct WriteLedger {
+    /// A surface a draw or dispatch fetched for writing, or one a refused or skipped draw would have written.
+    attempted: BTreeSet<u64>,
+    /// A surface work was recorded to.
+    recorded: BTreeSet<u64>,
+    /// A surface whose `read_before_write` is already named (by its creation or by a read).
+    named: BTreeSet<u64>,
+}
+
+impl WriteLedger {
+    fn attempt(&mut self, base: u64) {
+        self.attempted.insert(base);
+    }
+
+    fn record(&mut self, base: u64) {
+        self.attempted.insert(base);
+        self.recorded.insert(base);
+    }
+
+    fn is_recorded(&self, base: u64) -> bool {
+        self.recorded.contains(&base)
+    }
+
+    /// A read of `base`: true once when a writer tried to write it and none of that was recorded, so the read sees
+    /// contents the frame did not produce.
+    fn read_needs_name(&mut self, base: u64) -> bool {
+        self.attempted.contains(&base) && !self.recorded.contains(&base) && self.named.insert(base)
+    }
+}
+
 struct Entry {
     image: vk::Image,
     memory: vk::DeviceMemory,
@@ -418,7 +471,6 @@ struct Entry {
     layers: u32,
     aspect: vk::ImageAspectFlags,
     made: Made,
-    written: bool,
     views: HashMap<ViewKey, vk::ImageView>,
     last: Option<Surface>,
     /// A target's frame-start holes (names), not yet named: see the module doc.
@@ -437,7 +489,8 @@ pub struct NativeImages {
     /// The field the last refused sampler named (`rres_sampler`'s refusal has a name and a field).
     pub last_sampler_field: &'static str,
     surfaces: HashMap<u64, Entry>,
-    samplers: HashMap<([u32; 4], bool), vk::Sampler>,
+    ledger: WriteLedger,
+    samplers: HashMap<([u32; 4], bool, rres_sampler::SampleUses), vk::Sampler>,
     staging: Vec<Staging>,
 }
 
@@ -480,7 +533,7 @@ struct Plan {
 
 impl NativeImages {
     pub fn new() -> NativeImages {
-        NativeImages { lax_unread: false, last_sampler_field: "", surfaces: HashMap::new(), samplers: HashMap::new(), staging: Vec::new() }
+        NativeImages { lax_unread: false, last_sampler_field: "", surfaces: HashMap::new(), ledger: WriteLedger::default(), samplers: HashMap::new(), staging: Vec::new() }
     }
 
     /// Frees the staging buffers of uploads whose submit has completed.
@@ -515,12 +568,16 @@ impl NativeImages {
 
     /// A sampler from the S# and the recipe's compare flag (the seam's `sampler` has no flag: it passes false).
     pub fn sampler_cmp(&mut self, s: &[u32; 4], compare: bool) -> Result<vk::Sampler, &'static str> {
-        if let Some(&v) = self.samplers.get(&(*s, compare)) {
+        self.sampler_inner(s, compare, rres_sampler::SampleUses::default())
+    }
+
+    fn sampler_inner(&mut self, s: &[u32; 4], compare: bool, uses: rres_sampler::SampleUses) -> Result<vk::Sampler, &'static str> {
+        if let Some(&v) = self.samplers.get(&(*s, compare, uses)) {
             return Ok(v);
         }
         let c = ctx();
         let caps = SamplerCaps { mirror_once: crate::gpu::vk::mirror_clamp(), max_lod_bias: c.limits.max_sampler_lod_bias, max_anisotropy: c.limits.max_sampler_anisotropy };
-        let spec = rres_sampler::decode(*s, compare, caps).map_err(|r| {
+        let spec = rres_sampler::decode_for(*s, compare, caps, uses).map_err(|r| {
             self.last_sampler_field = r.field;
             r.name
         })?;
@@ -529,7 +586,7 @@ impl NativeImages {
             crate::warn!("native images: vkCreateSampler: {e}");
             name::IMAGE_CREATE
         })?;
-        self.samplers.insert((*s, compare), sampler);
+        self.samplers.insert((*s, compare, uses), sampler);
         Ok(sampler)
     }
 
@@ -597,6 +654,9 @@ impl NativeImages {
         };
         let pending = if p.made == Made::Texture {
             // A texture is made by its first read: its holes are named now.
+            if names.iter().any(|n| n == hole::READ_BEFORE_WRITE) {
+                self.ledger.named.insert(p.base);
+            }
             for n in names {
                 io.holes.hole(Hole { name: n, addr: p.base, at: None, area: Some(Area { surface: p.base, x: 0, y: 0, w: p.width, h: p.height }) });
             }
@@ -604,7 +664,7 @@ impl NativeImages {
         } else {
             names
         };
-        self.surfaces.insert(p.base, Entry { image, memory, format: p.format, width: p.width, height: p.height, levels: p.levels, layers: p.layers, aspect, made: p.made, written: false, views: HashMap::new(), last: None, pending });
+        self.surfaces.insert(p.base, Entry { image, memory, format: p.format, width: p.width, height: p.height, levels: p.levels, layers: p.layers, aspect, made: p.made, views: HashMap::new(), last: None, pending });
         Ok(())
     }
 
@@ -719,7 +779,10 @@ impl NativeImages {
 
     fn remember(&mut self, s: Surface, written: bool) -> Surface {
         if let Some(e) = self.surfaces.get_mut(&s.base) {
-            e.written |= written;
+            if written {
+                // Fetched for writing: not yet a write (`mark_written` is, once the work is recorded).
+                self.ledger.attempt(s.base);
+            }
             if written || e.last.is_none() {
                 e.last = Some(s);
             }
@@ -760,10 +823,9 @@ impl NativeImages {
         let image = self.surfaces[&t.base].image;
         Ok(self.remember(Surface { base: t.base, image, view, format: t.format, extent: vk::Extent3D { width: t.width, height: t.height, depth: 1 }, aspect }, true))
     }
-}
 
-impl ImageStore for NativeImages {
-    fn texture(&mut self, io: &mut Io<'_>, tsharp: &[u32; 8], write: bool) -> Result<Surface, &'static str> {
+    /// The surface of a T# (made at its first use), without the read check of [`ImageStore::texture`].
+    fn texture_surface(&mut self, io: &mut Io<'_>, tsharp: &[u32; 8], write: bool) -> Result<Surface, &'static str> {
         let s = texture_spec_with(tsharp, self.lax_unread)?;
         let t = &s.t;
         if let Some(e) = self.surfaces.get(&t.base) {
@@ -801,7 +863,7 @@ impl ImageStore for NativeImages {
                 cube: matches!(s.dim, Dim::Cube | Dim::CubeArray),
                 made: Made::Texture,
                 layout: s.layout.clone(),
-                start_hole: None,
+                start_hole: s.dcc.then_some(name::TEXTURE_DCC),
                 stencil_hole: false,
             };
             self.create(io, plan)?;
@@ -830,6 +892,24 @@ impl ImageStore for NativeImages {
         let extent = vk::Extent3D { width: (t.width >> s.base_level).max(1), height: (t.height >> s.base_level).max(1), depth: 1 };
         Ok(self.remember(Surface { base: t.base, image, view, format: s.format, extent, aspect }, write))
     }
+}
+
+impl ImageStore for NativeImages {
+    fn texture(&mut self, io: &mut Io<'_>, tsharp: &[u32; 8], write: bool) -> Result<Surface, &'static str> {
+        let s = self.texture_surface(io, tsharp, write)?;
+        // A read of a surface only refused or skipped writers touched: the frame did not produce its contents.
+        if !write && self.ledger.read_needs_name(s.base) {
+            let (w, h) = self.surfaces.get(&s.base).map_or((s.extent.width, s.extent.height), |e| (e.width, e.height));
+            let mut names = vec![hole::READ_BEFORE_WRITE.to_string()];
+            if let Some(e) = self.surfaces.get(&s.base) {
+                names.extend(e.pending.iter().filter(|n| n.as_str() != hole::READ_BEFORE_WRITE).cloned());
+            }
+            for n in names {
+                io.holes.hole(Hole { name: n, addr: s.base, at: None, area: Some(Area { surface: s.base, x: 0, y: 0, w, h }) });
+            }
+        }
+        Ok(s)
+    }
 
     fn color_target(&mut self, io: &mut Io<'_>, regs: &Regs, slot: u32) -> Result<Surface, &'static str> {
         let t = color_target_spec(regs, slot)?;
@@ -845,8 +925,20 @@ impl ImageStore for NativeImages {
         self.sampler_cmp(ssharp, false)
     }
 
+    fn sampler_used(&mut self, ssharp: &[u32; 4], uses: rres_sampler::SampleUses) -> Result<vk::Sampler, &'static str> {
+        self.sampler_inner(ssharp, false, uses)
+    }
+
+    fn mark_written(&mut self, base: u64) {
+        self.ledger.record(base);
+    }
+
+    fn refused_write(&mut self, base: u64) {
+        self.ledger.attempt(base);
+    }
+
     fn written(&self, base: u64) -> Option<Surface> {
-        self.surfaces.get(&base).filter(|e| e.written).and_then(|e| e.last)
+        self.surfaces.get(&base).filter(|_| self.ledger.is_recorded(base)).and_then(|e| e.last)
     }
 }
 

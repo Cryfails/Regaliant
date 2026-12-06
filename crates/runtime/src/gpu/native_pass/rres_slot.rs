@@ -980,7 +980,7 @@ mod tests {
         assert_eq!(run([4, 0, 0, 0]), super::super::rres_sampler::ADDR_MODE);
         assert_eq!(run([0, 0, 0, 3 << 30]), super::super::rres_sampler::BORDER_TABLE);
         assert_eq!(run([1 << 15, 0, 0, 0]), super::super::rres_sampler::BITS_UNMAPPED);
-        assert_eq!(run([1, 0, 0, 0]), super::super::rres_sampler::UNLISTED);
+        assert_eq!(run([1, 0, (1 << 22) | (1 << 20), 0]), super::super::rres_sampler::UNLISTED);
         // An anisotropy above 1:1 keeps its own name through the slot arm.
         assert_eq!(run([2 << 9, 0, 0, 0]), super::super::rres_sampler::ANISO_RATIO_UNPROVEN);
         assert!(slots.finish(&[]).unwrap().commit(|_| Ok(()), |_| Ok(()), || Ok(())).unwrap().answers.is_empty());

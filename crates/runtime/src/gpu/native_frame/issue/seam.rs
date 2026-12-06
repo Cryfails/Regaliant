@@ -210,8 +210,24 @@ pub trait ImageStore {
     fn depth_target(&mut self, io: &mut Io<'_>, regs: &Regs) -> Result<Surface, &'static str>;
     /// A sampler from the 4 S# dwords (the `rres_sampler.rs` decode); refusals by its names.
     fn sampler(&mut self, ssharp: &[u32; 4]) -> Result<vk::Sampler, &'static str>;
+    /// A sampler for a draw that proved how every instruction uses it. The default ignores the proof.
+    fn sampler_used(&mut self, ssharp: &[u32; 4], uses: crate::gpu::native_pass::rres_sampler::SampleUses) -> Result<vk::Sampler, &'static str> {
+        let _ = uses;
+        self.sampler(ssharp)
+    }
     /// The surface at `base` if a command of this frame wrote it (the final copy reads the display buffer here).
+    /// Only work that was actually recorded counts (see [`ImageStore::mark_written`]).
     fn written(&self, base: u64) -> Option<Surface>;
+    /// A draw or dispatch that writes the surface at `base` was recorded. Fetching a target or a storage image does
+    /// not count: a draw can still be refused after its targets were made. The default keeps no record.
+    fn mark_written(&mut self, base: u64) {
+        let _ = base;
+    }
+    /// A draw that would have written the surface at `base` was refused or skipped: nothing of it was recorded, so
+    /// a later read of the surface is of contents the frame's writer did not produce (named `read_before_write`).
+    fn refused_write(&mut self, base: u64) {
+        let _ = base;
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -257,6 +273,12 @@ pub struct GraphicsProgram {
 /// returns that refusal's name. Compute programs: [`ComputeStore::compute`] (`compute.rs`).
 pub trait ShaderStore: ComputeStore {
     fn graphics(&self, key: &GraphicsKey) -> Result<Arc<GraphicsProgram>, &'static str>;
+    /// The content hashes of compute programs the store built with no shader object next to their code, from the
+    /// registers every dispatch of the program ran with (`from_registers`). The walk accepts a program at an
+    /// address no header names only if its code hashes to one of these.
+    fn headerless_compute(&self) -> Vec<u64> {
+        Vec::new()
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -283,6 +305,9 @@ pub trait DrawConsumer {
 /// hash), with the seam's context. A skipped dispatch names its hole and returns the verdict for the rows.
 pub trait DispatchConsumer {
     fn dispatch(&mut self, at: &At, d: &DispatchPacket, program: u64, regs: &Regs, cx: &mut Ctx<'_>) -> Verdict;
+    /// Called once after the last command and the final copy, before the final submit: what the dispatches left on the
+    /// device that only the CPU can name (a hole per finding). Nothing by default.
+    fn frame_end(&mut self, _cx: &mut Ctx<'_>) {}
 }
 
 // ---------------------------------------------------------------------------------------------

@@ -22,8 +22,10 @@ use super::effects::{Host, LabelBook};
 use super::file_host::{FileHost, Save};
 use super::reader::{CommandCtx, CommandHook, Reader};
 use super::trace;
-use crate::gpu::native_pass::direct::store::fromsave::{Made, SavedInput, Stage};
-use crate::gpu::shaders::{self, Prepared};
+use crate::gpu::native_pass::direct::capture as a7_capture;
+use crate::gpu::native_pass::direct::store::compute::{ComputeCapture, ComputeRegs, ComputeShape, resource_specs};
+use crate::gpu::native_pass::direct::store::fromsave::{Made, SavedCompute, SavedInput, Stage};
+use crate::gpu::shaders::{self, Prepared, RegRead};
 use crate::hle::libs::agc_cmd::op;
 use parking_lot::Mutex;
 use std::collections::{BTreeMap, HashMap};
@@ -48,17 +50,132 @@ struct Row {
     outcome: Result<Made, String>,
 }
 
+/// One dispatch: its program, and the shape it gave (or why it gave none).
+struct DispatchRow {
+    queue: String,
+    index: u64,
+    at: u64,
+    addr: u64,
+    code_hash: Option<u64>,
+    header: Option<u64>,
+    wave64: bool,
+    /// The registers the dispatch ran with, against the shader object's header (None: no header).
+    regs: &'static str,
+    /// No header next to the code: (rsrc2, thread counts) the dispatch ran with.
+    from_regs: Option<(u32, [u32; 3])>,
+    /// The lane modes the old core's preparation used for the program (its per-program lists), by name.
+    /// The native spec has none of them (`compute::native_spec`).
+    modes: Vec<&'static str>,
+    outcome: Result<u64, String>,
+}
+
 #[derive(Default)]
 struct State {
     input: SavedInput,
     rows: Vec<Row>,
     headers: Headers,
+    compute: SavedCompute,
+    dispatches: Vec<DispatchRow>,
 }
 
 impl State {
     /// The shader object next to `code`, registered as the game's own registration did (its size is known).
     fn header(&mut self, code: u64) -> Option<(u64, u8)> {
         *self.headers.entry(code).or_insert_with(|| locate_header(code).map(|(h, kind, _)| (h, kind)))
+    }
+
+    /// One dispatch: the program's registration read next to its code, its code and the resource facts of the
+    /// dispatch's descriptors (the old core's stage preparation), as a shape for `store::compute` to lower.
+    fn on_dispatch(&mut self, queue: &str, index: u64, c: &CommandCtx) {
+        let p = |i: usize| c.payload.get(i).copied().unwrap_or(0);
+        let initiator = if c.opcode == op::DISPATCH_DIRECT { p(3) } else if c.payload.len() >= 3 { p(2) } else { p(1) };
+        let wave64 = initiator & (1 << 15) == 0;
+        let clean: CleanRegs = clean_copy(c.regs);
+        let addr = (((clean.sh(0x20C) as u64) | ((clean.sh(0x20D) as u64 & 0xFF) << 32)) << 8) as u64;
+        let (rsrc2, threads) = (clean.sh(0x213), [clean.sh(0x207), clean.sh(0x208), clean.sh(0x209)]);
+        let mut row = DispatchRow { queue: queue.to_string(), index, at: c.at, addr, code_hash: None, header: None, wave64, regs: "-", from_regs: None, modes: Vec::new(), outcome: Err(String::new()) };
+        row.outcome = (|| -> Result<u64, String> {
+            if addr == 0 {
+                return Err("cs_pgm_unset".into());
+            }
+            let found = self.header(addr);
+            row.header = found.map(|(h, _)| h);
+            if found.is_some_and(|(_, kind)| kind != 0) {
+                return Err("cs_header_kind".into());
+            }
+            let prepared: Prepared = shaders::prepare_compute(&clean, wave64).map_err(|e| format!("prepare_cs: {e}"))?;
+            row.code_hash = Some(prepared.code_hash);
+            let old = &prepared.tr.spec;
+            for (on, name) in [(old.per_lane, "per_lane"), (old.lane_votes, "lane_votes"), (old.lockstep_off, "lockstep_off"),
+                (old.sg_waves, "sg_waves"), (old.sg_appends, "sg_appends"), (old.batched, "batched"), (old.addresses, "addresses"),
+                (old.gpu_loads != 0, "gpu_loads"), (old.gpu_res != 0, "gpu_res")] {
+                if on {
+                    row.modes.push(name);
+                }
+            }
+            // The old core runs a program per lane (or with lane votes) where its default lane model gives wrong
+            // results for it; the native spec has no such mode, so nothing proves the portable model right for it.
+            let lane: Vec<&str> = row.modes.iter().copied().filter(|m| matches!(*m, "per_lane" | "lane_votes")).collect();
+            if !lane.is_empty() {
+                return Err(format!("wave_mode_unproven:{}", lane.join(",")));
+            }
+            let words = a7_capture::code_words(&prepared.insts, prepared.code_hash).ok_or("code_words_unread")?;
+            let capture = match found {
+                Some((h, _)) => {
+                    let size = crate::hle::libs::agc::shader_code_size(addr).ok_or("registered_size_unknown")?;
+                    let capture = a7_capture::saved_compute(addr, h, size).map_err(|e| e.to_string())?;
+                    // The registered words and the words the old core prepared are one program.
+                    if capture.code != words || capture.code_hash != prepared.code_hash {
+                        return Err("compute_code_differs".into());
+                    }
+                    let header = ComputeRegs::read(&capture.header).map_err(|e| e.to_string())?;
+                    row.regs = match (header.rsrc2 == rsrc2, header.num_thread == threads) {
+                        (true, true) => "header",
+                        (false, true) => "rsrc2_differs",
+                        (true, false) => "threads_differ",
+                        (false, false) => "rsrc2_and_threads_differ",
+                    };
+                    capture
+                }
+                None => {
+                    row.from_regs = Some((rsrc2, threads));
+                    row.regs = "no_header";
+                    ComputeCapture::from_dispatch_registers(&words, rsrc2, threads).map_err(|e| e.to_string())?
+                }
+            };
+            if capture.code_hash != prepared.code_hash {
+                return Err("compute_hash_differs".into());
+            }
+            // The resource facts are the store's own rule over the descriptors the dispatch resolved (the same
+            // functions the dispatch consumer checks them by), not the old core's prepared spec.
+            let resources = resource_specs(&capture, &prepared.found.resources).map_err(|e| e.to_string())?;
+            let shape = ComputeShape { capture, wave64, resources };
+            Ok(self.compute.add(shape))
+        })();
+        self.dispatches.push(row);
+    }
+
+    /// A program with no header is built from the registers its dispatches ran with, only if they all ran with
+    /// the same ones. Where they differ, every dispatch of the program is refused by name and its shapes are
+    /// not written.
+    fn settle_headerless(&mut self) {
+        let mut seen: BTreeMap<u64, Vec<(u32, [u32; 3])>> = BTreeMap::new();
+        for r in &self.dispatches {
+            if let Some(regs) = r.from_regs {
+                let v = seen.entry(r.addr).or_default();
+                if !v.contains(&regs) {
+                    v.push(regs);
+                }
+            }
+        }
+        for r in &mut self.dispatches {
+            if r.from_regs.is_some() && seen[&r.addr].len() > 1 {
+                if let Ok(id) = r.outcome {
+                    self.compute.remove(id);
+                }
+                r.outcome = Err("eboot_regs_vary".into());
+            }
+        }
     }
 
     fn on_draw(&mut self, queue: &str, index: u64, c: &CommandCtx) {
@@ -141,6 +258,9 @@ impl CommandHook for Hook {
         {
             let shared = self.shared.clone();
             shared.lock().on_draw(&self.queue, self.index, c);
+        } else if matches!(c.opcode, op::DISPATCH_DIRECT | op::DISPATCH_INDIRECT) {
+            let shared = self.shared.clone();
+            shared.lock().on_dispatch(&self.queue, self.index, c);
         }
         self.index += 1;
     }
@@ -185,6 +305,27 @@ fn walk(records: &[trace::Record], host: Arc<dyn Host>, put: &dyn Fn(u64, &[u32]
     }
 }
 
+/// One row per dispatch, then one per program: what each dispatch gave (a shape id) or why it gave none.
+fn dispatch_text(state: &State, text: &mut String) {
+    let hdr = |h: Option<u64>| h.map_or("none".to_string(), |h| format!("{h:#x}"));
+    for r in &state.dispatches {
+        let code = r.code_hash.map_or("-".to_string(), |h| format!("{h:016x}"));
+        let code = format!("{code} old_modes {}", if r.modes.is_empty() { "-".to_string() } else { r.modes.join(",") });
+        match &r.outcome {
+            Ok(id) => { let _ = writeln!(text, "dispatch {}#{} at {:#x} cs {:#x} code {code} header {} wave64 {} regs {} shape {id:016x}", r.queue, r.index, r.at, r.addr, hdr(r.header), u8::from(r.wave64), r.regs); }
+            Err(why) => { let _ = writeln!(text, "dispatch {}#{} at {:#x} cs {:#x} code {code} header {} wave64 {} regs {} refused {why}", r.queue, r.index, r.at, r.addr, hdr(r.header), u8::from(r.wave64), r.regs); }
+        }
+    }
+    let refused = state.dispatches.iter().filter(|r| r.outcome.is_err()).count();
+    let mut programs: BTreeMap<u64, (usize, usize)> = BTreeMap::new();
+    for r in &state.dispatches {
+        let e = programs.entry(r.addr).or_default();
+        e.0 += 1;
+        e.1 += usize::from(r.header.is_none());
+    }
+    let _ = writeln!(text, "dispatches {} captured {} refused {refused} programs {} shapes {}", state.dispatches.len(), state.dispatches.len() - refused, programs.len(), state.compute.len());
+}
+
 /// Makes the capture input of frame `frame` in `dir`. Returns the text of `store-input-<frame>.txt`.
 pub fn run(save: &Arc<Save>, host: &Arc<FileHost>, frame: usize, dir: &Path) -> Result<String, String> {
     let seeds = save.regs(frame)?.ok_or("the save holds no registers for this frame (NFSAVE1): a store input needs regs-<i>.bin")?;
@@ -227,11 +368,51 @@ pub fn run(save: &Arc<Save>, host: &Arc<FileHost>, frame: usize, dir: &Path) -> 
             if m.spec_differs.is_empty() { "none".to_string() } else { m.spec_differs.join(",") },
             m.built_id.map_or("-".to_string(), |id| format!("{id:016x}")));
     }
+    let mut state = state;
+    state.settle_headerless();
+    dispatch_text(&state, &mut text);
     if state.input.pair_count() > 0 {
         state.input.write(dir)?;
         let _ = writeln!(text, "wrote {} pairs to {}", state.input.pair_count(), dir.display());
     } else {
         let _ = writeln!(text, "no pair recorded; nothing written to {}", dir.display());
     }
+    if state.compute.len() > 0 {
+        state.compute.write(dir)?;
+        let _ = writeln!(text, "wrote {} compute shapes to {}", state.compute.len(), dir.join("compute").display());
+    }
     Ok(text)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const END: u32 = 0xbf81_0000;
+
+    fn headerless(state: &mut State, addr: u64, rsrc2: u32, code: &[u32]) {
+        let capture = ComputeCapture::from_dispatch_registers(code, rsrc2, [64, 1, 1]).unwrap();
+        let id = state.compute.add(ComputeShape { capture, wave64: true, resources: Vec::new() });
+        state.dispatches.push(DispatchRow {
+            queue: "gfx".into(), index: state.dispatches.len() as u64, at: 0, addr, code_hash: None, header: None, wave64: true,
+            regs: "no_header", from_regs: Some((rsrc2, [64, 1, 1])), modes: Vec::new(), outcome: Ok(id),
+        });
+    }
+
+    #[test]
+    fn a_program_without_a_header_is_built_only_if_all_its_dispatches_ran_with_the_same_registers() {
+        let mut state = State::default();
+        // One program, two dispatches, the same registers: one shape.
+        headerless(&mut state, 0x8000, 0x90, &[END]);
+        headerless(&mut state, 0x8000, 0x90, &[END]);
+        // Another program whose dispatches disagree on RSRC2: refused by name, its shapes not written.
+        headerless(&mut state, 0x9000, 0x90, &[0xbf80_0000, END]);
+        headerless(&mut state, 0x9000, 0x92, &[0xbf80_0000, END]);
+        assert_eq!(state.compute.len(), 3);
+        state.settle_headerless();
+        let outcomes: Vec<_> = state.dispatches.iter().map(|r| r.outcome.is_ok()).collect();
+        assert_eq!(outcomes, [true, true, false, false]);
+        assert_eq!(state.dispatches[2].outcome, Err("eboot_regs_vary".to_string()));
+        assert_eq!(state.compute.len(), 1);
+    }
 }

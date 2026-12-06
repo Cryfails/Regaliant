@@ -106,6 +106,8 @@ pub struct StageIo {
     /// Address mode, GPU-resolved loads or written-bit marks: the stage reads through the page table.
     pub address_mode: bool,
     pub batched: bool,
+    /// Every sampling instruction: (image res, sampler res, plain image_sample*, MIMG dim).
+    pub sample_uses: Vec<(usize, usize, bool, u32)>,
 }
 
 impl StageIo {
@@ -124,6 +126,16 @@ impl StageIo {
             mrt_mask: p.tr.out.mrt_mask,
             address_mode: d.zero_page || d.has_marks || d.gpu_res != 0 || d.gpu_loads != 0,
             batched: p.tr.out.batched,
+            sample_uses: {
+                let mut v: Vec<(usize, usize, bool, u32)> = p.tr.plan.inst_res.iter().filter_map(|(pc, &(img, smp))| {
+                    let smp = smp?;
+                    let ins = p.insts.binary_search_by_key(pc, |i| i.pc).ok().map(|k| &p.insts[k]);
+                    let plain = ins.and_then(|i| i.name()).is_some_and(is_plain_sample);
+                    Some((img, smp, plain, ins.map_or(u32::MAX, |i| i.mimg_dim())))
+                }).collect();
+                v.sort_unstable();
+                v
+            },
         }
     }
 }
@@ -507,9 +519,26 @@ impl StageIo {
         }
     }
 
+    fn uses_of(&self, smp: usize) -> crate::gpu::native_pass::rres_sampler::SampleUses {
+        let mut any = false;
+        let ok = self.sample_uses.iter().filter(|u| u.1 == smp).all(|&(img, _, plain, dim)| {
+            any = true;
+            plain && dim == 1 && matches!(self.resources.get(img), Some(Resolved::Image(t)) if (t.raw[3] >> 28) == 9)
+        });
+        crate::gpu::native_pass::rres_sampler::SampleUses { plain_2d_only: any && ok }
+    }
+
     fn is_written(&self, res: usize) -> bool {
         self.written.get(res).copied().unwrap_or(false)
     }
+}
+
+/// Whether an image instruction is a plain `image_sample*`: not a gather, a get_lod or a depth-compare sample. The
+/// compare samples are `image_sample_c` and `image_sample_c_*` (not `_cl*` clamp and `_cd*` derivative variants).
+/// AMD's driver sets the S# trunc_coord bit only when the compare function is Never, so a compare use proves nothing
+/// about what truncation does for it: it is not plain, and `trunc_coord` refuses by its sampler name.
+pub(in crate::gpu) fn is_plain_sample(name: &str) -> bool {
+    name.starts_with("image_sample") && name != "image_sample_c" && !name.starts_with("image_sample_c_")
 }
 
 /// A draw that changes no colour, depth, stencil or memory: it can only act on the depth surface's HTILE metadata
@@ -580,7 +609,7 @@ struct Group {
     colors: Vec<Option<Surface>>,
     depth: Option<Surface>,
     textures: Vec<([u32; 8], Surface)>,
-    samplers: Vec<([u32; 4], vk::Sampler)>,
+    samplers: Vec<(([u32; 4], crate::gpu::native_pass::rres_sampler::SampleUses), vk::Sampler)>,
     buffers: Vec<((u64, u64), BufRef)>,
     declared: Vec<UseKey>,
 }
@@ -631,6 +660,22 @@ impl DrawLane {
     fn end_group(&mut self) {
         if let Some(g) = self.group.take() {
             self.dev.end_rendering(g.cb);
+        }
+    }
+
+    /// A refused draw recorded nothing: the surfaces it would have drawn into (every slot its registers could write,
+    /// whatever its pixel stage exports, and the depth surface when it writes depth) are named to the image store, so a
+    /// later read of one is `read_before_write` and the display is not counted as written by it.
+    fn note_refused_writes(&self, regs: &Regs, cx: &mut Ctx<'_>) {
+        let Ok((tgt, facts)) = targets::decode(regs, ColorSelect::of(regs, 0xFF)) else { return };
+        let sel = ColorSelect::of(regs, 0xFF);
+        for (i, color) in tgt.colors.iter().enumerate() {
+            if let Some(t) = color.filter(|_| sel.mask(i) != 0) {
+                cx.images.refused_write(t.base);
+            }
+        }
+        if let Some(d) = tgt.depth.filter(|_| facts.z_write || facts.s_write || facts.clear_z || facts.clear_s) {
+            cx.images.refused_write(d.base);
         }
     }
 
@@ -754,7 +799,7 @@ impl DrawLane {
                         stage_writes.push(DescWrite::Image { binding, view: s.view });
                     }
                     Item::Sampler { binding, res } => {
-                        let s = io.sampler(res)?;
+                        let s = (io.sampler(res)?, io.uses_of(res));
                         let (_, smp) = group.samplers.iter().find(|(k, _)| *k == s).ok_or(refusal::BINDING_MISMATCH)?;
                         stage_writes.push(DescWrite::Sampler { binding, sampler: *smp });
                     }
@@ -775,6 +820,15 @@ impl DrawLane {
             self.dev.push_sgpr_bases(cb, program.pipeline_layout, [0, 0]);
         }
         self.dev.draw(cb, vertices);
+        // The draw is recorded: only now do its targets count as written (a draw refused above wrote nothing).
+        for (i, color) in group.colors.iter().enumerate() {
+            if let Some(s) = color.filter(|_| sel.mask(i) != 0) {
+                cx.images.mark_written(s.base);
+            }
+        }
+        if let Some(d) = group.depth.filter(|_| facts.z_write || facts.s_write || facts.clear_z || facts.clear_s) {
+            cx.images.mark_written(d.base);
+        }
         Ok(())
     }
 
@@ -821,11 +875,11 @@ impl DrawLane {
                         g.textures.push((t, s));
                     }
                     Item::Sampler { res, .. } => {
-                        let s = io.sampler(res)?;
+                        let s = (io.sampler(res)?, io.uses_of(res));
                         if g.samplers.iter().any(|(k, _)| *k == s) {
                             continue;
                         }
-                        let smp = cx.images.sampler(&s)?;
+                        let smp = cx.images.sampler_used(&s.0, s.1)?;
                         g.samplers.push((s, smp));
                     }
                     Item::Sgpr { .. } => {}
@@ -895,6 +949,7 @@ impl DrawConsumer for DrawLane {
         match self.run(at, c, cx) {
             Ok(()) => Verdict::Done,
             Err(s) => {
+                self.note_refused_writes(c.regs, cx);
                 let mut h = Hole::new(s.name, c.at);
                 h.at = Some(*at);
                 h.area = s.area;

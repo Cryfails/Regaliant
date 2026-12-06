@@ -57,6 +57,15 @@ pub(in crate::gpu) fn enabled() -> bool {
     PATHS.get().is_some()
 }
 
+/// The saved-frame replay's compute programs (lane F2's store form): the records and driver binaries of the
+/// configured store, loaded with no compile.
+pub(in crate::gpu) fn load_saved_compute(c: &runtime_vk::Ctx) -> Result<(super::compute::ComputeIndex, super::computevk::LoadReport), String> {
+    let paths = PATHS.get().ok_or("native store not configured")?;
+    let d = c.direct.as_ref().ok_or("VK_EXT_shader_object is unavailable")?;
+    let folder = Folder::new(&paths.store, &Identity::query(c))?;
+    super::computevk::load(c, d, &folder, &paths.store)
+}
+
 /// The saved-frame replay's store (`native_frame::savedstore`): the store root and the capture folder it was built
 /// from, both chosen by the caller (no game, no protected store to compare with). The two must not overlap.
 pub(in crate::gpu) fn configure_saved(store: &Path, input: &Path) -> Result<(), String> {

@@ -151,6 +151,9 @@ pub mod refusal {
     pub const INDIRECT_BASE_VERTEX: &str = "indirect_base_vertex";
     /// A readable argument record has a start instance and the vertex stage has no slot for it.
     pub const INDIRECT_START_INSTANCE: &str = "indirect_start_instance";
+    /// An indirect packet's start-instance location is neither 0 nor the user-data register of the slot the vertex
+    /// stage's header names (or the header names no slot): not the request the game made, so not issued.
+    pub const INDIRECT_START_INSTANCE_LOC_MISMATCH: &str = "indirect_start_instance_loc_mismatch";
     /// Drawn, but the base vertex words are GPU-written: not proven zero (a hole named with the draw).
     pub const INDIRECT_BASE_VERTEX_UNREAD: &str = "indirect_base_vertex_unread";
     /// Drawn, but the start instance words are GPU-written: not proven zero (a hole named with the draw).
@@ -441,6 +444,9 @@ pub trait DrawDevice {
 
 /// Bytes of the SGPR data ring: a draw's stages take a few KiB each.
 const RING_BYTES: u64 = 16 << 20;
+/// SPI_SHADER_USER_DATA_GS_0 as a draw packet's location field names it: its dword offset from the SH register base
+/// (the offset a SET_SH_REG of it carries). The GS stage has 32 user words from there; an NGG draw's vertex stage is it.
+const GS_USER_DATA: u32 = 0x8C;
 
 /// The real device: the process's Vulkan context and its shader-object device (`ctx().direct`).
 pub struct VkDraw {
@@ -1000,7 +1006,7 @@ enum Issue {
     /// DRAW_INDEX_OFFSET_2: `count` indices starting at the placed index range.
     Indexed { ty: vk::IndexType, index: Place, count: u32 },
     /// The indirect forms: `count` argument records `stride` bytes apart; an indexed one also fetches its indices.
-    Indirect { indexed: bool, args: Place, count: u32, stride: u32, index: Option<(vk::IndexType, Place)> },
+    Indirect { indexed: bool, args: Place, count: u32, stride: u32, index: Option<(vk::IndexType, Place)>, start_loc: u32 },
 }
 
 impl Issue {
@@ -1344,7 +1350,9 @@ impl DrawLane {
         if initiator != if indexed { 0 } else { 2 } {
             return Err(Skip::of(refusal::DRAW_INITIATOR));
         }
-        if p(1) != 0 || p(2) != 0 {
+        // The base vertex location is 0. The start instance location is 0 or one of the 32 GS user-data registers (the
+        // vertex stage's header says which one it is: `check_indirect`).
+        if p(1) != 0 || (p(2) != 0 && !(GS_USER_DATA..GS_USER_DATA + 32).contains(&p(2))) {
             return Err(Skip::of(refusal::INDIRECT_SGPR_LOCS));
         }
         let record = record_bytes(indexed);
@@ -1403,18 +1411,40 @@ impl DrawLane {
         } else {
             None
         };
-        Ok(Some(Issue::Indirect { indexed, args, count, stride, index }))
+        Ok(Some(Issue::Indirect { indexed, args, count, stride, index, start_loc: p(2) }))
     }
 
-    /// What an indirect draw needs once its stages are prepared: a start-instance slot decision that is read, no skipped
-    /// command that may have written its arguments or indices, and base vertex and start instance words that are
-    /// zero (read from the arena while no recorded command wrote them; else named after the draw). Returns the holes
-    /// to name with a draw that goes through.
+    /// What an indirect draw needs once its stages are prepared: a start-instance slot decision that is read and a
+    /// packet whose start-instance location is the one that decision allows, and in a replay no skipped command that may
+    /// have written its arguments or indices, and base vertex words that are zero (read from the arena while no
+    /// recorded command wrote them; else named after the draw). The live engine reads no record. Returns the holes to
+    /// name with a draw that goes through.
+    ///
+    /// The game's draw modifier names the user word the start instance goes to (`pair.instance`); the packet's
+    /// location field is 0 or that word's register. The command processor writes a record's start instance to the
+    /// register a location names; the translation reads it back as `gl_BaseInstance` (the base-instance form), which is
+    /// the record's start instance. So with a slot any record start instance is what the game asked for; with none, a
+    /// nonzero one has nowhere to go.
     fn check_indirect(&self, cx: &Ctx<'_>, pair: &StagePair, issue: &Issue) -> Result<Vec<&'static str>, Skip> {
-        let Issue::Indirect { indexed, args, count, stride, index } = issue else { return Ok(Vec::new()) };
-        match pair.instance {
+        let Issue::Indirect { indexed, args, count, stride, index, start_loc } = issue else { return Ok(Vec::new()) };
+        let slotted = match pair.instance {
             Instance::Unread => return Err(Skip::of(refusal::INSTANCE_SLOT_UNREAD)),
-            Instance::Slot(_) | Instance::NoSlot => {}
+            Instance::Slot(slot) => {
+                if *start_loc != 0 && *start_loc != GS_USER_DATA + u32::from(slot) {
+                    return Err(Skip::of(refusal::INDIRECT_START_INSTANCE_LOC_MISMATCH));
+                }
+                true
+            }
+            Instance::NoSlot => {
+                if *start_loc != 0 {
+                    return Err(Skip::of(refusal::INDIRECT_START_INSTANCE_LOC_MISMATCH));
+                }
+                false
+            }
+        };
+        // The record words are read only in a replay (the save holds the arena); a live engine reads no record.
+        if !cx.unrun.is_replay() {
+            return Ok(Vec::new());
         }
         let unrun = |name: &'static str| Skip { detail: Some(cx.unrun.unknown().min(u64::from(u32::MAX)) as u32), ..Skip::of(name) };
         if cx.unrun.covers(args.range) {
@@ -1436,13 +1466,13 @@ impl DrawLane {
                     if word(vertex_word) != 0 {
                         return Err(Skip::of(refusal::INDIRECT_BASE_VERTEX));
                     }
-                    if word(instance_word) != 0 {
+                    if !slotted && word(instance_word) != 0 {
                         return Err(Skip::of(refusal::INDIRECT_START_INSTANCE));
                     }
                 }
                 Err(super::compute::refusal::DESC_BLOCK_GPU_WRITTEN) => {
                     vertex_unread = true;
-                    instance_unread = true;
+                    instance_unread = !slotted;
                 }
                 Err(e) => return Err(Skip::of(e)),
             }

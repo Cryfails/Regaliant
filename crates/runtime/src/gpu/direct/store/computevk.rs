@@ -134,7 +134,7 @@ fn create(c: &runtime_vk::Ctx, d: &Device, program: &ComputeProgram, code_type: 
     }
     let regs = program.regs()?;
     let (set_layout, pipeline_layout) = layouts(c, program)?;
-    let bindless = program.cs.key_spec().is_ok_and(|s| s.bindless);
+    let (bindless, addresses) = program.cs.key_spec().map_or((false, false), |s| (s.bindless, s.addresses));
     let table = if bindless { crate::gpu::native_frame::bindless::set_layout().unwrap_or_default() } else { vk::DescriptorSetLayout::null() };
     let both = [table, set_layout];
     let interface = Interface {
@@ -145,7 +145,7 @@ fn create(c: &runtime_vk::Ctx, d: &Device, program: &ComputeProgram, code_type: 
     let subgroup = c.wants_subgroup32(vk::ShaderStageFlags::COMPUTE).then_some(32);
     match unsafe { d.create_stage(&interface, vk::ShaderStageFlags::COMPUTE, vk::ShaderStageFlags::empty(), code_type, bytes, subgroup) } {
         Ok(shader) => Ok(ComputeObject {
-            shader, set_layout, pipeline_layout, push: program.push, sgpr_pc: program.sgpr_pc, bindless,
+            shader, set_layout, pipeline_layout, push: program.push, sgpr_pc: program.sgpr_pc, bindless, addresses,
             local_size: [regs.num_thread[0] & 0xFFFF, regs.num_thread[1] & 0xFFFF, regs.num_thread[2] & 0xFFFF],
         }),
         Err(e) => {

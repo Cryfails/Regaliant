@@ -114,6 +114,9 @@ const WATCHDOG: u16 = 7;
 /// An image table's binding: an element of the bindless set's array of its view kind (`Spec::bindless`). The Binding
 /// row's `a` is the array's binding there.
 const IMAGE_TABLE_BINDING: u16 = 8;
+/// A buffer resource of an address-mode stage (`Spec::addresses`, the bindless form only): read through its device address, so
+/// it is no descriptor. The Binding row's `a` is the translator's own index of it (no slot of any layout), `b` its resource.
+const ADDRESS_BINDING: u16 = 9;
 
 fn stage_flag(stage: Stage) -> Result<u32, &'static str> {
     match stage {
@@ -124,7 +127,8 @@ fn stage_flag(stage: Stage) -> Result<u32, &'static str> {
 }
 
 fn supported(spec: &Spec) -> bool {
-    !spec.batched && !spec.addresses && spec.gpu_loads == 0 && spec.gpu_res == 0
+    // Device addresses only in the bindless form (the dyn_buffers variant of a program a shader wrote the V# of).
+    !spec.batched && (!spec.addresses || spec.bindless) && spec.gpu_loads == 0 && spec.gpu_res == 0
         && spec.sgpr_ubo <= 3
         && spec.sgpr_pc.is_none_or(|pc| pc == tr::sgpr_pc_offset(spec.stage))
 }
@@ -153,6 +157,8 @@ fn binding_type(flags: u16, resource: u16) -> Option<(vk::DescriptorType, u32)> 
         (IMAGE_MIPS, IMAGE) => (Vk::STORAGE_IMAGE, tr::MIP_VIEWS),
         (SAMPLE | COMPARE_SAMPLE, SAMPLER) => (Vk::SAMPLER, 1),
         (IMAGE_TABLE_BINDING, IMAGE_TABLE_KIND) => (Vk::SAMPLED_IMAGE, 1),
+        // No descriptor: the type is only the row's shape (`validate` skips the layout for it).
+        (ADDRESS_BINDING, BUFFER | GLOBAL) => (Vk::STORAGE_BUFFER, 1),
         _ => return None,
     })
 }
@@ -227,7 +233,7 @@ fn user_mask(count: u32, first: u32, width: u32) -> Result<u32, &'static str> {
 pub(super) fn mode_clause(t: &Translated) -> Option<&'static str> {
     let spec = &t.spec;
     if spec.batched { return Some("spec_batched"); }
-    if spec.addresses { return Some("spec_addresses"); }
+    if spec.addresses && !spec.bindless { return Some("spec_addresses"); }
     if spec.gpu_loads != 0 { return Some("spec_gpu_loads"); }
     if spec.gpu_res != 0 { return Some("spec_gpu_res"); }
     if spec.sgpr_ubo > 3 { return Some("spec_sgpr_ubo_over_3"); }
@@ -246,6 +252,7 @@ pub(super) fn mode_clause(t: &Translated) -> Option<&'static str> {
         BindingKind::Gds => Some("binding_gds"),
         BindingKind::Debug => Some("binding_debug"),
         BindingKind::LodStats => Some("binding_lod_stats"),
+        BindingKind::Address(_) if spec.addresses && spec.bindless => None,
         BindingKind::Address(_) => Some("binding_address"),
         BindingKind::Marks => Some("binding_marks"),
         BindingKind::SgprData | BindingKind::SgprUniform => Some("binding_sgpr_twice"),
@@ -266,6 +273,8 @@ pub(in crate::gpu) enum BindingClass {
     /// An image table of a bindless stage: `res` is its plan resource index, `slot` the binding of the bindless
     /// array its entries are elements of.
     ImageTable,
+    /// A buffer read through its device address (a `dyn_buffers` stage): no descriptor slot.
+    Address,
     Other,
 }
 
@@ -279,22 +288,23 @@ pub(super) fn binding_rows(rows: &[RecipeRow]) -> Vec<(u32, u32, BindingClass)> 
         WATCHDOG => BindingClass::Watchdog,
         STORAGE_IMAGE => BindingClass::StorageImage,
         IMAGE_TABLE_BINDING => BindingClass::ImageTable,
+        ADDRESS_BINDING => BindingClass::Address,
         _ => BindingClass::Other,
     })).collect()
 }
 
 /// What a compute dispatch needs of a stored program's recipe (lane G's `ComputeSlots`): the SGPR block's slot, and
-/// each Binding row as (descriptor slot, resource index, the reason a dispatch cannot fill it). None when the rows
-/// have no Sgpr row.
-pub(super) fn dispatch_slots(rows: &[RecipeRow]) -> Option<(u32, Vec<(u32, u32, Option<&'static str>)>)> {
+/// each Binding row as (descriptor slot, resource index, the reason a dispatch cannot fill it, whether it is read by address).
+/// None when the rows have no Sgpr row.
+pub(super) fn dispatch_slots(rows: &[RecipeRow]) -> Option<(u32, Vec<(u32, u32, Option<&'static str>, bool)>)> {
     let sgpr = rows.iter().find(|row| row.op == RecipeOp::Sgpr)?.a;
     let list = rows.iter().filter(|row| row.op == RecipeOp::Binding).map(|row| (row.a, row.b, match row.flags {
-        STORAGE_BUFFER | SAMPLED_IMAGE | STORAGE_IMAGE | SAMPLE | IMAGE_TABLE_BINDING => None,
+        STORAGE_BUFFER | SAMPLED_IMAGE | STORAGE_IMAGE | SAMPLE | IMAGE_TABLE_BINDING | ADDRESS_BINDING => None,
         IMAGE_ALT => Some("image_alt"),
         IMAGE_MIPS => Some("storage_mips"),
         COMPARE_SAMPLE => Some("compare_sampler"),
         _ => Some("binding_unknown"),
-    })).collect();
+    }, row.flags == ADDRESS_BINDING)).collect();
     Some((sgpr, list))
 }
 
@@ -366,6 +376,7 @@ pub(super) fn project(t: &Translated, record: &StageRecord, layout: &[Binding]) 
             BindingKind::Sampler(i) => (SAMPLE, i, 1),
             BindingKind::CompareSampler(i) => (COMPARE_SAMPLE, i, 1),
             BindingKind::ImageArray(i) if table_form(spec) => (IMAGE_TABLE_BINDING, i, 1),
+            BindingKind::Address(i) if spec.addresses && spec.bindless => (ADDRESS_BINDING, i, 1),
             _ => return Err(MODE),
         };
         if index >= plan.resources.len() { return Err(INVALID); }
@@ -474,7 +485,10 @@ pub(super) fn validate(rows: &[RecipeRow], spec: &Spec, record: &StageRecord, la
                 let (ty, count) = binding_type(flags, kind).ok_or(MODE)?;
                 if c != count { return Err(LAYOUT); }
                 if flags == IMAGE_TABLE_BINDING && !table_form(spec) { return Err(MODE); }
-                if spec.bindless && flags != STORAGE_BUFFER && flags != IMAGE_MIPS {
+                if flags == ADDRESS_BINDING {
+                    // No descriptor: the layout has no row for it, and it exists only where the stage reads buffers by address.
+                    if !(spec.addresses && spec.bindless) { return Err(MODE); }
+                } else if spec.bindless && flags != STORAGE_BUFFER && flags != IMAGE_MIPS {
                     // An element of the bindless set: `a` is its array's binding there, of the descriptor type the kind
                     // names, and the program's own layout has no row for it.
                     let want = match ty { vk::DescriptorType::SAMPLER => 0, vk::DescriptorType::SAMPLED_IMAGE => 1, _ => 2 };

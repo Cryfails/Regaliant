@@ -30,11 +30,21 @@ pub fn default_folders(save: &Path) -> Option<(PathBuf, PathBuf)> {
     (store.is_dir() && input.is_dir()).then_some((store, input))
 }
 
+/// The shared store of the same layout (`<perf-runs>/m1-store/shared`) and the key list of a saved frame
+/// (`shared/saves/<name>.keys`, `name` the save folder's name), if the save has one.
+pub fn shared_folders(save: &Path) -> Option<(PathBuf, String)> {
+    let name = save.file_name()?.to_str()?;
+    let root = save.parent()?.parent()?.join("m1-store").join("shared");
+    root.join("saves").join(format!("{name}.keys")).is_file().then(|| (root, name.to_owned()))
+}
+
 /// The loaded store. One per process (the loader's folders are configured once).
 pub struct SavedStore {
     store: NativeStore,
     compute: ComputeIndex,
-    found: Mutex<BTreeMap<(u64, Option<u64>, Option<u8>), Result<Arc<GraphicsProgram>, &'static str>>>,
+    /// The draws carry the shared store's key (`GraphicsKey::key`) and are looked up by it.
+    shared: bool,
+    found: Mutex<BTreeMap<(u64, Option<u64>, Option<u8>, Option<u64>), Result<Arc<GraphicsProgram>, &'static str>>>,
 }
 
 fn kind_of(c: BindingClass) -> Option<BindKind> {
@@ -66,7 +76,17 @@ impl SavedStore {
         let store = NativeStore::load(c).ok_or("the native store did not load (the shader-object device is not up)")?;
         let (compute, report) = startup::load_saved_compute(c)?;
         println!("native store: {} compute programs loaded, {} failed to load", report.loaded, report.failed.len());
-        Ok(SavedStore { store, compute, found: Mutex::new(BTreeMap::new()) })
+        Ok(SavedStore { store, compute, shared: false, found: Mutex::new(BTreeMap::new()) })
+    }
+
+    /// Loads the shared store's programs for the keys of save `name` (`shared/saves/<name>.keys`), graphics and
+    /// compute, with no compile. Vulkan is up. The draws must carry their keys (`DrawLane::live_shared`).
+    pub fn open_shared(root: &Path, name: &str) -> Result<SavedStore, String> {
+        let c = crate::gpu::vk::ctx();
+        let (store, keys) = NativeStore::load_shared(c, root, name)?;
+        let (compute, report) = startup::load_shared_compute(c, root, &keys)?;
+        println!("shared store {name}: {} graphics keys, {} compute programs loaded, {} failed to load", keys.graphics.len(), report.loaded, report.failed.len());
+        Ok(SavedStore { store, compute, shared: true, found: Mutex::new(BTreeMap::new()) })
     }
 }
 
@@ -110,11 +130,17 @@ impl ShaderStore for SavedStore {
     }
 
     fn graphics(&self, key: &GraphicsKey) -> Result<Arc<GraphicsProgram>, &'static str> {
-        let k = (key.vertex, key.pixel, key.instance_slot);
+        let k = (key.vertex, key.pixel, key.instance_slot, key.key);
         if let Some(hit) = self.found.lock().get(&k) {
             return hit.clone();
         }
-        let made = self.store.graphics_by_code(key.vertex, key.pixel, key.instance_slot).and_then(program_of).map(Arc::new);
+        let entry = match (self.shared, key.key) {
+            (true, Some(shared)) => self.store.graphics_by_key(shared, key.vertex, key.pixel, key.instance_slot),
+            // The shared store is only asked by key: a draw without one has none to give.
+            (true, None) => Err("store_miss"),
+            (false, _) => self.store.graphics_by_code(key.vertex, key.pixel, key.instance_slot),
+        };
+        let made = entry.and_then(program_of).map(Arc::new);
         self.found.lock().insert(k, made.clone());
         made
     }

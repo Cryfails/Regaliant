@@ -235,35 +235,7 @@ impl SavedInput {
 
     /// `add`, with whether the stages' descriptors fit a push layout asked of `push_fits` (the device's limit).
     fn add_with(&mut self, push_fits: fn(&[&Prepared]) -> bool, at: u64, prim: u32, vs: Stage, ps: Option<Stage>, ctx: &dyn Fn(u32) -> u32, instance_slot: Option<u8>) -> Result<Made, &'static str> {
-        if prim & 0x3F == RECT_LIST {
-            return Err("rect_list_gs");
-        }
-        if vs.prepared.tr.spec.base_instance_sgpr != instance_slot.map(instance_sgpr) {
-            return Err("instance_form_differs");
-        }
-        if ps.as_ref().is_some_and(|ps| ps.prepared.tr.out.bary_gs.is_some()) {
-            return Err("bary_gs");
-        }
-        let (vs_record, vs_header) = stage_record(&vs, NGG_PGM_LO)?;
-        let (mut ps_record, ps_header) = match &ps {
-            Some(ps) => {
-                let (record, read) = stage_record(ps, PS_PGM_LO)?;
-                (Some(record), read)
-            }
-            None => (None, false),
-        };
-        let mut controls = 0;
-        if let Some(record) = ps_record.as_mut().filter(|_| !vs_header && ps_header) {
-            controls = controls_from_registers(record, ctx)?;
-        }
-        let push = push_fits(&[vs.prepared].into_iter().chain(ps.as_ref().map(|ps| ps.prepared)).collect::<Vec<_>>());
-        let (flags, sgpr_pc, bindings) = crate::gpu::exec::draw::a7_layout(&vs.prepared.tr.0, ps.as_ref().map(|ps| &*ps.prepared.tr.0), push);
-        let program = Program {
-            vs: vs_record, ps: ps_record, push, sgpr_pc, flags, bindings,
-            store_ids: NativeTags::from([NativeTag::Unformed(Unformed::SavedFrame)]),
-        };
-        // The record must encode (its own validation) before it is offered to the builder.
-        program.encode().map_err(|_| "program_record_invalid")?;
+        let (program, vs_header, ps_header, controls, push) = record_of(push_fits, prim, &vs, ps.as_ref(), ctx, instance_slot)?;
         let id = program.id();
         let family = Family(at, 0);
         let row = PairRow {
@@ -301,6 +273,12 @@ impl SavedInput {
     }
 }
 
+/// The translator's user SGPR that takes the start instance for header slot `slot` (`Spec::base_instance_sgpr`):
+/// the user data starts at s8.
+pub(crate) fn instance_sgpr(slot: u8) -> u16 {
+    8 + u16::from(slot)
+}
+
 /// The compute shapes of a saved frame (lane F2): one per (registered program, wave size, resource facts)
 /// its dispatches ran with, written as `compute/<id>.a7cd` beside the graphics input. The lowering and the
 /// device build are `store::compute` and `store::computevk`; nothing is lowered here.
@@ -333,10 +311,60 @@ impl SavedCompute {
     }
 }
 
-/// The translator's user SGPR that takes the start instance for header slot `slot` (`Spec::base_instance_sgpr`):
-/// the user data starts at s8.
-pub(crate) fn instance_sgpr(slot: u8) -> u16 {
-    8 + u16::from(slot)
+/// The record a draw's stages make (what `SavedInput::add` keeps): the program, whether each stage's header was read,
+/// how many pixel input controls came from the draw's registers, and whether the descriptors fit a push layout.
+/// Nothing is kept here. Err: the draw has no native record, by name.
+fn record_of(
+    push_fits: fn(&[&Prepared]) -> bool, prim: u32, vs: &Stage, ps: Option<&Stage>, ctx: &dyn Fn(u32) -> u32, instance_slot: Option<u8>,
+) -> Result<(Program, bool, bool, usize, bool), &'static str> {
+    if prim & 0x3F == RECT_LIST {
+        return Err("rect_list_gs");
+    }
+    if vs.prepared.tr.spec.base_instance_sgpr != instance_slot.map(instance_sgpr) {
+        return Err("instance_form_differs");
+    }
+    if ps.is_some_and(|ps| ps.prepared.tr.out.bary_gs.is_some()) {
+        return Err("bary_gs");
+    }
+    let (vs_record, vs_header) = stage_record(vs, NGG_PGM_LO)?;
+    let (mut ps_record, ps_header) = match ps {
+        Some(ps) => {
+            let (record, read) = stage_record(ps, PS_PGM_LO)?;
+            (Some(record), read)
+        }
+        None => (None, false),
+    };
+    let mut controls = 0;
+    if let Some(record) = ps_record.as_mut().filter(|_| !vs_header && ps_header) {
+        controls = controls_from_registers(record, ctx)?;
+    }
+    let push = push_fits(&[vs.prepared].into_iter().chain(ps.map(|ps| ps.prepared)).collect::<Vec<_>>());
+    let (flags, sgpr_pc, bindings) = crate::gpu::exec::draw::a7_layout(&vs.prepared.tr.0, ps.map(|ps| &*ps.prepared.tr.0), push);
+    let program = Program {
+        vs: vs_record, ps: ps_record, push, sgpr_pc, flags, bindings,
+        store_ids: NativeTags::from([NativeTag::Unformed(Unformed::SavedFrame)]),
+    };
+    // The record must encode (its own validation) before it is offered to the builder.
+    program.encode().map_err(|_| "program_record_invalid")?;
+    Ok((program, vs_header, ps_header, controls, push))
+}
+
+/// The shared store's key of the pair a draw's stages make (`shared::SharedKey`), for a lookup: the record `add`
+/// makes, made canonical as the build makes it, without keeping anything. Err is the name the lookup answers: a pair
+/// with no record is `store_miss` (as in a store built from the saved frame), a record the build cannot make
+/// canonical is refused by the name `startup` gives it.
+pub(crate) fn shared_key(prim: u32, vs: Stage, ps: Option<Stage>, ctx: &dyn Fn(u32) -> u32, instance_slot: Option<u8>) -> Result<u64, &'static str> {
+    shared_key_with(crate::gpu::exec::push_fits, prim, &vs, ps.as_ref(), ctx, instance_slot)
+}
+
+fn shared_key_with(
+    push_fits: fn(&[&Prepared]) -> bool, prim: u32, vs: &Stage, ps: Option<&Stage>, ctx: &dyn Fn(u32) -> u32, instance_slot: Option<u8>,
+) -> Result<u64, &'static str> {
+    let (program, ..) = record_of(push_fits, prim, vs, ps, ctx, instance_slot).map_err(|_| "store_miss")?;
+    let canon = super::tool::canonical_program(program).map_err(|reason| {
+        if reason == super::tool::PIXEL_INPUT_CONTROL { super::tool::PIXEL_INPUT_CONTROL } else { "annotation_differs" }
+    })?;
+    super::shared::SharedKey::of(&canon).map(|key| key.0).map_err(|_| "shader_control_differs")
 }
 
 /// The pair record id of two stages the way a draw would give it, for a lookup: the same record

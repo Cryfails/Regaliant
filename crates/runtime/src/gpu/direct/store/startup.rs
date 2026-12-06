@@ -14,7 +14,7 @@ use crate::gpu::native_pass::direct::shaders::{GraphicsShaders, Interface, Spirv
 use crate::gpu::{shaders::{self, Prepared}, vk as runtime_vk};
 use rdna::translate::Spec;
 use ash::vk;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
@@ -64,6 +64,15 @@ pub(in crate::gpu) fn load_saved_compute(c: &runtime_vk::Ctx) -> Result<(super::
     let d = c.direct.as_ref().ok_or("VK_EXT_shader_object is unavailable")?;
     let folder = Folder::new(&paths.store, &Identity::query(c))?;
     super::computevk::load(c, d, &folder, &paths.store)
+}
+
+/// The shared store's compute programs for the keys of a save (`shared`): their records and driver binaries, loaded with no compile.
+pub(in crate::gpu) fn load_shared_compute(
+    c: &runtime_vk::Ctx, shared_root: &Path, keys: &super::shared::KeyList,
+) -> Result<(super::compute::ComputeIndex, super::computevk::LoadReport), String> {
+    let d = c.direct.as_ref().ok_or("VK_EXT_shader_object is unavailable")?;
+    let root = super::shared::SharedRoot::open(shared_root, &Identity::query(c), false)?;
+    super::computevk::load_shared(c, d, &root, &keys.compute)
 }
 
 /// The saved-frame replay's store (`native_frame::savedstore`): the store root and the capture folder it was built
@@ -320,6 +329,10 @@ pub(in crate::gpu) struct NativeStore {
     /// start-instance SGPR (`Spec::base_instance_sgpr`: the form it was built in; the saved-frame replay finds a pair
     /// by them). Only records whose capture could be read are here.
     refused: BTreeMap<(u64, Option<u64>, Option<u16>), &'static str>,
+    /// The shared store (`shared`): why a key of the save's list has no pair, by the key (the name a lookup answers).
+    key_refused: BTreeMap<u64, &'static str>,
+    /// The keys two builds of the shared store disagreed on (`store_key_conflict`).
+    conflicts: BTreeSet<u64>,
 }
 
 /// What the saved-frame replay needs of a loaded pair: the objects, and the resources each stage binds.
@@ -615,17 +628,103 @@ impl NativeStore {
             (None, _) => return Err(self.refused.get(&(vs, ps, form)).copied().unwrap_or("store_miss")),
             (Some(_), Some(_)) => return Err("store_pair_ambiguous"),
         };
+        Ok(self.entry_of(ready))
+    }
+
+    /// The shared store's pair for `key` (`shared::SharedKey`, computed from the draw's canonical record), the
+    /// code hashes and form of the draw's stages being what the entry must agree with. A key two builds
+    /// disagreed on is `store_key_conflict`; an entry of other code or form is `store_key_mismatch` (never an
+    /// answer); a key the build refused answers the name it stored; a key with nothing is `store_miss`.
+    pub(in crate::gpu) fn graphics_by_key(&self, key: u64, vs: u64, ps: Option<u64>, instance_slot: Option<u8>) -> Result<GraphicsEntry, &'static str> {
+        if self.conflicts.contains(&key) {
+            return Err(super::shared::STORE_KEY_CONFLICT);
+        }
+        let form = instance_slot.map(|slot| 8 + u16::from(slot));
+        match self.programs.get(&key) {
+            Some(ready) if ready.vs_key.code_hash == vs && ready.ps_key.map(|k| k.code_hash) == ps && ready.vs_spec.base_instance_sgpr == form
+                => Ok(self.entry_of(ready)),
+            Some(_) => Err(super::shared::STORE_KEY_MISMATCH),
+            None => Err(self.key_refused.get(&key).copied().unwrap_or("store_miss")),
+        }
+    }
+
+    pub(super) fn note_conflicts(&mut self, keys: BTreeSet<u64>) {
+        self.conflicts = keys;
+    }
+
+    fn entry_of(&self, ready: &Ready) -> GraphicsEntry {
         let stage = |rows: &[RecipeRow], bits: &Option<Vec<ResourceWriteBits>>| -> Vec<StoredBinding> {
             recipe::binding_rows(rows).into_iter().map(|(slot, res, kind)| StoredBinding {
                 slot, res, kind,
                 written: bits.as_ref().and_then(|b| b.get(res as usize)).is_some_and(|b| b.written),
             }).collect()
         };
-        Ok(GraphicsEntry {
+        GraphicsEntry {
             objects: ready.prepared,
             vertex: stage(ready.vs_recipe.rows(&self.recipes), &ready.vs_write_bits),
             pixel: ready.ps_recipe.map(|r| stage(r.rows(&self.recipes), &ready.ps_write_bits)).unwrap_or_default(),
             mrt: self.mrt_classes[usize::from(ready.handle)],
+        }
+    }
+
+    /// The shared store's graphics pairs for the keys of save `name` (no game, nothing compiled): each key's
+    /// entry is read and loaded as a per-save record is (`load_record`), or its stored refusal, or neither.
+    pub(in crate::gpu) fn load_shared(c: &runtime_vk::Ctx, shared_root: &Path, name: &str) -> Result<(NativeStore, super::shared::KeyList), String> {
+        use super::shared::{KeyList, SharedRoot};
+        let d = c.direct.as_ref().ok_or("VK_EXT_shader_object is unavailable")?;
+        let start = Instant::now();
+        let root = SharedRoot::open(shared_root, &Identity::query(c), false)?;
+        let keys = KeyList::read(shared_root, name)?;
+        if keys.graphics.is_empty() && keys.compute.is_empty() {
+            return Err(format!("the shared store has no key list for {name}"));
+        }
+        let mut store = Self::default();
+        store.note_conflicts(root.conflict_keys()?);
+        let (mut incompatible, mut missing) = (0, 0);
+        for &key in &keys.graphics {
+            if let Err(why) = store.load_shared_key(c, d, &root, key, &mut incompatible, &mut missing)? {
+                store.key_refused.insert(key, why);
+            }
+        }
+        store.p7 = P7StoreLoad::validated(super::BINARY_MAGIC, &store.lowered);
+        let lowered = store.lowered.iter().filter(|result| result.is_ok()).count();
+        crate::info!("NATIVE SHARED keys={} loaded={} refused={} conflicts={} incompatible={incompatible} missing={missing} lowered={lowered} us={}",
+            keys.graphics.len(), store.programs.len(), store.key_refused.len(), store.conflicts.len(), start.elapsed().as_micros());
+        let _ = super::super::sgpr_witness::enabled();
+        Ok((store, keys))
+    }
+
+    /// One key of a save's list: Ok(Ok) loaded (or left to the lookup: a conflict, an absent key), Ok(Err(name)) refused.
+    fn load_shared_key(
+        &mut self, c: &runtime_vk::Ctx, d: &Device, root: &super::shared::SharedRoot, key: u64,
+        incompatible: &mut u64, missing: &mut u64,
+    ) -> Result<Result<(), &'static str>, String> {
+        if self.conflicts.contains(&key) {
+            return Ok(Ok(()));
+        }
+        if !root.has_entry(key) {
+            return Ok(match root.refusal(key)? {
+                Some(why) => Err(super::shared::intern(&why)),
+                None => Ok(()),
+            });
+        }
+        let folder = root.entry_folder(key)?;
+        let program = match super::read_limited(&super::child(&folder.dir, "record.a7p")?, super::MAX_PROGRAM_BYTES)
+            .map_err(|e| e.to_string()).and_then(|bytes| super::Program::decode(&bytes))
+        {
+            Ok(program) => program,
+            Err(_) => return Ok(Err(Poison::Unavailable.label())),
+        };
+        let index = match folder.modules(key, &[], program.ps.is_some()) {
+            Ok(index) => index,
+            Err(error) => return Ok(Err(refusal_name(load_refusal(error, key, incompatible, missing), &program))),
+        };
+        if !index.accepts(&program) {
+            return Ok(Err(Poison::Annotation.label()));
+        }
+        Ok(match self.load_record(c, d, &folder, key, key, &program, index.modules, incompatible, missing)? {
+            Ok(_) => Ok(()),
+            Err(poison) => Err(refusal_name(poison, &program)),
         })
     }
 
@@ -739,6 +838,12 @@ fn refusal_name(poison: Poison, program: &super::Program) -> &'static str {
         }
     }
     poison.label()
+}
+
+/// The name a record the build could not make files for is refused by, as the per-save loader gives it
+/// (the clause of the recipe's mode check the stage fails, else `recipe_unavailable`).
+pub(super) fn missing_recipe_name(program: &super::Program) -> &'static str {
+    refusal_name(Poison::MissingRecipe, program)
 }
 
 fn load_refusal(error: ReloadError, captured: u64, incompatible: &mut u64, missing: &mut u64) -> Poison {
@@ -1089,6 +1194,37 @@ mod tests {
         refused.refused.insert((code, None, None), "pixel_input_control");
         assert_eq!(generation(&refused, None), Err("pixel_input_control"));
         assert_eq!(generation(&refused, Some(2)), Err("recipe_differs"));
+    }
+
+    #[test]
+    fn a_keyed_lookup_answers_only_the_entry_of_its_key_code_and_form() {
+        let code = super::super::tests::sample().vs.code_hash;
+        let generation = |store: &NativeStore, key, vs, slot| store.graphics_by_key(key, vs, None, slot).map(|e| e.objects.layout_generation);
+        // The keys do not need to be told apart by code hash and form (the key holds the form), so the two forms
+        // of one code are two keys, and each lookup finds its own whatever else is loaded.
+        let mut store = NativeStore::default();
+        loaded_in_form(&mut store, 0xA, None, 11);
+        loaded_in_form(&mut store, 0xB, Some(10), 22);
+        assert_eq!(generation(&store, 0xA, code, None), Ok(11));
+        assert_eq!(generation(&store, 0xB, code, Some(2)), Ok(22));
+        // An entry of other code or another form is never the answer: it is a named mismatch, not a hit.
+        assert_eq!(generation(&store, 0xA, code, Some(2)), Err("store_key_mismatch"));
+        assert_eq!(generation(&store, 0xB, code, None), Err("store_key_mismatch"));
+        assert_eq!(generation(&store, 0xA, code ^ 1, None), Err("store_key_mismatch"));
+        assert_eq!(store.graphics_by_key(0xA, code, Some(1), None).err(), Some("store_key_mismatch"));
+        // Two entries of one code and form are no longer ambiguous: the key tells them apart.
+        loaded_in_form(&mut store, 0xC, None, 33);
+        assert_eq!(store.graphics_by_code(code, None, None).err(), Some("store_pair_ambiguous"));
+        assert_eq!(generation(&store, 0xA, code, None), Ok(11));
+        assert_eq!(generation(&store, 0xC, code, None), Ok(33));
+        // Nothing loaded for the key: a miss, or the name its build was refused by; a conflict outranks both.
+        assert_eq!(generation(&store, 0xD, code, None), Err("store_miss"));
+        store.key_refused.insert(0xD, "recipe_unsupported_mode:binding_watchdog");
+        assert_eq!(generation(&store, 0xD, code, None), Err("recipe_unsupported_mode:binding_watchdog"));
+        store.note_conflicts(BTreeSet::from([0xA, 0xD]));
+        assert_eq!(generation(&store, 0xA, code, None), Err("store_key_conflict"));
+        assert_eq!(generation(&store, 0xD, code, None), Err("store_key_conflict"));
+        assert_eq!(generation(&store, 0xC, code, None), Ok(33));
     }
 
     fn p7_capture(export: u8, instructions: &[u32]) -> super::super::Program {

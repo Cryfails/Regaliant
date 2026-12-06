@@ -232,6 +232,12 @@ pub struct StagePair {
     /// The address of the vertex stage's shader object header (`census::locate_header`), None when the stage has none
     /// next to its code or the source of the stages has no guest memory behind it.
     pub header: Option<u64>,
+    /// The shared store's key of the pair in the plain form (`store::shared::SharedKey`), or the name the pair is
+    /// refused by without one (None: the replay does not use the shared store).
+    pub key: Option<Result<u64, &'static str>>,
+    /// The same key of the base-instance form of the vertex stage, with the slot `instance` names: what an indirect
+    /// draw is looked up by. None when the replay does not use the shared store or `instance` names no slot.
+    pub key_indirect: Option<Result<u64, &'static str>>,
 }
 
 impl StagePair {
@@ -314,23 +320,71 @@ pub struct OldStages {
     /// The text of the last failure (the refusal name stays `stage_prepare_failed`).
     pub last_error: Option<String>,
     /// Stage addresses whose shader object was registered (see `register`), with the start-instance slot of the
-    /// header found next to the code.
-    registered: std::collections::HashMap<u64, (Instance, Option<u64>)>,
+    /// shader object found next to the code and its address and stage kind.
+    registered: std::collections::HashMap<u64, (Instance, Option<(u64, u8)>)>,
+    /// The replay uses the shared store: each draw gets its keys (`StagePair::key`, `StagePair::key_indirect`).
+    pub shared_keys: bool,
+    /// The keys made so far, by everything the key is made from (a frame has hundreds of distinct combinations
+    /// over thousands of draws).
+    keys: std::collections::HashMap<KeyInputs, Result<u64, &'static str>>,
+}
+
+/// What a draw's shared key is made from besides the stages' code and headers: the translations, the shader objects,
+/// the rect-list bit, the vertex form, and the registers `fromsave` reads for the pixel inputs (SPI_PS_IN_CONTROL and
+/// the controls it counts).
+#[derive(PartialEq, Eq, Hash)]
+struct KeyInputs {
+    rect_list: bool,
+    instance_slot: Option<u8>,
+    vertex: (u64, u64, Option<u64>),
+    pixel: Option<(u64, u64, Option<u64>)>,
+    in_control: u32,
+    controls: Vec<u32>,
 }
 
 impl OldStages {
+    /// The draw's shared key, from the stages it prepared and the shader objects found beside their code.
+    fn shared_key(&mut self, regs: &Regs, vs: &Prepared, ps: Option<&Prepared>, vs_header: Option<(u64, u8)>, ps_header: Option<(u64, u8)>, instance_slot: Option<u8>) -> Result<u64, &'static str> {
+        use crate::gpu::native_pass::direct::store::fromsave::{self, Stage};
+        // A shader object of another stage kind beside the code would be a different program: it has no record.
+        if vs_header.is_some_and(|(_, kind)| kind != 2) || ps_header.is_some_and(|(_, kind)| kind != 1) {
+            return Err("store_miss");
+        }
+        let unset = |v: u32| if v == super::census::UNSET { 0 } else { v };
+        let ctx = |index: u32| unset(regs.ctx.get(index as usize).copied().unwrap_or(0));
+        let prim = regs.uc.get(0x242).copied().unwrap_or(0);
+        let in_control = ctx(0x1b6);
+        let inputs = KeyInputs {
+            rect_list: prim & 0x3F == 0x11,
+            instance_slot,
+            vertex: (vs.code_hash, vs.tr.key, vs_header.map(|h| h.0)),
+            pixel: ps.map(|p| (p.code_hash, p.tr.key, ps_header.map(|h| h.0))),
+            in_control,
+            controls: (0..(in_control & 0x3f).min(32)).map(|i| ctx(0x191 + i)).collect(),
+        };
+        if let Some(found) = self.keys.get(&inputs) {
+            return *found;
+        }
+        let made = fromsave::shared_key(
+            prim, Stage { prepared: vs, header: vs_header.map(|h| h.0) },
+            ps.map(|prepared| Stage { prepared, header: ps_header.map(|h| h.0) }), &ctx, instance_slot,
+        );
+        self.keys.insert(inputs, made);
+        made
+    }
+
     /// Registers the shader object laid out after a stage's code, as the game's own registration did and as the
     /// store input's walk did (`census::locate_header`): the program's size is then the registered one, which is
     /// what the stage's code hash covers (and so what the store's `GraphicsKey` holds). A stage without a header
     /// next to its code (the eboot's) stays unregistered.
-    fn register(&mut self, addr: u64) -> (Instance, Option<u64>) {
+    fn register(&mut self, addr: u64) -> (Instance, Option<(u64, u8)>) {
         if addr == 0 {
             return (Instance::Unread, None);
         }
         *self.registered.entry(addr).or_insert_with(|| match super::census::locate_header(addr) {
             Some((h, kind, _)) => {
                 let rd = |a: u64| -> Option<u32> { crate::mem::readable(a, 4).then(|| unsafe { std::ptr::read_unaligned(a as *const u32) }) };
-                (instance_of_header(h, kind, &rd), Some(h))
+                (instance_of_header(h, kind, &rd), Some((h, kind)))
             }
             None => (Instance::Unread, None),
         })
@@ -340,15 +394,34 @@ impl OldStages {
 impl Stages for OldStages {
     fn prepare(&mut self, regs: &Regs) -> Result<StagePair, &'static str> {
         let view = RegView(regs);
-        let (instance, header) = self.register(shaders::ngg_addr_of(&view));
-        self.register(shaders::ps_addr_of(&view));
+        let (instance, vs_header) = self.register(shaders::ngg_addr_of(&view));
+        let (_, ps_header) = self.register(shaders::ps_addr_of(&view));
         let mut fail = |e: String| {
             self.last_error = Some(e);
             refusal::STAGE_PREPARE_FAILED
         };
         let vs = shaders::prepare_ngg(&view).map_err(&mut fail)?;
         let ps = if shaders::ps_addr_of(&view) != 0 { Some(shaders::prepare_ps(&view).map_err(&mut fail)?) } else { None };
-        Ok(StagePair { vertex: StageIo::of(&vs), pixel: ps.as_ref().map(StageIo::of), instance, header })
+        let (key, key_indirect) = if self.shared_keys {
+            let plain = self.shared_key(regs, &vs, ps.as_ref(), vs_header, ps_header, None);
+            // An indirect draw asks for the base-instance form of the vertex stage (the slot its header names).
+            let indirect = match instance {
+                Instance::Slot(slot) => Some(match shaders::with_base_instance(u16::from(slot), || shaders::prepare_ngg(&view)) {
+                    Ok(based) => self.shared_key(regs, &based, ps.as_ref(), vs_header, ps_header, Some(slot)),
+                    Err(e) => {
+                        self.last_error = Some(e);
+                        Err(refusal::STAGE_PREPARE_FAILED)
+                    }
+                }),
+                Instance::NoSlot | Instance::Unread => None,
+            };
+            (Some(plain), indirect)
+        } else {
+            (None, None)
+        };
+        Ok(StagePair {
+            vertex: StageIo::of(&vs), pixel: ps.as_ref().map(StageIo::of), instance, header: vs_header.map(|h| h.0), key, key_indirect,
+        })
     }
 }
 
@@ -945,6 +1018,11 @@ impl DrawLane {
         Ok(DrawLane::new(Box::new(VkDraw::new()?), Box::new(OldStages::default())))
     }
 
+    /// `live`, with each draw's shared-store key made (the replay's store is the shared one).
+    pub fn live_shared() -> Result<DrawLane, String> {
+        Ok(DrawLane::new(Box::new(VkDraw::new()?), Box::new(OldStages { shared_keys: true, ..OldStages::default() })))
+    }
+
     /// Whether a rendering instance is open (tests).
     pub fn is_open(&self) -> bool {
         self.group.is_some()
@@ -1182,7 +1260,16 @@ impl DrawLane {
                 return Err(Skip { area, ..Skip::of(name) });
             }
         };
-        let key = GraphicsKey { vertex: pair.vertex.code_hash, pixel: pair.pixel.as_ref().map(|p| p.code_hash), instance_slot };
+        // The shared store is asked by the key of the form the draw needs; a pair the key could not be made for is refused by its name.
+        let shared = match if instance_slot.is_some() { pair.key_indirect } else { pair.key } {
+            Some(Err(name)) => {
+                let area = targets::decode(regs, sel).ok().and_then(|(t, f)| area_of(regs, &t, &f, sel, indexed));
+                return Err(Skip { area, ..Skip::of(name) });
+            }
+            Some(Ok(key)) => Some(key),
+            None => None,
+        };
+        let key = GraphicsKey { vertex: pair.vertex.code_hash, pixel: pair.pixel.as_ref().map(|p| p.code_hash), instance_slot, key: shared };
         let program = cx.shaders.graphics(&key)?;
         let (tgt, facts) = targets::decode(regs, sel)?;
         match self.draw_checked(c, cx, pair, &program, &tgt, &facts, sel, &issue) {

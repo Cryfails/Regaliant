@@ -84,7 +84,7 @@ struct FakeStages(Rc<RefCell<Option<Result<(StageIo, Option<StageIo>), &'static 
 impl Stages for FakeStages {
     fn prepare(&mut self, _regs: &Regs) -> Result<StagePair, &'static str> {
         match self.0.borrow().clone().expect("a stage script") {
-            Ok((vertex, pixel)) => Ok(StagePair { vertex, pixel, instance: self.1.get(), header: None }),
+            Ok((vertex, pixel)) => Ok(StagePair { vertex, pixel, instance: self.1.get(), header: None, key: None, key_indirect: None }),
             Err(e) => Err(e),
         }
     }

@@ -1464,6 +1464,26 @@ mod tests {
     }
 
     #[test]
+    fn records_that_differ_only_in_a_header_register_the_translation_never_reads_are_one_program_to_the_lookup() {
+        let a = lower(&loop_capture(), true, Some(&[buffer(20, 4), buffer(20, 4)])).ok().unwrap();
+        // The game's own header held another value of a user-data register: another record id, the same program.
+        let mut other = a.program.clone();
+        other.cs.header[0x1c] += 1;
+        other.cs.header.extend_from_slice(&0x22a_u32.to_le_bytes());
+        other.cs.header.extend_from_slice(&0xfe37_42e4_u32.to_le_bytes());
+        assert_ne!(other.id(), a.program.id());
+        let mut index = ComputeIndex::new();
+        index.insert(&a.program, &a.resources).unwrap();
+        index.insert(&other, &a.resources).unwrap();
+        let id = ComputeId { cs: std::num::NonZeroU64::new(a.program.cs.code_hash).unwrap(), spec: contract::ComputeSpec { wave64: true } };
+        assert_eq!(index.facts(&id).unwrap().program_id, a.program.id());
+        // A third record whose resource facts differ makes the lookup ambiguous again: nothing is loosened.
+        let b = lower(&loop_capture(), true, Some(&[buffer(20, 4), buffer(21, 4)])).ok().unwrap();
+        index.insert(&b.program, &b.resources).unwrap();
+        assert_eq!(index.facts(&id).err(), Some(lookup::STORE_SPEC_AMBIGUOUS));
+    }
+
+    #[test]
     fn a_program_without_a_shader_object_is_built_from_its_dispatch_registers_and_says_so() {
         let cap = ComputeCapture::from_dispatch_registers(&EBOOT_CODE, 0x90, [64, 1, 1]).unwrap();
         assert!(cap.from_registers);

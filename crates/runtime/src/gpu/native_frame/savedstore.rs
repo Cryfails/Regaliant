@@ -8,11 +8,12 @@
 //! A draw's pair is found by the code hashes of its two stages (`GraphicsKey`, the old core's `Prepared::code_hash`),
 //! which the capture records carry (the saved frame's records have no formed shader store id). A pair that is not
 //! in the store is refused by the name the loader gave the record (`pixel_input_control`,
-//! `recipe_unsupported_mode:<clause>`, ...), else `store_miss`. Compute programs have no native form yet (lane G):
-//! every compute lookup is `store_miss`.
+//! `recipe_unsupported_mode:<clause>`, ...), else `store_miss`. Compute programs come from the store's `compute` folder (lane F2: records and driver binaries,
+//! loaded with no compile); a program not in it is `store_miss`, one the build refused is not in it.
 
-use super::compute::{BindKind, ComputeId, ComputeStore, CsBinding, CsProgram, NoComputeStore};
+use super::compute::{BindKind, ComputeId, ComputeSlotSource, ComputeSlots, ComputeStore, CsBinding, CsProgram};
 use super::issue::seam::{GfxStage, GraphicsKey, GraphicsProgram, ShaderStore};
+use crate::gpu::native_pass::direct::store::compute::ComputeIndex;
 use crate::gpu::native_pass::direct::store::startup::{self, BindingClass, GraphicsEntry, NativeStore, StoredBinding};
 use parking_lot::Mutex;
 use std::collections::BTreeMap;
@@ -31,6 +32,7 @@ pub fn default_folders(save: &Path) -> Option<(PathBuf, PathBuf)> {
 /// The loaded store. One per process (the loader's folders are configured once).
 pub struct SavedStore {
     store: NativeStore,
+    compute: ComputeIndex,
     found: Mutex<BTreeMap<(u64, Option<u64>), Result<Arc<GraphicsProgram>, &'static str>>>,
 }
 
@@ -61,13 +63,27 @@ impl SavedStore {
         startup::configure_saved(store, input)?;
         let c = crate::gpu::vk::ctx();
         let store = NativeStore::load(c).ok_or("the native store did not load (the shader-object device is not up)")?;
-        Ok(SavedStore { store, found: Mutex::new(BTreeMap::new()) })
+        let (compute, report) = startup::load_saved_compute(c)?;
+        println!("native store: {} compute programs loaded, {} failed to load", report.loaded, report.failed.len());
+        Ok(SavedStore { store, compute, found: Mutex::new(BTreeMap::new()) })
     }
 }
 
 impl ComputeStore for SavedStore {
     fn compute(&self, id: &ComputeId) -> Result<CsProgram, &'static str> {
-        NoComputeStore.compute(id)
+        self.compute.compute(id)
+    }
+}
+
+impl ComputeSlotSource for SavedStore {
+    fn slots(&self, id: &ComputeId) -> Result<ComputeSlots, &'static str> {
+        self.compute.slots(id)
+    }
+}
+
+impl ComputeSlotSource for Arc<SavedStore> {
+    fn slots(&self, id: &ComputeId) -> Result<ComputeSlots, &'static str> {
+        (**self).slots(id)
     }
 }
 
@@ -81,9 +97,17 @@ impl ShaderStore for Arc<SavedStore> {
     fn graphics(&self, key: &GraphicsKey) -> Result<Arc<GraphicsProgram>, &'static str> {
         (**self).graphics(key)
     }
+
+    fn headerless_compute(&self) -> Vec<u64> {
+        (**self).headerless_compute()
+    }
 }
 
 impl ShaderStore for SavedStore {
+    fn headerless_compute(&self) -> Vec<u64> {
+        self.compute.from_registers()
+    }
+
     fn graphics(&self, key: &GraphicsKey) -> Result<Arc<GraphicsProgram>, &'static str> {
         let k = (key.vertex, key.pixel);
         if let Some(hit) = self.found.lock().get(&k) {

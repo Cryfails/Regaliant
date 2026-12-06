@@ -252,6 +252,21 @@ pub(super) fn binding_rows(rows: &[RecipeRow]) -> Vec<(u32, u32, BindingClass)> 
     })).collect()
 }
 
+/// What a compute dispatch needs of a stored program's recipe (lane G's `ComputeSlots`): the SGPR block's slot, and
+/// each Binding row as (descriptor slot, resource index, the reason a dispatch cannot fill it). None when the rows
+/// have no Sgpr row.
+pub(super) fn dispatch_slots(rows: &[RecipeRow]) -> Option<(u32, Vec<(u32, u32, Option<&'static str>)>)> {
+    let sgpr = rows.iter().find(|row| row.op == RecipeOp::Sgpr)?.a;
+    let list = rows.iter().filter(|row| row.op == RecipeOp::Binding).map(|row| (row.a, row.b, match row.flags {
+        STORAGE_BUFFER | SAMPLED_IMAGE | STORAGE_IMAGE | SAMPLE => None,
+        IMAGE_ALT => Some("image_alt"),
+        IMAGE_MIPS => Some("storage_mips"),
+        COMPARE_SAMPLE => Some("compare_sampler"),
+        _ => Some("binding_unknown"),
+    })).collect();
+    Some((sgpr, list))
+}
+
 pub(super) fn project(t: &Translated, record: &StageRecord, layout: &[Binding]) -> Result<Vec<RecipeRow>, &'static str> {
     let spec = &t.spec;
     if !supported(spec) || t.out.batched || t.out.bary_gs.is_some() { return Err(MODE); }

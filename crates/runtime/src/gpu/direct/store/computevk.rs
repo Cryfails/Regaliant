@@ -258,7 +258,7 @@ pub(crate) fn load(c: &runtime_vk::Ctx, d: &Device, folder: &Folder, store: &Pat
         match reload(c, d, folder, program) {
             Ok(object) => {
                 report.create_us += start.elapsed().as_micros();
-                match index.insert(program, &lowered.resources) {
+                match index.insert(program, &lowered.resources).and_then(|()| index.set_recipe(program.id(), &lowered.recipe).map_err(String::from)) {
                     Ok(()) => {
                         index.set_object(program.id(), object);
                         report.loaded += 1;

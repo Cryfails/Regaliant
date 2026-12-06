@@ -275,7 +275,7 @@ impl Shared {
     pub fn new(world: World, host: Arc<FileHost>, queues: usize) -> Arc<Shared> {
         let table = world.arena.table();
         let written = world.arena.written.clone();
-        let registry = Arc::new(SavedRegistry::new(host.clone(), table.clone()));
+        let registry = Arc::new(SavedRegistry::new(host.clone(), table.clone()).with_headerless(world.shaders.headerless_compute()));
         Arc::new(Shared { world: Mutex::new(Guarded(world)), host, written, baton: Baton::new(queues), book: Arc::new(LabelBook::default()), registry })
     }
 
@@ -501,6 +501,9 @@ pub struct SavedRegistry {
     table: Arc<RunTable>,
     cache: Mutex<HashMap<u64, Lookup>>,
     next: AtomicU64,
+    /// Content hashes of programs the store holds with no shader object (eboot-resident): a program no header names
+    /// is accepted if its code hashes to one of them.
+    headerless: Vec<u64>,
 }
 
 const HEADER_MAGIC: u32 = crate::hle::libs::agc::shader::MAGIC;
@@ -508,7 +511,35 @@ const HEADER_VERSION: u32 = crate::hle::libs::agc::shader::VERSION;
 
 impl SavedRegistry {
     pub fn new(host: Arc<FileHost>, table: Arc<RunTable>) -> SavedRegistry {
-        SavedRegistry { host, table, cache: Mutex::new(HashMap::new()), next: AtomicU64::new(1) }
+        SavedRegistry { host, table, cache: Mutex::new(HashMap::new()), next: AtomicU64::new(1), headerless: Vec::new() }
+    }
+
+    pub fn with_headerless(mut self, hashes: Vec<u64>) -> SavedRegistry {
+        self.headerless = hashes;
+        self
+    }
+
+    /// A program with no header laid out after its code (the eboot's own): read as the old core reads an unregistered
+    /// program (the words from its address up to its `s_endpgm`), and taken only if its content hash is one the
+    /// store built from dispatch registers. Absent otherwise.
+    fn find_headerless(&self, code: u64) -> Lookup {
+        use super::super::compute::{content_hash, program_extent};
+        for words in [128u64, 512, 2048, 8192] {
+            if !self.table.contains(code, 4 * words) {
+                continue;
+            }
+            let w: Vec<u32> = (0..words).map(|i| self.host.rd32(code + 4 * i)).collect();
+            let Ok(n) = program_extent(&w) else { continue };
+            if n as u64 == words {
+                // No s_endpgm inside what was read: a longer read may find it.
+                continue;
+            }
+            if !self.headerless.contains(&content_hash(&w[..n])) {
+                return Lookup::Absent;
+            }
+            return Lookup::Registered { number: self.next.fetch_add(1, Ordering::Relaxed), size: 4 * n };
+        }
+        Lookup::Absent
     }
 
     /// A dword of the saved memory; None when it is outside the saved blocks (a header search never makes holes).
@@ -571,7 +602,10 @@ impl ProgramRegistry for SavedRegistry {
         if let Some(l) = self.cache.lock().get(&addr) {
             return *l;
         }
-        let l = self.find(addr);
+        let l = match self.find(addr) {
+            Lookup::Absent if !self.headerless.is_empty() => self.find_headerless(addr),
+            l => l,
+        };
         self.cache.lock().insert(addr, l);
         l
     }

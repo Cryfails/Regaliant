@@ -39,10 +39,16 @@ pub const REG_USER_DATA: u32 = 0x240;
 /// The most user-data dwords a compute program takes.
 pub const MAX_USER_SGPRS: u32 = 16;
 /// DISPATCH_INITIATOR bits the old core reads and acts on: USE_THREAD_DIMENSIONS (5) and CS_W32_EN (15).
-/// Any other set bit is refused `initiator_bits_unknown` with the bits as detail.
+/// Two more are accepted because every dispatch of the saved title frame sets exactly them (0x41, and 0x61 with
+/// USE_THREAD_DIMENSIONS) and the old core runs them without reading them: COMPUTE_SHADER_EN (0, the enable of the
+/// dispatch itself) and ORDER_MODE (6, the order the hardware launches groups in; Vulkan promises no order between
+/// groups, and no program here is proven to rely on one). Any other set bit is refused `initiator_bits_unknown`
+/// with the bits as detail.
 pub const INITIATOR_USE_THREAD_DIMENSIONS: u32 = 1 << 5;
 pub const INITIATOR_W32: u32 = 1 << 15;
-pub const INITIATOR_KNOWN: u32 = INITIATOR_USE_THREAD_DIMENSIONS | INITIATOR_W32;
+pub const INITIATOR_COMPUTE_SHADER_EN: u32 = 1;
+pub const INITIATOR_ORDER_MODE: u32 = 1 << 6;
+pub const INITIATOR_KNOWN: u32 = INITIATOR_USE_THREAD_DIMENSIONS | INITIATOR_W32 | INITIATOR_COMPUTE_SHADER_EN | INITIATOR_ORDER_MODE;
 
 /// Refusal names of the dispatch path (stable: lane T's scorer matches them).
 pub mod refusal {

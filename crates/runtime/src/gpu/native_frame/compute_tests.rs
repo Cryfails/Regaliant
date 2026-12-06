@@ -928,6 +928,20 @@ mod seam_consumer {
     }
 
     #[test]
+    fn a_program_with_a_loop_watchdog_gets_its_slot_of_the_scratch_buffer_at_its_binding() {
+        let mut t = rig(vec![]);
+        let p = hash_of(&READER);
+        let mut s = Slots::default();
+        s.0.insert(p, ComputeSlots { sgpr: 0, res: vec![slot(0, 1, raw_buffer())], watchdog: Some(7), bindings: 3 });
+        t.c = SeamCompute::new(Arc::new(s), Box::new(FakeGpu(t.gpu.clone())));
+        assert_eq!(t.dispatch(&direct_packet([1, 1, 1], 0), p, &regs_for(READER_AT, TABLE)), Verdict::Done);
+        let g = t.gpu.lock();
+        let descs = &g.runs[0].0;
+        assert_eq!(descs.last(), Some(&Desc::Storage { binding: 7, buffer: vk::Buffer::from_raw(60), offset: 0, range: u64::from(rdna::translate::WATCHDOG_DWORDS) * 4 }));
+        assert_eq!(descs.len(), 3);
+    }
+
+    #[test]
     fn a_store_miss_is_a_named_hole() {
         let mut t = rig(vec![]);
         t.store.0.clear();

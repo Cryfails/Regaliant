@@ -273,6 +273,11 @@ pub(super) fn project(t: &Translated, record: &StageRecord, layout: &[Binding]) 
         for word in &res.dwords { p.word(word)?; }
     }
     for output in outputs {
+        // A compute program's loop watchdog is a PC safety buffer, not one of the game's inputs: it has no row
+        // (`compute::ComputeProgram::watchdog` names its slot; the record's layout carries it).
+        if spec.stage == Stage::Compute && output.kind == BindingKind::Watchdog {
+            continue;
+        }
         let (kind, index, count) = match output.kind {
             BindingKind::Buffer(i) => (STORAGE_BUFFER, i, 1),
             BindingKind::Image(i) => (SAMPLED_IMAGE, i, 1),

@@ -27,8 +27,9 @@ use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::path::Path;
 
-const CAPTURE_MAGIC: &[u8; 8] = b"DSA7CC01";
-const PROGRAM_MAGIC: &[u8; 8] = b"DSA7CP01";
+const CAPTURE_MAGIC: &[u8; 8] = b"DSA7CC02";
+const PROGRAM_MAGIC: &[u8; 8] = b"DSA7CP02";
+const SHAPE_MAGIC: &[u8; 8] = b"DSA7CD01";
 /// The most compute programs one capture or one store keeps (the old store's 3,901 codes and 12,951
 /// exact specs are below it; DRAFT-S2-COMPUTE-STORE section 5).
 pub(crate) const MAX_COMPUTE_PROGRAMS: usize = 16_384;
@@ -60,11 +61,11 @@ pub(crate) struct Refusal {
 }
 
 impl Refusal {
-    fn new(name: impl Into<String>) -> Self {
+    pub(super) fn new(name: impl Into<String>) -> Self {
         Self { name: name.into(), detail: String::new() }
     }
 
-    fn with(name: impl Into<String>, detail: impl Into<String>) -> Self {
+    pub(super) fn with(name: impl Into<String>, detail: impl Into<String>) -> Self {
         Self { name: name.into(), detail: detail.into() }
     }
 }
@@ -121,8 +122,11 @@ pub(crate) struct ComputeCapture {
     pub code: Vec<u32>,
     pub code_hash: u64,
     /// The specials block's DISPATCH_MODIFIER (`agc::specials`), which the header's register pairs do
-    /// not carry.
+    /// not carry. 0 and not known when `from_registers`.
     pub modifier: u32,
+    /// There is no shader object next to the code (an eboot-resident program): the header is the
+    /// registers every dispatch of the program ran with (`from_dispatch_registers`), and the modifier is absent.
+    pub from_registers: bool,
 }
 
 impl ComputeCapture {
@@ -137,7 +141,23 @@ impl ComputeCapture {
             return Err(Refusal::new(refusal::CODE_TOO_LARGE));
         }
         let code = code[..words].to_vec();
-        Ok(Self { code_hash: hash_words(&code), header, code, modifier })
+        Ok(Self { code_hash: hash_words(&code), header, code, modifier, from_registers: false })
+    }
+
+    /// The capture of a program with no shader object, from the registers its dispatches ran with: the
+    /// 0x1e fixed bytes all zero (no stage facts), then the SH pairs the lowering reads (the program
+    /// address pair zeroed as `normalize_header` leaves it, the thread counts, RSRC2). The caller proves
+    /// the dispatches agree; the modifier is absent.
+    pub(crate) fn from_dispatch_registers(code: &[u32], rsrc2: u32, num_thread: [u32; 3]) -> Result<Self, Refusal> {
+        let mut header = vec![0u8; 0x1e];
+        let pairs = [(REG_PGM_LO, 0), (REG_PGM_LO + 1, 0), (REG_NUM_THREAD_X, num_thread[0]), (REG_NUM_THREAD_X + 1, num_thread[1]),
+            (REG_NUM_THREAD_X + 2, num_thread[2]), (REG_RSRC2, rsrc2)];
+        header[0x1c] = pairs.len() as u8;
+        for (reg, value) in pairs {
+            header.extend_from_slice(&reg.to_le_bytes());
+            header.extend_from_slice(&value.to_le_bytes());
+        }
+        Ok(Self { from_registers: true, ..Self::new(header, code, 0)? })
     }
 
     /// Names the record: the header, the code and the modifier.
@@ -150,6 +170,7 @@ impl ComputeCapture {
             hash.u32(word);
         }
         hash.u32(self.modifier);
+        hash.bytes(&[u8::from(self.from_registers)]);
         hash.finish()
     }
 
@@ -162,6 +183,7 @@ impl ComputeCapture {
         }
         put_u64(&mut out, self.code_hash);
         put_u32(&mut out, self.modifier);
+        out.push(u8::from(self.from_registers));
         seal(&mut out);
         out
     }
@@ -174,12 +196,16 @@ impl ComputeCapture {
             .map(|word| u32::from_le_bytes(word.try_into().unwrap())).collect();
         let code_hash = input.u64()?;
         let modifier = input.u32()?;
+        let from_registers = input.boolean()?;
         input.end()?;
         if code.is_empty() || hash_words(&code) != code_hash {
             return Err("stored code does not match its hash".into());
         }
+        if from_registers && modifier != 0 {
+            return Err("a header made from registers has no modifier".into());
+        }
         ComputeRegs::read(&header).map_err(|e| e.to_string())?;
-        Ok(Self { header, code, code_hash, modifier })
+        Ok(Self { header, code, code_hash, modifier, from_registers })
     }
 
     pub(crate) fn write(&self, dir: &Path) -> Result<(), String> {
@@ -346,13 +372,15 @@ pub(crate) struct Lowered {
 
 fn binding_refusal(kind: BindingKind) -> Option<&'static str> {
     Some(match kind {
+        // The loop watchdog (`Output::bindings`, a scratch buffer the translation writes when an invocation
+        // leaves a loop that ran too long) is a PC safety binding, not the game's: the layout carries it, the
+        // recipe does not (`ComputeProgram::watchdog`), and whoever records the dispatch binds a buffer there.
         BindingKind::SgprData | BindingKind::SgprUniform | BindingKind::Buffer(_) | BindingKind::Image(_)
             | BindingKind::ImageAlt(_) | BindingKind::StorageImage(_) | BindingKind::StorageImageMips(_)
-            | BindingKind::Sampler(_) | BindingKind::CompareSampler(_) => return None,
+            | BindingKind::Sampler(_) | BindingKind::CompareSampler(_) | BindingKind::Watchdog => return None,
         BindingKind::ImageArray(_) => "image_array",
         BindingKind::Gds => "gds",
         BindingKind::Debug => "debug",
-        BindingKind::Watchdog => "watchdog",
         BindingKind::LodStats => "lod_stats",
         BindingKind::Address(_) => "address",
         BindingKind::Marks => "marks",
@@ -450,6 +478,9 @@ pub(crate) fn lower(capture: &ComputeCapture, wave64: bool, resources: Option<&[
         _ => return Err(Refusal::new(refusal::SGPR_BLOCK_NOT_UNIFORM)),
     }
     let (flags, sgpr_pc, bindings) = super::layout::compute_layout(&translated, true);
+    let watchdog = translated.out.bindings.iter().find(|b| b.kind == BindingKind::Watchdog).map(|b| b.binding);
+    // The recipe describes the game's inputs: the watchdog's slot is left out of the layout it is checked against.
+    let recipe_layout: Vec<Binding> = bindings.iter().filter(|b| Some(b.slot) != watchdog).copied().collect();
     let write_bits: Vec<ResourceWriteBits> = translated.plan.resources.iter().map(|resource| ResourceWriteBits {
         written: resource.written,
         global: match resource.kind {
@@ -468,7 +499,7 @@ pub(crate) fn lower(capture: &ComputeCapture, wave64: bool, resources: Option<&[
         original_modules: Vec::new(),
         write_bits: Some(write_bits),
     };
-    let rows = recipe::project(&translated, &record, &bindings)
+    let rows = recipe::project(&translated, &record, &recipe_layout)
         .map_err(|name| Refusal::new(name))?;
     let mut kinds = Vec::new();
     for (index, res) in translated.plan.resources.iter().enumerate() {
@@ -488,7 +519,7 @@ pub(crate) fn lower(capture: &ComputeCapture, wave64: bool, resources: Option<&[
         plan::lower_stage(&rows, &record.key_spec().map_err(Refusal::new)?, record.write_bits.as_deref(), record.code_hash)
             .map_err(|_| Refusal::new(refusal::PROGRAM_INTERFACE))
     };
-    let program = ComputeProgram { cs: record, modifier: capture.modifier, push: true, sgpr_pc, flags, bindings };
+    let program = ComputeProgram { cs: record, modifier: capture.modifier, from_registers: capture.from_registers, push: true, sgpr_pc, flags, bindings, watchdog };
     Ok(Lowered { program, spirv, recipe: rows, resources: kinds, sgpr_block, warnings: translated.out.warnings.clone() })
 }
 
@@ -502,25 +533,36 @@ pub(crate) fn lower(capture: &ComputeCapture, wave64: bool, resources: Option<&[
 pub(crate) struct ComputeProgram {
     pub cs: StageRecord,
     pub modifier: u32,
+    /// The capture had no shader object (`ComputeCapture::from_registers`).
+    pub from_registers: bool,
     /// Push descriptors for the descriptor set.
     pub push: bool,
     pub sgpr_pc: bool,
     pub flags: u32,
+    /// Every descriptor binding of the translation, the loop watchdog's included.
     pub bindings: Vec<Binding>,
+    /// The slot of the loop watchdog's scratch buffer, if the program has loops (`BindingKind::Watchdog`).
+    pub watchdog: Option<u32>,
 }
 
 impl ComputeProgram {
+    /// The bindings the recipe describes: all but the watchdog's.
+    pub(crate) fn recipe_bindings(&self) -> Vec<Binding> {
+        self.bindings.iter().filter(|b| Some(b.slot) != self.watchdog).copied().collect()
+    }
+
     pub(crate) fn id(&self) -> u64 {
         let mut hash = Fnv::new();
         hash.u64(self.cs.id());
         hash.u32(self.modifier);
-        hash.bytes(&[u8::from(self.push), u8::from(self.sgpr_pc)]);
+        hash.bytes(&[u8::from(self.push), u8::from(self.sgpr_pc), u8::from(self.from_registers)]);
         hash.u32(self.bindings.len() as u32);
         for b in &self.bindings {
             for word in [b.slot, b.kind, b.count, b.stages] {
                 hash.u32(word);
             }
         }
+        hash.u32(self.watchdog.unwrap_or(u32::MAX));
         hash.finish()
     }
 
@@ -554,6 +596,12 @@ impl ComputeProgram {
         if self.bindings.iter().any(|b| b.stages != compute || b.count == 0) {
             return Err("a binding is not a compute binding".into());
         }
+        if let Some(slot) = self.watchdog {
+            let storage = ash::vk::DescriptorType::STORAGE_BUFFER.as_raw() as u32;
+            if !self.bindings.iter().any(|b| b.slot == slot && b.kind == storage && b.count == 1) {
+                return Err("the watchdog slot is not a storage buffer binding".into());
+            }
+        }
         let regs = ComputeRegs::read(&self.cs.header).map_err(|e| e.to_string())?;
         if spec.cs_rsrc2 != regs.rsrc2 || spec.cs_local_size != [regs.num_thread[0] & 0xFFFF, regs.num_thread[1] & 0xFFFF, regs.num_thread[2] & 0xFFFF] {
             return Err("spec differs from the header registers".into());
@@ -566,7 +614,7 @@ impl ComputeProgram {
         let mut out = PROGRAM_MAGIC.to_vec();
         put_bytes(&mut out, rdna::SOURCE_HASH.as_bytes());
         put_u64(&mut out, self.id());
-        out.extend_from_slice(&[u8::from(self.push), u8::from(self.sgpr_pc)]);
+        out.extend_from_slice(&[u8::from(self.push), u8::from(self.sgpr_pc), u8::from(self.from_registers)]);
         put_u32(&mut out, self.flags);
         put_u32(&mut out, self.modifier);
         put_u32(&mut out, self.bindings.len() as u32);
@@ -575,6 +623,7 @@ impl ComputeProgram {
                 put_u32(&mut out, word);
             }
         }
+        put_u32(&mut out, self.watchdog.unwrap_or(u32::MAX));
         put_bytes(&mut out, &self.cs.header);
         put_u32(&mut out, self.cs.code.len() as u32);
         for &word in &self.cs.code {
@@ -602,6 +651,7 @@ impl ComputeProgram {
         let id = input.u64()?;
         let push = input.boolean()?;
         let sgpr_pc = input.boolean()?;
+        let from_registers = input.boolean()?;
         let flags = input.u32()?;
         let modifier = input.u32()?;
         let count = input.len(MAX_BINDINGS)?;
@@ -609,6 +659,7 @@ impl ComputeProgram {
         for _ in 0..count {
             bindings.push(Binding { slot: input.u32()?, kind: input.u32()?, count: input.u32()?, stages: input.u32()? });
         }
+        let watchdog = Some(input.u32()?).filter(|&slot| slot != u32::MAX);
         let header = input.bytes(MAX_HEADER_BYTES)?.into();
         let words = input.len(MAX_CODE_WORDS)?;
         let code = input.take(words * 4)?.chunks_exact(4).map(|w| u32::from_le_bytes(w.try_into().unwrap())).collect();
@@ -628,7 +679,7 @@ impl ComputeProgram {
         input.end()?;
         let program = Self {
             cs: StageRecord { header, code, code_hash, spec, spirv_hash, original_modules: Vec::new(), write_bits: Some(write_bits) },
-            modifier, push, sgpr_pc, flags, bindings,
+            modifier, from_registers, push, sgpr_pc, flags, bindings, watchdog,
         };
         program.validate()?;
         if program.id() != id {
@@ -717,64 +768,13 @@ impl Census {
 }
 
 // ---------------------------------------------------------------------------------------------
-// The contract lane G codes against (STAGE2-CONTRACTS section 5)
+// The seam: lane G's `ComputeStore` (STAGE2-CONTRACTS section 5, `ShaderStore::compute`)
 // ---------------------------------------------------------------------------------------------
 
-/// The types of `ShaderStore::compute` as lane G's `native_frame/compute.rs` (branch rperf-s2-dispatch,
-/// f05d908f) declares them, field for field, so the merge swaps one `use` for the other. Not
-/// `pub(in crate::gpu)` yet only because native_frame is not in this tree.
+/// The contract types, the ones the dispatch consumer declares (`native_frame::compute`, merged from
+/// rperf-s2-dispatch f05d908f): this module implements that trait, it does not copy it.
 pub(crate) mod contract {
-    use ash::vk;
-    use std::num::NonZeroU64;
-
-    /// Until lanes M and D land: the wave size only (DRAFT-S2-COMPUTE-STORE section 3).
-    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-    pub struct ComputeSpec {
-        pub wave64: bool,
-    }
-
-    /// `cs` is the registered content hash: `hash_words` of the program's words up to its last decoded
-    /// instruction (the old core's `program_hash`, G's `content_hash`).
-    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-    pub struct ComputeId {
-        pub cs: NonZeroU64,
-        pub spec: ComputeSpec,
-    }
-
-    #[derive(Clone, Copy, Debug)]
-    pub struct ComputeObject {
-        pub shader: vk::ShaderEXT,
-        pub set_layout: vk::DescriptorSetLayout,
-        pub pipeline_layout: vk::PipelineLayout,
-        pub push: bool,
-        pub sgpr_pc: bool,
-        pub local_size: [u32; 3],
-    }
-
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub enum BindKind {
-        Buffer,
-        Image,
-        Sampler,
-    }
-
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub struct CsBinding {
-        pub res: u32,
-        pub kind: BindKind,
-        pub writes: bool,
-    }
-
-    #[derive(Clone, Debug)]
-    pub struct CsProgram {
-        pub object: ComputeObject,
-        pub bindings: Vec<CsBinding>,
-        pub rsrc2: u32,
-    }
-
-    pub trait ComputeStore: Send + Sync {
-        fn compute(&self, id: &ComputeId) -> Result<CsProgram, &'static str>;
-    }
+    pub use crate::gpu::native_frame::compute::{BindKind, ComputeId, ComputeObject, ComputeSpec, ComputeStore, CsBinding, CsProgram};
 }
 
 use contract::{BindKind, ComputeId, ComputeObject, ComputeStore, CsBinding, CsProgram};
@@ -787,8 +787,15 @@ pub(crate) struct Facts {
     pub local_size: [u32; 3],
     pub bindings: Vec<CsBinding>,
     pub modifier: u32,
+    pub from_registers: bool,
     pub push: bool,
     pub sgpr_pc: bool,
+    /// Every descriptor binding of the program (slot, type, count): what a recorder pushes.
+    pub layout: Vec<Binding>,
+    /// The slot of the loop watchdog's scratch buffer: a recorder binds a buffer there.
+    pub watchdog: Option<u32>,
+    /// The resource facts the translation was made for (`Spec::resources`).
+    pub resources: Vec<rdna::translate::ResSpec>,
 }
 
 /// The lookup names (STAGE2-CONTRACTS section 5, plus one the contract does not have).
@@ -798,6 +805,9 @@ pub(crate) mod lookup {
     /// contract's `ComputeId` carries no header, so the lookup cannot tell which the game's dispatch
     /// means. The dispatch consumer's header check (`cs_regs_differ_header`) cannot help: it runs after.
     pub const STORE_HEADER_AMBIGUOUS: &str = "store_header_ambiguous";
+    /// More than one stored program of one header for one (content hash, wave size), differing in the
+    /// resource facts their translations were made for: `ComputeId` carries no resource facts.
+    pub const STORE_SPEC_AMBIGUOUS: &str = "store_resource_spec_ambiguous";
     pub const STORE_NOT_READY: &str = "store_not_ready";
 }
 
@@ -825,8 +835,12 @@ impl ComputeIndex {
             local_size: spec.cs_local_size,
             bindings: resources.iter().map(|r| CsBinding { res: r.res, kind: r.kind, writes: r.writes }).collect(),
             modifier: program.modifier,
+            from_registers: program.from_registers,
             push: program.push,
             sgpr_pc: program.sgpr_pc,
+            layout: program.bindings.clone(),
+            watchdog: program.watchdog,
+            resources: spec.resources.clone(),
         };
         let id = ComputeId { cs, spec: contract::ComputeSpec { wave64: spec.wave64 } };
         let entry = self.by_id.entry(id).or_default();
@@ -841,8 +855,10 @@ impl ComputeIndex {
         match self.by_id.get(id).map(Vec::as_slice) {
             None | Some([]) => Err(lookup::STORE_MISS),
             Some([one]) => Ok(one),
-            Some(many) if many.iter().all(|f| (f.rsrc2, f.local_size) == (many[0].rsrc2, many[0].local_size)) => Ok(&many[0]),
-            Some(_) => Err(lookup::STORE_HEADER_AMBIGUOUS),
+            Some(many) if many.iter().any(|f| (f.rsrc2, f.local_size) != (many[0].rsrc2, many[0].local_size)) => Err(lookup::STORE_HEADER_AMBIGUOUS),
+            // The same header, other programs: the resource facts (formats, image shapes) differ, and the
+            // contract's `ComputeId` carries none. Never the first of them by chance.
+            Some(_) => Err(lookup::STORE_SPEC_AMBIGUOUS),
         }
     }
 
@@ -867,46 +883,141 @@ impl ComputeStore for ComputeIndex {
 /// The program records of a store folder's `compute` directory, each lowered again as a load check
 /// (no device): its SPIR-V hash must be the stored one. Programs that do not read or whose SPIR-V
 /// differs are counted by name and left out.
-pub(crate) fn load_index(store: &Path) -> Result<(ComputeIndex, Census), String> {
+pub(crate) fn load_programs(store: &Path) -> Result<(Vec<Lowered>, Census), String> {
     let dir = child(store, "compute")?;
-    let mut index = ComputeIndex::new();
+    let mut loaded = Vec::new();
     let mut census = Census::default();
     let entries = match std::fs::read_dir(&dir) {
         Ok(entries) => entries,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((index, census)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((loaded, census)),
         Err(e) => return Err(e.to_string()),
     };
     let mut paths: Vec<_> = entries.filter_map(Result::ok).map(|e| e.path())
         .filter(|p| p.extension().is_some_and(|e| e == "a7cp")).collect();
     paths.sort();
     for path in paths.into_iter().take(MAX_COMPUTE_PROGRAMS + 1) {
-        if index.len() == MAX_COMPUTE_PROGRAMS {
+        if loaded.len() == MAX_COMPUTE_PROGRAMS {
             census.note(&Err(Refusal::new("compute_bound")));
             break;
         }
-        let outcome = (|| -> Result<(), Refusal> {
+        let outcome = (|| -> Result<Lowered, Refusal> {
             let program = ComputeProgram::read(&path).map_err(|e| Refusal::with("compute_record_unreadable", e))?;
             let capture = ComputeCapture {
                 header: program.cs.header.clone(), code: program.cs.code.clone(), code_hash: program.cs.code_hash,
-                modifier: program.modifier,
+                modifier: program.modifier, from_registers: program.from_registers,
             };
             let spec = program.cs.key_spec().map_err(Refusal::new)?;
             let again = lower(&capture, spec.wave64, Some(&spec.resources))?;
             if again.program != program {
                 return Err(Refusal::new("compute_record_differs"));
             }
-            index.insert(&program, &again.resources).map_err(Refusal::new)?;
-            Ok(())
+            Ok(again)
         })();
         match outcome {
-            Ok(()) => {
+            Ok(again) => {
                 census.items += 1;
                 census.lowered += 1;
+                loaded.push(again);
             }
             Err(refusal) => census.note(&Err(refusal)),
         }
     }
+    Ok((loaded, census))
+}
+
+/// `load_programs`, indexed by the registered content hash and the wave size (no device objects yet).
+pub(crate) fn load_index(store: &Path) -> Result<(ComputeIndex, Census), String> {
+    let (loaded, mut census) = load_programs(store)?;
+    let mut index = ComputeIndex::new();
+    for lowered in &loaded {
+        if let Err(e) = index.insert(&lowered.program, &lowered.resources) {
+            census.lowered -= 1;
+            census.note(&Err(Refusal::with("compute_index_refused", e)));
+        }
+    }
     Ok((index, census))
+}
+
+// ---------------------------------------------------------------------------------------------
+// Shapes: what a dispatch adds to a registered program
+// ---------------------------------------------------------------------------------------------
+
+/// One thing to build: a registered compute program, the wave size a dispatch ran it with, and the
+/// resource facts (buffer formats, image shapes) the dispatch's descriptors give. `ComputeId` carries
+/// the wave size only, so two shapes of one program that differ in their resources are two stored programs
+/// the lookup cannot tell apart (`lookup::STORE_SPEC_AMBIGUOUS`).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct ComputeShape {
+    pub capture: ComputeCapture,
+    pub wave64: bool,
+    pub resources: Vec<ResSpec>,
+}
+
+impl ComputeShape {
+    /// The native spec text of the shape: the frozen set with these resources (`native_spec`).
+    fn spec_text(&self) -> Result<String, Refusal> {
+        let regs = ComputeRegs::read(&self.capture.header)?;
+        Ok(native_spec(&regs, self.wave64, self.resources.clone()).to_words())
+    }
+
+    pub(crate) fn id(&self) -> u64 {
+        let mut hash = Fnv::new();
+        hash.u64(self.capture.id());
+        hash.bytes(self.spec_text().unwrap_or_default().as_bytes());
+        hash.finish()
+    }
+
+    pub(crate) fn encode(&self) -> Result<Vec<u8>, String> {
+        let mut out = SHAPE_MAGIC.to_vec();
+        put_bytes(&mut out, &self.capture.encode());
+        put_bytes(&mut out, self.spec_text().map_err(|e| e.to_string())?.as_bytes());
+        seal(&mut out);
+        Ok(out)
+    }
+
+    pub(crate) fn decode(bytes: &[u8]) -> Result<Self, String> {
+        let mut input = Bytes::checked(bytes, SHAPE_MAGIC)?;
+        let capture = ComputeCapture::decode(input.bytes(MAX_PROGRAM_BYTES)?)?;
+        let text = std::str::from_utf8(input.bytes(256 * 1024)?).map_err(|_| "invalid spec text")?;
+        input.end()?;
+        let spec = Spec::from_words(text).ok_or("the shape's spec does not parse")?;
+        let shape = Self { capture, wave64: spec.wave64, resources: spec.resources };
+        if shape.spec_text().map_err(|e| e.to_string())? != text {
+            return Err("the shape's spec is not the native one".into());
+        }
+        Ok(shape)
+    }
+
+    pub(crate) fn write(&self, dir: &Path) -> Result<(), String> {
+        let dir = child(dir, "compute")?;
+        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let path = child(&dir, format!("{:016x}.a7cd", self.id()))?;
+        atomic_write(&path, &self.encode()?).map_err(|e| e.to_string())
+    }
+
+    pub(crate) fn read(path: &Path) -> Result<Self, String> {
+        Self::decode(&read_limited(path, 2 * MAX_PROGRAM_BYTES + 256 * 1024).map_err(|e| e.to_string())?)
+    }
+
+    /// The lowering of the shape.
+    pub(crate) fn lower(&self) -> Result<Lowered, Refusal> {
+        lower(&self.capture, self.wave64, Some(&self.resources))
+    }
+}
+
+/// The shapes of an input folder's `compute` directory, in file order. A file that does not read is an
+/// error, never skipped.
+pub(crate) fn read_shapes(input: &Path) -> Result<Vec<ComputeShape>, String> {
+    let dir = child(input, "compute")?;
+    let entries = match std::fs::read_dir(&dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e.to_string()),
+    };
+    let mut paths: Vec<_> = entries.filter_map(Result::ok).map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|e| e == "a7cd")).collect();
+    paths.sort();
+    paths.iter().map(|p| ComputeShape::read(p).map_err(|e| format!("{}: {e}", p.display()))).collect()
 }
 
 #[cfg(test)]
@@ -1014,7 +1125,7 @@ mod tests {
         assert_eq!((spec.stage, spec.sgpr_ubo, spec.sgpr_pc, spec.code_base, spec.cs_local_size), (Stage::Compute, 1, None, 0, [64, 1, 1]));
         assert!(spec.wave64 && !spec.batched && !spec.addresses && !spec.per_lane && !spec.sg_waves);
         // The recipe validates against the saved layout and write bits, and the SGPR block lowers.
-        recipe::validate(&lowered.recipe, &spec, &program.cs, &program.bindings).unwrap();
+        recipe::validate(&lowered.recipe, &spec, &program.cs, &program.recipe_bindings()).unwrap();
         let block = lowered.sgpr_block.as_ref().ok().unwrap();
         assert!(block.iface.is_uniform());
         assert_eq!(block.user_count, 2);
@@ -1124,6 +1235,174 @@ mod tests {
         for needle in ["exec::", "precompile", "pcache", "gfx_key", "apply_modes", "tune::", "cs_spec(", "cp::"] {
             assert!(!code.contains(needle), "compute.rs uses {needle}");
         }
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // Real programs of the title frame (saved frame 3, lane F2): the words the game's shader objects hold
+    // ---------------------------------------------------------------------------------------
+
+    /// A 4-word kernel: a buffer store. Header registers as the save's object has them (RSRC2 0x8, 1x1x1).
+    const STORE_CODE: [u32; 4] = [0x7e000280, 0xe0700000, 0x80000000, 0xbf810000];
+    /// A 27-word kernel with a backward branch (a loop), two buffers. RSRC2 0x4, 1x1x1.
+    const LOOP_CODE: [u32; 27] = [0xbfa00001, 0xf4041a80, 0xfa000008, 0xbe880381, 0xbf8cc07f, 0xf4080035, 0xfa000070, 0xf4080135,
+        0xfa000090, 0x7e000208, 0x816bc108, 0x81088108, 0x936a836b, 0x7e04026b, 0x7e02026a, 0xbf0bc008, 0xbf8cc07f, 0xe0002000,
+        0x80010202, 0xe0002000, 0x80000101, 0xbf8c3f70, 0x4a020302, 0xe0102000, 0x80010100, 0xbf85ffef, 0xbf810000];
+    /// A 9-word kernel of the eboot (no shader object next to it). RSRC2 0x90, 64x1x1.
+    const EBOOT_CODE: [u32; 9] = [0xd7460004, 0x04010c08, 0x7e000204, 0x7e020205, 0x7e040206, 0x7e060207, 0xe01c2000, 0x80000004, 0xbf810000];
+
+    fn buffer(format: u8, dst_sel: u16) -> ResSpec {
+        ResSpec::Buffer { format, dst_sel }
+    }
+
+    /// The header of a program of the save: the registers its object holds, as the old store's compute header has them.
+    fn object_header(rsrc2: u32, local: [u32; 3]) -> Vec<u8> {
+        header(&[(REG_PGM_LO, 0), (REG_PGM_LO + 1, 0), (0x22a, 0x2800_00a0), (0x212, 0x402c_0000), (REG_RSRC2, rsrc2), (0x228, 0),
+            (REG_NUM_THREAD_X, local[0]), (REG_NUM_THREAD_X + 1, local[1]), (REG_NUM_THREAD_X + 2, local[2])])
+    }
+
+    fn loop_capture() -> ComputeCapture {
+        ComputeCapture::new(object_header(0x4, [1, 1, 1]), &LOOP_CODE, 0x1).unwrap()
+    }
+
+    #[test]
+    fn a_loop_free_program_has_no_watchdog_and_one_written_buffer() {
+        let cap = ComputeCapture::new(object_header(0x8, [1, 1, 1]), &STORE_CODE, 0x1).unwrap();
+        let lowered = lower(&cap, true, Some(&[buffer(0, 0)])).ok().unwrap();
+        assert_eq!(lowered.program.watchdog, None);
+        assert_eq!(lowered.resources.len(), 1);
+        assert_eq!((lowered.resources[0].kind, lowered.resources[0].writes), (contract::BindKind::Buffer, true));
+        // The uniform SGPR block and the one buffer, both compute-stage bindings.
+        assert_eq!(lowered.program.bindings.len(), 2);
+        assert_eq!(lowered.program.recipe_bindings(), lowered.program.bindings);
+        // No resource facts given: a formatted-or-not buffer cannot be told from registration alone.
+        assert_eq!(name(lower(&cap, true, None)), "");
+    }
+
+    #[test]
+    fn a_program_with_a_loop_carries_the_watchdog_slot_in_its_layout_and_not_in_its_recipe() {
+        let lowered = lower(&loop_capture(), true, Some(&[buffer(20, 4), buffer(20, 4)])).ok().unwrap();
+        let program = &lowered.program;
+        let slot = program.watchdog.expect("a backward branch gives the translation its watchdog");
+        let storage = ash::vk::DescriptorType::STORAGE_BUFFER.as_raw() as u32;
+        assert!(program.bindings.iter().any(|b| b.slot == slot && b.kind == storage && b.count == 1));
+        let recipe_bindings = program.recipe_bindings();
+        assert_eq!(recipe_bindings.len() + 1, program.bindings.len());
+        assert!(recipe_bindings.iter().all(|b| b.slot != slot));
+        let spec = program.cs.key_spec().unwrap();
+        recipe::validate(&lowered.recipe, &spec, &program.cs, &recipe_bindings).unwrap();
+        // Checked against the whole layout, the recipe is not the program's recipe: the layout names a slot it does not use.
+        assert!(recipe::validate(&lowered.recipe, &spec, &program.cs, &program.bindings).is_err());
+        // The record keeps the slot through its file form, and a slot that is no storage buffer is refused.
+        let bytes = program.encode().unwrap();
+        assert_eq!(ComputeProgram::decode(&bytes).unwrap().watchdog, Some(slot));
+        let mut wrong = program.clone();
+        wrong.watchdog = Some(slot + 100);
+        assert!(wrong.encode().is_err());
+        assert_ne!(wrong.id(), program.id());
+        // The same record is made twice (the loader lowers it again as its check).
+        let again = lower(&loop_capture(), true, Some(&[buffer(20, 4), buffer(20, 4)])).ok().unwrap();
+        assert_eq!(again.program, lowered.program);
+        assert_eq!(again.spirv, lowered.spirv);
+    }
+
+    #[test]
+    fn the_resource_facts_are_part_of_the_program_and_two_of_them_make_the_lookup_ambiguous() {
+        let a = lower(&loop_capture(), true, Some(&[buffer(20, 4), buffer(20, 4)])).ok().unwrap();
+        let b = lower(&loop_capture(), true, Some(&[buffer(20, 4), buffer(21, 4)])).ok().unwrap();
+        assert_eq!(a.program.cs.code_hash, b.program.cs.code_hash);
+        assert_ne!(a.program.id(), b.program.id());
+        let mut index = ComputeIndex::new();
+        index.insert(&a.program, &a.resources).unwrap();
+        let id = ComputeId { cs: std::num::NonZeroU64::new(a.program.cs.code_hash).unwrap(), spec: contract::ComputeSpec { wave64: true } };
+        assert_eq!(index.facts(&id).unwrap().resources, vec![buffer(20, 4), buffer(20, 4)]);
+        index.insert(&b.program, &b.resources).unwrap();
+        // The same header, other resource facts: never the first of them by chance.
+        assert_eq!(index.facts(&id).err(), Some(lookup::STORE_SPEC_AMBIGUOUS));
+    }
+
+    #[test]
+    fn a_program_without_a_shader_object_is_built_from_its_dispatch_registers_and_says_so() {
+        let cap = ComputeCapture::from_dispatch_registers(&EBOOT_CODE, 0x90, [64, 1, 1]).unwrap();
+        assert!(cap.from_registers);
+        assert_eq!(cap.modifier, 0);
+        assert_eq!(cap.code_hash, hash_words(&EBOOT_CODE));
+        let regs = ComputeRegs::read(&cap.header).unwrap();
+        assert_eq!((regs.rsrc2, regs.num_thread), (0x90, [64, 1, 1]));
+        // The same words under a header the game registered are another record.
+        let with_header = ComputeCapture::new(object_header(0x90, [64, 1, 1]), &EBOOT_CODE, 0).unwrap();
+        assert_ne!(cap.id(), with_header.id());
+        assert_eq!(ComputeCapture::decode(&cap.encode()).unwrap(), cap);
+        // A modifier cannot be had from registers: such a record does not read.
+        assert!(ComputeCapture::decode(&ComputeCapture { modifier: 5, ..cap.clone() }.encode()).is_err());
+        let lowered = lower(&cap, true, Some(&[buffer(75, 4012)])).ok().unwrap();
+        assert!(lowered.program.from_registers);
+        let program = ComputeProgram::decode(&lowered.program.encode().unwrap()).unwrap();
+        assert_eq!(program, lowered.program);
+        let mut index = ComputeIndex::new();
+        index.insert(&program, &lowered.resources).unwrap();
+        let id = ComputeId { cs: std::num::NonZeroU64::new(cap.code_hash).unwrap(), spec: contract::ComputeSpec { wave64: true } };
+        assert!(index.facts(&id).unwrap().from_registers);
+    }
+
+    #[test]
+    fn a_shape_round_trips_through_its_file_and_names_its_resources() {
+        let shape = ComputeShape { capture: loop_capture(), wave64: true, resources: vec![buffer(20, 4), buffer(20, 4)] };
+        assert_eq!(ComputeShape::decode(&shape.encode().unwrap()).unwrap(), shape);
+        let other = ComputeShape { resources: vec![buffer(20, 4), buffer(21, 4)], ..shape.clone() };
+        let wave32 = ComputeShape { wave64: false, ..shape.clone() };
+        assert!(shape.id() != other.id() && shape.id() != wave32.id());
+        let mut bytes = shape.encode().unwrap();
+        let at = bytes.len() / 2;
+        bytes[at] ^= 1;
+        assert!(ComputeShape::decode(&bytes).is_err());
+        let dir = std::env::temp_dir().join(format!("ds-compute-shapes-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        shape.write(&dir).unwrap();
+        other.write(&dir).unwrap();
+        shape.write(&dir).unwrap();
+        let mut read = read_shapes(&dir).unwrap();
+        read.sort_by_key(ComputeShape::id);
+        let mut want = vec![shape.clone(), other];
+        want.sort_by_key(ComputeShape::id);
+        assert_eq!(read, want);
+        assert_eq!(read_shapes(&dir.join("none")).unwrap(), Vec::new());
+        // A lowered shape is the program the loader makes again from its record.
+        let store = dir.join("store");
+        let lowered = shape.lower().ok().unwrap();
+        lowered.program.write(&store).unwrap();
+        let (loaded, census) = load_programs(&store).unwrap();
+        assert_eq!((loaded.len(), census.lowered), (1, 1));
+        assert_eq!(loaded[0].program, lowered.program);
+        assert_eq!(loaded[0].spirv, lowered.spirv);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_index_answers_the_dispatch_consumers_lookup_with_the_programs_object_and_bindings() {
+        use crate::gpu::native_frame::compute::ComputeStore as Seam;
+        let lowered = lower(&loop_capture(), true, Some(&[buffer(20, 4), buffer(20, 4)])).ok().unwrap();
+        let mut index = ComputeIndex::new();
+        index.insert(&lowered.program, &lowered.resources).unwrap();
+        let id = ComputeId { cs: std::num::NonZeroU64::new(lowered.program.cs.code_hash).unwrap(), spec: contract::ComputeSpec { wave64: true } };
+        let store: &dyn Seam = &index;
+        assert_eq!(store.compute(&id).err(), Some(lookup::STORE_NOT_READY));
+        let object = ComputeObject {
+            shader: ash::vk::ShaderEXT::null(), set_layout: ash::vk::DescriptorSetLayout::null(),
+            pipeline_layout: ash::vk::PipelineLayout::null(), push: true, sgpr_pc: false, local_size: [1, 1, 1],
+        };
+        index.set_object(lowered.program.id(), object);
+        let store: &dyn Seam = &index;
+        let found = store.compute(&id).unwrap();
+        assert_eq!((found.rsrc2, found.object.local_size, found.object.push), (0x4, [1, 1, 1], true));
+        assert_eq!(found.bindings.iter().map(|b| (b.res, b.kind, b.writes)).collect::<Vec<_>>(),
+            vec![(0, contract::BindKind::Buffer, true), (1, contract::BindKind::Buffer, false)]);
+        // The wave size is part of the key.
+        let wave32 = ComputeId { spec: contract::ComputeSpec { wave64: false }, ..id };
+        assert_eq!(store.compute(&wave32).err(), Some(lookup::STORE_MISS));
+        // What a recorder needs beyond the contract is in the facts: the whole layout and the watchdog's slot.
+        let facts = index.facts(&id).unwrap();
+        assert_eq!(facts.layout, lowered.program.bindings);
+        assert_eq!(facts.watchdog, lowered.program.watchdog);
     }
 
     // ---------------------------------------------------------------------------------------

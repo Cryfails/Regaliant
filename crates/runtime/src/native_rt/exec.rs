@@ -4949,19 +4949,244 @@ fn ws_census() -> String {
     )
 }
 
-/// `DS_NATIVE_WS_MAX_MIB=<n>` (trial): this process's working set held to at most n MiB, a hard
-/// maximum (`SetProcessWorkingSetSizeEx`): past it Windows takes this process's own least
-/// recently used pages out (to the standby list, in memory until another program needs it, or
-/// compressed), not other programs'. Set once when the memory thread starts.
-fn apply_ws_cap() {
+/// Every 10 s with the memory line: this process's CPU by thread over the period, the threads
+/// grouped by their names with the digits taken out (the title's by theirs; the driver's and
+/// Windows' own have none), the busiest first, in ms a second (`QueryThreadCycleTime`: cycles,
+/// which other programs' load moves far less than rates).
+#[derive(Default)]
+struct ThreadCensus {
+    last: HashMap<u32, (String, u64)>,
+    at: Option<Instant>,
+}
+
+impl ThreadCensus {
+    fn take(&mut self) -> Option<String> {
+        use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+        use windows_sys::Win32::System::Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, Thread32First, Thread32Next, TH32CS_SNAPTHREAD, THREADENTRY32};
+        use windows_sys::Win32::System::Threading::{GetCurrentProcessId, OpenThread, THREAD_QUERY_LIMITED_INFORMATION};
+        use windows_sys::Win32::System::WindowsProgramming::QueryThreadCycleTime;
+        let pid = unsafe { GetCurrentProcessId() };
+        let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) };
+        if snap == INVALID_HANDLE_VALUE {
+            return None;
+        }
+        let mut tids = Vec::new();
+        let mut e: THREADENTRY32 = unsafe { std::mem::zeroed() };
+        e.dwSize = std::mem::size_of::<THREADENTRY32>() as u32;
+        if unsafe { Thread32First(snap, &mut e) } != 0 {
+            loop {
+                if e.th32OwnerProcessID == pid {
+                    tids.push(e.th32ThreadID);
+                }
+                if unsafe { Thread32Next(snap, &mut e) } == 0 {
+                    break;
+                }
+            }
+        }
+        unsafe { CloseHandle(snap) };
+        let first = self.at.is_none();
+        let secs = self.at.map_or(1.0, |t| t.elapsed().as_secs_f64().max(0.1));
+        self.at = Some(Instant::now());
+        let mut now: HashMap<u32, (String, u64)> = HashMap::default();
+        let mut groups: HashMap<String, (u64, u32)> = HashMap::default();
+        for tid in tids {
+            let h = unsafe { OpenThread(THREAD_QUERY_LIMITED_INFORMATION, 0, tid) };
+            if h.is_null() {
+                continue;
+            }
+            let mut c = 0u64;
+            let ok = unsafe { QueryThreadCycleTime(h, &mut c) } != 0;
+            unsafe { CloseHandle(h) };
+            if !ok {
+                continue;
+            }
+            let (name, before) = match self.last.get(&tid) {
+                Some((n, b)) => (n.clone(), *b),
+                None => {
+                    let d = crate::guestprof::thread_description(tid);
+                    let n: String = if d.is_empty() { "(no name)".into() } else { d.chars().map(|ch| if ch.is_ascii_digit() { '#' } else { ch }).collect() };
+                    (n, 0)
+                }
+            };
+            let g = groups.entry(name.clone()).or_insert((0, 0));
+            g.0 += c.saturating_sub(before);
+            g.1 += 1;
+            now.insert(tid, (name, c));
+        }
+        self.last = now;
+        if first {
+            return None;
+        }
+        let mut v: Vec<(String, (u64, u32))> = groups.into_iter().filter(|x| x.1 .0 > 0).collect();
+        v.sort_by_key(|x| std::cmp::Reverse(x.1 .0));
+        let all: u64 = v.iter().map(|x| x.1 .0).sum();
+        let per_s = |c: u64| crate::gpu::threadcpu::ms(c) / secs;
+        Some(format!(
+            "over {secs:.0} s, {:.0} ms a second in all: {}",
+            per_s(all),
+            v.iter().take(16).map(|(n, (c, k))| format!("{n} {:.0} ({k})", per_s(*c))).collect::<Vec<_>>().join(", ")
+        ))
+    }
+}
+
+/// With the working set's census (`DS_NATIVE_WS_CENSUS=1`): this process's committed private
+/// memory (what counts against the PC's commit limit), the guest's span by the engine's owner of
+/// each MiB and the rest by allocation (`VirtualQuery` over the whole address space).
+fn commit_census() -> String {
+    use windows_sys::Win32::System::Memory::{VirtualQuery, MEMORY_BASIC_INFORMATION, MEM_COMMIT, MEM_PRIVATE};
+    let t0 = Instant::now();
+    let (gb, ge) = (crate::mem::GUEST_BASE as usize, crate::mem::GUEST_END as usize);
+    let mut by_owner = [0u64; 256];
+    let mut guest = 0u64;
+    let mut other = 0u64;
+    let mut by_alloc: HashMap<usize, u64> = HashMap::default();
+    // (The rest by protection: no access (address space Windows charges for video memory's
+    // backing, among others), read-write, other.)
+    let mut by_prot = [0u64; 3];
+    let mut prot_vals: HashMap<u32, (u64, u32)> = HashMap::default();
+    let mut a = 0x10000usize;
+    let mut regions = 0u64;
+    while a < 0x7fff_ffff_0000 {
+        let mut m: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        if unsafe { VirtualQuery(a as *const core::ffi::c_void, &mut m, std::mem::size_of::<MEMORY_BASIC_INFORMATION>()) } == 0 {
+            break;
+        }
+        regions += 1;
+        let (lo, hi) = (m.BaseAddress as usize, m.BaseAddress as usize + m.RegionSize);
+        if m.State == MEM_COMMIT && m.Type == MEM_PRIVATE {
+            // The guest's part MiB by MiB for its owner, the rest by its allocation.
+            let (g0, g1) = (lo.max(gb), hi.min(ge));
+            if g0 < g1 {
+                let mut x = g0;
+                while x < g1 {
+                    let e = ((x & !0xfffff) + 0x100000).min(g1);
+                    by_owner[crate::engine::owner(x as u64) as usize] += (e - x) as u64;
+                    guest += (e - x) as u64;
+                    x = e;
+                }
+            }
+            let outside = (hi - lo) as u64 - (g1.saturating_sub(g0)) as u64;
+            if outside > 0 {
+                other += outside;
+                *by_alloc.entry(m.AllocationBase as usize).or_insert(0) += outside;
+                by_prot[if m.Protect == windows_sys::Win32::System::Memory::PAGE_NOACCESS { 0 } else if m.Protect == windows_sys::Win32::System::Memory::PAGE_READWRITE { 1 } else { 2 }] += outside;
+                let pv = prot_vals.entry(m.Protect).or_insert((0, 0));
+                pv.0 += outside;
+                pv.1 += 1;
+            }
+        }
+        if hi <= a {
+            break;
+        }
+        a = hi;
+    }
+    let mib = |b: u64| b >> 20;
+    let names = crate::engine::names();
+    let mut owners: Vec<(usize, u64)> = by_owner.iter().enumerate().filter(|x| *x.1 >= 1 << 20).map(|(i, &b)| (i, b)).collect();
+    owners.sort_by_key(|x| std::cmp::Reverse(x.1));
+    let owners = owners.iter().take(14).map(|(i, b)| format!("{} {} MiB", names.get(&(*i as u8)).cloned().unwrap_or_else(|| if *i == 0 { "none".into() } else { format!("id {i}") }), mib(*b))).collect::<Vec<_>>().join(", ");
+    let mut top: Vec<(usize, u64)> = by_alloc.into_iter().collect();
+    top.sort_by_key(|x| std::cmp::Reverse(x.1));
+    let n_allocs = top.len();
+    let tops = top.iter().take(10).map(|(b, n)| format!("{b:#x} {} MiB", mib(*n))).collect::<Vec<_>>().join(", ");
+    let mut pv: Vec<(u32, (u64, u32))> = prot_vals.into_iter().collect();
+    pv.sort_by_key(|x| std::cmp::Reverse(x.1 .0));
+    let prots = pv.iter().take(5).map(|(p, (b, n))| format!("{p:#x} {} MiB in {n}", mib(*b))).collect::<Vec<_>>().join(", ");
+    format!(
+        "{} MiB committed private: the guest's span {} MiB (by the engine's owner: {}), the rest {} MiB in {} allocations ({} MiB no access, {} read-write, {} other; by protection: {}; the largest: {}); {} regions read in {:.0} ms",
+        mib(guest + other), mib(guest), owners, mib(other), n_allocs, mib(by_prot[0]), mib(by_prot[1]), mib(by_prot[2]), prots, tops, regions, t0.elapsed().as_secs_f64() * 1e3
+    )
+}
+
+/// `DS_NATIVE_WS_MAX_MIB=<n>` (test runs beside other programs, census.sh sets it): this
+/// process's working set held to at most n MiB, a hard maximum (`SetProcessWorkingSetSizeEx`):
+/// past it Windows takes this process's own least recently used pages out (to the standby list,
+/// in memory until another program needs it, or compressed), not other programs'. The memory
+/// thread's governor (`WsGov`) lowers it while the PC is short of memory.
+fn set_ws_max(mib: u64) -> Result<(), String> {
     use windows_sys::Win32::System::Memory::{SetProcessWorkingSetSizeEx, QUOTA_LIMITS_HARDWS_MAX_ENABLE, QUOTA_LIMITS_HARDWS_MIN_DISABLE};
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
-    let Some(mib) = std::env::var("DS_NATIVE_WS_MAX_MIB").ok().and_then(|v| v.parse::<u64>().ok()).filter(|&m| m >= 1024) else { return };
     let ok = unsafe { SetProcessWorkingSetSizeEx(GetCurrentProcess(), 256 << 20, (mib as usize) << 20, QUOTA_LIMITS_HARDWS_MIN_DISABLE | QUOTA_LIMITS_HARDWS_MAX_ENABLE) };
     if ok != 0 {
-        crate::info!("native exec: the working set held to at most {mib} MiB (a hard maximum: this process's least recently used pages go first)");
+        Ok(())
     } else {
-        crate::warn!("native exec: the working set's maximum of {mib} MiB refused (error {})", std::io::Error::last_os_error());
+        Err(std::io::Error::last_os_error().to_string())
+    }
+}
+
+/// The working set's cap now (0: none), its lowest, and how many times the governor moved it.
+static WS_CAP: [AtomicU64; 3] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
+
+/// The working set's governor, with `DS_NATIVE_WS_MAX_MIB` (the user, 2026-12-06 evening: the runs
+/// go on and measure while the user's other programs use the PC, and the suite's stops for free
+/// memory stood in the way). It keeps `DS_NATIVE_WS_KEEP_MIB` (default 3072) of the PC's memory
+/// available to the other programs: under that the cap comes down at once to this process's
+/// working set less the shortfall and 256 MiB (never under the floor: 4 GiB, or the imports'
+/// locked pages and 2 GiB more), Windows taking our least recently used pages out; with 2 GiB
+/// more than that available it goes back up 256 MiB every 2 s, to the maximum. While it governs,
+/// the executor no longer sits out frames for physical memory (only for the commit).
+struct WsGov {
+    max: u64,
+    keep: u64,
+    cap: u64,
+    up_at: Instant,
+    up_said: u64,
+}
+
+impl WsGov {
+    fn new() -> Option<WsGov> {
+        let max = std::env::var("DS_NATIVE_WS_MAX_MIB").ok().and_then(|v| v.parse::<u64>().ok()).filter(|&m| m >= 1024)?;
+        let keep = std::env::var("DS_NATIVE_WS_KEEP_MIB").ok().and_then(|v| v.parse().ok()).unwrap_or(3072u64);
+        if let Err(e) = set_ws_max(max) {
+            crate::warn!("native exec: the working set's maximum of {max} MiB refused ({e})");
+            return None;
+        }
+        crate::info!("native exec: the working set held to at most {max} MiB (a hard maximum: this process's least recently used pages go first), lower while under {keep} MiB of the PC's memory is available");
+        WS_CAP[0].store(max, Ordering::Relaxed);
+        WS_CAP[1].store(max, Ordering::Relaxed);
+        Some(WsGov { max, keep, cap: max, up_at: Instant::now(), up_said: max })
+    }
+
+    fn tick(&mut self, phys: u64) {
+        let floor = 4096u64.max((super::imports::LIVE_BYTES.load(Ordering::Relaxed) >> 20) + 2048).min(self.max);
+        if phys < self.keep {
+            let ws = process_mib().1;
+            let want = ws.saturating_sub(self.keep - phys + 256).max(floor).min(self.cap);
+            if want + 128 <= self.cap {
+                match set_ws_max(want) {
+                    Ok(()) => {
+                        crate::info!("native exec: the working set's cap down to {want} MiB from {} ({phys} MiB of the PC's memory available, {ws} MiB resident)", self.cap);
+                        self.cap = want;
+                        self.up_said = want;
+                        WS_CAP[0].store(want, Ordering::Relaxed);
+                        WS_CAP[1].fetch_min(want, Ordering::Relaxed);
+                        WS_CAP[2].fetch_add(1, Ordering::Relaxed);
+                    }
+                    Err(e) => crate::warn!("native exec: the working set's cap of {want} MiB refused ({e})"),
+                }
+            }
+            self.up_at = Instant::now();
+        } else if phys > self.keep + 2048 && self.cap < self.max && self.up_at.elapsed() >= Duration::from_secs(2) {
+            let want = (self.cap + 256).min(self.max);
+            if set_ws_max(want).is_ok() {
+                self.cap = want;
+                WS_CAP[0].store(want, Ordering::Relaxed);
+                WS_CAP[2].fetch_add(1, Ordering::Relaxed);
+                if want == self.max || want >= self.up_said + 1024 {
+                    self.up_said = want;
+                    crate::info!("native exec: the working set's cap back up to {want} MiB ({phys} MiB of the PC's memory available)");
+                }
+            }
+            self.up_at = Instant::now();
+        }
+    }
+}
+
+/// The memory line's note of the working set's cap.
+fn ws_cap_note() -> String {
+    match WS_CAP[0].load(Ordering::Relaxed) {
+        0 => String::new(),
+        c => format!("; held to at most {c} MiB (the lowest {} MiB, {} moves for the PC's memory)", WS_CAP[1].load(Ordering::Relaxed), WS_CAP[2].load(Ordering::Relaxed)),
     }
 }
 
@@ -5050,10 +5275,17 @@ static NATIVE_BUDGET: OnceLock<::native::gpu::Budget> = OnceLock::new();
 /// The process's use of the largest device-local heap and its budget (VK_EXT_memory_budget):
 /// through the executor's device on its own, else main's.
 fn device_budget() -> Option<(u64, u64)> {
-    if super::own() {
-        return NATIVE_BUDGET.get()?.device();
-    }
-    crate::gpu::vk::try_ctx()?.device_budget()
+    let b = if super::own() { NATIVE_BUDGET.get()?.device() } else { crate::gpu::vk::try_ctx()?.device_budget() };
+    b.map(|(u, b)| (u, b.min(sim_vram_budget())))
+}
+
+/// `DS_NATIVE_VRAM_BUDGET_MIB=<n>` (tests of smaller cards on this one): the device's video memory
+/// budget taken as at most n MiB, so the executor keeps its images and mirror as it would on a
+/// card with that much (an 8 GB card's budget is ~7,300 MiB); the allocations themselves still
+/// succeed past it here.
+fn sim_vram_budget() -> u64 {
+    static N: OnceLock<u64> = OnceLock::new();
+    *N.get_or_init(|| std::env::var("DS_NATIVE_VRAM_BUDGET_MIB").ok().and_then(|v| v.parse::<u64>().ok()).map_or(u64::MAX, |m| m << 20))
 }
 
 fn memory_line(phys: u64, commit: u64) -> String {
@@ -5085,8 +5317,9 @@ fn memory_line_own(phys: u64, commit: u64) -> String {
     let (bl, bn, bm, bmn) = ::native::gpu::buffer_census();
     let ic = |i: usize| EXEC_IMG_CENSUS[i].load(Ordering::Relaxed);
     format!(
-        "{phys} MiB of memory and {commit} MiB of commit available; this process {private} MiB committed, {resident} MiB resident ({} page faults a second); video memory (the process) {vram}; the executor's images {} MiB (and {} MiB over main's memory; its image blocks and slabs {} MiB (the slabs' {} MiB given out, {} MiB free; slabs made ahead {}, on its thread {}, freed empty {}), {} images in memory of their own, {} made with fewer levels than their T#s name (their extent's chain; {} uploads past it left out), its imports of main's memory {} ({} MiB)), its mirror's pages {} MiB (in {} MiB of blocks; by owner: {}; bound so far by the records' V#s {} MiB, their global pointers with an extent {} MiB, without one {} MiB; records whose V#s claimed short of their range {}), its buffers {} MiB in video memory ({}) and {} MiB mapped ({}; the largest, MiB: {}), snapshots held {} MiB, queued uploads {} MiB",
+        "{phys} MiB of memory and {commit} MiB of commit available; this process {private} MiB committed, {resident} MiB resident ({} page faults a second{}); video memory (the process) {vram}; the executor's images {} MiB (and {} MiB over main's memory; its image blocks and slabs {} MiB (the slabs' {} MiB given out, {} MiB free; slabs made ahead {}, on its thread {}, freed empty {}), {} images in memory of their own, {} made with fewer levels than their T#s name (their extent's chain; {} uploads past it left out), its imports of main's memory {} ({} MiB)), its mirror's pages {} MiB (in {} MiB of blocks; by owner: {}; bound so far by the records' V#s {} MiB, their global pointers with an extent {} MiB, without one {} MiB; records whose V#s claimed short of their range {}), its buffers {} MiB in video memory ({}) and {} MiB mapped ({}; the largest, MiB: {}), snapshots held {} MiB, queued uploads {} MiB",
         fault_rate(),
+        ws_cap_note(),
         EXEC_IMAGE_BYTES.load(Ordering::Relaxed) >> 20,
         EXEC_SHARED_BYTES.load(Ordering::Relaxed) >> 20,
         ic(0) >> 20,
@@ -14434,6 +14667,16 @@ impl Run {
                         if n > 0 && self.img.stats.evicted <= 20_000 && (self.img.stats.evicted == n || self.stats.evict_rounds % 10 == 0) {
                             crate::info!("native exec: {n} textures unused for {keep} flips given back at flip {} ({} MiB; {} so far, {} MiB)", self.flips, b >> 20, self.img.stats.evicted, self.img.stats.evicted_bytes >> 20);
                         }
+                        // (Under video memory's pressure the emptiest slabs drained too, two a
+                        // round, their images unused for 8 flips: `Reg::evict_slabs`.)
+                        if pressed && super::tex::on() {
+                            let te = Instant::now();
+                            let (sn, sb) = self.img.evict_slabs(&mut self.ex, 8, 2);
+                            tp[1] += te.elapsed();
+                            if sn > 0 && (self.stats.evict_rounds % 10 == 0 || self.img.stats.slab_drained == sn) {
+                                crate::info!("native exec: {sn} images given back draining the emptiest slabs at flip {} ({} MiB; {} so far)", self.flips, sb >> 20, self.img.stats.slab_drained);
+                            }
+                        }
                     }
                     // (Every frame drawn: the mirror's pages the walk has not touched for long
                     // proposed for giving back: 120 flips under memory pressure, else 1800.)
@@ -17265,7 +17508,8 @@ fn run(rx: Receiver<Msg>) {
     // of the executor's running for seconds at times.)
     if continuous() {
         let _ = std::thread::Builder::new().name("native-exec-memory".into()).spawn(|| {
-            apply_ws_cap();
+            let mut gov = WsGov::new();
+            let mut tc = ThreadCensus::default();
             let mut good_since: Option<Instant> = None;
             let mut stuck_said: u64 = 0;
             let mut ticks = 0u64;
@@ -17276,6 +17520,9 @@ fn run(rx: Receiver<Msg>) {
                 }
                 let Some((phys, commit)) = avail_mib() else { continue };
                 ticks += 1;
+                if let Some(g) = gov.as_mut() {
+                    g.tick(phys);
+                }
                 let budget = device_budget();
                 let vram_hot = budget.is_some_and(|(u, b)| b > 0 && u * 100 > b * pressure_vram_pct());
                 let hot = vram_hot || phys < PRESSURE_MEMORY_MIB;
@@ -17289,8 +17536,12 @@ fn run(rx: Receiver<Msg>) {
                 }
                 if ticks % 20 == 0 {
                     crate::info!("native exec: memory: {}", memory_line(phys, commit));
+                    if let Some(c) = tc.take() {
+                        crate::info!("native exec: CPU by thread {c}");
+                    }
                     if ws_census_on() {
                         crate::info!("native exec: the working set: {}", ws_census());
+                        crate::info!("native exec: the commit: {}", commit_census());
                     }
                 }
                 {
@@ -17317,12 +17568,12 @@ fn run(rx: Receiver<Msg>) {
                     }
                 }
                 if !EXEC_PAUSED.load(Ordering::Relaxed) {
-                    if phys < low_memory_mib().0 || commit < LOW_COMMIT_MIB {
+                    if (phys < low_memory_mib().0 && gov.is_none()) || commit < LOW_COMMIT_MIB {
                         crate::warn!("native exec: {}: the every-frame executor sits out frames until there is more", memory_line(phys, commit));
                         EXEC_PAUSED.store(true, Ordering::Relaxed);
                         good_since = None;
                     }
-                } else if phys >= low_memory_mib().1 && commit >= RESUME_COMMIT_MIB {
+                } else if (phys >= low_memory_mib().1 || gov.is_some()) && commit >= RESUME_COMMIT_MIB {
                     let since = *good_since.get_or_insert_with(Instant::now);
                     if since.elapsed() >= RESUME_AFTER {
                         crate::info!("native exec: {phys} MiB of memory and {commit} MiB of commit available: the every-frame executor rejoins at the next sync");

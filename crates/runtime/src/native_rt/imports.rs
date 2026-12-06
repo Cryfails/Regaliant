@@ -68,6 +68,8 @@ pub static IMPORT_TID: AtomicU32 = AtomicU32::new(0);
 /// failed; and the most asks a round of it took.
 static N_MADE: AtomicU64 = AtomicU64::new(0);
 static N_BYTES: AtomicU64 = AtomicU64::new(0);
+/// The live imports' bytes (guest pages the driver holds locked), for the working set's floor.
+pub static LIVE_BYTES: AtomicU64 = AtomicU64::new(0);
 static N_SETTLES: AtomicU64 = AtomicU64::new(0);
 static N_FAILS: AtomicU64 = AtomicU64::new(0);
 static N_ROUND_MAX: AtomicU64 = AtomicU64::new(0);
@@ -422,6 +424,7 @@ impl Imports {
                     self.entries_late += 1;
                 }
                 self.made_at.insert(m.g0, (flip, m.at));
+                LIVE_BYTES.fetch_add(m.g1 - m.g0, Ordering::Relaxed);
                 self.live.insert(m.g0, (m.g1, m.b));
             }
         }
@@ -476,6 +479,7 @@ impl Imports {
             let hits: Vec<u64> = self.live.range(..end).rev().take_while(|(_, (e, _))| *e > a).map(|(&s, _)| s).collect();
             for s in hits {
                 if let Some((e, b)) = self.live.remove(&s) {
+                    LIVE_BYTES.fetch_sub(e - s, Ordering::Relaxed);
                     self.made_at.remove(&s);
                     self.set_blocks(s, e, None);
                     GRAVES.lock().push((s, e));

@@ -66,6 +66,8 @@ const DEDICATED_MIN: u64 = 1 << 20;
 /// 1 MiB or more memory of their own, smaller ones in blocks never given back.
 const SLAB: u64 = 256 << 20;
 const OWN_MIN: u64 = SLAB / 8;
+/// A slab's bytes, for the registry's draining of the emptiest slabs (`Reg::evict_slabs`).
+pub const SLAB_BYTES: u64 = SLAB;
 
 /// The levels an image of `d`'s extent has at most (its whole chain down to 1x1): a T#'s MAX_MIP
 /// may name more (a 4x4 texture of 7 levels), levels past the chain the hardware keeps as more

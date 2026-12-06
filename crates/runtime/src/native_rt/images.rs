@@ -126,6 +126,8 @@ pub struct IStats {
     /// Images over main's memory given up (`retire_one`).
     pub share_retired: u64,
     pub evicted_bytes: u64,
+    /// Images given back by `evict_slabs`.
+    pub slab_drained: u64,
 }
 
 /// The views and samplers made at heap indices (Ok) or that could not be (Err, with why), by
@@ -2004,6 +2006,62 @@ impl Reg {
         self.stats.evicted_bytes += bytes;
         (n, bytes)
     }
+    /// Under video memory's pressure, after `evict_unused`: the emptiest slabs drained. Images
+    /// given back one by one leave a slab's memory held by the few still in it (an 8 GB card's
+    /// budget on this one, run -190635: the slabs 4.6 GB with 3.1 GB of it free, video memory
+    /// 12.7 GB against a budget of 7.3). Every image in a slab under half full and not used in the
+    /// last `idle` flips is given back, the slab then freed as it empties (`ImageArena::give_back`),
+    /// at most `max_slabs` slabs a call, the emptiest first. Not a slab holding an image used
+    /// since, one not yet filled or a depth image whose stencil the draws sample. Returns the
+    /// images and bytes given back.
+    pub fn evict_slabs(&mut self, ex: &mut Exec, idle: u64, max_slabs: usize) -> (u64, u64) {
+        let now = self.now;
+        if now <= idle || max_slabs == 0 {
+            return (0, 0);
+        }
+        let last = |idx: &[Vec<u64>; 2], i: u32, st: bool| idx[st as usize].get(i as usize).copied().unwrap_or(0);
+        let stencils: HashSet<ImageKey> = self.stencil_of.values().copied().collect();
+        // (A slab's bytes given out to images, whether one of them is in use, its idle images.)
+        let mut per: HashMap<u32, (u64, bool, Vec<ImageKey>)> = HashMap::default();
+        for (k, img) in &self.images {
+            let Some((s, _, size)) = img.n.slab else { continue };
+            let e = per.entry(s).or_insert((0, false, Vec::new()));
+            e.0 += size;
+            if e.1 {
+                continue;
+            }
+            let v = self.view_users.get(k).and_then(|v| v.iter().map(|&(i, st, _)| last(&self.idx_flip, i, st)).max()).unwrap_or(0);
+            let at = v.max(self.last_drawn.get(k).copied().unwrap_or(0));
+            if self.unfilled.contains_key(k) || stencils.contains(k) || at + idle >= now {
+                e.1 = true;
+            } else {
+                e.2.push(*k);
+            }
+        }
+        let half = ::native::exec::SLAB_BYTES / 2;
+        let mut cands: Vec<(u64, Vec<ImageKey>)> = per.into_values().filter(|(used, busy, _)| !*busy && *used < half).map(|(used, _, keys)| (used, keys)).collect();
+        cands.sort_unstable_by_key(|c| c.0);
+        let (mut n, mut bytes) = (0u64, 0u64);
+        for (_, keys) in cands.into_iter().take(max_slabs) {
+            for k in keys {
+                if let Some(b) = self.retire_one(ex, k, "a slab drained") {
+                    self.written.remove(&k);
+                    self.drawn.remove(&k);
+                    self.fed.remove(&k);
+                    self.layout_gen += 1;
+                    self.write_gen.remove(&k);
+                    self.last_drawn.remove(&k);
+                    n += 1;
+                    bytes += b;
+                }
+            }
+        }
+        self.stats.evicted += n;
+        self.stats.evicted_bytes += bytes;
+        self.stats.slab_drained += n;
+        (n, bytes)
+    }
+
     /// The T# and view registered at heap index `i` (`storage`: the storage heap's).
     pub fn registered(&self, i: u32, storage: bool) -> Option<([u32; 8], View)> {
         self.dense_get(i, storage).copied()

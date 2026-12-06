@@ -531,7 +531,7 @@ pub fn vk_format(id: u16) -> Option<vk::Format> {
 /// (1), their bytes and count, for the memory line (`buffer_census`). At the level load the process
 /// used 20-21.5 GB of the 4090's 23.4 GB budget, ~9 GB of it not named in the memory line, and
 /// crossing 90% made the executor give back textures it made again (NATIVE-FINDINGS 2026-12-03).
-static BUF_LIVE: std::sync::Mutex<Option<std::collections::HashMap<u64, (bool, u64)>>> = std::sync::Mutex::new(None);
+static BUF_LIVE: std::sync::Mutex<Option<std::collections::HashMap<u64, (bool, u64, Option<&'static std::panic::Location<'static>>)>>> = std::sync::Mutex::new(None);
 pub static BUF_CENSUS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
 /// `BUF_CENSUS`: (device-local bytes, count, mapped bytes, count).
@@ -540,25 +540,33 @@ pub fn buffer_census() -> (u64, u64, u64, u64) {
     (BUF_CENSUS[0].load(Relaxed), BUF_CENSUS[1].load(Relaxed), BUF_CENSUS[2].load(Relaxed), BUF_CENSUS[3].load(Relaxed))
 }
 
-/// The largest live buffers (`BUF_LIVE`): their MiB, "m" for mapped ones.
+/// The largest live buffers (`BUF_LIVE`): their MiB, "m" for mapped ones, and the call site
+/// that made them (16 MiB or more).
 pub fn buffer_largest(n: usize) -> String {
     let g = BUF_LIVE.lock().unwrap_or_else(|e| e.into_inner());
-    let mut v: Vec<(u64, bool)> = g.as_ref().map(|m| m.values().map(|&(mapped, size)| (size, mapped)).collect()).unwrap_or_default();
+    let mut v: Vec<(u64, bool, Option<&'static std::panic::Location<'static>>)> = g.as_ref().map(|m| m.values().map(|&(mapped, size, at)| (size, mapped, at)).collect()).unwrap_or_default();
     v.sort_by(|a, b| b.0.cmp(&a.0));
-    v.iter().take(n).map(|&(size, mapped)| format!("{}{}", size >> 20, if mapped { "m" } else { "" })).collect::<Vec<_>>().join(", ")
+    v.iter()
+        .take(n)
+        .map(|&(size, mapped, at)| {
+            let site = at.filter(|_| size >= 16 << 20).map_or(String::new(), |l| format!(" {}:{}", l.file().rsplit(['/', '\\']).next().unwrap_or(""), l.line()));
+            format!("{}{}{site}", size >> 20, if mapped { "m" } else { "" })
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
-fn buf_note(memory: vk::DeviceMemory, mapped: bool, size: u64, add: bool) {
+fn buf_note(memory: vk::DeviceMemory, mapped: bool, size: u64, add: bool, at: Option<&'static std::panic::Location<'static>>) {
     use std::sync::atomic::Ordering::Relaxed;
     let raw = vk::Handle::as_raw(memory);
     let mut g = BUF_LIVE.lock().unwrap_or_else(|e| e.into_inner());
     let live = g.get_or_insert_with(Default::default);
     let (mapped, size) = if add {
-        live.insert(raw, (mapped, size));
+        live.insert(raw, (mapped, size, at));
         (mapped, size)
     } else {
         match live.remove(&raw) {
-            Some(x) => x,
+            Some(x) => (x.0, x.1),
             None => return,
         }
     };
@@ -1017,8 +1025,8 @@ impl Gpu {
         };
         vkr(unsafe { self.device.bind_buffer_memory(buffer, memory, 0) }, "bind")?;
         // (Counted for the memory line, the large ones named once each: `BUF_CENSUS`.)
-        buf_note(memory, map, req.size, true);
         let at = std::panic::Location::caller();
+        buf_note(memory, map, req.size, true, Some(at));
         crate::addrbook::name_of(buffer, || crate::addrbook::Name::Buffer { bytes: req.size, at });
         crate::addrbook::name_of(memory, || crate::addrbook::Name::Buffer { bytes: req.size, at });
         let address = unsafe { self.device.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(buffer)) };
@@ -1042,7 +1050,7 @@ impl Gpu {
     }
 
     pub fn free_buffer(&self, b: Buffer) {
-        buf_note(b.memory, false, 0, false);
+        buf_note(b.memory, false, 0, false, None);
         unsafe {
             self.device.destroy_buffer(b.buffer, None);
             self.device.free_memory(b.memory, None);

@@ -51,7 +51,7 @@ pub(in crate::gpu::native_pass) const CAP: &str = "rres_sampler_cap";
 
 /// One named refusal, with the field the row prints.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(in crate::gpu::native_pass) struct SamplerRefusal {
+pub(in crate::gpu) struct SamplerRefusal {
     pub name: &'static str,
     pub field: &'static str,
 }
@@ -62,7 +62,7 @@ fn refuse<T>(name: &'static str, field: &'static str) -> Result<T, SamplerRefusa
 
 /// What the device decides about a sampler. The decode takes them so it stays pure.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub(in crate::gpu::native_pass) struct SamplerCaps {
+pub(in crate::gpu) struct SamplerCaps {
     /// `samplerMirrorClampToEdge` is enabled (`vk::mirror_clamp`).
     pub mirror_once: bool,
     /// `maxSamplerLodBias`.
@@ -74,7 +74,7 @@ pub(in crate::gpu::native_pass) struct SamplerCaps {
 /// Address mode, from the S# clamp field. 0 wrap, 1 mirror, 2 clamp to the last texel, 3 mirror once to the last
 /// texel, 6 clamp to border. Modes 4, 5 and 7 have no exact Vulkan mode and refuse.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(in crate::gpu::native_pass) enum Addr {
+pub(in crate::gpu) enum Addr {
     Repeat,
     Mirror,
     ClampEdge,
@@ -84,7 +84,7 @@ pub(in crate::gpu::native_pass) enum Addr {
 
 /// Mip filter, from s2[26:28): 0 none, 1 point, 2 linear. 3 refuses.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(in crate::gpu::native_pass) enum Mip {
+pub(in crate::gpu) enum Mip {
     None,
     Point,
     Linear,
@@ -92,7 +92,7 @@ pub(in crate::gpu::native_pass) enum Mip {
 
 /// Border colour type, from s3[30:32): 0 transparent black, 1 opaque black, 2 opaque white. 3 refuses.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(in crate::gpu::native_pass) enum Border {
+pub(in crate::gpu) enum Border {
     TransparentBlack,
     OpaqueBlack,
     OpaqueWhite,
@@ -100,7 +100,7 @@ pub(in crate::gpu::native_pass) enum Border {
 
 /// The decoded S#: only the game's words, in whole units (lod values in 1/256).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(in crate::gpu::native_pass) struct SamplerSpec {
+pub(in crate::gpu) struct SamplerSpec {
     pub addr: [Addr; 3],
     pub mag_linear: bool,
     pub min_linear: bool,
@@ -218,7 +218,7 @@ fn field(v: u32, lo: u32, n: u32) -> u32 {
 /// anisotropy (reserved ratio, then ratio above 1:1), lod bias, lod range.
 ///
 /// native: not yet checked.
-pub(in crate::gpu::native_pass) fn decode(s: [u32; 4], compare: bool, caps: SamplerCaps) -> Result<SamplerSpec, SamplerRefusal> {
+pub(in crate::gpu) fn decode(s: [u32; 4], compare: bool, caps: SamplerCaps) -> Result<SamplerSpec, SamplerRefusal> {
     for (word, table) in s.iter().zip(UNMAPPED.iter()) {
         for &(mask, name) in *table {
             if let Some(name) = unread_name(s, name).filter(|_| word & mask != 0) {
@@ -277,7 +277,7 @@ pub(in crate::gpu::native_pass) fn decode(s: [u32; 4], compare: bool, caps: Samp
 /// override. Mip filter none keeps the Vulkan `max_lod = min_lod + 0.25` recipe (the PC way, INFERRED).
 ///
 /// native: not yet checked.
-pub(in crate::gpu::native_pass) fn create_info(spec: &SamplerSpec) -> vk::SamplerCreateInfo<'static> {
+pub(in crate::gpu) fn create_info(spec: &SamplerSpec) -> vk::SamplerCreateInfo<'static> {
     let mode = |a: Addr| match a {
         Addr::Repeat => vk::SamplerAddressMode::REPEAT,
         Addr::Mirror => vk::SamplerAddressMode::MIRRORED_REPEAT,

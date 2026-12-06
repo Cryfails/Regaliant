@@ -264,12 +264,15 @@ fn depends(t: Tt, i: usize) -> bool {
     ((t >> (1 << i)) ^ t) & !ATOM_TT[i] != 0
 }
 
-/// `t` with atom `i` quantified out for all values: an assignment stays only
-/// when it is in `t` for both values of atom `i`.
-fn forall_atom(t: Tt, i: usize) -> Tt {
+/// `t` with atom `i` quantified out existentially: an assignment is in the
+/// result when it is in `t` for either value of atom `i`. A freed atom can
+/// take any value in any lane, so the care set may only grow; keeping only
+/// the assignments in `t` for both values would drop lanes that can occur
+/// and let a piece look like it covers every lane that runs a load.
+fn exists_atom(t: Tt, i: usize) -> Tt {
     let s = 1 << i;
-    let both = t & (t >> s) & !ATOM_TT[i];
-    both | (both << s)
+    let either = (t | (t >> s)) & !ATOM_TT[i];
+    either | (either << s)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -382,7 +385,7 @@ impl Lanes {
             }
         }
         self.pieces.retain(|p| !depends(p.mask, i));
-        self.care = forall_atom(self.care, i);
+        self.care = exists_atom(self.care, i);
         self.atom_pc[i] = None;
     }
 

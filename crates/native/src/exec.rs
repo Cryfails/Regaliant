@@ -1016,6 +1016,78 @@ struct LaneParts {
     wbg: Option<WbGather>,
 }
 
+/// What a submission held, counted since the submission before, and the executor's flip then:
+/// a heavy submission's report (`Exec::take_heavy`). The GPU's time of one flip at an arrival
+/// reached 0.8 s, at the boot's first movie 0.7-1 s, and timing each command hid it.
+#[derive(Clone, Copy, Default, Debug)]
+pub struct SubWhat {
+    pub flip: u64,
+    pub cbs: u32,
+    pub draws: u64,
+    pub dispatches: u64,
+    pub passes: u64,
+    pub uploads: u64,
+    pub upload_bytes: u64,
+    pub copies: u64,
+    pub clears: u64,
+    pub barriers: u64,
+    pub zeroed: u64,
+    pub readback_bytes: u64,
+    /// The sparse binds since the submission before (batches, their ms on the CPU), the
+    /// semaphores it waited for, the write-backs' and imports' bytes copied, the ring's bytes
+    /// copied to video memory, the CP writes and fills.
+    pub binds: u64,
+    pub bind_ns: u64,
+    pub waits: u32,
+    pub wb_bytes: u64,
+    pub import_bytes: u64,
+    pub ring_bytes: u64,
+    pub writes: u64,
+    pub fills: u64,
+    /// The write-back gathers recorded (both lanes'), lane 0's gather numbers [from, to), and at
+    /// its reclaim from their heads: the pages their touched-page lists held, the pages taken
+    /// through the ring, the pages stored straight into imported guest memory.
+    pub gathers: u64,
+    pub gk: (u64, u64),
+    pub listed: u64,
+    pub records: u64,
+    pub landed: u64,
+}
+
+impl std::fmt::Display for SubWhat {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "submitted at executor flip {}: {} command buffers, {} draws, {} dispatches, {} render passes, {} uploads ({} KiB), {} copies, {} clears, {} full barriers, {} images zeroed, {} KiB read back; {} sparse binds before it ({:.1} ms), {} semaphores waited for, write-backs {} KiB, imports {} KiB, the ring {} KiB, {} CP writes, {} fills, {} write-back gathers (lane 0's {}: {} pages listed, {} through the ring, {} stored straight)",
+            self.flip,
+            self.cbs,
+            self.draws,
+            self.dispatches,
+            self.passes,
+            self.uploads,
+            self.upload_bytes >> 10,
+            self.copies,
+            self.clears,
+            self.barriers,
+            self.zeroed,
+            self.readback_bytes >> 10,
+            self.binds,
+            self.bind_ns as f64 / 1e6,
+            self.waits,
+            self.wb_bytes >> 10,
+            self.import_bytes >> 10,
+            self.ring_bytes >> 10,
+            self.writes,
+            self.fills,
+            self.gathers,
+            self.gk.1 - self.gk.0,
+            self.listed,
+            self.records,
+            self.landed
+        )
+    }
+}
+
 struct InFlight {
     value: u64,
     /// The executor's command buffers of the submission (its pool's), and the recording worker's
@@ -1024,6 +1096,7 @@ struct InFlight {
     wjobs: Vec<u64>,
     /// Its GPU timestamps' pair (`Exec::tq`).
     slot: Option<u32>,
+    what: SubWhat,
 }
 
 /// A part of the submission being recorded (`Exec::segs`): a command buffer of the executor's, ended,
@@ -1478,6 +1551,12 @@ pub struct Exec {
     cb_slot: Option<u32>,
     /// The latest end timestamp counted (`Stats::gpu_busy_ns`: the spans' union).
     tq_covered: u64,
+    /// The executor's flip (set by its owner at each), the counts at the last submission, and the
+    /// heaviest timed submissions since `take_heavy` (the GPU's own ns, its span's, what it held).
+    pub flip_now: u64,
+    sub_at: SubWhat,
+    sub_gn: u64,
+    heavy: Vec<(u64, u64, SubWhat)>,
     /// A one-flip GPU profile under way (`gprof_begin`).
     gprof: Option<GProf>,
     /// The last direct dispatch's groups (the GPU profile's marks).
@@ -1635,7 +1714,7 @@ impl Exec {
         let period = unsafe { gpu.instance.get_physical_device_properties(gpu.pdev) }.limits.timestamp_period as f64;
         let tq = unsafe { gpu.device.create_query_pool(&vk::QueryPoolCreateInfo::default().query_type(vk::QueryType::TIMESTAMP).query_count(2 * TQ_PAIRS), None) }.ok().map(|p| (p, period));
         let rc = defer::Recorder::new(gpu.device.clone(), gpu.cond.clone(), gpu.ckpt.clone(), gpu.marker.clone());
-        Ok(Exec { gpu, mirror, ring, ring_head: 0, staging, st_head: 0, st_marks: RingMarks::default(), ring_marks: RingMarks::default(), zero, zero_ready: false, lod_rb, gds, watch, debug, pool, cb: None, dirty: false, dirty_light: false, dirty_site: 0, marks_open: Vec::new(), light_uploads: true, timeline, value: 0, bind_timeline, bind_value: 0, in_flight: VecDeque::new(), retire_pending: Vec::new(), released_pins: Vec::new(), retire_queue: VecDeque::new(), retire_mem_pending: Vec::new(), retire_mem_queue: VecDeque::new(), free: Vec::new(), stats: Stats::default(), images: ImageArena::default(), serial: false, serial_dispatches: false, when: None, rec_loads: [Vec::new(), Vec::new()], stencil_probe: false, batch: None, draw_writes: false, draw_join: (false, None, None), cb_serial: 0, gfx_state: GfxCache::default(), wb: None, wmarks: None, wbg: None, wb_head: 0, wb_inflight: VecDeque::new(), wb_released: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)), marks: Vec::new(), marked: 0, guard: None, share: None, probes, probe_free: (0..PROBE_SLOTS).rev().collect(), tq, tq_next: 0, cb_slot: None, tq_covered: 0, gprof: None, last_groups: 0, cbind: None, crun: None, disp_writes: Vec::new(), gq: 0, batch_spare: Vec::new(), draw_copies: Vec::new(), istretch: None, rec_ctx: None, rec: None, rec_failed: false, segs: Vec::new(), lane: 0, lane_other: None, ring_base: 0, ring_size: RING_BYTES, st_base: 0, st_size: STAGING_BYTES, l1_timeline: vk::Semaphore::null(), l1_value: 0, tl_done: [0; 2], l1_in_flight: VecDeque::new(), waits: [None, None], waited_l1: 0, waited_sub: [0, 0], marked_since: [false, false], mdi_last_sig: 0, ring_vram, ring_dev, ring_copied: 0, ring_pending: Vec::new(), wbc: None, wbc_on: false, wbc_tag: 0, sub: None, join, bind_waited: [0, 0], rc, defer: false, spin: None })
+        Ok(Exec { gpu, mirror, ring, ring_head: 0, staging, st_head: 0, st_marks: RingMarks::default(), ring_marks: RingMarks::default(), zero, zero_ready: false, lod_rb, gds, watch, debug, pool, cb: None, dirty: false, dirty_light: false, dirty_site: 0, marks_open: Vec::new(), light_uploads: true, timeline, value: 0, bind_timeline, bind_value: 0, in_flight: VecDeque::new(), retire_pending: Vec::new(), released_pins: Vec::new(), retire_queue: VecDeque::new(), retire_mem_pending: Vec::new(), retire_mem_queue: VecDeque::new(), free: Vec::new(), stats: Stats::default(), images: ImageArena::default(), serial: false, serial_dispatches: false, when: None, rec_loads: [Vec::new(), Vec::new()], stencil_probe: false, batch: None, draw_writes: false, draw_join: (false, None, None), cb_serial: 0, gfx_state: GfxCache::default(), wb: None, wmarks: None, wbg: None, wb_head: 0, wb_inflight: VecDeque::new(), wb_released: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)), marks: Vec::new(), marked: 0, guard: None, share: None, probes, probe_free: (0..PROBE_SLOTS).rev().collect(), tq, tq_next: 0, cb_slot: None, tq_covered: 0, flip_now: 0, sub_at: SubWhat::default(), sub_gn: 0, heavy: Vec::new(), gprof: None, last_groups: 0, cbind: None, crun: None, disp_writes: Vec::new(), gq: 0, batch_spare: Vec::new(), draw_copies: Vec::new(), istretch: None, rec_ctx: None, rec: None, rec_failed: false, segs: Vec::new(), lane: 0, lane_other: None, ring_base: 0, ring_size: RING_BYTES, st_base: 0, st_size: STAGING_BYTES, l1_timeline: vk::Semaphore::null(), l1_value: 0, tl_done: [0; 2], l1_in_flight: VecDeque::new(), waits: [None, None], waited_l1: 0, waited_sub: [0, 0], marked_since: [false, false], mdi_last_sig: 0, ring_vram, ring_dev, ring_copied: 0, ring_pending: Vec::new(), wbc: None, wbc_on: false, wbc_tag: 0, sub: None, join, bind_waited: [0, 0], rc, defer: false, spin: None })
     }
 
     /// The pipeline of a program for these group size, RSRC2 and wave size
@@ -1991,7 +2070,7 @@ impl Exec {
             let _q = crate::gpu::queue_lock();
             vkr(unsafe { self.gpu.device.queue_submit(self.gpu.queue, &si, vk::Fence::null()) }, "submit (lanes' join)")?;
         }
-        self.in_flight.push_back(InFlight { value: self.value, cbs: Vec::new(), wjobs: Vec::new(), slot: None });
+        self.in_flight.push_back(InFlight { value: self.value, cbs: Vec::new(), wjobs: Vec::new(), slot: None, what: SubWhat::default() });
         for (img, views) in self.retire_pending.drain(..) {
             self.retire_queue.push_back((self.value, img, views));
         }
@@ -2060,6 +2139,79 @@ impl Exec {
 
     /// Command buffers of completed submissions back to the free list (all
     /// of them, waiting for the last, when `all`).
+    /// The counts since the last submission (`SubWhat`), the last's moved here.
+    fn sub_what(&mut self, cbs: usize, waits: usize) -> SubWhat {
+        let s = &self.stats;
+        let now = SubWhat { flip: self.flip_now, cbs: cbs as u32, draws: s.draws, dispatches: s.dispatches, passes: s.passes, uploads: s.uploads, upload_bytes: s.upload_bytes, copies: s.copies, clears: s.clears, barriers: s.full_barriers, zeroed: s.images_zeroed, readback_bytes: s.readback_bytes, binds: s.binds, bind_ns: s.bind_ns, waits: waits as u32, wb_bytes: s.wb_bytes, import_bytes: s.import_bytes, ring_bytes: s.ring_copied_bytes, writes: s.writes, fills: s.fills, gathers: s.wb_gathers, ..SubWhat::default() };
+        let a = std::mem::replace(&mut self.sub_at, now);
+        // (Lane 0's gathers go into lane 0's submissions only: their numbers since its last one.)
+        let gk = if self.lane == 0 {
+            let n = self.wbg.as_ref().map_or(0, |g| g.n);
+            let r = (self.sub_gn.min(n), n);
+            self.sub_gn = n;
+            r
+        } else {
+            (0, 0)
+        };
+        SubWhat {
+            draws: now.draws.saturating_sub(a.draws),
+            dispatches: now.dispatches.saturating_sub(a.dispatches),
+            passes: now.passes.saturating_sub(a.passes),
+            uploads: now.uploads.saturating_sub(a.uploads),
+            upload_bytes: now.upload_bytes.saturating_sub(a.upload_bytes),
+            copies: now.copies.saturating_sub(a.copies),
+            clears: now.clears.saturating_sub(a.clears),
+            barriers: now.barriers.saturating_sub(a.barriers),
+            zeroed: now.zeroed.saturating_sub(a.zeroed),
+            readback_bytes: now.readback_bytes.saturating_sub(a.readback_bytes),
+            binds: now.binds.saturating_sub(a.binds),
+            bind_ns: now.bind_ns.saturating_sub(a.bind_ns),
+            wb_bytes: now.wb_bytes.saturating_sub(a.wb_bytes),
+            import_bytes: now.import_bytes.saturating_sub(a.import_bytes),
+            ring_bytes: now.ring_bytes.saturating_sub(a.ring_bytes),
+            writes: now.writes.saturating_sub(a.writes),
+            fills: now.fills.saturating_sub(a.fills),
+            gathers: now.gathers.saturating_sub(a.gathers),
+            gk,
+            ..now
+        }
+    }
+
+    /// A done submission's gathers counted from lane 0's heads (`SubWhat::gk`; the heads keep the
+    /// last WB_HEADS gathers'): the touched-page lists' pages, the records, the pages landed.
+    fn gather_counts(&self, mut w: SubWhat) -> SubWhat {
+        let (a, b) = w.gk;
+        if b <= a || b - a > WB_HEADS / 2 {
+            return w;
+        }
+        let g = if self.lane == 0 { self.wbg.as_ref() } else { self.lane_other.as_ref().and_then(|o| o.wbg.as_ref()) };
+        let Some(h) = g.map(|g| g.heads.ptr as *const u32) else { return w };
+        let rd = |i: u64| unsafe { std::ptr::read_volatile(h.add(i as usize)) };
+        let (r0, l0) = if a == 0 { (0, 0) } else { (rd((a - 1) % WB_HEADS), rd(WB_HEADS + (a - 1) % WB_HEADS)) };
+        w.records = rd((b - 1) % WB_HEADS).wrapping_sub(r0) as u64;
+        w.landed = rd(WB_HEADS + (b - 1) % WB_HEADS).wrapping_sub(l0) as u64;
+        w.listed = (a..b).map(|k| rd(2 * WB_HEADS + k % WB_HEADS) as u64).sum();
+        w
+    }
+
+    /// A timed submission's GPU time (its own, past the one before's end, and its span): the four
+    /// heaviest kept until `take_heavy`.
+    fn note_heavy(&mut self, own: u64, span: u64, what: SubWhat) {
+        if self.heavy.len() < 4 {
+            self.heavy.push((own, span, what));
+        } else if let Some(m) = self.heavy.iter_mut().min_by_key(|h| h.0).filter(|m| m.0 < own) {
+            *m = (own, span, what);
+        }
+    }
+
+    /// The heaviest timed submissions reclaimed since the last call, heaviest first (the GPU's own
+    /// ns, its span's, what it held).
+    pub fn take_heavy(&mut self) -> Vec<(u64, u64, SubWhat)> {
+        let mut h = std::mem::take(&mut self.heavy);
+        h.sort_by(|a, b| b.0.cmp(&a.0));
+        h
+    }
+
     fn reclaim(&mut self, all: bool) -> Result<(), String> {
         if all {
             if let Some(last) = self.in_flight.back() {
@@ -2113,7 +2265,10 @@ impl Exec {
                 if unsafe { self.gpu.device.get_query_pool_results(pool, 2 * slot, &mut t, vk::QueryResultFlags::TYPE_64) }.is_ok() && t[1] >= t[0] {
                     let from = t[0].max(self.tq_covered);
                     if t[1] > from {
-                        self.stats.gpu_busy_ns += ((t[1] - from) as f64 * period) as u64;
+                        let own = ((t[1] - from) as f64 * period) as u64;
+                        self.stats.gpu_busy_ns += own;
+                        let what = self.gather_counts(f.what);
+                        self.note_heavy(own, ((t[1] - t[0]) as f64 * period) as u64, what);
                     }
                     self.tq_covered = self.tq_covered.max(t[1]);
                     self.stats.gpu_timed += 1;
@@ -2411,8 +2566,8 @@ impl Exec {
         let (_pool, set) = self.gpu.buffer_set(set_layout, &[(0, vk::DescriptorType::STORAGE_BUFFER, b.buffer, b.size), (1, vk::DescriptorType::STORAGE_BUFFER, ring.buffer, ring.size), (2, vk::DescriptorType::STORAGE_BUFFER, wanted.buffer, wanted.size), (3, vk::DescriptorType::STORAGE_BUFFER, table.buffer, table.size)])?;
         let set_layout_kept = set_layout;
         let (pipeline, _) = self.gpu.compute_pipeline(&rdna::kernels::native_wb_gather(), layout)?;
-        let heads = self.gpu.buffer(WB_HEADS * 8, true)?;
-        unsafe { std::ptr::write_bytes(heads.ptr, 0, (WB_HEADS * 8) as usize) };
+        let heads = self.gpu.buffer(WB_HEADS * 12, true)?;
+        unsafe { std::ptr::write_bytes(heads.ptr, 0, (WB_HEADS * 12) as usize) };
         self.wmarks = Some(b);
         self.wbg = Some(WbGather { pipeline, layout, set_layout: set_layout_kept, set, ring, wanted, heads, n: 0, table });
         Ok(())
@@ -2443,8 +2598,8 @@ impl Exec {
         WB_RING_CACHED.store(cached, std::sync::atomic::Ordering::Relaxed);
         unsafe { std::ptr::write_bytes(ring.ptr, 0, 4 * rdna::kernels::WB_GATHER_HEADER_DWORDS as usize) };
         let (_pool, set) = self.gpu.buffer_set(set_layout, &[(0, vk::DescriptorType::STORAGE_BUFFER, b.buffer, b.size), (1, vk::DescriptorType::STORAGE_BUFFER, ring.buffer, ring.size), (2, vk::DescriptorType::STORAGE_BUFFER, wanted.buffer, wanted.size), (3, vk::DescriptorType::STORAGE_BUFFER, table.buffer, table.size)])?;
-        let heads = self.gpu.buffer(WB_HEADS * 8, true)?;
-        unsafe { std::ptr::write_bytes(heads.ptr, 0, (WB_HEADS * 8) as usize) };
+        let heads = self.gpu.buffer(WB_HEADS * 12, true)?;
+        unsafe { std::ptr::write_bytes(heads.ptr, 0, (WB_HEADS * 12) as usize) };
         Ok((b, WbGather { pipeline, layout, set_layout, set, ring, wanted, heads, n: 0, table }))
     }
 
@@ -2515,6 +2670,9 @@ impl Exec {
         if self.wbc_on && self.lane == 0 {
             self.wbc_copy(cb, marks, list, window)?;
         }
+        // (The list's count, read like the dispatch reads it, for the heavy report:
+        // `gather_counts`.)
+        unsafe { self.rc.cmd_copy_buffer(cb, marks, heads, &[vk::BufferCopy { src_offset: list, dst_offset: (2 * WB_HEADS + k % WB_HEADS) * 4, size: 4 }]) };
         let heap = self.gpu.heap_set;
         unsafe {
             let d = &self.rc;
@@ -2532,9 +2690,11 @@ impl Exec {
             // (The heads after this gather, for its act: the ring's from its header, the landed
             // list's from its count in video memory, which the header's dwords 5 and 7 take too.)
             let landed = rdna::kernels::MARK_LANDED_AT as u64 * 4;
-            self.rc.cmd_copy_buffer(cb, ring, heads, &[vk::BufferCopy { src_offset: 0, dst_offset: (k % WB_HEADS) * 4, size: 4 }]);
-            self.rc.cmd_copy_buffer(cb, marks, heads, &[vk::BufferCopy { src_offset: landed, dst_offset: (WB_HEADS + k % WB_HEADS) * 4, size: 4 }]);
-            self.rc.cmd_copy_buffer(cb, marks, ring, &[vk::BufferCopy { src_offset: landed, dst_offset: 5 * 4, size: 4 }, vk::BufferCopy { src_offset: landed, dst_offset: 7 * 4, size: 4 }]);
+            // (The gather's counters in video memory, `MARK_COUNTS_AT`: the pages skipped, the
+            // ring's head and its peak occupancy, into the header's dwords 4, 0 and 6.)
+            let counts = rdna::kernels::MARK_COUNTS_AT as u64 * 4;
+            self.rc.cmd_copy_buffer(cb, marks, heads, &[vk::BufferCopy { src_offset: counts + 4, dst_offset: (k % WB_HEADS) * 4, size: 4 }, vk::BufferCopy { src_offset: landed, dst_offset: (WB_HEADS + k % WB_HEADS) * 4, size: 4 }]);
+            self.rc.cmd_copy_buffer(cb, marks, ring, &[vk::BufferCopy { src_offset: landed, dst_offset: 5 * 4, size: 4 }, vk::BufferCopy { src_offset: landed, dst_offset: 7 * 4, size: 4 }, vk::BufferCopy { src_offset: counts, dst_offset: 4 * 4, size: 4 }, vk::BufferCopy { src_offset: counts + 4, dst_offset: 0, size: 4 }, vk::BufferCopy { src_offset: counts + 8, dst_offset: 6 * 4, size: 4 }]);
         }
         self.need_full();
         if let Some(g) = self.wbg.as_mut() {
@@ -3151,12 +3311,15 @@ impl Exec {
             // submission, which waits for this one.)
             self.st_marks.submitted(self.st_head, val);
             self.ring_marks.submitted(self.ring_head, val);
+            // (Lane 1's work untimed: its counts not left to lane 0's next submission.)
+            let _ = self.sub_what(0, 0);
             self.l1_in_flight.push_back((val, own, wjobs));
             self.stats.submits += 1;
             self.stats.flush_ns += t0.elapsed().as_nanos() as u64;
             return Ok(());
         }
-        self.in_flight.push_back(InFlight { value: self.value, cbs: own, wjobs, slot });
+        let what = self.sub_what(own.len() + wjobs.len(), wait_sems.len());
+        self.in_flight.push_back(InFlight { value: self.value, cbs: own, wjobs, slot, what });
         // (With the lanes' join the retirements wait for it instead, `submit_guest_join`.)
         if self.join.is_none() {
             for (img, views) in self.retire_pending.drain(..) {

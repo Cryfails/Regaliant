@@ -272,7 +272,14 @@ pub const MARK_AUX_WORDS: u32 = (MARK_SPAN_BYTES / 4096 / 32) as u32;
 /// page and cleared before a batch that may write it again is pushed).
 pub const MARK_HELD_AT: u32 = MARK_AUX_AT + MARK_AUX_WORDS;
 pub const MARK_HELD_WORDS: u32 = (MARK_SPAN_BYTES / 4096 / 32) as u32;
-pub const MARK_TOTAL_WORDS: u32 = MARK_HELD_AT + MARK_HELD_WORDS;
+/// Then `native_wb_gather`'s counters in video memory, copied into its header after each gather
+/// (`Exec::wb_gather`): [0] the pages it skipped (not wanted), counting up (header dword 4);
+/// [1] the ring's head, its records taken, counting up (dword 0 and the gather's heads); [2]
+/// the ring's peak occupancy (dword 6). Kept in the header in host memory, every page's adds and
+/// compare and swaps went over the bus to the host (2026-12-06).
+pub const MARK_COUNTS_AT: u32 = MARK_HELD_AT + MARK_HELD_WORDS;
+pub const MARK_COUNTS_WORDS: u32 = 4;
+pub const MARK_TOTAL_WORDS: u32 = MARK_COUNTS_AT + MARK_COUNTS_WORDS;
 /// `mirror_scatter_counting`'s buckets: 2^WB_BUCKET_SHIFT pages (1 MiB).
 pub const WB_BUCKET_SHIFT: u32 = 8;
 pub const WB_BUCKETS: u32 = (MARK_SPAN_BYTES / 4096 >> WB_BUCKET_SHIFT) as u32;
@@ -492,16 +499,18 @@ pub const WB_LANDED_N: u32 = 1 << 21;
 /// The native executor's exact write-back gather (its alone mode, NATIVE-DESIGN.md 7k):
 /// workgroup g takes the g-th page of the touched-page list (MARK_LIST_AT; past its count or
 /// MARK_LIST_CAP it does nothing; workgroup 0 copies the count to output dword 3). A page with
-/// marked dwords takes the ring's next record (output dword 0, counting up; record slot & `mask`)
-/// while the ring holds fewer than its `mask` + 1 records unconsumed by the host (output dword 1;
-/// the slot taken by compare and swap against the head read with the room, so the whole ring is
-/// usable and every slot taken is written; the peak occupancy kept in output dword 6): its index,
-/// its 32 mask words and its 1,024 dwords read from the mirror at `mirror` + page * 4096 (the
-/// device address of the map window's first byte in the mirror); else it is counted dropped
-/// (output dword 2). Its mask words and touched bit are cleared either way. Workgroups of
-/// GATHER_LOCAL_SIZE: invocation t takes mask word t and its 32 dwords. Only the pages whose bit is
+/// marked dwords takes the ring's next record (its head in video memory, MARK_COUNTS_AT + 1,
+/// counting up; record slot & `mask`) while the ring holds fewer than its `mask` + 1 records
+/// unconsumed by the host (output dword 1; the slot taken by compare and swap against the head
+/// read with the room, so the whole ring is usable and every slot taken is written; the peak
+/// occupancy kept in MARK_COUNTS_AT + 2): its index, its 32 mask words and its marked lines'
+/// dwords read from the mirror at `mirror` + page * 4096 (the device address of the map window's
+/// first byte in the mirror; a line's 32 dwords at the record's dword 33 + 32 * line, lines
+/// without marks left unwritten); else it is counted dropped (output dword 2). Its mask words and
+/// touched bit are cleared either way. Workgroups of GATHER_LOCAL_SIZE: invocation t takes mask
+/// word t, and dword t of each marked line. Only the pages whose bit is
 /// set in binding 2 (a bit a page of the window, the host's: the small results the CPU reads) take
-/// records; the others' marks are cleared and they are counted skipped (output dword 4): every
+/// records; the others' marks are cleared and they are counted skipped (MARK_COUNTS_AT): every
 /// store of the window written back through the host was ~1.4 G dwords at the boot. Binding 0 the
 /// written-bit map, binding 1 the host output (records from dword WB_GATHER_HEADER_DWORDS).
 /// Binding 3 a u64 (two u32) a 16 KiB block of the window: the device address of the block's
@@ -562,7 +571,6 @@ fn build_wb_gather() -> Result<Vec<u32>, rspirv::dr::Error> {
     let pcv = global(&mut b, p_pc, StorageClass::PushConstant);
     let c = |b: &mut Builder, v: u32| b.constant_bit32(u32t, v);
     let (c0, c1, c2, c3, c5, c31, c32, c33) = (c(&mut b, 0), c(&mut b, 1), c(&mut b, 2), c(&mut b, 3), c(&mut b, 5), c(&mut b, 31), c(&mut b, 32), c(&mut b, 33));
-    let c4 = c(&mut b, 4);
     let c32_64 = b.constant_bit64(u64t, 32);
     let c4096_64 = b.constant_bit64(u64t, 4096);
     let c128_64 = b.constant_bit64(u64t, 128);
@@ -731,14 +739,17 @@ fn build_wb_gather() -> Result<Vec<u32>, rspirv::dr::Error> {
     let wsh = b.shift_right_logical(u32t, None, wword, wbit)?;
     let wone = b.bitwise_and(u32t, None, wsh, c1)?;
     let want = b.i_not_equal(bool_, None, wone, c0)?;
-    // Lane 0 takes a record; the others learn its slot.
+    let none = b.constant_bit32(u32t, u32::MAX);
+    // Lane 0 takes a record for a wanted page; the others learn its slot. (An unwanted page
+    // reads nothing more of the host's memory: no slot, `none`.)
+    let take = b.logical_and(bool_, None, is0, want)?;
     let (l_t, l_td) = (b.id(), b.id());
     b.selection_merge(l_td, SelectionControl::NONE)?;
-    b.branch_conditional(is0, l_t, l_td, [])?;
+    b.branch_conditional(take, l_t, l_td, [])?;
     b.begin_block(Some(l_t))?;
-    let pcnt = b.access_chain(p_u, None, out, [c0, c0])?;
+    let head_at = c(&mut b, MARK_COUNTS_AT + 1);
+    let pcnt = b.access_chain(p_u, None, marks, [c0, head_at])?;
     let pcons = b.access_chain(p_u, None, out, [c0, c1])?;
-    let none = b.constant_bit32(u32t, u32::MAX);
     // (The slot taken by compare and swap while the ring has room: a slot is taken only where it
     // lies within a ring's length of the consumed, so the whole ring is usable. An add after a
     // check kept half the ring for the workgroups checking at once: 8,192 of 16,384 records, and
@@ -772,14 +783,14 @@ fn build_wb_gather() -> Result<Vec<u32>, rspirv::dr::Error> {
     b.branch_conditional(took, l_pk, l_pkd, [])?;
     b.begin_block(Some(l_pk))?;
     let occ = b.i_add(u32t, None, inflight, c1)?;
-    let c6 = c(&mut b, 6);
-    let ppeak = b.access_chain(p_u, None, out, [c0, c6])?;
+    let peak_at = c(&mut b, MARK_COUNTS_AT + 2);
+    let ppeak = b.access_chain(p_u, None, marks, [c0, peak_at])?;
     b.atomic_u_max(u32t, None, ppeak, scope_dev, sem_none, occ)?;
     b.branch(l_pkd)?;
     b.begin_block(Some(l_pkd))?;
     b.branch(l_td)?;
     b.begin_block(Some(l_td))?;
-    let s_phi = b.phi(u32t, None, [(s_lane0, l_pkd), (c0, l_ring)])?;
+    let s_phi = b.phi(u32t, None, [(s_lane0, l_pkd), (none, l_ring)])?;
     let slot = b.group_non_uniform_broadcast_first(u32t, None, scope_sg, s_phi)?;
     let room = b.i_not_equal(bool_, None, slot, none)?;
     let (l_r, l_drop, l_rd2) = (b.id(), b.id(), b.id());
@@ -801,25 +812,40 @@ fn build_wb_gather() -> Result<Vec<u32>, rspirv::dr::Error> {
     let ri = b.i_add(u32t, None, r1, lid)?;
     let pr = b.access_chain(p_u, None, out, [c0, ri])?;
     b.store(pr, mw, None, [])?;
-    // Its mask word's 32 dwords from the mirror: mirror + page * 4096 + t * 128 + 4 j.
+    // Its marked lines from the mirror, line by line, the wave together like the direct stores: at
+    // step s lane l copies dword l of line s (mirror + page * 4096 + 128 s + 4 l) into the record's
+    // dword 33 + 32 s + l, a line without marks (line s's mark word, lane s's) left out: the host
+    // reads only marked dwords. (Each lane copying its own line dword by dword made 1,024 stores
+    // of 4 bytes a page into host memory, 128 bytes apart: ~48 us a page, one gather of 11,264
+    // records 0.42 s at an arrival, 2026-12-06.)
     let page64 = b.u_convert(u64t, None, page)?;
     let pofs = b.i_mul(u64t, None, page64, c4096_64)?;
     let lid64 = b.u_convert(u64t, None, lid)?;
-    let lofs = b.i_mul(u64t, None, lid64, c128_64)?;
+    let c4_64r = b.constant_bit64(u64t, 4);
+    let lofs = b.i_mul(u64t, None, lid64, c4_64r)?;
     let base = b.i_add(u64t, None, mirror, pofs)?;
     let base = b.i_add(u64t, None, base, lofs)?;
+    let _ = c128_64;
     let r33 = b.i_add(u32t, None, rec, c33)?;
-    let lw = b.i_mul(u32t, None, lid, c32)?;
-    let vbase = b.i_add(u32t, None, r33, lw)?;
+    let vbase = b.i_add(u32t, None, r33, lid)?;
     for j in 0..32u32 {
-        let off = b.constant_bit64(u64t, 4 * j as u64);
+        let kj = c(&mut b, j);
+        let wj = b.group_non_uniform_broadcast(u32t, None, scope_sg, mw, kj)?;
+        let line_marked = b.i_not_equal(bool_, None, wj, c0)?;
+        let (l_s, l_sd) = (b.id(), b.id());
+        b.selection_merge(l_sd, SelectionControl::NONE)?;
+        b.branch_conditional(line_marked, l_s, l_sd, [])?;
+        b.begin_block(Some(l_s))?;
+        let off = b.constant_bit64(u64t, 128 * j as u64);
         let a = b.i_add(u64t, None, base, off)?;
         let ptr = b.convert_u_to_ptr(p_dev, None, a)?;
         let v = b.load(u32t, None, ptr, Some(spirv::MemoryAccess::ALIGNED), [lit(4)])?;
-        let kj = c(&mut b, j);
-        let oi = b.i_add(u32t, None, vbase, kj)?;
+        let kl = c(&mut b, 32 * j);
+        let oi = b.i_add(u32t, None, vbase, kl)?;
         let po = b.access_chain(p_u, None, out, [c0, oi])?;
         b.store(po, v, None, [])?;
+        b.branch(l_sd)?;
+        b.begin_block(Some(l_sd))?;
     }
     b.branch(l_rd2)?;
     // Past the capacity: counted dropped (its dwords not written back).
@@ -828,9 +854,21 @@ fn build_wb_gather() -> Result<Vec<u32>, rspirv::dr::Error> {
     b.selection_merge(l_dcd, SelectionControl::NONE)?;
     b.branch_conditional(is0, l_dc, l_dcd, [])?;
     b.begin_block(Some(l_dc))?;
-    let which = b.select(u32t, None, want, c2, c4)?;
-    let pdrop = b.access_chain(p_u, None, out, [c0, which])?;
+    // (Dropped, the ring full: the header's dword 2. Skipped, not wanted: the count in video
+    // memory, `MARK_COUNTS_AT`.)
+    let (l_dw, l_ds, l_dd) = (b.id(), b.id(), b.id());
+    b.selection_merge(l_dd, SelectionControl::NONE)?;
+    b.branch_conditional(want, l_dw, l_ds, [])?;
+    b.begin_block(Some(l_dw))?;
+    let pdrop = b.access_chain(p_u, None, out, [c0, c2])?;
     b.atomic_i_add(u32t, None, pdrop, scope_dev, sem_none, c1)?;
+    b.branch(l_dd)?;
+    b.begin_block(Some(l_ds))?;
+    let counts_at = c(&mut b, MARK_COUNTS_AT);
+    let pskip = b.access_chain(p_u, None, marks, [c0, counts_at])?;
+    b.atomic_i_add(u32t, None, pskip, scope_dev, sem_none, c1)?;
+    b.branch(l_dd)?;
+    b.begin_block(Some(l_dd))?;
     b.branch(l_dcd)?;
     b.begin_block(Some(l_dcd))?;
     b.branch(l_rd2)?;

@@ -832,6 +832,19 @@ pub fn drain_faults(out: &mut Vec<(u64, bool, u64)>) -> bool {
     !lost && s.overflow.load(Ordering::Acquire) == 0
 }
 
+/// The pages of the latest `max` faults the host answered, newest first, read without taking
+/// them from the ring (`drain_faults` takes them): where an arming brake's storm is
+/// (`native_rt::exec`, `disarm_storm`). Entries the host overwrites meanwhile may come out mixed.
+pub fn recent_fault_pages(max: usize, out: &mut Vec<u64>) {
+    let Some(s) = shared() else { return };
+    let head = s.head.load(Ordering::Acquire);
+    let n = (max as u64).min(RING as u64).min(head);
+    for k in 0..n {
+        let e = &s.ring[((head - 1 - k) % RING as u64) as usize];
+        out.push(e[0].load(Ordering::Acquire) & !(PAGE - 1));
+    }
+}
+
 /// The pages the host made accessible since the last call (`drain_faults`).
 pub fn drain(out: &mut Vec<u64>) -> bool {
     let mut v = Vec::new();

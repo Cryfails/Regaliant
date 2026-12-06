@@ -3087,6 +3087,8 @@ fn take_check() -> u64 {
 
 /// Long flip ops logged (at most 200 a run).
 static FLIP_PARTS: AtomicU64 = AtomicU64::new(0);
+/// Heavy submissions logged (`Exec::take_heavy`), the first 300.
+static HEAVY_SAID: AtomicU64 = AtomicU64::new(0);
 
 /// A flip op's timed parts (`Op::Flip`), and the rest after them.
 const FLIP_PART_NAMES: [&str; 11] = ["the frames' wait", "images given back", "the mirror's trim", "images filled", "the textures' changes", "compressed blocks", "the picture", "the pipeline cache's save", "the arms", "the private pages", "the rest"];
@@ -3447,6 +3449,15 @@ const ARM_PAUSE_FLIPS: u64 = 128;
 fn arm_brake() -> u64 {
     static N: OnceLock<u64> = OnceLock::new();
     *N.get_or_init(|| std::env::var("DS_NATIVE_ARM_BRAKE").ok().and_then(|v| v.parse().ok()).unwrap_or(ARM_FAULT_BRAKE))
+}
+
+/// `DS_NATIVE_ARM_BUDGET_US=<us>`: a round's arming stops once it has taken this long, the quiet
+/// windows left armed by the rounds after (3,000 by default, 0: no limit). Rounds at arrivals took
+/// 40-114 ms on the executor's thread, the census's "executor: flips" hitches (runs -023442,
+/// -024427).
+fn arm_budget() -> Duration {
+    static N: OnceLock<u64> = OnceLock::new();
+    Duration::from_micros(*N.get_or_init(|| std::env::var("DS_NATIVE_ARM_BUDGET_US").ok().and_then(|v| v.parse().ok()).unwrap_or(3000)))
 }
 
 /// `DS_NATIVE_ARM_CENSUS=1` (diagnosis): the faults the host answered on armed pages, drained from
@@ -9692,6 +9703,9 @@ struct XStats {
     /// a look right after arming found written.
     looks_passed: u64,
     arms: u64,
+    /// Arming rounds the time budget cut short (`arm_budget`), and the most windows a round armed.
+    arm_cut: u64,
+    arm_round_max: u64,
     arm_fails: u64,
     arms_lost: u64,
     disarms: u64,
@@ -9905,6 +9919,8 @@ struct Run {
     /// The host's answered faults at the last round, and the flip arming waits for after a brake.
     arm_faults_seen: u64,
     arm_pause_until: u64,
+    /// The arming brake's disarms to do (pieces of armed windows, the next last), `disarm_some`.
+    disarm_q: Vec<(u64, u64)>,
     arm_targets: [bool; 256],
     arm_rounds: u64,
     /// `DS_NATIVE_GPU_PRIVATE`: the engine allocators named (by ID), the flip they were read at
@@ -12372,6 +12388,7 @@ impl Run {
     /// Armed windows: every window armed disarmed (runs of neighbours together), their quiet started
     /// again.
     fn disarm_all(&mut self) {
+        self.disarm_q.clear();
         let sh = look_shift();
         let base_win = (MARKS_BASE >> 12) >> sh;
         let now = self.flips as u32 + 1;
@@ -12389,6 +12406,83 @@ impl Run {
             }
         }
         for (w0, w1) in runs {
+            crate::hosted::disarm(w0 << sh << 12, (w1 - w0) << sh << 12);
+            self.stats.disarms += w1 - w0;
+            for win in w0..w1 {
+                if let Some(i) = Self::arm_index(win) {
+                    looks().quiet[i].store(now, Ordering::Relaxed);
+                }
+            }
+        }
+    }
+
+    /// The arming brake's disarm (2026-12-06): the armed runs (neighbouring armed windows, in pieces
+    /// of 64) that hold or touch a window of the storm's latest faults (read from the host's ring
+    /// without taking them, `hosted::recent_fault_pages`) are queued and disarmed under the arming
+    /// budget a flip (`disarm_some`); the other armed windows stay armed. With no fault located,
+    /// every armed run. Every armed window disarmed at once took 16-82 ms of a flip at the
+    /// scripts' teleports, ~6,000 windows each time (run -031144). Returns the windows queued and
+    /// the faulted windows located.
+    fn disarm_storm(&mut self, df: u64) -> (u64, usize) {
+        let sh = look_shift();
+        let base_win = (MARKS_BASE >> 12) >> sh;
+        let mut pages = Vec::new();
+        crate::hosted::recent_fault_pages(df.min(1 << 16) as usize, &mut pages);
+        let mut hot: Vec<u64> = pages.iter().map(|&p| (p >> 12) >> sh).collect();
+        hot.sort_unstable();
+        hot.dedup();
+        let mut runs: Vec<(u64, u64)> = Vec::new();
+        for (wi, w) in looks().armed.iter().enumerate() {
+            let mut m = w.load(Ordering::Relaxed);
+            while m != 0 {
+                let b = m.trailing_zeros() as u64;
+                m &= m - 1;
+                let win = base_win + wi as u64 * 64 + b;
+                match runs.last_mut() {
+                    Some(l) if l.1 == win => l.1 = win + 1,
+                    _ => runs.push((win, win + 1)),
+                }
+            }
+        }
+        // (A run is the storm's when a faulted window lies in it or next to it: the title's writes
+        // go on into the run's armed rest.)
+        let touches = |r: &(u64, u64)| {
+            let k = hot.partition_point(|&h| h + 1 < r.0);
+            k < hot.len() && hot[k] <= r.1
+        };
+        let pick: Vec<(u64, u64)> = if hot.is_empty() { runs } else { runs.into_iter().filter(|r| touches(r)).collect() };
+        let mut q = Vec::new();
+        for (w0, w1) in pick {
+            let mut a = w0;
+            while a < w1 {
+                let b = (a + 64).min(w1);
+                q.push((a, b));
+                a = b;
+            }
+        }
+        let queued = q.iter().map(|r| r.1 - r.0).sum();
+        q.reverse();
+        self.disarm_q = q;
+        self.disarm_some();
+        (queued, hot.len())
+    }
+
+    /// The brake's queued disarms (`disarm_storm`), lowest first, under the arming budget a flip
+    /// (one piece at least): their looks' bits cleared first, as `disarm_all` does.
+    fn disarm_some(&mut self) {
+        let sh = look_shift();
+        let now = self.flips as u32 + 1;
+        let (t, budget) = (Instant::now(), arm_budget());
+        let mut first = true;
+        while let Some(&(w0, w1)) = self.disarm_q.last() {
+            if !first && !budget.is_zero() && t.elapsed() >= budget {
+                break;
+            }
+            first = false;
+            self.disarm_q.pop();
+            for win in w0..w1 {
+                self.win_set_armed(win, false);
+            }
             crate::hosted::disarm(w0 << sh << 12, (w1 - w0) << sh << 12);
             self.stats.disarms += w1 - w0;
             for win in w0..w1 {
@@ -12682,6 +12776,9 @@ impl Run {
             self.win_level.iter_mut().for_each(|l| *l = 0);
             self.arm_rounds = 0;
         }
+        if !self.disarm_q.is_empty() {
+            self.disarm_some();
+        }
         if self.flips % 16 != 0 {
             return;
         }
@@ -12711,10 +12808,10 @@ impl Run {
         if df > arm_brake() {
             self.arm_pause_until = self.flips + arm_pause();
             let before = self.stats.disarms;
-            self.disarm_all();
+            let (queued, hot) = self.disarm_storm(df);
             self.stats.arm_brakes += 1;
             if self.stats.arm_brakes <= 16 {
-                crate::info!("native exec: armed windows: {df} faults on armed pages in the last 16 flips: {} windows disarmed, none armed until flip {}", self.stats.disarms - before, self.arm_pause_until);
+                crate::info!("native exec: armed windows: {df} faults on armed pages in the last 16 flips: {hot} windows of theirs located, {queued} armed windows of their runs to disarm ({} at once, the rest under the arming budget a flip), none armed until flip {}", self.stats.disarms - before, self.arm_pause_until);
             }
         }
         if self.flips < self.arm_pause_until {
@@ -12748,7 +12845,12 @@ impl Run {
                 _ => runs.push((win, win + 1)),
             }
         }
+        let (t_arm, budget, arms0) = (Instant::now(), arm_budget(), self.stats.arms);
         for (w0, w1) in runs {
+            if !budget.is_zero() && t_arm.elapsed() >= budget {
+                self.stats.arm_cut += 1;
+                break;
+            }
             let (a, n) = (w0 << sh << 12, (w1 - w0) << sh << 12);
             if !readable(a, n) {
                 for win in w0..w1 {
@@ -12805,6 +12907,7 @@ impl Run {
                 }
             }
         }
+        self.stats.arm_round_max = self.stats.arm_round_max.max(self.stats.arms - arms0);
     }
 
     /// The loads whose words GPU work wrote and guest memory does not hold yet (taken from the
@@ -13493,6 +13596,15 @@ impl Run {
                 self.stats.subs_in_frame = 0;
                 self.flips += 1;
                 EXEC_FLIPS.store(self.flips, Ordering::Relaxed);
+                // (Each flip: the submissions the GPU finished since the last that took over 50 ms
+                // of its own time, logged with what they held: an arrival's flip took 0.8 s on the
+                // GPU and the boot's first movie 0.7-1 s at times, `SubWhat`.)
+                self.ex.flip_now = self.flips;
+                for (own, span, w) in self.ex.take_heavy() {
+                    if own >= 50_000_000 && HEAVY_SAID.fetch_add(1, Ordering::Relaxed) < 300 {
+                        crate::info!("native exec: a heavy submission by executor flip {}: {:.1} ms of the GPU's own ({:.1} ms from its start to its end), {w}", self.flips, own as f64 / 1e6, span as f64 / 1e6);
+                    }
+                }
                 // (A slow flip: over 300 ms since the executor's last, its time by op kind, blocked
                 // and idle, the first 60: at the level's first frames it ran over a second behind
                 // and the title's reads of GPU results went on without them, 2026-12-04 early.)
@@ -13545,7 +13657,7 @@ impl Run {
                 tp[9] += ta.elapsed();
                 if self.flips % 600 == 0 && self.stats.arms > 0 {
                     let armed: u32 = looks().armed.iter().map(|w| w.load(Ordering::Relaxed).count_ones()).sum();
-                    crate::info!("native exec: armed windows: {} armed now ({} MiB); so far {} looks passed over, {} windows armed, {} arms failed, {} armed windows looked at again (a CPU write or a disarm), {} disarmed (switch-offs and brakes), {} brakes, {} pages found written right after arming; {} labels put back over takes' copies", armed, (armed as u64) << (look_shift() + 12) >> 20, self.stats.looks_passed, self.stats.arms, self.stats.arm_fails, self.stats.arms_lost, self.stats.disarms, self.stats.arm_brakes, self.stats.arm_late_pages, self.stats.label_overlays);
+                    crate::info!("native exec: armed windows: {} armed now ({} MiB); so far {} looks passed over, {} windows armed ({} rounds cut short by the time budget, at most {} windows in a round), {} arms failed, {} armed windows looked at again (a CPU write or a disarm), {} disarmed (switch-offs and brakes), {} brakes, {} pages found written right after arming; {} labels put back over takes' copies", armed, (armed as u64) << (look_shift() + 12) >> 20, self.stats.looks_passed, self.stats.arms, self.stats.arm_cut, self.stats.arm_round_max, self.stats.arm_fails, self.stats.arms_lost, self.stats.disarms, self.stats.arm_brakes, self.stats.arm_late_pages, self.stats.label_overlays);
                 }
                 self.stats.gath_union += self.gath_flip.len();
                 self.gath_flip = Pages::default();
@@ -16611,7 +16723,7 @@ fn run(rx: Receiver<Msg>) {
             Err(e) => crate::warn!("native exec: alone mode: no written-bit map ({e}): ranges written back as before"),
         }
     }
-    let mut r = Run { miss_scanned: BTreeMap::new(), wb_pending: Vec::new(), alone_ends: HashMap::new(), gather_due: false, held: Vec::new(), gpu_dirty: Pages::default(), dirty_gather: Pages::default(), gather_pending: VecDeque::new(), pending_union: Pages::default(), dirty_by_lane: Default::default(), gath_lanes: VecDeque::new(), dma_dirty: Pages::default(), imports: None, known: Vec::new(), look_floor: 0, label_due: Default::default(), pending_labels: BTreeMap::new(), label_rel: Default::default(), win_copy: Default::default(), gath_flip: Pages::default(), copied_at: Vec::new(), landed_at: Vec::new(), landed_pg: Vec::new(), ranges_pending: VecDeque::new(), ab_phase: (0, 0, 0, Duration::ZERO), chunk_t: None, batchable: Default::default(), streak: ((0, false, [0; 3], 0, 0), 0), prebuild: None, cond_seen: HashMap::new(), probed: false, depth_draws: 0, bisect: [0, 0, u64::MAX, 0], seqs: BTreeMap::new(), next_seq: 0, order: Vec::new(), seq: 0, cur_queue: 0, ex, queues: BTreeMap::new(), labels: Default::default(), writers: HashMap::new(), guest_too: HashSet::new(), pipes: Default::default(), img: super::images::Reg::default(), gfx: Default::default(), null_checked: Default::default(), last_gfx_key: None, last_tgt: None, prev_draw: false, rec_bufs: Default::default(), op_n: 0, member_tpl: None, grave: Vec::new(), grave_tx: None, blocked: HashMap::new(), flips: 0, flips_in: 0, cpu_labels: HashSet::new(), lost: None, timed_out: false, watch_last: None, watch_lines: 0, fresh: Default::default(), last_wait: HashMap::new(), pending_writes: Default::default(), stats: XStats::default(), drain_note: None, share_form: 0, share_n: 0, share_slots: [0; ::native::exec::SHARE_SLOTS], share_skipped: 0, sample_after: 0, cur_snap: HashMap::new(), holds: 0, last_rep: None, fill_decisions: HashMap::new(), clear_decisions: HashMap::new(), probe_checks: Vec::new(), frame_values: VecDeque::new(), win_level: Vec::new(), arm_faults_seen: 0, arm_pause_until: 0, arm_targets: [false; 256], arm_rounds: 0, arm_was_on: false, arm_cpu_was: false, private_ids: [false; 256], private_ids_at: 0, private_mibs: Vec::new(), private_armed: Vec::new(), clear_ranges: HashMap::new(), clear_gpu_ids: [false; 256], clear_reads_seen: 0, clear_draws_at: 0, clear_play: 0, clear_light: 0, clear_open: false };
+    let mut r = Run { miss_scanned: BTreeMap::new(), wb_pending: Vec::new(), alone_ends: HashMap::new(), gather_due: false, held: Vec::new(), gpu_dirty: Pages::default(), dirty_gather: Pages::default(), gather_pending: VecDeque::new(), pending_union: Pages::default(), dirty_by_lane: Default::default(), gath_lanes: VecDeque::new(), dma_dirty: Pages::default(), imports: None, known: Vec::new(), look_floor: 0, label_due: Default::default(), pending_labels: BTreeMap::new(), label_rel: Default::default(), win_copy: Default::default(), gath_flip: Pages::default(), copied_at: Vec::new(), landed_at: Vec::new(), landed_pg: Vec::new(), ranges_pending: VecDeque::new(), ab_phase: (0, 0, 0, Duration::ZERO), chunk_t: None, batchable: Default::default(), streak: ((0, false, [0; 3], 0, 0), 0), prebuild: None, cond_seen: HashMap::new(), probed: false, depth_draws: 0, bisect: [0, 0, u64::MAX, 0], seqs: BTreeMap::new(), next_seq: 0, order: Vec::new(), seq: 0, cur_queue: 0, ex, queues: BTreeMap::new(), labels: Default::default(), writers: HashMap::new(), guest_too: HashSet::new(), pipes: Default::default(), img: super::images::Reg::default(), gfx: Default::default(), null_checked: Default::default(), last_gfx_key: None, last_tgt: None, prev_draw: false, rec_bufs: Default::default(), op_n: 0, member_tpl: None, grave: Vec::new(), grave_tx: None, blocked: HashMap::new(), flips: 0, flips_in: 0, cpu_labels: HashSet::new(), lost: None, timed_out: false, watch_last: None, watch_lines: 0, fresh: Default::default(), last_wait: HashMap::new(), pending_writes: Default::default(), stats: XStats::default(), drain_note: None, share_form: 0, share_n: 0, share_slots: [0; ::native::exec::SHARE_SLOTS], share_skipped: 0, sample_after: 0, cur_snap: HashMap::new(), holds: 0, last_rep: None, fill_decisions: HashMap::new(), clear_decisions: HashMap::new(), probe_checks: Vec::new(), frame_values: VecDeque::new(), win_level: Vec::new(), arm_faults_seen: 0, arm_pause_until: 0, disarm_q: Vec::new(), arm_targets: [false; 256], arm_rounds: 0, arm_was_on: false, arm_cpu_was: false, private_ids: [false; 256], private_ids_at: 0, private_mibs: Vec::new(), private_armed: Vec::new(), clear_ranges: HashMap::new(), clear_gpu_ids: [false; 256], clear_reads_seen: 0, clear_draws_at: 0, clear_play: 0, clear_light: 0, clear_open: false };
     // (The pipelines kept from earlier runs started on the prebuild workers, NATIVE-DESIGN.md 8.1;
     // not with the translator's probe, whose spec they lack.)
     if alone() && prebuild_on() && super::prep::on() && probe_spec().is_none() {

@@ -479,6 +479,12 @@ impl Reader {
                     }
                     if let Err(Stop(n)) = s.write_words(slot, words, label) {
                         self.stop(n, self.cur_packet);
+                        return;
+                    }
+                    // Record-time consumers read guest memory outside the guard: a deferred write is visible to them
+                    // only once its batch has published, so they wait for it here (nothing to wait for when written at once).
+                    if self.consumers_read_unguarded() {
+                        self.before_live_cpu_read(a, if no_incr { 4 } else { len });
                     }
                     return;
                 }

@@ -587,13 +587,15 @@ impl Spine {
     // Effects
     // -------------------------------------------------------------------------------------------
 
-    /// WRITE_DATA words to memory. Written at once when no effect of the queue is pending ahead of them; else they
-    /// join an effect list in order: the open batch's, or (open batch empty) the newest closed or in-flight batch's.
+    /// WRITE_DATA words to memory. Written at once when no effect of the queue is pending ahead of them and no wait
+    /// ahead of them is still open (a wait whose writer has published is already met); else they join an effect list in
+    /// order: the open batch's, or (open batch empty) the newest closed or in-flight batch's. A deferred write is a CPU
+    /// read wait of its own queue: `before_cpu_read` on its words holds until the batch has published.
     pub fn write_words(&self, slot: usize, words: Vec<(u64, u32)>, label: Option<(u64, u64, bool)>) -> Result<(), Stop> {
         let mut q = self.q(slot);
         self.check(&q)?;
         let e = Effect::Words { words, label };
-        let has_wait = |b: &Batch| b.waits != [0; MAX_QUEUES];
+        let has_wait = |b: &Batch| b.waits.iter().enumerate().any(|(w, &v)| v != 0 && self.done_a[w].load(Ordering::Acquire) < v);
         if q.pending == 0
             && !has_wait(&q.open)
             && !q.closed.iter().chain(&q.inflight).chain(q.publishing.iter().flat_map(|bs| bs.iter())).any(has_wait)
@@ -607,17 +609,24 @@ impl Spine {
         }
         q.stats.data_deferred += 1;
         q.pending += 1;
-        if !q.open.has_work() && q.open.waits == [0; MAX_QUEUES] {
-            if let Some(b) = q.closed.back_mut() {
-                b.effects.push(e);
-                return Ok(());
-            }
-            if let Some(b) = q.inflight.back_mut() {
-                b.effects.push(e);
-                return Ok(());
-            }
+        let open_empty = !q.open.has_work() && q.open.waits == [0; MAX_QUEUES];
+        let value = if open_empty && !q.closed.is_empty() {
+            let b = q.closed.back_mut().unwrap();
+            b.effects.push(e);
+            b.value
+        } else if open_empty && !q.inflight.is_empty() {
+            let b = q.inflight.back_mut().unwrap();
+            b.effects.push(e);
+            b.value
+        } else {
+            q.open.effects.push(e);
+            q.last_value + 1
+        };
+        let own = BatchPoint { slot, value };
+        if !q.cpu_waits.contains(&own) {
+            q.cpu_waits.push(own);
+            self.cpu_read_pending.fetch_or(1 << slot, Ordering::Release);
         }
-        q.open.effects.push(e);
         Ok(())
     }
 

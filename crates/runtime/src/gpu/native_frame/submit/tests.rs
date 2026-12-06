@@ -1258,3 +1258,48 @@ fn submit_consumer_wait_on_a_published_writer_does_not_hold() {
     assert_eq!(*seen.lock(), vec![7]);
     assert_eq!(rig.stats(c.reader.spine.as_ref().unwrap().1).cpu_read_waits, 0);
 }
+
+#[test]
+fn submit_consumer_sees_its_own_write_after_a_wait_on_a_published_writer() {
+    // The wait is met (its writer has published): the queue's own WRITE_DATA after it is not held behind it.
+    let rig = Rig::with_cfg(Cfg { gpu_stall: Duration::ZERO, ..quick() });
+    let mut w = RRig::on(&rig, "gpu-gfx", GFX);
+    w.submit(&release(A, 1, 1, 0, 0));
+    rig.finish_all();
+    let (mut c, seen) = consumer_queue(&rig, true);
+    c.submit(&cat(&[wait_eq(A, 1), write_label(X, 9), dispatch_cmd()]));
+    assert!(c.reader.stops.is_empty(), "{:?}", c.reader.stops);
+    assert_eq!(*seen.lock(), vec![9], "the consumer read X before the queue's own write after the wait");
+}
+
+#[test]
+fn submit_guarded_read_of_an_own_write_deferred_behind_an_open_wait_holds_until_it_publishes() {
+    let rig = Rig::with_cfg(Cfg { gpu_stall: Duration::ZERO, ..quick() });
+    let _w = writer_with_unpublished_x(&rig);
+    let (mut c, _) = consumer_queue(&rig, false);
+    c.submit(&cat(&[wait_eq(A, 1), write_label(B, 9)]));
+    assert!(c.reader.stops.is_empty(), "{:?}", c.reader.stops);
+    let slot = c.reader.spine.as_ref().unwrap().1;
+    assert_eq!(rig.host.get(B), 0, "the write is behind the open wait");
+    assert_eq!(rig.spine.before_cpu_read(slot, B, 4), Err(Stop(name::WAIT_NATIVE_LABEL)));
+    assert_eq!(rig.spine.before_cpu_read(slot, Y, 4), Ok(()), "a word nothing pending writes is read at once");
+    rig.finish_all();
+    rig.finish_all();
+    assert_eq!(rig.spine.before_cpu_read(slot, B, 4), Ok(()));
+    assert_eq!(rig.host.get(B), 9);
+}
+
+#[test]
+fn submit_consumer_waits_for_its_own_write_deferred_behind_a_pending_label() {
+    let rig = Rig::with_cfg(Cfg { gpu_stall: Duration::ZERO, ..quick() });
+    let (mut c, seen) = consumer_queue(&rig, true);
+    c.submit(&cat(&[release(A, 1, 1, 0, 0), write_label(X, 9), dispatch_cmd()]));
+    assert_eq!(*seen.lock(), Vec::<u32>::new(), "the consumer read X before the queue's own deferred write");
+    assert_eq!(c.reader.stops, vec![name::WAIT_NATIVE_LABEL]);
+    // Without a consumer nothing holds: the write stays behind the label.
+    let rig = Rig::with_cfg(Cfg { gpu_stall: Duration::ZERO, ..quick() });
+    let (mut c, _) = consumer_queue(&rig, false);
+    c.submit(&cat(&[release(A, 1, 1, 0, 0), write_label(X, 9), dispatch_cmd()]));
+    assert!(c.reader.stops.is_empty(), "{:?}", c.reader.stops);
+    assert_eq!(c.reader.counts.dispatches, 1);
+}

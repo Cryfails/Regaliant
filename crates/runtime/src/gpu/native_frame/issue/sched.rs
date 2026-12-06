@@ -241,7 +241,7 @@ impl World {
         if let Err(n) = self.cp_op(r, |rec, b| rec.cp_write(b, &words)) {
             self.holes.hole(Hole::new(n, addr));
             // The run is not on the device: what a later command reads of this range is not what the CP wrote.
-            self.unrun.ranges.add(r.base, r.base.saturating_add(r.len));
+            self.unrun.note(r);
         }
     }
 
@@ -388,7 +388,7 @@ impl Host for QueueHost {
         let r = GuestRange { base: a, len: 4 * dwords };
         if let Err(n) = w.cp_op(r, |rec, b| rec.cp_fill(b, v)) {
             w.holes.hole(Hole::new(n, a));
-            w.unrun.ranges.add(r.base, r.base.saturating_add(r.len));
+            w.unrun.note(r);
         }
     }
 
@@ -413,7 +413,7 @@ impl Host for QueueHost {
             },
         };
         if not_recorded {
-            w.unrun.ranges.add(dst, dst.saturating_add(bytes));
+            w.unrun.note(GuestRange { base: dst, len: bytes });
         }
         // What was copied from a range a shader wrote is that range's device copy, which the CPU view has not seen.
         if self.sh.written.overlaps(src, src + bytes) {
@@ -490,8 +490,7 @@ impl CommandHook for Hook {
                 h.at = Some(at);
                 w.holes.hole(h);
                 w.dispatches.note(Verdict::Skip(n));
-                // A dispatch whose program is not identified may have written anywhere.
-                w.unrun.unknown += 1;
+                // What it would have written is noted by the sink's `skipped` (the reader's own book calls it).
             }
             return;
         }
@@ -515,15 +514,16 @@ impl DispatchSink for DispatchAdapter {
         w.flush_pending();
         let v = w.with_ctx(|cx, draw, dispatch| {
             draw.close(cx);
-            let v = dispatch.dispatch(at, d, program, regs, cx);
-            // A skipped dispatch may have written anywhere (until its consumer names the ranges it writes).
-            if matches!(v, Verdict::Skip(_) | Verdict::SkipDetail(..)) {
-                cx.unrun.unknown += 1;
-            }
-            v
+            // A skipped dispatch notes the ranges it would have written (the consumer's duty, see `Unrun`).
+            dispatch.dispatch(at, d, program, regs, cx)
         });
         w.dispatches.note(v);
         v
+    }
+
+    fn skipped(&mut self, at: &At, addr: u64, regs: &Regs, why: &'static str) {
+        let mut w = self.sh.world();
+        w.with_ctx(|cx, _, dispatch| dispatch.skipped_before(at, addr, regs, why, cx));
     }
 }
 

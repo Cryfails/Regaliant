@@ -60,6 +60,11 @@ impl RangeSet {
         self.0.insert(s, e);
     }
 
+    /// How many disjoint ranges it holds.
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
     pub fn overlaps(&self, start: u64, end: u64) -> bool {
         if start >= end {
             return false;

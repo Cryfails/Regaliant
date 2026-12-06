@@ -104,6 +104,11 @@ pub mod refusal {
     pub const WATCHDOG_UNAVAILABLE: &str = "watchdog_unavailable";
     /// A T# whose TYPE names no image dimension (`ImageDim::from_type`).
     pub const IMAGE_TYPE_UNKNOWN: &str = "image_type_unknown";
+    /// A skipped command may have written memory the dispatch reads (a buffer it binds, a descriptor or scalar-load
+    /// word), or one may have written anywhere.
+    pub const UNRUN_WRITER_READ: &str = "unrun_writer_read";
+    /// A skipped command may have written the indirect arguments the dispatch launches by.
+    pub const INDIRECT_ARGS_UNRUN_WRITER: &str = "indirect_args_unrun_writer";
 }
 
 /// The detail of a refusal name that has none.
@@ -369,6 +374,9 @@ pub enum Verdict {
 pub trait DispatchSink: Send {
     /// `program`: the registered content hash. `regs`: the state after the packet's own writes.
     fn dispatch(&mut self, at: &At, d: &DispatchPacket, program: u64, regs: &Regs) -> Verdict;
+    /// A dispatch the book skipped before the sink (the program is not identified, or the packet is short): `addr` is
+    /// the program's address, `why` the book's name. The sink notes what the dispatch may have written.
+    fn skipped(&mut self, _at: &At, _addr: u64, _regs: &Regs, _why: &'static str) {}
 }
 
 struct Cached {
@@ -444,7 +452,10 @@ impl ComputeBook {
         self.pending.note(id, indirect);
         if let Some(sink) = self.sink.as_mut() {
             let verdict = match (id, packet) {
-                (Err(n), _) | (_, Err(n)) => Verdict::Skip(n),
+                (Err(n), _) | (_, Err(n)) => {
+                    sink.skipped(at, addr, regs, n);
+                    Verdict::Skip(n)
+                }
                 (Ok(h), Ok(d)) => sink.dispatch(at, &d, h, regs),
             };
             self.pending.verdict(verdict);
@@ -765,7 +776,7 @@ impl ComputeConsumer {
 // What only the lowering knows (the descriptor binding of each resource and the specialization it was lowered
 // with) comes through `ComputeSlotSource`, which lane F's store implements next to `ComputeStore`.
 
-use super::issue::seam::{Arena, BufRef, Ctx, DispatchConsumer, Hole, Surface, Use, hole};
+use super::issue::seam::{Arena, BufRef, Ctx, DispatchConsumer, Hole, Surface, Unrun, Use, hole};
 use crate::gpu::desc::{Tsharp, Vsharp};
 use rdna::analysis::{Plan, Prov, Ptr, ResKind};
 use rdna::translate::{self as tr, ImageDim, NumClass, ResSpec};
@@ -892,6 +903,11 @@ impl Why {
 struct Guest<'a> {
     arena: &'a dyn Arena,
     written: &'a [GuestRange],
+    /// What the walk skipped: a word a skipped command may have written is not the save's.
+    unrun: &'a Unrun,
+    /// Whether an unknown writer counts (a dispatch about to run: yes; naming what a skipped one would have written:
+    /// no, so that its own cause shows and one unknown does not make every later one).
+    blanket: bool,
 }
 
 fn overlaps(a: GuestRange, b: GuestRange) -> bool {
@@ -917,6 +933,9 @@ impl Guest<'_> {
         let r = GuestRange { base: addr, len: 4 };
         if self.written.iter().any(|w| overlaps(*w, r)) {
             return Err(Why::at(refusal::DESC_BLOCK_GPU_WRITTEN, addr));
+        }
+        if if self.blanket { self.unrun.covers(r) } else { self.unrun.covers_known(r) } {
+            return Err(Why::at(refusal::UNRUN_WRITER_READ, addr));
         }
         if let Some(kind) = self.arena.save_hole(r) {
             return Err(Why::named(refusal::DESC_NOT_PROVEN, kind, addr));
@@ -1048,7 +1067,8 @@ impl SeamCompute {
             read_any = true;
             let words: Vec<u32> = bytes.chunks_exact(4).map(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]])).collect();
             let Ok(n) = program_extent(&words) else { continue };
-            if content_hash(&words[..n]) != program {
+            // `program` 0: a program no registration names (the code at the address is what runs).
+            if program != 0 && content_hash(&words[..n]) != program {
                 continue;
             }
             let insts = rdna::decode_program(&words[..n]).map_err(|_| refusal::PGM_UNDECODABLE)?;
@@ -1151,6 +1171,10 @@ impl SeamCompute {
             (Some(g), None) => g,
             (None, Some(r)) => {
                 let buf = cx.io.arena.locate(r).map_err(|n| Why::named(refusal::BUFFER_UNRESOLVED, n, r.base))?;
+                // The arguments a skipped command may have written are not what the device holds.
+                if cx.unrun.covers(r) {
+                    return Err(Why { detail: Some(cx.unrun.unknown.min(u64::from(u32::MAX)) as u32), ..Why::at(refusal::INDIRECT_ARGS_UNRUN_WRITER, r.base) });
+                }
                 if thread_dims || start != [0, 0, 0] {
                     let mut raw = [0u8; 12];
                     cx.io.rec.read_back(BufRef { len: 12, ..buf }, &mut raw).map_err(|n| Why::named(refusal::BUFFER_UNRESOLVED, n, r.base))?;
@@ -1200,7 +1224,7 @@ impl SeamCompute {
             return Err(Why::new(refusal::SGPR_BLOCK_TOO_LARGE));
         }
         let user: Vec<u32> = (0..user_sgprs).map(|i| regs.get(Space::Sh, REG_USER_DATA + i)).collect();
-        let guest = Guest { arena: cx.io.arena, written: &self.written };
+        let guest = Guest { arena: cx.io.arena, written: &self.written, unrun: &*cx.unrun, blanket: true };
 
         // The SGPR block: user data, scalar loads the CPU resolves, resource info, the program's address.
         let mut block = vec![0u32; (block_dwords as usize).next_multiple_of(4).max(tr::SGPR_DATA_USER as usize)];
@@ -1220,6 +1244,9 @@ impl SeamCompute {
         }
 
         let mut bound: Vec<Bound> = Vec::with_capacity(plan.resources.len());
+        // The first read of memory a skipped command may have written (named after the loop, so that the refusals
+        // the resources have of their own keep their names).
+        let mut unrun_read: Option<(&'static str, u64)> = None;
         for (i, res) in plan.resources.iter().enumerate() {
             let slot = slots.res.iter().find(|s| s.res as usize == i).ok_or(Why::new(refusal::SLOT_MISSING))?;
             if let Some(n) = slot.unsupported {
@@ -1246,6 +1273,9 @@ impl SeamCompute {
                     block[info + 1] = stride;
                     block[info + 2] = placed.range.len.min(u32::MAX as u64) as u32;
                     block[info + 3] = limit;
+                    if res.read && placed.range.len > 0 && cx.unrun.covers(placed.range) {
+                        unrun_read.get_or_insert((refusal::UNRUN_WRITER_READ, base));
+                    }
                     if !res.written && placed.range.len > 0 {
                         if let Some(kind) = cx.io.arena.save_hole(placed.range) {
                             if !covered(&self.written, placed.range) {
@@ -1263,6 +1293,11 @@ impl SeamCompute {
                         return Err(Why::at(refusal::SPEC_DIFFERS, t.base));
                     }
                     let surface = cx.images.texture(&mut cx.io, &w, res.written).map_err(|n| Why::named(refusal::IMAGE_UNRESOLVED, n, t.base))?;
+                    // A texture a skipped buffer write may have overwritten (an image a skipped command would have
+                    // written is the image store's: `read_before_write` by the surface's base).
+                    if super::images::texture_bytes(&w).is_ok_and(|r| cx.unrun.covers_memory(r)) {
+                        unrun_read.get_or_insert((hole::READ_BEFORE_WRITE, t.base));
+                    }
                     bound.push(Bound::Image { binding: slot.binding, surface, written: res.written });
                 }
                 ResKind::Sampler => {
@@ -1277,6 +1312,13 @@ impl SeamCompute {
         // The set pushed is the whole layout: a binding the shader uses is never left unwritten.
         if 1 + bound.len() + usize::from(slots.watchdog.is_some()) != slots.bindings as usize {
             return Err(Why::at(refusal::BINDING_UNFILLED, at.packet));
+        }
+        if cx.unrun.unknown > 0 {
+            // A command whose writes are not known precedes this one: nothing it reads is proven.
+            return Err(Why { detail: Some(cx.unrun.unknown.min(u64::from(u32::MAX)) as u32), ..Why::new(refusal::UNRUN_WRITER_READ) });
+        }
+        if let Some((name, addr)) = unrun_read {
+            return Err(Why::at(name, addr));
         }
         // A program with a loop gets a slot of the frame's watchdog buffer, zeroed once at the frame's first use.
         let watchdog = match slots.watchdog {
@@ -1358,6 +1400,86 @@ impl SeamCompute {
     }
 }
 
+impl SeamCompute {
+    /// What a dispatch that was not recorded would have written, from its program's code and the registers (the
+    /// plan names each resource and whether the code stores to it; the descriptor words are read as a dispatch reads
+    /// them; nothing runs). `program` is the registered hash, 0 for a program no registration names (the code at
+    /// `addr` is what the dispatch runs). A buffer is its V# range, an image its T# extent (and is named to the image
+    /// store); what cannot be bounded (a pointer store, an unbounded V#, a descriptor that cannot be read, a code
+    /// that does not analyse, an image whose extent is not modelled) raises `unknown`, with its cause.
+    fn note_writes(&mut self, addr: u64, program: u64, regs: &Regs, cx: &mut Ctx<'_>) {
+        let user_sgprs = (regs.get(Space::Sh, REG_RSRC2) >> 1) & 0x1F;
+        if user_sgprs > MAX_USER_SGPRS {
+            return cx.unrun.raise("dispatch_user_sgprs");
+        }
+        let plan = match self.plan(cx.io.arena, program, addr, user_sgprs) {
+            Ok(p) => p,
+            Err(e) => return cx.unrun.raise(e.verdict),
+        };
+        let user: Vec<u32> = (0..user_sgprs).map(|i| regs.get(Space::Sh, REG_USER_DATA + i)).collect();
+        enum Store {
+            Buffer(GuestRange),
+            Image([u32; 8]),
+            Unknown(&'static str),
+        }
+        let mut stores: Vec<Store> = Vec::new();
+        {
+            let guest = Guest { arena: cx.io.arena, written: &self.written, unrun: &*cx.unrun, blanket: false };
+            for res in plan.resources.iter().filter(|r| r.written) {
+                let mut w = [0u32; 8];
+                let mut unread: Option<&'static str> = None;
+                for (k, p) in res.dwords.iter().take(8).enumerate() {
+                    match guest.prov(p, &user, addr) {
+                        Ok(v) => w[k] = v,
+                        Err(e) => {
+                            // The cause by its own name (the descriptor words the program names are not readable).
+                            // A word the save does not prove is named by the save's own kind of hole.
+                            unread.get_or_insert(if e.verdict == refusal::DESC_NOT_PROVEN { super::draw::save_kind_name(&e.hole) } else { e.verdict });
+                        }
+                    }
+                }
+                if let Some(e) = unread.take() {
+                    stores.push(Store::Unknown(e));
+                    continue;
+                }
+                stores.push(match res.kind {
+                    ResKind::Buffer => match Vsharp::decode(&w).byte_size() {
+                        Some(0) => continue,
+                        Some(n) => Store::Buffer(GuestRange { base: Vsharp::decode(&w).base, len: n }),
+                        None => Store::Unknown("dispatch_store_buffer_unbounded"),
+                    },
+                    ResKind::Global => Store::Unknown("dispatch_store_pointer"),
+                    ResKind::Image => Store::Image(w),
+                    ResKind::ImageTable => Store::Unknown("dispatch_store_image_table"),
+                    ResKind::Sampler => continue,
+                });
+            }
+        }
+        let mut unknown = None;
+        for s in stores {
+            match s {
+                Store::Buffer(r) => cx.unrun.note(r),
+                Store::Image(w) => {
+                    cx.images.refused_write(Tsharp::decode(&w).base);
+                    match super::images::texture_bytes(&w) {
+                        Ok(r) => cx.unrun.note_image(r),
+                        Err(why) => {
+                            unknown.get_or_insert(why);
+                        }
+                    }
+                }
+                Store::Unknown(why) => {
+                    unknown.get_or_insert(why);
+                }
+            }
+        }
+        // One command, one unknown: the first thing about it that cannot be bounded.
+        if let Some(why) = unknown {
+            cx.unrun.raise(why);
+        }
+    }
+}
+
 impl DispatchConsumer for SeamCompute {
     fn dispatch(&mut self, at: &At, d: &DispatchPacket, program: u64, regs: &Regs, cx: &mut Ctx<'_>) -> Verdict {
         let mut notes = Vec::new();
@@ -1370,9 +1492,15 @@ impl DispatchConsumer for SeamCompute {
             }
             Err(why) => {
                 cx.io.holes.hole(Hole { name: why.hole.clone(), addr: why.addr.unwrap_or(at.packet), at: Some(*at), area: None });
+                // Nothing of it was recorded: what it would have written goes on the walk's book.
+                self.note_writes(program_address(regs), program, regs, cx);
                 why.verdict()
             }
         }
+    }
+
+    fn skipped_before(&mut self, _at: &At, addr: u64, regs: &Regs, _why: &'static str, cx: &mut Ctx<'_>) {
+        self.note_writes(addr, 0, regs, cx);
     }
 
     /// Reads the frame's watchdog slots back once. A slot whose first dword is not 0 holds a stopped loop: the

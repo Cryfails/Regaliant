@@ -291,3 +291,27 @@ fn texture_spec_still_refuses_unproven_bits() {
     w7[6] = 0;
     assert_eq!(unread(w7), Some("w7"));
 }
+
+#[test]
+fn the_memory_a_surface_covers_counts_every_array_slice_and_names_what_it_cannot_size() {
+    use super::super::compute::GuestRange;
+    // good(): one 64 KiB slice at base 0x1000_0000.
+    assert_eq!(texture_bytes(&good()), Ok(GuestRange { base: 0x1000_0000, len: 64 * 1024 }));
+    // Mode 27 (the game's own record), four slices: the layout refuses the slice XOR it does not model, the extent is
+    // four slices all the same.
+    let one = SurfaceDesc { sw_mode: 27, format: 56, width: 256, height: 256, levels: 1, slices: 1, linear_pitch: None };
+    let four = SurfaceDesc { slices: 4, ..one };
+    assert_eq!(NativeLayout::for_game(&four).unwrap_err().name(), "detile_slice_xor_unmodeled");
+    let slice = NativeLayout::for_game(&one).unwrap().slice_size;
+    assert_eq!(extent_bytes(&four), Ok(4 * slice));
+    // A mode whose pattern is not proven for the console has no extent here, by the layout's own name.
+    assert_eq!(extent_bytes(&SurfaceDesc { sw_mode: 25, ..one }), Err("detile_pipes_unproven"));
+    // A T# that is no 2D surface: the texture's own refusal.
+    assert_eq!(texture_bytes(&with(3, (good()[3] & 0x0fff_ffff) | (10 << 28))), Err(name::TEXTURE_3D));
+    // A colour target: the base and the layout of its registers' size (3840x2160 RG16F in mode 27 pads to 128x128 blocks).
+    let t = TargetSpec { base: 0x10d0980000, format: vk::Format::R16G16_SFLOAT, width: 3840, height: 2160, layers: 1, slice: 0, slice_count: 1, sw_mode: 27, compressed: false, stencil: false };
+    assert_eq!(target_bytes(&t, false), Ok(GuestRange { base: 0x10d0980000, len: 3840 * 2176 * 4 }));
+    // The stencil plane: one byte a texel, its own base and mode.
+    let t = TargetSpec { format: vk::Format::D32_SFLOAT_S8_UINT, ..t };
+    assert_eq!(stencil_bytes(&t, 27 << 4 | 1, 0x10e0000000).map(|r| r.base), Ok(0x10e0000000));
+}

@@ -179,20 +179,60 @@ pub trait Recorder {
 }
 
 /// What the walk skipped that may have written guest memory: a command a consumer skipped (or could not record)
-/// when it cannot prove the command writes nothing notes it here. A later command that reads memory such a command
-/// may have written (an indirect draw's argument records and culled index buffer) cannot be proven and refuses by
-/// name. Owners: the walk (`sched.rs`) holds it; consumers add to it through [`Ctx::unrun`].
+/// notes here the ranges it would have written, from its prepared stages and registers (no execution needed). Only
+/// a command whose ranges truly cannot be known raises `unknown` (and says why in `why`). A later command that reads
+/// memory such a command may have written (a vertex or index buffer, a texture, an indirect draw's argument records
+/// and culled index buffer, a dispatch's buffers) cannot be proven and refuses by name. Owners: the walk
+/// (`sched.rs`) holds it; consumers add to it through [`Ctx::unrun`].
 #[derive(Default, Debug, Clone, PartialEq, Eq)]
 pub struct Unrun {
     /// Skipped commands that may have written anywhere (their written ranges are not known).
     pub unknown: u64,
-    /// Ranges a skipped command is known to have written (not recorded on the device).
+    /// The same, by cause (a stable name each).
+    pub why: std::collections::BTreeMap<&'static str, u64>,
+    /// The cause of the first one (every later read follows it).
+    pub first: Option<&'static str>,
+    /// Ranges a skipped command is known to have written (not recorded on the device): buffer ranges and CP ops.
     pub ranges: super::arena::RangeSet,
+    /// Memory of images a skipped command would have written (targets and storage images). Buffer-like reads check
+    /// it; a texture read is checked against the image store's own record of the surface (by base) instead.
+    pub images: super::arena::RangeSet,
 }
 
 impl Unrun {
-    /// Whether the range may hold something a skipped command wrote.
+    /// A skipped command whose written ranges cannot be known: any later read may see what it wrote.
+    pub fn raise(&mut self, why: &'static str) {
+        self.unknown += 1;
+        self.first.get_or_insert(why);
+        *self.why.entry(why).or_insert(0) += 1;
+    }
+
+    /// A skipped command wrote (would have written) this buffer range.
+    pub fn note(&mut self, r: GuestRange) {
+        self.ranges.add(r.base, r.base.saturating_add(r.len));
+    }
+
+    /// A skipped command would have written this image's memory.
+    pub fn note_image(&mut self, r: GuestRange) {
+        self.images.add(r.base, r.base.saturating_add(r.len));
+    }
+
+    /// Whether the range may hold something a skipped command wrote (a buffer-like read: vertex, index, indirect
+    /// arguments, a shader's buffer).
     pub fn covers(&self, r: GuestRange) -> bool {
+        let end = r.base.saturating_add(r.len);
+        self.unknown > 0 || self.ranges.overlaps(r.base, end) || self.images.overlaps(r.base, end)
+    }
+
+    /// [`Unrun::covers`] without the unknown writers: the ranges and images noted so far.
+    pub fn covers_known(&self, r: GuestRange) -> bool {
+        let end = r.base.saturating_add(r.len);
+        self.ranges.overlaps(r.base, end) || self.images.overlaps(r.base, end)
+    }
+
+    /// The same for a texture read: an image a skipped command would have written is the image store's to name
+    /// (`read_before_write`, by the surface's base), so only the buffer-like writes and the unknown count here.
+    pub fn covers_memory(&self, r: GuestRange) -> bool {
         self.unknown > 0 || self.ranges.overlaps(r.base, r.base.saturating_add(r.len))
     }
 }
@@ -311,7 +351,8 @@ pub struct Ctx<'a> {
     pub images: &'a mut dyn ImageStore,
     pub shaders: &'a dyn ShaderStore,
     /// Commands skipped so far that may have written memory. A consumer that skips a command it cannot prove
-    /// writes nothing notes it here (`unknown += 1`, or the written ranges when it knows them).
+    /// writes nothing notes the ranges it would have written here (`note`, `note_image`), or `raise`s when it
+    /// cannot know them.
     pub unrun: &'a mut Unrun,
 }
 
@@ -328,6 +369,12 @@ pub trait DrawConsumer {
 /// hash), with the seam's context. A skipped dispatch names its hole and returns the verdict for the rows.
 pub trait DispatchConsumer {
     fn dispatch(&mut self, at: &At, d: &DispatchPacket, program: u64, regs: &Regs, cx: &mut Ctx<'_>) -> Verdict;
+    /// A dispatch the reader's book skipped before this consumer (its program is not identified, or its packet is
+    /// short): `addr` is the program's address, `why` the book's name. The consumer notes what it may have written;
+    /// by default that is unknown.
+    fn skipped_before(&mut self, _at: &At, _addr: u64, _regs: &Regs, _why: &'static str, cx: &mut Ctx<'_>) {
+        cx.unrun.raise("dispatch_not_identified");
+    }
     /// Called once after the last command and the final copy, before the final submit: what the dispatches left on the
     /// device that only the CPU can name (a hole per finding). Nothing by default.
     fn frame_end(&mut self, _cx: &mut Ctx<'_>) {}
@@ -479,7 +526,7 @@ mod tests {
                     h.at = Some(*at);
                     cx.io.holes.hole(h);
                     // A skipped dispatch may have written anywhere: later readers of its output cannot be proven.
-                    cx.unrun.unknown += 1;
+                    cx.unrun.raise("test_skipper");
                     Verdict::Skip(n)
                 }
             }
@@ -514,7 +561,38 @@ mod tests {
         assert!(u.covers(GuestRange { base: 0x20f0, len: 0x20 }), "overlaps the written range");
         assert!(!u.covers(GuestRange { base: 0x2100, len: 0x20 }), "starts where it ends");
         assert!(!u.covers(GuestRange { base: 0x1000, len: 0x100 }));
-        u.unknown += 1;
+        u.raise("test");
         assert!(u.covers(GuestRange { base: 0x1000, len: 0x100 }), "an unknown writer may have written anywhere");
+    }
+
+    #[test]
+    fn the_book_keeps_buffer_writes_image_writes_and_unknown_writers_apart() {
+        let mut u = Unrun::default();
+        u.note(GuestRange { base: 0x2000, len: 0x100 });
+        u.note_image(GuestRange { base: 0x8000, len: 0x1000 });
+        let (buffer_read, image_read, texture_of_image, texture_of_buffer) =
+            (GuestRange { base: 0x2080, len: 4 }, GuestRange { base: 0x8800, len: 4 }, GuestRange { base: 0x8000, len: 0x1000 }, GuestRange { base: 0x2000, len: 0x100 });
+        // A buffer-like read meets both; a texture read meets only buffer writes (an image written is the image store's).
+        assert!(u.covers(buffer_read) && u.covers(image_read));
+        assert!(!u.covers_memory(texture_of_image) && u.covers_memory(texture_of_buffer));
+        assert!(!u.covers(GuestRange { base: 0x2100, len: 4 }) && !u.covers(GuestRange { base: 0x7ffc, len: 4 }));
+        // An unknown writer covers everything, and says why; the known ranges stay answerable without it.
+        u.raise("a");
+        u.raise("b");
+        u.raise("a");
+        assert_eq!((u.unknown, u.first, u.why.get("a"), u.why.get("b")), (3, Some("a"), Some(&2), Some(&1)));
+        assert!(u.covers(GuestRange { base: 0x9_0000, len: 4 }) && u.covers_memory(GuestRange { base: 0x9_0000, len: 4 }));
+        assert!(!u.covers_known(GuestRange { base: 0x9_0000, len: 4 }) && u.covers_known(buffer_read));
+    }
+
+    #[test]
+    fn a_dispatch_skipped_before_its_consumer_is_an_unknown_writer_unless_the_consumer_says_more() {
+        let arena = OneRun { base: 0x1000, bytes: vec![0; 0x100], save_holes: Vec::new() };
+        let (mut rec, mut holes, mut images) = (NoteRecorder::default(), HoleList::default(), NoImages);
+        let mut unrun = Unrun::default();
+        let mut cx = Ctx { io: Io { arena: &arena, rec: &mut rec, holes: &mut holes }, images: &mut images, shaders: &NoShaders, unrun: &mut unrun };
+        let at = At { queue: 0, submit: 1, packet: 0x2000, seq: 3 };
+        Skipper.skipped_before(&at, 0x1000, &Regs::new(), "cs_pgm_unregistered", &mut cx);
+        assert_eq!((cx.unrun.unknown, cx.unrun.first), (1, Some("dispatch_not_identified")));
     }
 }

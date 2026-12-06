@@ -1232,4 +1232,90 @@ mod seam_consumer {
         assert_eq!(c.place(&a, BUFFER, Some(1 << 29)).err().unwrap().hole, "buffer_over_device_range");
         let _ = a.save_hole(GuestRange { base: 0, len: 1 });
     }
+    /// The writer's V# (in its table at +0x800) pointed at `base`, `bytes` long.
+    fn writer_over(t: &mut Rig, base: u64, bytes: u32) {
+        put(&mut t.arena.bytes, TABLE + 0x800, &vsharp(base, bytes));
+    }
+
+    #[test]
+    fn a_skipped_writer_notes_the_range_it_would_have_written_and_the_reads_of_it_are_refused() {
+        let mut t = rig(vec![]);
+        writer_over(&mut t, BUFFER, 0x40);
+        // The writer's store misses: not recorded, its V# range is on the book, nothing is unknown.
+        t.store.0.remove(&hash_of(&WRITER));
+        assert_eq!(t.dispatch(&direct_packet([4, 1, 1], 0), hash_of(&WRITER), &regs_for(WRITER_AT, TABLE + 0x800)), Verdict::Skip(refusal::STORE_MISS));
+        assert_eq!(t.unrun.unknown, 0, "{:?}", t.unrun.why);
+        assert!(t.unrun.ranges.overlaps(BUFFER, BUFFER + 0x40) && !t.unrun.ranges.overlaps(BUFFER + 0x40, BUFFER + 0x80) && !t.unrun.ranges.overlaps(BUFFER - 0x40, BUFFER));
+        // The reader's buffer is that range: refused by name, at the buffer, and nothing is recorded.
+        let v = t.dispatch(&direct_packet([1, 1, 1], 0), hash_of(&READER), &regs_for(READER_AT, TABLE));
+        assert_eq!(v, Verdict::Skip(refusal::UNRUN_WRITER_READ));
+        assert_eq!((t.holes.0.last().unwrap().name.as_str(), t.holes.0.last().unwrap().addr), (refusal::UNRUN_WRITER_READ, BUFFER));
+        assert!(t.gpu.lock().runs.is_empty() && t.rec.log.is_empty());
+        // Where it must change nothing: the same reader over a buffer the skipped writer does not touch.
+        let mut t = rig(vec![]);
+        writer_over(&mut t, BUFFER + 0x80, 0x40);
+        t.store.0.remove(&hash_of(&WRITER));
+        t.dispatch(&direct_packet([4, 1, 1], 0), hash_of(&WRITER), &regs_for(WRITER_AT, TABLE + 0x800));
+        assert_eq!(t.dispatch(&direct_packet([1, 1, 1], 0), hash_of(&READER), &regs_for(READER_AT, TABLE)), Verdict::Done);
+        assert_eq!(t.gpu.lock().runs.len(), 1);
+    }
+
+    #[test]
+    fn a_skipped_dispatch_whose_descriptors_cannot_be_read_raises_unknown_by_its_cause_and_refuses_every_read_after() {
+        // The writer's table lies in a save hole: its V# is not proven, so what it would have written is not known.
+        let mut t = rig(vec![(GuestRange { base: TABLE + 0x800, len: 0x10 }, "cpu_write_during_frame".into())]);
+        t.store.0.remove(&hash_of(&WRITER));
+        assert_eq!(t.dispatch(&direct_packet([4, 1, 1], 0), hash_of(&WRITER), &regs_for(WRITER_AT, TABLE + 0x800)), Verdict::Skip(refusal::STORE_MISS));
+        assert_eq!(t.unrun.unknown, 1);
+        assert_eq!(t.unrun.why.get("cpu_write_during_frame"), Some(&1));
+        assert_eq!(t.unrun.first, Some("cpu_write_during_frame"));
+        // Any dispatch that follows reads memory the unknown writer may have written.
+        assert_eq!(t.dispatch(&direct_packet([1, 1, 1], 0), hash_of(&READER), &regs_for(READER_AT, TABLE)), Verdict::Skip(refusal::UNRUN_WRITER_READ));
+        // That refusal is itself noted without making a second unknown of the reader (it writes nothing).
+        assert_eq!(t.unrun.unknown, 1);
+        // And a program whose code does not hash to its name cannot say what it writes.
+        let mut t = rig(vec![]);
+        t.dispatch(&direct_packet([1, 1, 1], 0), hash_of(&WRITER) ^ 1, &regs_for(WRITER_AT, TABLE + 0x800));
+        assert_eq!((t.unrun.unknown, t.unrun.why.get(refusal::PGM_HASH_DIFFERS)), (1, Some(&1)));
+    }
+
+    #[test]
+    fn a_dispatch_the_book_skipped_before_the_consumer_is_named_from_the_code_at_its_address() {
+        let mut t = rig(vec![]);
+        writer_over(&mut t, BUFFER, 0x40);
+        {
+            let mut cx = Ctx { io: Io { arena: &t.arena, rec: &mut t.rec, holes: &mut t.holes }, images: &mut t.images, shaders: &t.store, unrun: &mut t.unrun };
+            t.c.skipped_before(&at(), WRITER_AT, &regs_for(WRITER_AT, TABLE + 0x800), refusal::PGM_UNREGISTERED, &mut cx);
+        }
+        assert_eq!(t.unrun.unknown, 0, "{:?}", t.unrun.why);
+        assert!(t.unrun.ranges.overlaps(BUFFER, BUFFER + 0x40));
+        // Code that is not in the saved memory at that address: unknown.
+        {
+            let mut cx = Ctx { io: Io { arena: &t.arena, rec: &mut t.rec, holes: &mut t.holes }, images: &mut t.images, shaders: &t.store, unrun: &mut t.unrun };
+            t.c.skipped_before(&at(), MEM + 0x10000, &regs_for(MEM + 0x10000, TABLE), refusal::PGM_UNREGISTERED, &mut cx);
+        }
+        assert_eq!(t.unrun.unknown, 1);
+    }
+
+    #[test]
+    fn indirect_arguments_a_skipped_command_may_have_written_refuse_the_dispatch() {
+        let indirect = DispatchPacket { groups: None, indirect: Some(GuestRange { base: ARGS, len: 12 }), initiator: 0, predicated: false };
+        let mut t = rig(vec![]);
+        t.unrun.note(GuestRange { base: ARGS + 8, len: 4 });
+        assert_eq!(t.dispatch(&indirect, hash_of(&READER), &regs_for(READER_AT, TABLE)), Verdict::SkipDetail(refusal::INDIRECT_ARGS_UNRUN_WRITER, 0));
+        // A range beside the arguments changes nothing.
+        let mut t = rig(vec![]);
+        t.unrun.note(GuestRange { base: ARGS + 12, len: 4 });
+        assert_eq!(t.dispatch(&indirect, hash_of(&READER), &regs_for(READER_AT, TABLE)), Verdict::Done);
+    }
+
+    #[test]
+    fn a_descriptor_word_over_a_noted_range_is_not_the_saves_to_read() {
+        let mut t = rig(vec![]);
+        t.unrun.note(GuestRange { base: TABLE + 0x10, len: 4 });
+        // The reader's scalar load of the data dword at TABLE + 0x10.
+        let v = t.dispatch(&direct_packet([1, 1, 1], 0), hash_of(&READER), &regs_for(READER_AT, TABLE));
+        assert_eq!(v, Verdict::Skip(refusal::UNRUN_WRITER_READ));
+        assert_eq!(t.holes.0.last().unwrap().addr, TABLE + 0x10);
+    }
 }

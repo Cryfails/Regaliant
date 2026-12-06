@@ -1739,7 +1739,14 @@ impl Reg {
         let block = block_format(key.format);
         self.ts_at(key.base).filter(|(st, _)| *st).any(|(_, (r, _))| {
             let t = Tsharp::decode(r);
-            t.base == key.base && t.base_level == 0 && ((t.width == key.width && t.height == key.height) || (block && t.width == key.width.div_ceil(4) && t.height == key.height.div_ceil(4)))
+            if t.base != key.base || t.base_level != 0 {
+                return false;
+            }
+            // (Of its kind of format too: the storage T# of a 256x256 RGBA8 target, registered
+            // still, made the reflection probes' BC6H cubes the title streamed later into that
+            // memory the GPU's, zeroed, never filled, run -230357.)
+            let Some(k) = Images::key_of(&t) else { return false };
+            (t.width == key.width && t.height == key.height && same_class(k.format, key.format)) || (block && t.width == key.width.div_ceil(4) && t.height == key.height.div_ceil(4) && texel_size(k.format) == bc_block_bytes(key.format))
         })
     }
 

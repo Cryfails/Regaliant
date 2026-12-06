@@ -34,6 +34,7 @@ pub mod metaclear;
 pub(crate) mod offscreen;
 pub mod reader;
 pub mod regs;
+pub mod resolve;
 pub mod ring;
 pub(crate) mod saved_mem;
 pub mod replay_cli;

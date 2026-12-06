@@ -47,6 +47,18 @@ pub const CODE_IMAGE_TABLE_ENTRY: u32 = rdna::translate::ring::CODE_IMAGE_TABLE_
 /// The hole name of [`CODE_IMAGE_TABLE_INDEX_OUT_OF_RANGE`].
 pub const IMAGE_TABLE_INDEX_OUT_OF_RANGE: &str = "image_table_index_out_of_range";
 
+/// The descriptor check (`resolve.rs`, GPU-data plan step 7): a word a shader of the frame wrote differed from the word the
+/// CPU decoded the command's descriptor with. `addr` is the guest address of the first word the decode stood on, `extra`
+/// is `{actual (low), expected (high)}` of the first difference. One code for each kind of resource the words belong to.
+pub const CODE_DESC_GPU_CHANGED_BUFFER: u32 = 16;
+pub const CODE_DESC_GPU_CHANGED_IMAGE: u32 = 17;
+pub const CODE_DESC_GPU_CHANGED_SAMPLER: u32 = 18;
+pub const CODE_DESC_GPU_CHANGED_TABLE: u32 = 19;
+pub const CODE_DESC_GPU_CHANGED_LOAD: u32 = 20;
+/// The hole that follows the first descriptor difference of a frame: every picture from that command on rests on a
+/// descriptor the device did not hold as the CPU decoded it (the replay counts it as not proven).
+pub const RING_TAINTS_AFTER: &str = "ring_taints_after";
+
 /// The fixed table from a ring code to its hole name. Code 0 is not a code (a zeroed entry). An image table entry's
 /// name ([`CODE_IMAGE_TABLE_ENTRY`]) is `image_table_entry:<why>`, the why the CPU noted for that entry ([`TableNote`]).
 pub fn code_name(code: u32) -> Option<&'static str> {
@@ -54,6 +66,11 @@ pub fn code_name(code: u32) -> Option<&'static str> {
         CODE_DESC_GPU_DST_SEL_ONE => Some("desc_gpu_dst_sel_one"),
         CODE_IMAGE_TABLE_INDEX_OUT_OF_RANGE => Some(IMAGE_TABLE_INDEX_OUT_OF_RANGE),
         CODE_IMAGE_TABLE_ENTRY => Some("image_table_entry"),
+        CODE_DESC_GPU_CHANGED_BUFFER => Some("desc_gpu_changed_buffer"),
+        CODE_DESC_GPU_CHANGED_IMAGE => Some("desc_gpu_changed_image"),
+        CODE_DESC_GPU_CHANGED_SAMPLER => Some("desc_gpu_changed_sampler"),
+        CODE_DESC_GPU_CHANGED_TABLE => Some("desc_gpu_changed_table"),
+        CODE_DESC_GPU_CHANGED_LOAD => Some("desc_gpu_changed_load"),
         _ => None,
     }
 }
@@ -102,6 +119,7 @@ pub fn holes_from_bytes(b: &[u8]) -> Vec<Hole> {
 pub fn holes_from_bytes_with(b: &[u8], notes: &[TableNote]) -> Vec<Hole> {
     let mut out = Vec::new();
     let mut seen = std::collections::BTreeSet::new();
+    let mut first_changed: Option<u32> = None;
     if b.len() < HEADER_BYTES {
         return out;
     }
@@ -139,10 +157,19 @@ pub fn holes_from_bytes_with(b: &[u8], notes: &[TableNote]) -> Vec<Hole> {
             (KIND_HOLE, Some(name)) => {
                 let mut h = Hole::new(name, addr);
                 h.at = Some(At { queue: detail, submit: 0, packet: addr, seq: u64::from(seq) });
+                // The difference as the kernel saw it: the actual word, then the one the CPU decoded with.
+                if (CODE_DESC_GPU_CHANGED_BUFFER..=CODE_DESC_GPU_CHANGED_LOAD).contains(&code) {
+                    let extra = u64_at(b, o + 24);
+                    h.detail = Some(extra as u32);
+                    first_changed = Some(first_changed.map_or(seq, |f: u32| f.min(seq)));
+                }
                 out.push(h);
             }
             _ => out.push(Hole::new(RING_CODE_UNKNOWN, addr)),
         }
+    }
+    if let Some(seq) = first_changed {
+        out.push(Hole::new(format!("{RING_TAINTS_AFTER}:{seq}"), 0));
     }
     if overflow != 0 || count > room {
         out.push(Hole::new(RING_OVERFLOW, 0));
@@ -276,6 +303,21 @@ mod tests {
         assert_eq!(h[0].addr, 0xdead_0000);
         assert_eq!(h[0].at.map(|a| (a.queue, a.seq)), Some((2, 77)));
         assert_eq!(h[0].to_string(), "hole desc_gpu_dst_sel_one 0xdead0000 q2 #77");
+    }
+
+    #[test]
+    fn a_changed_descriptor_word_is_a_hole_with_the_actual_word_and_taints_the_ring_after_its_first() {
+        let mut b = ring_bytes(2, 8, 0, &[(90, CODE_DESC_GPU_CHANGED_LOAD, 0x4_0000_1000, 1, KIND_HOLE), (70, CODE_DESC_GPU_CHANGED_IMAGE, 0x4_0000_2000, 0, KIND_HOLE)]);
+        // The first entry's extra: actual 0x1111 in the low dword, the expected 0x2222 in the high.
+        let o = HEADER_BYTES + 24;
+        b[o..o + 8].copy_from_slice(&(0x1111u64 | 0x2222u64 << 32).to_le_bytes());
+        let h = holes_from_bytes(&b);
+        assert_eq!(h.iter().map(|h| h.name.as_str()).collect::<Vec<_>>(), ["desc_gpu_changed_load", "desc_gpu_changed_image", "ring_taints_after:70"]);
+        assert_eq!((h[0].addr, h[0].detail), (0x4_0000_1000, Some(0x1111)));
+        assert_eq!(h[0].at.map(|a| (a.queue, a.seq)), Some((1, 90)));
+        // No changed entry: no taint.
+        let h = holes_from_bytes(&ring_bytes(1, 8, 0, &[(5, CODE_DESC_GPU_DST_SEL_ONE, 0x10, 0, KIND_HOLE)]));
+        assert!(h.iter().all(|h| !h.name.starts_with(RING_TAINTS_AFTER)));
     }
 
     #[test]

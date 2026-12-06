@@ -30,7 +30,7 @@ impl DrawLane {
     fn survey_into(&mut self, _at: &At, c: &CommandCtx<'_>, cx: &mut Ctx<'_>, pair: Option<&StagePair>, prepare_err: Option<&'static str>, out: &mut Vec<Reason>) {
         let regs = c.regs;
         let replay = cx.unrun.is_replay();
-        let direct = matches!(c.opcode, op::DRAW_INDEX_AUTO | op::DRAW_INDEX_OFFSET_2);
+        let direct = matches!(c.opcode, op::DRAW_INDEX_AUTO | op::DRAW_INDEX_OFFSET_2 | op::DRAW_INDEX_2);
         let indirect = matches!(c.opcode, op::DRAW_INDEX_INDIRECT | op::DRAW_INDEX_INDIRECT_MULTI | op::DRAW_INDIRECT);
         if !direct && !indirect {
             out.push(Reason::own(refusal::DRAW_OPCODE_UNSUPPORTED));
@@ -38,9 +38,6 @@ impl DrawLane {
         }
         if c.predicated {
             out.push(Reason::own(refusal::DRAW_PREDICATED));
-        }
-        if direct && c.num_instances != 1 {
-            out.push(Reason::own(refusal::DRAW_INSTANCES));
         }
         // The packet: what the draw issues, with its ranges placed. A packet that does not plan leaves the ranges unknown.
         let mut issue: Option<Issue> = None;
@@ -51,7 +48,7 @@ impl DrawLane {
                 Some(0) => return,
                 Some(&v) => issue = Some(Issue::Auto(v)),
             },
-            op::DRAW_INDEX_OFFSET_2 => match self.plan_offset(c, cx) {
+            op::DRAW_INDEX_OFFSET_2 | op::DRAW_INDEX_2 => match if c.opcode == op::DRAW_INDEX_2 { self.plan_index2(c, cx) } else { self.plan_offset(c, cx) } {
                 Ok(Some(i)) => issue = Some(i),
                 Ok(None) => return,
                 Err(s) => {
@@ -79,7 +76,7 @@ impl DrawLane {
             out.push(Reason::unknown("stages"));
             return;
         };
-        let indexed = issue.as_ref().map_or(matches!(c.opcode, op::DRAW_INDEX_OFFSET_2 | op::DRAW_INDEX_INDIRECT | op::DRAW_INDEX_INDIRECT_MULTI), Issue::indexed);
+        let indexed = issue.as_ref().map_or(matches!(c.opcode, op::DRAW_INDEX_OFFSET_2 | op::DRAW_INDEX_2 | op::DRAW_INDEX_INDIRECT | op::DRAW_INDEX_INDIRECT_MULTI), Issue::indexed);
         let sel = ColorSelect::of(regs, pair.pixel.as_ref().map_or(0, |p| p.mrt_mask));
 
         // The start-instance form and the store's answer.

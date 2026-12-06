@@ -7,6 +7,7 @@ use crate::gpu::native_frame::compute::{ComputeId, ComputeStore, CsBinding, CsPr
 use crate::gpu::native_frame::issue::seam::fakes::{HoleList, OneRun};
 use crate::gpu::native_frame::issue::seam::{self, HoleSink, Io, Recorder, ShaderStore, Unrun, hole};
 use crate::gpu::native_frame::regs::Space;
+use crate::gpu::native_frame::drawstate as ds;
 use ash::vk::Handle;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -62,14 +63,16 @@ impl DrawDevice for FakeDev {
     fn push_sgpr_bases(&mut self, _cb: vk::CommandBuffer, _layout: vk::PipelineLayout, bases: [u32; 2]) {
         self.log.borrow_mut().push(format!("sgpr_pc {bases:?}"));
     }
-    fn draw(&mut self, cb: vk::CommandBuffer, vertices: u32) {
-        self.log.borrow_mut().push(format!("draw cb{} {vertices}", cb.as_raw()));
+    fn draw(&mut self, cb: vk::CommandBuffer, vertices: u32, instances: u32) {
+        let x = if instances == 1 { String::new() } else { format!(" x{instances}") };
+        self.log.borrow_mut().push(format!("draw cb{} {vertices}{x}", cb.as_raw()));
     }
     fn bind_index(&mut self, cb: vk::CommandBuffer, buffer: vk::Buffer, offset: u64, ty: vk::IndexType) {
         self.log.borrow_mut().push(format!("bind_index cb{} {} {offset:#x} {ty:?}", cb.as_raw(), buffer.as_raw()));
     }
-    fn draw_indexed(&mut self, cb: vk::CommandBuffer, count: u32) {
-        self.log.borrow_mut().push(format!("draw_indexed cb{} {count}", cb.as_raw()));
+    fn draw_indexed(&mut self, cb: vk::CommandBuffer, count: u32, instances: u32) {
+        let x = if instances == 1 { String::new() } else { format!(" x{instances}") };
+        self.log.borrow_mut().push(format!("draw_indexed cb{} {count}{x}", cb.as_raw()));
     }
     fn draw_indexed_indirect(&mut self, cb: vk::CommandBuffer, buffer: vk::Buffer, offset: u64, count: u32, stride: u32) {
         self.log.borrow_mut().push(format!("draw_indexed_indirect cb{} {} {offset:#x} {count} {stride}", cb.as_raw(), buffer.as_raw()));
@@ -392,6 +395,10 @@ fn regs_with(base: u64) -> Regs {
     set(&mut r, 0x28C38, !0);
     set(&mut r, 0x28C3C, !0);
     set(&mut r, 0x28808, 0x00CC0010);
+    // PA_CL_CLIP_CNTL: DX_CLIP_SPACE_DEF (bit 19), the z clip on.
+    set(&mut r, 0x28810, 1 << 19);
+    // PA_SC_CLIPRECT_RULE: every clip rectangle combination passes.
+    set(&mut r, 0x2820C, 0xFFFF);
     set(&mut r, 0x28238, 0xF);
     set(&mut r, 0x2823C, 0xF);
     set(&mut r, 0x28714, 0x4);
@@ -687,15 +694,18 @@ fn only_draw_index_auto_with_one_instance_and_no_predicate_is_drawn() {
     let regs = regs_with(0x10d0980000);
     assert_eq!(r.draw(&regs, op::DRAW_INDEX_2, &[3, 0], 1, false), Verdict::SkipDetail(refusal::DRAW_OPCODE_UNSUPPORTED, op::DRAW_INDEX_2));
     assert_eq!(r.draw(&regs, op::DRAW_INDEX_AUTO, &[3, 2], 1, true), Verdict::Skip(refusal::DRAW_PREDICATED));
-    assert_eq!(r.draw(&regs, op::DRAW_INDEX_AUTO, &[3, 2], 2, false), Verdict::SkipDetail(refusal::DRAW_INSTANCES, 2));
+    // Two instances are vkCmdDraw's instance count: NUM_INSTANCES is RADV's instanceCount.
+    assert_eq!(r.draw(&regs, op::DRAW_INDEX_AUTO, &[3, 2], 2, false), Verdict::Done);
+    r.close();
+    assert!(r.take().iter().any(|l| l.starts_with("draw cb") && l.ends_with(" 3 x2")));
     // The other forms refuse by name, with the opcode.
     for opcode in [op::DRAW_INDEX_MULTI_AUTO, op::DRAW_INDIRECT_MULTI] {
         assert_eq!(r.draw(&regs, opcode, &[3, 2], 1, false), Verdict::SkipDetail(refusal::DRAW_OPCODE_UNSUPPORTED, opcode));
     }
-    assert_eq!(r.holes.0.len(), 5);
+    assert_eq!(r.holes.0.len(), 4);
     // A draw of no vertices records nothing and is no hole.
     assert_eq!(r.draw(&regs, op::DRAW_INDEX_AUTO, &[0, 2], 1, false), Verdict::Done);
-    assert_eq!(r.holes.0.len(), 5);
+    assert_eq!(r.holes.0.len(), 4);
     assert!(r.take().is_empty());
 }
 
@@ -1134,27 +1144,50 @@ fn what_the_registers_cannot_prove_refuses_by_name() {
     };
     expect(&|r| { r.set(Space::Uc, 0x242, 7); }, refusal::RECT_LIST);
     expect(&|r| { r.set(Space::Uc, 0x242, 0x11); }, refusal::RECT_LIST);
-    expect(&|r| { r.set(Space::Uc, 0x242, 20); }, refusal::PRIMITIVE_UNSUPPORTED);
+    expect(&|r| { r.set(Space::Uc, 0x242, 20); }, ds::refusal::PRIMITIVE_QUAD);
     // The transform is off: the old core falls back to the render area; native names it.
-    expect(&|r| set(r, 0x28818, 0), refusal::VIEWPORT_TRANSFORM_OFF);
-    expect(&|r| set(r, 0x28814, 1 << 3), refusal::POLYGON_MODE);
-    // The dual mode with a back type of lines is not the fill the pipeline draws.
-    expect(&|r| set(r, 0x28814, (1 << 3) | (2 << 5) | (1 << 8)), refusal::POLYGON_MODE);
+    expect(&|r| set(r, 0x28818, 0), ds::refusal::VIEWPORT_TRANSFORM);
+    // The dual mode with both types points: the point size is the shader's, and the translated stages write none.
+    expect(&|r| set(r, 0x28814, 1 << 3), ds::refusal::POINT_SIZE);
+    // The dual mode with another type for each face is not one Vulkan polygon mode.
+    expect(&|r| set(r, 0x28814, (1 << 3) | (2 << 5) | (1 << 8)), ds::refusal::POLYGON_FACES);
     // The dual mode with triangles for both faces (the title frame's 0x1000248) is the fill.
     let mut dual = base.clone();
     set(&mut dual, 0x28814, (1 << 3) | (2 << 5) | (2 << 8));
     assert!(state(&dual, 1).is_ok());
-    expect(&|r| set(r, 0x28C38, 0xFFFF), refusal::SAMPLE_MASK);
-    // A raster op other than COPY (0xCC).
-    expect(&|r| set(r, 0x28808, 0x00880010), refusal::LOGIC_OP);
+    expect(&|r| set(r, 0x28C38, 0xFFFF), ds::refusal::SAMPLE_MASK_PIXELS);
+    // A raster op the register database does not name.
+    expect(&|r| set(r, 0x28808, 0x00050010), ds::refusal::LOGIC_OP_UNNAMED);
+    // The clip volume: the -1..1 clip space, a user clip plane, one Z clip disabled with the clamp off.
+    expect(&|r| set(r, 0x28810, 0), ds::refusal::CLIP_SPACE);
+    expect(&|r| set(r, 0x28810, (1 << 19) | 1), ds::refusal::CLIP_PLANES);
+    // Stream output.
+    expect(&|r| set(r, 0x28B94, 1), ds::refusal::STREAMOUT);
+    // A render target index output.
+    expect(&|r| set(r, 0x2881C, 1 << 18), ds::refusal::VS_OUT_LAYER);
+}
+
+#[test]
+fn a_logic_op_is_vulkans_on_a_target_that_takes_one_and_a_named_refusal_elsewhere() {
+    let mut regs = regs_with(0x10d0980000);
+    // ROP3 AND (0x88) on the unorm target of the rig: Vulkan's AND for the draw.
+    set(&mut regs, 0x28808, 0x00880010);
+    let s = state(&regs, 1);
+    match s {
+        Ok(s) => assert!(s.logic_enable && s.logic_op == Some(vk::LogicOp::AND)),
+        Err(e) => assert_eq!(e, ds::refusal::LOGIC_OP_FLOAT, "the rig's target is a float one"),
+    }
+    // With a blend enabled on the slot the logic op replaces it: refused.
+    set(&mut regs, 0x28780, (1 << 30) | 1 | (1 << 8));
+    assert!(matches!(state(&regs, 1), Err(e) if e == ds::refusal::LOGIC_OP_BLEND || e == ds::refusal::LOGIC_OP_FLOAT));
 }
 
 #[test]
 fn raster_kill_discards_and_depth_tests_follow_the_registers() {
     let mut regs = regs_with(0x10d0980000);
-    set(&mut regs, 0x28810, 1 << 22);
+    set(&mut regs, 0x28810, (1 << 19) | (1 << 22));
     assert!(state(&regs, 1).unwrap().rasterizer_discard);
-    set(&mut regs, 0x28810, 0);
+    set(&mut regs, 0x28810, 1 << 19);
     // Depth: D16, test + write, GREATER_OR_EQUAL (6), reversed Z.
     set(&mut regs, 0x28040, 1);
     set(&mut regs, 0x2801C, (2159 << 16) | 3839);
@@ -1505,8 +1538,24 @@ fn offset_2_refuses_what_it_cannot_prove_by_name() {
     r.index_base = INDEX_AT;
     assert_eq!(r.draw(&index_regs(0), op::DRAW_INDEX_OFFSET_2, &[64, 0, 6, 2], 1, false), Verdict::Skip(refusal::DRAW_INITIATOR));
     // One instance and no predicate, as for DRAW_INDEX_AUTO.
-    assert_eq!(r.draw(&index_regs(0), op::DRAW_INDEX_OFFSET_2, &[64, 0, 6, 0], 2, false), Verdict::SkipDetail(refusal::DRAW_INSTANCES, 2));
+    assert_eq!(r.draw(&index_regs(0), op::DRAW_INDEX_OFFSET_2, &[64, 0, 6, 0], 2, false), Verdict::Done);
     assert_eq!(r.draw(&index_regs(0), op::DRAW_INDEX_OFFSET_2, &[64, 0, 6, 0], 1, true), Verdict::Skip(refusal::DRAW_PREDICATED));
+}
+
+#[test]
+fn draw_index_2_is_the_offset_draw_over_the_index_base_it_carries() {
+    let mut r = indexed_rig();
+    let regs = index_regs(0);
+    let (lo, hi) = (INDEX_AT as u32, (INDEX_AT >> 32) as u32);
+    assert_eq!(r.draw(&regs, op::DRAW_INDEX_2, &[64, lo, hi, 6, 0], 1, false), Verdict::Done);
+    r.close();
+    assert_eq!(count(&r.take(), "draw_indexed"), 1);
+    // A count past the max size, a base that is not a multiple of the index width, and a draw initiator that is not the plain one.
+    assert_eq!(r.draw(&regs, op::DRAW_INDEX_2, &[4, lo, hi, 6, 0], 1, false), Verdict::Skip(refusal::INDEX_PAST_MAX_SIZE));
+    assert_eq!(r.draw(&regs, op::DRAW_INDEX_2, &[64, lo + 1, hi, 6, 0], 1, false), Verdict::Skip(refusal::INDEX_BASE_MISALIGNED));
+    assert_eq!(r.draw(&regs, op::DRAW_INDEX_2, &[64, lo, hi, 6, 2], 1, false), Verdict::Skip(refusal::DRAW_INITIATOR));
+    // No indices: nothing to draw, nothing refused.
+    assert_eq!(r.draw(&regs, op::DRAW_INDEX_2, &[64, lo, hi, 0, 0], 1, false), Verdict::Done);
 }
 
 #[test]
@@ -1517,10 +1566,14 @@ fn a_restart_with_the_reset_index_of_the_width_is_the_vulkan_restart() {
     set(&mut regs, 0x28A94, 1);
     set(&mut regs, 0x2840C, 0xFFFF);
     assert_eq!(r.offset2(&regs, 64, 0, 6), Verdict::Done);
-    // A list with the restart bit on is no strip: nothing to prove.
+    // A list with the restart bit on: Vulkan's restart is defined for strips and fans (a list needs a feature the device is
+    // not brought up with), and no source says where the hardware restarts a list: named.
     let mut regs = index_regs(0);
     set(&mut regs, 0x28A94, 1);
     set(&mut regs, 0x2840C, 0x1234);
+    assert_eq!(r.offset2(&regs, 64, 0, 6), Verdict::Skip(ds::refusal::RESTART_LIST));
+    // The restart bit off on a list: nothing to prove.
+    set(&mut regs, 0x28A94, 0);
     assert_eq!(r.offset2(&regs, 64, 0, 6), Verdict::Done);
 }
 
@@ -2050,7 +2103,7 @@ fn viewport_reads_the_transform_register_not_the_restart_index() {
     assert!(state(&regs, 1).is_ok());
     set(&mut regs, 0x28818, 0);
     set(&mut regs, 0x2840C, 0x3F);
-    assert_eq!(state(&regs, 1).err(), Some(refusal::VIEWPORT_TRANSFORM_OFF));
+    assert_eq!(state(&regs, 1).err(), Some(ds::refusal::VIEWPORT_TRANSFORM));
 }
 
 #[test]

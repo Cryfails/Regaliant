@@ -760,7 +760,7 @@ mod tests {
     #[test]
     fn rres_sampler_real_spot_words_still_refuse_naming_each_refusal() {
         // z_filter 2 (linear, with linear-class xy filters) and aniso_threshold 6 (with anisotropy off) map one to one in A.
-        // trunc_coord cannot be expressed in Vulkan, so all three still refuse. B and C also name the 4:1 anisotropy
+        // no Vulkan state was found for trunc_coord (observed, not proven impossible), so all three still refuse. B and C also name the 4:1 anisotropy
         // and, with aniso-class xy filters, z_filter as unproven (B's threshold is unread too, as its anisotropy is on). Nothing here is mapped by guess.
         let want: [&[(usize, &str, u32)]; 3] = [
             &[(0, "trunc_coord", 1 << 27)],

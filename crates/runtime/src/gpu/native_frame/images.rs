@@ -840,6 +840,36 @@ fn saved_whole<'a>(arena: &'a dyn Arena, made: Made, color_dcc: bool, base: u64,
     arena.gpu_image(base).filter(|t| saved_texels_fit(t, format, width, height, layers, depth, levels.saturating_sub(1)))
 }
 
+/// The save hole kinds at a depth target's base that name its frame-start depth as GPU contents the save could not hold
+/// (`save.rs`: `target_depth` for the bound depth target, `gpu_image_contents` for the image the old core holds there).
+fn depth_hole_kind(kind: Option<&str>) -> bool {
+    matches!(kind, Some(GPU_IMAGE_HOLE | "target_depth"))
+}
+
+/// Whether the saved texels are the depth plane of a native depth image of `format`, `width` x `height` and `layers`
+/// layers: the old core reads a depth surface as the colour format of its family (R32 float for D32 and D32 with stencil,
+/// R16 unorm for D16: `Images::depth_family`), one level, one slice, same extent and layer count, tightly packed at that
+/// format's texel size. The texels are the values of the depth plane; HTILE is never decoded (the old core's image is
+/// plain). Vulkan `vkCmdCopyBufferToImage` on the depth aspect of D32_SFLOAT (also in D32_SFLOAT_S8_UINT) reads 4 bytes
+/// a texel as a float and on D16_UNORM 2 bytes as a unorm, so nothing is converted. Anything else is not taken.
+pub fn saved_depth_fits(t: &SavedTexels, format: vk::Format, width: u32, height: u32, layers: u32) -> bool {
+    let (class, bytes) = match t.vkformat {
+        v if v == vk::Format::R32_SFLOAT.as_raw() => (vk::Format::R32_SFLOAT, 4),
+        v if v == vk::Format::R16_UNORM.as_raw() => (vk::Format::R16_UNORM, 2),
+        _ => return false,
+    };
+    old::Images::depth_family(class).contains(&format) && t.depth.max(1) == 1 && t.levels >= 1 && (t.width, t.height, t.layers) == (width, height, layers) && t.texel_bytes() == Some(bytes)
+}
+
+/// The saved texels a new depth image is made from (see [`saved_depth_fits`]): the save names the depth contents GPU
+/// contents at the target's base and the save tool read the old core's image back at that base.
+fn saved_depth<'a>(arena: &'a dyn Arena, base: u64, format: vk::Format, width: u32, height: u32, layers: u32) -> Option<&'a SavedTexels> {
+    if !depth_hole_kind(arena.save_hole_at(base)) {
+        return None;
+    }
+    arena.gpu_image(base).filter(|t| saved_depth_fits(t, format, width, height, layers))
+}
+
 /// The first contents of a texture that has a layout: a texture the GPU wrote (the save names `gpu_image_contents` at its
 /// base) takes the texels the save tool read back from the old core's image when they are this image's spec
 /// (`saved_texels_fit`: nothing converted, no hole named); else, and for every other texture, what the save proves read
@@ -857,13 +887,18 @@ fn first_upload_range(p: &Plan, layout: &NativeLayout, arena: &dyn Arena, names:
     let kind_ok = match p.made {
         Made::Texture => kind == Some(GPU_IMAGE_HOLE),
         Made::Color => p.dcc_saved && (kind == Some(GPU_IMAGE_HOLE) || kind == Some("target_contents")),
-        Made::Depth => false,
+        Made::Depth => p.dcc_saved && depth_hole_kind(kind),
     };
     let saved = if kind_ok { arena.gpu_image(p.base) } else { None };
     let last = p.view.as_ref().map_or(p.levels.saturating_sub(1), |v| v.last_level);
     let first = p.view.as_ref().map_or(0, |v| v.base_level);
     match saved {
-        Some(t) if saved_texels_fit(t, p.format, p.width, p.height, p.layers, p.depth, last) => {
+        // A depth image takes level 0 of every layer of the saved depth plane (it has one level).
+        Some(t) if p.made == Made::Depth && saved_depth_fits(t, p.format, p.width, p.height, p.layers) => {
+            upload_saved(t, 0..=0, staging, regions);
+            ((0..p.layers).collect(), Some((0, 0)))
+        }
+        Some(t) if p.made != Made::Depth && saved_texels_fit(t, p.format, p.width, p.height, p.layers, p.depth, last) => {
             // The saved image holds every level the plan has: upload them all, so no view of this image reads a level
             // nothing filled.
             let whole = saved_texels_fit(t, p.format, p.width, p.height, p.layers, p.depth, p.levels.saturating_sub(1));
@@ -1972,7 +2007,10 @@ impl NativeImages {
             // A colour target with DCC whose old-core image the save holds whole: the native image is plain and takes
             // the saved values; no DCC byte is decoded. Else the DCC start hole stays. A recorded one-byte fill over its
             // memory keeps the hole too: the fill wrote the data bytes, not the DCC keys, so neither it nor the save is proven.
-            let dcc_saved = t.compressed && !depth && layout.as_ref().is_ok_and(|l| self.fill_over(t.base, t.base + l.slice_size * layers as u64).is_none()) && saved_whole(io.arena, made, true, t.base, t.format, t.width, t.height, layers, 1, 1).is_some();
+            // A depth target takes the saved depth plane of the old core's image the same way, with or without HTILE
+            // (`saved_depth`): HTILE is never decoded, and a metadata fill of this frame is read after the image is made.
+            let no_fill = layout.as_ref().is_ok_and(|l| self.fill_over(t.base, t.base + l.slice_size * layers as u64).is_none());
+            let dcc_saved = no_fill && if depth { saved_depth(io.arena, t.base, t.format, t.width, t.height, layers).is_some() } else { t.compressed && saved_whole(io.arena, made, true, t.base, t.format, t.width, t.height, layers, 1, 1).is_some() };
             let plan = Plan {
                 base: t.base,
                 format: t.format,
@@ -2102,6 +2140,19 @@ impl NativeImages {
         Ok(())
     }
 
+    /// A fill of the metadata a target binds was found and could not be turned into a clear (`why`): the game fast-cleared
+    /// some or all of the image's tiles to a state native has no value for, so the contents the image holds (made from the
+    /// save, or carried from an earlier frame) are no longer what the game's image holds. The image is named `why` for
+    /// the draws that read it, unless its metadata start hole already names it.
+    fn meta_unresolved(&mut self, base: u64, why: &'static str) {
+        let Some(e) = self.surfaces.get_mut(&base) else { return };
+        if e.pending.iter().any(|n| n == name::TARGET_HTILE || n == name::TARGET_DCC || n == why) {
+            return;
+        }
+        e.pending.push(why.to_string());
+        e.created_holes = true;
+    }
+
     /// A target bound its DCC or HTILE: a fill of exactly that metadata, proven earlier and not yet taken by a target,
     /// is a clear of the whole image to the value its word means (`metaclear.rs`), recorded before the draw as a Vulkan
     /// clear of this image. The target's start hole for the metadata is gone and the surface counts as written. Any
@@ -2114,6 +2165,7 @@ impl NativeImages {
             if let (metaclear::Found::Whole(f) | metaclear::Found::Partial(f), Err(why)) = (found, m.size) {
                 self.meta.take(m.base, u64::MAX);
                 self.fill_line(format!("meta fill #{} {what} {:#x}: target {:#x} {:?} {}x{} sw_mode {} pipe_aligned {} not cleared ({why})", f.index, m.base, t.base, t.format, t.width, t.height, t.sw_mode, m.pipe_aligned as u8));
+                self.meta_unresolved(t.base, why);
             }
             return;
         };
@@ -2127,6 +2179,7 @@ impl NativeImages {
             metaclear::Found::Whole(f) => f,
             metaclear::Found::Partial(f) => {
                 self.fill_line(format!("meta fill #{} {what} {lo:#x}+{size:#x}: target {:#x} {:?} not cleared ({})", f.index, t.base, t.format, metaclear::name::FILL_PARTIAL));
+                self.meta_unresolved(t.base, metaclear::name::FILL_PARTIAL);
                 return;
             }
             metaclear::Found::None => return,
@@ -2138,6 +2191,7 @@ impl NativeImages {
         let aspect = if matches!(m.kind, MetaKind::Htile { .. }) { vk::ImageAspectFlags::DEPTH } else { vk::ImageAspectFlags::COLOR };
         if e.layers != t.layers || !e.aspect.contains(aspect) {
             self.fill_line(format!("{head} not cleared ({})", metaclear::name::EXTENT_UNPROVEN));
+            self.meta_unresolved(t.base, metaclear::name::EXTENT_UNPROVEN);
             return;
         }
         match m.kind {
@@ -2148,6 +2202,7 @@ impl NativeImages {
                     Err(why) => {
                         let line = format!("{head} not cleared ({why})");
                         self.fill_line(line);
+                        self.meta_unresolved(t.base, why);
                         return;
                     }
                 };
@@ -2167,6 +2222,7 @@ impl NativeImages {
                     Err(why) => {
                         let line = format!("{head} not cleared ({why})");
                         self.fill_line(line);
+                        self.meta_unresolved(t.base, why);
                         return;
                     }
                 };
@@ -2213,14 +2269,23 @@ impl NativeImages {
     }
 
     /// RDNA2 Table 45 gives the DCC address bits 47:8 and pipe alignment. Addrlib HwlComputeDccInfo
-    /// sizes the one-mip, one-sample 2D case.
+    /// sizes the one-sample 2D case, one mip level or a chain.
     fn texture_dcc_extent(w: &[u32; 8], s: &TextureSpec) -> (u64, Result<u64, &'static str>) {
         let base = (u64::from(w[6] >> 24) | u64::from(w[7]) << 8) << 8;
         let t = &s.t;
         // Vulkan vkCmdClearColorImage: "image must not have a compressed or depth/stencil format".
-        let size = if s.levels == 1 && s.base_level == 0 && matches!(s.dim, Dim::D2 | Dim::D2Array) && !is_compressed(s.format) && !old::is_depth(s.format) {
+        let size = if s.base_level == 0 && matches!(s.dim, Dim::D2 | Dim::D2Array) && !is_compressed(s.format) && !old::is_depth(s.format) {
             let (pipe_aligned, bytes) = (w[6] & (1 << 19) != 0, old::texel_bytes(s.format));
-            metaclear::dcc_size(t.width, t.height, s.layers, bytes, t.sw_mode, pipe_aligned, 1, false)
+            // The mips the texel layout keeps in its tail (`MipLayout::tail`) are the chain's tail: the DCC of a chain is
+            // sized by the same split (addrlib `firstMipIdInTail`). No layout, no chain size.
+            match &s.layout {
+                Ok(l) if s.levels > 1 && l.mips.len() as u32 == s.levels => {
+                    let first_tail = l.mips.iter().position(|m| m.tail.is_some()).unwrap_or(l.mips.len()) as u32;
+                    metaclear::dcc_size_chain(t.width, t.height, s.layers, bytes, t.sw_mode, pipe_aligned, 1, false, s.levels, first_tail)
+                }
+                _ if s.levels == 1 => metaclear::dcc_size(t.width, t.height, s.layers, bytes, t.sw_mode, pipe_aligned, 1, false),
+                _ => Err(metaclear::name::EXTENT_UNPROVEN),
+            }
         } else {
             Err(metaclear::name::EXTENT_UNPROVEN)
         };
@@ -2578,6 +2643,13 @@ impl ImageStore for NativeImages {
                 }
                 Err(why) => {
                     refused += 1;
+                    // The memory of the surface was rewritten and the image was not: what the image holds is no longer what
+                    // the game's memory holds. It is named `why` for the commands that read it (a target's `pending`, and
+                    // `created_holes` for every kind of surface).
+                    if !e.pending.iter().any(|n| n == why) {
+                        e.pending.push(why.to_string());
+                    }
+                    e.created_holes = true;
                     let line = format!("fill {lo:#x}+{:#x} byte {byte:#04x}: surface {base:#x} {:?} not cleared ({why})", hi - lo, e.format);
                     self.fill_line(line);
                 }

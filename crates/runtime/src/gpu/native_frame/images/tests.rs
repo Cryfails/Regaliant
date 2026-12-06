@@ -1556,8 +1556,11 @@ fn a_targets_metadata_is_read_from_the_registers_the_game_sets() {
     set(&mut r, 0x28C70, (12 << 2) | (7 << 8) | (1 << 28));
     set(&mut r, 0x28C94, 0x10ea_7f80_00u64.wrapping_shr(8) as u32);
     assert!(matches!(dcc_bind(&r, slot, &t).kind, MetaKind::Dcc { shared: true, .. }));
-    // Without the pipe alignment bit the size is not proven.
+    // Without the pipe alignment bit addrlib's metadata block is `Min(64 KiB block, 12)`: 4 KiB, the pipe aligned size here.
     set(&mut r, 0x28EE0 + 4 * slot, (27 << 14) | (1 << 24));
+    assert_eq!(dcc_bind(&r, slot, &t).size, Ok(0x48000));
+    // A 3D resource stays unproven (the register's RESOURCE_TYPE; the swizzle mode is the target's, tested in `metaclear`).
+    set(&mut r, 0x28EE0 + 4 * slot, (27 << 14) | (2 << 24) | (1 << 30));
     assert_eq!(dcc_bind(&r, slot, &t).size, Err(metaclear::name::EXTENT_UNPROVEN));
 
     let mut r = Regs::new();
@@ -1923,4 +1926,33 @@ fn a_whole_plane_one_byte_fill_is_a_stencil_clear_and_anything_less_stays_a_name
     ImageStore::memory_written(&mut s, GuestRange { base: plane.0 + 4096, len: 4 });
     assert_eq!(stencil_plane_fill(&s.fills, plane, false), None);
     assert!(!stencil_plane_in_image(&s.fills, plane, false, Some(0)));
+}
+
+#[test]
+fn a_depth_image_takes_the_saved_depth_plane_of_its_family_and_nothing_else() {
+    use vk::Format as F;
+    let f32s = |w: u32, h: u32, layers: u32| SavedTexels { base: 0x10_d296_0000, vkformat: F::R32_SFLOAT.as_raw(), width: w, height: h, layers, depth: 1, levels: 1, data: (0..w * h * layers * 4).map(|i| i as u8).collect() };
+    let s = f32s(8, 4, 1);
+    // R32 float texels are the depth plane of D32 and of D32 with stencil; both read 4 bytes a texel as a float.
+    assert!(saved_depth_fits(&s, F::D32_SFLOAT, 8, 4, 1));
+    assert!(saved_depth_fits(&s, F::D32_SFLOAT_S8_UINT, 8, 4, 1));
+    // Another family, extent, layer count or texel size is not taken.
+    assert!(!saved_depth_fits(&s, F::D16_UNORM, 8, 4, 1));
+    assert!(!saved_depth_fits(&s, F::D32_SFLOAT, 8, 8, 1));
+    assert!(!saved_depth_fits(&s, F::D32_SFLOAT, 8, 4, 2));
+    assert!(!saved_depth_fits(&SavedTexels { data: vec![0; 8 * 4 * 2], ..s.clone() }, F::D32_SFLOAT, 8, 4, 1));
+    // A 3D save and a colour format that is not a depth class are not taken.
+    assert!(!saved_depth_fits(&SavedTexels { depth: 2, ..s.clone() }, F::D32_SFLOAT, 8, 4, 1));
+    assert!(!saved_depth_fits(&SavedTexels { vkformat: F::R8G8B8A8_UNORM.as_raw(), ..s.clone() }, F::D32_SFLOAT, 8, 4, 1));
+    // R16 unorm is the plane of D16; an array of layers uploads one region a layer.
+    let h16 = SavedTexels { vkformat: F::R16_UNORM.as_raw(), layers: 2, data: vec![7; 8 * 4 * 2 * 2], ..s.clone() };
+    assert!(saved_depth_fits(&h16, F::D16_UNORM, 8, 4, 2));
+    assert!(!saved_depth_fits(&h16, F::D32_SFLOAT, 8, 4, 2));
+    let (mut staging, mut regions) = (Vec::new(), Vec::new());
+    upload_saved(&h16, 0..=0, &mut staging, &mut regions);
+    assert_eq!(regions.len(), 2);
+    assert_eq!(staging.len(), 8 * 4 * 2 * 2 + (STAGE_ALIGN - (8 * 4 * 2) % STAGE_ALIGN) % STAGE_ALIGN);
+    // The hole kinds that name the depth plane's frame-start contents.
+    assert!(depth_hole_kind(Some("gpu_image_contents")) && depth_hole_kind(Some("target_depth")));
+    assert!(!depth_hole_kind(Some("target_htile")) && !depth_hole_kind(Some("cpu_start_not_saved")) && !depth_hole_kind(None));
 }

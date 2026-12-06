@@ -132,7 +132,7 @@ const PS_BINDING_BASE: u32 = 32;
 
 /// The translator's options for a draw stage that are the engine's own choices, not hardware meanings. The values are
 /// the ones the shared store's pairs were built with (the stage spec's words are in the store key), so they are
-/// constants: `stage-compare` proves them equal to the old core's switches on the saved frames.
+/// constants.
 struct Options {
     /// `Spec::force_dispatcher`, `dispatcher_for_loops`, `dom_nest`: structured control flow with dominator nesting.
     dom_nest: bool,

@@ -1265,9 +1265,6 @@ impl DrawLane {
 
     /// `live`, with each draw's shared-store key made (the replay's store is the shared one).
     pub fn live_shared() -> Result<DrawLane, String> {
-        #[cfg(feature = "stage-compare")]
-        return Ok(DrawLane::new(Box::new(VkDraw::new()?), Box::new(super::stage_compare::CompareStages::new())));
-        #[cfg(not(feature = "stage-compare"))]
         Ok(DrawLane::new(Box::new(VkDraw::new()?), Box::new(super::stagedecode::NativeStages::new(true))))
     }
 

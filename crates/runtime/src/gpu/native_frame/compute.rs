@@ -920,16 +920,16 @@ pub trait ComputeSlotSource: Send + Sync {
 }
 
 /// One descriptor of a dispatch's push set.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum Desc {
     Uniform { binding: u32, buffer: vk::Buffer, offset: u64, range: u64 },
     Storage { binding: u32, buffer: vk::Buffer, offset: u64, range: u64 },
     Sampled { binding: u32, view: vk::ImageView, layout: vk::ImageLayout },
     /// An image table (`BindKind::ImageTable`): every element's view and layout.
-    SampledArray { binding: u32, elements: [(vk::ImageView, vk::ImageLayout); tr::IMAGE_TABLE_LEN as usize] },
+    SampledArray { binding: u32, elements: Box<[(vk::ImageView, vk::ImageLayout); tr::IMAGE_TABLE_LEN as usize]> },
     StorageImage { binding: u32, view: vk::ImageView },
     /// `--run-all` (`storage_mips`): one storage view per mip level, the array the shader declares for the slot.
-    StorageImageMips { binding: u32, views: [vk::ImageView; tr::MIP_VIEWS as usize] },
+    StorageImageMips { binding: u32, views: Box<[vk::ImageView]> },
     Sampler { binding: u32, sampler: vk::Sampler },
 }
 
@@ -1007,10 +1007,20 @@ enum Bound {
     Buffer { binding: u32, placed: Placed, stride: u32, limit: u32, written: bool },
     Image { binding: u32, surface: Surface, written: bool, words: [u32; 8] },
     /// `--run-all` (`storage_mips`): the storage view of each mip level, as an array descriptor.
-    ImageMips { binding: u32, surface: Surface, views: [vk::ImageView; tr::MIP_VIEWS as usize], words: [u32; 8] },
+    ImageMips { binding: u32, surface: Surface, views: Vec<vk::ImageView>, words: [u32; 8] },
     Sampler { binding: u32, sampler: vk::Sampler },
     /// An image table: the entries that resolved, by index (`IMAGE_TABLE_LEN` slots), and the one every other element is bound as.
     ImageTable { binding: u32, entries: Vec<Option<Surface>>, fallback: Surface },
+}
+
+impl Bound {
+    fn holds_image_base(&self, base: u64) -> bool {
+        match self {
+            Self::Image { surface, .. } | Self::ImageMips { surface, .. } => surface.base == base,
+            Self::ImageTable { entries, .. } => entries.iter().flatten().any(|entry| entry.base == base),
+            _ => false,
+        }
+    }
 }
 
 /// Whether the result of the program can depend on the order its waves run in.
@@ -1574,15 +1584,11 @@ impl SeamCompute {
                         let (surface, views) = cx.images.storage_mip_views(&mut cx.io, &w, uses, tr::MIP_VIEWS as usize).map_err(|n| Why::named(refusal::IMAGE_UNRESOLVED, n, t.base))?;
                         if cx.images.grown() != grown {
                             grown = cx.images.grown();
-                            if bound.iter().any(|b| matches!(b, Bound::Image { surface: s, .. } | Bound::ImageMips { surface: s, .. } if s.base == surface.base)) {
+                            if bound.iter().any(|b| b.holds_image_base(surface.base)) {
                                 return Err(Why::named(refusal::IMAGE_UNRESOLVED, super::images::name::SURFACE_GROWN_IN_FETCH, t.base));
                             }
                         }
-                        let mut array = [vk::ImageView::null(); tr::MIP_VIEWS as usize];
-                        for (slot_view, v) in array.iter_mut().zip(&views) {
-                            *slot_view = *v;
-                        }
-                        bound.push(Bound::ImageMips { binding: slot.binding, surface, views: array, words: w });
+                        bound.push(Bound::ImageMips { binding: slot.binding, surface, views, words: w });
                         continue;
                     }
                     let surface = cx.images.texture_used(&mut cx.io, &w, res.written, uses).map_err(|n| Why::named(refusal::IMAGE_UNRESOLVED, n, t.base))?;
@@ -1590,7 +1596,7 @@ impl SeamCompute {
                     // binding of this dispatch holds on that base is the image that was replaced.
                     if cx.images.grown() != grown {
                         grown = cx.images.grown();
-                        if bound.iter().any(|b| matches!(b, Bound::Image { surface: s, .. } if s.base == surface.base)) {
+                        if bound.iter().any(|b| b.holds_image_base(surface.base)) {
                             return Err(Why::named(refusal::IMAGE_UNRESOLVED, super::images::name::SURFACE_GROWN_IN_FETCH, t.base));
                         }
                     }
@@ -1664,7 +1670,16 @@ impl SeamCompute {
                         }
                         let t = Tsharp::decode(&d);
                         let resolved = if read && t.base != 0 && image_spec(&t).ok() == Some(slot.spec) {
-                            cx.images.texture_used(&mut cx.io, &d, false, uses).ok().map(|surface| (surface, t))
+                            let result = cx.images.texture_used(&mut cx.io, &d, false, uses);
+                            if cx.images.grown() != grown {
+                                grown = cx.images.grown();
+                                if entries.iter().flatten().any(|entry| entry.base == t.base)
+                                    || bound.iter().any(|b| b.holds_image_base(t.base))
+                                {
+                                    return Err(Why::named(refusal::IMAGE_UNRESOLVED, super::images::name::SURFACE_GROWN_IN_FETCH, t.base));
+                                }
+                            }
+                            result.ok().map(|surface| (surface, t))
                         } else {
                             None
                         };
@@ -1821,7 +1836,7 @@ impl SeamCompute {
                         Desc::Sampled { binding: *binding, view: surface.view, layout: if write { LAYOUT_WRITE } else if surface.image_aspect.intersects(vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL) { LAYOUT_DEPTH_READ } else { LAYOUT_READ } }
                     }
                 }
-                Bound::ImageMips { binding, views, .. } => Desc::StorageImageMips { binding: *binding, views: *views },
+                Bound::ImageMips { binding, views, .. } => Desc::StorageImageMips { binding: *binding, views: views.clone().into_boxed_slice() },
                 Bound::Sampler { binding, sampler } => Desc::Sampler { binding: *binding, sampler: *sampler },
                 Bound::ImageTable { binding, entries, fallback } => {
                     let element = |surface: &Surface| {
@@ -1830,7 +1845,7 @@ impl SeamCompute {
                         (surface.view, layout)
                     };
                     let first = element(fallback);
-                    let mut elements = [first; tr::IMAGE_TABLE_LEN as usize];
+                    let mut elements = Box::new([first; tr::IMAGE_TABLE_LEN as usize]);
                     for (e, entry) in elements.iter_mut().zip(entries) {
                         if let Some(surface) = entry {
                             *e = element(surface);
@@ -2242,7 +2257,7 @@ impl CsGpu for VkGpu {
         let mut arrays = Vec::new();
         for (i, d) in descs.iter().enumerate() {
             match *d {
-                Desc::StorageImageMips { views, .. } => {
+                Desc::StorageImageMips { ref views, .. } => {
                     arrays.resize_with(descs.len(), Vec::new);
                     arrays[i] = views.iter().map(|&v| vk::DescriptorImageInfo { sampler: vk::Sampler::null(), image_view: v, image_layout: LAYOUT_WRITE }).collect();
                 }
@@ -2252,9 +2267,9 @@ impl CsGpu for VkGpu {
                 Desc::Sampled { view, layout, .. } => images[i] = vk::DescriptorImageInfo { sampler: vk::Sampler::null(), image_view: view, image_layout: layout },
                 Desc::StorageImage { view, .. } => images[i] = vk::DescriptorImageInfo { sampler: vk::Sampler::null(), image_view: view, image_layout: LAYOUT_WRITE },
                 Desc::Sampler { sampler, .. } => images[i] = vk::DescriptorImageInfo { sampler, image_view: vk::ImageView::null(), image_layout: vk::ImageLayout::UNDEFINED },
-                Desc::SampledArray { elements, .. } => {
+                Desc::SampledArray { ref elements, .. } => {
                     arrays.resize_with(descs.len(), Vec::new);
-                    arrays[i] = elements.into_iter().map(|(view, layout)| vk::DescriptorImageInfo {
+                    arrays[i] = elements.iter().map(|&(view, layout)| vk::DescriptorImageInfo {
                         sampler: vk::Sampler::null(), image_view: view, image_layout: layout,
                     }).collect();
                 }

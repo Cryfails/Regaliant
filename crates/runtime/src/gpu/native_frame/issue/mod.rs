@@ -43,7 +43,7 @@ impl DrawConsumer for NotDrawnYet {
         h.at = Some(*at);
         cx.io.holes.hole(h);
         // A draw not drawn may have written (targets, storage buffers): later readers cannot be proven.
-        cx.unrun.unknown += 1;
+        cx.unrun.raise("draw_not_drawn_yet");
         Verdict::Skip(NOT_DRAWN_YET)
     }
 
@@ -55,6 +55,7 @@ impl DispatchConsumer for NotDrawnYet {
         let mut h = Hole::new(NOT_DRAWN_YET, at.packet);
         h.at = Some(*at);
         cx.io.holes.hole(h);
+        cx.unrun.raise("dispatch_not_drawn_yet");
         Verdict::Skip(NOT_DRAWN_YET)
     }
 }
@@ -249,9 +250,9 @@ impl Session {
             // Everything recorded is on the card before the arena goes.
             w.rec.submit_wait().map_err(|e| format!("final submit: {e}"))?;
         }
-        let (holes, draws, dispatches, submits, barriers, carry) = {
+        let (holes, draws, dispatches, submits, barriers, carry, unrun) = {
             let w = sh.world();
-            (w.holes.0.clone(), w.draws.clone(), w.dispatches.clone(), w.rec.submits, w.rec.buffer_barriers(), w.images.carry_note())
+            (w.holes.0.clone(), w.draws.clone(), w.dispatches.clone(), w.rec.submits, w.rec.buffer_barriers(), w.images.carry_note(), w.unrun.clone())
         };
         let ms = t0.elapsed().as_secs_f64() * 1e3;
         // The consumers, the recorder and the arena go on to the next frame.
@@ -281,6 +282,8 @@ impl Session {
             }
         }
         let _ = writeln!(txt, "# draws {}: {}; dispatches {}: {}", draws.total(), tally_text(&draws), dispatches.total(), tally_text(&dispatches));
+        let why: Vec<String> = unrun.why.iter().map(|(n, c)| format!("{n} {c}")).collect();
+        let _ = writeln!(txt, "# unrun: {} commands with unknown ranges ({}; the first: {}); noted buffer ranges {}, image ranges {}", unrun.unknown, why.join(", "), unrun.first.unwrap_or("-"), unrun.ranges.len(), unrun.images.len());
         let _ = writeln!(txt, "# recorder: {submits} submits, {barriers} buffer barriers; whole issue {ms:.0} ms");
         let _ = writeln!(txt, "holes {}", holes.len());
         for h in &holes {

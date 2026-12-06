@@ -387,6 +387,7 @@ fn io(code_hash: u64, bindings: Vec<tr::Binding>, resources: Vec<Resolved>) -> S
         bindings,
         resources,
         written: vec![false; n],
+        read: Vec::new(),
         sgpr_data: vec![0; 64],
         res_info: 32,
         sgpr_pc: None,
@@ -1501,50 +1502,175 @@ fn a_skipped_command_that_may_have_written_refuses_the_draws_that_read_its_outpu
     assert_eq!(r.array_indirect(&regs_with(0x10d0980000), 0x40), Verdict::Done);
 }
 
-#[test]
-fn a_direct_draw_after_an_unrun_writer_draws_exactly_as_before() {
-    let regs = regs_with(0x10d0980000);
-    let log_of = |unknown: u64| {
-        let mut r = indexed_rig();
-        r.unrun.unknown = unknown;
-        assert_eq!(r.auto(&regs), Verdict::Done);
-        r.close();
-        r.take()
-    };
-    assert_eq!(log_of(0), log_of(5));
+/// A T# of a 64x32 RGBA8 2D surface in the 64 KiB S swizzle mode at `base` (64 KiB of memory).
+fn good_t(base: u64) -> [u32; 8] {
+    let dst = 4 | (5 << 3) | (6 << 6) | (7 << 9);
+    [(base >> 8) as u32, (56 << 20) | (3 << 30) | (base >> 40) as u32, 15 | (31 << 14) | (1 << 31), dst | (9 << 20) | (9 << 28), 0, 0, 0, 0]
+}
+
+/// The draw as `indexed_rig` scripts it (a vertex buffer at 0x10_0100, 64 bytes), with `setup` run on the book first.
+fn auto_log(setup: impl FnOnce(&mut Unrun)) -> (Verdict, Vec<String>) {
+    let mut r = indexed_rig();
+    setup(&mut r.unrun);
+    let v = r.auto(&regs_with(0x10d0980000));
+    r.close();
+    (v, r.take())
 }
 
 #[test]
-fn a_skipped_draw_goes_on_the_book_only_when_it_may_have_written() {
-    let regs = regs_with(0x10d0980000);
-    // Refused before its stages are prepared: unknown.
+fn a_vertex_buffer_read_after_a_skipped_writer_of_its_range_is_refused() {
+    let none = auto_log(|_| {});
+    assert_eq!(none.0, Verdict::Done);
+    // Where it must change nothing: a skipped writer of a range the draw reads nothing of (the buffer is 0x10_0100..0x10_0140).
+    for far in [GuestRange { base: 0x10_0140, len: 0x100 }, GuestRange { base: 0x10_00C0, len: 0x40 }, GuestRange { base: 0x10_3000, len: 0x80 }] {
+        assert_eq!(auto_log(|u| u.note(far)), none, "{far:?}");
+    }
+    // Where it must change: a range that meets the buffer, by one byte at either end, and image memory over it.
+    for near in [GuestRange { base: 0x10_013F, len: 0x10 }, GuestRange { base: 0x10_00F0, len: 0x11 }, GuestRange { base: 0x10_0000, len: 0x4000 }] {
+        let (v, log) = auto_log(|u| u.note(near));
+        assert_eq!(v, Verdict::Skip(refusal::UNRUN_WRITER_READ), "{near:?}");
+        assert!(!log.iter().any(|l| l.starts_with("draw ")), "nothing is drawn: {log:#?}");
+    }
+    assert_eq!(auto_log(|u| u.note_image(GuestRange { base: 0x10_0120, len: 8 })).0, Verdict::Skip(refusal::UNRUN_WRITER_READ));
+    // A buffer the stage's code does not read (a store only) is not a read.
     let mut r = indexed_rig();
-    r.draw(&regs, op::DRAW_INDEX_2, &[3, 0], 1, false);
-    assert_eq!(r.unrun.unknown, 1);
-    r.draw(&regs, op::DRAW_INDEX_AUTO, &[3, 2], 1, true);
-    assert_eq!(r.unrun.unknown, 2);
-    // Stages that do not prepare: unknown.
-    *r.script.borrow_mut() = Some(Err(refusal::STAGE_PREPARE_FAILED));
-    r.auto(&regs);
-    assert_eq!(r.unrun.unknown, 3);
-    // Prepared stages that write nothing: the draw writes only its targets, so it is not on the book.
-    let mut r = indexed_rig();
-    r.store = Store(Err(hole::STORE_MISS));
-    assert_eq!(r.auto(&regs), Verdict::Skip(hole::STORE_MISS));
-    assert_eq!(r.unrun.unknown, 0);
-    // A stage that stores to a buffer: on the book.
     let (mut vs, ps, named) = textured(0x1000, 0x10_0100);
     vs.written = vec![true];
+    vs.read = vec![false];
     *r.script.borrow_mut() = Some(Ok((vs, ps)));
+    r.store = Store(Ok(program(named, true)));
+    r.unrun.note(GuestRange { base: 0x10_0100, len: 0x40 });
+    assert_eq!(r.auto(&regs_with(0x10d0980000)), Verdict::Done);
+}
+
+#[test]
+fn an_unknown_writer_refuses_every_draw_after_it_and_the_refusal_keeps_the_names_before_it() {
+    let (v, log) = auto_log(|u| u.raise("test"));
+    assert_eq!(v, Verdict::Skip(refusal::UNRUN_WRITER_READ));
+    assert!(!log.iter().any(|l| l.starts_with("draw ")), "{log:#?}");
+    // A refusal the draw has of its own comes first: a store miss stays a store miss.
+    let mut r = indexed_rig();
+    r.unrun.raise("test");
     r.store = Store(Err(hole::STORE_MISS));
-    let _ = named;
+    assert_eq!(r.auto(&regs_with(0x10d0980000)), Verdict::Skip(hole::STORE_MISS));
+    // The direct indexed draw too: the index range is checked, and an unknown reaches it.
+    let mut r = indexed_rig();
+    r.unrun.note(GuestRange { base: INDEX_AT + 4, len: 4 });
+    assert_eq!(r.offset2(&index_regs(1), 64, 0, 6), Verdict::Skip(refusal::UNRUN_WRITER_READ));
+    // 6 indices of 4 bytes from the offset 0: 0x10_1000..0x10_1018; a range just past is not read.
+    let mut r = indexed_rig();
+    r.unrun.note(GuestRange { base: INDEX_AT + 0x18, len: 4 });
+    assert_eq!(r.offset2(&index_regs(1), 64, 0, 6), Verdict::Done);
+    let mut r = indexed_rig();
+    r.unrun.raise("test");
+    assert_eq!(r.offset2(&index_regs(1), 64, 0, 6), Verdict::Skip(refusal::UNRUN_WRITER_READ));
+}
+
+#[test]
+fn a_texture_over_memory_a_skipped_buffer_write_covers_is_refused_as_read_before_write() {
+    let base = 0x20_0000u64;
+    let go = |setup: &dyn Fn(&mut Unrun)| {
+        let mut r = indexed_rig();
+        let (vs, mut ps, named) = textured(0x1000, 0x10_0100);
+        if let Some(Resolved::Image(t)) = ps.as_mut().map(|p| &mut p.resources[0]) {
+            *t = Tsharp::decode(&good_t(base));
+        }
+        *r.script.borrow_mut() = Some(Ok((vs, ps)));
+        r.store = Store(Ok(program(named, true)));
+        setup(&mut r.unrun);
+        r.auto(&regs_with(0x10d0980000))
+    };
+    assert_eq!(go(&|_| {}), Verdict::Done);
+    // The texture is 64 KiB at `base`: a buffer write inside it refuses, one beside it does not.
+    assert_eq!(go(&|u| u.note(GuestRange { base: base + 0xFFFC, len: 8 })), Verdict::Skip(hole::READ_BEFORE_WRITE));
+    assert_eq!(go(&|u| u.note(GuestRange { base: base + 0x1_0000, len: 8 })), Verdict::Done);
+    assert_eq!(go(&|u| u.note(GuestRange { base: base - 8, len: 8 })), Verdict::Done);
+    // An image a skipped command would have written is the image store's (by base), not this check's.
+    assert_eq!(go(&|u| u.note_image(GuestRange { base, len: 0x1_0000 })), Verdict::Done);
+}
+
+#[test]
+fn a_skipped_draw_notes_the_ranges_it_would_have_written() {
+    let regs = regs_with(0x10d0980000);
+    // A stage that stores to its buffer: the V# range goes on the book, nothing is unknown.
+    let mut r = indexed_rig();
+    r.store = Store(Err(hole::STORE_MISS));
+    let (mut vs, ps, _) = textured(0x1000, 0x10_0100);
+    vs.written = vec![true];
+    *r.script.borrow_mut() = Some(Ok((vs, ps)));
     assert_eq!(r.auto(&regs), Verdict::Skip(hole::STORE_MISS));
-    assert_eq!(r.unrun.unknown, 1);
-    // A draw that goes through is not.
+    assert_eq!(r.unrun.unknown, 0, "{:?}", r.unrun.why);
+    assert!(r.unrun.ranges.overlaps(0x10_0100, 0x10_0140) && !r.unrun.ranges.overlaps(0x10_0140, 0x10_0200) && !r.unrun.ranges.overlaps(0x10_0000, 0x10_0100));
+    // Its target: named to the image store, and its memory (3840x2160 RG16F, mode 27) is on the book as an image range.
+    assert_eq!(r.imgs.writes, [("refused", 0x10d0980000)]);
+    assert!(r.unrun.images.overlaps(0x10d0980000, 0x10d0980001));
+    assert!(r.unrun.images.overlaps(0x10d0980000 + 3840 * 2160 * 4 - 1, 0x10d0980000 + 3840 * 2160 * 4));
+    assert!(!r.unrun.images.overlaps(0x10d0980000 - 1, 0x10d0980000));
+    // The same draw refused before its stages were looked at (a draw form not drawn) is noted from the stages all the same.
+    let mut r = indexed_rig();
+    let (mut vs, ps, _) = textured(0x1000, 0x10_0100);
+    vs.written = vec![true];
+    *r.script.borrow_mut() = Some(Ok((vs, ps)));
+    assert_eq!(r.draw(&regs, op::DRAW_INDEX_2, &[3, 0], 1, false), Verdict::SkipDetail(refusal::DRAW_OPCODE_UNSUPPORTED, op::DRAW_INDEX_2));
+    assert_eq!(r.unrun.unknown, 0);
+    assert!(r.unrun.ranges.overlaps(0x10_0100, 0x10_0140));
+    // A stage that stores to a storage image: the image is named, its extent (64 KiB) is on the book.
+    let mut r = indexed_rig();
+    r.store = Store(Err(hole::STORE_MISS));
+    let (mut vs, ps, _) = textured(0x1000, 0x10_0100);
+    vs.resources.push(Resolved::Image(Tsharp::decode(&good_t(0x30_0000))));
+    vs.written = vec![false, true];
+    *r.script.borrow_mut() = Some(Ok((vs, ps)));
+    assert_eq!(r.auto(&regs), Verdict::Skip(hole::STORE_MISS));
+    assert_eq!(r.unrun.unknown, 0, "{:?}", r.unrun.why);
+    assert!(r.imgs.writes.contains(&("refused", 0x30_0000)));
+    assert!(r.unrun.images.overlaps(0x30_0000, 0x31_0000) && !r.unrun.images.overlaps(0x31_0000, 0x32_0000));
+    // A draw that goes through notes nothing, and a skipped draw whose stages write nothing notes only its targets.
     let mut r = indexed_rig();
     assert_eq!(r.auto(&regs), Verdict::Done);
     assert_eq!(r.offset2(&index_regs(1), 64, 0, 6), Verdict::Done);
-    assert_eq!(r.unrun.unknown, 0);
+    assert_eq!((r.unrun.unknown, r.unrun.ranges.len(), r.unrun.images.len()), (0, 0, 0));
+    r.store = Store(Err(hole::STORE_MISS));
+    r.auto(&regs);
+    assert_eq!((r.unrun.unknown, r.unrun.ranges.len(), r.unrun.images.len()), (0, 0, 1));
+}
+
+#[test]
+fn a_skipped_draw_whose_writes_cannot_be_bounded_raises_unknown_once_with_its_cause() {
+    let regs = regs_with(0x10d0980000);
+    // Stages that do not prepare.
+    let mut r = indexed_rig();
+    *r.script.borrow_mut() = Some(Err(refusal::STAGE_PREPARE_FAILED));
+    r.auto(&regs);
+    assert_eq!((r.unrun.unknown, r.unrun.why.get("draw_stages_unprepared")), (1, Some(&1)));
+    // A pointer store and an unbounded buffer are two things about one draw: one unknown.
+    let mut r = indexed_rig();
+    r.store = Store(Err(hole::STORE_MISS));
+    let (mut vs, ps, _) = textured(0x1000, 0x10_0100);
+    vs.resources = vec![Resolved::Global(0x10_0000, None), Resolved::Buffer(Vsharp { base: 0x10_0200, stride: 0, num_records: 0, dst_sel: 0, format: 0, add_tid: false, oob_select: 3, raw: [0; 4] })];
+    vs.written = vec![true, true];
+    *r.script.borrow_mut() = Some(Ok((vs, ps)));
+    r.auto(&regs);
+    assert_eq!(r.unrun.unknown, 1);
+    assert_eq!(r.unrun.why.get("stage_store_pointer"), Some(&1));
+    // A target whose layout is not modelled (an unmapped swizzle mode) is unknown by the layout's own name.
+    let mut r = indexed_rig();
+    r.store = Store(Err(hole::STORE_MISS));
+    let mut regs = regs_with(0x10d0980000);
+    set(&mut regs, 0x28EE0, 25 << 14);
+    r.auto(&regs);
+    assert_eq!(r.unrun.unknown, 1, "{:?}", r.unrun.why);
+    // A draw nothing of which is inside the scissor still runs its vertex stage's stores.
+    let mut r = indexed_rig();
+    let (mut vs, ps, named) = textured(0x1000, 0x10_0100);
+    vs.written = vec![true];
+    *r.script.borrow_mut() = Some(Ok((vs, ps)));
+    r.store = Store(Ok(program(named, true)));
+    let mut empty = regs_with(0x10d0980000);
+    set(&mut empty, 0x28204, (10 << 16) | 5000);
+    set(&mut empty, 0x28208, (20 << 16) | 6000);
+    assert_eq!(r.auto(&empty), Verdict::Done);
+    assert!(r.unrun.ranges.overlaps(0x10_0100, 0x10_0140), "{:?}", r.log.borrow());
 }
 
 #[test]

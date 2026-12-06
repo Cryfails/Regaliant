@@ -173,6 +173,8 @@ pub struct TextureSpec {
     pub swizzle: vk::ComponentMapping,
     pub layout: Result<NativeLayout, Refusal>,
     pub dcc: bool,
+    /// The surface the layout was made from.
+    pub desc: SurfaceDesc,
 }
 
 /// The part of each array slice a T#'s view reads, and the mip levels in it (RDNA2 ISA Table 45: BASE_LEVEL is the
@@ -289,7 +291,7 @@ pub fn texture_spec_with(words: &[u32; 8], lax: bool) -> Result<TextureSpec, &'s
     };
     let desc = SurfaceDesc { sw_mode: t.sw_mode, format: t.format, width: t.width, height: t.height, levels, slices: layers, linear_pitch: None };
     let layout = NativeLayout::for_game(&desc);
-    Ok(TextureSpec { t, format, dim, levels, layers, base_level: t.base_level, view_levels: t.last_level - t.base_level + 1, base_layer, view_layers, swizzle, layout, dcc: words[6] & DCC_ENABLE != 0 })
+    Ok(TextureSpec { t, format, dim, levels, layers, base_level: t.base_level, view_levels: t.last_level - t.base_level + 1, base_layer, view_layers, swizzle, layout, dcc: words[6] & DCC_ENABLE != 0, desc })
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -399,6 +401,41 @@ pub fn depth_target_spec(regs: &Regs) -> Result<TargetSpec, &'static str> {
         compressed: zinfo & (1 << 29) != 0,
         stencil: sinfo & 1 != 0,
     })
+}
+
+/// The surface description a target's layout is made from (the one `NativeImages::target` uses).
+fn target_desc(t: &TargetSpec, depth: bool) -> SurfaceDesc {
+    let bytes = old::texel_bytes(t.format).min(if depth { 4 } else { 16 });
+    SurfaceDesc { sw_mode: t.sw_mode, format: layout_format(bytes), width: t.width, height: t.height, levels: 1, slices: t.layers, linear_pitch: None }
+}
+
+/// The bytes a surface's array slices cover: `slices` times the slice size of its layout. The slice size is the
+/// padded mip chain of one slice (the layout's `slice_size`); the array slice XOR the layout does not model
+/// (`detile_slice_xor_unmodeled`) permutes addresses inside a 4 KiB block and so does not change the extent. Any other
+/// refusal of the layout (an unmapped mode or format, unproven pipes) leaves the extent unknown, by its name.
+pub fn extent_bytes(desc: &SurfaceDesc) -> Result<u64, &'static str> {
+    let one = SurfaceDesc { slices: 1, ..*desc };
+    let layout = NativeLayout::for_game(&one).map_err(|r| r.name())?;
+    layout.slice_size.checked_mul(u64::from(desc.slices.max(1))).ok_or("extent_overflow")
+}
+
+/// The guest memory a target covers, or the name of why its extent is not known.
+pub fn target_bytes(t: &TargetSpec, depth: bool) -> Result<super::compute::GuestRange, &'static str> {
+    Ok(super::compute::GuestRange { base: t.base, len: extent_bytes(&target_desc(t, depth))? })
+}
+
+/// The guest memory of a depth target's stencil plane (one byte a texel, DB_STENCIL_INFO's own swizzle mode, bits 8:4
+/// like DB_Z_INFO's), or why its extent is not known.
+pub fn stencil_bytes(t: &TargetSpec, sinfo: u32, base: u64) -> Result<super::compute::GuestRange, &'static str> {
+    let desc = SurfaceDesc { sw_mode: (sinfo >> 4) & 0x1F, format: layout_format(1), width: t.width, height: t.height, levels: 1, slices: t.layers, linear_pitch: None };
+    Ok(super::compute::GuestRange { base, len: extent_bytes(&desc)? })
+}
+
+/// The guest memory a T# covers (every slice of its mip chain), or the name of why its extent is not known (the T#
+/// or its layout is not modelled). The decode is the lax one: it only needs the geometry fields.
+pub fn texture_bytes(words: &[u32; 8]) -> Result<super::compute::GuestRange, &'static str> {
+    let s = texture_spec_with(words, true)?;
+    Ok(super::compute::GuestRange { base: s.t.base, len: extent_bytes(&s.desc)? })
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1086,8 +1123,7 @@ impl NativeImages {
                 return Err(name::SURFACE_ALIAS);
             }
         } else {
-            let bytes = old::texel_bytes(t.format).min(if depth { 4 } else { 16 });
-            let desc = SurfaceDesc { sw_mode: t.sw_mode, format: layout_format(bytes), width: t.width, height: t.height, levels: 1, slices: t.layers, linear_pitch: None };
+            let desc = target_desc(&t, depth);
             let plan = Plan {
                 base: t.base,
                 format: t.format,

@@ -134,6 +134,9 @@ pub mod refusal {
     pub const INDIRECT_ARGS_UNRUN_WRITER: &str = "indirect_args_unrun_writer";
     /// A skipped command may have written the index buffer an indirect draw reads.
     pub const INDEX_UNRUN_WRITER: &str = "index_unrun_writer";
+    /// A skipped command may have written memory the draw reads (a vertex or constant buffer it binds, the index
+    /// buffer of a direct indexed draw), or one may have written anywhere (an unknown writer precedes the draw).
+    pub const UNRUN_WRITER_READ: &str = "unrun_writer_read";
     /// A readable argument record has a nonzero base vertex (indexed) or start vertex.
     pub const INDIRECT_BASE_VERTEX: &str = "indirect_base_vertex";
     /// A readable argument record has a start instance and the vertex stage has no slot for it.
@@ -159,7 +162,7 @@ pub mod refusal {
 
 /// A save hole kind (meta.txt) as a refusal name: the GPU-written contents are `read_before_write` (as the image
 /// store names them), the others keep the save's own name.
-fn save_kind_name(kind: &str) -> &'static str {
+pub(super) fn save_kind_name(kind: &str) -> &'static str {
     use std::sync::{Mutex, OnceLock};
     match kind {
         "gpu_image_contents" | "target_contents" => hole::READ_BEFORE_WRITE,
@@ -194,6 +197,9 @@ pub struct StageIo {
     pub resources: Vec<Resolved>,
     /// Per plan resource: the stage stores to it.
     pub written: Vec<bool>,
+    /// Per plan resource: the stage's code reads it (buffer loads, atomics, scalar buffer loads). Empty: unknown, so
+    /// every resource counts as read.
+    pub read: Vec<bool>,
     /// The SGPR data block (user data, resolved loads, resource info blocks) as prepared.
     pub sgpr_data: Vec<u32>,
     /// Dword offset of the resource info blocks in `sgpr_data`.
@@ -220,6 +226,7 @@ impl StageIo {
             bindings: p.tr.out.bindings.clone(),
             resources: p.resources.clone(),
             written: p.tr.plan.resources.iter().map(|r| r.written).collect(),
+            read: p.tr.plan.resources.iter().map(|r| r.read).collect(),
             sgpr_data: p.sgpr_data.clone(),
             res_info: d.res_info as usize,
             sgpr_pc: p.tr.out.sgpr_pc,
@@ -892,6 +899,11 @@ impl StageIo {
     fn is_written(&self, res: usize) -> bool {
         self.written.get(res).copied().unwrap_or(false)
     }
+
+    /// Whether the stage's code reads the resource (true when the stage does not say).
+    fn is_read(&self, res: usize) -> bool {
+        self.read.get(res).copied().unwrap_or(true)
+    }
 }
 
 /// Whether an image instruction is a plain `image_sample*`: not a gather, a get_lod or a depth-compare sample. The
@@ -1020,14 +1032,11 @@ struct Skip {
     name: &'static str,
     detail: Option<u32>,
     area: Option<Area>,
-    /// The skipped draw may have written memory (its stages were not prepared, or a stage stores to a resource): the
-    /// walk's [`Unrun`](super::issue::seam::Unrun) book notes it.
-    may_write: bool,
 }
 
 impl Skip {
     fn of(name: &'static str) -> Skip {
-        Skip { name, detail: None, area: None, may_write: true }
+        Skip { name, detail: None, area: None }
     }
 }
 
@@ -1142,6 +1151,134 @@ fn area_of(regs: &Regs, tgt: &Targets, facts: &DsFacts, sel: ColorSelect, indexe
     Some(a)
 }
 
+/// What a draw reads that a skipped command may have written. An unknown writer may have written anything the draw
+/// reads (its descriptors, constants and every buffer and texture it binds): the draw refuses. Otherwise each buffer
+/// the stage's code reads, a direct index buffer and each texture is checked against the ranges noted; a refusal
+/// is `unrun_writer_read` for buffers and `read_before_write` for a texture (the name the image store gives the
+/// surfaces a skipped draw would have written). Indirect arguments and an indirect draw's indices are
+/// `check_indirect`'s.
+fn check_unrun_reads(cx: &Ctx<'_>, pair: &StagePair, items: [&[Item]; 2], issue: &Issue) -> Result<(), &'static str> {
+    let unrun = &*cx.unrun;
+    if unrun.unknown > 0 {
+        return Err(refusal::UNRUN_WRITER_READ);
+    }
+    if let Issue::Indexed { index, .. } = issue {
+        if unrun.covers(index.range) {
+            return Err(refusal::UNRUN_WRITER_READ);
+        }
+    }
+    for (io, items) in [(Some(&pair.vertex), items[0]), (pair.pixel.as_ref(), items[1])] {
+        let Some(io) = io else { continue };
+        for item in items {
+            match *item {
+                Item::Buffer { res, .. } if io.is_read(res) => {
+                    let (r, ..) = io.buffer(res)?;
+                    if unrun.covers(r) {
+                        return Err(refusal::UNRUN_WRITER_READ);
+                    }
+                }
+                Item::Image { res, .. } => {
+                    if super::images::texture_bytes(&io.texture(res)?).is_ok_and(|r| unrun.covers_memory(r)) {
+                        return Err(hole::READ_BEFORE_WRITE);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    Ok(())
+}
+
+/// A skipped stage's stores: the range of each buffer it stores to, the memory of each storage image, and the image
+/// named to the image store. A pointer store, an unbounded buffer or an image whose extent is not modelled cannot be
+/// bounded: `unknown`, with its cause.
+fn note_stage_writes(io: &StageIo, cx: &mut Ctx<'_>, unknown: &mut Option<&'static str>) {
+    for (res, w) in io.written.iter().enumerate() {
+        if !*w {
+            continue;
+        }
+        match io.resources.get(res) {
+            Some(Resolved::Buffer(v)) => match v.byte_size() {
+                Some(0) => {}
+                Some(n) => cx.unrun.note(GuestRange { base: v.base, len: n }),
+                None => { unknown.get_or_insert("stage_store_buffer_unbounded"); },
+            },
+            Some(Resolved::Global(..)) => { unknown.get_or_insert("stage_store_pointer"); },
+            Some(Resolved::Image(t)) => {
+                cx.images.refused_write(t.base);
+                match super::images::texture_bytes(&t.raw) {
+                    Ok(r) => cx.unrun.note_image(r),
+                    Err(why) => { unknown.get_or_insert(why); },
+                }
+            }
+            Some(Resolved::ImageTable(_)) => { unknown.get_or_insert("stage_store_image_table"); },
+            Some(Resolved::Sampler(_)) | None => { unknown.get_or_insert("stage_store_unresolved"); },
+        }
+    }
+}
+
+/// A skipped draw's targets, from the registers alone: every colour slot the draw could write (whatever the pixel
+/// stage exports) and the depth surface when it writes depth. Each is named to the image store (`refused_write`) and its
+/// memory goes on the book; a surface whose extent is not modelled (or MSAA) raises `unknown`.
+fn note_target_writes(regs: &Regs, cx: &mut Ctx<'_>, unknown: &mut Option<&'static str>) {
+    use targets::ctx;
+    let msaa = ctx(regs, 0x28BE0) & 7 != 0;
+    let cb_mode = (ctx(regs, 0x28808) >> 4) & 7;
+    let sel = ColorSelect::of(regs, 0xFF);
+    if cb_mode > 1 {
+        unknown.get_or_insert("target_cb_mode");
+    } else if cb_mode == 1 {
+        for i in 0..8usize {
+            if sel.mask(i) == 0 {
+                continue;
+            }
+            match super::images::color_target_spec(regs, i as u32) {
+                Ok(spec) => {
+                    cx.images.refused_write(spec.base);
+                    match super::images::target_bytes(&spec, false) {
+                        Ok(_) if msaa => { unknown.get_or_insert("target_msaa_extent"); },
+                        Ok(r) => cx.unrun.note_image(r),
+                        Err(why) => { unknown.get_or_insert(why); },
+                    }
+                }
+                // No colour target bound in this slot: nothing is written there.
+                Err(super::images::name::TARGET_UNBOUND) => {}
+                Err(_) => { unknown.get_or_insert("target_spec"); },
+            }
+        }
+    }
+    let (zinfo, sinfo) = (ctx(regs, 0x28040), ctx(regs, 0x28044));
+    let (depth_bound, stencil_bound) = (zinfo & 3 != 0, sinfo & 1 != 0);
+    if depth_bound || stencil_bound {
+        let f = targets::ds_regs(regs, depth_bound, stencil_bound).facts();
+        if f.z_write || f.s_write || f.clear_z || f.clear_s {
+            match super::images::depth_target_spec(regs) {
+                Ok(spec) => {
+                    cx.images.refused_write(spec.base);
+                    let stencil_base = ((ctx(regs, 0x2804C) as u64) << 8) | ((ctx(regs, 0x2806C) as u64 & 0xFF) << 40);
+                    // The depth plane when it is bound; the stencil plane is memory of its own (a stencil-only
+                    // surface is that plane alone).
+                    let mut planes = Vec::new();
+                    if depth_bound && (f.z_write || f.clear_z) {
+                        planes.push(super::images::target_bytes(&spec, true));
+                    }
+                    if stencil_bound && (f.s_write || f.clear_s) {
+                        planes.push(super::images::stencil_bytes(&spec, sinfo, stencil_base));
+                    }
+                    for plane in planes {
+                        match plane {
+                            Ok(_) if msaa => { unknown.get_or_insert("target_msaa_extent"); }
+                            Ok(r) => cx.unrun.note_image(r),
+                            Err(why) => { unknown.get_or_insert(why); }
+                        }
+                    }
+                }
+                Err(_) => { unknown.get_or_insert("target_spec"); }
+            }
+        }
+    }
+}
+
 impl DrawLane {
     pub fn new(dev: Box<dyn DrawDevice>, stages: Box<dyn Stages>) -> DrawLane {
         DrawLane { dev, stages, group: None, last: None, wd: WatchdogBook::default(), stored: Vec::new() }
@@ -1168,19 +1305,40 @@ impl DrawLane {
         }
     }
 
-    /// A refused draw recorded nothing: the surfaces it would have drawn into (every slot its registers could write,
-    /// whatever its pixel stage exports, and the depth surface when it writes depth) are named to the image store, so a
-    /// later read of one is `read_before_write` and the display is not counted as written by it.
-    fn note_refused_writes(&self, regs: &Regs, cx: &mut Ctx<'_>) {
-        let Ok((tgt, facts)) = targets::decode(regs, ColorSelect::of(regs, 0xFF)) else { return };
-        let sel = ColorSelect::of(regs, 0xFF);
-        for (i, color) in tgt.colors.iter().enumerate() {
-            if let Some(t) = color.filter(|_| sel.mask(i) != 0) {
-                cx.images.refused_write(t.base);
+    /// A skipped draw recorded nothing. Everything it would have written goes on the walk's book (`Unrun`), from its
+    /// registers and its prepared stages (no execution): the surfaces it would have drawn into (every colour slot its
+    /// registers could write, whatever its pixel stage exports, and the depth surface when it writes depth) are named
+    /// to the image store, so a later read of one is `read_before_write` and the display is not counted as written by
+    /// it, and their memory goes on the book; the buffer and image ranges its stages store to go on the book. Only
+    /// what cannot be known (stages that did not prepare, an unbounded or pointer store, a target whose extent is not
+    /// modelled) raises `unknown`, with its cause.
+    fn note_skipped_writes(&mut self, c: &CommandCtx<'_>, cx: &mut Ctx<'_>, prepared: Option<&StagePair>, refusal_name: &'static str) {
+        let fresh;
+        let pair = match prepared {
+            Some(p) => Some(p),
+            None if refusal_name == refusal::STAGE_PREPARE_FAILED => None,
+            None => match self.stages.prepare(c.regs) {
+                Ok(p) => {
+                    fresh = p;
+                    Some(&fresh)
+                }
+                Err(_) => None,
+            },
+        };
+        let mut unknown = None;
+        match pair {
+            Some(p) => {
+                note_stage_writes(&p.vertex, cx, &mut unknown);
+                if let Some(px) = &p.pixel {
+                    note_stage_writes(px, cx, &mut unknown);
+                }
             }
+            None => unknown = Some("draw_stages_unprepared"),
         }
-        if let Some(d) = tgt.depth.filter(|_| facts.z_write || facts.s_write || facts.clear_z || facts.clear_s) {
-            cx.images.refused_write(d.base);
+        note_target_writes(c.regs, cx, &mut unknown);
+        // One command, one unknown: the first thing about it that cannot be bounded.
+        if let Some(why) = unknown {
+            cx.unrun.raise(why);
         }
     }
 
@@ -1339,7 +1497,7 @@ impl DrawLane {
         Ok(notes)
     }
 
-    fn run(&mut self, at: &At, c: &CommandCtx<'_>, cx: &mut Ctx<'_>) -> Result<Drawn, Skip> {
+    fn run(&mut self, at: &At, c: &CommandCtx<'_>, cx: &mut Ctx<'_>, prepared: &mut Option<StagePair>) -> Result<Drawn, Skip> {
         let _ = at;
         let direct = matches!(c.opcode, op::DRAW_INDEX_AUTO | op::DRAW_INDEX_OFFSET_2);
         let indirect = matches!(c.opcode, op::DRAW_INDEX_INDIRECT | op::DRAW_INDEX_INDIRECT_MULTI | op::DRAW_INDIRECT);
@@ -1363,7 +1521,7 @@ impl DrawLane {
         let Some(issue) = planned else { return Ok(Drawn::default()) };
         let regs = c.regs;
         self.stored.clear();
-        let pair = self.stages.prepare(regs)?;
+        let pair: &StagePair = prepared.insert(self.stages.prepare(regs)?);
         for io in [Some(&pair.vertex), pair.pixel.as_ref()].into_iter().flatten() {
             for b in &io.bindings {
                 if let BindingKind::StorageImage(res) = b.kind {
@@ -1377,12 +1535,7 @@ impl DrawLane {
             // It writes nothing the native frame holds (HTILE only): it draws no pixel, as an empty scissor does.
             return Ok(Drawn::default());
         }
-        let writes = pair.writes_any() || !self.stored.is_empty();
-        // From here a skipped draw is on the book only when a stage stores to a resource.
-        self.issue(at, c, cx, &pair, issue).map_err(|mut s| {
-            s.may_write = writes;
-            s
-        })
+        self.issue(at, c, cx, pair, issue)
     }
 
     fn issue(&mut self, at: &At, c: &CommandCtx<'_>, cx: &mut Ctx<'_>, pair: &StagePair, issue: Issue) -> Result<Drawn, Skip> {
@@ -1418,7 +1571,15 @@ impl DrawLane {
         let (tgt, facts) = targets::decode(regs, sel)?;
         match self.draw_checked(at, c, cx, pair, &program, &tgt, &facts, sel, &issue) {
             Err(e) => Err(Skip { area: area_of(regs, &tgt, &facts, sel, indexed), ..Skip::of(e) }),
-            Ok(false) => Ok(Drawn::default()),
+            Ok(false) => {
+                // Nothing is drawn, but the vertex stage runs whatever the scissor says: its stores are not recorded.
+                let mut unknown = None;
+                note_stage_writes(&pair.vertex, cx, &mut unknown);
+                if let Some(why) = unknown {
+                    cx.unrun.raise(why);
+                }
+                Ok(Drawn::default())
+            }
             Ok(true) => Ok(Drawn { area: if notes.is_empty() { None } else { area_of(regs, &tgt, &facts, sel, indexed) }, notes }),
         }
     }
@@ -1534,6 +1695,8 @@ impl DrawLane {
             self.end_group();
             self.begin_group(cx, regs, tgt, facts, &needs, &uses, cb, pair, &v_items, &p_items)?;
         }
+        // Reads that follow a skipped writer (after the checks above, so those keep their names): the draw refuses.
+        check_unrun_reads(cx, pair, [&v_items, &p_items], issue)?;
         let group = self.group.as_ref().expect("a group is open");
         // State, shaders, descriptors, the draw.
         let old = self.last.as_ref().filter(|(lcb, _)| *lcb == cb).map(|(_, s)| s);
@@ -1786,7 +1949,8 @@ fn place_buffer(
 
 impl DrawConsumer for DrawLane {
     fn draw(&mut self, at: &At, c: &CommandCtx<'_>, cx: &mut Ctx<'_>) -> Verdict {
-        match self.run(at, c, cx) {
+        let mut prepared = None;
+        match self.run(at, c, cx, &mut prepared) {
             Ok(d) => {
                 // Drawn, with holes for what was not proven (GPU-written argument words).
                 for name in d.notes {
@@ -1798,10 +1962,7 @@ impl DrawConsumer for DrawLane {
                 Verdict::Done
             }
             Err(s) => {
-                self.note_refused_writes(c.regs, cx);
-                if s.may_write {
-                    cx.unrun.unknown += 1;
-                }
+                self.note_skipped_writes(c, cx, prepared.as_ref(), s.name);
                 for base in std::mem::take(&mut self.stored) {
                     cx.images.refused_write(base);
                 }

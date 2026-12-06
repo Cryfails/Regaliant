@@ -130,18 +130,98 @@ impl RangeSet {
     }
 }
 
+/// The page granule of [`PageVersions`].
+const VERSION_PAGE: u64 = 4096;
+/// A change over more pages than this is noted for the whole memory (a bulk fill or copy), not page by page.
+const VERSION_PAGES_MAX: u64 = 256;
+
+/// What a reader of the CPU view may rely on: a stamp that grows with every change to what [`Arena::read`] returns, and
+/// for each 4 KiB page the stamp of its last change. A result computed from reads (a memo) keeps the stamp it was
+/// taken at and the ranges it read, attempted ones included; it still holds when no page of those ranges changed
+/// since ([`PageVersions::unchanged`]). A change is noted after the bytes changed, a stamp is taken before the reads,
+/// so a change in between only makes a result stale, never fresh.
+#[derive(Default)]
+pub struct PageVersions {
+    now: std::sync::atomic::AtomicU64,
+    /// The stamp of the last change noted for everything (a new frame, a bulk change).
+    floor: std::sync::atomic::AtomicU64,
+    pages: Mutex<HashMap<u64, u64>>,
+}
+
+impl PageVersions {
+    /// The stamp now: a change noted later has a greater one.
+    pub fn stamp(&self) -> u64 {
+        let _g = self.pages.lock();
+        self.now.load(Ordering::Acquire)
+    }
+
+    /// The bytes of `start..end` changed (call after they did).
+    pub fn changed(&self, start: u64, end: u64) {
+        if start >= end {
+            return;
+        }
+        let (first, last) = (start / VERSION_PAGE, (end - 1) / VERSION_PAGE);
+        if last - first >= VERSION_PAGES_MAX {
+            self.changed_all();
+            return;
+        }
+        let mut pages = self.pages.lock();
+        let v = self.now.fetch_add(1, Ordering::AcqRel) + 1;
+        for p in first..=last {
+            pages.insert(p, v);
+        }
+    }
+
+    /// Everything may have changed (another frame, another list of blocks).
+    pub fn changed_all(&self) {
+        let mut pages = self.pages.lock();
+        let v = self.now.fetch_add(1, Ordering::AcqRel) + 1;
+        self.floor.store(v, Ordering::Release);
+        pages.clear();
+    }
+
+    /// Whether no page of the ranges (start, length) changed after `stamp`.
+    pub fn unchanged(&self, ranges: &[(u64, u64)], stamp: u64) -> bool {
+        let pages = self.pages.lock();
+        if self.now.load(Ordering::Acquire) == stamp {
+            return true;
+        }
+        if self.floor.load(Ordering::Acquire) > stamp {
+            return false;
+        }
+        ranges.iter().all(|&(base, len)| {
+            if len == 0 {
+                return true;
+            }
+            let end = base.saturating_add(len);
+            (base / VERSION_PAGE..=(end - 1) / VERSION_PAGE).all(|p| pages.get(&p).is_none_or(|&v| v <= stamp))
+        })
+    }
+}
+
 /// What the recorded device work wrote in guest ranges (shader and draw writes): the CPU view of these bytes is
 /// stale. Shared by the arena, the recorder and the walk's host.
 #[derive(Default)]
 pub struct Written {
     any: AtomicBool,
     set: Mutex<RangeSet>,
+    /// Where a change of the set is noted (reads of a range turn refused when it is written, and readable again when it
+    /// is cleared).
+    versions: Option<Arc<PageVersions>>,
 }
 
 impl Written {
+    /// A set whose changes are noted in `versions`.
+    pub fn tracked(versions: Arc<PageVersions>) -> Written {
+        Written { versions: Some(versions), ..Written::default() }
+    }
+
     pub fn add(&self, start: u64, end: u64) {
         self.set.lock().add(start, end);
         self.any.store(true, Ordering::Release);
+        if let Some(v) = &self.versions {
+            v.changed(start, end);
+        }
     }
 
     /// One relaxed load while nothing was written yet.
@@ -161,6 +241,9 @@ impl Written {
     /// `start..end` is no longer written as far as the CPU view goes (it was read back into it).
     pub fn clear(&self, start: u64, end: u64) {
         self.set.lock().remove(start, end);
+        if let Some(v) = &self.versions {
+            v.changed(start, end);
+        }
     }
 }
 
@@ -516,6 +599,9 @@ pub struct GpuArena {
     space_bufs: BTreeMap<u64, (vk::Buffer, vk::DeviceMemory)>,
     runs: Vec<Run>,
     host: Arc<FileHost>,
+    /// The CPU view's change stamps (the host's: every write of the walk, and what this arena adds: the written set, the
+    /// frame space and the frame's own load).
+    vers: Arc<PageVersions>,
     save_holes: Vec<(String, u64)>,
     /// The current frame's page versions (`cpuv-<i>.bin`), empty when the save has none.
     cpu_vers: Arc<Vec<CpuVer>>,
@@ -577,11 +663,12 @@ impl GpuArena {
             space_bufs: BTreeMap::new(),
             runs,
             host: host.clone(),
+            vers: host.versions(),
             save_holes: Vec::new(),
             cpu_vers: Arc::new(Vec::new()),
             gpu_images: HashMap::new(),
             subs: HashMap::new(),
-            written: Arc::new(Written::default()),
+            written: Arc::new(Written::tracked(host.versions())),
             stats: ArenaStats::default(),
         };
         // (On an error the arena's drop frees the runs.)
@@ -651,9 +738,11 @@ impl GpuArena {
             _ => HashMap::new(),
         };
         self.subs.clear();
-        self.written = Arc::new(Written::default());
+        self.written = Arc::new(Written::tracked(self.vers.clone()));
         self.space = FrameSpace::default();
         self.stats = stats;
+        // (After the frame's holes, list and written set are in: a read made before them is stale.)
+        self.vers.changed_all();
         Ok(changed)
     }
 
@@ -700,6 +789,8 @@ impl GpuArena {
         let block = r.base & !(BLOCK_BYTES - 1);
         if self.space_bufs.contains_key(&block) {
             self.space.note_written(block, r);
+            // A range the frame space now holds is readable.
+            self.vers.changed(r.base, r.base + r.len);
         }
     }
 
@@ -778,6 +869,14 @@ impl Arena for GpuArena {
 
     fn cpu_word(&self, sub: u32, addr: u64) -> Option<u32> {
         cpu_word_of(&self.cpu_vers, sub, addr)
+    }
+
+    fn content_stamp(&self) -> Option<u64> {
+        Some(self.vers.stamp())
+    }
+
+    fn unchanged_since(&self, ranges: &[(u64, u64)], stamp: u64) -> bool {
+        self.vers.unchanged(ranges, stamp)
     }
 }
 

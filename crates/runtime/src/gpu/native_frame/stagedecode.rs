@@ -11,7 +11,7 @@
 use super::compute::{self, AgcRegistry, GuestRange, Lookup, ProgramRegistry, content_hash, program_extent, refusal as cs_refusal};
 use super::draw::{Instance, StageIo, StageMem, StagePair, Stages, code_changed, instance_of_header, refusal};
 use super::guest::{Guest, Why};
-use super::issue::seam::{Arena, Unrun};
+use super::issue::seam::{Arena, BufRef, Unrun};
 use super::regs::Regs;
 use super::targets;
 use crate::gpu::desc::{Resolved, Tsharp, Vsharp};
@@ -330,6 +330,105 @@ fn translated(insts: &[rdna::Inst], out: Output, plan: &Arc<Plan>, plan_key: u64
 }
 
 // ---------------------------------------------------------------------------------------------
+// What the decode remembers of its reads
+// ---------------------------------------------------------------------------------------------
+
+/// The arena as one decode reads it: every range a read tried (the ones the arena refused too: a refusal is a result of
+/// the read) is noted, merged where one follows the last. What the decode answers is a function of these ranges' bytes
+/// and of the arena's holes, which are fixed for the frame.
+struct Tried<'a> {
+    inner: &'a dyn Arena,
+    ranges: RefCell<Vec<(u64, u64)>>,
+}
+
+impl<'a> Tried<'a> {
+    fn new(inner: &'a dyn Arena) -> Tried<'a> {
+        Tried { inner, ranges: RefCell::new(Vec::new()) }
+    }
+
+    fn note(&self, r: GuestRange) {
+        let mut v = self.ranges.borrow_mut();
+        match v.last_mut() {
+            Some(last) if last.0 + last.1 == r.base => last.1 += r.len,
+            _ => v.push((r.base, r.len)),
+        }
+    }
+}
+
+impl Arena for Tried<'_> {
+    fn locate(&self, r: GuestRange) -> Result<BufRef, &'static str> {
+        self.note(r);
+        self.inner.locate(r)
+    }
+    fn read(&self, r: GuestRange, out: &mut [u8]) -> Result<(), &'static str> {
+        self.note(r);
+        self.inner.read(r, out)
+    }
+    fn save_hole(&self, r: GuestRange) -> Option<&str> {
+        self.inner.save_hole(r)
+    }
+    fn save_hole_at(&self, base: u64) -> Option<&str> {
+        self.inner.save_hole_at(base)
+    }
+    fn save_hole_besides(&self, r: GuestRange, kind: &str) -> Option<&str> {
+        self.inner.save_hole_besides(r, kind)
+    }
+    fn submission(&self, queue: u32, submit: u64) -> Option<u32> {
+        self.inner.submission(queue, submit)
+    }
+    fn cpu_word(&self, sub: u32, addr: u64) -> Option<u32> {
+        self.inner.cpu_word(sub, addr)
+    }
+    fn content_stamp(&self) -> Option<u64> {
+        self.inner.content_stamp()
+    }
+    fn unchanged_since(&self, ranges: &[(u64, u64)], stamp: u64) -> bool {
+        self.inner.unchanged_since(ranges, stamp)
+    }
+}
+
+/// A program read this frame: what the registry said of its address, and (when the arena keeps change stamps) the
+/// stamp the read was made at and the ranges it tried. Held while the registry says the same and no page of those
+/// ranges changed since; an arena with no stamps holds it for the frame, as before.
+struct ProgramRead {
+    result: Result<Arc<Code>, &'static str>,
+    lookup: Lookup,
+    seen: Option<(u64, Vec<(u64, u64)>)>,
+}
+
+/// What a stage's decode takes from the arena and the registers, besides its program: the descriptors of the plan's
+/// resources (and the translator's spec of each, before the depth views are decided: those come from the image
+/// store), the scalar loads' data block (its refusal is kept: it is asked only once the translation is made, as before)
+/// and the ranges read, in order.
+struct Facts {
+    spec_resources: Vec<ResSpec>,
+    resources: Vec<Resolved>,
+    sgpr: Result<Vec<u32>, Refuse>,
+    reads: Vec<(u64, u64)>,
+}
+
+/// Everything the arena-reading part of a stage's decode is a function of: the program (by content hash, with the plan's
+/// user-register counts), its address (code-relative pointers and the code base word), all 32 user data words (the
+/// descriptors' and loads' pointers, and the data block holds them), and the arena's bytes at `Memo::tried`.
+#[derive(PartialEq, Eq, Hash)]
+struct MemoKey {
+    code: u64,
+    user_sgprs: u16,
+    user_base: u16,
+    addr: u64,
+    user: [u32; 32],
+}
+
+/// The answer for a key, with the arena stamp it was made at and every range it tried. It stands while no page of
+/// those ranges changed after the stamp. A refusal is kept the same way: its inputs are the key and the ranges tried,
+/// the refused read's included.
+struct Memo {
+    stamp: u64,
+    tried: Vec<(u64, u64)>,
+    out: Result<Arc<Facts>, Refuse>,
+}
+
+// ---------------------------------------------------------------------------------------------
 // The book of what the lane learned across draws
 // ---------------------------------------------------------------------------------------------
 
@@ -439,11 +538,13 @@ pub struct NativeStages {
     /// The game's own shader-object registrations: a program's size is what its `sceAgcCreateShader` call gave.
     registry: Arc<dyn ProgramRegistry>,
     /// Programs by address, read this frame (the arena holds the frame's words; the next frame reads again).
-    code: HashMap<u64, Result<Arc<Code>, &'static str>>,
+    code: HashMap<u64, ProgramRead>,
     /// Programs by content hash (decoding is kept across frames: the hash proves the words).
     decoded: HashMap<u64, Arc<Code>>,
     plans: HashMap<(u64, u16, u16), Result<Arc<Planned>, &'static str>>,
     translations: HashMap<(u64, u64), Vec<Arc<Translated>>>,
+    /// The arena-reading part of the stage decodes of this frame, by everything it is a function of.
+    memo: HashMap<MemoKey, Memo>,
     /// Words the decode reads, in order (address, bytes): one stage's.
     log: RefCell<Vec<(u64, u64)>>,
     /// The unrun book a draw's reads are not asked (`Guest::log`); the lane checks the logged ranges itself.
@@ -477,6 +578,7 @@ impl NativeStages {
             decoded: HashMap::new(),
             plans: HashMap::new(),
             translations: HashMap::new(),
+            memo: HashMap::new(),
             log: RefCell::new(Vec::new()),
             none: Unrun::default(),
             last_error: None,
@@ -487,24 +589,34 @@ impl NativeStages {
     /// instruction (`program_extent`).
     fn program(&mut self, mem: &StageMem<'_>, addr: u64) -> Result<Arc<Code>, Refuse> {
         if let Some(found) = self.code.get(&addr) {
-            return found.clone().map_err(failed);
+            let holds = match &found.seen {
+                None => true,
+                Some((stamp, tried)) => self.registry.lookup(addr) == found.lookup && mem.arena.unchanged_since(tried, *stamp),
+            };
+            if holds {
+                return found.result.clone().map_err(failed);
+            }
         }
-        let made = self.read_program(mem, addr);
-        self.code.insert(addr, made.clone());
+        let stamp = mem.arena.content_stamp();
+        let lookup = self.registry.lookup(addr);
+        let tried = Tried::new(mem.arena);
+        let made = self.read_program(&tried, addr, lookup);
+        let seen = stamp.map(|s| (s, tried.ranges.take()));
+        self.code.insert(addr, ProgramRead { result: made.clone(), lookup, seen });
         made.map_err(failed)
     }
 
-    fn read_program(&mut self, mem: &StageMem<'_>, addr: u64) -> Result<Arc<Code>, &'static str> {
+    fn read_program(&mut self, arena: &dyn Arena, addr: u64, lookup: Lookup) -> Result<Arc<Code>, &'static str> {
         // A registered program has the size its `sceAgcCreateShader` call gave (the compute lane's `hash_program`
         // takes it the same way). An address no registration names is read to its first s_endpgm, which is proven to
         // be the program's end only where no branch leaves that prefix (`closed_prefix`).
-        let words = match self.registry.lookup(addr) {
+        let words = match lookup {
             Lookup::Registered { size, .. } => {
                 if size < 4 {
                     return Err(cs_refusal::PGM_UNREADABLE);
                 }
                 let mut bytes = vec![0u8; size];
-                if mem.arena.read(GuestRange { base: addr, len: size as u64 }, &mut bytes).is_err() {
+                if arena.read(GuestRange { base: addr, len: size as u64 }, &mut bytes).is_err() {
                     return Err(cs_refusal::PGM_UNREADABLE);
                 }
                 let words: Vec<u32> = bytes.chunks_exact(4).map(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]])).collect();
@@ -512,7 +624,7 @@ impl NativeStages {
                 words[..n].to_vec()
             }
             Lookup::Moving => return Err(cs_refusal::PGM_REGISTRATION_MOVED),
-            Lookup::Absent => Self::unregistered_words(mem.arena, addr)?,
+            Lookup::Absent => Self::unregistered_words(arena, addr)?,
         };
         let hash = content_hash(&words);
         if let Some(known) = self.decoded.get(&hash) {
@@ -686,27 +798,64 @@ impl NativeStages {
         let code = self.program(mem, addr)?;
         let planned = self.plan(&code, spec.user_sgprs, spec.user_base)?;
         let plan = &planned.plan;
-        self.log.borrow_mut().clear();
-        let resources = {
-            let guest = Guest { arena: mem.arena, written: &[], stale: &Default::default(), unrun: Some(&self.none), blanket: false, log: Some(&self.log), sub: None };
-            self.resolve(&guest, mem, &code, &planned, &user, addr, &mut spec)?
-        };
+        let facts = self.facts(mem, &code, &planned, &user, addr, (spec.user_sgprs, spec.user_base))?;
+        spec.resources = facts.spec_resources.clone();
+        let resources = facts.resources.clone();
+        Self::depth_views(mem, &planned, &resources, &mut spec);
         let tr = self.translation(&code, plan, spec)?;
-        let sgpr_data = {
-            let guest = Guest { arena: mem.arena, written: &[], stale: &Default::default(), unrun: Some(&self.none), blanket: false, log: Some(&self.log), sub: None };
-            Self::sgpr_block(&guest, &tr, &resources, &user, addr)?
-        };
-        let reads = std::mem::take(&mut *self.log.borrow_mut());
-        Ok(NativeStage { code, tr, resources, reads, sgpr_data })
+        let sgpr_data = facts.sgpr.clone()?;
+        Ok(NativeStage { code, tr, resources, reads: facts.reads.clone(), sgpr_data })
+    }
+
+    /// The descriptors, the scalar loads and the ranges read for a stage of this program and user data: found by
+    /// everything they are a function of ([`MemoKey`]) while no page of the ranges the earlier decode tried changed since
+    /// (the arena's own stamps; an arena with none is read every time). The reads go through [`Guest`] as before, logged.
+    fn facts(&mut self, mem: &StageMem<'_>, code: &Code, planned: &Planned, user: &[u32; 32], addr: u64, counts: (u16, u16)) -> Result<Arc<Facts>, Refuse> {
+        let key = MemoKey { code: code.hash, user_sgprs: counts.0, user_base: counts.1, addr, user: *user };
+        if let Some(m) = self.memo.get(&key) {
+            if mem.arena.unchanged_since(&m.tried, m.stamp) {
+                return m.out.clone();
+            }
+        }
+        // The stamp is taken before the first read: a change after it makes the answer stale, never fresh.
+        let stamp = mem.arena.content_stamp();
+        let tried = Tried::new(mem.arena);
+        self.log.borrow_mut().clear();
+        let out = (|| -> Result<Arc<Facts>, Refuse> {
+            let guest = Guest { arena: &tried, written: &[], stale: &Default::default(), unrun: Some(&self.none), blanket: false, log: Some(&self.log), sub: None };
+            let (spec_resources, resources) = self.resolve(&guest, planned, user, addr)?;
+            let sgpr = Self::sgpr_block(&guest, &planned.plan, user, addr);
+            let reads = std::mem::take(&mut *self.log.borrow_mut());
+            Ok(Arc::new(Facts { spec_resources, resources, sgpr, reads }))
+        })();
+        if let Some(stamp) = stamp {
+            self.memo.insert(key, Memo { stamp, tried: tried.ranges.take(), out: out.clone() });
+        }
+        out
+    }
+
+    /// Depth views keep the hardware comparison, colour views emulate it: for the images comparison instructions
+    /// sample (the others' translation does not depend on it). A view is a depth view when a command of the frame
+    /// wrote or an earlier frame left a depth surface at its base. (The image store changes through the frame: this is
+    /// decided at every draw, never remembered.)
+    fn depth_views(mem: &StageMem<'_>, planned: &Planned, resources: &[Resolved], spec: &mut Spec) {
+        if OPTIONS.cmp_emulate && planned.compared != 0 {
+            for (i, (r, s)) in resources.iter().zip(spec.resources.iter_mut()).enumerate() {
+                if let (Resolved::Image(t), ResSpec::Image { depth, .. }) = (r, s) {
+                    if i < 64 && planned.compared & (1 << i) != 0 {
+                        // (No surface held at the base: the store makes the texture a colour image from its T#.)
+                        *depth = mem.images.held(t.base).is_some_and(|surface| crate::gpu::images::is_depth(surface.format));
+                    }
+                }
+            }
+        }
     }
 
     /// The descriptors of the plan's resources, read through the arena, and their specs.
-    #[allow(clippy::too_many_arguments)]
-    fn resolve(&self, guest: &Guest<'_>, mem: &StageMem<'_>, code: &Code, planned: &Planned, user: &[u32; 32], addr: u64, spec: &mut Spec) -> Result<Vec<Resolved>, Refuse> {
+    fn resolve(&self, guest: &Guest<'_>, planned: &Planned, user: &[u32; 32], addr: u64) -> Result<(Vec<ResSpec>, Vec<Resolved>), Refuse> {
         let plan = &planned.plan;
         let mut resources = Vec::with_capacity(plan.resources.len());
-        spec.resources.clear();
-        spec.resources.reserve(plan.resources.len());
+        let mut specs: Vec<ResSpec> = Vec::with_capacity(plan.resources.len());
         for (i, res) in plan.resources.iter().enumerate() {
             let mut w = [0u32; 8];
             for (k, p) in res.dwords.iter().take(8).enumerate() {
@@ -715,22 +864,22 @@ impl NativeStages {
             match res.kind {
                 ResKind::Buffer => {
                     let v = Vsharp::decode(&w);
-                    spec.resources.push(compute::buffer_spec(planned.formats & (1 << i.min(63)) != 0, &v));
+                    specs.push(compute::buffer_spec(planned.formats & (1 << i.min(63)) != 0, &v));
                     resources.push(Resolved::Buffer(v));
                 }
                 ResKind::Global => {
-                    spec.resources.push(ResSpec::Global);
+                    specs.push(ResSpec::Global);
                     resources.push(Resolved::Global(u64::from(w[0]) | (u64::from(w[1]) << 32), res.extent.map(u64::from)));
                 }
                 ResKind::Image => {
                     let t = Tsharp::decode(&w);
                     let dim = ImageDim::from_type(t.ty, t.depth).ok_or(failed("image_type_unknown"))?;
                     // `depth` is decided below for the images comparisons sample.
-                    spec.resources.push(ResSpec::Image { dim, class: compute::num_class(t.format), depth: !OPTIONS.cmp_emulate });
+                    specs.push(ResSpec::Image { dim, class: compute::num_class(t.format), depth: !OPTIONS.cmp_emulate });
                     resources.push(Resolved::Image(t));
                 }
                 ResKind::Sampler => {
-                    spec.resources.push(ResSpec::Sampler);
+                    specs.push(ResSpec::Sampler);
                     resources.push(Resolved::Sampler([w[0], w[1], w[2], w[3]]));
                 }
                 ResKind::ImageTable => {
@@ -777,26 +926,12 @@ impl NativeStages {
                         entries.push(usable.then_some(t));
                     }
                     let (dim, format) = first.ok_or(failed("image_table_unusable"))?;
-                    spec.resources.push(ResSpec::Image { dim, class: compute::num_class(format), depth: false });
+                    specs.push(ResSpec::Image { dim, class: compute::num_class(format), depth: false });
                     resources.push(Resolved::ImageTable(entries));
                 }
             }
         }
-        // Depth views keep the hardware comparison, colour views emulate it: for the images comparison instructions
-        // sample (the others' translation does not depend on it). A view is a depth view when a command of the frame
-        // wrote or an earlier frame left a depth surface at its base.
-        if OPTIONS.cmp_emulate && planned.compared != 0 {
-            for (i, (r, s)) in resources.iter().zip(spec.resources.iter_mut()).enumerate() {
-                if let (Resolved::Image(t), ResSpec::Image { depth, .. }) = (r, s) {
-                    if i < 64 && planned.compared & (1 << i) != 0 {
-                        // (No surface held at the base: the store makes the texture a colour image from its T#.)
-                        *depth = mem.images.held(t.base).is_some_and(|surface| crate::gpu::images::is_depth(surface.format));
-                    }
-                }
-            }
-        }
-        let _ = code;
-        Ok(resources)
+        Ok((specs, resources))
     }
 
     /// The translation of `code` under `spec`, made once per (program, spec): found by the spec's hash, then by full
@@ -819,8 +954,7 @@ impl NativeStages {
 
     /// The stage's SGPR data block: the user data, the scalar loads as read, the resource info blocks (their index
     /// range unchecked until the draw places them), the program's address.
-    fn sgpr_block(guest: &Guest<'_>, tr: &Translated, resources: &[Resolved], user: &[u32; 32], addr: u64) -> Result<Vec<u32>, Refuse> {
-        let plan = &tr.plan;
+    fn sgpr_block(guest: &Guest<'_>, plan: &Plan, user: &[u32; 32], addr: u64) -> Result<Vec<u32>, Refuse> {
         let mut data = Vec::with_capacity((translate::sgpr_data_dwords(plan) as usize).max(translate::SGPR_DATA_USER as usize));
         data.extend_from_slice(user);
         data.resize(translate::SGPR_DATA_USER as usize, 0);
@@ -846,7 +980,6 @@ impl NativeStages {
         for k in 0..plan.resources.len() {
             data[ri + translate::RES_INFO_DWORDS as usize * k + 3] = u32::MAX;
         }
-        let _ = resources;
         Ok(data)
     }
 
@@ -903,6 +1036,7 @@ impl Stages for NativeStages {
     fn begin_frame(&mut self) {
         self.book.begin_frame();
         self.code.clear();
+        self.memo.clear();
         // A plan that failed was judged on the memory of its frame: the next frame judges its own.
         self.plans.retain(|_, p| p.is_ok());
     }
@@ -984,5 +1118,247 @@ mod tests {
                 assert!(!src.contains(banned), "{name} names {banned}");
             }
         }
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // The memo of the arena-reading part (`Facts`)
+    // -----------------------------------------------------------------------------------------
+
+    use crate::gpu::native_frame::issue::arena::PageVersions;
+    use crate::gpu::native_frame::issue::seam::fakes::NoImages;
+    use std::cell::Cell;
+
+    const MEM: u64 = 0x4_0000_0000;
+    const PROGRAM: u64 = MEM;
+    const TABLE: u64 = MEM + 0x1000;
+    const BUFFER: u64 = MEM + 0x2000;
+    const OTHER_TABLE: u64 = MEM + 0x1800;
+    /// s_load_dwordx4 s[4:7], s[8:9], 0; s_load_dword s8, s[8:9], 0x10; buffer_load_dword v1, v0, s[4:7]; v_mov_b32 v2, s8; s_endpgm
+    /// (the NGG stage's user data starts at s8).
+    const READER: [u32; 9] = [0xf4080104, 0xfa000000, 0xf4000204, 0xfa000010, 0xbf8cc07f, 0xe0301000, 0x80010100, 0x7e040208, END_PGM];
+
+    /// Guest memory with change stamps (or without), counting the reads it is asked, and a range it refuses.
+    struct Mem {
+        bytes: RefCell<Vec<u8>>,
+        vers: PageVersions,
+        stamped: bool,
+        reads: Cell<u32>,
+        refused: Cell<Option<(u64, u64)>>,
+    }
+
+    impl Mem {
+        fn new(stamped: bool) -> Mem {
+            let m = Mem { bytes: RefCell::new(vec![0; 0x4000]), vers: PageVersions::default(), stamped, reads: Cell::new(0), refused: Cell::new(None) };
+            m.put(PROGRAM, &READER);
+            m.put(TABLE, &vsharp(BUFFER, 64));
+            m.put(TABLE + 0x10, &[0x1234]);
+            m.put(OTHER_TABLE, &vsharp(BUFFER + 0x100, 32));
+            m.put(OTHER_TABLE + 0x10, &[0x5678]);
+            m
+        }
+
+        fn put(&self, at: u64, words: &[u32]) {
+            let mut b = self.bytes.borrow_mut();
+            for (i, w) in words.iter().enumerate() {
+                let o = (at - MEM) as usize + 4 * i;
+                b[o..o + 4].copy_from_slice(&w.to_le_bytes());
+            }
+            drop(b);
+            self.vers.changed(at, at + 4 * words.len() as u64);
+        }
+
+        fn refuse(&self, r: Option<(u64, u64)>) {
+            let old = self.refused.replace(r);
+            for (a, l) in old.into_iter().chain(r) {
+                self.vers.changed(a, a + l);
+            }
+        }
+    }
+
+    impl Arena for Mem {
+        fn locate(&self, _: GuestRange) -> Result<crate::gpu::native_frame::issue::seam::BufRef, &'static str> {
+            Err("arena_gap")
+        }
+        fn read(&self, r: GuestRange, out: &mut [u8]) -> Result<(), &'static str> {
+            self.reads.set(self.reads.get() + 1);
+            let off = r.base.checked_sub(MEM).filter(|o| o + r.len <= 0x4000).ok_or("arena_gap")? as usize;
+            if self.refused.get().is_some_and(|(a, l)| a < r.base + r.len && r.base < a + l) {
+                return Err("desc_block_gpu_written");
+            }
+            out.copy_from_slice(&self.bytes.borrow()[off..off + r.len as usize]);
+            Ok(())
+        }
+        fn save_hole(&self, _: GuestRange) -> Option<&str> {
+            None
+        }
+        fn content_stamp(&self) -> Option<u64> {
+            self.stamped.then(|| self.vers.stamp())
+        }
+        fn unchanged_since(&self, ranges: &[(u64, u64)], stamp: u64) -> bool {
+            self.stamped && self.vers.unchanged(ranges, stamp)
+        }
+    }
+
+    fn vsharp(base: u64, bytes: u32) -> [u32; 4] {
+        [base as u32, (base >> 32) as u32 & 0xFFFF, bytes, 3 << 28]
+    }
+
+    /// The registry of the game's shader objects: the program's registration, of the size the reader has.
+    struct Registered(std::sync::Mutex<Lookup>);
+
+    impl ProgramRegistry for Registered {
+        fn epoch(&self) -> u64 {
+            0
+        }
+        fn lookup(&self, addr: u64) -> Lookup {
+            if addr == PROGRAM { *self.0.lock().unwrap() } else { Lookup::Absent }
+        }
+    }
+
+    fn registered() -> Registered {
+        Registered(std::sync::Mutex::new(Lookup::Registered { number: 1, size: 4 * READER.len() }))
+    }
+
+    fn lane(registry: &Arc<Registered>) -> NativeStages {
+        NativeStages::with_registry(false, DeviceFacts::default(), registry.clone())
+    }
+
+    /// The registers of a draw with the reader as its vertex stage over `table`, no pixel stage.
+    fn draw_regs(table: u64) -> Regs {
+        let mut regs = Regs::new();
+        regs.sh[ES_PGM_LO as usize] = (PROGRAM >> 8) as u32;
+        regs.sh[GS_RSRC2 as usize] = 2 << 1;
+        regs.sh[GS_USER_DATA as usize] = table as u32;
+        regs.sh[GS_USER_DATA as usize + 1] = (table >> 32) as u32;
+        regs
+    }
+
+    fn decode(lane: &mut NativeStages, mem: &Mem, regs: &Regs) -> Result<NativeStage, &'static str> {
+        match lane.prepare_stages(regs, &StageMem { arena: mem, images: &NoImages }) {
+            Ok((_, vs, _)) => Ok(vs.expect("a vertex stage")),
+            Err(n) => Err(lane.last_error.unwrap_or(n)),
+        }
+    }
+
+    /// What a stage is, as the lane takes it (the facts the decode gives, field by field).
+    fn facts_of(s: &NativeStage) -> (u64, u64, Vec<Resolved>, Vec<(u64, u64)>, Vec<u32>) {
+        (s.code.hash, s.tr.key, s.resources.clone(), s.reads.clone(), s.sgpr_data.clone())
+    }
+
+    /// Where the change matters: a second decode of the same draw is the memo's answer (the arena is not read for the
+    /// descriptors again) and it equals what a fresh lane decodes.
+    #[test]
+    fn a_hit_returns_what_a_fresh_decode_returns() {
+        let (mem, registry) = (Mem::new(true), Arc::new(registered()));
+        let regs = draw_regs(TABLE);
+        let mut warm = lane(&registry);
+        let first = decode(&mut warm, &mem, &regs).expect("the reader prepares");
+        assert!(!first.resources.is_empty() && !first.reads.is_empty(), "the decode read descriptors");
+        let reads = mem.reads.get();
+        let second = decode(&mut warm, &mem, &regs).unwrap();
+        assert_eq!(mem.reads.get(), reads, "a hit reads nothing");
+        let fresh = decode(&mut lane(&registry), &mem, &regs).unwrap();
+        assert_eq!(facts_of(&second), facts_of(&fresh));
+        assert_eq!(facts_of(&first), facts_of(&fresh));
+        // (The start-instance form of the same stage shares the memo.)
+        let reads = mem.reads.get();
+        warm.indirect_vertex(&regs, &StageMem { arena: &mem, images: &NoImages }, PROGRAM, 3).unwrap();
+        assert_eq!(mem.reads.get(), reads);
+    }
+
+    /// A changed user register, a rewritten descriptor word and a rewritten data word each miss.
+    #[test]
+    fn a_changed_register_or_rewritten_descriptor_misses() {
+        let (mem, registry) = (Mem::new(true), Arc::new(registered()));
+        let mut warm = lane(&registry);
+        let a = decode(&mut warm, &mem, &draw_regs(TABLE)).unwrap();
+        let before = mem.reads.get();
+        // Another table in the user data: another key.
+        let b = decode(&mut warm, &mem, &draw_regs(OTHER_TABLE)).unwrap();
+        assert!(mem.reads.get() > before, "a changed register is read for");
+        assert_ne!(facts_of(&a).2, facts_of(&b).2);
+        assert_eq!(facts_of(&b), facts_of(&decode(&mut lane(&registry), &mem, &draw_regs(OTHER_TABLE)).unwrap()));
+        // The V# the key's pointer names is rewritten in the frame.
+        mem.put(TABLE, &vsharp(BUFFER + 0x40, 16));
+        let c = decode(&mut warm, &mem, &draw_regs(TABLE)).unwrap();
+        assert_ne!(facts_of(&a).2, facts_of(&c).2);
+        assert_eq!(facts_of(&c), facts_of(&decode(&mut lane(&registry), &mem, &draw_regs(TABLE)).unwrap()));
+        // The scalar load's data word is rewritten.
+        mem.put(TABLE + 0x10, &[0x4321]);
+        let d = decode(&mut warm, &mem, &draw_regs(TABLE)).unwrap();
+        assert_ne!(facts_of(&c).4, facts_of(&d).4);
+        assert_eq!(facts_of(&d), facts_of(&decode(&mut lane(&registry), &mem, &draw_regs(TABLE)).unwrap()));
+        // A write elsewhere in the frame changes nothing the key read: the entry stands.
+        let before = mem.reads.get();
+        mem.put(MEM + 0x3000, &[1, 2, 3]);
+        let e = decode(&mut warm, &mem, &draw_regs(TABLE)).unwrap();
+        assert_eq!(mem.reads.get(), before);
+        assert_eq!(facts_of(&d), facts_of(&e));
+    }
+
+    /// A program the frame rewrites does not hit its old entry: its words are read again, and a write the registry's size
+    /// or the word's page names is seen.
+    #[test]
+    fn a_rewritten_program_misses() {
+        let (mem, registry) = (Mem::new(true), Arc::new(registered()));
+        let regs = draw_regs(TABLE);
+        let mut warm = lane(&registry);
+        let a = decode(&mut warm, &mem, &regs).unwrap();
+        // v_mov_b32 v2, s8 becomes v_mov_b32 v2, s9: another program, another hash.
+        mem.put(PROGRAM + 4 * 7, &[0x7e040209]);
+        let b = decode(&mut warm, &mem, &regs).unwrap();
+        assert_ne!(a.code.hash, b.code.hash);
+        assert_eq!(facts_of(&b), facts_of(&decode(&mut lane(&registry), &mem, &regs).unwrap()));
+        // The game registers another shader object at the address: the registry's answer is part of the entry.
+        *registry.0.lock().unwrap() = Lookup::Registered { number: 2, size: 4 * (READER.len() - 1) };
+        let c = decode(&mut warm, &mem, &regs);
+        assert_eq!(c.map(|s| s.code.hash).ok(), decode(&mut lane(&registry), &mem, &regs).map(|s| s.code.hash).ok());
+    }
+
+    /// An arena that keeps no stamps is read every time (nothing is remembered over its reads).
+    #[test]
+    fn an_arena_without_stamps_is_read_every_time() {
+        let (mem, registry) = (Mem::new(false), Arc::new(registered()));
+        let regs = draw_regs(TABLE);
+        let mut warm = lane(&registry);
+        let a = decode(&mut warm, &mem, &regs).unwrap();
+        let reads = mem.reads.get();
+        let b = decode(&mut warm, &mem, &regs).unwrap();
+        assert!(mem.reads.get() > reads, "the descriptors are read again");
+        assert_eq!(facts_of(&a), facts_of(&b));
+    }
+
+    /// A refusal is kept with the ranges it tried, the refused read's included: the same answer without reading, and
+    /// the draw prepares once the range is readable again.
+    #[test]
+    fn a_refusal_stands_until_its_range_changes() {
+        let (mem, registry) = (Mem::new(true), Arc::new(registered()));
+        let regs = draw_regs(TABLE);
+        let mut warm = lane(&registry);
+        mem.refuse(Some((TABLE, 0x20)));
+        let first = decode(&mut warm, &mem, &regs).err().expect("the descriptor read is refused");
+        let reads = mem.reads.get();
+        assert_eq!(decode(&mut warm, &mem, &regs).err(), Some(first));
+        assert_eq!(mem.reads.get(), reads, "the refusal is remembered");
+        mem.refuse(None);
+        assert!(decode(&mut warm, &mem, &regs).is_ok(), "the range is readable again");
+    }
+
+    #[test]
+    fn page_versions_name_what_changed_after_a_stamp() {
+        let v = PageVersions::default();
+        let s0 = v.stamp();
+        assert!(v.unchanged(&[(0x1000, 0x100)], s0));
+        v.changed(0x2000, 0x2004);
+        assert!(v.unchanged(&[(0x1000, 0x100)], s0), "another page");
+        assert!(!v.unchanged(&[(0x1ff0, 0x20)], s0), "a range that reaches the changed page");
+        let s1 = v.stamp();
+        assert!(v.unchanged(&[(0x2000, 0x10)], s1), "a change before the stamp");
+        v.changed(0x10_0000, 0x10_0000 + (2 << 20));
+        assert!(!v.unchanged(&[(0x5000_0000, 4)], s1), "a bulk change counts for everything");
+        let s2 = v.stamp();
+        v.changed_all();
+        assert!(!v.unchanged(&[], s2), "a new frame");
+        assert!(v.unchanged(&[(0x2000, 4)], v.stamp()));
     }
 }

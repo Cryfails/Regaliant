@@ -181,6 +181,17 @@ pub trait Arena {
     fn gpu_written(&self, _r: GuestRange) -> bool {
         false
     }
+    /// A stamp that grows with every change to what [`Arena::read`], [`Arena::save_hole`] and the other reads of this
+    /// arena return, taken before a reader reads (see `arena::PageVersions`). None: this arena keeps none, and nothing is
+    /// remembered over its reads.
+    fn content_stamp(&self) -> Option<u64> {
+        None
+    }
+    /// Whether none of the ranges (start, length) a reader tried to read changed after `stamp` (a [`Arena::content_stamp`]
+    /// of this arena), the frame's own change included. Without a stamp: never.
+    fn unchanged_since(&self, _ranges: &[(u64, u64)], _stamp: u64) -> bool {
+        false
+    }
 }
 
 /// How a command uses a buffer range or an image; the recorder derives access, stage and layout from it.

@@ -4,6 +4,11 @@
 //! at a gap, at a block shorter than 64 KiB, or at [`RUN_CAP`]). A guest range inside one run is one buffer plus an
 //! offset; a range that crosses a gap, or lies outside every saved block, is the hole `arena_gap`.
 //!
+//! Frame space: a CP write (write, fill, copy destination) that lies outside every saved block, inside one 64 KiB
+//! guest block that no saved run touches, gets a device buffer of that block (allocated once). Saved blocks are 64 KiB
+//! aligned, so such a block holds no saved byte. Only the bytes the frame wrote are readable ([`FrameSpace`]); a read
+//! of any other byte stays `arena_gap`, and so does a write across a block edge or into a partly saved block.
+//!
 //! Two views of the same memory:
 //! * the device copy (what shaders and the recorded CP writes see), which the walk's recorder keeps current;
 //! * the CPU view (`FileHost`: the frame's blocks with the CP writes walked so far), which descriptors, program
@@ -17,7 +22,7 @@ use super::seam::{Arena, BufRef, hole};
 use crate::gpu::vk::ctx;
 use ash::vk;
 use parking_lot::Mutex;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -65,6 +70,14 @@ impl RangeSet {
             }
         }
         self.0.range(start..end).next().is_some()
+    }
+
+    /// Whether one stored range holds all of `start..end` (an empty range is not covered).
+    pub fn covers(&self, start: u64, end: u64) -> bool {
+        if start >= end {
+            return false;
+        }
+        self.0.range(..=start).next_back().is_some_and(|(_, &e)| e >= end)
     }
 
     #[cfg(test)]
@@ -139,7 +152,73 @@ impl RunTable {
     pub fn total_bytes(&self) -> u64 {
         self.runs.iter().map(|r| r.1).sum()
     }
+
+    /// Whether any run overlaps `start..end`.
+    pub fn touches(&self, start: u64, end: u64) -> bool {
+        if start >= end {
+            return false;
+        }
+        let after = self.runs.partition_point(|&(b, _)| b < end);
+        after.checked_sub(1).is_some_and(|i| {
+            let (b, l) = self.runs[i];
+            b + l > start
+        })
+    }
 }
+
+/// Where a guest range is on the device.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Place {
+    Run(usize, u64),
+    /// In the frame-space buffer of 64 KiB guest block `block` (its base address); `new`: the block has no buffer yet.
+    Space { block: u64, offset: u64, new: bool },
+}
+
+/// The 64 KiB guest blocks given device bytes for CP writes outside every saved block, and which bytes the frame wrote.
+#[derive(Default, Debug, Clone, PartialEq, Eq)]
+pub struct FrameSpace {
+    blocks: BTreeSet<u64>,
+    written: RangeSet,
+}
+
+impl FrameSpace {
+    /// Where a CP write of `r` goes: a run, or frame space when `r` lies in one block no run touches.
+    pub fn place_write(&self, table: &RunTable, r: GuestRange) -> Result<Place, &'static str> {
+        if let Ok((i, off)) = table.find(r) {
+            return Ok(Place::Run(i, off));
+        }
+        let end = r.base.checked_add(r.len).ok_or(hole::ARENA_GAP)?;
+        if r.len == 0 {
+            return Err(hole::ARENA_GAP);
+        }
+        let block = r.base & !(BLOCK_BYTES - 1);
+        if end > block + BLOCK_BYTES || table.touches(block, block + BLOCK_BYTES) {
+            return Err(hole::ARENA_GAP);
+        }
+        Ok(Place::Space { block, offset: r.base - block, new: !self.blocks.contains(&block) })
+    }
+
+    /// Where a read of `r` goes: a run, or frame space only when every byte was written by the frame.
+    pub fn place_read(&self, table: &RunTable, r: GuestRange) -> Result<Place, &'static str> {
+        if let Ok((i, off)) = table.find(r) {
+            return Ok(Place::Run(i, off));
+        }
+        let end = r.base.checked_add(r.len).ok_or(hole::ARENA_GAP)?;
+        let block = r.base & !(BLOCK_BYTES - 1);
+        if self.blocks.contains(&block) && end <= block + BLOCK_BYTES && self.written.covers(r.base, end) {
+            return Ok(Place::Space { block, offset: r.base - block, new: false });
+        }
+        Err(hole::ARENA_GAP)
+    }
+
+    pub fn note_written(&mut self, block: u64, r: GuestRange) {
+        self.blocks.insert(block);
+        self.written.add(r.base, r.base + r.len);
+    }
+}
+
+/// The new hole name: a frame-space buffer could not be allocated.
+pub const ARENA_FRAME_SPACE_ALLOC: &str = "arena_frame_space_alloc";
 
 /// Groups saved blocks (address, bytes) into runs: adjacent blocks follow each other, a block shorter than 64 KiB ends
 /// its run, and a run holds at most `cap` bytes. Returns, per block, its run and its offset in it, and the table.
@@ -213,8 +292,22 @@ pub struct ArenaStats {
     pub problems: Vec<(String, u64, String)>,
 }
 
+fn arena_usage() -> vk::BufferUsageFlags {
+    vk::BufferUsageFlags::STORAGE_BUFFER
+        | vk::BufferUsageFlags::UNIFORM_BUFFER
+        | vk::BufferUsageFlags::STORAGE_TEXEL_BUFFER
+        | vk::BufferUsageFlags::UNIFORM_TEXEL_BUFFER
+        | vk::BufferUsageFlags::INDEX_BUFFER
+        | vk::BufferUsageFlags::VERTEX_BUFFER
+        | vk::BufferUsageFlags::INDIRECT_BUFFER
+        | vk::BufferUsageFlags::TRANSFER_SRC
+        | vk::BufferUsageFlags::TRANSFER_DST
+}
+
 pub struct GpuArena {
     table: Arc<RunTable>,
+    space: FrameSpace,
+    space_bufs: BTreeMap<u64, (vk::Buffer, vk::DeviceMemory)>,
     runs: Vec<Run>,
     host: Arc<FileHost>,
     save_holes: Vec<(String, u64)>,
@@ -242,15 +335,7 @@ impl GpuArena {
         let (table, places) = plan_runs(&sizes, RUN_CAP);
         let c = ctx();
         let mut runs: Vec<Run> = Vec::with_capacity(table.len());
-        let usage = vk::BufferUsageFlags::STORAGE_BUFFER
-            | vk::BufferUsageFlags::UNIFORM_BUFFER
-            | vk::BufferUsageFlags::STORAGE_TEXEL_BUFFER
-            | vk::BufferUsageFlags::UNIFORM_TEXEL_BUFFER
-            | vk::BufferUsageFlags::INDEX_BUFFER
-            | vk::BufferUsageFlags::VERTEX_BUFFER
-            | vk::BufferUsageFlags::INDIRECT_BUFFER
-            | vk::BufferUsageFlags::TRANSFER_SRC
-            | vk::BufferUsageFlags::TRANSFER_DST;
+        let usage = arena_usage();
         for i in 0..table.len() {
             let (base, len) = table.run(i);
             match c.device_buffer(len, usage) {
@@ -270,7 +355,7 @@ impl GpuArena {
         stats.runs = table.len();
         stats.upload_ms = t0.elapsed().as_secs_f64() * 1e3;
         let save_holes = save.meta.holes[frame].clone();
-        Ok(GpuArena { table: Arc::new(table), runs, host: host.clone(), save_holes, written: Arc::new(Written::default()), stats })
+        Ok(GpuArena { table: Arc::new(table), space: FrameSpace::default(), space_bufs: BTreeMap::new(), runs, host: host.clone(), save_holes, written: Arc::new(Written::default()), stats })
     }
 
     pub fn table(&self) -> Arc<RunTable> {
@@ -281,11 +366,54 @@ impl GpuArena {
     pub fn buffers(&self) -> Vec<(vk::Buffer, u64, u64)> {
         self.runs.iter().map(|r| (r.buffer, r.base, r.len)).collect()
     }
+
+    /// Where a CP op on `r` goes. A new frame-space block gets its buffer here; the second value is then
+    /// (buffer, guest base, length) for the recorder (`VkRecorder::add_run`).
+    pub fn cp_target(&mut self, r: GuestRange) -> Result<(BufRef, Option<(vk::Buffer, u64, u64)>), &'static str> {
+        match self.space.place_write(&self.table, r)? {
+            Place::Run(i, off) => Ok((BufRef { buffer: self.runs[i].buffer, offset: off, len: r.len }, None)),
+            Place::Space { block, offset, new } => {
+                let mut added = None;
+                if new {
+                    let (buffer, memory) = ctx().device_buffer(BLOCK_BYTES, arena_usage()).map_err(|_| ARENA_FRAME_SPACE_ALLOC)?;
+                    self.space_bufs.insert(block, (buffer, memory));
+                    added = Some((buffer, block, BLOCK_BYTES));
+                }
+                let buffer = self.space_bufs[&block].0;
+                Ok((BufRef { buffer, offset, len: r.len }, added))
+            }
+        }
+    }
+
+    /// Records that the frame wrote `r` (call after the CP op succeeded). A range in a saved run needs no note.
+    pub fn note_cp_written(&mut self, r: GuestRange) {
+        if self.table.find(r).is_ok() {
+            return;
+        }
+        let block = r.base & !(BLOCK_BYTES - 1);
+        if self.space_bufs.contains_key(&block) {
+            self.space.note_written(block, r);
+        }
+    }
+
+    fn bufref(&self, p: Place, len: u64) -> BufRef {
+        match p {
+            Place::Run(i, off) => BufRef { buffer: self.runs[i].buffer, offset: off, len },
+            Place::Space { block, offset, .. } => BufRef { buffer: self.space_bufs[&block].0, offset, len },
+        }
+    }
 }
 
 impl Drop for GpuArena {
     fn drop(&mut self) {
         free_runs(&self.runs);
+        let c = ctx();
+        unsafe {
+            for (buffer, memory) in self.space_bufs.values() {
+                c.device.destroy_buffer(*buffer, None);
+                c.device.free_memory(*memory, None);
+            }
+        }
     }
 }
 
@@ -302,15 +430,14 @@ fn free_runs(runs: &[Run]) {
 
 impl Arena for GpuArena {
     fn locate(&self, r: GuestRange) -> Result<BufRef, &'static str> {
-        let (i, off) = self.table.find(r)?;
-        Ok(BufRef { buffer: self.runs[i].buffer, offset: off, len: r.len })
+        Ok(self.bufref(self.space.place_read(&self.table, r)?, r.len))
     }
 
     fn read(&self, r: GuestRange, out: &mut [u8]) -> Result<(), &'static str> {
         if out.len() as u64 != r.len {
             return Err("arena_read_length");
         }
-        self.table.find(r)?;
+        self.space.place_read(&self.table, r)?;
         if self.written.overlaps(r.base, r.base + r.len) {
             return Err(refusal::DESC_BLOCK_GPU_WRITTEN);
         }
@@ -451,6 +578,67 @@ mod tests {
         assert_eq!(t.find(GuestRange { base: 0x40_0010, len: 0x20 }), Ok((1, 0x10)));
         assert_eq!(t.find(GuestRange { base: u64::MAX - 1, len: 8 }), Err(hole::ARENA_GAP), "a range that wraps");
         assert!(t.contains(0x10_0000, 2 * B) && !t.contains(0x10_0000, 2 * B + 1));
+    }
+
+    fn gr(base: u64, len: u64) -> GuestRange {
+        GuestRange { base, len }
+    }
+
+    #[test]
+    fn frame_space_takes_cp_writes_outside_saved_blocks() {
+        let t = RunTable::new(vec![(0x10_0000, 2 * B)]);
+        let mut fs = FrameSpace::default();
+        let p = fs.place_write(&t, gr(0x40_0010, 8)).unwrap();
+        assert_eq!(p, Place::Space { block: 0x40_0000, offset: 0x10, new: true });
+        assert_eq!(fs.place_read(&t, gr(0x40_0010, 8)), Err(hole::ARENA_GAP), "not written yet");
+        fs.note_written(0x40_0000, gr(0x40_0010, 8));
+        assert_eq!(fs.place_read(&t, gr(0x40_0010, 8)), Ok(Place::Space { block: 0x40_0000, offset: 0x10, new: false }));
+        assert_eq!(fs.place_read(&t, gr(0x40_0018, 8)), Err(hole::ARENA_GAP));
+        assert_eq!(fs.place_read(&t, gr(0x40_000c, 8)), Err(hole::ARENA_GAP), "partly written");
+        assert_eq!(fs.place_write(&t, gr(0x40_0020, 8)), Ok(Place::Space { block: 0x40_0000, offset: 0x20, new: false }));
+        assert_eq!(fs.place_write(&t, gr(0x10_0000, 8)), Ok(Place::Run(0, 0)), "saved bytes stay in their run");
+    }
+
+    #[test]
+    fn frame_space_refuses_what_it_cannot_hold() {
+        let fs = FrameSpace::default();
+        let t = RunTable::new(vec![]);
+        assert_eq!(fs.place_write(&t, gr(0x40_fffc, 8)), Err(hole::ARENA_GAP), "across a 64 KiB edge");
+        assert_eq!(fs.place_write(&t, gr(0x40_0000, 0)), Err(hole::ARENA_GAP));
+        let t = RunTable::new(vec![(0x10_0000, 0x1000)]);
+        assert_eq!(fs.place_write(&t, gr(0x10_2000, 8)), Err(hole::ARENA_GAP), "block holds a saved run");
+        assert_eq!(fs.place_write(&t, gr(0x10_0ffc, 8)), Err(hole::ARENA_GAP), "crosses the end of a saved run");
+        assert!(t.touches(0x10_0000, 0x11_0000) && !t.touches(0x11_0000, 0x12_0000) && !t.touches(0xf_0000, 0x10_0000));
+    }
+
+    #[test]
+    fn range_set_covers_one_stored_range() {
+        let mut s = RangeSet::default();
+        s.add(100, 200);
+        s.add(300, 400);
+        assert!(s.covers(100, 200) && s.covers(150, 160) && s.covers(399, 400));
+        assert!(!s.covers(150, 201) && !s.covers(190, 310) && !s.covers(0, 50) && !s.covers(250, 260));
+        assert!(!s.covers(150, 150), "an empty range");
+        s.add(200, 300);
+        assert!(s.covers(190, 310), "merged ranges cover across the old gap");
+    }
+
+    #[test]
+    fn empty_frame_space_answers_like_the_run_table() {
+        let t = RunTable::new(vec![(0x10_0000, 2 * B), (0x40_0000, B)]);
+        let fs = FrameSpace::default();
+        for r in [
+            gr(0x10_0000, 4),
+            gr(0x11_fffc, 4),
+            gr(0x11_fffc, 8),
+            gr(0x20_0000, 4),
+            gr(0x0f_0000, 4),
+            gr(0x40_0010, 0x20),
+            gr(u64::MAX - 1, 8),
+        ] {
+            let want = t.find(r).map(|(i, o)| Place::Run(i, o));
+            assert_eq!(fs.place_read(&t, r), want, "{r:?}");
+        }
     }
 
     #[test]

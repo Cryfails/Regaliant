@@ -16,7 +16,7 @@
 
 use super::arena::{GpuArena, RunTable, Written};
 use super::barrier::VkRecorder;
-use super::seam::{Arena, Ctx, DispatchConsumer, DrawConsumer, Hole, HoleSink, ImageStore, Io, Recorder, ShaderStore, hole};
+use super::seam::{Arena, BufRef, Ctx, DispatchConsumer, DrawConsumer, Hole, HoleSink, ImageStore, Io, Recorder, ShaderStore, hole};
 use crate::gpu::native_frame::compute::{At, ComputeBook, DispatchPacket, DispatchSink, GuestRange, Lookup, ProgramRegistry, Verdict};
 use crate::gpu::native_frame::effects::{FlipInfo, Host, LabelBook};
 use crate::gpu::native_frame::file_host::FileHost;
@@ -236,10 +236,21 @@ impl World {
         let Some((addr, words)) = self.pending.take() else { return };
         self.close_draw();
         let r = GuestRange { base: addr, len: 4 * words.len() as u64 };
-        let done = self.arena.locate(r).and_then(|b| self.rec.cp_write(b, &words));
-        if let Err(n) = done {
+        if let Err(n) = self.cp_op(r, |rec, b| rec.cp_write(b, &words)) {
             self.holes.hole(Hole::new(n, addr));
         }
+    }
+
+    /// Runs a CP op on `r`: finds its device place (a new frame-space block is mapped into the recorder), runs `op`,
+    /// and notes the bytes as written only after `op` succeeded.
+    fn cp_op(&mut self, r: GuestRange, op: impl FnOnce(&mut VkRecorder, BufRef) -> Result<(), &'static str>) -> Result<(), &'static str> {
+        let (b, added) = self.arena.cp_target(r)?;
+        if let Some((buffer, base, len)) = added {
+            self.rec.add_run(buffer, base, len);
+        }
+        op(&mut self.rec, b)?;
+        self.arena.note_cp_written(r);
+        Ok(())
     }
 
     /// Notes a CP write of `words` at `addr`; adjacent dwords join the run held back.
@@ -363,7 +374,7 @@ impl Host for QueueHost {
         w.flush_pending();
         w.close_draw();
         let r = GuestRange { base: a, len: 4 * dwords };
-        if let Err(n) = w.arena.locate(r).and_then(|b| w.rec.cp_fill(b, v)) {
+        if let Err(n) = w.cp_op(r, |rec, b| rec.cp_fill(b, v)) {
             w.holes.hole(Hole::new(n, a));
         }
     }
@@ -374,15 +385,13 @@ impl Host for QueueHost {
         let mut w = self.sh.world();
         w.flush_pending();
         w.close_draw();
-        let located = (w.arena.locate(GuestRange { base: src, len: bytes }), w.arena.locate(GuestRange { base: dst, len: bytes }));
-        match located {
-            (Ok(s), Ok(d)) => {
-                if let Err(n) = w.rec.cp_copy(s, d) {
+        match w.arena.locate(GuestRange { base: src, len: bytes }) {
+            Err(n) => w.holes.hole(Hole::new(n, src)),
+            Ok(s) => {
+                if let Err(n) = w.cp_op(GuestRange { base: dst, len: bytes }, |rec, d| rec.cp_copy(s, d)) {
                     w.holes.hole(Hole::new(n, dst));
                 }
             }
-            (Err(n), _) => w.holes.hole(Hole::new(n, src)),
-            (_, Err(n)) => w.holes.hole(Hole::new(n, dst)),
         }
         // What was copied from a range a shader wrote is that range's device copy, which the CPU view has not seen.
         if self.sh.written.overlaps(src, src + bytes) {

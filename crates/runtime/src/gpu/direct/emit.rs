@@ -173,9 +173,8 @@ impl State {
         }
     }
 
-    /// Both stencil faces as plain values (ops, compare mask, write mask, reference), for tests outside `direct`, where
+    /// Both stencil faces as plain values (ops, compare mask, write mask, reference), for code outside `direct`, where
     /// `StencilFace` is not nameable.
-    #[cfg(test)]
     pub(in crate::gpu) fn stencil_values(&self) -> [((vk::StencilOp, vk::StencilOp, vk::StencilOp, vk::CompareOp), u32, u32, u32); 2] {
         self.stencil.map(|f| (f.ops, f.compare_mask, f.write_mask, f.reference))
     }

@@ -73,6 +73,11 @@ pub mod refusal {
     pub const PACKET_SHORT: &str = "dispatch_packet_short";
     pub const PREDICATION_UNPROVEN: &str = "predication_unproven";
     pub const STORE_MISS: &str = "store_miss";
+    /// More than one stored program of one id matches the dispatch's own resource specs (`ComputeStore::compute_for`).
+    pub const STORE_SPEC_AMBIGUOUS: &str = "store_resource_spec_ambiguous";
+    /// The id has stored programs but the dispatch's own resource specs match none of them: the store holds no
+    /// translation for those specs.
+    pub const STORE_SPEC_UNMATCHED: &str = "store_resource_spec_unmatched";
     pub const INITIATOR_BITS_UNKNOWN: &str = "initiator_bits_unknown";
     pub const PARTIAL_GROUP: &str = "partial_group";
     pub const REGS_DIFFER_HEADER: &str = "cs_regs_differ_header";
@@ -170,6 +175,23 @@ pub fn program_extent(code: &[u32]) -> Result<usize, &'static str> {
     let last = insts.last().ok_or(refusal::PGM_EMPTY)?;
     let words = (last.pc / 4 + last.len as u32) as usize;
     Ok(words.min(code.len()))
+}
+
+/// The longest prefix of `[addr, addr + len)` the arena reads (a multiple of 4 bytes), or None when not even 4 bytes
+/// read. A read that works makes every shorter one work, so the length is found by halving.
+fn read_prefix(arena: &dyn Arena, addr: u64, len: u64) -> Option<Vec<u8>> {
+    let (mut ok, mut bad) = (0u64, len / 4);
+    let mut best = Vec::new();
+    while bad - ok > 1 {
+        let mid = (ok + bad) / 2;
+        let mut bytes = vec![0u8; 4 * mid as usize];
+        if arena.read(GuestRange { base: addr, len: 4 * mid }, &mut bytes).is_ok() {
+            (ok, best) = (mid, bytes);
+        } else {
+            bad = mid;
+        }
+    }
+    (ok > 0).then_some(best)
 }
 
 /// The program address the compute registers name: COMPUTE_PGM_LO << 8 | (HI & 0xFF) << 40.
@@ -587,7 +609,20 @@ pub struct CsProgram {
 /// Contracts section 5, `ShaderStore::compute`. Lookup only: nothing compiles in a frame.
 pub trait ComputeStore: Send + Sync {
     fn compute(&self, id: &ComputeId) -> Result<CsProgram, &'static str>;
+
+    /// `compute`, choosing among several stored programs of one id by the dispatch's own resource specs. The default
+    /// ignores them. A store that holds one id under several resource specs overrides it: exactly one match, else a
+    /// named refusal (`STORE_SPEC_UNMATCHED`, `STORE_SPEC_AMBIGUOUS`).
+    fn compute_for(&self, id: &ComputeId, specs: &DispatchSpecs) -> Result<CsProgram, &'static str> {
+        let _ = specs;
+        self.compute(id)
+    }
 }
+
+/// The resource specs a dispatch's own descriptors give, by the plan's resource index: `Some` for a buffer and an
+/// image (by `buffer_spec` and `image_spec`, the rule the store builds its programs' resource facts by), `None` for
+/// a global and a sampler.
+pub type DispatchSpecs = [Option<ResSpec>];
 
 /// The native store has no compute form yet (lane F, after g181 merges): every lookup misses.
 pub struct NoComputeStore;
@@ -847,6 +882,12 @@ pub struct ComputeSlots {
 /// Lane F's side of the lookup: `slots` of the program `compute` returned for `id`.
 pub trait ComputeSlotSource: Send + Sync {
     fn slots(&self, id: &ComputeId) -> Result<ComputeSlots, &'static str>;
+
+    /// `slots` of the program `ComputeStore::compute_for` returned for `id` and `specs`. The default ignores them.
+    fn slots_for(&self, id: &ComputeId, specs: &DispatchSpecs) -> Result<ComputeSlots, &'static str> {
+        let _ = specs;
+        self.slots(id)
+    }
 }
 
 /// One descriptor of a dispatch's push set.
@@ -1082,7 +1123,15 @@ pub fn wave_order_can_matter(insts: &[rdna::Inst]) -> bool {
 }
 
 /// The program's plan, the one its dispatches share.
-type Facts = Result<(Arc<Plan>, bool), &'static str>;
+type Facts = Result<Arc<Analysed>, &'static str>;
+
+/// The plan, what its instructions do with each image resource (`images::image_uses`), and whether its result can
+/// depend on the order its waves run in (`wave_order_can_matter`).
+pub struct Analysed {
+    pub plan: Plan,
+    pub image_uses: Vec<super::issue::seam::ImageUses>,
+    pub order_matters: bool,
+}
 
 /// The consumer lane G adds to the M1 walk: one per frame replay, on the walk's thread.
 pub struct SeamCompute {
@@ -1130,9 +1179,9 @@ impl SeamCompute {
         self.facts.retain(|_, f| f.is_ok());
     }
 
-    /// The analysis plan of the program at `addr`, proven to be the program the walk named by its hash, and whether
-    /// its result can depend on the order its waves run in (`wave_order_can_matter`).
-    fn plan(&mut self, arena: &dyn Arena, program: u64, addr: u64, user_sgprs: u32) -> Result<(Arc<Plan>, bool), Why> {
+    /// The analysis plan of the program at `addr`, proven to be the program the walk named by its hash, with its image
+    /// uses and whether its result can depend on the order its waves run in.
+    fn plan(&mut self, arena: &dyn Arena, program: u64, addr: u64, user_sgprs: u32) -> Result<Arc<Analysed>, Why> {
         let key = (program, addr, user_sgprs);
         if let Some(f) = self.facts.get(&key) {
             return f.clone().map_err(|n| Why::at(n, addr));
@@ -1144,11 +1193,19 @@ impl SeamCompute {
 
     fn analyse(arena: &dyn Arena, program: u64, addr: u64, user_sgprs: u32) -> Facts {
         let mut read_any = false;
+        // The longest read tried so far, in bytes.
+        let mut tried = 0u64;
         for len in CODE_READS {
             let mut bytes = vec![0u8; len as usize];
             if arena.read(GuestRange { base: addr, len }, &mut bytes).is_err() {
-                continue;
+                // A program that ends near the end of what the save holds (or of what a shader wrote): the longest
+                // prefix that reads, when it is longer than the read before.
+                match read_prefix(arena, addr, len) {
+                    Some(b) if b.len() as u64 > tried => bytes = b,
+                    _ => continue,
+                }
             }
+            tried = bytes.len() as u64;
             read_any = true;
             let words: Vec<u32> = bytes.chunks_exact(4).map(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]])).collect();
             let Ok(n) = program_extent(&words) else { continue };
@@ -1158,8 +1215,12 @@ impl SeamCompute {
             }
             let insts = rdna::decode_program(&words[..n]).map_err(|_| refusal::PGM_UNDECODABLE)?;
             let plan = rdna::analysis::analyze_opts(&insts, user_sgprs as u16, 0, false);
-            let order = wave_order_can_matter(&insts);
-            return if plan.errors.is_empty() { Ok((Arc::new(plan), order)) } else { Err(refusal::PLAN_ERRORS) };
+            if !plan.errors.is_empty() {
+                return Err(refusal::PLAN_ERRORS);
+            }
+            let order_matters = wave_order_can_matter(&insts);
+            let image_uses = super::images::image_uses(&insts, &plan);
+            return Ok(Arc::new(Analysed { plan, image_uses, order_matters }));
         }
         Err(if read_any { refusal::PGM_HASH_DIFFERS } else { refusal::PGM_UNREADABLE })
     }
@@ -1212,17 +1273,56 @@ impl SeamCompute {
         Ok(BufRef { buffer, offset: n * WATCHDOG_SLOT_BYTES, len: WATCHDOG_RANGE })
     }
 
+    /// The resource specs the dispatch's own descriptors give, by the plan's resource index (`DispatchSpecs`): the rule
+    /// the loop in `run` checks each Buffer and Image against the stored program's. Reads descriptor words only; records
+    /// nothing. The user data is the dispatch's own, its user-SGPR count from the dispatch's own RSRC2.
+    fn dispatch_specs(&mut self, arena: &dyn Arena, unrun: &Unrun, regs: &Regs, program: u64) -> Result<Vec<Option<ResSpec>>, Why> {
+        let user_sgprs = (regs.get(Space::Sh, REG_RSRC2) >> 1) & 0x1F;
+        if user_sgprs > MAX_USER_SGPRS {
+            return Err(Why::new(refusal::USER_SGPR_OVER_16));
+        }
+        let code_base = program_address(regs);
+        let analysed = self.plan(arena, program, code_base, user_sgprs)?;
+        let plan = &analysed.plan;
+        let user: Vec<u32> = (0..user_sgprs).map(|i| regs.get(Space::Sh, REG_USER_DATA + i)).collect();
+        let guest = Guest { arena, written: &self.written, stale: &self.stale, unrun, blanket: true };
+        plan.resources.iter().map(|res| {
+            if !matches!(res.kind, ResKind::Buffer | ResKind::Image) {
+                return Ok(None);
+            }
+            let mut w = [0u32; 8];
+            for (k, p) in res.dwords.iter().take(8).enumerate() {
+                w[k] = guest.prov(p, &user, code_base)?;
+            }
+            if res.kind == ResKind::Buffer {
+                return Ok(Some(buffer_spec(res.formatted, &Vsharp::decode(&w))));
+            }
+            let t = Tsharp::decode(&w);
+            image_spec(&t).map(Some).map_err(|n| Why::named(refusal::SPEC_DIFFERS, n, t.base))
+        }).collect()
+    }
+
     fn run(&mut self, at: &At, d: &DispatchPacket, program: u64, regs: &Regs, cx: &mut Ctx<'_>, notes: &mut Vec<Hole>) -> Result<(), Why> {
         if d.predicated {
             return Err(Why::new(refusal::PREDICATION_UNPROVEN));
         }
         let cs = NonZeroU64::new(program).ok_or(Why::new(refusal::PGM_EMPTY))?;
         let id = ComputeId { cs, spec: ComputeSpec { wave64: d.initiator & INITIATOR_W32 == 0 } };
-        let prog = cx.shaders.compute(&id).map_err(|name| match name {
-            // A store with no program for it: the store input's own refusal of this dispatch, when it recorded one.
+        // One id under several stored programs of different resource facts (`STORE_SPEC_AMBIGUOUS`): the store's lookup
+        // chooses by the dispatch's own descriptors, by the equality the loop below checks again against what it chose.
+        // A store with no program for it (`STORE_MISS`) is the store input's own refusal of this dispatch, when it recorded one.
+        let missed = |cx: &Ctx<'_>, name: &'static str| match name {
             refusal::STORE_MISS => Why::new(cx.shaders.compute_refusal(at.packet).unwrap_or(name)),
             _ => Why::new(name),
-        })?;
+        };
+        let (prog, specs) = match cx.shaders.compute(&id) {
+            Ok(p) => (p, None),
+            Err(refusal::STORE_SPEC_AMBIGUOUS) => {
+                let specs = self.dispatch_specs(cx.io.arena, &*cx.unrun, regs, program)?;
+                (cx.shaders.compute_for(&id, &specs).map_err(|n| missed(cx, n))?, Some(specs))
+            }
+            Err(n) => return Err(missed(cx, n)),
+        };
         let unknown = d.initiator & !INITIATOR_KNOWN;
         if unknown != 0 {
             return Err(Why { detail: Some(unknown), ..Why::new(refusal::INITIATOR_BITS_UNKNOWN) });
@@ -1290,10 +1390,11 @@ impl SeamCompute {
 
         // The program's resources, as its own code names them.
         let code_base = program_address(regs);
-        let (plan, order_matters) = self.plan(cx.io.arena, program, code_base, user_sgprs)?;
+        let analysed = self.plan(cx.io.arena, program, code_base, user_sgprs)?;
+        let plan = &analysed.plan;
         // The graphics pipe ignores ORDER_MODE: what order it launches the waves in is unproven (`INITIATOR_ORDER_MODE`).
         // An asynchronous compute queue is unordered, as Vulkan is.
-        if at.queue == crate::gpu::GFX && order_matters {
+        if at.queue == crate::gpu::GFX && analysed.order_matters {
             return Err(Why::at(refusal::GFX_DISPATCH_ORDER_UNPROVEN, code_base));
         }
         let same = plan.resources.len() == prog.bindings.len()
@@ -1312,7 +1413,10 @@ impl SeamCompute {
             }
             return Err(Why::new(refusal::PLAN_DIFFERS_STORE));
         }
-        let slots = self.slots.slots(&id).map_err(Why::new)?;
+        let slots = match &specs {
+            Some(s) => self.slots.slots_for(&id, s),
+            None => self.slots.slots(&id),
+        }.map_err(Why::new)?;
         let block_dwords = tr::sgpr_data_dwords(&plan);
         if block_dwords > SGPR_BLOCK_MAX {
             return Err(Why::new(refusal::SGPR_BLOCK_TOO_LARGE));
@@ -1386,7 +1490,8 @@ impl SeamCompute {
                     if want != slot.spec {
                         return Err(Why::at(refusal::SPEC_DIFFERS, t.base));
                     }
-                    let surface = cx.images.texture(&mut cx.io, &w, res.written).map_err(|n| Why::named(refusal::IMAGE_UNRESOLVED, n, t.base))?;
+                    let uses = analysed.image_uses.get(i).copied().unwrap_or_default();
+                    let surface = cx.images.texture_used(&mut cx.io, &w, res.written, uses).map_err(|n| Why::named(refusal::IMAGE_UNRESOLVED, n, t.base))?;
                     // A texture a skipped buffer write may have overwritten (an image a skipped command would have
                     // written is the image store's: `read_before_write` by the surface's base).
                     if super::images::texture_bytes(&w).is_ok_and(|r| cx.unrun.covers_memory(r)) {
@@ -1530,10 +1635,11 @@ impl SeamCompute {
         if user_sgprs > MAX_USER_SGPRS {
             return cx.unrun.raise("dispatch_user_sgprs");
         }
-        let plan = match self.plan(cx.io.arena, program, addr, user_sgprs) {
-            Ok((p, _)) => p,
+        let analysed = match self.plan(cx.io.arena, program, addr, user_sgprs) {
+            Ok(a) => a,
             Err(e) => return cx.unrun.raise(e.verdict),
         };
+        let plan = &analysed.plan;
         let user: Vec<u32> = (0..user_sgprs).map(|i| regs.get(Space::Sh, REG_USER_DATA + i)).collect();
         enum Store {
             Buffer(GuestRange),
@@ -1579,7 +1685,7 @@ impl SeamCompute {
                 Store::Buffer(r) => cx.unrun.note(r),
                 Store::Image(w) => {
                     cx.images.refused_write(Tsharp::decode(&w).base);
-                    match super::images::texture_bytes(&w) {
+                    match super::images::texture_write_bytes(&w) {
                         Ok(r) => cx.unrun.note_image(r),
                         Err(why) => {
                             unknown.get_or_insert(why);

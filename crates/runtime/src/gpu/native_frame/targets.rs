@@ -13,7 +13,7 @@
 #![allow(dead_code)]
 
 use super::regs::Regs;
-use crate::gpu::native_pass::direct::part::{DsFacts, DsRegs};
+use crate::gpu::native_pass::direct::part::{stencil_consumed, DsFacts, DsRegs};
 use crate::gpu::native_pass::tables;
 use ash::vk;
 
@@ -34,7 +34,8 @@ pub mod refusal {
     pub const DEPTH_CLEAR_UNSUPPORTED: &str = "depth_clear_unsupported";
     /// No colour slot is written and no depth or stencil aspect is tested.
     pub const NO_TARGET: &str = "no_target";
-    /// The pixel stage exports the stencil test or op value (DB_SHADER_CONTROL bits 1 and 2) and stencil is tested.
+    /// The pixel stage exports the stencil test or op value (DB_SHADER_CONTROL bits 1 and 2), stencil is tested, and the stencil
+    /// test or an operation reads a reference value (not both faces ALWAYS with every operation KEEP).
     pub const STENCIL_EXPORT_UNSUPPORTED: &str = "stencil_export_unsupported";
     /// A render target larger than 16384 or of no size.
     pub const TARGET_SIZE: &str = "target_size";
@@ -200,7 +201,11 @@ fn depth_of(regs: &Regs) -> Result<(Option<DepthTarget>, DsFacts), &'static str>
     if !(facts.z_test || facts.s_test || facts.z_write || facts.s_write) {
         return Ok((None, facts));
     }
-    if facts.s_test && ctx(regs, 0x2880C) & 6 != 0 {
+    // The exported test and op values reach a result only through the stencil test and its operations. With both faces
+    // comparing ALWAYS and every operation KEEP (`stencil_consumed` false, the same case the native part proves), neither value
+    // is read and the stencil planes and the test outcome are those of the game's words whatever the shader exports.
+    // Otherwise the draw is refused: the NVIDIA device has no VK_EXT_shader_stencil_export, and the translation ignores the export.
+    if facts.s_test && ctx(regs, 0x2880C) & 6 != 0 && stencil_consumed(ctx(regs, 0x28800), ctx(regs, 0x2842C)) {
         return Err(refusal::STENCIL_EXPORT_UNSUPPORTED);
     }
     let size = ctx(regs, 0x2801C);
@@ -393,7 +398,23 @@ mod tests {
         set(&mut r, 0x28800, 1);
         set(&mut r, 0x2880C, 2);
         assert_eq!(decode(&r, sel(&r)), Err(refusal::STENCIL_EXPORT_UNSUPPORTED));
+        // Op value export, front face EQUAL: still read.
+        set(&mut r, 0x2880C, 4);
+        set(&mut r, 0x28800, 1 | (2 << 8));
+        assert_eq!(decode(&r, sel(&r)), Err(refusal::STENCIL_EXPORT_UNSUPPORTED));
+        // Both faces ALWAYS and every operation KEEP: the exported values are never read, the draw is not refused.
+        set(&mut r, 0x2880C, 6);
+        set(&mut r, 0x28800, 1 | (1 << 7) | (7 << 8) | (7 << 20));
+        assert!(decode(&r, sel(&r)).is_ok());
+        // The same with one operation REPLACE_TEST: read again.
+        set(&mut r, 0x2842C, 3 << 4);
+        assert_eq!(decode(&r, sel(&r)), Err(refusal::STENCIL_EXPORT_UNSUPPORTED));
+        set(&mut r, 0x2842C, 0);
+        // Back face off: the back face's function field is not the front's, so the proof does not hold.
+        set(&mut r, 0x28800, 1 | (7 << 8) | (7 << 20));
+        assert_eq!(decode(&r, sel(&r)), Err(refusal::STENCIL_EXPORT_UNSUPPORTED));
         set(&mut r, 0x2880C, 0);
+        set(&mut r, 0x28800, 1);
         set(&mut r, 0x28BE0, 2);
         assert_eq!(decode(&r, sel(&r)), Err(refusal::MSAA_UNSUPPORTED));
     }

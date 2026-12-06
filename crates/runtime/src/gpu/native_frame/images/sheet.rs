@@ -502,7 +502,7 @@ fn run(dir: &Path, frame: usize, out: &Path) -> Result<(), String> {
         target_errs.dedup();
         refused.extend(target_errs);
         for (words, at, uses) in &found.textures {
-            let spec: Result<TextureSpec, &'static str> = texture_spec_with(words, true);
+            let spec: Result<TextureSpec, &'static str> = texture_spec_with(words, true, Default::default());
             match images.texture(&mut io, words, false) {
                 Ok(s) => {
                     let spec = spec.as_ref().unwrap();

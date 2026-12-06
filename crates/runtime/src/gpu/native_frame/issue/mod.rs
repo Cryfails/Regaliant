@@ -192,6 +192,8 @@ pub fn run(host: &Arc<FileHost>, frame: usize, consumers: Consumers) -> Result<I
         }
         // Everything recorded is on the card before the arena goes.
         w.rec.submit_wait().map_err(|e| format!("final submit: {e}"))?;
+        let World { dispatch, holes, .. } = &mut *w;
+        dispatch.segment_end(holes);
     }
     let (holes, draws, dispatches, submits, barriers) = {
         let w = sh.world();

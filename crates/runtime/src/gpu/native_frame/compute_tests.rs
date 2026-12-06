@@ -811,6 +811,8 @@ mod seam_consumer {
     struct GpuLog {
         blocks: Vec<Vec<u32>>,
         runs: Vec<(Vec<Desc>, Launch)>,
+        /// What the next `watchdog_take` finds.
+        trip: Option<(u32, u64)>,
     }
 
     struct FakeGpu(Arc<Mutex<GpuLog>>);
@@ -829,6 +831,9 @@ mod seam_consumer {
         }
         fn watchdog(&mut self, _cb: vk::CommandBuffer) -> Result<vk::Buffer, &'static str> {
             Ok(vk::Buffer::from_raw(60))
+        }
+        fn watchdog_take(&mut self) -> Option<(u32, u64)> {
+            self.0.lock().trip.take()
         }
         fn dispatch(&mut self, _cb: vk::CommandBuffer, _object: &ComputeObject, descs: &[Desc], launch: Launch) {
             self.0.lock().runs.push((descs.to_vec(), launch));
@@ -868,8 +873,12 @@ mod seam_consumer {
 
     impl Rig {
         fn dispatch(&mut self, d: &DispatchPacket, program: u64, regs: &Regs) -> Verdict {
+            self.dispatch_at(&at(), d, program, regs)
+        }
+
+        fn dispatch_at(&mut self, at: &At, d: &DispatchPacket, program: u64, regs: &Regs) -> Verdict {
             let mut cx = Ctx { io: Io { arena: &self.arena, rec: &mut self.rec, holes: &mut self.holes }, images: &mut self.images, shaders: &self.store };
-            self.c.dispatch(&at(), d, program, regs, &mut cx)
+            self.c.dispatch(at, d, program, regs, &mut cx)
         }
     }
 
@@ -971,18 +980,81 @@ mod seam_consumer {
     }
 
     #[test]
-    fn a_descriptor_an_earlier_dispatch_wrote_is_not_the_cpus_to_read() {
+    fn a_descriptor_an_earlier_dispatch_wrote_is_asked_of_the_walk_and_read_once_it_is_in_the_cpu_view() {
         let mut t = rig(vec![]);
         // The writer's V# covers the reader's table.
         let v = t.dispatch(&direct_packet([4, 1, 1], 0), hash_of(&WRITER), &regs_for(WRITER_AT, TABLE + 0x800));
         assert_eq!(v, Verdict::Done, "{:?}", t.holes.0);
         assert_eq!(t.rec.log, vec!["buffer 0x1000+0x100 Write".to_string()]);
+        assert!(t.c.take_wants().is_empty(), "a write asks for nothing");
+        // The reader skips without a hole and asks for the table.
         let v = t.dispatch(&direct_packet([4, 1, 1], 0), hash_of(&READER), &regs_for(READER_AT, TABLE));
         assert_eq!(v, Verdict::Skip(refusal::DESC_BLOCK_GPU_WRITTEN));
-        assert_eq!(t.holes.0[0].name, refusal::DESC_BLOCK_GPU_WRITTEN);
-        // A new frame forgets what was written.
+        assert!(t.holes.0.is_empty(), "{:?}", t.holes.0);
+        assert_eq!(t.c.take_wants(), vec![GuestRange { base: TABLE, len: 0x100 }]);
+        assert!(t.c.take_wants().is_empty(), "taken once");
+        // The walk put the device's bytes in the CPU view; the same command is called again.
+        put(&mut t.arena.bytes, TABLE + 0x10, &[0x5678]);
+        let v = t.dispatch(&direct_packet([4, 1, 1], 0), hash_of(&READER), &regs_for(READER_AT, TABLE));
+        assert_eq!(v, Verdict::Done, "{:?}", t.holes.0);
+        assert!(t.holes.0.is_empty());
+        assert_eq!(t.gpu.lock().blocks.last().unwrap()[36], 0x5678);
+        // Another writer dispatch makes the table stale again: the reader asks again.
+        assert_eq!(t.dispatch(&direct_packet([4, 1, 1], 0), hash_of(&WRITER), &regs_for(WRITER_AT, TABLE + 0x800)), Verdict::Done);
+        let v = t.dispatch(&direct_packet([4, 1, 1], 0), hash_of(&READER), &regs_for(READER_AT, TABLE));
+        assert_eq!(v, Verdict::Skip(refusal::DESC_BLOCK_GPU_WRITTEN));
+        assert_eq!(t.c.take_wants(), vec![GuestRange { base: TABLE, len: 0x100 }]);
+        assert!(t.holes.0.is_empty());
+        // A new frame forgets what was written and what was asked.
         t.c.new_frame();
         assert_eq!(t.dispatch(&direct_packet([4, 1, 1], 0), hash_of(&READER), &regs_for(READER_AT, TABLE)), Verdict::Done);
+    }
+
+    /// An arena whose bytes in `stale` the walk keeps refusing (the walk's own `Written` set, which a read back
+    /// would have cleared).
+    struct StaleArena {
+        run: OneRun,
+        stale: GuestRange,
+    }
+
+    impl Arena for StaleArena {
+        fn locate(&self, r: GuestRange) -> Result<BufRef, &'static str> {
+            self.run.locate(r)
+        }
+        fn read(&self, r: GuestRange, out: &mut [u8]) -> Result<(), &'static str> {
+            if r.base < self.stale.base + self.stale.len && self.stale.base < r.base + r.len {
+                return Err(refusal::DESC_BLOCK_GPU_WRITTEN);
+            }
+            self.run.read(r, out)
+        }
+        fn save_hole(&self, r: GuestRange) -> Option<&str> {
+            self.run.save_hole(r)
+        }
+    }
+
+    #[test]
+    fn asking_the_same_word_twice_names_the_hole() {
+        let mut t = rig(vec![]);
+        let arena = StaleArena { run: memory(vec![]), stale: GuestRange { base: TABLE + 8, len: 8 } };
+        let d = direct_packet([1, 1, 1], 0);
+        let regs = regs_for(READER_AT, TABLE);
+        let call = |t: &mut Rig, at: &At| {
+            let mut cx = Ctx { io: Io { arena: &arena, rec: &mut t.rec, holes: &mut t.holes }, images: &mut t.images, shaders: &t.store };
+            t.c.dispatch(at, &d, hash_of(&READER), &regs, &mut cx)
+        };
+        // The word is the walk's to refuse, and no dispatch of the frame wrote it: asked as one dword.
+        assert_eq!(call(&mut t, &at()), Verdict::Skip(refusal::DESC_BLOCK_GPU_WRITTEN));
+        assert!(t.holes.0.is_empty());
+        assert_eq!(t.c.take_wants(), vec![GuestRange { base: TABLE + 8, len: 4 }]);
+        // The walk could not put it in the CPU view: the same word again is the hole, and nothing more is asked.
+        assert_eq!(call(&mut t, &at()), Verdict::Skip(refusal::DESC_BLOCK_GPU_WRITTEN));
+        assert_eq!(t.holes.0.len(), 1);
+        assert_eq!((t.holes.0[0].name.as_str(), t.holes.0[0].addr), (refusal::DESC_BLOCK_GPU_WRITTEN, TABLE + 8));
+        assert!(t.c.take_wants().is_empty());
+        // Another command may ask for it again.
+        assert_eq!(call(&mut t, &At { seq: at().seq + 1, ..at() }), Verdict::Skip(refusal::DESC_BLOCK_GPU_WRITTEN));
+        assert_eq!(t.holes.0.len(), 1);
+        assert_eq!(t.c.take_wants().len(), 1);
     }
 
     #[test]
@@ -1003,14 +1075,86 @@ mod seam_consumer {
         assert_eq!(t.dispatch(&indirect, p, &regs_for(READER_AT, TABLE)), Verdict::Done);
         assert_eq!(t.rec.log, vec!["buffer 0x2000+0x40 Read".to_string(), "buffer 0x3000+0xc Indirect".to_string()]);
         assert_eq!(t.gpu.lock().runs[0].1, Launch::Indirect { buffer: vk::Buffer::null(), offset: 0x3000 });
-        // A start offset cannot be an indirect dispatch: the arguments are read back, the groups counted from the start.
+        // A start offset cannot be an indirect dispatch: the arguments are read as guest words, the groups counted
+        // from the start. Nothing is read back by the consumer.
         t.rec.log.clear();
-        t.rec.back = [8, 1, 1];
+        put(&mut t.arena.bytes, ARGS, &[8, 1, 1]);
         let mut r = regs_for(READER_AT, TABLE);
         r.set(Space::Sh, REG_START_X, 2);
         assert_eq!(t.dispatch(&indirect, p, &r), Verdict::Done);
-        assert_eq!(t.rec.log[0], "read_back 0x3000+0xc");
+        assert!(!t.rec.log.iter().any(|l| l.starts_with("read_back")), "{:?}", t.rec.log);
         assert_eq!(t.gpu.lock().runs[1].1, Launch::Base { start: [2, 0, 0], count: [6, 1, 1] });
+        // Thread dimensions the same way.
+        put(&mut t.arena.bytes, ARGS, &[100, 3, 1]);
+        let d = DispatchPacket { initiator: INITIATOR_USE_THREAD_DIMENSIONS, ..indirect };
+        assert_eq!(t.dispatch(&d, p, &regs_for(READER_AT, TABLE)), Verdict::Done);
+        assert_eq!(t.gpu.lock().runs[2].1, Launch::Direct([2, 3, 1]));
+    }
+
+    #[test]
+    fn indirect_arguments_in_a_save_hole_or_a_shaders_write_are_not_read() {
+        let indirect = DispatchPacket { groups: None, indirect: Some(GuestRange { base: ARGS, len: 12 }), initiator: INITIATOR_USE_THREAD_DIMENSIONS, predicated: false };
+        let p = hash_of(&READER);
+        // A save hole: named by its kind, nothing recorded.
+        let mut t = rig(vec![(GuestRange { base: ARGS + 4, len: 4 }, "cpu_write_during_frame".into())]);
+        assert_eq!(t.dispatch(&indirect, p, &regs_for(READER_AT, TABLE)), Verdict::Skip(refusal::DESC_NOT_PROVEN));
+        assert_eq!((t.holes.0[0].name.as_str(), t.holes.0[0].addr), ("cpu_write_during_frame", ARGS + 4));
+        assert!(t.gpu.lock().runs.is_empty());
+        // Written by an earlier dispatch: asked of the walk (the writer's V# covers the arguments).
+        let mut t = rig(vec![]);
+        put(&mut t.arena.bytes, TABLE + 0x800, &vsharp(ARGS, 0x40));
+        assert_eq!(t.dispatch(&direct_packet([1, 1, 1], 0), hash_of(&WRITER), &regs_for(WRITER_AT, TABLE + 0x800)), Verdict::Done);
+        assert_eq!(t.dispatch(&indirect, p, &regs_for(READER_AT, TABLE)), Verdict::Skip(refusal::DESC_BLOCK_GPU_WRITTEN));
+        assert!(t.holes.0.is_empty());
+        assert_eq!(t.c.take_wants(), vec![GuestRange { base: ARGS, len: 0x40 }]);
+    }
+
+    #[test]
+    fn the_compute_consumer_does_not_read_back() {
+        let src = include_str!("compute.rs");
+        assert!(!src.contains(".read_back("), "a consumer asks the walk or names a hole");
+    }
+
+    fn watchdog_rig() -> (Rig, u64) {
+        let mut t = rig(vec![]);
+        let p = hash_of(&READER);
+        let mut s = Slots::default();
+        s.0.insert(p, ComputeSlots { sgpr: 0, res: vec![slot(0, 1, raw_buffer())], watchdog: Some(7) });
+        t.c = SeamCompute::new(Arc::new(s), Box::new(FakeGpu(t.gpu.clone())));
+        (t, p)
+    }
+
+    #[test]
+    fn a_watchdog_trip_names_a_hole_at_every_dispatch_of_a_program_with_one() {
+        let (mut t, p) = watchdog_rig();
+        let (a1, a2) = (At { seq: 1, ..at() }, At { seq: 2, ..at() });
+        for a in [&a1, &a2] {
+            assert_eq!(t.dispatch_at(a, &direct_packet([1, 1, 1], 0), p, &regs_for(READER_AT, TABLE)), Verdict::Done);
+        }
+        t.gpu.lock().trip = Some((3, READER_AT));
+        t.c.segment_end(&mut t.holes);
+        assert_eq!(t.holes.0.len(), 2);
+        for (h, a) in t.holes.0.iter().zip([&a1, &a2]) {
+            assert_eq!((h.name.as_str(), h.addr, h.at), (refusal::WATCHDOG_STOPPED, READER_AT, Some(*a)));
+        }
+        // The list was emptied: the next segment end names nothing.
+        t.gpu.lock().trip = Some((1, READER_AT));
+        t.c.segment_end(&mut t.holes);
+        assert_eq!(t.holes.0.len(), 3, "a trip with no dispatch in the list is one hole at the address");
+        assert_eq!((t.holes.0[2].name.as_str(), t.holes.0[2].addr, t.holes.0[2].at), (refusal::WATCHDOG_STOPPED, READER_AT, None));
+    }
+
+    #[test]
+    fn no_watchdog_trip_names_nothing() {
+        let (mut t, p) = watchdog_rig();
+        assert_eq!(t.dispatch(&direct_packet([1, 1, 1], 0), p, &regs_for(READER_AT, TABLE)), Verdict::Done);
+        t.c.segment_end(&mut t.holes);
+        assert!(t.holes.0.is_empty());
+        // The dispatch is not blamed for a trip a later segment finds: it was checked at the segment before.
+        t.gpu.lock().trip = Some((1, 0x77));
+        t.c.segment_end(&mut t.holes);
+        assert_eq!(t.holes.0.len(), 1);
+        assert_eq!((t.holes.0[0].addr, t.holes.0[0].at), (0x77, None));
     }
 
     #[test]

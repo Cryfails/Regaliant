@@ -198,7 +198,14 @@ impl VkRecorder {
     pub fn submit_wait(&mut self) -> Result<(), &'static str> {
         self.begin();
         let c = ctx();
+        // What shaders wrote to host memory (a consumer's scratch buffer) is visible to the CPU after the fence.
+        let mb = [vk::MemoryBarrier2::default()
+            .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+            .src_access_mask(vk::AccessFlags2::MEMORY_WRITE)
+            .dst_stage_mask(vk::PipelineStageFlags2::HOST)
+            .dst_access_mask(vk::AccessFlags2::HOST_READ)];
         unsafe {
+            c.device.cmd_pipeline_barrier2(self.cmd, &vk::DependencyInfo::default().memory_barriers(&mb));
             if let Err(e) = c.device.end_command_buffer(self.cmd) {
                 crate::error!("native issue: vkEndCommandBuffer: {e}");
                 return Err("vk_end_failed");

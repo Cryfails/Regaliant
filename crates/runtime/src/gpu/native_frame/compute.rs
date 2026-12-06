@@ -97,6 +97,9 @@ pub mod refusal {
     pub const SGPR_BLOCK_TOO_LARGE: &str = "sgpr_block_too_large";
     /// The per-frame ring of SGPR blocks is full.
     pub const SGPR_RING_FULL: &str = "sgpr_ring_full";
+    /// The loop watchdog stopped an invocation of the program (its results are wrong); named at the segment end
+    /// that found the record, once for each dispatch of the program recorded since the last one.
+    pub const WATCHDOG_STOPPED: &str = "loop_watchdog_stopped";
 }
 
 /// The detail of a refusal name that has none.
@@ -758,7 +761,8 @@ impl ComputeConsumer {
 // What only the lowering knows (the descriptor binding of each resource and the specialization it was lowered
 // with) comes through `ComputeSlotSource`, which lane F's store implements next to `ComputeStore`.
 
-use super::issue::seam::{Arena, BufRef, Ctx, DispatchConsumer, Hole, Surface, Use, hole};
+use super::issue::arena::RangeSet;
+use super::issue::seam::{Arena, BufRef, Ctx, DispatchConsumer, Hole, HoleSink, Surface, Use, hole};
 use crate::gpu::desc::{Tsharp, Vsharp};
 use rdna::analysis::{Plan, Prov, Ptr, ResKind};
 use rdna::translate::{self as tr, ImageDim, NumClass, ResSpec};
@@ -770,6 +774,10 @@ pub const LAYOUT_WRITE: vk::ImageLayout = vk::ImageLayout::GENERAL;
 
 /// An unbounded base pointer is bound as far as the arena holds bytes behind it, at most this many.
 pub const UNBOUNDED_MAX: u64 = 256 << 20;
+/// The most ranges a consumer asks the walk to read back for one dispatch.
+pub const MAX_ASKS: usize = 16;
+/// The largest range one ask names: the 1 MiB window of the refused word.
+pub const READ_BACK_MAX: u64 = 1 << 20;
 /// The words of the SGPR block a uniform binding holds (`translate::SGPR_UBO_MAX_DWORDS`).
 const SGPR_BLOCK_MAX: u32 = tr::SGPR_UBO_MAX_DWORDS;
 /// The per-frame ring the SGPR blocks are copied into (one block per dispatch, 256-byte aligned).
@@ -830,9 +838,14 @@ pub trait CsGpu {
     /// Copies `words` into the frame's SGPR ring, ordered before the next dispatch; the block's buffer and offset.
     fn upload(&mut self, cb: vk::CommandBuffer, words: &[u32]) -> Result<(vk::Buffer, u64), &'static str>;
     /// The scratch buffer a program's loop watchdog binding is given (`rdna::translate::WATCHDOG_DWORDS` words, zeroed
-    /// when first made). Its contents are not read: a stopped invocation is not reported by native yet.
+    /// when first made).
     fn watchdog(&mut self, _cb: vk::CommandBuffer) -> Result<vk::Buffer, &'static str> {
         Err(refusal::WATCHDOG_UNAVAILABLE)
+    }
+    /// At a segment end (everything recorded is done): the watchdog's record if an invocation was stopped, as
+    /// (invocations stopped, the address of the last stopped program), and the scratch zeroed again. None: no trip.
+    fn watchdog_take(&mut self) -> Option<(u32, u64)> {
+        None
     }
     /// Binds the object, pushes the descriptors and dispatches.
     fn dispatch(&mut self, cb: vk::CommandBuffer, object: &ComputeObject, descs: &[Desc], launch: Launch);
@@ -875,6 +888,8 @@ impl Why {
 struct Guest<'a> {
     arena: &'a dyn Arena,
     written: &'a [GuestRange],
+    /// What dispatches wrote that the CPU view has not been given yet (read back by the walk when asked).
+    stale: &'a RangeSet,
 }
 
 fn overlaps(a: GuestRange, b: GuestRange) -> bool {
@@ -898,11 +913,14 @@ fn covered(written: &[GuestRange], r: GuestRange) -> bool {
 impl Guest<'_> {
     fn word(&self, addr: u64) -> Result<u32, Why> {
         let r = GuestRange { base: addr, len: 4 };
-        if self.written.iter().any(|w| overlaps(*w, r)) {
+        if self.stale.overlaps(addr, addr + 4) {
             return Err(Why::at(refusal::DESC_BLOCK_GPU_WRITTEN, addr));
         }
-        if let Some(kind) = self.arena.save_hole(r) {
-            return Err(Why::named(refusal::DESC_NOT_PROVEN, kind, addr));
+        // A word a dispatch wrote and the walk read back is the device's, whatever the save says of the frame start.
+        if !covered(self.written, r) {
+            if let Some(kind) = self.arena.save_hole(r) {
+                return Err(Why::named(refusal::DESC_NOT_PROVEN, kind, addr));
+            }
         }
         let mut b = [0u8; 4];
         self.arena.read(r, &mut b).map_err(|n| Why::at(n, addr))?;
@@ -968,8 +986,18 @@ pub struct SeamCompute {
     slots: Arc<dyn ComputeSlotSource>,
     gpu: Box<dyn CsGpu>,
     facts: HashMap<(u64, u64, u32), Facts>,
-    /// Guest ranges the frame's dispatches wrote so far (their bytes are not the CPU's to read).
+    /// Guest ranges the frame's dispatches wrote so far.
     written: Vec<GuestRange>,
+    /// The part of `written` the CPU view does not hold yet (its bytes are not the CPU's to read until asked for).
+    stale: RangeSet,
+    /// Ranges asked of the walk by the last call, for `take_wants`.
+    wants: Vec<GuestRange>,
+    /// The command the asks below belong to.
+    asking: Option<At>,
+    /// The refused addresses already asked for in that command.
+    asked: Vec<u64>,
+    /// Dispatches recorded with a loop watchdog since the last segment end: (command, program address).
+    watchdogs: Vec<(At, u64)>,
 }
 
 /// Program words are read in these sizes, the smallest first: a program ends at its own s_endpgm.
@@ -977,7 +1005,7 @@ const CODE_READS: [u64; 5] = [512, 2048, 8192, 32768, 131072];
 
 impl SeamCompute {
     pub fn new(slots: Arc<dyn ComputeSlotSource>, gpu: Box<dyn CsGpu>) -> SeamCompute {
-        SeamCompute { slots, gpu, facts: HashMap::new(), written: Vec::new() }
+        SeamCompute { slots, gpu, facts: HashMap::new(), written: Vec::new(), stale: RangeSet::default(), wants: Vec::new(), asking: None, asked: Vec::new(), watchdogs: Vec::new() }
     }
 
     /// On the process's Vulkan device.
@@ -988,6 +1016,11 @@ impl SeamCompute {
     /// A new frame: nothing was written yet; the SGPR ring starts over.
     pub fn new_frame(&mut self) {
         self.written.clear();
+        self.stale = RangeSet::default();
+        self.wants.clear();
+        self.asking = None;
+        self.asked.clear();
+        self.watchdogs.clear();
         self.gpu.reset();
     }
 
@@ -1092,7 +1125,8 @@ impl SeamCompute {
         }
 
         // The launch: direct groups, or the arguments. Arguments the device cannot use as they are (thread
-        // dimensions, a start offset) are read back after everything recorded so far is done.
+        // dimensions, a start offset) are read as guest words: the CPU view, or what the walk read back of a
+        // range a shader wrote.
         let start = [regs.get(Space::Sh, REG_START_X), regs.get(Space::Sh, REG_START_X + 1), regs.get(Space::Sh, REG_START_X + 2)];
         let thread_dims = d.initiator & INITIATOR_USE_THREAD_DIMENSIONS != 0;
         let mut args: Option<BufRef> = None;
@@ -1101,10 +1135,8 @@ impl SeamCompute {
             (None, Some(r)) => {
                 let buf = cx.io.arena.locate(r).map_err(|n| Why::named(refusal::BUFFER_UNRESOLVED, n, r.base))?;
                 if thread_dims || start != [0, 0, 0] {
-                    let mut raw = [0u8; 12];
-                    cx.io.rec.read_back(BufRef { len: 12, ..buf }, &mut raw).map_err(|n| Why::named(refusal::BUFFER_UNRESOLVED, n, r.base))?;
-                    let w = |i: usize| u32::from_le_bytes([raw[4 * i], raw[4 * i + 1], raw[4 * i + 2], raw[4 * i + 3]]);
-                    [w(0), w(1), w(2)]
+                    let g = Guest { arena: cx.io.arena, written: &self.written, stale: &self.stale };
+                    [g.word(r.base)?, g.word(r.base + 4)?, g.word(r.base + 8)?]
                 } else {
                     args = Some(BufRef { len: 12, ..buf });
                     [0; 3]
@@ -1149,7 +1181,7 @@ impl SeamCompute {
             return Err(Why::new(refusal::SGPR_BLOCK_TOO_LARGE));
         }
         let user: Vec<u32> = (0..user_sgprs).map(|i| regs.get(Space::Sh, REG_USER_DATA + i)).collect();
-        let guest = Guest { arena: cx.io.arena, written: &self.written };
+        let guest = Guest { arena: cx.io.arena, written: &self.written, stale: &self.stale };
 
         // The SGPR block: user data, scalar loads the CPU resolves, resource info, the program's address.
         let mut block = vec![0u32; (block_dwords as usize).next_multiple_of(4).max(tr::SGPR_DATA_USER as usize)];
@@ -1291,27 +1323,83 @@ impl SeamCompute {
             if let Bound::Buffer { placed, written: true, .. } = b {
                 if placed.range.len > 0 {
                     self.written.push(placed.range);
+                    self.stale.add(placed.range.base, placed.range.base + placed.range.len);
                 }
             }
+        }
+        if slots.watchdog.is_some() {
+            self.watchdogs.push((*at, code_base));
         }
         Ok(())
     }
 }
 
+impl SeamCompute {
+    /// A descriptor or argument word a dispatch (or a draw) wrote: the range to ask the walk to read back, if this
+    /// word was not asked for in this command yet and the command has asks left. The asked part is then no longer
+    /// stale here (the walk puts the device's bytes in the CPU view, or the dispatch is refused again by name).
+    fn ask_for(&mut self, why: &Why) -> Option<GuestRange> {
+        if why.verdict != refusal::DESC_BLOCK_GPU_WRITTEN || self.asked.len() >= MAX_ASKS {
+            return None;
+        }
+        let a = why.addr?;
+        if self.asked.contains(&a) {
+            return None;
+        }
+        let window = a & !(READ_BACK_MAX - 1);
+        let (lo, hi) = match self.stale.span_at(a) {
+            Some((s, e)) => (s.max(window), e.min(window + READ_BACK_MAX)),
+            None => (a, a + 4),
+        };
+        self.stale.remove(lo, hi);
+        self.asked.push(a);
+        let ask = GuestRange { base: lo, len: hi - lo };
+        self.wants.push(ask);
+        Some(ask)
+    }
+}
+
 impl DispatchConsumer for SeamCompute {
     fn dispatch(&mut self, at: &At, d: &DispatchPacket, program: u64, regs: &Regs, cx: &mut Ctx<'_>) -> Verdict {
+        if self.asking != Some(*at) {
+            self.asking = Some(*at);
+            self.asked.clear();
+        }
         let mut notes = Vec::new();
         match self.run(at, d, program, regs, cx, &mut notes) {
             Ok(()) => {
+                self.asked.clear();
                 for h in notes {
                     cx.io.holes.hole(h);
                 }
                 Verdict::Done
             }
             Err(why) => {
+                // Asking names no hole for this call: the walk calls again once the range is in the CPU view.
+                if self.ask_for(&why).is_some() {
+                    return why.verdict();
+                }
                 cx.io.holes.hole(Hole { name: why.hole.clone(), addr: why.addr.unwrap_or(at.packet), at: Some(*at), area: None });
                 why.verdict()
             }
+        }
+    }
+
+    fn take_wants(&mut self) -> Vec<GuestRange> {
+        std::mem::take(&mut self.wants)
+    }
+
+    /// Everything recorded is done: the loop watchdog's record, if an invocation was stopped, names a hole at every
+    /// dispatch of a program with a watchdog since the last segment end (the record keeps only the last program).
+    fn segment_end(&mut self, h: &mut dyn HoleSink) {
+        let tripped = self.gpu.watchdog_take();
+        let list = std::mem::take(&mut self.watchdogs);
+        let Some((_, addr)) = tripped else { return };
+        if list.is_empty() {
+            h.hole(Hole::new(refusal::WATCHDOG_STOPPED, addr));
+        }
+        for (at, base) in list {
+            h.hole(Hole { name: refusal::WATCHDOG_STOPPED.to_string(), addr: base, at: Some(at), area: None });
         }
     }
 }
@@ -1326,7 +1414,8 @@ pub struct VkGpu {
     shaders: ash::ext::shader_object::Device,
     ring: Option<(vk::Buffer, vk::DeviceMemory)>,
     at: u64,
-    scratch: Option<(vk::Buffer, vk::DeviceMemory)>,
+    /// The loop watchdog's scratch: host memory, read at a segment end (`watchdog_take`).
+    scratch: Option<(vk::Buffer, vk::DeviceMemory, *mut u32)>,
 }
 
 impl VkGpu {
@@ -1369,7 +1458,7 @@ impl Default for VkGpu {
 
 impl Drop for VkGpu {
     fn drop(&mut self) {
-        for (b, m) in [self.ring.take(), self.scratch.take()].into_iter().flatten() {
+        for (b, m) in [self.ring.take(), self.scratch.take().map(|(b, m, _)| (b, m))].into_iter().flatten() {
             let c = crate::gpu::vk::ctx();
             unsafe {
                 c.device.destroy_buffer(b, None);
@@ -1406,29 +1495,33 @@ impl CsGpu for VkGpu {
         Ok((buffer, at))
     }
 
-    fn watchdog(&mut self, cb: vk::CommandBuffer) -> Result<vk::Buffer, &'static str> {
-        if let Some((b, _)) = self.scratch {
+    fn watchdog(&mut self, _cb: vk::CommandBuffer) -> Result<vk::Buffer, &'static str> {
+        if let Some((b, _, _)) = self.scratch {
             return Ok(b);
         }
         let c = crate::gpu::vk::ctx();
         let bytes = u64::from(tr::WATCHDOG_DWORDS) * 4;
+        // Host memory, zeroed by the CPU before any command that uses it is submitted: no command, no barrier.
+        let (buffer, memory, ptr) = c.host_buffer(bytes, vk::BufferUsageFlags::STORAGE_BUFFER).map_err(|_| refusal::WATCHDOG_UNAVAILABLE)?;
+        unsafe { std::ptr::write_bytes(ptr, 0, bytes as usize) };
+        self.scratch = Some((buffer, memory, ptr.cast::<u32>()));
+        Ok(buffer)
+    }
+
+    /// One volatile read of word 0 per segment end; on a trip also words 1 and 2 (the program's address), then the
+    /// whole record is zeroed again (no GPU work is in flight at a segment end).
+    fn watchdog_take(&mut self) -> Option<(u32, u64)> {
+        let (_, _, p) = self.scratch?;
         unsafe {
-            let info = vk::BufferCreateInfo::default().size(bytes).usage(vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST);
-            let buffer = c.device.create_buffer(&info, None).map_err(|_| refusal::WATCHDOG_UNAVAILABLE)?;
-            let Ok(memory) = c.alloc_buffer_mem(c.device.get_buffer_memory_requirements(buffer), vk::MemoryPropertyFlags::DEVICE_LOCAL) else {
-                c.device.destroy_buffer(buffer, None);
-                return Err(refusal::WATCHDOG_UNAVAILABLE);
-            };
-            if c.device.bind_buffer_memory(buffer, memory, 0).is_err() {
-                c.device.destroy_buffer(buffer, None);
-                c.device.free_memory(memory, None);
-                return Err(refusal::WATCHDOG_UNAVAILABLE);
+            let n = std::ptr::read_volatile(p);
+            if n == 0 {
+                return None;
             }
-            c.device.cmd_fill_buffer(cb, buffer, 0, bytes, 0);
-            let barrier = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::TRANSFER_WRITE).dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE);
-            c.device.cmd_pipeline_barrier(cb, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::COMPUTE_SHADER, vk::DependencyFlags::empty(), &[barrier], &[], &[]);
-            self.scratch = Some((buffer, memory));
-            Ok(buffer)
+            let addr = u64::from(std::ptr::read_volatile(p.add(1))) | u64::from(std::ptr::read_volatile(p.add(2))) << 32;
+            for i in 0..tr::WATCHDOG_DWORDS as usize {
+                std::ptr::write_volatile(p.add(i), 0);
+            }
+            Some((n, addr))
         }
     }
 

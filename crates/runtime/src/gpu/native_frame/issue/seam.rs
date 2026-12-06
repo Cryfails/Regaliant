@@ -19,7 +19,8 @@
 //! 4. At a CP write packet (WRITE_DATA, COPY_DATA, DMA_DATA, a label): [`DrawConsumer::close`], then the
 //!    recorder's CP op at that point of the stream.
 //! 5. At each draw: [`DrawConsumer::draw`]. At each dispatch: [`DrawConsumer::close`], then
-//!    [`DispatchConsumer::dispatch`] (its program is known as in `compute.rs`).
+//!    [`DispatchConsumer::dispatch`] (its program is known as in `compute.rs`); a consumer's asked ranges are read
+//!    back into the CPU view, then it is called again.
 //! 6. Frame end: [`DrawConsumer::close`]; the display buffer's surface from [`ImageStore::written`], read back,
 //!    converted by the display format word of meta.txt (else the hole [`hole::DISPLAY_TRANSFER`]); the holes are
 //!    written.
@@ -154,6 +155,11 @@ pub enum Use {
 }
 
 /// Lane A: records the frame's work into one `VkQueue`, in walk order.
+///
+/// `buffer_use` and `image_use` order a command after earlier uses in this recorder only; earlier recorders are
+/// joined at submit. A consumer never keeps `cmd()` across calls; no consumer state outlives
+/// `DrawConsumer::close` except Send+Sync caches. `read_back` belongs to the walk, ends a segment, and consumers do
+/// not call it: they ask the walk ([`DispatchConsumer::take_wants`]) or name a hole.
 pub trait Recorder {
     /// The open command buffer; B and G record their commands into it. May change after a read back.
     fn cmd(&mut self) -> vk::CommandBuffer;
@@ -280,6 +286,17 @@ pub trait DrawConsumer {
 /// hash), with the seam's context. A skipped dispatch names its hole and returns the verdict for the rows.
 pub trait DispatchConsumer {
     fn dispatch(&mut self, at: &At, d: &DispatchPacket, program: u64, regs: &Regs, cx: &mut Ctx<'_>) -> Verdict;
+
+    /// The guest ranges the last `dispatch` call asks the walk to read back into the CPU view before it is called
+    /// again for the same command (the walk calls this after each call). A consumer that asks names no hole for
+    /// that call.
+    fn take_wants(&mut self) -> Vec<GuestRange> {
+        vec![]
+    }
+
+    /// The recorded work was submitted and its fence waited (a read back of the walk, the frame's end): what a
+    /// shader left in host-visible memory can be read, and a hole it implies is named here.
+    fn segment_end(&mut self, _h: &mut dyn HoleSink) {}
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -431,6 +448,14 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn a_consumer_that_does_not_ask_has_no_wants_and_ignores_segment_ends() {
+        let mut holes = HoleList::default();
+        assert!(Skipper.take_wants().is_empty());
+        Skipper.segment_end(&mut holes);
+        assert!(holes.0.is_empty());
     }
 
     #[test]

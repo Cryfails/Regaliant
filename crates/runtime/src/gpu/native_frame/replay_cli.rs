@@ -28,7 +28,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
-const USAGE_REPLAY: &str = "usage: dsport --native-replay <save dir> [--frame i] [--loop n] [--out <dir>] [--run-all] [--census [--a7 <folder>]] [--store-input <folder>] [--store <folder> --store-from <folder> | --shared <root|auto> [--keys <name>]]";
+const USAGE_REPLAY: &str = "usage: dsport --native-replay <save dir> [--frame i] [--loop n] [--out <dir>] [--run-all] [--dump-image <display | hexbase[:level][@layer]>]... [--census [--a7 <folder>]] [--store-input <folder>] [--store <folder> --store-from <folder> | --shared <root|auto> [--keys <name>]]";
 const USAGE_COMPARE: &str = "usage: dsport --native-compare <a.png> <b.png> [--out diff.png]";
 
 /// What the process sets before it brings Vulkan up here: no window, no error popups, no upscaler library.
@@ -67,6 +67,8 @@ pub struct ReplayArgs {
     /// `--run-all`: every command that can be recorded runs, on whatever the arena holds; one whose only refusals are about
     /// its input data runs tainted (`issue/taint.rs`). Test side only.
     pub run_all: bool,
+    /// `--dump-image <what>` (repeatable): the images written after each frame's final submit (`dump.rs`). Test side only.
+    pub dump: Vec<super::dump::DumpWhat>,
 }
 
 pub fn parse_replay_args(args: &[String]) -> Result<ReplayArgs, String> {
@@ -76,6 +78,7 @@ pub fn parse_replay_args(args: &[String]) -> Result<ReplayArgs, String> {
     let (mut census, mut a7, mut store_input, mut store, mut store_from) = (false, None, None, None, None);
     let (mut shared, mut keys) = (None, None);
     let mut run_all = false;
+    let mut dump = Vec::new();
     while let Some(a) = it.next() {
         let mut value = |what: &str| it.next().cloned().ok_or_else(|| format!("{a} needs {what}. {USAGE_REPLAY}"));
         match a.as_str() {
@@ -90,6 +93,7 @@ pub fn parse_replay_args(args: &[String]) -> Result<ReplayArgs, String> {
             "--shared" => shared = Some(value("a folder or auto")?),
             "--keys" => keys = Some(value("a save name")?),
             "--run-all" => run_all = true,
+            "--dump-image" => dump.push(super::dump::DumpWhat::parse(&value("display or a hex guest base")?).map_err(|e| format!("{e}. {USAGE_REPLAY}"))?),
             other => return Err(format!("unknown argument {other}. {USAGE_REPLAY}")),
         }
     }
@@ -104,7 +108,10 @@ pub fn parse_replay_args(args: &[String]) -> Result<ReplayArgs, String> {
     if run_all && (census || store_input.is_some()) {
         return Err(format!("--run-all goes with the draws, not with --census or --store-input. {USAGE_REPLAY}"));
     }
-    Ok(ReplayArgs { save, frame, loops, out, census, a7, store_input, store, shared, keys, run_all })
+    if !dump.is_empty() && (census || store_input.is_some()) {
+        return Err(format!("--dump-image goes with the draws, not with --census or --store-input. {USAGE_REPLAY}"));
+    }
+    Ok(ReplayArgs { save, frame, loops, out, census, a7, store_input, store, shared, keys, run_all, dump })
 }
 
 /// What one run of a frame made.
@@ -274,7 +281,11 @@ fn replay(a: &ReplayArgs) -> Result<(), String> {
     // from frame to frame (no `--frame`: every frame in order; `--frame i`: that one alone, as it always ran).
     let mut consumers = Consumers::not_drawn_yet();
     if draws {
-        consumers.images = Box::new(super::images::NativeImages::new());
+        let mut images = super::images::NativeImages::new();
+        if !a.dump.is_empty() {
+            images.log_writers();
+        }
+        consumers.images = Box::new(images);
         let mut lane = if shared.is_some() { super::draw::DrawLane::live_shared() } else { super::draw::DrawLane::live() }.map_err(|e| format!("draw lane: {e}"))?;
         lane.set_run_all(a.run_all);
         consumers.draw = Box::new(lane);
@@ -285,6 +296,9 @@ fn replay(a: &ReplayArgs) -> Result<(), String> {
     }
     let mut session = issue::Session::new(&host, &frames, consumers).map_err(|e| format!("native issue: {e}"))?;
     session.set_run_all(a.run_all);
+    if !a.dump.is_empty() {
+        session.set_dump(super::dump::DumpPlan { out: a.out.clone(), what: a.dump.clone() });
+    }
     // The old core's stage preparation reads the frame's code and descriptors from this process's memory: the frame's
     // blocks are mapped, and for the next frame only what differs is unmapped, mapped or copied.
     let mut map = super::census::FrameMap::new();
@@ -320,6 +334,9 @@ fn replay(a: &ReplayArgs) -> Result<(), String> {
             let report = a.out.join(format!("store-input-{i}.txt"));
             std::fs::write(&report, &text).map_err(|e| format!("{}: {e}", report.display()))?;
             println!("frame {i}: store input wrote {}", report.display());
+        }
+        for p in &native.dumped {
+            println!("frame {i}: dump wrote {}", p.display());
         }
         let (Some(png), Some(holes_png)) = (&native.native_png, &native.holes_png) else {
             println!("frame {i}: {}; wall {:.1} s; no native picture: the save names no display for this frame; wrote {} and {}", native.summary, frame_start.elapsed().as_secs_f64(), txt.display(), holes_txt.display());
@@ -674,7 +691,12 @@ mod tests {
     fn replay_args() {
         let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
         let a = parse_replay_args(&s(&["save", "--frame", "2", "--loop", "50", "--out", "o"])).unwrap();
-        assert_eq!(a, ReplayArgs { save: "save".into(), frame: Some(2), loops: 50, out: "o".into(), census: false, a7: None, store_input: None, store: None, shared: None, keys: None, run_all: false });
+        assert_eq!(a, ReplayArgs { save: "save".into(), frame: Some(2), loops: 50, out: "o".into(), census: false, a7: None, store_input: None, store: None, shared: None, keys: None, run_all: false, dump: Vec::new() });
+        let a = parse_replay_args(&s(&["save", "--dump-image", "display", "--dump-image", "0x2000:1@2"])).unwrap();
+        assert_eq!(a.dump, vec![super::super::dump::DumpWhat::Display, super::super::dump::DumpWhat::Image { base: 0x2000, level: 1, layer: 2 }]);
+        assert!(parse_replay_args(&s(&["save", "--dump-image"])).is_err());
+        assert!(parse_replay_args(&s(&["save", "--dump-image", "nope"])).is_err());
+        assert!(parse_replay_args(&s(&["save", "--dump-image", "display", "--census"])).is_err());
         assert!(parse_replay_args(&s(&["save", "--run-all"])).unwrap().run_all);
         assert!(parse_replay_args(&s(&["save", "--run-all", "--census"])).is_err());
         let a = parse_replay_args(&s(&["save"])).unwrap();

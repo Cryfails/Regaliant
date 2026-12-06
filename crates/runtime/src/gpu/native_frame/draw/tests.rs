@@ -44,7 +44,8 @@ impl DrawDevice for FakeDev {
     }
     fn begin_rendering(&mut self, cb: vk::CommandBuffer, v: &PassViews) {
         let colors: Vec<String> = v.colors.iter().map(|c| c.map_or("-".into(), |c| c.as_raw().to_string())).collect();
-        self.log.borrow_mut().push(format!("begin cb{} {}x{} colors[{}] depth {:?}", cb.as_raw(), v.area.0, v.area.1, colors.join(","), v.depth.map(|d| d.0.as_raw())));
+        let ro = if v.depth_read_only { " read_only" } else { "" };
+        self.log.borrow_mut().push(format!("begin cb{} {}x{} colors[{}] depth {:?}{ro}", cb.as_raw(), v.area.0, v.area.1, colors.join(","), v.depth.map(|d| d.0.as_raw())));
     }
     fn end_rendering(&mut self, cb: vk::CommandBuffer) {
         self.log.borrow_mut().push(format!("end cb{}", cb.as_raw()));
@@ -162,6 +163,8 @@ struct Imgs {
     log: Log,
     /// Textures that fail by this name.
     fail_texture: Option<&'static str>,
+    /// T# words 0 whose texture is a depth image (its depth plane, as the store's view of a depth target).
+    depth_words: Vec<u32>,
     /// What the lane told the store about writes: ("written" | "refused", base).
     writes: Vec<(&'static str, u64)>,
     /// The frame-start holes of targets: (base, name).
@@ -186,6 +189,9 @@ impl seam::ImageStore for Imgs {
         self.log.borrow_mut().push(format!("texture {:#x}", t[0]));
         if let Some(n) = self.fail_texture {
             return Err(n);
+        }
+        if self.depth_words.contains(&t[0]) {
+            return Ok(surface((t[0] as u64) << 8, vk::Format::D32_SFLOAT, vk::ImageAspectFlags::DEPTH));
         }
         Ok(surface((t[0] as u64) << 8, vk::Format::R8G8B8A8_UNORM, vk::ImageAspectFlags::COLOR))
     }
@@ -304,7 +310,7 @@ fn rig() -> Rig {
         arena: Spy { inner: OneRun { base: 0x10_0000, bytes: vec![0; 0x4000], save_holes: Vec::new() }, reads: Default::default(), gpu_written: Vec::new() },
         rec: Rec { cb, log: log.clone(), barrier: barrier.clone(), readback: None },
         holes: HoleList::default(),
-        imgs: Imgs { log, fail_texture: None, writes: Vec::new(), start: Vec::new(), unproven: Vec::new() },
+        imgs: Imgs { log, fail_texture: None, depth_words: Vec::new(), writes: Vec::new(), start: Vec::new(), unproven: Vec::new() },
         store: Store(Ok(program(vec![], true))),
         unrun: Unrun::default(),
         instance,
@@ -914,6 +920,109 @@ fn a_texture_that_is_the_draws_own_target_refuses() {
     // The texture's image is the colour target's: base 0x10d0980000 >> 8.
     script_textured(&mut r, 0x10d09800, 0x10_0100);
     assert_eq!(r.auto(&regs_with(0x10d0980000)), Verdict::Skip(refusal::TEXTURE_IS_TARGET));
+}
+
+/// `regs_with(base)` with a D32 depth target at DEPTH_BASE (3840x2160) tested with ZFUNC 3 and DB_DEPTH_CONTROL `dctl`;
+/// `stencil` binds the stencil aspect too, with a write mask and a stencil operation (so a set bit 0 of `dctl` writes it).
+const DEPTH_BASE: u64 = 0x1102590000;
+fn regs_with_depth(color: u64, dctl: u32, stencil: bool) -> Regs {
+    let mut r = regs_with(color);
+    set(&mut r, 0x28040, 3);
+    set(&mut r, 0x28044, stencil as u32);
+    set(&mut r, 0x2801C, ((2160 - 1) << 16) | (3840 - 1));
+    set(&mut r, 0x28048, (DEPTH_BASE >> 8) as u32);
+    set(&mut r, 0x28068, (DEPTH_BASE >> 40) as u32);
+    set(&mut r, 0x2804C, (0x1102790000u64 >> 8) as u32);
+    set(&mut r, 0x2806C, (0x1102790000u64 >> 40) as u32);
+    set(&mut r, 0x28430, 0x00FF_00FF);
+    set(&mut r, 0x28434, 0x00FF_00FF);
+    set(&mut r, 0x2842C, 0x11);
+    set(&mut r, 0x28800, dctl);
+    r
+}
+
+const DEPTH_WORD: u32 = (DEPTH_BASE >> 8) as u32;
+const DEPTH_IMAGE: u64 = DEPTH_BASE >> 8;
+
+#[test]
+fn a_texture_that_is_the_draws_read_only_depth_target_draws_with_one_depth_read_descriptor() {
+    let mut r = rig();
+    r.imgs.depth_words.push(DEPTH_WORD);
+    script_textured(&mut r, DEPTH_WORD, 0x10_0100);
+    // Depth test on (ZFUNC 3), depth write off, no stencil.
+    assert_eq!(r.auto(&regs_with_depth(0x10d0980000, 2 | (3 << 4), false)), Verdict::Done);
+    r.close();
+    let log = r.take();
+    assert!(log.iter().any(|l| l == &format!("use image {DEPTH_IMAGE} Depth {{ write: false }}")), "{log:#?}");
+    assert!(!log.iter().any(|l| l.starts_with(&format!("use image {DEPTH_IMAGE} Read"))), "{log:#?}");
+    let descs: Vec<&String> = log.iter().filter(|l| l.starts_with("desc ")).collect();
+    assert_eq!(descs.len(), 1, "{log:#?}");
+    assert_eq!(descs[0].matches("DepthRead").count(), 1, "{descs:?}");
+    assert_eq!(descs[0].matches("Image {").count(), 0, "{descs:?}");
+    // The attachment is read-only too (the layout the probe measured).
+    assert_eq!(log.iter().filter(|l| l.starts_with("begin") && l.ends_with(" read_only")).count(), 1, "{log:#?}");
+}
+
+#[test]
+fn the_same_draw_with_depth_or_stencil_written_is_refused_by_the_finer_name() {
+    assert_eq!(refusal::TEXTURE_IS_TARGET_DEPTH_WRITTEN, "texture_is_target:depth_written");
+    // z_write.
+    let mut r = rig();
+    r.imgs.depth_words.push(DEPTH_WORD);
+    script_textured(&mut r, DEPTH_WORD, 0x10_0100);
+    assert_eq!(r.auto(&regs_with_depth(0x10d0980000, 2 | 4 | (3 << 4), false)), Verdict::Skip(refusal::TEXTURE_IS_TARGET_DEPTH_WRITTEN));
+    assert!(!r.lane.is_open());
+    // s_write (the stencil bound, tested, with a write mask and an operation).
+    let mut r = rig();
+    r.imgs.depth_words.push(DEPTH_WORD);
+    script_textured(&mut r, DEPTH_WORD, 0x10_0100);
+    assert_eq!(r.auto(&regs_with_depth(0x10d0980000, 1 | 2 | (3 << 4), true)), Verdict::Skip(refusal::TEXTURE_IS_TARGET_DEPTH_WRITTEN));
+    // Where it must change nothing: the same stencil bound and tested but not written (a zero write mask) draws.
+    let mut r = rig();
+    r.imgs.depth_words.push(DEPTH_WORD);
+    script_textured(&mut r, DEPTH_WORD, 0x10_0100);
+    let mut regs = regs_with_depth(0x10d0980000, 1 | 2 | (3 << 4), true);
+    set(&mut regs, 0x28430, 0);
+    set(&mut regs, 0x28434, 0);
+    assert_eq!(r.auto(&regs), Verdict::Done);
+    // A texture of another image than the depth target's, with the depth written, is not a target at all.
+    let mut r = rig();
+    script_textured(&mut r, 0x1000, 0x10_0100);
+    assert_eq!(r.auto(&regs_with_depth(0x10d0980000, 2 | 4 | (3 << 4), false)), Verdict::Done);
+}
+
+#[test]
+fn a_depth_read_group_is_joined_only_by_draws_that_write_no_depth() {
+    let mut r = rig();
+    r.imgs.depth_words.push(DEPTH_WORD);
+    script_textured(&mut r, DEPTH_WORD, 0x10_0100);
+    assert_eq!(r.auto(&regs_with_depth(0x10d0980000, 2 | (3 << 4), false)), Verdict::Done);
+    // Another draw of the same read-only depth form joins the group.
+    assert_eq!(r.auto(&regs_with_depth(0x10d0980000, 2 | (3 << 4), false)), Verdict::Done);
+    r.close();
+    let log = r.take();
+    assert_eq!((count(&log, "begin"), count(&log, "end"), count(&log, "draw")), (1, 1, 2), "{log:#?}");
+    assert_eq!(log.iter().filter(|l| l.contains("DepthRead")).count(), 2, "{log:#?}");
+    assert_eq!(log.iter().filter(|l| l.starts_with("begin") && l.ends_with(" read_only")).count(), 1, "{log:#?}");
+    // The same texture with the depth written does not join the open group: it is refused, not drawn into a read-only
+    // attachment.
+    let mut r = rig();
+    r.imgs.depth_words.push(DEPTH_WORD);
+    script_textured(&mut r, DEPTH_WORD, 0x10_0100);
+    assert_eq!(r.auto(&regs_with_depth(0x10d0980000, 2 | (3 << 4), false)), Verdict::Done);
+    assert_eq!(r.auto(&regs_with_depth(0x10d0980000, 2 | 4 | (3 << 4), false)), Verdict::Skip(refusal::TEXTURE_IS_TARGET_DEPTH_WRITTEN));
+    // A draw of another texture that writes depth opens its own, writable group.
+    let mut r = rig();
+    r.imgs.depth_words.push(DEPTH_WORD);
+    script_textured(&mut r, DEPTH_WORD, 0x10_0100);
+    assert_eq!(r.auto(&regs_with_depth(0x10d0980000, 2 | (3 << 4), false)), Verdict::Done);
+    script_textured(&mut r, 0x1000, 0x10_0100);
+    assert_eq!(r.auto(&regs_with_depth(0x10d0980000, 2 | 4 | (3 << 4), false)), Verdict::Done);
+    r.close();
+    let log = r.take();
+    assert_eq!((count(&log, "begin"), count(&log, "end"), count(&log, "draw")), (2, 2, 2), "{log:#?}");
+    assert_eq!(log.iter().filter(|l| l.starts_with("begin") && l.ends_with(" read_only")).count(), 1, "{log:#?}");
+    assert!(log.iter().any(|l| l == &format!("use image {DEPTH_IMAGE} Depth {{ write: true }}")), "{log:#?}");
 }
 
 #[test]

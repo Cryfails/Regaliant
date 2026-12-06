@@ -148,6 +148,29 @@ const UNMAPPED: [&[(u32, &str)]; 8] = [
     &[(!0, "w7")],
 ];
 
+/// The T#s whose w2 bit 31 = 0 is measured: the AMD iGPU 1002:164e returns bit for bit the same results with bit 31 = 0
+/// and = 1 for these words (base address w0 and w1[7:0] left out; compared exactly otherwise). The measurement is the
+/// probe round 3 of branch rperf-m1-rlprobe, `m1-out/H-rlprobe3/out-final2.txt`:
+/// * W025 (32_UINT 3840x2160x4 array, sw 27), lines 1388 to 1397: `[plain]` pairs differ in 0 cells and are 0 off the CPU
+///   prediction, `[store]` pairs differ in 0 bytes and are 0 off the CPU prediction; only the base was forced.
+/// * W053 (32_FLOAT depth 3840x2160, sw 24, dst_sel 0x924), lines 481 to 488: `[plain]` pairs differ in 0 cells and
+///   the data check has 0 wrong lookups; the base and sw_mode were forced there. Its use as a read-only depth
+///   attachment is the probe `depth_ro_probe` (`m1-out/H-dro1`).
+/// The decode does not accept a T# for being in this list: a level 0 T# is accepted only when the use is inside the
+/// envelope (`envelope.rs`, which holds these two T#s' measured read forms), so a compare, a store or a use the program
+/// did not prove stays refused as `texture_resource_level_zero:op` even for these words. Every other T# with bit 31 = 0
+/// is refused by clause.
+pub const LEVEL_ZERO_MEASURED: [[u32; 8]; 2] = [
+    [0, 0xc140_0000, 0x021b_c3bf, 0xd1b0_0204, 0x0000_0003, 0x0070_0000, 0, 0],
+    [0, 0xc160_0000, 0x021b_c3bf, 0x9180_0924, 0x0000_0000, 0x0070_0000, 0, 0],
+];
+
+/// Whether `w` is one of [`LEVEL_ZERO_MEASURED`]: w1..w7 equal with w1[7:0] (the base's high bits) and w2 bit 31 (the
+/// resource level) left out. No other bit is masked.
+pub fn level_zero_measured(w: &[u32; 8]) -> bool {
+    LEVEL_ZERO_MEASURED.iter().any(|m| w[1] & !0xff == m[1] & !0xff && w[2] & 0x7fff_ffff == m[2] & 0x7fff_ffff && w[3..] == m[3..])
+}
+
 /// T# word 6 bit 21: delta colour compression on (RDNA2 ISA Table 45, "compression enable"). DCC is lossless, so a
 /// texture fetch returns the values written; with it set, the DCC fields (w6 bits 15 and up, all of w7) are read.
 pub const DCC_ENABLE: u32 = 1 << 21;

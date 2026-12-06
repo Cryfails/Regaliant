@@ -893,3 +893,63 @@ fn unproven_contents_are_named_by_what_is_known_of_the_surface() {
     assert_eq!(n(false, false, false, true, false), Some(hole::IMAGE_CONTENTS_UNPROVEN));
     assert_eq!(n(false, false, false, false, true), Some(name::CARRY_INCOMPLETE));
 }
+
+#[test]
+fn a_fill_byte_means_one_exact_clear_value_or_a_named_refusal() {
+    let f = |fmt: vk::Format, b: u8| fill_clear_value(fmt, b);
+    // 0x00 is zero in every colour format.
+    for fmt in [vk::Format::R8G8B8A8_UNORM, vk::Format::R16G16B16A16_SFLOAT, vk::Format::R8_SNORM, vk::Format::R32_UINT, vk::Format::R32_SINT, vk::Format::B10G11R11_UFLOAT_PACK32, vk::Format::R8G8B8A8_SRGB] {
+        assert!(f(fmt, 0).is_ok(), "{fmt:?}");
+    }
+    unsafe {
+        // 0xFF: 1.0 in UNORM and SRGB, the component maximum in UINT, -1 in SINT.
+        assert_eq!(f(vk::Format::R8G8B8A8_UNORM, 0xFF).unwrap().float32, [1.0; 4]);
+        assert_eq!(f(vk::Format::R8G8B8A8_SRGB, 0xFF).unwrap().float32, [1.0; 4]);
+        assert_eq!(f(vk::Format::R8_UINT, 0xFF).unwrap().uint32, [255; 4]);
+        assert_eq!(f(vk::Format::R16G16_UINT, 0xFF).unwrap().uint32, [65535; 4]);
+        assert_eq!(f(vk::Format::R32_UINT, 0xFF).unwrap().uint32, [u32::MAX; 4]);
+        assert_eq!(f(vk::Format::A2B10G10R10_UINT_PACK32, 0xFF).unwrap().uint32, [1023, 1023, 1023, 3]);
+        assert_eq!(f(vk::Format::R16_SINT, 0xFF).unwrap().int32, [-1; 4]);
+    }
+    // FLOAT and SNORM with 0xFF have no exact value; another byte is unproven; depth is not modelled.
+    for fmt in [vk::Format::R16G16B16A16_SFLOAT, vk::Format::R32_SFLOAT, vk::Format::B10G11R11_UFLOAT_PACK32, vk::Format::R8G8B8A8_SNORM] {
+        assert_eq!(f(fmt, 0xFF).err().unwrap(), name::FILL_CLEAR_INEXACT, "{fmt:?}");
+    }
+    assert_eq!(f(vk::Format::R8G8B8A8_UNORM, 0x3F).err().unwrap(), name::FILL_VALUE_UNPROVEN);
+    assert_eq!(f(vk::Format::D32_SFLOAT, 0).err().unwrap(), name::FILL_FORMAT);
+}
+
+#[test]
+fn a_fill_covers_a_surface_only_over_its_whole_footprint_and_a_later_write_cuts_it() {
+    // A 64x32 RGBA8 surface in 64 KiB S (one block): its footprint is the extent the layout gives.
+    let desc = SurfaceDesc { sw_mode: 9, format: 56, width: 64, height: 32, levels: 1, slices: 1, linear_pitch: None };
+    let size = extent_bytes(&desc).unwrap();
+    assert_eq!(size, 64 * 1024);
+    let base = 0x10_d098_0000u64;
+    let mut s = NativeImages::new();
+    s.fills_add(base, base + size, 0);
+    assert_eq!(s.fill_over(base, base + size), Some(0));
+    // One 64 KiB block short of the footprint covers nothing of it.
+    let mut short = NativeImages::new();
+    short.fills_add(base, base + size - 64 * 1024, 0);
+    assert_eq!(short.fill_over(base, base + size), None);
+    // Different bytes side by side do not make one fill; equal bytes do.
+    let mut two = NativeImages::new();
+    two.fills_add(base, base + size / 2, 0);
+    two.fills_add(base + size / 2, base + size, 0xFF);
+    assert_eq!(two.fill_over(base, base + size), None);
+    two.fills_add(base + size / 2, base + size, 0);
+    assert_eq!(two.fill_over(base, base + size), Some(0));
+    // A recorded write inside the range cuts it; a write elsewhere changes nothing.
+    ImageStore::memory_written(&mut two, GuestRange { base: base + 4096, len: 4 });
+    assert_eq!(two.fill_over(base, base + size), None);
+    assert_eq!(two.fill_over(base, base + 4096), Some(0));
+    assert_eq!(two.fill_over(base + 8192, base + size), Some(0));
+    let mut far = NativeImages::new();
+    far.fills_add(base, base + size, 0);
+    ImageStore::memory_written(&mut far, GuestRange { base: base + 2 * size, len: 64 });
+    assert_eq!(far.fill_over(base, base + size), Some(0));
+    // A later fill over part of an earlier one with another byte wins there.
+    far.fills_add(base, base + 4096, 0xFF);
+    assert_eq!((far.fill_over(base, base + 4096), far.fill_over(base + 4096, base + size)), (Some(0xFF), Some(0)));
+}

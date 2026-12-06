@@ -349,6 +349,24 @@ pub trait ImageStore {
     fn mark_written(&mut self, base: u64) {
         let _ = base;
     }
+    /// A recorded command wrote the guest memory `r` through something that is not an image of this store (a buffer
+    /// store of a dispatch or draw, a CP write, fill or copy): a fill of that memory proven earlier no longer holds
+    /// where `r` lies. Nothing by default.
+    fn memory_written(&mut self, r: GuestRange) {
+        let _ = r;
+    }
+    /// A recorded dispatch is proven to have stored `byte` in every byte of the guest range `r`
+    /// (`native_frame/fillproof.rs`). A surface this frame has used whose whole extent lies in `r` is cleared to what
+    /// the byte means in its format and counts as written; a surface made later in the frame from memory still so
+    /// filled is cleared instead of uploaded. A surface whose format has no exact clear for the byte keeps its
+    /// contents as before. Nothing by default.
+    fn memory_filled(&mut self, io: &mut Io<'_>, r: GuestRange, byte: u8) {
+        let _ = (io, r, byte);
+    }
+    /// One line on a fill the proof refused (for the frame's text). Nothing by default.
+    fn note_fill(&mut self, line: String) {
+        let _ = line;
+    }
     /// A draw that would have written the surface at `base` was refused or skipped: nothing of it was recorded, so
     /// a later read of the surface is of contents the frame's writer did not produce (named `read_before_write`).
     fn refused_write(&mut self, base: u64) {

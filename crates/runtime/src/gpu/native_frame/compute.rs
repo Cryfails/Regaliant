@@ -1131,6 +1131,8 @@ pub struct Analysed {
     pub plan: Plan,
     pub image_uses: Vec<super::issue::seam::ImageUses>,
     pub order_matters: bool,
+    /// What the program stores when it fills memory with its user data (`fillproof.rs`), or why it is not proven to.
+    pub fill: Result<super::fillproof::FillShape, &'static str>,
 }
 
 /// The consumer lane G adds to the M1 walk: one per frame replay, on the walk's thread.
@@ -1220,7 +1222,8 @@ impl SeamCompute {
             }
             let order_matters = wave_order_can_matter(&insts);
             let image_uses = super::images::image_uses(&insts, &plan);
-            return Ok(Arc::new(Analysed { plan, image_uses, order_matters }));
+            let fill = super::fillproof::prove(&insts, user_sgprs as u16);
+            return Ok(Arc::new(Analysed { plan, image_uses, order_matters, fill }));
         }
         Err(if read_any { refusal::PGM_HASH_DIFFERS } else { refusal::PGM_UNREADABLE })
     }
@@ -1358,6 +1361,7 @@ impl SeamCompute {
         let start = [regs.get(Space::Sh, REG_START_X), regs.get(Space::Sh, REG_START_X + 1), regs.get(Space::Sh, REG_START_X + 2)];
         let thread_dims = d.initiator & INITIATOR_USE_THREAD_DIMENSIONS != 0;
         let mut args: Option<BufRef> = None;
+        let mut whole_threads = true;
         let mut groups = match (d.groups, d.indirect) {
             (Some(g), None) => g,
             (None, Some(r)) => {
@@ -1379,6 +1383,7 @@ impl SeamCompute {
         if args.is_none() {
             if thread_dims {
                 for k in 0..3 {
+                    whole_threads &= groups[k] % local[k].max(1) == 0;
                     groups[k] = groups[k].div_ceil(local[k].max(1));
                 }
             }
@@ -1387,6 +1392,9 @@ impl SeamCompute {
                 return Ok(());
             }
         }
+        // The launch is whole groups from the origin (a fill proof needs it): no start offset, no arguments, and a
+        // thread count that is not rounded up to a group.
+        let whole_groups = start == [0, 0, 0] && args.is_none() && whole_threads;
 
         // The program's resources, as its own code names them.
         let code_base = program_address(regs);
@@ -1599,8 +1607,23 @@ impl SeamCompute {
                 if placed.range.len > 0 {
                     self.written.push(placed.range);
                     self.stale.add(placed.range.base, placed.range.base + placed.range.len);
+                    // A fill proven earlier no longer holds where this dispatch wrote.
+                    cx.images.memory_written(placed.range);
                 }
             }
+        }
+        // A dispatch the dataflow proves fills memory with one word of its user data: the surfaces that memory holds are
+        // that value (a clear), when the word is one repeated byte.
+        match &analysed.fill {
+            Ok(shape) if whole_groups => match super::fillproof::dispatch_fill(shape, &user, prog.rsrc2, groups, local, whole_groups) {
+                Ok(f) => match super::fillproof::uniform_byte(f.word) {
+                    Some(byte) => cx.images.memory_filled(&mut cx.io, f.range, byte),
+                    None => cx.images.note_fill(format!("fill {:#x}+{:#x} word {:#010x}: {}", f.range.base, f.range.len, f.word, super::images::name::FILL_VALUE_UNPROVEN)),
+                },
+                Err(why) => cx.images.note_fill(format!("fill proof refused for cs {code_base:#x}: {why}")),
+            },
+            Ok(_) => cx.images.note_fill(format!("fill proof refused for cs {code_base:#x}: fill_launch_not_one_dimensional_whole_groups")),
+            Err(_) => {}
         }
         Ok(())
     }

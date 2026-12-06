@@ -1993,6 +1993,9 @@ impl DrawLane {
                 UseKey::Buffer { base, len, write } => {
                     if let Some((_, b)) = g.buffers.iter().find(|(k, _)| *k == (base, len)) {
                         cx.io.rec.buffer_use(*b, if write { Use::Write } else { Use::Read });
+                        if write {
+                            cx.images.memory_written(GuestRange { base, len });
+                        }
                     }
                 }
                 UseKey::Texture(t) => {

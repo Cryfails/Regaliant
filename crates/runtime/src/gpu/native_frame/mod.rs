@@ -25,6 +25,7 @@ pub mod draw;
 pub mod compute;
 pub mod effects;
 pub mod file_host;
+pub mod fillproof;
 pub mod images;
 pub mod issue;
 pub(crate) mod offscreen;

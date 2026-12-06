@@ -119,6 +119,13 @@ pub mod name {
     pub const TARGET_HTILE: &str = "target_htile";
     /// The stencil plane's frame-start contents are not read yet.
     pub const TARGET_STENCIL: &str = "target_stencil";
+    /// A proven fill of a surface's memory whose byte has no exact clear value in the surface's format (a float or snorm
+    /// format with the byte 0xFF).
+    pub const FILL_CLEAR_INEXACT: &str = "fill_clear_inexact";
+    /// A proven fill of a surface's memory with a byte this store has no proven clear value for.
+    pub const FILL_VALUE_UNPROVEN: &str = "fill_value_unproven";
+    /// A proven fill of a depth or compressed surface's memory (no clear is modelled).
+    pub const FILL_FORMAT: &str = "fill_format_unproven";
     /// A surface a session kept from an earlier frame (the save names its contents as the GPU's, which it could not
     /// save): its contents are what native drew, and that drawing was not whole (the frame that wrote it had holes, or
     /// the surface was made with holes, so what it covers is unknown).
@@ -720,6 +727,8 @@ struct Entry {
     /// The mip levels (first, last) whose bytes were looked up in the save and uploaded: the creating T#'s view
     /// interval, or every level. A later T# of this base may only view levels inside it.
     filled: (u32, u32),
+    /// DCC or HTILE metadata is on (its frame-start contents are not the memory's bytes).
+    metadata: bool,
     /// The frame (of the store's frames) that last asked for it.
     touched: u64,
     /// Recorded work of an earlier frame wrote it.
@@ -758,6 +767,11 @@ pub struct NativeImages {
     /// native had written the surface.
     touches: [u32; 3],
     touches_native: [u32; 3],
+    /// Guest ranges (start, end, byte) a recorded dispatch proved filled with one byte this frame, with no later write
+    /// recorded over them: a surface made from such memory is cleared, not uploaded.
+    fills: Vec<(u64, u64, u8)>,
+    /// What the frame's fills did (for the frame's text), without repeats.
+    fill_lines: Vec<String>,
 }
 
 impl Default for NativeImages {
@@ -769,6 +783,50 @@ impl Default for NativeImages {
 fn is_int(format: vk::Format) -> bool {
     let n = format!("{format:?}");
     n.contains("UINT") || n.contains("SINT")
+}
+
+/// The clear value whose stored bits are `byte` in every byte of the texel, for a colour format: the exactness rule.
+/// Byte 0x00 is zero bits in every colour format (integer zero, +0.0, normalized zero). Byte 0xFF is all ones: 1.0 in
+/// UNORM and SRGB (every component at its maximum code), the component maximum in UINT, -1 in SINT. FLOAT and SNORM
+/// have no exact value for all ones (a NaN, and a code that is not -1.0), so 0xFF is refused there; any other byte
+/// has no proven value here. Depth and compressed formats are not modelled.
+pub fn fill_clear_value(format: vk::Format, byte: u8) -> Result<vk::ClearColorValue, &'static str> {
+    if old::is_depth(format) || is_compressed(format) {
+        return Err(name::FILL_FORMAT);
+    }
+    let int = is_int(format);
+    match byte {
+        0 => Ok(if int { vk::ClearColorValue { uint32: [0; 4] } } else { vk::ClearColorValue { float32: [0.0; 4] } }),
+        0xFF => {
+            let n = format!("{format:?}");
+            if n.contains("FLOAT") || n.contains("SNORM") || n.contains("SSCALED") || n.contains("USCALED") {
+                return Err(name::FILL_CLEAR_INEXACT);
+            }
+            if n.contains("UNORM") || n.contains("SRGB") {
+                return Ok(vk::ClearColorValue { float32: [1.0; 4] });
+            }
+            if n.contains("SINT") {
+                return Ok(vk::ClearColorValue { int32: [-1; 4] });
+            }
+            if n.contains("UINT") {
+                // Each component's maximum code (components are 8, 16 or 32 bits, or the 10 10 10 2 packing).
+                let max = if n.starts_with("A2") {
+                    [1023, 1023, 1023, 3]
+                } else if n.starts_with("R8") {
+                    [255; 4]
+                } else if n.starts_with("R16") {
+                    [65535; 4]
+                } else if n.starts_with("R32") {
+                    [u32::MAX; 4]
+                } else {
+                    return Err(name::FILL_VALUE_UNPROVEN);
+                };
+                return Ok(vk::ClearColorValue { uint32: max });
+            }
+            Err(name::FILL_VALUE_UNPROVEN)
+        }
+        _ => Err(name::FILL_VALUE_UNPROVEN),
+    }
 }
 
 fn is_compressed(format: vk::Format) -> bool {
@@ -882,7 +940,54 @@ pub fn first_touch(f: &TouchFacts<'_>) -> Touch {
 
 impl NativeImages {
     pub fn new() -> NativeImages {
-        NativeImages { lax_unread: false, last_sampler_field: "", surfaces: HashMap::new(), ledger: WriteLedger::default(), samplers: HashMap::new(), staging: Vec::new(), frame_no: 0, graveyard: Vec::new(), touches: [0; 3], touches_native: [0; 3] }
+        NativeImages { lax_unread: false, last_sampler_field: "", surfaces: HashMap::new(), ledger: WriteLedger::default(), samplers: HashMap::new(), staging: Vec::new(), frame_no: 0, graveyard: Vec::new(), touches: [0; 3], touches_native: [0; 3], fills: Vec::new(), fill_lines: Vec::new() }
+    }
+
+    /// Removes `lo..hi` from the proven fills (a write was recorded there).
+    fn fills_subtract(&mut self, lo: u64, hi: u64) {
+        if self.fills.is_empty() {
+            return;
+        }
+        let mut out = Vec::with_capacity(self.fills.len() + 1);
+        for &(a, b, v) in &self.fills {
+            if b <= lo || a >= hi {
+                out.push((a, b, v));
+                continue;
+            }
+            if a < lo {
+                out.push((a, lo, v));
+            }
+            if b > hi {
+                out.push((hi, b, v));
+            }
+        }
+        self.fills = out;
+    }
+
+    /// Notes `lo..hi` filled with `byte` (over whatever was proven there before).
+    fn fills_add(&mut self, lo: u64, hi: u64, byte: u8) {
+        self.fills_subtract(lo, hi);
+        self.fills.push((lo, hi, byte));
+        self.fills.sort();
+        let mut merged: Vec<(u64, u64, u8)> = Vec::with_capacity(self.fills.len());
+        for &f in &self.fills {
+            match merged.last_mut() {
+                Some(l) if l.2 == f.2 && f.0 <= l.1 => l.1 = l.1.max(f.1),
+                _ => merged.push(f),
+            }
+        }
+        self.fills = merged;
+    }
+
+    /// The byte a proven fill still holds over all of `lo..hi`.
+    fn fill_over(&self, lo: u64, hi: u64) -> Option<u8> {
+        self.fills.iter().find(|&&(a, b, _)| a <= lo && hi <= b).map(|f| f.2)
+    }
+
+    fn fill_line(&mut self, line: String) {
+        if self.fill_lines.len() < 48 && !self.fill_lines.contains(&line) {
+            self.fill_lines.push(line);
+        }
     }
 
     /// A surface made in an earlier frame of a session, asked for the first time in this one: kept, kept named, or
@@ -893,6 +998,8 @@ impl NativeImages {
         if e.touched == self.frame_no {
             return;
         }
+        // A surface of an earlier frame whose whole memory a recorded dispatch filled since: made again (cleared).
+        let refilled = !metadata && !e.metadata && e.range.is_some_and(|(b, l)| self.fill_over(b, b + l).is_some_and(|byte| fill_clear_value(e.format, byte).is_ok()));
         let layers: Vec<Layer> = (0..e.layers as u64)
             .map(|l| match (metadata, e.slice) {
                 (false, Some(size)) => {
@@ -903,7 +1010,7 @@ impl NativeImages {
             })
             .collect();
         let facts = TouchFacts { same_spec, native_made: e.native_made, layers: &layers, created_holes: e.created_holes, stale: e.stale, incomplete: e.incomplete };
-        let verdict = first_touch(&facts);
+        let verdict = if refilled { Touch::Replace } else { first_touch(&facts) };
         let slot = match verdict {
             Touch::Keep => 0,
             Touch::KeepNamed => 1,
@@ -1047,7 +1154,27 @@ impl NativeImages {
             (Some(v), Ok(_), None) => (v.base_level, v.last_level),
             _ => (0, p.levels.saturating_sub(1)),
         };
-        let names = match self.fill(io, image, &p, aspect, depth) {
+        let (range, slice) = match &p.layout {
+            Ok(l) => (Some((p.base, l.slice_size * p.layers as u64)), Some(l.slice_size)),
+            Err(_) => (None, None),
+        };
+        // Memory a recorded dispatch filled with one byte over the surface's whole extent: the clear value that byte
+        // means in the format, recorded instead of an upload (nothing of the save or the hole pattern is in it).
+        let filled_with = match range {
+            Some((base, len)) if p.start_hole.is_none() && p.made != Made::Depth => self.fill_over(base, base + len).and_then(|b| fill_clear_value(p.format, b).ok()),
+            _ => None,
+        };
+        let filled = if filled_with.is_some() { (0, p.levels.saturating_sub(1)) } else { filled };
+        let names = match filled_with {
+            Some(value) => {
+                io.rec.image_use(image, aspect, Use::TransferDst);
+                let cmd = io.rec.cmd();
+                unsafe { c.device.cmd_clear_color_image(cmd, image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &value, &[full_range(aspect, p.levels, p.layers)]) };
+                Ok(Vec::new())
+            }
+            None => self.fill(io, image, &p, aspect, depth),
+        };
+        let names = match names {
             Ok(n) => n,
             Err(e) => {
                 unsafe {
@@ -1056,10 +1183,6 @@ impl NativeImages {
                 }
                 return Err(e);
             }
-        };
-        let (range, slice) = match &p.layout {
-            Ok(l) => (Some((p.base, l.slice_size * p.layers as u64)), Some(l.slice_size)),
-            Err(_) => (None, None),
         };
         let mut named_any = false;
         let pending = if p.made == Made::Texture {
@@ -1092,6 +1215,7 @@ impl NativeImages {
                 last: None,
                 pending,
                 filled,
+                metadata: p.start_hole.is_some(),
                 touched: self.frame_no,
                 native_made: false,
                 created_holes,
@@ -1101,6 +1225,9 @@ impl NativeImages {
                 slice,
             },
         );
+        if filled_with.is_some() {
+            self.ledger.record(p.base);
+        }
         Ok(())
     }
 
@@ -1385,6 +1512,48 @@ impl ImageStore for NativeImages {
 
     fn mark_written(&mut self, base: u64) {
         self.ledger.record(base);
+        // A write through the surface leaves a proven fill of its memory standing only around it.
+        if let Some((b, l)) = self.surfaces.get(&base).and_then(|e| e.range) {
+            self.fills_subtract(b, b + l);
+        }
+    }
+
+    fn memory_written(&mut self, r: GuestRange) {
+        self.fills_subtract(r.base, r.base.saturating_add(r.len));
+    }
+
+    fn memory_filled(&mut self, io: &mut Io<'_>, r: GuestRange, byte: u8) {
+        let (lo, hi) = (r.base, r.base.saturating_add(r.len));
+        self.fills_add(lo, hi, byte);
+        // The surfaces this frame has used whose whole memory the fill covers.
+        let bases: Vec<u64> = self.surfaces.iter().filter(|(_, e)| e.touched == self.frame_no && !e.metadata && e.range.is_some_and(|(b, l)| lo <= b && b + l <= hi)).map(|(b, _)| *b).collect();
+        let (mut cleared, mut refused) = (0u32, 0u32);
+        for base in bases {
+            let Some(e) = self.surfaces.get_mut(&base) else { continue };
+            match fill_clear_value(e.format, byte) {
+                Ok(value) => {
+                    io.rec.image_use(e.image, e.aspect, Use::TransferDst);
+                    let cmd = io.rec.cmd();
+                    unsafe { ctx().device.cmd_clear_color_image(cmd, e.image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &value, &[full_range(e.aspect, e.levels, e.layers)]) };
+                    e.filled = (0, e.levels.saturating_sub(1));
+                    e.pending.clear();
+                    e.created_holes = false;
+                    e.incomplete = false;
+                    self.ledger.record(base);
+                    cleared += 1;
+                }
+                Err(why) => {
+                    refused += 1;
+                    let line = format!("fill {lo:#x}+{:#x} byte {byte:#04x}: surface {base:#x} {:?} not cleared ({why})", hi - lo, e.format);
+                    self.fill_line(line);
+                }
+            }
+        }
+        self.fill_line(format!("fill {lo:#x}+{:#x} byte {byte:#04x}: accepted by the proof, {cleared} surfaces cleared, {refused} refused", hi - lo));
+    }
+
+    fn note_fill(&mut self, line: String) {
+        self.fill_line(line);
     }
 
     fn start_holes(&self, base: u64) -> Vec<Hole> {
@@ -1407,7 +1576,13 @@ impl ImageStore for NativeImages {
 
     fn carry_note(&self) -> Option<String> {
         let (t, n) = (self.touches, self.touches_native);
-        Some(format!("surfaces of earlier frames met: kept {} (native-made {}), kept named {} (native-made {}), replaced {} (native-made {})", t[0], n[0], t[1], n[1], t[2], n[2]))
+        let mut note = format!("surfaces of earlier frames met: kept {} (native-made {}), kept named {} (native-made {}), replaced {} (native-made {})", t[0], n[0], t[1], n[1], t[2], n[2]);
+        for l in &self.fill_lines {
+            note.push_str("
+# ");
+            note.push_str(l);
+        }
+        Some(note)
     }
 
     fn begin_frame(&mut self, f: &FrameStart) {
@@ -1427,6 +1602,8 @@ impl ImageStore for NativeImages {
         }
         // `written()` and the final copy mean the frame's own writes: the record starts empty.
         self.ledger = WriteLedger::default();
+        self.fills.clear();
+        self.fill_lines.clear();
         self.frame_no += 1;
     }
 }

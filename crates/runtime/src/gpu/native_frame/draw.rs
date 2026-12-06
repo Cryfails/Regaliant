@@ -2392,7 +2392,7 @@ impl DrawLane {
             let runs = cx.io.arena.device_runs().ok_or(resolve::refusal::NO_RING)?;
             // A load of known data must be at a mapped, aligned address (its first chain is the data itself); the other jobs follow
             // chains the kernel checks on the device.
-            for job in jobs.iter().filter(|j| j.kind == resolve::Kind::Load) {
+            for job in jobs.iter().filter(|j| j.kind == resolve::Kind::Load && matches!(&j.words[0], resolve::Src::Chain(c) if c.ops.is_empty())) {
                 let base = job.first_addr();
                 let (address, _) = resolve::find_run(&runs.runs, base, 4 * u64::from(job.out2)).ok_or(resolve::refusal::LOAD_ADDRESS_UNPROVEN)?;
                 if base % 4 != 0 || address == 0 || address % 4 != 0 {

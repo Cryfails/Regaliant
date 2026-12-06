@@ -1109,9 +1109,15 @@ impl NativeStages {
         data.resize(translate::SGPR_DATA_USER as usize, 0);
         data.resize(translate::sgpr_data_dwords(plan) as usize, 0);
         for (load, out) in plan.loads.iter().zip(translate::load_offsets(plan)) {
-            let Addr::Known(base) = guest.chain_ptr(&load.ptr, user, addr).map_err(refused)? else {
-                // An opaque address can fail on the device. Until the draw can be suppressed on that failure, keep the refusal.
-                return Err(failed(super::resolve::refusal::LOAD_ADDRESS_UNPROVEN));
+            let base = match guest.chain_ptr(&load.ptr, user, addr).map_err(refused)? {
+                Addr::Known(base) => base,
+                // The pointer itself is a word a shader wrote: the device follows the chain and copies the data (as a dispatch's
+                // load does). An address it cannot map is the kernel's `desc_gpu_unmapped`, a hole after the fence, with the
+                // data words zero.
+                Addr::Gpu(chain) => {
+                    loads.push(Job::load(Src::Chain(chain), load.offset, out, load.dwords));
+                    continue;
+                }
             };
             let base = base.checked_add(u64::from(load.offset)).ok_or(failed(super::resolve::refusal::LOAD_ADDRESS_UNPROVEN))?;
             let limit = base.checked_add(4 * u64::from(load.dwords)).ok_or(failed(super::resolve::refusal::LOAD_ADDRESS_UNPROVEN))?;

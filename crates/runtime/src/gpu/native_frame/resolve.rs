@@ -55,8 +55,11 @@ pub mod refusal {
 
 /// Bytes of a lane's job buffer: a frame's job records are copied into it in order.
 const BUFFER_BYTES: u64 = 32 << 20;
-/// The most jobs of one command (every resource, and the scalar loads).
-pub const MAX_JOBS: usize = 64;
+/// The most jobs of one command (every resource, and the scalar loads). The record format limits nothing here (a job is one work item
+/// of the kernel, the count a 32-bit push constant); what bounds a command is the job buffer: its records go to the buffer with
+/// `vkCmdUpdateBuffer` (65536 bytes a call, chunked) and must fit it with the rest of the frame's (`desc_gpu_resolver_full`), so the
+/// cap keeps one command from using up a frame's share of the buffer: 4096 jobs of 320 bytes are 1.25 MiB of the 32 MiB.
+pub const MAX_JOBS: usize = 4096;
 /// A key of the pipeline cache file of the engine's own kernels ('i').
 const PIPELINE_KEY: u64 = 0x47_44_37_02;
 

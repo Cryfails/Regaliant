@@ -4783,6 +4783,14 @@ fn stencil_probe_on() -> bool {
     *ON.get_or_init(|| std::env::var("DS_NATIVE_EXEC_STENCIL_PROBE").ok().as_deref() == Some("1"))
 }
 
+/// The machine's physical memory in MiB (None if unknown).
+fn total_phys_mib() -> Option<u64> {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+    m.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+    (unsafe { GlobalMemoryStatusEx(&mut m) } != 0).then_some(m.ullTotalPhys >> 20)
+}
+
 /// The machine's available physical memory and available commit in MiB
 /// (None if unknown).
 fn avail_mib() -> Option<(u64, u64)> {
@@ -4813,6 +4821,8 @@ static EXEC_MIRROR_BYTES: AtomicU64 = AtomicU64::new(0);
 static EXEC_MIRROR_OWNERS: [AtomicU64; 256] = [const { AtomicU64::new(0) }; 256];
 /// The mirror's blocks of device memory (`Mirror::held_bytes`), bytes.
 static EXEC_MIRROR_HELD: AtomicU64 = AtomicU64::new(0);
+/// The sparse written-bit map's pages bound (`MarksMap::bytes`), bytes; u64::MAX: dense.
+static EXEC_MARKS_BOUND: AtomicU64 = AtomicU64::new(u64::MAX);
 /// The executor's image blocks' bytes, its imports of main's memory (count, bytes) and the
 /// dedicated images' count, for the memory line (`ImageArena::census`).
 static EXEC_IMG_CENSUS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
@@ -5117,9 +5127,11 @@ fn set_ws_max(mib: u64) -> Result<(), String> {
 /// The working set's cap now (0: none), its lowest, and how many times the governor moved it.
 static WS_CAP: [AtomicU64; 3] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
 
-/// The working set's governor, with `DS_NATIVE_WS_MAX_MIB` (the user, 2026-12-06 evening: the runs
-/// go on and measure while the user's other programs use the PC, and the suite's stops for free
-/// memory stood in the way). It keeps `DS_NATIVE_WS_KEEP_MIB` (default 3072) of the PC's memory
+/// The working set's governor (the user, 2026-12-06 evening: the runs go on and measure while the
+/// user's other programs use the PC, and the suite's stops for free memory stood in the way; a
+/// 16 GB PC, most players', has less to spare). On by default, its ceiling the PC's memory
+/// (`DS_NATIVE_WS_MAX_MIB=<n>` a lower one, `=0` off: the executor then sits out frames under
+/// `LOW_MEMORY_MIB` available, the picture held, as before). It keeps `DS_NATIVE_WS_KEEP_MIB` (default 3072) of the PC's memory
 /// available to the other programs: under that the cap comes down at once to this process's
 /// working set less the shortfall and 256 MiB (never under the floor: 4 GiB, or the imports'
 /// locked pages and 2 GiB more), Windows taking our least recently used pages out; with 2 GiB
@@ -5135,7 +5147,11 @@ struct WsGov {
 
 impl WsGov {
     fn new() -> Option<WsGov> {
-        let max = std::env::var("DS_NATIVE_WS_MAX_MIB").ok().and_then(|v| v.parse::<u64>().ok()).filter(|&m| m >= 1024)?;
+        let max = match std::env::var("DS_NATIVE_WS_MAX_MIB").ok().and_then(|v| v.parse::<u64>().ok()) {
+            Some(m) if m >= 1024 => m,
+            Some(_) => return None,
+            None => total_phys_mib()?,
+        };
         let keep = std::env::var("DS_NATIVE_WS_KEEP_MIB").ok().and_then(|v| v.parse().ok()).unwrap_or(3072u64);
         if let Err(e) = set_ws_max(max) {
             crate::warn!("native exec: the working set's maximum of {max} MiB refused ({e})");
@@ -5317,7 +5333,7 @@ fn memory_line_own(phys: u64, commit: u64) -> String {
     let (bl, bn, bm, bmn) = ::native::gpu::buffer_census();
     let ic = |i: usize| EXEC_IMG_CENSUS[i].load(Ordering::Relaxed);
     format!(
-        "{phys} MiB of memory and {commit} MiB of commit available; this process {private} MiB committed, {resident} MiB resident ({} page faults a second{}); video memory (the process) {vram}; the executor's images {} MiB (and {} MiB over main's memory; its image blocks and slabs {} MiB (the slabs' {} MiB given out, {} MiB free; slabs made ahead {}, on its thread {}, freed empty {}), {} images in memory of their own, {} made with fewer levels than their T#s name (their extent's chain; {} uploads past it left out), its imports of main's memory {} ({} MiB)), its mirror's pages {} MiB (in {} MiB of blocks; by owner: {}; bound so far by the records' V#s {} MiB, their global pointers with an extent {} MiB, without one {} MiB; records whose V#s claimed short of their range {}), its buffers {} MiB in video memory ({}) and {} MiB mapped ({}; the largest, MiB: {}), snapshots held {} MiB, queued uploads {} MiB",
+        "{phys} MiB of memory and {commit} MiB of commit available; this process {private} MiB committed, {resident} MiB resident ({} page faults a second{}); video memory (the process) {vram}; the executor's images {} MiB (and {} MiB over main's memory; its image blocks and slabs {} MiB (the slabs' {} MiB given out, {} MiB free; slabs made ahead {}, on its thread {}, freed empty {}), {} images in memory of their own, {} made with fewer levels than their T#s name (their extent's chain; {} uploads past it left out), its imports of main's memory {} ({} MiB)), its mirror's pages {} MiB (in {} MiB of blocks; the written-bit map's {}; by owner: {}; bound so far by the records' V#s {} MiB, their global pointers with an extent {} MiB, without one {} MiB; records whose V#s claimed short of their range {}), its buffers {} MiB in video memory ({}) and {} MiB mapped ({}; the largest, MiB: {}), snapshots held {} MiB, queued uploads {} MiB",
         fault_rate(),
         ws_cap_note(),
         EXEC_IMAGE_BYTES.load(Ordering::Relaxed) >> 20,
@@ -5335,6 +5351,10 @@ fn memory_line_own(phys: u64, commit: u64) -> String {
         ic(2) >> 20,
         EXEC_MIRROR_BYTES.load(Ordering::Relaxed) >> 20,
         EXEC_MIRROR_HELD.load(Ordering::Relaxed) >> 20,
+        match EXEC_MARKS_BOUND.load(Ordering::Relaxed) {
+            u64::MAX => "dense".to_string(),
+            b => format!("{} MiB bound", b >> 20),
+        },
         {
             let names = crate::engine::names();
             let mut v: Vec<(usize, u64)> = EXEC_MIRROR_OWNERS.iter().enumerate().map(|(k, b)| (k, b.load(Ordering::Relaxed))).filter(|x| x.1 >= 1 << 20).collect();
@@ -11773,8 +11793,8 @@ impl Run {
                 crate::info!("native exec: its own images (not over main's memory): {}", self.img.private_report());
             }
             crate::info!("native exec: images made zeroed {} so far; made with fewer levels than their T#s name (their extent's chain) {}, uploads and stores past that chain left out {}", self.ex.stats.images_zeroed, self.ex.stats.levels_clamped, self.ex.stats.past_chain);
-            if self.img.stats.past_limits > 0 || super::shadow::GUARDED.load(Ordering::Relaxed) > 0 {
-                crate::info!("native exec: views made dummies for images past the device's limits so far {}; images the records left out, their programs' flags off, {}", self.img.stats.past_limits, super::shadow::GUARDED.load(Ordering::Relaxed));
+            if self.img.stats.past_limits > 0 || self.img.stats.malformed > 0 || super::shadow::GUARDED.load(Ordering::Relaxed) > 0 {
+                crate::info!("native exec: views made dummies for images past the device's limits so far {}, for T#s whose first layer lies past their last {}; images the records left out, their programs' flags off, {}", self.img.stats.past_limits, self.img.stats.malformed, super::shadow::GUARDED.load(Ordering::Relaxed));
             }
             if shares_textures() {
                 let st = &self.img.stats;
@@ -11784,7 +11804,7 @@ impl Run {
                 crate::info!("native exec: own pages the CPU wrote, taken by the submissions' snapshots so far: {} ({} as at their last copy, not taken again; {} looks put off); of those the submission's work writes again: {} taken, {} as at their last copy, {} looks that could not tell (all taken), {} handed to earlier snapshots; frame allocators' own pages taken for being unlike their last copy {}; pages this frame's work wrote applied but for its bytes {}", SNAP_OWN_PAGES.load(Ordering::Relaxed), SNAP_OWN_SAME.load(Ordering::Relaxed), SNAP_OWN_MISSED.load(Ordering::Relaxed), SNAP_FORCE_PAGES.load(Ordering::Relaxed), SNAP_FORCE_SAME.load(Ordering::Relaxed), FORCE_LOOKS_FAILED.load(Ordering::Relaxed), FORCE_EARLIER.load(Ordering::Relaxed), SNAP_FRAME_PAGES.load(Ordering::Relaxed), SNAP_MERGE_PAGES.load(Ordering::Relaxed));
             }
             if mirror_trim_on() {
-                crate::info!("native exec: the mirror: {} MiB of pages bound in {} MiB of blocks; pages untouched for long proposed for giving back so far {}, unbound {}", (self.ex.mirror.pages * self.ex.mirror.page) >> 20, self.ex.mirror.held_bytes() >> 20, self.stats.mirror_proposed, self.stats.mirror_unbound);
+                crate::info!("native exec: the mirror: {} MiB of pages bound in {} MiB of blocks; pages untouched for long proposed for giving back so far {}, unbound {}; the written-bit map's pages bound {} (zeroed so far {} MiB)", (self.ex.mirror.pages * self.ex.mirror.page) >> 20, self.ex.mirror.held_bytes() >> 20, self.stats.mirror_proposed, self.stats.mirror_unbound, self.ex.mirror.marks.as_ref().map_or("dense".to_string(), |m| format!("{} MiB", m.bytes >> 20)), self.ex.stats.marks_zeroed >> 20);
             }
         }
         self.last_rep = Some(cur);
@@ -14667,14 +14687,15 @@ impl Run {
                         if n > 0 && self.img.stats.evicted <= 20_000 && (self.img.stats.evicted == n || self.stats.evict_rounds % 10 == 0) {
                             crate::info!("native exec: {n} textures unused for {keep} flips given back at flip {} ({} MiB; {} so far, {} MiB)", self.flips, b >> 20, self.img.stats.evicted, self.img.stats.evicted_bytes >> 20);
                         }
-                        // (Under video memory's pressure the emptiest slabs drained too, two a
-                        // round, their images unused for 8 flips: `Reg::evict_slabs`.)
+                        // (Under video memory's pressure one slab drained at a time while the slabs'
+                        // holes are large, at most 64 MiB and 64 images a round: `Reg::evict_slabs`.)
                         if pressed && super::tex::on() {
                             let te = Instant::now();
-                            let (sn, sb) = self.img.evict_slabs(&mut self.ex, 8, 2);
+                            let (sn, sb) = self.img.evict_slabs(&mut self.ex, keep, 64 << 20, 64);
                             tp[1] += te.elapsed();
                             if sn > 0 && (self.stats.evict_rounds % 10 == 0 || self.img.stats.slab_drained == sn) {
-                                crate::info!("native exec: {sn} images given back draining the emptiest slabs at flip {} ({} MiB; {} so far)", self.flips, sb >> 20, self.img.stats.slab_drained);
+                                let st = &self.img.stats;
+                                crate::info!("native exec: {sn} images given back draining a slab at flip {} ({} MiB; {} so far; slabs drained {}, given up {}; the slabs {} MiB, {} MiB of it given out)", self.flips, sb >> 20, st.slab_drained, st.slabs_draining, st.drain_gaveup, self.ex.images.slab_bytes >> 20, self.ex.images.slab_used() >> 20);
                             }
                         }
                     }
@@ -14692,6 +14713,7 @@ impl Run {
                     EXEC_IMAGE_BYTES.store(self.ex.images.bytes, Ordering::Relaxed);
                     EXEC_SHARED_BYTES.store(self.ex.images.shared_bytes, Ordering::Relaxed);
                     EXEC_MIRROR_HELD.store(self.ex.mirror.held_bytes(), Ordering::Relaxed);
+                    EXEC_MARKS_BOUND.store(self.ex.mirror.marks.as_ref().map_or(u64::MAX, |m| m.bytes), Ordering::Relaxed);
                     let (blocks, nimp, imp) = self.ex.images.census();
                     crate::gpu::vk::IMPORTED_TWICE.store(self.ex.images.imports_local, Ordering::Relaxed);
                     EXEC_IMG_CENSUS[0].store(blocks, Ordering::Relaxed);
@@ -17373,6 +17395,7 @@ fn run(rx: Receiver<Msg>) {
         ::native::store::set_device_for_store();
     }
     let ex = match ::native::gpu::Gpu::new().and_then(|mut g| {
+        crate::info!("native exec: the Vulkan devices: {}; the executor's: {}", g.devices, g.name);
         // (Its pipelines kept in the checkout's local-data, never a player's folder: a new area's
         // first checked frame made ~125 of them in 136 s after a driver update.)
         if crate::paths().root.is_some() {
@@ -17461,7 +17484,7 @@ fn run(rx: Receiver<Msg>) {
         if ring != ::native::exec::WB_RING_RECORDS {
             crate::info!("native exec: alone mode: the write-backs' gather ring of {} records (DS_NATIVE_WB_RING)", ring.max(1024).next_power_of_two());
         }
-        match ex.enable_marks(ring) {
+        match ex.enable_marks(ring, MARKS_BASE) {
             Ok(()) => {
                 ::native::record::MARKS_BASE.store(MARKS_BASE, Ordering::Relaxed);
                 if let Some(g) = ex.wbg.as_ref() {

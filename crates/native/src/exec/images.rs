@@ -185,6 +185,8 @@ pub struct ImageArena {
     /// from the helper, made on the executor's thread, and freed empty.
     slabs: Vec<Option<Slab>>,
     helper: Option<SlabHelper>,
+    /// The slab being drained (`set_draining`): no new image is placed there.
+    draining: Option<u32>,
     pub slab_bytes: u64,
     pub slab_counts: [u64; 3],
     /// Images whose memory of their own was freed.
@@ -221,6 +223,23 @@ impl ImageArena {
         self.slabs.iter().flatten().map(|s| s.used).sum()
     }
 
+    /// Slab `s` drained from now on (None: none): `place` puts no new image there, so it empties
+    /// as its images are given back and is freed (`give_back`).
+    pub fn set_draining(&mut self, s: Option<u32>) {
+        self.draining = s;
+    }
+
+    /// The slab being drained, while it stands.
+    pub fn draining(&self) -> Option<u32> {
+        self.draining.filter(|&s| self.slabs.get(s as usize).is_some_and(|x| x.is_some()))
+    }
+
+    /// Whether slab `s` is the only one of its memory type (freed only while another remains).
+    pub fn slab_alone(&self, s: u32) -> bool {
+        let Some(Some(x)) = self.slabs.get(s as usize) else { return true };
+        !self.slabs.iter().enumerate().any(|(j, y)| j != s as usize && y.as_ref().is_some_and(|y| y.mt == x.mt))
+    }
+
     pub fn free(&mut self, d: &ash::Device) {
         if let Some(h) = self.helper.take() {
             drop(h.tx);
@@ -246,7 +265,7 @@ impl ImageArena {
         let mut best: Option<(usize, (u64, u64, u64))> = None;
         for (i, s) in self.slabs.iter().enumerate() {
             let Some(s) = s else { continue };
-            if s.mt != mt || SLAB - s.used < need {
+            if s.mt != mt || SLAB - s.used < need || self.draining == Some(i as u32) {
                 continue;
             }
             if let Some(f) = fit(&s.free, need, align) {
@@ -306,6 +325,9 @@ impl ImageArena {
                 let _ = h.tx.send(SlabJob::Free(s.mem));
                 self.slab_bytes -= SLAB;
                 self.slab_counts[2] += 1;
+                if self.draining == Some(slab) {
+                    self.draining = None;
+                }
             }
         }
     }

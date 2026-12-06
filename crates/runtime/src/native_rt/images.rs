@@ -100,6 +100,9 @@ pub struct IStats {
     pub outside_tsharps: u64,
     /// Views made dummies for an image past the device's limits (`make_view`).
     pub past_limits: u64,
+    /// Views made dummies for a volume's or an array's T# whose first layer lies past its last
+    /// (`make_view`).
+    pub malformed: u64,
     /// Views left null for memory not readable then, made again at their next use (`ensure_view`).
     pub null_retries: u64,
     /// Heap indices the title's registry gave back and gave another view (`register`).
@@ -126,8 +129,10 @@ pub struct IStats {
     /// Images over main's memory given up (`retire_one`).
     pub share_retired: u64,
     pub evicted_bytes: u64,
-    /// Images given back by `evict_slabs`.
+    /// Images given back by `evict_slabs`, the slabs it began to drain and those it gave up.
     pub slab_drained: u64,
+    pub slabs_draining: u64,
+    pub drain_gaveup: u64,
 }
 
 /// The views and samplers made at heap indices (Ok) or that could not be (Err, with why), by
@@ -189,6 +194,8 @@ impl Made {
 
 #[derive(Default)]
 pub struct Reg {
+    /// Slabs `evict_slabs` gave up on, and the flip until which they are not drained again.
+    drain_skip: HashMap<u32, u64>,
     /// The program and handle `prepare` is at (kind: 0 sampled, 1 3D or 2D, 2 storage, 3 a
     /// table's entry; the entry), for `ensure_view`'s log of giant images.
     cur_writer: u64,
@@ -1792,6 +1799,19 @@ impl Reg {
             }
             return Ok(());
         };
+        // (Nor a volume's or an array's whose first layer lies past its last: words 4-7 other data,
+        // read where its program samples the T# only under a flag of its data that is off. Two
+        // walks of 2026-12-06 evening made a 3D image of 256x256x3554 of such words, 1-2 GB of
+        // video memory each: floats in words 4-7, a base layer of 7,855, NATIVE-FINDINGS.md.
+        // Cubes are left as they are: their layers' units are not checked here.)
+        if matches!(t.ty, 10 | 12 | 13 | 15) && t.base_array >= t.depth {
+            self.dummy_view(ex, i, storage, view)?;
+            self.stats.malformed += 1;
+            if self.stats.malformed <= 16 {
+                crate::info!("native exec: view {i} of program {:016x} a dummy at flip {}: its T# names layer {} first of {} ({:#x} {}x{} {:?}, type {}; words {:08x?})", self.cur_writer, self.title_flip, t.base_array, t.depth, t.base, t.width, t.height, tformat, t.ty, raw);
+            }
+            return Ok(());
+        }
         // (A stencil plane the draws bind, sampled as R8_UINT: the depth image's stencil aspect.)
         if !storage && tformat == vk::Format::R8_UINT {
             if let Some(dk) = self.stencil_of.get(&t.base).copied().filter(|k| self.images.contains_key(k)) {
@@ -2006,54 +2026,95 @@ impl Reg {
         self.stats.evicted_bytes += bytes;
         (n, bytes)
     }
-    /// Under video memory's pressure, after `evict_unused`: the emptiest slabs drained. Images
+    /// The executor's flip of image `k`'s last use: a view of it made ready, or a draw to it or a
+    /// depth feed into it (0: none).
+    fn last_use(&self, k: &ImageKey) -> u64 {
+        let v = self.view_users.get(k).and_then(|v| v.iter().map(|&(i, st, _)| self.idx_flip[st as usize].get(i as usize).copied().unwrap_or(0)).max()).unwrap_or(0);
+        v.max(self.last_drawn.get(k).copied().unwrap_or(0))
+    }
+
+    /// Whether the executor wrote image `k` (drew to it, stored to it or fed depth into it): its
+    /// content is then its own, never filled from guest memory again.
+    fn gpu_written(&self, k: &ImageKey) -> bool {
+        self.drawn.contains(k) || self.write_gen.contains_key(k) || self.last_drawn.contains_key(k) || self.fed.contains_key(k)
+    }
+
+    /// Under video memory's pressure, after `evict_unused`: one slab drained at a time. Images
     /// given back one by one leave a slab's memory held by the few still in it (an 8 GB card's
-    /// budget on this one, run -190635: the slabs 4.6 GB with 3.1 GB of it free, video memory
-    /// 12.7 GB against a budget of 7.3). Every image in a slab under half full and not used in the
-    /// last `idle` flips is given back, the slab then freed as it empties (`ImageArena::give_back`),
-    /// at most `max_slabs` slabs a call, the emptiest first. Not a slab holding an image used
-    /// since, one not yet filled or a depth image whose stencil the draws sample. Returns the
+    /// budget on this one, runs -190635 and -191659: the slabs 4.6 GB with 3.1 GB of it free,
+    /// video memory 12.6-12.7 GB against a budget of 7.3; draining only slabs whose images were
+    /// all unused for 8 flips gave back 7 images, nearly every slab holding one in use). While
+    /// the slabs' free bytes come to more than a slab and a quarter of those given out, the
+    /// emptiest slab holding no image the executor wrote and used in the last `keep` flips is
+    /// drained: no new image is placed there (`ImageArena::set_draining`) and its images are given
+    /// back, the longest unused first, at most `max_bytes` and `max_images` a call. Those in use
+    /// are made again at their next use, in another slab; the slab is freed once empty. Not an
+    /// image not yet filled, nor a depth image whose stencil the draws sample: a slab left with
+    /// only such, or whose written image comes into use, is given up for 600 flips. Returns the
     /// images and bytes given back.
-    pub fn evict_slabs(&mut self, ex: &mut Exec, idle: u64, max_slabs: usize) -> (u64, u64) {
+    pub fn evict_slabs(&mut self, ex: &mut Exec, keep: u64, max_bytes: u64, max_images: usize) -> (u64, u64) {
         let now = self.now;
-        if now <= idle || max_slabs == 0 {
-            return (0, 0);
-        }
-        let last = |idx: &[Vec<u64>; 2], i: u32, st: bool| idx[st as usize].get(i as usize).copied().unwrap_or(0);
         let stencils: HashSet<ImageKey> = self.stencil_of.values().copied().collect();
-        // (A slab's bytes given out to images, whether one of them is in use, its idle images.)
-        let mut per: HashMap<u32, (u64, bool, Vec<ImageKey>)> = HashMap::default();
+        let target = match ex.images.draining() {
+            Some(s) => s,
+            None => {
+                let (held, used) = (ex.images.slab_bytes, ex.images.slab_used());
+                if held.saturating_sub(used) < ::native::exec::SLAB_BYTES + used / 4 {
+                    return (0, 0);
+                }
+                let mut per: HashMap<u32, (u64, bool)> = HashMap::default();
+                for (k, img) in &self.images {
+                    let Some((s, _, size)) = img.n.slab else { continue };
+                    let e = per.entry(s).or_insert((0, false));
+                    e.0 += size;
+                    if !e.1 && (self.unfilled.contains_key(k) || stencils.contains(k) || (self.gpu_written(k) && self.last_use(k) + keep >= now)) {
+                        e.1 = true;
+                    }
+                }
+                let pick = per.into_iter().filter(|(s, (_, bad))| !*bad && self.drain_skip.get(s).is_none_or(|&u| u <= now) && !ex.images.slab_alone(*s)).min_by_key(|(_, (used, _))| *used).map(|(s, _)| s);
+                let Some(s) = pick else { return (0, 0) };
+                ex.images.set_draining(Some(s));
+                self.stats.slabs_draining += 1;
+                s
+            }
+        };
+        let (mut imgs, mut stuck) = (Vec::new(), 0u32);
         for (k, img) in &self.images {
-            let Some((s, _, size)) = img.n.slab else { continue };
-            let e = per.entry(s).or_insert((0, false, Vec::new()));
-            e.0 += size;
-            if e.1 {
+            if img.n.slab.is_none_or(|x| x.0 != target) {
                 continue;
             }
-            let v = self.view_users.get(k).and_then(|v| v.iter().map(|&(i, st, _)| last(&self.idx_flip, i, st)).max()).unwrap_or(0);
-            let at = v.max(self.last_drawn.get(k).copied().unwrap_or(0));
-            if self.unfilled.contains_key(k) || stencils.contains(k) || at + idle >= now {
-                e.1 = true;
-            } else {
-                e.2.push(*k);
+            if self.unfilled.contains_key(k) || stencils.contains(k) {
+                stuck += 1;
+                continue;
             }
+            let at = self.last_use(k);
+            if self.gpu_written(k) && at + keep >= now {
+                stuck = u32::MAX;
+                break;
+            }
+            imgs.push((at, *k));
         }
-        let half = ::native::exec::SLAB_BYTES / 2;
-        let mut cands: Vec<(u64, Vec<ImageKey>)> = per.into_values().filter(|(used, busy, _)| !*busy && *used < half).map(|(used, _, keys)| (used, keys)).collect();
-        cands.sort_unstable_by_key(|c| c.0);
+        if stuck == u32::MAX || (imgs.is_empty() && stuck > 0) {
+            ex.images.set_draining(None);
+            self.drain_skip.insert(target, now + 600);
+            self.stats.drain_gaveup += 1;
+            return (0, 0);
+        }
+        imgs.sort_unstable_by_key(|x| x.0);
         let (mut n, mut bytes) = (0u64, 0u64);
-        for (_, keys) in cands.into_iter().take(max_slabs) {
-            for k in keys {
-                if let Some(b) = self.retire_one(ex, k, "a slab drained") {
-                    self.written.remove(&k);
-                    self.drawn.remove(&k);
-                    self.fed.remove(&k);
-                    self.layout_gen += 1;
-                    self.write_gen.remove(&k);
-                    self.last_drawn.remove(&k);
-                    n += 1;
-                    bytes += b;
-                }
+        for (_, k) in imgs {
+            if n as usize >= max_images || bytes >= max_bytes {
+                break;
+            }
+            if let Some(b) = self.retire_one(ex, k, "a slab drained") {
+                self.written.remove(&k);
+                self.drawn.remove(&k);
+                self.fed.remove(&k);
+                self.layout_gen += 1;
+                self.write_gen.remove(&k);
+                self.last_drawn.remove(&k);
+                n += 1;
+                bytes += b;
             }
         }
         self.stats.evicted += n;

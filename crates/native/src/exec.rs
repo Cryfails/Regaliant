@@ -637,7 +637,7 @@ fn submit_thread_on() -> bool {
 /// A queue operation for the `Submitter`.
 enum QOp {
     /// The mirror's binds on `buffer` (the graphics queue's), signalling `sem` at `value`.
-    Bind { buffer: vk::Buffer, binds: Vec<vk::SparseMemoryBind>, sem: vk::Semaphore, value: u64 },
+    Bind { sb: crate::gpu::SparseBinds, sem: vk::Semaphore, value: u64 },
     /// Command buffers on `queue` after `waits` (each before all commands), signalling `sem` at
     /// `value`, once the host writes begun before `host` are done (`host_writes`).
     Submit { queue: vk::Queue, cbs: Vec<SubCb>, waits: Vec<(vk::Semaphore, u64)>, sem: vk::Semaphore, value: u64, host: u64 },
@@ -697,8 +697,8 @@ impl Submitter {
                             results = Some(r);
                             Ok(())
                         }
-                        QOp::Bind { buffer, binds, sem, value } => {
-                            let bi = [vk::SparseBufferMemoryBindInfo::default().buffer(buffer).binds(&binds)];
+                        QOp::Bind { sb, sem, value } => {
+                            let bi = sb.infos();
                             let (sems, vals) = ([sem], [value]);
                             let mut ts = vk::TimelineSemaphoreSubmitInfo::default().signal_semaphore_values(&vals);
                             let info = [vk::BindSparseInfo::default().buffer_binds(&bi).signal_semaphores(&sems).push_next(&mut ts)];
@@ -1082,6 +1082,8 @@ pub struct Stats {
     pub wb_waits: u64,
     pub wb_wait_ns: u64,
     pub wb_stuck: u64,
+    /// The sparse written-bit map's bytes zeroed as its pages were bound (`marks_fill_cb`).
+    pub marks_zeroed: u64,
     /// Exact write-backs: gathers recorded (`wb_gather`).
     pub wb_gathers: u64,
     /// Copies into the mirror from imported guest memory (`copy_imports`) and their bytes.
@@ -2616,18 +2618,35 @@ impl Exec {
         }
     }
 
-    /// Exact write-backs: the written-bit map made (~1 GiB of video memory) and zeroed before any
-    /// work that marks it.
-    pub fn enable_marks(&mut self, records: u32) -> Result<(), String> {
+    /// Exact write-backs: the written-bit map made and zeroed before any work that marks it;
+    /// `window` the guest address its first bit word starts at. Sparse where the device reads
+    /// unbound pages as zeros (`Gpu::marks_map`: its words bound beside the mirror's pages, ~1/32
+    /// of them, and its 7 MiB tail), else dense (~1 GiB of video memory).
+    pub fn enable_marks(&mut self, records: u32, window: u64) -> Result<(), String> {
         let records = records.max(1024).next_power_of_two();
         WB_RING_N.store(records, std::sync::atomic::Ordering::Relaxed);
         if self.wmarks.is_some() {
             return Ok(());
         }
         let bytes = rdna::kernels::MARK_TOTAL_WORDS as u64 * 4;
-        let b = self.gpu.buffer_usage(bytes, false, vk::BufferUsageFlags::INDIRECT_BUFFER)?;
+        let b = match self.gpu.marks_map(bytes, rdna::kernels::MARK_PAGE_BITS_AT as u64 * 4, window)? {
+            Some(m) => {
+                let b = Buffer { buffer: m.buffer, memory: vk::DeviceMemory::null(), address: 0, size: bytes, ptr: std::ptr::null_mut() };
+                self.mirror.attach_marks(&self.gpu, m)?;
+                b
+            }
+            None => self.gpu.buffer_usage(bytes, false, vk::BufferUsageFlags::INDIRECT_BUFFER)?,
+        };
         let cb = self.cb()?;
-        unsafe { self.rc.cmd_fill_buffer(cb, b.buffer, 0, vk::WHOLE_SIZE, 0) };
+        // (Sparse: the ranges bound so far, the bind before this submission's work.)
+        match self.mirror.marks.as_mut().map(|m| m.take_fills()) {
+            Some(fills) => {
+                for (o, n) in fills {
+                    unsafe { self.rc.cmd_fill_buffer(cb, b.buffer, o, n, 0) };
+                }
+            }
+            None => unsafe { self.rc.cmd_fill_buffer(cb, b.buffer, 0, vk::WHOLE_SIZE, 0) },
+        }
         self.need_full();
         // (The touched-page list's header is an indirect dispatch's arguments: [count, 1, 1, 0].)
         let cb = self.cb()?;
@@ -3321,6 +3340,15 @@ impl Exec {
                 own.push(c);
             }
         }
+        // (The sparse written-bit map's pages bound since the last submission zeroed first, this
+        // submission waiting for the bind that binds them: lane 0's map, in lane 0's submissions.)
+        if self.lane == 0 {
+            if let Some(f) = self.mirror.marks.as_mut().map(|m| m.take_fills()).filter(|f| !f.is_empty()) {
+                let c = self.marks_fill_cb(&f)?;
+                all.insert(0, SubCb::Cb(c));
+                own.push(c);
+            }
+        }
         // (The claimed pages' bind signals its own timeline (`bind_timeline`); the work waits for
         // it on the GPU, the thread does not: a waited bind drained the GPU, ~16 ms each in
         // gameplay. On the executor's timeline the bind, unordered against the command buffers
@@ -3330,9 +3358,9 @@ impl Exec {
         let tb = Instant::now();
         let bound = if submit_thread_on() {
             match self.mirror.take_binds() {
-                Some(binds) => {
-                    let (buffer, sem, value) = (self.mirror.buffer, self.bind_timeline, self.bind_value + 1);
-                    self.sub_send(QOp::Bind { buffer, binds, sem, value })?;
+                Some(sb) => {
+                    let (sem, value) = (self.bind_timeline, self.bind_value + 1);
+                    self.sub_send(QOp::Bind { sb, sem, value })?;
                     true
                 }
                 None => false,
@@ -3571,6 +3599,28 @@ impl Exec {
         }
         vkr(unsafe { d.end_command_buffer(cb) }, "end")?;
         self.stats.ring_copied_bytes += regions.iter().map(|r| r.size).sum::<u64>();
+        Ok(cb)
+    }
+
+    /// A command buffer zeroing the sparse written-bit map's ranges `fills` (offset, bytes), the
+    /// work after it ordered after the fills.
+    fn marks_fill_cb(&mut self, fills: &[(u64, u64)]) -> Result<vk::CommandBuffer, String> {
+        let m = self.mirror.marks.as_ref().ok_or("no sparse written-bit map")?.buffer;
+        let cb = match self.free.pop() {
+            Some(c) => c,
+            None => vkr(unsafe { self.gpu.device.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(self.pool).command_buffer_count(1)) }, "command buffer")?[0],
+        };
+        let d = &self.gpu.device;
+        vkr(unsafe { d.begin_command_buffer(cb, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)) }, "begin")?;
+        let mb = [vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::TRANSFER_WRITE).dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE | vk::AccessFlags::TRANSFER_READ | vk::AccessFlags::TRANSFER_WRITE | vk::AccessFlags::INDIRECT_COMMAND_READ)];
+        unsafe {
+            for &(o, n) in fills {
+                d.cmd_fill_buffer(cb, m, o, n, 0);
+            }
+            d.cmd_pipeline_barrier(cb, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::ALL_COMMANDS, vk::DependencyFlags::empty(), &mb, &[], &[]);
+        }
+        vkr(unsafe { d.end_command_buffer(cb) }, "end")?;
+        self.stats.marks_zeroed += fills.iter().map(|f| f.1).sum::<u64>();
         Ok(cb)
     }
 

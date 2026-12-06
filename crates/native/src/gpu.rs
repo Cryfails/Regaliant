@@ -57,6 +57,8 @@ pub struct Gpu {
     pub jqueue: Option<vk::Queue>,
     pub share_families: Vec<u32>,
     pub name: String,
+    /// Every Vulkan device the loader listed, with what each lacks (`Gpu::new`'s pick).
+    pub devices: String,
     /// The driver's version and pipeline cache UUID (hex): what a pipeline's driver data is made
     /// for (the preparation's notes, `libprep`).
     pub driver_id: String,
@@ -219,10 +221,108 @@ pub struct Mirror {
     slot: std::collections::HashMap<u64, (u32, u64)>,
     live: Vec<u32>,
     free_slots: Vec<(u32, u64)>,
+    /// The written-bit map bound beside the mirror's pages (`MarksMap`), when it is sparse.
+    pub marks: Option<MarksMap>,
 }
 
 /// Device memory a mirror takes at once for its pages.
 pub const MIRROR_BLOCK: u64 = 64 << 20;
+
+/// Device memory the written-bit map takes at once for its pages.
+pub const MARKS_BLOCK: u64 = 16 << 20;
+
+/// The written-bit map in a sparse buffer of its own (`Gpu::marks_map`, NATIVE-DESIGN.md 11):
+/// its bit words (a bit a dword of guest memory from `window` on) bound for each mirror page
+/// when that page is first bound, never unbound, so a 64 KiB page of the map serves 2 MiB of the
+/// mirror; its tail (the page bits, the touched-page list and the rest) bound whole when it is
+/// made. Pages newly bound are zeroed at the front of the executor's next submission
+/// (`take_fills`), which waits for the bind that binds them. Made dense, the map took ~1 GiB of
+/// video memory and as much commit (NATIVE-FINDINGS.md 2026-12-06 evening).
+pub struct MarksMap {
+    pub buffer: vk::Buffer,
+    pub size: u64,
+    /// The guest address of the map's first bit word's first dword.
+    window: u64,
+    page: u64,
+    mem_type: u32,
+    blocks: Vec<vk::DeviceMemory>,
+    next: u64,
+    bound: Vec<u64>,
+    pending: Vec<vk::SparseMemoryBind>,
+    fills: Vec<(u64, u64)>,
+    /// The map's bytes bound now.
+    pub bytes: u64,
+}
+
+impl MarksMap {
+    /// The map's bytes [lo, hi) bound at the next bind (their pages, those not bound yet), each
+    /// new page to be zeroed (`take_fills`).
+    #[track_caller]
+    fn cover(&mut self, gpu: &Gpu, lo: u64, hi: u64) -> Result<(), String> {
+        let (first, last) = (lo / self.page, (hi.max(lo + 1) - 1) / self.page);
+        for mp in first..=last {
+            let (w, b) = ((mp / 64) as usize, mp % 64);
+            if w >= self.bound.len() || self.bound[w] & (1 << b) != 0 {
+                continue;
+            }
+            if self.next + self.page > MARKS_BLOCK {
+                let mut flags = vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
+                let m = vkr(unsafe { gpu.device.allocate_memory(&vk::MemoryAllocateInfo::default().allocation_size(MARKS_BLOCK).memory_type_index(self.mem_type).push_next(&mut flags), None) }, "written-bit map block")?;
+                buf_note(m, false, MARKS_BLOCK, true, Some(std::panic::Location::caller()));
+                self.blocks.push(m);
+                self.next = 0;
+            }
+            let memory = *self.blocks.last().ok_or("no block")?;
+            let at = mp * self.page;
+            self.pending.push(vk::SparseMemoryBind { resource_offset: at, size: self.page, memory, memory_offset: self.next, flags: vk::SparseMemoryBindFlags::empty() });
+            self.next += self.page;
+            self.bound[w] |= 1 << b;
+            self.bytes += self.page;
+            match self.fills.last_mut() {
+                Some(f) if f.0 + f.1 == at => f.1 += self.page,
+                _ => self.fills.push((at, self.page)),
+            }
+        }
+        Ok(())
+    }
+
+    /// The bit words of guest bytes [guest, guest + len) bound (those inside the map's window).
+    #[track_caller]
+    fn cover_guest(&mut self, gpu: &Gpu, guest: u64, len: u64) -> Result<(), String> {
+        let span = rdna::kernels::MARK_SPAN_BYTES;
+        let (lo, hi) = (guest.max(self.window), (guest + len).min(self.window + span));
+        if lo >= hi {
+            return Ok(());
+        }
+        self.cover(gpu, (lo - self.window) / 32, (hi - self.window).div_ceil(32))
+    }
+
+    /// The map's ranges newly bound since the last call, (offset, bytes), to be zeroed.
+    pub fn take_fills(&mut self) -> Vec<(u64, u64)> {
+        std::mem::take(&mut self.fills)
+    }
+}
+
+/// The mirror's binds and the written-bit map's, for one `vkQueueBindSparse`.
+pub struct SparseBinds {
+    pub buffer: vk::Buffer,
+    pub binds: Vec<vk::SparseMemoryBind>,
+    pub marks: Option<(vk::Buffer, Vec<vk::SparseMemoryBind>)>,
+}
+
+impl SparseBinds {
+    /// The bind infos of the buffers with binds.
+    pub fn infos(&self) -> Vec<vk::SparseBufferMemoryBindInfo<'_>> {
+        let mut v = Vec::with_capacity(2);
+        if !self.binds.is_empty() {
+            v.push(vk::SparseBufferMemoryBindInfo::default().buffer(self.buffer).binds(&self.binds));
+        }
+        if let Some((b, binds)) = &self.marks {
+            v.push(vk::SparseBufferMemoryBindInfo::default().buffer(*b).binds(binds));
+        }
+        v
+    }
+}
 
 impl Mirror {
     pub fn contains(&self, guest: u64, len: u64) -> bool {
@@ -291,7 +391,20 @@ impl Mirror {
             self.live[bi as usize] += 1;
             self.bound[w] |= 1 << b;
             self.pages += 1;
+            if let Some(m) = self.marks.as_mut() {
+                m.cover_guest(gpu, self.base + p * self.page, self.page)?;
+            }
         }
+        Ok(())
+    }
+
+    /// The written-bit map made sparse (`Gpu::marks_map`) attached: its words for every page
+    /// bound now bound too (zeroed by the fill the map is made with, its fills dropped).
+    pub fn attach_marks(&mut self, gpu: &Gpu, mut m: MarksMap) -> Result<(), String> {
+        for p in self.bound_pages() {
+            m.cover_guest(gpu, self.base + p * self.page, self.page)?;
+        }
+        self.marks = Some(m);
         Ok(())
     }
 
@@ -346,28 +459,27 @@ impl Mirror {
         self.blocks.iter().filter(|m| **m != vk::DeviceMemory::null()).count() as u64 * MIRROR_BLOCK
     }
 
-    /// Pages claimed and not yet bound.
+    /// Pages claimed and not yet bound (the written-bit map's too).
     pub fn pending_binds(&self) -> usize {
-        self.pending.len()
+        self.pending.len() + self.marks.as_ref().map_or(0, |m| m.pending.len())
     }
 
-    /// The claimed pages' binds (and the released pages' unbinds) not done yet, taken for a bind
-    /// done elsewhere (the executor's submission thread, `exec::Submitter`); None when none.
-    pub fn take_binds(&mut self) -> Option<Vec<vk::SparseMemoryBind>> {
-        if self.pending.is_empty() {
+    /// The claimed pages' binds (and the released pages' unbinds) not done yet, and the
+    /// written-bit map's (its buffer and binds), taken for a bind done elsewhere (the executor's
+    /// submission thread, `exec::Submitter`); None when none.
+    pub fn take_binds(&mut self) -> Option<SparseBinds> {
+        let marks = self.marks.as_mut().filter(|m| !m.pending.is_empty()).map(|m| (m.buffer, std::mem::take(&mut m.pending)));
+        if self.pending.is_empty() && marks.is_none() {
             None
         } else {
-            Some(std::mem::take(&mut self.pending))
+            Some(SparseBinds { buffer: self.buffer, binds: std::mem::take(&mut self.pending), marks })
         }
     }
 
     /// Binds the claimed pages: one `vkQueueBindSparse`, waited for.
     pub fn bind(&mut self, gpu: &Gpu) -> Result<(), String> {
-        if self.pending.is_empty() {
-            return Ok(());
-        }
-        let binds = std::mem::take(&mut self.pending);
-        let bi = [vk::SparseBufferMemoryBindInfo::default().buffer(self.buffer).binds(&binds)];
+        let Some(sb) = self.take_binds() else { return Ok(()) };
+        let bi = sb.infos();
         let info = [vk::BindSparseInfo::default().buffer_binds(&bi)];
         let fence = vkr(unsafe { gpu.device.create_fence(&vk::FenceCreateInfo::default(), None) }, "fence")?;
         let r = {
@@ -383,11 +495,8 @@ impl Mirror {
     /// `value` (a timeline semaphore), and work that uses the pages waits on
     /// it on the GPU. False when nothing was pending.
     pub fn bind_signal(&mut self, gpu: &Gpu, sem: vk::Semaphore, value: u64) -> Result<bool, String> {
-        if self.pending.is_empty() {
-            return Ok(false);
-        }
-        let binds = std::mem::take(&mut self.pending);
-        let bi = [vk::SparseBufferMemoryBindInfo::default().buffer(self.buffer).binds(&binds)];
+        let Some(sb) = self.take_binds() else { return Ok(false) };
+        let bi = sb.infos();
         let sems = [sem];
         let vals = [value];
         let mut ts = vk::TimelineSemaphoreSubmitInfo::default().signal_semaphore_values(&vals);
@@ -588,9 +697,39 @@ pub struct Buffer {
     pub ptr: *mut u8,
 }
 
+/// What device `p` lacks of what `Gpu::new` needs (Vulkan 1.3, a graphics and compute queue, the
+/// modules' needed features), and whether it has sparse buffers on that queue's family.
+fn device_lacks(instance: &ash::Instance, p: vk::PhysicalDevice, pr: &vk::PhysicalDeviceProperties) -> (Vec<&'static str>, bool) {
+    if pr.api_version < vk::API_VERSION_1_3 {
+        return (vec!["Vulkan 1.3"], false);
+    }
+    let families = unsafe { instance.get_physical_device_queue_family_properties(p) };
+    let Some(f) = families.iter().find(|f| f.queue_flags.contains(vk::QueueFlags::GRAPHICS | vk::QueueFlags::COMPUTE)) else { return (vec!["a graphics and compute queue"], false) };
+    let mut have12 = vk::PhysicalDeviceVulkan12Features::default();
+    let mut have13 = vk::PhysicalDeviceVulkan13Features::default();
+    let mut have = vk::PhysicalDeviceFeatures2::default().push_next(&mut have12).push_next(&mut have13);
+    unsafe { instance.get_physical_device_features2(p, &mut have) };
+    let base = have.features;
+    let checks = [
+        (base.shader_int64, "shaderInt64"),
+        (base.shader_storage_image_read_without_format, "shaderStorageImageReadWithoutFormat"),
+        (base.shader_storage_image_write_without_format, "shaderStorageImageWriteWithoutFormat"),
+        (have12.buffer_device_address, "bufferDeviceAddress"),
+        (have12.runtime_descriptor_array, "runtimeDescriptorArray"),
+        (have12.descriptor_binding_partially_bound, "descriptorBindingPartiallyBound"),
+        (have12.descriptor_binding_sampled_image_update_after_bind, "descriptorBindingSampledImageUpdateAfterBind"),
+        (have12.descriptor_binding_storage_image_update_after_bind, "descriptorBindingStorageImageUpdateAfterBind"),
+        (have12.timeline_semaphore, "timelineSemaphore"),
+        (have13.dynamic_rendering, "dynamicRendering"),
+        (have13.synchronization2, "synchronization2"),
+    ];
+    let lacks = checks.iter().filter(|c| c.0 != vk::TRUE).map(|c| c.1).collect();
+    let sparse = base.sparse_binding == vk::TRUE && base.sparse_residency_buffer == vk::TRUE && f.queue_flags.contains(vk::QueueFlags::SPARSE_BINDING);
+    (lacks, sparse)
+}
+
 impl Gpu {
-    /// The device: the first discrete GPU with a compute and graphics queue
-    /// (else the first GPU), with the native modules' features.
+    /// The device (`device_lacks`, the pick's order in `new`), with the native modules' features.
     pub fn new() -> Result<Gpu, String> {
         let entry = unsafe { ash::Entry::load() }.map_err(|e| format!("Vulkan loader: {e}"))?;
         let app = vk::ApplicationInfo::default().application_name(c"regaliant-native").api_version(vk::API_VERSION_1_3);
@@ -617,14 +756,40 @@ impl Gpu {
         let surface_i = want_surface.then(|| ash::khr::surface::Instance::new(&entry, &instance));
         let win32_i = want_surface.then(|| ash::khr::win32_surface::Instance::new(&entry, &instance));
         let pdevs = vkr(unsafe { instance.enumerate_physical_devices() }, "devices")?;
-        let pick = pdevs
-            .iter()
-            .copied()
-            .max_by_key(|&p| {
-                let pr = unsafe { instance.get_physical_device_properties(p) };
-                (pr.device_type == vk::PhysicalDeviceType::DISCRETE_GPU) as u32 * 2 + (pr.api_version >= vk::API_VERSION_1_3) as u32
-            })
-            .ok_or("no Vulkan device")?;
+        // (The device, from what main's player reports showed (ideas only, NATIVE-DESIGN.md 11):
+        // one with Vulkan 1.3, a graphics and compute queue and the modules' needed features; of
+        // those the card's own driver before a layer's (a Vulkan device over another API:
+        // Direct3D 12's, Metal's, a virtual machine's), one with sparse buffers (the executor's
+        // mirror needs them), discrete before integrated, virtual and the CPU's last; of equal
+        // rank the first the loader lists. Each device reported with what it lacks.)
+        let mut report = Vec::new();
+        let mut best: Option<(u32, vk::PhysicalDevice)> = None;
+        for (i, &p) in pdevs.iter().enumerate() {
+            let pr = unsafe { instance.get_physical_device_properties(p) };
+            let mut drv = vk::PhysicalDeviceDriverProperties::default();
+            if pr.api_version >= vk::API_VERSION_1_2 {
+                let mut pp = vk::PhysicalDeviceProperties2::default().push_next(&mut drv);
+                unsafe { instance.get_physical_device_properties2(p, &mut pp) };
+            }
+            let (lacks, sparse) = device_lacks(&instance, p, &pr);
+            let layer = matches!(drv.driver_id, vk::DriverId::MESA_DOZEN | vk::DriverId::MOLTENVK | vk::DriverId::MESA_VENUS);
+            let ty = match pr.device_type {
+                vk::PhysicalDeviceType::DISCRETE_GPU => 4,
+                vk::PhysicalDeviceType::INTEGRATED_GPU => 3,
+                vk::PhysicalDeviceType::VIRTUAL_GPU => 2,
+                vk::PhysicalDeviceType::CPU => 0,
+                _ => 1,
+            };
+            let rank = (!layer as u32) * 16 + (sparse as u32) * 8 + ty;
+            let name = pr.device_name_as_c_str().map(|c| c.to_string_lossy().into_owned()).unwrap_or_default();
+            let state = if lacks.is_empty() { if sparse { "usable".to_string() } else { "usable, without sparse buffers".to_string() } } else { format!("lacks {}", lacks.join(", ")) };
+            report.push(format!("{i} {name} ({:?}, driver {:?}{}, Vulkan {}.{}): {state}", pr.device_type, drv.driver_id, if layer { ", a layer over another API" } else { "" }, vk::api_version_major(pr.api_version), vk::api_version_minor(pr.api_version)));
+            if lacks.is_empty() && best.is_none_or(|b| rank > b.0) {
+                best = Some((rank, p));
+            }
+        }
+        let devices = report.join("; ");
+        let Some((_, pick)) = best else { return Err(format!("no usable Vulkan device ({devices})")) };
         let props = unsafe { instance.get_physical_device_properties(pick) };
         if props.api_version < vk::API_VERSION_1_3 {
             return Err("the device does not offer Vulkan 1.3".into());
@@ -943,7 +1108,7 @@ impl Gpu {
         } else {
             (None, gpl_said)
         };
-        Ok(Gpu { _entry: entry, instance, pdev: pick, device, queue, family, cqueue, jqueue, share_families, name, driver_id: format!("{:08x}-{}", props.driver_version, props.pipeline_cache_uuid.iter().map(|b| format!("{b:02x}")).collect::<String>()), subgroup_size, sparse: sparse_ok, sparse_strict: sparse_ok && props.sparse_properties.residency_non_resident_strict == vk::TRUE, partitioned: want_part, ext_host, import_align, max_reconv: want_mr, mem, heap_layout, heap_pool, heap_set, cmd_pool, cond, fault, ckpt, marker, sampler_aniso: base.sampler_anisotropy == vk::TRUE, mirror_clamp: have12.sampler_mirror_clamp_to_edge == vk::TRUE, ext_mem, device_uuid, pcache: vk::PipelineCache::null(), pcache_path: None, pcache_dirty: std::sync::atomic::AtomicBool::new(false), pcache_saver: std::sync::Mutex::new(None), surface_i, win32_i, swapchain_d, pqueue, memory_budget, pbin, pbin_internal_off, pbin_said, cache_control, store: None, gfx_libs, gpl_said, book })
+        Ok(Gpu { _entry: entry, instance, pdev: pick, device, queue, family, cqueue, jqueue, share_families, name, devices, driver_id: format!("{:08x}-{}", props.driver_version, props.pipeline_cache_uuid.iter().map(|b| format!("{b:02x}")).collect::<String>()), subgroup_size, sparse: sparse_ok, sparse_strict: sparse_ok && props.sparse_properties.residency_non_resident_strict == vk::TRUE, partitioned: want_part, ext_host, import_align, max_reconv: want_mr, mem, heap_layout, heap_pool, heap_set, cmd_pool, cond, fault, ckpt, marker, sampler_aniso: base.sampler_anisotropy == vk::TRUE, mirror_clamp: have12.sampler_mirror_clamp_to_edge == vk::TRUE, ext_mem, device_uuid, pcache: vk::PipelineCache::null(), pcache_path: None, pcache_dirty: std::sync::atomic::AtomicBool::new(false), pcache_saver: std::sync::Mutex::new(None), surface_i, win32_i, swapchain_d, pqueue, memory_budget, pbin, pbin_internal_off, pbin_said, cache_control, store: None, gfx_libs, gpl_said, book })
     }
 
     /// Whether the driver reports the device's address bindings to the book (`addrbook`).
@@ -1337,7 +1502,31 @@ impl Gpu {
         let mem_type = self.memory_type(req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL).ok_or("no memory type for the mirror")?;
         let address = unsafe { self.device.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(buffer)) };
         let pages = size.div_ceil(req.alignment);
-        Ok(Mirror { buffer, address, base, size, page: req.alignment, mem_type, blocks: Vec::new(), next: MIRROR_BLOCK, bound: vec![0; pages.div_ceil(64) as usize], pending: Vec::new(), pages: 0, slot: std::collections::HashMap::new(), live: Vec::new(), free_slots: Vec::new() })
+        Ok(Mirror { buffer, address, base, size, page: req.alignment, mem_type, blocks: Vec::new(), next: MIRROR_BLOCK, bound: vec![0; pages.div_ceil(64) as usize], pending: Vec::new(), pages: 0, slot: std::collections::HashMap::new(), live: Vec::new(), free_slots: Vec::new(), marks: None })
+    }
+
+    /// The written-bit map of `size` bytes made sparse (`MarksMap`), its bytes from `dense_from`
+    /// on bound at the next bind; `window` the guest address its first bit word starts at. None
+    /// where the device does not read unbound pages as zeros or the map is to stay dense
+    /// (`DS_NATIVE_SPARSE_MARKS=0`).
+    #[track_caller]
+    pub fn marks_map(&self, size: u64, dense_from: u64, window: u64) -> Result<Option<MarksMap>, String> {
+        if !self.sparse_strict || std::env::var("DS_NATIVE_SPARSE_MARKS").ok().as_deref() == Some("0") {
+            return Ok(None);
+        }
+        let usage = vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS | vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST | vk::BufferUsageFlags::UNIFORM_BUFFER | vk::BufferUsageFlags::INDIRECT_BUFFER;
+        let ci = vk::BufferCreateInfo::default().size(size).usage(usage).flags(vk::BufferCreateFlags::SPARSE_BINDING | vk::BufferCreateFlags::SPARSE_RESIDENCY);
+        let ci = if self.share_families.len() > 1 { ci.sharing_mode(vk::SharingMode::CONCURRENT).queue_family_indices(&self.share_families) } else { ci };
+        let buffer = vkr(unsafe { self.device.create_buffer(&ci, None) }, "written-bit map buffer")?;
+        let req = unsafe { self.device.get_buffer_memory_requirements(buffer) };
+        let Some(mem_type) = self.memory_type(req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL) else {
+            unsafe { self.device.destroy_buffer(buffer, None) };
+            return Ok(None);
+        };
+        let pages = size.div_ceil(req.alignment);
+        let mut m = MarksMap { buffer, size, window, page: req.alignment, mem_type, blocks: Vec::new(), next: MARKS_BLOCK, bound: vec![0; pages.div_ceil(64) as usize], pending: Vec::new(), fills: Vec::new(), bytes: 0 };
+        m.cover(self, dense_from, size)?;
+        Ok(Some(m))
     }
 
     /// Records with `f`, submits and waits.

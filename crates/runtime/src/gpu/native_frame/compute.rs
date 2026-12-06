@@ -19,6 +19,7 @@
 //! `Host`.
 
 use super::effects::Host;
+use super::guest::{Guest, Why, covered};
 use super::regs::{Regs, Space};
 use ash::vk;
 use std::collections::{BTreeMap, HashMap};
@@ -179,7 +180,7 @@ pub fn program_extent(code: &[u32]) -> Result<usize, &'static str> {
 
 /// The longest prefix of `[addr, addr + len)` the arena reads (a multiple of 4 bytes), or None when not even 4 bytes
 /// read. A read that works makes every shorter one work, so the length is found by halving.
-fn read_prefix(arena: &dyn Arena, addr: u64, len: u64) -> Option<Vec<u8>> {
+pub(super) fn read_prefix(arena: &dyn Arena, addr: u64, len: u64) -> Option<Vec<u8>> {
     let (mut ok, mut bad) = (0u64, len / 4);
     let mut best = Vec::new();
     while bad - ok > 1 {
@@ -824,7 +825,7 @@ impl ComputeConsumer {
 use super::issue::arena::RangeSet;
 use super::issue::seam::{Arena, BufRef, Ctx, DispatchConsumer, Hole, Surface, Unrun, Use, hole};
 use crate::gpu::desc::{Tsharp, Vsharp};
-use rdna::analysis::{Plan, Prov, Ptr, ResKind};
+use rdna::analysis::{Plan, ResKind};
 use rdna::translate::{self as tr, ImageDim, NumClass, ResSpec};
 
 /// The layouts a dispatch's descriptors carry: the recorder's `image_use` moves an image to the layout of its
@@ -922,115 +923,6 @@ pub trait CsGpu {
     fn watchdog(&mut self) -> Result<vk::Buffer, &'static str>;
     /// A new frame: the ring starts over (the earlier frame is complete).
     fn reset(&mut self);
-}
-
-/// Why a dispatch is skipped: the verdict's name, the hole's name, and the address the hole is about.
-#[derive(Clone, Debug)]
-pub(super) struct Why {
-    verdict: &'static str,
-    detail: Option<u32>,
-    pub(super) hole: String,
-    addr: Option<u64>,
-}
-
-impl Why {
-    fn new(name: &'static str) -> Why {
-        Why { verdict: name, detail: None, hole: name.to_string(), addr: None }
-    }
-
-    fn at(name: &'static str, addr: u64) -> Why {
-        Why { addr: Some(addr), ..Why::new(name) }
-    }
-
-    fn named(verdict: &'static str, hole: impl Into<String>, addr: u64) -> Why {
-        Why { verdict, detail: None, hole: hole.into(), addr: Some(addr) }
-    }
-
-    fn verdict(&self) -> Verdict {
-        match self.detail {
-            Some(d) => Verdict::SkipDetail(self.verdict, d),
-            None => Verdict::Skip(self.verdict),
-        }
-    }
-}
-
-/// Guest words as the walk may use them: not written by an earlier dispatch of the frame (the CPU does not
-/// know those bytes), and proven by the save.
-struct Guest<'a> {
-    arena: &'a dyn Arena,
-    written: &'a [GuestRange],
-    /// What dispatches wrote that the CPU view has not been given yet (read back by the walk when asked).
-    stale: &'a RangeSet,
-    /// What the walk skipped: a word a skipped command may have written is not the save's.
-    unrun: &'a Unrun,
-    /// Whether an unknown writer counts (a dispatch about to run: yes; naming what a skipped one would have written:
-    /// no, so that its own cause shows and one unknown does not make every later one).
-    blanket: bool,
-}
-
-fn overlaps(a: GuestRange, b: GuestRange) -> bool {
-    a.base < b.base + b.len && b.base < a.base + a.len
-}
-
-/// Whether `r` lies wholly inside what earlier dispatches wrote.
-fn covered(written: &[GuestRange], r: GuestRange) -> bool {
-    let mut spans: Vec<(u64, u64)> = written.iter().filter(|w| overlaps(**w, r)).map(|w| (w.base, w.base + w.len)).collect();
-    spans.sort_unstable();
-    let mut at = r.base;
-    for (lo, hi) in spans {
-        if lo > at {
-            break;
-        }
-        at = at.max(hi);
-    }
-    at >= r.base + r.len
-}
-
-impl Guest<'_> {
-    fn word(&self, addr: u64) -> Result<u32, Why> {
-        let r = GuestRange { base: addr, len: 4 };
-        if self.stale.overlaps(addr, addr + 4) {
-            return Err(Why::at(refusal::DESC_BLOCK_GPU_WRITTEN, addr));
-        }
-        // A word a skipped command may have written is not the save's.
-        if if self.blanket { self.unrun.covers(r) } else { self.unrun.covers_known(r) } {
-            return Err(Why::at(refusal::UNRUN_WRITER_READ, addr));
-        }
-        // A word a dispatch wrote and the walk read back is the device's, whatever the save says of the frame start.
-        if !covered(self.written, r) {
-            if let Some(kind) = self.arena.save_hole(r) {
-                return Err(Why::named(refusal::DESC_NOT_PROVEN, kind, addr));
-            }
-        }
-        let mut b = [0u8; 4];
-        self.arena.read(r, &mut b).map_err(|n| Why::at(n, addr))?;
-        Ok(u32::from_le_bytes(b))
-    }
-
-    fn ptr(&self, p: &Ptr, user: &[u32], code_base: u64) -> Result<u64, Why> {
-        match p {
-            Ptr::User(i) => match (user.get(*i as usize), user.get(*i as usize + 1)) {
-                (Some(&lo), Some(&hi)) => Ok(lo as u64 | (hi as u64) << 32),
-                _ => Err(Why::new(refusal::DESC_UNRESOLVED)),
-            },
-            Ptr::Mem(inner, off) => {
-                let at = self.ptr(inner, user, code_base)? + *off as u64;
-                Ok(self.word(at)? as u64 | (self.word(at + 4)? as u64) << 32)
-            }
-            Ptr::Pc(o) => Ok(code_base + *o),
-        }
-    }
-
-    fn prov(&self, p: &Prov, user: &[u32], code_base: u64) -> Result<u32, Why> {
-        match p {
-            Prov::User(i) => user.get(*i as usize).copied().ok_or_else(|| Why::new(refusal::DESC_UNRESOLVED)),
-            Prov::Const(c) => Ok(*c),
-            Prov::Mem(ptr, off) => self.word(self.ptr(ptr, user, code_base)? + *off as u64),
-            Prov::PtrLo(ptr, b) => Ok((self.ptr(ptr, user, code_base)? + *b as u64) as u32),
-            Prov::PtrHi(ptr, b) => Ok(((self.ptr(ptr, user, code_base)? + *b as u64) >> 32) as u32),
-            Prov::Unknown | Prov::Table(..) => Err(Why::new(refusal::DESC_UNRESOLVED)),
-        }
-    }
 }
 
 /// The number class of a T# format (`NumClass`): integer formats by their number kind, every other one float.
@@ -1153,7 +1045,7 @@ pub struct SeamCompute {
 }
 
 /// Program words are read in these sizes, the smallest first: a program ends at its own s_endpgm.
-const CODE_READS: [u64; 5] = [512, 2048, 8192, 32768, 131072];
+pub(super) const CODE_READS: [u64; 5] = [512, 2048, 8192, 32768, 131072];
 
 impl SeamCompute {
     pub fn new(slots: Arc<dyn ComputeSlotSource>, gpu: Box<dyn CsGpu>) -> SeamCompute {
@@ -1285,7 +1177,7 @@ impl SeamCompute {
         let analysed = self.plan(arena, program, code_base, user_sgprs)?;
         let plan = &analysed.plan;
         let user: Vec<u32> = (0..user_sgprs).map(|i| regs.get(Space::Sh, REG_USER_DATA + i)).collect();
-        let guest = Guest { arena, written: &self.written, stale: &self.stale, unrun, blanket: true };
+        let guest = Guest { arena, written: &self.written, stale: &self.stale, unrun, blanket: true, log: None };
         plan.resources.iter().map(|res| {
             if !matches!(res.kind, ResKind::Buffer | ResKind::Image) {
                 return Ok(None);
@@ -1367,7 +1259,7 @@ impl SeamCompute {
                     return Err(Why { detail: Some(cx.unrun.unknown.min(u64::from(u32::MAX)) as u32), ..Why::at(refusal::INDIRECT_ARGS_UNRUN_WRITER, r.base) });
                 }
                 if thread_dims || start != [0, 0, 0] {
-                    let g = Guest { arena: cx.io.arena, written: &self.written, stale: &self.stale, unrun: &*cx.unrun, blanket: true };
+                    let g = Guest { arena: cx.io.arena, written: &self.written, stale: &self.stale, unrun: &*cx.unrun, blanket: true, log: None };
                     [g.word(r.base)?, g.word(r.base + 4)?, g.word(r.base + 8)?]
                 } else {
                     args = Some(BufRef { len: 12, ..buf });
@@ -1422,7 +1314,7 @@ impl SeamCompute {
             return Err(Why::new(refusal::SGPR_BLOCK_TOO_LARGE));
         }
         let user: Vec<u32> = (0..user_sgprs).map(|i| regs.get(Space::Sh, REG_USER_DATA + i)).collect();
-        let guest = Guest { arena: cx.io.arena, written: &self.written, stale: &self.stale, unrun: &*cx.unrun, blanket: true };
+        let guest = Guest { arena: cx.io.arena, written: &self.written, stale: &self.stale, unrun: &*cx.unrun, blanket: true, log: None };
 
         // The SGPR block: user data, scalar loads the CPU resolves, resource info, the program's address.
         let mut block = vec![0u32; (block_dwords as usize).next_multiple_of(4).max(tr::SGPR_DATA_USER as usize)];
@@ -1654,7 +1546,7 @@ impl SeamCompute {
         }
         let mut stores: Vec<Store> = Vec::new();
         {
-            let guest = Guest { arena: cx.io.arena, written: &self.written, stale: &self.stale, unrun: &*cx.unrun, blanket: false };
+            let guest = Guest { arena: cx.io.arena, written: &self.written, stale: &self.stale, unrun: &*cx.unrun, blanket: false, log: None };
             for res in plan.resources.iter().filter(|r| r.written) {
                 let mut w = [0u32; 8];
                 let mut unread: Option<&'static str> = None;

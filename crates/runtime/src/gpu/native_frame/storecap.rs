@@ -245,6 +245,13 @@ fn indirect_slot(es: u64, header: Option<u64>) -> Result<Option<u8>, String> {
     Ok(slot)
 }
 
+impl StageIo {
+    /// The old core's preparation of a stage, as the draw lane takes it (the store tool's capture).
+    pub fn of(p: &Prepared) -> StageIo {
+        StageIo::build(&p.insts, &p.tr, p.code_hash, p.resources.clone(), p.reads.clone(), p.sgpr_data.clone())
+    }
+}
+
 struct Hook {
     shared: Arc<Mutex<State>>,
     queue: String,

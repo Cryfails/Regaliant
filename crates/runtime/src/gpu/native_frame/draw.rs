@@ -1,8 +1,8 @@
 //! M1 lane B: the draw consumer of the native replay (`issue::seam::DrawConsumer`).
 //!
 //! At each draw the walk hands over the register file. This lane
-//! 1. prepares the draw's two stages from the registers (`shaders::prepare_ngg` and `prepare_ps`, the old core's
-//!    resolver: the stage's code hash, its descriptors decoded from guest memory, its SGPR data) and looks the pair
+//! 1. prepares the draw's two stages from the registers (`stagedecode::NativeStages`: the stage's code hash, its
+//!    descriptors decoded through the arena, its SGPR data) and looks the pair
 //!    up in the shader store (`ShaderStore::graphics`; a miss is the hole `store_miss`);
 //! 2. decodes the targets (`targets.rs`) and the pipeline state from the registers, through the code the native part
 //!    uses (`emit::State::from_facts`, `RasterRegs::facts`, `DsRegs::facts`, `viewport_of`, `scissor_of`, the native
@@ -27,14 +27,14 @@
 //! skipped command may have; if so the draw refuses by name (`indirect_args_unrun_writer`, `index_unrun_writer`).
 //!
 //! The Vulkan calls sit behind [`DrawDevice`], the stage preparation behind [`Stages`]: tests drive the lane with
-//! fakes of both and of the seam's traits. [`VkDraw`] and [`OldStages`] are the real ones.
+//! fakes of both and of the seam's traits. [`VkDraw`] and `stagedecode::NativeStages` are the real ones.
 //!
 //! What this lane needs from the others (checked at the draw, refused by name when it does not hold):
 //! * Lane A: `Recorder::image_use` leaves a surface in `GENERAL` for every use (attachments and sampled images are
 //!   bound in GENERAL, as the old core does); `Recorder::buffer_use` is declared before the rendering begins (this
 //!   lane does); the arena buffers have STORAGE_BUFFER usage. The replay brings Vulkan up with
 //!   `direct::device::enable_tool()` called first (the shader-object device), and the frame's blocks are mapped in
-//!   the process while a draw is prepared (`OldStages` reads descriptors from guest memory, as `census.rs` does).
+//!   the process while a draw is prepared (the shader objects' headers are found there, as `census.rs` does).
 //! * Lane F: the pair's stages are translations of the stages this draw prepares (the descriptor binding numbers of
 //!   the stored objects are the translation's); `GraphicsProgram::set_layout` is a push-descriptor layout and its
 //!   `pipeline_layout` has the 8-byte SGPR push range when a stage uses it; every resource the translation binds is
@@ -56,7 +56,8 @@ use crate::gpu::native_pass::direct::part::{
 use crate::gpu::native_pass::direct::shaders::GraphicsShaders;
 use crate::gpu::native_pass::tables;
 use crate::gpu::desc::Tsharp;
-use crate::gpu::shaders::{self, Prepared, RegRead, Resolved};
+use crate::gpu::desc::Resolved;
+use crate::gpu::shaders::Translated;
 use crate::hle::libs::agc_cmd::op;
 use ash::vk;
 use rdna::translate::{self as tr, BindingKind};
@@ -196,7 +197,7 @@ pub(super) fn save_kind_name(kind: &str) -> &'static str {
 /// What one prepared stage hands the draw: plain data, so tests need no translation.
 #[derive(Clone, Debug)]
 pub struct StageIo {
-    /// `Prepared::code_hash`: the stage's half of the store key.
+    /// The stage's code hash (`compute::content_hash` of its words): its half of the store key.
     pub code_hash: u64,
     /// The translation's bindings: descriptor slot and kind.
     pub bindings: Vec<tr::Binding>,
@@ -232,34 +233,35 @@ pub struct StageIo {
 }
 
 impl StageIo {
-    pub fn of(p: &Prepared) -> StageIo {
-        let d = p.tr.derived();
+    /// A prepared stage as the lane takes it: the program, its translation, the descriptors it read and the SGPR data.
+    pub fn build(insts: &[rdna::Inst], tr: &Translated, code_hash: u64, resources: Vec<Resolved>, reads: Vec<(u64, u64)>, sgpr_data: Vec<u32>) -> StageIo {
+        let d = tr.derived();
         StageIo {
-            code_hash: p.code_hash,
-            bindings: p.tr.out.bindings.clone(),
-            resources: p.resources.clone(),
-            written: p.tr.plan.resources.iter().map(|r| r.written).collect(),
-            read: p.tr.plan.resources.iter().map(|r| r.read).collect(),
-            reads: p.reads.clone(),
-            sgpr_data: p.sgpr_data.clone(),
+            code_hash,
+            bindings: tr.out.bindings.clone(),
+            resources,
+            written: tr.plan.resources.iter().map(|r| r.written).collect(),
+            read: tr.plan.resources.iter().map(|r| r.read).collect(),
+            reads,
+            sgpr_data,
             res_info: d.res_info as usize,
-            sgpr_pc: p.tr.out.sgpr_pc,
-            hw_bounds: p.tr.spec.hw_bounds,
-            unchecked_res: p.tr.out.unchecked_res,
-            mrt_mask: p.tr.out.mrt_mask,
+            sgpr_pc: tr.out.sgpr_pc,
+            hw_bounds: tr.spec.hw_bounds,
+            unchecked_res: tr.out.unchecked_res,
+            mrt_mask: tr.out.mrt_mask,
             address_mode: d.zero_page || d.has_marks || d.gpu_res != 0 || d.gpu_loads != 0,
-            batched: p.tr.out.batched,
+            batched: tr.out.batched,
             sample_uses: {
-                let mut v: Vec<(usize, usize, bool, u32)> = p.tr.plan.inst_res.iter().filter_map(|(pc, &(img, smp))| {
+                let mut v: Vec<(usize, usize, bool, u32)> = tr.plan.inst_res.iter().filter_map(|(pc, &(img, smp))| {
                     let smp = smp?;
-                    let ins = p.insts.binary_search_by_key(pc, |i| i.pc).ok().map(|k| &p.insts[k]);
+                    let ins = insts.binary_search_by_key(pc, |i| i.pc).ok().map(|k| &insts[k]);
                     let plain = ins.and_then(|i| i.name()).is_some_and(is_plain_sample);
                     Some((img, smp, plain, ins.map_or(u32::MAX, |i| i.mimg_dim())))
                 }).collect();
                 v.sort_unstable();
                 v
             },
-            image_uses: super::images::image_uses(&p.insts, &p.tr.plan),
+            image_uses: super::images::image_uses(insts, &tr.plan),
         }
     }
 }
@@ -357,162 +359,24 @@ fn instance_slot_of(issue: &Issue, pair: &StagePair) -> Result<Option<u8>, &'sta
     Ok(decoded)
 }
 
+/// What a stage's preparation reads: guest words through the walk's arena, and the image store (whether a sampled image
+/// is a depth view).
+pub struct StageMem<'a> {
+    pub arena: &'a dyn super::issue::seam::Arena,
+    pub images: &'a dyn super::issue::seam::ImageStore,
+}
+
 /// Where a draw's stages come from.
 pub trait Stages {
-    fn prepare(&mut self, regs: &Regs) -> Result<StagePair, &'static str>;
+    /// The draw's two stages from its registers; `mem` is what the lane reads guest words and the frame's surfaces from.
+    fn prepare(&mut self, regs: &Regs, mem: &StageMem<'_>) -> Result<StagePair, &'static str>;
     /// The next frame of a session starts.
     fn begin_frame(&mut self) {}
-}
-
-struct RegView<'a>(&'a Regs);
-
-impl RegRead for RegView<'_> {
-    fn sh(&self, i: u32) -> u32 {
-        self.0.sh.get(i as usize).copied().unwrap_or(0)
-    }
-    fn ctx(&self, a: u32) -> u32 {
-        targets::ctx(self.0, a)
-    }
-}
-
-/// The old core's stage preparation over the walk's registers (guest memory is read in place).
-#[derive(Default)]
-pub struct OldStages {
-    /// The text of the last failure (the refusal name stays `stage_prepare_failed`).
-    pub last_error: Option<String>,
-    /// Stage addresses whose shader object was registered (see `register`), with the start-instance slot of the
-    /// shader object found next to the code and its address and stage kind.
-    registered: std::collections::HashMap<u64, (Instance, Option<(u64, u8)>)>,
-    /// The replay uses the shared store: each draw gets its keys (`StagePair::key`, `StagePair::key_indirect`).
-    pub shared_keys: bool,
-    /// The keys made so far, by everything the key is made from (a frame has hundreds of distinct combinations
-    /// over thousands of draws).
-    keys: std::collections::HashMap<KeyInputs, Result<u64, &'static str>>,
-    /// The code hash each stage address had when first prepared, and the frame of the session it was.
-    seen: std::collections::HashMap<u64, (u64, u64)>,
-    /// The frame of the session (0 for the first).
-    frame: u64,
-}
-
-/// What a draw's shared key is made from besides the stages' code and headers: the translations, the shader objects,
-/// the rect-list bit, the vertex form, and the registers `fromsave` reads for the pixel inputs (SPI_PS_IN_CONTROL and
-/// the controls it counts).
-#[derive(PartialEq, Eq, Hash)]
-struct KeyInputs {
-    rect_list: bool,
-    instance_slot: Option<u8>,
-    vertex: (u64, u64, Option<u64>),
-    pixel: Option<(u64, u64, Option<u64>)>,
-    in_control: u32,
-    controls: Vec<u32>,
-}
-
-impl OldStages {
-    /// The draw's shared key, from the stages it prepared and the shader objects found beside their code.
-    fn shared_key(&mut self, regs: &Regs, vs: &Prepared, ps: Option<&Prepared>, vs_header: Option<(u64, u8)>, ps_header: Option<(u64, u8)>, instance_slot: Option<u8>) -> Result<u64, &'static str> {
-        use crate::gpu::native_pass::direct::store::fromsave::{self, Stage};
-        // A shader object of another stage kind beside the code would be a different program: it has no record.
-        if vs_header.is_some_and(|(_, kind)| kind != 2) || ps_header.is_some_and(|(_, kind)| kind != 1) {
-            return Err("store_miss");
-        }
-        let unset = |v: u32| if v == super::census::UNSET { 0 } else { v };
-        let ctx = |index: u32| unset(regs.ctx.get(index as usize).copied().unwrap_or(0));
-        let prim = regs.uc.get(0x242).copied().unwrap_or(0);
-        let in_control = ctx(0x1b6);
-        let inputs = KeyInputs {
-            rect_list: prim & 0x3F == 0x11,
-            instance_slot,
-            vertex: (vs.code_hash, vs.tr.key, vs_header.map(|h| h.0)),
-            pixel: ps.map(|p| (p.code_hash, p.tr.key, ps_header.map(|h| h.0))),
-            in_control,
-            controls: (0..(in_control & 0x3f).min(32)).map(|i| ctx(0x191 + i)).collect(),
-        };
-        if let Some(found) = self.keys.get(&inputs) {
-            return *found;
-        }
-        let made = fromsave::shared_key(
-            prim, Stage { prepared: vs, header: vs_header.map(|h| h.0) },
-            ps.map(|prepared| Stage { prepared, header: ps_header.map(|h| h.0) }), &ctx, instance_slot,
-        );
-        self.keys.insert(inputs, made);
-        made
-    }
-
-    /// Registers the shader object laid out after a stage's code, as the game's own registration did and as the
-    /// store input's walk did (`census::locate_header`): the program's size is then the registered one, which is
-    /// what the stage's code hash covers (and so what the store's `GraphicsKey` holds). A stage without a header
-    /// next to its code (the eboot's) stays unregistered.
-    fn register(&mut self, addr: u64) -> (Instance, Option<(u64, u8)>) {
-        if addr == 0 {
-            return (Instance::Unread, None);
-        }
-        *self.registered.entry(addr).or_insert_with(|| match super::census::locate_header(addr) {
-            Some((h, kind, _)) => {
-                let rd = |a: u64| -> Option<u32> { crate::mem::readable(a, 4).then(|| unsafe { std::ptr::read_unaligned(a as *const u32) }) };
-                (instance_of_header(h, kind, &rd), Some((h, kind)))
-            }
-            None => (Instance::Unread, None),
-        })
-    }
 }
 
 /// Whether a stage address's code hash `now` contradicts the one it had in an earlier frame (`seen`: hash and frame).
 pub fn code_changed(seen: Option<(u64, u64)>, now: u64, frame: u64) -> bool {
     matches!(seen, Some((hash, first)) if first < frame && hash != now)
-}
-
-impl OldStages {
-    fn note_code(&mut self, addr: u64, hash: u64) -> Result<(), &'static str> {
-        let seen = self.seen.get(&addr).copied();
-        if code_changed(seen, hash, self.frame) {
-            return Err(refusal::STAGE_CODE_CHANGED);
-        }
-        self.seen.entry(addr).or_insert((hash, self.frame));
-        Ok(())
-    }
-}
-
-impl Stages for OldStages {
-    fn prepare(&mut self, regs: &Regs) -> Result<StagePair, &'static str> {
-        let view = RegView(regs);
-        let (vs_addr, ps_addr) = (shaders::ngg_addr_of(&view), shaders::ps_addr_of(&view));
-        let (instance, vs_header) = self.register(vs_addr);
-        let (_, ps_header) = self.register(ps_addr);
-        let mut fail = |e: String| {
-            self.last_error = Some(e);
-            refusal::STAGE_PREPARE_FAILED
-        };
-        let vs = shaders::prepare_ngg(&view).map_err(&mut fail)?;
-        let ps = if ps_addr != 0 { Some(shaders::prepare_ps(&view).map_err(&mut fail)?) } else { None };
-        self.note_code(vs_addr, vs.code_hash)?;
-        if let Some(p) = &ps {
-            self.note_code(ps_addr, p.code_hash)?;
-        }
-        let (key, key_indirect) = if self.shared_keys {
-            let plain = self.shared_key(regs, &vs, ps.as_ref(), vs_header, ps_header, None);
-            // An indirect draw asks for the base-instance form of the vertex stage (the slot its header names).
-            let indirect = match instance {
-                Instance::Slot(slot) => Some(match shaders::with_base_instance(u16::from(slot), || shaders::prepare_ngg(&view)) {
-                    Ok(based) => self.shared_key(regs, &based, ps.as_ref(), vs_header, ps_header, Some(slot)),
-                    Err(e) => {
-                        self.last_error = Some(e);
-                        Err(refusal::STAGE_PREPARE_FAILED)
-                    }
-                }),
-                Instance::NoSlot | Instance::Unread => None,
-            };
-            (Some(plain), indirect)
-        } else {
-            (None, None)
-        };
-        Ok(StagePair {
-            vertex: StageIo::of(&vs), pixel: ps.as_ref().map(StageIo::of), instance, header: vs_header.map(|h| h.0), key, key_indirect,
-        })
-    }
-
-    fn begin_frame(&mut self) {
-        self.frame += 1;
-    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1323,14 +1187,17 @@ impl DrawLane {
         DrawLane { dev, stages, group: None, last: None, wd: WatchdogBook::default(), stored: Vec::new(), named: BTreeSet::new(), wrote: reads::Wrote::default() }
     }
 
-    /// The real lane: the process's Vulkan device and the old core's stage preparation.
+    /// The real lane: the process's Vulkan device and the native stage decode.
     pub fn live() -> Result<DrawLane, String> {
-        Ok(DrawLane::new(Box::new(VkDraw::new()?), Box::new(OldStages::default())))
+        Ok(DrawLane::new(Box::new(VkDraw::new()?), Box::new(super::stagedecode::NativeStages::new(false))))
     }
 
     /// `live`, with each draw's shared-store key made (the replay's store is the shared one).
     pub fn live_shared() -> Result<DrawLane, String> {
-        Ok(DrawLane::new(Box::new(VkDraw::new()?), Box::new(OldStages { shared_keys: true, ..OldStages::default() })))
+        #[cfg(feature = "stage-compare")]
+        return Ok(DrawLane::new(Box::new(VkDraw::new()?), Box::new(super::stage_compare::CompareStages::new())));
+        #[cfg(not(feature = "stage-compare"))]
+        Ok(DrawLane::new(Box::new(VkDraw::new()?), Box::new(super::stagedecode::NativeStages::new(true))))
     }
 
     /// Whether a rendering instance is open (tests).
@@ -1356,7 +1223,7 @@ impl DrawLane {
         let pair = match prepared {
             Some(p) => Some(p),
             None if refusal_name == refusal::STAGE_PREPARE_FAILED => None,
-            None => match self.stages.prepare(c.regs) {
+            None => match self.stages.prepare(c.regs, &StageMem { arena: cx.io.arena, images: &*cx.images }) {
                 Ok(p) => {
                     fresh = p;
                     Some(&fresh)
@@ -1560,7 +1427,7 @@ impl DrawLane {
         let Some(issue) = planned else { return Ok(Drawn::default()) };
         let regs = c.regs;
         self.stored.clear();
-        let pair: &StagePair = prepared.insert(self.stages.prepare(regs)?);
+        let pair: &StagePair = prepared.insert(self.stages.prepare(regs, &StageMem { arena: cx.io.arena, images: &*cx.images })?);
         for io in [Some(&pair.vertex), pair.pixel.as_ref()].into_iter().flatten() {
             for b in &io.bindings {
                 if let BindingKind::StorageImage(res) = b.kind {

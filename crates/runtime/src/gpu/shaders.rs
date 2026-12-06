@@ -6,7 +6,7 @@ use super::cp::{Cp, Space};
 use super::desc::{Tsharp, Vsharp};
 use super::native_pass::direct::work;
 use parking_lot::Mutex;
-use rdna::analysis::{Plan, Prov, Ptr, ResKind};
+use rdna::analysis::{Plan, Prov, Ptr, ResKind, format_resources};
 use rdna::translate::{self, ImageDim, MrtSpec, NumClass, Output, PsInput, ResSpec, Spec, Stage};
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
@@ -996,18 +996,8 @@ impl<'a> Reader<'a> {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
-pub enum Resolved {
-    Buffer(Vsharp),
-    /// A base address and, for data loads at constant offsets, the bytes they
-    /// read from it.
-    Global(u64, Option<u64>),
-    Image(Tsharp),
-    /// The entries of an image table (None: unusable entry, bound as a
-    /// dummy image).
-    ImageTable(Vec<Option<Tsharp>>),
-    Sampler([u32; 4]),
-}
+/// (Defined in `desc.rs`, where the descriptor types are: the native draw lane uses it without this module.)
+pub use super::desc::Resolved;
 
 /// What preparing a stage found in guest memory, shared by the
 /// preparation's copies (one allocation: a copy costs no deep copy).
@@ -4234,28 +4224,6 @@ thread_local! {
     static LOCAL_DIM3: std::cell::RefCell<super::fx::Map<u64, u64>> = std::cell::RefCell::new(super::fx::Map::default());
     /// `d2_resources` per plan.
     static LOCAL_DIM2: std::cell::RefCell<super::fx::Map<u64, (u64, u64)>> = std::cell::RefCell::new(super::fx::Map::default());
-}
-
-/// The resources of `plan` whose V# format and swizzle the translation
-/// reads (format loads and stores, typed buffer ones included; a bit per
-/// resource, all past 64). Other buffers keep them out of their spec: one
-/// translation whatever the title's descriptors hold there (and a spec a
-/// shader object alone can give, `guess_compute_spec`).
-fn format_resources(insts: &[rdna::Inst], plan: &Plan) -> u64 {
-    if plan.resources.len() > 64 {
-        return u64::MAX;
-    }
-    let mut m = 0u64;
-    for i in insts {
-        let Some(n) = i.name() else { continue };
-        let n = n.strip_prefix('t').unwrap_or(n);
-        if n.starts_with("buffer_load_format_") || n.starts_with("buffer_store_format_") {
-            if let Some(&(r, _)) = plan.inst_res.get(&i.pc) {
-                m |= 1 << r.min(63);
-            }
-        }
-    }
-    m
 }
 
 /// Learned resources keyed as a preparation keys them now (the store keeps

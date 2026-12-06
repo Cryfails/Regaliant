@@ -25,6 +25,7 @@ pub mod draw;
 pub mod compute;
 pub mod effects;
 pub mod file_host;
+mod guest;
 pub mod images;
 pub mod issue;
 pub(crate) mod offscreen;
@@ -34,6 +35,9 @@ pub(crate) mod saved_mem;
 pub mod replay_cli;
 pub(crate) mod present;
 pub mod save;
+#[cfg(feature = "stage-compare")]
+pub mod stage_compare;
+pub mod stagedecode;
 pub mod savedstore;
 pub mod savefmt;
 pub mod storecap;

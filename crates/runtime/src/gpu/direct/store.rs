@@ -15,7 +15,7 @@ pub(crate) mod compute;
 pub(crate) mod computevk;
 pub(crate) mod fromsave;
 pub(in crate::gpu::native_pass) mod kinds;
-mod layout;
+pub(crate) mod layout;
 mod native;
 pub(crate) mod census;
 pub(in crate::gpu::native_pass) mod recipe;

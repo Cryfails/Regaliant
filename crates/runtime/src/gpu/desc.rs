@@ -138,3 +138,17 @@ mod tests {
         assert_eq!(v.byte_size(), Some(0x8000));
     }
 }
+
+/// A descriptor a stage's code names, as read from guest memory.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Resolved {
+    Buffer(Vsharp),
+    /// A base address and, for data loads at constant offsets, the bytes they
+    /// read from it.
+    Global(u64, Option<u64>),
+    Image(Tsharp),
+    /// The entries of an image table (None: unusable entry, bound as a
+    /// dummy image).
+    ImageTable(Vec<Option<Tsharp>>),
+    Sampler([u32; 4]),
+}

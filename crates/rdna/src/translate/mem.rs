@@ -2791,10 +2791,10 @@ fn table_slot(tr: &mut T, ins: &Inst, pc: u32, r: usize) -> R<Word> {
 fn ring_hole(tr: &mut T, code: u32, addr: Word, extra: Word) -> R<()> {
     use super::ring as rg;
     let (u, u64t, bt) = (tr.t.u32, tr.t.u64, tr.t.bool_);
-    let var = tr.ring_push.ok_or("the refusal ring's push constants were not declared")?;
+    let (var, m_seq, m_addr) = tr.ring_push.ok_or("the refusal ring's push constants were not declared")?;
     let pu = tr.b.type_pointer(None, StorageClass::PushConstant, u);
     let pq = tr.b.type_pointer(None, StorageClass::PushConstant, u64t);
-    let (i1, i2) = (tr.u(1), tr.u(2));
+    let (i1, i2) = (tr.u(m_seq), tr.u(m_addr));
     let ps = e(tr.b.access_chain(pu, None, var, [i1]))?;
     let seq = e(tr.b.load(u, None, ps, None, []))?;
     let pa = e(tr.b.access_chain(pq, None, var, [i2]))?;

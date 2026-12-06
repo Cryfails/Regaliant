@@ -1111,8 +1111,8 @@ pub(crate) struct T<'a> {
     /// byte offset each such load used (Function variables).
     pub image_tables: HashMap<usize, u32>,
     /// `ring_writes`: the push constant block variable holding the command's sequence number and the refusal ring's
-    /// address (`ring::PUSH_SEQ`, `ring::PUSH_ADDR`), and its member types.
-    pub ring_push: Option<Word>,
+    /// address (`ring::PUSH_SEQ`, `ring::PUSH_ADDR`), and the members of the two in it.
+    pub ring_push: Option<(Word, u32, u32)>,
     pub table_offsets: HashMap<u32, Word>,
     /// Sampler resources, and their variables (declared at first use) for
     /// plain and for depth-compare instructions.
@@ -2846,8 +2846,8 @@ pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
     b.extension("SPV_KHR_storage_buffer_storage_class");
     // A bindless image table's refusals are appended to the GPU refusal ring through its device address.
     let ring_writes = spec.bindless && plan.resources.iter().any(|x| x.kind == ResKind::ImageTable);
-    if ring_writes && (spec.stage == Stage::Compute || spec.sgpr_pc.is_none() || spec.batched) {
-        return Err("a bindless image table needs the draw's push constants for the refusal ring".into());
+    if ring_writes && (spec.stage == Stage::Compute || spec.batched) {
+        return Err("a bindless image table is a draw's (not a compute or batched translation's: the refusal ring's push constants)".into());
     }
     if spec.addresses || ring_writes {
         b.capability(Capability::PhysicalStorageBufferAddresses);
@@ -3441,8 +3441,18 @@ pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
         let p = e(tr.b.access_chain(pu, None, var, [z]))?;
         tr.sgpr_base = Some(e(tr.b.load(tr.t.u32, None, p, None, []))?);
         if ring_writes {
-            tr.ring_push = Some(var);
+            tr.ring_push = Some((var, 1, 2));
         }
+    } else if ring_writes {
+        // No SGPR offset in the push constants (the stage's data block starts at its binding's offset): the block holds
+        // the sequence number and the ring's address only.
+        let st = tr.b.id();
+        tr.b.type_struct_id(Some(st), [tr.t.u32, tr.t.u64]);
+        tr.b.decorate(st, Decoration::Block, []);
+        tr.b.member_decorate(st, 0, Decoration::Offset, [Operand::LiteralBit32(ring::PUSH_SEQ)]);
+        tr.b.member_decorate(st, 1, Decoration::Offset, [Operand::LiteralBit32(ring::PUSH_ADDR)]);
+        let pt = tr.b.type_pointer(None, StorageClass::PushConstant, st);
+        tr.ring_push = Some((tr.global_var(pt, StorageClass::PushConstant), 0, 1));
     }
     // Initial state: all registers defined (zero), this lane active.
     let f = tr.bool_c(false);

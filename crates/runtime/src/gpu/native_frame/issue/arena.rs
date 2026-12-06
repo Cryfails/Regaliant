@@ -505,13 +505,19 @@ pub fn cpu_word_of(vers: &[CpuVer], sub: u32, addr: u64) -> Option<u32> {
         return None;
     }
     let page = addr & !(SAVE_PAGE - 1);
+    let v = cpu_page_of(vers, sub, page)?;
+    let off = (addr - page) as usize;
+    Some(u32::from_le_bytes(v.bytes.get(off..off + 4)?.try_into().ok()?))
+}
+
+/// The version of page `page` that submission `sub` sees (the rule of [`cpu_word_of`]).
+pub fn cpu_page_of(vers: &[CpuVer], sub: u32, page: u64) -> Option<&CpuVer> {
     let n = vers.partition_point(|v| (v.page, v.first_sub) <= (page, sub));
     let v = vers.get(n.checked_sub(1)?)?;
     if v.page != page || sub > v.last_sub {
         return None;
     }
-    let off = (addr - page) as usize;
-    Some(u32::from_le_bytes(v.bytes.get(off..off + 4)?.try_into().ok()?))
+    Some(v)
 }
 
 /// The version of the page at `page` that submission `sub` sees: its index in `vers` and its bytes (`cpu_word_of`'s rule).

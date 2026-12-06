@@ -16,6 +16,12 @@
 //! by name (`instance_slot_*`); one whose vertex stage resolves anything on the CPU from the start-instance word is
 //! refused `instance_word_on_cpu` (the old core reads such a draw's arguments on the CPU).
 
+use super::issue::arena::{cpu_page_of, save_hole_besides_of, save_hole_of};
+use super::savefmt::{CPUV_PAGE, CpuVer};
+use super::compute::GuestRange;
+
+/// The save hole kind whose pages the save holds versions of (`guest.rs`).
+const REWROTE_KIND: &str = "cpu_rewrote_between_reads";
 use super::census::{CleanRegs, MirrorHost, clean_copy, header_instance_slot, locate_header, map_frame};
 use super::draw::{StageIo, inert};
 use super::effects::{Host, LabelBook};
@@ -281,10 +287,57 @@ fn queue_name(id: u32) -> String {
     if id == crate::gpu::GFX { "gfx".to_string() } else { format!("acb{id:#x}") }
 }
 
+/// The pages the CPU rewrote during the frame, as the version each submission sees (`cpuv-<i>.bin`). The frame-start
+/// bytes the capture maps are one version of such a page; a descriptor table the game rewrites between submissions is read
+/// by each dispatch as the version its submission saw, as the replay's `guest.rs` reads it. Only a page whose one save
+/// hole is `cpu_rewrote_between_reads` is swapped (the replay's own gate); a submission no version covers sees the frame-start
+/// bytes again, and the replay names such a page as a hole as before.
+struct PageSwap<'a> {
+    vers: &'a [CpuVer],
+    /// The swappable pages: (page, the version in place (its first submission; None: the frame-start bytes), the frame-start bytes once read).
+    pages: Vec<(u64, Option<u32>, Option<Vec<u8>>)>,
+}
+
+impl<'a> PageSwap<'a> {
+    fn new(vers: &'a [CpuVer], holes: &[(String, u64)]) -> PageSwap<'a> {
+        let mut pages: Vec<u64> = vers.iter().map(|v| v.page).collect();
+        pages.dedup();
+        let pages = pages.into_iter().filter(|&page| {
+            let r = GuestRange { base: page, len: CPUV_PAGE as u64 };
+            save_hole_of(holes, r).is_some() && save_hole_besides_of(holes, r, REWROTE_KIND).is_none()
+        }).map(|page| (page, None, None)).collect();
+        PageSwap { vers, pages }
+    }
+
+    /// Submission `k` starts: every swappable page takes the version it sees. `read` gives the page's bytes now,
+    /// `write` replaces them.
+    fn start(&mut self, k: u32, read: &dyn Fn(u64, &mut [u8]), write: &mut dyn FnMut(u64, &[u8])) {
+        for (page, in_place, original) in &mut self.pages {
+            let want = cpu_page_of(self.vers, k, *page);
+            if want.map(|v| v.first_sub) == *in_place {
+                continue;
+            }
+            match want {
+                Some(v) => {
+                    if original.is_none() {
+                        let mut b = vec![0u8; CPUV_PAGE];
+                        read(*page, &mut b);
+                        *original = Some(b);
+                    }
+                    write(*page, &v.bytes);
+                }
+                None => write(*page, original.as_deref().unwrap_or(&[])),
+            }
+            *in_place = want.map(|v| v.first_sub);
+        }
+    }
+}
+
 /// The census's walk, started from the frame's saved registers.
-fn walk(records: &[trace::Record], host: Arc<dyn Host>, put: &dyn Fn(u64, &[u32]), seeds: &[(u32, super::savefmt::RegSeed)], shared: &Arc<Mutex<State>>) {
+fn walk(records: &[trace::Record], host: Arc<dyn Host>, put: &dyn Fn(u64, &[u32]), seeds: &[(u32, super::savefmt::RegSeed)], shared: &Arc<Mutex<State>>, on_start: &mut dyn FnMut(u32)) {
     let book = Arc::new(LabelBook::default());
     let mut readers: Vec<Reader> = Vec::new();
+    let mut starts = 0u32;
     for r in records {
         let i = match readers.iter().position(|x| x.queue == r.queue) {
             Some(i) => i,
@@ -300,7 +353,12 @@ fn walk(records: &[trace::Record], host: Arc<dyn Host>, put: &dyn Fn(u64, &[u32]
             }
         };
         match r.kind {
-            trace::KIND_SUBMISSION_START => readers[i].counts.submits += 1,
+            trace::KIND_SUBMISSION_START => {
+                readers[i].counts.submits += 1;
+                // The numbering of `issue::arena::submission_map`: every START record of the trace, in file order.
+                on_start(starts);
+                starts += 1;
+            }
             trace::KIND_INDIRECT_BUFFER | trace::KIND_SUBMISSION_BUFFER => {
                 put(r.base, &r.words);
                 if r.kind == trace::KIND_SUBMISSION_BUFFER {
@@ -357,9 +415,20 @@ pub fn run(save: &Arc<Save>, host: &Arc<FileHost>, frame: usize, dir: &Path) -> 
     let shared = Arc::new(Mutex::new(State::default()));
     let records = trace::parse(&std::fs::read(save.trace_path(frame)).map_err(|e| format!("trace: {e}"))?)?;
     host.reset(frame)?;
-    let mirror: Arc<dyn Host> = Arc::new(MirrorHost { inner: host.clone() });
+    let mirror = Arc::new(MirrorHost { inner: host.clone() });
     let h2 = host.clone();
-    walk(&records, mirror, &move |a, w| h2.put(a, w), &seeds, &shared);
+    let vers = save.cpu_versions(frame)?;
+    let mut swap = PageSwap::new(vers.as_deref().unwrap_or(&[]), &save.meta.holes[frame]);
+    let (hr, hw, mw) = (host.clone(), host.clone(), mirror.clone());
+    let mut on_start = |k: u32| {
+        swap.start(k, &|a, out| hr.read_bytes(a, out), &mut |a, bytes| {
+            let words: Vec<u32> = bytes.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+            hw.put(a, &words);
+            mw.mirror(a, bytes);
+        });
+    };
+    let mirror: Arc<dyn Host> = mirror;
+    walk(&records, mirror, &move |a, w| h2.put(a, w), &seeds, &shared, &mut on_start);
     let state = Arc::try_unwrap(shared).map_err(|_| "store input still shared".to_string())?.into_inner();
     let mut text = format!("# store input frame {frame}: {blocks} blocks, {:.1} MiB mapped from the save; registers seeded from regs-{frame}.bin\n", bytes as f64 / 1048576.0);
     for p in &problems {
@@ -468,5 +537,39 @@ mod tests {
         assert_eq!(outcomes, [true, true, false, false]);
         assert_eq!(state.dispatches[2].outcome, Err("eboot_regs_vary".to_string()));
         assert_eq!(state.compute.len(), 1);
+    }
+
+    fn ver(page: u64, first: u32, last: u32, fill: u8) -> CpuVer {
+        CpuVer { page, first_sub: first, last_sub: last, bytes: vec![fill; CPUV_PAGE] }
+    }
+
+    #[test]
+    fn a_rewritten_table_page_is_the_version_each_submission_sees_and_only_for_the_rewrite_hole() {
+        const P: u64 = 0x14f0_0080_00;
+        const Q: u64 = 0x14f0_0090_00;
+        const R: u64 = 0x14f0_00a0_00;
+        let vers = vec![ver(P, 0, 0, 0x11), ver(P, 1, 2, 0x22), ver(Q, 0, 3, 0x33), ver(R, 1, 1, 0x44)];
+        let holes = vec![
+            (REWROTE_KIND.to_string(), P),
+            (REWROTE_KIND.to_string(), Q),
+            ("gpu_image_contents".to_string(), Q),
+            (REWROTE_KIND.to_string(), R),
+        ];
+        let mut swap = PageSwap::new(&vers, &holes);
+        // Q has another hole: not swapped. P and R are.
+        assert_eq!(swap.pages.iter().map(|p| p.0).collect::<Vec<_>>(), vec![P, R]);
+        let mem = std::cell::RefCell::new(HashMap::from([(P, vec![0xaau8; CPUV_PAGE]), (R, vec![0xbbu8; CPUV_PAGE])]));
+        let mut step = |k: u32| {
+            swap.start(k, &|a, out| out.copy_from_slice(&mem.borrow()[&a]), &mut |a, b| {
+                mem.borrow_mut().insert(a, b.to_vec());
+            });
+            (mem.borrow()[&P][0], mem.borrow()[&R][0])
+        };
+        // Submission 0: P's first version, R has none (frame-start bytes). Submission 1: the second version of P and R's.
+        assert_eq!(step(0), (0x11, 0xbb));
+        assert_eq!(step(1), (0x22, 0x44));
+        assert_eq!(step(2), (0x22, 0xbb));
+        // No version covers submission 3: the frame-start bytes of P come back.
+        assert_eq!(step(3), (0xaa, 0xbb));
     }
 }

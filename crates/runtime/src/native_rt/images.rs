@@ -1189,7 +1189,11 @@ impl Reg {
         if n.mem != ash::vk::DeviceMemory::null() && n.bytes >= 32 << 20 {
             static OWN_SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
             if OWN_SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 64 {
-                crate::info!("native exec: an image in memory of its own: {:#x} {}x{}x{} {:?} ({} levels{}, {} MiB) made at flip {}", grown.base, grown.width, grown.height, grown.layers, grown.format, grown.levels, if grown.ty3d { ", 3D" } else { "" }, n.bytes >> 20, self.title_flip);
+                // (A 3D one with its T#'s words: the rainbow fault's walks each made one of a known
+                // image's base, format and size with a depth of 257-7,310, NATIVE-FINDINGS.md
+                // 2026-12-06.)
+                let words = if grown.ty3d { self.cur_raw.map_or(String::new(), |r| format!(", its T# {r:08x?}")) } else { String::new() };
+                crate::info!("native exec: an image in memory of its own: {:#x} {}x{}x{} {:?} ({} levels{}, {} MiB) made at flip {}{words}", grown.base, grown.width, grown.height, grown.layers, grown.format, grown.levels, if grown.ty3d { ", 3D" } else { "" }, n.bytes >> 20, self.title_flip);
             }
         }
         self.stats.images += 1;

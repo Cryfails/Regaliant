@@ -148,6 +148,11 @@ pub fn run() -> i32 {
     base.u64(g.max_reconv as u64);
     base.u64(exact as u64);
     crate::info!("native prepare: on {threads} workers (driver {}, translator {}); exact write-back marks {}; graphics pipelines by stage: {} ({})", g.driver_id, rdna::SOURCE_HASH, if exact { "on" } else { "off" }, if g.gfx_libs.is_some() { "on" } else { "off" }, g.gpl_said);
+    // (Play runs in alone mode, its modules marked: prepared without it, the translations and
+    // pipelines made are ones play never asks for, run -082109, NATIVE-FINDINGS.md 2026-12-06.)
+    if !exact {
+        crate::warn!("native prepare: exact write-back marks off (not in alone mode): play in alone mode will not use these modules; run the preparation with play's variables (std-alone.txt's and DS_NATIVE_ALONE=1)");
+    }
     if do_cs {
         let forms = prepare_compute(&f, &store, base, part, threads, library(&bundles));
         check(&forms);

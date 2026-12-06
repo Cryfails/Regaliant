@@ -441,6 +441,16 @@ impl IdRegistry {
                     *self.churn.entry((k as u8, x)).or_insert(0) += 1;
                 }
             }
+            // (A 3D T# of a known image with another depth, both named, the first ones: each walk
+            // with the rainbow fault made a 3D image of a known base, format and size with a depth
+            // of 257-7,310 and up to 4 GB, NATIVE-FINDINGS.md 2026-12-06.)
+            let depth = |w: &[u32; 8]| (w[4] & 0x1FFF) + 1;
+            if t[3] >> 28 == 10 && depth(prev) != depth(t) {
+                static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                if SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 16 {
+                    crate::info!("native shadow: a 3D T# of a known image with depth {} (the last one's {}) at walk flip {flip}: {:08x?}, the last {:08x?}", depth(t), depth(prev), raw, prev);
+                }
+            }
         }
         self.by_base.insert(base, *t);
         let full = || format!("the {} view heap is full", if view.storage { "storage" } else { "sampled" });

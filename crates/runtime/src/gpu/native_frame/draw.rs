@@ -155,11 +155,27 @@ impl RegRead for RegView<'_> {
 pub struct OldStages {
     /// The text of the last failure (the refusal name stays `stage_prepare_failed`).
     pub last_error: Option<String>,
+    /// Stage addresses whose shader object was registered (see `register`).
+    registered: std::collections::HashSet<u64>,
+}
+
+impl OldStages {
+    /// Registers the shader object laid out after a stage's code, as the game's own registration did and as the
+    /// store input's walk did (`census::locate_header`): the program's size is then the registered one, which is
+    /// what the stage's code hash covers (and so what the store's `GraphicsKey` holds). A stage without a header
+    /// next to its code (the eboot's) stays unregistered.
+    fn register(&mut self, addr: u64) {
+        if addr != 0 && self.registered.insert(addr) {
+            let _ = super::census::locate_header(addr);
+        }
+    }
 }
 
 impl Stages for OldStages {
     fn prepare(&mut self, regs: &Regs) -> Result<StagePair, &'static str> {
         let view = RegView(regs);
+        self.register(shaders::ngg_addr_of(&view));
+        self.register(shaders::ps_addr_of(&view));
         let mut fail = |e: String| {
             self.last_error = Some(e);
             refusal::STAGE_PREPARE_FAILED
@@ -356,7 +372,9 @@ pub(in crate::gpu) fn state_of(regs: &Regs, t: &Targets, facts: &DsFacts, sel: C
         extent: vk::Extent2D { width: (s.2 - s.0).max(0) as u32, height: (s.3 - s.1).max(0) as u32 },
     };
     let mode = ctx(regs, 0x28814);
-    if mode & (3 << 3) != 0 {
+    // POLY_MODE (bits 3 to 4) is the dual mode: a front and a back polygon type (bits 5 to 7 and 8 to 10, 2 = triangles).
+    // Both triangles is the fill the pipeline draws; any other type is a point or line mode this lane does not draw.
+    if mode & (3 << 3) != 0 && ((mode >> 5) & 7 != 2 || (mode >> 8) & 7 != 2) {
         return Err(refusal::POLYGON_MODE);
     }
     let raster = RasterRegs {

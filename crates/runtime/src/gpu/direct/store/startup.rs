@@ -4,6 +4,7 @@ use super::super::bindings::{ResourceWriteBits, StageResourceFacts};
 use super::super::part::Refusal;
 use super::super::plan::{self, Lowered, StageInput};
 use super::recipe::{self, RecipeRow};
+pub(in crate::gpu) use super::recipe::BindingClass;
 use super::tool::{self, Folder, ReloadError};
 use super::vulkan::{self, Headers, Identity, Modules};
 use super::{Binding, Family, Manifest, NativeTag, PreparedObjects, PsFacts, StageRecord, checksum, independent_path, words_hash};
@@ -54,6 +55,13 @@ pub(crate) fn configure(
 
 pub(in crate::gpu) fn enabled() -> bool {
     PATHS.get().is_some()
+}
+
+/// The saved-frame replay's store (`native_frame::savedstore`): the store root and the capture folder it was built
+/// from, both chosen by the caller (no game, no protected store to compare with). The two must not overlap.
+pub(in crate::gpu) fn configure_saved(store: &Path, input: &Path) -> Result<(), String> {
+    let input = super::independent_path(input, store)?;
+    PATHS.set(Paths { store: store.to_path_buf(), input }).map_err(|_| "native store already configured".to_string())
 }
 
 /// The configured store root and capture folder, once `configure` accepted them.
@@ -299,6 +307,25 @@ pub(in crate::gpu) struct NativeStore {
     lower_stages: Vec<&'static str>,
     mrt_classes: Vec<MrtClasses>,
     misses: AtomicU64,
+    /// Why a record of the capture folder did not load, by the code hashes of its two stages (the saved-frame
+    /// replay finds a pair by them). Only records whose capture could be read are here.
+    refused: BTreeMap<(u64, Option<u64>), &'static str>,
+}
+
+/// What the saved-frame replay needs of a loaded pair: the objects, and the resources each stage binds.
+pub(in crate::gpu) struct GraphicsEntry {
+    pub objects: PreparedObjects,
+    pub vertex: Vec<StoredBinding>,
+    pub pixel: Vec<StoredBinding>,
+}
+
+/// One Binding row of a stage's recipe: the descriptor slot, the translator's resource index, what it is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::gpu) struct StoredBinding {
+    pub slot: u32,
+    pub res: u32,
+    pub kind: recipe::BindingClass,
+    pub written: bool,
 }
 
 impl NativeStore {
@@ -404,6 +431,7 @@ impl NativeStore {
                 valid
             });
             if rows.is_empty() { continue; }
+            let codes = (raw.vs.code_hash, raw.ps.as_ref().map(|ps| ps.code_hash));
             let program = match tool::canonical_program(raw) {
                 Ok(program) => program,
                 Err(reason) => {
@@ -414,6 +442,7 @@ impl NativeStore {
                     } else {
                         Poison::Annotation
                     };
+                    self.refused.insert(codes, poison.label());
                     for (_, row) in rows { self.index_row(row, Err(poison)); }
                     continue;
                 }
@@ -445,6 +474,9 @@ impl NativeStore {
                 (write_bits == (loaded.vs_write_bits.as_ref(), loaded.ps_write_bits.as_ref()))
                     .then_some(ready).ok_or(Poison::RecipeDiffers)
             });
+            if let Err(poison) = candidate {
+                self.refused.insert(codes, refusal_name(poison, &program));
+            }
             for (family, row) in rows {
                 if let Ok(id) = candidate {
                     let ready = &self.programs[&id];
@@ -554,6 +586,28 @@ impl NativeStore {
         self.mrt_classes.get(usize::from(handle))
     }
 
+    /// The pair whose stages have these code hashes (`Prepared::code_hash`), for the saved-frame replay: its
+    /// objects and bindings, or the name of why the capture's record did not load, else `store_miss`.
+    pub(in crate::gpu) fn graphics_by_code(&self, vs: u64, ps: Option<u64>) -> Result<GraphicsEntry, &'static str> {
+        let mut found = self.programs.values().filter(|r| r.vs_key.code_hash == vs && r.ps_key.map(|k| k.code_hash) == ps);
+        let ready = match (found.next(), found.next()) {
+            (Some(ready), None) => ready,
+            (None, _) => return Err(self.refused.get(&(vs, ps)).copied().unwrap_or("store_miss")),
+            (Some(_), Some(_)) => return Err("store_pair_ambiguous"),
+        };
+        let stage = |rows: &[RecipeRow], bits: &Option<Vec<ResourceWriteBits>>| -> Vec<StoredBinding> {
+            recipe::binding_rows(rows).into_iter().map(|(slot, res, kind)| StoredBinding {
+                slot, res, kind,
+                written: bits.as_ref().and_then(|b| b.get(res as usize)).is_some_and(|b| b.written),
+            }).collect()
+        };
+        Ok(GraphicsEntry {
+            objects: ready.prepared,
+            vertex: stage(ready.vs_recipe.rows(&self.recipes), &ready.vs_write_bits),
+            pixel: ready.ps_recipe.map(|r| stage(r.rows(&self.recipes), &ready.ps_write_bits)).unwrap_or_default(),
+        })
+    }
+
     pub(in crate::gpu) fn lookup_pair(&self, id: u64) -> Option<PreparedObjects> {
         self.programs.get(&id).map(|ready| ready.prepared)
     }
@@ -652,6 +706,18 @@ fn p7_unbuilt_export_refused(program: &super::Program) -> bool {
         }));
     possible && matches!(vulkan::Sources::check(program), Err(reason)
         if reason.starts_with(Refusal::MrtExportClassUnknown.name()))
+}
+
+/// The name a record that did not load is refused by: a recipe the build could not make names the clause of the
+/// recipe's mode check the stage fails.
+fn refusal_name(poison: Poison, program: &super::Program) -> &'static str {
+    if poison == Poison::MissingRecipe {
+        let (vs, ps) = super::fromsave::mode_clauses(program);
+        if let Some(clause) = vs.or(ps) {
+            return Box::leak(format!("recipe_unsupported_mode:{clause}").into_boxed_str());
+        }
+    }
+    poison.label()
 }
 
 fn load_refusal(error: ReloadError, captured: u64, incompatible: &mut u64, missing: &mut u64) -> Poison {

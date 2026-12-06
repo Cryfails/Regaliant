@@ -28,7 +28,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
-const USAGE_REPLAY: &str = "usage: dsport --native-replay <save dir> [--frame i] [--loop n] [--out <dir>] [--census [--a7 <folder>]] [--store-input <folder>]";
+const USAGE_REPLAY: &str = "usage: dsport --native-replay <save dir> [--frame i] [--loop n] [--out <dir>] [--census [--a7 <folder>]] [--store-input <folder>] [--store <folder> --store-from <folder>]";
 const USAGE_COMPARE: &str = "usage: dsport --native-compare <a.png> <b.png> [--out diff.png]";
 
 /// What the process sets before it brings Vulkan up here: no window, no error popups, no upscaler library.
@@ -57,13 +57,16 @@ pub struct ReplayArgs {
     pub a7: Option<PathBuf>,
     /// `--store-input <folder>`: write the native store's capture input made from the frame (`storecap.rs`).
     pub store_input: Option<PathBuf>,
+    /// `--store <folder> --store-from <folder>`: the native shader store the draws are looked up in, and the capture
+    /// folder it was built from (`savedstore.rs`). Both absent: the folders next to the save (`savedstore::default_folders`).
+    pub store: Option<(PathBuf, PathBuf)>,
 }
 
 pub fn parse_replay_args(args: &[String]) -> Result<ReplayArgs, String> {
     let mut it = args.iter();
     let save = PathBuf::from(it.next().filter(|a| !a.starts_with("--")).ok_or(USAGE_REPLAY)?);
     let (mut frame, mut loops, mut out) = (None, 0usize, PathBuf::from("native-replay-out"));
-    let (mut census, mut a7, mut store_input) = (false, None, None);
+    let (mut census, mut a7, mut store_input, mut store, mut store_from) = (false, None, None, None, None);
     while let Some(a) = it.next() {
         let mut value = |what: &str| it.next().cloned().ok_or_else(|| format!("{a} needs {what}. {USAGE_REPLAY}"));
         match a.as_str() {
@@ -73,10 +76,17 @@ pub fn parse_replay_args(args: &[String]) -> Result<ReplayArgs, String> {
             "--census" => census = true,
             "--a7" => a7 = Some(PathBuf::from(value("a folder")?)),
             "--store-input" => store_input = Some(PathBuf::from(value("a folder")?)),
+            "--store" => store = Some(PathBuf::from(value("a folder")?)),
+            "--store-from" => store_from = Some(PathBuf::from(value("a folder")?)),
             other => return Err(format!("unknown argument {other}. {USAGE_REPLAY}")),
         }
     }
-    Ok(ReplayArgs { save, frame, loops, out, census, a7, store_input })
+    let store = match (store, store_from) {
+        (Some(s), Some(i)) => Some((s, i)),
+        (None, None) => None,
+        _ => return Err(format!("--store and --store-from go together. {USAGE_REPLAY}")),
+    };
+    Ok(ReplayArgs { save, frame, loops, out, census, a7, store_input, store })
 }
 
 /// What one run of a frame made.
@@ -210,12 +220,41 @@ fn replay(a: &ReplayArgs) -> Result<(), String> {
         None => (0..save.meta.frames).collect(),
     };
     std::fs::create_dir_all(&a.out).map_err(|e| format!("{}: {e}", a.out.display()))?;
+    // The native draws use the shader-object device (`direct::device`): its switch is set before Vulkan comes up.
+    crate::gpu::native_pass::direct::device::enable_tool();
     crate::gpu::vk::init().map_err(|e| format!("Vulkan: {e}"))?;
     let host = Arc::new(FileHost::new(save.clone(), frames[0])?);
+    // The native store of the saved frame, if its folders exist (else every draw is `store_miss`, named).
+    // (The census and the store input map the frame themselves and need it untouched: they run without draws.)
+    let draws = a.store_input.is_none() && !a.census;
+    let folders = a.store.clone().or_else(|| super::savedstore::default_folders(&a.save)).filter(|_| draws);
+    let shaders = match &folders {
+        Some((store, input)) => Some(Arc::new(super::savedstore::SavedStore::open(store, input)?)),
+        None => None,
+    };
     for &i in &frames {
         let run = run_frame(&host, i, a.loops)?;
         // Native issues the frame on the device: the arena, the walk, the final copy (`issue`).
-        let native = issue::run(&host, i, Consumers::not_drawn_yet()).map_err(|e| format!("frame {i}: native issue: {e}"))?;
+        let mut consumers = Consumers::not_drawn_yet();
+        // The old core's stage preparation reads the frame's code and descriptors from this process's memory: the
+        // frame's blocks are mapped once (the first frame of the run; a later frame stays `not_drawn_yet`).
+        if !draws {
+            // Nothing is drawn: every command stays `not_drawn_yet`.
+        } else if frames.first() == Some(&i) {
+            let (blocks, _, problems) = super::census::map_frame(&save, i)?;
+            if !problems.is_empty() {
+                println!("frame {i}: {} of {blocks} blocks mapped, problems: {}", blocks, problems.len());
+            }
+            host.mirror_into_process();
+            consumers.images = Box::new(super::images::NativeImages::new());
+            consumers.draw = Box::new(super::draw::DrawLane::live().map_err(|e| format!("draw lane: {e}"))?);
+            if let Some(s) = &shaders {
+                consumers.shaders = Box::new(s.clone());
+            }
+        } else {
+            println!("frame {i}: not the first frame of this run: its draws stay not_drawn_yet (give --frame)");
+        }
+        let native = issue::run(&host, i, consumers).map_err(|e| format!("frame {i}: native issue: {e}"))?;
         let txt = a.out.join(format!("replay-{i}.txt"));
         std::fs::write(&txt, format!("{}{}\n", run.text, native.summary)).map_err(|e| format!("{}: {e}", txt.display()))?;
         let holes_txt = a.out.join(format!("holes-{i}.txt"));
@@ -486,7 +525,7 @@ mod tests {
     fn replay_args() {
         let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
         let a = parse_replay_args(&s(&["save", "--frame", "2", "--loop", "50", "--out", "o"])).unwrap();
-        assert_eq!(a, ReplayArgs { save: "save".into(), frame: Some(2), loops: 50, out: "o".into(), census: false, a7: None, store_input: None });
+        assert_eq!(a, ReplayArgs { save: "save".into(), frame: Some(2), loops: 50, out: "o".into(), census: false, a7: None, store_input: None, store: None });
         let a = parse_replay_args(&s(&["save"])).unwrap();
         assert_eq!((a.frame, a.loops), (None, 0));
         let a = parse_replay_args(&s(&["save", "--census", "--a7", "x"])).unwrap();

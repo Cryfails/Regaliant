@@ -33,6 +33,7 @@ pub mod regs;
 pub mod replay_cli;
 pub(crate) mod present;
 pub mod save;
+pub mod savedstore;
 pub mod savefmt;
 pub mod storecap;
 pub mod submit;

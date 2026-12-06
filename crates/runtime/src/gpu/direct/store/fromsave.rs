@@ -208,6 +208,16 @@ fn build_facts(program: &Program, old_vs: &rdna::translate::Spec, old_ps: Option
     }
 }
 
+/// The recipe's mode-check clause each stage of a (canonical) record fails, if any: why a pair the build refused
+/// as `recipe_unsupported_mode` was refused. A stage that does not translate gives none.
+pub(super) fn mode_clauses(program: &Program) -> (Option<&'static str>, Option<&'static str>) {
+    let clause = |stage: &StageRecord| -> Option<&'static str> {
+        let translated = crate::gpu::shaders::translate_code_unkept(&stage.code, stage.code_hash, stage.key_spec().ok()?).ok()?;
+        super::recipe::mode_clause(&translated)
+    };
+    (clause(&program.vs), program.ps.as_ref().and_then(clause))
+}
+
 impl SavedInput {
     /// Adds the draw of the packet at `at` (a family of its own, one draw). `prim` is VGT_PRIMITIVE_TYPE.
     /// Err: the pair has no native form the capture can carry, by name.

@@ -355,6 +355,9 @@ pub struct FileHost {
     pub eops: AtomicU64,
     /// Flips accepted this run, in order: (handle, index, arg).
     pub flip_log: Mutex<Vec<(i32, i32, i64)>>,
+    /// The frame's blocks are mapped in this process (`census::map_frame`, which the old core's stage preparation
+    /// reads descriptors and code through): every write the walk makes is copied there too.
+    mirror: std::sync::atomic::AtomicBool,
 }
 
 impl FileHost {
@@ -367,7 +370,19 @@ impl FileHost {
             flips: AtomicU64::new(0),
             eops: AtomicU64::new(0),
             flip_log: Mutex::new(Vec::new()),
+            mirror: std::sync::atomic::AtomicBool::new(false),
         })
+    }
+
+    /// From now on the walk's writes are copied into the frame's mapped blocks as well (see `mirror`).
+    pub fn mirror_into_process(&self) {
+        self.mirror.store(true, Ordering::Relaxed);
+    }
+
+    fn mirror_bytes(&self, a: u64, data: &[u8]) {
+        if self.mirror.load(Ordering::Relaxed) && crate::mem::readable(a, data.len() as u64) {
+            unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), a as *mut u8, data.len()) };
+        }
     }
 
     pub fn save(&self) -> &Arc<Save> {
@@ -416,6 +431,7 @@ impl FileHost {
 
     fn write_bytes(&self, a: u64, data: &[u8]) {
         scatter(&mut self.st.lock().overlay, a, data, None);
+        self.mirror_bytes(a, data);
     }
 }
 
@@ -563,6 +579,20 @@ impl Host for FileHost {
         let mut st = self.st.lock();
         gather(&self.save, &mut st, src, &mut data, &mut known);
         scatter(&mut st.overlay, dst, &data, Some(&known));
+        drop(st);
+        // Only the bytes the source had (runs of them) reach the mapped copy.
+        let mut i = 0;
+        while i < n {
+            if !known[i] {
+                i += 1;
+                continue;
+            }
+            let start = i;
+            while i < n && known[i] {
+                i += 1;
+            }
+            self.mirror_bytes(dst + start as u64, &data[start..i]);
+        }
     }
 
     fn clock(&self) -> u64 {

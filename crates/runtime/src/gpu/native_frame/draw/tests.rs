@@ -214,6 +214,9 @@ impl Rig {
     fn draw(&mut self, regs: &Regs, opcode: u32, payload: &[u32], instances: u32, predicated: bool) -> Verdict {
         let at = At { queue: 0, submit: 1, packet: 0x2000, seq: 3 };
         let c = CommandCtx {
+            queue: at.queue,
+            submit: at.submit,
+            seq: at.seq,
             opcode,
             at: 0x2000,
             payload,
@@ -625,6 +628,12 @@ fn what_the_registers_cannot_prove_refuses_by_name() {
     // The transform is off: the old core falls back to the render area; native names it.
     expect(&|r| set(r, 0x2840C, 0), refusal::VIEWPORT_TRANSFORM_OFF);
     expect(&|r| set(r, 0x28814, 1 << 3), refusal::POLYGON_MODE);
+    // The dual mode with a back type of lines is not the fill the pipeline draws.
+    expect(&|r| set(r, 0x28814, (1 << 3) | (2 << 5) | (1 << 8)), refusal::POLYGON_MODE);
+    // The dual mode with triangles for both faces (the title frame's 0x1000248) is the fill.
+    let mut dual = base.clone();
+    set(&mut dual, 0x28814, (1 << 3) | (2 << 5) | (2 << 8));
+    assert!(state(&dual, 1).is_ok());
     expect(&|r| set(r, 0x28C38, 0xFFFF), refusal::SAMPLE_MASK);
     // A raster op other than COPY (0xCC).
     expect(&|r| set(r, 0x28808, 0x00880010), refusal::LOGIC_OP);

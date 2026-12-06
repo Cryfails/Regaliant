@@ -1537,7 +1537,7 @@ fn push_layout(bindings: &[vk::DescriptorSetLayoutBinding], push_mode: bool) -> 
 
 /// Whether a pipeline of these stages gets a push descriptor layout: the
 /// switch on and all their descriptors within maxPushDescriptors.
-fn push_fits(stages: &[&Prepared]) -> bool {
+pub(in crate::gpu) fn push_fits(stages: &[&Prepared]) -> bool {
     super::tune::push_desc() && stages.iter().flat_map(|p| descriptor_bindings(&p.tr.out)).map(|b| binding_count(b.kind)).sum::<u32>() <= ctx().max_push
 }
 

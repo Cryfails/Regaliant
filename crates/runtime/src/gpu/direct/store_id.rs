@@ -97,6 +97,9 @@ pub(crate) enum Unformed {
     PixelHeader,
     CodeChanged,
     CodeCapacity,
+    /// A saved frame (no game): the header was relocated before the save, so the registered
+    /// bytes the content hash is taken over cannot be read again (lane F1).
+    SavedFrame,
 }
 
 impl RegisteredStage {

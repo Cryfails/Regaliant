@@ -24,6 +24,20 @@ pub(super) fn push_ranges(sgpr_pc: bool) -> &'static [vk::PushConstantRange] {
     if sgpr_pc { &SGPR_PC_RANGES } else { &[] }
 }
 
+/// The push constant range of a compute program whose SGPR data offset is a push constant
+/// (`Spec::sgpr_pc`, offset 0 for the compute stage, `tr::sgpr_pc_offset`): one dword. The native
+/// compute form takes a uniform SGPR block instead (`Spec::sgpr_ubo`) and has no push constants,
+/// so `Output::sgpr_pc` is None for it; the range is here so a layout can name it either way.
+const SGPR_PC_COMPUTE_RANGES: [vk::PushConstantRange; 1] = [vk::PushConstantRange {
+    stage_flags: vk::ShaderStageFlags::COMPUTE,
+    offset: 0,
+    size: 4,
+}];
+
+pub(super) fn compute_push_ranges(sgpr_pc: bool) -> &'static [vk::PushConstantRange] {
+    if sgpr_pc { &SGPR_PC_COMPUTE_RANGES } else { &[] }
+}
+
 /// The descriptor type and count of a binding, or None for one that is no descriptor (an
 /// address-mode buffer). No wildcard arm: a new `BindingKind` does not build until it is placed.
 fn descriptor(kind: BindingKind) -> Option<(vk::DescriptorType, u32)> {
@@ -57,6 +71,19 @@ pub(super) fn layout(vs: &Translated, ps: Option<&Translated>, push: bool) -> (u
     let flags = if push { vk::DescriptorSetLayoutCreateFlags::PUSH_DESCRIPTOR_KHR.as_raw() } else { 0 };
     let sgpr_pc = vs.out.sgpr_pc.is_some() || ps.is_some_and(|p| p.out.sgpr_pc.is_some());
     (flags, sgpr_pc, bindings)
+}
+
+/// The record's layout fields for a compute program: as `layout`, with the compute stage's flag
+/// on every binding.
+pub(super) fn compute_layout(cs: &Translated, push: bool) -> (u32, bool, Vec<Binding>) {
+    let mut bindings = Vec::new();
+    for b in &cs.out.bindings {
+        if let Some((kind, count)) = descriptor(b.kind) {
+            bindings.push(Binding { slot: b.binding, kind: kind.as_raw() as u32, count, stages: vk::ShaderStageFlags::COMPUTE.as_raw() });
+        }
+    }
+    let flags = if push { vk::DescriptorSetLayoutCreateFlags::PUSH_DESCRIPTOR_KHR.as_raw() } else { 0 };
+    (flags, cs.out.sgpr_pc.is_some(), bindings)
 }
 
 #[cfg(test)]

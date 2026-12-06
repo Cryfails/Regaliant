@@ -1,0 +1,356 @@
+//! A native store input made from a saved frame (lane F1, no game).
+//!
+//! The existing builder (`--native-objects prepare <input> <store>`) reads a capture folder: `manifest.txt` and
+//! `programs/<id>.a7p`. The game writes those from its draws (`capture.rs`). Here a replay of a saved frame
+//! writes them from the draws the native reader walks: each draw's stages are prepared from the registers at
+//! the draw (`shaders::prepare_ngg`, `prepare_ps`, the stage preparation the old core uses), and the record is
+//! made as `capture::program` makes it: header bytes read from the shader object next to the code (as
+//! `shader_created` reads them after relocation, the same bytes the save holds), the stage's code words,
+//! translation spec, SPIR-V hash and resource write bits, and the pair's descriptor layout.
+//!
+//! What a saved frame cannot give is named, never made up:
+//! - `store_ids` is `unformed:saved_frame`. The game's content hash is taken over the header before AGC
+//!   relocates it; the save holds it relocated. The pair is found by its own record id (`Program::id`, a hash
+//!   of header, code and spec), which the draw's own stages give again.
+//! - A stage with no header next to its code (the eboot-resident ones) gets the header record's 0x1e byte
+//!   prefix, all zero: no stage kind (1 pixel, 2 vertex), no register pairs, no semantic words. A vertex
+//!   stage's header is read by the build only for its semantic output words and its stage kind; with the kind
+//!   absent the pixel inputs come from the pixel stage's registered controls alone (`pixel_input_controls`).
+//!   The instance-offset slot is only read for draws whose arguments the GPU reads (indirect), none here.
+//! - A draw that needs a geometry stage the store has no form of (rect list, barycentric) is refused by name
+//!   here: `rect_list_gs`, `bary_gs`.
+
+use super::super::bindings::ResourceWriteBits;
+use super::super::capture;
+use super::super::store_id::Unformed;
+use super::{Counts, Family, Manifest, NativeTag, NativeTags, PairRow, Program, StageRecord, words_hash};
+use crate::gpu::shaders::Prepared;
+use rdna::analysis::ResKind;
+use std::collections::BTreeMap;
+use std::path::Path;
+
+/// SPI_SHADER_PGM_LO_ES (the NGG stage) and SPI_SHADER_PGM_LO_PS, as `agc::program_register` has them.
+const NGG_PGM_LO: u32 = 0xC8;
+const PS_PGM_LO: u32 = 0x8;
+/// VGT_PRIMITIVE_TYPE value of a rect list.
+const RECT_LIST: u32 = 0x11;
+
+/// A stage of a draw: what the old core's preparation made, and where its shader object's header is
+/// (None: no header next to the code).
+pub(crate) struct Stage<'a> {
+    pub prepared: &'a Prepared,
+    pub header: Option<u64>,
+}
+
+/// What `SavedInput::add` made of a draw's pair.
+#[derive(Clone, Debug)]
+pub(crate) struct Made {
+    /// The record id (`Program::id`), the name of its `.a7p` file and of its built files.
+    pub id: u64,
+    pub vs_code_hash: u64,
+    pub ps_code_hash: Option<u64>,
+    /// Whether each stage's header bytes were read from a shader object (false: the 0x1e zero prefix).
+    pub vs_header: bool,
+    pub ps_header: bool,
+    pub push: bool,
+    /// The clause of the recipe's mode check each stage fails (`recipe::mode_clause`) in the translation the
+    /// build makes (the record's canonical spec), if any: what the build will name `recipe_unsupported_mode`.
+    pub vs_mode: Option<&'static str>,
+    pub ps_mode: Option<&'static str>,
+    /// Why the record cannot be made canonical (the build's `program_refused` reason), if it cannot.
+    pub canonical: Option<String>,
+    /// Where the canonical specs (made from the shader headers) differ from the specs the old core's stage
+    /// preparation made from the draw's registers: names of the fields. Empty: the headers and the registers agree.
+    pub spec_differs: Vec<&'static str>,
+    /// Pixel input controls taken from the draw's registers (the vertex stage has no header, so the
+    /// game's semantic mapping cannot run): how many.
+    pub controls_from_registers: usize,
+    /// The id the built pair has in the store folder (`<id>-vs-<driver>.bin`): the record's id after it is made
+    /// canonical (`tool::canonical_program`). None: the record cannot be made canonical (`canonical` says why).
+    pub built_id: Option<u64>,
+}
+
+#[derive(Default)]
+pub(crate) struct SavedInput {
+    programs: BTreeMap<u64, Program>,
+    modes: BTreeMap<u64, BuildFacts>,
+    rows: BTreeMap<Family, Vec<PairRow>>,
+    counts: BTreeMap<Family, Counts>,
+}
+
+/// The header record of a stage that has no shader object: its fixed prefix, empty.
+fn absent_header() -> Vec<u8> {
+    vec![0; 0x1e]
+}
+
+fn stage_record(stage: &Stage, program_lo: u32) -> Result<(StageRecord, bool), &'static str> {
+    let p = stage.prepared;
+    let code = capture::code_words(&p.insts, p.code_hash).ok_or("code_words_unread")?;
+    let spec = &p.tr.spec;
+    if spec.code_base != 0 {
+        return Err("spec_code_base");
+    }
+    let (header, read) = match stage.header {
+        Some(h) => (capture::saved_header(h, program_lo).ok_or("header_unreadable")?, true),
+        None => (absent_header(), false),
+    };
+    Ok((StageRecord {
+        header,
+        code,
+        code_hash: p.code_hash,
+        spec: spec.to_words(),
+        spirv_hash: words_hash(&crate::gpu::spirv_code::module_code_for_objects(&p.tr.out.spirv)),
+        original_modules: Vec::new(),
+        write_bits: Some(p.tr.plan.resources.iter().map(|resource| ResourceWriteBits {
+            written: resource.written,
+            global: match resource.kind {
+                ResKind::Buffer => Some(false),
+                ResKind::Global => Some(true),
+                _ => None,
+            },
+        }).collect()),
+    }, read))
+}
+
+/// SPI_PS_IN_CONTROL and SPI_PS_INPUT_CNTL_0 (context register dword indices from 0x28000).
+const SPI_PS_IN_CONTROL: u32 = 0x1b6;
+const SPI_PS_INPUT_CNTL_0: u32 = 0x191;
+
+/// The vertex stage has no header, so the game's rule from the two stages' semantic words cannot give the
+/// pixel inputs. They come from the registers the draw ran with instead: SPI_PS_INPUT_CNTL_<i> for each
+/// declared interpolator the pixel header has no pair for, appended to the header's context pairs as the
+/// game's own `SetContextReg` of them is. The declared count must equal the registers'. A control with a
+/// bit the translator's `PsInput` cannot carry (FP16 halves) refuses, as the semantic path does.
+/// Returns how many pairs were added.
+fn controls_from_registers(ps: &mut StageRecord, ctx: &dyn Fn(u32) -> u32) -> Result<usize, &'static str> {
+    let header = &mut ps.header;
+    let cx = usize::from(*header.get(0x1b).ok_or("pixel_header")?);
+    let pairs = header.get(0x1e..0x1e + 8 * cx).ok_or("pixel_header")?.to_vec();
+    let value = |id: u32| {
+        let mut found = pairs.chunks_exact(8).filter(|p| u32::from_le_bytes(p[..4].try_into().unwrap()) == id)
+            .map(|p| u32::from_le_bytes(p[4..].try_into().unwrap()));
+        (found.next(), found.next())
+    };
+    // The registers are what the draw ran with. The header's word may differ in the interpolant count only
+    // (the game sets the count from the two stages' semantics); any other bit differing is refused.
+    let declared = ctx(SPI_PS_IN_CONTROL);
+    let header_word = match value(SPI_PS_IN_CONTROL) {
+        (Some(word), None) => word,
+        _ => return Err("pixel_header"),
+    };
+    if (header_word ^ declared) & !0x3f != 0 {
+        return Err("ps_in_control_differs");
+    }
+    let count = declared & 0x3f;
+    if count > 32 {
+        return Err("ps_in_control_count");
+    }
+    let mut added = Vec::new();
+    for index in 0..count {
+        let reg = ctx(SPI_PS_INPUT_CNTL_0 + index);
+        match value(SPI_PS_INPUT_CNTL_0 + index) {
+            (Some(registered), None) if registered == reg => {}
+            (Some(_), _) => return Err("ps_input_control_differs"),
+            (None, _) => {
+                if reg & !0x73f != 0 {
+                    return Err("ps_input_control_bits");
+                }
+                added.extend_from_slice(&(SPI_PS_INPUT_CNTL_0 + index).to_le_bytes());
+                added.extend_from_slice(&reg.to_le_bytes());
+            }
+        }
+    }
+    let n = added.len() / 8;
+    let at = 0x1e + 8 * cx;
+    header.splice(at..at, added);
+    header[0x1b] = (cx + n) as u8;
+    // The interpolant count the draw ran with.
+    if let Some(slot) = (0..cx).map(|i| 0x1e + 8 * i).find(|&at| u32::from_le_bytes(header[at..at + 4].try_into().unwrap()) == SPI_PS_IN_CONTROL) {
+        header[slot + 4..slot + 8].copy_from_slice(&declared.to_le_bytes());
+    }
+    Ok(n)
+}
+
+/// What the build will find in the record: it is made canonical, then each stage is translated from its
+/// canonical spec, as `Sources::check` does, and the recipe's mode clauses are asked of the translation.
+type BuildFacts = (Option<&'static str>, Option<&'static str>, Option<String>, Vec<&'static str>, Option<u64>);
+
+fn spec_differs(old: &rdna::translate::Spec, new: &StageRecord, pixel: bool) -> Vec<&'static str> {
+    let Ok(new) = new.key_spec() else { return vec!["spec_unreadable"] };
+    let mut out = Vec::new();
+    if old.wave64 != new.wave64 { out.push("wave64"); }
+    if old.base_instance_sgpr != new.base_instance_sgpr { out.push("base_instance_sgpr"); }
+    if pixel {
+        if old.ps_input_addr != new.ps_input_addr { out.push("ps_input_addr"); }
+        if old.ps_inputs != new.ps_inputs { out.push("ps_inputs"); }
+        if old.early_tests != new.early_tests { out.push("early_tests"); }
+        if old.mrt.iter().zip(&new.mrt).any(|(a, b)| a.export_format != b.export_format) { out.push("mrt_export_format"); }
+    }
+    out
+}
+
+fn build_facts(program: &Program, old_vs: &rdna::translate::Spec, old_ps: Option<&rdna::translate::Spec>) -> BuildFacts {
+    let canonical = match super::tool::canonical_program(program.clone()) {
+        Ok(canonical) => canonical,
+        Err(e) => return (None, None, Some(e), Vec::new(), None),
+    };
+    let mut differs = spec_differs(old_vs, &canonical.vs, false);
+    if let Some((old, new)) = old_ps.zip(canonical.ps.as_ref()) {
+        differs.extend(spec_differs(old, new, true));
+    }
+    let clause = |stage: &StageRecord| -> Result<Option<&'static str>, String> {
+        let translated = crate::gpu::shaders::translate_code_unkept(&stage.code, stage.code_hash, stage.key_spec()?)?;
+        Ok(super::recipe::mode_clause(&translated))
+    };
+    match (clause(&canonical.vs), canonical.ps.as_ref().map(clause).transpose()) {
+        (Ok(vs), Ok(ps)) => (vs, ps.flatten(), None, differs, Some(canonical.id())),
+        (Err(e), _) | (_, Err(e)) => (None, None, Some(format!("translate: {e}")), differs, Some(canonical.id())),
+    }
+}
+
+impl SavedInput {
+    /// Adds the draw of the packet at `at` (a family of its own, one draw). `prim` is VGT_PRIMITIVE_TYPE.
+    /// Err: the pair has no native form the capture can carry, by name.
+    pub(crate) fn add(&mut self, at: u64, prim: u32, vs: Stage, ps: Option<Stage>, ctx: &dyn Fn(u32) -> u32) -> Result<Made, &'static str> {
+        if prim & 0x3F == RECT_LIST {
+            return Err("rect_list_gs");
+        }
+        if ps.as_ref().is_some_and(|ps| ps.prepared.tr.out.bary_gs.is_some()) {
+            return Err("bary_gs");
+        }
+        let (vs_record, vs_header) = stage_record(&vs, NGG_PGM_LO)?;
+        let (mut ps_record, ps_header) = match &ps {
+            Some(ps) => {
+                let (record, read) = stage_record(ps, PS_PGM_LO)?;
+                (Some(record), read)
+            }
+            None => (None, false),
+        };
+        let mut controls = 0;
+        if let Some(record) = ps_record.as_mut().filter(|_| !vs_header && ps_header) {
+            controls = controls_from_registers(record, ctx)?;
+        }
+        let push = crate::gpu::exec::push_fits(&[vs.prepared].into_iter().chain(ps.as_ref().map(|ps| ps.prepared)).collect::<Vec<_>>());
+        let (flags, sgpr_pc, bindings) = crate::gpu::exec::draw::a7_layout(&vs.prepared.tr.0, ps.as_ref().map(|ps| &*ps.prepared.tr.0), push);
+        let program = Program {
+            vs: vs_record, ps: ps_record, push, sgpr_pc, flags, bindings,
+            store_ids: NativeTags::from([NativeTag::Unformed(Unformed::SavedFrame)]),
+        };
+        // The record must encode (its own validation) before it is offered to the builder.
+        program.encode().map_err(|_| "program_record_invalid")?;
+        let id = program.id();
+        let family = Family(at, 0);
+        let row = PairRow {
+            id, vs: program.vs.id(), ps: program.ps.as_ref().map(StageRecord::id), draws: 1, store_ids: program.store_ids.clone(),
+        };
+        self.rows.entry(family).or_default().push(row);
+        self.counts.insert(family, Counts { draws: 1, recorded: 1, dropped: 0, busy: 0, cap: 0, unreadable: 0, missing: 0 });
+        let made = Made {
+            id, vs_code_hash: program.vs.code_hash, ps_code_hash: program.ps.as_ref().map(|ps| ps.code_hash),
+            vs_header, ps_header, push,
+            vs_mode: None, ps_mode: None, canonical: None, spec_differs: Vec::new(),
+            controls_from_registers: controls, built_id: None,
+        };
+        let (vs_mode, ps_mode, canonical, spec_differs, built_id) = self.modes.entry(id)
+            .or_insert_with(|| build_facts(&program, &vs.prepared.tr.spec, ps.as_ref().map(|ps| &ps.prepared.tr.spec))).clone();
+        let made = Made { vs_mode, ps_mode, canonical, spec_differs, built_id, ..made };
+        self.programs.entry(id).or_insert(program);
+        Ok(made)
+    }
+
+    /// Writes `manifest.txt` and `programs/<id>.a7p` into `dir` (a new folder; nothing else is written).
+    pub(crate) fn write(&self, dir: &Path) -> Result<(), String> {
+        if self.programs.is_empty() {
+            return Err("no_pairs".into());
+        }
+        std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        for program in self.programs.values() {
+            program.clone().write(dir)?;
+        }
+        Manifest { pairs: self.rows.clone(), counts: self.counts.clone(), caps: None, probes: None }.write(dir, false)
+    }
+
+    pub(crate) fn pair_count(&self) -> usize {
+        self.programs.len()
+    }
+}
+
+/// The pair record id of two stages the way a draw would give it, for a lookup: the same record
+/// `add` makes, without keeping it. `None` when the pair has no record (`add`'s refusals).
+pub(crate) fn pair_id(prim: u32, vs: Stage, ps: Option<Stage>, ctx: &dyn Fn(u32) -> u32) -> Option<u64> {
+    SavedInput::default().add(0, prim, vs, ps, ctx).ok().map(|made| made.id)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use super::super::tests::{Temp, sample};
+    use super::super::super::store_id::recorded_ps_input_controls;
+
+    /// A pixel header: the 0x1e prefix, then context pairs (SPI_PS_IN_CONTROL = `control`, DB_SHADER_CONTROL).
+    fn pixel_stage(control: u32, extra: &[(u32, u32)]) -> StageRecord {
+        let mut stage = sample().vs;
+        stage.header[0x1a] = 1;
+        let pairs: Vec<(u32, u32)> = [(SPI_PS_IN_CONTROL, control), (0x203, 0x10)].into_iter().chain(extra.iter().copied()).collect();
+        stage.header[0x1b] = pairs.len() as u8;
+        for (reg, value) in pairs {
+            stage.header.extend_from_slice(&reg.to_le_bytes());
+            stage.header.extend_from_slice(&value.to_le_bytes());
+        }
+        stage
+    }
+
+    fn registers(values: &[(u32, u32)]) -> impl Fn(u32) -> u32 + '_ {
+        move |index| values.iter().find(|(reg, _)| *reg == index).map_or(0, |(_, value)| *value)
+    }
+
+    #[test]
+    fn controls_missing_from_the_header_come_from_the_draws_registers() {
+        let mut ps = pixel_stage(1, &[]);
+        let regs = registers(&[(SPI_PS_IN_CONTROL, 2), (SPI_PS_INPUT_CNTL_0, 3 | 1 << 10), (SPI_PS_INPUT_CNTL_0 + 1, 1)]);
+        assert_eq!(controls_from_registers(&mut ps, &regs), Ok(2));
+        assert_eq!(ps.header[0x1b], 4);
+        let inputs = recorded_ps_input_controls(&ps.header).unwrap();
+        assert_eq!(inputs.len(), 2);
+        assert_eq!((inputs[0].param, inputs[0].flat), (3, true));
+        assert_eq!((inputs[1].param, inputs[1].flat), (1, false));
+    }
+
+    #[test]
+    fn a_register_count_of_zero_declares_no_inputs() {
+        let mut ps = pixel_stage(1, &[]);
+        assert_eq!(controls_from_registers(&mut ps, &registers(&[])), Ok(0));
+        assert_eq!(recorded_ps_input_controls(&ps.header).unwrap().len(), 0);
+    }
+
+    #[test]
+    fn other_differences_between_header_and_registers_refuse_by_name() {
+        let mut ps = pixel_stage(1, &[]);
+        assert_eq!(controls_from_registers(&mut ps, &registers(&[(SPI_PS_IN_CONTROL, 1 | 1 << 15)])), Err("ps_in_control_differs"));
+        let mut ps = pixel_stage(1, &[]);
+        assert_eq!(controls_from_registers(&mut ps, &registers(&[(SPI_PS_IN_CONTROL, 1), (SPI_PS_INPUT_CNTL_0, 1 << 20)])), Err("ps_input_control_bits"));
+        let mut ps = pixel_stage(1, &[(SPI_PS_INPUT_CNTL_0, 2)]);
+        assert_eq!(controls_from_registers(&mut ps, &registers(&[(SPI_PS_IN_CONTROL, 1), (SPI_PS_INPUT_CNTL_0, 3)])), Err("ps_input_control_differs"));
+        let mut ps = pixel_stage(1, &[(SPI_PS_INPUT_CNTL_0, 2)]);
+        assert_eq!(controls_from_registers(&mut ps, &registers(&[(SPI_PS_IN_CONTROL, 1), (SPI_PS_INPUT_CNTL_0, 2)])), Ok(0));
+    }
+
+    #[test]
+    fn the_input_folder_reads_back_through_the_builders_own_readers() {
+        let mut input = SavedInput::default();
+        let mut program = sample();
+        program.store_ids = NativeTags::from([NativeTag::Unformed(Unformed::SavedFrame)]);
+        let (id, family) = (program.id(), Family(0x1000, 0));
+        input.rows.entry(family).or_default().push(PairRow { id, vs: program.vs.id(), ps: None, draws: 1, store_ids: program.store_ids.clone() });
+        input.counts.insert(family, Counts { draws: 1, recorded: 1, dropped: 0, busy: 0, cap: 0, unreadable: 0, missing: 0 });
+        input.programs.insert(id, program.clone());
+        let dir = Temp::new();
+        let out = dir.0.join("input");
+        input.write(&out).unwrap();
+        let manifest = Manifest::read(&out).unwrap();
+        let row = &manifest.complete(family).unwrap()[0];
+        assert_eq!(super::super::tool::read_program(&out, row).unwrap().store_ids, program.store_ids);
+        assert_eq!(SavedInput::default().write(&dir.0.join("empty")), Err("no_pairs".to_string()));
+        assert_eq!(format!("{}", NativeTag::Unformed(Unformed::SavedFrame)), "unformed:saved_frame");
+    }
+}

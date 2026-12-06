@@ -33,7 +33,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 /// What the walk's registers start as: a value no packet wrote.
-const UNSET: u32 = 0xDEAD_5E7F;
+pub(super) const UNSET: u32 = 0xDEAD_5E7F;
 
 const MAGIC: u32 = 0x3433_3231;
 
@@ -86,8 +86,8 @@ pub fn map_frame(save: &Save, frame: usize) -> Result<(u64, u64, Vec<String>), S
 }
 
 /// The file host, with the reader's memory writes mirrored into the mapped copy (where it is mapped).
-struct MirrorHost {
-    inner: Arc<FileHost>,
+pub(super) struct MirrorHost {
+    pub(super) inner: Arc<FileHost>,
 }
 
 impl MirrorHost {
@@ -162,7 +162,7 @@ impl Host for MirrorHost {
 // Facts per command
 // ---------------------------------------------------------------------------------------------
 
-struct CleanRegs(Regs);
+pub(super) struct CleanRegs(pub(super) Regs);
 
 impl RegRead for CleanRegs {
     fn sh(&self, i: u32) -> u32 {
@@ -173,7 +173,7 @@ impl RegRead for CleanRegs {
     }
 }
 
-fn clean_copy(r: &Regs) -> CleanRegs {
+pub(super) fn clean_copy(r: &Regs) -> CleanRegs {
     let mut c = r.clone();
     for v in c.ctx.iter_mut().chain(c.sh.iter_mut()).chain(c.uc.iter_mut()) {
         if *v == UNSET {
@@ -532,6 +532,25 @@ fn stage_facts(name: &'static str, addr: u64, header: String, prep: Result<Prepa
 // ---------------------------------------------------------------------------------------------
 
 /// The header laid out after the code at `code` (256-byte aligned, magic, size matching), and its registration.
+/// The shader object's header laid out after the code at `code`: its address, its stage kind and the registration
+/// it makes (`register_saved_shader`: the program's size, as the game's own registration gave it).
+pub(super) fn locate_header(code: u64) -> Option<(u64, u8, Result<u64, &'static str>)> {
+    let rd = |a: u64| -> Option<u32> { crate::mem::readable(a, 4).then(|| unsafe { std::ptr::read_unaligned(a as *const u32) }) };
+    for k in 1..=0x400u64 {
+        let h = code + 256 * k;
+        if rd(h) != Some(MAGIC) || rd(h + 4) != Some(0x18) {
+            continue;
+        }
+        let Some(size) = rd(h + 0x44) else { continue };
+        if code + ((size as u64 + 255) & !255) != h {
+            continue;
+        }
+        let kind = unsafe { *((h + 0x5A) as *const u8) };
+        return Some((h, kind, crate::hle::libs::agc::register_saved_shader(h, code)));
+    }
+    None
+}
+
 fn find_header(code: u64) -> String {
     let rd = |a: u64| -> Option<u32> { crate::mem::readable(a, 4).then(|| unsafe { std::ptr::read_unaligned(a as *const u32) }) };
     for k in 1..=0x400u64 {

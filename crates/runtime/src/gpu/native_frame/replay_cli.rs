@@ -28,7 +28,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
-const USAGE_REPLAY: &str = "usage: dsport --native-replay <save dir> [--frame i] [--loop n] [--out <dir>] [--census [--a7 <folder>]]";
+const USAGE_REPLAY: &str = "usage: dsport --native-replay <save dir> [--frame i] [--loop n] [--out <dir>] [--census [--a7 <folder>]] [--store-input <folder>]";
 const USAGE_COMPARE: &str = "usage: dsport --native-compare <a.png> <b.png> [--out diff.png]";
 
 /// What the process sets before it brings Vulkan up here: no window, no error popups, no upscaler library.
@@ -55,13 +55,15 @@ pub struct ReplayArgs {
     pub census: bool,
     /// `--a7 <folder>`: the capture and store folders the census looks programs up in (read only).
     pub a7: Option<PathBuf>,
+    /// `--store-input <folder>`: write the native store's capture input made from the frame (`storecap.rs`).
+    pub store_input: Option<PathBuf>,
 }
 
 pub fn parse_replay_args(args: &[String]) -> Result<ReplayArgs, String> {
     let mut it = args.iter();
     let save = PathBuf::from(it.next().filter(|a| !a.starts_with("--")).ok_or(USAGE_REPLAY)?);
     let (mut frame, mut loops, mut out) = (None, 0usize, PathBuf::from("native-replay-out"));
-    let (mut census, mut a7) = (false, None);
+    let (mut census, mut a7, mut store_input) = (false, None, None);
     while let Some(a) = it.next() {
         let mut value = |what: &str| it.next().cloned().ok_or_else(|| format!("{a} needs {what}. {USAGE_REPLAY}"));
         match a.as_str() {
@@ -70,10 +72,11 @@ pub fn parse_replay_args(args: &[String]) -> Result<ReplayArgs, String> {
             "--out" => out = PathBuf::from(value("a folder")?),
             "--census" => census = true,
             "--a7" => a7 = Some(PathBuf::from(value("a folder")?)),
+            "--store-input" => store_input = Some(PathBuf::from(value("a folder")?)),
             other => return Err(format!("unknown argument {other}. {USAGE_REPLAY}")),
         }
     }
-    Ok(ReplayArgs { save, frame, loops, out, census, a7 })
+    Ok(ReplayArgs { save, frame, loops, out, census, a7, store_input })
 }
 
 /// What one run of a frame made.
@@ -203,7 +206,7 @@ fn replay(a: &ReplayArgs) -> Result<(), String> {
         Some(i) if i < save.meta.frames => vec![i],
         Some(i) => return Err(format!("frame {i} is not in this save ({} frames)", save.meta.frames)),
         // The census maps one frame's blocks into this process: one frame (the first unless `--frame` names one).
-        None if a.census => vec![0],
+        None if a.census || a.store_input.is_some() => vec![0],
         None => (0..save.meta.frames).collect(),
     };
     std::fs::create_dir_all(&a.out).map_err(|e| format!("{}: {e}", a.out.display()))?;
@@ -223,6 +226,12 @@ fn replay(a: &ReplayArgs) -> Result<(), String> {
             std::fs::write(&rows, &c.rows).map_err(|e| format!("{}: {e}", rows.display()))?;
             std::fs::write(&groups, &c.groups).map_err(|e| format!("{}: {e}", groups.display()))?;
             println!("frame {i}: census wrote {} and {}", rows.display(), groups.display());
+        }
+        if let Some(dir) = &a.store_input {
+            let text = super::storecap::run(&save, &host, i, dir)?;
+            let report = a.out.join(format!("store-input-{i}.txt"));
+            std::fs::write(&report, &text).map_err(|e| format!("{}: {e}", report.display()))?;
+            println!("frame {i}: store input wrote {}", report.display());
         }
         let (Some(png), Some(holes_png)) = (&native.native_png, &native.holes_png) else {
             println!("frame {i}: {}; no native picture: the save names no display for this frame; wrote {} and {}", native.summary, txt.display(), holes_txt.display());
@@ -477,7 +486,7 @@ mod tests {
     fn replay_args() {
         let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
         let a = parse_replay_args(&s(&["save", "--frame", "2", "--loop", "50", "--out", "o"])).unwrap();
-        assert_eq!(a, ReplayArgs { save: "save".into(), frame: Some(2), loops: 50, out: "o".into(), census: false, a7: None });
+        assert_eq!(a, ReplayArgs { save: "save".into(), frame: Some(2), loops: 50, out: "o".into(), census: false, a7: None, store_input: None });
         let a = parse_replay_args(&s(&["save"])).unwrap();
         assert_eq!((a.frame, a.loops), (None, 0));
         let a = parse_replay_args(&s(&["save", "--census", "--a7", "x"])).unwrap();

@@ -78,7 +78,7 @@ pub mod name {
     pub const TEXTURE_MIN_LOD: &str = "texture_min_lod";
     /// 1D, 1D array, MSAA or no type.
     pub const TEXTURE_TYPE: &str = "texture_type_unmapped";
-    /// A 3D volume: its slice layout is not modelled.
+    /// A 3D volume the store does not model (kept as a name: the T# reads as a volume only in the 64 KiB S mode, one level).
     pub const TEXTURE_3D: &str = "texture_3d_unmodeled";
     /// A 3D T# whose swizzle mode is not the one the extent is sized for (64 KiB S, mode 9).
     pub const TEXTURE_3D_MODE: &str = "texture_3d_mode_unmodeled";
@@ -222,6 +222,8 @@ pub enum Dim {
     D2Array,
     Cube,
     CubeArray,
+    /// A volume (T# TYPE 10): one `VkImage` of `TYPE_3D`, one level, the T#'s depth in slices.
+    D3,
 }
 
 /// A T# that passed every check, with the layout `detile.rs` gives it (or the refusal that makes it a hole).
@@ -233,6 +235,8 @@ pub struct TextureSpec {
     /// The resource's mip count and layer count (the image's).
     pub levels: u32,
     pub layers: u32,
+    /// The volume's depth in slices (a `Dim::D3` T#), else 1.
+    pub depth: u32,
     /// The view's range.
     pub base_level: u32,
     pub view_levels: u32,
@@ -351,10 +355,23 @@ fn texture_spec_levels(words: &[u32; 8], lax: bool, all_levels: bool, uses: Imag
         13 => Dim::D2Array,
         11 if t.depth.saturating_sub(t.base_array) == 6 => Dim::Cube,
         11 if t.depth.saturating_sub(t.base_array) % 6 == 0 && t.depth > t.base_array => Dim::CubeArray,
-        10 => return Err(name::TEXTURE_3D),
+        10 => Dim::D3,
         _ => return Err(name::TEXTURE_TYPE),
     };
+    if dim == Dim::D3 {
+        // The same refusals as `texture_3d_bytes`: the 64 KiB S mode (9) and one level. (The T#'s SRV or UAV bit, w5 bit 0,
+        // is an unread bit here, so only a shader resource view reaches this point, where the ISA says "base_array ignored".)
+        if t.sw_mode != 9 {
+            return Err(name::TEXTURE_3D_MODE);
+        }
+        if (if t.max_mip > 0 { t.max_mip + 1 } else { t.last_level + 1 }) != 1 || t.base_level != 0 {
+            return Err(name::TEXTURE_3D_MIPS);
+        }
+    }
     let format = old::vk_format(t.format).filter(|f| old::texel_bytes(*f) != 0).ok_or(name::TEXTURE_FORMAT)?;
+    if dim == Dim::D3 && super::detile::format_elem(t.format).is_ok_and(|(_, block)| block) {
+        return Err(name::TEXTURE_3D_MIPS);
+    }
     let swizzle = swizzle_of(t.dst_sel).ok_or(name::TEXTURE_DST_SEL)?;
     // The resource's mip count (T# MAX_MIP) when it is set, else the view's last level.
     let longest = t.width.max(t.height);
@@ -363,16 +380,17 @@ fn texture_spec_levels(words: &[u32; 8], lax: bool, all_levels: bool, uses: Imag
         return Err(name::TEXTURE_MIPS);
     }
     let layers = match dim {
-        Dim::D2 => 1,
+        Dim::D2 | Dim::D3 => 1,
         _ => t.depth.max(1),
     };
     let (base_layer, view_layers) = match dim {
-        Dim::D2 => (0, 1),
+        Dim::D2 | Dim::D3 => (0, 1),
         _ => (t.base_array, layers.saturating_sub(t.base_array).max(1)),
     };
-    let desc = SurfaceDesc { sw_mode: t.sw_mode, format: t.format, width: t.width, height: t.height, levels, slices: layers, linear_pitch: None };
-    let layout = NativeLayout::for_game(&desc);
-    Ok(TextureSpec { t, format, dim, levels, layers, base_level: t.base_level, view_levels: t.last_level.saturating_sub(t.base_level) + 1, base_layer, view_layers, swizzle, layout, dcc: words[6] & DCC_ENABLE != 0, desc })
+    let depth = if dim == Dim::D3 { t.depth } else { 1 };
+    let desc = SurfaceDesc { sw_mode: t.sw_mode, format: t.format, width: t.width, height: t.height, levels, slices: if dim == Dim::D3 { depth } else { layers }, linear_pitch: None };
+    let layout = if dim == Dim::D3 { NativeLayout::for_game_3d(&desc) } else { NativeLayout::for_game(&desc) };
+    Ok(TextureSpec { t, format, dim, levels, layers, depth, base_level: t.base_level, view_levels: t.last_level.saturating_sub(t.base_level) + 1, base_layer, view_layers, swizzle, layout, dcc: words[6] & DCC_ENABLE != 0, desc })
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -591,6 +609,8 @@ pub struct Region {
     /// The mip's size in texels.
     pub width: u32,
     pub height: u32,
+    /// Slices of a volume's copy (1 for every other).
+    pub depth: u32,
 }
 
 /// Alignment of each copy's start in the staging buffer (a multiple of every texel and block size, and of 4).
@@ -611,7 +631,7 @@ pub fn detile_slice_levels(layout: &NativeLayout, slice: &[u8], layer: u32, mips
         let bytes = m.width as usize * m.height as usize * (1usize << layout.elem_log2);
         staging.resize(at + bytes, 0);
         layout.detile_mip_into(slice, mip, 0, &mut staging[at..at + bytes]);
-        regions.push(Region { mip: mip as u32, layer, buffer_offset: at as u64, width: m.texel_w, height: m.texel_h });
+        regions.push(Region { mip: mip as u32, layer, buffer_offset: at as u64, width: m.texel_w, height: m.texel_h, depth: 1 });
     }
 }
 
@@ -628,7 +648,7 @@ pub fn compressed_hole_mips(width: u32, height: u32, mips: impl IntoIterator<Ite
         let (w, h) = ((width >> mip).max(1), (height >> mip).max(1));
         let at = staging.len().next_multiple_of(STAGE_ALIGN);
         staging.resize(at + w.div_ceil(4) as usize * h.div_ceil(4) as usize * block_bytes as usize, 0xFF);
-        regions.push(Region { mip, layer, buffer_offset: at as u64, width: w, height: h });
+        regions.push(Region { mip, layer, buffer_offset: at as u64, width: w, height: h, depth: 1 });
     }
 }
 
@@ -658,7 +678,16 @@ pub fn upload_layers(base: u64, layers: u32, layout: &NativeLayout, view: Option
         let mut bytes = vec![0u8; layout.slice_size as usize];
         match arena.read(range, &mut bytes[lo as usize..hi as usize]) {
             Ok(()) => {
-                detile_slice_levels(layout, &bytes, layer, mips.clone(), staging, regions);
+                if let Some(thick) = &layout.thick {
+                    // A volume: one region, every slice of it (`for_game_3d`).
+                    let m = &layout.mips[0];
+                    let at = staging.len().next_multiple_of(STAGE_ALIGN);
+                    staging.resize(at + m.texel_w as usize * m.texel_h as usize * thick.depth as usize * (1usize << layout.elem_log2), 0);
+                    layout.detile_volume_into(&bytes, &mut staging[at..]);
+                    regions.push(Region { mip: 0, layer, buffer_offset: at as u64, width: m.texel_w, height: m.texel_h, depth: thick.depth });
+                } else {
+                    detile_slice_levels(layout, &bytes, layer, mips.clone(), staging, regions);
+                }
                 done.insert(layer);
             }
             Err(e) => {
@@ -750,6 +779,9 @@ struct Entry {
     height: u32,
     levels: u32,
     layers: u32,
+    /// A volume (`TYPE_3D`, one layer) and its depth in slices; 1 and false for every other surface.
+    depth: u32,
+    volume: bool,
     aspect: vk::ImageAspectFlags,
     made: Made,
     views: HashMap<ViewKey, vk::ImageView>,
@@ -831,6 +863,9 @@ struct Plan {
     levels: u32,
     layers: u32,
     cube: bool,
+    /// A volume: a `TYPE_3D` image of `depth` slices (one layer, one level).
+    volume: bool,
+    depth: u32,
     made: Made,
     /// The detile layout, or why there is none.
     layout: Result<NativeLayout, Refusal>,
@@ -936,6 +971,9 @@ struct SurfaceFacts {
     height: u32,
     levels: u32,
     layers: u32,
+    /// A volume (`TYPE_3D`): never a depth plane or a stencil plane. Its depth in slices.
+    volume: bool,
+    depth: u32,
     /// A recorded or attempted write of this frame, or recorded work of an earlier frame wrote it.
     written: bool,
 }
@@ -944,7 +982,7 @@ struct SurfaceFacts {
 /// the memory of a depth format of its family (R32 over D32 and D32 with stencil, R16 over D16). The view is of the
 /// image's depth aspect.
 fn reads_depth_plane(e: &SurfaceFacts, s: &TextureSpec) -> bool {
-    old::is_depth(e.format) && (e.width, e.height) == (s.t.width, s.t.height) && old::Images::depth_family(s.format).contains(&e.format)
+    !e.volume && s.dim != Dim::D3 && old::is_depth(e.format) && (e.width, e.height) == (s.t.width, s.t.height) && old::Images::depth_family(s.format).contains(&e.format)
 }
 
 /// A depth bind over a surface an earlier read made: the read made a colour image (R32 over the depth plane) because no
@@ -954,6 +992,7 @@ fn reads_depth_plane(e: &SurfaceFacts, s: &TextureSpec) -> bool {
 /// depth image is filled from the same source (the save). Anything else keeps `surface_alias_mismatch`.
 fn replaces_depth_read(e: &SurfaceFacts, t: &TargetSpec) -> bool {
     e.made == Made::Texture
+        && !e.volume
         && !e.written
         && e.format != t.format
         && old::Images::depth_family(e.format).contains(&t.format)
@@ -963,7 +1002,7 @@ fn replaces_depth_read(e: &SurfaceFacts, t: &TargetSpec) -> bool {
 /// A depth bind whose stencil plane has an image of its own made by a read (an 8-bit texture of the plane's memory):
 /// replaced by the stencil aspect of the depth image under the same rule as [`replaces_depth_read`].
 fn replaces_stencil_read(e: &SurfaceFacts, t: &TargetSpec) -> bool {
-    e.made == Made::Texture && !e.written && e.format == vk::Format::R8_UINT && (e.width, e.height, e.levels, e.layers) == (t.width, t.height, 1, 1)
+    e.made == Made::Texture && !e.volume && !e.written && e.format == vk::Format::R8_UINT && (e.width, e.height, e.levels, e.layers) == (t.width, t.height, 1, 1)
 }
 
 /// Whether a T# at a depth image's stencil base reads that image's stencil plane: a plain 8-bit unsigned 2D texture of
@@ -990,7 +1029,7 @@ impl NativeImages {
 
     fn facts(&self, base: u64) -> Option<SurfaceFacts> {
         let e = self.surfaces.get(&base)?;
-        Some(SurfaceFacts { made: e.made, format: e.format, width: e.width, height: e.height, levels: e.levels, layers: e.layers, written: self.ledger.attempted.contains(&base) || e.native_made })
+        Some(SurfaceFacts { made: e.made, format: e.format, width: e.width, height: e.height, levels: e.levels, layers: e.layers, volume: e.volume, depth: e.depth, written: self.ledger.attempted.contains(&base) || e.native_made })
     }
 
     /// The base of the image whose memory `base` is: the depth image's own base for its stencil plane, else `base`.
@@ -1132,14 +1171,14 @@ impl NativeImages {
         let aspect = old::aspects(p.format);
         let ci = vk::ImageCreateInfo::default()
             .flags(if p.cube { vk::ImageCreateFlags::CUBE_COMPATIBLE } else { vk::ImageCreateFlags::empty() })
-            .image_type(vk::ImageType::TYPE_2D)
+            .image_type(if p.volume { vk::ImageType::TYPE_3D } else { vk::ImageType::TYPE_2D })
             .format(p.format)
-            .extent(vk::Extent3D { width: p.width, height: p.height, depth: 1 })
+            .extent(vk::Extent3D { width: p.width, height: p.height, depth: p.depth })
             .mip_levels(p.levels)
             .array_layers(p.layers)
             .samples(vk::SampleCountFlags::TYPE_1)
             .tiling(vk::ImageTiling::OPTIMAL)
-            .usage(Self::usage_of(p.format, depth))
+            .usage(if p.volume { Self::usage_of(p.format, depth) & !vk::ImageUsageFlags::COLOR_ATTACHMENT } else { Self::usage_of(p.format, depth) })
             .initial_layout(vk::ImageLayout::UNDEFINED);
         let image = unsafe { c.device.create_image(&ci, None) }.map_err(|e| {
             crate::warn!("native images: vkCreateImage {:?} {}x{} lv{} x{}: {e}", p.format, p.width, p.height, p.levels, p.layers);
@@ -1206,6 +1245,8 @@ impl NativeImages {
                 height: p.height,
                 levels: p.levels,
                 layers: p.layers,
+                depth: p.depth,
+                volume: p.volume,
                 aspect,
                 made: p.made,
                 views: HashMap::new(),
@@ -1296,7 +1337,7 @@ impl NativeImages {
                     vk::BufferImageCopy::default()
                         .buffer_offset(r.buffer_offset)
                         .image_subresource(vk::ImageSubresourceLayers { aspect_mask: copy_aspect, mip_level: r.mip, base_array_layer: r.layer, layer_count: 1 })
-                        .image_extent(vk::Extent3D { width: r.width, height: r.height, depth: 1 })
+                        .image_extent(vk::Extent3D { width: r.width, height: r.height, depth: r.depth })
                 })
                 .collect();
             unsafe { c.device.cmd_copy_buffer_to_image(io.rec.cmd(), buffer, image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &copies) };
@@ -1346,7 +1387,7 @@ impl NativeImages {
 
     fn target(&mut self, io: &mut Io<'_>, t: TargetSpec, made: Made, stencil: Option<GuestRange>) -> Result<Surface, &'static str> {
         let depth = made == Made::Depth;
-        let same = self.surfaces.get(&t.base).is_some_and(|e| (e.format, e.width, e.height, e.levels) == (t.format, t.width, t.height, 1) && e.layers >= t.layers);
+        let same = self.surfaces.get(&t.base).is_some_and(|e| !e.volume && (e.format, e.width, e.height, e.levels) == (t.format, t.width, t.height, 1) && e.layers >= t.layers);
         self.touch(io, t.base, same, t.compressed);
         if depth {
             // A read that came before the first bind made a colour image of the depth plane: only reads made it, so the
@@ -1364,7 +1405,7 @@ impl NativeImages {
             }
         }
         if let Some(e) = self.surfaces.get(&t.base) {
-            if (e.format, e.width, e.height, e.levels) != (t.format, t.width, t.height, 1) || e.layers < t.layers {
+            if e.volume || (e.format, e.width, e.height, e.levels) != (t.format, t.width, t.height, 1) || e.layers < t.layers {
                 return Err(name::SURFACE_ALIAS);
             }
         } else {
@@ -1377,6 +1418,8 @@ impl NativeImages {
                 levels: 1,
                 layers: t.layers,
                 cube: false,
+                volume: false,
+                depth: 1,
                 made,
                 layout: NativeLayout::for_game(&desc),
                 start_hole: t.compressed.then_some(if depth { name::TARGET_HTILE } else { name::TARGET_DCC }),
@@ -1415,11 +1458,12 @@ impl NativeImages {
                 return self.stencil_surface(io, &s, write, dbase, &f);
             }
         }
+        let volume = (s.dim == Dim::D3, s.depth);
         let same = self.facts(t.base).is_some_and(|e| {
             if reads_depth_plane(&e, &s) {
                 e.levels >= s.levels && e.layers >= s.layers
             } else {
-                (e.format, e.width, e.height) == (s.format, t.width, t.height) && e.levels >= s.levels && e.layers >= s.layers
+                (e.volume, e.depth) == volume && (e.format, e.width, e.height) == (s.format, t.width, t.height) && e.levels >= s.levels && e.layers >= s.layers
             }
         });
         self.touch(io, t.base, same, s.dcc);
@@ -1449,7 +1493,7 @@ impl NativeImages {
                 let extent = vk::Extent3D { width: (t.width >> s.base_level).max(1), height: (t.height >> s.base_level).max(1), depth: 1 };
                 return Ok(self.remember(Surface { base: t.base, image, view, format, extent, aspect: vk::ImageAspectFlags::DEPTH, image_aspect }, false));
             }
-            if (e.format, e.width, e.height) != (s.format, t.width, t.height) || e.levels < s.levels || e.layers < s.layers {
+            if (e.volume, e.depth) != volume || (e.format, e.width, e.height) != (s.format, t.width, t.height) || e.levels < s.levels || e.layers < s.layers {
                 return Err(name::SURFACE_ALIAS);
             }
             // Only the creating T#'s view interval was filled: a view of other levels would read the hole pattern as data.
@@ -1465,6 +1509,8 @@ impl NativeImages {
                 levels: s.levels,
                 layers: s.layers,
                 cube: matches!(s.dim, Dim::Cube | Dim::CubeArray),
+                volume: s.dim == Dim::D3,
+                depth: s.depth,
                 made: Made::Texture,
                 layout: s.layout.clone(),
                 start_hole: s.dcc.then_some(name::TEXTURE_DCC),
@@ -1480,6 +1526,8 @@ impl NativeImages {
             Dim::Cube if !write => vk::ImageViewType::CUBE,
             Dim::CubeArray if !write => vk::ImageViewType::CUBE_ARRAY,
             Dim::Cube | Dim::CubeArray => vk::ImageViewType::TYPE_2D_ARRAY,
+            // A volume is viewed as a volume, sampled or stored.
+            Dim::D3 => vk::ImageViewType::TYPE_3D,
         };
         let (comps, levels) = if write { (IDENTITY, (s.base_level, 1)) } else { (s.swizzle, (s.base_level, s.view_levels)) };
         let aspect = self.surfaces[&t.base].aspect;
@@ -1494,7 +1542,7 @@ impl NativeImages {
         };
         let view = self.view(t.base, key)?;
         let image = self.surfaces[&t.base].image;
-        let extent = vk::Extent3D { width: (t.width >> s.base_level).max(1), height: (t.height >> s.base_level).max(1), depth: 1 };
+        let extent = vk::Extent3D { width: (t.width >> s.base_level).max(1), height: (t.height >> s.base_level).max(1), depth: s.depth };
         Ok(self.remember(Surface { base: t.base, image, view, format: s.format, extent, aspect, image_aspect: aspect }, write))
     }
 

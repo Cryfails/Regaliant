@@ -536,6 +536,7 @@ fn run(dir: &Path, frame: usize, out: &Path) -> Result<(), String> {
                                 Dim::D2Array => "2d_array",
                                 Dim::Cube => "cube",
                                 Dim::CubeArray => "cube_array",
+                                Dim::D3 => "3d",
                             },
                             spec.layers,
                             spec.t.sw_mode,

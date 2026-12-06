@@ -895,6 +895,8 @@ pub enum Item {
     Watchdog { binding: u32 },
     /// A T# the stage stores to (a storage image view in GENERAL).
     StorageImage { binding: u32, res: usize },
+    /// An image table (`ResKind::ImageTable`): a bindless program's table block holds the bindless index of each entry.
+    ImageTable { binding: u32, res: usize },
 }
 
 impl StageIo {
@@ -917,6 +919,7 @@ impl StageIo {
                 BindingKind::CompareSampler(_) => return Err(refusal::COMPARE_SAMPLER),
                 BindingKind::Watchdog => Item::Watchdog { binding: b.binding },
                 BindingKind::StorageImage(res) => Item::StorageImage { binding: b.binding, res },
+                BindingKind::ImageArray(res) => Item::ImageTable { binding: b.binding, res },
                 other => return Err(refusal::binding_kind(other)),
             });
         }
@@ -938,6 +941,14 @@ impl StageIo {
         match self.resources.get(res) {
             Some(Resolved::Image(t)) => Ok(t.raw),
             Some(Resolved::ImageTable(_)) => Err(refusal::IMAGE_TABLE),
+            _ => Err(refusal::BINDING_MISMATCH),
+        }
+    }
+
+    /// The entries of an image table resource (None: no usable T#).
+    fn table(&self, res: usize) -> Result<&[Option<Tsharp>], &'static str> {
+        match self.resources.get(res) {
+            Some(Resolved::ImageTable(e)) => Ok(e),
             _ => Err(refusal::BINDING_MISMATCH),
         }
     }
@@ -1022,6 +1033,18 @@ pub(in crate::gpu) fn inert(regs: &Regs, stages: &[&StageIo]) -> bool {
     stages.iter().all(|s| !s.address_mode && !s.written.iter().any(|&w| w))
 }
 
+/// Whether a table entry's T# reads what a skipped command may have written (a replay only: the draw's own check for an
+/// `Image` item, `check_unrun_reads`, but a table entry that fails it is the null slot, not a refusal of the draw).
+fn table_entry_unproven(cx: &mut Ctx<'_>, t: &[u32; 8]) -> Option<&'static str> {
+    if !cx.unrun.is_replay() {
+        return None;
+    }
+    if super::images::texture_bytes(t).is_ok_and(|r| cx.unrun.covers_memory(r)) {
+        return Some(hole::READ_BEFORE_WRITE);
+    }
+    cx.images.unproven_contents(Tsharp::decode(t).base)
+}
+
 /// What a bindless resource is bound as.
 enum Bound {
     Sampled(vk::ImageView, vk::ImageLayout, super::bindless::Key),
@@ -1064,6 +1087,9 @@ fn check_program(program: &GraphicsProgram, stage: GfxStage, items: &[Item]) -> 
             // translation the old core made names a push set binding that does not exist there.
             Item::StorageImage { res, .. } if program.bindless => program.bindless_slots.iter().any(|(s, r, _)| *s == stage && *r as usize == res),
             Item::StorageImage { binding, res } => program.storage_images.contains(&(stage, res as u32, binding)),
+            // Only a bindless program has a form for a table; any other keeps the refusal it always had.
+            Item::ImageTable { res, .. } if program.bindless => program.bindless_slots.iter().any(|(s, r, _)| *s == stage && *r as usize == res),
+            Item::ImageTable { .. } => return Err(refusal::binding_kind(BindingKind::ImageArray(0))),
         };
         if !ok {
             return Err(refusal::STORE_BINDINGS_DIFFER);
@@ -1105,6 +1131,8 @@ struct Group {
     samplers: Vec<(([u32; 4], crate::gpu::native_pass::rres_sampler::SampleUses), vk::Sampler)>,
     buffers: Vec<((u64, u64), BufRef)>,
     declared: Vec<UseKey>,
+    /// The T#s of image table entries that could not be bound, and why: their entries hold the null slot.
+    table_failed: Vec<([u32; 8], &'static str)>,
     /// The index buffer bound inside this instance: (buffer, offset, type).
     index: Option<(vk::Buffer, u64, vk::IndexType)>,
 }
@@ -1785,6 +1813,13 @@ impl DrawLane {
                         io.sampler(res)?;
                     }
                     Item::StorageImage { res, .. } => needs.push(UseKey::StorageTexture(io.storage_texture(res)?)),
+                    Item::ImageTable { res, .. } => {
+                        for t in io.table(res)?.iter().flatten() {
+                            if !needs.contains(&UseKey::Texture(t.raw)) {
+                                needs.push(UseKey::Texture(t.raw));
+                            }
+                        }
+                    }
                     Item::Sgpr { .. } | Item::Watchdog { .. } => {}
                 }
             }
@@ -1853,8 +1888,10 @@ impl DrawLane {
             // A bindless program's bind block: the table index of each image and sampler resource, after the SGPR data
             // the stage was prepared with (`tr::bind_info_offset`); 0 is the null slot.
             let bind_at = data.len();
+            let table_at = bind_at + (tr::BIND_INFO_DWORDS as usize) * io.resources.len();
             if program.bindless {
-                data.resize(bind_at + (tr::BIND_INFO_DWORDS as usize) * io.resources.len(), 0);
+                let tables = io.resources.iter().filter(|r| matches!(r, Resolved::ImageTable(_))).count();
+                data.resize(table_at + tr::IMAGE_TABLE_LEN as usize * tables, 0);
             }
             for item in items {
                 match *item {
@@ -1894,6 +1931,36 @@ impl DrawLane {
                             data[bind_at + tr::BIND_INFO_DWORDS as usize * res] = bindless_index(program, stage, res, Bound::Storage(s.view, super::bindless::Key::tsharp(&t, super::bindless::Purpose::Storage)))?;
                         } else {
                             stage_writes.push(DescWrite::StorageImage { binding, view: s.view });
+                        }
+                    }
+                    Item::ImageTable { res, .. } => {
+                        // The table block: the bindless index of each of the 64 entries. An entry with no view, or one that
+                        // is not the stored translation's kind of view, holds 0 (the null slot) and its reason: the
+                        // shader's own refusal names it only when a lane selects it.
+                        let entries = io.table(res)?;
+                        let at_table = table_at + tr::IMAGE_TABLE_LEN as usize * io.resources[..res].iter().filter(|r| matches!(r, Resolved::ImageTable(_))).count();
+                        let mut failed: Vec<(u32, String, u64)> = Vec::new();
+                        for (k, entry) in entries.iter().enumerate().take(tr::IMAGE_TABLE_LEN as usize) {
+                            let Some(t) = entry else {
+                                failed.push((k as u32, "unusable_in_prepare".to_string(), 0));
+                                continue;
+                            };
+                            let bound = if let Some(name) = table_entry_unproven(cx, &t.raw) {
+                                Err(name)
+                            } else if let Some((_, s)) = group.textures.iter().find(|(k, _)| *k == t.raw) {
+                                bindless_index(program, stage, res, Bound::Sampled(s.view, vk::ImageLayout::GENERAL, super::bindless::Key::tsharp(&t.raw, super::bindless::Purpose::Sampled)))
+                            } else {
+                                Err(group.table_failed.iter().find(|(k, _)| *k == t.raw).map_or("texture_unresolved", |f| f.1))
+                            };
+                            match bound {
+                                Ok(index) => data[at_table + k] = index,
+                                Err(name) => failed.push((k as u32, name.to_string(), t.base)),
+                            }
+                        }
+                        if !failed.is_empty() || entries.len() < tr::IMAGE_TABLE_LEN as usize {
+                            if let Some(notes) = &cx.notes {
+                                notes.add(super::ring::TableNote { at: *at, entries: entries.len() as u32, failed });
+                            }
                         }
                     }
                     Item::Watchdog { binding } => {
@@ -2057,7 +2124,7 @@ impl DrawLane {
             Some(_) => Some(cx.images.depth_target(&mut cx.io, regs)?),
             None => None,
         };
-        let mut g = Group { cb, targets: *tgt, colors, depth, textures: Vec::new(), depth_read: Vec::new(), storage: Vec::new(), samplers: Vec::new(), buffers: Vec::new(), declared: Vec::new(), index: None };
+        let mut g = Group { cb, targets: *tgt, colors, depth, textures: Vec::new(), depth_read: Vec::new(), storage: Vec::new(), samplers: Vec::new(), buffers: Vec::new(), declared: Vec::new(), table_failed: Vec::new(), index: None };
         // The images a stage stores to first: they are made for writing, and may be no target and no sampled texture.
         for (io, items) in [(Some(&pair.vertex), v_items), (pair.pixel.as_ref(), p_items)] {
             let Some(io) = io else { continue };
@@ -2131,6 +2198,22 @@ impl DrawLane {
                         }
                         let smp = cx.images.sampler_used(&s.0, s.1)?;
                         g.samplers.push((s, smp));
+                    }
+                    Item::ImageTable { res, .. } => {
+                        // An entry that cannot be bound is the null slot with its reason (`table_failed`), not a refusal of the draw.
+                        for t in io.table(res)?.iter().flatten().map(|t| t.raw) {
+                            if g.textures.iter().any(|(k, _)| *k == t) || g.table_failed.iter().any(|(k, _)| *k == t) {
+                                continue;
+                            }
+                            let resolved = cx.images.texture_used(&mut cx.io, &t, false, io.image_uses_of(res)).and_then(|s| {
+                                let aliased = g.colors.iter().flatten().chain(g.depth.iter()).chain(g.storage.iter().map(|(_, w)| w)).any(|a| a.image == s.image);
+                                if aliased { Err(refusal::TEXTURE_IS_TARGET) } else { Ok(s) }
+                            });
+                            match resolved {
+                                Ok(s) => g.textures.push((t, s)),
+                                Err(name) => g.table_failed.push((t, name)),
+                            }
+                        }
                     }
                     Item::Sgpr { .. } | Item::Watchdog { .. } | Item::StorageImage { .. } => {}
                 }

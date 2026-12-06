@@ -25,8 +25,8 @@ use super::compute::At;
 use crate::gpu::vk::ctx;
 use ash::vk;
 
-pub const HEADER_BYTES: usize = 16;
-pub const ENTRY_BYTES: usize = 32;
+pub const HEADER_BYTES: usize = rdna::translate::ring::HEADER_BYTES as usize;
+pub const ENTRY_BYTES: usize = rdna::translate::ring::ENTRY_BYTES as usize;
 /// Entries the ring holds (a clean frame has none).
 pub const CAP: u32 = 4096;
 pub const KIND_HOLE: u32 = 0;
@@ -39,13 +39,47 @@ pub const RING_CODE_UNKNOWN: &str = "ring_code_unknown";
 
 /// A destination-select component of an image descriptor was SEL_1 (RDNA2 ISA, the image resource's dst_sel fields);
 /// refused, never mapped to 0.
-pub const CODE_DESC_GPU_DST_SEL_ONE: u32 = 1;
+pub const CODE_DESC_GPU_DST_SEL_ONE: u32 = rdna::translate::ring::CODE_DESC_GPU_DST_SEL_ONE;
+/// An image table index of 64 or more (the shader's own refusal; it holds the null slot instead).
+pub const CODE_IMAGE_TABLE_INDEX_OUT_OF_RANGE: u32 = rdna::translate::ring::CODE_IMAGE_TABLE_INDEX_OUT_OF_RANGE;
+/// An image table entry the CPU left at the null slot; the entry's index is the entry's `extra`.
+pub const CODE_IMAGE_TABLE_ENTRY: u32 = rdna::translate::ring::CODE_IMAGE_TABLE_ENTRY;
+/// The hole name of [`CODE_IMAGE_TABLE_INDEX_OUT_OF_RANGE`].
+pub const IMAGE_TABLE_INDEX_OUT_OF_RANGE: &str = "image_table_index_out_of_range";
 
-/// The fixed table from a ring code to its hole name. Code 0 is not a code (a zeroed entry).
+/// The fixed table from a ring code to its hole name. Code 0 is not a code (a zeroed entry). An image table entry's
+/// name ([`CODE_IMAGE_TABLE_ENTRY`]) is `image_table_entry:<why>`, the why the CPU noted for that entry ([`TableNote`]).
 pub fn code_name(code: u32) -> Option<&'static str> {
     match code {
         CODE_DESC_GPU_DST_SEL_ONE => Some("desc_gpu_dst_sel_one"),
+        CODE_IMAGE_TABLE_INDEX_OUT_OF_RANGE => Some(IMAGE_TABLE_INDEX_OUT_OF_RANGE),
+        CODE_IMAGE_TABLE_ENTRY => Some("image_table_entry"),
         _ => None,
+    }
+}
+
+/// What the CPU knows of one command's image table: why each entry it left at the null slot has no view. The shader
+/// names the entry by its index (`extra`); the reason is the CPU's, so it is kept beside the ring for the frame.
+#[derive(Clone, Debug)]
+pub struct TableNote {
+    pub at: At,
+    /// Entries the table holds (an index at or past it is `beyond_entries`).
+    pub entries: u32,
+    /// (entry index, why it holds the null slot, the T# base address when it has one).
+    pub failed: Vec<(u32, String, u64)>,
+}
+
+/// The notes of a frame, shared by the ring and the lanes that fill tables.
+#[derive(Clone, Default)]
+pub struct Notes(std::sync::Arc<std::sync::Mutex<Vec<TableNote>>>);
+
+impl Notes {
+    pub fn add(&self, n: TableNote) {
+        self.0.lock().unwrap().push(n);
+    }
+
+    fn take(&self) -> Vec<TableNote> {
+        std::mem::take(&mut *self.0.lock().unwrap())
     }
 }
 
@@ -60,7 +94,14 @@ fn u64_at(b: &[u8], o: usize) -> u64 {
 /// The holes a ring's bytes name, in slot order; `ring_overflow` (address 0) last when `overflow` is set or `count`
 /// is past what the ring holds.
 pub fn holes_from_bytes(b: &[u8]) -> Vec<Hole> {
+    holes_from_bytes_with(b, &[])
+}
+
+/// As [`holes_from_bytes`], with the CPU's notes on the frame's image tables: an image table hole is named from the
+/// note of its command (`seq`), once for each distinct (command, entry or index).
+pub fn holes_from_bytes_with(b: &[u8], notes: &[TableNote]) -> Vec<Hole> {
     let mut out = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
     if b.len() < HEADER_BYTES {
         return out;
     }
@@ -70,8 +111,31 @@ pub fn holes_from_bytes(b: &[u8]) -> Vec<Hole> {
     for i in 0..count.min(room) as usize {
         let o = HEADER_BYTES + i * ENTRY_BYTES;
         let (seq, code, addr, detail, kind) = (u32_at(b, o), u32_at(b, o + 4), u64_at(b, o + 8), u32_at(b, o + 16), u32_at(b, o + 20));
+        let note = notes.iter().find(|n| n.at.seq == u64::from(seq));
         match (kind, code_name(code)) {
             (KIND_USE, _) => {}
+            (KIND_HOLE, Some(IMAGE_TABLE_INDEX_OUT_OF_RANGE)) => {
+                if seen.insert((seq, code, addr)) {
+                    let mut h = Hole::new(IMAGE_TABLE_INDEX_OUT_OF_RANGE, addr);
+                    h.at = Some(note.map_or(At { queue: detail, submit: 0, packet: 0, seq: u64::from(seq) }, |n| n.at));
+                    out.push(h);
+                }
+            }
+            (KIND_HOLE, Some(_)) if code == CODE_IMAGE_TABLE_ENTRY => {
+                let entry = u64_at(b, o + 24) as u32;
+                if seen.insert((seq, code, u64::from(entry))) {
+                    let (why, base) = note
+                        .map(|n| match n.failed.iter().find(|f| f.0 == entry) {
+                            Some(f) => (f.1.clone(), f.2),
+                            None if entry >= n.entries => ("beyond_entries".to_string(), 0),
+                            None => ("unnoted".to_string(), 0),
+                        })
+                        .unwrap_or(("unnoted".to_string(), 0));
+                    let mut h = Hole::new(format!("image_table_entry:{why}"), base);
+                    h.at = Some(note.map_or(At { queue: detail, submit: 0, packet: 0, seq: u64::from(seq) }, |n| n.at));
+                    out.push(h);
+                }
+            }
             (KIND_HOLE, Some(name)) => {
                 let mut h = Hole::new(name, addr);
                 h.at = Some(At { queue: detail, submit: 0, packet: addr, seq: u64::from(seq) });
@@ -93,6 +157,7 @@ pub struct Ring {
     addr: u64,
     /// Frames this ring was reset for (the header's `frame`).
     frame: u32,
+    notes: Notes,
 }
 
 // SAFETY: the mapped pointer is the ring's own memory; the walk is the only user.
@@ -107,7 +172,12 @@ impl Ring {
         let (buffer, memory, ptr) = c.host_buffer(Self::BYTES, vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST)?;
         let addr = c.buffer_address(buffer);
         unsafe { std::ptr::write_bytes(ptr, 0, HEADER_BYTES) };
-        Ok(Ring { buffer, memory, ptr, addr, frame: 0 })
+        Ok(Ring { buffer, memory, ptr, addr, frame: 0, notes: Notes::default() })
+    }
+
+    /// The notes the lanes leave for this frame's image tables.
+    pub fn notes(&self) -> Notes {
+        self.notes.clone()
     }
 
     /// The buffer's device address (0 when the device has none).
@@ -156,7 +226,7 @@ impl Ring {
     /// The holes the frame's shaders named. Read after the frame's final fence (replay and test builds; a live
     /// frame reads it late, for the log only).
     pub fn holes_after_fence(&self) -> Vec<Hole> {
-        holes_from_bytes(&self.bytes())
+        holes_from_bytes_with(&self.bytes(), &self.notes.take())
     }
 
     /// Test seed: bytes written into the mapped ring as a shader would have left them.
@@ -229,6 +299,42 @@ mod tests {
     fn an_unknown_code_or_kind_is_named_not_dropped() {
         let h = holes_from_bytes(&ring_bytes(2, 4, 0, &[(1, 99, 0x20, 0, KIND_HOLE), (1, 1, 0x30, 0, 7)]));
         assert_eq!(h.iter().map(|h| (h.name.as_str(), h.addr)).collect::<Vec<_>>(), [(RING_CODE_UNKNOWN, 0x20), (RING_CODE_UNKNOWN, 0x30)]);
+    }
+
+    /// The image table's shader refusals: an index of 70 is one hole with the index, an entry the CPU left at the null
+    /// slot is named by the CPU's reason for it, and a lane that repeats a refusal does not repeat the hole.
+    #[test]
+    fn image_table_refusals_name_the_index_and_the_cpus_reason() {
+        let at = At { queue: 4_294_967_295, submit: 0, packet: 0x1000, seq: 9 };
+        let notes = [TableNote { at, entries: 3, failed: vec![(1, "texture_unmapped".to_string(), 0xa000)] }];
+        let mut b = ring_bytes(
+            5,
+            16,
+            0,
+            &[
+                (9, CODE_IMAGE_TABLE_INDEX_OUT_OF_RANGE, 70, 0, KIND_HOLE),
+                (9, CODE_IMAGE_TABLE_INDEX_OUT_OF_RANGE, 70, 0, KIND_HOLE),
+                (9, CODE_IMAGE_TABLE_ENTRY, 0, 0, KIND_HOLE),
+                (9, CODE_IMAGE_TABLE_ENTRY, 0, 0, KIND_HOLE),
+                (9, CODE_IMAGE_TABLE_ENTRY, 0, 0, KIND_HOLE),
+            ],
+        );
+        for (i, entry) in [0u64, 1, 7].into_iter().enumerate() {
+            let o = HEADER_BYTES + (2 + i) * ENTRY_BYTES + 24;
+            b[o..o + 8].copy_from_slice(&entry.to_le_bytes());
+        }
+        let h = holes_from_bytes_with(&b, &notes);
+        let names: Vec<(&str, u64)> = h.iter().map(|h| (h.name.as_str(), h.addr)).collect();
+        assert_eq!(
+            names,
+            [
+                ("image_table_index_out_of_range", 70),
+                ("image_table_entry:unnoted", 0),
+                ("image_table_entry:texture_unmapped", 0xa000),
+                ("image_table_entry:beyond_entries", 0)
+            ]
+        );
+        assert_eq!(h[0].at, Some(at));
     }
 
     /// Needs a device: `cargo test ... ring_on_the_device -- --ignored`. A reset writes the header; seeded entries

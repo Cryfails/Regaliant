@@ -56,7 +56,7 @@ fn kind_of(c: BindingClass) -> Option<BindKind> {
         BindingClass::Image => Some(BindKind::Image),
         BindingClass::Sampler => Some(BindKind::Sampler),
         // The draw lane refuses these by their own names (`compare_sampler_unsupported`, `binding_kind_unsupported`).
-        BindingClass::CompareSampler | BindingClass::Watchdog | BindingClass::StorageImage | BindingClass::Other => None,
+        BindingClass::CompareSampler | BindingClass::Watchdog | BindingClass::StorageImage | BindingClass::ImageTable | BindingClass::Other => None,
     }
 }
 
@@ -80,7 +80,7 @@ fn program_of(e: GraphicsEntry) -> Result<GraphicsProgram, &'static str> {
     let bindless_slots = if o.bindless {
         [(GfxStage::Vertex, &e.vertex), (GfxStage::Pixel, &e.pixel)]
             .into_iter()
-            .flat_map(|(stage, list)| list.iter().filter(|b| matches!(b.kind, BindingClass::Image | BindingClass::Sampler | BindingClass::StorageImage)).map(move |b| (stage, b.res, b.slot)))
+            .flat_map(|(stage, list)| list.iter().filter(|b| matches!(b.kind, BindingClass::Image | BindingClass::Sampler | BindingClass::StorageImage | BindingClass::ImageTable)).map(move |b| (stage, b.res, b.slot)))
             .collect()
     } else {
         Vec::new()

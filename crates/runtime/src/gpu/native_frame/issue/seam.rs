@@ -546,17 +546,20 @@ pub struct Ctx<'a> {
     pub unrun: UnrunBook<'a>,
     /// The device address of the GPU refusal ring (`ring.rs`), for the shaders that append to it; 0 where there is none.
     pub ring: u64,
+    /// Where a lane leaves its notes on an image table's entries for the ring's holes (`ring::TableNote`); none where
+    /// there is no ring.
+    pub notes: Option<super::super::ring::Notes>,
 }
 
 impl<'a> Ctx<'a> {
     /// The replay's context: the walk keeps the unrun book.
     pub fn replay(io: Io<'a>, images: &'a mut dyn ImageStore, shaders: &'a dyn ShaderStore, unrun: &'a mut Unrun) -> Ctx<'a> {
-        Ctx { io, images, shaders, unrun: UnrunBook::replay(unrun), ring: 0 }
+        Ctx { io, images, shaders, unrun: UnrunBook::replay(unrun), ring: 0, notes: None }
     }
 
     /// A live engine's context: it runs every command, so there is no unrun book.
     pub fn live(io: Io<'a>, images: &'a mut dyn ImageStore, shaders: &'a dyn ShaderStore) -> Ctx<'a> {
-        Ctx { io, images, shaders, unrun: UnrunBook::live(), ring: 0 }
+        Ctx { io, images, shaders, unrun: UnrunBook::live(), ring: 0, notes: None }
     }
 }
 

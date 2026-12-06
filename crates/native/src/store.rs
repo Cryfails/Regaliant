@@ -874,6 +874,11 @@ impl Store {
         true
     }
 
+    /// The records and the packs' bytes when the store was opened.
+    pub fn size(&self) -> (u64, u64) {
+        (self.stats[S_RECORDS].load(Ordering::Relaxed), self.stats[S_PACK_BYTES].load(Ordering::Relaxed))
+    }
+
     /// Whether the store holds a record for `key` (made from it unless the driver refuses it).
     pub fn has(&self, kind: char, key: u64) -> bool {
         self.map.read().unwrap_or_else(|e| e.into_inner()).contains_key(&(kind as u8, key))

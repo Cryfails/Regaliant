@@ -126,7 +126,9 @@ pub fn run() -> i32 {
         crate::error!("native prepare: no pipeline store (DS_NATIVE_STORE=0 or DS_NATIVE_COLD=1, or its folder cannot be made)");
         return 3;
     }
-    ::native::exec::trcache::open(cache.join("native-translations"));
+    if let Some(l) = ::native::exec::trcache::open(cache.join("native-translations")) {
+        crate::info!("native prepare: translations {l}");
+    }
     // (The check's variants: the ones the line's runs kept, wherever this run's caches are.)
     super::prep::open(crate::paths().cache.clone());
     let Some(store) = g.store.clone() else { return 3 };
@@ -137,6 +139,9 @@ pub fn run() -> i32 {
     let part = g.partitioned;
     let mut base = ::native::store::Key::new(b"libprep1");
     base.bytes(rdna::SOURCE_HASH.as_bytes());
+    // (How the translations are kept: a new form prepares again, which reads every translation
+    // through it, so a cache of the old form is moved into the new before play.)
+    base.bytes(::native::exec::trcache::FORM.as_bytes());
     base.bytes(g.driver_id.as_bytes());
     base.bytes(switches().as_bytes());
     base.u64(part as u64);
@@ -151,8 +156,8 @@ pub fn run() -> i32 {
         prepare_gfx(&f, &store, base, part, threads, &bundles);
     }
     store.flush();
-    let (hits, misses, unkept, hit_ms, miss_ms) = ::native::exec::trcache::stats();
-    crate::info!("native prepare: translations: {hits} read ({hit_ms:.0} ms), {misses} made ({miss_ms:.0} ms), {unkept} not kept");
+    let (hits, misses, unkept, hit_ms, miss_ms, moved) = ::native::exec::trcache::stats();
+    crate::info!("native prepare: translations: {hits} read ({hit_ms:.0} ms), {misses} made ({miss_ms:.0} ms), {unkept} not kept, {moved} files of the first form moved into the packs");
     crate::info!("native prepare: {}", store.status());
     for n in store.take_notes() {
         crate::info!("native prepare: {n}");

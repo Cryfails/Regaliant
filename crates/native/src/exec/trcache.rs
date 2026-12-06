@@ -10,13 +10,27 @@
 //! that leave the translator as it was keep them (keyed by the executable at first, every build
 //! began cold); the other folders are removed when the cache is opened. A module carrying a
 //! geometry stage's barycentric outputs (`Output::bary_gs`) is not kept.
+//!
+//! Kept in a store's packs (`store::Store`, kind 't') in the translator's folder, compressed
+//! (zstd), since 2026-12-06: a file a translation, ~146 KiB each and 4.6 GiB for the preparation's
+//! 32,525, cost ~2.5 ms to open at each first use in play, a quarter of a pipeline's build there
+//! (run -005445: 87% of the inline builds' samples in the file's opening), where a record is read
+//! from a pack already open. A file of the first form is moved into the packs at its first use; a
+//! folder with no packs (they could not be opened) keeps a file each.
 
+use crate::store::Store;
 use rdna::translate::{Binding, BindingKind, Output};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 
 static DIR: OnceLock<PathBuf> = OnceLock::new();
+/// The packs (None: a file each).
+static STORE: OnceLock<Arc<Store>> = OnceLock::new();
+/// Whether the folder held files of the first form when it was opened.
+static FILES: AtomicBool = AtomicBool::new(false);
+/// Files of the first form moved into the packs.
+static MOVED: AtomicU64 = AtomicU64::new(0);
 /// Read from the cache, translated (and kept), not kept, and the time each took (us).
 static HITS: AtomicU64 = AtomicU64::new(0);
 static MISSES: AtomicU64 = AtomicU64::new(0);
@@ -25,6 +39,15 @@ static HIT_US: AtomicU64 = AtomicU64::new(0);
 static MISS_US: AtomicU64 = AtomicU64::new(0);
 
 const MAGIC: u32 = u32::from_le_bytes(*b"NTC1");
+/// A packed record: this, the module's length, the hash of the compressed module, the module.
+const PACKED: u32 = u32::from_le_bytes(*b"NTZ1");
+/// The packs' budget (compacted over it, `Store::open`): far over what a translator's modules
+/// take, so a compaction drops only records written over again.
+const BUDGET: u64 = 16 << 30;
+/// zstd's level for the modules.
+const LEVEL: i32 = 3;
+/// The form the translations are kept in (in the preparation's key, `libprep`).
+pub const FORM: &str = "packed zstd 1";
 
 
 fn fnv(b: &[u8]) -> u64 {
@@ -37,18 +60,19 @@ fn fnv(b: &[u8]) -> u64 {
 }
 
 /// Opens the cache under `root` (the runtime's cache folder): this build's folder, the other
-/// builds' removed. Before it, translations are not kept. `DS_NATIVE_TRCACHE=0`: off. (Turned
+/// builds' removed; a line for the log about it. Before it, translations are not kept.
+/// `DS_NATIVE_TRCACHE=0`: off. (Turned
 /// off for a while on 2026-12-01 when a run reading another build's modules drew garbage over the
 /// courtyard, run -045704; the garbage came with the refills in pieces, with the cache off too,
 /// run -050226, and the cache reading another build's modules drew right without them, run
 /// -051225.)
-pub fn open(root: PathBuf) {
+pub fn open(root: PathBuf) -> Option<String> {
     if std::env::var("DS_NATIVE_TRCACHE").ok().as_deref() == Some("0") {
-        return;
+        return None;
     }
     let dir = root.join(rdna::SOURCE_HASH);
     if std::fs::create_dir_all(&dir).is_err() {
-        return;
+        return None;
     }
     if let Ok(rd) = std::fs::read_dir(&root) {
         for e in rd.flatten() {
@@ -58,12 +82,53 @@ pub fn open(root: PathBuf) {
             }
         }
     }
+    let files = std::fs::read_dir(&dir).ok().is_some_and(|mut rd| rd.any(|e| e.ok().is_some_and(|e| e.file_name().to_string_lossy().ends_with(".tr"))));
+    FILES.store(files, Ordering::Relaxed);
+    let line = match Store::open(dir.join("packs"), false, false, BUDGET) {
+        Some(s) => {
+            let (n, bytes) = s.size();
+            let _ = STORE.set(s);
+            format!("kept in packs, {n} at the start ({} MiB){}", bytes >> 20, if files { ", files of the first form moved in at their first use" } else { "" })
+        }
+        None => "kept a file each (the packs could not be opened)".into(),
+    };
     let _ = DIR.set(dir);
+    Some(line)
 }
 
-/// (read from the cache, translated and kept, not kept, ms reading, ms translating) so far.
-pub fn stats() -> (u64, u64, u64, f64, f64) {
-    (HITS.load(Ordering::Relaxed), MISSES.load(Ordering::Relaxed), UNKEPT.load(Ordering::Relaxed), HIT_US.load(Ordering::Relaxed) as f64 / 1e3, MISS_US.load(Ordering::Relaxed) as f64 / 1e3)
+/// (read from the cache, translated and kept, not kept, ms reading, ms translating, files of the
+/// first form moved into the packs) so far.
+pub fn stats() -> (u64, u64, u64, f64, f64, u64) {
+    (HITS.load(Ordering::Relaxed), MISSES.load(Ordering::Relaxed), UNKEPT.load(Ordering::Relaxed), HIT_US.load(Ordering::Relaxed) as f64 / 1e3, MISS_US.load(Ordering::Relaxed) as f64 / 1e3, MOVED.load(Ordering::Relaxed))
+}
+
+/// A module's words packed for the store.
+fn pack(b: &[u8]) -> Option<Vec<u8>> {
+    let z = zstd::bulk::compress(b, LEVEL).ok()?;
+    let mut v = Vec::with_capacity(16 + z.len());
+    v.extend_from_slice(&PACKED.to_le_bytes());
+    v.extend_from_slice(&(b.len() as u32).to_le_bytes());
+    v.extend_from_slice(&fnv(&z).to_le_bytes());
+    v.extend_from_slice(&z);
+    Some(v)
+}
+
+/// A packed record's module (None: not one, its hash wrong, or it does not decode).
+fn unpack(v: &[u8]) -> Option<Output> {
+    if v.len() < 16 || v[..4] != PACKED.to_le_bytes() {
+        return None;
+    }
+    let n = u32::from_le_bytes(v[4..8].try_into().ok()?) as usize;
+    let h = u64::from_le_bytes(v[8..16].try_into().ok()?);
+    let z = &v[16..];
+    if fnv(z) != h {
+        return None;
+    }
+    let b = zstd::bulk::decompress(z, n).ok()?;
+    if b.len() != n {
+        return None;
+    }
+    decode(&b)
 }
 
 /// `translate_native` through the cache: program `hash` with `spec`.
@@ -73,19 +138,40 @@ pub fn translate(hash: u64, insts: &[rdna::Inst], plan: &rdna::analysis::Plan, s
         return rdna::translate::native::translate_native(insts, plan, spec).map(|x| x.0);
     };
     let key = fnv(format!("{hash:016x} {spec:?} {}", rdna::translate::loop_limit()).as_bytes());
-    let path = dir.join(format!("{hash:016x}-{key:016x}.tr"));
-    if let Some(out) = std::fs::read(&path).ok().and_then(|b| decode(&b)) {
+    let store = STORE.get();
+    if let Some(out) = store.and_then(|s| s.get('t', key)).and_then(|v| unpack(&v)) {
         HITS.fetch_add(1, Ordering::Relaxed);
         HIT_US.fetch_add(t.elapsed().as_micros() as u64, Ordering::Relaxed);
         return Ok(out);
     }
+    let path = dir.join(format!("{hash:016x}-{key:016x}.tr"));
+    if store.is_none() || FILES.load(Ordering::Relaxed) {
+        if let Some((b, out)) = std::fs::read(&path).ok().and_then(|b| decode(&b).map(|o| (b, o))) {
+            if let Some(s) = store {
+                if pack(&b).is_some_and(|v| s.put('t', key, &v)) {
+                    let _ = std::fs::remove_file(&path);
+                    MOVED.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            HITS.fetch_add(1, Ordering::Relaxed);
+            HIT_US.fetch_add(t.elapsed().as_micros() as u64, Ordering::Relaxed);
+            return Ok(out);
+        }
+    }
     let out = rdna::translate::native::translate_native(insts, plan, spec)?.0;
     match encode(&out) {
         Some(b) => {
-            // (Written whole under another name, then renamed: a reader never sees half a module.)
-            let tmp = dir.join(format!("{hash:016x}-{key:016x}.{:?}.tmp", std::thread::current().id()).replace(['(', ')'], ""));
-            if std::fs::write(&tmp, &b).is_ok() && std::fs::rename(&tmp, &path).is_err() {
-                let _ = std::fs::remove_file(&tmp);
+            if let Some(s) = store {
+                if let Some(v) = pack(&b) {
+                    s.put('t', key, &v);
+                }
+            } else {
+                // (Written whole under another name, then renamed: a reader never sees half a
+                // module.)
+                let tmp = dir.join(format!("{hash:016x}-{key:016x}.{:?}.tmp", std::thread::current().id()).replace(['(', ')'], ""));
+                if std::fs::write(&tmp, &b).is_ok() && std::fs::rename(&tmp, &path).is_err() {
+                    let _ = std::fs::remove_file(&tmp);
+                }
             }
             MISSES.fetch_add(1, Ordering::Relaxed);
         }
@@ -215,4 +301,28 @@ fn decode(b: &[u8]) -> Option<Output> {
         in_mask: s[15],
         bary_gs: None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn packed_module_reads_back() {
+        let mut w: Vec<u32> = vec![MAGIC, 3, 0x0723_0203, 7, 9, 1, 5, 3, 2];
+        // (params, the masks, booleans as 0 or 1, the scalar counts, the input mask last.)
+        w.extend_from_slice(&[4, 1, 3, 1, 1, 7, 0, 2, 1, 0, 1, 5, 6, 8, 0, 46]);
+        w.push(MAGIC);
+        let b: Vec<u8> = w.iter().flat_map(|x| x.to_le_bytes()).collect();
+        let v = pack(&b).unwrap();
+        let o = unpack(&v).unwrap();
+        assert_eq!(o.spirv, vec![0x0723_0203, 7, 9]);
+        assert_eq!(o.bindings.len(), 1);
+        assert_eq!(o.in_mask, 46);
+        assert_eq!(encode(&o).unwrap(), b);
+        let mut bad = v.clone();
+        let last = bad.len() - 1;
+        bad[last] ^= 1;
+        assert!(unpack(&bad).is_none());
+    }
 }

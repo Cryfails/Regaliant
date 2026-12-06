@@ -13881,8 +13881,8 @@ impl Run {
                     if super::own() {
                         crate::info!("native exec: its own write tracking: {}", super::watch::line());
                     }
-                    let (h, m, u, hm, mm) = ::native::exec::trcache::stats();
-                    crate::info!("native exec: translations so far: {h} read from the cache ({hm:.0} ms), {m} translated and kept ({mm:.0} ms), {u} not kept");
+                    let (h, m, u, hm, mm, mv) = ::native::exec::trcache::stats();
+                    crate::info!("native exec: translations so far: {h} read from the cache ({hm:.0} ms), {m} translated and kept ({mm:.0} ms), {u} not kept, {mv} files of the first form moved into the packs");
                     if let Some(s) = &self.ex.gpu.store {
                         for n in s.take_notes() {
                             crate::info!("native exec: {n}");
@@ -16477,7 +16477,9 @@ fn run(rx: Receiver<Msg>) {
                 crate::info!("native exec: the pipeline cache's file is over {} MiB: not read, the cache starts empty and its first save replaces the file", cap >> 20);
             }
             // (Translated modules kept across runs, NATIVE-DESIGN.md 8.)
-            ::native::exec::trcache::open(super::native_cache().join("native-translations"));
+            if let Some(l) = ::native::exec::trcache::open(super::native_cache().join("native-translations")) {
+                crate::info!("native exec: translations {l}");
+            }
             // (Programs and pipeline variants kept for the preparation, NATIVE-DESIGN.md 8.1.)
             if alone() && prebuild_on() {
                 super::prep::open(super::native_cache());

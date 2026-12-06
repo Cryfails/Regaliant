@@ -291,3 +291,141 @@ fn texture_spec_still_refuses_unproven_bits() {
     w7[6] = 0;
     assert_eq!(unread(w7), Some("w7"));
 }
+
+// ---------------------------------------------------------------------------------------------
+// The view interval: only BASE_LEVEL..=LAST_LEVEL of each layer is read (RDNA2 ISA Table 45, bits 111:108 and 115:112)
+// ---------------------------------------------------------------------------------------------
+
+/// A 2D (or array) RGBA8 T#, 256x256, `levels` mips (MAX_MIP), view `base..=last`, `layers` layers (1: type 2D).
+fn view_tsharp(levels: u32, base: u32, last: u32, layers: u32) -> [u32; 8] {
+    let dst = 4 | (5 << 3) | (6 << 6) | (7 << 9);
+    let ty = if layers == 1 { 9 } else { 13 };
+    [0x0010_0000, (56 << 20) | (3 << 30), 63 | (255 << 14) | (1 << 31), dst | (base << 12) | (last << 16) | (9 << 20) | (ty << 28), layers - 1, (levels - 1) << 4, 0, 0]
+}
+
+/// The tiled bytes of a whole array slice: mip m filled with a pattern of (m, layer).
+fn tiled_slice(layout: &NativeLayout, layer: u32) -> (Vec<u8>, Vec<Vec<u8>>) {
+    let mut tiled = vec![0u8; layout.slice_size as usize];
+    let mips: Vec<Vec<u8>> = layout.mips.iter().enumerate().map(|(i, m)| (0..m.width * m.height * 4).map(|k| (k as usize * 13 + i * 31 + layer as usize * 5) as u8 | 1).collect()).collect();
+    for (i, lin) in mips.iter().enumerate() {
+        layout.tile_mip(lin, i, 0, &mut tiled).unwrap();
+    }
+    (tiled, mips)
+}
+
+#[test]
+fn the_view_interval_is_the_levels_between_base_and_last() {
+    let s = texture_spec(&view_tsharp(6, 1, 5, 1)).unwrap();
+    let layout = s.layout.as_ref().unwrap();
+    let v = view_fill(&s).expect("a 2D view has an interval");
+    assert_eq!((v.base_level, v.last_level), (1, 5));
+    // The interval holds mip 1 (its end is the upper bound) and every smaller mip, and nothing of mip 0.
+    let m1 = &layout.mips[1];
+    assert_eq!(v.hi, m1.offset + ((m1.pitch as u64 * m1.padded_height as u64) << layout.elem_log2));
+    assert!(v.hi < layout.slice_size && layout.mips[0].offset >= v.hi);
+    assert_eq!(v.lo, 0, "the last level is in the mip tail: the tail block comes first");
+    // The whole chain is the interval [0, slice) (BASE_LEVEL 0): the same bytes as before.
+    let full = view_fill(&texture_spec(&view_tsharp(6, 0, 5, 1)).unwrap()).unwrap();
+    assert_eq!((full.lo, full.hi), (0, layout.slice_size));
+    // A view that ends above the tail starts at that mip's offset.
+    let up = view_fill(&texture_spec(&view_tsharp(6, 0, 1, 1)).unwrap()).unwrap();
+    assert_eq!(up.lo, layout.mips[1].offset);
+    assert_eq!(up.hi, layout.slice_size);
+}
+
+#[test]
+fn a_texture_whose_save_holds_only_the_view_interval_fills_correctly() {
+    use crate::gpu::native_frame::issue::seam::fakes::OneRun;
+    let s = texture_spec(&view_tsharp(6, 1, 5, 3)).unwrap();
+    let layout = s.layout.as_ref().unwrap();
+    let v = view_fill(&s).unwrap();
+    let base = s.t.base;
+    // Three layers; the save holds [base + l * slice + lo, + hi - lo) of each and nothing else (one run per layer is
+    // not what a save does, so the arena below is one run of the whole texture whose unproven bytes are poisoned).
+    let total = 3 * layout.slice_size as usize;
+    let mut bytes = vec![0xEEu8; total];
+    let mut expect: Vec<Vec<Vec<u8>>> = Vec::new();
+    for l in 0..3u32 {
+        let (tiled, mips) = tiled_slice(layout, l);
+        let at = (l as u64 * layout.slice_size + v.lo) as usize;
+        bytes[at..at + (v.hi - v.lo) as usize].copy_from_slice(&tiled[v.lo as usize..v.hi as usize]);
+        expect.push(mips);
+    }
+    let arena = OneRun { base, bytes, save_holes: Vec::new() };
+    let (mut names, mut staging, mut regions) = (BTreeSet::new(), Vec::new(), Vec::new());
+    let done = upload_layers(base, 3, layout, Some(&v), &arena, &mut names, &mut staging, &mut regions);
+    assert!(names.is_empty(), "{names:?}");
+    assert_eq!(done.len(), 3);
+    // Mips 1 to 5 of each layer, nothing of mip 0, every byte as the game tiled it.
+    assert_eq!(regions.len(), 3 * 5);
+    for r in &regions {
+        assert!((1..=5).contains(&r.mip), "mip {} is outside the view", r.mip);
+        let want = &expect[r.layer as usize][r.mip as usize];
+        assert_eq!(&staging[r.buffer_offset as usize..r.buffer_offset as usize + want.len()], want.as_slice(), "layer {} mip {}", r.layer, r.mip);
+    }
+    // Without the interval (the whole slice) the same save is not enough: the top mip is not saved. It reads the
+    // poison or refuses; either way it is not the view's bytes, which is why the interval exists.
+    let (mut names2, mut s2, mut r2) = (BTreeSet::new(), Vec::new(), Vec::new());
+    upload_layers(base, 3, layout, None, &OneRun { base: base + v.lo, bytes: arena.bytes[v.lo as usize..v.hi as usize].to_vec(), save_holes: Vec::new() }, &mut names2, &mut s2, &mut r2);
+    assert!(!names2.is_empty(), "the whole range is not inside the save");
+}
+
+#[test]
+fn a_gap_inside_the_view_or_a_save_hole_at_the_base_is_still_named() {
+    use crate::gpu::native_frame::issue::seam::fakes::OneRun;
+    let s = texture_spec(&view_tsharp(6, 1, 5, 1)).unwrap();
+    let layout = s.layout.as_ref().unwrap();
+    let v = view_fill(&s).unwrap();
+    let base = s.t.base;
+    let run = |len: u64, holes: Vec<(GuestRange, String)>| OneRun { base, bytes: vec![0u8; len as usize], save_holes: holes };
+    // The run stops inside the view interval: a gap, named, nothing uploaded.
+    let (mut names, mut st, mut rg) = (BTreeSet::new(), Vec::new(), Vec::new());
+    let done = upload_layers(base, 1, layout, Some(&v), &run(v.hi - 16, Vec::new()), &mut names, &mut st, &mut rg);
+    assert!(done.is_empty() && rg.is_empty() && !names.is_empty(), "{names:?}");
+    // The save names the texture as GPU written at its base, which is below the view's bytes (lo is 0 here, so a view
+    // that starts above the base is the case that needs the explicit probe; use a view whose last level is 1).
+    let up = texture_spec(&view_tsharp(6, 0, 1, 1)).unwrap();
+    let uv = view_fill(&up).unwrap();
+    assert!(uv.lo > 0);
+    let ghole = vec![(GuestRange { base, len: 1 }, "gpu_image_contents".to_string())];
+    let (mut names, mut st, mut rg) = (BTreeSet::new(), Vec::new(), Vec::new());
+    let done = upload_layers(base, 1, up.layout.as_ref().unwrap(), Some(&uv), &run(layout.slice_size, ghole), &mut names, &mut st, &mut rg);
+    assert!(done.is_empty());
+    assert_eq!(names.into_iter().collect::<Vec<_>>(), vec![hole::READ_BEFORE_WRITE.to_string()]);
+}
+
+#[test]
+fn a_full_range_texture_reads_exactly_what_it_did_before() {
+    use crate::gpu::native_frame::issue::seam::fakes::OneRun;
+    let s = texture_spec(&view_tsharp(6, 0, 5, 2)).unwrap();
+    let layout = s.layout.as_ref().unwrap();
+    let v = view_fill(&s).unwrap();
+    assert_eq!((v.lo, v.hi), (0, layout.slice_size));
+    let mut bytes = Vec::new();
+    for l in 0..2 {
+        bytes.extend_from_slice(&tiled_slice(layout, l).0);
+    }
+    let arena = OneRun { base: s.t.base, bytes, save_holes: Vec::new() };
+    let (mut n1, mut s1, mut r1) = (BTreeSet::new(), Vec::new(), Vec::new());
+    upload_layers(s.t.base, 2, layout, Some(&v), &arena, &mut n1, &mut s1, &mut r1);
+    let (mut n2, mut s2, mut r2) = (BTreeSet::new(), Vec::new(), Vec::new());
+    upload_layers(s.t.base, 2, layout, None, &arena, &mut n2, &mut s2, &mut r2);
+    assert!(n1.is_empty() && n2.is_empty());
+    assert_eq!((s1, r1), (s2, r2), "the interval of a full-range view is the old whole-slice read");
+}
+
+#[test]
+fn a_view_outside_the_filled_levels_is_refused_by_name() {
+    // The surface was made by a T# viewing levels 1 to 3: a later T# of the same base viewing 1 to 3 or 2 to 3 is
+    // inside, 0 to 3 or 1 to 4 is not. The refusal is `texture_view_unfilled`; `view()` binds a VkImageView of exactly
+    // base_level..=last_level, so a lookup through a T# inside the filled levels cannot reach a level outside them.
+    assert!(levels_filled((1, 3), 1, 3));
+    assert!(levels_filled((1, 3), 2, 3));
+    assert!(!levels_filled((1, 3), 0, 3));
+    assert!(!levels_filled((1, 3), 1, 4));
+    assert_eq!(name::TEXTURE_VIEW_UNFILLED, "texture_view_unfilled");
+    // A layout the old and the native tiling disagree on gives no interval (the whole slice is read: never trusted).
+    let mut s = texture_spec(&view_tsharp(6, 1, 5, 1)).unwrap();
+    s.layers = 2;
+    assert!(view_fill(&s).is_none());
+}

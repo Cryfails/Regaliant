@@ -448,6 +448,10 @@ impl Arena for GpuArena {
     fn save_hole(&self, r: GuestRange) -> Option<&str> {
         save_hole_of(&self.save_holes, r)
     }
+
+    fn save_hole_at(&self, base: u64) -> Option<&str> {
+        self.save_holes.iter().find(|(n, a)| !block_kind(n) && *a == base).map(|(n, _)| n.as_str())
+    }
 }
 
 /// Copies the blocks into their runs through one staging buffer, `CHUNK` bytes per submission.

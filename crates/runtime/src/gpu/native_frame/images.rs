@@ -35,7 +35,7 @@ mod sheet;
 
 use super::compute::GuestRange;
 use super::detile::{NativeLayout, Refusal, SurfaceDesc};
-use super::issue::seam::{Area, Hole, ImageStore, Io, Surface, Use, hole};
+use super::issue::seam::{Arena, Area, Hole, ImageStore, Io, Surface, Use, hole};
 use super::regs::Regs;
 use crate::gpu::desc::Tsharp;
 use crate::gpu::native_pass::rres_sampler::{self, SamplerCaps};
@@ -71,6 +71,9 @@ pub mod name {
     pub const TEXTURE_BASE: &str = "texture_base_null";
     /// A surface already made at this base has another format, size, mip count or layer count.
     pub const SURFACE_ALIAS: &str = "surface_alias_mismatch";
+    /// A T# views mip levels of a surface that were not filled: the surface was made by an earlier T# of the same
+    /// base whose view interval (BASE_LEVEL..=LAST_LEVEL) did not hold them, and only that interval was read from the save.
+    pub const TEXTURE_VIEW_UNFILLED: &str = "texture_view_unfilled";
     /// No colour target in this slot (CB_COLORn_INFO format 0).
     pub const TARGET_UNBOUND: &str = "target_not_bound";
     /// The CB format and number type have no Vulkan format.
@@ -165,6 +168,46 @@ pub struct TextureSpec {
     pub swizzle: vk::ComponentMapping,
     pub layout: Result<NativeLayout, Refusal>,
     pub dcc: bool,
+}
+
+/// The part of each array slice a T#'s view reads, and the mip levels in it (RDNA2 ISA Table 45: BASE_LEVEL is the
+/// view's largest mip, LAST_LEVEL its smallest). Only these bytes are read from the save and uploaded; the other
+/// levels of the image keep the hole pattern and no view can reach them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ViewFill {
+    /// Byte interval inside a slice: [lo, hi).
+    pub lo: u64,
+    pub hi: u64,
+    pub base_level: u32,
+    pub last_level: u32,
+}
+
+/// The view interval of a decoded T#, from the same `guest_view_extent` the save tool used to choose the bytes it
+/// saved. None (the whole slice is read, as before) when that function has no interval (3D, no layout, a level range
+/// outside the resource) or when it disagrees with this layout: another slice size or layer count, or a view mip
+/// whose bytes are not inside [lo, hi). A disagreement is never trusted either way.
+pub fn view_fill(s: &TextureSpec) -> Option<ViewFill> {
+    let layout = s.layout.as_ref().ok()?;
+    let (slice, layers, lo, hi) = old::guest_view_extent(&s.t)?;
+    if slice != layout.slice_size || layers != s.layers || hi > slice || lo >= hi {
+        return None;
+    }
+    let (base, last) = (s.t.base_level, s.t.last_level);
+    if last < base || last as usize >= layout.mips.len() {
+        return None;
+    }
+    for m in &layout.mips[base as usize..=last as usize] {
+        let (start, end) = if m.tail.is_some() { (0, 1u64 << layout.block_log2) } else { (m.offset, m.offset + ((m.pitch as u64 * m.padded_height as u64) << layout.elem_log2)) };
+        if start < lo || end > hi {
+            return None;
+        }
+    }
+    Some(ViewFill { lo, hi, base_level: base, last_level: last })
+}
+
+/// Whether an image whose levels `filled.0..=filled.1` were uploaded holds every level a view of `base..=last` reads.
+pub fn levels_filled(filled: (u32, u32), base: u32, last: u32) -> bool {
+    filled.0 <= base && last <= filled.1
 }
 
 fn component(sel: u16) -> Option<vk::ComponentSwizzle> {
@@ -374,7 +417,13 @@ const STAGE_ALIGN: usize = 16;
 /// Detiles array slice `layer` of the resource (`slice` holds its whole mip chain, tiled) into `staging` at its
 /// end: one packed region per mip, in mip order.
 pub fn detile_slice(layout: &NativeLayout, slice: &[u8], layer: u32, staging: &mut Vec<u8>, regions: &mut Vec<Region>) {
-    for (mip, m) in layout.mips.iter().enumerate() {
+    detile_slice_levels(layout, slice, layer, 0..layout.mips.len(), staging, regions)
+}
+
+/// [`detile_slice`] for the mips in `mips` only (a view's levels): the bytes of the other mips are never read.
+pub fn detile_slice_levels(layout: &NativeLayout, slice: &[u8], layer: u32, mips: std::ops::Range<usize>, staging: &mut Vec<u8>, regions: &mut Vec<Region>) {
+    for mip in mips {
+        let m = &layout.mips[mip];
         let at = staging.len().next_multiple_of(STAGE_ALIGN);
         staging.resize(at, 0);
         let bytes = m.width as usize * m.height as usize * (1usize << layout.elem_log2);
@@ -387,13 +436,55 @@ pub fn detile_slice(layout: &NativeLayout, slice: &[u8], layer: u32, staging: &m
 /// The hole pattern as compressed-format bytes (`levels` mips of each of `layers`), as one region per (mip, layer).
 pub fn compressed_hole(width: u32, height: u32, levels: u32, layers: impl IntoIterator<Item = u32>, block_bytes: u32, staging: &mut Vec<u8>, regions: &mut Vec<Region>) {
     for layer in layers {
-        for mip in 0..levels {
-            let (w, h) = ((width >> mip).max(1), (height >> mip).max(1));
-            let at = staging.len().next_multiple_of(STAGE_ALIGN);
-            staging.resize(at + w.div_ceil(4) as usize * h.div_ceil(4) as usize * block_bytes as usize, 0xFF);
-            regions.push(Region { mip, layer, buffer_offset: at as u64, width: w, height: h });
+        compressed_hole_mips(width, height, 0..levels, layer, block_bytes, staging, regions);
+    }
+}
+
+/// The hole pattern for the mips in `mips` of one layer.
+pub fn compressed_hole_mips(width: u32, height: u32, mips: impl IntoIterator<Item = u32>, layer: u32, block_bytes: u32, staging: &mut Vec<u8>, regions: &mut Vec<Region>) {
+    for mip in mips {
+        let (w, h) = ((width >> mip).max(1), (height >> mip).max(1));
+        let at = staging.len().next_multiple_of(STAGE_ALIGN);
+        staging.resize(at + w.div_ceil(4) as usize * h.div_ceil(4) as usize * block_bytes as usize, 0xFF);
+        regions.push(Region { mip, layer, buffer_offset: at as u64, width: w, height: h });
+    }
+}
+
+/// The first contents of a texture's layers: what the save proves, read from the arena and detiled; the holes named.
+/// With a view interval only [lo, hi) of each layer is looked up and read, and only the view's mips are detiled
+/// (the rest of the slice buffer stays zero and is never read). Returns the layers that were uploaded.
+pub fn upload_layers(base: u64, layers: u32, layout: &NativeLayout, view: Option<&ViewFill>, arena: &dyn Arena, names: &mut BTreeSet<String>, staging: &mut Vec<u8>, regions: &mut Vec<Region>) -> BTreeSet<u32> {
+    let mut done = BTreeSet::new();
+    let (lo, hi, mips) = match view {
+        Some(v) => (v.lo, v.hi, v.base_level as usize..v.last_level as usize + 1),
+        None => (0, layout.slice_size, 0..layout.mips.len()),
+    };
+    for layer in 0..layers {
+        let start = base + layer as u64 * layout.slice_size;
+        // A hole the save names at the T#'s base (`gpu_image_contents`) lies below a view that starts above it.
+        if layer == 0 && lo > 0 {
+            if let Some(kind) = arena.save_hole_at(base) {
+                names.insert(hole_name_of_save_kind(kind));
+                continue;
+            }
+        }
+        let range = GuestRange { base: start + lo, len: hi - lo };
+        if let Some(kind) = arena.save_hole(range) {
+            names.insert(hole_name_of_save_kind(kind));
+            continue;
+        }
+        let mut bytes = vec![0u8; layout.slice_size as usize];
+        match arena.read(range, &mut bytes[lo as usize..hi as usize]) {
+            Ok(()) => {
+                detile_slice_levels(layout, &bytes, layer, mips.clone(), staging, regions);
+                done.insert(layer);
+            }
+            Err(e) => {
+                names.insert(e.to_string());
+            }
         }
     }
+    done
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -475,6 +566,9 @@ struct Entry {
     last: Option<Surface>,
     /// A target's frame-start holes (names), not yet named: see the module doc.
     pending: Vec<String>,
+    /// The mip levels (first, last) whose bytes were looked up in the save and uploaded: the creating T#'s view
+    /// interval, or every level. A later T# of this base may only view levels inside it.
+    filled: (u32, u32),
 }
 
 struct Staging {
@@ -529,6 +623,8 @@ struct Plan {
     start_hole: Option<&'static str>,
     /// A depth image's stencil plane exists and its contents are a hole.
     stencil_hole: bool,
+    /// A texture T#'s view interval: only those levels are read and uploaded. None: every level.
+    view: Option<ViewFill>,
 }
 
 impl NativeImages {
@@ -642,6 +738,12 @@ impl NativeImages {
             }
             return Err(name::IMAGE_CREATE);
         }
+        // Only the view interval was uploaded when the surface has a layout and no start hole; else the hole pattern
+        // everywhere and no level was proven, so every level counts as the pattern already named.
+        let filled = match (&p.view, &p.layout, p.start_hole) {
+            (Some(v), Ok(_), None) => (v.base_level, v.last_level),
+            _ => (0, p.levels.saturating_sub(1)),
+        };
         let names = match self.fill(io, image, &p, aspect, depth) {
             Ok(n) => n,
             Err(e) => {
@@ -664,7 +766,7 @@ impl NativeImages {
         } else {
             names
         };
-        self.surfaces.insert(p.base, Entry { image, memory, format: p.format, width: p.width, height: p.height, levels: p.levels, layers: p.layers, aspect, made: p.made, views: HashMap::new(), last: None, pending });
+        self.surfaces.insert(p.base, Entry { image, memory, format: p.format, width: p.width, height: p.height, levels: p.levels, layers: p.layers, aspect, made: p.made, views: HashMap::new(), last: None, pending, filled });
         Ok(())
     }
 
@@ -674,6 +776,11 @@ impl NativeImages {
         let mut names: BTreeSet<String> = BTreeSet::new();
         let (mut staging, mut regions): (Vec<u8>, Vec<Region>) = (Vec::new(), Vec::new());
         let mut done: BTreeSet<u32> = BTreeSet::new();
+        // Levels outside the view interval were not read: they stay the hole pattern (no view reaches them).
+        let outside: Vec<u32> = match (&p.view, &p.layout) {
+            (Some(v), Ok(_)) if p.start_hole.is_none() => (0..p.levels).filter(|m| *m < v.base_level || *m > v.last_level).collect(),
+            _ => Vec::new(),
+        };
         match (&p.start_hole, &p.layout) {
             (Some(n), _) => {
                 names.insert(n.to_string());
@@ -682,23 +789,7 @@ impl NativeImages {
                 names.insert(r.name().to_string());
             }
             (None, Ok(layout)) => {
-                for layer in 0..p.layers {
-                    let range = GuestRange { base: p.base + layer as u64 * layout.slice_size, len: layout.slice_size };
-                    if let Some(kind) = io.arena.save_hole(range) {
-                        names.insert(hole_name_of_save_kind(kind));
-                        continue;
-                    }
-                    let mut bytes = vec![0u8; layout.slice_size as usize];
-                    match io.arena.read(range, &mut bytes) {
-                        Ok(()) => {
-                            detile_slice(layout, &bytes, layer, &mut staging, &mut regions);
-                            done.insert(layer);
-                        }
-                        Err(e) => {
-                            names.insert(e.to_string());
-                        }
-                    }
-                }
+                done = upload_layers(p.base, p.layers, layout, p.view.as_ref(), io.arena, &mut names, &mut staging, &mut regions);
             }
         }
         let whole = done.len() as u32 == p.layers;
@@ -710,7 +801,8 @@ impl NativeImages {
         io.rec.image_use(image, aspect, Use::TransferDst);
         let cmd = io.rec.cmd();
         let mut cleared = false;
-        if depth && (!whole || p.stencil_hole) || !depth && !whole && !is_compressed(p.format) {
+        let partial = !outside.is_empty();
+        if depth && (!whole || partial || p.stencil_hole) || !depth && (!whole || partial) && !is_compressed(p.format) {
             // The pattern under what is not proven.
             if depth {
                 unsafe { c.device.cmd_clear_depth_stencil_image(cmd, image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &vk::ClearDepthStencilValue { depth: 0.5, stencil: 0 }, &[range]) };
@@ -719,10 +811,17 @@ impl NativeImages {
                 unsafe { c.device.cmd_clear_color_image(cmd, image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &value, &[range]) };
             }
             cleared = true;
-        } else if !whole && is_compressed(p.format) {
-            // A compressed format has no clear: its pattern is bytes, copied for the layers that did not upload.
-            let missing: Vec<u32> = (0..p.layers).filter(|l| !done.contains(l)).collect();
-            compressed_hole(p.width, p.height, p.levels, missing, old::texel_bytes(p.format), &mut staging, &mut regions);
+        } else if (!whole || partial) && is_compressed(p.format) {
+            // A compressed format has no clear: its pattern is bytes, copied for the layers that did not upload and,
+            // for the layers that did, for the levels outside the view.
+            let bb = old::texel_bytes(p.format);
+            for layer in 0..p.layers {
+                if done.contains(&layer) {
+                    compressed_hole_mips(p.width, p.height, outside.iter().copied(), layer, bb, &mut staging, &mut regions);
+                } else {
+                    compressed_hole_mips(p.width, p.height, 0..p.levels, layer, bb, &mut staging, &mut regions);
+                }
+            }
         }
         if cleared && !regions.is_empty() {
             // The clear and the copies both write the image.
@@ -811,6 +910,7 @@ impl NativeImages {
                 layout: NativeLayout::for_game(&desc),
                 start_hole: t.compressed.then_some(if depth { name::TARGET_HTILE } else { name::TARGET_DCC }),
                 stencil_hole: depth && t.stencil,
+                view: None,
             };
             self.create(io, plan)?;
         }
@@ -852,6 +952,10 @@ impl NativeImages {
             if (e.format, e.width, e.height) != (s.format, t.width, t.height) || e.levels < s.levels || e.layers < s.layers {
                 return Err(name::SURFACE_ALIAS);
             }
+            // Only the creating T#'s view interval was filled: a view of other levels would read the hole pattern as data.
+            if !levels_filled(e.filled, s.t.base_level, s.t.last_level) {
+                return Err(name::TEXTURE_VIEW_UNFILLED);
+            }
         } else {
             let plan = Plan {
                 base: t.base,
@@ -865,6 +969,7 @@ impl NativeImages {
                 layout: s.layout.clone(),
                 start_hole: s.dcc.then_some(name::TEXTURE_DCC),
                 stencil_hole: false,
+                view: view_fill(&s),
             };
             self.create(io, plan)?;
         }

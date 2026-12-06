@@ -149,7 +149,7 @@ impl State {
             // The resource facts are the store's own rule over the descriptors the dispatch resolved (the same
             // functions the dispatch consumer checks them by), not the old core's prepared spec.
             let resources = resource_specs(&capture, &prepared.found.resources).map_err(|e| e.to_string())?;
-            let shape = ComputeShape { capture, wave64, resources };
+            let shape = ComputeShape { capture, wave64, resources, addresses: false };
             Ok(self.compute.add(shape))
         })();
         self.dispatches.push(row);
@@ -422,7 +422,7 @@ mod tests {
 
     fn headerless(state: &mut State, addr: u64, rsrc2: u32, code: &[u32]) {
         let capture = ComputeCapture::from_dispatch_registers(code, rsrc2, [64, 1, 1]).unwrap();
-        let id = state.compute.add(ComputeShape { capture, wave64: true, resources: Vec::new() });
+        let id = state.compute.add(ComputeShape { capture, wave64: true, resources: Vec::new(), addresses: false });
         state.dispatches.push(DispatchRow {
             queue: "gfx".into(), index: state.dispatches.len() as u64, at: 0, addr, code_hash: None, header: None, wave64: true,
             regs: "no_header", from_regs: Some((rsrc2, [64, 1, 1])), modes: Vec::new(), outcome: Ok(id),

@@ -50,8 +50,7 @@ use super::issue::seam::{Area, BufRef, Ctx, DrawConsumer, GfxStage, GraphicsKey,
 use super::reader::CommandCtx;
 use super::regs::{Regs, Space};
 use super::targets::{self, ColorSelect, PassViews, Targets};
-use super::resolve::{Job, Kind as GpuKind, Want, Word};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::BTreeSet;
 use crate::gpu::native_pass::direct::device::Capabilities;
 use crate::gpu::native_pass::direct::part::{
     DsFacts, EmitState, RasterEmission, RasterRegs, Seven, depth_clamp_of, scissor_of, topology_of, viewport_of,
@@ -242,9 +241,6 @@ pub struct StageIo {
     pub sample_uses: Vec<(usize, usize, bool, u32)>,
     /// Per plan resource: the image operations the stage applies to it (`images::image_uses`).
     pub image_uses: Vec<ImageUses>,
-    /// The words a shader of the frame wrote that the stage's decode stood on, as the save holds them, by resource or load:
-    /// the device checks them before the draw (`resolve.rs`).
-    pub gpu_jobs: Vec<super::resolve::Want>,
 }
 
 impl StageIo {
@@ -283,7 +279,6 @@ impl StageIo {
                 v
             },
             image_uses: super::images::image_uses(insts, &tr.plan),
-            gpu_jobs: Vec::new(),
         }
     }
 }
@@ -463,12 +458,6 @@ pub trait DrawDevice {
     fn draw_indirect(&mut self, cb: vk::CommandBuffer, buffer: vk::Buffer, offset: u64, count: u32, stride: u32);
     /// The next frame of a session starts (the last was submitted and waited for): data given out by `upload` may be reused.
     fn begin_frame(&mut self) {}
-    /// Records the check of the descriptor words a draw's decodes stood on that a shader of the frame wrote (`resolve.rs`):
-    /// a dispatch, so outside a rendering instance. Nothing by default.
-    fn resolve(&mut self, cb: vk::CommandBuffer, jobs: &[Job], seq: u32, queue: u32, ring: u64) -> Result<(), &'static str> {
-        let _ = (cb, jobs, seq, queue, ring);
-        Ok(())
-    }
     /// Gives a block of `dwords` its place in the data ring (as `upload` would) without writing it: the descriptor check
     /// patches the block through its address before the draw, and `fill` writes the rest when the draw's data is built.
     fn reserve(&mut self, dwords: usize, align: u64) -> Result<BufRef, &'static str> {
@@ -497,8 +486,6 @@ pub struct VkDraw {
     ring: vk::Buffer,
     mapped: *mut u8,
     used: u64,
-    /// The descriptor check of the draws' GPU-written descriptor words.
-    resolver: super::resolve::Resolver,
     /// The loop watchdog's buffer (`WATCHDOG_SLOTS` slots), made at the first draw that has a loop.
     #[cfg(feature = "loop-watchdog")]
     watchdog: Option<vk::Buffer>,
@@ -511,7 +498,7 @@ impl VkDraw {
             return Err("the shader-object device is not up (direct::device::enable_tool before vk::init)".into());
         }
         let (ring, _mem, mapped) = c.host_buffer(RING_BYTES, vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::UNIFORM_BUFFER)?;
-        Ok(VkDraw { ring, mapped, used: 0, resolver: super::resolve::Resolver::new(), #[cfg(feature = "loop-watchdog")] watchdog: None })
+        Ok(VkDraw { ring, mapped, used: 0, #[cfg(feature = "loop-watchdog")] watchdog: None })
     }
 }
 
@@ -585,11 +572,6 @@ impl DrawDevice for VkDraw {
 
     fn begin_frame(&mut self) {
         self.used = 0;
-        self.resolver.reset();
-    }
-
-    fn resolve(&mut self, cb: vk::CommandBuffer, jobs: &[Job], seq: u32, queue: u32, ring: u64) -> Result<(), &'static str> {
-        self.resolver.record(cb, jobs, seq, queue, ring)
     }
 
     fn begin_rendering(&mut self, cb: vk::CommandBuffer, views: &PassViews) {
@@ -1099,9 +1081,6 @@ pub struct DrawLane {
     wrote: reads::Wrote,
     /// The command buffer the bindless set was last bound in (a command buffer's bindings are undefined when it begins again).
     bindless_in: Option<vk::CommandBuffer>,
-    /// The GPU-written descriptor words already checked on the device, with the arena's stamp before the check: while no page
-    /// of the word changed after it (a shader or the CP writing it again), the check holds for the draws that follow.
-    checked: HashMap<Word, u64>,
 }
 
 /// The loop watchdog's slots of the frame: the buffer is zeroed once, at the first draw that needs one, and each
@@ -1402,7 +1381,7 @@ fn note_target_writes(regs: &Regs, cx: &mut Ctx<'_>, unknown: &mut Option<&'stat
 
 impl DrawLane {
     pub fn new(dev: Box<dyn DrawDevice>, stages: Box<dyn Stages>) -> DrawLane {
-        DrawLane { dev, stages, group: None, last: None, #[cfg(feature = "loop-watchdog")] wd: WatchdogBook::default(), stored: Vec::new(), named: BTreeSet::new(), wrote: reads::Wrote::default(), bindless_in: None, checked: HashMap::new() }
+        DrawLane { dev, stages, group: None, last: None, #[cfg(feature = "loop-watchdog")] wd: WatchdogBook::default(), stored: Vec::new(), named: BTreeSet::new(), wrote: reads::Wrote::default(), bindless_in: None }
     }
 
     /// The real lane: the process's Vulkan device and the native stage decode.
@@ -1839,73 +1818,6 @@ impl DrawLane {
             }
             needs.push(UseKey::Watchdog);
         }
-        // What the stages' decodes stood on that a shader of the frame wrote: the words as the save holds them, checked on the
-        // device before the draw (`resolve.rs`). A scalar load's data word is copied into the stage's SGPR block as the device
-        // holds it (the block is given its place now, written when the draw's data is built); any other word that differs is
-        // a hole. A dispatch cannot be recorded inside a rendering instance (Vulkan: dispatch commands are outside it), so the
-        // group ends first, as `close` ends it for a dispatch of the walk.
-        let stamp = cx.io.arena.content_stamp();
-        let mut jobs: Vec<Job> = Vec::new();
-        let mut asked: Vec<Word> = Vec::new();
-        let mut reserved: [Option<BufRef>; 2] = [None, None];
-        for (si, (io, items)) in [(Some(&pair.vertex), &v_items), (pair.pixel.as_ref(), &p_items)].into_iter().enumerate() {
-            let Some(io) = io else { continue };
-            for w in &io.gpu_jobs {
-                let load = w.kind == GpuKind::Load;
-                let words: Vec<(Word, Option<u32>)> = if load {
-                    w.words.clone()
-                } else {
-                    w.words.iter().copied().filter(|(w, _)| !self.checked.get(w).is_some_and(|stamp| cx.io.arena.unchanged_since(&[(w.addr, 4)], *stamp))).collect()
-                };
-                if words.is_empty() {
-                    continue;
-                }
-                let mut job = Job::of(cx.io.arena, &Want { words: words.clone(), patch: if load { w.patch } else { None }, ..w.clone() })?;
-                if load {
-                    let r = match reserved[si] {
-                        Some(r) => r,
-                        None => {
-                            let uniform = items.iter().find_map(|i| match *i {
-                                Item::Sgpr { uniform, .. } => Some(uniform),
-                                _ => None,
-                            });
-                            let uniform = uniform.ok_or(refusal::BINDING_MISMATCH)?;
-                            let mut dwords = io.sgpr_data.len();
-                            if program.bindless {
-                                let tables = io.resources.iter().filter(|r| matches!(r, Resolved::ImageTable(_))).count();
-                                dwords += tr::BIND_INFO_DWORDS as usize * io.resources.len() + tr::IMAGE_TABLE_LEN as usize * tables;
-                            }
-                            let align = if uniform { self.dev.min_uniform_alignment() } else { self.dev.min_storage_alignment() };
-                            let r = self.dev.reserve(dwords, align)?;
-                            reserved[si] = Some(r);
-                            r
-                        }
-                    };
-                    job.block = (r.buffer, r.offset);
-                } else {
-                    asked.extend(words.iter().map(|(w, _)| *w));
-                }
-                jobs.push(job);
-            }
-        }
-        if !jobs.is_empty() {
-            if cx.ring == 0 {
-                return Err(cs_refusal::RING_UNAVAILABLE);
-            }
-            self.end_group();
-            for j in &jobs {
-                for b in j.reads() {
-                    cx.io.rec.buffer_use(b, Use::Read);
-                }
-            }
-            let cb = cx.io.rec.cmd();
-            self.dev.resolve(cb, &jobs, at.seq as u32, at.queue, cx.ring)?;
-            if let Some(stamp) = stamp {
-                for w in asked {
-                    self.checked.insert(w, stamp);
-                }
-            }
-        }
         let uses = issue.uses();
         // Pages the CPU rewrote between reads: this submission's version goes on the device before the draw reads them. A
         // write cannot be recorded inside a rendering instance: an open one ends first, and only when a page changes.
@@ -2081,14 +1993,7 @@ impl DrawLane {
                     return Err(refusal::BINDLESS_SGPR_FORM);
                 }
                 let align = if uniform { self.dev.min_uniform_alignment() } else { self.dev.min_storage_alignment() };
-                let up = match reserved[si] {
-                    Some(at) if at.len == 4 * data.len() as u64 => {
-                        self.dev.fill(at, &data);
-                        at
-                    }
-                    Some(_) => return Err(refusal::BINDING_MISMATCH),
-                    None => self.dev.upload(&data, align)?,
-                };
+                let up = self.dev.upload(&data, align)?;
                 let range = if uniform { up.len.next_multiple_of(16) } else { up.len };
                 writes.push(DescWrite::Buffer { binding, uniform, buffer: up.buffer, offset: up.offset, range });
             }
@@ -2474,7 +2379,6 @@ impl DrawConsumer for DrawLane {
         self.bindless_in = None;
         self.named.clear();
         self.wrote.clear();
-        self.checked.clear();
         self.dev.begin_frame();
         self.stages.begin_frame();
     }

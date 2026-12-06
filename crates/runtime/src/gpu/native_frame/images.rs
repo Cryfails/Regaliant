@@ -1764,6 +1764,7 @@ impl NativeImages {
             name::IMAGE_CREATE
         })?;
         e.views.insert(key, v);
+        super::bindless::note_view(v, super::bindless::ViewInfo { image: e.image, base, levels: key.levels, layers: key.layers });
         Ok(v)
     }
 

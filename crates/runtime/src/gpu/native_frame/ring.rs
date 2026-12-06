@@ -47,16 +47,16 @@ pub const CODE_IMAGE_TABLE_ENTRY: u32 = rdna::translate::ring::CODE_IMAGE_TABLE_
 /// The hole name of [`CODE_IMAGE_TABLE_INDEX_OUT_OF_RANGE`].
 pub const IMAGE_TABLE_INDEX_OUT_OF_RANGE: &str = "image_table_index_out_of_range";
 
-/// The descriptor check (`resolve.rs`, GPU-data plan step 7): a word a shader of the frame wrote differed from the word the
-/// CPU decoded the command's descriptor with. `addr` is the guest address of the first word the decode stood on, `extra`
-/// is `{actual (low), expected (high)}` of the first difference. One code for each kind of resource the words belong to.
-pub const CODE_DESC_GPU_CHANGED_BUFFER: u32 = 16;
-pub const CODE_DESC_GPU_CHANGED_IMAGE: u32 = 17;
-pub const CODE_DESC_GPU_CHANGED_SAMPLER: u32 = 18;
-pub const CODE_DESC_GPU_CHANGED_TABLE: u32 = 19;
-pub const CODE_DESC_GPU_CHANGED_LOAD: u32 = 20;
-/// The hole that follows the first descriptor difference of a frame: every picture from that command on rests on a
-/// descriptor the device did not hold as the CPU decoded it (the replay counts it as not proven).
+/// The descriptor resolver's refusals (`resolve.rs`, GPU-data plan step 7; the kernel is `rdna::kernels::desc_resolve`). `addr` is
+/// the guest address the job's first word chain starts at. The resource gets the null outcome (bindless slot 0, size 0).
+pub const CODE_DESC_GPU_UNMAPPED: u32 = rdna::translate::ring::CODE_DESC_GPU_UNMAPPED;
+pub const CODE_DESC_GPU_KEY_MISS: u32 = rdna::translate::ring::CODE_DESC_GPU_KEY_MISS;
+pub const CODE_DESC_GPU_SPEC_DIFFERS: u32 = rdna::translate::ring::CODE_DESC_GPU_SPEC_DIFFERS;
+pub const CODE_DESC_GPU_LAYOUT: u32 = rdna::translate::ring::CODE_DESC_GPU_LAYOUT;
+pub const CODE_DESC_GPU_REFUSED: u32 = rdna::translate::ring::CODE_DESC_GPU_REFUSED;
+pub const CODE_DESC_GPU_VARIANT_AMBIGUOUS: u32 = rdna::translate::ring::CODE_DESC_GPU_VARIANT_AMBIGUOUS;
+/// The hole that follows the first USE entry the replay's strict check after the fence fails: every picture from that command
+/// on rests on a read the CPU's own books do not prove (the replay counts it as not proven).
 pub const RING_TAINTS_AFTER: &str = "ring_taints_after";
 
 /// The fixed table from a ring code to its hole name. Code 0 is not a code (a zeroed entry). An image table entry's
@@ -66,11 +66,12 @@ pub fn code_name(code: u32) -> Option<&'static str> {
         CODE_DESC_GPU_DST_SEL_ONE => Some("desc_gpu_dst_sel_one"),
         CODE_IMAGE_TABLE_INDEX_OUT_OF_RANGE => Some(IMAGE_TABLE_INDEX_OUT_OF_RANGE),
         CODE_IMAGE_TABLE_ENTRY => Some("image_table_entry"),
-        CODE_DESC_GPU_CHANGED_BUFFER => Some("desc_gpu_changed_buffer"),
-        CODE_DESC_GPU_CHANGED_IMAGE => Some("desc_gpu_changed_image"),
-        CODE_DESC_GPU_CHANGED_SAMPLER => Some("desc_gpu_changed_sampler"),
-        CODE_DESC_GPU_CHANGED_TABLE => Some("desc_gpu_changed_table"),
-        CODE_DESC_GPU_CHANGED_LOAD => Some("desc_gpu_changed_load"),
+        CODE_DESC_GPU_UNMAPPED => Some("desc_gpu_unmapped"),
+        CODE_DESC_GPU_KEY_MISS => Some("desc_gpu_key_miss"),
+        CODE_DESC_GPU_SPEC_DIFFERS => Some("desc_gpu_spec_differs"),
+        CODE_DESC_GPU_LAYOUT => Some("desc_gpu_layout"),
+        CODE_DESC_GPU_REFUSED => Some("desc_gpu_refused"),
+        CODE_DESC_GPU_VARIANT_AMBIGUOUS => Some("desc_gpu_variant_ambiguous"),
         _ => None,
     }
 }
@@ -119,7 +120,6 @@ pub fn holes_from_bytes(b: &[u8]) -> Vec<Hole> {
 pub fn holes_from_bytes_with(b: &[u8], notes: &[TableNote]) -> Vec<Hole> {
     let mut out = Vec::new();
     let mut seen = std::collections::BTreeSet::new();
-    let mut first_changed: Option<u32> = None;
     if b.len() < HEADER_BYTES {
         return out;
     }
@@ -157,22 +157,43 @@ pub fn holes_from_bytes_with(b: &[u8], notes: &[TableNote]) -> Vec<Hole> {
             (KIND_HOLE, Some(name)) => {
                 let mut h = Hole::new(name, addr);
                 h.at = Some(At { queue: detail, submit: 0, packet: addr, seq: u64::from(seq) });
-                // The difference as the kernel saw it: the actual word, then the one the CPU decoded with.
-                if (CODE_DESC_GPU_CHANGED_BUFFER..=CODE_DESC_GPU_CHANGED_LOAD).contains(&code) {
-                    let extra = u64_at(b, o + 24);
-                    h.detail = Some(extra as u32);
-                    first_changed = Some(first_changed.map_or(seq, |f: u32| f.min(seq)));
-                }
                 out.push(h);
             }
             _ => out.push(Hole::new(RING_CODE_UNKNOWN, addr)),
         }
     }
-    if let Some(seq) = first_changed {
-        out.push(Hole::new(format!("{RING_TAINTS_AFTER}:{seq}"), 0));
-    }
     if overflow != 0 || count > room {
         out.push(Hole::new(RING_OVERFLOW, 0));
+    }
+    out
+}
+
+/// One USE entry of the ring: what a GPU-resolved read bound (replay and test builds).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UseEntry {
+    pub seq: u32,
+    pub queue: u32,
+    /// `rdna::translate::ring::USE_BUFFER`, `USE_IMAGE` or `USE_LOAD`.
+    pub code: u32,
+    /// Buffer and load: the guest address. Image: the bindless array (binding).
+    pub addr: u64,
+    /// Buffer and load: the bytes. Image: the index in the array.
+    pub extra: u64,
+}
+
+/// The USE entries a ring's bytes hold, in slot order.
+pub fn uses_from_bytes(b: &[u8]) -> Vec<UseEntry> {
+    let mut out = Vec::new();
+    if b.len() < HEADER_BYTES {
+        return out;
+    }
+    let (count, cap) = (u32_at(b, 0), u32_at(b, 4));
+    let fits = ((b.len() - HEADER_BYTES) / ENTRY_BYTES) as u32;
+    for i in 0..count.min(cap.min(fits)) as usize {
+        let o = HEADER_BYTES + i * ENTRY_BYTES;
+        if u32_at(b, o + 20) == KIND_USE {
+            out.push(UseEntry { seq: u32_at(b, o), queue: u32_at(b, o + 16), code: u32_at(b, o + 4), addr: u64_at(b, o + 8), extra: u64_at(b, o + 24) });
+        }
     }
     out
 }
@@ -256,6 +277,12 @@ impl Ring {
         holes_from_bytes_with(&self.bytes(), &self.notes.take())
     }
 
+    /// The holes and the USE entries of the frame's shaders, from one read of the ring after the final fence.
+    pub fn after_fence(&self) -> (Vec<Hole>, Vec<UseEntry>) {
+        let b = self.bytes();
+        (holes_from_bytes_with(&b, &self.notes.take()), uses_from_bytes(&b))
+    }
+
     /// Test seed: bytes written into the mapped ring as a shader would have left them.
     #[cfg(test)]
     pub fn seed(&self, b: &[u8]) {
@@ -306,18 +333,20 @@ mod tests {
     }
 
     #[test]
-    fn a_changed_descriptor_word_is_a_hole_with_the_actual_word_and_taints_the_ring_after_its_first() {
-        let mut b = ring_bytes(2, 8, 0, &[(90, CODE_DESC_GPU_CHANGED_LOAD, 0x4_0000_1000, 1, KIND_HOLE), (70, CODE_DESC_GPU_CHANGED_IMAGE, 0x4_0000_2000, 0, KIND_HOLE)]);
-        // The first entry's extra: actual 0x1111 in the low dword, the expected 0x2222 in the high.
-        let o = HEADER_BYTES + 24;
-        b[o..o + 8].copy_from_slice(&(0x1111u64 | 0x2222u64 << 32).to_le_bytes());
+    fn resolver_refusals_are_named_and_use_entries_are_parsed_not_named() {
+        let b = ring_bytes(
+            4,
+            8,
+            0,
+            &[(90, CODE_DESC_GPU_UNMAPPED, 0x4_0000_1000, 1, KIND_HOLE), (70, CODE_DESC_GPU_KEY_MISS, 0x4_0000_2000, 0, KIND_HOLE), (71, 2, 5, 0, KIND_USE), (72, 1, 0x10, 3, KIND_USE)],
+        );
         let h = holes_from_bytes(&b);
-        assert_eq!(h.iter().map(|h| h.name.as_str()).collect::<Vec<_>>(), ["desc_gpu_changed_load", "desc_gpu_changed_image", "ring_taints_after:70"]);
-        assert_eq!((h[0].addr, h[0].detail), (0x4_0000_1000, Some(0x1111)));
+        assert_eq!(h.iter().map(|h| (h.name.as_str(), h.addr)).collect::<Vec<_>>(), [("desc_gpu_unmapped", 0x4_0000_1000), ("desc_gpu_key_miss", 0x4_0000_2000)]);
         assert_eq!(h[0].at.map(|a| (a.queue, a.seq)), Some((1, 90)));
-        // No changed entry: no taint.
-        let h = holes_from_bytes(&ring_bytes(1, 8, 0, &[(5, CODE_DESC_GPU_DST_SEL_ONE, 0x10, 0, KIND_HOLE)]));
+        // A hole alone taints nothing: only the strict check after the fence names `ring_taints_after`.
         assert!(h.iter().all(|h| !h.name.starts_with(RING_TAINTS_AFTER)));
+        let u = uses_from_bytes(&b);
+        assert_eq!(u, [UseEntry { seq: 71, queue: 0, code: 2, addr: 5, extra: 0 }, UseEntry { seq: 72, queue: 3, code: 1, addr: 0x10, extra: 0 }]);
     }
 
     #[test]

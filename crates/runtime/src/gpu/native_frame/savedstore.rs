@@ -59,7 +59,7 @@ fn kind_of(c: BindingClass) -> Option<BindKind> {
         BindingClass::Image => Some(BindKind::Image),
         BindingClass::Sampler => Some(BindKind::Sampler),
         // The draw lane refuses these by their own names (`compare_sampler_unsupported`, `binding_kind_unsupported`).
-        BindingClass::CompareSampler | BindingClass::Watchdog | BindingClass::StorageImage | BindingClass::ImageTable | BindingClass::Other => None,
+        BindingClass::CompareSampler | BindingClass::Watchdog | BindingClass::StorageImage | BindingClass::ImageTable | BindingClass::Address | BindingClass::Other => None,
     }
 }
 
@@ -176,8 +176,8 @@ impl ComputeStore for SavedStore {
         self.compute.compute(id).map_err(|n| self.named_miss(id, n))
     }
 
-    fn compute_for(&self, id: &ComputeId, specs: &DispatchSpecs) -> Result<CsProgram, &'static str> {
-        self.compute.compute_for(id, specs).map_err(|n| self.named_miss(id, n))
+    fn compute_for(&self, id: &ComputeId, specs: &DispatchSpecs, addresses: bool) -> Result<CsProgram, &'static str> {
+        self.compute.compute_for(id, specs, addresses).map_err(|n| self.named_miss(id, n))
     }
 }
 
@@ -186,8 +186,8 @@ impl ComputeSlotSource for SavedStore {
         self.compute.slots(id)
     }
 
-    fn slots_for(&self, id: &ComputeId, specs: &DispatchSpecs) -> Result<ComputeSlots, &'static str> {
-        self.compute.slots_for(id, specs)
+    fn slots_for(&self, id: &ComputeId, specs: &DispatchSpecs, addresses: bool) -> Result<ComputeSlots, &'static str> {
+        self.compute.slots_for(id, specs, addresses)
     }
 }
 
@@ -196,8 +196,8 @@ impl ComputeSlotSource for Arc<SavedStore> {
         (**self).slots(id)
     }
 
-    fn slots_for(&self, id: &ComputeId, specs: &DispatchSpecs) -> Result<ComputeSlots, &'static str> {
-        (**self).slots_for(id, specs)
+    fn slots_for(&self, id: &ComputeId, specs: &DispatchSpecs, addresses: bool) -> Result<ComputeSlots, &'static str> {
+        (**self).slots_for(id, specs, addresses)
     }
 }
 
@@ -206,8 +206,8 @@ impl ComputeStore for Arc<SavedStore> {
         (**self).compute(id)
     }
 
-    fn compute_for(&self, id: &ComputeId, specs: &DispatchSpecs) -> Result<CsProgram, &'static str> {
-        (**self).compute_for(id, specs)
+    fn compute_for(&self, id: &ComputeId, specs: &DispatchSpecs, addresses: bool) -> Result<CsProgram, &'static str> {
+        (**self).compute_for(id, specs, addresses)
     }
 }
 

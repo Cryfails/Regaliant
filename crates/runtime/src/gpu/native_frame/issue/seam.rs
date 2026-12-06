@@ -146,12 +146,10 @@ pub trait Arena {
     /// The range's bytes as the CPU walk sees them: the frame-start contents with the CP writes walked so far.
     /// Not what shaders wrote (that is [`Recorder::read_back`]). For descriptors, program words and detile input.
     fn read(&self, r: GuestRange, out: &mut [u8]) -> Result<(), &'static str>;
-    /// The range's bytes as the CPU walk sees them, a range recorded shader or draw work of this frame wrote included:
-    /// what [`Arena::read`] would return if nothing had written it (the frame-start contents with the CP writes walked), not
-    /// what the device holds now. A descriptor word read this way is a hint the device checks before the command that
-    /// stands on it (`resolve.rs`). The default is [`Arena::read`] (an arena that keeps no such record).
-    fn read_stale(&self, r: GuestRange, out: &mut [u8]) -> Result<(), &'static str> {
-        self.read(r, out)
+    /// The device run table of the arena: where each piece of guest memory lies on the device, for the descriptor resolver
+    /// kernel (`resolve.rs`). None: an arena that has none (a test arena).
+    fn device_runs(&self) -> Option<super::arena::DeviceRuns> {
+        None
     }
     /// The first save hole (meta.txt kind, e.g. `gpu_image_contents`, `cpu_write_during_frame`) that overlaps the
     /// range: its bytes are not the frame-start contents the game had. None: the save proves them.
@@ -235,8 +233,7 @@ pub enum Use {
 /// `buffer_use` and `image_use` order a command after earlier uses in this recorder only; earlier recorders are
 /// joined at submit. A consumer never keeps `cmd()` across calls; no consumer state outlives
 /// `DrawConsumer::close` except Send+Sync caches. `read_back` belongs to the walk, ends a segment, and consumers do
-/// not call it: a descriptor word a shader of the frame wrote is read as the save's own word and checked on the device
-/// (`resolve.rs`), or a hole is named.
+/// not call it: a descriptor word a shader of the frame wrote is followed on the device (`resolve.rs`), or a hole is named.
 pub trait Recorder {
     /// The open command buffer; B and G record their commands into it. May change after a read back.
     fn cmd(&mut self) -> vk::CommandBuffer;
@@ -263,6 +260,9 @@ pub trait Recorder {
     /// Submits everything recorded, waits its fence, and copies `src` back to the CPU: the words shaders wrote
     /// (wait words, the display buffer). Costs one submit and one wait each call.
     fn read_back(&mut self, src: BufRef, out: &mut [u8]) -> Result<(), &'static str>;
+    /// The command just recorded reads memory that no range names (a buffer a resolver kernel found by an address): the next
+    /// write the recorder is asked for waits for it. Nothing by default.
+    fn read_unbounded(&mut self) {}
 }
 
 /// What the walk skipped that may have written guest memory: a command a consumer skipped (or could not record)
@@ -796,6 +796,11 @@ pub(crate) mod fakes {
 
         fn save_hole(&self, r: GuestRange) -> Option<&str> {
             self.save_holes.iter().find(|(h, _)| h.base < r.base + r.len && r.base < h.base + h.len).map(|(_, n)| n.as_str())
+        }
+
+        /// A run table with no run (the fake has no device memory): a resolver job can be recorded, and finds nothing.
+        fn device_runs(&self) -> Option<crate::gpu::native_frame::issue::arena::DeviceRuns> {
+            Some(crate::gpu::native_frame::issue::arena::DeviceRuns { version: 1, runs: std::sync::Arc::new(Vec::new()) })
         }
     }
 

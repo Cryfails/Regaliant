@@ -332,6 +332,7 @@ fn program(bindings: Vec<CsBinding>) -> CsProgram {
             push: true,
             sgpr_pc: false,
             bindless: false,
+            addresses: false,
             local_size: LOCAL,
         },
         bindings,
@@ -879,7 +880,13 @@ mod seam_consumer {
         fn push_ring(&mut self, _cb: vk::CommandBuffer, _object: &ComputeObject, seq: u32, ring: u64) {
             self.0.lock().pushes.push((seq, ring));
         }
-        fn resolve(&mut self, _cb: vk::CommandBuffer, jobs: &[crate::gpu::native_frame::resolve::Job], _seq: u32, _queue: u32, _ring: u64) -> Result<(), &'static str> {
+        fn address_of(&mut self, buffer: vk::Buffer) -> Result<u64, &'static str> {
+            Ok(0x4_0000_0000 + buffer.as_raw())
+        }
+        fn zero_page(&mut self, _cb: vk::CommandBuffer) -> Result<u64, &'static str> {
+            Ok(0x7000)
+        }
+        fn resolve(&mut self, _cb: vk::CommandBuffer, jobs: &[crate::gpu::native_frame::resolve::Job], _seq: u32, _queue: u32, _ring: u64, _runs: &crate::gpu::native_frame::issue::arena::DeviceRuns, _uses: bool) -> Result<(), &'static str> {
             self.0.lock().resolved.push(jobs.to_vec());
             Ok(())
         }
@@ -911,7 +918,7 @@ mod seam_consumer {
     }
 
     fn slot(res: u32, binding: u32, spec: ResSpec) -> ResSlot {
-        ResSlot { res, binding, spec, unsupported: None }
+        ResSlot { res, binding, spec, unsupported: None, address: false }
     }
 
     fn raw_buffer() -> ResSpec {
@@ -1223,21 +1230,41 @@ mod seam_consumer {
         assert_eq!(t.gpu.lock().runs.len(), 1);
     }
 
+    /// The reader as a dyn_buffers program: its buffer is read by address (no descriptor of its own), so a V# a shader wrote can be
+    /// resolved on the device.
+    fn make_dyn(t: &mut Rig) {
+        let p = hash_of(&READER);
+        let mut prog = program(vec![buffer(0, false)]);
+        prog.object.addresses = true;
+        t.store.0.insert(p, prog);
+        let mut s = Slots::default();
+        s.0.insert(p, ComputeSlots { sgpr: 0, res: vec![ResSlot { res: 0, binding: 1, spec: raw_buffer(), unsupported: None, address: true }], watchdog: None, bindings: 1 });
+        s.0.insert(hash_of(&WRITER), ComputeSlots { sgpr: 0, res: vec![slot(0, 1, raw_buffer())], watchdog: None, bindings: 2 });
+        t.c = SeamCompute::new(Arc::new(s), Box::new(FakeGpu(t.gpu.clone())));
+    }
+
     #[test]
-    fn a_descriptor_an_earlier_dispatch_wrote_is_read_as_its_hint_and_checked_on_the_device() {
+    fn a_descriptor_an_earlier_dispatch_wrote_is_resolved_on_the_device_and_never_read_here() {
         use crate::gpu::native_frame::resolve::Kind;
         let mut t = rig(vec![]);
         // The writer's V# covers the reader's table.
         let v = t.dispatch(&direct_packet([4, 1, 1], 0), hash_of(&WRITER), &regs_for(WRITER_AT, TABLE + 0x800));
         assert_eq!(v, Verdict::Done, "{:?}", t.holes.0);
         assert_eq!(t.rec.log, vec!["buffer 0x1000+0x100 Write".to_string()]);
-        assert!(t.gpu.lock().resolved.is_empty(), "a write checks nothing");
-        // Without the refusal ring there is nowhere for a difference to be named: skipped.
+        assert!(t.gpu.lock().resolved.is_empty(), "a write resolves nothing");
+        // A program with no dyn_buffers variant cannot take a V# the CPU may not read: named, with a want row for the builder.
+        let v = t.dispatch(&direct_packet([4, 1, 1], 0), hash_of(&READER), &regs_for(READER_AT, TABLE));
+        assert!(matches!(v, Verdict::Skip(refusal::STORE_MISS_DYN) | Verdict::SkipDetail(refusal::STORE_MISS_DYN, _)), "{v:?}");
+        assert!(t.holes.0.last().is_some_and(|h| h.name.starts_with("store_miss_dyn:")), "{:?}", t.holes.0);
+        assert!(t.gpu.lock().resolved.is_empty());
+        // The dyn_buffers program (a new walk: the writer runs first again), but no refusal ring: skipped.
+        let mut t = rig(vec![]);
+        make_dyn(&mut t);
+        assert_eq!(t.dispatch(&direct_packet([4, 1, 1], 0), hash_of(&WRITER), &regs_for(WRITER_AT, TABLE + 0x800)), Verdict::Done);
         let v = t.dispatch(&direct_packet([4, 1, 1], 0), hash_of(&READER), &regs_for(READER_AT, TABLE));
         assert_eq!(v, Verdict::Skip(refusal::RING_UNAVAILABLE));
         assert!(t.gpu.lock().resolved.is_empty());
-        // With it the command runs on the words as the save holds them, and the device checks them first: the V# words are
-        // compared with their hints, the scalar load's data word is copied (the shader reads the device's, not the hint).
+        // With the ring the device resolves the V# and the scalar load's data word before the command.
         t.ring = 0x9000;
         t.holes.0.clear();
         let v = t.dispatch(&direct_packet([4, 1, 1], 0), hash_of(&READER), &regs_for(READER_AT, TABLE));
@@ -1245,15 +1272,10 @@ mod seam_consumer {
         assert!(t.holes.0.is_empty());
         let g = t.gpu.lock();
         assert_eq!(g.resolved.len(), 1);
-        let jobs = &g.resolved[0];
-        assert!(jobs.iter().any(|j| j.kind == Kind::Buffer && j.checks.iter().all(|c| c.copy_to.is_none())), "{jobs:?}");
-        let load = jobs.iter().find(|j| j.kind == Kind::Load && j.checks.iter().any(|c| c.word.addr == TABLE + 0x10)).expect("the data word is a load");
-        assert_eq!(load.checks.len(), 1);
-        assert_eq!((load.checks[0].word.hint, load.checks[0].copy_to), (0x1234, Some(36)));
-        // The block holds the hint where the copy lands (the device overwrites it).
-        assert_eq!(g.blocks.last().unwrap()[36], 0x1234);
-        // The block has its place, the jobs' patch and copies are dwords of it.
-        assert!(jobs.iter().all(|j| j.block.0 == vk::Buffer::from_raw(50)));
+        let kinds: Vec<Kind> = g.resolved[0].iter().map(|j| j.kind).collect();
+        assert!(kinds.contains(&Kind::Buffer) && kinds.contains(&Kind::Load), "{kinds:?}");
+        // The block's V# dwords are not the save's words: nothing the CPU read stands in the decision.
+        assert!(g.resolved[0].iter().all(|j| j.block.0 == vk::Buffer::from_raw(50)));
     }
 
     /// An arena whose bytes in `stale` the walk holds as written by a shader of the frame.
@@ -1272,11 +1294,11 @@ mod seam_consumer {
             }
             self.run.read(r, out)
         }
-        fn read_stale(&self, r: GuestRange, out: &mut [u8]) -> Result<(), &'static str> {
-            self.run.read(r, out)
-        }
         fn gpu_written(&self, r: GuestRange) -> bool {
             r.base < self.stale.base + self.stale.len && self.stale.base < r.base + r.len
+        }
+        fn device_runs(&self) -> Option<crate::gpu::native_frame::issue::arena::DeviceRuns> {
+            self.run.device_runs()
         }
         fn save_hole(&self, r: GuestRange) -> Option<&str> {
             self.run.save_hole(r)
@@ -1284,8 +1306,10 @@ mod seam_consumer {
     }
 
     #[test]
-    fn a_word_the_walk_holds_as_gpu_written_is_checked_on_the_device_not_refused() {
+    fn a_word_the_walk_holds_as_gpu_written_is_followed_on_the_device_not_refused_and_not_read() {
+        use crate::gpu::native_frame::resolve::{Kind, Src};
         let mut t = rig(vec![]);
+        make_dyn(&mut t);
         t.ring = 0x9000;
         let arena = StaleArena { run: memory(vec![]), stale: GuestRange { base: TABLE + 8, len: 8 } };
         let d = direct_packet([1, 1, 1], 0);
@@ -1295,9 +1319,12 @@ mod seam_consumer {
         assert_eq!(t.c.dispatch(&at(), &d, hash_of(&READER), &regs, &mut cx), Verdict::Done);
         assert!(t.holes.0.is_empty(), "{:?}", t.holes.0);
         let g = t.gpu.lock();
-        let words: Vec<u64> = g.resolved.iter().flatten().flat_map(|j| j.checks.iter().map(|c| c.word.addr)).collect();
-        // The V#'s two words the shader reads as scalar-load data (copied) and the resource decode's (compared).
-        assert_eq!(words, vec![TABLE + 8, TABLE + 12, TABLE + 8, TABLE + 12], "{:?}", g.resolved);
+        // The V#'s words 2 and 3 are the shader's: the job names them by guest address (a chain with no pointer to follow),
+        // the others are the save's own words. The scalar load's data word the shader reads is copied by the device.
+        let buffer = g.resolved.iter().flatten().find(|j| j.kind == Kind::Buffer).expect("a buffer job");
+        assert_eq!(buffer.words.len(), 4);
+        assert!(matches!(buffer.words[2], Src::Chain(_)) && matches!(buffer.words[3], Src::Chain(_)), "{:?}", buffer.words);
+        assert!(matches!(buffer.words[0], Src::Known(_)), "{:?}", buffer.words);
     }
 
     #[test]
@@ -1777,7 +1804,7 @@ mod seam_consumer {
         fn compute(&self, _id: &ComputeId) -> Result<CsProgram, &'static str> {
             Err(refusal::STORE_SPEC_AMBIGUOUS)
         }
-        fn compute_for(&self, _id: &ComputeId, specs: &DispatchSpecs) -> Result<CsProgram, &'static str> {
+        fn compute_for(&self, _id: &ComputeId, specs: &DispatchSpecs, _addresses: bool) -> Result<CsProgram, &'static str> {
             self.pick(specs).map(|c| c.1.clone())
         }
     }
@@ -1786,7 +1813,7 @@ mod seam_consumer {
         fn slots(&self, _id: &ComputeId) -> Result<ComputeSlots, &'static str> {
             Err(refusal::STORE_SPEC_AMBIGUOUS)
         }
-        fn slots_for(&self, _id: &ComputeId, specs: &DispatchSpecs) -> Result<ComputeSlots, &'static str> {
+        fn slots_for(&self, _id: &ComputeId, specs: &DispatchSpecs, _addresses: bool) -> Result<ComputeSlots, &'static str> {
             self.pick(specs).map(|c| c.2.clone())
         }
     }

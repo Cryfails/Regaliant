@@ -264,8 +264,10 @@ impl World {
     /// The holes the frame's shaders put in the refusal ring. Called once at frame close, after the final fence (replay
     /// and test builds).
     pub fn holes_after_fence(&mut self) {
-        let found = self.rec.ring().holes_after_fence();
+        let (found, uses) = self.rec.ring().after_fence();
         self.holes.0.extend(found);
+        // The replay's strict check of what GPU-resolved reads bound, against the books as they were at each command.
+        self.holes.0.extend(crate::gpu::native_frame::resolve::strict_check(&uses, &self.unrun));
     }
 
     /// What a session keeps after a frame: the consumers, the recorder and the arena (the frame's holes and tallies are

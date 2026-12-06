@@ -23,15 +23,20 @@
 //! Slot reuse. A slot freed when its surface is replaced is handed out again only after the fence of the last frame that
 //! used it (`Slots`): the table is told each frame's number at its start and so which earlier frames are finished.
 //!
-//! The key table (C4) is the GPU's way to find a slot from the exact raw words of a T# or S#. Entries are written by
-//! the host through mapped memory when the CPU's own decode makes the view or sampler, and invalidated when the surface
-//! is replaced. The GPU never reads a T# field: equal words mean the CPU decode already proved that view.
+//! The key table (C4) is the GPU's way to find a slot from the exact raw words of a T# or S#. The CPU keeps the table's
+//! shadow and queues the entry writes that its own decode makes (a view or sampler is created, a surface is replaced); they
+//! are sent with `vkCmdUpdateBuffer` in the command stream, before the next resolve (`Table::flush_keys`): the device buffer is
+//! never written by the host while a frame that reads it is in flight. The GPU never reads a T# field: equal words mean the CPU
+//! decode already proved that view. Each entry also has a `layout_ok` dword, kept in the same stream by the recorder's image
+//! layout changes (`note_layout`): 0 while the entry's image is out of the layout its slot's descriptor names, so no image is
+//! ever read through a descriptor in a layout it is not in (Vulkan: a descriptor's image layout must match the image's layout
+//! at the access).
 
 use crate::gpu::vk::ctx;
 use ash::vk;
 use parking_lot::{Mutex, MutexGuard};
 use rdna::translate::{self as tr};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::OnceLock;
 
 /// The engine stops by this name when the device lacks what the table needs.
@@ -236,18 +241,19 @@ impl Key {
 }
 
 /// What a key resolves to: `{bindless index, dim, class}` plus the binding the index is in (derived from the three, kept so
-/// a reader needs no table).
+/// a reader needs no table), and whether the entry's image is in its descriptor's layout now (`layout_ok`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Value {
     pub index: u32,
     pub dim: u32,
     pub class: u32,
     pub binding: u32,
+    pub layout_ok: u32,
 }
 
-/// The hash table over a block of dwords (the mapped buffer, or a vector in tests). An entry is 16 dwords:
+/// The hash table over a block of dwords (the table's shadow, or a vector in tests). An entry is 16 dwords:
 /// `[0..8)` the key words, `[8]` tag (live bit, or dead bit) | purpose, `[9]` index, `[10]` dim, `[11]` class,
-/// `[12]` binding, the rest zero. The tag is written last, so a reader never takes a half-written entry for a live one.
+/// `[12]` binding, `[13]` layout_ok, the rest zero. The tag is written last, so a reader never takes a half-written entry for a live one.
 pub struct KeyIndex<'a> {
     pub mem: &'a mut [u32],
 }
@@ -280,7 +286,7 @@ impl KeyIndex<'_> {
     }
 
     /// Stores `key` with `value` (replacing its value when it is there). Err when half the entries are live.
-    pub fn insert(&mut self, key: &Key, value: Value, live: &mut u32) -> Result<(), &'static str> {
+    pub fn insert(&mut self, key: &Key, value: Value, live: &mut u32) -> Result<u32, &'static str> {
         let cap = (self.mem.len() / KEY_ENTRY_DWORDS) as u32;
         let mut pos = key.hash() & (cap - 1);
         let mut dead = None;
@@ -314,34 +320,69 @@ impl KeyIndex<'_> {
         e[TAG] = 0;
         std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
         e[..8].copy_from_slice(&key.words);
-        e[9..16].copy_from_slice(&[value.index, value.dim, value.class, value.binding, 0, 0, 0]);
+        e[9..16].copy_from_slice(&[value.index, value.dim, value.class, value.binding, value.layout_ok, 0, 0]);
         std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
         e[TAG] = TAG_LIVE | key.purpose as u32;
-        Ok(())
+        Ok(at)
     }
 
     /// Takes `key` out (its entry stays as a dead one, so the probe chains through it keep working).
     pub fn remove(&mut self, key: &Key, live: &mut u32) -> bool {
-        match self.find(key) {
-            Some(pos) => {
-                let o = pos as usize * KEY_ENTRY_DWORDS;
-                self.mem[o + TAG] = TAG_DEAD;
-                *live -= 1;
-                true
-            }
-            None => false,
-        }
+        self.remove_pos(key, live).is_some()
+    }
+
+    /// As [`KeyIndex::remove`], with the entry's place.
+    pub fn remove_pos(&mut self, key: &Key, live: &mut u32) -> Option<u32> {
+        let pos = self.find(key)?;
+        let o = pos as usize * KEY_ENTRY_DWORDS;
+        self.mem[o + TAG] = TAG_DEAD;
+        *live -= 1;
+        Some(pos)
     }
 
     pub fn get(&self, key: &Key) -> Option<Value> {
         let e = self.entry(self.find(key)?);
-        Some(Value { index: e[9], dim: e[10], class: e[11], binding: e[12] })
+        Some(Value { index: e[9], dim: e[10], class: e[11], binding: e[12], layout_ok: e[13] })
     }
 }
 
 // ---------------------------------------------------------------------------------------------
 // The table
 // ---------------------------------------------------------------------------------------------
+
+/// What a view is, for the layout the recorder tracks and the replay's strict check of a GPU-resolved read: the image it is
+/// of, the surface's guest base, and the levels and layers (first, count) it covers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ViewInfo {
+    pub image: vk::Image,
+    pub base: u64,
+    pub levels: (u32, u32),
+    pub layers: (u32, u32),
+}
+
+static VIEWS: OnceLock<Mutex<HashMap<vk::ImageView, ViewInfo>>> = OnceLock::new();
+static LAYOUTS: OnceLock<Mutex<HashMap<vk::Image, vk::ImageLayout>>> = OnceLock::new();
+
+/// The image store made a view (every view, whether or not the table exists yet).
+pub fn note_view(view: vk::ImageView, info: ViewInfo) {
+    VIEWS.get_or_init(Default::default).lock().insert(view, info);
+}
+
+fn view_info(view: vk::ImageView) -> Option<ViewInfo> {
+    VIEWS.get_or_init(Default::default).lock().get(&view).copied()
+}
+
+/// The recorder put `image` in `layout` (every layout change of every image, in the order recorded).
+pub fn note_layout(image: vk::Image, layout: vk::ImageLayout) {
+    LAYOUTS.get_or_init(Default::default).lock().insert(image, layout);
+    if let Some(mut t) = existing() {
+        t.layout_event(image, layout);
+    }
+}
+
+fn layout_of(image: vk::Image) -> vk::ImageLayout {
+    LAYOUTS.get_or_init(Default::default).lock().get(&image).copied().unwrap_or(vk::ImageLayout::UNDEFINED)
+}
 
 /// A slot of the table: the array's binding and the element.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -362,10 +403,19 @@ pub struct Table {
     frame: u64,
     key_buffer: vk::Buffer,
     key_mem: vk::DeviceMemory,
-    key_mapped: *mut u32,
+    key_addr: u64,
+    /// The CPU's copy of the key table (the device buffer is made equal by `flush_keys`).
+    shadow: Vec<u32>,
+    /// Entries of the shadow the device buffer does not hold yet.
+    dirty: BTreeSet<u32>,
+    /// The device buffer has been zeroed (the first flush does it).
+    key_cleared: bool,
     key_live: u32,
     /// Keys written for a slot, so that releasing it takes them out.
     keys_of: HashMap<Slot, Vec<Key>>,
+    /// The view and descriptor layout of each image slot.
+    slot_meta: HashMap<Slot, (ViewInfo, vk::ImageLayout)>,
+    by_image: HashMap<vk::Image, Vec<Slot>>,
 }
 
 // The mapped pointer is used behind the table's lock only.
@@ -472,10 +522,11 @@ impl Table {
                 .max_lod(0.25)
                 .border_color(vk::BorderColor::FLOAT_TRANSPARENT_BLACK);
             let null_sampler = c.device.create_sampler(&sci, None).map_err(|e| format!("{UNAVAILABLE}: vkCreateSampler: {e}"))?;
-            // The key table: host-visible, zeroed (no live entry).
+            // The key table: device memory with an address, zeroed by the stream's first flush (no live entry); its shadow is the CPU's.
             let bytes = u64::from(KEY_CAP) * (KEY_ENTRY_DWORDS as u64) * 4;
-            let (key_buffer, key_mem, mapped) = c.host_buffer(bytes, vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST).map_err(|e| format!("{UNAVAILABLE}: key table: {e}"))?;
-            std::ptr::write_bytes(mapped, 0, bytes as usize);
+            let (key_buffer, key_mem, key_addr) = c
+                .device_buffer_addressed(bytes, vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST)
+                .map_err(|e| format!("{UNAVAILABLE}: key table: {e}"))?;
             let mut t = Table {
                 layout,
                 pool,
@@ -487,9 +538,14 @@ impl Table {
                 frame: 0,
                 key_buffer,
                 key_mem,
-                key_mapped: mapped.cast(),
+                key_addr,
+                shadow: vec![0u32; KEY_CAP as usize * KEY_ENTRY_DWORDS],
+                dirty: BTreeSet::new(),
+                key_cleared: false,
                 key_live: 0,
                 keys_of: HashMap::new(),
+                slot_meta: HashMap::new(),
+                by_image: HashMap::new(),
             };
             t.write_nulls();
             Ok(t)
@@ -528,14 +584,95 @@ impl Table {
     }
 
     fn keys_mut(&mut self) -> KeyIndex<'_> {
-        // The mapped block is `KEY_CAP` entries; it lives as long as the process.
-        let mem = unsafe { std::slice::from_raw_parts_mut(self.key_mapped, KEY_CAP as usize * KEY_ENTRY_DWORDS) };
-        KeyIndex { mem }
+        KeyIndex { mem: &mut self.shadow }
     }
 
-    /// The device address-free handle of the key table's buffer (the GPU resolver binds it).
-    pub fn key_buffer(&self) -> vk::Buffer {
-        self.key_buffer
+    /// The key table buffer's device address (0 without buffer addresses) and its entry count.
+    pub fn key_table(&self) -> (u64, u32) {
+        (self.key_addr, KEY_CAP)
+    }
+
+    /// Records the entry writes the CPU queued since the last flush, into `cb` and in stream order: the first flush zeroes the
+    /// buffer, then each run of adjacent changed entries is one `vkCmdUpdateBuffer` (at most 65536 bytes). The caller's barrier
+    /// (transfer write to the resolver's shader read) follows. Nothing is recorded when nothing changed.
+    pub fn flush_keys(&mut self, cb: vk::CommandBuffer) {
+        let c = ctx();
+        let entry_bytes = (KEY_ENTRY_DWORDS * 4) as u64;
+        if !self.key_cleared {
+            self.key_cleared = true;
+            let bytes = u64::from(KEY_CAP) * entry_bytes;
+            let mb = [vk::MemoryBarrier2::default()
+                .src_stage_mask(vk::PipelineStageFlags2::ALL_TRANSFER)
+                .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+                .dst_stage_mask(vk::PipelineStageFlags2::ALL_TRANSFER)
+                .dst_access_mask(vk::AccessFlags2::TRANSFER_WRITE)];
+            unsafe {
+                c.device.cmd_fill_buffer(cb, self.key_buffer, 0, bytes, 0);
+                c.device.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(&mb));
+            }
+        }
+        if self.dirty.is_empty() {
+            return;
+        }
+        let per_call = 65536 / entry_bytes as u32;
+        let dirty: Vec<u32> = std::mem::take(&mut self.dirty).into_iter().collect();
+        let mut i = 0;
+        while i < dirty.len() {
+            let first = dirty[i];
+            let mut n = 1u32;
+            while i + (n as usize) < dirty.len() && dirty[i + n as usize] == first + n && n < per_call {
+                n += 1;
+            }
+            let o = first as usize * KEY_ENTRY_DWORDS;
+            let words = &self.shadow[o..o + n as usize * KEY_ENTRY_DWORDS];
+            let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+            unsafe { c.device.cmd_update_buffer(cb, self.key_buffer, u64::from(first) * entry_bytes, &bytes) };
+            i += n as usize;
+        }
+    }
+
+    /// Whether entry writes are queued (or the buffer is not zeroed yet): `flush_keys` would record something.
+    pub fn keys_pending(&self) -> bool {
+        !self.key_cleared || !self.dirty.is_empty()
+    }
+
+    /// Test: an entry written as the CPU's decode would have written it.
+    #[cfg(test)]
+    pub fn test_key(&mut self, key: Key, value: Value) {
+        let mut live = self.key_live;
+        let pos = self.keys_mut().insert(&key, value, &mut live).unwrap();
+        self.key_live = live;
+        self.dirty.insert(pos);
+    }
+
+    /// The image `image` is now in `layout`: each entry of its slots is `layout_ok` exactly when its descriptor names that layout.
+    fn layout_event(&mut self, image: vk::Image, layout: vk::ImageLayout) {
+        let slots = self.by_image.get(&image).cloned().unwrap_or_default();
+        for slot in slots {
+            let ok = self.slot_meta.get(&slot).is_some_and(|m| m.1 == layout);
+            self.set_layout_ok(slot, u32::from(ok));
+        }
+    }
+
+    fn set_layout_ok(&mut self, slot: Slot, ok: u32) {
+        for key in self.keys_of.get(&slot).cloned().unwrap_or_default() {
+            let Some(pos) = self.keys_mut().find(&key) else { continue };
+            let o = pos as usize * KEY_ENTRY_DWORDS + 13;
+            if self.shadow[o] != ok {
+                self.shadow[o] = ok;
+                self.dirty.insert(pos);
+            }
+        }
+    }
+
+    /// The view and layout of an image slot (None for a sampler's).
+    pub fn slot_view(&self, binding: u32, index: u32) -> Option<ViewInfo> {
+        self.slot_meta.get(&Slot { binding, index }).map(|m| m.0)
+    }
+
+    /// Every image slot's view (the replay's snapshot for the strict check).
+    pub fn slot_views(&self) -> Vec<(Slot, ViewInfo)> {
+        self.slot_meta.iter().map(|(s, m)| (*s, m.0)).collect()
     }
 
     /// The slot of a sampled view in `layout`, made at the first request: the descriptor is written (the view is used
@@ -568,6 +705,10 @@ impl Table {
                 let w = [vk::WriteDescriptorSet::default().dst_set(self.set).dst_binding(binding).dst_array_element(index).descriptor_type(ty).image_info(&info)];
                 unsafe { ctx().device.update_descriptor_sets(&w, &[]) };
                 self.views.insert((view, layout), s);
+                if let Some(info) = view_info(view) {
+                    self.slot_meta.insert(s, (info, layout));
+                    self.by_image.entry(info.image).or_default().push(s);
+                }
                 s
             }
         };
@@ -622,9 +763,16 @@ impl Table {
             return Ok(());
         }
         let (dim, class) = array_dim_class(slot.binding).unwrap_or((0, 0));
-        let value = Value { index: slot.index, dim, class, binding: slot.binding };
+        // An image entry is `layout_ok` when its image is in its descriptor's layout now; a slot of a view the image store did not
+        // name (no image to track) is not ok, so a GPU lookup refuses it by name rather than read it in an unknown layout.
+        let layout_ok = match self.slot_meta.get(&slot) {
+            Some((info, layout)) => u32::from(layout_of(info.image) == *layout),
+            None => u32::from(slot.binding == tr::BINDLESS_SAMPLERS),
+        };
+        let value = Value { index: slot.index, dim, class, binding: slot.binding, layout_ok };
         let mut live = self.key_live;
-        self.keys_mut().insert(&key, value, &mut live)?;
+        let pos = self.keys_mut().insert(&key, value, &mut live)?;
+        self.dirty.insert(pos);
         self.key_live = live;
         self.keys_of.entry(slot).or_default().push(key);
         Ok(())
@@ -644,8 +792,15 @@ impl Table {
     fn drop_slot(&mut self, slot: Slot) {
         for key in self.keys_of.remove(&slot).unwrap_or_default() {
             let mut live = self.key_live;
-            self.keys_mut().remove(&key, &mut live);
+            if let Some(pos) = self.keys_mut().remove_pos(&key, &mut live) {
+                self.dirty.insert(pos);
+            }
             self.key_live = live;
+        }
+        if let Some((info, _)) = self.slot_meta.remove(&slot) {
+            if let Some(v) = self.by_image.get_mut(&info.image) {
+                v.retain(|s| *s != slot);
+            }
         }
         self.slots[slot.binding as usize].release(slot.index);
     }
@@ -657,6 +812,11 @@ impl Table {
 
     pub fn key_value(&mut self, key: &Key) -> Option<Value> {
         self.keys_mut().get(key)
+    }
+
+    /// The CPU's lookup of a key, as the resolver kernel does it: the shadow (what the device holds once flushed).
+    pub fn shadow_find(&mut self, key: &Key) -> Option<u32> {
+        self.keys_mut().find(key)
     }
 
     pub fn key_count(&self) -> u32 {
@@ -738,7 +898,7 @@ mod tests {
     }
 
     fn value(n: u32) -> Value {
-        Value { index: n, dim: 0, class: 0, binding: 1 }
+        Value { index: n, dim: 0, class: 0, binding: 1, layout_ok: 1 }
     }
 
     #[test]

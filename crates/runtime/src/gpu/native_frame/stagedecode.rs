@@ -13,7 +13,6 @@ use super::draw::{Instance, StageIo, StageMem, StagePair, Stages, code_changed, 
 use super::guest::{Guest, Why};
 use super::issue::seam::{Arena, BufRef, Unrun};
 use super::regs::Regs;
-use super::resolve::{Kind, Want, Word};
 use super::targets;
 use crate::gpu::desc::{Resolved, Tsharp, Vsharp};
 use crate::gpu::native_pass::direct::store::fromsave::{self, PushFits, Stage, StageView};
@@ -281,8 +280,6 @@ pub struct NativeStage {
     pub resources: Vec<Resolved>,
     pub reads: Vec<(u64, u64)>,
     pub sgpr_data: Vec<u32>,
-    /// The GPU-written words the stage stands on (`Facts::gpu`).
-    pub gpu: Vec<Want>,
 }
 
 impl StageView for NativeStage {
@@ -308,9 +305,7 @@ impl StageView for NativeStage {
 
 impl NativeStage {
     pub fn io(&self) -> StageIo {
-        let mut io = StageIo::build(&self.code.insts, &self.tr, self.code.hash, self.resources.clone(), self.reads.clone(), self.sgpr_data.clone());
-        io.gpu_jobs = self.gpu.clone();
-        io
+        StageIo::build(&self.code.insts, &self.tr, self.code.hash, self.resources.clone(), self.reads.clone(), self.sgpr_data.clone())
     }
 }
 
@@ -387,10 +382,6 @@ impl Arena for Tried<'_> {
         self.note(r);
         self.inner.read(r, out)
     }
-    fn read_stale(&self, r: GuestRange, out: &mut [u8]) -> Result<(), &'static str> {
-        self.note(r);
-        self.inner.read_stale(r, out)
-    }
     fn gpu_written(&self, r: GuestRange) -> bool {
         self.inner.gpu_written(r)
     }
@@ -435,9 +426,6 @@ struct Facts {
     resources: Vec<Resolved>,
     sgpr: Result<Vec<u32>, Refuse>,
     reads: Vec<(u64, u64)>,
-    /// The words a shader of the frame wrote that the decode stood on (as the save holds them), by the resource or load they
-    /// belong to: the device checks them before each draw (`resolve.rs`).
-    gpu: Vec<Want>,
 }
 
 /// Everything the arena-reading part of a stage's decode is a function of: the program (by content hash, with the plan's
@@ -840,7 +828,7 @@ impl NativeStages {
         Self::depth_views(mem, &planned, &resources, &mut spec);
         let tr = self.translation(&code, plan, spec)?;
         let sgpr_data = facts.sgpr.clone()?;
-        Ok(NativeStage { code, tr, resources, reads: facts.reads.clone(), sgpr_data, gpu: facts.gpu.clone() })
+        Ok(NativeStage { code, tr, resources, reads: facts.reads.clone(), sgpr_data })
     }
 
     /// The descriptors, the scalar loads and the ranges read for a stage of this program and user data: found by
@@ -858,13 +846,11 @@ impl NativeStages {
         let tried = Tried::new(mem.arena);
         self.log.borrow_mut().clear();
         let out = (|| -> Result<Arc<Facts>, Refuse> {
-            let hints = RefCell::new(Vec::new());
-            let guest = Guest { arena: &tried, stale: &Default::default(), unrun: Some(&self.none), blanket: false, log: Some(&self.log), sub: mem.sub, hints: Some(&hints) };
-            let mut gpu = Vec::new();
-            let (spec_resources, resources) = self.resolve(&guest, planned, user, addr, &mut gpu)?;
-            let sgpr = Self::sgpr_block(&guest, &planned.plan, user, addr, &mut gpu);
+            let guest = Guest { arena: &tried, stale: &Default::default(), unrun: Some(&self.none), blanket: false, log: Some(&self.log), sub: mem.sub };
+            let (spec_resources, resources) = self.resolve(&guest, planned, user, addr)?;
+            let sgpr = Self::sgpr_block(&guest, &planned.plan, user, addr);
             let reads = std::mem::take(&mut *self.log.borrow_mut());
-            Ok(Arc::new(Facts { spec_resources, resources, sgpr, reads, gpu }))
+            Ok(Arc::new(Facts { spec_resources, resources, sgpr, reads }))
         })();
         if let Some(stamp) = stamp {
             self.memo.insert(key, Memo { stamp, tried: tried.ranges.take(), out: out.clone() });
@@ -890,13 +876,11 @@ impl NativeStages {
     }
 
     /// The descriptors of the plan's resources, read through the arena, and their specs.
-    fn resolve(&self, guest: &Guest<'_>, planned: &Planned, user: &[u32; 32], addr: u64, gpu: &mut Vec<Want>) -> Result<(Vec<ResSpec>, Vec<Resolved>), Refuse> {
-        let hints = guest.hints.expect("the decode takes hints");
+    fn resolve(&self, guest: &Guest<'_>, planned: &Planned, user: &[u32; 32], addr: u64) -> Result<(Vec<ResSpec>, Vec<Resolved>), Refuse> {
         let plan = &planned.plan;
         let mut resources = Vec::with_capacity(plan.resources.len());
         let mut specs: Vec<ResSpec> = Vec::with_capacity(plan.resources.len());
         for (i, res) in plan.resources.iter().enumerate() {
-            let m = hints.borrow().len();
             let mut w = [0u32; 8];
             for (k, p) in res.dwords.iter().take(8).enumerate() {
                 w[k] = guest.prov(p, user, addr).map_err(refused)?;
@@ -972,20 +956,6 @@ impl NativeStages {
                     resources.push(Resolved::ImageTable(entries));
                 }
             }
-            let words: Vec<(Word, Option<u32>)> = hints.borrow()[m..].iter().map(|w| (*w, None)).collect();
-            if !words.is_empty() {
-                // A store through descriptor words a shader wrote: the draw's written ranges must be known when it is recorded.
-                if res.written || res.kind == ResKind::Global {
-                    return Err(failed(cs_refusal::DESC_GPU_WRITTEN_STORE));
-                }
-                let kind = match res.kind {
-                    ResKind::Buffer => Kind::Buffer,
-                    ResKind::Image => Kind::Image,
-                    ResKind::Sampler => Kind::Sampler,
-                    _ => Kind::Table,
-                };
-                gpu.push(Want { kind, res: Some(i), words, patch: None });
-            }
         }
         Ok((specs, resources))
     }
@@ -1010,33 +980,20 @@ impl NativeStages {
 
     /// The stage's SGPR data block: the user data, the scalar loads as read, the resource info blocks (their index
     /// range unchecked until the draw places them), the program's address.
-    fn sgpr_block(guest: &Guest<'_>, plan: &Plan, user: &[u32; 32], addr: u64, gpu: &mut Vec<Want>) -> Result<Vec<u32>, Refuse> {
-        let hints = guest.hints.expect("the decode takes hints");
+    fn sgpr_block(guest: &Guest<'_>, plan: &Plan, user: &[u32; 32], addr: u64) -> Result<Vec<u32>, Refuse> {
         let mut data = Vec::with_capacity((translate::sgpr_data_dwords(plan) as usize).max(translate::SGPR_DATA_USER as usize));
         data.extend_from_slice(user);
         data.resize(translate::SGPR_DATA_USER as usize, 0);
         for l in &plan.loads {
             let start = data.len();
-            let m = hints.borrow().len();
             data.resize(start + l.dwords as usize, 0);
-            // A load whose pointer chain does not resolve, or a word the arena does not give (not proven, a gap), is a
-            // named refusal: data the game never wrote is never used as if it did. A word a shader of the frame wrote is
-            // read as its hint and checked on the device (`Guest::word`, `resolve.rs`), never as zero.
+            // A load whose pointer chain does not resolve, or a word the arena does not give (not proven, a gap, written by a
+            // shader of the frame), is a named refusal: data the game never wrote is never used as if it did, and a word a
+            // shader wrote is never read here (the draw has no resolver of its own: `desc_gpu_written_load`).
             let base = guest.ptr(&l.ptr, user, addr).map_err(refused)?;
             let base = base + u64::from(l.offset);
-            let m_ptr = hints.borrow().len();
             for k in 0..l.dwords as usize {
                 data[start + k] = guest.word(base + 4 * k as u64).map_err(refused)?;
-            }
-            // The pointer chain's words are compared with their hints, the data words a shader wrote are copied as the device
-            // holds them (see `SeamCompute::run`).
-            let words: Vec<(Word, Option<u32>)> = hints.borrow()[m..]
-                .iter()
-                .enumerate()
-                .map(|(i, w)| (*w, (m + i >= m_ptr).then(|| (start + ((w.addr - base) / 4) as usize) as u32)))
-                .collect();
-            if !words.is_empty() {
-                gpu.push(Want { kind: Kind::Load, res: None, words, patch: Some((start as u32, l.dwords as u32)) });
             }
         }
         data.resize(translate::sgpr_data_dwords(plan) as usize, 0);
@@ -1540,10 +1497,10 @@ mod tests {
         }
     }
 
-    /// Where step 7 takes over: a scalar load word a shader of the frame wrote (the arena says so) does not refuse the
-    /// stage and is never a zero: it is the save's own word, noted as a hint for the device to check.
+    /// Where step 7 takes over: a scalar load word a shader of the frame wrote (the arena says so) is never read as the save's
+    /// word and never a zero: the stage is refused by name (a draw has no resolver of its own).
     #[test]
-    fn a_scalar_load_word_a_shader_wrote_is_its_hint_with_a_device_check() {
+    fn a_scalar_load_word_a_shader_wrote_refuses_the_stage_by_name() {
         struct Written<'a>(&'a Mem);
         impl Arena for Written<'_> {
             fn locate(&self, r: GuestRange) -> Result<crate::gpu::native_frame::issue::seam::BufRef, &'static str> {
@@ -1562,10 +1519,8 @@ mod tests {
         let (mem, registry) = (Mem::new(true), Arc::new(registered()));
         let arena = Written(&mem);
         let mut lane = lane(&registry);
-        let Ok((_, Some(s), _)) = lane.prepare_stages(&draw_regs(TABLE), &StageMem { arena: &arena, images: &NoImages, sub: None }) else { panic!("the stage prepares") };
-        let (_, one) = load_at(&s);
-        assert_eq!(s.sgpr_data[one], 0x1234, "the hint, not a zero");
-        assert!(s.gpu.iter().any(|w| w.patch.is_some() && w.words.iter().any(|(w, _)| w.addr == TABLE + 0x10 && w.hint == 0x1234)), "a device check of the word");
+        assert!(lane.prepare_stages(&draw_regs(TABLE), &StageMem { arena: &arena, images: &NoImages, sub: None }).is_err());
+        assert_eq!(lane.last_error, Some(cs_refusal::DESC_GPU_WRITTEN_LOAD));
     }
 
     /// Where it must change nothing: a block made of proven words only holds the user data, the loaded word and the

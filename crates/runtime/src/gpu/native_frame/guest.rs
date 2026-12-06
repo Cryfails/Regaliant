@@ -3,6 +3,7 @@
 //! wrote that the CPU view has not been given, or one the save does not prove is not read: it is a named refusal.
 
 use super::compute::{GuestRange, Verdict, refusal};
+use super::resolve::{Chain, Op, Src};
 use super::issue::arena::RangeSet;
 use super::issue::seam::{Arena, BufRef, Recorder, Unrun};
 use rdna::analysis::{Prov, Ptr};
@@ -38,9 +39,8 @@ impl Why {
 }
 
 /// Guest words as the walk may use them: proven by the save, and not written by a skipped command. A word a shader of
-/// the frame wrote is the device's, not the CPU's: it is refused by name, or (where `hints` is set) read as the hint
-/// the save holds, the word the CPU decodes with and the device checks before the command that stands on it
-/// (`resolve.rs`).
+/// the frame wrote is the device's, not the CPU's: `word` refuses it by name and reads nothing, and a descriptor or scalar
+/// load that stands on one is followed on the device (`chain`, `resolve.rs`).
 pub(super) struct Guest<'a> {
     pub(super) arena: &'a dyn Arena,
     /// What dispatches wrote this frame (the CPU view has not been given it).
@@ -56,9 +56,30 @@ pub(super) struct Guest<'a> {
     /// The save tool's number of the submission the dispatch is in (`Arena::submission`), for the page versions the save
     /// holds of a page the CPU rewrote between reads. None: the save gives no numbering.
     pub(super) sub: Option<u32>,
-    /// A read that stands on a descriptor: a word a shader of the frame wrote is read as the save's own word (the hint),
-    /// and noted here (guest address, hint) for the device to check. None: such a word is refused (`desc_gpu_written_load`).
-    pub(super) hints: Option<&'a std::cell::RefCell<Vec<super::resolve::Word>>>,
+}
+
+/// A 32-bit value as the CPU knows it, or the chain of pointers the device follows to it from the first word a shader wrote.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum Val {
+    Known(u32),
+    Gpu(Chain),
+}
+
+/// A 64-bit address as the CPU knows it, or the chain the device follows to it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum Addr {
+    Known(u64),
+    Gpu(Chain),
+}
+
+impl Val {
+    /// The resolver's word of a value.
+    pub(super) fn src(&self) -> Src {
+        match self {
+            Val::Known(v) => Src::Known(*v),
+            Val::Gpu(c) => Src::Chain(c.clone()),
+        }
+    }
 }
 
 /// The save hole kind whose pages the save holds versions of (`cpuv-<i>.bin`).
@@ -137,11 +158,15 @@ pub(super) fn covered(written: &[GuestRange], r: GuestRange) -> bool {
 }
 
 impl Guest<'_> {
+    /// Whether a shader of the frame wrote any byte of `[addr, addr + len)`: the CPU view does not hold what the device holds.
+    pub(super) fn gpu_written(&self, addr: u64, len: u64) -> bool {
+        self.stale.overlaps(addr, addr.saturating_add(len)) || self.arena.gpu_written(GuestRange { base: addr, len })
+    }
+
     pub(super) fn word(&self, addr: u64) -> Result<u32, Why> {
         let r = GuestRange { base: addr, len: 4 };
-        // A word a shader of the frame wrote: the CPU view holds what the save does (before the frame's writes).
-        let gpu = self.stale.overlaps(addr, addr + 4) || (self.hints.is_some() && self.arena.gpu_written(r));
-        if gpu && self.hints.is_none() {
+        // A word a shader of the frame wrote is the device's: nothing is read, whatever the save holds there.
+        if self.gpu_written(addr, 4) {
             return Err(Why::at(refusal::DESC_GPU_WRITTEN_LOAD, addr));
         }
         if self.log.is_none() {
@@ -166,16 +191,11 @@ impl Guest<'_> {
             Some(w) => w,
             None => {
                 let mut b = [0u8; 4];
-                if gpu { self.arena.read_stale(r, &mut b) } else { self.arena.read(r, &mut b) }.map_err(|n| Why::at(n, addr))?;
+                self.arena.read(r, &mut b).map_err(|n| Why::at(n, addr))?;
                 u32::from_le_bytes(b)
             }
         };
         self.note_read(addr);
-        if gpu {
-            if let Some(h) = self.hints {
-                h.borrow_mut().push(super::resolve::Word { addr, hint: value });
-            }
-        }
         Ok(value)
     }
 
@@ -212,6 +232,61 @@ impl Guest<'_> {
             Prov::PtrLo(ptr, b) => Ok((self.ptr(ptr, user, code_base)? + *b as u64) as u32),
             Prov::PtrHi(ptr, b) => Ok(((self.ptr(ptr, user, code_base)? + *b as u64) >> 32) as u32),
             Prov::Unknown | Prov::Table(..) => Err(Why::new(refusal::DESC_UNRESOLVED)),
+        }
+    }
+
+    /// `ptr`, or the chain the device follows to it when a pointer on the way is a word a shader of the frame wrote. The known
+    /// prefix is read through the arena as ever (`word`); from the first GPU-written pointer on nothing is read.
+    pub(super) fn chain_ptr(&self, p: &Ptr, user: &[u32], code_base: u64) -> Result<Addr, Why> {
+        match p {
+            Ptr::User(_) | Ptr::Pc(_) => self.ptr(p, user, code_base).map(Addr::Known),
+            Ptr::Mem(inner, off) => match self.chain_ptr(inner, user, code_base)? {
+                Addr::Known(a) => {
+                    let at = a + *off as u64;
+                    if self.gpu_written(at, 8) {
+                        return Ok(Addr::Gpu(Chain { base: a, ops: vec![Op::Deref64(*off)] }));
+                    }
+                    Ok(Addr::Known(self.word(at)? as u64 | (self.word(at + 4)? as u64) << 32))
+                }
+                Addr::Gpu(mut c) => {
+                    c.ops.push(Op::Deref64(*off));
+                    Ok(Addr::Gpu(c))
+                }
+            },
+        }
+    }
+
+    /// `prov`, or the chain the device follows to the value (see `chain_ptr`).
+    pub(super) fn chain_prov(&self, p: &Prov, user: &[u32], code_base: u64) -> Result<Val, Why> {
+        match p {
+            Prov::User(_) | Prov::Const(_) | Prov::Unknown | Prov::Table(..) => self.prov(p, user, code_base).map(Val::Known),
+            Prov::Mem(ptr, off) => match self.chain_ptr(ptr, user, code_base)? {
+                Addr::Known(a) => {
+                    let at = a + *off as u64;
+                    if self.gpu_written(at, 4) {
+                        return Ok(Val::Gpu(Chain { base: a, ops: vec![Op::Deref32(*off)] }));
+                    }
+                    Ok(Val::Known(self.word(at)?))
+                }
+                Addr::Gpu(mut c) => {
+                    c.ops.push(Op::Deref32(*off));
+                    Ok(Val::Gpu(c))
+                }
+            },
+            Prov::PtrLo(ptr, b) => Ok(match self.chain_ptr(ptr, user, code_base)? {
+                Addr::Known(a) => Val::Known((a + *b as u64) as u32),
+                Addr::Gpu(mut c) => {
+                    c.ops.push(Op::Lo(*b));
+                    Val::Gpu(c)
+                }
+            }),
+            Prov::PtrHi(ptr, b) => Ok(match self.chain_ptr(ptr, user, code_base)? {
+                Addr::Known(a) => Val::Known(((a + *b as u64) >> 32) as u32),
+                Addr::Gpu(mut c) => {
+                    c.ops.push(Op::Hi(*b));
+                    Val::Gpu(c)
+                }
+            }),
         }
     }
 }

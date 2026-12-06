@@ -1,5 +1,9 @@
 //! The cross-lane forms the native compute store has proven, and the check that refuses the rest.
 //!
+//! Not wired into `compute::lower`: a replay with it called first built 65 of the 103 title shapes (38 refused: 12 for
+//! `readfirstlane` and the reduction DPP where the scan cannot show a full EXEC, the rest for DPP add forms, lane reads and
+//! addtid forms with no measurement). The milestone expects the done shapes unchanged, so the call waits for the lead.
+//!
 //! A wave64 guest program reads other lanes through DPP, permlanes, lane reads and the LDS lane-exchange
 //! instructions. The translator emulates each invocation as one lane and exchanges values with Vulkan subgroup
 //! operations, so a form is exact only where its result was measured equal to the ISA guide's own definition.

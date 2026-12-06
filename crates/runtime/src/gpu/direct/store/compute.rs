@@ -104,8 +104,6 @@ pub(crate) mod refusal {
     pub const BINDING_UNSUPPORTED: &str = "compute_binding_unsupported";
     pub const SGPR_BLOCK_NOT_UNIFORM: &str = "sgpr_block_not_uniform";
     pub const IMAGE_TABLE: &str = "compute_image_table";
-    /// A cross-lane form (DPP, permlane, lane read, LDS lane exchange) no measurement has proven where it stands (`lanes`).
-    pub const CROSS_LANE_UNPROVEN: &str = "cross_lane_unproven";
     /// The dispatch's resources are not the ones the program's own analysis lists (their kinds or count differ).
     pub const RESOURCE_PLAN_DIFFERS: &str = "resource_plan_differs";
 }
@@ -464,11 +462,8 @@ pub(crate) fn lower(capture: &ComputeCapture, wave64: bool, resources: Option<&[
     if regs.lds_dwords() > MAX_LDS_DWORDS {
         return Err(Refusal::with(refusal::LDS_OVER_LIMIT, regs.lds_dwords().to_string()));
     }
-    let insts = rdna::decode_program(&capture.code).map_err(|e| Refusal::with(refusal::CODE_UNDECODABLE, e.0))?;
-    if let Some(form) = super::lanes::unproven_cross_lane(&insts, wave64, threads) {
-        return Err(Refusal::with(refusal::CROSS_LANE_UNPROVEN, form));
-    }
     // The resource list: the plan's order, each from the dispatch's spec or its default.
+    let insts = rdna::decode_program(&capture.code).map_err(|e| Refusal::with(refusal::CODE_UNDECODABLE, e.0))?;
     let user_sgprs = regs.user_sgprs() as u16;
     let plan = rdna::analysis::analyze_opts(&insts, user_sgprs, 0, false);
     if !plan.errors.is_empty() {

@@ -5,11 +5,9 @@
 //! it reaches a wait whose word is not yet written; the baton then goes to the next queue in the trace's order that
 //! can go on. A queue can go on when it never ran yet, or when anything was written or recorded since it blocked.
 //!
-//! The reader's own wait loop is the yield point (`Host::pause`). Before it polls a word that a shader or a draw
-//! wrote (the recorder's [`Written`] set), the host submits what is recorded, waits for the fence and reads the word
-//! back from the arena; so a wait on a shader-written word is met as soon as the recorded work has produced it. A
-//! queue whose wait cannot be met and that no other queue can help stops by name (`wait_word_unfound`, the word's
-//! address); the other queues go on.
+//! The reader's own wait loop is the yield point (`Host::pause`). A reader that needs a shader-written word from
+//! the CPU view reports a hole. A queue whose wait cannot be met and that no other queue can help stops by name
+//! (`wait_word_unfound`, the word's address); the other queues go on.
 //!
 //! What the reader writes to guest memory (WRITE_DATA, COPY_DATA, DMA_DATA, labels) goes to the CPU view at once and,
 //! at its packet, into the recorder: runs of adjacent dwords are one write. Rendering is closed before it.
@@ -357,26 +355,6 @@ impl Shared {
         parking_lot::MutexGuard::map(self.world.lock(), |g| &mut g.0)
     }
 
-    /// A read of guest memory: if a shader or draw wrote the range, the recorded work is submitted and the words are
-    /// read back from the device into the CPU view first.
-    fn sync_read(&self, a: u64, len: u64) {
-        if !self.written.overlaps(a, a + len) {
-            return;
-        }
-        let mut w = self.world();
-        w.flush_pending();
-        w.close_draw();
-        let mut bytes = vec![0u8; len as usize];
-        let got = w.arena.locate(GuestRange { base: a, len }).and_then(|b| w.rec.read_back(b, &mut bytes));
-        match got {
-            Ok(()) => {
-                for (i, d) in bytes.chunks_exact(4).enumerate() {
-                    self.host.wr32(a + 4 * i as u64, u32::from_le_bytes([d[0], d[1], d[2], d[3]]));
-                }
-            }
-            Err(n) => w.holes.hole(Hole::new(n, a)),
-        }
-    }
 }
 
 /// The value out of its `Arc`, when nothing else holds it.
@@ -409,11 +387,8 @@ impl Host for QueueHost {
         self.sh.host.valid(a, len)
     }
 
-    /// As `rd32` for each dword: a range a shader or draw wrote is read back into the CPU view first, then the file
-    /// host gives the dwords in place (None when it cannot: the reader then reads dword by dword).
     fn view(&self, a: u64, dwords: u64) -> Option<Words> {
         self.last_read.store(a, Ordering::Relaxed);
-        self.sh.sync_read(a, dwords.checked_mul(4)?);
         self.sh.host.view(a, dwords)
     }
 
@@ -421,15 +396,21 @@ impl Host for QueueHost {
         self.sh.host.mapped(a, len)
     }
 
+    fn check_read(&self, a: u64, len: u64, name: &'static str) -> bool {
+        if self.sh.written.overlaps(a, a.saturating_add(len)) {
+            self.sh.world().holes.hole(Hole::new(name, a));
+            return false;
+        }
+        true
+    }
+
     fn rd32(&self, a: u64) -> u32 {
         self.last_read.store(a, Ordering::Relaxed);
-        self.sh.sync_read(a, 4);
         self.sh.host.rd32(a)
     }
 
     fn rd64(&self, a: u64) -> u64 {
         self.last_read.store(a, Ordering::Relaxed);
-        self.sh.sync_read(a, 8);
         self.sh.host.rd64(a)
     }
 

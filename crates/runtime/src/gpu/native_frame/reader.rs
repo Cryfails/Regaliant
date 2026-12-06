@@ -85,10 +85,14 @@ struct Fetched {
 }
 
 impl Fetched {
+    fn copies(host: &dyn Host, base: u64, size: u32, whole: bool) -> bool {
+        size > 0 && (size <= FETCH_DWORDS || whole) && host.valid(base, 4 * size as u64)
+    }
+
     /// `whole`: copy any size (a traced window).
     fn new(host: &dyn Host, base: u64, size: u32, whole: bool) -> Fetched {
         let n = size as usize;
-        let copy = size > 0 && (size <= FETCH_DWORDS || whole) && host.valid(base, 4 * n as u64);
+        let copy = Self::copies(host, base, size, whole);
         // One view of the whole buffer when the host can give it (one copy); else dword by dword (a hole is named there).
         let words = match copy.then(|| host.view(base, n as u64)).flatten() {
             Some(v) => v.to_vec(),
@@ -320,6 +324,10 @@ impl Reader {
         let tracing = self.trace.as_ref().is_some_and(|t| t.active());
         let mut cur = addr;
         let mut end = addr + 4 * size as u64;
+        if Fetched::copies(&*host, addr, size, tracing) && !self.before_cpu_read(addr, 4 * size as u64) {
+            self.depth -= 1;
+            return;
+        }
         let mut f = Fetched::new(&*host, addr, size, tracing);
         // The trace's copy of the buffer (a REWIND moves the walk to live memory; the copy stays).
         let mut rec = tracing.then(|| f.clone());
@@ -341,6 +349,10 @@ impl Reader {
             }
             if !host.valid(cur, 4) {
                 self.stop(name::STOP_POINTER_OUTSIDE_MEMORY, cur);
+                break;
+            }
+            let fetched_end = f.base + 4 * f.words.len() as u64;
+            if (cur < f.base || cur >= fetched_end) && !self.before_cpu_read(cur, 4) {
                 break;
             }
             let h = f.rd(&*host, cur);
@@ -383,6 +395,10 @@ impl Reader {
             let at = cur;
             // A packet of a buffer read as it executes: its payload read in place when the host gives it as one view
             // (every handler takes its arguments before it waits, so no copy is needed).
+            let read_from = (cur + 4).max(fetched_end);
+            if read_from < next && !self.before_cpu_read(read_from, next - read_from) {
+                break;
+            }
             let view = if f.words.is_empty() { host.view(cur + 4, n) } else { None };
             let flow = if let Some(v) = view {
                 let p = |i: u64| if (i as usize) < v.len() { v.get(i as usize) } else { f.rd(&*host, at + 4 * (1 + i)) };
@@ -416,6 +432,9 @@ impl Reader {
                     cur = a;
                     end = a + 4 * s as u64;
                     extent = end;
+                    if Fetched::copies(&*host, a, s, tracing) && !self.before_cpu_read(a, 4 * s as u64) {
+                        break;
+                    }
                     f = Fetched::new(&*host, a, s, tracing);
                     rec = tracing.then(|| f.clone());
                     rec_kind = 1;
@@ -508,8 +527,13 @@ impl Reader {
                 let skip = p(3) & 0x3FFF;
                 if !self.host.mapped(a, 4) {
                     self.skips.note(name::COND_EXEC_UNREADABLE);
-                } else if self.host.rd32(a) == 0 {
-                    return Flow::Skip(skip);
+                } else {
+                    if !self.before_cpu_read(a, 4) {
+                        return Flow::Stop;
+                    }
+                    if self.host.rd32(a) == 0 {
+                        return Flow::Skip(skip);
+                    }
                 }
             }
             op::INDIRECT_BUFFER => {
@@ -523,9 +547,15 @@ impl Reader {
             }
             op::REWIND => {
                 // The parser stalls until the CPU marks the packet valid.
-                if p(0) & (1 << 31) == 0 && !self.wait_rewind_valid(at) {
-                    self.stop(name::STOP_REWIND_NEVER_VALID, at);
-                    return Flow::Stop;
+                if p(0) & (1 << 31) == 0 {
+                    match self.wait_rewind_valid(at) {
+                        Some(true) => {}
+                        Some(false) => {
+                            self.stop(name::STOP_REWIND_NEVER_VALID, at);
+                            return Flow::Stop;
+                        }
+                        None => return Flow::Stop,
+                    }
                 }
             }
             _ => self.skips.note_detail(name::UNKNOWN_OP_PREFIX, opcode),
@@ -661,6 +691,9 @@ impl Reader {
             self.skips.note(name::LOAD_PAIRS_UNREADABLE);
             return;
         }
+        if !self.before_cpu_read(a, 8 * n as u64) {
+            return;
+        }
         // The whole table in one pass into the register array (the one `mapped` check is above).
         if let Some(t) = self.host.view(a, 2 * n as u64) {
             let arr = self.regs.array_mut(space);
@@ -718,6 +751,9 @@ impl Reader {
                 let readable = self.host.mapped(cmp, 8);
                 if !readable {
                     self.skips.note(name::BRANCH_CONDITION_UNREADABLE);
+                }
+                if readable && !self.before_cpu_read(cmp, 8) {
+                    return Flow::Stop;
                 }
                 let pass = readable && compare((ctl >> 8) & 7, self.host.rd64(cmp) & mask, reference & mask);
                 let (lo, hi, s) = if pass { (a(7), a(8), a(9)) } else { (a(10), a(11), a(12)) };

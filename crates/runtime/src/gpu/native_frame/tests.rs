@@ -198,13 +198,13 @@ fn native_frame_wait_on_a_label_written_earlier_in_the_stream_passes() {
     rig.run(&stream);
     assert_eq!(rig.counts().waits, 1);
     assert_eq!(rig.counts().draws, 1, "the walk went on past the wait");
-    assert_eq!(rig.skip(name::WAIT_TIMEOUT) + rig.skip(name::WAIT_SHADER_WORD), 0);
+    assert_eq!(rig.skip(name::WAIT_TIMEOUT) + rig.skip(name::WAIT_WORD_NO_WRITER), 0);
     // A 64-bit wait on a RELEASE_MEM label.
     let l2 = label + 0x40;
     let wide = pkt(op::WAIT_REG_MEM64, &[(1 << 4) | 5, lo(l2), hi(l2), 0x1234, 0, 0xFFFF_FFFF, 0, 10]);
     rig.run(&cat(&[release(l2, 0x1234, 2, 0, 0), wide]));
     assert_eq!(rig.counts().waits, 2);
-    assert_eq!(rig.skip(name::WAIT_TIMEOUT) + rig.skip(name::WAIT_SHADER_WORD), 0);
+    assert_eq!(rig.skip(name::WAIT_TIMEOUT) + rig.skip(name::WAIT_WORD_NO_WRITER), 0);
 }
 
 #[test]
@@ -216,7 +216,7 @@ fn native_frame_wait_that_does_not_pass_is_refused_by_name() {
     let stream = cat(&[write_label(known, 1), wait_eq(known, 2), wait_eq(never, 9), pkt(op::DRAW_INDEX_AUTO, &[3, 0])]);
     rig.run(&stream);
     assert_eq!(rig.skip(name::WAIT_TIMEOUT), 1, "a word a reader queue wrote");
-    assert_eq!(rig.skip(name::WAIT_SHADER_WORD), 1, "a word no reader queue wrote");
+    assert_eq!(rig.skip(name::WAIT_WORD_NO_WRITER), 1, "a word no reader queue wrote");
     assert_eq!(rig.counts().draws, 1, "the frame goes on");
     assert_eq!(rig.counts().waits, 2);
     assert!(rig.reader.stops.is_empty());
@@ -234,7 +234,7 @@ fn native_frame_wait_passes_when_another_thread_writes_the_label() {
     });
     rig.run(&cat(&[wait_eq(label, 77)]));
     writer.join().unwrap();
-    assert_eq!(rig.skip(name::WAIT_TIMEOUT) + rig.skip(name::WAIT_SHADER_WORD), 0);
+    assert_eq!(rig.skip(name::WAIT_TIMEOUT) + rig.skip(name::WAIT_WORD_NO_WRITER), 0);
     assert!(rig.counts().wait_ns > 0);
 }
 

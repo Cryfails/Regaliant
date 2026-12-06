@@ -1432,8 +1432,7 @@ impl ImageStore for NativeImages {
 
     fn carry_note(&self) -> Option<String> {
         let (t, n) = (self.touches, self.touches_native);
-        let table = super::bindless::note().map(|n| format!("; {n}")).unwrap_or_default();
-        Some(format!("surfaces of earlier frames met: kept {} (native-made {}), kept named {} (native-made {}), replaced {} (native-made {}){table}", t[0], n[0], t[1], n[1], t[2], n[2]))
+        Some(format!("surfaces of earlier frames met: kept {} (native-made {}), kept named {} (native-made {}), replaced {} (native-made {})", t[0], n[0], t[1], n[1], t[2], n[2]))
     }
 
     fn begin_frame(&mut self, f: &FrameStart) {

@@ -285,6 +285,10 @@ impl Session {
             }
         }
         let _ = writeln!(txt, "# draws {}: {}; dispatches {}: {}", draws.total(), tally_text(&draws), dispatches.total(), tally_text(&dispatches));
+        // A run with bindless programs (`m1-store/bindless-*`) says what its table holds; any other run has no such line.
+        if let Some(note) = super::bindless::note() {
+            let _ = writeln!(txt, "# {note}");
+        }
         let why: Vec<String> = unrun.why.iter().map(|(n, c)| format!("{n} {c}")).collect();
         let _ = writeln!(txt, "# unrun: {} commands with unknown ranges ({}; the first: {}); noted buffer ranges {}, image ranges {}", unrun.unknown, why.join(", "), unrun.first.unwrap_or("-"), unrun.ranges.len(), unrun.images.len());
         let _ = writeln!(txt, "# recorder: {submits} submits, {barriers} buffer barriers; whole issue {ms:.0} ms");

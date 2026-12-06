@@ -720,6 +720,22 @@ fn a_store_to_an_image_without_the_early_tests_needs_tests_that_cannot_reject() 
 }
 
 #[test]
+fn a_store_to_an_image_with_early_tests_and_a_depth_or_stencil_export_is_refused() {
+    // The translation drops the early tests for a depth export: the stored order is not the one asked for.
+    for export in [1u32, 2, 4] {
+        let mut r = storing_rig(true);
+        let mut regs = regs_with(0x10d0980000);
+        set(&mut regs, 0x2880C, (1 << 12) | export);
+        assert_eq!(r.auto(&regs), Verdict::Skip(refusal::PS_EARLY_TESTS_DEPTH_EXPORT), "export {export}");
+    }
+    // Must change nothing: no export bit, early tests on, still draws.
+    let mut r = storing_rig(true);
+    let mut regs = regs_with(0x10d0980000);
+    set(&mut regs, 0x2880C, 1 << 12);
+    assert_eq!(r.auto(&regs), Verdict::Done);
+}
+
+#[test]
 fn a_storage_image_the_store_did_not_name_or_a_vertex_stage_one_or_a_read_only_one_is_refused() {
     let mut r = storing_rig(true);
     let mut p = (*program(vec![], true)).clone();

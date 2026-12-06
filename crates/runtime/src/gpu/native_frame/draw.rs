@@ -101,6 +101,10 @@ pub mod refusal {
     pub const PS_STORE_TEST_ORDER: &str = "ps_image_store_test_order_unproven";
     /// The draw's DEPTH_BEFORE_SHADER is not what the stored pixel stage was built with.
     pub const PS_EARLY_TESTS_DIFFER: &str = "ps_early_tests_differ_from_store";
+    /// The draw asks for early tests and the pixel stage exports depth or stencil (DB_SHADER_CONTROL bits 0 to 2): the
+    /// translation drops the early tests for a depth export (`translate/mod.rs`, Fragment `execution_mode`), so the stored
+    /// order is not the one the draw asked for. Refused, not assumed.
+    pub const PS_EARLY_TESTS_DEPTH_EXPORT: &str = "ps_early_tests_with_depth_or_stencil_export_unproven";
     /// A storage image of a stage the lane has no form for (only the pixel stage's are bound).
     pub const STORAGE_IMAGE_VERTEX: &str = "binding_kind_unsupported:storage_image_vertex";
     /// A storage image that is also a target or sampled in the same draw.
@@ -856,6 +860,9 @@ impl DrawLane {
             if early != program.ps_early_tests {
                 return Err(refusal::PS_EARLY_TESTS_DIFFER);
             }
+            if early && targets::ctx(regs, 0x2880C) & 7 != 0 {
+                return Err(refusal::PS_EARLY_TESTS_DEPTH_EXPORT);
+            }
             let dctl = targets::ctx(regs, 0x28800);
             let may_reject = dctl & 1 != 0 || dctl & (1 << 3) != 0 || (dctl & 2 != 0 && (dctl >> 4) & 7 != 7);
             if !early && may_reject {
@@ -1159,6 +1166,8 @@ impl DrawConsumer for DrawLane {
 
     /// Reads the frame's watchdog slots back once. A slot whose first dword is not 0 holds a stopped loop: the
     /// translation counts each stopped invocation there and stores its program address (`LOOP_LIMIT`'s record).
+    /// The draw itself already returned `Done`: a tripped loop is done with a loud hole, so a draw counted done is not
+    /// a proof that its output is right.
     fn frame_end(&mut self, cx: &mut Ctx<'_>) {
         self.end_group();
         let Some(buffer) = self.wd.buffer.filter(|_| !self.wd.slots.is_empty()) else { return };

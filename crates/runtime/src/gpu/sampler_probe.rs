@@ -7,6 +7,7 @@
 //! Layout and helpers follow `rl_probe.rs` of branch rperf-m1-rlprobe (Regaliant-s2rep, 2730f4c6).
 #![allow(clippy::all)]
 
+use crate::gpu::native_pass::direct::work::{DeviceWork, Site};
 use ash::vk;
 use rspirv::binary::Assemble;
 use rspirv::dr::{Builder, Operand};
@@ -538,10 +539,10 @@ unsafe fn run() -> R<()> {
     let sls = [sl0, sl1];
     let pl = ve(dev.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&sls).push_constant_ranges(&pcr), None), "pipeline layout")?;
     let code = build_shader(ns);
-    let sm = ve(dev.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None), "shader module")?;
+    let sm = ve(dev.work_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None, Site::Test), "shader module")?;
     let stage = vk::PipelineShaderStageCreateInfo::default().stage(stages).module(sm).name(c"main");
     let ci = [vk::ComputePipelineCreateInfo::default().flags(vk::PipelineCreateFlags::DESCRIPTOR_BUFFER_EXT).stage(stage).layout(pl)];
-    let pipe = dev.create_compute_pipelines(vk::PipelineCache::null(), &ci, None).map_err(|(_, e)| format!("create_compute_pipelines: {e:?}"))?[0];
+    let pipe = dev.work_compute_pipelines(vk::PipelineCache::null(), &ci, None, Site::Test).map_err(|(_, e)| format!("create_compute_pipelines: {e:?}"))?[0];
     dev.destroy_shader_module(sm, None);
     let size0 = align_up(cx.db.get_descriptor_set_layout_size(sl0), cx.desc_align);
     let off_img = cx.db.get_descriptor_set_layout_binding_offset(sl0, 0);

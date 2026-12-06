@@ -1017,3 +1017,385 @@ impl Ctx {
 fn align_up(v: u64, a: u64) -> u64 {
     (v + a - 1) / a * a
 }
+
+// ------------------------------------------------------------------------------------------------------------
+// Exact-emulation job runner (test only). `SPE_JOB=<dir> cargo test --release -p dsport sampler_exact_job -- --ignored --nocapture`
+// reads `<dir>/job.txt`:
+//   tex <id> <fmt> <w> <h> <layers> <mips> <datafile>      fmt: r32f | rgba8srgb | rgba8unorm | rgba16f; the data file holds every mip
+//                                                           (mip-major, layer-major, row-major) as raw texel bytes
+//   dispatch <tex id> <s0> <s1> <s2> <s3> <qfile> <ofile>   raw S# words in hex; <qfile> holds records of 12 u32:
+//                                                           [u, v, layer, mode, lod, dxx, dxy, dyx, dyy, level, 0, 0] (f32 bits; mode 0 sample
+//                                                           with explicit lod, 1 sample with gradients, 2 fetch with the raw bits of u, v, layer as
+//                                                           integers and `level` as the mip); <ofile> is created (never overwritten) with 4 u32
+//                                                           per record: the f32 bits of the result.
+// Every sampler is the raw words in the sampler descriptor buffer; the image descriptor is the driver's own (vkGetDescriptorEXT).
+mod exact {
+    use super::*;
+
+    const GROUP: u32 = 64;
+    const CHUNK: usize = 1 << 21;
+
+    fn build(sample_only: bool) -> Vec<u32> {
+        let _ = sample_only;
+        let mut b = Builder::new();
+        b.set_version(1, 3);
+        b.capability(spirv::Capability::Shader);
+        b.memory_model(spirv::AddressingModel::Logical, spirv::MemoryModel::GLSL450);
+        let t_void = b.type_void();
+        let t_fn = b.type_function(t_void, []);
+        let t_bool = b.type_bool();
+        let t_u32 = b.type_int(32, 0);
+        let t_i32 = b.type_int(32, 1);
+        let t_f32 = b.type_float(32, None);
+        let t_v2f = b.type_vector(t_f32, 2);
+        let t_v3f = b.type_vector(t_f32, 3);
+        let t_v4f = b.type_vector(t_f32, 4);
+        let t_v3i = b.type_vector(t_i32, 3);
+        let t_v3u = b.type_vector(t_u32, 3);
+        let t_img = b.type_image(t_f32, spirv::Dim::Dim2D, 2, 1, 0, 1, spirv::ImageFormat::Unknown, None);
+        let t_smp = b.type_sampler();
+        let t_simg = b.type_sampled_image(t_img);
+        let cu = |b: &mut Builder, v: u32| b.constant_bit32(t_u32, v);
+        let c_one = cu(&mut b, 1);
+        let t_p_img = b.type_pointer(None, spirv::StorageClass::UniformConstant, t_img);
+        let t_p_smp = b.type_pointer(None, spirv::StorageClass::UniformConstant, t_smp);
+        let _ = c_one;
+        let v_img = b.variable(t_p_img, None, spirv::StorageClass::UniformConstant, None);
+        let v_smp = b.variable(t_p_smp, None, spirv::StorageClass::UniformConstant, None);
+        let lit = |v: u32| [Operand::LiteralBit32(v)];
+        b.decorate(v_img, spirv::Decoration::DescriptorSet, lit(0));
+        b.decorate(v_img, spirv::Decoration::Binding, lit(0));
+        b.decorate(v_smp, spirv::Decoration::DescriptorSet, lit(1));
+        b.decorate(v_smp, spirv::Decoration::Binding, lit(0));
+        let t_rt = b.type_runtime_array(t_u32);
+        b.decorate(t_rt, spirv::Decoration::ArrayStride, lit(4));
+        let t_buf = b.type_struct([t_rt]);
+        b.decorate(t_buf, spirv::Decoration::Block, []);
+        b.member_decorate(t_buf, 0, spirv::Decoration::Offset, lit(0));
+        let t_p_buf = b.type_pointer(None, spirv::StorageClass::StorageBuffer, t_buf);
+        let t_p_sb_u32 = b.type_pointer(None, spirv::StorageClass::StorageBuffer, t_u32);
+        let v_in = b.variable(t_p_buf, None, spirv::StorageClass::StorageBuffer, None);
+        b.decorate(v_in, spirv::Decoration::DescriptorSet, lit(0));
+        b.decorate(v_in, spirv::Decoration::Binding, lit(1));
+        let v_out = b.variable(t_p_buf, None, spirv::StorageClass::StorageBuffer, None);
+        b.decorate(v_out, spirv::Decoration::DescriptorSet, lit(0));
+        b.decorate(v_out, spirv::Decoration::Binding, lit(2));
+        let t_pc = b.type_struct([t_u32, t_u32]);
+        b.decorate(t_pc, spirv::Decoration::Block, []);
+        b.member_decorate(t_pc, 0, spirv::Decoration::Offset, lit(0));
+        b.member_decorate(t_pc, 1, spirv::Decoration::Offset, lit(4));
+        let t_p_pc = b.type_pointer(None, spirv::StorageClass::PushConstant, t_pc);
+        let t_p_pc_u32 = b.type_pointer(None, spirv::StorageClass::PushConstant, t_u32);
+        let v_pc = b.variable(t_p_pc, None, spirv::StorageClass::PushConstant, None);
+        let t_p_in_v3u = b.type_pointer(None, spirv::StorageClass::Input, t_v3u);
+        let v_lid = b.variable(t_p_in_v3u, None, spirv::StorageClass::Input, None);
+        let v_wid = b.variable(t_p_in_v3u, None, spirv::StorageClass::Input, None);
+        b.decorate(v_lid, spirv::Decoration::BuiltIn, [Operand::BuiltIn(spirv::BuiltIn::LocalInvocationId)]);
+        b.decorate(v_wid, spirv::Decoration::BuiltIn, [Operand::BuiltIn(spirv::BuiltIn::WorkgroupId)]);
+        let k: Vec<u32> = (0..13u32).map(|i| cu(&mut b, i)).collect();
+        let c_group = cu(&mut b, GROUP);
+
+        let f = b.begin_function(t_void, None, spirv::FunctionControl::NONE, t_fn).unwrap();
+        b.begin_block(None).unwrap();
+        let lid = b.load(t_v3u, None, v_lid, None, []).unwrap();
+        let wid = b.load(t_v3u, None, v_wid, None, []).unwrap();
+        let lx = b.composite_extract(t_u32, None, lid, [0]).unwrap();
+        let wx = b.composite_extract(t_u32, None, wid, [0]).unwrap();
+        let p0 = b.access_chain(t_p_pc_u32, None, v_pc, [k[0]]).unwrap();
+        let base = b.load(t_u32, None, p0, None, []).unwrap();
+        let p1 = b.access_chain(t_p_pc_u32, None, v_pc, [k[1]]).unwrap();
+        let count = b.load(t_u32, None, p1, None, []).unwrap();
+        let g = b.i_mul(t_u32, None, wx, c_group).unwrap();
+        let g = b.i_add(t_u32, None, g, lx).unwrap();
+        let live = b.u_less_than(t_bool, None, g, count).unwrap();
+        let l_body = b.id();
+        let l_end = b.id();
+        b.selection_merge(l_end, spirv::SelectionControl::NONE).unwrap();
+        b.branch_conditional(live, l_body, l_end, []).unwrap();
+        b.begin_block(Some(l_body)).unwrap();
+        let q = b.i_add(t_u32, None, g, base).unwrap();
+        let c12 = cu(&mut b, 12);
+        let c4 = cu(&mut b, 4);
+        let rec = b.i_mul(t_u32, None, q, c12).unwrap();
+        let rd = |b: &mut Builder, i: usize| -> u32 {
+            let ci = cu(b, i as u32);
+            let ix = b.i_add(t_u32, None, rec, ci).unwrap();
+            let p = b.access_chain(t_p_sb_u32, None, v_in, [k[0], ix]).unwrap();
+            b.load(t_u32, None, p, None, []).unwrap()
+        };
+        let rf = |b: &mut Builder, i: usize| -> u32 {
+            let w = rd(b, i);
+            b.bitcast(t_f32, None, w).unwrap()
+        };
+        let u = rf(&mut b, 0);
+        let v = rf(&mut b, 1);
+        let ly = rf(&mut b, 2);
+        let mode = rd(&mut b, 3);
+        let lod = rf(&mut b, 4);
+        let dxx = rf(&mut b, 5);
+        let dxy = rf(&mut b, 6);
+        let dyx = rf(&mut b, 7);
+        let dyy = rf(&mut b, 8);
+        let lvl = rd(&mut b, 9);
+        let ui = rd(&mut b, 0);
+        let vi = rd(&mut b, 1);
+        let li = rd(&mut b, 2);
+        let coord = b.composite_construct(t_v3f, None, [u, v, ly]).unwrap();
+        let icoord = {
+            let a = b.bitcast(t_i32, None, ui).unwrap();
+            let bb = b.bitcast(t_i32, None, vi).unwrap();
+            let c = b.bitcast(t_i32, None, li).unwrap();
+            b.composite_construct(t_v3i, None, [a, bb, c]).unwrap()
+        };
+        let lvl_i = b.bitcast(t_i32, None, lvl).unwrap();
+        let dx = b.composite_construct(t_v2f, None, [dxx, dxy]).unwrap();
+        let dy = b.composite_construct(t_v2f, None, [dyx, dyy]).unwrap();
+        let obase = b.i_mul(t_u32, None, q, c4).unwrap();
+        let store4 = |b: &mut Builder, res: u32| {
+            for c in 0..4u32 {
+                let e = b.composite_extract(t_f32, None, res, [c]).unwrap();
+                let e = b.bitcast(t_u32, None, e).unwrap();
+                let idx = b.i_add(t_u32, None, obase, k[c as usize]).unwrap();
+                let p = b.access_chain(t_p_sb_u32, None, v_out, [k[0], idx]).unwrap();
+                b.store(p, e, None, []).unwrap();
+            }
+        };
+        let is0 = b.i_equal(t_bool, None, mode, k[0]).unwrap();
+        let is1 = b.i_equal(t_bool, None, mode, k[1]).unwrap();
+        let (l_a, l_else, l_b, l_c, l_minner, l_mouter) = (b.id(), b.id(), b.id(), b.id(), b.id(), b.id());
+        b.selection_merge(l_mouter, spirv::SelectionControl::NONE).unwrap();
+        b.branch_conditional(is0, l_a, l_else, []).unwrap();
+        b.begin_block(Some(l_a)).unwrap();
+        {
+            let im = b.load(t_img, None, v_img, None, []).unwrap();
+            let sm = b.load(t_smp, None, v_smp, None, []).unwrap();
+            let si = b.sampled_image(t_simg, None, im, sm).unwrap();
+            let res = b.image_sample_explicit_lod(t_v4f, None, si, coord, spirv::ImageOperands::LOD, [Operand::IdRef(lod)]).unwrap();
+            store4(&mut b, res);
+            b.branch(l_mouter).unwrap();
+        }
+        b.begin_block(Some(l_else)).unwrap();
+        b.selection_merge(l_minner, spirv::SelectionControl::NONE).unwrap();
+        b.branch_conditional(is1, l_b, l_c, []).unwrap();
+        b.begin_block(Some(l_b)).unwrap();
+        {
+            let im = b.load(t_img, None, v_img, None, []).unwrap();
+            let sm = b.load(t_smp, None, v_smp, None, []).unwrap();
+            let si = b.sampled_image(t_simg, None, im, sm).unwrap();
+            let res = b.image_sample_explicit_lod(t_v4f, None, si, coord, spirv::ImageOperands::GRAD, [Operand::IdRef(dx), Operand::IdRef(dy)]).unwrap();
+            store4(&mut b, res);
+            b.branch(l_minner).unwrap();
+        }
+        b.begin_block(Some(l_c)).unwrap();
+        {
+            let im = b.load(t_img, None, v_img, None, []).unwrap();
+            let res = b.image_fetch(t_v4f, None, im, icoord, Some(spirv::ImageOperands::LOD), [Operand::IdRef(lvl_i)]).unwrap();
+            store4(&mut b, res);
+            b.branch(l_minner).unwrap();
+        }
+        b.begin_block(Some(l_minner)).unwrap();
+        b.branch(l_mouter).unwrap();
+        b.begin_block(Some(l_mouter)).unwrap();
+        b.branch(l_end).unwrap();
+        b.begin_block(Some(l_end)).unwrap();
+        b.ret().unwrap();
+        b.end_function().unwrap();
+        b.entry_point(spirv::ExecutionModel::GLCompute, f, "main", [v_lid, v_wid, v_img, v_smp, v_in, v_out, v_pc]);
+        b.execution_mode(f, spirv::ExecutionMode::LocalSize, [GROUP, 1, 1]);
+        b.module().assemble()
+    }
+
+    struct TexDef {
+        fmt: vk::Format,
+        w: u32,
+        h: u32,
+        layers: u32,
+        mips: u32,
+        texel: usize,
+        data: Vec<u8>,
+    }
+
+    pub(super) unsafe fn job(dir: &std::path::Path) -> R<()> {
+        let text = std::fs::read_to_string(dir.join("job.txt")).map_err(|e| format!("job.txt: {e}"))?;
+        let cx = Ctx::new()?;
+        println!("{}", cx.info);
+        let dev = &cx.dev;
+        let stages = vk::ShaderStageFlags::COMPUTE;
+        let l0 = [
+            vk::DescriptorSetLayoutBinding::default().binding(0).descriptor_type(vk::DescriptorType::SAMPLED_IMAGE).descriptor_count(1).stage_flags(stages),
+            vk::DescriptorSetLayoutBinding::default().binding(1).descriptor_type(vk::DescriptorType::STORAGE_BUFFER).descriptor_count(1).stage_flags(stages),
+            vk::DescriptorSetLayoutBinding::default().binding(2).descriptor_type(vk::DescriptorType::STORAGE_BUFFER).descriptor_count(1).stage_flags(stages),
+        ];
+        let l1 = [vk::DescriptorSetLayoutBinding::default().binding(0).descriptor_type(vk::DescriptorType::SAMPLER).descriptor_count(1).stage_flags(stages)];
+        let sl0 = ve(dev.create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default().flags(vk::DescriptorSetLayoutCreateFlags::DESCRIPTOR_BUFFER_EXT).bindings(&l0), None), "dsl0")?;
+        let sl1 = ve(dev.create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default().flags(vk::DescriptorSetLayoutCreateFlags::DESCRIPTOR_BUFFER_EXT).bindings(&l1), None), "dsl1")?;
+        let pcr = [vk::PushConstantRange::default().stage_flags(stages).offset(0).size(8)];
+        let sls = [sl0, sl1];
+        let pl = ve(dev.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&sls).push_constant_ranges(&pcr), None), "pipeline layout")?;
+        let code = build(false);
+        let sm = ve(dev.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None), "shader module")?;
+        let stage = vk::PipelineShaderStageCreateInfo::default().stage(stages).module(sm).name(c"main");
+        let ci = [vk::ComputePipelineCreateInfo::default().flags(vk::PipelineCreateFlags::DESCRIPTOR_BUFFER_EXT).stage(stage).layout(pl)];
+        let pipe = dev.create_compute_pipelines(vk::PipelineCache::null(), &ci, None).map_err(|(_, e)| format!("create_compute_pipelines: {e:?}"))?[0];
+        let size0 = align_up(cx.db.get_descriptor_set_layout_size(sl0), cx.desc_align);
+        let off_img = cx.db.get_descriptor_set_layout_binding_offset(sl0, 0) as usize;
+        let off_in = cx.db.get_descriptor_set_layout_binding_offset(sl0, 1) as usize;
+        let off_out = cx.db.get_descriptor_set_layout_binding_offset(sl0, 2) as usize;
+        let size1 = align_up(cx.db.get_descriptor_set_layout_size(sl1), cx.desc_align);
+        let res_buf = cx.buf(size0.max(4096), vk::BufferUsageFlags::RESOURCE_DESCRIPTOR_BUFFER_EXT, true)?;
+        let samp_buf = cx.buf(size1.max(4096), vk::BufferUsageFlags::SAMPLER_DESCRIPTOR_BUFFER_EXT, true)?;
+        let off_samp = cx.db.get_descriptor_set_layout_binding_offset(sl1, 0) as usize;
+
+        let mut texs: std::collections::HashMap<String, (TexDef, vk::Image, vk::DeviceMemory, vk::ImageView, [u32; 8])> = Default::default();
+        for line in text.lines() {
+            let f: Vec<&str> = line.split_whitespace().collect();
+            if f.is_empty() || f[0].starts_with('#') {
+                continue;
+            }
+            match f[0] {
+                "tex" => {
+                    let (fmt, texel) = match f[2] {
+                        "r32f" => (vk::Format::R32_SFLOAT, 4usize),
+                        "rgba8srgb" => (vk::Format::R8G8B8A8_SRGB, 4),
+                        "rgba8unorm" => (vk::Format::R8G8B8A8_UNORM, 4),
+                        "rgba16f" => (vk::Format::R16G16B16A16_SFLOAT, 8),
+                        o => return Err(format!("format {o}")),
+                    };
+                    let n = |i: usize| -> R<u32> { f[i].parse::<u32>().map_err(|e| format!("{line}: {e}")) };
+                    let (w, h, layers, mips) = (n(3)?, n(4)?, n(5)?, n(6)?);
+                    let data = std::fs::read(dir.join(f[7])).map_err(|e| format!("{}: {e}", f[7]))?;
+                    let mut want = 0usize;
+                    for m in 0..mips {
+                        want += ((w >> m).max(1) * (h >> m).max(1) * layers) as usize * texel;
+                    }
+                    if want != data.len() {
+                        return Err(format!("{}: {} bytes, expected {want}", f[7], data.len()));
+                    }
+                    let img = ve(
+                        dev.create_image(
+                            &vk::ImageCreateInfo::default()
+                                .image_type(vk::ImageType::TYPE_2D)
+                                .format(fmt)
+                                .extent(vk::Extent3D { width: w, height: h, depth: 1 })
+                                .mip_levels(mips)
+                                .array_layers(layers)
+                                .samples(vk::SampleCountFlags::TYPE_1)
+                                .tiling(vk::ImageTiling::OPTIMAL)
+                                .usage(vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST)
+                                .initial_layout(vk::ImageLayout::UNDEFINED),
+                            None,
+                        ),
+                        "create_image",
+                    )?;
+                    let rq = dev.get_image_memory_requirements(img);
+                    let mt = cx.mem_type(rq.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL).ok_or("no device-local type")?;
+                    let imem = ve(dev.allocate_memory(&vk::MemoryAllocateInfo::default().allocation_size(rq.size).memory_type_index(mt), None), "alloc image")?;
+                    ve(dev.bind_image_memory(img, imem, 0), "bind image")?;
+                    let range = vk::ImageSubresourceRange { aspect_mask: vk::ImageAspectFlags::COLOR, base_mip_level: 0, level_count: mips, base_array_layer: 0, layer_count: layers };
+                    let view = ve(dev.create_image_view(&vk::ImageViewCreateInfo::default().image(img).view_type(vk::ImageViewType::TYPE_2D_ARRAY).format(fmt).subresource_range(range), None), "view")?;
+                    let stg = cx.buf(data.len() as u64, vk::BufferUsageFlags::TRANSFER_SRC, false)?;
+                    std::ptr::copy_nonoverlapping(data.as_ptr(), stg.ptr, data.len());
+                    let mut regs = Vec::new();
+                    let mut off = 0u64;
+                    for m in 0..mips {
+                        let (mw, mh) = ((w >> m).max(1), (h >> m).max(1));
+                        regs.push(
+                            vk::BufferImageCopy::default()
+                                .buffer_offset(off)
+                                .image_subresource(vk::ImageSubresourceLayers { aspect_mask: vk::ImageAspectFlags::COLOR, mip_level: m, base_array_layer: 0, layer_count: layers })
+                                .image_extent(vk::Extent3D { width: mw, height: mh, depth: 1 }),
+                        );
+                        off += (mw * mh * layers) as u64 * texel as u64;
+                    }
+                    cx.submit(|cb| {
+                        let b1 = [vk::ImageMemoryBarrier::default().image(img).subresource_range(range).old_layout(vk::ImageLayout::UNDEFINED).new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL).dst_access_mask(vk::AccessFlags::TRANSFER_WRITE).src_queue_family_index(vk::QUEUE_FAMILY_IGNORED).dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)];
+                        dev.cmd_pipeline_barrier(cb, vk::PipelineStageFlags::TOP_OF_PIPE, vk::PipelineStageFlags::TRANSFER, vk::DependencyFlags::empty(), &[], &[], &b1);
+                        dev.cmd_copy_buffer_to_image(cb, stg.buf, img, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &regs);
+                        let b2 = [vk::ImageMemoryBarrier::default().image(img).subresource_range(range).old_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL).new_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL).src_access_mask(vk::AccessFlags::TRANSFER_WRITE).dst_access_mask(vk::AccessFlags::SHADER_READ).src_queue_family_index(vk::QUEUE_FAMILY_IGNORED).dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)];
+                        dev.cmd_pipeline_barrier(cb, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::COMPUTE_SHADER, vk::DependencyFlags::empty(), &[], &[], &b2);
+                    })?;
+                    cx.free_buf(stg);
+                    let dimg = cx.image_desc(view)?;
+                    println!("tex {} {}: {w}x{h} layers {layers} mips {mips}, driver T# {}", f[1], f[2], dimg.iter().map(|x| format!("{x:08x}")).collect::<Vec<_>>().join(" "));
+                    texs.insert(f[1].to_string(), (TexDef { fmt, w, h, layers, mips, texel, data: Vec::new() }, img, imem, view, dimg));
+                }
+                "dispatch" => {
+                    let (td, _img, _mem, _view, dimg) = texs.get(f[1]).ok_or_else(|| format!("no tex {}", f[1]))?;
+                    let _ = (td.fmt, td.w, td.h, td.layers, td.mips, td.texel, td.data.len());
+                    let words: Vec<u32> = (0..4).map(|i| u32::from_str_radix(f[2 + i].trim_start_matches("0x"), 16).map_err(|e| format!("{line}: {e}"))).collect::<R<_>>()?;
+                    let qraw = std::fs::read(dir.join(f[6])).map_err(|e| format!("{}: {e}", f[6]))?;
+                    if qraw.len() % 48 != 0 {
+                        return Err(format!("{}: not a whole number of 48-byte records", f[6]));
+                    }
+                    let nq = qraw.len() / 48;
+                    let outp = dir.join(f[7]);
+                    let mut outf = std::fs::OpenOptions::new().write(true).create_new(true).open(&outp).map_err(|e| format!("{}: {e}", f[7]))?;
+                    for j in 0..4 {
+                        std::ptr::copy_nonoverlapping(words[j].to_le_bytes().as_ptr(), samp_buf.ptr.add(off_samp + j * 4), 4);
+                    }
+                    std::ptr::copy_nonoverlapping(dimg.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>().as_ptr(), res_buf.ptr.add(off_img), 32);
+                    let snap: Vec<u8> = std::slice::from_raw_parts(samp_buf.ptr, size1 as usize).to_vec();
+                    let mut done = 0usize;
+                    while done < nq {
+                        let n = (nq - done).min(CHUNK);
+                        let inb = cx.buf((n * 48) as u64, vk::BufferUsageFlags::STORAGE_BUFFER, true)?;
+                        let outb = cx.buf((n * 16) as u64, vk::BufferUsageFlags::STORAGE_BUFFER, true)?;
+                        std::ptr::copy_nonoverlapping(qraw.as_ptr().add(done * 48), inb.ptr, n * 48);
+                        std::ptr::write_bytes(outb.ptr, 0xA5, n * 16);
+                        for (bufr, off) in [(&inb, off_in), (&outb, off_out)] {
+                            let ai = vk::DescriptorAddressInfoEXT::default().address(bufr.addr).range(bufr.size).format(vk::Format::UNDEFINED);
+                            let gi = vk::DescriptorGetInfoEXT::default().ty(vk::DescriptorType::STORAGE_BUFFER).data(vk::DescriptorDataEXT { p_storage_buffer: &ai });
+                            let mut sb = vec![0u8; cx.sz_sbuf];
+                            cx.db.get_descriptor(&gi, &mut sb);
+                            std::ptr::copy_nonoverlapping(sb.as_ptr(), res_buf.ptr.add(off), sb.len());
+                        }
+                        cx.submit(|cb| {
+                            dev.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, pipe);
+                            let bi = [
+                                vk::DescriptorBufferBindingInfoEXT::default().address(res_buf.addr).usage(vk::BufferUsageFlags::RESOURCE_DESCRIPTOR_BUFFER_EXT),
+                                vk::DescriptorBufferBindingInfoEXT::default().address(samp_buf.addr).usage(vk::BufferUsageFlags::SAMPLER_DESCRIPTOR_BUFFER_EXT),
+                            ];
+                            cx.db.cmd_bind_descriptor_buffers(cb, &bi);
+                            cx.db.cmd_set_descriptor_buffer_offsets(cb, vk::PipelineBindPoint::COMPUTE, pl, 0, &[0, 1], &[0, 0]);
+                            dev.cmd_push_constants(cb, pl, stages, 0, &words_bytes(&[0, n as u32]));
+                            dev.cmd_dispatch(cb, (n as u32).div_ceil(GROUP), 1, 1);
+                        })?;
+                        use std::io::Write;
+                        outf.write_all(std::slice::from_raw_parts(outb.ptr, n * 16)).map_err(|e| e.to_string())?;
+                        cx.free_buf(inb);
+                        cx.free_buf(outb);
+                        done += n;
+                    }
+                    let same = std::slice::from_raw_parts(samp_buf.ptr, size1 as usize) == &snap[..];
+                    println!("dispatch tex {} S# {:08x} {:08x} {:08x} {:08x}: {nq} queries -> {} (sampler descriptor buffer unchanged: {same})", f[1], words[0], words[1], words[2], words[3], f[7]);
+                }
+                o => return Err(format!("unknown job line {o}")),
+            }
+        }
+        for (_, (_, img, mem, view, _)) in texs {
+            dev.destroy_image_view(view, None);
+            dev.destroy_image(img, None);
+            dev.free_memory(mem, None);
+        }
+        dev.destroy_pipeline(pipe, None);
+        dev.destroy_shader_module(sm, None);
+        dev.destroy_pipeline_layout(pl, None);
+        dev.destroy_descriptor_set_layout(sl0, None);
+        dev.destroy_descriptor_set_layout(sl1, None);
+        cx.free_buf(res_buf);
+        cx.free_buf(samp_buf);
+        dev.destroy_command_pool(cx.pool, None);
+        dev.destroy_device(None);
+        cx.inst.destroy_instance(None);
+        Ok(())
+    }
+}
+
+#[test]
+#[ignore]
+fn sampler_exact_job() {
+    let dir = std::env::var("SPE_JOB").expect("SPE_JOB=<job folder>");
+    if let Err(e) = unsafe { exact::job(std::path::Path::new(&dir)) } {
+        panic!("sampler exact job failed: {e}");
+    }
+}

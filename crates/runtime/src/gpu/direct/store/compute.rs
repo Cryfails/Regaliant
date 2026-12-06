@@ -796,6 +796,22 @@ pub(crate) struct Facts {
     pub watchdog: Option<u32>,
     /// The resource facts the translation was made for (`Spec::resources`).
     pub resources: Vec<rdna::translate::ResSpec>,
+    /// The canonical spec text and the hash of the SPIR-V made under it: the whole of what the translation read.
+    pub spec: String,
+    pub spirv_hash: u64,
+}
+
+impl Facts {
+    /// Whether a dispatch can tell `self` and `other` apart by anything the store gives it: the same translation
+    /// (code and spec text, SPIR-V hash), layout, header registers it checks and resources. Only the program id
+    /// differs then: the saved header carries the game's per-dispatch values the translation never reads (a
+    /// user-data register's pointer), and the compute record id hashes the whole header.
+    fn same_as_far_as_a_dispatch_sees(&self, other: &Facts) -> bool {
+        self.rsrc2 == other.rsrc2 && self.local_size == other.local_size && self.bindings == other.bindings
+            && self.modifier == other.modifier && self.from_registers == other.from_registers && self.push == other.push
+            && self.sgpr_pc == other.sgpr_pc && self.layout == other.layout && self.watchdog == other.watchdog
+            && self.resources == other.resources && self.spec == other.spec && self.spirv_hash == other.spirv_hash
+    }
 }
 
 /// The lookup names (STAGE2-CONTRACTS section 5, plus one the contract does not have).
@@ -846,6 +862,8 @@ impl ComputeIndex {
             layout: program.bindings.clone(),
             watchdog: program.watchdog,
             resources: spec.resources.clone(),
+            spec: program.cs.spec.clone(),
+            spirv_hash: program.cs.spirv_hash,
         };
         let id = ComputeId { cs, spec: contract::ComputeSpec { wave64: spec.wave64 } };
         let entry = self.by_id.entry(id).or_default();
@@ -861,6 +879,9 @@ impl ComputeIndex {
             None | Some([]) => Err(lookup::STORE_MISS),
             Some([one]) => Ok(one),
             Some(many) if many.iter().any(|f| (f.rsrc2, f.local_size) != (many[0].rsrc2, many[0].local_size)) => Err(lookup::STORE_HEADER_AMBIGUOUS),
+            // The same program stored under several record ids that differ only in header bytes the translation
+            // never reads: nothing a dispatch checks or binds tells them apart, so the first is the answer.
+            Some(many) if many[1..].iter().all(|f| f.same_as_far_as_a_dispatch_sees(&many[0])) => Ok(&many[0]),
             // The same header, other programs: the resource facts (formats, image shapes) differ, and the
             // contract's `ComputeId` carries none. Never the first of them by chance.
             Some(_) => Err(lookup::STORE_SPEC_AMBIGUOUS),
@@ -1354,6 +1375,26 @@ mod tests {
         assert_eq!(index.facts(&id).unwrap().resources, vec![buffer(20, 4), buffer(20, 4)]);
         index.insert(&b.program, &b.resources).unwrap();
         // The same header, other resource facts: never the first of them by chance.
+        assert_eq!(index.facts(&id).err(), Some(lookup::STORE_SPEC_AMBIGUOUS));
+    }
+
+    #[test]
+    fn records_that_differ_only_in_a_header_register_the_translation_never_reads_are_one_program_to_the_lookup() {
+        let a = lower(&loop_capture(), true, Some(&[buffer(20, 4), buffer(20, 4)])).ok().unwrap();
+        // The game's own header held another value of a user-data register: another record id, the same program.
+        let mut other = a.program.clone();
+        other.cs.header[0x1c] += 1;
+        other.cs.header.extend_from_slice(&0x22a_u32.to_le_bytes());
+        other.cs.header.extend_from_slice(&0xfe37_42e4_u32.to_le_bytes());
+        assert_ne!(other.id(), a.program.id());
+        let mut index = ComputeIndex::new();
+        index.insert(&a.program, &a.resources).unwrap();
+        index.insert(&other, &a.resources).unwrap();
+        let id = ComputeId { cs: std::num::NonZeroU64::new(a.program.cs.code_hash).unwrap(), spec: contract::ComputeSpec { wave64: true } };
+        assert_eq!(index.facts(&id).unwrap().program_id, a.program.id());
+        // A third record whose resource facts differ makes the lookup ambiguous again: nothing is loosened.
+        let b = lower(&loop_capture(), true, Some(&[buffer(20, 4), buffer(21, 4)])).ok().unwrap();
+        index.insert(&b.program, &b.resources).unwrap();
         assert_eq!(index.facts(&id).err(), Some(lookup::STORE_SPEC_AMBIGUOUS));
     }
 

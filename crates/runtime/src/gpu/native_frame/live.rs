@@ -1108,6 +1108,21 @@ impl Windows for VkWindows {
     }
 }
 
+/// The live engine's windows, for the memory manager's decommit rule (`gpu::imports_may_cover`).
+static LIVE_WINDOWS: OnceLock<Arc<VkWindows>> = OnceLock::new();
+
+/// Whether a live window (never freed in slice 1) may cover guest [base, base+len): true also while the window list is busy
+/// (an import in progress, or a caller inside the memory manager's lock while `window` holds the list and takes that lock).
+/// False when no live engine is installed. The game's decommit of such a range then waits, as under the old core's imports:
+/// VK_EXT_external_memory_host, VkImportMemoryHostPointerInfoEXT: "the application must ensure that the imported memory
+/// range remains valid and accessible for the lifetime of the imported memory object".
+pub fn windows_may_cover(base: u64, len: u64) -> bool {
+    let Some(w) = LIVE_WINDOWS.get() else { return false };
+    let Some(st) = w.state.try_lock() else { return true };
+    let end = base.saturating_add(len);
+    st.by_start.range(..end).any(|(_, w)| base < w.end)
+}
+
 // ---------------------------------------------------------------------------------------------
 // The game's CPU hooks: wait for the native writer (the PC readback pattern: a fence before reading results)
 // ---------------------------------------------------------------------------------------------
@@ -1217,7 +1232,9 @@ pub fn before_device() {
 fn build(spine: &Arc<Spine>, root: &std::path::Path) -> Result<Arc<Global>, String> {
     let store = Arc::new(super::savedstore::SavedStore::open_live(root)?);
     let host: Arc<dyn Host> = Arc::new(LiveHost::new());
-    let arena = Arc::new(LiveArena::new(host, Arc::new(VkWindows::new()), spine.clone()));
+    let windows = Arc::new(VkWindows::new());
+    let _ = LIVE_WINDOWS.set(windows.clone());
+    let arena = Arc::new(LiveArena::new(host, windows, spine.clone()));
     let draw = DrawLane::live_shared().map_err(|e| format!("draw lane: {e}"))?;
     let shared = LiveShared::new(arena.clone(), Arc::new(store.clone()), Box::new(super::images::NativeImages::new()), Box::new(draw));
     // The device side of a batch ends in a host barrier, and WRITE_DATA waits for the GPU work ahead of it.

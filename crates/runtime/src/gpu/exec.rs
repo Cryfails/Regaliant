@@ -1298,6 +1298,10 @@ fn backlog_census(oldest_open: u64, waiting: u64, now: std::time::Instant) {
 /// memory manager's lock only try them: `import_span` holds them while it
 /// takes that lock).
 pub(crate) fn imports_may_cover(base: u64, len: u64) -> bool {
+    // (The native frame's live windows too; none unless that engine is installed.)
+    if super::native_frame::live::windows_may_cover(base, len) {
+        return true;
+    }
     let end = base.saturating_add(len);
     // (Imports in progress too: the driver pins their pages before they are
     // listed.)

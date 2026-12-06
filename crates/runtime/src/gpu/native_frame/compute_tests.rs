@@ -998,6 +998,30 @@ mod seam_consumer {
     }
 
     #[test]
+    fn a_program_that_ends_where_the_saved_memory_ends_is_still_read_and_hashed() {
+        // The code reads come in fixed sizes; this program's last bytes are the last bytes the save holds (the program
+        // register holds the address in 256-byte units), so the longer reads cannot be made whole: the longest prefix
+        // that reads is used.
+        let at = MEM + 0x3f00;
+        let ending_here = |t: &mut Rig| {
+            put(&mut t.arena.bytes, at, &READER);
+            t.arena.bytes.truncate((at - MEM) as usize + 4 * READER.len());
+        };
+        let mut t = rig(vec![]);
+        ending_here(&mut t);
+        assert_eq!(t.dispatch(&direct_packet([1, 1, 1], 0), hash_of(&READER), &regs_for(at, TABLE)), Verdict::Done);
+        // Where it must change nothing: a name that is not the code's hash still differs, and a program whose bytes
+        // do not read at all is unreadable.
+        let mut t = rig(vec![]);
+        ending_here(&mut t);
+        let wrong = hash_of(&READER) ^ 1;
+        t.store.0.insert(wrong, program(vec![buffer(0, false)]));
+        assert_eq!(t.dispatch(&direct_packet([1, 1, 1], 0), wrong, &regs_for(at, TABLE)), Verdict::Skip(refusal::PGM_HASH_DIFFERS));
+        let mut t = rig(vec![]);
+        assert_eq!(t.dispatch(&direct_packet([1, 1, 1], 0), hash_of(&READER), &regs_for(MEM + 0x4000, TABLE)), Verdict::Skip(refusal::PGM_UNREADABLE));
+    }
+
+    #[test]
     fn a_plan_that_differs_from_the_stored_program_is_refused() {
         let mut t = rig(vec![]);
         // The store lowered the reader with its buffer written: the code says read.

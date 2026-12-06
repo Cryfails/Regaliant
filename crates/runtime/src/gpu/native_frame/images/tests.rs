@@ -605,8 +605,11 @@ fn the_memory_a_surface_covers_counts_every_array_slice_and_names_what_it_cannot
     assert_eq!(extent_bytes(&four), Ok(4 * slice));
     // A mode whose pattern is not proven for the console has no extent here, by the layout's own name.
     assert_eq!(extent_bytes(&SurfaceDesc { sw_mode: 25, ..one }), Err("detile_pipes_unproven"));
-    // A T# that is no 2D surface: the texture's own refusal.
-    assert_eq!(texture_bytes(&with(3, (good()[3] & 0x0fff_ffff) | (10 << 28))), Err(name::TEXTURE_3D));
+    // A T# that is a volume has its own sizing (`a_volume_is_sized_by_the_thick_block_of_the_address_library`): 64x32 and
+    // one slice round up to 64x32x16 elements of 4 bytes.
+    assert_eq!(texture_bytes(&with(3, (good()[3] & 0x0fff_ffff) | (10 << 28))), Ok(GuestRange { base: 0x1000_0000, len: 64 * 32 * 16 * 4 }));
+    // A type that is no surface of either kind: the texture's own refusal.
+    assert_eq!(texture_bytes(&with(3, (good()[3] & 0x0fff_ffff) | (8 << 28))), Err(name::TEXTURE_TYPE));
     // A colour target: the base and the layout of its registers' size (3840x2160 RG16F in mode 27 pads to 128x128 blocks).
     let t = TargetSpec { base: 0x10d0980000, format: vk::Format::R16G16_SFLOAT, width: 3840, height: 2160, layers: 1, slice: 0, slice_count: 1, sw_mode: 27, compressed: false, stencil: false };
     assert_eq!(target_bytes(&t, false), Ok(GuestRange { base: 0x10d0980000, len: 3840 * 2176 * 4 }));
@@ -778,4 +781,61 @@ fn round3_forms_by_name() {
     }
     let m = envelope::kind_of(Some("image_sample_l")).merge(envelope::kind_of(Some("image_load")));
     assert_eq!(m.forms, F_SAMPLE_L_LZ | F_LOAD);
+}
+
+/// A 3D T# at `base`: 256x256 and `depth` slices, 4-byte elements, one level, mode `sw`.
+fn volume(base: u64, depth: u32, sw: u32) -> [u32; 8] {
+    let dst = 4 | (5 << 3) | (6 << 6) | (7 << 9);
+    // Width 256: 255 & 3 in w1[31:30], 255 >> 2 in w2[11:0]; height 256 in w2[27:14]; depth - 1 in w4[12:0].
+    [(base >> 8) as u32, (56 << 20) | (3 << 30) | (base >> 40) as u32, 63 | (255 << 14) | (1 << 31), dst | (sw << 20) | (10 << 28), depth - 1, 0, 0, 0]
+}
+
+#[test]
+fn a_volume_is_sized_by_the_thick_block_of_the_address_library() {
+    use super::super::compute::GuestRange;
+    // 4-byte elements, 64 KiB S: Block1K_3d is 8x8x4, grown by 2 bits each way: 32x32x16 elements = 64 KiB. 256x256 is
+    // whole blocks; 4 slices round up to 16: 256 x 256 x 16 x 4 bytes.
+    assert_eq!(texture_bytes(&volume(0x1000_0000, 4, 9)), Ok(GuestRange { base: 0x1000_0000, len: 256 * 256 * 16 * 4 }));
+    assert_eq!(texture_bytes(&volume(0x1000_0000, 16, 9)), Ok(GuestRange { base: 0x1000_0000, len: 256 * 256 * 16 * 4 }));
+    assert_eq!(texture_bytes(&volume(0x1000_0000, 17, 9)), Ok(GuestRange { base: 0x1000_0000, len: 256 * 256 * 32 * 4 }));
+    // The 4 KiB S mode has the same rule but is not covered.
+    assert_eq!(texture_bytes(&volume(0x1000_0000, 4, 5)), Err(name::TEXTURE_3D_MODE));
+    // Every other mode, a second level and a missing base are refused by name.
+    assert_eq!(texture_bytes(&volume(0x1000_0000, 4, 25)), Err(name::TEXTURE_3D_MODE));
+    assert_eq!(texture_bytes(&volume(0x1000_0000, 4, 27)), Err(name::TEXTURE_3D_MODE));
+    let mut two = volume(0x1000_0000, 4, 9);
+    two[5] |= 1 << 4;
+    assert_eq!(texture_bytes(&two), Err(name::TEXTURE_3D_MIPS));
+    let mut based = volume(0x1000_0000, 4, 9);
+    based[3] |= 1 << 12;
+    assert_eq!(texture_bytes(&based), Err(name::TEXTURE_3D_MIPS));
+    assert_eq!(texture_bytes(&volume(0, 4, 9)), Err(name::TEXTURE_BASE));
+    // The read path still refuses a volume as a texture.
+    assert_eq!(texture_spec(&volume(0x1000_0000, 4, 9)).unwrap_err(), name::TEXTURE_3D);
+}
+
+#[test]
+fn a_write_through_an_unmapped_mip_range_is_bounded_by_the_whole_chain_and_never_by_less() {
+    use super::super::compute::GuestRange;
+    // 8192x128 in the 64 KiB R_X mode (27), 4-byte elements: the view reaches level 4 of a resource whose MAX_MIP says 3.
+    let dst = 4 | (5 << 3) | (6 << 6) | (7 << 9);
+    let base = 0x10f4_8600_00u64;
+    let w = [(base >> 8) as u32, (56 << 20) | (3 << 30), 0x7ff | (127 << 14) | (1 << 31), dst | (27 << 20) | (9 << 28) | (4 << 16) | (1 << 12), 0, 3 << 4, 0, 0];
+    assert_eq!(texture_bytes(&w), Err(name::TEXTURE_MIPS));
+    let bound = texture_write_bytes(&w).unwrap();
+    assert_eq!(bound.base, base);
+    // No resource of this size, with any level count, covers more than the bound.
+    for levels in 1..=14 {
+        let mut ok = w;
+        ok[3] = dst | (27 << 20) | (9 << 28);
+        ok[5] = (levels - 1) << 4;
+        if let Ok(r) = texture_bytes(&ok) {
+            assert!(r.len <= bound.len, "levels {levels}: {} > {}", r.len, bound.len);
+        }
+    }
+    // Where it must change nothing: a T# the exact path sizes is sized by it.
+    assert_eq!(texture_write_bytes(&good()), texture_bytes(&good()));
+    assert_eq!(texture_write_bytes(&good()), Ok(GuestRange { base: 0x1000_0000, len: 64 * 1024 }));
+    // And one it refuses for another reason stays refused.
+    assert_eq!(texture_write_bytes(&with(3, (good()[3] & 0x0fff_ffff) | (14 << 28))), Err(name::TEXTURE_TYPE));
 }

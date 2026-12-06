@@ -207,6 +207,10 @@ pub struct StageIo {
     /// Per plan resource: the stage's code reads it (buffer loads, atomics, scalar buffer loads). Empty: unknown, so
     /// every resource counts as read.
     pub read: Vec<bool>,
+    /// The guest memory the preparation read (address, bytes): the user-data pointer chains, the descriptors and the
+    /// constants the scalar loads fetched. A skipped command that may have written any of it makes the stage's words
+    /// not the save's.
+    pub reads: Vec<(u64, u64)>,
     /// The SGPR data block (user data, resolved loads, resource info blocks) as prepared.
     pub sgpr_data: Vec<u32>,
     /// Dword offset of the resource info blocks in `sgpr_data`.
@@ -236,6 +240,7 @@ impl StageIo {
             resources: p.resources.clone(),
             written: p.tr.plan.resources.iter().map(|r| r.written).collect(),
             read: p.tr.plan.resources.iter().map(|r| r.read).collect(),
+            reads: p.reads.clone(),
             sgpr_data: p.sgpr_data.clone(),
             res_info: d.res_info as usize,
             sgpr_pc: p.tr.out.sgpr_pc,
@@ -1171,7 +1176,8 @@ fn area_of(regs: &Regs, tgt: &Targets, facts: &DsFacts, sel: ColorSelect, indexe
 }
 
 /// What a draw reads that a skipped command may have written. An unknown writer may have written anything the draw
-/// reads (its descriptors, constants and every buffer and texture it binds): the draw refuses. Otherwise each buffer
+/// reads (its descriptors, constants and every buffer and texture it binds): the draw refuses. Otherwise the memory
+/// each stage's preparation read (its pointer chains, descriptors and scalar-loaded constants), each buffer
 /// the stage's code reads, a direct index buffer and each texture is checked against the ranges noted; a refusal
 /// is `unrun_writer_read` for buffers and `read_before_write` for a texture (the name the image store gives the
 /// surfaces a skipped draw would have written). Indirect arguments and an indirect draw's indices are
@@ -1188,6 +1194,10 @@ fn check_unrun_reads(cx: &Ctx<'_>, pair: &StagePair, items: [&[Item]; 2], issue:
     }
     for (io, items) in [(Some(&pair.vertex), items[0]), (pair.pixel.as_ref(), items[1])] {
         let Some(io) = io else { continue };
+        // The stage's own words: the pointer chains, descriptors and scalar-loaded constants it was prepared from.
+        if io.reads.iter().any(|&(base, len)| unrun.covers(GuestRange { base, len })) {
+            return Err(refusal::UNRUN_WRITER_READ);
+        }
         for item in items {
             match *item {
                 Item::Buffer { res, .. } if io.is_read(res) => {
@@ -1225,7 +1235,7 @@ fn note_stage_writes(io: &StageIo, cx: &mut Ctx<'_>, unknown: &mut Option<&'stat
             Some(Resolved::Global(..)) => { unknown.get_or_insert("stage_store_pointer"); },
             Some(Resolved::Image(t)) => {
                 cx.images.refused_write(t.base);
-                match super::images::texture_bytes(&t.raw) {
+                match super::images::texture_write_bytes(&t.raw) {
                     Ok(r) => cx.unrun.note_image(r),
                     Err(why) => { unknown.get_or_insert(why); },
                 }

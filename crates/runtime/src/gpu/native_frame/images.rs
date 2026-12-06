@@ -1,0 +1,877 @@
+//! M1 lane D: the seam's [`ImageStore`] (`issue/seam.rs`): textures, samplers, colour and depth targets from saved
+//! memory and registers, as `VkImage`s with views, filled through `detile.rs`.
+//!
+//! What the game does comes from the game's words: the T# (8 dwords), the S# (4 dwords), the CB and DB registers.
+//! How it is done is the PC way: one `VkImage` per guest surface, uncompressed, found again by its guest base.
+//!
+//! STRICT (owner): nothing is guessed. A T# bit this decode does not read, a type, format, mip range or tiling it
+//! cannot lay out, is an `Err(name)` (the consumer that skips the command names the hole). A surface whose
+//! frame-start bytes the save does not prove is handed out filled with the hole pattern and named (a [`Hole`] with
+//! the surface's area): `read_before_write` for the GPU-written kinds (`gpu_image_contents`, `target_contents`),
+//! else the save's own kind (`texture_unmapped`, `cpu_write_during_frame`, ...), `arena_gap` for bytes outside
+//! every saved block, the `detile.rs` refusal's name (`detile_slice_xor_unmodeled`, ...), and `target_dcc`,
+//! `target_htile`, `target_stencil` for the metadata native does not use.
+//!
+//! When the name is given: a texture's holes are named when it is made (a texture is made by its first read). A
+//! colour or depth target is made by the draw that renders into it, and whether that draw reads the old contents
+//! (blend, depth or stencil test) is the draw's own state, which only lane B knows. So a target's holes are kept
+//! on the surface and handed out by [`NativeImages::start_holes`]; lane B names them when its draw reads the
+//! target (naming them at creation would mark every fully overwritten target, the display buffer first).
+//!
+//! The hole pattern: colour formats cleared to (1, 0, 1, 1) (float and integer alike), block compressed formats
+//! filled with 0xFF bytes, depth cleared to 0.5 and stencil to 0.
+//!
+//! Recording: `texture`, `color_target` and `depth_target` record the clear and the upload of a new surface into
+//! `io.rec.cmd()` (declaring `Use::TransferDst` first), so call them while no rendering instance is open (lane B
+//! declares a draw's uses before it begins rendering). The staging buffers live until [`NativeImages::release_staging`]
+//! (after the submit that used them completed) or drop.
+//!
+//! Seam additions (own file only): [`NativeImages::sampler_cmp`] takes the compare flag the seam's `sampler`
+//! cannot carry (`sampler` is `sampler_cmp(.., false)`); [`NativeImages::release_staging`].
+
+#![allow(dead_code)]
+
+mod sheet;
+
+use super::compute::GuestRange;
+use super::detile::{NativeLayout, Refusal, SurfaceDesc};
+use super::issue::seam::{Area, Hole, ImageStore, Io, Surface, Use, hole};
+use super::regs::Regs;
+use crate::gpu::desc::Tsharp;
+use crate::gpu::native_pass::rres_sampler::{self, SamplerCaps};
+use crate::gpu::vk::ctx;
+use crate::gpu::images as old;
+use ash::vk;
+use std::collections::{BTreeSet, HashMap};
+
+pub use sheet::hook as sheet_hook;
+
+// ---------------------------------------------------------------------------------------------
+// Names (stable: rows and holes-<i>.txt are matched by them)
+// ---------------------------------------------------------------------------------------------
+
+pub mod name {
+    /// The T# has a nonzero bit the decode does not read (w6, w7, the gaps and the unread fields).
+    pub const TEXTURE_WORDS: &str = "texture_words_unmapped";
+    /// The T# min lod is nonzero (no `VK_EXT_image_view_min_lod` here).
+    pub const TEXTURE_MIN_LOD: &str = "texture_min_lod";
+    /// 1D, 1D array, MSAA or no type.
+    pub const TEXTURE_TYPE: &str = "texture_type_unmapped";
+    /// A 3D volume: its slice layout is not modelled.
+    pub const TEXTURE_3D: &str = "texture_3d_unmodeled";
+    /// The T# format has no Vulkan format here.
+    pub const TEXTURE_FORMAT: &str = "texture_format_unmapped";
+    /// A swizzle selector the view cannot express (not 0, 1, 4 to 7).
+    pub const TEXTURE_DST_SEL: &str = "texture_dst_sel_unmapped";
+    /// The base or last level is outside the resource's mip chain, or the chain is longer than the size allows.
+    pub const TEXTURE_MIPS: &str = "texture_mip_range_unmapped";
+    /// A texture base of 0.
+    pub const TEXTURE_BASE: &str = "texture_base_null";
+    /// A surface already made at this base has another format, size, mip count or layer count.
+    pub const SURFACE_ALIAS: &str = "surface_alias_mismatch";
+    /// No colour target in this slot (CB_COLORn_INFO format 0).
+    pub const TARGET_UNBOUND: &str = "target_not_bound";
+    /// The CB format and number type have no Vulkan format.
+    pub const TARGET_FORMAT: &str = "target_format_unmapped";
+    /// A target view this store does not model (3D, an array, a mip or a slice other than the first).
+    pub const TARGET_VIEW: &str = "target_view_unmodeled";
+    /// The Vulkan device refused the image, its memory or its views.
+    pub const IMAGE_CREATE: &str = "image_create_failed";
+    /// The staging buffer for the upload could not be made.
+    pub const IMAGE_UPLOAD: &str = "image_upload_failed";
+    /// Frame-start colour contents are DCC compressed (native does not use DCC).
+    pub const TARGET_DCC: &str = "target_dcc";
+    /// Frame-start depth contents are HTILE compressed (native does not use HTILE).
+    pub const TARGET_HTILE: &str = "target_htile";
+    /// The stencil plane's frame-start contents are not read yet.
+    pub const TARGET_STENCIL: &str = "target_stencil";
+}
+
+/// The hole a save hole kind (meta.txt) becomes: the GPU-written contents are `read_before_write`, the others
+/// keep the save's own name.
+pub fn hole_name_of_save_kind(kind: &str) -> String {
+    match kind {
+        "gpu_image_contents" | "target_contents" => hole::READ_BEFORE_WRITE.to_string(),
+        other => other.to_string(),
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// T# decode (pure)
+// ---------------------------------------------------------------------------------------------
+
+/// The bits of each T# word the decode does not read, with the field's name (the same table the R-RES decode of
+/// the pass close uses). Every dword not listed is read whole.
+const UNMAPPED: [&[(u32, &str)]; 8] = [
+    &[],
+    &[(1 << 29, "format_bit29")],
+    &[(0x3 << 12, "width_hi_gap"), (0xf << 28, "perf_mod_and_up")],
+    &[(0x7 << 25, "bc_swizzle")],
+    &[(0x7 << 13, "w4_gap"), (0x7 << 29, "w4_upper")],
+    &[(0xf, "array_pitch"), (!0xff, "w5_upper")],
+    &[(!0, "w6")],
+    &[(!0, "w7")],
+];
+
+/// The first nonzero unread T# bit, as (field name, bits). For the rows; the refusal itself is [`name::TEXTURE_WORDS`].
+pub fn unread_field(words: &[u32; 8]) -> Option<(&'static str, u32)> {
+    for (w, table) in words.iter().zip(UNMAPPED.iter()) {
+        for &(mask, field) in *table {
+            if w & mask != 0 {
+                return Some((field, w & mask));
+            }
+        }
+    }
+    None
+}
+
+/// The resource's view type.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Dim {
+    D2,
+    D2Array,
+    Cube,
+    CubeArray,
+}
+
+/// A T# that passed every check, with the layout `detile.rs` gives it (or the refusal that makes it a hole).
+#[derive(Clone, Debug)]
+pub struct TextureSpec {
+    pub t: Tsharp,
+    pub format: vk::Format,
+    pub dim: Dim,
+    /// The resource's mip count and layer count (the image's).
+    pub levels: u32,
+    pub layers: u32,
+    /// The view's range.
+    pub base_level: u32,
+    pub view_levels: u32,
+    pub base_layer: u32,
+    pub view_layers: u32,
+    pub swizzle: vk::ComponentMapping,
+    pub layout: Result<NativeLayout, Refusal>,
+}
+
+fn component(sel: u16) -> Option<vk::ComponentSwizzle> {
+    Some(match sel {
+        0 => vk::ComponentSwizzle::ZERO,
+        1 => vk::ComponentSwizzle::ONE,
+        4 => vk::ComponentSwizzle::R,
+        5 => vk::ComponentSwizzle::G,
+        6 => vk::ComponentSwizzle::B,
+        7 => vk::ComponentSwizzle::A,
+        _ => return None,
+    })
+}
+
+/// The view's component mapping from the T#'s DST_SEL (x, y, z, w in 3 bits each).
+pub fn swizzle_of(dst_sel: u16) -> Option<vk::ComponentMapping> {
+    Some(vk::ComponentMapping {
+        r: component(dst_sel & 7)?,
+        g: component((dst_sel >> 3) & 7)?,
+        b: component((dst_sel >> 6) & 7)?,
+        a: component((dst_sel >> 9) & 7)?,
+    })
+}
+
+pub const IDENTITY: vk::ComponentMapping = vk::ComponentMapping { r: vk::ComponentSwizzle::IDENTITY, g: vk::ComponentSwizzle::IDENTITY, b: vk::ComponentSwizzle::IDENTITY, a: vk::ComponentSwizzle::IDENTITY };
+
+/// The pure T# decode: the 8 words in, a checked description or a named refusal out. Checks run in this order:
+/// unread bits, min lod, type, format, swizzle, mip range. The layout (`detile.rs`, the console's own pipe count) is
+/// not a refusal here: a surface `detile.rs` cannot lay out is a hole.
+pub fn texture_spec(words: &[u32; 8]) -> Result<TextureSpec, &'static str> {
+    texture_spec_with(words, false)
+}
+
+/// [`texture_spec`]; `lax` skips the unread-bits check (the sheet tool only: it shows textures the strict store
+/// refuses, and lists the bits it ignored).
+pub fn texture_spec_with(words: &[u32; 8], lax: bool) -> Result<TextureSpec, &'static str> {
+    if !lax && unread_field(words).is_some() {
+        return Err(name::TEXTURE_WORDS);
+    }
+    let t = Tsharp::decode(words);
+    if t.min_lod != 0 {
+        return Err(name::TEXTURE_MIN_LOD);
+    }
+    if t.base == 0 {
+        return Err(name::TEXTURE_BASE);
+    }
+    let dim = match t.ty {
+        9 => Dim::D2,
+        13 => Dim::D2Array,
+        11 if t.depth.saturating_sub(t.base_array) == 6 => Dim::Cube,
+        11 if t.depth.saturating_sub(t.base_array) % 6 == 0 && t.depth > t.base_array => Dim::CubeArray,
+        10 => return Err(name::TEXTURE_3D),
+        _ => return Err(name::TEXTURE_TYPE),
+    };
+    let format = old::vk_format(t.format).filter(|f| old::texel_bytes(*f) != 0).ok_or(name::TEXTURE_FORMAT)?;
+    let swizzle = swizzle_of(t.dst_sel).ok_or(name::TEXTURE_DST_SEL)?;
+    // The resource's mip count (T# MAX_MIP) when it is set, else the view's last level.
+    let levels = if t.max_mip > 0 { t.max_mip + 1 } else { (t.last_level + 1).max(1) };
+    let longest = t.width.max(t.height);
+    if t.last_level < t.base_level || t.last_level >= levels || levels > 32 - longest.leading_zeros() {
+        return Err(name::TEXTURE_MIPS);
+    }
+    let layers = match dim {
+        Dim::D2 => 1,
+        _ => t.depth.max(1),
+    };
+    let (base_layer, view_layers) = match dim {
+        Dim::D2 => (0, 1),
+        _ => (t.base_array, layers.saturating_sub(t.base_array).max(1)),
+    };
+    let desc = SurfaceDesc { sw_mode: t.sw_mode, format: t.format, width: t.width, height: t.height, levels, slices: layers, linear_pitch: None };
+    let layout = NativeLayout::for_game(&desc);
+    Ok(TextureSpec { t, format, dim, levels, layers, base_level: t.base_level, view_levels: t.last_level - t.base_level + 1, base_layer, view_layers, swizzle, layout })
+}
+
+// ---------------------------------------------------------------------------------------------
+// Targets from registers (pure)
+// ---------------------------------------------------------------------------------------------
+
+fn ctx_reg(regs: &Regs, addr: u32) -> u32 {
+    regs.ctx.get(((addr - 0x28000) / 4) as usize).copied().unwrap_or(0)
+}
+
+/// A gfx10 T# format code of the element size (`bytes`), for the layout: only the element size matters to
+/// `detile.rs` for an uncompressed surface.
+fn layout_format(bytes: u32) -> u16 {
+    match bytes {
+        1 => 1,
+        2 => 14,
+        4 => 56,
+        8 => 64,
+        _ => 77,
+    }
+}
+
+/// What the CB or DB registers say about a target.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TargetSpec {
+    pub base: u64,
+    pub format: vk::Format,
+    pub width: u32,
+    pub height: u32,
+    /// The image's layers: what the registers of this target (and of the other slots on the same base) need.
+    pub layers: u32,
+    /// The view's first layer and layer count.
+    pub slice: u32,
+    pub slice_count: u32,
+    pub sw_mode: u32,
+    /// DCC (colour) or HTILE (depth) is on: the frame-start contents are metadata native does not use.
+    pub compressed: bool,
+    /// Depth only: the stencil plane is bound.
+    pub stencil: bool,
+}
+
+/// The slice range a CB or DB view register names: (first, last).
+fn view_slices(view: u32) -> (u32, u32) {
+    ((view & 0x7FF) | (((view >> 11) & 3) << 11), ((view >> 13) & 0x7FF) | (((view >> 30) & 3) << 11))
+}
+
+/// Colour target `slot` from CB_COLORn_*: a named refusal, or the spec. A 2D surface with a view of its first mip
+/// (a 3D surface or another mip is [`name::TARGET_VIEW`]). The image has the layers the slots on this base name.
+pub fn color_target_spec(regs: &Regs, slot: u32) -> Result<TargetSpec, &'static str> {
+    if slot >= 8 {
+        return Err(name::TARGET_UNBOUND);
+    }
+    let one = |slot: u32| -> Option<(u64, u32, u32, u32, u32)> {
+        let r = |o: u32| ctx_reg(regs, 0x28C60 + 0x3C * slot + o);
+        let info = r(0x10);
+        if (info >> 2) & 0x1F == 0 {
+            return None;
+        }
+        let base = ((r(0) as u64) << 8) | ((ctx_reg(regs, 0x28E40 + 4 * slot) as u64 & 0xFF) << 40);
+        let (first, last) = view_slices(r(0xC));
+        Some((base, info, first, last, (ctx_reg(regs, 0x28EE0 + 4 * slot) & 0x1FFF) + 1))
+    };
+    let (base, info, first, last, a3_layers) = one(slot).ok_or(name::TARGET_UNBOUND)?;
+    let format = old::cb_format((info >> 2) & 0x1F, (info >> 8) & 7, (info >> 11) & 3).ok_or(name::TARGET_FORMAT)?;
+    let r = |o: u32| ctx_reg(regs, 0x28C60 + 0x3C * slot + o);
+    let a2 = ctx_reg(regs, 0x28EC0 + 4 * slot);
+    let a3 = ctx_reg(regs, 0x28EE0 + 4 * slot);
+    let (levels, ty3d, mip) = ((a2 >> 28) + 1, (a3 >> 24) & 3 == 2, (r(0xC) >> 26) & 0xF);
+    if ty3d || levels != 1 || mip != 0 || last < first {
+        return Err(name::TARGET_VIEW);
+    }
+    // The image must hold every slice any slot on this base views.
+    let layers = (0..8).filter_map(one).filter(|o| o.0 == base).map(|o| (o.3 + 1).max(o.4)).max().unwrap_or(1).max(last + 1).max(a3_layers);
+    Ok(TargetSpec { base, format, width: ((a2 >> 14) & 0x3FFF) + 1, height: (a2 & 0x3FFF) + 1, layers, slice: first, slice_count: last - first + 1, sw_mode: (a3 >> 14) & 0x1F, compressed: info & (1 << 28) != 0, stencil: false })
+}
+
+/// The depth (and stencil) target from DB_*: D16, D32, or D32 with the stencil plane.
+pub fn depth_target_spec(regs: &Regs) -> Result<TargetSpec, &'static str> {
+    let zinfo = ctx_reg(regs, 0x28040);
+    let sinfo = ctx_reg(regs, 0x28044);
+    let format = match (zinfo & 3, sinfo & 1) {
+        (0, 0) => return Err(name::TARGET_UNBOUND),
+        (1, 0) => vk::Format::D16_UNORM,
+        (3, 0) => vk::Format::D32_SFLOAT,
+        (_, 1) => vk::Format::D32_SFLOAT_S8_UINT,
+        _ => return Err(name::TARGET_FORMAT),
+    };
+    let stencil_base = ((ctx_reg(regs, 0x2804C) as u64) << 8) | ((ctx_reg(regs, 0x2806C) as u64 & 0xFF) << 40);
+    let base = if zinfo & 3 != 0 { ((ctx_reg(regs, 0x28048) as u64) << 8) | ((ctx_reg(regs, 0x28068) as u64 & 0xFF) << 40) } else { stencil_base };
+    let size = ctx_reg(regs, 0x2801C);
+    let view = ctx_reg(regs, 0x28008);
+    let (slice, slice_max) = view_slices(view);
+    let (levels, mip) = (((zinfo >> 16) & 0xF) + 1, (view >> 26) & 0xF);
+    if slice_max < slice || mip != 0 || levels != 1 {
+        return Err(name::TARGET_VIEW);
+    }
+    Ok(TargetSpec {
+        base,
+        format,
+        width: (size & 0x3FFF) + 1,
+        height: ((size >> 16) & 0x3FFF) + 1,
+        layers: slice_max + 1,
+        slice,
+        slice_count: slice_max - slice + 1,
+        // DB_Z_INFO bits 8:4: the swizzle mode (gfx10 layout).
+        sw_mode: (zinfo >> 4) & 0x1F,
+        compressed: zinfo & (1 << 29) != 0,
+        stencil: sinfo & 1 != 0,
+    })
+}
+
+// ---------------------------------------------------------------------------------------------
+// Upload planning (pure)
+// ---------------------------------------------------------------------------------------------
+
+/// One buffer to image copy of an upload.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Region {
+    pub mip: u32,
+    pub layer: u32,
+    pub buffer_offset: u64,
+    /// The mip's size in texels.
+    pub width: u32,
+    pub height: u32,
+}
+
+/// Alignment of each copy's start in the staging buffer (a multiple of every texel and block size, and of 4).
+const STAGE_ALIGN: usize = 16;
+
+/// Detiles array slice `layer` of the resource (`slice` holds its whole mip chain, tiled) into `staging` at its
+/// end: one packed region per mip, in mip order.
+pub fn detile_slice(layout: &NativeLayout, slice: &[u8], layer: u32, staging: &mut Vec<u8>, regions: &mut Vec<Region>) {
+    for (mip, m) in layout.mips.iter().enumerate() {
+        let at = staging.len().next_multiple_of(STAGE_ALIGN);
+        staging.resize(at, 0);
+        let bytes = m.width as usize * m.height as usize * (1usize << layout.elem_log2);
+        staging.resize(at + bytes, 0);
+        layout.detile_mip_into(slice, mip, 0, &mut staging[at..at + bytes]);
+        regions.push(Region { mip: mip as u32, layer, buffer_offset: at as u64, width: m.texel_w, height: m.texel_h });
+    }
+}
+
+/// The hole pattern as compressed-format bytes (`levels` mips of each of `layers`), as one region per (mip, layer).
+pub fn compressed_hole(width: u32, height: u32, levels: u32, layers: impl IntoIterator<Item = u32>, block_bytes: u32, staging: &mut Vec<u8>, regions: &mut Vec<Region>) {
+    for layer in layers {
+        for mip in 0..levels {
+            let (w, h) = ((width >> mip).max(1), (height >> mip).max(1));
+            let at = staging.len().next_multiple_of(STAGE_ALIGN);
+            staging.resize(at + w.div_ceil(4) as usize * h.div_ceil(4) as usize * block_bytes as usize, 0xFF);
+            regions.push(Region { mip, layer, buffer_offset: at as u64, width: w, height: h });
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The device store
+// ---------------------------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Made {
+    Texture,
+    Color,
+    Depth,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct ViewKey {
+    ty: i32,
+    format: i32,
+    aspect: u32,
+    comps: [i32; 4],
+    levels: (u32, u32),
+    layers: (u32, u32),
+    /// What the view is for.
+    purpose: Purpose,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Purpose {
+    Sampled,
+    Storage,
+    Color,
+    Depth,
+}
+
+struct Entry {
+    image: vk::Image,
+    memory: vk::DeviceMemory,
+    format: vk::Format,
+    width: u32,
+    height: u32,
+    levels: u32,
+    layers: u32,
+    aspect: vk::ImageAspectFlags,
+    made: Made,
+    written: bool,
+    views: HashMap<ViewKey, vk::ImageView>,
+    last: Option<Surface>,
+    /// A target's frame-start holes (names), not yet named: see the module doc.
+    pending: Vec<String>,
+}
+
+struct Staging {
+    buffer: vk::Buffer,
+    memory: vk::DeviceMemory,
+}
+
+/// The seam's [`ImageStore`] on the Vulkan device.
+pub struct NativeImages {
+    /// Test tool only (`--textures`): textures with unread T# bits are made instead of refused. Off in the store.
+    pub lax_unread: bool,
+    /// The field the last refused sampler named (`rres_sampler`'s refusal has a name and a field).
+    pub last_sampler_field: &'static str,
+    surfaces: HashMap<u64, Entry>,
+    samplers: HashMap<([u32; 4], bool), vk::Sampler>,
+    staging: Vec<Staging>,
+}
+
+impl Default for NativeImages {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+fn is_int(format: vk::Format) -> bool {
+    let n = format!("{format:?}");
+    n.contains("UINT") || n.contains("SINT")
+}
+
+fn is_compressed(format: vk::Format) -> bool {
+    (vk::Format::BC1_RGB_UNORM_BLOCK.as_raw()..=vk::Format::BC7_SRGB_BLOCK.as_raw()).contains(&format.as_raw())
+}
+
+fn full_range(aspect: vk::ImageAspectFlags, levels: u32, layers: u32) -> vk::ImageSubresourceRange {
+    vk::ImageSubresourceRange { aspect_mask: aspect, base_mip_level: 0, level_count: levels, base_array_layer: 0, layer_count: layers }
+}
+
+/// What a new surface is, before the device sees it.
+struct Plan {
+    base: u64,
+    format: vk::Format,
+    width: u32,
+    height: u32,
+    levels: u32,
+    layers: u32,
+    cube: bool,
+    made: Made,
+    /// The detile layout, or why there is none.
+    layout: Result<NativeLayout, Refusal>,
+    /// The frame-start contents are not usable whatever the save holds (DCC, HTILE): the hole's name.
+    start_hole: Option<&'static str>,
+    /// A depth image's stencil plane exists and its contents are a hole.
+    stencil_hole: bool,
+}
+
+impl NativeImages {
+    pub fn new() -> NativeImages {
+        NativeImages { lax_unread: false, last_sampler_field: "", surfaces: HashMap::new(), samplers: HashMap::new(), staging: Vec::new() }
+    }
+
+    /// Frees the staging buffers of uploads whose submit has completed.
+    pub fn release_staging(&mut self) {
+        let c = ctx();
+        for s in self.staging.drain(..) {
+            unsafe {
+                c.device.destroy_buffer(s.buffer, None);
+                c.device.free_memory(s.memory, None);
+            }
+        }
+    }
+
+    /// The image behind a guest base (read back, copies).
+    pub fn image_at(&self, base: u64) -> Option<(vk::Image, vk::Format, vk::ImageAspectFlags)> {
+        self.surfaces.get(&base).map(|e| (e.image, e.format, e.aspect))
+    }
+
+    /// The frame-start holes of the target at `base` (the pattern it was made with: unproven contents, DCC, HTILE,
+    /// stencil), each with the surface's whole area. Lane B names them when its draw reads the target's old contents.
+    pub fn start_holes(&self, base: u64) -> Vec<Hole> {
+        let Some(e) = self.surfaces.get(&base) else { return Vec::new() };
+        e.pending.iter().map(|n| Hole { name: n.clone(), addr: base, at: None, area: Some(Area { surface: base, x: 0, y: 0, w: e.width, h: e.height }) }).collect()
+    }
+
+    /// Guest bases of every surface made so far, in address order.
+    pub fn bases(&self) -> Vec<u64> {
+        let mut v: Vec<u64> = self.surfaces.keys().copied().collect();
+        v.sort();
+        v
+    }
+
+    /// A sampler from the S# and the recipe's compare flag (the seam's `sampler` has no flag: it passes false).
+    pub fn sampler_cmp(&mut self, s: &[u32; 4], compare: bool) -> Result<vk::Sampler, &'static str> {
+        if let Some(&v) = self.samplers.get(&(*s, compare)) {
+            return Ok(v);
+        }
+        let c = ctx();
+        let caps = SamplerCaps { mirror_once: crate::gpu::vk::mirror_clamp(), max_lod_bias: c.limits.max_sampler_lod_bias, max_anisotropy: c.limits.max_sampler_anisotropy };
+        let spec = rres_sampler::decode(*s, compare, caps).map_err(|r| {
+            self.last_sampler_field = r.field;
+            r.name
+        })?;
+        let ci = rres_sampler::create_info(&spec);
+        let sampler = unsafe { c.device.create_sampler(&ci, None) }.map_err(|e| {
+            crate::warn!("native images: vkCreateSampler: {e}");
+            name::IMAGE_CREATE
+        })?;
+        self.samplers.insert((*s, compare), sampler);
+        Ok(sampler)
+    }
+
+    fn usage_of(format: vk::Format, depth: bool) -> vk::ImageUsageFlags {
+        let c = ctx();
+        let f = unsafe { c.instance.get_physical_device_format_properties(c.pdev, format) }.optimal_tiling_features;
+        let mut u = vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::TRANSFER_DST;
+        if depth {
+            return u | vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT;
+        }
+        if f.contains(vk::FormatFeatureFlags::STORAGE_IMAGE) {
+            u |= vk::ImageUsageFlags::STORAGE;
+        }
+        if f.contains(vk::FormatFeatureFlags::COLOR_ATTACHMENT) && !is_compressed(format) {
+            u |= vk::ImageUsageFlags::COLOR_ATTACHMENT;
+        }
+        u
+    }
+
+    /// Makes the image and fills it: clear and upload recorded through `io.rec`, holes named through `io.holes`.
+    fn create(&mut self, io: &mut Io<'_>, p: Plan) -> Result<(), &'static str> {
+        let c = ctx();
+        let depth = old::is_depth(p.format);
+        let aspect = old::aspects(p.format);
+        let ci = vk::ImageCreateInfo::default()
+            .flags(if p.cube { vk::ImageCreateFlags::CUBE_COMPATIBLE } else { vk::ImageCreateFlags::empty() })
+            .image_type(vk::ImageType::TYPE_2D)
+            .format(p.format)
+            .extent(vk::Extent3D { width: p.width, height: p.height, depth: 1 })
+            .mip_levels(p.levels)
+            .array_layers(p.layers)
+            .samples(vk::SampleCountFlags::TYPE_1)
+            .tiling(vk::ImageTiling::OPTIMAL)
+            .usage(Self::usage_of(p.format, depth))
+            .initial_layout(vk::ImageLayout::UNDEFINED);
+        let image = unsafe { c.device.create_image(&ci, None) }.map_err(|e| {
+            crate::warn!("native images: vkCreateImage {:?} {}x{} lv{} x{}: {e}", p.format, p.width, p.height, p.levels, p.layers);
+            name::IMAGE_CREATE
+        })?;
+        let memory = match c.alloc(unsafe { c.device.get_image_memory_requirements(image) }, vk::MemoryPropertyFlags::DEVICE_LOCAL) {
+            Ok(m) => m,
+            Err(e) => {
+                crate::warn!("native images: image memory: {e}");
+                unsafe { c.device.destroy_image(image, None) };
+                return Err(name::IMAGE_CREATE);
+            }
+        };
+        if let Err(e) = unsafe { c.device.bind_image_memory(image, memory, 0) } {
+            crate::warn!("native images: bind image memory: {e}");
+            unsafe {
+                c.device.destroy_image(image, None);
+                c.device.free_memory(memory, None);
+            }
+            return Err(name::IMAGE_CREATE);
+        }
+        let names = match self.fill(io, image, &p, aspect, depth) {
+            Ok(n) => n,
+            Err(e) => {
+                unsafe {
+                    c.device.destroy_image(image, None);
+                    c.device.free_memory(memory, None);
+                }
+                return Err(e);
+            }
+        };
+        let pending = if p.made == Made::Texture {
+            // A texture is made by its first read: its holes are named now.
+            for n in names {
+                io.holes.hole(Hole { name: n, addr: p.base, at: None, area: Some(Area { surface: p.base, x: 0, y: 0, w: p.width, h: p.height }) });
+            }
+            Vec::new()
+        } else {
+            names
+        };
+        self.surfaces.insert(p.base, Entry { image, memory, format: p.format, width: p.width, height: p.height, levels: p.levels, layers: p.layers, aspect, made: p.made, written: false, views: HashMap::new(), last: None, pending });
+        Ok(())
+    }
+
+    /// The first contents of a new image: the proven bytes of each layer detiled, the hole pattern under everything
+    /// that is not proven, the holes named.
+    fn fill(&mut self, io: &mut Io<'_>, image: vk::Image, p: &Plan, aspect: vk::ImageAspectFlags, depth: bool) -> Result<Vec<String>, &'static str> {
+        let mut names: BTreeSet<String> = BTreeSet::new();
+        let (mut staging, mut regions): (Vec<u8>, Vec<Region>) = (Vec::new(), Vec::new());
+        let mut done: BTreeSet<u32> = BTreeSet::new();
+        match (&p.start_hole, &p.layout) {
+            (Some(n), _) => {
+                names.insert(n.to_string());
+            }
+            (None, Err(r)) => {
+                names.insert(r.name().to_string());
+            }
+            (None, Ok(layout)) => {
+                for layer in 0..p.layers {
+                    let range = GuestRange { base: p.base + layer as u64 * layout.slice_size, len: layout.slice_size };
+                    if let Some(kind) = io.arena.save_hole(range) {
+                        names.insert(hole_name_of_save_kind(kind));
+                        continue;
+                    }
+                    let mut bytes = vec![0u8; layout.slice_size as usize];
+                    match io.arena.read(range, &mut bytes) {
+                        Ok(()) => {
+                            detile_slice(layout, &bytes, layer, &mut staging, &mut regions);
+                            done.insert(layer);
+                        }
+                        Err(e) => {
+                            names.insert(e.to_string());
+                        }
+                    }
+                }
+            }
+        }
+        let whole = done.len() as u32 == p.layers;
+        if p.stencil_hole {
+            names.insert(name::TARGET_STENCIL.to_string());
+        }
+        let c = ctx();
+        let range = full_range(aspect, p.levels, p.layers);
+        io.rec.image_use(image, aspect, Use::TransferDst);
+        let cmd = io.rec.cmd();
+        let mut cleared = false;
+        if depth && (!whole || p.stencil_hole) || !depth && !whole && !is_compressed(p.format) {
+            // The pattern under what is not proven.
+            if depth {
+                unsafe { c.device.cmd_clear_depth_stencil_image(cmd, image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &vk::ClearDepthStencilValue { depth: 0.5, stencil: 0 }, &[range]) };
+            } else {
+                let value = if is_int(p.format) { vk::ClearColorValue { uint32: [1, 0, 1, 1] } } else { vk::ClearColorValue { float32: [1.0, 0.0, 1.0, 1.0] } };
+                unsafe { c.device.cmd_clear_color_image(cmd, image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &value, &[range]) };
+            }
+            cleared = true;
+        } else if !whole && is_compressed(p.format) {
+            // A compressed format has no clear: its pattern is bytes, copied for the layers that did not upload.
+            let missing: Vec<u32> = (0..p.layers).filter(|l| !done.contains(l)).collect();
+            compressed_hole(p.width, p.height, p.levels, missing, old::texel_bytes(p.format), &mut staging, &mut regions);
+        }
+        if cleared && !regions.is_empty() {
+            // The clear and the copies both write the image.
+            io.rec.image_use(image, aspect, Use::TransferDst);
+        }
+        if !regions.is_empty() {
+            let (buffer, memory, ptr) = c.host_buffer(staging.len() as u64, vk::BufferUsageFlags::TRANSFER_SRC).map_err(|e| {
+                crate::warn!("native images: staging {} bytes: {e}", staging.len());
+                name::IMAGE_UPLOAD
+            })?;
+            unsafe { std::ptr::copy_nonoverlapping(staging.as_ptr(), ptr, staging.len()) };
+            self.staging.push(Staging { buffer, memory });
+            let copy_aspect = if depth { vk::ImageAspectFlags::DEPTH } else { aspect };
+            let copies: Vec<vk::BufferImageCopy> = regions
+                .iter()
+                .map(|r| {
+                    vk::BufferImageCopy::default()
+                        .buffer_offset(r.buffer_offset)
+                        .image_subresource(vk::ImageSubresourceLayers { aspect_mask: copy_aspect, mip_level: r.mip, base_array_layer: r.layer, layer_count: 1 })
+                        .image_extent(vk::Extent3D { width: r.width, height: r.height, depth: 1 })
+                })
+                .collect();
+            unsafe { c.device.cmd_copy_buffer_to_image(io.rec.cmd(), buffer, image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &copies) };
+        }
+        Ok(names.into_iter().collect())
+    }
+
+    fn view(&mut self, base: u64, key: ViewKey) -> Result<vk::ImageView, &'static str> {
+        let e = self.surfaces.get_mut(&base).ok_or(name::IMAGE_CREATE)?;
+        if let Some(&v) = e.views.get(&key) {
+            return Ok(v);
+        }
+        let comps = vk::ComponentMapping { r: vk::ComponentSwizzle::from_raw(key.comps[0]), g: vk::ComponentSwizzle::from_raw(key.comps[1]), b: vk::ComponentSwizzle::from_raw(key.comps[2]), a: vk::ComponentSwizzle::from_raw(key.comps[3]) };
+        let mut usage = vk::ImageViewUsageCreateInfo::default().usage(match key.purpose {
+            Purpose::Sampled => vk::ImageUsageFlags::SAMPLED,
+            Purpose::Storage => vk::ImageUsageFlags::STORAGE,
+            Purpose::Color => vk::ImageUsageFlags::COLOR_ATTACHMENT,
+            Purpose::Depth => vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT,
+        });
+        let ci = vk::ImageViewCreateInfo::default()
+            .image(e.image)
+            .view_type(vk::ImageViewType::from_raw(key.ty))
+            .format(vk::Format::from_raw(key.format))
+            .components(comps)
+            .subresource_range(vk::ImageSubresourceRange { aspect_mask: vk::ImageAspectFlags::from_raw(key.aspect), base_mip_level: key.levels.0, level_count: key.levels.1, base_array_layer: key.layers.0, layer_count: key.layers.1 })
+            .push_next(&mut usage);
+        let v = unsafe { ctx().device.create_image_view(&ci, None) }.map_err(|er| {
+            crate::warn!("native images: vkCreateImageView {key:?}: {er}");
+            name::IMAGE_CREATE
+        })?;
+        e.views.insert(key, v);
+        Ok(v)
+    }
+
+    fn remember(&mut self, s: Surface, written: bool) -> Surface {
+        if let Some(e) = self.surfaces.get_mut(&s.base) {
+            e.written |= written;
+            if written || e.last.is_none() {
+                e.last = Some(s);
+            }
+        }
+        s
+    }
+
+    fn target(&mut self, io: &mut Io<'_>, t: TargetSpec, made: Made) -> Result<Surface, &'static str> {
+        let depth = made == Made::Depth;
+        if let Some(e) = self.surfaces.get(&t.base) {
+            if (e.format, e.width, e.height, e.levels) != (t.format, t.width, t.height, 1) || e.layers < t.layers {
+                return Err(name::SURFACE_ALIAS);
+            }
+        } else {
+            let bytes = old::texel_bytes(t.format).min(if depth { 4 } else { 16 });
+            let desc = SurfaceDesc { sw_mode: t.sw_mode, format: layout_format(bytes), width: t.width, height: t.height, levels: 1, slices: t.layers, linear_pitch: None };
+            let plan = Plan {
+                base: t.base,
+                format: t.format,
+                width: t.width,
+                height: t.height,
+                levels: 1,
+                layers: t.layers,
+                cube: false,
+                made,
+                layout: NativeLayout::for_game(&desc),
+                start_hole: t.compressed.then_some(if depth { name::TARGET_HTILE } else { name::TARGET_DCC }),
+                stencil_hole: depth && t.stencil,
+            };
+            self.create(io, plan)?;
+        }
+        let aspect = self.surfaces[&t.base].aspect;
+        let ty = if t.slice_count == 1 { vk::ImageViewType::TYPE_2D } else { vk::ImageViewType::TYPE_2D_ARRAY };
+        let view = self.view(
+            t.base,
+            ViewKey { ty: ty.as_raw(), format: t.format.as_raw(), aspect: aspect.as_raw(), comps: [0; 4], levels: (0, 1), layers: (t.slice, t.slice_count), purpose: if depth { Purpose::Depth } else { Purpose::Color } },
+        )?;
+        let image = self.surfaces[&t.base].image;
+        Ok(self.remember(Surface { base: t.base, image, view, format: t.format, extent: vk::Extent3D { width: t.width, height: t.height, depth: 1 }, aspect }, true))
+    }
+}
+
+impl ImageStore for NativeImages {
+    fn texture(&mut self, io: &mut Io<'_>, tsharp: &[u32; 8], write: bool) -> Result<Surface, &'static str> {
+        let s = texture_spec_with(tsharp, self.lax_unread)?;
+        let t = &s.t;
+        if let Some(e) = self.surfaces.get(&t.base) {
+            // A depth target sampled as a float texture (R32 over D32, R16 over D16): the view is of the depth plane.
+            if old::is_depth(e.format) && (e.width, e.height) == (t.width, t.height) && old::Images::depth_family(s.format).contains(&e.format) {
+                if write || e.levels < s.levels || e.layers < s.layers {
+                    return Err(name::SURFACE_ALIAS);
+                }
+                let (image, format) = (e.image, e.format);
+                let ty = if s.dim == Dim::D2 { vk::ImageViewType::TYPE_2D } else { vk::ImageViewType::TYPE_2D_ARRAY };
+                let key = ViewKey {
+                    ty: ty.as_raw(),
+                    format: format.as_raw(),
+                    aspect: vk::ImageAspectFlags::DEPTH.as_raw(),
+                    comps: [s.swizzle.r.as_raw(), s.swizzle.g.as_raw(), s.swizzle.b.as_raw(), s.swizzle.a.as_raw()],
+                    levels: (s.base_level, s.view_levels),
+                    layers: (s.base_layer, s.view_layers),
+                    purpose: Purpose::Sampled,
+                };
+                let view = self.view(t.base, key)?;
+                let extent = vk::Extent3D { width: (t.width >> s.base_level).max(1), height: (t.height >> s.base_level).max(1), depth: 1 };
+                return Ok(self.remember(Surface { base: t.base, image, view, format, extent, aspect: vk::ImageAspectFlags::DEPTH }, false));
+            }
+            if (e.format, e.width, e.height) != (s.format, t.width, t.height) || e.levels < s.levels || e.layers < s.layers {
+                return Err(name::SURFACE_ALIAS);
+            }
+        } else {
+            let plan = Plan {
+                base: t.base,
+                format: s.format,
+                width: t.width,
+                height: t.height,
+                levels: s.levels,
+                layers: s.layers,
+                cube: matches!(s.dim, Dim::Cube | Dim::CubeArray),
+                made: Made::Texture,
+                layout: s.layout.clone(),
+                start_hole: None,
+                stencil_hole: false,
+            };
+            self.create(io, plan)?;
+        }
+        // A storage view is single level and keeps the identity mapping; a sampled view carries the T#'s swizzle.
+        let ty = match s.dim {
+            Dim::D2 if !write => vk::ImageViewType::TYPE_2D,
+            Dim::D2 | Dim::D2Array => if write && s.dim == Dim::D2 { vk::ImageViewType::TYPE_2D } else { vk::ImageViewType::TYPE_2D_ARRAY },
+            Dim::Cube if !write => vk::ImageViewType::CUBE,
+            Dim::CubeArray if !write => vk::ImageViewType::CUBE_ARRAY,
+            Dim::Cube | Dim::CubeArray => vk::ImageViewType::TYPE_2D_ARRAY,
+        };
+        let (comps, levels) = if write { (IDENTITY, (s.base_level, 1)) } else { (s.swizzle, (s.base_level, s.view_levels)) };
+        let aspect = self.surfaces[&t.base].aspect;
+        let key = ViewKey {
+            ty: ty.as_raw(),
+            format: s.format.as_raw(),
+            aspect: aspect.as_raw(),
+            comps: [comps.r.as_raw(), comps.g.as_raw(), comps.b.as_raw(), comps.a.as_raw()],
+            levels,
+            layers: (s.base_layer, s.view_layers),
+            purpose: if write { Purpose::Storage } else { Purpose::Sampled },
+        };
+        let view = self.view(t.base, key)?;
+        let image = self.surfaces[&t.base].image;
+        let extent = vk::Extent3D { width: (t.width >> s.base_level).max(1), height: (t.height >> s.base_level).max(1), depth: 1 };
+        Ok(self.remember(Surface { base: t.base, image, view, format: s.format, extent, aspect }, write))
+    }
+
+    fn color_target(&mut self, io: &mut Io<'_>, regs: &Regs, slot: u32) -> Result<Surface, &'static str> {
+        let t = color_target_spec(regs, slot)?;
+        self.target(io, t, Made::Color)
+    }
+
+    fn depth_target(&mut self, io: &mut Io<'_>, regs: &Regs) -> Result<Surface, &'static str> {
+        let t = depth_target_spec(regs)?;
+        self.target(io, t, Made::Depth)
+    }
+
+    fn sampler(&mut self, ssharp: &[u32; 4]) -> Result<vk::Sampler, &'static str> {
+        self.sampler_cmp(ssharp, false)
+    }
+
+    fn written(&self, base: u64) -> Option<Surface> {
+        self.surfaces.get(&base).filter(|e| e.written).and_then(|e| e.last)
+    }
+}
+
+impl Drop for NativeImages {
+    fn drop(&mut self) {
+        if self.surfaces.is_empty() && self.samplers.is_empty() && self.staging.is_empty() {
+            return;
+        }
+        let c = ctx();
+        unsafe {
+            c.device.device_wait_idle().ok();
+            for (_, e) in self.surfaces.drain() {
+                for v in e.views.values() {
+                    c.device.destroy_image_view(*v, None);
+                }
+                c.device.destroy_image(e.image, None);
+                c.device.free_memory(e.memory, None);
+            }
+            for (_, s) in self.samplers.drain() {
+                c.device.destroy_sampler(s, None);
+            }
+        }
+        self.release_staging();
+    }
+}
+
+#[cfg(test)]
+mod tests;

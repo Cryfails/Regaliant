@@ -163,6 +163,9 @@ pub fn run_frame(host: &Arc<FileHost>, i: usize, loops: usize) -> Result<FrameRu
 
 /// The command line's run. Returns the exit code.
 pub fn replay_main(args: &[String]) -> i32 {
+    if let Some(code) = super::images::sheet_hook(args) {
+        return code;
+    }
     let a = match parse_replay_args(args) {
         Ok(a) => a,
         Err(e) => {

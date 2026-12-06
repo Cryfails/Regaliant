@@ -221,6 +221,14 @@ impl State {
         Ok(())
     }
 
+    /// Records the commands that take a command buffer from `old` (None: nothing is known to be set) to `self`.
+    /// The entry the native frame replay's draw lane (`native_frame::draw`) uses; the commands are `visit`'s.
+    pub(in crate::gpu) unsafe fn record_changes(
+        &self, old: Option<&State>, caps: Capabilities, cb: vk::CommandBuffer, d: &ash::Device, f: &ash::ext::shader_object::DeviceFn,
+    ) -> u64 {
+        self.visit(old, caps, |command| unsafe { command.record(cb, d, f) }).recorded
+    }
+
     pub(super) fn visit(&self, old: Option<&State>, caps: Capabilities, mut record: impl FnMut(Command)) -> StateCalls {
         use Command as C;
         use ShaderState as S;

@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 static TOOL: AtomicBool = AtomicBool::new(false);
 
-pub(super) fn enable_tool() {
+pub(in crate::gpu) fn enable_tool() {
     TOOL.store(true, Ordering::Relaxed);
 }
 

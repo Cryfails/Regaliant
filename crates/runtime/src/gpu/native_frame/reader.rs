@@ -62,6 +62,10 @@ pub struct CommandCtx<'a> {
     pub index_count: u32,
     pub draw_indirect_base: u64,
     pub dispatch_indirect_base: u64,
+    /// NUM_INSTANCES as the walk holds it (1 until a packet sets it): what a DRAW_INDEX_AUTO draws.
+    pub num_instances: u32,
+    /// The packet carries the predicate bit and a SET_PREDICATION is active.
+    pub predicated: bool,
 }
 
 /// Called for every draw and dispatch packet, after it is counted.
@@ -471,11 +475,11 @@ impl Reader {
             op::DRAW_INDEX_2 | op::DRAW_INDEX_AUTO | op::DRAW_INDEX_OFFSET_2 | op::DRAW_INDIRECT | op::DRAW_INDEX_INDIRECT
             | op::DRAW_INDIRECT_MULTI | op::DRAW_INDEX_INDIRECT_MULTI | op::DRAW_INDEX_MULTI_AUTO => {
                 self.draw(opcode, h);
-                self.notify(opcode, at, n, p);
+                self.notify(opcode, h, at, n, p);
             }
             op::DISPATCH_DIRECT | op::DISPATCH_INDIRECT => {
                 self.dispatch(opcode, h, n, p);
-                self.notify(opcode, at, n, p);
+                self.notify(opcode, h, at, n, p);
             }
             op::WRITE_DATA => self.write_data(n, p),
             op::COPY_DATA => self.copy_data(p),
@@ -556,7 +560,7 @@ impl Reader {
     }
 
     /// Hands a draw or dispatch to the hook (one `Option` test when there is none).
-    fn notify(&mut self, opcode: u32, at: u64, n: u64, p: &dyn Fn(u64) -> u32) {
+    fn notify(&mut self, opcode: u32, h: u32, at: u64, n: u64, p: &dyn Fn(u64) -> u32) {
         let Some(mut hook) = self.hook.take() else { return };
         let payload: Vec<u32> = (0..n.min(16)).map(p).collect();
         hook.command(&CommandCtx {
@@ -568,6 +572,8 @@ impl Reader {
             index_count: self.index_count,
             draw_indirect_base: self.draw_indirect_base,
             dispatch_indirect_base: self.dispatch_indirect_base,
+            num_instances: self.num_instances,
+            predicated: h & 1 != 0 && self.pred.is_some(),
         });
         self.hook = Some(hook);
     }

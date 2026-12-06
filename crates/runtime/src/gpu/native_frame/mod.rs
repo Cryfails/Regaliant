@@ -21,6 +21,7 @@
 
 pub(crate) mod detile;
 pub mod census;
+pub mod draw;
 pub mod compute;
 pub mod effects;
 pub mod file_host;
@@ -33,6 +34,7 @@ pub(crate) mod present;
 pub mod save;
 pub mod savefmt;
 pub mod submit;
+pub mod targets;
 pub mod trace;
 pub(crate) mod worker;
 

@@ -406,13 +406,14 @@ impl<'a> Writer<'a> {
 
     /// Whether resource `r`'s image is left out: one of its guards fails on its word as memory
     /// holds it (read in the same pass as the record's copy of that load, which the module tests).
+    /// A load the program reads on the GPU (`gpu_load`, a data-only word as the particle program's
+    /// flag) is read here too: the T# beside it in the same table is read from guest memory as
+    /// well, and the T#s read again at execution are the walk's (all but 33 of 7.2 million, run
+    /// -163444). Skipped, the particle program's guard never ran in play (that run).
     fn guarded_out(&self, r: usize, c: &mut Ctx) -> bool {
         let Some(gs) = self.guards.get(r) else { return false };
         for g in gs {
             let k = g.load as usize;
-            if self.gpu_load(k) {
-                continue;
-            }
             let l = &self.plan.loads[k];
             let Some(a) = self.chain(self.load_link[k], c).and_then(|b| b.checked_add(l.offset as u64 + 4 * g.dword as u64)) else { continue };
             let mut w = [0u32];
@@ -1229,6 +1230,41 @@ mod tests {
         assert_eq!(&out[cb..cb + 2], &[0x0888_0000, 0x10]);
         let ab = tl::addr_info_offset(&plan) as usize;
         assert_eq!(&out[ab..ab + 2], &[0, 0xD100]);
+    }
+
+    /// An image read only under a flag of a word the program reads on the GPU (`gpu_load`, as the
+    /// particle program's): left out where the flag is off, its T# not registered, and kept where
+    /// it is on.
+    #[test]
+    fn guard_reads_a_gpu_load() {
+        let p = Ptr::User(0);
+        let at = |o: u32| (0..8).map(|k| Prov::Mem(p.clone(), o + 4 * k)).collect::<Vec<_>>();
+        let mut plan = Plan::default();
+        plan.resources.push(res(ResKind::Image, at(0x20)));
+        plan.loads.push(ScalarLoad { ptr: p.clone(), offset: 0x80, dwords: 1 });
+        plan.load_data.push(true);
+        let mut spec = spec(vec![tl::ResSpec::Image { dim: ImageDim::D2, class: NumClass::Float, depth: false }]);
+        spec.gpu_loads = 1;
+        let layout = tl::native::layout(&[], &plan, &spec).unwrap();
+        let mut w = Writer::new(&plan, &spec, &layout);
+        assert!(w.gpu_load(0));
+        w.guards = vec![vec![crate::guards::Guard { load: 0, dword: 0, mask: 0x400, value: 0, eq: false }]];
+        let table = 0x12_3400_0000u64;
+        let t: [u32; 8] = [0x1234_5600, 0x0010_0012, 0x7FF, 0x9000_0000, 0, 0, 0, 0];
+        let hi = layout.handles.iter().find(|h| h.resource == 0).unwrap().at as usize;
+        let user = [table as u32, (table >> 32) as u32];
+        for (flag, index, guarded, images) in [(0u32, 0u32, 1u32, 0usize), (0x400, 101, 0, 1)] {
+            let mut m = HashMap::new();
+            for k in 0..8 {
+                m.insert(table + 0x20 + 4 * k, t[k as usize]);
+            }
+            m.insert(table + 0x80, flag);
+            let mut mem = Mem(m);
+            let mut reg = Reg::default();
+            let mut out = vec![0xFFFF_FFFF; w.dwords()];
+            let o = w.write(&user, 0x10_0888_0000, &mut mem, &mut reg, &mut out).unwrap();
+            assert_eq!((out[hi], o.guarded, reg.images.len()), (index, guarded, images), "flag {flag:#x}");
+        }
     }
 
     #[test]

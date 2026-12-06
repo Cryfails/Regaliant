@@ -251,6 +251,7 @@ impl Session {
             w.with_ctx(|cx, _, dispatch| dispatch.frame_end(cx));
             // Everything recorded is on the card before the arena goes.
             w.rec.submit_wait().map_err(|e| format!("final submit: {e}"))?;
+            w.holes_after_fence();
         }
         let (holes, draws, dispatches, submits, barriers, carry, unrun) = {
             let w = sh.world();

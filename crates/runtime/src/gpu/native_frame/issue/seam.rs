@@ -536,17 +536,19 @@ pub struct Ctx<'a> {
     /// nothing). A consumer that skips a command it cannot prove writes nothing notes the ranges it would have
     /// written here (`note`, `note_image`), or `raise`s when it cannot know them.
     pub unrun: UnrunBook<'a>,
+    /// The device address of the GPU refusal ring (`ring.rs`), for the shaders that append to it; 0 where there is none.
+    pub ring: u64,
 }
 
 impl<'a> Ctx<'a> {
     /// The replay's context: the walk keeps the unrun book.
     pub fn replay(io: Io<'a>, images: &'a mut dyn ImageStore, shaders: &'a dyn ShaderStore, unrun: &'a mut Unrun) -> Ctx<'a> {
-        Ctx { io, images, shaders, unrun: UnrunBook::replay(unrun) }
+        Ctx { io, images, shaders, unrun: UnrunBook::replay(unrun), ring: 0 }
     }
 
     /// A live engine's context: it runs every command, so there is no unrun book.
     pub fn live(io: Io<'a>, images: &'a mut dyn ImageStore, shaders: &'a dyn ShaderStore) -> Ctx<'a> {
-        Ctx { io, images, shaders, unrun: UnrunBook::live() }
+        Ctx { io, images, shaders, unrun: UnrunBook::live(), ring: 0 }
     }
 }
 

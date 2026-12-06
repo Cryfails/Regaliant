@@ -9,6 +9,7 @@
 
 use super::arena::{RangeSet, Written};
 use super::seam::{BufRef, Recorder, Use};
+use crate::gpu::native_frame::ring::Ring;
 use crate::gpu::vk::ctx;
 use ash::vk;
 use ash::vk::Handle;
@@ -139,6 +140,10 @@ pub struct VkRecorder {
     staging: Option<(vk::Buffer, vk::DeviceMemory, *mut u8, u64)>,
     /// Submits made (a read back, the final copy).
     pub submits: u64,
+    /// The GPU refusal ring (`ring.rs`): reset in the frame's first command buffer, read after the final fence.
+    ring: Ring,
+    /// The ring has not been reset for the frame being recorded.
+    ring_reset: bool,
 }
 
 // SAFETY: the mapped pointer is the recorder's own staging memory; the walk is the only user.
@@ -166,7 +171,15 @@ impl VkRecorder {
                     return Err(format!("recorder fence: {e}"));
                 }
             };
-            Ok(VkRecorder { pool, cmd, fence, open: false, submitted: false, hazards: Hazards::default(), images: HashMap::new(), runs, written, dirty: RangeSet::default(), staging: None, submits: 0 })
+            let ring = match Ring::create() {
+                Ok(r) => r,
+                Err(e) => {
+                    c.device.destroy_fence(fence, None);
+                    c.device.destroy_command_pool(pool, None);
+                    return Err(format!("recorder ring: {e}"));
+                }
+            };
+            Ok(VkRecorder { pool, cmd, fence, open: false, submitted: false, hazards: Hazards::default(), images: HashMap::new(), runs, written, dirty: RangeSet::default(), staging: None, submits: 0, ring, ring_reset: true })
         }
     }
 
@@ -182,6 +195,12 @@ impl VkRecorder {
         assert!(!self.open, "a frame starts after the last one was submitted");
         self.hazards.reset();
         self.written = written;
+        self.ring_reset = true;
+    }
+
+    /// The refusal ring: its device address goes to the shaders (`Ctx::ring`), its holes are read after the final fence.
+    pub fn ring(&self) -> &Ring {
+        &self.ring
     }
 
     /// The guest ranges written since the last call (and forgets them).
@@ -203,6 +222,10 @@ impl VkRecorder {
             self.memory_barrier();
             self.hazards.reset();
         }
+        if self.ring_reset {
+            self.ring_reset = false;
+            self.ring.reset(self.cmd);
+        }
     }
 
     fn memory_barrier(&self) {
@@ -219,6 +242,8 @@ impl VkRecorder {
     pub fn submit_wait(&mut self) -> Result<(), &'static str> {
         self.begin();
         let c = ctx();
+        // The ring's shader writes are visible to the host once this submit's fence is waited for.
+        self.ring.to_host(self.cmd);
         unsafe {
             if let Err(e) = c.device.end_command_buffer(self.cmd) {
                 crate::error!("native issue: vkEndCommandBuffer: {e}");

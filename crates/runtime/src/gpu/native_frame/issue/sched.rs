@@ -224,7 +224,9 @@ impl World {
     /// Runs `f` with the seam's context and the two consumers.
     pub fn with_ctx<R>(&mut self, f: impl FnOnce(&mut Ctx<'_>, &mut dyn DrawConsumer, &mut dyn DispatchConsumer) -> R) -> R {
         let World { images, shaders, draw, dispatch, rec, holes, arena, unrun, .. } = self;
+        let ring = rec.ring().address();
         let mut cx = Ctx::replay(Io { arena: &*arena, rec: &mut *rec as &mut dyn Recorder, holes: &mut *holes as &mut dyn HoleSink }, &mut **images, &**shaders, unrun);
+        cx.ring = ring;
         f(&mut cx, &mut **draw, &mut **dispatch)
     }
 
@@ -255,6 +257,13 @@ impl World {
         op(&mut self.rec, b)?;
         self.arena.note_cp_written(r);
         Ok(())
+    }
+
+    /// The holes the frame's shaders put in the refusal ring. Called once at frame close, after the final fence (replay
+    /// and test builds).
+    pub fn holes_after_fence(&mut self) {
+        let found = self.rec.ring().holes_after_fence();
+        self.holes.0.extend(found);
     }
 
     /// What a session keeps after a frame: the consumers, the recorder and the arena (the frame's holes and tallies are

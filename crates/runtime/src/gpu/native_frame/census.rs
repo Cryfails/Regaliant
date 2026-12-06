@@ -339,6 +339,9 @@ struct DepthT {
     z_info: u32,
     s_info: u32,
     htile: bool,
+    /// DB_RENDER_CONTROL (0x28000) and DB_DEPTH_CONTROL (0x28800) at the command: what an HTILE-only draw does is in them.
+    render_control: u32,
+    depth_control: u32,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Default)]
@@ -356,7 +359,7 @@ impl Targets {
         }
         if let Some(d) = &self.depth {
             s.push(format!(
-                "depth {:#x} {}x{} DB_Z_INFO {:#x} (fmt {}, sw_mode bits 8:4 = {}, htile {}) DB_STENCIL_INFO {:#x} stencil_base {:#x}",
+                "depth {:#x} {}x{} DB_Z_INFO {:#x} (fmt {}, sw_mode bits 8:4 = {}, htile {}) DB_STENCIL_INFO {:#x} stencil_base {:#x} DB_RENDER_CONTROL {:#x} DB_DEPTH_CONTROL {:#x}",
                 d.base,
                 d.width,
                 d.height,
@@ -365,7 +368,9 @@ impl Targets {
                 (d.z_info >> 4) & 31,
                 d.htile,
                 d.s_info,
-                d.stencil_base
+                d.stencil_base,
+                d.render_control,
+                d.depth_control
             ));
         }
         if s.is_empty() {
@@ -420,6 +425,8 @@ fn targets_of(regs: &Regs) -> Targets {
             z_info: z,
             s_info: s,
             htile: z & (1 << 29) != 0,
+            render_control: clean(0x28000),
+            depth_control: clean(0x28800),
         });
     }
     t

@@ -948,7 +948,16 @@ pub(in crate::gpu) fn is_plain_sample(name: &str) -> bool {
 }
 
 /// A draw that changes no colour, depth, stencil or memory: it can only act on the depth surface's HTILE metadata
-/// (an in-place decompress or a resummarize), which native targets do not have. The replay draws nothing for it.
+/// (an in-place decompress or a resummarize), which native targets do not have. The replay records nothing for it, and
+/// it neither marks nor refuses any level of the image ledger (the depth is not written by it).
+///
+/// A native engine does this the same way. Mesa's AMD drivers do the in-place decompress as a draw with depth and stencil
+/// writes off and compression disabled on the view (radeonsi `si_blit_decompress_zs_planes_in_place`, `si_blit.c`;
+/// RADV `radv_meta_decompress.c`: `depthWriteEnable = false`, `stencilTestEnable = false`, `depth_compress_disable` on
+/// the view), so it is a pure metadata operation on the depth image. Vulkan has no such draw: RADV does the same
+/// expand itself on the layout transition that follows (`radv_cmd_buffer.c`, a depth image leaving an HTILE-compressed
+/// layout is `radv_expand_depth_stencil`), and the recorder's `image_use` makes that transition for the later T# read
+/// of the depth image, over every mip and layer.
 /// True only when every one of these holds (AMD field names, `gc_10_1_0_sh_mask.h`):
 /// * DB_RENDER_CONTROL (0x28000) has no bit outside 4 to 6 (RESUMMARIZE_ENABLE, STENCIL_COMPRESS_DISABLE,
 ///   DEPTH_COMPRESS_DISABLE): not DEPTH_CLEAR_ENABLE (0), STENCIL_CLEAR_ENABLE (1), the copies, DECOMPRESS_ENABLE (12);
@@ -1231,13 +1240,17 @@ fn check_unrun_reads(cx: &Ctx<'_>, pair: &StagePair, items: [&[Item]; 2], issue:
                     if super::images::texture_bytes(&t).is_ok_and(|r| unrun.covers_memory(r)) {
                         return Err(hole::READ_BEFORE_WRITE);
                     }
-                    // The image's own contents: nothing that ran wrote them and the save does not prove them.
-                    if let Some(name) = cx.images.unproven_contents(Tsharp::decode(&t).base) {
+                    // The image's own contents, level by level over the view: nothing that ran wrote them and the save does not
+                    // prove them.
+                    let d = Tsharp::decode(&t);
+                    if let Some((name, _level)) = cx.images.unproven_contents(d.base, d.base_level, d.last_level) {
                         return Err(name);
                     }
                 }
                 Item::StorageImage { res, .. } if io.is_read(res) => {
-                    if let Some(name) = cx.images.unproven_contents(Tsharp::decode(&io.storage_texture(res)?).base) {
+                    // A storage view is its base level only.
+                    let d = Tsharp::decode(&io.storage_texture(res)?);
+                    if let Some((name, _level)) = cx.images.unproven_contents(d.base, d.base_level, d.base_level) {
                         return Err(name);
                     }
                 }
@@ -1883,7 +1896,7 @@ impl DrawLane {
             for n in names {
                 if self.named.insert((base, n.clone())) {
                     let area = cx.images.start_holes(base).into_iter().find(|h| &h.name == n).and_then(|h| h.area);
-                    cx.io.holes.hole(Hole { name: n.clone(), addr: base, at: None, area });
+                    cx.io.holes.hole(Hole { name: n.clone(), addr: base, at: None, area, detail: None });
                 }
             }
         };
@@ -2164,7 +2177,7 @@ impl DrawConsumer for DrawLane {
         for (at, slot) in self.wd.slots.iter().zip(bytes.chunks_exact(WATCHDOG_SLOT_BYTES as usize)) {
             let word = |i: usize| u32::from_le_bytes([slot[4 * i], slot[4 * i + 1], slot[4 * i + 2], slot[4 * i + 3]]);
             if word(0) != 0 {
-                cx.io.holes.hole(Hole { name: LOOP_WATCHDOG_STOPPED.to_string(), addr: word(1) as u64 | (word(2) as u64) << 32, at: Some(*at), area: None });
+                cx.io.holes.hole(Hole { name: LOOP_WATCHDOG_STOPPED.to_string(), addr: word(1) as u64 | (word(2) as u64) << 32, at: Some(*at), area: None, detail: None });
             }
         }
     }

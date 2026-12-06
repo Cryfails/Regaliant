@@ -91,15 +91,19 @@ pub struct Hole {
     /// The command it belongs to, if any.
     pub at: Option<At>,
     pub area: Option<Area>,
+    /// What the refusal adds to its name, when it has more than the name: the first level whose contents nothing proved
+    /// (`image_contents_unproven`, `read_before_write` of a dispatch's image), or the first command that noted a write of
+    /// the range read (`unrun_writer_read`). Printed as `detail <n>`.
+    pub detail: Option<u32>,
 }
 
 impl Hole {
     pub fn new(name: impl Into<String>, addr: u64) -> Hole {
-        Hole { name: name.into(), addr, at: None, area: None }
+        Hole { name: name.into(), addr, at: None, area: None, detail: None }
     }
 }
 
-/// The line `holes-<i>.txt` holds for a hole: `hole <name> <addr> [q<queue> #<seq>] [area <surface> x,y wxh]`.
+/// The line `holes-<i>.txt` holds for a hole: `hole <name> <addr> [q<queue> #<seq>] [area <surface> x,y wxh] [detail <n>]`.
 impl fmt::Display for Hole {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "hole {} {:#x}", self.name, self.addr)?;
@@ -108,6 +112,9 @@ impl fmt::Display for Hole {
         }
         if let Some(a) = &self.area {
             write!(f, " area {:#x} {},{} {}x{}", a.surface, a.x, a.y, a.w, a.h)?;
+        }
+        if let Some(d) = self.detail {
+            write!(f, " detail {d}")?;
         }
         Ok(())
     }
@@ -227,9 +234,18 @@ pub struct Unrun {
     /// Memory of images a skipped command would have written (targets and storage images). Buffer-like reads check
     /// it; a texture read is checked against the image store's own record of the surface (by base) instead.
     pub images: super::arena::RangeSet,
+    /// The number (`At::seq`) of the command the walk is at: the command a `note` or `note_image` is made for. [`Unrun::NO_CMD`]
+    /// for a CP write, fill or copy (no command of the consumers).
+    pub cmd: u64,
+    /// Each noted range with the command that noted it: (start, end, command). `writer` answers from it.
+    pub log: Vec<(u64, u64, u64)>,
 }
 
 impl Unrun {
+    /// The `cmd` of a note made for a CP operation of the walk itself.
+    pub const NO_CMD: u64 = u64::MAX;
+
+
     /// A skipped command whose written ranges cannot be known: any later read may see what it wrote.
     pub fn raise(&mut self, why: &'static str) {
         self.unknown += 1;
@@ -239,12 +255,23 @@ impl Unrun {
 
     /// A skipped command wrote (would have written) this buffer range.
     pub fn note(&mut self, r: GuestRange) {
-        self.ranges.add(r.base, r.base.saturating_add(r.len));
+        let end = r.base.saturating_add(r.len);
+        self.ranges.add(r.base, end);
+        self.log.push((r.base, end, self.cmd));
     }
 
     /// A skipped command would have written this image's memory.
     pub fn note_image(&mut self, r: GuestRange) {
-        self.images.add(r.base, r.base.saturating_add(r.len));
+        let end = r.base.saturating_add(r.len);
+        self.images.add(r.base, end);
+        self.log.push((r.base, end, self.cmd));
+    }
+
+    /// The first command (the lowest number) that noted a range meeting `r`, buffer or image, if any. `Unrun::NO_CMD` when
+    /// only a CP operation did.
+    pub fn writer(&self, r: GuestRange) -> Option<u64> {
+        let end = r.base.saturating_add(r.len);
+        self.log.iter().filter(|&&(s, e, _)| s < end && r.base < e).map(|&(_, _, c)| c).min()
     }
 
     /// Whether the range may hold something a skipped command wrote (a buffer-like read: vertex, index, indirect
@@ -366,15 +393,16 @@ pub struct FrameStart {
 }
 
 /// The image operations a program applies to one image resource, by kind. All false: nothing is proven (a resource no
-/// instruction names). `other` is any instruction that is not a plain sample, a non-compare gather or a fetch
-/// (compare, store, atomic, resource info, lod query, an unnamed opcode).
+/// instruction names). `store` is `image_store` or `image_store_mip`. `other` is any instruction that is not a plain
+/// sample, a non-compare gather, a fetch or a store (compare, atomic, resource info, lod query, an unnamed opcode).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct ImageUses {
     pub sample: bool,
     pub gather: bool,
     pub fetch: bool,
+    pub store: bool,
     pub other: bool,
-    /// The exact instruction forms of the sample, gather and fetch uses (`images/envelope.rs` `F_*` bits; the bit
+    /// The exact instruction forms of the sample, gather, fetch and store uses (`images/envelope.rs` `F_*` bits; the bit
     /// `F_UNLISTED` for a plain form the probes did not run). Zero when there is no such use.
     pub forms: u16,
 }
@@ -385,6 +413,7 @@ impl ImageUses {
             sample: self.sample || o.sample,
             gather: self.gather || o.gather,
             fetch: self.fetch || o.fetch,
+            store: self.store || o.store,
             other: self.other || o.other,
             forms: self.forms | o.forms,
         }
@@ -430,12 +459,24 @@ pub trait ImageStore {
     fn refused_write(&mut self, base: u64) {
         let _ = base;
     }
-    /// Whether a command that runs may read the surface at `base` now: None when its contents are proven (the save
-    /// proves them, or a command that ran wrote it this frame), else the name the reader is refused by. The hole
-    /// pattern a store fills a surface with is for the hole picture only; no command that runs reads it. A store that
-    /// keeps no such record says None (the default).
-    fn unproven_contents(&self, base: u64) -> Option<&'static str> {
-        let _ = base;
+    /// [`ImageStore::mark_written`] for mip levels `lo..=hi` of the surface at `base`. The default is the whole-surface
+    /// call and keeps no level record.
+    fn mark_written_levels(&mut self, base: u64, lo: u32, hi: u32) {
+        let _ = (lo, hi);
+        self.mark_written(base);
+    }
+    /// [`ImageStore::refused_write`] for mip levels `lo..=hi`.
+    fn refused_write_levels(&mut self, base: u64, lo: u32, hi: u32) {
+        let _ = (lo, hi);
+        self.refused_write(base);
+    }
+    /// Whether a command that runs may read mip levels `lo..=hi` of the surface at `base` now: None when the contents of
+    /// every one are proven (the save proves them, or a command that ran wrote the level this frame with no refused or
+    /// skipped writer of it), else the name the reader is refused by and the first level that fails. The hole pattern a
+    /// store fills a surface with is for the hole picture only; no command that runs reads it. A store that keeps no
+    /// such record says None (the default).
+    fn unproven_contents(&self, base: u64, lo: u32, hi: u32) -> Option<(&'static str, u32)> {
+        let _ = (base, lo, hi);
         None
     }
     /// The frame-start holes of the target at `base` that are not named yet: its contents at the start of the frame, as
@@ -764,6 +805,12 @@ mod tests {
         assert!(cx.unrun.covers(GuestRange { base: 0x5000, len: 4 }));
         assert_eq!(holes.0.len(), 1);
         assert_eq!(holes.0[0].to_string(), "hole store_miss 0x2000 q0 #3");
+        // A hole with a detail prints it last; one without prints as before.
+        let mut d = Hole::new("unrun_writer_read", 0x10_0936_22b0);
+        d.at = Some(at);
+        assert_eq!(d.to_string(), "hole unrun_writer_read 0x10093622b0 q0 #3");
+        d.detail = Some(2044);
+        assert_eq!(d.to_string(), "hole unrun_writer_read 0x10093622b0 q0 #3 detail 2044");
     }
 
     #[test]
@@ -796,6 +843,28 @@ mod tests {
         assert_eq!((u.unknown, u.first, u.why.get("a"), u.why.get("b")), (3, Some("a"), Some(&2), Some(&1)));
         assert!(u.covers(GuestRange { base: 0x9_0000, len: 4 }) && u.covers_memory(GuestRange { base: 0x9_0000, len: 4 }));
         assert!(!u.covers_known(GuestRange { base: 0x9_0000, len: 4 }) && u.covers_known(buffer_read));
+    }
+
+    #[test]
+    fn the_book_names_the_first_command_that_noted_a_range_that_meets_the_read() {
+        let mut u = Unrun::default();
+        let r = |base: u64, len: u64| GuestRange { base, len };
+        assert_eq!(u.writer(r(0x1000, 0x100)), None);
+        u.cmd = 2044;
+        u.note(r(0x1000, 0x28));
+        u.cmd = 2056;
+        u.note(r(0x1028, 0x28));
+        u.note_image(r(0x8000, 0x100));
+        u.cmd = Unrun::NO_CMD;
+        u.note(r(0x1000, 0x1000));
+        // The first (lowest) command among those whose range meets the read.
+        assert_eq!(u.writer(r(0x1030, 4)), Some(2056));
+        assert_eq!(u.writer(r(0x1020, 0x10)), Some(2044));
+        assert_eq!(u.writer(r(0x8010, 4)), Some(2056));
+        assert_eq!(u.writer(r(0x1800, 4)), Some(Unrun::NO_CMD), "only a CP operation noted it");
+        assert_eq!(u.writer(r(0x3000, 4)), None);
+        // Where it must change nothing: the answers of `covers` are the same ranges as before.
+        assert!(u.covers(r(0x1030, 4)) && u.covers(r(0x8010, 4)) && !u.covers(r(0x3000, 4)));
     }
 
     #[test]

@@ -215,10 +215,10 @@ fn with_level(mut w: [u32; 8], level: u32) -> [u32; 8] {
     w
 }
 
-const S: ImageUses = ImageUses { sample: true, gather: false, fetch: false, other: false, forms: 0 };
-const G: ImageUses = ImageUses { sample: false, gather: true, fetch: false, other: false, forms: 0 };
-const F: ImageUses = ImageUses { sample: false, gather: false, fetch: true, other: false, forms: 0 };
-const SGF: ImageUses = ImageUses { sample: true, gather: true, fetch: true, other: false, forms: 0 };
+const S: ImageUses = ImageUses { sample: true, gather: false, fetch: false, store: false, other: false, forms: 0 };
+const G: ImageUses = ImageUses { sample: false, gather: true, fetch: false, store: false, other: false, forms: 0 };
+const F: ImageUses = ImageUses { sample: false, gather: false, fetch: true, store: false, other: false, forms: 0 };
+const SGF: ImageUses = ImageUses { sample: true, gather: true, fetch: true, store: false, other: false, forms: 0 };
 
 /// A T# of type `ty` and format code `fmt`, `w` x `h`, views level `base`..=`last` of a chain of `max_mip + 1` levels
 /// (`max_mip` 0: the view's last level is the chain), DCC on or off, resource level `level`; identity selectors, 64 KiB S.
@@ -280,6 +280,85 @@ fn level_zero_inside_a_row_is_accepted_and_read_as_one() {
     let (a, b) = (texture_spec_for(&TITLE_A, S).unwrap(), texture_spec_for(&TITLE_B, S).unwrap());
     assert!(a.dcc && !b.dcc);
     assert_eq!(texture_spec_for(&TITLE_A, SGF).unwrap().format, texture_spec(&with_level(TITLE_A, 1)).unwrap().format);
+}
+
+/// The Hi-Z pyramid's and its depth source's T# words as the title's 4-2 frame binds them (resource level bit 0,
+/// 32_FLOAT, 2D, swizzle mode 9 and 24, no DCC), from the census of that frame: the consumers P2 to P5 sample the
+/// whole chain (`image_sample_l`, levels 0 to 8 of 9); the producer loads level k-1 (or the depth) and stores level k.
+const HIZ_CHAIN: [u32; 8] = [0x1102_7a00, 0xc160_0000, 0x003f_c07f, 0x9098_0924, 0, 0x0070_0080, 0, 0];
+const HIZ_DEPTH: [u32; 8] = [0x1102_5900, 0xc160_0000, 0x007f_c0ff, 0x9180_0924, 0, 0x0070_0000, 0, 0];
+
+fn hiz_level(k: u32) -> [u32; 8] {
+    let mut w = HIZ_CHAIN;
+    w[3] = 0x9090_0924 | k << 12 | k << 16;
+    w
+}
+
+/// The exact T# words the 4-2 trace shows are accepted (round 4 rows) for the instruction forms the programs apply to them,
+/// and the accepted T# decodes as the resource level 1 T# does. A store is accepted through a single-level view only. A
+/// variant with ten mips refuses `:levels`, a 1024x256 chain refuses `:size`, and every form outside a row refuses `:op`.
+#[test]
+fn the_hiz_pyramid_and_its_depth_source_are_inside_the_envelope() {
+    use envelope::*;
+    let op = "texture_resource_level_zero:op";
+    // The words from the trace, one by one (the census prints levels 0 to 8 for the producer, the full chain for P2 to P5).
+    assert_eq!(hiz_level(0)[3], 0x9090_0924);
+    assert_eq!(hiz_level(1)[3], 0x9091_1924);
+    assert_eq!(hiz_level(8)[3], 0x9098_8924);
+    let one = |mut w: [u32; 8]| {
+        w[2] |= 1 << 31;
+        w
+    };
+    // The consumers: the whole chain, `image_sample_l`; the producer also loads from it.
+    let chain = texture_spec_for(&HIZ_CHAIN, uses_of(F_SAMPLE_L)).unwrap();
+    assert_eq!((chain.levels, chain.base_level, chain.view_levels, chain.format), (9, 0, 9, vk::Format::R32_SFLOAT));
+    assert_eq!((chain.t.width, chain.t.height, chain.dcc), (512, 256, false));
+    assert_eq!(chain.view_levels, texture_spec(&one(HIZ_CHAIN)).unwrap().view_levels);
+    assert!(texture_spec_for(&HIZ_CHAIN, uses_of(F_SAMPLE_L | F_LOAD)).is_ok());
+    // The producer: one level at a time, loads and stores.
+    for k in 0..9 {
+        let w = hiz_level(k);
+        for f in [F_LOAD, F_STORE, F_LOAD | F_STORE, F_SAMPLE_L, F_SAMPLE_L | F_LOAD | F_STORE] {
+            let z = texture_spec_for(&w, uses_of(f)).unwrap();
+            let o = texture_spec(&one(w)).unwrap();
+            assert_eq!((z.levels, z.base_level, z.view_levels, z.format, z.t.base), (o.levels, k, 1, o.format, o.t.base), "level {k} forms {f}");
+        }
+    }
+    // The depth source: one level, 1024x512, loaded and sampled.
+    for f in [F_LOAD, F_SAMPLE_L, F_SAMPLE_L | F_LOAD] {
+        let z = texture_spec_for(&HIZ_DEPTH, uses_of(f)).unwrap();
+        assert_eq!((z.t.width, z.t.height, z.levels, z.dcc), (1024, 512, 1, false));
+    }
+    // Refused by the op clause: no proven op at all, a store on the depth, a store on the chain view, `image_store_mip`,
+    // an implicit-LOD sample or a gather of a single level, `sample_lz` alone, an atomic (`other`) on either.
+    assert_eq!(texture_spec(&HIZ_CHAIN).unwrap_err(), "texture_resource_level_zero:levels", "no op proven: only the category rows speak, and the chain is past them");
+    assert_eq!(texture_spec_for(&HIZ_DEPTH, uses_of(F_STORE)).unwrap_err(), op);
+    assert_eq!(texture_spec_for(&HIZ_CHAIN, uses_of(F_STORE)).unwrap_err(), op);
+    assert_eq!(texture_spec_for(&HIZ_CHAIN, uses_of(F_LOAD | F_STORE)).unwrap_err(), op);
+    assert_eq!(texture_spec_for(&hiz_level(3), envelope::kind_of(Some("image_store_mip"))).unwrap_err(), op);
+    assert_eq!(texture_spec_for(&hiz_level(3), envelope::kind_of(Some("image_sample"))).unwrap_err(), op);
+    assert_eq!(texture_spec_for(&hiz_level(3), envelope::kind_of(Some("image_gather4_lz"))).unwrap_err(), op);
+    assert_eq!(texture_spec_for(&hiz_level(3), envelope::kind_of(Some("image_sample_lz"))).unwrap_err(), op);
+    // An atomic or any instruction outside the plain forms (`other`): the exact tables do not speak for the program at
+    // all, and the category rows stop this chain at the levels clause.
+    let lv = "texture_resource_level_zero:levels";
+    assert_eq!(texture_spec_for(&hiz_level(3), ImageUses { other: true, ..Default::default() }).unwrap_err(), lv);
+    assert_eq!(texture_spec_for(&hiz_level(3), ImageUses { store: true, other: true, ..uses_of(F_STORE) }).unwrap_err(), lv);
+    // A view the probes did not run: levels 1 to 8 (a row names the chain and every single level only).
+    let mut tail = HIZ_CHAIN;
+    tail[3] = 0x9098_1924;
+    assert_eq!(texture_spec_for(&tail, uses_of(F_SAMPLE_L)).unwrap_err(), "texture_resource_level_zero:levels");
+    // Ten mips in the resource: past the row's chain.
+    let mut ten = HIZ_CHAIN;
+    ten[5] = (ten[5] & !0xf0) | 0x90;
+    assert_eq!(texture_spec_for(&ten, uses_of(F_SAMPLE_L)).unwrap_err(), "texture_resource_level_zero:levels");
+    // A 1024x256 chain of nine levels with `sample_l` stays accepted: round 3 has a row of the chain with no size. A load
+    // and store through one level of another size is outside (the size clause of the round 4 row), see
+    // `round4_changes_nothing_for_the_other_tables`.
+    let mut wide = HIZ_CHAIN;
+    wide[2] = (wide[2] & !0x3fff) | 0xff;
+    assert!(texture_spec_for(&wide, uses_of(F_SAMPLE_L)).is_ok());
+    assert_eq!(texture_spec_for(&wide, uses_of(F_STORE)).unwrap_err(), op);
 }
 
 /// Outside every row: refused as `texture_resource_level_zero:<clause>`, the clause the first failing column.
@@ -590,6 +669,13 @@ fn a_view_outside_the_filled_levels_is_refused_by_name() {
     assert!(!levels_filled((1, 3), 0, 3));
     assert!(!levels_filled((1, 3), 1, 4));
     assert_eq!(name::TEXTURE_VIEW_UNFILLED, "texture_view_unfilled");
+    // The interval a new image counts as filled: the creating view's when the save proved what it looked up, else every level
+    // (the hole pattern is everywhere, named: the contents proof answers for each level).
+    assert_eq!(filled_interval(Some((1, 3)), true, false, false, 9), (1, 3));
+    assert_eq!(filled_interval(Some((1, 3)), true, false, true, 9), (0, 8), "the save named a hole: the pattern is everywhere");
+    assert_eq!(filled_interval(Some((1, 3)), true, true, false, 9), (0, 8), "a start hole");
+    assert_eq!(filled_interval(Some((1, 3)), false, false, false, 9), (0, 8), "no layout");
+    assert_eq!(filled_interval(None, true, false, false, 9), (0, 8));
     // A layout the old and the native tiling disagree on gives no interval (the whole slice is read: never trusted).
     let mut s = texture_spec(&view_tsharp(6, 1, 5, 1)).unwrap();
     s.layers = 2;
@@ -689,10 +775,128 @@ fn image_op_kinds_by_name() {
         assert_eq!(k(n), F, "{n}");
     }
     let other = ImageUses { other: true, ..Default::default() };
-    for n in ["image_sample_c", "image_sample_c_l", "image_gather4_c", "image_gather4_c_lz", "image_load_pck", "image_load_mip_pck_sgn", "image_store", "image_store_mip", "image_atomic_add", "image_get_resinfo", "image_get_lod"] {
+    for n in ["image_store", "image_store_mip"] {
+        assert_eq!(k(n), ImageUses { store: true, ..Default::default() }, "{n}");
+    }
+    for n in ["image_sample_c", "image_sample_c_l", "image_gather4_c", "image_gather4_c_lz", "image_load_pck", "image_load_mip_pck_sgn", "image_atomic_add", "image_get_resinfo", "image_get_lod"] {
         assert_eq!(k(n), other, "{n}");
     }
     assert_eq!(envelope::kind_of(None), other);
+}
+
+// ---------------------------------------------------------------------------------------------
+// The write ledger by mip level (the one contents proof)
+// ---------------------------------------------------------------------------------------------
+
+mod ledger {
+    use super::super::*;
+
+    const PYRAMID: u64 = 0x11_027a_0000;
+    const DEPTH: u64 = 0x11_0259_0000;
+
+    /// The surface was made from the hole pattern (nothing saved proves a level), as the Hi-Z pyramid is.
+    fn unproven(l: &WriteLedger, base: u64, lo: u32, hi: u32) -> Option<(&'static str, u32)> {
+        l.unproven(base, lo, hi, true, false)
+    }
+
+    /// The chain written level by level, as the producer dispatches record it (each wrote its own level).
+    fn produced(l: &mut WriteLedger, upto: u32) {
+        for k in 0..=upto {
+            l.record_levels(PYRAMID, k, k);
+        }
+    }
+
+    #[test]
+    fn a_nine_level_chain_written_level_by_level_is_proven_whatever_wrote_it() {
+        let mut l = WriteLedger::default();
+        l.record(DEPTH);
+        produced(&mut l, 8);
+        assert_eq!(unproven(&l, PYRAMID, 0, 8), None);
+        assert_eq!(unproven(&l, PYRAMID, 3, 5), None);
+        assert_eq!(unproven(&l, DEPTH, 0, 0), None);
+    }
+
+    #[test]
+    fn a_level_nothing_wrote_refuses_at_that_level_by_the_name_of_the_hole() {
+        let mut l = WriteLedger::default();
+        produced(&mut l, 0);
+        assert_eq!(unproven(&l, PYRAMID, 0, 0), None);
+        assert_eq!(unproven(&l, PYRAMID, 0, 8), Some((hole::IMAGE_CONTENTS_UNPROVEN, 1)));
+        // Nothing recorded at all: level 0.
+        assert_eq!(unproven(&WriteLedger::default(), PYRAMID, 0, 8), Some((hole::IMAGE_CONTENTS_UNPROVEN, 0)));
+        // One level past the chain was never written.
+        let mut m = WriteLedger::default();
+        produced(&mut m, 8);
+        assert_eq!(unproven(&m, PYRAMID, 0, 9), Some((hole::IMAGE_CONTENTS_UNPROVEN, 9)));
+    }
+
+    #[test]
+    fn a_refused_writer_of_one_level_refuses_with_that_level() {
+        let mut l = WriteLedger::default();
+        produced(&mut l, 8);
+        // A skipped dispatch that would have written level 4 after the recorded one: that level is not what ran left.
+        l.refuse_levels(PYRAMID, 4, 4);
+        assert_eq!(unproven(&l, PYRAMID, 0, 8), Some((hole::READ_BEFORE_WRITE, 4)));
+        assert_eq!(unproven(&l, PYRAMID, 0, 3), None);
+        assert_eq!(unproven(&l, PYRAMID, 5, 8), None);
+        // A refused writer and no writer that ran: the same name, at the level.
+        let mut m = WriteLedger::default();
+        produced(&mut m, 3);
+        m.refuse_levels(PYRAMID, 4, 4);
+        assert_eq!(unproven(&m, PYRAMID, 0, 8), Some((hole::READ_BEFORE_WRITE, 4)));
+        // A command that ran writes the level after it: what ran left is what is there.
+        m.record_levels(PYRAMID, 4, 4);
+        assert_eq!(unproven(&m, PYRAMID, 0, 4), None);
+    }
+
+    /// Where it must change nothing: a surface the save proves (no holes at its creation, not carried incomplete) is read
+    /// with nothing recorded, and its own refused writer still names it; the surface-wide answers are "any level".
+    #[test]
+    fn a_surface_the_save_proves_is_read_and_the_surface_wide_answers_are_any_level() {
+        let l = WriteLedger::default();
+        assert_eq!(l.unproven(PYRAMID, 0, 8, false, false), None);
+        assert_eq!(l.unproven(PYRAMID, 0, 8, false, true), Some((name::CARRY_INCOMPLETE, 0)));
+        let mut r = WriteLedger::default();
+        r.refuse_levels(PYRAMID, 2, 2);
+        assert_eq!(r.unproven(PYRAMID, 0, 8, false, false), Some((hole::READ_BEFORE_WRITE, 2)));
+        let mut l = WriteLedger::default();
+        assert!(!l.is_recorded(PYRAMID));
+        assert!(!l.read_needs_name(PYRAMID));
+        // A refused writer and nothing recorded: the read is named once.
+        l.refuse_levels(PYRAMID, 3, 3);
+        assert!(!l.is_recorded(PYRAMID));
+        assert!(l.read_needs_name(PYRAMID));
+        assert!(!l.read_needs_name(PYRAMID));
+        // One level recorded makes the surface recorded; a later read is not named.
+        let mut m = WriteLedger::default();
+        m.attempt(PYRAMID);
+        m.record_levels(PYRAMID, 5, 5);
+        assert!(m.is_recorded(PYRAMID));
+        assert!(!m.read_needs_name(PYRAMID));
+        // A draw's whole-surface write is level 0; a neighbour surface is not recorded by it.
+        let mut d = WriteLedger::default();
+        d.record(DEPTH);
+        assert!(d.is_recorded(DEPTH) && !d.is_recorded(PYRAMID) && !d.is_recorded(DEPTH - 1));
+        assert_eq!(unproven(&d, DEPTH, 0, 0), None);
+    }
+
+    /// A level a command that ran wrote counts as filled for a view; a level neither saved nor written does not.
+    #[test]
+    fn a_written_level_counts_as_filled_and_an_unwritten_unsaved_level_does_not() {
+        let mut l = WriteLedger::default();
+        l.record_levels(PYRAMID, 1, 3);
+        let written = |lv: u32| l.recorded.contains(&(PYRAMID, lv));
+        // Saved: level 0 only. Written: 1 to 3.
+        assert!(levels_filled_or_written((0, 0), 0, 3, written));
+        assert!(levels_filled_or_written((0, 0), 2, 3, written));
+        assert!(!levels_filled_or_written((0, 0), 0, 4, written));
+        assert!(!levels_filled_or_written((0, 0), 4, 5, written));
+        // Where it must change nothing: with nothing written it is `levels_filled`.
+        let none = |_: u32| false;
+        for (f, b, e) in [((1, 3), 1, 3), ((1, 3), 2, 3), ((1, 3), 0, 3), ((1, 3), 1, 4)] {
+            assert_eq!(levels_filled_or_written(f, b, e, none), levels_filled(f, b, e));
+        }
+    }
 }
 
 // ---- Round 3 table (`envelope::ROWS3`) ----
@@ -704,6 +908,7 @@ fn uses_of(forms: u16) -> ImageUses {
         sample: forms & (F_SAMPLE | F_SAMPLE_L_LZ | F_SAMPLE_LZ_O | F_SAMPLE_D) != 0,
         gather: forms & F_GATHER4_LZ != 0,
         fetch: forms & (F_LOAD | F_LOAD_MIP) != 0,
+        store: forms & F_STORE != 0,
         other: false,
         forms,
     }
@@ -819,24 +1024,84 @@ fn round3_changes_nothing_for_level_one_and_the_first_table() {
     assert_eq!(envelope::check(&w, S), Ok(()));
 }
 
+/// Every round 4 row: its T# is accepted for each of its forms alone and all together and is read as the bit 31 = 1 T#
+/// is; the table has no duplicate key, every row is the 32_FLOAT format with DCC off, and a store is in the single-level
+/// rows only.
+#[test]
+fn round4_rows_are_accepted_and_read_as_one() {
+    use envelope::*;
+    assert_eq!(ROWS4.len(), ROWS4.iter().map(|r| (r.ty, r.format, r.dcc, r.base, r.last, r.max_mip, r.size, r.depth)).collect::<std::collections::BTreeSet<_>>().len());
+    assert_eq!(ROWS4.len(), 11);
+    for r in ROWS4.iter() {
+        assert!(r.witnesses.starts_with("d7ac2bb4 H-rlprobe4") && r.forms != 0 && r.forms & F_UNLISTED == 0, "{r:?}");
+        assert!((r.ty, r.format, r.dcc) == (9, 22, false), "{r:?}");
+        assert_eq!(r.forms & F_STORE != 0, r.base == r.last && r.max_mip == 8, "{r:?}");
+        let zero = row3_tsharp(r);
+        let mut one = zero;
+        one[2] |= 1 << 31;
+        let mut sets: Vec<u16> = (0..16).map(|b| r.forms & (1 << b)).filter(|f| *f != 0).collect();
+        sets.push(r.forms);
+        for f in sets {
+            assert_eq!(envelope::check(&zero, uses_of(f)), Ok(()), "{r:?} forms {f}");
+            let (z, o) = (texture_spec_for(&zero, uses_of(f)).unwrap(), texture_spec(&one).unwrap());
+            assert_eq!((z.format, z.dim, z.levels, z.layers, z.base_level, z.view_levels, z.dcc), (o.format, o.dim, o.levels, o.layers, o.base_level, o.view_levels, o.dcc), "{r:?}");
+        }
+    }
+}
+
+/// Where it must change nothing: the existing rgba8 sample/gather/fetch row, a round 3 `F_SAMPLE_L_LZ` row (both
+/// `sample_l` and `sample_lz` stay accepted), and a bit 31 = 1 T# are as before; the category rows take no store.
+#[test]
+fn round4_changes_nothing_for_the_other_tables() {
+    use envelope::*;
+    let rgba8 = tsharp(9, 56, (256, 256), (0, 8, 8), false, 0);
+    for u in [S, G, F, SGF, ImageUses { forms: F_UNLISTED, ..S }] {
+        assert_eq!(envelope::check(&rgba8, u), Ok(()));
+    }
+    let row = ROWS3.iter().find(|r| r.format == 71 && !r.dcc && r.last == 5 && r.max_mip == 5).unwrap();
+    let t = row3_tsharp(row);
+    for f in [F_SAMPLE_L_LZ, F_SAMPLE_L, F_SAMPLE_LZ] {
+        assert_eq!(envelope::check(&t, uses_of(f)), Ok(()), "forms {f}");
+    }
+    // A store is in no category row and no round 3 row: any format, any chain, refused by the op clause.
+    assert_eq!(envelope::check(&rgba8, uses_of(F_STORE)), Err("texture_resource_level_zero:op"));
+    assert_eq!(envelope::check(&rgba8, ImageUses { store: true, ..S }), Err("texture_resource_level_zero:op"));
+    assert_eq!(envelope::check(&t, uses_of(F_STORE)), Err("texture_resource_level_zero:op"));
+    // A single level of the pyramid chain read with an implicit-LOD sample (not one of the probe's forms), and of
+    // another size (a 256x256 chain of the same shape), are refused.
+    assert_eq!(envelope::check(&hiz_level(2), uses_of(F_SAMPLE)), Err("texture_resource_level_zero:op"));
+    // A store through level 2 is outside round 3's row of that level (no store there), and level 8 of another size is a
+    // round 4 row's level at the wrong size.
+    assert_eq!(envelope::check(&tsharp(9, 22, (256, 256), (2, 2, 8), false, 0), uses_of(F_LOAD | F_STORE)), Err("texture_resource_level_zero:op"));
+    assert_eq!(envelope::check(&tsharp(9, 22, (256, 256), (8, 8, 8), false, 0), uses_of(F_LOAD | F_STORE)), Err("texture_resource_level_zero:size"));
+    // The bit 31 = 1 T# decodes the same whatever the forms.
+    let mut w = hiz_level(2);
+    w[2] |= 1 << 31;
+    for f in [0, F_STORE, F_UNLISTED] {
+        assert_eq!(texture_spec_for(&w, ImageUses { forms: f, ..F }).map(|s| (s.format, s.levels)), texture_spec(&w).map(|s| (s.format, s.levels)));
+    }
+}
+
 /// The forms by instruction name.
 #[test]
 fn round3_forms_by_name() {
     use envelope::*;
     let f = |n: &str| envelope::kind_of(Some(n)).forms;
     assert_eq!(f("image_sample"), F_SAMPLE);
-    assert_eq!((f("image_sample_l"), f("image_sample_lz")), (F_SAMPLE_L_LZ, F_SAMPLE_L_LZ));
+    assert_eq!((f("image_sample_l"), f("image_sample_lz")), (F_SAMPLE_L, F_SAMPLE_LZ));
+    assert_eq!(F_SAMPLE_L_LZ, F_SAMPLE_L | F_SAMPLE_LZ);
+    assert_eq!((f("image_store"), f("image_store_mip")), (F_STORE, F_UNLISTED));
     assert_eq!((f("image_sample_lz_o"), f("image_sample_d"), f("image_gather4_lz")), (F_SAMPLE_LZ_O, F_SAMPLE_D, F_GATHER4_LZ));
     assert_eq!((f("image_load"), f("image_load_mip")), (F_LOAD, F_LOAD_MIP));
     for n in ["image_sample_b", "image_sample_cl", "image_sample_o", "image_gather4_l", "image_gather4", "image_gather4_lz_o"] {
         assert_eq!(f(n), F_UNLISTED, "{n}");
     }
-    for n in ["image_sample_c_lz", "image_gather4_c_lz_o", "image_store", "image_get_resinfo", "image_load_pck"] {
+    for n in ["image_sample_c_lz", "image_gather4_c_lz_o", "image_get_resinfo", "image_load_pck"] {
         assert_eq!(f(n), 0, "{n}");
         assert!(envelope::kind_of(Some(n)).other);
     }
     let m = envelope::kind_of(Some("image_sample_l")).merge(envelope::kind_of(Some("image_load")));
-    assert_eq!(m.forms, F_SAMPLE_L_LZ | F_LOAD);
+    assert_eq!(m.forms, F_SAMPLE_L | F_LOAD);
 }
 
 /// A 3D T# at `base`: 256x256 and `depth` slices, 4-byte elements, one level, mode `sw`.

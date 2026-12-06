@@ -459,27 +459,28 @@ fn cs_consumer_refuses_buffers_until_lane_m_lands() {
     assert_eq!(c.consumer.dispatch(&at(), &direct_packet([1, 1, 1], 0), PROG, &regs()), Verdict::Skip(refusal::BUFFER_UNRESOLVED));
     let img = CsBinding { res: 0, kind: BindKind::Image, writes: false };
     let smp = CsBinding { res: 1, kind: BindKind::Sampler, writes: false };
+    // This consumer keeps no ledger of what wrote an image: an image binding refuses as unproven contents.
     let mut c = consumer(Some(program(vec![img])), Box::new(Unresolved), 0);
-    assert_eq!(c.consumer.dispatch(&at(), &direct_packet([1, 1, 1], 0), PROG, &regs()), Verdict::Skip(refusal::IMAGE_UNRESOLVED));
+    assert_eq!(c.consumer.dispatch(&at(), &direct_packet([1, 1, 1], 0), PROG, &regs()), Verdict::Skip(crate::gpu::native_frame::issue::seam::hole::IMAGE_CONTENTS_UNPROVEN));
     let mut c = consumer(Some(program(vec![smp])), Box::new(Unresolved), 0);
     assert_eq!(c.consumer.dispatch(&at(), &direct_packet([1, 1, 1], 0), PROG, &regs()), Verdict::Skip(refusal::SAMPLER_UNRESOLVED));
 }
 
 #[test]
-fn cs_the_hiz_image_refuses_before_any_buffer_for_p2_to_p5_only() {
-    let hiz = CsBinding { res: HIZ_RESOURCE, kind: BindKind::Image, writes: false };
-    let bindings = vec![buffer(0, false), hiz];
+fn cs_a_dispatch_with_an_image_binding_refuses_as_unproven_contents_before_any_buffer() {
+    // This consumer keeps no ledger of what wrote an image: nothing proves its contents, whatever the program.
+    let img = CsBinding { res: 4, kind: BindKind::Image, writes: false };
+    let bindings = vec![buffer(0, false), img];
     for (mark, hash, _) in READBACK {
         let mut c = consumer(Some(program(bindings.clone())), Box::new(Unresolved), 0);
         let v = c.consumer.dispatch(&at(), &direct_packet([1, 1, 1], 0), hash, &regs());
-        let want = if HIZ_PROGRAMS.contains(&mark) { refusal::HIZ_SOURCE_UNPROVEN } else { refusal::BUFFER_UNRESOLVED };
-        assert_eq!(v, Verdict::Skip(want), "{mark}");
+        assert_eq!(v, Verdict::Skip(crate::gpu::native_frame::issue::seam::hole::IMAGE_CONTENTS_UNPROVEN), "{mark}");
     }
-    // Even a resolver that could bind it does not: the pyramid has no proven writer.
+    // Even a resolver that could bind it does not.
     let mut c = consumer(Some(program(bindings.clone())), Box::new(Resolves), 0);
-    assert_eq!(c.consumer.dispatch(&at(), &direct_packet([1, 1, 1], 0), READBACK[1].1, &regs()), Verdict::Skip(refusal::HIZ_SOURCE_UNPROVEN));
-    // A program that is not a readback program with an image at 4 is not touched by the rule.
-    let mut c = consumer(Some(program(bindings)), Box::new(Resolves), 0);
+    assert_eq!(c.consumer.dispatch(&at(), &direct_packet([1, 1, 1], 0), PROG, &regs()), Verdict::Skip(crate::gpu::native_frame::issue::seam::hole::IMAGE_CONTENTS_UNPROVEN));
+    // Where it must change nothing: a program with buffers only.
+    let mut c = consumer(Some(program(vec![buffer(0, false), buffer(1, true)])), Box::new(Resolves), 0);
     assert_eq!(c.consumer.dispatch(&at(), &direct_packet([1, 1, 1], 0), PROG, &regs()), Verdict::Done);
 }
 
@@ -1543,24 +1544,42 @@ mod seam_consumer {
         wave_order_can_matter(&rdna::decode_program(words).unwrap())
     }
 
+    /// The buffer atomic opcodes (gfx10 MUBUF): 0x30 swap, 0x31 cmpswap, 0x32 add, 0x33 sub, 0x34 csub, 0x35 smin, 0x36
+    /// umin, 0x37 smax, 0x38 umax, 0x39 and, 0x3a or, 0x3b xor, 0x3c inc, 0x3d dec, 0x3e fcmpswap, 0x3f fmin, 0x40 fmax,
+    /// and the 64-bit forms 0x50 swap_x2, 0x51 cmpswap_x2, 0x52 add_x2.
+    const FREE_OPS: [u32; 11] = [0x30, 0x31, 0x32, 0x33, 0x35, 0x36, 0x37, 0x38, 0x39, 0x3a, 0x3b];
+
     #[test]
-    fn only_returnless_integer_atomics_of_one_kind_leave_the_order_free() {
-        let (add, sub, smin, umin, smax, umax, and, or, xor, add2) = (0x32, 0x33, 0x35, 0x36, 0x37, 0x38, 0x39, 0x3a, 0x3b, 0x52);
-        for op in [add, sub, smin, umin, smax, umax, and, or, xor, add2] {
-            assert!(!order_matters(&atomic_words(op, false)), "op {op:#x} without a return value is order free");
-            assert!(order_matters(&atomic_words(op, true)), "op {op:#x} with a return value depends on the order");
+    fn every_translator_mapped_32_bit_buffer_atomic_leaves_the_order_free_with_or_without_a_return() {
+        for op in FREE_OPS {
+            assert!(!order_matters(&atomic_words(op, false)), "op {op:#x} without a return value");
+            assert!(!order_matters(&atomic_words(op, true)), "op {op:#x} with a return value");
         }
-        // swap, cmpswap, csub, inc, dec, float compare-swap, float min and max: never order free.
-        for op in [0x30, 0x31, 0x34, 0x3c, 0x3d, 0x3e, 0x3f, 0x40, 0x50, 0x51] {
-            assert!(order_matters(&atomic_words(op, false)), "op {op:#x}");
-        }
-        // Two kinds in one program, or a store and a load only: kinds are the operation, signedness and width.
-        let two = |a: u32, b: u32| [atomic_words(a, false)[..5].to_vec(), atomic_words(b, false)[3..].to_vec()].concat();
-        assert!(order_matters(&two(add, sub)));
-        assert!(order_matters(&two(smin, umin)));
-        assert!(order_matters(&two(add, add2)));
-        assert!(!order_matters(&two(add, add)));
+        // Any mix of kinds in one program, returned or not.
+        let two = |a: (u32, bool), b: (u32, bool)| [atomic_words(a.0, a.1)[..5].to_vec(), atomic_words(b.0, b.1)[3..].to_vec()].concat();
+        assert!(!order_matters(&two((0x32, true), (0x33, false))));
+        assert!(!order_matters(&two((0x30, true), (0x31, true))));
+        assert!(!order_matters(&two((0x35, false), (0x36, true))));
+        assert!(!order_matters(&two((0x32, false), (0x32, false))), "a returnless single kind stays free");
         assert!(!order_matters(&WRITER) && !order_matters(&READER), "no atomic: nothing depends on the order");
+    }
+
+    #[test]
+    fn what_the_translator_does_not_map_and_every_ordered_or_unclassified_form_stays_unproven() {
+        // csub, inc, dec and the float atomics (no equal SPIR-V operation), the 64-bit forms (no 64-bit mapping).
+        for op in [0x34, 0x3c, 0x3d, 0x3e, 0x3f, 0x40, 0x50, 0x51, 0x52] {
+            assert!(order_matters(&atomic_words(op, false)), "op {op:#x}");
+            assert!(order_matters(&atomic_words(op, true)), "op {op:#x} with a return value");
+        }
+        // One unproven atomic among free ones is enough.
+        let mix = [atomic_words(0x32, true)[..5].to_vec(), atomic_words(0x52, false)[3..].to_vec()].concat();
+        assert!(order_matters(&mix));
+        // Local data share: the ordered count and the global-data-share ops, GWS, and the GDS bit on an ordinary op.
+        let ds = |op: u32, gds: bool| [0xD800_0000 | op << 18 | u32::from(gds) << 17, 0, 0xbf81_0000];
+        assert!(order_matters(&ds(0x3f, false)) && order_matters(&ds(0x3f, true)), "ds_ordered_count");
+        assert!(order_matters(&ds(0x19, true)) && order_matters(&ds(0x1d, true)), "ds_gws_init and ds_gws_barrier");
+        assert!(order_matters(&ds(0, true)), "ds_add_u32 on the global data share");
+        assert!(!order_matters(&ds(0, false)), "ds_add_u32 on the local data share is the work-group's own");
     }
 
     /// A rig whose program at WRITER_AT's slot is `words`; the program's hash.
@@ -1578,7 +1597,8 @@ mod seam_consumer {
     #[test]
     fn a_graphics_queue_dispatch_with_a_returning_atomic_is_refused_and_the_same_program_on_async_compute_runs() {
         let gfx = At { queue: crate::gpu::GFX, ..at() };
-        let (mut t, p) = atomic_rig(&atomic_words(0x32, true));
+        // A returned 64-bit add (0x52): the translator has no mapping for it, so its order is unproven.
+        let (mut t, p) = atomic_rig(&atomic_words(0x52, true));
         let v = t.dispatch_at(&gfx, &direct_packet([1, 1, 1], 0), p, &regs_for(WRITER_AT, TABLE + 0x800));
         assert_eq!(v, Verdict::Skip(refusal::GFX_DISPATCH_ORDER_UNPROVEN));
         assert_eq!((t.holes.0[0].name.as_str(), t.holes.0[0].addr), (refusal::GFX_DISPATCH_ORDER_UNPROVEN, WRITER_AT));
@@ -1586,8 +1606,17 @@ mod seam_consumer {
         // The same program on an asynchronous compute queue (the launch order is unordered there, as in Vulkan), on a
         // fresh rig: the refused dispatch above is on the book as a writer of its buffer, so a second dispatch of the
         // same writer would read memory it may have written (`unrun_writer_read`).
-        let (mut t, p) = atomic_rig(&atomic_words(0x32, true));
+        let (mut t, p) = atomic_rig(&atomic_words(0x52, true));
         let v = t.dispatch(&direct_packet([1, 1, 1], 0), p, &regs_for(WRITER_AT, TABLE + 0x800));
+        assert_eq!(v, Verdict::Done);
+        assert_eq!(t.gpu.lock().runs.len(), 1);
+    }
+
+    #[test]
+    fn a_graphics_queue_dispatch_with_the_returned_buffer_add_runs() {
+        let gfx = At { queue: crate::gpu::GFX, ..at() };
+        let (mut t, p) = atomic_rig(&atomic_words(0x32, true));
+        let v = t.dispatch_at(&gfx, &direct_packet([1, 1, 1], 0), p, &regs_for(WRITER_AT, TABLE + 0x800));
         assert_eq!(v, Verdict::Done);
         assert_eq!(t.gpu.lock().runs.len(), 1);
     }
@@ -1603,12 +1632,15 @@ mod seam_consumer {
         writer_over(&mut t, BUFFER, 0x40);
         // The writer's store misses: not recorded, its V# range is on the book, nothing is unknown.
         t.store.0.remove(&hash_of(&WRITER));
+        t.unrun.cmd = 2044;
         assert_eq!(t.dispatch(&direct_packet([4, 1, 1], 0), hash_of(&WRITER), &regs_for(WRITER_AT, TABLE + 0x800)), Verdict::Skip(refusal::STORE_MISS));
         assert_eq!(t.unrun.unknown, 0, "{:?}", t.unrun.why);
         assert!(t.unrun.ranges.overlaps(BUFFER, BUFFER + 0x40) && !t.unrun.ranges.overlaps(BUFFER + 0x40, BUFFER + 0x80) && !t.unrun.ranges.overlaps(BUFFER - 0x40, BUFFER));
         // The reader's buffer is that range: refused by name, at the buffer, and nothing is recorded.
+        // The detail is the command that noted the range (the skipped writer's number).
+        t.unrun.cmd = 2045;
         let v = t.dispatch(&direct_packet([1, 1, 1], 0), hash_of(&READER), &regs_for(READER_AT, TABLE));
-        assert_eq!(v, Verdict::Skip(refusal::UNRUN_WRITER_READ));
+        assert_eq!(v, Verdict::SkipDetail(refusal::UNRUN_WRITER_READ, 2044));
         assert_eq!((t.holes.0.last().unwrap().name.as_str(), t.holes.0.last().unwrap().addr), (refusal::UNRUN_WRITER_READ, BUFFER));
         assert!(t.gpu.lock().runs.is_empty() && t.rec.log.is_empty());
         // Where it must change nothing: the same reader over a buffer the skipped writer does not touch.

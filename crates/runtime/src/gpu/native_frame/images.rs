@@ -273,6 +273,24 @@ pub fn levels_filled(filled: (u32, u32), base: u32, last: u32) -> bool {
     filled.0 <= base && last <= filled.1
 }
 
+/// The levels of a new image whose bytes were looked up in the save and uploaded, or whose contents are the hole pattern
+/// with its name already given: the creating T#'s view interval when the surface has a layout, no start hole and the save
+/// proved everything it looked up; else every level (the hole pattern is everywhere and named, `holes_named`, and whether
+/// a level holds anything is the contents proof's question: `WriteLedger::unproven`), so a store to any level of it is
+/// not a view of levels nothing filled.
+pub fn filled_interval(view: Option<(u32, u32)>, layout_ok: bool, start_hole: bool, holes_named: bool, levels: u32) -> (u32, u32) {
+    match view {
+        Some(v) if layout_ok && !start_hole && !holes_named => v,
+        _ => (0, levels.saturating_sub(1)),
+    }
+}
+
+/// [`levels_filled`] where a level outside the uploaded interval also counts when `written` says a command that ran
+/// wrote it this frame (the write ledger's record).
+pub fn levels_filled_or_written(filled: (u32, u32), base: u32, last: u32, written: impl Fn(u32) -> bool) -> bool {
+    (base..=last).all(|l| (filled.0 <= l && l <= filled.1) || written(l))
+}
+
 fn component(sel: u16) -> Option<vk::ComponentSwizzle> {
     Some(match sel {
         0 => vk::ComponentSwizzle::ZERO,
@@ -688,36 +706,76 @@ enum Purpose {
 /// Which surfaces the frame's recorded work wrote, apart from which ones a writer only tried to write. A target is
 /// made by the draw that renders into it, and that draw can still be refused afterwards (or refused before it got
 /// that far), so making a target proves nothing: only work that was recorded counts as a write.
+///
+/// The record is by (surface base, mip level). `read_needs_name`, `is_recorded` and the `read_before_write` naming are
+/// surface-wide: any level. [`ImageStore::unproven_contents`] and the view check ask per level: the one contents proof.
 #[derive(Default)]
 struct WriteLedger {
-    /// A surface a draw or dispatch fetched for writing, or one a refused or skipped draw would have written.
-    attempted: BTreeSet<u64>,
-    /// A surface a refused or skipped command would have written (`refused_write`), not a mere fetch for writing.
-    skipped: BTreeSet<u64>,
-    /// A surface work was recorded to.
-    recorded: BTreeSet<u64>,
+    /// A level a draw or dispatch fetched for writing, or one a refused or skipped draw would have written.
+    attempted: BTreeSet<(u64, u32)>,
+    /// A level work was recorded to.
+    recorded: BTreeSet<(u64, u32)>,
+    /// A level a refused or skipped writer would have written since the last recorded write of it (a recorded write
+    /// clears it: that command ran, and the level's contents are what the commands that ran left).
+    refused: BTreeSet<(u64, u32)>,
     /// A surface whose `read_before_write` is already named (by its creation or by a read).
     named: BTreeSet<u64>,
 }
 
+/// Whether `set` holds any level of the surface `base`.
+fn any_level(set: &BTreeSet<(u64, u32)>, base: u64) -> bool {
+    set.range((base, 0)..=(base, u32::MAX)).next().is_some()
+}
+
 impl WriteLedger {
+    /// A surface fetched for writing, levels not known: level 0 stands for it.
     fn attempt(&mut self, base: u64) {
-        self.attempted.insert(base);
+        self.attempted.insert((base, 0));
     }
 
+    /// A whole-surface write: a draw's (a target is one level at mip 0).
     fn record(&mut self, base: u64) {
-        self.attempted.insert(base);
-        self.recorded.insert(base);
+        self.record_levels(base, 0, 0);
+    }
+
+    /// Work was recorded to levels `lo..=hi`.
+    fn record_levels(&mut self, base: u64, lo: u32, hi: u32) {
+        for l in lo..=hi.max(lo) {
+            self.attempted.insert((base, l));
+            self.recorded.insert((base, l));
+            self.refused.remove(&(base, l));
+        }
+    }
+
+    /// A writer of levels `lo..=hi` was refused or skipped.
+    fn refuse_levels(&mut self, base: u64, lo: u32, hi: u32) {
+        for l in lo..=hi.max(lo) {
+            self.attempted.insert((base, l));
+            self.refused.insert((base, l));
+        }
     }
 
     fn is_recorded(&self, base: u64) -> bool {
-        self.recorded.contains(&base)
+        any_level(&self.recorded, base)
+    }
+
+    /// The first level of `lo..=hi` of `base` whose contents nothing proved, with the name a reader of it is refused by
+    /// ([`unproven_name`]). A level is proven by a command that ran and wrote it this frame (and no writer of it was
+    /// refused or skipped since), else by the save: the surface was made with no named holes and was not carried
+    /// incomplete from an earlier frame. `created_holes` and `incomplete` are the surface's own.
+    fn unproven(&self, base: u64, lo: u32, hi: u32, created_holes: bool, incomplete: bool) -> Option<(&'static str, u32)> {
+        let named = self.named.contains(&base);
+        (lo..=hi.max(lo)).find_map(|l| {
+            let k = (base, l);
+            let refused = self.refused.contains(&k);
+            unproven_name(self.recorded.contains(&k) && !refused, refused, named, created_holes, incomplete).map(|n| (n, l))
+        })
     }
 
     /// A read of `base`: true once when a writer tried to write it and none of that was recorded, so the read sees
     /// contents the frame did not produce.
     fn read_needs_name(&mut self, base: u64) -> bool {
-        self.attempted.contains(&base) && !self.recorded.contains(&base) && self.named.insert(base)
+        any_level(&self.attempted, base) && !any_level(&self.recorded, base) && self.named.insert(base)
     }
 }
 
@@ -944,7 +1002,7 @@ impl NativeImages {
                 e.pending.clear();
                 if t == Touch::KeepNamed {
                     if e.made == Made::Texture {
-                        io.holes.hole(Hole { name: name::CARRY_INCOMPLETE.to_string(), addr: base, at: None, area: Some(Area { surface: base, x: 0, y: 0, w: e.width, h: e.height }) });
+                        io.holes.hole(Hole { name: name::CARRY_INCOMPLETE.to_string(), addr: base, at: None, area: Some(Area { surface: base, x: 0, y: 0, w: e.width, h: e.height }), detail: None });
                     } else {
                         e.pending.push(name::CARRY_INCOMPLETE.to_string());
                     }
@@ -973,7 +1031,7 @@ impl NativeImages {
     /// stencil), each with the surface's whole area. Lane B names them when its draw reads the target's old contents.
     pub fn start_holes(&self, base: u64) -> Vec<Hole> {
         let Some(e) = self.surfaces.get(&base) else { return Vec::new() };
-        e.pending.iter().map(|n| Hole { name: n.clone(), addr: base, at: None, area: Some(Area { surface: base, x: 0, y: 0, w: e.width, h: e.height }) }).collect()
+        e.pending.iter().map(|n| Hole { name: n.clone(), addr: base, at: None, area: Some(Area { surface: base, x: 0, y: 0, w: e.width, h: e.height }), detail: None }).collect()
     }
 
     /// Guest bases of every surface made so far, in address order.
@@ -1059,12 +1117,6 @@ impl NativeImages {
             }
             return Err(name::IMAGE_CREATE);
         }
-        // Only the view interval was uploaded when the surface has a layout and no start hole; else the hole pattern
-        // everywhere and no level was proven, so every level counts as the pattern already named.
-        let filled = match (&p.view, &p.layout, p.start_hole) {
-            (Some(v), Ok(_), None) => (v.base_level, v.last_level),
-            _ => (0, p.levels.saturating_sub(1)),
-        };
         let names = match self.fill(io, image, &p, aspect, depth) {
             Ok(n) => n,
             Err(e) => {
@@ -1075,6 +1127,7 @@ impl NativeImages {
                 return Err(e);
             }
         };
+        let filled = filled_interval(p.view.as_ref().map(|v| (v.base_level, v.last_level)), p.layout.is_ok(), p.start_hole.is_some(), !names.is_empty(), p.levels);
         let (range, slice) = match &p.layout {
             Ok(l) => (Some((p.base, l.slice_size * p.layers as u64)), Some(l.slice_size)),
             Err(_) => (None, None),
@@ -1087,7 +1140,7 @@ impl NativeImages {
             }
             named_any = !names.is_empty();
             for n in names {
-                io.holes.hole(Hole { name: n, addr: p.base, at: None, area: Some(Area { surface: p.base, x: 0, y: 0, w: p.width, h: p.height }) });
+                io.holes.hole(Hole { name: n, addr: p.base, at: None, area: Some(Area { surface: p.base, x: 0, y: 0, w: p.width, h: p.height }), detail: None });
             }
             Vec::new()
         } else {
@@ -1279,8 +1332,8 @@ impl NativeImages {
 
     /// The surface of a T# (made at its first use), without the read check of [`ImageStore::texture`].
     fn texture_surface(&mut self, io: &mut Io<'_>, tsharp: &[u32; 8], write: bool, uses: ImageUses) -> Result<Surface, &'static str> {
-        // A store through the T# is an operation no envelope row proves.
-        let uses = if write { ImageUses { other: true, ..uses } } else { uses };
+        // A store through the T# is an operation only an envelope row with the store op proves.
+        let uses = if write { ImageUses { store: true, ..uses } } else { uses };
         let s = texture_spec_with(tsharp, self.lax_unread, uses)?;
         let t = &s.t;
         let same = self.surfaces.get(&t.base).is_some_and(|e| {
@@ -1316,7 +1369,8 @@ impl NativeImages {
                 return Err(name::SURFACE_ALIAS);
             }
             // Only the creating T#'s view interval was filled: a view of other levels would read the hole pattern as data.
-            if !levels_filled(e.filled, s.t.base_level, s.t.last_level) {
+            // A level a command that ran wrote this frame holds data too (the ledger is the one record of that).
+            if !levels_filled_or_written(e.filled, s.t.base_level, s.t.last_level, |l| self.ledger.recorded.contains(&(t.base, l))) {
                 return Err(name::TEXTURE_VIEW_UNFILLED);
             }
         } else {
@@ -1377,7 +1431,7 @@ impl ImageStore for NativeImages {
                 names.extend(e.pending.iter().filter(|n| n.as_str() != hole::READ_BEFORE_WRITE).cloned());
             }
             for n in names {
-                io.holes.hole(Hole { name: n, addr: s.base, at: None, area: Some(Area { surface: s.base, x: 0, y: 0, w, h }) });
+                io.holes.hole(Hole { name: n, addr: s.base, at: None, area: Some(Area { surface: s.base, x: 0, y: 0, w, h }), detail: None });
             }
         }
         Ok(s)
@@ -1410,13 +1464,20 @@ impl ImageStore for NativeImages {
     }
 
     fn refused_write(&mut self, base: u64) {
-        self.ledger.attempt(base);
-        self.ledger.skipped.insert(base);
+        self.ledger.refuse_levels(base, 0, 0);
     }
 
-    fn unproven_contents(&self, base: u64) -> Option<&'static str> {
+    fn mark_written_levels(&mut self, base: u64, lo: u32, hi: u32) {
+        self.ledger.record_levels(base, lo, hi);
+    }
+
+    fn refused_write_levels(&mut self, base: u64, lo: u32, hi: u32) {
+        self.ledger.refuse_levels(base, lo, hi);
+    }
+
+    fn unproven_contents(&self, base: u64, lo: u32, hi: u32) -> Option<(&'static str, u32)> {
         let e = self.surfaces.get(&base)?;
-        unproven_name(self.ledger.is_recorded(base), self.ledger.skipped.contains(&base), self.ledger.named.contains(&base), e.created_holes, e.incomplete)
+        self.ledger.unproven(base, lo, hi, e.created_holes, e.incomplete)
     }
 
     fn written(&self, base: u64) -> Option<Surface> {

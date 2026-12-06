@@ -294,7 +294,7 @@ fn queue_name(id: u32) -> String {
 /// bytes again, and the replay names such a page as a hole as before.
 struct PageSwap<'a> {
     vers: &'a [CpuVer],
-    /// The swappable pages: (page, the version in place (its first submission; None: the frame-start bytes), the frame-start bytes once read).
+    /// The swappable pages: (page, the version in place (its index in `vers`; None: the frame-start bytes), the frame-start bytes once read).
     pages: Vec<(u64, Option<u32>, Option<Vec<u8>>)>,
 }
 
@@ -314,21 +314,21 @@ impl<'a> PageSwap<'a> {
     fn start(&mut self, k: u32, read: &dyn Fn(u64, &mut [u8]), write: &mut dyn FnMut(u64, &[u8])) {
         for (page, in_place, original) in &mut self.pages {
             let want = cpu_page_of(self.vers, k, *page);
-            if want.map(|v| v.first_sub) == *in_place {
+            if want.map(|(i, _)| i) == *in_place {
                 continue;
             }
             match want {
-                Some(v) => {
+                Some((_, bytes)) => {
                     if original.is_none() {
                         let mut b = vec![0u8; CPUV_PAGE];
                         read(*page, &mut b);
                         *original = Some(b);
                     }
-                    write(*page, &v.bytes);
+                    write(*page, bytes);
                 }
                 None => write(*page, original.as_deref().unwrap_or(&[])),
             }
-            *in_place = want.map(|v| v.first_sub);
+            *in_place = want.map(|(i, _)| i);
         }
     }
 }

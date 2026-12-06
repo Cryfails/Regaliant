@@ -10,7 +10,8 @@
 //! - [`gpu`]: the native GPU layer's first form (N1): the device, the
 //!   bindless heap, buffers by device address, pipelines from native modules.
 //! - [`record`]: a command's SGPR data written by its program's plan (N4's
-//!   per-command work).
+//!   per-command work); [`guards`]: the images a program reads only under a
+//!   flag of its data, which a record leaves out when the flag is off.
 //! - [`pm4`]: N4's command processor front: PM4 packets into register state
 //!   and commands.
 //! - [`capture`]: main's frame captures read back (commands, their reads,
@@ -31,6 +32,7 @@ pub mod check;
 pub mod compile;
 pub mod exec;
 pub mod gpu;
+pub mod guards;
 pub mod pbin;
 pub mod pm4;
 pub mod record;

@@ -117,6 +117,9 @@ pub struct Outcome {
     /// Image tables' entries read whose words are no image's T# (their type below 8: other data),
     /// left null.
     pub not_images: u32,
+    /// Images left out (null) because the flag their program reads them under is off
+    /// (`Writer::guard_images`).
+    pub guarded: u32,
 }
 
 /// A command's buffer ranges, load sources and image sources (`Writer::sources`), as
@@ -299,6 +302,8 @@ pub struct Writer<'a> {
     descs: Vec<Desc>,
     /// The typed buffers whose formats the record's sources list (`Sources::formats`).
     n_formats: usize,
+    /// Per resource, the guards of its image (`guard_images`): empty for most.
+    guards: Vec<Vec<crate::guards::Guard>>,
 }
 
 /// The guest address bits a pointer or descriptor base carries.
@@ -334,6 +339,13 @@ pub const TABLE_LEN: u32 = tl::native::NATIVE_TABLE_LEN;
 /// main's clamp reads them.
 pub const MAIN_TABLE_LEN: u32 = tl::IMAGE_TABLE_LEN;
 
+/// `DS_NATIVE_IMAGE_GUARDS=0`: no image left out by its guard (`Writer::guard_images`), for
+/// comparisons.
+pub fn image_guards_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_NATIVE_IMAGE_GUARDS").ok().as_deref() != Some("0"))
+}
+
 /// `DS_NATIVE_TABLE_LONG=1`: a table's entries past main's 64 as its V# (or
 /// known extent) holds them, up to [`TABLE_LEN`].
 pub fn long_tables() -> bool {
@@ -361,7 +373,54 @@ impl<'a> Writer<'a> {
             load_link,
             descs,
             n_formats,
+            guards: Vec::new(),
         }
+    }
+
+    /// Its images' guards from the program's code (`guards::image_guards`): an image whose guard
+    /// fails on its word as the record reads it is left out (index 0, the null view), as the
+    /// program's branch skips its instructions. Kept only for a word behind the T#'s own chain: a
+    /// run's member copies the first's handles where that chain is the same, so the same word.
+    pub fn guard_images(&mut self, insts: &[rdna::Inst]) {
+        if !image_guards_on() {
+            return;
+        }
+        let gs = crate::guards::image_guards(insts, self.plan);
+        if gs.iter().all(|g| g.is_empty()) {
+            return;
+        }
+        self.guards = gs
+            .into_iter()
+            .enumerate()
+            .map(|(r, v)| {
+                let ch = self.descs.get(r).and_then(|d| d.block).filter(|b| b.2 >= 8).map(|b| b.0);
+                v.into_iter().filter(|g| self.load_link.get(g.load as usize).copied() == ch && ch.is_some()).collect()
+            })
+            .collect();
+    }
+
+    /// Per resource, the guards of its image (`guard_images`; empty when it has none).
+    pub fn guards(&self) -> &[Vec<crate::guards::Guard>] {
+        &self.guards
+    }
+
+    /// Whether resource `r`'s image is left out: one of its guards fails on its word as memory
+    /// holds it (read in the same pass as the record's copy of that load, which the module tests).
+    fn guarded_out(&self, r: usize, c: &mut Ctx) -> bool {
+        let Some(gs) = self.guards.get(r) else { return false };
+        for g in gs {
+            let k = g.load as usize;
+            if self.gpu_load(k) {
+                continue;
+            }
+            let l = &self.plan.loads[k];
+            let Some(a) = self.chain(self.load_link[k], c).and_then(|b| b.checked_add(l.offset as u64 + 4 * g.dword as u64)) else { continue };
+            let mut w = [0u32];
+            if c.mem.read_site(a, &mut w, 5) && !g.holds(w[0]) {
+                return true;
+            }
+        }
+        false
     }
 
     /// The record's size in dwords.
@@ -568,6 +627,9 @@ impl<'a> Writer<'a> {
                 _ => continue,
             };
             let Some(d) = self.descs.get(h.resource) else { continue };
+            if !self.guards.is_empty() && self.guarded_out(h.resource, c) {
+                continue;
+            }
             if let Some((ch, o0, len)) = d.block {
                 if len >= 8 {
                     if let Some(a) = self.chain(ch, c).and_then(|b| b.checked_add(o0 as u64)) {
@@ -924,6 +986,15 @@ impl<'a> Writer<'a> {
         for h in &self.layout.handles {
             let r = &self.plan.resources[h.resource];
             let at = h.at as usize;
+            // (An image its program reads only under a flag its word leaves off: none, `guard_images`.)
+            if !self.guards.is_empty() && matches!(h.kind, HandleKind::Sampled { .. } | HandleKind::Storage { .. } | HandleKind::StorageMips { .. } | HandleKind::Sampled3dOr2d { .. }) && self.guarded_out(h.resource, c) {
+                out[at..at + h.dwords as usize].fill(0);
+                if self.spec.lod_stats {
+                    out[(self.res_info + tl::RES_INFO_DWORDS * h.resource as u32) as usize] = 0;
+                }
+                c.o.guarded += 1;
+                continue;
+            }
             match h.kind {
                 HandleKind::Sampled { dim, class, .. } | HandleKind::Storage { dim, class } | HandleKind::StorageMips { dim, class } => {
                     let depth = matches!(h.kind, HandleKind::Sampled { depth: true, .. });
@@ -1135,7 +1206,7 @@ mod tests {
         let mut out = vec![0xFFFF_FFFF; w.dwords()];
         let user = [table as u32, (table >> 32) as u32, 99];
         let o = w.write(&user, 0x10_0888_0000, &mut mem, &mut reg, &mut out).unwrap();
-        assert_eq!(o, Outcome { read: 2 + 8 + 4 + 4, unread: 0, unresolved: 0, unplaced: 0, table_long: 0, table_long_base: 0, not_images: 0 });
+        assert_eq!(o, Outcome { read: 2 + 8 + 4 + 4, unread: 0, unresolved: 0, unplaced: 0, table_long: 0, table_long_base: 0, not_images: 0, guarded: 0 });
         assert_eq!(&out[..3], &user);
         let lo = tl::load_offsets(&plan)[0] as usize;
         assert_eq!(&out[lo..lo + 2], &[7, 8]);

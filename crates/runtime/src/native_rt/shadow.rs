@@ -1351,10 +1351,35 @@ fn read_and_make(kind: u8, addr: u64, user_sgprs: u16) -> Result<(Prog, usize), 
     Ok((p, end))
 }
 
+/// Images left out by their programs' guards (`Writer::guard_images`), all records: the first
+/// record of each program that left one out logged (the first 32 programs).
+pub(super) static GUARDED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn note_guarded(hash: u64, n: u32) {
+    GUARDED.fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
+    static SAID: std::sync::Mutex<Vec<u64>> = std::sync::Mutex::new(Vec::new());
+    let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+    if said.len() < 32 && !said.contains(&hash) {
+        said.push(hash);
+        crate::info!("native shadow: program {hash:016x}: {n} image(s) left out, the flag it reads them under off");
+    }
+}
+
 /// A program kept for the run with its writer.
 fn keep(p: Box<Prog>) -> (&'static Prog, &'static Writer<'static>) {
     let p: &'static Prog = Box::leak(p);
-    let w: &'static Writer<'static> = Box::leak(Box::new(Writer::new(&p.plan, &p.spec, &p.layout)));
+    let mut w = Writer::new(&p.plan, &p.spec, &p.layout);
+    // (The images it reads only under a flag of its data, left out where the flag is off: the
+    // programs with such guards logged, the first 64.)
+    w.guard_images(&p.insts);
+    if w.guards().iter().any(|g| !g.is_empty()) {
+        static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        if SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 64 {
+            let list: Vec<String> = w.guards().iter().enumerate().filter(|(_, g)| !g.is_empty()).map(|(r, g)| format!("resource {r} under {}", g.iter().map(|g| { let l = &p.plan.loads[g.load as usize]; format!("(word at +{:#x} & {:#x}) {} {:#x}", l.offset + 4 * g.dword, g.mask, if g.eq { "==" } else { "!=" }, g.value) }).collect::<Vec<_>>().join(" and "))).collect();
+            crate::info!("native shadow: program {:016x}: images read only under a flag: {}", p.hash, list.join(", "));
+        }
+    }
+    let w: &'static Writer<'static> = Box::leak(Box::new(w));
     (p, w)
 }
 
@@ -1643,6 +1668,9 @@ fn record(st: &mut State, regs: &Regs, kinds: &[u8], cmd: Option<&Command>) -> u
             f.unresolved += o.unresolved;
             f.unplaced += o.unplaced;
             f.not_images += o.not_images;
+            if o.guarded > 0 {
+                note_guarded(prog.hash, o.guarded);
+            }
             // (A table longer than its module indexes, said once per program: past entry
             // `TABLE_LEN - 1` every index reads that one.)
             if o.table_long > 0 {
@@ -2208,6 +2236,9 @@ fn list_stage(st: &mut State, stage: PreStage, disp: Option<(::native::exec::Gro
                 pre_check(&rec, &buf, &srcs, &r, &owners, kind, addr);
             }
             add(st, &rec.outcome);
+            if rec.outcome.guarded > 0 {
+                note_guarded(prog.hash, rec.outcome.guarded);
+            }
             if let Some(f) = st.exec.as_mut() {
                 f.image_owners(&rec.owners);
                 views(f);

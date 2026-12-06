@@ -98,6 +98,8 @@ pub struct IStats {
     /// a base outside guest memory.
     pub null_tsharps: u64,
     pub outside_tsharps: u64,
+    /// Views made dummies for an image past the device's limits (`make_view`).
+    pub past_limits: u64,
     /// Views left null for memory not readable then, made again at their next use (`ensure_view`).
     pub null_retries: u64,
     /// Heap indices the title's registry gave back and gave another view (`register`).
@@ -1737,6 +1739,25 @@ impl Reg {
         Ok(v)
     }
 
+    /// A dummy view of zeros at heap index `i` (`storage`: of the storage heap) of the type the
+    /// handle's view has, for each of a mips view's `MIP_VIEWS` (`dummy`).
+    fn dummy_view(&mut self, ex: &mut Exec, i: u32, storage: bool, view: View) -> Result<(), String> {
+        let vt = match view.dim {
+            ImageDim::D3 => vk::ImageViewType::TYPE_3D,
+            ImageDim::Cube if !storage => vk::ImageViewType::CUBE,
+            ImageDim::CubeArray if !storage => vk::ImageViewType::CUBE_ARRAY,
+            ImageDim::Cube | ImageDim::CubeArray | ImageDim::D2Array | ImageDim::D1Array => vk::ImageViewType::TYPE_2D_ARRAY,
+            _ => vk::ImageViewType::TYPE_2D,
+        };
+        let v = self.dummy(ex, vt, storage, view.class)?;
+        let binding = if storage { HEAP_STORAGE } else { HEAP_SAMPLED };
+        for k in 0..if view.mips { MIP_VIEWS } else { 1 } {
+            ex.heap_put(binding, i + k, v, vk::Sampler::null());
+        }
+        self.dummy_at.insert((i, storage));
+        Ok(())
+    }
+
     /// Makes the view of heap index `i` (`storage`: of the storage heap) and
     /// puts it there; for a mips view the `MIP_VIEWS` consecutive ones.
     fn make_view(&mut self, ex: &mut Exec, i: u32, storage: bool) -> Result<(), String> {
@@ -1762,19 +1783,7 @@ impl Reg {
             // view of nothing reads on the GPU. Failing it failed the whole draw: at the gate's load
             // the fog's vertex program (d0e2c01d5d45f0a9) was left out and the scene under the fog
             // showed black, run -174146.)
-            let vt = match view.dim {
-                ImageDim::D3 => vk::ImageViewType::TYPE_3D,
-                ImageDim::Cube if !storage => vk::ImageViewType::CUBE,
-                ImageDim::CubeArray if !storage => vk::ImageViewType::CUBE_ARRAY,
-                ImageDim::Cube | ImageDim::CubeArray | ImageDim::D2Array | ImageDim::D1Array => vk::ImageViewType::TYPE_2D_ARRAY,
-                _ => vk::ImageViewType::TYPE_2D,
-            };
-            let v = self.dummy(ex, vt, storage, view.class)?;
-            let binding = if storage { HEAP_STORAGE } else { HEAP_SAMPLED };
-            for k in 0..if view.mips { MIP_VIEWS } else { 1 } {
-                ex.heap_put(binding, i + k, v, vk::Sampler::null());
-            }
-            self.dummy_at.insert((i, storage));
+            self.dummy_view(ex, i, storage, view)?;
             self.stats.null_tsharps += 1;
             if !in_guest {
                 self.unreadable_view.insert((i, storage as u32));
@@ -1844,7 +1853,21 @@ impl Reg {
                 self.for_write = storage;
                 let key = self.image_for(ex, &raw);
                 self.for_write = false;
-                let key = key?;
+                let key = match key {
+                    // (An image past the device's limits: a dummy view, zeros read and stores lost,
+                    // instead of its command left out. A particle program's T# of 7,505 layers,
+                    // other data read where a flag its data left off skips the sample, left out
+                    // eight programs' dispatches at once, run -093119.)
+                    Err(e) if e.contains(::native::exec::PAST_LIMITS) => {
+                        self.dummy_view(ex, i, storage, view)?;
+                        self.stats.past_limits += 1;
+                        if self.stats.past_limits <= 16 {
+                            crate::info!("native exec: view {i} of program {:016x} a dummy at flip {}: {e}", self.cur_writer, self.title_flip);
+                        }
+                        return Ok(());
+                    }
+                    k => k?,
+                };
                 // (Stored to: the executor's own image, never main's texture's memory.)
                 if storage { self.writable(ex, &key)? } else { key }
             }

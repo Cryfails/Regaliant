@@ -60,6 +60,10 @@ use std::time::{Duration, Instant};
 /// the GPU up to two flips behind the executor waited for the ring's room, `wait_ring` ~1.6% of its
 /// thread, run -045316).
 pub const RING_BYTES: u64 = 128 << 20;
+
+/// What an image's making says when its format and shape are past the device's limits (the
+/// runtime binds a dummy view for it instead of leaving its command out).
+pub const PAST_LIMITS: &str = "past the device's limits";
 /// What `pipe` is doing (diagnosis, the runtime's watchdog): 0 nothing, 1 translating, 2 the
 /// driver making the pipeline (left at 2 after it).
 pub static PIPE_PHASE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);

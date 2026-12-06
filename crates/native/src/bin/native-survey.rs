@@ -61,6 +61,61 @@ fn main() {
     // `native-survey <game> --r128`: the image instructions with the R128 bit (bit 15 of their
     // first word: a four-word T#) by dimension, and the first programs with them (the rainbow
     // fault's odd T#s, NATIVE-FINDINGS.md 2026-12-06).
+    // `native-survey <game> --guards`: the programs with images read only under a flag of their
+    // data (`native::guards`), and of those guards the ones the record keeps (the word behind the
+    // T#'s own pointer); the first 24 programs listed (with `--all` every one).
+    if std::env::args().any(|a| a == "--guards") {
+        use rdna::analysis::{Prov, ResKind};
+        let all = std::env::args().any(|a| a == "--all");
+        let mut seen = std::collections::HashSet::new();
+        let (mut progs, mut with_images, mut res_all, mut with, mut res, mut kept) = (0u64, 0u64, 0u64, 0u64, 0u64, 0u64);
+        let mut shown = 0;
+        for b in &bundles {
+            for p in &b.programs {
+                let Some(o) = native::shaderlib::Object::parse(&p.object) else { continue };
+                let start = o.program_offset().unwrap_or(0) as usize / 4;
+                let code = p.code.get(start..).unwrap_or(&[]);
+                let Ok(insts) = rdna::decode_program(code) else { continue };
+                let end = insts.last().map(|l| (l.pc / 4 + l.len as u32) as usize).unwrap_or(0).min(code.len());
+                let h = native::shaderlib::hash_words(&code[..end]);
+                if !seen.insert((h, o.kind().name())) {
+                    continue;
+                }
+                progs += 1;
+                let plan = rdna::analysis::analyze(&insts, o.user_sgprs(), o.kind().user_base());
+                let imgs = plan.resources.iter().filter(|r| r.kind == ResKind::Image).count() as u64;
+                if imgs == 0 {
+                    continue;
+                }
+                with_images += 1;
+                res_all += imgs;
+                let gs = native::guards::image_guards(&insts, &plan);
+                let mut lines = Vec::new();
+                for (ri, g) in gs.iter().enumerate().filter(|(_, g)| !g.is_empty()) {
+                    res += 1;
+                    let r = &plan.resources[ri];
+                    let keep = |g: &native::guards::Guard| plan.blocks.get(ri).copied().unwrap_or(false) && matches!(r.dwords.first(), Some(Prov::Mem(q, _)) if *q == plan.loads[g.load as usize].ptr);
+                    if g.iter().any(keep) {
+                        kept += 1;
+                    }
+                    let t = match r.dwords.first() {
+                        Some(Prov::Mem(_, off)) => format!("+{off:#x}"),
+                        d => format!("{d:?}"),
+                    };
+                    lines.push(format!("resource {ri} (T# at {t}) under {}", g.iter().map(|g| format!("(word at +{:#x} & {:#x}) {} {:#x}{}", plan.loads[g.load as usize].offset + 4 * g.dword, g.mask, if g.eq { "==" } else { "!=" }, g.value, if keep(g) { "" } else { " (not kept: another pointer)" })).collect::<Vec<_>>().join(" and ")));
+                }
+                if !lines.is_empty() {
+                    with += 1;
+                    if all || shown < 24 {
+                        shown += 1;
+                        println!("{h:016x} {}: {}", o.kind().name(), lines.join("; "));
+                    }
+                }
+            }
+        }
+        println!("{progs} programs, {with_images} with images ({res_all} image resources); {with} with images read only under a flag ({res} resources, {kept} of them with a guard the record keeps)");
+        return;
+    }
     if std::env::args().any(|a| a == "--r128") {
         let mut seen = std::collections::HashSet::new();
         let (mut progs, mut with, mut all, mut r128) = (0u64, 0u64, 0u64, 0u64);

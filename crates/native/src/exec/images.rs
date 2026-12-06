@@ -377,7 +377,7 @@ impl Exec {
         // (Past the device's limits for this format and shape an image is refused, not made:
         // one made past them is laid out past its memory, `chain_levels`.)
         if extent.width > lim.max_extent.width || extent.height > lim.max_extent.height || extent.depth > lim.max_extent.depth || layers > lim.max_array_layers || d.levels > lim.max_mip_levels {
-            return Err(format!("{:?} {}x{}x{} ({} levels) past the device's limits for it ({}x{}x{}, {} layers, {} levels)", d.format, d.width, d.height, d.layers, d.levels, lim.max_extent.width, lim.max_extent.height, lim.max_extent.depth, lim.max_array_layers, lim.max_mip_levels));
+            return Err(format!("{:?} {}x{}x{} ({} levels) {} for it ({}x{}x{}, {} layers, {} levels)", d.format, d.width, d.height, d.layers, d.levels, super::PAST_LIMITS, lim.max_extent.width, lim.max_extent.height, lim.max_extent.depth, lim.max_array_layers, lim.max_mip_levels));
         }
         let ci = vk::ImageCreateInfo::default()
             .flags(flags)

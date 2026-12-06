@@ -11481,6 +11481,9 @@ impl Run {
                 crate::info!("native exec: its own images (not over main's memory): {}", self.img.private_report());
             }
             crate::info!("native exec: images made zeroed {} so far; made with fewer levels than their T#s name (their extent's chain) {}, uploads and stores past that chain left out {}", self.ex.stats.images_zeroed, self.ex.stats.levels_clamped, self.ex.stats.past_chain);
+            if self.img.stats.past_limits > 0 || super::shadow::GUARDED.load(Ordering::Relaxed) > 0 {
+                crate::info!("native exec: views made dummies for images past the device's limits so far {}; images the records left out, their programs' flags off, {}", self.img.stats.past_limits, super::shadow::GUARDED.load(Ordering::Relaxed));
+            }
             if shares_textures() {
                 let st = &self.img.stats;
                 crate::info!("native exec: images over main's memory so far: {} made ({} of them promoted), {} given up ({} for the executor's writes, {} main dropped or moved), {} images superseded", st.shared, st.promoted, st.share_retired, st.unshared, st.share_dropped, st.superseded);

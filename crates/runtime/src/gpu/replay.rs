@@ -136,6 +136,8 @@ static SEEDING: AtomicBool = AtomicBool::new(false);
 static SEEDS: Mutex<Vec<(u32, super::native_frame::savefmt::RegSeed)>> = Mutex::new(Vec::new());
 /// The GPU's declared writes into guest memory are noted (`note_gpu_write`): while a saved frame is recorded.
 static GPU_NOTING: AtomicBool = AtomicBool::new(false);
+/// The CP writes `note_cp_write` kept the contents before of in this frame: (address, length).
+static KEPT: Mutex<Option<std::collections::HashSet<(u64, u64)>>> = Mutex::new(None);
 /// What GPU work declared it wrote into guest memory during the saved frame (the old core's batches, home
 /// write-backs and fe2's stores).
 static GPU_W: Mutex<super::ranges::Ranges> = Mutex::new(super::ranges::Ranges::new());
@@ -176,6 +178,18 @@ pub fn note_gpu_write(writes: &super::ranges::Ranges) {
         return;
     }
     GPU_W.lock().extend(writes);
+}
+
+/// Whether a saved frame is recorded (the batches' writes are noted).
+#[inline]
+pub fn gpu_noting() -> bool {
+    GPU_NOTING.load(Ordering::Relaxed)
+}
+
+/// Whether the CP write of `len` bytes at `a` has its contents before kept for this frame (`note_cp_write`): the save
+/// undoes it, so it is not a GPU write for the save. Only while a frame is saved.
+pub fn cp_kept(a: u64, len: u64) -> bool {
+    GPU_NOTING.load(Ordering::Relaxed) && KEPT.lock().as_ref().is_some_and(|k| k.contains(&(a, len)))
 }
 
 /// The same for one range (home write-backs, fe2's stores).
@@ -381,6 +395,10 @@ pub fn note_cp_write(a: u64, len: u64) {
         return;
     }
     list.push((a, read(a, len as usize)));
+    drop(g);
+    if GPU_NOTING.load(Ordering::Relaxed) {
+        KEPT.lock().get_or_insert_with(Default::default).insert((a, len));
+    }
 }
 
 /// A wait at packet `at` on `label` about to block in an iteration: passes
@@ -611,6 +629,7 @@ fn record() -> bool {
             let mut g = BEFORE.lock();
             g.0.clear();
             g.1 = None;
+            *KEPT.lock() = None;
         }
         UNRESTORED.store(0, Ordering::Relaxed);
         ST.lock().frame.clear();
@@ -990,6 +1009,7 @@ fn record_save_frame(first: bool, shot: Option<&std::path::Path>, cand: &std::co
             let mut g = BEFORE.lock();
             g.0.clear();
             g.1 = None;
+            *KEPT.lock() = None;
         }
         UNRESTORED.store(0, Ordering::Relaxed);
         BIG_WRITES.lock().clear();

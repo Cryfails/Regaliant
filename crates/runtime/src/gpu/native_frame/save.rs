@@ -1729,6 +1729,12 @@ mod tests {
         input.gpu_writes.clear();
         let c2 = analyse(&input, m.clone(), no_gpu_image(), no_display());
         assert!(c2.holes.is_empty(), "a block outside the copy that nothing wrote is the live bytes: {:?}", c2.holes);
+        // A CP write kept in `before` with no GPU range (the save does not take the CP's own writes as the GPU's): the block it
+        // sits in stays unnamed, though outside the copy.
+        input.before = vec![(args, 0x1u32.to_le_bytes().to_vec())];
+        let c3 = analyse(&input, m.clone(), no_gpu_image(), no_display());
+        assert!(!c3.holes.iter().any(|h| h.0 == "gpu_write_not_undone"), "{:?}", c3.holes);
+        input.before.clear();
         // (4) The copy says a home held GPU results at the hold: named.
         let mut homed = StartCopy::default();
         for (a, v) in &snap.blocks {

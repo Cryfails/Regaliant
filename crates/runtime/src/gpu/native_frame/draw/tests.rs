@@ -182,6 +182,7 @@ fn surface(base: u64, format: vk::Format, aspect: vk::ImageAspectFlags) -> Surfa
         format,
         extent: vk::Extent3D { width: 4, height: 4, depth: 1 },
         aspect,
+        image_aspect: aspect,
     }
 }
 

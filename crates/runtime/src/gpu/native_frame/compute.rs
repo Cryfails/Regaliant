@@ -834,6 +834,8 @@ use rdna::translate::{self as tr, ImageDim, NumClass, ResSpec};
 /// The layouts a dispatch's descriptors carry: the recorder's `image_use` moves an image to the layout of its
 /// `Use` (`Read`: sampled, `Write`: storage).
 pub const LAYOUT_READ: vk::ImageLayout = vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL;
+/// The layout a read of a depth or stencil image is in (`issue/barrier.rs` `layout_of`).
+pub const LAYOUT_DEPTH_READ: vk::ImageLayout = vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL;
 pub const LAYOUT_WRITE: vk::ImageLayout = vk::ImageLayout::GENERAL;
 
 /// An unbounded base pointer is bound as far as the arena holds bytes behind it, at most this many.
@@ -1496,7 +1498,7 @@ impl SeamCompute {
             }
         }
         for (surface, write) in &images {
-            cx.io.rec.image_use(surface.image, surface.aspect, if *write { Use::Write } else { Use::Read });
+            cx.io.rec.image_use(surface.image, surface.image_aspect, if *write { Use::Write } else { Use::Read });
         }
         #[cfg(feature = "loop-watchdog")]
         if let Some((_, slot)) = watchdog {
@@ -1521,7 +1523,7 @@ impl SeamCompute {
                     if *written {
                         Desc::StorageImage { binding: *binding, view: surface.view }
                     } else {
-                        Desc::Sampled { binding: *binding, view: surface.view, layout: if write { LAYOUT_WRITE } else { LAYOUT_READ } }
+                        Desc::Sampled { binding: *binding, view: surface.view, layout: if write { LAYOUT_WRITE } else if surface.image_aspect.intersects(vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL) { LAYOUT_DEPTH_READ } else { LAYOUT_READ } }
                     }
                 }
                 Bound::Sampler { binding, sampler } => Desc::Sampler { binding: *binding, sampler: *sampler },

@@ -48,7 +48,7 @@ use ash::vk;
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
-pub use envelope::{image_uses, Levels, Row, ROWS};
+pub use envelope::image_uses;
 pub use sheet::hook as sheet_hook;
 
 // ---------------------------------------------------------------------------------------------
@@ -58,24 +58,6 @@ pub use sheet::hook as sheet_hook;
 pub mod name {
     /// The T# has a nonzero bit the decode does not read (w6, w7, the gaps and the unread fields).
     pub const TEXTURE_WORDS: &str = "texture_words_unmapped";
-    /// The T# resource level (word 2 bit 31) is 0: AMD's RDNA2 ISA (Table 45) says "set to 1" and gives 0 no meaning.
-    /// Accepted only inside the measured envelope (`images/envelope.rs`); the refusals below name what is outside.
-    pub const TEXTURE_RESOURCE_LEVEL_ZERO: &str = "texture_resource_level_zero";
-    /// Resource level 0, outside the envelope: an MSAA type (14, 15), which also stands for FMASK.
-    pub const TEXTURE_LEVEL_ZERO_MSAA: &str = "texture_resource_level_zero:msaa";
-    /// Resource level 0, outside the envelope: no row has this image type.
-    pub const TEXTURE_LEVEL_ZERO_TYPE: &str = "texture_resource_level_zero:type";
-    /// Resource level 0, outside the envelope: no row has this type with this data and number format.
-    pub const TEXTURE_LEVEL_ZERO_FORMAT: &str = "texture_resource_level_zero:format";
-    /// Resource level 0, outside the envelope: no row has this type and format with this DCC state.
-    pub const TEXTURE_LEVEL_ZERO_DCC: &str = "texture_resource_level_zero:dcc";
-    /// Resource level 0, outside the envelope: the levels are not the row's.
-    pub const TEXTURE_LEVEL_ZERO_LEVELS: &str = "texture_resource_level_zero:levels";
-    /// Resource level 0, outside the envelope: the row was only measured on another image size.
-    pub const TEXTURE_LEVEL_ZERO_SIZE: &str = "texture_resource_level_zero:size";
-    /// Resource level 0, outside the envelope: an operation the row does not prove (store, atomic, resource info,
-    /// compare, 3D gather, or no instruction proven for the resource).
-    pub const TEXTURE_LEVEL_ZERO_OP: &str = "texture_resource_level_zero:op";
     /// The T# min lod is nonzero (no `VK_EXT_image_view_min_lod` here).
     pub const TEXTURE_MIN_LOD: &str = "texture_min_lod";
     /// 1D, 1D array, MSAA or no type.
@@ -166,8 +148,13 @@ pub fn hole_name_of_save_kind(kind: &str) -> String {
 // ---------------------------------------------------------------------------------------------
 
 /// The bits of each T# word the decode does not read, with the field's name. This is not the R-RES table of the pass
-/// close: w2 bit 31 (resource level, ISA Table 45 "set to 1": 1 is read, 0 is read only inside the measured envelope `envelope.rs`, else refuses `texture_resource_level_zero:<clause>`) and
-/// w5 bits 22:20 (perf_mod, which only scales sampler fields that are refused when nonzero) are read here. So are the
+/// close: w2 bit 31 (resource level) and
+/// w5 bits 22:20 (perf_mod, which only scales sampler fields that are refused when nonzero) are read here and ignored.
+/// w2 bit 31 has no Vulkan meaning: RDNA2 ISA Table 45 says "set to 1" and gives 0 no meaning; Mesa `gfx10-rsrc.json`
+/// says "must be 1", and `ac_gpu_info.c` sets it only on GFX10 and GFX10.3 (GFX11 has no such field); PAL `gfx9Device.cpp`
+/// sets resource_level = 1 and perf_mod = 0. In the game's data, bit 31 = 0 always comes with perf_mod 7 and bit 31 = 1
+/// with perf_mod 0: the bit tells which builder wrote the descriptor, not what a use asks for. The VkImage, VkImageView
+/// and sampler come only from format, type, extent, levels, layers and dst_sel, so the bit cannot reach the card. So are the
 /// two hardware LOD counter fields, w5 bit 25 (LOD_HDW_CNT_EN) and w6 bits 7:0 (COUNTER_BANK_ID: Mesa
 /// `gfx10-rsrc.json` names them; the ISA's Table 45 does not list them): they are read and ignored for texel results.
 /// They are not without meaning: the counters feed the hardware LOD statistics, which the game reads back on the CPU
@@ -189,29 +176,6 @@ const UNMAPPED: [&[(u32, &str)]; 8] = [
     &[(!0xff, "w6")],
     &[(!0, "w7")],
 ];
-
-/// The T#s whose w2 bit 31 = 0 is measured: the AMD iGPU 1002:164e returns bit for bit the same results with bit 31 = 0
-/// and = 1 for these words (base address w0 and w1[7:0] left out; compared exactly otherwise). The measurement is the
-/// probe round 3 of branch rperf-m1-rlprobe, `m1-out/H-rlprobe3/out-final2.txt`:
-/// * W025 (32_UINT 3840x2160x4 array, sw 27), lines 1388 to 1397: `[plain]` pairs differ in 0 cells and are 0 off the CPU
-///   prediction, `[store]` pairs differ in 0 bytes and are 0 off the CPU prediction; only the base was forced.
-/// * W053 (32_FLOAT depth 3840x2160, sw 24, dst_sel 0x924), lines 481 to 488: `[plain]` pairs differ in 0 cells and
-///   the data check has 0 wrong lookups; the base and sw_mode were forced there. Its use as a read-only depth
-///   attachment is the probe `depth_ro_probe` (`m1-out/H-dro1`).
-/// The decode does not accept a T# for being in this list: a level 0 T# is accepted only when the use is inside the
-/// envelope (`envelope.rs`, which holds these two T#s' measured read forms), so a compare, a store or a use the program
-/// did not prove stays refused as `texture_resource_level_zero:op` even for these words. Every other T# with bit 31 = 0
-/// is refused by clause.
-pub const LEVEL_ZERO_MEASURED: [[u32; 8]; 2] = [
-    [0, 0xc140_0000, 0x021b_c3bf, 0xd1b0_0204, 0x0000_0003, 0x0070_0000, 0, 0],
-    [0, 0xc160_0000, 0x021b_c3bf, 0x9180_0924, 0x0000_0000, 0x0070_0000, 0, 0],
-];
-
-/// Whether `w` is one of [`LEVEL_ZERO_MEASURED`]: w1..w7 equal with w1[7:0] (the base's high bits) and w2 bit 31 (the
-/// resource level) left out. No other bit is masked.
-pub fn level_zero_measured(w: &[u32; 8]) -> bool {
-    LEVEL_ZERO_MEASURED.iter().any(|m| w[1] & !0xff == m[1] & !0xff && w[2] & 0x7fff_ffff == m[2] & 0x7fff_ffff && w[3..] == m[3..])
-}
 
 /// T# word 6 bit 21: delta colour compression on (RDNA2 ISA Table 45, "compression enable"). DCC is lossless, so a
 /// texture fetch returns the values written; with it set, the DCC fields (w6 bits 15 and up, all of w7) are read.
@@ -396,14 +360,9 @@ pub fn texture_spec_with(words: &[u32; 8], lax: bool, uses: ImageUses) -> Result
 
 /// [`texture_spec_with`]. `all_levels`: the mip range is not read; the resource is taken to hold every level its size
 /// allows (an upper bound of its memory, for the extent of a write whose T# names a range the decode does not map).
-fn texture_spec_levels(words: &[u32; 8], lax: bool, all_levels: bool, uses: ImageUses) -> Result<TextureSpec, &'static str> {
+fn texture_spec_levels(words: &[u32; 8], lax: bool, all_levels: bool, _uses: ImageUses) -> Result<TextureSpec, &'static str> {
     if !lax && unread_field(words).is_some() {
         return Err(name::TEXTURE_WORDS);
-    }
-    // Resource level (w2 bit 31): the ISA says "set to 1"; no source gives 0 a meaning, so 0 is accepted only inside the
-    // rows measured on the hardware (`envelope.rs`), where it reads as 1, and refused by clause anywhere else.
-    if !lax && words[2] >> 31 == 0 {
-        envelope::check(words, uses)?;
     }
     let t = Tsharp::decode(words);
     if t.min_lod != 0 {

@@ -282,238 +282,6 @@ fn tsharp(ty: u32, fmt: u32, (w, h): (u32, u32), (base, last, max_mip): (u32, u3
     ]
 }
 
-/// What the table proves, as a T# of each row (the probe's own size and chain): the bit 31 = 0 T# is accepted for the
-/// ops of the row and decodes to exactly what the bit 31 = 1 T# does. Where it must change: this is what was refused.
-#[test]
-fn level_zero_inside_a_row_is_accepted_and_read_as_one() {
-    assert_eq!(ROWS.len(), 9);
-    let same = |zero: &[u32; 8], uses: ImageUses| {
-        let one = {
-            let mut w = *zero;
-            w[2] |= 1 << 31;
-            w
-        };
-        let (z, o) = (texture_spec_for(zero, uses).unwrap(), texture_spec(&one).unwrap());
-        assert_eq!((z.format, z.dim, z.levels, z.layers, z.base_level, z.view_levels, z.dcc), (o.format, o.dim, o.levels, o.layers, o.base_level, o.view_levels, o.dcc), "{zero:08x?}");
-        let sw = |m: vk::ComponentMapping| [m.r.as_raw(), m.g.as_raw(), m.b.as_raw(), m.a.as_raw()];
-        assert_eq!((z.t.base, z.t.width, z.t.height, z.t.sw_mode, sw(z.swizzle)), (o.t.base, o.t.width, o.t.height, o.t.sw_mode, sw(o.swizzle)));
-    };
-    // 2D: full chains and a view from level 1, every row's three ops alone and together.
-    for (fmt, size, mips) in [(71, (1920, 1080), 4), (56, (256, 256), 9), (20, (256, 256), 9), (22, (512, 512), 6), (169, (256, 256), 9), (181, (256, 256), 9)] {
-        let dcc = fmt == 71;
-        for (base, last) in [(0, mips - 1), (1, 2), (0, 0)] {
-            let w = tsharp(9, fmt, size, (base, last, mips - 1), dcc, 0);
-            for u in [S, G, F, SGF, ImageUses { sample: true, fetch: true, ..Default::default() }] {
-                same(&w, u);
-            }
-        }
-    }
-    // 2D array, RGBA8, 6 layers (w4 = layers - 1).
-    let mut arr = tsharp(13, 56, (128, 128), (0, 7, 7), false, 0);
-    arr[4] = 5;
-    same(&arr, SGF);
-    // 3D RGBA8: the envelope takes sample and fetch; a volume of four levels is refused by the decode, one level is made.
-    let vol = tsharp(10, 56, (64, 64), (0, 3, 3), false, 0);
-    assert_eq!(envelope::check(&vol, ImageUses { sample: true, fetch: true, ..Default::default() }), Ok(()));
-    assert_eq!(texture_spec_for(&vol, ImageUses { sample: true, fetch: true, ..Default::default() }).unwrap_err(), name::TEXTURE_3D_MIPS);
-    let one = tsharp(10, 56, (64, 64), (0, 0, 0), false, 0);
-    assert_eq!(texture_spec_for(&one, ImageUses { sample: true, fetch: true, ..Default::default() }).unwrap().dim, Dim::D3);
-    // The title's render-target T# (3840x2160 RGBA16F, level 0, one mip), DCC on and off: sample, gather, fetch.
-    for dcc in [true, false] {
-        let w = tsharp(9, 71, (3840, 2160), (0, 0, 0), dcc, 0);
-        same(&w, SGF);
-    }
-    // The title's own words (w5 perf_mod 7, DCC fields in w6 and w7).
-    let (a, b) = (texture_spec_for(&TITLE_A, S).unwrap(), texture_spec_for(&TITLE_B, S).unwrap());
-    assert!(a.dcc && !b.dcc);
-    assert_eq!(texture_spec_for(&TITLE_A, SGF).unwrap().format, texture_spec(&with_level(TITLE_A, 1)).unwrap().format);
-}
-
-/// The Hi-Z pyramid's and its depth source's T# words as the title's 4-2 frame binds them (resource level bit 0,
-/// 32_FLOAT, 2D, swizzle mode 9 and 24, no DCC), from the census of that frame: the consumers P2 to P5 sample the
-/// whole chain (`image_sample_l`, levels 0 to 8 of 9); the producer loads level k-1 (or the depth) and stores level k.
-const HIZ_CHAIN: [u32; 8] = [0x1102_7a00, 0xc160_0000, 0x003f_c07f, 0x9098_0924, 0, 0x0070_0080, 0, 0];
-const HIZ_DEPTH: [u32; 8] = [0x1102_5900, 0xc160_0000, 0x007f_c0ff, 0x9180_0924, 0, 0x0070_0000, 0, 0];
-
-fn hiz_level(k: u32) -> [u32; 8] {
-    let mut w = HIZ_CHAIN;
-    w[3] = 0x9090_0924 | k << 12 | k << 16;
-    w
-}
-
-/// The exact T# words the 4-2 trace shows are accepted (round 4 rows) for the instruction forms the programs apply to them,
-/// and the accepted T# decodes as the resource level 1 T# does. A store is accepted through a single-level view only. A
-/// variant with ten mips refuses `:levels`, a 1024x256 chain refuses `:size`, and every form outside a row refuses `:op`.
-#[test]
-fn the_hiz_pyramid_and_its_depth_source_are_inside_the_envelope() {
-    use envelope::*;
-    let op = "texture_resource_level_zero:op";
-    // The words from the trace, one by one (the census prints levels 0 to 8 for the producer, the full chain for P2 to P5).
-    assert_eq!(hiz_level(0)[3], 0x9090_0924);
-    assert_eq!(hiz_level(1)[3], 0x9091_1924);
-    assert_eq!(hiz_level(8)[3], 0x9098_8924);
-    let one = |mut w: [u32; 8]| {
-        w[2] |= 1 << 31;
-        w
-    };
-    // The consumers: the whole chain, `image_sample_l`; the producer also loads from it.
-    let chain = texture_spec_for(&HIZ_CHAIN, uses_of(F_SAMPLE_L)).unwrap();
-    assert_eq!((chain.levels, chain.base_level, chain.view_levels, chain.format), (9, 0, 9, vk::Format::R32_SFLOAT));
-    assert_eq!((chain.t.width, chain.t.height, chain.dcc), (512, 256, false));
-    assert_eq!(chain.view_levels, texture_spec(&one(HIZ_CHAIN)).unwrap().view_levels);
-    assert!(texture_spec_for(&HIZ_CHAIN, uses_of(F_SAMPLE_L | F_LOAD)).is_ok());
-    // The producer: one level at a time, loads and stores.
-    for k in 0..9 {
-        let w = hiz_level(k);
-        for f in [F_LOAD, F_STORE, F_LOAD | F_STORE, F_SAMPLE_L, F_SAMPLE_L | F_LOAD | F_STORE] {
-            let z = texture_spec_for(&w, uses_of(f)).unwrap();
-            let o = texture_spec(&one(w)).unwrap();
-            assert_eq!((z.levels, z.base_level, z.view_levels, z.format, z.t.base), (o.levels, k, 1, o.format, o.t.base), "level {k} forms {f}");
-        }
-    }
-    // The depth source: one level, 1024x512, loaded and sampled.
-    for f in [F_LOAD, F_SAMPLE_L, F_SAMPLE_L | F_LOAD] {
-        let z = texture_spec_for(&HIZ_DEPTH, uses_of(f)).unwrap();
-        assert_eq!((z.t.width, z.t.height, z.levels, z.dcc), (1024, 512, 1, false));
-    }
-    // Refused by the op clause: no proven op at all, a store on the depth, a store on the chain view, `image_store_mip`,
-    // an implicit-LOD sample or a gather of a single level, `sample_lz` alone, an atomic (`other`) on either.
-    assert_eq!(texture_spec(&HIZ_CHAIN).unwrap_err(), "texture_resource_level_zero:levels", "no op proven: only the category rows speak, and the chain is past them");
-    assert_eq!(texture_spec_for(&HIZ_DEPTH, uses_of(F_STORE)).unwrap_err(), op);
-    assert_eq!(texture_spec_for(&HIZ_CHAIN, uses_of(F_STORE)).unwrap_err(), op);
-    assert_eq!(texture_spec_for(&HIZ_CHAIN, uses_of(F_LOAD | F_STORE)).unwrap_err(), op);
-    assert_eq!(texture_spec_for(&hiz_level(3), envelope::kind_of(Some("image_store_mip"))).unwrap_err(), op);
-    assert_eq!(texture_spec_for(&hiz_level(3), envelope::kind_of(Some("image_sample"))).unwrap_err(), op);
-    assert_eq!(texture_spec_for(&hiz_level(3), envelope::kind_of(Some("image_gather4_lz"))).unwrap_err(), op);
-    assert_eq!(texture_spec_for(&hiz_level(3), envelope::kind_of(Some("image_sample_lz"))).unwrap_err(), op);
-    // An atomic or any instruction outside the plain forms (`other`): the exact tables do not speak for the program at
-    // all, and the category rows stop this chain at the levels clause.
-    let lv = "texture_resource_level_zero:levels";
-    assert_eq!(texture_spec_for(&hiz_level(3), ImageUses { other: true, ..Default::default() }).unwrap_err(), lv);
-    assert_eq!(texture_spec_for(&hiz_level(3), ImageUses { store: true, other: true, ..uses_of(F_STORE) }).unwrap_err(), lv);
-    // A view the probes did not run: levels 1 to 8 (a row names the chain and every single level only).
-    let mut tail = HIZ_CHAIN;
-    tail[3] = 0x9098_1924;
-    assert_eq!(texture_spec_for(&tail, uses_of(F_SAMPLE_L)).unwrap_err(), "texture_resource_level_zero:levels");
-    // Ten mips in the resource: past the row's chain.
-    let mut ten = HIZ_CHAIN;
-    ten[5] = (ten[5] & !0xf0) | 0x90;
-    assert_eq!(texture_spec_for(&ten, uses_of(F_SAMPLE_L)).unwrap_err(), "texture_resource_level_zero:levels");
-    // A 1024x256 chain of nine levels with `sample_l` stays accepted: round 3 has a row of the chain with no size. A load
-    // and store through one level of another size is outside (the size clause of the round 4 row), see
-    // `round4_changes_nothing_for_the_other_tables`.
-    let mut wide = HIZ_CHAIN;
-    wide[2] = (wide[2] & !0x3fff) | 0xff;
-    assert!(texture_spec_for(&wide, uses_of(F_SAMPLE_L)).is_ok());
-    assert_eq!(texture_spec_for(&wide, uses_of(F_STORE)).unwrap_err(), op);
-}
-
-/// Outside every row: refused as `texture_resource_level_zero:<clause>`, the clause the first failing column.
-#[test]
-fn level_zero_outside_a_row_names_what_is_outside() {
-    let n = |w: [u32; 8], u: ImageUses| texture_spec_for(&w, u).unwrap_err();
-    let rgba8 = |ty, mips: (u32, u32, u32)| tsharp(ty, 56, (256, 256), mips, false, 0);
-    // msaa (and FMASK, which is an MSAA type): always, whatever the format and op.
-    for ty in [14, 15] {
-        assert_eq!(n(rgba8(ty, (0, 0, 0)), SGF), "texture_resource_level_zero:msaa");
-    }
-    // type: cube, 1D, 1D array, no type.
-    for ty in [11, 8, 12, 0, 1] {
-        assert_eq!(n(rgba8(ty, (0, 0, 0)), SGF), "texture_resource_level_zero:type", "type {ty}");
-    }
-    // format: a type with rows but another format (RGBA8 SNORM 57, sRGB BC1 170, RGBA16 UNORM 65); a 3D with a format no 3D row has.
-    for fmt in [57, 170, 65, 128, 182] {
-        assert_eq!(n(tsharp(9, fmt, (256, 256), (0, 0, 0), false, 0), SGF), "texture_resource_level_zero:format", "format {fmt}");
-    }
-    assert_eq!(n(tsharp(13, 71, (128, 128), (0, 0, 0), false, 0), SGF), "texture_resource_level_zero:format");
-    assert_eq!(n(tsharp(10, 71, (64, 64), (0, 0, 0), false, 0), SGF), "texture_resource_level_zero:format");
-    // dcc: a format whose row has DCC off only, and a DCC-on 2D array.
-    assert_eq!(n(tsharp(9, 56, (256, 256), (0, 0, 0), true, 0), S), "texture_resource_level_zero:dcc");
-    assert_eq!(n(tsharp(9, 22, (512, 512), (0, 0, 0), true, 0), S), "texture_resource_level_zero:dcc");
-    // levels: past the row's chain; a render-target size with a view of level 1, or a chain of two.
-    assert_eq!(n(tsharp(9, 71, (1920, 1080), (0, 4, 4), true, 0), S), "texture_resource_level_zero:levels");
-    assert_eq!(n(tsharp(9, 56, (1024, 1024), (0, 9, 9), false, 0), S), "texture_resource_level_zero:levels");
-    assert_eq!(n(tsharp(9, 71, (3840, 2160), (1, 1, 1), false, 0), S), "texture_resource_level_zero:levels");
-    assert_eq!(n(tsharp(9, 71, (3840, 2160), (0, 1, 1), false, 0), S), "texture_resource_level_zero:levels");
-    // size: the render-target row was measured on the 3840x2160 T# only.
-    assert_eq!(n(tsharp(9, 71, (1920, 1080), (0, 0, 0), false, 0), S), "texture_resource_level_zero:size");
-    // op: store or atomic or resource info or compare (`other`), 3D gather, and no operation proven at all.
-    let rt = tsharp(9, 71, (3840, 2160), (0, 0, 0), true, 0);
-    assert_eq!(n(rt, ImageUses { other: true, ..Default::default() }), "texture_resource_level_zero:op");
-    assert_eq!(n(rt, ImageUses { sample: true, other: true, ..Default::default() }), "texture_resource_level_zero:op");
-    assert_eq!(n(rt, ImageUses::default()), "texture_resource_level_zero:op");
-    assert_eq!(texture_spec(&rt).unwrap_err(), "texture_resource_level_zero:op");
-    assert_eq!(envelope::check(&tsharp(10, 56, (64, 64), (0, 3, 3), false, 0), G), Err("texture_resource_level_zero:op"));
-    assert_eq!(envelope::check(&tsharp(10, 56, (64, 64), (0, 3, 3), false, 0), SGF), Err("texture_resource_level_zero:op"));
-    // The order: an unread bit still names itself first.
-    assert_eq!(texture_spec_for(&with_level(with(6, 1 << 8), 0), SGF).unwrap_err(), name::TEXTURE_WORDS);
-    // The refusal names (stable: rows are matched by them).
-    assert_eq!(name::TEXTURE_RESOURCE_LEVEL_ZERO, "texture_resource_level_zero");
-}
-
-/// Where it must change nothing: the bit 31 = 1 T# is decoded the same whatever the op proof says (none, store, a compare).
-#[test]
-fn level_one_is_unchanged_by_the_envelope() {
-    let all = [ImageUses::default(), S, G, F, SGF, ImageUses { other: true, ..Default::default() }];
-    let mut words = vec![good(), with_level(TITLE_A, 1), with_level(TITLE_B, 1)];
-    words.extend(TITLE_ASSETS);
-    for w in words {
-        let base = texture_spec(&w).unwrap();
-        for u in all {
-            let z = texture_spec_for(&w, u).unwrap();
-            assert_eq!((z.format, z.dim, z.levels, z.layers, z.dcc), (base.format, base.dim, base.levels, base.layers, base.dcc), "{w:08x?}");
-        }
-    }
-    // A level 1 T# with a format, type or dcc no row has still decodes (or refuses) by the old rules, not by the envelope.
-    assert_eq!(texture_spec_for(&tsharp(9, 57, (256, 256), (0, 0, 0), false, 1), ImageUses::default()).map(|s| s.format), Ok(vk::Format::R8G8B8A8_SNORM));
-    assert_eq!(texture_spec_for(&tsharp(14, 56, (256, 256), (0, 0, 0), false, 1), SGF).unwrap_err(), name::TEXTURE_TYPE);
-    // The lax sheet read still shows a level 0 texture whatever the proof.
-    assert!(texture_spec_with(&with_level(good(), 0), true, ImageUses::default()).is_ok());
-    // A texture without the compression bit starts with no hole; the hole name is its own.
-    assert_eq!(name::TEXTURE_DCC, "texture_dcc");
-}
-
-/// The two T#s whose level 0 is measured (`LEVEL_ZERO_MEASURED`, probe round 3) are inside the envelope for the read
-/// forms the probe ran, at any base; where it must change nothing: a use the probe did not run (a compare, a store, no
-/// proven use) stays refused by clause, and so does any T# that is not one of the two.
-#[test]
-fn the_two_measured_level_zero_tsharps_decode_for_the_probed_reads_and_nothing_else() {
-    assert_eq!(LEVEL_ZERO_MEASURED.len(), 2);
-    for (i, m) in LEVEL_ZERO_MEASURED.iter().enumerate() {
-        assert_eq!(m[2] >> 31, 0, "T# {i} is a level 0 form");
-        let mut w = *m;
-        // Any base: w0 and w1[7:0].
-        w[0] = 0x1102_5900;
-        w[1] |= 0x11;
-        assert!(level_zero_measured(&w), "{w:08x?}");
-        let fetch = ImageUses { fetch: true, forms: envelope::F_LOAD, ..Default::default() };
-        let s = texture_spec_for(&w, fetch).unwrap_or_else(|e| panic!("T# {i} {w:08x?}: {e}"));
-        assert_eq!((s.t.width, s.t.height), (3840, 2160));
-        // Level 1 (the bit set) is the same texture.
-        let one = texture_spec(&with_level(w, 1)).unwrap();
-        assert_eq!((one.format, one.dim, one.levels, one.layers), (s.format, s.dim, s.levels, s.layers));
-        // A compare, a store or an unproven use of the same T#: refused by a clause (the 32_UINT array has no plain
-        // row, so it names the format, the depth plane the op).
-        for u in [ImageUses { other: true, ..Default::default() }, ImageUses { sample: true, other: true, ..Default::default() }, ImageUses::default()] {
-            let e = texture_spec_for(&w, u).unwrap_err();
-            assert!(e == name::TEXTURE_LEVEL_ZERO_OP || e == name::TEXTURE_LEVEL_ZERO_FORMAT, "T# {i} {u:?}: {e}");
-        }
-        assert!(texture_spec(&w).is_err());
-        // One bit of w3 (a destination select) or w5 (perf_mod), w1 or w2 off: not the measured word.
-        for (word, bit) in [(3usize, 0u32), (5, 20), (1, 8), (2, 3)] {
-            let mut x = w;
-            x[word] ^= 1 << bit;
-            assert!(!level_zero_measured(&x), "word {word} bit {bit}");
-        }
-    }
-    // W053 is the depth plane form (32_FLOAT, dst_sel XXXX), W025 the 32_UINT array.
-    let w053 = &LEVEL_ZERO_MEASURED[1];
-    assert_eq!((w053[1] >> 20) & 0x1ff, 22);
-    assert_eq!(w053[3] & 0xfff, 0x924);
-    // Another level 0 T# (the title's render targets) is not in the table.
-    assert!(!level_zero_measured(&TITLE_A) && !level_zero_measured(&TITLE_B));
-}
-
 #[test]
 fn texture_spec_reads_resource_level_perf_mod_and_dcc() {
     assert_eq!(unread_field(&TITLE_A), None);
@@ -521,14 +289,40 @@ fn texture_spec_reads_resource_level_perf_mod_and_dcc() {
     for w in TITLE_ASSETS {
         assert_eq!(unread_field(&w), None, "{w:08x?}");
     }
-    // The decode (not only the unread-bit check) takes them; `dcc` is set for A only. A and B have the resource level bit
-    // clear (render-target T#): with no proven op they refuse by clause, with a sample they are read as level 1.
-    assert_eq!(texture_spec(&TITLE_A).unwrap_err(), "texture_resource_level_zero:op");
-    assert!(texture_spec_for(&TITLE_A, S).unwrap().dcc);
-    assert_eq!(texture_spec(&TITLE_B).unwrap_err(), "texture_resource_level_zero:op");
-    assert!(!texture_spec_for(&TITLE_B, S).unwrap().dcc);
+    // The decode takes them whatever the resource level bit says; `dcc` is set for A only.
+    assert!(texture_spec(&TITLE_A).unwrap().dcc);
+    assert!(!texture_spec(&TITLE_B).unwrap().dcc);
     for w in TITLE_ASSETS {
         assert!(!texture_spec(&w).unwrap().dcc, "{w:08x?}");
+    }
+}
+
+/// Where it matters: the title's run-time chain T# (resource level bit 0, perf_mod 7, 32_FLOAT, sw 9) decodes to the same
+/// format, dimension, levels, view range, swizzle and layout as the same words with the bit set, for a store use.
+#[test]
+fn resource_level_bit_does_not_change_the_decode() {
+    let store = ImageUses { store: true, forms: envelope::F_STORE, ..Default::default() };
+    let chain = [0x1102_7a00, 0xc160_0000, 0x010d_c1df, 0x9098_0924, 0, 0x0070_0080, 0, 0];
+    assert_eq!(chain[2] >> 31, 0);
+    let (z, o) = (texture_spec_for(&chain, store).unwrap(), texture_spec_for(&with_level(chain, 1), store).unwrap());
+    assert_eq!((z.format, z.dim, z.levels, z.layers), (o.format, o.dim, o.levels, o.layers));
+    assert_eq!((z.base_level, z.view_levels, z.base_layer, z.view_layers), (o.base_level, o.view_levels, o.base_layer, o.view_layers));
+    assert_eq!((z.swizzle.r, z.swizzle.g, z.swizzle.b, z.swizzle.a), (o.swizzle.r, o.swizzle.g, o.swizzle.b, o.swizzle.a));
+    assert_eq!((z.t.width, z.t.height, z.t.sw_mode), (o.t.width, o.t.height, o.t.sw_mode));
+    assert_eq!(z.layout.as_ref().map(|l| l.size(z.levels)), o.layout.as_ref().map(|l| l.size(o.levels)));
+    assert_eq!(z.format, vk::Format::R32_SFLOAT);
+}
+
+/// Must change nothing: the asset T# (bit 31 = 1, 8_8_8_8_UNORM 1024x1024, 11 levels) decodes as before, and an MSAA type
+/// refuses the same way with either value of the bit.
+#[test]
+fn resource_level_bit_changes_nothing_else() {
+    let asset = TITLE_ASSETS[1];
+    assert_eq!(asset[2] >> 31, 1);
+    let s = texture_spec(&asset).unwrap();
+    assert_eq!((s.format, s.dim, s.levels, (s.t.width, s.t.height)), (vk::Format::R8G8B8A8_UNORM, Dim::D2, 11, (1024, 1024)));
+    for level in [0, 1] {
+        assert_eq!(texture_spec(&tsharp(14, 56, (256, 256), (0, 0, 0), false, level)).unwrap_err(), name::TEXTURE_TYPE);
     }
 }
 
@@ -971,305 +765,6 @@ mod ledger {
     }
 }
 
-// ---- Round 3 table (`envelope::ROWS3`) ----
-
-/// The uses of a program whose only image instructions are the given forms.
-fn uses_of(forms: u16) -> ImageUses {
-    use envelope::*;
-    ImageUses {
-        sample: forms & (F_SAMPLE | F_SAMPLE_L_LZ | F_SAMPLE_LZ_O | F_SAMPLE_D) != 0,
-        gather: forms & F_GATHER4_LZ != 0,
-        fetch: forms & (F_LOAD | F_LOAD_MIP) != 0,
-        store: forms & F_STORE != 0,
-        other: false,
-        forms,
-    }
-}
-
-/// The T# of a round 3 row: its type, format, DCC, levels, size (256 x 256 when the row has none) and depth.
-fn row3_tsharp(r: &envelope::Row3) -> [u32; 8] {
-    let (w, h) = r.size.unwrap_or((256, 256));
-    let mut t = tsharp(r.ty, u32::from(r.format), (w, h), (r.base, r.last, r.max_mip), r.dcc, 0);
-    t[4] = r.depth.map_or(0, |d| d - 1);
-    t
-}
-
-/// Every round 3 row: its T# is accepted for each of its forms alone and all together, and where the rest of the decode
-/// reads the image it is read as the bit 31 = 1 T# is. The row's witnesses are named and the table has no duplicate key.
-#[test]
-fn round3_rows_are_accepted_and_read_as_one() {
-    use envelope::*;
-    assert_eq!(ROWS3.len(), ROWS3.iter().map(|r| (r.ty, r.format, r.dcc, r.base, r.last, r.max_mip, r.size, r.depth)).collect::<std::collections::BTreeSet<_>>().len());
-    let mut read = 0;
-    for r in ROWS3.iter() {
-        assert!(r.witnesses.starts_with('W') && r.forms != 0 && r.forms & F_UNLISTED == 0, "{r:?}");
-        let zero = row3_tsharp(r);
-        let mut one = zero;
-        one[2] |= 1 << 31;
-        let mut sets: Vec<u16> = (0..16).map(|b| r.forms & (1 << b)).filter(|f| *f != 0).collect();
-        sets.push(r.forms);
-        for f in sets {
-            assert_eq!(envelope::check(&zero, uses_of(f)), Ok(()), "{r:?} forms {f}");
-            if let Ok(o) = texture_spec(&one) {
-                let z = texture_spec_for(&zero, uses_of(f)).unwrap();
-                assert_eq!((z.format, z.dim, z.levels, z.layers, z.base_level, z.view_levels, z.dcc), (o.format, o.dim, o.levels, o.layers, o.base_level, o.view_levels, o.dcc), "{r:?}");
-                assert_eq!((z.t.base, z.t.width, z.t.height, z.t.sw_mode), (o.t.base, o.t.width, o.t.height, o.t.sw_mode));
-                read += 1;
-            }
-        }
-    }
-    assert!(read > 100, "{read}");
-}
-
-/// Outside a row of round 3: refused by clause. Each clause is one change to a row's T# or use.
-#[test]
-fn round3_outside_a_row_names_what_is_outside() {
-    use envelope::*;
-    let e = |w: &[u32; 8], u: ImageUses| envelope::check(w, u);
-    // A 2D RGBA16F noDCC row of the chain 0..5 of 6 (sample_l/lz only): not in ROWS (chain too long for DCC off? it is
-    // outside ROWS' ZeroOnly) and in ROWS3.
-    let row = ROWS3.iter().find(|r| r.format == 71 && !r.dcc && r.last == 5 && r.max_mip == 5).unwrap();
-    let t = row3_tsharp(row);
-    assert_eq!(e(&t, uses_of(F_SAMPLE_L_LZ)), Ok(()));
-    // op: a form the row did not run, a form the probes never ran, a mix with a form not in the row, a store.
-    assert_eq!(e(&t, uses_of(F_LOAD)), Err("texture_resource_level_zero:op"));
-    assert_eq!(e(&t, uses_of(F_SAMPLE_L_LZ | F_LOAD)), Err("texture_resource_level_zero:op"));
-    assert_eq!(e(&t, ImageUses { sample: true, forms: F_UNLISTED, ..Default::default() }), Err("texture_resource_level_zero:op"));
-    // A program that also stores or compares on the T# is outside round 3 (the first table names its own clause).
-    assert!(e(&t, ImageUses { other: true, ..uses_of(F_SAMPLE_L_LZ) }).is_err());
-    // levels: another base, last or chain.
-    for (b, l, m) in [(1, 5, 5), (0, 4, 5), (0, 5, 6), (2, 2, 5)] {
-        let mut w = tsharp(9, 71, (256, 256), (b, l, m), false, 0);
-        w[4] = 0;
-        assert_eq!(e(&w, uses_of(F_SAMPLE_L_LZ)), Err("texture_resource_level_zero:levels"), "{b} {l} {m}");
-    }
-    // dcc: a format whose rows are all DCC off (8_UINT) with DCC on; DCC on at this chain has no row of the format either.
-    assert_eq!(e(&tsharp(9, 5, (256, 256), (0, 0, 0), true, 0), uses_of(F_LOAD)), Err("texture_resource_level_zero:dcc"));
-    assert_eq!(e(&tsharp(9, 71, (256, 256), (0, 5, 5), true, 0), uses_of(F_SAMPLE_L_LZ)), Err("texture_resource_level_zero:levels"));
-    // format and type: another format with the row's type; a type with no row at all.
-    assert_eq!(e(&tsharp(9, 57, (256, 256), (0, 5, 5), false, 0), uses_of(F_SAMPLE_L_LZ)), Err("texture_resource_level_zero:format"));
-    assert_eq!(e(&tsharp(12, 71, (256, 256), (0, 5, 5), false, 0), uses_of(F_SAMPLE_L_LZ)), Err("texture_resource_level_zero:type"));
-    // msaa: always.
-    assert_eq!(e(&tsharp(14, 71, (256, 256), (0, 0, 0), false, 0), uses_of(F_LOAD)), Err("texture_resource_level_zero:msaa"));
-    // size: a DCC row is the drawn T# size only.
-    let dcc_row = ROWS3.iter().find(|r| r.dcc && r.format == 36 && r.size == Some((480, 270))).unwrap();
-    let mut w = row3_tsharp(dcc_row);
-    assert_eq!(e(&w, uses_of(F_SAMPLE_L_LZ)), Ok(()));
-    let small = tsharp(9, 36, (240, 135), (0, 0, 0), true, 0);
-    assert_eq!(e(&small, uses_of(F_SAMPLE_L_LZ)), Err("texture_resource_level_zero:size"));
-    // the same DCC row without the DCC bit has no row either (a noDCC 10_11_11 is not proven).
-    w[6] = 0;
-    assert_eq!(e(&w, uses_of(F_SAMPLE_L_LZ)), Err("texture_resource_level_zero:dcc"));
-    // depth: an array row is its probed layer count only (BC7 array, 64 layers; 63 and 65 are not).
-    let arr = ROWS3.iter().find(|r| r.ty == 13 && r.format == 181 && r.last == 7).unwrap();
-    let mut a = row3_tsharp(arr);
-    assert_eq!(e(&a, uses_of(F_SAMPLE)), Ok(()));
-    for d in [63, 65, 256] {
-        a[4] = d - 1;
-        assert_eq!(e(&a, uses_of(F_SAMPLE)), Err("texture_resource_level_zero:size"), "{d}");
-    }
-    // Not a row: the BC3 array of 1024 x 1024 x 256 and 11 levels (its probe view was capped to 64 layers); the shorter
-    // chains of the same format are rows.
-    let mut capped = tsharp(13, 174, (1024, 1024), (0, 10, 10), false, 0);
-    capped[4] = 255;
-    assert_eq!(e(&capped, uses_of(F_SAMPLE)), Err("texture_resource_level_zero:levels"));
-    // The one 8_8_8_8 DCC level 4 view of 9 had no decode shown (its DCC diagnostic read 0): no row.
-    assert_eq!(e(&tsharp(9, 56, (512, 512), (4, 4, 8), true, 0), uses_of(F_SAMPLE_L_LZ)), Err("texture_resource_level_zero:levels"));
-}
-
-/// Where it must change nothing: a bit 31 = 1 T# decodes the same whatever the forms, and a bit 31 = 0 T# inside a
-/// [`envelope::ROWS`] row and outside [`envelope::ROWS3`] is still accepted for the category ops (forms unset or set).
-#[test]
-fn round3_changes_nothing_for_level_one_and_the_first_table() {
-    use envelope::*;
-    for r in ROWS3.iter().take(20) {
-        let mut one = row3_tsharp(r);
-        one[2] |= 1 << 31;
-        for f in [0, r.forms, F_UNLISTED, 0x4000] {
-            let u = ImageUses { forms: f, ..S };
-            assert_eq!(texture_spec_for(&one, u).map(|s| (s.format, s.levels)), texture_spec(&one).map(|s| (s.format, s.levels)));
-        }
-    }
-    // A first-table T# stays accepted when its use carries forms the second table does not know.
-    let w = tsharp(9, 56, (256, 256), (0, 8, 8), false, 0);
-    assert_eq!(envelope::check(&w, ImageUses { forms: F_UNLISTED, ..S }), Ok(()));
-    assert_eq!(envelope::check(&w, S), Ok(()));
-}
-
-/// Every round 4 row: its T# is accepted for each of its forms alone and all together and is read as the bit 31 = 1 T#
-/// is; the table has no duplicate key, every row is the 32_FLOAT format with DCC off, and a store is in the single-level
-/// rows only.
-#[test]
-fn round4_rows_are_accepted_and_read_as_one() {
-    use envelope::*;
-    assert_eq!(ROWS4.len(), ROWS4.iter().map(|r| (r.ty, r.format, r.dcc, r.base, r.last, r.max_mip, r.size, r.depth)).collect::<std::collections::BTreeSet<_>>().len());
-    assert_eq!(ROWS4.len(), 11);
-    for r in ROWS4.iter() {
-        assert!(r.witnesses.starts_with("d7ac2bb4 H-rlprobe4") && r.forms != 0 && r.forms & F_UNLISTED == 0, "{r:?}");
-        assert!((r.ty, r.format, r.dcc) == (9, 22, false), "{r:?}");
-        assert_eq!(r.forms & F_STORE != 0, r.base == r.last && r.max_mip == 8, "{r:?}");
-        let zero = row3_tsharp(r);
-        let mut one = zero;
-        one[2] |= 1 << 31;
-        let mut sets: Vec<u16> = (0..16).map(|b| r.forms & (1 << b)).filter(|f| *f != 0).collect();
-        sets.push(r.forms);
-        for f in sets {
-            assert_eq!(envelope::check(&zero, uses_of(f)), Ok(()), "{r:?} forms {f}");
-            let (z, o) = (texture_spec_for(&zero, uses_of(f)).unwrap(), texture_spec(&one).unwrap());
-            assert_eq!((z.format, z.dim, z.levels, z.layers, z.base_level, z.view_levels, z.dcc), (o.format, o.dim, o.levels, o.layers, o.base_level, o.view_levels, o.dcc), "{r:?}");
-        }
-    }
-}
-
-/// Every round 5 row: its T# is accepted for each of its forms alone and all together and is read as the bit 31 = 1 T# is;
-/// the table has no duplicate key (the forms count in it), every row names the probe commit, and a use with another size or a
-/// resource-info or compare instruction is still refused.
-#[test]
-fn round5_rows_are_accepted_and_read_as_one() {
-    use envelope::*;
-    assert_eq!(ROWS5.len(), ROWS5.iter().map(|r| (r.ty, r.format, r.dcc, r.base, r.last, r.max_mip, r.size, r.depth, r.forms)).collect::<std::collections::BTreeSet<_>>().len());
-    assert_eq!(ROWS5.len(), 18);
-    for r in ROWS5.iter() {
-        assert!(r.witnesses.starts_with("871a998b rl_probe5 case ") && r.forms & F_STORE != 0 && r.forms & F_UNLISTED == 0 && r.size.is_some(), "{r:?}");
-        let zero = row3_tsharp(r);
-        let mut one = zero;
-        one[2] |= 1 << 31;
-        let mut sets: Vec<u16> = (0..16).map(|b| r.forms & (1 << b)).filter(|f| *f != 0).collect();
-        sets.push(r.forms);
-        for f in sets {
-            assert_eq!(envelope::check(&zero, uses_of(f)), Ok(()), "{r:?} forms {f}");
-            if let Ok(o) = texture_spec(&one) {
-                let z = texture_spec_for(&zero, uses_of(f)).unwrap();
-                assert_eq!((z.format, z.dim, z.levels, z.layers, z.base_level, z.view_levels, z.dcc), (o.format, o.dim, o.levels, o.layers, o.base_level, o.view_levels, o.dcc), "{r:?}");
-            }
-        }
-        // Not measured: a resource-info or compare instruction beside it, another size.
-        assert!(envelope::check(&zero, ImageUses { other: true, ..uses_of(r.forms) }).is_err(), "{r:?}");
-        let (w, h) = r.size.unwrap();
-        let mut t = tsharp(r.ty, u32::from(r.format), (w + 1, h), (r.base, r.last, r.max_mip), r.dcc, 0);
-        t[4] = r.depth.map_or(0, |d| d - 1);
-        assert!(envelope::check(&t, uses_of(r.forms)).is_err(), "{r:?}");
-    }
-}
-
-/// The uses of a program with the given image instruction names.
-fn uses_named(names: &[&str]) -> ImageUses {
-    names.iter().fold(ImageUses::default(), |u, n| u.merge(envelope::kind_of(Some(n))))
-}
-
-/// The names of the instructions a round 5 compare row's forms stand for.
-fn names_of(forms: u16) -> Vec<&'static str> {
-    use envelope::*;
-    [
-        (F_LOAD, "image_load"),
-        (F_SAMPLE_L, "image_sample_l"),
-        (F_SAMPLE_LZ, "image_sample_lz"),
-        (F_RESINFO, "image_get_resinfo"),
-        (F_SAMPLE_C_LZ, "image_sample_c_lz"),
-        (F_GATHER4_C_LZ_O, "image_gather4_c_lz_o"),
-    ]
-    .into_iter()
-    .filter(|(f, _)| forms & f != 0)
-    .map(|(_, n)| n)
-    .collect()
-}
-
-/// Every round 5 resource-info and compare row: accepted alone and for each form subset, read as the bit 31 = 1 T# is;
-/// refused with another instruction beside it, another size, or in the rows of the other tables.
-#[test]
-fn round5q_rows() {
-    use envelope::*;
-    assert_eq!(ROWS5Q.len(), 7);
-    for r in ROWS5Q.iter() {
-        assert!(r.witnesses.starts_with("871a998b rl_probe5 case ") && r.forms & F_QC != 0 && r.forms & (F_UNLISTED | F_OTHER) == 0 && r.size.is_some(), "{r:?}");
-        let zero = row3_tsharp(r);
-        let mut one = zero;
-        one[2] |= 1 << 31;
-        let mut sets: Vec<u16> = (0..16).map(|b| r.forms & (1 << b)).filter(|f| *f != 0).collect();
-        sets.push(r.forms);
-        for f in sets {
-            let u = uses_named(&names_of(f));
-            assert_eq!(u.forms, f, "{r:?}");
-            assert_eq!(envelope::check(&zero, u), Ok(()), "{r:?} forms {f}");
-            if let Ok(o) = texture_spec(&one) {
-                let z = texture_spec_for(&zero, u).unwrap();
-                assert_eq!((z.format, z.dim, z.levels, z.layers, z.base_level, z.view_levels, z.dcc), (o.format, o.dim, o.levels, o.layers, o.base_level, o.view_levels, o.dcc), "{r:?}");
-            }
-        }
-        // Not measured: another size.
-        let (w, h) = r.size.unwrap();
-        let mut t = tsharp(r.ty, u32::from(r.format), (w + 1, h), (r.base, r.last, r.max_mip), r.dcc, 0);
-        t[4] = r.depth.map_or(0, |d| d - 1);
-        assert!(envelope::check(&t, uses_named(&names_of(r.forms))).is_err(), "{r:?}");
-        // An instruction without a form beside it (and any extra measured form the row does not list).
-        for extra in ["image_atomic_add", "image_sample_c", "image_get_lod"] {
-            let mut n = names_of(r.forms);
-            n.push(extra);
-            assert!(envelope::check(&zero, uses_named(&n)).is_err(), "{r:?} {extra}");
-        }
-        let all = uses_named(&["image_get_resinfo", "image_sample_c_lz", "image_gather4_c_lz_o", "image_load", "image_sample_l", "image_sample_lz"]);
-        assert!(envelope::check(&zero, all).is_err(), "{r:?}");
-    }
-    // The ROWS3 71/0-5-5 row takes sample_l/lz, but not with a resource-info instruction.
-    let r3 = ROWS3.iter().find(|r| r.format == 71 && !r.dcc && r.last == 5 && r.max_mip == 5 && r.base == 0).unwrap();
-    assert_eq!(envelope::check(&row3_tsharp(r3), uses_named(&["image_get_resinfo", "image_sample_l", "image_sample_lz"])), Err("texture_resource_level_zero:levels"));
-    // The ROWS4 chain row (512x256 chain, F_SAMPLE_L | F_LOAD) with resinfo and sample_l is case 29's row only: ROWS5Q's row for it is
-    // the 0-8-8 chain, and the single level 3 of that chain is not one.
-    let lvl3 = tsharp(9, 22, (512, 256), (3, 3, 8), false, 0);
-    assert_eq!(envelope::check(&lvl3, uses_named(&["image_get_resinfo", "image_sample_l"])), Err("texture_resource_level_zero:levels"));
-    // Case 29's fields with a compare form the probe did not run.
-    let c29 = tsharp(9, 22, (512, 256), (0, 8, 8), false, 0);
-    assert_eq!(envelope::check(&c29, uses_named(&["image_get_resinfo", "image_sample_l"])), Ok(()));
-    assert!(envelope::check(&c29, uses_named(&["image_get_resinfo", "image_sample_l", "image_sample_c"])).is_err());
-    // Case 15's fields with an atomic.
-    let c15 = tsharp(9, 22, (1920, 1080), (0, 0, 0), false, 0);
-    assert_eq!(envelope::check(&c15, uses_named(&["image_get_resinfo", "image_load"])), Ok(()));
-    assert!(envelope::check(&c15, uses_named(&["image_get_resinfo", "image_load", "image_atomic_add"])).is_err());
-    // Must change nothing: every row of the four earlier tables gives the same result as before, and a `{other: true}` use
-    // beside the listed forms of those rows is still refused.
-    for r in ROWS3.iter().chain(ROWS4.iter()).chain(ROWS5.iter()) {
-        let t = row3_tsharp(r);
-        assert_eq!(envelope::check(&t, uses_of(r.forms)), Ok(()), "{r:?}");
-        assert!(envelope::check(&t, ImageUses { other: true, ..uses_of(r.forms) }).is_err(), "{r:?}");
-        // A resource-info use is refused there unless it is one of ROWS5Q's own T# (the same fields, which is its row).
-        let q = ROWS5Q.iter().any(|q| (q.ty, q.format, q.dcc, q.base, q.last, q.max_mip, q.size.unwrap(), q.depth) == (r.ty, r.format, r.dcc, r.base, r.last, r.max_mip, r.size.unwrap_or((256, 256)), r.depth));
-        assert_eq!(envelope::check(&t, uses_named(&["image_get_resinfo"])).is_ok(), q, "{r:?}");
-    }
-}
-
-/// Where it must change nothing: the existing rgba8 sample/gather/fetch row, a round 3 `F_SAMPLE_L_LZ` row (both
-/// `sample_l` and `sample_lz` stay accepted), and a bit 31 = 1 T# are as before; the category rows take no store.
-#[test]
-fn round4_changes_nothing_for_the_other_tables() {
-    use envelope::*;
-    let rgba8 = tsharp(9, 56, (256, 256), (0, 8, 8), false, 0);
-    for u in [S, G, F, SGF, ImageUses { forms: F_UNLISTED, ..S }] {
-        assert_eq!(envelope::check(&rgba8, u), Ok(()));
-    }
-    let row = ROWS3.iter().find(|r| r.format == 71 && !r.dcc && r.last == 5 && r.max_mip == 5).unwrap();
-    let t = row3_tsharp(row);
-    for f in [F_SAMPLE_L_LZ, F_SAMPLE_L, F_SAMPLE_LZ] {
-        assert_eq!(envelope::check(&t, uses_of(f)), Ok(()), "forms {f}");
-    }
-    // A store is in no category row and no round 3 row: any format, any chain, refused by the op clause.
-    assert_eq!(envelope::check(&rgba8, uses_of(F_STORE)), Err("texture_resource_level_zero:op"));
-    assert_eq!(envelope::check(&rgba8, ImageUses { store: true, ..S }), Err("texture_resource_level_zero:op"));
-    assert_eq!(envelope::check(&t, uses_of(F_STORE)), Err("texture_resource_level_zero:op"));
-    // A single level of the pyramid chain read with an implicit-LOD sample (not one of the probe's forms), and of
-    // another size (a 256x256 chain of the same shape), are refused.
-    assert_eq!(envelope::check(&hiz_level(2), uses_of(F_SAMPLE)), Err("texture_resource_level_zero:op"));
-    // A store through level 2 is outside round 3's row of that level (no store there), and level 8 of another size is a
-    // round 4 row's level at the wrong size.
-    assert_eq!(envelope::check(&tsharp(9, 22, (256, 256), (2, 2, 8), false, 0), uses_of(F_LOAD | F_STORE)), Err("texture_resource_level_zero:op"));
-    assert_eq!(envelope::check(&tsharp(9, 22, (256, 256), (8, 8, 8), false, 0), uses_of(F_LOAD | F_STORE)), Err("texture_resource_level_zero:size"));
-    // The bit 31 = 1 T# decodes the same whatever the forms.
-    let mut w = hiz_level(2);
-    w[2] |= 1 << 31;
-    for f in [0, F_STORE, F_UNLISTED] {
-        assert_eq!(texture_spec_for(&w, ImageUses { forms: f, ..F }).map(|s| (s.format, s.levels)), texture_spec(&w).map(|s| (s.format, s.levels)));
-    }
-}
-
 /// The forms by instruction name.
 #[test]
 fn round3_forms_by_name() {
@@ -1277,7 +772,6 @@ fn round3_forms_by_name() {
     let f = |n: &str| envelope::kind_of(Some(n)).forms;
     assert_eq!(f("image_sample"), F_SAMPLE);
     assert_eq!((f("image_sample_l"), f("image_sample_lz")), (F_SAMPLE_L, F_SAMPLE_LZ));
-    assert_eq!(F_SAMPLE_L_LZ, F_SAMPLE_L | F_SAMPLE_LZ);
     assert_eq!((f("image_store"), f("image_store_mip")), (F_STORE, F_UNLISTED));
     assert_eq!((f("image_sample_lz_o"), f("image_sample_d"), f("image_gather4_lz")), (F_SAMPLE_LZ_O, F_SAMPLE_D, F_GATHER4_LZ));
     assert_eq!((f("image_load"), f("image_load_mip")), (F_LOAD, F_LOAD_MIP));
@@ -1285,7 +779,6 @@ fn round3_forms_by_name() {
         assert_eq!(f(n), F_UNLISTED, "{n}");
     }
     assert_eq!((f("image_get_resinfo"), f("image_sample_c_lz"), f("image_gather4_c_lz_o")), (F_RESINFO, F_SAMPLE_C_LZ, F_GATHER4_C_LZ_O));
-    assert_eq!(F_QC, F_RESINFO | F_SAMPLE_C_LZ | F_GATHER4_C_LZ_O);
     for n in ["image_sample_c", "image_sample_c_l", "image_gather4_c", "image_gather4_c_lz", "image_get_lod", "image_atomic_add", "image_load_pck"] {
         assert_eq!(f(n), F_OTHER, "{n}");
     }

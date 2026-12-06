@@ -208,6 +208,7 @@ impl Session {
         }
         let first = self.done == 0;
         let Parts { mut consumers, mut rec, mut arena } = self.parts.take().ok_or("session: an earlier frame failed")?;
+        let submits_before = rec.submits;
         let t0 = std::time::Instant::now();
         let save = host.save().clone();
         let trace_path = save.trace_path(frame);
@@ -298,6 +299,7 @@ impl Session {
         let areas: Vec<Area> = holes.iter().filter_map(|h| h.area).collect();
         let holes_png = display.map(|d| crate::gpu::png::encode(d.width, d.height, &offscreen::holes_picture(d.width, d.height, d.address, &areas)));
         let native_png = display.zip(picture).map(|(d, rgba)| crate::gpu::png::encode(d.width, d.height, &rgba));
+        crate::info!("NFRAME SUBMITS_PER_FRAME frame={frame} vk_submits={} submits_per_frame={}", submits - submits_before, submits - submits_before);
         let summary = format!("native issue: {} holes ({}), {} draws and {} dispatches", holes.len(), counts.iter().map(|(n, c)| format!("{n} {c}")).collect::<Vec<_>>().join(", "), draws.total(), dispatches.total());
         Ok(IssueRun { holes, holes_txt: txt, native_png, holes_png, summary })
     }

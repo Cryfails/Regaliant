@@ -416,6 +416,7 @@ struct Cached {
 pub struct ComputeBook {
     registry: Arc<dyn ProgramRegistry>,
     cache: HashMap<u64, Cached>,
+    pub(super) spine: Option<(Arc<super::submit::Spine>, usize)>,
     /// Counted since the last `take_pending` (the reader's window step publishes and clears it).
     pub pending: CsCounts,
     pub sink: Option<Box<dyn DispatchSink>>,
@@ -425,7 +426,7 @@ pub struct ComputeBook {
 
 impl ComputeBook {
     pub fn new(registry: Arc<dyn ProgramRegistry>) -> ComputeBook {
-        ComputeBook { registry, cache: HashMap::new(), pending: CsCounts::default(), sink: None, hashed: 0 }
+        ComputeBook { registry, cache: HashMap::new(), spine: None, pending: CsCounts::default(), sink: None, hashed: 0 }
     }
 
     /// The book of a native boot: the game's own shader registry.
@@ -460,6 +461,9 @@ impl ComputeBook {
                         return e.id;
                     }
                 }
+                if let Some((spine, slot)) = &self.spine {
+                    spine.before_cpu_read(*slot, addr, (size / 4 * 4) as u64).map_err(|s| s.0)?;
+                }
                 let id = hash_program(host, addr, size);
                 self.hashed += 1;
                 // A read failure may pass (the mapping can change); a decode failure is the code's own.
@@ -493,6 +497,9 @@ fn hash_program(host: &dyn Host, addr: u64, size: usize) -> Result<u64, &'static
     let n = size / 4;
     if n == 0 || !host.mapped(addr, 4 * n as u64) {
         return Err(refusal::PGM_UNREADABLE);
+    }
+    if !host.check_read(addr, 4 * n as u64, super::name::CPU_READ_SHADER_WRITTEN) {
+        return Err(super::name::CPU_READ_SHADER_WRITTEN);
     }
     let code: Vec<u32> = (0..n as u64).map(|i| host.rd32(addr + 4 * i)).collect();
     let words = program_extent(&code)?;

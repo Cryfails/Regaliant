@@ -293,7 +293,9 @@ pub mod name {
     /// A wait that timed out on a word some reader queue wrote earlier (another queue is late, or the value never comes).
     pub const WAIT_TIMEOUT: &str = "wait_timeout";
     /// A wait that timed out on a word no reader queue ever wrote: only the CPU or shader work can write it.
-    pub const WAIT_SHADER_WORD: &str = "wait_shader_word";
+    pub const WAIT_WORD_NO_WRITER: &str = "wait_word_no_writer";
+    pub const WAIT_WORD_SHADER_WRITTEN: &str = "wait_word_shader_written";
+    pub const CPU_READ_SHADER_WRITTEN: &str = "cpu_read_shader_written";
     pub const DISPLAY_BUFFER_WAIT_TIMEOUT: &str = "display_buffer_wait_timeout";
     pub const FLIP_FAILED: &str = "flip_failed";
     pub const FLIP_QUEUE_FULL_TIMEOUT: &str = "flip_queue_full_timeout";
@@ -656,7 +658,9 @@ pub(super) fn worker(q: &'static super::Queue, name: &str) {
         Ok(spine) => reader.attach_spine(spine),
         Err(n) => reader.spine_error = Some(n),
     }
-    reader.cs = Some(compute::ComputeBook::live());
+    let mut cs = compute::ComputeBook::live();
+    cs.spine = reader.spine.clone();
+    reader.cs = Some(cs);
     loop {
         super::prio::apply();
         let batch = {

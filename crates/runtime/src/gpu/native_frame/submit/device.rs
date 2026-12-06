@@ -93,6 +93,16 @@ impl Backend for VkBackend {
         Ok(cb.as_raw())
     }
 
+    fn wait_barrier(&self, cmd: CmdId) {
+        let barrier = vk::MemoryBarrier2::default()
+            .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+            .src_access_mask(vk::AccessFlags2::MEMORY_WRITE)
+            .dst_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+            .dst_access_mask(vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE);
+        let info = vk::DependencyInfo::default().memory_barriers(std::slice::from_ref(&barrier));
+        unsafe { self.ctx.device.cmd_pipeline_barrier2(vk::CommandBuffer::from_raw(cmd), &info) };
+    }
+
     fn submit(&self, slot: usize, items: &[SubmitItem]) -> Result<(), BackendError> {
         let mut cbs: Vec<Vec<vk::CommandBufferSubmitInfo>> = Vec::with_capacity(items.len());
         for it in items {
@@ -108,7 +118,19 @@ impl Backend for VkBackend {
         // Each batch signals its own value (an empty batch is a signal-only submission).
         let sigs: Vec<[vk::SemaphoreSubmitInfo; 1]> =
             items.iter().map(|it| [vk::SemaphoreSubmitInfo::default().semaphore(self.sems[slot]).value(it.value).stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)]).collect();
-        let infos: Vec<vk::SubmitInfo2> = (0..items.len()).map(|k| vk::SubmitInfo2::default().command_buffer_infos(&cbs[k]).signal_semaphore_infos(&sigs[k])).collect();
+        let waits: Vec<Vec<vk::SemaphoreSubmitInfo>> = if items.iter().any(|it| it.waits.iter().any(|&v| v != 0)) {
+            items.iter().map(|it| {
+                it.waits.iter().enumerate().filter(|&(_, &value)| value != 0).map(|(w, &value)| {
+                    vk::SemaphoreSubmitInfo::default().semaphore(self.sems[w]).value(value).stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+                }).collect()
+            }).collect()
+        } else {
+            Vec::new()
+        };
+        let infos: Vec<vk::SubmitInfo2> = (0..items.len()).map(|k| {
+            let waits = waits.get(k).map_or(&[][..], Vec::as_slice);
+            vk::SubmitInfo2::default().command_buffer_infos(&cbs[k]).wait_semaphore_infos(waits).signal_semaphore_infos(&sigs[k])
+        }).collect();
         let r = if Self::on_compute(self.ctx, slot) {
             let q = self.ctx.compute.as_ref().expect("compute queue").queue.lock();
             unsafe { self.ctx.device.queue_submit2(*q, &infos, vk::Fence::null()) }

@@ -16,12 +16,13 @@
 //! and the old command processor runs as before. There is no second switch.
 //!
 //! Order and deadlock rules (draft DRAFT-S2-SUBMIT.md section 2.4):
-//! * per queue, batches are submitted in value order by the queue's own reader thread; values are 1, 2, 3 ... with
-//!   no gaps, so "the next value to wait for" is always done + 1;
+//! * per queue, batches are submitted in value order. A cross-queue waiter starts a fresh batch once there is
+//!   work in its current batch. Its writer already holds the work that signals, so edges point to earlier work;
+//! * a batch with timeline waits can submit only after all its signals have been submitted, including on a shared
+//!   VkQueue. A flush submits the ready prefix and leaves the rest ready to retry when a writer submits;
 //! * a reader submits everything it holds before it blocks in any wait, at the end of each game submission, and at
 //!   FLIP; another queue's waiter can ask it to submit earlier (the request flag, served at a packet boundary);
-//! * the completion thread never waits on a reader or on a lock a reader holds while waiting;
-//! * no GPU-side wait is recorded in wave 2.
+//! * the completion thread publishes a batch's CPU effects after the writers it waits on have published theirs.
 
 pub mod device;
 pub mod rows;
@@ -33,7 +34,7 @@ use super::effects::{Host, compare};
 use parking_lot::{Condvar, Mutex, MutexGuard};
 use rows::{Gauges, QStats, QueueSnapshot, lat_bucket};
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -90,7 +91,10 @@ pub type CmdId = u64;
 pub struct SubmitItem {
     pub value: u64,
     pub cmd: Option<CmdId>,
+    pub waits: WaitValues,
 }
+
+pub type WaitValues = [u64; MAX_QUEUES];
 
 /// The seam to the device. Kept to the calls that touch it; every rule above it is device free.
 pub trait Backend: Send + Sync {
@@ -98,6 +102,8 @@ pub trait Backend: Send + Sync {
     fn reset_pool(&self, slot: usize, pool: usize) -> Result<(), BackendError>;
     /// A command buffer of the pool, begun.
     fn begin_cmd(&self, slot: usize, pool: usize) -> Result<CmdId, BackendError>;
+    /// Orders previous and subsequent commands on this game queue.
+    fn wait_barrier(&self, cmd: CmdId);
     /// Ends the items' command buffers and submits them in order, one call; each signals its value on `slot`'s timeline.
     fn submit(&self, slot: usize, items: &[SubmitItem]) -> Result<(), BackendError>;
     /// The queue's timeline now.
@@ -153,6 +159,16 @@ impl Effect {
     fn end_of_pipe(&self) -> bool {
         !matches!(self, Effect::Words { .. })
     }
+
+    fn writes(&self, start: u64, end: u64) -> bool {
+        let overlaps = |addr, bytes| addr < end && start < addr + bytes;
+        match self {
+            Effect::Words { words, .. } => words.iter().any(|&(addr, _)| overlaps(addr, 4)),
+            Effect::Label { addr, wide, .. } => overlaps(*addr, if *wide { 8 } else { 4 }),
+            Effect::Stamp { addr } => overlaps(*addr, 8),
+            Effect::Eop { .. } => false,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -161,6 +177,19 @@ struct Batch {
     effects: Vec<Effect>,
     cmd: Option<CmdId>,
     pool: Option<usize>,
+    waits: WaitValues,
+}
+
+impl Batch {
+    fn has_work(&self) -> bool {
+        self.cmd.is_some() || !self.effects.is_empty()
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct BatchPoint {
+    slot: usize,
+    value: u64,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -180,15 +209,22 @@ struct Q {
     open: Batch,
     closed: VecDeque<Batch>,
     inflight: VecDeque<Batch>,
-    /// The completion thread is running a batch's effects.
-    taken: bool,
-    /// Effects not yet run (open, closed, inflight and taken).
+    /// Batches removed from inflight whose effects the completion thread is publishing.
+    publishing: Option<Arc<Vec<Batch>>>,
+    /// Effects not yet retired (open, closed, inflight and publishing).
     pending: u64,
     submitted: u64,
     done: u64,
+    waited: WaitValues,
+    /// Effects after a same-queue barrier can still belong to the very same batch.
+    waited_effect: usize,
+    /// Awaited writers whose CPU effects are not yet published. The stream orders every later reader CPU read after
+    /// the wait, so an entry stays until its writer is done, whether or not this queue has submitted since.
+    cpu_waits: Vec<BatchPoint>,
     ring: [RingSlot; RING],
     /// (game submission index, last batch value at its end), in order, until the value is done.
     subs: VecDeque<(u64, u64)>,
+    pending_subs: VecDeque<(u64, u64)>,
     stopped: bool,
     dead: Option<&'static str>,
     waiting: Option<Waiting>,
@@ -205,12 +241,16 @@ impl Q {
             open: Batch::default(),
             closed: VecDeque::new(),
             inflight: VecDeque::new(),
-            taken: false,
+            publishing: None,
             pending: 0,
             submitted: 0,
             done: 0,
+            waited: [0; MAX_QUEUES],
+            waited_effect: 0,
+            cpu_waits: Vec::new(),
             ring: [RingSlot::default(); RING],
             subs: VecDeque::new(),
+            pending_subs: VecDeque::new(),
             stopped: false,
             dead: None,
             waiting: None,
@@ -234,6 +274,7 @@ struct Hist {
     /// Queues that wrote the address.
     writers: u8,
     last: Option<u64>,
+    last_batch: Option<BatchPoint>,
     recent: [Written; HIST_DEPTH],
     n: usize,
 }
@@ -246,7 +287,9 @@ struct Pending {
     /// Queues whose write to it sits in an open or closed (unsubmitted) batch.
     unsubmitted: u8,
     /// Some queue's newest pending write meets the compare.
-    meets: bool,
+    matching: Option<(BatchPoint, usize)>,
+    /// The completion thread is publishing a batch that writes the address.
+    publishing: bool,
 }
 
 /// A WAIT_REG_MEM against guest memory.
@@ -264,6 +307,7 @@ pub struct WaitReq {
 pub enum WaitEnd {
     /// `polled`: it was not met at the first read.
     Met { polled: bool },
+    Ordered,
     /// Skipped by this name; the reader goes on (Q5 a).
     Timeout(&'static str),
     /// The process is shutting down.
@@ -281,6 +325,9 @@ pub struct Spine {
     ids: Mutex<[Option<(u32, String)>; MAX_QUEUES]>,
     qs: [Mutex<Q>; MAX_QUEUES],
     request: [AtomicBool; MAX_QUEUES],
+    blocked: AtomicU8,
+    cpu_read_pending: AtomicU8,
+    submitted_a: [AtomicU64; MAX_QUEUES],
     /// complete_through per queue (submission index).
     ct: [AtomicU64; MAX_QUEUES],
     /// First submission index holding a decoded writer that native did not run (0: none).
@@ -305,6 +352,9 @@ impl Spine {
             ids: Mutex::new(std::array::from_fn(|_| None)),
             qs: std::array::from_fn(|_| Mutex::new(Q::new())),
             request: std::array::from_fn(|_| AtomicBool::new(false)),
+            blocked: AtomicU8::new(0),
+            cpu_read_pending: AtomicU8::new(0),
+            submitted_a: std::array::from_fn(|_| AtomicU64::new(0)),
             ct: std::array::from_fn(|_| AtomicU64::new(0)),
             unrun: std::array::from_fn(|_| AtomicU64::new(0)),
             done_a: std::array::from_fn(|_| AtomicU64::new(0)),
@@ -393,9 +443,9 @@ impl Spine {
     // Batches
     // -------------------------------------------------------------------------------------------
 
-    /// Closes the open batch if it holds commands or effects: assigns its value. Returns the queue's newest value.
+    /// Closes the open batch if it holds commands, effects or waits, and assigns its value.
     fn close_open(q: &mut Q) -> u64 {
-        if q.open.cmd.is_none() && q.open.effects.is_empty() {
+        if !q.open.has_work() && q.open.waits == [0; MAX_QUEUES] {
             return q.last_value;
         }
         q.last_value += 1;
@@ -414,12 +464,24 @@ impl Spine {
         v
     }
 
-    /// Submits every closed batch of the queue, in one device call, in value order.
-    fn submit_closed(&self, slot: usize, q: &mut Q) -> Result<(), Stop> {
+    /// Submits the ready prefix in one device call, in value order. Returns whether it made progress.
+    fn submit_closed(&self, slot: usize, q: &mut Q) -> Result<bool, Stop> {
         if q.closed.is_empty() {
-            return Ok(());
+            return Ok(false);
         }
-        let items: Vec<SubmitItem> = q.closed.iter().map(|b| SubmitItem { value: b.value, cmd: b.cmd }).collect();
+        let ready = |b: &&Batch| b.waits.iter().enumerate().all(|(w, &v)| v == 0 || self.submitted_a[w].load(Ordering::SeqCst) >= v);
+        let mut n = q.closed.iter().take_while(ready).count();
+        if n < q.closed.len() {
+            // Mark, then look again: a writer that submitted after the first look but read the mask before the mark
+            // does not retry this queue, so the second look must see its submit (SeqCst on both sides).
+            self.blocked.fetch_or(1 << slot, Ordering::SeqCst);
+            n = q.closed.iter().take_while(ready).count();
+        }
+        if n == q.closed.len() {
+            self.blocked.fetch_and(!(1 << slot), Ordering::SeqCst);
+        }
+        let items: Vec<SubmitItem> = q.closed.iter().take(n).map(|b| SubmitItem { value: b.value, cmd: b.cmd, waits: b.waits }).collect();
+        let Some(last) = items.last() else { return Ok(false) };
         if let Err(e) = self.backend.submit(slot, &items) {
             let s = self.fail_stop(e, "vkQueueSubmit2");
             q.dead = Some(s.0);
@@ -430,11 +492,41 @@ impl Spine {
             q.stall_flagged = false;
         }
         q.stats.vk_submits += 1;
-        q.submitted = q.last_value;
-        while let Some(b) = q.closed.pop_front() {
+        q.submitted = last.value;
+        // Publish only after vkQueueSubmit2 has returned and released the physical queue's lock.
+        self.submitted_a[slot].store(q.submitted, Ordering::SeqCst);
+        for b in q.closed.drain(..items.len()) {
             q.inflight.push_back(b);
         }
-        Ok(())
+        self.prune_cpu_waits(slot, q);
+        self.advance_submitted(slot, q);
+        Ok(true)
+    }
+
+    /// Drops awaited writers that have published their effects.
+    fn prune_cpu_waits(&self, slot: usize, q: &mut Q) {
+        q.cpu_waits.retain(|p| self.done_a[p.slot].load(Ordering::Acquire) < p.value);
+        if q.cpu_waits.is_empty() {
+            self.cpu_read_pending.fetch_and(!(1 << slot), Ordering::Release);
+        }
+    }
+
+    /// A writer's successful submit may unblock queues whose readers have nothing left to record.
+    fn retry_closed(&self) {
+        let mut progress = true;
+        while progress {
+            progress = false;
+            let mut blocked = self.blocked.load(Ordering::SeqCst);
+            while blocked != 0 {
+                let slot = blocked.trailing_zeros() as usize;
+                blocked &= !(1 << slot);
+                let mut q = self.q(slot);
+                if self.check(&q).is_err() {
+                    return;
+                }
+                progress |= self.submit_closed(slot, &mut q).unwrap_or(false);
+            }
+        }
     }
 
     /// Closes the open batch (if it holds anything) and submits every closed batch; returns the queue's newest value.
@@ -443,7 +535,10 @@ impl Spine {
         self.check(&q)?;
         Self::close_open(&mut q);
         self.submit_closed(slot, &mut q)?;
-        Ok(q.last_value)
+        let last = q.last_value;
+        drop(q);
+        self.retry_closed();
+        Ok(last)
     }
 
     /// The tick the queue reaches once all work recorded so far is done: closes the open batch, does not submit.
@@ -459,10 +554,9 @@ impl Spine {
         if let Some(f) = self.fatal.get() {
             return Err(Stop(f));
         }
-        if !self.request[slot].load(Ordering::Relaxed) {
+        if !self.request[slot].load(Ordering::Acquire) || !self.request[slot].swap(false, Ordering::AcqRel) {
             return Ok(());
         }
-        self.request[slot].store(false, Ordering::Relaxed);
         self.flush(slot)?;
         self.q(slot).stats.request_flushes += 1;
         Ok(())
@@ -470,7 +564,18 @@ impl Spine {
 
     /// FLIP: the open batch closes and every closed batch is submitted. Returns the queue's newest value (the flip's tick).
     pub fn at_flip(&self, slot: usize) -> Result<u64, Stop> {
-        self.flush(slot)
+        let last = self.flush(slot)?;
+        let start = Instant::now();
+        while self.submitted_a[slot].load(Ordering::Acquire) < last {
+            if let Some(f) = self.fatal.get() {
+                return Err(Stop(f));
+            }
+            if self.host.shutting_down() || start.elapsed() >= self.cfg.gpu_stall {
+                return Err(Stop(name::WAIT_NATIVE_LABEL));
+            }
+            self.wait_wake(Duration::from_millis(1));
+        }
+        Ok(last)
     }
 
     /// The reader's call before it blocks in a wait that is not a label wait (flip queue, display buffer, REWIND).
@@ -482,33 +587,46 @@ impl Spine {
     // Effects
     // -------------------------------------------------------------------------------------------
 
-    /// WRITE_DATA words to memory. Written at once when no effect of the queue is pending ahead of them; else they
-    /// join an effect list in order: the open batch's, or (open batch empty) the newest closed or in-flight batch's.
+    /// WRITE_DATA words to memory. Written at once when no effect of the queue is pending ahead of them and no wait
+    /// ahead of them is still open (a wait whose writer has published is already met); else they join an effect list in
+    /// order: the open batch's, or (open batch empty) the newest closed or in-flight batch's. A deferred write is a CPU
+    /// read wait of its own queue: `before_cpu_read` on its words holds until the batch has published.
     pub fn write_words(&self, slot: usize, words: Vec<(u64, u32)>, label: Option<(u64, u64, bool)>) -> Result<(), Stop> {
         let mut q = self.q(slot);
         self.check(&q)?;
         let e = Effect::Words { words, label };
-        if q.pending == 0 {
+        let has_wait = |b: &Batch| b.waits.iter().enumerate().any(|(w, &v)| v != 0 && self.done_a[w].load(Ordering::Acquire) < v);
+        if q.pending == 0
+            && !has_wait(&q.open)
+            && !q.closed.iter().chain(&q.inflight).chain(q.publishing.iter().flat_map(|bs| bs.iter())).any(has_wait)
+        {
             q.stats.data_at_once += 1;
             drop(q);
             let mut acc = QStats::default();
-            self.run_plain(slot, &e, &mut acc);
+            self.run_plain(slot, 0, &e, &mut acc);
             self.q(slot).stats.add(&acc);
             return Ok(());
         }
         q.stats.data_deferred += 1;
         q.pending += 1;
-        if q.open.cmd.is_none() && q.open.effects.is_empty() {
-            if let Some(b) = q.closed.back_mut() {
-                b.effects.push(e);
-                return Ok(());
-            }
-            if let Some(b) = q.inflight.back_mut() {
-                b.effects.push(e);
-                return Ok(());
-            }
+        let open_empty = !q.open.has_work() && q.open.waits == [0; MAX_QUEUES];
+        let value = if open_empty && !q.closed.is_empty() {
+            let b = q.closed.back_mut().unwrap();
+            b.effects.push(e);
+            b.value
+        } else if open_empty && !q.inflight.is_empty() {
+            let b = q.inflight.back_mut().unwrap();
+            b.effects.push(e);
+            b.value
+        } else {
+            q.open.effects.push(e);
+            q.last_value + 1
+        };
+        let own = BatchPoint { slot, value };
+        if !q.cpu_waits.contains(&own) {
+            q.cpu_waits.push(own);
+            self.cpu_read_pending.fetch_or(1 << slot, Ordering::Release);
         }
-        q.open.effects.push(e);
         Ok(())
     }
 
@@ -540,19 +658,22 @@ impl Spine {
     }
 
     /// An effect that needs no timeline check (WRITE_DATA words).
-    fn run_plain(&self, slot: usize, e: &Effect, acc: &mut QStats) {
+    fn run_plain(&self, slot: usize, batch: u64, e: &Effect, acc: &mut QStats) {
         if let Effect::Words { words, label } = e {
             for &(a, v) in words {
                 self.host.wr32(a, v);
+                if batch != 0 && label.is_none_or(|(base, _, _)| base != a) {
+                    self.hist_note_batch(slot, batch, a, v.into(), false, acc);
+                }
             }
             if let Some((a, v, wide)) = *label {
-                self.hist_note(slot, a, v, wide, acc);
+                self.hist_note_batch(slot, batch, a, v, wide, acc);
                 acc.label_writes += 1;
             }
         }
     }
 
-    fn hist_note(&self, slot: usize, addr: u64, value: u64, wide: bool, acc: &mut QStats) {
+    fn hist_note_batch(&self, slot: usize, batch: u64, addr: u64, value: u64, wide: bool, acc: &mut QStats) {
         let seq = self.wseq.fetch_add(1, Ordering::AcqRel) + 1;
         let mut g = self.hist.lock();
         if !g.contains_key(&addr) && g.len() >= HISTORY_CAP {
@@ -565,6 +686,7 @@ impl Spine {
             acc.label_value_backstep += 1;
         }
         h.last = Some(value);
+        h.last_batch = (batch != 0).then_some(BatchPoint { slot, value: batch });
         h.recent[h.n % HIST_DEPTH] = Written { value, wide, seq };
         h.n += 1;
     }
@@ -585,12 +707,21 @@ impl Spine {
             q.stopped = true;
         }
         if !q.stopped {
-            q.stats.subs_submitted += 1;
             let v = q.last_value;
-            q.subs.push_back((index, v));
-            self.advance_ct(slot, &mut q);
+            q.pending_subs.push_back((index, v));
+            self.advance_submitted(slot, &mut q);
         }
+        drop(q);
+        self.retry_closed();
         Ok(())
+    }
+
+    fn advance_submitted(&self, slot: usize, q: &mut Q) {
+        while q.pending_subs.front().is_some_and(|&(_, v)| v <= q.submitted) {
+            q.subs.push_back(q.pending_subs.pop_front().unwrap());
+            q.stats.subs_submitted += 1;
+        }
+        self.advance_ct(slot, q);
     }
 
     fn advance_ct(&self, slot: usize, q: &mut Q) {
@@ -654,6 +785,9 @@ impl Spine {
                 // Closed batches hold pools until they are submitted and done: submit them first.
                 self.submit_closed(slot, &mut q)?;
                 flushed = true;
+                drop(q);
+                self.retry_closed();
+                continue;
             }
             if start.elapsed() >= self.cfg.ring_full {
                 q.stats.t_ring_full += 1;
@@ -671,6 +805,7 @@ impl Spine {
     /// One pass over the queues: runs the effects of every batch whose value the timeline has passed. `now` is when
     /// the pass was observed (label latency counts from it).
     pub fn step(&self, now: Instant) {
+        self.retry_closed();
         for slot in 0..MAX_QUEUES {
             self.step_queue(slot, now);
         }
@@ -687,9 +822,11 @@ impl Spine {
                 return;
             }
         };
-        let mut run: Vec<Batch> = Vec::new();
-        {
+        let run = {
             let mut q = self.q(slot);
+            if q.publishing.is_some() {
+                return;
+            }
             if reached > q.seen_reached {
                 q.seen_reached = reached;
                 q.last_progress = now;
@@ -699,20 +836,22 @@ impl Spine {
                 q.stats.gpu_stall += 1;
                 warn_rows(&format!("NFRAME WAIT slot={slot} gpu_stall=1 in_flight={} reached={reached} submitted={}", q.inflight.len(), q.submitted));
             }
-            while q.inflight.front().is_some_and(|b| b.value <= reached) {
-                let b = q.inflight.pop_front().unwrap();
-                run.push(b);
+            let mut run = Vec::new();
+            while q.inflight.front().is_some_and(|b| {
+                b.value <= reached && b.waits.iter().enumerate().all(|(w, &v)| v == 0 || self.done_a[w].load(Ordering::Acquire) >= v)
+            }) {
+                run.push(q.inflight.pop_front().unwrap());
             }
-            if !run.is_empty() {
-                q.taken = true;
+            if run.is_empty() {
+                return;
             }
-        }
-        if run.is_empty() {
-            return;
-        }
+            let run = Arc::new(run);
+            q.publishing = Some(Arc::clone(&run));
+            run
+        };
         let mut acc = QStats::default();
         let mut effects = 0u64;
-        for b in &run {
+        for b in run.iter() {
             effects += b.effects.len() as u64;
             if b.effects.iter().any(Effect::end_of_pipe) {
                 // The proof: the queue's counter, read again, is at least the batch's value at every end-of-pipe write.
@@ -726,12 +865,13 @@ impl Spine {
                     }
                     Err(e) => {
                         self.fail(e, "vkGetSemaphoreCounterValue");
+                        self.q(slot).publishing = None;
                         return;
                     }
                 }
             }
             for e in &b.effects {
-                self.run_effect(slot, e, now, &mut acc);
+                self.run_effect(slot, b.value, e, now, &mut acc);
             }
         }
         let last = run.last().map_or(0, |b| b.value);
@@ -739,21 +879,21 @@ impl Spine {
             let mut q = self.q(slot);
             q.done = q.done.max(last);
             self.done_a[slot].fetch_max(q.done, Ordering::AcqRel);
-            q.taken = false;
+            q.publishing = None;
             q.pending = q.pending.saturating_sub(effects);
             q.stats.add(&acc);
             self.advance_ct(slot, &mut q);
+            self.wake_all();
         }
-        self.wake_all();
     }
 
-    fn run_effect(&self, slot: usize, e: &Effect, observed: Instant, acc: &mut QStats) {
+    fn run_effect(&self, slot: usize, batch: u64, e: &Effect, observed: Instant, acc: &mut QStats) {
         let late = |acc: &mut QStats| {
             let us = Instant::now().saturating_duration_since(observed).as_micros() as u64;
             acc.lat[lat_bucket(us)] += 1;
         };
         match e {
-            Effect::Words { .. } => self.run_plain(slot, e, acc),
+            Effect::Words { .. } => self.run_plain(slot, batch, e, acc),
             Effect::Label { addr, value, wide } => {
                 if *wide {
                     self.host.wr64(*addr, *value);
@@ -761,7 +901,10 @@ impl Spine {
                     self.host.wr32(*addr, *value as u32);
                 }
                 let v = if *wide { *value } else { *value as u32 as u64 };
-                self.hist_note(slot, *addr, v, *wide, acc);
+                self.hist_note_batch(slot, batch, *addr, v, *wide, acc);
+                if *wide {
+                    self.hist_note_batch(slot, batch, *addr + 4, v >> 32, false, acc);
+                }
                 acc.label_writes += 1;
                 late(acc);
             }
@@ -836,36 +979,167 @@ impl Spine {
         let mut p = Pending::default();
         for slot in 0..MAX_QUEUES {
             let q = self.q(slot);
-            let mut newest: Option<(u64, bool)> = None;
+            let mut newest = None;
             let mut unsub = false;
-            let mut scan = |b: &Batch, unsubmitted: bool| {
-                for e in &b.effects {
+            let mut scan = |b: &Batch, value: u64, unsubmitted: bool| {
+                let mut writes_address = false;
+                for (i, e) in b.effects.iter().enumerate() {
                     if let Some(w) = Self::effect_value(e, req.addr) {
-                        newest = Some(w);
+                        newest = Some((w, value, i + 1));
+                        writes_address = true;
                         if unsubmitted {
                             unsub = true;
                         }
                     }
                 }
+                writes_address
             };
+            if let Some(batches) = &q.publishing {
+                for b in batches.iter() {
+                    p.publishing |= scan(b, b.value, false);
+                }
+            }
             for b in &q.inflight {
-                scan(b, false);
+                scan(b, b.value, false);
             }
             for b in &q.closed {
-                scan(b, true);
+                scan(b, b.value, true);
             }
-            scan(&q.open, true);
-            if let Some((v, wide)) = newest {
+            scan(&q.open, q.last_value + 1, true);
+            if let Some(((v, wide), value, effect)) = newest {
                 p.mask |= 1 << slot;
                 if unsub {
                     p.unsubmitted |= 1 << slot;
                 }
-                if Self::meets(req, v, wide) {
-                    p.meets = true;
+                if p.matching.is_none() && Self::meets(req, v, wide) {
+                    p.matching = Some((BatchPoint { slot, value }, effect));
                 }
             }
         }
         p
+    }
+
+    /// A matching stream value already establishes the dependence, even while its label is being published.
+    fn order_wait(&self, slot: usize, writer: BatchPoint, effect: usize) -> Result<(), Stop> {
+        let mut q = self.q(slot);
+        self.check(&q)?;
+        let waited = q.waited[writer.slot];
+        let later_effect = writer.slot == slot && writer.value == waited && effect > q.waited_effect;
+        if writer.value > waited || later_effect {
+            if writer.slot == slot {
+                drop(q);
+                let cmd = self.open_cmd(slot)?;
+                self.backend.wait_barrier(cmd);
+                q = self.q(slot);
+                q.waited_effect = effect;
+            } else {
+                // Effects already recorded must signal before they can be depended on. Only later work waits.
+                if q.open.has_work() {
+                    Self::close_open(&mut q);
+                }
+                q.open.waits[writer.slot] = writer.value;
+                if self.submitted_a[writer.slot].load(Ordering::Acquire) < writer.value {
+                    self.request[writer.slot].store(true, Ordering::Release);
+                }
+            }
+            q.waited[writer.slot] = writer.value;
+        }
+        if self.done_a[writer.slot].load(Ordering::Acquire) < writer.value {
+            if !q.cpu_waits.contains(&writer) {
+                q.cpu_waits.push(writer);
+                self.cpu_read_pending.fetch_or(1 << slot, Ordering::Release);
+            }
+        }
+        Ok(())
+    }
+
+    /// `unguarded`: the reader has record-time consumers whose guest reads do not pass `before_cpu_read` (see
+    /// `Reader::consumers_read_unguarded`). The wait then also holds until the writer's batch has published, as every
+    /// wait did before the timeline waits: nothing recorded after it can see a word the writer has yet to publish.
+    fn order_end(&self, slot: usize, writer: BatchPoint, effect: usize, unguarded: bool) -> WaitEnd {
+        if let Err(s) = self.order_wait(slot, writer, effect) {
+            return WaitEnd::Failed(s);
+        }
+        if unguarded {
+            let mut targets = [0; MAX_QUEUES];
+            targets[writer.slot] = writer.value;
+            if let Err(s) = self.await_published(slot, &targets) {
+                return WaitEnd::Failed(s);
+            }
+        }
+        WaitEnd::Ordered
+    }
+
+    fn history_batch(&self, req: &WaitReq, value: u64) -> Option<BatchPoint> {
+        let h = self.hist.lock();
+        let h = h.get(&req.addr)?;
+        let w = h.recent[(h.n - 1) % HIST_DEPTH];
+        let bits = if req.wide { u64::MAX } else { u32::MAX as u64 };
+        (w.value & bits == value && Self::meets(req, w.value, w.wide)).then_some(h.last_batch).flatten()
+    }
+
+    fn met_after_read(&self, slot: usize, req: &WaitReq, value: u64, polled: bool, unguarded: bool) -> WaitEnd {
+        let p = self.pending_for(req);
+        if let Some((writer, effect)) = p.matching {
+            return self.order_end(slot, writer, effect, unguarded);
+        }
+        if p.mask == 0 {
+            if let Some(writer) = self.history_batch(req, value) {
+                return self.order_end(slot, writer, 0, unguarded);
+            }
+        }
+        WaitEnd::Met { polled }
+    }
+
+    fn batch_writes(&self, point: BatchPoint, start: u64, end: u64) -> bool {
+        let q = self.q(point.slot);
+        q.publishing.iter().flat_map(|bs| bs.iter())
+            .chain(&q.inflight).chain(&q.closed).map(|b| (b.value, b))
+            .chain(std::iter::once((q.last_value + 1, &q.open)))
+            .find(|(v, _)| *v == point.value)
+            .is_some_and(|(_, b)| b.effects.iter().any(|e| e.writes(start, end)))
+    }
+
+    /// Reader-side memory consumers need the host effects, even when the GPU wait is already recorded.
+    pub fn before_cpu_read(&self, slot: usize, start: u64, len: u64) -> Result<(), Stop> {
+        if len == 0 || self.cpu_read_pending.load(Ordering::Acquire) & (1 << slot) == 0 {
+            return Ok(());
+        }
+        let pending = {
+            let mut q = self.q(slot);
+            self.prune_cpu_waits(slot, &mut q);
+            q.cpu_waits.clone()
+        };
+        let end = start.saturating_add(len);
+        let mut targets = [0; MAX_QUEUES];
+        for p in pending {
+            if self.done_a[p.slot].load(Ordering::Acquire) < p.value && self.batch_writes(p, start, end) {
+                targets[p.slot] = targets[p.slot].max(p.value);
+            }
+        }
+        self.await_published(slot, &targets)
+    }
+
+    /// Holds the reader until every `(queue, value)` target (0: none) has published its CPU effects. The one wait of
+    /// `before_cpu_read` and of an unguarded reader's ordered waits.
+    fn await_published(&self, slot: usize, targets: &[u64; MAX_QUEUES]) -> Result<(), Stop> {
+        let done = || targets.iter().enumerate().all(|(w, &v)| v == 0 || self.done_a[w].load(Ordering::Acquire) >= v);
+        if done() {
+            return Ok(());
+        }
+        self.q(slot).stats.cpu_read_waits += 1;
+        self.flush(slot)?;
+        let started = Instant::now();
+        while !done() {
+            if let Some(f) = self.fatal.get() {
+                return Err(Stop(f));
+            }
+            if self.host.shutting_down() || started.elapsed() >= self.cfg.gpu_stall {
+                return Err(Stop(name::WAIT_NATIVE_LABEL));
+            }
+            self.wait_wake(Duration::from_micros(500));
+        }
+        Ok(())
     }
 
     /// (a matching value was written after `seq0`, the address has any native write, the queues that wrote it).
@@ -901,15 +1175,31 @@ impl Spine {
         waits::stuck(&edges) & (1 << slot) != 0
     }
 
-    /// WAIT_REG_MEM against guest memory. Reads the word; when it does not meet, submits everything the queue holds, then
-    /// polls the word (the completion thread's writes wake it, and it asks other queues to submit a write to the word they
-    /// hold). A wait that cannot be met ends by name (`waits::classify`) and the reader goes on.
+    /// WAIT_REG_MEM against guest memory. Order known writes from the stream. Poll for a CPU handshake or for a
+    /// value the stream cannot establish, preserving the existing timeout classification.
     pub fn wait_mem(&self, slot: usize, req: WaitReq, flag: Option<&AtomicBool>) -> WaitEnd {
+        self.wait_mem_for(slot, req, flag, false)
+    }
+
+    /// `wait_mem` for a reader whose record-time consumers read guest memory outside `before_cpu_read` when `unguarded`:
+    /// an ordered wait then does not pass until the writer's batch has published (`order_end`).
+    pub fn wait_mem_for(&self, slot: usize, req: WaitReq, flag: Option<&AtomicBool>, unguarded: bool) -> WaitEnd {
         let read = || if req.wide { self.host.rd64(req.addr) } else { self.host.rd32(req.addr) as u64 };
         let ok = |v: u64| compare(req.func, v & req.mask, req.reference & req.mask);
-        if ok(read()) {
-            self.q(slot).stats.met_now += 1;
-            return WaitEnd::Met { polled: false };
+        let p = self.pending_for(&req);
+        if let Some((writer, effect)) = p.matching {
+            return self.order_end(slot, writer, effect, unguarded);
+        }
+        if let Err(s) = self.before_cpu_read(slot, req.addr, if req.wide { 8 } else { 4 }) {
+            return WaitEnd::Failed(s);
+        }
+        let value = read();
+        if ok(value) {
+            let end = self.met_after_read(slot, &req, value, false, unguarded);
+            if matches!(end, WaitEnd::Met { .. }) {
+                self.q(slot).stats.met_now += 1;
+            }
+            return end;
         }
         if let Err(s) = self.flush(slot) {
             return WaitEnd::Failed(s);
@@ -930,13 +1220,13 @@ impl Spine {
             if let Some(f) = self.fatal.get() {
                 break WaitEnd::Failed(Stop(f));
             }
-            if ok(read()) {
-                break WaitEnd::Met { polled: true };
-            }
             let now = Instant::now();
             if now >= next_scan {
                 next_scan = now + self.cfg.scan;
                 let p = self.pending_for(&req);
+                if let Some((writer, effect)) = p.matching {
+                    break self.order_end(slot, writer, effect, unguarded);
+                }
                 // Another queue holds a write to the word it has not submitted: ask it to.
                 for other in 0..MAX_QUEUES {
                     if other != slot && p.unsubmitted & (1 << other) != 0 {
@@ -944,7 +1234,7 @@ impl Spine {
                     }
                 }
                 let (history_match_after, history_any, _) = self.history_facts(&req, seq0);
-                let mut facts = waits::Facts { cycle: false, pending_meets: p.meets, pending_any: p.mask != 0, history_match_after, history_any };
+                let mut facts = waits::Facts { cycle: false, pending_meets: false, pending_any: p.mask != 0, history_match_after, history_any };
                 if now >= next_report {
                     next_report += self.cfg.report;
                     facts.cycle = self.in_cycle(slot);
@@ -960,9 +1250,17 @@ impl Spine {
                         facts.cycle
                     ));
                 }
-                if let Some(n) = waits::classify(now - start, &self.cfg, facts) {
-                    break WaitEnd::Timeout(n);
+                // A reached batch can still be writing the word and recording its history.
+                if !p.publishing {
+                    if let Some(n) = waits::classify(now - start, &self.cfg, facts) {
+                        let value = read();
+                        break if ok(value) { self.met_after_read(slot, &req, value, true, unguarded) } else { WaitEnd::Timeout(n) };
+                    }
                 }
+            }
+            let value = read();
+            if ok(value) {
+                break self.met_after_read(slot, &req, value, true, unguarded);
             }
             if spins < 200 {
                 self.host.pause(spins);

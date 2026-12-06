@@ -6,11 +6,12 @@ use super::waits::{self, Facts};
 use super::*;
 use crate::gpu::GFX;
 use crate::gpu::native_frame::effects::{FlipInfo, LabelBook, SparseHost};
-use crate::gpu::native_frame::reader::Reader;
+use crate::gpu::native_frame::reader::{CommandCtx, CommandHook, Reader};
 use crate::hle::libs::agc_cmd::{DS_MAGIC, op, pop};
 use parking_lot::Mutex;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::JoinHandle;
 
 const BASE: u64 = 0x4_0000_0000;
@@ -24,16 +25,24 @@ const CS0: u32 = 0x50;
 // The fake device
 // ---------------------------------------------------------------------------------------------
 
+struct ValueGate {
+    paused: Sender<()>,
+    resume: Receiver<()>,
+}
+
 #[derive(Default)]
 struct Fake {
     vals: [AtomicU64; MAX_QUEUES],
     top: [AtomicU64; MAX_QUEUES],
     submits: Mutex<Vec<(usize, Vec<u64>)>>,
+    wait_items: Mutex<Vec<(usize, u64, WaitValues)>>,
+    barriers: Mutex<Vec<CmdId>>,
     resets: Mutex<Vec<(usize, usize)>>,
     next_cmd: AtomicU64,
     lost: AtomicBool,
     fail_submit: AtomicBool,
     script: Mutex<VecDeque<u64>>,
+    value_gate: Mutex<Option<ValueGate>>,
 }
 
 impl Fake {
@@ -67,12 +76,22 @@ impl Backend for Fake {
         Ok(self.next_cmd.fetch_add(1, Ordering::SeqCst) + 100)
     }
 
+    fn wait_barrier(&self, cmd: CmdId) {
+        self.barriers.lock().push(cmd);
+    }
+
     fn submit(&self, slot: usize, items: &[SubmitItem]) -> Result<(), BackendError> {
         if self.fail_submit.load(Ordering::SeqCst) {
             return Err(BackendError::Failed("vkQueueSubmit2"));
         }
         self.submits.lock().push((slot, items.iter().map(|i| i.value).collect()));
         for i in items {
+            for (w, &v) in i.waits.iter().enumerate() {
+                assert!(self.top[w].load(Ordering::SeqCst) >= v, "slot {slot} submitted before its writer {w}:{v}");
+            }
+            if i.waits != [0; MAX_QUEUES] {
+                self.wait_items.lock().push((slot, i.value, i.waits));
+            }
             self.top[slot].fetch_max(i.value, Ordering::SeqCst);
         }
         Ok(())
@@ -84,6 +103,11 @@ impl Backend for Fake {
         }
         if let Some(v) = self.script.lock().pop_front() {
             return Ok(v);
+        }
+        let gate = self.value_gate.lock().take();
+        if let Some(gate) = gate {
+            gate.paused.send(()).unwrap();
+            gate.resume.recv_timeout(Duration::from_secs(5)).expect("the test did not release completion");
         }
         Ok(self.vals[slot].load(Ordering::SeqCst))
     }
@@ -325,6 +349,7 @@ fn submit_write_data_after_gpu_work_joins_the_open_batch() {
 struct LogHost {
     inner: SparseHost,
     log: Mutex<Vec<String>>,
+    resume_on_pause: Mutex<Option<Sender<()>>>,
 }
 
 impl crate::gpu::native_frame::Host for LogHost {
@@ -371,6 +396,9 @@ impl crate::gpu::native_frame::Host for LogHost {
         self.inner.note_flip()
     }
     fn pause(&self, s: u32) {
+        if let Some(resume) = self.resume_on_pause.lock().take() {
+            resume.send(()).unwrap();
+        }
         self.inner.pause(s)
     }
     fn wait_budget(&self) -> Duration {
@@ -381,7 +409,7 @@ impl crate::gpu::native_frame::Host for LogHost {
 #[test]
 fn submit_end_of_pipe_writes_the_label_then_interrupts_then_later_words() {
     let fake = Fake::new();
-    let host = Arc::new(LogHost { inner: SparseHost::new(), log: Mutex::new(Vec::new()) });
+    let host = Arc::new(LogHost { inner: SparseHost::new(), log: Mutex::new(Vec::new()), resume_on_pause: Mutex::new(None) });
     let spine = Spine::new(fake.clone(), host.clone(), quick());
     let g = spine.attach(GFX, "gfx").unwrap();
     spine.release(g, vec![label(A, 1), Effect::Eop { ctx: 4 }]).unwrap();
@@ -560,42 +588,132 @@ fn submit_wait_met_now_does_not_submit_anything() {
     let g = r.gfx();
     r.host.put(A, &[5]);
     assert_eq!(r.spine.wait_mem(g, eq_req(A, 5), None), WaitEnd::Met { polled: false });
+    r.spine.flush(g).unwrap();
     assert!(r.fake.submitted().is_empty());
+    assert!(r.fake.wait_items.lock().is_empty());
+    assert!(r.fake.barriers.lock().is_empty());
     assert_eq!(r.stats(g).met_now, 1);
 }
 
 #[test]
-fn submit_wait_submits_what_the_queue_holds_then_meets_after_completion() {
-    let r = Rig::with_cfg(Cfg::default());
+fn submit_wait_on_same_queue_records_one_barrier_without_a_split() {
+    let r = Rig::new();
     let g = r.gfx();
-    r.spine.release(g, vec![label(A, 1)]).unwrap();
+    let cs = r.cs(CS0);
+    r.spine.release(g, vec![label(X, 1)]).unwrap();
+    let cmd = r.spine.open_cmd(g).unwrap();
+    r.spine.write_words(g, vec![(A, 1)], None).unwrap();
+    assert_eq!(r.spine.wait_mem(g, eq_req(A, 1), None), WaitEnd::Ordered);
+    assert_eq!(r.spine.wait_mem(g, eq_req(A, 1), None), WaitEnd::Ordered);
+    assert_eq!(r.spine.open_cmd(g), Ok(cmd));
+    assert_eq!(r.fake.barriers.lock().as_slice(), &[cmd]);
+    r.spine.write_words(g, vec![(B, 2)], None).unwrap();
+    assert_eq!(r.spine.wait_mem(g, eq_req(B, 2), None), WaitEnd::Ordered);
+    assert_eq!(r.fake.barriers.lock().as_slice(), &[cmd, cmd], "a later write within the same batch needs its own barrier");
     assert!(r.fake.submitted().is_empty());
-    let _pump = Pump::start(&r);
-    // The wait is on the queue's own label: it must submit it first, or it waits for itself.
-    assert_eq!(r.spine.wait_mem(g, eq_req(A, 1), None), WaitEnd::Met { polled: true });
-    assert_eq!(r.fake.submitted(), vec![(0, vec![1])]);
-    assert_eq!(r.stats(g).met_poll, 1);
+    r.spine.flush(g).unwrap();
+    assert_eq!(r.fake.submitted(), vec![(0, vec![1, 2])]);
+    assert!(r.fake.wait_items.lock().is_empty());
+    assert_eq!(r.stats(g).met_poll, 0);
+
+    r.finish_all();
+    assert_eq!(r.spine.wait_mem(cs, eq_req(A, 1), None), WaitEnd::Ordered, "the last native writer survives completion");
+    r.spine.flush(cs).unwrap();
+    assert_eq!(r.fake.wait_items.lock()[0].2[g], 2);
 }
 
 #[test]
-fn submit_a_waiter_asks_the_writing_queue_to_submit() {
-    let r = Rig::with_cfg(Cfg::default());
+fn submit_wait_on_a_label_being_published_orders_gpu_and_holds_cpu_reads() {
+    let fake = Fake::new();
+    let (paused, publishing) = mpsc::channel();
+    let (resume, release) = mpsc::channel();
+    let host = Arc::new(LogHost {
+        inner: SparseHost::new(),
+        log: Mutex::new(Vec::new()),
+        resume_on_pause: Mutex::new(Some(resume.clone())),
+    });
+    let spine = Spine::new(fake.clone(), host, Cfg { never: Duration::ZERO, gpu_stall: Duration::from_secs(5), ..quick() });
+    let g = spine.attach(GFX, "gfx").unwrap();
+    let c = spine.attach(CS0, "acb0x50").unwrap();
+    spine.release(g, vec![label(A, 1)]).unwrap();
+    spine.end_submission(g, 1, true).unwrap();
+    fake.complete_all();
+    // The scripted read lets completion take the batch. Its second read parks before the label write.
+    fake.script.lock().push_back(1);
+    *fake.value_gate.lock() = Some(ValueGate { paused, resume: release });
+    let completion = {
+        let spine = spine.clone();
+        std::thread::spawn(move || spine.step(Instant::now()))
+    };
+    publishing.recv_timeout(Duration::from_secs(5)).expect("completion did not reach the label");
+
+    // The first scan runs with the timeout already due and completion still paused.
+    assert_eq!(spine.wait_mem(c, eq_req(A, 1), None), WaitEnd::Ordered);
+    assert_eq!(spine.host.rd32(A), 0);
+    assert_eq!(spine.before_cpu_read(c, B, 4), Ok(()));
+    let read = {
+        let spine = spine.clone();
+        std::thread::spawn(move || spine.before_cpu_read(c, A, 4))
+    };
+    let start = Instant::now();
+    while spine.q(c).stats.cpu_read_waits == 0 {
+        assert!(start.elapsed() < Duration::from_secs(5), "the overlapping read did not wait");
+        std::thread::yield_now();
+    }
+    assert!(!read.is_finished());
+    resume.send(()).unwrap();
+    completion.join().unwrap();
+    assert_eq!(read.join().unwrap(), Ok(()));
+    assert_eq!(spine.host.rd32(A), 1);
+    assert_eq!(spine.q(c).stats.cpu_read_waits, 1);
+    assert_eq!(spine.q(c).stats.t_unknown_writer, 0);
+}
+
+#[test]
+fn submit_a_cross_queue_wait_carries_the_writer_value_and_never_polls() {
+    let r = Rig::new();
     let g = r.gfx();
     let c = r.cs(CS0);
-    r.spine.release(g, vec![label(A, 1)]).unwrap();
-    let spine = r.spine.clone();
-    let waiter = std::thread::spawn(move || spine.wait_mem(c, eq_req(A, 1), None));
-    // The writing reader serves the request at its next packet boundary.
-    let t = Instant::now();
-    while r.fake.submitted().is_empty() {
-        r.spine.poll_request(g).unwrap();
-        assert!(t.elapsed() < Duration::from_secs(5), "the request never came");
-        std::thread::sleep(Duration::from_micros(200));
-    }
-    assert_eq!(r.fake.submitted(), vec![(0, vec![1])]);
+    let v = r.spine.release(g, vec![label(A, 1)]).unwrap();
+    assert_eq!(r.spine.wait_mem(c, eq_req(A, 1), None), WaitEnd::Ordered);
+    assert_eq!(r.spine.wait_mem(c, eq_req(A, 1), None), WaitEnd::Ordered);
+    r.spine.end_submission(c, 1, true).unwrap();
+    assert!(r.fake.submitted().is_empty(), "the reader can finish before its submit is ready");
+    r.spine.poll_request(g).unwrap();
+    assert_eq!(r.fake.submitted(), vec![(g, vec![v]), (c, vec![1])]);
+    let mut waits = [0; MAX_QUEUES];
+    waits[g] = v;
+    assert_eq!(r.fake.wait_items.lock().as_slice(), &[(c, 1, waits)]);
+    assert_eq!(r.host.get(A), 0, "no GPU completion was needed to reach the submit");
     assert_eq!(r.stats(g).request_flushes, 1);
-    let _pump = Pump::start(&r);
-    assert_eq!(waiter.join().unwrap(), WaitEnd::Met { polled: true });
+    assert_eq!(r.stats(c).met_poll, 0);
+}
+
+#[test]
+fn submit_shared_queue_signals_precede_waits_in_every_flush_order() {
+    for order in [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]] {
+        let r = Rig::new();
+        let [a, b, c] = [r.cs(CS0), r.cs(CS0 + 1), r.cs(CS0 + 2)];
+
+        // A's first signal is still in an open batch. B waits on that batch, C waits on B, and
+        // A waits on C. A's wait must split off A's earlier signal to keep this a batch DAG.
+        r.spine.release(a, vec![label(X, 1)]).unwrap();
+        r.spine.open_cmd(a).unwrap();
+        r.spine.write_words(a, vec![(A, 1)], None).unwrap();
+        assert_eq!(r.spine.wait_mem(b, eq_req(A, 1), None), WaitEnd::Ordered);
+        r.spine.release(b, vec![label(B, 1)]).unwrap();
+        assert_eq!(r.spine.wait_mem(c, eq_req(B, 1), None), WaitEnd::Ordered);
+        r.spine.release(c, vec![label(Y, 1)]).unwrap();
+        assert_eq!(r.spine.wait_mem(a, eq_req(Y, 1), None), WaitEnd::Ordered);
+        for i in order {
+            r.spine.end_submission([a, b, c][i], 1, true).unwrap();
+        }
+        let submits = r.fake.submitted();
+        assert_eq!(submits, vec![(a, vec![1, 2]), (b, vec![1]), (c, vec![1]), (a, vec![3])], "{order:?}");
+        assert_eq!(r.stats(a).subs_submitted, 1);
+        assert_eq!(r.stats(b).subs_submitted, 1);
+        assert_eq!(r.stats(c).subs_submitted, 1);
+    }
 }
 
 #[test]
@@ -627,7 +745,7 @@ fn submit_wait_names_a_matching_value_written_after_it_began_and_overwritten_as_
         std::thread::sleep(Duration::from_millis(20));
         // The history says 2 was written natively; the word now holds 3.
         let mut acc = QStats::default();
-        spine.hist_note(1, A, 2, false, &mut acc);
+        spine.hist_note_batch(1, 0, A, 2, false, &mut acc);
         host.wr32(A, 3);
     });
     assert_eq!(r.spine.wait_mem(g, eq_req(A, 2), None), WaitEnd::Timeout(name::WAIT_VALUE_PASSED));
@@ -636,18 +754,32 @@ fn submit_wait_names_a_matching_value_written_after_it_began_and_overwritten_as_
 }
 
 #[test]
-fn submit_wait_on_a_pending_write_that_never_completes_times_out_as_native_label() {
-    let r = Rig::new();
+fn submit_cpu_read_on_a_pending_write_that_never_completes_times_out_as_native_label() {
+    let r = Rig::with_cfg(Cfg { gpu_stall: Duration::ZERO, ..quick() });
     let g = r.gfx();
     let c = r.cs(CS0);
     r.spine.release(g, vec![label(A, 1)]).unwrap();
     r.spine.end_submission(g, 1, true).unwrap();
-    let t = Instant::now();
     // The write is submitted and would meet the compare, but the fake device never passes the batch.
-    assert_eq!(r.spine.wait_mem(c, eq_req(A, 1), None), WaitEnd::Timeout(name::WAIT_NATIVE_LABEL));
-    let e = t.elapsed();
-    assert!(e >= Duration::from_millis(55) && e < Duration::from_millis(150), "named after the GPU stall time, not the never time: {e:?}");
-    assert_eq!(r.stats(c).t_native_label, 1);
+    assert_eq!(r.spine.wait_mem(c, eq_req(A, 1), None), WaitEnd::Ordered);
+    assert_eq!(r.spine.before_cpu_read(c, A, 4), Err(Stop(name::WAIT_NATIVE_LABEL)));
+    assert_eq!(r.stats(c).cpu_read_waits, 1);
+}
+
+#[test]
+fn submit_cpu_read_after_the_waiter_submits_still_waits_for_the_writer_effect() {
+    let r = Rig::with_cfg(Cfg { gpu_stall: Duration::ZERO, ..quick() });
+    let g = r.gfx();
+    let c = r.cs(CS0);
+    r.spine.release(g, vec![label(A, 1)]).unwrap();
+    r.spine.end_submission(g, 1, true).unwrap();
+    assert_eq!(r.spine.wait_mem(c, eq_req(A, 1), None), WaitEnd::Ordered);
+    // The waiter submits its wait (a request flush or a ring submit); the writer's label is still unpublished.
+    r.spine.flush(c).unwrap();
+    assert_eq!(r.spine.before_cpu_read(c, A, 4), Err(Stop(name::WAIT_NATIVE_LABEL)));
+    r.finish_all();
+    assert_eq!(r.spine.before_cpu_read(c, A, 4), Ok(()));
+    assert_eq!(r.host.rd32(A), 1);
 }
 
 #[test]
@@ -748,12 +880,13 @@ fn submit_rows_are_window_differences_with_gauges_at_the_end() {
         QueueSnapshot { queue: "gfx".into(), stats: b, gauges: Gauges { complete_through: 7, complete_writes: 0, refused: "none" } },
     ];
     let rows = rows::render(&base, &now, 10);
-    assert_eq!(rows.len(), 8);
+    assert_eq!(rows.len(), 11);
     assert!(rows[0].starts_with("NFRAME SUBMIT queue=gfx batches=20 empty_batches=20 vk_submits=8 request_flushes=0 batches_per_flip=2.00 vk_submits_per_flip=0.80"), "{}", rows[0]);
     assert!(rows[1].contains("label_writes=10") && rows[1].contains("label_before_complete=0") && rows[1].contains("latency_us_p50=4") && rows[1].contains("latency_us_p95=512"), "{}", rows[1]);
     assert_eq!(rows[2], "NFRAME COMPLETE queue=gfx read=0 submitted=9 complete_through=7 complete_writes=0 lag=2 refused=none");
     assert!(rows[3].contains("wait_cycle=1") && rows[3].ends_with("timeouts=1"), "{}", rows[3]);
-    assert!(rows[4].starts_with("NFRAME SUBMIT queue=acb0x50"));
+    assert!(rows[5].starts_with("NFRAME SUBMIT queue=acb0x50"));
+    assert_eq!(rows[10], "NFRAME SUBMITS_PER_FRAME frames=10 vk_submits=8 submits_per_frame=0.80");
 }
 
 #[test]
@@ -934,7 +1067,7 @@ fn submit_reader_wait_on_its_own_label_does_not_wait_for_itself() {
     drop(_pump);
     rig.finish_all();
     assert_eq!(r.host.get(B), 2, "the walk went on after the wait");
-    assert_eq!(rig.stats(0).met_poll, 1);
+    assert_eq!(rig.stats(0).met_poll, 0);
 }
 
 #[test]
@@ -1025,4 +1158,148 @@ fn submit_reader_serves_a_request_at_its_next_packet() {
     r.submit(&pkt(op::NOP, &[0]));
     assert_eq!(rig.stats(0).request_flushes, 1);
     assert_eq!(rig.fake.submitted(), vec![(0, vec![1])]);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Record-time consumers read guest memory outside `before_cpu_read`
+// ---------------------------------------------------------------------------------------------
+
+/// A draw or dispatch consumer: at each command it reads the word X from guest memory the way the arena and the old
+/// core's prepare do (straight from memory, not through the spine's guard).
+struct ReadsX {
+    host: Arc<SparseHost>,
+    seen: Arc<Mutex<Vec<u32>>>,
+}
+
+impl CommandHook for ReadsX {
+    fn command(&mut self, _c: &CommandCtx) {
+        self.seen.lock().push(self.host.rd32(X));
+    }
+}
+
+fn dispatch_cmd() -> Vec<u32> {
+    pkt(op::DISPATCH_DIRECT, &[1, 1, 1, 0])
+}
+
+/// Queue A (gfx) writes label A, then X behind it, in one submitted batch the device has not completed.
+fn writer_with_unpublished_x(rig: &Rig) -> RRig {
+    let mut w = RRig::on(rig, "gpu-gfx", GFX);
+    w.submit(&cat(&[release(A, 1, 1, 0, 0), write_label(X, 7)]));
+    assert_eq!((rig.host.get(A), rig.host.get(X)), (0, 0), "both words wait for the timeline");
+    w
+}
+
+fn consumer_queue(rig: &Rig, with_consumer: bool) -> (RRig, Arc<Mutex<Vec<u32>>>) {
+    let mut c = RRig::on(rig, "gpu-acb0x50", CS0);
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    if with_consumer {
+        c.reader.hook = Some(Box::new(ReadsX { host: rig.host.clone(), seen: seen.clone() }));
+    }
+    (c, seen)
+}
+
+#[test]
+fn submit_consumer_after_an_ordered_wait_never_reads_a_word_its_writer_has_not_published() {
+    let rig = Rig::with_cfg(Cfg { gpu_stall: Duration::ZERO, ..quick() });
+    let _w = writer_with_unpublished_x(&rig);
+    let (mut c, seen) = consumer_queue(&rig, true);
+    c.submit(&cat(&[wait_eq(A, 1), dispatch_cmd()]));
+    assert_eq!(*seen.lock(), Vec::<u32>::new(), "the consumer read X before its writer published it");
+    assert_eq!(c.reader.stops, vec![name::WAIT_NATIVE_LABEL]);
+}
+
+#[test]
+fn submit_consumer_after_an_ordered_wait_reads_the_word_once_the_writer_has_published() {
+    let rig = Rig::with_cfg(Cfg { gpu_stall: Duration::from_secs(5), ..quick() });
+    let _w = writer_with_unpublished_x(&rig);
+    let (mut c, seen) = consumer_queue(&rig, true);
+    let slot = c.reader.spine.as_ref().unwrap().1;
+    let run = std::thread::spawn(move || {
+        c.submit(&cat(&[wait_eq(A, 1), dispatch_cmd()]));
+        c
+    });
+    let start = Instant::now();
+    while rig.stats(slot).cpu_read_waits == 0 {
+        assert!(start.elapsed() < Duration::from_secs(5), "the ordered wait did not hold for the writer");
+        std::thread::yield_now();
+    }
+    assert!(!run.is_finished());
+    assert!(seen.lock().is_empty());
+    rig.finish_all();
+    let c = run.join().unwrap();
+    assert!(c.reader.stops.is_empty(), "{:?}", c.reader.stops);
+    assert_eq!(*seen.lock(), vec![7]);
+    assert_eq!(c.reader.counts.dispatches, 1);
+}
+
+#[test]
+fn submit_reader_without_a_consumer_passes_an_ordered_wait_without_holding_for_the_writer() {
+    // The cheap case: nothing here reads guest memory outside the guard, so the timeline wait alone orders the GPU work.
+    let rig = Rig::with_cfg(Cfg { gpu_stall: Duration::ZERO, ..quick() });
+    let _w = writer_with_unpublished_x(&rig);
+    let (mut c, _) = consumer_queue(&rig, false);
+    c.submit(&cat(&[wait_eq(A, 1), dispatch_cmd()]));
+    assert!(c.reader.stops.is_empty(), "{:?}", c.reader.stops);
+    assert_eq!(c.reader.counts.dispatches, 1);
+    assert_eq!(rig.stats(c.reader.spine.as_ref().unwrap().1).cpu_read_waits, 0);
+    // A guarded read of the word still waits (the effects.rs paths).
+    let slot = c.reader.spine.as_ref().unwrap().1;
+    assert_eq!(rig.spine.before_cpu_read(slot, X, 4), Err(Stop(name::WAIT_NATIVE_LABEL)));
+}
+
+#[test]
+fn submit_consumer_wait_on_a_published_writer_does_not_hold() {
+    let rig = Rig::with_cfg(Cfg { gpu_stall: Duration::ZERO, ..quick() });
+    let _w = writer_with_unpublished_x(&rig);
+    rig.finish_all();
+    let (mut c, seen) = consumer_queue(&rig, true);
+    c.submit(&cat(&[wait_eq(A, 1), dispatch_cmd()]));
+    assert!(c.reader.stops.is_empty(), "{:?}", c.reader.stops);
+    assert_eq!(*seen.lock(), vec![7]);
+    assert_eq!(rig.stats(c.reader.spine.as_ref().unwrap().1).cpu_read_waits, 0);
+}
+
+#[test]
+fn submit_consumer_sees_its_own_write_after_a_wait_on_a_published_writer() {
+    // The wait is met (its writer has published): the queue's own WRITE_DATA after it is not held behind it.
+    let rig = Rig::with_cfg(Cfg { gpu_stall: Duration::ZERO, ..quick() });
+    let mut w = RRig::on(&rig, "gpu-gfx", GFX);
+    w.submit(&release(A, 1, 1, 0, 0));
+    rig.finish_all();
+    let (mut c, seen) = consumer_queue(&rig, true);
+    c.submit(&cat(&[wait_eq(A, 1), write_label(X, 9), dispatch_cmd()]));
+    assert!(c.reader.stops.is_empty(), "{:?}", c.reader.stops);
+    assert_eq!(*seen.lock(), vec![9], "the consumer read X before the queue's own write after the wait");
+}
+
+#[test]
+fn submit_guarded_read_of_an_own_write_deferred_behind_an_open_wait_holds_until_it_publishes() {
+    let rig = Rig::with_cfg(Cfg { gpu_stall: Duration::ZERO, ..quick() });
+    let _w = writer_with_unpublished_x(&rig);
+    let (mut c, _) = consumer_queue(&rig, false);
+    c.submit(&cat(&[wait_eq(A, 1), write_label(B, 9)]));
+    assert!(c.reader.stops.is_empty(), "{:?}", c.reader.stops);
+    let slot = c.reader.spine.as_ref().unwrap().1;
+    assert_eq!(rig.host.get(B), 0, "the write is behind the open wait");
+    assert_eq!(rig.spine.before_cpu_read(slot, B, 4), Err(Stop(name::WAIT_NATIVE_LABEL)));
+    assert_eq!(rig.spine.before_cpu_read(slot, Y, 4), Ok(()), "a word nothing pending writes is read at once");
+    rig.finish_all();
+    rig.finish_all();
+    assert_eq!(rig.spine.before_cpu_read(slot, B, 4), Ok(()));
+    assert_eq!(rig.host.get(B), 9);
+}
+
+#[test]
+fn submit_consumer_waits_for_its_own_write_deferred_behind_a_pending_label() {
+    let rig = Rig::with_cfg(Cfg { gpu_stall: Duration::ZERO, ..quick() });
+    let (mut c, seen) = consumer_queue(&rig, true);
+    c.submit(&cat(&[release(A, 1, 1, 0, 0), write_label(X, 9), dispatch_cmd()]));
+    assert_eq!(*seen.lock(), Vec::<u32>::new(), "the consumer read X before the queue's own deferred write");
+    assert_eq!(c.reader.stops, vec![name::WAIT_NATIVE_LABEL]);
+    // Without a consumer nothing holds: the write stays behind the label.
+    let rig = Rig::with_cfg(Cfg { gpu_stall: Duration::ZERO, ..quick() });
+    let (mut c, _) = consumer_queue(&rig, false);
+    c.submit(&cat(&[release(A, 1, 1, 0, 0), write_label(X, 9), dispatch_cmd()]));
+    assert!(c.reader.stops.is_empty(), "{:?}", c.reader.stops);
+    assert_eq!(c.reader.counts.dispatches, 1);
 }

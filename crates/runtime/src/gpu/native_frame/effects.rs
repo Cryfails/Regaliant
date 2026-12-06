@@ -76,6 +76,10 @@ pub trait Host: Send + Sync {
     }
     /// The range is mapped and readable.
     fn mapped(&self, a: u64, len: u64) -> bool;
+    /// Whether a reader can get this range from the CPU view. Replay records a named hole on refusal.
+    fn check_read(&self, _a: u64, _len: u64, _hole: &'static str) -> bool {
+        true
+    }
     fn rd32(&self, a: u64) -> u32;
     fn rd64(&self, a: u64) -> u64;
     fn wr32(&self, a: u64, v: u32);
@@ -105,7 +109,7 @@ pub trait Host: Send + Sync {
 }
 
 /// Addresses some reader queue has written (labels): tells a timed-out wait on a word another
-/// queue wrote (`wait_timeout`) from one nothing in the reader ever wrote (`wait_shader_word`).
+/// queue wrote (`wait_timeout`) from one nothing in the reader ever wrote (`wait_word_no_writer`).
 #[derive(Default)]
 pub struct LabelBook {
     written: Mutex<HashSet<u64>>,
@@ -427,6 +431,21 @@ pub(super) fn compare(func: u32, value: u64, reference: u64) -> bool {
 }
 
 impl Reader {
+    /// The memory readers here are COPY_DATA (rd32/rd64), DMA_DATA (rd32 or copy), WAIT_REG_MEM
+    /// (rd32/rd64 via the wait path), and REWIND (rd32). This file has no Host::view caller.
+    pub(super) fn before_cpu_read(&mut self, addr: u64, len: u64) -> bool {
+        self.before_live_cpu_read(addr, len) && self.host.check_read(addr, len, name::CPU_READ_SHADER_WRITTEN)
+    }
+
+    fn before_live_cpu_read(&mut self, addr: u64, len: u64) -> bool {
+        if let Some((s, slot)) = &self.spine {
+            if let Err(Stop(n)) = s.before_cpu_read(*slot, addr, len) {
+                self.stop(n, self.cur_packet);
+                return false;
+            }
+        }
+        true
+    }
     /// WRITE_DATA: to memory (destination 1, 2, 5) or to a register address (0).
     pub(super) fn write_data(&mut self, n: u64, p: &dyn Fn(u64) -> u32) {
         let c = p(0);
@@ -460,6 +479,12 @@ impl Reader {
                     }
                     if let Err(Stop(n)) = s.write_words(slot, words, label) {
                         self.stop(n, self.cur_packet);
+                        return;
+                    }
+                    // Record-time consumers read guest memory outside the guard: a deferred write is visible to them
+                    // only once its batch has published, so they wait for it here (nothing to wait for when written at once).
+                    if self.consumers_read_unguarded() {
+                        self.before_live_cpu_read(a, if no_incr { 4 } else { len });
                     }
                     return;
                 }
@@ -508,6 +533,9 @@ impl Reader {
         let value = match src {
             0 => self.regs.by_addr(src_v as u32) as u64,
             1 | 2 => {
+                if !self.before_cpu_read(src_v, if wide { 8 } else { 4 }) {
+                    return;
+                }
                 if wide {
                     self.host.rd64(src_v)
                 } else {
@@ -584,13 +612,21 @@ impl Reader {
                     return;
                 }
                 if saic || daic {
-                    for i in 0..bytes / 4 {
+                    let dwords = bytes / 4;
+                    let read_len = if saic { 4 } else { dwords * 4 };
+                    if dwords != 0 && !self.before_cpu_read(src, read_len) {
+                        return;
+                    }
+                    for i in 0..dwords {
                         let s = if saic { src } else { src + 4 * i };
                         let d = if daic { dst } else { dst + 4 * i };
                         let v = self.host.rd32(s);
                         self.host.wr32(d, v);
                     }
                 } else {
+                    if !self.before_live_cpu_read(src, bytes) {
+                        return;
+                    }
                     self.host.copy(dst, src, bytes);
                 }
             }
@@ -709,9 +745,12 @@ impl Reader {
             return self.wait_mem_spine(&s, slot, WaitReq { addr: a, wide, func, mask, reference });
         }
         let host = self.host.clone();
-        let read = || if wide { host.rd64(a) } else { host.rd32(a) as u64 };
-        let _ = bytes;
-        if compare(func, read() & mask, reference & mask) {
+        let read = || {
+            host.check_read(a, bytes, name::WAIT_WORD_SHADER_WRITTEN)
+                .then(|| if wide { host.rd64(a) } else { host.rd32(a) as u64 })
+        };
+        let Some(mut value) = read() else { return Flow::Next };
+        if compare(func, value & mask, reference & mask) {
             return Flow::Next;
         }
         let budget = host.wait_budget();
@@ -729,7 +768,12 @@ impl Reader {
             }
             host.pause(spins);
             spins = spins.wrapping_add(1);
-            if compare(func, read() & mask, reference & mask) {
+            let Some(v) = read() else {
+                passed = true; // The replay host already recorded the hole.
+                break;
+            };
+            value = v;
+            if compare(func, value & mask, reference & mask) {
                 passed = true;
                 break;
             }
@@ -747,9 +791,9 @@ impl Reader {
             return Flow::Stop;
         }
         if !passed {
-            let n = if self.book.known(a) { name::WAIT_TIMEOUT } else { name::WAIT_SHADER_WORD };
+            let n = if self.book.known(a) { name::WAIT_TIMEOUT } else { name::WAIT_WORD_NO_WRITER };
             if self.skips.count(n) < 4 {
-                crate::warn!("native_frame[{}]: WAIT_REG_MEM at {:#x}: [{a:#x}] & {mask:#x} func {func} ref {reference:#x} not met after {} ms ({n}), value {:#x}", self.name, self.cur_packet, waited / 1_000_000, read());
+                crate::warn!("native_frame[{}]: WAIT_REG_MEM at {:#x}: [{a:#x}] & {mask:#x} func {func} ref {reference:#x} not met after {} ms ({n}), value {value:#x}", self.name, self.cur_packet, waited / 1_000_000);
             }
             self.skips.note(n);
         }
@@ -836,12 +880,14 @@ impl Reader {
     /// Lane S: WAIT_REG_MEM against guest memory, on the queue's timeline. A wait that cannot be met ends by name.
     fn wait_mem_spine(&mut self, s: &super::submit::Spine, slot: usize, req: WaitReq) -> Flow {
         let start = Instant::now();
-        let end = s.wait_mem(slot, req, self.wait_flag);
+        let end = s.wait_mem_for(slot, req, self.wait_flag, self.consumers_read_unguarded());
         let waited = start.elapsed().as_nanos() as u64;
-        self.counts.wait_ns += waited;
-        self.in_wait_ns += waited;
+        if !matches!(end, WaitEnd::Ordered) {
+            self.counts.wait_ns += waited;
+            self.in_wait_ns += waited;
+        }
         match end {
-            WaitEnd::Met { .. } => Flow::Next,
+            WaitEnd::Met { .. } | WaitEnd::Ordered => Flow::Next,
             WaitEnd::Timeout(n) => {
                 if self.skips.count(n) < 4 {
                     crate::warn!(
@@ -901,14 +947,16 @@ impl Reader {
     }
 
     /// The REWIND packet's valid bit: the parser stalls until the CPU marks the packet valid.
-    pub(super) fn wait_rewind_valid(&mut self, at: u64) -> bool {
+    pub(super) fn wait_rewind_valid(&mut self, at: u64) -> Option<bool> {
+        if !self.before_cpu_read(at + 4, 4) {
+            return None;
+        }
         let host = self.host.clone();
         if host.rd32(at + 4) & (1 << 31) != 0 {
-            return true;
+            return Some(true);
         }
         if !self.spine_before_block() {
-            // (The stop is recorded; the walk ends at its next packet.)
-            return true;
+            return None;
         }
         let start = Instant::now();
         let budget = host.wait_budget();
@@ -917,6 +965,9 @@ impl Reader {
         while !budget.is_zero() && start.elapsed() < budget && !host.shutting_down() {
             host.pause(spins);
             spins = spins.wrapping_add(1);
+            if !self.before_cpu_read(at + 4, 4) {
+                return None;
+            }
             if host.rd32(at + 4) & (1 << 31) != 0 {
                 valid = true;
                 break;
@@ -925,7 +976,7 @@ impl Reader {
         let waited = start.elapsed().as_nanos() as u64;
         self.counts.wait_ns += waited;
         self.in_wait_ns += waited;
-        valid
+        Some(valid)
     }
 }
 

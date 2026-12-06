@@ -927,11 +927,13 @@ impl NativeStages {
                         for (j, dw) in d.iter_mut().enumerate() {
                             match guest.word(a + 4 * j as u64) {
                                 Ok(v) => *dw = v,
-                                Err(why) if why.verdict == cs_refusal::DESC_NOT_PROVEN => return Err(refused(why)),
-                                Err(_) => {
+                                // Only the end of the memory a probing scan (no extent known) walks past is an entry that is
+                                // not usable; every other word error (not proven, written by the GPU) is a named refusal.
+                                Err(why) if stop && why.verdict == super::issue::seam::hole::ARENA_GAP => {
                                     ok = false;
                                     break;
                                 }
+                                Err(why) => return Err(refused(why)),
                             }
                         }
                         let t = Tsharp::decode(&d);
@@ -981,15 +983,11 @@ impl NativeStages {
         for l in &plan.loads {
             let start = data.len();
             data.resize(start + l.dwords as usize, 0);
-            // A load whose pointer chain does not resolve stays zero (the shader never reads what its own pointer
-            // did not name); a word the save does not prove is refused.
-            let Ok(base) = guest.ptr(&l.ptr, user, addr) else { continue };
+            // A load whose pointer chain does not resolve, or a word the arena does not give (not proven, a gap, written
+            // by the GPU), is a named refusal: data the game never wrote is never used as if it did.
+            let base = guest.ptr(&l.ptr, user, addr).map_err(refused)?;
             for k in 0..l.dwords as usize {
-                match guest.word(base + u64::from(l.offset) + 4 * k as u64) {
-                    Ok(v) => data[start + k] = v,
-                    Err(why) if why.verdict == cs_refusal::DESC_NOT_PROVEN => return Err(refused(why)),
-                    Err(_) => {}
-                }
+                data[start + k] = guest.word(base + u64::from(l.offset) + 4 * k as u64).map_err(refused)?;
             }
         }
         data.resize(translate::sgpr_data_dwords(plan) as usize, 0);
@@ -1169,13 +1167,15 @@ mod tests {
         stamped: bool,
         reads: Cell<u32>,
         refused: Cell<Option<(u64, u64)>>,
+        /// A range outside every saved block (`arena_gap`).
+        gap: Cell<Option<(u64, u64)>>,
         /// A save hole kind over the table's words (TABLE..TABLE+0x20).
         hole: Cell<Option<&'static str>>,
     }
 
     impl Mem {
         fn new(stamped: bool) -> Mem {
-            let m = Mem { bytes: RefCell::new(vec![0; 0x4000]), vers: PageVersions::default(), stamped, reads: Cell::new(0), refused: Cell::new(None), hole: Cell::new(None) };
+            let m = Mem { bytes: RefCell::new(vec![0; 0x4000]), vers: PageVersions::default(), stamped, reads: Cell::new(0), refused: Cell::new(None), gap: Cell::new(None), hole: Cell::new(None) };
             m.put(PROGRAM, &READER);
             m.put(TABLE, &vsharp(BUFFER, 64));
             m.put(TABLE + 0x10, &[0x1234]);
@@ -1209,6 +1209,9 @@ mod tests {
         fn read(&self, r: GuestRange, out: &mut [u8]) -> Result<(), &'static str> {
             self.reads.set(self.reads.get() + 1);
             let off = r.base.checked_sub(MEM).filter(|o| o + r.len <= 0x4000).ok_or("arena_gap")? as usize;
+            if self.gap.get().is_some_and(|(a, l)| a < r.base + r.len && r.base < a + l) {
+                return Err("arena_gap");
+            }
             if self.refused.get().is_some_and(|(a, l)| a < r.base + r.len && r.base < a + l) {
                 return Err("desc_block_gpu_written");
             }
@@ -1460,6 +1463,47 @@ mod tests {
         let b = decode(&mut warm, &mem, &regs).unwrap();
         assert!(mem.reads.get() > reads, "the descriptors are read again");
         assert_eq!(facts_of(&a), facts_of(&b));
+    }
+
+    /// The offsets in the SGPR block of the reader's two scalar loads: the V# (four dwords) and `s_load_dword s8, s[8:9], 0x10`.
+    fn load_at(s: &NativeStage) -> (usize, usize) {
+        let at = translate::load_offsets(&s.tr.plan);
+        let one = s.tr.plan.loads.iter().position(|l| l.dwords == 1).expect("the one-dword load");
+        let four = s.tr.plan.loads.iter().position(|l| l.dwords == 4).expect("the four-dword load");
+        (at[four] as usize, at[one] as usize)
+    }
+
+    /// Where the change matters: a scalar load word the arena gives as a gap or as written by the GPU is a named
+    /// refusal of the stage (and the draw), never a zero in the block; every refusal leaves nothing recorded.
+    #[test]
+    fn a_scalar_load_word_that_is_a_gap_or_gpu_written_is_refused_by_name() {
+        let registry = Arc::new(registered());
+        for (name, set) in [("arena_gap", 0), ("desc_block_gpu_written", 1)] {
+            let mem = Mem::new(true);
+            // (The descriptor words, TABLE..TABLE+0x10, stay readable: only the loaded word is the hole.)
+            if set == 0 { mem.gap.set(Some((TABLE + 0x10, 4))); mem.vers.changed(TABLE + 0x10, TABLE + 0x14) } else { mem.refuse(Some((TABLE + 0x10, 4))) }
+            let mut lane = lane(&registry);
+            assert_eq!(decode(&mut lane, &mem, &draw_regs(TABLE)).err(), Some(name), "{name}");
+            assert_eq!(lane.last_error, Some(name), "{name}");
+            // The same draw with the word readable again prepares.
+            if set == 0 { mem.gap.set(None); mem.vers.changed(TABLE + 0x10, TABLE + 0x14) } else { mem.refuse(None) }
+            assert!(decode(&mut lane, &mem, &draw_regs(TABLE)).is_ok(), "{name} readable");
+        }
+    }
+
+    /// Where it must change nothing: a block made of proven words only holds the user data, the loaded word and the
+    /// code address, as before.
+    #[test]
+    fn a_block_of_proven_words_is_the_same_data() {
+        let (mem, registry) = (Mem::new(true), Arc::new(registered()));
+        let s = decode(&mut lane(&registry), &mem, &draw_regs(TABLE)).unwrap();
+        let (four, one) = load_at(&s);
+        assert_eq!(s.sgpr_data[one], 0x1234);
+        assert_eq!(s.sgpr_data[four..four + 4], vsharp(BUFFER, 64));
+        assert_eq!(s.sgpr_data[..2], [TABLE as u32, (TABLE >> 32) as u32]);
+        let cb = translate::code_base_offset(&s.tr.plan) as usize;
+        assert_eq!(s.sgpr_data[cb..cb + 2], [PROGRAM as u32, (PROGRAM >> 32) as u32]);
+        assert_eq!(s.sgpr_data.len(), translate::sgpr_data_dwords(&s.tr.plan) as usize);
     }
 
     /// A refusal is kept with the ranges it tried, the refused read's included: the same answer without reading, and

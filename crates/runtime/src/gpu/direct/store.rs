@@ -20,6 +20,8 @@ mod native;
 pub(crate) mod census;
 pub(in crate::gpu::native_pass) mod recipe;
 pub(crate) mod ready;
+pub(crate) mod shared;
+mod sharedtool;
 pub(crate) mod startup;
 pub(crate) mod tool;
 pub(in crate::gpu::native_pass::direct) mod vulkan;

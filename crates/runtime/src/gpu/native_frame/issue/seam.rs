@@ -247,6 +247,9 @@ pub struct GraphicsKey {
     /// start instance from user-data word `slot` (`census::header_instance_slot`: the vertex shader object's header).
     /// A pair of the other form is never the answer to a lookup.
     pub instance_slot: Option<u8>,
+    /// The shared store's key of the pair (`store::shared::SharedKey`: what the pair is made of, not where it was
+    /// saved), when the replay uses the shared store; the stages' code hashes above must agree with the entry's.
+    pub key: Option<u64>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

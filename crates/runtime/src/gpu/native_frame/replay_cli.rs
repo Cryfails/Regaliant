@@ -28,7 +28,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
-const USAGE_REPLAY: &str = "usage: dsport --native-replay <save dir> [--frame i] [--loop n] [--out <dir>] [--census [--a7 <folder>]] [--store-input <folder>] [--store <folder> --store-from <folder>]";
+const USAGE_REPLAY: &str = "usage: dsport --native-replay <save dir> [--frame i] [--loop n] [--out <dir>] [--census [--a7 <folder>]] [--store-input <folder>] [--store <folder> --store-from <folder> | --shared <root|auto> [--keys <name>]]";
 const USAGE_COMPARE: &str = "usage: dsport --native-compare <a.png> <b.png> [--out diff.png]";
 
 /// What the process sets before it brings Vulkan up here: no window, no error popups, no upscaler library.
@@ -60,6 +60,10 @@ pub struct ReplayArgs {
     /// `--store <folder> --store-from <folder>`: the native shader store the draws are looked up in, and the capture
     /// folder it was built from (`savedstore.rs`). Both absent: the folders next to the save (`savedstore::default_folders`).
     pub store: Option<(PathBuf, PathBuf)>,
+    /// `--shared <root|auto> [--keys <name>]`: the draws are looked up in the shared store (`store::shared`) under the key list
+    /// `<root>/saves/<name>.keys` (name: the save folder's name unless `--keys` gives one). `auto`: the `m1-store/shared` beside the save.
+    pub shared: Option<String>,
+    pub keys: Option<String>,
 }
 
 pub fn parse_replay_args(args: &[String]) -> Result<ReplayArgs, String> {
@@ -67,6 +71,7 @@ pub fn parse_replay_args(args: &[String]) -> Result<ReplayArgs, String> {
     let save = PathBuf::from(it.next().filter(|a| !a.starts_with("--")).ok_or(USAGE_REPLAY)?);
     let (mut frame, mut loops, mut out) = (None, 0usize, PathBuf::from("native-replay-out"));
     let (mut census, mut a7, mut store_input, mut store, mut store_from) = (false, None, None, None, None);
+    let (mut shared, mut keys) = (None, None);
     while let Some(a) = it.next() {
         let mut value = |what: &str| it.next().cloned().ok_or_else(|| format!("{a} needs {what}. {USAGE_REPLAY}"));
         match a.as_str() {
@@ -78,6 +83,8 @@ pub fn parse_replay_args(args: &[String]) -> Result<ReplayArgs, String> {
             "--store-input" => store_input = Some(PathBuf::from(value("a folder")?)),
             "--store" => store = Some(PathBuf::from(value("a folder")?)),
             "--store-from" => store_from = Some(PathBuf::from(value("a folder")?)),
+            "--shared" => shared = Some(value("a folder or auto")?),
+            "--keys" => keys = Some(value("a save name")?),
             other => return Err(format!("unknown argument {other}. {USAGE_REPLAY}")),
         }
     }
@@ -86,7 +93,10 @@ pub fn parse_replay_args(args: &[String]) -> Result<ReplayArgs, String> {
         (None, None) => None,
         _ => return Err(format!("--store and --store-from go together. {USAGE_REPLAY}")),
     };
-    Ok(ReplayArgs { save, frame, loops, out, census, a7, store_input, store })
+    if shared.is_some() && store.is_some() || keys.is_some() && shared.is_none() {
+        return Err(format!("--shared replaces --store/--store-from, and --keys goes with --shared. {USAGE_REPLAY}"));
+    }
+    Ok(ReplayArgs { save, frame, loops, out, census, a7, store_input, store, shared, keys })
 }
 
 /// What one run of a frame made.
@@ -234,10 +244,23 @@ fn replay(a: &ReplayArgs) -> Result<(), String> {
     // The native store of the saved frame, if its folders exist (else every draw is `store_miss`, named).
     // (The census and the store input map the frame themselves and need it untouched: they run without draws.)
     let draws = a.store_input.is_none() && !a.census;
-    let folders = a.store.clone().or_else(|| super::savedstore::default_folders(&a.save)).filter(|_| draws);
-    let shaders = match &folders {
-        Some((store, input)) => Some(Arc::new(super::savedstore::SavedStore::open(store, input)?)),
-        None => None,
+    let folders = a.store.clone().or_else(|| super::savedstore::default_folders(&a.save)).filter(|_| draws && a.shared.is_none());
+    let shared = match (&a.shared, draws) {
+        (Some(root), true) => {
+            let name = a.keys.clone().or_else(|| a.save.file_name().and_then(|n| n.to_str()).map(str::to_owned)).ok_or("the save has no name")?;
+            let root = if root == "auto" {
+                super::savedstore::shared_folders(&a.save).map(|(root, _)| root).ok_or("no shared store with a key list for this save")?
+            } else {
+                PathBuf::from(root)
+            };
+            Some((root, name))
+        }
+        _ => None,
+    };
+    let shaders = match (&folders, &shared) {
+        (Some((store, input)), _) => Some(Arc::new(super::savedstore::SavedStore::open(store, input)?)),
+        (None, Some((root, name))) => Some(Arc::new(super::savedstore::SavedStore::open_shared(root, name)?)),
+        (None, None) => None,
     };
     for &i in &frames {
         let run = run_frame(&host, i, a.loops)?;
@@ -254,7 +277,7 @@ fn replay(a: &ReplayArgs) -> Result<(), String> {
             }
             host.mirror_into_process();
             consumers.images = Box::new(super::images::NativeImages::new());
-            consumers.draw = Box::new(super::draw::DrawLane::live().map_err(|e| format!("draw lane: {e}"))?);
+            consumers.draw = Box::new(if shared.is_some() { super::draw::DrawLane::live_shared() } else { super::draw::DrawLane::live() }.map_err(|e| format!("draw lane: {e}"))?);
             if let Some(s) = &shaders {
                 consumers.shaders = Box::new(s.clone());
                 consumers.dispatch = Box::new(super::compute::SeamCompute::on_device(s.clone()));
@@ -533,7 +556,7 @@ mod tests {
     fn replay_args() {
         let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
         let a = parse_replay_args(&s(&["save", "--frame", "2", "--loop", "50", "--out", "o"])).unwrap();
-        assert_eq!(a, ReplayArgs { save: "save".into(), frame: Some(2), loops: 50, out: "o".into(), census: false, a7: None, store_input: None, store: None });
+        assert_eq!(a, ReplayArgs { save: "save".into(), frame: Some(2), loops: 50, out: "o".into(), census: false, a7: None, store_input: None, store: None, shared: None, keys: None });
         let a = parse_replay_args(&s(&["save"])).unwrap();
         assert_eq!((a.frame, a.loops), (None, 0));
         let a = parse_replay_args(&s(&["save", "--census", "--a7", "x"])).unwrap();
@@ -542,6 +565,10 @@ mod tests {
         assert!(parse_replay_args(&s(&["save", "--frame"])).is_err());
         assert!(parse_replay_args(&s(&["save", "--frame", "x"])).is_err());
         assert!(parse_replay_args(&s(&["save", "--what"])).is_err());
+        let a = parse_replay_args(&s(&["save", "--shared", "auto", "--keys", "k"])).unwrap();
+        assert_eq!((a.shared.as_deref(), a.keys.as_deref()), (Some("auto"), Some("k")));
+        assert!(parse_replay_args(&s(&["save", "--keys", "k"])).is_err());
+        assert!(parse_replay_args(&s(&["save", "--shared", "auto", "--store", "a", "--store-from", "b"])).is_err());
     }
 
     #[test]

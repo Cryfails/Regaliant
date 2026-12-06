@@ -1,0 +1,283 @@
+//! `--native-objects shared <input> <shared-root> <save-name>`: builds a capture input's programs into the shared
+//! store (`shared`), once per key.
+//!
+//! Each program of the input is made canonical (`tool::canonical_program`) and keyed (`SharedKey::of`). A key whose
+//! entry or refusal is already in the store is `have`: nothing is compiled for it (its record facts are compared, a
+//! difference is a named conflict). Any other key is compiled into `tmp/` and committed by one create-only rename
+//! (`shared::publish_entry`), so any number of builds may run at once and the first to commit a key wins; a build
+//! that disagrees with the winner is a conflict, never an overwrite. The build's deterministic refusals are stored
+//! as refusals (`refused/<K>.txt`); a Vulkan, I/O or driver error is reported and never stored.
+//!
+//! The save's key list (`saves/<name>.keys`) is written last: the keys this save uses, whatever became of them. The
+//! whole-store `complete.txt` and `driver-key.txt` of `ready` are not used: completeness is per entry.
+
+use super::shared::{self, Added, KeyList, Kind, SharedKey, SharedRoot};
+use super::tool::{self, Folder};
+use super::vulkan::Identity;
+use super::{Manifest, PairRow, Program, atomic_write};
+use crate::gpu::native_pass::direct::device::Device;
+use crate::gpu::vk as runtime_vk;
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::Path;
+use std::time::Instant;
+
+/// What a build did, by the plan's row.
+#[derive(Default)]
+struct Tally {
+    added: u32,
+    have: u32,
+    refused: u32,
+    conflicts: u32,
+    /// Keys that failed for a reason that is never stored (Vulkan, I/O, the driver).
+    errors: u32,
+    by_name: BTreeMap<String, u32>,
+}
+
+impl Tally {
+    fn refuse(&mut self, name: &str) {
+        self.refused += 1;
+        *self.by_name.entry(name.to_owned()).or_default() += 1;
+    }
+
+    fn row(&self, label: &str) -> String {
+        let names: Vec<String> = self.by_name.iter().map(|(name, n)| format!("{name}={n}")).collect();
+        format!("A7 {label} added={} have={} refused={} conflicts={} errors={} refusals=[{}]",
+            self.added, self.have, self.refused, self.conflicts, self.errors, names.join(","))
+    }
+}
+
+/// The deterministic refusals the build stores: a row of the build's own refusal lines.
+fn deterministic(lines: &[String]) -> bool {
+    lines.iter().any(|line| line.starts_with("A7 SOURCE_REFUSED ") || line.starts_with("A7 STORE_RECIPE_REFUSED "))
+}
+
+pub(super) fn run(c: &runtime_vk::Ctx, d: &Device, identity: &Identity, input: &Path, root: &Path, name: &str) -> Result<(), String> {
+    let root = shared::check_location(root)?;
+    let start = Instant::now();
+    let shared = SharedRoot::open(&root, identity, true)?;
+    let mut list = KeyList::read(&root, name)?;
+    let (graphics, keyed) = graphics_keys(&shared, input)?;
+    let mut tally = graphics;
+    list.graphics.extend(keyed.keys().copied());
+    let mut compiled = 0u32;
+    let mut compile_us = 0u128;
+    for (&k, (row, canon)) in &keyed {
+        if shared.has_entry(k) {
+            tally.have += 1;
+            if let Some(field) = shared::record_difference(&shared, k, canon)? {
+                shared::note_record_conflict(&shared, k, field)?;
+                tally.conflicts += 1;
+            }
+            continue;
+        }
+        if shared.has_refusal(k) {
+            tally.have += 1;
+            continue;
+        }
+        let begun = Instant::now();
+        let stage = shared.new_stage(k)?;
+        let folder = Folder { dir: stage.clone(), identity: shared.identity().to_owned() };
+        let mut refusals = Vec::new();
+        let built = (|| -> Result<(), String> {
+            atomic_write(&stage.join("record.a7p"), &canon.encode()?).map_err(|e| e.to_string())?;
+            let row = PairRow { id: k, ..row.clone() };
+            tool::compile_sink(c, d, &folder, &[(row, canon.clone())], false, &mut |_| {}, &mut |line| refusals.push(line.to_owned()), &|_| k)?;
+            // The entry is the key's files only; the per-save tool's marker of the driver is not part of it.
+            let _ = fs::remove_file(stage.join("identity.txt"));
+            Ok(())
+        })();
+        compiled += 1;
+        compile_us += begun.elapsed().as_micros();
+        match built {
+            Ok(()) => match shared::publish_entry(&shared, k, &stage, Kind::Graphics) {
+                Ok(Added::New) => tally.added += 1,
+                Ok(Added::Already) => tally.have += 1,
+                Err(e) if e == shared::STORE_KEY_CONFLICT => tally.conflicts += 1,
+                Err(e) => {
+                    eprintln!("A7 SHARED_ERROR key={k:016x} {e}");
+                    tally.errors += 1;
+                }
+            },
+            Err(why) => {
+                let _ = fs::remove_dir_all(&stage);
+                if deterministic(&refusals) {
+                    for line in &refusals {
+                        eprintln!("{line}");
+                    }
+                    let reason = tool_refusal_name(canon);
+                    match shared::publish_refusal(&shared, k, reason) {
+                        Ok(Added::New) => tally.refuse(reason),
+                        Ok(Added::Already) => tally.have += 1,
+                        Err(e) if e == shared::STORE_KEY_CONFLICT => tally.conflicts += 1,
+                        Err(e) => {
+                            eprintln!("A7 SHARED_ERROR key={k:016x} {e}");
+                            tally.errors += 1;
+                        }
+                    }
+                } else {
+                    eprintln!("A7 SHARED_ERROR key={k:016x} {why}");
+                    tally.errors += 1;
+                    list.graphics.remove(&k);
+                }
+            }
+        }
+    }
+    println!("{}", tally.row("SHARED"));
+    println!("A7 SHARED_PAIRS keys={} compiled={compiled} compile_us={compile_us}", keyed.len());
+
+    let mut cs = Tally::default();
+    compute_entries(c, d, &shared, input, &mut list, &mut cs)?;
+    println!("{}", cs.row("SHARED_COMPUTE"));
+
+    list.write(&root, name)?;
+    let (entries, refusals) = shared.counts();
+    println!("A7 SHARED_STORE entries={entries} refused={refusals} conflict_keys={} tmp_left={} keys_graphics={} keys_compute={} seconds={:.3}",
+        shared.conflict_keys()?.len(), shared.stage_leftovers(), list.graphics.len(), list.compute.len(), start.elapsed().as_secs_f64());
+    // A build that could not finish a key for a reason that is not the key's own (a conflict is the store's to report) fails.
+    if tally.errors + cs.errors != 0 {
+        return Err(format!("A7 SHARED errors={}", tally.errors + cs.errors));
+    }
+    Ok(())
+}
+
+/// The refusal the per-save loader gives a program whose build left no files.
+fn tool_refusal_name(canon: &Program) -> &'static str {
+    super::startup::missing_recipe_name(canon)
+}
+
+/// The input's programs, canonical and keyed: one (row, record) per key. Programs refused before a key exists are
+/// counted by the name the per-save loader gives them (they have no key; a lookup computes the same name).
+fn graphics_keys(shared: &SharedRoot, input: &Path) -> Result<(Tally, BTreeMap<u64, (PairRow, Program)>), String> {
+    let manifest = Manifest::read(input)?;
+    let extra = Manifest::read_misses(input)?;
+    let mut by_capture = BTreeMap::<u64, Vec<&PairRow>>::new();
+    for rows in manifest.pairs.values().chain(extra.pairs.values()) {
+        for row in rows {
+            by_capture.entry(row.id).or_default().push(row);
+        }
+    }
+    let mut tally = Tally::default();
+    let mut keyed = BTreeMap::<u64, (PairRow, Program)>::new();
+    let mut unread = 0u32;
+    for (captured, rows) in by_capture {
+        let raw = match Program::read(input, captured) {
+            Ok(raw) => raw,
+            Err(why) => {
+                // A record made under another translator (`translator source hash differs`) is walked again with the from-save tool.
+                eprintln!("A7 PROGRAM_UNREAD prog={captured:016x} reason={why}");
+                unread += 1;
+                continue;
+            }
+        };
+        if rows.iter().any(|row| tool::validate_row(&raw, row).is_err()) {
+            eprintln!("A7 PROGRAM_REFUSED prog={captured:016x} reason=annotation_differs");
+            tally.refuse("annotation_differs");
+            continue;
+        }
+        let row = rows[0].clone();
+        let canon = match tool::canonical_program(raw) {
+            Ok(canon) => canon,
+            Err(reason) => {
+                eprintln!("A7 PROGRAM_REFUSED prog={captured:016x} reason={reason}");
+                tally.refuse(if reason == tool::PIXEL_INPUT_CONTROL { tool::PIXEL_INPUT_CONTROL } else { "annotation_differs" });
+                continue;
+            }
+        };
+        let key = match SharedKey::of(&canon) {
+            Ok(key) => key.0,
+            Err(reason) => {
+                eprintln!("A7 PROGRAM_REFUSED prog={captured:016x} reason={reason}");
+                tally.refuse(shared::intern(&reason));
+                continue;
+            }
+        };
+        match keyed.get(&key) {
+            // The same key from another record of this input: it must agree in the facts the key leaves out.
+            Some((_, first)) => {
+                let bits = |p: &Program| {
+                    let mut out = Vec::new();
+                    p.vs.encode_write_bits(&mut out);
+                    if let Some(ps) = &p.ps { ps.encode_write_bits(&mut out); }
+                    out
+                };
+                if bits(first) != bits(&canon) {
+                    shared::note_record_conflict(shared, key, "write_bits")?;
+                    tally.conflicts += 1;
+                }
+            }
+            None => {
+                keyed.insert(key, (row, canon));
+            }
+        }
+    }
+    println!("A7 SHARED_INPUT programs={} keys={} unread={unread} unkeyed_refused={}", keyed_programs(&manifest, &extra), keyed.len(), tally.refused);
+    if unread != 0 {
+        return Err(format!("A7 SHARED_INPUT unread={unread} (a record made under another translator is walked again first)"));
+    }
+    Ok((tally, keyed))
+}
+
+fn keyed_programs(manifest: &Manifest, extra: &Manifest) -> usize {
+    let mut ids = std::collections::BTreeSet::new();
+    for rows in manifest.pairs.values().chain(extra.pairs.values()) {
+        ids.extend(rows.iter().map(|row| row.id));
+    }
+    ids.len()
+}
+
+/// The input's compute shapes: each lowered program is keyed by its own id (a content id), built into a stage
+/// and committed like a graphics entry. A shape the lowering refuses has no program and no key: counted by name.
+fn compute_entries(
+    c: &runtime_vk::Ctx, d: &Device, shared: &SharedRoot, input: &Path, list: &mut KeyList, tally: &mut Tally,
+) -> Result<(), String> {
+    use super::computevk;
+    let mut seen = std::collections::BTreeSet::new();
+    for shape in super::compute::read_shapes(input)? {
+        let lowered = match shape.lower() {
+            Ok(lowered) => lowered,
+            Err(refusal) => {
+                tally.refuse(&refusal.name);
+                continue;
+            }
+        };
+        let k = lowered.program.id();
+        if !seen.insert(k) {
+            continue;
+        }
+        list.compute.insert(k);
+        if shared.has_entry(k) {
+            tally.have += 1;
+            continue;
+        }
+        let stage = shared.new_stage(k)?;
+        let folder = Folder { dir: stage.clone(), identity: shared.identity().to_owned() };
+        let built = lowered.program.encode()
+            .and_then(|record| atomic_write(&stage.join(format!("{k:016x}.a7cp")), &record).map_err(|e| e.to_string()))
+            .map_err(|e| e.to_string());
+        let built = match built {
+            Ok(()) => computevk::make_binary(c, d, &folder, &lowered).map(|_| ()).map_err(|r| format!("{} {}", r.name, r.detail)),
+            Err(e) => Err(e),
+        };
+        match built {
+            Ok(()) => match shared::publish_entry(shared, k, &stage, Kind::Compute) {
+                Ok(Added::New) => tally.added += 1,
+                Ok(Added::Already) => tally.have += 1,
+                Err(e) if e == shared::STORE_KEY_CONFLICT => tally.conflicts += 1,
+                Err(e) => {
+                    eprintln!("A7 SHARED_ERROR compute key={k:016x} {e}");
+                    tally.errors += 1;
+                    list.compute.remove(&k);
+                }
+            },
+            Err(why) => {
+                // A driver or layout failure is not stored: the key is not listed, and the next build tries again.
+                let _ = fs::remove_dir_all(&stage);
+                eprintln!("A7 SHARED_ERROR compute key={k:016x} {why}");
+                tally.errors += 1;
+                list.compute.remove(&k);
+            }
+        }
+    }
+    Ok(())
+}

@@ -26,7 +26,7 @@ use rdna::analysis::ResKind;
 use rdna::translate::{self as tr, BindingKind, ResSpec, Spec, Stage};
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 const CAPTURE_MAGIC: &[u8; 8] = b"DSA7CC02";
 const PROGRAM_MAGIC: &[u8; 8] = b"DSA7CP02";
@@ -917,16 +917,21 @@ impl ComputeSlotSource for ComputeIndex {
 /// differs are counted by name and left out.
 pub(crate) fn load_programs(store: &Path) -> Result<(Vec<Lowered>, Census), String> {
     let dir = child(store, "compute")?;
-    let mut loaded = Vec::new();
-    let mut census = Census::default();
     let entries = match std::fs::read_dir(&dir) {
         Ok(entries) => entries,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((loaded, census)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((Vec::new(), Census::default())),
         Err(e) => return Err(e.to_string()),
     };
     let mut paths: Vec<_> = entries.filter_map(Result::ok).map(|e| e.path())
         .filter(|p| p.extension().is_some_and(|e| e == "a7cp")).collect();
     paths.sort();
+    load_programs_at(paths)
+}
+
+/// `load_programs` over the record files named (the shared store's entries).
+pub(crate) fn load_programs_at(paths: Vec<PathBuf>) -> Result<(Vec<Lowered>, Census), String> {
+    let mut loaded = Vec::new();
+    let mut census = Census::default();
     for path in paths.into_iter().take(MAX_COMPUTE_PROGRAMS + 1) {
         if loaded.len() == MAX_COMPUTE_PROGRAMS {
             census.note(&Err(Refusal::new("compute_bound")));

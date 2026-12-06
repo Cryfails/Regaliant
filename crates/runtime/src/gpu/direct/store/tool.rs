@@ -27,6 +27,8 @@ pub(crate) struct Request {
     prepare: bool,
     /// `compute`: build the compute shapes of the input's `compute` folder (`computevk::build`) and prove them.
     compute: bool,
+    /// `shared`: build the input's programs into the shared store (`sharedtool`), listing them under this save name.
+    shared: Option<String>,
     input: PathBuf,
     store: PathBuf,
     family: Family,
@@ -34,19 +36,21 @@ pub(crate) struct Request {
 
 impl Request {
     pub(crate) fn parse(args: &mut impl Iterator<Item = String>) -> Result<Self, String> {
-        let usage = "usage: --native-objects build|reload <input> <store> <family> | prepare <input> <store> | compute <input> <store>";
-        let (build, prepare, compute) = match args.next().as_deref() {
-            Some("build") => (true, false, false),
-            Some("reload") => (false, false, false),
-            Some("prepare") => (false, true, false),
-            Some("compute") => (false, false, true),
+        let usage = "usage: --native-objects build|reload <input> <store> <family> | prepare <input> <store> | compute <input> <store> | shared <input> <shared-root> <save-name>";
+        let (build, prepare, compute, shared) = match args.next().as_deref() {
+            Some("build") => (true, false, false, false),
+            Some("reload") => (false, false, false, false),
+            Some("prepare") => (false, true, false, false),
+            Some("compute") => (false, false, true, false),
+            Some("shared") => (false, false, false, true),
             _ => return Err(usage.into()),
         };
         let input = args.next().filter(|p| !p.is_empty() && !p.starts_with("--")).ok_or(usage)?.into();
         let store = args.next().filter(|p| !p.is_empty() && !p.starts_with("--")).ok_or(usage)?.into();
-        // The prepare verb covers every family of the capture, so it takes none.
-        let family = if prepare || compute { Family(0, 0) } else { args.next().ok_or(usage)?.parse()? };
-        Ok(Self { build, prepare, compute, input, store, family })
+        // The prepare verb covers every family of the capture, so it takes none; the shared verb takes a save name instead.
+        let name = if shared { Some(args.next().filter(|n| !n.is_empty() && !n.starts_with("--")).ok_or(usage)?) } else { None };
+        let family = if prepare || compute || shared { Family(0, 0) } else { args.next().ok_or(usage)?.parse()? };
+        Ok(Self { build, prepare, compute, shared: name, input, store, family })
     }
 }
 
@@ -95,7 +99,7 @@ impl Folder {
         child(&self.dir, format!("{id:016x}-{stage}-{driver:016x}.bin"))
     }
 
-    fn module_path(&self, id: u64, stage: &str) -> Result<PathBuf, String> {
+    pub(super) fn module_path(&self, id: u64, stage: &str) -> Result<PathBuf, String> {
         let driver = checksum(self.identity.as_bytes());
         child(&self.dir, format!("{id:016x}-{stage}-{driver:016x}.spv"))
     }
@@ -639,14 +643,15 @@ fn compile(
     c: &runtime_vk::Ctx, d: &Device, folder: &Folder,
     programs: &[(PairRow, Program)], measure: bool,
 ) -> Result<(), String> {
-    compile_sink(c, d, folder, programs, measure, &mut |line| println!("{line}"), &mut |line| eprintln!("{line}"))
+    compile_sink(c, d, folder, programs, measure, &mut |line| println!("{line}"), &mut |line| eprintln!("{line}"), &Program::id)
 }
 
-/// `compile` with its rows sent to the caller: `out` for the build rows, `err` for the refusals.
+/// `compile` with its rows sent to the caller: `out` for the build rows, `err` for the refusals. `id_of` names
+/// each program's files (the record id; the shared store names them by its key).
 pub(super) fn compile_sink(
     c: &runtime_vk::Ctx, d: &Device, folder: &Folder,
     programs: &[(PairRow, Program)], measure: bool,
-    out: &mut dyn FnMut(&str), err: &mut dyn FnMut(&str),
+    out: &mut dyn FnMut(&str), err: &mut dyn FnMut(&str), id_of: &dyn Fn(&Program) -> u64,
 ) -> Result<(), String> {
     let mut first = |source: &Sources, program: &Program, modules: Modules| {
         let id = program.id();
@@ -658,7 +663,7 @@ pub(super) fn compile_sink(
     let mut again = |source: &Sources, program: &Program| {
         source.create(c, d, program, Headers::new(c, program, source.modules())).map(|(_, create_us)| create_us)
     };
-    compile_with(folder, programs, measure, out, err, &mut first, &mut again)
+    compile_with(folder, programs, measure, out, err, &mut first, &mut again, id_of)
 }
 
 /// The compile pass with the two device calls handed in: `create` makes a pair's objects from its SPIR-V
@@ -669,6 +674,7 @@ pub(super) fn compile_with(
     out: &mut dyn FnMut(&str), err: &mut dyn FnMut(&str),
     create: &mut dyn FnMut(&Sources, &Program, Modules) -> Result<(Headers, Binaries, u128), String>,
     recreate: &mut dyn FnMut(&Sources, &Program) -> Result<u128, vk::Result>,
+    id_of: &dyn Fn(&Program) -> u64,
 ) -> Result<(), String> {
     let sources = check_sources(programs, |line| out(line), |line| err(line))?;
     // From the first write on, no completion record may claim this folder is whole.
@@ -679,7 +685,7 @@ pub(super) fn compile_with(
     let mut nonce_total = 0;
     let mut sizes = Vec::with_capacity(programs.len());
     for ((row, program), source) in programs.iter().zip(&sources) {
-        let id = program.id();
+        let id = id_of(program);
         let modules = source.modules();
         out(&format!("A7 STORE_INDEX capture={:016x} prog={id:016x} store_ids={}", row.id, super::native::encode(&program.store_ids)));
         if let Some(ps) = &program.ps {
@@ -813,7 +819,7 @@ impl super::ready::Backend for VkBackend<'_> {
         let echo = self.echo;
         compile_sink(
             self.c, self.d, self.folder, std::slice::from_ref(&entry.pair), super::ready::PREPARE_MEASURE,
-            &mut |line| if echo { println!("{line}") }, &mut |line| if echo { eprintln!("{line}") },
+            &mut |line| if echo { println!("{line}") }, &mut |line| if echo { eprintln!("{line}") }, &Program::id,
         )
     }
 
@@ -923,6 +929,9 @@ fn run(request: Request, protected: &Path, default_store: &Path) -> Result<(), S
         let id = Identity::query(c);
         println!("A7 DRIVER uuid={} version={} vendor={:x} device={:x} driver_version={:x} driver_id={}",
             id.uuid_hex(), id.binary_version, id.vendor, id.device, id.driver_version, id.driver_id);
+        if let Some(name) = &request.shared {
+            return super::sharedtool::run(c, d, &id, &input, &store, name);
+        }
         let folder = Folder::new(&store, &id)?;
         if request.compute {
             return compute_verb(c, d, &folder, &input, &store);
@@ -1121,7 +1130,7 @@ mod tests {
             let head = BinaryHeader { stage: 1, next_stage: 0, spirv_hash: 8, bindings_hash: 9, subgroup_size: 32, ps_facts: PsFacts::default() };
             compile_with(&folder, &programs, measure, &mut |line| rows.push(line.to_owned()), &mut |_| {},
                 &mut |_, _, _| { first.set(first.get() + 1); Ok((Headers { vs: head, fs: None }, binary(7), 5)) },
-                &mut |_, _| { again.set(again.get() + 1); Ok(3) })
+                &mut |_, _| { again.set(again.get() + 1); Ok(3) }, &Program::id)
         };
         // The prepare flow's setting: one SPIR-V object set per program, no nonce pass, no cold-timing rows.
         compile(super::super::ready::PREPARE_MEASURE).unwrap();
@@ -1145,7 +1154,7 @@ mod tests {
         let (row, mut program) = buildable();
         program.vs.spirv_hash ^= 1;
         let result = compile_with(&folder, &[(row, program)], false, &mut |_| {}, &mut |_| {},
-            &mut |_, _, _| panic!("created"), &mut |_, _| panic!("recreated"));
+            &mut |_, _, _| panic!("created"), &mut |_, _| panic!("recreated"), &Program::id);
         assert!(result.is_err());
         assert!(record.exists(), "nothing was written, so the record still tells the truth");
     }
@@ -1160,6 +1169,12 @@ mod tests {
         assert!(parse(&["reload", "in", "out"]).is_err());
         let request = parse(&["build", "in", "out", "0x1:2"]).ok().unwrap();
         assert!(request.build && !request.prepare);
+        // The shared verb takes an input, the shared root and a save name, and no family.
+        let request = parse(&["shared", "in", "root", "title-1"]).ok().unwrap();
+        assert_eq!(request.shared.as_deref(), Some("title-1"));
+        assert!(!request.build && !request.prepare && !request.compute);
+        assert!(parse(&["shared", "in", "root"]).is_err());
+        assert!(parse(&["shared", "in", "root", ""]).is_err());
     }
 
     #[test]
@@ -1921,7 +1936,7 @@ mod tests {
         assert!(!output.exists(), "use a fresh B005 store folder");
         let reference_before = existing(&reference);
         for build in [true, false] {
-            run(Request { build, prepare: false, compute: false, input: input.clone(), store: output.clone(), family }, &cache, &cache).unwrap();
+            run(Request { build, prepare: false, compute: false, shared: None, input: input.clone(), store: output.clone(), family }, &cache, &cache).unwrap();
         }
 
         let identity = Identity::query(runtime_vk::ctx());

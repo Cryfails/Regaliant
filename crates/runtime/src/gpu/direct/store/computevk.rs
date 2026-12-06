@@ -172,7 +172,7 @@ fn words_as_bytes(words: &[u32]) -> &[u8] {
 
 /// Saves `lowered`'s driver binary under the card's folder and proves it by reading it back and having the
 /// driver create the object from it. Returns the microseconds the first creation took.
-fn make_binary(c: &runtime_vk::Ctx, d: &Device, folder: &Folder, lowered: &Lowered) -> Result<u128, Refusal> {
+pub(super) fn make_binary(c: &runtime_vk::Ctx, d: &Device, folder: &Folder, lowered: &Lowered) -> Result<u128, Refusal> {
     let program = &lowered.program;
     let start = Instant::now();
     let object = create(c, d, program, vk::ShaderCodeTypeEXT::SPIRV, words_as_bytes(&lowered.spirv))?;
@@ -250,12 +250,34 @@ pub(crate) struct LoadReport {
 /// binaries read and checked, the objects created and given to the index.
 pub(crate) fn load(c: &runtime_vk::Ctx, d: &Device, folder: &Folder, store: &Path) -> Result<(ComputeIndex, LoadReport), String> {
     let (programs, census) = compute::load_programs(store)?;
+    load_with(c, d, programs, census, &|_| Ok(Folder { dir: folder.dir.clone(), identity: folder.identity.clone() }))
+}
+
+/// The shared store's compute programs for the keys of a save: each entry's record and binary sit in a folder
+/// of their own (`entries/<K>`), so the folder of a program is asked for by its id.
+pub(super) fn load_shared(
+    c: &runtime_vk::Ctx, d: &Device, root: &super::shared::SharedRoot, keys: &BTreeSet<u64>,
+) -> Result<(ComputeIndex, LoadReport), String> {
+    let mut paths = Vec::new();
+    for &k in keys {
+        if root.has_entry(k) {
+            paths.push(super::child(&root.entry_dir(k)?, format!("{k:016x}.a7cp"))?);
+        }
+    }
+    let (programs, census) = compute::load_programs_at(paths)?;
+    load_with(c, d, programs, census, &|id| root.entry_folder(id))
+}
+
+fn load_with(
+    c: &runtime_vk::Ctx, d: &Device, programs: Vec<Lowered>, census: Census, folder_of: &dyn Fn(u64) -> Result<Folder, String>,
+) -> Result<(ComputeIndex, LoadReport), String> {
     let mut report = LoadReport { census, ..Default::default() };
     let mut index = ComputeIndex::new();
     for lowered in &programs {
         let program = &lowered.program;
         let start = Instant::now();
-        match reload(c, d, folder, program) {
+        let folder = folder_of(program.id())?;
+        match reload(c, d, &folder, program) {
             Ok(object) => {
                 report.create_us += start.elapsed().as_micros();
                 match index.insert(program, &lowered.resources).and_then(|()| index.set_recipe(program.id(), &lowered.recipe).map_err(String::from)) {

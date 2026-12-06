@@ -281,6 +281,8 @@ struct Rig {
     store: Store,
     /// What the walk's book says was skipped.
     unrun: Unrun,
+    /// Draw through the live context (no unrun book) instead of the replay's.
+    live: bool,
     /// The vertex stage's start-instance slot the fake stages report.
     instance: Rc<Cell<Instance>>,
     /// What the recorder's `would_barrier` answers.
@@ -313,6 +315,7 @@ fn rig() -> Rig {
         imgs: Imgs { log, fail_texture: None, depth_words: Vec::new(), writes: Vec::new(), start: Vec::new(), unproven: Vec::new() },
         store: Store(Ok(program(vec![], true))),
         unrun: Unrun::default(),
+        live: false,
         instance,
         barrier,
         indirect,
@@ -340,7 +343,8 @@ impl Rig {
             num_instances: instances,
             predicated,
         };
-        let mut cx = Ctx { io: Io { arena: &self.arena, rec: &mut self.rec, holes: &mut self.holes }, images: &mut self.imgs, shaders: &self.store, unrun: &mut self.unrun };
+        let io = Io { arena: &self.arena, rec: &mut self.rec, holes: &mut self.holes };
+        let mut cx = if self.live { Ctx::live(io, &mut self.imgs, &self.store) } else { Ctx::replay(io, &mut self.imgs, &self.store, &mut self.unrun) };
         self.lane.draw(&at, &c, &mut cx)
     }
 
@@ -349,7 +353,7 @@ impl Rig {
     }
 
     fn close(&mut self) {
-        let mut cx = Ctx { io: Io { arena: &self.arena, rec: &mut self.rec, holes: &mut self.holes }, images: &mut self.imgs, shaders: &self.store, unrun: &mut self.unrun };
+        let mut cx = Ctx::replay(Io { arena: &self.arena, rec: &mut self.rec, holes: &mut self.holes }, &mut self.imgs, &self.store, &mut self.unrun);
         self.lane.close(&mut cx);
     }
 
@@ -744,7 +748,7 @@ fn a_stage_with_a_loop_takes_a_zeroed_slot_of_the_lanes_watchdog_buffer_for_each
     bytes[at + 4..at + 8].copy_from_slice(&0x89be_d400u32.to_le_bytes());
     bytes[at + 8..at + 12].copy_from_slice(&0x10u32.to_le_bytes());
     r.rec.readback = Some(bytes);
-    let mut cx = Ctx { io: Io { arena: &r.arena, rec: &mut r.rec, holes: &mut r.holes }, images: &mut r.imgs, shaders: &r.store, unrun: &mut r.unrun };
+    let mut cx = Ctx::replay(Io { arena: &r.arena, rec: &mut r.rec, holes: &mut r.holes }, &mut r.imgs, &r.store, &mut r.unrun);
     r.lane.frame_end(&mut cx);
     let holes: Vec<String> = r.holes.0.iter().map(|h| h.to_string()).collect();
     assert_eq!(holes, ["hole loop_watchdog_stopped 0x1089bed400 q0 #3"]);
@@ -757,7 +761,7 @@ fn a_frame_with_no_loop_has_no_watchdog_buffer_use_and_no_readback() {
     assert_eq!(r.auto(&regs_with(0x10d0980000)), Verdict::Done);
     let log = r.take();
     assert!(!log.iter().any(|l| l.starts_with("fill ") || l.contains("Write")), "{log:?}");
-    let mut cx = Ctx { io: Io { arena: &r.arena, rec: &mut r.rec, holes: &mut r.holes }, images: &mut r.imgs, shaders: &r.store, unrun: &mut r.unrun };
+    let mut cx = Ctx::replay(Io { arena: &r.arena, rec: &mut r.rec, holes: &mut r.holes }, &mut r.imgs, &r.store, &mut r.unrun);
     r.lane.frame_end(&mut cx);
     assert!(r.holes.0.is_empty());
 }
@@ -777,7 +781,7 @@ fn a_watchdog_binding_the_store_did_not_name_is_store_bindings_differ_and_a_read
     r.store = Store(Ok(Arc::new(p)));
     assert_eq!(r.auto(&regs_with(0x10d0980000)), Verdict::Done);
     // No read back possible (the fake's default): the frame names it.
-    let mut cx = Ctx { io: Io { arena: &r.arena, rec: &mut r.rec, holes: &mut r.holes }, images: &mut r.imgs, shaders: &r.store, unrun: &mut r.unrun };
+    let mut cx = Ctx::replay(Io { arena: &r.arena, rec: &mut r.rec, holes: &mut r.holes }, &mut r.imgs, &r.store, &mut r.unrun);
     r.lane.frame_end(&mut cx);
     assert_eq!(r.holes.0.last().map(|h| h.name.as_str()), Some("loop_watchdog_unread"));
 }
@@ -1719,6 +1723,30 @@ fn an_unknown_writer_refuses_every_draw_after_it_and_the_refusal_keeps_the_names
     let mut r = indexed_rig();
     r.unrun.raise("test");
     assert_eq!(r.offset2(&index_regs(1), 64, 0, 6), Verdict::Skip(refusal::UNRUN_WRITER_READ));
+}
+
+#[test]
+fn a_live_context_keeps_no_book_and_a_draw_after_a_skipped_writer_is_not_checked() {
+    let regs = index_regs(1);
+    // The replay's answers, on the same book: an unknown writer refuses the direct draw and the indirect draw's arguments.
+    let mut r = indexed_rig();
+    r.unrun.raise("test");
+    assert_eq!(r.auto(&regs_with(0x10d0980000)), Verdict::Skip(refusal::UNRUN_WRITER_READ));
+    assert_eq!(r.indexed_indirect(&regs, 0x40), Verdict::SkipDetail(refusal::INDIRECT_ARGS_UNRUN_WRITER, 1));
+    // The live context over the same book: nothing is looked at, so both draws run.
+    let mut r = indexed_rig();
+    r.live = true;
+    r.unrun.raise("test");
+    r.unrun.note(GuestRange { base: 0x10_0100, len: 0x40 });
+    r.unrun.ranges.add(ARGS_AT, ARGS_AT + 0x100);
+    assert_eq!(r.auto(&regs_with(0x10d0980000)), Verdict::Done);
+    assert_eq!(r.indexed_indirect(&regs, 0x40), Verdict::Done);
+    // A draw skipped through the live context adds nothing to the book.
+    let mut r = indexed_rig();
+    r.live = true;
+    r.store = Store(Err(hole::STORE_MISS));
+    assert_eq!(r.auto(&regs_with(0x10d0980000)), Verdict::Skip(hole::STORE_MISS));
+    assert_eq!((r.unrun.unknown, r.unrun.ranges.len(), r.unrun.images.len()), (0, 0, 0));
 }
 
 #[test]

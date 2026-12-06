@@ -854,6 +854,8 @@ mod seam_consumer {
         holes: HoleList,
         images: Imgs,
         unrun: crate::gpu::native_frame::issue::seam::Unrun,
+        /// Dispatch through the live context (no unrun book) instead of the replay's.
+        live: bool,
     }
 
     fn slot(res: u32, binding: u32, spec: ResSpec) -> ResSlot {
@@ -873,7 +875,7 @@ mod seam_consumer {
         store.0.insert(hash_of(&WRITER), program(vec![buffer(0, true)]));
         slots.0.insert(hash_of(&WRITER), ComputeSlots { sgpr: 0, res: vec![slot(0, 1, raw_buffer())], watchdog: None, bindings: 2 });
         let c = SeamCompute::new(Arc::new(slots), Box::new(FakeGpu(gpu.clone())));
-        Rig { c, gpu, store, arena: memory(holes), rec: LogRec::default(), holes: HoleList::default(), images: Imgs::default(), unrun: Default::default() }
+        Rig { c, gpu, store, arena: memory(holes), rec: LogRec::default(), holes: HoleList::default(), images: Imgs::default(), unrun: Default::default(), live: false }
     }
 
     impl Rig {
@@ -882,12 +884,13 @@ mod seam_consumer {
         }
 
         fn dispatch_at(&mut self, at: &At, d: &DispatchPacket, program: u64, regs: &Regs) -> Verdict {
-            let mut cx = Ctx { io: Io { arena: &self.arena, rec: &mut self.rec, holes: &mut self.holes }, images: &mut self.images, shaders: &self.store, unrun: &mut self.unrun };
+            let io = Io { arena: &self.arena, rec: &mut self.rec, holes: &mut self.holes };
+            let mut cx = if self.live { Ctx::live(io, &mut self.images, &self.store) } else { Ctx::replay(io, &mut self.images, &self.store, &mut self.unrun) };
             self.c.dispatch(at, d, program, regs, &mut cx)
         }
 
         fn frame_end(&mut self) {
-            let mut cx = Ctx { io: Io { arena: &self.arena, rec: &mut self.rec, holes: &mut self.holes }, images: &mut self.images, shaders: &self.store, unrun: &mut self.unrun };
+            let mut cx = Ctx::replay(Io { arena: &self.arena, rec: &mut self.rec, holes: &mut self.holes }, &mut self.images, &self.store, &mut self.unrun);
             self.c.frame_end(&mut cx);
         }
 
@@ -976,14 +979,14 @@ mod seam_consumer {
         let mut t = rig(vec![]);
         t.store.0.clear();
         let store = Refusing(std::mem::take(&mut t.store));
-        let mut cx = Ctx { io: Io { arena: &t.arena, rec: &mut t.rec, holes: &mut t.holes }, images: &mut t.images, shaders: &store, unrun: &mut t.unrun };
+        let mut cx = Ctx::replay(Io { arena: &t.arena, rec: &mut t.rec, holes: &mut t.holes }, &mut t.images, &store, &mut t.unrun);
         let v = t.c.dispatch(&at(), &direct_packet([1, 1, 1], 0), hash_of(&READER), &regs_for(READER_AT, TABLE), &mut cx);
         assert_eq!(v, Verdict::Skip("wave_mode_unproven:per_lane"));
         assert_eq!(t.holes.0[0].to_string(), format!("hole wave_mode_unproven:per_lane {BASE:#x} q{} #{}", at().queue, at().seq));
         // A packet the input did not refuse stays a plain miss.
         let mut other = at();
         other.packet += 4;
-        let mut cx = Ctx { io: Io { arena: &t.arena, rec: &mut t.rec, holes: &mut t.holes }, images: &mut t.images, shaders: &store, unrun: &mut t.unrun };
+        let mut cx = Ctx::replay(Io { arena: &t.arena, rec: &mut t.rec, holes: &mut t.holes }, &mut t.images, &store, &mut t.unrun);
         assert_eq!(t.c.dispatch(&other, &direct_packet([1, 1, 1], 0), hash_of(&READER), &regs_for(READER_AT, TABLE), &mut cx), Verdict::Skip(refusal::STORE_MISS));
     }
 
@@ -1082,7 +1085,7 @@ mod seam_consumer {
         let d = direct_packet([1, 1, 1], 0);
         let regs = regs_for(READER_AT, TABLE);
         let call = |t: &mut Rig, arena: &VersionedArena, at: &At| {
-            let mut cx = Ctx { io: Io { arena, rec: &mut t.rec, holes: &mut t.holes }, images: &mut t.images, shaders: &t.store, unrun: &mut t.unrun };
+            let mut cx = Ctx::replay(Io { arena, rec: &mut t.rec, holes: &mut t.holes }, &mut t.images, &t.store, &mut t.unrun);
             t.c.dispatch(at, &d, hash_of(&READER), &regs, &mut cx)
         };
         // Submission 3 sees the version: the dispatch runs, on the version's descriptor.
@@ -1178,7 +1181,7 @@ mod seam_consumer {
         let d = direct_packet([1, 1, 1], 0);
         let regs = regs_for(READER_AT, TABLE);
         let call = |t: &mut Rig, at: &At| {
-            let mut cx = Ctx { io: Io { arena: &arena, rec: &mut t.rec, holes: &mut t.holes }, images: &mut t.images, shaders: &t.store, unrun: &mut t.unrun };
+            let mut cx = Ctx::replay(Io { arena: &arena, rec: &mut t.rec, holes: &mut t.holes }, &mut t.images, &t.store, &mut t.unrun);
             t.c.dispatch(at, &d, hash_of(&READER), &regs, &mut cx)
         };
         // The word is the walk's to refuse, and no dispatch of the frame wrote it: asked as one dword.
@@ -1481,7 +1484,7 @@ mod seam_consumer {
             (vec![Some(*s)], program(vec![buffer(0, false)]), ComputeSlots { sgpr: 0, res: vec![slot(0, 10 + i as u32, *s)], watchdog: None, bindings: 2 })
         }).collect()));
         t.c = SeamCompute::new(store.clone(), Box::new(FakeGpu(t.gpu.clone())));
-        let mut cx = Ctx { io: Io { arena: &t.arena, rec: &mut t.rec, holes: &mut t.holes }, images: &mut t.images, shaders: &*store, unrun: &mut t.unrun };
+        let mut cx = Ctx::replay(Io { arena: &t.arena, rec: &mut t.rec, holes: &mut t.holes }, &mut t.images, &*store, &mut t.unrun);
         let v = t.c.dispatch(&at(), &direct_packet([1, 1, 1], 0), hash_of(&READER), &regs_for(READER_AT, TABLE), &mut cx);
         (v, t)
     }
@@ -1630,6 +1633,21 @@ mod seam_consumer {
     }
 
     #[test]
+    fn a_live_context_keeps_no_book_and_a_dispatch_after_a_skipped_writer_is_not_checked() {
+        // The replay's answer for the same two dispatches (the test above): the reader is refused as an unrun read.
+        let mut t = rig(vec![]);
+        t.live = true;
+        writer_over(&mut t, BUFFER, 0x40);
+        t.store.0.remove(&hash_of(&WRITER));
+        assert_eq!(t.dispatch(&direct_packet([4, 1, 1], 0), hash_of(&WRITER), &regs_for(WRITER_AT, TABLE + 0x800)), Verdict::Skip(refusal::STORE_MISS));
+        assert_eq!((t.unrun.unknown, t.unrun.ranges.len()), (0, 0), "the live context noted nothing");
+        // An unknown writer on the replay's book is not looked at either.
+        t.unrun.raise("test");
+        assert_eq!(t.dispatch(&direct_packet([1, 1, 1], 0), hash_of(&READER), &regs_for(READER_AT, TABLE)), Verdict::Done);
+        assert_eq!(t.gpu.lock().runs.len(), 1);
+    }
+
+    #[test]
     fn a_skipped_dispatch_whose_descriptors_cannot_be_read_raises_unknown_by_its_cause_and_refuses_every_read_after() {
         // The writer's table lies in a save hole: its V# is not proven, so what it would have written is not known.
         let mut t = rig(vec![(GuestRange { base: TABLE + 0x800, len: 0x10 }, "cpu_write_during_frame".into())]);
@@ -1653,14 +1671,14 @@ mod seam_consumer {
         let mut t = rig(vec![]);
         writer_over(&mut t, BUFFER, 0x40);
         {
-            let mut cx = Ctx { io: Io { arena: &t.arena, rec: &mut t.rec, holes: &mut t.holes }, images: &mut t.images, shaders: &t.store, unrun: &mut t.unrun };
+            let mut cx = Ctx::replay(Io { arena: &t.arena, rec: &mut t.rec, holes: &mut t.holes }, &mut t.images, &t.store, &mut t.unrun);
             t.c.skipped_before(&at(), WRITER_AT, &regs_for(WRITER_AT, TABLE + 0x800), refusal::PGM_UNREGISTERED, &mut cx);
         }
         assert_eq!(t.unrun.unknown, 0, "{:?}", t.unrun.why);
         assert!(t.unrun.ranges.overlaps(BUFFER, BUFFER + 0x40));
         // Code that is not in the saved memory at that address: unknown.
         {
-            let mut cx = Ctx { io: Io { arena: &t.arena, rec: &mut t.rec, holes: &mut t.holes }, images: &mut t.images, shaders: &t.store, unrun: &mut t.unrun };
+            let mut cx = Ctx::replay(Io { arena: &t.arena, rec: &mut t.rec, holes: &mut t.holes }, &mut t.images, &t.store, &mut t.unrun);
             t.c.skipped_before(&at(), MEM + 0x10000, &regs_for(MEM + 0x10000, TABLE), refusal::PGM_UNREGISTERED, &mut cx);
         }
         assert_eq!(t.unrun.unknown, 1);

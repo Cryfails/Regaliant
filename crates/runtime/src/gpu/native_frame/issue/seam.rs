@@ -267,6 +267,68 @@ impl Unrun {
     }
 }
 
+/// The unrun book as a consumer sees it: present only in a replay, where commands are skipped and a later reader of
+/// what they may have written cannot be proven. A live engine runs every command, so it has no book: it passes
+/// [`UnrunBook::live`], notes nothing, and checks no read against one (`covers*` are false, `unknown` is 0).
+pub struct UnrunBook<'a>(Option<&'a mut Unrun>);
+
+impl<'a> UnrunBook<'a> {
+    /// The replay's book.
+    pub fn replay(book: &'a mut Unrun) -> UnrunBook<'a> {
+        UnrunBook(Some(book))
+    }
+
+    /// No book: every command runs.
+    pub fn live() -> UnrunBook<'a> {
+        UnrunBook(None)
+    }
+
+    /// The book, in a replay.
+    pub fn book(&self) -> Option<&Unrun> {
+        self.0.as_deref()
+    }
+
+    pub fn is_replay(&self) -> bool {
+        self.0.is_some()
+    }
+
+    /// Skipped commands that may have written anywhere (0 without a book).
+    pub fn unknown(&self) -> u64 {
+        self.0.as_deref().map_or(0, |u| u.unknown)
+    }
+
+    /// See [`Unrun::raise`]; nothing without a book.
+    pub fn raise(&mut self, why: &'static str) {
+        if let Some(u) = self.0.as_deref_mut() {
+            u.raise(why);
+        }
+    }
+
+    /// See [`Unrun::note`]; nothing without a book.
+    pub fn note(&mut self, r: GuestRange) {
+        if let Some(u) = self.0.as_deref_mut() {
+            u.note(r);
+        }
+    }
+
+    /// See [`Unrun::note_image`]; nothing without a book.
+    pub fn note_image(&mut self, r: GuestRange) {
+        if let Some(u) = self.0.as_deref_mut() {
+            u.note_image(r);
+        }
+    }
+
+    /// See [`Unrun::covers`]; false without a book.
+    pub fn covers(&self, r: GuestRange) -> bool {
+        self.0.as_deref().is_some_and(|u| u.covers(r))
+    }
+
+    /// See [`Unrun::covers_memory`]; false without a book.
+    pub fn covers_memory(&self, r: GuestRange) -> bool {
+        self.0.as_deref().is_some_and(|u| u.covers_memory(r))
+    }
+}
+
 /// Everything a consumer or a store reaches during the walk (one thread; the walk owns them all).
 pub struct Io<'a> {
     pub arena: &'a dyn Arena,
@@ -470,10 +532,22 @@ pub struct Ctx<'a> {
     pub io: Io<'a>,
     pub images: &'a mut dyn ImageStore,
     pub shaders: &'a dyn ShaderStore,
-    /// Commands skipped so far that may have written memory. A consumer that skips a command it cannot prove
-    /// writes nothing notes the ranges it would have written here (`note`, `note_image`), or `raise`s when it
-    /// cannot know them.
-    pub unrun: &'a mut Unrun,
+    /// Commands skipped so far that may have written memory (a replay's book; none in a live engine, which skips
+    /// nothing). A consumer that skips a command it cannot prove writes nothing notes the ranges it would have
+    /// written here (`note`, `note_image`), or `raise`s when it cannot know them.
+    pub unrun: UnrunBook<'a>,
+}
+
+impl<'a> Ctx<'a> {
+    /// The replay's context: the walk keeps the unrun book.
+    pub fn replay(io: Io<'a>, images: &'a mut dyn ImageStore, shaders: &'a dyn ShaderStore, unrun: &'a mut Unrun) -> Ctx<'a> {
+        Ctx { io, images, shaders, unrun: UnrunBook::replay(unrun) }
+    }
+
+    /// A live engine's context: it runs every command, so there is no unrun book.
+    pub fn live(io: Io<'a>, images: &'a mut dyn ImageStore, shaders: &'a dyn ShaderStore) -> Ctx<'a> {
+        Ctx { io, images, shaders, unrun: UnrunBook::live() }
+    }
 }
 
 /// Lane B: called by the walk at each draw, with the register file after the packet's own writes (`c.regs`).
@@ -677,7 +751,7 @@ mod tests {
         let arena = OneRun { base: 0x1000, bytes: vec![0; 0x100], save_holes: vec![(GuestRange { base: 0x1080, len: 0x10 }, "gpu_image_contents".into())] };
         let (mut rec, mut holes, mut images) = (NoteRecorder::default(), HoleList::default(), NoImages);
         let mut unrun = Unrun::default();
-        let mut cx = Ctx { io: Io { arena: &arena, rec: &mut rec, holes: &mut holes }, images: &mut images, shaders: &NoShaders, unrun: &mut unrun };
+        let mut cx = Ctx::replay(Io { arena: &arena, rec: &mut rec, holes: &mut holes }, &mut images, &NoShaders, &mut unrun);
         let at = At { queue: 0, submit: 1, packet: 0x2000, seq: 3 };
         let d = DispatchPacket { groups: Some([1, 1, 1]), indirect: None, initiator: 1, predicated: false };
         let regs = Regs::new();
@@ -686,7 +760,7 @@ mod tests {
         assert_eq!(cx.io.arena.save_hole(GuestRange { base: 0x1070, len: 0x14 }), Some("gpu_image_contents"));
         assert_eq!(cx.io.arena.save_hole(GuestRange { base: 0x1000, len: 0x80 }), None);
         // The skipped dispatch is on the book: any range may hold what it wrote.
-        assert_eq!(cx.unrun.unknown, 1);
+        assert_eq!(cx.unrun.unknown(), 1);
         assert!(cx.unrun.covers(GuestRange { base: 0x5000, len: 4 }));
         assert_eq!(holes.0.len(), 1);
         assert_eq!(holes.0[0].to_string(), "hole store_miss 0x2000 q0 #3");
@@ -729,9 +803,27 @@ mod tests {
         let arena = OneRun { base: 0x1000, bytes: vec![0; 0x100], save_holes: Vec::new() };
         let (mut rec, mut holes, mut images) = (NoteRecorder::default(), HoleList::default(), NoImages);
         let mut unrun = Unrun::default();
-        let mut cx = Ctx { io: Io { arena: &arena, rec: &mut rec, holes: &mut holes }, images: &mut images, shaders: &NoShaders, unrun: &mut unrun };
+        let mut cx = Ctx::replay(Io { arena: &arena, rec: &mut rec, holes: &mut holes }, &mut images, &NoShaders, &mut unrun);
         let at = At { queue: 0, submit: 1, packet: 0x2000, seq: 3 };
         Skipper.skipped_before(&at, 0x1000, &Regs::new(), "cs_pgm_unregistered", &mut cx);
-        assert_eq!((cx.unrun.unknown, cx.unrun.first), (1, Some("dispatch_not_identified")));
+        assert_eq!((cx.unrun.unknown(), cx.unrun.book().and_then(|u| u.first)), (1, Some("dispatch_not_identified")));
+    }
+
+    #[test]
+    fn a_live_context_has_no_unrun_book_and_notes_and_checks_nothing() {
+        let arena = OneRun { base: 0x1000, bytes: vec![0; 0x100], save_holes: Vec::new() };
+        let (mut rec, mut holes, mut images) = (NoteRecorder::default(), HoleList::default(), NoImages);
+        let mut cx = Ctx::live(Io { arena: &arena, rec: &mut rec, holes: &mut holes }, &mut images, &NoShaders);
+        assert!(!cx.unrun.is_replay() && cx.unrun.book().is_none());
+        // A skipper's note and raise land nowhere; a later read of the same range is not checked.
+        let at = At { queue: 0, submit: 1, packet: 0x2000, seq: 3 };
+        let d = DispatchPacket { groups: Some([1, 1, 1]), indirect: None, initiator: 1, predicated: false };
+        assert_eq!(Skipper.dispatch(&at, &d, 0x1234, &Regs::new(), &mut cx), Verdict::Skip(hole::STORE_MISS));
+        cx.unrun.note(GuestRange { base: 0x5000, len: 4 });
+        cx.unrun.note_image(GuestRange { base: 0x6000, len: 4 });
+        assert_eq!(cx.unrun.unknown(), 0);
+        for r in [GuestRange { base: 0x5000, len: 4 }, GuestRange { base: 0x6000, len: 4 }] {
+            assert!(!cx.unrun.covers(r) && !cx.unrun.covers_memory(r), "{r:?}");
+        }
     }
 }

@@ -827,6 +827,9 @@ mod seam_consumer {
             g.blocks.push(words.to_vec());
             Ok((vk::Buffer::from_raw(50), 0x100 * g.blocks.len() as u64))
         }
+        fn watchdog(&mut self, _cb: vk::CommandBuffer) -> Result<vk::Buffer, &'static str> {
+            Ok(vk::Buffer::from_raw(60))
+        }
         fn dispatch(&mut self, _cb: vk::CommandBuffer, _object: &ComputeObject, descs: &[Desc], launch: Launch) {
             self.0.lock().runs.push((descs.to_vec(), launch));
         }
@@ -856,9 +859,9 @@ mod seam_consumer {
         let mut store = Store::default();
         let mut slots = Slots::default();
         store.0.insert(hash_of(&READER), program(vec![buffer(0, false)]));
-        slots.0.insert(hash_of(&READER), ComputeSlots { sgpr: 0, res: vec![slot(0, 1, raw_buffer())] });
+        slots.0.insert(hash_of(&READER), ComputeSlots { sgpr: 0, res: vec![slot(0, 1, raw_buffer())], watchdog: None });
         store.0.insert(hash_of(&WRITER), program(vec![buffer(0, true)]));
-        slots.0.insert(hash_of(&WRITER), ComputeSlots { sgpr: 0, res: vec![slot(0, 1, raw_buffer())] });
+        slots.0.insert(hash_of(&WRITER), ComputeSlots { sgpr: 0, res: vec![slot(0, 1, raw_buffer())], watchdog: None });
         let c = SeamCompute::new(Arc::new(slots), Box::new(FakeGpu(gpu.clone())));
         Rig { c, gpu, store, arena: memory(holes), rec: LogRec::default(), holes: HoleList::default(), images: Imgs::default() }
     }
@@ -901,6 +904,20 @@ mod seam_consumer {
         assert_eq!(*launch, Launch::Direct([4, 1, 1]));
         assert_eq!(descs[0], Desc::Uniform { binding: 0, buffer: vk::Buffer::from_raw(50), offset: 0x100, range: 52 * 4 });
         assert_eq!(descs[1], Desc::Storage { binding: 1, buffer: vk::Buffer::null(), offset: 0x2000, range: 64 });
+    }
+
+    #[test]
+    fn a_program_with_a_loop_watchdog_gets_the_scratch_buffer_at_its_binding() {
+        let mut t = rig(vec![]);
+        let p = hash_of(&READER);
+        let mut s = Slots::default();
+        s.0.insert(p, ComputeSlots { sgpr: 0, res: vec![slot(0, 1, raw_buffer())], watchdog: Some(7) });
+        t.c = SeamCompute::new(Arc::new(s), Box::new(FakeGpu(t.gpu.clone())));
+        assert_eq!(t.dispatch(&direct_packet([1, 1, 1], 0), p, &regs_for(READER_AT, TABLE)), Verdict::Done);
+        let g = t.gpu.lock();
+        let descs = &g.runs[0].0;
+        assert_eq!(descs.last(), Some(&Desc::Storage { binding: 7, buffer: vk::Buffer::from_raw(60), offset: 0, range: u64::from(rdna::translate::WATCHDOG_DWORDS) * 4 }));
+        assert_eq!(descs.len(), 3);
     }
 
     #[test]
@@ -1035,7 +1052,7 @@ mod seam_consumer {
             Some(rdna::format::Num::Sint) => NumClass::Sint,
             _ => NumClass::Float,
         };
-        let slots = ComputeSlots { sgpr: 0, res: vec![slot(0, 1, ResSpec::Image { dim: ImageDim::D2, class, depth: false }), slot(1, 2, raw_buffer())] };
+        let slots = ComputeSlots { sgpr: 0, res: vec![slot(0, 1, ResSpec::Image { dim: ImageDim::D2, class, depth: false }), slot(1, 2, raw_buffer())], watchdog: None };
         let mut s = Slots::default();
         s.0.insert(p, slots);
         t.c = SeamCompute::new(Arc::new(s), Box::new(FakeGpu(t.gpu.clone())));
@@ -1058,12 +1075,12 @@ mod seam_consumer {
         drop(g);
         // The lowering's dimension is not the descriptor's: refused, named.
         let mut s = Slots::default();
-        s.0.insert(p, ComputeSlots { sgpr: 0, res: vec![slot(0, 1, ResSpec::Image { dim: ImageDim::D3, class, depth: false }), slot(1, 2, raw_buffer())] });
+        s.0.insert(p, ComputeSlots { sgpr: 0, res: vec![slot(0, 1, ResSpec::Image { dim: ImageDim::D3, class, depth: false }), slot(1, 2, raw_buffer())], watchdog: None });
         t.c = SeamCompute::new(Arc::new(s), Box::new(FakeGpu(t.gpu.clone())));
         assert_eq!(t.dispatch(&direct_packet([2, 1, 1], 0), p, &r), Verdict::Skip(refusal::SPEC_DIFFERS));
         // A lowering with a second view is refused by the lowering's own name.
         let mut s = Slots::default();
-        let mut sl = ComputeSlots { sgpr: 0, res: vec![slot(0, 1, ResSpec::Image { dim: ImageDim::D2, class, depth: false }), slot(1, 2, raw_buffer())] };
+        let mut sl = ComputeSlots { sgpr: 0, res: vec![slot(0, 1, ResSpec::Image { dim: ImageDim::D2, class, depth: false }), slot(1, 2, raw_buffer())], watchdog: None };
         sl.res[0].unsupported = Some("image_alt");
         s.0.insert(p, sl);
         t.c = SeamCompute::new(Arc::new(s), Box::new(FakeGpu(t.gpu.clone())));

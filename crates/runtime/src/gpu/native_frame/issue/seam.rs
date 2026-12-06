@@ -248,6 +248,12 @@ pub struct GraphicsProgram {
 /// returns that refusal's name. Compute programs: [`ComputeStore::compute`] (`compute.rs`).
 pub trait ShaderStore: ComputeStore {
     fn graphics(&self, key: &GraphicsKey) -> Result<Arc<GraphicsProgram>, &'static str>;
+    /// The content hashes of compute programs the store built with no shader object next to their code, from the
+    /// registers every dispatch of the program ran with (`from_registers`). The walk accepts a program at an
+    /// address no header names only if its code hashes to one of these.
+    fn headerless_compute(&self) -> Vec<u64> {
+        Vec::new()
+    }
 }
 
 // ---------------------------------------------------------------------------------------------

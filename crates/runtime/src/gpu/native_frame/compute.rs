@@ -39,10 +39,16 @@ pub const REG_USER_DATA: u32 = 0x240;
 /// The most user-data dwords a compute program takes.
 pub const MAX_USER_SGPRS: u32 = 16;
 /// DISPATCH_INITIATOR bits the old core reads and acts on: USE_THREAD_DIMENSIONS (5) and CS_W32_EN (15).
-/// Any other set bit is refused `initiator_bits_unknown` with the bits as detail.
+/// Two more are accepted because every dispatch of the saved title frame sets exactly them (0x41, and 0x61 with
+/// USE_THREAD_DIMENSIONS) and the old core runs them without reading them: COMPUTE_SHADER_EN (0, the enable of the
+/// dispatch itself) and ORDER_MODE (6, the order the hardware launches groups in; Vulkan promises no order between
+/// groups, and no program here is proven to rely on one). Any other set bit is refused `initiator_bits_unknown`
+/// with the bits as detail.
 pub const INITIATOR_USE_THREAD_DIMENSIONS: u32 = 1 << 5;
 pub const INITIATOR_W32: u32 = 1 << 15;
-pub const INITIATOR_KNOWN: u32 = INITIATOR_USE_THREAD_DIMENSIONS | INITIATOR_W32;
+pub const INITIATOR_COMPUTE_SHADER_EN: u32 = 1;
+pub const INITIATOR_ORDER_MODE: u32 = 1 << 6;
+pub const INITIATOR_KNOWN: u32 = INITIATOR_USE_THREAD_DIMENSIONS | INITIATOR_W32 | INITIATOR_COMPUTE_SHADER_EN | INITIATOR_ORDER_MODE;
 
 /// Refusal names of the dispatch path (stable: lane T's scorer matches them).
 pub mod refusal {
@@ -58,6 +64,8 @@ pub mod refusal {
     pub const PREDICATION_UNPROVEN: &str = "predication_unproven";
     pub const STORE_MISS: &str = "store_miss";
     pub const INITIATOR_BITS_UNKNOWN: &str = "initiator_bits_unknown";
+    /// The program has a loop watchdog binding and the device side has no scratch buffer for it.
+    pub const WATCHDOG_UNAVAILABLE: &str = "watchdog_scratch_unavailable";
     pub const PARTIAL_GROUP: &str = "partial_group";
     pub const REGS_DIFFER_HEADER: &str = "cs_regs_differ_header";
     pub const USER_SGPR_OVER_16: &str = "user_sgpr_over_16";
@@ -786,6 +794,8 @@ pub struct ComputeSlots {
     /// The binding of the SGPR block (a uniform buffer).
     pub sgpr: u32,
     pub res: Vec<ResSlot>,
+    /// The binding of the loop watchdog's scratch buffer, if the program has one (not one of the game's inputs).
+    pub watchdog: Option<u32>,
 }
 
 /// Lane F's side of the lookup: `slots` of the program `compute` returned for `id`.
@@ -819,6 +829,11 @@ pub trait CsGpu {
     fn max_range(&self) -> u64;
     /// Copies `words` into the frame's SGPR ring, ordered before the next dispatch; the block's buffer and offset.
     fn upload(&mut self, cb: vk::CommandBuffer, words: &[u32]) -> Result<(vk::Buffer, u64), &'static str>;
+    /// The scratch buffer a program's loop watchdog binding is given (`rdna::translate::WATCHDOG_DWORDS` words, zeroed
+    /// when first made). Its contents are not read: a stopped invocation is not reported by native yet.
+    fn watchdog(&mut self, _cb: vk::CommandBuffer) -> Result<vk::Buffer, &'static str> {
+        Err(refusal::WATCHDOG_UNAVAILABLE)
+    }
     /// Binds the object, pushes the descriptors and dispatches.
     fn dispatch(&mut self, cb: vk::CommandBuffer, object: &ComputeObject, descs: &[Desc], launch: Launch);
     /// A new frame: the ring starts over (the earlier frame is complete).
@@ -1262,6 +1277,10 @@ impl SeamCompute {
                 Bound::Sampler { binding, sampler } => Desc::Sampler { binding: *binding, sampler: *sampler },
             });
         }
+        if let Some(binding) = slots.watchdog {
+            let buffer = self.gpu.watchdog(cb).map_err(Why::new)?;
+            descs.push(Desc::Storage { binding, buffer, offset: 0, range: u64::from(tr::WATCHDOG_DWORDS) * 4 });
+        }
         let launch = match args {
             Some(a) => Launch::Indirect { buffer: a.buffer, offset: a.offset },
             None if start != [0, 0, 0] => Launch::Base { start, count: [groups[0].saturating_sub(start[0]), groups[1].saturating_sub(start[1]), groups[2].saturating_sub(start[2])] },
@@ -1307,12 +1326,13 @@ pub struct VkGpu {
     shaders: ash::ext::shader_object::Device,
     ring: Option<(vk::Buffer, vk::DeviceMemory)>,
     at: u64,
+    scratch: Option<(vk::Buffer, vk::DeviceMemory)>,
 }
 
 impl VkGpu {
     pub fn new() -> VkGpu {
         let c = crate::gpu::vk::ctx();
-        VkGpu { shaders: ash::ext::shader_object::Device::new(&c.instance, &c.device), ring: None, at: 0 }
+        VkGpu { shaders: ash::ext::shader_object::Device::new(&c.instance, &c.device), ring: None, at: 0, scratch: None }
     }
 
     fn ring(&mut self) -> Result<vk::Buffer, &'static str> {
@@ -1349,7 +1369,7 @@ impl Default for VkGpu {
 
 impl Drop for VkGpu {
     fn drop(&mut self) {
-        if let Some((b, m)) = self.ring.take() {
+        for (b, m) in [self.ring.take(), self.scratch.take()].into_iter().flatten() {
             let c = crate::gpu::vk::ctx();
             unsafe {
                 c.device.destroy_buffer(b, None);
@@ -1384,6 +1404,32 @@ impl CsGpu for VkGpu {
         }
         self.at = at + bytes;
         Ok((buffer, at))
+    }
+
+    fn watchdog(&mut self, cb: vk::CommandBuffer) -> Result<vk::Buffer, &'static str> {
+        if let Some((b, _)) = self.scratch {
+            return Ok(b);
+        }
+        let c = crate::gpu::vk::ctx();
+        let bytes = u64::from(tr::WATCHDOG_DWORDS) * 4;
+        unsafe {
+            let info = vk::BufferCreateInfo::default().size(bytes).usage(vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST);
+            let buffer = c.device.create_buffer(&info, None).map_err(|_| refusal::WATCHDOG_UNAVAILABLE)?;
+            let Ok(memory) = c.alloc_buffer_mem(c.device.get_buffer_memory_requirements(buffer), vk::MemoryPropertyFlags::DEVICE_LOCAL) else {
+                c.device.destroy_buffer(buffer, None);
+                return Err(refusal::WATCHDOG_UNAVAILABLE);
+            };
+            if c.device.bind_buffer_memory(buffer, memory, 0).is_err() {
+                c.device.destroy_buffer(buffer, None);
+                c.device.free_memory(memory, None);
+                return Err(refusal::WATCHDOG_UNAVAILABLE);
+            }
+            c.device.cmd_fill_buffer(cb, buffer, 0, bytes, 0);
+            let barrier = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::TRANSFER_WRITE).dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE);
+            c.device.cmd_pipeline_barrier(cb, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::COMPUTE_SHADER, vk::DependencyFlags::empty(), &[barrier], &[], &[]);
+            self.scratch = Some((buffer, memory));
+            Ok(buffer)
+        }
     }
 
     fn dispatch(&mut self, cb: vk::CommandBuffer, object: &ComputeObject, descs: &[Desc], launch: Launch) {

@@ -774,10 +774,10 @@ impl Census {
 /// The contract types, the ones the dispatch consumer declares (`native_frame::compute`, merged from
 /// rperf-s2-dispatch f05d908f): this module implements that trait, it does not copy it.
 pub(crate) mod contract {
-    pub use crate::gpu::native_frame::compute::{BindKind, ComputeId, ComputeObject, ComputeSpec, ComputeStore, CsBinding, CsProgram};
+    pub use crate::gpu::native_frame::compute::{BindKind, ComputeId, ComputeObject, ComputeSlotSource, ComputeSlots, ComputeSpec, ComputeStore, CsBinding, CsProgram, ResSlot};
 }
 
-use contract::{BindKind, ComputeId, ComputeObject, ComputeStore, CsBinding, CsProgram};
+use contract::{BindKind, ComputeId, ComputeObject, ComputeSlotSource, ComputeSlots, ComputeStore, CsBinding, CsProgram, ResSlot};
 
 /// What the store knows of one stored compute program, without a device.
 #[derive(Clone, Debug)]
@@ -817,11 +817,16 @@ pub(crate) mod lookup {
 pub(crate) struct ComputeIndex {
     by_id: HashMap<ComputeId, Vec<Facts>>,
     objects: HashMap<u64, ComputeObject>,
+    /// Where each program's resources sit in its descriptor set, by program id (`set_recipe`).
+    slots: HashMap<u64, DispatchSlots>,
 }
+
+/// The SGPR block's descriptor slot, and (slot, resource index, why a dispatch cannot fill it) of each binding.
+type DispatchSlots = (u32, Vec<(u32, u32, Option<&'static str>)>);
 
 impl ComputeIndex {
     pub(crate) fn new() -> Self {
-        Self { by_id: HashMap::new(), objects: HashMap::new() }
+        Self { by_id: HashMap::new(), objects: HashMap::new(), slots: HashMap::new() }
     }
 
     /// Adds a stored program. A program the lowering would refuse is not added by the caller.
@@ -862,6 +867,13 @@ impl ComputeIndex {
         }
     }
 
+    /// Gives the index the recipe of a stored program: where each of its resources sits in the descriptor set.
+    pub(crate) fn set_recipe(&mut self, program_id: u64, recipe: &[RecipeRow]) -> Result<(), &'static str> {
+        let slots = recipe::dispatch_slots(recipe).ok_or("compute_recipe_without_sgpr_row")?;
+        self.slots.insert(program_id, slots);
+        Ok(())
+    }
+
     /// Hands the device objects made for a program to the index (the loader's, `programs_loaded`).
     pub(crate) fn set_object(&mut self, program_id: u64, object: ComputeObject) {
         self.objects.insert(program_id, object);
@@ -870,6 +882,14 @@ impl ComputeIndex {
     pub(crate) fn len(&self) -> usize {
         self.by_id.values().map(Vec::len).sum()
     }
+
+    /// The registered content hashes of the stored programs built from dispatch registers (no shader object).
+    pub(crate) fn from_registers(&self) -> Vec<u64> {
+        let mut out: Vec<u64> = self.by_id.iter().filter(|(_, f)| f.iter().any(|f| f.from_registers)).map(|(id, _)| id.cs.get()).collect();
+        out.sort_unstable();
+        out.dedup();
+        out
+    }
 }
 
 impl ComputeStore for ComputeIndex {
@@ -877,6 +897,18 @@ impl ComputeStore for ComputeIndex {
         let facts = self.facts(id)?;
         let object = *self.objects.get(&facts.program_id).ok_or(lookup::STORE_NOT_READY)?;
         Ok(CsProgram { object, bindings: facts.bindings.clone(), rsrc2: facts.rsrc2 })
+    }
+}
+
+impl ComputeSlotSource for ComputeIndex {
+    fn slots(&self, id: &ComputeId) -> Result<ComputeSlots, &'static str> {
+        let facts = self.facts(id)?;
+        let (sgpr, rows) = self.slots.get(&facts.program_id).ok_or(lookup::STORE_NOT_READY)?;
+        let res = rows.iter().map(|&(binding, res, unsupported)| {
+            let spec = facts.resources.get(res as usize).copied().ok_or("compute_slot_without_spec")?;
+            Ok(ResSlot { res, binding, spec, unsupported })
+        }).collect::<Result<Vec<_>, &'static str>>()?;
+        Ok(ComputeSlots { sgpr: *sgpr, res, watchdog: facts.watchdog })
     }
 }
 
@@ -930,7 +962,9 @@ pub(crate) fn load_index(store: &Path) -> Result<(ComputeIndex, Census), String>
     let (loaded, mut census) = load_programs(store)?;
     let mut index = ComputeIndex::new();
     for lowered in &loaded {
-        if let Err(e) = index.insert(&lowered.program, &lowered.resources) {
+        let made = index.insert(&lowered.program, &lowered.resources)
+            .and_then(|()| index.set_recipe(lowered.program.id(), &lowered.recipe).map_err(String::from));
+        if let Err(e) = made {
             census.lowered -= 1;
             census.note(&Err(Refusal::with("compute_index_refused", e)));
         }
@@ -1342,6 +1376,16 @@ mod tests {
         index.insert(&program, &lowered.resources).unwrap();
         let id = ComputeId { cs: std::num::NonZeroU64::new(cap.code_hash).unwrap(), spec: contract::ComputeSpec { wave64: true } };
         assert!(index.facts(&id).unwrap().from_registers);
+        // The walk accepts a program no header names only if its hash is listed here.
+        assert_eq!(index.from_registers(), vec![cap.code_hash]);
+        let mut with_header = ComputeIndex::new();
+        let headed = lower(&with_header_capture(), true, Some(&[buffer(75, 4012)])).ok().unwrap();
+        with_header.insert(&headed.program, &headed.resources).unwrap();
+        assert!(with_header.from_registers().is_empty());
+    }
+
+    fn with_header_capture() -> ComputeCapture {
+        ComputeCapture::new(object_header(0x90, [64, 1, 1]), &EBOOT_CODE, 0).unwrap()
     }
 
     #[test]
@@ -1403,6 +1447,21 @@ mod tests {
         let facts = index.facts(&id).unwrap();
         assert_eq!(facts.layout, lowered.program.bindings);
         assert_eq!(facts.watchdog, lowered.program.watchdog);
+        // Where each resource sits in the descriptor set (what a dispatch binds): not before the recipe is given.
+        let seam: &dyn ComputeSlotSource = &index;
+        assert_eq!(seam.slots(&id).err(), Some(lookup::STORE_NOT_READY));
+        index.set_recipe(lowered.program.id(), &lowered.recipe).unwrap();
+        let seam: &dyn ComputeSlotSource = &index;
+        let slots = seam.slots(&id).unwrap();
+        assert_eq!(slots.watchdog, lowered.program.watchdog);
+        assert!(slots.watchdog.is_some(), "the loop program has a watchdog binding");
+        assert_eq!(slots.res.iter().map(|r| (r.res, r.spec, r.unsupported)).collect::<Vec<_>>(),
+            vec![(0, buffer(20, 4), None), (1, buffer(20, 4), None)]);
+        // The block, the two buffers and the watchdog are four distinct slots of the stored layout.
+        let mut used: Vec<u32> = slots.res.iter().map(|r| r.binding).chain([slots.sgpr, slots.watchdog.unwrap()]).collect();
+        used.sort_unstable();
+        used.dedup();
+        assert_eq!(used, { let mut l: Vec<u32> = lowered.program.bindings.iter().map(|b| b.slot).collect(); l.sort_unstable(); l });
     }
 
     // ---------------------------------------------------------------------------------------

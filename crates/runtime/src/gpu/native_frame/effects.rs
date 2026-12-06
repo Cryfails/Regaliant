@@ -74,6 +74,7 @@ pub struct LabelBook {
 
 impl LabelBook {
     pub fn note(&self, a: u64) {
+        let _t = super::rdcost::enter(super::rdcost::LABELS);
         let key = a & !7;
         let mut g = self.written.lock();
         if !g.contains(&key) {
@@ -82,6 +83,7 @@ impl LabelBook {
     }
 
     pub fn known(&self, a: u64) -> bool {
+        let _t = super::rdcost::enter(super::rdcost::LABELS);
         self.written.lock().contains(&(a & !7))
     }
 }
@@ -385,6 +387,7 @@ pub(super) fn compare(func: u32, value: u64, reference: u64) -> bool {
 impl Reader {
     /// WRITE_DATA: to memory (destination 1, 2, 5) or to a register address (0).
     pub(super) fn write_data(&mut self, n: u64, p: &dyn Fn(u64) -> u32) {
+        let _t = super::rdcost::enter(super::rdcost::EFFECTS);
         let c = p(0);
         let dst = (c >> 8) & 0xF;
         let no_incr = (c >> 16) & 1 != 0;
@@ -444,6 +447,7 @@ impl Reader {
 
     /// COPY_DATA: a register, memory, an immediate or the clock to memory or a register.
     pub(super) fn copy_data(&mut self, p: &dyn Fn(u64) -> u32) {
+        let _t = super::rdcost::enter(super::rdcost::EFFECTS);
         let c = p(0);
         let src = c & 0xF;
         let dst = (c >> 8) & 0xF;
@@ -496,6 +500,7 @@ impl Reader {
 
     /// DMA_DATA: a copy, or a fill with the immediate dword, of CPU-visible memory.
     pub(super) fn dma_data(&mut self, p: &dyn Fn(u64) -> u32) {
+        let _t = super::rdcost::enter(super::rdcost::EFFECTS);
         let c1 = p(0);
         let c6 = p(5);
         let src_sel = (c1 >> 29) & 3;
@@ -566,6 +571,7 @@ impl Reader {
 
     /// RELEASE_MEM: the data write (a label or the clock) at once, then the end-of-pipe interrupt.
     pub(super) fn release_mem(&mut self, p: &dyn Fn(u64) -> u32) {
+        let _t = super::rdcost::enter(super::rdcost::EFFECTS);
         let data_cntl = p(1);
         let int_sel = (data_cntl >> 24) & 7;
         let data_sel = (data_cntl >> 29) & 7;
@@ -646,6 +652,7 @@ impl Reader {
     /// WAIT_REG_MEM and WAIT_REG_MEM64 (`wide`): against guest memory, polled for the host's
     /// budget; a wait that does not pass is skipped by name and the walk goes on.
     pub(super) fn wait_reg_mem(&mut self, control: u32, a: u64, wide: bool, reference: u64, mask: u64) -> Flow {
+        let _t = super::rdcost::enter(super::rdcost::EFFECTS);
         self.counts.waits += 1;
         let func = control & 7;
         let mem = (control >> 4) & 3 == 1;
@@ -714,6 +721,7 @@ impl Reader {
 
     /// The private FLIP packet: queued at the video-out port at once (no GPU work is ahead of it).
     pub(super) fn flip(&mut self, n: u64, a: &dyn Fn(u64) -> u32) {
+        let _t = super::rdcost::enter(super::rdcost::EFFECTS);
         let handle = a(0) as i32;
         let index = a(1) as i32;
         let arg = addr64(a(3), a(4)) as i64;
@@ -824,6 +832,7 @@ impl Reader {
 
     /// The private WAIT_SAFE_FOR_RENDERING: until the display buffer is neither shown nor queued.
     pub(super) fn wait_safe_for_rendering(&mut self, handle: i32, index: i32) -> Flow {
+        let _t = super::rdcost::enter(super::rdcost::EFFECTS);
         self.counts.display_waits += 1;
         let host = self.host.clone();
         if !host.display_busy(handle, index) {
@@ -858,6 +867,7 @@ impl Reader {
 
     /// The REWIND packet's valid bit: the parser stalls until the CPU marks the packet valid.
     pub(super) fn wait_rewind_valid(&mut self, at: u64) -> bool {
+        let _t = super::rdcost::enter(super::rdcost::EFFECTS);
         let host = self.host.clone();
         if host.rd32(at + 4) & (1 << 31) != 0 {
             return true;

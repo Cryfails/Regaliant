@@ -250,7 +250,7 @@ impl Save {
         let Some(e) = self.idx.get(&hash).copied() else {
             return Err((HOLE_BLOCK_MISSING, format!("hash {hash:016x} is not in blocks.idx")));
         };
-        let r = self.inflate(hash, e);
+        let r = { let _t = super::rdcost::enter(super::rdcost::H_INFLATE); self.inflate(hash, e) };
         self.inflated.fetch_add(1, Ordering::Relaxed);
         self.raw.lock().insert(hash, r.clone());
         r.map_err(|e| (HOLE_BLOCK_UNREADABLE, e))
@@ -346,6 +346,8 @@ struct State {
     /// The last block resolved (a stream's reads stay in one block for long stretches).
     last: Option<(u64, Block)>,
     clock: u64,
+    /// PRIVATE rdcost: block addresses resolved (only while `super::rdcost::TRACK` is on).
+    touched: std::collections::HashSet<u64>,
 }
 
 pub struct FileHost {
@@ -363,7 +365,7 @@ impl FileHost {
         let list = save.frame_blocks(frame)?;
         Ok(FileHost {
             save,
-            st: Mutex::new(State { frame, list, overlay: HashMap::new(), holes: BTreeMap::new(), last: None, clock: 0 }),
+            st: Mutex::new(State { frame, list, overlay: HashMap::new(), holes: BTreeMap::new(), last: None, clock: 0, touched: Default::default() }),
             flips: AtomicU64::new(0),
             eops: AtomicU64::new(0),
             flip_log: Mutex::new(Vec::new()),
@@ -376,6 +378,7 @@ impl FileHost {
 
     /// Starts a run of frame `frame`: the overlay, the holes and the counters are dropped (the inflated blocks stay).
     pub fn reset(&self, frame: usize) -> Result<(), String> {
+        let _t = super::rdcost::enter(super::rdcost::H_RESET);
         let list = self.save.frame_blocks(frame)?;
         let mut st = self.st.lock();
         st.frame = frame;
@@ -394,6 +397,15 @@ impl FileHost {
         self.st.lock().frame
     }
 
+    /// PRIVATE rdcost: every 64 KiB block the tracked runs read from the saved blocks or wrote/placed in the overlay,
+    /// with the saved bytes it starts with (None: not a saved block, starts as zero).
+    pub fn rdcost_image(&self) -> Vec<(u64, Option<Arc<Vec<u8>>>)> {
+        let st = self.st.lock();
+        let mut addrs: std::collections::BTreeSet<u64> = st.touched.iter().copied().collect();
+        addrs.extend(st.overlay.keys().map(|p| (p << 12) & BLOCK_MASK));
+        addrs.into_iter().map(|b| (b, st.list.get(&b).and_then(|&h| self.save.raw_block(h).ok()))).collect()
+    }
+
     /// The holes of this run, by range, in address order.
     pub fn holes(&self) -> Vec<Hole> {
         self.st.lock().holes.values().cloned().collect()
@@ -401,6 +413,7 @@ impl FileHost {
 
     /// Puts dwords at `a` as the replay's own input (the saved command buffers): in the overlay, known.
     pub fn put(&self, a: u64, words: &[u32]) {
+        let _t = super::rdcost::enter(super::rdcost::H_PUT);
         let mut bytes = Vec::with_capacity(4 * words.len());
         for w in words {
             bytes.extend_from_slice(&w.to_le_bytes());
@@ -409,21 +422,27 @@ impl FileHost {
     }
 
     fn read_bytes(&self, a: u64, out: &mut [u8]) {
+        let _t = super::rdcost::enter(super::rdcost::H_READ);
         let mut known = vec![false; out.len()];
         gather(&self.save, &mut self.st.lock(), a, out, &mut known);
     }
 
     fn write_bytes(&self, a: u64, data: &[u8]) {
+        let _t = super::rdcost::enter(super::rdcost::H_WRITE);
         scatter(&mut self.st.lock().overlay, a, data, None);
     }
 }
 
 /// The block at `baddr` as this frame has it.
 fn resolve(save: &Save, st: &mut State, baddr: u64) -> Block {
+    let _t = super::rdcost::enter(super::rdcost::H_RESOLVE);
     if let Some((b, r)) = &st.last {
         if *b == baddr {
             return r.clone();
         }
+    }
+    if super::rdcost::TRACK.load(Ordering::Relaxed) {
+        st.touched.insert(baddr);
     }
     let r = match st.list.get(&baddr) {
         None => Block::Hole(HOLE_UNSAVED_READ, String::new()),
@@ -556,6 +575,7 @@ impl Host for FileHost {
 
     /// As memmove does. Bytes the source does not have (holes, noted as reads) are not made known at the destination.
     fn copy(&self, dst: u64, src: u64, bytes: u64) {
+        let _t = super::rdcost::enter(super::rdcost::H_WRITE);
         let n = bytes as usize;
         let mut data = vec![0u8; n];
         let mut known = vec![false; n];

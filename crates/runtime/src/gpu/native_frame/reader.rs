@@ -79,6 +79,7 @@ struct Fetched {
 impl Fetched {
     /// `whole`: copy any size (a traced window).
     fn new(host: &dyn Host, base: u64, size: u32, whole: bool) -> Fetched {
+        let _t = super::rdcost::enter(super::rdcost::FETCH);
         let n = size as usize;
         let copy = size > 0 && (size <= FETCH_DWORDS || whole) && host.valid(base, 4 * n as u64);
         let words = if copy { (0..n as u64).map(|i| host.rd32(base + 4 * i)).collect() } else { Vec::new() };
@@ -97,6 +98,10 @@ impl Fetched {
             if let Some(&w) = self.words.get(((a - self.base) / 4) as usize) {
                 return w;
             }
+        }
+        super::rdcost::bump(super::rdcost::C_LIVE_DWORDS, 1);
+        if super::rdcost::PROTO.load(std::sync::atomic::Ordering::Relaxed) & 2 != 0 {
+            return unsafe { (a as *const u32).read_unaligned() };
         }
         host.rd32(a)
     }
@@ -298,6 +303,7 @@ impl Reader {
         if size == 0 {
             return;
         }
+        let _t = super::rdcost::enter(super::rdcost::WALK);
         if !self.host.mapped(addr, 4 * size as u64) {
             self.stop(if kind == 0 { name::STOP_BUFFER_UNREADABLE } else { name::STOP_INDIRECT_UNREADABLE }, addr);
             return;
@@ -371,8 +377,16 @@ impl Reader {
             // wait read their arguments as fetched, not as the title rewrote the buffer meanwhile.
             let mut pk = [0u32; PACKET_FETCH];
             let fetched = if f.words.is_empty() { (n as usize).min(PACKET_FETCH) } else { 0 };
-            for (i, w) in pk.iter_mut().enumerate().take(fetched) {
-                *w = host.rd32(cur + 4 * (1 + i as u64));
+            super::rdcost::bump(super::rdcost::C_LIVE_DWORDS, fetched as u64);
+            super::rdcost::bump(super::rdcost::C_PACKETS, 1);
+            if super::rdcost::PROTO.load(std::sync::atomic::Ordering::Relaxed) & 2 != 0 {
+                for (i, w) in pk.iter_mut().enumerate().take(fetched) {
+                    *w = unsafe { ((cur + 4 * (1 + i as u64)) as *const u32).read_unaligned() };
+                }
+            } else {
+                for (i, w) in pk.iter_mut().enumerate().take(fetched) {
+                    *w = host.rd32(cur + 4 * (1 + i as u64));
+                }
             }
             let at = cur;
             let flow = {
@@ -446,7 +460,10 @@ impl Reader {
             op::LOAD_CONTEXT_REG_INDEX => self.load_pairs(Space::Ctx, addr64(p(0), p(1)), p(2)),
             op::LOAD_SH_REG_INDEX => self.load_pairs(Space::Sh, addr64(p(0), p(1)), p(2)),
             op::LOAD_UCONFIG_REG => self.load_pairs(Space::Uc, addr64(p(0), p(1)), p(2)),
-            op::CLEAR_STATE => self.regs.clear_context(),
+            op::CLEAR_STATE => {
+                let _t = super::rdcost::enter(super::rdcost::CTX);
+                self.regs.clear_context()
+            }
             op::CONTEXT_CONTROL | op::PFP_SYNC_ME => {}
             // Partial flushes, cache actions and acquires order GPU work; none runs here.
             op::EVENT_WRITE | op::ACQUIRE_MEM => self.counts.events += 1,
@@ -484,6 +501,7 @@ impl Reader {
             op::WAIT_REG_MEM => return self.wait_reg_mem(p(0), addr64(p(1), p(2)), false, p(3) as u64, p(4) as u64),
             op::WAIT_REG_MEM64 => return self.wait_reg_mem(p(0), addr64(p(1), p(2)), true, addr64(p(3), p(4)), addr64(p(5), p(6))),
             op::COND_EXEC => {
+                let _t = super::rdcost::enter(super::rdcost::EFFECTS);
                 // The word at the address is zero: skip the next `skip` dwords.
                 let a = addr64(p(0), p(1));
                 let skip = p(3) & 0x3FFF;
@@ -524,6 +542,7 @@ impl Reader {
     /// the count word, which only GPU work writes, so no proven number of it exists here. The private
     /// multi-instanced draw counts one too. Dispatches likewise (`cp::DISPATCHES`).
     fn draw(&mut self, opcode: u32, h: u32) {
+        let _t = super::rdcost::enter(super::rdcost::DRAWDISP);
         self.note_unrun_writer();
         let c = &mut self.counts;
         c.draws += 1;
@@ -557,6 +576,7 @@ impl Reader {
 
     /// Hands a draw or dispatch to the hook (one `Option` test when there is none).
     fn notify(&mut self, opcode: u32, at: u64, n: u64, p: &dyn Fn(u64) -> u32) {
+        let _t = super::rdcost::enter(super::rdcost::DRAWDISP);
         let Some(mut hook) = self.hook.take() else { return };
         let payload: Vec<u32> = (0..n.min(16)).map(p).collect();
         hook.command(&CommandCtx {
@@ -573,6 +593,7 @@ impl Reader {
     }
 
     fn dispatch(&mut self, opcode: u32, h: u32, n: u64, p: &dyn Fn(u64) -> u32) {
+        let _t = super::rdcost::enter(super::rdcost::DRAWDISP);
         self.note_unrun_writer();
         self.counts.dispatches += 1;
         if opcode == op::DISPATCH_INDIRECT {
@@ -623,6 +644,7 @@ impl Reader {
     }
 
     fn set_range(&mut self, space: Space, first: u32, n: u64, p: &dyn Fn(u64) -> u32) {
+        let _t = super::rdcost::enter(super::rdcost::REGS);
         for i in 1..n {
             self.regs.set(space, first + (i - 1) as u32, p(i));
         }
@@ -630,11 +652,28 @@ impl Reader {
 
     /// Our indirect register packets: memory holds `n` {offset, value} pairs.
     fn load_pairs(&mut self, space: Space, a: u64, n: u32) {
+        let _t = super::rdcost::enter(super::rdcost::REGS_LOAD);
+        super::rdcost::bump(super::rdcost::C_PAIRS, n as u64);
         if n == 0 {
             return;
         }
         if !self.host.mapped(a, 8 * n as u64) {
             self.skips.note(name::LOAD_PAIRS_UNREADABLE);
+            return;
+        }
+        if super::rdcost::PROTO.load(std::sync::atomic::Ordering::Relaxed) & 1 != 0 {
+            let arr = match space {
+                Space::Ctx => &mut self.regs.ctx,
+                Space::Sh => &mut self.regs.sh,
+                Space::Uc => &mut self.regs.uc,
+            };
+            let t = a as *const u32;
+            for i in 0..n as usize {
+                let (o, v) = unsafe { (t.add(2 * i).read_unaligned(), t.add(2 * i + 1).read_unaligned()) };
+                if let Some(slot) = arr.get_mut((o & 0xFFFF) as usize) {
+                    *slot = v;
+                }
+            }
             return;
         }
         for i in 0..n as u64 {
@@ -646,6 +685,7 @@ impl Reader {
 
     /// The private packets (`[NOP header, DS_MAGIC, op, args...]`).
     fn private(&mut self, operation: u32, at: u64, n: u64, a: &dyn Fn(u64) -> u32) -> Flow {
+        let _t = super::rdcost::enter(super::rdcost::PRIVATE);
         match operation {
             pop::FLIP => self.flip(n, a),
             pop::WAIT_SAFE_FOR_RENDERING => return self.wait_safe_for_rendering(a(0) as i32, a(1) as i32),
@@ -656,7 +696,7 @@ impl Reader {
                     self.skips.note(name::LOD_STATS_NOT_WRITTEN);
                 }
             }
-            pop::CONTEXT_STATE => match a(0) {
+            pop::CONTEXT_STATE => { let _c = super::rdcost::enter(super::rdcost::CTX); match a(0) {
                 0 => self.regs.clear_context(),
                 1 => self.ctx_stack.push(self.regs.save_context()),
                 2 => match self.ctx_stack.pop() {
@@ -668,8 +708,11 @@ impl Reader {
                     self.regs.clear_context();
                 }
                 other => self.skips.note_detail(name::CONTEXT_OP_UNKNOWN, other),
-            },
-            pop::ACB_RESET => self.regs.clear_sh(),
+            }},
+            pop::ACB_RESET => {
+                let _t = super::rdcost::enter(super::rdcost::CTX);
+                self.regs.clear_sh()
+            }
             pop::PUSH_MARKER | pop::SET_MARKER => {
                 if operation == pop::PUSH_MARKER {
                     self.markers += 1;
@@ -694,6 +737,7 @@ impl Reader {
                 }
             }
             pop::DRAW_INDEX_MULTI_INSTANCED => {
+                let _t = super::rdcost::enter(super::rdcost::DRAWDISP);
                 self.note_unrun_writer();
                 self.counts.draws += 1;
                 self.counts.draw_multi_instanced += 1;

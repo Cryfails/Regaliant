@@ -178,10 +178,12 @@ pub fn replay_on(records: &[Record], host: Arc<dyn Host>, put: &dyn Fn(u64, &[u3
         let i = match readers.iter().position(|x| x.queue == r.queue) {
             Some(i) => i,
             None => {
+                let _t = super::rdcost::enter(super::rdcost::R_NEW);
                 let mut rd = Reader::new(&queue_name(r.queue), r.queue, r.queue != crate::gpu::GFX, host.clone(), book.clone());
                 if let Some((_, seed)) = seeds.iter().find(|(q, _)| *q == r.queue) {
                     rd.seed(seed);
                 }
+                drop(_t);
                 readers.push(rd);
                 readers.len() - 1
             }
@@ -197,6 +199,7 @@ pub fn replay_on(records: &[Record], host: Arc<dyn Host>, put: &dyn Fn(u64, &[u3
             _ => {}
         }
     }
+    let _rep = super::rdcost::enter(super::rdcost::REPORT);
     let mut stops = Vec::new();
     let mut queues = Vec::new();
     let mut flips = 0;

@@ -96,17 +96,38 @@ fn stats(ms: &[f64]) -> Option<(f64, f64, f64)> {
 pub fn run_frame(host: &Arc<FileHost>, i: usize, loops: usize) -> Result<FrameRun, String> {
     let save = host.save().clone();
     let path = save.trace_path(i);
+    // PRIVATE rdcost: the one-time costs before the loop (file read, trace parse, register seeds).
+    let t_read = Instant::now();
     let bytes = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let read_ms = t_read.elapsed().as_secs_f64() * 1e3;
+    let t_parse = Instant::now();
     let records = trace::parse(&bytes).map_err(|e| format!("{}: {e}", path.display()))?;
+    let parse_ms = t_parse.elapsed().as_secs_f64() * 1e3;
     // Each queue starts from the registers the old core had at the frame's start; an NFSAVE1 save has none (a named hole).
+    let t_regs = Instant::now();
     let seeds = save.regs(i)?;
+    let regs_ms = t_regs.elapsed().as_secs_f64() * 1e3;
+    // RDCOST=1: timers on the file host runs. RDCOST=2: plain file host runs, then the same frame on the direct host.
+    let mode = std::env::var("RDCOST").ok().and_then(|v| v.trim().parse::<u32>().ok()).unwrap_or(0);
+    let rd = mode == 1;
+    super::rdcost::ON.store(false, std::sync::atomic::Ordering::Relaxed);
+    let cal = if mode >= 1 { super::rdcost::calibrate() } else { (0.0, 0.0) };
+    super::rdcost::ON.store(rd, std::sync::atomic::Ordering::Relaxed);
+    super::rdcost::TRACK.store(mode == 2, std::sync::atomic::Ordering::Relaxed);
+    // Per timed run: (ticks per bucket, entries per bucket, child entries per bucket, ticks per ms of that run).
+    let mut rd_runs: Vec<RdRun> = Vec::new();
     let one = |host: &Arc<FileHost>| -> Result<trace::ReplayReport, String> {
         host.reset(i)?;
         Ok(trace::replay_on(&records, host.clone(), &|a, w| host.put(a, w), seeds.as_deref().unwrap_or(&[])))
     };
     let t = Instant::now();
+    super::rdcost::start();
+    let k0 = super::rdcost::now();
     let report = one(host)?;
+    let k1 = super::rdcost::now();
     let cold_ms = t.elapsed().as_secs_f64() * 1e3;
+    let cold_rd = { let (a, b, c) = super::rdcost::stop(); (a, b, c, (k1 - k0) as f64 / cold_ms) };
+    super::rdcost::TRACK.store(false, std::sync::atomic::Ordering::Relaxed);
     let holes = host.holes();
     let shown = match save.meta.display[i] {
         Some(d) => format!("{}x{}:{}:{:#x}", d.width, d.height, d.format, d.address),
@@ -146,10 +167,24 @@ pub fn run_frame(host: &Arc<FileHost>, i: usize, loops: usize) -> Result<FrameRu
     text.push_str(&format!("blocks_inflated {}\n", save.inflated.load(std::sync::atomic::Ordering::Relaxed)));
     text.push_str(&format!("cold_ms {cold_ms:.3} (first run: inflates the blocks it touches)\n"));
     let mut loop_ms = Vec::with_capacity(loops);
-    for _ in 0..loops {
+    // PRIVATE rdcost: the `loops` runs are plain (timers off); RDCOST=1 adds `loops` timed runs between them (plain and
+    // timed alternate, so the machine's load falls on both alike).
+    let step = 1 + rd as usize;
+    for n in 0..loops * step {
+        let timed_run = rd && n % 2 == 1;
+        super::rdcost::ON.store(timed_run, std::sync::atomic::Ordering::Relaxed);
         let t = Instant::now();
+        super::rdcost::start();
+        let k0 = super::rdcost::now();
         let again = one(host)?;
-        loop_ms.push(t.elapsed().as_secs_f64() * 1e3);
+        let k1 = super::rdcost::now();
+        let ms = t.elapsed().as_secs_f64() * 1e3;
+        let (a, b, c) = super::rdcost::stop();
+        if !timed_run {
+            loop_ms.push(ms);
+        } else {
+            rd_runs.push((a, b, c, (k1 - k0) as f64 / ms));
+        }
         let (a, b) = (again.queue("gfx").map(|q| q.counts), report.queue("gfx").map(|q| q.counts));
         if a.map(|c| (c.packets, c.draws, c.dispatches, c.waits, c.labels, c.flips)) != b.map(|c| (c.packets, c.draws, c.dispatches, c.waits, c.labels, c.flips)) || host.holes().len() != holes.len() {
             return Err(format!("frame {i}: a repeated run counted differently from the first (the replay is not repeatable)"));
@@ -158,7 +193,153 @@ pub fn run_frame(host: &Arc<FileHost>, i: usize, loops: usize) -> Result<FrameRu
     if let Some((min, median, max)) = stats(&loop_ms) {
         text.push_str(&format!("loop runs={} cpu_ms_per_frame min={min:.3} median={median:.3} max={max:.3} (read and issue, everything warm; a floor, not play speed)\n", loop_ms.len()));
     }
+    text.push_str(&format!("rdcost once trace_read_ms={read_ms:.3} trace_parse_ms={parse_ms:.3} regs_read_ms={regs_ms:.3} records={} trace_bytes={}
+", records.len(), bytes.len()));
+    if rd {
+        super::rdcost::ON.store(false, std::sync::atomic::Ordering::Relaxed);
+        let plain = stats(&loop_ms).map_or(0.0, |s| s.1);
+        let k = rdcost_scale(&rd_runs, cal, plain);
+        text.push_str(&rdcost_table(&[cold_rd], cal, k, "cold"));
+        text.push_str(&rdcost_table(&rd_runs, cal, k, "loop"));
+    }
+    if mode == 2 {
+        text.push_str(&rdcost_direct(host, i, &records, seeds.as_deref().unwrap_or(&[]), &report, loops, cal)?);
+    }
     Ok(FrameRun { text, holes: holes.len() + regs_hole as usize, loop_ms })
+}
+
+/// PRIVATE rdcost: the frame on the direct host (the touched blocks at their guest addresses, read by pointer):
+/// `loops` plain runs (median), then `loops` runs with the timers (table). Every run must count as the file host run did.
+fn rdcost_direct(host: &Arc<FileHost>, i: usize, records: &[trace::Record], seeds: &[(u32, super::savefmt::RegSeed)], want: &trace::ReplayReport, loops: usize, cal: (f64, f64)) -> Result<String, String> {
+    use super::rdcost::{self, DirectHost};
+    use std::sync::atomic::Ordering;
+    let save = host.save().clone();
+    let flip = match save.meta.display[i] {
+        Some(d) => Ok(super::effects::FlipInfo { display_ordinal: save.meta.flip[i], address: d.address, width: d.width, height: d.height, pitch: 0, pixel_format: d.format }),
+        None => Err(super::file_host::ERR_NO_DISPLAY),
+    };
+    let direct = Arc::new(DirectHost::new(host.rdcost_image(), flip)?);
+    let same = |r: &trace::ReplayReport| -> Vec<String> {
+        r.rows().iter().map(|l| l.split(' ').filter(|w| !w.starts_with("ms_per_flip=") && !w.starts_with("wait_ms=")).collect::<Vec<_>>().join(" ")).collect()
+    };
+    let want_rows = same(want);
+    let mut plain = Vec::new();
+    let mut timed = Vec::new();
+    let mut busy: std::collections::BTreeMap<String, Vec<f64>> = Default::default();
+    let mut proto: [Vec<f64>; 3] = Default::default();
+    // (Round robin: each round runs every pass once, so the machine's load falls on all passes alike.)
+    for _ in 0..loops {
+        for pass in 0..5 {
+            direct.restore();
+            rdcost::ON.store(pass == 1, Ordering::Relaxed);
+            rdcost::PROTO.store(if pass >= 2 { pass as u32 - 1 } else { 0 }, Ordering::Relaxed);
+            let t = Instant::now();
+            rdcost::start();
+            let k0 = rdcost::now();
+            let dput = direct.clone();
+            let r = trace::replay_on(records, direct.clone(), &move |a, w| dput.put(a, w), seeds);
+            let k1 = rdcost::now();
+            let ms = t.elapsed().as_secs_f64() * 1e3;
+            let (a, b, c) = rdcost::stop();
+            rdcost::ON.store(false, Ordering::Relaxed);
+            rdcost::PROTO.store(0, Ordering::Relaxed);
+            if same(&r) != want_rows {
+                return Err(format!("frame {i}: the direct host run counted differently from the file host run"));
+            }
+            if pass == 0 {
+                for q in &r.queues {
+                    busy.entry(q.queue.clone()).or_default().push(q.counts.busy_ns as f64 / 1e6);
+                }
+                plain.push(ms);
+            } else if pass == 1 {
+                timed.push((a, b, c, (k1 - k0) as f64 / ms));
+            } else {
+                proto[pass - 2].push(ms);
+            }
+        }
+    }
+    let mut out = String::new();
+    if let Some((lo, mid, hi)) = stats(&plain) {
+        out.push_str(&format!("rdcost direct blocks={} runs={} cpu_ms_per_frame min={lo:.3} median={mid:.3} max={hi:.3} (same rows as the file host run)
+", direct.blocks(), plain.len()));
+    }
+    for (b, v) in proto.iter().enumerate() {
+        if let Some((lo, mid, hi)) = stats(v) {
+            let what = ["pairs as one table", "command dwords by pointer", "both"][b];
+            out.push_str(&format!("rdcost direct proto={} ({what}) runs={} cpu_ms_per_frame min={lo:.3} median={mid:.3} max={hi:.3} (same rows)
+", b + 1, v.len()));
+        }
+    }
+    for (q, v) in &busy {
+        if let Some((lo, mid, hi)) = stats(v) {
+            out.push_str(&format!("rdcost direct queue={q} busy_ms median={mid:.3} min={lo:.3} max={hi:.3}
+"));
+        }
+    }
+    let k = rdcost_scale(&timed, cal, stats(&plain).map_or(0.0, |s| s.1));
+    out.push_str(&rdcost_table(&timed, cal, k, "direct"));
+    Ok(out)
+}
+
+type RdRun = ([u64; super::rdcost::N], [u64; super::rdcost::N], [u64; super::rdcost::N], f64);
+
+fn rd_med(mut v: Vec<f64>) -> (f64, f64, f64) {
+    v.sort_by(|a, b| a.total_cmp(b));
+    let m = if v.len() % 2 == 1 { v[v.len() / 2] } else { (v[v.len() / 2 - 1] + v[v.len() / 2]) / 2.0 };
+    (m, v[0], v[v.len() - 1])
+}
+
+/// The timers' cost units of bucket `b` in a run (ticks at the calibrated cost): its entries and the entries made inside it.
+fn rd_units(r: &RdRun, b: usize, cal: (f64, f64)) -> f64 {
+    if (super::rdcost::C_PAIRS..=super::rdcost::C_PACKETS).contains(&b) {
+        return 0.0;
+    }
+    r.1[b] as f64 * cal.0 + r.2[b] as f64 * cal.1
+}
+
+/// PRIVATE rdcost: the scale on the calibrated timer cost that makes the timed runs' median total equal the plain
+/// runs' median (the timers' real cost in this code, measured; the calibration loop's cost is only the shape).
+fn rdcost_scale(runs: &[RdRun], cal: (f64, f64), plain_ms: f64) -> f64 {
+    use super::rdcost::N;
+    if runs.is_empty() || plain_ms <= 0.0 {
+        return 1.0;
+    }
+    let raw = rd_med(runs.iter().map(|r| r.0.iter().sum::<u64>() as f64 / r.3).collect()).0;
+    let units = rd_med(runs.iter().map(|r| (0..N).map(|b| rd_units(r, b, cal)).sum::<f64>() / r.3).collect()).0;
+    ((raw - plain_ms) / units.max(1e-9)).max(0.0)
+}
+
+/// PRIVATE rdcost: per bucket, the median (min, max) over the runs of its own time, less the timers' cost (calibrated
+/// shape times the measured scale `k`).
+fn rdcost_table(runs: &[RdRun], cal: (f64, f64), k: f64, tag: &str) -> String {
+    use super::rdcost::{N, NAMES};
+    if runs.is_empty() {
+        return String::new();
+    }
+    let net = |r: &RdRun, b: usize| -> f64 { ((r.0[b] as f64 - k * rd_units(r, b, cal)).max(0.0)) / r.3 };
+    let raw_total = rd_med(runs.iter().map(|r| r.0.iter().sum::<u64>() as f64 / r.3).collect());
+    let net_total = rd_med(runs.iter().map(|r| (0..N).map(|b| net(r, b)).sum::<f64>()).collect());
+    let entries: u64 = (0..N).filter(|b| !(super::rdcost::C_PAIRS..=super::rdcost::C_PACKETS).contains(b)).map(|b| runs[0].1[b]).sum();
+    let mut out = format!(
+        "rdcost {tag} runs={} cal_ticks_per_entry inner={:.1} outer={:.1} scale={k:.3} ticks_per_ms={:.0} raw_total_ms={:.3} net_total_ms={:.3} (min {:.3} max {:.3}) timer_entries_per_run={entries}
+",
+        runs.len(), cal.0, cal.1, runs[0].3, raw_total.0, net_total.0, net_total.1, net_total.2
+    );
+    for b in 0..N - 2 {
+        if (super::rdcost::C_PAIRS..=super::rdcost::C_PACKETS).contains(&b) {
+            out.push_str(&format!("rdcost {tag} {}={}
+", NAMES[b], runs[0].1[b]));
+            continue;
+        }
+        let (m, lo, hi) = rd_med(runs.iter().map(|r| net(r, b)).collect());
+        let raw = rd_med(runs.iter().map(|r| r.0[b] as f64 / r.3).collect()).0;
+        out.push_str(&format!(
+            "rdcost {tag} bucket={:<48} net_ms={m:8.3} min={lo:8.3} max={hi:8.3} share={:5.1}% raw_ms={raw:8.3} entries={}
+",
+            NAMES[b], 100.0 * m / net_total.0.max(1e-9), runs[0].1[b]
+        ));
+    }
+    out
 }
 
 /// The command line's run. Returns the exit code.

@@ -60,6 +60,10 @@ pub mod hole {
     /// A texture or target read before anything in this frame wrote it, whose frame-start bytes the save does not
     /// prove: filled with the hole pattern.
     pub const READ_BEFORE_WRITE: &str = "read_before_write";
+    /// A command that runs reads an image whose contents nothing proved at that point (made with the hole pattern or
+    /// carried incomplete, and no command that ran has written it this frame). Its refusal name when the surface has
+    /// no `read_before_write` of its own.
+    pub const IMAGE_CONTENTS_UNPROVEN: &str = "image_contents_unproven";
     /// A wait whose word no queue and no read back can produce: the walk stops.
     pub const WAIT_WORD_UNFOUND: &str = "wait_word_unfound";
     /// The display buffer's transfer to the PNG is not proven by the format word.
@@ -349,6 +353,14 @@ pub trait ImageStore {
     /// a later read of the surface is of contents the frame's writer did not produce (named `read_before_write`).
     fn refused_write(&mut self, base: u64) {
         let _ = base;
+    }
+    /// Whether a command that runs may read the surface at `base` now: None when its contents are proven (the save
+    /// proves them, or a command that ran wrote it this frame), else the name the reader is refused by. The hole
+    /// pattern a store fills a surface with is for the hole picture only; no command that runs reads it. A store that
+    /// keeps no such record says None (the default).
+    fn unproven_contents(&self, base: u64) -> Option<&'static str> {
+        let _ = base;
+        None
     }
     /// The frame-start holes of the target at `base` that are not named yet: its contents at the start of the frame, as
     /// far as the save does not prove them (unproven contents, DCC, depth, HTILE, stencil), each with the surface's

@@ -658,6 +658,8 @@ enum Purpose {
 struct WriteLedger {
     /// A surface a draw or dispatch fetched for writing, or one a refused or skipped draw would have written.
     attempted: BTreeSet<u64>,
+    /// A surface a refused or skipped command would have written (`refused_write`), not a mere fetch for writing.
+    skipped: BTreeSet<u64>,
     /// A surface work was recorded to.
     recorded: BTreeSet<u64>,
     /// A surface whose `read_before_write` is already named (by its creation or by a read).
@@ -1375,6 +1377,12 @@ impl ImageStore for NativeImages {
 
     fn refused_write(&mut self, base: u64) {
         self.ledger.attempt(base);
+        self.ledger.skipped.insert(base);
+    }
+
+    fn unproven_contents(&self, base: u64) -> Option<&'static str> {
+        let e = self.surfaces.get(&base)?;
+        unproven_name(self.ledger.is_recorded(base), self.ledger.skipped.contains(&base), self.ledger.named.contains(&base), e.created_holes, e.incomplete)
     }
 
     fn written(&self, base: u64) -> Option<Surface> {
@@ -1405,6 +1413,17 @@ impl ImageStore for NativeImages {
         self.ledger = WriteLedger::default();
         self.frame_no += 1;
     }
+}
+
+/// The refusal name for a command that runs and reads a surface, or None when the contents are proven. A surface a
+/// recorded command wrote this frame is proven. Otherwise it is unproven when a writer of it was refused or skipped
+/// (`skipped`), when it was made with named holes (`created_holes`: the hole pattern is what it holds), or when
+/// it was carried from a frame that wrote it incompletely (`incomplete`). `named`: its `read_before_write` is named.
+fn unproven_name(recorded: bool, skipped: bool, named: bool, created_holes: bool, incomplete: bool) -> Option<&'static str> {
+    if recorded || !(skipped || created_holes || incomplete) {
+        return None;
+    }
+    Some(if skipped || named { hole::READ_BEFORE_WRITE } else if incomplete && !created_holes { name::CARRY_INCOMPLETE } else { hole::IMAGE_CONTENTS_UNPROVEN })
 }
 
 /// Whether any 64 KiB block of `changed` overlaps the guest range `start..start + len`.

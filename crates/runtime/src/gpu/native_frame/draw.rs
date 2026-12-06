@@ -1207,8 +1207,18 @@ fn check_unrun_reads(cx: &Ctx<'_>, pair: &StagePair, items: [&[Item]; 2], issue:
                     }
                 }
                 Item::Image { res, .. } => {
-                    if super::images::texture_bytes(&io.texture(res)?).is_ok_and(|r| unrun.covers_memory(r)) {
+                    let t = io.texture(res)?;
+                    if super::images::texture_bytes(&t).is_ok_and(|r| unrun.covers_memory(r)) {
                         return Err(hole::READ_BEFORE_WRITE);
+                    }
+                    // The image's own contents: nothing that ran wrote them and the save does not prove them.
+                    if let Some(name) = cx.images.unproven_contents(Tsharp::decode(&t).base) {
+                        return Err(name);
+                    }
+                }
+                Item::StorageImage { res, .. } if io.is_read(res) => {
+                    if let Some(name) = cx.images.unproven_contents(Tsharp::decode(&io.storage_texture(res)?).base) {
+                        return Err(name);
                     }
                 }
                 _ => {}

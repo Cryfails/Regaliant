@@ -1497,6 +1497,12 @@ impl SeamCompute {
                     if super::images::texture_bytes(&w).is_ok_and(|r| cx.unrun.covers_memory(r)) {
                         unrun_read.get_or_insert((hole::READ_BEFORE_WRITE, t.base));
                     }
+                    // The image's own contents: nothing that ran wrote them and the save does not prove them.
+                    if res.read {
+                        if let Some(name) = cx.images.unproven_contents(t.base) {
+                            unrun_read.get_or_insert((name, t.base));
+                        }
+                    }
                     bound.push(Bound::Image { binding: slot.binding, surface, written: res.written });
                 }
                 ResKind::Sampler => {

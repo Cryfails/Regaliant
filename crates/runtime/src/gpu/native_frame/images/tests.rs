@@ -839,3 +839,18 @@ fn a_write_through_an_unmapped_mip_range_is_bounded_by_the_whole_chain_and_never
     // And one it refuses for another reason stays refused.
     assert_eq!(texture_write_bytes(&with(3, (good()[3] & 0x0fff_ffff) | (14 << 28))), Err(name::TEXTURE_TYPE));
 }
+
+#[test]
+fn unproven_contents_are_named_by_what_is_known_of_the_surface() {
+    // (recorded, skipped, named, created_holes, incomplete)
+    let n = super::unproven_name;
+    // A surface the save proves, or one a command that ran wrote, is read.
+    assert_eq!(n(false, false, false, false, false), None);
+    assert_eq!(n(true, false, true, true, true), None);
+    assert_eq!(n(true, true, false, false, false), None);
+    // A skipped writer, or the hole pattern, or an incomplete carry, and nothing that ran wrote it.
+    assert_eq!(n(false, true, false, false, false), Some(hole::READ_BEFORE_WRITE));
+    assert_eq!(n(false, false, true, true, false), Some(hole::READ_BEFORE_WRITE));
+    assert_eq!(n(false, false, false, true, false), Some(hole::IMAGE_CONTENTS_UNPROVEN));
+    assert_eq!(n(false, false, false, false, true), Some(name::CARRY_INCOMPLETE));
+}

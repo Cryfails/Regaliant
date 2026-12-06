@@ -166,6 +166,8 @@ struct Imgs {
     writes: Vec<(&'static str, u64)>,
     /// The frame-start holes of targets: (base, name).
     start: Vec<(u64, &'static str)>,
+    /// Surfaces whose contents nothing proved: (base, the refusal name).
+    unproven: Vec<(u64, &'static str)>,
 }
 
 fn surface(base: u64, format: vk::Format, aspect: vk::ImageAspectFlags) -> Surface {
@@ -212,6 +214,9 @@ impl seam::ImageStore for Imgs {
     }
     fn refused_write(&mut self, base: u64) {
         self.writes.push(("refused", base));
+    }
+    fn unproven_contents(&self, base: u64) -> Option<&'static str> {
+        self.unproven.iter().find(|(b, _)| *b == base).map(|(_, n)| *n)
     }
     fn start_holes(&self, base: u64) -> Vec<Hole> {
         let area = Some(Area { surface: base, x: 0, y: 0, w: 3840, h: 2160 });
@@ -299,7 +304,7 @@ fn rig() -> Rig {
         arena: Spy { inner: OneRun { base: 0x10_0000, bytes: vec![0; 0x4000], save_holes: Vec::new() }, reads: Default::default(), gpu_written: Vec::new() },
         rec: Rec { cb, log: log.clone(), barrier: barrier.clone(), readback: None },
         holes: HoleList::default(),
-        imgs: Imgs { log, fail_texture: None, writes: Vec::new(), start: Vec::new() },
+        imgs: Imgs { log, fail_texture: None, writes: Vec::new(), start: Vec::new(), unproven: Vec::new() },
         store: Store(Ok(program(vec![], true))),
         unrun: Unrun::default(),
         instance,
@@ -1628,6 +1633,40 @@ fn a_texture_over_memory_a_skipped_buffer_write_covers_is_refused_as_read_before
     assert_eq!(go(&|u| u.note(GuestRange { base: base - 8, len: 8 })), Verdict::Done);
     // An image a skipped command would have written is the image store's (by base), not this check's.
     assert_eq!(go(&|u| u.note_image(GuestRange { base, len: 0x1_0000 })), Verdict::Done);
+}
+
+#[test]
+fn a_texture_of_unproven_contents_is_refused_and_its_target_becomes_unrun() {
+    let (base, target) = (0x20_0000u64, 0x10d0980000u64);
+    let go = |unproven: Vec<(u64, &'static str)>| {
+        let mut r = indexed_rig();
+        let (vs, mut ps, named) = textured(0x1000, 0x10_0100);
+        if let Some(Resolved::Image(t)) = ps.as_mut().map(|p| &mut p.resources[0]) {
+            *t = Tsharp::decode(&good_t(base));
+        }
+        *r.script.borrow_mut() = Some(Ok((vs, ps)));
+        r.store = Store(Ok(program(named, true)));
+        r.imgs.unproven = unproven;
+        let v = r.auto(&regs_with(target));
+        (v, r)
+    };
+    // Where it matters: the sampled image holds the hole pattern or was only written by skipped commands. The reader
+    // is refused by the store's name, nothing is recorded, and its target is named refused and goes on the book
+    // (the reader's own readers are refused in turn).
+    for name in [hole::READ_BEFORE_WRITE, hole::IMAGE_CONTENTS_UNPROVEN] {
+        let (v, mut r) = go(vec![(base, name)]);
+        assert_eq!(v, Verdict::Skip(name));
+        assert_eq!(r.imgs.writes, [("refused", target)]);
+        assert!(r.unrun.images.overlaps(target, target + 1));
+        assert_eq!(count(&r.take(), "draw "), 0);
+    }
+    // Where it must change nothing: an image the store proves (written by a draw that ran, or saved) is read, and
+    // another image's contents being unproven does not matter.
+    let (v, r) = go(vec![]);
+    assert_eq!(v, Verdict::Done);
+    assert!(r.unrun.images.overlaps(target, target + 1) == false);
+    let (v, _) = go(vec![(base + 0x10_0000, hole::READ_BEFORE_WRITE)]);
+    assert_eq!(v, Verdict::Done);
 }
 
 #[test]

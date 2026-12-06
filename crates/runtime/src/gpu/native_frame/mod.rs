@@ -40,8 +40,6 @@ pub(crate) mod saved_mem;
 pub mod replay_cli;
 pub(crate) mod present;
 pub mod save;
-#[cfg(feature = "stage-compare")]
-pub mod stage_compare;
 pub mod stagedecode;
 pub mod savedstore;
 pub mod savefmt;

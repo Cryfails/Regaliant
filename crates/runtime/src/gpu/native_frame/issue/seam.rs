@@ -181,6 +181,18 @@ pub trait Arena {
     fn cpu_word(&self, _sub: u32, _addr: u64) -> Option<u32> {
         None
     }
+    /// The version of the 4096-byte page at `page` that submission `sub` sees (`cpuv-<i>.bin`): its number among the frame's
+    /// versions and its bytes. None: the save holds no version of that page for that submission (the default).
+    fn cpu_page(&self, _sub: u32, _page: u64) -> Option<(u32, &[u8])> {
+        None
+    }
+    /// The number of the version (`cpu_page`) the device holds at `page` after a replay swap. None: the device holds the
+    /// frame's loaded bytes, whichever version they match (the default).
+    fn cpu_on_device(&self, _page: u64) -> Option<u32> {
+        None
+    }
+    /// A replay swap of `page` to version `ver` was recorded: the device holds it from here.
+    fn set_cpu_on_device(&self, _page: u64, _ver: u32) {}
     /// Whether recorded device work of this frame wrote any byte of the range through a buffer (a shader store to a
     /// storage buffer, a draw's stream write). An image made from this memory does not see such a write: a `VkImage` in
     /// optimal tiling is a separate allocation, and Vulkan does not mirror a buffer write into it. The default says no
@@ -501,6 +513,12 @@ pub trait ImageStore {
     fn held(&self, base: u64) -> Option<Surface> {
         self.written(base)
     }
+    /// How many times the store made an image larger in layers (`NativeImages::grow`). A command that fetches several
+    /// surfaces and sees this change between its first and last fetch may hold a handle of the image that was
+    /// replaced, and refuses. Zero by default.
+    fn grown(&self) -> u64 {
+        0
+    }
     /// A draw or dispatch that writes the surface at `base` was recorded. Fetching a target or a storage image does
     /// not count: a draw can still be refused after its targets were made. The default keeps no record.
     fn mark_written(&mut self, base: u64) {
@@ -539,24 +557,33 @@ pub trait ImageStore {
     fn refused_write(&mut self, base: u64) {
         let _ = base;
     }
-    /// [`ImageStore::mark_written`] for mip levels `lo..=hi` of the surface at `base`. The default is the whole-surface
-    /// call and keeps no level record.
-    fn mark_written_levels(&mut self, base: u64, lo: u32, hi: u32) {
-        let _ = (lo, hi);
+    /// [`ImageStore::mark_written`] for mip levels `lo..=hi` and the array layers `layers` (first, count) of the surface
+    /// at `base`. The default is the whole-surface call and keeps no level or layer record.
+    fn mark_written_levels(&mut self, base: u64, lo: u32, hi: u32, layers: (u32, u32)) {
+        let _ = (lo, hi, layers);
         self.mark_written(base);
     }
-    /// [`ImageStore::refused_write`] for mip levels `lo..=hi`.
-    fn refused_write_levels(&mut self, base: u64, lo: u32, hi: u32) {
-        let _ = (lo, hi);
+    /// [`ImageStore::mark_written`] for the array layers `layers` (first, count) of the surface's base level: a target's
+    /// slice range.
+    fn mark_written_layers(&mut self, base: u64, layers: (u32, u32)) {
+        self.mark_written_levels(base, 0, 0, layers);
+    }
+    /// [`ImageStore::refused_write`] for mip levels `lo..=hi` and the array layers `layers` (first, count).
+    fn refused_write_levels(&mut self, base: u64, lo: u32, hi: u32, layers: (u32, u32)) {
+        let _ = (lo, hi, layers);
         self.refused_write(base);
     }
-    /// Whether a command that runs may read mip levels `lo..=hi` of the surface at `base` now: None when the contents of
-    /// every one are proven (the save proves them, or a command that ran wrote the level this frame with no refused or
-    /// skipped writer of it), else the name the reader is refused by and the first level that fails. The hole pattern a
-    /// store fills a surface with is for the hole picture only; no command that runs reads it. A store that keeps no
-    /// such record says None (the default).
-    fn unproven_contents(&self, base: u64, lo: u32, hi: u32) -> Option<(&'static str, u32)> {
-        let _ = (base, lo, hi);
+    /// [`ImageStore::refused_write`] for the array layers `layers` (first, count) of the surface's base level.
+    fn refused_write_layers(&mut self, base: u64, layers: (u32, u32)) {
+        self.refused_write_levels(base, 0, 0, layers);
+    }
+    /// Whether a command that runs may read mip levels `lo..=hi` and the array layers `layers` (first, count) of the
+    /// surface at `base` now: None when the contents of every one are proven (the save proves them, or a command that
+    /// ran wrote the level and layer this frame with no refused or skipped writer of it since), else the name the
+    /// reader is refused by and the first level that fails. The hole pattern a store fills a surface with is for the
+    /// hole picture only; no command that runs reads it. A store that keeps no such record says None (the default).
+    fn unproven_contents(&self, base: u64, lo: u32, hi: u32, layers: (u32, u32)) -> Option<(&'static str, u32)> {
+        let _ = (base, lo, hi, layers);
         None
     }
     /// The frame-start holes of the target at `base` that are not named yet: its contents at the start of the frame, as

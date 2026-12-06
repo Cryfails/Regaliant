@@ -724,6 +724,8 @@ mod seam_consumer {
         log: Vec<String>,
         back: [u32; 3],
         patch: Vec<(usize, u32)>,
+        /// (offset, words) of each `cp_write`.
+        cp_writes: Vec<(u64, usize)>,
         hazards: super::super::issue::barrier::Hazards,
     }
 
@@ -738,7 +740,8 @@ mod seam_consumer {
         fn image_use(&mut self, image: vk::Image, _aspect: vk::ImageAspectFlags, u: Use) {
             self.log.push(format!("image {} {u:?}", image.as_raw()));
         }
-        fn cp_write(&mut self, _dst: BufRef, _words: &[u32]) -> Result<(), &'static str> {
+        fn cp_write(&mut self, dst: BufRef, words: &[u32]) -> Result<(), &'static str> {
+            self.cp_writes.push((dst.offset, words.len()));
             Ok(())
         }
         fn cp_copy(&mut self, _src: BufRef, _dst: BufRef) -> Result<(), &'static str> {
@@ -1100,6 +1103,8 @@ mod seam_consumer {
     struct VersionedArena {
         run: OneRun,
         vers: Vec<crate::gpu::native_frame::savefmt::CpuVer>,
+        /// The version each page holds on the device after a swap.
+        dev: std::cell::RefCell<std::collections::HashMap<u64, u32>>,
     }
 
     impl Arena for VersionedArena {
@@ -1121,6 +1126,15 @@ mod seam_consumer {
         fn cpu_word(&self, sub: u32, addr: u64) -> Option<u32> {
             super::super::issue::arena::cpu_word_of(&self.vers, sub, addr)
         }
+        fn cpu_page(&self, sub: u32, page: u64) -> Option<(u32, &[u8])> {
+            super::super::issue::arena::cpu_page_of(&self.vers, sub, page)
+        }
+        fn cpu_on_device(&self, page: u64) -> Option<u32> {
+            self.dev.borrow().get(&page).copied()
+        }
+        fn set_cpu_on_device(&self, page: u64, ver: u32) {
+            self.dev.borrow_mut().insert(page, ver);
+        }
     }
 
     #[test]
@@ -1133,7 +1147,7 @@ mod seam_consumer {
         page[..16].copy_from_slice(&vsharp(BUFFER, 64).iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>());
         page[0x10..0x14].copy_from_slice(&0x1234u32.to_le_bytes());
         let b = CpuVer { page: TABLE, first_sub: 2, last_sub: 4, bytes: page };
-        let mut arena = VersionedArena { run, vers: vec![b] };
+        let mut arena = VersionedArena { run, vers: vec![b], dev: Default::default() };
         let d = direct_packet([1, 1, 1], 0);
         let regs = regs_for(READER_AT, TABLE);
         let call = |t: &mut Rig, arena: &VersionedArena, at: &At| {
@@ -1161,6 +1175,42 @@ mod seam_consumer {
         // The strict default: an arena that does not say what else names the range lifts nothing.
         let strict = OneRun { base: MEM, bytes: vec![0; 16], save_holes: vec![(GuestRange { base: MEM, len: 16 }, "cpu_rewrote_between_reads".into())] };
         assert_eq!(strict.save_hole_besides(GuestRange { base: MEM, len: 4 }, "cpu_rewrote_between_reads"), Some("cpu_rewrote_between_reads"));
+    }
+
+    #[test]
+    fn a_buffer_over_a_rewritten_page_is_swapped_to_its_submissions_version_only_when_the_version_changes() {
+        use crate::gpu::native_frame::savefmt::CpuVer;
+        // The buffer the reader binds lies in a page the CPU rewrote: version A for submissions 2 to 4, B for 5 to 6.
+        let run = memory(vec![(GuestRange { base: BUFFER, len: 0x1000 }, "cpu_rewrote_between_reads".into())]);
+        let ver = |first_sub, last_sub, w: u8| CpuVer { page: BUFFER, first_sub, last_sub, bytes: vec![w; 4096] };
+        let mut arena = VersionedArena { run, vers: vec![ver(2, 4, 0xA), ver(5, 6, 0xB)], dev: Default::default() };
+        let d = direct_packet([1, 1, 1], 0);
+        let regs = regs_for(READER_AT, TABLE);
+        let call = |t: &mut Rig, arena: &VersionedArena, submit: u64| {
+            let mut cx = Ctx::replay(Io { arena, rec: &mut t.rec, holes: &mut t.holes }, &mut t.images, &t.store, &mut t.unrun);
+            t.c.dispatch(&At { submit, ..at() }, &d, hash_of(&READER), &regs, &mut cx)
+        };
+        let mut t = rig(vec![]);
+        // The first use puts version A on the device (the loaded bytes are no known version); no hole is noted.
+        assert_eq!(call(&mut t, &arena, 3), Verdict::Done);
+        assert_eq!(t.rec.cp_writes, vec![(BUFFER - MEM, 1024)]);
+        assert!(t.holes.0.is_empty(), "{:?}", t.holes.0);
+        // The same version again: no write. Another version: one write.
+        assert_eq!(call(&mut t, &arena, 4), Verdict::Done);
+        assert_eq!(t.rec.cp_writes.len(), 1);
+        assert_eq!(call(&mut t, &arena, 5), Verdict::Done);
+        assert_eq!(t.rec.cp_writes.len(), 2);
+        assert!(t.holes.0.is_empty(), "{:?}", t.holes.0);
+        // No version for the submission (9): the dispatch runs as before and names the hole; nothing is written.
+        assert_eq!(call(&mut t, &arena, 9), Verdict::Done);
+        assert_eq!(t.rec.cp_writes.len(), 2);
+        assert_eq!(t.holes.0[0].name, "cpu_rewrote_between_reads");
+        // Another hole beside it on the page: still the named hole, nothing written.
+        arena.run.save_holes.push((GuestRange { base: BUFFER + 0x80, len: 4 }, "read_after_cpu_wait".into()));
+        let mut t = rig(vec![]);
+        assert_eq!(call(&mut t, &arena, 3), Verdict::Done);
+        assert!(t.rec.cp_writes.is_empty());
+        assert_eq!(t.holes.0.len(), 1);
     }
 
     #[test]

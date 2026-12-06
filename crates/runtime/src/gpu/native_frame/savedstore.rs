@@ -47,6 +47,9 @@ pub struct SavedStore {
     /// Why the store input refused each dispatch it could not make a shape for, by the dispatch packet's address
     /// (`dispatch-refusals.txt` of the input folder; none for an input made before it existed).
     refusals: BTreeMap<u64, &'static str>,
+    /// The programs the shared store's build refused at lowering, by id (`KeyList::refused`): a lookup that finds no
+    /// program for the id gives back that name instead of `store_miss`. Empty for a per-save store.
+    compute_refused: BTreeMap<(u64, bool), &'static str>,
     found: Mutex<BTreeMap<(u64, Option<u64>, Option<u8>, Option<u64>), Result<Arc<GraphicsProgram>, &'static str>>>,
 }
 
@@ -102,19 +105,23 @@ fn program_of(e: GraphicsEntry) -> Result<GraphicsProgram, &'static str> {
 pub const DISPATCH_REFUSALS: &str = "dispatch-refusals.txt";
 
 /// Reads the file. A packet address named twice with different refusals is left out (the miss then stays `store_miss`).
-fn read_refusals(input: &Path) -> BTreeMap<u64, &'static str> {
-    let mut seen: BTreeMap<u64, Option<&'static str>> = BTreeMap::new();
+pub(crate) fn read_refusal_names(input: &Path) -> BTreeMap<u64, String> {
+    let mut seen: BTreeMap<u64, Option<String>> = BTreeMap::new();
     let Ok(text) = std::fs::read_to_string(input.join(DISPATCH_REFUSALS)) else { return BTreeMap::new() };
     for line in text.lines() {
         let Some((addr, name)) = line.split_once(' ') else { continue };
         let Some(addr) = addr.strip_prefix("0x").and_then(|a| u64::from_str_radix(a, 16).ok()) else { continue };
-        let name: &'static str = Box::leak(name.trim().to_string().into_boxed_str());
-        let entry = seen.entry(addr).or_insert(Some(name));
-        if *entry != Some(name) {
+        let name = name.trim();
+        let entry = seen.entry(addr).or_insert_with(|| Some(name.to_owned()));
+        if entry.as_deref() != Some(name) {
             *entry = None;
         }
     }
     seen.into_iter().filter_map(|(a, n)| n.map(|n| (a, n))).collect()
+}
+
+fn read_refusals(input: &Path) -> BTreeMap<u64, &'static str> {
+    read_refusal_names(input).into_iter().map(|(a, n)| (a, crate::gpu::native_pass::direct::store::shared::intern(&n))).collect()
 }
 
 #[cfg(test)]
@@ -131,7 +138,7 @@ impl SavedStore {
         let (compute, report) = startup::load_saved_compute(c)?;
         println!("native store: {} compute programs loaded, {} failed to load", report.loaded, report.failed.len());
         let refusals = read_refusals(input);
-        Ok(SavedStore { store, compute, shared: false, refusals, found: Mutex::new(BTreeMap::new()) })
+        Ok(SavedStore { store, compute, shared: false, refusals, compute_refused: BTreeMap::new(), found: Mutex::new(BTreeMap::new()) })
     }
 
     /// Loads the shared store's programs for the keys of save `name` (`shared/saves/<name>.keys`), graphics and
@@ -143,17 +150,34 @@ impl SavedStore {
         let (store, keys) = NativeStore::load_shared(c, root, name)?;
         let (compute, report) = startup::load_shared_compute(c, root, &keys)?;
         println!("shared store {name}: {} graphics keys, {} compute programs loaded, {} failed to load", keys.graphics.len(), report.loaded, report.failed.len());
-        Ok(SavedStore { store, compute, shared: true, refusals: BTreeMap::new(), found: Mutex::new(BTreeMap::new()) })
+        let intern = crate::gpu::native_pass::direct::store::shared::intern;
+        let refusals = keys.dispatch.iter().map(|(p, n)| (*p, intern(n))).collect();
+        let compute_refused = keys.refused.iter().map(|(id, n)| (*id, intern(n))).collect();
+        Ok(SavedStore { store, compute, shared: true, refusals, compute_refused, found: Mutex::new(BTreeMap::new()) })
     }
+
+    /// A miss (`store_miss`) of `id` by the name the build's lowering refused it with, when it did.
+    fn named_miss(&self, id: &ComputeId, miss: &'static str) -> &'static str {
+        named_miss(&self.compute_refused, id, miss)
+    }
+}
+
+/// `miss` as the refusal the shared build recorded for `id`, if the lookup missed and the build named it; any
+/// other result of a lookup (an ambiguity, an unmatched spec) is never renamed.
+fn named_miss(refused: &BTreeMap<(u64, bool), &'static str>, id: &ComputeId, miss: &'static str) -> &'static str {
+    if miss != super::compute::refusal::STORE_MISS {
+        return miss;
+    }
+    refused.get(&(id.cs.get(), id.spec.wave64)).copied().unwrap_or(miss)
 }
 
 impl ComputeStore for SavedStore {
     fn compute(&self, id: &ComputeId) -> Result<CsProgram, &'static str> {
-        self.compute.compute(id)
+        self.compute.compute(id).map_err(|n| self.named_miss(id, n))
     }
 
     fn compute_for(&self, id: &ComputeId, specs: &DispatchSpecs) -> Result<CsProgram, &'static str> {
-        self.compute.compute_for(id, specs)
+        self.compute.compute_for(id, specs).map_err(|n| self.named_miss(id, n))
     }
 }
 
@@ -224,5 +248,21 @@ impl ShaderStore for SavedStore {
         let made = entry.and_then(program_of).map(Arc::new);
         self.found.lock().insert(k, made.clone());
         made
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gpu::native_frame::compute::{ComputeSpec, refusal};
+
+    #[test]
+    fn a_refused_id_gives_its_name_and_an_unknown_id_stays_store_miss() {
+        let id = |cs: u64, wave64| ComputeId { cs: std::num::NonZeroU64::new(cs).unwrap(), spec: ComputeSpec { wave64 } };
+        let refused: BTreeMap<(u64, bool), &'static str> = [((5, true), "translator_warning")].into();
+        assert_eq!(named_miss(&refused, &id(5, true), refusal::STORE_MISS), "translator_warning");
+        assert_eq!(named_miss(&refused, &id(5, false), refusal::STORE_MISS), refusal::STORE_MISS);
+        assert_eq!(named_miss(&refused, &id(6, true), refusal::STORE_MISS), refusal::STORE_MISS);
+        assert_eq!(named_miss(&refused, &id(5, true), refusal::STORE_SPEC_AMBIGUOUS), refusal::STORE_SPEC_AMBIGUOUS);
     }
 }

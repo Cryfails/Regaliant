@@ -22,7 +22,7 @@ use super::super::store_id::{Fnv, recorded_shader_control};
 use super::tool::Folder;
 use super::vulkan::Identity;
 use super::{BINARY_MAGIC, Bytes, MAX_BINARY_BYTES, Program, atomic_write, binary_magic_name, child, put_u32, put_u64, read_limited, recipe, resolved};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -100,6 +100,13 @@ pub(super) struct SharedRoot {
 pub(crate) struct KeyList {
     pub graphics: BTreeSet<u64>,
     pub compute: BTreeSet<u64>,
+    /// Compute programs the build's lowering refused, by (registered content hash, wave64): the refusal's name.
+    /// Rows `r <code hash> <wave64 0|1> <name>`. An id the shapes named differently is not here (a lookup stays `store_miss`).
+    pub refused: BTreeMap<(u64, bool), String>,
+    /// The store input's own refusal of a dispatch it made no shape for, by the dispatch packet's address: rows `d <packet> <name>`.
+    pub dispatch: BTreeMap<u64, String>,
+    /// Ids named by two different refusals in this build: never written, never listed.
+    pub(super) ambiguous: BTreeSet<(u64, bool)>,
 }
 
 static NEXT: AtomicU64 = AtomicU64::new(0);
@@ -454,14 +461,48 @@ impl KeyList {
         let mut list = Self::default();
         for line in text.lines().filter(|line| !line.trim().is_empty()) {
             let (kind, key) = line.split_once(' ').ok_or("bad key line")?;
-            let key = u64::from_str_radix(key.trim(), 16).map_err(|_| "bad key")?;
             match kind {
-                "g" => list.graphics.insert(key),
-                "c" => list.compute.insert(key),
+                "r" => {
+                    let mut f = key.splitn(3, ' ');
+                    let hash = u64::from_str_radix(f.next().unwrap_or("").trim(), 16).map_err(|_| "bad key")?;
+                    let wave64 = match f.next() { Some("0") => false, Some("1") => true, _ => return Err("bad wave".into()) };
+                    let name = f.next().map(str::trim).filter(|n| !n.is_empty()).ok_or("bad refusal name")?;
+                    list.refused.insert((hash, wave64), name.to_owned());
+                }
+                "d" => {
+                    let (packet, name) = key.split_once(' ').ok_or("bad dispatch row")?;
+                    let packet = u64::from_str_radix(packet.trim(), 16).map_err(|_| "bad key")?;
+                    let name = name.trim();
+                    if name.is_empty() { return Err("bad refusal name".into()); }
+                    list.dispatch.insert(packet, name.to_owned());
+                }
+                "g" | "c" => {
+                    let key = u64::from_str_radix(key.trim(), 16).map_err(|_| "bad key")?;
+                    if kind == "g" { list.graphics.insert(key); } else { list.compute.insert(key); }
+                }
                 _ => return Err("bad key kind".into()),
             };
         }
         Ok(list)
+    }
+
+    /// Records that the lowering refused the program (`hash`, `wave64`) by `name`. A second, different name for the
+    /// same id removes it: the lookup then stays `store_miss` (no guess between two refusals).
+    pub(super) fn refuse(&mut self, hash: u64, wave64: bool, name: &str) {
+        let id = (hash, wave64);
+        if self.ambiguous.contains(&id) {
+            return;
+        }
+        match self.refused.get(&id) {
+            Some(have) if have != name => {
+                self.refused.remove(&id);
+                self.ambiguous.insert(id);
+            }
+            Some(_) => {}
+            None => {
+                self.refused.insert(id, name.to_owned());
+            }
+        }
     }
 
     pub(super) fn render(&self) -> String {
@@ -471,6 +512,12 @@ impl KeyList {
         }
         for k in &self.compute {
             out.push_str(&format!("c {}\n", hex(*k)));
+        }
+        for ((hash, wave64), name) in &self.refused {
+            out.push_str(&format!("r {} {} {name}\n", hex(*hash), u8::from(*wave64)));
+        }
+        for (packet, name) in &self.dispatch {
+            out.push_str(&format!("d {} {name}\n", hex(*packet)));
         }
         out
     }
@@ -678,8 +725,30 @@ mod tests {
 
     #[test]
     fn the_key_list_round_trips_and_the_shared_folder_is_the_only_place_it_lives() {
-        let list = KeyList { graphics: [3, 1].into(), compute: [2].into() };
+        let list = KeyList { graphics: [3, 1].into(), compute: [2].into(), ..Default::default() };
         assert_eq!(KeyList::parse(&list.render()).unwrap(), list);
+        // Refused ids and the input's dispatch refusals round trip; an old g/c-only file parses to exactly its keys.
+        let mut named = list.clone();
+        named.refuse(0x10, true, "translator_warning");
+        named.refuse(0x10, false, "wave_mode_unproven");
+        named.refuse(0x20, true, "a");
+        named.refuse(0x20, true, "b");
+        named.dispatch.insert(0xabc, "prepare_cs resource 2 dword 0 unresolvable".into());
+        assert!(!named.refused.contains_key(&(0x20, true)), "two names for one id leave it unnamed");
+        named.refuse(0x20, true, "a");
+        assert!(!named.refused.contains_key(&(0x20, true)));
+        assert_eq!(KeyList::parse(&named.render()).unwrap().refused.len(), 2);
+        assert_eq!(KeyList::parse(&named.render()).unwrap().dispatch, named.dispatch);
+        let old = KeyList::parse("g 1
+g 3
+c 2
+").unwrap();
+        assert_eq!(old, list);
+        assert!(old.refused.is_empty() && old.dispatch.is_empty());
+        assert_eq!(old.render(), "g 0000000000000001
+g 0000000000000003
+c 0000000000000002
+");
         assert!(KeyList::parse("x 1\n").is_err());
         assert!(keys_path(Path::new("r"), "../x").is_err());
         assert!(keys_path(Path::new("r"), "title-782062f5").is_ok());

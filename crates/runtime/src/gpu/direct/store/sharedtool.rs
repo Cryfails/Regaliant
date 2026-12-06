@@ -132,6 +132,7 @@ pub(super) fn run(c: &runtime_vk::Ctx, d: &Device, identity: &Identity, input: &
 
     let mut cs = Tally::default();
     compute_entries(c, d, &shared, input, &mut list, &mut cs)?;
+    list.dispatch = crate::gpu::native_frame::savedstore::read_refusal_names(input);
     println!("{}", cs.row("SHARED_COMPUTE"));
 
     list.write(&root, name)?;
@@ -242,6 +243,8 @@ fn compute_entries(
             Ok(lowered) => lowered,
             Err(refusal) => {
                 tally.refuse(&refusal.name);
+                // The lookup finds no program for this id: it gives back this name (`SavedStore::compute`).
+                list.refuse(shape.capture.code_hash, shape.wave64, &refusal.name);
                 continue;
             }
         };

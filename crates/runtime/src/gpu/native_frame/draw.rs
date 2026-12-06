@@ -386,12 +386,18 @@ fn instance_slot_of(issue: &Issue, pair: &StagePair) -> Result<Option<u8>, &'sta
 pub struct StageMem<'a> {
     pub arena: &'a dyn super::issue::seam::Arena,
     pub images: &'a dyn super::issue::seam::ImageStore,
+    /// The frame's number of the submission the draw is in (`Arena::submission`): the page versions it sees. None: no numbering.
+    pub sub: Option<u32>,
 }
 
 /// Where a draw's stages come from.
 pub trait Stages {
     /// The draw's two stages from its registers; `mem` is what the lane reads guest words and the frame's surfaces from.
     fn prepare(&mut self, regs: &Regs, mem: &StageMem<'_>) -> Result<StagePair, &'static str>;
+    /// The detail of the last refusal of `prepare`, when the lane keeps one.
+    fn last_refusal(&self) -> Option<&'static str> {
+        None
+    }
     /// The next frame of a session starts.
     fn begin_frame(&mut self) {}
 }
@@ -978,7 +984,7 @@ pub(super) fn table_entry_unproven(unrun: &super::issue::seam::UnrunBook<'_>, im
     }
     // Level by level over the view, as `check_unrun_reads` asks for an `Image` item.
     let d = Tsharp::decode(t);
-    images.unproven_contents(d.base, d.base_level, d.last_level).map(|(name, _level)| name)
+    images.unproven_contents(d.base, d.base_level, d.last_level, super::images::texture_layers(t)).map(|(name, _level)| name)
 }
 
 /// What a bindless resource is bound as.
@@ -1189,10 +1195,14 @@ const fn record_bytes(indexed: bool) -> u64 {
 }
 
 /// A save hole kind found on a range, or the range's arena run and offset: the range placed for the draw.
-fn place(cx: &Ctx<'_>, range: GuestRange, align: u64, misaligned: &'static str) -> Result<Place, &'static str> {
+fn place(cx: &Ctx<'_>, range: GuestRange, align: u64, misaligned: &'static str, sub: Option<u32>) -> Result<Place, &'static str> {
     let buf = cx.io.arena.locate(range)?;
     if let Some(kind) = cx.io.arena.save_hole(range) {
-        return Err(save_kind_name(kind));
+        // Pages the CPU rewrote between reads, each with the version this submission sees in the save, are put on the
+        // device before the draw (`swap_pages`); any other hole stays the draw's refusal.
+        if super::guest::rewrote_pages(cx.io.arena, &[], sub, range).is_none() {
+            return Err(save_kind_name(kind));
+        }
     }
     if buf.offset % align != 0 {
         return Err(misaligned);
@@ -1281,14 +1291,15 @@ fn check_unrun_reads(cx: &Ctx<'_>, pair: &StagePair, items: [&[Item]; 2], issue:
                     // The image's own contents, level by level over the view: nothing that ran wrote them and the save does not
                     // prove them.
                     let d = Tsharp::decode(&t);
-                    if let Some((name, _level)) = cx.images.unproven_contents(d.base, d.base_level, d.last_level) {
+                    if let Some((name, _level)) = cx.images.unproven_contents(d.base, d.base_level, d.last_level, super::images::texture_layers(&t)) {
                         return Err(name);
                     }
                 }
                 Item::StorageImage { res, .. } if io.is_read(res) => {
                     // A storage view is its base level only.
-                    let d = Tsharp::decode(&io.storage_texture(res)?);
-                    if let Some((name, _level)) = cx.images.unproven_contents(d.base, d.base_level, d.base_level) {
+                    let t = io.storage_texture(res)?;
+                    let d = Tsharp::decode(&t);
+                    if let Some((name, _level)) = cx.images.unproven_contents(d.base, d.base_level, d.base_level, super::images::texture_layers(&t)) {
                         return Err(name);
                     }
                 }
@@ -1315,7 +1326,7 @@ fn note_stage_writes(io: &StageIo, cx: &mut Ctx<'_>, unknown: &mut Option<&'stat
             },
             Some(Resolved::Global(..)) => { unknown.get_or_insert("stage_store_pointer"); },
             Some(Resolved::Image(t)) => {
-                cx.images.refused_write(t.base);
+                cx.images.refused_write_levels(t.base, 0, 0, super::images::texture_layers(&t.raw));
                 match super::images::texture_write_bytes(&t.raw) {
                     Ok(r) => cx.unrun.note_image(r),
                     Err(why) => { unknown.get_or_insert(why); },
@@ -1344,7 +1355,7 @@ fn note_target_writes(regs: &Regs, cx: &mut Ctx<'_>, unknown: &mut Option<&'stat
             }
             match super::images::color_target_spec(regs, i as u32) {
                 Ok(spec) => {
-                    cx.images.refused_write(spec.base);
+                    cx.images.refused_write_layers(spec.base, (spec.slice, spec.slice_count));
                     match super::images::target_bytes(&spec, false) {
                         Ok(_) if msaa => { unknown.get_or_insert("target_msaa_extent"); },
                         Ok(r) => cx.unrun.note_image(r),
@@ -1364,7 +1375,7 @@ fn note_target_writes(regs: &Regs, cx: &mut Ctx<'_>, unknown: &mut Option<&'stat
         if f.z_write || f.s_write || f.clear_z || f.clear_s {
             match super::images::depth_target_spec(regs) {
                 Ok(spec) => {
-                    cx.images.refused_write(spec.base);
+                    cx.images.refused_write_layers(spec.base, (spec.slice, spec.slice_count));
                     let stencil_base = ((ctx(regs, 0x2804C) as u64) << 8) | ((ctx(regs, 0x2806C) as u64 & 0xFF) << 40);
                     // The depth plane when it is bound; the stencil plane is memory of its own (a stencil-only
                     // surface is that plane alone).
@@ -1401,9 +1412,6 @@ impl DrawLane {
 
     /// `live`, with each draw's shared-store key made (the replay's store is the shared one).
     pub fn live_shared() -> Result<DrawLane, String> {
-        #[cfg(feature = "stage-compare")]
-        return Ok(DrawLane::new(Box::new(VkDraw::new()?), Box::new(super::stage_compare::CompareStages::new())));
-        #[cfg(not(feature = "stage-compare"))]
         Ok(DrawLane::new(Box::new(VkDraw::new()?), Box::new(super::stagedecode::NativeStages::new(true))))
     }
 
@@ -1425,12 +1433,12 @@ impl DrawLane {
     /// it, and their memory goes on the book; the buffer and image ranges its stages store to go on the book. Only
     /// what cannot be known (stages that did not prepare, an unbounded or pointer store, a target whose extent is not
     /// modelled) raises `unknown`, with its cause.
-    fn note_skipped_writes(&mut self, c: &CommandCtx<'_>, cx: &mut Ctx<'_>, prepared: Option<&StagePair>, refusal_name: &'static str) {
+    fn note_skipped_writes(&mut self, at: &At, c: &CommandCtx<'_>, cx: &mut Ctx<'_>, prepared: Option<&StagePair>, refusal_name: &'static str) {
         let fresh;
         let pair = match prepared {
             Some(p) => Some(p),
             None if refusal_name == refusal::STAGE_PREPARE_FAILED => None,
-            None => match self.stages.prepare(c.regs, &StageMem { arena: cx.io.arena, images: &*cx.images }) {
+            None => match self.stages.prepare(c.regs, &StageMem { arena: cx.io.arena, images: &*cx.images, sub: cx.io.arena.submission(at.queue, at.submit) }) {
                 Ok(p) => {
                     fresh = p;
                     Some(&fresh)
@@ -1475,7 +1483,7 @@ impl DrawLane {
         }
         index_state_ok(regs, width)?;
         let base = c.index_base.checked_add(u64::from(offset) * width).ok_or(hole::ARENA_GAP)?;
-        let index = place(cx, GuestRange { base, len: u64::from(count) * width }, width, refusal::INDEX_BASE_MISALIGNED)?;
+        let index = place(cx, GuestRange { base, len: u64::from(count) * width }, width, refusal::INDEX_BASE_MISALIGNED, cx.io.arena.submission(c.queue, c.submit))?;
         Ok(Some(Issue::Indexed { ty, index, count }))
     }
 
@@ -1548,13 +1556,13 @@ impl DrawLane {
         }
         let args_base = c.draw_indirect_base.checked_add(u64::from(p(0))).ok_or(hole::ARENA_GAP)?;
         let args_len = u64::from(count - 1) * u64::from(stride) + record;
-        let args = place(cx, GuestRange { base: args_base, len: args_len }, 4, refusal::INDIRECT_ARGS_MISALIGNED)?;
+        let args = place(cx, GuestRange { base: args_base, len: args_len }, 4, refusal::INDIRECT_ARGS_MISALIGNED, cx.io.arena.submission(c.queue, c.submit))?;
         let index = if indexed {
             if c.index_count == 0 {
                 return Err(Skip::of(refusal::BUFFER_EMPTY));
             }
             let range = GuestRange { base: c.index_base, len: u64::from(c.index_count) * width };
-            Some((ty, place(cx, range, width, refusal::INDEX_BASE_MISALIGNED)?))
+            Some((ty, place(cx, range, width, refusal::INDEX_BASE_MISALIGNED, cx.io.arena.submission(c.queue, c.submit))?))
         } else {
             None
         };
@@ -1658,7 +1666,7 @@ impl DrawLane {
         let Some(issue) = planned else { return Ok(Drawn::default()) };
         let regs = c.regs;
         self.stored.clear();
-        let pair: &StagePair = prepared.insert(self.stages.prepare(regs, &StageMem { arena: cx.io.arena, images: &*cx.images })?);
+        let pair: &StagePair = prepared.insert(self.stages.prepare(regs, &StageMem { arena: cx.io.arena, images: &*cx.images, sub: cx.io.arena.submission(at.queue, at.submit) })?);
         for io in [Some(&pair.vertex), pair.pixel.as_ref()].into_iter().flatten() {
             for b in &io.bindings {
                 if let BindingKind::StorageImage(res) = b.kind {
@@ -1899,6 +1907,40 @@ impl DrawLane {
             }
         }
         let uses = issue.uses();
+        // Pages the CPU rewrote between reads: this submission's version goes on the device before the draw reads them. A
+        // write cannot be recorded inside a rendering instance: an open one ends first, and only when a page changes.
+        // (No submission number: no page has a version, so there is nothing to swap; the walk is skipped.)
+        if let Some(sub) = cx.io.arena.submission(at.queue, at.submit) {
+            let mut ranges: Vec<GuestRange> = Vec::new();
+            for (io, items) in [(Some(&pair.vertex), &v_items), (pair.pixel.as_ref(), &p_items)] {
+                let Some(io) = io else { continue };
+                for item in items {
+                    if let Item::Buffer { res, .. } = *item {
+                        if !io.is_written(res) {
+                            ranges.push(io.buffer(res)?.0);
+                        }
+                    }
+                }
+            }
+            match issue {
+                Issue::Auto(_) => {}
+                Issue::Indexed { index, .. } => ranges.push(index.range),
+                Issue::Indirect { args, index, .. } => {
+                    ranges.push(args.range);
+                    ranges.extend(index.iter().map(|(_, p)| p.range));
+                }
+            }
+            let mut pages: Vec<(u64, u32)> = Vec::new();
+            for r in ranges.into_iter().filter(|r| r.len > 0) {
+                pages.extend(super::guest::rewrote_pages(cx.io.arena, &[], Some(sub), r).unwrap_or_default());
+            }
+            pages.sort_unstable();
+            pages.dedup();
+            if super::guest::swaps_needed(cx.io.arena, &pages) {
+                self.end_group();
+                super::guest::swap_pages(cx.io.arena, cx.io.rec, sub, &pages)?;
+            }
+        }
         // The rendering instance goes on only when the targets are the same and every use is already declared
         // (a barrier or an upload cannot be recorded inside it). An index range or argument records not yet declared
         // may be declared inside it when the recorder says no barrier is owed for them.
@@ -2092,18 +2134,20 @@ impl DrawLane {
         let group = self.group.as_ref().expect("a group is open");
         for (i, color) in group.colors.iter().enumerate() {
             if let Some(s) = color.filter(|_| sel.mask(i) != 0) {
-                cx.images.mark_written(s.base);
+                let layers = super::images::color_target_spec(regs, i as u32).map_or((0, 1), |t| (t.slice, t.slice_count));
+                cx.images.mark_written_layers(s.base, layers);
             }
         }
         if let Some(d) = group.depth.filter(|_| facts.z_write || facts.s_write || facts.clear_z || facts.clear_s) {
-            cx.images.mark_written(d.base);
+            let layers = super::images::depth_target_spec(regs).map_or((0, 1), |t| (t.slice, t.slice_count));
+            cx.images.mark_written_layers(d.base, layers);
         }
         for item in &p_items {
             if let Item::StorageImage { res, .. } = *item {
                 if let Some(io) = pair.pixel.as_ref() {
                     let t = io.storage_texture(res)?;
                     if let Some((_, s)) = group.storage.iter().find(|(k, _)| *k == t) {
-                        cx.images.mark_written(s.base);
+                        cx.images.mark_written_levels(s.base, 0, 0, super::images::texture_layers(&t));
                     }
                 }
             }
@@ -2193,6 +2237,7 @@ impl DrawLane {
             Some(_) => Some(cx.images.depth_target(&mut cx.io, regs)?),
             None => None,
         };
+        let mut grown = cx.images.grown();
         let mut g = Group { cb, targets: *tgt, colors, depth, textures: Vec::new(), depth_read: Vec::new(), storage: Vec::new(), samplers: Vec::new(), buffers: Vec::new(), declared: Vec::new(), table_failed: Vec::new(), index: None };
         // The images a stage stores to first: they are made for writing, and may be no target and no sampled texture.
         for (io, items) in [(Some(&pair.vertex), v_items), (pair.pixel.as_ref(), p_items)] {
@@ -2241,6 +2286,14 @@ impl DrawLane {
                             }
                         }
                         let s = cx.images.texture_used(&mut cx.io, &t, false, uses)?;
+                        // This read made the image of a surface larger (a read of more layers than a bind named): a handle
+                        // an earlier fetch of this draw holds on that base is the image that was replaced.
+                        if cx.images.grown() != grown {
+                            grown = cx.images.grown();
+                            if g.colors.iter().flatten().chain(g.depth.iter()).chain(g.textures.iter().map(|(_, a)| a)).chain(g.storage.iter().map(|(_, a)| a)).any(|a| a.base == s.base) {
+                                return Err(super::images::name::SURFACE_GROWN_IN_FETCH);
+                            }
+                        }
                         if g.colors.iter().flatten().any(|a| a.image == s.image) {
                             return Err(refusal::TEXTURE_IS_TARGET);
                         }
@@ -2387,11 +2440,15 @@ impl DrawConsumer for DrawLane {
                 Verdict::Done
             }
             Err(s) => {
-                self.note_skipped_writes(c, cx, prepared.as_ref(), s.name);
+                self.note_skipped_writes(at, c, cx, prepared.as_ref(), s.name);
                 for base in std::mem::take(&mut self.stored) {
                     cx.images.refused_write(base);
                 }
-                let mut h = Hole::new(s.name, c.at);
+                // A stage that did not prepare names its cause (`stage_prepare_failed:<detail>`); the verdict keeps the name.
+                let mut h = match self.stages.last_refusal() {
+                    Some(d) if s.name == refusal::STAGE_PREPARE_FAILED => Hole::new(format!("{}:{d}", s.name), c.at),
+                    _ => Hole::new(s.name, c.at),
+                };
                 h.at = Some(*at);
                 h.area = s.area;
                 cx.io.holes.hole(h);

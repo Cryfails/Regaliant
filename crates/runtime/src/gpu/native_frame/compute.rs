@@ -68,6 +68,27 @@ pub mod refusal {
     pub const SAMPLER_UNRESOLVED: &str = "sampler_unresolved";
     /// The memory contract's answer while CPU writes are not found (contracts section 3).
     pub const CPU_WRITE_UNKNOWN: &str = "cpu_write_unknown";
+    // M1 (the seam consumer, `SeamCompute`): what a dispatch on a saved frame refuses by.
+    /// The words at the program address do not hash to the registered content hash the walk named.
+    pub const PGM_HASH_DIFFERS: &str = "cs_pgm_hash_differs";
+    /// The program's analysis plan has errors (an unresolvable descriptor or load).
+    pub const PLAN_ERRORS: &str = "cs_plan_errors";
+    /// The plan the dispatch derives from the program's code differs from the resources the store lowered.
+    pub const PLAN_DIFFERS_STORE: &str = "cs_plan_differs_store";
+    /// The store names no descriptor binding for a resource of the plan.
+    pub const SLOT_MISSING: &str = "cs_slot_missing";
+    /// The dispatch's descriptor differs from the specialization the stored program was lowered with.
+    pub const SPEC_DIFFERS: &str = "resource_spec_differs";
+    /// A resource or scalar load whose descriptor dwords the plan cannot name (a run-time table entry).
+    pub const DESC_UNRESOLVED: &str = "descriptor_unresolved";
+    /// A descriptor or scalar-load word lies in guest memory the save does not prove (the hole's name is the save kind).
+    pub const DESC_NOT_PROVEN: &str = "desc_not_proven";
+    pub const IMAGE_TABLE: &str = "image_table_unsupported";
+    /// The store lowered a binding the dispatch cannot bind (a second image view, a comparing sampler, per-mip views).
+    pub const BINDING_UNSUPPORTED: &str = "compute_binding_unsupported";
+    pub const SGPR_BLOCK_TOO_LARGE: &str = "sgpr_block_too_large";
+    /// The per-frame ring of SGPR blocks is full.
+    pub const SGPR_RING_FULL: &str = "sgpr_ring_full";
 }
 
 /// The detail of a refusal name that has none.
@@ -708,5 +729,703 @@ impl ComputeConsumer {
             }
         }
         Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// M1: the dispatch consumer on the seam (`issue::seam`)
+// ---------------------------------------------------------------------------------------------
+//
+// `SeamCompute` is lane G of the M1 plan: at each dispatch of a saved frame it takes the program from the
+// store (`ComputeStore`, unchanged), proves the program's words and descriptors from the arena, binds the
+// storage images and buffers through the arena and the image store, and records the dispatch through the
+// recorder. Nothing here runs a guess: a dispatch it cannot prove is skipped with a named hole (the verdict's
+// name and the hole's name are the same, except where the hole carries a save kind or a store's own reason).
+//
+// What the store's `CsProgram` does not carry, the dispatch derives from the program itself:
+// * the resource list is the analysis plan of the program's code (`rdna::analysis::analyze_opts` with the
+//   header's user-SGPR count, as the store lowers it); `CsProgram::bindings` is checked against it;
+// * the SGPR block (user data, resolved scalar loads, resource info, code address) is built as the old
+//   core builds it (`shaders.rs` prepare, `exec.rs` bind) and bound as the uniform buffer the translation reads.
+// What only the lowering knows (the descriptor binding of each resource and the specialization it was lowered
+// with) comes through `ComputeSlotSource`, which lane F's store implements next to `ComputeStore`.
+
+use super::issue::seam::{Arena, BufRef, Ctx, DispatchConsumer, Hole, Surface, Use, hole};
+use crate::gpu::desc::{Tsharp, Vsharp};
+use rdna::analysis::{Plan, Prov, Ptr, ResKind};
+use rdna::translate::{self as tr, ImageDim, NumClass, ResSpec};
+
+/// The layouts a dispatch's descriptors carry: the recorder's `image_use` moves an image to the layout of its
+/// `Use` (`Read`: sampled, `Write`: storage).
+pub const LAYOUT_READ: vk::ImageLayout = vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL;
+pub const LAYOUT_WRITE: vk::ImageLayout = vk::ImageLayout::GENERAL;
+
+/// An unbounded base pointer is bound as far as the arena holds bytes behind it, at most this many.
+pub const UNBOUNDED_MAX: u64 = 256 << 20;
+/// The words of the SGPR block a uniform binding holds (`translate::SGPR_UBO_MAX_DWORDS`).
+const SGPR_BLOCK_MAX: u32 = tr::SGPR_UBO_MAX_DWORDS;
+/// The per-frame ring the SGPR blocks are copied into (one block per dispatch, 256-byte aligned).
+const SGPR_RING_BYTES: u64 = 16 << 20;
+const SGPR_ALIGN: u64 = 256;
+
+/// Where one resource of a stored program sits in its descriptor set, and what it was lowered with.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ResSlot {
+    /// The plan's resource index (`CsBinding::res`).
+    pub res: u32,
+    pub binding: u32,
+    /// The specialization the program was lowered with.
+    pub spec: ResSpec,
+    /// A binding the lowering made that a dispatch cannot fill (`image_alt`, `compare_sampler`, `storage_mips`).
+    pub unsupported: Option<&'static str>,
+}
+
+/// What the lowering knows of a stored program's descriptor set, beyond `CsProgram`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ComputeSlots {
+    /// The binding of the SGPR block (a uniform buffer).
+    pub sgpr: u32,
+    pub res: Vec<ResSlot>,
+}
+
+/// Lane F's side of the lookup: `slots` of the program `compute` returned for `id`.
+pub trait ComputeSlotSource: Send + Sync {
+    fn slots(&self, id: &ComputeId) -> Result<ComputeSlots, &'static str>;
+}
+
+/// One descriptor of a dispatch's push set.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Desc {
+    Uniform { binding: u32, buffer: vk::Buffer, offset: u64, range: u64 },
+    Storage { binding: u32, buffer: vk::Buffer, offset: u64, range: u64 },
+    Sampled { binding: u32, view: vk::ImageView, layout: vk::ImageLayout },
+    StorageImage { binding: u32, view: vk::ImageView },
+    Sampler { binding: u32, sampler: vk::Sampler },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Launch {
+    Direct([u32; 3]),
+    /// `vkCmdDispatchBase`: the first group and the group count.
+    Base { start: [u32; 3], count: [u32; 3] },
+    Indirect { buffer: vk::Buffer, offset: u64 },
+}
+
+/// The device side of a dispatch (a fake in the tests).
+pub trait CsGpu {
+    /// `minStorageBufferOffsetAlignment`, at least 4.
+    fn storage_align(&self) -> u64;
+    /// The largest storage-buffer range one binding may hold.
+    fn max_range(&self) -> u64;
+    /// Copies `words` into the frame's SGPR ring, ordered before the next dispatch; the block's buffer and offset.
+    fn upload(&mut self, cb: vk::CommandBuffer, words: &[u32]) -> Result<(vk::Buffer, u64), &'static str>;
+    /// Binds the object, pushes the descriptors and dispatches.
+    fn dispatch(&mut self, cb: vk::CommandBuffer, object: &ComputeObject, descs: &[Desc], launch: Launch);
+    /// A new frame: the ring starts over (the earlier frame is complete).
+    fn reset(&mut self);
+}
+
+/// Why a dispatch is skipped: the verdict's name, the hole's name, and the address the hole is about.
+#[derive(Clone, Debug)]
+pub(super) struct Why {
+    verdict: &'static str,
+    detail: Option<u32>,
+    pub(super) hole: String,
+    addr: Option<u64>,
+}
+
+impl Why {
+    fn new(name: &'static str) -> Why {
+        Why { verdict: name, detail: None, hole: name.to_string(), addr: None }
+    }
+
+    fn at(name: &'static str, addr: u64) -> Why {
+        Why { addr: Some(addr), ..Why::new(name) }
+    }
+
+    fn named(verdict: &'static str, hole: impl Into<String>, addr: u64) -> Why {
+        Why { verdict, detail: None, hole: hole.into(), addr: Some(addr) }
+    }
+
+    fn verdict(&self) -> Verdict {
+        match self.detail {
+            Some(d) => Verdict::SkipDetail(self.verdict, d),
+            None => Verdict::Skip(self.verdict),
+        }
+    }
+}
+
+/// Guest words as the walk may use them: not written by an earlier dispatch of the frame (the CPU does not
+/// know those bytes), and proven by the save.
+struct Guest<'a> {
+    arena: &'a dyn Arena,
+    written: &'a [GuestRange],
+}
+
+fn overlaps(a: GuestRange, b: GuestRange) -> bool {
+    a.base < b.base + b.len && b.base < a.base + a.len
+}
+
+/// Whether `r` lies wholly inside what earlier dispatches wrote.
+fn covered(written: &[GuestRange], r: GuestRange) -> bool {
+    let mut spans: Vec<(u64, u64)> = written.iter().filter(|w| overlaps(**w, r)).map(|w| (w.base, w.base + w.len)).collect();
+    spans.sort_unstable();
+    let mut at = r.base;
+    for (lo, hi) in spans {
+        if lo > at {
+            break;
+        }
+        at = at.max(hi);
+    }
+    at >= r.base + r.len
+}
+
+impl Guest<'_> {
+    fn word(&self, addr: u64) -> Result<u32, Why> {
+        let r = GuestRange { base: addr, len: 4 };
+        if self.written.iter().any(|w| overlaps(*w, r)) {
+            return Err(Why::at(refusal::DESC_BLOCK_GPU_WRITTEN, addr));
+        }
+        if let Some(kind) = self.arena.save_hole(r) {
+            return Err(Why::named(refusal::DESC_NOT_PROVEN, kind, addr));
+        }
+        let mut b = [0u8; 4];
+        self.arena.read(r, &mut b).map_err(|n| Why::at(n, addr))?;
+        Ok(u32::from_le_bytes(b))
+    }
+
+    fn ptr(&self, p: &Ptr, user: &[u32], code_base: u64) -> Result<u64, Why> {
+        match p {
+            Ptr::User(i) => match (user.get(*i as usize), user.get(*i as usize + 1)) {
+                (Some(&lo), Some(&hi)) => Ok(lo as u64 | (hi as u64) << 32),
+                _ => Err(Why::new(refusal::DESC_UNRESOLVED)),
+            },
+            Ptr::Mem(inner, off) => {
+                let at = self.ptr(inner, user, code_base)? + *off as u64;
+                Ok(self.word(at)? as u64 | (self.word(at + 4)? as u64) << 32)
+            }
+            Ptr::Pc(o) => Ok(code_base + *o),
+        }
+    }
+
+    fn prov(&self, p: &Prov, user: &[u32], code_base: u64) -> Result<u32, Why> {
+        match p {
+            Prov::User(i) => user.get(*i as usize).copied().ok_or_else(|| Why::new(refusal::DESC_UNRESOLVED)),
+            Prov::Const(c) => Ok(*c),
+            Prov::Mem(ptr, off) => self.word(self.ptr(ptr, user, code_base)? + *off as u64),
+            Prov::PtrLo(ptr, b) => Ok((self.ptr(ptr, user, code_base)? + *b as u64) as u32),
+            Prov::PtrHi(ptr, b) => Ok(((self.ptr(ptr, user, code_base)? + *b as u64) >> 32) as u32),
+            Prov::Unknown | Prov::Table(..) => Err(Why::new(refusal::DESC_UNRESOLVED)),
+        }
+    }
+}
+
+fn num_class(format: u16) -> NumClass {
+    match rdna::format::gfx10(format).map(|f| f.num) {
+        Some(rdna::format::Num::Uint) => NumClass::Uint,
+        Some(rdna::format::Num::Sint) => NumClass::Sint,
+        _ => NumClass::Float,
+    }
+}
+
+/// A buffer resource placed on the device.
+pub(super) struct Placed {
+    /// None: an empty range, bound null.
+    pub(super) buf: Option<BufRef>,
+    pub(super) range: GuestRange,
+    /// The descriptor's offset (aligned) and range, and the block's `bias` of the base inside it.
+    offset: u64,
+    vk_range: u64,
+    bias: u64,
+}
+
+enum Bound {
+    Buffer { binding: u32, placed: Placed, stride: u32, limit: u32, written: bool },
+    Image { binding: u32, surface: Surface, written: bool },
+    Sampler { binding: u32, sampler: vk::Sampler },
+}
+
+/// The program's plan, the one its dispatches share.
+type Facts = Result<Arc<Plan>, &'static str>;
+
+/// The consumer lane G adds to the M1 walk: one per frame replay, on the walk's thread.
+pub struct SeamCompute {
+    slots: Arc<dyn ComputeSlotSource>,
+    gpu: Box<dyn CsGpu>,
+    facts: HashMap<(u64, u64, u32), Facts>,
+    /// Guest ranges the frame's dispatches wrote so far (their bytes are not the CPU's to read).
+    written: Vec<GuestRange>,
+}
+
+/// Program words are read in these sizes, the smallest first: a program ends at its own s_endpgm.
+const CODE_READS: [u64; 5] = [512, 2048, 8192, 32768, 131072];
+
+impl SeamCompute {
+    pub fn new(slots: Arc<dyn ComputeSlotSource>, gpu: Box<dyn CsGpu>) -> SeamCompute {
+        SeamCompute { slots, gpu, facts: HashMap::new(), written: Vec::new() }
+    }
+
+    /// On the process's Vulkan device.
+    pub fn on_device(slots: Arc<dyn ComputeSlotSource>) -> SeamCompute {
+        Self::new(slots, Box::new(VkGpu::new()))
+    }
+
+    /// A new frame: nothing was written yet; the SGPR ring starts over.
+    pub fn new_frame(&mut self) {
+        self.written.clear();
+        self.gpu.reset();
+    }
+
+    /// The analysis plan of the program at `addr`, proven to be the program the walk named by its hash.
+    fn plan(&mut self, arena: &dyn Arena, program: u64, addr: u64, user_sgprs: u32) -> Result<Arc<Plan>, Why> {
+        let key = (program, addr, user_sgprs);
+        if let Some(f) = self.facts.get(&key) {
+            return f.clone().map_err(|n| Why::at(n, addr));
+        }
+        let made = Self::analyse(arena, program, addr, user_sgprs);
+        self.facts.insert(key, made.clone());
+        made.map_err(|n| Why::at(n, addr))
+    }
+
+    fn analyse(arena: &dyn Arena, program: u64, addr: u64, user_sgprs: u32) -> Facts {
+        let mut read_any = false;
+        for len in CODE_READS {
+            let mut bytes = vec![0u8; len as usize];
+            if arena.read(GuestRange { base: addr, len }, &mut bytes).is_err() {
+                continue;
+            }
+            read_any = true;
+            let words: Vec<u32> = bytes.chunks_exact(4).map(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]])).collect();
+            let Ok(n) = program_extent(&words) else { continue };
+            if content_hash(&words[..n]) != program {
+                continue;
+            }
+            let insts = rdna::decode_program(&words[..n]).map_err(|_| refusal::PGM_UNDECODABLE)?;
+            let plan = rdna::analysis::analyze_opts(&insts, user_sgprs as u16, 0, false);
+            return if plan.errors.is_empty() { Ok(Arc::new(plan)) } else { Err(refusal::PLAN_ERRORS) };
+        }
+        Err(if read_any { refusal::PGM_HASH_DIFFERS } else { refusal::PGM_UNREADABLE })
+    }
+
+    /// The bytes behind `base` as the arena holds them: `size` of them, or (unbounded) as many as it holds up to
+    /// `UNBOUNDED_MAX`.
+    pub(super) fn place(&self, arena: &dyn Arena, base: u64, size: Option<u64>) -> Result<Placed, Why> {
+        let max = self.gpu.max_range();
+        let len = match size {
+            Some(0) => {
+                return Ok(Placed { buf: None, range: GuestRange { base, len: 0 }, offset: 0, vk_range: 0, bias: 0 });
+            }
+            Some(n) if n <= max => n,
+            Some(_) => return Err(Why::named(refusal::BUFFER_UNRESOLVED, "buffer_over_device_range", base)),
+            None => {
+                let mut n = UNBOUNDED_MAX.min(max);
+                loop {
+                    if arena.locate(GuestRange { base, len: n }).is_ok() {
+                        break n;
+                    }
+                    n /= 2;
+                    if n < 4 {
+                        return Err(Why::named(refusal::BUFFER_UNRESOLVED, hole::ARENA_GAP, base));
+                    }
+                }
+            }
+        };
+        let range = GuestRange { base, len };
+        let buf = arena.locate(range).map_err(|n| Why::named(refusal::BUFFER_UNRESOLVED, n, base))?;
+        let align = self.gpu.storage_align().max(4);
+        let offset = buf.offset & !(align - 1);
+        let bias = buf.offset - offset;
+        // The binding ends where the program's checks do: dword (bias + o) / 4 is in range exactly when o < size.
+        let vk_range = ((bias & !3) + len.next_multiple_of(4)).min(max);
+        Ok(Placed { buf: Some(buf), range, offset, vk_range, bias })
+    }
+
+    fn run(&mut self, at: &At, d: &DispatchPacket, program: u64, regs: &Regs, cx: &mut Ctx<'_>, notes: &mut Vec<Hole>) -> Result<(), Why> {
+        if d.predicated {
+            return Err(Why::new(refusal::PREDICATION_UNPROVEN));
+        }
+        let cs = NonZeroU64::new(program).ok_or(Why::new(refusal::PGM_EMPTY))?;
+        let id = ComputeId { cs, spec: ComputeSpec { wave64: d.initiator & INITIATOR_W32 == 0 } };
+        let prog = cx.shaders.compute(&id).map_err(Why::new)?;
+        let unknown = d.initiator & !INITIATOR_KNOWN;
+        if unknown != 0 {
+            return Err(Why { detail: Some(unknown), ..Why::new(refusal::INITIATOR_BITS_UNKNOWN) });
+        }
+        let mut local = [0u32; 3];
+        for (k, l) in local.iter_mut().enumerate() {
+            let w = regs.get(Space::Sh, REG_NUM_THREAD_X + k as u32);
+            if w >> 16 != 0 {
+                return Err(Why::new(refusal::PARTIAL_GROUP));
+            }
+            *l = w & 0xFFFF;
+        }
+        if local != prog.object.local_size || regs.get(Space::Sh, REG_RSRC2) != prog.rsrc2 {
+            return Err(Why::new(refusal::REGS_DIFFER_HEADER));
+        }
+        let user_sgprs = (prog.rsrc2 >> 1) & 0x1F;
+        if user_sgprs > MAX_USER_SGPRS {
+            return Err(Why::new(refusal::USER_SGPR_OVER_16));
+        }
+        if !prog.object.push {
+            return Err(Why::named(refusal::BINDING_UNSUPPORTED, "set_not_push", at.packet));
+        }
+        if !HIZ_PRODUCER_PROVEN
+            && readback_mark(program).is_some_and(|m| HIZ_PROGRAMS.contains(&m))
+            && prog.bindings.iter().any(|b| b.res == HIZ_RESOURCE && b.kind == BindKind::Image)
+        {
+            return Err(Why::new(refusal::HIZ_SOURCE_UNPROVEN));
+        }
+
+        // The launch: direct groups, or the arguments. Arguments the device cannot use as they are (thread
+        // dimensions, a start offset) are read back after everything recorded so far is done.
+        let start = [regs.get(Space::Sh, REG_START_X), regs.get(Space::Sh, REG_START_X + 1), regs.get(Space::Sh, REG_START_X + 2)];
+        let thread_dims = d.initiator & INITIATOR_USE_THREAD_DIMENSIONS != 0;
+        let mut args: Option<BufRef> = None;
+        let mut groups = match (d.groups, d.indirect) {
+            (Some(g), None) => g,
+            (None, Some(r)) => {
+                let buf = cx.io.arena.locate(r).map_err(|n| Why::named(refusal::BUFFER_UNRESOLVED, n, r.base))?;
+                if thread_dims || start != [0, 0, 0] {
+                    let mut raw = [0u8; 12];
+                    cx.io.rec.read_back(BufRef { len: 12, ..buf }, &mut raw).map_err(|n| Why::named(refusal::BUFFER_UNRESOLVED, n, r.base))?;
+                    let w = |i: usize| u32::from_le_bytes([raw[4 * i], raw[4 * i + 1], raw[4 * i + 2], raw[4 * i + 3]]);
+                    [w(0), w(1), w(2)]
+                } else {
+                    args = Some(BufRef { len: 12, ..buf });
+                    [0; 3]
+                }
+            }
+            _ => return Err(Why::new(refusal::PACKET_SHORT)),
+        };
+        if args.is_none() {
+            if thread_dims {
+                for k in 0..3 {
+                    groups[k] = groups[k].div_ceil(local[k].max(1));
+                }
+            }
+            if groups.contains(&0) {
+                // Nothing to run (the old core counts a no-op too).
+                return Ok(());
+            }
+        }
+
+        // The program's resources, as its own code names them.
+        let code_base = program_address(regs);
+        let plan = self.plan(cx.io.arena, program, code_base, user_sgprs)?;
+        let same = plan.resources.len() == prog.bindings.len()
+            && plan.resources.iter().zip(&prog.bindings).enumerate().all(|(i, (r, b))| {
+                let kind = match r.kind {
+                    ResKind::Buffer | ResKind::Global => BindKind::Buffer,
+                    ResKind::Image => BindKind::Image,
+                    ResKind::Sampler => BindKind::Sampler,
+                    ResKind::ImageTable => return false,
+                };
+                b.res as usize == i && b.kind == kind && b.writes == r.written
+            });
+        if !same {
+            if plan.resources.iter().any(|r| r.kind == ResKind::ImageTable) {
+                return Err(Why::new(refusal::IMAGE_TABLE));
+            }
+            return Err(Why::new(refusal::PLAN_DIFFERS_STORE));
+        }
+        let slots = self.slots.slots(&id).map_err(Why::new)?;
+        let block_dwords = tr::sgpr_data_dwords(&plan);
+        if block_dwords > SGPR_BLOCK_MAX {
+            return Err(Why::new(refusal::SGPR_BLOCK_TOO_LARGE));
+        }
+        let user: Vec<u32> = (0..user_sgprs).map(|i| regs.get(Space::Sh, REG_USER_DATA + i)).collect();
+        let guest = Guest { arena: cx.io.arena, written: &self.written };
+
+        // The SGPR block: user data, scalar loads the CPU resolves, resource info, the program's address.
+        let mut block = vec![0u32; (block_dwords as usize).next_multiple_of(4).max(tr::SGPR_DATA_USER as usize)];
+        block[..user.len()].copy_from_slice(&user);
+        for (l, off) in plan.loads.iter().zip(tr::load_offsets(&plan)) {
+            let base = guest.ptr(&l.ptr, &user, code_base)? + l.offset as u64;
+            for k in 0..l.dwords as u64 {
+                block[off as usize + k as usize] = guest.word(base + 4 * k)?;
+            }
+        }
+        let cb_at = tr::code_base_offset(&plan) as usize;
+        block[cb_at] = code_base as u32;
+        block[cb_at + 1] = (code_base >> 32) as u32;
+        let ri = tr::res_info_offset(&plan) as usize;
+        for k in 0..plan.resources.len() {
+            block[ri + tr::RES_INFO_DWORDS as usize * k + 3] = u32::MAX;
+        }
+
+        let mut bound: Vec<Bound> = Vec::with_capacity(plan.resources.len());
+        for (i, res) in plan.resources.iter().enumerate() {
+            let slot = slots.res.iter().find(|s| s.res as usize == i).ok_or(Why::new(refusal::SLOT_MISSING))?;
+            if let Some(n) = slot.unsupported {
+                return Err(Why::named(refusal::BINDING_UNSUPPORTED, n, at.packet));
+            }
+            let mut w = [0u32; 8];
+            for (k, p) in res.dwords.iter().take(8).enumerate() {
+                w[k] = guest.prov(p, &user, code_base)?;
+            }
+            match res.kind {
+                ResKind::Buffer | ResKind::Global => {
+                    let (base, size, stride, limit) = if res.kind == ResKind::Buffer {
+                        let v = Vsharp::decode(&w);
+                        if res.formatted {
+                            let ok = matches!(slot.spec, ResSpec::Buffer { format, dst_sel } if format == v.format && dst_sel == v.dst_sel);
+                            if !ok {
+                                return Err(Why::at(refusal::SPEC_DIFFERS, v.base));
+                            }
+                        }
+                        (v.base, v.byte_size(), v.stride, v.index_limit())
+                    } else {
+                        (w[0] as u64 | (w[1] as u64) << 32, res.extent.map(u64::from), 0, u32::MAX)
+                    };
+                    let placed = self.place(cx.io.arena, base, size)?;
+                    let info = ri + tr::RES_INFO_DWORDS as usize * i;
+                    block[info] = placed.bias as u32;
+                    block[info + 1] = stride;
+                    block[info + 2] = placed.range.len.min(u32::MAX as u64) as u32;
+                    block[info + 3] = limit;
+                    if !res.written && placed.range.len > 0 {
+                        if let Some(kind) = cx.io.arena.save_hole(placed.range) {
+                            if !covered(&self.written, placed.range) {
+                                notes.push(Hole { name: kind.to_string(), addr: base, at: Some(*at), area: None });
+                            }
+                        }
+                    }
+                    bound.push(Bound::Buffer { binding: slot.binding, placed, stride, limit, written: res.written });
+                }
+                ResKind::Image => {
+                    let t = Tsharp::decode(&w);
+                    match slot.spec {
+                        ResSpec::Image { dim, class, .. } => {
+                            if dim == ImageDim::D3OrD2 {
+                                return Err(Why::named(refusal::BINDING_UNSUPPORTED, "image_alt", t.base));
+                            }
+                            if ImageDim::from_type(t.ty, t.depth) != Some(dim) || num_class(t.format) != class {
+                                return Err(Why::at(refusal::SPEC_DIFFERS, t.base));
+                            }
+                        }
+                        _ => return Err(Why::at(refusal::SPEC_DIFFERS, t.base)),
+                    }
+                    let surface = cx.images.texture(&mut cx.io, &w, res.written).map_err(|n| Why::named(refusal::IMAGE_UNRESOLVED, n, t.base))?;
+                    bound.push(Bound::Image { binding: slot.binding, surface, written: res.written });
+                }
+                ResKind::Sampler => {
+                    let s = [w[0], w[1], w[2], w[3]];
+                    let sampler = cx.images.sampler(&s).map_err(|n| Why::named(refusal::SAMPLER_UNRESOLVED, n, at.packet))?;
+                    bound.push(Bound::Sampler { binding: slot.binding, sampler });
+                }
+                ResKind::ImageTable => return Err(Why::new(refusal::IMAGE_TABLE)),
+            }
+        }
+
+        // Every use is declared before the first command of the dispatch; an image bound twice is declared once,
+        // as a write if any of its bindings writes.
+        let mut images: Vec<(Surface, bool)> = Vec::new();
+        for b in &bound {
+            match b {
+                Bound::Buffer { placed, written, .. } => {
+                    if let Some(buf) = placed.buf {
+                        cx.io.rec.buffer_use(buf, if *written { Use::Write } else { Use::Read });
+                    }
+                }
+                Bound::Image { surface, written, .. } => match images.iter_mut().find(|(s, _)| s.image == surface.image) {
+                    Some(e) => e.1 |= *written,
+                    None => images.push((*surface, *written)),
+                },
+                Bound::Sampler { .. } => {}
+            }
+        }
+        for (surface, write) in &images {
+            cx.io.rec.image_use(surface.image, surface.aspect, if *write { Use::Write } else { Use::Read });
+        }
+        if let Some(a) = args {
+            cx.io.rec.buffer_use(a, Use::Indirect);
+        }
+        let cb = cx.io.rec.cmd();
+        let (ring, ring_at) = self.gpu.upload(cb, &block).map_err(Why::new)?;
+        let mut descs = vec![Desc::Uniform { binding: slots.sgpr, buffer: ring, offset: ring_at, range: block.len() as u64 * 4 }];
+        for b in &bound {
+            descs.push(match b {
+                Bound::Buffer { binding, placed, .. } => Desc::Storage {
+                    binding: *binding,
+                    buffer: placed.buf.map_or(vk::Buffer::null(), |b| b.buffer),
+                    offset: placed.offset,
+                    range: if placed.buf.is_some() { placed.vk_range } else { vk::WHOLE_SIZE },
+                },
+                Bound::Image { binding, surface, written } => {
+                    let write = images.iter().any(|(s, w)| s.image == surface.image && *w);
+                    if *written {
+                        Desc::StorageImage { binding: *binding, view: surface.view }
+                    } else {
+                        Desc::Sampled { binding: *binding, view: surface.view, layout: if write { LAYOUT_WRITE } else { LAYOUT_READ } }
+                    }
+                }
+                Bound::Sampler { binding, sampler } => Desc::Sampler { binding: *binding, sampler: *sampler },
+            });
+        }
+        let launch = match args {
+            Some(a) => Launch::Indirect { buffer: a.buffer, offset: a.offset },
+            None if start != [0, 0, 0] => Launch::Base { start, count: [groups[0].saturating_sub(start[0]), groups[1].saturating_sub(start[1]), groups[2].saturating_sub(start[2])] },
+            None => Launch::Direct(groups),
+        };
+        self.gpu.dispatch(cb, &prog.object, &descs, launch);
+        for b in &bound {
+            if let Bound::Buffer { placed, written: true, .. } = b {
+                if placed.range.len > 0 {
+                    self.written.push(placed.range);
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+impl DispatchConsumer for SeamCompute {
+    fn dispatch(&mut self, at: &At, d: &DispatchPacket, program: u64, regs: &Regs, cx: &mut Ctx<'_>) -> Verdict {
+        let mut notes = Vec::new();
+        match self.run(at, d, program, regs, cx, &mut notes) {
+            Ok(()) => {
+                for h in notes {
+                    cx.io.holes.hole(h);
+                }
+                Verdict::Done
+            }
+            Err(why) => {
+                cx.io.holes.hole(Hole { name: why.hole.clone(), addr: why.addr.unwrap_or(at.packet), at: Some(*at), area: None });
+                why.verdict()
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The device side
+// ---------------------------------------------------------------------------------------------
+
+/// `CsGpu` on the process's Vulkan device: shader objects, push descriptors, and one buffer the SGPR blocks of
+/// the frame are copied into (`vkCmdUpdateBuffer`, in the command stream's own order).
+pub struct VkGpu {
+    shaders: ash::ext::shader_object::Device,
+    ring: Option<(vk::Buffer, vk::DeviceMemory)>,
+    at: u64,
+}
+
+impl VkGpu {
+    pub fn new() -> VkGpu {
+        let c = crate::gpu::vk::ctx();
+        VkGpu { shaders: ash::ext::shader_object::Device::new(&c.instance, &c.device), ring: None, at: 0 }
+    }
+
+    fn ring(&mut self) -> Result<vk::Buffer, &'static str> {
+        if let Some((b, _)) = self.ring {
+            return Ok(b);
+        }
+        let c = crate::gpu::vk::ctx();
+        unsafe {
+            let info = vk::BufferCreateInfo::default().size(SGPR_RING_BYTES).usage(vk::BufferUsageFlags::UNIFORM_BUFFER | vk::BufferUsageFlags::TRANSFER_DST);
+            let buffer = c.device.create_buffer(&info, None).map_err(|_| refusal::SGPR_RING_FULL)?;
+            let memory = match c.alloc_buffer_mem(c.device.get_buffer_memory_requirements(buffer), vk::MemoryPropertyFlags::DEVICE_LOCAL) {
+                Ok(m) => m,
+                Err(_) => {
+                    c.device.destroy_buffer(buffer, None);
+                    return Err(refusal::SGPR_RING_FULL);
+                }
+            };
+            if c.device.bind_buffer_memory(buffer, memory, 0).is_err() {
+                c.device.destroy_buffer(buffer, None);
+                c.device.free_memory(memory, None);
+                return Err(refusal::SGPR_RING_FULL);
+            }
+            self.ring = Some((buffer, memory));
+            Ok(buffer)
+        }
+    }
+}
+
+impl Default for VkGpu {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Drop for VkGpu {
+    fn drop(&mut self) {
+        if let Some((b, m)) = self.ring.take() {
+            let c = crate::gpu::vk::ctx();
+            unsafe {
+                c.device.destroy_buffer(b, None);
+                c.device.free_memory(m, None);
+            }
+        }
+    }
+}
+
+impl CsGpu for VkGpu {
+    fn storage_align(&self) -> u64 {
+        crate::gpu::vk::ctx().limits.min_storage_buffer_offset_alignment.max(4)
+    }
+
+    fn max_range(&self) -> u64 {
+        u64::from(crate::gpu::vk::ctx().limits.max_storage_buffer_range)
+    }
+
+    fn upload(&mut self, cb: vk::CommandBuffer, words: &[u32]) -> Result<(vk::Buffer, u64), &'static str> {
+        let buffer = self.ring()?;
+        let bytes = words.len() as u64 * 4;
+        let at = self.at.next_multiple_of(SGPR_ALIGN);
+        if at + bytes > SGPR_RING_BYTES || bytes > 65536 {
+            return Err(refusal::SGPR_RING_FULL);
+        }
+        let c = crate::gpu::vk::ctx();
+        unsafe {
+            let data = std::slice::from_raw_parts(words.as_ptr().cast::<u8>(), words.len() * 4);
+            c.device.cmd_update_buffer(cb, buffer, at, data);
+            let barrier = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::TRANSFER_WRITE).dst_access_mask(vk::AccessFlags::UNIFORM_READ);
+            c.device.cmd_pipeline_barrier(cb, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::COMPUTE_SHADER, vk::DependencyFlags::empty(), &[barrier], &[], &[]);
+        }
+        self.at = at + bytes;
+        Ok((buffer, at))
+    }
+
+    fn dispatch(&mut self, cb: vk::CommandBuffer, object: &ComputeObject, descs: &[Desc], launch: Launch) {
+        let c = crate::gpu::vk::ctx();
+        let mut buffers = vec![vk::DescriptorBufferInfo::default(); descs.len()];
+        let mut images = vec![vk::DescriptorImageInfo::default(); descs.len()];
+        for (i, d) in descs.iter().enumerate() {
+            match *d {
+                Desc::Uniform { buffer, offset, range, .. } | Desc::Storage { buffer, offset, range, .. } => {
+                    buffers[i] = vk::DescriptorBufferInfo { buffer, offset, range };
+                }
+                Desc::Sampled { view, layout, .. } => images[i] = vk::DescriptorImageInfo { sampler: vk::Sampler::null(), image_view: view, image_layout: layout },
+                Desc::StorageImage { view, .. } => images[i] = vk::DescriptorImageInfo { sampler: vk::Sampler::null(), image_view: view, image_layout: LAYOUT_WRITE },
+                Desc::Sampler { sampler, .. } => images[i] = vk::DescriptorImageInfo { sampler, image_view: vk::ImageView::null(), image_layout: vk::ImageLayout::UNDEFINED },
+            }
+        }
+        let writes: Vec<vk::WriteDescriptorSet> = descs
+            .iter()
+            .enumerate()
+            .map(|(i, d)| {
+                let w = vk::WriteDescriptorSet::default().dst_set(vk::DescriptorSet::null()).descriptor_count(1);
+                match *d {
+                    Desc::Uniform { binding, .. } => w.dst_binding(binding).descriptor_type(vk::DescriptorType::UNIFORM_BUFFER).buffer_info(std::slice::from_ref(&buffers[i])),
+                    Desc::Storage { binding, .. } => w.dst_binding(binding).descriptor_type(vk::DescriptorType::STORAGE_BUFFER).buffer_info(std::slice::from_ref(&buffers[i])),
+                    Desc::Sampled { binding, .. } => w.dst_binding(binding).descriptor_type(vk::DescriptorType::SAMPLED_IMAGE).image_info(std::slice::from_ref(&images[i])),
+                    Desc::StorageImage { binding, .. } => w.dst_binding(binding).descriptor_type(vk::DescriptorType::STORAGE_IMAGE).image_info(std::slice::from_ref(&images[i])),
+                    Desc::Sampler { binding, .. } => w.dst_binding(binding).descriptor_type(vk::DescriptorType::SAMPLER).image_info(std::slice::from_ref(&images[i])),
+                }
+            })
+            .collect();
+        unsafe {
+            crate::gpu::vk::defer::bind_shaders(cb, self.shaders.fp(), &[vk::ShaderStageFlags::COMPUTE], &[object.shader]);
+            c.push_descriptors(cb, vk::PipelineBindPoint::COMPUTE, object.pipeline_layout, 0, &writes);
+            match launch {
+                Launch::Direct(g) => c.device.cmd_dispatch(cb, g[0], g[1], g[2]),
+                Launch::Base { start, count } => c.device.cmd_dispatch_base(cb, start[0], start[1], start[2], count[0], count[1], count[2]),
+                Launch::Indirect { buffer, offset } => c.device.cmd_dispatch_indirect(cb, buffer, offset),
+            }
+        }
+    }
+
+    fn reset(&mut self) {
+        self.at = 0;
     }
 }

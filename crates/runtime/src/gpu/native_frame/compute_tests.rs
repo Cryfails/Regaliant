@@ -661,3 +661,433 @@ fn cs_the_seven_readback_programs_hash_to_their_names_from_a_kept_code_file() {
     }
     assert_eq!(seen.len(), 7, "{seen:?}");
 }
+
+// -------------------------------------------------------------------------------------------
+// M1: the consumer on the seam (`SeamCompute`), with fakes for the arena, recorder, image store,
+// store, slots and device
+// -------------------------------------------------------------------------------------------
+
+mod seam_consumer {
+    use super::super::issue::seam::fakes::{HoleList, OneRun};
+    use super::super::issue::seam::{
+        Arena, BufRef, Ctx, DispatchConsumer, GraphicsKey, GraphicsProgram, ImageStore, Io, Recorder, ShaderStore, Surface, Use, hole,
+    };
+    use super::*;
+    use ash::vk::{self, Handle};
+    use rdna::translate::{ImageDim, NumClass, ResSpec};
+
+    const MEM: u64 = 0x4_0000_0000;
+    /// Reader: s_load_dwordx4 s[4:7], s[0:1], 0; s_load_dword s8, s[0:1], 0x10; buffer_load_dword v1, v0, s[4:7].
+    const READER: [u32; 9] = [0xf4080100, 0xfa000000, 0xf4000200, 0xfa000010, 0xbf8cc07f, 0xe0301000, 0x80010100, 0x7e040208, 0xbf810000];
+    /// Writer: s_load_dwordx4 s[4:7], s[0:1], 0; buffer_store_dword v1, v0, s[4:7].
+    const WRITER: [u32; 6] = [0xf4080100, 0xfa000000, 0xbf8cc07f, 0xe0701000, 0x80010100, 0xbf810000];
+    const READER_AT: u64 = MEM;
+    const WRITER_AT: u64 = MEM + 0x400;
+    const TABLE: u64 = MEM + 0x1000;
+    const BUFFER: u64 = MEM + 0x2000;
+    const ARGS: u64 = MEM + 0x3000;
+
+    fn hash_of(words: &[u32]) -> u64 {
+        content_hash(&words[..program_extent(words).unwrap()])
+    }
+
+    fn put(bytes: &mut [u8], at: u64, words: &[u32]) {
+        for (i, w) in words.iter().enumerate() {
+            let o = (at - MEM) as usize + 4 * i;
+            bytes[o..o + 4].copy_from_slice(&w.to_le_bytes());
+        }
+    }
+
+    /// A V# of a raw buffer (no stride, bytes counted, no range check swizzle).
+    fn vsharp(base: u64, bytes: u32) -> [u32; 4] {
+        [base as u32, (base >> 32) as u32 & 0xFFFF, bytes, 3 << 28]
+    }
+
+    fn memory(holes: Vec<(GuestRange, String)>) -> OneRun {
+        let mut bytes = vec![0u8; 0x4000];
+        put(&mut bytes, READER_AT, &READER);
+        put(&mut bytes, WRITER_AT, &WRITER);
+        // The reader's table: its V#, then a data dword at +0x10.
+        put(&mut bytes, TABLE, &vsharp(BUFFER, 64));
+        put(&mut bytes, TABLE + 0x10, &[0x1234]);
+        // The writer's table (at +0x800): a V# over the reader's table.
+        put(&mut bytes, TABLE + 0x800, &vsharp(TABLE, 0x100));
+        OneRun { base: MEM, bytes, save_holes: holes }
+    }
+
+    /// Records what it is told; a read back answers with `back`.
+    #[derive(Default)]
+    struct LogRec {
+        log: Vec<String>,
+        back: [u32; 3],
+    }
+
+    impl Recorder for LogRec {
+        fn cmd(&mut self) -> vk::CommandBuffer {
+            vk::CommandBuffer::null()
+        }
+        fn buffer_use(&mut self, b: BufRef, u: Use) {
+            self.log.push(format!("buffer {:#x}+{:#x} {u:?}", b.offset, b.len));
+        }
+        fn image_use(&mut self, image: vk::Image, _aspect: vk::ImageAspectFlags, u: Use) {
+            self.log.push(format!("image {} {u:?}", image.as_raw()));
+        }
+        fn cp_write(&mut self, _dst: BufRef, _words: &[u32]) -> Result<(), &'static str> {
+            Ok(())
+        }
+        fn cp_copy(&mut self, _src: BufRef, _dst: BufRef) -> Result<(), &'static str> {
+            Ok(())
+        }
+        fn cp_fill(&mut self, _dst: BufRef, _value: u32) -> Result<(), &'static str> {
+            Ok(())
+        }
+        fn read_back(&mut self, src: BufRef, out: &mut [u8]) -> Result<(), &'static str> {
+            self.log.push(format!("read_back {:#x}+{:#x}", src.offset, src.len));
+            for (i, w) in self.back.iter().enumerate() {
+                out[4 * i..4 * i + 4].copy_from_slice(&w.to_le_bytes());
+            }
+            Ok(())
+        }
+    }
+
+    #[derive(Default)]
+    struct Imgs {
+        textures: Vec<([u32; 8], bool)>,
+        samplers: Vec<[u32; 4]>,
+    }
+
+    impl ImageStore for Imgs {
+        fn texture(&mut self, _io: &mut Io<'_>, t: &[u32; 8], write: bool) -> Result<Surface, &'static str> {
+            self.textures.push((*t, write));
+            Ok(Surface {
+                base: (t[0] as u64) << 8,
+                image: vk::Image::from_raw(70),
+                view: vk::ImageView::from_raw(80),
+                format: vk::Format::R8G8B8A8_UNORM,
+                extent: vk::Extent3D { width: 4, height: 4, depth: 1 },
+                aspect: vk::ImageAspectFlags::COLOR,
+            })
+        }
+        fn color_target(&mut self, _io: &mut Io<'_>, _regs: &Regs, _slot: u32) -> Result<Surface, &'static str> {
+            Err("image_unresolved")
+        }
+        fn depth_target(&mut self, _io: &mut Io<'_>, _regs: &Regs) -> Result<Surface, &'static str> {
+            Err("image_unresolved")
+        }
+        fn sampler(&mut self, s: &[u32; 4]) -> Result<vk::Sampler, &'static str> {
+            self.samplers.push(*s);
+            Ok(vk::Sampler::from_raw(90))
+        }
+        fn written(&self, _base: u64) -> Option<Surface> {
+            None
+        }
+    }
+
+    #[derive(Default)]
+    struct Store(HashMap<u64, CsProgram>);
+
+    impl ComputeStore for Store {
+        fn compute(&self, id: &ComputeId) -> Result<CsProgram, &'static str> {
+            self.0.get(&id.cs.get()).cloned().ok_or(refusal::STORE_MISS)
+        }
+    }
+
+    impl ShaderStore for Store {
+        fn graphics(&self, _key: &GraphicsKey) -> Result<Arc<GraphicsProgram>, &'static str> {
+            Err(hole::STORE_MISS)
+        }
+    }
+
+    #[derive(Default)]
+    struct Slots(HashMap<u64, ComputeSlots>);
+
+    impl ComputeSlotSource for Slots {
+        fn slots(&self, id: &ComputeId) -> Result<ComputeSlots, &'static str> {
+            self.0.get(&id.cs.get()).cloned().ok_or(refusal::STORE_MISS)
+        }
+    }
+
+    #[derive(Default)]
+    struct GpuLog {
+        blocks: Vec<Vec<u32>>,
+        runs: Vec<(Vec<Desc>, Launch)>,
+    }
+
+    struct FakeGpu(Arc<Mutex<GpuLog>>);
+
+    impl CsGpu for FakeGpu {
+        fn storage_align(&self) -> u64 {
+            256
+        }
+        fn max_range(&self) -> u64 {
+            1 << 28
+        }
+        fn upload(&mut self, _cb: vk::CommandBuffer, words: &[u32]) -> Result<(vk::Buffer, u64), &'static str> {
+            let mut g = self.0.lock();
+            g.blocks.push(words.to_vec());
+            Ok((vk::Buffer::from_raw(50), 0x100 * g.blocks.len() as u64))
+        }
+        fn dispatch(&mut self, _cb: vk::CommandBuffer, _object: &ComputeObject, descs: &[Desc], launch: Launch) {
+            self.0.lock().runs.push((descs.to_vec(), launch));
+        }
+        fn reset(&mut self) {}
+    }
+
+    struct Rig {
+        c: SeamCompute,
+        gpu: Arc<Mutex<GpuLog>>,
+        store: Store,
+        arena: OneRun,
+        rec: LogRec,
+        holes: HoleList,
+        images: Imgs,
+    }
+
+    fn slot(res: u32, binding: u32, spec: ResSpec) -> ResSlot {
+        ResSlot { res, binding, spec, unsupported: None }
+    }
+
+    fn raw_buffer() -> ResSpec {
+        ResSpec::Buffer { format: 0, dst_sel: 0xFAC }
+    }
+
+    fn rig(holes: Vec<(GuestRange, String)>) -> Rig {
+        let gpu = Arc::new(Mutex::new(GpuLog::default()));
+        let mut store = Store::default();
+        let mut slots = Slots::default();
+        store.0.insert(hash_of(&READER), program(vec![buffer(0, false)]));
+        slots.0.insert(hash_of(&READER), ComputeSlots { sgpr: 0, res: vec![slot(0, 1, raw_buffer())] });
+        store.0.insert(hash_of(&WRITER), program(vec![buffer(0, true)]));
+        slots.0.insert(hash_of(&WRITER), ComputeSlots { sgpr: 0, res: vec![slot(0, 1, raw_buffer())] });
+        let c = SeamCompute::new(Arc::new(slots), Box::new(FakeGpu(gpu.clone())));
+        Rig { c, gpu, store, arena: memory(holes), rec: LogRec::default(), holes: HoleList::default(), images: Imgs::default() }
+    }
+
+    impl Rig {
+        fn dispatch(&mut self, d: &DispatchPacket, program: u64, regs: &Regs) -> Verdict {
+            let mut cx = Ctx { io: Io { arena: &self.arena, rec: &mut self.rec, holes: &mut self.holes }, images: &mut self.images, shaders: &self.store };
+            self.c.dispatch(&at(), d, program, regs, &mut cx)
+        }
+    }
+
+    /// Registers of a dispatch of the program at `addr` whose first two user dwords point at `ptr`.
+    fn regs_for(addr: u64, ptr: u64) -> Regs {
+        let mut r = regs();
+        r.set(Space::Sh, REG_PGM_LO, (addr >> 8) as u32);
+        r.set(Space::Sh, REG_PGM_LO + 1, (addr >> 40) as u32 & 0xFF);
+        r.set(Space::Sh, REG_USER_DATA, ptr as u32);
+        r.set(Space::Sh, REG_USER_DATA + 1, (ptr >> 32) as u32);
+        r
+    }
+
+    #[test]
+    fn a_read_dispatch_binds_its_buffer_and_builds_the_sgpr_block() {
+        let mut t = rig(vec![]);
+        let v = t.dispatch(&direct_packet([4, 1, 1], 0), hash_of(&READER), &regs_for(READER_AT, TABLE));
+        assert_eq!(v, Verdict::Done, "{:?}", t.holes.0);
+        assert!(t.holes.0.is_empty());
+        assert_eq!(t.rec.log, vec!["buffer 0x2000+0x40 Read".to_string()]);
+        let g = t.gpu.lock();
+        let b = &g.blocks[0];
+        // The plan: two scalar loads (the V# of 4 dwords, a data dword), one resource, the program's address.
+        assert_eq!(b.len(), 52);
+        assert_eq!(&b[..2], &[TABLE as u32, (TABLE >> 32) as u32]);
+        assert_eq!(&b[32..36], &vsharp(BUFFER, 64));
+        assert_eq!(b[36], 0x1234);
+        // Resource info: bias 0 (the buffer's offset is aligned), stride 0, 64 bytes, no index limit.
+        assert_eq!(&b[37..41], &[0, 0, 64, u32::MAX]);
+        assert_eq!(&b[41..43], &[READER_AT as u32, (READER_AT >> 32) as u32]);
+        let (descs, launch) = &g.runs[0];
+        assert_eq!(*launch, Launch::Direct([4, 1, 1]));
+        assert_eq!(descs[0], Desc::Uniform { binding: 0, buffer: vk::Buffer::from_raw(50), offset: 0x100, range: 52 * 4 });
+        assert_eq!(descs[1], Desc::Storage { binding: 1, buffer: vk::Buffer::null(), offset: 0x2000, range: 64 });
+    }
+
+    #[test]
+    fn a_store_miss_is_a_named_hole() {
+        let mut t = rig(vec![]);
+        t.store.0.clear();
+        let v = t.dispatch(&direct_packet([1, 1, 1], 0), hash_of(&READER), &regs_for(READER_AT, TABLE));
+        assert_eq!(v, Verdict::Skip(refusal::STORE_MISS));
+        assert_eq!(t.holes.0.len(), 1);
+        assert_eq!(t.holes.0[0].to_string(), format!("hole store_miss {BASE:#x} q{} #{}", at().queue, at().seq));
+        assert!(t.gpu.lock().runs.is_empty() && t.rec.log.is_empty());
+    }
+
+    #[test]
+    fn the_program_must_hash_to_the_name_the_walk_gave() {
+        let mut t = rig(vec![]);
+        let wrong = hash_of(&READER) ^ 1;
+        t.store.0.insert(wrong, program(vec![buffer(0, false)]));
+        let v = t.dispatch(&direct_packet([1, 1, 1], 0), wrong, &regs_for(READER_AT, TABLE));
+        assert_eq!(v, Verdict::Skip(refusal::PGM_HASH_DIFFERS));
+        assert_eq!(t.holes.0[0].name, refusal::PGM_HASH_DIFFERS);
+    }
+
+    #[test]
+    fn a_plan_that_differs_from_the_stored_program_is_refused() {
+        let mut t = rig(vec![]);
+        // The store lowered the reader with its buffer written: the code says read.
+        t.store.0.insert(hash_of(&READER), program(vec![buffer(0, true)]));
+        let v = t.dispatch(&direct_packet([1, 1, 1], 0), hash_of(&READER), &regs_for(READER_AT, TABLE));
+        assert_eq!(v, Verdict::Skip(refusal::PLAN_DIFFERS_STORE));
+    }
+
+    #[test]
+    fn a_descriptor_in_a_save_hole_is_named_by_the_save_kind() {
+        let mut t = rig(vec![(GuestRange { base: TABLE, len: 0x10 }, "cpu_write_during_frame".into())]);
+        let v = t.dispatch(&direct_packet([1, 1, 1], 0), hash_of(&READER), &regs_for(READER_AT, TABLE));
+        assert_eq!(v, Verdict::Skip(refusal::DESC_NOT_PROVEN));
+        assert_eq!(t.holes.0[0].name, "cpu_write_during_frame");
+        assert_eq!(t.holes.0[0].addr, TABLE);
+        assert!(t.gpu.lock().runs.is_empty());
+    }
+
+    #[test]
+    fn a_read_of_unproven_buffer_bytes_still_runs_and_names_the_hole() {
+        let mut t = rig(vec![(GuestRange { base: BUFFER + 0x10, len: 0x10 }, "gpu_image_contents".into())]);
+        let v = t.dispatch(&direct_packet([1, 1, 1], 0), hash_of(&READER), &regs_for(READER_AT, TABLE));
+        assert_eq!(v, Verdict::Done);
+        assert_eq!(t.holes.0.len(), 1);
+        assert_eq!((t.holes.0[0].name.as_str(), t.holes.0[0].addr), ("gpu_image_contents", BUFFER));
+        assert_eq!(t.gpu.lock().runs.len(), 1);
+    }
+
+    #[test]
+    fn a_descriptor_an_earlier_dispatch_wrote_is_not_the_cpus_to_read() {
+        let mut t = rig(vec![]);
+        // The writer's V# covers the reader's table.
+        let v = t.dispatch(&direct_packet([4, 1, 1], 0), hash_of(&WRITER), &regs_for(WRITER_AT, TABLE + 0x800));
+        assert_eq!(v, Verdict::Done, "{:?}", t.holes.0);
+        assert_eq!(t.rec.log, vec!["buffer 0x1000+0x100 Write".to_string()]);
+        let v = t.dispatch(&direct_packet([4, 1, 1], 0), hash_of(&READER), &regs_for(READER_AT, TABLE));
+        assert_eq!(v, Verdict::Skip(refusal::DESC_BLOCK_GPU_WRITTEN));
+        assert_eq!(t.holes.0[0].name, refusal::DESC_BLOCK_GPU_WRITTEN);
+        // A new frame forgets what was written.
+        t.c.new_frame();
+        assert_eq!(t.dispatch(&direct_packet([4, 1, 1], 0), hash_of(&READER), &regs_for(READER_AT, TABLE)), Verdict::Done);
+    }
+
+    #[test]
+    fn thread_dimensions_become_groups_and_zero_groups_run_nothing() {
+        let mut t = rig(vec![]);
+        let p = hash_of(&READER);
+        assert_eq!(t.dispatch(&direct_packet([100, 3, 1], INITIATOR_USE_THREAD_DIMENSIONS), p, &regs_for(READER_AT, TABLE)), Verdict::Done);
+        assert_eq!(t.gpu.lock().runs[0].1, Launch::Direct([2, 3, 1]));
+        assert_eq!(t.dispatch(&direct_packet([0, 1, 1], 0), p, &regs_for(READER_AT, TABLE)), Verdict::Done);
+        assert_eq!(t.gpu.lock().runs.len(), 1);
+    }
+
+    #[test]
+    fn an_indirect_dispatch_goes_to_the_device_as_it_is_or_after_a_read_back() {
+        let mut t = rig(vec![]);
+        let p = hash_of(&READER);
+        let indirect = DispatchPacket { groups: None, indirect: Some(GuestRange { base: ARGS, len: 12 }), initiator: 0, predicated: false };
+        assert_eq!(t.dispatch(&indirect, p, &regs_for(READER_AT, TABLE)), Verdict::Done);
+        assert_eq!(t.rec.log, vec!["buffer 0x2000+0x40 Read".to_string(), "buffer 0x3000+0xc Indirect".to_string()]);
+        assert_eq!(t.gpu.lock().runs[0].1, Launch::Indirect { buffer: vk::Buffer::null(), offset: 0x3000 });
+        // A start offset cannot be an indirect dispatch: the arguments are read back, the groups counted from the start.
+        t.rec.log.clear();
+        t.rec.back = [8, 1, 1];
+        let mut r = regs_for(READER_AT, TABLE);
+        r.set(Space::Sh, REG_START_X, 2);
+        assert_eq!(t.dispatch(&indirect, p, &r), Verdict::Done);
+        assert_eq!(t.rec.log[0], "read_back 0x3000+0xc");
+        assert_eq!(t.gpu.lock().runs[1].1, Launch::Base { start: [2, 0, 0], count: [6, 1, 1] });
+    }
+
+    #[test]
+    fn predication_and_unknown_initiator_bits_refuse_before_anything_is_read() {
+        let mut t = rig(vec![]);
+        let p = hash_of(&READER);
+        let mut d = direct_packet([1, 1, 1], 0);
+        d.predicated = true;
+        assert_eq!(t.dispatch(&d, p, &regs_for(READER_AT, TABLE)), Verdict::Skip(refusal::PREDICATION_UNPROVEN));
+        assert_eq!(t.dispatch(&direct_packet([1, 1, 1], 1 << 20), p, &regs_for(READER_AT, TABLE)), Verdict::SkipDetail(refusal::INITIATOR_BITS_UNKNOWN, 1 << 20));
+        assert_eq!(t.holes.0.len(), 2);
+    }
+
+    /// image_load v[4:7], v[0:2], s[0:7] dmask 0xf dim 2D; buffer_store_dwordx4 v[4:7], v0, s[8:11] idxen; s_endpgm.
+    fn image_program() -> Vec<u32> {
+        use rdna::tables::{MIMG, MUBUF};
+        let op = |t: &[(u16, &str)], n: &str| t.iter().find(|(_, x)| x.split('/').next() == Some(n)).unwrap().0 as u32;
+        vec![
+            (0x3C << 26) | (op(MIMG, "image_load") << 18) | (0xF << 8) | (1 << 3),
+            4 << 8,
+            (0x38 << 26) | (op(MUBUF, "buffer_store_dwordx4") << 18) | (1 << 13),
+            4 << 8 | 2 << 16 | 0x80 << 24,
+            0xBF81_0000,
+        ]
+    }
+
+    #[test]
+    fn a_storage_image_and_a_written_buffer_come_through_the_image_store_and_the_arena() {
+        let words = image_program();
+        let p = hash_of(&words);
+        let mut t = rig(vec![]);
+        put_program(&mut t.arena, 0x800, &words);
+        let rsrc2 = (12 << 1) | (1 << 7);
+        let mut prog = program(vec![CsBinding { res: 0, kind: BindKind::Image, writes: false }, buffer(1, true)]);
+        prog.rsrc2 = rsrc2;
+        t.store.0.insert(p, prog);
+        let class = match rdna::format::gfx10(0).map(|f| f.num) {
+            Some(rdna::format::Num::Uint) => NumClass::Uint,
+            Some(rdna::format::Num::Sint) => NumClass::Sint,
+            _ => NumClass::Float,
+        };
+        let slots = ComputeSlots { sgpr: 0, res: vec![slot(0, 1, ResSpec::Image { dim: ImageDim::D2, class, depth: false }), slot(1, 2, raw_buffer())] };
+        let mut s = Slots::default();
+        s.0.insert(p, slots);
+        t.c = SeamCompute::new(Arc::new(s), Box::new(FakeGpu(t.gpu.clone())));
+        // T# in user dwords 0..8 (a 2D image), V# in 8..12.
+        let mut r = regs_for(MEM + 0x800, 0);
+        r.set(Space::Sh, REG_RSRC2, rsrc2);
+        let tsharp = [0x1000u32, 0, 0, 9 << 28, 0, 0, 0, 0];
+        for (i, w) in tsharp.iter().chain(vsharp(BUFFER, 256).iter()).enumerate() {
+            r.set(Space::Sh, REG_USER_DATA + i as u32, *w);
+        }
+        let v = t.dispatch(&direct_packet([2, 1, 1], 0), p, &r);
+        assert_eq!(v, Verdict::Done, "{:?}", t.holes.0);
+        assert_eq!(t.images.textures, vec![(tsharp, false)]);
+        assert_eq!(t.rec.log, vec!["buffer 0x2000+0x100 Write".to_string(), "image 70 Read".to_string()]);
+        let g = t.gpu.lock();
+        assert_eq!(&g.blocks[0][..12], &tsharp.iter().chain(vsharp(BUFFER, 256).iter()).copied().collect::<Vec<_>>()[..]);
+        let (descs, _) = &g.runs[0];
+        assert_eq!(descs[1], Desc::Sampled { binding: 1, view: vk::ImageView::from_raw(80), layout: LAYOUT_READ });
+        assert_eq!(descs[2], Desc::Storage { binding: 2, buffer: vk::Buffer::null(), offset: 0x2000, range: 256 });
+        drop(g);
+        // The lowering's dimension is not the descriptor's: refused, named.
+        let mut s = Slots::default();
+        s.0.insert(p, ComputeSlots { sgpr: 0, res: vec![slot(0, 1, ResSpec::Image { dim: ImageDim::D3, class, depth: false }), slot(1, 2, raw_buffer())] });
+        t.c = SeamCompute::new(Arc::new(s), Box::new(FakeGpu(t.gpu.clone())));
+        assert_eq!(t.dispatch(&direct_packet([2, 1, 1], 0), p, &r), Verdict::Skip(refusal::SPEC_DIFFERS));
+        // A lowering with a second view is refused by the lowering's own name.
+        let mut s = Slots::default();
+        let mut sl = ComputeSlots { sgpr: 0, res: vec![slot(0, 1, ResSpec::Image { dim: ImageDim::D2, class, depth: false }), slot(1, 2, raw_buffer())] };
+        sl.res[0].unsupported = Some("image_alt");
+        s.0.insert(p, sl);
+        t.c = SeamCompute::new(Arc::new(s), Box::new(FakeGpu(t.gpu.clone())));
+        assert_eq!(t.dispatch(&direct_packet([2, 1, 1], 0), p, &r), Verdict::Skip(refusal::BINDING_UNSUPPORTED));
+        assert_eq!(t.holes.0.last().unwrap().name, "image_alt");
+    }
+
+    fn put_program(arena: &mut OneRun, at: u64, words: &[u32]) {
+        put(&mut arena.bytes, MEM + at, words);
+    }
+
+    #[test]
+    fn an_unbounded_pointer_is_bound_as_far_as_the_arena_goes() {
+        let a = memory(vec![]);
+        let c = SeamCompute::new(Arc::new(Slots::default()), Box::new(FakeGpu(Default::default())));
+        // 0x4000 bytes from MEM: from BUFFER, 0x2000 are left, a power of two that fits exactly.
+        let p = c.place(&a, BUFFER, None).ok().unwrap();
+        assert_eq!(p.range, GuestRange { base: BUFFER, len: 0x2000 });
+        let p = c.place(&a, BUFFER + 0x10, None).ok().unwrap();
+        assert_eq!(p.range, GuestRange { base: BUFFER + 0x10, len: 0x1000 });
+        assert!(c.place(&a, MEM + 0x4000, None).is_err());
+        let z = c.place(&a, 0, Some(0)).ok().unwrap();
+        assert!(z.buf.is_none());
+        assert_eq!(c.place(&a, BUFFER, Some(1 << 29)).err().unwrap().hole, "buffer_over_device_range");
+        let _ = a.save_hole(GuestRange { base: 0, len: 1 });
+    }
+}

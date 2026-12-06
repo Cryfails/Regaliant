@@ -408,7 +408,8 @@ impl FileHost {
         scatter(&mut self.st.lock().overlay, a, &bytes, None);
     }
 
-    fn read_bytes(&self, a: u64, out: &mut [u8]) {
+    /// The bytes at `a` as the frame has them now (overlay over the frame's blocks); what is in neither is zero and a hole.
+    pub(super) fn read_bytes(&self, a: u64, out: &mut [u8]) {
         let mut known = vec![false; out.len()];
         gather(&self.save, &mut self.st.lock(), a, out, &mut known);
     }

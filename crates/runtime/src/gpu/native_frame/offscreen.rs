@@ -1,139 +1,247 @@
-//! The native frame's offscreen picture: an image of the display size that is cleared (until native draws, the
-//! picture is the native clear, as the live present worker's) and read back to the CPU as RGBA8.
+//! The native frame's picture: the display buffer read back from the device and converted by the display format
+//! word to RGBA8, the visible hole pattern, and the picture of the hole areas.
 //!
-//! Used by `dsport --native-replay` (no window, no swapchain). The image and the readback buffer belong to the
-//! caller; `Offscreen` frees them when it is dropped.
+//! Used by `dsport --native-replay` (no window, no swapchain). Everything here is pure CPU code except
+//! [`pattern_picture`], which makes a display-format image on the device, fills it with the hole pattern and reads
+//! it back through the recorder (the same read back the final copy of a drawn display buffer takes).
+//!
+//! The display format word (`meta.txt frame.<i>.display`, the video-out pixel format as the title set it): its
+//! colour space bits (bits 32 to 47) are zero for the title's SDR format (`0x8100000022000000`) and set for an HDR
+//! one (`0x8100070422000000`, PQ-encoded BT.2020; `videoout::is_hdr_format`). SDR proves that the buffer holds the
+//! values the display shows, so the conversion to the PNG is the format's own channel scaling and nothing else. Any
+//! other word is not proven here: the transfer is the hole `display_transfer`, not a guess.
 
-use super::present::{MAX_SIDE, clear_colour};
+use super::issue::barrier::VkRecorder;
+use super::issue::seam::Area;
 use crate::gpu::vk::ctx;
-use ash::vk as avk;
+use ash::vk;
 
-/// Opaque 8-bit RGBA (the live worker's format).
-pub const FORMAT: avk::Format = avk::Format::R8G8B8A8_UNORM;
-
-pub struct Offscreen {
-    pub width: u32,
-    pub height: u32,
-    image: avk::Image,
-    memory: avk::DeviceMemory,
-    pool: avk::CommandPool,
-    cmd: avk::CommandBuffer,
-    fence: avk::Fence,
-    readback: avk::Buffer,
-    readback_mem: avk::DeviceMemory,
-    mapped: *mut u8,
+/// The channel order of a display buffer's pixels as the device holds them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DisplayLayout {
+    /// `A2B10G10R10_UNORM_PACK32`: red in bits 0 to 9, green 10 to 19, blue 20 to 29, alpha 30 to 31.
+    A2B10G10R10,
+    /// `A2R10G10B10_UNORM_PACK32`: blue in the low bits.
+    A2R10G10B10,
+    Rgba8,
+    Bgra8,
 }
 
-impl Offscreen {
-    pub fn new(width: u32, height: u32) -> Result<Offscreen, String> {
-        if !(1..=MAX_SIDE).contains(&width) || !(1..=MAX_SIDE).contains(&height) {
-            return Err(format!("display size {width}x{height} is outside 1..={MAX_SIDE}"));
+impl DisplayLayout {
+    pub fn of(format: vk::Format) -> Option<DisplayLayout> {
+        Some(match format {
+            vk::Format::A2B10G10R10_UNORM_PACK32 => DisplayLayout::A2B10G10R10,
+            vk::Format::A2R10G10B10_UNORM_PACK32 => DisplayLayout::A2R10G10B10,
+            vk::Format::R8G8B8A8_UNORM => DisplayLayout::Rgba8,
+            vk::Format::B8G8R8A8_UNORM => DisplayLayout::Bgra8,
+            _ => return None,
+        })
+    }
+
+    pub fn format(self) -> vk::Format {
+        match self {
+            DisplayLayout::A2B10G10R10 => vk::Format::A2B10G10R10_UNORM_PACK32,
+            DisplayLayout::A2R10G10B10 => vk::Format::A2R10G10B10_UNORM_PACK32,
+            DisplayLayout::Rgba8 => vk::Format::R8G8B8A8_UNORM,
+            DisplayLayout::Bgra8 => vk::Format::B8G8R8A8_UNORM,
         }
-        let c = ctx();
-        let bytes = 4 * width as u64 * height as u64;
-        unsafe {
-            let ici = avk::ImageCreateInfo::default()
-                .image_type(avk::ImageType::TYPE_2D)
-                .format(FORMAT)
-                .extent(avk::Extent3D { width, height, depth: 1 })
-                .mip_levels(1)
-                .array_layers(1)
-                .samples(avk::SampleCountFlags::TYPE_1)
-                .tiling(avk::ImageTiling::OPTIMAL)
-                .usage(avk::ImageUsageFlags::TRANSFER_DST | avk::ImageUsageFlags::TRANSFER_SRC);
-            let image = c.device.create_image(&ici, None).map_err(|e| format!("create image {width}x{height}: {e}"))?;
-            let memory = match c.alloc(c.device.get_image_memory_requirements(image), avk::MemoryPropertyFlags::DEVICE_LOCAL) {
-                Ok(m) => m,
-                Err(e) => {
-                    c.device.destroy_image(image, None);
-                    return Err(e);
-                }
-            };
-            if let Err(e) = c.device.bind_image_memory(image, memory, 0) {
+    }
+}
+
+/// Whether the display format word proves that the buffer holds display values (an SDR word: no colour space bits).
+pub fn transfer_proven(format_word: u64) -> bool {
+    (format_word >> 32) & 0xFFFF == 0
+}
+
+#[inline]
+fn to8(v: u32) -> u8 {
+    ((v * 255 + 511) / 1023) as u8
+}
+
+/// The picture of a display buffer: RGBA8 from the device's bytes (4 bytes a pixel, row after row, no padding),
+/// alpha opaque (a display has none).
+pub fn display_rgba8(layout: DisplayLayout, raw: &[u8], width: u32, height: u32) -> Vec<u8> {
+    let n = width as usize * height as usize;
+    let mut out = Vec::with_capacity(4 * n);
+    for px in raw.chunks_exact(4).take(n) {
+        let w = u32::from_le_bytes([px[0], px[1], px[2], px[3]]);
+        match layout {
+            DisplayLayout::A2B10G10R10 => out.extend_from_slice(&[to8(w & 0x3FF), to8((w >> 10) & 0x3FF), to8((w >> 20) & 0x3FF), 255]),
+            DisplayLayout::A2R10G10B10 => out.extend_from_slice(&[to8((w >> 20) & 0x3FF), to8((w >> 10) & 0x3FF), to8(w & 0x3FF), 255]),
+            DisplayLayout::Rgba8 => out.extend_from_slice(&[px[0], px[1], px[2], 255]),
+            DisplayLayout::Bgra8 => out.extend_from_slice(&[px[2], px[1], px[0], 255]),
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------------------------
+// The hole pattern
+// ---------------------------------------------------------------------------------------------
+
+/// Side of one pattern cell in pixels.
+pub const CELL: u32 = 16;
+
+/// The hole pattern: a checkerboard of magenta and dark grey cells (no real picture looks like it).
+pub fn pattern_rgba8(x: u32, y: u32) -> [u8; 4] {
+    if (x / CELL + y / CELL) % 2 == 0 { [255, 0, 255, 255] } else { [40, 40, 40, 255] }
+}
+
+/// The pattern's pixel as the device holds it in `layout`.
+pub fn pattern_bytes(layout: DisplayLayout, x: u32, y: u32) -> [u8; 4] {
+    let [r, g, b, _] = pattern_rgba8(x, y);
+    let ten = |v: u8| (v as u32 * 1023 + 127) / 255;
+    match layout {
+        DisplayLayout::A2B10G10R10 => (3u32 << 30 | ten(b) << 20 | ten(g) << 10 | ten(r)).to_le_bytes(),
+        DisplayLayout::A2R10G10B10 => (3u32 << 30 | ten(r) << 20 | ten(g) << 10 | ten(b)).to_le_bytes(),
+        DisplayLayout::Rgba8 => [r, g, b, 255],
+        DisplayLayout::Bgra8 => [b, g, r, 255],
+    }
+}
+
+/// A display-sized image in `layout` filled with the hole pattern, read back through the recorder. The device bytes,
+/// 4 a pixel, row after row. The reason it exists: a display buffer nothing in the frame wrote is the pattern, and the
+/// picture takes the same path a drawn buffer takes.
+pub fn pattern_picture(rec: &mut VkRecorder, width: u32, height: u32, layout: DisplayLayout) -> Result<Vec<u8>, String> {
+    use super::issue::seam::{Recorder, Use};
+    let c = ctx();
+    let bytes = 4 * width as u64 * height as u64;
+    unsafe {
+        let ici = vk::ImageCreateInfo::default()
+            .image_type(vk::ImageType::TYPE_2D)
+            .format(layout.format())
+            .extent(vk::Extent3D { width, height, depth: 1 })
+            .mip_levels(1)
+            .array_layers(1)
+            .samples(vk::SampleCountFlags::TYPE_1)
+            .tiling(vk::ImageTiling::OPTIMAL)
+            .usage(vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::TRANSFER_SRC);
+        let image = c.device.create_image(&ici, None).map_err(|e| format!("create display image {width}x{height}: {e}"))?;
+        let memory = match c.alloc(c.device.get_image_memory_requirements(image), vk::MemoryPropertyFlags::DEVICE_LOCAL) {
+            Ok(m) => m,
+            Err(e) => {
                 c.device.destroy_image(image, None);
-                c.device.free_memory(memory, None);
-                return Err(format!("bind image: {e}"));
+                return Err(e);
             }
-            let (readback, readback_mem, mapped) = match c.host_buffer(bytes, avk::BufferUsageFlags::TRANSFER_DST) {
-                Ok(x) => x,
-                Err(e) => {
-                    c.device.destroy_image(image, None);
-                    c.device.free_memory(memory, None);
-                    return Err(e);
-                }
-            };
-            let pool = c
-                .device
-                .create_command_pool(&avk::CommandPoolCreateInfo::default().queue_family_index(c.queue_family), None)
-                .map_err(|e| format!("command pool: {e}"))?;
-            let cmd = c
-                .device
-                .allocate_command_buffers(&avk::CommandBufferAllocateInfo::default().command_pool(pool).command_buffer_count(1))
-                .map_err(|e| format!("command buffer: {e}"))?[0];
-            let fence = c.device.create_fence(&avk::FenceCreateInfo::default(), None).map_err(|e| format!("fence: {e}"))?;
-            Ok(Offscreen { width, height, image, memory, pool, cmd, fence, readback, readback_mem, mapped })
+        };
+        let free = |image: vk::Image, memory: vk::DeviceMemory| {
+            c.device.destroy_image(image, None);
+            c.device.free_memory(memory, None);
+        };
+        if let Err(e) = c.device.bind_image_memory(image, memory, 0) {
+            free(image, memory);
+            return Err(format!("bind display image: {e}"));
         }
-    }
-
-    /// Clears the image to the native clear of flip `ordinal` (`present::clear_colour`) and returns its pixels,
-    /// RGBA8, row after row.
-    pub fn clear_and_read(&mut self, ordinal: u64) -> Result<Vec<u8>, String> {
-        let c = ctx();
-        let range = avk::ImageSubresourceRange { aspect_mask: avk::ImageAspectFlags::COLOR, base_mip_level: 0, level_count: 1, base_array_layer: 0, layer_count: 1 };
-        let bytes = 4 * self.width as usize * self.height as usize;
-        unsafe {
-            c.device.reset_fences(&[self.fence]).map_err(|e| format!("reset fence: {e}"))?;
-            c.device.reset_command_buffer(self.cmd, avk::CommandBufferResetFlags::empty()).map_err(|e| format!("reset cmd: {e}"))?;
-            c.device
-                .begin_command_buffer(self.cmd, &avk::CommandBufferBeginInfo::default().flags(avk::CommandBufferUsageFlags::ONE_TIME_SUBMIT))
-                .map_err(|e| format!("begin: {e}"))?;
-            self.barrier(avk::ImageLayout::UNDEFINED, avk::ImageLayout::TRANSFER_DST_OPTIMAL);
-            let colour = avk::ClearColorValue { float32: clear_colour(ordinal) };
-            c.device.cmd_clear_color_image(self.cmd, self.image, avk::ImageLayout::TRANSFER_DST_OPTIMAL, &colour, &[range]);
-            self.barrier(avk::ImageLayout::TRANSFER_DST_OPTIMAL, avk::ImageLayout::TRANSFER_SRC_OPTIMAL);
-            let region = avk::BufferImageCopy::default()
-                .image_subresource(avk::ImageSubresourceLayers { aspect_mask: avk::ImageAspectFlags::COLOR, mip_level: 0, base_array_layer: 0, layer_count: 1 })
-                .image_extent(avk::Extent3D { width: self.width, height: self.height, depth: 1 });
-            c.device.cmd_copy_image_to_buffer(self.cmd, self.image, avk::ImageLayout::TRANSFER_SRC_OPTIMAL, self.readback, &[region]);
-            let to_host = avk::MemoryBarrier::default().src_access_mask(avk::AccessFlags::TRANSFER_WRITE).dst_access_mask(avk::AccessFlags::HOST_READ);
-            c.device.cmd_pipeline_barrier(self.cmd, avk::PipelineStageFlags::TRANSFER, avk::PipelineStageFlags::HOST, avk::DependencyFlags::empty(), &[to_host], &[], &[]);
-            c.device.end_command_buffer(self.cmd).map_err(|e| format!("end: {e}"))?;
+        let (buf, bmem, ptr) = match c.host_buffer(bytes, vk::BufferUsageFlags::TRANSFER_SRC) {
+            Ok(x) => x,
+            Err(e) => {
+                free(image, memory);
+                return Err(e);
+            }
+        };
+        let px = std::slice::from_raw_parts_mut(ptr, bytes as usize);
+        for y in 0..height {
+            for x in 0..width {
+                let o = 4 * (y as usize * width as usize + x as usize);
+                px[o..o + 4].copy_from_slice(&pattern_bytes(layout, x, y));
+            }
         }
-        c.submit(self.cmd, &[], &[], self.fence)?;
-        unsafe {
-            c.device.wait_for_fences(&[self.fence], true, 30_000_000_000).map_err(|e| format!("the clear's fence did not signal in 30 s: {e}"))?;
-            Ok(std::slice::from_raw_parts(self.mapped, bytes).to_vec())
-        }
-    }
-
-    fn barrier(&self, old: avk::ImageLayout, new: avk::ImageLayout) {
-        let c = ctx();
-        let b = avk::ImageMemoryBarrier::default()
-            .src_access_mask(avk::AccessFlags::MEMORY_WRITE)
-            .dst_access_mask(avk::AccessFlags::MEMORY_READ | avk::AccessFlags::MEMORY_WRITE)
-            .old_layout(old)
-            .new_layout(new)
-            .src_queue_family_index(avk::QUEUE_FAMILY_IGNORED)
-            .dst_queue_family_index(avk::QUEUE_FAMILY_IGNORED)
-            .image(self.image)
-            .subresource_range(avk::ImageSubresourceRange { aspect_mask: avk::ImageAspectFlags::COLOR, base_mip_level: 0, level_count: 1, base_array_layer: 0, layer_count: 1 });
-        unsafe {
-            c.device.cmd_pipeline_barrier(self.cmd, avk::PipelineStageFlags::ALL_COMMANDS, avk::PipelineStageFlags::ALL_COMMANDS, avk::DependencyFlags::empty(), &[], &[], &[b]);
-        }
+        rec.image_use(image, vk::ImageAspectFlags::COLOR, Use::TransferDst);
+        let region = vk::BufferImageCopy::default()
+            .image_subresource(vk::ImageSubresourceLayers { aspect_mask: vk::ImageAspectFlags::COLOR, mip_level: 0, base_array_layer: 0, layer_count: 1 })
+            .image_extent(vk::Extent3D { width, height, depth: 1 });
+        c.device.cmd_copy_buffer_to_image(rec.cmd(), buf, image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &[region]);
+        let out = rec.read_image(image, vk::ImageAspectFlags::COLOR, vk::Extent3D { width, height, depth: 1 }, bytes);
+        c.device.destroy_buffer(buf, None);
+        c.device.free_memory(bmem, None);
+        free(image, memory);
+        out.map_err(|e| format!("display read back: {e}"))
     }
 }
 
-impl Drop for Offscreen {
-    fn drop(&mut self) {
-        let c = ctx();
-        unsafe {
-            c.device.device_wait_idle().ok();
-            c.device.destroy_fence(self.fence, None);
-            c.device.destroy_command_pool(self.pool, None);
-            c.device.destroy_buffer(self.readback, None);
-            c.device.free_memory(self.readback_mem, None);
-            c.device.destroy_image(self.image, None);
-            c.device.free_memory(self.memory, None);
+// ---------------------------------------------------------------------------------------------
+// The picture of the hole areas
+// ---------------------------------------------------------------------------------------------
+
+/// `holes-<i>.png`: the display's size, dark where nothing is named, each hole area on the display buffer drawn in
+/// a red wash with a bright outline. Areas of other surfaces are not on the display and are not drawn.
+pub fn holes_picture(width: u32, height: u32, display: u64, areas: &[Area]) -> Vec<u8> {
+    let (w, h) = (width as usize, height as usize);
+    let mut px = vec![0u8; 4 * w * h];
+    for p in px.chunks_exact_mut(4) {
+        p.copy_from_slice(&[20, 20, 24, 255]);
+    }
+    for a in areas.iter().filter(|a| a.surface == display) {
+        let (x0, y0) = (a.x as usize, a.y as usize);
+        let (x1, y1) = ((a.x as usize + a.w as usize).min(w), (a.y as usize + a.h as usize).min(h));
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let edge = x == x0 || x + 1 == x1 || y == y0 || y + 1 == y1;
+                let o = 4 * (y * w + x);
+                px[o..o + 4].copy_from_slice(if edge { &[255, 80, 80, 255] } else { &[150, 30, 30, 255] });
+            }
         }
+    }
+    px
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_title_sdr_word_proves_the_transfer_and_the_hdr_word_does_not() {
+        assert!(transfer_proven(0x8100_0000_2200_0000));
+        assert!(!transfer_proven(0x8100_0704_2200_0000));
+    }
+
+    #[test]
+    fn a2b10g10r10_scales_each_channel_and_keeps_the_order() {
+        // red 1023, green 512, blue 0, alpha 1
+        let w: u32 = 1 << 30 | 0 << 20 | 512 << 10 | 1023;
+        let rgba = display_rgba8(DisplayLayout::A2B10G10R10, &w.to_le_bytes(), 1, 1);
+        assert_eq!(rgba, vec![255, to8(512), 0, 255]);
+        assert_eq!(to8(0), 0);
+        assert_eq!(to8(1023), 255);
+        // The same bits in the other layout swap red and blue.
+        assert_eq!(display_rgba8(DisplayLayout::A2R10G10B10, &w.to_le_bytes(), 1, 1), vec![0, to8(512), 255, 255]);
+        assert_eq!(display_rgba8(DisplayLayout::Bgra8, &[1, 2, 3, 4], 1, 1), vec![3, 2, 1, 255]);
+        assert_eq!(display_rgba8(DisplayLayout::Rgba8, &[1, 2, 3, 4], 1, 1), vec![1, 2, 3, 255]);
+    }
+
+    #[test]
+    fn the_pattern_survives_the_device_format_and_the_conversion() {
+        for layout in [DisplayLayout::A2B10G10R10, DisplayLayout::A2R10G10B10, DisplayLayout::Rgba8, DisplayLayout::Bgra8] {
+            let (w, h) = (2 * CELL, CELL + 1);
+            let mut raw = Vec::new();
+            for y in 0..h {
+                for x in 0..w {
+                    raw.extend_from_slice(&pattern_bytes(layout, x, y));
+                }
+            }
+            let rgba = display_rgba8(layout, &raw, w, h);
+            for y in 0..h {
+                for x in 0..w {
+                    let o = 4 * (y * w + x) as usize;
+                    assert_eq!(&rgba[o..o + 4], &pattern_rgba8(x, y), "{layout:?} at {x},{y}");
+                }
+            }
+        }
+        assert_ne!(pattern_rgba8(0, 0), pattern_rgba8(CELL, 0), "neighbouring cells differ");
+        assert_eq!(pattern_rgba8(0, 0), pattern_rgba8(CELL, CELL));
+    }
+
+    #[test]
+    fn the_hole_picture_draws_only_areas_of_the_display() {
+        let a = |surface, x, y, w, h| Area { surface, x, y, w, h };
+        let p = holes_picture(8, 6, 0x100, &[a(0x100, 2, 1, 4, 3), a(0x200, 0, 0, 8, 6)]);
+        let at = |x: usize, y: usize| p[4 * (y * 8 + x)..4 * (y * 8 + x) + 4].to_vec();
+        assert_eq!(at(0, 0), vec![20, 20, 24, 255], "an area of another surface is not drawn");
+        assert_eq!(at(2, 1), vec![255, 80, 80, 255], "outline");
+        assert_eq!(at(3, 2), vec![150, 30, 30, 255], "inside");
+        assert_eq!(at(6, 2), vec![20, 20, 24, 255], "outside, to the right");
+        // An area past the edge is cut at the picture.
+        let q = holes_picture(4, 4, 1, &[a(1, 2, 2, 10, 10)]);
+        assert_eq!(q.len(), 4 * 16);
     }
 }

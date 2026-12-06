@@ -1,0 +1,827 @@
+//! Lane A: the deterministic multi-queue walk (seam walk steps 2 to 5).
+//!
+//! Every queue's reader runs on its own thread, but only one runs at a time: the baton passes in a fixed order, so
+//! the same save gives the same walk every run and the commands reach the recorder in one order. A queue runs until
+//! it reaches a wait whose word is not yet written; the baton then goes to the next queue in the trace's order that
+//! can go on. A queue can go on when it never ran yet, or when anything was written or recorded since it blocked.
+//!
+//! The reader's own wait loop is the yield point (`Host::pause`). Before it polls a word that a shader or a draw
+//! wrote (the recorder's [`Written`] set), the host submits what is recorded, waits for the fence and reads the word
+//! back from the arena; so a wait on a shader-written word is met as soon as the recorded work has produced it. A
+//! queue whose wait cannot be met and that no other queue can help stops by name (`wait_word_unfound`, the word's
+//! address); the other queues go on.
+//!
+//! What the reader writes to guest memory (WRITE_DATA, COPY_DATA, DMA_DATA, labels) goes to the CPU view at once and,
+//! at its packet, into the recorder: runs of adjacent dwords are one write. Rendering is closed before it.
+
+use super::arena::{GpuArena, RunTable, Written};
+use super::barrier::VkRecorder;
+use super::seam::{Arena, Ctx, DispatchConsumer, DrawConsumer, Hole, HoleSink, ImageStore, Io, Recorder, ShaderStore, hole};
+use crate::gpu::native_frame::compute::{At, ComputeBook, DispatchPacket, DispatchSink, GuestRange, Lookup, ProgramRegistry, Verdict};
+use crate::gpu::native_frame::effects::{FlipInfo, Host, LabelBook};
+use crate::gpu::native_frame::file_host::FileHost;
+use crate::gpu::native_frame::reader::{CommandCtx, CommandHook, Reader};
+use crate::gpu::native_frame::regs::Regs;
+use crate::gpu::native_frame::savefmt::RegSeed;
+use crate::hle::libs::agc_cmd::op;
+use parking_lot::{Condvar, Mutex};
+use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+// ---------------------------------------------------------------------------------------------
+// The baton
+// ---------------------------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum QueueState {
+    Ready,
+    /// Blocked on a wait, when this many things had been written or recorded.
+    Blocked(u64),
+    Done,
+    /// Cannot go on: its wait is not met and no other queue can help.
+    Dead,
+}
+
+struct BatonState {
+    turn: usize,
+    q: Vec<QueueState>,
+}
+
+/// Which queue runs next.
+#[derive(Debug, PartialEq, Eq)]
+enum Next {
+    /// A queue that can go on.
+    Run(usize),
+    /// Nobody can go on and this queue is blocked: it is declared dead.
+    Kill(usize),
+    Nobody,
+}
+
+pub struct Baton {
+    m: Mutex<BatonState>,
+    cv: Condvar,
+    /// Writes and recorded commands so far: what lets a blocked queue try its wait again.
+    epoch: AtomicU64,
+}
+
+impl Baton {
+    pub fn new(queues: usize) -> Baton {
+        Baton { m: Mutex::new(BatonState { turn: 0, q: vec![QueueState::Ready; queues] }), cv: Condvar::new(), epoch: AtomicU64::new(0) }
+    }
+
+    /// Something was written or recorded: blocked queues may try again.
+    #[inline]
+    pub fn progress(&self) {
+        self.epoch.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn pick(s: &BatonState, me: usize, epoch: u64, kill: bool) -> Next {
+        let n = s.q.len();
+        for k in 1..n {
+            let j = (me + k) % n;
+            match s.q[j] {
+                QueueState::Ready => return Next::Run(j),
+                QueueState::Blocked(e) if e < epoch => return Next::Run(j),
+                _ => {}
+            }
+        }
+        if kill {
+            for k in 1..n {
+                let j = (me + k) % n;
+                if matches!(s.q[j], QueueState::Blocked(_)) {
+                    return Next::Kill(j);
+                }
+            }
+        }
+        Next::Nobody
+    }
+
+    /// Waits until it is queue `me`'s turn (a thread's first call).
+    pub fn start(&self, me: usize) {
+        let mut s = self.m.lock();
+        while s.turn != me {
+            self.cv.wait(&mut s);
+        }
+    }
+
+    /// Queue `me`'s wait is not met: another queue runs. Returns when `me` runs again: true when it may poll its word
+    /// again, false when it cannot go on (no queue can help it).
+    pub fn block(&self, me: usize) -> bool {
+        let mut s = self.m.lock();
+        let epoch = self.epoch.load(Ordering::Relaxed);
+        s.q[me] = QueueState::Blocked(epoch);
+        match Self::pick(&s, me, epoch, false) {
+            Next::Run(j) => {
+                s.q[j] = QueueState::Ready;
+                s.turn = j;
+                self.cv.notify_all();
+                while s.turn != me {
+                    self.cv.wait(&mut s);
+                }
+                s.q[me] != QueueState::Dead
+            }
+            _ => {
+                s.q[me] = QueueState::Dead;
+                false
+            }
+        }
+    }
+
+    /// Queue `me` has no more to do (or cannot go on): the baton goes on. When every queue left is blocked and none
+    /// can be helped, the first of them in order is declared dead and runs to its end.
+    pub fn finish(&self, me: usize) {
+        let mut s = self.m.lock();
+        if s.q[me] != QueueState::Dead {
+            s.q[me] = QueueState::Done;
+        }
+        let epoch = self.epoch.load(Ordering::Relaxed);
+        match Self::pick(&s, me, epoch, true) {
+            Next::Run(j) => {
+                s.q[j] = QueueState::Ready;
+                s.turn = j;
+            }
+            Next::Kill(j) => {
+                s.q[j] = QueueState::Dead;
+                s.turn = j;
+            }
+            Next::Nobody => {}
+        }
+        self.cv.notify_all();
+    }
+
+    pub fn is_dead(&self, me: usize) -> bool {
+        self.m.lock().q[me] == QueueState::Dead
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The world the walk records into
+// ---------------------------------------------------------------------------------------------
+
+/// What the consumers did, by verdict.
+#[derive(Default, Debug, Clone, PartialEq, Eq)]
+pub struct Tally {
+    pub done: u64,
+    pub skipped: BTreeMap<&'static str, u64>,
+}
+
+impl Tally {
+    pub fn note(&mut self, v: Verdict) {
+        match v {
+            Verdict::Done => self.done += 1,
+            Verdict::Skip(n) | Verdict::SkipDetail(n, _) => *self.skipped.entry(n).or_default() += 1,
+        }
+    }
+
+    pub fn total(&self) -> u64 {
+        self.done + self.skipped.values().sum::<u64>()
+    }
+}
+
+/// The holes of the frame, in the order they were named.
+#[derive(Default)]
+pub struct HoleBook(pub Vec<Hole>);
+
+impl HoleSink for HoleBook {
+    fn hole(&mut self, h: Hole) {
+        self.0.push(h);
+    }
+}
+
+/// The consumers the walk calls: lanes B (draws), D (images), F (shaders) and G (dispatches) supply theirs.
+pub struct Consumers {
+    pub images: Box<dyn ImageStore>,
+    pub shaders: Box<dyn ShaderStore>,
+    pub draw: Box<dyn DrawConsumer>,
+    pub dispatch: Box<dyn DispatchConsumer>,
+}
+
+/// Everything the walk touches, behind one lock. Fields are declared in drop order: the consumers (which may hold
+/// device objects) go before the recorder and the arena.
+pub struct World {
+    pub images: Box<dyn ImageStore>,
+    pub shaders: Box<dyn ShaderStore>,
+    pub draw: Box<dyn DrawConsumer>,
+    pub dispatch: Box<dyn DispatchConsumer>,
+    pub rec: VkRecorder,
+    pub holes: HoleBook,
+    pub draws: Tally,
+    pub dispatches: Tally,
+    /// A CP write run (guest address, dwords) not yet recorded.
+    pending: Option<(u64, Vec<u32>)>,
+    pub arena: GpuArena,
+}
+
+impl World {
+    pub fn new(arena: GpuArena, rec: VkRecorder, c: Consumers) -> World {
+        World { images: c.images, shaders: c.shaders, draw: c.draw, dispatch: c.dispatch, rec, holes: HoleBook::default(), draws: Tally::default(), dispatches: Tally::default(), pending: None, arena }
+    }
+
+    /// Runs `f` with the seam's context and the two consumers.
+    pub fn with_ctx<R>(&mut self, f: impl FnOnce(&mut Ctx<'_>, &mut dyn DrawConsumer, &mut dyn DispatchConsumer) -> R) -> R {
+        let World { images, shaders, draw, dispatch, rec, holes, arena, .. } = self;
+        let mut cx = Ctx { io: Io { arena: &*arena, rec: &mut *rec as &mut dyn Recorder, holes: &mut *holes as &mut dyn HoleSink }, images: &mut **images, shaders: &**shaders };
+        f(&mut cx, &mut **draw, &mut **dispatch)
+    }
+
+    /// Ends an open rendering instance (before anything the walk records itself).
+    pub fn close_draw(&mut self) {
+        self.with_ctx(|cx, draw, _| draw.close(cx));
+    }
+
+    /// Records the CP write run held back, at its place in the stream.
+    pub fn flush_pending(&mut self) {
+        let Some((addr, words)) = self.pending.take() else { return };
+        self.close_draw();
+        let r = GuestRange { base: addr, len: 4 * words.len() as u64 };
+        let done = self.arena.locate(r).and_then(|b| self.rec.cp_write(b, &words));
+        if let Err(n) = done {
+            self.holes.hole(Hole::new(n, addr));
+        }
+    }
+
+    /// Notes a CP write of `words` at `addr`; adjacent dwords join the run held back.
+    fn cp_write(&mut self, addr: u64, words: &[u32]) {
+        if let Some((a, w)) = &mut self.pending {
+            if *a + 4 * w.len() as u64 == addr {
+                w.extend_from_slice(words);
+                return;
+            }
+        }
+        self.flush_pending();
+        self.pending = Some((addr, words.to_vec()));
+    }
+
+}
+
+/// `World` holds trait objects of the lanes that are not `Send`. The baton lets one thread at a time run, and every
+/// touch of the world is under its mutex, so the world is never used by two threads at once.
+struct Guarded(World);
+unsafe impl Send for Guarded {}
+
+/// What the queue threads share.
+pub struct Shared {
+    world: Mutex<Guarded>,
+    pub host: Arc<FileHost>,
+    pub written: Arc<Written>,
+    pub baton: Baton,
+    pub book: Arc<LabelBook>,
+    pub registry: Arc<SavedRegistry>,
+}
+
+impl Shared {
+    pub fn new(world: World, host: Arc<FileHost>, queues: usize) -> Arc<Shared> {
+        let table = world.arena.table();
+        let written = world.arena.written.clone();
+        let registry = Arc::new(SavedRegistry::new(host.clone(), table.clone()));
+        Arc::new(Shared { world: Mutex::new(Guarded(world)), host, written, baton: Baton::new(queues), book: Arc::new(LabelBook::default()), registry })
+    }
+
+    pub fn world(&self) -> parking_lot::MappedMutexGuard<'_, World> {
+        parking_lot::MutexGuard::map(self.world.lock(), |g| &mut g.0)
+    }
+
+    /// A read of guest memory: if a shader or draw wrote the range, the recorded work is submitted and the words are
+    /// read back from the device into the CPU view first.
+    fn sync_read(&self, a: u64, len: u64) {
+        if !self.written.overlaps(a, a + len) {
+            return;
+        }
+        let mut w = self.world();
+        w.flush_pending();
+        w.close_draw();
+        let mut bytes = vec![0u8; len as usize];
+        let got = w.arena.locate(GuestRange { base: a, len }).and_then(|b| w.rec.read_back(b, &mut bytes));
+        match got {
+            Ok(()) => {
+                for (i, d) in bytes.chunks_exact(4).enumerate() {
+                    self.host.wr32(a + 4 * i as u64, u32::from_le_bytes([d[0], d[1], d[2], d[3]]));
+                }
+            }
+            Err(n) => w.holes.hole(Hole::new(n, a)),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The host of one queue's reader
+// ---------------------------------------------------------------------------------------------
+
+/// The reader's memory: the CPU view of the save, with every write also recorded for the device, and the wait loop's
+/// yield into the baton.
+pub struct QueueHost {
+    sh: Arc<Shared>,
+    q: usize,
+    /// The address of the last word read (the word a failing wait polled).
+    pub last_read: AtomicU64,
+}
+
+impl QueueHost {
+    fn note_write(&self, a: u64, words: &[u32]) {
+        self.sh.baton.progress();
+        self.sh.world().cp_write(a, words);
+    }
+}
+
+impl Host for QueueHost {
+    fn valid(&self, a: u64, len: u64) -> bool {
+        self.sh.host.valid(a, len)
+    }
+
+    fn mapped(&self, a: u64, len: u64) -> bool {
+        self.sh.host.mapped(a, len)
+    }
+
+    fn rd32(&self, a: u64) -> u32 {
+        self.last_read.store(a, Ordering::Relaxed);
+        self.sh.sync_read(a, 4);
+        self.sh.host.rd32(a)
+    }
+
+    fn rd64(&self, a: u64) -> u64 {
+        self.last_read.store(a, Ordering::Relaxed);
+        self.sh.sync_read(a, 8);
+        self.sh.host.rd64(a)
+    }
+
+    fn wr32(&self, a: u64, v: u32) {
+        self.sh.host.wr32(a, v);
+        self.note_write(a, &[v]);
+    }
+
+    fn wr64(&self, a: u64, v: u64) {
+        self.sh.host.wr64(a, v);
+        self.note_write(a, &[v as u32, (v >> 32) as u32]);
+    }
+
+    fn fill32(&self, a: u64, v: u32, dwords: u64) {
+        self.sh.host.fill32(a, v, dwords);
+        self.sh.baton.progress();
+        let mut w = self.sh.world();
+        w.flush_pending();
+        w.close_draw();
+        let r = GuestRange { base: a, len: 4 * dwords };
+        if let Err(n) = w.arena.locate(r).and_then(|b| w.rec.cp_fill(b, v)) {
+            w.holes.hole(Hole::new(n, a));
+        }
+    }
+
+    fn copy(&self, dst: u64, src: u64, bytes: u64) {
+        self.sh.host.copy(dst, src, bytes);
+        self.sh.baton.progress();
+        let mut w = self.sh.world();
+        w.flush_pending();
+        w.close_draw();
+        let located = (w.arena.locate(GuestRange { base: src, len: bytes }), w.arena.locate(GuestRange { base: dst, len: bytes }));
+        match located {
+            (Ok(s), Ok(d)) => {
+                if let Err(n) = w.rec.cp_copy(s, d) {
+                    w.holes.hole(Hole::new(n, dst));
+                }
+            }
+            (Err(n), _) => w.holes.hole(Hole::new(n, src)),
+            (_, Err(n)) => w.holes.hole(Hole::new(n, dst)),
+        }
+        // What was copied from a range a shader wrote is that range's device copy, which the CPU view has not seen.
+        if self.sh.written.overlaps(src, src + bytes) {
+            self.sh.written.add(dst, dst + bytes);
+        }
+    }
+
+    fn clock(&self) -> u64 {
+        self.sh.host.clock()
+    }
+
+    fn shutting_down(&self) -> bool {
+        self.sh.baton.is_dead(self.q)
+    }
+
+    fn eop(&self, ctx: u32) {
+        self.sh.host.eop(ctx)
+    }
+
+    fn flip(&self, handle: i32, index: i32, arg: i64) -> Result<FlipInfo, i32> {
+        self.sh.host.flip(handle, index, arg)
+    }
+
+    fn display_busy(&self, handle: i32, index: i32) -> bool {
+        self.sh.host.display_busy(handle, index)
+    }
+
+    fn note_flip(&self) -> u64 {
+        self.sh.host.note_flip()
+    }
+
+    /// Called by a failing wait between polls: the baton goes to another queue. When it cannot go on, the queue is
+    /// dead and its wait loop ends at its next turn (`shutting_down`).
+    fn pause(&self, _spins: u32) {
+        {
+            let mut w = self.sh.world();
+            w.flush_pending();
+        }
+        self.sh.baton.block(self.q);
+    }
+
+    /// Waits end by the baton, not by time.
+    fn wait_budget(&self) -> Duration {
+        Duration::from_secs(3600)
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Draws and dispatches reach the consumers
+// ---------------------------------------------------------------------------------------------
+
+fn is_dispatch(opcode: u32) -> bool {
+    matches!(opcode, op::DISPATCH_DIRECT | op::DISPATCH_INDIRECT)
+}
+
+/// The reader's command hook: draws go to the draw consumer. A dispatch whose program the registry cannot identify
+/// is named here (the compute book does not call its sink for it); the others reach the dispatch consumer through
+/// [`DispatchAdapter`].
+struct Hook {
+    sh: Arc<Shared>,
+    host: Arc<QueueHost>,
+    book: ComputeBook,
+}
+
+impl CommandHook for Hook {
+    fn command(&mut self, c: &CommandCtx<'_>) {
+        let at = At { queue: c.queue, submit: c.submit, packet: c.at, seq: c.seq };
+        self.sh.baton.progress();
+        if is_dispatch(c.opcode) {
+            let addr = crate::gpu::native_frame::compute::program_address(c.regs);
+            if let Err(n) = self.book.identify(&*self.host, addr) {
+                let mut w = self.sh.world();
+                let mut h = Hole::new(n, addr);
+                h.at = Some(at);
+                w.holes.hole(h);
+                w.dispatches.note(Verdict::Skip(n));
+            }
+            return;
+        }
+        let mut w = self.sh.world();
+        w.flush_pending();
+        let v = w.with_ctx(|cx, draw, _| draw.draw(&at, c, cx));
+        w.draws.note(v);
+    }
+}
+
+/// The compute book's sink: a dispatch of an identified program goes to the dispatch consumer, after the open
+/// rendering instance is closed.
+struct DispatchAdapter {
+    sh: Arc<Shared>,
+}
+
+impl DispatchSink for DispatchAdapter {
+    fn dispatch(&mut self, at: &At, d: &DispatchPacket, program: u64, regs: &Regs) -> Verdict {
+        self.sh.baton.progress();
+        let mut w = self.sh.world();
+        w.flush_pending();
+        let v = w.with_ctx(|cx, draw, dispatch| {
+            draw.close(cx);
+            dispatch.dispatch(at, d, program, regs, cx)
+        });
+        w.dispatches.note(v);
+        v
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Program identification from the saved memory
+// ---------------------------------------------------------------------------------------------
+
+/// The shader objects of the saved frame, as the game registered them (`sceAgcCreateShader` ran before the save): a
+/// program address is registered when a header laid out after its code names it. The lookup is `census.rs`'s
+/// `find_header` and the agc registry's `register_saved_shader`, over the saved memory instead of mapped memory.
+pub struct SavedRegistry {
+    host: Arc<FileHost>,
+    table: Arc<RunTable>,
+    cache: Mutex<HashMap<u64, Lookup>>,
+    next: AtomicU64,
+}
+
+const HEADER_MAGIC: u32 = crate::hle::libs::agc::shader::MAGIC;
+const HEADER_VERSION: u32 = crate::hle::libs::agc::shader::VERSION;
+
+impl SavedRegistry {
+    pub fn new(host: Arc<FileHost>, table: Arc<RunTable>) -> SavedRegistry {
+        SavedRegistry { host, table, cache: Mutex::new(HashMap::new()), next: AtomicU64::new(1) }
+    }
+
+    /// A dword of the saved memory; None when it is outside the saved blocks (a header search never makes holes).
+    fn rd32(&self, a: u64) -> Option<u32> {
+        self.table.contains(a, 4).then(|| self.host.rd32(a))
+    }
+
+    fn rd64(&self, a: u64) -> Option<u64> {
+        self.table.contains(a, 8).then(|| self.host.rd64(a))
+    }
+
+    fn rd8(&self, a: u64) -> Option<u8> {
+        self.rd32(a & !3).map(|w| (w >> (8 * (a & 3))) as u8)
+    }
+
+    fn find(&self, code: u64) -> Lookup {
+        use crate::hle::libs::agc::shader::*;
+        for k in 1..=0x400u64 {
+            let h = code + 256 * k;
+            if self.rd32(h) != Some(HEADER_MAGIC) || self.rd32(h + 4) != Some(HEADER_VERSION) {
+                continue;
+            }
+            let Some(size) = self.rd32(h + SHADER_SIZE) else { continue };
+            if code + ((size as u64 + 255) & !255) != h {
+                continue;
+            }
+            let Some(stage) = self.rd8(h + TYPE) else { continue };
+            // (Only the compute stage's program register is a dispatch's.)
+            let Some(lo_reg) = (stage == 0).then_some(0x20Cu32) else { return Lookup::Absent };
+            let Some(regs) = self.rd64(h + SH_REGS) else { return Lookup::Absent };
+            let Some(n) = self.rd8(h + NUM_SH).map(u64::from) else { return Lookup::Absent };
+            for i in 0..n.saturating_sub(1) {
+                let e = regs + 8 * i;
+                if self.rd32(e) == Some(lo_reg) {
+                    let (Some(lo), Some(hi)) = (self.rd32(e + 4), self.rd32(e + 12)) else { return Lookup::Absent };
+                    let program = ((lo as u64) << 8) | (((hi & 0xFF) as u64) << 40);
+                    if program != code {
+                        return Lookup::Absent;
+                    }
+                    let bytes = (code + size as u64).saturating_sub(program) as usize;
+                    if bytes == 0 || bytes >= 1 << 20 {
+                        return Lookup::Absent;
+                    }
+                    let number = self.next.fetch_add(1, Ordering::Relaxed);
+                    return Lookup::Registered { number, size: bytes };
+                }
+            }
+            return Lookup::Absent;
+        }
+        Lookup::Absent
+    }
+}
+
+impl ProgramRegistry for SavedRegistry {
+    fn epoch(&self) -> u64 {
+        1
+    }
+
+    fn lookup(&self, addr: u64) -> Lookup {
+        if let Some(l) = self.cache.lock().get(&addr) {
+            return *l;
+        }
+        let l = self.find(addr);
+        self.cache.lock().insert(addr, l);
+        l
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The walk
+// ---------------------------------------------------------------------------------------------
+
+/// One thing a queue does, in the trace's order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Item {
+    /// A title submission starts (the reader's submission count).
+    Start,
+    /// Walk a submission's command buffer (address, dwords).
+    Run(u64, u32),
+}
+
+/// A queue's items.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct QueueWork {
+    pub queue: u32,
+    pub items: Vec<Item>,
+}
+
+/// The queues of a trace in the order they first appear, each with its submissions in file order.
+pub fn plan_queues(records: &[crate::gpu::native_frame::trace::Record]) -> Vec<QueueWork> {
+    use crate::gpu::native_frame::trace::{KIND_SUBMISSION_BUFFER, KIND_SUBMISSION_START};
+    let mut out: Vec<QueueWork> = Vec::new();
+    for r in records {
+        let i = match out.iter().position(|w| w.queue == r.queue) {
+            Some(i) => i,
+            None => {
+                out.push(QueueWork { queue: r.queue, items: Vec::new() });
+                out.len() - 1
+            }
+        };
+        match r.kind {
+            KIND_SUBMISSION_START => out[i].items.push(Item::Start),
+            KIND_SUBMISSION_BUFFER => out[i].items.push(Item::Run(r.base, r.words.len() as u32)),
+            _ => {}
+        }
+    }
+    out
+}
+
+pub fn queue_name(id: u32) -> String {
+    if id == crate::gpu::GFX { "gfx".to_string() } else { format!("acb{id:#x}") }
+}
+
+/// What a queue's walk ended with (its stops and a wait it could not meet are holes).
+#[derive(Clone)]
+pub struct QueueEnd {
+    pub name: String,
+}
+
+fn queue_thread(sh: &Arc<Shared>, qi: usize, work: &QueueWork, seed: Option<&RegSeed>) -> QueueEnd {
+    sh.baton.start(qi);
+    let name = queue_name(work.queue);
+    let host = Arc::new(QueueHost { sh: sh.clone(), q: qi, last_read: AtomicU64::new(0) });
+    let mut rd = Reader::new(&name, work.queue, work.queue != crate::gpu::GFX, host.clone(), sh.book.clone());
+    if let Some(s) = seed {
+        rd.seed(s);
+    }
+    let registry: Arc<dyn ProgramRegistry> = sh.registry.clone();
+    rd.hook = Some(Box::new(Hook { sh: sh.clone(), host: host.clone(), book: ComputeBook::new(registry.clone()) }));
+    rd.enable_compute(registry);
+    if let Some(cs) = rd.cs.as_mut() {
+        cs.sink = Some(Box::new(DispatchAdapter { sh: sh.clone() }));
+    }
+    for item in &work.items {
+        if sh.baton.is_dead(qi) {
+            break;
+        }
+        match *item {
+            Item::Start => rd.counts.submits += 1,
+            Item::Run(a, n) => rd.run(a, n),
+        }
+    }
+    let dead = sh.baton.is_dead(qi);
+    let dead_at = dead.then(|| host.last_read.load(Ordering::Relaxed));
+    {
+        let mut w = sh.world();
+        w.flush_pending();
+        if let Some(a) = dead_at {
+            let mut h = Hole::new(hole::WAIT_WORD_UNFOUND, a);
+            h.at = Some(At { queue: work.queue, submit: rd.counts.submits, packet: rd.cur_packet, seq: rd.counts.packets });
+            w.holes.hole(h);
+        }
+        for s in &rd.stops {
+            let mut h = Hole::new(*s, rd.cur_packet);
+            h.at = Some(At { queue: work.queue, submit: rd.counts.submits, packet: rd.cur_packet, seq: rd.counts.packets });
+            w.holes.hole(h);
+        }
+    }
+    let end = QueueEnd { name };
+    sh.baton.finish(qi);
+    end
+}
+
+/// Walks every queue: one thread each, the baton passing in the trace's order. The ends come back in the same order.
+pub fn walk(sh: &Arc<Shared>, plan: &[QueueWork], seeds: &[(u32, RegSeed)]) -> Vec<QueueEnd> {
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = plan
+            .iter()
+            .enumerate()
+            .map(|(qi, w)| {
+                let seed = seeds.iter().find(|(q, _)| *q == w.queue).map(|(_, s)| s);
+                std::thread::Builder::new().name(format!("issue-{}", queue_name(w.queue))).stack_size(16 << 20).spawn_scoped(scope, move || queue_thread(sh, qi, w, seed)).expect("spawn a queue thread")
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join().expect("a queue thread panicked")).collect()
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicBool;
+
+    fn run3(f: impl Fn(&Baton, usize, &Mutex<Vec<String>>) + Sync, n: usize) -> Vec<String> {
+        let b = Baton::new(n);
+        let log = Mutex::new(Vec::new());
+        std::thread::scope(|s| {
+            for q in 0..n {
+                let (b, log, f) = (&b, &log, &f);
+                s.spawn(move || {
+                    b.start(q);
+                    f(b, q, log);
+                    b.finish(q);
+                });
+            }
+        });
+        log.into_inner()
+    }
+
+    #[test]
+    fn a_blocked_queue_runs_again_after_another_wrote() {
+        let word = AtomicBool::new(false);
+        for _ in 0..20 {
+            word.store(false, Ordering::SeqCst);
+            let log = run3(
+                |b, q, log| match q {
+                    0 => {
+                        log.lock().push("0 start".into());
+                        while !word.load(Ordering::SeqCst) {
+                            assert!(b.block(0), "queue 1 writes the word");
+                        }
+                        log.lock().push("0 met".into());
+                    }
+                    _ => {
+                        log.lock().push("1 start".into());
+                        word.store(true, Ordering::SeqCst);
+                        b.progress();
+                        log.lock().push("1 wrote".into());
+                    }
+                },
+                2,
+            );
+            assert_eq!(log, vec!["0 start", "1 start", "1 wrote", "0 met"], "the same order on every run");
+        }
+    }
+
+    #[test]
+    fn a_wait_nothing_can_meet_ends_by_name_once_the_others_are_done() {
+        let log = run3(
+            |b, q, log| match q {
+                0 => {
+                    let ok = b.block(0);
+                    log.lock().push(format!("0 block -> {ok}"));
+                }
+                _ => log.lock().push("1 done".into()),
+            },
+            2,
+        );
+        assert_eq!(log, vec!["1 done", "0 block -> false"]);
+    }
+
+    #[test]
+    fn two_queues_waiting_on_each_other_both_stop() {
+        let log = run3(|b, q, log| {
+            let ok = b.block(q);
+            log.lock().push(format!("{q} -> {ok}"));
+        }, 2);
+        // Queue 0 blocks, queue 1 runs and blocks (nothing was written since): it is dead, then queue 0 is.
+        assert_eq!(log, vec!["1 -> false", "0 -> false"]);
+    }
+
+    #[test]
+    fn progress_between_two_blocks_lets_the_first_try_again() {
+        let step = AtomicU64::new(0);
+        let log = run3(
+            |b, q, log| match q {
+                0 => {
+                    // Wants step 2.
+                    while step.load(Ordering::SeqCst) < 2 {
+                        if !b.block(0) {
+                            log.lock().push("0 dead".into());
+                            return;
+                        }
+                    }
+                    log.lock().push("0 met".into());
+                }
+                1 => {
+                    // Wants step 1, which queue 2 gives, then gives step 2.
+                    while step.load(Ordering::SeqCst) < 1 {
+                        if !b.block(1) {
+                            log.lock().push("1 dead".into());
+                            return;
+                        }
+                    }
+                    step.store(2, Ordering::SeqCst);
+                    b.progress();
+                    log.lock().push("1 gave 2".into());
+                }
+                _ => {
+                    step.store(1, Ordering::SeqCst);
+                    b.progress();
+                    log.lock().push("2 gave 1".into());
+                }
+            },
+            3,
+        );
+        assert_eq!(log, vec!["2 gave 1", "1 gave 2", "0 met"]);
+    }
+
+    #[test]
+    fn queues_are_planned_in_the_traces_order() {
+        use crate::gpu::native_frame::trace::{KIND_INDIRECT_BUFFER, KIND_SUBMISSION_BUFFER, KIND_SUBMISSION_START, Record};
+        let rec = |queue, kind, base, n: usize| Record { queue, kind, base, words: vec![0; n] };
+        let plan = plan_queues(&[
+            rec(u32::MAX, KIND_SUBMISSION_START, 1, 0),
+            rec(0x20, KIND_SUBMISSION_START, 1, 0),
+            rec(u32::MAX, KIND_INDIRECT_BUFFER, 0x500, 8),
+            rec(u32::MAX, KIND_SUBMISSION_BUFFER, 0x1000, 16),
+            rec(0x20, KIND_SUBMISSION_BUFFER, 0x2000, 4),
+            rec(u32::MAX, KIND_SUBMISSION_START, 2, 0),
+        ]);
+        assert_eq!(plan.len(), 2);
+        assert_eq!(plan[0], QueueWork { queue: u32::MAX, items: vec![Item::Start, Item::Run(0x1000, 16), Item::Start] });
+        assert_eq!(plan[1], QueueWork { queue: 0x20, items: vec![Item::Start, Item::Run(0x2000, 4)] });
+    }
+
+    #[test]
+    fn verdicts_are_tallied_by_name() {
+        let mut t = Tally::default();
+        t.note(Verdict::Done);
+        t.note(Verdict::Skip("not_drawn_yet"));
+        t.note(Verdict::SkipDetail("not_drawn_yet", 3));
+        t.note(Verdict::Skip("store_miss"));
+        assert_eq!((t.done, t.skipped["not_drawn_yet"], t.skipped["store_miss"], t.total()), (1, 2, 1, 4));
+    }
+}

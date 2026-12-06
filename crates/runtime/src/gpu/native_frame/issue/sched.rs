@@ -233,6 +233,8 @@ pub struct World {
     pub unrun: Unrun,
     /// The commands that ran tainted (`--run-all`), in the order they ran: the command and whether it is a dispatch.
     pub tainted_at: Vec<(At, bool)>,
+    /// The commands refused (`--run-all` report): the command, whether it is a dispatch, the verdict and the hole it named.
+    pub refused_at: Vec<(At, bool, &'static str, String)>,
     /// A CP write run (guest address, dwords) not yet recorded.
     pending: Option<(u64, Vec<u32>)>,
     pub arena: GpuArena,
@@ -240,7 +242,7 @@ pub struct World {
 
 impl World {
     pub fn new(arena: GpuArena, rec: VkRecorder, c: Consumers) -> World {
-        World { images: c.images, shaders: c.shaders, draw: c.draw, dispatch: c.dispatch, rec, holes: HoleBook::default(), draws: Tally::default(), dispatches: Tally::default(), unrun: Unrun::default(), tainted_at: Vec::new(), pending: None, arena }
+        World { images: c.images, shaders: c.shaders, draw: c.draw, dispatch: c.dispatch, rec, holes: HoleBook::default(), draws: Tally::default(), dispatches: Tally::default(), unrun: Unrun::default(), tainted_at: Vec::new(), refused_at: Vec::new(), pending: None, arena }
     }
 
     /// Runs `f` with the seam's context and the two consumers.
@@ -592,6 +594,10 @@ impl CommandHook for Hook {
         if tainted && v == Verdict::Done {
             w.tainted_at.push((at, false));
         }
+        if w.unrun.run_all && let Verdict::Skip(n) | Verdict::SkipDetail(n, _) = v {
+            let hole = w.holes.0.iter().rev().take(4).find(|h| h.at.is_some_and(|a| a.seq == at.seq)).map_or_else(|| n.to_string(), |h| h.name.clone());
+            w.refused_at.push((at, false, n, hole));
+        }
         w.draws.note_taint(v, tainted);
     }
 }
@@ -635,6 +641,10 @@ impl DispatchSink for DispatchAdapter {
         let tainted = w.unrun.taint.is_tainted(at.seq);
         if tainted && v == Verdict::Done {
             w.tainted_at.push((*at, true));
+        }
+        if w.unrun.run_all && let Verdict::Skip(n) | Verdict::SkipDetail(n, _) = v {
+            let hole = w.holes.0.iter().rev().take(4).find(|h| h.at.is_some_and(|a| a.seq == at.seq)).map_or_else(|| n.to_string(), |h| h.name.clone());
+            w.refused_at.push((*at, true, n, hole));
         }
         w.dispatches.note_taint(v, tainted);
         v

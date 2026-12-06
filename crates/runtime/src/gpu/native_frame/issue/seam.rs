@@ -727,6 +727,37 @@ pub trait ImageStore {
         let _ = uses;
         self.texture(io, tsharp, write)
     }
+    /// `--run-all` (the replay's test side, set once before the first frame by `Session::set_run_all`; never set by a live
+    /// engine or a plain replay): where a strict fetch would refuse a surface for what it was made as (another format, size or
+    /// tiling), for a T# word it does not prove, or for a binding kind it does not bind, the store makes a TEST-ONLY STAND-IN
+    /// and notes it (`take_stand_ins`). Off by default: nothing here changes without it.
+    fn set_run_all(&mut self, on: bool) {
+        let _ = on;
+    }
+    /// The stand-ins made since the last call, drained: (the name `stand_in:<name>`, the address it is about) and, after each,
+    /// the hole it covers as (the hole's name, the same address). The consumer notes each as a taint reason of its command.
+    fn take_stand_ins(&mut self) -> Vec<(String, u64)> {
+        Vec::new()
+    }
+    /// `--run-all`: a texture read of a surface the same command renders into (a colour target, or the depth target it writes):
+    /// an image of the reader's own description filled from the target's plane by Vulkan copies, which the draw samples
+    /// (Vulkan forbids sampling the image being rendered to). The default refuses.
+    fn texture_copy(&mut self, io: &mut Io<'_>, tsharp: &[u32; 8], uses: ImageUses) -> Result<Surface, &'static str> {
+        let _ = (io, tsharp, uses);
+        Err("image_unresolved")
+    }
+    /// `--run-all`: the sampler of a compare binding (a depth-compare sample), from the S# words. The default refuses.
+    fn sampler_compare(&mut self, ssharp: &[u32; 4]) -> Result<vk::Sampler, &'static str> {
+        let _ = ssharp;
+        Err("sampler_unresolved")
+    }
+    /// `--run-all`: one storage view per mip level of the T#, from its base level (the descriptor array a program that selects
+    /// mip levels binds), the surface of the base level, and the view of each level (the last repeated up to `count`).
+    /// The default refuses.
+    fn storage_mip_views(&mut self, io: &mut Io<'_>, tsharp: &[u32; 8], uses: ImageUses, count: usize) -> Result<(Surface, Vec<vk::ImageView>), &'static str> {
+        let _ = (io, tsharp, uses, count);
+        Err("image_unresolved")
+    }
     /// Colour target `slot` (0 to 7) from the CB registers.
     fn color_target(&mut self, io: &mut Io<'_>, regs: &Regs, slot: u32) -> Result<Surface, &'static str>;
     /// The depth (and stencil) target from the DB registers.

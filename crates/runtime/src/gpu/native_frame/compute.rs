@@ -911,6 +911,8 @@ pub enum Desc {
     Storage { binding: u32, buffer: vk::Buffer, offset: u64, range: u64 },
     Sampled { binding: u32, view: vk::ImageView, layout: vk::ImageLayout },
     StorageImage { binding: u32, view: vk::ImageView },
+    /// `--run-all` (`storage_mips`): one storage view per mip level, the array the shader declares for the slot.
+    StorageImageMips { binding: u32, views: [vk::ImageView; tr::MIP_VIEWS as usize] },
     Sampler { binding: u32, sampler: vk::Sampler },
 }
 
@@ -982,6 +984,8 @@ pub(super) struct Placed {
 enum Bound {
     Buffer { binding: u32, placed: Placed, stride: u32, limit: u32, written: bool },
     Image { binding: u32, surface: Surface, written: bool, words: [u32; 8] },
+    /// `--run-all` (`storage_mips`): the storage view of each mip level, as an array descriptor.
+    ImageMips { binding: u32, surface: Surface, views: [vk::ImageView; tr::MIP_VIEWS as usize], words: [u32; 8] },
     Sampler { binding: u32, sampler: vk::Sampler },
 }
 
@@ -1262,6 +1266,10 @@ impl SeamCompute {
     fn run(&mut self, at: &At, d: &DispatchPacket, program: u64, regs: &Regs, cx: &mut Ctx<'_>, notes: &mut Vec<Hole>) -> Result<(), Why> {
         let run_all = cx.unrun.run_all();
         self.lax.borrow_mut().clear();
+        if run_all {
+            // `--run-all`: the image store's stand-ins of an earlier command are not this command's.
+            let _ = cx.images.take_stand_ins();
+        }
         if d.predicated {
             return Err(Why::new(refusal::PREDICATION_UNPROVEN));
         }
@@ -1442,8 +1450,14 @@ impl SeamCompute {
         let mut taints: Vec<(&'static str, u64, Vec<u64>)> = Vec::new();
         for (i, res) in plan.resources.iter().enumerate() {
             let slot = slots.res.iter().find(|s| s.res as usize == i).ok_or(Why::new(refusal::SLOT_MISSING))?;
+            // `--run-all` stand-ins for a binding the lowering made that a dispatch cannot fill: the Vulkan descriptor the shader
+            // declares for the slot, with the resource made from the descriptor's decoded fields. `image_alt` stays refused.
+            let mut stand_binding: Option<&'static str> = None;
             if let Some(n) = slot.unsupported {
-                return Err(Why::named(refusal::BINDING_UNSUPPORTED, n, at.packet));
+                if !(run_all && matches!(n, "storage_mips" | "compare_sampler")) {
+                    return Err(Why::named(refusal::BINDING_UNSUPPORTED, n, at.packet));
+                }
+                stand_binding = Some(n);
             }
             let mut w = [0u32; 8];
             for (k, p) in res.dwords.iter().take(8).enumerate() {
@@ -1501,6 +1515,22 @@ impl SeamCompute {
                         return Err(Why::at(refusal::SPEC_DIFFERS, t.base));
                     }
                     let uses = analysed.image_uses.get(i).copied().unwrap_or_default();
+                    if stand_binding == Some("storage_mips") {
+                        // One storage view per mip level from the base level, the last repeated up to the array the shader declares.
+                        let (surface, views) = cx.images.storage_mip_views(&mut cx.io, &w, uses, tr::MIP_VIEWS as usize).map_err(|n| Why::named(refusal::IMAGE_UNRESOLVED, n, t.base))?;
+                        if cx.images.grown() != grown {
+                            grown = cx.images.grown();
+                            if bound.iter().any(|b| matches!(b, Bound::Image { surface: s, .. } | Bound::ImageMips { surface: s, .. } if s.base == surface.base)) {
+                                return Err(Why::named(refusal::IMAGE_UNRESOLVED, super::images::name::SURFACE_GROWN_IN_FETCH, t.base));
+                            }
+                        }
+                        let mut array = [vk::ImageView::null(); tr::MIP_VIEWS as usize];
+                        for (slot_view, v) in array.iter_mut().zip(&views) {
+                            *slot_view = *v;
+                        }
+                        bound.push(Bound::ImageMips { binding: slot.binding, surface, views: array, words: w });
+                        continue;
+                    }
                     let surface = cx.images.texture_used(&mut cx.io, &w, res.written, uses).map_err(|n| Why::named(refusal::IMAGE_UNRESOLVED, n, t.base))?;
                     // This read made a surface's image larger (more layers than an earlier bind named): a handle an earlier
                     // binding of this dispatch holds on that base is the image that was replaced.
@@ -1542,7 +1572,13 @@ impl SeamCompute {
                 }
                 ResKind::Sampler => {
                     let s = [w[0], w[1], w[2], w[3]];
-                    let sampler = cx.images.sampler(&s).map_err(|n| Why::named(refusal::SAMPLER_UNRESOLVED, n, at.packet))?;
+                    let sampler = if stand_binding == Some("compare_sampler") {
+                        // The S# bound as a comparing sampler (Vulkan `compareEnable`), the form the shader declares for the slot.
+                        cx.images.sampler_compare(&s)
+                    } else {
+                        cx.images.sampler(&s)
+                    }
+                    .map_err(|n| Why::named(refusal::SAMPLER_UNRESOLVED, n, at.packet))?;
                     bound.push(Bound::Sampler { binding: slot.binding, sampler });
                 }
                 ResKind::ImageTable => return Err(Why::new(refusal::IMAGE_TABLE)),
@@ -1570,6 +1606,10 @@ impl SeamCompute {
             }
             for (name, addr, roots) in &taints {
                 cx.unrun.taint_note(name, *addr, roots);
+            }
+            // The stand-ins the image store made for this dispatch's fetches (`images/standin.rs`).
+            for (kind, addr) in cx.images.take_stand_ins() {
+                cx.unrun.taint_note(&kind, addr, &[]);
             }
             if cx.unrun.unknown() > 0 {
                 let roots = cx.unrun.unknown_roots();
@@ -1610,6 +1650,10 @@ impl SeamCompute {
                     Some(e) => e.1 |= *written,
                     None => images.push((*surface, *written)),
                 },
+                Bound::ImageMips { surface, .. } => match images.iter_mut().find(|(s, _)| s.image == surface.image) {
+                    Some(e) => e.1 = true,
+                    None => images.push((*surface, true)),
+                },
                 Bound::Sampler { .. } => {}
             }
         }
@@ -1642,6 +1686,7 @@ impl SeamCompute {
                         Desc::Sampled { binding: *binding, view: surface.view, layout: if write { LAYOUT_WRITE } else if surface.image_aspect.intersects(vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL) { LAYOUT_DEPTH_READ } else { LAYOUT_READ } }
                     }
                 }
+                Bound::ImageMips { binding, views, .. } => Desc::StorageImageMips { binding: *binding, views: *views },
                 Bound::Sampler { binding, sampler } => Desc::Sampler { binding: *binding, sampler: *sampler },
             });
         }
@@ -1660,6 +1705,10 @@ impl SeamCompute {
         for b in &bound {
             if let Bound::Image { written: true, words, surface, .. } = b {
                 cx.images.mark_written_levels(surface.base, Tsharp::decode(words).base_level, Tsharp::decode(words).base_level, super::images::texture_layers(words));
+            }
+            if let Bound::ImageMips { words, surface, .. } = b {
+                let t = Tsharp::decode(words);
+                cx.images.mark_written_levels(surface.base, t.base_level, t.last_level.max(t.base_level), super::images::texture_layers(words));
             }
         }
         for b in &bound {
@@ -2001,8 +2050,13 @@ impl CsGpu for VkGpu {
         let c = crate::gpu::vk::ctx();
         let mut buffers = vec![vk::DescriptorBufferInfo::default(); descs.len()];
         let mut images = vec![vk::DescriptorImageInfo::default(); descs.len()];
+        // The array descriptors (`Desc::StorageImageMips`), by descriptor.
+        let mut arrays: Vec<Vec<vk::DescriptorImageInfo>> = vec![Vec::new(); descs.len()];
         for (i, d) in descs.iter().enumerate() {
             match *d {
+                Desc::StorageImageMips { views, .. } => {
+                    arrays[i] = views.iter().map(|&v| vk::DescriptorImageInfo { sampler: vk::Sampler::null(), image_view: v, image_layout: LAYOUT_WRITE }).collect();
+                }
                 Desc::Uniform { buffer, offset, range, .. } | Desc::Storage { buffer, offset, range, .. } => {
                     buffers[i] = vk::DescriptorBufferInfo { buffer, offset, range };
                 }
@@ -2017,6 +2071,7 @@ impl CsGpu for VkGpu {
             .map(|(i, d)| {
                 let w = vk::WriteDescriptorSet::default().dst_set(vk::DescriptorSet::null()).descriptor_count(1);
                 match *d {
+                    Desc::StorageImageMips { binding, .. } => vk::WriteDescriptorSet::default().dst_set(vk::DescriptorSet::null()).dst_binding(binding).descriptor_type(vk::DescriptorType::STORAGE_IMAGE).image_info(&arrays[i]),
                     Desc::Uniform { binding, .. } => w.dst_binding(binding).descriptor_type(vk::DescriptorType::UNIFORM_BUFFER).buffer_info(std::slice::from_ref(&buffers[i])),
                     Desc::Storage { binding, .. } => w.dst_binding(binding).descriptor_type(vk::DescriptorType::STORAGE_BUFFER).buffer_info(std::slice::from_ref(&buffers[i])),
                     Desc::Sampled { binding, .. } => w.dst_binding(binding).descriptor_type(vk::DescriptorType::SAMPLED_IMAGE).image_info(std::slice::from_ref(&images[i])),

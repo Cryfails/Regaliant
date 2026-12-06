@@ -37,7 +37,7 @@ mod sheet;
 use super::compute::GuestRange;
 use super::detile::{NativeLayout, Refusal, SurfaceDesc};
 use super::metaclear;
-use super::issue::seam::{Arena, Area, FrameStart, Hole, ImageStore, ImageUses, Io, Surface, Use, hole};
+use super::issue::seam::{Arena, Area, DumpFacts, FrameStart, Hole, ImageStore, ImageUses, Io, Surface, Unrun, Use, hole};
 use super::regs::Regs;
 use crate::gpu::desc::Tsharp;
 use crate::gpu::native_pass::rres_sampler::{self, SamplerCaps};
@@ -45,7 +45,7 @@ use crate::gpu::vk::ctx;
 use crate::gpu::images as old;
 use super::savefmt::SavedTexels;
 use ash::vk;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
 pub use envelope::{image_uses, Levels, Row, ROWS};
@@ -983,6 +983,11 @@ struct WriteLedger {
     refused: BTreeSet<(u64, u32, u32)>,
     /// A surface whose `read_before_write` is already named (by its creation or by a read).
     named: BTreeSet<u64>,
+    /// Replay test tool (`--dump-image`), off otherwise: the commands whose recorded work wrote each (base, level, layer)
+    /// this frame, by the command the walk was at (`cmd`). Nothing reads it but the dump.
+    log_on: bool,
+    cmd: u64,
+    writers: BTreeMap<(u64, u32, u32), BTreeSet<u64>>,
 }
 
 /// Whether `set` holds any level of the surface `base`.
@@ -1013,6 +1018,9 @@ impl WriteLedger {
             for y in layer_span(layers) {
                 self.recorded.insert((base, l, y));
                 self.refused.remove(&(base, l, y));
+                if self.log_on {
+                    self.writers.entry((base, l, y)).or_default().insert(self.cmd);
+                }
             }
         }
     }
@@ -1517,6 +1525,13 @@ impl NativeImages {
                 }
             }
         }
+    }
+
+    /// Replay test tool (`--dump-image`): from now on the ledger keeps which commands wrote each level and layer. Set before
+    /// the first frame; the store behaves the same with it on or off.
+    pub fn log_writers(&mut self) {
+        self.ledger.log_on = true;
+        self.ledger.cmd = Unrun::NO_CMD;
     }
 
     /// Frees the staging buffers of uploads whose submit has completed.
@@ -2410,6 +2425,29 @@ impl ImageStore for NativeImages {
         self.ledger.refuse_levels(base, lo, hi, layers);
     }
 
+    fn set_command(&mut self, seq: u64) {
+        self.ledger.cmd = seq;
+    }
+
+    fn dump_facts(&self, base: u64, level: u32, layer: u32) -> Option<DumpFacts> {
+        let e = self.surfaces.get(&base)?;
+        let key = (base, level, layer);
+        Some(DumpFacts {
+            image: e.image,
+            format: e.format,
+            aspect: e.aspect,
+            width: e.width,
+            height: e.height,
+            levels: e.levels,
+            layers: e.layers,
+            volume_depth: if e.volume { e.depth } else { 0 },
+            unproven: self.ledger.unproven_of_why(base, base, level, level, (layer, 1), e.created_holes, e.incomplete).map(|(n, _, refused)| (n, refused)),
+            writers: self.ledger.writers.get(&key).map(|w| w.iter().copied().collect()).unwrap_or_default(),
+            refused_writer: self.ledger.refused.contains(&key),
+            start_holes: e.pending.clone(),
+        })
+    }
+
     fn unproven_contents(&self, base: u64, lo: u32, hi: u32, layers: (u32, u32)) -> Option<(&'static str, u32)> {
         let image = self.canon(base);
         let e = self.surfaces.get(&image)?;
@@ -2487,7 +2525,7 @@ impl ImageStore for NativeImages {
             }
         }
         // `written()` and the final copy mean the frame's own writes: the record starts empty.
-        self.ledger = WriteLedger::default();
+        self.ledger = WriteLedger { log_on: self.ledger.log_on, cmd: Unrun::NO_CMD, ..WriteLedger::default() };
         self.fills.clear();
         self.fill_lines.clear();
         self.frame_no += 1;

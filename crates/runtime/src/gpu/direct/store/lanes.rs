@@ -65,6 +65,8 @@
 //! that is not a whole number of waves has lanes without work-items in its last wave, which a hardware EXEC of all ones
 //! would turn on and the translation does not have: its EXEC is never known full.
 
+mod uniform_src;
+
 use rdna::translate::FirstLane;
 use rdna::{Enc, Ext, Inst, OP_M0, OP_VGPR0};
 use std::collections::{BTreeSet, HashSet};
@@ -249,7 +251,7 @@ pub(crate) fn judge(i: &Inst, g: &Group) -> Option<(String, Verdict)> {
 
 /// Whether `i` writes EXEC (an explicit destination, a save-exec or wrexec form (`s_andn1_wrexec_b32/b64`,
 /// `s_andn2_wrexec_b32/b64`), or a v_cmpx).
-fn writes_exec(i: &Inst) -> bool {
+pub(self) fn writes_exec(i: &Inst) -> bool {
     let name = i.base_name().unwrap_or("");
     // s_movreld writes SGPR[D.addr + M0] (ISA section 12.3, S_MOVRELD_B32/B64): M0 is not known here, so it may be EXEC.
     if name.contains("saveexec") || name.contains("wrexec") || name.starts_with("v_cmpx") || name.starts_with("s_movreld") {
@@ -352,7 +354,7 @@ fn m0_after(i: &Inst, m0: Option<u32>) -> Option<u32> {
 
 /// Dwords a VALU instruction writes at its VDST: an upper bound (RDNA2 ISA guide chapter 12: the 64-bit forms write two,
 /// `v_mqsad_u32_u8` four; a conversion from a 64-bit type writes one, which the bound covers).
-fn valu_dwords(name: &str) -> u16 {
+pub(self) fn valu_dwords(name: &str) -> u16 {
     if name.contains("mqsad_u32") {
         4
     } else if name.contains("64") || name.contains("qsad_pk") {
@@ -382,7 +384,7 @@ fn mem_dwords(name: &str, enc: Enc, tfe: u16) -> u16 {
 
 /// Whether `i` may write VGPR `v` (any lane). Conservative: the width of a destination counts at its upper bound (the VALU
 /// forms: `valu_dwords`; the memory forms: `mem_dwords`), and an instruction that cannot be told apart counts as a write.
-fn writes_vgpr(i: &Inst, v: u16) -> bool {
+pub(self) fn writes_vgpr(i: &Inst, v: u16) -> bool {
     let covers = |d: u16, w: u16| d <= v && v < d + w;
     let Some(name) = i.base_name() else {
         return !matches!(i.enc, Enc::Sop1 | Enc::Sop2 | Enc::Sopk | Enc::Sopc | Enc::Sopp | Enc::Smem | Enc::Exp);
@@ -558,6 +560,9 @@ pub(crate) struct Scan {
     /// The pcs of the `v_readfirstlane_b32` sites. Each is proven by how the translation reads it (`first_lane_unproven`),
     /// not by the scan.
     pub first_lane: Vec<u32>,
+    /// Those of `first_lane` whose source VGPR is one value in every lane by construction (`uniform_src`): a read that took the
+    /// own-lane path is exact there.
+    pub first_lane_uniform: Vec<u32>,
 }
 
 /// Scans `insts` (a program of a group of `group_threads` threads with `lds_bytes` of LDS) for cross-lane forms and
@@ -633,6 +638,9 @@ pub(crate) fn scan(insts: &[Inst], wave64: bool, group_threads: u64, lds_bytes: 
             exec_eq = None;
         }
     }
+    if !out.first_lane.is_empty() {
+        out.first_lane_uniform = uniform_src::uniform_sites(insts, &out.first_lane);
+    }
     out
 }
 
@@ -644,7 +652,7 @@ pub(crate) fn scan(insts: &[Inst], wave64: bool, group_threads: u64, lds_bytes: 
 /// subgroup (a wave32) or the group is at most 32 threads (the other half of the wave has no work-item): the first set bit
 /// of the subgroup's ballot of EXEC, lane 0 if none, read by a shuffle. A path that reads only a subgroup of a wave64, the
 /// invocation's own value or an append's leader is not.
-pub(crate) fn first_lane_unproven(sites: &[u32], report: &[(u32, FirstLane)]) -> Option<String> {
+pub(crate) fn first_lane_unproven(sites: &[u32], uniform: &[u32], report: &[(u32, FirstLane)]) -> Option<String> {
     for &pc in sites {
         let mut seen = false;
         for (_, how) in report.iter().filter(|(at, _)| *at == pc) {
@@ -654,6 +662,9 @@ pub(crate) fn first_lane_unproven(sites: &[u32], report: &[(u32, FirstLane)]) ->
                 FirstLane::SubgroupWaves => "subgroup_waves",
                 FirstLane::SubgroupOnly => "subgroup_only",
                 FirstLane::Leader => "append_result",
+                // The own-lane read gives the lane's own value where the wave's first active lane's is the guide's: the same when
+                // the source holds one value in every lane (`uniform_src`).
+                FirstLane::Own if uniform.contains(&pc) => continue,
                 FirstLane::Own => "own_lane",
             };
             return Some(format!("readfirstlane@{name}"));
@@ -971,23 +982,57 @@ mod tests {
         let at = decode(&after).iter().find(|i| i.base_name() == Some("v_readfirstlane_b32")).unwrap().pc;
         for (wave64, threads) in [(true, 64), (true, 128), (true, 40), (true, 8), (false, 64), (false, 40), (false, 8)] {
             let found = scan(&decode(&after), wave64, threads, 0);
-            assert_eq!(found, Scan { refused: None, all: vec![], first_lane: vec![at] }, "{wave64} {threads}");
+            assert_eq!(found, Scan { refused: None, all: vec![], first_lane: vec![at], first_lane_uniform: vec![] }, "{wave64} {threads}");
         }
         let found = scan(&decode(&after), true, 64, 0);
-        assert_eq!(first_lane_unproven(&found.first_lane, &[(at, FirstLane::Exchange)]), None);
-        assert_eq!(first_lane_unproven(&found.first_lane, &[(at, FirstLane::OneSubgroup)]), None);
-        assert_eq!(first_lane_unproven(&found.first_lane, &[(at, FirstLane::Exchange), (at, FirstLane::Exchange)]), None);
+        assert_eq!(first_lane_unproven(&found.first_lane, &found.first_lane_uniform, &[(at, FirstLane::Exchange)]), None);
+        assert_eq!(first_lane_unproven(&found.first_lane, &found.first_lane_uniform, &[(at, FirstLane::OneSubgroup)]), None);
+        assert_eq!(first_lane_unproven(&found.first_lane, &found.first_lane_uniform, &[(at, FirstLane::Exchange), (at, FirstLane::Exchange)]), None);
         for (how, name) in [(FirstLane::SubgroupWaves, "subgroup_waves"), (FirstLane::SubgroupOnly, "subgroup_only"), (FirstLane::Leader, "append_result"), (FirstLane::Own, "own_lane")] {
-            assert_eq!(first_lane_unproven(&found.first_lane, &[(at, how)]), Some(format!("readfirstlane@{name}")));
+            assert_eq!(first_lane_unproven(&found.first_lane, &found.first_lane_uniform, &[(at, how)]), Some(format!("readfirstlane@{name}")));
         }
-        assert_eq!(first_lane_unproven(&found.first_lane, &[(at, FirstLane::Exchange), (at, FirstLane::Own)]).as_deref(), Some("readfirstlane@own_lane"));
-        assert_eq!(first_lane_unproven(&found.first_lane, &[]).as_deref(), Some("readfirstlane@path_unreported"));
-        assert_eq!(first_lane_unproven(&found.first_lane, &[(at + 4, FirstLane::Exchange)]).as_deref(), Some("readfirstlane@path_unreported"));
+        assert_eq!(first_lane_unproven(&found.first_lane, &found.first_lane_uniform, &[(at, FirstLane::Exchange), (at, FirstLane::Own)]).as_deref(), Some("readfirstlane@own_lane"));
+        assert_eq!(first_lane_unproven(&found.first_lane, &found.first_lane_uniform, &[]).as_deref(), Some("readfirstlane@path_unreported"));
+        assert_eq!(first_lane_unproven(&found.first_lane, &found.first_lane_uniform, &[(at + 4, FirstLane::Exchange)]).as_deref(), Some("readfirstlane@path_unreported"));
         // Under a known full EXEC it is still decided by the path: an own-lane read in divergent code is not the first lane's.
         let full = with(vec![], asm::vop1("v_readfirstlane_b32", 7, v(3)));
         assert_eq!(scan(&decode(&full), true, 64, 0).first_lane.len(), 1);
         // A source that is not a VGPR.
         assert_eq!(refused(&with(vec![], asm::vop1("v_readfirstlane_b32", 7, M0)), true, 64).as_deref(), Some("readfirstlane@source_not_vgpr"));
+    }
+
+    /// The source of a first-lane read: one value in every lane where it is built in the block from uniform inputs.
+    #[test]
+    fn a_first_lane_source_built_in_the_block_from_uniform_inputs_is_one_value_in_every_lane() {
+        let guard = || asm::sop1("s_mov_b64", EXEC, VCC);
+        let read = |body: Vec<u32>| {
+            let p = with(guard(), [body, asm::vop1("v_readfirstlane_b32", 7, v(3))].concat());
+            let found = scan(&decode(&p), true, 64, 0);
+            assert_eq!(found.first_lane.len(), 1);
+            found.first_lane_uniform.len() == 1
+        };
+        // A constant, an SGPR (never written: one value for the wave), and operations of them.
+        assert!(read(asm::vop1("v_mov_b32", 3, k(5))));
+        assert!(read(asm::vop1("v_mov_b32", 3, 8)));
+        assert!(read([asm::vop1("v_mov_b32", 4, 8), asm::vop2("v_add_u32", 3, k(2), v(4))].concat()));
+        // The lane id and anything built from it, a register defined before the block, an op that keeps the old value of lanes
+        // that are off or reads a mask: not.
+        assert!(!read(asm::vop1("v_mov_b32", 3, v(0))));
+        assert!(!read(vec![]));
+        assert!(!read([asm::vop1("v_mov_b32", 4, v(0)), asm::vop2("v_add_u32", 3, k(2), v(4))].concat()));
+        assert!(!read([asm::vop1("v_mov_b32", 3, k(5)), asm::vop2("v_cndmask_b32", 3, k(1), v(3))].concat()));
+        // An SGPR that a compare wrote is a lane mask, not one value; an EXEC write between clears the proof.
+        assert!(!read([asm::vopc("v_cmp_lt_u32", ZERO, v(0)), asm::vop1("v_mov_b32", 3, VCC)].concat()));
+        assert!(!read([asm::vop1("v_mov_b32", 3, k(5)), asm::sop1("s_mov_b64", EXEC, VCC)].concat()));
+        // A branch target starts a new block: what was built before it does not count.
+        let p = with(vec![], [asm::vop1("v_mov_b32", 3, k(5)), asm::sopp("s_cbranch_execz", 0), asm::vop1("v_readfirstlane_b32", 7, v(3))].concat());
+        assert!(scan(&decode(&p), true, 64, 0).first_lane_uniform.is_empty());
+        // The own-lane path is accepted only where the source is proven.
+        let p = with(guard(), [asm::vop1("v_mov_b32", 3, k(5)), asm::vop1("v_readfirstlane_b32", 7, v(3))].concat());
+        let found = scan(&decode(&p), true, 64, 0);
+        let at = found.first_lane[0];
+        assert_eq!(first_lane_unproven(&found.first_lane, &found.first_lane_uniform, &[(at, FirstLane::Own)]), None);
+        assert_eq!(first_lane_unproven(&found.first_lane, &found.first_lane_uniform, &[(at, FirstLane::SubgroupOnly)]).as_deref(), Some("readfirstlane@subgroup_only"));
     }
 
     /// A survey of captured shapes (`SCAN_DIRS`, store input folders joined by `;`): every cross-lane refusal of each shape.
@@ -1003,8 +1048,13 @@ mod tests {
                 let r = scan(&insts, sh.wave64, threads, u64::from(regs.lds_dwords()) * 4);
                 let masks = rdna::wavemask::reads_mask_values(&insts, sh.wave64);
                 println!("SURVEY {:016x} wave64 {} thr {} lds {} masks {} first_lane {} refused {:?}", sh.capture.code_hash, sh.wave64, threads, regs.lds_dwords(), masks, r.first_lane.len(), r.all);
+                // The whole lowering's verdict, not the scan's alone (the translation's first-lane paths, warnings, bindings).
+                if let Err(refusal) = sh.lower() {
+                    println!("LOWER {:016x} wave64 {} {} [{}]", sh.capture.code_hash, sh.wave64, refusal.name, refusal.detail);
+                }
                 // SCAN_DUMP=<code hashes>: the listing of those programs.
                 if std::env::var("SCAN_DUMP").is_ok_and(|h| h.contains(&format!("{:016x}", sh.capture.code_hash))) {
+                    println!("DUMPSITES {:016x} sites {:x?} uniform {:x?}", sh.capture.code_hash, r.first_lane, r.first_lane_uniform);
                     for i in &insts {
                         println!("DUMP {:016x} {:#06x}: {}", sh.capture.code_hash, i.pc, rdna::disasm(i));
                     }

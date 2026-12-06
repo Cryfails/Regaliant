@@ -35,7 +35,7 @@ mod sheet;
 
 use super::compute::GuestRange;
 use super::detile::{NativeLayout, Refusal, SurfaceDesc};
-use super::issue::seam::{Arena, Area, Hole, ImageStore, Io, Surface, Use, hole};
+use super::issue::seam::{Arena, Area, FrameStart, Hole, ImageStore, Io, Surface, Use, hole};
 use super::regs::Regs;
 use crate::gpu::desc::Tsharp;
 use crate::gpu::native_pass::rres_sampler::{self, SamplerCaps};
@@ -43,6 +43,7 @@ use crate::gpu::vk::ctx;
 use crate::gpu::images as old;
 use ash::vk;
 use std::collections::{BTreeSet, HashMap};
+use std::sync::Arc;
 
 pub use sheet::hook as sheet_hook;
 
@@ -92,6 +93,10 @@ pub mod name {
     pub const TARGET_HTILE: &str = "target_htile";
     /// The stencil plane's frame-start contents are not read yet.
     pub const TARGET_STENCIL: &str = "target_stencil";
+    /// A surface a session kept from an earlier frame (the save names its contents as the GPU's, which it could not
+    /// save): its contents are what native drew, and that drawing was not whole (the frame that wrote it had holes, or
+    /// the surface was made with holes, so what it covers is unknown).
+    pub const CARRY_INCOMPLETE: &str = "carry_incomplete";
 }
 
 /// The hole a save hole kind (meta.txt) becomes: the GPU-written contents are `read_before_write`, the others
@@ -569,6 +574,19 @@ struct Entry {
     /// The mip levels (first, last) whose bytes were looked up in the save and uploaded: the creating T#'s view
     /// interval, or every level. A later T# of this base may only view levels inside it.
     filled: (u32, u32),
+    /// The frame (of the store's frames) that last asked for it.
+    touched: u64,
+    /// Recorded work of an earlier frame wrote it.
+    native_made: bool,
+    /// It was made with holes named: what the contents cover is unknown.
+    created_holes: bool,
+    /// A block of its range differs in the save from the one it was filled from.
+    stale: bool,
+    /// An earlier frame that wrote it had holes.
+    incomplete: bool,
+    /// Its guest range (base, bytes) and the stride of a layer; None when `detile.rs` has no layout for it.
+    range: Option<(u64, u64)>,
+    slice: Option<u64>,
 }
 
 struct Staging {
@@ -586,6 +604,14 @@ pub struct NativeImages {
     ledger: WriteLedger,
     samplers: HashMap<([u32; 4], bool, rres_sampler::SampleUses), vk::Sampler>,
     staging: Vec<Staging>,
+    /// The frame of a session the store is in (0 for the first).
+    frame_no: u64,
+    /// Surfaces a later frame replaced: kept until the store goes (the recorder still knows their handles' layouts).
+    graveyard: Vec<Entry>,
+    /// This frame's first touches of surfaces of earlier frames: kept, kept named, replaced; and of those, by whether
+    /// native had written the surface.
+    touches: [u32; 3],
+    touches_native: [u32; 3],
 }
 
 impl Default for NativeImages {
@@ -627,9 +653,140 @@ struct Plan {
     view: Option<ViewFill>,
 }
 
+// ---------------------------------------------------------------------------------------------
+// A later frame of a session meets a surface an earlier frame made (pure)
+// ---------------------------------------------------------------------------------------------
+
+/// The save hole kinds that name GPU-image contents the save could not hold (`save.rs`: a texture the GPU owns, a render
+/// target's colour, its DCC, a depth target's depth, stencil and HTILE).
+pub fn is_gpu_kind(kind: &str) -> bool {
+    matches!(kind, "gpu_image_contents" | "target_contents" | "target_dcc" | "target_htile" | "target_depth" | "target_stencil")
+}
+
+/// What the save says of one layer's range of a surface in this frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Layer {
+    /// The save holds the bytes and names no hole on them.
+    Proven,
+    /// The save names GPU contents there, or holds no bytes at all (the contents are not the save's to give).
+    Gpu,
+    /// The save names another hole kind there (its bytes are held but not proven).
+    Other,
+}
+
+/// The class of a layer's range: the first save hole on it, and whether the arena holds all of it.
+pub fn classify_layer(save_hole: Option<&str>, held: bool) -> Layer {
+    match save_hole {
+        Some(k) if is_gpu_kind(k) => Layer::Gpu,
+        Some(_) => Layer::Other,
+        None if held => Layer::Proven,
+        None => Layer::Gpu,
+    }
+}
+
+/// What a later frame does with a surface made in an earlier one, at its first use.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Touch {
+    /// Keep the surface as it is (its contents are right, or native's own and whole).
+    Keep,
+    /// Keep native's own contents and name the hole [`name::CARRY_INCOMPLETE`] (they may not cover the surface).
+    KeepNamed,
+    /// Make it new from the save, as in a one-frame run.
+    Replace,
+}
+
+/// What is known of a kept surface at its first use in a later frame.
+#[derive(Clone, Copy, Debug)]
+pub struct TouchFacts<'a> {
+    /// The format, size, levels and layers are what the surface was made with.
+    pub same_spec: bool,
+    /// Recorded work of an earlier frame wrote it.
+    pub native_made: bool,
+    /// Each layer's range, by what this frame's save says.
+    pub layers: &'a [Layer],
+    /// It was made with holes named.
+    pub created_holes: bool,
+    /// A block of its range changed in the save after it was filled.
+    pub stale: bool,
+    /// An earlier frame that wrote it had holes.
+    pub incomplete: bool,
+}
+
+/// The rule (STRICT: the save wins wherever it proves bytes; native's own earlier drawing fills only what the save names
+/// as GPU contents it could not save):
+/// 1. another format, size, levels or layers: replace;
+/// 2. native wrote it and no layer has bytes the save proves: keep it, named when the drawing is not known whole;
+/// 3. native wrote it and the save proves some layer, or names another hole there: replace (the save wins);
+/// 4. native did not write it, it was made with no hole, no block of its range changed, and the save still proves every
+///    layer: keep it (nothing to upload);
+/// 5. otherwise replace.
+pub fn first_touch(f: &TouchFacts<'_>) -> Touch {
+    if !f.same_spec || f.layers.is_empty() {
+        return Touch::Replace;
+    }
+    if f.native_made {
+        return if f.layers.iter().all(|l| *l == Layer::Gpu) {
+            if f.created_holes || f.incomplete { Touch::KeepNamed } else { Touch::Keep }
+        } else {
+            Touch::Replace
+        };
+    }
+    if !f.created_holes && !f.stale && f.layers.iter().all(|l| *l == Layer::Proven) { Touch::Keep } else { Touch::Replace }
+}
+
 impl NativeImages {
     pub fn new() -> NativeImages {
-        NativeImages { lax_unread: false, last_sampler_field: "", surfaces: HashMap::new(), ledger: WriteLedger::default(), samplers: HashMap::new(), staging: Vec::new() }
+        NativeImages { lax_unread: false, last_sampler_field: "", surfaces: HashMap::new(), ledger: WriteLedger::default(), samplers: HashMap::new(), staging: Vec::new(), frame_no: 0, graveyard: Vec::new(), touches: [0; 3], touches_native: [0; 3] }
+    }
+
+    /// A surface made in an earlier frame of a session, asked for the first time in this one: kept, kept named, or
+    /// replaced by a new one made from the save (see [`first_touch`]). `metadata`: this frame's registers say its contents
+    /// are DCC or HTILE metadata, which native does not use (the save cannot give them either).
+    fn touch(&mut self, io: &mut Io<'_>, base: u64, same_spec: bool, metadata: bool) {
+        let Some(e) = self.surfaces.get(&base) else { return };
+        if e.touched == self.frame_no {
+            return;
+        }
+        let layers: Vec<Layer> = (0..e.layers as u64)
+            .map(|l| match (metadata, e.slice) {
+                (false, Some(size)) => {
+                    let r = GuestRange { base: base + l * size, len: size };
+                    classify_layer(io.arena.save_hole(r), io.arena.locate(r).is_ok())
+                }
+                _ => Layer::Gpu,
+            })
+            .collect();
+        let facts = TouchFacts { same_spec, native_made: e.native_made, layers: &layers, created_holes: e.created_holes, stale: e.stale, incomplete: e.incomplete };
+        let verdict = first_touch(&facts);
+        let slot = match verdict {
+            Touch::Keep => 0,
+            Touch::KeepNamed => 1,
+            Touch::Replace => 2,
+        };
+        self.touches[slot] += 1;
+        if facts.native_made {
+            self.touches_native[slot] += 1;
+        }
+        match verdict {
+            Touch::Replace => {
+                if let Some(old) = self.surfaces.remove(&base) {
+                    self.graveyard.push(old);
+                }
+            }
+            t => {
+                let frame_no = self.frame_no;
+                let Some(e) = self.surfaces.get_mut(&base) else { return };
+                e.touched = frame_no;
+                e.pending.clear();
+                if t == Touch::KeepNamed {
+                    if e.made == Made::Texture {
+                        io.holes.hole(Hole { name: name::CARRY_INCOMPLETE.to_string(), addr: base, at: None, area: Some(Area { surface: base, x: 0, y: 0, w: e.width, h: e.height }) });
+                    } else {
+                        e.pending.push(name::CARRY_INCOMPLETE.to_string());
+                    }
+                }
+            }
+        }
     }
 
     /// Frees the staging buffers of uploads whose submit has completed.
@@ -754,11 +911,17 @@ impl NativeImages {
                 return Err(e);
             }
         };
+        let (range, slice) = match &p.layout {
+            Ok(l) => (Some((p.base, l.slice_size * p.layers as u64)), Some(l.slice_size)),
+            Err(_) => (None, None),
+        };
+        let mut named_any = false;
         let pending = if p.made == Made::Texture {
             // A texture is made by its first read: its holes are named now.
             if names.iter().any(|n| n == hole::READ_BEFORE_WRITE) {
                 self.ledger.named.insert(p.base);
             }
+            named_any = !names.is_empty();
             for n in names {
                 io.holes.hole(Hole { name: n, addr: p.base, at: None, area: Some(Area { surface: p.base, x: 0, y: 0, w: p.width, h: p.height }) });
             }
@@ -766,7 +929,32 @@ impl NativeImages {
         } else {
             names
         };
-        self.surfaces.insert(p.base, Entry { image, memory, format: p.format, width: p.width, height: p.height, levels: p.levels, layers: p.layers, aspect, made: p.made, views: HashMap::new(), last: None, pending, filled });
+        let created_holes = if p.made == Made::Texture { named_any } else { !pending.is_empty() };
+        self.surfaces.insert(
+            p.base,
+            Entry {
+                image,
+                memory,
+                format: p.format,
+                width: p.width,
+                height: p.height,
+                levels: p.levels,
+                layers: p.layers,
+                aspect,
+                made: p.made,
+                views: HashMap::new(),
+                last: None,
+                pending,
+                filled,
+                touched: self.frame_no,
+                native_made: false,
+                created_holes,
+                stale: false,
+                incomplete: false,
+                range,
+                slice,
+            },
+        );
         Ok(())
     }
 
@@ -891,6 +1079,8 @@ impl NativeImages {
 
     fn target(&mut self, io: &mut Io<'_>, t: TargetSpec, made: Made) -> Result<Surface, &'static str> {
         let depth = made == Made::Depth;
+        let same = self.surfaces.get(&t.base).is_some_and(|e| (e.format, e.width, e.height, e.levels) == (t.format, t.width, t.height, 1) && e.layers >= t.layers);
+        self.touch(io, t.base, same, t.compressed);
         if let Some(e) = self.surfaces.get(&t.base) {
             if (e.format, e.width, e.height, e.levels) != (t.format, t.width, t.height, 1) || e.layers < t.layers {
                 return Err(name::SURFACE_ALIAS);
@@ -928,6 +1118,14 @@ impl NativeImages {
     fn texture_surface(&mut self, io: &mut Io<'_>, tsharp: &[u32; 8], write: bool) -> Result<Surface, &'static str> {
         let s = texture_spec_with(tsharp, self.lax_unread)?;
         let t = &s.t;
+        let same = self.surfaces.get(&t.base).is_some_and(|e| {
+            if old::is_depth(e.format) && (e.width, e.height) == (t.width, t.height) && old::Images::depth_family(s.format).contains(&e.format) {
+                e.levels >= s.levels && e.layers >= s.layers
+            } else {
+                (e.format, e.width, e.height) == (s.format, t.width, t.height) && e.levels >= s.levels && e.layers >= s.layers
+            }
+        });
+        self.touch(io, t.base, same, s.dcc);
         if let Some(e) = self.surfaces.get(&t.base) {
             // A depth target sampled as a float texture (R32 over D32, R16 over D16): the view is of the depth plane.
             if old::is_depth(e.format) && (e.width, e.height) == (t.width, t.height) && old::Images::depth_family(s.format).contains(&e.format) {
@@ -1045,17 +1243,48 @@ impl ImageStore for NativeImages {
     fn written(&self, base: u64) -> Option<Surface> {
         self.surfaces.get(&base).filter(|_| self.ledger.is_recorded(base)).and_then(|e| e.last)
     }
+
+    fn carry_note(&self) -> Option<String> {
+        let (t, n) = (self.touches, self.touches_native);
+        Some(format!("surfaces of earlier frames met: kept {} (native-made {}), kept named {} (native-made {}), replaced {} (native-made {})", t[0], n[0], t[1], n[1], t[2], n[2]))
+    }
+
+    fn begin_frame(&mut self, f: &FrameStart) {
+        self.touches = [0; 3];
+        self.touches_native = [0; 3];
+        // The uploads of the frame that ended completed with its final submit.
+        self.release_staging();
+        for (base, e) in self.surfaces.iter_mut() {
+            if self.ledger.is_recorded(*base) {
+                e.native_made = true;
+                e.incomplete |= f.prev_incomplete;
+            }
+            match e.range {
+                Some((start, len)) => e.stale |= meets_block(&f.changed, start, len),
+                None => e.stale = true,
+            }
+        }
+        // `written()` and the final copy mean the frame's own writes: the record starts empty.
+        self.ledger = WriteLedger::default();
+        self.frame_no += 1;
+    }
+}
+
+/// Whether any 64 KiB block of `changed` overlaps the guest range `start..start + len`.
+pub fn meets_block(changed: &Arc<BTreeSet<u64>>, start: u64, len: u64) -> bool {
+    const BLOCK: u64 = super::file_host::BLOCK_BYTES;
+    changed.range((start & !(BLOCK - 1))..start.saturating_add(len)).next().is_some()
 }
 
 impl Drop for NativeImages {
     fn drop(&mut self) {
-        if self.surfaces.is_empty() && self.samplers.is_empty() && self.staging.is_empty() {
+        if self.surfaces.is_empty() && self.graveyard.is_empty() && self.samplers.is_empty() && self.staging.is_empty() {
             return;
         }
         let c = ctx();
         unsafe {
             c.device.device_wait_idle().ok();
-            for (_, e) in self.surfaces.drain() {
+            for e in self.graveyard.drain(..).chain(self.surfaces.drain().map(|(_, e)| e)) {
                 for v in e.views.values() {
                     c.device.destroy_image_view(*v, None);
                 }

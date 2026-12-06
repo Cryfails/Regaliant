@@ -7,7 +7,7 @@
 //! after a use puts an image barrier. Nothing is recorded in a way the later work could see differently from the
 //! walk's order: the walk's order is the order on the card.
 
-use super::arena::Written;
+use super::arena::{RangeSet, Written};
 use super::seam::{BufRef, Recorder, Use};
 use crate::gpu::vk::ctx;
 use ash::vk;
@@ -133,6 +133,9 @@ pub struct VkRecorder {
     /// (buffer, guest base, length) of each arena run.
     runs: Vec<(vk::Buffer, u64, u64)>,
     written: Arc<Written>,
+    /// Every guest range the recorded work wrote (shader and draw writes, CP writes, fills, copy destinations) since
+    /// the last [`VkRecorder::take_dirty`]: the device bytes there are no longer the save's.
+    dirty: RangeSet,
     staging: Option<(vk::Buffer, vk::DeviceMemory, *mut u8, u64)>,
     /// Submits made (a read back, the final copy).
     pub submits: u64,
@@ -163,7 +166,7 @@ impl VkRecorder {
                     return Err(format!("recorder fence: {e}"));
                 }
             };
-            Ok(VkRecorder { pool, cmd, fence, open: false, submitted: false, hazards: Hazards::default(), images: HashMap::new(), runs, written, staging: None, submits: 0 })
+            Ok(VkRecorder { pool, cmd, fence, open: false, submitted: false, hazards: Hazards::default(), images: HashMap::new(), runs, written, dirty: RangeSet::default(), staging: None, submits: 0 })
         }
     }
 
@@ -172,11 +175,18 @@ impl VkRecorder {
         self.runs.push((buffer, base, len));
     }
 
-    /// The guest range of a buffer range of an arena run (None: not an arena buffer).
-    fn guest_of(&self, b: &BufRef) -> Option<(u64, u64)> {
-        let &(_, base, len) = self.runs.iter().find(|r| r.0 == b.buffer)?;
-        let end = b.offset.checked_add(b.len)?;
-        (end <= len).then_some((base + b.offset, base + end))
+    /// Starts the next frame of a session: nothing is open (the last frame was submitted and waited for), the hazards
+    /// are forgotten, and shader writes are noted in the new frame's `written`. The images keep their layouts: a
+    /// recorder made anew would start them UNDEFINED and discard their contents.
+    pub fn begin_frame(&mut self, written: Arc<Written>) {
+        assert!(!self.open, "a frame starts after the last one was submitted");
+        self.hazards.reset();
+        self.written = written;
+    }
+
+    /// The guest ranges written since the last call (and forgets them).
+    pub fn take_dirty(&mut self) -> RangeSet {
+        std::mem::take(&mut self.dirty)
     }
 
     fn begin(&mut self) {
@@ -315,6 +325,21 @@ impl Drop for VkRecorder {
     }
 }
 
+/// What a use of an arena buffer range writes in guest memory: every write makes the device bytes differ from the
+/// save's (`dirty`); a shader or draw write also makes the CPU view stale (`written`). A buffer that is not an arena
+/// run notes nothing.
+fn note_write(runs: &[(vk::Buffer, u64, u64)], b: &BufRef, u: Use, dirty: &mut RangeSet, written: &Written) {
+    if !writes(u) {
+        return;
+    }
+    let Some(&(_, base, len)) = runs.iter().find(|r| r.0 == b.buffer) else { return };
+    let Some(end) = b.offset.checked_add(b.len).filter(|e| *e <= len) else { return };
+    dirty.add(base + b.offset, base + end);
+    if matches!(u, Use::Write) {
+        written.add(base + b.offset, base + end);
+    }
+}
+
 /// The offset and size of a CP op must be dword aligned (vkCmdUpdateBuffer, vkCmdCopyBuffer, vkCmdFillBuffer).
 const CP_UNALIGNED: &str = "cp_unaligned";
 
@@ -330,12 +355,7 @@ impl Recorder for VkRecorder {
         if self.hazards.note(handle, b.offset, b.offset + b.len, u) {
             self.memory_barrier();
         }
-        // Shader and draw writes make the CPU view of the guest range stale.
-        if matches!(u, Use::Write) {
-            if let Some((s, e)) = self.guest_of(&b) {
-                self.written.add(s, e);
-            }
-        }
+        note_write(&self.runs, &b, u, &mut self.dirty, &self.written);
     }
 
     fn would_barrier(&self, b: BufRef, u: Use) -> bool {
@@ -517,6 +537,24 @@ mod tests {
         let (_, d) = image_step(None, Use::Depth { write: true });
         let (s, _) = image_step(Some(d), Use::Depth { write: false });
         assert_eq!(s.map(|x| x.after_write), Some(true), "a depth test after depth writes");
+    }
+
+    #[test]
+    fn take_dirty_has_every_recorded_write() {
+        let (a, b) = (vk::Buffer::from_raw(1), vk::Buffer::from_raw(2));
+        let runs = [(a, 0x10_0000u64, 0x1000u64), (b, 0x40_0000, 0x1000)];
+        let (mut dirty, written) = (RangeSet::default(), Written::default());
+        let at = |buffer, offset, len| BufRef { buffer, offset, len };
+        // A shader write is dirty and stale for the CPU view; a CP write, fill or copy destination (TransferDst) is dirty only.
+        note_write(&runs, &at(a, 0x100, 0x20), Use::Write, &mut dirty, &written);
+        note_write(&runs, &at(b, 0x0, 0x10), Use::TransferDst, &mut dirty, &written);
+        // Reads and sources write nothing; a buffer that is no run notes nothing; a range past its run notes nothing.
+        note_write(&runs, &at(a, 0x400, 0x10), Use::Read, &mut dirty, &written);
+        note_write(&runs, &at(a, 0x500, 0x10), Use::TransferSrc, &mut dirty, &written);
+        note_write(&runs, &at(vk::Buffer::from_raw(9), 0, 8), Use::Write, &mut dirty, &written);
+        note_write(&runs, &at(a, 0xff8, 0x10), Use::Write, &mut dirty, &written);
+        assert_eq!(dirty.ranges(), vec![(0x10_0100, 0x10_0120), (0x40_0000, 0x40_0010)]);
+        assert!(written.overlaps(0x10_0100, 0x10_0120) && !written.overlaps(0x40_0000, 0x40_0010), "only a shader write makes the CPU view stale");
     }
 
     /// Not a check of the suite (needs a device): `cargo test ... recorder_on_the_device -- --ignored`. CP writes, a

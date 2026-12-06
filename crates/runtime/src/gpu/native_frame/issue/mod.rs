@@ -26,7 +26,7 @@ use arena::GpuArena;
 use ash::vk;
 use barrier::VkRecorder;
 use sched::{Consumers, QueueEnd, Shared, World, plan_queues, walk};
-use seam::{Area, Ctx, DispatchConsumer, DrawConsumer, GraphicsKey, GraphicsProgram, Hole, ImageStore, Io, ShaderStore, Surface, hole};
+use seam::{Area, Ctx, DispatchConsumer, DrawConsumer, FrameStart, GraphicsKey, GraphicsProgram, Hole, ImageStore, Io, ShaderStore, Surface, hole};
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::sync::Arc;
@@ -157,75 +157,142 @@ fn final_copy(w: &mut World, d: Display) -> Result<Vec<u8>, String> {
 }
 
 /// Issues frame `frame` of the save on the device: the arena, the walk over every queue, the final copy. The holes
-/// are named, never guessed. Needs Vulkan up (`gpu::vk::init`).
+/// are named, never guessed. Needs Vulkan up (`gpu::vk::init`). One frame: a session of that frame alone.
 pub fn run(host: &Arc<FileHost>, frame: usize, consumers: Consumers) -> Result<IssueRun, String> {
-    let t0 = std::time::Instant::now();
-    let save = host.save().clone();
-    let trace_path = save.trace_path(frame);
-    let records = trace::parse(&std::fs::read(&trace_path).map_err(|e| format!("{}: {e}", trace_path.display()))?)?;
-    let seeds = save.regs(frame)?;
-    let arena = GpuArena::build(host, frame)?;
-    let stats = arena.stats.clone();
-    let rec = VkRecorder::new(arena.buffers(), arena.written.clone())?;
-    host.reset(frame)?;
-    for r in &records {
-        if matches!(r.kind, trace::KIND_SUBMISSION_BUFFER | trace::KIND_INDIRECT_BUFFER) {
-            host.put(r.base, &r.words);
+    Session::new(host, &[frame], consumers)?.frame(host, frame)
+}
+
+/// What a session keeps from one frame to the next.
+struct Parts {
+    consumers: Consumers,
+    rec: VkRecorder,
+    arena: GpuArena,
+}
+
+/// Frames of one save issued one after the other on one device: the arena, the recorder, the consumers (the image
+/// store with its surfaces, the shader store, the draw and dispatch lanes) are made once and carried. Where the save
+/// proves bytes it wins (every listed block is sent again when its bytes changed or device work wrote it); what the
+/// save names as GPU contents it could not save is filled by what native's own earlier frame drew (images, see
+/// `images.rs` `first_touch`).
+pub struct Session {
+    /// None only while a frame runs (a frame that failed ends the session).
+    parts: Option<Parts>,
+    frames: Vec<usize>,
+    /// Frames issued so far.
+    done: usize,
+    /// Guest ranges the last frame's recorded work wrote.
+    dirty: arena::RangeSet,
+    /// The last frame had any hole.
+    incomplete: bool,
+}
+
+impl Session {
+    /// A session over `frames` (in the order they will be issued): the arena holds the union of their blocks, with the
+    /// first frame's sent to the device.
+    pub fn new(host: &Arc<FileHost>, frames: &[usize], consumers: Consumers) -> Result<Session, String> {
+        let arena = GpuArena::build_run(host, frames)?;
+        let rec = VkRecorder::new(arena.buffers(), arena.written.clone())?;
+        Ok(Session { parts: Some(Parts { consumers, rec, arena }), frames: frames.to_vec(), done: 0, dirty: arena::RangeSet::default(), incomplete: false })
+    }
+
+    /// The guest ranges the last frame's recorded work wrote (the device bytes there are not the save's).
+    pub fn dirty(&self) -> &arena::RangeSet {
+        &self.dirty
+    }
+
+    /// Issues the session's next frame, which must be `frame`.
+    pub fn frame(&mut self, host: &Arc<FileHost>, frame: usize) -> Result<IssueRun, String> {
+        if self.frames.get(self.done) != Some(&frame) {
+            return Err(format!("session: frame {frame} is not the next of its frames ({:?}, {} done)", self.frames, self.done));
         }
-    }
-    let plan = plan_queues(&records);
-    let mut world = World::new(arena, rec, consumers);
-    if seeds.is_none() {
-        world.holes.0.push(Hole::new(HOLE_REGS_NOT_SAVED, 0));
-    }
-    for (kind, addr, _) in &stats.problems {
-        world.holes.0.push(Hole::new(kind.as_str(), *addr));
-    }
-    let sh = Shared::new(world, host.clone(), plan.len());
-    let ends = walk(&sh, &plan, seeds.as_deref().unwrap_or(&[]));
-    let display = save.meta.display[frame];
-    let mut picture = None;
-    {
-        let mut w = sh.world();
-        w.flush_pending();
-        w.close_draw();
-        if let Some(d) = display {
-            picture = Some(final_copy(&mut w, d)?);
+        let first = self.done == 0;
+        let Parts { mut consumers, mut rec, mut arena } = self.parts.take().ok_or("session: an earlier frame failed")?;
+        let t0 = std::time::Instant::now();
+        let save = host.save().clone();
+        let trace_path = save.trace_path(frame);
+        let records = trace::parse(&std::fs::read(&trace_path).map_err(|e| format!("{}: {e}", trace_path.display()))?)?;
+        let seeds = save.regs(frame)?;
+        if !first {
+            let changed = arena.begin_frame(frame, &self.dirty)?;
+            rec.begin_frame(arena.written.clone());
+            consumers.images.begin_frame(&FrameStart { frame, changed: Arc::new(changed), prev_incomplete: self.incomplete });
+            consumers.draw.begin_frame();
+            consumers.dispatch.begin_frame();
         }
-        w.with_ctx(|cx, _, dispatch| dispatch.frame_end(cx));
-        // Everything recorded is on the card before the arena goes.
-        w.rec.submit_wait().map_err(|e| format!("final submit: {e}"))?;
-    }
-    let (holes, draws, dispatches, submits, barriers) = {
-        let w = sh.world();
-        (w.holes.0.clone(), w.draws.clone(), w.dispatches.clone(), w.rec.submits, w.rec.buffer_barriers())
-    };
-    let ms = t0.elapsed().as_secs_f64() * 1e3;
-    drop(sh);
-    let counts = hole_counts(&holes);
-    let mut txt = String::new();
-    let _ = writeln!(txt, "# native issue frame {frame} of {} flip {}", save.dir.file_name().and_then(|n| n.to_str()).unwrap_or(""), save.meta.flip[frame]);
-    match display {
-        Some(d) => {
-            let _ = writeln!(txt, "# display {}x{} format word {:#x} at {:#x}", d.width, d.height, d.format, d.address);
+        let stats = arena.stats.clone();
+        host.reset(frame)?;
+        for r in &records {
+            if matches!(r.kind, trace::KIND_SUBMISSION_BUFFER | trace::KIND_INDIRECT_BUFFER) {
+                host.put(r.base, &r.words);
+            }
         }
-        None => {
-            let _ = writeln!(txt, "# display: the save names none for this frame (no picture)");
+        let plan = plan_queues(&records);
+        let mut world = World::new(arena, rec, consumers);
+        if seeds.is_none() {
+            world.holes.0.push(Hole::new(HOLE_REGS_NOT_SAVED, 0));
         }
+        for (kind, addr, _) in &stats.problems {
+            world.holes.0.push(Hole::new(kind.as_str(), *addr));
+        }
+        let sh = Shared::new(world, host.clone(), plan.len());
+        let ends = walk(&sh, &plan, seeds.as_deref().unwrap_or(&[]));
+        let display = save.meta.display[frame];
+        let mut picture = None;
+        {
+            let mut w = sh.world();
+            w.flush_pending();
+            w.close_draw();
+            if let Some(d) = display {
+                picture = Some(final_copy(&mut w, d)?);
+            }
+            w.with_ctx(|cx, _, dispatch| dispatch.frame_end(cx));
+            // Everything recorded is on the card before the arena goes.
+            w.rec.submit_wait().map_err(|e| format!("final submit: {e}"))?;
+        }
+        let (holes, draws, dispatches, submits, barriers, carry) = {
+            let w = sh.world();
+            (w.holes.0.clone(), w.draws.clone(), w.dispatches.clone(), w.rec.submits, w.rec.buffer_barriers(), w.images.carry_note())
+        };
+        let ms = t0.elapsed().as_secs_f64() * 1e3;
+        // The consumers, the recorder and the arena go on to the next frame.
+        let (consumers, mut rec, arena) = Shared::into_world(sh)?.into_parts();
+        // What the device work wrote, and what the walk mirrored into the process's mapped copy.
+        self.dirty = rec.take_dirty();
+        self.dirty.union_with(&host.take_mirrored());
+        self.incomplete = !holes.is_empty();
+        self.parts = Some(Parts { consumers, rec, arena });
+        self.done += 1;
+        let counts = hole_counts(&holes);
+        let mut txt = String::new();
+        let _ = writeln!(txt, "# native issue frame {frame} of {} flip {}", save.dir.file_name().and_then(|n| n.to_str()).unwrap_or(""), save.meta.flip[frame]);
+        match display {
+            Some(d) => {
+                let _ = writeln!(txt, "# display {}x{} format word {:#x} at {:#x}", d.width, d.height, d.format, d.address);
+            }
+            None => {
+                let _ = writeln!(txt, "# display: the save names none for this frame (no picture)");
+            }
+        }
+        let _ = writeln!(txt, "# arena {} blocks in {} runs ({:.1} MiB), upload {:.0} ms; walk order: {}", stats.blocks, stats.runs, stats.bytes as f64 / 1048576.0, stats.upload_ms, queue_order(&ends));
+        if !first {
+            let _ = writeln!(txt, "# session: {} blocks ({:.1} MiB) sent to the device for this frame, the rest as the device held them", stats.uploaded_blocks, stats.uploaded_bytes as f64 / 1048576.0);
+            if let Some(c) = &carry {
+                let _ = writeln!(txt, "# session: {c}");
+            }
+        }
+        let _ = writeln!(txt, "# draws {}: {}; dispatches {}: {}", draws.total(), tally_text(&draws), dispatches.total(), tally_text(&dispatches));
+        let _ = writeln!(txt, "# recorder: {submits} submits, {barriers} buffer barriers; whole issue {ms:.0} ms");
+        let _ = writeln!(txt, "holes {}", holes.len());
+        for h in &holes {
+            let _ = writeln!(txt, "{h}");
+        }
+        let _ = writeln!(txt, "hole_names {}", counts.iter().map(|(n, c)| format!("{n}={c}")).collect::<Vec<_>>().join(" "));
+        let areas: Vec<Area> = holes.iter().filter_map(|h| h.area).collect();
+        let holes_png = display.map(|d| crate::gpu::png::encode(d.width, d.height, &offscreen::holes_picture(d.width, d.height, d.address, &areas)));
+        let native_png = display.zip(picture).map(|(d, rgba)| crate::gpu::png::encode(d.width, d.height, &rgba));
+        let summary = format!("native issue: {} holes ({}), {} draws and {} dispatches", holes.len(), counts.iter().map(|(n, c)| format!("{n} {c}")).collect::<Vec<_>>().join(", "), draws.total(), dispatches.total());
+        Ok(IssueRun { holes, holes_txt: txt, native_png, holes_png, summary })
     }
-    let _ = writeln!(txt, "# arena {} blocks in {} runs ({:.1} MiB), upload {:.0} ms; walk order: {}", stats.blocks, stats.runs, stats.bytes as f64 / 1048576.0, stats.upload_ms, queue_order(&ends));
-    let _ = writeln!(txt, "# draws {}: {}; dispatches {}: {}", draws.total(), tally_text(&draws), dispatches.total(), tally_text(&dispatches));
-    let _ = writeln!(txt, "# recorder: {submits} submits, {barriers} buffer barriers; whole issue {ms:.0} ms");
-    let _ = writeln!(txt, "holes {}", holes.len());
-    for h in &holes {
-        let _ = writeln!(txt, "{h}");
-    }
-    let _ = writeln!(txt, "hole_names {}", counts.iter().map(|(n, c)| format!("{n}={c}")).collect::<Vec<_>>().join(" "));
-    let areas: Vec<Area> = holes.iter().filter_map(|h| h.area).collect();
-    let holes_png = display.map(|d| crate::gpu::png::encode(d.width, d.height, &offscreen::holes_picture(d.width, d.height, d.address, &areas)));
-    let native_png = display.zip(picture).map(|(d, rgba)| crate::gpu::png::encode(d.width, d.height, &rgba));
-    let summary = format!("native issue: {} holes ({}), {} draws and {} dispatches", holes.len(), counts.iter().map(|(n, c)| format!("{n} {c}")).collect::<Vec<_>>().join(", "), draws.total(), dispatches.total());
-    Ok(IssueRun { holes, holes_txt: txt, native_png, holes_png, summary })
 }
 
 fn queue_order(ends: &[QueueEnd]) -> String {

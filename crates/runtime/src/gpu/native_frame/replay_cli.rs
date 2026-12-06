@@ -262,30 +262,37 @@ fn replay(a: &ReplayArgs) -> Result<(), String> {
         (None, Some((root, name))) => Some(Arc::new(super::savedstore::SavedStore::open_shared(root, name)?)),
         (None, None) => None,
     };
+    // The frames are issued as one session: the arena, the recorder, the image store and the draw and dispatch lanes live
+    // from frame to frame (no `--frame`: every frame in order; `--frame i`: that one alone, as it always ran).
+    let mut consumers = Consumers::not_drawn_yet();
+    if draws {
+        consumers.images = Box::new(super::images::NativeImages::new());
+        consumers.draw = Box::new(if shared.is_some() { super::draw::DrawLane::live_shared() } else { super::draw::DrawLane::live() }.map_err(|e| format!("draw lane: {e}"))?);
+        if let Some(s) = &shaders {
+            consumers.shaders = Box::new(s.clone());
+            consumers.dispatch = Box::new(super::compute::SeamCompute::on_device(s.clone()));
+        }
+    }
+    let mut session = issue::Session::new(&host, &frames, consumers).map_err(|e| format!("native issue: {e}"))?;
+    // The old core's stage preparation reads the frame's code and descriptors from this process's memory: the frame's
+    // blocks are mapped, and for the next frame only what differs is unmapped, mapped or copied.
+    let mut map = super::census::FrameMap::new();
     for &i in &frames {
+        let frame_start = Instant::now();
+        // (The reader-only pass of the replay's text writes nowhere but the host's overlay.)
+        host.set_mirror(false);
         let run = run_frame(&host, i, a.loops)?;
-        // Native issues the frame on the device: the arena, the walk, the final copy (`issue`).
-        let mut consumers = Consumers::not_drawn_yet();
-        // The old core's stage preparation reads the frame's code and descriptors from this process's memory: the
-        // frame's blocks are mapped once (the first frame of the run; a later frame stays `not_drawn_yet`).
-        if !draws {
-            // Nothing is drawn: every command stays `not_drawn_yet`.
-        } else if frames.first() == Some(&i) {
-            let (blocks, _, problems) = super::census::map_frame(&save, i)?;
+        // Nothing is drawn without a store (census and store input): every command stays `not_drawn_yet`.
+        if draws {
+            let (blocks, _, problems) = map.update(&save, i, session.dirty())?;
             if !problems.is_empty() {
                 println!("frame {i}: {} of {blocks} blocks mapped, problems: {}", blocks, problems.len());
             }
-            host.mirror_into_process();
-            consumers.images = Box::new(super::images::NativeImages::new());
-            consumers.draw = Box::new(if shared.is_some() { super::draw::DrawLane::live_shared() } else { super::draw::DrawLane::live() }.map_err(|e| format!("draw lane: {e}"))?);
-            if let Some(s) = &shaders {
-                consumers.shaders = Box::new(s.clone());
-                consumers.dispatch = Box::new(super::compute::SeamCompute::on_device(s.clone()));
-            }
-        } else {
-            println!("frame {i}: not the first frame of this run: its draws stay not_drawn_yet (give --frame)");
+            host.set_mirror(true);
         }
-        let native = issue::run(&host, i, consumers).map_err(|e| format!("frame {i}: native issue: {e}"))?;
+        let native = session.frame(&host, i).map_err(|e| format!("frame {i}: native issue: {e}"));
+        host.set_mirror(false);
+        let native = native?;
         let txt = a.out.join(format!("replay-{i}.txt"));
         std::fs::write(&txt, format!("{}{}\n", run.text, native.summary)).map_err(|e| format!("{}: {e}", txt.display()))?;
         let holes_txt = a.out.join(format!("holes-{i}.txt"));
@@ -304,7 +311,7 @@ fn replay(a: &ReplayArgs) -> Result<(), String> {
             println!("frame {i}: store input wrote {}", report.display());
         }
         let (Some(png), Some(holes_png)) = (&native.native_png, &native.holes_png) else {
-            println!("frame {i}: {}; no native picture: the save names no display for this frame; wrote {} and {}", native.summary, txt.display(), holes_txt.display());
+            println!("frame {i}: {}; wall {:.1} s; no native picture: the save names no display for this frame; wrote {} and {}", native.summary, frame_start.elapsed().as_secs_f64(), txt.display(), holes_txt.display());
             continue;
         };
         let (png_path, holes_png_path) = (a.out.join(format!("native-{i}.png")), a.out.join(format!("holes-{i}.png")));
@@ -315,7 +322,7 @@ fn replay(a: &ReplayArgs) -> Result<(), String> {
         std::fs::write(&png_path, png).map_err(|e| format!("{}: {e}", png_path.display()))?;
         std::fs::write(&holes_png_path, holes_png).map_err(|e| format!("{}: {e}", holes_png_path.display()))?;
         let timing = stats(&run.loop_ms).map_or(String::new(), |(lo, mid, hi)| format!(" cpu_ms min={lo:.3} median={mid:.3} max={hi:.3}"));
-        println!("frame {i}: {}{timing}; wrote {}, {}, {} and {}", native.summary, txt.display(), holes_txt.display(), png_path.display(), holes_png_path.display());
+        println!("frame {i}: {}{timing}; wall {:.1} s; wrote {}, {}, {} and {}", native.summary, frame_start.elapsed().as_secs_f64(), txt.display(), holes_txt.display(), png_path.display(), holes_png_path.display());
     }
     Ok(())
 }

@@ -429,3 +429,54 @@ fn a_view_outside_the_filled_levels_is_refused_by_name() {
     s.layers = 2;
     assert!(view_fill(&s).is_none());
 }
+
+fn facts(layers: &[Layer]) -> TouchFacts<'_> {
+    TouchFacts { same_spec: true, native_made: false, layers, created_holes: false, stale: false, incomplete: false }
+}
+
+#[test]
+fn first_touch_follows_the_five_cases() {
+    use Layer::*;
+    // 1. Another spec: replaced, whatever else is true.
+    assert_eq!(first_touch(&TouchFacts { same_spec: false, native_made: true, ..facts(&[Gpu]) }), Touch::Replace);
+    // 2. Native wrote it and the save names GPU contents (or holds no bytes) on every layer: kept; named when the drawing
+    //    is not known whole (the frame had holes, or it was made with holes), else not.
+    let native = |layers: &'static [Layer], created_holes, incomplete| first_touch(&TouchFacts { native_made: true, created_holes, incomplete, ..facts(layers) });
+    assert_eq!(native(&[Gpu], false, false), Touch::Keep);
+    assert_eq!(native(&[Gpu], true, false), Touch::KeepNamed);
+    assert_eq!(native(&[Gpu], false, true), Touch::KeepNamed);
+    assert_eq!(native(&[Gpu, Gpu], true, true), Touch::KeepNamed);
+    // 3. Native wrote it and the save proves a layer, or names another hole there: the save wins.
+    assert_eq!(native(&[Proven], false, false), Touch::Replace);
+    assert_eq!(native(&[Gpu, Proven], true, true), Touch::Replace);
+    assert_eq!(native(&[Other], true, true), Touch::Replace);
+    // 4. Not native-written, made with no hole, no block of its range changed, every layer still proven: kept, no hole.
+    assert_eq!(first_touch(&facts(&[Proven, Proven])), Touch::Keep);
+    // 5. Otherwise replaced: stale, made with holes, or a layer the save no longer proves.
+    assert_eq!(first_touch(&TouchFacts { stale: true, ..facts(&[Proven]) }), Touch::Replace);
+    assert_eq!(first_touch(&TouchFacts { created_holes: true, ..facts(&[Proven]) }), Touch::Replace);
+    assert_eq!(first_touch(&facts(&[Proven, Gpu])), Touch::Replace);
+    assert_eq!(first_touch(&facts(&[])), Touch::Replace);
+}
+
+#[test]
+fn layers_are_classified_by_the_save() {
+    for k in ["gpu_image_contents", "target_contents", "target_dcc", "target_htile", "target_depth", "target_stencil"] {
+        assert_eq!(classify_layer(Some(k), true), Layer::Gpu, "{k}");
+    }
+    assert_eq!(classify_layer(Some("cpu_write_during_frame"), true), Layer::Other);
+    assert_eq!(classify_layer(Some("block_not_snapshotted"), false), Layer::Other);
+    assert_eq!(classify_layer(None, true), Layer::Proven);
+    assert_eq!(classify_layer(None, false), Layer::Gpu, "the save holds no bytes there");
+}
+
+#[test]
+fn a_surface_meets_the_changed_blocks_it_overlaps() {
+    let changed = Arc::new(BTreeSet::from([0x20_0000u64, 0x40_0000]));
+    assert!(meets_block(&changed, 0x20_0000, 16));
+    assert!(meets_block(&changed, 0x1f_ff00, 0x200), "a range that starts in the block before and reaches in");
+    assert!(meets_block(&changed, 0x1f_0000, 0x20_0000), "a long range");
+    assert!(!meets_block(&changed, 0x1f_0000, 0x1_0000), "ends where the block starts");
+    assert!(!meets_block(&changed, 0x21_0000, 0x1000));
+    assert!(meets_block(&changed, 0x40_ff00, 0x100), "the last bytes of a changed block");
+}

@@ -332,6 +332,8 @@ pub struct FileHost {
     /// The frame's blocks are mapped in this process (`census::map_frame`, which the old core's stage preparation
     /// reads descriptors and code through): every write the walk makes is copied there too.
     mirror: std::sync::atomic::AtomicBool,
+    /// The guest ranges written into the mapped copy since the last `take_mirrored`.
+    mirrored: Mutex<super::issue::arena::RangeSet>,
 }
 
 impl FileHost {
@@ -346,18 +348,27 @@ impl FileHost {
             eops: AtomicU64::new(0),
             flip_log: Mutex::new(Vec::new()),
             mirror: std::sync::atomic::AtomicBool::new(false),
+            mirrored: Mutex::new(Default::default()),
         })
     }
 
-    /// From now on the walk's writes are copied into the frame's mapped blocks as well (see `mirror`).
-    pub fn mirror_into_process(&self) {
-        self.mirror.store(true, Ordering::Relaxed);
+    /// Whether the walk's writes are copied into the frame's mapped blocks as well (see `mirror`). A session has it on only around the frame's issue: the reader-only pass of the replay's text
+    /// (`run_frame`) must not write into the mapped copy, which the recorder's dirty set would not see.
+    pub fn set_mirror(&self, on: bool) {
+        self.mirror.store(on, Ordering::Relaxed);
     }
 
     fn mirror_bytes(&self, a: u64, data: &[u8]) {
         if self.mirror.load(Ordering::Relaxed) && crate::mem::readable(a, data.len() as u64) {
             unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), a as *mut u8, data.len()) };
+            self.mirrored.lock().add(a, a + data.len() as u64);
         }
+    }
+
+    /// The guest ranges written into the mapped copy since the last call (and forgets them): the save's bytes go back
+    /// there for the next frame of a session.
+    pub fn take_mirrored(&self) -> super::issue::arena::RangeSet {
+        std::mem::take(&mut *self.mirrored.lock())
     }
 
     pub fn save(&self) -> &Arc<Save> {

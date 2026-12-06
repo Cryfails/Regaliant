@@ -14,7 +14,7 @@
 //! What the reader writes to guest memory (WRITE_DATA, COPY_DATA, DMA_DATA, labels) goes to the CPU view at once and,
 //! at its packet, into the recorder: runs of adjacent dwords are one write. Rendering is closed before it.
 
-use super::arena::{GpuArena, RunTable, Written};
+use super::arena::{GpuArena, LiveTable, Written};
 use super::barrier::VkRecorder;
 use super::seam::{Arena, BufRef, Ctx, DispatchConsumer, DrawConsumer, Hole, HoleSink, ImageStore, Io, Recorder, ShaderStore, Unrun, hole};
 use crate::gpu::native_frame::compute::{At, ComputeBook, DispatchPacket, DispatchSink, GuestRange, Lookup, ProgramRegistry, Verdict};
@@ -257,6 +257,13 @@ impl World {
         Ok(())
     }
 
+    /// What a session keeps after a frame: the consumers, the recorder and the arena (the frame's holes and tallies are
+    /// read before this).
+    pub fn into_parts(self) -> (Consumers, VkRecorder, GpuArena) {
+        let World { images, shaders, draw, dispatch, rec, arena, .. } = self;
+        (Consumers { images, shaders, draw, dispatch }, rec, arena)
+    }
+
     /// Notes a CP write of `words` at `addr`; adjacent dwords join the run held back.
     fn cp_write(&mut self, addr: u64, words: &[u32]) {
         if let Some((a, w)) = &mut self.pending {
@@ -294,6 +301,12 @@ impl Shared {
         Arc::new(Shared { world: Mutex::new(Guarded(world)), host, written, baton: Baton::new(queues), book: Arc::new(LabelBook::default()), registry })
     }
 
+    /// The world back, once the walk is over. An error when a handle to the shared state outlived the walk (the
+    /// session cannot go on without its consumers).
+    pub fn into_world(this: Arc<Shared>) -> Result<World, String> {
+        take_sole(this).map(|sh| sh.world.into_inner().0)
+    }
+
     pub fn world(&self) -> parking_lot::MappedMutexGuard<'_, World> {
         parking_lot::MutexGuard::map(self.world.lock(), |g| &mut g.0)
     }
@@ -318,6 +331,11 @@ impl Shared {
             Err(n) => w.holes.hole(Hole::new(n, a)),
         }
     }
+}
+
+/// The value out of its `Arc`, when nothing else holds it.
+fn take_sole<T>(this: Arc<T>) -> Result<T, String> {
+    Arc::try_unwrap(this).map_err(|_| "the walk left a handle to the shared world alive".to_string())
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -536,7 +554,7 @@ impl DispatchSink for DispatchAdapter {
 /// `find_header` and the agc registry's `register_saved_shader`, over the saved memory instead of mapped memory.
 pub struct SavedRegistry {
     host: Arc<FileHost>,
-    table: Arc<RunTable>,
+    table: Arc<LiveTable>,
     cache: Mutex<HashMap<u64, Lookup>>,
     next: AtomicU64,
     /// Content hashes of programs the store holds with no shader object (eboot-resident): a program no header names
@@ -548,7 +566,7 @@ const HEADER_MAGIC: u32 = crate::hle::libs::agc::shader::MAGIC;
 const HEADER_VERSION: u32 = crate::hle::libs::agc::shader::VERSION;
 
 impl SavedRegistry {
-    pub fn new(host: Arc<FileHost>, table: Arc<RunTable>) -> SavedRegistry {
+    pub fn new(host: Arc<FileHost>, table: Arc<LiveTable>) -> SavedRegistry {
         SavedRegistry { host, table, cache: Mutex::new(HashMap::new()), next: AtomicU64::new(1), headerless: Vec::new() }
     }
 
@@ -885,6 +903,15 @@ mod tests {
         assert_eq!(plan.len(), 2);
         assert_eq!(plan[0], QueueWork { queue: u32::MAX, items: vec![Item::Start, Item::Run(0x1000, 16), Item::Start] });
         assert_eq!(plan[1], QueueWork { queue: 0x20, items: vec![Item::Start, Item::Run(0x2000, 4)] });
+    }
+
+    #[test]
+    fn into_world_after_walk() {
+        // The walk's threads are joined and their handles dropped: the world comes back. A handle that outlives it is an error.
+        let sh = Arc::new(String::from("world"));
+        let other = sh.clone();
+        assert!(take_sole(sh).is_err());
+        assert_eq!(take_sole(other).unwrap(), "world", "the first call dropped its handle");
     }
 
     #[test]

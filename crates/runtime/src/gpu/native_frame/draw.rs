@@ -63,6 +63,9 @@ pub mod refusal {
     pub const DRAW_PREDICATED: &str = "draw_predicated_unproven";
     pub const DRAW_INSTANCES: &str = "draw_instances_unsupported";
     pub const STAGE_PREPARE_FAILED: &str = "stage_prepare_failed";
+    /// A stage address whose code hashed to another value in an earlier frame of the session: the registration the
+    /// store's pair was built with is no longer proven for it.
+    pub const STAGE_CODE_CHANGED: &str = "stage_code_changed";
     pub const PRIMITIVE_UNSUPPORTED: &str = "primitive_unsupported";
     /// A rect list needs the geometry stage the store pair does not carry.
     pub const RECT_LIST: &str = "rect_list_unsupported";
@@ -301,6 +304,8 @@ fn instance_slot_of(issue: &Issue, pair: &StagePair) -> Result<Option<u8>, &'sta
 /// Where a draw's stages come from.
 pub trait Stages {
     fn prepare(&mut self, regs: &Regs) -> Result<StagePair, &'static str>;
+    /// The next frame of a session starts.
+    fn begin_frame(&mut self) {}
 }
 
 struct RegView<'a>(&'a Regs);
@@ -327,6 +332,10 @@ pub struct OldStages {
     /// The keys made so far, by everything the key is made from (a frame has hundreds of distinct combinations
     /// over thousands of draws).
     keys: std::collections::HashMap<KeyInputs, Result<u64, &'static str>>,
+    /// The code hash each stage address had when first prepared, and the frame of the session it was.
+    seen: std::collections::HashMap<u64, (u64, u64)>,
+    /// The frame of the session (0 for the first).
+    frame: u64,
 }
 
 /// What a draw's shared key is made from besides the stages' code and headers: the translations, the shader objects,
@@ -391,17 +400,38 @@ impl OldStages {
     }
 }
 
+/// Whether a stage address's code hash `now` contradicts the one it had in an earlier frame (`seen`: hash and frame).
+pub fn code_changed(seen: Option<(u64, u64)>, now: u64, frame: u64) -> bool {
+    matches!(seen, Some((hash, first)) if first < frame && hash != now)
+}
+
+impl OldStages {
+    fn note_code(&mut self, addr: u64, hash: u64) -> Result<(), &'static str> {
+        let seen = self.seen.get(&addr).copied();
+        if code_changed(seen, hash, self.frame) {
+            return Err(refusal::STAGE_CODE_CHANGED);
+        }
+        self.seen.entry(addr).or_insert((hash, self.frame));
+        Ok(())
+    }
+}
+
 impl Stages for OldStages {
     fn prepare(&mut self, regs: &Regs) -> Result<StagePair, &'static str> {
         let view = RegView(regs);
-        let (instance, vs_header) = self.register(shaders::ngg_addr_of(&view));
-        let (_, ps_header) = self.register(shaders::ps_addr_of(&view));
+        let (vs_addr, ps_addr) = (shaders::ngg_addr_of(&view), shaders::ps_addr_of(&view));
+        let (instance, vs_header) = self.register(vs_addr);
+        let (_, ps_header) = self.register(ps_addr);
         let mut fail = |e: String| {
             self.last_error = Some(e);
             refusal::STAGE_PREPARE_FAILED
         };
         let vs = shaders::prepare_ngg(&view).map_err(&mut fail)?;
-        let ps = if shaders::ps_addr_of(&view) != 0 { Some(shaders::prepare_ps(&view).map_err(&mut fail)?) } else { None };
+        let ps = if ps_addr != 0 { Some(shaders::prepare_ps(&view).map_err(&mut fail)?) } else { None };
+        self.note_code(vs_addr, vs.code_hash)?;
+        if let Some(p) = &ps {
+            self.note_code(ps_addr, p.code_hash)?;
+        }
         let (key, key_indirect) = if self.shared_keys {
             let plain = self.shared_key(regs, &vs, ps.as_ref(), vs_header, ps_header, None);
             // An indirect draw asks for the base-instance form of the vertex stage (the slot its header names).
@@ -422,6 +452,10 @@ impl Stages for OldStages {
         Ok(StagePair {
             vertex: StageIo::of(&vs), pixel: ps.as_ref().map(StageIo::of), instance, header: vs_header.map(|h| h.0), key, key_indirect,
         })
+    }
+
+    fn begin_frame(&mut self) {
+        self.frame += 1;
     }
 }
 
@@ -461,6 +495,8 @@ pub trait DrawDevice {
     fn draw_indexed_indirect(&mut self, cb: vk::CommandBuffer, buffer: vk::Buffer, offset: u64, count: u32, stride: u32);
     /// `count` records of 16 bytes `stride` apart from `buffer` at `offset`.
     fn draw_indirect(&mut self, cb: vk::CommandBuffer, buffer: vk::Buffer, offset: u64, count: u32, stride: u32);
+    /// The next frame of a session starts (the last was submitted and waited for): data given out by `upload` may be reused.
+    fn begin_frame(&mut self) {}
 }
 
 /// Bytes of the SGPR data ring: a draw's stages take a few KiB each.
@@ -506,6 +542,10 @@ impl DrawDevice for VkDraw {
         unsafe { std::ptr::copy_nonoverlapping(words.as_ptr().cast::<u8>(), self.mapped.add(at as usize), bytes as usize) };
         self.used = at + bytes;
         Ok(BufRef { buffer: self.ring, offset: at, len: bytes })
+    }
+
+    fn begin_frame(&mut self) {
+        self.used = 0;
     }
 
     fn begin_rendering(&mut self, cb: vk::CommandBuffer, views: &PassViews) {
@@ -1582,6 +1622,16 @@ impl DrawConsumer for DrawLane {
 
     fn close(&mut self, _cx: &mut Ctx<'_>) {
         self.end_group();
+        // Command buffer state is undefined when recording begins again (Vulkan spec, vkBeginCommandBuffer), and the
+        // recorder begins the same handle after each submit: the emitted state of before the close proves nothing.
+        self.last = None;
+    }
+
+    fn begin_frame(&mut self) {
+        self.end_group();
+        self.last = None;
+        self.dev.begin_frame();
+        self.stages.begin_frame();
     }
 }
 

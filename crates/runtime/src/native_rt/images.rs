@@ -1183,16 +1183,20 @@ impl Reg {
         }
         let t_made = std::time::Instant::now();
         let shared_from = if super::exec::shares_textures() && !self.no_share.contains(&grown) { Some(self.share(ex, &grown, &d, false)) } else { None };
-        let (n, share_at) = match shared_from {
-            Some(Ok((n, at))) => (n, Some(at)),
+        // (In the slabs of its class: the GPU's images apart from textures, `ImageArena::class`.)
+        ex.images.class = self.for_gpu(&grown) as u8;
+        let made = match shared_from {
+            Some(Ok((n, at))) => Ok((n, Some(at))),
             Some(Err(later)) => {
                 if later {
                     self.share_later.push_back((grown, 0));
                 }
-                (ex.make_image(&d)?, None)
+                ex.make_image(&d).map(|n| (n, None))
             }
-            None => (ex.make_image(&d)?, None),
+            None => ex.make_image(&d).map(|n| (n, None)),
         };
+        ex.images.class = 0;
+        let (n, share_at) = made?;
         // (The hitch census, NATIVE-DESIGN.md 9 step 1: an image made at its first use.)
         crate::gpu::hitch::note_since(crate::gpu::hitch::Kind::Image, t_made, || format!("{:#x} {}x{}x{} {:?} ({} levels) made at flip {}", grown.base, grown.width, grown.height, grown.layers, grown.format, grown.levels, self.title_flip));
         // (Images of 32 MiB or more, in memory of their own, named: at the spot where the rainbow
@@ -1493,16 +1497,23 @@ impl Reg {
         self.writable(ex, key)
     }
 
+    /// Whether a new image of `key` is the GPU's (`tex_new`): one made to be written, a depth image
+    /// or one over a depth image's memory, one whose memory the executor wrote before, or one a
+    /// registered storage T# writes.
+    fn for_gpu(&self, key: &ImageKey) -> bool {
+        self.for_write
+            || crate::gpu::images::is_depth(key.format)
+            || self.gpu_made.contains(&(key.base, key.width, key.height))
+            || self.storage_writes(key)
+            || self.at_base.get(&key.base).is_some_and(|v| v.iter().any(|o| crate::gpu::images::is_depth(o.format)))
+    }
+
     /// Native textures: a new image filled from guest memory when it is a texture, else left
     /// zeroed for the GPU's writes (`make_image` zeroes all but block-compressed images: those
     /// zeroed here): one made to be written, a depth image or one over a depth image's memory,
     /// one whose memory the executor wrote before, or one a registered storage T# writes.
     fn tex_new(&mut self, ex: &mut Exec, key: &ImageKey) {
-        let gpu = self.for_write
-            || crate::gpu::images::is_depth(key.format)
-            || self.gpu_made.contains(&(key.base, key.width, key.height))
-            || self.storage_writes(key)
-            || self.at_base.get(&key.base).is_some_and(|v| v.iter().any(|o| crate::gpu::images::is_depth(o.format)));
+        let gpu = self.for_gpu(key);
         if gpu && watch_init(key.base) {
             crate::info!("native exec: watch init: {:#x} {:?} {}x{}x{} made zeroed for the GPU's writes at title flip {} (to be written {}, depth {}, written before {}, a storage T# {})", key.base, key.format, key.width, key.height, key.layers, self.title_flip, self.for_write, crate::gpu::images::is_depth(key.format), self.gpu_made.contains(&(key.base, key.width, key.height)), self.storage_writes(key));
         }
@@ -2039,11 +2050,66 @@ impl Reg {
         self.drawn.contains(k) || self.write_gen.contains_key(k) || self.last_drawn.contains_key(k) || self.fed.contains_key(k)
     }
 
+    /// `DS_NATIVE_IMAGE_CENSUS=1` (diagnosis): the executor's images by kind, a line: written by
+    /// the GPU (targets, stores, depth fed) or textures (filled from guest memory), those of the
+    /// latter unused for `keep` flips, in slabs or memory of their own, by format, and the
+    /// largest.
+    pub fn census_line(&self, keep: u64) -> String {
+        let now = self.now;
+        let mib = |b: u64| b as f64 / (1u64 << 20) as f64;
+        let (mut n, mut all, mut slab, mut own, mut shared) = (0u64, 0u64, 0u64, 0u64, 0u64);
+        let (mut wn, mut wb, mut tn, mut tb, mut cn, mut cb) = (0u64, 0u64, 0u64, 0u64, 0u64, 0u64);
+        let mut by_fmt: HashMap<i32, (u64, u64)> = HashMap::default();
+        let mut big: Vec<(u64, ImageKey)> = Vec::new();
+        for (k, img) in &self.images {
+            let b = img.n.bytes;
+            n += 1;
+            all += b;
+            if img.n.shared {
+                shared += b;
+                continue;
+            }
+            if img.n.slab.is_some() { slab += b } else { own += b }
+            if self.gpu_written(k) {
+                wn += 1;
+                wb += b;
+            } else {
+                tn += 1;
+                tb += b;
+                if self.last_use(k) + keep < now {
+                    cn += 1;
+                    cb += b;
+                }
+            }
+            let e = by_fmt.entry(img.n.desc.format.as_raw()).or_insert((0, 0));
+            e.0 += 1;
+            e.1 += b;
+            big.push((b, *k));
+        }
+        let mut fmts: Vec<(i32, (u64, u64))> = by_fmt.into_iter().collect();
+        fmts.sort_unstable_by(|a, b| b.1 .1.cmp(&a.1 .1));
+        let fmts: Vec<String> = fmts.iter().take(8).map(|(f, (c, b))| format!("{:?} {:.0} MiB ({c})", ash::vk::Format::from_raw(*f), mib(*b))).collect();
+        big.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+        let big: Vec<String> = big
+            .iter()
+            .take(12)
+            .filter_map(|(b, k)| {
+                let img = self.images.get(k)?;
+                let d = &img.n.desc;
+                let lu = self.last_use(k);
+                Some(format!("{:?} {}x{}x{}{} {} levels {:.0} MiB {} {}", d.format, d.width, d.height, d.layers, if d.ty3d { " 3d" } else if d.cube { " cube" } else { "" }, d.levels, mib(*b), if self.gpu_written(k) { "written" } else { "texture" }, if lu == 0 { "never used".to_string() } else { format!("used {} flips ago", now.saturating_sub(lu)) }))
+            })
+            .collect();
+        format!("{n} images, {:.0} MiB ({:.0} in slabs, {:.0} of their own, {:.0} over another device's); written by the GPU {wn} ({:.0} MiB), textures {tn} ({:.0} MiB), of them unused for {keep} flips {cn} ({:.0} MiB); by format: {}; the largest: {}", mib(all), mib(slab), mib(own), mib(shared), mib(wb), mib(tb), mib(cb), fmts.join(", "), big.join("; "))
+    }
+
     /// Under video memory's pressure, after `evict_unused`: one slab drained at a time. Images
     /// given back one by one leave a slab's memory held by the few still in it (an 8 GB card's
     /// budget on this one, runs -190635 and -191659: the slabs 4.6 GB with 3.1 GB of it free,
     /// video memory 12.6-12.7 GB against a budget of 7.3; draining only slabs whose images were
-    /// all unused for 8 flips gave back 7 images, nearly every slab holding one in use). While
+    /// all unused for 8 flips gave back 7 images, nearly every slab holding one in use; the GPU's
+    /// images in use pinned every slab, 1.7 GB of holes at the walk's end, run -203104: they have
+    /// slabs of their own since, `ImageArena::class`). While
     /// the slabs' free bytes come to more than a slab and a quarter of those given out, the
     /// emptiest slab holding no image the executor wrote and used in the last `keep` flips is
     /// drained: no new image is placed there (`ImageArena::set_draining`) and its images are given

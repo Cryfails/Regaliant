@@ -4559,6 +4559,13 @@ fn room_vram_pct() -> u64 {
     *N.get_or_init(|| std::env::var("DS_NATIVE_ROOM_VRAM_PCT").ok().and_then(|v| v.parse().ok()).unwrap_or(75))
 }
 
+/// `DS_NATIVE_IMAGE_CENSUS=1` (diagnosis): every 400 flips, the executor's images by kind
+/// (`Reg::census_line`).
+fn image_census_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_NATIVE_IMAGE_CENSUS").ok().as_deref() == Some("1"))
+}
+
 fn evict_keep() -> Option<u64> {
     static N: OnceLock<Option<u64>> = OnceLock::new();
     *N.get_or_init(|| std::env::var("DS_NATIVE_EXEC_EVICT_KEEP").ok().and_then(|v| v.parse().ok()))
@@ -4871,14 +4878,21 @@ fn mark_touch(a: u64, b: u64) {
 /// (`Run::mirror_trim`; confirmed by the walk at its next submission, `Front::begin`).
 static MIRROR_PROPOSED: parking_lot::Mutex<Vec<(u64, Vec<u64>)>> = parking_lot::Mutex::new(Vec::new());
 
-/// `DS_NATIVE_EXEC_MIRROR_TRIM=1` (every frame drawn): the mirror's pages the walk has not touched
-/// for long given back. Off: at the gate it unbound ~84,000 pages (5 GB) in a run and saved
-/// nothing: the walk touches the ranges commands declare, whole heaps of up to 256 MiB, so the
-/// pages bound stayed ~3.8 GB, the released ones bound again soon, and no 64 MiB block emptied,
-/// run -203953.
+/// The mirror's pages proposed for giving back that the walk kept for holding the executor's
+/// results (`Front::begin`).
+static MIRROR_KEPT_OWN: AtomicU64 = AtomicU64::new(0);
+
+/// Every frame drawn: the mirror's pages the walk has not touched for long given back
+/// (`DS_NATIVE_EXEC_MIRROR_TRIM=0`: kept). Off at first: at the gate it unbound ~84,000 pages
+/// (5 GB) in a run and saved nothing, the walk then touching whole heaps of up to 256 MiB, run
+/// -203953. With the takes at execution (ranges of at most 64 MiB) and the mirror's new pages
+/// taken from its fullest block, at an 8 GB card's budget its blocks held 2.7-2.8 GB against
+/// 3.9-4.2 and video memory peaked 10.3-10.5 GB against 11.5-12.3, rates and hitches alike,
+/// the pictures right, runs -201812 to -202551. (A page given back is copied in again at its
+/// next take, `Op::MirrorRelease`: one holding the GPU's results is kept.)
 fn mirror_trim_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| continuous() && std::env::var("DS_NATIVE_EXEC_MIRROR_TRIM").ok().as_deref() == Some("1"))
+    *ON.get_or_init(|| continuous() && std::env::var("DS_NATIVE_EXEC_MIRROR_TRIM").ok().as_deref() != Some("0"))
 }
 
 /// `DS_NATIVE_WS_CENSUS=1` (diagnosis): with each memory line, this process's working set by
@@ -7043,17 +7057,24 @@ impl Front {
         if mirror_trim_on() && self.active() {
             let props = std::mem::take(&mut *MIRROR_PROPOSED.lock());
             let t = touch_map();
+            let per = 1u64 << (TOUCH_SHIFT - 12);
             let mut confirmed: Vec<u64> = Vec::new();
             for (at, gs) in props {
                 for g in gs {
                     let last = t.get(g as usize).map_or(u32::MAX, |e| e.load(Ordering::Relaxed)) as u64;
                     if last < at {
+                        // (Pages the executor's work wrote hold its results, which guest memory
+                        // may not: kept.)
+                        let p0 = (SPAN_BASE >> 12) + g * per;
+                        if self.rule.own.overlaps(p0, p0 + per) || self.rule.own_now.overlaps(p0, p0 + per) {
+                            MIRROR_KEPT_OWN.fetch_add(1, Ordering::Relaxed);
+                            continue;
+                        }
                         confirmed.push(g);
                     }
                 }
             }
             if !confirmed.is_empty() {
-                let per = 1u64 << (TOUCH_SHIFT - 12);
                 for &g in &confirmed {
                     let p0 = (SPAN_BASE >> 12) + g * per;
                     for p in p0..p0 + per {
@@ -7468,19 +7489,21 @@ impl Front {
         if exec_takes() && size > 0 && in_window(base, size.min(RANGE_CAP)) {
             let size = size.min(RANGE_CAP);
             let (first, end) = (base >> 12, ((base + size - 1) >> 12) + 1);
-            mark_touch(first << 12, end << 12);
             if write {
                 self.rule.written.add(first, end);
                 self.rule.written_bytes.add(base, base + size);
                 self.rule.log.push((first, end, writer));
             }
-            // (`take_dedupe`: a range met already in this stretch is listed there.)
+            // (`take_dedupe`: a range met already in this stretch is listed there, and its pages
+            // stamped touched there: stamped at every meeting, ~66,000 ranges a flip, 91% of them
+            // met again, the walk's thread took ~24% longer a flip with the trim on, run -201812.)
             let h = ((first ^ end.rotate_left(29)).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 54) as usize;
             if take_dedupe() && self.take_seen[h] == (first, end, self.take_gen) {
                 self.stats.take_ranges_again += 1;
             } else {
                 self.take_seen[h] = (first, end, self.take_gen);
                 self.take_pages.push((first, end));
+                mark_touch(first << 12, end << 12);
             }
             self.stats.take_ranges += 1;
             return;
@@ -10283,7 +10306,10 @@ struct XStats {
     /// and the flip of the last proposal.
     mirror_proposed: u64,
     mirror_unbound: u64,
+    /// The mirror's pages kept at their release for GPU results guest memory does not hold yet.
+    mirror_kept_gpu: u64,
     last_mirror_trim: u64,
+    last_image_census: u64,
     /// Sitting out frames for memory: what it holds given back once (images, snapshots).
     released_for_pause: bool,
     fill_predicted: u64,
@@ -11634,6 +11660,13 @@ impl Run {
     /// its flips (nor ever, unknown: kept), proposed for giving back (`MIRROR_PROPOSED`; the walk
     /// confirms those still untouched and sends `Op::MirrorRelease`). One proposal at a time, at
     /// most 64k pages (4 GiB).
+    /// Whether mirror page `g` (of `per` guest pages from `SPAN_BASE`) holds GPU results guest
+    /// memory does not hold yet (`mirror_trim`, `Op::MirrorRelease`: kept bound).
+    fn gpu_busy(&self, g: u64, per: u64) -> bool {
+        let p0 = (SPAN_BASE >> 12) + g * per;
+        self.gpu_dirty.overlaps(p0, p0 + per) || self.dirty_gather.overlaps(p0, p0 + per) || self.dma_dirty.overlaps(p0, p0 + per) || self.pending_union.overlaps(p0, p0 + per)
+    }
+
     fn mirror_trim(&mut self, keep: u64) {
         if self.ex.mirror.base != SPAN_BASE || self.ex.mirror.page != 1 << TOUCH_SHIFT {
             static SAID: AtomicBool = AtomicBool::new(false);
@@ -11647,6 +11680,7 @@ impl Run {
             return;
         }
         let t = touch_map();
+        let per = 1u64 << (TOUCH_SHIFT - 12);
         let cold: Vec<u64> = self
             .ex
             .mirror
@@ -11654,7 +11688,7 @@ impl Run {
             .into_iter()
             .filter(|&g| {
                 let last = t.get(g as usize).map_or(0, |e| e.load(Ordering::Relaxed)) as u64;
-                last != 0 && last + keep < now
+                last != 0 && last + keep < now && !self.gpu_busy(g, per)
             })
             .take(1 << 16)
             .collect();
@@ -11804,7 +11838,7 @@ impl Run {
                 crate::info!("native exec: own pages the CPU wrote, taken by the submissions' snapshots so far: {} ({} as at their last copy, not taken again; {} looks put off); of those the submission's work writes again: {} taken, {} as at their last copy, {} looks that could not tell (all taken), {} handed to earlier snapshots; frame allocators' own pages taken for being unlike their last copy {}; pages this frame's work wrote applied but for its bytes {}", SNAP_OWN_PAGES.load(Ordering::Relaxed), SNAP_OWN_SAME.load(Ordering::Relaxed), SNAP_OWN_MISSED.load(Ordering::Relaxed), SNAP_FORCE_PAGES.load(Ordering::Relaxed), SNAP_FORCE_SAME.load(Ordering::Relaxed), FORCE_LOOKS_FAILED.load(Ordering::Relaxed), FORCE_EARLIER.load(Ordering::Relaxed), SNAP_FRAME_PAGES.load(Ordering::Relaxed), SNAP_MERGE_PAGES.load(Ordering::Relaxed));
             }
             if mirror_trim_on() {
-                crate::info!("native exec: the mirror: {} MiB of pages bound in {} MiB of blocks; pages untouched for long proposed for giving back so far {}, unbound {}; the written-bit map's pages bound {} (zeroed so far {} MiB)", (self.ex.mirror.pages * self.ex.mirror.page) >> 20, self.ex.mirror.held_bytes() >> 20, self.stats.mirror_proposed, self.stats.mirror_unbound, self.ex.mirror.marks.as_ref().map_or("dense".to_string(), |m| format!("{} MiB", m.bytes >> 20)), self.ex.stats.marks_zeroed >> 20);
+                crate::info!("native exec: the mirror: {} MiB of pages bound in {} MiB of blocks; pages untouched for long proposed for giving back so far {}, unbound {} (kept for GPU results not landed {}, for the executor's own {}); the written-bit map's pages bound {} (zeroed so far {} MiB)", (self.ex.mirror.pages * self.ex.mirror.page) >> 20, self.ex.mirror.held_bytes() >> 20, self.stats.mirror_proposed, self.stats.mirror_unbound, self.stats.mirror_kept_gpu, MIRROR_KEPT_OWN.load(Ordering::Relaxed), self.ex.mirror.marks.as_ref().map_or("dense".to_string(), |m| format!("{} MiB", m.bytes >> 20)), self.ex.stats.marks_zeroed >> 20);
             }
         }
         self.last_rep = Some(cur);
@@ -14294,7 +14328,32 @@ impl Run {
             // match, `snap_apply`.)
             Op::SnapMark(_) => Ok(()),
             Op::MirrorRelease(gs) => {
+                // (Pages whose GPU results guest memory does not hold yet stay bound. Those given
+                // back are copied in again at their next take: their copied bits cleared. Without
+                // that, a page bound again kept fresh memory's bytes: broken geometry from the
+                // second window on and 0.5 s of GPU a flip, walk -200758.)
+                let per = 1u64 << (TOUCH_SHIFT - 12);
+                let gs: Vec<u64> = gs
+                    .into_iter()
+                    .filter(|&g| {
+                        let busy = self.gpu_busy(g, per);
+                        if busy {
+                            self.stats.mirror_kept_gpu += 1;
+                        }
+                        !busy
+                    })
+                    .collect();
                 let n = self.ex.mirror_release(&gs);
+                let base = MARKS_BASE >> 12;
+                for &g in &gs {
+                    let p0 = (SPAN_BASE >> 12) + g * per;
+                    for p in p0.max(base)..p0 + per {
+                        let i = (p - base) as usize;
+                        if let Some(w) = self.known.get_mut(i / 64) {
+                            *w &= !(1u64 << (i % 64));
+                        }
+                    }
+                }
                 self.stats.mirror_unbound += n;
                 Ok(())
             }
@@ -14698,6 +14757,10 @@ impl Run {
                                 crate::info!("native exec: {sn} images given back draining a slab at flip {} ({} MiB; {} so far; slabs drained {}, given up {}; the slabs {} MiB, {} MiB of it given out)", self.flips, sb >> 20, st.slab_drained, st.slabs_draining, st.drain_gaveup, self.ex.images.slab_bytes >> 20, self.ex.images.slab_used() >> 20);
                             }
                         }
+                    }
+                    if image_census_on() && self.flips >= self.stats.last_image_census + 400 {
+                        self.stats.last_image_census = self.flips;
+                        crate::info!("native exec: the images by kind at flip {}: {}", self.flips, self.img.census_line(30));
                     }
                     // (Every frame drawn: the mirror's pages the walk has not touched for long
                     // proposed for giving back: 120 flips under memory pressure, else 1800.)

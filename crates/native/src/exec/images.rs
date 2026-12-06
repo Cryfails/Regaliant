@@ -87,10 +87,11 @@ fn slabs_on() -> bool {
     *ON.get_or_init(|| std::env::var("DS_NATIVE_IMAGE_SLABS").ok().as_deref() != Some("0"))
 }
 
-/// A slab: its memory type and memory, its free ranges by offset (adjacent ones joined) and the
-/// bytes given out.
+/// A slab: its memory type, class (`ImageArena::class`) and memory, its free ranges by offset
+/// (adjacent ones joined) and the bytes given out.
 struct Slab {
     mt: u32,
+    class: u8,
     mem: vk::DeviceMemory,
     free: std::collections::BTreeMap<u64, u64>,
     used: u64,
@@ -187,6 +188,10 @@ pub struct ImageArena {
     helper: Option<SlabHelper>,
     /// The slab being drained (`set_draining`): no new image is placed there.
     draining: Option<u32>,
+    /// The class of the images made next (0 textures, 1 those the GPU writes, set by the
+    /// registry around `make_image`): each class has slabs of its own, so that the targets in use
+    /// every frame, which a slab's draining cannot give back, hold no slab of textures.
+    pub class: u8,
     pub slab_bytes: u64,
     pub slab_counts: [u64; 3],
     /// Images whose memory of their own was freed.
@@ -229,6 +234,11 @@ impl ImageArena {
         self.draining = s;
     }
 
+    /// Slab `s`'s class (`class`), while it stands.
+    pub fn slab_class(&self, s: u32) -> Option<u8> {
+        self.slabs.get(s as usize).and_then(|x| x.as_ref()).map(|x| x.class)
+    }
+
     /// The slab being drained, while it stands.
     pub fn draining(&self) -> Option<u32> {
         self.draining.filter(|&s| self.slabs.get(s as usize).is_some_and(|x| x.is_some()))
@@ -262,19 +272,23 @@ impl ImageArena {
     /// A range of `need` bytes at `align` in a slab of memory type `mt` (the smallest free range
     /// it fits), a new slab when none has one: the slab, the offset and its memory.
     fn place(&mut self, d: &ash::Device, mt: u32, need: u64, align: u64) -> Result<(u32, u64, vk::DeviceMemory), String> {
-        let mut best: Option<(usize, (u64, u64, u64))> = None;
+        // (The fullest slab with room first, its smallest fitting range: the emptier slabs then
+        // empty as their images are given back, and are freed, `give_back`. By the smallest range
+        // alone, a nearly empty slab with a range that fitted kept taking new images.)
+        let mut best: Option<(usize, (u64, u64, u64), (std::cmp::Reverse<u64>, u64))> = None;
         for (i, s) in self.slabs.iter().enumerate() {
             let Some(s) = s else { continue };
-            if s.mt != mt || SLAB - s.used < need || self.draining == Some(i as u32) {
+            if s.mt != mt || s.class != self.class || SLAB - s.used < need || self.draining == Some(i as u32) {
                 continue;
             }
             if let Some(f) = fit(&s.free, need, align) {
-                if best.is_none_or(|b| f.1 < b.1 .1) {
-                    best = Some((i, f));
+                let key = (std::cmp::Reverse(s.used), f.1);
+                if best.is_none_or(|b| key < b.2) {
+                    best = Some((i, f, key));
                 }
             }
         }
-        let (i, range) = match best {
+        let (i, range) = match best.map(|b| (b.0, b.1)) {
             Some(b) => b,
             None => {
                 let helper = self.helper.get_or_insert_with(|| SlabHelper::start(d.clone()));
@@ -292,7 +306,7 @@ impl ImageArena {
                 };
                 let _ = helper.tx.send(SlabJob::Make(mt));
                 self.slab_bytes += SLAB;
-                let s = Slab { mt, mem, free: std::collections::BTreeMap::from([(0, SLAB)]), used: 0 };
+                let s = Slab { mt, class: self.class, mem, free: std::collections::BTreeMap::from([(0, SLAB)]), used: 0 };
                 let i = match self.slabs.iter().position(|s| s.is_none()) {
                     Some(i) => {
                         self.slabs[i] = Some(s);

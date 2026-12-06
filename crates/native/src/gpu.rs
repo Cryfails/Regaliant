@@ -217,10 +217,13 @@ pub struct Mirror {
     /// Pages bound now.
     pub pages: u64,
     /// Each bound page's memory (its block's index, the offset there), each block's pages bound
-    /// now, and the slots pages given back left (`unclaim`), taken before new memory.
+    /// now, and each block's slots pages given back left (`unclaim`), taken before new memory:
+    /// from the block with the most pages bound first (`fill`), so that the emptiest blocks
+    /// empty as their pages are given back and are freed (`take_slot`).
     slot: std::collections::HashMap<u64, (u32, u64)>,
     live: Vec<u32>,
-    free_slots: Vec<(u32, u64)>,
+    free_by: Vec<Vec<u64>>,
+    fill: Option<u32>,
     /// The written-bit map bound beside the mirror's pages (`MarksMap`), when it is sparse.
     pub marks: Option<MarksMap>,
 }
@@ -329,6 +332,20 @@ impl Mirror {
         guest >= self.base && guest.saturating_add(len.max(1)) <= self.base + self.size
     }
 
+    /// A slot pages given back left (`unclaim`): the block filled last while it has one, else
+    /// the block with the most pages bound among those with one.
+    fn take_slot(&mut self) -> Option<(u32, u64)> {
+        let b = match self.fill.filter(|&b| !self.free_by[b as usize].is_empty()) {
+            Some(b) => b,
+            None => {
+                let b = (0..self.free_by.len()).filter(|&i| !self.free_by[i].is_empty()).max_by_key(|&i| (self.live[i], std::cmp::Reverse(i)))? as u32;
+                self.fill = Some(b);
+                b
+            }
+        };
+        self.free_by[b as usize].pop().map(|off| (b, off))
+    }
+
     /// Whether the page holding `guest` is bound now (a lost device's faulting address).
     pub fn is_bound(&self, guest: u64) -> bool {
         if !self.contains(guest, 1) {
@@ -370,7 +387,7 @@ impl Mirror {
             if let Some(i) = self.pending.iter().position(|x| x.resource_offset == p * self.page && x.memory == vk::DeviceMemory::null()) {
                 self.pending.remove(i);
             }
-            let (bi, off) = match self.free_slots.pop() {
+            let (bi, off) = match self.take_slot() {
                 Some(s) => s,
                 None => {
                     if self.next + self.page > MIRROR_BLOCK {
@@ -378,6 +395,7 @@ impl Mirror {
                         let m = vkr(unsafe { gpu.device.allocate_memory(&vk::MemoryAllocateInfo::default().allocation_size(MIRROR_BLOCK).memory_type_index(self.mem_type).push_next(&mut flags), None) }, "mirror block")?;
                         self.blocks.push(m);
                         self.live.push(0);
+                        self.free_by.push(Vec::new());
                         self.next = 0;
                     }
                     let off = self.next;
@@ -427,7 +445,7 @@ impl Mirror {
             self.bound[w] &= !(1 << b);
             self.pages -= 1;
             self.live[bi as usize] -= 1;
-            self.free_slots.push((bi, off));
+            self.free_by[bi as usize].push(off);
         }
         let mut freed = Vec::new();
         let last = self.blocks.len().saturating_sub(1);
@@ -435,7 +453,10 @@ impl Mirror {
             if bi != last && self.live[bi] == 0 && self.blocks[bi] != vk::DeviceMemory::null() {
                 freed.push(self.blocks[bi]);
                 self.blocks[bi] = vk::DeviceMemory::null();
-                self.free_slots.retain(|s| s.0 as usize != bi);
+                self.free_by[bi].clear();
+                if self.fill == Some(bi as u32) {
+                    self.fill = None;
+                }
             }
         }
         freed
@@ -1502,7 +1523,7 @@ impl Gpu {
         let mem_type = self.memory_type(req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL).ok_or("no memory type for the mirror")?;
         let address = unsafe { self.device.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(buffer)) };
         let pages = size.div_ceil(req.alignment);
-        Ok(Mirror { buffer, address, base, size, page: req.alignment, mem_type, blocks: Vec::new(), next: MIRROR_BLOCK, bound: vec![0; pages.div_ceil(64) as usize], pending: Vec::new(), pages: 0, slot: std::collections::HashMap::new(), live: Vec::new(), free_slots: Vec::new(), marks: None })
+        Ok(Mirror { buffer, address, base, size, page: req.alignment, mem_type, blocks: Vec::new(), next: MIRROR_BLOCK, bound: vec![0; pages.div_ceil(64) as usize], pending: Vec::new(), pages: 0, slot: std::collections::HashMap::new(), live: Vec::new(), free_by: Vec::new(), fill: None, marks: None })
     }
 
     /// The written-bit map of `size` bytes made sparse (`MarksMap`), its bytes from `dense_from`

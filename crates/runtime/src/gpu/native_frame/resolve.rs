@@ -30,8 +30,9 @@ pub mod refusal {
     pub const TOO_MANY_WORDS: &str = "desc_gpu_written_too_many_words";
 }
 
-/// Bytes of a lane's job buffer: a frame's jobs and checks are copied into it in order.
-const BUFFER_BYTES: u64 = 4 << 20;
+/// Bytes of a lane's job buffer: a frame's jobs and checks are copied into it in order (a heavy frame's draws each re-run their
+/// scalar loads, 32 bytes a word; 4 MiB ran out in the 1-1 save's frame).
+const BUFFER_BYTES: u64 = 32 << 20;
 /// The most checks one resource's job holds (a table of 64 entries of 8 words, and the pointers it stands on).
 pub const MAX_CHECKS: usize = 640;
 /// The most jobs of one command (every resource, and the scalar loads).

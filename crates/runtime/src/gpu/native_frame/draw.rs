@@ -151,6 +151,9 @@ pub mod refusal {
     /// `--run-all`: a readable argument record of a draw whose arguments a command that did not run wrote names indices
     /// past the index buffer the draw binds (Vulkan's index range rule for an indexed draw).
     pub const INDIRECT_ARGS_PAST_INDEX_BUFFER: &str = "indirect_args_past_index_buffer";
+    /// `--run-all`: an argument record a command that did not run (or ran tainted) may have written that a recorded command
+    /// also wrote, so the CPU cannot read it: it cannot be checked against Vulkan's rules, so the draw is refused.
+    pub const INDIRECT_ARGS_TAINTED_UNREAD: &str = "indirect_args_tainted_unread";
     /// A readable argument record has a nonzero base vertex (indexed) or start vertex.
     pub const INDIRECT_BASE_VERTEX: &str = "indirect_base_vertex";
     /// A readable argument record has a start instance and the vertex stage has no slot for it.
@@ -1599,6 +1602,7 @@ impl DrawLane {
         // Whether the arguments are what a command that did not run may have left (`--run-all`): their records are then
         // checked against what Vulkan allows, since the device reads them as they stand.
         let mut guessed = false;
+        let mut args_tainted = false;
         // The arguments and indices a command that did not run may have written: refused, or (`--run-all`) read as the
         // arena holds them, and the draw is tainted.
         if cx.unrun.covers(args.range) {
@@ -1608,6 +1612,7 @@ impl DrawLane {
             let roots = cx.unrun.roots_or_unknown(args.range);
             cx.unrun.taint_note(refusal::INDIRECT_ARGS_UNRUN_WRITER, args.range.base, &roots);
             guessed = true;
+            args_tainted = true;
         }
         if let Some((_, p)) = index.as_ref().filter(|(_, p)| cx.unrun.covers(p.range)) {
             if !run_all {
@@ -1643,6 +1648,8 @@ impl DrawLane {
                         }
                     }
                 }
+                // Tainted arguments the CPU cannot read cannot be checked: never run unchecked.
+                Err(super::compute::refusal::DESC_BLOCK_GPU_WRITTEN) if args_tainted => return Err(Skip::of(refusal::INDIRECT_ARGS_TAINTED_UNREAD)),
                 Err(super::compute::refusal::DESC_BLOCK_GPU_WRITTEN) => {
                     vertex_unread = true;
                     instance_unread = !slotted;

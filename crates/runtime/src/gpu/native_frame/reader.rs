@@ -52,6 +52,10 @@ pub(super) struct Pred {
 
 /// A draw or dispatch the walk reached, with the state it runs under (the save tool's collector reads it).
 pub struct CommandCtx<'a> {
+    /// The queue, its title submission number and its packet number at this packet (the `At` of the command).
+    pub queue: u32,
+    pub submit: u64,
+    pub seq: u64,
     pub opcode: u32,
     /// The packet's address.
     pub at: u64,
@@ -560,6 +564,9 @@ impl Reader {
         let Some(mut hook) = self.hook.take() else { return };
         let payload: Vec<u32> = (0..n.min(16)).map(p).collect();
         hook.command(&CommandCtx {
+            queue: self.queue,
+            submit: self.counts.submits,
+            seq: self.counts.packets,
             opcode,
             at,
             payload: &payload,

@@ -1,7 +1,241 @@
 //! M1: native issue of a saved frame (no game, `dsport --native-replay`).
 //!
 //! `seam` is the shared contract every M1 lane codes against (M1-PLAN.md sections 1 and 2): traits and small data
-//! types only. Lane A adds the walk scheduler, the arena, barriers and the final copy here (`sched`, `arena`,
-//! `barrier`); lanes B, D, F and G implement the other traits in their own files.
+//! types only. Lane A is the spine around it:
+//! * `arena`: the frame's saved blocks on the device, in runs of adjacent guest blocks;
+//! * `barrier`: the recorder (one command buffer, barriers by use, CP writes, read back);
+//! * `sched`: the deterministic walk over every queue (one thread each, the baton passing in the trace's order), the
+//!   reader's host that records CP writes, the compute book's program registry over the saved memory;
+//! * this file: [`run`], the frame from the save to `native-<i>.png`, `holes-<i>.txt` and `holes-<i>.png`.
+//!
+//! Until lanes B, D, F and G land their consumers, [`Consumers::not_drawn_yet`] stands in: every draw and every
+//! dispatch is the named hole `not_drawn_yet`, no surface exists, and the display buffer is the hole pattern.
 
+pub mod arena;
+pub mod barrier;
+pub mod sched;
 pub mod seam;
+
+use super::compute::{At, ComputeId, ComputeStore, CsProgram, DispatchPacket, NoComputeStore, Verdict};
+use super::file_host::{Display, FileHost, HOLE_REGS_NOT_SAVED};
+use super::offscreen::{self, DisplayLayout};
+use super::reader::CommandCtx;
+use super::regs::Regs;
+use super::trace;
+use arena::GpuArena;
+use ash::vk;
+use barrier::VkRecorder;
+use sched::{Consumers, QueueEnd, Shared, World, plan_queues, walk};
+use seam::{Area, Ctx, DispatchConsumer, DrawConsumer, GraphicsKey, GraphicsProgram, Hole, ImageStore, Io, ShaderStore, Surface, hole};
+use std::collections::BTreeMap;
+use std::fmt::Write as _;
+use std::sync::Arc;
+
+/// A draw or a dispatch no consumer has drawn yet (the stand-in consumers).
+pub const NOT_DRAWN_YET: &str = "not_drawn_yet";
+
+/// The stand-in draw and dispatch consumer: every command is the hole `not_drawn_yet` at its packet.
+pub struct NotDrawnYet;
+
+impl DrawConsumer for NotDrawnYet {
+    fn draw(&mut self, at: &At, c: &CommandCtx<'_>, cx: &mut Ctx<'_>) -> Verdict {
+        let mut h = Hole::new(NOT_DRAWN_YET, c.at);
+        h.at = Some(*at);
+        cx.io.holes.hole(h);
+        Verdict::Skip(NOT_DRAWN_YET)
+    }
+
+    fn close(&mut self, _cx: &mut Ctx<'_>) {}
+}
+
+impl DispatchConsumer for NotDrawnYet {
+    fn dispatch(&mut self, at: &At, _d: &DispatchPacket, _program: u64, _regs: &Regs, cx: &mut Ctx<'_>) -> Verdict {
+        let mut h = Hole::new(NOT_DRAWN_YET, at.packet);
+        h.at = Some(*at);
+        cx.io.holes.hole(h);
+        Verdict::Skip(NOT_DRAWN_YET)
+    }
+}
+
+/// No surface exists until lane D's store is installed.
+struct NoImages;
+
+impl ImageStore for NoImages {
+    fn texture(&mut self, _io: &mut Io<'_>, _t: &[u32; 8], _write: bool) -> Result<Surface, &'static str> {
+        Err("image_unresolved")
+    }
+    fn color_target(&mut self, _io: &mut Io<'_>, _regs: &Regs, _slot: u32) -> Result<Surface, &'static str> {
+        Err("image_unresolved")
+    }
+    fn depth_target(&mut self, _io: &mut Io<'_>, _regs: &Regs) -> Result<Surface, &'static str> {
+        Err("image_unresolved")
+    }
+    fn sampler(&mut self, _s: &[u32; 4]) -> Result<vk::Sampler, &'static str> {
+        Err("sampler_unresolved")
+    }
+    fn written(&self, _base: u64) -> Option<Surface> {
+        None
+    }
+}
+
+/// No object exists until lane F's store is installed: every lookup is `store_miss`.
+struct NoShaders;
+
+impl ComputeStore for NoShaders {
+    fn compute(&self, id: &ComputeId) -> Result<CsProgram, &'static str> {
+        NoComputeStore.compute(id)
+    }
+}
+
+impl ShaderStore for NoShaders {
+    fn graphics(&self, _key: &GraphicsKey) -> Result<Arc<GraphicsProgram>, &'static str> {
+        Err(hole::STORE_MISS)
+    }
+}
+
+impl Consumers {
+    /// What the spine runs with until lanes B, D, F and G install theirs.
+    pub fn not_drawn_yet() -> Consumers {
+        Consumers { images: Box::new(NoImages), shaders: Box::new(NoShaders), draw: Box::new(NotDrawnYet), dispatch: Box::new(NotDrawnYet) }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// One frame
+// ---------------------------------------------------------------------------------------------
+
+/// What the issue of one frame made.
+pub struct IssueRun {
+    pub holes: Vec<Hole>,
+    /// `holes-<i>.txt`.
+    pub holes_txt: String,
+    /// `native-<i>.png` (None: the save names no display for the frame).
+    pub native_png: Option<Vec<u8>>,
+    /// `holes-<i>.png`.
+    pub holes_png: Option<Vec<u8>>,
+    /// One line for the replay's text.
+    pub summary: String,
+}
+
+/// Counts of the hole names, in name order.
+pub fn hole_counts(holes: &[Hole]) -> BTreeMap<&str, usize> {
+    let mut m: BTreeMap<&str, usize> = BTreeMap::new();
+    for h in holes {
+        *m.entry(h.name.as_str()).or_default() += 1;
+    }
+    m
+}
+
+/// The final copy: the display buffer's surface from the image store, read back and converted by the display format
+/// word; else, or when the transfer is not proven, the hole pattern (read back the same way) and the named hole.
+fn final_copy(w: &mut World, d: Display) -> Result<Vec<u8>, String> {
+    let all = Area { surface: d.address, x: 0, y: 0, w: d.width, h: d.height };
+    let named = |w: &mut World, name: &str| {
+        let mut h = Hole::new(name, d.address);
+        h.area = Some(all);
+        seam::HoleSink::hole(&mut w.holes, h);
+    };
+    let bytes = 4 * d.width as u64 * d.height as u64;
+    if let Some(s) = w.images.written(d.address) {
+        let layout = DisplayLayout::of(s.format);
+        let fits = (s.extent.width, s.extent.height, s.extent.depth) == (d.width, d.height, 1);
+        if let (Some(l), true, true) = (layout, fits, offscreen::transfer_proven(d.format)) {
+            let raw = w.rec.read_image(s.image, s.aspect, s.extent, bytes).map_err(|e| format!("display read back: {e}"))?;
+            return Ok(offscreen::display_rgba8(l, &raw, d.width, d.height));
+        }
+        // A surface written, but its format or size is not the display's, or the format word does not prove the transfer.
+        named(w, hole::DISPLAY_TRANSFER);
+    } else {
+        // Nothing in the frame wrote the display buffer: its contents are not known to native.
+        named(w, hole::READ_BEFORE_WRITE);
+    }
+    let layout = DisplayLayout::A2B10G10R10;
+    let raw = offscreen::pattern_picture(&mut w.rec, d.width, d.height, layout)?;
+    Ok(offscreen::display_rgba8(layout, &raw, d.width, d.height))
+}
+
+/// Issues frame `frame` of the save on the device: the arena, the walk over every queue, the final copy. The holes
+/// are named, never guessed. Needs Vulkan up (`gpu::vk::init`).
+pub fn run(host: &Arc<FileHost>, frame: usize, consumers: Consumers) -> Result<IssueRun, String> {
+    let t0 = std::time::Instant::now();
+    let save = host.save().clone();
+    let trace_path = save.trace_path(frame);
+    let records = trace::parse(&std::fs::read(&trace_path).map_err(|e| format!("{}: {e}", trace_path.display()))?)?;
+    let seeds = save.regs(frame)?;
+    let arena = GpuArena::build(host, frame)?;
+    let stats = arena.stats.clone();
+    let rec = VkRecorder::new(arena.buffers(), arena.written.clone())?;
+    host.reset(frame)?;
+    for r in &records {
+        if matches!(r.kind, trace::KIND_SUBMISSION_BUFFER | trace::KIND_INDIRECT_BUFFER) {
+            host.put(r.base, &r.words);
+        }
+    }
+    let plan = plan_queues(&records);
+    let mut world = World::new(arena, rec, consumers);
+    if seeds.is_none() {
+        world.holes.0.push(Hole::new(HOLE_REGS_NOT_SAVED, 0));
+    }
+    for (kind, addr, _) in &stats.problems {
+        world.holes.0.push(Hole::new(kind.as_str(), *addr));
+    }
+    let sh = Shared::new(world, host.clone(), plan.len());
+    let ends = walk(&sh, &plan, seeds.as_deref().unwrap_or(&[]));
+    let display = save.meta.display[frame];
+    let mut picture = None;
+    {
+        let mut w = sh.world();
+        w.flush_pending();
+        w.close_draw();
+        if let Some(d) = display {
+            picture = Some(final_copy(&mut w, d)?);
+        }
+        // Everything recorded is on the card before the arena goes.
+        w.rec.submit_wait().map_err(|e| format!("final submit: {e}"))?;
+    }
+    let (holes, draws, dispatches, submits, barriers) = {
+        let w = sh.world();
+        (w.holes.0.clone(), w.draws.clone(), w.dispatches.clone(), w.rec.submits, w.rec.buffer_barriers())
+    };
+    let ms = t0.elapsed().as_secs_f64() * 1e3;
+    drop(sh);
+    let counts = hole_counts(&holes);
+    let mut txt = String::new();
+    let _ = writeln!(txt, "# native issue frame {frame} of {} flip {}", save.dir.file_name().and_then(|n| n.to_str()).unwrap_or(""), save.meta.flip[frame]);
+    match display {
+        Some(d) => {
+            let _ = writeln!(txt, "# display {}x{} format word {:#x} at {:#x}", d.width, d.height, d.format, d.address);
+        }
+        None => {
+            let _ = writeln!(txt, "# display: the save names none for this frame (no picture)");
+        }
+    }
+    let _ = writeln!(txt, "# arena {} blocks in {} runs ({:.1} MiB), upload {:.0} ms; walk order: {}", stats.blocks, stats.runs, stats.bytes as f64 / 1048576.0, stats.upload_ms, queue_order(&ends));
+    let _ = writeln!(txt, "# draws {}: {}; dispatches {}: {}", draws.total(), tally_text(&draws), dispatches.total(), tally_text(&dispatches));
+    let _ = writeln!(txt, "# recorder: {submits} submits, {barriers} buffer barriers; whole issue {ms:.0} ms");
+    let _ = writeln!(txt, "holes {}", holes.len());
+    for h in &holes {
+        let _ = writeln!(txt, "{h}");
+    }
+    let _ = writeln!(txt, "hole_names {}", counts.iter().map(|(n, c)| format!("{n}={c}")).collect::<Vec<_>>().join(" "));
+    let areas: Vec<Area> = holes.iter().filter_map(|h| h.area).collect();
+    let holes_png = display.map(|d| crate::gpu::png::encode(d.width, d.height, &offscreen::holes_picture(d.width, d.height, d.address, &areas)));
+    let native_png = display.zip(picture).map(|(d, rgba)| crate::gpu::png::encode(d.width, d.height, &rgba));
+    let summary = format!("native issue: {} holes ({}), {} draws and {} dispatches", holes.len(), counts.iter().map(|(n, c)| format!("{n} {c}")).collect::<Vec<_>>().join(", "), draws.total(), dispatches.total());
+    Ok(IssueRun { holes, holes_txt: txt, native_png, holes_png, summary })
+}
+
+fn queue_order(ends: &[QueueEnd]) -> String {
+    ends.iter().map(|e| e.name.clone()).collect::<Vec<_>>().join(" ")
+}
+
+fn tally_text(t: &sched::Tally) -> String {
+    let mut parts = Vec::new();
+    if t.done > 0 {
+        parts.push(format!("done {}", t.done));
+    }
+    for (n, c) in &t.skipped {
+        parts.push(format!("{n} {c}"));
+    }
+    if parts.is_empty() { "none".to_string() } else { parts.join(", ") }
+}

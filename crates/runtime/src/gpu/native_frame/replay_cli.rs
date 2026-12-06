@@ -6,10 +6,13 @@
 //! ```
 //!
 //! `--native-replay` reads an NFSAVE1 or NFSAVE2 save (`file_host.rs`) and runs the native reader over each frame's
-//! `cmd-<i>.nftrace` on the file host, with Vulkan up headless (`vk::init`, no window). It writes to the out folder
-//! (default `native-replay-out` in the current folder) `replay-<i>.txt` (the reader's rows, its stops, the hole
-//! list and the timing) and `native-<i>.png` (an offscreen image of the display size in meta.txt; until native
-//! draws, that is the native clear, which is the right picture for now). With `--loop n` the frame is read again n
+//! `cmd-<i>.nftrace` on the file host, then issues the frame on the device (`issue`): the arena of the saved
+//! blocks, the deterministic walk over every queue, the final copy of the display buffer. It writes to the out folder
+//! (default `native-replay-out` in the current folder) `replay-<i>.txt` (the reader's rows, its stops, the save's hole
+//! list and the timing), `holes-<i>.txt` (every hole native named, one per line) and, when the save names a display,
+//! `native-<i>.png` (the display buffer read back and converted by its format word) and `holes-<i>.png` (the hole areas
+//! on the display). The latest picture and the one before (`.prev.png`) are kept. Vulkan is up headless (`vk::init`, no
+//! window). With `--loop n` the frame is read again n
 //! times more and the CPU time per run (reset, placing the commands, reading and issuing; no Vulkan, no PNG) is
 //! reported as min, median and max: the speed floor, with everything warm. Nothing outside the out folder is
 //! written; the save is only read. Exit: 0 done, 2 a save, usage or Vulkan error.
@@ -19,7 +22,7 @@
 //! 2 not comparable. It is the only automatic check: native against the last accepted native picture.
 
 use super::file_host::{FileHost, Save};
-use super::offscreen::Offscreen;
+use super::issue::{self, sched::Consumers};
 use super::trace;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -161,6 +164,18 @@ pub fn run_frame(host: &Arc<FileHost>, i: usize, loops: usize) -> Result<FrameRu
     Ok(FrameRun { text, holes: holes.len() + regs_hole as usize, loop_ms })
 }
 
+/// Moves an existing picture to `<name>.prev.png` (replacing an older one): the latest picture and the one before stay.
+fn keep_previous(p: &Path) -> std::io::Result<()> {
+    if !p.exists() {
+        return Ok(());
+    }
+    let prev = p.with_extension("prev.png");
+    if prev.exists() {
+        std::fs::remove_file(&prev)?;
+    }
+    std::fs::rename(p, prev)
+}
+
 /// The command line's run. Returns the exit code.
 pub fn replay_main(args: &[String]) -> i32 {
     let a = match parse_replay_args(args) {
@@ -191,11 +206,14 @@ fn replay(a: &ReplayArgs) -> Result<(), String> {
     std::fs::create_dir_all(&a.out).map_err(|e| format!("{}: {e}", a.out.display()))?;
     crate::gpu::vk::init().map_err(|e| format!("Vulkan: {e}"))?;
     let host = Arc::new(FileHost::new(save.clone(), frames[0])?);
-    let mut shot: Option<Offscreen> = None;
     for &i in &frames {
         let run = run_frame(&host, i, a.loops)?;
+        // Native issues the frame on the device: the arena, the walk, the final copy (`issue`).
+        let native = issue::run(&host, i, Consumers::not_drawn_yet()).map_err(|e| format!("frame {i}: native issue: {e}"))?;
         let txt = a.out.join(format!("replay-{i}.txt"));
-        std::fs::write(&txt, &run.text).map_err(|e| format!("{}: {e}", txt.display()))?;
+        std::fs::write(&txt, format!("{}{}\n", run.text, native.summary)).map_err(|e| format!("{}: {e}", txt.display()))?;
+        let holes_txt = a.out.join(format!("holes-{i}.txt"));
+        std::fs::write(&holes_txt, &native.holes_txt).map_err(|e| format!("{}: {e}", holes_txt.display()))?;
         if a.census {
             let c = super::census::run(&save, &host, i, a.a7.as_deref())?;
             let (rows, groups) = (a.out.join(format!("census-{i}.txt")), a.out.join(format!("census-{i}-groups.txt")));
@@ -203,19 +221,19 @@ fn replay(a: &ReplayArgs) -> Result<(), String> {
             std::fs::write(&groups, &c.groups).map_err(|e| format!("{}: {e}", groups.display()))?;
             println!("frame {i}: census wrote {} and {}", rows.display(), groups.display());
         }
-        let Some(d) = save.meta.display[i] else {
-            println!("frame {i}: holes {}; no native picture: the save names no display for this frame; wrote {}", run.holes, txt.display());
+        let (Some(png), Some(holes_png)) = (&native.native_png, &native.holes_png) else {
+            println!("frame {i}: {}; no native picture: the save names no display for this frame; wrote {} and {}", native.summary, txt.display(), holes_txt.display());
             continue;
         };
-        if shot.as_ref().is_none_or(|s| (s.width, s.height) != (d.width, d.height)) {
-            shot = None;
-            shot = Some(Offscreen::new(d.width, d.height).map_err(|e| format!("frame {i}: offscreen image: {e}"))?);
+        let (png_path, holes_png_path) = (a.out.join(format!("native-{i}.png")), a.out.join(format!("holes-{i}.png")));
+        // Only the latest picture and the one before are kept.
+        for p in [&png_path, &holes_png_path] {
+            keep_previous(p).map_err(|e| format!("{}: {e}", p.display()))?;
         }
-        let rgba = shot.as_mut().unwrap().clear_and_read(save.meta.flip[i]).map_err(|e| format!("frame {i}: {e}"))?;
-        let png = a.out.join(format!("native-{i}.png"));
-        std::fs::write(&png, crate::gpu::png::encode(d.width, d.height, &rgba)).map_err(|e| format!("{}: {e}", png.display()))?;
+        std::fs::write(&png_path, png).map_err(|e| format!("{}: {e}", png_path.display()))?;
+        std::fs::write(&holes_png_path, holes_png).map_err(|e| format!("{}: {e}", holes_png_path.display()))?;
         let timing = stats(&run.loop_ms).map_or(String::new(), |(lo, mid, hi)| format!(" cpu_ms min={lo:.3} median={mid:.3} max={hi:.3}"));
-        println!("frame {i}: holes {}{timing}; wrote {} and {}", run.holes, txt.display(), png.display());
+        println!("frame {i}: {}{timing}; wrote {}, {}, {} and {}", native.summary, txt.display(), holes_txt.display(), png_path.display(), holes_png_path.display());
     }
     Ok(())
 }

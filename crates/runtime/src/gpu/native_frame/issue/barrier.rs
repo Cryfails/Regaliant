@@ -1,0 +1,521 @@
+//! Lane A: the recorder (the seam's [`Recorder`]): one command buffer on the device's queue, the frame's work in walk
+//! order, with the barriers between a writer and a later reader (or writer) of the same range or image.
+//!
+//! Simple and correct first (M1-PLAN section 1, step 3): a hazard on any buffer range puts one global memory barrier
+//! (all commands to all commands) and forgets every range recorded before it, so the cost is one barrier per hazard,
+//! never one per use. An image keeps its layout and its last use: a change of layout, a read after a write, or a write
+//! after a use puts an image barrier. Nothing is recorded in a way the later work could see differently from the
+//! walk's order: the walk's order is the order on the card.
+
+use super::arena::Written;
+use super::seam::{BufRef, Recorder, Use};
+use crate::gpu::vk::ctx;
+use ash::vk;
+use ash::vk::Handle;
+use std::collections::HashMap;
+use std::sync::Arc;
+
+// ---------------------------------------------------------------------------------------------
+// Hazards (pure)
+// ---------------------------------------------------------------------------------------------
+
+/// A buffer range: (buffer handle, start, end).
+type Span = (u64, u64, u64);
+
+fn meet(a: &Span, b: &Span) -> bool {
+    a.0 == b.0 && a.1 < b.2 && b.1 < a.2
+}
+
+/// Whether a use writes what it touches.
+pub fn writes(u: Use) -> bool {
+    matches!(u, Use::Write | Use::Color | Use::Depth { write: true } | Use::TransferDst)
+}
+
+/// The buffer ranges used since the last barrier.
+#[derive(Default, Debug)]
+pub struct Hazards {
+    wrote: Vec<Span>,
+    read: Vec<Span>,
+    /// Barriers asked for so far.
+    pub barriers: u64,
+}
+
+impl Hazards {
+    /// Notes a use; true when a barrier must come before it (an earlier write meets this use, or an earlier read meets
+    /// this write). The barrier clears everything noted before it.
+    pub fn note(&mut self, buffer: u64, start: u64, end: u64, u: Use) -> bool {
+        let s = (buffer, start, end);
+        let w = writes(u);
+        let hazard = self.wrote.iter().any(|x| meet(x, &s)) || (w && self.read.iter().any(|x| meet(x, &s)));
+        if hazard {
+            self.wrote.clear();
+            self.read.clear();
+            self.barriers += 1;
+        }
+        let list = if w { &mut self.wrote } else { &mut self.read };
+        // (A repeated use of the same range is kept once.)
+        if !list.contains(&s) {
+            list.push(s);
+        }
+        hazard
+    }
+
+    /// A barrier recorded for another reason (a new command buffer after a submit): nothing before it counts.
+    pub fn reset(&mut self) {
+        self.wrote.clear();
+        self.read.clear();
+    }
+}
+
+/// One image's state: its layout and what last used it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ImgState {
+    pub layout: vk::ImageLayout,
+    pub last: Option<Use>,
+}
+
+/// The layout a use needs.
+pub fn layout_of(u: Use) -> vk::ImageLayout {
+    match u {
+        Use::Read => vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+        Use::Write | Use::Indirect => vk::ImageLayout::GENERAL,
+        Use::Color => vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+        Use::Depth { write: true } => vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+        Use::Depth { write: false } => vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL,
+        Use::TransferSrc => vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+        Use::TransferDst => vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+    }
+}
+
+/// What a use of an image needs before it: the layout change (old, new) and whether memory must be made visible.
+/// None: nothing (the same layout, a read after a read, or the first use of a new image in its layout needs only the
+/// transition from UNDEFINED, which is a change of layout).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ImgStep {
+    pub old: vk::ImageLayout,
+    pub new: vk::ImageLayout,
+    /// An earlier write must be visible to this use.
+    pub after_write: bool,
+}
+
+/// The step an image takes for use `u`, and its state after it.
+pub fn image_step(state: Option<ImgState>, u: Use) -> (Option<ImgStep>, ImgState) {
+    let new = layout_of(u);
+    let st = state.unwrap_or(ImgState { layout: vk::ImageLayout::UNDEFINED, last: None });
+    let after = ImgState { layout: new, last: Some(u) };
+    let after_write = st.last.is_some_and(writes);
+    // A target used as a target again (the next draw's pass): the rendering order is the walk's, no barrier in between.
+    let same_target = st.layout == new && matches!((st.last, u), (Some(Use::Color), Use::Color) | (Some(Use::Depth { write: true }), Use::Depth { write: true }));
+    let hazard = st.last.is_some() && (after_write || writes(u));
+    let step = if st.layout != new || (hazard && !same_target) { Some(ImgStep { old: st.layout, new, after_write }) } else { None };
+    (step, after)
+}
+
+// ---------------------------------------------------------------------------------------------
+// The recorder on the device
+// ---------------------------------------------------------------------------------------------
+
+pub struct VkRecorder {
+    pool: vk::CommandPool,
+    cmd: vk::CommandBuffer,
+    fence: vk::Fence,
+    open: bool,
+    /// A command buffer was submitted before this one: its first command is a barrier.
+    submitted: bool,
+    hazards: Hazards,
+    images: HashMap<vk::Image, ImgState>,
+    /// (buffer, guest base, length) of each arena run.
+    runs: Vec<(vk::Buffer, u64, u64)>,
+    written: Arc<Written>,
+    staging: Option<(vk::Buffer, vk::DeviceMemory, *mut u8, u64)>,
+    /// Submits made (a read back, the final copy).
+    pub submits: u64,
+}
+
+// SAFETY: the mapped pointer is the recorder's own staging memory; the walk is the only user.
+unsafe impl Send for VkRecorder {}
+
+impl VkRecorder {
+    pub fn new(runs: Vec<(vk::Buffer, u64, u64)>, written: Arc<Written>) -> Result<VkRecorder, String> {
+        let c = ctx();
+        unsafe {
+            let pool = c
+                .device
+                .create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(c.queue_family).flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER), None)
+                .map_err(|e| format!("recorder command pool: {e}"))?;
+            let cmd = match c.device.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(pool).command_buffer_count(1)) {
+                Ok(v) => v[0],
+                Err(e) => {
+                    c.device.destroy_command_pool(pool, None);
+                    return Err(format!("recorder command buffer: {e}"));
+                }
+            };
+            let fence = match c.device.create_fence(&vk::FenceCreateInfo::default(), None) {
+                Ok(f) => f,
+                Err(e) => {
+                    c.device.destroy_command_pool(pool, None);
+                    return Err(format!("recorder fence: {e}"));
+                }
+            };
+            Ok(VkRecorder { pool, cmd, fence, open: false, submitted: false, hazards: Hazards::default(), images: HashMap::new(), runs, written, staging: None, submits: 0 })
+        }
+    }
+
+    /// The guest range of a buffer range of an arena run (None: not an arena buffer).
+    fn guest_of(&self, b: &BufRef) -> Option<(u64, u64)> {
+        let &(_, base, len) = self.runs.iter().find(|r| r.0 == b.buffer)?;
+        let end = b.offset.checked_add(b.len)?;
+        (end <= len).then_some((base + b.offset, base + end))
+    }
+
+    fn begin(&mut self) {
+        if self.open {
+            return;
+        }
+        let c = ctx();
+        unsafe {
+            c.device.begin_command_buffer(self.cmd, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)).expect("vkBeginCommandBuffer");
+        }
+        self.open = true;
+        if self.submitted {
+            // The earlier submission's writes are visible to this one.
+            self.memory_barrier();
+            self.hazards.reset();
+        }
+    }
+
+    fn memory_barrier(&self) {
+        let c = ctx();
+        let mb = [vk::MemoryBarrier2::default()
+            .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+            .src_access_mask(vk::AccessFlags2::MEMORY_WRITE)
+            .dst_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+            .dst_access_mask(vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE)];
+        unsafe { c.device.cmd_pipeline_barrier2(self.cmd, &vk::DependencyInfo::default().memory_barriers(&mb)) };
+    }
+
+    /// Submits everything recorded and waits for it.
+    pub fn submit_wait(&mut self) -> Result<(), &'static str> {
+        self.begin();
+        let c = ctx();
+        unsafe {
+            if let Err(e) = c.device.end_command_buffer(self.cmd) {
+                crate::error!("native issue: vkEndCommandBuffer: {e}");
+                return Err("vk_end_failed");
+            }
+            self.open = false;
+            if let Err(e) = c.device.reset_fences(&[self.fence]) {
+                crate::error!("native issue: vkResetFences: {e}");
+                return Err("vk_submit_failed");
+            }
+            if let Err(e) = c.submit(self.cmd, &[], &[], self.fence) {
+                crate::error!("native issue: submit: {e}");
+                return Err("vk_submit_failed");
+            }
+            self.submits += 1;
+            self.submitted = true;
+            if let Err(e) = c.device.wait_for_fences(&[self.fence], true, 120_000_000_000) {
+                crate::error!("native issue: the frame's work did not finish in 120 s: {e}");
+                return Err("vk_wait_failed");
+            }
+            if let Err(e) = c.device.reset_command_buffer(self.cmd, vk::CommandBufferResetFlags::empty()) {
+                crate::error!("native issue: vkResetCommandBuffer: {e}");
+                return Err("vk_submit_failed");
+            }
+        }
+        Ok(())
+    }
+
+    fn staging(&mut self, bytes: u64) -> Result<(vk::Buffer, *mut u8), &'static str> {
+        if let Some((b, _, p, n)) = self.staging {
+            if n >= bytes {
+                return Ok((b, p));
+            }
+        }
+        self.free_staging();
+        let n = bytes.next_power_of_two().max(1 << 16);
+        match ctx().host_buffer(n, vk::BufferUsageFlags::TRANSFER_DST | vk::BufferUsageFlags::TRANSFER_SRC) {
+            Ok((b, m, p)) => {
+                self.staging = Some((b, m, p, n));
+                Ok((b, p))
+            }
+            Err(e) => {
+                crate::error!("native issue: staging buffer of {n} bytes: {e}");
+                Err("vk_alloc_failed")
+            }
+        }
+    }
+
+    fn free_staging(&mut self) {
+        if let Some((b, m, _, _)) = self.staging.take() {
+            let c = ctx();
+            unsafe {
+                c.device.destroy_buffer(b, None);
+                c.device.free_memory(m, None);
+            }
+        }
+    }
+
+    /// Copies an image's `aspect` (mip 0, layer 0) of the given size to the CPU: `bytes` bytes, row after row. The
+    /// image is moved to the transfer-source layout and everything recorded so far is submitted.
+    pub fn read_image(&mut self, image: vk::Image, aspect: vk::ImageAspectFlags, extent: vk::Extent3D, bytes: u64) -> Result<Vec<u8>, &'static str> {
+        self.image_use(image, aspect, Use::TransferSrc);
+        let (buf, ptr) = self.staging(bytes)?;
+        let cmd = self.cmd();
+        let region = vk::BufferImageCopy::default()
+            .image_subresource(vk::ImageSubresourceLayers { aspect_mask: aspect, mip_level: 0, base_array_layer: 0, layer_count: 1 })
+            .image_extent(extent);
+        let c = ctx();
+        unsafe {
+            c.device.cmd_copy_image_to_buffer(cmd, image, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, buf, &[region]);
+        }
+        self.to_host();
+        self.submit_wait()?;
+        let mut out = vec![0u8; bytes as usize];
+        unsafe { std::ptr::copy_nonoverlapping(ptr, out.as_mut_ptr(), bytes as usize) };
+        Ok(out)
+    }
+
+    fn to_host(&mut self) {
+        let c = ctx();
+        let mb = [vk::MemoryBarrier2::default()
+            .src_stage_mask(vk::PipelineStageFlags2::ALL_TRANSFER)
+            .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+            .dst_stage_mask(vk::PipelineStageFlags2::HOST)
+            .dst_access_mask(vk::AccessFlags2::HOST_READ)];
+        unsafe { c.device.cmd_pipeline_barrier2(self.cmd, &vk::DependencyInfo::default().memory_barriers(&mb)) };
+    }
+
+    /// Barriers asked for since the start (hazards on buffer ranges).
+    pub fn buffer_barriers(&self) -> u64 {
+        self.hazards.barriers
+    }
+}
+
+impl Drop for VkRecorder {
+    fn drop(&mut self) {
+        self.free_staging();
+        let c = ctx();
+        unsafe {
+            c.device.device_wait_idle().ok();
+            c.device.destroy_fence(self.fence, None);
+            c.device.destroy_command_pool(self.pool, None);
+        }
+    }
+}
+
+/// The offset and size of a CP op must be dword aligned (vkCmdUpdateBuffer, vkCmdCopyBuffer, vkCmdFillBuffer).
+const CP_UNALIGNED: &str = "cp_unaligned";
+
+impl Recorder for VkRecorder {
+    fn cmd(&mut self) -> vk::CommandBuffer {
+        self.begin();
+        self.cmd
+    }
+
+    fn buffer_use(&mut self, b: BufRef, u: Use) {
+        self.begin();
+        let handle = b.buffer.as_raw();
+        if self.hazards.note(handle, b.offset, b.offset + b.len, u) {
+            self.memory_barrier();
+        }
+        // Shader and draw writes make the CPU view of the guest range stale.
+        if matches!(u, Use::Write) {
+            if let Some((s, e)) = self.guest_of(&b) {
+                self.written.add(s, e);
+            }
+        }
+    }
+
+    fn image_use(&mut self, image: vk::Image, aspect: vk::ImageAspectFlags, u: Use) {
+        self.begin();
+        let (step, after) = image_step(self.images.get(&image).copied(), u);
+        self.images.insert(image, after);
+        let Some(s) = step else { return };
+        let c = ctx();
+        let (src_access, src_stage) = if s.after_write { (vk::AccessFlags2::MEMORY_WRITE, vk::PipelineStageFlags2::ALL_COMMANDS) } else { (vk::AccessFlags2::empty(), vk::PipelineStageFlags2::ALL_COMMANDS) };
+        let ib = [vk::ImageMemoryBarrier2::default()
+            .src_stage_mask(src_stage)
+            .src_access_mask(src_access)
+            .dst_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+            .dst_access_mask(vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE)
+            .old_layout(s.old)
+            .new_layout(s.new)
+            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .image(image)
+            .subresource_range(vk::ImageSubresourceRange { aspect_mask: aspect, base_mip_level: 0, level_count: vk::REMAINING_MIP_LEVELS, base_array_layer: 0, layer_count: vk::REMAINING_ARRAY_LAYERS })];
+        unsafe { c.device.cmd_pipeline_barrier2(self.cmd, &vk::DependencyInfo::default().image_memory_barriers(&ib)) };
+    }
+
+    fn cp_write(&mut self, dst: BufRef, words: &[u32]) -> Result<(), &'static str> {
+        if words.is_empty() {
+            return Ok(());
+        }
+        if dst.offset % 4 != 0 || dst.len != 4 * words.len() as u64 {
+            return Err(CP_UNALIGNED);
+        }
+        self.buffer_use(dst, Use::TransferDst);
+        let c = ctx();
+        let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        for (k, chunk) in bytes.chunks(65536).enumerate() {
+            unsafe { c.device.cmd_update_buffer(self.cmd, dst.buffer, dst.offset + 65536 * k as u64, chunk) };
+        }
+        Ok(())
+    }
+
+    fn cp_copy(&mut self, src: BufRef, dst: BufRef) -> Result<(), &'static str> {
+        if src.len != dst.len || src.len == 0 {
+            return Err("cp_copy_length");
+        }
+        if src.offset % 4 != 0 || dst.offset % 4 != 0 || src.len % 4 != 0 {
+            return Err(CP_UNALIGNED);
+        }
+        if src.buffer == dst.buffer && src.offset < dst.offset + dst.len && dst.offset < src.offset + src.len {
+            // vkCmdCopyBuffer does not allow overlapping regions; a CP copy of overlapping ranges is not done yet.
+            return Err("cp_copy_overlap");
+        }
+        self.buffer_use(src, Use::TransferSrc);
+        self.buffer_use(dst, Use::TransferDst);
+        let c = ctx();
+        unsafe { c.device.cmd_copy_buffer(self.cmd, src.buffer, dst.buffer, &[vk::BufferCopy { src_offset: src.offset, dst_offset: dst.offset, size: src.len }]) };
+        Ok(())
+    }
+
+    fn cp_fill(&mut self, dst: BufRef, value: u32) -> Result<(), &'static str> {
+        if dst.len == 0 {
+            return Ok(());
+        }
+        if dst.offset % 4 != 0 || dst.len % 4 != 0 {
+            return Err(CP_UNALIGNED);
+        }
+        self.buffer_use(dst, Use::TransferDst);
+        let c = ctx();
+        unsafe { c.device.cmd_fill_buffer(self.cmd, dst.buffer, dst.offset, dst.len, value) };
+        Ok(())
+    }
+
+    fn read_back(&mut self, src: BufRef, out: &mut [u8]) -> Result<(), &'static str> {
+        if out.len() as u64 != src.len {
+            return Err("read_back_length");
+        }
+        if src.len == 0 {
+            return Ok(());
+        }
+        self.buffer_use(src, Use::TransferSrc);
+        let (buf, ptr) = self.staging(src.len)?;
+        let c = ctx();
+        unsafe { c.device.cmd_copy_buffer(self.cmd, src.buffer, buf, &[vk::BufferCopy { src_offset: src.offset, dst_offset: 0, size: src.len }]) };
+        self.to_host();
+        self.submit_wait()?;
+        unsafe { std::ptr::copy_nonoverlapping(ptr, out.as_mut_ptr(), out.len()) };
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_read_after_a_write_of_the_same_range_needs_a_barrier_and_forgets_what_came_before() {
+        let mut h = Hazards::default();
+        assert!(!h.note(1, 0, 64, Use::Write), "the first use");
+        assert!(!h.note(1, 64, 128, Use::Read), "a read of another range of the same buffer");
+        assert!(!h.note(2, 0, 64, Use::Read), "another buffer");
+        assert!(h.note(1, 32, 96, Use::Read), "overlaps the earlier write");
+        // The barrier cleared the lists: reading the same range again is free, and so is a write elsewhere.
+        assert!(!h.note(1, 32, 96, Use::Read));
+        assert!(!h.note(1, 0, 64, Use::Read), "the write was before the barrier");
+        assert_eq!(h.barriers, 1);
+    }
+
+    #[test]
+    fn a_write_after_a_read_needs_a_barrier_two_writes_too() {
+        let mut h = Hazards::default();
+        assert!(!h.note(7, 0, 16, Use::Read));
+        assert!(h.note(7, 8, 24, Use::TransferDst), "write after read");
+        assert!(h.note(7, 8, 24, Use::Write), "write after write");
+        assert!(!h.note(7, 100, 116, Use::Indirect), "indirect arguments are reads of another range");
+        assert!(h.note(7, 8, 24, Use::Color), "a colour target is a write");
+        assert_eq!(h.barriers, 3);
+        h.reset();
+        assert!(!h.note(7, 8, 24, Use::Read), "a reset forgets all");
+    }
+
+    #[test]
+    fn layouts_by_use() {
+        assert_eq!(layout_of(Use::Read), vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
+        assert_eq!(layout_of(Use::Write), vk::ImageLayout::GENERAL);
+        assert_eq!(layout_of(Use::Depth { write: false }), vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL);
+        assert_eq!(layout_of(Use::TransferDst), vk::ImageLayout::TRANSFER_DST_OPTIMAL);
+    }
+
+    #[test]
+    fn an_image_changes_layout_and_waits_for_a_write_only_when_it_must() {
+        // First use as a transfer destination: the move out of UNDEFINED, no earlier write to wait for.
+        let (s, st) = image_step(None, Use::TransferDst);
+        assert_eq!(s, Some(ImgStep { old: vk::ImageLayout::UNDEFINED, new: vk::ImageLayout::TRANSFER_DST_OPTIMAL, after_write: false }));
+        // Then sampled: the upload is a write the read waits for.
+        let (s, st) = image_step(Some(st), Use::Read);
+        assert_eq!(s, Some(ImgStep { old: vk::ImageLayout::TRANSFER_DST_OPTIMAL, new: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL, after_write: true }));
+        // Sampled again: nothing.
+        let (s, st) = image_step(Some(st), Use::Read);
+        assert_eq!(s, None);
+        // A storage write after reads: layout change, no write to see.
+        let (s, st) = image_step(Some(st), Use::Write);
+        assert_eq!(s, Some(ImgStep { old: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL, new: vk::ImageLayout::GENERAL, after_write: false }));
+        // A second storage write in the same layout still waits for the first.
+        let (s, st) = image_step(Some(st), Use::Write);
+        assert_eq!(s, Some(ImgStep { old: vk::ImageLayout::GENERAL, new: vk::ImageLayout::GENERAL, after_write: true }));
+        // Storage write then colour target: a layout change that waits.
+        let (s, _) = image_step(Some(st), Use::Color);
+        assert_eq!(s.map(|x| x.after_write), Some(true));
+    }
+
+    #[test]
+    fn a_target_used_as_a_target_again_needs_no_barrier() {
+        let (_, st) = image_step(None, Use::Color);
+        let (s, st) = image_step(Some(st), Use::Color);
+        assert_eq!(s, None, "the next draw's pass on the same target");
+        let (s, _) = image_step(Some(st), Use::Read);
+        assert_eq!(s.map(|x| (x.old, x.new, x.after_write)), Some((vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL, true)));
+        let (_, d) = image_step(None, Use::Depth { write: true });
+        let (s, _) = image_step(Some(d), Use::Depth { write: false });
+        assert_eq!(s.map(|x| x.after_write), Some(true), "a depth test after depth writes");
+    }
+
+    /// Not a check of the suite (needs a device): `cargo test ... recorder_on_the_device -- --ignored`. CP writes, a
+    /// fill and a copy are recorded, read back, and a second read back after more writes sees them (two submits).
+    #[test]
+    #[ignore]
+    fn recorder_on_the_device() {
+        crate::gpu::vk::init().unwrap();
+        let c = ctx();
+        let usage = vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST;
+        let (buf, mem) = c.device_buffer(4096, usage).unwrap();
+        let written = Arc::new(Written::default());
+        let mut r = VkRecorder::new(vec![(buf, 0x1000_0000, 4096)], written.clone()).unwrap();
+        let at = |off, len| BufRef { buffer: buf, offset: off, len };
+        r.cp_fill(at(0, 64), 0xAAAA_5555).unwrap();
+        r.cp_write(at(8, 8), &[1, 2]).unwrap();
+        r.cp_copy(at(0, 16), at(256, 16)).unwrap();
+        r.buffer_use(at(512, 16), Use::Write);
+        assert!(written.overlaps(0x1000_0200, 0x1000_0210), "a shader write is noted in guest addresses");
+        let mut out = [0u8; 16];
+        r.read_back(at(256, 16), &mut out).unwrap();
+        let w: Vec<u32> = out.chunks(4).map(|b| u32::from_le_bytes(b.try_into().unwrap())).collect();
+        assert_eq!(w, vec![0xAAAA_5555, 0xAAAA_5555, 1, 2], "the copy waits for the writes before it");
+        r.cp_write(at(8, 4), &[7]).unwrap();
+        let mut one = [0u8; 4];
+        r.read_back(at(8, 4), &mut one).unwrap();
+        assert_eq!(u32::from_le_bytes(one), 7);
+        assert_eq!(r.cp_copy(at(0, 32), at(16, 32)), Err("cp_copy_overlap"));
+        assert_eq!(r.submits, 2);
+        drop(r);
+        unsafe {
+            c.device.destroy_buffer(buf, None);
+            c.device.free_memory(mem, None);
+        }
+    }
+}

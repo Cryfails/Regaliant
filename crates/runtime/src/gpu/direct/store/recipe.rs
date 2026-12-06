@@ -461,7 +461,8 @@ pub(super) fn validate_with(rows: &[RecipeRow], spec: &Spec, record: &StageRecor
     if expected.next().is_some() { return Err(LAYOUT); }
     if resources.len() != writes.len() { return Err(WRITE_BITS); }
     if remaining_words != 0 || users != head.b || dst != sgpr.c
-        || head.c != dst + 2 + tr::ADDR_HEADER_DWORDS + tr::ADDR_INFO_DWORDS * resources.len() as u32
+        || head.c != dst + 2 + tr::IMAGE_TABLE_LEN * resources.iter().filter(|k| **k == TABLE).count() as u32
+            + tr::ADDR_HEADER_DWORDS + tr::ADDR_INFO_DWORDS * resources.len() as u32
     {
         return Err(INVALID);
     }

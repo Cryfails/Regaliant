@@ -3550,6 +3550,8 @@ pub mod lockstat;
 pub mod exec;
 #[cfg(test)]
 mod sampler_probe;
+#[cfg(test)]
+mod rl_probe;
 mod gfx_key;
 
 /// Whether a GPU import may cover guest [base, base+len) (`exec`).

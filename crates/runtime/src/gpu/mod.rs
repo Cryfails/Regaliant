@@ -3554,6 +3554,8 @@ pub mod exec;
 mod sampler_probe;
 #[cfg(test)]
 mod depth_ro_probe;
+#[cfg(test)]
+mod lane_probe;
 mod gfx_key;
 
 /// Whether a GPU import may cover guest [base, base+len) (`exec`).

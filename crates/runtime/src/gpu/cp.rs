@@ -10090,9 +10090,14 @@ impl Cp {
         self.before_fetch(addr, 4 * size as u64);
         let mut f = Fetched::new(addr, size);
         f.checked = MARKED;
-        if super::replay::fetch_recording() && !f.words.is_empty() {
-            // (The saved-frame tool: the command words as this fetch took them.)
-            super::replay::note_fetch(addr, &f.words);
+        if super::replay::fetch_recording() {
+            // (The saved-frame tool: the command words as this fetch took them; a buffer over `FETCH_DWORDS` is read live, so
+            // the words as of now.)
+            if !f.words.is_empty() {
+                super::replay::note_fetch(addr, &f.words);
+            } else if size > 0 && valid(addr, 4 * size as u64) {
+                super::replay::note_fetch_live(addr, size);
+            }
         }
         if cb_census_on() {
             self.cb_note(addr, size);
@@ -14401,6 +14406,29 @@ impl Cp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A command buffer over `FETCH_DWORDS` is read live by the CP, so the saved-frame tool notes its words when the CP
+    /// begins it (`note_fetch_live`); a small one is noted as copied. With no tool armed nothing is noted.
+    #[test]
+    fn the_saved_frame_tool_notes_a_buffer_over_the_fetch_size() {
+        let _state = crate::mem::SAVE_STATE_TEST.lock();
+        crate::mem::np12_unarmed_fixture(|addr, _| {
+            let n = FETCH_DWORDS as usize + 100;
+            let words: Vec<u32> = (0..n as u32).map(|i| 0xC000_0000 | i).collect();
+            unsafe { std::ptr::copy_nonoverlapping(words.as_ptr(), addr as *mut u32, n) };
+            super::super::replay::set_fetching_for_test(false);
+            super::super::replay::note_fetch_live(addr, n as u32);
+            assert_eq!(super::super::replay::fetched_len(), 0, "no tool armed: nothing noted");
+            super::super::replay::set_fetching_for_test(true);
+            super::super::replay::note_fetch_live(addr, n as u32);
+            assert_eq!(super::super::replay::fetched_words_for_test(addr), Some(words), "all the buffer's words, past the fetch size");
+            super::super::replay::set_fetching_for_test(false);
+        });
+        // The run's fetch calls it where the copy was left out (a buffer over the size), and the copy's note stays.
+        let src = include_str!("cp.rs");
+        let (live, copied) = (["super::replay::note_fetch_", "live(addr, size);"].concat(), ["super::replay::note_fetch(", "addr, &f.words);"].concat());
+        assert!(src.contains(&live) && src.contains(&copied));
+    }
 
     // ---- the CP's stop at a pending Spot bind (round 15) ----
 

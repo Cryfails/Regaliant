@@ -34,7 +34,7 @@ pub(crate) use witness::record_shader_origin;
 pub(crate) use readers::proof::{active as shader_proof_epoch, programmed as record_programmed_shader};
 mod predict;
 pub(crate) mod readers;
-mod tables;
+pub(in crate::gpu) mod tables;
 pub(super) mod price;
 pub(super) mod rank;
 mod runs;

@@ -1,0 +1,421 @@
+//! M1 lane B: the colour and depth targets of a draw, from the CB and DB registers.
+//!
+//! Pure decoding, no device: which colour slots a draw writes, which depth and stencil aspects it tests or writes,
+//! the formats (the native tables, `native_pass::tables`, which refuse what Vulkan cannot express), the pass identity
+//! (consecutive draws with an equal [`Targets`] share one rendering instance), and the render area. The surfaces
+//! themselves come from the seam's `ImageStore` (lane D); nothing here creates an image.
+//!
+//! Register addresses are the old core's, read from its draw path (`exec/draw.rs` `color_surface`, `depth_surface`,
+//! `gfx_key_ahead`): CB_COLORn_BASE 0x28C60 + 0x3C n, _INFO +0x10, _BASE_EXT 0x28E40 + 4 n, _ATTRIB2 0x28EC0 + 4 n
+//! (width and height), _ATTRIB3 0x28EE0 + 4 n (swizzle mode); DB_Z_INFO 0x28040, DB_STENCIL_INFO 0x28044,
+//! DB_DEPTH_SIZE_XY 0x2801C, DB_Z_READ_BASE 0x28048 (+ HI 0x28068), DB_STENCIL_READ_BASE 0x2804C (+ HI 0x2806C).
+
+#![allow(dead_code)]
+
+use super::regs::Regs;
+use crate::gpu::native_pass::direct::part::{DsFacts, DsRegs};
+use crate::gpu::native_pass::tables;
+use ash::vk;
+
+pub const MAX_COLOR: usize = 8;
+
+/// Refusal names of the target decode (stable: holes-<i>.txt is matched by them).
+pub mod refusal {
+    /// CB_COLOR_CONTROL.MODE is neither disabled nor normal (a metadata pass: eliminate, decompress, resolve).
+    pub const CB_MODE_UNSUPPORTED: &str = "cb_mode_unsupported";
+    /// A colour format, number type and swap pair the native table does not admit.
+    pub const COLOR_FORMAT_UNMAPPED: &str = "color_format_unmapped";
+    pub const DEPTH_FORMAT_UNMAPPED: &str = "depth_format_unmapped";
+    /// Two written colour slots name one surface (Vulkan has no defined result for one image in two attachments).
+    pub const COLOR_SLOTS_ALIAS: &str = "color_slots_alias";
+    /// More than one sample per pixel (PA_SC_AA_CONFIG.MSAA_NUM_SAMPLES).
+    pub const MSAA_UNSUPPORTED: &str = "msaa_unsupported";
+    /// The draw is a depth or stencil clear (DB_RENDER_CONTROL): native has no clear of a region yet.
+    pub const DEPTH_CLEAR_UNSUPPORTED: &str = "depth_clear_unsupported";
+    /// No colour slot is written and no depth or stencil aspect is tested.
+    pub const NO_TARGET: &str = "no_target";
+    /// The pixel stage exports the stencil test or op value (DB_SHADER_CONTROL bits 1 and 2) and stencil is tested.
+    pub const STENCIL_EXPORT_UNSUPPORTED: &str = "stencil_export_unsupported";
+    /// A render target larger than 16384 or of no size.
+    pub const TARGET_SIZE: &str = "target_size";
+}
+
+/// Context register by byte address (0x28000..).
+#[inline]
+pub fn ctx(regs: &Regs, a: u32) -> u32 {
+    a.checked_sub(0x28000).and_then(|o| regs.ctx.get((o / 4) as usize)).copied().unwrap_or(0)
+}
+
+/// What decides which colour slots a draw writes: CB_TARGET_MASK & CB_SHADER_MASK, SPI_SHADER_COL_FORMAT, and the
+/// pixel stage's MRT mask (`Output::mrt_mask`). The old core's rule (`gfx_key_ahead`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ColorSelect {
+    pub write_masks: u32,
+    pub col_format: u32,
+    pub mrt_mask: u32,
+}
+
+impl ColorSelect {
+    pub fn of(regs: &Regs, mrt_mask: u32) -> ColorSelect {
+        ColorSelect { write_masks: ctx(regs, 0x28238) & ctx(regs, 0x2823C), col_format: ctx(regs, 0x28714), mrt_mask }
+    }
+
+    /// The channels slot `i` writes (4 bits), 0: the slot is not drawn to.
+    pub fn mask(&self, i: usize) -> u8 {
+        if self.mrt_mask & (1 << i) == 0 || (self.col_format >> (4 * i)) & 0xF == 0 {
+            return 0;
+        }
+        ((self.write_masks >> (4 * i)) & 0xF) as u8
+    }
+}
+
+/// One colour attachment: what identifies its surface and what it is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ColorTarget {
+    pub slot: u8,
+    pub base: u64,
+    pub width: u32,
+    pub height: u32,
+    pub format: vk::Format,
+    /// CB_COLORn_ATTRIB3 swizzle mode (the surface identity, with the base).
+    pub sw_mode: u32,
+}
+
+/// The depth and stencil attachment.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DepthTarget {
+    pub base: u64,
+    /// 0 when the surface has no stencil plane.
+    pub stencil_base: u64,
+    pub width: u32,
+    pub height: u32,
+    pub format: vk::Format,
+    pub has_depth: bool,
+    pub has_stencil: bool,
+}
+
+/// The attachments of one draw. Equal values share a rendering instance (a pass group).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct Targets {
+    pub colors: [Option<ColorTarget>; MAX_COLOR],
+    pub depth: Option<DepthTarget>,
+}
+
+impl Targets {
+    /// Highest written slot + 1 (the colour attachment count of the rendering, interior holes included).
+    pub fn color_count(&self) -> usize {
+        self.colors.iter().rposition(Option::is_some).map_or(0, |i| i + 1)
+    }
+
+    /// The render area: the smallest attachment extent (all of a draw's attachments have the pass's size).
+    pub fn area(&self) -> Option<(u32, u32)> {
+        let sizes = self.colors.iter().flatten().map(|c| (c.width, c.height)).chain(self.depth.map(|d| (d.width, d.height)));
+        sizes.reduce(|a, b| (a.0.min(b.0), a.1.min(b.1)))
+    }
+
+    /// The guest base of the first surface (a hole's `Area::surface`).
+    pub fn first_base(&self) -> Option<u64> {
+        self.colors.iter().flatten().next().map(|c| c.base).or(self.depth.map(|d| d.base))
+    }
+}
+
+/// The depth and stencil registers of a draw as `DsRegs` takes them, for the bound format's aspects.
+pub(in crate::gpu) fn ds_regs(regs: &Regs, depth_aspect: bool, stencil_aspect: bool) -> DsRegs {
+    DsRegs {
+        depth_aspect,
+        stencil_aspect,
+        zinfo: ctx(regs, 0x28040),
+        dctl: ctx(regs, 0x28800),
+        db_render: ctx(regs, 0x28000),
+        sctl: ctx(regs, 0x2842C),
+        refm: ctx(regs, 0x28430),
+        refm_bf: ctx(regs, 0x28434),
+        shader_control: ctx(regs, 0x2880C),
+        export_tune: false,
+    }
+}
+
+/// The colour slots a draw writes. `Ok(all None)`: colour is disabled (CB_COLOR_CONTROL.MODE 0) or no slot is
+/// written.
+fn colors_of(regs: &Regs, sel: ColorSelect) -> Result<[Option<ColorTarget>; MAX_COLOR], &'static str> {
+    let mut out = [None; MAX_COLOR];
+    let cb_mode = (ctx(regs, 0x28808) >> 4) & 7;
+    if cb_mode > 1 {
+        return Err(refusal::CB_MODE_UNSUPPORTED);
+    }
+    if cb_mode == 0 {
+        return Ok(out);
+    }
+    for (i, slot) in out.iter_mut().enumerate() {
+        if sel.mask(i) == 0 {
+            continue;
+        }
+        let n = i as u32;
+        let info = ctx(regs, 0x28C70 + 0x3C * n);
+        let fmt = (info >> 2) & 0x1F;
+        if fmt == 0 {
+            continue;
+        }
+        let format = tables::color_format(fmt, (info >> 8) & 7, (info >> 11) & 3).map_err(|_| refusal::COLOR_FORMAT_UNMAPPED)?;
+        let a2 = ctx(regs, 0x28EC0 + 4 * n);
+        let a3 = ctx(regs, 0x28EE0 + 4 * n);
+        let (width, height) = (((a2 >> 14) & 0x3FFF) + 1, (a2 & 0x3FFF) + 1);
+        *slot = Some(ColorTarget {
+            slot: i as u8,
+            base: ((ctx(regs, 0x28C60 + 0x3C * n) as u64) << 8) | ((ctx(regs, 0x28E40 + 4 * n) as u64 & 0xFF) << 40),
+            width,
+            height,
+            format,
+            sw_mode: (a3 >> 14) & 0x1F,
+        });
+    }
+    // Two written slots on one surface: the hole `color_slots_alias`.
+    for i in 0..MAX_COLOR {
+        for j in i + 1..MAX_COLOR {
+            if let (Some(a), Some(b)) = (out[i], out[j]) {
+                if a.base == b.base {
+                    return Err(refusal::COLOR_SLOTS_ALIAS);
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// The depth and stencil surface, when the draw tests or writes one of its aspects.
+fn depth_of(regs: &Regs) -> Result<(Option<DepthTarget>, DsFacts), &'static str> {
+    let zinfo = ctx(regs, 0x28040);
+    let sinfo = ctx(regs, 0x28044);
+    let (zfmt, stencil) = (zinfo & 3, sinfo & 1 != 0);
+    if zfmt == 0 && !stencil {
+        // No depth surface bound: the facts of a draw with no aspect.
+        return Ok((None, ds_regs(regs, false, false).facts()));
+    }
+    let format = tables::depth_format(zfmt, stencil).map_err(|_| refusal::DEPTH_FORMAT_UNMAPPED)?;
+    let has_depth = zfmt != 0;
+    let facts = ds_regs(regs, has_depth, stencil).facts();
+    if facts.clear_z || facts.clear_s {
+        return Err(refusal::DEPTH_CLEAR_UNSUPPORTED);
+    }
+    if !(facts.z_test || facts.s_test || facts.z_write || facts.s_write) {
+        return Ok((None, facts));
+    }
+    if facts.s_test && ctx(regs, 0x2880C) & 6 != 0 {
+        return Err(refusal::STENCIL_EXPORT_UNSUPPORTED);
+    }
+    let size = ctx(regs, 0x2801C);
+    let stencil_base = ((ctx(regs, 0x2804C) as u64) << 8) | ((ctx(regs, 0x2806C) as u64 & 0xFF) << 40);
+    let base = if has_depth { ((ctx(regs, 0x28048) as u64) << 8) | ((ctx(regs, 0x28068) as u64 & 0xFF) << 40) } else { stencil_base };
+    Ok((
+        Some(DepthTarget {
+            base,
+            stencil_base: if stencil { stencil_base } else { 0 },
+            width: (size & 0x3FFF) + 1,
+            height: ((size >> 16) & 0x3FFF) + 1,
+            format,
+            has_depth,
+            has_stencil: stencil,
+        }),
+        facts,
+    ))
+}
+
+/// The attachments of a draw and its depth and stencil decision. Errors are hole names.
+pub(in crate::gpu) fn decode(regs: &Regs, sel: ColorSelect) -> Result<(Targets, DsFacts), &'static str> {
+    // MSAA: PA_SC_AA_CONFIG (0x28BE0) MSAA_NUM_SAMPLES in bits 2:0.
+    if ctx(regs, 0x28BE0) & 7 != 0 {
+        return Err(refusal::MSAA_UNSUPPORTED);
+    }
+    let colors = colors_of(regs, sel)?;
+    let (depth, facts) = depth_of(regs)?;
+    let t = Targets { colors, depth };
+    let Some((w, h)) = t.area() else { return Err(refusal::NO_TARGET) };
+    if w == 0 || h == 0 || w > 16384 || h > 16384 {
+        return Err(refusal::TARGET_SIZE);
+    }
+    Ok((t, facts))
+}
+
+/// The rendering attachments a begin needs: each colour slot's view (None: a hole in the instance), and the
+/// depth and stencil view with its aspects.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PassViews {
+    pub area: (u32, u32),
+    pub colors: Vec<Option<vk::ImageView>>,
+    pub depth: Option<(vk::ImageView, bool, bool)>,
+}
+
+/// The `VkRenderingAttachmentInfo` of an attachment: contents are loaded and stored (the surface holds the frame's
+/// work so far), layout GENERAL (the layout every use of a surface leaves it in, see `draw.rs`).
+pub fn attachment(view: Option<vk::ImageView>) -> vk::RenderingAttachmentInfo<'static> {
+    match view {
+        Some(v) => vk::RenderingAttachmentInfo::default()
+            .image_view(v)
+            .image_layout(vk::ImageLayout::GENERAL)
+            .load_op(vk::AttachmentLoadOp::LOAD)
+            .store_op(vk::AttachmentStoreOp::STORE),
+        None => vk::RenderingAttachmentInfo::default().image_view(vk::ImageView::null()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gpu::native_frame::regs::Space;
+
+    fn set(r: &mut Regs, a: u32, v: u32) {
+        r.set(Space::Ctx, (a - 0x28000) / 4, v);
+    }
+
+    /// RG16F colour 0 at 0x10d0980000, 3840x2160, mode 27, with the draw writing slot 0.
+    fn color0(r: &mut Regs) {
+        set(r, 0x28808, 0x00CC0010);
+        set(r, 0x28238, 0xF);
+        set(r, 0x2823C, 0xF);
+        set(r, 0x28714, 0x4);
+        set(r, 0x28C60, (0x10d0980000u64 >> 8) as u32);
+        set(r, 0x28E40, (0x10d0980000u64 >> 40) as u32);
+        set(r, 0x28C70, (5 << 2) | (7 << 8));
+        set(r, 0x28EC0, ((3840 - 1) << 14) | (2160 - 1));
+        set(r, 0x28EE0, 27 << 14);
+    }
+
+    fn sel(r: &Regs) -> ColorSelect {
+        ColorSelect::of(r, 1)
+    }
+
+    #[test]
+    fn a_written_colour_slot_decodes() {
+        let mut r = Regs::new();
+        color0(&mut r);
+        let (t, _) = decode(&r, sel(&r)).unwrap();
+        let c = t.colors[0].unwrap();
+        assert_eq!((c.base, c.width, c.height, c.sw_mode), (0x10d0980000, 3840, 2160, 27));
+        assert_eq!(c.format, vk::Format::R16G16_SFLOAT);
+        assert!(t.colors[1..].iter().all(Option::is_none));
+        assert_eq!((t.color_count(), t.area(), t.depth), (1, Some((3840, 2160)), None));
+        assert_eq!(t.first_base(), Some(0x10d0980000));
+    }
+
+    #[test]
+    fn the_old_cores_slot_rule_holds() {
+        let mut r = Regs::new();
+        color0(&mut r);
+        // The pixel stage exports no MRT 0: no slot.
+        assert_eq!(decode(&r, ColorSelect::of(&r, 0)), Err(refusal::NO_TARGET));
+        // SPI_SHADER_COL_FORMAT of slot 0 is zero: no slot.
+        set(&mut r, 0x28714, 0);
+        assert_eq!(decode(&r, sel(&r)), Err(refusal::NO_TARGET));
+        set(&mut r, 0x28714, 4);
+        // The target mask names no channel: no slot.
+        set(&mut r, 0x28238, 0);
+        assert_eq!(decode(&r, sel(&r)), Err(refusal::NO_TARGET));
+        set(&mut r, 0x28238, 0xF);
+        // Colour disabled by CB_COLOR_CONTROL.MODE 0.
+        set(&mut r, 0x28808, 0x00CC0000);
+        assert_eq!(decode(&r, sel(&r)), Err(refusal::NO_TARGET));
+        // A metadata mode is refused by name.
+        set(&mut r, 0x28808, 0x00CC0030);
+        assert_eq!(decode(&r, sel(&r)), Err(refusal::CB_MODE_UNSUPPORTED));
+    }
+
+    #[test]
+    fn interior_holes_keep_their_place_and_aliases_refuse() {
+        let mut r = Regs::new();
+        color0(&mut r);
+        // Slot 2 on another surface (R32_UINT, number type 4), slot 1 unwritten.
+        set(&mut r, 0x28238, 0xF0F);
+        set(&mut r, 0x2823C, 0xFFF);
+        set(&mut r, 0x28714, 0x404);
+        let n = 2u32;
+        set(&mut r, 0x28C60 + 0x3C * n, (0x10d9040000u64 >> 8) as u32);
+        set(&mut r, 0x28E40 + 4 * n, (0x10d9040000u64 >> 40) as u32);
+        set(&mut r, 0x28C70 + 0x3C * n, (4 << 2) | (4 << 8));
+        set(&mut r, 0x28EC0 + 4 * n, ((3840 - 1) << 14) | (2160 - 1));
+        let (t, _) = decode(&r, ColorSelect::of(&r, 0b101)).unwrap();
+        assert!(t.colors[1].is_none() && t.colors[0].is_some() && t.colors[2].is_some());
+        assert_eq!(t.color_count(), 3);
+        assert_eq!(t.colors[2].unwrap().format, vk::Format::R32_UINT);
+        // Slot 2 on slot 0's surface: refused.
+        set(&mut r, 0x28C60 + 0x3C * n, (0x10d0980000u64 >> 8) as u32);
+        set(&mut r, 0x28E40 + 4 * n, (0x10d0980000u64 >> 40) as u32);
+        assert_eq!(decode(&r, ColorSelect::of(&r, 0b101)), Err(refusal::COLOR_SLOTS_ALIAS));
+    }
+
+    #[test]
+    fn an_unmapped_colour_format_is_named() {
+        let mut r = Regs::new();
+        color0(&mut r);
+        // 16_16_16_16 with number type 2 (uscaled) is not admitted.
+        set(&mut r, 0x28C70, (12 << 2) | (2 << 8));
+        assert_eq!(decode(&r, sel(&r)), Err(refusal::COLOR_FORMAT_UNMAPPED));
+    }
+
+    #[test]
+    fn depth_only_pass() {
+        let mut r = Regs::new();
+        // D32 + stencil 8 at 0x1102590000, 1024x512, depth test + write, no colour.
+        set(&mut r, 0x28040, 3);
+        set(&mut r, 0x28044, 1);
+        set(&mut r, 0x2801C, (511 << 16) | 1023);
+        set(&mut r, 0x28048, (0x1102590000u64 >> 8) as u32);
+        set(&mut r, 0x28068, (0x1102590000u64 >> 40) as u32);
+        set(&mut r, 0x2804C, (0x1102790000u64 >> 8) as u32);
+        set(&mut r, 0x2806C, (0x1102790000u64 >> 40) as u32);
+        set(&mut r, 0x28800, 2 | 4 | (1 << 4));
+        let (t, facts) = decode(&r, ColorSelect::of(&r, 0)).unwrap();
+        let d = t.depth.unwrap();
+        assert_eq!((d.base, d.stencil_base, d.width, d.height), (0x1102590000, 0x1102790000, 1024, 512));
+        assert_eq!(d.format, vk::Format::D32_SFLOAT_S8_UINT);
+        assert!(d.has_depth && d.has_stencil && facts.z_test && facts.z_write && !facts.s_test);
+        assert_eq!((t.color_count(), t.area()), (0, Some((1024, 512))));
+        // Neither tested nor written: no depth attachment, so no target at all.
+        set(&mut r, 0x28800, 0);
+        assert_eq!(decode(&r, ColorSelect::of(&r, 0)), Err(refusal::NO_TARGET));
+        // Z_24 is not admitted.
+        set(&mut r, 0x28040, 2);
+        set(&mut r, 0x28044, 0);
+        assert_eq!(decode(&r, ColorSelect::of(&r, 0)), Err(refusal::DEPTH_FORMAT_UNMAPPED));
+    }
+
+    #[test]
+    fn depth_clears_and_stencil_exports_and_msaa_refuse_by_name() {
+        let mut r = Regs::new();
+        color0(&mut r);
+        set(&mut r, 0x28040, 3);
+        set(&mut r, 0x28800, 2);
+        set(&mut r, 0x2801C, (2159 << 16) | 3839);
+        set(&mut r, 0x28000, 1);
+        assert_eq!(decode(&r, sel(&r)), Err(refusal::DEPTH_CLEAR_UNSUPPORTED));
+        set(&mut r, 0x28000, 0);
+        assert!(decode(&r, sel(&r)).unwrap().0.depth.is_some());
+        set(&mut r, 0x28044, 1);
+        set(&mut r, 0x28800, 1);
+        set(&mut r, 0x2880C, 2);
+        assert_eq!(decode(&r, sel(&r)), Err(refusal::STENCIL_EXPORT_UNSUPPORTED));
+        set(&mut r, 0x2880C, 0);
+        set(&mut r, 0x28BE0, 2);
+        assert_eq!(decode(&r, sel(&r)), Err(refusal::MSAA_UNSUPPORTED));
+    }
+
+    #[test]
+    fn equal_targets_are_one_pass_group() {
+        let mut r = Regs::new();
+        color0(&mut r);
+        let a = decode(&r, sel(&r)).unwrap().0;
+        // A different blend or write mask is state, not identity.
+        set(&mut r, 0x28238, 0x7);
+        let b = decode(&r, sel(&r)).unwrap().0;
+        assert_eq!(a, b);
+        set(&mut r, 0x28C60, (0x10bf900000u64 >> 8) as u32);
+        assert_ne!(a, decode(&r, sel(&r)).unwrap().0);
+    }
+
+    #[test]
+    fn attachments_load_and_store_in_general() {
+        let v = vk::ImageView::null();
+        let a = attachment(Some(v));
+        assert_eq!((a.load_op, a.store_op, a.image_layout), (vk::AttachmentLoadOp::LOAD, vk::AttachmentStoreOp::STORE, vk::ImageLayout::GENERAL));
+        assert_eq!(attachment(None).image_view, vk::ImageView::null());
+    }
+}

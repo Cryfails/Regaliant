@@ -1,0 +1,858 @@
+//! M1 lane B: the draw consumer of the native replay (`issue::seam::DrawConsumer`).
+//!
+//! At each draw the walk hands over the register file. This lane
+//! 1. prepares the draw's two stages from the registers (`shaders::prepare_ngg` and `prepare_ps`, the old core's
+//!    resolver: the stage's code hash, its descriptors decoded from guest memory, its SGPR data) and looks the pair
+//!    up in the shader store (`ShaderStore::graphics`; a miss is the hole `store_miss`);
+//! 2. decodes the targets (`targets.rs`) and the pipeline state from the registers, through the code the native part
+//!    uses (`emit::State::from_facts`, `RasterRegs::facts`, `DsRegs::facts`, `viewport_of`, `scissor_of`, the native
+//!    tables of `native_pass::tables`);
+//! 3. keeps one rendering instance open for consecutive draws with the same targets (a pass group) and ends it in
+//!    [`DrawConsumer::close`];
+//! 4. resolves vertex and constant buffers through the arena, textures and samplers through the image store, writes
+//!    the descriptors and the SGPR data block, and records the draw.
+//!
+//! Strict: a draw this lane cannot prove is skipped and named (`Verdict::Skip(name)` and a hole with the draw's
+//! address and screen area), never drawn with a guessed value. Only DRAW_INDEX_AUTO is drawn; the other forms refuse
+//! by name.
+//!
+//! The Vulkan calls sit behind [`DrawDevice`], the stage preparation behind [`Stages`]: tests drive the lane with
+//! fakes of both and of the seam's traits. [`VkDraw`] and [`OldStages`] are the real ones.
+//!
+//! What this lane needs from the others (checked at the draw, refused by name when it does not hold):
+//! * Lane A: `Recorder::image_use` leaves a surface in `GENERAL` for every use (attachments and sampled images are
+//!   bound in GENERAL, as the old core does); `Recorder::buffer_use` is declared before the rendering begins (this
+//!   lane does); the arena buffers have STORAGE_BUFFER usage. The replay brings Vulkan up with
+//!   `direct::device::enable_tool()` called first (the shader-object device), and the frame's blocks are mapped in
+//!   the process while a draw is prepared (`OldStages` reads descriptors from guest memory, as `census.rs` does).
+//! * Lane F: the pair's stages are translations of the stages this draw prepares (the descriptor binding numbers of
+//!   the stored objects are the translation's); `GraphicsProgram::set_layout` is a push-descriptor layout and its
+//!   `pipeline_layout` has the 8-byte SGPR push range when a stage uses it; every resource the translation binds is
+//!   named in `GraphicsProgram::bindings` (checked: `store_bindings_differ`).
+//! * Lane D: `texture`, `color_target` and `depth_target` return views of the kind the translation declares.
+
+#![allow(dead_code)]
+
+use super::compute::{At, BindKind, GuestRange, Verdict};
+use super::issue::seam::{Area, BufRef, Ctx, DrawConsumer, GfxStage, GraphicsKey, GraphicsProgram, Hole, Surface, Use};
+use super::reader::CommandCtx;
+use super::regs::{Regs, Space};
+use super::targets::{self, ColorSelect, PassViews, Targets};
+use crate::gpu::native_pass::direct::device::Capabilities;
+use crate::gpu::native_pass::direct::part::{
+    DsFacts, EmitState, RasterEmission, RasterRegs, Seven, depth_clamp_of, scissor_of, topology_of, viewport_of,
+};
+use crate::gpu::native_pass::direct::shaders::GraphicsShaders;
+use crate::gpu::native_pass::tables;
+use crate::gpu::shaders::{self, Prepared, RegRead, Resolved};
+use crate::hle::libs::agc_cmd::op;
+use ash::vk;
+use rdna::translate::{self as tr, BindingKind};
+
+/// Refusal names of the draw lane (stable: holes-<i>.txt is matched by them). The target names are in
+/// `targets::refusal`, the store's and the image store's are theirs.
+pub mod refusal {
+    pub const DRAW_OPCODE_UNSUPPORTED: &str = "draw_opcode_unsupported";
+    pub const DRAW_PREDICATED: &str = "draw_predicated_unproven";
+    pub const DRAW_INSTANCES: &str = "draw_instances_unsupported";
+    pub const STAGE_PREPARE_FAILED: &str = "stage_prepare_failed";
+    pub const PRIMITIVE_UNSUPPORTED: &str = "primitive_unsupported";
+    /// A rect list needs the geometry stage the store pair does not carry.
+    pub const RECT_LIST: &str = "rect_list_unsupported";
+    pub const VIEWPORT_TRANSFORM_OFF: &str = "viewport_transform_disabled";
+    pub const POLYGON_MODE: &str = "polygon_mode_unsupported";
+    pub const BLEND_UNSUPPORTED: &str = "blend_unsupported";
+    pub const LOGIC_OP: &str = "logic_op_unsupported";
+    pub const SAMPLE_MASK: &str = "sample_mask_unsupported";
+    pub const STORE_BINDINGS_DIFFER: &str = "store_bindings_differ";
+    pub const BINDING_KIND: &str = "binding_kind_unsupported";
+    pub const COMPARE_SAMPLER: &str = "compare_sampler_unsupported";
+    pub const ADDRESS_MODE: &str = "address_mode_unsupported";
+    pub const BATCHED: &str = "batched_stage_unsupported";
+    pub const BUFFER_UNBOUNDED: &str = "buffer_unbounded";
+    pub const BUFFER_EMPTY: &str = "buffer_empty";
+    pub const BINDING_MISMATCH: &str = "binding_resource_mismatch";
+    pub const IMAGE_TABLE: &str = "image_table_unsupported";
+    pub const TEXTURE_IS_TARGET: &str = "texture_is_target";
+    pub const SGPR_RING_FULL: &str = "sgpr_ring_full";
+}
+
+// ---------------------------------------------------------------------------------------------
+// Stage preparation
+// ---------------------------------------------------------------------------------------------
+
+/// What one prepared stage hands the draw: plain data, so tests need no translation.
+#[derive(Clone, Debug)]
+pub struct StageIo {
+    /// `Prepared::code_hash`: the stage's half of the store key.
+    pub code_hash: u64,
+    /// The translation's bindings: descriptor slot and kind.
+    pub bindings: Vec<tr::Binding>,
+    /// The descriptors the stage's code names, by plan resource index.
+    pub resources: Vec<Resolved>,
+    /// Per plan resource: the stage stores to it.
+    pub written: Vec<bool>,
+    /// The SGPR data block (user data, resolved loads, resource info blocks) as prepared.
+    pub sgpr_data: Vec<u32>,
+    /// Dword offset of the resource info blocks in `sgpr_data`.
+    pub res_info: usize,
+    /// The stage reads its SGPR data offset from the push constants at this byte offset.
+    pub sgpr_pc: Option<u32>,
+    /// `Spec::hw_bounds` and `Output::unchecked_res`.
+    pub hw_bounds: bool,
+    pub unchecked_res: u64,
+    /// `Output::mrt_mask` (the pixel stage's exports).
+    pub mrt_mask: u32,
+    /// Address mode, GPU-resolved loads or written-bit marks: the stage reads through the page table.
+    pub address_mode: bool,
+    pub batched: bool,
+}
+
+impl StageIo {
+    pub fn of(p: &Prepared) -> StageIo {
+        let d = p.tr.derived();
+        StageIo {
+            code_hash: p.code_hash,
+            bindings: p.tr.out.bindings.clone(),
+            resources: p.resources.clone(),
+            written: p.tr.plan.resources.iter().map(|r| r.written).collect(),
+            sgpr_data: p.sgpr_data.clone(),
+            res_info: d.res_info as usize,
+            sgpr_pc: p.tr.out.sgpr_pc,
+            hw_bounds: p.tr.spec.hw_bounds,
+            unchecked_res: p.tr.out.unchecked_res,
+            mrt_mask: p.tr.out.mrt_mask,
+            address_mode: d.zero_page || d.has_marks || d.gpu_res != 0 || d.gpu_loads != 0,
+            batched: p.tr.out.batched,
+        }
+    }
+}
+
+/// The two stages of a draw.
+pub struct StagePair {
+    pub vertex: StageIo,
+    pub pixel: Option<StageIo>,
+}
+
+/// Where a draw's stages come from.
+pub trait Stages {
+    fn prepare(&mut self, regs: &Regs) -> Result<StagePair, &'static str>;
+}
+
+struct RegView<'a>(&'a Regs);
+
+impl RegRead for RegView<'_> {
+    fn sh(&self, i: u32) -> u32 {
+        self.0.sh.get(i as usize).copied().unwrap_or(0)
+    }
+    fn ctx(&self, a: u32) -> u32 {
+        targets::ctx(self.0, a)
+    }
+}
+
+/// The old core's stage preparation over the walk's registers (guest memory is read in place).
+#[derive(Default)]
+pub struct OldStages {
+    /// The text of the last failure (the refusal name stays `stage_prepare_failed`).
+    pub last_error: Option<String>,
+}
+
+impl Stages for OldStages {
+    fn prepare(&mut self, regs: &Regs) -> Result<StagePair, &'static str> {
+        let view = RegView(regs);
+        let mut fail = |e: String| {
+            self.last_error = Some(e);
+            refusal::STAGE_PREPARE_FAILED
+        };
+        let vs = shaders::prepare_ngg(&view).map_err(&mut fail)?;
+        let ps = if shaders::ps_addr_of(&view) != 0 { Some(shaders::prepare_ps(&view).map_err(&mut fail)?) } else { None };
+        Ok(StagePair { vertex: StageIo::of(&vs), pixel: ps.as_ref().map(StageIo::of) })
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The device
+// ---------------------------------------------------------------------------------------------
+
+/// One descriptor write of the draw's push set.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DescWrite {
+    Buffer { binding: u32, uniform: bool, buffer: vk::Buffer, offset: u64, range: u64 },
+    Image { binding: u32, view: vk::ImageView },
+    Sampler { binding: u32, sampler: vk::Sampler },
+}
+
+/// The Vulkan side of the lane: every call records into the command buffer `cb` the recorder hands out.
+pub trait DrawDevice {
+    fn caps(&self) -> Capabilities;
+    fn min_storage_alignment(&self) -> u64;
+    fn min_uniform_alignment(&self) -> u64;
+    /// A host-written block of dwords the draw reads (SGPR data). Never reused within the frame.
+    fn upload(&mut self, words: &[u32], align: u64) -> Result<BufRef, &'static str>;
+    fn begin_rendering(&mut self, cb: vk::CommandBuffer, views: &PassViews);
+    fn end_rendering(&mut self, cb: vk::CommandBuffer);
+    /// The state commands from `old` to `new`.
+    fn set_state(&mut self, cb: vk::CommandBuffer, old: Option<&EmitState>, new: &EmitState);
+    fn bind_shaders(&mut self, cb: vk::CommandBuffer, vertex: vk::ShaderEXT, pixel: Option<vk::ShaderEXT>);
+    fn push_descriptors(&mut self, cb: vk::CommandBuffer, layout: vk::PipelineLayout, writes: &[DescWrite]);
+    /// The 8-byte SGPR push range: the dword offsets of the vertex and the pixel stage's data.
+    fn push_sgpr_bases(&mut self, cb: vk::CommandBuffer, layout: vk::PipelineLayout, bases: [u32; 2]);
+    fn draw(&mut self, cb: vk::CommandBuffer, vertices: u32);
+}
+
+/// Bytes of the SGPR data ring: a draw's stages take a few KiB each.
+const RING_BYTES: u64 = 16 << 20;
+
+/// The real device: the process's Vulkan context and its shader-object device (`ctx().direct`).
+pub struct VkDraw {
+    ring: vk::Buffer,
+    mapped: *mut u8,
+    used: u64,
+}
+
+impl VkDraw {
+    pub fn new() -> Result<VkDraw, String> {
+        let c = crate::gpu::vk::ctx();
+        if c.direct.is_none() {
+            return Err("the shader-object device is not up (direct::device::enable_tool before vk::init)".into());
+        }
+        let (ring, _mem, mapped) = c.host_buffer(RING_BYTES, vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::UNIFORM_BUFFER)?;
+        Ok(VkDraw { ring, mapped, used: 0 })
+    }
+}
+
+impl DrawDevice for VkDraw {
+    fn caps(&self) -> Capabilities {
+        crate::gpu::vk::ctx().direct.as_ref().map(|d| d.capabilities).unwrap_or_default()
+    }
+
+    fn min_storage_alignment(&self) -> u64 {
+        crate::gpu::vk::ctx().limits.min_storage_buffer_offset_alignment.max(4)
+    }
+
+    fn min_uniform_alignment(&self) -> u64 {
+        crate::gpu::vk::ctx().limits.min_uniform_buffer_offset_alignment.max(4)
+    }
+
+    fn upload(&mut self, words: &[u32], align: u64) -> Result<BufRef, &'static str> {
+        let at = self.used.next_multiple_of(align.max(16));
+        let bytes = 4 * words.len() as u64;
+        if at + bytes > RING_BYTES {
+            return Err(refusal::SGPR_RING_FULL);
+        }
+        unsafe { std::ptr::copy_nonoverlapping(words.as_ptr().cast::<u8>(), self.mapped.add(at as usize), bytes as usize) };
+        self.used = at + bytes;
+        Ok(BufRef { buffer: self.ring, offset: at, len: bytes })
+    }
+
+    fn begin_rendering(&mut self, cb: vk::CommandBuffer, views: &PassViews) {
+        let colors: Vec<vk::RenderingAttachmentInfo> = views.colors.iter().map(|v| targets::attachment(*v)).collect();
+        let depth = views.depth.map(|(v, d, s)| (targets::attachment(Some(v)), d, s));
+        let mut ri = vk::RenderingInfo::default()
+            .render_area(vk::Rect2D { offset: vk::Offset2D::default(), extent: vk::Extent2D { width: views.area.0, height: views.area.1 } })
+            .layer_count(1)
+            .color_attachments(&colors);
+        if let Some((info, has_depth, has_stencil)) = &depth {
+            if *has_depth {
+                ri = ri.depth_attachment(info);
+            }
+            if *has_stencil {
+                ri = ri.stencil_attachment(info);
+            }
+        }
+        unsafe { crate::gpu::vk::ctx().device.cmd_begin_rendering(cb, &ri) };
+    }
+
+    fn end_rendering(&mut self, cb: vk::CommandBuffer) {
+        unsafe { crate::gpu::vk::ctx().device.cmd_end_rendering(cb) };
+    }
+
+    fn set_state(&mut self, cb: vk::CommandBuffer, old: Option<&EmitState>, new: &EmitState) {
+        let c = crate::gpu::vk::ctx();
+        let Some(direct) = c.direct.as_ref() else { return };
+        unsafe { new.record_changes(old, direct.capabilities, cb, &c.device, direct.shaders.fp()) };
+    }
+
+    fn bind_shaders(&mut self, cb: vk::CommandBuffer, vertex: vk::ShaderEXT, pixel: Option<vk::ShaderEXT>) {
+        let Some(direct) = crate::gpu::vk::ctx().direct.as_ref() else { return };
+        let stages = [vk::ShaderStageFlags::VERTEX, vk::ShaderStageFlags::FRAGMENT];
+        let shaders = [vertex, pixel.unwrap_or_default()];
+        unsafe { crate::gpu::vk::defer::bind_shaders(cb, direct.shaders.fp(), &stages, &shaders) };
+    }
+
+    fn push_descriptors(&mut self, cb: vk::CommandBuffer, layout: vk::PipelineLayout, writes: &[DescWrite]) {
+        let buffers: Vec<[vk::DescriptorBufferInfo; 1]> = writes
+            .iter()
+            .map(|w| match *w {
+                DescWrite::Buffer { buffer, offset, range, .. } => [vk::DescriptorBufferInfo { buffer, offset, range }],
+                _ => [vk::DescriptorBufferInfo::default()],
+            })
+            .collect();
+        let images: Vec<[vk::DescriptorImageInfo; 1]> = writes
+            .iter()
+            .map(|w| match *w {
+                DescWrite::Image { view, .. } => [vk::DescriptorImageInfo { sampler: vk::Sampler::null(), image_view: view, image_layout: vk::ImageLayout::GENERAL }],
+                DescWrite::Sampler { sampler, .. } => [vk::DescriptorImageInfo { sampler, image_view: vk::ImageView::null(), image_layout: vk::ImageLayout::UNDEFINED }],
+                _ => [vk::DescriptorImageInfo::default()],
+            })
+            .collect();
+        let sets: Vec<vk::WriteDescriptorSet> = writes
+            .iter()
+            .enumerate()
+            .map(|(i, w)| match *w {
+                DescWrite::Buffer { binding, uniform, .. } => vk::WriteDescriptorSet::default()
+                    .dst_binding(binding)
+                    .descriptor_type(if uniform { vk::DescriptorType::UNIFORM_BUFFER } else { vk::DescriptorType::STORAGE_BUFFER })
+                    .buffer_info(&buffers[i]),
+                DescWrite::Image { binding, .. } => vk::WriteDescriptorSet::default().dst_binding(binding).descriptor_type(vk::DescriptorType::SAMPLED_IMAGE).image_info(&images[i]),
+                DescWrite::Sampler { binding, .. } => vk::WriteDescriptorSet::default().dst_binding(binding).descriptor_type(vk::DescriptorType::SAMPLER).image_info(&images[i]),
+            })
+            .collect();
+        unsafe { crate::gpu::vk::ctx().push_descriptors(cb, vk::PipelineBindPoint::GRAPHICS, layout, 0, &sets) };
+    }
+
+    fn push_sgpr_bases(&mut self, cb: vk::CommandBuffer, layout: vk::PipelineLayout, bases: [u32; 2]) {
+        let mut bytes = [0u8; 8];
+        bytes[..4].copy_from_slice(&bases[0].to_le_bytes());
+        bytes[4..].copy_from_slice(&bases[1].to_le_bytes());
+        unsafe { crate::gpu::vk::ctx().device.cmd_push_constants(cb, layout, vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT, 0, &bytes) };
+    }
+
+    fn draw(&mut self, cb: vk::CommandBuffer, vertices: u32) {
+        unsafe { crate::gpu::vk::ctx().device.cmd_draw(cb, vertices, 1, 0, 0) };
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// State from the registers
+// ---------------------------------------------------------------------------------------------
+
+/// The pipeline state of a draw: the native part's `State` over the registers (`from_facts`), the blend of each
+/// written slot, and the seven fields a register file proves. A value Vulkan or the old core's pipeline cannot
+/// express is a named refusal.
+pub(in crate::gpu) fn state_of(regs: &Regs, t: &Targets, facts: &DsFacts, sel: ColorSelect) -> Result<EmitState, &'static str> {
+    use targets::ctx;
+    let area = t.area().ok_or(targets::refusal::NO_TARGET)?;
+    let clip = ctx(regs, 0x28810);
+    let prim = regs.get(Space::Uc, 0x242) & 0x3F;
+    let (topology, _class, rect) = topology_of(prim).ok_or(refusal::PRIMITIVE_UNSUPPORTED)?;
+    if rect {
+        return Err(refusal::RECT_LIST);
+    }
+    let console = [0x2843C, 0x28440, 0x28444, 0x28448, 0x2844C, 0x28450].map(|a| ctx(regs, a));
+    let (viewport, approximated) = viewport_of(ctx(regs, 0x2840C), console, area);
+    if approximated {
+        return Err(refusal::VIEWPORT_TRANSFORM_OFF);
+    }
+    let rect_of = |tl: u32, br: u32| (ctx(regs, tl), ctx(regs, br));
+    let vport = ctx(regs, 0x28A48) & 2 != 0;
+    let s = scissor_of(
+        [rect_of(0x28030, 0x28034), rect_of(0x28204, 0x28208), rect_of(0x28240, 0x28244), if vport { rect_of(0x28250, 0x28254) } else { (0, 0) }],
+        vport,
+        area,
+    );
+    let scissor = vk::Rect2D {
+        offset: vk::Offset2D { x: s.0, y: s.1 },
+        extent: vk::Extent2D { width: (s.2 - s.0).max(0) as u32, height: (s.3 - s.1).max(0) as u32 },
+    };
+    let mode = ctx(regs, 0x28814);
+    if mode & (3 << 3) != 0 {
+        return Err(refusal::POLYGON_MODE);
+    }
+    let raster = RasterRegs {
+        mode,
+        rect,
+        prim,
+        indexed: false,
+        restart_word: ctx(regs, 0x28A94),
+        dctl: ctx(regs, 0x28800),
+        sctl: ctx(regs, 0x2842C),
+        z_test: facts.z_test,
+        z_write: facts.z_write,
+        refm: facts.refm,
+        refm_bf: facts.refm_bf,
+        poly: [0x28B7C, 0x28B80, 0x28B84, 0x28B88, 0x28B8C].map(|a| ctx(regs, a)),
+        depth_clear: ctx(regs, 0x2802C),
+        eq_bias: None,
+    }
+    .facts();
+    let depth_clamp = depth_clamp_of(clip);
+    // The seven fields: what the registers prove, or a refusal.
+    if (ctx(regs, 0x28C38), ctx(regs, 0x28C3C)) != (!0, !0) {
+        return Err(refusal::SAMPLE_MASK);
+    }
+    if (ctx(regs, 0x28808) >> 16) & 0xFF != 0xCC {
+        return Err(refusal::LOGIC_OP);
+    }
+    let bounds_on = ctx(regs, 0x28800) & (1 << 3) != 0;
+    let seven = Seven {
+        sample_mask: [!0; 2],
+        alpha_to_coverage: ctx(regs, 0x28B70) & 1 != 0,
+        alpha_to_one: false,
+        logic_enable: false,
+        logic_op: None,
+        depth_clip: !depth_clamp,
+        depth_bounds_test: bounds_on,
+        depth_bounds: if bounds_on { [ctx(regs, 0x28020), ctx(regs, 0x28024)] } else { [0; 2] },
+    };
+    let emission = RasterEmission {
+        discard: clip & (1 << 22) != 0,
+        polygon: vk::PolygonMode::FILL,
+        line_width: 1f32.to_bits(),
+        samples: vk::SampleCountFlags::TYPE_1,
+    };
+    let mut state = EmitState::from_facts(topology, viewport, scissor, &raster, facts, depth_clamp, &seven, emission);
+    let count = t.color_count();
+    state.color_count = count as u8;
+    for (i, slot) in t.colors.iter().enumerate() {
+        if slot.is_none() {
+            continue;
+        }
+        let control = ctx(regs, 0x28780 + 4 * i as u32);
+        let enable = control & (1 << 30) != 0;
+        let mut blend = state.colors[i];
+        blend.write_mask = vk::ColorComponentFlags::from_raw(u32::from(sel.mask(i)));
+        if enable {
+            let e = tables::blend_equation(control).map_err(|_| refusal::BLEND_UNSUPPORTED)?;
+            blend.enable = true;
+            blend.color = (e.src_color, e.dst_color, e.color_op);
+            blend.alpha = (e.src_alpha, e.dst_alpha, e.alpha_op);
+        }
+        state.colors[i] = blend;
+    }
+    if count > 0 {
+        state.blend_constants = Some([0x28414, 0x28418, 0x2841C, 0x28420].map(|a| ctx(regs, a)));
+    }
+    Ok(state)
+}
+
+// ---------------------------------------------------------------------------------------------
+// The binding plan of one stage
+// ---------------------------------------------------------------------------------------------
+
+/// One thing a stage binds, in the translation's order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Item {
+    Sgpr { binding: u32, uniform: bool },
+    Buffer { binding: u32, res: usize },
+    Image { binding: u32, res: usize },
+    Sampler { binding: u32, res: usize },
+}
+
+impl StageIo {
+    /// The stage's bindings this lane binds; any other kind is refused by name (nothing is bound as a guess).
+    pub fn items(&self) -> Result<Vec<Item>, &'static str> {
+        if self.address_mode {
+            return Err(refusal::ADDRESS_MODE);
+        }
+        if self.batched {
+            return Err(refusal::BATCHED);
+        }
+        let mut out = Vec::with_capacity(self.bindings.len());
+        for b in &self.bindings {
+            out.push(match b.kind {
+                BindingKind::SgprData => Item::Sgpr { binding: b.binding, uniform: false },
+                BindingKind::SgprUniform => Item::Sgpr { binding: b.binding, uniform: true },
+                BindingKind::Buffer(res) => Item::Buffer { binding: b.binding, res },
+                BindingKind::Image(res) => Item::Image { binding: b.binding, res },
+                BindingKind::Sampler(res) => Item::Sampler { binding: b.binding, res },
+                BindingKind::CompareSampler(_) => return Err(refusal::COMPARE_SAMPLER),
+                _ => return Err(refusal::BINDING_KIND),
+            });
+        }
+        Ok(out)
+    }
+
+    /// The buffer a resource names: guest range, stride and the structured-range limit of its info block.
+    fn buffer(&self, res: usize) -> Result<(GuestRange, u32, u32), &'static str> {
+        let (base, size, stride, limit) = match self.resources.get(res) {
+            Some(Resolved::Buffer(v)) => (v.base, v.byte_size(), v.stride, v.index_limit()),
+            Some(Resolved::Global(base, n)) => (*base, *n, 0, u32::MAX),
+            _ => return Err(refusal::BINDING_MISMATCH),
+        };
+        let size = size.ok_or(refusal::BUFFER_UNBOUNDED)?;
+        Ok((GuestRange { base, len: size }, stride, limit))
+    }
+
+    fn texture(&self, res: usize) -> Result<[u32; 8], &'static str> {
+        match self.resources.get(res) {
+            Some(Resolved::Image(t)) => Ok(t.raw),
+            Some(Resolved::ImageTable(_)) => Err(refusal::IMAGE_TABLE),
+            _ => Err(refusal::BINDING_MISMATCH),
+        }
+    }
+
+    fn sampler(&self, res: usize) -> Result<[u32; 4], &'static str> {
+        match self.resources.get(res) {
+            Some(Resolved::Sampler(s)) => Ok(*s),
+            _ => Err(refusal::BINDING_MISMATCH),
+        }
+    }
+
+    fn is_written(&self, res: usize) -> bool {
+        self.written.get(res).copied().unwrap_or(false)
+    }
+}
+
+/// The store names every resource the translation binds (`store_bindings_differ` otherwise).
+fn check_program(program: &GraphicsProgram, stage: GfxStage, items: &[Item]) -> Result<(), &'static str> {
+    let named = |res: usize, kind: BindKind| program.bindings.iter().any(|(s, b)| *s == stage && b.res as usize == res && b.kind == kind);
+    for item in items {
+        let ok = match *item {
+            Item::Sgpr { .. } => true,
+            Item::Buffer { res, .. } => named(res, BindKind::Buffer),
+            Item::Image { res, .. } => named(res, BindKind::Image),
+            Item::Sampler { res, .. } => named(res, BindKind::Sampler),
+        };
+        if !ok {
+            return Err(refusal::STORE_BINDINGS_DIFFER);
+        }
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------------------------
+// The lane
+// ---------------------------------------------------------------------------------------------
+
+/// What a draw uses that a barrier may be owed for; the group remembers what it declared.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum UseKey {
+    Texture([u32; 8]),
+    Buffer { base: u64, len: u64, write: bool },
+}
+
+/// One open rendering instance and what its draws have declared and resolved.
+struct Group {
+    cb: vk::CommandBuffer,
+    targets: Targets,
+    colors: Vec<Option<Surface>>,
+    depth: Option<Surface>,
+    textures: Vec<([u32; 8], Surface)>,
+    samplers: Vec<([u32; 4], vk::Sampler)>,
+    buffers: Vec<((u64, u64), BufRef)>,
+    declared: Vec<UseKey>,
+}
+
+/// The draw consumer.
+pub struct DrawLane {
+    dev: Box<dyn DrawDevice>,
+    stages: Box<dyn Stages>,
+    group: Option<Group>,
+    /// The state last recorded, and the command buffer it was recorded into.
+    last: Option<(vk::CommandBuffer, EmitState)>,
+}
+
+/// Why a draw is skipped, and where on screen (best effort: known once the targets decode).
+struct Skip {
+    name: &'static str,
+    detail: Option<u32>,
+    area: Option<Area>,
+}
+
+impl Skip {
+    fn of(name: &'static str) -> Skip {
+        Skip { name, detail: None, area: None }
+    }
+}
+
+impl From<&'static str> for Skip {
+    fn from(name: &'static str) -> Skip {
+        Skip::of(name)
+    }
+}
+
+impl DrawLane {
+    pub fn new(dev: Box<dyn DrawDevice>, stages: Box<dyn Stages>) -> DrawLane {
+        DrawLane { dev, stages, group: None, last: None }
+    }
+
+    /// The real lane: the process's Vulkan device and the old core's stage preparation.
+    pub fn live() -> Result<DrawLane, String> {
+        Ok(DrawLane::new(Box::new(VkDraw::new()?), Box::new(OldStages::default())))
+    }
+
+    /// Whether a rendering instance is open (tests).
+    pub fn is_open(&self) -> bool {
+        self.group.is_some()
+    }
+
+    fn end_group(&mut self) {
+        if let Some(g) = self.group.take() {
+            self.dev.end_rendering(g.cb);
+        }
+    }
+
+    fn run(&mut self, at: &At, c: &CommandCtx<'_>, cx: &mut Ctx<'_>) -> Result<(), Skip> {
+        let _ = at;
+        if c.opcode != op::DRAW_INDEX_AUTO {
+            return Err(Skip { name: refusal::DRAW_OPCODE_UNSUPPORTED, detail: Some(c.opcode), area: None });
+        }
+        if c.predicated {
+            return Err(Skip::of(refusal::DRAW_PREDICATED));
+        }
+        if c.num_instances != 1 {
+            return Err(Skip { name: refusal::DRAW_INSTANCES, detail: Some(c.num_instances), area: None });
+        }
+        let vertices = c.payload.first().copied().ok_or(refusal::DRAW_OPCODE_UNSUPPORTED)?;
+        if vertices == 0 {
+            return Ok(());
+        }
+        let regs = c.regs;
+        let pair = self.stages.prepare(regs)?;
+        let key = GraphicsKey { vertex: pair.vertex.code_hash, pixel: pair.pixel.as_ref().map(|p| p.code_hash) };
+        let program = cx.shaders.graphics(&key)?;
+        let sel = ColorSelect::of(regs, pair.pixel.as_ref().map_or(0, |p| p.mrt_mask));
+        let (tgt, facts) = targets::decode(regs, sel)?;
+        let mut area_hint = tgt.first_base().zip(tgt.area()).map(|(surface, (w, h))| Area { surface, x: 0, y: 0, w, h });
+        let result = self.draw_checked(c, cx, &pair, &program, &tgt, &facts, sel, vertices);
+        if let Err(e) = result {
+            // The scissor of the draw is the area it would have touched.
+            if let (Some(a), Ok(s)) = (area_hint.as_mut(), state_of(regs, &tgt, &facts, sel)) {
+                (a.x, a.y, a.w, a.h) = (s.scissor.offset.x.max(0) as u32, s.scissor.offset.y.max(0) as u32, s.scissor.extent.width, s.scissor.extent.height);
+            }
+            return Err(Skip { area: area_hint, ..Skip::of(e) });
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_checked(
+        &mut self, c: &CommandCtx<'_>, cx: &mut Ctx<'_>, pair: &StagePair, program: &GraphicsProgram, tgt: &Targets, facts: &DsFacts,
+        sel: ColorSelect, vertices: u32,
+    ) -> Result<(), &'static str> {
+        let regs = c.regs;
+        let caps = self.dev.caps();
+        let state = state_of(regs, tgt, facts, sel)?;
+        if state.scissor.extent.width == 0 || state.scissor.extent.height == 0 {
+            // Nothing of the draw is inside the scissor: it draws no pixel.
+            return Ok(());
+        }
+        state.validate(caps, GraphicsShaders { vertex: program.vertex, geometry: vk::ShaderEXT::null(), fragment: program.pixel.unwrap_or_default() })?;
+        if program.pixel.is_some() != pair.pixel.is_some() {
+            return Err(refusal::STORE_BINDINGS_DIFFER);
+        }
+        let v_items = pair.vertex.items()?;
+        check_program(program, GfxStage::Vertex, &v_items)?;
+        let p_items = match &pair.pixel {
+            Some(p) => {
+                let items = p.items()?;
+                check_program(program, GfxStage::Pixel, &items)?;
+                items
+            }
+            None => Vec::new(),
+        };
+        // What the draw reads and writes, resolved to keys now (nothing recorded yet).
+        let mut needs: Vec<UseKey> = Vec::new();
+        for (io, items) in [(Some(&pair.vertex), &v_items), (pair.pixel.as_ref(), &p_items)] {
+            let Some(io) = io else { continue };
+            for item in items {
+                match *item {
+                    Item::Buffer { res, .. } => {
+                        let (r, ..) = io.buffer(res)?;
+                        needs.push(UseKey::Buffer { base: r.base, len: r.len, write: io.is_written(res) });
+                    }
+                    Item::Image { res, .. } => needs.push(UseKey::Texture(io.texture(res)?)),
+                    Item::Sampler { res, .. } => {
+                        io.sampler(res)?;
+                    }
+                    Item::Sgpr { .. } => {}
+                }
+            }
+        }
+        // The rendering instance goes on only when the targets are the same and every use is already declared
+        // (a barrier or an upload cannot be recorded inside it).
+        let cb = cx.io.rec.cmd();
+        let same = self.group.as_ref().is_some_and(|g| g.cb == cb && g.targets == *tgt && needs.iter().all(|n| g.declared.contains(n)));
+        if !same {
+            self.end_group();
+            self.begin_group(cx, regs, tgt, facts, &needs, cb, pair, &v_items, &p_items)?;
+        }
+        let group = self.group.as_ref().expect("a group is open");
+        // State, shaders, descriptors, the draw.
+        let old = self.last.as_ref().filter(|(lcb, _)| *lcb == cb).map(|(_, s)| s);
+        self.dev.set_state(cb, old, &state);
+        self.last = Some((cb, state));
+        self.dev.bind_shaders(cb, program.vertex, program.pixel);
+        let mut writes: Vec<DescWrite> = Vec::new();
+        let mut sgpr_pc_used = false;
+        for (io, items) in [(Some(&pair.vertex), &v_items), (pair.pixel.as_ref(), &p_items)] {
+            let Some(io) = io else { continue };
+            let mut data = io.sgpr_data.clone();
+            let mut sgpr_item = None;
+            let mut stage_writes: Vec<DescWrite> = Vec::new();
+            for item in items {
+                match *item {
+                    Item::Sgpr { binding, uniform } => sgpr_item = Some((binding, uniform)),
+                    Item::Buffer { binding, res } => {
+                        let (r, stride, limit) = io.buffer(res)?;
+                        let (_, placed) = group.buffers.iter().find(|(k, _)| *k == (r.base, r.len)).ok_or(refusal::BINDING_MISMATCH)?;
+                        let (buffer, offset, range) = place_buffer(io, res, r.len, *placed, self.dev.min_storage_alignment(), stride, limit, &mut data)?;
+                        stage_writes.push(DescWrite::Buffer { binding, uniform: false, buffer, offset, range });
+                    }
+                    Item::Image { binding, res } => {
+                        let t = io.texture(res)?;
+                        let (_, s) = group.textures.iter().find(|(k, _)| *k == t).ok_or(refusal::BINDING_MISMATCH)?;
+                        stage_writes.push(DescWrite::Image { binding, view: s.view });
+                    }
+                    Item::Sampler { binding, res } => {
+                        let s = io.sampler(res)?;
+                        let (_, smp) = group.samplers.iter().find(|(k, _)| *k == s).ok_or(refusal::BINDING_MISMATCH)?;
+                        stage_writes.push(DescWrite::Sampler { binding, sampler: *smp });
+                    }
+                }
+            }
+            if let Some((binding, uniform)) = sgpr_item {
+                let align = if uniform { self.dev.min_uniform_alignment() } else { self.dev.min_storage_alignment() };
+                let up = self.dev.upload(&data, align)?;
+                let range = if uniform { up.len.next_multiple_of(16) } else { up.len };
+                writes.push(DescWrite::Buffer { binding, uniform, buffer: up.buffer, offset: up.offset, range });
+            }
+            sgpr_pc_used |= io.sgpr_pc.is_some();
+            writes.extend(stage_writes);
+        }
+        self.dev.push_descriptors(cb, program.pipeline_layout, &writes);
+        if sgpr_pc_used {
+            // Each stage's data block starts at its binding's offset: the dword offset the shader adds is 0.
+            self.dev.push_sgpr_bases(cb, program.pipeline_layout, [0, 0]);
+        }
+        self.dev.draw(cb, vertices);
+        Ok(())
+    }
+
+    /// Opens a rendering instance: resolves the targets and every resource the draw needs, declares their uses to
+    /// the recorder, then begins.
+    #[allow(clippy::too_many_arguments)]
+    fn begin_group(
+        &mut self, cx: &mut Ctx<'_>, regs: &Regs, tgt: &Targets, facts: &DsFacts, needs: &[UseKey], cb: vk::CommandBuffer, pair: &StagePair,
+        v_items: &[Item], p_items: &[Item],
+    ) -> Result<(), &'static str> {
+        let mut colors: Vec<Option<Surface>> = Vec::new();
+        for slot in 0..tgt.color_count() {
+            colors.push(match tgt.colors[slot] {
+                Some(_) => Some(cx.images.color_target(&mut cx.io, regs, slot as u32)?),
+                None => None,
+            });
+        }
+        let depth = match tgt.depth {
+            Some(_) => Some(cx.images.depth_target(&mut cx.io, regs)?),
+            None => None,
+        };
+        let mut g = Group { cb, targets: *tgt, colors, depth, textures: Vec::new(), samplers: Vec::new(), buffers: Vec::new(), declared: Vec::new() };
+        for (io, items) in [(Some(&pair.vertex), v_items), (pair.pixel.as_ref(), p_items)] {
+            let Some(io) = io else { continue };
+            for item in items {
+                match *item {
+                    Item::Buffer { res, .. } => {
+                        let (r, ..) = io.buffer(res)?;
+                        if g.buffers.iter().any(|(k, _)| *k == (r.base, r.len)) {
+                            continue;
+                        }
+                        let placed = if r.len == 0 { return Err(refusal::BUFFER_EMPTY) } else { cx.io.arena.locate(r)? };
+                        g.buffers.push(((r.base, r.len), placed));
+                    }
+                    Item::Image { res, .. } => {
+                        let t = io.texture(res)?;
+                        if g.textures.iter().any(|(k, _)| *k == t) {
+                            continue;
+                        }
+                        let s = cx.images.texture(&mut cx.io, &t, false)?;
+                        if g.colors.iter().flatten().chain(g.depth.iter()).any(|a| a.image == s.image) {
+                            return Err(refusal::TEXTURE_IS_TARGET);
+                        }
+                        g.textures.push((t, s));
+                    }
+                    Item::Sampler { res, .. } => {
+                        let s = io.sampler(res)?;
+                        if g.samplers.iter().any(|(k, _)| *k == s) {
+                            continue;
+                        }
+                        let smp = cx.images.sampler(&s)?;
+                        g.samplers.push((s, smp));
+                    }
+                    Item::Sgpr { .. } => {}
+                }
+            }
+        }
+        // Uses, before the rendering begins.
+        for n in needs {
+            match *n {
+                UseKey::Buffer { base, len, write } => {
+                    if let Some((_, b)) = g.buffers.iter().find(|(k, _)| *k == (base, len)) {
+                        cx.io.rec.buffer_use(*b, if write { Use::Write } else { Use::Read });
+                    }
+                }
+                UseKey::Texture(t) => {
+                    if let Some((_, s)) = g.textures.iter().find(|(k, _)| *k == t) {
+                        cx.io.rec.image_use(s.image, s.aspect, Use::Read);
+                    }
+                }
+            }
+            g.declared.push(*n);
+        }
+        for s in g.colors.iter().flatten() {
+            cx.io.rec.image_use(s.image, s.aspect, Use::Color);
+        }
+        if let Some(d) = &g.depth {
+            cx.io.rec.image_use(d.image, d.aspect, Use::Depth { write: facts.z_write || facts.s_write });
+        }
+        let views = PassViews {
+            area: tgt.area().ok_or(targets::refusal::NO_TARGET)?,
+            colors: g.colors.iter().map(|s| s.map(|s| s.view)).collect(),
+            depth: match (&g.depth, tgt.depth) {
+                (Some(s), Some(d)) => Some((s.view, d.has_depth, d.has_stencil)),
+                _ => None,
+            },
+        };
+        self.dev.begin_rendering(cb, &views);
+        self.group = Some(g);
+        Ok(())
+    }
+}
+
+/// Places a buffer resource for the descriptor: the arena offset aligned down to the device's storage alignment,
+/// the bias that remains, and the resource's info block in the SGPR data (as the old core fills it:
+/// `[bias, stride, bound bytes, structured limit]`). Returns (buffer, offset, range).
+#[allow(clippy::too_many_arguments)]
+fn place_buffer(
+    io: &StageIo, res: usize, size: u64, placed: BufRef, align: u64, stride: u32, limit: u32, data: &mut [u32],
+) -> Result<(vk::Buffer, u64, u64), &'static str> {
+    let off = placed.offset & !(align - 1);
+    let bias = placed.offset - off;
+    let mut range = (bias + size).next_multiple_of(4);
+    // `Spec::hw_bounds`: loads past the range read 0 on the device; a buffer whose scalar loads go unchecked ends
+    // where their checks did (dword (bias + o) / 4 is in range exactly when o < size, whatever the bias).
+    if io.hw_bounds && res < 64 && io.unchecked_res & (1u64 << res) != 0 {
+        let exact = (bias & !3) + size.next_multiple_of(4);
+        range = range.min(exact);
+    }
+    let ri = io.res_info + tr::RES_INFO_DWORDS as usize * res;
+    let block = data.get_mut(ri..ri + 4).ok_or(refusal::BINDING_MISMATCH)?;
+    block.copy_from_slice(&[bias as u32, stride, size.min(u32::MAX as u64) as u32, limit]);
+    Ok((placed.buffer, off, range))
+}
+
+impl DrawConsumer for DrawLane {
+    fn draw(&mut self, at: &At, c: &CommandCtx<'_>, cx: &mut Ctx<'_>) -> Verdict {
+        match self.run(at, c, cx) {
+            Ok(()) => Verdict::Done,
+            Err(s) => {
+                let mut h = Hole::new(s.name, c.at);
+                h.at = Some(*at);
+                h.area = s.area;
+                cx.io.holes.hole(h);
+                match s.detail {
+                    Some(d) => Verdict::SkipDetail(s.name, d),
+                    None => Verdict::Skip(s.name),
+                }
+            }
+        }
+    }
+
+    fn close(&mut self, _cx: &mut Ctx<'_>) {
+        self.end_group();
+    }
+}
+
+#[cfg(test)]
+mod tests;

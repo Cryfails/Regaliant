@@ -276,6 +276,8 @@ struct IdRegistry {
     /// The engine allocators owning the images the record being written
     /// names (`engine::owner` of each T#'s base; the verify executor's census).
     cmd_owners: Vec<u8>,
+    /// The code base of the program whose record is being written (the odd 3D T#s' log).
+    cur_code: u64,
     /// Heap indices: the next free one of the sampled and storage views and
     /// of the samplers (0 is no image), and the assignments not yet handed
     /// to the verify executor (index, T#, view; index, S#, compare).
@@ -434,6 +436,7 @@ impl IdRegistry {
             return Ok(e.0);
         }
         let base = t[0] as u64 | ((t[1] as u64 & 0xFF) << 32);
+        let code = self.cur_code;
         if let Some(prev) = self.by_base.get(&base) {
             for k in 0..8 {
                 let x = prev[k] ^ t[k];
@@ -448,7 +451,7 @@ impl IdRegistry {
             if t[3] >> 28 == 10 && depth(prev) != depth(t) {
                 static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
                 if SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 16 {
-                    crate::info!("native shadow: a 3D T# of a known image with depth {} (the last one's {}) at walk flip {flip}: {:08x?}, the last {:08x?}", depth(t), depth(prev), raw, prev);
+                    crate::info!("native shadow: a 3D T# of a known image with depth {} (the last one's {}) at walk flip {flip}, the program at {code:#x}: {:08x?}, the last {:08x?}", depth(t), depth(prev), raw, prev);
                 }
             }
         }
@@ -1531,6 +1534,7 @@ fn record(st: &mut State, regs: &Regs, kinds: &[u8], cmd: Option<&Command>) -> u
             let r = {
                 let mut g = reg();
                 g.cmd_owners.clear();
+                g.cur_code = addr;
                 let r = w.write_ex(user, addr, &mut Guest, &mut *g, &mut buf[..n], Some(&mut srcs));
                 owners.extend_from_slice(&g.cmd_owners);
                 r
@@ -2193,6 +2197,7 @@ fn list_stage(st: &mut State, stage: PreStage, disp: Option<(::native::exec::Gro
                 let (r, owners) = {
                     let mut g = reg();
                     g.cmd_owners.clear();
+                    g.cur_code = addr;
                     let r = w.write_ex(&rec.user, addr, &mut Guest, &mut *g, &mut buf, Some(&mut srcs));
                     (r, g.cmd_owners.clone())
                 };
@@ -2229,6 +2234,7 @@ fn list_stage(st: &mut State, stage: PreStage, disp: Option<(::native::exec::Gro
             let (r, owners) = {
                 let mut g = reg();
                 g.cmd_owners.clear();
+                g.cur_code = addr;
                 let r = w.write_ex(&user, addr, &mut Guest, &mut *g, &mut buf, Some(&mut srcs));
                 (r, g.cmd_owners.clone())
             };
@@ -3192,6 +3198,7 @@ fn member_rec(ps: &mut PreState, prog: &'static Prog, w: &'static Writer<'static
         let owned = {
             let mut g = reg();
             g.cmd_owners.clear();
+            g.cur_code = addr;
             let r = w.write_ex(&user, addr, &mut Guest, &mut *g, &mut whole, Some(&mut ws));
             r.is_ok_and(|o| o.unread == 0 && o.unresolved == 0 && o.unplaced == 0) && g.cmd_owners == first.owners
         };
@@ -3246,6 +3253,7 @@ fn pre_record_rec(ps: &mut PreState, prog: &'static Prog, w: &'static Writer<'st
     let (r, owners) = {
         let mut g = reg();
         g.cmd_owners.clear();
+        g.cur_code = addr;
         let r = match (logged, runs) {
             (true, true) => w.write_tpl(&user, addr, &mut Logged(&mut log), &mut *g, &mut buf, &mut srcs, &mut ps.tpl_links),
             (true, false) => w.write_ex(&user, addr, &mut Logged(&mut log), &mut *g, &mut buf, Some(&mut srcs)),
@@ -3657,6 +3665,7 @@ fn submit_locked(g: &mut Option<State>, queue: u32, buffers: &[(u64, u32)]) {
             let mut g = reg();
             f.rewrite_held(|w, user, code, rec| {
                 g.cmd_owners.clear();
+                g.cur_code = code;
                 w.write(user, code, &mut Guest, &mut *g, rec).is_ok()
             });
             let views = std::mem::take(&mut g.new_views);

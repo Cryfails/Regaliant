@@ -128,6 +128,45 @@ fn color_target_from_cb_registers() {
 }
 
 #[test]
+fn colour_target_refuses_endian_and_unproven_srgb_formats() {
+    let mut r = Regs::new();
+    let slot = 1u32;
+    set(&mut r, 0x28C60 + 0x3C * slot, 0x10bf_9000);
+    set(&mut r, 0x28EC0 + 4 * slot, (63 << 14) | 31);
+    set(&mut r, 0x28EE0 + 4 * slot, 27 << 14);
+    let info = 0x28C70 + 0x3C * slot;
+    // ENDIAN 2 is refused whatever the format; ENDIAN 0 is as before.
+    set(&mut r, info, (10 << 2) | (6 << 8) | 2);
+    assert_eq!(color_target_spec(&r, slot).unwrap_err(), name::TARGET_ENDIAN);
+    set(&mut r, info, (10 << 2) | (6 << 8));
+    assert_eq!(color_target_spec(&r, slot).unwrap().format, vk::Format::R8G8B8A8_SRGB);
+    // SRGB number type on the 8 and 8_8 formats is refused; on 8_8_8_8 it is not.
+    for fmt in [1u32, 3] {
+        set(&mut r, info, (fmt << 2) | (6 << 8));
+        assert_eq!(color_target_spec(&r, slot).unwrap_err(), name::TARGET_FORMAT, "format {fmt}");
+    }
+    // The same formats with another number type are as before.
+    set(&mut r, info, (1 << 2) | (4 << 8));
+    assert_eq!(color_target_spec(&r, slot).unwrap().format, vk::Format::R8_UINT);
+}
+
+#[test]
+fn depth_target_with_stencil_needs_the_float_z_format() {
+    let mut r = Regs::new();
+    set(&mut r, 0x28048, 0x10d2_9600);
+    set(&mut r, 0x2801C, 1919 | (1079 << 16));
+    set(&mut r, 0x28044, 1);
+    // Z_32_FLOAT (3) with stencil is D32S8; Z_16 (1) with stencil is refused.
+    set(&mut r, 0x28040, 0x183);
+    assert_eq!(depth_target_spec(&r).unwrap().format, vk::Format::D32_SFLOAT_S8_UINT);
+    set(&mut r, 0x28040, 0x181);
+    assert_eq!(depth_target_spec(&r).unwrap_err(), name::TARGET_ZS_FORMAT);
+    // Without stencil, Z_16 is still D16.
+    set(&mut r, 0x28044, 0);
+    assert_eq!(depth_target_spec(&r).unwrap().format, vk::Format::D16_UNORM);
+}
+
+#[test]
 fn colour_slots_on_one_array_share_its_layers() {
     // The title's G3: slots 1 to 3 are slices 1, 2, 3 of one R32_UINT surface (CB_COLORn_VIEW = start | max << 13).
     let mut r = Regs::new();

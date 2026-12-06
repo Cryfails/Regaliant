@@ -5012,6 +5012,28 @@ mod tests {
         assert_ne!(h(&a), h(&b));
     }
 
+    /// s_trap with no trap handler (compute RSRC2 TRAP_PRESENT = 0) is a nop.
+    #[test]
+    fn s_trap_without_handler_is_nop() {
+        let tr = |w1: u32, rsrc2: u32, stage: Stage| {
+            let code = crate::decode_program(&[w1, 0xBF810000]).unwrap();
+            let plan = crate::analysis::analyze(&code, 2, 0);
+            let mut spec = cs_spec([1, 1, 1]);
+            spec.stage = stage;
+            spec.cs_rsrc2 = rsrc2;
+            translate(&code, &plan, &spec).unwrap()
+        };
+        let trap = 0xBF920001;
+        let a = tr(trap, 0x4, Stage::Compute);
+        let nop = tr(0xBF800000, 0x4, Stage::Compute);
+        assert!(a.warnings.is_empty(), "{:?}", a.warnings);
+        assert_eq!(a.spirv, nop.spirv);
+        let b = tr(trap, 0x44, Stage::Compute);
+        assert!(b.warnings.iter().any(|w| w.contains("unsupported s_trap")), "{:?}", b.warnings);
+        let c = tr(trap, 0x4, Stage::Fragment);
+        assert!(c.warnings.iter().any(|w| w.contains("unsupported s_trap")), "{:?}", c.warnings);
+    }
+
     fn cs_spec(local: [u32; 3]) -> Spec {
         Spec {
             stage: Stage::Compute,

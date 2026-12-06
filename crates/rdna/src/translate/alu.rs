@@ -197,6 +197,11 @@ fn unsupported(tr: &mut T, ins: &Inst) {
     tr.warn(format!("{:#x}: unsupported {}", ins.pc, ins.name().unwrap_or("<unknown>")));
 }
 
+/// COMPUTE_PGM_RSRC2 bit 6, TRAP_PRESENT (Mesa gfx10 register tables). PAL
+/// (gfx9Device.cpp, from rsrc2.TRAP_PRESENT) describes it as whether a trap
+/// handler is enabled for the wave.
+const CS_RSRC2_TRAP_PRESENT: u32 = 1 << 6;
+
 fn sopp(tr: &mut T, ins: &Inst, name: &str) -> R<()> {
     match name {
         "s_nop" | "s_waitcnt" | "s_inst_prefetch" | "s_clause" | "s_sendmsg" | "s_sendmsghalt" | "s_sleep" | "s_setprio" | "s_icache_inv" | "s_incperflevel" | "s_decperflevel" | "s_ttracedata" | "s_ttracedata_imm" | "s_waitcnt_depctr" | "s_round_mode" | "s_denorm_mode" | "s_wait_idle" | "s_code_end" | "s_wakeup" => {}
@@ -208,6 +213,11 @@ fn sopp(tr: &mut T, ins: &Inst, name: &str) -> R<()> {
                 tr.lds_state = 0;
             }
         }
+        // RDNA2 ISA, Trap and Exception Registers: with STATUS.TRAP_EN = 0 all
+        // traps are ignored and "s_trap is converted by hardware to NOP".
+        // A compute program whose RSRC2 has no TRAP_PRESENT has no handler, so
+        // s_trap does nothing (the same as s_nop). Any other case stays refused.
+        "s_trap" if tr.spec.stage == Stage::Compute && tr.spec.cs_rsrc2 & CS_RSRC2_TRAP_PRESENT == 0 => {}
         _ => unsupported(tr, ins),
     }
     Ok(())

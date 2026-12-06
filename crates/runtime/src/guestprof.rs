@@ -52,17 +52,26 @@ fn sampler() {
     let mut guest_labels: HashMap<u64, String> = HashMap::new();
     let inner = std::env::var("DS_PROFILE_GUEST_INNER").ok().as_deref() == Some("1");
     let exec_too = std::env::var("DS_PROFILE_EXEC").ok().as_deref() == Some("1");
+    // (`DS_PROFILE_EVERY_US=<us>`, 200 or more: the sampling period instead of 5 ms;
+    // `DS_PROFILE_NATIVE_ONLY=1`: the native line's threads only, not the title's: an arrival's
+    // two worst frames held 23 of the executor's samples at 5 ms, run -173629.)
+    let every = std::env::var("DS_PROFILE_EVERY_US").ok().and_then(|v| v.parse::<u64>().ok()).filter(|&u| u >= 200).unwrap_or(5000);
+    let native_only = exec_too && std::env::var("DS_PROFILE_NATIVE_ONLY").ok().as_deref() == Some("1");
+    if every != 5000 || native_only {
+        crate::info!("guest profiler: every {every} us{}", if native_only { ", the native line's threads only" } else { "" });
+    }
     let mut frame_names: HashMap<u64, String> = HashMap::new();
     loop {
-        std::thread::sleep(std::time::Duration::from_millis(5));
-        let mut threads: Vec<(u32, String)> = match crate::thread::THREADS.try_lock() {
-            Some(t) => t
+        std::thread::sleep(std::time::Duration::from_micros(every));
+        let mut threads: Vec<(u32, String)> = match (native_only, crate::thread::THREADS.try_lock()) {
+            (true, _) => Vec::new(),
+            (false, Some(t)) => t
                 .iter()
                 .filter(|g| g.exited.try_lock().is_some_and(|e| e.is_none()))
                 .map(|g| (g.host_tid.load(std::sync::atomic::Ordering::Relaxed) as u32, g.name()))
                 .filter(|(tid, _)| *tid != 0)
                 .collect(),
-            None => continue,
+            (false, None) => continue,
         };
         // (`DS_PROFILE_EXEC=1`, the native line's diagnosis: the native executor's host thread too.)
         if exec_too {

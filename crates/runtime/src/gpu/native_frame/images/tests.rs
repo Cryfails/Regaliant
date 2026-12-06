@@ -215,23 +215,136 @@ fn with_level(mut w: [u32; 8], level: u32) -> [u32; 8] {
     w
 }
 
-/// AMD's RDNA2 ISA (Table 45) says the T# resource level is "set to 1" and gives 0 no meaning, so 0 is not proven:
-/// it refuses by name. Where it must change nothing: level 1 decodes the same texture, and the lax sheet read still
-/// shows a level 0 texture.
+const S: ImageUses = ImageUses { sample: true, gather: false, fetch: false, other: false };
+const G: ImageUses = ImageUses { sample: false, gather: true, fetch: false, other: false };
+const F: ImageUses = ImageUses { sample: false, gather: false, fetch: true, other: false };
+const SGF: ImageUses = ImageUses { sample: true, gather: true, fetch: true, other: false };
+
+/// A T# of type `ty` and format code `fmt`, `w` x `h`, views level `base`..=`last` of a chain of `max_mip + 1` levels
+/// (`max_mip` 0: the view's last level is the chain), DCC on or off, resource level `level`; identity selectors, 64 KiB S.
+fn tsharp(ty: u32, fmt: u32, (w, h): (u32, u32), (base, last, max_mip): (u32, u32, u32), dcc: bool, level: u32) -> [u32; 8] {
+    let dst = 4 | (5 << 3) | (6 << 6) | (7 << 9);
+    let (wm, hm) = (w - 1, h - 1);
+    [
+        0x0010_0000,
+        (fmt << 20) | ((wm & 3) << 30),
+        (wm >> 2) | (hm << 14) | (level << 31),
+        dst | (base << 12) | (last << 16) | (9 << 20) | (ty << 28),
+        0,
+        max_mip << 4,
+        if dcc { DCC_ENABLE } else { 0 },
+        0,
+    ]
+}
+
+/// What the table proves, as a T# of each row (the probe's own size and chain): the bit 31 = 0 T# is accepted for the
+/// ops of the row and decodes to exactly what the bit 31 = 1 T# does. Where it must change: this is what was refused.
 #[test]
-fn texture_spec_refuses_resource_level_zero_by_name() {
-    assert_eq!(name::TEXTURE_RESOURCE_LEVEL_ZERO, "texture_resource_level_zero");
-    assert_eq!(texture_spec(&with_level(good(), 0)).unwrap_err(), name::TEXTURE_RESOURCE_LEVEL_ZERO);
-    for w in TITLE_ASSETS {
-        // Level 1 as the game wrote it; the same words with level 0 refuse.
-        assert!(texture_spec(&w).is_ok(), "{w:08x?}");
-        assert_eq!(texture_spec(&with_level(w, 0)).unwrap_err(), name::TEXTURE_RESOURCE_LEVEL_ZERO, "{w:08x?}");
+fn level_zero_inside_a_row_is_accepted_and_read_as_one() {
+    assert_eq!(ROWS.len(), 9);
+    let same = |zero: &[u32; 8], uses: ImageUses| {
+        let one = {
+            let mut w = *zero;
+            w[2] |= 1 << 31;
+            w
+        };
+        let (z, o) = (texture_spec_for(zero, uses).unwrap(), texture_spec(&one).unwrap());
+        assert_eq!((z.format, z.dim, z.levels, z.layers, z.base_level, z.view_levels, z.dcc), (o.format, o.dim, o.levels, o.layers, o.base_level, o.view_levels, o.dcc), "{zero:08x?}");
+        let sw = |m: vk::ComponentMapping| [m.r.as_raw(), m.g.as_raw(), m.b.as_raw(), m.a.as_raw()];
+        assert_eq!((z.t.base, z.t.width, z.t.height, z.t.sw_mode, sw(z.swizzle)), (o.t.base, o.t.width, o.t.height, o.t.sw_mode, sw(o.swizzle)));
+    };
+    // 2D: full chains and a view from level 1, every row's three ops alone and together.
+    for (fmt, size, mips) in [(71, (1920, 1080), 4), (56, (256, 256), 9), (20, (256, 256), 9), (22, (512, 512), 6), (169, (256, 256), 9), (181, (256, 256), 9)] {
+        let dcc = fmt == 71;
+        for (base, last) in [(0, mips - 1), (1, 2), (0, 0)] {
+            let w = tsharp(9, fmt, size, (base, last, mips - 1), dcc, 0);
+            for u in [S, G, F, SGF, ImageUses { sample: true, fetch: true, ..Default::default() }] {
+                same(&w, u);
+            }
+        }
     }
-    let (one, zero) = (texture_spec(&good()).unwrap(), texture_spec_with(&with_level(good(), 0), true).unwrap());
-    assert_eq!((one.format, one.dim, one.levels, one.layers), (zero.format, zero.dim, zero.levels, zero.layers));
-    // The order: an unread bit still names itself first; the level is checked before the min lod and the type.
-    assert_eq!(texture_spec(&with_level(with(6, 1), 0)).unwrap_err(), name::TEXTURE_WORDS);
-    assert_eq!(texture_spec(&with_level(with(0, 0), 0)).unwrap_err(), name::TEXTURE_RESOURCE_LEVEL_ZERO);
+    // 2D array, RGBA8, 6 layers (w4 = layers - 1).
+    let mut arr = tsharp(13, 56, (128, 128), (0, 7, 7), false, 0);
+    arr[4] = 5;
+    same(&arr, SGF);
+    // 3D RGBA8: the envelope takes sample and fetch; the rest of the decode still refuses a volume.
+    let vol = tsharp(10, 56, (64, 64), (0, 3, 3), false, 0);
+    assert_eq!(envelope::check(&vol, ImageUses { sample: true, fetch: true, ..Default::default() }), Ok(()));
+    assert_eq!(texture_spec_for(&vol, ImageUses { sample: true, fetch: true, ..Default::default() }).unwrap_err(), name::TEXTURE_3D);
+    // The title's render-target T# (3840x2160 RGBA16F, level 0, one mip), DCC on and off: sample, gather, fetch.
+    for dcc in [true, false] {
+        let w = tsharp(9, 71, (3840, 2160), (0, 0, 0), dcc, 0);
+        same(&w, SGF);
+    }
+    // The title's own words (w5 perf_mod 7, DCC fields in w6 and w7).
+    let (a, b) = (texture_spec_for(&TITLE_A, S).unwrap(), texture_spec_for(&TITLE_B, S).unwrap());
+    assert!(a.dcc && !b.dcc);
+    assert_eq!(texture_spec_for(&TITLE_A, SGF).unwrap().format, texture_spec(&with_level(TITLE_A, 1)).unwrap().format);
+}
+
+/// Outside every row: refused as `texture_resource_level_zero:<clause>`, the clause the first failing column.
+#[test]
+fn level_zero_outside_a_row_names_what_is_outside() {
+    let n = |w: [u32; 8], u: ImageUses| texture_spec_for(&w, u).unwrap_err();
+    let rgba8 = |ty, mips: (u32, u32, u32)| tsharp(ty, 56, (256, 256), mips, false, 0);
+    // msaa (and FMASK, which is an MSAA type): always, whatever the format and op.
+    for ty in [14, 15] {
+        assert_eq!(n(rgba8(ty, (0, 0, 0)), SGF), "texture_resource_level_zero:msaa");
+    }
+    // type: cube, 1D, 1D array, no type.
+    for ty in [11, 8, 12, 0, 1] {
+        assert_eq!(n(rgba8(ty, (0, 0, 0)), SGF), "texture_resource_level_zero:type", "type {ty}");
+    }
+    // format: a type with rows but another format (RGBA8 SNORM 57, sRGB BC1 170, RGBA16 UNORM 65); a 3D with a format no 3D row has.
+    for fmt in [57, 170, 65, 128, 182] {
+        assert_eq!(n(tsharp(9, fmt, (256, 256), (0, 0, 0), false, 0), SGF), "texture_resource_level_zero:format", "format {fmt}");
+    }
+    assert_eq!(n(tsharp(13, 71, (128, 128), (0, 0, 0), false, 0), SGF), "texture_resource_level_zero:format");
+    assert_eq!(n(tsharp(10, 71, (64, 64), (0, 0, 0), false, 0), SGF), "texture_resource_level_zero:format");
+    // dcc: a format whose row has DCC off only, and a DCC-on 2D array.
+    assert_eq!(n(tsharp(9, 56, (256, 256), (0, 0, 0), true, 0), S), "texture_resource_level_zero:dcc");
+    assert_eq!(n(tsharp(9, 22, (512, 512), (0, 0, 0), true, 0), S), "texture_resource_level_zero:dcc");
+    // levels: past the row's chain; a render-target size with a view of level 1, or a chain of two.
+    assert_eq!(n(tsharp(9, 71, (1920, 1080), (0, 4, 4), true, 0), S), "texture_resource_level_zero:levels");
+    assert_eq!(n(tsharp(9, 56, (1024, 1024), (0, 9, 9), false, 0), S), "texture_resource_level_zero:levels");
+    assert_eq!(n(tsharp(9, 71, (3840, 2160), (1, 1, 1), false, 0), S), "texture_resource_level_zero:levels");
+    assert_eq!(n(tsharp(9, 71, (3840, 2160), (0, 1, 1), false, 0), S), "texture_resource_level_zero:levels");
+    // size: the render-target row was measured on the 3840x2160 T# only.
+    assert_eq!(n(tsharp(9, 71, (1920, 1080), (0, 0, 0), false, 0), S), "texture_resource_level_zero:size");
+    // op: store or atomic or resource info or compare (`other`), 3D gather, and no operation proven at all.
+    let rt = tsharp(9, 71, (3840, 2160), (0, 0, 0), true, 0);
+    assert_eq!(n(rt, ImageUses { other: true, ..Default::default() }), "texture_resource_level_zero:op");
+    assert_eq!(n(rt, ImageUses { sample: true, other: true, ..Default::default() }), "texture_resource_level_zero:op");
+    assert_eq!(n(rt, ImageUses::default()), "texture_resource_level_zero:op");
+    assert_eq!(texture_spec(&rt).unwrap_err(), "texture_resource_level_zero:op");
+    assert_eq!(envelope::check(&tsharp(10, 56, (64, 64), (0, 3, 3), false, 0), G), Err("texture_resource_level_zero:op"));
+    assert_eq!(envelope::check(&tsharp(10, 56, (64, 64), (0, 3, 3), false, 0), SGF), Err("texture_resource_level_zero:op"));
+    // The order: an unread bit still names itself first.
+    assert_eq!(texture_spec_for(&with_level(with(6, 1), 0), SGF).unwrap_err(), name::TEXTURE_WORDS);
+    // The refusal names (stable: rows are matched by them).
+    assert_eq!(name::TEXTURE_RESOURCE_LEVEL_ZERO, "texture_resource_level_zero");
+}
+
+/// Where it must change nothing: the bit 31 = 1 T# is decoded the same whatever the op proof says (none, store, a compare).
+#[test]
+fn level_one_is_unchanged_by_the_envelope() {
+    let all = [ImageUses::default(), S, G, F, SGF, ImageUses { other: true, ..Default::default() }];
+    let mut words = vec![good(), with_level(TITLE_A, 1), with_level(TITLE_B, 1)];
+    words.extend(TITLE_ASSETS);
+    for w in words {
+        let base = texture_spec(&w).unwrap();
+        for u in all {
+            let z = texture_spec_for(&w, u).unwrap();
+            assert_eq!((z.format, z.dim, z.levels, z.layers, z.dcc), (base.format, base.dim, base.levels, base.layers, base.dcc), "{w:08x?}");
+        }
+    }
+    // A level 1 T# with a format, type or dcc no row has still decodes (or refuses) by the old rules, not by the envelope.
+    assert_eq!(texture_spec_for(&tsharp(9, 57, (256, 256), (0, 0, 0), false, 1), ImageUses::default()).map(|s| s.format), Ok(vk::Format::R8G8B8A8_SNORM));
+    assert_eq!(texture_spec_for(&tsharp(14, 56, (256, 256), (0, 0, 0), false, 1), SGF).unwrap_err(), name::TEXTURE_TYPE);
+    // The lax sheet read still shows a level 0 texture whatever the proof.
+    assert!(texture_spec_with(&with_level(good(), 0), true, ImageUses::default()).is_ok());
+    // A texture without the compression bit starts with no hole; the hole name is its own.
+    assert_eq!(name::TEXTURE_DCC, "texture_dcc");
 }
 
 #[test]
@@ -241,18 +354,15 @@ fn texture_spec_reads_resource_level_perf_mod_and_dcc() {
     for w in TITLE_ASSETS {
         assert_eq!(unread_field(&w), None, "{w:08x?}");
     }
-    // The decode (not only the unread-bit check) takes them; `dcc` is set for A only.
-    // A and B have the resource level bit clear (render-target T#): refused by name, never taken as level 1.
-    assert_eq!(texture_spec(&TITLE_A).unwrap_err(), name::TEXTURE_RESOURCE_LEVEL_ZERO);
-    let a = texture_spec(&with_level(TITLE_A, 1)).unwrap();
-    assert!(a.dcc);
-    assert_eq!(texture_spec(&TITLE_B).unwrap_err(), name::TEXTURE_RESOURCE_LEVEL_ZERO);
-    assert!(!texture_spec(&with_level(TITLE_B, 1)).unwrap().dcc);
+    // The decode (not only the unread-bit check) takes them; `dcc` is set for A only. A and B have the resource level bit
+    // clear (render-target T#): with no proven op they refuse by clause, with a sample they are read as level 1.
+    assert_eq!(texture_spec(&TITLE_A).unwrap_err(), "texture_resource_level_zero:op");
+    assert!(texture_spec_for(&TITLE_A, S).unwrap().dcc);
+    assert_eq!(texture_spec(&TITLE_B).unwrap_err(), "texture_resource_level_zero:op");
+    assert!(!texture_spec_for(&TITLE_B, S).unwrap().dcc);
     for w in TITLE_ASSETS {
         assert!(!texture_spec(&w).unwrap().dcc, "{w:08x?}");
     }
-    // A texture without the compression bit starts with no hole; the hole name is its own.
-    assert_eq!(name::TEXTURE_DCC, "texture_dcc");
 }
 
 /// Where it must change nothing: bits no source proves still refuse, and the DCC fields are read only with the
@@ -503,4 +613,24 @@ fn the_memory_a_surface_covers_counts_every_array_slice_and_names_what_it_cannot
     // The stencil plane: one byte a texel, its own base and mode.
     let t = TargetSpec { format: vk::Format::D32_SFLOAT_S8_UINT, ..t };
     assert_eq!(stencil_bytes(&t, 27 << 4 | 1, 0x10e0000000).map(|r| r.base), Ok(0x10e0000000));
+}
+
+/// The op kinds by instruction name: only a plain sample, a non-compare gather and a fetch are proven kinds.
+#[test]
+fn image_op_kinds_by_name() {
+    let k = |n: &str| envelope::kind_of(Some(n));
+    for n in ["image_sample", "image_sample_l", "image_sample_lz", "image_sample_b", "image_sample_cl", "image_sample_d"] {
+        assert_eq!(k(n), S, "{n}");
+    }
+    for n in ["image_gather4", "image_gather4_l", "image_gather4_lz", "image_gather4_cl", "image_gather4_b"] {
+        assert_eq!(k(n), G, "{n}");
+    }
+    for n in ["image_load", "image_load_mip"] {
+        assert_eq!(k(n), F, "{n}");
+    }
+    let other = ImageUses { other: true, ..Default::default() };
+    for n in ["image_sample_c", "image_sample_c_l", "image_gather4_c", "image_gather4_c_lz", "image_load_pck", "image_load_mip_pck_sgn", "image_store", "image_store_mip", "image_atomic_add", "image_get_resinfo", "image_get_lod"] {
+        assert_eq!(k(n), other, "{n}");
+    }
+    assert_eq!(envelope::kind_of(None), other);
 }

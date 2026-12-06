@@ -1082,7 +1082,15 @@ pub fn wave_order_can_matter(insts: &[rdna::Inst]) -> bool {
 }
 
 /// The program's plan, the one its dispatches share.
-type Facts = Result<(Arc<Plan>, bool), &'static str>;
+type Facts = Result<Arc<Analysed>, &'static str>;
+
+/// The plan, what its instructions do with each image resource (`images::image_uses`), and whether its result can
+/// depend on the order its waves run in (`wave_order_can_matter`).
+pub struct Analysed {
+    pub plan: Plan,
+    pub image_uses: Vec<super::issue::seam::ImageUses>,
+    pub order_matters: bool,
+}
 
 /// The consumer lane G adds to the M1 walk: one per frame replay, on the walk's thread.
 pub struct SeamCompute {
@@ -1130,9 +1138,8 @@ impl SeamCompute {
         self.facts.retain(|_, f| f.is_ok());
     }
 
-    /// The analysis plan of the program at `addr`, proven to be the program the walk named by its hash, and whether
-    /// its result can depend on the order its waves run in (`wave_order_can_matter`).
-    fn plan(&mut self, arena: &dyn Arena, program: u64, addr: u64, user_sgprs: u32) -> Result<(Arc<Plan>, bool), Why> {
+    /// The analysis of the program at `addr`, proven to be the program the walk named by its hash.
+    fn plan(&mut self, arena: &dyn Arena, program: u64, addr: u64, user_sgprs: u32) -> Result<Arc<Analysed>, Why> {
         let key = (program, addr, user_sgprs);
         if let Some(f) = self.facts.get(&key) {
             return f.clone().map_err(|n| Why::at(n, addr));
@@ -1158,8 +1165,12 @@ impl SeamCompute {
             }
             let insts = rdna::decode_program(&words[..n]).map_err(|_| refusal::PGM_UNDECODABLE)?;
             let plan = rdna::analysis::analyze_opts(&insts, user_sgprs as u16, 0, false);
-            let order = wave_order_can_matter(&insts);
-            return if plan.errors.is_empty() { Ok((Arc::new(plan), order)) } else { Err(refusal::PLAN_ERRORS) };
+            if !plan.errors.is_empty() {
+                return Err(refusal::PLAN_ERRORS);
+            }
+            let order_matters = wave_order_can_matter(&insts);
+            let image_uses = super::images::image_uses(&insts, &plan);
+            return Ok(Arc::new(Analysed { plan, image_uses, order_matters }));
         }
         Err(if read_any { refusal::PGM_HASH_DIFFERS } else { refusal::PGM_UNREADABLE })
     }
@@ -1290,10 +1301,11 @@ impl SeamCompute {
 
         // The program's resources, as its own code names them.
         let code_base = program_address(regs);
-        let (plan, order_matters) = self.plan(cx.io.arena, program, code_base, user_sgprs)?;
+        let analysed = self.plan(cx.io.arena, program, code_base, user_sgprs)?;
+        let plan = &analysed.plan;
         // The graphics pipe ignores ORDER_MODE: what order it launches the waves in is unproven (`INITIATOR_ORDER_MODE`).
         // An asynchronous compute queue is unordered, as Vulkan is.
-        if at.queue == crate::gpu::GFX && order_matters {
+        if at.queue == crate::gpu::GFX && analysed.order_matters {
             return Err(Why::at(refusal::GFX_DISPATCH_ORDER_UNPROVEN, code_base));
         }
         let same = plan.resources.len() == prog.bindings.len()
@@ -1386,7 +1398,8 @@ impl SeamCompute {
                     if want != slot.spec {
                         return Err(Why::at(refusal::SPEC_DIFFERS, t.base));
                     }
-                    let surface = cx.images.texture(&mut cx.io, &w, res.written).map_err(|n| Why::named(refusal::IMAGE_UNRESOLVED, n, t.base))?;
+                    let uses = analysed.image_uses.get(i).copied().unwrap_or_default();
+                    let surface = cx.images.texture_used(&mut cx.io, &w, res.written, uses).map_err(|n| Why::named(refusal::IMAGE_UNRESOLVED, n, t.base))?;
                     // A texture a skipped buffer write may have overwritten (an image a skipped command would have
                     // written is the image store's: `read_before_write` by the surface's base).
                     if super::images::texture_bytes(&w).is_ok_and(|r| cx.unrun.covers_memory(r)) {
@@ -1530,10 +1543,11 @@ impl SeamCompute {
         if user_sgprs > MAX_USER_SGPRS {
             return cx.unrun.raise("dispatch_user_sgprs");
         }
-        let plan = match self.plan(cx.io.arena, program, addr, user_sgprs) {
-            Ok((p, _)) => p,
+        let analysed = match self.plan(cx.io.arena, program, addr, user_sgprs) {
+            Ok(a) => a,
             Err(e) => return cx.unrun.raise(e.verdict),
         };
+        let plan = &analysed.plan;
         let user: Vec<u32> = (0..user_sgprs).map(|i| regs.get(Space::Sh, REG_USER_DATA + i)).collect();
         enum Store {
             Buffer(GuestRange),

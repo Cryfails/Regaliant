@@ -9,6 +9,7 @@
 //! semantics. Draws and dispatches are decoded and counted (by form), not run, and their indirect
 //! arguments are not read (the GPU writes them, and no GPU work runs: no unproven read).
 
+use super::compute::{At, ComputeBook, DispatchPacket, GuestRange, ProgramRegistry, refusal};
 use super::effects::{Host, LabelBook, addr64, compare};
 use super::regs::{REG_VGT_INDEX_TYPE, Regs, Space};
 use super::savefmt::RegSeed;
@@ -128,6 +129,8 @@ pub struct Reader {
     pub spine_error: Option<&'static str>,
     /// A stop happened inside the current game submission.
     sub_stopped: bool,
+    /// Compute dispatch accounting and the dispatch consumer (`compute.rs`); None: dispatches are only counted by form.
+    pub cs: Option<ComputeBook>,
     pub(super) index_base: u64,
     pub(super) index_count: u32,
     pub(super) num_instances: u32,
@@ -165,6 +168,7 @@ impl Reader {
             spine: None,
             spine_error: None,
             sub_stopped: false,
+            cs: None,
             index_base: 0,
             index_count: 0,
             num_instances: 1,
@@ -178,6 +182,11 @@ impl Reader {
             in_wait_ns: 0,
             abandon: false,
         }
+    }
+
+    /// Counts each dispatch under its program's registered content hash (`NFRAME CS` rows).
+    pub fn enable_compute(&mut self, registry: Arc<dyn ProgramRegistry>) {
+        self.cs = Some(ComputeBook::new(registry));
     }
 
     pub fn reg(&self, space: Space, index: u32) -> u32 {
@@ -465,7 +474,7 @@ impl Reader {
                 self.notify(opcode, at, n, p);
             }
             op::DISPATCH_DIRECT | op::DISPATCH_INDIRECT => {
-                self.dispatch(opcode, h);
+                self.dispatch(opcode, h, n, p);
                 self.notify(opcode, at, n, p);
             }
             op::WRITE_DATA => self.write_data(n, p),
@@ -563,14 +572,45 @@ impl Reader {
         self.hook = Some(hook);
     }
 
-    fn dispatch(&mut self, opcode: u32, h: u32) {
+    fn dispatch(&mut self, opcode: u32, h: u32, n: u64, p: &dyn Fn(u64) -> u32) {
         self.note_unrun_writer();
         self.counts.dispatches += 1;
         if opcode == op::DISPATCH_INDIRECT {
             self.counts.indirect_dispatches += 1;
         }
-        if h & 1 != 0 && self.pred.is_some() {
+        let predicated = h & 1 != 0 && self.pred.is_some();
+        if predicated {
             self.skips.note(name::PREDICATION_NOT_APPLIED);
+        }
+        if self.cs.is_some() {
+            self.cs_dispatch(opcode, predicated, n, p);
+        }
+    }
+
+    /// The compute accounting of one dispatch: its program (by the registered content hash), direct or
+    /// indirect, and the consumer if one is installed. The indirect arguments are not read here (the GPU
+    /// writes them): the packet names their range.
+    fn cs_dispatch(&mut self, opcode: u32, predicated: bool, n: u64, p: &dyn Fn(u64) -> u32) {
+        let indirect = opcode == op::DISPATCH_INDIRECT;
+        // Direct: [x, y, z, initiator]. Indirect, compute queues: [address lo, address hi, initiator];
+        // graphics ring: [offset from the SET_BASE base, initiator] (as the old core reads them).
+        let packet = if !indirect {
+            if n >= 4 {
+                Ok(DispatchPacket { groups: Some([p(0), p(1), p(2)]), indirect: None, initiator: p(3), predicated })
+            } else {
+                Err(refusal::PACKET_SHORT)
+            }
+        } else if n >= 3 {
+            Ok(DispatchPacket { groups: None, indirect: Some(GuestRange { base: addr64(p(0), p(1)), len: 12 }), initiator: p(2), predicated })
+        } else if n >= 2 {
+            Ok(DispatchPacket { groups: None, indirect: Some(GuestRange { base: self.dispatch_indirect_base + p(0) as u64, len: 12 }), initiator: p(1), predicated })
+        } else {
+            Err(refusal::PACKET_SHORT)
+        };
+        let at = At { queue: self.queue, submit: self.counts.submits, packet: self.cur_packet, seq: self.counts.packets };
+        let addr = super::compute::program_address(&self.regs);
+        if let Some(cs) = self.cs.as_mut() {
+            cs.dispatch(&*self.host, &at, packet, addr, &self.regs, indirect);
         }
     }
 

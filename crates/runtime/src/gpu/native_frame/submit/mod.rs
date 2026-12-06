@@ -11,11 +11,9 @@
 //! rows); `Backend` is the seam to the device, a handful of calls (`device::VkBackend` is the thin Vulkan side and
 //! the only part no unit test runs). `waits` holds the pure wait rules, `rows` the counters.
 //!
-//! Selector: with `DS_NATIVE_FRAME=1` and `DS_NATIVE_SUBMIT=1` the readers attach to the one `Spine`. With
-//! `DS_NATIVE_SUBMIT` unset S is INERT: nothing here is built or called, and the reader's step 1 label path
-//! (a label written the moment its packet is reached) runs byte for byte as before, so step 1's counts do not
-//! change. (`DS_NATIVE_SUBMIT` is lane-local until the wave 2 merge; the lead then folds it into
-//! `native_frame::selected`, no second switch.)
+//! Selector: the one switch `native_frame::selected` (`DS_NATIVE_FRAME=1`). With it on, every native reader attaches to the one
+//! `Spine` (`global`, built on the first reader). With it off the native worker never runs, so nothing here is built or called
+//! and the old command processor runs as before. There is no second switch.
 //!
 //! Order and deadlock rules (draft DRAFT-S2-SUBMIT.md section 2.4):
 //! * per queue, batches are submitted in value order by the queue's own reader thread; values are 1, 2, 3 ... with
@@ -1055,22 +1053,6 @@ impl WriteFacts for NativeFacts {
 // ---------------------------------------------------------------------------------------------
 // The process's spine and the selector
 // ---------------------------------------------------------------------------------------------
-
-/// `DS_NATIVE_SUBMIT=1` (with `DS_NATIVE_FRAME=1`): the readers use S. Unset, S is inert (read once).
-pub fn selected() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = super::selected() && enabled_by(std::env::var("DS_NATIVE_SUBMIT").ok().as_deref());
-        if on {
-            crate::info!("native_frame: DS_NATIVE_SUBMIT=1, labels are written after the queue timeline passes (lane S)");
-        }
-        on
-    })
-}
-
-pub fn enabled_by(value: Option<&str>) -> bool {
-    value == Some("1")
-}
 
 static GLOBAL: OnceLock<Result<Arc<Spine>, &'static str>> = OnceLock::new();
 

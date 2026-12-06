@@ -766,13 +766,21 @@ fn submit_latency_buckets_are_powers_of_two_microseconds() {
 }
 
 #[test]
-fn submit_selector_is_off_unless_the_value_is_one() {
-    assert!(!enabled_by(None));
-    assert!(!enabled_by(Some("0")));
-    assert!(!enabled_by(Some("true")));
-    assert!(enabled_by(Some("1")));
-    // The test process sets neither variable: S is inert.
-    assert!(!selected());
+fn submit_has_no_second_switch_and_is_reached_only_from_the_native_worker() {
+    // One switch: `native_frame::selected` (DS_NATIVE_FRAME). This module reads no environment variable of its own.
+    let code = |t: &str| t.lines().filter(|l| !l.trim_start().starts_with("//")).collect::<Vec<_>>().join(" ");
+    let own = code(include_str!("mod.rs"));
+    assert!(!own.contains("DS_NATIVE_SUBMIT") && !own.contains("env::var"), "submit holds its own switch");
+    // The spine is built only by `global`, and `global` is called from one place: the native worker, which runs only when
+    // the one selector is on. With the selector off the old command processor runs and no spine is ever built.
+    let frame = include_str!("../mod.rs");
+    let calls: Vec<&str> = frame.lines().filter(|l| l.contains("submit::global()")).map(str::trim).collect();
+    assert_eq!(calls, ["match submit::global() {"]);
+    assert!(frame.find("submit::global()").unwrap() > frame.find("pub(super) fn worker(").unwrap());
+    let gpu_mod = include_str!("../../mod.rs");
+    assert!(gpu_mod.contains("if native_frame::selected() { native_frame::worker(q, &name) } else { worker(q, &name) }"));
+    // This test process never selected the native reader, so nothing built a spine.
+    assert!(snapshot().is_none());
 }
 
 // ---------------------------------------------------------------------------------------------

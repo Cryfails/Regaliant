@@ -2472,9 +2472,9 @@ fn image_with(tr: &mut T, ins: &Inst) -> R<()> {
     let u = tr.t.u32;
     let f = tr.t.f32;
     let Some(&(ri, si)) = tr.plan.inst_res.get(&ins.pc) else { return Err(format!("{:#x}: image op without resource", ins.pc)) };
-    let (var, img_ty, rdim, class, storage, depth, mips) = {
+    let (var, img_ty, rdim, class, storage, depth, mips, bind) = {
         let ir = &tr.images[&ri];
-        (ir.var, ir.img_ty, ir.dim, ir.class, ir.storage, ir.depth, ir.mips)
+        (ir.var, ir.img_ty, ir.dim, ir.class, ir.storage, ir.depth, ir.mips, ir.bind)
     };
     // 16-bit addresses (A16) and data (D16): image_load / image_store only.
     let (a16, d16) = (ins.mimg_a16(), ins.mimg_d16());
@@ -2515,6 +2515,11 @@ fn image_with(tr: &mut T, ins: &Inst) -> R<()> {
             let z = tr.u(0);
             let pt = tr.b.type_pointer(None, StorageClass::UniformConstant, img_ty);
             let p = e(tr.b.access_chain(pt, None, var, [z]))?;
+            e(tr.b.load(img_ty, None, p, None, []))?
+        }
+        None if bind.is_some() => {
+            // An element of the bindless table, at the index the SGPR data's bind block holds.
+            let p = tr.bindless_element(var, img_ty, bind.unwrap_or_default())?;
             e(tr.b.load(img_ty, None, p, None, []))?
         }
         None => e(tr.b.load(img_ty, None, var, None, []))?,
@@ -2996,8 +3001,7 @@ fn sample(tr: &mut T, ins: &Inst, name: &str, image: Word, img_ty: Word, si: Opt
     if has_c && !depth && !manual_cmp && !get_lod {
         tr.warn(format!("{:#x}: depth comparison on a color {rdim:?} image (not emulated)", ins.pc));
     }
-    let svar = tr.sampler_var(sidx, has_c && !manual_cmp && !get_lod)?;
-    let sampler = e(tr.b.load(tr.sampler_ty, None, svar, None, []))?;
+    let sampler = tr.sampler_value(sidx, has_c && !manual_cmp && !get_lod)?;
     let si_ty = tr.b.type_sampled_image(img_ty);
     let simg = e(tr.b.sampled_image(si_ty, None, image, sampler))?;
     if tr.plan.inst_res.get(&ins.pc).is_some_and(|&(r, _)| tr.image_tables.contains_key(&r)) {

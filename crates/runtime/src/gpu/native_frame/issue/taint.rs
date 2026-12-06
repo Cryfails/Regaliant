@@ -17,6 +17,26 @@ pub type Rect = (u32, u32, u32, u32);
 /// The whole surface.
 pub const ALL: Rect = (0, 0, u32::MAX, u32::MAX);
 
+/// The kind prefix of a test-only stand-in (`--run-all`): a command that ran on what a stand-in supplied names it,
+/// `stand_in:<name>`, beside the refusal it covers.
+pub const STAND_IN: &str = "stand_in:";
+/// The stand-ins of the lax compute store (`direct/store/lax.rs`): `stand_in:lax_<form>`.
+pub const STAND_IN_LAX: &str = "stand_in:lax_";
+
+/// The tainted commands each stand-in ran (a command counts once per stand-in): the run-all summary's count.
+pub fn stand_in_counts(t: &Taint) -> BTreeMap<&str, u64> {
+    let mut counts: BTreeMap<&str, u64> = BTreeMap::new();
+    for reasons in t.cmds.values() {
+        let mut names: Vec<&str> = reasons.iter().map(|r| r.kind.as_str()).filter(|k| k.starts_with(STAND_IN)).collect();
+        names.sort_unstable();
+        names.dedup();
+        for n in names {
+            *counts.entry(&n[STAND_IN.len()..]).or_default() += 1;
+        }
+    }
+    counts
+}
+
 /// The most roots one reason lists (the others are counted, not listed).
 pub const MAX_ROOTS: usize = 8;
 
@@ -210,6 +230,23 @@ mod tests {
         assert_eq!(t.origin[&12], BTreeSet::from([4, 6]), "10 is replaced by what it came from");
         assert!(t.is_tainted(10) && t.is_tainted(12) && !t.is_tainted(4));
         assert!(!t.finish(13), "nothing found: clean");
+    }
+
+    #[test]
+    fn a_stand_in_names_itself_and_is_counted_once_per_command() {
+        let mut t = Taint::default();
+        t.note("stand_in:lax_wave_mode", 0x10, &[]);
+        t.note("store_miss", 0x10, &[]);
+        assert!(t.finish(3));
+        t.note("stand_in:lax_wave_mode", 0x20, &[]);
+        t.note("stand_in:lax_cross_lane", 0x20, &[]);
+        assert!(t.finish(4));
+        t.note("read_before_write", 0x30, &[]);
+        assert!(t.finish(5));
+        let c = stand_in_counts(&t);
+        assert_eq!(c.get("lax_wave_mode"), Some(&2));
+        assert_eq!(c.get("lax_cross_lane"), Some(&1));
+        assert_eq!(c.len(), 2);
     }
 
     #[test]

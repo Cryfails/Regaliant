@@ -28,7 +28,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
-const USAGE_REPLAY: &str = "usage: dsport --native-replay <save dir> [--frame i] [--loop n] [--out <dir>] [--run-all] [--dump-image <display | hexbase[:level][@layer]>]... [--census [--a7 <folder>]] [--store-input <folder>] [--store <folder> --store-from <folder> | --shared <root|auto> [--keys <name>]]";
+const USAGE_REPLAY: &str = "usage: dsport --native-replay <save dir> [--frame i] [--loop n] [--out <dir>] [--run-all [--lax-store <root>]] [--dump-image <display | hexbase[:level][@layer]>]... [--census [--a7 <folder>]] [--store-input <folder> | --lax-input <folder>] [--store <folder> --store-from <folder> | --shared <root|auto> [--keys <name>]]";
 const USAGE_COMPARE: &str = "usage: dsport --native-compare <a.png> <b.png> [--out diff.png]";
 
 /// What the process sets before it brings Vulkan up here: no window, no error popups, no upscaler library.
@@ -67,6 +67,12 @@ pub struct ReplayArgs {
     /// `--run-all`: every command that can be recorded runs, on whatever the arena holds; one whose only refusals are about
     /// its input data runs tainted (`issue/taint.rs`). Test side only.
     pub run_all: bool,
+    /// `--lax-input <folder>` (with `--store-input`'s walk): the capture input of the dispatches whose forms a lax store takes one
+    /// stated way (`store/lax.rs`), and only those. Test side only.
+    pub lax_input: bool,
+    /// `--lax-store <root>` (with `--run-all`, and `--shared`): the lax store's root. A dispatch the strict store has no program for
+    /// takes its program from there, tainted `stand_in:lax_<form>` (`SavedStore::lax_compute`). Test side only.
+    pub lax_store: Option<PathBuf>,
     /// `--dump-image <what>` (repeatable): the images written after each frame's final submit (`dump.rs`). Test side only.
     pub dump: Vec<super::dump::DumpWhat>,
 }
@@ -77,7 +83,7 @@ pub fn parse_replay_args(args: &[String]) -> Result<ReplayArgs, String> {
     let (mut frame, mut loops, mut out) = (None, 0usize, PathBuf::from("native-replay-out"));
     let (mut census, mut a7, mut store_input, mut store, mut store_from) = (false, None, None, None, None);
     let (mut shared, mut keys) = (None, None);
-    let mut run_all = false;
+    let (mut run_all, mut lax_input, mut lax_store) = (false, false, None);
     let mut dump = Vec::new();
     while let Some(a) = it.next() {
         let mut value = |what: &str| it.next().cloned().ok_or_else(|| format!("{a} needs {what}. {USAGE_REPLAY}"));
@@ -93,6 +99,11 @@ pub fn parse_replay_args(args: &[String]) -> Result<ReplayArgs, String> {
             "--shared" => shared = Some(value("a folder or auto")?),
             "--keys" => keys = Some(value("a save name")?),
             "--run-all" => run_all = true,
+            "--lax-input" => {
+                store_input = Some(PathBuf::from(value("a folder")?));
+                lax_input = true;
+            }
+            "--lax-store" => lax_store = Some(PathBuf::from(value("a folder")?)),
             "--dump-image" => dump.push(super::dump::DumpWhat::parse(&value("display or a hex guest base")?).map_err(|e| format!("{e}. {USAGE_REPLAY}"))?),
             other => return Err(format!("unknown argument {other}. {USAGE_REPLAY}")),
         }
@@ -105,13 +116,19 @@ pub fn parse_replay_args(args: &[String]) -> Result<ReplayArgs, String> {
     if shared.is_some() && store.is_some() || keys.is_some() && shared.is_none() {
         return Err(format!("--shared replaces --store/--store-from, and --keys goes with --shared. {USAGE_REPLAY}"));
     }
+    if lax_store.is_some() && (!run_all || shared.is_none()) {
+        return Err(format!("--lax-store goes with --run-all and --shared: the strict store is asked first, the lax one only under --run-all. {USAGE_REPLAY}"));
+    }
+    if lax_input && (lax_store.is_some() || a7.is_some()) {
+        return Err(format!("--lax-input only writes the lax capture folder. {USAGE_REPLAY}"));
+    }
     if run_all && (census || store_input.is_some()) {
         return Err(format!("--run-all goes with the draws, not with --census or --store-input. {USAGE_REPLAY}"));
     }
     if !dump.is_empty() && (census || store_input.is_some()) {
         return Err(format!("--dump-image goes with the draws, not with --census or --store-input. {USAGE_REPLAY}"));
     }
-    Ok(ReplayArgs { save, frame, loops, out, census, a7, store_input, store, shared, keys, run_all, dump })
+    Ok(ReplayArgs { save, frame, loops, out, census, a7, store_input, store, shared, keys, run_all, lax_input, lax_store, dump })
 }
 
 /// What one run of a frame made.
@@ -274,7 +291,14 @@ fn replay(a: &ReplayArgs) -> Result<(), String> {
     };
     let shaders = match (&folders, &shared) {
         (Some((store, input)), _) => Some(Arc::new(super::savedstore::SavedStore::open(store, input)?)),
-        (None, Some((root, name))) => Some(Arc::new(super::savedstore::SavedStore::open_shared(root, name)?)),
+        (None, Some((root, name))) => {
+            let mut store = super::savedstore::SavedStore::open_shared(root, name)?;
+            // `--run-all` only (the arguments refuse it otherwise): a program the strict store lacks is looked up here.
+            if let Some(lax) = &a.lax_store {
+                store.set_lax(super::savedstore::LaxStore::open(lax, name)?);
+            }
+            Some(Arc::new(store))
+        }
         (None, None) => None,
     };
     // The frames are issued as one session: the arena, the recorder, the image store and the draw and dispatch lanes live
@@ -330,7 +354,7 @@ fn replay(a: &ReplayArgs) -> Result<(), String> {
             println!("frame {i}: census wrote {} and {}", rows.display(), groups.display());
         }
         if let Some(dir) = &a.store_input {
-            let text = super::storecap::run(&save, &host, i, dir)?;
+            let text = super::storecap::run(&save, &host, i, dir, a.lax_input)?;
             let report = a.out.join(format!("store-input-{i}.txt"));
             std::fs::write(&report, &text).map_err(|e| format!("{}: {e}", report.display()))?;
             println!("frame {i}: store input wrote {}", report.display());
@@ -691,7 +715,7 @@ mod tests {
     fn replay_args() {
         let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
         let a = parse_replay_args(&s(&["save", "--frame", "2", "--loop", "50", "--out", "o"])).unwrap();
-        assert_eq!(a, ReplayArgs { save: "save".into(), frame: Some(2), loops: 50, out: "o".into(), census: false, a7: None, store_input: None, store: None, shared: None, keys: None, run_all: false, dump: Vec::new() });
+        assert_eq!(a, ReplayArgs { save: "save".into(), frame: Some(2), loops: 50, out: "o".into(), census: false, a7: None, store_input: None, store: None, shared: None, keys: None, run_all: false, lax_input: false, lax_store: None, dump: Vec::new() });
         let a = parse_replay_args(&s(&["save", "--dump-image", "display", "--dump-image", "0x2000:1@2"])).unwrap();
         assert_eq!(a.dump, vec![super::super::dump::DumpWhat::Display, super::super::dump::DumpWhat::Image { base: 0x2000, level: 1, layer: 2 }]);
         assert!(parse_replay_args(&s(&["save", "--dump-image"])).is_err());
@@ -711,6 +735,14 @@ mod tests {
         assert_eq!((a.shared.as_deref(), a.keys.as_deref()), (Some("auto"), Some("k")));
         assert!(parse_replay_args(&s(&["save", "--keys", "k"])).is_err());
         assert!(parse_replay_args(&s(&["save", "--shared", "auto", "--store", "a", "--store-from", "b"])).is_err());
+        // The lax store is read only under --run-all, beside the shared store; the lax capture is its own mode.
+        let a = parse_replay_args(&s(&["save", "--shared", "auto", "--run-all", "--lax-store", "l"])).unwrap();
+        assert_eq!(a.lax_store, Some("l".into()));
+        assert!(parse_replay_args(&s(&["save", "--shared", "auto", "--lax-store", "l"])).is_err());
+        assert!(parse_replay_args(&s(&["save", "--run-all", "--lax-store", "l"])).is_err());
+        let a = parse_replay_args(&s(&["save", "--frame", "1", "--lax-input", "d"])).unwrap();
+        assert_eq!((a.lax_input, a.store_input), (true, Some("d".into())));
+        assert!(parse_replay_args(&s(&["save", "--lax-input", "d", "--run-all"])).is_err());
     }
 
     #[test]

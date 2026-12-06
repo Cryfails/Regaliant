@@ -104,6 +104,8 @@ pub(crate) mod refusal {
     pub const BINDING_UNSUPPORTED: &str = "compute_binding_unsupported";
     pub const SGPR_BLOCK_NOT_UNIFORM: &str = "sgpr_block_not_uniform";
     pub const IMAGE_TABLE: &str = "compute_image_table";
+    /// A lax capture's image table none of whose entries decoded as a T#.
+    pub const IMAGE_TABLE_EMPTY: &str = "compute_image_table_empty";
     /// The dispatch's resources are not the ones the program's own analysis lists (their kinds or count differ).
     pub const RESOURCE_PLAN_DIFFERS: &str = "resource_plan_differs";
 }
@@ -365,9 +367,11 @@ pub(crate) struct Lowered {
     pub recipe: Vec<RecipeRow>,
     pub resources: Vec<Resource>,
     pub warnings: Vec<String>,
+    /// The program has an image table, which only a lax lowering (`lower_with` with `tables`) admits (`lax.rs`).
+    pub lax: bool,
 }
 
-fn binding_refusal(kind: BindingKind) -> Option<&'static str> {
+fn binding_refusal(kind: BindingKind, tables: bool) -> Option<&'static str> {
     Some(match kind {
         // The loop watchdog (`Output::bindings`, a scratch buffer the translation writes when an invocation
         // leaves a loop that ran too long) is a PC safety binding, not the game's: the layout carries it, the
@@ -375,6 +379,7 @@ fn binding_refusal(kind: BindingKind) -> Option<&'static str> {
         BindingKind::SgprData | BindingKind::SgprUniform | BindingKind::Buffer(_) | BindingKind::Image(_)
             | BindingKind::ImageAlt(_) | BindingKind::StorageImage(_) | BindingKind::StorageImageMips(_)
             | BindingKind::Sampler(_) | BindingKind::CompareSampler(_) | BindingKind::Watchdog => return None,
+        BindingKind::ImageArray(_) if tables => return None,
         BindingKind::ImageArray(_) => "image_array",
         BindingKind::Gds => "gds",
         BindingKind::Debug => "debug",
@@ -421,6 +426,12 @@ fn default_resource(res: &rdna::analysis::Resource) -> Option<ResSpec> {
 /// The resource specs of a dispatch's resolved descriptors, in the plan's order (the plan the lowering makes of the
 /// capture), by the rules the dispatch consumer checks them with (`buffer_spec`, `image_spec`). A resource the dispatch resolved as another kind than the plan names, or an image table, refuses.
 pub(crate) fn resource_specs(capture: &ComputeCapture, resolved: &[Resolved]) -> Result<Vec<ResSpec>, Refusal> {
+    resource_specs_with(capture, resolved, false)
+}
+
+/// `resource_specs`; with `tables` (the lax capture, `lax.rs`) an image table takes the spec of its first entry that decodes: one
+/// dimension and number class for every entry, as the old core's table resolution takes it. No entry decoding refuses.
+pub(crate) fn resource_specs_with(capture: &ComputeCapture, resolved: &[Resolved], tables: bool) -> Result<Vec<ResSpec>, Refusal> {
     let regs = ComputeRegs::read(&capture.header)?;
     let insts = rdna::decode_program(&capture.code).map_err(|e| Refusal::with(refusal::CODE_UNDECODABLE, e.0))?;
     let plan = rdna::analysis::analyze_opts(&insts, regs.user_sgprs() as u16, 0, false);
@@ -431,6 +442,8 @@ pub(crate) fn resource_specs(capture: &ComputeCapture, resolved: &[Resolved]) ->
         return Err(Refusal::with(refusal::RESOURCE_PLAN_DIFFERS, format!("{} for {}", resolved.len(), plan.resources.len())));
     }
     plan.resources.iter().zip(resolved).enumerate().map(|(i, (res, got))| match (res.kind, got) {
+        (ResKind::ImageTable, Resolved::ImageTable(entries)) if tables => entries.iter().flatten().find_map(|t| image_spec(t).ok())
+            .ok_or_else(|| Refusal::with(refusal::IMAGE_TABLE_EMPTY, i.to_string())),
         (ResKind::ImageTable, _) => Err(Refusal::new(refusal::IMAGE_TABLE)),
         (ResKind::Buffer, Resolved::Buffer(v)) => Ok(buffer_spec(res.formatted, v)),
         (ResKind::Global, Resolved::Global(..)) => Ok(ResSpec::Global),
@@ -444,6 +457,12 @@ pub(crate) fn resource_specs(capture: &ComputeCapture, resolved: &[Resolved]) ->
 /// None where no dispatch has been seen: plain buffers and global bases take their defaults and any
 /// other resource refuses `resource_spec_unknown`.
 pub(crate) fn lower(capture: &ComputeCapture, wave64: bool, resources: Option<&[ResSpec]>) -> Result<Lowered, Refusal> {
+    lower_with(capture, wave64, resources, false)
+}
+
+/// `lower`; with `tables` (the lax store only, `lax.rs`) a program with an image table lowers: its array binding and its table
+/// resource are recipe rows of their own (`recipe::project_with`).
+pub(crate) fn lower_with(capture: &ComputeCapture, wave64: bool, resources: Option<&[ResSpec]>, tables: bool) -> Result<Lowered, Refusal> {
     let regs = ComputeRegs::read(&capture.header)?;
     if regs.num_thread.iter().any(|&w| w >> 16 != 0) {
         return Err(Refusal::new(refusal::PARTIAL_GROUP));
@@ -488,7 +507,7 @@ pub(crate) fn lower(capture: &ComputeCapture, wave64: bool, resources: Option<&[
         return Err(Refusal::with(refusal::TRANSLATOR_WARNING, normalized(warning)));
     }
     for binding in &translated.out.bindings {
-        if let Some(name) = binding_refusal(binding.kind) {
+        if let Some(name) = binding_refusal(binding.kind, tables) {
             return Err(Refusal::with(refusal::BINDING_UNSUPPORTED, name));
         }
     }
@@ -496,7 +515,10 @@ pub(crate) fn lower(capture: &ComputeCapture, wave64: bool, resources: Option<&[
         Some(BindingKind::SgprUniform) => {}
         _ => return Err(Refusal::new(refusal::SGPR_BLOCK_NOT_UNIFORM)),
     }
-    let (flags, sgpr_pc, bindings) = super::layout::compute_layout(&translated, true);
+    // An image table is an array of IMAGE_TABLE_LEN sampled images: over the push-descriptor limit (32), so the lax program with one
+    // takes an ordinary descriptor set (the dispatch allocates and binds one); every other program's set is pushed.
+    let table = tables && translated.out.bindings.iter().any(|b| matches!(b.kind, BindingKind::ImageArray(_)));
+    let (flags, sgpr_pc, bindings) = super::layout::compute_layout(&translated, !table);
     let watchdog = translated.out.bindings.iter().find(|b| b.kind == BindingKind::Watchdog).map(|b| b.binding);
     // The recipe describes the game's inputs: the watchdog's slot is left out of the layout it is checked against.
     let recipe_layout: Vec<Binding> = bindings.iter().filter(|b| Some(b.slot) != watchdog).copied().collect();
@@ -518,7 +540,7 @@ pub(crate) fn lower(capture: &ComputeCapture, wave64: bool, resources: Option<&[
         original_modules: Vec::new(),
         write_bits: Some(write_bits),
     };
-    let rows = recipe::project(&translated, &record, &recipe_layout)
+    let rows = recipe::project_with(&translated, &record, &recipe_layout, tables)
         .map_err(|name| Refusal::new(name))?;
     let mut kinds = Vec::new();
     for (index, res) in translated.plan.resources.iter().enumerate() {
@@ -526,12 +548,14 @@ pub(crate) fn lower(capture: &ComputeCapture, wave64: bool, resources: Option<&[
             ResKind::Buffer | ResKind::Global => contract::BindKind::Buffer,
             ResKind::Image => contract::BindKind::Image,
             ResKind::Sampler => contract::BindKind::Sampler,
+            ResKind::ImageTable if tables => contract::BindKind::ImageTable,
             ResKind::ImageTable => return Err(Refusal::new(refusal::IMAGE_TABLE)),
         };
         kinds.push(Resource { res: index as u32, kind, writes: res.written });
     }
-    let program = ComputeProgram { cs: record, modifier: capture.modifier, from_registers: capture.from_registers, push: true, sgpr_pc, flags, bindings, watchdog };
-    Ok(Lowered { program, spirv, recipe: rows, resources: kinds, warnings: translated.out.warnings.clone() })
+    let program = ComputeProgram { cs: record, modifier: capture.modifier, from_registers: capture.from_registers, push: !table, sgpr_pc, flags, bindings, watchdog };
+    let lax = tables && kinds.iter().any(|r| r.kind == contract::BindKind::ImageTable);
+    Ok(Lowered { program, spirv, recipe: rows, resources: kinds, warnings: translated.out.warnings.clone(), lax })
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -949,6 +973,18 @@ impl ComputeIndex {
     }
 }
 
+impl ComputeIndex {
+    /// The stored program of `id` (by `specs` when the dispatch's own resource specs are given and the id is ambiguous), its
+    /// slots and its id: what the lax store answers a dispatch the strict store has no program for.
+    pub(crate) fn lax_lookup(&self, id: &ComputeId, specs: Option<&DispatchSpecs>) -> Result<(CsProgram, ComputeSlots, u64), &'static str> {
+        let facts = match specs {
+            Some(s) => self.facts_for(id, s)?,
+            None => self.facts(id)?,
+        };
+        Ok((self.program_of(facts)?, self.slots_of(facts)?, facts.program_id))
+    }
+}
+
 impl ComputeStore for ComputeIndex {
     fn compute(&self, id: &ComputeId) -> Result<CsProgram, &'static str> {
         self.program_of(self.facts(id)?)
@@ -982,11 +1018,11 @@ pub(crate) fn load_programs(store: &Path) -> Result<(Vec<Lowered>, Census), Stri
     let mut paths: Vec<_> = entries.filter_map(Result::ok).map(|e| e.path())
         .filter(|p| p.extension().is_some_and(|e| e == "a7cp")).collect();
     paths.sort();
-    load_programs_at(paths)
+    load_programs_at(paths, false)
 }
 
-/// `load_programs` over the record files named (the shared store's entries).
-pub(crate) fn load_programs_at(paths: Vec<PathBuf>) -> Result<(Vec<Lowered>, Census), String> {
+/// `load_programs` over the record files named (the shared store's entries). `tables`: the lax store's (`lax.rs`).
+pub(crate) fn load_programs_at(paths: Vec<PathBuf>, tables: bool) -> Result<(Vec<Lowered>, Census), String> {
     let mut loaded = Vec::new();
     let mut census = Census::default();
     for path in paths.into_iter().take(MAX_COMPUTE_PROGRAMS + 1) {
@@ -1001,7 +1037,7 @@ pub(crate) fn load_programs_at(paths: Vec<PathBuf>) -> Result<(Vec<Lowered>, Cen
                 modifier: program.modifier, from_registers: program.from_registers,
             };
             let spec = program.cs.key_spec().map_err(Refusal::new)?;
-            let again = lower(&capture, spec.wave64, Some(&spec.resources))?;
+            let again = lower_with(&capture, spec.wave64, Some(&spec.resources), tables)?;
             if again.program != program {
                 return Err(Refusal::new("compute_record_differs"));
             }
@@ -1098,6 +1134,11 @@ impl ComputeShape {
     /// The lowering of the shape.
     pub(crate) fn lower(&self) -> Result<Lowered, Refusal> {
         lower(&self.capture, self.wave64, Some(&self.resources))
+    }
+
+    /// The lax lowering (`lax.rs`): an image table lowers.
+    pub(crate) fn lower_lax(&self) -> Result<Lowered, Refusal> {
+        lower_with(&self.capture, self.wave64, Some(&self.resources), true)
     }
 }
 

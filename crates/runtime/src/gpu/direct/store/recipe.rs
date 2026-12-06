@@ -90,6 +90,9 @@ const BUFFER: u16 = 0;
 const IMAGE: u16 = 1;
 const SAMPLER: u16 = 2;
 const GLOBAL: u16 = 3;
+/// An image table (the lax store only, `lax.rs`): two descriptor words, the table's base pointer (low, high). Bit 2 is free in every
+/// strict row (bits 0-1 are the kind below), so no strict record has it and `validate` admits it only when told tables are in.
+const TABLE: u16 = 4;
 const WRITTEN: u16 = 1 << 4;
 const EXTENT: u16 = 1 << 9;
 
@@ -104,6 +107,8 @@ const COMPARE_SAMPLE: u16 = 6;
 /// A graphics stage's loop-watchdog buffer (`BindingKind::Watchdog`): a PC safety record, not one of the game's
 /// inputs. Its Binding row names the slot only (b = 0, c = 1); a compute program's watchdog has no row.
 const WATCHDOG: u16 = 7;
+/// An image table's array of sampled images (`BindingKind::ImageArray`; the lax store only).
+const IMAGE_ARRAY: u16 = 8;
 
 fn stage_flag(stage: Stage) -> Result<u32, &'static str> {
     match stage {
@@ -123,7 +128,7 @@ fn word_count(kind: u16) -> u32 {
     match kind {
         BUFFER | SAMPLER => 4,
         IMAGE => 8,
-        GLOBAL => 2,
+        GLOBAL | TABLE => 2,
         _ => 0,
     }
 }
@@ -136,6 +141,7 @@ fn binding_type(flags: u16, resource: u16) -> Option<(vk::DescriptorType, u32)> 
         (STORAGE_IMAGE, IMAGE) => (Vk::STORAGE_IMAGE, 1),
         (IMAGE_MIPS, IMAGE) => (Vk::STORAGE_IMAGE, tr::MIP_VIEWS),
         (SAMPLE | COMPARE_SAMPLE, SAMPLER) => (Vk::SAMPLER, 1),
+        (IMAGE_ARRAY, TABLE) => (Vk::SAMPLED_IMAGE, tr::IMAGE_TABLE_LEN),
         _ => return None,
     })
 }
@@ -267,7 +273,7 @@ pub(super) fn binding_rows(rows: &[RecipeRow]) -> Vec<(u32, u32, BindingClass)> 
 pub(super) fn dispatch_slots(rows: &[RecipeRow]) -> Option<(u32, Vec<(u32, u32, Option<&'static str>)>)> {
     let sgpr = rows.iter().find(|row| row.op == RecipeOp::Sgpr)?.a;
     let list = rows.iter().filter(|row| row.op == RecipeOp::Binding).map(|row| (row.a, row.b, match row.flags {
-        STORAGE_BUFFER | SAMPLED_IMAGE | STORAGE_IMAGE | SAMPLE => None,
+        STORAGE_BUFFER | SAMPLED_IMAGE | STORAGE_IMAGE | SAMPLE | IMAGE_ARRAY => None,
         IMAGE_ALT => Some("image_alt"),
         IMAGE_MIPS => Some("storage_mips"),
         COMPARE_SAMPLE => Some("compare_sampler"),
@@ -277,6 +283,12 @@ pub(super) fn dispatch_slots(rows: &[RecipeRow]) -> Option<(u32, Vec<(u32, u32, 
 }
 
 pub(super) fn project(t: &Translated, record: &StageRecord, layout: &[Binding]) -> Result<Vec<RecipeRow>, &'static str> {
+    project_with(t, record, layout, false)
+}
+
+/// `project`; with `tables` (the lax store, `lax.rs`) an image table whose base is a pointer (two descriptor words) has a row of its own
+/// and its array binding another. A table loaded through a V# (four words) stays `recipe_unknown_provenance`.
+pub(super) fn project_with(t: &Translated, record: &StageRecord, layout: &[Binding], tables: bool) -> Result<Vec<RecipeRow>, &'static str> {
     let spec = &t.spec;
     if !supported(spec) || t.out.batched || t.out.bary_gs.is_some() { return Err(MODE); }
     let stage = stage_flag(spec.stage)?;
@@ -306,9 +318,10 @@ pub(super) fn project(t: &Translated, record: &StageRecord, layout: &[Binding]) 
             ResKind::Global => GLOBAL,
             ResKind::Image => IMAGE,
             ResKind::Sampler => SAMPLER,
+            ResKind::ImageTable if tables => TABLE,
             ResKind::ImageTable => return Err(MODE),
         };
-        if res.table.is_some() || res.dwords.len() as u32 != word_count(kind) { return Err(PROVENANCE); }
+        if res.table.is_some() != (kind == TABLE) || res.dwords.len() as u32 != word_count(kind) { return Err(PROVENANCE); }
         let flags = kind | (u16::from(res.written) << 4) | (u16::from(res.read) << 5)
             | (u16::from(res.formatted) << 6) | (u16::from(res.atomic) << 7)
             | (u16::from(plan.blocks.get(index).copied().unwrap_or(false)) << 8)
@@ -336,6 +349,7 @@ pub(super) fn project(t: &Translated, record: &StageRecord, layout: &[Binding]) 
             BindingKind::StorageImageMips(i) => (IMAGE_MIPS, i, tr::MIP_VIEWS),
             BindingKind::Sampler(i) => (SAMPLE, i, 1),
             BindingKind::CompareSampler(i) => (COMPARE_SAMPLE, i, 1),
+            BindingKind::ImageArray(i) if tables => (IMAGE_ARRAY, i, tr::IMAGE_TABLE_LEN),
             _ => return Err(MODE),
         };
         if index >= plan.resources.len() { return Err(INVALID); }
@@ -349,13 +363,18 @@ pub(super) fn project(t: &Translated, record: &StageRecord, layout: &[Binding]) 
     p.rows[0].b = p.users;
     p.rows[0].c = dwords;
     p.rows[1].c = dst;
-    validate(&p.rows, spec, record, layout)?;
+    validate_with(&p.rows, spec, record, layout, tables)?;
     Ok(p.rows)
 }
 
 /// Validate once, before any Vulkan work. Destinations and original resource
 /// indices are derived in order, independent of the saved operands.
 pub(super) fn validate(rows: &[RecipeRow], spec: &Spec, record: &StageRecord, layout: &[Binding]) -> Result<(), &'static str> {
+    validate_with(rows, spec, record, layout, false)
+}
+
+/// `validate`; with `tables` the image table kind and its array binding are admitted (the lax store only).
+pub(super) fn validate_with(rows: &[RecipeRow], spec: &Spec, record: &StageRecord, layout: &[Binding], tables: bool) -> Result<(), &'static str> {
     use RecipeOp::*;
     if !supported(spec) { return Err(MODE); }
     let [head, sgpr, rest @ .., tail] = rows else { return Err(INVALID) };
@@ -399,9 +418,10 @@ pub(super) fn validate(rows: &[RecipeRow], spec: &Spec, record: &StageRecord, la
             MemoryPointer if flags == 0 && c == 0 && pointer(a) => {}
             Load if resources.is_empty() && flags <= 1 && pointer(a)
                 && c & 0xffff == dst && matches!(c >> 16, 1 | 2 | 4 | 8 | 16) => dst += c >> 16,
-            Resource if remaining_words == 0 && flags & !0x3f3 == 0 && (flags & EXTENT != 0 || c == 0)
+            Resource if remaining_words == 0 && flags & !(if tables { 0x3f7 } else { 0x3f3 }) == 0 && (flags & EXTENT != 0 || c == 0)
                 && a as usize == resources.len() && b == dst => {
-                let kind = flags & 3;
+                let kind = flags & if tables { 7 } else { 3 };
+                if tables && flags & 4 != 0 && flags & 3 != 0 { return Err(INVALID); }
                 let global = match kind { BUFFER => Some(false), GLOBAL => Some(true), _ => None };
                 let bits = writes.get(resources.len()).ok_or(WRITE_BITS)?;
                 if (bits.written, bits.global) != (flags & WRITTEN != 0, global) { return Err(WRITE_BITS); }

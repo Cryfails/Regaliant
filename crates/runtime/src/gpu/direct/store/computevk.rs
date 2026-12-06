@@ -184,13 +184,13 @@ pub(super) fn make_binary(c: &runtime_vk::Ctx, d: &Device, folder: &Folder, lowe
     std::fs::create_dir_all(&folder.dir).map_err(|e| Refusal::with(refusal::BINARY, e.to_string()))?;
     write_binary(&path, &folder.identity, header(c, program), program.id(), &lowered.recipe, &binary)
         .map_err(|e| Refusal::with(refusal::BINARY, e))?;
-    let again = reload(c, d, folder, program).map_err(|r| Refusal::with(refusal::RELOAD, r.to_string()))?;
+    let again = reload(c, d, folder, program, lowered.lax).map_err(|r| Refusal::with(refusal::RELOAD, r.to_string()))?;
     destroy(c, d, again);
     Ok(create_us)
 }
 
 /// The object of a stored program from its saved binary (checked against the record).
-fn reload(c: &runtime_vk::Ctx, d: &Device, folder: &Folder, program: &ComputeProgram) -> Result<ComputeObject, Refusal> {
+fn reload(c: &runtime_vk::Ctx, d: &Device, folder: &Folder, program: &ComputeProgram, tables: bool) -> Result<ComputeObject, Refusal> {
     let path = folder.binary_path(program.id(), "cs").map_err(|e| Refusal::with(refusal::BINARY_UNREADABLE, e))?;
     let (rows, binary) = read_binary(&path, &folder.identity, header(c, program), program.id())
         .map_err(|e| Refusal::with(refusal::BINARY_UNREADABLE, match e {
@@ -198,7 +198,7 @@ fn reload(c: &runtime_vk::Ctx, d: &Device, folder: &Folder, program: &ComputePro
             super::BinaryReadError::Record(why) => why,
         }))?;
     let spec = program.cs.key_spec().map_err(|e| Refusal::with(refusal::RECIPE_DIFFERS, e))?;
-    recipe::validate(&rows, &spec, &program.cs, &program.recipe_bindings()).map_err(|e| Refusal::with(refusal::RECIPE_DIFFERS, e))?;
+    recipe::validate_with(&rows, &spec, &program.cs, &program.recipe_bindings(), tables).map_err(|e| Refusal::with(refusal::RECIPE_DIFFERS, e))?;
     let aligned = Aligned::from_bytes(&binary);
     create(c, d, program, vk::ShaderCodeTypeEXT::BINARY, aligned.bytes())
 }
@@ -256,7 +256,7 @@ pub(crate) fn load(c: &runtime_vk::Ctx, d: &Device, folder: &Folder, store: &Pat
 /// The shared store's compute programs for the keys of a save: each entry's record and binary sit in a folder
 /// of their own (`entries/<K>`), so the folder of a program is asked for by its id.
 pub(super) fn load_shared(
-    c: &runtime_vk::Ctx, d: &Device, root: &super::shared::SharedRoot, keys: &BTreeSet<u64>,
+    c: &runtime_vk::Ctx, d: &Device, root: &super::shared::SharedRoot, keys: &BTreeSet<u64>, tables: bool,
 ) -> Result<(ComputeIndex, LoadReport), String> {
     let mut paths = Vec::new();
     for &k in keys {
@@ -264,7 +264,7 @@ pub(super) fn load_shared(
             paths.push(super::child(&root.entry_dir(k)?, format!("{k:016x}.a7cp"))?);
         }
     }
-    let (programs, census) = compute::load_programs_at(paths)?;
+    let (programs, census) = compute::load_programs_at(paths, tables)?;
     load_with(c, d, programs, census, &|id| root.entry_folder(id))
 }
 
@@ -277,7 +277,7 @@ fn load_with(
         let program = &lowered.program;
         let start = Instant::now();
         let folder = folder_of(program.id())?;
-        match reload(c, d, &folder, program) {
+        match reload(c, d, &folder, program, lowered.lax) {
             Ok(object) => {
                 report.create_us += start.elapsed().as_micros();
                 match index.insert(program, &lowered.resources).and_then(|()| index.set_recipe(program.id(), &lowered.recipe).map_err(String::from)) {

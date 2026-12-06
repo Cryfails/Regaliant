@@ -33,15 +33,22 @@ impl SeamCompute {
 
         // The store's answer.
         let mut specs: Option<Vec<Option<ResSpec>>> = None;
+        // `--run-all`: the lax store's program stands in for a strict miss, as `run` takes it (its slots are used below).
+        let mut lax_slots: Option<ComputeSlots> = None;
         let prog = match cx.shaders.compute(&id) {
             Ok(p) => Some(p),
             Err(refusal::STORE_SPEC_AMBIGUOUS) => match self.dispatch_specs(cx.io.arena, cx.unrun.book(), at, regs, program) {
                 Ok(s) => {
                     let r = cx.shaders.compute_for(&id, &s[..]);
+                    let lax = if r.is_err() && run_all { cx.shaders.lax_compute(&id, Some(&s[..])) } else { None };
                     specs = Some(s);
-                    match r {
-                        Ok(p) => Some(p),
-                        Err(n) => {
+                    match (r, lax) {
+                        (Ok(p), _) => Some(p),
+                        (Err(_), Some(l)) => {
+                            lax_slots = Some(l.slots);
+                            Some(l.program)
+                        }
+                        (Err(n), None) => {
                             out.push(Reason::own(if n == refusal::STORE_MISS { cx.shaders.compute_refusal(at.packet).unwrap_or(n) } else { n }));
                             None
                         }
@@ -53,10 +60,16 @@ impl SeamCompute {
                     None
                 }
             },
-            Err(n) => {
-                out.push(Reason::own(if n == refusal::STORE_MISS { cx.shaders.compute_refusal(at.packet).unwrap_or(n) } else { n }));
-                None
-            }
+            Err(n) => match run_all.then(|| cx.shaders.lax_compute(&id, None)).flatten() {
+                Some(l) => {
+                    lax_slots = Some(l.slots);
+                    Some(l.program)
+                }
+                None => {
+                    out.push(Reason::own(if n == refusal::STORE_MISS { cx.shaders.compute_refusal(at.packet).unwrap_or(n) } else { n }));
+                    None
+                }
+            },
         };
         // The packet's own words.
         let unknown_bits = d.initiator & !INITIATOR_KNOWN;
@@ -76,7 +89,7 @@ impl SeamCompute {
                 if local != p.object.local_size || regs.get(Space::Sh, REG_RSRC2) != p.rsrc2 {
                     out.push(Reason::own(refusal::REGS_DIFFER_HEADER));
                 }
-                if !p.object.push {
+                if !p.object.push && !p.bindings.iter().any(|b| b.kind == BindKind::ImageTable) {
                     out.push(Reason::own("set_not_push"));
                 }
             }
@@ -120,7 +133,9 @@ impl SeamCompute {
         if at.queue == crate::gpu::GFX && analysed.order_matters {
             out.push(Reason::own(refusal::GFX_DISPATCH_ORDER_UNPROVEN));
         }
-        if plan.resources.iter().any(|r| r.kind == ResKind::ImageTable) {
+        // An image table is run only by a lax store's program that carries the table (`--run-all`).
+        let table_run = prog.as_ref().is_some_and(|p| p.bindings.iter().any(|b| b.kind == BindKind::ImageTable));
+        if !table_run && plan.resources.iter().any(|r| r.kind == ResKind::ImageTable) {
             out.push(Reason::own(refusal::IMAGE_TABLE));
         }
         let Some(prog) = prog else {
@@ -134,16 +149,17 @@ impl SeamCompute {
                     ResKind::Buffer | ResKind::Global => BindKind::Buffer,
                     ResKind::Image => BindKind::Image,
                     ResKind::Sampler => BindKind::Sampler,
-                    ResKind::ImageTable => return false,
+                    ResKind::ImageTable => BindKind::ImageTable,
                 };
                 b.res as usize == i && b.kind == kind && b.writes == r.written
             });
-        if !same && !plan.resources.iter().any(|r| r.kind == ResKind::ImageTable) {
+        if !same && !(plan.resources.iter().any(|r| r.kind == ResKind::ImageTable) && !table_run) {
             out.push(Reason::own(refusal::PLAN_DIFFERS_STORE));
         }
-        let slots = match &specs {
-            Some(s) => self.slots.slots_for(&id, &s[..]),
-            None => self.slots.slots(&id),
+        let slots = match (&lax_slots, &specs) {
+            (Some(l), _) => Ok(l.clone()),
+            (None, Some(s)) => self.slots.slots_for(&id, &s[..]),
+            (None, None) => self.slots.slots(&id),
         };
         let slots = match slots {
             Ok(s) => Some(s),
@@ -164,7 +180,6 @@ impl SeamCompute {
         } else {
             out.push(Reason::unknown("store_slots"));
         }
-        let _ = run_all;
         self.survey_resources(at, regs, cx, plan, &analysed.image_uses, slots.as_ref(), user_sgprs, code_base, out);
     }
 

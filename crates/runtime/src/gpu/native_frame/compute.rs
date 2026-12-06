@@ -962,7 +962,7 @@ struct Guest<'a> {
     /// What dispatches wrote that the CPU view has not been given yet (read back by the walk when asked).
     stale: &'a RangeSet,
     /// What the walk skipped: a word a skipped command may have written is not the save's.
-    unrun: &'a Unrun,
+    unrun: Option<&'a Unrun>,
     /// Whether an unknown writer counts (a dispatch about to run: yes; naming what a skipped one would have written:
     /// no, so that its own cause shows and one unknown does not make every later one).
     blanket: bool,
@@ -993,7 +993,7 @@ impl Guest<'_> {
             return Err(Why::at(refusal::DESC_BLOCK_GPU_WRITTEN, addr));
         }
         // A word a skipped command may have written is not the save's.
-        if if self.blanket { self.unrun.covers(r) } else { self.unrun.covers_known(r) } {
+        if self.unrun.is_some_and(|u| if self.blanket { u.covers(r) } else { u.covers_known(r) }) {
             return Err(Why::at(refusal::UNRUN_WRITER_READ, addr));
         }
         // A word a dispatch wrote and the walk read back is the device's, whatever the save says of the frame start.
@@ -1276,7 +1276,7 @@ impl SeamCompute {
     /// The resource specs the dispatch's own descriptors give, by the plan's resource index (`DispatchSpecs`): the rule
     /// the loop in `run` checks each Buffer and Image against the stored program's. Reads descriptor words only; records
     /// nothing. The user data is the dispatch's own, its user-SGPR count from the dispatch's own RSRC2.
-    fn dispatch_specs(&mut self, arena: &dyn Arena, unrun: &Unrun, regs: &Regs, program: u64) -> Result<Vec<Option<ResSpec>>, Why> {
+    fn dispatch_specs(&mut self, arena: &dyn Arena, unrun: Option<&Unrun>, regs: &Regs, program: u64) -> Result<Vec<Option<ResSpec>>, Why> {
         let user_sgprs = (regs.get(Space::Sh, REG_RSRC2) >> 1) & 0x1F;
         if user_sgprs > MAX_USER_SGPRS {
             return Err(Why::new(refusal::USER_SGPR_OVER_16));
@@ -1318,7 +1318,7 @@ impl SeamCompute {
         let (prog, specs) = match cx.shaders.compute(&id) {
             Ok(p) => (p, None),
             Err(refusal::STORE_SPEC_AMBIGUOUS) => {
-                let specs = self.dispatch_specs(cx.io.arena, &*cx.unrun, regs, program)?;
+                let specs = self.dispatch_specs(cx.io.arena, cx.unrun.book(), regs, program)?;
                 (cx.shaders.compute_for(&id, &specs).map_err(|n| missed(cx, n))?, Some(specs))
             }
             Err(n) => return Err(missed(cx, n)),
@@ -1364,10 +1364,10 @@ impl SeamCompute {
                 let buf = cx.io.arena.locate(r).map_err(|n| Why::named(refusal::BUFFER_UNRESOLVED, n, r.base))?;
                 // The arguments a skipped command may have written are not what the device holds.
                 if cx.unrun.covers(r) {
-                    return Err(Why { detail: Some(cx.unrun.unknown.min(u64::from(u32::MAX)) as u32), ..Why::at(refusal::INDIRECT_ARGS_UNRUN_WRITER, r.base) });
+                    return Err(Why { detail: Some(cx.unrun.unknown().min(u64::from(u32::MAX)) as u32), ..Why::at(refusal::INDIRECT_ARGS_UNRUN_WRITER, r.base) });
                 }
                 if thread_dims || start != [0, 0, 0] {
-                    let g = Guest { arena: cx.io.arena, written: &self.written, stale: &self.stale, unrun: &*cx.unrun, blanket: true };
+                    let g = Guest { arena: cx.io.arena, written: &self.written, stale: &self.stale, unrun: cx.unrun.book(), blanket: true };
                     [g.word(r.base)?, g.word(r.base + 4)?, g.word(r.base + 8)?]
                 } else {
                     args = Some(BufRef { len: 12, ..buf });
@@ -1422,7 +1422,7 @@ impl SeamCompute {
             return Err(Why::new(refusal::SGPR_BLOCK_TOO_LARGE));
         }
         let user: Vec<u32> = (0..user_sgprs).map(|i| regs.get(Space::Sh, REG_USER_DATA + i)).collect();
-        let guest = Guest { arena: cx.io.arena, written: &self.written, stale: &self.stale, unrun: &*cx.unrun, blanket: true };
+        let guest = Guest { arena: cx.io.arena, written: &self.written, stale: &self.stale, unrun: cx.unrun.book(), blanket: true };
 
         // The SGPR block: user data, scalar loads the CPU resolves, resource info, the program's address.
         let mut block = vec![0u32; (block_dwords as usize).next_multiple_of(4).max(tr::SGPR_DATA_USER as usize)];
@@ -1497,8 +1497,9 @@ impl SeamCompute {
                     if super::images::texture_bytes(&w).is_ok_and(|r| cx.unrun.covers_memory(r)) {
                         unrun_read.get_or_insert((hole::READ_BEFORE_WRITE, t.base));
                     }
-                    // The image's own contents: nothing that ran wrote them and the save does not prove them.
-                    if res.read {
+                    // The image's own contents: nothing that ran wrote them and the save does not prove them (a replay's
+                    // record; a live engine runs every command and has none).
+                    if res.read && cx.unrun.is_replay() {
                         if let Some(name) = cx.images.unproven_contents(t.base) {
                             unrun_read.get_or_insert((name, t.base));
                         }
@@ -1518,9 +1519,9 @@ impl SeamCompute {
         if 1 + bound.len() + usize::from(slots.watchdog.is_some()) != slots.bindings as usize {
             return Err(Why::at(refusal::BINDING_UNFILLED, at.packet));
         }
-        if cx.unrun.unknown > 0 {
+        if cx.unrun.unknown() > 0 {
             // A command whose writes are not known precedes this one: nothing it reads is proven.
-            return Err(Why { detail: Some(cx.unrun.unknown.min(u64::from(u32::MAX)) as u32), ..Why::new(refusal::UNRUN_WRITER_READ) });
+            return Err(Why { detail: Some(cx.unrun.unknown().min(u64::from(u32::MAX)) as u32), ..Why::new(refusal::UNRUN_WRITER_READ) });
         }
         if let Some((name, addr)) = unrun_read {
             return Err(Why::at(name, addr));
@@ -1654,7 +1655,7 @@ impl SeamCompute {
         }
         let mut stores: Vec<Store> = Vec::new();
         {
-            let guest = Guest { arena: cx.io.arena, written: &self.written, stale: &self.stale, unrun: &*cx.unrun, blanket: false };
+            let guest = Guest { arena: cx.io.arena, written: &self.written, stale: &self.stale, unrun: cx.unrun.book(), blanket: false };
             for res in plan.resources.iter().filter(|r| r.written) {
                 let mut w = [0u32; 8];
                 let mut unread: Option<&'static str> = None;

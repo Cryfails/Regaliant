@@ -224,7 +224,7 @@ impl World {
     /// Runs `f` with the seam's context and the two consumers.
     pub fn with_ctx<R>(&mut self, f: impl FnOnce(&mut Ctx<'_>, &mut dyn DrawConsumer, &mut dyn DispatchConsumer) -> R) -> R {
         let World { images, shaders, draw, dispatch, rec, holes, arena, unrun, .. } = self;
-        let mut cx = Ctx { io: Io { arena: &*arena, rec: &mut *rec as &mut dyn Recorder, holes: &mut *holes as &mut dyn HoleSink }, images: &mut **images, shaders: &**shaders, unrun };
+        let mut cx = Ctx::replay(Io { arena: &*arena, rec: &mut *rec as &mut dyn Recorder, holes: &mut *holes as &mut dyn HoleSink }, &mut **images, &**shaders, unrun);
         f(&mut cx, &mut **draw, &mut **dispatch)
     }
 

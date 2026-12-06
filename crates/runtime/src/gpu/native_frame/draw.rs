@@ -1183,8 +1183,13 @@ fn area_of(regs: &Regs, tgt: &Targets, facts: &DsFacts, sel: ColorSelect, indexe
 /// surfaces a skipped draw would have written). Indirect arguments and an indirect draw's indices are
 /// `check_indirect`'s.
 fn check_unrun_reads(cx: &Ctx<'_>, pair: &StagePair, items: [&[Item]; 2], issue: &Issue) -> Result<(), &'static str> {
-    let unrun = &*cx.unrun;
-    if unrun.unknown > 0 {
+    // A live engine runs every command: nothing was skipped, so no read follows a skipped writer, and the image store
+    // keeps no unproven contents to name. Only a replay (the unrun book) checks.
+    if !cx.unrun.is_replay() {
+        return Ok(());
+    }
+    let unrun = &cx.unrun;
+    if unrun.unknown() > 0 {
         return Err(refusal::UNRUN_WRITER_READ);
     }
     if let Issue::Indexed { index, .. } = issue {
@@ -1495,7 +1500,7 @@ impl DrawLane {
             Instance::Unread => return Err(Skip::of(refusal::INSTANCE_SLOT_UNREAD)),
             Instance::Slot(_) | Instance::NoSlot => {}
         }
-        let unrun = |name: &'static str| Skip { detail: Some(cx.unrun.unknown.min(u64::from(u32::MAX)) as u32), ..Skip::of(name) };
+        let unrun = |name: &'static str| Skip { detail: Some(cx.unrun.unknown().min(u64::from(u32::MAX)) as u32), ..Skip::of(name) };
         if cx.unrun.covers(args.range) {
             return Err(unrun(refusal::INDIRECT_ARGS_UNRUN_WRITER));
         }
@@ -1838,7 +1843,10 @@ impl DrawLane {
                 }
             }
         }
-        self.note_overwrites(regs, &over, rect);
+        // Only `refuse_old_reads` reads what this notes: a replay's.
+        if cx.unrun.is_replay() {
+            self.note_overwrites(regs, &over, rect);
+        }
         Ok(true)
     }
 
@@ -1847,7 +1855,8 @@ impl DrawLane {
     /// recorded draws already overwrote the draw's scissor of that plane of the surface. A draw that only overwrites
     /// names nothing.
     fn refuse_old_reads(&mut self, cx: &mut Ctx<'_>, regs: &Regs, reads: &reads::Reads, rect: reads::Rect) -> Result<(), &'static str> {
-        if !reads.any() {
+        // The frame-start contents the save does not prove exist only in a replay.
+        if !cx.unrun.is_replay() || !reads.any() {
             return Ok(());
         }
         let group = self.group.as_ref().expect("a group is open");

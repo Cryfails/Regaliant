@@ -4,16 +4,18 @@
 //! of guest memory read it through them (`Exec::copy_imports`), both in the GPU's order, so no
 //! CPU thread has to wait for the GPU between a write-back and a copy.
 //!
-//! Windows of 4 MiB clipped to the guest mapping run there, made
-//! on demand from the executor's thread (`ask`: the gather's ring records, the uploads), dropped
-//! when their memory's mapping changes (`remapped`, from main's remap notice through
-//! `ww::host_written`) and freed once the executor's GPU has passed the work that may use them.
+//! Windows of 4 MiB clipped to the guest mapping run there, made on demand by a worker thread of
+//! their own (`ask`: the gather's ring records, the uploads; `worker`) and installed at the
+//! executor's next service, dropped when their memory's mapping changes (`remapped`, from main's
+//! remap notice through `ww::host_written`) and freed once the executor's GPU has passed the work
+//! that may use them.
 
 use ::native::exec::WB_TABLE_BLOCK as BLOCK;
-use ::native::gpu::{Buffer, Gpu};
+use ::native::gpu::{Buffer, Gpu, HostImporter};
 use parking_lot::Mutex;
-use std::collections::{BTreeMap, HashMap};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::Arc;
 
 /// Import windows: 4 MiB, clipped to the mapping run. (16 MiB, main's size, pinned 3.75 GB of
 /// guest memory at the gate, much of it never used, and took ~1 GB more of the PC's free memory
@@ -43,9 +45,45 @@ static ON: AtomicBool = AtomicBool::new(false);
 static ASKS: Mutex<Vec<u64>> = Mutex::new(Vec::new());
 /// Guest ranges whose mappings changed since the last service.
 static DROPS: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
-/// The ranges of the live imports and of those dropped but not yet freed, for main's memory manager
-/// on the title's threads (`may_cover`).
+/// Mapping changes counted (`remapped`) and the last `DROP_LOG_LEN` of them: (number, start, end).
+/// An import made over a change numbered from the reading of its window's mapping on is freed
+/// unused at its install (`Imports::service`): a drop the executor's service took before the
+/// worker handed the import over would miss it.
+static DROP_SEQ: AtomicU64 = AtomicU64::new(0);
+static DROP_LOG: Mutex<VecDeque<(u64, u64, u64)>> = Mutex::new(VecDeque::new());
+const DROP_LOG_LEN: usize = 16384;
+/// The ranges of the live imports, those made and not yet installed among them, by start: for
+/// main's memory manager on the title's threads (`may_cover`, with `GRAVES`) and for the worker.
+/// They never overlap.
 static LIVE: Mutex<BTreeMap<u64, u64>> = Mutex::new(BTreeMap::new());
+/// Imports the worker made, waiting for the executor's service (`Made`).
+static MADE: Mutex<Vec<Made>> = Mutex::new(Vec::new());
+/// Windows whose imports failed, and how often (tried at most three times; a drop forgets them).
+static FAILED: Mutex<BTreeMap<u64, u32>> = Mutex::new(BTreeMap::new());
+/// The worker's thread, woken by the first ask after it emptied the queue (`ask`).
+static WORKER: Mutex<Option<std::thread::Thread>> = Mutex::new(None);
+/// The worker's host thread id (the guest profiler's `native-imports`).
+pub static IMPORT_TID: AtomicU32 = AtomicU32::new(0);
+/// The worker's counts: imports made, their bytes, put off beside a fresh unmap (`SETTLE_MS`),
+/// failed; and the most asks a round of it took.
+static N_MADE: AtomicU64 = AtomicU64::new(0);
+static N_BYTES: AtomicU64 = AtomicU64::new(0);
+static N_SETTLES: AtomicU64 = AtomicU64::new(0);
+static N_FAILS: AtomicU64 = AtomicU64::new(0);
+static N_ROUND_MAX: AtomicU64 = AtomicU64::new(0);
+
+/// An import the worker made: its guest range and buffer, the mapping changes counted before its
+/// window's mapping was read (`DROP_SEQ`), when it was made.
+struct Made {
+    g0: u64,
+    g1: u64,
+    b: Buffer,
+    seq: u64,
+    at: std::time::Instant,
+}
+
+// (The buffer's pointer is the guest memory's address, not used through it.)
+unsafe impl Send for Made {}
 /// The last 256 mapping changes over live imports (`remapped`): when, the changed range and the
 /// import's, for a lost device's report (`Imports::which`).
 static RECENT: Mutex<std::collections::VecDeque<(std::time::Instant, u64, u64, u64, u64)>> = Mutex::new(std::collections::VecDeque::new());
@@ -74,7 +112,8 @@ pub fn may_cover(base: u64, len: u64) -> bool {
     }
     let end = base.saturating_add(len);
     let Some(live) = LIVE.try_lock() else { return true };
-    if live.range(..end).any(|(_, &e)| e > base) {
+    // (The ranges never overlap: the last one starting before `end` ends last.)
+    if live.range(..end).next_back().is_some_and(|(_, &e)| e > base) {
         return true;
     }
     drop(live);
@@ -149,7 +188,14 @@ pub fn ask(addr: u64) {
     let b = addr & !(BLOCK - 1);
     let mut g = ASKS.lock();
     if g.last() != Some(&b) && g.len() < 1 << 16 {
+        let wake = g.is_empty();
         g.push(b);
+        drop(g);
+        if wake {
+            if let Some(t) = WORKER.lock().as_ref() {
+                t.unpark();
+            }
+        }
     }
 }
 
@@ -162,7 +208,7 @@ pub fn remapped(base: u64, len: u64) {
         // import, runs -114237, -165302, -190722: matched against these lines.)
         let end = base.saturating_add(len);
         if let Some(live) = LIVE.try_lock() {
-            if let Some((&a, &e)) = live.range(..end).find(|&(_, &e)| e > base) {
+            if let Some((&a, &e)) = live.range(..end).next_back().filter(|&(_, &e)| e > base) {
                 {
                     let mut r = RECENT.lock();
                     if r.len() >= 256 {
@@ -176,18 +222,28 @@ pub fn remapped(base: u64, len: u64) {
                 }
             }
         }
+        // (Numbered in the log before the drop is queued: a made import's install reads the log,
+        // `Imports::service`.)
+        {
+            let mut l = DROP_LOG.lock();
+            let n = DROP_SEQ.fetch_add(1, Ordering::SeqCst);
+            if l.len() >= DROP_LOG_LEN {
+                l.pop_front();
+            }
+            l.push_back((n, base, end));
+        }
         DROPS.lock().push((base, len));
     }
 }
 
-/// Asks or drops waiting for a service (a cheap look before flushing anything).
+/// Made imports or drops waiting for a service (a cheap look before flushing anything; the asks
+/// are the worker's).
 pub fn pending() -> bool {
-    ON.load(Ordering::Relaxed) && (!ASKS.lock().is_empty() || !DROPS.lock().is_empty())
+    ON.load(Ordering::Relaxed) && (!MADE.lock().is_empty() || !DROPS.lock().is_empty())
 }
 
 pub struct Imports {
     base: u64,
-    span: u64,
     /// The gather's table (mapped): a u64 a block, the device address of the block in its import.
     table: *mut u64,
     /// Live imports by start: (end, the imported buffer).
@@ -196,14 +252,9 @@ pub struct Imports {
     /// guest ranges; and the executor's flip each was dropped at (`GRAVE_FLIPS`).
     graveyard: Vec<(u64, Buffer, (u64, u64))>,
     grave_flips: Vec<u64>,
-    /// Each live import's making, by start: the executor's flip then and when (a lost device's
-    /// report gives the faulting import's age).
+    /// Each live import's making, by start: the executor's flip at its install and when it was
+    /// made (a lost device's report gives the faulting import's age).
     made_at: HashMap<u64, (u64, std::time::Instant)>,
-    /// Windows whose imports failed, and how often (tried at most three times).
-    failed: HashMap<u64, u32>,
-    pub made: u64,
-    /// Imports put off beside a fresh unmap of the title's (`SETTLE_MS`).
-    pub settles: u64,
     /// New imports' table entries not written yet: (the executor's last submitted value when the
     /// import was made, guest range, device address). The gather kernel reads the table as it runs,
     /// and the CPU wrote it at once: work submitted before an import existed (a gather in flight)
@@ -213,38 +264,73 @@ pub struct Imports {
     entries: Vec<(u64, u64, u64, u64)>,
     /// Entries written late so far (`entries`).
     pub entries_late: u64,
-    pub made_bytes: u64,
     pub dropped: u64,
-    pub fails: u64,
-    /// The time spent making imports in the executor's flip `spent_flip` (`import_budget`), the
-    /// rounds of asks the budget cut short so far, and the most asks a cut left queued.
-    spent_flip: u64,
-    spent: std::time::Duration,
-    pub put_off: u64,
-    pub put_off_asks: u64,
-}
-
-/// `DS_NATIVE_IMPORT_BUDGET_US=<n>`: the time the imports' making may take of an executor's flip
-/// (3 ms by default, 0 none); the asks left are asked again at the next guest point. Made all at
-/// once, an arrival's imports held the executor's thread 30-80 ms in a submission's end (the
-/// driver pins each 4 MiB window's pages; run -034051's profile).
-fn import_budget() -> std::time::Duration {
-    static N: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    std::time::Duration::from_micros(*N.get_or_init(|| std::env::var("DS_NATIVE_IMPORT_BUDGET_US").ok().and_then(|v| v.parse().ok()).unwrap_or(3000)))
+    /// Imports made over a mapping change before their install, freed unused (`service`).
+    pub early: u64,
+    /// The worker (`worker`) and its stop.
+    stop: Arc<AtomicBool>,
+    worker: Option<std::thread::JoinHandle<()>>,
 }
 
 // (The table's pointer is the executor's own mapping, used on its thread only.)
 unsafe impl Send for Imports {}
 
+impl Drop for Imports {
+    /// The worker stopped first: it uses the device, which the executor drops after the imports.
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(w) = self.worker.take() {
+            w.thread().unpark();
+            let _ = w.join();
+        }
+        *WORKER.lock() = None;
+    }
+}
+
 impl Imports {
-    /// Over [base, base + span), the table mapped at `table` (the gather's, zeroed).
-    pub fn new(table: *mut u8, base: u64, span: u64) -> Self {
+    /// Over [base, base + span), the table mapped at `table` (the gather's, zeroed), its imports
+    /// made through `imp` by a worker of their own (`worker`).
+    pub fn new(table: *mut u8, base: u64, span: u64, imp: HostImporter) -> Self {
         ON.store(true, Ordering::Relaxed);
-        Imports { base, span, table: table as *mut u64, settles: 0, entries: Vec::new(), entries_late: 0, live: BTreeMap::new(), graveyard: Vec::new(), grave_flips: Vec::new(), made_at: HashMap::new(), failed: HashMap::new(), made: 0, made_bytes: 0, dropped: 0, fails: 0, spent_flip: u64::MAX, spent: std::time::Duration::ZERO, put_off: 0, put_off_asks: 0 }
+        let stop = Arc::new(AtomicBool::new(false));
+        let st = stop.clone();
+        let worker = match std::thread::Builder::new().name("native-imports".into()).spawn(move || worker(imp, base, span, st)) {
+            Ok(w) => {
+                *WORKER.lock() = Some(w.thread().clone());
+                Some(w)
+            }
+            Err(e) => {
+                crate::warn!("native exec: alone mode: no import worker ({e}): guest memory not imported");
+                None
+            }
+        };
+        Imports { base, table: table as *mut u64, entries: Vec::new(), entries_late: 0, live: BTreeMap::new(), graveyard: Vec::new(), grave_flips: Vec::new(), made_at: HashMap::new(), dropped: 0, early: 0, stop, worker }
     }
 
     pub fn live(&self) -> usize {
         self.live.len()
+    }
+
+    /// The worker's counts (`N_MADE` and the rest): imports made and their bytes, put off beside a
+    /// fresh unmap, failed, the most asks a round took.
+    pub fn made(&self) -> u64 {
+        N_MADE.load(Ordering::Relaxed)
+    }
+
+    pub fn made_bytes(&self) -> u64 {
+        N_BYTES.load(Ordering::Relaxed)
+    }
+
+    pub fn settles(&self) -> u64 {
+        N_SETTLES.load(Ordering::Relaxed)
+    }
+
+    pub fn fails(&self) -> u64 {
+        N_FAILS.load(Ordering::Relaxed)
+    }
+
+    pub fn round_max(&self) -> u64 {
+        N_ROUND_MAX.load(Ordering::Relaxed)
     }
 
     pub fn has_graves(&self) -> bool {
@@ -311,6 +397,34 @@ impl Imports {
     }
 
     pub fn service(&mut self, gpu: &Gpu, submitted: u64, passed: u64, flip: u64) {
+        // (The worker's imports installed, unless a mapping change numbered from the reading of
+        // their window's mapping on overlaps one (or the log no longer reaches back to it): that
+        // one is freed at once, nothing having used it. The drops below reach the ones installed.)
+        let mut freed = false;
+        let made = std::mem::take(&mut *MADE.lock());
+        if !made.is_empty() {
+            let gone: Vec<bool> = {
+                let log = DROP_LOG.lock();
+                made.iter().map(|m| log.front().is_some_and(|x| x.0 > m.seq) || log.iter().rev().take_while(|x| x.0 >= m.seq).any(|x| x.1 < m.g1 && m.g0 < x.2)).collect()
+            };
+            for (m, gone) in made.into_iter().zip(gone) {
+                if gone {
+                    LIVE.lock().remove(&m.g0);
+                    gpu.free_buffer(m.b);
+                    self.early += 1;
+                    freed = true;
+                    continue;
+                }
+                if table_now() {
+                    self.set_blocks(m.g0, m.g1, Some(m.b.address));
+                } else {
+                    self.entries.push((submitted, m.g0, m.g1, m.b.address));
+                    self.entries_late += 1;
+                }
+                self.made_at.insert(m.g0, (flip, m.at));
+                self.live.insert(m.g0, (m.g1, m.b));
+            }
+        }
         // (New imports' entries written once the work submitted before them is done, if the import
         // is still the live one there.)
         let mut k = 0;
@@ -325,26 +439,9 @@ impl Imports {
                 k += 1;
             }
         }
-        // (Every 10 s: every 16th page of every live import, resident or not, `residency`.)
-        {
-            static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
-            let due = LAST.lock().is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(10));
-            if due && !self.live.is_empty() {
-                *LAST.lock() = Some(std::time::Instant::now());
-                let pages: Vec<u64> = self.live.iter().flat_map(|(&s, (e, _))| (s..*e).step_by(16 * 4096)).collect();
-                let r = residency(&pages);
-                let out: Vec<u64> = pages.iter().zip(&r).filter(|(_, x)| !x.0).map(|(&a, _)| a).collect();
-                let locked = r.iter().filter(|x| x.1).count();
-                static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-                if !out.is_empty() || N.fetch_add(1, Ordering::Relaxed) < 3 {
-                    crate::info!("native exec: alone mode: the live imports' pages (every 16th of {} imports): {} sampled, {} not resident, {} locked{}", self.live.len(), r.len(), out.len(), locked, if out.is_empty() { String::new() } else { format!("; not resident: {}", out.iter().take(6).map(|a| format!("{a:#x}")).collect::<Vec<_>>().join(", ")) });
-                }
-            }
-        }
         // (Imports nothing uses any more: freed, their pages unpinned; then the decommits deferred
         // under them done, `may_cover`.)
         let mut k = 0;
-        let mut freed = false;
         // (`DS_NATIVE_ALONE_KEEP_GRAVES=1`, diagnosis: dropped imports never freed, their memory never
         // decommitted: whether the device losses at the title's remaps are an import freed under
         // work still using it.)
@@ -375,7 +472,8 @@ impl Imports {
         let drops = std::mem::take(&mut *DROPS.lock());
         for (a, n) in drops {
             let end = a.saturating_add(n);
-            let hits: Vec<u64> = self.live.range(..end).filter(|(_, (e, _))| *e > a).map(|(&s, _)| s).collect();
+            // (The imports never overlap: back from the last one starting before `end`.)
+            let hits: Vec<u64> = self.live.range(..end).rev().take_while(|(_, (e, _))| *e > a).map(|(&s, _)| s).collect();
             for s in hits {
                 if let Some((e, b)) = self.live.remove(&s) {
                     self.made_at.remove(&s);
@@ -385,66 +483,111 @@ impl Imports {
                     self.graveyard.push((submitted, b, (s, e)));
                     self.grave_flips.push(flip);
                     self.dropped += 1;
-                    self.failed.remove(&(s & !(WINDOW - 1)));
+                    FAILED.lock().remove(&(s & !(WINDOW - 1)));
                 }
             }
         }
-        if self.spent_flip != flip {
-            self.spent_flip = flip;
-            self.spent = std::time::Duration::ZERO;
-        }
-        let budget = import_budget();
-        // (The flip's time spent: the asks stay queued, untouched, until the next flip. Sorted and
-        // put back at every guest point instead, a walk counted 254 million asks put off, run
-        // -044452.)
-        if !budget.is_zero() && self.spent >= budget {
-            return;
+    }
+}
+
+/// Every 16th page of every live import, resident or not (`residency`): noted when one is not, and
+/// the first three times.
+fn sample_residency() {
+    let ranges: Vec<(u64, u64)> = LIVE.lock().iter().map(|(&s, &e)| (s, e)).collect();
+    if ranges.is_empty() {
+        return;
+    }
+    let pages: Vec<u64> = ranges.iter().flat_map(|&(s, e)| (s..e).step_by(16 * 4096)).collect();
+    let r = residency(&pages);
+    let out: Vec<u64> = pages.iter().zip(&r).filter(|(_, x)| !x.0).map(|(&a, _)| a).collect();
+    let locked = r.iter().filter(|x| x.1).count();
+    static N: AtomicU64 = AtomicU64::new(0);
+    if !out.is_empty() || N.fetch_add(1, Ordering::Relaxed) < 3 {
+        crate::info!("native exec: alone mode: the live imports' pages (every 16th of {} imports): {} sampled, {} not resident, {} locked{}", ranges.len(), r.len(), out.len(), locked, if out.is_empty() { String::new() } else { format!("; not resident: {}", out.iter().take(6).map(|a| format!("{a:#x}")).collect::<Vec<_>>().join(", ")) });
+    }
+}
+
+/// The worker making the imports asked for (`ask`) off the executor's thread: the driver pins a
+/// window's pages as it imports them, and on the executor's thread an arrival's ~1,800 imports
+/// took ~12% of its time in the arrivals' hitches, its 3 ms a flip for them used up 439 times
+/// with up to ~64,000 asks put off (run -174546). Each import is in `LIVE` before the driver pins
+/// its pages, so a decommit of the title's over it meanwhile waits (`may_cover`), and the host's
+/// arming keeps out of it until it is made (`hosted::importing`). The imports made wait in `MADE`
+/// for the executor's service, which installs them.
+fn worker(imp: HostImporter, base: u64, span: u64, stop: Arc<AtomicBool>) {
+    crate::thread::pin_native();
+    IMPORT_TID.store(unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() }, Ordering::Relaxed);
+    let align = imp.align.max(BLOCK);
+    let mut sampled = std::time::Instant::now();
+    while !stop.load(Ordering::Relaxed) {
+        // (Every 10 s: every 16th page of every live import, resident or not.)
+        if sampled.elapsed() >= std::time::Duration::from_secs(10) {
+            sampled = std::time::Instant::now();
+            sample_residency();
         }
         let mut asks = std::mem::take(&mut *ASKS.lock());
+        if asks.is_empty() {
+            std::thread::park_timeout(std::time::Duration::from_millis(100));
+            continue;
+        }
         asks.sort_unstable();
         asks.dedup();
-        let align = gpu.import_align.max(BLOCK);
-        for (i, &addr) in asks.iter().enumerate() {
-            if self.live.len() >= MAX_LIVE {
-                break;
+        N_ROUND_MAX.fetch_max(asks.len() as u64, Ordering::Relaxed);
+        // (The end of the mapping run last handled: the asks below it were imported, put off or
+        // failed with it.)
+        let mut done_to = 0u64;
+        for &addr in &asks {
+            if stop.load(Ordering::Relaxed) {
+                return;
             }
-            if !budget.is_zero() && self.spent >= budget {
-                ASKS.lock().extend_from_slice(&asks[i..]);
-                self.put_off += 1;
-                self.put_off_asks = self.put_off_asks.max((asks.len() - i) as u64);
-                break;
-            }
-            if addr < self.base || addr >= self.base + self.span || self.covering(addr, 1).is_some() {
+            if addr < done_to || addr < base || addr >= base + span {
                 continue;
+            }
+            {
+                let live = LIVE.lock();
+                if live.len() >= MAX_LIVE {
+                    break;
+                }
+                if live.range(..=addr).next_back().is_some_and(|(_, &e)| addr < e) {
+                    continue;
+                }
             }
             let lo = addr & !(WINDOW - 1);
-            if self.failed.get(&lo).copied().unwrap_or(0) >= 3 {
+            if FAILED.lock().get(&lo).copied().unwrap_or(0) >= 3 {
                 continue;
             }
-            let hi = (lo + WINDOW).min(self.base + self.span);
+            let hi = (lo + WINDOW).min(base + span);
+            // (Counted before the mapping is read: a change from here on frees the import unused.)
+            let seq = DROP_SEQ.load(Ordering::SeqCst);
             let Some((vs, ve, _)) = crate::gpu::exec::mapping_run(addr, lo, hi) else { continue };
+            done_to = ve.min(hi);
             let (start, end) = (vs.max(lo).next_multiple_of(align), ve.min(hi) & !(align - 1));
             if end <= start {
                 continue;
             }
-            // (The parts of [start, end) no live import covers.)
-            let mut gaps: Vec<(u64, u64)> = Vec::new();
-            let mut at = start;
-            for (&s, (e, _)) in self.live.range(..end) {
-                if *e <= at {
-                    continue;
+            // (The parts of [start, end) no import covers.)
+            let gaps = {
+                let live = LIVE.lock();
+                let mut gaps: Vec<(u64, u64)> = Vec::new();
+                let mut at = start;
+                let first = live.range(..=start).next_back().map(|(&s, &e)| (s, e));
+                for (s, e) in first.into_iter().chain(live.range(start + 1..end).map(|(&s, &e)| (s, e))) {
+                    if e <= at {
+                        continue;
+                    }
+                    if s > at {
+                        gaps.push((at, s.min(end)));
+                    }
+                    at = at.max(e);
+                    if at >= end {
+                        break;
+                    }
                 }
-                if s > at {
-                    gaps.push((at, s.min(end)));
+                if at < end {
+                    gaps.push((at, end));
                 }
-                at = at.max(*e);
-                if at >= end {
-                    break;
-                }
-            }
-            if at < end {
-                gaps.push((at, end));
-            }
+                gaps
+            };
             for (g0, g1) in gaps {
                 let (g0, g1) = (g0.next_multiple_of(align), g1 & !(align - 1));
                 if g1 <= g0 {
@@ -453,43 +596,42 @@ impl Imports {
                 // (Not beside a fresh unmap of the title's: put off until it settles, its window asked
                 // for again by the gather's records meanwhile, `SETTLE_MS`.)
                 if crate::mem::unmapped_lately(g1, g1.saturating_add(SETTLE_PAD), SETTLE_MS) || crate::mem::unmapped_lately(g0.saturating_sub(SETTLE_PAD), g0, SETTLE_MS) {
-                    self.settles += 1;
+                    N_SETTLES.fetch_add(1, Ordering::Relaxed);
                     continue;
                 }
-                // (No protection over pages the driver pins: as main's imports.)
-                let t_imp = std::time::Instant::now();
-                crate::hosted::disarm_if_armed(g0, g1 - g0);
+                LIVE.lock().insert(g0, g1);
+                // (No protection over pages the driver pins, as main's imports; and none put there
+                // until the import is made.)
+                {
+                    let _arm = crate::hosted::arm_lock();
+                    crate::hosted::importing(g0, g1);
+                    crate::hosted::disarm_if_armed(g0, g1 - g0);
+                }
                 crate::hostcensus::release(g0, g1 - g0);
                 let ro = unwritable(g0, g1);
                 if !ro.is_empty() {
-                    static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                    static N: AtomicU64 = AtomicU64::new(0);
                     if N.fetch_add(1, Ordering::Relaxed) < 32 {
                         let parts: Vec<String> = ro.iter().take(4).map(|(a, e, pr)| format!("[{a:#x}, {e:#x}) protection {pr:#x}")).collect();
                         crate::warn!("native exec: alone mode: importing guest {g0:#x}..{g1:#x} over pages the CPU cannot write: {}", parts.join(", "));
                     }
                 }
-                let made = gpu.import_host(g0, g1 - g0);
-                self.spent += t_imp.elapsed();
+                let made = imp.import(g0, g1 - g0);
+                crate::hosted::importing(0, 0);
                 match made {
                     Ok(b) => {
-                        if table_now() {
-                            self.set_blocks(g0, g1, Some(b.address));
-                        } else {
-                            self.entries.push((submitted, g0, g1, b.address));
-                            self.entries_late += 1;
-                        }
-                        LIVE.lock().insert(g0, g1);
-                        self.live.insert(g0, (g1, b));
-                        self.made_at.insert(g0, (flip, std::time::Instant::now()));
-                        self.made += 1;
-                        self.made_bytes += g1 - g0;
+                        N_MADE.fetch_add(1, Ordering::Relaxed);
+                        N_BYTES.fetch_add(g1 - g0, Ordering::Relaxed);
+                        MADE.lock().push(Made { g0, g1, b, seq, at: std::time::Instant::now() });
                     }
                     Err(e) => {
-                        *self.failed.entry(lo).or_insert(0) += 1;
-                        self.fails += 1;
-                        if self.fails <= 8 {
+                        LIVE.lock().remove(&g0);
+                        *FAILED.lock().entry(lo).or_insert(0) += 1;
+                        if N_FAILS.fetch_add(1, Ordering::Relaxed) < 8 {
                             crate::warn!("native exec: alone mode: guest memory {g0:#x}..{g1:#x} not imported: {e}");
                         }
+                        // (A decommit put off under it meanwhile done now.)
+                        crate::mem::retry_deferred();
                     }
                 }
             }

@@ -1912,6 +1912,12 @@ struct ExecSample {
     dparts: [Duration; 4],
     /// The dispatches' placing, images and recording (`Run::dispatch`).
     xparts: [Duration; 3],
+    /// The executor's thread's cycles on a CPU (QueryThreadCycleTime), the time-stamp counter and
+    /// the clock then: the share of a frame its thread was not on a CPU (waiting in the kernel, or
+    /// put off it for other threads), beside its busy time.
+    cyc: u64,
+    tsc: u64,
+    at: Instant,
 }
 
 static LIVE: parking_lot::Mutex<Option<ExecSample>> = parking_lot::Mutex::new(None);
@@ -1955,14 +1961,18 @@ pub fn explain_frame(a: u64, b: u64) -> Option<String> {
         }
     }
     let pipes = |n: [u64; 2], m: [u64; 2], t: [Duration; 2], u: [Duration; 2]| format!("{} made on its thread ({:.0} ms), {} waited for ({:.0} ms)", n[0] - m[0], ms(t[0].saturating_sub(u[0])), n[1] - m[1], ms(t[1].saturating_sub(u[1])));
+    let span = ms(y.at.saturating_duration_since(x.at));
+    let on_cpu = if y.tsc > x.tsc { span * y.cyc.saturating_sub(x.cyc) as f64 / (y.tsc - x.tsc) as f64 } else { 0.0 };
     Some(format!(
-        "the executor's flips {}..{}: busy {:.1} ms ({}), idle {:.1}, blocked {:.1}; {} draws, {} dispatches; its GPU busy {:.1} ms, its waits for it {:.1} ms; compute pipelines {}; graphics {}; the title's reads of GPU results waiting {} ({:.1} ms)",
+        "the executor's flips {}..{}: busy {:.1} ms ({}), idle {:.1}, blocked {:.1}; its thread on a CPU {:.1} ms of {:.1}; {} draws, {} dispatches; its GPU busy {:.1} ms, its waits for it {:.1} ms; compute pipelines {}; graphics {}; the title's reads of GPU results waiting {} ({:.1} ms)",
         x.flips,
         y.flips,
         ms(y.busy.saturating_sub(x.busy)),
         if kinds.is_empty() { "-".to_string() } else { kinds.join(", ") },
         ms(y.idle.saturating_sub(x.idle)),
         ms(y.blocked.saturating_sub(x.blocked)),
+        on_cpu,
+        span,
         y.draws - x.draws,
         y.dispatches - x.dispatches,
         y.gpu_ns.saturating_sub(x.gpu_ns) as f64 / 1e6,
@@ -3463,7 +3473,7 @@ fn exact_all() -> bool {
     (*ON.get_or_init(|| std::env::var("DS_NATIVE_ALONE_EXACT_ALL").ok().as_deref() == Some("1")) || COHERENT.load(Ordering::Relaxed)) && exact_wb()
 }
 
-/// `native set arm 0|1` (A/B; on by default, `DS_NATIVE_ARM=0` off): quiet take windows of the GPU-private allocators
+/// `native set arm 0|1` (A/B; off by default, `DS_NATIVE_ARM=1` on): quiet take windows of the GPU-private allocators
 /// (the engine map's GPU-type `PageAllocator`, `HeapAllocator` and `BucketAllocator`; not textures,
 /// render targets or the frame arena) armed through the host against CPU writes (`Run::arm_round`),
 /// and a take passes over the look of a window whose pages are all still armed: a CPU write there
@@ -3485,11 +3495,14 @@ fn arm_cpu_on() -> bool {
 }
 
 fn arm_on() -> bool {
-    // (On by default since 2026-12-01 ~03:35: the executor -1.2 ms a flip standing at Sec01's start,
-    // +1% flips, run -022711. Off for a while that night: beside the trims the courtyard's floor
-    // tiles went missing, the takes' copies putting the CP's labels' old values back over the
-    // mirror's, fixed by `pending_labels`; NATIVE-FINDINGS.md.)
-    alone() && crate::hosted::on() && ::native::exec::ab(&AB_ARM, || std::env::var("DS_NATIVE_ARM").ok().as_deref() != Some("0"))
+    // (On by default from 2026-12-01 ~03:35 (the executor -1.2 ms a flip standing at Sec01's start,
+    // +1% flips, run -022711) to 2026-12-06 evening: each write fault on an armed page stops the
+    // whole process while the host answers it, and the arrivals' thousands (4,790-12,195 in 16
+    // flips) held the executor's thread off its CPU for over half of its busy time in their slow
+    // frames. Off, a walk's three arrivals ran 42.1, 43.9 and 38.6 flips a second against 36.3-38.1,
+    // 33.5-36.5 and 37.0-37.8, the hitches over the median 807 ms against 2,612-2,765, the
+    // standing windows the same within 1-5% (runs -182722, -182056, -183138; NATIVE-FINDINGS.md).)
+    alone() && crate::hosted::on() && ::native::exec::ab(&AB_ARM, || std::env::var("DS_NATIVE_ARM").ok().as_deref() == Some("1"))
 }
 
 /// Flips a window must go unwritten before it is armed, doubled for it each time a CPU write ended
@@ -11603,7 +11616,12 @@ impl Run {
     /// The hitch census: the executor's running totals published (`LIVE`, `explain_frame`).
     fn publish(&self) {
         let st = &self.stats;
-        let x = ExecSample { flips: self.flips, busy: st.busy, idle: st.idle, blocked: st.blocked, kinds: st.t_kinds, gpu_ns: self.ex.stats.gpu_busy_ns, wait_ns: self.ex.stats.wait_ns, cs: [st.cs_inline_n, st.cs_waits], cs_t: [st.cs_inline, st.prebuild_wait], gfx: [st.gfx_pipes.saturating_sub(st.gfx_prebuilt), st.gfx_waits], gfx_t: [st.gfx_inline, st.gfx_prebuild_wait], draws: st.draws, dispatches: st.dispatches, reads: [ALONE_READ_WAITS[0].load(Ordering::Relaxed), ALONE_READ_WAITS[1].load(Ordering::Relaxed)], dparts: st.draw_parts, xparts: [st.t_place, st.t_views, st.t_record] };
+        let mut cyc = 0u64;
+        // SAFETY: the current thread's pseudo-handle and a u64 for the count.
+        unsafe { windows_sys::Win32::System::WindowsProgramming::QueryThreadCycleTime(windows_sys::Win32::System::Threading::GetCurrentThread(), &mut cyc) };
+        // SAFETY: reads the time-stamp counter.
+        let tsc = unsafe { core::arch::x86_64::_rdtsc() };
+        let x = ExecSample { cyc, tsc, at: Instant::now(), flips: self.flips, busy: st.busy, idle: st.idle, blocked: st.blocked, kinds: st.t_kinds, gpu_ns: self.ex.stats.gpu_busy_ns, wait_ns: self.ex.stats.wait_ns, cs: [st.cs_inline_n, st.cs_waits], cs_t: [st.cs_inline, st.prebuild_wait], gfx: [st.gfx_pipes.saturating_sub(st.gfx_prebuilt), st.gfx_waits], gfx_t: [st.gfx_inline, st.gfx_prebuild_wait], draws: st.draws, dispatches: st.dispatches, reads: [ALONE_READ_WAITS[0].load(Ordering::Relaxed), ALONE_READ_WAITS[1].load(Ordering::Relaxed)], dparts: st.draw_parts, xparts: [st.t_place, st.t_views, st.t_record] };
         *LIVE.lock() = Some(x);
     }
 
@@ -11893,7 +11911,7 @@ impl Run {
                 crate::info!("native exec: alone mode: exact write-backs so far: {} gathers, {} pages ({} dwords) written to guest memory, {} pages dropped (the ring full; its peak {} of {} records), {} skipped (not wanted); {} effects held to a gather point, {} points forced by a blocked executor; the title's reads of GPU results that waited {} ({} ms, {} at the limit)", self.ex.stats.wb_gathers, WB_APPLIED[0].load(Ordering::Relaxed), WB_APPLIED[1].load(Ordering::Relaxed), WB_APPLIED[2].load(Ordering::Relaxed), WB_PEAK.load(Ordering::Relaxed), ::native::exec::WB_RING_N.load(Ordering::Relaxed), WB_APPLIED[3].load(Ordering::Relaxed), self.stats.held_acts, self.stats.forced_points, ALONE_READ_WAITS[0].load(Ordering::Relaxed), ALONE_READ_WAITS[1].load(Ordering::Relaxed) / 1000, ALONE_READ_WAITS[2].load(Ordering::Relaxed));
                 if let Some(im) = self.imports.as_ref() {
                     let direct = self.ex.wbg.as_ref().map_or(0, |g| unsafe { std::ptr::read_volatile((g.ring.ptr as *const u32).add(5)) });
-                    crate::info!("native exec: alone mode: imports: {} live, {} made ({} MiB), {} dropped, {} failed, {} put off beside fresh unmaps, {} rounds of asks cut short by the time budget (at most {} asks left to a later flip), {} with their table entries written once the work before them was done; {} pages stored straight into guest memory by the gather; {} copies from them into the mirror ({} MiB; {} of them a snapshot's pages), {} gathers before such a copy; takes at execution {} ({} looks of the write watch, {} pages copied by the GPU, {} from here, {} filled with zeros of {} marked zero at commits (left out: {:?} by not told, marked written, GPU results pending, no mark; marks cleared {:?} by OS takes, looks, host writes, mapping changes, untold looks, landed ranges, landed stamps, guest writes; without a mark by what last changed it {:?}; audited {:?}: read, holding data written since the look, holding data the marks missed), {} windows the write watch could not tell), {} records' load words read from guest memory, {} copied from the mirror; take checks {} ({} pages compared, {} differed: {} marked at the take, {} marked after it, {} marked by neither)", im.live(), im.made, im.made_bytes >> 20, im.dropped, im.fails, im.settles, im.put_off, im.put_off_asks, im.entries_late, direct, self.ex.stats.import_copies, self.ex.stats.import_bytes >> 20, self.stats.snap_import_pages, self.stats.import_gathers, self.stats.takes, self.stats.take_looks, self.stats.take_gpu_pages, self.stats.take_cpu_pages, self.stats.take_zero_pages, super::ww::zero_stats()[0], self.stats.zero_rej, &super::ww::zero_clears()[..8], &self.stats.zero_nomark[..10], self.stats.zero_audit, self.stats.take_untold, self.stats.guest_words, self.stats.mirror_words, self.stats.take_checks, self.stats.check_pages, self.stats.check_differ, self.stats.check_at_take, self.stats.check_after, self.stats.check_unmarked);
+                    crate::info!("native exec: alone mode: imports: {} live, {} made ({} MiB), {} dropped, {} failed, {} put off beside fresh unmaps, {} made over a mapping change before their install and freed unused, at most {} asks in a round of the import worker, {} with their table entries written once the work before them was done; {} pages stored straight into guest memory by the gather; {} copies from them into the mirror ({} MiB; {} of them a snapshot's pages), {} gathers before such a copy; takes at execution {} ({} looks of the write watch, {} pages copied by the GPU, {} from here, {} filled with zeros of {} marked zero at commits (left out: {:?} by not told, marked written, GPU results pending, no mark; marks cleared {:?} by OS takes, looks, host writes, mapping changes, untold looks, landed ranges, landed stamps, guest writes; without a mark by what last changed it {:?}; audited {:?}: read, holding data written since the look, holding data the marks missed), {} windows the write watch could not tell), {} records' load words read from guest memory, {} copied from the mirror; take checks {} ({} pages compared, {} differed: {} marked at the take, {} marked after it, {} marked by neither)", im.live(), im.made(), im.made_bytes() >> 20, im.dropped, im.fails(), im.settles(), im.early, im.round_max(), im.entries_late, direct, self.ex.stats.import_copies, self.ex.stats.import_bytes >> 20, self.stats.snap_import_pages, self.stats.import_gathers, self.stats.takes, self.stats.take_looks, self.stats.take_gpu_pages, self.stats.take_cpu_pages, self.stats.take_zero_pages, super::ww::zero_stats()[0], self.stats.zero_rej, &super::ww::zero_clears()[..8], &self.stats.zero_nomark[..10], self.stats.zero_audit, self.stats.take_untold, self.stats.guest_words, self.stats.mirror_words, self.stats.take_checks, self.stats.check_pages, self.stats.check_differ, self.stats.check_at_take, self.stats.check_after, self.stats.check_unmarked);
                 }
             }
         }
@@ -17229,8 +17247,8 @@ fn run(rx: Receiver<Msg>) {
     // (Alone mode's guest memory imported on demand, `DS_NATIVE_ALONE_IMPORTS=1` with exact
     // write-backs: the fast form of the coherence model, NATIVE-DESIGN.md 7k.)
     if exact_wb() && alone_default("DS_NATIVE_ALONE_IMPORTS") && r.ex.gpu.ext_host.is_some() {
-        if let Some(g) = r.ex.wbg.as_ref() {
-            r.imports = Some(super::imports::Imports::new(g.table.ptr, MARKS_BASE, rdna::kernels::MARK_SPAN_BYTES));
+        if let (Some(g), Some(imp)) = (r.ex.wbg.as_ref(), r.ex.gpu.host_importer()) {
+            r.imports = Some(super::imports::Imports::new(g.table.ptr, MARKS_BASE, rdna::kernels::MARK_SPAN_BYTES, imp));
             crate::info!("native exec: alone mode: guest memory imported on demand (alignment {:#x})", r.ex.gpu.import_align);
         }
     }

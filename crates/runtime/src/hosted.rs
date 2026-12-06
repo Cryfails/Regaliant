@@ -318,6 +318,17 @@ pub fn arm_lock() -> parking_lot::ReentrantMutexGuard<'static, ()> {
     ARM_LOCK.lock()
 }
 
+/// Guest [lo, hi) the native executor's import worker is importing (`native_rt::imports`): no
+/// arming or holding there until the import is made, since the driver pins its pages for the GPU's
+/// writes as they are protected then. Set under `arm_lock` with the disarming before the import.
+static IMPORTING: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+
+/// `IMPORTING` set to [lo, hi) (0, 0: none), under `arm_lock` when set.
+pub fn importing(lo: u64, hi: u64) {
+    IMPORTING[0].store(lo, Ordering::Release);
+    IMPORTING[1].store(hi, Ordering::Release);
+}
+
 /// `arm_lock` within `d`, else None.
 pub fn try_arm_lock_for(d: std::time::Duration) -> Option<parking_lot::ReentrantMutexGuard<'static, ()>> {
     ARM_LOCK.try_lock_for(d)
@@ -339,6 +350,10 @@ fn arm_as(base: u64, len: u64, prot: u32, hold: bool) -> Result<(), String> {
     let s = shared().ok_or("not hosted")?;
     let _lock = arm_lock();
     let (lo, hi) = (base & !(PAGE - 1), (base + len).next_multiple_of(PAGE));
+    let (i0, i1) = (IMPORTING[0].load(Ordering::Acquire), IMPORTING[1].load(Ordering::Acquire));
+    if i0 < hi && lo < i1 {
+        return Err(format!("{lo:#x}..{hi:#x}: an import of {i0:#x}..{i1:#x} is being made"));
+    }
     // (Arming never touches a held page: its newest words are elsewhere,
     // and a read-only one would let its stale words be read. The runs
     // between held pages are armed.)

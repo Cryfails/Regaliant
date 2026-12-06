@@ -949,7 +949,7 @@ impl Gpu {
     }
 
     pub(crate) fn memory_type(&self, bits: u32, want: vk::MemoryPropertyFlags) -> Option<u32> {
-        (0..self.mem.memory_type_count).find(|&i| bits & (1 << i) != 0 && self.mem.memory_types[i as usize].property_flags.contains(want))
+        memory_type_in(&self.mem, bits, want)
     }
 
     /// A device-local memory type among `bits`.
@@ -1032,49 +1032,13 @@ impl Gpu {
     /// Freed with `free_buffer`, after the GPU's last use of it; the host memory must stay
     /// committed until then.
     pub fn import_host(&self, ptr: u64, size: u64) -> Result<Buffer, String> {
-        let ext = self.ext_host.as_ref().ok_or("VK_EXT_external_memory_host not available")?;
-        if ptr % self.import_align != 0 || size % self.import_align != 0 || size == 0 {
-            return Err(format!("import of {ptr:#x}+{size:#x} not aligned to {:#x}", self.import_align));
-        }
-        let ht = vk::ExternalMemoryHandleTypeFlags::HOST_ALLOCATION_EXT;
-        unsafe {
-            let mut props = vk::MemoryHostPointerPropertiesEXT::default();
-            let r = (ext.fp().get_memory_host_pointer_properties_ext)(self.device.handle(), ht, ptr as *const std::ffi::c_void, &mut props);
-            if r != vk::Result::SUCCESS {
-                return Err(format!("vkGetMemoryHostPointerPropertiesEXT: {r}"));
-            }
-            let usage = vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS | vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST;
-            let mut ebi = vk::ExternalMemoryBufferCreateInfo::default().handle_types(ht);
-            let ci = vk::BufferCreateInfo::default().size(size).usage(usage);
-            let ci = if self.share_families.len() > 1 { ci.sharing_mode(vk::SharingMode::CONCURRENT).queue_family_indices(&self.share_families) } else { ci };
-            let buffer = vkr(self.device.create_buffer(&ci.push_next(&mut ebi), None), "imported buffer")?;
-            let req = self.device.get_buffer_memory_requirements(buffer);
-            let bits = req.memory_type_bits & props.memory_type_bits;
-            let hv = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
-            let Some(mt) = self.memory_type(bits, hv | vk::MemoryPropertyFlags::HOST_CACHED).or_else(|| self.memory_type(bits, hv)).or_else(|| self.memory_type(bits, vk::MemoryPropertyFlags::empty())) else {
-                self.device.destroy_buffer(buffer, None);
-                return Err(format!("no memory type for imported host memory (bits {bits:#x})"));
-            };
-            let mut imp = vk::ImportMemoryHostPointerInfoEXT::default().handle_type(ht).host_pointer(ptr as *mut std::ffi::c_void);
-            let mut fl = vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
-            let ai = vk::MemoryAllocateInfo::default().allocation_size(size).memory_type_index(mt).push_next(&mut imp).push_next(&mut fl);
-            let memory = match self.device.allocate_memory(&ai, None) {
-                Ok(m) => m,
-                Err(e) => {
-                    self.device.destroy_buffer(buffer, None);
-                    return Err(format!("vkAllocateMemory(import {ptr:#x}+{size:#x}): {e}"));
-                }
-            };
-            if let Err(e) = self.device.bind_buffer_memory(buffer, memory, 0) {
-                self.device.destroy_buffer(buffer, None);
-                self.device.free_memory(memory, None);
-                return Err(format!("bind imported buffer: {e}"));
-            }
-            crate::addrbook::name_of(buffer, || crate::addrbook::Name::Import { ptr, bytes: size });
-            crate::addrbook::name_of(memory, || crate::addrbook::Name::Import { ptr, bytes: size });
-            let address = self.device.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(buffer));
-            Ok(Buffer { buffer, memory, address, size, ptr: ptr as *mut u8 })
-        }
+        self.host_importer().ok_or("VK_EXT_external_memory_host not available")?.import(ptr, size)
+    }
+
+    /// The device's part of `import_host` for another thread (none without the extension): alone
+    /// mode's imports are made on a worker of their own.
+    pub fn host_importer(&self) -> Option<HostImporter> {
+        Some(HostImporter { device: self.device.clone(), ext: self.ext_host.clone()?, align: self.import_align, share_families: self.share_families.clone(), mem: self.mem })
     }
 
     pub fn free_buffer(&self, b: Buffer) {
@@ -1517,6 +1481,71 @@ impl Gpu {
         let a: Vec<String> = addrs.iter().take(counts.address_info_count as usize).map(|a| format!("{:?} {:#x} (within {:#x})", a.address_type, a.reported_address, a.address_precision)).collect();
         let v: Vec<String> = vendors.iter().take(counts.vendor_info_count as usize).map(|v| format!("\"{}\" code {:#x} data {:#x}", text(&v.description), v.vendor_fault_code, v.vendor_fault_data)).collect();
         format!("\"{}\"; addresses: {}; vendor: {}", text(&info.description), if a.is_empty() { "none".to_string() } else { a.join(", ") }, if v.is_empty() { "none".to_string() } else { v.join(", ") })
+    }
+}
+
+/// What importing host memory needs from the device, for threads other than the device's owner
+/// (`Gpu::host_importer`): the device is internally synchronized for these calls.
+#[derive(Clone)]
+pub struct HostImporter {
+    device: ash::Device,
+    ext: ash::ext::external_memory_host::Device,
+    /// `Gpu::import_align`.
+    pub align: u64,
+    share_families: Vec<u32>,
+    mem: vk::PhysicalDeviceMemoryProperties,
+}
+
+/// A memory type of `mem` among `bits` with the properties `want`.
+fn memory_type_in(mem: &vk::PhysicalDeviceMemoryProperties, bits: u32, want: vk::MemoryPropertyFlags) -> Option<u32> {
+    (0..mem.memory_type_count).find(|&i| bits & (1 << i) != 0 && mem.memory_types[i as usize].property_flags.contains(want))
+}
+
+impl HostImporter {
+    /// `Gpu::import_host`.
+    pub fn import(&self, ptr: u64, size: u64) -> Result<Buffer, String> {
+        if ptr % self.align != 0 || size % self.align != 0 || size == 0 {
+            return Err(format!("import of {ptr:#x}+{size:#x} not aligned to {:#x}", self.align));
+        }
+        let ht = vk::ExternalMemoryHandleTypeFlags::HOST_ALLOCATION_EXT;
+        unsafe {
+            let mut props = vk::MemoryHostPointerPropertiesEXT::default();
+            let r = (self.ext.fp().get_memory_host_pointer_properties_ext)(self.device.handle(), ht, ptr as *const std::ffi::c_void, &mut props);
+            if r != vk::Result::SUCCESS {
+                return Err(format!("vkGetMemoryHostPointerPropertiesEXT: {r}"));
+            }
+            let usage = vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS | vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST;
+            let mut ebi = vk::ExternalMemoryBufferCreateInfo::default().handle_types(ht);
+            let ci = vk::BufferCreateInfo::default().size(size).usage(usage);
+            let ci = if self.share_families.len() > 1 { ci.sharing_mode(vk::SharingMode::CONCURRENT).queue_family_indices(&self.share_families) } else { ci };
+            let buffer = vkr(self.device.create_buffer(&ci.push_next(&mut ebi), None), "imported buffer")?;
+            let req = self.device.get_buffer_memory_requirements(buffer);
+            let bits = req.memory_type_bits & props.memory_type_bits;
+            let hv = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
+            let Some(mt) = memory_type_in(&self.mem, bits, hv | vk::MemoryPropertyFlags::HOST_CACHED).or_else(|| memory_type_in(&self.mem, bits, hv)).or_else(|| memory_type_in(&self.mem, bits, vk::MemoryPropertyFlags::empty())) else {
+                self.device.destroy_buffer(buffer, None);
+                return Err(format!("no memory type for imported host memory (bits {bits:#x})"));
+            };
+            let mut imp = vk::ImportMemoryHostPointerInfoEXT::default().handle_type(ht).host_pointer(ptr as *mut std::ffi::c_void);
+            let mut fl = vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
+            let ai = vk::MemoryAllocateInfo::default().allocation_size(size).memory_type_index(mt).push_next(&mut imp).push_next(&mut fl);
+            let memory = match self.device.allocate_memory(&ai, None) {
+                Ok(m) => m,
+                Err(e) => {
+                    self.device.destroy_buffer(buffer, None);
+                    return Err(format!("vkAllocateMemory(import {ptr:#x}+{size:#x}): {e}"));
+                }
+            };
+            if let Err(e) = self.device.bind_buffer_memory(buffer, memory, 0) {
+                self.device.destroy_buffer(buffer, None);
+                self.device.free_memory(memory, None);
+                return Err(format!("bind imported buffer: {e}"));
+            }
+            crate::addrbook::name_of(buffer, || crate::addrbook::Name::Import { ptr, bytes: size });
+            crate::addrbook::name_of(memory, || crate::addrbook::Name::Import { ptr, bytes: size });
+            let address = self.device.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(buffer));
+            Ok(Buffer { buffer, memory, address, size, ptr: ptr as *mut u8 })
+        }
     }
 }
 

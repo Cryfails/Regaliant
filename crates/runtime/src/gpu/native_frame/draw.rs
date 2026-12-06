@@ -894,6 +894,11 @@ pub(in crate::gpu) fn is_plain_sample(name: &str) -> bool {
 /// * VGT_STRMOUT_CONFIG (0x28B94) is 0: no streamout;
 /// * neither stage writes a resource or reads through the page table (marks, GPU-resolved loads).
 pub(in crate::gpu) fn inert(regs: &Regs, stages: &[&StageIo]) -> bool {
+    inert_regs(regs) && stages.iter().all(|s| !s.address_mode && !s.written.iter().any(|&w| w))
+}
+
+/// The register half of [`inert`]: nothing the draw's state can write (a colour slot, depth, stencil, a clear, streamout).
+pub(in crate::gpu) fn inert_regs(regs: &Regs) -> bool {
     let ctx = |a: u32| targets::ctx(regs, a);
     if ctx(0x28000) & !0x70 != 0 || ctx(0x28B94) != 0 {
         return false;
@@ -909,10 +914,7 @@ pub(in crate::gpu) fn inert(regs: &Regs, stages: &[&StageIo]) -> bool {
         _ => return false,
     }
     let f = targets::ds_regs(regs, ctx(0x28040) & 3 != 0, ctx(0x28044) & 1 != 0).facts();
-    if f.z_write || f.s_write || f.clear_z || f.clear_s {
-        return false;
-    }
-    stages.iter().all(|s| !s.address_mode && !s.written.iter().any(|&w| w))
+    !(f.z_write || f.s_write || f.clear_z || f.clear_s)
 }
 
 /// The store names every resource the translation binds (`store_bindings_differ` otherwise).
@@ -1793,7 +1795,20 @@ impl DrawLane {
         let Some(issue) = planned else { return Ok(Drawn::default()) };
         let regs = c.regs;
         self.stored.clear();
-        let pair: &StagePair = prepared.insert(self.stages.prepare(regs, &StageMem { arena: cx.io.arena, images: &*cx.images, sub: cx.io.arena.submission(at.queue, at.submit) })?);
+        let mem = StageMem { arena: cx.io.arena, images: &*cx.images, sub: cx.io.arena.submission(at.queue, at.submit) };
+        let pair: &StagePair = match self.stages.prepare(regs, &mem) {
+            Ok(pair) => prepared.insert(pair),
+            Err(e) => {
+                // A draw whose registers write nothing and whose stages' code stores nothing is a metadata draw whatever the
+                // descriptors its stages read are (a block the GPU wrote this frame cannot be read, and no pixel of this
+                // draw depends on it): the same inert draw as below, decided from the code alone.
+                if inert_regs(regs) && matches!(self.stages.code_only(regs, &mem), Ok(stores) if stores.is_empty()) {
+                    self.plan_inert_depth(regs, cx);
+                    return Ok(Drawn::default());
+                }
+                return Err(Skip::of(e));
+            }
+        };
         for io in [Some(&pair.vertex), pair.pixel.as_ref()].into_iter().flatten() {
             for b in &io.bindings {
                 if let BindingKind::StorageImage(res) = b.kind {
@@ -1810,15 +1825,21 @@ impl DrawLane {
             // finds the depth image and not a second one of the same memory. Planning records no draw; making the image
             // records its first contents (a clear), which cannot sit inside a rendering instance, so one that is open
             // ends first, and only when an image has to be made.
-            let (zinfo, sinfo) = (targets::ctx(regs, 0x28040), targets::ctx(regs, 0x28044));
-            if (zinfo & 3 != 0 || sinfo & 1 != 0) && !cx.images.depth_planned(regs) {
-                self.end_group();
-                // A refusal here is the later draw's to name: nothing was asked of the surface yet.
-                let _ = cx.images.depth_target(&mut cx.io, regs);
-            }
+            self.plan_inert_depth(regs, cx);
             return Ok(Drawn::default());
         }
         self.issue(at, c, cx, pair, issue)
+    }
+
+    /// The depth surface an inert draw binds, planned (see the comment in `run`): made, or made again over an image only a
+    /// read made; a rendering instance that is open ends first, and only when an image has to be made.
+    fn plan_inert_depth(&mut self, regs: &Regs, cx: &mut Ctx<'_>) {
+        let (zinfo, sinfo) = (targets::ctx(regs, 0x28040), targets::ctx(regs, 0x28044));
+        if (zinfo & 3 != 0 || sinfo & 1 != 0) && !cx.images.depth_planned(regs) {
+            self.end_group();
+            // A refusal here is the later draw's to name: nothing was asked of the surface yet.
+            let _ = cx.images.depth_target(&mut cx.io, regs);
+        }
     }
 
     fn issue(&mut self, at: &At, c: &CommandCtx<'_>, cx: &mut Ctx<'_>, pair: &StagePair, issue: Issue) -> Result<Drawn, Skip> {

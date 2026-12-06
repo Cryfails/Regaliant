@@ -1536,6 +1536,31 @@ fn a_fill_covers_a_surface_only_over_its_whole_footprint_and_a_later_write_cuts_
 }
 
 #[test]
+fn a_slice_xor_refusal_still_has_one_slice_extent_and_no_other_refusal_has() {
+    // The title's G-buffer array: 4 slices of 3840x2160 R32_UINT in 64 KiB R_X (mode 27). The layout refuses the slice XOR;
+    // one slice is 0x1fe0000 bytes, the stride of the game's own four fills of it.
+    let desc = SurfaceDesc { sw_mode: 27, format: layout_format(4), width: 3840, height: 2160, levels: 1, slices: 4, linear_pitch: None };
+    let layout = NativeLayout::for_game(&desc);
+    assert_eq!(layout.as_ref().unwrap_err(), &Refusal::SliceXorUnmodeled);
+    assert_eq!(slice_extent(&layout, &desc), Some(0x1fe0000));
+    assert_eq!(extent_bytes(&desc), Ok(4 * 0x1fe0000));
+    // One slice has a layout: no extent is needed from the refusal. A mode with no table keeps its own refusal.
+    let one = SurfaceDesc { slices: 1, ..desc };
+    assert_eq!(slice_extent(&NativeLayout::for_game(&one), &one), None);
+    let unmapped = SurfaceDesc { sw_mode: 3, ..desc };
+    let layout = NativeLayout::for_game(&unmapped);
+    assert!(layout.is_err() && layout.as_ref().unwrap_err() != &Refusal::SliceXorUnmodeled);
+    assert_eq!(slice_extent(&layout, &unmapped), None);
+    // Four fills of one slice each, side by side, are one fill over the whole array.
+    let mut s = NativeImages::new();
+    let base = 0x10_d904_0000u64;
+    for i in 0..4 {
+        s.fills_add(base + i * 0x1fe0000, base + (i + 1) * 0x1fe0000, 0);
+    }
+    assert_eq!(s.fill_over(base, base + 4 * 0x1fe0000), Some(0));
+}
+
+#[test]
 fn a_targets_metadata_is_read_from_the_registers_the_game_sets() {
     // The title's 4K RGBA16F colour target (slot 1: swizzle 27, DCC, DCC_PIPE_ALIGNED) and its HTILE-enabled 1024x512
     // depth target (DB_Z_INFO 0xa0000183, DB_HTILE_SURFACE.PIPE_ALIGNED): the sizes the game's own fills have.
@@ -1616,7 +1641,7 @@ fn saved_rgba(base: u64, vkformat: i32) -> SavedTexels {
 }
 
 fn plan_of(s: &TextureSpec) -> Plan {
-    Plan { base: s.t.base, format: s.format, width: s.t.width, height: s.t.height, levels: s.levels, layers: s.layers, cube: false, volume: s.dim == Dim::D3, depth: s.depth, made: Made::Texture, layout: s.layout.clone(), start_hole: None, stencil_hole: false, view: view_fill(s), dcc_saved: false }
+    Plan { base: s.t.base, format: s.format, width: s.t.width, height: s.t.height, levels: s.levels, layers: s.layers, cube: false, volume: s.dim == Dim::D3, depth: s.depth, made: Made::Texture, layout: s.layout.clone(), slice_extent: slice_extent(&s.layout, &s.desc), start_hole: None, stencil_hole: false, view: view_fill(s), dcc_saved: false }
 }
 
 #[test]

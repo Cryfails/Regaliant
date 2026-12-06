@@ -41,6 +41,7 @@
 use super::super::compute::{At, ComputeStore, CsBinding, DispatchPacket, GuestRange, Verdict};
 use super::super::reader::CommandCtx;
 use super::super::regs::Regs;
+use crate::gpu::native_pass::direct::store_id::MrtClasses;
 use ash::vk;
 use std::fmt;
 use std::sync::Arc;
@@ -241,6 +242,9 @@ pub struct GraphicsProgram {
     pub set_layout: vk::DescriptorSetLayout,
     pub pipeline_layout: vk::PipelineLayout,
     pub bindings: Vec<(GfxStage, CsBinding)>,
+    /// The class of each colour slot the pixel stage exports (None: not exported), as the store built it. The draw
+    /// refuses a target of another class (`mrt_class_mismatch`).
+    pub mrt: MrtClasses,
 }
 
 /// Lane F: the native store built from this save (only under `temp/perf-runs/m1-store/`). Lookup only, nothing

@@ -323,7 +323,7 @@ impl Sources {
         let module = |t: &shaders::Translated| spirv_code::module_code_for_objects(&t.out.spirv).into_owned();
         let vs_words = module(&vs);
         let fs_words = fs.as_ref().map(module);
-        let ps_facts = program.ps.as_ref().zip(fs.as_ref()).map(|(stage, t)| pixel_facts(stage, t)).transpose()?;
+        let ps_facts = program.ps.as_ref().zip(fs.as_ref()).map(|(stage, t)| pixel_facts(stage, t, program.from_saved_frame())).transpose()?;
         let translate_us = start.elapsed().as_micros();
         let vs_hash = words_hash(&vs_words);
         let fs_hash = fs_words.as_deref().map(words_hash);
@@ -378,10 +378,10 @@ fn verify_original(stage: &super::StageRecord, rebuilt_hash: u64) -> Result<bool
     Ok(true)
 }
 
-fn pixel_facts(stage: &super::StageRecord, t: &shaders::Translated) -> Result<PsFacts, String> {
+fn pixel_facts(stage: &super::StageRecord, t: &shaders::Translated, saved: bool) -> Result<PsFacts, String> {
     let mrt_mask = u8::try_from(t.out.mrt_mask).map_err(|_| "mrt_export_class_unknown")?;
     for (slot, mrt) in t.spec.mrt.iter().enumerate() {
-        if mrt_mask & (1 << slot) != 0 && MrtClass::from_export(mrt.export_format).is_none() {
+        if mrt_mask & (1 << slot) != 0 && MrtClass::of_slot(*mrt, saved).is_none() {
             return Err(format!("mrt_export_class_unknown slot={slot} format={}", mrt.export_format));
         }
     }
@@ -515,7 +515,7 @@ mod tests {
             };
             spec.lod_stats = lod;
             let translated = shaders::translate_code_unkept(&stage.code, stage.code_hash, spec).unwrap();
-            assert_eq!(pixel_facts(&stage, &translated).unwrap(),
+            assert_eq!(pixel_facts(&stage, &translated, false).unwrap(),
                 PsFacts { writes_memory: writes, lod_atomics: atomics, mrt_mask: 0 });
         }
     }

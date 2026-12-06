@@ -29,7 +29,7 @@ fn texture_spec_reads_the_games_words() {
 #[test]
 fn texture_spec_names_what_it_cannot_map() {
     let n = |w: [u32; 8]| texture_spec(&w).unwrap_err();
-    assert_eq!(n(with(6, 1)), name::TEXTURE_WORDS);
+    assert_eq!(n(with(6, 1 << 8)), name::TEXTURE_WORDS);
     assert_eq!(n(with(7, 0x8000)), name::TEXTURE_WORDS);
     assert_eq!(n(with(5, 1)), name::TEXTURE_WORDS);
     assert_eq!(n(with(1, good()[1] | (1 << 8))), name::TEXTURE_MIN_LOD);
@@ -230,7 +230,7 @@ fn texture_spec_refuses_resource_level_zero_by_name() {
     let (one, zero) = (texture_spec(&good()).unwrap(), texture_spec_with(&with_level(good(), 0), true).unwrap());
     assert_eq!((one.format, one.dim, one.levels, one.layers), (zero.format, zero.dim, zero.levels, zero.layers));
     // The order: an unread bit still names itself first; the level is checked before the min lod and the type.
-    assert_eq!(texture_spec(&with_level(with(6, 1), 0)).unwrap_err(), name::TEXTURE_WORDS);
+    assert_eq!(texture_spec(&with_level(with(6, 1 << 8), 0)).unwrap_err(), name::TEXTURE_WORDS);
     assert_eq!(texture_spec(&with_level(with(0, 0), 0)).unwrap_err(), name::TEXTURE_RESOURCE_LEVEL_ZERO);
 }
 
@@ -264,25 +264,40 @@ fn texture_spec_still_refuses_unproven_bits() {
     for (bit, field) in [(28, "height_hi_gap"), (29, "height_hi_gap"), (30, "w2_bit30")] {
         assert_eq!(unread(with(2, good()[2] | (1 << bit))), Some(field), "w2 bit {bit}");
     }
-    // w5 bits that are not perf_mod: the low byte (array pitch and below), bit 23 and bit 25.
+    // w5 bits that are not perf_mod or LOD_HDW_CNT_EN (bit 25): the low byte (array pitch and below), bits 23, 24 and 26.
     assert_eq!(unread(with(5, 1 << 8)), Some("w5_upper"));
     assert_eq!(unread(with(5, 1 << 23)), Some("w5_upper"));
-    assert_eq!(unread(with(5, 1 << 25)), Some("w5_upper"));
+    assert_eq!(unread(with(5, 1 << 24)), Some("w5_upper"));
+    assert_eq!(unread(with(5, 1 << 26)), Some("w5_upper"));
+    assert_eq!(unread(with(5, 1 << 31)), Some("w5_upper"));
     assert_eq!(unread(with(5, 1)), Some("array_pitch"));
     // perf_mod alone (all 8 values) and w2 bit 31 alone are read.
     for v in 0..8u32 {
         assert_eq!(unread(with(5, v << 20)), None, "perf_mod {v}");
     }
     assert_eq!(unread(with(2, good()[2] | (1 << 31))), None);
-    // DCC fields without the compression bit: w6 whole and w7 refuse (the M2 frames' w6 = 0x5b is one).
-    assert_eq!(unread(with(6, 0x5b)), Some("w6"));
+    // LOD_HDW_CNT_EN (w5 bit 25) and COUNTER_BANK_ID (w6 bits 7:0), measured to feed no texel: read, whatever the value.
+    assert_eq!(unread(with(5, 1 << 25)), None);
+    for bank in 0..256u32 {
+        assert_eq!(unread(with(6, bank)), None, "bank {bank}");
+    }
+    assert_eq!(unread(with(5, (1 << 25) | (3 << 20))), None);
+    // The M2 frames' w6 values (0x5b, 0x88, 0xd7) are banks: read.
+    assert!(texture_spec(&with(6, 0x5b)).is_ok());
+    assert!(texture_spec(&with(5, 1 << 25)).is_ok());
+    // The bank does not hide the bits above it.
+    assert_eq!(unread(with(6, 0x15b)), Some("w6"));
+    assert_eq!(unread(with(6, 0x8000_00d7)), Some("w6"));
+    // DCC fields without the compression bit: w6 above the bank and w7 refuse.
     assert_eq!(unread(with(6, 0x00f6_0000 & !DCC_ENABLE)), Some("w6"));
     assert_eq!(unread(with(7, 0x0010_ea7f)), Some("w7"));
-    assert_eq!(texture_spec(&with(6, 0x5b)).unwrap_err(), name::TEXTURE_WORDS);
-    // With the compression bit set: w6 bits 0-14 still refuse, w6 bits 15 and up and w7 are read.
+    assert_eq!(texture_spec(&with(6, 0x15b)).unwrap_err(), name::TEXTURE_WORDS);
+    // With the compression bit set: w6 bits 8-14 still refuse, the bank (7:0) and w6 bits 15 and up and w7 are read.
     let mut dcc = TITLE_A;
     assert_eq!(unread(dcc), None);
-    dcc[6] |= 1;
+    dcc[6] |= 0xff;
+    assert_eq!(unread(dcc), None);
+    dcc[6] = TITLE_A[6] | (1 << 8);
     assert_eq!(unread(dcc), Some("w6"));
     dcc[6] = TITLE_A[6] | (1 << 14);
     assert_eq!(unread(dcc), Some("w6"));

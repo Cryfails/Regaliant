@@ -24,6 +24,8 @@ pub(crate) mod native_observe;
 pub(crate) mod native_pass;
 use native_observe as obs;
 pub mod runprobe;
+#[cfg(test)]
+mod lodcnt_probe;
 pub mod runcensus;
 pub mod epochcensus;
 pub mod smalltrack;

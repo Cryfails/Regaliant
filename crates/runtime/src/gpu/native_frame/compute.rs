@@ -1276,15 +1276,16 @@ impl SeamCompute {
     /// The resource specs the dispatch's own descriptors give, by the plan's resource index (`DispatchSpecs`): the rule
     /// the loop in `run` checks each Buffer and Image against the stored program's. Reads descriptor words only; records
     /// nothing. The user data is the dispatch's own, its user-SGPR count from the dispatch's own RSRC2.
-    fn dispatch_specs(&mut self, arena: &dyn Arena, regs: &Regs, program: u64) -> Result<Vec<Option<ResSpec>>, Why> {
+    fn dispatch_specs(&mut self, arena: &dyn Arena, unrun: &Unrun, regs: &Regs, program: u64) -> Result<Vec<Option<ResSpec>>, Why> {
         let user_sgprs = (regs.get(Space::Sh, REG_RSRC2) >> 1) & 0x1F;
         if user_sgprs > MAX_USER_SGPRS {
             return Err(Why::new(refusal::USER_SGPR_OVER_16));
         }
         let code_base = program_address(regs);
-        let plan = self.plan(arena, program, code_base, user_sgprs)?;
+        let analysed = self.plan(arena, program, code_base, user_sgprs)?;
+        let plan = &analysed.plan;
         let user: Vec<u32> = (0..user_sgprs).map(|i| regs.get(Space::Sh, REG_USER_DATA + i)).collect();
-        let guest = Guest { arena, written: &self.written };
+        let guest = Guest { arena, written: &self.written, stale: &self.stale, unrun, blanket: true };
         plan.resources.iter().map(|res| {
             if !matches!(res.kind, ResKind::Buffer | ResKind::Image) {
                 return Ok(None);
@@ -1317,7 +1318,7 @@ impl SeamCompute {
         let (prog, specs) = match cx.shaders.compute(&id) {
             Ok(p) => (p, None),
             Err(refusal::STORE_SPEC_AMBIGUOUS) => {
-                let specs = self.dispatch_specs(cx.io.arena, regs, program)?;
+                let specs = self.dispatch_specs(cx.io.arena, &*cx.unrun, regs, program)?;
                 (cx.shaders.compute_for(&id, &specs).map_err(|n| missed(cx, n))?, Some(specs))
             }
             Err(n) => return Err(missed(cx, n)),
@@ -1634,10 +1635,11 @@ impl SeamCompute {
         if user_sgprs > MAX_USER_SGPRS {
             return cx.unrun.raise("dispatch_user_sgprs");
         }
-        let plan = match self.plan(cx.io.arena, program, addr, user_sgprs) {
-            Ok((p, _)) => p,
+        let analysed = match self.plan(cx.io.arena, program, addr, user_sgprs) {
+            Ok(a) => a,
             Err(e) => return cx.unrun.raise(e.verdict),
         };
+        let plan = &analysed.plan;
         let user: Vec<u32> = (0..user_sgprs).map(|i| regs.get(Space::Sh, REG_USER_DATA + i)).collect();
         enum Store {
             Buffer(GuestRange),

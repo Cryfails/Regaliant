@@ -6,7 +6,7 @@ use super::waits::{self, Facts};
 use super::*;
 use crate::gpu::GFX;
 use crate::gpu::native_frame::effects::{FlipInfo, LabelBook, SparseHost};
-use crate::gpu::native_frame::reader::Reader;
+use crate::gpu::native_frame::reader::{CommandCtx, CommandHook, Reader};
 use crate::hle::libs::agc_cmd::{DS_MAGIC, op, pop};
 use parking_lot::Mutex;
 use std::collections::VecDeque;
@@ -1158,4 +1158,103 @@ fn submit_reader_serves_a_request_at_its_next_packet() {
     r.submit(&pkt(op::NOP, &[0]));
     assert_eq!(rig.stats(0).request_flushes, 1);
     assert_eq!(rig.fake.submitted(), vec![(0, vec![1])]);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Record-time consumers read guest memory outside `before_cpu_read`
+// ---------------------------------------------------------------------------------------------
+
+/// A draw or dispatch consumer: at each command it reads the word X from guest memory the way the arena and the old
+/// core's prepare do (straight from memory, not through the spine's guard).
+struct ReadsX {
+    host: Arc<SparseHost>,
+    seen: Arc<Mutex<Vec<u32>>>,
+}
+
+impl CommandHook for ReadsX {
+    fn command(&mut self, _c: &CommandCtx) {
+        self.seen.lock().push(self.host.rd32(X));
+    }
+}
+
+fn dispatch_cmd() -> Vec<u32> {
+    pkt(op::DISPATCH_DIRECT, &[1, 1, 1, 0])
+}
+
+/// Queue A (gfx) writes label A, then X behind it, in one submitted batch the device has not completed.
+fn writer_with_unpublished_x(rig: &Rig) -> RRig {
+    let mut w = RRig::on(rig, "gpu-gfx", GFX);
+    w.submit(&cat(&[release(A, 1, 1, 0, 0), write_label(X, 7)]));
+    assert_eq!((rig.host.get(A), rig.host.get(X)), (0, 0), "both words wait for the timeline");
+    w
+}
+
+fn consumer_queue(rig: &Rig, with_consumer: bool) -> (RRig, Arc<Mutex<Vec<u32>>>) {
+    let mut c = RRig::on(rig, "gpu-acb0x50", CS0);
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    if with_consumer {
+        c.reader.hook = Some(Box::new(ReadsX { host: rig.host.clone(), seen: seen.clone() }));
+    }
+    (c, seen)
+}
+
+#[test]
+fn submit_consumer_after_an_ordered_wait_never_reads_a_word_its_writer_has_not_published() {
+    let rig = Rig::with_cfg(Cfg { gpu_stall: Duration::ZERO, ..quick() });
+    let _w = writer_with_unpublished_x(&rig);
+    let (mut c, seen) = consumer_queue(&rig, true);
+    c.submit(&cat(&[wait_eq(A, 1), dispatch_cmd()]));
+    assert_eq!(*seen.lock(), Vec::<u32>::new(), "the consumer read X before its writer published it");
+    assert_eq!(c.reader.stops, vec![name::WAIT_NATIVE_LABEL]);
+}
+
+#[test]
+fn submit_consumer_after_an_ordered_wait_reads_the_word_once_the_writer_has_published() {
+    let rig = Rig::with_cfg(Cfg { gpu_stall: Duration::from_secs(5), ..quick() });
+    let _w = writer_with_unpublished_x(&rig);
+    let (mut c, seen) = consumer_queue(&rig, true);
+    let slot = c.reader.spine.as_ref().unwrap().1;
+    let run = std::thread::spawn(move || {
+        c.submit(&cat(&[wait_eq(A, 1), dispatch_cmd()]));
+        c
+    });
+    let start = Instant::now();
+    while rig.stats(slot).cpu_read_waits == 0 {
+        assert!(start.elapsed() < Duration::from_secs(5), "the ordered wait did not hold for the writer");
+        std::thread::yield_now();
+    }
+    assert!(!run.is_finished());
+    assert!(seen.lock().is_empty());
+    rig.finish_all();
+    let c = run.join().unwrap();
+    assert!(c.reader.stops.is_empty(), "{:?}", c.reader.stops);
+    assert_eq!(*seen.lock(), vec![7]);
+    assert_eq!(c.reader.counts.dispatches, 1);
+}
+
+#[test]
+fn submit_reader_without_a_consumer_passes_an_ordered_wait_without_holding_for_the_writer() {
+    // The cheap case: nothing here reads guest memory outside the guard, so the timeline wait alone orders the GPU work.
+    let rig = Rig::with_cfg(Cfg { gpu_stall: Duration::ZERO, ..quick() });
+    let _w = writer_with_unpublished_x(&rig);
+    let (mut c, _) = consumer_queue(&rig, false);
+    c.submit(&cat(&[wait_eq(A, 1), dispatch_cmd()]));
+    assert!(c.reader.stops.is_empty(), "{:?}", c.reader.stops);
+    assert_eq!(c.reader.counts.dispatches, 1);
+    assert_eq!(rig.stats(c.reader.spine.as_ref().unwrap().1).cpu_read_waits, 0);
+    // A guarded read of the word still waits (the effects.rs paths).
+    let slot = c.reader.spine.as_ref().unwrap().1;
+    assert_eq!(rig.spine.before_cpu_read(slot, X, 4), Err(Stop(name::WAIT_NATIVE_LABEL)));
+}
+
+#[test]
+fn submit_consumer_wait_on_a_published_writer_does_not_hold() {
+    let rig = Rig::with_cfg(Cfg { gpu_stall: Duration::ZERO, ..quick() });
+    let _w = writer_with_unpublished_x(&rig);
+    rig.finish_all();
+    let (mut c, seen) = consumer_queue(&rig, true);
+    c.submit(&cat(&[wait_eq(A, 1), dispatch_cmd()]));
+    assert!(c.reader.stops.is_empty(), "{:?}", c.reader.stops);
+    assert_eq!(*seen.lock(), vec![7]);
+    assert_eq!(rig.stats(c.reader.spine.as_ref().unwrap().1).cpu_read_waits, 0);
 }

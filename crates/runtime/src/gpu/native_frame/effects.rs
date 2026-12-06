@@ -874,7 +874,7 @@ impl Reader {
     /// Lane S: WAIT_REG_MEM against guest memory, on the queue's timeline. A wait that cannot be met ends by name.
     fn wait_mem_spine(&mut self, s: &super::submit::Spine, slot: usize, req: WaitReq) -> Flow {
         let start = Instant::now();
-        let end = s.wait_mem(slot, req, self.wait_flag);
+        let end = s.wait_mem_for(slot, req, self.wait_flag, self.consumers_read_unguarded());
         let waited = start.elapsed().as_nanos() as u64;
         if !matches!(end, WaitEnd::Ordered) {
             self.counts.wait_ns += waited;

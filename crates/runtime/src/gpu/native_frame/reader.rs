@@ -604,6 +604,14 @@ impl Reader {
         }
     }
 
+    /// Whether a draw or dispatch consumer is installed (the hook, or a dispatch sink). Its guest reads (descriptors,
+    /// user data, image and sampler words, indirect records, index and vertex setup) go through the arena, the old
+    /// core's stage prepare or raw memory, not through `Host`, so `before_cpu_read` does not see them. A reader that has
+    /// one holds every ordered cross-queue wait until the writer's batch has published (`Spine::wait_mem_for`).
+    pub(super) fn consumers_read_unguarded(&self) -> bool {
+        self.hook.is_some() || self.cs.as_ref().is_some_and(|c| c.sink.is_some())
+    }
+
     /// Hands a draw or dispatch to the hook (one `Option` test when there is none).
     fn notify(&mut self, opcode: u32, h: u32, at: u64, n: u64, p: &dyn Fn(u64) -> u32) {
         let Some(mut hook) = self.hook.take() else { return };

@@ -1044,11 +1044,21 @@ impl Spine {
         Ok(())
     }
 
-    fn order_end(&self, slot: usize, writer: BatchPoint, effect: usize) -> WaitEnd {
-        match self.order_wait(slot, writer, effect) {
-            Ok(()) => WaitEnd::Ordered,
-            Err(s) => WaitEnd::Failed(s),
+    /// `unguarded`: the reader has record-time consumers whose guest reads do not pass `before_cpu_read` (see
+    /// `Reader::consumers_read_unguarded`). The wait then also holds until the writer's batch has published, as every
+    /// wait did before the timeline waits: nothing recorded after it can see a word the writer has yet to publish.
+    fn order_end(&self, slot: usize, writer: BatchPoint, effect: usize, unguarded: bool) -> WaitEnd {
+        if let Err(s) = self.order_wait(slot, writer, effect) {
+            return WaitEnd::Failed(s);
         }
+        if unguarded {
+            let mut targets = [0; MAX_QUEUES];
+            targets[writer.slot] = writer.value;
+            if let Err(s) = self.await_published(slot, &targets) {
+                return WaitEnd::Failed(s);
+            }
+        }
+        WaitEnd::Ordered
     }
 
     fn history_batch(&self, req: &WaitReq, value: u64) -> Option<BatchPoint> {
@@ -1059,14 +1069,14 @@ impl Spine {
         (w.value & bits == value && Self::meets(req, w.value, w.wide)).then_some(h.last_batch).flatten()
     }
 
-    fn met_after_read(&self, slot: usize, req: &WaitReq, value: u64, polled: bool) -> WaitEnd {
+    fn met_after_read(&self, slot: usize, req: &WaitReq, value: u64, polled: bool, unguarded: bool) -> WaitEnd {
         let p = self.pending_for(req);
         if let Some((writer, effect)) = p.matching {
-            return self.order_end(slot, writer, effect);
+            return self.order_end(slot, writer, effect, unguarded);
         }
         if p.mask == 0 {
             if let Some(writer) = self.history_batch(req, value) {
-                return self.order_end(slot, writer, 0);
+                return self.order_end(slot, writer, 0, unguarded);
             }
         }
         WaitEnd::Met { polled }
@@ -1098,6 +1108,12 @@ impl Spine {
                 targets[p.slot] = targets[p.slot].max(p.value);
             }
         }
+        self.await_published(slot, &targets)
+    }
+
+    /// Holds the reader until every `(queue, value)` target (0: none) has published its CPU effects. The one wait of
+    /// `before_cpu_read` and of an unguarded reader's ordered waits.
+    fn await_published(&self, slot: usize, targets: &[u64; MAX_QUEUES]) -> Result<(), Stop> {
         let done = || targets.iter().enumerate().all(|(w, &v)| v == 0 || self.done_a[w].load(Ordering::Acquire) >= v);
         if done() {
             return Ok(());
@@ -1153,18 +1169,24 @@ impl Spine {
     /// WAIT_REG_MEM against guest memory. Order known writes from the stream. Poll for a CPU handshake or for a
     /// value the stream cannot establish, preserving the existing timeout classification.
     pub fn wait_mem(&self, slot: usize, req: WaitReq, flag: Option<&AtomicBool>) -> WaitEnd {
+        self.wait_mem_for(slot, req, flag, false)
+    }
+
+    /// `wait_mem` for a reader whose record-time consumers read guest memory outside `before_cpu_read` when `unguarded`:
+    /// an ordered wait then does not pass until the writer's batch has published (`order_end`).
+    pub fn wait_mem_for(&self, slot: usize, req: WaitReq, flag: Option<&AtomicBool>, unguarded: bool) -> WaitEnd {
         let read = || if req.wide { self.host.rd64(req.addr) } else { self.host.rd32(req.addr) as u64 };
         let ok = |v: u64| compare(req.func, v & req.mask, req.reference & req.mask);
         let p = self.pending_for(&req);
         if let Some((writer, effect)) = p.matching {
-            return self.order_end(slot, writer, effect);
+            return self.order_end(slot, writer, effect, unguarded);
         }
         if let Err(s) = self.before_cpu_read(slot, req.addr, if req.wide { 8 } else { 4 }) {
             return WaitEnd::Failed(s);
         }
         let value = read();
         if ok(value) {
-            let end = self.met_after_read(slot, &req, value, false);
+            let end = self.met_after_read(slot, &req, value, false, unguarded);
             if matches!(end, WaitEnd::Met { .. }) {
                 self.q(slot).stats.met_now += 1;
             }
@@ -1194,7 +1216,7 @@ impl Spine {
                 next_scan = now + self.cfg.scan;
                 let p = self.pending_for(&req);
                 if let Some((writer, effect)) = p.matching {
-                    break self.order_end(slot, writer, effect);
+                    break self.order_end(slot, writer, effect, unguarded);
                 }
                 // Another queue holds a write to the word it has not submitted: ask it to.
                 for other in 0..MAX_QUEUES {
@@ -1223,13 +1245,13 @@ impl Spine {
                 if !p.publishing {
                     if let Some(n) = waits::classify(now - start, &self.cfg, facts) {
                         let value = read();
-                        break if ok(value) { self.met_after_read(slot, &req, value, true) } else { WaitEnd::Timeout(n) };
+                        break if ok(value) { self.met_after_read(slot, &req, value, true, unguarded) } else { WaitEnd::Timeout(n) };
                     }
                 }
             }
             let value = read();
             if ok(value) {
-                break self.met_after_read(slot, &req, value, true);
+                break self.met_after_read(slot, &req, value, true, unguarded);
             }
             if spins < 200 {
                 self.host.pause(spins);

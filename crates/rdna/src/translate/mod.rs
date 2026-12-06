@@ -489,8 +489,9 @@ pub struct Spec {
     /// Images and samplers are not bound by the program's own descriptor set: each is an element of the
     /// bindless table (set [`BINDLESS_SET`], one array binding per image kind, [`bindless_sampled_binding`],
     /// [`bindless_storage_binding`], [`BINDLESS_SAMPLERS`]) at the index the SGPR data's bind block holds
-    /// ([`bind_info_offset`]); every other binding is in the push-descriptor set ([`PUSH_SET`]). Image tables
-    /// and storage images with mip views keep their own pushed bindings.
+    /// ([`bind_info_offset`]); every other binding is in the push-descriptor set ([`PUSH_SET`]). An image table's
+    /// entries are indices in the table block ([`table_block_offset`]), and storage images with mip views keep their
+    /// own pushed bindings.
     pub bindless: bool,
 }
 
@@ -996,9 +997,37 @@ pub fn bind_info_offset(plan: &Plan) -> u32 {
     sgpr_data_dwords(plan)
 }
 
-/// Total dwords of the SGPR data buffer of a bindless translation: the block `sgpr_data_dwords` counts and the bind block.
-pub fn sgpr_data_dwords_bindless(plan: &Plan) -> u32 {
+/// Dword offset of the table block of a bindless translation ([`IMAGE_TABLE_LEN`] dwords per image table, in plan
+/// order): the bindless index of each entry of each table, after the bind block. 0 is the null slot.
+pub fn table_block_offset(plan: &Plan) -> u32 {
     bind_info_offset(plan) + BIND_INFO_DWORDS * plan.resources.len() as u32
+}
+
+/// Total dwords of the SGPR data buffer of a bindless translation: the block `sgpr_data_dwords` counts, the bind block
+/// and the table block.
+pub fn sgpr_data_dwords_bindless(plan: &Plan) -> u32 {
+    table_block_offset(plan) + IMAGE_TABLE_LEN * plan.resources.iter().filter(|x| x.kind == ResKind::ImageTable).count() as u32
+}
+
+/// The GPU refusal ring a shader appends to (`native_frame::ring`, GPU-data plan contract C1): the layout of its header
+/// and entries, and the push constant bytes that hold the command's sequence number and the ring's device address.
+pub mod ring {
+    /// Bytes of the header `{count, cap, overflow, frame}`.
+    pub const HEADER_BYTES: u32 = 16;
+    /// Bytes of an entry `{seq u32, code u32, addr u64, detail u32, kind u32, extra u64}`.
+    pub const ENTRY_BYTES: u32 = 32;
+    /// `kind` of an entry that is a refusal.
+    pub const KIND_HOLE: u32 = 0;
+    /// A destination-select component of an image descriptor was SEL_1 (RDNA2 ISA).
+    pub const CODE_DESC_GPU_DST_SEL_ONE: u32 = 1;
+    /// An image table index at or past [`super::IMAGE_TABLE_LEN`]: `addr` is the index.
+    pub const CODE_IMAGE_TABLE_INDEX_OUT_OF_RANGE: u32 = 2;
+    /// An image table entry that holds the null slot: `extra` is the entry's index.
+    pub const CODE_IMAGE_TABLE_ENTRY: u32 = 3;
+    /// Byte offset of the command's sequence number in the push constants (the stages' own SGPR offsets take 0 and 4).
+    pub const PUSH_SEQ: u32 = 8;
+    /// Byte offset of the ring's device address in the push constants.
+    pub const PUSH_ADDR: u32 = 16;
 }
 
 /// Total dwords of the SGPR data buffer.
@@ -1081,6 +1110,9 @@ pub(crate) struct T<'a> {
     /// Image tables: resource -> pc of the load that reads its T#, and the
     /// byte offset each such load used (Function variables).
     pub image_tables: HashMap<usize, u32>,
+    /// `ring_writes`: the push constant block variable holding the command's sequence number and the refusal ring's
+    /// address (`ring::PUSH_SEQ`, `ring::PUSH_ADDR`), and its member types.
+    pub ring_push: Option<Word>,
     pub table_offsets: HashMap<u32, Word>,
     /// Sampler resources, and their variables (declared at first use) for
     /// plain and for depth-compare instructions.
@@ -2812,12 +2844,17 @@ pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
     b.capability(Capability::ImageCubeArray);
     b.capability(Capability::ImageGatherExtended);
     b.extension("SPV_KHR_storage_buffer_storage_class");
-    if spec.addresses {
+    // A bindless image table's refusals are appended to the GPU refusal ring through its device address.
+    let ring_writes = spec.bindless && plan.resources.iter().any(|x| x.kind == ResKind::ImageTable);
+    if ring_writes && (spec.stage == Stage::Compute || spec.sgpr_pc.is_none() || spec.batched) {
+        return Err("a bindless image table needs the draw's push constants for the refusal ring".into());
+    }
+    if spec.addresses || ring_writes {
         b.capability(Capability::PhysicalStorageBufferAddresses);
         b.extension("SPV_KHR_physical_storage_buffer");
     }
     let glsl = b.ext_inst_import("GLSL.std.450");
-    let addressing = if spec.addresses { spirv::AddressingModel::PhysicalStorageBuffer64 } else { spirv::AddressingModel::Logical };
+    let addressing = if spec.addresses || ring_writes { spirv::AddressingModel::PhysicalStorageBuffer64 } else { spirv::AddressingModel::Logical };
     b.memory_model(addressing, spirv::MemoryModel::GLSL450);
     let void = b.type_void();
     let bool_ = b.type_bool();
@@ -2960,6 +2997,7 @@ pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
         sg_lane_var: None,
         lane_slots: HashMap::default(),
         image_tables: HashMap::default(),
+        ring_push: None,
         table_offsets: HashMap::default(),
         // In wave-mask mode lane reads and elections are exact.
         own_lane_reads: if wave_masks { BTreeSet::new() } else { atomic_result_reads(code).into_iter().filter(|pc| !sg.results.contains(pc)).collect() },
@@ -3189,6 +3227,21 @@ pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
                 tr.b.extension("SPV_EXT_descriptor_indexing");
                 tr.b.capability(Capability::ShaderNonUniform);
                 tr.b.capability(Capability::SampledImageArrayNonUniformIndexing);
+                if tr.spec.bindless {
+                    // The entries are indices into the bindless table's array of this view kind (the table block holds
+                    // one per entry); the array is the same one a plain image of the kind is an element of.
+                    if dim == ImageDim::D3OrD2 {
+                        return Err(format!("image table {i} is a 3D-or-2D view (not in the bindless form)"));
+                    }
+                    let ms = u32::from(matches!(dim, ImageDim::D2Msaa | ImageDim::D2MsaaArray));
+                    let img_ty = tr.b.type_image(sampled_ty, sd, 0, arrayed, ms, 1, spirv::ImageFormat::Unknown, None);
+                    let binding = bindless_sampled_binding(bindless_dim(dim), class);
+                    let v = tr.bindless_array(img_ty, binding);
+                    tr.bindings.push(Binding { binding, kind: BindingKind::ImageArray(i) });
+                    tr.images.insert(i, ImageRes { var: v, img_ty, dim, class, storage: false, depth: false, mips: false, bind: None });
+                    tr.image_tables.insert(i, r.table.ok_or("image table without its load")?);
+                    continue;
+                }
                 let img_ty = tr.b.type_image(sampled_ty, sd, 0, arrayed, 0, 1, spirv::ImageFormat::Unknown, None);
                 let n = tr.u(IMAGE_TABLE_LEN);
                 let arr = tr.b.type_array(img_ty, n);
@@ -3367,17 +3420,29 @@ pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
         tr.sgpr_base = Some(e(tr.b.load(tr.t.u32, None, v, None, []))?);
     } else if let Some(off) = spec.sgpr_pc {
         // A struct type of its own (rspirv merges identical ones, and
-        // this one's member offset is the stage's).
+        // this one's member offset is the stage's). With a refusal ring the one push constant block of the entry point
+        // also holds the sequence number and the ring's address (Vulkan allows one push constant block per entry point).
         let st = tr.b.id();
-        tr.b.type_struct_id(Some(st), [tr.t.u32]);
+        if ring_writes {
+            tr.b.type_struct_id(Some(st), [tr.t.u32, tr.t.u32, tr.t.u64]);
+        } else {
+            tr.b.type_struct_id(Some(st), [tr.t.u32]);
+        }
         tr.b.decorate(st, Decoration::Block, []);
         tr.b.member_decorate(st, 0, Decoration::Offset, [Operand::LiteralBit32(off)]);
+        if ring_writes {
+            tr.b.member_decorate(st, 1, Decoration::Offset, [Operand::LiteralBit32(ring::PUSH_SEQ)]);
+            tr.b.member_decorate(st, 2, Decoration::Offset, [Operand::LiteralBit32(ring::PUSH_ADDR)]);
+        }
         let pt = tr.b.type_pointer(None, StorageClass::PushConstant, st);
         let var = tr.global_var(pt, StorageClass::PushConstant);
         let pu = tr.b.type_pointer(None, StorageClass::PushConstant, tr.t.u32);
         let z = tr.u(0);
         let p = e(tr.b.access_chain(pu, None, var, [z]))?;
         tr.sgpr_base = Some(e(tr.b.load(tr.t.u32, None, p, None, []))?);
+        if ring_writes {
+            tr.ring_push = Some(var);
+        }
     }
     // Initial state: all registers defined (zero), this lane active.
     let f = tr.bool_c(false);

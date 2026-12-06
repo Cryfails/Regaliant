@@ -2501,7 +2501,7 @@ fn image_with(tr: &mut T, ins: &Inst) -> R<()> {
         Some(pc) => {
             // The T# came from a table at a run-time offset: index the array
             // of its entries (32 bytes each), per invocation.
-            let idx = table_index(tr, ins, pc)?;
+            let idx = if tr.spec.bindless { table_slot(tr, ins, pc, ri)? } else { table_index(tr, ins, pc)? };
             let pt = tr.b.type_pointer(None, StorageClass::UniformConstant, img_ty);
             let p = e(tr.b.access_chain(pt, None, var, [idx]))?;
             tr.b.decorate(p, Decoration::NonUniform, []);
@@ -2746,6 +2746,106 @@ fn table_index(tr: &mut T, ins: &Inst, pc: u32) -> R<Word> {
     let idx = tr.glsl2(u, GLOp::UMin, idx, max)?;
     tr.b.decorate(idx, Decoration::NonUniform, []);
     Ok(idx)
+}
+
+/// The bindless index the image table entry a lane selects holds (`Spec::bindless`; the table block, one dword per
+/// entry). An index of [`super::IMAGE_TABLE_LEN`] or more, or an entry of 0 (the CPU found no usable view for it),
+/// gives slot 0, the null slot, and the lane appends a HOLE to the GPU refusal ring (`image_table_index_out_of_range`,
+/// `image_table_entry`): never another entry's slot, never an index past the array. Vulkan, "Descriptor Set
+/// Binding" (descriptor array indexing): an index at or past an array's size is undefined, and robustness2's
+/// nullDescriptor only covers a null descriptor, not an out of range index, so no lane indexes past slot 0 or a
+/// CPU-written index.
+fn table_slot(tr: &mut T, ins: &Inst, pc: u32, r: usize) -> R<Word> {
+    let u = tr.t.u32;
+    let bt = tr.t.bool_;
+    let ov = *tr.table_offsets.get(&pc).ok_or_else(|| format!("{:#x}: image table load {pc:#x} not translated", ins.pc))?;
+    let off = e(tr.b.load(u, None, ov, None, []))?;
+    let k5 = tr.u(5);
+    let raw = e(tr.b.shift_right_logical(u, None, off, k5))?;
+    let len = tr.u(super::IMAGE_TABLE_LEN);
+    let inr = e(tr.b.u_less_than(bt, None, raw, len))?;
+    let z = tr.u(0);
+    let safe = e(tr.b.select(u, None, inr, raw, z))?;
+    let base = tr.u(super::table_block_offset(tr.plan) + super::IMAGE_TABLE_LEN * super::table_slot(tr.plan, r));
+    let at = e(tr.b.i_add(u, None, base, safe))?;
+    let at = tr.sgpr_index(at)?;
+    let entry = tr.sgpr_raw(at)?;
+    let set = e(tr.b.i_not_equal(bt, None, entry, z))?;
+    let ok = e(tr.b.logical_and(bt, None, inr, set))?;
+    let slot = e(tr.b.select(u, None, ok, entry, z))?;
+    let act = tr.active()?;
+    let far = e(tr.b.logical_not(bt, None, inr))?;
+    let far = e(tr.b.logical_and(bt, None, far, act))?;
+    tr.guarded(far, &mut |tr| ring_hole(tr, super::ring::CODE_IMAGE_TABLE_INDEX_OUT_OF_RANGE, raw, z))?;
+    let empty = e(tr.b.logical_not(bt, None, set))?;
+    let empty = e(tr.b.logical_and(bt, None, inr, empty))?;
+    let empty = e(tr.b.logical_and(bt, None, empty, act))?;
+    tr.guarded(empty, &mut |tr| ring_hole(tr, super::ring::CODE_IMAGE_TABLE_ENTRY, z, raw))?;
+    tr.b.decorate(slot, Decoration::NonUniform, []);
+    Ok(slot)
+}
+
+/// Appends a HOLE entry to the GPU refusal ring (`super::ring`): one atomic add on the header's count takes a slot; a
+/// slot at or past the header's cap sets its overflow word instead (the ring's contract C1). The entry is `{seq, code,
+/// addr, detail 0, kind HOLE, extra}`. The ring's address and the sequence number come from the push constants.
+fn ring_hole(tr: &mut T, code: u32, addr: Word, extra: Word) -> R<()> {
+    use super::ring as rg;
+    let (u, u64t, bt) = (tr.t.u32, tr.t.u64, tr.t.bool_);
+    let var = tr.ring_push.ok_or("the refusal ring's push constants were not declared")?;
+    let pu = tr.b.type_pointer(None, StorageClass::PushConstant, u);
+    let pq = tr.b.type_pointer(None, StorageClass::PushConstant, u64t);
+    let (i1, i2) = (tr.u(1), tr.u(2));
+    let ps = e(tr.b.access_chain(pu, None, var, [i1]))?;
+    let seq = e(tr.b.load(u, None, ps, None, []))?;
+    let pa = e(tr.b.access_chain(pq, None, var, [i2]))?;
+    let ring = e(tr.b.load(u64t, None, pa, None, []))?;
+    let p32 = tr.b.type_pointer(None, StorageClass::PhysicalStorageBuffer, u);
+    let p64 = tr.b.type_pointer(None, StorageClass::PhysicalStorageBuffer, u64t);
+    let word = |tr: &mut T, ptr_ty: Word, at: u64| -> R<Word> {
+        let k = tr.u64c(at);
+        let a = e(tr.b.i_add(u64t, None, ring, k))?;
+        e(tr.b.convert_u_to_ptr(ptr_ty, None, a))
+    };
+    let count = word(tr, p32, 0)?;
+    let scope = tr.u(spirv::Scope::Device as u32);
+    let sem = tr.u(0);
+    let one = tr.u(1);
+    let slot = e(tr.b.atomic_i_add(u, None, count, scope, sem, one))?;
+    let cap_p = word(tr, p32, 4)?;
+    let (ma, ops) = aligned(4);
+    let cap = e(tr.b.load(u, None, cap_p, ma, ops))?;
+    let room = e(tr.b.u_less_than(bt, None, slot, cap))?;
+    let full = e(tr.b.logical_not(bt, None, room))?;
+    tr.guarded(full, &mut |tr| {
+        let o = word(tr, p32, 8)?;
+        let (ma, ops) = aligned(4);
+        let one = tr.u(1);
+        ok(tr.b.store(o, one, ma, ops))
+    })?;
+    tr.guarded(room, &mut |tr| {
+        let slot64 = e(tr.b.u_convert(u64t, None, slot))?;
+        let size = tr.u64c(u64::from(rg::ENTRY_BYTES));
+        let at = e(tr.b.i_mul(u64t, None, slot64, size))?;
+        let head = tr.u64c(u64::from(rg::HEADER_BYTES));
+        let at = e(tr.b.i_add(u64t, None, at, head))?;
+        let entry = e(tr.b.i_add(u64t, None, ring, at))?;
+        let field = |tr: &mut T, ptr_ty: Word, by: u64| -> R<Word> {
+            let k = tr.u64c(by);
+            let a = e(tr.b.i_add(u64t, None, entry, k))?;
+            e(tr.b.convert_u_to_ptr(ptr_ty, None, a))
+        };
+        let code_c = tr.u(code);
+        let zero = tr.u(0);
+        let hole = tr.u(rg::KIND_HOLE);
+        let addr64 = e(tr.b.u_convert(u64t, None, addr))?;
+        let extra64 = e(tr.b.u_convert(u64t, None, extra))?;
+        for (by, wide, v) in [(0u64, false, seq), (4, false, code_c), (8, true, addr64), (16, false, zero), (20, false, hole), (24, true, extra64)] {
+            let p = field(tr, if wide { p64 } else { p32 }, by)?;
+            let (ma, ops) = aligned(if wide { 8 } else { 4 });
+            ok(tr.b.store(p, v, ma, ops))?;
+        }
+        Ok(())
+    })
 }
 
 /// How a sampling instruction selects its level of detail (LOD statistics).

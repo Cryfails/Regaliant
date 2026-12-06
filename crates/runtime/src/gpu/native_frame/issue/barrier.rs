@@ -374,6 +374,10 @@ impl Recorder for VkRecorder {
         self.cmd
     }
 
+    fn recording(&self) -> u64 {
+        self.submits
+    }
+
     fn buffer_use(&mut self, b: BufRef, u: Use) {
         self.begin();
         let handle = b.buffer.as_raw();

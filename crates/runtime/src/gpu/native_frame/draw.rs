@@ -907,17 +907,18 @@ pub(in crate::gpu) fn inert(regs: &Regs, stages: &[&StageIo]) -> bool {
 }
 
 /// Whether a table entry's T# reads what a skipped command may have written (a replay only: the draw's own check for an
-/// `Image` item, `check_unrun_reads`, but a table entry that fails it is the null slot, not a refusal of the draw).
-fn table_entry_unproven(cx: &mut Ctx<'_>, t: &[u32; 8]) -> Option<&'static str> {
-    if !cx.unrun.is_replay() {
+/// `Image` item, `check_unrun_reads`, but a table entry that fails it is the null slot, not a refusal of the draw). A
+/// dispatch's table entries ask the same.
+pub(super) fn table_entry_unproven(unrun: &super::issue::seam::UnrunBook<'_>, images: &dyn super::issue::seam::ImageStore, t: &[u32; 8]) -> Option<&'static str> {
+    if !unrun.is_replay() {
         return None;
     }
-    if super::images::texture_bytes(t).is_ok_and(|r| cx.unrun.covers_memory(r)) {
+    if super::images::texture_bytes(t).is_ok_and(|r| unrun.covers_memory(r)) {
         return Some(hole::READ_BEFORE_WRITE);
     }
     // Level by level over the view, as `check_unrun_reads` asks for an `Image` item.
     let d = Tsharp::decode(t);
-    cx.images.unproven_contents(d.base, d.base_level, d.last_level).map(|(name, _level)| name)
+    images.unproven_contents(d.base, d.base_level, d.last_level).map(|(name, _level)| name)
 }
 
 /// What a bindless resource is bound as.
@@ -1827,7 +1828,7 @@ impl DrawLane {
                                 failed.push((k as u32, "unusable_in_prepare".to_string(), 0));
                                 continue;
                             };
-                            let bound = if let Some(name) = table_entry_unproven(cx, &t.raw) {
+                            let bound = if let Some(name) = table_entry_unproven(&cx.unrun, &*cx.images, &t.raw) {
                                 Err(name)
                             } else if let Some((_, s)) = group.textures.iter().find(|(k, _)| *k == t.raw) {
                                 bindless_index(program, stage, res, Bound::Sampled(s.view, vk::ImageLayout::GENERAL, super::bindless::Key::tsharp(&t.raw, super::bindless::Purpose::Sampled)))

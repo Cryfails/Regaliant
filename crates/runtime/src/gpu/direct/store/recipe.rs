@@ -129,10 +129,10 @@ fn supported(spec: &Spec) -> bool {
         && spec.sgpr_pc.is_none_or(|pc| pc == tr::sgpr_pc_offset(spec.stage))
 }
 
-/// Whether a stage can have an image table: the bindless form of a graphics stage (its table block and the refusal ring's
-/// push constants are the draw's).
+/// Whether a stage can have an image table: the bindless form of a stage (its table block is in its SGPR data block, and the
+/// refusal ring's sequence number and address are in the one fixed push range every bindless layout has, a dispatch's too).
 fn table_form(spec: &Spec) -> bool {
-    spec.bindless && spec.stage != Stage::Compute
+    spec.bindless
 }
 
 fn word_count(kind: u16) -> u32 {
@@ -289,7 +289,7 @@ pub(super) fn binding_rows(rows: &[RecipeRow]) -> Vec<(u32, u32, BindingClass)> 
 pub(super) fn dispatch_slots(rows: &[RecipeRow]) -> Option<(u32, Vec<(u32, u32, Option<&'static str>)>)> {
     let sgpr = rows.iter().find(|row| row.op == RecipeOp::Sgpr)?.a;
     let list = rows.iter().filter(|row| row.op == RecipeOp::Binding).map(|row| (row.a, row.b, match row.flags {
-        STORAGE_BUFFER | SAMPLED_IMAGE | STORAGE_IMAGE | SAMPLE => None,
+        STORAGE_BUFFER | SAMPLED_IMAGE | STORAGE_IMAGE | SAMPLE | IMAGE_TABLE_BINDING => None,
         IMAGE_ALT => Some("image_alt"),
         IMAGE_MIPS => Some("storage_mips"),
         COMPARE_SAMPLE => Some("compare_sampler"),
@@ -621,11 +621,11 @@ mod tests {
         assert_eq!(stores(&edit(&|row| row.a = 1 << 11)), None);
         assert_eq!(stores(&[]), None);
     }
-    /// An image table is a recipe row only in the bindless form of a graphics stage: its Resource row carries the table
-    /// flags, its Binding row names the bindless array, and the SGPR block counts the table's LOD block. The live lowering
-    /// refuses the flag by name.
+    /// An image table is a recipe row only in the bindless form (a draw's stage or a dispatch's): its Resource row carries
+    /// the table flags, its Binding row names the bindless array, and the SGPR block counts the table's LOD block. The live
+    /// lowering refuses the flag by name.
     #[test]
-    fn an_image_table_has_rows_only_in_the_bindless_graphics_form() {
+    fn an_image_table_has_rows_only_in_the_bindless_form() {
         let (rows, mut spec, mut record, bindings) = fixture();
         record.write_bits = Some(vec![super::super::super::bindings::ResourceWriteBits { written: false, global: None }]);
         spec.bindless = true;

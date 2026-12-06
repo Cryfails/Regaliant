@@ -354,6 +354,11 @@ pub(crate) fn set_bindless_records(on: bool) {
     BINDLESS_RECORDS.store(on, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// Whether this process builds or reads a store of bindless programs (`set_bindless_records`).
+pub(crate) fn bindless_records() -> bool {
+    BINDLESS_RECORDS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Makes a canonical record's layout the one its bindless translation has: the program's own set holds no image or
 /// sampler descriptor (`layout::layout`), and the stored translation check compares the same.
 pub(super) fn bindless_layout(program: &mut Program) -> Result<(), String> {

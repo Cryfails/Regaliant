@@ -78,7 +78,7 @@ impl Notes {
         self.0.lock().unwrap().push(n);
     }
 
-    fn take(&self) -> Vec<TableNote> {
+    pub(super) fn take(&self) -> Vec<TableNote> {
         std::mem::take(&mut *self.0.lock().unwrap())
     }
 }

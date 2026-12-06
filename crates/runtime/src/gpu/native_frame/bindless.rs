@@ -202,6 +202,8 @@ pub enum Purpose {
     DepthRead = 3,
     Sampler = 4,
     CompareSampler = 5,
+    /// A sampled view in `SHADER_READ_ONLY_OPTIMAL` (a dispatch's read of an image no binding of it writes); `Sampled` is in `GENERAL`.
+    SampledReadOnly = 6,
 }
 
 /// An entry's key: the T# (8 dwords) or the S# (4 dwords, then zeros) and the purpose.

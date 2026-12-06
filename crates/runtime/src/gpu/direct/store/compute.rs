@@ -19,7 +19,7 @@ use super::recipe::{self, RecipeRow};
 use crate::gpu::native_pass::direct::bindings::ResourceWriteBits;
 use crate::gpu::native_pass::direct::store_id::Fnv;
 use crate::gpu::desc::{Tsharp, Vsharp};
-use crate::gpu::native_frame::compute::{buffer_spec, image_spec};
+use crate::gpu::native_frame::compute::{buffer_spec, image_spec, table_spec};
 use crate::gpu::shaders::{self, Resolved, hash_words};
 use crate::gpu::spirv_code;
 use rdna::analysis::ResKind;
@@ -368,7 +368,7 @@ pub(crate) struct Lowered {
     pub warnings: Vec<String>,
 }
 
-fn binding_refusal(kind: BindingKind) -> Option<&'static str> {
+fn binding_refusal(kind: BindingKind, bindless: bool) -> Option<&'static str> {
     Some(match kind {
         // The loop watchdog (`Output::bindings`, a scratch buffer the translation writes when an invocation
         // leaves a loop that ran too long) is a PC safety binding, not the game's: the layout carries it, the
@@ -376,6 +376,8 @@ fn binding_refusal(kind: BindingKind) -> Option<&'static str> {
         BindingKind::SgprData | BindingKind::SgprUniform | BindingKind::Buffer(_) | BindingKind::Image(_)
             | BindingKind::ImageAlt(_) | BindingKind::StorageImage(_) | BindingKind::StorageImageMips(_)
             | BindingKind::Sampler(_) | BindingKind::CompareSampler(_) | BindingKind::Watchdog => return None,
+        // An image table of a bindless program: its entries are elements of the bindless set's array (`Spec::bindless`).
+        BindingKind::ImageArray(_) if bindless => return None,
         BindingKind::ImageArray(_) => "image_array",
         BindingKind::Gds => "gds",
         BindingKind::Debug => "debug",
@@ -432,6 +434,7 @@ pub(crate) fn resource_specs(capture: &ComputeCapture, resolved: &[Resolved]) ->
         return Err(Refusal::with(refusal::RESOURCE_PLAN_DIFFERS, format!("{} for {}", resolved.len(), plan.resources.len())));
     }
     plan.resources.iter().zip(resolved).enumerate().map(|(i, (res, got))| match (res.kind, got) {
+        (ResKind::ImageTable, Resolved::ImageTable(entries)) => table_spec(entries).ok_or_else(|| Refusal::new(refusal::IMAGE_TABLE)),
         (ResKind::ImageTable, _) => Err(Refusal::new(refusal::IMAGE_TABLE)),
         (ResKind::Buffer, Resolved::Buffer(v)) => Ok(buffer_spec(res.formatted, v)),
         (ResKind::Global, Resolved::Global(..)) => Ok(ResSpec::Global),
@@ -445,6 +448,12 @@ pub(crate) fn resource_specs(capture: &ComputeCapture, resolved: &[Resolved]) ->
 /// None where no dispatch has been seen: plain buffers and global bases take their defaults and any
 /// other resource refuses `resource_spec_unknown`.
 pub(crate) fn lower(capture: &ComputeCapture, wave64: bool, resources: Option<&[ResSpec]>) -> Result<Lowered, Refusal> {
+    lower_in(capture, wave64, resources, super::tool::bindless_records())
+}
+
+/// `lower`, in the bindless form (`Spec::bindless`: images and samplers are elements of the bindless set, the program's own
+/// set holds the rest, and an image table has a table block) or the plain one (which refuses an image table by name).
+pub(crate) fn lower_in(capture: &ComputeCapture, wave64: bool, resources: Option<&[ResSpec]>, bindless: bool) -> Result<Lowered, Refusal> {
     let regs = ComputeRegs::read(&capture.header)?;
     if regs.num_thread.iter().any(|&w| w >> 16 != 0) {
         return Err(Refusal::new(refusal::PARTIAL_GROUP));
@@ -470,6 +479,9 @@ pub(crate) fn lower(capture: &ComputeCapture, wave64: bool, resources: Option<&[
     if !plan.errors.is_empty() {
         return Err(Refusal::with(refusal::TRANSLATE_REFUSED, format!("analysis: {}", normalized(&plan.errors.join("; ")))));
     }
+    if !bindless && plan.resources.iter().any(|r| r.kind == ResKind::ImageTable) {
+        return Err(Refusal::new(refusal::IMAGE_TABLE));
+    }
     let specs: Vec<ResSpec> = match resources {
         Some(given) => {
             if given.len() != plan.resources.len() {
@@ -481,7 +493,8 @@ pub(crate) fn lower(capture: &ComputeCapture, wave64: bool, resources: Option<&[
             default_resource(res).ok_or_else(|| Refusal::with(refusal::RESOURCE_SPEC_UNKNOWN, i.to_string()))
         }).collect::<Result<_, _>>()?,
     };
-    let spec = native_spec(&regs, wave64, specs);
+    let mut spec = native_spec(&regs, wave64, specs);
+    spec.bindless = bindless;
     let spec_words = spec.to_words();
     let translated = shaders::translate_code_unkept(&capture.code, capture.code_hash, spec.clone())
         .map_err(|e| Refusal::with(refusal::TRANSLATE_REFUSED, normalized(&e)))?;
@@ -489,7 +502,7 @@ pub(crate) fn lower(capture: &ComputeCapture, wave64: bool, resources: Option<&[
         return Err(Refusal::with(refusal::TRANSLATOR_WARNING, normalized(warning)));
     }
     for binding in &translated.out.bindings {
-        if let Some(name) = binding_refusal(binding.kind) {
+        if let Some(name) = binding_refusal(binding.kind, spec.bindless) {
             return Err(Refusal::with(refusal::BINDING_UNSUPPORTED, name));
         }
     }
@@ -527,6 +540,7 @@ pub(crate) fn lower(capture: &ComputeCapture, wave64: bool, resources: Option<&[
             ResKind::Buffer | ResKind::Global => contract::BindKind::Buffer,
             ResKind::Image => contract::BindKind::Image,
             ResKind::Sampler => contract::BindKind::Sampler,
+            ResKind::ImageTable if spec.bindless => contract::BindKind::ImageTable,
             ResKind::ImageTable => return Err(Refusal::new(refusal::IMAGE_TABLE)),
         };
         kinds.push(Resource { res: index as u32, kind, writes: res.written });
@@ -1857,5 +1871,55 @@ mod tests {
         assert!(new.program.watchdog.is_some());
         assert_eq!(new.program.recipe_bindings().len(), 4);
         assert_ne!(old.program.id(), new.program.id());
+    }
+
+    /// s_load_dwordx8 s[8:15], s[0:1], s2 (an entry of a table at a run-time offset); s_waitcnt; image_load v[4:7], v[0:2],
+    /// s[8:15] (2D, dmask 0xf); buffer_store_dwordx4 v[4:7], v0, s[4:7]; s_endpgm. Eight user SGPRs.
+    pub(crate) fn table_code() -> Vec<u32> {
+        use rdna::tables::{MIMG, MUBUF};
+        let op = |t: &[(u16, &str)], n: &str| t.iter().find(|(_, x)| x.split('/').next() == Some(n)).unwrap().0 as u32;
+        vec![
+            0xf40c_0200, 0x0400_0000, 0xbf8c_c07f,
+            (0x3C << 26) | (op(MIMG, "image_load") << 18) | (0xF << 8) | (1 << 3),
+            4 << 8 | 2 << 16,
+            (0x38 << 26) | (op(MUBUF, "buffer_store_dwordx4") << 18) | (1 << 13),
+            4 << 8 | 1 << 16 | 0x80 << 24,
+            0xBF81_0000,
+        ]
+    }
+
+    /// An image table lowers in the bindless form only: its entries are elements of the bindless set's array (one binding
+    /// row names it), its index block is in the SGPR block, the shader appends a HOLE to the refusal ring (an atomic add on the
+    /// ring's device address), and the plain form refuses the program by the name it always had.
+    #[test]
+    fn a_bindless_program_with_an_image_table_lowers_and_the_plain_form_refuses_it_by_name() {
+        let cap = ComputeCapture::new(header(&regs(rsrc2(8, 0), [64, 1, 1])), &table_code(), 0x12).unwrap();
+        let specs = [ResSpec::Global, ResSpec::Image { dim: ImageDim::D2, class: NumClass::Float, depth: false }, buffer(0, 0)];
+        assert_eq!(name(lower_in(&cap, true, Some(&specs), false)), refusal::IMAGE_TABLE);
+        let l = lower_in(&cap, true, Some(&specs), true).ok().expect("the bindless form lowers");
+        assert_eq!(l.resources.iter().map(|r| (r.kind, r.writes)).collect::<Vec<_>>(),
+            vec![(contract::BindKind::Buffer, false), (contract::BindKind::ImageTable, false), (contract::BindKind::Buffer, true)]);
+        // One row names the table's array of the bindless set; the program's own set has the SGPR block and the two buffers.
+        let rows = recipe::binding_rows(&l.recipe);
+        let array = tr::bindless_sampled_binding(0, tr::NumClass::Float);
+        assert!(rows.contains(&(array, 1, recipe::BindingClass::ImageTable)), "{rows:?}");
+        assert_eq!(l.program.bindings.len(), 3);
+        let spec = l.program.cs.key_spec().unwrap();
+        assert!(spec.bindless);
+        recipe::validate(&l.recipe, &spec, &l.program.cs, &l.program.recipe_bindings()).unwrap();
+        // The module appends to the ring (OpAtomicIAdd) and holds the push constants of the ring (OpTypePointer PushConstant).
+        let (mut atomic, mut push) = (0, 0);
+        let mut at = 5;
+        while at < l.spirv.len() {
+            let (op, len) = (l.spirv[at] & 0xFFFF, (l.spirv[at] >> 16) as usize);
+            atomic += usize::from(op == 234);
+            push += usize::from(op == 32 && l.spirv[at + 2] == 9);
+            at += len.max(1);
+        }
+        assert!(atomic >= 2, "the table's two refusals each append once");
+        assert!(push >= 1);
+        // Lowered again from its record, it is the same program.
+        let again = lower_in(&cap, true, Some(&spec.resources), true).ok().unwrap();
+        assert_eq!(again.program, l.program);
     }
 }

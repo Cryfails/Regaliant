@@ -19,6 +19,7 @@
 //! `Host`.
 
 use super::effects::Host;
+use super::bindless::{Key, Purpose};
 use super::guest::{Guest, Why, covered};
 use super::regs::{Regs, Space};
 use ash::vk;
@@ -106,6 +107,8 @@ pub mod refusal {
     /// A descriptor or scalar-load word lies in guest memory the save does not prove (the hole's name is the save kind).
     pub const DESC_NOT_PROVEN: &str = "desc_not_proven";
     pub const IMAGE_TABLE: &str = "image_table_unsupported";
+    /// A dispatch with an image table needs the GPU refusal ring's address (the shader appends to it); the context has none.
+    pub const RING_UNAVAILABLE: &str = "ring_unavailable";
     /// The store lowered a binding the dispatch cannot bind (a second image view, a comparing sampler, per-mip views).
     pub const BINDING_UNSUPPORTED: &str = "compute_binding_unsupported";
     pub const SGPR_BLOCK_TOO_LARGE: &str = "sgpr_block_too_large";
@@ -579,6 +582,8 @@ pub enum BindKind {
     Buffer,
     Image,
     Sampler,
+    /// An image table (a bindless program's only: its entries' indices are in the SGPR block's table block).
+    ImageTable,
 }
 
 /// One resource of a stored program (DRAFT-S2-COMPUTE-STORE section 5: `bindings`).
@@ -655,6 +660,7 @@ impl ResourceResolver for Unresolved {
             BindKind::Buffer => refusal::BUFFER_UNRESOLVED,
             BindKind::Image => refusal::IMAGE_UNRESOLVED,
             BindKind::Sampler => refusal::SAMPLER_UNRESOLVED,
+            BindKind::ImageTable => refusal::IMAGE_TABLE,
         })
     }
 }
@@ -915,6 +921,31 @@ pub trait CsGpu {
     fn watchdog(&mut self) -> Result<vk::Buffer, &'static str>;
     /// A new frame: the ring starts over (the earlier frame is complete).
     fn reset(&mut self);
+    /// A bindless program (`ComputeObject::bindless`): binds the bindless table as set 0 of `cb`, once for each recording of it
+    /// (`recording` is another number when the command buffer is begun again after a submit). Nothing by default.
+    fn bind_table(&mut self, cb: vk::CommandBuffer, object: &ComputeObject, recording: u64) {
+        let _ = (cb, object, recording);
+    }
+    /// A bindless program with an image table: the fixed push range's sequence number and the refusal ring's address
+    /// (`bindless::PUSH_RANGE`, the two stage bases stay 0: a dispatch's SGPR block is its own binding). Nothing by default.
+    fn push_ring(&mut self, cb: vk::CommandBuffer, object: &ComputeObject, seq: u32, ring: u64) {
+        let _ = (cb, object, seq, ring);
+    }
+    /// The slot of a sampled view in `layout` in the bindless table's array `binding` (made at the first request; a later
+    /// request of the view is no descriptor write), and of a storage view and a sampler; `key` is the C4 entry of the
+    /// CPU's decode of the descriptor words.
+    fn slot_sampled(&mut self, view: vk::ImageView, layout: vk::ImageLayout, binding: u32, key: super::bindless::Key) -> Result<super::bindless::Slot, &'static str> {
+        let _ = (view, layout, binding, key);
+        Err(super::bindless::UNAVAILABLE)
+    }
+    fn slot_storage(&mut self, view: vk::ImageView, binding: u32, key: super::bindless::Key) -> Result<super::bindless::Slot, &'static str> {
+        let _ = (view, binding, key);
+        Err(super::bindless::UNAVAILABLE)
+    }
+    fn slot_sampler(&mut self, sampler: vk::Sampler, key: super::bindless::Key) -> Result<super::bindless::Slot, &'static str> {
+        let _ = (sampler, key);
+        Err(super::bindless::UNAVAILABLE)
+    }
 }
 
 /// The number class of a T# format (`NumClass`): integer formats by their number kind, every other one float.
@@ -941,6 +972,14 @@ pub fn image_spec(t: &Tsharp) -> Result<ResSpec, &'static str> {
     Ok(ResSpec::Image { dim, class: num_class(t.format), depth: false })
 }
 
+/// The spec of an image table resource: the dimension and number class of its first usable entry (the rule the store
+/// builds a table's one view kind by, and this consumer checks every entry's T# against: `image_spec` of the entry).
+/// None when no entry is usable.
+pub fn table_spec(entries: &[Option<Tsharp>]) -> Option<ResSpec> {
+    let t = entries.iter().flatten().next()?;
+    Some(ResSpec::Image { dim: ImageDim::from_type(t.ty, t.depth)?, class: num_class(t.format), depth: false })
+}
+
 /// A buffer resource placed on the device.
 pub(super) struct Placed {
     /// None: an empty range, bound null.
@@ -954,8 +993,64 @@ pub(super) struct Placed {
 
 enum Bound {
     Buffer { binding: u32, placed: Placed, stride: u32, limit: u32, written: bool },
-    Image { binding: u32, surface: Surface, written: bool, words: [u32; 8] },
-    Sampler { binding: u32, sampler: vk::Sampler },
+    Image { res: usize, binding: u32, surface: Surface, written: bool, words: [u32; 8] },
+    Sampler { res: usize, binding: u32, sampler: vk::Sampler, words: [u32; 4] },
+    /// An image table of a bindless program: `binding` is the array its entries are elements of; each usable entry has
+    /// its surface, the others their reason (index, why, T# base) for the refusal ring's notes.
+    Table { res: usize, binding: u32, spec: ResSpec, entries: Vec<(u32, [u32; 8], Surface)>, failed: Vec<(u32, String, u64)>, len: u32 },
+}
+
+/// The entries of the image table resource `res` (its descriptor words `w`: a pointer, or a V#): T#s of 32 bytes from
+/// the table's base, a V#'s range or, from a pointer, as many as the analysis saw loaded at constant offsets, else up
+/// to the first entry that is no usable T# (at most 32: the title's waterfall loops select entries by a 32-bit mask);
+/// at most `tr::IMAGE_TABLE_LEN`, the length of the table block. An entry is usable when its words read, it has a base
+/// and a format the device has, a dimension, and the dimension of the first usable entry. A word the save does not prove
+/// or one a dispatch wrote refuses the dispatch (as every descriptor word does); any other unreadable word is an
+/// unusable entry, with its own name in the second part.
+fn read_table(guest: &Guest<'_>, res: &rdna::analysis::Resource, w: &[u32; 8]) -> Result<(Vec<Option<Tsharp>>, Vec<(u32, &'static str)>), Why> {
+    let len = u64::from(tr::IMAGE_TABLE_LEN);
+    let (tbase, n, stop) = if res.dwords.len() == 2 {
+        let b = u64::from(w[0]) | (u64::from(w[1]) << 32);
+        match res.extent {
+            Some(e) => (b, (u64::from(e) / 32).min(len), false),
+            None => (b, 32.min(len), true),
+        }
+    } else {
+        let v = Vsharp::decode(w);
+        (v.base, (v.extent() / 32).min(len), false)
+    };
+    let mut entries = Vec::with_capacity(n as usize);
+    let mut unread = Vec::new();
+    let mut first: Option<ImageDim> = None;
+    for k in 0..n {
+        let a = tbase + 32 * k;
+        let mut d = [0u32; 8];
+        let mut why: Option<&'static str> = None;
+        for (j, dw) in d.iter_mut().enumerate() {
+            match guest.word(a + 4 * j as u64) {
+                Ok(v) => *dw = v,
+                Err(e) if e.verdict == refusal::DESC_NOT_PROVEN || e.verdict == refusal::DESC_BLOCK_GPU_WRITTEN => return Err(e),
+                Err(e) => {
+                    why = Some(e.verdict);
+                    break;
+                }
+            }
+        }
+        let t = Tsharp::decode(&d);
+        let dim = ImageDim::from_type(t.ty, t.depth);
+        let usable = why.is_none() && t.base != 0 && crate::gpu::images::vk_format(t.format).is_some() && dim.is_some() && first.is_none_or(|f| Some(f) == dim);
+        if !usable && stop {
+            break;
+        }
+        if usable && first.is_none() {
+            first = dim;
+        }
+        if let Some(why) = why {
+            unread.push((k as u32, why));
+        }
+        entries.push(usable.then_some(t));
+    }
+    Ok((entries, unread))
 }
 
 /// Whether the result of the program can depend on the order its waves run in.
@@ -1204,12 +1299,16 @@ impl SeamCompute {
         let user: Vec<u32> = (0..user_sgprs).map(|i| regs.get(Space::Sh, REG_USER_DATA + i)).collect();
         let guest = Guest { arena, written: &self.written, stale: &self.stale, unrun, blanket: true, log: None, sub: arena.submission(at.queue, at.submit) };
         plan.resources.iter().map(|res| {
-            if !matches!(res.kind, ResKind::Buffer | ResKind::Image) {
+            if !matches!(res.kind, ResKind::Buffer | ResKind::Image | ResKind::ImageTable) {
                 return Ok(None);
             }
             let mut w = [0u32; 8];
             for (k, p) in res.dwords.iter().take(8).enumerate() {
                 w[k] = guest.prov(p, &user, code_base)?;
+            }
+            if res.kind == ResKind::ImageTable {
+                // The view kind of the table's first usable entry, as the store records it.
+                return Ok(table_spec(&read_table(&guest, res, &w)?.0));
             }
             if res.kind == ResKind::Buffer {
                 return Ok(Some(buffer_spec(res.formatted, &Vsharp::decode(&w))));
@@ -1319,21 +1418,29 @@ impl SeamCompute {
                     ResKind::Buffer | ResKind::Global => BindKind::Buffer,
                     ResKind::Image => BindKind::Image,
                     ResKind::Sampler => BindKind::Sampler,
-                    ResKind::ImageTable => return false,
+                    ResKind::ImageTable => BindKind::ImageTable,
                 };
                 b.res as usize == i && b.kind == kind && b.writes == r.written
             });
         if !same {
-            if plan.resources.iter().any(|r| r.kind == ResKind::ImageTable) {
+            // A table is stored only in the bindless form: a plain program of the id has none.
+            if !prog.object.bindless && plan.resources.iter().any(|r| r.kind == ResKind::ImageTable) {
                 return Err(Why::new(refusal::IMAGE_TABLE));
             }
             return Err(Why::new(refusal::PLAN_DIFFERS_STORE));
+        }
+        let bindless = prog.object.bindless;
+        let has_table = plan.resources.iter().any(|r| r.kind == ResKind::ImageTable);
+        if has_table && (!bindless || cx.ring == 0) {
+            return Err(Why::new(if bindless { refusal::RING_UNAVAILABLE } else { refusal::IMAGE_TABLE }));
         }
         let slots = match &specs {
             Some(s) => self.slots.slots_for(&id, s),
             None => self.slots.slots(&id),
         }.map_err(Why::new)?;
-        let block_dwords = tr::sgpr_data_dwords(&plan);
+        // A bindless program's block also has the bind block (the bindless index of each image and sampler) and the table
+        // block (the index of each entry of each image table): after the block the plain form ends with.
+        let block_dwords = if bindless { tr::sgpr_data_dwords_bindless(&plan) } else { tr::sgpr_data_dwords(&plan) };
         if block_dwords > SGPR_BLOCK_MAX {
             return Err(Why::new(refusal::SGPR_BLOCK_TOO_LARGE));
         }
@@ -1424,19 +1531,50 @@ impl SeamCompute {
                             unrun_read.get_or_insert((name, t.base, Some(level)));
                         }
                     }
-                    bound.push(Bound::Image { binding: slot.binding, surface, written: res.written, words: w });
+                    bound.push(Bound::Image { res: i, binding: slot.binding, surface, written: res.written, words: w });
                 }
                 ResKind::Sampler => {
                     let s = [w[0], w[1], w[2], w[3]];
                     let sampler = cx.images.sampler(&s).map_err(|n| Why::named(refusal::SAMPLER_UNRESOLVED, n, at.packet))?;
-                    bound.push(Bound::Sampler { binding: slot.binding, sampler });
+                    bound.push(Bound::Sampler { res: i, binding: slot.binding, sampler, words: s });
                 }
-                ResKind::ImageTable => return Err(Why::new(refusal::IMAGE_TABLE)),
+                ResKind::ImageTable => {
+                    // The entries of the table, each a view of the table's one kind (the stored program's spec) or the null
+                    // slot with its reason: the shader's own refusal names an entry only when a lane selects it.
+                    let (read, unread) = read_table(&guest, res, &w)?;
+                    let uses = analysed.image_uses.get(i).copied().unwrap_or_default();
+                    let mut entries = Vec::new();
+                    let mut failed: Vec<(u32, String, u64)> = Vec::new();
+                    for (k, entry) in read.iter().enumerate() {
+                        let k = k as u32;
+                        let Some(t) = entry else {
+                            let why = unread.iter().find(|u| u.0 == k).map_or("unusable_in_prepare", |u| u.1);
+                            failed.push((k, why.to_string(), 0));
+                            continue;
+                        };
+                        // An entry that is not the stored program's kind of view is never bound as another kind.
+                        let bound_as = match image_spec(t) {
+                            Ok(spec) if spec == slot.spec => match super::draw::table_entry_unproven(&cx.unrun, &*cx.images, &t.raw) {
+                                Some(name) => Err(name),
+                                None => cx.images.texture_used(&mut cx.io, &t.raw, false, uses),
+                            },
+                            Ok(_) => Err(refusal::SPEC_DIFFERS),
+                            Err(name) => Err(name),
+                        };
+                        match bound_as {
+                            Ok(surface) => entries.push((k, t.raw, surface)),
+                            Err(name) => failed.push((k, name.to_string(), t.base)),
+                        }
+                    }
+                    bound.push(Bound::Table { res: i, binding: slot.binding, spec: slot.spec, entries, failed, len: read.len() as u32 });
+                }
             }
         }
 
-        // The set pushed is the whole layout: a binding the shader uses is never left unwritten.
-        if 1 + bound.len() + usize::from(slots.watchdog.is_some()) != slots.bindings as usize {
+        // The set pushed is the whole layout: a binding the shader uses is never left unwritten. A bindless program's
+        // images and samplers are elements of the bindless table, not bindings of its own set.
+        let pushed = bound.iter().filter(|b| !bindless || matches!(b, Bound::Buffer { .. })).count();
+        if 1 + pushed + usize::from(slots.watchdog.is_some()) != slots.bindings as usize {
             return Err(Why::at(refusal::BINDING_UNFILLED, at.packet));
         }
         if cx.unrun.unknown() > 0 {
@@ -1466,7 +1604,62 @@ impl SeamCompute {
                     Some(e) => e.1 |= *written,
                     None => images.push((*surface, *written)),
                 },
+                // A table's entries are read; an entry's image that another binding writes is declared as a write.
+                Bound::Table { entries, .. } => {
+                    for (_, _, surface) in entries {
+                        if !images.iter().any(|(s, _)| s.image == surface.image) {
+                            images.push((*surface, false));
+                        }
+                    }
+                }
                 Bound::Sampler { .. } => {}
+            }
+        }
+        // A bindless program: the index of each view and sampler goes in the SGPR block's bind block (and each table entry's in
+        // its table block); no descriptor of the program's own set is written for them. A view already in the table is no
+        // descriptor write at all. A resource that cannot have its slot refuses the dispatch by the table's name; an entry of
+        // a table is the null slot with that name (the shader's refusal ring names it when a lane selects the entry).
+        if bindless {
+            let bind_at = tr::bind_info_offset(plan) as usize;
+            let write_of = |image: vk::Image| images.iter().any(|(s, w)| s.image == image && *w);
+            let sampled = |gpu: &mut dyn CsGpu, surface: &Surface, binding: u32, words: &[u32; 8]| {
+                let (layout, purpose) = if write_of(surface.image) { (LAYOUT_WRITE, Purpose::Sampled) } else { (LAYOUT_READ, Purpose::SampledReadOnly) };
+                gpu.slot_sampled(surface.view, layout, binding, Key::tsharp(words, purpose))
+            };
+            for b in &bound {
+                match b {
+                    Bound::Image { res, binding, surface, written, words } => {
+                        let slot = if *written { self.gpu.slot_storage(surface.view, *binding, Key::tsharp(words, Purpose::Storage)) } else { sampled(&mut *self.gpu, surface, *binding, words) }.map_err(Why::new)?;
+                        if slot.binding != *binding {
+                            return Err(Why::new(super::bindless::BINDING_DIFFERS));
+                        }
+                        block[bind_at + tr::BIND_INFO_DWORDS as usize * res] = slot.index;
+                    }
+                    Bound::Sampler { res, binding, sampler, words } => {
+                        let slot = self.gpu.slot_sampler(*sampler, Key::ssharp(words, false)).map_err(Why::new)?;
+                        if slot.binding != *binding {
+                            return Err(Why::new(super::bindless::BINDING_DIFFERS));
+                        }
+                        block[bind_at + tr::BIND_INFO_DWORDS as usize * res] = slot.index;
+                    }
+                    Bound::Table { res, binding, entries, failed, len, .. } => {
+                        let at_table = tr::table_block_offset(plan) as usize + tr::IMAGE_TABLE_LEN as usize * tr::table_slot(plan, *res) as usize;
+                        let mut failed = failed.clone();
+                        for (k, words, surface) in entries {
+                            match sampled(&mut *self.gpu, surface, *binding, words) {
+                                Ok(slot) if slot.binding == *binding => block[at_table + *k as usize] = slot.index,
+                                Ok(_) => failed.push((*k, super::bindless::BINDING_DIFFERS.to_string(), surface.base)),
+                                Err(name) => failed.push((*k, name.to_string(), surface.base)),
+                            }
+                        }
+                        if !failed.is_empty() || *len < tr::IMAGE_TABLE_LEN {
+                            if let Some(notes) = &cx.notes {
+                                notes.add(super::ring::TableNote { at: *at, entries: *len, failed });
+                            }
+                        }
+                    }
+                    Bound::Buffer { .. } => {}
+                }
             }
         }
         for (surface, write) in &images {
@@ -1489,6 +1682,9 @@ impl SeamCompute {
                     offset: placed.offset,
                     range: if placed.buf.is_some() { placed.vk_range } else { vk::WHOLE_SIZE },
                 },
+                // Their indices are in the SGPR block.
+                Bound::Image { .. } | Bound::Sampler { .. } | Bound::Table { .. } if bindless => continue,
+                Bound::Table { .. } => continue,
                 Bound::Image { binding, surface, written, .. } => {
                     let write = images.iter().any(|(s, w)| s.image == surface.image && *w);
                     if *written {
@@ -1497,7 +1693,7 @@ impl SeamCompute {
                         Desc::Sampled { binding: *binding, view: surface.view, layout: if write { LAYOUT_WRITE } else { LAYOUT_READ } }
                     }
                 }
-                Bound::Sampler { binding, sampler } => Desc::Sampler { binding: *binding, sampler: *sampler },
+                Bound::Sampler { binding, sampler, .. } => Desc::Sampler { binding: *binding, sampler: *sampler },
             });
         }
         if let Some((binding, slot)) = watchdog {
@@ -1508,6 +1704,13 @@ impl SeamCompute {
             None if start != [0, 0, 0] => Launch::Base { start, count: [groups[0].saturating_sub(start[0]), groups[1].saturating_sub(start[1]), groups[2].saturating_sub(start[2])] },
             None => Launch::Direct(groups),
         };
+        if bindless {
+            let recording = cx.io.rec.recording();
+            self.gpu.bind_table(cb, &prog.object, recording);
+            if has_table {
+                self.gpu.push_ring(cb, &prog.object, at.seq as u32, cx.ring);
+            }
+        }
         self.gpu.dispatch(cb, &prog.object, &descs, launch);
         // Recorded: only now do the images it writes count as written, level by level (the storage view's level). Every
         // image it read had its contents proven above, so what it wrote rests on proven contents all the way down.
@@ -1726,12 +1929,14 @@ pub struct VkGpu {
     at: u64,
     /// The loop watchdog's buffer (`WATCHDOG_SLOTS` slots), made once.
     watchdog: Option<(vk::Buffer, vk::DeviceMemory)>,
+    /// The command buffer and recording the bindless table is bound as set 0 of, for the compute bind point.
+    table_in: Option<(vk::CommandBuffer, u64)>,
 }
 
 impl VkGpu {
     pub fn new() -> VkGpu {
         let c = crate::gpu::vk::ctx();
-        VkGpu { shaders: ash::ext::shader_object::Device::new(&c.instance, &c.device), ring: None, at: 0, watchdog: None }
+        VkGpu { shaders: ash::ext::shader_object::Device::new(&c.instance, &c.device), ring: None, at: 0, watchdog: None, table_in: None }
     }
 
     fn ring(&mut self) -> Result<vk::Buffer, &'static str> {
@@ -1835,7 +2040,14 @@ impl CsGpu for VkGpu {
             .collect();
         unsafe {
             crate::gpu::vk::defer::bind_shaders(cb, self.shaders.fp(), &[vk::ShaderStageFlags::COMPUTE], &[object.shader]);
-            c.push_descriptors(cb, vk::PipelineBindPoint::COMPUTE, object.pipeline_layout, 0, &writes);
+            // A bindless program's own set is set 1 (set 0 is the table). A plain program's push set 0 is no table: the set
+            // bound there before is disturbed (Vulkan, "Pipeline Layout Compatibility").
+            if object.bindless {
+                c.push_descriptors(cb, vk::PipelineBindPoint::COMPUTE, object.pipeline_layout, tr::PUSH_SET, &writes);
+            } else {
+                self.table_in = None;
+                c.push_descriptors(cb, vk::PipelineBindPoint::COMPUTE, object.pipeline_layout, 0, &writes);
+            }
             match launch {
                 Launch::Direct(g) => c.device.cmd_dispatch(cb, g[0], g[1], g[2]),
                 Launch::Base { start, count } => c.device.cmd_dispatch_base(cb, start[0], start[1], start[2], count[0], count[1], count[2]),
@@ -1876,5 +2088,35 @@ impl CsGpu for VkGpu {
 
     fn reset(&mut self) {
         self.at = 0;
+    }
+
+    fn bind_table(&mut self, cb: vk::CommandBuffer, object: &ComputeObject, recording: u64) {
+        if self.table_in == Some((cb, recording)) {
+            return;
+        }
+        if let Ok(t) = super::bindless::table() {
+            unsafe { crate::gpu::vk::ctx().device.cmd_bind_descriptor_sets(cb, vk::PipelineBindPoint::COMPUTE, object.pipeline_layout, tr::BINDLESS_SET, &[t.set], &[]) };
+            self.table_in = Some((cb, recording));
+        }
+    }
+
+    fn push_ring(&mut self, cb: vk::CommandBuffer, object: &ComputeObject, seq: u32, ring: u64) {
+        let mut bytes = [0u8; super::bindless::PUSH_BYTES as usize];
+        bytes[8..12].copy_from_slice(&seq.to_le_bytes());
+        bytes[16..24].copy_from_slice(&ring.to_le_bytes());
+        // Every stage of the range (Vulkan, vkCmdPushConstants: stageFlags names all stages of each range the bytes meet).
+        unsafe { crate::gpu::vk::ctx().device.cmd_push_constants(cb, object.pipeline_layout, super::bindless::PUSH_RANGE[0].stage_flags, 0, &bytes) };
+    }
+
+    fn slot_sampled(&mut self, view: vk::ImageView, layout: vk::ImageLayout, binding: u32, key: Key) -> Result<super::bindless::Slot, &'static str> {
+        super::bindless::table().map_err(|_| super::bindless::UNAVAILABLE)?.sampled(view, layout, binding, Some(key))
+    }
+
+    fn slot_storage(&mut self, view: vk::ImageView, binding: u32, key: Key) -> Result<super::bindless::Slot, &'static str> {
+        super::bindless::table().map_err(|_| super::bindless::UNAVAILABLE)?.storage(view, binding, Some(key))
+    }
+
+    fn slot_sampler(&mut self, sampler: vk::Sampler, key: Key) -> Result<super::bindless::Slot, &'static str> {
+        super::bindless::table().map_err(|_| super::bindless::UNAVAILABLE)?.sampler(sampler, Some(key))
     }
 }

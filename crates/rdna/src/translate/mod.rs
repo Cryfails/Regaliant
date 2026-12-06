@@ -2846,8 +2846,9 @@ pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
     b.extension("SPV_KHR_storage_buffer_storage_class");
     // A bindless image table's refusals are appended to the GPU refusal ring through its device address.
     let ring_writes = spec.bindless && plan.resources.iter().any(|x| x.kind == ResKind::ImageTable);
-    if ring_writes && (spec.stage == Stage::Compute || spec.batched) {
-        return Err("a bindless image table is a draw's (not a compute or batched translation's: the refusal ring's push constants)".into());
+    // A batched translation's commands share one dispatch: its push constants cannot name one command's sequence number.
+    if ring_writes && spec.batched {
+        return Err("a bindless image table is not a batched translation's (the refusal ring's push constants name one command)".into());
     }
     if spec.addresses || ring_writes {
         b.capability(Capability::PhysicalStorageBufferAddresses);

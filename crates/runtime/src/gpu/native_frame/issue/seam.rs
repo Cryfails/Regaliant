@@ -195,6 +195,11 @@ pub enum Use {
 pub trait Recorder {
     /// The open command buffer; B and G record their commands into it. May change after a read back.
     fn cmd(&mut self) -> vk::CommandBuffer;
+    /// A number that is another one each time the command buffer is begun again (after a submit): what a command buffer's
+    /// bindings are valid for. Constant by default (a recorder that never submits).
+    fn recording(&self) -> u64 {
+        0
+    }
     /// Declares the next command's use of a range: a barrier is recorded if an earlier command wrote it (or now
     /// writes what an earlier one read). Not inside a rendering instance.
     fn buffer_use(&mut self, b: BufRef, u: Use);

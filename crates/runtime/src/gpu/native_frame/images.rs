@@ -1241,6 +1241,11 @@ pub struct NativeImages {
     /// Metadata (DCC, HTILE) ranges a proven fill wrote that no target has bound yet (`metaclear.rs`). A clear still
     /// pending at a frame's end carries over to the next frame.
     meta: metaclear::Pending,
+    /// The surfaces whose guest memory overlaps another surface's at a different base (a transient resource pool puts
+    /// several shapes over one block): each base to the bases it shares bytes with, made when an image is made.
+    overlap: HashMap<u64, Vec<u64>>,
+    /// The surface a write was last reported for (consecutive writes of one surface report once).
+    alias_last: u64,
 }
 
 impl Default for NativeImages {
@@ -1596,7 +1601,7 @@ fn family_of_spec(s: &TextureSpec) -> Family {
 
 impl NativeImages {
     pub fn new() -> NativeImages {
-        NativeImages { lax_unread: false, last_sampler_field: "", surfaces: HashMap::new(), parked: HashMap::new(), grown: 0, ledger: WriteLedger::default(), samplers: HashMap::new(), staging: Vec::new(), frame_no: 0, graveyard: Vec::new(), stencil_of: HashMap::new(), touches: [0; 3], touches_native: [0; 3], fills: Vec::new(), fill_lines: Vec::new(), meta: metaclear::Pending::default() }
+        NativeImages { lax_unread: false, last_sampler_field: "", surfaces: HashMap::new(), parked: HashMap::new(), grown: 0, ledger: WriteLedger::default(), samplers: HashMap::new(), staging: Vec::new(), frame_no: 0, graveyard: Vec::new(), stencil_of: HashMap::new(), touches: [0; 3], touches_native: [0; 3], fills: Vec::new(), fill_lines: Vec::new(), meta: metaclear::Pending::default(), overlap: HashMap::new(), alias_last: 0 }
     }
 
     /// Removes `lo..hi` from the proven fills (a write was recorded there).
@@ -1750,6 +1755,9 @@ impl NativeImages {
             // A fill during creation cannot certify bytes after the preceding shape's writer.
             self.ledger.take_rows(base);
             self.unprove(base);
+        } else if !self.ledger.is_recorded(base) && self.overlap.get(&base).is_some_and(|ps| ps.iter().any(|b| self.surfaces.get(b).is_some_and(|e| self.wrote(*b, e)))) {
+            // Made from the save over bytes another surface's writer wrote: the save does not hold them.
+            self.unprove(base);
         }
         Ok(())
     }
@@ -1760,7 +1768,7 @@ impl NativeImages {
         if let Some(e) = self.surfaces.get_mut(&base) {
             e.created_holes = true;
             e.prior_shape_wrote = true;
-            if e.made != Made::Texture {
+            if e.made != Made::Texture && !e.pending.iter().any(|n| n == hole::IMAGE_CONTENTS_UNPROVEN) {
                 e.pending.push(hole::IMAGE_CONTENTS_UNPROVEN.to_string());
             }
         }
@@ -2050,7 +2058,54 @@ impl NativeImages {
             // A clear of the whole surface wrote every level: the one per-level ledger records them all.
             self.ledger.record_levels(p.base, 0, p.levels.saturating_sub(1), (0, p.layers));
         }
+        self.link_overlaps(p.base);
         Ok(())
+    }
+
+    /// Notes which other surfaces share guest bytes with the surface at `base` (its range against theirs): the base of a
+    /// surface that another shape's bytes lie in is not the base of those bytes' image. Cost: once per image made, one
+    /// pass over the surfaces.
+    fn link_overlaps(&mut self, base: u64) {
+        if let Some(old) = self.overlap.remove(&base) {
+            for b in old {
+                if let Some(v) = self.overlap.get_mut(&b) {
+                    v.retain(|x| *x != base);
+                }
+            }
+        }
+        let Some((lo, len)) = self.surfaces.get(&base).and_then(|e| e.range) else { return };
+        let hi = lo.saturating_add(len);
+        let partners: Vec<u64> = self.surfaces.iter().filter(|(b, e)| **b != base && e.range.is_some_and(|(rb, rl)| rb < hi && lo < rb.saturating_add(rl))).map(|(b, _)| *b).collect();
+        for b in &partners {
+            self.overlap.entry(*b).or_default().push(base);
+        }
+        if !partners.is_empty() {
+            self.overlap.insert(base, partners);
+        }
+    }
+
+    /// A write (recorded, or one a refused or skipped command would have made) of the surface at `base`: the bytes it
+    /// covers are no longer those of the surfaces that share them at another base. Their contents are unproven until a
+    /// write of their own is recorded, and what was recorded to them before no longer proves them. The one native rule
+    /// for memory seen through several images (Vulkan, Memory Aliasing: a write through one alias leaves the other's
+    /// contents undefined unless both are the identical image). Cost: a hash lookup per write; the work (a pass over the
+    /// partners) only when another surface's write came between.
+    fn alias_write(&mut self, base: u64) {
+        let base = self.canon(base);
+        if std::mem::replace(&mut self.alias_last, base) == base {
+            return;
+        }
+        let Some(partners) = self.overlap.get(&base).cloned() else { return };
+        for b in partners {
+            if !self.surfaces.contains_key(&b) {
+                continue;
+            }
+            let rows: Vec<(u64, u32, u32)> = self.ledger.recorded.range((b, 0, 0)..=(b, u32::MAX, u32::MAX)).copied().collect();
+            for k in rows {
+                self.ledger.recorded.remove(&k);
+            }
+            self.unprove(b);
+        }
     }
 
     /// The first contents of a new image: the proven bytes of each layer detiled, the hole pattern under everything
@@ -2804,6 +2859,7 @@ impl ImageStore for NativeImages {
     }
 
     fn mark_written(&mut self, base: u64) {
+        self.alias_write(base);
         let layers = self.whole_layers(base);
         self.ledger.record_levels(base, 0, 0, layers);
         // A write through the surface leaves a proven fill of its memory standing only around it.
@@ -2867,16 +2923,19 @@ impl ImageStore for NativeImages {
     }
 
     fn refused_write(&mut self, base: u64) {
+        self.alias_write(base);
         let base = self.canon(base);
         let layers = self.whole_layers(base);
         self.ledger.refuse_levels(base, 0, 0, layers);
     }
 
     fn mark_written_levels(&mut self, base: u64, lo: u32, hi: u32, layers: (u32, u32)) {
+        self.alias_write(base);
         self.ledger.record_levels(base, lo, hi, layers);
     }
 
     fn refused_write_levels(&mut self, base: u64, lo: u32, hi: u32, layers: (u32, u32)) {
+        self.alias_write(base);
         let base = self.canon(base);
         self.ledger.refuse_levels(base, lo, hi, layers);
     }

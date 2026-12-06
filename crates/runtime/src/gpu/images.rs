@@ -2129,6 +2129,32 @@ pub fn guest_size(t: &Tsharp) -> Option<u64> {
     tiling::layout(t.sw_mode, el, key.width, key.height, key.levels, is_block(t.format)).map(|l| l.size(key.layers))
 }
 
+/// The part of each array slice a T#'s view reaches, for the saved-frame tool: (slice bytes, layers, lo, hi) where
+/// [lo, hi) is the byte interval inside a slice that holds the mip levels BASE_LEVEL..=LAST_LEVEL (RDNA2 ISA Table 45,
+/// bits 111:108 and 115:112). The layout stores the tail block first, then the smaller mips up, so the levels of a view
+/// are adjacent: `lo` is 0 if LAST_LEVEL is in the mip tail, else its offset; `hi` is BASE_LEVEL's offset plus its size
+/// (the tail block's size if it is in the tail). None for 3D, no layout, or a level range outside the resource: the
+/// caller then takes the whole range (`guest_size`).
+pub fn guest_view_extent(t: &Tsharp) -> Option<(u64, u32, u64, u64)> {
+    let key = Images::key_of(t)?;
+    if key.ty3d {
+        return None;
+    }
+    let el = elem_log2(t.format)?;
+    let (base, last) = (t.base_level, t.last_level);
+    if last < base || last >= key.levels {
+        return None;
+    }
+    let l = tiling::layout(t.sw_mode, el, key.width, key.height, key.levels, is_block(t.format))?;
+    let (mb, ml) = (l.mips.get(base as usize)?, l.mips.get(last as usize)?);
+    let lo = if ml.tail.is_some() { 0 } else { ml.offset };
+    let hi = if mb.tail.is_some() { 1u64 << l.block_log2 } else { mb.offset + ((mb.pitch as u64 * mb.padded_height as u64) << el) };
+    if lo >= hi || hi > l.slice_size {
+        return None;
+    }
+    Some((l.slice_size, key.layers, lo, hi))
+}
+
 /// Where the image cache stands for a sampled T# (Spot capture tool only).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum SpotTexture {

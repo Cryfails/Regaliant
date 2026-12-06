@@ -74,9 +74,11 @@ struct State {
     late: bool,
     /// (Saved-frame tool.) The frame list of the frame that ended was taken (`drive_save`).
     taken: bool,
+    /// (Saved-frame tool.) Each submission noted makes a take of the CPU's writes (`cpu_take`): from the hold's release to the end.
+    taking: bool,
 }
 
-static ST: Mutex<State> = Mutex::new(State { phase: Phase::Off, held: 0, frame: Vec::new(), late: false, taken: false });
+static ST: Mutex<State> = Mutex::new(State { phase: Phase::Off, held: 0, frame: Vec::new(), late: false, taken: false, taking: false });
 static CV: Condvar = Condvar::new();
 /// A replay is armed or running (checked without the lock per submission).
 static ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -137,6 +139,25 @@ static GPU_NOTING: AtomicBool = AtomicBool::new(false);
 /// What GPU work declared it wrote into guest memory during the saved frame (the old core's batches, home
 /// write-backs and fe2's stores).
 static GPU_W: Mutex<super::ranges::Ranges> = Mutex::new(super::ranges::Ranges::new());
+/// What the CPU wrote while the saved frame was recorded (`cpu_take`), and the bytes and ns of the takes (the save's log line).
+struct CpuAcc {
+    takes: super::native_frame::save::CpuTakes,
+    bytes: u64,
+    ns: u64,
+}
+
+impl CpuAcc {
+    const fn new() -> CpuAcc {
+        CpuAcc { takes: super::native_frame::save::CpuTakes { dirty: Vec::new(), lost: Vec::new(), tail: Vec::new(), failed: Vec::new() }, bytes: 0, ns: 0 }
+    }
+}
+
+static CPU_V: Mutex<CpuAcc> = Mutex::new(CpuAcc::new());
+/// The most raw bytes of page versions kept per frame (pages past it are named `cpu_version_not_kept`).
+const CPU_VERSION_MAX_BYTES: u64 = 6 << 30;
+/// The most pages one kept run holds.
+const CPU_RUN_PAGES: usize = 1024;
+
 /// The most raw bytes of candidate blocks copied at a hold (blocks past it are named `block_not_snapshotted`).
 const SNAPSHOT_MAX_BYTES: u64 = 4 << 30;
 
@@ -201,9 +222,32 @@ pub fn note_fetch(base: u64, words: &[u32]) {
     }
 }
 
+/// A command buffer over the fetch size, which the CP reads live: its words as of now, noted as a fetch is
+/// (`Cp::run_body`; the caller checked the range is valid guest memory).
+pub fn note_fetch_live(base: u64, dwords: u32) {
+    if !FETCHING.load(Ordering::Relaxed) {
+        return;
+    }
+    let words = unsafe { std::slice::from_raw_parts(base as *const u32, dwords as usize) }.to_vec();
+    note_fetch(base, &words);
+}
+
 #[cfg(test)]
 pub(super) fn fetched_len() -> usize {
     FETCHED.lock().len()
+}
+
+/// (Tests.) The fetches are noted, or not; what was kept is dropped either way. Callers hold `mem::SAVE_STATE_TEST`.
+#[cfg(test)]
+pub(super) fn set_fetching_for_test(on: bool) {
+    FETCHING.store(on, Ordering::SeqCst);
+    FETCHED.lock().clear();
+}
+
+/// (Tests.) The words kept for the buffer at `base`.
+#[cfg(test)]
+pub(super) fn fetched_words_for_test(base: u64) -> Option<Vec<u32>> {
+    FETCHED.lock().iter().find(|(b, _)| *b == base).map(|(_, w)| w.clone())
 }
 
 /// Covers the whole replay, including recording and restoring the title's state.
@@ -233,6 +277,54 @@ pub fn hold() {
     g.held -= 1;
 }
 
+/// (Saved-frame tool.) One take of the CPU's writes: the pages written since the last take (`mem::save_take`) are interval
+/// `interval` of the frame, and unless it is the tail their bytes now are kept (version `interval`). Pages that cannot be
+/// read, or past the cap, are listed as lost. A take that fails is listed too.
+fn cpu_take(interval: u32, tail: bool) {
+    let t0 = Instant::now();
+    let mut pages = Vec::new();
+    let mut acc = CPU_V.lock();
+    if crate::mem::save_take(&mut pages).is_none() {
+        acc.takes.failed.push(interval);
+        return;
+    }
+    if tail {
+        acc.takes.tail = pages;
+        acc.ns += t0.elapsed().as_nanos() as u64;
+        return;
+    }
+    let mut i = 0;
+    while i < pages.len() {
+        let mut j = i + 1;
+        while j < pages.len() && pages[j] == pages[j - 1] + 4096 && j - i < CPU_RUN_PAGES {
+            j += 1;
+        }
+        let (a, n) = (pages[i], (j - i) as u64 * 4096);
+        if acc.bytes + n <= CPU_VERSION_MAX_BYTES && super::cp::guest_readable(a, n) {
+            acc.bytes += n;
+            acc.takes.dirty.push((interval, a, read(a, n as usize).into_boxed_slice()));
+        } else {
+            // (A run that is not all readable: its readable pages one by one.)
+            for &p in &pages[i..j] {
+                if acc.bytes + 4096 <= CPU_VERSION_MAX_BYTES && super::cp::guest_readable(p, 4096) {
+                    acc.bytes += 4096;
+                    acc.takes.dirty.push((interval, p, read(p, 4096).into_boxed_slice()));
+                } else {
+                    acc.takes.lost.push((interval, p));
+                }
+            }
+        }
+        i = j;
+    }
+    acc.ns += t0.elapsed().as_nanos() as u64;
+}
+
+#[cfg(test)]
+pub(super) fn cpu_state_len() -> (usize, usize, usize) {
+    let g = CPU_V.lock();
+    (g.takes.dirty.len(), g.takes.tail.len(), g.takes.lost.len())
+}
+
 /// A title submission being queued (under its queue's lock: in queue order).
 pub fn note_submitted(queue: u32, bufs: &[(u64, u32)]) {
     if !ACTIVE.load(Ordering::Relaxed) {
@@ -253,6 +345,11 @@ pub fn note_submitted(queue: u32, bufs: &[(u64, u32)]) {
         Phase::End if g.taken => g.late = true,
         // Submissions that passed the hold before it began belong to the frame.
         Phase::Recording | Phase::End => {
+            // (Saved-frame tool: the CPU's writes up to this submission, as of now: what this submission's reads will see.)
+            if g.taking {
+                let interval = g.frame.len() as u32;
+                cpu_take(interval, false);
+            }
             let copies = bufs.iter().map(|&(a, n)| if super::cp::guest_readable(a, 4 * n as u64) { read(a, 4 * n as usize) } else { Vec::new() }).collect();
             g.frame.push((queue, bufs.to_vec(), copies));
             if g.phase == Phase::Recording && super::has_flip(bufs) {
@@ -716,6 +813,12 @@ pub fn start_save(dir: Option<std::path::PathBuf>, frames: u32, screen: String) 
     if super::native_frame::selected() {
         return Err("the save tool runs in an old-core boot (DS_NATIVE_FRAME unset)".into());
     }
+    if !crate::mem::save_ww_possible() {
+        return Err("the save tool needs write watching of guest memory, not section-backed memory or view windows (the CPU's writes are taken per submission)".into());
+    }
+    if super::tune::fe3_scan() != 0 {
+        return Err("the save tool does not run with `fe3_scan` on (its dry run queries the write marks the tool resets)".into());
+    }
     // (Checked before the folder is made: a refused start leaves no empty save behind.)
     if ACTIVE.load(Ordering::SeqCst) {
         return Err("a replay or save is in progress".into());
@@ -755,6 +858,10 @@ pub fn start_save(dir: Option<std::path::PathBuf>, frames: u32, screen: String) 
             SEEDING.store(false, Ordering::SeqCst);
             GPU_NOTING.store(false, Ordering::SeqCst);
             GPU_W.lock().clear();
+            // (The pages the tool's takes reset stay owed to the other callers: `mem` keeps that debt.)
+            crate::mem::save_ww_arm(false);
+            ST.lock().taking = false;
+            *CPU_V.lock() = CpuAcc::new();
             *crate::hle::libs::videoout::SHOT_PATH.lock() = None;
             set_phase(Phase::Off);
             ACTIVE.store(false, Ordering::SeqCst);
@@ -820,7 +927,12 @@ fn record_save_frame(first: bool, shot: Option<&std::path::Path>, cand: &std::co
         FETCHED.lock().clear();
         REFETCHED_CHANGED.lock().clear();
         GPU_W.lock().clear();
-        ST.lock().frame.clear();
+        *CPU_V.lock() = CpuAcc::new();
+        {
+            let mut g = ST.lock();
+            g.frame.clear();
+            g.taking = false;
+        }
         SAVING.store(true, Ordering::SeqCst);
         FETCHING.store(true, Ordering::SeqCst);
         RECORDING.store(true, Ordering::SeqCst);
@@ -830,6 +942,15 @@ fn record_save_frame(first: bool, shot: Option<&std::path::Path>, cand: &std::co
             std::thread::sleep(Duration::from_millis(2));
         }
         PICTURE_UNCERTAIN.store(crate::hle::libs::videoout::flips_pending() > 0, Ordering::SeqCst);
+        // The CPU's write marks restart here (the pages found are written before the frame: the copy below has them; they
+        // stay owed to the other callers): interval 0 of the frame begins. Armed first so no other caller's reset is lost.
+        crate::mem::save_ww_arm(true);
+        if crate::mem::save_take(&mut Vec::new()).is_none() {
+            RECORDING.store(false, Ordering::SeqCst);
+            FETCHING.store(false, Ordering::SeqCst);
+            crate::warn!("save: the CPU's write marks could not be reset at the hold: stopped");
+            return None;
+        }
         // The frame's start, exact here: the queues are idle and the title is held.
         let start = take_seed().map(|regs| {
             let live = save::LiveMem;
@@ -853,6 +974,7 @@ fn record_save_frame(first: bool, shot: Option<&std::path::Path>, cand: &std::co
                 true
             } else {
                 g.taken = false;
+                g.taking = true;
                 g.phase = Phase::Recording;
                 CV.notify_all();
                 false
@@ -871,10 +993,18 @@ fn record_save_frame(first: bool, shot: Option<&std::path::Path>, cand: &std::co
             GPU_NOTING.store(false, Ordering::SeqCst);
             RECORDING.store(false, Ordering::SeqCst);
             FETCHING.store(false, Ordering::SeqCst);
+            ST.lock().taking = false;
             crate::warn!("save: the frame did not end with a flip within 30 s: stopped");
             return None;
         }
         let quiet = quiesce(QUIET);
+        // The tail: what the CPU wrote after the last submission was queued, up to now.
+        {
+            let mut g = ST.lock();
+            g.taking = false;
+            let interval = g.frame.len() as u32;
+            cpu_take(interval, true);
+        }
         GPU_NOTING.store(false, Ordering::SeqCst);
         RECORDING.store(false, Ordering::SeqCst);
         FETCHING.store(false, Ordering::SeqCst);
@@ -929,7 +1059,12 @@ fn drive_save(mut target: Option<(std::path::PathBuf, super::native_frame::savef
         let unrestored = std::mem::take(&mut *BIG_WRITES.lock());
         let refetched_changed = std::mem::take(&mut *REFETCHED_CHANGED.lock());
         let gpu_writes: Vec<(u64, u64)> = std::mem::take(&mut *GPU_W.lock()).iter().collect();
-        let input = save::FrameInput { subs, fetched, before, unrestored, refetched_changed, regs: start.regs, start_copy: Some(Arc::new(start.copy)), gpu_writes };
+        let (cpu, cpu_mib, cpu_take_ms) = {
+            let mut g = CPU_V.lock();
+            (std::mem::take(&mut g.takes), g.bytes as f64 / (1 << 20) as f64, g.ns as f64 / 1e6)
+        };
+        let cpu_note = format!("{} page runs ({:.1} MiB) kept over {} takes, {} pages tail, {:.1} ms in takes", cpu.dirty.len(), cpu_mib, subs.len() + 1, cpu.tail.len(), cpu_take_ms);
+        let input = save::FrameInput { subs, fetched, before, unrestored, refetched_changed, regs: start.regs, start_copy: Some(Arc::new(start.copy)), gpu_writes, cpu: Some(Arc::new(cpu)) };
         let t0 = Instant::now();
         let mut a = save::analyse(&input, Arc::new(save::LiveMem), save::live_gpu_image(), save::live_display());
         let took = t0.elapsed();
@@ -968,13 +1103,34 @@ fn drive_save(mut target: Option<(std::path::PathBuf, super::native_frame::savef
                     crate::warn!("save: frame {i} not written: {e}");
                     break;
                 }
-                meta.frames.push(save::frame_meta(&a, flip, &extra));
+                // What the CPU wrote since the tail take, while the frame was analysed and written: pages the frame reads
+                // that were saved from live memory are named. Before that take, the cross-check of the takes at the frame's end
+                // (a write in between shows in the take).
+                let unseen = save::unseen_candidates(&a, &save::LiveMem);
+                let mut post = Vec::new();
+                let mut failed_takes = input.cpu.as_ref().map_or(0, |c| c.failed.len() as u32);
+                if crate::mem::save_take(&mut post).is_some() {
+                    extra.extend(save::post_holes(&a, &post));
+                    extra.extend(save::unseen_holes(&unseen, &post));
+                } else {
+                    extra.push(("cpu_take_failed".to_string(), u32::MAX as u64));
+                    failed_takes += 1;
+                }
+                // The pages the CPU wrote during the frame, beside frame-<i>.blocks (every interval, the tail and this take).
+                let cpuw = save::cpu_written_pages(input.cpu.as_deref().unwrap_or(&save::CpuTakes::default()), &post);
+                if let Err(e) = super::native_frame::savefmt::write_cpuw_pages(dir, i, &cpuw) {
+                    crate::warn!("save: frame {i}: cpuw-{i}.pages not written: {e}");
+                    break;
+                }
+                let mut fm = save::frame_meta(&a, flip, &extra);
+                fm.cpuw = Some((cpuw.len() as u64, failed_takes));
+                meta.frames.push(fm);
                 if let Err(e) = meta.write(dir) {
                     crate::warn!("save: meta.txt not written: {e}");
                     break;
                 }
                 crate::info!(
-                    "save: frame {i} (flip {flip}): {} blocks, {:.1} MiB raw, {:.1} MiB in blocks.bin so far ({} blocks stored once of {} offered); {} named holes; analysed in {:.1} s, written in {:.1} s",
+                    "save: frame {i} (flip {flip}): {} blocks, {:.1} MiB raw, {:.1} MiB in blocks.bin so far ({} blocks stored once of {} offered); {} named holes; analysed in {:.1} s, written in {:.1} s; the CPU's writes: {cpu_note}",
                     a.blocks.len(),
                     a.bytes() as f64 / (1 << 20) as f64,
                     store.bytes() as f64 / (1 << 20) as f64,
@@ -985,7 +1141,18 @@ fn drive_save(mut target: Option<(std::path::PathBuf, super::native_frame::savef
                     t1.elapsed().as_secs_f64()
                 );
             }
-            None => crate::info!("{} (analysed in {:.1} s)", save::count_line(i, &a, crate::mem::gpu_visible_totals()), took.as_secs_f64()),
+            None => {
+                let unseen = save::unseen_candidates(&a, &save::LiveMem);
+                let mut post = Vec::new();
+                if crate::mem::save_take(&mut post).is_some() {
+                    let mut named = save::post_holes(&a, &post);
+                    named.extend(save::unseen_holes(&unseen, &post));
+                    a.holes.extend(named);
+                } else {
+                    a.holes.push(("cpu_take_failed".to_string(), u32::MAX as u64));
+                }
+                crate::info!("{} (analysed in {:.1} s; the CPU's writes: {cpu_note})", save::count_line(i, &a, crate::mem::gpu_visible_totals()), took.as_secs_f64())
+            }
         }
     }
     crate::info!("save: done ({done} frame(s) recorded, {} written)", meta.frames.len());

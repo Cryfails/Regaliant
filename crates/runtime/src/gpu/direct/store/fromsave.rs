@@ -65,6 +65,9 @@ pub(crate) struct Made {
     /// Pixel input controls taken from the draw's registers (the vertex stage has no header, so the
     /// game's semantic mapping cannot run): how many.
     pub controls_from_registers: usize,
+    /// The id the built pair has in the store folder (`<id>-vs-<driver>.bin`): the record's id after it is made
+    /// canonical (`tool::canonical_program`). None: the record cannot be made canonical (`canonical` says why).
+    pub built_id: Option<u64>,
 }
 
 #[derive(Default)]
@@ -170,7 +173,7 @@ fn controls_from_registers(ps: &mut StageRecord, ctx: &dyn Fn(u32) -> u32) -> Re
 
 /// What the build will find in the record: it is made canonical, then each stage is translated from its
 /// canonical spec, as `Sources::check` does, and the recipe's mode clauses are asked of the translation.
-type BuildFacts = (Option<&'static str>, Option<&'static str>, Option<String>, Vec<&'static str>);
+type BuildFacts = (Option<&'static str>, Option<&'static str>, Option<String>, Vec<&'static str>, Option<u64>);
 
 fn spec_differs(old: &rdna::translate::Spec, new: &StageRecord, pixel: bool) -> Vec<&'static str> {
     let Ok(new) = new.key_spec() else { return vec!["spec_unreadable"] };
@@ -189,7 +192,7 @@ fn spec_differs(old: &rdna::translate::Spec, new: &StageRecord, pixel: bool) -> 
 fn build_facts(program: &Program, old_vs: &rdna::translate::Spec, old_ps: Option<&rdna::translate::Spec>) -> BuildFacts {
     let canonical = match super::tool::canonical_program(program.clone()) {
         Ok(canonical) => canonical,
-        Err(e) => return (None, None, Some(e), Vec::new()),
+        Err(e) => return (None, None, Some(e), Vec::new(), None),
     };
     let mut differs = spec_differs(old_vs, &canonical.vs, false);
     if let Some((old, new)) = old_ps.zip(canonical.ps.as_ref()) {
@@ -200,8 +203,8 @@ fn build_facts(program: &Program, old_vs: &rdna::translate::Spec, old_ps: Option
         Ok(super::recipe::mode_clause(&translated))
     };
     match (clause(&canonical.vs), canonical.ps.as_ref().map(clause).transpose()) {
-        (Ok(vs), Ok(ps)) => (vs, ps.flatten(), None, differs),
-        (Err(e), _) | (_, Err(e)) => (None, None, Some(format!("translate: {e}")), differs),
+        (Ok(vs), Ok(ps)) => (vs, ps.flatten(), None, differs, Some(canonical.id())),
+        (Err(e), _) | (_, Err(e)) => (None, None, Some(format!("translate: {e}")), differs, Some(canonical.id())),
     }
 }
 
@@ -246,11 +249,11 @@ impl SavedInput {
             id, vs_code_hash: program.vs.code_hash, ps_code_hash: program.ps.as_ref().map(|ps| ps.code_hash),
             vs_header, ps_header, push,
             vs_mode: None, ps_mode: None, canonical: None, spec_differs: Vec::new(),
-            controls_from_registers: controls,
+            controls_from_registers: controls, built_id: None,
         };
-        let (vs_mode, ps_mode, canonical, spec_differs) = self.modes.entry(id)
+        let (vs_mode, ps_mode, canonical, spec_differs, built_id) = self.modes.entry(id)
             .or_insert_with(|| build_facts(&program, &vs.prepared.tr.spec, ps.as_ref().map(|ps| &ps.prepared.tr.spec))).clone();
-        let made = Made { vs_mode, ps_mode, canonical, spec_differs, ..made };
+        let made = Made { vs_mode, ps_mode, canonical, spec_differs, built_id, ..made };
         self.programs.entry(id).or_insert(program);
         Ok(made)
     }

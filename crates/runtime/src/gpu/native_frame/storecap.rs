@@ -172,12 +172,13 @@ pub fn run(save: &Arc<Save>, host: &Arc<FileHost>, frame: usize, dir: &Path) -> 
     let refused = state.rows.iter().filter(|r| r.outcome.is_err()).count();
     let _ = writeln!(text, "draws {} recorded {} refused {refused} pairs {}", state.rows.len(), state.rows.len() - refused, pairs.len());
     for (id, (m, draws, es, ps)) in &pairs {
-        let _ = writeln!(text, "pair {id:016x} draws {} es {es:#x} (code {:016x}, header {}) ps {} (code {}, header {}) push {} mode vs={} ps={} canonical {} controls_from_registers {} spec_differs {}",
+        let _ = writeln!(text, "pair {id:016x} draws {} es {es:#x} (code {:016x}, header {}) ps {} (code {}, header {}) push {} mode vs={} ps={} canonical {} controls_from_registers {} spec_differs {} built_id {}",
             draws.len(), m.vs_code_hash, if m.vs_header { "read" } else { "absent" },
             if *ps == 0 { "none".to_string() } else { format!("{ps:#x}") },
             m.ps_code_hash.map_or("-".to_string(), |h| format!("{h:016x}")), if m.ps_header { "read" } else { "absent" }, m.push,
             m.vs_mode.unwrap_or("ok"), m.ps_mode.unwrap_or("ok"), m.canonical.as_deref().unwrap_or("ok"), m.controls_from_registers,
-            if m.spec_differs.is_empty() { "none".to_string() } else { m.spec_differs.join(",") });
+            if m.spec_differs.is_empty() { "none".to_string() } else { m.spec_differs.join(",") },
+            m.built_id.map_or("-".to_string(), |id| format!("{id:016x}")));
     }
     if state.input.pair_count() > 0 {
         state.input.write(dir)?;

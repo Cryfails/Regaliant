@@ -32,9 +32,48 @@ pub struct FlipInfo {
 /// The flip queue is full (video-out's own error).
 pub const ERR_FLIP_QUEUE_FULL: i32 = crate::hle::libs::videoout::ERR_FLIP_QUEUE_FULL;
 
+/// `dwords` dwords of guest memory read in place (a pointer, no host call per dword). Reads are unaligned and
+/// volatile, as `LiveHost::rd32` is: the memory may change under the reader. The host that gave the view keeps the
+/// memory in place for as long as the reader walks it.
+#[derive(Clone, Copy)]
+pub struct Words {
+    ptr: *const u8,
+    dwords: usize,
+}
+
+impl Words {
+    /// A view of `dwords` dwords at `ptr`. The caller guarantees the whole range is readable.
+    pub fn new(ptr: *const u8, dwords: usize) -> Words {
+        Words { ptr, dwords }
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.dwords
+    }
+
+    /// Dword `i` (panics past the end).
+    #[inline]
+    pub fn get(&self, i: usize) -> u32 {
+        assert!(i < self.dwords, "Words::get({i}) past {}", self.dwords);
+        u32::from_ne_bytes(unsafe { std::ptr::read_volatile(self.ptr.add(4 * i) as *const [u8; 4]) })
+    }
+
+    /// The dwords copied out.
+    pub fn to_vec(&self) -> Vec<u32> {
+        (0..self.dwords).map(|i| self.get(i)).collect()
+    }
+}
+
 pub trait Host: Send + Sync {
     /// The address range is inside the guest's address space.
     fn valid(&self, a: u64, len: u64) -> bool;
+    /// `dwords` dwords at `a` as one view, or None when this host cannot give the whole range in place (the caller
+    /// then reads dword by dword, which names any hole). No readability check beyond the range being inside the
+    /// guest space: a caller that needs one (a register pair table) calls `mapped` first, once for the table.
+    fn view(&self, _a: u64, _dwords: u64) -> Option<Words> {
+        None
+    }
     /// The range is mapped and readable.
     fn mapped(&self, a: u64, len: u64) -> bool;
     fn rd32(&self, a: u64) -> u32;
@@ -111,6 +150,11 @@ impl Default for LiveHost {
 impl Host for LiveHost {
     fn valid(&self, a: u64, len: u64) -> bool {
         a >= crate::mem::GUEST_BASE && a.checked_add(len).is_some_and(|e| e <= crate::mem::GUEST_END)
+    }
+
+    fn view(&self, a: u64, dwords: u64) -> Option<Words> {
+        let bytes = dwords.checked_mul(4)?;
+        (dwords > 0 && self.valid(a, bytes)).then(|| Words::new(a as *const u8, dwords as usize))
     }
 
     fn mapped(&self, a: u64, len: u64) -> bool {

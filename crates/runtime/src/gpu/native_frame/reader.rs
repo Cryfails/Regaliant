@@ -89,7 +89,12 @@ impl Fetched {
     fn new(host: &dyn Host, base: u64, size: u32, whole: bool) -> Fetched {
         let n = size as usize;
         let copy = size > 0 && (size <= FETCH_DWORDS || whole) && host.valid(base, 4 * n as u64);
-        let words = if copy { (0..n as u64).map(|i| host.rd32(base + 4 * i)).collect() } else { Vec::new() };
+        // One view of the whole buffer when the host can give it (one copy); else dword by dword (a hole is named there).
+        let words = match copy.then(|| host.view(base, n as u64)).flatten() {
+            Some(v) => v.to_vec(),
+            None if copy => (0..n as u64).map(|i| host.rd32(base + 4 * i)).collect(),
+            None => Vec::new(),
+        };
         Fetched { base, words }
     }
 
@@ -375,15 +380,21 @@ impl Reader {
             extent = extent.max(next);
             self.counts.packets += 1;
             self.cur_packet = cur;
-            // The packet as the CP fetches it on reaching it, before it executes: handlers that
-            // wait read their arguments as fetched, not as the title rewrote the buffer meanwhile.
-            let mut pk = [0u32; PACKET_FETCH];
-            let fetched = if f.words.is_empty() { (n as usize).min(PACKET_FETCH) } else { 0 };
-            for (i, w) in pk.iter_mut().enumerate().take(fetched) {
-                *w = host.rd32(cur + 4 * (1 + i as u64));
-            }
             let at = cur;
-            let flow = {
+            // A packet of a buffer read as it executes: its payload read in place when the host gives it as one view
+            // (every handler takes its arguments before it waits, so no copy is needed).
+            let view = if f.words.is_empty() { host.view(cur + 4, n) } else { None };
+            let flow = if let Some(v) = view {
+                let p = |i: u64| if (i as usize) < v.len() { v.get(i as usize) } else { f.rd(&*host, at + 4 * (1 + i)) };
+                self.packet(opcode, h, at, n, &p)
+            } else {
+                // The packet as the CP fetches it on reaching it, before it executes: handlers that
+                // wait read their arguments as fetched, not as the title rewrote the buffer meanwhile.
+                let mut pk = [0u32; PACKET_FETCH];
+                let fetched = if f.words.is_empty() { (n as usize).min(PACKET_FETCH) } else { 0 };
+                for (i, w) in pk.iter_mut().enumerate().take(fetched) {
+                    *w = host.rd32(cur + 4 * (1 + i as u64));
+                }
                 let p = |i: u64| if (i as usize) < fetched { pk[i as usize] } else { f.rd(&*host, at + 4 * (1 + i)) };
                 self.packet(opcode, h, at, n, &p)
             };
@@ -648,6 +659,16 @@ impl Reader {
         }
         if !self.host.mapped(a, 8 * n as u64) {
             self.skips.note(name::LOAD_PAIRS_UNREADABLE);
+            return;
+        }
+        // The whole table in one pass into the register array (the one `mapped` check is above).
+        if let Some(t) = self.host.view(a, 2 * n as u64) {
+            let arr = self.regs.array_mut(space);
+            for i in 0..n as usize {
+                if let Some(slot) = arr.get_mut((t.get(2 * i) & 0xFFFF) as usize) {
+                    *slot = t.get(2 * i + 1);
+                }
+            }
             return;
         }
         for i in 0..n as u64 {

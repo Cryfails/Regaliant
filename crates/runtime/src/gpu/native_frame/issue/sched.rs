@@ -18,7 +18,7 @@ use super::arena::{GpuArena, RunTable, Written};
 use super::barrier::VkRecorder;
 use super::seam::{Arena, BufRef, Ctx, DispatchConsumer, DrawConsumer, Hole, HoleSink, ImageStore, Io, Recorder, ShaderStore, Unrun, hole};
 use crate::gpu::native_frame::compute::{At, ComputeBook, DispatchPacket, DispatchSink, GuestRange, Lookup, ProgramRegistry, Verdict};
-use crate::gpu::native_frame::effects::{FlipInfo, Host, LabelBook};
+use crate::gpu::native_frame::effects::{FlipInfo, Host, LabelBook, Words};
 use crate::gpu::native_frame::file_host::FileHost;
 use crate::gpu::native_frame::reader::{CommandCtx, CommandHook, Reader};
 use crate::gpu::native_frame::regs::Regs;
@@ -343,6 +343,14 @@ impl QueueHost {
 impl Host for QueueHost {
     fn valid(&self, a: u64, len: u64) -> bool {
         self.sh.host.valid(a, len)
+    }
+
+    /// As `rd32` for each dword: a range a shader or draw wrote is read back into the CPU view first, then the file
+    /// host gives the dwords in place (None when it cannot: the reader then reads dword by dword).
+    fn view(&self, a: u64, dwords: u64) -> Option<Words> {
+        self.last_read.store(a, Ordering::Relaxed);
+        self.sh.sync_read(a, dwords.checked_mul(4)?);
+        self.sh.host.view(a, dwords)
     }
 
     fn mapped(&self, a: u64, len: u64) -> bool {

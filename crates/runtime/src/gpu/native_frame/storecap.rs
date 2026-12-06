@@ -326,6 +326,23 @@ fn dispatch_text(state: &State, text: &mut String) {
     let _ = writeln!(text, "dispatches {} captured {} refused {refused} programs {} shapes {}", state.dispatches.len(), state.dispatches.len() - refused, programs.len(), state.compute.len());
 }
 
+/// The rows of `dispatch-refusals.txt` (`savedstore::DISPATCH_REFUSALS`): `<packet address> <refusal name>` for each
+/// dispatch the input made no shape for, so the replay names a store miss by what it needs instead of `store_miss`.
+/// A name is one word (white space becomes `_`). The replay asks for it only when the store has no program for a
+/// dispatch it walked.
+fn refusal_rows(state: &State) -> String {
+    let mut text = String::new();
+    for r in &state.dispatches {
+        if let Err(why) = &r.outcome {
+            let name: String = why.split_whitespace().collect::<Vec<_>>().join("_");
+            if !name.is_empty() {
+                let _ = writeln!(text, "{:#x} {name}", r.at);
+            }
+        }
+    }
+    text
+}
+
 /// Makes the capture input of frame `frame` in `dir`. Returns the text of `store-input-<frame>.txt`.
 pub fn run(save: &Arc<Save>, host: &Arc<FileHost>, frame: usize, dir: &Path) -> Result<String, String> {
     let seeds = save.regs(frame)?.ok_or("the save holds no registers for this frame (NFSAVE1): a store input needs regs-<i>.bin")?;
@@ -377,6 +394,12 @@ pub fn run(save: &Arc<Save>, host: &Arc<FileHost>, frame: usize, dir: &Path) -> 
     } else {
         let _ = writeln!(text, "no pair recorded; nothing written to {}", dir.display());
     }
+    let refusals = refusal_rows(&state);
+    if !refusals.is_empty() {
+        std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        std::fs::write(dir.join(super::savedstore::DISPATCH_REFUSALS), &refusals).map_err(|e| format!("{}: {e}", dir.display()))?;
+        let _ = writeln!(text, "wrote the refusals of {} dispatches to {}", refusals.lines().count(), dir.join(super::savedstore::DISPATCH_REFUSALS).display());
+    }
     if state.compute.len() > 0 {
         state.compute.write(dir)?;
         let _ = writeln!(text, "wrote {} compute shapes to {}", state.compute.len(), dir.join("compute").display());
@@ -397,6 +420,30 @@ mod tests {
             queue: "gfx".into(), index: state.dispatches.len() as u64, at: 0, addr, code_hash: None, header: None, wave64: true,
             regs: "no_header", from_regs: Some((rsrc2, [64, 1, 1])), modes: Vec::new(), outcome: Ok(id),
         });
+    }
+
+    #[test]
+    fn the_refused_dispatches_are_written_by_packet_address_and_read_back_by_the_replay() {
+        let mut state = State::default();
+        headerless(&mut state, 0x8000, 0x90, &[END]);
+        for (at, why) in [(0x11e0_0007_9cu64, "wave_mode_unproven:per_lane,lane_votes"), (0x11e0_0010_78, "compute_image_table"), (0x11e0_0010_78, "prepare_cs: a b")] {
+            state.dispatches.push(DispatchRow {
+                queue: "gfx".into(), index: 1, at, addr: 0x9000, code_hash: None, header: None, wave64: true, regs: "-",
+                from_regs: None, modes: Vec::new(), outcome: Err(why.to_string()),
+            });
+        }
+        let text = refusal_rows(&state);
+        assert_eq!(text, "0x11e000079c wave_mode_unproven:per_lane,lane_votes
+0x11e0001078 compute_image_table
+0x11e0001078 prepare_cs:_a_b
+");
+        let dir = std::env::temp_dir().join(format!("ds-refusals-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(super::super::savedstore::DISPATCH_REFUSALS), &text).unwrap();
+        let read = super::super::savedstore::read_refusals_for_test(&dir);
+        std::fs::remove_dir_all(&dir).unwrap();
+        // The packet two refusals name differently is left out; the other keeps its name.
+        assert_eq!(read.into_iter().collect::<Vec<_>>(), vec![(0x11e0_0007_9c, "wave_mode_unproven:per_lane,lane_votes")]);
     }
 
     #[test]

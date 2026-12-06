@@ -63,6 +63,46 @@ fn refuse<T>(name: &'static str, field: &'static str) -> Result<T, SamplerRefusa
     Err(SamplerRefusal { name, field })
 }
 
+/// Every field name `decode` can refuse under `BITS_UNMAPPED`, with the refusal name that carries the field:
+/// `rres_sampler_bits_unmapped:<field>`. The names are static strings so a hole row says which S# field refused.
+/// A field not listed keeps the plain `BITS_UNMAPPED` name (never silently another name).
+const BITS_UNMAPPED_NAMED: [(&str, &str); 23] = [
+    ("force_unnormalized", "rres_sampler_bits_unmapped:force_unnormalized"),
+    ("aniso_threshold", "rres_sampler_bits_unmapped:aniso_threshold"),
+    ("mc_coord_trunc", "rres_sampler_bits_unmapped:mc_coord_trunc"),
+    ("force_degamma", "rres_sampler_bits_unmapped:force_degamma"),
+    ("aniso_bias", "rres_sampler_bits_unmapped:aniso_bias"),
+    ("trunc_coord", "rres_sampler_bits_unmapped:trunc_coord"),
+    ("disable_cube_wrap", "rres_sampler_bits_unmapped:disable_cube_wrap"),
+    ("filter_mode", "rres_sampler_bits_unmapped:filter_mode"),
+    ("s0_bit31", "rres_sampler_bits_unmapped:s0_bit31"),
+    ("perf_mip_z", "rres_sampler_bits_unmapped:perf_mip_z"),
+    ("lod_bias_sec", "rres_sampler_bits_unmapped:lod_bias_sec"),
+    ("z_filter", "rres_sampler_bits_unmapped:z_filter"),
+    ("mip_point_preclamp", "rres_sampler_bits_unmapped:mip_point_preclamp"),
+    ("blend_zero_prt", "rres_sampler_bits_unmapped:blend_zero_prt"),
+    ("filter_prec_fix", "rres_sampler_bits_unmapped:filter_prec_fix"),
+    ("aniso_override", "rres_sampler_bits_unmapped:aniso_override"),
+    ("border_color_ptr", "rres_sampler_bits_unmapped:border_color_ptr"),
+    ("s3_reserved", "rres_sampler_bits_unmapped:s3_reserved"),
+    ("mip_filter", "rres_sampler_bits_unmapped:mip_filter"),
+    ("max_aniso_ratio", "rres_sampler_bits_unmapped:max_aniso_ratio"),
+    ("lod_bias", "rres_sampler_bits_unmapped:lod_bias"),
+    ("max_lod_below_min", "rres_sampler_bits_unmapped:max_lod_below_min"),
+    (Z_FILTER_WITH_ANISO_FILTER_UNPROVEN, "rres_sampler_bits_unmapped:z_filter_with_aniso_filter_unproven"),
+];
+
+/// The hole name of a refusal: `rres_sampler_bits_unmapped:<field>` for a `BITS_UNMAPPED` refusal of a listed field,
+/// else the refusal's own name (the other names already say what refused). Pure; it changes no decision.
+pub(in crate::gpu) fn refusal_name(r: SamplerRefusal) -> &'static str {
+    if r.name == BITS_UNMAPPED {
+        if let Some(&(_, full)) = BITS_UNMAPPED_NAMED.iter().find(|&&(field, _)| field == r.field) {
+            return full;
+        }
+    }
+    r.name
+}
+
 /// What the device decides about a sampler. The decode takes them so it stays pure.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(in crate::gpu) struct SamplerCaps {
@@ -720,7 +760,7 @@ mod tests {
     #[test]
     fn rres_sampler_real_spot_words_still_refuse_naming_each_refusal() {
         // z_filter 2 (linear, with linear-class xy filters) and aniso_threshold 6 (with anisotropy off) map one to one in A.
-        // trunc_coord cannot be expressed in Vulkan, so all three still refuse. B and C also name the 4:1 anisotropy
+        // no Vulkan state was found for trunc_coord (observed, not proven impossible), so all three still refuse. B and C also name the 4:1 anisotropy
         // and, with aniso-class xy filters, z_filter as unproven (B's threshold is unread too, as its anisotropy is on). Nothing here is mapped by guess.
         let want: [&[(usize, &str, u32)]; 3] = [
             &[(0, "trunc_coord", 1 << 27)],
@@ -815,6 +855,44 @@ mod tests {
         let s1 = [1 << 27, 0, pt, 0];
         assert!(decode_for(s1, false, CAPS, proof).is_ok());
         assert_eq!(refusal(decode(s1, false, CAPS)), (BITS_UNMAPPED, "trunc_coord"));
+    }
+
+    /// The hole name carries the refused field. Every field `decode` can refuse under `BITS_UNMAPPED` has a name, the
+    /// full name is exactly `BITS_UNMAPPED:<field>`, other refusals keep their own names, and the real refused S#
+    /// words of the title, 4-2 and 1-1 saves (4:1 aniso-linear, trunc_coord set) name `trunc_coord`.
+    #[test]
+    fn rres_sampler_refusal_name_says_which_field() {
+        for &(field, full) in &BITS_UNMAPPED_NAMED {
+            assert_eq!(full, format!("{BITS_UNMAPPED}:{field}"));
+            assert_eq!(refusal_name(SamplerRefusal { name: BITS_UNMAPPED, field }), full);
+        }
+        // Every field the decode names is listed: the unread table, the value refusals, the aniso z_filter name.
+        let listed = |f: &str| BITS_UNMAPPED_NAMED.iter().any(|&(field, _)| field == f);
+        for table in UNMAPPED.iter() {
+            for &(_, name) in *table {
+                assert!(listed(name), "{name}");
+            }
+        }
+        for f in ["mip_filter", "max_aniso_ratio", "lod_bias", "max_lod_below_min", Z_FILTER_WITH_ANISO_FILTER_UNPROVEN] {
+            assert!(listed(f), "{f}");
+        }
+        // A field that is not listed, and every other refusal, keep the name they have.
+        assert_eq!(refusal_name(SamplerRefusal { name: BITS_UNMAPPED, field: "no_such_field" }), BITS_UNMAPPED);
+        for (name, field) in [(ADDR_MODE, "clamp_x"), (BORDER_TABLE, "border_color_type"), (ANISO_RATIO_UNPROVEN, "max_aniso_ratio"), (POINT_FILTER_WITHOUT_TRUNC_COORD, "trunc_coord"), (UNLISTED, "words")] {
+            assert_eq!(refusal_name(SamplerRefusal { name, field }), name);
+        }
+        // The words the three saves' refused draws use (title S#, 4-2 and 1-1): 4:1 aniso-linear, z_filter 2, trunc_coord.
+        let proof = SampleUses { plain_2d_only: true };
+        for words in [[0x0800_7492, 0x00ff_f000, 0x0af0_0000, 0x4000_0000], [0x0800_7400, 0x00ff_f000, 0x0af0_0000, 0x4000_0000]] {
+            for uses in [SampleUses::default(), proof] {
+                let r = decode_for(words, false, CAPS, uses).unwrap_err();
+                assert_eq!(refusal_name(r), "rres_sampler_bits_unmapped:trunc_coord", "{words:08x?}");
+            }
+        }
+        // Where it must change nothing: the decision is the same one as before (the same name and field), and a
+        // mapped word still decodes.
+        assert_eq!(refusal(decode(with(plain(), 0, 1 << 15), false, CAPS)), (BITS_UNMAPPED, "force_unnormalized"));
+        assert!(decode(plain(), false, CAPS).is_ok());
     }
 
     #[test]

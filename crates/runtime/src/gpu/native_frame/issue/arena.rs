@@ -14,7 +14,7 @@
 //! * the CPU view (`FileHost`: the frame's blocks with the CP writes walked so far), which descriptors, program
 //!   words and detile input are read from ([`Arena::read`]).
 //! A range a shader wrote ([`Written`]) is not in the CPU view: reading it through `read` is refused by name
-//! (`desc_block_gpu_written`), and the walk reads a word of it back from the device when a wait or a CP read needs it.
+//! (`desc_block_gpu_written`), and the walk reads a word of it back from the device when a wait, a CP read or a consumer asks.
 
 use super::super::compute::{GuestRange, refusal};
 use super::super::file_host::{BLOCK_BYTES, FileHost};
@@ -80,6 +80,38 @@ impl RangeSet {
         self.0.range(..=start).next_back().is_some_and(|(_, &e)| e >= end)
     }
 
+    /// Takes `start..end` out of the set; a range that straddles an edge is split.
+    pub fn remove(&mut self, start: u64, end: u64) {
+        if start >= end {
+            return;
+        }
+        let from = self.0.range(..=start).next_back().map_or(0, |(&k, _)| k);
+        let hit: Vec<(u64, u64)> = self.0.range(from..end).filter(|&(_, &e)| e > start).map(|(&s, &e)| (s, e)).collect();
+        for (s, e) in hit {
+            self.0.remove(&s);
+            if s < start {
+                self.0.insert(s, start);
+            }
+            if e > end {
+                self.0.insert(end, e);
+            }
+        }
+    }
+
+    /// The range holding `a`.
+    pub fn span_at(&self, a: u64) -> Option<(u64, u64)> {
+        self.0.range(..=a).next_back().filter(|&(_, &e)| e > a).map(|(&s, &e)| (s, e))
+    }
+
+    /// The parts of the set inside `start..end`, each cut to it, in address order.
+    pub fn pieces(&self, start: u64, end: u64) -> Vec<(u64, u64)> {
+        if start >= end {
+            return Vec::new();
+        }
+        let from = self.0.range(..=start).next_back().map_or(0, |(&k, _)| k);
+        self.0.range(from..end).filter(|&(_, &e)| e > start).map(|(&s, &e)| (s.max(start), e.min(end))).collect()
+    }
+
     pub fn ranges(&self) -> Vec<(u64, u64)> {
         self.0.iter().map(|(&s, &e)| (s, e)).collect()
     }
@@ -112,6 +144,18 @@ impl Written {
         self.any.load(Ordering::Acquire) && self.set.lock().overlaps(start, end)
     }
 
+    /// The written parts of `start..end`, each cut to it.
+    pub fn pieces(&self, start: u64, end: u64) -> Vec<(u64, u64)> {
+        if !self.any.load(Ordering::Acquire) {
+            return Vec::new();
+        }
+        self.set.lock().pieces(start, end)
+    }
+
+    /// `start..end` is no longer written as far as the CPU view goes (it was read back into it).
+    pub fn clear(&self, start: u64, end: u64) {
+        self.set.lock().remove(start, end);
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -728,6 +772,51 @@ mod tests {
         assert!(!s.overlaps(500, 600) && !s.overlaps(0, 50) && !s.overlaps(10, 10));
         s.add(700, 700);
         assert_eq!(s.ranges().len(), 1, "an empty range adds nothing");
+    }
+
+    #[test]
+    fn range_set_remove_splits_and_span_at_and_pieces_find() {
+        let mut s = RangeSet::default();
+        s.add(100, 200);
+        s.add(300, 400);
+        s.remove(120, 150);
+        assert_eq!(s.ranges(), vec![(100, 120), (150, 200), (300, 400)], "a range cut in the middle is split");
+        s.remove(0, 110);
+        assert_eq!(s.ranges(), vec![(110, 120), (150, 200), (300, 400)], "the front is cut");
+        s.remove(190, 310);
+        assert_eq!(s.ranges(), vec![(110, 120), (150, 190), (310, 400)], "a cut across a gap trims both sides");
+        s.remove(0, 1000);
+        assert!(s.ranges().is_empty());
+        s.add(10, 20);
+        s.remove(20, 30);
+        s.remove(0, 10);
+        s.remove(15, 15);
+        assert_eq!(s.ranges(), vec![(10, 20)], "touching or empty removals change nothing");
+
+        let mut s = RangeSet::default();
+        s.add(100, 200);
+        s.add(300, 400);
+        assert_eq!(s.span_at(100), Some((100, 200)));
+        assert_eq!(s.span_at(199), Some((100, 200)));
+        assert_eq!(s.span_at(200), None, "the end is outside");
+        assert_eq!(s.span_at(250), None);
+        assert_eq!(s.span_at(99), None);
+        assert_eq!(s.pieces(150, 350), vec![(150, 200), (300, 350)], "each piece is cut to the range");
+        assert_eq!(s.pieces(0, 1000), vec![(100, 200), (300, 400)]);
+        assert_eq!(s.pieces(200, 300), Vec::<(u64, u64)>::new());
+        assert_eq!(s.pieces(120, 130), vec![(120, 130)]);
+        assert!(s.pieces(5, 5).is_empty());
+    }
+
+    #[test]
+    fn written_pieces_and_clear() {
+        let w = Written::default();
+        assert!(w.pieces(0, u64::MAX).is_empty());
+        w.add(0x1000, 0x2000);
+        w.add(0x3000, 0x3100);
+        assert_eq!(w.pieces(0x1f00, 0x3080), vec![(0x1f00, 0x2000), (0x3000, 0x3080)]);
+        w.clear(0x1800, 0x1900);
+        assert!(!w.overlaps(0x1800, 0x1900) && w.overlaps(0x17ff, 0x1801) && w.overlaps(0x18ff, 0x1901));
     }
 
     #[test]

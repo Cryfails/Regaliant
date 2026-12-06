@@ -19,7 +19,8 @@
 //! 4. At a CP write packet (WRITE_DATA, COPY_DATA, DMA_DATA, a label): [`DrawConsumer::close`], then the
 //!    recorder's CP op at that point of the stream.
 //! 5. At each draw: [`DrawConsumer::draw`]. At each dispatch: [`DrawConsumer::close`], then
-//!    [`DispatchConsumer::dispatch`] (its program is known as in `compute.rs`).
+//!    [`DispatchConsumer::dispatch`] (its program is known as in `compute.rs`); a consumer's asked ranges are read
+//!    back into the CPU view, then it is called again.
 //! 6. Frame end: [`DrawConsumer::close`]; the display buffer's surface from [`ImageStore::written`], read back,
 //!    converted by the display format word of meta.txt (else the hole [`hole::DISPLAY_TRANSFER`]); the holes are
 //!    written.
@@ -161,6 +162,11 @@ pub enum Use {
 }
 
 /// Lane A: records the frame's work into one `VkQueue`, in walk order.
+///
+/// `buffer_use` and `image_use` order a command after earlier uses in this recorder only; earlier recorders are
+/// joined at submit. A consumer never keeps `cmd()` across calls; no consumer state outlives
+/// `DrawConsumer::close` except Send+Sync caches. `read_back` belongs to the walk, ends a segment, and consumers do
+/// not call it: they ask the walk ([`DispatchConsumer::take_wants`]) or name a hole.
 pub trait Recorder {
     /// The open command buffer; B and G record their commands into it. May change after a read back.
     fn cmd(&mut self) -> vk::CommandBuffer;
@@ -318,6 +324,13 @@ pub struct GraphicsProgram {
     pub set_layout: vk::DescriptorSetLayout,
     pub pipeline_layout: vk::PipelineLayout,
     pub bindings: Vec<(GfxStage, CsBinding)>,
+    /// The descriptor binding of each stage's loop-watchdog scratch buffer (a stage with a loop has one: a PC safety
+    /// record, not one of the game's inputs; the draw gives each draw its own zeroed slot and reads them back).
+    pub watchdogs: Vec<(GfxStage, u32)>,
+    /// Each stage's storage images: (stage, plan resource index, descriptor binding).
+    pub storage_images: Vec<(GfxStage, u32, u32)>,
+    /// The pixel stage was built with the early depth and stencil tests (the game's own DEPTH_BEFORE_SHADER bit).
+    pub ps_early_tests: bool,
     /// The class of each colour slot the pixel stage exports (None: not exported), as the store built it. The draw
     /// refuses a target of another class (`mrt_class_mismatch`).
     pub mrt: MrtClasses,
@@ -333,6 +346,12 @@ pub trait ShaderStore: ComputeStore {
     /// address no header names only if its code hashes to one of these.
     fn headerless_compute(&self) -> Vec<u64> {
         Vec::new()
+    }
+    /// Why the store input refused the dispatch whose packet is at `packet` (the name `storecap` wrote), when the
+    /// store has no program for it: a miss then names what is missing instead of `store_miss`. None: not known.
+    fn compute_refusal(&self, packet: u64) -> Option<&'static str> {
+        let _ = packet;
+        None
     }
 }
 
@@ -359,6 +378,9 @@ pub trait DrawConsumer {
     fn close(&mut self, cx: &mut Ctx<'_>);
     /// The next frame of a session starts: per-frame state (a ring of draw data, the last recorded state) starts over.
     fn begin_frame(&mut self) {}
+    /// Called once after the last command and the final copy, before the final submit: what the draws left on the
+    /// device that only the CPU can name (a hole per finding). Nothing by default.
+    fn frame_end(&mut self, _cx: &mut Ctx<'_>) {}
 }
 
 /// Lane G: called by the walk at each dispatch, as `compute::DispatchSink` (`program`: the registered content
@@ -370,6 +392,13 @@ pub trait DispatchConsumer {
     fn frame_end(&mut self, _cx: &mut Ctx<'_>) {}
     /// The next frame of a session starts: per-frame state (ranges written, watchdog slots, the data ring) starts over.
     fn begin_frame(&mut self) {}
+
+    /// The guest ranges the last `dispatch` call asks the walk to read back into the CPU view before it is called
+    /// again for the same command (the walk calls this after each call). A consumer that asks names no hole for
+    /// that call.
+    fn take_wants(&mut self) -> Vec<GuestRange> {
+        vec![]
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -523,6 +552,11 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn a_consumer_that_does_not_ask_has_no_wants() {
+        assert!(Skipper.take_wants().is_empty());
     }
 
     #[test]

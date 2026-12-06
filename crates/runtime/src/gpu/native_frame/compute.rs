@@ -1616,10 +1616,15 @@ impl SeamCompute {
         // that value (a clear), when the word is one repeated byte.
         match &analysed.fill {
             Ok(shape) if whole_groups => match super::fillproof::dispatch_fill(shape, &user, prog.rsrc2, groups, local, whole_groups) {
-                Ok(f) => match super::fillproof::uniform_byte(f.word) {
-                    Some(byte) => cx.images.memory_filled(&mut cx.io, f.range, byte),
-                    None => cx.images.note_fill(format!("fill {:#x}+{:#x} word {:#010x}: {}", f.range.base, f.range.len, f.word, super::images::name::FILL_VALUE_UNPROVEN)),
-                },
+                Ok(f) => {
+                    // A target that binds this memory as its DCC or HTILE may be cleared by the word (`metaclear.rs`); the
+                    // word need not be one repeated byte for that (an HTILE clear word is not).
+                    cx.images.meta_filled(f.range, f.word);
+                    match super::fillproof::uniform_byte(f.word) {
+                        Some(byte) => cx.images.memory_filled(&mut cx.io, f.range, byte),
+                        None => cx.images.note_fill(format!("fill {:#x}+{:#x} word {:#010x}: {}", f.range.base, f.range.len, f.word, super::images::name::FILL_VALUE_UNPROVEN)),
+                    }
+                }
                 Err(why) => cx.images.note_fill(format!("fill proof refused for cs {code_base:#x}: {why}")),
             },
             Ok(_) => cx.images.note_fill(format!("fill proof refused for cs {code_base:#x}: fill_launch_not_one_dimensional_whole_groups")),

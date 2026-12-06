@@ -363,6 +363,12 @@ pub trait ImageStore {
     fn memory_filled(&mut self, io: &mut Io<'_>, r: GuestRange, byte: u8) {
         let _ = (io, r, byte);
     }
+    /// A recorded dispatch is proven to have stored `word` in every four bytes of the guest range `r`: when a target
+    /// then binds exactly that memory as its DCC or HTILE, the word is a clear of the whole image
+    /// (`native_frame/metaclear.rs`). Nothing by default.
+    fn meta_filled(&mut self, r: GuestRange, word: u32) {
+        let _ = (r, word);
+    }
     /// One line on what a fill did or why the proof refused it (for the frame's text). Nothing by default.
     fn note_fill(&mut self, line: String) {
         let _ = line;

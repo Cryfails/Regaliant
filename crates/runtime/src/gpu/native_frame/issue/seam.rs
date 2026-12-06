@@ -124,6 +124,112 @@ impl fmt::Display for Hole {
 /// Lane A: collects the frame's holes; at frame end they go to `holes-<i>.txt` and `holes-<i>.png`.
 pub trait HoleSink {
     fn hole(&mut self, h: Hole);
+    /// The replay report for the refused command whose hole was just named: every other reason it fails for on its own.
+    /// Report only; nothing recorded or decided depends on it. Nothing by default.
+    fn also(&mut self, _reasons: Reasons) {}
+}
+
+/// One reason a refused command fails for on its own (the replay's report; never a verdict).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Reason {
+    /// A refusal or hole name, or `unknown:<input>`: an input a cascade left unknown, so the check was not run.
+    pub name: String,
+    /// The reason depends on a command that did not run (a skipped writer): it goes away when that command runs.
+    pub cascade: bool,
+    /// The commands (`At::seq`) a cascade reason comes from; none: the save, or the command's own form.
+    pub roots: Vec<u64>,
+}
+
+impl Reason {
+    pub fn own(name: impl Into<String>) -> Reason {
+        Reason { name: name.into(), cascade: false, roots: Vec::new() }
+    }
+
+    pub fn cascade(name: impl Into<String>) -> Reason {
+        Reason { name: name.into(), cascade: true, roots: Vec::new() }
+    }
+
+    pub fn unknown(input: &str) -> Reason {
+        Reason { name: format!("unknown:{input}"), cascade: false, roots: Vec::new() }
+    }
+
+    pub fn with(name: impl Into<String>, cascade: bool, roots: Vec<u64>) -> Reason {
+        Reason { name: name.into(), cascade, roots }
+    }
+
+    pub fn is_unknown(&self) -> bool {
+        self.name.starts_with("unknown:")
+    }
+
+    /// The name with `*` for a cascade reason: what the tables group by.
+    pub fn key(&self) -> String {
+        format!("{}{}", self.name, if self.cascade { "*" } else { "" })
+    }
+}
+
+impl fmt::Display for Reason {
+    /// `name`, `*` for a cascade reason, and `#a,#b` for the commands it comes from (the first four).
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.key())?;
+        if !self.roots.is_empty() {
+            let list: Vec<String> = self.roots.iter().take(4).map(|r| if *r == Unrun::NO_CMD { "cp".to_string() } else { format!("#{r}") }).collect();
+            write!(f, "[{}{}]", list.join(","), if self.roots.len() > 4 { ",.." } else { "" })?;
+        }
+        Ok(())
+    }
+}
+
+/// What the replay report holds for one refused command: whether its own (first) reason is a cascade one, and the
+/// other reasons, each from a check that ran on its own.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Reasons {
+    pub first_cascade: bool,
+    /// The commands the first reason comes from, when the survey found it again with them.
+    pub first_roots: Vec<u64>,
+    pub also: Vec<Reason>,
+}
+
+impl Reasons {
+    /// The reasons of a command with the first reason `first`, from a survey's findings: a finding that names `first` only
+    /// sets whether the first is a cascade one; the others are kept once each, in the order found. Without a finding of the
+    /// first's own the cascade names (`unrun_*`) are cascade ones.
+    pub fn of(first: &str, found: Vec<Reason>) -> Reasons {
+        let mut r = Reasons { first_cascade: matches!(first, "unrun_writer_read" | "indirect_args_unrun_writer" | "index_unrun_writer"), first_roots: Vec::new(), also: Vec::new() };
+        for f in found {
+            if f.name == first {
+                r.first_cascade = f.cascade;
+                for root in f.roots {
+                    if !r.first_roots.contains(&root) {
+                        r.first_roots.push(root);
+                    }
+                }
+            } else if let Some(have) = r.also.iter_mut().find(|a| a.name == f.name) {
+                have.cascade |= f.cascade;
+                for root in f.roots {
+                    if !have.roots.contains(&root) {
+                        have.roots.push(root);
+                    }
+                }
+            } else {
+                r.also.push(f);
+            }
+        }
+        r
+    }
+
+    /// The text of the first reason's roots in a hole line (empty when it has none).
+    pub fn first_text(&self) -> String {
+        if self.first_roots.is_empty() {
+            return String::new();
+        }
+        let list: Vec<String> = self.first_roots.iter().take(4).map(|r| if *r == Unrun::NO_CMD { "cp".to_string() } else { format!("#{r}") }).collect();
+        format!(" roots {}{}", list.join(","), if self.first_roots.len() > 4 { ",.." } else { "" })
+    }
+
+    /// The text after `also:` in a hole line.
+    pub fn text(&self) -> String {
+        if self.also.is_empty() { "none".to_string() } else { self.also.iter().map(|r| r.to_string()).collect::<Vec<_>>().join(", ") }
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -174,6 +280,18 @@ pub trait Arena {
     fn cpu_word(&self, _sub: u32, _addr: u64) -> Option<u32> {
         None
     }
+    /// The version of the 4096-byte page at `page` that submission `sub` sees (`cpuv-<i>.bin`): its number among the frame's
+    /// versions and its bytes. None: the save holds no version of that page for that submission (the default).
+    fn cpu_page(&self, _sub: u32, _page: u64) -> Option<(u32, &[u8])> {
+        None
+    }
+    /// The number of the version (`cpu_page`) the device holds at `page` after a replay swap. None: the device holds the
+    /// frame's loaded bytes, whichever version they match (the default).
+    fn cpu_on_device(&self, _page: u64) -> Option<u32> {
+        None
+    }
+    /// A replay swap of `page` to version `ver` was recorded: the device holds it from here.
+    fn set_cpu_on_device(&self, _page: u64, _ver: u32) {}
     /// Whether recorded device work of this frame wrote any byte of the range through a buffer (a shader store to a
     /// storage buffer, a draw's stream write). An image made from this memory does not see such a write: a `VkImage` in
     /// optimal tiling is a separate allocation, and Vulkan does not mirror a buffer write into it. The default says no
@@ -264,18 +382,50 @@ pub struct Unrun {
     pub cmd: u64,
     /// Each noted range with the command that noted it: (start, end, command). `writer` answers from it.
     pub log: Vec<(u64, u64, u64)>,
+    /// The replay runs every command it can (`--run-all`): input data nothing proved taints a command instead of refusing it.
+    pub run_all: bool,
+    /// The commands that raised an unknown writer (the first `Unrun::MAX_UNKNOWN_LOG`), for the roots of a taint.
+    pub unknown_cmds: Vec<u64>,
+    /// The taint book of the run (see `taint.rs`).
+    pub taint: super::taint::Taint,
 }
 
 impl Unrun {
     /// The `cmd` of a note made for a CP operation of the walk itself.
     pub const NO_CMD: u64 = u64::MAX;
-
+    /// How many unknown writers' commands the book lists.
+    pub const MAX_UNKNOWN_LOG: usize = 64;
 
     /// A skipped command whose written ranges cannot be known: any later read may see what it wrote.
     pub fn raise(&mut self, why: &'static str) {
         self.unknown += 1;
         self.first.get_or_insert(why);
         *self.why.entry(why).or_insert(0) += 1;
+        if self.unknown_cmds.len() < Self::MAX_UNKNOWN_LOG && !self.unknown_cmds.contains(&self.cmd) {
+            self.unknown_cmds.push(self.cmd);
+        }
+    }
+
+    /// Every command that noted a range meeting `r` (buffer or image), lowest first, once each. The commands that raised
+    /// an unknown writer (`unknown_cmds`) are not in it: they may have written anywhere.
+    pub fn roots(&self, r: GuestRange) -> Vec<u64> {
+        let end = r.base.saturating_add(r.len);
+        let mut v: Vec<u64> = self.log.iter().filter(|&&(s, e, _)| s < end && r.base < e).map(|&(_, _, c)| c).collect();
+        v.sort_unstable();
+        v.dedup();
+        v
+    }
+
+    /// The commands whose writes a read of `r` may see: [`Unrun::roots`] and, with an unknown writer on the book, the
+    /// commands that raised one.
+    pub fn roots_or_unknown(&self, r: GuestRange) -> Vec<u64> {
+        let mut v = self.roots(r);
+        if self.unknown > 0 {
+            v.extend(self.unknown_cmds.iter().copied());
+            v.sort_unstable();
+            v.dedup();
+        }
+        v
     }
 
     /// A skipped command wrote (would have written) this buffer range.
@@ -368,6 +518,73 @@ impl<'a> UnrunBook<'a> {
         if let Some(u) = self.0.as_deref_mut() {
             u.note_image(r);
         }
+    }
+
+    /// Whether the replay runs every command it can (`--run-all`); false in a live engine and in a plain replay.
+    pub fn run_all(&self) -> bool {
+        self.0.as_deref().is_some_and(|u| u.run_all)
+    }
+
+    /// The commands that noted a write meeting `r` (empty without a book).
+    pub fn roots(&self, r: GuestRange) -> Vec<u64> {
+        self.0.as_deref().map(|u| u.roots(r)).unwrap_or_default()
+    }
+
+    /// The commands whose writes (noted or unknown) a read of `r` may see (empty without a book).
+    pub fn roots_or_unknown(&self, r: GuestRange) -> Vec<u64> {
+        self.0.as_deref().map(|u| u.roots_or_unknown(r)).unwrap_or_default()
+    }
+
+    /// The roots of every command that raised an unknown writer.
+    pub fn unknown_roots(&self) -> Vec<u64> {
+        self.0.as_deref().map(|u| u.unknown_cmds.clone()).unwrap_or_default()
+    }
+
+    /// The taint book (a replay's).
+    pub fn taint(&self) -> Option<&super::taint::Taint> {
+        self.0.as_deref().map(|u| &u.taint)
+    }
+
+    /// A reason the command being decided is tainted (`--run-all`). Nothing without a book.
+    pub fn taint_note(&mut self, kind: &str, addr: u64, roots: &[u64]) {
+        if let Some(u) = self.0.as_deref_mut() {
+            u.taint.note(kind, addr, roots);
+        }
+    }
+
+    pub fn taint_begin(&mut self) {
+        if let Some(u) = self.0.as_deref_mut() {
+            u.taint.begin();
+        }
+    }
+
+    pub fn taint_discard(&mut self) {
+        if let Some(u) = self.0.as_deref_mut() {
+            u.taint.discard();
+        }
+    }
+
+    /// Whether a reason was found for the command being decided.
+    pub fn tainted_now(&self) -> bool {
+        self.0.as_deref().is_some_and(|u| u.taint.is_tainted_now())
+    }
+
+    /// The command ran: tainted when reasons were found.
+    pub fn taint_finish(&mut self, cmd: u64) -> bool {
+        self.0.as_deref_mut().is_some_and(|u| u.taint.finish(cmd))
+    }
+
+    /// A refused, skipped or tainted command wrote (or should have written) `rect` of the surface at `base`.
+    pub fn taint_image(&mut self, base: u64, rect: super::taint::Rect) {
+        if let Some(u) = self.0.as_deref_mut() {
+            let cmd = u.cmd;
+            u.taint.image_note(base, rect, cmd);
+        }
+    }
+
+    /// The commands that wrote the surface at `base` tainted or not at all (None: none did).
+    pub fn image_taint_roots(&self, base: u64) -> Option<Vec<u64>> {
+        self.0.as_deref().and_then(|u| u.taint.image_roots(base))
     }
 
     /// See [`Unrun::covers`]; false without a book.
@@ -488,6 +705,12 @@ pub trait ImageStore {
     fn held(&self, base: u64) -> Option<Surface> {
         self.written(base)
     }
+    /// How many times the store made an image larger in layers (`NativeImages::grow`). A command that fetches several
+    /// surfaces and sees this change between its first and last fetch may hold a handle of the image that was
+    /// replaced, and refuses. Zero by default.
+    fn grown(&self) -> u64 {
+        0
+    }
     /// A draw or dispatch that writes the surface at `base` was recorded. Fetching a target or a storage image does
     /// not count: a draw can still be refused after its targets were made. The default keeps no record.
     fn mark_written(&mut self, base: u64) {
@@ -526,25 +749,51 @@ pub trait ImageStore {
     fn refused_write(&mut self, base: u64) {
         let _ = base;
     }
-    /// [`ImageStore::mark_written`] for mip levels `lo..=hi` of the surface at `base`. The default is the whole-surface
-    /// call and keeps no level record.
-    fn mark_written_levels(&mut self, base: u64, lo: u32, hi: u32) {
-        let _ = (lo, hi);
+    /// [`ImageStore::mark_written`] for mip levels `lo..=hi` and the array layers `layers` (first, count) of the surface
+    /// at `base`. The default is the whole-surface call and keeps no level or layer record.
+    fn mark_written_levels(&mut self, base: u64, lo: u32, hi: u32, layers: (u32, u32)) {
+        let _ = (lo, hi, layers);
         self.mark_written(base);
     }
-    /// [`ImageStore::refused_write`] for mip levels `lo..=hi`.
-    fn refused_write_levels(&mut self, base: u64, lo: u32, hi: u32) {
-        let _ = (lo, hi);
+    /// [`ImageStore::mark_written`] for the array layers `layers` (first, count) of the surface's base level: a target's
+    /// slice range.
+    fn mark_written_layers(&mut self, base: u64, layers: (u32, u32)) {
+        self.mark_written_levels(base, 0, 0, layers);
+    }
+    /// [`ImageStore::refused_write`] for mip levels `lo..=hi` and the array layers `layers` (first, count).
+    fn refused_write_levels(&mut self, base: u64, lo: u32, hi: u32, layers: (u32, u32)) {
+        let _ = (lo, hi, layers);
         self.refused_write(base);
     }
-    /// Whether a command that runs may read mip levels `lo..=hi` of the surface at `base` now: None when the contents of
-    /// every one are proven (the save proves them, or a command that ran wrote the level this frame with no refused or
-    /// skipped writer of it), else the name the reader is refused by and the first level that fails. The hole pattern a
-    /// store fills a surface with is for the hole picture only; no command that runs reads it. A store that keeps no
-    /// such record says None (the default).
-    fn unproven_contents(&self, base: u64, lo: u32, hi: u32) -> Option<(&'static str, u32)> {
-        let _ = (base, lo, hi);
+    /// [`ImageStore::refused_write`] for the array layers `layers` (first, count) of the surface's base level.
+    fn refused_write_layers(&mut self, base: u64, layers: (u32, u32)) {
+        self.refused_write_levels(base, 0, 0, layers);
+    }
+    /// Whether a command that runs may read mip levels `lo..=hi` and the array layers `layers` (first, count) of the
+    /// surface at `base` now: None when the contents of every one are proven (the save proves them, or a command that
+    /// ran wrote the level and layer this frame with no refused or skipped writer of it since), else the name the
+    /// reader is refused by and the first level that fails. The hole pattern a store fills a surface with is for the
+    /// hole picture only; no command that runs reads it. A store that keeps no such record says None (the default).
+    fn unproven_contents(&self, base: u64, lo: u32, hi: u32, layers: (u32, u32)) -> Option<(&'static str, u32)> {
+        let _ = (base, lo, hi, layers);
         None
+    }
+    /// Report only (the replay's `also:` list): the refusals a read of this T# would meet that need no new surface, as far
+    /// as the store can tell without making or changing anything. A texture whose surface the store would first have to make
+    /// or take from an earlier frame is not simulated (the list is then empty). Empty by default.
+    fn survey_texture(&self, tsharp: &[u32; 8], write: bool, uses: ImageUses) -> Vec<&'static str> {
+        let _ = (tsharp, write, uses);
+        Vec::new()
+    }
+    /// Report only: the refusal a sampler of these S# dwords would meet in decode (nothing is made). None by default.
+    fn survey_sampler(&self, ssharp: &[u32; 4], uses: crate::gpu::native_pass::rres_sampler::SampleUses) -> Option<&'static str> {
+        let _ = (ssharp, uses);
+        None
+    }
+    /// [`ImageStore::unproven_contents`] with whether the first unproven level is so because a writer of it was refused or
+    /// skipped (a cascade: it goes away when that command runs) and not because of the save. Report only.
+    fn unproven_contents_why(&self, base: u64, lo: u32, hi: u32, layers: (u32, u32)) -> Option<(&'static str, u32, bool)> {
+        self.unproven_contents(base, lo, hi, layers).map(|(n, l)| (n, l, false))
     }
     /// The frame-start holes of the target at `base` that are not named yet: its contents at the start of the frame, as
     /// far as the save does not prove them (unproven contents, DCC, depth, HTILE, stencil), each with the surface's
@@ -714,11 +963,14 @@ pub(crate) mod fakes {
 
     /// Keeps every hole in order.
     #[derive(Default)]
-    pub struct HoleList(pub Vec<Hole>);
+    pub struct HoleList(pub Vec<Hole>, pub Vec<Reasons>);
 
     impl HoleSink for HoleList {
         fn hole(&mut self, h: Hole) {
             self.0.push(h);
+        }
+        fn also(&mut self, reasons: Reasons) {
+            self.1.push(reasons);
         }
     }
 

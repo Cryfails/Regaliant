@@ -4,7 +4,7 @@
 
 use super::compute::{GuestRange, Verdict, refusal};
 use super::issue::arena::RangeSet;
-use super::issue::seam::{Arena, Unrun};
+use super::issue::seam::{Arena, BufRef, Recorder, Unrun};
 use rdna::analysis::{Prov, Ptr};
 
 /// Why a dispatch is skipped: the verdict's name, the hole's name, and the address the hole is about.
@@ -55,10 +55,68 @@ pub(super) struct Guest<'a> {
     /// The save tool's number of the submission the dispatch is in (`Arena::submission`), for the page versions the save
     /// holds of a page the CPU rewrote between reads. None: the save gives no numbering.
     pub(super) sub: Option<u32>,
+    /// `--run-all`: a word a skipped command may have written, or the save does not prove, is read from the arena as it
+    /// stands and noted here (address, the name it would have been refused by) instead of being refused. A word a
+    /// recorded dispatch wrote that the CPU view has not been given is still not read (`desc_block_gpu_written`).
+    pub(super) lax: Option<&'a std::cell::RefCell<Vec<(u64, &'static str)>>>,
 }
 
 /// The save hole kind whose pages the save holds versions of (`cpuv-<i>.bin`).
 const REWROTE_KIND: &str = "cpu_rewrote_between_reads";
+
+/// The pages of `r` that carry a save hole, for the replay's per-submission page swap. Some(pages): every hole page of `r`
+/// is named only `cpu_rewrote_between_reads`, lies in the arena, was written by no recorded device work, and the save holds
+/// a version of it for submission `sub`; the pages are (page, version number), none when `r` crosses no hole. None: a hole
+/// page of another kind or with another kind beside it, or one with no version for `sub` (or `sub` unknown): the range
+/// stays a named hole.
+pub(super) fn rewrote_pages(arena: &dyn Arena, written: &[GuestRange], sub: Option<u32>, r: GuestRange) -> Option<Vec<(u64, u32)>> {
+    const PAGE: u64 = 4096;
+    let mut out = Vec::new();
+    let mut page = r.base & !(PAGE - 1);
+    // The whole pages `r` touches carry no hole: nothing to walk (the same answer as the walk, without a lookup per page).
+    let end = r.base.saturating_add(r.len);
+    if arena.save_hole(GuestRange { base: page, len: end.saturating_add(PAGE - 1).saturating_sub(page) & !(PAGE - 1) }).is_none() {
+        return Some(out);
+    }
+    while page < end {
+        let gp = GuestRange { base: page, len: PAGE };
+        if let Some(kind) = arena.save_hole(gp) {
+            if kind != REWROTE_KIND || arena.save_hole_besides(gp, REWROTE_KIND).is_some() {
+                return None;
+            }
+            // A swap would overwrite what device work wrote there.
+            if arena.gpu_written(gp) || written.iter().any(|w| overlaps(*w, gp)) || arena.locate(gp).is_err() {
+                return None;
+            }
+            let (ver, _) = arena.cpu_page(sub?, page)?;
+            out.push((page, ver));
+        }
+        page += PAGE;
+    }
+    Some(out)
+}
+
+/// Records the swaps `rewrote_pages` named: each page whose device version is not the one submission `sub` sees is written
+/// with it (`cp_write`: `vkCmdUpdateBuffer` and its barrier), in the order of the replay's commands, so a reader recorded
+/// earlier read the earlier version. Not inside a rendering instance.
+pub(super) fn swap_pages(arena: &dyn Arena, rec: &mut dyn Recorder, sub: u32, pages: &[(u64, u32)]) -> Result<(), &'static str> {
+    for &(page, ver) in pages {
+        if arena.cpu_on_device(page) == Some(ver) {
+            continue;
+        }
+        let (_, bytes) = arena.cpu_page(sub, page).ok_or("cpu_page_missing")?;
+        let words: Vec<u32> = bytes.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+        let at = arena.locate(GuestRange { base: page, len: 4096 })?;
+        rec.cp_write(BufRef { len: 4096, ..at }, &words)?;
+        arena.set_cpu_on_device(page, ver);
+    }
+    Ok(())
+}
+
+/// Whether recording `pages` would write anything (a page whose device version differs).
+pub(super) fn swaps_needed(arena: &dyn Arena, pages: &[(u64, u32)]) -> bool {
+    pages.iter().any(|&(p, v)| arena.cpu_on_device(p) != Some(v))
+}
 
 pub(super) fn overlaps(a: GuestRange, b: GuestRange) -> bool {
     a.base < b.base + b.len && b.base < a.base + a.len
@@ -87,7 +145,10 @@ impl Guest<'_> {
             }
             // A word a skipped command may have written is not the save's.
             if self.unrun.is_some_and(|u| if self.blanket { u.covers(r) } else { u.covers_known(r) }) {
-                return Err(Why::at(refusal::UNRUN_WRITER_READ, addr));
+                match self.lax {
+                    Some(l) => l.borrow_mut().push((addr, refusal::UNRUN_WRITER_READ)),
+                    None => return Err(Why::at(refusal::UNRUN_WRITER_READ, addr)),
+                }
             }
         }
         // A word a dispatch wrote and the walk read back is the device's, whatever the save says of the frame start.
@@ -98,14 +159,24 @@ impl Guest<'_> {
                 // a refusal) and the save holds a version of the page for this submission.
                 if kind == REWROTE_KIND && self.arena.save_hole_besides(r, REWROTE_KIND).is_none() {
                     if let Some(w) = self.sub.and_then(|s| self.arena.cpu_word(s, addr)) {
+                        self.note_read(addr);
                         return Ok(w);
                     }
                 }
-                return Err(Why::named(refusal::DESC_NOT_PROVEN, kind, addr));
+                match self.lax {
+                    Some(l) => l.borrow_mut().push((addr, super::draw::save_kind_name(kind))),
+                    None => return Err(Why::named(refusal::DESC_NOT_PROVEN, kind, addr)),
+                }
             }
         }
         let mut b = [0u8; 4];
         self.arena.read(r, &mut b).map_err(|n| Why::at(n, addr))?;
+        self.note_read(addr);
+        Ok(u32::from_le_bytes(b))
+    }
+
+    /// The word at `addr` goes on the read log (a decode's reads are checked against what skipped commands wrote).
+    fn note_read(&self, addr: u64) {
         if let Some(log) = self.log {
             let mut log = log.borrow_mut();
             match log.last_mut() {
@@ -113,7 +184,6 @@ impl Guest<'_> {
                 _ => log.push((addr, 4)),
             }
         }
-        Ok(u32::from_le_bytes(b))
     }
 
     pub(super) fn ptr(&self, p: &Ptr, user: &[u32], code_base: u64) -> Result<u64, Why> {

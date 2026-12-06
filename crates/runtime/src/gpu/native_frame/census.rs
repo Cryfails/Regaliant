@@ -222,7 +222,7 @@ pub(super) struct MirrorHost {
 }
 
 impl MirrorHost {
-    fn mirror(&self, a: u64, bytes: &[u8]) {
+    pub(super) fn mirror(&self, a: u64, bytes: &[u8]) {
         if crate::mem::readable(a, bytes.len() as u64) {
             unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), a as *mut u8, bytes.len()) };
         }

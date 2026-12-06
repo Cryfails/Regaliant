@@ -9,7 +9,7 @@
 //! name (`stage_prepare_failed`, detail `ps_input_offset`), never read as a guess.
 
 use super::compute::{self, AgcRegistry, GuestRange, Lookup, ProgramRegistry, content_hash, program_extent, refusal as cs_refusal};
-use super::draw::{Instance, StageIo, StageMem, StagePair, Stages, code_changed, instance_of_header, refusal};
+use super::draw::{CodeStore, Instance, StageIo, StageMem, StagePair, Stages, code_changed, instance_of_header, refusal};
 use super::guest::{Guest, Why};
 use super::issue::seam::{Arena, BufRef, Unrun};
 use super::regs::Regs;
@@ -132,7 +132,7 @@ const PS_BINDING_BASE: u32 = 32;
 
 /// The translator's options for a draw stage that are the engine's own choices, not hardware meanings. The values are
 /// the ones the shared store's pairs were built with (the stage spec's words are in the store key), so they are
-/// constants: `stage-compare` proves them equal to the old core's switches on the saved frames.
+/// constants.
 struct Options {
     /// `Spec::force_dispatcher`, `dispatcher_for_loops`, `dom_nest`: structured control flow with dominator nesting.
     dom_nest: bool,
@@ -242,12 +242,30 @@ fn failed(detail: &'static str) -> Refuse {
     Refuse { name: refusal::STAGE_PREPARE_FAILED, detail }
 }
 
+/// The detail of a `desc_not_proven` refusal: the save hole kind that names the word (a static match over the kinds
+/// of `issue/arena.rs`; any other kind is `other_save_hole`).
+fn not_proven_detail(kind: &str) -> &'static str {
+    match kind {
+        "block_not_snapshotted" => "desc_not_proven:block_not_snapshotted",
+        "gpu_write_not_undone" => "desc_not_proven:gpu_write_not_undone",
+        "cpu_write_during_frame" => "desc_not_proven:cpu_write_during_frame",
+        "gpu_home_not_written_back" => "desc_not_proven:gpu_home_not_written_back",
+        "cpu_start_not_saved" => "desc_not_proven:cpu_start_not_saved",
+        "cpu_version_not_kept" => "desc_not_proven:cpu_version_not_kept",
+        "cpu_rewrote_between_reads" => "desc_not_proven:cpu_rewrote_between_reads",
+        "read_after_cpu_wait" => "desc_not_proven:read_after_cpu_wait",
+        "cpu_write_after_frame" => "desc_not_proven:cpu_write_after_frame",
+        "cpu_write_unseen" => "desc_not_proven:cpu_write_unseen",
+        _ => "desc_not_proven:other_save_hole",
+    }
+}
+
 /// A read the arena refused: a word the save does not prove is refused (`stage_prepare_failed`, detail
 /// `desc_not_proven`: the old preparation read the process's memory whatever the save proved of it), any other cause is a stage that did not
 /// prepare.
 fn refused(w: Why) -> Refuse {
     if w.verdict == cs_refusal::DESC_NOT_PROVEN {
-        failed(cs_refusal::DESC_NOT_PROVEN)
+        failed(not_proven_detail(&w.hole))
     } else if w.verdict == cs_refusal::DESC_UNRESOLVED {
         failed("resource_dword_unresolvable")
     } else {
@@ -417,6 +435,8 @@ struct MemoKey {
     user_base: u16,
     addr: u64,
     user: [u32; 32],
+    /// The submission the draw is in: a page the CPU rewrote reads as that submission's version (a replay; None live).
+    sub: Option<u32>,
 }
 
 /// The answer for a key, with the arena stamp it was made at and every range it tried. It stands while no page of
@@ -549,6 +569,10 @@ pub struct NativeStages {
     log: RefCell<Vec<(u64, u64)>>,
     /// The unrun book a draw's reads are not asked (`Guest::log`); the lane checks the logged ranges itself.
     none: Unrun,
+    /// `--run-all`: a word the save does not prove is read as the arena holds it (the lane names the taint from the ranges
+    /// `reads` lists, `Guest::lax`); the scratch is where the guest notes them.
+    run_all: bool,
+    lax_scratch: RefCell<Vec<(u64, &'static str)>>,
     /// The detail of the last refusal.
     pub last_error: Option<&'static str>,
 }
@@ -581,6 +605,8 @@ impl NativeStages {
             memo: HashMap::new(),
             log: RefCell::new(Vec::new()),
             none: Unrun::default(),
+            run_all: false,
+            lax_scratch: RefCell::new(Vec::new()),
             last_error: None,
         }
     }
@@ -811,7 +837,7 @@ impl NativeStages {
     /// everything they are a function of ([`MemoKey`]) while no page of the ranges the earlier decode tried changed since
     /// (the arena's own stamps; an arena with none is read every time). The reads go through [`Guest`] as before, logged.
     fn facts(&mut self, mem: &StageMem<'_>, code: &Code, planned: &Planned, user: &[u32; 32], addr: u64, counts: (u16, u16)) -> Result<Arc<Facts>, Refuse> {
-        let key = MemoKey { code: code.hash, user_sgprs: counts.0, user_base: counts.1, addr, user: *user };
+        let key = MemoKey { code: code.hash, user_sgprs: counts.0, user_base: counts.1, addr, user: *user, sub: mem.sub };
         if let Some(m) = self.memo.get(&key) {
             if mem.arena.unchanged_since(&m.tried, m.stamp) {
                 return m.out.clone();
@@ -822,7 +848,7 @@ impl NativeStages {
         let tried = Tried::new(mem.arena);
         self.log.borrow_mut().clear();
         let out = (|| -> Result<Arc<Facts>, Refuse> {
-            let guest = Guest { arena: &tried, written: &[], stale: &Default::default(), unrun: Some(&self.none), blanket: false, log: Some(&self.log), sub: None };
+            let guest = Guest { arena: &tried, written: &[], stale: &Default::default(), unrun: Some(&self.none), blanket: false, log: Some(&self.log), sub: mem.sub, lax: self.run_all.then_some(&self.lax_scratch) };
             let (spec_resources, resources) = self.resolve(&guest, planned, user, addr)?;
             let sgpr = Self::sgpr_block(&guest, &planned.plan, user, addr);
             let reads = std::mem::take(&mut *self.log.borrow_mut());
@@ -907,11 +933,13 @@ impl NativeStages {
                         for (j, dw) in d.iter_mut().enumerate() {
                             match guest.word(a + 4 * j as u64) {
                                 Ok(v) => *dw = v,
-                                Err(why) if why.verdict == cs_refusal::DESC_NOT_PROVEN => return Err(refused(why)),
-                                Err(_) => {
+                                // Only the end of the memory a probing scan (no extent known) walks past is an entry that is
+                                // not usable; every other word error (not proven, written by the GPU) is a named refusal.
+                                Err(why) if stop && why.verdict == super::issue::seam::hole::ARENA_GAP => {
                                     ok = false;
                                     break;
                                 }
+                                Err(why) => return Err(refused(why)),
                             }
                         }
                         let t = Tsharp::decode(&d);
@@ -961,15 +989,11 @@ impl NativeStages {
         for l in &plan.loads {
             let start = data.len();
             data.resize(start + l.dwords as usize, 0);
-            // A load whose pointer chain does not resolve stays zero (the shader never reads what its own pointer
-            // did not name); a word the save does not prove is refused.
-            let Ok(base) = guest.ptr(&l.ptr, user, addr) else { continue };
+            // A load whose pointer chain does not resolve, or a word the arena does not give (not proven, a gap, written
+            // by the GPU), is a named refusal: data the game never wrote is never used as if it did.
+            let base = guest.ptr(&l.ptr, user, addr).map_err(refused)?;
             for k in 0..l.dwords as usize {
-                match guest.word(base + u64::from(l.offset) + 4 * k as u64) {
-                    Ok(v) => data[start + k] = v,
-                    Err(why) if why.verdict == cs_refusal::DESC_NOT_PROVEN => return Err(refused(why)),
-                    Err(_) => {}
-                }
+                data[start + k] = guest.word(base + u64::from(l.offset) + 4 * k as u64).map_err(refused)?;
             }
         }
         data.resize(translate::sgpr_data_dwords(plan) as usize, 0);
@@ -991,6 +1015,7 @@ impl NativeStages {
 
     /// Prepares the draw's stages (`Stages::prepare`), with the cause of a refusal in `last_error`.
     pub fn prepare_stages(&mut self, regs: &Regs, mem: &StageMem<'_>) -> Result<(StagePair, Option<NativeStage>, Option<NativeStage>), &'static str> {
+        self.last_error = None;
         let vs_addr = program_addr(sh(regs, ES_PGM_LO), sh(regs, ES_PGM_HI));
         let ps_addr = program_addr(sh(regs, PS_PGM_LO), sh(regs, PS_PGM_HI));
         let (instance, vs_header) = self.book.register(vs_addr);
@@ -1031,6 +1056,45 @@ impl NativeStages {
 impl Stages for NativeStages {
     fn prepare(&mut self, regs: &Regs, mem: &StageMem<'_>) -> Result<StagePair, &'static str> {
         self.prepare_stages(regs, mem).map(|(pair, ..)| pair)
+    }
+
+    fn last_refusal(&self) -> Option<&'static str> {
+        self.last_error
+    }
+
+    fn set_run_all(&mut self, on: bool) {
+        self.run_all = on;
+    }
+
+    fn code_only(&mut self, regs: &Regs, mem: &StageMem<'_>) -> Result<Vec<CodeStore>, &'static str> {
+        let vs_addr = program_addr(sh(regs, ES_PGM_LO), sh(regs, ES_PGM_HI));
+        let ps_addr = program_addr(sh(regs, PS_PGM_LO), sh(regs, PS_PGM_HI));
+        // The vertex stage's user data and counts as `vertex_spec` and `pixel_spec` take them.
+        let mut stages = vec![(vs_addr, user_count(sh(regs, GS_RSRC2)), NGG_USER_BASE, GS_USER_DATA)];
+        if ps_addr != 0 {
+            stages.push((ps_addr, user_count(sh(regs, PS_RSRC2)), 0, PS_USER_DATA));
+        }
+        let mut stores = Vec::new();
+        for (addr, user_sgprs, user_base, user_data) in stages {
+            let code = self.program(mem, addr).map_err(|r| r.detail)?;
+            // Code that jumps or calls through a register, or branches out of what was read, runs code not read here:
+            // what that code writes is not known.
+            if !closed_prefix(&code.insts) {
+                return Err("stage_code_leaves");
+            }
+            if let Some(why) = rdna::analysis::unbounded_store(&code.insts) {
+                return Err(why);
+            }
+            if !rdna::analysis::has_store(&code.insts) {
+                continue;
+            }
+            let planned = self.plan(&code, user_sgprs, user_base).map_err(|r| r.detail)?;
+            let user: [u32; 32] = std::array::from_fn(|i| sh(regs, user_data + i as u32));
+            for res in planned.plan.resources.iter().filter(|r| r.written) {
+                stores.push(CodeStore { kind: res.kind, dwords: res.dwords.clone(), user, code_base: addr });
+            }
+        }
+        Ok(stores)
     }
 
     fn begin_frame(&mut self) {
@@ -1144,11 +1208,15 @@ mod tests {
         stamped: bool,
         reads: Cell<u32>,
         refused: Cell<Option<(u64, u64)>>,
+        /// A range outside every saved block (`arena_gap`).
+        gap: Cell<Option<(u64, u64)>>,
+        /// A save hole kind over the table's words (TABLE..TABLE+0x20).
+        hole: Cell<Option<&'static str>>,
     }
 
     impl Mem {
         fn new(stamped: bool) -> Mem {
-            let m = Mem { bytes: RefCell::new(vec![0; 0x4000]), vers: PageVersions::default(), stamped, reads: Cell::new(0), refused: Cell::new(None) };
+            let m = Mem { bytes: RefCell::new(vec![0; 0x4000]), vers: PageVersions::default(), stamped, reads: Cell::new(0), refused: Cell::new(None), gap: Cell::new(None), hole: Cell::new(None) };
             m.put(PROGRAM, &READER);
             m.put(TABLE, &vsharp(BUFFER, 64));
             m.put(TABLE + 0x10, &[0x1234]);
@@ -1182,14 +1250,25 @@ mod tests {
         fn read(&self, r: GuestRange, out: &mut [u8]) -> Result<(), &'static str> {
             self.reads.set(self.reads.get() + 1);
             let off = r.base.checked_sub(MEM).filter(|o| o + r.len <= 0x4000).ok_or("arena_gap")? as usize;
+            if self.gap.get().is_some_and(|(a, l)| a < r.base + r.len && r.base < a + l) {
+                return Err("arena_gap");
+            }
             if self.refused.get().is_some_and(|(a, l)| a < r.base + r.len && r.base < a + l) {
                 return Err("desc_block_gpu_written");
             }
             out.copy_from_slice(&self.bytes.borrow()[off..off + r.len as usize]);
             Ok(())
         }
-        fn save_hole(&self, _: GuestRange) -> Option<&str> {
-            None
+        fn save_hole(&self, r: GuestRange) -> Option<&str> {
+            self.hole.get().filter(|_| r.base < TABLE + 0x20 && TABLE < r.base + r.len)
+        }
+        fn save_hole_besides(&self, r: GuestRange, kind: &str) -> Option<&str> {
+            self.save_hole(r).filter(|k| *k != kind)
+        }
+        fn cpu_word(&self, sub: u32, addr: u64) -> Option<u32> {
+            // The version submission 7 sees is the bytes the test holds.
+            let o = addr.checked_sub(MEM).filter(|o| o + 4 <= 0x4000)? as usize;
+            (sub == 7).then(|| u32::from_le_bytes(self.bytes.borrow()[o..o + 4].try_into().unwrap()))
         }
         fn content_stamp(&self) -> Option<u64> {
             self.stamped.then(|| self.vers.stamp())
@@ -1234,7 +1313,7 @@ mod tests {
     }
 
     fn decode(lane: &mut NativeStages, mem: &Mem, regs: &Regs) -> Result<NativeStage, &'static str> {
-        match lane.prepare_stages(regs, &StageMem { arena: mem, images: &NoImages }) {
+        match lane.prepare_stages(regs, &StageMem { arena: mem, images: &NoImages, sub: None }) {
             Ok((_, vs, _)) => Ok(vs.expect("a vertex stage")),
             Err(n) => Err(lane.last_error.unwrap_or(n)),
         }
@@ -1262,8 +1341,80 @@ mod tests {
         assert_eq!(facts_of(&first), facts_of(&fresh));
         // (The start-instance form of the same stage shares the memo.)
         let reads = mem.reads.get();
-        warm.indirect_vertex(&regs, &StageMem { arena: &mem, images: &NoImages }, PROGRAM, 3).unwrap();
+        warm.indirect_vertex(&regs, &StageMem { arena: &mem, images: &NoImages, sub: None }, PROGRAM, 3).unwrap();
         assert_eq!(mem.reads.get(), reads);
+    }
+
+    /// An arena whose table page the CPU rewrote between reads: the save holds version A for submissions 2 to 4 and B for 5 to 6.
+    struct Rewrote<'a> {
+        mem: &'a Mem,
+        holes: Vec<(String, u64)>,
+        vers: Vec<crate::gpu::native_frame::savefmt::CpuVer>,
+    }
+
+    impl Arena for Rewrote<'_> {
+        fn locate(&self, r: GuestRange) -> Result<crate::gpu::native_frame::issue::seam::BufRef, &'static str> {
+            self.mem.locate(r)
+        }
+        fn read(&self, r: GuestRange, out: &mut [u8]) -> Result<(), &'static str> {
+            self.mem.read(r, out)
+        }
+        fn save_hole(&self, r: GuestRange) -> Option<&str> {
+            crate::gpu::native_frame::issue::arena::save_hole_of(&self.holes, r)
+        }
+        fn save_hole_besides(&self, r: GuestRange, kind: &str) -> Option<&str> {
+            crate::gpu::native_frame::issue::arena::save_hole_besides_of(&self.holes, r, kind)
+        }
+        fn cpu_word(&self, sub: u32, addr: u64) -> Option<u32> {
+            crate::gpu::native_frame::issue::arena::cpu_word_of(&self.vers, sub, addr)
+        }
+        fn content_stamp(&self) -> Option<u64> {
+            self.mem.content_stamp()
+        }
+        fn unchanged_since(&self, ranges: &[(u64, u64)], stamp: u64) -> bool {
+            self.mem.unchanged_since(ranges, stamp)
+        }
+    }
+
+    fn table_version(first_sub: u32, last_sub: u32, buffer: u64, data: u32) -> crate::gpu::native_frame::savefmt::CpuVer {
+        let mut bytes = vec![0u8; 4096];
+        for (i, w) in vsharp(buffer, 64).iter().enumerate() {
+            bytes[4 * i..4 * i + 4].copy_from_slice(&w.to_le_bytes());
+        }
+        bytes[0x10..0x14].copy_from_slice(&data.to_le_bytes());
+        crate::gpu::native_frame::savefmt::CpuVer { page: TABLE, first_sub, last_sub, bytes }
+    }
+
+    /// Where the change matters: a page the CPU rewrote reads as the version of the draw's submission, and the memo does
+    /// not answer one submission with another's. Must stay refused: no version for the submission, no submission, and
+    /// another hole on the page.
+    #[test]
+    fn a_rewritten_page_decodes_as_its_submissions_version_and_the_memo_does_not_cross() {
+        let (mem, registry) = (Mem::new(true), Arc::new(registered()));
+        // (The frame-start bytes in `mem` are another descriptor: the decode must not take them.)
+        let rewrote = "cpu_rewrote_between_reads".to_string();
+        let mut arena = Rewrote { mem: &mem, holes: vec![(rewrote.clone(), TABLE)], vers: vec![table_version(2, 4, BUFFER + 0x400, 0xAAAA), table_version(5, 6, BUFFER + 0x800, 0xBBBB)] };
+        let regs = draw_regs(TABLE);
+        let at = |arena: &Rewrote, lane: &mut NativeStages, sub: Option<u32>| match lane.prepare_stages(&regs, &StageMem { arena, images: &NoImages, sub }) {
+            Ok((_, vs, _)) => Ok(vs.expect("a vertex stage")),
+            Err(n) => Err(lane.last_error.unwrap_or(n)),
+        };
+        let mut warm = lane(&registry);
+        let a = at(&arena, &mut warm, Some(2)).expect("version A");
+        let b = at(&arena, &mut warm, Some(5)).expect("version B");
+        assert_ne!(facts_of(&a).2, facts_of(&b).2, "each submission is decoded on its own version");
+        assert_ne!(facts_of(&a).4, facts_of(&b).4);
+        // A hit for the same submission, and the same as a fresh decode.
+        let a2 = at(&arena, &mut warm, Some(4)).unwrap();
+        assert_eq!(facts_of(&a2).2, facts_of(&a).2);
+        let fresh = at(&arena, &mut lane(&registry), Some(5)).unwrap();
+        assert_eq!(facts_of(&fresh), facts_of(&b));
+        // No version for the submission, no submission number: refused by name, whatever the memo holds.
+        assert!(at(&arena, &mut warm, Some(9)).is_err());
+        assert!(at(&arena, &mut warm, None).is_err());
+        // Another hole on the page: never lifted by the versions.
+        arena.holes.push(("read_after_cpu_wait".to_string(), TABLE));
+        assert!(at(&arena, &mut lane(&registry), Some(2)).is_err());
     }
 
     /// A changed user register, a rewritten descriptor word and a rewritten data word each miss.
@@ -1296,6 +1447,33 @@ mod tests {
         assert_eq!(facts_of(&d), facts_of(&e));
     }
 
+    fn decode_sub(lane: &mut NativeStages, mem: &Mem, regs: &Regs, sub: Option<u32>) -> Result<NativeStage, &'static str> {
+        match lane.prepare_stages(regs, &StageMem { arena: mem, images: &NoImages, sub }) {
+            Ok((_, vs, _)) => Ok(vs.expect("a vertex stage")),
+            Err(n) => Err(lane.last_error.unwrap_or(n)),
+        }
+    }
+
+    /// Where the change matters: a word on a rewritten page decodes to its submission's version; without a version, or
+    /// with another hole kind on it, it is a named refusal; the memo does not answer across submissions.
+    #[test]
+    fn a_rewritten_page_decodes_to_the_submissions_version() {
+        let (mem, registry) = (Mem::new(true), Arc::new(registered()));
+        let regs = draw_regs(TABLE);
+        mem.hole.set(Some("cpu_rewrote_between_reads"));
+        let mut warm = lane(&registry);
+        assert_eq!(decode_sub(&mut warm, &mem, &regs, None).err(), Some("desc_not_proven:cpu_rewrote_between_reads"));
+        let a = decode_sub(&mut warm, &mem, &regs, Some(7)).expect("the version of submission 7 decodes");
+        // Another submission, with no version of the page: refused again, not the memoed answer.
+        assert_eq!(decode_sub(&mut warm, &mem, &regs, Some(8)).err(), Some("desc_not_proven:cpu_rewrote_between_reads"));
+        // No hole at all: the same decode.
+        mem.hole.set(None);
+        assert_eq!(facts_of(&a), facts_of(&decode_sub(&mut lane(&registry), &mem, &regs, None).unwrap()));
+        // Another kind on the page stays refused, whatever version exists.
+        mem.hole.set(Some("read_after_cpu_wait"));
+        assert_eq!(decode_sub(&mut lane(&registry), &mem, &regs, Some(7)).err(), Some("desc_not_proven:read_after_cpu_wait"));
+    }
+
     /// A program the frame rewrites does not hit its old entry: its words are read again, and a write the registry's size
     /// or the word's page names is seen.
     #[test]
@@ -1326,6 +1504,47 @@ mod tests {
         let b = decode(&mut warm, &mem, &regs).unwrap();
         assert!(mem.reads.get() > reads, "the descriptors are read again");
         assert_eq!(facts_of(&a), facts_of(&b));
+    }
+
+    /// The offsets in the SGPR block of the reader's two scalar loads: the V# (four dwords) and `s_load_dword s8, s[8:9], 0x10`.
+    fn load_at(s: &NativeStage) -> (usize, usize) {
+        let at = translate::load_offsets(&s.tr.plan);
+        let one = s.tr.plan.loads.iter().position(|l| l.dwords == 1).expect("the one-dword load");
+        let four = s.tr.plan.loads.iter().position(|l| l.dwords == 4).expect("the four-dword load");
+        (at[four] as usize, at[one] as usize)
+    }
+
+    /// Where the change matters: a scalar load word the arena gives as a gap or as written by the GPU is a named
+    /// refusal of the stage (and the draw), never a zero in the block; every refusal leaves nothing recorded.
+    #[test]
+    fn a_scalar_load_word_that_is_a_gap_or_gpu_written_is_refused_by_name() {
+        let registry = Arc::new(registered());
+        for (name, set) in [("arena_gap", 0), ("desc_block_gpu_written", 1)] {
+            let mem = Mem::new(true);
+            // (The descriptor words, TABLE..TABLE+0x10, stay readable: only the loaded word is the hole.)
+            if set == 0 { mem.gap.set(Some((TABLE + 0x10, 4))); mem.vers.changed(TABLE + 0x10, TABLE + 0x14) } else { mem.refuse(Some((TABLE + 0x10, 4))) }
+            let mut lane = lane(&registry);
+            assert_eq!(decode(&mut lane, &mem, &draw_regs(TABLE)).err(), Some(name), "{name}");
+            assert_eq!(lane.last_error, Some(name), "{name}");
+            // The same draw with the word readable again prepares.
+            if set == 0 { mem.gap.set(None); mem.vers.changed(TABLE + 0x10, TABLE + 0x14) } else { mem.refuse(None) }
+            assert!(decode(&mut lane, &mem, &draw_regs(TABLE)).is_ok(), "{name} readable");
+        }
+    }
+
+    /// Where it must change nothing: a block made of proven words only holds the user data, the loaded word and the
+    /// code address, as before.
+    #[test]
+    fn a_block_of_proven_words_is_the_same_data() {
+        let (mem, registry) = (Mem::new(true), Arc::new(registered()));
+        let s = decode(&mut lane(&registry), &mem, &draw_regs(TABLE)).unwrap();
+        let (four, one) = load_at(&s);
+        assert_eq!(s.sgpr_data[one], 0x1234);
+        assert_eq!(s.sgpr_data[four..four + 4], vsharp(BUFFER, 64));
+        assert_eq!(s.sgpr_data[..2], [TABLE as u32, (TABLE >> 32) as u32]);
+        let cb = translate::code_base_offset(&s.tr.plan) as usize;
+        assert_eq!(s.sgpr_data[cb..cb + 2], [PROGRAM as u32, (PROGRAM >> 32) as u32]);
+        assert_eq!(s.sgpr_data.len(), translate::sgpr_data_dwords(&s.tr.plan) as usize);
     }
 
     /// A refusal is kept with the ranges it tried, the refused read's included: the same answer without reading, and

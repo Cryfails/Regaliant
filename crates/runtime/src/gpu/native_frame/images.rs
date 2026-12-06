@@ -2630,6 +2630,8 @@ impl NativeImages {
     fn after_meta_clear(&mut self, base: u64) {
         let Some(e) = self.surfaces.get_mut(&base) else { return };
         e.filled = (0, e.levels.saturating_sub(1));
+        // The clear wrote every byte of the image: what another shape's writer left under it is gone.
+        e.pending.retain(|n| n != hole::IMAGE_CONTENTS_UNPROVEN);
         e.created_holes = !e.pending.is_empty();
         e.incomplete = false;
         let (range, levels, layers) = (e.range, e.levels, e.layers);

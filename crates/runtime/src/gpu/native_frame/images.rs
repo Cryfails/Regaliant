@@ -1130,6 +1130,10 @@ impl ImageStore for NativeImages {
         self.ledger.record(base);
     }
 
+    fn start_holes(&self, base: u64) -> Vec<Hole> {
+        NativeImages::start_holes(self, base)
+    }
+
     fn refused_write(&mut self, base: u64) {
         self.ledger.attempt(base);
     }

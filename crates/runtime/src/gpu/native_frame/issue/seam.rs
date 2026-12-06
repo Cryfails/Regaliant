@@ -241,6 +241,13 @@ pub trait ImageStore {
     fn refused_write(&mut self, base: u64) {
         let _ = base;
     }
+    /// The frame-start holes of the target at `base` that are not named yet: its contents at the start of the frame, as
+    /// far as the save does not prove them (unproven contents, DCC, depth, HTILE, stencil), each with the surface's
+    /// whole area. A draw that reads the target's old contents names them. None by default.
+    fn start_holes(&self, base: u64) -> Vec<Hole> {
+        let _ = base;
+        Vec::new()
+    }
     /// One line on what the store did with surfaces of earlier frames in this frame (for the frame's text); None by default.
     fn carry_note(&self) -> Option<String> {
         None

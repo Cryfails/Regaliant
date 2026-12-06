@@ -113,6 +113,8 @@ struct Imgs {
     fail_texture: Option<&'static str>,
     /// What the lane told the store about writes: ("written" | "refused", base).
     writes: Vec<(&'static str, u64)>,
+    /// The frame-start holes of targets: (base, name).
+    start: Vec<(u64, &'static str)>,
 }
 
 fn surface(base: u64, format: vk::Format, aspect: vk::ImageAspectFlags) -> Surface {
@@ -159,6 +161,10 @@ impl seam::ImageStore for Imgs {
     }
     fn refused_write(&mut self, base: u64) {
         self.writes.push(("refused", base));
+    }
+    fn start_holes(&self, base: u64) -> Vec<Hole> {
+        let area = Some(Area { surface: base, x: 0, y: 0, w: 3840, h: 2160 });
+        self.start.iter().filter(|(b, _)| *b == base).map(|(b, n)| Hole { name: n.to_string(), addr: *b, at: None, area }).collect()
     }
 }
 
@@ -218,7 +224,7 @@ fn rig() -> Rig {
         arena: OneRun { base: 0x10_0000, bytes: vec![0; 0x4000], save_holes: Vec::new() },
         rec: Rec { cb, log: log.clone() },
         holes: HoleList::default(),
-        imgs: Imgs { log, fail_texture: None, writes: Vec::new() },
+        imgs: Imgs { log, fail_texture: None, writes: Vec::new(), start: Vec::new() },
         store: Store(Ok(program(vec![], true))),
     }
 }
@@ -930,4 +936,289 @@ fn an_export_class_the_target_does_not_have_is_refused_by_name() {
 #[allow(dead_code)]
 fn _uses(_: &dyn HoleSink, _: &dyn Fn(&str) -> &'static str) {
     let _ = cs_refusal::STORE_MISS;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Frame-start holes of a target: named when a draw reads the target's old contents
+// ---------------------------------------------------------------------------------------------
+
+/// Colour 0 blends with the usual alpha equation.
+fn blend_on(r: &mut Regs) {
+    // COLOR_SRCBLEND 4 (src alpha), COLOR_COMB_FCN 0 (add), COLOR_DESTBLEND 5 (one minus src alpha); bit 30 enables.
+    set(r, 0x28780, 4 | (5 << 8) | (1 << 30));
+}
+
+fn start_names(r: &Rig, base: u64) -> Vec<String> {
+    r.holes.0.iter().filter(|h| h.addr == base && h.at.is_none()).map(|h| h.name.clone()).collect()
+}
+
+#[test]
+fn a_blending_draw_names_the_start_holes_of_its_target_and_is_refused() {
+    let base = 0x10d0980000;
+    let mut r = rig();
+    script_textured(&mut r, 0x1000, 0x10_0100);
+    r.imgs.start = vec![(base, "read_before_write"), (base, "target_dcc")];
+    let mut regs = regs_with(base);
+    blend_on(&mut regs);
+    assert_eq!(r.auto(&regs), Verdict::Skip(refusal::TARGET_READ));
+    // Each start hole is named with the surface's whole area, and the draw's own hole is there too.
+    assert_eq!(start_names(&r, base), ["read_before_write", "target_dcc"]);
+    assert!(r.holes.0.iter().any(|h| h.name == hole::READ_BEFORE_WRITE && h.at.is_some()));
+    assert_eq!(r.holes.0.iter().find(|h| h.name == "target_dcc").unwrap().area, Some(Area { surface: base, x: 0, y: 0, w: 3840, h: 2160 }));
+    // Nothing was recorded for it, and the target is named as a refused write.
+    assert_eq!(r.imgs.writes, [("refused", base)]);
+    assert_eq!(count(&r.take(), "draw "), 0);
+}
+
+#[test]
+fn a_draw_that_overwrites_its_target_names_nothing_and_a_partial_write_mask_reads() {
+    let base = 0x10d0980000;
+    let mut r = rig();
+    script_textured(&mut r, 0x1000, 0x10_0100);
+    r.imgs.start = vec![(base, "read_before_write")];
+    // Blend off, every channel of RG16F written: the old contents are not read.
+    assert_eq!(r.auto(&regs_with(base)), Verdict::Done);
+    assert!(r.holes.0.is_empty());
+    // Only red written: green keeps the old value, which is read.
+    let mut r = rig();
+    script_textured(&mut r, 0x1000, 0x10_0100);
+    r.imgs.start = vec![(base, "read_before_write")];
+    let mut regs = regs_with(base);
+    set(&mut regs, 0x28238, 0x1);
+    assert_eq!(r.auto(&regs), Verdict::Skip(refusal::TARGET_READ));
+    assert_eq!(start_names(&r, base), ["read_before_write"]);
+    // A target with no start holes (proven contents): a reading draw is not refused.
+    let mut r = rig();
+    script_textured(&mut r, 0x1000, 0x10_0100);
+    let mut regs = regs_with(base);
+    blend_on(&mut regs);
+    assert_eq!(r.auto(&regs), Verdict::Done);
+    assert!(r.holes.0.is_empty());
+}
+
+#[test]
+fn a_reading_draw_inside_what_an_earlier_draw_overwrote_is_not_refused() {
+    let base = 0x10d0980000;
+    let mut r = rig();
+    script_textured(&mut r, 0x1000, 0x10_0100);
+    r.imgs.start = vec![(base, "read_before_write")];
+    // The first draw overwrites the whole target (scissor: the viewport), the second blends inside it.
+    assert_eq!(r.auto(&regs_with(base)), Verdict::Done);
+    let mut regs = regs_with(base);
+    blend_on(&mut regs);
+    set(&mut regs, 0x28204, (50 << 16) | 100);
+    set(&mut regs, 0x28208, (90 << 16) | 300);
+    assert_eq!(r.auto(&regs), Verdict::Done);
+    assert!(r.holes.0.is_empty());
+    // Another slice of the surface (the view word differs) was not overwritten: refused.
+    let mut regs = regs_with(base);
+    blend_on(&mut regs);
+    set(&mut regs, 0x28C6C, 1 << 13 | 1);
+    assert_eq!(r.auto(&regs), Verdict::Skip(refusal::TARGET_READ));
+}
+
+#[test]
+fn an_earlier_overwrite_of_a_smaller_scissor_does_not_cover() {
+    let base = 0x10d0980000;
+    // The first draw overwrote x 0..100, y 0..100 only: a blend over the whole target is refused.
+    let mut r = rig();
+    script_textured(&mut r, 0x1000, 0x10_0100);
+    r.imgs.start = vec![(base, "read_before_write")];
+    let mut regs = regs_with(base);
+    set(&mut regs, 0x28204, 0);
+    set(&mut regs, 0x28208, (100 << 16) | 100);
+    assert_eq!(r.auto(&regs), Verdict::Done);
+    let mut regs = regs_with(base);
+    blend_on(&mut regs);
+    assert_eq!(r.auto(&regs), Verdict::Skip(refusal::TARGET_READ));
+    // The same blend inside that scissor is covered.
+    let mut regs = regs_with(base);
+    blend_on(&mut regs);
+    set(&mut regs, 0x28204, (10 << 16) | 10);
+    set(&mut regs, 0x28208, (20 << 16) | 20);
+    assert_eq!(r.auto(&regs), Verdict::Done);
+}
+
+#[test]
+fn the_frame_start_clears_what_was_overwritten_and_named() {
+    let base = 0x10d0980000;
+    let mut r = rig();
+    script_textured(&mut r, 0x1000, 0x10_0100);
+    r.imgs.start = vec![(base, "read_before_write")];
+    let mut regs = regs_with(base);
+    blend_on(&mut regs);
+    assert_eq!(r.auto(&regs), Verdict::Skip(refusal::TARGET_READ));
+    assert_eq!(r.auto(&regs), Verdict::Skip(refusal::TARGET_READ));
+    // The surface's start hole is named once in the frame, though two draws were refused.
+    assert_eq!(start_names(&r, base), ["read_before_write"]);
+    r.lane.begin_frame();
+    assert_eq!(r.auto(&regs), Verdict::Skip(refusal::TARGET_READ));
+    assert_eq!(start_names(&r, base), ["read_before_write", "read_before_write"]);
+    // An overwrite recorded before the frame start no longer covers.
+    r.lane.begin_frame();
+    r.holes.0.clear();
+    assert_eq!(r.auto(&regs_with(base)), Verdict::Done);
+    r.lane.begin_frame();
+    assert_eq!(r.auto(&regs), Verdict::Skip(refusal::TARGET_READ));
+}
+
+/// D32 at 0x1102590000 (with the stencil plane bound when `stencil`), 3840x2160, over the colour draw of `regs_with`.
+fn depth_regs(base: u64, stencil: bool) -> Regs {
+    let mut r = regs_with(0x10d0980000);
+    set(&mut r, 0x28040, 3);
+    set(&mut r, 0x28044, stencil as u32);
+    set(&mut r, 0x2801C, ((2160 - 1) << 16) | (3840 - 1));
+    set(&mut r, 0x28048, (base >> 8) as u32);
+    set(&mut r, 0x28068, (base >> 40) as u32);
+    r
+}
+
+/// DB_DEPTH_CONTROL: depth test and write (bits 1 and 2) with compare `zfunc` (bits 4 to 6).
+fn zctl(zfunc: u32) -> u32 {
+    2 | 4 | (zfunc << 4)
+}
+
+#[test]
+fn a_depth_test_reads_the_depth_plane_and_names_its_holes_but_not_the_stencil_plane() {
+    let (cbase, dbase) = (0x10d0980000, 0x1102590000);
+    let mut r = rig();
+    script_textured(&mut r, 0x1000, 0x10_0100);
+    r.imgs.start = vec![(dbase, "target_depth"), (dbase, "target_htile"), (dbase, "target_stencil")];
+    let mut regs = depth_regs(dbase, true);
+    set(&mut regs, 0x28800, zctl(1));
+    assert_eq!(r.auto(&regs), Verdict::Skip(refusal::TARGET_READ));
+    assert_eq!(start_names(&r, dbase), ["target_depth", "target_htile"]);
+    // The colour target has no holes: it names nothing.
+    assert!(start_names(&r, cbase).is_empty());
+}
+
+#[test]
+fn a_depth_write_under_always_overwrites_the_depth_plane_and_covers_a_later_test() {
+    let dbase = 0x1102590000;
+    let mut r = rig();
+    script_textured(&mut r, 0x1000, 0x10_0100);
+    r.imgs.start = vec![(dbase, "target_depth"), (dbase, "target_htile")];
+    // ALWAYS passes whatever the buffer holds: no read, nothing named.
+    let mut regs = depth_regs(dbase, false);
+    set(&mut regs, 0x28800, zctl(7));
+    assert_eq!(r.auto(&regs), Verdict::Done);
+    assert!(r.holes.0.is_empty());
+    // A LESS test over the plane it overwrote is not refused; a depth bounds test is a read of the same plane.
+    let mut regs = depth_regs(dbase, false);
+    set(&mut regs, 0x28800, zctl(1));
+    assert_eq!(r.auto(&regs), Verdict::Done);
+    // Another view (slice) of the depth surface: refused.
+    let mut regs = depth_regs(dbase, false);
+    set(&mut regs, 0x28800, zctl(1));
+    set(&mut regs, 0x28008, (1 << 13) | 1);
+    assert_eq!(r.auto(&regs), Verdict::Skip(refusal::TARGET_READ));
+    // Depth bounds on with ALWAYS: the stored depth is compared, a read, on a surface nothing overwrote.
+    let mut r = rig();
+    script_textured(&mut r, 0x1000, 0x10_0100);
+    r.imgs.start = vec![(dbase, "target_depth")];
+    let mut regs = depth_regs(dbase, false);
+    set(&mut regs, 0x28800, zctl(7) | (1 << 3));
+    assert_eq!(r.auto(&regs), Verdict::Skip(refusal::TARGET_READ));
+}
+
+#[test]
+fn a_stencil_test_reads_the_stencil_plane_unless_every_operation_writes_a_value_of_its_own() {
+    let dbase = 0x1102590000;
+    // Stencil on (bit 0), depth off, compare ALWAYS (STENCILFUNC bits 8 to 10), write mask 0xFF (STENCILREFMASK 23:16).
+    let regs_of = |ops: u32, mask: u32| {
+        let mut regs = depth_regs(dbase, true);
+        set(&mut regs, 0x28800, 1 | (7 << 8));
+        set(&mut regs, 0x2842C, ops);
+        set(&mut regs, 0x28430, mask << 16);
+        regs
+    };
+    let start = vec![(dbase, "target_stencil"), (dbase, "target_depth"), (dbase, "target_htile")];
+    // REPLACE (3) on fail, pass and depth fail: the old stencil is not read.
+    let mut r = rig();
+    script_textured(&mut r, 0x1000, 0x10_0100);
+    r.imgs.start = start.clone();
+    assert_eq!(r.auto(&regs_of(0x333, 0xFF)), Verdict::Done);
+    assert!(r.holes.0.is_empty());
+    // A write mask of less than eight bits keeps old bits: read; the depth plane is not.
+    let mut r = rig();
+    script_textured(&mut r, 0x1000, 0x10_0100);
+    r.imgs.start = start.clone();
+    assert_eq!(r.auto(&regs_of(0x333, 0x0F)), Verdict::Skip(refusal::TARGET_READ));
+    assert_eq!(start_names(&r, dbase), ["target_stencil", "target_htile"]);
+    // INVERT (7) on pass reads the old value, whatever the mask.
+    let mut r = rig();
+    script_textured(&mut r, 0x1000, 0x10_0100);
+    r.imgs.start = start.clone();
+    assert_eq!(r.auto(&regs_of(0x373, 0xFF)), Verdict::Skip(refusal::TARGET_READ));
+}
+
+#[test]
+fn a_surface_without_start_holes_is_never_refused() {
+    let dbase = 0x1102590000;
+    let mut r = rig();
+    script_textured(&mut r, 0x1000, 0x10_0100);
+    let mut regs = depth_regs(dbase, false);
+    set(&mut regs, 0x28800, zctl(1));
+    assert_eq!(r.auto(&regs), Verdict::Done);
+    assert!(r.holes.0.is_empty());
+}
+
+// The pure decision.
+
+#[test]
+fn the_channels_of_a_colour_format() {
+    use reads::format_channels as ch;
+    assert_eq!((ch(vk::Format::R8_UNORM), ch(vk::Format::R32_SFLOAT)), (1, 1));
+    assert_eq!((ch(vk::Format::R16G16_SFLOAT), ch(vk::Format::R8G8_UNORM)), (3, 3));
+    assert_eq!((ch(vk::Format::B10G11R11_UFLOAT_PACK32), ch(vk::Format::B5G6R5_UNORM_PACK16)), (7, 7));
+    assert_eq!((ch(vk::Format::R8G8B8A8_UNORM), ch(vk::Format::B8G8R8A8_SRGB), ch(vk::Format::A2B10G10R10_UNORM_PACK32)), (15, 15, 15));
+}
+
+#[test]
+fn plane_names_split_the_two_planes_of_a_depth_surface() {
+    let all = || ["target_depth", "target_stencil", "target_htile", "read_before_write"].map(String::from);
+    assert_eq!(reads::plane_names(all(), false), ["target_depth", "target_htile", "read_before_write"]);
+    assert_eq!(reads::plane_names(all(), true), ["target_stencil", "target_htile", "read_before_write"]);
+}
+
+#[test]
+fn what_an_earlier_overwrite_covers() {
+    use reads::{Plane, Wrote};
+    let mut w = Wrote::default();
+    w.add(0x100, Plane::Color, 0, (0, 0, 100, 50));
+    assert!(w.covers(0x100, Plane::Color, 0, (10, 10, 100, 50)));
+    assert!(!w.covers(0x100, Plane::Color, 0, (10, 10, 101, 50)));
+    // Another surface, plane or view is not covered; an empty rectangle is.
+    assert!(!w.covers(0x200, Plane::Color, 0, (0, 0, 1, 1)));
+    assert!(!w.covers(0x100, Plane::Depth, 0, (0, 0, 1, 1)));
+    assert!(!w.covers(0x100, Plane::Color, 7, (0, 0, 1, 1)));
+    assert!(w.covers(0x300, Plane::Color, 0, (5, 5, 5, 9)));
+    // Two halves do not make a whole: one rectangle must hold it all.
+    w.add(0x100, Plane::Color, 0, (100, 0, 200, 50));
+    assert!(!w.covers(0x100, Plane::Color, 0, (0, 0, 200, 50)));
+    w.clear();
+    assert!(!w.covers(0x100, Plane::Color, 0, (0, 0, 1, 1)));
+}
+
+#[test]
+fn a_draw_whose_test_can_discard_pixels_overwrites_nothing() {
+    let (cbase, dbase) = (0x10d0980000, 0x1102590000);
+    // Colour written whole under a depth test of LESS: pixels failing the test keep their old colour, so it covers nothing.
+    let mut r = rig();
+    script_textured(&mut r, 0x1000, 0x10_0100);
+    r.imgs.start = vec![(cbase, "read_before_write")];
+    let mut regs = depth_regs(dbase, false);
+    set(&mut regs, 0x28800, zctl(1));
+    assert_eq!(r.auto(&regs), Verdict::Done);
+    let mut blend = regs_with(cbase);
+    blend_on(&mut blend);
+    assert_eq!(r.auto(&blend), Verdict::Skip(refusal::TARGET_READ));
+    // The same draw under ALWAYS discards nothing: it overwrites, and the blend after it is covered.
+    let mut r = rig();
+    script_textured(&mut r, 0x1000, 0x10_0100);
+    r.imgs.start = vec![(cbase, "read_before_write")];
+    let mut regs = depth_regs(dbase, false);
+    set(&mut regs, 0x28800, zctl(7));
+    assert_eq!(r.auto(&regs), Verdict::Done);
+    assert_eq!(r.auto(&blend), Verdict::Done);
 }

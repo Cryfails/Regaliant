@@ -157,9 +157,11 @@ pub fn class_part(storage: bool, class: NumClass) -> (u32, u32) {
 /// The images a program's dynamic form types by their views' indices (`Spec::dyn_classes`), as a
 /// mask of resources below 64: images of one view (sampled without depth comparison, storage,
 /// storage per level) that no instruction samples (image_sample, image_gather4, image_get_lod),
-/// where a view's class is all the module's type depends on. In the library 191 of 8,921 compute
-/// and 562 of 7,074 pixel programs have one, no vertex program (native-survey --unsampled,
-/// 2026-12-06).
+/// where a view's class is all the module's type depends on, and read-only 3D-or-2D images (both
+/// views of the image's own class: the 3D view's index tells it). In the library 191 of 8,921
+/// compute and 562 of 7,074 pixel programs have one, no vertex program, before the 3D-or-2D ones
+/// (native-survey --unsampled, 2026-12-06): the check's kept variants still without a dynamic form
+/// then were nearly all on 3D-or-2D images (158 of 162 compute images, 98 of 103 pixel).
 pub fn dynamic_images(code: &[Inst], plan: &Plan, layout: &Layout) -> u64 {
     let mut sampled = 0u64;
     for i in code {
@@ -177,7 +179,7 @@ pub fn dynamic_images(code: &[Inst], plan: &Plan, layout: &Layout) -> u64 {
         .iter()
         .filter(|h| h.resource < 64 && sampled >> h.resource & 1 == 0)
         .filter(|h| plan.resources.get(h.resource).is_some_and(|r| r.kind == ResKind::Image))
-        .filter(|h| matches!(h.kind, HandleKind::Sampled { depth: false, .. } | HandleKind::Storage { .. } | HandleKind::StorageMips { .. }))
+        .filter(|h| matches!(h.kind, HandleKind::Sampled { depth: false, .. } | HandleKind::Sampled3dOr2d { depth: false, .. } | HandleKind::Storage { .. } | HandleKind::StorageMips { .. }))
         .fold(0, |m, h| m | 1 << h.resource)
 }
 
@@ -372,6 +374,7 @@ pub(crate) fn declare_resource(tr: &mut T, i: usize, kind: ResKind) -> R<bool> {
     }
     let h = heap(tr)?.handle(i)?;
     match h.kind {
+        HandleKind::Sampled3dOr2d { depth: false, cube, .. } if dynamic(tr, i)? => declare_dynamic_3d(tr, i, h.at, cube)?,
         HandleKind::Sampled3dOr2d { class, depth, cube } => {
             for (alt, dim) in [(false, if cube { ImageDim::Cube } else { ImageDim::D3 }), (true, ImageDim::D2)] {
                 let img_ty = image_type(tr, dim, class, false);
@@ -443,6 +446,30 @@ fn declare_dynamic(tr: &mut T, i: usize, at: u32, dim: ImageDim, storage: bool, 
     }
     tr.images.insert(i, v[0]);
     tr.image_dyn.insert(i, [v[0], v[1], v[2]]);
+    Ok(())
+}
+
+/// A 3D-or-2D image of `Spec::dyn_classes`: its 3D (cube) and 2D variables of each class
+/// (`T::image_dyn`, `T::image_dyn_alt`; `images` and `image_alts` hold the float ones). Both views
+/// are of the image's own class, so the 3D view's index tells the class (`dyn_class`).
+fn declare_dynamic_3d(tr: &mut T, i: usize, at: u32, cube: bool) -> R<()> {
+    let (mut v, mut a) = (Vec::with_capacity(3), Vec::with_capacity(3));
+    for class in [NumClass::Float, NumClass::Sint, NumClass::Uint] {
+        for (alt, dim) in [(false, if cube { ImageDim::Cube } else { ImageDim::D3 }), (true, ImageDim::D2)] {
+            let img_ty = image_type(tr, dim, class, false);
+            let ph = placeholder(tr, img_ty, false, at + alt as u32)?;
+            let res = ImageRes { var: ph, img_ty, dim, class, storage: false, depth: false, mips: false };
+            if alt {
+                a.push(res);
+            } else {
+                v.push(res);
+            }
+        }
+    }
+    tr.images.insert(i, v[0]);
+    tr.image_alts.insert(i, a[0]);
+    tr.image_dyn.insert(i, [v[0], v[1], v[2]]);
+    tr.image_dyn_alt.insert(i, [a[0], a[1], a[2]]);
     Ok(())
 }
 

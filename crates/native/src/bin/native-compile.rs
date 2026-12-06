@@ -93,6 +93,8 @@ fn main() {
                         for w in &out.warnings {
                             println!("warning: {w}");
                         }
+                        println!("handles: {}", lay.handles.iter().map(|h| format!("{}:{:?}", h.resource, h.kind)).collect::<Vec<_>>().join(", "));
+                        println!("dynamic images: {:#x}", rdna::translate::native::dynamic_images(&pp.insts, &pp.plan, &lay));
                         // (The module's words to local-data/native/<hash>.spv, for `rdnadis --spvdis`;
                         // the game's data stays in local-data.)
                         let path = cwd.join("local-data").join("native").join(format!("{h:016x}.spv"));

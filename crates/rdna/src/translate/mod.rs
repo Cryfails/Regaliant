@@ -1001,6 +1001,8 @@ pub(crate) struct T<'a> {
     /// `Spec::dyn_classes`: an image's float, signed and unsigned variables, the one its view's
     /// heap index names taken at each access (`images` holds the float one).
     pub image_dyn: HashMap<usize, [ImageRes; 3]>,
+    /// A 3D-or-2D image's 2D variables of each class (`image_dyn` holds its 3D ones).
+    pub image_dyn_alt: HashMap<usize, [ImageRes; 3]>,
     /// Image tables: resource -> pc of the load that reads its T#, and the
     /// byte offset each such load used (Function variables).
     pub image_tables: HashMap<usize, u32>,
@@ -2797,6 +2799,7 @@ pub(crate) fn translate_mode(code: &[Inst], plan: &Plan, spec: &Spec, native: Op
         images: HashMap::default(),
         image_alts: HashMap::default(),
         image_dyn: HashMap::default(),
+        image_dyn_alt: HashMap::default(),
         sampler_res: BTreeSet::new(),
         samplers: HashMap::default(),
         compare_sampler_vars: HashMap::default(),

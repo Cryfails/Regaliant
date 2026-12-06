@@ -2535,22 +2535,30 @@ pub fn image(tr: &mut T, ins: &Inst) -> R<()> {
         // (`Spec::dyn_classes`: the variable of the class its view's heap index names, the
         // float one, else the signed or the unsigned one.)
         if let Some(v) = tr.image_dyn.get(&ri).copied() {
+            // (A 3D-or-2D image's: each class's own pair, the 3D-or-2D choice within.)
+            let alts = tr.image_dyn_alt.get(&ri).copied();
             let (int, uns) = super::native::dyn_class(tr, v[0].var, v[0].storage)?;
             let (merge, fb, ib) = (tr.b.id(), tr.b.id(), tr.b.id());
             ok(tr.b.selection_merge(merge, spirv::SelectionControl::NONE))?;
             ok(tr.b.branch_conditional(int, ib, fb, []))?;
             e(tr.b.begin_block(Some(fb)))?;
-            image_with(tr, ins)?;
+            image_alt(tr, ins, ri)?;
             ok(tr.b.branch(merge))?;
             e(tr.b.begin_block(Some(ib)))?;
             let (m2, sb, ub) = (tr.b.id(), tr.b.id(), tr.b.id());
             ok(tr.b.selection_merge(m2, spirv::SelectionControl::NONE))?;
             ok(tr.b.branch_conditional(uns, ub, sb, []))?;
-            for (blk, res) in [(sb, v[1]), (ub, v[2])] {
+            for (blk, k) in [(sb, 1), (ub, 2)] {
                 e(tr.b.begin_block(Some(blk)))?;
-                tr.images.insert(ri, res);
-                let r = image_with(tr, ins);
+                tr.images.insert(ri, v[k]);
+                if let Some(a) = alts {
+                    tr.image_alts.insert(ri, a[k]);
+                }
+                let r = image_alt(tr, ins, ri);
                 tr.images.insert(ri, v[0]);
+                if let Some(a) = alts {
+                    tr.image_alts.insert(ri, a[0]);
+                }
                 r?;
                 ok(tr.b.branch(m2))?;
             }
@@ -2559,29 +2567,36 @@ pub fn image(tr: &mut T, ins: &Inst) -> R<()> {
             e(tr.b.begin_block(Some(merge)))?;
             return Ok(());
         }
-        if let Some(alt) = tr.image_alts.get(&ri).copied() {
-            let main = tr.images[&ri];
-            let (u, bt) = (tr.t.u32, tr.t.bool_);
-            let w3 = tr.sreg(ins.mimg_srsrc() as u32 + 3)?;
-            let k28 = tr.u(28);
-            let ty = e(tr.b.shift_right_logical(u, None, w3, k28))?;
-            let kt = tr.u(if main.dim == ImageDim::Cube { 11 } else { 10 });
-            let is3d = e(tr.b.i_equal(bt, None, ty, kt))?;
-            let (merge, then_b, else_b) = (tr.b.id(), tr.b.id(), tr.b.id());
-            ok(tr.b.selection_merge(merge, spirv::SelectionControl::NONE))?;
-            ok(tr.b.branch_conditional(is3d, then_b, else_b, []))?;
-            e(tr.b.begin_block(Some(then_b)))?;
-            image_with(tr, ins)?;
-            ok(tr.b.branch(merge))?;
-            e(tr.b.begin_block(Some(else_b)))?;
-            tr.images.insert(ri, alt);
-            let r = image_with(tr, ins);
-            tr.images.insert(ri, main);
-            r?;
-            ok(tr.b.branch(merge))?;
-            e(tr.b.begin_block(Some(merge)))?;
-            return Ok(());
-        }
+        return image_alt(tr, ins, ri);
+    }
+    image_with(tr, ins)
+}
+
+/// `image`'s choice for a 3D-or-2D image (`T::image_alts`) by its T#'s type, else the variable
+/// `tr.images` holds.
+fn image_alt(tr: &mut T, ins: &Inst, ri: usize) -> R<()> {
+    if let Some(alt) = tr.image_alts.get(&ri).copied() {
+        let main = tr.images[&ri];
+        let (u, bt) = (tr.t.u32, tr.t.bool_);
+        let w3 = tr.sreg(ins.mimg_srsrc() as u32 + 3)?;
+        let k28 = tr.u(28);
+        let ty = e(tr.b.shift_right_logical(u, None, w3, k28))?;
+        let kt = tr.u(if main.dim == ImageDim::Cube { 11 } else { 10 });
+        let is3d = e(tr.b.i_equal(bt, None, ty, kt))?;
+        let (merge, then_b, else_b) = (tr.b.id(), tr.b.id(), tr.b.id());
+        ok(tr.b.selection_merge(merge, spirv::SelectionControl::NONE))?;
+        ok(tr.b.branch_conditional(is3d, then_b, else_b, []))?;
+        e(tr.b.begin_block(Some(then_b)))?;
+        image_with(tr, ins)?;
+        ok(tr.b.branch(merge))?;
+        e(tr.b.begin_block(Some(else_b)))?;
+        tr.images.insert(ri, alt);
+        let r = image_with(tr, ins);
+        tr.images.insert(ri, main);
+        r?;
+        ok(tr.b.branch(merge))?;
+        e(tr.b.begin_block(Some(merge)))?;
+        return Ok(());
     }
     image_with(tr, ins)
 }

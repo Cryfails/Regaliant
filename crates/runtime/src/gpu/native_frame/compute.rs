@@ -1590,7 +1590,9 @@ impl SeamCompute {
                     // dispatch has it, a T# of 32 bytes each, as many as the analysis saw loaded (else up to the first that is no
                     // usable T#, at most 32), every entry of the one spec the program was lowered with. An entry that does not
                     // resolve is bound as the first that does.
-                    let base = w[0] as u64 | (w[1] as u64) << 32;
+                    // The table's base is the V# its `s_buffer_load` reads through: RDNA2 ISA, scalar memory reads using a buffer
+                    // constant (m_base = { SGPR[SBASE*2+1][15:0], SGPR[SBASE*2] }); the stride bits above 15 are not address.
+                    let base = (w[0] as u64 | ((w[1] & 0xFFFF) as u64) << 32) & !3;
                     let len = u64::from(tr::IMAGE_TABLE_LEN);
                     let (n, stop) = match res.extent {
                         Some(e) => ((u64::from(e) / 32).min(len), false),

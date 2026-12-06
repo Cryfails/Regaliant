@@ -128,7 +128,9 @@ fn word_count(kind: u16) -> u32 {
     match kind {
         BUFFER | SAMPLER => 4,
         IMAGE => 8,
-        GLOBAL | TABLE => 2,
+        GLOBAL => 2,
+        // The V# the shader's `s_buffer_load` reads the table's entries through.
+        TABLE => 4,
         _ => 0,
     }
 }
@@ -286,8 +288,8 @@ pub(super) fn project(t: &Translated, record: &StageRecord, layout: &[Binding]) 
     project_with(t, record, layout, false)
 }
 
-/// `project`; with `tables` (the lax store, `lax.rs`) an image table whose base is a pointer (two descriptor words) has a row of its own
-/// and its array binding another. A table loaded through a V# (four words) stays `recipe_unknown_provenance`.
+/// `project`; with `tables` (the lax store, `lax.rs`) an image table (the V# its `s_buffer_load` reads entries through, four descriptor words) has a row of its own
+/// and its array binding another. The table's base is the V# its `s_buffer_load` reads through (four words).
 pub(super) fn project_with(t: &Translated, record: &StageRecord, layout: &[Binding], tables: bool) -> Result<Vec<RecipeRow>, &'static str> {
     let spec = &t.spec;
     if !supported(spec) || t.out.batched || t.out.bary_gs.is_some() { return Err(MODE); }

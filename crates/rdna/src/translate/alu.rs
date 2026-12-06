@@ -1005,7 +1005,7 @@ fn prep(tr: &mut T, ins: &Inst) -> R<V> {
             }
             Ext::Dpp8(d, fi) => {
                 v.src[0] = crate::OP_VGPR0 + bits(d, 0, 8) as u16;
-                v.dpp = Some(dpp8(tr, d, fi)?);
+                v.dpp = Some(dpp8(tr, ins, d, fi)?);
             }
             Ext::None => {}
         },
@@ -1016,6 +1016,7 @@ fn prep(tr: &mut T, ins: &Inst) -> R<V> {
 /// Lane of the source for DPP16 controls within rows of 16 lanes, and
 /// whether the row offset stays in range.
 fn dpp16(tr: &mut T, ins: &Inst, d: u32) -> R<(Word, Word)> {
+    tr.exchange_site(ins, "DPP");
     let u = tr.t.u32;
     let bt = tr.t.bool_;
     let ctrl = bits(d, 8, 9);
@@ -1108,7 +1109,8 @@ fn dpp16(tr: &mut T, ins: &Inst, d: u32) -> R<(Word, Word)> {
     Ok((val, enable))
 }
 
-fn dpp8(tr: &mut T, d: u32, fi: bool) -> R<(Word, Word)> {
+fn dpp8(tr: &mut T, ins: &Inst, d: u32, fi: bool) -> R<(Word, Word)> {
+    tr.exchange_site(ins, "DPP8");
     let u = tr.t.u32;
     let lane = tr.subgroup_lane()?;
     let k7 = tr.u(7);
@@ -1772,6 +1774,7 @@ pub fn vector(tr: &mut T, ins: &Inst) -> R<()> {
         "v_permlane16_b32" | "v_permlanex16_b32" => {
             // Lane i of each row of 16 reads lane sel[i] of the same row
             // (permlane16) or of the other row of its 32-lane half (x16).
+            tr.exchange_site(ins, "permlane");
             let x = tr.vreg((v.src[0].saturating_sub(256)) as u32)?;
             let s1 = tr.operand(ins, v.src[1])?;
             let s2 = tr.operand(ins, v.src[2])?;

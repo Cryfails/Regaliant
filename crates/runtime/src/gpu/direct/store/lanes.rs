@@ -1,186 +1,248 @@
-//! The cross-lane forms the native compute store has proven, and the check that refuses the rest.
+//! The cross-lane forms the native compute store accepts, as rules over every value of the fields they read, and the check
+//! that refuses the rest by name.
 //!
-//! Called by `compute::lower` before the program is lowered: a shape with a cross-lane form not proven where it stands is
-//! refused `cross_lane_unproven:<key>`. (The old core's per-lane list no longer decides this: it is a speed mode of the old
-//! core, not a statement about what the translator computes.) A replay with the call first built 65 of the 103 title shapes
-//! before the `s_mov_b64 exec, X` rule below was added.
+//! Called by `compute::lower` before the program is lowered: a form not proven where it stands is refused
+//! `cross_lane_unproven:<key>@<reason>`. (The old core's per-lane list no longer decides this: it is a speed mode of the old
+//! core, not a statement about what the translator computes.)
 //!
-//! A wave64 guest program reads other lanes through DPP, permlanes, lane reads and the LDS lane-exchange
-//! instructions. The translator emulates each invocation as one lane and exchanges values with Vulkan subgroup
-//! operations, so a form is exact only where its result was measured equal to the ISA guide's own definition.
-//! `gpu/lane_probe.rs` (test only, ignored) builds each form from the game's exact words, runs it through
-//! `compute::lower`'s own translation on the AMD integrated GPU (1002:164E, subgroup sizes 32 and 64 and the default),
-//! and compares every lane with a CPU model written from the RDNA2 ISA guide, over 77 EXEC patterns.
+//! A guest wave reads other lanes through DPP, permlanes, lane reads and the LDS lane-address forms. The translator emulates
+//! each lane as one invocation. A form is accepted when what the translation computes for it equals what the RDNA2 ISA guide
+//! defines, for every value of the fields the form reads and the EXEC state the scan knows at that point. Three facts carry the
+//! proof (each is in the code the translator emits, `rdna::translate`):
+//! - Every source it reads is read before any destination is written, so the register aliasing among destination, DPP source
+//!   and second operand does not matter.
+//! - A DPP or permlane fetch is a Vulkan subgroup shuffle; the translator emits one only where the invocation is executing
+//!   together with the others (a block `rdna::uniform` calls uniform, else it warns, and a warning is a refusal in
+//!   `compute::lower`), and reads zero from a lane that is not executing. (Vulkan spec, "Shader Execution" and the group
+//!   operations: the value read from an invocation that is not active in the shuffle is undefined, which is why the
+//!   translator reads it through a ballot.) The guide gives an EXEC-off source lane FI = 0: zero, FI = 1: the VGPR's value.
+//! - Lane numbers: the translator takes the hardware lane as `LocalInvocationIndex % wave size` for masks and
+//!   `SubgroupLocalInvocationId` for shuffles. Vulkan does not define a relation between the two; the engine requires a
+//!   subgroup size of 32 for compute pipelines and checks the relation on the cards it runs on (the lane probe, `gpu::lane_probe`,
+//!   test only: AMD 1002:164E and NVIDIA 10de:2684). This is the one claim here that rests on measured driver behaviour.
 //!
-//! Measured (guide sections in brackets), all lanes equal:
-//! - DPP16 `row_shr:1/2/4/8` (0x111, 0x112, 0x114, 0x118), bound_ctrl 0, fetch_inactive 0, bank and row masks f, for
-//!   v_or_b32, v_min_f32 and v_max_f32, also with the destination, source and second operand one register: equal
-//!   under a full EXEC only. Under a partial EXEC the translator skips the write where the source lane is off
-//!   and the guide's rule reads zero, so they differ there (section 6.9: scans need a full EXEC).
-//! - DPP16 `quad_perm [1,0,3,2]` (0xb1) and `row_ror:8` (0x128; `row_half_mirror` is 0x141, not measured), bound_ctrl 1, for
-//!   v_mov_b32 and v_sub_f32: equal under every one of the 77 EXEC patterns.
-//! - v_permlanex16_b32 with both lane selects -1, opsel 2 (bound_ctrl 1, fetch_inactive 0; section 12.12): equal where the guide
-//!   defines the result (a full EXEC; with lanes off it does not, so it counts as proven under a full EXEC only). Section 6.10:
-//!   it may not follow a v_cmpx directly, which the scan refuses.
-//! - v_readlane_b32 with a constant lane (0, 17, 31, 40, 63): equal under every pattern (section 12.12, V_READLANE_B32:
-//!   it ignores EXEC).
-//! - v_readfirstlane_b32 (section 12.8: the first set EXEC lane, lane 0 if EXEC is 0): equal under a full EXEC. With lane 0 off and the first set lane in the upper half the
-//!   translator reads another lane (differs on lane63 and high32 at subgroup 64 and the default size).
-//! - ds_write_addtid_b32 / ds_read_addtid_b32 (section 12.13) with offset0 0, 4 or 64 and offset1 0, M0 0, 128 or 256: equal under every pattern.
-//!   The probe ran (M0, offset0) as (0, 0), (128, 0), (0, 64) and (256, 4) only, so M0 is measured in {0, 128, 256} only. The scan
-//!   does not follow M0: the key says what was measured (`:m0 0|128|256 only`), the check does not verify it.
+//! The rules, by form (guide sections in brackets; RDNA2 ISA reference guide, AMD, 30 November 2020):
+//! - DPP16 on a VOP1 or VOP2 op, any op (6.9; 13.3.9, Table 90 and 91): control `quad_perm` (0x000-0x0FF), `row_shl`
+//!   (0x101-0x10F), `row_shr` (0x111-0x11F), `row_ror` (0x121-0x12F), `row_mirror` (0x140), `row_half_mirror` (0x141); any
+//!   BANK_MASK and ROW_MASK (they gate the destination write only); FI and BC as follows. A source lane inside the row that is
+//!   not in EXEC reads 0 with FI 0 and the VGPR with FI 1; BC 0 skips the write where the source is outside the row. Where
+//!   the source is outside the row and BC is 1 the guide says "write" and gives no value: refused `@bc1_out_of_range_value`.
+//!   With FI 0 and BC 0 the translator skips the write where the source lane is in the row but off, and the guide writes 0
+//!   there: those hold under a full EXEC only (`Exec::Full`); with BC 1 (inside-the-row controls) or FI 1 they hold under every
+//!   EXEC (FI 1 where every row of the group is whole, else a source lane may not exist: `@partial_row`). Controls the guide
+//!   does not list (0x100, 0x110, 0x120, 0x130-0x13F, 0x142-0x14F, 0x170-0x1FF) are refused `@ctrl_not_in_guide`; `row_share`
+//!   (0x150-0x15F) and `row_xmask` (0x160-0x16F) are not in this guide, they are taken from the LLVM AMDGPU modifier syntax document
+//!   (see `dpp16_in_row`) and hold like the other in-row controls. Source modifiers (abs, neg: the value read
+//!   for an off lane and the modifier's order are not given) `@modifiers`. A compare (VOPC) writes a lane mask: `@encoding`.
+//!   A carry form writes VCC from the lanes the write enables cover: only where the control stays inside the row and the
+//!   masks are 0xF (`@carry_under_dpp`).
+//! - DPP8 (6.9; 13.3.10, Table 92): any lane selects; FI 1 (src0 code 234) reads an off source's VGPR under every EXEC;
+//!   without FI the guide gives no value for an off source: full EXEC only.
+//! - `v_permlane16_b32` and `v_permlanex16_b32` (12.12): any constant lane selects (an inline constant or a literal; an
+//!   SGPR is a scalar value too: one value for the wave; EXEC and other special codes are `@lanesel_not_scalar`), FI (OP_SEL[0]) 1 under every EXEC, FI 0 under a full EXEC. Not directly after a
+//!   `v_cmpx` (6.10): `@after_cmpx`. Modifiers must be zero (12.12).
+//! - `v_readlane_b32` (12.12): a constant lane (an inline constant or a literal) or an SGPR lane (whole waves only), lane =
+//!   S1 mod the wave size, "ignores exec mask": every EXEC. Not where the lane has no work-item in the group's last wave
+//!   (`@lane_absent`). Spill slots: see `Flow::slot_clean`.
+//! - `v_readfirstlane_b32` (12.8): the first set EXEC lane, lane 0 if EXEC is 0, "ignores exec mask for the access". Proven
+//!   by how the translation read it (`first_lane_unproven`): the exchange path (both halves of a wave64) and the one-subgroup
+//!   path (a wave32, or a group of at most 32 threads) are exact for every EXEC and group size; the own-lane, subgroup-only,
+//!   subgroup-waves and append-leader paths are not.
+//! - `ds_write_addtid_b32` and `ds_read_addtid_b32` (12.13): LDS address M0[15:0] + {OFFSET1, OFFSET0} + TID * 4. Any
+//!   offset; M0 a constant the scan follows (`m0_after`) of at most 0xFFFF (the translation adds all of M0); the address
+//!   4-aligned; every existing lane's word inside the program's LDS. Every EXEC.
+//! - `ds_swizzle_b32`, `ds_permute_b32`, `ds_bpermute_b32`: refused by name (the translation reads 32 lanes only, and
+//!   approximates `ds_permute_b32`).
 //!
-//! Register aliasing: the DPP and permlanex16 keys carry the equalities among their registers (`alias`). Only the combinations
-//!   the probe ran are listed: the reduction forms with all registers distinct and with the destination, DPP source and second
-//!   operand one register (v_or_b32 by the game's composite reduction, v_min_f32 and v_max_f32 by their own cases); v_mov_b32 and
-//!   v_sub_f32 with distinct registers, v_sub_f32 also with the DPP source and second operand one register; permlanex16 with the
-//!   destination and source distinct. Any other aliasing was never measured, so its key is not listed and it is refused.
-//!
-//! The scan keeps two facts: whether EXEC is known all ones, and which SGPR pair EXEC is known equal to. Full holds at the
-//! program start of a wave64 program whose group is a multiple of 64 threads (guide section 3.12.1, Table 6: EXEC starts as the
-//! work-item valid mask, and section 1: waves are 64 work-items, so every lane has a work-item), after `s_mov_b64 exec, -1`,
-//! and after `s_orn2_saveexec_b64 *, exec` (section 12.3, S_ORN2_SAVEEXEC_B64: "D.u64 = EXEC; EXEC = S0.u64 | ~EXEC"
-//! gives all ones whatever EXEC was). The pair fact is set by `s_mov_b64 exec, X` (X an even SGPR pair, VCC or a TTMP pair)
-//! and says EXEC equals X (operand codes: guide Table 10, SGPR 0 to 105, VCC 106 and 107, TTMP 108 to 123); then `s_orn2_saveexec_b64 *, X` computes X | ~X, all ones, so it too leaves EXEC full. The pair fact
-//! is dropped at a branch target, at any other EXEC write, and at any instruction that may write X or X+1: a scalar ALU or
-//! scalar memory destination covering them, a vector ALU instruction with a scalar destination (lane reads, compares,
-//! the carry and scale forms; any SDWA compare), the implicit VCC writers when X is VCC (VOPC, the carry forms of VOP2),
-//! and `s_movrel*`. Any other write to EXEC and any branch target clears the full fact. Anything else is unknown.
+//! The scan keeps three facts: whether EXEC is known all ones (the work-items of every wave exist and are on), which SGPR pair
+//! EXEC is known equal to, and M0. Full holds at the program start of a program whose group is a whole number of waves (guide
+//! section 3.12.1, Table 6: EXEC starts as the work-item valid mask), after `s_mov_b64 exec, -1` (wave64) or
+//! `s_mov_b32 exec_lo, -1` (wave32), and after `s_orn2_saveexec_b64 *, exec` or `s_orn2_saveexec_b32 *, exec_lo`
+//! (section 12.3, S_ORN2_SAVEEXEC: "D = EXEC; EXEC = S0 | ~EXEC" gives all ones whatever EXEC was; the upper half of EXEC is
+//! ignored for a wave32, section 2.1). The pair fact is set by `s_mov_b64 exec, X` (X an even SGPR pair, VCC or a TTMP pair)
+//! and says EXEC equals X (operand codes: guide Table 10); then `s_orn2_saveexec_b64 *, X` computes X | ~X, all ones. The
+//! pair fact is dropped at a branch target, at any other EXEC write, and at any instruction that may write X or X+1. A group
+//! that is not a whole number of waves has lanes without work-items in its last wave, which a hardware EXEC of all ones
+//! would turn on and the translation does not have: its EXEC is never known full.
 
 use rdna::translate::FirstLane;
 use rdna::{Enc, Ext, Inst, OP_M0, OP_VGPR0};
 use std::collections::{BTreeSet, HashSet};
 
-/// Where a proven form holds.
+/// Where a form holds.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum Exec {
-    /// Under every EXEC measured.
+pub(crate) enum Need {
+    /// Under every EXEC.
     Any,
     /// Under a full EXEC only.
     Full,
+    /// Where the translation's own path is the proven one (`first_lane_unproven`).
+    Path,
 }
 
-/// Proven forms: the key `form` builds, and where it holds. A key lists the register equalities and M0 range measured.
-pub(crate) const PROVEN: &[(&str, Exec)] = &[
-    ("dpp16:v_or_b32:0x111:bc0:fi0:bank f:row f:alias none", Exec::Full),
-    ("dpp16:v_or_b32:0x111:bc0:fi0:bank f:row f:alias d=s0,d=s1,s0=s1", Exec::Full),
-    ("dpp16:v_or_b32:0x112:bc0:fi0:bank f:row f:alias none", Exec::Full),
-    ("dpp16:v_or_b32:0x112:bc0:fi0:bank f:row f:alias d=s0,d=s1,s0=s1", Exec::Full),
-    ("dpp16:v_or_b32:0x114:bc0:fi0:bank f:row f:alias none", Exec::Full),
-    ("dpp16:v_or_b32:0x114:bc0:fi0:bank f:row f:alias d=s0,d=s1,s0=s1", Exec::Full),
-    ("dpp16:v_or_b32:0x118:bc0:fi0:bank f:row f:alias none", Exec::Full),
-    ("dpp16:v_or_b32:0x118:bc0:fi0:bank f:row f:alias d=s0,d=s1,s0=s1", Exec::Full),
-    ("dpp16:v_min_f32:0x111:bc0:fi0:bank f:row f:alias none", Exec::Full),
-    ("dpp16:v_min_f32:0x111:bc0:fi0:bank f:row f:alias d=s0,d=s1,s0=s1", Exec::Full),
-    ("dpp16:v_min_f32:0x112:bc0:fi0:bank f:row f:alias none", Exec::Full),
-    ("dpp16:v_min_f32:0x112:bc0:fi0:bank f:row f:alias d=s0,d=s1,s0=s1", Exec::Full),
-    ("dpp16:v_min_f32:0x114:bc0:fi0:bank f:row f:alias none", Exec::Full),
-    ("dpp16:v_min_f32:0x114:bc0:fi0:bank f:row f:alias d=s0,d=s1,s0=s1", Exec::Full),
-    ("dpp16:v_min_f32:0x118:bc0:fi0:bank f:row f:alias none", Exec::Full),
-    ("dpp16:v_min_f32:0x118:bc0:fi0:bank f:row f:alias d=s0,d=s1,s0=s1", Exec::Full),
-    ("dpp16:v_max_f32:0x111:bc0:fi0:bank f:row f:alias none", Exec::Full),
-    ("dpp16:v_max_f32:0x111:bc0:fi0:bank f:row f:alias d=s0,d=s1,s0=s1", Exec::Full),
-    ("dpp16:v_max_f32:0x112:bc0:fi0:bank f:row f:alias none", Exec::Full),
-    ("dpp16:v_max_f32:0x112:bc0:fi0:bank f:row f:alias d=s0,d=s1,s0=s1", Exec::Full),
-    ("dpp16:v_max_f32:0x114:bc0:fi0:bank f:row f:alias none", Exec::Full),
-    ("dpp16:v_max_f32:0x114:bc0:fi0:bank f:row f:alias d=s0,d=s1,s0=s1", Exec::Full),
-    ("dpp16:v_max_f32:0x118:bc0:fi0:bank f:row f:alias none", Exec::Full),
-    ("dpp16:v_max_f32:0x118:bc0:fi0:bank f:row f:alias d=s0,d=s1,s0=s1", Exec::Full),
-    ("dpp16:v_add_f32:0x111:bc0:fi0:bank f:row f:alias d=s0,d=s1,s0=s1", Exec::Full),
-    ("dpp16:v_add_u32:0x111:bc0:fi0:bank f:row f:alias d=s0,d=s1,s0=s1", Exec::Full),
-    ("dpp16:v_add_f32:0xb1:bc1:fi0:bank f:row f:alias d=s0,d=s1,s0=s1", Exec::Any),
-    ("dpp16:v_mov_b32:0xb1:bc1:fi0:bank f:row f:alias none", Exec::Any),
-    ("dpp16:v_sub_f32:0xb1:bc1:fi0:bank f:row f:alias none", Exec::Any),
-    ("dpp16:v_sub_f32:0xb1:bc1:fi0:bank f:row f:alias s0=s1", Exec::Any),
-    ("dpp16:v_mov_b32:0x128:bc1:fi0:bank f:row f:alias none", Exec::Any),
-    ("dpp16:v_sub_f32:0x128:bc1:fi0:bank f:row f:alias none", Exec::Any),
-    ("dpp16:v_sub_f32:0x128:bc1:fi0:bank f:row f:alias s0=s1", Exec::Any),
-    ("permlanex16:s1=193:s2=193:opsel2:alias none", Exec::Full),
-    ("readlane:imm0", Exec::Any),
-    ("readlane:imm1", Exec::Any),
-    ("readlane:imm6", Exec::Any),
-    ("readlane:imm11", Exec::Any),
-    ("readlane:imm13", Exec::Any),
-    ("readlane:imm17", Exec::Any),
-    ("readlane:imm31", Exec::Any),
-    ("readlane:imm40", Exec::Any),
-    ("readlane:imm63", Exec::Any),
-    ("readfirstlane", Exec::Full),
-    ("addtid:ds_write_addtid_b32:off0=0:off1=0:m0 0|128|256 only", Exec::Any),
-    ("addtid:ds_write_addtid_b32:off0=4:off1=0:m0 0|128|256 only", Exec::Any),
-    ("addtid:ds_write_addtid_b32:off0=64:off1=0:m0 0|128|256 only", Exec::Any),
-    ("addtid:ds_read_addtid_b32:off0=0:off1=0:m0 0|128|256 only", Exec::Any),
-    ("addtid:ds_read_addtid_b32:off0=4:off1=0:m0 0|128|256 only", Exec::Any),
-    ("addtid:ds_read_addtid_b32:off0=64:off1=0:m0 0|128|256 only", Exec::Any),
-    ("addtid:ds_write_addtid_b32:off0=0:off1=1:m0 0|128|256 only", Exec::Any),
-    ("addtid:ds_write_addtid_b32:off0=0:off1=2:m0 0|128|256 only", Exec::Any),
-    ("addtid:ds_write_addtid_b32:off0=0:off1=5:m0 0|128|256 only", Exec::Any),
-    ("addtid:ds_write_addtid_b32:off0=0:off1=6:m0 0|128|256 only", Exec::Any),
-    ("addtid:ds_write_addtid_b32:off0=0:off1=10:m0 0|128|256 only", Exec::Any),
-    ("addtid:ds_read_addtid_b32:off0=0:off1=1:m0 0|128|256 only", Exec::Any),
-    ("addtid:ds_read_addtid_b32:off0=0:off1=2:m0 0|128|256 only", Exec::Any),
-    ("addtid:ds_read_addtid_b32:off0=0:off1=5:m0 0|128|256 only", Exec::Any),
-    ("addtid:ds_read_addtid_b32:off0=0:off1=6:m0 0|128|256 only", Exec::Any),
-    ("addtid:ds_read_addtid_b32:off0=0:off1=10:m0 0|128|256 only", Exec::Any),
-];
+/// The group a program runs in.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Group {
+    pub wave64: bool,
+    /// Threads in the group.
+    pub threads: u64,
+    pub lds_bytes: u64,
+}
+
+impl Group {
+    fn wave(&self) -> u64 {
+        if self.wave64 { 64 } else { 32 }
+    }
+
+    /// Every wave of the group has all its lanes (each lane a work-item).
+    fn whole_waves(&self) -> bool {
+        self.threads % self.wave() == 0
+    }
+}
+
+/// Whether a DPP16 control's source lane is always inside the row (Some(true)), may fall outside it (Some(false): the
+/// shifts), or the control is not defined by a source we hold (None). The guide's table 91 lists 0x000-0x0FF, 0x101-0x10F,
+/// 0x111-0x11F, 0x121-0x12F, 0x140 and 0x141. `row_share:n` (0x150-0x15F) and `row_xmask:n` (0x160-0x16F) are defined by the
+/// LLVM AMDGPU modifier syntax document (AMD's open compiler documentation, "dpp16_ctrl": row_share "Share the value from the
+/// specified lane with other lanes in the row", row_xmask "Fetch from XOR(<current lane id>,<specified lane id>)", operand 0 to
+/// 15): the source lane is lane n of the row, or the lane in the row xor n, always inside the row.
+fn dpp16_in_row(ctrl: u32) -> Option<bool> {
+    match ctrl {
+        0x000..=0x0FF | 0x121..=0x12F | 0x140 | 0x141 | 0x150..=0x16F => Some(true),
+        0x101..=0x10F | 0x111..=0x11F => Some(false),
+        _ => None,
+    }
+}
+
+/// An op that writes a lane mask besides its VGPR (the carry forms of VOP2).
+fn writes_carry(name: &str) -> bool {
+    name.contains("_co_") || name.starts_with("v_addc") || name.starts_with("v_subb")
+}
 
 /// The VOP3 modifier bits (abs, clamp, neg, omod) as one number, 0 when none is set.
 fn vop3_mods(i: &Inst) -> u32 {
     (i.w0 >> 8 & 7) | (i.w0 >> 15 & 1) << 3 | (i.w1 >> 29 & 7) << 4 | (i.w1 >> 27 & 3) << 7
 }
 
-/// The equalities among register indices `regs` (name, index), as `none` or the equal pairs in order: `d=s0,s0=s1`.
-fn alias(regs: &[(&str, u32)]) -> String {
-    let mut pairs = Vec::new();
-    for (n, (a, x)) in regs.iter().enumerate() {
-        for (b, y) in &regs[n + 1..] {
-            if x == y {
-                pairs.push(format!("{a}={b}"));
-            }
-        }
-    }
-    if pairs.is_empty() { "none".into() } else { pairs.join(",") }
-}
+/// The verdict on a cross-lane form: where it holds, or the refusal's key.
+type Verdict = Result<Need, String>;
 
-/// The aliasing part of a DPP16 key: the destination, DPP source and (VOP2) second operand registers. Other encodings
-/// are `unmodeled`, which no listed key has.
-fn dpp_alias(i: &Inst, d: u32) -> String {
-    let dsrc = d & 0xFF;
-    match i.enc {
-        Enc::Vop1 => alias(&[("d", i.vdst() as u32), ("s0", dsrc)]),
-        Enc::Vop2 => alias(&[("d", i.vdst() as u32), ("s0", dsrc), ("s1", i.w0 >> 9 & 0xFF)]),
-        _ => "unmodeled".into(),
-    }
-}
-
-/// The key of `i` if it is a cross-lane form (or an addtid form), else None.
-pub(crate) fn form(i: &Inst) -> Option<String> {
+/// The form `i` is, if it is a cross-lane form (or an addtid form): its key and the verdict the rules above give it. The
+/// scan adds the facts it alone knows (EXEC, M0, spill slots).
+pub(crate) fn judge(i: &Inst, g: &Group) -> Option<(String, Verdict)> {
     let name = i.base_name()?;
     match i.ext {
         Ext::Dpp16(d) => {
-            let ctrl = d >> 8 & 0x1FF;
-            let (fi, bc, mods, bank, row) = (d >> 18 & 1, d >> 19 & 1, d >> 20 & 0xF, d >> 24 & 0xF, d >> 28);
-            let tail = if mods == 0 { String::new() } else { format!(":mods{mods:x}") };
-            return Some(format!("dpp16:{name}:{ctrl:#x}:bc{bc}:fi{fi}:bank {bank:x}:row {row:x}{tail}:alias {}", dpp_alias(i, d)));
+            let (ctrl, fi, bc, mods, bank, row) = (d >> 8 & 0x1FF, d >> 18 & 1, d >> 19 & 1, d >> 20 & 0xF, d >> 24 & 0xF, d >> 28);
+            let key = format!("dpp16:{ctrl:#x}:bc{bc}:fi{fi}:bank {bank:x}:row {row:x}");
+            let why = |r: &str| Err(format!("{key}@{r}"));
+            let verdict = (|| {
+                if !matches!(i.enc, Enc::Vop1 | Enc::Vop2) {
+                    return why("encoding");
+                }
+                if mods != 0 {
+                    return why("modifiers");
+                }
+                let Some(in_row) = dpp16_in_row(ctrl) else { return why("ctrl_not_in_guide") };
+                if bc == 1 && !in_row {
+                    return why("bc1_out_of_range_value");
+                }
+                if writes_carry(name) && !(in_row && bank == 0xF && row == 0xF) {
+                    return why("carry_under_dpp");
+                }
+                // FI 1 reads the VGPR of a source lane that is off: that lane must exist (a row of 16 whole).
+                if fi == 1 {
+                    return if g.threads % 16 == 0 { Ok(Need::Any) } else { why("partial_row") };
+                }
+                Ok(if bc == 1 { Need::Any } else { Need::Full })
+            })();
+            return Some((key, verdict));
         }
-        Ext::Dpp8(..) => return Some(format!("dpp8:{name}")),
+        Ext::Dpp8(_, fi) => {
+            let key = format!("dpp8:fi{}", fi as u32);
+            let why = |r: &str| Err(format!("{key}@{r}"));
+            let verdict = if !matches!(i.enc, Enc::Vop1 | Enc::Vop2) {
+                why("encoding")
+            } else if writes_carry(name) {
+                why("carry_under_dpp")
+            } else if fi {
+                if g.threads % 8 == 0 { Ok(Need::Any) } else { why("partial_group") }
+            } else {
+                Ok(Need::Full)
+            };
+            return Some((key, verdict));
+        }
         _ => {}
     }
     match name {
         "v_readlane_b32" => {
-            let lane = i.src(1);
-            let tail = if vop3_mods(i) == 0 { String::new() } else { format!(":mods{:x}", vop3_mods(i)) };
-            Some(if (128..192).contains(&lane) { format!("readlane:imm{}{tail}", lane - 128) } else { format!("readlane:src{lane}{tail}") })
+            let c = constant_of(i.src(1), i.lit);
+            let key = c.map_or_else(|| "readlane".to_string(), |c| format!("readlane:imm{}", u64::from(c) % g.wave()));
+            let why = |r: &str| Err(format!("{key}@{r}"));
+            let verdict = (|| {
+                if vop3_mods(i) != 0 {
+                    return why("modifiers");
+                }
+                if i.src(0) < OP_VGPR0 {
+                    return why("source_not_vgpr");
+                }
+                // Lane is S1 mod the wave size (guide 12.12, V_READLANE_B32). An SGPR select is the wave's one value (SGPRs are
+                // per wave, guide chapter 3) and the translation masks it as the guide does; which lane it names is not known
+                // here, so the group must have every lane of every wave (`@lane_unknown_in_partial_wave`).
+                let Some(c) = c else {
+                    return if !is_scalar(i.src(1)) {
+                        why("lane_not_scalar")
+                    } else if !g.whole_waves() {
+                        why("lane_unknown_in_partial_wave")
+                    } else {
+                        Ok(Need::Any)
+                    };
+                };
+                let lane = u64::from(c) % g.wave();
+                // The last wave of a group that is not a whole number of waves has no work-item in the higher lanes.
+                if !g.whole_waves() && lane >= g.threads % g.wave() {
+                    return why("lane_absent");
+                }
+                Ok(Need::Any)
+            })();
+            Some((key, verdict))
         }
-        "v_readfirstlane_b32" => Some("readfirstlane".into()),
-        "v_permlanex16_b32" => {
-            let tail = if vop3_mods(i) == 0 { String::new() } else { format!(":mods{:x}", vop3_mods(i)) };
-            // The destination against the source register (a VGPR is 256 + its index); the lane selects are in the key.
-            let al = alias(&[("d", i.vdst() as u32 + 256), ("s0", i.src(0) as u32)]);
-            Some(format!("permlanex16:s1={}:s2={}:opsel{:x}{tail}:alias {al}", i.src(1), i.src(2), i.w0 >> 11 & 0xF))
+        "v_readfirstlane_b32" => {
+            let key = "readfirstlane".to_string();
+            let verdict = if i.src(0) < OP_VGPR0 { Err(format!("{key}@source_not_vgpr")) } else { Ok(Need::Path) };
+            Some((key, verdict))
         }
-        "v_permlane16_b32" | "ds_swizzle_b32" | "ds_permute_b32" | "ds_bpermute_b32" => Some(name.to_string()),
-        "ds_write_addtid_b32" | "ds_read_addtid_b32" => Some(format!("addtid:{name}:off0={}:off1={}:m0 0|128|256 only", i.ds_offset0(), i.ds_offset1())),
+        "v_permlane16_b32" | "v_permlanex16_b32" => {
+            let x16 = name == "v_permlanex16_b32";
+            let opsel = i.w0 >> 11 & 0xF;
+            let key = format!("{}:fi{}", &name[2..name.len() - 4], opsel & 1);
+            let why = |r: &str| Err(format!("{key}@{r}"));
+            let verdict = (|| {
+                if vop3_mods(i) != 0 {
+                    return why("modifiers");
+                }
+                // OP_SEL[0] is FI and OP_SEL[1] is BC; the others are reserved (guide 12.12).
+                if opsel & 0xC != 0 {
+                    return why("opsel_reserved");
+                }
+                if i.src(0) < OP_VGPR0 {
+                    return why("source_not_vgpr");
+                }
+                // The lane selects are "scalar values" (guide 12.12): an inline constant, a literal or an SGPR (one value for the wave).
+                let scalar = |op: u16| constant_of(op, i.lit).is_some() || is_scalar(op);
+                if !scalar(i.src(1)) || !scalar(i.src(2)) {
+                    return why("lanesel_not_scalar");
+                }
+                if opsel & 1 == 1 {
+                    // FI 1 reads the VGPR of a source lane that is off: that lane must exist (the row, or its partner row).
+                    return if g.threads % if x16 { 32 } else { 16 } == 0 { Ok(Need::Any) } else { why("partial_row") };
+                }
+                Ok(Need::Full)
+            })();
+            Some((key, verdict))
+        }
+        "ds_swizzle_b32" | "ds_permute_b32" | "ds_bpermute_b32" => Some((name.to_string(), Err(name.to_string()))),
+        "ds_write_addtid_b32" | "ds_read_addtid_b32" => Some((format!("addtid:{name}:off0={}:off1={}", i.ds_offset0(), i.ds_offset1()), Ok(Need::Any))),
         _ => None,
     }
 }
@@ -204,12 +266,15 @@ fn writes_exec(i: &Inst) -> bool {
     }
 }
 
-/// Whether `i` leaves EXEC all ones whatever it was: `s_mov_b64 exec, -1` and `s_orn2_saveexec_b64 *, exec`; and
-/// `s_orn2_saveexec_b64 *, X` where EXEC is known equal to the pair X (`exec_eq`): EXEC = X | ~X.
-fn sets_exec_full(i: &Inst, exec_eq: Option<u16>) -> bool {
+/// Whether `i` leaves EXEC all ones whatever it was: `s_mov_b64 exec, -1` (and for a wave32 `s_mov_b32 exec_lo, -1`; the upper
+/// half of EXEC is ignored there, guide section 2.1) and `s_orn2_saveexec_b64 *, exec` (a wave32's `_b32` form with `exec_lo`);
+/// and `s_orn2_saveexec_b64 *, X` where EXEC is known equal to the pair X (`exec_eq`): EXEC = X | ~X.
+fn sets_exec_full(i: &Inst, exec_eq: Option<u16>, wave64: bool) -> bool {
     match (i.enc, i.base_name()) {
         (Enc::Sop1, Some("s_mov_b64")) => i.sdst() == 126 && i.ssrc0() == 193,
+        (Enc::Sop1, Some("s_mov_b32")) => !wave64 && i.sdst() == 126 && i.ssrc0() == 193,
         (Enc::Sop1, Some("s_orn2_saveexec_b64")) => i.ssrc0() == 126 || exec_eq == Some(i.ssrc0()),
+        (Enc::Sop1, Some("s_orn2_saveexec_b32")) => !wave64 && i.ssrc0() == 126,
         _ => false,
     }
 }
@@ -245,19 +310,10 @@ fn may_write_sgpr_pair(i: &Inst, x: u16) -> bool {
     }
 }
 
-/// The M0 values the addtid forms were measured with.
-const M0_MEASURED: [u32; 3] = [0, 128, 256];
-
-/// What `scan` found in a program.
-#[derive(Debug, Default, Eq, PartialEq)]
-pub(crate) struct Scan {
-    /// The first cross-lane form not proven where it stands, as its key (with `@exec_not_full` where it holds under a
-    /// full EXEC only and the scan cannot show one, `@wave32` for a wave32 program: the probe ran wave64, `@m0_unknown`,
-    /// `@m0_not_measured` and `@outside_lds` for an addtid form, `@slot_unproven` for a lane read of a spill slot).
-    pub refused: Option<String>,
-    /// The pcs of the `v_readfirstlane_b32` sites that stand where EXEC is not known full, in a wave64 program whose group
-    /// is a multiple of 64 threads. Each is proven by how the translation reads it (`first_lane_unproven`), not by the scan.
-    pub first_lane: Vec<u32>,
+/// Whether operand code `op` is a scalar register read as a value: an SGPR (0 to 105), VCC (106, 107), a TTMP (108 to 123) or M0
+/// (124) (guide Table 10). Not EXEC, SCC and the other special codes.
+fn is_scalar(op: u16) -> bool {
+    op <= 124
 }
 
 /// The value an operand code gives as an inline constant (guide Table 10: 128 to 192 are 0 to 64, 193 to 208 are -1 to
@@ -294,8 +350,38 @@ fn m0_after(i: &Inst, m0: Option<u32>) -> Option<u32> {
     }
 }
 
-/// Whether `i` may write VGPR `v` (any lane). Conservative: a destination of unknown width counts at its widest, and an
-/// instruction that cannot be told apart counts as a write.
+/// Dwords a VALU instruction writes at its VDST: an upper bound (RDNA2 ISA guide chapter 12: the 64-bit forms write two,
+/// `v_mqsad_u32_u8` four; a conversion from a 64-bit type writes one, which the bound covers).
+fn valu_dwords(name: &str) -> u16 {
+    if name.contains("mqsad_u32") {
+        4
+    } else if name.contains("64") || name.contains("qsad_pk") {
+        2
+    } else {
+        1
+    }
+}
+
+/// Dwords a load or an atomic that returns writes at VDST (an upper bound): the components its name gives (`x2`, `x3`, `x4`,
+/// `xy`, `xyz`, `xyzw`, `b64`, `b96`, `b128`, the two-address DS forms), plus TFE's status dword (`tfe`: MUBUF and MTBUF word 1
+/// bit 23, MIMG word 0 bit 16 and LWE bit 17, FLAT has none).
+fn mem_dwords(name: &str, enc: Enc, tfe: u16) -> u16 {
+    let comps = if name.ends_with("xyzw") || name.ends_with("x4") || name.ends_with("b128") {
+        4
+    } else if name.ends_with("xyz") || name.ends_with("x3") || name.ends_with("b96") {
+        3
+    } else if name.ends_with("xy") || name.ends_with("x2") || name.ends_with("b64") || name.ends_with("u64") || name.ends_with("i64") || name.ends_with("f64") {
+        2
+    } else {
+        1
+    };
+    // The DS forms that move two values (`ds_read2_b32`, `ds_read2st64_b64`, `ds_wrxchg2_rtn_b32`): twice the width.
+    let two = enc == Enc::Ds && (name.contains("read2") || name.contains("wrxchg2"));
+    comps * if two { 2 } else { 1 } + tfe
+}
+
+/// Whether `i` may write VGPR `v` (any lane). Conservative: the width of a destination counts at its upper bound (the VALU
+/// forms: `valu_dwords`; the memory forms: `mem_dwords`), and an instruction that cannot be told apart counts as a write.
 fn writes_vgpr(i: &Inst, v: u16) -> bool {
     let covers = |d: u16, w: u16| d <= v && v < d + w;
     let Some(name) = i.base_name() else {
@@ -314,11 +400,46 @@ fn writes_vgpr(i: &Inst, v: u16) -> bool {
             if name == "v_writelane_b32" {
                 return i.vdst() == v;
             }
-            covers(i.vdst(), if name.contains("64") || name.contains("qsad") { 4 } else { 1 })
+            covers(i.vdst(), valu_dwords(name))
         }
         Enc::Vintrp => covers(i.vdst(), 1),
-        Enc::Ds => !(name.contains("write") || name.contains("store")) && covers(i.vdst(), 4),
-        Enc::Mubuf | Enc::Mtbuf | Enc::Mimg | Enc::Flat | Enc::Global | Enc::Scratch => !name.contains("store") && covers(i.vdst(), 5),
+        // A DS instruction writes VDST when it reads or returns a value (the `_rtn` atomics, the reads, append and consume,
+        // swizzle, permute, ordered count, the exchange forms); a write or an atomic without a return does not.
+        Enc::Ds => {
+            let returns = ["rtn", "read", "append", "consume", "swizzle", "permute", "ordered", "gws", "condxchg", "wrxchg"].iter().any(|k| name.contains(k));
+            returns && covers(i.vdst(), mem_dwords(name, Enc::Ds, 0))
+        }
+        Enc::Mubuf | Enc::Mtbuf => {
+            let tfe = (i.w1 >> 23 & 1) as u16;
+            if name.contains("store") {
+                false
+            } else if name.contains("atomic") {
+                i.glc() && covers(i.vdst(), mem_dwords(name, i.enc, tfe))
+            } else {
+                covers(i.vdst(), mem_dwords(name, i.enc, tfe))
+            }
+        }
+        Enc::Mimg => {
+            if name.starts_with("image_store") {
+                return false;
+            }
+            let tfe = (i.w0 >> 16 & 3).count_ones() as u16;
+            if name.starts_with("image_atomic") {
+                return i.glc() && covers(i.vdst(), 2 + tfe);
+            }
+            // Components: the gathers return four, the others the DMASK's (the guide's image chapter); an upper bound.
+            let comps = if name.starts_with("image_gather4") { 4 } else { (i.mimg_dmask().count_ones() as u16).max(1) };
+            covers(i.vdst(), comps + tfe)
+        }
+        Enc::Flat | Enc::Global | Enc::Scratch => {
+            if name.contains("store") {
+                false
+            } else if name.contains("atomic") {
+                i.glc() && covers(i.vdst(), mem_dwords(name, i.enc, 0))
+            } else {
+                covers(i.vdst(), mem_dwords(name, i.enc, 0))
+            }
+        }
     }
 }
 
@@ -425,93 +546,111 @@ impl<'a> Flow<'a> {
     }
 }
 
+/// What `scan` found in a program.
+#[derive(Debug, Default, Eq, PartialEq)]
+pub(crate) struct Scan {
+    /// The first cross-lane form not proven where it stands, as its key and reason (`@exec_not_full` where it holds under a
+    /// full EXEC only and the scan cannot show one, `@m0_unknown`, `@m0_over_16_bits`, `@unaligned` and `@outside_lds` for an
+    /// addtid form, `@slot_unproven` for a lane read of a spill slot, `@after_cmpx`, and the form's own reasons: `judge`).
+    pub refused: Option<String>,
+    /// Every such form in program order (the first is `refused`), for a survey.
+    pub all: Vec<String>,
+    /// The pcs of the `v_readfirstlane_b32` sites. Each is proven by how the translation reads it (`first_lane_unproven`),
+    /// not by the scan.
+    pub first_lane: Vec<u32>,
+}
+
 /// Scans `insts` (a program of a group of `group_threads` threads with `lds_bytes` of LDS) for cross-lane forms and
-/// checks each against `PROVEN` and the facts the scan knows where it stands.
+/// checks each against the rules (`judge`) and the facts the scan knows where it stands.
 pub(crate) fn scan(insts: &[Inst], wave64: bool, group_threads: u64, lds_bytes: u64) -> Scan {
+    let g = Group { wave64, threads: group_threads, lds_bytes };
     let targets: HashSet<u32> = insts.iter().filter_map(|i| i.branch_target()).collect();
     let slots: HashSet<(u16, u32)> = insts.iter().filter_map(|i| i.const_lane_op()).filter(|&(w, _, _)| w).map(|(_, v, l)| (v, l)).collect();
     let flow = (!slots.is_empty()).then(|| Flow::new(insts));
-    let mut full = wave64 && group_threads % 64 == 0;
+    let mut full = g.whole_waves();
     let mut exec_eq: Option<u16> = None;
     let mut m0: Option<u32> = None;
     let mut prev_cmpx = false;
-    let mut first_lane = Vec::new();
-    let refuse = |why: String| Scan { refused: Some(why), first_lane: Vec::new() };
+    let mut out = Scan::default();
     for (k, i) in insts.iter().enumerate() {
         if targets.contains(&i.pc) {
             full = false;
             exec_eq = None;
             m0 = None;
         }
-        if let Some(key) = form(i) {
-            if prev_cmpx && key.starts_with("permlane") {
-                return refuse(format!("{key}@after_cmpx"));
-            }
-            if !wave64 {
-                return refuse(format!("{key}@wave32"));
-            }
+        if let Some((key, verdict)) = judge(i, &g) {
             // A lane read of a lane some `v_writelane_b32` writes with a constant lane (a spilled SGPR) reads the translation's
             // slot for it, not the wave's lane: proven where the write is the lane's last (`Flow::slot_clean`).
             let slot = i.const_lane_op().filter(|&(w, v, l)| !w && slots.contains(&(v, l)));
-            if let Some((_, v, l)) = slot {
+            let mut bad: Option<String> = None;
+            if prev_cmpx && key.starts_with("permlane") {
+                bad = Some(format!("{key}@after_cmpx"));
+            } else if let Some((_, v, l)) = slot {
                 if !flow.as_ref().is_some_and(|f| f.slot_clean(k, v, l)) {
-                    return refuse(format!("{key}@slot_unproven"));
+                    bad = Some(format!("readlane:imm{l}@slot_unproven"));
                 }
             } else {
-                match PROVEN.iter().find(|(p, _)| *p == key) {
-                    None => return refuse(key),
-                    Some((_, Exec::Full)) if !full => {
-                        // A first-lane read in a whole-wave group is decided by the translation's own path.
-                        if key == "readfirstlane" && wave64 && group_threads % 64 == 0 {
-                            first_lane.push(i.pc);
-                        } else {
-                            return refuse(format!("{key}@exec_not_full"));
-                        }
-                    }
-                    Some(_) => {}
+                match verdict {
+                    Err(why) => bad = Some(why),
+                    Ok(Need::Full) if !full => bad = Some(format!("{key}@exec_not_full")),
+                    Ok(Need::Path) => out.first_lane.push(i.pc),
+                    Ok(_) => {}
                 }
             }
-            // ds_{write,read}_addtid_b32 address M0[15:0] + {OFFSET1, OFFSET0} + TID * 4 (guide section 12.13): M0 must be a
-            // value measured, and the group's 64 lanes' words inside the program's LDS.
-            if key.starts_with("addtid:") {
-                let Some(m) = m0 else { return refuse(format!("{key}@m0_unknown")) };
-                if !M0_MEASURED.contains(&m) {
-                    return refuse(format!("{key}@m0_not_measured"));
-                }
-                let off = u64::from(i.ds_offset1()) << 8 | u64::from(i.ds_offset0());
-                if u64::from(m) + off + 256 > lds_bytes {
-                    return refuse(format!("{key}@outside_lds"));
-                }
+            // ds_{write,read}_addtid_b32 address M0[15:0] + {OFFSET1, OFFSET0} + TID * 4 (guide section 12.13): M0 a constant of
+            // at most 16 bits (the translation adds all of M0), the address 4-aligned (the translation drops the low two bits),
+            // and the existing lanes' words (up to one wave's) inside the program's LDS.
+            if bad.is_none() && key.starts_with("addtid:") {
+                bad = match m0 {
+                    None => Some(format!("{key}@m0_unknown")),
+                    Some(m) if m > 0xFFFF => Some(format!("{key}@m0_over_16_bits")),
+                    Some(m) => {
+                        let at = u64::from(m) + (u64::from(i.ds_offset1()) << 8 | u64::from(i.ds_offset0()));
+                        if at % 4 != 0 {
+                            Some(format!("{key}@unaligned"))
+                        } else if at + 4 * g.threads.min(g.wave()) > lds_bytes {
+                            Some(format!("{key}@outside_lds"))
+                        } else {
+                            None
+                        }
+                    }
+                };
+            }
+            if let Some(why) = bad {
+                out.refused.get_or_insert_with(|| why.clone());
+                out.all.push(why);
             }
         }
         prev_cmpx = i.base_name().is_some_and(|n| n.starts_with("v_cmpx"));
         m0 = m0_after(i, m0);
-        if sets_exec_full(i, exec_eq) {
-            full = true;
+        if sets_exec_full(i, exec_eq, wave64) {
+            full = g.whole_waves();
             exec_eq = None;
         } else if writes_exec(i) {
             full = false;
-            exec_eq = copies_exec_from(i);
+            exec_eq = if wave64 { copies_exec_from(i) } else { None };
         } else if exec_eq.is_some_and(|x| may_write_sgpr_pair(i, x)) {
             exec_eq = None;
         }
     }
-    Scan { refused: None, first_lane }
+    out
 }
 
 /// The first `v_readfirstlane_b32` of `sites` (`Scan::first_lane`) whose translation does not read the first active lane
 /// of the whole wave exactly as the guide defines it (section 12.8: "Lane# = FindFirst1fromLSB(exec) (Lane# = 0 if exec is
-/// zero)"), as its key. `report` is `rdna::translate::Output::first_lane`. Only the exchange path is proven for every EXEC:
-/// the probe equals the guide on all 77 patterns at 32-lane subgroups (what the engine asks of the pipeline), in a uniform
-/// block of a 64-thread group; a path that reads only a subgroup, the invocation's own value or an append's leader is not.
+/// zero)"), as its key. `report` is `rdna::translate::Output::first_lane`. Two paths are exact for every EXEC and every
+/// group size (the translation, `T::wave_read_first`): the exchange path, which combines the two 32-lane halves of a wave64
+/// through workgroup memory (lanes past the group's end do not count) and the one-subgroup path, where the wave is the
+/// subgroup (a wave32) or the group is at most 32 threads (the other half of the wave has no work-item): the first set bit
+/// of the subgroup's ballot of EXEC, lane 0 if none, read by a shuffle. A path that reads only a subgroup of a wave64, the
+/// invocation's own value or an append's leader is not.
 pub(crate) fn first_lane_unproven(sites: &[u32], report: &[(u32, FirstLane)]) -> Option<String> {
     for &pc in sites {
         let mut seen = false;
         for (_, how) in report.iter().filter(|(at, _)| *at == pc) {
             seen = true;
             let name = match how {
-                FirstLane::Exchange => continue,
-                FirstLane::OneSubgroup => "one_subgroup",
+                FirstLane::Exchange | FirstLane::OneSubgroup => continue,
                 FirstLane::SubgroupWaves => "subgroup_waves",
                 FirstLane::SubgroupOnly => "subgroup_only",
                 FirstLane::Leader => "append_result",
@@ -535,11 +674,9 @@ mod tests {
         rdna::decode_program(words).unwrap()
     }
 
-    /// The scan's verdict as the older tests state it: the key refused, `readfirstlane@exec_not_full` for a first-lane
-    /// site left to the translation's path, None when proven.
-    fn unproven_cross_lane(insts: &[Inst], wave64: bool, threads: u64) -> Option<String> {
-        let s = scan(insts, wave64, threads, 1 << 16);
-        s.refused.or_else(|| (!s.first_lane.is_empty()).then(|| "readfirstlane@exec_not_full".to_string()))
+    /// The scan's verdict: the first refusal, or None when every form is proven (a first-lane site is left to the translation).
+    fn refused(words: &[u32], wave64: bool, threads: u64) -> Option<String> {
+        scan(&decode(words), wave64, threads, 1 << 16).refused
     }
 
     /// The game's OR-reduction block (DPP row_shr 1, 2, 4, 8; permlanex16; readlane 31 and 63).
@@ -558,93 +695,166 @@ mod tests {
         head.into_iter().chain(body).chain(asm::sopp("s_endpgm", 0)).collect()
     }
 
+    const SHR1: &str = "dpp16:0x111:bc0:fi0:bank f:row f@exec_not_full";
+
     #[test]
     fn the_games_reduction_is_proven_after_orn2_saveexec_and_not_after_a_partial_exec() {
         // s_orn2_saveexec_b64 is SOP1: vcc = exec; exec = exec | ~exec.
         let orn2 = asm::sop1("s_orn2_saveexec_b64", VCC, EXEC);
-        let full = with(orn2, reduce());
-        assert_eq!(unproven_cross_lane(&decode(&full), true, 64), None);
-        // The same block after `s_mov_b64 exec, vcc` (EXEC unknown): the first row_shr form is held back.
+        assert_eq!(refused(&with(orn2, reduce()), true, 64), None);
+        // The same block after `s_mov_b64 exec, vcc` (EXEC unknown): the first row_shr form is held back, and so is the permlane.
         let unknown = with(asm::sop1("s_mov_b64", EXEC, VCC), reduce());
-        assert_eq!(unproven_cross_lane(&decode(&unknown), true, 64).as_deref(), Some("dpp16:v_or_b32:0x111:bc0:fi0:bank f:row f:alias d=s0,d=s1,s0=s1@exec_not_full"));
+        let found = scan(&decode(&unknown), true, 64, 0);
+        assert_eq!(found.refused.as_deref(), Some(SHR1));
+        assert_eq!(found.all.len(), 5, "{:?}", found.all);
+        assert_eq!(found.all[4], "permlanex16:fi0@exec_not_full");
         // `s_mov_b64 exec, -1` is a full EXEC again.
         let again = with([asm::sop1("s_mov_b64", EXEC, VCC), asm::sop1("s_mov_b64", EXEC, NEG1)].concat(), reduce());
-        assert_eq!(unproven_cross_lane(&decode(&again), true, 64), None);
+        assert_eq!(refused(&again, true, 64), None);
         // A v_cmpx in between clears it.
         let cmpx = with([asm::sop1("s_mov_b64", EXEC, NEG1), asm::vopc("v_cmpx_lg_u32", ZERO, v(6))].concat(), reduce());
-        assert!(unproven_cross_lane(&decode(&cmpx), true, 64).unwrap().ends_with("@exec_not_full"));
+        assert_eq!(refused(&cmpx, true, 64).as_deref(), Some(SHR1));
+        // A group that is not a whole number of waves is never full, even after `s_mov_b64 exec, -1`.
+        assert_eq!(refused(&with(asm::sop1("s_mov_b64", EXEC, NEG1), reduce()), true, 40).as_deref(), Some(SHR1));
     }
 
     #[test]
     fn a_branch_target_clears_the_full_exec() {
         // s_mov_b64 exec, -1; s_cbranch_execz +0 (the next instruction is its own target); the reduction.
         let p = with([asm::sop1("s_mov_b64", EXEC, NEG1), asm::sopp("s_cbranch_execz", 0)].concat(), reduce());
-        assert!(unproven_cross_lane(&decode(&p), true, 64).unwrap().ends_with("@exec_not_full"));
-    }
-
-    #[test]
-    fn the_gradient_forms_hold_under_any_exec_and_other_controls_are_refused() {
-        let grad = |ctrl: u32, name: &str, bc: u32| {
-            let body = if name == "v_mov_b32" { asm::vop1_dpp(name, 3, 1, ctrl, bc, 0, 0xF, 0xF) } else { asm::vop2_dpp(name, 3, 1, 5, ctrl, bc, 0, 0xF, 0xF) };
-            with(asm::sop1("s_mov_b64", EXEC, VCC), body)
-        };
-        for ctrl in [0xb1, 0x128] {
-            for name in ["v_mov_b32", "v_sub_f32"] {
-                assert_eq!(unproven_cross_lane(&decode(&grad(ctrl, name, 1)), true, 8), None, "{name} {ctrl:#x}");
-            }
-        }
-        // bound_ctrl 0 on a gradient control, another control (row_ror 3), a fetch-inactive set.
-        assert_eq!(unproven_cross_lane(&decode(&grad(0xb1, "v_sub_f32", 0)), true, 64).as_deref(), Some("dpp16:v_sub_f32:0xb1:bc0:fi0:bank f:row f:alias none"));
-        assert_eq!(unproven_cross_lane(&decode(&grad(0x123, "v_mov_b32", 1)), true, 64).as_deref(), Some("dpp16:v_mov_b32:0x123:bc1:fi0:bank f:row f:alias none"));
-        let fi = with(vec![], asm::vop2_dpp("v_sub_f32", 3, 1, 5, 0xb1, 1, 1, 0xF, 0xF));
-        assert_eq!(unproven_cross_lane(&decode(&fi), true, 64).as_deref(), Some("dpp16:v_sub_f32:0xb1:bc1:fi1:bank f:row f:alias none"));
+        assert_eq!(refused(&p, true, 64).as_deref(), Some(SHR1));
     }
 
     #[test]
     fn a_wrexec_write_clears_the_full_exec() {
         for name in ["s_andn1_wrexec_b64", "s_andn2_wrexec_b64"] {
             let p = with([asm::sop1("s_mov_b64", EXEC, NEG1), asm::sop1(name, VCC, VCC)].concat(), reduce());
-            assert!(unproven_cross_lane(&decode(&p), true, 64).unwrap().ends_with("@exec_not_full"), "{name}");
+            assert_eq!(refused(&p, true, 64).as_deref(), Some(SHR1), "{name}");
         }
     }
 
-    #[test]
-    fn a_register_aliasing_the_probe_did_not_run_is_refused_by_its_key() {
-        let one = |d: u32, s0: u32, s1: u32| with(vec![], asm::vop2_dpp("v_or_b32", d, s0, s1, 0x111, 0, 0, 0xF, 0xF));
-        // Distinct registers and all one register were run (the start of a 64 thread group is a full EXEC).
-        assert_eq!(unproven_cross_lane(&decode(&one(3, 1, 5)), true, 64), None);
-        assert_eq!(unproven_cross_lane(&decode(&one(1, 1, 1)), true, 64), None);
-        // A shared source and second operand with another destination was run for v_sub_f32 only, not v_or_b32.
-        assert_eq!(unproven_cross_lane(&decode(&one(3, 1, 1)), true, 64).as_deref(), Some("dpp16:v_or_b32:0x111:bc0:fi0:bank f:row f:alias s0=s1"));
-        assert_eq!(unproven_cross_lane(&decode(&one(1, 1, 5)), true, 64).as_deref(), Some("dpp16:v_or_b32:0x111:bc0:fi0:bank f:row f:alias d=s0"));
+    /// `op d, dpp(s0), s1` with every register distinct; the aliasing never matters (the sources are read before the write).
+    fn dpp(name: &str, ctrl: u32, bc: u32, fi: u32) -> Vec<u32> {
+        asm::vop2_dpp(name, 3, 1, 5, ctrl, bc, fi, 0xF, 0xF)
     }
 
     #[test]
-    fn readfirstlane_needs_a_full_exec_and_the_start_of_a_64_thread_group_is_one() {
-        let p = with(vec![], asm::vop1("v_readfirstlane_b32", 7, v(3)));
-        assert_eq!(unproven_cross_lane(&decode(&p), true, 64), None);
-        assert_eq!(unproven_cross_lane(&decode(&p), true, 128), None);
-        assert_eq!(unproven_cross_lane(&decode(&p), true, 40).as_deref(), Some("readfirstlane@exec_not_full"));
-        assert_eq!(unproven_cross_lane(&decode(&p), false, 64).as_deref(), Some("readfirstlane@wave32"));
-        let after = with(asm::sop1("s_mov_b64", EXEC, VCC), asm::vop1("v_readfirstlane_b32", 7, v(3)));
-        assert_eq!(unproven_cross_lane(&decode(&after), true, 64).as_deref(), Some("readfirstlane@exec_not_full"));
+    fn dpp16_holds_for_every_op_register_aliasing_and_mask_where_the_guide_defines_it() {
+        let partial = |body: Vec<u32>| with(asm::sop1("s_mov_b64", EXEC, VCC), body);
+        let full = |body: Vec<u32>| with(asm::sop1("s_orn2_saveexec_b64", VCC, EXEC), body);
+        // Any op, any aliasing, any bank and row mask: the same verdict under a full EXEC.
+        for name in ["v_or_b32", "v_add_f32", "v_add_u32", "v_sub_f32", "v_min_f32", "v_mul_f32", "v_xor_b32", "v_and_b32"] {
+            for (d, s0, s1) in [(3, 1, 5), (1, 1, 1), (3, 1, 1), (1, 1, 5), (5, 1, 5)] {
+                let p = asm::vop2_dpp(name, d, s0, s1, 0x111, 0, 0, 0xF, 0xF);
+                assert_eq!(refused(&full(p), true, 64), None, "{name} {d} {s0} {s1}");
+            }
+            assert_eq!(refused(&full(asm::vop2_dpp(name, 3, 1, 5, 0x111, 0, 0, 0x5, 0xA)), true, 64), None, "{name} masks");
+        }
+        // Every control of the guide's table 91, under a full EXEC, FI 0, BC 0.
+        for ctrl in (0x000..=0x0FF).chain(0x101..=0x10F).chain(0x111..=0x11F).chain(0x121..=0x12F).chain([0x140, 0x141]).chain(0x150..=0x16F) {
+            assert_eq!(refused(&full(dpp("v_or_b32", ctrl, 0, 0)), true, 64), None, "{ctrl:#x}");
+        }
+        // The controls the guide does not list.
+        for ctrl in [0x100, 0x110, 0x120, 0x130, 0x142, 0x14F, 0x170, 0x1FF] {
+            assert_eq!(refused(&full(dpp("v_or_b32", ctrl, 0, 0)), true, 64), Some(format!("dpp16:{ctrl:#x}:bc0:fi0:bank f:row f@ctrl_not_in_guide")), "{ctrl:#x}");
+        }
+        // FI 0 and BC 0: a full EXEC only. BC 1 (the source always inside the row) and FI 1: every EXEC.
+        assert_eq!(refused(&partial(dpp("v_or_b32", 0x111, 0, 0)), true, 64).as_deref(), Some(SHR1));
+        assert_eq!(refused(&partial(dpp("v_or_b32", 0xb1, 1, 0)), true, 64), None);
+        assert_eq!(refused(&partial(dpp("v_or_b32", 0x128, 1, 0)), true, 64), None);
+        assert_eq!(refused(&partial(dpp("v_or_b32", 0x111, 0, 1)), true, 64), None);
+        assert_eq!(refused(&partial(dpp("v_or_b32", 0xb1, 1, 1)), true, 64), None);
+        assert_eq!(refused(&partial(dpp("v_or_b32", 0xb1, 0, 1)), true, 64), None);
+        // BC 1 on a shift: the guide gives the value of an out-of-row source no value.
+        assert_eq!(refused(&partial(dpp("v_or_b32", 0x111, 1, 0)), true, 64).as_deref(), Some("dpp16:0x111:bc1:fi0:bank f:row f@bc1_out_of_range_value"));
+        assert_eq!(refused(&partial(dpp("v_or_b32", 0x101, 1, 1)), true, 64).as_deref(), Some("dpp16:0x101:bc1:fi1:bank f:row f@bc1_out_of_range_value"));
+        // FI 1 reads an off lane's VGPR: its row must exist.
+        assert_eq!(refused(&partial(dpp("v_or_b32", 0x111, 0, 1)), true, 40).as_deref(), Some("dpp16:0x111:bc0:fi1:bank f:row f@partial_row"));
+        assert_eq!(refused(&partial(dpp("v_or_b32", 0x111, 0, 1)), true, 48), None);
+        // A compare writes a mask, a modifier is not defined, a carry form needs its source inside the row and every lane's write.
+        let cmp = with(vec![], vec![vec![0x7C00_0000 | asm::op(rdna::Enc::Vopc, "v_cmp_lt_f32") << 17 | 5 << 9 | 250, 1 | 0xb1 << 8 | 1 << 19 | 0xF << 24 | 0xF << 28]].concat());
+        assert_eq!(refused(&cmp, true, 64).as_deref(), Some("dpp16:0xb1:bc1:fi0:bank f:row f@encoding"));
+        let neg = with(vec![], vec![0x0000_0000 | asm::op(rdna::Enc::Vop2, "v_or_b32") << 25 | 3 << 17 | 5 << 9 | 250, 1 | 0x111 << 8 | 1 << 20 | 0xF << 24 | 0xF << 28].to_vec());
+        assert_eq!(refused(&neg, true, 64).as_deref(), Some("dpp16:0x111:bc0:fi0:bank f:row f@modifiers"));
+        let addc = |ctrl: u32, bank: u32| with(asm::sop1("s_mov_b64", EXEC, VCC), asm::vop2_dpp("v_addc_co_u32", 1, 1, 5, ctrl, 1, 0, bank, 0xF));
+        assert_eq!(refused(&addc(0xb1, 0xF), true, 64), None);
+        assert_eq!(refused(&addc(0xb1, 0x3), true, 64).as_deref(), Some("dpp16:0xb1:bc1:fi0:bank 3:row f@carry_under_dpp"));
+        // v_mov_b32 and the VOP1 form.
+        assert_eq!(refused(&partial(asm::vop1_dpp("v_mov_b32", 3, 1, 0xb1, 1, 0, 0xF, 0xF)), true, 64), None);
+        // A wave32 program: the same rules (a wave32's EXEC starts full when the group is whole waves).
+        assert_eq!(refused(&with(vec![], dpp("v_or_b32", 0x111, 0, 0)), false, 64), None);
+        assert_eq!(refused(&with(vec![], dpp("v_or_b32", 0x111, 0, 0)), false, 48).as_deref(), Some(SHR1));
+        assert_eq!(refused(&with(asm::sop1("s_mov_b32", EXEC, NEG1), dpp("v_or_b32", 0x111, 0, 0)), false, 64), None);
+        assert_eq!(refused(&with(asm::sop1("s_mov_b32", EXEC, NEG1), dpp("v_or_b32", 0x111, 0, 0)), true, 64).as_deref(), Some(SHR1));
     }
 
     #[test]
-    fn lane_reads_by_other_lanes_and_the_lds_exchanges_are_refused() {
-        let lane = |n: u32| with(vec![], asm::vop3("v_readlane_b32_e64", 28, v(1), k(n), 0, 0));
-        assert_eq!(unproven_cross_lane(&decode(&lane(31)), true, 8), None);
-        assert_eq!(unproven_cross_lane(&decode(&lane(5)), true, 8).as_deref(), Some("readlane:imm5"));
-        let sgpr = with(vec![], asm::vop3("v_readlane_b32_e64", 28, v(1), 4, 0, 0));
-        assert_eq!(unproven_cross_lane(&decode(&sgpr), true, 8).as_deref(), Some("readlane:src4"));
-        let swz = with(vec![], asm::ds("ds_swizzle_b32", 0, 0, 1, 0, 0));
-        assert_eq!(unproven_cross_lane(&decode(&swz), true, 64).as_deref(), Some("ds_swizzle_b32"));
-        let addtid = |off: u32| with(asm::sop1("s_mov_b32", M0, 128), asm::ds("ds_read_addtid_b32", 0, 0, 1, off, 0));
-        assert_eq!(unproven_cross_lane(&decode(&addtid(0)), true, 8), None);
-        assert_eq!(unproven_cross_lane(&decode(&addtid(8)), true, 8).as_deref(), Some("addtid:ds_read_addtid_b32:off0=8:off1=0:m0 0|128|256 only"));
+    fn dpp8_holds_with_fetch_inactive_under_every_exec_and_without_under_a_full_one() {
+        let partial = |body: Vec<u32>| with(asm::sop1("s_mov_b64", EXEC, VCC), body);
+        let d8 = |code: u32, sel: u32| vec![0x0000_0000 | asm::op(rdna::Enc::Vop2, "v_or_b32") << 25 | 3 << 17 | 5 << 9 | code, 1 | sel << 8];
+        for sel in [0x0, 0xFFFFFF, 0x688B01, 0x123456] {
+            assert_eq!(refused(&partial(d8(234, sel)), true, 64), None, "{sel:#x}");
+            assert_eq!(refused(&partial(d8(233, sel)), true, 64).as_deref(), Some("dpp8:fi0@exec_not_full"), "{sel:#x}");
+            assert_eq!(refused(&with(vec![], d8(233, sel)), true, 64), None, "{sel:#x}");
+        }
+        assert_eq!(refused(&partial(d8(234, 1)), true, 36).as_deref(), Some("dpp8:fi1@partial_group"));
+    }
+
+    #[test]
+    fn a_lane_read_takes_any_constant_lane_under_every_exec() {
+        let partial = |body: Vec<u32>| with(asm::sop1("s_mov_b64", EXEC, VCC), body);
+        let lane = |n: u32| asm::vop3("v_readlane_b32_e64", 28, v(1), k(n), 0, 0);
+        for n in 0..=64 {
+            assert_eq!(refused(&partial(lane(n)), true, 64), None, "{n}");
+        }
+        // The inline constants -1 (lane 63), -16 (lane 48) and a literal.
+        assert_eq!(refused(&partial(asm::vop3("v_readlane_b32_e64", 28, v(1), NEG1, 0, 0)), true, 64), None);
+        assert_eq!(refused(&partial(asm::vop3("v_readlane_b32_e64", 28, v(1), 208, 0, 0)), true, 64), None);
+        // A lane the group's last wave has no work-item in; a lane of a whole wave; wave32 takes the lane mod 32.
+        assert_eq!(refused(&partial(lane(30)), true, 24), Some("readlane:imm30@lane_absent".to_string()));
+        assert_eq!(refused(&partial(lane(23)), true, 24), None);
+        assert_eq!(refused(&partial(lane(30)), true, 88), Some("readlane:imm30@lane_absent".to_string()));
+        assert_eq!(refused(&partial(lane(63)), true, 128), None);
+        assert_eq!(refused(&partial(lane(40)), false, 32), None);
+        assert_eq!(refused(&partial(lane(40)), false, 40).as_deref(), Some("readlane:imm8@lane_absent"));
+        assert_eq!(refused(&partial(lane(39)), false, 40), None);
+        // An SGPR lane select, a VGPR source that is not a VGPR.
+        assert_eq!(refused(&partial(asm::vop3("v_readlane_b32_e64", 28, v(1), 4, 0, 0)), true, 64), None);
+        assert_eq!(refused(&partial(asm::vop3("v_readlane_b32_e64", 28, v(1), 4, 0, 0)), true, 40).as_deref(), Some("readlane@lane_unknown_in_partial_wave"));
+        assert_eq!(refused(&partial(asm::vop3("v_readlane_b32_e64", 28, v(1), 126, 0, 0)), true, 64).as_deref(), Some("readlane@lane_not_scalar"));
+        assert_eq!(refused(&partial(asm::vop3("v_readlane_b32_e64", 28, 7, k(3), 0, 0)), true, 64).as_deref(), Some("readlane:imm3@source_not_vgpr"));
+    }
+
+    #[test]
+    fn the_permlanes_take_any_constant_selects_with_fetch_inactive_under_every_exec() {
+        let partial = |body: Vec<u32>| with(asm::sop1("s_mov_b64", EXEC, VCC), body);
+        let x16 = |s1: u32, s2: u32, opsel: u32| asm::vop3("v_permlanex16_b32", 0, v(1), s1, s2, opsel);
+        let p16 = |s1: u32, s2: u32, opsel: u32| asm::vop3("v_permlane16_b32", 0, v(1), s1, s2, opsel);
+        assert_eq!(refused(&partial(x16(NEG1, NEG1, 1)), true, 64), None);
+        assert_eq!(refused(&partial(p16(k(5), 193, 3)), true, 64), None);
+        assert_eq!(refused(&partial(x16(NEG1, NEG1, 2)), true, 64).as_deref(), Some("permlanex16:fi0@exec_not_full"));
+        assert_eq!(refused(&partial(p16(k(5), 193, 0)), true, 64).as_deref(), Some("permlane16:fi0@exec_not_full"));
+        assert_eq!(refused(&with(asm::sop1("s_mov_b64", EXEC, NEG1), x16(NEG1, NEG1, 2)), true, 64), None);
+        // An SGPR select is a scalar value, EXEC is not; a reserved op_sel bit, a group whose rows are not whole.
+        assert_eq!(refused(&partial(x16(4, 6, 1)), true, 64), None);
+        assert_eq!(refused(&partial(x16(4, 126, 1)), true, 64).as_deref(), Some("permlanex16:fi1@lanesel_not_scalar"));
+        assert_eq!(refused(&partial(x16(NEG1, NEG1, 5)), true, 64).as_deref(), Some("permlanex16:fi1@opsel_reserved"));
+        assert_eq!(refused(&partial(x16(NEG1, NEG1, 1)), true, 48).as_deref(), Some("permlanex16:fi1@partial_row"));
+        assert_eq!(refused(&partial(p16(NEG1, NEG1, 1)), true, 48), None);
+        // Not directly after a v_cmpx (guide 6.10); another instruction between is allowed.
+        let after = with([asm::sop1("s_mov_b64", EXEC, NEG1), asm::vopc("v_cmpx_lg_u32", ZERO, v(6))].concat(), x16(NEG1, NEG1, 1));
+        assert_eq!(refused(&after, true, 64).as_deref(), Some("permlanex16:fi1@after_cmpx"));
+        let between = with([asm::vopc("v_cmpx_lg_u32", ZERO, v(6)), asm::vop1("v_mov_b32", 0, v(0))].concat(), x16(NEG1, NEG1, 1));
+        assert_eq!(refused(&between, true, 64), None);
+    }
+
+    #[test]
+    fn the_lds_lane_forms_by_address_are_refused_by_name() {
+        for name in ["ds_swizzle_b32", "ds_permute_b32", "ds_bpermute_b32"] {
+            assert_eq!(refused(&with(vec![], asm::ds(name, 0, 0, 1, 0, 0)), true, 64).as_deref(), Some(name));
+        }
         // No cross-lane form: nothing to refuse.
-        let plain = with(vec![], asm::vop2("v_or_b32", 1, v(1), 1));
-        assert_eq!(unproven_cross_lane(&decode(&plain), true, 8), None);
+        assert_eq!(refused(&with(vec![], asm::vop2("v_or_b32", 1, v(1), 1)), true, 8), None);
     }
 
     /// The game's second reduction of cs 0x1008a08e00 (pc 0xe7c to 0xeb8): `s_mov_b64 exec, s42`, zeroing moves, `s_orn2_saveexec_b64
@@ -654,28 +864,26 @@ mod tests {
         with(head, reduce())
     }
 
-    const EXEC_NOT_FULL: &str = "dpp16:v_or_b32:0x111:bc0:fi0:bank f:row f:alias d=s0,d=s1,s0=s1@exec_not_full";
-
     #[test]
     fn orn2_saveexec_of_the_pair_exec_was_copied_from_is_a_full_exec() {
         // Group of 8 threads: nothing is full at the start, so only the rule can make the reduction proven.
-        assert_eq!(unproven_cross_lane(&decode(&s42_block(vec![])), true, 8), None);
+        assert_eq!(refused(&s42_block(vec![]), true, 64), None);
         // The ISA gives X | ~X for EXEC == X; with the orn2 reading another pair it does not hold.
         let other = with([asm::sop1("s_mov_b64", EXEC, 42), asm::sop1("s_orn2_saveexec_b64", VCC, 44)].concat(), reduce());
-        assert_eq!(unproven_cross_lane(&decode(&other), true, 8).as_deref(), Some(EXEC_NOT_FULL));
+        assert_eq!(refused(&other, true, 64).as_deref(), Some(SHR1));
         // A write to s42 or s43 after the copy drops the fact (SALU, lane read, compare, scalar load); s44 does not.
         for extra in [asm::sop1("s_mov_b32", 42, ZERO), asm::sop1("s_mov_b32", 43, ZERO), asm::sop1("s_mov_b64", 42, ZERO), asm::sop1("s_mov_b64", 41, ZERO),
             asm::vop3("v_readlane_b32_e64", 43, v(1), k(31), 0, 0), asm::vop3("v_cmp_lt_f32", 42, v(1), v(2), 0, 0)] {
-            assert_eq!(unproven_cross_lane(&decode(&s42_block(extra.clone())), true, 8).as_deref(), Some(EXEC_NOT_FULL), "{extra:x?}");
+            assert_eq!(refused(&s42_block(extra.clone()), true, 64).as_deref(), Some(SHR1), "{extra:x?}");
         }
         for extra in [asm::sop1("s_mov_b32", 44, ZERO), asm::vop3("v_readlane_b32_e64", 40, v(1), k(31), 0, 0)] {
-            assert_eq!(unproven_cross_lane(&decode(&s42_block(extra.clone())), true, 8), None, "{extra:x?}");
+            assert_eq!(refused(&s42_block(extra.clone()), true, 64), None, "{extra:x?}");
         }
         // A second EXEC write between (another copy) and a branch target between drop it too.
         let again = with([asm::sop1("s_mov_b64", EXEC, 42), asm::sop1("s_mov_b64", EXEC, 10), asm::sop1("s_orn2_saveexec_b64", VCC, 42)].concat(), reduce());
-        assert_eq!(unproven_cross_lane(&decode(&again), true, 8).as_deref(), Some(EXEC_NOT_FULL));
+        assert_eq!(refused(&again, true, 64).as_deref(), Some(SHR1));
         let branch = with([asm::sop1("s_mov_b64", EXEC, 42), asm::sopp("s_cbranch_execz", 0), asm::sop1("s_orn2_saveexec_b64", VCC, 42)].concat(), reduce());
-        assert_eq!(unproven_cross_lane(&decode(&branch), true, 8).as_deref(), Some(EXEC_NOT_FULL));
+        assert_eq!(refused(&branch, true, 64).as_deref(), Some(SHR1));
     }
 
     #[test]
@@ -686,73 +894,56 @@ mod tests {
                 asm::sop1("s_orn2_saveexec_b64", VCC, VCC)].concat();
             with(head, reduce())
         };
-        assert_eq!(unproven_cross_lane(&decode(&block(vec![])), true, 8), None);
+        assert_eq!(refused(&block(vec![]), true, 64), None);
         // A VOPC (writes VCC) or a VOP3 compare into VCC between: unknown again.
         for extra in [asm::vopc("v_cmp_lt_f32", ZERO, v(6)), asm::vop3("v_cmp_lt_f32", 106, v(1), v(2), 0, 0)] {
-            assert_eq!(unproven_cross_lane(&decode(&block(extra.clone())), true, 8).as_deref(), Some(EXEC_NOT_FULL), "{extra:x?}");
+            assert_eq!(refused(&block(extra.clone()), true, 64).as_deref(), Some(SHR1), "{extra:x?}");
         }
     }
 
-
-    /// `op v1, dpp(v1), v1` (the reduction shape: the destination, the DPP source and the second operand one register).
-    fn dpp_in_place(name: &str, ctrl: u32, bc: u32) -> Vec<u32> {
-        asm::vop2_dpp(name, 1, 1, 1, ctrl, bc, 0, 0xF, 0xF)
-    }
-
     #[test]
-    fn the_add_forms_measured_are_proven_under_the_exec_their_probe_held_for() {
-        let orn2 = |body: Vec<u32>| with(asm::sop1("s_orn2_saveexec_b64", VCC, EXEC), body);
-        let partial = |body: Vec<u32>| with(asm::sop1("s_mov_b64", EXEC, VCC), body);
-        // row_shr:1 with bound_ctrl 0 holds under a full EXEC only (the write is skipped where the source lane is off).
-        for name in ["v_add_f32", "v_add_u32"] {
-            assert_eq!(unproven_cross_lane(&decode(&orn2(dpp_in_place(name, 0x111, 0))), true, 8), None, "{name}");
-            let key = format!("dpp16:{name}:0x111:bc0:fi0:bank f:row f:alias d=s0,d=s1,s0=s1@exec_not_full");
-            assert_eq!(unproven_cross_lane(&decode(&partial(dpp_in_place(name, 0x111, 0))), true, 8).as_deref(), Some(key.as_str()), "{name}");
-        }
-        // quad_perm [1,0,3,2] with bound_ctrl 1 holds under every EXEC.
-        assert_eq!(unproven_cross_lane(&decode(&partial(dpp_in_place("v_add_f32", 0xb1, 1))), true, 8), None);
-        // Not measured: the carry add (it writes VCC), row_shr:3, the same add with bound_ctrl 1 on row_shr.
-        let addc = partial(asm::vop2_dpp("v_addc_co_u32", 1, 1, 5, 0xb1, 1, 0, 0xF, 0xF));
-        assert_eq!(unproven_cross_lane(&decode(&addc), true, 8).as_deref(), Some("dpp16:v_addc_co_u32:0xb1:bc1:fi0:bank f:row f:alias d=s0"));
-        assert!(unproven_cross_lane(&decode(&orn2(dpp_in_place("v_add_f32", 0x113, 0))), true, 8).is_some());
-        assert!(unproven_cross_lane(&decode(&orn2(dpp_in_place("v_add_f32", 0x111, 1))), true, 8).is_some());
-    }
-
-    #[test]
-    fn an_addtid_form_needs_a_known_measured_m0_and_words_inside_the_lds() {
-        let addtid = |head: Vec<u32>| with(head, asm::ds("ds_write_addtid_b32", 0, 1, 0, 0, 6));
+    fn an_addtid_form_takes_any_offset_and_any_known_m0_inside_the_lds() {
+        let addtid = |head: Vec<u32>, off0: u32, off1: u32| with(head, asm::ds("ds_write_addtid_b32", 0, 1, 0, off0, off1));
         let m0_is = |value: u32| asm::sopk("s_movk_i32", M0, value);
+        let key = "addtid:ds_write_addtid_b32:off0=0:off1=6";
         // offset1 6 is 1536 bytes: 64 lanes' words end at M0 + 1536 + 256.
-        assert_eq!(scan(&decode(&addtid(m0_is(0))), true, 64, 2048), Scan::default());
-        assert_eq!(scan(&decode(&addtid(m0_is(0))), true, 64, 1792), Scan::default());
-        let key = "addtid:ds_write_addtid_b32:off0=0:off1=6:m0 0|128|256 only";
-        assert_eq!(scan(&decode(&addtid(m0_is(0))), true, 64, 1791).refused, Some(format!("{key}@outside_lds")));
-        assert_eq!(scan(&decode(&addtid(m0_is(128))), true, 64, 2048).refused, None);
-        assert_eq!(scan(&decode(&addtid(m0_is(4))), true, 64, 2048).refused, Some(format!("{key}@m0_not_measured")));
+        assert_eq!(scan(&decode(&addtid(m0_is(0), 0, 6)), true, 64, 1792).refused, None);
+        assert_eq!(scan(&decode(&addtid(m0_is(0), 0, 6)), true, 64, 1791).refused, Some(format!("{key}@outside_lds")));
+        // Every M0 the sixteen bits hold and the LDS has room for, and every offset.
+        for m0 in [0, 4, 128, 256, 1000, 4096, 0x7FFC] {
+            assert_eq!(scan(&decode(&addtid(m0_is(m0), 0, 0)), true, 64, 0x8000 + 256).refused, None, "{m0}");
+        }
+        for off1 in 0..=20 {
+            assert_eq!(scan(&decode(&addtid(m0_is(128), 4, off1)), true, 64, 128 + 4 + (20 << 8) + 256).refused, None, "{off1}");
+        }
+        // M0 over sixteen bits (a negative movk is one), an unaligned address, a group of 8 threads (8 words).
+        assert_eq!(scan(&decode(&addtid(m0_is(0x8000), 0, 0)), true, 64, 1 << 20).refused.as_deref(), Some("addtid:ds_write_addtid_b32:off0=0:off1=0@m0_over_16_bits"));
+        assert_eq!(scan(&decode(&addtid(asm::sop1("s_mov_b32", M0, 0x30000 >> 0), 0, 0)), true, 64, 1 << 20).refused.is_some(), true);
+        assert_eq!(scan(&decode(&addtid(m0_is(2), 0, 0)), true, 64, 1 << 20).refused.as_deref(), Some("addtid:ds_write_addtid_b32:off0=0:off1=0@unaligned"));
+        assert_eq!(scan(&decode(&addtid(m0_is(0), 1, 0)), true, 64, 1 << 20).refused.as_deref(), Some("addtid:ds_write_addtid_b32:off0=1:off1=0@unaligned"));
+        assert_eq!(scan(&decode(&addtid(m0_is(0), 0, 0)), true, 8, 32).refused, None);
+        assert_eq!(scan(&decode(&addtid(m0_is(0), 0, 0)), true, 8, 31).refused.as_deref(), Some("addtid:ds_write_addtid_b32:off0=0:off1=0@outside_lds"));
         // M0 never set, set from an SGPR, set then overwritten by a lane read, or set before a branch target: unknown.
-        assert_eq!(scan(&decode(&addtid(vec![])), true, 64, 2048).refused, Some(format!("{key}@m0_unknown")));
-        assert_eq!(scan(&decode(&addtid(asm::sop1("s_mov_b32", M0, 5))), true, 64, 2048).refused, Some(format!("{key}@m0_unknown")));
+        let key0 = "addtid:ds_write_addtid_b32:off0=0:off1=0@m0_unknown";
+        assert_eq!(scan(&decode(&addtid(vec![], 0, 0)), true, 64, 2048).refused.as_deref(), Some(key0));
+        assert_eq!(scan(&decode(&addtid(asm::sop1("s_mov_b32", M0, 5), 0, 0)), true, 64, 2048).refused.as_deref(), Some(key0));
         let lane_read = [m0_is(0), asm::vop3("v_readlane_b32_e64", 124, v(1), k(31), 0, 0)].concat();
-        assert_eq!(scan(&decode(&addtid(lane_read)), true, 64, 2048).refused, Some(format!("{key}@m0_unknown")));
+        assert_eq!(scan(&decode(&addtid(lane_read, 0, 0)), true, 64, 2048).refused.as_deref(), Some(key0));
         let target = [m0_is(0), asm::sopp("s_cbranch_execz", 0)].concat();
-        assert_eq!(scan(&decode(&addtid(target)), true, 64, 2048).refused, Some(format!("{key}@m0_unknown")));
+        assert_eq!(scan(&decode(&addtid(target, 0, 0)), true, 64, 2048).refused.as_deref(), Some(key0));
         // A write to another SGPR leaves it; s_mov_b32 m0 from an inline constant sets it.
-        assert_eq!(scan(&decode(&addtid([m0_is(0), asm::sop1("s_mov_b32", 5, 7)].concat())), true, 64, 2048).refused, None);
-        assert_eq!(scan(&decode(&addtid(asm::sop1("s_mov_b32", M0, k(0)))), true, 64, 2048).refused, None);
-        // An offset not listed is refused by its key as before.
-        let off = with(m0_is(0), asm::ds("ds_write_addtid_b32", 0, 1, 0, 0, 3));
-        assert_eq!(scan(&decode(&off), true, 64, 2048).refused.as_deref(), Some("addtid:ds_write_addtid_b32:off0=0:off1=3:m0 0|128|256 only"));
+        assert_eq!(scan(&decode(&addtid([m0_is(0), asm::sop1("s_mov_b32", 5, 7)].concat(), 0, 0)), true, 64, 2048).refused, None);
+        assert_eq!(scan(&decode(&addtid(asm::sop1("s_mov_b32", M0, k(0)), 0, 0)), true, 64, 2048).refused, None);
     }
 
     #[test]
     fn a_lane_read_of_a_spilled_lane_is_proven_only_where_its_write_is_the_last_to_the_vgpr() {
         let write = |vgpr: u32, lane: u32| asm::vop3("v_writelane_b32_e64", vgpr, 0, k(lane), 0, 0);
         let read = |vgpr: u32, lane: u32| asm::vop3("v_readlane_b32_e64", 1, v(vgpr), k(lane), 0, 0);
-        // No write to the lane in the program: the translation reads the wave's lane (measured for 0, 1, 6, 11, 13, 17, 31, 40, 63).
-        for lane in [0, 1, 6, 11, 13, 17, 31, 40, 63] {
+        // No write to the lane in the program: the translation reads the wave's lane (any constant lane).
+        for lane in 0..64 {
             assert_eq!(scan(&decode(&with(vec![], read(26, lane))), true, 64, 0), Scan::default(), "{lane}");
         }
-        assert_eq!(scan(&decode(&with(vec![], read(26, 5))), true, 64, 0).refused.as_deref(), Some("readlane:imm5"));
         // A write of the lane before the read, with other lanes of the same VGPR written between: the slot holds the value.
         let spill = [write(26, 13), write(26, 2), read(26, 13).clone()].concat();
         assert_eq!(scan(&decode(&with(vec![], spill)), true, 64, 0), Scan::default());
@@ -775,30 +966,34 @@ mod tests {
     }
 
     #[test]
-    fn a_first_lane_read_is_proven_where_exec_is_not_known_by_the_path_the_translation_took() {
+    fn a_first_lane_read_is_proven_by_the_path_the_translation_took_for_every_exec_and_group_size() {
         let after = with(asm::sop1("s_mov_b64", EXEC, VCC), asm::vop1("v_readfirstlane_b32", 7, v(3)));
         let at = decode(&after).iter().find(|i| i.base_name() == Some("v_readfirstlane_b32")).unwrap().pc;
+        for (wave64, threads) in [(true, 64), (true, 128), (true, 40), (true, 8), (false, 64), (false, 40), (false, 8)] {
+            let found = scan(&decode(&after), wave64, threads, 0);
+            assert_eq!(found, Scan { refused: None, all: vec![], first_lane: vec![at] }, "{wave64} {threads}");
+        }
         let found = scan(&decode(&after), true, 64, 0);
-        assert_eq!(found, Scan { refused: None, first_lane: vec![at] });
         assert_eq!(first_lane_unproven(&found.first_lane, &[(at, FirstLane::Exchange)]), None);
+        assert_eq!(first_lane_unproven(&found.first_lane, &[(at, FirstLane::OneSubgroup)]), None);
         assert_eq!(first_lane_unproven(&found.first_lane, &[(at, FirstLane::Exchange), (at, FirstLane::Exchange)]), None);
-        for (how, name) in [(FirstLane::OneSubgroup, "one_subgroup"), (FirstLane::SubgroupWaves, "subgroup_waves"), (FirstLane::SubgroupOnly, "subgroup_only"),
-            (FirstLane::Leader, "append_result"), (FirstLane::Own, "own_lane")] {
+        for (how, name) in [(FirstLane::SubgroupWaves, "subgroup_waves"), (FirstLane::SubgroupOnly, "subgroup_only"), (FirstLane::Leader, "append_result"), (FirstLane::Own, "own_lane")] {
             assert_eq!(first_lane_unproven(&found.first_lane, &[(at, how)]), Some(format!("readfirstlane@{name}")));
         }
         assert_eq!(first_lane_unproven(&found.first_lane, &[(at, FirstLane::Exchange), (at, FirstLane::Own)]).as_deref(), Some("readfirstlane@own_lane"));
         assert_eq!(first_lane_unproven(&found.first_lane, &[]).as_deref(), Some("readfirstlane@path_unreported"));
         assert_eq!(first_lane_unproven(&found.first_lane, &[(at + 4, FirstLane::Exchange)]).as_deref(), Some("readfirstlane@path_unreported"));
-        // A group that is not a whole number of waves, or a wave32 program, is refused by the scan itself.
-        assert_eq!(scan(&decode(&after), true, 40, 0).refused.as_deref(), Some("readfirstlane@exec_not_full"));
-        assert_eq!(scan(&decode(&after), false, 64, 0).refused.as_deref(), Some("readfirstlane@wave32"));
-        // Under a known full EXEC the form is proven as measured and nothing is left to the translation.
-        assert_eq!(scan(&decode(&with(vec![], asm::vop1("v_readfirstlane_b32", 7, v(3)))), true, 64, 0), Scan::default());
+        // Under a known full EXEC it is still decided by the path: an own-lane read in divergent code is not the first lane's.
+        let full = with(vec![], asm::vop1("v_readfirstlane_b32", 7, v(3)));
+        assert_eq!(scan(&decode(&full), true, 64, 0).first_lane.len(), 1);
+        // A source that is not a VGPR.
+        assert_eq!(refused(&with(vec![], asm::vop1("v_readfirstlane_b32", 7, M0)), true, 64).as_deref(), Some("readfirstlane@source_not_vgpr"));
     }
 
+    /// A survey of captured shapes (`SCAN_DIRS`, store input folders joined by `;`): every cross-lane refusal of each shape.
     #[test]
     #[ignore]
-    fn scan_tmp() {
+    fn survey() {
         let dirs = std::env::var("SCAN_DIRS").unwrap();
         for d in dirs.split(';') {
             for sh in super::super::compute::read_shapes(std::path::Path::new(d)).unwrap() {
@@ -806,7 +1001,14 @@ mod tests {
                 let threads = u64::from(regs.num_thread[0]) * u64::from(regs.num_thread[1]) * u64::from(regs.num_thread[2]);
                 let insts = rdna::decode_program(&sh.capture.code).unwrap();
                 let r = scan(&insts, sh.wave64, threads, u64::from(regs.lds_dwords()) * 4);
-                println!("SCAN {:016x} thr {} lds {} {:?}", sh.capture.code_hash, threads, regs.lds_dwords(), r);
+                let masks = rdna::wavemask::reads_mask_values(&insts, sh.wave64);
+                println!("SURVEY {:016x} wave64 {} thr {} lds {} masks {} first_lane {} refused {:?}", sh.capture.code_hash, sh.wave64, threads, regs.lds_dwords(), masks, r.first_lane.len(), r.all);
+                // SCAN_DUMP=<code hashes>: the listing of those programs.
+                if std::env::var("SCAN_DUMP").is_ok_and(|h| h.contains(&format!("{:016x}", sh.capture.code_hash))) {
+                    for i in &insts {
+                        println!("DUMP {:016x} {:#06x}: {}", sh.capture.code_hash, i.pc, rdna::disasm(i));
+                    }
+                }
             }
         }
     }

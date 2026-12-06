@@ -1748,6 +1748,16 @@ impl<'a> T<'a> {
         }
     }
 
+    /// A lane exchange by subgroup shuffle (DPP, permlane) at `ins`. It reads the values of the other invocations of the
+    /// subgroup, which are the wave's other lanes only where every invocation executes it together (a block
+    /// [`crate::uniform`] calls uniform): in a block some invocations skipped, their lanes read 0 where the hardware reads
+    /// their registers. Reported for compute (a warning is a refusal in the native store).
+    pub fn exchange_site(&mut self, ins: &Inst, what: &str) {
+        if self.spec.stage == Stage::Compute && !self.uniformity.is_uniform(ins.pc) {
+            self.warn(format!("{:#x}: {what} in divergent code reads lanes that may not be executing it", ins.pc));
+        }
+    }
+
     /// Value of `v` in subgroup lane `src` (subgroup shuffle).
     /// Value of `v` in subgroup lane `src` and whether that invocation is
     /// executing here. Invocations that diverged away read as 0 (shuffles

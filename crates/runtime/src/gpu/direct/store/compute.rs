@@ -500,10 +500,7 @@ fn lower_with(capture: &ComputeCapture, wave64: bool, resources: Option<&[ResSpe
     let spec = native_spec(&regs, wave64, specs);
     let spec_words = spec.to_words();
     let translated = shaders::translate_code_unkept(&capture.code, capture.code_hash, spec.clone())
-        .map_err(|e| match lanes.first_lane.is_empty() {
-            true => Refusal::with(refusal::TRANSLATE_REFUSED, normalized(&e)),
-            false => Refusal::with(refusal::CROSS_LANE_UNPROVEN, "readfirstlane@exec_not_full"),
-        })?;
+        .map_err(|e| Refusal::with(refusal::TRANSLATE_REFUSED, normalized(&e)))?;
     // The first-lane reads the scan left to the translation: each must have been translated by the path that is proven.
     if let Some(form) = super::lanes::first_lane_unproven(&lanes.first_lane, &translated.out.first_lane) {
         return Err(Refusal::with(refusal::CROSS_LANE_UNPROVEN, form));

@@ -43,6 +43,9 @@ pub(in crate::gpu::native_pass) const UNLISTED: &str = "rres_sampler_unlisted";
 /// carries its own aniso threshold, bias and perf-mip fields, and Vulkan leaves the aniso footprint to the device, so
 /// no `maxAnisotropy` value is proven to give the game's texels. Only the exact 1:1 case maps.
 pub(in crate::gpu::native_pass) const ANISO_RATIO_UNPROVEN: &str = "aniso_ratio_unproven";
+/// A point-class xy filter (bit 0 clear) with trunc_coord clear: gfx10 rounds the texel coordinate there, Vulkan
+/// NEAREST truncates (floor). The row names the field `trunc_coord`.
+pub(in crate::gpu::native_pass) const POINT_FILTER_WITHOUT_TRUNC_COORD: &str = "point_filter_without_trunc_coord";
 /// The name `z_filter` refuses under when either xy filter is aniso-class (2 or 3), whatever the ratio: how the z filter
 /// combines with the aniso filter modes is not proven, so no value of it maps there.
 pub(in crate::gpu::native_pass) const Z_FILTER_WITH_ANISO_FILTER_UNPROVEN: &str = "z_filter_with_aniso_filter_unproven";
@@ -273,6 +276,11 @@ pub(in crate::gpu) fn decode_for(s: [u32; 4], compare: bool, caps: SamplerCaps, 
     // STRICT: only the exact 1:1 case maps. Any ratio above 1:1 refuses by name, whatever the filters say.
     if ratio > 0 {
         return refuse(ANISO_RATIO_UNPROVEN, "max_aniso_ratio");
+    }
+    // A point xy filter without trunc_coord rounds the texel coordinate on the hardware; NEAREST truncates. The two
+    // pick different texels, so the pair does not map (`proven_unmapped` takes trunc_coord set, under a proof).
+    if (mag & 1 == 0 || min & 1 == 0) && s[0] & (1 << 27) == 0 {
+        return refuse(POINT_FILTER_WITHOUT_TRUNC_COORD, "trunc_coord");
     }
     let aniso_log2 = 0;
     let lod_bias = ((field(s[2], 0, 14) << 18) as i32) >> 18;
@@ -560,7 +568,7 @@ mod tests {
         }
         // The reserved ratios keep their own name; the exact 1:1 case still maps, with the filters aniso-class or not.
         assert_eq!(refusal(decode([5 << 9, 0, 0, 0], false, CAPS)), (BITS_UNMAPPED, "max_aniso_ratio"));
-        for s2 in [0, (1 << 22) | (1 << 20), (3 << 22) | (3 << 20)] {
+        for s2 in [(1 << 22) | (1 << 20), (3 << 22) | (3 << 20)] {
             let spec = decode([0, 0, s2, 0], false, CAPS).unwrap();
             assert_eq!(spec.aniso_log2, 0);
             let ci = create_info(&spec);
@@ -570,7 +578,7 @@ mod tests {
 
     #[test]
     fn rres_sampler_mip_none_keeps_the_vulkan_quarter_lod_recipe() {
-        let spec = decode([0, 256 | (9 << 12), 0, 0], false, CAPS).unwrap();
+        let spec = decode([0, 256 | (9 << 12), (1 << 22) | (1 << 20), 0], false, CAPS).unwrap();
         let ci = create_info(&spec);
         assert_eq!((ci.min_lod, ci.max_lod), (1.0, 1.25));
         assert_eq!(ci.mipmap_mode, vk::SamplerMipmapMode::NEAREST);
@@ -624,7 +632,10 @@ mod tests {
         let z = |v: u32| v << 24;
         // z_filter 2 (linear) with linear-class xy filters, 1 (point) with point-class: the Vulkan filters already do it.
         assert!(decode(with(plain(), 2, linear | z(2)), false, CAPS).is_ok());
-        assert!(decode(with(plain(), 2, point | z(1)), false, CAPS).is_ok());
+        // Point-class filters read the z filter, but a point xy filter needs trunc_coord and a plain 2D proof (below).
+        assert_eq!(refusal(decode(with(plain(), 2, point | z(1)), false, CAPS)), (POINT_FILTER_WITHOUT_TRUNC_COORD, "trunc_coord"));
+        let proof = SampleUses { plain_2d_only: true };
+        assert!(decode_for(with(with(plain(), 2, point | z(1)), 0, 1 << 27), false, CAPS, proof).is_ok());
         // Any aniso-class xy filter (2 or 3) refuses z_filter by its own name, any value, with ratio 0 too.
         for (min, mag) in [(2u32, 1u32), (1, 2), (2, 2), (3, 3), (3, 0), (0, 2)] {
             for zv in 1..4u32 {
@@ -634,8 +645,14 @@ mod tests {
                 let got = unread_fields(with(plain(), 2, s2));
                 assert_eq!(got.iter().map(|f| f.name).collect::<Vec<_>>(), [Z_FILTER_WITH_ANISO_FILTER_UNPROVEN], "s2 {s2:#x}");
             }
-            // The same filters with z_filter 0 map (nothing unread).
-            assert!(decode(with(plain(), 2, (min << 22) | (mag << 20)), false, CAPS).is_ok(), "{min} {mag}");
+            // The same filters with z_filter 0 map (nothing unread), unless one is point-class (bit 0 clear): that one
+            // needs trunc_coord, which is not proven without the caller's proof.
+            let r = decode(with(plain(), 2, (min << 22) | (mag << 20)), false, CAPS);
+            if min & 1 == 1 && mag & 1 == 1 {
+                assert!(r.is_ok(), "{min} {mag}");
+            } else {
+                assert_eq!(refusal(r), (POINT_FILTER_WITHOUT_TRUNC_COORD, "trunc_coord"), "{min} {mag}");
+            }
         }
         // Any other pairing, and value 3, refuses by name.
         for s2 in [point | z(2), linear | z(1), (1 << 22) | z(2), (1 << 20) | z(2), point | z(3), linear | z(3)] {
@@ -776,6 +793,30 @@ mod tests {
         assert_eq!(unread_fields(s1).iter().map(|f| (f.word, f.name, f.bits)).collect::<Vec<_>>(), [(0, "trunc_coord", 1 << 27)]);
     }
 
+    /// The hardware rounds the texel coordinate for a point filter without trunc_coord; Vulkan NEAREST truncates. So a
+    /// point-class xy filter with trunc_coord clear refuses by its own name, with or without the draw's proof. Where it
+    /// must change nothing: linear xy filters and the proven trunc_coord case keep mapping.
+    #[test]
+    fn rres_sampler_point_filter_without_trunc_coord_refuses_by_name() {
+        let proof = SampleUses { plain_2d_only: true };
+        let (lin, pt) = ((1 << 22) | (1 << 20), 0u32);
+        let want = (POINT_FILTER_WITHOUT_TRUNC_COORD, "trunc_coord");
+        // Either filter point-class (0, or 2 for the aniso point class) and trunc_coord clear: refused, proof or not.
+        for s2 in [pt, (1 << 22), (1 << 20), (2 << 22) | (1 << 20), (1 << 22) | (2 << 20), (2 << 22) | (2 << 20)] {
+            let words = [0, 0, s2, 0];
+            assert_eq!(refusal(decode(words, false, CAPS)), want, "s2 {s2:#x}");
+            assert_eq!(refusal(decode_for(words, false, CAPS, proof)), want, "s2 {s2:#x} with proof");
+        }
+        // Where it must change nothing: bilinear (and aniso-bilinear) xy filters map as before, trunc_coord clear.
+        for s2 in [lin, (3 << 22) | (3 << 20)] {
+            assert!(decode([0, 0, s2, 0], false, CAPS).is_ok(), "s2 {s2:#x}");
+        }
+        // Point filters with trunc_coord set and the proof still map as NEAREST; without the proof trunc_coord refuses.
+        let s1 = [1 << 27, 0, pt, 0];
+        assert!(decode_for(s1, false, CAPS, proof).is_ok());
+        assert_eq!(refusal(decode(s1, false, CAPS)), (BITS_UNMAPPED, "trunc_coord"));
+    }
+
     #[test]
     fn rres_sampler_aniso_refusal_is_counted_under_its_own_name() {
         let (store, _) = SamplerStore::build([(plain(), false)], CAPS, 4, &mut |_| Ok(vk::Sampler::from_raw(9))).unwrap();
@@ -796,9 +837,9 @@ mod tests {
         let words = with(plain(), 2, plain()[2] | ((-20i32 * 256) as u32 & 0x3fff));
         assert_eq!(refusal(decode(words, false, CAPS)), (BITS_UNMAPPED, "lod_bias"));
         // Max lod under min lod (the old core raised it to min lod).
-        assert_eq!(refusal(decode([0, 512 | (256 << 12), 2 << 26, 0], false, CAPS)), (BITS_UNMAPPED, "max_lod_below_min"));
+        assert_eq!(refusal(decode([0, 512 | (256 << 12), (2 << 26) | (1 << 22) | (1 << 20), 0], false, CAPS)), (BITS_UNMAPPED, "max_lod_below_min"));
         // With mip filter none the max lod word is not used.
-        assert!(decode([0, 512 | (256 << 12), 0, 0], false, CAPS).is_ok());
+        assert!(decode([0, 512 | (256 << 12), (1 << 22) | (1 << 20), 0], false, CAPS).is_ok());
     }
 
     #[test]

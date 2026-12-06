@@ -6,8 +6,8 @@ use super::*;
 /// A 2D RGBA8 UNORM T#, 64x32, one mip, 64 KiB S swizzle (9), identity selectors (4 5 6 7).
 fn good() -> [u32; 8] {
     let dst = 4 | (5 << 3) | (6 << 6) | (7 << 9);
-    // Width 64: (63 & 3) in w1[31:30], (63 >> 2) in w2[11:0]; height 32: 31 in w2[27:14].
-    [0x0010_0000, (56 << 20) | (3 << 30), 15 | (31 << 14), dst | (9 << 20) | (9 << 28), 0, 0, 0, 0]
+    // Width 64: (63 & 3) in w1[31:30], (63 >> 2) in w2[11:0]; height 32: 31 in w2[27:14]; resource level 1 (w2 bit 31).
+    [0x0010_0000, (56 << 20) | (3 << 30), 15 | (31 << 14) | (1 << 31), dst | (9 << 20) | (9 << 28), 0, 0, 0, 0]
 }
 
 fn with(i: usize, v: u32) -> [u32; 8] {
@@ -210,6 +210,30 @@ const TITLE_ASSETS: [[u32; 8]; 4] = [
     [0x1190_9000, 0xc820_0000, 0x81ff_c1ff, 0xd09b_0fac, 0, 0x0000_00b0, 0, 0],
 ];
 
+fn with_level(mut w: [u32; 8], level: u32) -> [u32; 8] {
+    w[2] = (w[2] & 0x7fff_ffff) | (level << 31);
+    w
+}
+
+/// AMD's RDNA2 ISA (Table 45) says the T# resource level is "set to 1" and gives 0 no meaning, so 0 is not proven:
+/// it refuses by name. Where it must change nothing: level 1 decodes the same texture, and the lax sheet read still
+/// shows a level 0 texture.
+#[test]
+fn texture_spec_refuses_resource_level_zero_by_name() {
+    assert_eq!(name::TEXTURE_RESOURCE_LEVEL_ZERO, "texture_resource_level_zero");
+    assert_eq!(texture_spec(&with_level(good(), 0)).unwrap_err(), name::TEXTURE_RESOURCE_LEVEL_ZERO);
+    for w in TITLE_ASSETS {
+        // Level 1 as the game wrote it; the same words with level 0 refuse.
+        assert!(texture_spec(&w).is_ok(), "{w:08x?}");
+        assert_eq!(texture_spec(&with_level(w, 0)).unwrap_err(), name::TEXTURE_RESOURCE_LEVEL_ZERO, "{w:08x?}");
+    }
+    let (one, zero) = (texture_spec(&good()).unwrap(), texture_spec_with(&with_level(good(), 0), true).unwrap());
+    assert_eq!((one.format, one.dim, one.levels, one.layers), (zero.format, zero.dim, zero.levels, zero.layers));
+    // The order: an unread bit still names itself first; the level is checked before the min lod and the type.
+    assert_eq!(texture_spec(&with_level(with(6, 1), 0)).unwrap_err(), name::TEXTURE_WORDS);
+    assert_eq!(texture_spec(&with_level(with(0, 0), 0)).unwrap_err(), name::TEXTURE_RESOURCE_LEVEL_ZERO);
+}
+
 #[test]
 fn texture_spec_reads_resource_level_perf_mod_and_dcc() {
     assert_eq!(unread_field(&TITLE_A), None);
@@ -218,9 +242,12 @@ fn texture_spec_reads_resource_level_perf_mod_and_dcc() {
         assert_eq!(unread_field(&w), None, "{w:08x?}");
     }
     // The decode (not only the unread-bit check) takes them; `dcc` is set for A only.
-    let a = texture_spec(&TITLE_A).unwrap();
+    // A and B have the resource level bit clear (render-target T#): refused by name, never taken as level 1.
+    assert_eq!(texture_spec(&TITLE_A).unwrap_err(), name::TEXTURE_RESOURCE_LEVEL_ZERO);
+    let a = texture_spec(&with_level(TITLE_A, 1)).unwrap();
     assert!(a.dcc);
-    assert!(!texture_spec(&TITLE_B).unwrap().dcc);
+    assert_eq!(texture_spec(&TITLE_B).unwrap_err(), name::TEXTURE_RESOURCE_LEVEL_ZERO);
+    assert!(!texture_spec(&with_level(TITLE_B, 1)).unwrap().dcc);
     for w in TITLE_ASSETS {
         assert!(!texture_spec(&w).unwrap().dcc, "{w:08x?}");
     }

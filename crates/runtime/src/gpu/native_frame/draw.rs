@@ -130,7 +130,7 @@ impl StageIo {
                 let mut v: Vec<(usize, usize, bool, u32)> = p.tr.plan.inst_res.iter().filter_map(|(pc, &(img, smp))| {
                     let smp = smp?;
                     let ins = p.insts.binary_search_by_key(pc, |i| i.pc).ok().map(|k| &p.insts[k]);
-                    let plain = ins.and_then(|i| i.name()).is_some_and(|n| n.starts_with("image_sample"));
+                    let plain = ins.and_then(|i| i.name()).is_some_and(is_plain_sample);
                     Some((img, smp, plain, ins.map_or(u32::MAX, |i| i.mimg_dim())))
                 }).collect();
                 v.sort_unstable();
@@ -533,6 +533,14 @@ impl StageIo {
     }
 }
 
+/// Whether an image instruction is a plain `image_sample*`: not a gather, a get_lod or a depth-compare sample. The
+/// compare samples are `image_sample_c` and `image_sample_c_*` (not `_cl*` clamp and `_cd*` derivative variants).
+/// AMD's driver sets the S# trunc_coord bit only when the compare function is Never, so a compare use proves nothing
+/// about what truncation does for it: it is not plain, and `trunc_coord` refuses by its sampler name.
+pub(in crate::gpu) fn is_plain_sample(name: &str) -> bool {
+    name.starts_with("image_sample") && name != "image_sample_c" && !name.starts_with("image_sample_c_")
+}
+
 /// A draw that changes no colour, depth, stencil or memory: it can only act on the depth surface's HTILE metadata
 /// (an in-place decompress or a resummarize), which native targets do not have. The replay draws nothing for it.
 /// True only when every one of these holds (AMD field names, `gc_10_1_0_sh_mask.h`):
@@ -652,6 +660,22 @@ impl DrawLane {
     fn end_group(&mut self) {
         if let Some(g) = self.group.take() {
             self.dev.end_rendering(g.cb);
+        }
+    }
+
+    /// A refused draw recorded nothing: the surfaces it would have drawn into (every slot its registers could write,
+    /// whatever its pixel stage exports, and the depth surface when it writes depth) are named to the image store, so a
+    /// later read of one is `read_before_write` and the display is not counted as written by it.
+    fn note_refused_writes(&self, regs: &Regs, cx: &mut Ctx<'_>) {
+        let Ok((tgt, facts)) = targets::decode(regs, ColorSelect::of(regs, 0xFF)) else { return };
+        let sel = ColorSelect::of(regs, 0xFF);
+        for (i, color) in tgt.colors.iter().enumerate() {
+            if let Some(t) = color.filter(|_| sel.mask(i) != 0) {
+                cx.images.refused_write(t.base);
+            }
+        }
+        if let Some(d) = tgt.depth.filter(|_| facts.z_write || facts.s_write || facts.clear_z || facts.clear_s) {
+            cx.images.refused_write(d.base);
         }
     }
 
@@ -796,6 +820,15 @@ impl DrawLane {
             self.dev.push_sgpr_bases(cb, program.pipeline_layout, [0, 0]);
         }
         self.dev.draw(cb, vertices);
+        // The draw is recorded: only now do its targets count as written (a draw refused above wrote nothing).
+        for (i, color) in group.colors.iter().enumerate() {
+            if let Some(s) = color.filter(|_| sel.mask(i) != 0) {
+                cx.images.mark_written(s.base);
+            }
+        }
+        if let Some(d) = group.depth.filter(|_| facts.z_write || facts.s_write || facts.clear_z || facts.clear_s) {
+            cx.images.mark_written(d.base);
+        }
         Ok(())
     }
 
@@ -916,6 +949,7 @@ impl DrawConsumer for DrawLane {
         match self.run(at, c, cx) {
             Ok(()) => Verdict::Done,
             Err(s) => {
+                self.note_refused_writes(c.regs, cx);
                 let mut h = Hole::new(s.name, c.at);
                 h.at = Some(*at);
                 h.area = s.area;

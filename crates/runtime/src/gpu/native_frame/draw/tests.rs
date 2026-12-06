@@ -111,6 +111,8 @@ struct Imgs {
     log: Log,
     /// Textures that fail by this name.
     fail_texture: Option<&'static str>,
+    /// What the lane told the store about writes: ("written" | "refused", base).
+    writes: Vec<(&'static str, u64)>,
 }
 
 fn surface(base: u64, format: vk::Format, aspect: vk::ImageAspectFlags) -> Surface {
@@ -151,6 +153,12 @@ impl seam::ImageStore for Imgs {
     }
     fn written(&self, _base: u64) -> Option<Surface> {
         None
+    }
+    fn mark_written(&mut self, base: u64) {
+        self.writes.push(("written", base));
+    }
+    fn refused_write(&mut self, base: u64) {
+        self.writes.push(("refused", base));
     }
 }
 
@@ -210,7 +218,7 @@ fn rig() -> Rig {
         arena: OneRun { base: 0x10_0000, bytes: vec![0; 0x4000], save_holes: Vec::new() },
         rec: Rec { cb, log: log.clone() },
         holes: HoleList::default(),
-        imgs: Imgs { log, fail_texture: None },
+        imgs: Imgs { log, fail_texture: None, writes: Vec::new() },
         store: Store(Ok(program(vec![], true))),
     }
 }
@@ -804,6 +812,59 @@ fn a_draw_with_any_effect_is_not_inert() {
     let mut regs = decompress_regs();
     set(&mut regs, 0x28B94, 1);
     assert!(!inert(&regs, &[&vs, &ps]));
+}
+
+#[test]
+fn compare_samples_are_not_plain() {
+    // AMD's driver sets trunc_coord only when the compare function is Never: a compare use proves nothing for it.
+    for n in ["image_sample", "image_sample_l", "image_sample_lz", "image_sample_b", "image_sample_d", "image_sample_cl", "image_sample_cd", "image_sample_cd_cl", "image_sample_b_o", "image_sample_cl_o", "image_sample_d_g16"] {
+        assert!(is_plain_sample(n), "{n}");
+    }
+    for n in ["image_sample_c", "image_sample_c_l", "image_sample_c_lz", "image_sample_c_cl", "image_sample_c_d", "image_sample_c_b_o", "image_sample_c_cd", "image_sample_c_lz_o", "image_sample_c_d_g16"] {
+        assert!(!is_plain_sample(n), "{n}");
+    }
+    for n in ["image_gather4", "image_load", "image_get_lod", "image_store"] {
+        assert!(!is_plain_sample(n), "{n}");
+    }
+}
+
+#[test]
+fn a_target_counts_as_written_only_when_its_draw_was_recorded() {
+    let base = 0x10d0980000;
+    // Recorded: the colour target is written.
+    let mut r = rig();
+    script_textured(&mut r, 0x1000, 0x10_0100);
+    assert_eq!(r.auto(&regs_with(base)), Verdict::Done);
+    assert_eq!(r.imgs.writes, [("written", base)]);
+    // Refused after its target was made (the texture is the target itself): nothing recorded, so nothing written, and
+    // the surface is named to the store as a refused write.
+    let mut r = rig();
+    script_textured(&mut r, 0x10d09800, 0x10_0100);
+    assert_eq!(r.auto(&regs_with(base)), Verdict::Skip(refusal::TEXTURE_IS_TARGET));
+    assert!(r.take().iter().any(|l| l.starts_with("color_target")));
+    assert_eq!(r.imgs.writes, [("refused", base)]);
+    // Refused before any target was made (a store miss): still named as a refused write.
+    let mut r = rig();
+    script_textured(&mut r, 0x1000, 0x10_0100);
+    r.store = Store(Err("store_miss"));
+    assert_eq!(r.auto(&regs_with(base)), Verdict::Skip("store_miss"));
+    assert_eq!(r.imgs.writes, [("refused", base)]);
+    // Not drawn at all (an inert draw or an empty scissor): no write and no refusal.
+    let mut r = rig();
+    script_textured(&mut r, 0x1000, 0x10_0100);
+    assert_eq!(r.auto(&decompress_regs()), Verdict::Done);
+    assert!(r.imgs.writes.is_empty());
+}
+
+#[test]
+fn a_colour_slot_with_no_channel_written_is_not_a_write() {
+    let base = 0x10d0980000;
+    let mut r = rig();
+    script_textured(&mut r, 0x1000, 0x10_0100);
+    let mut regs = regs_with(base);
+    set(&mut regs, 0x28238, 0);
+    assert_eq!(r.auto(&regs), Verdict::Done);
+    assert!(r.imgs.writes.is_empty(), "{:?}", r.imgs.writes);
 }
 
 #[test]

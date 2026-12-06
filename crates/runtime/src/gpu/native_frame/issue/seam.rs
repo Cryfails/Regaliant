@@ -216,7 +216,18 @@ pub trait ImageStore {
         self.sampler(ssharp)
     }
     /// The surface at `base` if a command of this frame wrote it (the final copy reads the display buffer here).
+    /// Only work that was actually recorded counts (see [`ImageStore::mark_written`]).
     fn written(&self, base: u64) -> Option<Surface>;
+    /// A draw or dispatch that writes the surface at `base` was recorded. Fetching a target or a storage image does
+    /// not count: a draw can still be refused after its targets were made. The default keeps no record.
+    fn mark_written(&mut self, base: u64) {
+        let _ = base;
+    }
+    /// A draw that would have written the surface at `base` was refused or skipped: nothing of it was recorded, so
+    /// a later read of the surface is of contents the frame's writer did not produce (named `read_before_write`).
+    fn refused_write(&mut self, base: u64) {
+        let _ = base;
+    }
 }
 
 // ---------------------------------------------------------------------------------------------

@@ -1341,6 +1341,12 @@ impl SeamCompute {
             None => Launch::Direct(groups),
         };
         self.gpu.dispatch(cb, &prog.object, &descs, launch);
+        // Recorded: only now do the images it writes count as written.
+        for b in &bound {
+            if let Bound::Image { surface, written: true, .. } = b {
+                cx.images.mark_written(surface.base);
+            }
+        }
         for b in &bound {
             if let Bound::Buffer { placed, written: true, .. } = b {
                 if placed.range.len > 0 {

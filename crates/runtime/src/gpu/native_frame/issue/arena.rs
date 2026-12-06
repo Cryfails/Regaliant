@@ -514,6 +514,14 @@ pub fn cpu_word_of(vers: &[CpuVer], sub: u32, addr: u64) -> Option<u32> {
     Some(u32::from_le_bytes(v.bytes.get(off..off + 4)?.try_into().ok()?))
 }
 
+/// The version of the page at `page` that submission `sub` sees: its index in `vers` and its bytes (`cpu_word_of`'s rule).
+pub fn cpu_page_of(vers: &[CpuVer], sub: u32, page: u64) -> Option<(u32, &[u8])> {
+    let n = vers.partition_point(|v| (v.page, v.first_sub) <= (page, sub));
+    let i = n.checked_sub(1)?;
+    let v = vers.get(i)?;
+    (v.page == page && sub <= v.last_sub).then(|| (i as u32, v.bytes.as_slice()))
+}
+
 // ---------------------------------------------------------------------------------------------
 // The arena on the device
 // ---------------------------------------------------------------------------------------------
@@ -605,6 +613,9 @@ pub struct GpuArena {
     save_holes: Vec<(String, u64)>,
     /// The current frame's page versions (`cpuv-<i>.bin`), empty when the save has none.
     cpu_vers: Arc<Vec<CpuVer>>,
+    /// The version (`cpu_vers` index) each page holds on the device after a replay swap (`cpu_page`); a page absent holds the
+    /// bytes the frame loaded. The blocks of these pages are sent again when the next frame loads.
+    cpu_dev: std::sync::Mutex<HashMap<u64, u32>>,
     /// The GPU image texels the save holds for the frame (`gimg-<i>.bin`), by base: only for saved frame 0 as the first
     /// frame of the arena (the session's start), else empty.
     gpu_images: HashMap<u64, SavedTexels>,
@@ -666,6 +677,7 @@ impl GpuArena {
             vers: host.versions(),
             save_holes: Vec::new(),
             cpu_vers: Arc::new(Vec::new()),
+            cpu_dev: Default::default(),
             gpu_images: HashMap::new(),
             subs: HashMap::new(),
             written: Arc::new(Written::tracked(host.versions())),
@@ -690,6 +702,10 @@ impl GpuArena {
 
     fn load_frame(&mut self, frame: usize, dirty: &RangeSet) -> Result<BTreeSet<u64>, String> {
         let save = self.host.save().clone();
+        // A page the replay swapped no longer holds what was uploaded: its block is sent again if this frame lists it.
+        for (page, _) in std::mem::take(&mut *self.cpu_dev.lock().unwrap()) {
+            self.uploaded.remove(&(page & !(BLOCK_BYTES - 1)));
+        }
         let list = save.frame_blocks(frame)?;
         let mut stats = ArenaStats { runs: self.runs_table.len(), ..ArenaStats::default() };
         // The blocks the save can give, and where this frame's live ones lie.
@@ -869,6 +885,18 @@ impl Arena for GpuArena {
 
     fn cpu_word(&self, sub: u32, addr: u64) -> Option<u32> {
         cpu_word_of(&self.cpu_vers, sub, addr)
+    }
+
+    fn cpu_page(&self, sub: u32, page: u64) -> Option<(u32, &[u8])> {
+        cpu_page_of(&self.cpu_vers, sub, page)
+    }
+
+    fn cpu_on_device(&self, page: u64) -> Option<u32> {
+        self.cpu_dev.lock().unwrap().get(&page).copied()
+    }
+
+    fn set_cpu_on_device(&self, page: u64, ver: u32) {
+        self.cpu_dev.lock().unwrap().insert(page, ver);
     }
 
     fn content_stamp(&self) -> Option<u64> {

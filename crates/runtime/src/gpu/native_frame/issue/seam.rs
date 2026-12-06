@@ -174,6 +174,18 @@ pub trait Arena {
     fn cpu_word(&self, _sub: u32, _addr: u64) -> Option<u32> {
         None
     }
+    /// The version of the 4096-byte page at `page` that submission `sub` sees (`cpuv-<i>.bin`): its number among the frame's
+    /// versions and its bytes. None: the save holds no version of that page for that submission (the default).
+    fn cpu_page(&self, _sub: u32, _page: u64) -> Option<(u32, &[u8])> {
+        None
+    }
+    /// The number of the version (`cpu_page`) the device holds at `page` after a replay swap. None: the device holds the
+    /// frame's loaded bytes, whichever version they match (the default).
+    fn cpu_on_device(&self, _page: u64) -> Option<u32> {
+        None
+    }
+    /// A replay swap of `page` to version `ver` was recorded: the device holds it from here.
+    fn set_cpu_on_device(&self, _page: u64, _ver: u32) {}
     /// Whether recorded device work of this frame wrote any byte of the range through a buffer (a shader store to a
     /// storage buffer, a draw's stream write). An image made from this memory does not see such a write: a `VkImage` in
     /// optimal tiling is a separate allocation, and Vulkan does not mirror a buffer write into it. The default says no

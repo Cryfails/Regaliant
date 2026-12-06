@@ -357,14 +357,27 @@ pub fn plan_runs(blocks: &[(u64, u64)], cap: u64) -> (RunTable, Vec<(usize, u64)
 // Save holes
 // ---------------------------------------------------------------------------------------------
 
-/// The save hole kinds whose address is a 64 KiB block of memory (`save.rs`: the block the save could not prove).
+/// The save hole kinds whose address is a 64 KiB block of memory (`save.rs`: the block the save could not prove;
+/// `gpu_home_not_written_back` pushes the block's address as well).
 fn block_kind(name: &str) -> bool {
-    matches!(name, "block_not_snapshotted" | "gpu_write_not_undone" | "cpu_write_during_frame")
+    matches!(name, "block_not_snapshotted" | "gpu_write_not_undone" | "cpu_write_during_frame" | "gpu_home_not_written_back")
 }
 
-/// The first save hole that overlaps the range. A block kind covers the 64 KiB block holding its address; every other
-/// kind names a surface or a range by its base address (the save prints no length), so it is found when the range
-/// contains that base.
+/// The page the CPU-write kinds name (`save.rs` `PAGE`; `resolve_cpu` and `post_holes` print the page's base address).
+const SAVE_PAGE: u64 = 4096;
+
+/// The save hole kinds whose address is a 4 KiB page of memory: the CPU's writes the save could not prove
+/// (`cpu_take_failed` prints a take index, not an address: it stays out of this list and matches nothing real).
+fn page_kind(name: &str) -> bool {
+    matches!(
+        name,
+        "cpu_start_not_saved" | "cpu_version_not_kept" | "cpu_rewrote_between_reads" | "read_after_cpu_wait" | "cpu_write_after_frame" | "cpu_write_unseen"
+    )
+}
+
+/// The first save hole that overlaps the range. A block kind covers the 64 KiB block holding its address, a page kind
+/// the 4 KiB page; every other kind names a surface or a range by its base address (the save prints no length), so it
+/// is found when the range contains that base.
 pub fn save_hole_of<'a>(holes: &'a [(String, u64)], r: GuestRange) -> Option<&'a str> {
     let end = r.base.saturating_add(r.len);
     holes
@@ -373,6 +386,9 @@ pub fn save_hole_of<'a>(holes: &'a [(String, u64)], r: GuestRange) -> Option<&'a
             if block_kind(n) {
                 let b = a & !(BLOCK_BYTES - 1);
                 b < end && r.base < b + BLOCK_BYTES
+            } else if page_kind(n) {
+                let p = a & !(SAVE_PAGE - 1);
+                p < end && r.base < p + SAVE_PAGE
             } else {
                 r.base <= *a && *a < end
             }
@@ -996,5 +1012,26 @@ mod tests {
         assert_eq!(save_hole_of(&holes, r(0x11dc_1100_00, 4)), None);
         assert_eq!(save_hole_of(&holes, r(0x2000_0000, 4)), Some("cpu_write_during_frame"), "the block holding the first differing byte");
         assert_eq!(save_hole_of(&[], r(0, 4)), None);
+    }
+
+    #[test]
+    fn page_kinds_cover_their_page() {
+        let holes = vec![
+            ("cpu_rewrote_between_reads".to_string(), 0x144a906000),
+            ("cpu_start_not_saved".to_string(), 0x1000_2000),
+            ("gpu_home_not_written_back".to_string(), 0x11dc_2000_00),
+        ];
+        let r = |base, len| GuestRange { base, len };
+        // Every byte of the 4 KiB page is named, not only its first.
+        assert_eq!(save_hole_of(&holes, r(0x144a906000, 4)), Some("cpu_rewrote_between_reads"));
+        assert_eq!(save_hole_of(&holes, r(0x144a906fd0, 4)), Some("cpu_rewrote_between_reads"));
+        assert_eq!(save_hole_of(&holes, r(0x144a906fff - 3, 4)), Some("cpu_rewrote_between_reads"));
+        // A range that reaches into the page from below is named; the neighbours are not.
+        assert_eq!(save_hole_of(&holes, r(0x144a906000 - 4, 8)), Some("cpu_rewrote_between_reads"));
+        assert_eq!(save_hole_of(&holes, r(0x144a906000 - 4, 4)), None);
+        assert_eq!(save_hole_of(&holes, r(0x144a907000, 4)), None);
+        assert_eq!(save_hole_of(&holes, r(0x1000_2ff0, 8)), Some("cpu_start_not_saved"));
+        // The block of a home not written back is covered whole.
+        assert_eq!(save_hole_of(&holes, r(0x11dc_2000_00 + 0xf000, 4)), Some("gpu_home_not_written_back"));
     }
 }

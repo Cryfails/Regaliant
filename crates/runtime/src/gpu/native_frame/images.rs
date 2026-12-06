@@ -494,6 +494,9 @@ pub struct TargetSpec {
     pub stencil: bool,
     /// Depth only: the guest base of the stencil plane (DB_STENCIL_READ_BASE) when it is bound, else 0.
     pub stencil_base: u64,
+    /// Depth only: DB_STENCIL_INFO.TILE_STENCIL_DISABLE (bit 29), set when HTILE holds no stencil state, so the stencil
+    /// plane is plain bytes (Mesa gfx103.json DB_STENCIL_INFO; Linux gc_10_3_0_sh_mask.h).
+    pub stencil_tile_off: bool,
 }
 
 /// The slice range a CB or DB view register names: (first, last).
@@ -537,7 +540,7 @@ pub fn color_target_spec(regs: &Regs, slot: u32) -> Result<TargetSpec, &'static 
     }
     // The image must hold every slice any slot on this base views.
     let layers = (0..8).filter_map(one).filter(|o| o.0 == base).map(|o| (o.3 + 1).max(o.4)).max().unwrap_or(1).max(last + 1).max(a3_layers);
-    Ok(TargetSpec { base, format, width: ((a2 >> 14) & 0x3FFF) + 1, height: (a2 & 0x3FFF) + 1, layers, slice: first, slice_count: last - first + 1, sw_mode: (a3 >> 14) & 0x1F, compressed: info & (1 << 28) != 0, stencil: false, stencil_base: 0 })
+    Ok(TargetSpec { base, format, width: ((a2 >> 14) & 0x3FFF) + 1, height: (a2 & 0x3FFF) + 1, layers, slice: first, slice_count: last - first + 1, sw_mode: (a3 >> 14) & 0x1F, compressed: info & (1 << 28) != 0, stencil: false, stencil_base: 0, stencil_tile_off: false })
 }
 
 /// The depth (and stencil) target from DB_*: D16, D32, or D32 with the stencil plane.
@@ -576,7 +579,15 @@ pub fn depth_target_spec(regs: &Regs) -> Result<TargetSpec, &'static str> {
         compressed: zinfo & (1 << 29) != 0,
         stencil: sinfo & 1 != 0,
         stencil_base: if sinfo & 1 != 0 { stencil_base } else { 0 },
+        stencil_tile_off: sinfo & (1 << 29) != 0,
     })
+}
+
+/// The byte a depth target's stencil plane holds from a proven fill over the whole plane (`fill`): only when the target
+/// has the plane and DB_STENCIL_INFO.TILE_STENCIL_DISABLE is set (HTILE then holds no stencil state, so the plane is
+/// plain bytes). With the bit clear the plane's meaning lives in HTILE and the fill proves nothing.
+pub(super) fn stencil_plane_byte(t: &TargetSpec, fill: Option<u8>) -> Option<u8> {
+    fill.filter(|_| t.stencil && t.stencil_tile_off)
 }
 
 /// What the registers of a target say about its metadata (DCC or HTILE): where it is, how big it is, and what a clear of
@@ -1844,6 +1855,7 @@ impl NativeImages {
         let same = self.surfaces.get(&t.base).is_some_and(|e| !e.volume && (e.format, e.width, e.height, e.levels) == (t.format, t.width, t.height, 1) && (e.layers >= t.layers || e.made == made));
         self.touch(io, t.base, same, t.compressed);
         let mut layers = t.layers;
+        let mut fresh = false;
         if depth {
             // A read that came before the first bind made a colour image of the depth plane: only reads made it, so the
             // depth image replaces it (see `replaces_depth_read`), with the layers the read named too.
@@ -1894,9 +1906,13 @@ impl NativeImages {
                 dcc_saved,
             };
             self.create(io, plan)?;
+            fresh = true;
         }
         if let Some(m) = meta {
             self.meta_clear(io, &t, m);
+        }
+        if fresh && depth && layers == t.layers {
+            self.stencil_plane_fill(io, &t, stencil);
         }
         // The stencil plane of a depth image is the image's stencil aspect: the T# at its base reads through it.
         if let (true, Some(r)) = (depth && t.stencil_base != 0 && t.stencil_base != t.base, stencil) {
@@ -2068,6 +2084,31 @@ impl NativeImages {
                 self.fill_line(line);
             }
         }
+    }
+
+    /// A new depth image whose stencil plane is plain bytes (DB_STENCIL_INFO.TILE_STENCIL_DISABLE set: HTILE holds no
+    /// stencil state) and whose whole plane a recorded one-byte fill covers: the plane holds that byte, recorded as a
+    /// Vulkan clear of the stencil aspect only (depth is not touched). With the bit clear HTILE holds the stencil state
+    /// and a fill of the plane proves nothing here, so the hole stays; so it does for a fill covering part of the plane.
+    fn stencil_plane_fill(&mut self, io: &mut Io<'_>, t: &TargetSpec, stencil: Option<GuestRange>) {
+        let Some(r) = stencil else { return };
+        let Some(byte) = stencil_plane_byte(t, self.fill_over(r.base, r.base.saturating_add(r.len))) else { return };
+        let c = ctx();
+        let Some(e) = self.surfaces.get_mut(&t.base) else { return };
+        if !e.stencil_hole || !e.aspect.contains(vk::ImageAspectFlags::STENCIL) || !e.pending.iter().any(|n| n == name::TARGET_STENCIL) {
+            return;
+        }
+        io.rec.image_use(e.image, e.aspect, Use::TransferDst);
+        let cmd = io.rec.cmd();
+        let value = vk::ClearDepthStencilValue { depth: 0.0, stencil: u32::from(byte) };
+        unsafe { c.device.cmd_clear_depth_stencil_image(cmd, e.image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &value, &[full_range(vk::ImageAspectFlags::STENCIL, e.levels, e.layers)]) };
+        e.pending.retain(|n| n != name::TARGET_STENCIL);
+        e.stencil_hole = false;
+        e.created_holes = !e.pending.is_empty();
+        let (base, levels, layers) = (t.base, e.levels, e.layers);
+        self.ledger.record_levels(base, 0, levels.saturating_sub(1), (0, layers));
+        self.fills_subtract(r.base, r.base.saturating_add(r.len));
+        self.fill_line(format!("stencil plane {:#x}+{:#x} fill byte {byte:#04x}: depth target {:#x} TILE_STENCIL_DISABLE 1 cleared", r.base, r.len, t.base));
     }
 
     /// The surface at `base` was cleared whole by a metadata clear: it holds a value the frame wrote, whatever the memory held.

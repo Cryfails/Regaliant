@@ -111,7 +111,7 @@ fn color_target_from_cb_registers() {
     set(&mut r, 0x28EC0 + 4 * slot, (3839 << 14) | 2159);
     set(&mut r, 0x28EE0 + 4 * slot, 27 << 14);
     let t = color_target_spec(&r, slot).unwrap();
-    assert_eq!(t, TargetSpec { base: 0x10bf900000, format: vk::Format::R16G16B16A16_SFLOAT, width: 3840, height: 2160, layers: 1, slice: 0, slice_count: 1, sw_mode: 27, compressed: true, stencil: false, stencil_base: 0 });
+    assert_eq!(t, TargetSpec { base: 0x10bf900000, format: vk::Format::R16G16B16A16_SFLOAT, width: 3840, height: 2160, layers: 1, slice: 0, slice_count: 1, sw_mode: 27, compressed: true, stencil: false, stencil_base: 0, stencil_tile_off: false });
     assert_eq!(color_target_spec(&r, 0).unwrap_err(), name::TARGET_UNBOUND);
     assert_eq!(color_target_spec(&r, 8).unwrap_err(), name::TARGET_UNBOUND);
     // A format with no Vulkan format; a mip; an array.
@@ -800,7 +800,7 @@ fn the_memory_a_surface_covers_counts_every_array_slice_and_names_what_it_cannot
     // A type that is no surface of either kind: the texture's own refusal.
     assert_eq!(texture_bytes(&with(3, (good()[3] & 0x0fff_ffff) | (8 << 28))), Err(name::TEXTURE_TYPE));
     // A colour target: the base and the layout of its registers' size (3840x2160 RG16F in mode 27 pads to 128x128 blocks).
-    let t = TargetSpec { base: 0x10d0980000, format: vk::Format::R16G16_SFLOAT, width: 3840, height: 2160, layers: 1, slice: 0, slice_count: 1, sw_mode: 27, compressed: false, stencil: false, stencil_base: 0 };
+    let t = TargetSpec { base: 0x10d0980000, format: vk::Format::R16G16_SFLOAT, width: 3840, height: 2160, layers: 1, slice: 0, slice_count: 1, sw_mode: 27, compressed: false, stencil: false, stencil_base: 0, stencil_tile_off: false };
     assert_eq!(target_bytes(&t, false), Ok(GuestRange { base: 0x10d0980000, len: 3840 * 2176 * 4 }));
     // The stencil plane: one byte a texel, its own base and mode.
     let t = TargetSpec { format: vk::Format::D32_SFLOAT_S8_UINT, ..t };
@@ -1760,6 +1760,7 @@ fn title_depth() -> TargetSpec {
         compressed: true,
         stencil: true,
         stencil_base: 0x10c9860000,
+        stencil_tile_off: true,
     }
 }
 
@@ -1854,4 +1855,21 @@ fn each_plane_of_a_depth_image_is_named_once_of_its_own() {
     let mut l = WriteLedger::default();
     l.record_levels(depth, 0, 0, (0, 1));
     assert!(!l.read_needs_name_of(depth, stencil));
+}
+
+#[test]
+fn a_stencil_plane_fill_counts_only_with_tile_stencil_disabled_and_the_whole_plane() {
+    let t = title_depth();
+    let r = stencil_bytes(&t, 0x2000_0181, t.stencil_base).unwrap();
+    let mut ni = NativeImages::new();
+    ni.fills_add(r.base, r.base + r.len, 0);
+    // The title: TILE_STENCIL_DISABLE set, the whole plane filled with byte 0: one STENCIL-aspect clear of that byte.
+    assert_eq!(stencil_plane_byte(&t, ni.fill_over(r.base, r.base + r.len)), Some(0));
+    // Must change nothing: the bit clear (HTILE holds the stencil state), or a fill over part of the plane only.
+    assert_eq!(stencil_plane_byte(&TargetSpec { stencil_tile_off: false, ..t }, ni.fill_over(r.base, r.base + r.len)), None);
+    let mut part = NativeImages::new();
+    part.fills_add(r.base, r.base + r.len / 2, 0);
+    assert_eq!(stencil_plane_byte(&t, part.fill_over(r.base, r.base + r.len)), None);
+    // No stencil plane bound: nothing.
+    assert_eq!(stencil_plane_byte(&TargetSpec { stencil: false, ..t }, Some(0)), None);
 }

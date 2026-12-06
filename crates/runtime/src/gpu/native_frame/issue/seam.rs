@@ -226,6 +226,11 @@ pub struct GraphicsKey {
     pub vertex: u64,
     /// None: the draw has no pixel stage.
     pub pixel: Option<u64>,
+    /// The form of the vertex stage. None: the plain form (a direct draw, or an indirect one whose vertex shader
+    /// names no start-instance slot). Some(slot): the base-instance form of an indirect draw, which takes the
+    /// start instance from user-data word `slot` (`census::header_instance_slot`: the vertex shader object's header).
+    /// A pair of the other form is never the answer to a lookup.
+    pub instance_slot: Option<u8>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

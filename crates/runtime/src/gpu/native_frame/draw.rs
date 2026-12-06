@@ -655,7 +655,7 @@ impl DrawLane {
             // It writes nothing the native frame holds (HTILE only): it draws no pixel, as an empty scissor does.
             return Ok(());
         }
-        let key = GraphicsKey { vertex: pair.vertex.code_hash, pixel: pair.pixel.as_ref().map(|p| p.code_hash) };
+        let key = GraphicsKey { vertex: pair.vertex.code_hash, pixel: pair.pixel.as_ref().map(|p| p.code_hash), instance_slot: None };
         let program = cx.shaders.graphics(&key)?;
         let sel = ColorSelect::of(regs, pair.pixel.as_ref().map_or(0, |p| p.mrt_mask));
         let (tgt, facts) = targets::decode(regs, sel)?;

@@ -7,8 +7,16 @@
 //! (as the game lays it out), and `store::fromsave` writes the pair's record. The folder is a capture input for
 //! `dsport --native-objects prepare <folder> <store>`. A draw whose pair cannot be recorded is named, with the
 //! reason, in `store-input-<i>.txt` (one row per draw, then one per pair); nothing else is written.
+//!
+//! An indirect draw (DRAW_INDIRECT, DRAW_INDEX_INDIRECT and their multi forms) has the command processor write its
+//! start instance into the user SGPR its vertex shader object's header names (`census::header_instance_slot`). Its
+//! vertex stage is prepared in the base-instance form (`shaders::with_base_instance`: that SGPR is `gl_BaseInstance`),
+//! and the pair is a record of its own with that slot (`slot N` on its draw and pair rows). A direct draw is always
+//! the plain form. An indirect draw whose header cannot be read, or whose two readings of the slot differ, is refused
+//! by name (`instance_slot_*`); one whose vertex stage resolves anything on the CPU from the start-instance word is
+//! refused `instance_word_on_cpu` (the old core reads such a draw's arguments on the CPU).
 
-use super::census::{CleanRegs, MirrorHost, clean_copy, locate_header, map_frame};
+use super::census::{CleanRegs, MirrorHost, clean_copy, header_instance_slot, locate_header, map_frame};
 use super::draw::{StageIo, inert};
 use super::effects::{Host, LabelBook};
 use super::file_host::{FileHost, Save};
@@ -35,6 +43,8 @@ struct Row {
     es_header: Option<u64>,
     ps_header: Option<u64>,
     prim: u32,
+    /// The form the vertex stage was prepared in (an indirect draw's start-instance slot), when it was decided.
+    slot: Option<u8>,
     outcome: Result<Made, String>,
 }
 
@@ -56,6 +66,8 @@ impl State {
         let prim = c.regs.uc.get(0x242).copied().unwrap_or(0);
         let (es, ps) = (shaders::ngg_addr_of(&clean), shaders::ps_addr_of(&clean));
         let (mut es_header, mut ps_header) = (None, None);
+        let mut slot = None;
+        let indirect = matches!(c.opcode, op::DRAW_INDIRECT | op::DRAW_INDIRECT_MULTI | op::DRAW_INDEX_INDIRECT | op::DRAW_INDEX_INDIRECT_MULTI);
         let outcome = (|| -> Result<Made, String> {
             if es == 0 {
                 return Err("no_vertex_stage".into());
@@ -66,7 +78,18 @@ impl State {
             if eh.is_some_and(|(_, kind)| kind != 2) {
                 return Err("es_header_kind".into());
             }
-            let vs: Prepared = shaders::prepare_ngg(&clean).map_err(|e| format!("prepare_es: {e}"))?;
+            if indirect {
+                slot = indirect_slot(es, eh.map(|(h, _)| h))?;
+            }
+            let vs: Prepared = match slot {
+                Some(slot) => shaders::with_base_instance(u16::from(slot), || shaders::prepare_ngg(&clean)),
+                None => shaders::prepare_ngg(&clean),
+            }.map_err(|e| format!("prepare_es: {e}"))?;
+            if let Some(slot) = slot {
+                if shaders::uses_user_word(&vs, u16::from(slot)) {
+                    return Err("instance_word_on_cpu".into());
+                }
+            }
             let (ps_prepared, ph) = if ps == 0 {
                 (None, None)
             } else {
@@ -86,10 +109,23 @@ impl State {
             let vs_stage = Stage { prepared: &vs, header: eh.map(|(h, _)| h) };
             let ps_stage = ps_prepared.as_ref().map(|prepared| Stage { prepared, header: ph.map(|(h, _)| h) });
             let ctx = |index: u32| c.regs.ctx.get(index as usize).copied().unwrap_or(0);
-            self.input.add(c.at, prim, vs_stage, ps_stage, &ctx).map_err(str::to_string)
+            self.input.add(c.at, prim, vs_stage, ps_stage, &ctx, slot).map_err(str::to_string)
         })();
-        self.rows.push(Row { queue: queue.to_string(), index, at: c.at, es, ps, es_header, ps_header, prim, outcome });
+        self.rows.push(Row { queue: queue.to_string(), index, at: c.at, es, ps, es_header, ps_header, prim, slot, outcome });
     }
+}
+
+/// The start-instance slot of an indirect draw's vertex stage at `es` (shader object header `header`): the header's
+/// own words, and the old core's registration of the same shader object must agree. No header, an unreadable one, or
+/// two readings that differ is a refusal by name; "none" is only an answer both give.
+fn indirect_slot(es: u64, header: Option<u64>) -> Result<Option<u8>, String> {
+    let header = header.ok_or("instance_slot_unread")?;
+    let slot = header_instance_slot(header).map_err(|why| format!("instance_slot_{why}"))?;
+    let registered = crate::hle::libs::agc::instance_offset_slot(es).map(|slot| slot as u8);
+    if registered != slot {
+        return Err("instance_slot_decode_differs".into());
+    }
+    Ok(slot)
 }
 
 struct Hook {
@@ -108,6 +144,10 @@ impl CommandHook for Hook {
         }
         self.index += 1;
     }
+}
+
+fn slot_text(slot: Option<u8>) -> String {
+    slot.map_or("none".to_string(), |slot| slot.to_string())
 }
 
 fn queue_name(id: u32) -> String {
@@ -165,24 +205,24 @@ pub fn run(save: &Arc<Save>, host: &Arc<FileHost>, frame: usize, dir: &Path) -> 
         let hdr = |h: Option<u64>| h.map_or("none".to_string(), |h| format!("{h:#x}"));
         match &r.outcome {
             Ok(m) => {
-                let _ = writeln!(text, "draw {}#{} at {:#x} prim {:#x} es {:#x} header {} ps {:#x} header {} pair {:016x}",
-                    r.queue, r.index, r.at, r.prim & 0x3F, r.es, hdr(r.es_header), r.ps, hdr(r.ps_header), m.id);
+                let _ = writeln!(text, "draw {}#{} at {:#x} prim {:#x} es {:#x} header {} ps {:#x} header {} slot {} pair {:016x}",
+                    r.queue, r.index, r.at, r.prim & 0x3F, r.es, hdr(r.es_header), r.ps, hdr(r.ps_header), slot_text(m.instance_slot), m.id);
                 let e = pairs.entry(m.id).or_insert_with(|| (m.clone(), Vec::new(), r.es, r.ps));
                 e.1.push(r.index);
             }
             Err(why) => {
-                let _ = writeln!(text, "draw {}#{} at {:#x} prim {:#x} es {:#x} header {} ps {:#x} header {} refused {why}",
-                    r.queue, r.index, r.at, r.prim & 0x3F, r.es, hdr(r.es_header), r.ps, hdr(r.ps_header));
+                let _ = writeln!(text, "draw {}#{} at {:#x} prim {:#x} es {:#x} header {} ps {:#x} header {} slot {} refused {why}",
+                    r.queue, r.index, r.at, r.prim & 0x3F, r.es, hdr(r.es_header), r.ps, hdr(r.ps_header), slot_text(r.slot));
             }
         }
     }
     let refused = state.rows.iter().filter(|r| r.outcome.is_err()).count();
     let _ = writeln!(text, "draws {} recorded {} refused {refused} pairs {}", state.rows.len(), state.rows.len() - refused, pairs.len());
     for (id, (m, draws, es, ps)) in &pairs {
-        let _ = writeln!(text, "pair {id:016x} draws {} es {es:#x} (code {:016x}, header {}) ps {} (code {}, header {}) push {} mode vs={} ps={} canonical {} controls_from_registers {} spec_differs {} built_id {}",
+        let _ = writeln!(text, "pair {id:016x} draws {} es {es:#x} (code {:016x}, header {}) ps {} (code {}, header {}) push {} slot {} mode vs={} ps={} canonical {} controls_from_registers {} spec_differs {} built_id {}",
             draws.len(), m.vs_code_hash, if m.vs_header { "read" } else { "absent" },
             if *ps == 0 { "none".to_string() } else { format!("{ps:#x}") },
-            m.ps_code_hash.map_or("-".to_string(), |h| format!("{h:016x}")), if m.ps_header { "read" } else { "absent" }, m.push,
+            m.ps_code_hash.map_or("-".to_string(), |h| format!("{h:016x}")), if m.ps_header { "read" } else { "absent" }, m.push, slot_text(m.instance_slot),
             m.vs_mode.unwrap_or("ok"), m.ps_mode.unwrap_or("ok"), m.canonical.as_deref().unwrap_or("ok"), m.controls_from_registers,
             if m.spec_differs.is_empty() { "none".to_string() } else { m.spec_differs.join(",") },
             m.built_id.map_or("-".to_string(), |id| format!("{id:016x}")));

@@ -78,6 +78,18 @@ pub static MIRROR_GROWN: [std::sync::atomic::AtomicU64; 3] = [const { std::sync:
 /// stores must land). `DS_NATIVE_GLOBAL_CLAIM_CAP=0`: the whole extent always.
 pub const GLOBAL_CLAIM_CAP: u64 = (64 << 20) + 4096;
 
+/// A V#'s claim (`Exec::place`) as a global pointer's: a buffer the program only reads claims at
+/// most `GLOBAL_CLAIM_CAP` (the takes copy 64 MiB from its base, the same reasoning), a written
+/// one at most this, the writer's default extent for a global pointer without one (and a page
+/// of slack). The title binds V#s whose records are all but unbounded (4 GiB): claimed whole, one
+/// run's three bound 12 GiB of the mirror past anything the takes fill, the video memory ran
+/// out and images failed (run -003649, 2026-12-06). `DS_NATIVE_GLOBAL_CLAIM_CAP=0`: whole.
+pub const WRITTEN_CLAIM_CAP: u64 = (256 << 20) + 4096;
+
+/// The V#s' claims past `GLOBAL_CLAIM_CAP` (`Exec::place`): how many records claimed less than
+/// their range (read-only, written), and the largest such range (guest address, bytes, written).
+pub static BUFFER_CAPS: std::sync::Mutex<([u64; 2], (u64, u64, bool))> = std::sync::Mutex::new(([0; 2], (0, 0, false)));
+
 fn global_claim_cap() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("DS_NATIVE_GLOBAL_CLAIM_CAP").ok().as_deref() != Some("0"))
@@ -1752,7 +1764,22 @@ impl Exec {
         let range = rec[e + 2] as u64;
         let dev = if va != 0 && self.mirror.contains(va, range.max(4)) {
             let before = self.mirror.pages;
-            let claim = if matches!(res.kind, ResKind::Global) && res.extent.is_none() && !res.written && self.gpu.sparse_strict && global_claim_cap() { range.min(GLOBAL_CLAIM_CAP) } else { range };
+            let capped = self.gpu.sparse_strict && global_claim_cap();
+            let claim = match res.kind {
+                ResKind::Global if res.extent.is_none() && !res.written && capped => range.min(GLOBAL_CLAIM_CAP),
+                ResKind::Buffer if capped && range > GLOBAL_CLAIM_CAP => {
+                    let cap = if res.written { WRITTEN_CLAIM_CAP } else { GLOBAL_CLAIM_CAP };
+                    if range > cap {
+                        let mut b = BUFFER_CAPS.lock().unwrap_or_else(|e| e.into_inner());
+                        b.0[res.written as usize] += 1;
+                        if range > b.1 .1 {
+                            b.1 = (va, range, res.written);
+                        }
+                    }
+                    range.min(cap)
+                }
+                _ => range,
+            };
             self.mirror.claim(&self.gpu, va, claim.max(4))?;
             let grew = self.mirror.pages.saturating_sub(before);
             if grew > 0 {

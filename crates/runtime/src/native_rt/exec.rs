@@ -1966,10 +1966,14 @@ struct Prebuild {
     /// The preparation's jobs (`Run::start_prep`), taken when no look-ahead job waits.
     tx_prep: std::sync::mpsc::Sender<(PreKey, PreJob)>,
     done: std::sync::Arc<(parking_lot::Mutex<HashMap<PreKey, PreOut>>, parking_lot::Condvar)>,
-    /// Keys whose build began or that the executor made itself (`start`, `take`): a preparation's
-    /// job for one is passed over.
+    /// Keys whose build a worker began or that the executor made itself (`take`): a job queued for
+    /// one is passed over.
     claimed: std::sync::Arc<parking_lot::Mutex<HashSet<PreKey>>>,
     inflight: HashSet<PreKey>,
+    /// Keys handed to the look-ahead's queue (`tx`) and to the background's (`tx_prep`) by
+    /// `begin`, each handed once.
+    front: HashSet<PreKey>,
+    back: HashSet<PreKey>,
     /// The preparation's keys not yet taken (`take`), and those taken built.
     prep_keys: HashSet<PreKey>,
     prep_taken: u64,
@@ -1981,9 +1985,9 @@ struct Prebuild {
     /// When each key was handed to the workers and by whom (`BEGUN_BY`): a wait's or an inline
     /// build's cause in the hitch census (NATIVE-DESIGN.md 9 step 1).
     began: HashMap<PreKey, (Instant, u8)>,
-    /// The last `take` found the preparation's job for its key not yet begun by a worker (the
-    /// executor makes it).
-    unbegun: bool,
+    /// The last `take` found its key's job still queued, not begun by a worker (the executor makes
+    /// it): how long it had been queued and by whom (`BEGUN_BY`).
+    unbegun: Option<(Duration, u8)>,
 }
 
 /// Who handed a pipeline to the workers (`Prebuild::began`).
@@ -2220,8 +2224,11 @@ impl Prebuild {
                     }
                 };
                 let (key, job) = job;
-                // (A kept variant the look-ahead or the executor took on already: passed over.)
-                if matches!(job, PreJob::Prep(..)) && !claimed.lock().insert(key) {
+                // (A job claimed when a worker begins it, not when it is queued: one the executor
+                // reached first and made itself (`take`), or queued twice (a kept variant the
+                // look-ahead queued too), is passed over. Claimed when queued, a job built in 0-1 ms
+                // waited 40-66 ms at its use behind the queue, run -001644.)
+                if !claimed.lock().insert(key) {
                     if background {
                         bg.fetch_sub(1, Ordering::AcqRel);
                     }
@@ -2241,33 +2248,41 @@ impl Prebuild {
             });
         }
         crate::info!("native exec: compute{} pipelines built ahead of their first use on {n} workers, the background's on {bg_max} at most (DS_NATIVE_PREBUILD)", if prebuild_gfx_on() { " and graphics" } else { "" });
-        Prebuild { tx, tx_prep, done, claimed, inflight: HashSet::new(), prep_keys: HashSet::new(), prep_taken: 0, seen: HashSet::new(), seen_pairs: HashSet::new(), last_pair: (0, 0), began: HashMap::new(), unbegun: false }
+        Prebuild { tx, tx_prep, done, claimed, inflight: HashSet::new(), front: HashSet::new(), back: HashSet::new(), prep_keys: HashSet::new(), prep_taken: 0, seen: HashSet::new(), seen_pairs: HashSet::new(), last_pair: (0, 0), began: HashMap::new(), unbegun: None }
     }
 
-    /// Whether the look-ahead (`by` 0) or the queued work at a miss (1) should start `key` on a
-    /// worker now: not begun by anyone (a kept variant still queued is taken on here, the
-    /// preparation passing it over). (`start`, its name before, makes the workers.)
+    /// Whether the look-ahead (`by` 0) or the queued work at a miss (1) should queue `key` for the
+    /// workers now (`tx`), or a variant for the background (3, `tx_prep`): not begun by a worker
+    /// nor queued there before (a kept variant still queued below is queued again here, the
+    /// worker that begins one of the two passing the other over). (`start` makes the workers.)
     fn begin(&mut self, key: PreKey, by: u8) -> bool {
         self.inflight.insert(key);
-        let b = self.claimed.lock().insert(key);
-        if b {
-            self.began.insert(key, (Instant::now(), by));
+        if self.claimed.lock().contains(&key) {
+            return false;
         }
-        b
+        let queued = if by == 3 { &mut self.back } else { &mut self.front };
+        if !queued.insert(key) {
+            return false;
+        }
+        self.began.insert(key, (Instant::now(), by));
+        true
     }
 
     /// The pipeline built for `key`, waiting for it while it is being built; None when none was
-    /// started, or a kept variant's build had not begun (the caller makes it: `unbegun`).
+    /// queued, or its job was still queued, not begun by a worker (the caller makes it, the job
+    /// passed over: `unbegun`).
     fn take(&mut self, key: &PreKey) -> Option<(PreOut, Duration)> {
-        self.unbegun = false;
+        self.unbegun = None;
         if !self.inflight.contains(key) {
             return None;
         }
         if self.claimed.lock().insert(*key) {
             self.inflight.remove(key);
             self.prep_keys.remove(key);
-            self.began.remove(key);
-            self.unbegun = true;
+            self.front.remove(key);
+            self.back.remove(key);
+            let (at, by) = self.began.remove(key).unwrap_or((Instant::now(), 2));
+            self.unbegun = Some((at.elapsed(), by));
             return None;
         }
         let t = Instant::now();
@@ -2276,6 +2291,8 @@ impl Prebuild {
         loop {
             if let Some(r) = g.remove(key) {
                 self.inflight.remove(key);
+                self.front.remove(key);
+                self.back.remove(key);
                 self.began.remove(key);
                 if self.prep_keys.remove(key) && !matches!(r, PreOut::Missing) {
                     self.prep_taken += 1;
@@ -4881,7 +4898,7 @@ fn memory_line_own(phys: u64, commit: u64) -> String {
     let (bl, bn, bm, bmn) = ::native::gpu::buffer_census();
     let ic = |i: usize| EXEC_IMG_CENSUS[i].load(Ordering::Relaxed);
     format!(
-        "{phys} MiB of memory and {commit} MiB of commit available; this process {private} MiB committed, {resident} MiB resident; video memory (the process) {vram}; the executor's images {} MiB (and {} MiB over main's memory; its image blocks {} MiB, {} images in memory of their own, its imports of main's memory {} ({} MiB)), its mirror's pages {} MiB (in {} MiB of blocks; by owner: {}; bound so far by the records' V#s {} MiB, their global pointers with an extent {} MiB, without one {} MiB), its buffers {} MiB in video memory ({}) and {} MiB mapped ({}; the largest, MiB: {}), snapshots held {} MiB, queued uploads {} MiB",
+        "{phys} MiB of memory and {commit} MiB of commit available; this process {private} MiB committed, {resident} MiB resident; video memory (the process) {vram}; the executor's images {} MiB (and {} MiB over main's memory; its image blocks {} MiB, {} images in memory of their own, its imports of main's memory {} ({} MiB)), its mirror's pages {} MiB (in {} MiB of blocks; by owner: {}; bound so far by the records' V#s {} MiB, their global pointers with an extent {} MiB, without one {} MiB; records whose V#s claimed short of their range {}), its buffers {} MiB in video memory ({}) and {} MiB mapped ({}; the largest, MiB: {}), snapshots held {} MiB, queued uploads {} MiB",
         EXEC_IMAGE_BYTES.load(Ordering::Relaxed) >> 20,
         EXEC_SHARED_BYTES.load(Ordering::Relaxed) >> 20,
         ic(0) >> 20,
@@ -4899,6 +4916,14 @@ fn memory_line_own(phys: u64, commit: u64) -> String {
         ::native::exec::MIRROR_GROWN[0].load(Ordering::Relaxed) >> 20,
         ::native::exec::MIRROR_GROWN[1].load(Ordering::Relaxed) >> 20,
         ::native::exec::MIRROR_GROWN[2].load(Ordering::Relaxed) >> 20,
+        {
+            let (n, (va, range, written)) = *::native::exec::BUFFER_CAPS.lock().unwrap_or_else(|e| e.into_inner());
+            if n == [0, 0] {
+                "none".to_string()
+            } else {
+                format!("{} read-only, {} written (the largest {va:#x}+{} MiB{})", n[0], n[1], range >> 20, if written { ", written" } else { "" })
+            }
+        },
         bl >> 20,
         bn,
         bm >> 20,
@@ -14201,8 +14226,8 @@ impl Run {
     /// stages (`unit`) before; after `Prebuild::take`.
     fn unbegun_why(&self, seen: bool, unit: &str) -> String {
         let Some(p) = self.prebuild.as_ref() else { return "not begun ahead: no workers".to_string() };
-        if p.unbegun {
-            return "not begun ahead: the preparation's job not yet taken by a worker".to_string();
+        if let Some((queued, by)) = p.unbegun {
+            return format!("queued {:.0} ms before its use by {}, not yet begun by a worker", queued.as_secs_f64() * 1e3, BEGUN_BY[by as usize % BEGUN_BY.len()]);
         }
         let prep = if super::prep::on() { "not in the preparation, " } else { "" };
         if seen {
@@ -14238,7 +14263,8 @@ impl Run {
         let mut background: Vec<(PreKey, PreJob)> = Vec::new();
         let mut marks: Vec<(u32, u64)> = Vec::new();
         {
-            let claimed: HashSet<PreKey> = self.prebuild.as_ref().map(|p| p.claimed.lock().clone()).unwrap_or_default();
+            // (Begun by a worker, or queued already.)
+            let claimed: HashSet<PreKey> = self.prebuild.as_ref().map(|p| p.claimed.lock().iter().chain(&p.front).chain(&p.back).copied().collect()).unwrap_or_default();
             let mut mine: HashSet<PreKey> = HashSet::new();
             for (&q, ops) in &self.queues {
                 let seqs = self.seqs.get(&q);
@@ -16425,7 +16451,7 @@ fn run(rx: Receiver<Msg>) {
             // needed, in the single cache file's place. `DS_NATIVE_STORE=0`: the file instead.)
             let store_dir = super::native_cache().join("native-store");
             let stored = ::native::store::device_for_store() && g.open_store(store_dir.clone(), ::native::store::budget());
-            crate::info!("native exec: graphics pipelines by stage (NATIVE-DESIGN.md 9 step 4): {} (the device: {})", if g.gfx_libs.is_some() && ::native::exec::gpl_in_play() { "on" } else if g.gfx_libs.is_some() { "off (DS_NATIVE_GPL=1 on)" } else { "off" }, g.gpl_said);
+            crate::info!("native exec: graphics pipelines by stage (NATIVE-DESIGN.md 9 step 4): {} (the device: {})", if g.gfx_libs.is_some() && ::native::exec::gpl_in_play() { "on" } else if g.gfx_libs.is_some() { "off (DS_NATIVE_GPL=0)" } else { "off" }, g.gpl_said);
             if ::native::store::device_for_store() {
                 crate::info!(
                     "native exec: the pipeline store {} ({}); the driver's own cache {} (pipeline binaries: {}); the driver asked whether a pipeline's data makes it: {}",

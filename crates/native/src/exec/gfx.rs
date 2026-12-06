@@ -203,12 +203,14 @@ fn span_union(a: Option<(u64, u64)>, b: Option<(u64, u64)>) -> Option<(u64, u64)
 }
 
 /// The state every graphics pipeline takes from the draw (`DynState`, set per draw).
-/// `DS_NATIVE_GPL=1`: draws' pipelines linked from their stages' libraries (`GfxLibs`,
-/// NATIVE-DESIGN.md 9 step 4). Off by default until it is tried in the game (its pictures, its GPU
-/// time against whole pipelines); the preparation makes the libraries unless `DS_NATIVE_GPL=0`.
+/// Draws' pipelines linked from their stages' libraries (`GfxLibs`, NATIVE-DESIGN.md 9 step 4),
+/// the preparation's: the default since 2026-12-06 (their GPU time a flip the same as whole
+/// pipelines' where the views matched, 15.2 ms both, runs -002902/-003142/-003411/-003649; whole
+/// pipelines are not prepared, a new player's compiled at their first draw). `DS_NATIVE_GPL=0`:
+/// whole pipelines a pair and state, as before (the device without pipeline libraries too).
 pub fn gpl_in_play() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("DS_NATIVE_GPL").ok().as_deref() == Some("1"))
+    *ON.get_or_init(|| std::env::var("DS_NATIVE_GPL").ok().as_deref() != Some("0"))
 }
 
 const GFX_DYNS: [vk::DynamicState; 20] = [

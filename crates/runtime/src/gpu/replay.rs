@@ -1133,6 +1133,8 @@ fn drive_save(mut target: Option<(std::path::PathBuf, super::native_frame::savef
                 if crate::mem::save_take(&mut post).is_some() {
                     let named = save::post_holes(&a, &post);
                     a.holes.extend(named);
+                } else {
+                    a.holes.push(("cpu_take_failed".to_string(), u32::MAX as u64));
                 }
                 crate::info!("{} (analysed in {:.1} s; the CPU's writes: {cpu_note})", save::count_line(i, &a, crate::mem::gpu_visible_totals()), took.as_secs_f64())
             }

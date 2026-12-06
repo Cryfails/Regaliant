@@ -1920,6 +1920,7 @@ pub fn ww_reset() {
 /// without resetting anything (a diagnosis's look: `DS_IMPORT_AUDIT_GPU`).
 /// None: not write-watched memory or the query failed.
 pub fn written_since_take(page: u64) -> Option<bool> {
+    let _gate = save_gate();
     let mut addrs = [std::ptr::null_mut::<std::ffi::c_void>(); 1];
     let mut count: usize = 1;
     let mut gran = 0u32;
@@ -1936,8 +1937,10 @@ pub fn written_since_take(page: u64) -> Option<bool> {
 // takes reset goes into a debt (`WW_DEBT`) that the next take of another caller covering it receives, and that the
 // callers' queries that reset nothing report too: they see what they would have seen without the tool. The other way
 // round, while a tool is armed (`WW_SAVE`) the pages another caller's take resets are noted (`WW_NOTES`) for the tool's
-// next take. One lock (`WW_NOTES`) keeps a tool take and another caller's resets from interleaving, so a page lands in
-// one interval of the tool, never none. With no tool armed the costs are two Relaxed loads (`WW_SAVE`, `WW_DEBT_N`).
+// next take. One lock (`WW_NOTES`) keeps a tool take and another caller's takes and queries from interleaving, so a page
+// lands in one interval of the tool, never none, and no query runs between a tool query's reset and the debt that pays
+// it (`SaveGate`). With no tool armed the costs are two atomic adds and two loads per take or query (`SaveGate`,
+// `WW_DEBT_N`).
 
 /// A saved-frame tool is armed: other callers' resetting takes note the pages they reset.
 static WW_SAVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -1949,11 +1952,67 @@ static WW_DEBT_N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsiz
 /// take while armed.
 static WW_NOTES: Mutex<Vec<u64>> = Mutex::new(Vec::new());
 
-/// Arms (or, with `false`, disarms) the tool's side of the write marks. Disarming drops the notes; the debt stays.
+/// Write-watch takes and queries of other callers that began with no tool armed and have not ended (`save_ww_arm` waits
+/// for them: none of them overlaps a tool take).
+static WW_UNNOTED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// A resetting query of another caller failed while a tool was armed: the pages it reset are unknown, so the tool's next
+/// take fails (its interval is named `cpu_take_failed`).
+static WW_NOTES_LOST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Arms (or, with `false`, disarms) the tool's side of the write marks. Disarming drops the notes; the debt stays. Arming
+/// returns once every take or query of another caller that began unarmed has ended, so each later one holds `WW_NOTES`
+/// (its resets are noted, and it never runs between a tool query's reset and the debt that pays it).
 pub fn save_ww_arm(on: bool) {
-    WW_SAVE.store(on, std::sync::atomic::Ordering::SeqCst);
-    if !on {
-        WW_NOTES.lock().clear();
+    use std::sync::atomic::Ordering::SeqCst;
+    WW_SAVE.store(on, SeqCst);
+    if on {
+        while WW_UNNOTED.load(SeqCst) != 0 {
+            std::thread::yield_now();
+        }
+    }
+    let mut n = WW_NOTES.lock();
+    n.clear();
+    WW_NOTES_LOST.store(false, SeqCst);
+}
+
+/// Another caller's take or query, as the tool sees it: with a tool armed it holds `WW_NOTES` (no tool take interleaves);
+/// otherwise it is counted in `WW_UNNOTED` until it ends. With no tool armed the cost is two atomic adds and a load.
+struct SaveGate {
+    notes: Option<parking_lot::MutexGuard<'static, Vec<u64>>>,
+}
+
+fn save_gate() -> SaveGate {
+    use std::sync::atomic::Ordering::SeqCst;
+    WW_UNNOTED.fetch_add(1, SeqCst);
+    if WW_SAVE.load(SeqCst) {
+        WW_UNNOTED.fetch_sub(1, SeqCst);
+        SaveGate { notes: Some(WW_NOTES.lock()) }
+    } else {
+        SaveGate { notes: None }
+    }
+}
+
+impl SaveGate {
+    /// The pages this take reset, for the tool's next take.
+    fn note(&mut self, pages: &[u64]) {
+        if let Some(n) = self.notes.as_mut() {
+            n.extend_from_slice(pages);
+        }
+    }
+
+    /// A resetting query failed: with a tool armed its next take fails.
+    fn failed(&self) {
+        if self.notes.is_some() {
+            WW_NOTES_LOST.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+}
+
+impl Drop for SaveGate {
+    fn drop(&mut self) {
+        if self.notes.is_none() {
+            WW_UNNOTED.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        }
     }
 }
 
@@ -2095,9 +2154,10 @@ fn save_take_in(pieces: &[(u64, u64)], out: &mut Vec<u64>) -> bool {
     let ok = save_take_pieces(pieces, out);
     debt_add(&out[first..]);
     out.extend(notes.drain(..));
+    let lost = WW_NOTES_LOST.swap(false, std::sync::atomic::Ordering::SeqCst);
     drop(notes);
     sort_dedup_from(out, first);
-    ok
+    ok && !lost
 }
 
 /// The tool's take: the pages of the mapped Direct and Flexible memory the CPU wrote since the last tool take (page
@@ -2134,6 +2194,7 @@ pub fn written_pages(lo: u64, hi: u64, out: &mut Vec<u64>) -> Option<()> {
         return None;
     }
     let first = out.len();
+    let _gate = save_gate();
     let mut addrs = vec![std::ptr::null_mut::<std::ffi::c_void>(); 4096];
     let mut query = |a: u64, e: u64, out: &mut Vec<u64>| -> Option<()> {
         let mut at = a;
@@ -2338,6 +2399,7 @@ pub fn query_written(lo: u64, hi: u64) -> Option<(u64, u64)> {
     if !write_watched() || crate::sections::on() || hi <= lo {
         return None;
     }
+    let _gate = save_gate();
     let mut addrs = vec![std::ptr::null_mut::<std::ffi::c_void>(); 4096];
     let (mut pages, mut calls) = (0u64, 0u64);
     let mut query = |a: u64, e: u64| -> Option<()> {
@@ -2408,6 +2470,9 @@ fn take_written_query(lo: u64, hi: u64, out: &mut Vec<u64>, who: usize) -> Optio
     let first = out.len();
     let inflight = InFlight::new();
     let t = std::time::Instant::now();
+    // (A saved-frame tool armed: its takes and this take do not interleave, the pages reset here are noted for its next
+    // take, and a failed resetting query fails that take.)
+    let mut gate = save_gate();
     let mut addrs = [std::ptr::null_mut::<std::ffi::c_void>(); 256];
     let mut at = lo;
     if crate::gpu::tune::ww_probe() {
@@ -2429,14 +2494,12 @@ fn take_written_query(lo: u64, hi: u64, out: &mut Vec<u64>, who: usize) -> Optio
             at = (addrs[0] as u64).clamp(lo, hi);
         }
     }
-    // (A saved-frame tool armed: its takes and this take's resets do not interleave, and the pages reset here are noted
-    // for its next take.)
-    let notes = WW_SAVE.load(Relaxed).then(|| WW_NOTES.lock());
     while at < hi {
         let mut count: usize = addrs.len();
         let mut gran = 0u32;
         let r = unsafe { GetWriteWatch(WRITE_WATCH_FLAG_RESET, at as _, (hi - at) as usize, addrs.as_mut_ptr(), &mut count, &mut gran) };
         if r != 0 {
+            gate.failed();
             return None;
         }
         out.extend(addrs[..count].iter().map(|&a| a as u64));
@@ -2446,9 +2509,7 @@ fn take_written_query(lo: u64, hi: u64, out: &mut Vec<u64>, who: usize) -> Optio
         // More than fit: continue after the last page reported.
         at = addrs[count - 1] as u64 + 4096;
     }
-    if let Some(mut n) = notes {
-        n.extend_from_slice(&out[first..]);
-    }
+    gate.note(&out[first..]);
     debt_take(lo, hi, out, first);
     let ns = t.elapsed().as_nanos() as u64;
     ww_note(who, (hi - lo) / 4096, ns, false, inflight.others);
@@ -4855,6 +4916,10 @@ mod tests {
         assert!(save_take_in(&pieces, &mut t3));
         assert_eq!(t3, vec![base + 0xA000, base + 0xB000], "the noted page and the one the tool's own query found");
         assert_eq!(WW_DEBT_N.load(SeqCst), 1, "only the tool's own page is owed");
+        // Another caller's resetting query that failed while armed fails the tool's next take (its interval is unknown).
+        save_gate().failed();
+        assert!(!save_take_in(&pieces, &mut Vec::new()), "a failed reset of another caller fails the tool's take");
+        assert!(save_take_in(&pieces, &mut Vec::new()), "once");
         save_ww_arm(false);
         assert!(WW_NOTES.lock().is_empty());
         let mut f = Vec::new();

@@ -660,6 +660,24 @@ impl Table {
     pub fn key_count(&self) -> u32 {
         self.key_live
     }
+
+    /// One line on what the table holds: slots in use per kind of array, and the keys.
+    pub fn note(&self) -> String {
+        let (mut sampled, mut storage) = (0, 0);
+        for b in 0..tr::BINDLESS_BINDINGS {
+            match array_kind(b) {
+                Some(ArrayKind::Sampled) => sampled += self.live(b),
+                Some(ArrayKind::Storage) => storage += self.live(b),
+                Some(ArrayKind::Sampler) | None => {}
+            }
+        }
+        format!("bindless table: {sampled} sampled image, {storage} storage image and {} sampler slots in use, {} keys", self.live(tr::BINDLESS_SAMPLERS), self.key_live)
+    }
+}
+
+/// The table's line for the replay's note, when a bindless program has made the table.
+pub fn note() -> Option<String> {
+    existing().map(|t| t.note())
 }
 
 #[cfg(test)]

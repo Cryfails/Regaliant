@@ -557,7 +557,7 @@ impl NativeStages {
         }
         let plan = rdna::analysis::analyze_opts(&code.insts, user_sgprs, user_base, false);
         let made = if plan.errors.is_empty() {
-            let formats = if plan.resources.iter().any(|r| r.kind == ResKind::Buffer) { rdna::analysis::format_resources(&code.insts, &plan) } else { 0 };
+            let formats = if plan.resources.iter().any(|r| r.kind == ResKind::Buffer) { crate::gpu::desc::format_resources(&code.insts, &plan) } else { 0 };
             let compared = compared_images(&code.insts, &plan);
             Ok(Arc::new(Planned { plan: Arc::new(plan), formats, compared }))
         } else {

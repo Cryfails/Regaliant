@@ -716,28 +716,6 @@ fn step(st: &mut State, ins: &Inst, plan: &mut Plan, force: &HashSet<u32>) {
     }
 }
 
-/// The resources of `plan` whose V# format and swizzle the translation
-/// reads (format loads and stores, typed buffer ones included; a bit per
-/// resource, all past 64). Other buffers keep them out of their spec: one
-/// translation whatever the title's descriptors hold there (and a spec a
-/// shader object alone can give, `guess_compute_spec`).
-pub fn format_resources(insts: &[Inst], plan: &Plan) -> u64 {
-    if plan.resources.len() > 64 {
-        return u64::MAX;
-    }
-    let mut m = 0u64;
-    for i in insts {
-        let Some(n) = i.name() else { continue };
-        let n = n.strip_prefix('t').unwrap_or(n);
-        if n.starts_with("buffer_load_format_") || n.starts_with("buffer_store_format_") {
-            if let Some(&(r, _)) = plan.inst_res.get(&i.pc) {
-                m |= 1 << r.min(63);
-            }
-        }
-    }
-    m
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

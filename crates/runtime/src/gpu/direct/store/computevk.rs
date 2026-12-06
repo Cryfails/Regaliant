@@ -226,12 +226,7 @@ pub(crate) fn build(c: &runtime_vk::Ctx, d: &Device, folder: &Folder, input: &Pa
                 match made {
                     Ok(us) => {
                         row.create_us = us;
-                        // The program is built. The SGPR block's lowering through the draw path is separate: where
-                        // it has no place for the program, the note says so.
-                        Ok(match &lowered.sgpr_block {
-                            Ok(_) => String::new(),
-                            Err(r) => format!("sgpr_block_{}", r.name),
-                        })
+                        Ok(String::new())
                     }
                     Err(r) => Err(r),
                 }

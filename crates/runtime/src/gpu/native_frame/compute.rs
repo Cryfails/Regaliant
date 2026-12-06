@@ -89,6 +89,15 @@ pub mod refusal {
     pub const SGPR_BLOCK_TOO_LARGE: &str = "sgpr_block_too_large";
     /// The per-frame ring of SGPR blocks is full.
     pub const SGPR_RING_FULL: &str = "sgpr_ring_full";
+    /// The descriptors the dispatch pushes are not as many as the program's layout has bindings: a binding the
+    /// shader uses would be left without a resource.
+    pub const BINDING_UNFILLED: &str = "binding_unfilled";
+    /// Every slot of the frame's loop-watchdog buffer is taken.
+    pub const WATCHDOG_SLOTS_FULL: &str = "watchdog_slots_full";
+    /// The device could not make the loop-watchdog buffer.
+    pub const WATCHDOG_UNAVAILABLE: &str = "watchdog_unavailable";
+    /// A T# whose TYPE names no image dimension (`ImageDim::from_type`).
+    pub const IMAGE_TYPE_UNKNOWN: &str = "image_type_unknown";
 }
 
 /// The detail of a refusal name that has none.
@@ -767,6 +776,16 @@ const SGPR_BLOCK_MAX: u32 = tr::SGPR_UBO_MAX_DWORDS;
 /// The per-frame ring the SGPR blocks are copied into (one block per dispatch, 256-byte aligned).
 const SGPR_RING_BYTES: u64 = 16 << 20;
 const SGPR_ALIGN: u64 = 256;
+/// The loop watchdog's scratch buffer: one slot of `WATCHDOG_SLOT_BYTES` for each dispatch of a program with a loop
+/// (the translation's record is `WATCHDOG_DWORDS` dwords at the start of its slot; the slot's offset is aligned to
+/// what a storage-buffer offset may be, at most 256 bytes by the Vulkan limits).
+pub const WATCHDOG_SLOTS: u64 = 1024;
+pub const WATCHDOG_SLOT_BYTES: u64 = 256;
+const WATCHDOG_RANGE: u64 = tr::WATCHDOG_DWORDS as u64 * 4;
+/// The hole a stopped loop is named by (its address: the program's, from the record).
+pub const LOOP_WATCHDOG_STOPPED: &str = "loop_watchdog_stopped";
+/// The hole when the slots could not be read back.
+pub const LOOP_WATCHDOG_UNREAD: &str = "loop_watchdog_unread";
 
 /// Where one resource of a stored program sits in its descriptor set, and what it was lowered with.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -786,6 +805,11 @@ pub struct ComputeSlots {
     /// The binding of the SGPR block (a uniform buffer).
     pub sgpr: u32,
     pub res: Vec<ResSlot>,
+    /// The binding of the loop watchdog's scratch buffer, if the program has one (not one of the game's inputs).
+    pub watchdog: Option<u32>,
+    /// How many bindings the program's descriptor layout has (the SGPR block, the resources, the watchdog): a
+    /// dispatch pushes exactly this many descriptors or refuses `binding_unfilled`.
+    pub bindings: u32,
 }
 
 /// Lane F's side of the lookup: `slots` of the program `compute` returned for `id`.
@@ -821,6 +845,8 @@ pub trait CsGpu {
     fn upload(&mut self, cb: vk::CommandBuffer, words: &[u32]) -> Result<(vk::Buffer, u64), &'static str>;
     /// Binds the object, pushes the descriptors and dispatches.
     fn dispatch(&mut self, cb: vk::CommandBuffer, object: &ComputeObject, descs: &[Desc], launch: Launch);
+    /// The loop watchdog's buffer, `WATCHDOG_SLOTS` slots of `WATCHDOG_SLOT_BYTES` (made at the first call).
+    fn watchdog(&mut self) -> Result<vk::Buffer, &'static str>;
     /// A new frame: the ring starts over (the earlier frame is complete).
     fn reset(&mut self);
 }
@@ -920,12 +946,28 @@ impl Guest<'_> {
     }
 }
 
-fn num_class(format: u16) -> NumClass {
+/// The number class of a T# format (`NumClass`): integer formats by their number kind, every other one float.
+pub fn num_class(format: u16) -> NumClass {
     match rdna::format::gfx10(format).map(|f| f.num) {
         Some(rdna::format::Num::Uint) => NumClass::Uint,
         Some(rdna::format::Num::Sint) => NumClass::Sint,
         _ => NumClass::Float,
     }
+}
+
+/// The spec of a buffer resource: the one rule the store builds a program's resource facts by and this consumer
+/// checks a dispatch against. A raw buffer (the program does not read its format) gives (0, 0), a formatted one the
+/// V#'s format and swizzle.
+pub fn buffer_spec(formatted: bool, v: &Vsharp) -> ResSpec {
+    if formatted { ResSpec::Buffer { format: v.format, dst_sel: v.dst_sel } } else { ResSpec::Buffer { format: 0, dst_sel: 0 } }
+}
+
+/// The spec of an image resource, by the same single rule: the dimension of the T#'s TYPE (`ImageDim::from_type`,
+/// never the run-time `D3OrD2` pair or a dimension the instructions name), the number class of its format, not a
+/// depth view. A TYPE that names no dimension refuses `image_type_unknown`.
+pub fn image_spec(t: &Tsharp) -> Result<ResSpec, &'static str> {
+    let dim = ImageDim::from_type(t.ty, t.depth).ok_or(refusal::IMAGE_TYPE_UNKNOWN)?;
+    Ok(ResSpec::Image { dim, class: num_class(t.format), depth: false })
 }
 
 /// A buffer resource placed on the device.
@@ -955,6 +997,8 @@ pub struct SeamCompute {
     facts: HashMap<(u64, u64, u32), Facts>,
     /// Guest ranges the frame's dispatches wrote so far (their bytes are not the CPU's to read).
     written: Vec<GuestRange>,
+    /// The dispatch that holds each watchdog slot of the frame in use, by slot (the frame's first one filled them all with 0).
+    watchdog: Vec<At>,
 }
 
 /// Program words are read in these sizes, the smallest first: a program ends at its own s_endpgm.
@@ -962,7 +1006,7 @@ const CODE_READS: [u64; 5] = [512, 2048, 8192, 32768, 131072];
 
 impl SeamCompute {
     pub fn new(slots: Arc<dyn ComputeSlotSource>, gpu: Box<dyn CsGpu>) -> SeamCompute {
-        SeamCompute { slots, gpu, facts: HashMap::new(), written: Vec::new() }
+        SeamCompute { slots, gpu, facts: HashMap::new(), written: Vec::new(), watchdog: Vec::new() }
     }
 
     /// On the process's Vulkan device.
@@ -973,6 +1017,7 @@ impl SeamCompute {
     /// A new frame: nothing was written yet; the SGPR ring starts over.
     pub fn new_frame(&mut self) {
         self.written.clear();
+        self.watchdog.clear();
         self.gpu.reset();
     }
 
@@ -1038,6 +1083,21 @@ impl SeamCompute {
         // The binding ends where the program's checks do: dword (bias + o) / 4 is in range exactly when o < size.
         let vk_range = ((bias & !3) + len.next_multiple_of(4)).min(max);
         Ok(Placed { buf: Some(buf), range, offset, vk_range, bias })
+    }
+
+    /// The next free watchdog slot for the dispatch at `at`: its range of the frame's buffer. The first slot of the
+    /// frame zeroes the whole buffer, so each slot's own range needs no barrier against the others.
+    fn take_watchdog(&mut self, at: &At, cx: &mut Ctx<'_>) -> Result<BufRef, Why> {
+        let buffer = self.gpu.watchdog().map_err(Why::new)?;
+        let n = self.watchdog.len() as u64;
+        if n >= WATCHDOG_SLOTS {
+            return Err(Why::new(refusal::WATCHDOG_SLOTS_FULL));
+        }
+        if n == 0 {
+            cx.io.rec.cp_fill(BufRef { buffer, offset: 0, len: WATCHDOG_SLOTS * WATCHDOG_SLOT_BYTES }, 0).map_err(Why::new)?;
+        }
+        self.watchdog.push(*at);
+        Ok(BufRef { buffer, offset: n * WATCHDOG_SLOT_BYTES, len: WATCHDOG_RANGE })
     }
 
     fn run(&mut self, at: &At, d: &DispatchPacket, program: u64, regs: &Regs, cx: &mut Ctx<'_>, notes: &mut Vec<Hole>) -> Result<(), Why> {
@@ -1167,11 +1227,8 @@ impl SeamCompute {
                 ResKind::Buffer | ResKind::Global => {
                     let (base, size, stride, limit) = if res.kind == ResKind::Buffer {
                         let v = Vsharp::decode(&w);
-                        if res.formatted {
-                            let ok = matches!(slot.spec, ResSpec::Buffer { format, dst_sel } if format == v.format && dst_sel == v.dst_sel);
-                            if !ok {
-                                return Err(Why::at(refusal::SPEC_DIFFERS, v.base));
-                            }
+                        if buffer_spec(res.formatted, &v) != slot.spec {
+                            return Err(Why::at(refusal::SPEC_DIFFERS, v.base));
                         }
                         (v.base, v.byte_size(), v.stride, v.index_limit())
                     } else {
@@ -1194,16 +1251,10 @@ impl SeamCompute {
                 }
                 ResKind::Image => {
                     let t = Tsharp::decode(&w);
-                    match slot.spec {
-                        ResSpec::Image { dim, class, .. } => {
-                            if dim == ImageDim::D3OrD2 {
-                                return Err(Why::named(refusal::BINDING_UNSUPPORTED, "image_alt", t.base));
-                            }
-                            if ImageDim::from_type(t.ty, t.depth) != Some(dim) || num_class(t.format) != class {
-                                return Err(Why::at(refusal::SPEC_DIFFERS, t.base));
-                            }
-                        }
-                        _ => return Err(Why::at(refusal::SPEC_DIFFERS, t.base)),
+                    // The store builds its image specs by this rule (`image_spec`): the T#'s own type and format.
+                    let want = image_spec(&t).map_err(|n| Why::named(refusal::SPEC_DIFFERS, n, t.base))?;
+                    if want != slot.spec {
+                        return Err(Why::at(refusal::SPEC_DIFFERS, t.base));
                     }
                     let surface = cx.images.texture(&mut cx.io, &w, res.written).map_err(|n| Why::named(refusal::IMAGE_UNRESOLVED, n, t.base))?;
                     bound.push(Bound::Image { binding: slot.binding, surface, written: res.written });
@@ -1216,6 +1267,16 @@ impl SeamCompute {
                 ResKind::ImageTable => return Err(Why::new(refusal::IMAGE_TABLE)),
             }
         }
+
+        // The set pushed is the whole layout: a binding the shader uses is never left unwritten.
+        if 1 + bound.len() + usize::from(slots.watchdog.is_some()) != slots.bindings as usize {
+            return Err(Why::at(refusal::BINDING_UNFILLED, at.packet));
+        }
+        // A program with a loop gets a slot of the frame's watchdog buffer, zeroed once at the frame's first use.
+        let watchdog = match slots.watchdog {
+            Some(binding) => Some((binding, self.take_watchdog(at, cx)?)),
+            None => None,
+        };
 
         // Every use is declared before the first command of the dispatch; an image bound twice is declared once,
         // as a write if any of its bindings writes.
@@ -1236,6 +1297,9 @@ impl SeamCompute {
         }
         for (surface, write) in &images {
             cx.io.rec.image_use(surface.image, surface.aspect, if *write { Use::Write } else { Use::Read });
+        }
+        if let Some((_, slot)) = watchdog {
+            cx.io.rec.buffer_use(slot, Use::Write);
         }
         if let Some(a) = args {
             cx.io.rec.buffer_use(a, Use::Indirect);
@@ -1261,6 +1325,9 @@ impl SeamCompute {
                 }
                 Bound::Sampler { binding, sampler } => Desc::Sampler { binding: *binding, sampler: *sampler },
             });
+        }
+        if let Some((binding, slot)) = watchdog {
+            descs.push(Desc::Storage { binding, buffer: slot.buffer, offset: slot.offset, range: slot.len });
         }
         let launch = match args {
             Some(a) => Launch::Indirect { buffer: a.buffer, offset: a.offset },
@@ -1295,6 +1362,26 @@ impl DispatchConsumer for SeamCompute {
             }
         }
     }
+
+    /// Reads the frame's watchdog slots back once. A slot whose first dword is not 0 holds a stopped loop: the
+    /// translation counts each stopped invocation there and stores its program address (`LOOP_LIMIT`'s record).
+    fn frame_end(&mut self, cx: &mut Ctx<'_>) {
+        if self.watchdog.is_empty() {
+            return;
+        }
+        let mut bytes = vec![0u8; self.watchdog.len() * WATCHDOG_SLOT_BYTES as usize];
+        let read = self.gpu.watchdog().and_then(|buffer| cx.io.rec.read_back(BufRef { buffer, offset: 0, len: bytes.len() as u64 }, &mut bytes));
+        if read.is_err() {
+            cx.io.holes.hole(Hole::new(LOOP_WATCHDOG_UNREAD, 0));
+            return;
+        }
+        for (at, slot) in self.watchdog.iter().zip(bytes.chunks_exact(WATCHDOG_SLOT_BYTES as usize)) {
+            let word = |i: usize| u32::from_le_bytes([slot[4 * i], slot[4 * i + 1], slot[4 * i + 2], slot[4 * i + 3]]);
+            if word(0) != 0 {
+                cx.io.holes.hole(Hole { name: LOOP_WATCHDOG_STOPPED.to_string(), addr: word(1) as u64 | (word(2) as u64) << 32, at: Some(*at), area: None });
+            }
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1307,12 +1394,14 @@ pub struct VkGpu {
     shaders: ash::ext::shader_object::Device,
     ring: Option<(vk::Buffer, vk::DeviceMemory)>,
     at: u64,
+    /// The loop watchdog's buffer (`WATCHDOG_SLOTS` slots), made once.
+    watchdog: Option<(vk::Buffer, vk::DeviceMemory)>,
 }
 
 impl VkGpu {
     pub fn new() -> VkGpu {
         let c = crate::gpu::vk::ctx();
-        VkGpu { shaders: ash::ext::shader_object::Device::new(&c.instance, &c.device), ring: None, at: 0 }
+        VkGpu { shaders: ash::ext::shader_object::Device::new(&c.instance, &c.device), ring: None, at: 0, watchdog: None }
     }
 
     fn ring(&mut self) -> Result<vk::Buffer, &'static str> {
@@ -1349,7 +1438,7 @@ impl Default for VkGpu {
 
 impl Drop for VkGpu {
     fn drop(&mut self) {
-        if let Some((b, m)) = self.ring.take() {
+        for (b, m) in [self.ring.take(), self.watchdog.take()].into_iter().flatten() {
             let c = crate::gpu::vk::ctx();
             unsafe {
                 c.device.destroy_buffer(b, None);
@@ -1422,6 +1511,36 @@ impl CsGpu for VkGpu {
                 Launch::Base { start, count } => c.device.cmd_dispatch_base(cb, start[0], start[1], start[2], count[0], count[1], count[2]),
                 Launch::Indirect { buffer, offset } => c.device.cmd_dispatch_indirect(cb, buffer, offset),
             }
+        }
+    }
+
+    fn watchdog(&mut self) -> Result<vk::Buffer, &'static str> {
+        if let Some((b, _)) = self.watchdog {
+            return Ok(b);
+        }
+        let c = crate::gpu::vk::ctx();
+        // A slot's offset must be a valid storage-buffer offset: the Vulkan limit is at most 256 bytes.
+        if self.storage_align() > WATCHDOG_SLOT_BYTES {
+            return Err(refusal::WATCHDOG_UNAVAILABLE);
+        }
+        unsafe {
+            let usage = vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST | vk::BufferUsageFlags::TRANSFER_SRC;
+            let info = vk::BufferCreateInfo::default().size(WATCHDOG_SLOTS * WATCHDOG_SLOT_BYTES).usage(usage);
+            let buffer = c.device.create_buffer(&info, None).map_err(|_| refusal::WATCHDOG_UNAVAILABLE)?;
+            let memory = match c.alloc_buffer_mem(c.device.get_buffer_memory_requirements(buffer), vk::MemoryPropertyFlags::DEVICE_LOCAL) {
+                Ok(m) => m,
+                Err(_) => {
+                    c.device.destroy_buffer(buffer, None);
+                    return Err(refusal::WATCHDOG_UNAVAILABLE);
+                }
+            };
+            if c.device.bind_buffer_memory(buffer, memory, 0).is_err() {
+                c.device.destroy_buffer(buffer, None);
+                c.device.free_memory(memory, None);
+                return Err(refusal::WATCHDOG_UNAVAILABLE);
+            }
+            self.watchdog = Some((buffer, memory));
+            Ok(buffer)
         }
     }
 

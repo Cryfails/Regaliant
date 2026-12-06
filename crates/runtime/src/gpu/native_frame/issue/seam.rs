@@ -274,6 +274,9 @@ pub trait DrawConsumer {
 /// hash), with the seam's context. A skipped dispatch names its hole and returns the verdict for the rows.
 pub trait DispatchConsumer {
     fn dispatch(&mut self, at: &At, d: &DispatchPacket, program: u64, regs: &Regs, cx: &mut Ctx<'_>) -> Verdict;
+    /// Called once after the last command and the final copy, before the final submit: what the dispatches left on the
+    /// device that only the CPU can name (a hole per finding). Nothing by default.
+    fn frame_end(&mut self, _cx: &mut Ctx<'_>) {}
 }
 
 // ---------------------------------------------------------------------------------------------

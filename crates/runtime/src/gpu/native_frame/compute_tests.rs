@@ -715,11 +715,14 @@ mod seam_consumer {
         OneRun { base: MEM, bytes, save_holes: holes }
     }
 
-    /// Records what it is told; a read back answers with `back`.
+    /// Records what it is told; a read back answers with `back` (and `patch`: (byte offset, word) after it). The
+    /// buffer ranges go through the recorder's own hazard rule, so `hazards.barriers` is the barriers it would record.
     #[derive(Default)]
     struct LogRec {
         log: Vec<String>,
         back: [u32; 3],
+        patch: Vec<(usize, u32)>,
+        hazards: super::super::issue::barrier::Hazards,
     }
 
     impl Recorder for LogRec {
@@ -728,6 +731,7 @@ mod seam_consumer {
         }
         fn buffer_use(&mut self, b: BufRef, u: Use) {
             self.log.push(format!("buffer {:#x}+{:#x} {u:?}", b.offset, b.len));
+            self.hazards.note(b.buffer.as_raw(), b.offset, b.offset + b.len, u);
         }
         fn image_use(&mut self, image: vk::Image, _aspect: vk::ImageAspectFlags, u: Use) {
             self.log.push(format!("image {} {u:?}", image.as_raw()));
@@ -738,13 +742,18 @@ mod seam_consumer {
         fn cp_copy(&mut self, _src: BufRef, _dst: BufRef) -> Result<(), &'static str> {
             Ok(())
         }
-        fn cp_fill(&mut self, _dst: BufRef, _value: u32) -> Result<(), &'static str> {
+        fn cp_fill(&mut self, dst: BufRef, value: u32) -> Result<(), &'static str> {
+            self.log.push(format!("fill {:#x}+{:#x} {value}", dst.offset, dst.len));
+            self.hazards.note(dst.buffer.as_raw(), dst.offset, dst.offset + dst.len, Use::TransferDst);
             Ok(())
         }
         fn read_back(&mut self, src: BufRef, out: &mut [u8]) -> Result<(), &'static str> {
             self.log.push(format!("read_back {:#x}+{:#x}", src.offset, src.len));
             for (i, w) in self.back.iter().enumerate() {
                 out[4 * i..4 * i + 4].copy_from_slice(&w.to_le_bytes());
+            }
+            for (at, w) in &self.patch {
+                out[*at..*at + 4].copy_from_slice(&w.to_le_bytes());
             }
             Ok(())
         }
@@ -830,6 +839,9 @@ mod seam_consumer {
         fn dispatch(&mut self, _cb: vk::CommandBuffer, _object: &ComputeObject, descs: &[Desc], launch: Launch) {
             self.0.lock().runs.push((descs.to_vec(), launch));
         }
+        fn watchdog(&mut self) -> Result<vk::Buffer, &'static str> {
+            Ok(vk::Buffer::from_raw(60))
+        }
         fn reset(&mut self) {}
     }
 
@@ -848,7 +860,7 @@ mod seam_consumer {
     }
 
     fn raw_buffer() -> ResSpec {
-        ResSpec::Buffer { format: 0, dst_sel: 0xFAC }
+        ResSpec::Buffer { format: 0, dst_sel: 0 }
     }
 
     fn rig(holes: Vec<(GuestRange, String)>) -> Rig {
@@ -856,9 +868,9 @@ mod seam_consumer {
         let mut store = Store::default();
         let mut slots = Slots::default();
         store.0.insert(hash_of(&READER), program(vec![buffer(0, false)]));
-        slots.0.insert(hash_of(&READER), ComputeSlots { sgpr: 0, res: vec![slot(0, 1, raw_buffer())] });
+        slots.0.insert(hash_of(&READER), ComputeSlots { sgpr: 0, res: vec![slot(0, 1, raw_buffer())], watchdog: None, bindings: 2 });
         store.0.insert(hash_of(&WRITER), program(vec![buffer(0, true)]));
-        slots.0.insert(hash_of(&WRITER), ComputeSlots { sgpr: 0, res: vec![slot(0, 1, raw_buffer())] });
+        slots.0.insert(hash_of(&WRITER), ComputeSlots { sgpr: 0, res: vec![slot(0, 1, raw_buffer())], watchdog: None, bindings: 2 });
         let c = SeamCompute::new(Arc::new(slots), Box::new(FakeGpu(gpu.clone())));
         Rig { c, gpu, store, arena: memory(holes), rec: LogRec::default(), holes: HoleList::default(), images: Imgs::default() }
     }
@@ -867,6 +879,18 @@ mod seam_consumer {
         fn dispatch(&mut self, d: &DispatchPacket, program: u64, regs: &Regs) -> Verdict {
             let mut cx = Ctx { io: Io { arena: &self.arena, rec: &mut self.rec, holes: &mut self.holes }, images: &mut self.images, shaders: &self.store };
             self.c.dispatch(&at(), d, program, regs, &mut cx)
+        }
+
+        fn frame_end(&mut self) {
+            let mut cx = Ctx { io: Io { arena: &self.arena, rec: &mut self.rec, holes: &mut self.holes }, images: &mut self.images, shaders: &self.store };
+            self.c.frame_end(&mut cx);
+        }
+
+        /// The reader's program with a loop: its layout also has the watchdog's binding 2.
+        fn with_loops(&mut self) {
+            let mut s = Slots::default();
+            s.0.insert(hash_of(&READER), ComputeSlots { sgpr: 0, res: vec![slot(0, 1, raw_buffer())], watchdog: Some(2), bindings: 3 });
+            self.c = SeamCompute::new(Arc::new(s), Box::new(FakeGpu(self.gpu.clone())));
         }
     }
 
@@ -1035,7 +1059,7 @@ mod seam_consumer {
             Some(rdna::format::Num::Sint) => NumClass::Sint,
             _ => NumClass::Float,
         };
-        let slots = ComputeSlots { sgpr: 0, res: vec![slot(0, 1, ResSpec::Image { dim: ImageDim::D2, class, depth: false }), slot(1, 2, raw_buffer())] };
+        let slots = ComputeSlots { sgpr: 0, res: vec![slot(0, 1, ResSpec::Image { dim: ImageDim::D2, class, depth: false }), slot(1, 2, raw_buffer())], watchdog: None, bindings: 3 };
         let mut s = Slots::default();
         s.0.insert(p, slots);
         t.c = SeamCompute::new(Arc::new(s), Box::new(FakeGpu(t.gpu.clone())));
@@ -1058,17 +1082,120 @@ mod seam_consumer {
         drop(g);
         // The lowering's dimension is not the descriptor's: refused, named.
         let mut s = Slots::default();
-        s.0.insert(p, ComputeSlots { sgpr: 0, res: vec![slot(0, 1, ResSpec::Image { dim: ImageDim::D3, class, depth: false }), slot(1, 2, raw_buffer())] });
+        s.0.insert(p, ComputeSlots { sgpr: 0, res: vec![slot(0, 1, ResSpec::Image { dim: ImageDim::D3, class, depth: false }), slot(1, 2, raw_buffer())], watchdog: None, bindings: 3 });
+        t.c = SeamCompute::new(Arc::new(s), Box::new(FakeGpu(t.gpu.clone())));
+        assert_eq!(t.dispatch(&direct_packet([2, 1, 1], 0), p, &r), Verdict::Skip(refusal::SPEC_DIFFERS));
+        // A 2D-or-3D lowering is not one the descriptor's type gives: refused as a differing spec.
+        let mut s = Slots::default();
+        s.0.insert(p, ComputeSlots { sgpr: 0, res: vec![slot(0, 1, ResSpec::Image { dim: ImageDim::D3OrD2, class, depth: false }), slot(1, 2, raw_buffer())], watchdog: None, bindings: 3 });
         t.c = SeamCompute::new(Arc::new(s), Box::new(FakeGpu(t.gpu.clone())));
         assert_eq!(t.dispatch(&direct_packet([2, 1, 1], 0), p, &r), Verdict::Skip(refusal::SPEC_DIFFERS));
         // A lowering with a second view is refused by the lowering's own name.
         let mut s = Slots::default();
-        let mut sl = ComputeSlots { sgpr: 0, res: vec![slot(0, 1, ResSpec::Image { dim: ImageDim::D2, class, depth: false }), slot(1, 2, raw_buffer())] };
+        let mut sl = ComputeSlots { sgpr: 0, res: vec![slot(0, 1, ResSpec::Image { dim: ImageDim::D2, class, depth: false }), slot(1, 2, raw_buffer())], watchdog: None, bindings: 3 };
         sl.res[0].unsupported = Some("image_alt");
         s.0.insert(p, sl);
         t.c = SeamCompute::new(Arc::new(s), Box::new(FakeGpu(t.gpu.clone())));
         assert_eq!(t.dispatch(&direct_packet([2, 1, 1], 0), p, &r), Verdict::Skip(refusal::BINDING_UNSUPPORTED));
         assert_eq!(t.holes.0.last().unwrap().name, "image_alt");
+    }
+
+    #[test]
+    fn two_loop_dispatches_take_slots_zero_and_one_with_one_fill_and_no_barrier_between_them() {
+        let mut t = rig(vec![]);
+        t.with_loops();
+        let p = hash_of(&READER);
+        assert_eq!(t.dispatch(&direct_packet([1, 1, 1], 0), p, &regs_for(READER_AT, TABLE)), Verdict::Done, "{:?}", t.holes.0);
+        let barriers = t.rec.hazards.barriers;
+        assert_eq!(t.dispatch(&direct_packet([1, 1, 1], 0), p, &regs_for(READER_AT, TABLE)), Verdict::Done, "{:?}", t.holes.0);
+        // One fill of the whole buffer, then each slot's own range.
+        assert_eq!(t.rec.log, vec![
+            "fill 0x0+0x40000 0".to_string(),
+            "buffer 0x2000+0x40 Read".to_string(),
+            "buffer 0x0+0x90 Write".to_string(),
+            "buffer 0x2000+0x40 Read".to_string(),
+            "buffer 0x100+0x90 Write".to_string(),
+        ]);
+        // The fill is the only writer the first slot meets; the second slot's range meets nothing.
+        assert_eq!((barriers, t.rec.hazards.barriers), (1, 1));
+        let g = t.gpu.lock();
+        for (run, offset) in [(0, 0), (1, 256)] {
+            assert_eq!(g.runs[run].0[2], Desc::Storage { binding: 2, buffer: vk::Buffer::from_raw(60), offset, range: 144 });
+            assert_eq!(g.runs[run].0.len(), 3);
+        }
+    }
+
+    #[test]
+    fn frame_end_names_a_stopped_loop_by_its_slot_and_a_clean_frame_names_none() {
+        let mut t = rig(vec![]);
+        t.with_loops();
+        let p = hash_of(&READER);
+        for _ in 0..2 {
+            assert_eq!(t.dispatch(&direct_packet([1, 1, 1], 0), p, &regs_for(READER_AT, TABLE)), Verdict::Done);
+        }
+        // All zero: nothing is named (the case that must change nothing).
+        t.rec.log.clear();
+        t.frame_end();
+        assert_eq!(t.rec.log, vec!["read_back 0x0+0x200".to_string()]);
+        assert!(t.holes.0.is_empty(), "{:?}", t.holes.0);
+        // Slot 1 counted one stopped invocation and holds the program's address.
+        t.rec.patch = vec![(256, 1), (260, 0x1234_5000), (264, 0x4)];
+        t.frame_end();
+        assert_eq!(t.holes.0.len(), 1, "{:?}", t.holes.0);
+        assert_eq!(t.holes.0[0].name, LOOP_WATCHDOG_STOPPED);
+        assert_eq!(t.holes.0[0].addr, 0x4_1234_5000);
+        assert_eq!(t.holes.0[0].at, Some(at()));
+        // A frame with no loop dispatch reads nothing back.
+        let mut u = rig(vec![]);
+        assert_eq!(u.dispatch(&direct_packet([1, 1, 1], 0), p, &regs_for(READER_AT, TABLE)), Verdict::Done);
+        u.frame_end();
+        assert!(u.holes.0.is_empty() && u.rec.log.iter().all(|l| !l.starts_with("read_back")), "{:?}", u.rec.log);
+    }
+
+    #[test]
+    fn a_layout_larger_than_the_pushed_set_refuses_binding_unfilled_before_anything_is_recorded() {
+        let mut t = rig(vec![]);
+        let mut s = Slots::default();
+        // The layout has a third binding no resource of the plan, and no watchdog, fills.
+        s.0.insert(hash_of(&READER), ComputeSlots { sgpr: 0, res: vec![slot(0, 1, raw_buffer())], watchdog: None, bindings: 3 });
+        t.c = SeamCompute::new(Arc::new(s), Box::new(FakeGpu(t.gpu.clone())));
+        let v = t.dispatch(&direct_packet([1, 1, 1], 0), hash_of(&READER), &regs_for(READER_AT, TABLE));
+        assert_eq!(v, Verdict::Skip(refusal::BINDING_UNFILLED));
+        assert_eq!(t.holes.0[0].name, refusal::BINDING_UNFILLED);
+        assert!(t.rec.log.is_empty() && t.gpu.lock().runs.is_empty());
+        // A watchdog binding the slots do not name counts the same way.
+        let mut s = Slots::default();
+        s.0.insert(hash_of(&READER), ComputeSlots { sgpr: 0, res: vec![slot(0, 1, raw_buffer())], watchdog: Some(2), bindings: 2 });
+        t.c = SeamCompute::new(Arc::new(s), Box::new(FakeGpu(t.gpu.clone())));
+        assert_eq!(t.dispatch(&direct_packet([1, 1, 1], 0), hash_of(&READER), &regs_for(READER_AT, TABLE)), Verdict::Skip(refusal::BINDING_UNFILLED));
+    }
+
+    #[test]
+    fn the_watchdog_slots_run_out_by_name() {
+        let mut t = rig(vec![]);
+        t.with_loops();
+        let p = hash_of(&READER);
+        for _ in 0..WATCHDOG_SLOTS {
+            assert_eq!(t.dispatch(&direct_packet([1, 1, 1], 0), p, &regs_for(READER_AT, TABLE)), Verdict::Done);
+        }
+        assert_eq!(t.dispatch(&direct_packet([1, 1, 1], 0), p, &regs_for(READER_AT, TABLE)), Verdict::Skip(refusal::WATCHDOG_SLOTS_FULL));
+        assert_eq!(t.holes.0.last().unwrap().name, refusal::WATCHDOG_SLOTS_FULL);
+        // A new frame starts the slots (and the fill) over.
+        t.c.new_frame();
+        t.rec.log.clear();
+        assert_eq!(t.dispatch(&direct_packet([1, 1, 1], 0), p, &regs_for(READER_AT, TABLE)), Verdict::Done);
+        assert_eq!(t.rec.log[0], "fill 0x0+0x40000 0");
+    }
+
+    #[test]
+    fn a_buffer_spec_the_store_did_not_build_by_the_rule_is_refused() {
+        let mut t = rig(vec![]);
+        let mut s = Slots::default();
+        // The old default of a raw buffer carried a swizzle; the rule gives (0, 0).
+        s.0.insert(hash_of(&READER), ComputeSlots { sgpr: 0, res: vec![slot(0, 1, ResSpec::Buffer { format: 0, dst_sel: 0xFAC })], watchdog: None, bindings: 2 });
+        t.c = SeamCompute::new(Arc::new(s), Box::new(FakeGpu(t.gpu.clone())));
+        let v = t.dispatch(&direct_packet([1, 1, 1], 0), hash_of(&READER), &regs_for(READER_AT, TABLE));
+        assert_eq!(v, Verdict::Skip(refusal::SPEC_DIFFERS));
     }
 
     fn put_program(arena: &mut OneRun, at: u64, words: &[u32]) {

@@ -111,7 +111,7 @@ fn color_target_from_cb_registers() {
     set(&mut r, 0x28EC0 + 4 * slot, (3839 << 14) | 2159);
     set(&mut r, 0x28EE0 + 4 * slot, 27 << 14);
     let t = color_target_spec(&r, slot).unwrap();
-    assert_eq!(t, TargetSpec { base: 0x10bf900000, format: vk::Format::R16G16B16A16_SFLOAT, width: 3840, height: 2160, layers: 1, slice: 0, slice_count: 1, sw_mode: 27, compressed: true, stencil: false, stencil_base: 0 });
+    assert_eq!(t, TargetSpec { base: 0x10bf900000, format: vk::Format::R16G16B16A16_SFLOAT, width: 3840, height: 2160, layers: 1, slice: 0, slice_count: 1, sw_mode: 27, compressed: true, stencil: false, stencil_base: 0, stencil_sw_mode: 0 });
     assert_eq!(color_target_spec(&r, 0).unwrap_err(), name::TARGET_UNBOUND);
     assert_eq!(color_target_spec(&r, 8).unwrap_err(), name::TARGET_UNBOUND);
     // A format with no Vulkan format; a mip; an array.
@@ -799,7 +799,7 @@ fn the_memory_a_surface_covers_counts_every_array_slice_and_names_what_it_cannot
     // A type that is no surface of either kind: the texture's own refusal.
     assert_eq!(texture_bytes(&with(3, (good()[3] & 0x0fff_ffff) | (8 << 28))), Err(name::TEXTURE_TYPE));
     // A colour target: the base and the layout of its registers' size (3840x2160 RG16F in mode 27 pads to 128x128 blocks).
-    let t = TargetSpec { base: 0x10d0980000, format: vk::Format::R16G16_SFLOAT, width: 3840, height: 2160, layers: 1, slice: 0, slice_count: 1, sw_mode: 27, compressed: false, stencil: false, stencil_base: 0 };
+    let t = TargetSpec { base: 0x10d0980000, format: vk::Format::R16G16_SFLOAT, width: 3840, height: 2160, layers: 1, slice: 0, slice_count: 1, sw_mode: 27, compressed: false, stencil: false, stencil_base: 0, stencil_sw_mode: 0 };
     assert_eq!(target_bytes(&t, false), Ok(GuestRange { base: 0x10d0980000, len: 3840 * 2176 * 4 }));
     // The stencil plane: one byte a texel, its own base and mode.
     let t = TargetSpec { format: vk::Format::D32_SFLOAT_S8_UINT, ..t };
@@ -1784,6 +1784,7 @@ fn title_depth() -> TargetSpec {
         compressed: true,
         stencil: true,
         stencil_base: 0x10c9860000,
+        stencil_sw_mode: 24,
     }
 }
 
@@ -1804,8 +1805,14 @@ fn a_depth_bind_replaces_an_image_only_reads_made() {
     let t = title_depth();
     // The title: gfx #34 read the plane as R32 before any draw bound it, nothing wrote it.
     assert!(replaces_depth_read(&held(Made::Texture, vk::Format::R32_SFLOAT, false), &t));
-    // Anything a write touched (recorded, attempted, or native work of an earlier frame) keeps the alias refusal.
+    // Anything a write touched (recorded, attempted, or native work of an earlier frame) is not the save's: the depth image
+    // is made from the save and takes the written image's bytes through a buffer (`holds_depth_plane` holds either way).
     assert!(!replaces_depth_read(&held(Made::Texture, vk::Format::R32_SFLOAT, true), &t));
+    assert!(holds_depth_plane(&held(Made::Texture, vk::Format::R32_SFLOAT, true), &t));
+    assert!(holds_depth_plane(&held(Made::Texture, vk::Format::R32_SFLOAT, false), &t));
+    assert!(!holds_depth_plane(&held(Made::Color, vk::Format::R32_SFLOAT, true), &t));
+    assert!(!holds_depth_plane(&SurfaceFacts { levels: 2, ..held(Made::Texture, vk::Format::R32_SFLOAT, true) }, &t));
+    assert!(!holds_depth_plane(&SurfaceFacts { sw_mode: 27, ..held(Made::Texture, vk::Format::R32_SFLOAT, true) }, &t));
     // Not a read-made image, or not the depth family's colour format, or not the target's size.
     assert!(!replaces_depth_read(&held(Made::Depth, vk::Format::D32_SFLOAT, false), &t));
     assert!(!replaces_depth_read(&held(Made::Color, vk::Format::R32_SFLOAT, false), &t));
@@ -1826,7 +1833,12 @@ fn a_depth_bind_replaces_an_image_only_reads_made() {
 fn a_stencil_plane_image_only_reads_made_is_replaced_the_same_way() {
     let t = title_depth();
     assert!(replaces_stencil_read(&held(Made::Texture, vk::Format::R8_UINT, false), &t));
-    assert!(!replaces_stencil_read(&held(Made::Texture, vk::Format::R8_UINT, true), &t), "written: the alias refusal stays");
+    assert!(!replaces_stencil_read(&held(Made::Texture, vk::Format::R8_UINT, true), &t), "written: not the save's");
+    // A written plane image still holds the plane: its bytes are copied into the stencil aspect. The plane's own swizzle mode
+    // (DB_STENCIL_INFO) must be the image's, else it is another interpretation of the memory.
+    assert!(holds_stencil_plane(&held(Made::Texture, vk::Format::R8_UINT, true), &t));
+    assert!(!holds_stencil_plane(&SurfaceFacts { sw_mode: 27, ..held(Made::Texture, vk::Format::R8_UINT, true) }, &t));
+    assert!(!holds_stencil_plane(&SurfaceFacts { layers: 2, ..held(Made::Texture, vk::Format::R8_UINT, true) }, &t));
     assert!(!replaces_stencil_read(&held(Made::Texture, vk::Format::R8_UNORM, false), &t));
     assert!(!replaces_stencil_read(&held(Made::Color, vk::Format::R8_UINT, false), &t));
     assert!(!replaces_stencil_read(&SurfaceFacts { height: 1080, ..held(Made::Texture, vk::Format::R8_UINT, false) }, &t));

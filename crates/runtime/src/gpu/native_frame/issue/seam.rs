@@ -1,0 +1,445 @@
+//! The M1 seam: what the five M1 lanes code against so they can work in parallel (M1-PLAN.md sections 1 and 2).
+//! Traits and small data types only; nothing here runs on a device.
+//!
+//! Owners:
+//! * lane A (issue spine): the walk, [`Arena`], [`Recorder`], [`HoleSink`] (writes `holes-<i>.txt` and
+//!   `holes-<i>.png`), the final copy and `native-<i>.png`;
+//! * lane D (images): [`ImageStore`];
+//! * lane F (store): [`ShaderStore`] (its compute half is [`ComputeStore`] of `compute.rs`, unchanged);
+//! * lane B (draws): [`DrawConsumer`];
+//! * lane G (compute): [`DispatchConsumer`].
+//!
+//! The walk (lane A), in this order, on one thread:
+//! 1. The arena is built from the frame's saved blocks (runs of adjacent guest blocks, one buffer each).
+//! 2. Each queue's reader is seeded from `regs-<i>.bin` (save v2); an NFSAVE1 frame is the hole `regs_not_saved`.
+//! 3. Deterministic multi-queue walk: the queues in the trace's order; a queue runs until it reaches a wait whose
+//!    word is not yet written, then the next queue runs. A wait on a word a shader writes: [`Recorder::read_back`]
+//!    (submit what is recorded, wait the fence, read the word), then the wait is checked again. No queue can go
+//!    on: the walk stops by name ([`hole::WAIT_WORD_UNFOUND`]). The same save gives the same order every run.
+//! 4. At a CP write packet (WRITE_DATA, COPY_DATA, DMA_DATA, a label): [`DrawConsumer::close`], then the
+//!    recorder's CP op at that point of the stream.
+//! 5. At each draw: [`DrawConsumer::draw`]. At each dispatch: [`DrawConsumer::close`], then
+//!    [`DispatchConsumer::dispatch`] (its program is known as in `compute.rs`).
+//! 6. Frame end: [`DrawConsumer::close`]; the display buffer's surface from [`ImageStore::written`], read back,
+//!    converted by the display format word of meta.txt (else the hole [`hole::DISPLAY_TRANSFER`]); the holes are
+//!    written.
+//!
+//! Rules every lane keeps (owner, STRICT): nothing is guessed. What native cannot do yet is an `Err(name)` or a
+//! named [`Hole`], never a made-up value. Who names the hole: an `Err` from a store or the arena means "this
+//! command cannot run", and the consumer that skips the command names the hole (it knows the command's address
+//! and screen area). A store that still hands out something usable but not proven (a surface filled with the hole
+//! pattern because nothing in the frame wrote it yet) returns `Ok` and names the hole itself.
+//!
+//! Recording rules: every use of a buffer range or an image is declared to the recorder before the command that
+//! uses it ([`Recorder::buffer_use`], [`Recorder::image_use`]); the recorder puts a barrier between a writer and a
+//! later reader (or writer) of the same range or image. Barriers cannot sit inside a rendering instance: lane B
+//! declares a draw's uses before it begins rendering, and ends rendering in [`DrawConsumer::close`].
+
+// The lanes that use the contract land after it.
+#![allow(dead_code)]
+
+use super::super::compute::{At, ComputeStore, CsBinding, DispatchPacket, GuestRange, Verdict};
+use super::super::reader::CommandCtx;
+use super::super::regs::Regs;
+use ash::vk;
+use std::fmt;
+use std::sync::Arc;
+
+// ---------------------------------------------------------------------------------------------
+// Hole names (stable: holes-<i>.txt is matched by them)
+// ---------------------------------------------------------------------------------------------
+
+pub mod hole {
+    /// A guest range that crosses a gap between two arena runs, or lies outside every saved block.
+    pub const ARENA_GAP: &str = "arena_gap";
+    /// The shader store has no object for the program or pair (lane F); the command is skipped.
+    pub const STORE_MISS: &str = crate::gpu::native_frame::compute::refusal::STORE_MISS;
+    /// A texture or target read before anything in this frame wrote it, whose frame-start bytes the save does not
+    /// prove: filled with the hole pattern.
+    pub const READ_BEFORE_WRITE: &str = "read_before_write";
+    /// A wait whose word no queue and no read back can produce: the walk stops.
+    pub const WAIT_WORD_UNFOUND: &str = "wait_word_unfound";
+    /// The display buffer's transfer to the PNG is not proven by the format word.
+    pub const DISPLAY_TRANSFER: &str = "display_transfer";
+}
+
+/// A screen area of a hole: a rectangle in the pixels of the surface at guest address `surface`.
+/// `holes-<i>.png` draws the areas on the display buffer; the others are listed in `holes-<i>.txt`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Area {
+    pub surface: u64,
+    pub x: u32,
+    pub y: u32,
+    pub w: u32,
+    pub h: u32,
+}
+
+/// One named hole: what native could not do, where.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Hole {
+    /// A name from [`hole`], a refusal name of a store, or a save hole kind (meta.txt).
+    pub name: String,
+    /// The guest address it is about (a packet, a surface, a range base).
+    pub addr: u64,
+    /// The command it belongs to, if any.
+    pub at: Option<At>,
+    pub area: Option<Area>,
+}
+
+impl Hole {
+    pub fn new(name: impl Into<String>, addr: u64) -> Hole {
+        Hole { name: name.into(), addr, at: None, area: None }
+    }
+}
+
+/// The line `holes-<i>.txt` holds for a hole: `hole <name> <addr> [q<queue> #<seq>] [area <surface> x,y wxh]`.
+impl fmt::Display for Hole {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "hole {} {:#x}", self.name, self.addr)?;
+        if let Some(at) = &self.at {
+            write!(f, " q{} #{}", at.queue, at.seq)?;
+        }
+        if let Some(a) = &self.area {
+            write!(f, " area {:#x} {},{} {}x{}", a.surface, a.x, a.y, a.w, a.h)?;
+        }
+        Ok(())
+    }
+}
+
+/// Lane A: collects the frame's holes; at frame end they go to `holes-<i>.txt` and `holes-<i>.png`.
+pub trait HoleSink {
+    fn hole(&mut self, h: Hole);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Lane A: arena and recorder
+// ---------------------------------------------------------------------------------------------
+
+/// A guest range as the device sees it: one arena buffer plus an offset.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BufRef {
+    pub buffer: vk::Buffer,
+    pub offset: u64,
+    pub len: u64,
+}
+
+/// Lane A: the frame's guest memory on the device. The saved blocks are placed in runs of adjacent guest blocks,
+/// so any range inside one run is one buffer plus an offset.
+pub trait Arena {
+    /// The range on the device, or [`hole::ARENA_GAP`].
+    fn locate(&self, r: GuestRange) -> Result<BufRef, &'static str>;
+    /// The range's bytes as the CPU walk sees them: the frame-start contents with the CP writes walked so far.
+    /// Not what shaders wrote (that is [`Recorder::read_back`]). For descriptors, program words and detile input.
+    fn read(&self, r: GuestRange, out: &mut [u8]) -> Result<(), &'static str>;
+    /// The first save hole (meta.txt kind, e.g. `gpu_image_contents`, `cpu_write_during_frame`) that overlaps the
+    /// range: its bytes are not the frame-start contents the game had. None: the save proves them.
+    fn save_hole(&self, r: GuestRange) -> Option<&str>;
+}
+
+/// How a command uses a buffer range or an image; the recorder derives access, stage and layout from it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Use {
+    /// A shader reads it (sampled image, uniform or storage buffer read, vertex fetch).
+    Read,
+    /// A shader writes it (storage image or buffer).
+    Write,
+    /// Colour target of a draw.
+    Color,
+    /// Depth or stencil target; `write` false for a read-only depth test.
+    Depth { write: bool },
+    /// Arguments of an indirect draw or dispatch.
+    Indirect,
+    TransferSrc,
+    TransferDst,
+}
+
+/// Lane A: records the frame's work into one `VkQueue`, in walk order.
+pub trait Recorder {
+    /// The open command buffer; B and G record their commands into it. May change after a read back.
+    fn cmd(&mut self) -> vk::CommandBuffer;
+    /// Declares the next command's use of a range: a barrier is recorded if an earlier command wrote it (or now
+    /// writes what an earlier one read). Not inside a rendering instance.
+    fn buffer_use(&mut self, b: BufRef, u: Use);
+    /// The same for an image (the whole `aspect` of it); also moves it to the layout `u` needs.
+    fn image_use(&mut self, image: vk::Image, aspect: vk::ImageAspectFlags, u: Use);
+    /// CP ops at their packet: WRITE_DATA and labels (words), COPY_DATA and DMA_DATA (copy), DMA fills (fill).
+    fn cp_write(&mut self, dst: BufRef, words: &[u32]) -> Result<(), &'static str>;
+    fn cp_copy(&mut self, src: BufRef, dst: BufRef) -> Result<(), &'static str>;
+    fn cp_fill(&mut self, dst: BufRef, value: u32) -> Result<(), &'static str>;
+    /// Submits everything recorded, waits its fence, and copies `src` back to the CPU: the words shaders wrote
+    /// (wait words, the display buffer). Costs one submit and one wait each call.
+    fn read_back(&mut self, src: BufRef, out: &mut [u8]) -> Result<(), &'static str>;
+}
+
+/// Everything a consumer or a store reaches during the walk (one thread; the walk owns them all).
+pub struct Io<'a> {
+    pub arena: &'a dyn Arena,
+    pub rec: &'a mut dyn Recorder,
+    pub holes: &'a mut dyn HoleSink,
+}
+
+// ---------------------------------------------------------------------------------------------
+// Lane D: images
+// ---------------------------------------------------------------------------------------------
+
+/// A native surface: one `VkImage` per guest surface, uncompressed (DCC, HTILE and CMASK are not used by native).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Surface {
+    /// Guest base address of the surface.
+    pub base: u64,
+    pub image: vk::Image,
+    /// The view the request asked for (a texture's T# range, or the target's mip and slice).
+    pub view: vk::ImageView,
+    pub format: vk::Format,
+    pub extent: vk::Extent3D,
+    pub aspect: vk::ImageAspectFlags,
+}
+
+/// Lane D: surfaces from saved memory and registers. A surface is created at its first use and found again by its
+/// guest base, so a texture read after a target or a compute write in this frame is the same image. Contents of
+/// a surface read before anything in the frame wrote it: detiled from the arena through `detile.rs` when the save
+/// proves the bytes ([`Arena::save_hole`] is None), else the hole pattern and the hole
+/// [`hole::READ_BEFORE_WRITE`] (named by the store). Uploads are recorded through `io.rec`.
+pub trait ImageStore {
+    /// A texture or storage image from its 8 T# dwords (`write`: a shader stores to it).
+    fn texture(&mut self, io: &mut Io<'_>, tsharp: &[u32; 8], write: bool) -> Result<Surface, &'static str>;
+    /// Colour target `slot` (0 to 7) from the CB registers.
+    fn color_target(&mut self, io: &mut Io<'_>, regs: &Regs, slot: u32) -> Result<Surface, &'static str>;
+    /// The depth (and stencil) target from the DB registers.
+    fn depth_target(&mut self, io: &mut Io<'_>, regs: &Regs) -> Result<Surface, &'static str>;
+    /// A sampler from the 4 S# dwords (the `rres_sampler.rs` decode); refusals by its names.
+    fn sampler(&mut self, ssharp: &[u32; 4]) -> Result<vk::Sampler, &'static str>;
+    /// The surface at `base` if a command of this frame wrote it (the final copy reads the display buffer here).
+    fn written(&self, base: u64) -> Option<Surface>;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Lane F: shaders
+// ---------------------------------------------------------------------------------------------
+
+/// A graphics pair as the draw's registers name it. Each value is `compute::content_hash` of the stage's words up
+/// to `compute::program_extent` (the census `code_hash`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct GraphicsKey {
+    /// The vertex-side stage (ES on this hardware, the census `es`).
+    pub vertex: u64,
+    /// None: the draw has no pixel stage.
+    pub pixel: Option<u64>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GfxStage {
+    Vertex,
+    Pixel,
+}
+
+/// What the store holds for a pair: shader objects plus what the draw must bind.
+#[derive(Clone, Debug)]
+pub struct GraphicsProgram {
+    pub vertex: vk::ShaderEXT,
+    pub pixel: Option<vk::ShaderEXT>,
+    pub set_layout: vk::DescriptorSetLayout,
+    pub pipeline_layout: vk::PipelineLayout,
+    pub bindings: Vec<(GfxStage, CsBinding)>,
+}
+
+/// Lane F: the native store built from this save (only under `temp/perf-runs/m1-store/`). Lookup only, nothing
+/// compiles in a frame. A miss is [`hole::STORE_MISS`]; a pair or program the store refused when it was built
+/// returns that refusal's name. Compute programs: [`ComputeStore::compute`] (`compute.rs`).
+pub trait ShaderStore: ComputeStore {
+    fn graphics(&self, key: &GraphicsKey) -> Result<Arc<GraphicsProgram>, &'static str>;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Lanes B and G: consumers the walk calls
+// ---------------------------------------------------------------------------------------------
+
+/// What a consumer is handed with each command.
+pub struct Ctx<'a> {
+    pub io: Io<'a>,
+    pub images: &'a mut dyn ImageStore,
+    pub shaders: &'a dyn ShaderStore,
+}
+
+/// Lane B: called by the walk at each draw, with the register file after the packet's own writes (`c.regs`).
+/// A skipped draw names its hole (address and screen area) and returns the verdict for the rows.
+pub trait DrawConsumer {
+    fn draw(&mut self, at: &At, c: &CommandCtx<'_>, cx: &mut Ctx<'_>) -> Verdict;
+    /// Ends an open rendering instance. The walk calls it before anything it records itself (a CP op, a read
+    /// back, a dispatch, the final copy); the next draw begins rendering again.
+    fn close(&mut self, cx: &mut Ctx<'_>);
+}
+
+/// Lane G: called by the walk at each dispatch, as `compute::DispatchSink` (`program`: the registered content
+/// hash), with the seam's context. A skipped dispatch names its hole and returns the verdict for the rows.
+pub trait DispatchConsumer {
+    fn dispatch(&mut self, at: &At, d: &DispatchPacket, program: u64, regs: &Regs, cx: &mut Ctx<'_>) -> Verdict;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Test fakes
+// ---------------------------------------------------------------------------------------------
+
+#[cfg(test)]
+pub(crate) mod fakes {
+    use super::*;
+    use crate::gpu::native_frame::compute::{ComputeId, CsProgram, NoComputeStore};
+
+    /// Keeps every hole in order.
+    #[derive(Default)]
+    pub struct HoleList(pub Vec<Hole>);
+
+    impl HoleSink for HoleList {
+        fn hole(&mut self, h: Hole) {
+            self.0.push(h);
+        }
+    }
+
+    /// One run of guest memory at `base`, CPU bytes only (no device buffer).
+    pub struct OneRun {
+        pub base: u64,
+        pub bytes: Vec<u8>,
+        pub save_holes: Vec<(GuestRange, String)>,
+    }
+
+    impl OneRun {
+        fn inside(&self, r: GuestRange) -> Option<usize> {
+            let off = r.base.checked_sub(self.base)?;
+            (off + r.len <= self.bytes.len() as u64).then_some(off as usize)
+        }
+    }
+
+    impl Arena for OneRun {
+        fn locate(&self, r: GuestRange) -> Result<BufRef, &'static str> {
+            let off = self.inside(r).ok_or(hole::ARENA_GAP)?;
+            Ok(BufRef { buffer: vk::Buffer::null(), offset: off as u64, len: r.len })
+        }
+
+        fn read(&self, r: GuestRange, out: &mut [u8]) -> Result<(), &'static str> {
+            let off = self.inside(r).ok_or(hole::ARENA_GAP)?;
+            out.copy_from_slice(&self.bytes[off..off + r.len as usize]);
+            Ok(())
+        }
+
+        fn save_hole(&self, r: GuestRange) -> Option<&str> {
+            self.save_holes.iter().find(|(h, _)| h.base < r.base + r.len && r.base < h.base + h.len).map(|(_, n)| n.as_str())
+        }
+    }
+
+    /// Records nothing; notes what it was asked.
+    #[derive(Default)]
+    pub struct NoteRecorder(pub Vec<String>);
+
+    impl Recorder for NoteRecorder {
+        fn cmd(&mut self) -> vk::CommandBuffer {
+            vk::CommandBuffer::null()
+        }
+        fn buffer_use(&mut self, b: BufRef, u: Use) {
+            self.0.push(format!("buffer {:#x}+{:#x} {u:?}", b.offset, b.len));
+        }
+        fn image_use(&mut self, _image: vk::Image, _aspect: vk::ImageAspectFlags, u: Use) {
+            self.0.push(format!("image {u:?}"));
+        }
+        fn cp_write(&mut self, dst: BufRef, words: &[u32]) -> Result<(), &'static str> {
+            self.0.push(format!("cp_write {:#x} {}", dst.offset, words.len()));
+            Ok(())
+        }
+        fn cp_copy(&mut self, _src: BufRef, _dst: BufRef) -> Result<(), &'static str> {
+            Ok(())
+        }
+        fn cp_fill(&mut self, _dst: BufRef, _value: u32) -> Result<(), &'static str> {
+            Ok(())
+        }
+        fn read_back(&mut self, _src: BufRef, _out: &mut [u8]) -> Result<(), &'static str> {
+            Err("no_device")
+        }
+    }
+
+    /// Every lookup misses.
+    pub struct NoShaders;
+
+    impl ComputeStore for NoShaders {
+        fn compute(&self, id: &ComputeId) -> Result<CsProgram, &'static str> {
+            NoComputeStore.compute(id)
+        }
+    }
+
+    impl ShaderStore for NoShaders {
+        fn graphics(&self, _key: &GraphicsKey) -> Result<Arc<GraphicsProgram>, &'static str> {
+            Err(hole::STORE_MISS)
+        }
+    }
+
+    /// No surface resolves.
+    pub struct NoImages;
+
+    impl ImageStore for NoImages {
+        fn texture(&mut self, _io: &mut Io<'_>, _t: &[u32; 8], _write: bool) -> Result<Surface, &'static str> {
+            Err("image_unresolved")
+        }
+        fn color_target(&mut self, _io: &mut Io<'_>, _regs: &Regs, _slot: u32) -> Result<Surface, &'static str> {
+            Err("image_unresolved")
+        }
+        fn depth_target(&mut self, _io: &mut Io<'_>, _regs: &Regs) -> Result<Surface, &'static str> {
+            Err("image_unresolved")
+        }
+        fn sampler(&mut self, _s: &[u32; 4]) -> Result<vk::Sampler, &'static str> {
+            Err("sampler_unresolved")
+        }
+        fn written(&self, _base: u64) -> Option<Surface> {
+            None
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::fakes::*;
+    use super::*;
+
+    #[test]
+    fn hole_line() {
+        let mut h = Hole::new(hole::ARENA_GAP, 0x10_0000);
+        assert_eq!(h.to_string(), "hole arena_gap 0x100000");
+        h.at = Some(At { queue: 0, submit: 1, packet: 0x2000, seq: 7 });
+        h.area = Some(Area { surface: 0x1017f00000, x: 0, y: 8, w: 64, h: 32 });
+        assert_eq!(h.to_string(), "hole arena_gap 0x100000 q0 #7 area 0x1017f00000 0,8 64x32");
+    }
+
+    /// A dispatch consumer that skips everything by the store's name: the shape lanes B and G code against.
+    struct Skipper;
+
+    impl DispatchConsumer for Skipper {
+        fn dispatch(&mut self, at: &At, _d: &DispatchPacket, program: u64, _regs: &Regs, cx: &mut Ctx<'_>) -> Verdict {
+            let id = crate::gpu::native_frame::compute::ComputeId {
+                cs: std::num::NonZeroU64::new(program).unwrap(),
+                spec: crate::gpu::native_frame::compute::ComputeSpec { wave64: true },
+            };
+            match cx.shaders.compute(&id) {
+                Ok(_) => Verdict::Done,
+                Err(n) => {
+                    let mut h = Hole::new(n, at.packet);
+                    h.at = Some(*at);
+                    cx.io.holes.hole(h);
+                    Verdict::Skip(n)
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn consumer_names_its_hole_through_the_seam() {
+        let arena = OneRun { base: 0x1000, bytes: vec![0; 0x100], save_holes: vec![(GuestRange { base: 0x1080, len: 0x10 }, "gpu_image_contents".into())] };
+        let (mut rec, mut holes, mut images) = (NoteRecorder::default(), HoleList::default(), NoImages);
+        let mut cx = Ctx { io: Io { arena: &arena, rec: &mut rec, holes: &mut holes }, images: &mut images, shaders: &NoShaders };
+        let at = At { queue: 0, submit: 1, packet: 0x2000, seq: 3 };
+        let d = DispatchPacket { groups: Some([1, 1, 1]), indirect: None, initiator: 1, predicated: false };
+        let regs = Regs::new();
+        assert_eq!(Skipper.dispatch(&at, &d, 0x1234, &regs, &mut cx), Verdict::Skip(hole::STORE_MISS));
+        assert_eq!(cx.io.arena.locate(GuestRange { base: 0x10F8, len: 0x10 }), Err(hole::ARENA_GAP));
+        assert_eq!(cx.io.arena.save_hole(GuestRange { base: 0x1070, len: 0x14 }), Some("gpu_image_contents"));
+        assert_eq!(cx.io.arena.save_hole(GuestRange { base: 0x1000, len: 0x80 }), None);
+        assert_eq!(holes.0.len(), 1);
+        assert_eq!(holes.0[0].to_string(), "hole store_miss 0x2000 q0 #3");
+    }
+}

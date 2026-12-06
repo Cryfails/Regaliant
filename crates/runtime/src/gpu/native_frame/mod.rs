@@ -24,6 +24,7 @@ pub mod census;
 pub mod compute;
 pub mod effects;
 pub mod file_host;
+pub mod issue;
 pub(crate) mod offscreen;
 pub mod reader;
 pub mod regs;

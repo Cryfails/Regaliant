@@ -624,7 +624,8 @@ fn queue_name(id: u32) -> String {
 }
 
 /// Walks the frame's records (as `trace::replay_on` does) with the census hook on every reader.
-fn walk(records: &[trace::Record], host: Arc<dyn Host>, put: &dyn Fn(u64, &[u32]), shared: &Arc<Mutex<Census>>) {
+/// `seeds`: the frame-start registers of each queue (save v2, `regs-<i>.bin`); a queue with none starts at `UNSET`.
+fn walk(records: &[trace::Record], host: Arc<dyn Host>, put: &dyn Fn(u64, &[u32]), shared: &Arc<Mutex<Census>>, seeds: &[(u32, super::savefmt::RegSeed)]) {
     let book = Arc::new(LabelBook::default());
     let mut readers: Vec<Reader> = Vec::new();
     for r in records {
@@ -636,6 +637,9 @@ fn walk(records: &[trace::Record], host: Arc<dyn Host>, put: &dyn Fn(u64, &[u32]
                 rd.regs.ctx.fill(UNSET);
                 rd.regs.sh.fill(UNSET);
                 rd.regs.uc.fill(UNSET);
+                if let Some((_, seed)) = seeds.iter().find(|(q, _)| *q == r.queue) {
+                    rd.seed(seed);
+                }
                 rd.hook = Some(Box::new(CensusHook { shared: shared.clone(), queue: name, index: 0 }));
                 readers.push(rd);
                 readers.len() - 1
@@ -739,10 +743,20 @@ pub fn run(save: &Arc<Save>, host: &Arc<FileHost>, frame: usize, a7: Option<&Pat
     host.reset(frame)?;
     let mirror: Arc<dyn Host> = Arc::new(MirrorHost { inner: host.clone() });
     let h2 = host.clone();
-    walk(&records, mirror, &move |a, w| h2.put(a, w), &shared);
+    // Save v2: each queue starts from the registers the old core had at the frame's start; NFSAVE1 starts at UNSET.
+    let seeds = save.regs(frame)?;
+    walk(&records, mirror, &move |a, w| h2.put(a, w), &shared, seeds.as_deref().unwrap_or(&[]));
     let census = Arc::try_unwrap(shared).map_err(|_| "census still shared".to_string())?.into_inner();
     let index = a7.map(StoreIndex::load);
     let mut head = format!("# census frame {frame} of {} (screen {}); {} blocks, {:.1} MiB mapped from the save in {map_ms:.0} ms\n", save.dir.display().to_string().rsplit(['/', '\\']).next().unwrap_or(""), save.meta.screen, blocks, bytes as f64 / 1048576.0);
+    match &seeds {
+        Some(q) => {
+            let _ = writeln!(head, "registers seeded from regs-{frame}.bin ({} queues); reg_not_in_frame = neither seeded nor written", q.len());
+        }
+        None => {
+            let _ = writeln!(head, "hole {} (NFSAVE1: registers start unset)", super::file_host::HOLE_REGS_NOT_SAVED);
+        }
+    }
     for p in &problems {
         let _ = writeln!(head, "map_problem {p}");
     }

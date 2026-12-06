@@ -1134,14 +1134,15 @@ fn check_unrun_reads(cx: &Ctx<'_>, pair: &StagePair, items: [&[Item]; 2], issue:
                     // The image's own contents, level by level over the view: nothing that ran wrote them and the save does not
                     // prove them.
                     let d = Tsharp::decode(&t);
-                    if let Some((name, _level)) = cx.images.unproven_contents(d.base, d.base_level, d.last_level) {
+                    if let Some((name, _level)) = cx.images.unproven_contents(d.base, d.base_level, d.last_level, super::images::texture_layers(&t)) {
                         return Err(name);
                     }
                 }
                 Item::StorageImage { res, .. } if io.is_read(res) => {
                     // A storage view is its base level only.
-                    let d = Tsharp::decode(&io.storage_texture(res)?);
-                    if let Some((name, _level)) = cx.images.unproven_contents(d.base, d.base_level, d.base_level) {
+                    let t = io.storage_texture(res)?;
+                    let d = Tsharp::decode(&t);
+                    if let Some((name, _level)) = cx.images.unproven_contents(d.base, d.base_level, d.base_level, super::images::texture_layers(&t)) {
                         return Err(name);
                     }
                 }
@@ -1168,7 +1169,7 @@ fn note_stage_writes(io: &StageIo, cx: &mut Ctx<'_>, unknown: &mut Option<&'stat
             },
             Some(Resolved::Global(..)) => { unknown.get_or_insert("stage_store_pointer"); },
             Some(Resolved::Image(t)) => {
-                cx.images.refused_write(t.base);
+                cx.images.refused_write_levels(t.base, 0, 0, super::images::texture_layers(&t.raw));
                 match super::images::texture_write_bytes(&t.raw) {
                     Ok(r) => cx.unrun.note_image(r),
                     Err(why) => { unknown.get_or_insert(why); },
@@ -1197,7 +1198,7 @@ fn note_target_writes(regs: &Regs, cx: &mut Ctx<'_>, unknown: &mut Option<&'stat
             }
             match super::images::color_target_spec(regs, i as u32) {
                 Ok(spec) => {
-                    cx.images.refused_write(spec.base);
+                    cx.images.refused_write_layers(spec.base, (spec.slice, spec.slice_count));
                     match super::images::target_bytes(&spec, false) {
                         Ok(_) if msaa => { unknown.get_or_insert("target_msaa_extent"); },
                         Ok(r) => cx.unrun.note_image(r),
@@ -1217,7 +1218,7 @@ fn note_target_writes(regs: &Regs, cx: &mut Ctx<'_>, unknown: &mut Option<&'stat
         if f.z_write || f.s_write || f.clear_z || f.clear_s {
             match super::images::depth_target_spec(regs) {
                 Ok(spec) => {
-                    cx.images.refused_write(spec.base);
+                    cx.images.refused_write_layers(spec.base, (spec.slice, spec.slice_count));
                     let stencil_base = ((ctx(regs, 0x2804C) as u64) << 8) | ((ctx(regs, 0x2806C) as u64 & 0xFF) << 40);
                     // The depth plane when it is bound; the stencil plane is memory of its own (a stencil-only
                     // surface is that plane alone).
@@ -1796,18 +1797,20 @@ impl DrawLane {
         let group = self.group.as_ref().expect("a group is open");
         for (i, color) in group.colors.iter().enumerate() {
             if let Some(s) = color.filter(|_| sel.mask(i) != 0) {
-                cx.images.mark_written(s.base);
+                let layers = super::images::color_target_spec(regs, i as u32).map_or((0, 1), |t| (t.slice, t.slice_count));
+                cx.images.mark_written_layers(s.base, layers);
             }
         }
         if let Some(d) = group.depth.filter(|_| facts.z_write || facts.s_write || facts.clear_z || facts.clear_s) {
-            cx.images.mark_written(d.base);
+            let layers = super::images::depth_target_spec(regs).map_or((0, 1), |t| (t.slice, t.slice_count));
+            cx.images.mark_written_layers(d.base, layers);
         }
         for item in &p_items {
             if let Item::StorageImage { res, .. } = *item {
                 if let Some(io) = pair.pixel.as_ref() {
                     let t = io.storage_texture(res)?;
                     if let Some((_, s)) = group.storage.iter().find(|(k, _)| *k == t) {
-                        cx.images.mark_written(s.base);
+                        cx.images.mark_written_levels(s.base, 0, 0, super::images::texture_layers(&t));
                     }
                 }
             }
@@ -1897,6 +1900,7 @@ impl DrawLane {
             Some(_) => Some(cx.images.depth_target(&mut cx.io, regs)?),
             None => None,
         };
+        let mut grown = cx.images.grown();
         let mut g = Group { cb, targets: *tgt, colors, depth, textures: Vec::new(), depth_read: Vec::new(), storage: Vec::new(), samplers: Vec::new(), buffers: Vec::new(), declared: Vec::new(), index: None };
         // The images a stage stores to first: they are made for writing, and may be no target and no sampled texture.
         for (io, items) in [(Some(&pair.vertex), v_items), (pair.pixel.as_ref(), p_items)] {
@@ -1945,6 +1949,14 @@ impl DrawLane {
                             }
                         }
                         let s = cx.images.texture_used(&mut cx.io, &t, false, uses)?;
+                        // This read made the image of a surface larger (a read of more layers than a bind named): a handle
+                        // an earlier fetch of this draw holds on that base is the image that was replaced.
+                        if cx.images.grown() != grown {
+                            grown = cx.images.grown();
+                            if g.colors.iter().flatten().chain(g.depth.iter()).chain(g.textures.iter().map(|(_, a)| a)).chain(g.storage.iter().map(|(_, a)| a)).any(|a| a.base == s.base) {
+                                return Err(super::images::name::SURFACE_GROWN_IN_FETCH);
+                            }
+                        }
                         if g.colors.iter().flatten().any(|a| a.image == s.image) {
                             return Err(refusal::TEXTURE_IS_TARGET);
                         }

@@ -843,20 +843,20 @@ mod ledger {
 
     /// The surface was made from the hole pattern (nothing saved proves a level), as the Hi-Z pyramid is.
     fn unproven(l: &WriteLedger, base: u64, lo: u32, hi: u32) -> Option<(&'static str, u32)> {
-        l.unproven(base, lo, hi, true, false)
+        l.unproven(base, lo, hi, (0, 1), true, false)
     }
 
     /// The chain written level by level, as the producer dispatches record it (each wrote its own level).
     fn produced(l: &mut WriteLedger, upto: u32) {
         for k in 0..=upto {
-            l.record_levels(PYRAMID, k, k);
+            l.record_levels(PYRAMID, k, k, (0, 1));
         }
     }
 
     #[test]
     fn a_nine_level_chain_written_level_by_level_is_proven_whatever_wrote_it() {
         let mut l = WriteLedger::default();
-        l.record(DEPTH);
+        l.record_levels(DEPTH, 0, 0, (0, 1));
         produced(&mut l, 8);
         assert_eq!(unproven(&l, PYRAMID, 0, 8), None);
         assert_eq!(unproven(&l, PYRAMID, 3, 5), None);
@@ -882,17 +882,17 @@ mod ledger {
         let mut l = WriteLedger::default();
         produced(&mut l, 8);
         // A skipped dispatch that would have written level 4 after the recorded one: that level is not what ran left.
-        l.refuse_levels(PYRAMID, 4, 4);
+        l.refuse_levels(PYRAMID, 4, 4, (0, 1));
         assert_eq!(unproven(&l, PYRAMID, 0, 8), Some((hole::READ_BEFORE_WRITE, 4)));
         assert_eq!(unproven(&l, PYRAMID, 0, 3), None);
         assert_eq!(unproven(&l, PYRAMID, 5, 8), None);
         // A refused writer and no writer that ran: the same name, at the level.
         let mut m = WriteLedger::default();
         produced(&mut m, 3);
-        m.refuse_levels(PYRAMID, 4, 4);
+        m.refuse_levels(PYRAMID, 4, 4, (0, 1));
         assert_eq!(unproven(&m, PYRAMID, 0, 8), Some((hole::READ_BEFORE_WRITE, 4)));
         // A command that ran writes the level after it: what ran left is what is there.
-        m.record_levels(PYRAMID, 4, 4);
+        m.record_levels(PYRAMID, 4, 4, (0, 1));
         assert_eq!(unproven(&m, PYRAMID, 0, 4), None);
     }
 
@@ -901,28 +901,28 @@ mod ledger {
     #[test]
     fn a_surface_the_save_proves_is_read_and_the_surface_wide_answers_are_any_level() {
         let l = WriteLedger::default();
-        assert_eq!(l.unproven(PYRAMID, 0, 8, false, false), None);
-        assert_eq!(l.unproven(PYRAMID, 0, 8, false, true), Some((name::CARRY_INCOMPLETE, 0)));
+        assert_eq!(l.unproven(PYRAMID, 0, 8, (0, 1), false, false), None);
+        assert_eq!(l.unproven(PYRAMID, 0, 8, (0, 1), false, true), Some((name::CARRY_INCOMPLETE, 0)));
         let mut r = WriteLedger::default();
-        r.refuse_levels(PYRAMID, 2, 2);
-        assert_eq!(r.unproven(PYRAMID, 0, 8, false, false), Some((hole::READ_BEFORE_WRITE, 2)));
+        r.refuse_levels(PYRAMID, 2, 2, (0, 1));
+        assert_eq!(r.unproven(PYRAMID, 0, 8, (0, 1), false, false), Some((hole::READ_BEFORE_WRITE, 2)));
         let mut l = WriteLedger::default();
         assert!(!l.is_recorded(PYRAMID));
         assert!(!l.read_needs_name(PYRAMID));
         // A refused writer and nothing recorded: the read is named once.
-        l.refuse_levels(PYRAMID, 3, 3);
+        l.refuse_levels(PYRAMID, 3, 3, (0, 1));
         assert!(!l.is_recorded(PYRAMID));
         assert!(l.read_needs_name(PYRAMID));
         assert!(!l.read_needs_name(PYRAMID));
         // One level recorded makes the surface recorded; a later read is not named.
         let mut m = WriteLedger::default();
         m.attempt(PYRAMID);
-        m.record_levels(PYRAMID, 5, 5);
+        m.record_levels(PYRAMID, 5, 5, (0, 1));
         assert!(m.is_recorded(PYRAMID));
         assert!(!m.read_needs_name(PYRAMID));
         // A draw's whole-surface write is level 0; a neighbour surface is not recorded by it.
         let mut d = WriteLedger::default();
-        d.record(DEPTH);
+        d.record_levels(DEPTH, 0, 0, (0, 1));
         assert!(d.is_recorded(DEPTH) && !d.is_recorded(PYRAMID) && !d.is_recorded(DEPTH - 1));
         assert_eq!(unproven(&d, DEPTH, 0, 0), None);
     }
@@ -931,8 +931,8 @@ mod ledger {
     #[test]
     fn a_written_level_counts_as_filled_and_an_unwritten_unsaved_level_does_not() {
         let mut l = WriteLedger::default();
-        l.record_levels(PYRAMID, 1, 3);
-        let written = |lv: u32| l.recorded.contains(&(PYRAMID, lv));
+        l.record_levels(PYRAMID, 1, 3, (0, 1));
+        let written = |lv: u32| l.recorded.contains(&(PYRAMID, lv, 0));
         // Saved: level 0 only. Written: 1 to 3.
         assert!(levels_filled_or_written((0, 0), 0, 3, written));
         assert!(levels_filled_or_written((0, 0), 2, 3, written));
@@ -943,6 +943,31 @@ mod ledger {
         for (f, b, e) in [((1, 3), 1, 3), ((1, 3), 2, 3), ((1, 3), 0, 3), ((1, 3), 1, 4)] {
             assert_eq!(levels_filled_or_written(f, b, e, none), levels_filled(f, b, e));
         }
+    }
+    /// A write of some layers proves those layers only: a layer nothing wrote is not proven by another's write, and a
+    /// refused writer of one layer refuses that layer alone.
+    #[test]
+    fn a_write_proves_its_own_layers_and_a_layer_nothing_wrote_stays_unproven() {
+        let mut l = WriteLedger::default();
+        l.record_levels(DEPTH, 0, 0, (0, 4));
+        let hole_of = |l: &WriteLedger, layers: (u32, u32)| l.unproven(DEPTH, 0, 0, layers, true, false);
+        assert_eq!(hole_of(&l, (0, 4)), None);
+        assert_eq!(hole_of(&l, (2, 1)), None);
+        assert_eq!(hole_of(&l, (5, 1)), Some((hole::IMAGE_CONTENTS_UNPROVEN, 0)), "layer 5 was never written");
+        assert_eq!(hole_of(&l, (3, 3)), Some((hole::IMAGE_CONTENTS_UNPROVEN, 0)), "layers 3 to 5: the last is not proven");
+        // A refused writer of layer 1 names that layer alone.
+        l.refuse_levels(DEPTH, 0, 0, (1, 1));
+        assert_eq!(hole_of(&l, (0, 1)), None);
+        assert_eq!(hole_of(&l, (1, 1)), Some((hole::READ_BEFORE_WRITE, 0)));
+        assert_eq!(hole_of(&l, (2, 2)), None);
+        // A write of layer 1 after it: what ran left is what is there.
+        l.record_levels(DEPTH, 0, 0, (1, 1));
+        assert_eq!(hole_of(&l, (0, 4)), None);
+        // The surface-wide answers are any layer; a view needs every layer it names.
+        assert!(l.is_recorded(DEPTH) && !l.is_recorded(DEPTH + 1));
+        assert!(l.level_recorded(DEPTH, 0, (0, 4)) && !l.level_recorded(DEPTH, 0, (0, 5)) && !l.level_recorded(DEPTH, 1, (0, 1)));
+        // Where it must change nothing: a surface the save proves is read at any layer with nothing recorded.
+        assert_eq!(WriteLedger::default().unproven(DEPTH, 0, 0, (7, 3), false, false), None);
     }
 }
 
@@ -1711,13 +1736,14 @@ fn a_depth_bind_replaces_an_image_only_reads_made() {
     assert!(replaces_depth_read(&held(Made::Texture, vk::Format::R32_SFLOAT, false), &t));
     // Anything a write touched (recorded, attempted, or native work of an earlier frame) keeps the alias refusal.
     assert!(!replaces_depth_read(&held(Made::Texture, vk::Format::R32_SFLOAT, true), &t));
-    // Not a read-made image, or not the depth family's colour format, or not the target's size or layers.
+    // Not a read-made image, or not the depth family's colour format, or not the target's size.
     assert!(!replaces_depth_read(&held(Made::Depth, vk::Format::D32_SFLOAT, false), &t));
     assert!(!replaces_depth_read(&held(Made::Color, vk::Format::R32_SFLOAT, false), &t));
     assert!(!replaces_depth_read(&held(Made::Texture, vk::Format::R16_UNORM, false), &t));
     assert!(!replaces_depth_read(&held(Made::Texture, vk::Format::R8G8B8A8_UNORM, false), &t));
     assert!(!replaces_depth_read(&SurfaceFacts { width: 1920, ..held(Made::Texture, vk::Format::R32_SFLOAT, false) }, &t));
-    assert!(!replaces_depth_read(&SurfaceFacts { layers: 2, ..held(Made::Texture, vk::Format::R32_SFLOAT, false) }, &t));
+    // A read of more or fewer layers than the target names is replaced too: the depth image has the larger count.
+    assert!(replaces_depth_read(&SurfaceFacts { layers: 80, ..held(Made::Texture, vk::Format::R32_SFLOAT, false) }, &t));
     assert!(!replaces_depth_read(&SurfaceFacts { levels: 2, ..held(Made::Texture, vk::Format::R32_SFLOAT, false) }, &t));
     // The 16-bit family replaces for a 16-bit target only.
     let d16 = TargetSpec { format: vk::Format::D16_UNORM, ..t };
@@ -1780,6 +1806,6 @@ fn each_plane_of_a_depth_image_is_named_once_of_its_own() {
     assert!(!l.read_needs_name_of(depth, stencil));
     // A recorded write proves the contents: nothing to name.
     let mut l = WriteLedger::default();
-    l.record(depth);
+    l.record_levels(depth, 0, 0, (0, 1));
     assert!(!l.read_needs_name_of(depth, stencil));
 }

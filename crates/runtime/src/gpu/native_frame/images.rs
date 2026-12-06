@@ -579,7 +579,7 @@ impl NativeImages {
         let caps = SamplerCaps { mirror_once: crate::gpu::vk::mirror_clamp(), max_lod_bias: c.limits.max_sampler_lod_bias, max_anisotropy: c.limits.max_sampler_anisotropy };
         let spec = rres_sampler::decode_for(*s, compare, caps, uses).map_err(|r| {
             self.last_sampler_field = r.field;
-            r.name
+            rres_sampler::refusal_name(r)
         })?;
         let ci = rres_sampler::create_info(&spec);
         let sampler = unsafe { c.device.create_sampler(&ci, None) }.map_err(|e| {

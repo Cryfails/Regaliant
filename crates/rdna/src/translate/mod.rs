@@ -849,6 +849,29 @@ pub struct Output {
     /// A pixel stage translated with `Spec::bary_gs` that reads per vertex:
     /// the locations its geometry shader writes (`gs::bary_gs`).
     pub bary_gs: Option<gs::BaryIo>,
+    /// How each `v_readfirstlane_b32` was translated, by pc (see [`FirstLane`]). Filled by a fresh translation; a
+    /// translation read back from the translation cache (`trcache`) does not carry it, so it is empty there.
+    pub first_lane: Vec<(u32, FirstLane)>,
+}
+
+/// How the translation of a `v_readfirstlane_b32` reads the wave's first active lane.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FirstLane {
+    /// A wave64 compute program in a uniform block (every invocation of the group runs it together), more than 32 threads
+    /// in the group: each 32-lane subgroup finds its first active lane with a ballot and the two halves of the wave
+    /// combine their candidates through workgroup memory (`T::wave_read_first`). Written for 32-lane subgroups.
+    Exchange,
+    /// A compute group of at most 32 threads, or a wave32 program: the subgroup's first active lane.
+    OneSubgroup,
+    /// Wave-mask mode per subgroup (`Spec::sg_waves`): the subgroup's first active lane.
+    SubgroupWaves,
+    /// Outside a uniform block (or not compute): the first active lane of the invocation's own 32-lane subgroup, reported as
+    /// a warning.
+    SubgroupOnly,
+    /// The result of an append done per subgroup ([`Appends`]): its leader's value.
+    Leader,
+    /// The invocation's own value: outside a uniform block, or the result of an atomic ([`atomic_result_reads`]).
+    Own,
 }
 
 /// Dwords of user data at the start of the SGPR data buffer.
@@ -1067,6 +1090,8 @@ pub(crate) struct T<'a> {
     /// Lane reads that take the invocation's own value (see
     /// [`atomic_result_reads`]).
     pub own_lane_reads: BTreeSet<u32>,
+    /// How each `v_readfirstlane_b32` was translated (`Output::first_lane`).
+    pub first_lane: Vec<(u32, FirstLane)>,
     /// Lane-0 elections: compare pc -> source operand (0/1) holding the lane
     /// index, compared as lane 0 (see [`lane0_elections`]).
     pub elections: HashMap<u32, usize>,
@@ -1825,6 +1850,7 @@ impl<'a> T<'a> {
             let any = e(self.b.group_non_uniform_any(bt, None, sg, act))?;
             let lsb = e(self.b.group_non_uniform_ballot_find_lsb(u, None, sg, ballot))?;
             let first = e(self.b.select(u, None, any, lsb, z))?;
+            self.first_lane.push((ins.pc, FirstLane::SubgroupWaves));
             return Ok(self.lane_fetch(v, first)?.0);
         }
         let bits = e(self.b.composite_extract(u, None, ballot, [0]))?;
@@ -1836,12 +1862,15 @@ impl<'a> T<'a> {
         let threads: u32 = self.spec.cs_local_size.iter().map(|&x| x.max(1)).product();
         let compute = self.spec.stage == Stage::Compute;
         if !self.spec.wave64 || (compute && threads <= 32) {
+            self.first_lane.push((ins.pc, FirstLane::OneSubgroup));
             return Ok(val);
         }
         if !(compute && self.uniformity.is_uniform(ins.pc) && self.local_index.is_some()) {
             self.warn(format!("{:#x}: wave64 first-lane read within the 32-lane subgroup", ins.pc));
+            self.first_lane.push((ins.pc, FirstLane::SubgroupOnly));
             return Ok(val);
         }
+        self.first_lane.push((ins.pc, FirstLane::Exchange));
         // Each lane publishes its half's candidate and whether that half has
         // an active lane; the wave takes the lower half's unless it has none.
         self.lds_state = 0;
@@ -2806,6 +2835,7 @@ pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
         image_tables: HashMap::default(),
         table_offsets: HashMap::default(),
         // In wave-mask mode lane reads and elections are exact.
+        first_lane: Vec::new(),
         own_lane_reads: if wave_masks { BTreeSet::new() } else { atomic_result_reads(code).into_iter().filter(|pc| !sg.results.contains(pc)).collect() },
         elections: if wave_masks { HashMap::default() } else { lane0_elections(code, spec).into_iter().filter(|(pc, _)| !sg.lane0_compares.contains(pc)).collect() },
         sg,
@@ -3375,7 +3405,7 @@ pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
     // offsets come from a table): the runtime takes that from `sgpr_pc`.
     let batched = spec.batched;
     let sgpr_pc = if batched { Some(sgpr_pc_offset(spec.stage)) } else { spec.sgpr_pc };
-    Ok(Output { spirv, bindings: tr.bindings, params: tr.params, mrt_mask: tr.mrt_mask, param_mask, writes_depth: tr.out_depth.is_some(), warnings: tr.warnings, sgpr_pc, batched, masked_skips: tr.masked_skips, lockstep: tr.lockstep, wave_masks: tr.wave_masks, sg_waves: tr.sg_waves, sg_appends: tr.sg.leaders.len() as u32, known_active: tr.known_active.len() as u32, unchecked_res: tr.unchecked_res, in_mask: tr.in_locs, bary_gs: tr.bary_io })
+    Ok(Output { spirv, bindings: tr.bindings, params: tr.params, mrt_mask: tr.mrt_mask, param_mask, writes_depth: tr.out_depth.is_some(), warnings: tr.warnings, sgpr_pc, batched, masked_skips: tr.masked_skips, lockstep: tr.lockstep, wave_masks: tr.wave_masks, sg_waves: tr.sg_waves, sg_appends: tr.sg.leaders.len() as u32, known_active: tr.known_active.len() as u32, unchecked_res: tr.unchecked_res, in_mask: tr.in_locs, bary_gs: tr.bary_io, first_lane: tr.first_lane })
 }
 
 /// Wave-mask mode for the shader at `addr` (diagnosis: `DS_WAVEMASK=0`

@@ -14,7 +14,7 @@
 //! Run: `cargo test -p dsport lane_probe -- --ignored --nocapture` (AMD iGPU only; never the NVIDIA card).
 #![allow(clippy::all)]
 
-use crate::gpu::native_pass::direct::store::compute::{ComputeCapture, ComputeRegs, lower, native_spec};
+use crate::gpu::native_pass::direct::store::compute::{ComputeCapture, ComputeRegs, lower, lower_unchecked_lanes, native_spec};
 use crate::gpu::shaders;
 use ash::vk;
 use rdna::analysis::{Prov, ResKind};
@@ -130,6 +130,7 @@ pub(crate) mod asm {
         match enc {
             Enc::Sop1 => (0xBE80_0000, 8, 256, 1),
             Enc::Sop2 => (0x8000_0000, 23, 128, 1),
+            Enc::Sopk => (0xB000_0000, 23, 32, 1),
             Enc::Sopc => (0xBF00_0000, 16, 128, 1),
             Enc::Sopp => (0xBF80_0000, 16, 128, 1),
             Enc::Vop1 => (0x7E00_0000, 9, 256, 1),
@@ -158,6 +159,9 @@ pub(crate) mod asm {
 
     pub fn sop1(name: &str, sdst: u32, ssrc0: u32) -> Vec<u32> {
         vec![0xBE80_0000 | sdst << 16 | op(Enc::Sop1, name) << 8 | ssrc0]
+    }
+    pub fn sopk(name: &str, sdst: u32, imm: u32) -> Vec<u32> {
+        vec![0xB000_0000 | op(Enc::Sopk, name) << 23 | sdst << 16 | (imm & 0xFFFF)]
     }
     pub fn sop2(name: &str, sdst: u32, s0: u32, s1: u32) -> Vec<u32> {
         vec![0x8000_0000 | op(Enc::Sop2, name) << 23 | sdst << 16 | s1 << 8 | s0]
@@ -348,7 +352,7 @@ unsafe fn run(ctx: &Ctx, g: &Guest, subgroup: Option<u32>) -> R<(Vec<Vec<u32>>, 
         ResKind::Global => ResSpec::Global,
         other => panic!("probe program uses {other:?}"),
     }).collect();
-    let lowered = lower(&cap, true, Some(&specs)).map_err(|e| format!("lower refused: {e}"))?;
+    let lowered = lower_unchecked_lanes(&cap, true, Some(&specs)).map_err(|e| format!("lower refused: {e}"))?;
     let translated = shaders::translate_code_unkept(&cap.code, cap.code_hash, native_spec(&regs, true, specs.clone()))?;
 
     // The SGPR block: user data, resource info (bias 0, stride 0, bytes, no index limit), code base 0.
@@ -636,6 +640,8 @@ fn dpp_case_in(name: &str, ctrl: u32, bc: u32, float: bool, mode: u32) -> Case {
                                 "v_or_b32" => src | other,
                                 "v_mov_b32" => src,
                                 "v_sub_f32" => (f32::from_bits(src) - f32::from_bits(other)).to_bits(),
+                                "v_add_f32" => (f32::from_bits(src) + f32::from_bits(other)).to_bits(),
+                                "v_add_u32" => src.wrapping_add(other),
                                 "v_min_f32" => f32::from_bits(src).min(f32::from_bits(other)).to_bits(),
                                 "v_max_f32" => f32::from_bits(src).max(f32::from_bits(other)).to_bits(),
                                 other => panic!("{other}"),
@@ -724,7 +730,8 @@ fn addtid_case(m0: u32, off: u32) -> Case {
     p.extend(asm::sopp("s_endpgm", 0));
     Case {
         name: format!("ds_{{write,read}}_addtid_b32 m0 {m0} offset {off}"), form: "ds_write_addtid_b32 + ds_read_addtid_b32".into(),
-        code: p, lds_units: 1, user: vec![0, 0, 0, 0, 0, 0, 0, 0, 0, 0, m0],
+        // The LDS holds the 64 lanes' words at M0 + offset (LDS_SIZE counts 128 dwords).
+        code: p, lds_units: (m0 + off + 256).div_ceil(512).max(1), user: vec![0, 0, 0, 0, 0, 0, 0, 0, 0, 0, m0],
         float: false,
         model: Box::new(|i| vec![(0..64).map(|n| Some(if on(i.exec, n) { i.a[n] } else { i.c[n] })).collect()]),
     }
@@ -850,6 +857,10 @@ fn cases() -> Vec<Case> {
         v.push(dpp_case_in("v_min_f32", ctrl, 0, true, 1));
         v.push(dpp_case_in("v_max_f32", ctrl, 0, true, 1));
     }
+    // The add forms of the title's and the 4-2's programs: the reduction shape `op v1, dpp(v1), v1`.
+    v.push(dpp_case_in("v_add_f32", 0x111, 0, true, 1));
+    v.push(dpp_case_in("v_add_u32", 0x111, 0, false, 1));
+    v.push(dpp_case_in("v_add_f32", 0xb1, 1, true, 1));
     for ctrl in [0x128, 0xb1] {
         v.push(dpp_case("v_mov_b32", ctrl, 1, false));
         v.push(dpp_case("v_sub_f32", ctrl, 1, true));
@@ -857,11 +868,12 @@ fn cases() -> Vec<Case> {
     }
     v.push(permlane_case());
     v.push(reduce_case());
-    for l in [31, 63, 0, 17, 40] {
+    for l in [31, 63, 0, 17, 40, 1, 6, 11, 13] {
         v.push(readlane_case(l));
     }
     v.push(readfirstlane_case());
-    for (m0, off) in [(0, 0), (128, 0), (0, 64), (256, 4)] {
+    // (M0, offset1 << 8 | offset0): the first four as before, then the offset1 forms the title's and the 4-2's programs use (M0 0).
+    for (m0, off) in [(0, 0), (128, 0), (0, 64), (256, 4), (0, 1 << 8), (0, 2 << 8), (0, 5 << 8), (0, 6 << 8), (0, 10 << 8)] {
         v.push(addtid_case(m0, off));
     }
     v

@@ -1,6 +1,6 @@
 //! Scalar and vector ALU semantics, keyed by gfx10 instruction names.
 
-use super::{e, ok, Stage, R, T};
+use super::{e, ok, FirstLane, Stage, R, T};
 use crate::{bits, Enc, Ext, Inst, OP_EXEC_HI, OP_EXEC_LO, OP_VCC_LO};
 use rspirv::spirv::{self, GlslStd450Op as GLOp, Word};
 
@@ -1709,10 +1709,12 @@ pub fn vector(tr: &mut T, ins: &Inst) -> R<()> {
             // An append's result done per subgroup: its leader's.
             let a = usrc(tr, ins, &v, 0)?;
             let r = if tr.sg.results.contains(&ins.pc) {
+                tr.first_lane.push((ins.pc, FirstLane::Leader));
                 tr.leader_read(a)?
             } else if tr.uniformity.is_uniform(ins.pc) && !tr.own_lane_reads.contains(&ins.pc) {
                 tr.wave_read_first(ins, a)?
             } else {
+                tr.first_lane.push((ins.pc, FirstLane::Own));
                 a
             };
             tr.set_sreg(v.dst as u32, r)?;

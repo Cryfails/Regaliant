@@ -446,6 +446,17 @@ pub(crate) fn resource_specs(capture: &ComputeCapture, resolved: &[Resolved]) ->
 /// None where no dispatch has been seen: plain buffers and global bases take their defaults and any
 /// other resource refuses `resource_spec_unknown`.
 pub(crate) fn lower(capture: &ComputeCapture, wave64: bool, resources: Option<&[ResSpec]>) -> Result<Lowered, Refusal> {
+    lower_with(capture, wave64, resources, true)
+}
+
+/// `lower` without the cross-lane check: the lane probe (`gpu::lane_probe`, test only) builds the forms the check has not
+/// proven yet, to measure them.
+#[cfg(test)]
+pub(crate) fn lower_unchecked_lanes(capture: &ComputeCapture, wave64: bool, resources: Option<&[ResSpec]>) -> Result<Lowered, Refusal> {
+    lower_with(capture, wave64, resources, false)
+}
+
+fn lower_with(capture: &ComputeCapture, wave64: bool, resources: Option<&[ResSpec]>, check_lanes: bool) -> Result<Lowered, Refusal> {
     let regs = ComputeRegs::read(&capture.header)?;
     if regs.num_thread.iter().any(|&w| w >> 16 != 0) {
         return Err(Refusal::new(refusal::PARTIAL_GROUP));
@@ -465,7 +476,8 @@ pub(crate) fn lower(capture: &ComputeCapture, wave64: bool, resources: Option<&[
         return Err(Refusal::with(refusal::LDS_OVER_LIMIT, regs.lds_dwords().to_string()));
     }
     let insts = rdna::decode_program(&capture.code).map_err(|e| Refusal::with(refusal::CODE_UNDECODABLE, e.0))?;
-    if let Some(form) = super::lanes::unproven_cross_lane(&insts, wave64, threads) {
+    let lanes = if check_lanes { super::lanes::scan(&insts, wave64, threads, u64::from(regs.lds_dwords()) * 4) } else { Default::default() };
+    if let Some(form) = lanes.refused {
         return Err(Refusal::with(refusal::CROSS_LANE_UNPROVEN, form));
     }
     // The resource list: the plan's order, each from the dispatch's spec or its default.
@@ -488,7 +500,14 @@ pub(crate) fn lower(capture: &ComputeCapture, wave64: bool, resources: Option<&[
     let spec = native_spec(&regs, wave64, specs);
     let spec_words = spec.to_words();
     let translated = shaders::translate_code_unkept(&capture.code, capture.code_hash, spec.clone())
-        .map_err(|e| Refusal::with(refusal::TRANSLATE_REFUSED, normalized(&e)))?;
+        .map_err(|e| match lanes.first_lane.is_empty() {
+            true => Refusal::with(refusal::TRANSLATE_REFUSED, normalized(&e)),
+            false => Refusal::with(refusal::CROSS_LANE_UNPROVEN, "readfirstlane@exec_not_full"),
+        })?;
+    // The first-lane reads the scan left to the translation: each must have been translated by the path that is proven.
+    if let Some(form) = super::lanes::first_lane_unproven(&lanes.first_lane, &translated.out.first_lane) {
+        return Err(Refusal::with(refusal::CROSS_LANE_UNPROVEN, form));
+    }
     if let Some(warning) = translated.out.warnings.first() {
         return Err(Refusal::with(refusal::TRANSLATOR_WARNING, normalized(warning)));
     }

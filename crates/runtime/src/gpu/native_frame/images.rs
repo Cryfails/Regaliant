@@ -42,6 +42,7 @@ use crate::gpu::desc::Tsharp;
 use crate::gpu::native_pass::rres_sampler::{self, SamplerCaps};
 use crate::gpu::vk::ctx;
 use crate::gpu::images as old;
+use super::savefmt::SavedTexels;
 use ash::vk;
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
@@ -111,6 +112,9 @@ pub mod name {
     pub const TARGET_DCC: &str = "target_dcc";
     /// Frame-start texture contents are DCC compressed (native does not use DCC).
     pub const TEXTURE_DCC: &str = "texture_dcc";
+    /// The save holds texels read back from the old core's GPU image at this base, and they are not native's own image spec
+    /// (format, size, layers, levels): the save's refusal of the GPU-written contents stands.
+    pub const GPU_IMAGE_SAVED_SPEC_DIFFERS: &str = "gpu_image_saved_spec_differs";
     /// Frame-start depth contents are HTILE compressed (native does not use HTILE).
     pub const TARGET_HTILE: &str = "target_htile";
     /// The stencil plane's frame-start contents are not read yet.
@@ -580,6 +584,55 @@ pub fn compressed_hole_mips(width: u32, height: u32, mips: impl IntoIterator<Ite
         let at = staging.len().next_multiple_of(STAGE_ALIGN);
         staging.resize(at + w.div_ceil(4) as usize * h.div_ceil(4) as usize * block_bytes as usize, 0xFF);
         regions.push(Region { mip, layer, buffer_offset: at as u64, width: w, height: h });
+    }
+}
+
+/// The save hole kind a GPU-written texture's base carries; the save tool reads such an image back when it can (`gimg-<i>.bin`).
+const GPU_IMAGE_HOLE: &str = "gpu_image_contents";
+
+/// Whether the saved texels are the contents of a native image of this spec: native's own format, size and layer count, the
+/// texel size that format has, and levels that reach `last_level` (the last level the view reads). Nothing is converted.
+pub fn saved_texels_fit(t: &SavedTexels, format: vk::Format, width: u32, height: u32, layers: u32, last_level: u32) -> bool {
+    let bytes = old::texel_bytes(format);
+    bytes != 0 && !old::is_depth(format) && t.vkformat == format.as_raw() && (t.width, t.height, t.layers) == (width, height, layers) && t.levels > last_level && t.texel_bytes() == Some(bytes)
+}
+
+/// Copies the levels `mips` of every layer of saved texels into the staging buffer and the copy list (level `mip` of layer
+/// `layer` is one region; each region starts aligned). The caller checked `saved_texels_fit`.
+pub fn upload_saved(t: &SavedTexels, mips: std::ops::RangeInclusive<u32>, staging: &mut Vec<u8>, regions: &mut Vec<Region>) {
+    for layer in 0..t.layers {
+        for mip in mips.clone() {
+            let Some((off, w, h)) = t.region(mip, layer) else { continue };
+            let bytes = w as usize * h as usize * t.texel_bytes().unwrap_or(0) as usize;
+            let at = staging.len().next_multiple_of(STAGE_ALIGN);
+            staging.resize(at, 0);
+            staging.extend_from_slice(&t.data[off as usize..off as usize + bytes]);
+            regions.push(Region { mip, layer, buffer_offset: at as u64, width: w, height: h });
+        }
+    }
+}
+
+/// The first contents of a texture that has a layout: a texture the GPU wrote (the save names `gpu_image_contents` at its
+/// base) takes the texels the save tool read back from the old core's image when they are this image's spec
+/// (`saved_texels_fit`: nothing converted, no hole named); else, and for every other texture, what the save proves read
+/// from the arena and detiled (`upload_layers`), the holes named, and for saved texels that are not this spec also
+/// `gpu_image_saved_spec_differs`. Returns the layers uploaded.
+fn first_upload(p: &Plan, layout: &NativeLayout, arena: &dyn Arena, names: &mut BTreeSet<String>, staging: &mut Vec<u8>, regions: &mut Vec<Region>) -> BTreeSet<u32> {
+    let saved = if p.made == Made::Texture && arena.save_hole_at(p.base) == Some(GPU_IMAGE_HOLE) { arena.gpu_image(p.base) } else { None };
+    let last = p.view.as_ref().map_or(p.levels.saturating_sub(1), |v| v.last_level);
+    let first = p.view.as_ref().map_or(0, |v| v.base_level);
+    match saved {
+        Some(t) if saved_texels_fit(t, p.format, p.width, p.height, p.layers, last) => {
+            upload_saved(t, first..=last, staging, regions);
+            (0..p.layers).collect()
+        }
+        _ => {
+            let done = upload_layers(p.base, p.layers, layout, p.view.as_ref(), arena, names, staging, regions);
+            if saved.is_some() {
+                names.insert(name::GPU_IMAGE_SAVED_SPEC_DIFFERS.to_string());
+            }
+            done
+        }
     }
 }
 
@@ -1105,7 +1158,7 @@ impl NativeImages {
                 names.insert(r.name().to_string());
             }
             (None, Ok(layout)) => {
-                done = upload_layers(p.base, p.layers, layout, p.view.as_ref(), io.arena, &mut names, &mut staging, &mut regions);
+                done = first_upload(p, layout, io.arena, &mut names, &mut staging, &mut regions);
             }
         }
         let whole = done.len() as u32 == p.layers;

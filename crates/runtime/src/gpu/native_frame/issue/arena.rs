@@ -18,7 +18,7 @@
 
 use super::super::compute::{GuestRange, refusal};
 use super::super::file_host::{BLOCK_BYTES, FileHost};
-use super::super::savefmt::CpuVer;
+use super::super::savefmt::{CpuVer, SavedTexels};
 use super::seam::{Arena, BufRef, hole};
 use crate::gpu::vk::ctx;
 use ash::vk;
@@ -519,6 +519,9 @@ pub struct GpuArena {
     save_holes: Vec<(String, u64)>,
     /// The current frame's page versions (`cpuv-<i>.bin`), empty when the save has none.
     cpu_vers: Arc<Vec<CpuVer>>,
+    /// The GPU image texels the save holds for the frame (`gimg-<i>.bin`), by base: only for saved frame 0 as the first
+    /// frame of the arena (the session's start), else empty.
+    gpu_images: HashMap<u64, SavedTexels>,
     /// The current frame's submission numbering (`submission_map`), empty until the frame's trace is known.
     subs: HashMap<(u32, u64), u32>,
     pub written: Arc<Written>,
@@ -576,6 +579,7 @@ impl GpuArena {
             host: host.clone(),
             save_holes: Vec::new(),
             cpu_vers: Arc::new(Vec::new()),
+            gpu_images: HashMap::new(),
             subs: HashMap::new(),
             written: Arc::new(Written::default()),
             stats: ArenaStats::default(),
@@ -631,6 +635,8 @@ impl GpuArena {
         }
         stats.uploaded_blocks = send.len() as u64;
         stats.uploaded_bytes = blocks.iter().map(|b| b.1.len() as u64).sum();
+        // (The first frame an arena loads starts the session.)
+        let first_load = self.prev_list.is_none();
         let changed = match &self.prev_list {
             Some(prev) => changed_blocks(prev, &list),
             None => BTreeSet::new(),
@@ -639,6 +645,11 @@ impl GpuArena {
         self.prev_list = Some(list);
         self.save_holes = save.meta.holes[frame].clone();
         self.cpu_vers = Arc::new(save.cpu_versions(frame)?.unwrap_or_default());
+        // The images were read at the hold that starts saved frame 0: they are the contents of a session that starts there.
+        self.gpu_images = match (frame, first_load) {
+            (0, true) => save.gpu_images(0)?.unwrap_or_default().into_iter().map(|t| (t.base, t)).collect(),
+            _ => HashMap::new(),
+        };
         self.subs.clear();
         self.written = Arc::new(Written::default());
         self.space = FrameSpace::default();
@@ -751,6 +762,10 @@ impl Arena for GpuArena {
 
     fn save_hole_besides(&self, r: GuestRange, kind: &str) -> Option<&str> {
         save_hole_besides_of(&self.save_holes, r, kind)
+    }
+
+    fn gpu_image(&self, base: u64) -> Option<&SavedTexels> {
+        self.gpu_images.get(&base)
     }
 
     fn submission(&self, queue: u32, submit: u64) -> Option<u32> {

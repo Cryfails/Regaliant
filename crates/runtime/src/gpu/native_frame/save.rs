@@ -626,6 +626,9 @@ pub struct Touch {
     code_seen: HashSet<u64>,
     pub draws: u64,
     pub dispatches: u64,
+    /// The T#s of textures whose base GPU work wrote (their guest bytes are not their contents), distinct by value.
+    pub gpu_tex: Vec<crate::gpu::desc::Tsharp>,
+    gpu_tex_seen: HashSet<crate::gpu::desc::Tsharp>,
 }
 
 impl Touch {
@@ -758,6 +761,9 @@ impl Collector {
         }
         if (self.gpu_image)(tex.base) {
             t.hole("gpu_image_contents", tex.base);
+            if t.gpu_tex_seen.insert(*tex) {
+                t.gpu_tex.push(*tex);
+            }
             return;
         }
         // The view's levels only (BASE_LEVEL..=LAST_LEVEL) of each layer: a mip the view cannot reach is not read, so it
@@ -962,6 +968,9 @@ pub struct Analysis {
     /// The versions of the pages named `cpu_rewrote_between_reads` that the replay can prove (`cpu_versions`; written as
     /// `cpuv-<i>.bin`). The holes still name those pages.
     pub cpuv: Vec<CpuVer>,
+    /// The T#s of the textures the frame reads that GPU work wrote (`gpu_image_contents`), distinct by value, in the order
+    /// the walk met them: the save tool reads those images back (`gimg-<i>.bin`).
+    pub gpu_textures: Vec<crate::gpu::desc::Tsharp>,
     start: Arc<StartView>,
 }
 
@@ -1115,7 +1124,7 @@ pub fn analyse(input: &FrameInput, mem: Arc<dyn GuestMem>, gpu_image: Arc<dyn Fn
         }
     }
     let bytes = std::mem::take(&mut *sink.0.lock());
-    Analysis { trace: bytes, blocks, holes, display, draws: t.draws, dispatches: t.dispatches, packets, start_regs: input.regs.clone(), end_regs, read_ranges, cpuv, start }
+    Analysis { trace: bytes, blocks, holes, display, draws: t.draws, dispatches: t.dispatches, packets, start_regs: input.regs.clone(), end_regs, read_ranges, cpuv, gpu_textures: std::mem::take(&mut t.gpu_tex), start }
 }
 
 /// What each page the CPU wrote is saved as: the content its first read saw (`CpuIndex`), and the holes that remain.
@@ -1353,7 +1362,7 @@ pub fn write_frame(dir: &Path, i: usize, store: &mut BlockStore, a: &Analysis, m
 pub fn frame_meta(a: &Analysis, flip: u64, extra_holes: &[(String, u64)]) -> FrameMeta {
     let mut holes = a.holes.clone();
     holes.extend_from_slice(extra_holes);
-    FrameMeta { flip, display: a.display.map(|d| (d.width, d.height, d.pixel_format, d.address)), holes, cpuw: None, cpuv: (!a.cpuv.is_empty()).then_some(a.cpuv.len() as u64) }
+    FrameMeta { flip, display: a.display.map(|d| (d.width, d.height, d.pixel_format, d.address)), holes, cpuw: None, cpuv: (!a.cpuv.is_empty()).then_some(a.cpuv.len() as u64), gimg: None }
 }
 
 /// The pages the CPU wrote during a frame (armed saves only), sorted and distinct: every page of every submission
@@ -2166,6 +2175,17 @@ mod tests {
         w2[0] = ((BASE + 0x5000) >> 8) as u32;
         g.resolved(&mut t, &Resolved::Image(Tsharp::decode(&w2)));
         assert!(t.holes.contains(&("gpu_image_contents".to_string(), BASE + 0x5000)));
+        // The collector keeps that T# for the save tool's read back, once however often the frame binds it; a texture the
+        // GPU did not write is not kept.
+        let gtex = Tsharp::decode(&w2);
+        g.resolved(&mut t, &Resolved::Image(gtex));
+        g.resolved(&mut t, &Resolved::ImageTable(vec![Some(gtex), None]));
+        g.resolved(&mut t, &Resolved::Image(Tsharp::decode(&w)));
+        assert_eq!(t.gpu_tex, vec![gtex]);
+        let mut w3 = w2;
+        w3[2] ^= 1 << 14;
+        g.resolved(&mut t, &Resolved::Image(Tsharp::decode(&w3)));
+        assert_eq!(t.gpu_tex.len(), 2, "another view of the same base is another T#");
     }
 
     /// A T# for a block-compressed (BC1) texture of `size` texels, sw 9, `levels` levels, view levels `base_level..=last`.

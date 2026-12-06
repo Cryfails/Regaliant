@@ -409,6 +409,9 @@ pub struct Built {
     bindings: Vec<rdna::translate::Binding>,
     pub made_in: Duration,
     pub translated_in: Duration,
+    /// The worker thread's CPU time for it (its cycles, set by the runtime's workers; zero
+    /// where made elsewhere).
+    pub cpu_in: Duration,
     modes: String,
     marked: bool,
     heavy: usize,
@@ -494,6 +497,7 @@ pub fn build_compute(f: &PipeFactory, hash: u64, insts: &[rdna::Inst], plan: &rd
             bindings: out.bindings.clone(),
             made_in: t.elapsed(),
             translated_in,
+            cpu_in: Duration::ZERO,
             modes: format!("lockstep {}, wave masks {}, subgroup waves {}, subgroup appends {}, known active {}; warnings: {}", out.lockstep, out.wave_masks, out.sg_waves, out.sg_appends, out.known_active, if out.warnings.is_empty() { "none".to_string() } else { out.warnings.join("; ") }),
             marked,
             heavy,
@@ -1817,7 +1821,7 @@ impl Exec {
     pub fn pipe_from(&self, b: Built) -> Result<Pipe, String> {
         use rdna::translate::BindingKind as K;
         self.gpu.pcache_dirty.store(true, std::sync::atomic::Ordering::Relaxed);
-        let Built { pipeline, layout, set_layout, bindings, made_in, translated_in, modes, marked, heavy, batched } = b;
+        let Built { pipeline, layout, set_layout, bindings, made_in, translated_in, modes, marked, heavy, batched, .. } = b;
         let destroy = |g: &Gpu| unsafe {
             g.device.destroy_pipeline(pipeline, None);
             g.device.destroy_pipeline_layout(layout, None);

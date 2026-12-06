@@ -592,6 +592,8 @@ pub struct BuiltGfx {
     bindings: Vec<rdna::translate::Binding>,
     pub made_in: std::time::Duration,
     pub translated_in: std::time::Duration,
+    /// The worker thread's CPU time for it (`super::Built::cpu_in`).
+    pub cpu_in: std::time::Duration,
     marked: bool,
     heavy: usize,
 }
@@ -654,7 +656,7 @@ pub fn build_gfx(f: &super::PipeFactory, vh: u64, ph: u64, vs: (&[rdna::Inst], &
     if let Some(l) = f.gfx_libs.as_ref().filter(|_| gpl_in_play()) {
         if GfxLibs::stage_fits(&vo.bindings, 0) && po.as_ref().is_none_or(|p| GfxLibs::stage_fits(&p.bindings, GFX_PS_BASE)) {
             match l.link(f, &vo, po.as_ref(), d) {
-                Ok(p) => return Ok(BuiltGfx { pipeline: p, layout: l.layout, set_layout: l.set_layout, shared: true, bindings, made_in: t.elapsed(), translated_in, marked, heavy }),
+                Ok(p) => return Ok(BuiltGfx { pipeline: p, layout: l.layout, set_layout: l.set_layout, shared: true, bindings, made_in: t.elapsed(), translated_in, cpu_in: std::time::Duration::ZERO, marked, heavy }),
                 Err(e) => l.refuse(format!("vs {vh:016x} ps {ph:016x}: {e}")),
             }
         } else {
@@ -775,7 +777,7 @@ pub fn build_gfx(f: &super::PipeFactory, vh: u64, ph: u64, vs: (&[rdna::Inst], &
         }
     }
     match r {
-        Ok(p) => Ok(BuiltGfx { pipeline: p, layout, set_layout, shared: false, bindings, made_in: t.elapsed(), translated_in, marked, heavy }),
+        Ok(p) => Ok(BuiltGfx { pipeline: p, layout, set_layout, shared: false, bindings, made_in: t.elapsed(), translated_in, cpu_in: std::time::Duration::ZERO, marked, heavy }),
         Err(e) => {
             destroy();
             Err(format!("graphics pipeline: {e:?}"))
@@ -798,7 +800,7 @@ impl Exec {
     pub fn gfx_from(&self, b: BuiltGfx) -> Result<GfxPipe, String> {
         use rdna::translate::BindingKind as K;
         self.gpu.pcache_dirty.store(true, std::sync::atomic::Ordering::Relaxed);
-        let BuiltGfx { pipeline, layout, set_layout, shared, bindings, made_in, translated_in, marked, heavy } = b;
+        let BuiltGfx { pipeline, layout, set_layout, shared, bindings, made_in, translated_in, marked, heavy, .. } = b;
         let destroy = |g: &crate::gpu::Gpu| unsafe {
             g.device.destroy_pipeline(pipeline, None);
             if !shared {

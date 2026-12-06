@@ -2043,7 +2043,7 @@ const BEGUN_BY: [&str; 4] = ["the look-ahead", "the queued work at a miss", "the
 
 /// The hitch census (NATIVE-DESIGN.md 9 step 1): the executor's wait of `waited` for a pipeline a
 /// worker builds, with when and by whom it was begun and its build's time.
-fn note_pipe_wait(what: &str, waited: Duration, began: Option<(Instant, u8)>, built: Duration) {
+fn note_pipe_wait(what: &str, waited: Duration, began: Option<(Instant, u8)>, (built, translated, cpu): (Duration, Duration, Duration)) {
     use crate::gpu::hitch;
     let t0 = Instant::now().checked_sub(waited).unwrap_or_else(Instant::now);
     hitch::note_since(hitch::Kind::PipeWait, t0, || {
@@ -2051,7 +2051,7 @@ fn note_pipe_wait(what: &str, waited: Duration, began: Option<(Instant, u8)>, bu
             Some((at, b)) => format!("begun {:.0} ms before its use by {}", at.elapsed().saturating_sub(waited).as_secs_f64() * 1e3, BEGUN_BY[b as usize % BEGUN_BY.len()]),
             None => "begun by ?".to_string(),
         };
-        format!("{what}: {by}, built in {:.0} ms on a worker", built.as_secs_f64() * 1e3)
+        format!("{what}: {by}, built in {:.0} ms on a worker (its translation {:.1} ms, the thread's CPU time {:.1} ms)", built.as_secs_f64() * 1e3, translated.as_secs_f64() * 1e3, cpu.as_secs_f64() * 1e3)
     });
 }
 
@@ -2257,6 +2257,8 @@ impl Prebuild {
                 use windows_sys::Win32::System::Threading::{GetCurrentThreadId, OpenThread, THREAD_QUERY_INFORMATION, THREAD_SET_INFORMATION};
                 // SAFETY: a handle to this thread, kept for its life (`take` raises its priority).
                 let me = unsafe { OpenThread(THREAD_SET_INFORMATION | THREAD_QUERY_INFORMATION, 0, GetCurrentThreadId()) } as usize;
+                // (The counter's rate measured here, not inside a build's timing.)
+                let _ = crate::gpu::threadcpu::tsc_hz();
                 loop {
                     // (The look-ahead's jobs first, the background's when none waits and fewer than
                     // `bg_max` workers have one.)
@@ -2300,11 +2302,33 @@ impl Prebuild {
                     if background && me != 0 {
                         low.lock().insert(key, me);
                     }
-                    let r = match job {
+                    // (The build's CPU time beside its wall time: a build from the store's record
+                    // took 9-102 ms at first visits where the store's part averages ~1.5 ms.)
+                    let (c0, w0) = (crate::gpu::threadcpu::own_cycles(), Instant::now());
+                    let mut r = match job {
                         PreJob::Cs(prog, spec) => PreOut::Cs(::native::exec::build_compute(&f, prog.hash, &prog.insts, &prog.plan, &spec)),
                         PreJob::Gfx(j) => PreOut::Gfx(::native::exec::build_gfx(&f, j.vs.hash, j.ps.as_ref().map_or(0, |x| x.0.hash), (&j.vs.insts, &j.vs.plan, &j.vspec), j.ps.as_ref().map(|(p, s)| (&p.insts[..], &p.plan, s)), &j.desc)),
                         PreJob::Prep(v, part) => build_prepared(&f, &v, part),
                     };
+                    let wall = w0.elapsed();
+                    let cpu = Duration::from_secs_f64(crate::gpu::threadcpu::ms(crate::gpu::threadcpu::own_cycles().wrapping_sub(c0)) / 1e3);
+                    let tr = match &mut r {
+                        PreOut::Cs(Ok(b)) => {
+                            b.cpu_in = cpu;
+                            b.translated_in
+                        }
+                        PreOut::Gfx(Ok(b)) => {
+                            b.cpu_in = cpu;
+                            b.translated_in
+                        }
+                        _ => Duration::ZERO,
+                    };
+                    if !background && wall >= Duration::from_millis(20) {
+                        static SLOW: AtomicU64 = AtomicU64::new(0);
+                        if SLOW.fetch_add(1, Ordering::Relaxed) < 80 {
+                            crate::info!("native exec: a worker's build for the look-ahead took {:.1} ms: its translation {:.1} ms, the thread's CPU time {:.1} ms ({} of the background's jobs running)", wall.as_secs_f64() * 1e3, tr.as_secs_f64() * 1e3, cpu.as_secs_f64() * 1e3, bg.load(Ordering::Relaxed));
+                        }
+                    }
                     if background {
                         low.lock().remove(&key);
                         bg.fetch_sub(1, Ordering::AcqRel);
@@ -15816,7 +15840,7 @@ impl Run {
                     }
                     if waited >= Duration::from_micros(100) {
                         self.stats.cs_waits += 1;
-                        note_pipe_wait(&what(), waited, began, r.as_ref().map_or(Duration::ZERO, |b| b.made_in));
+                        note_pipe_wait(&what(), waited, began, r.as_ref().map_or(Default::default(), |b| (b.made_in, b.translated_in, b.cpu_in)));
                     }
                     r.and_then(|b| self.ex.pipe_from(b))
                 }
@@ -16161,7 +16185,7 @@ impl Run {
                     }
                     if waited >= Duration::from_micros(100) {
                         self.stats.gfx_waits += 1;
-                        note_pipe_wait(&what(), waited, began, r.as_ref().map_or(Duration::ZERO, |b| b.made_in));
+                        note_pipe_wait(&what(), waited, began, r.as_ref().map_or(Default::default(), |b| (b.made_in, b.translated_in, b.cpu_in)));
                     }
                     r.and_then(|b| self.ex.gfx_from(b))
                 }

@@ -210,6 +210,11 @@ pub trait ImageStore {
     fn depth_target(&mut self, io: &mut Io<'_>, regs: &Regs) -> Result<Surface, &'static str>;
     /// A sampler from the 4 S# dwords (the `rres_sampler.rs` decode); refusals by its names.
     fn sampler(&mut self, ssharp: &[u32; 4]) -> Result<vk::Sampler, &'static str>;
+    /// A sampler for a draw that proved how every instruction uses it. The default ignores the proof.
+    fn sampler_used(&mut self, ssharp: &[u32; 4], uses: crate::gpu::native_pass::rres_sampler::SampleUses) -> Result<vk::Sampler, &'static str> {
+        let _ = uses;
+        self.sampler(ssharp)
+    }
     /// The surface at `base` if a command of this frame wrote it (the final copy reads the display buffer here).
     fn written(&self, base: u64) -> Option<Surface>;
 }

@@ -143,18 +143,30 @@ const UNMAPPED: [&[(u32, &str)]; 4] = [
     &[(0xfff, "border_color_ptr"), (0x3_ffff << 12, "s3_reserved")],
 ];
 
-/// Whether a nonzero value of an `UNMAPPED` field maps exactly, so the decode may take it. Only two do, each under
+/// What the caller proved about every instruction that samples with an S#. `decode` assumes nothing (the default).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub(in crate::gpu) struct SampleUses {
+    /// Every use is a plain `image_sample*` (no gather, no get_lod) of a 2D (type 9) T# with MIMG dim 2D.
+    pub plain_2d_only: bool,
+}
+
+/// Whether a nonzero value of an `UNMAPPED` field maps exactly, so the decode may take it. Only three do, each under
 /// the condition that makes it a no-op or a one-to-one in Vulkan (draft DRAFT-SAMPLER-THREE-FIELDS, native: not yet
 /// checked):
+/// - `trunc_coord` only when the caller proved every use is a plain 2D `image_sample*` (`SampleUses`) and both xy
+///   filters are point (0). Truncating the texel coordinate then picks floor(u), which is Vulkan NEAREST. On gfx10 it
+///   also truncates the array layer and gather footprints (Mesa `conformant_trunc_coord`), and with a linear or aniso
+///   filter it moves the sub-texel position, so those stay refused.
 /// - `z_filter` 2 (linear) with both xy filters linear-class (bit 0 set), or 1 (point) with both point-class. Vulkan
 ///   `LINEAR`/`NEAREST` min and mag filters already filter the z axis of a 3D image the same way. Value 3 never maps. With either xy filter
 ///   aniso-class (2 or 3) it never maps, at any ratio (`Z_FILTER_WITH_ANISO_FILTER_UNPROVEN`).
 /// - `aniso_threshold` only when anisotropy is off: ratio 0 and neither xy filter aniso-class (2 or 3). The field
 ///   acts only inside anisotropic filtering.
 /// Every other field in the table has no proven mapping and refuses by name when nonzero.
-fn proven_unmapped(s: [u32; 4], name: &str) -> bool {
+fn proven_unmapped(s: [u32; 4], name: &str, uses: SampleUses) -> bool {
     let (mag, min) = (field(s[2], 20, 2), field(s[2], 22, 2));
     match name {
+        "trunc_coord" => uses.plain_2d_only && mag == 0 && min == 0,
         "z_filter" => match field(s[2], 24, 2) {
             _ if mag >= 2 || min >= 2 => false,
             2 => mag & 1 == 1 && min & 1 == 1,
@@ -168,8 +180,8 @@ fn proven_unmapped(s: [u32; 4], name: &str) -> bool {
 
 /// The name a nonzero `UNMAPPED` field refuses under, or `None` when it maps. One function for `decode` and
 /// `unread_fields`, so they cannot disagree. `z_filter` under an aniso-class xy filter has its own name.
-fn unread_name(s: [u32; 4], name: &'static str) -> Option<&'static str> {
-    if proven_unmapped(s, name) {
+fn unread_name(s: [u32; 4], name: &'static str, uses: SampleUses) -> Option<&'static str> {
+    if proven_unmapped(s, name, uses) {
         None
     } else if name == "z_filter" && (field(s[2], 20, 2) >= 2 || field(s[2], 22, 2) >= 2) {
         Some(Z_FILTER_WITH_ANISO_FILTER_UNPROVEN)
@@ -198,7 +210,7 @@ pub(in crate::gpu::native_pass) fn unread_fields(s: [u32; 4]) -> Vec<UnreadField
     let mut out = Vec::new();
     for (word, (value, table)) in s.iter().zip(UNMAPPED.iter()).enumerate() {
         for &(mask, name) in *table {
-            if let Some(name) = unread_name(s, name).filter(|_| value & mask != 0) {
+            if let Some(name) = unread_name(s, name, SampleUses::default()).filter(|_| value & mask != 0) {
                 out.push(UnreadField { word, name, bits: value & mask });
             }
         }
@@ -219,9 +231,13 @@ fn field(v: u32, lo: u32, n: u32) -> u32 {
 ///
 /// native: not yet checked.
 pub(in crate::gpu) fn decode(s: [u32; 4], compare: bool, caps: SamplerCaps) -> Result<SamplerSpec, SamplerRefusal> {
+    decode_for(s, compare, caps, SampleUses::default())
+}
+
+pub(in crate::gpu) fn decode_for(s: [u32; 4], compare: bool, caps: SamplerCaps, uses: SampleUses) -> Result<SamplerSpec, SamplerRefusal> {
     for (word, table) in s.iter().zip(UNMAPPED.iter()) {
         for &(mask, name) in *table {
-            if let Some(name) = unread_name(s, name).filter(|_| word & mask != 0) {
+            if let Some(name) = unread_name(s, name, uses).filter(|_| word & mask != 0) {
                 return refuse(BITS_UNMAPPED, name);
             }
         }
@@ -731,6 +747,33 @@ mod tests {
         assert_eq!(store.get(words, false).unwrap(), vk::Sampler::from_raw(7));
         // The same word with its trunc_coord bit set, as the game sent it, still refuses.
         assert_eq!(refusal(store.get(with(words, 0, words[0] | (1 << 27)), false)), (BITS_UNMAPPED, "trunc_coord"));
+    }
+
+    /// The title frame's point samplers (S1, S3) set trunc_coord. With the caller's proof that every use is a plain 2D
+    /// `image_sample*`, point xy filters take it as Vulkan NEAREST. Without the proof, or with bilinear / aniso xy
+    /// filters (S4, S2, S5), it still refuses by its own name.
+    #[test]
+    fn rres_sampler_trunc_coord_maps_only_for_point_filters_with_a_plain_2d_proof() {
+        let proof = SampleUses { plain_2d_only: true };
+        let (s1, s3) = ([0x0800_7000, 0x00ff_f000, 0x0500_0000, 0x4000_0000], [0x0800_7092, 0x00ff_f000, 0x0500_0000, 0x4000_0000]);
+        for words in [s1, s3] {
+            let spec = decode_for(words, false, CAPS, proof).unwrap();
+            assert_eq!((spec.mag_linear, spec.min_linear, spec.mip, spec.aniso_log2), (false, false, Mip::Point, 0));
+            assert_eq!(refusal(decode(words, false, CAPS)), (BITS_UNMAPPED, "trunc_coord"));
+            assert_eq!(refusal(decode_for(words, false, CAPS, SampleUses::default())), (BITS_UNMAPPED, "trunc_coord"));
+        }
+        let s4 = [0x0806_0000, 0x00ff_f000, 0x0650_0000, 0x4000_0000];
+        let s2 = [0x0800_7492, 0x00ff_f000, 0x0af0_0000, 0x4000_0000];
+        let s5 = [0x0800_7400, 0x00ff_f000, 0x0af0_0000, 0x4000_0000];
+        for words in [s4, s2, s5] {
+            assert_eq!(refusal(decode_for(words, false, CAPS, proof)), (BITS_UNMAPPED, "trunc_coord"));
+        }
+        // One linear xy filter is enough to refuse, whichever one it is.
+        for filters in [1 << 20, 1 << 22] {
+            assert_eq!(refusal(decode_for(with(s1, 2, s1[2] | filters), false, CAPS, proof)), (BITS_UNMAPPED, "trunc_coord"));
+        }
+        // `unread_fields` assumes no proof: it still lists trunc_coord for S1.
+        assert_eq!(unread_fields(s1).iter().map(|f| (f.word, f.name, f.bits)).collect::<Vec<_>>(), [(0, "trunc_coord", 1 << 27)]);
     }
 
     #[test]

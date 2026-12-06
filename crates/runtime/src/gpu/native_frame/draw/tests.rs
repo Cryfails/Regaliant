@@ -86,7 +86,7 @@ impl DrawDevice for FakeDev {
 struct FakeStages(Rc<RefCell<Option<Result<(StageIo, Option<StageIo>), &'static str>>>>, Rc<Cell<Instance>>);
 
 impl Stages for FakeStages {
-    fn prepare(&mut self, _regs: &Regs) -> Result<StagePair, &'static str> {
+    fn prepare(&mut self, _regs: &Regs, _mem: &StageMem<'_>) -> Result<StagePair, &'static str> {
         match self.0.borrow().clone().expect("a stage script") {
             Ok((vertex, pixel)) => Ok(StagePair { vertex, pixel, instance: self.1.get(), header: None, key: None, key_indirect: None }),
             Err(e) => Err(e),
@@ -221,12 +221,12 @@ impl seam::ImageStore for Imgs {
     fn refused_write(&mut self, base: u64) {
         self.writes.push(("refused", base));
     }
-    fn unproven_contents(&self, base: u64) -> Option<&'static str> {
-        self.unproven.iter().find(|(b, _)| *b == base).map(|(_, n)| *n)
+    fn unproven_contents(&self, base: u64, lo: u32, _hi: u32) -> Option<(&'static str, u32)> {
+        self.unproven.iter().find(|(b, _)| *b == base).map(|(_, n)| (*n, lo))
     }
     fn start_holes(&self, base: u64) -> Vec<Hole> {
         let area = Some(Area { surface: base, x: 0, y: 0, w: 3840, h: 2160 });
-        self.start.iter().filter(|(b, _)| *b == base).map(|(b, n)| Hole { name: n.to_string(), addr: *b, at: None, area }).collect()
+        self.start.iter().filter(|(b, _)| *b == base).map(|(b, n)| Hole { name: n.to_string(), addr: *b, at: None, area, detail: None }).collect()
     }
 }
 

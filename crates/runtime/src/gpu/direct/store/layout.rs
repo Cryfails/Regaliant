@@ -63,17 +63,28 @@ fn descriptor(kind: BindingKind, bindless: bool) -> Option<(vk::DescriptorType, 
 /// the push constants, and the descriptor bindings (the vertex stage's first, then the pixel
 /// stage's, each in the translation's order, with their stage flags).
 pub(super) fn layout(vs: &Translated, ps: Option<&Translated>, push: bool) -> (u32, bool, Vec<Binding>) {
+    layout_out((&vs.out, vs.spec.bindless), ps.map(|p| (&p.out, p.spec.bindless)), push)
+}
+
+/// `layout` over the translations' outputs alone (what the layout is made of), each with its `Spec::bindless`.
+pub(crate) fn layout_out(vs: (&tr::Output, bool), ps: Option<(&tr::Output, bool)>, push: bool) -> (u32, bool, Vec<Binding>) {
     let mut bindings = Vec::new();
     for (stage, flags) in [(Some(vs), vk::ShaderStageFlags::VERTEX), (ps, vk::ShaderStageFlags::FRAGMENT)] {
-        for b in stage.into_iter().flat_map(|t| &t.out.bindings) {
-            if let Some((kind, count)) = descriptor(b.kind, stage.is_some_and(|t| t.spec.bindless)) {
+        for b in stage.into_iter().flat_map(|(t, _)| &t.bindings) {
+            if let Some((kind, count)) = descriptor(b.kind, stage.is_some_and(|(_, bindless)| bindless)) {
                 bindings.push(Binding { slot: b.binding, kind: kind.as_raw() as u32, count, stages: flags.as_raw() });
             }
         }
     }
     let flags = if push { vk::DescriptorSetLayoutCreateFlags::PUSH_DESCRIPTOR_KHR.as_raw() } else { 0 };
-    let sgpr_pc = vs.out.sgpr_pc.is_some() || ps.is_some_and(|p| p.out.sgpr_pc.is_some());
+    let sgpr_pc = vs.0.sgpr_pc.is_some() || ps.is_some_and(|(p, _)| p.sgpr_pc.is_some());
     (flags, sgpr_pc, bindings)
+}
+
+/// The number of descriptors a stage's bindings take in a descriptor set (address-mode buffers take none): what a
+/// push layout is limited by.
+pub(crate) fn descriptor_total(out: &tr::Output, bindless: bool) -> u32 {
+    out.bindings.iter().filter_map(|b| descriptor(b.kind, bindless)).map(|(_, count)| count).sum()
 }
 
 /// The record's layout fields for a compute program: as `layout`, with the compute stage's flag

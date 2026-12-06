@@ -19,6 +19,7 @@
 //! `Host`.
 
 use super::effects::Host;
+use super::guest::{Guest, Why, covered};
 use super::regs::{Regs, Space};
 use ash::vk;
 use std::collections::{BTreeMap, HashMap};
@@ -63,9 +64,10 @@ pub mod refusal {
     /// Registered, but its code is not mapped.
     pub const PGM_UNREADABLE: &str = "cs_pgm_unreadable";
     pub const PGM_UNDECODABLE: &str = "cs_pgm_undecodable";
-    /// A dispatch on the graphics queue, whose program's result can depend on the order its waves run in (a memory
-    /// atomic that returns a value, a swap, compare-swap or float atomic, more than one kind of memory atomic, or
-    /// anything the decoder cannot classify). The graphics pipe ignores ORDER_MODE; the order it gives is unproven.
+    /// A dispatch on the graphics queue, whose program's result can depend on the order its waves run in (a 64-bit,
+    /// inc, dec, csub or float atomic, a global-data-share, GWS or ordered-count instruction, a scalar-memory atomic,
+    /// or anything the decoder cannot classify: `wave_order_can_matter`). The graphics pipe ignores ORDER_MODE; the
+    /// order it gives is unproven.
     pub const GFX_DISPATCH_ORDER_UNPROVEN: &str = "gfx_dispatch_order_unproven";
     pub const PGM_EMPTY: &str = "cs_pgm_empty";
     /// The registration changed twice while it was read.
@@ -83,7 +85,6 @@ pub mod refusal {
     pub const REGS_DIFFER_HEADER: &str = "cs_regs_differ_header";
     pub const USER_SGPR_OVER_16: &str = "user_sgpr_over_16";
     pub const DESC_BLOCK_GPU_WRITTEN: &str = "desc_block_gpu_written";
-    pub const HIZ_SOURCE_UNPROVEN: &str = "hiz_source_unproven";
     pub const BUFFER_UNRESOLVED: &str = "buffer_unresolved";
     pub const IMAGE_UNRESOLVED: &str = "image_unresolved";
     pub const SAMPLER_UNRESOLVED: &str = "sampler_unresolved";
@@ -150,14 +151,6 @@ pub fn readback_mark(hash: u64) -> Option<&'static str> {
     READBACK.iter().find(|r| r.1 == hash).map(|r| r.0)
 }
 
-/// P2 to P5 sample the Hi-Z pyramid (their resource 4), made by GPU work nobody has named (U2). Until a
-/// native producer is proven they refuse `hiz_source_unproven`.
-pub const HIZ_PROGRAMS: [&str; 4] = ["P2", "P3", "P4", "P5"];
-/// The Hi-Z image's resource index in P2 to P5 (m8/read-0x1008993700.md).
-pub const HIZ_RESOURCE: u32 = 4;
-/// Flips to true only when a native writer of the Hi-Z pyramid is proven (U2 named and native).
-pub const HIZ_PRODUCER_PROVEN: bool = false;
-
 // ---------------------------------------------------------------------------------------------
 // The content hash (ported from shaders.rs: hash_words, program_checked)
 // ---------------------------------------------------------------------------------------------
@@ -179,7 +172,7 @@ pub fn program_extent(code: &[u32]) -> Result<usize, &'static str> {
 
 /// The longest prefix of `[addr, addr + len)` the arena reads (a multiple of 4 bytes), or None when not even 4 bytes
 /// read. A read that works makes every shorter one work, so the length is found by halving.
-fn read_prefix(arena: &dyn Arena, addr: u64, len: u64) -> Option<Vec<u8>> {
+pub(super) fn read_prefix(arena: &dyn Arena, addr: u64, len: u64) -> Option<Vec<u8>> {
     let (mut ok, mut bad) = (0u64, len / 4);
     let mut best = Vec::new();
     while bad - ok > 1 {
@@ -771,12 +764,10 @@ impl ComputeConsumer {
         if user_sgprs > MAX_USER_SGPRS {
             return Err(Verdict::Skip(refusal::USER_SGPR_OVER_16));
         }
-        // The Hi-Z pyramid has no native writer: P2 to P5 refuse before any argument or resource is read.
-        if !HIZ_PRODUCER_PROVEN
-            && readback_mark(program).is_some_and(|m| HIZ_PROGRAMS.contains(&m))
-            && prog.bindings.iter().any(|b| b.res == HIZ_RESOURCE && b.kind == BindKind::Image)
-        {
-            return Err(Verdict::Skip(refusal::HIZ_SOURCE_UNPROVEN));
+        // This consumer keeps no record of what wrote an image: nothing proves its contents, so a dispatch with an image
+        // binding refuses before any argument or resource is read (the seam consumer's ledger is the proof).
+        if prog.bindings.iter().any(|b| b.kind == BindKind::Image) {
+            return Err(Verdict::Skip(hole::IMAGE_CONTENTS_UNPROVEN));
         }
         let groups = self.groups(d, local)?;
         let mut resolved = Vec::with_capacity(prog.bindings.len());
@@ -826,7 +817,7 @@ impl ComputeConsumer {
 use super::issue::arena::RangeSet;
 use super::issue::seam::{Arena, BufRef, Ctx, DispatchConsumer, Hole, Surface, Unrun, Use, hole};
 use crate::gpu::desc::{Tsharp, Vsharp};
-use rdna::analysis::{Plan, Prov, Ptr, ResKind};
+use rdna::analysis::{Plan, ResKind};
 use rdna::translate::{self as tr, ImageDim, NumClass, ResSpec};
 
 /// The layouts a dispatch's descriptors carry: the recorder's `image_use` moves an image to the layout of its
@@ -926,129 +917,6 @@ pub trait CsGpu {
     fn reset(&mut self);
 }
 
-/// Why a dispatch is skipped: the verdict's name, the hole's name, and the address the hole is about.
-#[derive(Clone, Debug)]
-pub(super) struct Why {
-    verdict: &'static str,
-    detail: Option<u32>,
-    pub(super) hole: String,
-    addr: Option<u64>,
-}
-
-impl Why {
-    fn new(name: &'static str) -> Why {
-        Why { verdict: name, detail: None, hole: name.to_string(), addr: None }
-    }
-
-    fn at(name: &'static str, addr: u64) -> Why {
-        Why { addr: Some(addr), ..Why::new(name) }
-    }
-
-    fn named(verdict: &'static str, hole: impl Into<String>, addr: u64) -> Why {
-        Why { verdict, detail: None, hole: hole.into(), addr: Some(addr) }
-    }
-
-    fn verdict(&self) -> Verdict {
-        match self.detail {
-            Some(d) => Verdict::SkipDetail(self.verdict, d),
-            None => Verdict::Skip(self.verdict),
-        }
-    }
-}
-
-/// Guest words as the walk may use them: not written by an earlier dispatch of the frame (the CPU does not
-/// know those bytes), and proven by the save.
-struct Guest<'a> {
-    arena: &'a dyn Arena,
-    written: &'a [GuestRange],
-    /// What dispatches wrote that the CPU view has not been given yet (read back by the walk when asked).
-    stale: &'a RangeSet,
-    /// What the walk skipped: a word a skipped command may have written is not the save's.
-    unrun: Option<&'a Unrun>,
-    /// Whether an unknown writer counts (a dispatch about to run: yes; naming what a skipped one would have written:
-    /// no, so that its own cause shows and one unknown does not make every later one).
-    blanket: bool,
-    /// The save tool's number of the submission the dispatch is in (`Arena::submission`), for the page versions the save
-    /// holds of a page the CPU rewrote between reads. None: the save gives no numbering.
-    sub: Option<u32>,
-}
-
-/// The save hole kind whose pages the save holds versions of (`cpuv-<i>.bin`).
-const REWROTE_KIND: &str = "cpu_rewrote_between_reads";
-
-fn overlaps(a: GuestRange, b: GuestRange) -> bool {
-    a.base < b.base + b.len && b.base < a.base + a.len
-}
-
-/// Whether `r` lies wholly inside what earlier dispatches wrote.
-fn covered(written: &[GuestRange], r: GuestRange) -> bool {
-    let mut spans: Vec<(u64, u64)> = written.iter().filter(|w| overlaps(**w, r)).map(|w| (w.base, w.base + w.len)).collect();
-    spans.sort_unstable();
-    let mut at = r.base;
-    for (lo, hi) in spans {
-        if lo > at {
-            break;
-        }
-        at = at.max(hi);
-    }
-    at >= r.base + r.len
-}
-
-impl Guest<'_> {
-    fn word(&self, addr: u64) -> Result<u32, Why> {
-        let r = GuestRange { base: addr, len: 4 };
-        if self.stale.overlaps(addr, addr + 4) {
-            return Err(Why::at(refusal::DESC_BLOCK_GPU_WRITTEN, addr));
-        }
-        // A word a skipped command may have written is not the save's.
-        if self.unrun.is_some_and(|u| if self.blanket { u.covers(r) } else { u.covers_known(r) }) {
-            return Err(Why::at(refusal::UNRUN_WRITER_READ, addr));
-        }
-        // A word a dispatch wrote and the walk read back is the device's, whatever the save says of the frame start.
-        if !covered(self.written, r) {
-            if let Some(kind) = self.arena.save_hole(r) {
-                // A page the CPU rewrote between reads: the save holds the version each submission sees. The word is
-                // that version's when no other hole names it (the kind is checked besides this one: any other one stays
-                // a refusal) and the save holds a version of the page for this submission.
-                if kind == REWROTE_KIND && self.arena.save_hole_besides(r, REWROTE_KIND).is_none() {
-                    if let Some(w) = self.sub.and_then(|s| self.arena.cpu_word(s, addr)) {
-                        return Ok(w);
-                    }
-                }
-                return Err(Why::named(refusal::DESC_NOT_PROVEN, kind, addr));
-            }
-        }
-        let mut b = [0u8; 4];
-        self.arena.read(r, &mut b).map_err(|n| Why::at(n, addr))?;
-        Ok(u32::from_le_bytes(b))
-    }
-
-    fn ptr(&self, p: &Ptr, user: &[u32], code_base: u64) -> Result<u64, Why> {
-        match p {
-            Ptr::User(i) => match (user.get(*i as usize), user.get(*i as usize + 1)) {
-                (Some(&lo), Some(&hi)) => Ok(lo as u64 | (hi as u64) << 32),
-                _ => Err(Why::new(refusal::DESC_UNRESOLVED)),
-            },
-            Ptr::Mem(inner, off) => {
-                let at = self.ptr(inner, user, code_base)? + *off as u64;
-                Ok(self.word(at)? as u64 | (self.word(at + 4)? as u64) << 32)
-            }
-            Ptr::Pc(o) => Ok(code_base + *o),
-        }
-    }
-
-    fn prov(&self, p: &Prov, user: &[u32], code_base: u64) -> Result<u32, Why> {
-        match p {
-            Prov::User(i) => user.get(*i as usize).copied().ok_or_else(|| Why::new(refusal::DESC_UNRESOLVED)),
-            Prov::Const(c) => Ok(*c),
-            Prov::Mem(ptr, off) => self.word(self.ptr(ptr, user, code_base)? + *off as u64),
-            Prov::PtrLo(ptr, b) => Ok((self.ptr(ptr, user, code_base)? + *b as u64) as u32),
-            Prov::PtrHi(ptr, b) => Ok(((self.ptr(ptr, user, code_base)? + *b as u64) >> 32) as u32),
-            Prov::Unknown | Prov::Table(..) => Err(Why::new(refusal::DESC_UNRESOLVED)),
-        }
-    }
-}
-
 /// The number class of a T# format (`NumClass`): integer formats by their number kind, every other one float.
 pub fn num_class(format: u16) -> NumClass {
     match rdna::format::gfx10(format).map(|f| f.num) {
@@ -1086,20 +954,45 @@ pub(super) struct Placed {
 
 enum Bound {
     Buffer { binding: u32, placed: Placed, stride: u32, limit: u32, written: bool },
-    Image { binding: u32, surface: Surface, written: bool },
+    Image { binding: u32, surface: Surface, written: bool, words: [u32; 8] },
     Sampler { binding: u32, sampler: vk::Sampler },
 }
 
-/// Whether the result of the program can depend on the order its waves run in. True for a memory atomic that returns
-/// a value (GLC = 1), a swap, compare-swap or float atomic, any atomic other than integer add, sub, min, max, and, or
-/// xor, more than one kind of memory atomic in the program (a kind is the operation, its signedness and its width),
-/// a global-data-share, GWS or ordered-count instruction, and any instruction of a memory encoding the decoder cannot
-/// name. The memory atomics are the buffer, global, flat and image ones; the local data share is the work-group's own.
-/// Integer add, sub, min, max, and, or and xor without a return value, all of one kind, give the same memory in any
-/// order. Only decoded words are read.
+/// Whether the result of the program can depend on the order its waves run in.
+///
+/// What a program does with atomics is the same set of results natively as on the console, so these do not count:
+/// a 32-bit integer atomic of a buffer or global instruction whose operation the translator maps (`atomic_op` in
+/// `rdna/src/translate/mem.rs`: swap, cmpswap, add, sub, smin, umin, smax, umax, and, or, xor), with or without a
+/// return value (GLC), and any mix of those kinds in one program.
+///
+/// AMD's RDNA2 ISA (`rdna2.txt`, the RDNA 2 instruction set architecture reference guide): the memory path has "a
+/// read/write cache with atomic units that lets each processing element complete unordered atomic accesses that return
+/// the initial value" (line 717); "For GLC == 1 Returns previous value in memory (before the atomic operation)" (lines
+/// 3522-3523); BUFFER_ATOMIC_ADD and GLOBAL_ATOMIC_ADD (32 bit) are "tmp = MEM[ADDR]; MEM[ADDR] += DATA; RETURN_DATA =
+/// tmp" (lines 12157-12160, 13464-13467), per lane. So the console promises no order of the returned values across
+/// lanes or waves, and a program is written for that.
+///
+/// Khronos' SPIR-V specification (`OpAtomicIAdd`, the instruction the translator emits for the add; `OpAtomicISub`,
+/// `OpAtomicExchange`, `OpAtomicCompareExchange`, `OpAtomicSMin` and the others are defined the same way): "Perform the
+/// following steps atomically with respect to any other atomic accesses within Memory to the same location: load
+/// through Pointer to get an Original Value, get a New Value by integer addition of Original Value and Value, and store
+/// the New Value back through Pointer. The instruction's result is the Original Value." The Vulkan specification
+/// (chapter Shaders, section Shader Execution): "The relative execution order of invocations of the same shader type is
+/// undefined. Shader invocations may complete in a different order than that in which the primitives they originated
+/// from were drawn or dispatched by the application." So the native result of such an atomic is the same set of
+/// original values the console gives, in an order neither promises.
+///
+/// Anything else can depend on the order, and counts here: `_x2` (64-bit) atomics (the translator has no mapping), inc,
+/// dec, csub, compare-swap of floats and every float atomic (no equal SPIR-V operation), a global-data-share, GWS or
+/// ordered-count instruction (the ISA defines the launch order for ordered count and ordered append: lines 703 and
+/// 11369), a scalar-memory atomic, an atomic of the flat or image encodings unless it returns nothing and the program
+/// has only one kind of them (the rule before this one), and any instruction of a memory encoding the decoder cannot
+/// name. The local data share is the work-group's own. Only decoded words are read.
 pub fn wave_order_can_matter(insts: &[rdna::Inst]) -> bool {
     use rdna::Enc;
-    let mut kind: Option<&str> = None;
+    // The kind (the operation) of the flat and image atomics, which keep the rule that did not look at the order of
+    // returns: no return value and one kind in the program.
+    let mut other_kind: Option<&str> = None;
     for i in insts {
         let memory = matches!(i.enc, Enc::Smem | Enc::Mubuf | Enc::Mtbuf | Enc::Mimg | Enc::Flat | Enc::Global | Enc::Scratch);
         let Some(name) = i.name() else {
@@ -1122,15 +1015,20 @@ pub fn wave_order_can_matter(insts: &[rdna::Inst]) -> bool {
         }
         // A scalar-memory atomic is not one of the four the rule names: not classified.
         let Some((_, op)) = name.split_once("_atomic_") else { return true };
-        if i.enc == Enc::Smem || i.glc() {
+        if i.enc == Enc::Smem || op.ends_with("_x2") {
             return true;
         }
-        let base = op.strip_suffix("_x2").unwrap_or(op);
-        if !matches!(base, "add" | "sub" | "smin" | "umin" | "smax" | "umax" | "and" | "or" | "xor") {
+        if matches!(i.enc, Enc::Mubuf | Enc::Global) {
+            if !matches!(op, "swap" | "cmpswap" | "add" | "sub" | "smin" | "umin" | "smax" | "umax" | "and" | "or" | "xor") {
+                return true;
+            }
+            continue;
+        }
+        if i.glc() || !matches!(op, "add" | "sub" | "smin" | "umin" | "smax" | "umax" | "and" | "or" | "xor") {
             return true;
         }
-        match kind {
-            None => kind = Some(op),
+        match other_kind {
+            None => other_kind = Some(op),
             Some(k) if k == op => {}
             Some(_) => return true,
         }
@@ -1147,6 +1045,8 @@ pub struct Analysed {
     pub plan: Plan,
     pub image_uses: Vec<super::issue::seam::ImageUses>,
     pub order_matters: bool,
+    /// What the program stores when it fills memory with its user data (`fillproof.rs`), or why it is not proven to.
+    pub fill: Result<super::fillproof::FillShape, &'static str>,
 }
 
 /// The consumer lane G adds to the M1 walk: one per frame replay, on the walk's thread.
@@ -1169,7 +1069,7 @@ pub struct SeamCompute {
 }
 
 /// Program words are read in these sizes, the smallest first: a program ends at its own s_endpgm.
-const CODE_READS: [u64; 5] = [512, 2048, 8192, 32768, 131072];
+pub(super) const CODE_READS: [u64; 5] = [512, 2048, 8192, 32768, 131072];
 
 impl SeamCompute {
     pub fn new(slots: Arc<dyn ComputeSlotSource>, gpu: Box<dyn CsGpu>) -> SeamCompute {
@@ -1236,7 +1136,8 @@ impl SeamCompute {
             }
             let order_matters = wave_order_can_matter(&insts);
             let image_uses = super::images::image_uses(&insts, &plan);
-            return Ok(Arc::new(Analysed { plan, image_uses, order_matters }));
+            let fill = super::fillproof::prove(&insts, user_sgprs as u16);
+            return Ok(Arc::new(Analysed { plan, image_uses, order_matters, fill }));
         }
         Err(if read_any { refusal::PGM_HASH_DIFFERS } else { refusal::PGM_UNREADABLE })
     }
@@ -1301,7 +1202,7 @@ impl SeamCompute {
         let analysed = self.plan(arena, program, code_base, user_sgprs)?;
         let plan = &analysed.plan;
         let user: Vec<u32> = (0..user_sgprs).map(|i| regs.get(Space::Sh, REG_USER_DATA + i)).collect();
-        let guest = Guest { arena, written: &self.written, stale: &self.stale, unrun, blanket: true, sub: arena.submission(at.queue, at.submit) };
+        let guest = Guest { arena, written: &self.written, stale: &self.stale, unrun, blanket: true, log: None, sub: arena.submission(at.queue, at.submit) };
         plan.resources.iter().map(|res| {
             if !matches!(res.kind, ResKind::Buffer | ResKind::Image) {
                 return Ok(None);
@@ -1361,12 +1262,6 @@ impl SeamCompute {
         if !prog.object.push {
             return Err(Why::named(refusal::BINDING_UNSUPPORTED, "set_not_push", at.packet));
         }
-        if !HIZ_PRODUCER_PROVEN
-            && readback_mark(program).is_some_and(|m| HIZ_PROGRAMS.contains(&m))
-            && prog.bindings.iter().any(|b| b.res == HIZ_RESOURCE && b.kind == BindKind::Image)
-        {
-            return Err(Why::new(refusal::HIZ_SOURCE_UNPROVEN));
-        }
 
         // The launch: direct groups, or the arguments. Arguments the device cannot use as they are (thread
         // dimensions, a start offset) are read as guest words: the CPU view, or what the walk read back of a
@@ -1374,6 +1269,7 @@ impl SeamCompute {
         let start = [regs.get(Space::Sh, REG_START_X), regs.get(Space::Sh, REG_START_X + 1), regs.get(Space::Sh, REG_START_X + 2)];
         let thread_dims = d.initiator & INITIATOR_USE_THREAD_DIMENSIONS != 0;
         let mut args: Option<BufRef> = None;
+        let mut whole_threads = true;
         let mut groups = match (d.groups, d.indirect) {
             (Some(g), None) => g,
             (None, Some(r)) => {
@@ -1383,7 +1279,7 @@ impl SeamCompute {
                     return Err(Why { detail: Some(cx.unrun.unknown().min(u64::from(u32::MAX)) as u32), ..Why::at(refusal::INDIRECT_ARGS_UNRUN_WRITER, r.base) });
                 }
                 if thread_dims || start != [0, 0, 0] {
-                    let g = Guest { arena: cx.io.arena, written: &self.written, stale: &self.stale, unrun: cx.unrun.book(), blanket: true, sub: cx.io.arena.submission(at.queue, at.submit) };
+                    let g = Guest { arena: cx.io.arena, written: &self.written, stale: &self.stale, unrun: cx.unrun.book(), blanket: true, log: None, sub: cx.io.arena.submission(at.queue, at.submit) };
                     [g.word(r.base)?, g.word(r.base + 4)?, g.word(r.base + 8)?]
                 } else {
                     args = Some(BufRef { len: 12, ..buf });
@@ -1395,6 +1291,7 @@ impl SeamCompute {
         if args.is_none() {
             if thread_dims {
                 for k in 0..3 {
+                    whole_threads &= groups[k] % local[k].max(1) == 0;
                     groups[k] = groups[k].div_ceil(local[k].max(1));
                 }
             }
@@ -1403,6 +1300,9 @@ impl SeamCompute {
                 return Ok(());
             }
         }
+        // The launch is whole groups from the origin (a fill proof needs it): no start offset, no arguments, and a
+        // thread count that is not rounded up to a group.
+        let whole_groups = start == [0, 0, 0] && args.is_none() && whole_threads;
 
         // The program's resources, as its own code names them.
         let code_base = program_address(regs);
@@ -1438,7 +1338,7 @@ impl SeamCompute {
             return Err(Why::new(refusal::SGPR_BLOCK_TOO_LARGE));
         }
         let user: Vec<u32> = (0..user_sgprs).map(|i| regs.get(Space::Sh, REG_USER_DATA + i)).collect();
-        let guest = Guest { arena: cx.io.arena, written: &self.written, stale: &self.stale, unrun: cx.unrun.book(), blanket: true, sub: cx.io.arena.submission(at.queue, at.submit) };
+        let guest = Guest { arena: cx.io.arena, written: &self.written, stale: &self.stale, unrun: cx.unrun.book(), blanket: true, log: None, sub: cx.io.arena.submission(at.queue, at.submit) };
 
         // The SGPR block: user data, scalar loads the CPU resolves, resource info, the program's address.
         let mut block = vec![0u32; (block_dwords as usize).next_multiple_of(4).max(tr::SGPR_DATA_USER as usize)];
@@ -1460,7 +1360,7 @@ impl SeamCompute {
         let mut bound: Vec<Bound> = Vec::with_capacity(plan.resources.len());
         // The first read of memory a skipped command may have written (named after the loop, so that the refusals
         // the resources have of their own keep their names).
-        let mut unrun_read: Option<(&'static str, u64)> = None;
+        let mut unrun_read: Option<(&'static str, u64, Option<u32>)> = None;
         for (i, res) in plan.resources.iter().enumerate() {
             let slot = slots.res.iter().find(|s| s.res as usize == i).ok_or(Why::new(refusal::SLOT_MISSING))?;
             if let Some(n) = slot.unsupported {
@@ -1488,12 +1388,13 @@ impl SeamCompute {
                     block[info + 2] = placed.range.len.min(u32::MAX as u64) as u32;
                     block[info + 3] = limit;
                     if res.read && placed.range.len > 0 && cx.unrun.covers(placed.range) {
-                        unrun_read.get_or_insert((refusal::UNRUN_WRITER_READ, base));
+                        // The detail is the first command that noted a write of the range (none: an unknown writer).
+                        unrun_read.get_or_insert((refusal::UNRUN_WRITER_READ, base, cx.unrun.writer(placed.range).map(|c| c.min(u64::from(u32::MAX - 1)) as u32)));
                     }
                     if !res.written && placed.range.len > 0 {
                         if let Some(kind) = cx.io.arena.save_hole(placed.range) {
                             if !covered(&self.written, placed.range) {
-                                notes.push(Hole { name: kind.to_string(), addr: base, at: Some(*at), area: None });
+                                notes.push(Hole { name: kind.to_string(), addr: base, at: Some(*at), area: None, detail: None });
                             }
                         }
                     }
@@ -1511,16 +1412,19 @@ impl SeamCompute {
                     // A texture a skipped buffer write may have overwritten (an image a skipped command would have
                     // written is the image store's: `read_before_write` by the surface's base).
                     if super::images::texture_bytes(&w).is_ok_and(|r| cx.unrun.covers_memory(r)) {
-                        unrun_read.get_or_insert((hole::READ_BEFORE_WRITE, t.base));
+                        unrun_read.get_or_insert((hole::READ_BEFORE_WRITE, t.base, None));
                     }
-                    // The image's own contents: nothing that ran wrote them and the save does not prove them (a replay's
-                    // record; a live engine runs every command and has none).
+                    // The image's own contents, level by level (the view's levels; a storage view is its base level only,
+                    // as the surface's view is): the save proves them, or a command that ran wrote them this frame with no
+                    // refused or skipped writer since (a replay's record; a live engine runs every command and has none).
+                    // A read of anything else is refused by name with the first level.
+                    let (lo, hi) = if res.written { (t.base_level, t.base_level) } else { (t.base_level, t.last_level) };
                     if res.read && cx.unrun.is_replay() {
-                        if let Some(name) = cx.images.unproven_contents(t.base) {
-                            unrun_read.get_or_insert((name, t.base));
+                        if let Some((name, level)) = cx.images.unproven_contents(t.base, lo, hi) {
+                            unrun_read.get_or_insert((name, t.base, Some(level)));
                         }
                     }
-                    bound.push(Bound::Image { binding: slot.binding, surface, written: res.written });
+                    bound.push(Bound::Image { binding: slot.binding, surface, written: res.written, words: w });
                 }
                 ResKind::Sampler => {
                     let s = [w[0], w[1], w[2], w[3]];
@@ -1539,8 +1443,8 @@ impl SeamCompute {
             // A command whose writes are not known precedes this one: nothing it reads is proven.
             return Err(Why { detail: Some(cx.unrun.unknown().min(u64::from(u32::MAX)) as u32), ..Why::new(refusal::UNRUN_WRITER_READ) });
         }
-        if let Some((name, addr)) = unrun_read {
-            return Err(Why::at(name, addr));
+        if let Some((name, addr, level)) = unrun_read {
+            return Err(Why { detail: level, ..Why::at(name, addr) });
         }
         // A program with a loop gets a slot of the frame's watchdog buffer, zeroed once at the frame's first use.
         let watchdog = match slots.watchdog {
@@ -1585,7 +1489,7 @@ impl SeamCompute {
                     offset: placed.offset,
                     range: if placed.buf.is_some() { placed.vk_range } else { vk::WHOLE_SIZE },
                 },
-                Bound::Image { binding, surface, written } => {
+                Bound::Image { binding, surface, written, .. } => {
                     let write = images.iter().any(|(s, w)| s.image == surface.image && *w);
                     if *written {
                         Desc::StorageImage { binding: *binding, view: surface.view }
@@ -1605,10 +1509,11 @@ impl SeamCompute {
             None => Launch::Direct(groups),
         };
         self.gpu.dispatch(cb, &prog.object, &descs, launch);
-        // Recorded: only now do the images it writes count as written.
+        // Recorded: only now do the images it writes count as written, level by level (the storage view's level). Every
+        // image it read had its contents proven above, so what it wrote rests on proven contents all the way down.
         for b in &bound {
-            if let Bound::Image { surface, written: true, .. } = b {
-                cx.images.mark_written(surface.base);
+            if let Bound::Image { written: true, words, surface, .. } = b {
+                cx.images.mark_written_levels(surface.base, Tsharp::decode(words).base_level, Tsharp::decode(words).base_level);
             }
         }
         for b in &bound {
@@ -1616,8 +1521,28 @@ impl SeamCompute {
                 if placed.range.len > 0 {
                     self.written.push(placed.range);
                     self.stale.add(placed.range.base, placed.range.base + placed.range.len);
+                    // A fill proven earlier no longer holds where this dispatch wrote.
+                    cx.images.memory_written(placed.range);
                 }
             }
+        }
+        // A dispatch the dataflow proves fills memory with one word of its user data: the surfaces that memory holds are
+        // that value (a clear), when the word is one repeated byte.
+        match &analysed.fill {
+            Ok(shape) if whole_groups => match super::fillproof::dispatch_fill(shape, &user, prog.rsrc2, groups, local, whole_groups) {
+                Ok(f) => {
+                    // A target that binds this memory as its DCC or HTILE may be cleared by the word (`metaclear.rs`); the
+                    // word need not be one repeated byte for that (an HTILE clear word is not).
+                    cx.images.meta_filled(f.range, f.word);
+                    match super::fillproof::uniform_byte(f.word) {
+                        Some(byte) => cx.images.memory_filled(&mut cx.io, f.range, byte),
+                        None => cx.images.note_fill(format!("fill {:#x}+{:#x} word {:#010x}: {}", f.range.base, f.range.len, f.word, super::images::name::FILL_VALUE_UNPROVEN)),
+                    }
+                }
+                Err(why) => cx.images.note_fill(format!("fill proof refused for cs {code_base:#x}: {why}")),
+            },
+            Ok(_) => cx.images.note_fill(format!("fill proof refused for cs {code_base:#x}: fill_launch_not_one_dimensional_whole_groups")),
+            Err(_) => {}
         }
         Ok(())
     }
@@ -1671,7 +1596,7 @@ impl SeamCompute {
         }
         let mut stores: Vec<Store> = Vec::new();
         {
-            let guest = Guest { arena: cx.io.arena, written: &self.written, stale: &self.stale, unrun: cx.unrun.book(), blanket: false, sub: cx.io.arena.submission(at.queue, at.submit) };
+            let guest = Guest { arena: cx.io.arena, written: &self.written, stale: &self.stale, unrun: cx.unrun.book(), blanket: false, log: None, sub: cx.io.arena.submission(at.queue, at.submit) };
             for res in plan.resources.iter().filter(|r| r.written) {
                 let mut w = [0u32; 8];
                 let mut unread: Option<&'static str> = None;
@@ -1707,7 +1632,8 @@ impl SeamCompute {
             match s {
                 Store::Buffer(r) => cx.unrun.note(r),
                 Store::Image(w) => {
-                    cx.images.refused_write(Tsharp::decode(&w).base);
+                    let t = Tsharp::decode(&w);
+                    cx.images.refused_write_levels(t.base, t.base_level, t.last_level);
                     match super::images::texture_write_bytes(&w) {
                         Ok(r) => cx.unrun.note_image(r),
                         Err(why) => {
@@ -1751,7 +1677,7 @@ impl DispatchConsumer for SeamCompute {
                 if self.ask_for(&why).is_some() {
                     return why.verdict();
                 }
-                cx.io.holes.hole(Hole { name: why.hole.clone(), addr: why.addr.unwrap_or(at.packet), at: Some(*at), area: None });
+                cx.io.holes.hole(Hole { name: why.hole.clone(), addr: why.addr.unwrap_or(at.packet), at: Some(*at), area: None, detail: why.detail });
                 // Nothing of it was recorded: what it would have written goes on the walk's book.
                 self.note_writes(at, program_address(regs), program, regs, cx);
                 why.verdict()
@@ -1782,7 +1708,7 @@ impl DispatchConsumer for SeamCompute {
         for (at, slot) in self.watchdog.iter().zip(bytes.chunks_exact(WATCHDOG_SLOT_BYTES as usize)) {
             let word = |i: usize| u32::from_le_bytes([slot[4 * i], slot[4 * i + 1], slot[4 * i + 2], slot[4 * i + 3]]);
             if word(0) != 0 {
-                cx.io.holes.hole(Hole { name: LOOP_WATCHDOG_STOPPED.to_string(), addr: word(1) as u64 | (word(2) as u64) << 32, at: Some(*at), area: None });
+                cx.io.holes.hole(Hole { name: LOOP_WATCHDOG_STOPPED.to_string(), addr: word(1) as u64 | (word(2) as u64) << 32, at: Some(*at), area: None, detail: None });
             }
         }
     }

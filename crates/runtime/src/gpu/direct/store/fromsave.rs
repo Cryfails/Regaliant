@@ -41,9 +41,46 @@ const RECT_LIST: u32 = 0x11;
 /// A stage of a draw: what the old core's preparation made, and where its shader object's header is
 /// (None: no header next to the code).
 pub(crate) struct Stage<'a> {
-    pub prepared: &'a Prepared,
+    pub prepared: &'a dyn StageView,
     pub header: Option<u64>,
 }
+
+/// What a stage's record needs of a prepared stage: its decoded code, its translation's spec and output, and the plan
+/// it was translated under. Implemented by the old core's `Prepared` (the store tool) and by the native lane's own
+/// stage decode (`native_frame::stagedecode`).
+pub(crate) trait StageView {
+    fn insts(&self) -> &[rdna::Inst];
+    fn code_hash(&self) -> u64;
+    fn spec(&self) -> &rdna::translate::Spec;
+    fn output(&self) -> &rdna::translate::Output;
+    fn plan(&self) -> &rdna::analysis::Plan;
+    /// The translation's own key (`Translated::key`): what the draw lane's key memo is made from.
+    fn translation_key(&self) -> u64;
+}
+
+impl StageView for Prepared {
+    fn insts(&self) -> &[rdna::Inst] {
+        &self.insts
+    }
+    fn code_hash(&self) -> u64 {
+        self.code_hash
+    }
+    fn spec(&self) -> &rdna::translate::Spec {
+        &self.tr.spec
+    }
+    fn output(&self) -> &rdna::translate::Output {
+        &self.tr.out
+    }
+    fn plan(&self) -> &rdna::analysis::Plan {
+        &self.tr.plan
+    }
+    fn translation_key(&self) -> u64 {
+        self.tr.key
+    }
+}
+
+/// Whether the stages' descriptors fit a push layout (the device's limit and the engine's switch).
+pub(crate) type PushFits = fn(&[&rdna::translate::Output]) -> bool;
 
 /// What `SavedInput::add` made of a draw's pair.
 #[derive(Clone, Debug)]
@@ -90,8 +127,8 @@ fn absent_header() -> Vec<u8> {
 
 fn stage_record(stage: &Stage, program_lo: u32) -> Result<(StageRecord, bool), &'static str> {
     let p = stage.prepared;
-    let code = capture::code_words(&p.insts, p.code_hash).ok_or("code_words_unread")?;
-    let spec = &p.tr.spec;
+    let code = capture::code_words(p.insts(), p.code_hash()).ok_or("code_words_unread")?;
+    let spec = p.spec();
     if spec.code_base != 0 {
         return Err("spec_code_base");
     }
@@ -102,11 +139,11 @@ fn stage_record(stage: &Stage, program_lo: u32) -> Result<(StageRecord, bool), &
     Ok((StageRecord {
         header,
         code,
-        code_hash: p.code_hash,
+        code_hash: p.code_hash(),
         spec: spec.to_words(),
-        spirv_hash: words_hash(&crate::gpu::spirv_code::module_code_for_objects(&p.tr.out.spirv)),
+        spirv_hash: words_hash(&crate::gpu::spirv_code::module_code_for_objects(&p.output().spirv)),
         original_modules: Vec::new(),
-        write_bits: Some(p.tr.plan.resources.iter().map(|resource| ResourceWriteBits {
+        write_bits: Some(p.plan().resources.iter().map(|resource| ResourceWriteBits {
             written: resource.written,
             global: match resource.kind {
                 ResKind::Buffer => Some(false),
@@ -241,11 +278,11 @@ impl SavedInput {
     /// stage names one (None: the plain form); the vertex stage must have been prepared in that form.
     /// Err: the pair has no native form the capture can carry, by name.
     pub(crate) fn add(&mut self, at: u64, prim: u32, vs: Stage, ps: Option<Stage>, ctx: &dyn Fn(u32) -> u32, instance_slot: Option<u8>) -> Result<Made, &'static str> {
-        self.add_with(crate::gpu::exec::push_fits, at, prim, vs, ps, ctx, instance_slot)
+        self.add_with(crate::gpu::exec::push_fits_out, at, prim, vs, ps, ctx, instance_slot)
     }
 
     /// `add`, with whether the stages' descriptors fit a push layout asked of `push_fits` (the device's limit).
-    fn add_with(&mut self, push_fits: fn(&[&Prepared]) -> bool, at: u64, prim: u32, vs: Stage, ps: Option<Stage>, ctx: &dyn Fn(u32) -> u32, instance_slot: Option<u8>) -> Result<Made, &'static str> {
+    fn add_with(&mut self, push_fits: PushFits, at: u64, prim: u32, vs: Stage, ps: Option<Stage>, ctx: &dyn Fn(u32) -> u32, instance_slot: Option<u8>) -> Result<Made, &'static str> {
         let (program, vs_header, ps_header, controls, push) = record_of(push_fits, prim, &vs, ps.as_ref(), ctx, instance_slot)?;
         let id = program.id();
         let family = Family(at, 0);
@@ -261,7 +298,7 @@ impl SavedInput {
             controls_from_registers: controls, built_id: None,
         };
         let (vs_mode, ps_mode, canonical, spec_differs, built_id) = self.modes.entry(id)
-            .or_insert_with(|| build_facts(&program, &vs.prepared.tr.spec, ps.as_ref().map(|ps| &ps.prepared.tr.spec))).clone();
+            .or_insert_with(|| build_facts(&program, vs.prepared.spec(), ps.as_ref().map(|ps| ps.prepared.spec()))).clone();
         let made = Made { vs_mode, ps_mode, canonical, spec_differs, built_id, ..made };
         self.programs.entry(id).or_insert(program);
         Ok(made)
@@ -326,15 +363,15 @@ impl SavedCompute {
 /// how many pixel input controls came from the draw's registers, and whether the descriptors fit a push layout.
 /// Nothing is kept here. Err: the draw has no native record, by name.
 fn record_of(
-    push_fits: fn(&[&Prepared]) -> bool, prim: u32, vs: &Stage, ps: Option<&Stage>, ctx: &dyn Fn(u32) -> u32, instance_slot: Option<u8>,
+    push_fits: PushFits, prim: u32, vs: &Stage, ps: Option<&Stage>, ctx: &dyn Fn(u32) -> u32, instance_slot: Option<u8>,
 ) -> Result<(Program, bool, bool, usize, bool), &'static str> {
     if prim & 0x3F == RECT_LIST {
         return Err("rect_list_gs");
     }
-    if vs.prepared.tr.spec.base_instance_sgpr != instance_slot.map(instance_sgpr) {
+    if vs.prepared.spec().base_instance_sgpr != instance_slot.map(instance_sgpr) {
         return Err("instance_form_differs");
     }
-    if ps.is_some_and(|ps| ps.prepared.tr.out.bary_gs.is_some()) {
+    if ps.is_some_and(|ps| ps.prepared.output().bary_gs.is_some()) {
         return Err("bary_gs");
     }
     let (vs_record, vs_header) = stage_record(vs, NGG_PGM_LO)?;
@@ -349,8 +386,8 @@ fn record_of(
     if let Some(record) = ps_record.as_mut().filter(|_| !vs_header && ps_header) {
         controls = controls_from_registers(record, ctx)?;
     }
-    let push = push_fits(&[vs.prepared].into_iter().chain(ps.map(|ps| ps.prepared)).collect::<Vec<_>>());
-    let (flags, sgpr_pc, bindings) = crate::gpu::exec::draw::a7_layout(&vs.prepared.tr.0, ps.map(|ps| &*ps.prepared.tr.0), push);
+    let push = push_fits(&[vs.prepared.output()].into_iter().chain(ps.map(|ps| ps.prepared.output())).collect::<Vec<_>>());
+    let (flags, sgpr_pc, bindings) = super::layout::layout_out((vs.prepared.output(), vs.prepared.spec().bindless), ps.map(|ps| (ps.prepared.output(), ps.prepared.spec().bindless)), push);
     let program = Program {
         vs: vs_record, ps: ps_record, push, sgpr_pc, flags, bindings,
         store_ids: NativeTags::from([NativeTag::Unformed(Unformed::SavedFrame)]),
@@ -365,11 +402,12 @@ fn record_of(
 /// with no record is `store_miss` (as in a store built from the saved frame), a record the build cannot make
 /// canonical is refused by the name `startup` gives it.
 pub(crate) fn shared_key(prim: u32, vs: Stage, ps: Option<Stage>, ctx: &dyn Fn(u32) -> u32, instance_slot: Option<u8>) -> Result<u64, &'static str> {
-    shared_key_with(crate::gpu::exec::push_fits, prim, &vs, ps.as_ref(), ctx, instance_slot)
+    shared_key_with(crate::gpu::exec::push_fits_out, prim, &vs, ps.as_ref(), ctx, instance_slot)
 }
 
-fn shared_key_with(
-    push_fits: fn(&[&Prepared]) -> bool, prim: u32, vs: &Stage, ps: Option<&Stage>, ctx: &dyn Fn(u32) -> u32, instance_slot: Option<u8>,
+/// `shared_key`, with whether the descriptors fit a push layout asked of `push_fits` (the native lane asks its own device).
+pub(crate) fn shared_key_with(
+    push_fits: PushFits, prim: u32, vs: &Stage, ps: Option<&Stage>, ctx: &dyn Fn(u32) -> u32, instance_slot: Option<u8>,
 ) -> Result<u64, &'static str> {
     let (program, ..) = record_of(push_fits, prim, vs, ps, ctx, instance_slot).map_err(|_| "store_miss")?;
     let canon = super::tool::canonical_program(program).map_err(|reason| {
@@ -408,7 +446,7 @@ mod tests {
     }
 
     /// Without a device there is no push-descriptor limit: the descriptors do not fit.
-    const NO_PUSH: fn(&[&Prepared]) -> bool = |_| false;
+    const NO_PUSH: PushFits = |_| false;
 
     /// A vertex stage that is only `s_endpgm`, translated in the plain form or with the start instance in user
     /// SGPR `base` (what `shaders::with_base_instance` makes of a real draw's stage).

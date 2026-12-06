@@ -191,6 +191,9 @@ impl Plan {
 #[derive(Clone)]
 struct State {
     s: Vec<Prov>,
+    /// The values a scalar register can hold, as an unsigned interval `(lowest, highest)`, where it is not a `Const`: the
+    /// counter of a loop whose compare against a constant bounds it (see `refine_edge`). None: any value.
+    rng: Vec<Option<(u32, u32)>>,
     /// SGPR values spilled into VGPR lanes (v_writelane with constant lanes).
     lanes: Vec<((u16, u32), Prov)>,
     /// EXEC and compare masks and the value ranges of VGPRs per lane set (see `Lanes`).
@@ -199,8 +202,35 @@ struct State {
 
 impl State {
     /// Merges another path's state into this one; returns whether it changed.
-    fn merge(&mut self, o: &State) -> bool {
+    fn merge(&mut self, o: &State, widen: bool, bounds: Option<&[u32]>) -> bool {
         let mut changed = false;
+        // The interval of each register on either path (a `Const` is the interval of its one value); `widen` gives it up
+        // (a loop whose entry keeps changing). At a loop head (`bounds` given) an end that moves out jumps to the next
+        // constant the program compares against (sorted) or the end of the range, so a counter does not creep one step a
+        // visit; the entry states stay a fixpoint of the transfer, so any such jump only costs precision.
+        for r in 0..self.rng.len() {
+            let hull = match (self.range(r as u16), o.range(r as u16)) {
+                (Some((a, b)), Some((c, d))) if !widen => {
+                    let (mut lo, mut hi) = (a.min(c), b.max(d));
+                    if let Some(bounds) = bounds {
+                        if hi > b {
+                            hi = bounds.iter().copied().find(|t| *t >= hi).unwrap_or(u32::MAX);
+                        }
+                        if lo < a {
+                            lo = 0;
+                        }
+                    }
+                    Some((lo, hi))
+                }
+                _ => None,
+            };
+            // A register still the same `Const` on both paths keeps no interval of its own.
+            let hull = if self.s[r] == o.s[r] && matches!(self.s[r], Prov::Const(_)) { None } else { hull };
+            if self.rng[r] != hull {
+                self.rng[r] = hull;
+                changed = true;
+            }
+        }
         for (a, b) in self.s.iter_mut().zip(o.s.iter()) {
             if a != b && *a != Prov::Unknown {
                 *a = Prov::Unknown;
@@ -211,6 +241,13 @@ impl State {
         self.lanes.retain(|(k, v)| o.lanes.iter().any(|(k2, v2)| k2 == k && v2 == v));
         let lm = self.lm.merge(&o.lm);
         changed || self.lanes.len() != before || lm
+    }
+    /// The interval of values scalar register `r` holds: a `Const`'s value, or what `rng` proves.
+    fn range(&self, r: u16) -> Option<(u32, u32)> {
+        match self.s.get(r as usize)? {
+            Prov::Const(c) => Some((*c, *c)),
+            _ => self.rng[r as usize],
+        }
     }
     fn get(&self, r: u16) -> Prov {
         match r {
@@ -224,6 +261,14 @@ impl State {
     fn set(&mut self, r: u16, p: Prov) {
         if (r as usize) < self.s.len() && r != crate::OP_NULL {
             self.s[r as usize] = p;
+            self.rng[r as usize] = None;
+        }
+    }
+    /// Scalar register `r` holds an unknown value inside `lo..=hi` (unsigned).
+    fn set_range(&mut self, r: u16, lo: u32, hi: u32) {
+        self.set(r, Prov::Unknown);
+        if (r as usize) < self.s.len() && r != crate::OP_NULL {
+            self.rng[r as usize] = Some((lo, hi));
         }
     }
     /// Interprets SGPR pair `r` as a pointer.
@@ -904,7 +949,7 @@ fn data_only_loads(plan: &Plan) -> Vec<bool> {
 /// The analysis proper; s_load instructions at the pcs in `force` are read
 /// at run time through a binding of their base (see `analyze_opts`).
 fn run(code: &[Inst], user_sgprs: u16, user_base: u16, force: &HashSet<u32>) -> Plan {
-    let mut init = State { s: vec![Prov::Unknown; 128], lanes: Vec::new(), lm: Lanes::new() };
+    let mut init = State { s: vec![Prov::Unknown; 128], rng: vec![None; 128], lanes: Vec::new(), lm: Lanes::new() };
     for i in 0..user_sgprs.min(32) {
         if let Some(s) = init.s.get_mut((user_base + i) as usize) {
             *s = Prov::User(i);
@@ -957,6 +1002,25 @@ fn run(code: &[Inst], user_sgprs: u16, user_base: u16, force: &HashSet<u32>) -> 
             v
         })
         .collect();
+    // The constants a scalar compare of the program holds a register against (and one more): where a growing interval
+    // end stops first (`State::merge`).
+    let mut bounds: Vec<u32> = code
+        .iter()
+        .filter(|i| i.enc == Enc::Sopc)
+        .flat_map(|i| [i.ssrc0(), i.ssrc1()].into_iter().filter_map(|op| const_operand(i, op)))
+        .flat_map(|c| [c, c.saturating_add(1)])
+        .collect();
+    bounds.sort_unstable();
+    bounds.dedup();
+    // The loop heads: blocks a block at or after them in the code branches back to.
+    let mut head = vec![false; starts.len()];
+    for (b, ss) in succ.iter().enumerate() {
+        for &sb in ss {
+            if sb <= b {
+                head[sb] = true;
+            }
+        }
+    }
     // Fixpoint over block entry states (records are discarded here).
     let mut entry: Vec<Option<State>> = vec![None; starts.len()];
     entry[0] = Some(init);
@@ -989,6 +1053,15 @@ fn run(code: &[Inst], user_sgprs: u16, user_base: u16, force: &HashSet<u32>) -> 
             if let Some(e) = &mut edge {
                 e.lm.exec_is_zero();
             }
+            // A branch on the SCC of the compare just before it: the edge's state holds what the compare says on that edge.
+            if target != fall && end(b) - starts[b] >= 2 {
+                if let Some(taken) = scc_branch_taken(last) {
+                    let holds = if target == Some(sb) { taken } else { !taken };
+                    let mut e = edge.take().unwrap_or_else(|| st.clone());
+                    refine_edge(&mut e, &code[end(b) - 2], holds);
+                    edge = Some(e);
+                }
+            }
             let es = edge.as_ref().unwrap_or(&st);
             let changed = match &mut entry[sb] {
                 None => {
@@ -998,14 +1071,15 @@ fn run(code: &[Inst], user_sgprs: u16, user_base: u16, force: &HashSet<u32>) -> 
                 Some(old) if visits[sb] > MAX_VISITS => {
                     let mut e2 = es.clone();
                     e2.lm.pieces.clear();
-                    old.merge(&e2)
+                    old.merge(&e2, true, None)
                 }
                 Some(old) => {
-                    let changed = old.merge(es);
+                    let changed = old.merge(es, false, head[sb].then_some(&bounds[..]));
                     if changed {
                         visits[sb] += 1;
                         if visits[sb] > MAX_VISITS {
                             old.lm.pieces.clear();
+                            old.rng.fill(None);
                         }
                     }
                     changed
@@ -1041,6 +1115,90 @@ fn run(code: &[Inst], user_sgprs: u16, user_base: u16, force: &HashSet<u32>) -> 
     plan
 }
 
+/// Whether the branch `ins` is taken when the SCC is 1 (`Some(true)`, s_cbranch_scc1) or 0 (`Some(false)`, s_cbranch_scc0);
+/// None for any other instruction (RDNA2 ISA, SOPP: S_CBRANCH_SCC0 branches if SCC == 0, S_CBRANCH_SCC1 if SCC == 1).
+fn scc_branch_taken(ins: &Inst) -> Option<bool> {
+    match ins.name() {
+        Some("s_cbranch_scc1") => Some(true),
+        Some("s_cbranch_scc0") => Some(false),
+        _ => None,
+    }
+}
+
+/// The value of an inline-constant or literal operand of `ins` (RDNA2 ISA, operand encoding: 128 is 0, 129 to 192 are 1 to
+/// 64, 193 to 208 are -1 to -16, 255 is the literal dword that follows).
+fn const_operand(ins: &Inst, op: u16) -> Option<u32> {
+    match op {
+        128 => Some(0),
+        129..=192 => Some((op - 128) as u32),
+        193..=208 => Some((-((op - 192) as i32)) as u32),
+        o if o == crate::OP_LITERAL => ins.lit,
+        _ => None,
+    }
+}
+
+/// The interval an operand of `ins` holds: a constant (inline or literal) or a scalar register's proven interval.
+fn operand_range(st: &State, ins: &Inst, op: u16) -> Option<(u32, u32)> {
+    match src_operand(st, ins, op) {
+        Prov::Const(c) => Some((c, c)),
+        _ if op < 128 => st.range(op),
+        _ => None,
+    }
+}
+
+/// On an edge where the scalar compare `cmp` (SCC = S0 rel S1; RDNA2 ISA, SOPC: S_CMP_LT_I32 is SCC = (S0.i < S1.i), and
+/// the same for GT, LE, GE and the U32 forms) came out `holds`: the interval of the scalar register it compares against a
+/// constant is cut to what that says. Signed compares only where both sides are below 2^31, where signed and unsigned
+/// order agree. Anything else is left as it was (a wider interval is always true).
+fn refine_edge(st: &mut State, cmp: &Inst, holds: bool) {
+    if cmp.enc != Enc::Sopc {
+        return;
+    }
+    let (rel, signed) = match cmp.base_name().unwrap_or("") {
+        "s_cmp_lt_i32" => ('<', true),
+        "s_cmp_le_i32" => ('l', true),
+        "s_cmp_gt_i32" => ('>', true),
+        "s_cmp_ge_i32" => ('g', true),
+        "s_cmp_lt_u32" => ('<', false),
+        "s_cmp_le_u32" => ('l', false),
+        "s_cmp_gt_u32" => ('>', false),
+        "s_cmp_ge_u32" => ('g', false),
+        _ => return,
+    };
+    let (a, b) = (cmp.ssrc0(), cmp.ssrc1());
+    // `reg rel c`: the register on the left (the relation turned over when it is the second operand).
+    let (reg, c, rel) = match (src_operand(st, cmp, a), src_operand(st, cmp, b)) {
+        (_, Prov::Const(c)) if a < 128 => (a, c, rel),
+        (Prov::Const(c), _) if b < 128 => (b, c, match rel { '<' => '>', 'l' => 'g', '>' => '<', _ => 'l' }),
+        _ => return,
+    };
+    // The register's own interval; a register that is itself a constant has nothing to narrow.
+    if matches!(st.s[reg as usize], Prov::Const(_)) {
+        return;
+    }
+    let Some((lo, hi)) = st.rng[reg as usize] else { return };
+    if signed && (hi > i32::MAX as u32 || c > i32::MAX as u32) {
+        return;
+    }
+    // The relation that holds on this edge.
+    let rel = if holds {
+        rel
+    } else {
+        match rel { '<' => 'g', 'l' => '>', '>' => 'l', _ => '<' }
+    };
+    let (lo, hi) = match rel {
+        '<' if c > 0 => (lo, hi.min(c - 1)),
+        'l' => (lo, hi.min(c)),
+        '>' if c < u32::MAX => (lo.max(c + 1), hi),
+        'g' => (lo.max(c), hi),
+        _ => return,
+    };
+    // No value fits: the edge cannot be taken; the interval is left as it was.
+    if lo <= hi {
+        st.rng[reg as usize] = Some((lo, hi));
+    }
+}
+
 /// Transfer function of one instruction (records resources/loads in `plan`).
 fn step(st: &mut State, ins: &Inst, plan: &mut Plan, force: &HashSet<u32>) {
     // What a global load can reach is read before the instruction's own result
@@ -1070,7 +1228,15 @@ fn step(st: &mut State, ins: &Inst, plan: &mut Plan, force: &HashSet<u32>) {
                     st.set(d, Prov::PtrLo(Ptr::Pc(pc), 0));
                     st.set(d + 1, Prov::PtrHi(Ptr::Pc(pc), 0));
                 }
-                "s_mov_b32" => st.set(d, src_operand(st, ins, s)),
+                "s_mov_b32" => {
+                    let range = operand_range(st, ins, s);
+                    st.set(d, src_operand(st, ins, s));
+                    if let (Some((lo, hi)), true) = (range, d < 128 && d != crate::OP_NULL) {
+                        if !matches!(st.s[d as usize], Prov::Const(_)) {
+                            st.rng[d as usize] = Some((lo, hi));
+                        }
+                    }
+                }
                 "s_not_b32" => {
                     let v = match src_operand(st, ins, s) {
                         Prov::Const(x) => Prov::Const(!x),
@@ -1152,7 +1318,28 @@ fn step(st: &mut State, ins: &Inst, plan: &mut Plan, force: &HashSet<u32>) {
                 ("s_and_b32", Prov::PtrHi(p, bias), Prov::Const(0xFFFF)) => Prov::PtrHi(p.clone(), *bias),
                 _ => Prov::Unknown,
             };
+            // What a 32-bit add or add of a shifted value can hold, from the intervals of its operands (no wrap past 2^32:
+            // RDNA2 ISA, SOP2: S_ADD_U32 D = S0 + S1, S_LSHL4_ADD_U32 D = (S0 << 4) + S1, the same for shifts 1 to 3).
+            let (ra, rb) = (operand_range(st, ins, ins.ssrc0()), operand_range(st, ins, ins.ssrc1()));
+            let shift = match name {
+                "s_add_u32" | "s_add_i32" => Some(0),
+                "s_lshl1_add_u32" => Some(1),
+                "s_lshl2_add_u32" => Some(2),
+                "s_lshl3_add_u32" => Some(3),
+                "s_lshl4_add_u32" => Some(4),
+                _ => None,
+            };
+            let range = match (shift, ra, rb) {
+                (Some(k), Some((al, ah)), Some((bl, bh))) if result == Prov::Unknown && (ah as u64) << k <= u32::MAX as u64 => {
+                    let (lo, hi) = (((al as u64) << k) + bl as u64, ((ah as u64) << k) + bh as u64);
+                    (hi <= u32::MAX as u64).then_some((lo as u32, hi as u32))
+                }
+                _ => None,
+            };
             st.set(d, result);
+            if let (Some((lo, hi)), true) = (range, !writes_pair(name)) {
+                st.set_range(d, lo, hi);
+            }
             if writes_pair(name) {
                 st.set(d + 1, Prov::Unknown);
             }
@@ -1213,7 +1400,16 @@ fn step(st: &mut State, ins: &Inst, plan: &mut Plan, force: &HashSet<u32>) {
                         // base is bound as a buffer and read at run time.
                         let dwords = vec![Prov::PtrLo(p.clone(), bias), Prov::PtrHi(p.clone(), bias)];
                         let extent = off.map(|o| o.saturating_add(4 * n));
-                        let r = plan.resource(Resource { kind: ResKind::Global, dwords, written: false, read: true, formatted: false, atomic: false, table: None, extent, proven_extent: extent });
+                        // An offset register whose value is inside an interval (a loop counter bounded by a constant compare)
+                        // reaches at most the immediate offset plus the interval's highest value plus what the load reads
+                        // (SOFFSET is an unsigned byte offset and OFFSET a signed one: RDNA2 ISA, SMEM). The old core's
+                        // `extent` stays what it was.
+                        let proven = extent.or_else(|| {
+                            let imm = u32::try_from(ins.smem_offset()).ok()?;
+                            let (_, hi) = st.range(soff).filter(|_| soff != crate::OP_NULL && soff < 128)?;
+                            imm.checked_add(hi)?.checked_add(4 * n)
+                        });
+                        let r = plan.resource(Resource { kind: ResKind::Global, dwords, written: false, read: true, formatted: false, atomic: false, table: None, extent, proven_extent: proven });
                         plan.inst_res.insert(ins.pc, (r, None));
                         if n == 8 && off.is_none() {
                             // A T#-sized load at a run-time offset (the title's
@@ -1287,6 +1483,11 @@ fn step(st: &mut State, ins: &Inst, plan: &mut Plan, force: &HashSet<u32>) {
             plan.inst_res.insert(ins.pc, (img, samp));
         }
         Enc::Vop1 if name == "v_readfirstlane_b32" => st.set(ins.vdst(), Prov::Unknown),
+        // A carry out of a VOP2 add or subtract is written to VCC: no interval is kept for it.
+        Enc::Vop2 if name.contains("_co_") => {
+            st.rng[crate::OP_VCC_LO as usize] = None;
+            st.rng[crate::OP_VCC_LO as usize + 1] = None;
+        }
         Enc::Vop3 => {
             if crate::vop3_kind(ins.op) == crate::Vop3Kind::FromVopc {
                 // Compare result: SGPR pair in the VDST field (gfx10 v_cmpx:
@@ -1442,5 +1643,36 @@ mod tests {
         // No store at all.
         let code = crate::decode_program(&[end]).unwrap();
         assert_eq!((unbounded_store(&code), has_store(&code)), (None, false));
+    }
+
+    /// A counted loop over a constant table: `s_mov_b32 s26, 0; loop: s_cmp_lt_i32 s26, <bound>; s_cbranch_scc0 exit;
+    /// s_lshl4_add_u32 vcc_lo, s26, 32; s_load_dwordx4 s[16:19], s[0:1], 0x0 + vcc_lo; s_add_i32 s26, s26, 1; s_branch loop`.
+    fn counted_loop(bound_word: u32) -> Plan {
+        let words = [0xBE9A0380, bound_word, 0xBF840005, 0x98EAA01A, 0xF4080400, 0xD4000000, 0x811A811A, 0xBF82FFF9, 0xBF810000];
+        let code = crate::decode_program(&words).unwrap();
+        let names: Vec<_> = code.iter().map(|i| i.name().unwrap_or("")).collect();
+        assert_eq!(names, ["s_mov_b32", "s_cmp_lt_i32", "s_cbranch_scc0", "s_lshl4_add_u32", "s_load_dwordx4", "s_add_i32", "s_branch", "s_endpgm"]);
+        analyze(&code, 2, 0)
+    }
+
+    /// The loop bounded by a constant compare reaches `32 + 16 * 48 + 16` bytes of its base; the old core's extent is none.
+    #[test]
+    fn scalar_loop_counter_bounds_the_offset_of_an_s_load() {
+        // s_cmp_lt_i32 s26, 49
+        let plan = counted_loop(0xBF04B11A);
+        let g: Vec<_> = plan.resources.iter().filter(|r| r.kind == ResKind::Global).collect();
+        assert_eq!(g.len(), 1);
+        assert_eq!(g[0].proven_extent, Some(816));
+        assert_eq!(g[0].extent, None);
+    }
+
+    /// Must change nothing: the same loop bounded by a register (no constant to cut the counter by) proves no extent.
+    #[test]
+    fn scalar_loop_bounded_by_a_register_proves_no_extent() {
+        // s_cmp_lt_i32 s26, s27
+        let plan = counted_loop(0xBF041B1A);
+        let g: Vec<_> = plan.resources.iter().filter(|r| r.kind == ResKind::Global).collect();
+        assert_eq!(g.len(), 1);
+        assert_eq!((g[0].proven_extent, g[0].extent), (None, None));
     }
 }

@@ -180,6 +180,9 @@ fn stage_diff(what: &str, old_io: &StageIo, old: &Prepared, new_io: &StageIo, ne
 }
 
 impl Stages for CompareStages {
+    fn last_refusal(&self) -> Option<&'static str> {
+        self.native.last_error
+    }
     fn prepare(&mut self, regs: &Regs, mem: &StageMem<'_>) -> Result<StagePair, &'static str> {
         self.draws += 1;
         let t0 = Instant::now();

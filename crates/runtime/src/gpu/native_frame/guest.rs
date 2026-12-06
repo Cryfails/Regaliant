@@ -98,6 +98,8 @@ impl Guest<'_> {
                 // a refusal) and the save holds a version of the page for this submission.
                 if kind == REWROTE_KIND && self.arena.save_hole_besides(r, REWROTE_KIND).is_none() {
                     if let Some(w) = self.sub.and_then(|s| self.arena.cpu_word(s, addr)) {
+                        // A draw's read is logged as any other: the lane checks it against the skipped writers.
+                        self.log_read(addr);
                         return Ok(w);
                     }
                 }
@@ -106,6 +108,11 @@ impl Guest<'_> {
         }
         let mut b = [0u8; 4];
         self.arena.read(r, &mut b).map_err(|n| Why::at(n, addr))?;
+        self.log_read(addr);
+        Ok(u32::from_le_bytes(b))
+    }
+
+    fn log_read(&self, addr: u64) {
         if let Some(log) = self.log {
             let mut log = log.borrow_mut();
             match log.last_mut() {
@@ -113,7 +120,6 @@ impl Guest<'_> {
                 _ => log.push((addr, 4)),
             }
         }
-        Ok(u32::from_le_bytes(b))
     }
 
     pub(super) fn ptr(&self, p: &Ptr, user: &[u32], code_base: u64) -> Result<u64, Why> {

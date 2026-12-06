@@ -58,6 +58,48 @@ fn main() {
         println!("no program {h:016x}");
         return;
     }
+    // `native-survey <game> --r128`: the image instructions with the R128 bit (bit 15 of their
+    // first word: a four-word T#) by dimension, and the first programs with them (the rainbow
+    // fault's odd T#s, NATIVE-FINDINGS.md 2026-12-06).
+    if std::env::args().any(|a| a == "--r128") {
+        let mut seen = std::collections::HashSet::new();
+        let (mut progs, mut with, mut all, mut r128) = (0u64, 0u64, 0u64, 0u64);
+        let (mut by_dim, mut by_dim_all) = ([0u64; 8], [0u64; 8]);
+        let mut shown = 0;
+        for b in &bundles {
+            for p in &b.programs {
+                let Some(o) = native::shaderlib::Object::parse(&p.object) else { continue };
+                let start = o.program_offset().unwrap_or(0) as usize / 4;
+                let code = p.code.get(start..).unwrap_or(&[]);
+                let Ok(insts) = rdna::decode_program(code) else { continue };
+                let end = insts.last().map(|l| (l.pc / 4 + l.len as u32) as usize).unwrap_or(0).min(code.len());
+                let h = native::shaderlib::hash_words(&code[..end]);
+                if !seen.insert((h, o.kind().name())) {
+                    continue;
+                }
+                progs += 1;
+                let mut n = 0;
+                for i in insts.iter().filter(|i| i.enc == rdna::Enc::Mimg) {
+                    all += 1;
+                    by_dim_all[i.mimg_dim() as usize & 7] += 1;
+                    if (i.w0 >> 15) & 1 != 0 {
+                        r128 += 1;
+                        n += 1;
+                        by_dim[i.mimg_dim() as usize & 7] += 1;
+                    }
+                }
+                if n > 0 {
+                    with += 1;
+                    if shown < 12 {
+                        shown += 1;
+                        println!("{h:016x} {}: {n} image instructions with R128", o.kind().name());
+                    }
+                }
+            }
+        }
+        println!("{progs} programs, {with} with R128 image instructions; image instructions {all}, {r128} with R128; by dim (1D 2D 3D cube 1D-array 2D-array MSAA MSAA-array) all {by_dim_all:?}, R128 {by_dim:?}");
+        return;
+    }
     // `native-survey <game> --unsampled`: by kind, the programs with images no instruction samples
     // (no image_sample, image_gather4 or image_get_lod), which a view's class could reach at run
     // time (NATIVE-DESIGN.md 9).

@@ -2427,7 +2427,7 @@ fn a_command_blocked_by_an_unrun_writer_that_also_misses_the_store_lists_both_re
 /// A buffer store of a refused stage's code: V# words given as constants (base 0x100100, stride 4, 16 records).
 fn code_buffer_store() -> CodeStore {
     use rdna::analysis::{Prov, ResKind};
-    CodeStore { kind: ResKind::Buffer, dwords: vec![Prov::Const(0x10_0100), Prov::Const(4 << 16), Prov::Const(16), Prov::Const(0)], user: [0; 32], code_base: 0 }
+    CodeStore { kind: ResKind::Buffer, proven_extent: None, dwords: vec![Prov::Const(0x10_0100), Prov::Const(4 << 16), Prov::Const(16), Prov::Const(0)], user: [0; 32], code_base: 0 }
 }
 
 #[test]
@@ -2461,7 +2461,7 @@ fn a_skipped_draw_whose_stages_did_not_prepare_is_bounded_by_what_its_code_write
     let mut r = refused();
     r.auto(&regs);
     assert_eq!(r.unrun.unknown, 1, "{:?}", r.unrun.why);
-    let pointer = CodeStore { kind: rdna::analysis::ResKind::Global, dwords: vec![rdna::analysis::Prov::Const(0x1000), rdna::analysis::Prov::Const(0)], user: [0; 32], code_base: 0 };
+    let pointer = CodeStore { kind: rdna::analysis::ResKind::Global, proven_extent: None, dwords: vec![rdna::analysis::Prov::Const(0x1000), rdna::analysis::Prov::Const(0)], user: [0; 32], code_base: 0 };
     CODE_ONLY.with(|c| *c.borrow_mut() = Some(Ok(vec![pointer])));
     let mut r = refused();
     r.auto(&regs);

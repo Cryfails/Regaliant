@@ -844,12 +844,9 @@ pub const LAYOUT_WRITE: vk::ImageLayout = vk::ImageLayout::GENERAL;
 /// An unbounded base pointer is bound as far as the arena holds bytes behind it, at most this many.
 pub const UNBOUNDED_MAX: u64 = 256 << 20;
 
-/// The bytes of a global base the dispatch binds: what the old core's analysis sized it by (`extent`), else what the
-/// program's own scalar loads prove it reaches (`proven_extent`: a loop counter bounded by the program's compares, see
-/// `rdna::analysis`), else None (bound as far as the arena goes, `UNBOUNDED_MAX`). A base the program also reaches any other
-/// way has neither (the analysis keeps an extent for a base only while every access of it has one).
+/// The span from the global base that contains every access of it.
 pub(super) fn global_extent(res: &rdna::analysis::Resource) -> Option<u64> {
-    res.extent.or(res.proven_extent).map(u64::from)
+    res.proven_extent.map(u64::from)
 }
 /// The most ranges a consumer asks the walk to read back for one dispatch.
 pub const MAX_ASKS: usize = 16;
@@ -1454,6 +1451,10 @@ impl SeamCompute {
                     } else {
                         (w[0] as u64 | (w[1] as u64) << 32, global_extent(res), 0, u32::MAX)
                     };
+                    if size.is_none() && !run_all {
+                        let name = if res.kind == ResKind::Global { super::draw::refusal::BUFFER_UNBOUNDED_GLOBAL } else { super::draw::refusal::BUFFER_UNBOUNDED };
+                        return Err(Why::at(name, base));
+                    }
                     let placed = self.place(cx.io.arena, base, size)?;
                     let info = ri + tr::RES_INFO_DWORDS as usize * i;
                     block[info] = placed.bias as u32;
@@ -1767,7 +1768,13 @@ impl SeamCompute {
                         Some(n) => Store::Buffer(GuestRange { base: Vsharp::decode(&w).base, len: n }),
                         None => Store::Unknown("dispatch_store_buffer_unbounded"),
                     },
-                    ResKind::Global => Store::Unknown("dispatch_store_pointer"),
+                    ResKind::Global => {
+                        let base = u64::from(w[0]) | (u64::from(w[1]) << 32);
+                        match global_extent(res).filter(|len| base.checked_add(*len).is_some()) {
+                            Some(len) => Store::Buffer(GuestRange { base, len }),
+                            None => Store::Unknown("dispatch_store_pointer"),
+                        }
+                    }
                     ResKind::Image => Store::Image(w),
                     ResKind::ImageTable => Store::Unknown("dispatch_store_image_table"),
                     ResKind::Sampler => continue,

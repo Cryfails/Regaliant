@@ -95,10 +95,8 @@ pub struct Resource {
     /// instruction uses the base. This is the old core's extent: it is
     /// unchanged by `proven_extent`.
     pub extent: Option<u32>,
-    /// Global bases: `extent`'s loads plus the `global_*` loads at per-lane
-    /// offsets with a proven largest value (`Lanes`): the bytes from the base
-    /// the shader reads, None when one is not proven or writes. Read only by
-    /// the native path.
+    /// Global bases: the byte span from the base that contains every access.
+    /// None when any access lacks a proof. Read only by the native path.
     pub proven_extent: Option<u32>,
 }
 
@@ -785,17 +783,18 @@ impl Lanes {
     }
 }
 
-/// Bytes a global load reads from its SGPR base: the largest per-lane offset
-/// in the lanes that run it, plus the immediate offset and the size read;
-/// None when that is not proven (an unknown EXEC or offset, a negative start).
-fn global_load_extent(lm: &Lanes, ins: &Inst, name: &str) -> Option<u32> {
-    let bytes: i64 = match name {
-        "global_load_dword" => 4,
-        "global_load_dwordx2" => 8,
-        "global_load_dwordx3" => 12,
-        "global_load_dwordx4" => 16,
-        "global_load_ubyte" | "global_load_sbyte" | "global_load_ubyte_d16" | "global_load_ubyte_d16_hi" | "global_load_sbyte_d16" | "global_load_sbyte_d16_hi" => 1,
-        "global_load_ushort" | "global_load_sshort" | "global_load_short_d16" | "global_load_short_d16_hi" => 2,
+/// RDNA 2 ISA, Table 51 and the Global instructions in sections 12.18 and 13.8.
+/// "The VGPR provides a 32-bit offset per lane." OFFSET is signed. An atomic
+/// accesses one memory operand, including compare-and-swap with two input values.
+fn global_access_extent(lm: &Lanes, ins: &Inst) -> Option<u32> {
+    let bytes = match ins.op {
+        0x08..=0x09 | 0x18..=0x19 | 0x20..=0x23 => 1,
+        0x0a..=0x0b | 0x1a..=0x1b | 0x24..=0x25 => 2,
+        0x0c | 0x1c | 0x30..=0x40 => 4,
+        0x0d | 0x1d | 0x50..=0x53 | 0x55..=0x60 => 8,
+        0x0f | 0x1f => 12,
+        0x0e | 0x1e => 16,
+        // ADDTID uses a hardware thread id. No VGPR range can bound it.
         _ => return None,
     };
     // The LDS bit moves the data to LDS instead; SADDR 0x7f (exec_hi) and
@@ -803,12 +802,14 @@ fn global_load_extent(lm: &Lanes, ins: &Inst, name: &str) -> Option<u32> {
     if crate::bits(ins.w0, 13, 1) != 0 || ins.flat_saddr() == crate::OP_EXEC_HI || ins.flat_saddr() == crate::OP_NULL {
         return None;
     }
-    let (lo, hi) = lm.range_over(ins.flat_addr(), lm.pair[EXEC_PAIR]?)?;
-    let off = ins.flat_offset() as i64;
-    if lo as i64 + off < 0 {
+    access_extent(lm.range_over(ins.flat_addr(), lm.pair[EXEC_PAIR]?)?, ins.flat_offset() as i64, bytes)
+}
+
+fn access_extent((lo, hi): (u32, u32), offset: i64, bytes: i64) -> Option<u32> {
+    if i64::from(lo) + offset < 0 {
         return None;
     }
-    u32::try_from(hi as i64 + off + bytes).ok()
+    u32::try_from(i64::from(hi) + offset + bytes).ok()
 }
 
 fn src_operand(st: &State, ins: &Inst, op: u16) -> Prov {
@@ -864,7 +865,7 @@ pub fn unbounded_store(code: &[Inst]) -> Option<&'static str> {
         let why = match ins.enc {
             Enc::Flat => "store_flat",
             Enc::Scratch => "store_scratch",
-            Enc::Global if ins.flat_saddr() == crate::OP_NULL => "store_global_vaddr",
+            Enc::Global if matches!(ins.flat_saddr(), crate::OP_NULL | crate::OP_EXEC_HI) => "store_global_vaddr",
             Enc::Ds => "store_gds",
             Enc::Smem => "store_scalar",
             _ => continue,
@@ -1087,11 +1088,10 @@ fn run(code: &[Inst], user_sgprs: u16, user_base: u16, force: &HashSet<u32>) -> 
                     refine_edge(&mut e, &cmp, holds);
                     edge = Some(e);
                 }
-                // A branch on VCC: on the edge where VCC is not zero, a pair VCC was copied from that is zero unless a compare
-                // held says that compare held (RDNA2 ISA, SOPP: S_CBRANCH_VCCZ jumps if VCC == 0, S_CBRANCH_VCCNZ if VCC != 0).
-                if let Some(nonzero_on_target) = vcc_branch_nonzero_on_target(last) {
+                // A mask branch proves the gate only on the edge where the mask is nonzero (RDNA 2 ISA, §12.5).
+                if let Some((reg, nonzero_on_target)) = mask_branch(last) {
                     if (target == Some(sb)) == nonzero_on_target {
-                        if let Some(g) = st.gates.iter().find(|g| g.reg == crate::OP_VCC_LO) {
+                        if let Some(g) = st.gates.iter().find(|g| g.reg == reg) {
                             let mut e = edge.take().unwrap_or_else(|| st.clone());
                             refine_edge(&mut e, &g.cmp, g.holds);
                             edge = Some(e);
@@ -1128,6 +1128,14 @@ fn run(code: &[Inst], user_sgprs: u16, user_base: u16, force: &HashSet<u32>) -> 
             }
         }
     }
+    // A register jump can bypass a comparison. The SMEM time and wave-ID
+    // queries also write SGPRs outside the scalar-load transfer below.
+    // Neither can contribute a native extent until it has a transfer function.
+    let range_proof = code.iter().all(|ins| {
+        let name = ins.base_name().unwrap_or("");
+        !matches!(name, "s_setpc_b64" | "s_swappc_b64" | "s_rfe_b64" | "s_call_b64" | "s_memtime" | "s_memrealtime" | "s_get_waveid_in_workgroup")
+            && ins.branch_target().is_none_or(|target| index.contains_key(&target))
+    });
     // Final pass over reachable blocks with their converged entry states.
     let mut plan = Plan::default();
     for b in 0..starts.len() {
@@ -1151,6 +1159,11 @@ fn run(code: &[Inst], user_sgprs: u16, user_base: u16, force: &HashSet<u32>) -> 
             plan.errors.push(format!("resource {i} ({:?}) has unresolvable descriptor dwords {:?}", r.kind, r.dwords));
         }
     }
+    if !range_proof {
+        for r in &mut plan.resources {
+            r.proven_extent = None;
+        }
+    }
     plan
 }
 
@@ -1164,12 +1177,13 @@ fn scc_branch_taken(ins: &Inst) -> Option<bool> {
     }
 }
 
-/// Whether the branch `ins` is a VCC branch, and if so whether VCC is not zero on the edge to its target (`Some(true)` for
-/// s_cbranch_vccnz, `Some(false)` for s_cbranch_vccz: RDNA2 ISA, SOPP).
-fn vcc_branch_nonzero_on_target(ins: &Inst) -> Option<bool> {
+/// The mask read by the branch, and whether it is nonzero on the taken edge.
+fn mask_branch(ins: &Inst) -> Option<(u16, bool)> {
     match ins.name() {
-        Some("s_cbranch_vccnz") => Some(true),
-        Some("s_cbranch_vccz") => Some(false),
+        Some("s_cbranch_vccnz") => Some((crate::OP_VCC_LO, true)),
+        Some("s_cbranch_vccz") => Some((crate::OP_VCC_LO, false)),
+        Some("s_cbranch_execnz") => Some((crate::OP_EXEC_LO, true)),
+        Some("s_cbranch_execz") => Some((crate::OP_EXEC_LO, false)),
         _ => None,
     }
 }
@@ -1206,56 +1220,62 @@ fn operand_range(st: &State, ins: &Inst, op: u16) -> Option<(u32, u32)> {
     }
 }
 
-/// On an edge where the scalar compare `cmp` (SCC = S0 rel S1; RDNA2 ISA, SOPC: S_CMP_LT_I32 is SCC = (S0.i < S1.i), and
-/// the same for GT, LE, GE and the U32 forms) came out `holds`: the interval of the scalar register it compares against a
-/// constant is cut to what that says. Signed compares only where both sides are below 2^31, where signed and unsigned
-/// order agree. Anything else is left as it was (a wider interval is always true).
+/// RDNA 2 ISA, §12.4, SOPC integer comparisons: "SCC = (S0 == S1)" and
+/// "SCC = (S0.u < S1.u)" (the I32 ordering instead compares signed values).
+/// Intersect each side with the values that can satisfy the relation.
 fn refine_edge(st: &mut State, cmp: &Inst, holds: bool) {
-    if cmp.enc != Enc::Sopc {
+    if cmp.enc != Enc::Sopc || cmp.op >= 12 {
         return;
     }
-    let (rel, signed) = match cmp.base_name().unwrap_or("") {
-        "s_cmp_lt_i32" => ('<', true),
-        "s_cmp_le_i32" => ('l', true),
-        "s_cmp_gt_i32" => ('>', true),
-        "s_cmp_ge_i32" => ('g', true),
-        "s_cmp_lt_u32" => ('<', false),
-        "s_cmp_le_u32" => ('l', false),
-        "s_cmp_gt_u32" => ('>', false),
-        "s_cmp_ge_u32" => ('g', false),
-        _ => return,
-    };
+    // Equality compares the bits regardless of signedness.
+    let rel = cmp.op % 6;
+    let signed = cmp.op < 6 && rel >= 2;
     let (a, b) = (cmp.ssrc0(), cmp.ssrc1());
-    // `reg rel c`: the register on the left (the relation turned over when it is the second operand).
-    let (reg, c, rel) = match (src_operand(st, cmp, a), src_operand(st, cmp, b)) {
-        (_, Prov::Const(c)) if a < 128 => (a, c, rel),
-        (Prov::Const(c), _) if b < 128 => (b, c, match rel { '<' => '>', 'l' => 'g', '>' => '<', _ => 'l' }),
-        _ => return,
-    };
-    // The register's own interval; a register that is itself a constant has nothing to narrow.
-    if matches!(st.s[reg as usize], Prov::Const(_)) {
-        return;
-    }
-    let Some((lo, hi)) = st.rng[reg as usize] else { return };
-    if signed && (hi > i32::MAX as u32 || c > i32::MAX as u32) {
-        return;
-    }
-    // The relation that holds on this edge.
-    let rel = if holds {
-        rel
-    } else {
-        match rel { '<' => 'g', 'l' => '>', '>' => 'l', _ => '<' }
-    };
-    let (lo, hi) = match rel {
-        '<' if c > 0 => (lo, hi.min(c - 1)),
-        'l' => (lo, hi.min(c)),
-        '>' if c < u32::MAX => (lo.max(c + 1), hi),
-        'g' => (lo.max(c), hi),
-        _ => return,
-    };
-    // No value fits: the edge cannot be taken; the interval is left as it was.
-    if lo <= hi {
-        st.rng[reg as usize] = Some((lo, hi));
+    let rel = if holds { rel } else { [1, 0, 5, 4, 3, 2][usize::from(rel)] };
+    let swapped = [0, 1, 4, 5, 2, 3][usize::from(rel)];
+    let ar = operand_range(st, cmp, a).unwrap_or((0, u32::MAX));
+    let br = operand_range(st, cmp, b).unwrap_or((0, u32::MAX));
+    for (reg, (lo, hi), other, rel) in [(a, ar, br, rel), (b, br, ar, swapped)] {
+        if reg >= 128 || reg == crate::OP_NULL || matches!(st.s[reg as usize], Prov::Const(_)) {
+            continue;
+        }
+        let sign = 1 << 31;
+        let domain = if signed { (i32::MIN as i64, i32::MAX as i64) } else { (0, u32::MAX as i64) };
+        let ordered = |x: u32| if signed { x as i32 as i64 } else { i64::from(x) };
+        let (x, y) = if signed && other.0 < sign && other.1 >= sign {
+            domain
+        } else {
+            (ordered(other.0), ordered(other.1))
+        };
+        let edges = match rel {
+            0 => (x, y),
+            1 if x == y && ordered(lo) == x && !(signed && lo < sign && hi >= sign) => (x + 1, domain.1),
+            1 if x == y && ordered(hi) == x && !(signed && lo < sign && hi >= sign) => (domain.0, x - 1),
+            1 => domain,
+            2 => (x + 1, domain.1),
+            3 => (x, domain.1),
+            4 => (domain.0, y - 1),
+            5 => (domain.0, y),
+            _ => unreachable!(),
+        };
+        // Intersect each half separately, then retain their unsigned hull.
+        let halves = if signed { [(lo, hi.min(sign - 1)), (lo.max(sign), hi)] } else { [(lo, hi), (1, 0)] };
+        let mut result: Option<(u32, u32)> = None;
+        for (l, h) in halves {
+            if l > h {
+                continue;
+            }
+            let l = ordered(l).max(edges.0);
+            let h = ordered(h).min(edges.1);
+            if l <= h {
+                let (l, h) = (l as u32, h as u32);
+                result = Some(result.map_or((l, h), |(a, b)| (a.min(l), b.max(h))));
+            }
+        }
+        // An empty edge gives no range proof. The CFG still carries the edge.
+        if let Some(r) = result.filter(|r| *r != (0, u32::MAX)) {
+            st.rng[reg as usize] = Some(r);
+        }
     }
 }
 
@@ -1271,7 +1291,7 @@ fn step(st: &mut State, ins: &Inst, plan: &mut Plan, force: &HashSet<u32>) {
     }
     // What a global load can reach is read before the instruction's own result
     // (it can be written over its address register).
-    let extent = if ins.enc == Enc::Global { ins.base_name().and_then(|n| global_load_extent(&st.lm, ins, n)) } else { None };
+    let extent = if ins.enc == Enc::Global { global_access_extent(&st.lm, ins) } else { None };
     st.lm.step(ins);
     // SGPR spills through VGPR lanes.
     if let Some((write, vgpr, lane)) = ins.const_lane_op() {
@@ -1427,8 +1447,8 @@ fn step(st: &mut State, ins: &Inst, plan: &mut Plan, force: &HashSet<u32>) {
             // A select of the SCC that has zero for one of its sides: the pair is not zero only on the other side (RDNA2 ISA,
             // SOP2, S_CSELECT_B64 D.u64 = SCC ? S0.u64 : S1.u64; an inline 0 is operand 128).
             let gate = match (name, st.scc) {
-                ("s_cselect_b64", Some(cmp)) if ins.ssrc1() == 128 => Some((cmp, true)),
-                ("s_cselect_b64", Some(cmp)) if ins.ssrc0() == 128 => Some((cmp, false)),
+                ("s_cselect_b64", Some(cmp)) if const_operand(ins, ins.ssrc1()) == Some(0) => Some((cmp, true)),
+                ("s_cselect_b64", Some(cmp)) if const_operand(ins, ins.ssrc0()) == Some(0) => Some((cmp, false)),
                 _ => None,
             };
             st.set(d, result);
@@ -1502,11 +1522,8 @@ fn step(st: &mut State, ins: &Inst, plan: &mut Plan, force: &HashSet<u32>) {
                         // reaches at most the immediate offset plus the interval's highest value plus what the load reads
                         // (SOFFSET is an unsigned byte offset and OFFSET a signed one: RDNA2 ISA, SMEM). The old core's
                         // `extent` stays what it was.
-                        let proven = extent.or_else(|| {
-                            let imm = u32::try_from(ins.smem_offset()).ok()?;
-                            let (_, hi) = st.range(soff).filter(|_| soff != crate::OP_NULL && soff < 128)?;
-                            imm.checked_add(hi)?.checked_add(4 * n)
-                        });
+                        let range = if soff == crate::OP_NULL { Some((0, 0)) } else { st.range(soff) };
+                        let proven = range.and_then(|r| access_extent(r, i64::from(ins.smem_offset()), i64::from(4 * n)));
                         let r = plan.resource(Resource { kind: ResKind::Global, dwords, written: false, read: true, formatted: false, atomic: false, table: None, extent, proven_extent: proven });
                         plan.inst_res.insert(ins.pc, (r, None));
                         if n == 8 && off.is_none() {
@@ -1700,12 +1717,17 @@ mod tests {
         // global_load_dword v1, v1, s48 offset:12; s_endpgm
         let head = [0xf4080c00, 0xfa000008, 0x7c0c0080, 0xbe82246a, 0xd5480007, 0x02111901];
         let tail = [0x34020e85, 0xdc30800c, 0x01300001, 0xbf810000];
-        let extent = |restore: bool| {
+        let extent = |restore: bool, store: bool| {
             let mut words = head.to_vec();
             if restore {
                 words.push(0xbefe0402);
             }
             words.extend_from_slice(&tail);
+            if store {
+                let end = words.len();
+                words[end - 3] = 0xdc70800c;
+                words[end - 2] = 0x00300001;
+            }
             let code = crate::decode_program(&words).unwrap();
             let names: Vec<_> = code.iter().map(|i| i.name().unwrap()).collect();
             assert_eq!(&names[..5], ["s_load_dwordx4", "v_cmp_ge_f32", "s_and_saveexec_b64", "v_bfe_u32", if restore { "s_mov_b64" } else { "v_lshlrev_b32" }]);
@@ -1713,11 +1735,14 @@ mod tests {
             let g: Vec<_> = plan.resources.iter().filter(|r| r.kind == ResKind::Global).collect();
             assert_eq!(g.len(), 1);
             assert_eq!(g[0].extent, None);
+            assert_eq!(g[0].written, store);
             g[0].proven_extent
         };
         // 15 * 32 + 12 + 4.
-        assert_eq!(extent(false), Some(496));
-        assert_eq!(extent(true), None);
+        assert_eq!(extent(false, false), Some(496));
+        assert_eq!(extent(false, true), Some(496));
+        assert_eq!(extent(true, false), None);
+        assert_eq!(extent(true, true), None);
     }
     /// `unbounded_store` names the writes no descriptor bounds and passes the ones a V# or a base pointer bounds
     /// (RDNA2 ISA: flat addresses take no V#, a global address with SADDR NULL is VGPR plus offset, scratch is private

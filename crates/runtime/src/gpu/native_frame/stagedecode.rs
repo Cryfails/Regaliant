@@ -1091,7 +1091,7 @@ impl Stages for NativeStages {
             let planned = self.plan(&code, user_sgprs, user_base).map_err(|r| r.detail)?;
             let user: [u32; 32] = std::array::from_fn(|i| sh(regs, user_data + i as u32));
             for res in planned.plan.resources.iter().filter(|r| r.written) {
-                stores.push(CodeStore { kind: res.kind, dwords: res.dwords.clone(), user, code_base: addr });
+                stores.push(CodeStore { kind: res.kind, proven_extent: res.proven_extent, dwords: res.dwords.clone(), user, code_base: addr });
             }
         }
         Ok(stores)

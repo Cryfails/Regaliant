@@ -101,6 +101,10 @@ pub mod name {
     pub const TARGET_UNBOUND: &str = "target_not_bound";
     /// The CB format and number type have no Vulkan format.
     pub const TARGET_FORMAT: &str = "target_format_unmapped";
+    /// CB_COLORn_INFO.ENDIAN is not 0 (a byte swap of the stored colour; no native equivalent is proven).
+    pub const TARGET_ENDIAN: &str = "target_endian_unmapped";
+    /// DB_Z_INFO.FORMAT is a depth format with a stencil plane that is not Z_32_FLOAT (the only one whose Vulkan format is proven).
+    pub const TARGET_ZS_FORMAT: &str = "target_depth_stencil_format_unmapped";
     /// A target view this store does not model (3D, an array, a mip or a slice other than the first).
     pub const TARGET_VIEW: &str = "target_view_unmodeled";
     /// The Vulkan device refused the image, its memory or its views.
@@ -390,6 +394,15 @@ pub fn color_target_spec(regs: &Regs, slot: u32) -> Result<TargetSpec, &'static 
         Some((base, info, first, last, (ctx_reg(regs, 0x28EE0 + 4 * slot) & 0x1FFF) + 1))
     };
     let (base, info, first, last, a3_layers) = one(slot).ok_or(name::TARGET_UNBOUND)?;
+    // CB_COLORn_INFO bits 1:0 are ENDIAN (Linux gc_10_3_0_sh_mask.h `CB_COLOR0_INFO__ENDIAN_MASK` 0x3): a swapped colour
+    // is not a Vulkan format, so any value but 0 is refused before the format is looked up.
+    if info & 3 != 0 {
+        return Err(name::TARGET_ENDIAN);
+    }
+    // NUMBER_TYPE 6 (SRGB) with the 8 or 8_8 formats (CB format 1, 3): the old core's table maps them, nothing proves them.
+    if (info >> 8) & 7 == 6 && matches!((info >> 2) & 0x1F, 1 | 3) {
+        return Err(name::TARGET_FORMAT);
+    }
     let format = old::cb_format((info >> 2) & 0x1F, (info >> 8) & 7, (info >> 11) & 3).ok_or(name::TARGET_FORMAT)?;
     let r = |o: u32| ctx_reg(regs, 0x28C60 + 0x3C * slot + o);
     let a2 = ctx_reg(regs, 0x28EC0 + 4 * slot);
@@ -411,7 +424,10 @@ pub fn depth_target_spec(regs: &Regs) -> Result<TargetSpec, &'static str> {
         (0, 0) => return Err(name::TARGET_UNBOUND),
         (1, 0) => vk::Format::D16_UNORM,
         (3, 0) => vk::Format::D32_SFLOAT,
-        (_, 1) => vk::Format::D32_SFLOAT_S8_UINT,
+        // DB_Z_INFO FORMAT is bits 1:0 (`DB_Z_INFO__FORMAT_MASK` 0x3, Linux gc_10_3_0_sh_mask.h); Z_32_FLOAT is 3 (Mesa
+        // gfx103.json ZFormat). Another Z format with a stencil plane has no proven Vulkan format.
+        (3, 1) => vk::Format::D32_SFLOAT_S8_UINT,
+        (_, 1) => return Err(name::TARGET_ZS_FORMAT),
         _ => return Err(name::TARGET_FORMAT),
     };
     let stencil_base = ((ctx_reg(regs, 0x2804C) as u64) << 8) | ((ctx_reg(regs, 0x2806C) as u64 & 0xFF) << 40);

@@ -323,6 +323,11 @@ pub struct StagePair {
     /// The same key of the base-instance form of the vertex stage, with the slot `instance` names: what an indirect
     /// draw is looked up by. None when the replay does not use the shared store or `instance` names no slot.
     pub key_indirect: Option<Result<u64, &'static str>>,
+    /// The same keys with each typed buffer read at run time (`FORMAT_RT`), the form the whole-game set holds
+    /// (`key_rt` for the plain form, `key_rt_indirect` for the base-instance one). None: the replay does not use the
+    /// whole-game set, or no stage of the pair has a typed buffer. Err: the name of the buffer the form has none for.
+    pub key_rt: Option<Result<u64, &'static str>>,
+    pub key_rt_indirect: Option<Result<u64, &'static str>>,
 }
 
 impl StagePair {
@@ -1849,7 +1854,8 @@ impl DrawLane {
             Some(Ok(key)) => Some(key),
             None => None,
         };
-        let key = GraphicsKey { vertex: pair.vertex.code_hash, pixel: pair.pixel.as_ref().map(|p| p.code_hash), instance_slot, key: shared };
+        let rt = if instance_slot.is_some() { pair.key_rt_indirect } else { pair.key_rt };
+        let key = GraphicsKey { vertex: pair.vertex.code_hash, pixel: pair.pixel.as_ref().map(|p| p.code_hash), instance_slot, key: shared, rt };
         let program = cx.shaders.graphics(&key)?;
         let (tgt, facts) = targets::decode(regs, sel)?;
         match self.draw_checked(at, c, cx, pair, &program, &tgt, &facts, sel, &issue) {

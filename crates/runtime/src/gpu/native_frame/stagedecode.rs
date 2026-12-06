@@ -318,7 +318,7 @@ pub fn push_fits(outs: &[&Output]) -> bool {
 /// The image resources (a bit each) that depth-comparison sampling instructions use: only for them does the
 /// translation depend on whether the image is a depth view. (`image_sample_c*` and `image_gather4_c*`, not
 /// `image_get_lod`.)
-fn compared_images(insts: &[rdna::Inst], plan: &Plan) -> u64 {
+pub(crate) fn compared_images(insts: &[rdna::Inst], plan: &Plan) -> u64 {
     let mut mask = 0u64;
     for i in insts {
         let Some(name) = i.name() else { continue };
@@ -463,6 +463,8 @@ struct KeyInputs {
     pixel: Option<(u64, u64, Option<u64>)>,
     in_control: u32,
     controls: Vec<u32>,
+    /// The key names the whole-game set's entry (`Origin::GameFile`), not a saved frame's.
+    game_file: bool,
 }
 
 /// The shader objects found beside stage code, the keys made, and the code hashes seen (shared by the native stages
@@ -511,7 +513,7 @@ impl Book {
     #[allow(clippy::too_many_arguments)]
     pub fn shared_key(
         &mut self, push_fits: PushFits, regs: &Regs, vs: &dyn StageView, ps: Option<&dyn StageView>, vs_header: Option<(u64, u8)>,
-        ps_header: Option<(u64, u8)>, instance_slot: Option<u8>,
+        ps_header: Option<(u64, u8)>, instance_slot: Option<u8>, game_file: bool,
     ) -> Result<u64, &'static str> {
         // A shader object of another stage kind beside the code would be a different program: it has no record.
         if vs_header.is_some_and(|(_, kind)| kind != 2) || ps_header.is_some_and(|(_, kind)| kind != 1) {
@@ -528,13 +530,14 @@ impl Book {
             pixel: ps.map(|p| (p.code_hash(), p.translation_key(), ps_header.map(|h| h.0))),
             in_control,
             controls: (0..(in_control & 0x3f).min(32)).map(|i| ctx(0x191 + i)).collect(),
+            game_file,
         };
         if let Some(found) = self.keys.get(&inputs) {
             return *found;
         }
-        let made = fromsave::shared_key_with(
+        let made = fromsave::shared_key_origin(
             push_fits, prim, &Stage { prepared: vs, header: vs_header.map(|h| h.0) },
-            ps.map(|prepared| Stage { prepared, header: ps_header.map(|h| h.0) }).as_ref(), &ctx, instance_slot,
+            ps.map(|prepared| Stage { prepared, header: ps_header.map(|h| h.0) }).as_ref(), &ctx, instance_slot, game_file,
         );
         self.keys.insert(inputs, made);
         made
@@ -575,6 +578,110 @@ pub struct NativeStages {
     lax_scratch: RefCell<Vec<(u64, &'static str)>>,
     /// The detail of the last refusal.
     pub last_error: Option<&'static str>,
+}
+
+/// The fields every graphics stage's spec has from the engine's options and the device alone.
+pub(crate) fn common_spec_of(device: &DeviceFacts, stage: StageKind) -> Spec {
+    let o = &OPTIONS;
+    let marks = device.marks;
+    Spec {
+        stage,
+        user_sgprs: 0,
+        user_base: 0,
+        code_base: 0,
+        wave64: false,
+        ps_input_addr: 0,
+        ps_inputs: Vec::new(),
+        barycentric: false,
+        bary_gs: false,
+        mrt: [MrtSpec::default(); 8],
+        cs_local_size: [1, 1, 1],
+        cs_rsrc2: 0,
+        resources: Vec::new(),
+        binding_base: 0,
+        probe: None,
+        dump: None,
+        force_dispatcher: false,
+        dispatcher_for_loops: false,
+        dom_nest: o.dom_nest,
+        reg_vars: o.reg_vars,
+        lane_guards: o.lane_guards,
+        mip_views: o.mip_views,
+        lod_stats: false,
+        lod_lean: false,
+        early_tests: false,
+        early_ok: false,
+        per_lane: false,
+        lane_votes: false,
+        lockstep_off: false,
+        sg_waves: false,
+        sg_appends: false,
+        known_active: o.known_active,
+        hw_bounds: device.robust2_null,
+        base_instance_sgpr: None,
+        sgpr_pc: None,
+        addresses: false,
+        batched: false,
+        write_marks: marks,
+        marks_untouched: device.marks_untouched,
+        touch_test: device.touch_test,
+        pkrtz_rtz: o.pkrtz_rtz,
+        mark_twice: false,
+        touch_twice: false,
+        part_twice: false,
+        dep_loads: false,
+        marks_part: device.marks_part,
+        marks_held: device.marks_held,
+        sgpr_ubo: o.sgpr_ubo,
+        gpu_loads: 0,
+        gpu_res: 0,
+        pt_linear: false,
+        outlier: None,
+    }
+}
+
+/// The spec of a vertex stage of the game's own shader file (no draw): the engine's options and the device as a draw's
+/// stage has them, the stage's own user data count and wave size, and its form (`instance_slot`: the plain form, or the
+/// base-instance form of an indirect draw, which takes the start instance from user SGPR `NGG_USER_BASE + slot`).
+pub(crate) fn file_vertex_spec(device: &DeviceFacts, user_sgprs: u16, wave64: bool, instance_slot: Option<u8>) -> Spec {
+    let mut spec = common_spec_of(device, StageKind::Vertex);
+    spec.user_sgprs = user_sgprs;
+    spec.user_base = NGG_USER_BASE;
+    spec.wave64 = wave64;
+    spec.base_instance_sgpr = instance_slot.map(|k| NGG_USER_BASE + u16::from(k));
+    spec
+}
+
+/// The spec of a pixel stage of the game's own shader file, as `pixel_spec` makes it from the registers: SPI_SHADER_COL_FORMAT
+/// (`export_formats`, four bits a slot) and the render target class of each slot (`classes`, the canonical form: a typed
+/// export format names its own, the 32-bit ones the render target's), the interpolants, the early test bit.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn file_pixel_spec(
+    device: &DeviceFacts, user_sgprs: u16, wave64: bool, input_addr: u32, early_tests: bool, export_formats: u32,
+    classes: [u8; 8], ps_inputs: Vec<PsInput>,
+) -> Spec {
+    let mut spec = common_spec_of(device, StageKind::Fragment);
+    spec.user_sgprs = user_sgprs;
+    spec.user_base = 0;
+    spec.wave64 = wave64;
+    spec.ps_input_addr = input_addr;
+    spec.barycentric = device.barycentric;
+    spec.bary_gs = device.bary_gs;
+    spec.binding_base = PS_BINDING_BASE;
+    spec.ps_inputs = ps_inputs;
+    for (m, slot) in spec.mrt.iter_mut().enumerate() {
+        *slot = MrtSpec { export_format: ((export_formats >> (4 * m)) & 0xF) as u8, class: classes[m] };
+    }
+    spec.early_tests = early_tests;
+    spec
+}
+
+/// The run-time buffer form of the replay's keys (the whole-game store's): a stage whose typed buffers the draw's
+/// descriptors name by format is also keyed with each of them read at run time (`FORMAT_RT`), the form the whole set holds.
+static WHOLE_RT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn set_whole_rt(on: bool) {
+    WHOLE_RT.store(on, std::sync::atomic::Ordering::Relaxed);
 }
 
 impl Default for NativeStages {
@@ -756,62 +863,7 @@ impl NativeStages {
 
     /// The fields every graphics stage's spec has from the engine's options and the device alone.
     fn common_spec(&self, stage: StageKind) -> Spec {
-        let o = &OPTIONS;
-        let marks = self.device.marks;
-        Spec {
-            stage,
-            user_sgprs: 0,
-            user_base: 0,
-            code_base: 0,
-            wave64: false,
-            ps_input_addr: 0,
-            ps_inputs: Vec::new(),
-            barycentric: false,
-            bary_gs: false,
-            mrt: [MrtSpec::default(); 8],
-            cs_local_size: [1, 1, 1],
-            cs_rsrc2: 0,
-            resources: Vec::new(),
-            binding_base: 0,
-            probe: None,
-            dump: None,
-            force_dispatcher: false,
-            dispatcher_for_loops: false,
-            dom_nest: o.dom_nest,
-            reg_vars: o.reg_vars,
-            lane_guards: o.lane_guards,
-            mip_views: o.mip_views,
-            lod_stats: false,
-            lod_lean: false,
-            early_tests: false,
-            early_ok: false,
-            per_lane: false,
-            lane_votes: false,
-            lockstep_off: false,
-            sg_waves: false,
-            sg_appends: false,
-            known_active: o.known_active,
-            hw_bounds: self.device.robust2_null,
-            base_instance_sgpr: None,
-            sgpr_pc: None,
-            addresses: false,
-            batched: false,
-            write_marks: marks,
-            marks_untouched: self.device.marks_untouched,
-            touch_test: self.device.touch_test,
-            pkrtz_rtz: o.pkrtz_rtz,
-            mark_twice: false,
-            touch_twice: false,
-            part_twice: false,
-            dep_loads: false,
-            marks_part: self.device.marks_part,
-            marks_held: self.device.marks_held,
-            sgpr_ubo: o.sgpr_ubo,
-            gpu_loads: 0,
-            gpu_res: 0,
-            pt_linear: false,
-            outlier: None,
-        }
+        common_spec_of(&self.device, stage)
     }
 
     /// One stage: its program, plan, resources, translation and SGPR data block.
@@ -1007,6 +1059,49 @@ impl NativeStages {
         Ok(data)
     }
 
+    /// The stage with each typed buffer read at run time (`FORMAT_RT`): the stage the whole-game set holds for it. None
+    /// when the stage has no typed buffer. Err: a buffer whose format has no run-time form (`translate::rt_format_entry`
+    /// is 0) stays keyed by its own format and is refused by that name.
+    fn rt_stage(&mut self, stage: &NativeStage) -> Result<Option<NativeStage>, &'static str> {
+        let mut spec = stage.tr.spec.clone();
+        let mut changed = false;
+        for r in spec.resources.iter_mut() {
+            if let ResSpec::Buffer { format, .. } = *r {
+                if format != 0 && format != translate::FORMAT_RT {
+                    if translate::rt_format_entry(u16::from(format)) == 0 {
+                        return Err("buffer_format_no_run_time_form");
+                    }
+                    *r = ResSpec::Buffer { format: translate::FORMAT_RT, dst_sel: 0 };
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            return Ok(None);
+        }
+        let planned = self.plan(&stage.code, spec.user_sgprs, spec.user_base).map_err(|r| r.name)?;
+        let tr = self.translation(&stage.code, &planned.plan, spec).map_err(|r| r.name)?;
+        Ok(Some(NativeStage { code: stage.code.clone(), tr, resources: stage.resources.clone(), reads: stage.reads.clone(), sgpr_data: stage.sgpr_data.clone() }))
+    }
+
+    /// The whole-game set's key of the pair (`Origin::GameFile`): each typed buffer of its stages read at run time (`FORMAT_RT`),
+    /// the form the set holds; a stage with none is keyed as it is.
+    #[allow(clippy::too_many_arguments)]
+    fn rt_key(
+        &mut self, push_fits: PushFits, regs: &Regs, vs: &NativeStage, ps: Option<&NativeStage>, vs_header: Option<(u64, u8)>,
+        ps_header: Option<(u64, u8)>, slot: Option<u8>,
+    ) -> Option<Result<u64, &'static str>> {
+        let vs_rt = match self.rt_stage(vs) { Ok(s) => s, Err(name) => return Some(Err(name)) };
+        let ps_rt = match ps.map(|p| self.rt_stage(p)).transpose() { Ok(s) => s.flatten(), Err(name) => return Some(Err(name)) };
+        let v: &dyn StageView = vs_rt.as_ref().map_or(vs as &dyn StageView, |s| s as &dyn StageView);
+        let p: Option<&dyn StageView> = match (&ps_rt, ps) {
+            (Some(s), _) => Some(s as &dyn StageView),
+            (None, Some(s)) => Some(s as &dyn StageView),
+            (None, None) => None,
+        };
+        Some(self.book.shared_key(push_fits, regs, v, p, vs_header, ps_header, slot, true))
+    }
+
     /// The start-instance form of the vertex stage (an indirect draw's): the same stage with user SGPR `slot` taking
     /// the start instance.
     fn indirect_vertex(&mut self, regs: &Regs, mem: &StageMem<'_>, addr: u64, slot: u8) -> Result<NativeStage, Refuse> {
@@ -1030,13 +1125,15 @@ impl NativeStages {
         if let Some(p) = &ps {
             self.book.note_code(ps_addr, p.code.hash)?;
         }
+        let mut key_rt = None;
+        let mut key_rt_indirect = None;
         let (key, key_indirect) = if self.shared_keys {
             let ps_view = ps.as_ref().map(|p| p as &dyn StageView);
-            let plain = self.book.shared_key(push_fits, regs, &vs, ps_view, vs_header, ps_header, None);
+            let plain = self.book.shared_key(push_fits, regs, &vs, ps_view, vs_header, ps_header, None, false);
             // An indirect draw asks for the base-instance form of the vertex stage (the slot its header names).
             let indirect = match instance {
                 Instance::Slot(slot) => Some(match self.indirect_vertex(regs, mem, vs_addr, slot) {
-                    Ok(based) => self.book.shared_key(push_fits, regs, &based, ps_view, vs_header, ps_header, Some(slot)),
+                    Ok(based) => self.book.shared_key(push_fits, regs, &based, ps_view, vs_header, ps_header, Some(slot), false),
                     Err(r) => {
                         self.last_error = Some(r.detail);
                         Err(refusal::STAGE_PREPARE_FAILED)
@@ -1044,11 +1141,19 @@ impl NativeStages {
                 }),
                 Instance::NoSlot | Instance::Unread => None,
             };
+            if WHOLE_RT.load(std::sync::atomic::Ordering::Relaxed) {
+                key_rt = self.rt_key(push_fits, regs, &vs, ps.as_ref(), vs_header, ps_header, None);
+                if let Instance::Slot(slot) = instance {
+                    if let Ok(based) = self.indirect_vertex(regs, mem, vs_addr, slot) {
+                        key_rt_indirect = self.rt_key(push_fits, regs, &based, ps.as_ref(), vs_header, ps_header, Some(slot));
+                    }
+                }
+            }
             (Some(plain), indirect)
         } else {
             (None, None)
         };
-        let pair = StagePair { vertex: vs.io(), pixel: ps.as_ref().map(NativeStage::io), instance, header: vs_header.map(|h| h.0), key, key_indirect };
+        let pair = StagePair { vertex: vs.io(), pixel: ps.as_ref().map(NativeStage::io), instance, header: vs_header.map(|h| h.0), key, key_indirect, key_rt, key_rt_indirect };
         Ok((pair, Some(vs), ps))
     }
 }

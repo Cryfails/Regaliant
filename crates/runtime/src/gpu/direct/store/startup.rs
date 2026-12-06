@@ -24,9 +24,12 @@ static STAMP_ENABLED: AtomicBool = AtomicBool::new(false);
 static PATHS: OnceLock<Paths> = OnceLock::new();
 pub(in crate::gpu::native_pass) const P7_STORE_MAGIC: &[u8; 8] = b"DSA7B005";
 
-const MAX_PROGRAMS: usize = 512; // Existing startup admission bound.
-const MAX_ARENA_ROWS: usize = 2 * MAX_PROGRAMS * recipe::MAX_ROWS;
-const _: () = assert!(MAX_ARENA_ROWS <= u32::MAX as usize);
+/// The most programs a store holds: what a handle (u16) names. The whole-game set (`wholeset`) holds tens of thousands;
+/// the per-save stores hold hundreds and never reach it. (It was 512, the size of the per-save lists.)
+pub(super) const MAX_PROGRAMS: usize = u16::MAX as usize + 1;
+/// The recipe arena is addressed by u32 (`RecipeRange`): what its rows may total (checked as each program is added).
+const MAX_ARENA_ROWS: usize = u32::MAX as usize;
+const _: () = assert!(MAX_PROGRAMS <= u16::MAX as usize + 1);
 
 struct Paths {
     store: PathBuf,
@@ -544,12 +547,17 @@ impl NativeStore {
         };
         let headers = Headers::new(c, program, modules);
         let vs_spec = program.vs.key_spec()?;
+        // Handles are u16 and recipe rows are addressed by u32: a program past either is not admitted.
+        if self.handles.len() >= MAX_PROGRAMS {
+            *missing += 1;
+            return Ok(Err(Poison::Unavailable));
+        }
         let ps_spec = program.ps.as_ref().map(StageRecord::key_spec).transpose()?;
         let mut mrt_classes = [None; 8];
         if let Some((spec, (_, facts))) = ps_spec.as_ref().zip(modules.fs) {
             for (slot, class) in mrt_classes.iter_mut().enumerate() {
                 if facts.mrt_mask & (1 << slot) == 0 { continue; }
-                let Some(emitted) = MrtClass::of_slot(spec.mrt[slot], program.from_saved_frame()) else {
+                let Some(emitted) = MrtClass::of_slot(spec.mrt[slot], program.classes_explicit()) else {
                     *missing += 1;
                     return Ok(Err(Poison::MrtExportClassUnknown));
                 };
@@ -565,6 +573,10 @@ impl NativeStore {
         };
         let vs_key = StageKey::record(&program.vs, &vs_spec);
         let ps_key = program.ps.as_ref().zip(ps_spec.as_ref()).map(|(stage, spec)| StageKey::record(stage, spec));
+        if self.recipes.len() + recipes.vs.len() + recipes.fs.as_ref().map_or(0, Vec::len) > MAX_ARENA_ROWS {
+            *missing += 1;
+            return Ok(Err(Poison::Unavailable));
+        }
         let prepared = objects.keep();
         let handle = self.handles.len() as u16;
         let vs_recipe = RecipeRange::append(&mut self.recipes, recipes.vs);

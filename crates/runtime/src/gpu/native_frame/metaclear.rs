@@ -427,6 +427,10 @@ impl Pending {
     pub fn is_empty(&self) -> bool {
         self.fills.is_empty()
     }
+
+    pub fn len(&self) -> usize {
+        self.fills.len()
+    }
 }
 
 #[cfg(test)]

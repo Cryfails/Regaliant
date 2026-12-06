@@ -468,6 +468,8 @@ struct MetaBind {
     /// The metadata's guest base and byte size (or why the size is not proven).
     base: u64,
     size: Result<u64, &'static str>,
+    /// The PIPE_ALIGNED bit the size rule was asked with (for the frame's text when it refuses).
+    pipe_aligned: bool,
     kind: MetaKind,
 }
 
@@ -496,24 +498,28 @@ fn dcc_bind(regs: &Regs, slot: u32, t: &TargetSpec) -> MetaBind {
     let a3 = ctx_reg(regs, 0x28EE0 + 4 * slot);
     let info = ctx_reg(regs, 0x28C70 + 0x3C * slot);
     let bytes = old::texel_bytes(t.format).min(16);
-    let size = metaclear::dcc_size(t.width, t.height, t.layers, bytes, t.sw_mode, a3 & (1 << 30) != 0, (a3 >> 24) & 3, a3 & (1 << 13) != 0);
+    let pipe_aligned = a3 & (1 << 30) != 0;
+    let size = metaclear::dcc_size(t.width, t.height, t.layers, bytes, t.sw_mode, pipe_aligned, (a3 >> 24) & 3, a3 & (1 << 13) != 0);
     let image_base = |s: u32| ((ctx_reg(regs, 0x28C60 + 0x3C * s) as u64) << 8) | ((ctx_reg(regs, 0x28E40 + 4 * s) as u64 & 0xFF) << 40);
     let shared = (0..8).filter(|&o| o != slot).any(|o| {
         let oi = ctx_reg(regs, 0x28C70 + 0x3C * o);
         (oi >> 2) & 0x1F != 0 && oi & (1 << 28) != 0 && dcc_base(o) == base && image_base(o) != t.base
     });
     let words = [ctx_reg(regs, 0x28C8C + 0x3C * slot), ctx_reg(regs, 0x28C90 + 0x3C * slot)];
-    MetaBind { base, size, kind: MetaKind::Dcc { comp_swap: (info >> 11) & 3, words, shared } }
+    MetaBind { base, size, pipe_aligned, kind: MetaKind::Dcc { comp_swap: (info >> 11) & 3, words, shared } }
 }
 
 /// The depth target's HTILE (DB_HTILE_DATA_BASE and its high bits, DB_HTILE_SURFACE.PIPE_ALIGNED, DB_DEPTH_CLEAR,
 /// DB_STENCIL_CLEAR, DB_STENCIL_INFO.TILE_STENCIL_DISABLE; Mesa gfx103.json).
 fn htile_bind(regs: &Regs, t: &TargetSpec) -> MetaBind {
     let base = ((ctx_reg(regs, 0x28014) as u64) << 8) | ((ctx_reg(regs, 0x28078) as u64 & 0xFF) << 40);
-    let size = metaclear::htile_size(t.width, t.height, t.layers, t.sw_mode, ctx_reg(regs, 0x2893C) & (1 << 18) != 0);
+    // DB_HTILE_SURFACE (0x28ABC) bit 18, PIPE_ALIGNED.
+    let pipe_aligned = ctx_reg(regs, 0x28ABC) & (1 << 18) != 0;
+    let size = metaclear::htile_size(t.width, t.height, t.layers, t.sw_mode, pipe_aligned);
     MetaBind {
         base,
         size,
+        pipe_aligned,
         kind: MetaKind::Htile { depth_bits: ctx_reg(regs, 0x2802C), stencil_clear: ctx_reg(regs, 0x28028), tile_stencil_disabled: ctx_reg(regs, 0x28044) & (1 << 29) != 0 },
     }
 }
@@ -1471,7 +1477,7 @@ impl NativeImages {
             // A fill holds the metadata's first byte but its size is not proven: nothing is cleared.
             if let (metaclear::Found::Whole(f) | metaclear::Found::Partial(f), Err(why)) = (first, m.size) {
                 self.meta.take(m.base, m.base + 1);
-                self.fill_line(format!("meta fill #{} {what} {:#x}: target {:#x} {:?} not cleared ({why})", f.index, m.base, t.base, t.format));
+                self.fill_line(format!("meta fill #{} {what} {:#x}: target {:#x} {:?} {}x{} sw_mode {} pipe_aligned {} not cleared ({why})", f.index, m.base, t.base, t.format, t.width, t.height, t.sw_mode, m.pipe_aligned as u8));
             }
             return;
         };
@@ -1660,7 +1666,16 @@ impl ImageStore for NativeImages {
 
     fn depth_target(&mut self, io: &mut Io<'_>, regs: &Regs) -> Result<Surface, &'static str> {
         let t = depth_target_spec(regs)?;
-        let meta = if t.compressed && !self.meta.is_empty() { Some(htile_bind(regs, &t)) } else { None };
+        let meta = if !self.meta.is_empty() { Some(htile_bind(regs, &t)) } else { None };
+        if let Some(m) = &meta {
+            // A depth target bound while fills wait: when the registers say it has no HTILE, or no pending fill holds the
+            // HTILE's first byte, the frame's text says so (once).
+            if !t.compressed || self.meta.find(m.base, m.base.saturating_add(1)) == metaclear::Found::None {
+                let line = format!("meta htile: depth target {:#x} {:?}, TILE_SURFACE_ENABLE {}, htile base {:#x}: no pending fill holds it ({} pending)", t.base, t.format, t.compressed as u8, m.base, self.meta.len());
+                self.fill_line(line);
+            }
+        }
+        let meta = meta.filter(|_| t.compressed);
         self.target(io, t, Made::Depth, meta)
     }
 

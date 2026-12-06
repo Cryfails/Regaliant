@@ -953,3 +953,46 @@ fn a_fill_covers_a_surface_only_over_its_whole_footprint_and_a_later_write_cuts_
     far.fills_add(base, base + 4096, 0xFF);
     assert_eq!((far.fill_over(base, base + 4096), far.fill_over(base + 4096, base + size)), (Some(0xFF), Some(0)));
 }
+
+#[test]
+fn a_targets_metadata_is_read_from_the_registers_the_game_sets() {
+    // The title's 4K RGBA16F colour target (slot 1: swizzle 27, DCC, DCC_PIPE_ALIGNED) and its HTILE-enabled 1024x512
+    // depth target (DB_Z_INFO 0xa0000183, DB_HTILE_SURFACE.PIPE_ALIGNED): the sizes the game's own fills have.
+    let mut r = Regs::new();
+    let slot = 1u32;
+    set(&mut r, 0x28C60 + 0x3C * slot, 0x10bf_9000_00u64.wrapping_shr(8) as u32);
+    set(&mut r, 0x28C70 + 0x3C * slot, (12 << 2) | (7 << 8) | (1 << 28));
+    set(&mut r, 0x28EC0 + 4 * slot, (3839 << 14) | 2159);
+    set(&mut r, 0x28EE0 + 4 * slot, (27 << 14) | (1 << 24) | (1 << 30));
+    set(&mut r, 0x28C94 + 0x3C * slot, 0x10ea_7f80_00u64.wrapping_shr(8) as u32);
+    set(&mut r, 0x28C8C + 0x3C * slot, 0x1234);
+    let t = color_target_spec(&r, slot).unwrap();
+    let m = dcc_bind(&r, slot, &t);
+    assert_eq!((m.base, m.size), (0x10ea7f8000, Ok(0x48000)));
+    assert!(matches!(m.kind, MetaKind::Dcc { comp_swap: 0, words: [0x1234, 0], shared: false }));
+    // A second slot on the same DCC with another image: the clear's image is not known.
+    set(&mut r, 0x28C60, 0x10c1_2500_00u64.wrapping_shr(8) as u32);
+    set(&mut r, 0x28C70, (12 << 2) | (7 << 8) | (1 << 28));
+    set(&mut r, 0x28C94, 0x10ea_7f80_00u64.wrapping_shr(8) as u32);
+    assert!(matches!(dcc_bind(&r, slot, &t).kind, MetaKind::Dcc { shared: true, .. }));
+    // Without the pipe alignment bit the size is not proven.
+    set(&mut r, 0x28EE0 + 4 * slot, (27 << 14) | (1 << 24));
+    assert_eq!(dcc_bind(&r, slot, &t).size, Err(metaclear::name::EXTENT_UNPROVEN));
+
+    let mut r = Regs::new();
+    set(&mut r, 0x28048, 0x1102_5900);
+    set(&mut r, 0x2801C, 1023 | (511 << 16));
+    set(&mut r, 0x28040, 0xa000_0183);
+    set(&mut r, 0x28014, 0x1102_7900);
+    set(&mut r, 0x28ABC, 1 << 18);
+    set(&mut r, 0x2802C, 0.5f32.to_bits());
+    set(&mut r, 0x28028, 0x77);
+    set(&mut r, 0x28044, 1 << 29);
+    let t = depth_target_spec(&r).unwrap();
+    assert!(t.compressed);
+    let m = htile_bind(&r, &t);
+    assert_eq!((m.base, m.size), (0x1102790000, Ok(0x8000)));
+    assert!(matches!(m.kind, MetaKind::Htile { depth_bits: 0x3F00_0000, stencil_clear: 0x77, tile_stencil_disabled: true }));
+    set(&mut r, 0x28ABC, 0);
+    assert_eq!(htile_bind(&r, &t).size, Err(metaclear::name::EXTENT_UNPROVEN));
+}

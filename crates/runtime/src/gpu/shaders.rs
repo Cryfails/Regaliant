@@ -5238,7 +5238,12 @@ fn prepare(addr: u64, insts: Instructions, code_hash: u64, user: &[u32], spec: &
         let block = plan.blocks.get(i).copied().unwrap_or(false) && src.is_some_and(|b| rd.read_into(b, &mut w[..n]));
         if !block {
             for (k, p) in res.dwords.iter().enumerate() {
-                w[k] = rd.eval(p, user).ok_or_else(|| format!("{:?} shader {addr:#x}: resource {i} dword {k} unresolvable ({p:?})", spec.stage))?;
+                w[k] = rd.eval(p, user).ok_or_else(|| {
+                    // The range the chain could not read, for whoever names the cause (`storecap`'s capture notes whether the
+                    // save holds it): the last one the reader met.
+                    let unread = rd.unread.last().map_or(String::new(), |&(a, _)| format!(" [unread {a:#x}]"));
+                    format!("{:?} shader {addr:#x}: resource {i} dword {k} unresolvable ({p:?}){unread}", spec.stage)
+                })?;
             }
         }
         match res.kind {

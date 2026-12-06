@@ -926,13 +926,22 @@ impl NativeStages {
                     let (tbase, n) = if res.dwords.len() == 2 {
                         let b = u64::from(w[0]) | (u64::from(w[1]) << 32);
                         match res.proven_extent {
-                            Some(e) => (b, (u64::from(e) / 32).min(len)),
+                            Some(e) => (b, u64::from(e) / 32),
                             None => return Err(failed("image_table_extent_unknown")),
                         }
                     } else {
                         let v = Vsharp::decode(&w);
-                        (v.base, (v.extent() / 32).min(len))
+                        // A V# with no range check (OOB_SELECT 2) does not bound the index: no length.
+                        match v.byte_size() {
+                            Some(bytes) => (v.base, bytes / 32),
+                            None => return Err(failed("image_table_extent_unknown")),
+                        }
                     };
+                    // The translation indexes `IMAGE_TABLE_LEN` entries: a table of none or of more is refused by name, never
+                    // cut (an index past the cut would read an entry the shader never had).
+                    if n == 0 || n > len {
+                        return Err(failed("image_table_entries_out_of_range"));
+                    }
                     let mut entries = Vec::with_capacity(n as usize);
                     let mut first: Option<(ImageDim, u16)> = None;
                     for k in 0..n {

@@ -77,6 +77,8 @@ struct DispatchRow {
 
 #[derive(Default)]
 struct State {
+    /// The frame's save holes (kind, address): what a descriptor chain the old preparation could not read is named by.
+    holes: Vec<(String, u64)>,
     input: SavedInput,
     rows: Vec<Row>,
     headers: Headers,
@@ -85,6 +87,17 @@ struct State {
 }
 
 impl State {
+    /// A preparation's error with the range its descriptor chain could not read (`[unread <addr>]`, from
+    /// `shaders::prepare`) replaced by what the save says of it: the kind of save hole there (the memory holds no bytes the
+    /// save proves: a GPU-written table, a surface), or `not_in_save` (no hole is named and the memory is not mapped). A
+    /// descriptor word the chain does read but that a hole covers is not this: the replay names it by its own rules.
+    fn unread_named(&self, e: String) -> String {
+        let Some(at) = e.find(" [unread ") else { return e };
+        let Some(addr) = e[at + 9..].split(']').next().and_then(|a| u64::from_str_radix(a.trim_start_matches("0x"), 16).ok()) else { return e };
+        let cause = save_hole_of(&self.holes, GuestRange { base: addr, len: 4 }).map_or("not_in_save".to_string(), |kind| format!("save_hole_{kind}"));
+        format!("{} @{cause}", &e[..at])
+    }
+
     /// The shader object next to `code`, registered as the game's own registration did (its size is known).
     fn header(&mut self, code: u64) -> Option<(u64, u8)> {
         *self.headers.entry(code).or_insert_with(|| locate_header(code).map(|(h, kind, _)| (h, kind)))
@@ -109,7 +122,7 @@ impl State {
             if found.is_some_and(|(_, kind)| kind != 0) {
                 return Err("cs_header_kind".into());
             }
-            let prepared: Prepared = shaders::prepare_compute(&clean, wave64).map_err(|e| format!("prepare_cs: {e}"))?;
+            let prepared: Prepared = shaders::prepare_compute(&clean, wave64).map_err(|e| format!("prepare_cs: {}", self.unread_named(e)))?;
             row.code_hash = Some(prepared.code_hash);
             let old = &prepared.tr.spec;
             for (on, name) in [(old.per_lane, "per_lane"), (old.lane_votes, "lane_votes"), (old.lockstep_off, "lockstep_off"),
@@ -207,7 +220,7 @@ impl State {
             let vs: Prepared = match slot {
                 Some(slot) => shaders::with_base_instance(u16::from(slot), || shaders::prepare_ngg(&clean)),
                 None => shaders::prepare_ngg(&clean),
-            }.map_err(|e| format!("prepare_es: {e}"))?;
+            }.map_err(|e| format!("prepare_es: {}", self.unread_named(e)))?;
             if let Some(slot) = slot {
                 if shaders::uses_user_word(&vs, u16::from(slot)) {
                     return Err("instance_word_on_cpu".into());
@@ -221,7 +234,7 @@ impl State {
                 if ph.is_some_and(|(_, kind)| kind != 1) {
                     return Err("ps_header_kind".into());
                 }
-                (Some(shaders::prepare_ps(&clean).map_err(|e| format!("prepare_ps: {e}"))?), ph)
+                (Some(shaders::prepare_ps(&clean).map_err(|e| format!("prepare_ps: {}", self.unread_named(e)))?), ph)
             };
             // A draw that writes nothing the native frame holds (HTILE decompress, resummarize) gets no record, as the
             // replay draws nothing for it.
@@ -412,7 +425,7 @@ fn refusal_rows(state: &State) -> String {
 pub fn run(save: &Arc<Save>, host: &Arc<FileHost>, frame: usize, dir: &Path) -> Result<String, String> {
     let seeds = save.regs(frame)?.ok_or("the save holds no registers for this frame (NFSAVE1): a store input needs regs-<i>.bin")?;
     let (blocks, bytes, problems) = map_frame(save, frame)?;
-    let shared = Arc::new(Mutex::new(State::default()));
+    let shared = Arc::new(Mutex::new(State { holes: save.meta.holes[frame].clone(), ..State::default() }));
     let records = trace::parse(&std::fs::read(save.trace_path(frame)).map_err(|e| format!("trace: {e}"))?)?;
     host.reset(frame)?;
     let mirror = Arc::new(MirrorHost { inner: host.clone() });

@@ -92,6 +92,13 @@ const SAMPLER: u16 = 2;
 const GLOBAL: u16 = 3;
 const WRITTEN: u16 = 1 << 4;
 const EXTENT: u16 = 1 << 9;
+/// A Resource row's flag for an image table (kind `IMAGE`): the words are the table's descriptor (a pointer, or a V#
+/// with `TABLE_V#`). Only a bindless stage has one; the live lowering (`plan::lower_stage`) refuses the flag by name.
+const IMAGE_TABLE_RES: u16 = 1 << 2;
+/// With `IMAGE_TABLE_RES`: the table's descriptor is four words (a V#), not two (a pointer).
+const TABLE_V: u16 = 1 << 3;
+/// The resource kind `validate` keeps for an image table row.
+const IMAGE_TABLE_KIND: u16 = IMAGE | IMAGE_TABLE_RES;
 
 // Output kinds. The two sampler forms can refer to the same resource index.
 const STORAGE_BUFFER: u16 = 0;
@@ -104,6 +111,9 @@ const COMPARE_SAMPLE: u16 = 6;
 /// A graphics stage's loop-watchdog buffer (`BindingKind::Watchdog`): a PC safety record, not one of the game's
 /// inputs. Its Binding row names the slot only (b = 0, c = 1); a compute program's watchdog has no row.
 const WATCHDOG: u16 = 7;
+/// An image table's binding: an element of the bindless set's array of its view kind (`Spec::bindless`). The Binding
+/// row's `a` is the array's binding there.
+const IMAGE_TABLE_BINDING: u16 = 8;
 
 fn stage_flag(stage: Stage) -> Result<u32, &'static str> {
     match stage {
@@ -117,6 +127,12 @@ fn supported(spec: &Spec) -> bool {
     !spec.batched && !spec.addresses && spec.gpu_loads == 0 && spec.gpu_res == 0
         && spec.sgpr_ubo <= 3
         && spec.sgpr_pc.is_none_or(|pc| pc == tr::sgpr_pc_offset(spec.stage))
+}
+
+/// Whether a stage can have an image table: the bindless form of a graphics stage (its table block and the refusal ring's
+/// push constants are the draw's).
+fn table_form(spec: &Spec) -> bool {
+    spec.bindless && spec.stage != Stage::Compute
 }
 
 fn word_count(kind: u16) -> u32 {
@@ -136,6 +152,7 @@ fn binding_type(flags: u16, resource: u16) -> Option<(vk::DescriptorType, u32)> 
         (STORAGE_IMAGE, IMAGE) => (Vk::STORAGE_IMAGE, 1),
         (IMAGE_MIPS, IMAGE) => (Vk::STORAGE_IMAGE, tr::MIP_VIEWS),
         (SAMPLE | COMPARE_SAMPLE, SAMPLER) => (Vk::SAMPLER, 1),
+        (IMAGE_TABLE_BINDING, IMAGE_TABLE_KIND) => (Vk::SAMPLED_IMAGE, 1),
         _ => return None,
     })
 }
@@ -219,11 +236,12 @@ pub(super) fn mode_clause(t: &Translated) -> Option<&'static str> {
     if t.out.bary_gs.is_some() { return Some("out_bary_gs"); }
     let [sgpr, outputs @ ..] = t.out.bindings.as_slice() else { return Some("no_bindings") };
     if !matches!(sgpr.kind, BindingKind::SgprData | BindingKind::SgprUniform) { return Some("first_binding_not_sgpr"); }
-    if t.plan.resources.iter().any(|res| res.kind == ResKind::ImageTable) { return Some("resource_image_table"); }
+    if t.plan.resources.iter().any(|res| res.kind == ResKind::ImageTable) && !table_form(spec) { return Some("resource_image_table"); }
     outputs.iter().find_map(|output| match output.kind {
         BindingKind::Buffer(_) | BindingKind::Image(_) | BindingKind::ImageAlt(_) | BindingKind::StorageImage(_)
             | BindingKind::StorageImageMips(_) | BindingKind::Sampler(_) | BindingKind::CompareSampler(_)
             | BindingKind::Watchdog => None,
+        BindingKind::ImageArray(_) if table_form(spec) => None,
         BindingKind::ImageArray(_) => Some("binding_image_array"),
         BindingKind::Gds => Some("binding_gds"),
         BindingKind::Debug => Some("binding_debug"),
@@ -245,6 +263,9 @@ pub(in crate::gpu) enum BindingClass {
     Watchdog,
     /// A storage image (a stage that stores to a T#): `res` is its plan resource index.
     StorageImage,
+    /// An image table of a bindless stage: `res` is its plan resource index, `slot` the binding of the bindless
+    /// array its entries are elements of.
+    ImageTable,
     Other,
 }
 
@@ -257,6 +278,7 @@ pub(super) fn binding_rows(rows: &[RecipeRow]) -> Vec<(u32, u32, BindingClass)> 
         COMPARE_SAMPLE => BindingClass::CompareSampler,
         WATCHDOG => BindingClass::Watchdog,
         STORAGE_IMAGE => BindingClass::StorageImage,
+        IMAGE_TABLE_BINDING => BindingClass::ImageTable,
         _ => BindingClass::Other,
     })).collect()
 }
@@ -306,10 +328,17 @@ pub(super) fn project(t: &Translated, record: &StageRecord, layout: &[Binding]) 
             ResKind::Global => GLOBAL,
             ResKind::Image => IMAGE,
             ResKind::Sampler => SAMPLER,
+            ResKind::ImageTable if table_form(spec) => IMAGE_TABLE_KIND,
             ResKind::ImageTable => return Err(MODE),
         };
-        if res.table.is_some() || res.dwords.len() as u32 != word_count(kind) { return Err(PROVENANCE); }
-        let flags = kind | (u16::from(res.written) << 4) | (u16::from(res.read) << 5)
+        let table_flags = match kind {
+            IMAGE_TABLE_KIND if res.table.is_some() && !res.written && matches!(res.dwords.len(), 2 | 4) =>
+                IMAGE_TABLE_RES | if res.dwords.len() == 4 { TABLE_V } else { 0 },
+            IMAGE_TABLE_KIND => return Err(PROVENANCE),
+            _ if res.table.is_some() || res.dwords.len() as u32 != word_count(kind) => return Err(PROVENANCE),
+            _ => 0,
+        };
+        let flags = (kind & 3) | table_flags | (u16::from(res.written) << 4) | (u16::from(res.read) << 5)
             | (u16::from(res.formatted) << 6) | (u16::from(res.atomic) << 7)
             | (u16::from(plan.blocks.get(index).copied().unwrap_or(false)) << 8)
             | (u16::from(res.extent.is_some()) << 9);
@@ -336,6 +365,7 @@ pub(super) fn project(t: &Translated, record: &StageRecord, layout: &[Binding]) 
             BindingKind::StorageImageMips(i) => (IMAGE_MIPS, i, tr::MIP_VIEWS),
             BindingKind::Sampler(i) => (SAMPLE, i, 1),
             BindingKind::CompareSampler(i) => (COMPARE_SAMPLE, i, 1),
+            BindingKind::ImageArray(i) if table_form(spec) => (IMAGE_TABLE_BINDING, i, 1),
             _ => return Err(MODE),
         };
         if index >= plan.resources.len() { return Err(INVALID); }
@@ -384,6 +414,7 @@ pub(super) fn validate(rows: &[RecipeRow], spec: &Spec, record: &StageRecord, la
     bind(sgpr.a, ty, 1)?;
     let writes = record.write_bits.as_deref().ok_or("recipe_write_bits_absent")?;
     let mut resources = Vec::new();
+    let mut tables = 0u32;
     let mut remaining_words = 0;
     let mut users = 0;
     let mut dst = tr::SGPR_DATA_USER;
@@ -399,15 +430,26 @@ pub(super) fn validate(rows: &[RecipeRow], spec: &Spec, record: &StageRecord, la
             MemoryPointer if flags == 0 && c == 0 && pointer(a) => {}
             Load if resources.is_empty() && flags <= 1 && pointer(a)
                 && c & 0xffff == dst && matches!(c >> 16, 1 | 2 | 4 | 8 | 16) => dst += c >> 16,
-            Resource if remaining_words == 0 && flags & !0x3f3 == 0 && (flags & EXTENT != 0 || c == 0)
+            Resource if remaining_words == 0 && flags & !0x3ff == 0 && (flags & EXTENT != 0 || c == 0)
                 && a as usize == resources.len() && b == dst => {
                 let kind = flags & 3;
+                let table = flags & IMAGE_TABLE_RES != 0;
+                // The table flags go with an image of a bindless graphics stage that is not written, and the V# form with a table.
+                if (table && (kind != IMAGE || !table_form(spec) || flags & WRITTEN != 0)) || (!table && flags & TABLE_V != 0) {
+                    return Err(INVALID);
+                }
                 let global = match kind { BUFFER => Some(false), GLOBAL => Some(true), _ => None };
                 let bits = writes.get(resources.len()).ok_or(WRITE_BITS)?;
                 if (bits.written, bits.global) != (flags & WRITTEN != 0, global) { return Err(WRITE_BITS); }
-                resources.push(kind);
                 dst += tr::RES_INFO_DWORDS;
-                remaining_words = word_count(kind);
+                if table {
+                    resources.push(IMAGE_TABLE_KIND);
+                    tables += 1;
+                    remaining_words = if flags & TABLE_V != 0 { 4 } else { 2 };
+                } else {
+                    resources.push(kind);
+                    remaining_words = word_count(kind);
+                }
             }
             UserWord | Constant | MemoryWord | PointerLow | PointerHigh
                 if flags == 0 && c == 0 && remaining_words != 0 => {
@@ -431,6 +473,7 @@ pub(super) fn validate(rows: &[RecipeRow], spec: &Spec, record: &StageRecord, la
                 let &kind = resources.get(b as usize).ok_or(INVALID)?;
                 let (ty, count) = binding_type(flags, kind).ok_or(MODE)?;
                 if c != count { return Err(LAYOUT); }
+                if flags == IMAGE_TABLE_BINDING && !table_form(spec) { return Err(MODE); }
                 if spec.bindless && flags != STORAGE_BUFFER && flags != IMAGE_MIPS {
                     // An element of the bindless set: `a` is its array's binding there, of the descriptor type the kind
                     // names, and the program's own layout has no row for it.
@@ -446,7 +489,7 @@ pub(super) fn validate(rows: &[RecipeRow], spec: &Spec, record: &StageRecord, la
     if expected.next().is_some() { return Err(LAYOUT); }
     if resources.len() != writes.len() { return Err(WRITE_BITS); }
     if remaining_words != 0 || users != head.b || dst != sgpr.c
-        || head.c != dst + 2 + tr::ADDR_HEADER_DWORDS + tr::ADDR_INFO_DWORDS * resources.len() as u32
+        || head.c != dst + 2 + tr::IMAGE_TABLE_LEN * tables + tr::ADDR_HEADER_DWORDS + tr::ADDR_INFO_DWORDS * resources.len() as u32
     {
         return Err(INVALID);
     }
@@ -577,5 +620,38 @@ mod tests {
         assert_eq!(stores(&other), None, "another version reads as unknown");
         assert_eq!(stores(&edit(&|row| row.a = 1 << 11)), None);
         assert_eq!(stores(&[]), None);
+    }
+    /// An image table is a recipe row only in the bindless form of a graphics stage: its Resource row carries the table
+    /// flags, its Binding row names the bindless array, and the SGPR block counts the table's LOD block. The live lowering
+    /// refuses the flag by name.
+    #[test]
+    fn an_image_table_has_rows_only_in_the_bindless_graphics_form() {
+        let (rows, mut spec, mut record, bindings) = fixture();
+        record.write_bits = Some(vec![super::super::super::bindings::ResourceWriteBits { written: false, global: None }]);
+        spec.bindless = true;
+        let dst = tr::SGPR_DATA_USER;
+        let end = dst + tr::RES_INFO_DWORDS;
+        let mut head = rows[0];
+        head.c = end + 2 + tr::IMAGE_TABLE_LEN + tr::ADDR_HEADER_DWORDS + tr::ADDR_INFO_DWORDS;
+        let mut sgpr = rows[1];
+        sgpr.c = end;
+        let resource = RecipeRow { op: RecipeOp::Resource, flags: IMAGE | IMAGE_TABLE_RES, a: 0, b: dst, c: 0 };
+        let words = [RecipeRow { op: RecipeOp::Constant, flags: 0, a: 1, b: 0, c: 0 }, RecipeRow { op: RecipeOp::Constant, flags: 0, a: 0, b: 0, c: 0 }];
+        let binding = RecipeRow { op: RecipeOp::Binding, flags: IMAGE_TABLE_BINDING, a: tr::bindless_sampled_binding(0, tr::NumClass::Float), b: 0, c: 1 };
+        let table = vec![head, sgpr, resource, words[0], words[1], binding, rows[2]];
+        assert_eq!(validate(&table, &spec, &record, &bindings), Ok(()));
+        assert_eq!(binding_rows(&table), vec![(binding.a, 0, BindingClass::ImageTable)]);
+        // Not in the plain form, and not as a V# without its flag, nor with a binding that is no bindless array.
+        let mut plain = spec.clone();
+        plain.bindless = false;
+        assert!(validate(&table, &plain, &record, &bindings).is_err());
+        let mut array = table.clone();
+        array[5].a = 0;
+        assert_eq!(validate(&array, &spec, &record, &bindings), Err(LAYOUT));
+        let mut v = table.clone();
+        v[2].flags |= TABLE_V;
+        assert!(validate(&v, &spec, &record, &bindings).is_err());
+        // The live lowering reads no table.
+        assert!(super::super::super::plan::lower_stage(&table, &spec, record.write_bits.as_deref(), record.code_hash).is_err());
     }
 }

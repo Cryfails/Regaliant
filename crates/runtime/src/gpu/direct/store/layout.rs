@@ -45,7 +45,7 @@ fn descriptor(kind: BindingKind, bindless: bool) -> Option<(vk::DescriptorType, 
     match kind {
         // A bindless translation's images and samplers are elements of the bindless set, no descriptors of the program's own.
         BindingKind::Image(_) | BindingKind::ImageAlt(_) | BindingKind::StorageImage(_) | BindingKind::Sampler(_) | BindingKind::CompareSampler(_)
-            if bindless => None,
+            | BindingKind::ImageArray(_) if bindless => None,
         BindingKind::Address(_) => None,
         BindingKind::SgprData | BindingKind::Buffer(_) | BindingKind::Gds | BindingKind::Debug
             | BindingKind::Watchdog | BindingKind::LodStats | BindingKind::Marks => Some((T::STORAGE_BUFFER, 1)),

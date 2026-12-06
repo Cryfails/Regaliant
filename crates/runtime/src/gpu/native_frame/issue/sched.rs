@@ -572,7 +572,22 @@ impl CommandHook for Hook {
         w.flush_pending();
         w.unrun.cmd = at.seq;
         w.images.set_command(at.seq);
-        let v = w.with_ctx(|cx, draw, _| draw.draw(&at, c, cx));
+        let mut v = w.with_ctx(|cx, draw, _| draw.draw(&at, c, cx));
+        // `--run-all`: a draw that asks for ranges is called again once they are in the CPU view (it bounds its own asks).
+        loop {
+            let wants = w.draw.take_wants();
+            if wants.is_empty() {
+                break;
+            }
+            for r in wants {
+                if let Err(n) = w.read_back_view(&self.sh.host, r) {
+                    let mut h = Hole::new(n, r.base);
+                    h.at = Some(at);
+                    w.holes.hole(h);
+                }
+            }
+            v = w.with_ctx(|cx, draw, _| draw.draw(&at, c, cx));
+        }
         let tainted = w.unrun.taint.is_tainted(at.seq);
         if tainted && v == Verdict::Done {
             w.tainted_at.push((at, false));

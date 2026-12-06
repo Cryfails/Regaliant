@@ -252,6 +252,12 @@ pub trait Arena {
     /// The range's bytes as the CPU walk sees them: the frame-start contents with the CP writes walked so far.
     /// Not what shaders wrote (that is [`Recorder::read_back`]). For descriptors, program words and detile input.
     fn read(&self, r: GuestRange, out: &mut [u8]) -> Result<(), &'static str>;
+    /// `--run-all` only (a test-only stand-in, named in the taint record): [`Arena::read`] where a range device work wrote
+    /// reads as the CPU view holds it (the frame-start bytes and the CP writes walked so far) instead of being refused
+    /// (`desc_block_gpu_written`). The strict path and the live engine never call it.
+    fn read_stand_in(&self, r: GuestRange, out: &mut [u8]) -> Result<(), &'static str> {
+        self.read(r, out)
+    }
     /// The first save hole (meta.txt kind, e.g. `gpu_image_contents`, `cpu_write_during_frame`) that overlaps the
     /// range: its bytes are not the frame-start contents the game had. None: the save proves them.
     fn save_hole(&self, r: GuestRange) -> Option<&str>;
@@ -298,6 +304,11 @@ pub trait Arena {
     /// (an arena that keeps no such record).
     fn gpu_written(&self, _r: GuestRange) -> bool {
         false
+    }
+    /// The parts of `r` recorded device work wrote (each cut to `r`): what a read back of `r` into the CPU view replaces.
+    /// `--run-all` names the draws that read them. Empty by default.
+    fn gpu_written_pieces(&self, _r: GuestRange) -> Vec<(u64, u64)> {
+        Vec::new()
     }
     /// A stamp that grows with every change to what [`Arena::read`], [`Arena::save_hole`] and the other reads of this
     /// arena return, taken before a reader reads (see `arena::PageVersions`). None: this arena keeps none, and nothing is
@@ -550,6 +561,12 @@ impl<'a> UnrunBook<'a> {
         if let Some(u) = self.0.as_deref_mut() {
             u.taint.note(kind, addr, roots);
         }
+    }
+
+    /// `--run-all`: the command being decided used a stand-in: the hole it covers and `stand_in:<name>` are both reasons.
+    pub fn taint_stand_in(&mut self, s: super::taint::StandIn) {
+        self.taint_note(s.hole, s.addr, &[]);
+        self.taint_note(&format!("{}{}", super::taint::STAND_IN, s.name), s.addr, &[]);
     }
 
     pub fn taint_begin(&mut self) {
@@ -961,6 +978,12 @@ pub trait DrawConsumer {
     /// Called once after the last command and the final copy, before the final submit: what the draws left on the
     /// device that only the CPU can name (a hole per finding). Nothing by default.
     fn frame_end(&mut self, _cx: &mut Ctx<'_>) {}
+    /// `--run-all` only: ranges the draw just refused for asks to have read back into the CPU view (what recorded device
+    /// work wrote there), as [`DispatchConsumer::take_wants`]. The walk reads them and calls `draw` again for the same
+    /// command. Nothing by default (and always nothing without `--run-all`).
+    fn take_wants(&mut self) -> Vec<GuestRange> {
+        Vec::new()
+    }
 }
 
 /// Lane G: called by the walk at each dispatch, as `compute::DispatchSink` (`program`: the registered content

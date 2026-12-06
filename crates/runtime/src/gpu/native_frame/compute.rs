@@ -1099,6 +1099,9 @@ pub struct SeamCompute {
     /// `--run-all`: the words the guest reads of this command took as the arena holds them (address, what they would have
     /// been refused by).
     lax: std::cell::RefCell<Vec<(u64, &'static str)>>,
+    /// `--run-all`: the asks to read device results back are used up for this command: a word device work wrote reads as
+    /// the CPU view holds it (stand-in `desc_words_saved_bytes`). Set only while the command is run once more for it.
+    saved_bytes: bool,
 }
 
 /// Program words are read in these sizes, the smallest first: a program ends at its own s_endpgm.
@@ -1106,7 +1109,7 @@ pub(super) const CODE_READS: [u64; 5] = [512, 2048, 8192, 32768, 131072];
 
 impl SeamCompute {
     pub fn new(slots: Arc<dyn ComputeSlotSource>, gpu: Box<dyn CsGpu>) -> SeamCompute {
-        SeamCompute { slots, gpu, facts: HashMap::new(), written: Vec::new(), #[cfg(feature = "loop-watchdog")] watchdog: Vec::new(), stale: RangeSet::default(), wants: Vec::new(), asking: None, asked: Vec::new(), lax: std::cell::RefCell::new(Vec::new()) }
+        SeamCompute { slots, gpu, facts: HashMap::new(), written: Vec::new(), #[cfg(feature = "loop-watchdog")] watchdog: Vec::new(), stale: RangeSet::default(), wants: Vec::new(), asking: None, asked: Vec::new(), lax: std::cell::RefCell::new(Vec::new()), saved_bytes: false }
     }
 
     /// On the process's Vulkan device.
@@ -1239,7 +1242,7 @@ impl SeamCompute {
         let plan = &analysed.plan;
         let user: Vec<u32> = (0..user_sgprs).map(|i| regs.get(Space::Sh, REG_USER_DATA + i)).collect();
         let lax = unrun.is_some_and(|u| u.run_all).then_some(&self.lax);
-        let guest = Guest { arena, written: &self.written, stale: &self.stale, unrun, blanket: true, log: None, sub: arena.submission(at.queue, at.submit), lax };
+        let guest = Guest { arena, written: &self.written, stale: &self.stale, unrun, blanket: true, log: None, sub: arena.submission(at.queue, at.submit), lax, saved: self.saved_bytes };
         plan.resources.iter().map(|res| {
             if !matches!(res.kind, ResKind::Buffer | ResKind::Image) {
                 return Ok(None);
@@ -1326,16 +1329,22 @@ impl SeamCompute {
                 }
                 if thread_dims || start != [0, 0, 0] || args_unproven {
                     let lax = run_all.then_some(&self.lax);
-                    let g = Guest { arena: cx.io.arena, written: &self.written, stale: &self.stale, unrun: cx.unrun.book(), blanket: true, log: None, sub: cx.io.arena.submission(at.queue, at.submit), lax };
+                    let g = Guest { arena: cx.io.arena, written: &self.written, stale: &self.stale, unrun: cx.unrun.book(), blanket: true, log: None, sub: cx.io.arena.submission(at.queue, at.submit), lax, saved: self.saved_bytes };
                     let words = [g.word(r.base)?, g.word(r.base + 4)?, g.word(r.base + 8)?];
                     if thread_dims || start != [0, 0, 0] {
                         words
                     } else {
-                        args = Some(BufRef { len: 12, ..buf });
-                        if args_unproven {
-                            self.check_group_counts(words)?;
+                        // `--run-all`: a count over what the device may launch is clamped to it (the launch is then direct), and named.
+                        match args_unproven.then(|| self.clamp_group_counts(words)).flatten() {
+                            Some(clamped) => {
+                                cx.unrun.taint_stand_in(super::issue::taint::StandIn { name: "count_clamped", hole: refusal::INDIRECT_GROUPS_OVER_LIMIT, addr: r.base });
+                                clamped
+                            }
+                            None => {
+                                args = Some(BufRef { len: 12, ..buf });
+                                [0; 3]
+                            }
                         }
-                        [0; 3]
                     }
                 } else {
                     args = Some(BufRef { len: 12, ..buf });
@@ -1351,8 +1360,13 @@ impl SeamCompute {
                     groups[k] = groups[k].div_ceil(local[k].max(1));
                 }
             }
-            if (cx.unrun.is_replay() && matches!(d.indirect, Some(r) if cx.unrun.covers(r))) && run_all {
-                self.check_group_counts(groups)?;
+            if let (true, Some(r)) = (cx.unrun.is_replay() && run_all, d.indirect) {
+                if cx.unrun.covers(r) {
+                    if let Some(clamped) = self.clamp_group_counts(groups) {
+                        cx.unrun.taint_stand_in(super::issue::taint::StandIn { name: "count_clamped", hole: refusal::INDIRECT_GROUPS_OVER_LIMIT, addr: r.base });
+                        groups = clamped;
+                    }
+                }
             }
             if groups.contains(&0) {
                 // Nothing to run (the old core counts a no-op too).
@@ -1398,7 +1412,7 @@ impl SeamCompute {
         }
         let user: Vec<u32> = (0..user_sgprs).map(|i| regs.get(Space::Sh, REG_USER_DATA + i)).collect();
         let lax = run_all.then_some(&self.lax);
-        let guest = Guest { arena: cx.io.arena, written: &self.written, stale: &self.stale, unrun: cx.unrun.book(), blanket: true, log: None, sub: cx.io.arena.submission(at.queue, at.submit), lax };
+        let guest = Guest { arena: cx.io.arena, written: &self.written, stale: &self.stale, unrun: cx.unrun.book(), blanket: true, log: None, sub: cx.io.arena.submission(at.queue, at.submit), lax, saved: self.saved_bytes };
 
         // The SGPR block: user data, scalar loads the CPU resolves, resource info, the program's address.
         let mut block = vec![0u32; (block_dwords as usize).next_multiple_of(4).max(tr::SGPR_DATA_USER as usize)];
@@ -1550,6 +1564,9 @@ impl SeamCompute {
             for (addr, kind) in lax {
                 let roots = if kind == refusal::UNRUN_WRITER_READ { cx.unrun.roots_or_unknown(GuestRange { base: addr, len: 4 }) } else { Vec::new() };
                 cx.unrun.taint_note(kind, addr, &roots);
+                if let Some(s) = super::issue::taint::stand_in_of_lax(kind) {
+                    cx.unrun.taint_stand_in(super::issue::taint::StandIn { addr, ..s });
+                }
             }
             for (name, addr, roots) in &taints {
                 cx.unrun.taint_note(name, *addr, roots);
@@ -1679,13 +1696,14 @@ impl SeamCompute {
 
 impl SeamCompute {
     /// `--run-all`: the group counts of arguments a command that did not run may have written, against what the device may
-    /// launch (`maxComputeWorkGroupCount`): over it, the dispatch is refused by name (never clamped).
-    fn check_group_counts(&self, groups: [u32; 3]) -> Result<(), Why> {
+    /// launch (`maxComputeWorkGroupCount`).
+    ///
+    /// Test-only stand-in (`--run-all`, named `count_clamped`): the counts are cut to the limit, each dimension on its own
+    /// (Vulkan's `vkCmdDispatch` rule is `groupCount* <= maxComputeWorkGroupCount[*]`), and the dispatch runs with them
+    /// directly. None: no count is over the limit.
+    fn clamp_group_counts(&self, groups: [u32; 3]) -> Option<[u32; 3]> {
         let max = self.gpu.max_group_count();
-        if (0..3).any(|k| groups[k] > max[k]) {
-            return Err(Why::new(refusal::INDIRECT_GROUPS_OVER_LIMIT));
-        }
-        Ok(())
+        (0..3).any(|k| groups[k] > max[k]).then(|| std::array::from_fn(|k| groups[k].min(max[k])))
     }
 
     /// A descriptor or argument word a dispatch (or a draw) wrote: the range to ask the walk to read back, if this
@@ -1735,7 +1753,7 @@ impl SeamCompute {
         }
         let mut stores: Vec<Store> = Vec::new();
         {
-            let guest = Guest { arena: cx.io.arena, written: &self.written, stale: &self.stale, unrun: cx.unrun.book(), blanket: false, log: None, sub: cx.io.arena.submission(at.queue, at.submit), lax: None };
+            let guest = Guest { arena: cx.io.arena, written: &self.written, stale: &self.stale, unrun: cx.unrun.book(), blanket: false, log: None, sub: cx.io.arena.submission(at.queue, at.submit), lax: None, saved: false };
             for res in plan.resources.iter().filter(|r| r.written) {
                 let mut w = [0u32; 8];
                 let mut unread: Option<&'static str> = None;
@@ -1826,6 +1844,14 @@ impl DispatchConsumer for SeamCompute {
                 // Asking names no hole for this call: the walk calls again once the range is in the CPU view.
                 if self.ask_for(&why).is_some() {
                     return why.verdict();
+                }
+                // `--run-all` (stand-in `desc_words_saved_bytes`): the asks are used up; the dispatch runs once more with the word
+                // read as the CPU view holds it (named in the taint record).
+                if why.verdict == refusal::DESC_BLOCK_GPU_WRITTEN && cx.unrun.run_all() && !self.saved_bytes {
+                    self.saved_bytes = true;
+                    let v = self.dispatch(at, d, program, regs, cx);
+                    self.saved_bytes = false;
+                    return v;
                 }
                 // Report only, before its own unknown writes are booked: every other reason it fails for.
                 let reasons = cx.unrun.is_replay().then(|| self.survey(at, d, program, regs, cx, &why));

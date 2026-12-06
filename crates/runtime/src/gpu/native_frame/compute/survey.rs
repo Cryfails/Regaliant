@@ -179,7 +179,7 @@ impl SeamCompute {
         let replay = cx.unrun.is_replay();
         let run_all = cx.unrun.run_all();
         let user: Vec<u32> = (0..user_sgprs).map(|i| regs.get(Space::Sh, REG_USER_DATA + i)).collect();
-        let guest = Guest { arena: cx.io.arena, written: &self.written, stale: &self.stale, unrun: cx.unrun.book(), blanket: true, log: None, sub: cx.io.arena.submission(at.queue, at.submit), lax: None };
+        let guest = Guest { arena: cx.io.arena, written: &self.written, stale: &self.stale, unrun: cx.unrun.book(), blanket: true, log: None, sub: cx.io.arena.submission(at.queue, at.submit), lax: None, saved: false };
         // Scalar loads: the words the SGPR block holds.
         for (l, _) in plan.loads.iter().zip(tr::load_offsets(plan)) {
             match guest.ptr(&l.ptr, &user, code_base) {

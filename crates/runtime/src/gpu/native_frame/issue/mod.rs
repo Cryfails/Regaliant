@@ -328,6 +328,8 @@ impl Session {
         let _ = writeln!(txt, "# draws {}: {}; dispatches {}: {}", draws.total(), tally_text(&draws), dispatches.total(), tally_text(&dispatches));
         if self.run_all {
             let _ = writeln!(txt, "# run-all: draws ran clean {}, ran tainted {}, refused {}; dispatches ran clean {}, ran tainted {}, refused {}", draws.done, draws.tainted, draws.refused(), dispatches.done, dispatches.tainted, dispatches.refused());
+            let stood: Vec<String> = taint::stand_in_counts(&unrun.taint).iter().map(|(n, c)| format!("{n} {c}")).collect();
+            let _ = writeln!(txt, "# run-all stand-ins (commands that used each): {}", if stood.is_empty() { "none".to_string() } else { stood.join(", ") });
         }
         let why: Vec<String> = unrun.why.iter().map(|(n, c)| format!("{n} {c}")).collect();
         let _ = writeln!(txt, "# unrun: {} commands with unknown ranges ({}; the first: {}); noted buffer ranges {}, image ranges {}", unrun.unknown, why.join(", "), unrun.first.unwrap_or("-"), unrun.ranges.len(), unrun.images.len());

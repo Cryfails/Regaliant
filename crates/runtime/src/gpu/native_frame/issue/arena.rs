@@ -741,6 +741,10 @@ impl Arena for GpuArena {
         Ok(())
     }
 
+    fn gpu_written(&self, r: GuestRange) -> bool {
+        self.written.overlaps(r.base, r.base.saturating_add(r.len))
+    }
+
     fn save_hole(&self, r: GuestRange) -> Option<&str> {
         save_hole_of(&self.save_holes, r)
     }

@@ -80,9 +80,12 @@ pub struct ImgState {
     pub last: Option<Use>,
 }
 
-/// The layout a use needs.
-pub fn layout_of(u: Use) -> vk::ImageLayout {
+/// The layout a use of an image with these aspects needs. A shader read of a depth or stencil image is in
+/// DEPTH_STENCIL_READ_ONLY_OPTIMAL: the layout a read-only depth attachment is in, so a draw that reads a plane of its
+/// own depth target and a dispatch that reads it need no change between them.
+pub fn layout_of(u: Use, aspect: vk::ImageAspectFlags) -> vk::ImageLayout {
     match u {
+        Use::Read if aspect.intersects(vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL) => vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL,
         Use::Read => vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
         Use::Write | Use::Indirect => vk::ImageLayout::GENERAL,
         Use::Color => vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
@@ -105,8 +108,8 @@ pub struct ImgStep {
 }
 
 /// The step an image takes for use `u`, and its state after it.
-pub fn image_step(state: Option<ImgState>, u: Use) -> (Option<ImgStep>, ImgState) {
-    let new = layout_of(u);
+pub fn image_step(state: Option<ImgState>, u: Use, aspect: vk::ImageAspectFlags) -> (Option<ImgStep>, ImgState) {
+    let new = layout_of(u, aspect);
     let st = state.unwrap_or(ImgState { layout: vk::ImageLayout::UNDEFINED, last: None });
     let after = ImgState { layout: new, last: Some(u) };
     let after_write = st.last.is_some_and(writes);
@@ -366,7 +369,7 @@ impl Recorder for VkRecorder {
 
     fn image_use(&mut self, image: vk::Image, aspect: vk::ImageAspectFlags, u: Use) {
         self.begin();
-        let (step, after) = image_step(self.images.get(&image).copied(), u);
+        let (step, after) = image_step(self.images.get(&image).copied(), u, aspect);
         self.images.insert(image, after);
         let Some(s) = step else { return };
         let c = ctx();
@@ -499,43 +502,66 @@ mod tests {
 
     #[test]
     fn layouts_by_use() {
-        assert_eq!(layout_of(Use::Read), vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
-        assert_eq!(layout_of(Use::Write), vk::ImageLayout::GENERAL);
-        assert_eq!(layout_of(Use::Depth { write: false }), vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL);
-        assert_eq!(layout_of(Use::TransferDst), vk::ImageLayout::TRANSFER_DST_OPTIMAL);
+        const C: vk::ImageAspectFlags = vk::ImageAspectFlags::COLOR;
+        assert_eq!(layout_of(Use::Read, C), vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
+        assert_eq!(layout_of(Use::Write, C), vk::ImageLayout::GENERAL);
+        assert_eq!(layout_of(Use::Depth { write: false }, C), vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL);
+        assert_eq!(layout_of(Use::TransferDst, C), vk::ImageLayout::TRANSFER_DST_OPTIMAL);
+    }
+
+    /// A shader read of a depth or stencil image is in the read-only depth layout, the one a read-only depth attachment
+    /// has, so a draw reading its own depth plane and a dispatch reading it need no layout change between them.
+    #[test]
+    fn a_shader_read_of_a_depth_or_stencil_image_is_in_the_read_only_depth_layout() {
+        let ds = vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL;
+        for a in [ds, vk::ImageAspectFlags::DEPTH, vk::ImageAspectFlags::STENCIL] {
+            assert_eq!(layout_of(Use::Read, a), vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL);
+        }
+        assert_eq!(layout_of(Use::Read, vk::ImageAspectFlags::COLOR), vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
+        // The clear of a new depth image, then a read, then a read-only depth pass: one change, none after it.
+        let (s, st) = image_step(None, Use::TransferDst, ds);
+        assert_eq!(s.map(|x| x.new), Some(vk::ImageLayout::TRANSFER_DST_OPTIMAL));
+        let (s, st) = image_step(Some(st), Use::Read, ds);
+        assert_eq!(s, Some(ImgStep { old: vk::ImageLayout::TRANSFER_DST_OPTIMAL, new: vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL, after_write: true }));
+        let (s, st) = image_step(Some(st), Use::Depth { write: false }, ds);
+        assert_eq!(s, None);
+        let (s, _) = image_step(Some(st), Use::Read, ds);
+        assert_eq!(s, None);
     }
 
     #[test]
     fn an_image_changes_layout_and_waits_for_a_write_only_when_it_must() {
+        const C: vk::ImageAspectFlags = vk::ImageAspectFlags::COLOR;
         // First use as a transfer destination: the move out of UNDEFINED, no earlier write to wait for.
-        let (s, st) = image_step(None, Use::TransferDst);
+        let (s, st) = image_step(None, Use::TransferDst, C);
         assert_eq!(s, Some(ImgStep { old: vk::ImageLayout::UNDEFINED, new: vk::ImageLayout::TRANSFER_DST_OPTIMAL, after_write: false }));
         // Then sampled: the upload is a write the read waits for.
-        let (s, st) = image_step(Some(st), Use::Read);
+        let (s, st) = image_step(Some(st), Use::Read, C);
         assert_eq!(s, Some(ImgStep { old: vk::ImageLayout::TRANSFER_DST_OPTIMAL, new: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL, after_write: true }));
         // Sampled again: nothing.
-        let (s, st) = image_step(Some(st), Use::Read);
+        let (s, st) = image_step(Some(st), Use::Read, C);
         assert_eq!(s, None);
         // A storage write after reads: layout change, no write to see.
-        let (s, st) = image_step(Some(st), Use::Write);
+        let (s, st) = image_step(Some(st), Use::Write, C);
         assert_eq!(s, Some(ImgStep { old: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL, new: vk::ImageLayout::GENERAL, after_write: false }));
         // A second storage write in the same layout still waits for the first.
-        let (s, st) = image_step(Some(st), Use::Write);
+        let (s, st) = image_step(Some(st), Use::Write, C);
         assert_eq!(s, Some(ImgStep { old: vk::ImageLayout::GENERAL, new: vk::ImageLayout::GENERAL, after_write: true }));
         // Storage write then colour target: a layout change that waits.
-        let (s, _) = image_step(Some(st), Use::Color);
+        let (s, _) = image_step(Some(st), Use::Color, C);
         assert_eq!(s.map(|x| x.after_write), Some(true));
     }
 
     #[test]
     fn a_target_used_as_a_target_again_needs_no_barrier() {
-        let (_, st) = image_step(None, Use::Color);
-        let (s, st) = image_step(Some(st), Use::Color);
+        const C: vk::ImageAspectFlags = vk::ImageAspectFlags::COLOR;
+        let (_, st) = image_step(None, Use::Color, C);
+        let (s, st) = image_step(Some(st), Use::Color, C);
         assert_eq!(s, None, "the next draw's pass on the same target");
-        let (s, _) = image_step(Some(st), Use::Read);
+        let (s, _) = image_step(Some(st), Use::Read, C);
         assert_eq!(s.map(|x| (x.old, x.new, x.after_write)), Some((vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL, true)));
-        let (_, d) = image_step(None, Use::Depth { write: true });
-        let (s, _) = image_step(Some(d), Use::Depth { write: false });
+        let (_, d) = image_step(None, Use::Depth { write: true }, C);
+        let (s, _) = image_step(Some(d), Use::Depth { write: false }, C);
         assert_eq!(s.map(|x| x.after_write), Some(true), "a depth test after depth writes");
     }
 

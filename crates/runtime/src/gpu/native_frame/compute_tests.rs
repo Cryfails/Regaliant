@@ -775,6 +775,7 @@ mod seam_consumer {
                 format: vk::Format::R8G8B8A8_UNORM,
                 extent: vk::Extent3D { width: 4, height: 4, depth: 1 },
                 aspect: vk::ImageAspectFlags::COLOR,
+                image_aspect: vk::ImageAspectFlags::COLOR,
             })
         }
         fn color_target(&mut self, _io: &mut Io<'_>, _regs: &Regs, _slot: u32) -> Result<Surface, &'static str> {

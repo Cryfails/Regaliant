@@ -108,7 +108,7 @@ fn color_target_from_cb_registers() {
     set(&mut r, 0x28EC0 + 4 * slot, (3839 << 14) | 2159);
     set(&mut r, 0x28EE0 + 4 * slot, 27 << 14);
     let t = color_target_spec(&r, slot).unwrap();
-    assert_eq!(t, TargetSpec { base: 0x10bf900000, format: vk::Format::R16G16B16A16_SFLOAT, width: 3840, height: 2160, layers: 1, slice: 0, slice_count: 1, sw_mode: 27, compressed: true, stencil: false });
+    assert_eq!(t, TargetSpec { base: 0x10bf900000, format: vk::Format::R16G16B16A16_SFLOAT, width: 3840, height: 2160, layers: 1, slice: 0, slice_count: 1, sw_mode: 27, compressed: true, stencil: false, stencil_base: 0 });
     assert_eq!(color_target_spec(&r, 0).unwrap_err(), name::TARGET_UNBOUND);
     assert_eq!(color_target_spec(&r, 8).unwrap_err(), name::TARGET_UNBOUND);
     // A format with no Vulkan format; a mip; an array.
@@ -155,9 +155,12 @@ fn depth_target_from_db_registers() {
     set(&mut r, 0x2801C, 1919 | (1079 << 16));
     let t = depth_target_spec(&r).unwrap();
     assert_eq!((t.format, t.width, t.height, t.sw_mode, t.compressed, t.stencil), (vk::Format::D32_SFLOAT, 1920, 1080, 24, true, false));
-    // Stencil bound: D32 with S8.
+    assert_eq!(t.stencil_base, 0, "no stencil bound: no stencil plane");
+    // Stencil bound: D32 with S8, its plane at DB_STENCIL_READ_BASE (the title's 0x10c9860000 = 0x10c98600 << 8).
     set(&mut r, 0x28044, 1);
+    set(&mut r, 0x2804C, 0x10c9_8600);
     assert_eq!(depth_target_spec(&r).unwrap().format, vk::Format::D32_SFLOAT_S8_UINT);
+    assert_eq!(depth_target_spec(&r).unwrap().stencil_base, 0x10c9860000);
     // A slice other than the first is not modelled.
     set(&mut r, 0x28008, 1);
     assert_eq!(depth_target_spec(&r).unwrap_err(), name::TARGET_VIEW);
@@ -667,7 +670,7 @@ fn the_memory_a_surface_covers_counts_every_array_slice_and_names_what_it_cannot
     // A type that is no surface of either kind: the texture's own refusal.
     assert_eq!(texture_bytes(&with(3, (good()[3] & 0x0fff_ffff) | (8 << 28))), Err(name::TEXTURE_TYPE));
     // A colour target: the base and the layout of its registers' size (3840x2160 RG16F in mode 27 pads to 128x128 blocks).
-    let t = TargetSpec { base: 0x10d0980000, format: vk::Format::R16G16_SFLOAT, width: 3840, height: 2160, layers: 1, slice: 0, slice_count: 1, sw_mode: 27, compressed: false, stencil: false };
+    let t = TargetSpec { base: 0x10d0980000, format: vk::Format::R16G16_SFLOAT, width: 3840, height: 2160, layers: 1, slice: 0, slice_count: 1, sw_mode: 27, compressed: false, stencil: false, stencil_base: 0 };
     assert_eq!(target_bytes(&t, false), Ok(GuestRange { base: 0x10d0980000, len: 3840 * 2176 * 4 }));
     // The stencil plane: one byte a texel, its own base and mode.
     let t = TargetSpec { format: vk::Format::D32_SFLOAT_S8_UINT, ..t };
@@ -909,4 +912,120 @@ fn unproven_contents_are_named_by_what_is_known_of_the_surface() {
     assert_eq!(n(false, false, true, true, false), Some(hole::READ_BEFORE_WRITE));
     assert_eq!(n(false, false, false, true, false), Some(hole::IMAGE_CONTENTS_UNPROVEN));
     assert_eq!(n(false, false, false, false, true), Some(name::CARRY_INCOMPLETE));
+}
+
+// ---- Depth and stencil planes ----
+
+/// What the store holds of one image, as the planning rules ask.
+fn held(made: Made, format: vk::Format, written: bool) -> SurfaceFacts {
+    SurfaceFacts { made, format, width: 3840, height: 2160, levels: 1, layers: 1, written }
+}
+
+/// The title's depth target: D32 with stencil, 3840x2160, one layer, HTILE on, its stencil plane at 0x10c9860000.
+fn title_depth() -> TargetSpec {
+    TargetSpec {
+        base: 0x10c7880000,
+        format: vk::Format::D32_SFLOAT_S8_UINT,
+        width: 3840,
+        height: 2160,
+        layers: 1,
+        slice: 0,
+        slice_count: 1,
+        sw_mode: 24,
+        compressed: true,
+        stencil: true,
+        stencil_base: 0x10c9860000,
+    }
+}
+
+/// A TextureSpec of a plain 2D texture of the title's size: a 32_FLOAT (the depth plane's T#) or an 8_UINT (the stencil
+/// plane's), the words the census lists for gfx #34 and #59.
+fn plane_tsharp(base: u64, fmt: u32) -> TextureSpec {
+    let mut w = [0u32; 8];
+    // w0 base 8..39, w1 base 40..47 | format 20..28 | width low 30..31, w2 width high | height | level 1, w3 dst_sel | sw_mode 24 | type 9.
+    w[0] = (base >> 8) as u32;
+    w[1] = ((base >> 40) as u32 & 0xff) | (fmt << 20) | (((3840 - 1) & 3) << 30);
+    w[2] = ((3840 - 1) >> 2) | ((2160 - 1) << 14) | (1 << 31);
+    w[3] = 4 | (5 << 3) | (6 << 6) | (7 << 9) | (24 << 20) | (9 << 28);
+    texture_spec(&w).unwrap()
+}
+
+#[test]
+fn a_depth_bind_replaces_an_image_only_reads_made() {
+    let t = title_depth();
+    // The title: gfx #34 read the plane as R32 before any draw bound it, nothing wrote it.
+    assert!(replaces_depth_read(&held(Made::Texture, vk::Format::R32_SFLOAT, false), &t));
+    // Anything a write touched (recorded, attempted, or native work of an earlier frame) keeps the alias refusal.
+    assert!(!replaces_depth_read(&held(Made::Texture, vk::Format::R32_SFLOAT, true), &t));
+    // Not a read-made image, or not the depth family's colour format, or not the target's size or layers.
+    assert!(!replaces_depth_read(&held(Made::Depth, vk::Format::D32_SFLOAT, false), &t));
+    assert!(!replaces_depth_read(&held(Made::Color, vk::Format::R32_SFLOAT, false), &t));
+    assert!(!replaces_depth_read(&held(Made::Texture, vk::Format::R16_UNORM, false), &t));
+    assert!(!replaces_depth_read(&held(Made::Texture, vk::Format::R8G8B8A8_UNORM, false), &t));
+    assert!(!replaces_depth_read(&SurfaceFacts { width: 1920, ..held(Made::Texture, vk::Format::R32_SFLOAT, false) }, &t));
+    assert!(!replaces_depth_read(&SurfaceFacts { layers: 2, ..held(Made::Texture, vk::Format::R32_SFLOAT, false) }, &t));
+    assert!(!replaces_depth_read(&SurfaceFacts { levels: 2, ..held(Made::Texture, vk::Format::R32_SFLOAT, false) }, &t));
+    // The 16-bit family replaces for a 16-bit target only.
+    let d16 = TargetSpec { format: vk::Format::D16_UNORM, ..t };
+    assert!(replaces_depth_read(&held(Made::Texture, vk::Format::R16_UNORM, false), &d16));
+    assert!(!replaces_depth_read(&held(Made::Texture, vk::Format::R32_SFLOAT, false), &d16));
+}
+
+#[test]
+fn a_stencil_plane_image_only_reads_made_is_replaced_the_same_way() {
+    let t = title_depth();
+    assert!(replaces_stencil_read(&held(Made::Texture, vk::Format::R8_UINT, false), &t));
+    assert!(!replaces_stencil_read(&held(Made::Texture, vk::Format::R8_UINT, true), &t), "written: the alias refusal stays");
+    assert!(!replaces_stencil_read(&held(Made::Texture, vk::Format::R8_UNORM, false), &t));
+    assert!(!replaces_stencil_read(&held(Made::Color, vk::Format::R8_UINT, false), &t));
+    assert!(!replaces_stencil_read(&SurfaceFacts { height: 1080, ..held(Made::Texture, vk::Format::R8_UINT, false) }, &t));
+}
+
+#[test]
+fn the_planes_of_a_depth_image_are_read_through_the_depth_and_the_stencil_aspect() {
+    // After the first bind (gfx #31) the image is the D32 with S8 the target made.
+    let img = held(Made::Depth, vk::Format::D32_SFLOAT_S8_UINT, true);
+    // gfx #34: the 32_FLOAT T# at the depth base is the depth plane.
+    let depth = plane_tsharp(0x10c7880000, 22);
+    assert_eq!(depth.format, vk::Format::R32_SFLOAT);
+    assert!(reads_depth_plane(&img, &depth));
+    // gfx #59: the 8_UINT T# at the stencil base is the stencil plane (unsigned, 8 bits, the image's size, one layer).
+    let stencil = plane_tsharp(0x10c9860000, 5);
+    assert_eq!(stencil.format, vk::Format::R8_UINT);
+    assert!(stencil_fits(&img, &stencil, false));
+    assert!(!stencil_fits(&img, &stencil, true), "a store through the stencil T# is not a read of the plane");
+    assert!(!reads_depth_plane(&img, &stencil), "and the 8-bit T# is not the depth plane");
+    // A T# of another size, another format or an array is not the plane.
+    assert!(!stencil_fits(&SurfaceFacts { width: 1920, ..img }, &stencil, false));
+    assert!(!stencil_fits(&img, &depth, false));
+    // A colour image is no depth plane whatever the T# says.
+    assert!(!reads_depth_plane(&held(Made::Texture, vk::Format::R32_SFLOAT, false), &depth));
+}
+
+#[test]
+fn a_planes_start_holes_are_its_own_and_the_surfaces() {
+    let pending: Vec<String> = [name::TARGET_HTILE, name::TARGET_STENCIL].iter().map(|s| s.to_string()).collect();
+    let depth: Vec<&String> = plane_holes(&pending, false).collect();
+    assert_eq!(depth, [&name::TARGET_HTILE.to_string()], "the depth plane names the HTILE, not the stencil");
+    let stencil: Vec<&String> = plane_holes(&pending, true).collect();
+    assert_eq!(stencil.len(), 2);
+    // The reason a compressed depth target keeps `target_htile` is named, and no clear is made for it.
+    assert_eq!(name::DEPTH_FAST_CLEAR_UNPROVEN, "depth_fast_clear_unproven");
+    assert_eq!(name::IMAGE_PLANE_BUFFER_WRITE, "image_plane_buffer_write");
+}
+
+#[test]
+fn each_plane_of_a_depth_image_is_named_once_of_its_own() {
+    let mut l = WriteLedger::default();
+    let (depth, stencil) = (0x10c7880000u64, 0x10c9860000u64);
+    // The bind fetched the surface for writing; nothing recorded wrote it.
+    l.attempt(depth);
+    assert!(l.read_needs_name_of(depth, depth), "the first depth read names the holes");
+    assert!(!l.read_needs_name_of(depth, depth), "once");
+    assert!(l.read_needs_name_of(depth, stencil), "the stencil plane has its own, by its own base");
+    assert!(!l.read_needs_name_of(depth, stencil));
+    // A recorded write proves the contents: nothing to name.
+    let mut l = WriteLedger::default();
+    l.record(depth);
+    assert!(!l.read_needs_name_of(depth, stencil));
 }

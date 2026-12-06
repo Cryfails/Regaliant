@@ -160,6 +160,13 @@ pub trait Arena {
     fn cpu_word(&self, _sub: u32, _addr: u64) -> Option<u32> {
         None
     }
+    /// Whether recorded device work of this frame wrote any byte of the range through a buffer (a shader store to a
+    /// storage buffer, a draw's stream write). An image made from this memory does not see such a write: a `VkImage` in
+    /// optimal tiling is a separate allocation, and Vulkan does not mirror a buffer write into it. The default says no
+    /// (an arena that keeps no such record).
+    fn gpu_written(&self, _r: GuestRange) -> bool {
+        false
+    }
 }
 
 /// How a command uses a buffer range or an image; the recorder derives access, stage and layout from it.
@@ -350,7 +357,11 @@ pub struct Surface {
     pub view: vk::ImageView,
     pub format: vk::Format,
     pub extent: vk::Extent3D,
+    /// The aspect of the view (a depth image's plane: `DEPTH` or `STENCIL`; a colour image's `COLOR`).
     pub aspect: vk::ImageAspectFlags,
+    /// Every aspect of the image behind the view. The recorder keeps one layout per image, so a barrier or a layout
+    /// change covers all of them (`DEPTH | STENCIL` for a depth and stencil image, whatever plane the view reads).
+    pub image_aspect: vk::ImageAspectFlags,
 }
 
 /// What a later frame of a session tells the image store when it starts (the first frame of a run needs none).
@@ -444,6 +455,12 @@ pub trait ImageStore {
     fn start_holes(&self, base: u64) -> Vec<Hole> {
         let _ = base;
         Vec::new()
+    }
+    /// Whether the depth (and stencil) target the DB registers name is already made and kept for this frame, so binding
+    /// it again needs no new image (the default says yes: a store that plans nothing has nothing to plan).
+    fn depth_planned(&self, regs: &Regs) -> bool {
+        let _ = regs;
+        true
     }
     /// One line on what the store did with surfaces of earlier frames in this frame (for the frame's text); None by default.
     fn carry_note(&self) -> Option<String> {

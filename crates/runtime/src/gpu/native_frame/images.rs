@@ -115,6 +115,18 @@ pub mod name {
     pub const TARGET_HTILE: &str = "target_htile";
     /// The stencil plane's frame-start contents are not read yet.
     pub const TARGET_STENCIL: &str = "target_stencil";
+    /// A recorded buffer write (a shader store to a storage buffer) covered the memory of a depth or stencil plane in
+    /// this frame, and a shader reads the plane as an image. Vulkan does not mirror a buffer write into a separate
+    /// optimal-tiling image (the image is its own allocation), and a buffer to image copy would be a second copy of the
+    /// same bytes through a layout native does not model, so the read is refused by this name. The title's stencil
+    /// plane is memset by a compute program (`cs_set_uint4_c`) just before it is read.
+    pub const IMAGE_PLANE_BUFFER_WRITE: &str = "image_plane_buffer_write";
+    /// Why a depth surface whose HTILE the game bound stays `target_htile` (its reads name that): the game's depth
+    /// contents at the start of the draws are a fast clear (HTILE = 0 is the driver library's fast-clear value for depth
+    /// 0.0 with the stencil tiles off; the decompress draw then writes DB_DEPTH_CLEAR), and turning HTILE into a native
+    /// clear value is not proven yet: the HTILE extent at the console's settings, and what the memset program writes from
+    /// its own bytes, are both open. No clear is recorded for it.
+    pub const DEPTH_FAST_CLEAR_UNPROVEN: &str = "depth_fast_clear_unproven";
     /// A surface a session kept from an earlier frame (the save names its contents as the GPU's, which it could not
     /// save): its contents are what native drew, and that drawing was not whole (the frame that wrote it had holes, or
     /// the surface was made with holes, so what it covers is unknown).
@@ -400,6 +412,8 @@ pub struct TargetSpec {
     pub compressed: bool,
     /// Depth only: the stencil plane is bound.
     pub stencil: bool,
+    /// Depth only: the guest base of the stencil plane (DB_STENCIL_READ_BASE) when it is bound, else 0.
+    pub stencil_base: u64,
 }
 
 /// The slice range a CB or DB view register names: (first, last).
@@ -434,7 +448,7 @@ pub fn color_target_spec(regs: &Regs, slot: u32) -> Result<TargetSpec, &'static 
     }
     // The image must hold every slice any slot on this base views.
     let layers = (0..8).filter_map(one).filter(|o| o.0 == base).map(|o| (o.3 + 1).max(o.4)).max().unwrap_or(1).max(last + 1).max(a3_layers);
-    Ok(TargetSpec { base, format, width: ((a2 >> 14) & 0x3FFF) + 1, height: (a2 & 0x3FFF) + 1, layers, slice: first, slice_count: last - first + 1, sw_mode: (a3 >> 14) & 0x1F, compressed: info & (1 << 28) != 0, stencil: false })
+    Ok(TargetSpec { base, format, width: ((a2 >> 14) & 0x3FFF) + 1, height: (a2 & 0x3FFF) + 1, layers, slice: first, slice_count: last - first + 1, sw_mode: (a3 >> 14) & 0x1F, compressed: info & (1 << 28) != 0, stencil: false, stencil_base: 0 })
 }
 
 /// The depth (and stencil) target from DB_*: D16, D32, or D32 with the stencil plane.
@@ -469,6 +483,7 @@ pub fn depth_target_spec(regs: &Regs) -> Result<TargetSpec, &'static str> {
         sw_mode: (zinfo >> 4) & 0x1F,
         compressed: zinfo & (1 << 29) != 0,
         stencil: sinfo & 1 != 0,
+        stencil_base: if sinfo & 1 != 0 { stencil_base } else { 0 },
     })
 }
 
@@ -717,7 +732,13 @@ impl WriteLedger {
     /// A read of `base`: true once when a writer tried to write it and none of that was recorded, so the read sees
     /// contents the frame did not produce.
     fn read_needs_name(&mut self, base: u64) -> bool {
-        self.attempted.contains(&base) && !self.recorded.contains(&base) && self.named.insert(base)
+        self.read_needs_name_of(base, base)
+    }
+
+    /// [`WriteLedger::read_needs_name`] for a read through `key` of the surface at `base` (a depth image's stencil
+    /// plane is read by its own base and named once of its own).
+    fn read_needs_name_of(&mut self, base: u64, key: u64) -> bool {
+        self.attempted.contains(&base) && !self.recorded.contains(&base) && self.named.insert(key)
     }
 }
 
@@ -751,6 +772,8 @@ struct Entry {
     /// Its guest range (base, bytes) and the stride of a layer; None when `detile.rs` has no layout for it.
     range: Option<(u64, u64)>,
     slice: Option<u64>,
+    /// A depth image's stencil plane: its guest base and bytes. The T# at that base reads the image's stencil aspect.
+    stencil: Option<(u64, u64)>,
 }
 
 struct Staging {
@@ -772,6 +795,8 @@ pub struct NativeImages {
     frame_no: u64,
     /// Surfaces a later frame replaced: kept until the store goes (the recorder still knows their handles' layouts).
     graveyard: Vec<Entry>,
+    /// The guest base of each depth image's stencil plane, to the depth image's base.
+    stencil_of: HashMap<u64, u64>,
     /// This frame's first touches of surfaces of earlier frames: kept, kept named, replaced; and of those, by whether
     /// native had written the surface.
     touches: [u32; 3],
@@ -898,9 +923,90 @@ pub fn first_touch(f: &TouchFacts<'_>) -> Touch {
     if !f.created_holes && !f.stale && f.layers.iter().all(|l| *l == Layer::Proven) { Touch::Keep } else { Touch::Replace }
 }
 
+// ---------------------------------------------------------------------------------------------
+// Depth and stencil planes (pure)
+// ---------------------------------------------------------------------------------------------
+
+/// What the store knows of a surface it holds, for the rules below.
+#[derive(Clone, Copy, Debug)]
+struct SurfaceFacts {
+    made: Made,
+    format: vk::Format,
+    width: u32,
+    height: u32,
+    levels: u32,
+    layers: u32,
+    /// A recorded or attempted write of this frame, or recorded work of an earlier frame wrote it.
+    written: bool,
+}
+
+/// Whether a T# reads the depth plane of a depth image: a float (or 16-bit unorm) texture of the image's own size over
+/// the memory of a depth format of its family (R32 over D32 and D32 with stencil, R16 over D16). The view is of the
+/// image's depth aspect.
+fn reads_depth_plane(e: &SurfaceFacts, s: &TextureSpec) -> bool {
+    old::is_depth(e.format) && (e.width, e.height) == (s.t.width, s.t.height) && old::Images::depth_family(s.format).contains(&e.format)
+}
+
+/// A depth bind over a surface an earlier read made: the read made a colour image (R32 over the depth plane) because no
+/// bind had come yet (the first frame of a session, or a one-frame replay). It is replaced by the depth image when
+/// everything that image holds came from reads only (never written, by a recorded or an attempted write, in this frame
+/// or an earlier one), its format is the depth family's colour format, and its size and layers are the target's. The
+/// depth image is filled from the same source (the save). Anything else keeps `surface_alias_mismatch`.
+fn replaces_depth_read(e: &SurfaceFacts, t: &TargetSpec) -> bool {
+    e.made == Made::Texture
+        && !e.written
+        && e.format != t.format
+        && old::Images::depth_family(e.format).contains(&t.format)
+        && (e.width, e.height, e.levels, e.layers) == (t.width, t.height, 1, t.layers)
+}
+
+/// A depth bind whose stencil plane has an image of its own made by a read (an 8-bit texture of the plane's memory):
+/// replaced by the stencil aspect of the depth image under the same rule as [`replaces_depth_read`].
+fn replaces_stencil_read(e: &SurfaceFacts, t: &TargetSpec) -> bool {
+    e.made == Made::Texture && !e.written && e.format == vk::Format::R8_UINT && (e.width, e.height, e.levels, e.layers) == (t.width, t.height, 1, 1)
+}
+
+/// Whether a T# at a depth image's stencil base reads that image's stencil plane: a plain 8-bit unsigned 2D texture of
+/// the image's own size, one level and one layer, read and not stored to. Vulkan reads the stencil aspect of a depth and
+/// stencil format as an unsigned integer image of 8 bits, so the T#'s class is the aspect's.
+fn stencil_fits(e: &SurfaceFacts, s: &TextureSpec, write: bool) -> bool {
+    !write && s.format == vk::Format::R8_UINT && s.dim == Dim::D2 && (s.t.width, s.t.height) == (e.width, e.height) && s.levels == 1 && s.layers == 1 && e.layers >= 1
+}
+
+/// The start holes of a depth image that matter to a read of one plane: the stencil plane's contents are
+/// `target_stencil`, the depth plane's `target_depth`; the others are of the surface as a whole.
+fn plane_holes(pending: &[String], stencil: bool) -> impl Iterator<Item = &String> {
+    pending.iter().filter(move |n| match n.as_str() {
+        name::TARGET_STENCIL => stencil,
+        "target_depth" => !stencil,
+        _ => true,
+    })
+}
+
 impl NativeImages {
     pub fn new() -> NativeImages {
-        NativeImages { lax_unread: false, last_sampler_field: "", surfaces: HashMap::new(), ledger: WriteLedger::default(), samplers: HashMap::new(), staging: Vec::new(), frame_no: 0, graveyard: Vec::new(), touches: [0; 3], touches_native: [0; 3] }
+        NativeImages { lax_unread: false, last_sampler_field: "", surfaces: HashMap::new(), ledger: WriteLedger::default(), samplers: HashMap::new(), staging: Vec::new(), frame_no: 0, graveyard: Vec::new(), stencil_of: HashMap::new(), touches: [0; 3], touches_native: [0; 3] }
+    }
+
+    fn facts(&self, base: u64) -> Option<SurfaceFacts> {
+        let e = self.surfaces.get(&base)?;
+        Some(SurfaceFacts { made: e.made, format: e.format, width: e.width, height: e.height, levels: e.levels, layers: e.layers, written: self.ledger.attempted.contains(&base) || e.native_made })
+    }
+
+    /// The base of the image whose memory `base` is: the depth image's own base for its stencil plane, else `base`.
+    fn canon(&self, base: u64) -> u64 {
+        match self.stencil_of.get(&base) {
+            Some(d) if self.surfaces.contains_key(d) => *d,
+            _ => base,
+        }
+    }
+
+    /// Takes the surface at `base` out of the store (its handles stay known to the recorder until the store goes).
+    fn retire(&mut self, base: u64) {
+        if let Some(old) = self.surfaces.remove(&base) {
+            self.graveyard.push(old);
+        }
+        self.stencil_of.retain(|_, d| *d != base);
     }
 
     /// A surface made in an earlier frame of a session, asked for the first time in this one: kept, kept named, or
@@ -932,11 +1038,7 @@ impl NativeImages {
             self.touches_native[slot] += 1;
         }
         match verdict {
-            Touch::Replace => {
-                if let Some(old) = self.surfaces.remove(&base) {
-                    self.graveyard.push(old);
-                }
-            }
+            Touch::Replace => self.retire(base),
             t => {
                 let frame_no = self.frame_no;
                 let Some(e) = self.surfaces.get_mut(&base) else { return };
@@ -1117,6 +1219,7 @@ impl NativeImages {
                 incomplete: false,
                 range,
                 slice,
+                stencil: None,
             },
         );
         Ok(())
@@ -1241,10 +1344,25 @@ impl NativeImages {
         s
     }
 
-    fn target(&mut self, io: &mut Io<'_>, t: TargetSpec, made: Made) -> Result<Surface, &'static str> {
+    fn target(&mut self, io: &mut Io<'_>, t: TargetSpec, made: Made, stencil: Option<GuestRange>) -> Result<Surface, &'static str> {
         let depth = made == Made::Depth;
         let same = self.surfaces.get(&t.base).is_some_and(|e| (e.format, e.width, e.height, e.levels) == (t.format, t.width, t.height, 1) && e.layers >= t.layers);
         self.touch(io, t.base, same, t.compressed);
+        if depth {
+            // A read that came before the first bind made a colour image of the depth plane: only reads made it, so the
+            // depth image replaces it (see `replaces_depth_read`).
+            if self.facts(t.base).is_some_and(|f| replaces_depth_read(&f, &t)) {
+                self.retire(t.base);
+            }
+            // The same for an 8-bit image a read made of the stencil plane's memory.
+            if t.stencil_base != 0 && t.stencil_base != t.base && self.stencil_of.get(&t.stencil_base) != Some(&t.base) {
+                match self.facts(t.stencil_base) {
+                    Some(f) if replaces_stencil_read(&f, &t) => self.retire(t.stencil_base),
+                    Some(_) => return Err(name::SURFACE_ALIAS),
+                    None => {}
+                }
+            }
+        }
         if let Some(e) = self.surfaces.get(&t.base) {
             if (e.format, e.width, e.height, e.levels) != (t.format, t.width, t.height, 1) || e.layers < t.layers {
                 return Err(name::SURFACE_ALIAS);
@@ -1267,6 +1385,13 @@ impl NativeImages {
             };
             self.create(io, plan)?;
         }
+        // The stencil plane of a depth image is the image's stencil aspect: the T# at its base reads through it.
+        if let (true, Some(r)) = (depth && t.stencil_base != 0 && t.stencil_base != t.base, stencil) {
+            self.stencil_of.insert(t.stencil_base, t.base);
+            if let Some(e) = self.surfaces.get_mut(&t.base) {
+                e.stencil = Some((t.stencil_base, r.len));
+            }
+        }
         let aspect = self.surfaces[&t.base].aspect;
         let ty = if t.slice_count == 1 { vk::ImageViewType::TYPE_2D } else { vk::ImageViewType::TYPE_2D_ARRAY };
         let view = self.view(
@@ -1274,7 +1399,7 @@ impl NativeImages {
             ViewKey { ty: ty.as_raw(), format: t.format.as_raw(), aspect: aspect.as_raw(), comps: [0; 4], levels: (0, 1), layers: (t.slice, t.slice_count), purpose: if depth { Purpose::Depth } else { Purpose::Color } },
         )?;
         let image = self.surfaces[&t.base].image;
-        Ok(self.remember(Surface { base: t.base, image, view, format: t.format, extent: vk::Extent3D { width: t.width, height: t.height, depth: 1 }, aspect }, true))
+        Ok(self.remember(Surface { base: t.base, image, view, format: t.format, extent: vk::Extent3D { width: t.width, height: t.height, depth: 1 }, aspect, image_aspect: aspect }, true))
     }
 
     /// The surface of a T# (made at its first use), without the read check of [`ImageStore::texture`].
@@ -1283,21 +1408,33 @@ impl NativeImages {
         let uses = if write { ImageUses { other: true, ..uses } } else { uses };
         let s = texture_spec_with(tsharp, self.lax_unread, uses)?;
         let t = &s.t;
-        let same = self.surfaces.get(&t.base).is_some_and(|e| {
-            if old::is_depth(e.format) && (e.width, e.height) == (t.width, t.height) && old::Images::depth_family(s.format).contains(&e.format) {
+        // The stencil plane of a depth image: the T# at its base reads the image's stencil aspect.
+        if let Some(&dbase) = self.stencil_of.get(&t.base) {
+            self.touch(io, dbase, true, false);
+            if let Some(f) = self.facts(dbase) {
+                return self.stencil_surface(io, &s, write, dbase, &f);
+            }
+        }
+        let same = self.facts(t.base).is_some_and(|e| {
+            if reads_depth_plane(&e, &s) {
                 e.levels >= s.levels && e.layers >= s.layers
             } else {
                 (e.format, e.width, e.height) == (s.format, t.width, t.height) && e.levels >= s.levels && e.layers >= s.layers
             }
         });
         self.touch(io, t.base, same, s.dcc);
+        let depth_read = self.facts(t.base).is_some_and(|f| reads_depth_plane(&f, &s));
         if let Some(e) = self.surfaces.get(&t.base) {
             // A depth target sampled as a float texture (R32 over D32, R16 over D16): the view is of the depth plane.
-            if old::is_depth(e.format) && (e.width, e.height) == (t.width, t.height) && old::Images::depth_family(s.format).contains(&e.format) {
+            if depth_read {
                 if write || e.levels < s.levels || e.layers < s.layers {
                     return Err(name::SURFACE_ALIAS);
                 }
-                let (image, format) = (e.image, e.format);
+                // A recorded buffer write over the plane's memory is not in the image.
+                if e.made == Made::Depth && e.range.is_some_and(|(base, len)| io.arena.gpu_written(GuestRange { base, len })) {
+                    return Err(name::IMAGE_PLANE_BUFFER_WRITE);
+                }
+                let (image, format, image_aspect) = (e.image, e.format, e.aspect);
                 let ty = if s.dim == Dim::D2 { vk::ImageViewType::TYPE_2D } else { vk::ImageViewType::TYPE_2D_ARRAY };
                 let key = ViewKey {
                     ty: ty.as_raw(),
@@ -1310,7 +1447,7 @@ impl NativeImages {
                 };
                 let view = self.view(t.base, key)?;
                 let extent = vk::Extent3D { width: (t.width >> s.base_level).max(1), height: (t.height >> s.base_level).max(1), depth: 1 };
-                return Ok(self.remember(Surface { base: t.base, image, view, format, extent, aspect: vk::ImageAspectFlags::DEPTH }, false));
+                return Ok(self.remember(Surface { base: t.base, image, view, format, extent, aspect: vk::ImageAspectFlags::DEPTH, image_aspect }, false));
             }
             if (e.format, e.width, e.height) != (s.format, t.width, t.height) || e.levels < s.levels || e.layers < s.layers {
                 return Err(name::SURFACE_ALIAS);
@@ -1358,7 +1495,36 @@ impl NativeImages {
         let view = self.view(t.base, key)?;
         let image = self.surfaces[&t.base].image;
         let extent = vk::Extent3D { width: (t.width >> s.base_level).max(1), height: (t.height >> s.base_level).max(1), depth: 1 };
-        Ok(self.remember(Surface { base: t.base, image, view, format: s.format, extent, aspect }, write))
+        Ok(self.remember(Surface { base: t.base, image, view, format: s.format, extent, aspect, image_aspect: aspect }, write))
+    }
+
+    /// The stencil plane of the depth image at `dbase` read through the T# `s` at the plane's base: a stencil-aspect view
+    /// of the same image (the depth and stencil attachment of a draw must be one image, and a copy of the plane would be a
+    /// second one, so there is no copy). A T# that is not a plain read of the plane is `surface_alias_mismatch`.
+    fn stencil_surface(&mut self, io: &mut Io<'_>, s: &TextureSpec, write: bool, dbase: u64, f: &SurfaceFacts) -> Result<Surface, &'static str> {
+        if !stencil_fits(f, s, write) {
+            return Err(name::SURFACE_ALIAS);
+        }
+        let e = &self.surfaces[&dbase];
+        // A recorded buffer write over the plane's memory is not in the image (the title memsets the plane with a compute program).
+        if let Some((base, len)) = e.stencil {
+            if io.arena.gpu_written(GuestRange { base, len }) {
+                return Err(name::IMAGE_PLANE_BUFFER_WRITE);
+            }
+        }
+        let (image, format, image_aspect) = (e.image, e.format, e.aspect);
+        let key = ViewKey {
+            ty: vk::ImageViewType::TYPE_2D.as_raw(),
+            format: format.as_raw(),
+            aspect: vk::ImageAspectFlags::STENCIL.as_raw(),
+            comps: [s.swizzle.r.as_raw(), s.swizzle.g.as_raw(), s.swizzle.b.as_raw(), s.swizzle.a.as_raw()],
+            levels: (0, 1),
+            layers: (0, 1),
+            purpose: Purpose::Sampled,
+        };
+        let view = self.view(dbase, key)?;
+        let extent = vk::Extent3D { width: s.t.width, height: s.t.height, depth: 1 };
+        Ok(Surface { base: s.t.base, image, view, format, extent, aspect: vk::ImageAspectFlags::STENCIL, image_aspect })
     }
 }
 
@@ -1369,12 +1535,15 @@ impl ImageStore for NativeImages {
 
     fn texture_used(&mut self, io: &mut Io<'_>, tsharp: &[u32; 8], write: bool, uses: ImageUses) -> Result<Surface, &'static str> {
         let s = self.texture_surface(io, tsharp, write, uses)?;
-        // A read of a surface only refused or skipped writers touched: the frame did not produce its contents.
-        if !write && self.ledger.read_needs_name(s.base) {
-            let (w, h) = self.surfaces.get(&s.base).map_or((s.extent.width, s.extent.height), |e| (e.width, e.height));
+        // A read of a surface only refused or skipped writers touched: the frame did not produce its contents. A depth
+        // image's two planes are read by their own bases (the stencil plane's base is not the image's), each named once.
+        let image = self.canon(s.base);
+        if !write && self.ledger.read_needs_name_of(image, s.base) {
+            let (w, h) = self.surfaces.get(&image).map_or((s.extent.width, s.extent.height), |e| (e.width, e.height));
             let mut names = vec![hole::READ_BEFORE_WRITE.to_string()];
-            if let Some(e) = self.surfaces.get(&s.base) {
-                names.extend(e.pending.iter().filter(|n| n.as_str() != hole::READ_BEFORE_WRITE).cloned());
+            if let Some(e) = self.surfaces.get(&image) {
+                let stencil = s.aspect == vk::ImageAspectFlags::STENCIL;
+                names.extend(plane_holes(&e.pending, stencil).filter(|n| n.as_str() != hole::READ_BEFORE_WRITE).cloned());
             }
             for n in names {
                 io.holes.hole(Hole { name: n, addr: s.base, at: None, area: Some(Area { surface: s.base, x: 0, y: 0, w, h }) });
@@ -1385,12 +1554,22 @@ impl ImageStore for NativeImages {
 
     fn color_target(&mut self, io: &mut Io<'_>, regs: &Regs, slot: u32) -> Result<Surface, &'static str> {
         let t = color_target_spec(regs, slot)?;
-        self.target(io, t, Made::Color)
+        self.target(io, t, Made::Color, None)
     }
 
     fn depth_target(&mut self, io: &mut Io<'_>, regs: &Regs) -> Result<Surface, &'static str> {
         let t = depth_target_spec(regs)?;
-        self.target(io, t, Made::Depth)
+        let stencil = if t.stencil && t.stencil_base != 0 { stencil_bytes(&t, ctx_reg(regs, 0x28044), t.stencil_base).ok() } else { None };
+        self.target(io, t, Made::Depth, stencil)
+    }
+
+    fn depth_planned(&self, regs: &Regs) -> bool {
+        let Ok(t) = depth_target_spec(regs) else { return true };
+        let stencil_ok = t.stencil_base == 0 || self.stencil_of.get(&t.stencil_base) == Some(&t.base);
+        stencil_ok
+            && self.surfaces.get(&t.base).is_some_and(|e| {
+                e.touched == self.frame_no && (e.format, e.width, e.height, e.levels) == (t.format, t.width, t.height, 1) && e.layers >= t.layers
+            })
     }
 
     fn sampler(&mut self, ssharp: &[u32; 4]) -> Result<vk::Sampler, &'static str> {
@@ -1410,13 +1589,15 @@ impl ImageStore for NativeImages {
     }
 
     fn refused_write(&mut self, base: u64) {
+        let base = self.canon(base);
         self.ledger.attempt(base);
         self.ledger.skipped.insert(base);
     }
 
     fn unproven_contents(&self, base: u64) -> Option<&'static str> {
-        let e = self.surfaces.get(&base)?;
-        unproven_name(self.ledger.is_recorded(base), self.ledger.skipped.contains(&base), self.ledger.named.contains(&base), e.created_holes, e.incomplete)
+        let image = self.canon(base);
+        let e = self.surfaces.get(&image)?;
+        unproven_name(self.ledger.is_recorded(image), self.ledger.skipped.contains(&image), self.ledger.named.contains(&base), e.created_holes, e.incomplete)
     }
 
     fn written(&self, base: u64) -> Option<Surface> {

@@ -1591,7 +1591,18 @@ impl DrawLane {
             }
         }
         if inert(regs, &[&pair.vertex].into_iter().chain(pair.pixel.as_ref()).collect::<Vec<_>>()) {
-            // It writes nothing the native frame holds (HTILE only): it draws no pixel, as an empty scissor does.
+            // It writes nothing the native frame holds (HTILE only): it draws no pixel, as an empty scissor does. Its
+            // depth surface is still the surface the game binds from here on: it is planned now (made, or made again
+            // over an image only a read made), so a read of it that comes before the first draw that renders into it
+            // finds the depth image and not a second one of the same memory. Planning records no draw; making the image
+            // records its first contents (a clear), which cannot sit inside a rendering instance, so one that is open
+            // ends first, and only when an image has to be made.
+            let (zinfo, sinfo) = (targets::ctx(regs, 0x28040), targets::ctx(regs, 0x28044));
+            if (zinfo & 3 != 0 || sinfo & 1 != 0) && !cx.images.depth_planned(regs) {
+                self.end_group();
+                // A refusal here is the later draw's to name: nothing was asked of the surface yet.
+                let _ = cx.images.depth_target(&mut cx.io, regs);
+            }
             return Ok(Drawn::default());
         }
         self.issue(at, c, cx, pair, issue)
@@ -2003,7 +2014,8 @@ impl DrawLane {
                             if facts.z_write || facts.s_write || facts.clear_z || facts.clear_s {
                                 return Err(refusal::TEXTURE_IS_TARGET_DEPTH_WRITTEN);
                             }
-                            if s.aspect != vk::ImageAspectFlags::DEPTH {
+                            // One plane of the target: the depth plane, or the stencil plane of a depth and stencil image.
+                            if s.aspect != vk::ImageAspectFlags::DEPTH && s.aspect != vk::ImageAspectFlags::STENCIL {
                                 return Err(refusal::TEXTURE_IS_TARGET);
                             }
                             g.depth_read.push(t);
@@ -2037,14 +2049,14 @@ impl DrawLane {
                     // A depth-read texture is the depth attachment's image: its one use is the `Use::Depth` below, which
                     // already leaves it in DEPTH_STENCIL_READ_ONLY_OPTIMAL; a `Use::Read` would add a conflicting change.
                     if let Some((_, s)) = g.textures.iter().find(|(k, _)| *k == t).filter(|_| !g.depth_read.contains(&t)) {
-                        cx.io.rec.image_use(s.image, s.aspect, Use::Read);
+                        cx.io.rec.image_use(s.image, s.image_aspect, Use::Read);
                     }
                 }
                 // The draw's own ranges are in `uses`.
                 UseKey::Index { .. } | UseKey::Args { .. } => {}
                 UseKey::StorageTexture(t) => {
                     if let Some((_, s)) = g.storage.iter().find(|(k, _)| *k == t) {
-                        cx.io.rec.image_use(s.image, s.aspect, Use::Write);
+                        cx.io.rec.image_use(s.image, s.image_aspect, Use::Write);
                     }
                 }
                 UseKey::Watchdog => {
@@ -2060,10 +2072,10 @@ impl DrawLane {
             g.declared.push(*k);
         }
         for s in g.colors.iter().flatten() {
-            cx.io.rec.image_use(s.image, s.aspect, Use::Color);
+            cx.io.rec.image_use(s.image, s.image_aspect, Use::Color);
         }
         if let Some(d) = &g.depth {
-            cx.io.rec.image_use(d.image, d.aspect, Use::Depth { write: facts.z_write || facts.s_write });
+            cx.io.rec.image_use(d.image, d.image_aspect, Use::Depth { write: facts.z_write || facts.s_write });
         }
         let views = PassViews {
             area: tgt.area().ok_or(targets::refusal::NO_TARGET)?,

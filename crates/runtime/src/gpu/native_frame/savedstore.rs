@@ -76,7 +76,16 @@ fn program_of(e: GraphicsEntry) -> Result<GraphicsProgram, &'static str> {
         .flat_map(|(stage, list)| list.iter().filter(|b| b.kind == BindingClass::StorageImage).map(move |b| (stage, b.res, b.slot)))
         .collect();
     let pixel = (o.shaders.fragment != ash::vk::ShaderEXT::null()).then_some(o.shaders.fragment);
-    Ok(GraphicsProgram { vertex: o.shaders.vertex, pixel, set_layout: o.set_layout, pipeline_layout: o.pipeline_layout, bindings, watchdogs, storage_images, ps_early_tests: e.ps_early_tests, mrt: e.mrt })
+    // A bindless program's images and samplers: their stored rows name the array of the table each is in.
+    let bindless_slots = if o.bindless {
+        [(GfxStage::Vertex, &e.vertex), (GfxStage::Pixel, &e.pixel)]
+            .into_iter()
+            .flat_map(|(stage, list)| list.iter().filter(|b| matches!(b.kind, BindingClass::Image | BindingClass::Sampler | BindingClass::StorageImage)).map(move |b| (stage, b.res, b.slot)))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    Ok(GraphicsProgram { vertex: o.shaders.vertex, pixel, set_layout: o.set_layout, pipeline_layout: o.pipeline_layout, bindings, bindless: o.bindless, bindless_slots, watchdogs, storage_images, ps_early_tests: e.ps_early_tests, mrt: e.mrt })
 }
 
 /// The file `storecap` writes next to the capture input's manifest: one `<packet address> <refusal name>` row for each
@@ -120,6 +129,8 @@ impl SavedStore {
     /// compute, with no compile. Vulkan is up. The draws must carry their keys (`DrawLane::live_shared`).
     pub fn open_shared(root: &Path, name: &str) -> Result<SavedStore, String> {
         let c = crate::gpu::vk::ctx();
+        // A store of bindless programs (`m1-store/bindless-*`): the draws' keys are of the bindless form.
+        crate::gpu::native_pass::direct::store::tool::set_bindless_records(crate::gpu::native_pass::direct::store::shared::is_bindless_root(root));
         let (store, keys) = NativeStore::load_shared(c, root, name)?;
         let (compute, report) = startup::load_shared_compute(c, root, &keys)?;
         println!("shared store {name}: {} graphics keys, {} compute programs loaded, {} failed to load", keys.graphics.len(), report.loaded, report.failed.len());

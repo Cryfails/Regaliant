@@ -20,6 +20,7 @@
 //! them): see `render_rows`.
 
 pub(crate) mod detile;
+pub mod bindless;
 pub mod census;
 pub mod draw;
 pub mod compute;

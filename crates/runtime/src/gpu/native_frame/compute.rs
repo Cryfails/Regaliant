@@ -576,6 +576,8 @@ pub struct ComputeObject {
     pub pipeline_layout: vk::PipelineLayout,
     pub push: bool,
     pub sgpr_pc: bool,
+    /// Images and samplers are in the bindless set (set 0, the program's own set is 1; `bindless.rs`).
+    pub bindless: bool,
     pub local_size: [u32; 3],
 }
 

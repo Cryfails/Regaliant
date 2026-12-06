@@ -331,6 +331,7 @@ fn program(bindings: Vec<CsBinding>) -> CsProgram {
             pipeline_layout: Default::default(),
             push: true,
             sgpr_pc: false,
+            bindless: false,
             local_size: LOCAL,
         },
         bindings,

@@ -113,6 +113,9 @@ pub mod refusal {
     /// fixed value, so it stays refused (the read-only depth form needs a draw that writes neither).
     pub const TEXTURE_IS_TARGET_DEPTH_WRITTEN: &str = "texture_is_target:depth_written";
     pub const SGPR_RING_FULL: &str = "sgpr_ring_full";
+    /// A bindless program's SGPR block, with its bind block, is past what a uniform block holds, and the block the stage
+    /// was prepared with is one: the stored translation reads it as a storage buffer.
+    pub const BINDLESS_SGPR_FORM: &str = "bindless_sgpr_form_differs";
     /// The draw initiator is not the plain form measured on the saved frames (0 indexed, 2 auto index).
     pub const DRAW_INITIATOR: &str = "draw_initiator_unsupported";
     /// VGT_INDEX_TYPE is not 16 or 32 bits.
@@ -549,6 +552,20 @@ pub trait DrawDevice {
     fn push_descriptors(&mut self, cb: vk::CommandBuffer, layout: vk::PipelineLayout, writes: &[DescWrite]);
     /// The 8-byte SGPR push range: the dword offsets of the vertex and the pixel stage's data.
     fn push_sgpr_bases(&mut self, cb: vk::CommandBuffer, layout: vk::PipelineLayout, bases: [u32; 2]);
+    /// A bindless program (`GraphicsProgram::bindless`): binds the bindless table as set 0, once for a command buffer.
+    fn bind_bindless_set(&mut self, cb: vk::CommandBuffer, layout: vk::PipelineLayout) {
+        let _ = (cb, layout);
+    }
+    /// A bindless program's push set (set 1); the default is `push_descriptors`.
+    fn push_descriptors_bindless(&mut self, cb: vk::CommandBuffer, layout: vk::PipelineLayout, writes: &[DescWrite]) {
+        self.push_descriptors(cb, layout, writes);
+    }
+    /// A bindless program's fixed push range (`bindless::PUSH_RANGE`): the two stages' SGPR bases, the draw's sequence number
+    /// and the GPU refusal ring's address. The default is `push_sgpr_bases`.
+    fn push_bindless_constants(&mut self, cb: vk::CommandBuffer, layout: vk::PipelineLayout, bases: [u32; 2], seq: u32, ring: u64) {
+        let _ = (seq, ring);
+        self.push_sgpr_bases(cb, layout, bases);
+    }
     fn draw(&mut self, cb: vk::CommandBuffer, vertices: u32);
     /// Binds the index buffer: `offset` bytes into `buffer`, indices of type `ty`.
     fn bind_index(&mut self, cb: vk::CommandBuffer, buffer: vk::Buffer, offset: u64, ty: vk::IndexType);
@@ -587,6 +604,40 @@ impl VkDraw {
         let (ring, _mem, mapped) = c.host_buffer(RING_BYTES, vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::UNIFORM_BUFFER)?;
         Ok(VkDraw { ring, mapped, used: 0, watchdog: None })
     }
+}
+
+/// The writes of a push set, as set `set` of the pipeline layout.
+fn push_set(cb: vk::CommandBuffer, layout: vk::PipelineLayout, set: u32, writes: &[DescWrite]) {
+        let buffers: Vec<[vk::DescriptorBufferInfo; 1]> = writes
+            .iter()
+            .map(|w| match *w {
+                DescWrite::Buffer { buffer, offset, range, .. } => [vk::DescriptorBufferInfo { buffer, offset, range }],
+                _ => [vk::DescriptorBufferInfo::default()],
+            })
+            .collect();
+        let images: Vec<[vk::DescriptorImageInfo; 1]> = writes
+            .iter()
+            .map(|w| match *w {
+                DescWrite::Image { view, .. } | DescWrite::StorageImage { view, .. } => [vk::DescriptorImageInfo { sampler: vk::Sampler::null(), image_view: view, image_layout: vk::ImageLayout::GENERAL }],
+                DescWrite::DepthRead { view, .. } => [vk::DescriptorImageInfo { sampler: vk::Sampler::null(), image_view: view, image_layout: vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL }],
+                DescWrite::Sampler { sampler, .. } => [vk::DescriptorImageInfo { sampler, image_view: vk::ImageView::null(), image_layout: vk::ImageLayout::UNDEFINED }],
+                _ => [vk::DescriptorImageInfo::default()],
+            })
+            .collect();
+        let sets: Vec<vk::WriteDescriptorSet> = writes
+            .iter()
+            .enumerate()
+            .map(|(i, w)| match *w {
+                DescWrite::Buffer { binding, uniform, .. } => vk::WriteDescriptorSet::default()
+                    .dst_binding(binding)
+                    .descriptor_type(if uniform { vk::DescriptorType::UNIFORM_BUFFER } else { vk::DescriptorType::STORAGE_BUFFER })
+                    .buffer_info(&buffers[i]),
+                DescWrite::Image { binding, .. } | DescWrite::DepthRead { binding, .. } => vk::WriteDescriptorSet::default().dst_binding(binding).descriptor_type(vk::DescriptorType::SAMPLED_IMAGE).image_info(&images[i]),
+                DescWrite::StorageImage { binding, .. } => vk::WriteDescriptorSet::default().dst_binding(binding).descriptor_type(vk::DescriptorType::STORAGE_IMAGE).image_info(&images[i]),
+                DescWrite::Sampler { binding, .. } => vk::WriteDescriptorSet::default().dst_binding(binding).descriptor_type(vk::DescriptorType::SAMPLER).image_info(&images[i]),
+            })
+            .collect();
+        unsafe { crate::gpu::vk::ctx().push_descriptors(cb, vk::PipelineBindPoint::GRAPHICS, layout, set, &sets) };
 }
 
 impl DrawDevice for VkDraw {
@@ -659,36 +710,27 @@ impl DrawDevice for VkDraw {
     }
 
     fn push_descriptors(&mut self, cb: vk::CommandBuffer, layout: vk::PipelineLayout, writes: &[DescWrite]) {
-        let buffers: Vec<[vk::DescriptorBufferInfo; 1]> = writes
-            .iter()
-            .map(|w| match *w {
-                DescWrite::Buffer { buffer, offset, range, .. } => [vk::DescriptorBufferInfo { buffer, offset, range }],
-                _ => [vk::DescriptorBufferInfo::default()],
-            })
-            .collect();
-        let images: Vec<[vk::DescriptorImageInfo; 1]> = writes
-            .iter()
-            .map(|w| match *w {
-                DescWrite::Image { view, .. } | DescWrite::StorageImage { view, .. } => [vk::DescriptorImageInfo { sampler: vk::Sampler::null(), image_view: view, image_layout: vk::ImageLayout::GENERAL }],
-                DescWrite::DepthRead { view, .. } => [vk::DescriptorImageInfo { sampler: vk::Sampler::null(), image_view: view, image_layout: vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL }],
-                DescWrite::Sampler { sampler, .. } => [vk::DescriptorImageInfo { sampler, image_view: vk::ImageView::null(), image_layout: vk::ImageLayout::UNDEFINED }],
-                _ => [vk::DescriptorImageInfo::default()],
-            })
-            .collect();
-        let sets: Vec<vk::WriteDescriptorSet> = writes
-            .iter()
-            .enumerate()
-            .map(|(i, w)| match *w {
-                DescWrite::Buffer { binding, uniform, .. } => vk::WriteDescriptorSet::default()
-                    .dst_binding(binding)
-                    .descriptor_type(if uniform { vk::DescriptorType::UNIFORM_BUFFER } else { vk::DescriptorType::STORAGE_BUFFER })
-                    .buffer_info(&buffers[i]),
-                DescWrite::Image { binding, .. } | DescWrite::DepthRead { binding, .. } => vk::WriteDescriptorSet::default().dst_binding(binding).descriptor_type(vk::DescriptorType::SAMPLED_IMAGE).image_info(&images[i]),
-                DescWrite::StorageImage { binding, .. } => vk::WriteDescriptorSet::default().dst_binding(binding).descriptor_type(vk::DescriptorType::STORAGE_IMAGE).image_info(&images[i]),
-                DescWrite::Sampler { binding, .. } => vk::WriteDescriptorSet::default().dst_binding(binding).descriptor_type(vk::DescriptorType::SAMPLER).image_info(&images[i]),
-            })
-            .collect();
-        unsafe { crate::gpu::vk::ctx().push_descriptors(cb, vk::PipelineBindPoint::GRAPHICS, layout, 0, &sets) };
+        push_set(cb, layout, 0, writes);
+    }
+
+    fn bind_bindless_set(&mut self, cb: vk::CommandBuffer, layout: vk::PipelineLayout) {
+        if let Ok(t) = super::bindless::table() {
+            unsafe { crate::gpu::vk::ctx().device.cmd_bind_descriptor_sets(cb, vk::PipelineBindPoint::GRAPHICS, layout, 0, &[t.set], &[]) };
+        }
+    }
+
+    fn push_descriptors_bindless(&mut self, cb: vk::CommandBuffer, layout: vk::PipelineLayout, writes: &[DescWrite]) {
+        push_set(cb, layout, tr::PUSH_SET, writes);
+    }
+
+    fn push_bindless_constants(&mut self, cb: vk::CommandBuffer, layout: vk::PipelineLayout, bases: [u32; 2], seq: u32, ring: u64) {
+        let mut bytes = [0u8; super::bindless::PUSH_BYTES as usize];
+        bytes[..4].copy_from_slice(&bases[0].to_le_bytes());
+        bytes[4..8].copy_from_slice(&bases[1].to_le_bytes());
+        bytes[8..12].copy_from_slice(&seq.to_le_bytes());
+        bytes[16..24].copy_from_slice(&ring.to_le_bytes());
+        // Every stage of the range (Vulkan, vkCmdPushConstants: stageFlags names all stages of each range the bytes meet).
+        unsafe { crate::gpu::vk::ctx().device.cmd_push_constants(cb, layout, super::bindless::PUSH_RANGE[0].stage_flags, 0, &bytes) };
     }
 
     fn push_sgpr_bases(&mut self, cb: vk::CommandBuffer, layout: vk::PipelineLayout, bases: [u32; 2]) {
@@ -980,6 +1022,29 @@ pub(in crate::gpu) fn inert(regs: &Regs, stages: &[&StageIo]) -> bool {
     stages.iter().all(|s| !s.address_mode && !s.written.iter().any(|&w| w))
 }
 
+/// What a bindless resource is bound as.
+enum Bound {
+    Sampled(vk::ImageView, vk::ImageLayout, super::bindless::Key),
+    Storage(vk::ImageView, super::bindless::Key),
+    Sampler(vk::Sampler, super::bindless::Key),
+}
+
+/// The table index of resource `res` of `stage`: the slot of its view or sampler, which must be in the array the stored
+/// translation declared for the resource (an exact compare: any difference is a named refusal, never another array's slot).
+fn bindless_index(program: &GraphicsProgram, stage: GfxStage, res: usize, what: Bound) -> Result<u32, &'static str> {
+    let binding = program.bindless_slots.iter().find(|(s, r, _)| *s == stage && *r as usize == res).map(|b| b.2).ok_or(refusal::STORE_BINDINGS_DIFFER)?;
+    let mut table = super::bindless::table().map_err(|_| super::bindless::UNAVAILABLE)?;
+    let slot = match what {
+        Bound::Sampled(view, layout, key) => table.sampled(view, layout, binding, Some(key))?,
+        Bound::Storage(view, key) => table.storage(view, binding, Some(key))?,
+        Bound::Sampler(sampler, key) => table.sampler(sampler, Some(key))?,
+    };
+    if slot.binding != binding {
+        return Err(super::bindless::BINDING_DIFFERS);
+    }
+    Ok(slot.index)
+}
+
 /// The store names every resource the translation binds (`store_bindings_differ` otherwise).
 fn check_program(program: &GraphicsProgram, stage: GfxStage, items: &[Item]) -> Result<(), &'static str> {
     let named = |res: usize, kind: BindKind| program.bindings.iter().any(|(s, b)| *s == stage && b.res as usize == res && b.kind == kind);
@@ -1051,6 +1116,8 @@ pub struct DrawLane {
     named: BTreeSet<(u64, String)>,
     /// What this frame's recorded draws wrote without reading (see `reads::Wrote`).
     wrote: reads::Wrote,
+    /// The command buffer the bindless set was last bound in (a command buffer's bindings are undefined when it begins again).
+    bindless_in: Option<vk::CommandBuffer>,
 }
 
 /// The loop watchdog's slots of the frame: the buffer is zeroed once, at the first draw that needs one, and each
@@ -1340,7 +1407,7 @@ fn note_target_writes(regs: &Regs, cx: &mut Ctx<'_>, unknown: &mut Option<&'stat
 
 impl DrawLane {
     pub fn new(dev: Box<dyn DrawDevice>, stages: Box<dyn Stages>) -> DrawLane {
-        DrawLane { dev, stages, group: None, last: None, wd: WatchdogBook::default(), stored: Vec::new(), named: BTreeSet::new(), wrote: reads::Wrote::default() }
+        DrawLane { dev, stages, group: None, last: None, wd: WatchdogBook::default(), stored: Vec::new(), named: BTreeSet::new(), wrote: reads::Wrote::default(), bindless_in: None }
     }
 
     /// The real lane: the process's Vulkan device and the old core's stage preparation.
@@ -1770,11 +1837,17 @@ impl DrawLane {
         self.dev.bind_shaders(cb, program.vertex, program.pixel);
         let mut writes: Vec<DescWrite> = Vec::new();
         let mut sgpr_pc_used = false;
-        for (io, items) in [(Some(&pair.vertex), &v_items), (pair.pixel.as_ref(), &p_items)] {
+        for (io, items, stage) in [(Some(&pair.vertex), &v_items, GfxStage::Vertex), (pair.pixel.as_ref(), &p_items, GfxStage::Pixel)] {
             let Some(io) = io else { continue };
             let mut data = io.sgpr_data.clone();
             let mut sgpr_item = None;
             let mut stage_writes: Vec<DescWrite> = Vec::new();
+            // A bindless program's bind block: the table index of each image and sampler resource, after the SGPR data
+            // the stage was prepared with (`tr::bind_info_offset`); 0 is the null slot.
+            let bind_at = data.len();
+            if program.bindless {
+                data.resize(bind_at + (tr::BIND_INFO_DWORDS as usize) * io.resources.len(), 0);
+            }
             for item in items {
                 match *item {
                     Item::Sgpr { binding, uniform } => sgpr_item = Some((binding, uniform)),
@@ -1787,17 +1860,31 @@ impl DrawLane {
                     Item::Image { binding, res } => {
                         let t = io.texture(res)?;
                         let (_, s) = group.textures.iter().find(|(k, _)| *k == t).ok_or(refusal::BINDING_MISMATCH)?;
-                        stage_writes.push(if group.depth_read.contains(&t) { DescWrite::DepthRead { binding, view: s.view } } else { DescWrite::Image { binding, view: s.view } });
+                        let depth = group.depth_read.contains(&t);
+                        if program.bindless {
+                            let layout = if depth { vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL } else { vk::ImageLayout::GENERAL };
+                            data[bind_at + tr::BIND_INFO_DWORDS as usize * res] = bindless_index(program, stage, res, Bound::Sampled(s.view, layout, super::bindless::Key::tsharp(&t, if depth { super::bindless::Purpose::DepthRead } else { super::bindless::Purpose::Sampled })))?;
+                        } else {
+                            stage_writes.push(if depth { DescWrite::DepthRead { binding, view: s.view } } else { DescWrite::Image { binding, view: s.view } });
+                        }
                     }
                     Item::Sampler { binding, res } => {
                         let s = (io.sampler(res)?, io.uses_of(res));
                         let (_, smp) = group.samplers.iter().find(|(k, _)| *k == s).ok_or(refusal::BINDING_MISMATCH)?;
-                        stage_writes.push(DescWrite::Sampler { binding, sampler: *smp });
+                        if program.bindless {
+                            data[bind_at + tr::BIND_INFO_DWORDS as usize * res] = bindless_index(program, stage, res, Bound::Sampler(*smp, super::bindless::Key::ssharp(&s.0, false)))?;
+                        } else {
+                            stage_writes.push(DescWrite::Sampler { binding, sampler: *smp });
+                        }
                     }
                     Item::StorageImage { binding, res } => {
                         let t = io.storage_texture(res)?;
                         let (_, s) = group.storage.iter().find(|(k, _)| *k == t).ok_or(refusal::BINDING_MISMATCH)?;
-                        stage_writes.push(DescWrite::StorageImage { binding, view: s.view });
+                        if program.bindless {
+                            data[bind_at + tr::BIND_INFO_DWORDS as usize * res] = bindless_index(program, stage, res, Bound::Storage(s.view, super::bindless::Key::tsharp(&t, super::bindless::Purpose::Storage)))?;
+                        } else {
+                            stage_writes.push(DescWrite::StorageImage { binding, view: s.view });
+                        }
                     }
                     Item::Watchdog { binding } => {
                         let buffer = self.wd.buffer.ok_or(cs_refusal::WATCHDOG_UNAVAILABLE)?;
@@ -1808,6 +1895,10 @@ impl DrawLane {
                 }
             }
             if let Some((binding, uniform)) = sgpr_item {
+                // The stored translation declared a uniform block only where the block with its bind block fit one.
+                if program.bindless && uniform && data.len() as u32 > tr::SGPR_UBO_MAX_DWORDS {
+                    return Err(refusal::BINDLESS_SGPR_FORM);
+                }
                 let align = if uniform { self.dev.min_uniform_alignment() } else { self.dev.min_storage_alignment() };
                 let up = self.dev.upload(&data, align)?;
                 let range = if uniform { up.len.next_multiple_of(16) } else { up.len };
@@ -1816,10 +1907,20 @@ impl DrawLane {
             sgpr_pc_used |= io.sgpr_pc.is_some();
             writes.extend(stage_writes);
         }
-        self.dev.push_descriptors(cb, program.pipeline_layout, &writes);
-        if sgpr_pc_used {
+        if program.bindless {
+            if self.bindless_in != Some(cb) {
+                self.dev.bind_bindless_set(cb, program.pipeline_layout);
+                self.bindless_in = Some(cb);
+            }
+            self.dev.push_descriptors_bindless(cb, program.pipeline_layout, &writes);
             // Each stage's data block starts at its binding's offset: the dword offset the shader adds is 0.
-            self.dev.push_sgpr_bases(cb, program.pipeline_layout, [0, 0]);
+            self.dev.push_bindless_constants(cb, program.pipeline_layout, [0, 0], at.seq as u32, cx.ring);
+        } else {
+            self.dev.push_descriptors(cb, program.pipeline_layout, &writes);
+            if sgpr_pc_used {
+                // Each stage's data block starts at its binding's offset: the dword offset the shader adds is 0.
+                self.dev.push_sgpr_bases(cb, program.pipeline_layout, [0, 0]);
+            }
         }
         // The index buffer, bound again only when it changes inside the instance.
         let index = match issue {
@@ -2138,11 +2239,13 @@ impl DrawConsumer for DrawLane {
         // Command buffer state is undefined when recording begins again (Vulkan spec, vkBeginCommandBuffer), and the
         // recorder begins the same handle after each submit: the emitted state of before the close proves nothing.
         self.last = None;
+        self.bindless_in = None;
     }
 
     fn begin_frame(&mut self) {
         self.end_group();
         self.last = None;
+        self.bindless_in = None;
         self.named.clear();
         self.wrote.clear();
         self.dev.begin_frame();

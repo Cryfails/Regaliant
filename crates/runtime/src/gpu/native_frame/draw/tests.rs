@@ -257,6 +257,8 @@ fn program(bindings: Vec<(GfxStage, CsBinding)>, pixel: bool) -> Arc<GraphicsPro
         set_layout: vk::DescriptorSetLayout::null(),
         pipeline_layout: vk::PipelineLayout::from_raw(5),
         bindings,
+        bindless: false,
+        bindless_slots: Vec::new(),
         watchdogs: Vec::new(),
         storage_images: Vec::new(),
         ps_early_tests: false,

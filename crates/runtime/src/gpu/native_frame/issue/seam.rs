@@ -492,6 +492,11 @@ pub struct GraphicsProgram {
     pub set_layout: vk::DescriptorSetLayout,
     pub pipeline_layout: vk::PipelineLayout,
     pub bindings: Vec<(GfxStage, CsBinding)>,
+    /// The program's images and samplers are in the bindless table (its layout is `[table, own set]`).
+    pub bindless: bool,
+    /// With `bindless`: (stage, plan resource index, the array's binding in the table) of each image and sampler the
+    /// stored translation reads, and each storage image.
+    pub bindless_slots: Vec<(GfxStage, u32, u32)>,
     /// The descriptor binding of each stage's loop-watchdog scratch buffer (a stage with a loop has one: a PC safety
     /// record, not one of the game's inputs; the draw gives each draw its own zeroed slot and reads them back).
     pub watchdogs: Vec<(GfxStage, u32)>,

@@ -934,6 +934,13 @@ impl NativeImages {
         match verdict {
             Touch::Replace => {
                 if let Some(old) = self.surfaces.remove(&base) {
+                    // The surface's views take their table slots (and keys) out: a slot is handed out again only after the
+                    // fence of the last frame that used it (`bindless::Slots`).
+                    if let Some(mut table) = super::bindless::existing() {
+                        for v in old.views.values() {
+                            table.release_view(*v);
+                        }
+                    }
                     self.graveyard.push(old);
                 }
             }
@@ -1446,6 +1453,10 @@ impl ImageStore for NativeImages {
         // `written()` and the final copy mean the frame's own writes: the record starts empty.
         self.ledger = WriteLedger::default();
         self.frame_no += 1;
+        // The frame that ended is finished (its final submit completed): the slots it was the last user of are free.
+        if let Some(mut table) = super::bindless::existing() {
+            table.frame_start(self.frame_no);
+        }
     }
 }
 

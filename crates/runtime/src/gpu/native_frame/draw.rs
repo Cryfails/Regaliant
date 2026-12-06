@@ -386,6 +386,10 @@ pub struct StageMem<'a> {
 pub trait Stages {
     /// The draw's two stages from its registers; `mem` is what the lane reads guest words and the frame's surfaces from.
     fn prepare(&mut self, regs: &Regs, mem: &StageMem<'_>) -> Result<StagePair, &'static str>;
+    /// The detail of the last refusal of `prepare`, when the lane keeps one.
+    fn last_refusal(&self) -> Option<&'static str> {
+        None
+    }
     /// The next frame of a session starts.
     fn begin_frame(&mut self) {}
 }
@@ -1284,12 +1288,12 @@ impl DrawLane {
     /// it, and their memory goes on the book; the buffer and image ranges its stages store to go on the book. Only
     /// what cannot be known (stages that did not prepare, an unbounded or pointer store, a target whose extent is not
     /// modelled) raises `unknown`, with its cause.
-    fn note_skipped_writes(&mut self, c: &CommandCtx<'_>, cx: &mut Ctx<'_>, prepared: Option<&StagePair>, refusal_name: &'static str) {
+    fn note_skipped_writes(&mut self, at: &At, c: &CommandCtx<'_>, cx: &mut Ctx<'_>, prepared: Option<&StagePair>, refusal_name: &'static str) {
         let fresh;
         let pair = match prepared {
             Some(p) => Some(p),
             None if refusal_name == refusal::STAGE_PREPARE_FAILED => None,
-            None => match self.stages.prepare(c.regs, &StageMem { arena: cx.io.arena, images: &*cx.images, sub: cx.io.arena.submission(c.queue, c.submit) }) {
+            None => match self.stages.prepare(c.regs, &StageMem { arena: cx.io.arena, images: &*cx.images, sub: cx.io.arena.submission(at.queue, at.submit) }) {
                 Ok(p) => {
                     fresh = p;
                     Some(&fresh)
@@ -1517,7 +1521,7 @@ impl DrawLane {
         let Some(issue) = planned else { return Ok(Drawn::default()) };
         let regs = c.regs;
         self.stored.clear();
-        let pair: &StagePair = prepared.insert(self.stages.prepare(regs, &StageMem { arena: cx.io.arena, images: &*cx.images, sub: cx.io.arena.submission(c.queue, c.submit) })?);
+        let pair: &StagePair = prepared.insert(self.stages.prepare(regs, &StageMem { arena: cx.io.arena, images: &*cx.images, sub: cx.io.arena.submission(at.queue, at.submit) })?);
         for io in [Some(&pair.vertex), pair.pixel.as_ref()].into_iter().flatten() {
             for b in &io.bindings {
                 if let BindingKind::StorageImage(res) = b.kind {
@@ -2115,11 +2119,15 @@ impl DrawConsumer for DrawLane {
                 Verdict::Done
             }
             Err(s) => {
-                self.note_skipped_writes(c, cx, prepared.as_ref(), s.name);
+                self.note_skipped_writes(at, c, cx, prepared.as_ref(), s.name);
                 for base in std::mem::take(&mut self.stored) {
                     cx.images.refused_write(base);
                 }
-                let mut h = Hole::new(s.name, c.at);
+                // A stage that did not prepare names its cause (`stage_prepare_failed:<detail>`); the verdict keeps the name.
+                let mut h = match self.stages.last_refusal() {
+                    Some(d) if s.name == refusal::STAGE_PREPARE_FAILED => Hole::new(format!("{}:{d}", s.name), c.at),
+                    _ => Hole::new(s.name, c.at),
+                };
                 h.at = Some(*at);
                 h.area = s.area;
                 cx.io.holes.hole(h);

@@ -1811,7 +1811,7 @@ mod tests {
         assert_eq!((v.format, v.dst_sel), (75, 0xFAC));
         assert_eq!(buffer_spec(false, &v), buffer(0, 0));
         assert_eq!(buffer_spec(true, &v), buffer(75, 0xFAC));
-        assert_eq!(default_resource(&rdna::analysis::Resource { kind: ResKind::Buffer, dwords: Vec::new(), written: false, read: true, formatted: false, atomic: false, table: None, extent: None }), Some(buffer(0, 0)));
+        assert_eq!(default_resource(&rdna::analysis::Resource { kind: ResKind::Buffer, dwords: Vec::new(), written: false, read: true, formatted: false, atomic: false, table: None, extent: None, proven_extent: None }), Some(buffer(0, 0)));
     }
 
     #[test]

@@ -35,7 +35,7 @@ fn main() {
         let base: u16 = files.get(3).and_then(|x| x.parse().ok()).unwrap_or(0);
         let plan = rdna::analysis::analyze_opts(&insts, users, base, gpu);
         for (i, r) in plan.resources.iter().enumerate() {
-            println!("resource {i}: {:?} read {} written {}", r.kind, r.read, r.written);
+            println!("resource {i}: {:?} read {} written {} extent {:?} proven_extent {:?}", r.kind, r.read, r.written, r.extent, r.proven_extent);
             for (k, d) in r.dwords.iter().enumerate() {
                 println!("    dword {k}: {d:?}");
             }

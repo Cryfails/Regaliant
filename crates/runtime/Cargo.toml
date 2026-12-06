@@ -18,6 +18,8 @@ path = "src/main.rs"
 # Test builds only: the translator caps every loop (`rdna/loop-watchdog`) and the native frame binds the record buffer
 # and reads it back each frame. Default builds run the game's loops as written.
 loop-watchdog = ["rdna/loop-watchdog"]
+# Test-only: every draw's stages are prepared by the old core and by the native decode, and compared (`native_frame::stage_compare`).
+stage-compare = []
 
 [dependencies]
 sce-elf = { path = "../sce-elf" }
@@ -77,10 +79,6 @@ windows-sys = { version = "0.61", features = [
     "Win32_Devices_DeviceAndDriverInstallation",
     "Win32_System_IO",
 ] }
-
-[features]
-# Test-only: every draw's stages are prepared by the old core and by the native decode, and compared (`native_frame::stage_compare`).
-stage-compare = []
 
 [build-dependencies]
 cc = "1"

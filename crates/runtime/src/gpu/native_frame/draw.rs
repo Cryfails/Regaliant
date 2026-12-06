@@ -241,6 +241,12 @@ impl StageIo {
     /// A prepared stage as the lane takes it: the program, its translation, the descriptors it read and the SGPR data.
     pub fn build(insts: &[rdna::Inst], tr: &Translated, code_hash: u64, resources: Vec<Resolved>, reads: Vec<(u64, u64)>, sgpr_data: Vec<u32>) -> StageIo {
         let d = tr.derived();
+        // A global base the old core leaves unsized takes the extent the shader's own loads prove (`proven_extent`:
+        // only this path reads it; the resolved resources the old core sizes its bindings by keep `extent`).
+        let resources = resources.into_iter().enumerate().map(|(i, r)| match (r, tr.plan.resources.get(i)) {
+            (Resolved::Global(base, None), Some(res)) if res.kind == rdna::analysis::ResKind::Global => Resolved::Global(base, res.proven_extent.map(u64::from)),
+            (r, _) => r,
+        }).collect();
         StageIo {
             code_hash,
             bindings: tr.out.bindings.clone(),

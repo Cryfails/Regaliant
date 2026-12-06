@@ -104,16 +104,51 @@ pub(crate) struct KeyList {
 
 static NEXT: AtomicU64 = AtomicU64::new(0);
 
-/// `m1-store/shared` is the place the shared store lives (G181), and `m1-store/nowd-<sha>` the one other kind of root: the
-/// store of a build without the loop watchdog (its translations differ, so it is a store of its own, never added to
-/// `shared`). A root that does not resolve to either is refused.
+/// Where a build may write. `m1-store/shared` is the place the shared store lives (G181); it is add-only, so any build may
+/// add to it (`publish_entry` never replaces). Any other root is a NEW folder directly under `m1-store/`: it is empty or
+/// absent, or it holds only this build's own translator folders (a second save built into the same root), so a root
+/// made by another build, and any other folder (a capture input, a per-save store), is never written into another
+/// root's name. The old pipeline cache (`pipelines`) is never a root.
 pub(super) fn check_location(root: &Path) -> Result<PathBuf, String> {
     let resolved = resolved(root)?;
     let parts: Vec<String> = resolved.components().map(|c| c.as_os_str().to_string_lossy().to_lowercase()).collect();
-    match parts.as_slice() {
-        [.., store, shared] if store == "m1-store" && (shared == "shared" || shared.starts_with("nowd-")) => Ok(resolved),
-        _ => Err(format!("the shared store lives only under m1-store/shared or m1-store/nowd-<sha>, not {}", root.display())),
+    let refuse = || Err(format!("the store builds only into m1-store/shared or a new folder directly under m1-store, not {}", root.display()));
+    let [.., store, name] = parts.as_slice() else { return refuse() };
+    if store != "m1-store" || name.is_empty() || parts.iter().any(|part| part == "pipelines") {
+        return refuse();
     }
+    if name == "shared" || owns_or_empty(&resolved) {
+        return Ok(resolved);
+    }
+    refuse()
+}
+
+/// Whether `root` is absent or empty, or holds only `saves/` and driver folders that hold only this build's translator folder.
+fn owns_or_empty(root: &Path) -> bool {
+    let hash = rdna::SOURCE_HASH;
+    let mine = format!("{}-{}", binary_magic_name(), &hash[..hash.len().min(16)]);
+    let entries = match fs::read_dir(root) {
+        Ok(entries) => entries,
+        Err(e) => return e.kind() == io::ErrorKind::NotFound,
+    };
+    for entry in entries {
+        let Ok(entry) = entry else { return false };
+        let Ok(kind) = entry.file_type() else { return false };
+        if !kind.is_dir() {
+            return false;
+        }
+        if entry.file_name() == "saves" {
+            continue;
+        }
+        let Ok(inner) = fs::read_dir(entry.path()) else { return false };
+        for tail in inner {
+            let Ok(tail) = tail else { return false };
+            if tail.file_name().to_string_lossy() != mine || !tail.file_type().is_ok_and(|k| k.is_dir()) {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 fn hex(k: u64) -> String {
@@ -639,8 +674,35 @@ mod tests {
         assert!(keys_path(Path::new("r"), "../x").is_err());
         assert!(keys_path(Path::new("r"), "title-782062f5").is_ok());
         assert!(check_location(Path::new("G:/a/m1-store/shared")).is_ok());
-        assert!(check_location(Path::new("a/m1-store/nowd-0123abcd")).is_ok());
-        assert!(check_location(Path::new("G:/a/m1-store/title-782062f5")).is_err());
         assert!(check_location(Path::new("G:/a/m1-store")).is_err());
+    }
+
+    #[test]
+    fn a_new_folder_under_m1_store_is_a_root_and_another_builds_root_or_the_pipeline_cache_is_not() {
+        let temp = Temp::new();
+        let store = temp.0.join("m1-store");
+        // A new folder (absent) directly under m1-store, and an empty one.
+        assert!(check_location(&store.join("m1u6-abcd")).is_ok());
+        fs::create_dir_all(store.join("empty")).unwrap();
+        assert!(check_location(&store.join("empty")).is_ok());
+        // Not directly under m1-store, and the old pipeline cache's name.
+        assert!(check_location(&temp.0.join("elsewhere").join("x")).is_err());
+        assert!(check_location(&store.join("pipelines")).is_err());
+        assert!(check_location(&store.join("m1u6-abcd").join("pipelines")).is_err());
+        // A root this build made (a second save into it) is accepted; the same root under another build's translator is not.
+        let mine = format!("{}-{}", binary_magic_name(), &rdna::SOURCE_HASH[..16]);
+        fs::create_dir_all(store.join("own").join("driver-1").join(&mine)).unwrap();
+        fs::create_dir_all(store.join("own").join("saves")).unwrap();
+        assert!(check_location(&store.join("own")).is_ok());
+        fs::create_dir_all(store.join("other").join("driver-1").join("DSA7B005-0000000000000000")).unwrap();
+        assert!(check_location(&store.join("other")).is_err());
+        fs::create_dir_all(store.join("own").join("driver-1").join("DSA7B005-0000000000000000")).unwrap();
+        assert!(check_location(&store.join("own")).is_err());
+        // A capture input (files at its top) is no root; shared is always one (add-only).
+        fs::create_dir_all(store.join("some-input")).unwrap();
+        fs::write(store.join("some-input").join("manifest.txt"), "x").unwrap();
+        assert!(check_location(&store.join("some-input")).is_err());
+        fs::create_dir_all(store.join("shared").join("driver-1").join("DSA7B005-0000000000000000")).unwrap();
+        assert!(check_location(&store.join("shared")).is_ok());
     }
 }

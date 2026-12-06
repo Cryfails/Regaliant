@@ -3107,10 +3107,10 @@ mod tests {
     fn resource_write_bits_check_counts_differences_and_absence() {
         let witness = [Resource {
             kind: ResKind::Buffer, written: true, formatted: false, read: false, atomic: false,
-            extent: None, table: None, dwords: Vec::new(),
+            extent: None, proven_extent: None, table: None, dwords: Vec::new(),
         }, Resource {
             kind: ResKind::Global, written: false, formatted: false, read: true, atomic: false,
-            extent: None, table: None, dwords: Vec::new(),
+            extent: None, proven_extent: None, table: None, dwords: Vec::new(),
         }];
         let mut check = ResourceWriteCheck::default();
         assert_eq!(check.line(),

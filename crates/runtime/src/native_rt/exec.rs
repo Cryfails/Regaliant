@@ -4892,6 +4892,7 @@ fn ws_census() -> String {
     pages.sort_unstable_by_key(|e| e & !0xfff);
     let (gb, ge) = (crate::mem::GUEST_BASE as usize, crate::mem::GUEST_END as usize);
     let mut guest = [0u64; 2];
+    let mut by_owner = [0u64; 256];
     let mut kinds = [0u64; 3];
     let mut by_alloc: HashMap<usize, (u64, usize)> = HashMap::default();
     let mut region = (0usize, 0usize, 0u32, 0usize);
@@ -4899,6 +4900,7 @@ fn ws_census() -> String {
         let a = e & !0xfff;
         if a >= gb && a < ge {
             guest[((e >> 8) & 1) as usize] += 1;
+            by_owner[crate::engine::owner(a as u64) as usize] += 1;
             continue;
         }
         if !(a >= region.0 && a < region.1) {
@@ -4922,10 +4924,53 @@ fn ws_census() -> String {
     top.sort_by_key(|x| std::cmp::Reverse(x.1 .0));
     let n_allocs = top.len();
     let tops = top.iter().take(10).map(|(b, (p, span))| format!("{b:#x} {} MiB of {} MiB", mib(*p), span >> 20)).collect::<Vec<_>>().join(", ");
+    // The guest's resident pages by the engine allocator owning their MiB (0: none, its pages
+    // free in the engine's table or outside it).
+    let names = crate::engine::names();
+    let mut owners: Vec<(usize, u64)> = by_owner.iter().enumerate().filter(|x| *x.1 > 0).map(|(i, &p)| (i, p)).collect();
+    owners.sort_by_key(|x| std::cmp::Reverse(x.1));
+    let owners = owners.iter().take(14).map(|(i, p)| format!("{} {} MiB", names.get(&(*i as u8)).cloned().unwrap_or_else(|| if *i == 0 { "none".into() } else { format!("id {i}") }), mib(*p))).collect::<Vec<_>>().join(", ");
     format!(
-        "{} MiB in {} pages: the guest's span {} MiB ({} MiB of it shared), the modules' images {} MiB, mapped files {} MiB, other private memory {} MiB in {} allocations (the largest by resident MiB, with the span reached: {}); read in {:.0} ms",
-        mib(n as u64), n, mib(guest[0] + guest[1]), mib(guest[1]), mib(kinds[0]), mib(kinds[1]), mib(kinds[2]), n_allocs, tops, t0.elapsed().as_secs_f64() * 1e3
+        "{} MiB in {} pages: the guest's span {} MiB ({} MiB of it shared; by the engine's owner: {}), the modules' images {} MiB, mapped files {} MiB, other private memory {} MiB in {} allocations (the largest by resident MiB, with the span reached: {}); read in {:.0} ms",
+        mib(n as u64), n, mib(guest[0] + guest[1]), mib(guest[1]), owners, mib(kinds[0]), mib(kinds[1]), mib(kinds[2]), n_allocs, tops, t0.elapsed().as_secs_f64() * 1e3
     )
+}
+
+/// `DS_NATIVE_WS_MAX_MIB=<n>` (trial): this process's working set held to at most n MiB, a hard
+/// maximum (`SetProcessWorkingSetSizeEx`): past it Windows takes this process's own least
+/// recently used pages out (to the standby list, in memory until another program needs it, or
+/// compressed), not other programs'. Set once when the memory thread starts.
+fn apply_ws_cap() {
+    use windows_sys::Win32::System::Memory::{SetProcessWorkingSetSizeEx, QUOTA_LIMITS_HARDWS_MAX_ENABLE, QUOTA_LIMITS_HARDWS_MIN_DISABLE};
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    let Some(mib) = std::env::var("DS_NATIVE_WS_MAX_MIB").ok().and_then(|v| v.parse::<u64>().ok()).filter(|&m| m >= 1024) else { return };
+    let ok = unsafe { SetProcessWorkingSetSizeEx(GetCurrentProcess(), 256 << 20, (mib as usize) << 20, QUOTA_LIMITS_HARDWS_MIN_DISABLE | QUOTA_LIMITS_HARDWS_MAX_ENABLE) };
+    if ok != 0 {
+        crate::info!("native exec: the working set held to at most {mib} MiB (a hard maximum: this process's least recently used pages go first)");
+    } else {
+        crate::warn!("native exec: the working set's maximum of {mib} MiB refused (error {})", std::io::Error::last_os_error());
+    }
+}
+
+/// This process's page faults a second since the last call (soft and hard together), for the
+/// memory line.
+fn fault_rate() -> String {
+    use windows_sys::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    static LAST: parking_lot::Mutex<Option<(u32, Instant)>> = parking_lot::Mutex::new(None);
+    let mut c: PROCESS_MEMORY_COUNTERS = unsafe { std::mem::zeroed() };
+    c.cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
+    if unsafe { GetProcessMemoryInfo(GetCurrentProcess(), &mut c, c.cb) } == 0 {
+        return "?".into();
+    }
+    let now = Instant::now();
+    let mut g = LAST.lock();
+    let r = match *g {
+        Some((n, t)) => format!("{:.0}", c.PageFaultCount.wrapping_sub(n) as f64 / now.duration_since(t).as_secs_f64().max(1e-3)),
+        None => "?".into(),
+    };
+    *g = Some((c.PageFaultCount, now));
+    r
 }
 
 /// This process's committed (private) and resident memory in MiB.
@@ -5027,7 +5072,8 @@ fn memory_line_own(phys: u64, commit: u64) -> String {
     let (bl, bn, bm, bmn) = ::native::gpu::buffer_census();
     let ic = |i: usize| EXEC_IMG_CENSUS[i].load(Ordering::Relaxed);
     format!(
-        "{phys} MiB of memory and {commit} MiB of commit available; this process {private} MiB committed, {resident} MiB resident; video memory (the process) {vram}; the executor's images {} MiB (and {} MiB over main's memory; its image blocks and slabs {} MiB (the slabs' {} MiB given out, {} MiB free; slabs made ahead {}, on its thread {}, freed empty {}), {} images in memory of their own, {} made with fewer levels than their T#s name (their extent's chain; {} uploads past it left out), its imports of main's memory {} ({} MiB)), its mirror's pages {} MiB (in {} MiB of blocks; by owner: {}; bound so far by the records' V#s {} MiB, their global pointers with an extent {} MiB, without one {} MiB; records whose V#s claimed short of their range {}), its buffers {} MiB in video memory ({}) and {} MiB mapped ({}; the largest, MiB: {}), snapshots held {} MiB, queued uploads {} MiB",
+        "{phys} MiB of memory and {commit} MiB of commit available; this process {private} MiB committed, {resident} MiB resident ({} page faults a second); video memory (the process) {vram}; the executor's images {} MiB (and {} MiB over main's memory; its image blocks and slabs {} MiB (the slabs' {} MiB given out, {} MiB free; slabs made ahead {}, on its thread {}, freed empty {}), {} images in memory of their own, {} made with fewer levels than their T#s name (their extent's chain; {} uploads past it left out), its imports of main's memory {} ({} MiB)), its mirror's pages {} MiB (in {} MiB of blocks; by owner: {}; bound so far by the records' V#s {} MiB, their global pointers with an extent {} MiB, without one {} MiB; records whose V#s claimed short of their range {}), its buffers {} MiB in video memory ({}) and {} MiB mapped ({}; the largest, MiB: {}), snapshots held {} MiB, queued uploads {} MiB",
+        fault_rate(),
         EXEC_IMAGE_BYTES.load(Ordering::Relaxed) >> 20,
         EXEC_SHARED_BYTES.load(Ordering::Relaxed) >> 20,
         ic(0) >> 20,
@@ -17201,6 +17247,7 @@ fn run(rx: Receiver<Msg>) {
     // of the executor's running for seconds at times.)
     if continuous() {
         let _ = std::thread::Builder::new().name("native-exec-memory".into()).spawn(|| {
+            apply_ws_cap();
             let mut good_since: Option<Instant> = None;
             let mut stuck_said: u64 = 0;
             let mut ticks = 0u64;

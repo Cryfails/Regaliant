@@ -160,6 +160,9 @@ unsafe impl std::alloc::GlobalAlloc for GuardedAlloc {
             report_huge_alloc(l.size());
         }
         let p = unsafe { heap::HostAlloc.alloc(l) };
+        if !p.is_null() {
+            heapsites::count(p, l.size() as i64);
+        }
         if heapsites::tracked(l.size()) {
             heapsites::note_alloc(p, l.size());
         }
@@ -170,12 +173,16 @@ unsafe impl std::alloc::GlobalAlloc for GuardedAlloc {
             report_huge_alloc(l.size());
         }
         let p = unsafe { heap::HostAlloc.alloc_zeroed(l) };
+        if !p.is_null() {
+            heapsites::count(p, l.size() as i64);
+        }
         if heapsites::tracked(l.size()) {
             heapsites::note_alloc(p, l.size());
         }
         p
     }
     unsafe fn dealloc(&self, p: *mut u8, l: std::alloc::Layout) {
+        heapsites::count(p, -(l.size() as i64));
         if heapsites::tracked(l.size()) {
             heapsites::note_free(p);
         }
@@ -189,6 +196,10 @@ unsafe impl std::alloc::GlobalAlloc for GuardedAlloc {
             heapsites::note_free(p);
         }
         let q = unsafe { heap::HostAlloc.realloc(p, l, new_size) };
+        if !q.is_null() {
+            heapsites::count(p, -(l.size() as i64));
+            heapsites::count(q, new_size as i64);
+        }
         if heapsites::tracked(new_size) {
             heapsites::note_alloc(q, new_size);
         }

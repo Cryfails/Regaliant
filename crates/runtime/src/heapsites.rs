@@ -60,6 +60,29 @@ fn slot(p: usize) -> usize {
     (((p >> 4) as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> (64 - 21)) as usize
 }
 
+/// Every host allocation's bytes while the tracker is on (allocated less freed since it started),
+/// in shards picked by the thread's stack so the allocating threads share no cache line: what the
+/// heap holds live, beside what its arenas keep resident (the working set's census).
+#[repr(align(64))]
+struct Shard(std::sync::atomic::AtomicI64);
+const SHARDS: usize = 32;
+static LIVE: [Shard; SHARDS] = [const { Shard(std::sync::atomic::AtomicI64::new(0)) }; SHARDS];
+
+/// Live bytes by the 64 MiB of address space a block starts in (the first 64 GiB; the rest in the
+/// last), to match the heap's blocks to the working set's regions.
+const GRANULES: usize = 1025;
+static BY_GRANULE: [std::sync::atomic::AtomicI64; GRANULES] = [const { std::sync::atomic::AtomicI64::new(0) }; GRANULES];
+
+/// Counts `delta` bytes of any allocation at `p` (the tracker on).
+#[inline]
+pub fn count(p: *const u8, delta: i64) {
+    if MIN.load(Ordering::Relaxed) != 0 {
+        let x = 0u8;
+        LIVE[(std::ptr::addr_of!(x) as usize >> 20) % SHARDS].0.fetch_add(delta, Ordering::Relaxed);
+        BY_GRANULE[((p as usize) >> 26).min(GRANULES - 1)].fetch_add(delta, Ordering::Relaxed);
+    }
+}
+
 /// Whether a block of `size` bytes is tracked.
 #[inline]
 pub fn tracked(size: usize) -> bool {
@@ -204,8 +227,10 @@ pub fn report() {
         }
         unlock();
     }
+    let all: i64 = LIVE.iter().map(|x| x.0.load(Ordering::Relaxed)).sum();
     let mut out = format!(
-        "heap sites: {:.2} GiB live in {count} blocks of at least {} bytes over {nsites} sites ({} not tracked, {} frees not found); the largest:",
+        "heap sites: every allocation {:.2} GiB live (since the tracker started); {:.2} GiB live in {count} blocks of at least {} bytes over {nsites} sites ({} not tracked, {} frees not found); the largest:",
+        all as f64 / (1u64 << 30) as f64,
         live as f64 / (1u64 << 30) as f64,
         MIN.load(Ordering::Relaxed),
         MISSED[0].load(Ordering::Relaxed),
@@ -216,6 +241,10 @@ pub fn report() {
         let names: Vec<String> = s.frames[..s.n as usize].iter().map(|&f| crate::exception::host_symbol(f as u64)).filter(|n| !(n.contains("alloc::") || n.contains("GuardedAlloc") || n.contains("heap::") || n.contains("mi_") || n.contains("__rust"))).take(7).collect();
         out.push_str(&format!("\n    {:.1} MiB in {} blocks ({} allocated): {}", s.live as f64 / (1u64 << 20) as f64, s.count, s.allocs, names.join(" < ")));
     }
+    let mut g: Vec<(usize, i64)> = BY_GRANULE.iter().enumerate().map(|(i, x)| (i, x.load(Ordering::Relaxed))).filter(|x| x.1 > (1 << 20)).collect();
+    g.sort_by_key(|x| std::cmp::Reverse(x.1));
+    out.push_str(&format!("
+    live by the 64 MiB they start in: {}", g.iter().take(24).map(|(i, b)| if *i == GRANULES - 1 { format!("64 GiB and up {} MiB", b >> 20) } else { format!("{:#x} {} MiB", (*i as u64) << 26, b >> 20) }).collect::<Vec<_>>().join(", ")));
     out.push_str(&mi_lines());
     crate::info!("{out}");
 }

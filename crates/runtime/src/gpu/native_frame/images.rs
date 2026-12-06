@@ -80,6 +80,10 @@ pub mod name {
     pub const TEXTURE_TYPE: &str = "texture_type_unmapped";
     /// A 3D volume: its slice layout is not modelled.
     pub const TEXTURE_3D: &str = "texture_3d_unmodeled";
+    /// A 3D T# whose swizzle mode is not the one the extent is sized for (64 KiB S, mode 9).
+    pub const TEXTURE_3D_MODE: &str = "texture_3d_mode_unmodeled";
+    /// A 3D T# of more than one level (the chain's layout is not sized), or whose element is not 1 to 16 bytes plain.
+    pub const TEXTURE_3D_MIPS: &str = "texture_3d_mips_unmodeled";
     /// The T# format has no Vulkan format here.
     pub const TEXTURE_FORMAT: &str = "texture_format_unmapped";
     /// A swizzle selector the view cannot express (not 0, 1, 4 to 7).
@@ -235,6 +239,12 @@ pub fn levels_filled(filled: (u32, u32), base: u32, last: u32) -> bool {
     filled.0 <= base && last <= filled.1
 }
 
+/// [`levels_filled`] where a level outside the uploaded interval also counts when `written` says a command that ran
+/// wrote it this frame (the write ledger's record).
+pub fn levels_filled_or_written(filled: (u32, u32), base: u32, last: u32, written: impl Fn(u32) -> bool) -> bool {
+    (base..=last).all(|l| (filled.0 <= l && l <= filled.1) || written(l))
+}
+
 fn component(sel: u16) -> Option<vk::ComponentSwizzle> {
     Some(match sel {
         0 => vk::ComponentSwizzle::ZERO,
@@ -275,6 +285,12 @@ pub fn texture_spec_for(words: &[u32; 8], uses: ImageUses) -> Result<TextureSpec
 /// [`texture_spec`]; `lax` skips the unread-bits check (the sheet tool only: it shows textures the strict store
 /// refuses, and lists the bits it ignored).
 pub fn texture_spec_with(words: &[u32; 8], lax: bool, uses: ImageUses) -> Result<TextureSpec, &'static str> {
+    texture_spec_levels(words, lax, false, uses)
+}
+
+/// [`texture_spec_with`]. `all_levels`: the mip range is not read; the resource is taken to hold every level its size
+/// allows (an upper bound of its memory, for the extent of a write whose T# names a range the decode does not map).
+fn texture_spec_levels(words: &[u32; 8], lax: bool, all_levels: bool, uses: ImageUses) -> Result<TextureSpec, &'static str> {
     if !lax && unread_field(words).is_some() {
         return Err(name::TEXTURE_WORDS);
     }
@@ -301,9 +317,9 @@ pub fn texture_spec_with(words: &[u32; 8], lax: bool, uses: ImageUses) -> Result
     let format = old::vk_format(t.format).filter(|f| old::texel_bytes(*f) != 0).ok_or(name::TEXTURE_FORMAT)?;
     let swizzle = swizzle_of(t.dst_sel).ok_or(name::TEXTURE_DST_SEL)?;
     // The resource's mip count (T# MAX_MIP) when it is set, else the view's last level.
-    let levels = if t.max_mip > 0 { t.max_mip + 1 } else { (t.last_level + 1).max(1) };
     let longest = t.width.max(t.height);
-    if t.last_level < t.base_level || t.last_level >= levels || levels > 32 - longest.leading_zeros() {
+    let levels = if all_levels { 32 - longest.leading_zeros() } else if t.max_mip > 0 { t.max_mip + 1 } else { (t.last_level + 1).max(1) };
+    if !all_levels && (t.last_level < t.base_level || t.last_level >= levels || levels > 32 - longest.leading_zeros()) {
         return Err(name::TEXTURE_MIPS);
     }
     let layers = match dim {
@@ -316,7 +332,7 @@ pub fn texture_spec_with(words: &[u32; 8], lax: bool, uses: ImageUses) -> Result
     };
     let desc = SurfaceDesc { sw_mode: t.sw_mode, format: t.format, width: t.width, height: t.height, levels, slices: layers, linear_pitch: None };
     let layout = NativeLayout::for_game(&desc);
-    Ok(TextureSpec { t, format, dim, levels, layers, base_level: t.base_level, view_levels: t.last_level - t.base_level + 1, base_layer, view_layers, swizzle, layout, dcc: words[6] & DCC_ENABLE != 0, desc })
+    Ok(TextureSpec { t, format, dim, levels, layers, base_level: t.base_level, view_levels: t.last_level.saturating_sub(t.base_level) + 1, base_layer, view_layers, swizzle, layout, dcc: words[6] & DCC_ENABLE != 0, desc })
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -459,8 +475,64 @@ pub fn stencil_bytes(t: &TargetSpec, sinfo: u32, base: u64) -> Result<super::com
 /// The guest memory a T# covers (every slice of its mip chain), or the name of why its extent is not known (the T#
 /// or its layout is not modelled). The decode is the lax one: it only needs the geometry fields.
 pub fn texture_bytes(words: &[u32; 8]) -> Result<super::compute::GuestRange, &'static str> {
+    if Tsharp::decode(words).ty == 10 {
+        return texture_3d_bytes(words);
+    }
     let s = texture_spec_with(words, true, ImageUses::default())?;
     Ok(super::compute::GuestRange { base: s.t.base, len: extent_bytes(&s.desc)? })
+}
+
+/// The memory a shader store through this T# may write, for a command that was not recorded: [`texture_bytes`], and
+/// where the T#'s mip range is not mapped (`texture_mip_range_unmapped`: the view's levels reach past the resource's
+/// count as the T# names it) the memory of the whole chain the T#'s size allows. Every level of a resource lies in it,
+/// whatever the range means, so it only ever bounds more than the exact extent would; a layout that cannot size that
+/// chain refuses by its own name as before.
+pub fn texture_write_bytes(words: &[u32; 8]) -> Result<super::compute::GuestRange, &'static str> {
+    match texture_bytes(words) {
+        Err(name::TEXTURE_MIPS) => {
+            let s = texture_spec_levels(words, true, true, ImageUses::default())?;
+            Ok(super::compute::GuestRange { base: s.t.base, len: extent_bytes(&s.desc)? })
+        }
+        other => other,
+    }
+}
+
+/// A 3D volume's memory (single level, thick standard swizzle), from AMD's address library
+/// (`Lib::ComputeThickBlockDimension`, `Gfx10Lib::ComputeSurfaceInfoMacroTiled`): the block is `Block1K_3d[element]`
+/// grown evenly over width, height and depth (the odd bit to depth first, then height); the pitch and height round up
+/// to the block, the depth to the block's slices, and the surface is pitch x height x slices elements. Any other mode,
+/// more than one level, or an element that is not 1 to 16 plain bytes is refused by name.
+fn texture_3d_bytes(words: &[u32; 8]) -> Result<super::compute::GuestRange, &'static str> {
+    let t = Tsharp::decode(words);
+    if t.min_lod != 0 {
+        return Err(name::TEXTURE_MIN_LOD);
+    }
+    if t.base == 0 {
+        return Err(name::TEXTURE_BASE);
+    }
+    // 64 KiB S (9): the thick standard mode of the 64 KiB block (the one the game's volumes are in); the 4 KiB, the
+    // transposed and the XOR variants have the same sizing rule but are not covered here.
+    let block_log2 = match t.sw_mode {
+        9 => 16,
+        _ => return Err(name::TEXTURE_3D_MODE),
+    };
+    // One level: the same rule the 2D decode reads the level count by (T# MAX_MIP, else the last level).
+    let levels = if t.max_mip > 0 { t.max_mip + 1 } else { t.last_level + 1 };
+    if levels != 1 || t.base_level != 0 {
+        return Err(name::TEXTURE_3D_MIPS);
+    }
+    let (elem_log2, block) = super::detile::format_elem(t.format).map_err(|r| r.name())?;
+    if block {
+        return Err(name::TEXTURE_3D_MIPS);
+    }
+    const BLOCK_1K_3D: [(u32, u32, u32); 5] = [(16, 8, 8), (8, 8, 8), (8, 8, 4), (8, 4, 4), (4, 4, 4)];
+    let (w0, h0, d0) = BLOCK_1K_3D[elem_log2 as usize];
+    let in_1k = block_log2 - 10;
+    let (avg, rest) = (in_1k / 3, in_1k % 3);
+    let (bw, bh, bd) = (w0 << avg, h0 << (avg + rest / 2), d0 << (avg + u32::from(rest != 0)));
+    let (pitch, height, slices) = (u64::from(t.width.next_multiple_of(bw)), u64::from(t.height.next_multiple_of(bh)), u64::from(t.depth.next_multiple_of(bd)));
+    let len = pitch.checked_mul(height).and_then(|v| v.checked_mul(slices)).and_then(|v| v.checked_mul(1 << elem_log2)).ok_or("extent_overflow")?;
+    Ok(super::compute::GuestRange { base: t.base, len })
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -590,18 +662,16 @@ enum Purpose {
 /// that far), so making a target proves nothing: only work that was recorded counts as a write.
 ///
 /// The record is by (surface base, mip level). `read_needs_name`, `is_recorded` and the `read_before_write` naming are
-/// surface-wide: any level. `levels_complete` is the per-level question the Hi-Z pyramid gate asks.
+/// surface-wide: any level. [`ImageStore::unproven_contents`] and the view check ask per level: the one contents proof.
 #[derive(Default)]
 struct WriteLedger {
     /// A level a draw or dispatch fetched for writing, or one a refused or skipped draw would have written.
     attempted: BTreeSet<(u64, u32)>,
     /// A level work was recorded to.
     recorded: BTreeSet<(u64, u32)>,
-    /// A level a refused or skipped writer would have written. Never cleared inside the frame: a later recorded
-    /// write may not cover what the refused one would have.
+    /// A level a refused or skipped writer would have written since the last recorded write of it (a recorded write
+    /// clears it: that command ran, and the level's contents are what the commands that ran left).
     refused: BTreeSet<(u64, u32)>,
-    /// A recorded level whose every recorded write read only complete levels (`levels_complete`).
-    clean: BTreeSet<(u64, u32)>,
     /// A surface whose `read_before_write` is already named (by its creation or by a read).
     named: BTreeSet<u64>,
 }
@@ -617,23 +687,17 @@ impl WriteLedger {
         self.attempted.insert((base, 0));
     }
 
-    /// A whole-surface write: a draw's (a target is one level at mip 0), clean.
+    /// A whole-surface write: a draw's (a target is one level at mip 0).
     fn record(&mut self, base: u64) {
-        self.record_levels(base, 0, 0, true);
+        self.record_levels(base, 0, 0);
     }
 
-    /// Work was recorded to levels `lo..=hi`. A level that has a recorded write that was not clean stays unclean.
-    fn record_levels(&mut self, base: u64, lo: u32, hi: u32, clean: bool) {
+    /// Work was recorded to levels `lo..=hi`.
+    fn record_levels(&mut self, base: u64, lo: u32, hi: u32) {
         for l in lo..=hi.max(lo) {
-            let k = (base, l);
-            let was_unclean = self.recorded.contains(&k) && !self.clean.contains(&k);
-            self.attempted.insert(k);
-            self.recorded.insert(k);
-            if clean && !was_unclean {
-                self.clean.insert(k);
-            } else {
-                self.clean.remove(&k);
-            }
+            self.attempted.insert((base, l));
+            self.recorded.insert((base, l));
+            self.refused.remove(&(base, l));
         }
     }
 
@@ -649,22 +713,17 @@ impl WriteLedger {
         any_level(&self.recorded, base)
     }
 
-    /// Every level `lo..=hi` of `base` is recorded this frame, has no refused writer and is clean; else the first
-    /// level that is not, with why.
-    fn levels_complete(&self, base: u64, lo: u32, hi: u32) -> Result<(), (&'static str, u32)> {
-        for l in lo..=hi.max(lo) {
+    /// The first level of `lo..=hi` of `base` whose contents nothing proved, with the name a reader of it is refused by
+    /// ([`unproven_name`]). A level is proven by a command that ran and wrote it this frame (and no writer of it was
+    /// refused or skipped since), else by the save: the surface was made with no named holes and was not carried
+    /// incomplete from an earlier frame. `created_holes` and `incomplete` are the surface's own.
+    fn unproven(&self, base: u64, lo: u32, hi: u32, created_holes: bool, incomplete: bool) -> Option<(&'static str, u32)> {
+        let named = self.named.contains(&base);
+        (lo..=hi.max(lo)).find_map(|l| {
             let k = (base, l);
-            if !self.recorded.contains(&k) {
-                return Err((super::issue::seam::LEVEL_NOT_RECORDED, l));
-            }
-            if self.refused.contains(&k) {
-                return Err((super::issue::seam::LEVEL_WRITER_REFUSED, l));
-            }
-            if !self.clean.contains(&k) {
-                return Err((super::issue::seam::LEVEL_SOURCE_NOT_CLEAN, l));
-            }
-        }
-        Ok(())
+            let refused = self.refused.contains(&k);
+            unproven_name(self.recorded.contains(&k) && !refused, refused, named, created_holes, incomplete).map(|n| (n, l))
+        })
     }
 
     /// A read of `base`: true once when a writer tried to write it and none of that was recorded, so the read sees
@@ -1269,7 +1328,8 @@ impl NativeImages {
                 return Err(name::SURFACE_ALIAS);
             }
             // Only the creating T#'s view interval was filled: a view of other levels would read the hole pattern as data.
-            if !levels_filled(e.filled, s.t.base_level, s.t.last_level) {
+            // A level a command that ran wrote this frame holds data too (the ledger is the one record of that).
+            if !levels_filled_or_written(e.filled, s.t.base_level, s.t.last_level, |l| self.ledger.recorded.contains(&(t.base, l))) {
                 return Err(name::TEXTURE_VIEW_UNFILLED);
             }
         } else {
@@ -1358,20 +1418,25 @@ impl ImageStore for NativeImages {
         self.ledger.record(base);
     }
 
+    fn start_holes(&self, base: u64) -> Vec<Hole> {
+        NativeImages::start_holes(self, base)
+    }
+
     fn refused_write(&mut self, base: u64) {
         self.ledger.refuse_levels(base, 0, 0);
     }
 
-    fn mark_written_levels(&mut self, base: u64, lo: u32, hi: u32, clean: bool) {
-        self.ledger.record_levels(base, lo, hi, clean);
+    fn mark_written_levels(&mut self, base: u64, lo: u32, hi: u32) {
+        self.ledger.record_levels(base, lo, hi);
     }
 
     fn refused_write_levels(&mut self, base: u64, lo: u32, hi: u32) {
         self.ledger.refuse_levels(base, lo, hi);
     }
 
-    fn levels_complete(&self, base: u64, lo: u32, hi: u32) -> Result<(), (&'static str, u32)> {
-        self.ledger.levels_complete(base, lo, hi)
+    fn unproven_contents(&self, base: u64, lo: u32, hi: u32) -> Option<(&'static str, u32)> {
+        let e = self.surfaces.get(&base)?;
+        self.ledger.unproven(base, lo, hi, e.created_holes, e.incomplete)
     }
 
     fn written(&self, base: u64) -> Option<Surface> {
@@ -1402,6 +1467,17 @@ impl ImageStore for NativeImages {
         self.ledger = WriteLedger::default();
         self.frame_no += 1;
     }
+}
+
+/// The refusal name for a command that runs and reads a surface, or None when the contents are proven. A surface a
+/// recorded command wrote this frame is proven. Otherwise it is unproven when a writer of it was refused or skipped
+/// (`skipped`), when it was made with named holes (`created_holes`: the hole pattern is what it holds), or when
+/// it was carried from a frame that wrote it incompletely (`incomplete`). `named`: its `read_before_write` is named.
+fn unproven_name(recorded: bool, skipped: bool, named: bool, created_holes: bool, incomplete: bool) -> Option<&'static str> {
+    if recorded || !(skipped || created_holes || incomplete) {
+        return None;
+    }
+    Some(if skipped || named { hole::READ_BEFORE_WRITE } else if incomplete && !created_holes { name::CARRY_INCOMPLETE } else { hole::IMAGE_CONTENTS_UNPROVEN })
 }
 
 /// Whether any 64 KiB block of `changed` overlaps the guest range `start..start + len`.

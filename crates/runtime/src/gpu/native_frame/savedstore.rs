@@ -12,7 +12,7 @@
 //! `recipe_unsupported_mode:<clause>`, ...), else `store_miss`. Compute programs come from the store's `compute` folder (lane F2: records and driver binaries,
 //! loaded with no compile); a program not in it is `store_miss`, one the build refused is not in it.
 
-use super::compute::{BindKind, ComputeId, ComputeSlotSource, ComputeSlots, ComputeStore, CsBinding, CsProgram};
+use super::compute::{BindKind, ComputeId, ComputeSlotSource, ComputeSlots, ComputeStore, CsBinding, CsProgram, DispatchSpecs};
 use super::issue::seam::{GfxStage, GraphicsKey, GraphicsProgram, ShaderStore};
 use crate::gpu::native_pass::direct::store::compute::ComputeIndex;
 use crate::gpu::native_pass::direct::store::startup::{self, BindingClass, GraphicsEntry, NativeStore, StoredBinding};
@@ -131,11 +131,19 @@ impl ComputeStore for SavedStore {
     fn compute(&self, id: &ComputeId) -> Result<CsProgram, &'static str> {
         self.compute.compute(id)
     }
+
+    fn compute_for(&self, id: &ComputeId, specs: &DispatchSpecs) -> Result<CsProgram, &'static str> {
+        self.compute.compute_for(id, specs)
+    }
 }
 
 impl ComputeSlotSource for SavedStore {
     fn slots(&self, id: &ComputeId) -> Result<ComputeSlots, &'static str> {
         self.compute.slots(id)
+    }
+
+    fn slots_for(&self, id: &ComputeId, specs: &DispatchSpecs) -> Result<ComputeSlots, &'static str> {
+        self.compute.slots_for(id, specs)
     }
 }
 
@@ -143,11 +151,19 @@ impl ComputeSlotSource for Arc<SavedStore> {
     fn slots(&self, id: &ComputeId) -> Result<ComputeSlots, &'static str> {
         (**self).slots(id)
     }
+
+    fn slots_for(&self, id: &ComputeId, specs: &DispatchSpecs) -> Result<ComputeSlots, &'static str> {
+        (**self).slots_for(id, specs)
+    }
 }
 
 impl ComputeStore for Arc<SavedStore> {
     fn compute(&self, id: &ComputeId) -> Result<CsProgram, &'static str> {
         (**self).compute(id)
+    }
+
+    fn compute_for(&self, id: &ComputeId, specs: &DispatchSpecs) -> Result<CsProgram, &'static str> {
+        (**self).compute_for(id, specs)
     }
 }
 

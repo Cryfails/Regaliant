@@ -241,6 +241,7 @@ impl World {
         if let Err(n) = self.cp_op(r, |rec, b| rec.cp_write(b, &words)) {
             self.holes.hole(Hole::new(n, addr));
             // The run is not on the device: what a later command reads of this range is not what the CP wrote.
+            self.unrun.cmd = Unrun::NO_CMD;
             self.unrun.note(r);
         }
     }
@@ -452,6 +453,7 @@ impl Host for QueueHost {
         let r = GuestRange { base: a, len: 4 * dwords };
         if let Err(n) = w.cp_op(r, |rec, b| rec.cp_fill(b, v)) {
             w.holes.hole(Hole::new(n, a));
+            w.unrun.cmd = Unrun::NO_CMD;
             w.unrun.note(r);
         }
     }
@@ -477,6 +479,7 @@ impl Host for QueueHost {
             },
         };
         if not_recorded {
+            w.unrun.cmd = Unrun::NO_CMD;
             w.unrun.note(GuestRange { base: dst, len: bytes });
         }
         // What was copied from a range a shader wrote is that range's device copy, which the CPU view has not seen.
@@ -560,6 +563,7 @@ impl CommandHook for Hook {
         }
         let mut w = self.sh.world();
         w.flush_pending();
+        w.unrun.cmd = at.seq;
         let v = w.with_ctx(|cx, draw, _| draw.draw(&at, c, cx));
         w.draws.note(v);
     }
@@ -576,6 +580,7 @@ impl DispatchSink for DispatchAdapter {
         self.sh.baton.progress();
         let mut w = self.sh.world();
         w.flush_pending();
+        w.unrun.cmd = at.seq;
         let mut v = w.with_ctx(|cx, draw, dispatch| {
             draw.close(cx);
             // A skipped dispatch notes the ranges it would have written (the consumer's duty, see `Unrun`).
@@ -605,6 +610,7 @@ impl DispatchSink for DispatchAdapter {
 
     fn skipped(&mut self, at: &At, addr: u64, regs: &Regs, why: &'static str) {
         let mut w = self.sh.world();
+        w.unrun.cmd = at.seq;
         w.with_ctx(|cx, _, dispatch| dispatch.skipped_before(at, addr, regs, why, cx));
     }
 }

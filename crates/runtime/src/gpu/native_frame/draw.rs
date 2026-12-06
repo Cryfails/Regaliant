@@ -10,7 +10,10 @@
 //! 3. keeps one rendering instance open for consecutive draws with the same targets (a pass group) and ends it in
 //!    [`DrawConsumer::close`];
 //! 4. resolves vertex and constant buffers through the arena, textures and samplers through the image store, writes
-//!    the descriptors and the SGPR data block, and records the draw.
+//!    the descriptors and the SGPR data block, and records the draw;
+//! 5. names a target's frame-start holes when the draw reads the target's old contents (`reads`: blending, a partial
+//!    write mask, a depth or stencil test) and refuses that draw, unless this frame's recorded draws already
+//!    overwrote the draw's scissor of that plane and view; a draw that only overwrites a target names nothing.
 //!
 //! Strict: a draw this lane cannot prove is skipped and named (`Verdict::Skip(name)` and a hole with the draw's
 //! address and screen area), never drawn with a guessed value. Drawn forms: DRAW_INDEX_AUTO, DRAW_INDEX_OFFSET_2
@@ -45,6 +48,7 @@ use super::issue::seam::{Area, BufRef, Ctx, DrawConsumer, GfxStage, GraphicsKey,
 use super::reader::CommandCtx;
 use super::regs::{Regs, Space};
 use super::targets::{self, ColorSelect, PassViews, Targets};
+use std::collections::BTreeSet;
 use crate::gpu::native_pass::direct::device::Capabilities;
 use crate::gpu::native_pass::direct::part::{
     DsFacts, EmitState, RasterEmission, RasterRegs, Seven, depth_clamp_of, scissor_of, topology_of, viewport_of,
@@ -158,6 +162,9 @@ pub mod refusal {
     pub const STORAGE_IMAGE_VERTEX: &str = "binding_kind_unsupported:storage_image_vertex";
     /// A storage image that is also a target or sampled in the same draw.
     pub const STORAGE_IMAGE_ALIASED: &str = "storage_image_aliased";
+    /// The draw reads the old contents of a target (blend, a partial write mask, a depth or stencil test) whose
+    /// frame-start contents the save does not prove; the start holes themselves are named with it.
+    pub const TARGET_READ: &str = crate::gpu::native_frame::issue::seam::hole::READ_BEFORE_WRITE;
 }
 
 /// A save hole kind (meta.txt) as a refusal name: the GPU-written contents are `read_before_write` (as the image
@@ -200,6 +207,10 @@ pub struct StageIo {
     /// Per plan resource: the stage's code reads it (buffer loads, atomics, scalar buffer loads). Empty: unknown, so
     /// every resource counts as read.
     pub read: Vec<bool>,
+    /// The guest memory the preparation read (address, bytes): the user-data pointer chains, the descriptors and the
+    /// constants the scalar loads fetched. A skipped command that may have written any of it makes the stage's words
+    /// not the save's.
+    pub reads: Vec<(u64, u64)>,
     /// The SGPR data block (user data, resolved loads, resource info blocks) as prepared.
     pub sgpr_data: Vec<u32>,
     /// Dword offset of the resource info blocks in `sgpr_data`.
@@ -229,6 +240,7 @@ impl StageIo {
             resources: p.resources.clone(),
             written: p.tr.plan.resources.iter().map(|r| r.written).collect(),
             read: p.tr.plan.resources.iter().map(|r| r.read).collect(),
+            reads: p.reads.clone(),
             sgpr_data: p.sgpr_data.clone(),
             res_info: d.res_info as usize,
             sgpr_pc: p.tr.out.sgpr_pc,
@@ -923,7 +935,16 @@ pub(in crate::gpu) fn is_plain_sample(name: &str) -> bool {
 }
 
 /// A draw that changes no colour, depth, stencil or memory: it can only act on the depth surface's HTILE metadata
-/// (an in-place decompress or a resummarize), which native targets do not have. The replay draws nothing for it.
+/// (an in-place decompress or a resummarize), which native targets do not have. The replay records nothing for it, and
+/// it neither marks nor refuses any level of the image ledger (the depth is not written by it).
+///
+/// A native engine does this the same way. Mesa's AMD drivers do the in-place decompress as a draw with depth and stencil
+/// writes off and compression disabled on the view (radeonsi `si_blit_decompress_zs_planes_in_place`, `si_blit.c`;
+/// RADV `radv_meta_decompress.c`: `depthWriteEnable = false`, `stencilTestEnable = false`, `depth_compress_disable` on
+/// the view), so it is a pure metadata operation on the depth image. Vulkan has no such draw: RADV does the same
+/// expand itself on the layout transition that follows (`radv_cmd_buffer.c`, a depth image leaving an HTILE-compressed
+/// layout is `radv_expand_depth_stencil`), and the recorder's `image_use` makes that transition for the later T# read
+/// of the depth image, over every mip and layer.
 /// True only when every one of these holds (AMD field names, `gc_10_1_0_sh_mask.h`):
 /// * DB_RENDER_CONTROL (0x28000) has no bit outside 4 to 6 (RESUMMARIZE_ENABLE, STENCIL_COMPRESS_DISABLE,
 ///   DEPTH_COMPRESS_DISABLE): not DEPTH_CLEAR_ENABLE (0), STENCIL_CLEAR_ENABLE (1), the copies, DECOMPRESS_ENABLE (12);
@@ -1020,6 +1041,10 @@ pub struct DrawLane {
     /// The guest bases of the images the last prepared draw's stages store to (a refused draw names them to the
     /// image store: `ImageStore::refused_write`).
     stored: Vec<u64>,
+    /// The start holes already named in this frame (surface, name): a surface's holes are named once.
+    named: BTreeSet<(u64, String)>,
+    /// What this frame's recorded draws wrote without reading (see `reads::Wrote`).
+    wrote: reads::Wrote,
 }
 
 /// The loop watchdog's slots of the frame: the buffer is zeroed once, at the first draw that needs one, and each
@@ -1160,7 +1185,8 @@ fn area_of(regs: &Regs, tgt: &Targets, facts: &DsFacts, sel: ColorSelect, indexe
 }
 
 /// What a draw reads that a skipped command may have written. An unknown writer may have written anything the draw
-/// reads (its descriptors, constants and every buffer and texture it binds): the draw refuses. Otherwise each buffer
+/// reads (its descriptors, constants and every buffer and texture it binds): the draw refuses. Otherwise the memory
+/// each stage's preparation read (its pointer chains, descriptors and scalar-loaded constants), each buffer
 /// the stage's code reads, a direct index buffer and each texture is checked against the ranges noted; a refusal
 /// is `unrun_writer_read` for buffers and `read_before_write` for a texture (the name the image store gives the
 /// surfaces a skipped draw would have written). Indirect arguments and an indirect draw's indices are
@@ -1177,6 +1203,10 @@ fn check_unrun_reads(cx: &Ctx<'_>, pair: &StagePair, items: [&[Item]; 2], issue:
     }
     for (io, items) in [(Some(&pair.vertex), items[0]), (pair.pixel.as_ref(), items[1])] {
         let Some(io) = io else { continue };
+        // The stage's own words: the pointer chains, descriptors and scalar-loaded constants it was prepared from.
+        if io.reads.iter().any(|&(base, len)| unrun.covers(GuestRange { base, len })) {
+            return Err(refusal::UNRUN_WRITER_READ);
+        }
         for item in items {
             match *item {
                 Item::Buffer { res, .. } if io.is_read(res) => {
@@ -1186,8 +1216,22 @@ fn check_unrun_reads(cx: &Ctx<'_>, pair: &StagePair, items: [&[Item]; 2], issue:
                     }
                 }
                 Item::Image { res, .. } => {
-                    if super::images::texture_bytes(&io.texture(res)?).is_ok_and(|r| unrun.covers_memory(r)) {
+                    let t = io.texture(res)?;
+                    if super::images::texture_bytes(&t).is_ok_and(|r| unrun.covers_memory(r)) {
                         return Err(hole::READ_BEFORE_WRITE);
+                    }
+                    // The image's own contents, level by level over the view: nothing that ran wrote them and the save does not
+                    // prove them.
+                    let d = Tsharp::decode(&t);
+                    if let Some((name, _level)) = cx.images.unproven_contents(d.base, d.base_level, d.last_level) {
+                        return Err(name);
+                    }
+                }
+                Item::StorageImage { res, .. } if io.is_read(res) => {
+                    // A storage view is its base level only.
+                    let d = Tsharp::decode(&io.storage_texture(res)?);
+                    if let Some((name, _level)) = cx.images.unproven_contents(d.base, d.base_level, d.base_level) {
+                        return Err(name);
                     }
                 }
                 _ => {}
@@ -1214,7 +1258,7 @@ fn note_stage_writes(io: &StageIo, cx: &mut Ctx<'_>, unknown: &mut Option<&'stat
             Some(Resolved::Global(..)) => { unknown.get_or_insert("stage_store_pointer"); },
             Some(Resolved::Image(t)) => {
                 cx.images.refused_write(t.base);
-                match super::images::texture_bytes(&t.raw) {
+                match super::images::texture_write_bytes(&t.raw) {
                     Ok(r) => cx.unrun.note_image(r),
                     Err(why) => { unknown.get_or_insert(why); },
                 }
@@ -1289,7 +1333,7 @@ fn note_target_writes(regs: &Regs, cx: &mut Ctx<'_>, unknown: &mut Option<&'stat
 
 impl DrawLane {
     pub fn new(dev: Box<dyn DrawDevice>, stages: Box<dyn Stages>) -> DrawLane {
-        DrawLane { dev, stages, group: None, last: None, wd: WatchdogBook::default(), stored: Vec::new() }
+        DrawLane { dev, stages, group: None, last: None, wd: WatchdogBook::default(), stored: Vec::new(), named: BTreeSet::new(), wrote: reads::Wrote::default() }
     }
 
     /// The real lane: the process's Vulkan device and the old core's stage preparation.
@@ -1703,6 +1747,9 @@ impl DrawLane {
             self.end_group();
             self.begin_group(cx, regs, tgt, facts, &needs, &uses, cb, pair, &v_items, &p_items)?;
         }
+        let reads = reads::reads_of(&state, tgt, sel);
+        let (over, rect) = (reads::overwrites_of(&state, tgt, sel, &reads), reads::rect_of(&state));
+        self.refuse_old_reads(cx, regs, &reads, rect)?;
         // Reads that follow a skipped writer (after the checks above, so those keep their names): the draw refuses.
         check_unrun_reads(cx, pair, [&v_items, &p_items], issue)?;
         let group = self.group.as_ref().expect("a group is open");
@@ -1804,7 +1851,67 @@ impl DrawLane {
                 }
             }
         }
+        self.note_overwrites(regs, &over, rect);
         Ok(true)
+    }
+
+    /// A draw that reads the old contents of a target (see `reads`) whose frame-start contents the save does not prove
+    /// names those holes (each once per frame, with the surface's whole area) and is refused, unless this frame's
+    /// recorded draws already overwrote the draw's scissor of that plane of the surface. A draw that only overwrites
+    /// names nothing.
+    fn refuse_old_reads(&mut self, cx: &mut Ctx<'_>, regs: &Regs, reads: &reads::Reads, rect: reads::Rect) -> Result<(), &'static str> {
+        if !reads.any() {
+            return Ok(());
+        }
+        let group = self.group.as_ref().expect("a group is open");
+        let mut refused = false;
+        let mut name = |cx: &mut Ctx<'_>, base: u64, names: &[String]| {
+            for n in names {
+                if self.named.insert((base, n.clone())) {
+                    let area = cx.images.start_holes(base).into_iter().find(|h| &h.name == n).and_then(|h| h.area);
+                    cx.io.holes.hole(Hole { name: n.clone(), addr: base, at: None, area });
+                }
+            }
+        };
+        for (i, why) in reads.color.iter().enumerate() {
+            let (Some(_), Some(Some(s))) = (why, group.colors.get(i)) else { continue };
+            let names: Vec<String> = cx.images.start_holes(s.base).into_iter().map(|h| h.name).collect();
+            if names.is_empty() || self.wrote.covers(s.base, reads::Plane::Color, reads::view_word(regs, reads::Plane::Color, i as u32), rect) {
+                continue;
+            }
+            refused = true;
+            name(cx, s.base, &names);
+        }
+        if let Some(d) = &group.depth {
+            let all: Vec<String> = cx.images.start_holes(d.base).into_iter().map(|h| h.name).collect();
+            for (why, plane) in [(reads.depth, reads::Plane::Depth), (reads.stencil, reads::Plane::Stencil)] {
+                let names = reads::plane_names(all.clone(), plane == reads::Plane::Stencil);
+                if why.is_none() || names.is_empty() || self.wrote.covers(d.base, plane, reads::view_word(regs, plane, 0), rect) {
+                    continue;
+                }
+                refused = true;
+                name(cx, d.base, &names);
+            }
+        }
+        if refused { Err(refusal::TARGET_READ) } else { Ok(()) }
+    }
+
+    /// The draw was recorded: the planes it wrote without reading their old contents are overwritten over its scissor
+    /// (what a later reading draw of the same surface and view may rely on).
+    fn note_overwrites(&mut self, regs: &Regs, over: &reads::Overwrites, rect: reads::Rect) {
+        let Some(group) = self.group.as_ref() else { return };
+        for (i, s) in group.colors.iter().enumerate() {
+            if let (Some(s), true) = (s, over.color[i]) {
+                self.wrote.add(s.base, reads::Plane::Color, reads::view_word(regs, reads::Plane::Color, i as u32), rect);
+            }
+        }
+        if let Some(d) = &group.depth {
+            for (on, plane) in [(over.depth, reads::Plane::Depth), (over.stencil, reads::Plane::Stencil)] {
+                if on {
+                    self.wrote.add(d.base, plane, reads::view_word(regs, plane, 0), rect);
+                }
+            }
+        }
     }
 
     /// Opens a rendering instance: resolves the targets and every resource the draw needs, declares their uses to
@@ -2008,6 +2115,8 @@ impl DrawConsumer for DrawLane {
     fn begin_frame(&mut self) {
         self.end_group();
         self.last = None;
+        self.named.clear();
+        self.wrote.clear();
         self.dev.begin_frame();
         self.stages.begin_frame();
     }
@@ -2033,5 +2142,6 @@ impl DrawConsumer for DrawLane {
     }
 }
 
+pub mod reads;
 #[cfg(test)]
 mod tests;

@@ -159,6 +159,7 @@ pub fn run() -> i32 {
     let (hits, misses, unkept, hit_ms, miss_ms, moved) = ::native::exec::trcache::stats();
     crate::info!("native prepare: translations: {hits} read ({hit_ms:.0} ms), {misses} made ({miss_ms:.0} ms), {unkept} not kept, {moved} files of the first form moved into the packs");
     crate::info!("native prepare: {}", store.status());
+    crate::info!("native prepare: {}", super::shadow::make_stats_line());
     for n in store.take_notes() {
         crate::info!("native prepare: {n}");
     }

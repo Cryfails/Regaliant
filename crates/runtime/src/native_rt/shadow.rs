@@ -1224,11 +1224,47 @@ pub(super) fn prog_id(hash: u64, kind: u8, user_sgprs: u16) -> u64 {
     h
 }
 
+/// Programs made (`make_prog`): how many, the time decoding, analysing and the rest (ns), and the
+/// bytes of their decoded instructions, of their code and of their plans (about).
+pub(crate) static MAKE_STATS: [std::sync::atomic::AtomicU64; 7] = [const { std::sync::atomic::AtomicU64::new(0) }; 7];
+
+/// `MAKE_STATS` for the log.
+pub(crate) fn make_stats_line() -> String {
+    let m = |i: usize| MAKE_STATS[i].load(std::sync::atomic::Ordering::Relaxed);
+    let n = m(0).max(1) as f64;
+    format!(
+        "{} programs made: decoding {:.3} ms each, analysing {:.3} ms, the rest {:.3} ms; each {:.1} KiB of decoded instructions, {:.1} KiB of code, {:.1} KiB of plan (about)",
+        m(0),
+        m(1) as f64 / n / 1e6,
+        m(2) as f64 / n / 1e6,
+        m(3) as f64 / n / 1e6,
+        m(4) as f64 / n / 1024.0,
+        m(5) as f64 / n / 1024.0,
+        m(6) as f64 / n / 1024.0
+    )
+}
+
+/// A plan's bytes, about: its vectors' and maps' entries.
+fn plan_bytes(p: &rdna::analysis::Plan) -> u64 {
+    use std::mem::size_of;
+    let map = |n: usize, e: usize| (n * (e + 1)) as u64;
+    (p.resources.capacity() * size_of::<rdna::analysis::Resource>()) as u64
+        + map(p.inst_res.capacity(), size_of::<(u32, (usize, Option<usize>))>())
+        + (p.loads.capacity() * size_of::<rdna::analysis::ScalarLoad>()) as u64
+        + map(p.inst_load.capacity(), size_of::<(u32, usize)>())
+        + map(p.table_loads.capacity(), size_of::<(u32, Vec<rdna::analysis::Prov>)>())
+        + p.table_loads.values().map(|v| (v.capacity() * size_of::<rdna::analysis::Prov>()) as u64).sum::<u64>()
+        + (p.blocks.capacity() + p.load_data.capacity() + 4 * p.chain_ids.capacity()) as u64
+}
+
 /// A program made from its code (`words`, the shader object's code as read): decoded, analysed,
 /// its spec and layout; and the words its instructions cover. The walk's (`program`) and the
 /// preparation's from the code kept on disk (`super::prep`).
 pub(super) fn make_prog(kind: u8, user_sgprs: u16, words: &[u32]) -> Result<(Prog, usize), String> {
+    use std::sync::atomic::Ordering::Relaxed;
+    let t0 = Instant::now();
     let insts = rdna::decode_program(&words).map_err(|e| format!("decode: {}", e.0))?;
+    let t1 = Instant::now();
     let end = insts.last().map(|l| (l.pc / 4 + l.len as u32) as usize).unwrap_or(0).min(words.len());
     let hash = ::native::shaderlib::hash_words(&words[..end]);
     let (stage, base) = match kind {
@@ -1237,6 +1273,7 @@ pub(super) fn make_prog(kind: u8, user_sgprs: u16, words: &[u32]) -> Result<(Pro
         _ => (rdna::translate::Stage::Vertex, 8),
     };
     let plan = rdna::analysis::analyze(&insts, user_sgprs, base);
+    let t2 = Instant::now();
     let mut spec = ::native::compile::native_spec_plain(stage);
     spec.user_sgprs = user_sgprs;
     spec.user_base = base;
@@ -1269,7 +1306,120 @@ pub(super) fn make_prog(kind: u8, user_sgprs: u16, words: &[u32]) -> Result<(Pro
     let id = prog_id(hash, kind, user_sgprs);
     let fmt_rt = spec.resources.iter().take(64).enumerate().fold(0u64, |m, (i, r)| if matches!(r, rdna::translate::ResSpec::Buffer { format, .. } if *format == rdna::translate::FORMAT_RT) { m | 1 << i } else { m });
     let dyn_images = rdna::translate::native::dynamic_images(&insts, &plan, &layout);
+    for (i, v) in [1, (t1 - t0).as_nanos() as u64, (t2 - t1).as_nanos() as u64, t2.elapsed().as_nanos() as u64, (insts.capacity() * std::mem::size_of::<rdna::Inst>()) as u64, 4 * words.len() as u64, plan_bytes(&plan)].into_iter().enumerate() {
+        MAKE_STATS[i].fetch_add(v, Relaxed);
+    }
     Ok((Prog { hash, id, insts, plan, spec, layout, mrt, writes, fmt_rt, dyn_images }, end))
+}
+
+/// The program at `addr` for a stage read and made (`make_prog`), and the words its instructions
+/// cover.
+fn read_and_make(kind: u8, addr: u64, user_sgprs: u16) -> Result<(Prog, usize), String> {
+    let size = crate::hle::libs::agc::shader_code_size(addr).ok_or("no shader object names this address")?;
+    if !crate::gpu::cp::guest_readable(addr, size as u64) {
+        return Err(format!("code of {size} bytes not readable"));
+    }
+    let words: Vec<u32> = unsafe { std::slice::from_raw_parts(addr as *const u32, size / 4) }.to_vec();
+    let (p, end) = make_prog(kind, user_sgprs, &words)?;
+    let hash = p.hash;
+    // (`DS_NATIVE_EXEC_TRACE=<hash>`: a traced program's code saved beside the run's log,
+    // prog-<hash>.bin (the game's code: local-data only), and its plan's resources logged:
+    // programs not in the game's shader library have no other record.)
+    if super::images::traced(hash) {
+        if let Some(dir) = crate::run_dir() {
+            let _ = std::fs::write(dir.join(format!("prog-{hash:016x}.bin")), unsafe { std::slice::from_raw_parts(addr as *const u8, 4 * end) });
+        }
+        for (i, r) in p.plan.resources.iter().enumerate() {
+            crate::info!("native exec: traced program {hash:016x} at {addr:#x} ({end} words, kind {kind}, {user_sgprs} user SGPRs): resource {i}: {:?}, written {}, read {}, formatted {}, atomic {}, table {:?}, extent {:?}, dwords {:?}", r.kind, r.written, r.read, r.formatted, r.atomic, r.table, r.extent, r.dwords);
+        }
+    }
+    Ok((p, end))
+}
+
+/// A program kept for the run with its writer.
+fn keep(p: Box<Prog>) -> (&'static Prog, &'static Writer<'static>) {
+    let p: &'static Prog = Box::leak(p);
+    let w: &'static Writer<'static> = Box::leak(Box::new(Writer::new(&p.plan, &p.spec, &p.layout)));
+    (p, w)
+}
+
+/// Programs made ahead of the walk, when the title makes their shader objects
+/// (`sceAgcCreateShader`, `created`), by (address, stage kind, user dwords), with the words their
+/// instructions cover: the walk takes one at its first sight instead of making it there, where it
+/// held the walk 1.08 s in the census's windows of a new player's walk (run -011538, the hitch
+/// census's walk kind, NATIVE-DESIGN.md 9; 6 ms with them, run -012238). Kept without their
+/// decoded instructions (35 KiB a program against 3.5 KiB of plan, the analysis 0.41 ms of a
+/// program's 0.46, its decoding 0.035, run -013116): the walk decodes them again from the code at
+/// its first sight, the code's hash checked (13 programs of 4,509 met had other code there by
+/// then). The walk met 4,509 of the 20,511 the title made in its walk. In alone mode with the
+/// walk on its own thread; `DS_NATIVE_DECODE_AHEAD=0` off.
+static AHEAD: Mutex<Option<HashMap<(u64, u8, u16), (Box<Prog>, usize)>>> = Mutex::new(None);
+/// The programs the walk has met (none is decoded ahead then).
+static MET: Mutex<Option<std::collections::HashSet<(u64, u8, u16)>>> = Mutex::new(None);
+static AHEAD_TX: OnceLock<Option<std::sync::mpsc::Sender<(u64, u8, u16)>>> = OnceLock::new();
+/// Programs decoded ahead, those the walk took, those not decodable, those the walk took whose
+/// code had changed since (decoded again), and the time decoding ahead (ns).
+pub(crate) static AHEAD_STATS: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+
+fn decode_ahead_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| walk_thread() && std::env::var("DS_NATIVE_DECODE_AHEAD").ok().as_deref() != Some("0"))
+}
+
+/// The title made a shader object for the program at `addr` (`kind` 0 compute, 1 pixel, 2 the
+/// primitive shader; `rsrc2` the PGM_RSRC2 the object sets): decoded ahead on a thread of its own
+/// (below normal priority) unless the walk has met it.
+pub(crate) fn created(addr: u64, kind: u8, rsrc2: u32) {
+    if kind > 2 || !decode_ahead_on() {
+        return;
+    }
+    let key = (addr, kind, user_count(kind, rsrc2));
+    let tx = AHEAD_TX.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel::<(u64, u8, u16)>();
+        std::thread::Builder::new()
+            .name("native-decode-ahead".into())
+            .spawn(move || {
+                unsafe { windows_sys::Win32::System::Threading::SetThreadPriority(windows_sys::Win32::System::Threading::GetCurrentThread(), windows_sys::Win32::System::Threading::THREAD_PRIORITY_BELOW_NORMAL) };
+                use std::sync::atomic::Ordering::Relaxed;
+                for key in rx {
+                    if MET.lock().as_ref().is_some_and(|m| m.contains(&key)) || AHEAD.lock().as_ref().is_some_and(|m| m.contains_key(&key)) {
+                        continue;
+                    }
+                    let t = Instant::now();
+                    match read_and_make(key.1, key.0, key.2) {
+                        Ok((mut p, end)) => {
+                            p.insts = Vec::new();
+                            AHEAD.lock().get_or_insert_with(HashMap::new).insert(key, (Box::new(p), end));
+                            AHEAD_STATS[0].fetch_add(1, Relaxed);
+                        }
+                        Err(_) => {
+                            AHEAD_STATS[2].fetch_add(1, Relaxed);
+                        }
+                    }
+                    AHEAD_STATS[4].fetch_add(t.elapsed().as_nanos() as u64, Relaxed);
+                }
+            })
+            .ok()
+            .map(|_| tx)
+    });
+    if let Some(tx) = tx {
+        let _ = tx.send(key);
+    }
+}
+
+/// The program made ahead for `key`, if its code is still the code it was made from: its
+/// instructions decoded again from that code.
+fn take_ahead(key: (u64, u8, u16)) -> Option<(&'static Prog, &'static Writer<'static>)> {
+    if !decode_ahead_on() {
+        return None;
+    }
+    MET.lock().get_or_insert_with(Default::default).insert(key);
+    let (mut p, end) = AHEAD.lock().as_mut()?.remove(&key)?;
+    let words = crate::gpu::cp::guest_readable(key.0, 4 * end as u64).then(|| unsafe { std::slice::from_raw_parts(key.0 as *const u32, end) });
+    let insts = words.filter(|w| ::native::shaderlib::hash_words(w) == p.hash).and_then(|w| rdna::decode_program(w).ok());
+    AHEAD_STATS[if insts.is_some() { 1 } else { 3 }].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    p.insts = insts?;
+    Some(keep(p))
 }
 
 /// The program at `addr` for this stage, decoded and laid out once.
@@ -1278,31 +1428,18 @@ fn program(st: &mut State, kind: u8, addr: u64, user_sgprs: u16) -> Option<(&'st
         return *p;
     }
     let t = Instant::now();
-    let made = (|| -> Result<(&'static Prog, &'static Writer<'static>), String> {
-        let size = crate::hle::libs::agc::shader_code_size(addr).ok_or("no shader object names this address")?;
-        if !crate::gpu::cp::guest_readable(addr, size as u64) {
-            return Err(format!("code of {size} bytes not readable"));
+    let ahead = take_ahead((addr, kind, user_sgprs));
+    let made = match ahead {
+        Some(x) => Ok(x),
+        None => read_and_make(kind, addr, user_sgprs).map(|(p, _)| keep(Box::new(p))),
+    };
+    // (Kept for the preparation's check in later runs, `super::prep`: the programs the walk met,
+    // not those decoded ahead.)
+    if let (Ok((p, _)), Some(size)) = (&made, crate::hle::libs::agc::shader_code_size(addr)) {
+        if super::prep::on() && crate::gpu::cp::guest_readable(addr, size as u64) {
+            super::prep::note_program(p.id, kind, user_sgprs, unsafe { std::slice::from_raw_parts(addr as *const u32, size / 4) });
         }
-        let words: Vec<u32> = unsafe { std::slice::from_raw_parts(addr as *const u32, size / 4) }.to_vec();
-        let (prog, end) = make_prog(kind, user_sgprs, &words)?;
-        let hash = prog.hash;
-        let p: &'static Prog = Box::leak(Box::new(prog));
-        // (Kept for the preparation of later runs, `super::prep`.)
-        super::prep::note_program(p.id, kind, user_sgprs, &words);
-        // (`DS_NATIVE_EXEC_TRACE=<hash>`: a traced program's code saved beside the run's log,
-        // prog-<hash>.bin (the game's code: local-data only), and its plan's resources logged:
-        // programs not in the game's shader library have no other record.)
-        if super::images::traced(hash) {
-            if let Some(dir) = crate::run_dir() {
-                let _ = std::fs::write(dir.join(format!("prog-{hash:016x}.bin")), unsafe { std::slice::from_raw_parts(addr as *const u8, 4 * end) });
-            }
-            for (i, r) in p.plan.resources.iter().enumerate() {
-                crate::info!("native exec: traced program {hash:016x} at {addr:#x} ({end} words, kind {kind}, {user_sgprs} user SGPRs): resource {i}: {:?}, written {}, read {}, formatted {}, atomic {}, table {:?}, extent {:?}, dwords {:?}", r.kind, r.written, r.read, r.formatted, r.atomic, r.table, r.extent, r.dwords);
-            }
-        }
-        let w: &'static Writer<'static> = Box::leak(Box::new(Writer::new(&p.plan, &p.spec, &p.layout)));
-        Ok((p, w))
-    })();
+    }
     let made = match made {
         Ok(x) => Some(x),
         Err(why) => {
@@ -1316,7 +1453,7 @@ fn program(st: &mut State, kind: u8, addr: u64, user_sgprs: u16) -> Option<(&'st
     st.frame.prep_ns += t.elapsed().as_nanos() as u64;
     st.frame.new_progs += 1;
     // (The hitch census, NATIVE-DESIGN.md 9 step 1: a program's first decoding in the front.)
-    crate::gpu::hitch::note_since(crate::gpu::hitch::Kind::Walk, t, || format!("stage {kind} program at {addr:#x} decoded at its first sight ({})", made.map_or("failed".to_string(), |(p, _)| format!("{:016x}", p.hash))));
+    crate::gpu::hitch::note_since(crate::gpu::hitch::Kind::Walk, t, || format!("stage {kind} program at {addr:#x} {} at its first sight ({})", if ahead.is_some() { "taken decoded ahead" } else { "decoded" }, made.map_or("failed".to_string(), |(p, _)| format!("{:016x}", p.hash))));
     st.progs.insert((addr, kind, user_sgprs), made);
     if prewalk_mode() != 0 {
         PRE_PROGS.write().get_or_insert_with(Default::default).insert((addr, kind, user_sgprs), made);
@@ -2134,6 +2271,11 @@ fn flip(st: &mut State) {
     if prewalk_mode() != 0 && st.flips % 100 == 0 {
         let p = |i: usize| PRE_STATS[i].load(std::sync::atomic::Ordering::Relaxed);
         crate::info!("native shadow: pre-walk at walk flip {}: the title's reads of GPU results went on without the walk {} times and waited for it {} times; {} written ranges of the walk not found by the pre-walk ({} not pre-walked yet when walked); the pre-walk {:.0} ms so far; the walk waited for its lists {} times, {:.0} ms so far; the records' thread {:.0} ms so far", st.flips, p(0), p(1), p(2), p(3), p(4) as f64 / 1e6, LIST_WAITS[0].load(std::sync::atomic::Ordering::Relaxed), LIST_WAITS[1].load(std::sync::atomic::Ordering::Relaxed) as f64 / 1e6, REC_THREAD_NS.load(std::sync::atomic::Ordering::Relaxed) as f64 / 1e6);
+    }
+    if decode_ahead_on() && st.flips % 600 == 0 {
+        let a = |i: usize| AHEAD_STATS[i].load(std::sync::atomic::Ordering::Relaxed);
+        let left = AHEAD.lock().as_ref().map_or(0, |m| m.len());
+        crate::info!("native shadow: programs decoded ahead at walk flip {}: {} decoded ({:.0} ms), {} taken by the walk, {} not decodable, {} whose code had changed when the walk met them, {} not met yet; {}", st.flips, a(0), a(4) as f64 / 1e6, a(1), a(2), a(3), left, make_stats_line());
     }
     if reuse_mode() == 2 && st.flips % 100 == 0 {
         let r = |i: usize| REUSED[i].load(std::sync::atomic::Ordering::Relaxed);

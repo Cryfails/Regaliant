@@ -46,6 +46,8 @@ pub struct NImage {
     /// the image is destroyed, the GPU done with it (`Exec::take_released_pins`): not before,
     /// or the exporter gives the region to another image while work in flight still reads it.
     pub pin: Option<(u64, u64)>,
+    /// Its range of a slab (the slab, offset, bytes), given back with it (`ImageArena`).
+    pub slab: Option<(u32, u64, u64)>,
 }
 
 /// Images of this size or more get memory of their own, so that an image the executor no
@@ -53,10 +55,125 @@ pub struct NImage {
 /// textures took ~6 GiB of video memory beside main's copies of them).
 const DEDICATED_MIN: u64 = 1 << 20;
 
-/// Image memory: blocks per memory type, each filled from its start.
+/// Video memory of images in slabs (2026-12-06): an image of less than `OWN_MIN` is a range of a
+/// slab, so making one costs no `vkAllocateMemory` on the executor's thread (an allocation of its
+/// own took 2-4 ms at an image's first use in a new player's walk, the hitch census's image kind
+/// 0.58 s in its windows, run -011538; main's records on this card: 2-17 ms each at arrivals,
+/// 149 ms at worst). A helper thread makes the next slab of a memory type ahead whenever one is
+/// taken, and frees a slab left empty while another of its type remains. A destroyed image's
+/// range goes back to its slab (`give_back`), the GPU done with it. Bigger images, and those the
+/// driver wants alone, keep memory of their own. `DS_NATIVE_IMAGE_SLABS=0`: as before, images of
+/// 1 MiB or more memory of their own, smaller ones in blocks never given back.
+const SLAB: u64 = 256 << 20;
+const OWN_MIN: u64 = SLAB / 8;
+
+fn slabs_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_NATIVE_IMAGE_SLABS").ok().as_deref() != Some("0"))
+}
+
+/// A slab: its memory type and memory, its free ranges by offset (adjacent ones joined) and the
+/// bytes given out.
+struct Slab {
+    mt: u32,
+    mem: vk::DeviceMemory,
+    free: std::collections::BTreeMap<u64, u64>,
+    used: u64,
+}
+
+/// The smallest free range of `free` (offset to length) that `need` bytes at `align` fit in:
+/// (its offset, its length, the place within it).
+fn fit(free: &std::collections::BTreeMap<u64, u64>, need: u64, align: u64) -> Option<(u64, u64, u64)> {
+    let mut best: Option<(u64, u64, u64)> = None;
+    for (&off, &len) in free {
+        let at = off.next_multiple_of(align.max(1));
+        if at + need <= off + len && best.is_none_or(|b| len < b.1) {
+            best = Some((off, len, at));
+        }
+    }
+    best
+}
+
+/// `need` bytes at `at` taken from the free range at `off` of `len`: what is left of it before and
+/// after stays free.
+fn take_range(free: &mut std::collections::BTreeMap<u64, u64>, (off, len, at): (u64, u64, u64), need: u64) {
+    free.remove(&off);
+    if at > off {
+        free.insert(off, at - off);
+    }
+    if at + need < off + len {
+        free.insert(at + need, off + len - at - need);
+    }
+}
+
+/// The range at `off` of `size` free again, joined with the free ranges beside it.
+fn join_range(free: &mut std::collections::BTreeMap<u64, u64>, off: u64, size: u64) {
+    let (mut start, mut len) = (off, size);
+    if let Some((&p, &pl)) = free.range(..off).next_back() {
+        if p + pl == off {
+            free.remove(&p);
+            start = p;
+            len += pl;
+        }
+    }
+    if let Some(nl) = free.remove(&(off + size)) {
+        len += nl;
+    }
+    free.insert(start, len);
+}
+
+enum SlabJob {
+    Make(u32),
+    Free(vk::DeviceMemory),
+}
+
+/// The slabs' helper thread and the slabs it made ahead, one a memory type.
+struct SlabHelper {
+    tx: std::sync::mpsc::Sender<SlabJob>,
+    ready: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<u32, vk::DeviceMemory>>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl SlabHelper {
+    fn start(d: ash::Device) -> SlabHelper {
+        let (tx, rx) = std::sync::mpsc::channel::<SlabJob>();
+        let ready: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<u32, vk::DeviceMemory>>> = Default::default();
+        let r = ready.clone();
+        let thread = std::thread::Builder::new()
+            .name("native-image-slabs".into())
+            .spawn(move || {
+                for job in rx {
+                    match job {
+                        SlabJob::Make(mt) => {
+                            if r.lock().unwrap_or_else(|e| e.into_inner()).contains_key(&mt) {
+                                continue;
+                            }
+                            if let Ok(m) = unsafe { d.allocate_memory(&vk::MemoryAllocateInfo::default().allocation_size(SLAB).memory_type_index(mt), None) } {
+                                r.lock().unwrap_or_else(|e| e.into_inner()).insert(mt, m);
+                            }
+                        }
+                        SlabJob::Free(m) => unsafe { d.free_memory(m, None) },
+                    }
+                }
+            })
+            .ok();
+        SlabHelper { tx, ready, thread }
+    }
+}
+
+/// Image memory: slabs per memory type (`SLAB`), and with `DS_NATIVE_IMAGE_SLABS=0` blocks per
+/// memory type, each filled from its start.
 #[derive(Default)]
 pub struct ImageArena {
     blocks: Vec<(u32, vk::DeviceMemory, u64)>,
+    /// The slabs by number (None: freed), the helper, the slabs' bytes now, and the slabs taken
+    /// from the helper, made on the executor's thread, and freed empty.
+    slabs: Vec<Option<Slab>>,
+    helper: Option<SlabHelper>,
+    pub slab_bytes: u64,
+    pub slab_counts: [u64; 3],
+    /// Images whose memory of their own was freed.
+    pub own_freed: u64,
     /// Memory another device on this GPU exported, imported once each (by the exporter's id: its
     /// memory, bytes and whether it is video memory), and the images made over it now and their
     /// bytes (`make_image_over`).
@@ -78,14 +195,102 @@ pub struct ImageArena {
 }
 
 impl ImageArena {
-    /// The blocks' memory (bytes) and the imports held (count, bytes), for the memory line.
+    /// The blocks' and slabs' memory (bytes) and the imports held (count, bytes), for the memory
+    /// line.
     pub fn census(&self) -> (u64, usize, u64) {
-        (self.blocks.len() as u64 * IMAGE_BLOCK, self.imports.len(), self.imports_held)
+        (self.blocks.len() as u64 * IMAGE_BLOCK + self.slab_bytes, self.imports.len(), self.imports_held)
+    }
+
+    /// The slabs' bytes given out now.
+    pub fn slab_used(&self) -> u64 {
+        self.slabs.iter().flatten().map(|s| s.used).sum()
     }
 
     pub fn free(&mut self, d: &ash::Device) {
+        if let Some(h) = self.helper.take() {
+            drop(h.tx);
+            if let Some(t) = h.thread {
+                let _ = t.join();
+            }
+            for (_, m) in h.ready.lock().unwrap_or_else(|e| e.into_inner()).drain() {
+                unsafe { d.free_memory(m, None) };
+            }
+        }
+        for s in self.slabs.drain(..).flatten() {
+            unsafe { d.free_memory(s.mem, None) };
+        }
+        self.slab_bytes = 0;
         for (_, m, _) in self.blocks.drain(..) {
             unsafe { d.free_memory(m, None) };
+        }
+    }
+
+    /// A range of `need` bytes at `align` in a slab of memory type `mt` (the smallest free range
+    /// it fits), a new slab when none has one: the slab, the offset and its memory.
+    fn place(&mut self, d: &ash::Device, mt: u32, need: u64, align: u64) -> Result<(u32, u64, vk::DeviceMemory), String> {
+        let mut best: Option<(usize, (u64, u64, u64))> = None;
+        for (i, s) in self.slabs.iter().enumerate() {
+            let Some(s) = s else { continue };
+            if s.mt != mt || SLAB - s.used < need {
+                continue;
+            }
+            if let Some(f) = fit(&s.free, need, align) {
+                if best.is_none_or(|b| f.1 < b.1 .1) {
+                    best = Some((i, f));
+                }
+            }
+        }
+        let (i, range) = match best {
+            Some(b) => b,
+            None => {
+                let helper = self.helper.get_or_insert_with(|| SlabHelper::start(d.clone()));
+                let ahead = helper.ready.lock().unwrap_or_else(|e| e.into_inner()).remove(&mt);
+                let mem = match ahead {
+                    Some(m) => {
+                        self.slab_counts[0] += 1;
+                        m
+                    }
+                    None => {
+                        let m = super::vkr(unsafe { d.allocate_memory(&vk::MemoryAllocateInfo::default().allocation_size(SLAB).memory_type_index(mt), None) }, "an image slab")?;
+                        self.slab_counts[1] += 1;
+                        m
+                    }
+                };
+                let _ = helper.tx.send(SlabJob::Make(mt));
+                self.slab_bytes += SLAB;
+                let s = Slab { mt, mem, free: std::collections::BTreeMap::from([(0, SLAB)]), used: 0 };
+                let i = match self.slabs.iter().position(|s| s.is_none()) {
+                    Some(i) => {
+                        self.slabs[i] = Some(s);
+                        i
+                    }
+                    None => {
+                        self.slabs.push(Some(s));
+                        self.slabs.len() - 1
+                    }
+                };
+                (i, (0, SLAB, 0))
+            }
+        };
+        let s = self.slabs[i].as_mut().ok_or("a slab gone")?;
+        take_range(&mut s.free, range, need);
+        s.used += need;
+        Ok((i as u32, range.2, s.mem))
+    }
+
+    /// A range a destroyed image held, back to its slab (the GPU done with it): a slab left empty
+    /// is freed by the helper while another slab of its type remains.
+    pub fn give_back(&mut self, (slab, off, size): (u32, u64, u64)) {
+        let Some(Some(s)) = self.slabs.get_mut(slab as usize) else { return };
+        s.used = s.used.saturating_sub(size);
+        join_range(&mut s.free, off, size);
+        let (mt, empty) = (s.mt, s.used == 0);
+        if empty && self.slabs.iter().enumerate().any(|(j, x)| j != slab as usize && x.as_ref().is_some_and(|x| x.mt == mt)) {
+            if let (Some(s), Some(h)) = (self.slabs[slab as usize].take(), self.helper.as_ref()) {
+                let _ = h.tx.send(SlabJob::Free(s.mem));
+                self.slab_bytes -= SLAB;
+                self.slab_counts[2] += 1;
+            }
         }
     }
 }
@@ -164,11 +369,25 @@ impl Exec {
             .initial_layout(vk::ImageLayout::UNDEFINED);
         let ci = if self.gpu.share_families.len() > 1 { ci.sharing_mode(vk::SharingMode::CONCURRENT).queue_family_indices(&self.gpu.share_families) } else { ci };
         let image = vkr(unsafe { self.gpu.device.create_image(&ci, None) }, "image")?;
-        let req = unsafe { self.gpu.device.get_image_memory_requirements(image) };
+        let mut alone = vk::MemoryDedicatedRequirements::default();
+        let mut req2 = vk::MemoryRequirements2::default().push_next(&mut alone);
+        unsafe { self.gpu.device.get_image_memory_requirements2(&vk::ImageMemoryRequirementsInfo2::default().image(image), &mut req2) };
+        let req = req2.memory_requirements;
+        let must_alone = alone.requires_dedicated_allocation == vk::TRUE;
+        let mut slab = None;
         let placed = (|| -> Result<vk::DeviceMemory, String> {
             let mt = self.gpu.device_memory_type(req.memory_type_bits).ok_or("no device memory type for an image")?;
             let need = req.size;
-            if need >= DEDICATED_MIN {
+            if slabs_on() && need < OWN_MIN && !must_alone {
+                let (i, at, memory) = self.images.place(&self.gpu.device, mt, need, req.alignment)?;
+                if let Err(e) = vkr(unsafe { self.gpu.device.bind_image_memory(image, memory, at) }, "bind image") {
+                    self.images.give_back((i, at, need));
+                    return Err(e);
+                }
+                slab = Some((i, at, need));
+                return Ok(vk::DeviceMemory::null());
+            }
+            if need >= DEDICATED_MIN || slabs_on() {
                 let mut ded = vk::MemoryDedicatedAllocateInfo::default().image(image);
                 let m = vkr(unsafe { self.gpu.device.allocate_memory(&vk::MemoryAllocateInfo::default().allocation_size(need).memory_type_index(mt).push_next(&mut ded), None) }, "image memory")?;
                 if let Err(e) = vkr(unsafe { self.gpu.device.bind_image_memory(image, m, 0) }, "bind image") {
@@ -227,7 +446,7 @@ impl Exec {
             self.stats.images_zeroed += 1;
         }
         self.need_full();
-        Ok(NImage { image, desc: *d, aspect, storage: usage.contains(vk::ImageUsageFlags::STORAGE), bytes: req.size, mem, shared: false, pin: None })
+        Ok(NImage { image, desc: *d, aspect, storage: usage.contains(vk::ImageUsageFlags::STORAGE), bytes: req.size, mem, shared: false, pin: None, slab })
     }
 
     /// Memory another device on this GPU exported (`handle`, a Windows handle the caller closes),
@@ -314,7 +533,7 @@ impl Exec {
         self.images.shared += 1;
         self.images.shared_bytes += req.size;
         let aspect = if is_depth(d.format) { vk::ImageAspectFlags::DEPTH } else { vk::ImageAspectFlags::COLOR };
-        Ok(NImage { image, desc: *d, aspect, storage: usage.contains(vk::ImageUsageFlags::STORAGE), bytes: req.size, mem: vk::DeviceMemory::null(), shared: true, pin: None })
+        Ok(NImage { image, desc: *d, aspect, storage: usage.contains(vk::ImageUsageFlags::STORAGE), bytes: req.size, mem: vk::DeviceMemory::null(), shared: true, pin: None, slab: None })
     }
 
     /// An image and views of it no longer used: destroyed (its own memory freed) once the GPU has
@@ -336,13 +555,18 @@ impl Exec {
         std::mem::take(&mut self.released_pins)
     }
 
-    /// Destroys an image now (the GPU done with it), its own memory freed.
-    pub fn destroy_image_now(&self, img: &NImage) {
+    /// Destroys an image now (the GPU done with it), its own memory freed, its slab's range given
+    /// back.
+    pub fn destroy_image_now(&mut self, img: &NImage) {
         unsafe {
             self.gpu.device.destroy_image(img.image, None);
             if img.mem != vk::DeviceMemory::null() {
                 self.gpu.device.free_memory(img.mem, None);
+                self.images.own_freed += 1;
             }
+        }
+        if let Some(r) = img.slab {
+            self.images.give_back(r);
         }
     }
 
@@ -683,5 +907,56 @@ impl Exec {
     /// Puts a view or sampler into the heap (`Gpu::heap_put`).
     pub fn heap_put(&self, binding: u32, index: u32, view: vk::ImageView, sampler: vk::Sampler) {
         self.gpu.heap_put(binding, index, view, sampler);
+    }
+}
+
+#[cfg(test)]
+mod slab_tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn ranges_given_out_never_overlap_and_join_back() {
+        let size = 1u64 << 20;
+        let mut free = BTreeMap::from([(0u64, size)]);
+        let mut taken: Vec<(u64, u64)> = Vec::new();
+        let mut x: u64 = 12345;
+        let mut next = || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        };
+        for step in 0..4000 {
+            if taken.len() > 3 && next() % 3 == 0 {
+                let (at, n) = taken.swap_remove((next() % taken.len() as u64) as usize);
+                join_range(&mut free, at, n);
+            } else {
+                let need = 256 + next() % 20000;
+                let align = 1u64 << (8 + next() % 8);
+                if let Some(r) = fit(&free, need, align) {
+                    assert_eq!(r.2 % align, 0);
+                    take_range(&mut free, r, need);
+                    for &(a, n) in &taken {
+                        assert!(r.2 + need <= a || a + n <= r.2, "step {step}: [{}, {}) overlaps [{a}, {})", r.2, r.2 + need, a + n);
+                    }
+                    taken.push((r.2, need));
+                }
+            }
+            // The free ranges and the taken ones cover the whole, without overlap or neighbours
+            // left apart.
+            let mut all: Vec<(u64, u64)> = free.iter().map(|(&o, &l)| (o, l)).chain(taken.iter().copied()).collect();
+            all.sort();
+            let covered: u64 = all.iter().map(|r| r.1).sum();
+            let gaps: u64 = all.windows(2).map(|w| w[1].0.saturating_sub(w[0].0 + w[0].1)).sum();
+            assert!(all.windows(2).all(|w| w[0].0 + w[0].1 <= w[1].0), "step {step}: overlap");
+            assert_eq!(covered + gaps + (size - all.last().map_or(0, |r| r.0 + r.1)), size);
+            assert!(free.iter().zip(free.iter().skip(1)).all(|((&a, &al), (&b, _))| a + al < b), "step {step}: free neighbours not joined");
+        }
+        for (at, n) in taken.drain(..) {
+            join_range(&mut free, at, n);
+        }
+        // (Alignment padding given to no image stays free, so all is one range again.)
+        assert_eq!(free.into_iter().collect::<Vec<_>>(), vec![(0, size)]);
     }
 }

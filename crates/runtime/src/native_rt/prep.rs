@@ -68,9 +68,37 @@ pub(super) fn note_program(id: u64, kind: u8, user_sgprs: u16, words: &[u32]) {
     w.extend_from_slice(&[MAGIC, kind as u32, user_sgprs as u32, words.len() as u32]);
     w.extend_from_slice(words);
     let b: Vec<u8> = w.iter().flat_map(|x| x.to_le_bytes()).collect();
+    // (Written on a thread of its own, below normal priority: a file a program at the walk's first
+    // sight of it, every program for a new player, kept the walk's thread waiting for the disk.)
+    static TX: OnceLock<Option<std::sync::Mutex<std::sync::mpsc::Sender<(u64, Vec<u8>)>>>> = OnceLock::new();
+    let tx = TX.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel::<(u64, Vec<u8>)>();
+        std::thread::Builder::new()
+            .name("native-prep-notes".into())
+            .spawn(move || {
+                unsafe { windows_sys::Win32::System::Threading::SetThreadPriority(windows_sys::Win32::System::Threading::GetCurrentThread(), windows_sys::Win32::System::Threading::THREAD_PRIORITY_BELOW_NORMAL) };
+                for (id, b) in rx {
+                    write_program(id, &b);
+                }
+            })
+            .ok()
+            .map(|_| std::sync::Mutex::new(tx))
+    });
+    match tx {
+        Some(tx) => {
+            let _ = tx.lock().unwrap_or_else(|e| e.into_inner()).send((id, b));
+        }
+        None => write_program(id, &b),
+    }
+}
+
+/// A kept program's file written (whole under another name, then renamed); forgotten when it
+/// cannot be, so a later sight tries again.
+fn write_program(id: u64, b: &[u8]) {
+    let Some(s) = STORE.get() else { return };
     let path = s.dir.join("programs").join(format!("{id:016x}.prog"));
     let tmp = s.dir.join("programs").join(format!("{id:016x}.{:?}.tmp", std::thread::current().id()).replace(['(', ')'], ""));
-    if std::fs::write(&tmp, &b).is_err() || std::fs::rename(&tmp, &path).is_err() {
+    if std::fs::write(&tmp, b).is_err() || std::fs::rename(&tmp, &path).is_err() {
         let _ = std::fs::remove_file(&tmp);
         s.progs.lock().remove(&id);
     }

@@ -475,6 +475,14 @@ sysv! {
                     let r = REGISTRATIONS.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
                     SHADERS.lock().insert(addr, (stage, size as usize, instance_offset_slot_of(h, stage), r));
                     SHADERS_GEN.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                    // (The native walk's program decoded ahead of its first use, by the PGM_RSRC2
+                    // the object sets: its user dwords.)
+                    if stage <= 2 {
+                        let rsrc2 = [0x213u32, 0x00B, 0x08B][stage as usize];
+                        if let Some(v) = (0..n).map(|k| regs + 8 * k).find(|&a| rd32(a) == rsrc2).map(|a| rd32(a + 4)) {
+                            crate::native_rt::shadow::created(addr, stage, v);
+                        }
+                    }
                     if matches!(stage, 1 | 2) && crate::gpu::tune::precompile() > 0 {
                         crate::gpu::precompile::created_graphics(addr);
                     }

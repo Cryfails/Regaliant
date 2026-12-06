@@ -1977,6 +1977,10 @@ struct Prebuild {
     /// The preparation's keys not yet taken (`take`), and those taken built.
     prep_keys: HashSet<PreKey>,
     prep_taken: u64,
+    /// The background's jobs running below normal priority, by key: their worker's thread handle
+    /// (`take` raises it back while the executor waits for one), and the raises so far.
+    low: std::sync::Arc<parking_lot::Mutex<HashMap<PreKey, usize>>>,
+    raised: u64,
     /// Programs the look-ahead has met (`Run::take`), the draws' pairs of stages (vertex and
     /// pixel programs) and the last draw's pair.
     seen: HashSet<u64>,
@@ -2181,6 +2185,12 @@ fn miss_ahead_on() -> bool {
     *ON.get_or_init(|| std::env::var("DS_NATIVE_MISS_AHEAD").ok().as_deref() != Some("0"))
 }
 
+/// The calling thread below normal priority (`low`) or back to normal.
+fn set_priority(low: bool) {
+    use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL, THREAD_PRIORITY_NORMAL};
+    unsafe { SetThreadPriority(GetCurrentThread(), if low { THREAD_PRIORITY_BELOW_NORMAL } else { THREAD_PRIORITY_NORMAL }) };
+}
+
 impl Prebuild {
     fn start(f: ::native::exec::PipeFactory) -> Prebuild {
         let n = std::env::var("DS_NATIVE_PREBUILD_WORKERS").ok().and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or_else(|| (std::thread::available_parallelism().map_or(8, |n| n.get()) / 4).clamp(2, 6));
@@ -2196,59 +2206,73 @@ impl Prebuild {
         let prx = std::sync::Arc::new(parking_lot::Mutex::new(prx));
         let claimed: std::sync::Arc<parking_lot::Mutex<HashSet<PreKey>>> = Default::default();
         let done: std::sync::Arc<(parking_lot::Mutex<HashMap<PreKey, PreOut>>, parking_lot::Condvar)> = std::sync::Arc::new((parking_lot::Mutex::new(HashMap::new()), parking_lot::Condvar::new()));
+        let low: std::sync::Arc<parking_lot::Mutex<HashMap<PreKey, usize>>> = Default::default();
         for k in 0..n {
-            let (rx, prx, claimed, done, f, bg) = (rx.clone(), prx.clone(), claimed.clone(), done.clone(), f.clone(), bg.clone());
-            let _ = std::thread::Builder::new().name(format!("native-prebuild{k}")).spawn(move || loop {
-                // (The look-ahead's jobs first, the background's when none waits and fewer than
-                // `bg_max` workers have one.)
-                let job = match rx.lock().try_recv() {
-                    Ok(j) => Some(j),
-                    Err(std::sync::mpsc::TryRecvError::Disconnected) => return,
-                    Err(std::sync::mpsc::TryRecvError::Empty) => None,
-                };
-                let (job, background) = match job {
-                    Some(j) => (j, false),
-                    None => {
-                        let took = if bg.fetch_add(1, Ordering::AcqRel) < bg_max { prx.lock().try_recv().ok() } else { None };
-                        match took {
-                            Some(j) => (j, true),
-                            None => {
-                                bg.fetch_sub(1, Ordering::AcqRel);
-                                match rx.lock().recv_timeout(Duration::from_millis(20)) {
-                                    Ok(j) => (j, false),
-                                    Err(RecvTimeoutError::Timeout) => continue,
-                                    Err(RecvTimeoutError::Disconnected) => return,
+            let (rx, prx, claimed, done, f, bg, low) = (rx.clone(), prx.clone(), claimed.clone(), done.clone(), f.clone(), bg.clone(), low.clone());
+            let _ = std::thread::Builder::new().name(format!("native-prebuild{k}")).spawn(move || {
+                use windows_sys::Win32::System::Threading::{GetCurrentThreadId, OpenThread, THREAD_QUERY_INFORMATION, THREAD_SET_INFORMATION};
+                // SAFETY: a handle to this thread, kept for its life (`take` raises its priority).
+                let me = unsafe { OpenThread(THREAD_SET_INFORMATION | THREAD_QUERY_INFORMATION, 0, GetCurrentThreadId()) } as usize;
+                loop {
+                    // (The look-ahead's jobs first, the background's when none waits and fewer than
+                    // `bg_max` workers have one.)
+                    let job = match rx.lock().try_recv() {
+                        Ok(j) => Some(j),
+                        Err(std::sync::mpsc::TryRecvError::Disconnected) => return,
+                        Err(std::sync::mpsc::TryRecvError::Empty) => None,
+                    };
+                    let (job, background) = match job {
+                        Some(j) => (j, false),
+                        None => {
+                            let took = if bg.fetch_add(1, Ordering::AcqRel) < bg_max { prx.lock().try_recv().ok() } else { None };
+                            match took {
+                                Some(j) => (j, true),
+                                None => {
+                                    bg.fetch_sub(1, Ordering::AcqRel);
+                                    match rx.lock().recv_timeout(Duration::from_millis(20)) {
+                                        Ok(j) => (j, false),
+                                        Err(RecvTimeoutError::Timeout) => continue,
+                                        Err(RecvTimeoutError::Disconnected) => return,
+                                    }
                                 }
                             }
                         }
+                    };
+                    let (key, job) = job;
+                    // (A job claimed when a worker begins it, not when it is queued: one the executor
+                    // reached first and made itself (`take`), or queued twice (a kept variant the
+                    // look-ahead queued too), is passed over. Claimed when queued, a job built in 0-1 ms
+                    // waited 40-66 ms at its use behind the queue, run -001644.)
+                    if !claimed.lock().insert(key) {
+                        if background {
+                            bg.fetch_sub(1, Ordering::AcqRel);
+                        }
+                        continue;
                     }
-                };
-                let (key, job) = job;
-                // (A job claimed when a worker begins it, not when it is queued: one the executor
-                // reached first and made itself (`take`), or queued twice (a kept variant the
-                // look-ahead queued too), is passed over. Claimed when queued, a job built in 0-1 ms
-                // waited 40-66 ms at its use behind the queue, run -001644.)
-                if !claimed.lock().insert(key) {
+                    // (A background job's compile below normal priority, the game's threads first: a
+                    // kept variant is not needed within frames, the look-ahead's jobs are. The
+                    // executor waiting for one raises it back, `take`.)
+                    set_priority(background);
+                    if background && me != 0 {
+                        low.lock().insert(key, me);
+                    }
+                    let r = match job {
+                        PreJob::Cs(prog, spec) => PreOut::Cs(::native::exec::build_compute(&f, prog.hash, &prog.insts, &prog.plan, &spec)),
+                        PreJob::Gfx(j) => PreOut::Gfx(::native::exec::build_gfx(&f, j.vs.hash, j.ps.as_ref().map_or(0, |x| x.0.hash), (&j.vs.insts, &j.vs.plan, &j.vspec), j.ps.as_ref().map(|(p, s)| (&p.insts[..], &p.plan, s)), &j.desc)),
+                        PreJob::Prep(v, part) => build_prepared(&f, &v, part),
+                    };
                     if background {
+                        low.lock().remove(&key);
                         bg.fetch_sub(1, Ordering::AcqRel);
                     }
-                    continue;
+                    let (m, cv) = &*done;
+                    m.lock().insert(key, r);
+                    cv.notify_all();
                 }
-                let r = match job {
-                    PreJob::Cs(prog, spec) => PreOut::Cs(::native::exec::build_compute(&f, prog.hash, &prog.insts, &prog.plan, &spec)),
-                    PreJob::Gfx(j) => PreOut::Gfx(::native::exec::build_gfx(&f, j.vs.hash, j.ps.as_ref().map_or(0, |x| x.0.hash), (&j.vs.insts, &j.vs.plan, &j.vspec), j.ps.as_ref().map(|(p, s)| (&p.insts[..], &p.plan, s)), &j.desc)),
-                    PreJob::Prep(v, part) => build_prepared(&f, &v, part),
-                };
-                if background {
-                    bg.fetch_sub(1, Ordering::AcqRel);
-                }
-                let (m, cv) = &*done;
-                m.lock().insert(key, r);
-                cv.notify_all();
             });
         }
         crate::info!("native exec: compute{} pipelines built ahead of their first use on {n} workers, the background's on {bg_max} at most (DS_NATIVE_PREBUILD)", if prebuild_gfx_on() { " and graphics" } else { "" });
-        Prebuild { tx, tx_prep, done, claimed, inflight: HashSet::new(), front: HashSet::new(), back: HashSet::new(), prep_keys: HashSet::new(), prep_taken: 0, seen: HashSet::new(), seen_pairs: HashSet::new(), last_pair: (0, 0), began: HashMap::new(), unbegun: None }
+        Prebuild { tx, tx_prep, done, claimed, inflight: HashSet::new(), front: HashSet::new(), back: HashSet::new(), prep_keys: HashSet::new(), prep_taken: 0, low, raised: 0, seen: HashSet::new(), seen_pairs: HashSet::new(), last_pair: (0, 0), began: HashMap::new(), unbegun: None }
     }
 
     /// Whether the look-ahead (`by` 0) or the queued work at a miss (1) should queue `key` for the
@@ -2286,6 +2310,12 @@ impl Prebuild {
             return None;
         }
         let t = Instant::now();
+        if let Some(&h) = self.low.lock().get(key) {
+            use windows_sys::Win32::System::Threading::{SetThreadPriority, THREAD_PRIORITY_NORMAL};
+            // SAFETY: the handle of a worker, open for the run.
+            unsafe { SetThreadPriority(h as windows_sys::Win32::Foundation::HANDLE, THREAD_PRIORITY_NORMAL) };
+            self.raised += 1;
+        }
         let (m, cv) = &*self.done;
         let mut g = m.lock();
         loop {
@@ -4684,6 +4714,9 @@ static EXEC_MIRROR_HELD: AtomicU64 = AtomicU64::new(0);
 /// The executor's image blocks' bytes, its imports of main's memory (count, bytes) and the
 /// dedicated images' count, for the memory line (`ImageArena::census`).
 static EXEC_IMG_CENSUS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+/// The executor's image slabs (`ImageArena`): bytes given out, slabs taken from the helper, made
+/// on the executor's thread, freed empty.
+static EXEC_SLABS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
 /// Every frame drawn: the title's flip (plus one; 0: never) at which the walk last read or wrote
 /// each 64 KiB of the span (`Front::take`, its CP writes, fills and copies): the executor gives
@@ -4898,10 +4931,14 @@ fn memory_line_own(phys: u64, commit: u64) -> String {
     let (bl, bn, bm, bmn) = ::native::gpu::buffer_census();
     let ic = |i: usize| EXEC_IMG_CENSUS[i].load(Ordering::Relaxed);
     format!(
-        "{phys} MiB of memory and {commit} MiB of commit available; this process {private} MiB committed, {resident} MiB resident; video memory (the process) {vram}; the executor's images {} MiB (and {} MiB over main's memory; its image blocks {} MiB, {} images in memory of their own, its imports of main's memory {} ({} MiB)), its mirror's pages {} MiB (in {} MiB of blocks; by owner: {}; bound so far by the records' V#s {} MiB, their global pointers with an extent {} MiB, without one {} MiB; records whose V#s claimed short of their range {}), its buffers {} MiB in video memory ({}) and {} MiB mapped ({}; the largest, MiB: {}), snapshots held {} MiB, queued uploads {} MiB",
+        "{phys} MiB of memory and {commit} MiB of commit available; this process {private} MiB committed, {resident} MiB resident; video memory (the process) {vram}; the executor's images {} MiB (and {} MiB over main's memory; its image blocks and slabs {} MiB (the slabs' {} MiB given out; slabs made ahead {}, on its thread {}, freed empty {}), {} images in memory of their own, its imports of main's memory {} ({} MiB)), its mirror's pages {} MiB (in {} MiB of blocks; by owner: {}; bound so far by the records' V#s {} MiB, their global pointers with an extent {} MiB, without one {} MiB; records whose V#s claimed short of their range {}), its buffers {} MiB in video memory ({}) and {} MiB mapped ({}; the largest, MiB: {}), snapshots held {} MiB, queued uploads {} MiB",
         EXEC_IMAGE_BYTES.load(Ordering::Relaxed) >> 20,
         EXEC_SHARED_BYTES.load(Ordering::Relaxed) >> 20,
         ic(0) >> 20,
+        EXEC_SLABS[0].load(Ordering::Relaxed) >> 20,
+        EXEC_SLABS[1].load(Ordering::Relaxed),
+        EXEC_SLABS[2].load(Ordering::Relaxed),
+        EXEC_SLABS[3].load(Ordering::Relaxed),
         ic(3),
         ic(1),
         ic(2) >> 20,
@@ -13822,7 +13859,11 @@ impl Run {
                     EXEC_IMG_CENSUS[0].store(blocks, Ordering::Relaxed);
                     EXEC_IMG_CENSUS[1].store(nimp as u64, Ordering::Relaxed);
                     EXEC_IMG_CENSUS[2].store(imp, Ordering::Relaxed);
-                    EXEC_IMG_CENSUS[3].store(self.ex.images.dedicated.saturating_sub(self.ex.images.retired), Ordering::Relaxed);
+                    EXEC_IMG_CENSUS[3].store(self.ex.images.dedicated.saturating_sub(self.ex.images.own_freed), Ordering::Relaxed);
+                    let sc = self.ex.images.slab_counts;
+                    for (i, v) in [self.ex.images.slab_used(), sc[0], sc[1], sc[2]].into_iter().enumerate() {
+                        EXEC_SLABS[i].store(v, Ordering::Relaxed);
+                    }
                     EXEC_MIRROR_BYTES.store(self.ex.mirror.pages * self.ex.mirror.page, Ordering::Relaxed);
                     if self.flips % 300 == 0 {
                         let mut by = [0u64; 256];
@@ -13871,7 +13912,7 @@ impl Run {
                     }
                     if let Some(pb) = self.prebuild.as_ref().filter(|_| self.stats.prep_started > 0) {
                         let ready = pb.done.0.lock().keys().filter(|k| pb.prep_keys.contains(k)).count();
-                        crate::info!("native prep: of {} kept variants started, {} taken built at their first use, {} built and not used yet, {} not met yet or made by the executor first", self.stats.prep_started, pb.prep_taken, ready, pb.prep_keys.len().saturating_sub(ready));
+                        crate::info!("native prep: of {} kept variants started, {} taken built at their first use, {} built and not used yet, {} not met yet or made by the executor first; {} of the background's raised to normal priority while the executor waited for them", self.stats.prep_started, pb.prep_taken, ready, pb.prep_keys.len().saturating_sub(ready), pb.raised);
                     }
                     let is = &self.img.stats;
                     crate::info!("native exec: textures the title's streaming completed chunks of so far: {} noted, {} of the executor's at their bases, {} asked of main's cache at once beyond the flips' own", is.streamed_notes, is.streamed_known, is.streamed_asks);

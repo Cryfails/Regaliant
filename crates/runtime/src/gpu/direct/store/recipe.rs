@@ -101,6 +101,9 @@ const STORAGE_IMAGE: u16 = 3;
 const IMAGE_MIPS: u16 = 4;
 const SAMPLE: u16 = 5;
 const COMPARE_SAMPLE: u16 = 6;
+/// A graphics stage's loop-watchdog buffer (`BindingKind::Watchdog`): a PC safety record, not one of the game's
+/// inputs. Its Binding row names the slot only (b = 0, c = 1); a compute program's watchdog has no row.
+const WATCHDOG: u16 = 7;
 
 fn stage_flag(stage: Stage) -> Result<u32, &'static str> {
     match stage {
@@ -219,11 +222,11 @@ pub(super) fn mode_clause(t: &Translated) -> Option<&'static str> {
     if t.plan.resources.iter().any(|res| res.kind == ResKind::ImageTable) { return Some("resource_image_table"); }
     outputs.iter().find_map(|output| match output.kind {
         BindingKind::Buffer(_) | BindingKind::Image(_) | BindingKind::ImageAlt(_) | BindingKind::StorageImage(_)
-            | BindingKind::StorageImageMips(_) | BindingKind::Sampler(_) | BindingKind::CompareSampler(_) => None,
+            | BindingKind::StorageImageMips(_) | BindingKind::Sampler(_) | BindingKind::CompareSampler(_)
+            | BindingKind::Watchdog => None,
         BindingKind::ImageArray(_) => Some("binding_image_array"),
         BindingKind::Gds => Some("binding_gds"),
         BindingKind::Debug => Some("binding_debug"),
-        BindingKind::Watchdog => Some("binding_watchdog"),
         BindingKind::LodStats => Some("binding_lod_stats"),
         BindingKind::Address(_) => Some("binding_address"),
         BindingKind::Marks => Some("binding_marks"),
@@ -238,6 +241,10 @@ pub(in crate::gpu) enum BindingClass {
     Image,
     Sampler,
     CompareSampler,
+    /// The stage's loop-watchdog scratch buffer (its `res` is 0 and means nothing).
+    Watchdog,
+    /// A storage image (a stage that stores to a T#): `res` is its plan resource index.
+    StorageImage,
     Other,
 }
 
@@ -248,6 +255,8 @@ pub(super) fn binding_rows(rows: &[RecipeRow]) -> Vec<(u32, u32, BindingClass)> 
         SAMPLED_IMAGE => BindingClass::Image,
         SAMPLE => BindingClass::Sampler,
         COMPARE_SAMPLE => BindingClass::CompareSampler,
+        WATCHDOG => BindingClass::Watchdog,
+        STORAGE_IMAGE => BindingClass::StorageImage,
         _ => BindingClass::Other,
     })).collect()
 }
@@ -309,9 +318,14 @@ pub(super) fn project(t: &Translated, record: &StageRecord, layout: &[Binding]) 
         for word in &res.dwords { p.word(word)?; }
     }
     for output in outputs {
-        // A compute program's loop watchdog is a PC safety buffer, not one of the game's inputs: it has no row
-        // (`compute::ComputeProgram::watchdog` names its slot; the record's layout carries it).
-        if spec.stage == Stage::Compute && output.kind == BindingKind::Watchdog {
+        if output.kind == BindingKind::Watchdog {
+            // A compute program's loop watchdog is a PC safety buffer, not one of the game's inputs: it has no row
+            // (`compute::ComputeProgram::watchdog` names its slot; the record's layout carries it). A graphics stage's
+            // has a row naming its slot, which only the saved-frame draw lane fills (the live native pass lowers no
+            // such row: `plan::kind_of` has no kind for it).
+            if spec.stage != Stage::Compute {
+                p.add(RecipeOp::Binding, WATCHDOG, output.binding, 0, 1)?;
+            }
             continue;
         }
         let (kind, index, count) = match output.kind {
@@ -374,6 +388,7 @@ pub(super) fn validate(rows: &[RecipeRow], spec: &Spec, record: &StageRecord, la
     let mut users = 0;
     let mut dst = tr::SGPR_DATA_USER;
     let mut bindings_started = false;
+    let mut watchdog = false;
     for (i, row) in rest.iter().enumerate() {
         let RecipeRow { op, flags, a, b, c } = *row;
         let pointer = |index| rows[..i + 2].get(index as usize).is_some_and(|row| row.op.pointer());
@@ -403,6 +418,13 @@ pub(super) fn validate(rows: &[RecipeRow], spec: &Spec, record: &StageRecord, la
                     _ => return Err(INVALID),
                 }
                 remaining_words -= 1;
+            }
+            Binding if remaining_words == 0 && flags == WATCHDOG => {
+                // One per graphics stage, never a compute program's; it names a slot and no resource.
+                if spec.stage == tr::Stage::Compute || watchdog || b != 0 || c != 1 { return Err(INVALID); }
+                watchdog = true;
+                bindings_started = true;
+                bind(a, vk::DescriptorType::STORAGE_BUFFER, 1)?;
             }
             Binding if remaining_words == 0 => {
                 bindings_started = true;
@@ -483,6 +505,40 @@ mod tests {
         let mut bytes = Vec::new();
         write(&mut bytes, &rows).unwrap();
         assert_eq!(read(&mut Bytes(&bytes)).unwrap(), rows);
+    }
+
+    #[test]
+    fn a_graphics_stages_watchdog_has_a_row_naming_its_slot_that_only_the_draw_lane_reads() {
+        let mut program = super::super::tests::sample();
+        program.vs.write_bits = Some(Vec::new());
+        let spec = program.vs.key_spec().unwrap();
+        let mut t = shaders::translate_code_unkept(&program.vs.code, program.vs.code_hash, spec.clone()).unwrap();
+        assert_eq!(mode_clause(&t), None);
+        t.out.bindings.push(tr::Binding { binding: 7, kind: BindingKind::Watchdog });
+        // The translation's own binding is no refusal any more: the clause is gone, the row names the slot.
+        assert_eq!(mode_clause(&t), None);
+        let (_, _, bindings) = exec::draw::a7_layout(&t, None, program.push);
+        let rows = project(&t, &program.vs, &bindings).unwrap();
+        let at = rows.iter().position(|row| row.op == RecipeOp::Binding).unwrap();
+        assert_eq!(rows[at], RecipeRow { op: RecipeOp::Binding, flags: WATCHDOG, a: 7, b: 0, c: 1 });
+        assert_eq!(validate(&rows, &spec, &program.vs, &bindings), Ok(()));
+        assert_eq!(binding_rows(&rows), vec![(7, 0, BindingClass::Watchdog)]);
+        // The live native pass lowers no such row: it refuses the stage (it never reads one as a resource).
+        assert!(super::super::super::plan::lower_stage(&rows, &spec, program.vs.write_bits.as_deref(), program.vs.code_hash).is_err());
+        // Never twice, never a resource, never another slot than the layout's.
+        let check = |rows: &[RecipeRow]| validate(rows, &spec, &program.vs, &bindings);
+        let mut twice = rows.clone();
+        twice.insert(at, rows[at]);
+        assert_eq!(check(&twice), Err(INVALID));
+        let mut resource = rows.clone();
+        resource[at].b = 1;
+        assert_eq!(check(&resource), Err(INVALID));
+        let mut other = rows.clone();
+        other[at].a = 8;
+        assert_eq!(check(&other), Err(LAYOUT));
+        let mut missing = rows.clone();
+        missing.remove(at);
+        assert_eq!(check(&missing), Err(LAYOUT), "the layout has a binding no row names");
     }
 
     #[test]

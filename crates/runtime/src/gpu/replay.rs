@@ -196,13 +196,15 @@ pub fn cp_kept(a: u64, len: u64) -> bool {
     GPU_NOTING.load(Ordering::Relaxed) && KEPT.lock().as_ref().is_some_and(|k| k.contains(&(a, len)))
 }
 
-/// The same for one range (home write-backs, fe2's stores).
+/// The same for one range (home write-backs, fe2's stores): results of GPU work reach guest memory there, so guest memory is
+/// not the frame's start over it from here on (the range is marked: a later write over it keeps nothing).
 #[inline]
 pub fn note_gpu_write_range(a: u64, n: u64) {
     if !GPU_NOTING.load(Ordering::Relaxed) {
         return;
     }
     GPU_W.lock().insert(a, n);
+    note_gpu_before(a, n, Before::Mark);
 }
 
 /// The memory GPU work wrote in a saved frame and what the tool keeps of it.
@@ -322,10 +324,13 @@ fn outside_copy(copy: Option<&super::native_frame::save::StartCopy>, lo: u64, hi
     outside
 }
 
-/// (Tests.) Whether the frame's GPU writes are noted.
+/// (Tests.) Whether the frame's GPU writes are noted; turning it off drops the writes noted.
 #[cfg(test)]
 pub(super) fn set_gpu_noting(on: bool) {
     GPU_NOTING.store(on, Ordering::SeqCst);
+    if !on {
+        GPU_W.lock().clear();
+    }
 }
 
 #[cfg(test)]

@@ -2462,6 +2462,9 @@ mod tests {
         // A write-back first, then a CP write over it: the CP list read what the GPU left, so it is not known.
         note_gpu_before(0x5_0001_0000, 16, Before::Mark);
         note_gpu_before(0x5_0001_0000, 32, Before::Cp);
+        // A write-back or a store of fe2 marks its range: a CP write over it later is not the start's list.
+        crate::gpu::replay::note_gpu_write_range(0x5_0002_0000, 16);
+        note_gpu_before(0x5_0002_0000, 16, Before::Cp);
         // Inside the copy a capture keeps nothing; outside it and not mapped (not a guest address) keeps nothing either.
         note_gpu_before(0x4_0000_1000, 64, Before::Capture);
         note_gpu_before(0x6_0000_0000, 64, Before::Capture);

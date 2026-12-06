@@ -417,6 +417,8 @@ struct MemoKey {
     user_base: u16,
     addr: u64,
     user: [u32; 32],
+    /// The submission the draw is in: a page the CPU rewrote reads as that submission's version (a replay; None live).
+    sub: Option<u32>,
 }
 
 /// The answer for a key, with the arena stamp it was made at and every range it tried. It stands while no page of
@@ -811,7 +813,7 @@ impl NativeStages {
     /// everything they are a function of ([`MemoKey`]) while no page of the ranges the earlier decode tried changed since
     /// (the arena's own stamps; an arena with none is read every time). The reads go through [`Guest`] as before, logged.
     fn facts(&mut self, mem: &StageMem<'_>, code: &Code, planned: &Planned, user: &[u32; 32], addr: u64, counts: (u16, u16)) -> Result<Arc<Facts>, Refuse> {
-        let key = MemoKey { code: code.hash, user_sgprs: counts.0, user_base: counts.1, addr, user: *user };
+        let key = MemoKey { code: code.hash, user_sgprs: counts.0, user_base: counts.1, addr, user: *user, sub: mem.sub };
         if let Some(m) = self.memo.get(&key) {
             if mem.arena.unchanged_since(&m.tried, m.stamp) {
                 return m.out.clone();
@@ -822,7 +824,7 @@ impl NativeStages {
         let tried = Tried::new(mem.arena);
         self.log.borrow_mut().clear();
         let out = (|| -> Result<Arc<Facts>, Refuse> {
-            let guest = Guest { arena: &tried, written: &[], stale: &Default::default(), unrun: Some(&self.none), blanket: false, log: Some(&self.log), sub: None };
+            let guest = Guest { arena: &tried, written: &[], stale: &Default::default(), unrun: Some(&self.none), blanket: false, log: Some(&self.log), sub: mem.sub };
             let (spec_resources, resources) = self.resolve(&guest, planned, user, addr)?;
             let sgpr = Self::sgpr_block(&guest, &planned.plan, user, addr);
             let reads = std::mem::take(&mut *self.log.borrow_mut());
@@ -1234,7 +1236,7 @@ mod tests {
     }
 
     fn decode(lane: &mut NativeStages, mem: &Mem, regs: &Regs) -> Result<NativeStage, &'static str> {
-        match lane.prepare_stages(regs, &StageMem { arena: mem, images: &NoImages }) {
+        match lane.prepare_stages(regs, &StageMem { arena: mem, images: &NoImages, sub: None }) {
             Ok((_, vs, _)) => Ok(vs.expect("a vertex stage")),
             Err(n) => Err(lane.last_error.unwrap_or(n)),
         }
@@ -1262,8 +1264,80 @@ mod tests {
         assert_eq!(facts_of(&first), facts_of(&fresh));
         // (The start-instance form of the same stage shares the memo.)
         let reads = mem.reads.get();
-        warm.indirect_vertex(&regs, &StageMem { arena: &mem, images: &NoImages }, PROGRAM, 3).unwrap();
+        warm.indirect_vertex(&regs, &StageMem { arena: &mem, images: &NoImages, sub: None }, PROGRAM, 3).unwrap();
         assert_eq!(mem.reads.get(), reads);
+    }
+
+    /// An arena whose table page the CPU rewrote between reads: the save holds version A for submissions 2 to 4 and B for 5 to 6.
+    struct Rewrote<'a> {
+        mem: &'a Mem,
+        holes: Vec<(String, u64)>,
+        vers: Vec<crate::gpu::native_frame::savefmt::CpuVer>,
+    }
+
+    impl Arena for Rewrote<'_> {
+        fn locate(&self, r: GuestRange) -> Result<crate::gpu::native_frame::issue::seam::BufRef, &'static str> {
+            self.mem.locate(r)
+        }
+        fn read(&self, r: GuestRange, out: &mut [u8]) -> Result<(), &'static str> {
+            self.mem.read(r, out)
+        }
+        fn save_hole(&self, r: GuestRange) -> Option<&str> {
+            crate::gpu::native_frame::issue::arena::save_hole_of(&self.holes, r)
+        }
+        fn save_hole_besides(&self, r: GuestRange, kind: &str) -> Option<&str> {
+            crate::gpu::native_frame::issue::arena::save_hole_besides_of(&self.holes, r, kind)
+        }
+        fn cpu_word(&self, sub: u32, addr: u64) -> Option<u32> {
+            crate::gpu::native_frame::issue::arena::cpu_word_of(&self.vers, sub, addr)
+        }
+        fn content_stamp(&self) -> Option<u64> {
+            self.mem.content_stamp()
+        }
+        fn unchanged_since(&self, ranges: &[(u64, u64)], stamp: u64) -> bool {
+            self.mem.unchanged_since(ranges, stamp)
+        }
+    }
+
+    fn table_version(first_sub: u32, last_sub: u32, buffer: u64, data: u32) -> crate::gpu::native_frame::savefmt::CpuVer {
+        let mut bytes = vec![0u8; 4096];
+        for (i, w) in vsharp(buffer, 64).iter().enumerate() {
+            bytes[4 * i..4 * i + 4].copy_from_slice(&w.to_le_bytes());
+        }
+        bytes[0x10..0x14].copy_from_slice(&data.to_le_bytes());
+        crate::gpu::native_frame::savefmt::CpuVer { page: TABLE, first_sub, last_sub, bytes }
+    }
+
+    /// Where the change matters: a page the CPU rewrote reads as the version of the draw's submission, and the memo does
+    /// not answer one submission with another's. Must stay refused: no version for the submission, no submission, and
+    /// another hole on the page.
+    #[test]
+    fn a_rewritten_page_decodes_as_its_submissions_version_and_the_memo_does_not_cross() {
+        let (mem, registry) = (Mem::new(true), Arc::new(registered()));
+        // (The frame-start bytes in `mem` are another descriptor: the decode must not take them.)
+        let rewrote = "cpu_rewrote_between_reads".to_string();
+        let mut arena = Rewrote { mem: &mem, holes: vec![(rewrote.clone(), TABLE)], vers: vec![table_version(2, 4, BUFFER + 0x400, 0xAAAA), table_version(5, 6, BUFFER + 0x800, 0xBBBB)] };
+        let regs = draw_regs(TABLE);
+        let at = |arena: &Rewrote, lane: &mut NativeStages, sub: Option<u32>| match lane.prepare_stages(&regs, &StageMem { arena, images: &NoImages, sub }) {
+            Ok((_, vs, _)) => Ok(vs.expect("a vertex stage")),
+            Err(n) => Err(lane.last_error.unwrap_or(n)),
+        };
+        let mut warm = lane(&registry);
+        let a = at(&arena, &mut warm, Some(2)).expect("version A");
+        let b = at(&arena, &mut warm, Some(5)).expect("version B");
+        assert_ne!(facts_of(&a).2, facts_of(&b).2, "each submission is decoded on its own version");
+        assert_ne!(facts_of(&a).4, facts_of(&b).4);
+        // A hit for the same submission, and the same as a fresh decode.
+        let a2 = at(&arena, &mut warm, Some(4)).unwrap();
+        assert_eq!(facts_of(&a2).2, facts_of(&a).2);
+        let fresh = at(&arena, &mut lane(&registry), Some(5)).unwrap();
+        assert_eq!(facts_of(&fresh), facts_of(&b));
+        // No version for the submission, no submission number: refused by name, whatever the memo holds.
+        assert!(at(&arena, &mut warm, Some(9)).is_err());
+        assert!(at(&arena, &mut warm, None).is_err());
+        // Another hole on the page: never lifted by the versions.
+        arena.holes.push(("read_after_cpu_wait".to_string(), TABLE));
+        assert!(at(&arena, &mut lane(&registry), Some(2)).is_err());
     }
 
     /// A changed user register, a rewritten descriptor word and a rewritten data word each miss.

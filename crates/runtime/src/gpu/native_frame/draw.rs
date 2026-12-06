@@ -378,6 +378,8 @@ fn instance_slot_of(issue: &Issue, pair: &StagePair) -> Result<Option<u8>, &'sta
 pub struct StageMem<'a> {
     pub arena: &'a dyn super::issue::seam::Arena,
     pub images: &'a dyn super::issue::seam::ImageStore,
+    /// The frame's number of the submission the draw is in (`Arena::submission`): the page versions it sees. None: no numbering.
+    pub sub: Option<u32>,
 }
 
 /// Where a draw's stages come from.
@@ -1042,10 +1044,14 @@ const fn record_bytes(indexed: bool) -> u64 {
 }
 
 /// A save hole kind found on a range, or the range's arena run and offset: the range placed for the draw.
-fn place(cx: &Ctx<'_>, range: GuestRange, align: u64, misaligned: &'static str) -> Result<Place, &'static str> {
+fn place(cx: &Ctx<'_>, range: GuestRange, align: u64, misaligned: &'static str, sub: Option<u32>) -> Result<Place, &'static str> {
     let buf = cx.io.arena.locate(range)?;
     if let Some(kind) = cx.io.arena.save_hole(range) {
-        return Err(save_kind_name(kind));
+        // Pages the CPU rewrote between reads, each with the version this submission sees in the save, are put on the
+        // device before the draw (`swap_pages`); any other hole stays the draw's refusal.
+        if super::guest::rewrote_pages(cx.io.arena, &[], sub, range).is_none() {
+            return Err(save_kind_name(kind));
+        }
     }
     if buf.offset % align != 0 {
         return Err(misaligned);
@@ -1283,7 +1289,7 @@ impl DrawLane {
         let pair = match prepared {
             Some(p) => Some(p),
             None if refusal_name == refusal::STAGE_PREPARE_FAILED => None,
-            None => match self.stages.prepare(c.regs, &StageMem { arena: cx.io.arena, images: &*cx.images }) {
+            None => match self.stages.prepare(c.regs, &StageMem { arena: cx.io.arena, images: &*cx.images, sub: cx.io.arena.submission(c.queue, c.submit) }) {
                 Ok(p) => {
                     fresh = p;
                     Some(&fresh)
@@ -1328,7 +1334,7 @@ impl DrawLane {
         }
         index_state_ok(regs, width)?;
         let base = c.index_base.checked_add(u64::from(offset) * width).ok_or(hole::ARENA_GAP)?;
-        let index = place(cx, GuestRange { base, len: u64::from(count) * width }, width, refusal::INDEX_BASE_MISALIGNED)?;
+        let index = place(cx, GuestRange { base, len: u64::from(count) * width }, width, refusal::INDEX_BASE_MISALIGNED, cx.io.arena.submission(c.queue, c.submit))?;
         Ok(Some(Issue::Indexed { ty, index, count }))
     }
 
@@ -1401,13 +1407,13 @@ impl DrawLane {
         }
         let args_base = c.draw_indirect_base.checked_add(u64::from(p(0))).ok_or(hole::ARENA_GAP)?;
         let args_len = u64::from(count - 1) * u64::from(stride) + record;
-        let args = place(cx, GuestRange { base: args_base, len: args_len }, 4, refusal::INDIRECT_ARGS_MISALIGNED)?;
+        let args = place(cx, GuestRange { base: args_base, len: args_len }, 4, refusal::INDIRECT_ARGS_MISALIGNED, cx.io.arena.submission(c.queue, c.submit))?;
         let index = if indexed {
             if c.index_count == 0 {
                 return Err(Skip::of(refusal::BUFFER_EMPTY));
             }
             let range = GuestRange { base: c.index_base, len: u64::from(c.index_count) * width };
-            Some((ty, place(cx, range, width, refusal::INDEX_BASE_MISALIGNED)?))
+            Some((ty, place(cx, range, width, refusal::INDEX_BASE_MISALIGNED, cx.io.arena.submission(c.queue, c.submit))?))
         } else {
             None
         };
@@ -1511,7 +1517,7 @@ impl DrawLane {
         let Some(issue) = planned else { return Ok(Drawn::default()) };
         let regs = c.regs;
         self.stored.clear();
-        let pair: &StagePair = prepared.insert(self.stages.prepare(regs, &StageMem { arena: cx.io.arena, images: &*cx.images })?);
+        let pair: &StagePair = prepared.insert(self.stages.prepare(regs, &StageMem { arena: cx.io.arena, images: &*cx.images, sub: cx.io.arena.submission(c.queue, c.submit) })?);
         for io in [Some(&pair.vertex), pair.pixel.as_ref()].into_iter().flatten() {
             for b in &io.bindings {
                 if let BindingKind::StorageImage(res) = b.kind {
@@ -1678,6 +1684,40 @@ impl DrawLane {
             needs.push(UseKey::Watchdog);
         }
         let uses = issue.uses();
+        // Pages the CPU rewrote between reads: this submission's version goes on the device before the draw reads them. A
+        // write cannot be recorded inside a rendering instance: an open one ends first, and only when a page changes.
+        // (No submission number: no page has a version, so there is nothing to swap; the walk is skipped.)
+        if let Some(sub) = cx.io.arena.submission(at.queue, at.submit) {
+            let mut ranges: Vec<GuestRange> = Vec::new();
+            for (io, items) in [(Some(&pair.vertex), &v_items), (pair.pixel.as_ref(), &p_items)] {
+                let Some(io) = io else { continue };
+                for item in items {
+                    if let Item::Buffer { res, .. } = *item {
+                        if !io.is_written(res) {
+                            ranges.push(io.buffer(res)?.0);
+                        }
+                    }
+                }
+            }
+            match issue {
+                Issue::Auto(_) => {}
+                Issue::Indexed { index, .. } => ranges.push(index.range),
+                Issue::Indirect { args, index, .. } => {
+                    ranges.push(args.range);
+                    ranges.extend(index.iter().map(|(_, p)| p.range));
+                }
+            }
+            let mut pages: Vec<(u64, u32)> = Vec::new();
+            for r in ranges.into_iter().filter(|r| r.len > 0) {
+                pages.extend(super::guest::rewrote_pages(cx.io.arena, &[], Some(sub), r).unwrap_or_default());
+            }
+            pages.sort_unstable();
+            pages.dedup();
+            if super::guest::swaps_needed(cx.io.arena, &pages) {
+                self.end_group();
+                super::guest::swap_pages(cx.io.arena, cx.io.rec, sub, &pages)?;
+            }
+        }
         // The rendering instance goes on only when the targets are the same and every use is already declared
         // (a barrier or an upload cannot be recorded inside it). An index range or argument records not yet declared
         // may be declared inside it when the recorder says no barrier is owed for them.

@@ -1380,6 +1380,8 @@ impl SeamCompute {
         }
 
         let mut bound: Vec<Bound> = Vec::with_capacity(plan.resources.len());
+        // The pages of this submission's version to put on the device before the dispatch reads them (`swap_pages`).
+        let mut swaps: Vec<(u64, u32)> = Vec::new();
         // The first read of memory a skipped command may have written (named after the loop, so that the refusals
         // the resources have of their own keep their names).
         let mut unrun_read: Option<(&'static str, u64, Option<u32>)> = None;
@@ -1416,7 +1418,12 @@ impl SeamCompute {
                     if !res.written && placed.range.len > 0 {
                         if let Some(kind) = cx.io.arena.save_hole(placed.range) {
                             if !covered(&self.written, placed.range) {
-                                notes.push(Hole { name: kind.to_string(), addr: base, at: Some(*at), area: None, detail: None });
+                                // A page the CPU rewrote between reads, with the version this submission sees in the save: the
+                                // device holds that version when the dispatch runs (swapped below), so no hole is noted.
+                                match super::guest::rewrote_pages(cx.io.arena, &self.written, cx.io.arena.submission(at.queue, at.submit), placed.range) {
+                                    Some(pages) => swaps.extend(pages),
+                                    None => notes.push(Hole { name: kind.to_string(), addr: base, at: Some(*at), area: None, detail: None }),
+                                }
                             }
                         }
                     }
@@ -1480,6 +1487,11 @@ impl SeamCompute {
             None => None,
         };
 
+        if let Some(sub) = cx.io.arena.submission(at.queue, at.submit) {
+            swaps.sort_unstable();
+            swaps.dedup();
+            super::guest::swap_pages(cx.io.arena, cx.io.rec, sub, &swaps).map_err(Why::new)?;
+        }
         // Every use is declared before the first command of the dispatch; an image bound twice is declared once,
         // as a write if any of its bindings writes.
         let mut images: Vec<(Surface, bool)> = Vec::new();

@@ -1044,6 +1044,11 @@ impl Stages for NativeStages {
         let mut stores = Vec::new();
         for (addr, user_sgprs, user_base, user_data) in stages {
             let code = self.program(mem, addr).map_err(|r| r.detail)?;
+            // Code that jumps or calls through a register, or branches out of what was read, runs code not read here:
+            // what that code writes is not known.
+            if !closed_prefix(&code.insts) {
+                return Err("stage_code_leaves");
+            }
             if let Some(why) = rdna::analysis::unbounded_store(&code.insts) {
                 return Err(why);
             }

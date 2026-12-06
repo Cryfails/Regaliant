@@ -211,11 +211,20 @@ pub struct ImageUses {
     pub gather: bool,
     pub fetch: bool,
     pub other: bool,
+    /// The exact instruction forms of the sample, gather and fetch uses (`images/envelope.rs` `F_*` bits; the bit
+    /// `F_UNLISTED` for a plain form the probes did not run). Zero when there is no such use.
+    pub forms: u16,
 }
 
 impl ImageUses {
     pub fn merge(self, o: ImageUses) -> ImageUses {
-        ImageUses { sample: self.sample || o.sample, gather: self.gather || o.gather, fetch: self.fetch || o.fetch, other: self.other || o.other }
+        ImageUses {
+            sample: self.sample || o.sample,
+            gather: self.gather || o.gather,
+            fetch: self.fetch || o.fetch,
+            other: self.other || o.other,
+            forms: self.forms | o.forms,
+        }
     }
 }
 

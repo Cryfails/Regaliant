@@ -215,10 +215,10 @@ fn with_level(mut w: [u32; 8], level: u32) -> [u32; 8] {
     w
 }
 
-const S: ImageUses = ImageUses { sample: true, gather: false, fetch: false, other: false };
-const G: ImageUses = ImageUses { sample: false, gather: true, fetch: false, other: false };
-const F: ImageUses = ImageUses { sample: false, gather: false, fetch: true, other: false };
-const SGF: ImageUses = ImageUses { sample: true, gather: true, fetch: true, other: false };
+const S: ImageUses = ImageUses { sample: true, gather: false, fetch: false, other: false, forms: 0 };
+const G: ImageUses = ImageUses { sample: false, gather: true, fetch: false, other: false, forms: 0 };
+const F: ImageUses = ImageUses { sample: false, gather: false, fetch: true, other: false, forms: 0 };
+const SGF: ImageUses = ImageUses { sample: true, gather: true, fetch: true, other: false, forms: 0 };
 
 /// A T# of type `ty` and format code `fmt`, `w` x `h`, views level `base`..=`last` of a chain of `max_mip + 1` levels
 /// (`max_mip` 0: the view's last level is the chain), DCC on or off, resource level `level`; identity selectors, 64 KiB S.
@@ -405,7 +405,8 @@ fn texture_spec_still_refuses_unproven_bits() {
 /// The op kinds by instruction name: only a plain sample, a non-compare gather and a fetch are proven kinds.
 #[test]
 fn image_op_kinds_by_name() {
-    let k = |n: &str| envelope::kind_of(Some(n));
+    // The kinds only: the forms have their own test (`round3_forms_by_name`).
+    let k = |n: &str| ImageUses { forms: 0, ..envelope::kind_of(Some(n)) };
     for n in ["image_sample", "image_sample_l", "image_sample_lz", "image_sample_b", "image_sample_cl", "image_sample_d"] {
         assert_eq!(k(n), S, "{n}");
     }
@@ -420,4 +421,148 @@ fn image_op_kinds_by_name() {
         assert_eq!(k(n), other, "{n}");
     }
     assert_eq!(envelope::kind_of(None), other);
+}
+
+// ---- Round 3 table (`envelope::ROWS3`) ----
+
+/// The uses of a program whose only image instructions are the given forms.
+fn uses_of(forms: u16) -> ImageUses {
+    use envelope::*;
+    ImageUses {
+        sample: forms & (F_SAMPLE | F_SAMPLE_L_LZ | F_SAMPLE_LZ_O | F_SAMPLE_D) != 0,
+        gather: forms & F_GATHER4_LZ != 0,
+        fetch: forms & (F_LOAD | F_LOAD_MIP) != 0,
+        other: false,
+        forms,
+    }
+}
+
+/// The T# of a round 3 row: its type, format, DCC, levels, size (256 x 256 when the row has none) and depth.
+fn row3_tsharp(r: &envelope::Row3) -> [u32; 8] {
+    let (w, h) = r.size.unwrap_or((256, 256));
+    let mut t = tsharp(r.ty, u32::from(r.format), (w, h), (r.base, r.last, r.max_mip), r.dcc, 0);
+    t[4] = r.depth.map_or(0, |d| d - 1);
+    t
+}
+
+/// Every round 3 row: its T# is accepted for each of its forms alone and all together, and where the rest of the decode
+/// reads the image it is read as the bit 31 = 1 T# is. The row's witnesses are named and the table has no duplicate key.
+#[test]
+fn round3_rows_are_accepted_and_read_as_one() {
+    use envelope::*;
+    assert_eq!(ROWS3.len(), ROWS3.iter().map(|r| (r.ty, r.format, r.dcc, r.base, r.last, r.max_mip, r.size, r.depth)).collect::<std::collections::BTreeSet<_>>().len());
+    let mut read = 0;
+    for r in ROWS3.iter() {
+        assert!(r.witnesses.starts_with('W') && r.forms != 0 && r.forms & F_UNLISTED == 0, "{r:?}");
+        let zero = row3_tsharp(r);
+        let mut one = zero;
+        one[2] |= 1 << 31;
+        let mut sets: Vec<u16> = (0..16).map(|b| r.forms & (1 << b)).filter(|f| *f != 0).collect();
+        sets.push(r.forms);
+        for f in sets {
+            assert_eq!(envelope::check(&zero, uses_of(f)), Ok(()), "{r:?} forms {f}");
+            if let Ok(o) = texture_spec(&one) {
+                let z = texture_spec_for(&zero, uses_of(f)).unwrap();
+                assert_eq!((z.format, z.dim, z.levels, z.layers, z.base_level, z.view_levels, z.dcc), (o.format, o.dim, o.levels, o.layers, o.base_level, o.view_levels, o.dcc), "{r:?}");
+                assert_eq!((z.t.base, z.t.width, z.t.height, z.t.sw_mode), (o.t.base, o.t.width, o.t.height, o.t.sw_mode));
+                read += 1;
+            }
+        }
+    }
+    assert!(read > 100, "{read}");
+}
+
+/// Outside a row of round 3: refused by clause. Each clause is one change to a row's T# or use.
+#[test]
+fn round3_outside_a_row_names_what_is_outside() {
+    use envelope::*;
+    let e = |w: &[u32; 8], u: ImageUses| envelope::check(w, u);
+    // A 2D RGBA16F noDCC row of the chain 0..5 of 6 (sample_l/lz only): not in ROWS (chain too long for DCC off? it is
+    // outside ROWS' ZeroOnly) and in ROWS3.
+    let row = ROWS3.iter().find(|r| r.format == 71 && !r.dcc && r.last == 5 && r.max_mip == 5).unwrap();
+    let t = row3_tsharp(row);
+    assert_eq!(e(&t, uses_of(F_SAMPLE_L_LZ)), Ok(()));
+    // op: a form the row did not run, a form the probes never ran, a mix with a form not in the row, a store.
+    assert_eq!(e(&t, uses_of(F_LOAD)), Err("texture_resource_level_zero:op"));
+    assert_eq!(e(&t, uses_of(F_SAMPLE_L_LZ | F_LOAD)), Err("texture_resource_level_zero:op"));
+    assert_eq!(e(&t, ImageUses { sample: true, forms: F_UNLISTED, ..Default::default() }), Err("texture_resource_level_zero:op"));
+    // A program that also stores or compares on the T# is outside round 3 (the first table names its own clause).
+    assert!(e(&t, ImageUses { other: true, ..uses_of(F_SAMPLE_L_LZ) }).is_err());
+    // levels: another base, last or chain.
+    for (b, l, m) in [(1, 5, 5), (0, 4, 5), (0, 5, 6), (2, 2, 5)] {
+        let mut w = tsharp(9, 71, (256, 256), (b, l, m), false, 0);
+        w[4] = 0;
+        assert_eq!(e(&w, uses_of(F_SAMPLE_L_LZ)), Err("texture_resource_level_zero:levels"), "{b} {l} {m}");
+    }
+    // dcc: a format whose rows are all DCC off (8_UINT) with DCC on; DCC on at this chain has no row of the format either.
+    assert_eq!(e(&tsharp(9, 5, (256, 256), (0, 0, 0), true, 0), uses_of(F_LOAD)), Err("texture_resource_level_zero:dcc"));
+    assert_eq!(e(&tsharp(9, 71, (256, 256), (0, 5, 5), true, 0), uses_of(F_SAMPLE_L_LZ)), Err("texture_resource_level_zero:levels"));
+    // format and type: another format with the row's type; a type with no row at all.
+    assert_eq!(e(&tsharp(9, 57, (256, 256), (0, 5, 5), false, 0), uses_of(F_SAMPLE_L_LZ)), Err("texture_resource_level_zero:format"));
+    assert_eq!(e(&tsharp(12, 71, (256, 256), (0, 5, 5), false, 0), uses_of(F_SAMPLE_L_LZ)), Err("texture_resource_level_zero:type"));
+    // msaa: always.
+    assert_eq!(e(&tsharp(14, 71, (256, 256), (0, 0, 0), false, 0), uses_of(F_LOAD)), Err("texture_resource_level_zero:msaa"));
+    // size: a DCC row is the drawn T# size only.
+    let dcc_row = ROWS3.iter().find(|r| r.dcc && r.format == 36 && r.size == Some((480, 270))).unwrap();
+    let mut w = row3_tsharp(dcc_row);
+    assert_eq!(e(&w, uses_of(F_SAMPLE_L_LZ)), Ok(()));
+    let small = tsharp(9, 36, (240, 135), (0, 0, 0), true, 0);
+    assert_eq!(e(&small, uses_of(F_SAMPLE_L_LZ)), Err("texture_resource_level_zero:size"));
+    // the same DCC row without the DCC bit has no row either (a noDCC 10_11_11 is not proven).
+    w[6] = 0;
+    assert_eq!(e(&w, uses_of(F_SAMPLE_L_LZ)), Err("texture_resource_level_zero:dcc"));
+    // depth: an array row is its probed layer count only (BC7 array, 64 layers; 63 and 65 are not).
+    let arr = ROWS3.iter().find(|r| r.ty == 13 && r.format == 181 && r.last == 7).unwrap();
+    let mut a = row3_tsharp(arr);
+    assert_eq!(e(&a, uses_of(F_SAMPLE)), Ok(()));
+    for d in [63, 65, 256] {
+        a[4] = d - 1;
+        assert_eq!(e(&a, uses_of(F_SAMPLE)), Err("texture_resource_level_zero:size"), "{d}");
+    }
+    // Not a row: the BC3 array of 1024 x 1024 x 256 and 11 levels (its probe view was capped to 64 layers); the shorter
+    // chains of the same format are rows.
+    let mut capped = tsharp(13, 174, (1024, 1024), (0, 10, 10), false, 0);
+    capped[4] = 255;
+    assert_eq!(e(&capped, uses_of(F_SAMPLE)), Err("texture_resource_level_zero:levels"));
+    // The one 8_8_8_8 DCC level 4 view of 9 had no decode shown (its DCC diagnostic read 0): no row.
+    assert_eq!(e(&tsharp(9, 56, (512, 512), (4, 4, 8), true, 0), uses_of(F_SAMPLE_L_LZ)), Err("texture_resource_level_zero:levels"));
+}
+
+/// Where it must change nothing: a bit 31 = 1 T# decodes the same whatever the forms, and a bit 31 = 0 T# inside a
+/// [`envelope::ROWS`] row and outside [`envelope::ROWS3`] is still accepted for the category ops (forms unset or set).
+#[test]
+fn round3_changes_nothing_for_level_one_and_the_first_table() {
+    use envelope::*;
+    for r in ROWS3.iter().take(20) {
+        let mut one = row3_tsharp(r);
+        one[2] |= 1 << 31;
+        for f in [0, r.forms, F_UNLISTED, 0x4000] {
+            let u = ImageUses { forms: f, ..S };
+            assert_eq!(texture_spec_for(&one, u).map(|s| (s.format, s.levels)), texture_spec(&one).map(|s| (s.format, s.levels)));
+        }
+    }
+    // A first-table T# stays accepted when its use carries forms the second table does not know.
+    let w = tsharp(9, 56, (256, 256), (0, 8, 8), false, 0);
+    assert_eq!(envelope::check(&w, ImageUses { forms: F_UNLISTED, ..S }), Ok(()));
+    assert_eq!(envelope::check(&w, S), Ok(()));
+}
+
+/// The forms by instruction name.
+#[test]
+fn round3_forms_by_name() {
+    use envelope::*;
+    let f = |n: &str| envelope::kind_of(Some(n)).forms;
+    assert_eq!(f("image_sample"), F_SAMPLE);
+    assert_eq!((f("image_sample_l"), f("image_sample_lz")), (F_SAMPLE_L_LZ, F_SAMPLE_L_LZ));
+    assert_eq!((f("image_sample_lz_o"), f("image_sample_d"), f("image_gather4_lz")), (F_SAMPLE_LZ_O, F_SAMPLE_D, F_GATHER4_LZ));
+    assert_eq!((f("image_load"), f("image_load_mip")), (F_LOAD, F_LOAD_MIP));
+    for n in ["image_sample_b", "image_sample_cl", "image_sample_o", "image_gather4_l", "image_gather4", "image_gather4_lz_o"] {
+        assert_eq!(f(n), F_UNLISTED, "{n}");
+    }
+    for n in ["image_sample_c_lz", "image_gather4_c_lz_o", "image_store", "image_get_resinfo", "image_load_pck"] {
+        assert_eq!(f(n), 0, "{n}");
+        assert!(envelope::kind_of(Some(n)).other);
+    }
+    let m = envelope::kind_of(Some("image_sample_l")).merge(envelope::kind_of(Some("image_load")));
+    assert_eq!(m.forms, F_SAMPLE_L_LZ | F_LOAD);
 }

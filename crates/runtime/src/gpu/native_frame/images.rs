@@ -766,7 +766,7 @@ pub struct NativeImages {
     pub last_sampler_field: &'static str,
     surfaces: HashMap<u64, Entry>,
     ledger: WriteLedger,
-    samplers: HashMap<([u32; 4], bool, rres_sampler::SampleUses), vk::Sampler>,
+    samplers: HashMap<([u32; 4], bool), vk::Sampler>,
     staging: Vec<Staging>,
     /// The frame of a session the store is in (0 for the first).
     frame_no: u64,
@@ -989,11 +989,11 @@ impl NativeImages {
     }
 
     fn sampler_inner(&mut self, s: &[u32; 4], compare: bool, uses: rres_sampler::SampleUses) -> Result<vk::Sampler, &'static str> {
-        if let Some(&v) = self.samplers.get(&(*s, compare, uses)) {
+        if let Some(&v) = self.samplers.get(&(*s, compare)) {
             return Ok(v);
         }
         let c = ctx();
-        let caps = SamplerCaps { mirror_once: crate::gpu::vk::mirror_clamp(), max_lod_bias: c.limits.max_sampler_lod_bias, max_anisotropy: c.limits.max_sampler_anisotropy };
+        let caps = SamplerCaps { mirror_once: crate::gpu::vk::mirror_clamp(), max_lod_bias: c.limits.max_sampler_lod_bias, max_anisotropy: c.limits.max_sampler_anisotropy, anisotropy: crate::gpu::vk::sampler_anisotropy() };
         let spec = rres_sampler::decode_for(*s, compare, caps, uses).map_err(|r| {
             self.last_sampler_field = r.field;
             rres_sampler::refusal_name(r)
@@ -1003,7 +1003,7 @@ impl NativeImages {
             crate::warn!("native images: vkCreateSampler: {e}");
             name::IMAGE_CREATE
         })?;
-        self.samplers.insert((*s, compare, uses), sampler);
+        self.samplers.insert((*s, compare), sampler);
         Ok(sampler)
     }
 

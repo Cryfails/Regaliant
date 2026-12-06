@@ -290,12 +290,19 @@ pub fn name_object<H: vk::Handle>(handle: H, name: &str) {
 
 /// The device takes the mirror-once sampler address mode (`samplerMirrorClampToEdge`, enabled).
 static MIRROR_CLAMP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// The device has `samplerAnisotropy` enabled (the feature is turned on wherever the card offers it).
+static SAMPLER_ANISOTROPY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// The device waits for presents (`DS_PRESENT_STATS=1`: VK_KHR_present_id and present_wait).
 pub static PRESENT_WAIT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Whether samplers may use `MIRROR_CLAMP_TO_EDGE` (`Images::sampler`).
 pub fn mirror_clamp() -> bool {
     MIRROR_CLAMP.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Whether samplers may turn anisotropy on (`samplerAnisotropy` enabled on the device).
+pub fn sampler_anisotropy() -> bool {
+    SAMPLER_ANISOTROPY.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 pub fn ctx() -> &'static Ctx {
@@ -903,6 +910,7 @@ fn init_inner() -> Result<(), String> {
         }
         // Gathers with offsets declare ImageGatherExtended (the validation
         // layer reported every such module without it).
+        SAMPLER_ANISOTROPY.store(core.sampler_anisotropy != 0, std::sync::atomic::Ordering::Relaxed);
         let mut features = vk::PhysicalDeviceFeatures::default()
             .shader_storage_image_array_dynamic_indexing(storage_dyn)
             .shader_image_gather_extended(core.shader_image_gather_extended != 0)

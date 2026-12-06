@@ -1213,6 +1213,83 @@ mod seam_consumer {
         assert_eq!(v, Verdict::Skip(refusal::SPEC_DIFFERS));
     }
 
+    /// One program id stored under several resource specs: `compute` and `slots` cannot tell them apart, and
+    /// `compute_for` and `slots_for` choose by the dispatch's own specs (exactly one match, else a named refusal).
+    struct Candidates(Vec<(Vec<Option<ResSpec>>, CsProgram, ComputeSlots)>);
+
+    impl Candidates {
+        fn pick(&self, specs: &DispatchSpecs) -> Result<&(Vec<Option<ResSpec>>, CsProgram, ComputeSlots), &'static str> {
+            let mut hits = self.0.iter().filter(|c| c.0.len() == specs.len() && specs.iter().zip(&c.0).all(|(want, have)| want.is_none() || want == have));
+            match (hits.next(), hits.next()) {
+                (None, _) => Err(refusal::STORE_SPEC_UNMATCHED),
+                (Some(one), None) => Ok(one),
+                _ => Err(refusal::STORE_SPEC_AMBIGUOUS),
+            }
+        }
+    }
+
+    impl ComputeStore for Candidates {
+        fn compute(&self, _id: &ComputeId) -> Result<CsProgram, &'static str> {
+            Err(refusal::STORE_SPEC_AMBIGUOUS)
+        }
+        fn compute_for(&self, _id: &ComputeId, specs: &DispatchSpecs) -> Result<CsProgram, &'static str> {
+            self.pick(specs).map(|c| c.1.clone())
+        }
+    }
+
+    impl ComputeSlotSource for Candidates {
+        fn slots(&self, _id: &ComputeId) -> Result<ComputeSlots, &'static str> {
+            Err(refusal::STORE_SPEC_AMBIGUOUS)
+        }
+        fn slots_for(&self, _id: &ComputeId, specs: &DispatchSpecs) -> Result<ComputeSlots, &'static str> {
+            self.pick(specs).map(|c| c.2.clone())
+        }
+    }
+
+    impl ShaderStore for Candidates {
+        fn graphics(&self, _key: &GraphicsKey) -> Result<Arc<GraphicsProgram>, &'static str> {
+            Err(hole::STORE_MISS)
+        }
+    }
+
+    /// The reader dispatched against a store of candidates: (verdict, the rig for what it ran).
+    fn dispatch_candidates(specs: Vec<ResSpec>) -> (Verdict, Rig) {
+        let mut t = rig(vec![]);
+        // Each candidate is the reader's one buffer under one spec, bound at its own binding (10 + its index).
+        let store = Arc::new(Candidates(specs.iter().enumerate().map(|(i, s)| {
+            (vec![Some(*s)], program(vec![buffer(0, false)]), ComputeSlots { sgpr: 0, res: vec![slot(0, 10 + i as u32, *s)], watchdog: None, bindings: 2 })
+        }).collect()));
+        t.c = SeamCompute::new(store.clone(), Box::new(FakeGpu(t.gpu.clone())));
+        let mut cx = Ctx { io: Io { arena: &t.arena, rec: &mut t.rec, holes: &mut t.holes }, images: &mut t.images, shaders: &*store, unrun: &mut t.unrun };
+        let v = t.c.dispatch(&at(), &direct_packet([1, 1, 1], 0), hash_of(&READER), &regs_for(READER_AT, TABLE), &mut cx);
+        (v, t)
+    }
+
+    #[test]
+    fn a_dispatch_the_store_cannot_tell_apart_runs_the_candidate_its_own_descriptor_matches() {
+        // The reader's buffer is raw: the rule gives (0, 0) whatever the V# holds. The candidate of that spec is the
+        // second one; its binding (11) is the one filled.
+        let other = ResSpec::Buffer { format: 5, dst_sel: 0xFAC };
+        let (v, t) = dispatch_candidates(vec![other, raw_buffer()]);
+        assert_eq!(v, Verdict::Done, "{:?}", t.holes.0);
+        let g = t.gpu.lock();
+        assert_eq!(g.runs.len(), 1);
+        assert_eq!(g.runs[0].0[1], Desc::Storage { binding: 11, buffer: vk::Buffer::null(), offset: 0x2000, range: 64 });
+    }
+
+    #[test]
+    fn a_dispatch_whose_descriptor_matches_no_candidate_or_two_is_refused_by_name() {
+        let (a, b) = (ResSpec::Buffer { format: 5, dst_sel: 0xFAC }, ResSpec::Buffer { format: 6, dst_sel: 0xFAC });
+        let (v, t) = dispatch_candidates(vec![a, b]);
+        assert_eq!(v, Verdict::Skip(refusal::STORE_SPEC_UNMATCHED));
+        assert_eq!(t.holes.0[0].name, refusal::STORE_SPEC_UNMATCHED);
+        assert!(t.gpu.lock().runs.is_empty());
+        // Two candidates of the dispatch's own spec stay ambiguous: never the first of them.
+        let (v, t) = dispatch_candidates(vec![raw_buffer(), raw_buffer()]);
+        assert_eq!(v, Verdict::Skip(refusal::STORE_SPEC_AMBIGUOUS));
+        assert!(t.gpu.lock().runs.is_empty());
+    }
+
     fn put_program(arena: &mut OneRun, at: u64, words: &[u32]) {
         put(&mut arena.bytes, MEM + at, words);
     }

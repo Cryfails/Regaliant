@@ -774,10 +774,10 @@ impl Census {
 /// The contract types, the ones the dispatch consumer declares (`native_frame::compute`, merged from
 /// rperf-s2-dispatch f05d908f): this module implements that trait, it does not copy it.
 pub(crate) mod contract {
-    pub use crate::gpu::native_frame::compute::{BindKind, ComputeId, ComputeObject, ComputeSlotSource, ComputeSlots, ComputeSpec, ComputeStore, CsBinding, CsProgram, ResSlot};
+    pub use crate::gpu::native_frame::compute::{BindKind, ComputeId, ComputeObject, ComputeSlotSource, ComputeSlots, ComputeSpec, ComputeStore, CsBinding, CsProgram, DispatchSpecs, ResSlot};
 }
 
-use contract::{BindKind, ComputeId, ComputeObject, ComputeSlotSource, ComputeSlots, ComputeStore, CsBinding, CsProgram, ResSlot};
+use contract::{BindKind, ComputeId, ComputeObject, ComputeSlotSource, ComputeSlots, ComputeStore, CsBinding, CsProgram, DispatchSpecs, ResSlot};
 
 /// What the store knows of one stored compute program, without a device.
 #[derive(Clone, Debug)]
@@ -826,6 +826,8 @@ pub(crate) mod lookup {
     /// More than one stored program of one header for one (content hash, wave size), differing in the
     /// resource facts their translations were made for: `ComputeId` carries no resource facts.
     pub const STORE_SPEC_AMBIGUOUS: &str = "store_resource_spec_ambiguous";
+    /// A dispatch's own resource specs match none of the stored programs of its id (`ComputeIndex::facts_for`).
+    pub const STORE_SPEC_UNMATCHED: &str = "store_resource_spec_unmatched";
     pub const STORE_NOT_READY: &str = "store_not_ready";
 }
 
@@ -889,6 +891,23 @@ impl ComputeIndex {
         }
     }
 
+    /// `facts`, and when the id is ambiguous in resource specs (`STORE_SPEC_AMBIGUOUS`), the one stored program whose
+    /// resource facts equal the dispatch's own `specs` (the equality the dispatch checks after the lookup, by the rule
+    /// the store builds them by). `specs` is indexed by the plan's resource index: `Some` is compared, `None` is not
+    /// (a global and a sampler). Programs that are one program under several record ids count once. No survivor is
+    /// `STORE_SPEC_UNMATCHED`, several stay `STORE_SPEC_AMBIGUOUS`: never the first of them by chance.
+    pub(crate) fn facts_for(&self, id: &ComputeId, specs: &DispatchSpecs) -> Result<&Facts, &'static str> {
+        match self.facts(id) {
+            Err(lookup::STORE_SPEC_AMBIGUOUS) => {}
+            other => return other,
+        }
+        let mut hits = self.by_id.get(id).into_iter().flatten().filter(|f| {
+            f.resources.len() == specs.len() && specs.iter().zip(&f.resources).all(|(want, have)| want.as_ref().is_none_or(|w| w == have))
+        });
+        let Some(first) = hits.next() else { return Err(lookup::STORE_SPEC_UNMATCHED) };
+        if hits.all(|f| first.same_program(f)) { Ok(first) } else { Err(lookup::STORE_SPEC_AMBIGUOUS) }
+    }
+
     /// Gives the index the recipe of a stored program: where each of its resources sits in the descriptor set.
     pub(crate) fn set_recipe(&mut self, program_id: u64, recipe: &[RecipeRow]) -> Result<(), &'static str> {
         let slots = recipe::dispatch_slots(recipe).ok_or("compute_recipe_without_sgpr_row")?;
@@ -914,23 +933,39 @@ impl ComputeIndex {
     }
 }
 
-impl ComputeStore for ComputeIndex {
-    fn compute(&self, id: &ComputeId) -> Result<CsProgram, &'static str> {
-        let facts = self.facts(id)?;
+impl ComputeIndex {
+    fn program_of(&self, facts: &Facts) -> Result<CsProgram, &'static str> {
         let object = *self.objects.get(&facts.program_id).ok_or(lookup::STORE_NOT_READY)?;
         Ok(CsProgram { object, bindings: facts.bindings.clone(), rsrc2: facts.rsrc2 })
     }
-}
 
-impl ComputeSlotSource for ComputeIndex {
-    fn slots(&self, id: &ComputeId) -> Result<ComputeSlots, &'static str> {
-        let facts = self.facts(id)?;
+    fn slots_of(&self, facts: &Facts) -> Result<ComputeSlots, &'static str> {
         let (sgpr, rows) = self.slots.get(&facts.program_id).ok_or(lookup::STORE_NOT_READY)?;
         let res = rows.iter().map(|&(binding, res, unsupported)| {
             let spec = facts.resources.get(res as usize).copied().ok_or("compute_slot_without_spec")?;
             Ok(ResSlot { res, binding, spec, unsupported })
         }).collect::<Result<Vec<_>, &'static str>>()?;
         Ok(ComputeSlots { sgpr: *sgpr, res, watchdog: facts.watchdog, bindings: facts.layout.len() as u32 })
+    }
+}
+
+impl ComputeStore for ComputeIndex {
+    fn compute(&self, id: &ComputeId) -> Result<CsProgram, &'static str> {
+        self.program_of(self.facts(id)?)
+    }
+
+    fn compute_for(&self, id: &ComputeId, specs: &DispatchSpecs) -> Result<CsProgram, &'static str> {
+        self.program_of(self.facts_for(id, specs)?)
+    }
+}
+
+impl ComputeSlotSource for ComputeIndex {
+    fn slots(&self, id: &ComputeId) -> Result<ComputeSlots, &'static str> {
+        self.slots_of(self.facts(id)?)
+    }
+
+    fn slots_for(&self, id: &ComputeId, specs: &DispatchSpecs) -> Result<ComputeSlots, &'static str> {
+        self.slots_of(self.facts_for(id, specs)?)
     }
 }
 
@@ -1377,6 +1412,34 @@ mod tests {
         index.insert(&b.program, &b.resources).unwrap();
         // The same header, other resource facts: never the first of them by chance.
         assert_eq!(index.facts(&id).err(), Some(lookup::STORE_SPEC_AMBIGUOUS));
+    }
+
+    #[test]
+    fn the_dispatchs_own_resource_specs_choose_among_the_programs_of_one_id() {
+        let a = lower(&loop_capture(), true, Some(&[buffer(20, 4), buffer(20, 4)])).ok().unwrap();
+        let b = lower(&loop_capture(), true, Some(&[buffer(21, 4), buffer(20, 4)])).ok().unwrap();
+        let mut index = ComputeIndex::new();
+        index.insert(&a.program, &a.resources).unwrap();
+        index.insert(&b.program, &b.resources).unwrap();
+        let id = ComputeId { cs: std::num::NonZeroU64::new(a.program.cs.code_hash).unwrap(), spec: contract::ComputeSpec { wave64: true } };
+        let spec = |r: &Lowered, i: usize| r.program.cs.key_spec().unwrap().resources[i];
+        // `facts` alone still cannot choose.
+        assert_eq!(index.facts(&id).err(), Some(lookup::STORE_SPEC_AMBIGUOUS));
+        assert_eq!(lookup::STORE_SPEC_AMBIGUOUS, consumer::STORE_SPEC_AMBIGUOUS);
+        assert_eq!(lookup::STORE_SPEC_UNMATCHED, consumer::STORE_SPEC_UNMATCHED);
+        let (sa, sb) = (spec(&a, 0), spec(&b, 0));
+        assert_ne!(sa, sb);
+        assert_eq!(index.facts_for(&id, &[Some(sa), Some(spec(&a, 1))]).unwrap().program_id, a.program.id());
+        assert_eq!(index.facts_for(&id, &[Some(sb), None]).unwrap().program_id, b.program.id());
+        // A spec that is no candidate's: unmatched. No spec given for the differing resource: still ambiguous.
+        assert_eq!(index.facts_for(&id, &[Some(buffer(11, 4)), None]).err(), Some(lookup::STORE_SPEC_UNMATCHED));
+        assert_eq!(index.facts_for(&id, &[None, None]).err(), Some(lookup::STORE_SPEC_AMBIGUOUS));
+        // A dispatch of another resource count matches none.
+        assert_eq!(index.facts_for(&id, &[Some(sa)]).err(), Some(lookup::STORE_SPEC_UNMATCHED));
+        // Without an object the program is not ready; the choice is the same through both traits.
+        assert_eq!(index.compute_for(&id, &[Some(sa), None]).err(), Some(lookup::STORE_NOT_READY));
+        assert_eq!(index.compute_for(&id, &[Some(buffer(11, 4)), None]).err(), Some(lookup::STORE_SPEC_UNMATCHED));
+        assert_eq!(index.slots_for(&id, &[Some(buffer(11, 4)), None]).err(), Some(lookup::STORE_SPEC_UNMATCHED));
     }
 
     #[test]

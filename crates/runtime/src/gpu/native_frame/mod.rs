@@ -30,6 +30,7 @@ pub mod replay_cli;
 pub(crate) mod present;
 pub mod save;
 pub mod savefmt;
+pub mod submit;
 pub mod trace;
 pub(crate) mod worker;
 
@@ -390,6 +391,8 @@ struct OpenWindow {
     intervals: usize,
     base: Vec<Slot>,
     stops: Vec<(String, String)>,
+    /// Lane S's counters when the window opened (empty when S is not running).
+    spine_base: Vec<submit::rows::QueueSnapshot>,
 }
 
 #[derive(Default)]
@@ -444,6 +447,7 @@ fn window_step(reader: &mut Reader, begin: bool) {
 fn window_rows(reader: &mut Reader, begin: bool, armed: u64, info: Option<(u64, &'static str, usize)>) -> (Vec<String>, Vec<String>) {
     let mut stop_rows = Vec::new();
     let mut ended: Option<WindowEnd> = None;
+    let mut spine_base = Vec::new();
     {
         let mut g = REGISTRY.lock();
         let reg = &mut *g;
@@ -464,7 +468,7 @@ fn window_rows(reader: &mut Reader, begin: bool, armed: u64, info: Option<(u64, 
             if let Some((epoch, label, intervals)) = info {
                 let base = reg.slots.clone();
                 trace::arm(true);
-                reg.window = Some(OpenWindow { epoch, label, intervals, base, stops: Vec::new() });
+                reg.window = Some(OpenWindow { epoch, label, intervals, base, stops: Vec::new(), spine_base: submit::snapshot().unwrap_or_default() });
             }
         }
         let close = reg.window.as_ref().is_some_and(|w| {
@@ -472,14 +476,26 @@ fn window_rows(reader: &mut Reader, begin: bool, armed: u64, info: Option<(u64, 
             !w.stops.is_empty() || armed != w.epoch || (!begin && window_flips(&reg.slots, &w.base) >= w.intervals as u64)
         });
         if close {
-            if let Some(w) = reg.window.take() {
+            if let Some(mut w) = reg.window.take() {
                 reg.reported = w.epoch;
                 trace::arm(false);
+                spine_base = std::mem::take(&mut w.spine_base);
                 ended = Some(close_window(&reg.slots, w));
             }
         }
     }
-    (ended.map(|end| render_rows(&end)).unwrap_or_default(), stop_rows)
+    let rows = ended.map(|end| {
+        let flips = end.flips;
+        let mut rows = render_rows(&end);
+        // Lane S's rows (SUBMIT, LABEL, COMPLETE, WAIT per queue) go before the closing WINDOW row.
+        if let Some(now) = submit::snapshot() {
+            let closing = rows.pop();
+            rows.extend(submit::rows::render(&spine_base, &now, flips));
+            rows.extend(closing);
+        }
+        rows
+    });
+    (rows.unwrap_or_default(), stop_rows)
 }
 
 fn armed_window_info(armed_epoch: u64) -> Option<(u64, &'static str, usize)> {
@@ -607,6 +623,13 @@ pub(super) fn worker(q: &'static super::Queue, name: &str) {
     let mut reader = Reader::new(name, q.id, q.id != super::GFX, Arc::new(LiveHost::new()), LABELS.get_or_init(Default::default).clone());
     reader.wait_flag = Some(&q.cp_waiting);
     reader.trace = trace::global();
+    if submit::selected() {
+        // Lane S: this queue's labels, interrupts and waits go through its native timeline.
+        match submit::global() {
+            Ok(spine) => reader.attach_spine(spine),
+            Err(n) => reader.spine_error = Some(n),
+        }
+    }
     loop {
         super::prio::apply();
         let batch = {

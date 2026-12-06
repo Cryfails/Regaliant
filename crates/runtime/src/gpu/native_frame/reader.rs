@@ -12,6 +12,7 @@
 use super::effects::{Host, LabelBook, addr64, compare};
 use super::regs::{REG_VGT_INDEX_TYPE, Regs, Space};
 use super::savefmt::RegSeed;
+use super::submit::{Spine, Stop};
 use super::trace::TraceWriter;
 use super::{Counts, FlipSink, Skips, name};
 use crate::hle::libs::agc_cmd::{DS_MAGIC, op, pop};
@@ -120,6 +121,13 @@ pub struct Reader {
     pub sink: Option<Arc<dyn FlipSink>>,
     /// Sees every draw and dispatch (the save tool); None in the live native reader.
     pub hook: Option<Box<dyn CommandHook>>,
+    /// Lane S: the native submit and completion state and this queue's slot in it. None: the step 1 label path
+    /// (labels written the moment their packet is reached), unchanged.
+    pub spine: Option<(Arc<Spine>, usize)>,
+    /// Lane S: why this reader could not attach to the spine (it stops by this name at its first submission).
+    pub spine_error: Option<&'static str>,
+    /// A stop happened inside the current game submission.
+    sub_stopped: bool,
     pub(super) index_base: u64,
     pub(super) index_count: u32,
     pub(super) num_instances: u32,
@@ -154,6 +162,9 @@ impl Reader {
             trace: None,
             sink: None,
             hook: None,
+            spine: None,
+            spine_error: None,
+            sub_stopped: false,
             index_base: 0,
             index_count: 0,
             num_instances: 1,
@@ -209,14 +220,35 @@ impl Reader {
         }
     }
 
+    /// Attaches the reader to the native submit and completion state (lane S): its labels, interrupts and waits go through
+    /// the queue's timeline from now on. A queue the table cannot hold is a stop by name at the first submission.
+    pub fn attach_spine(&mut self, spine: Arc<Spine>) {
+        let short = self.name.strip_prefix("gpu-").unwrap_or(&self.name).to_string();
+        match spine.attach(self.queue, &short) {
+            Ok(slot) => self.spine = Some((spine, slot)),
+            Err(Stop(n)) => self.spine_error = Some(n),
+        }
+    }
+
     /// One title submission: its command buffers, in order.
     pub fn run_submission(&mut self, bufs: &[(u64, u32)]) {
+        if let Some(n) = self.spine_error {
+            self.stop(n, 0);
+            return;
+        }
         self.counts.submits += 1;
+        self.sub_stopped = false;
         if let Some(t) = self.trace.as_ref().filter(|t| t.active()) {
             t.record(self.queue, super::trace::KIND_SUBMISSION_START, self.counts.submits, &[]);
         }
         for &(addr, size) in bufs {
             self.run(addr, size);
+        }
+        if let Some((s, slot)) = self.spine.clone() {
+            // The submission's batch closes, everything the queue holds is submitted, and complete_through can follow.
+            if let Err(Stop(n)) = s.end_submission(slot, self.counts.submits, !self.sub_stopped) {
+                self.stop(n, 0);
+            }
         }
     }
 
@@ -231,12 +263,13 @@ impl Reader {
         self.counts.busy_ns += wall.saturating_sub(self.in_wait_ns);
     }
 
-    fn stop(&mut self, why: &'static str, at: u64) {
+    pub(super) fn stop(&mut self, why: &'static str, at: u64) {
         if !self.stops.contains(&why) {
             self.stops.push(why);
         }
         crate::error!("native_frame[{}]: stream not readable at {at:#x}: {why}", self.name);
         self.abandon = true;
+        self.sub_stopped = true;
     }
 
     /// A buffer reached through an indirect-buffer packet or a branch.
@@ -272,9 +305,17 @@ impl Reader {
         let mut extent = end;
         // Buffers left behind by a chain, written to the trace when this walk ends (children first).
         let mut left: Vec<(Fetched, u32, u64)> = Vec::new();
+        let spine = self.spine.clone();
         loop {
             if cur >= end || self.abandon || host.shutting_down() {
                 break;
+            }
+            // Lane S: at every packet boundary, serve another queue's request to submit what this queue holds.
+            if let Some((s, slot)) = &spine {
+                if let Err(Stop(n)) = s.poll_request(*slot) {
+                    self.stop(n, cur);
+                    break;
+                }
             }
             if !host.valid(cur, 4) {
                 self.stop(name::STOP_POINTER_OUTSIDE_MEMORY, cur);
@@ -474,6 +515,7 @@ impl Reader {
     /// the count word, which only GPU work writes, so no proven number of it exists here. The private
     /// multi-instanced draw counts one too. Dispatches likewise (`cp::DISPATCHES`).
     fn draw(&mut self, opcode: u32, h: u32) {
+        self.note_unrun_writer();
         let c = &mut self.counts;
         c.draws += 1;
         match opcode {
@@ -522,12 +564,21 @@ impl Reader {
     }
 
     fn dispatch(&mut self, opcode: u32, h: u32) {
+        self.note_unrun_writer();
         self.counts.dispatches += 1;
         if opcode == op::DISPATCH_INDIRECT {
             self.counts.indirect_dispatches += 1;
         }
         if h & 1 != 0 && self.pred.is_some() {
             self.skips.note(name::PREDICATION_NOT_APPLIED);
+        }
+    }
+
+    /// Lane S: a draw or dispatch was decoded and not run (nothing runs yet): `complete_writes` stays below this submission.
+    #[inline]
+    fn note_unrun_writer(&self) {
+        if let Some((s, slot)) = &self.spine {
+            s.note_unrun_writer(*slot, self.counts.submits);
         }
     }
 
@@ -603,6 +654,7 @@ impl Reader {
                 }
             }
             pop::DRAW_INDEX_MULTI_INSTANCED => {
+                self.note_unrun_writer();
                 self.counts.draws += 1;
                 self.counts.draw_multi_instanced += 1;
             }

@@ -218,8 +218,9 @@ struct Q {
     waited: WaitValues,
     /// Effects after a same-queue barrier can still belong to the very same batch.
     waited_effect: usize,
-    /// (awaited writer, this queue's first batch after the wait), until that batch submits.
-    cpu_waits: Vec<(BatchPoint, u64)>,
+    /// Awaited writers whose CPU effects are not yet published. The stream orders every later reader CPU read after
+    /// the wait, so an entry stays until its writer is done, whether or not this queue has submitted since.
+    cpu_waits: Vec<BatchPoint>,
     ring: [RingSlot; RING],
     /// (game submission index, last batch value at its end), in order, until the value is done.
     subs: VecDeque<(u64, u64)>,
@@ -468,13 +469,18 @@ impl Spine {
         if q.closed.is_empty() {
             return Ok(false);
         }
-        let ready = |b: &&Batch| b.waits.iter().enumerate().all(|(w, &v)| v == 0 || self.submitted_a[w].load(Ordering::Acquire) >= v);
-        let items: Vec<SubmitItem> = q.closed.iter().take_while(ready).map(|b| SubmitItem { value: b.value, cmd: b.cmd, waits: b.waits }).collect();
-        if items.len() < q.closed.len() {
-            self.blocked.fetch_or(1 << slot, Ordering::Release);
-        } else {
-            self.blocked.fetch_and(!(1 << slot), Ordering::Release);
+        let ready = |b: &&Batch| b.waits.iter().enumerate().all(|(w, &v)| v == 0 || self.submitted_a[w].load(Ordering::SeqCst) >= v);
+        let mut n = q.closed.iter().take_while(ready).count();
+        if n < q.closed.len() {
+            // Mark, then look again: a writer that submitted after the first look but read the mask before the mark
+            // does not retry this queue, so the second look must see its submit (SeqCst on both sides).
+            self.blocked.fetch_or(1 << slot, Ordering::SeqCst);
+            n = q.closed.iter().take_while(ready).count();
         }
+        if n == q.closed.len() {
+            self.blocked.fetch_and(!(1 << slot), Ordering::SeqCst);
+        }
+        let items: Vec<SubmitItem> = q.closed.iter().take(n).map(|b| SubmitItem { value: b.value, cmd: b.cmd, waits: b.waits }).collect();
         let Some(last) = items.last() else { return Ok(false) };
         if let Err(e) = self.backend.submit(slot, &items) {
             let s = self.fail_stop(e, "vkQueueSubmit2");
@@ -488,16 +494,21 @@ impl Spine {
         q.stats.vk_submits += 1;
         q.submitted = last.value;
         // Publish only after vkQueueSubmit2 has returned and released the physical queue's lock.
-        self.submitted_a[slot].store(q.submitted, Ordering::Release);
+        self.submitted_a[slot].store(q.submitted, Ordering::SeqCst);
         for b in q.closed.drain(..items.len()) {
             q.inflight.push_back(b);
         }
-        q.cpu_waits.retain(|&(_, through)| through > last.value);
+        self.prune_cpu_waits(slot, q);
+        self.advance_submitted(slot, q);
+        Ok(true)
+    }
+
+    /// Drops awaited writers that have published their effects.
+    fn prune_cpu_waits(&self, slot: usize, q: &mut Q) {
+        q.cpu_waits.retain(|p| self.done_a[p.slot].load(Ordering::Acquire) < p.value);
         if q.cpu_waits.is_empty() {
             self.cpu_read_pending.fetch_and(!(1 << slot), Ordering::Release);
         }
-        self.advance_submitted(slot, q);
-        Ok(true)
     }
 
     /// A writer's successful submit may unblock queues whose readers have nothing left to record.
@@ -505,7 +516,7 @@ impl Spine {
         let mut progress = true;
         while progress {
             progress = false;
-            let mut blocked = self.blocked.load(Ordering::Acquire);
+            let mut blocked = self.blocked.load(Ordering::SeqCst);
             while blocked != 0 {
                 let slot = blocked.trailing_zeros() as usize;
                 blocked &= !(1 << slot);
@@ -1025,9 +1036,8 @@ impl Spine {
             q.waited[writer.slot] = writer.value;
         }
         if self.done_a[writer.slot].load(Ordering::Acquire) < writer.value {
-            let until = q.last_value + 1;
-            if !q.cpu_waits.iter().any(|&(p, _)| p == writer) {
-                q.cpu_waits.push((writer, until));
+            if !q.cpu_waits.contains(&writer) {
+                q.cpu_waits.push(writer);
                 self.cpu_read_pending.fetch_or(1 << slot, Ordering::Release);
             }
         }
@@ -1076,10 +1086,14 @@ impl Spine {
         if len == 0 || self.cpu_read_pending.load(Ordering::Acquire) & (1 << slot) == 0 {
             return Ok(());
         }
-        let pending = self.q(slot).cpu_waits.clone();
+        let pending = {
+            let mut q = self.q(slot);
+            self.prune_cpu_waits(slot, &mut q);
+            q.cpu_waits.clone()
+        };
         let end = start.saturating_add(len);
         let mut targets = [0; MAX_QUEUES];
-        for (p, _) in pending {
+        for p in pending {
             if self.done_a[p.slot].load(Ordering::Acquire) < p.value && self.batch_writes(p, start, end) {
                 targets[p.slot] = targets[p.slot].max(p.value);
             }

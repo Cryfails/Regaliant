@@ -767,6 +767,22 @@ fn submit_cpu_read_on_a_pending_write_that_never_completes_times_out_as_native_l
 }
 
 #[test]
+fn submit_cpu_read_after_the_waiter_submits_still_waits_for_the_writer_effect() {
+    let r = Rig::with_cfg(Cfg { gpu_stall: Duration::ZERO, ..quick() });
+    let g = r.gfx();
+    let c = r.cs(CS0);
+    r.spine.release(g, vec![label(A, 1)]).unwrap();
+    r.spine.end_submission(g, 1, true).unwrap();
+    assert_eq!(r.spine.wait_mem(c, eq_req(A, 1), None), WaitEnd::Ordered);
+    // The waiter submits its wait (a request flush or a ring submit); the writer's label is still unpublished.
+    r.spine.flush(c).unwrap();
+    assert_eq!(r.spine.before_cpu_read(c, A, 4), Err(Stop(name::WAIT_NATIVE_LABEL)));
+    r.finish_all();
+    assert_eq!(r.spine.before_cpu_read(c, A, 4), Ok(()));
+    assert_eq!(r.host.rd32(A), 1);
+}
+
+#[test]
 fn submit_two_readers_waiting_on_words_only_each_other_wrote_end_as_wait_cycle() {
     let r = Rig::new();
     let g = r.gfx();

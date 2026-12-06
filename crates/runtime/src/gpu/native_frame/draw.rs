@@ -105,6 +105,9 @@ pub mod refusal {
     pub const BINDING_MISMATCH: &str = "binding_resource_mismatch";
     pub const IMAGE_TABLE: &str = "image_table_unsupported";
     pub const TEXTURE_IS_TARGET: &str = "texture_is_target";
+    /// The draw samples the image of its own depth target and writes depth or stencil: no source gives that read a
+    /// fixed value, so it stays refused (the read-only depth form needs a draw that writes neither).
+    pub const TEXTURE_IS_TARGET_DEPTH_WRITTEN: &str = "texture_is_target:depth_written";
     pub const SGPR_RING_FULL: &str = "sgpr_ring_full";
     /// The draw initiator is not the plain form measured on the saved frames (0 indexed, 2 auto index).
     pub const DRAW_INITIATOR: &str = "draw_initiator_unsupported";
@@ -511,6 +514,9 @@ pub enum DescWrite {
     Image { binding: u32, view: vk::ImageView },
     StorageImage { binding: u32, view: vk::ImageView },
     Sampler { binding: u32, sampler: vk::Sampler },
+    /// A sampled view of the draw's own depth target, written with layout DEPTH_STENCIL_READ_ONLY_OPTIMAL (the layout
+    /// the draw's `Use::Depth { write: false }` leaves the image in).
+    DepthRead { binding: u32, view: vk::ImageView },
 }
 
 /// The Vulkan side of the lane: every call records into the command buffer `cb` the recorder hands out.
@@ -598,7 +604,13 @@ impl DrawDevice for VkDraw {
 
     fn begin_rendering(&mut self, cb: vk::CommandBuffer, views: &PassViews) {
         let colors: Vec<vk::RenderingAttachmentInfo> = views.colors.iter().map(|v| targets::attachment(*v)).collect();
-        let depth = views.depth.map(|(v, d, s)| (targets::attachment(Some(v)), d, s));
+        let depth = views.depth.map(|(v, d, s)| {
+            let mut info = targets::attachment(Some(v));
+            if views.depth_read_only {
+                info = info.image_layout(vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL);
+            }
+            (info, d, s)
+        });
         let mut ri = vk::RenderingInfo::default()
             .render_area(vk::Rect2D { offset: vk::Offset2D::default(), extent: vk::Extent2D { width: views.area.0, height: views.area.1 } })
             .layer_count(1)
@@ -643,6 +655,7 @@ impl DrawDevice for VkDraw {
             .iter()
             .map(|w| match *w {
                 DescWrite::Image { view, .. } | DescWrite::StorageImage { view, .. } => [vk::DescriptorImageInfo { sampler: vk::Sampler::null(), image_view: view, image_layout: vk::ImageLayout::GENERAL }],
+                DescWrite::DepthRead { view, .. } => [vk::DescriptorImageInfo { sampler: vk::Sampler::null(), image_view: view, image_layout: vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL }],
                 DescWrite::Sampler { sampler, .. } => [vk::DescriptorImageInfo { sampler, image_view: vk::ImageView::null(), image_layout: vk::ImageLayout::UNDEFINED }],
                 _ => [vk::DescriptorImageInfo::default()],
             })
@@ -655,7 +668,7 @@ impl DrawDevice for VkDraw {
                     .dst_binding(binding)
                     .descriptor_type(if uniform { vk::DescriptorType::UNIFORM_BUFFER } else { vk::DescriptorType::STORAGE_BUFFER })
                     .buffer_info(&buffers[i]),
-                DescWrite::Image { binding, .. } => vk::WriteDescriptorSet::default().dst_binding(binding).descriptor_type(vk::DescriptorType::SAMPLED_IMAGE).image_info(&images[i]),
+                DescWrite::Image { binding, .. } | DescWrite::DepthRead { binding, .. } => vk::WriteDescriptorSet::default().dst_binding(binding).descriptor_type(vk::DescriptorType::SAMPLED_IMAGE).image_info(&images[i]),
                 DescWrite::StorageImage { binding, .. } => vk::WriteDescriptorSet::default().dst_binding(binding).descriptor_type(vk::DescriptorType::STORAGE_IMAGE).image_info(&images[i]),
                 DescWrite::Sampler { binding, .. } => vk::WriteDescriptorSet::default().dst_binding(binding).descriptor_type(vk::DescriptorType::SAMPLER).image_info(&images[i]),
             })
@@ -992,6 +1005,8 @@ struct Group {
     colors: Vec<Option<Surface>>,
     depth: Option<Surface>,
     textures: Vec<([u32; 8], Surface)>,
+    /// The `textures` that are the depth target's own image, read while the depth attachment is read-only.
+    depth_read: Vec<[u32; 8]>,
     /// The T#s the pixel stage stores to, resolved for writing.
     storage: Vec<([u32; 8], Surface)>,
     samplers: Vec<(([u32; 4], crate::gpu::native_pass::rres_sampler::SampleUses), vk::Sampler)>,
@@ -1679,6 +1694,9 @@ impl DrawLane {
         let same = self.group.as_ref().is_some_and(|g| {
             g.cb == cb
                 && g.targets == *tgt
+                // A group that samples its own depth target keeps the depth attachment read-only: a draw that writes
+                // depth or stencil opens its own.
+                && !(!g.depth_read.is_empty() && (facts.z_write || facts.s_write))
                 && needs.iter().all(|n| g.declared.contains(n))
                 && uses.iter().all(|(k, b, u)| g.declared.contains(k) || !cx.io.rec.would_barrier(*b, *u))
         });
@@ -1722,7 +1740,7 @@ impl DrawLane {
                     Item::Image { binding, res } => {
                         let t = io.texture(res)?;
                         let (_, s) = group.textures.iter().find(|(k, _)| *k == t).ok_or(refusal::BINDING_MISMATCH)?;
-                        stage_writes.push(DescWrite::Image { binding, view: s.view });
+                        stage_writes.push(if group.depth_read.contains(&t) { DescWrite::DepthRead { binding, view: s.view } } else { DescWrite::Image { binding, view: s.view } });
                     }
                     Item::Sampler { binding, res } => {
                         let s = (io.sampler(res)?, io.uses_of(res));
@@ -1817,7 +1835,7 @@ impl DrawLane {
             Some(_) => Some(cx.images.depth_target(&mut cx.io, regs)?),
             None => None,
         };
-        let mut g = Group { cb, targets: *tgt, colors, depth, textures: Vec::new(), storage: Vec::new(), samplers: Vec::new(), buffers: Vec::new(), declared: Vec::new(), index: None };
+        let mut g = Group { cb, targets: *tgt, colors, depth, textures: Vec::new(), depth_read: Vec::new(), storage: Vec::new(), samplers: Vec::new(), buffers: Vec::new(), declared: Vec::new(), index: None };
         // The images a stage stores to first: they are made for writing, and may be no target and no sampled texture.
         for (io, items) in [(Some(&pair.vertex), v_items), (pair.pixel.as_ref(), p_items)] {
             let Some(io) = io else { continue };
@@ -1853,8 +1871,19 @@ impl DrawLane {
                             continue;
                         }
                         let s = cx.images.texture(&mut cx.io, &t, false)?;
-                        if g.colors.iter().flatten().chain(g.depth.iter()).any(|a| a.image == s.image) {
+                        if g.colors.iter().flatten().any(|a| a.image == s.image) {
                             return Err(refusal::TEXTURE_IS_TARGET);
+                        }
+                        if g.depth.iter().any(|a| a.image == s.image) {
+                            // The draw's own depth target as a texture: read-only depth form, only when the draw writes
+                            // neither depth nor stencil (no clear either) and the view is the depth plane.
+                            if facts.z_write || facts.s_write || facts.clear_z || facts.clear_s {
+                                return Err(refusal::TEXTURE_IS_TARGET_DEPTH_WRITTEN);
+                            }
+                            if s.aspect != vk::ImageAspectFlags::DEPTH {
+                                return Err(refusal::TEXTURE_IS_TARGET);
+                            }
+                            g.depth_read.push(t);
                         }
                         if g.storage.iter().any(|(_, w)| w.image == s.image) {
                             return Err(refusal::STORAGE_IMAGE_ALIASED);
@@ -1882,7 +1911,9 @@ impl DrawLane {
                     }
                 }
                 UseKey::Texture(t) => {
-                    if let Some((_, s)) = g.textures.iter().find(|(k, _)| *k == t) {
+                    // A depth-read texture is the depth attachment's image: its one use is the `Use::Depth` below, which
+                    // already leaves it in DEPTH_STENCIL_READ_ONLY_OPTIMAL; a `Use::Read` would add a conflicting change.
+                    if let Some((_, s)) = g.textures.iter().find(|(k, _)| *k == t).filter(|_| !g.depth_read.contains(&t)) {
                         cx.io.rec.image_use(s.image, s.aspect, Use::Read);
                     }
                 }
@@ -1918,6 +1949,7 @@ impl DrawLane {
                 (Some(s), Some(d)) => Some((s.view, d.has_depth, d.has_stencil)),
                 _ => None,
             },
+            depth_read_only: !g.depth_read.is_empty(),
         };
         self.dev.begin_rendering(cb, &views);
         self.group = Some(g);

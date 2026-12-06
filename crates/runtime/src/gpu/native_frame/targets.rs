@@ -243,6 +243,9 @@ pub struct PassViews {
     pub area: (u32, u32),
     pub colors: Vec<Option<vk::ImageView>>,
     pub depth: Option<(vk::ImageView, bool, bool)>,
+    /// The depth attachment is read-only (its image is also sampled by the draws: `DescWrite::DepthRead`): the
+    /// attachment's layout is DEPTH_STENCIL_READ_ONLY_OPTIMAL, the form `depth_ro_probe` measured.
+    pub depth_read_only: bool,
 }
 
 /// The `VkRenderingAttachmentInfo` of an attachment: contents are loaded and stored (the surface holds the frame's

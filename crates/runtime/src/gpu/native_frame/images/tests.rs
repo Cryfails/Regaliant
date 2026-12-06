@@ -234,6 +234,40 @@ fn texture_spec_refuses_resource_level_zero_by_name() {
     assert_eq!(texture_spec(&with_level(with(0, 0), 0)).unwrap_err(), name::TEXTURE_RESOURCE_LEVEL_ZERO);
 }
 
+/// The two T#s whose level 0 is measured (`LEVEL_ZERO_MEASURED`, probe round 3) decode with the level bit clear, at any
+/// base; where it must change nothing: one bit of any other word, or any other T# with the level clear, still refuses.
+#[test]
+fn the_two_measured_level_zero_tsharps_decode_and_one_bit_off_still_refuses() {
+    assert_eq!(LEVEL_ZERO_MEASURED.len(), 2);
+    for (i, m) in LEVEL_ZERO_MEASURED.iter().enumerate() {
+        assert_eq!(m[2] >> 31, 0, "T# {i} is a level 0 form");
+        let mut w = *m;
+        // Any base: w0 and w1[7:0].
+        w[0] = 0x1102_5900;
+        w[1] |= 0x11;
+        assert!(level_zero_measured(&w), "{w:08x?}");
+        let s = texture_spec(&w).unwrap_or_else(|e| panic!("T# {i} {w:08x?}: {e}"));
+        assert_eq!((s.t.width, s.t.height), (3840, 2160));
+        // Level 1 (the bit set) is the same texture.
+        let one = texture_spec(&with_level(w, 1)).unwrap();
+        assert_eq!((one.format, one.dim, one.levels, one.layers), (s.format, s.dim, s.levels, s.layers));
+        // One bit of w3 (a destination select) or w5 (perf_mod), w1 or w2 off: refused by name.
+        for (word, bit) in [(3usize, 0u32), (5, 20), (1, 8), (2, 3)] {
+            let mut x = w;
+            x[word] ^= 1 << bit;
+            assert!(!level_zero_measured(&x), "word {word} bit {bit}");
+            assert_eq!(texture_spec(&x).unwrap_err(), name::TEXTURE_RESOURCE_LEVEL_ZERO, "T# {i} word {word} bit {bit}: {x:08x?}");
+        }
+    }
+    // W053 is the depth plane form (32_FLOAT, dst_sel XXXX), W025 the 32_UINT array.
+    let w053 = &LEVEL_ZERO_MEASURED[1];
+    assert_eq!((w053[1] >> 20) & 0x1ff, 22);
+    assert_eq!(w053[3] & 0xfff, 0x924);
+    // Another level 0 T# (the title's render targets) is not in the table.
+    assert!(!level_zero_measured(&TITLE_A) && !level_zero_measured(&TITLE_B));
+    assert_eq!(texture_spec(&TITLE_B).unwrap_err(), name::TEXTURE_RESOURCE_LEVEL_ZERO);
+}
+
 #[test]
 fn texture_spec_reads_resource_level_perf_mod_and_dcc() {
     assert_eq!(unread_field(&TITLE_A), None);

@@ -796,6 +796,24 @@ pub(crate) struct Facts {
     pub watchdog: Option<u32>,
     /// The resource facts the translation was made for (`Spec::resources`).
     pub resources: Vec<rdna::translate::ResSpec>,
+    /// What the shader object was made from: the native spec text and the hash of the SPIR-V (`StageRecord`).
+    /// Two programs equal in these and in every field above but `program_id` are one program (`same_program`).
+    pub spec: String,
+    pub spirv_hash: u64,
+}
+
+impl Facts {
+    /// Whether `other` is this program under another record id: the same translation (spec text, SPIR-V), header
+    /// fields the dispatch checks, layout and resource facts. The raw header bytes are in the record id and
+    /// nowhere else a lookup reads: a saved header holds relocated words (the shared store's `K` hashes them), so
+    /// one program recorded by two captures has two ids. A difference in any field read here stays ambiguous.
+    fn same_program(&self, other: &Facts) -> bool {
+        self.rsrc2 == other.rsrc2 && self.local_size == other.local_size
+            && self.bindings == other.bindings && self.modifier == other.modifier
+            && self.from_registers == other.from_registers && self.push == other.push && self.sgpr_pc == other.sgpr_pc
+            && self.layout == other.layout && self.watchdog == other.watchdog
+            && self.resources == other.resources && self.spec == other.spec && self.spirv_hash == other.spirv_hash
+    }
 }
 
 /// The lookup names (STAGE2-CONTRACTS section 5, plus one the contract does not have).
@@ -846,6 +864,8 @@ impl ComputeIndex {
             layout: program.bindings.clone(),
             watchdog: program.watchdog,
             resources: spec.resources.clone(),
+            spec: program.cs.spec.clone(),
+            spirv_hash: program.cs.spirv_hash,
         };
         let id = ComputeId { cs, spec: contract::ComputeSpec { wave64: spec.wave64 } };
         let entry = self.by_id.entry(id).or_default();
@@ -861,6 +881,8 @@ impl ComputeIndex {
             None | Some([]) => Err(lookup::STORE_MISS),
             Some([one]) => Ok(one),
             Some(many) if many.iter().any(|f| (f.rsrc2, f.local_size) != (many[0].rsrc2, many[0].local_size)) => Err(lookup::STORE_HEADER_AMBIGUOUS),
+            // One program under several record ids (only the raw header words differ): any of them, the first.
+            Some(many) if many[1..].iter().all(|f| many[0].same_program(f)) => Ok(&many[0]),
             // The same header, other programs: the resource facts (formats, image shapes) differ, and the
             // contract's `ComputeId` carries none. Never the first of them by chance.
             Some(_) => Err(lookup::STORE_SPEC_AMBIGUOUS),
@@ -1354,6 +1376,27 @@ mod tests {
         assert_eq!(index.facts(&id).unwrap().resources, vec![buffer(20, 4), buffer(20, 4)]);
         index.insert(&b.program, &b.resources).unwrap();
         // The same header, other resource facts: never the first of them by chance.
+        assert_eq!(index.facts(&id).err(), Some(lookup::STORE_SPEC_AMBIGUOUS));
+    }
+
+    #[test]
+    fn one_program_under_two_record_ids_is_one_answer_and_other_resource_facts_are_not() {
+        // The same code and facts recorded under two raw headers (the pointer-like header word differs): two ids.
+        let with_word = |word: u32| header(&[(REG_PGM_LO, 0), (REG_PGM_LO + 1, 0), (0x22a, word), (0x212, 0x402c_0000), (REG_RSRC2, 0x4), (0x228, 0),
+            (REG_NUM_THREAD_X, 1), (REG_NUM_THREAD_X + 1, 1), (REG_NUM_THREAD_X + 2, 1)]);
+        let a = ComputeCapture::new(with_word(0x2800_00a0), &LOOP_CODE, 0x1).unwrap();
+        let b = ComputeCapture::new(with_word(0xfc17_f7ff), &LOOP_CODE, 0x1).unwrap();
+        let facts = [buffer(20, 4), buffer(20, 4)];
+        let (a, b) = (lower(&a, true, Some(&facts)).ok().unwrap(), lower(&b, true, Some(&facts)).ok().unwrap());
+        assert_ne!(a.program.id(), b.program.id());
+        let mut index = ComputeIndex::new();
+        index.insert(&a.program, &a.resources).unwrap();
+        index.insert(&b.program, &b.resources).unwrap();
+        let id = ComputeId { cs: std::num::NonZeroU64::new(a.program.cs.code_hash).unwrap(), spec: contract::ComputeSpec { wave64: true } };
+        assert_eq!(index.facts(&id).unwrap().program_id, a.program.id());
+        // A third record of other resource facts makes the lookup ambiguous again, whatever the order.
+        let other = lower(&loop_capture(), true, Some(&[buffer(20, 4), buffer(21, 4)])).ok().unwrap();
+        index.insert(&other.program, &other.resources).unwrap();
         assert_eq!(index.facts(&id).err(), Some(lookup::STORE_SPEC_AMBIGUOUS));
     }
 

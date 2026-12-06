@@ -148,6 +148,79 @@ fn note_gpu_wait(t0: Instant, what: &str) {
     }
 }
 
+/// The runtime's hitch census: a submission's wait for host writes into the staging ring
+/// (`host_writes`), from `t0` to now.
+pub static HITCH_HOST_WAIT: std::sync::OnceLock<fn(Instant, &str)> = std::sync::OnceLock::new();
+
+/// Host writes into the staging ring made on other threads after the copies that read them were
+/// recorded (native textures' first fills, detiled by a thread of their own while the executor
+/// goes on, the runtime's `tex::first_fill`): each holds a `HostWrite` until its bytes are
+/// written, and a submission waits for those begun before it (`QOp::Submit`'s `host`).
+pub mod host_writes {
+    use std::collections::BTreeSet;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::{Condvar, Mutex};
+
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    static PENDING: Mutex<BTreeSet<u64>> = Mutex::new(BTreeSet::new());
+    static DONE: Condvar = Condvar::new();
+    static WAITS: AtomicU64 = AtomicU64::new(0);
+    static WAIT_NS: AtomicU64 = AtomicU64::new(0);
+
+    /// A write begun: done when dropped (its thread's unwinding included).
+    pub struct HostWrite(u64);
+
+    impl Drop for HostWrite {
+        fn drop(&mut self) {
+            PENDING.lock().unwrap_or_else(|p| p.into_inner()).remove(&self.0);
+            DONE.notify_all();
+        }
+    }
+
+    /// A write begun now, before the submission of the copy that reads its bytes.
+    pub fn begin() -> HostWrite {
+        let id = NEXT.fetch_add(1, Ordering::SeqCst);
+        PENDING.lock().unwrap_or_else(|p| p.into_inner()).insert(id);
+        HostWrite(id)
+    }
+
+    /// The writes begun so far: a submission's mark.
+    pub fn mark() -> u64 {
+        NEXT.load(Ordering::SeqCst)
+    }
+
+    /// Waits until every write begun before `mark` is done: whether it waited.
+    pub fn wait(mark: u64) -> bool {
+        let mut g = PENDING.lock().unwrap_or_else(|p| p.into_inner());
+        if g.first().is_none_or(|&f| f >= mark) {
+            return false;
+        }
+        let t = std::time::Instant::now();
+        while g.first().is_some_and(|&f| f < mark) {
+            g = DONE.wait(g).unwrap_or_else(|p| p.into_inner());
+        }
+        WAITS.fetch_add(1, Ordering::Relaxed);
+        WAIT_NS.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        true
+    }
+
+    /// The submissions that waited and their time waiting, since boot.
+    pub fn waited() -> (u64, u64) {
+        (WAITS.load(Ordering::Relaxed), WAIT_NS.load(Ordering::Relaxed))
+    }
+}
+
+/// A submission's wait for the host writes begun before `mark` (`host_writes`), noted for the
+/// hitch census when it waited.
+fn wait_host_writes(mark: u64) {
+    let t = Instant::now();
+    if host_writes::wait(mark) {
+        if let Some(f) = HITCH_HOST_WAIT.get() {
+            f(t, "a submission waiting for textures' fills");
+        }
+    }
+}
+
 /// The ring's records as made (`enable_marks`; a power of two): the guest thread's apply reads it.
 pub static WB_RING_N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(WB_RING_RECORDS);
 /// Whether the gather's ring is in cached host memory (`Gpu::buffer_cached`; logged by the runtime).
@@ -558,8 +631,8 @@ enum QOp {
     /// The mirror's binds on `buffer` (the graphics queue's), signalling `sem` at `value`.
     Bind { buffer: vk::Buffer, binds: Vec<vk::SparseMemoryBind>, sem: vk::Semaphore, value: u64 },
     /// Command buffers on `queue` after `waits` (each before all commands), signalling `sem` at
-    /// `value`.
-    Submit { queue: vk::Queue, cbs: Vec<SubCb>, waits: Vec<(vk::Semaphore, u64)>, sem: vk::Semaphore, value: u64 },
+    /// `value`, once the host writes begun before `host` are done (`host_writes`).
+    Submit { queue: vk::Queue, cbs: Vec<SubCb>, waits: Vec<(vk::Semaphore, u64)>, sem: vk::Semaphore, value: u64, host: u64 },
     /// The recording worker's results (`RecWorker::rx`), handed over before the first submission
     /// with a batch of its: the thread waits for the batches, the executor goes on.
     Results(std::sync::mpsc::Receiver<(u64, Result<Vec<vk::CommandBuffer>, String>)>),
@@ -624,7 +697,11 @@ impl Submitter {
                             let _q = crate::gpu::queue_lock();
                             unsafe { device.queue_bind_sparse(bind_queue, &info, vk::Fence::null()) }.map_err(|e| format!("bind sparse: {e:?}"))
                         }
-                        QOp::Submit { queue, cbs: parts, waits, sem, value } => (|| {
+                        QOp::Submit { queue, cbs: parts, waits, sem, value, host } => (|| {
+                            // (Its copies' bytes written first: a wait not in the thread's own time.)
+                            let th = Instant::now();
+                            wait_host_writes(host);
+                            waited += th.elapsed().as_nanos() as u64;
                             let mut cbs = Vec::with_capacity(parts.len());
                             for p in parts {
                                 match p {
@@ -2061,7 +2138,7 @@ impl Exec {
         self.value += 1;
         if submit_thread_on() {
             let (queue, sem, value) = (self.gpu.queue, self.timeline, self.value);
-            self.sub_send(QOp::Submit { queue, cbs: Vec::new(), waits: vec![(s, v)], sem, value })?;
+            self.sub_send(QOp::Submit { queue, cbs: Vec::new(), waits: vec![(s, v)], sem, value, host: 0 })?;
         } else {
             let (ws, wv, ss, sv) = ([s], [v], [self.timeline], [self.value]);
             let stages = [vk::PipelineStageFlags::ALL_COMMANDS];
@@ -2103,7 +2180,7 @@ impl Exec {
         j.value += 1;
         let (sem, jv) = (j.sem, j.value);
         if submit_thread_on() {
-            self.sub_send(QOp::Submit { queue, cbs: Vec::new(), waits, sem, value: jv })?;
+            self.sub_send(QOp::Submit { queue, cbs: Vec::new(), waits, sem, value: jv, host: 0 })?;
         } else {
             let ws: Vec<vk::Semaphore> = waits.iter().map(|w| w.0).collect();
             let wv: Vec<u64> = waits.iter().map(|w| w.1).collect();
@@ -3291,7 +3368,7 @@ impl Exec {
                 }
             }
             let waits: Vec<(vk::Semaphore, u64)> = wait_sems.iter().copied().zip(wait_vals.iter().copied()).collect();
-            self.sub_send(QOp::Submit { queue, cbs: all, waits, sem, value: val })?;
+            self.sub_send(QOp::Submit { queue, cbs: all, waits, sem, value: val, host: host_writes::mark() })?;
         } else {
             let all: Vec<vk::CommandBuffer> = all.into_iter().filter_map(|c| if let SubCb::Cb(c) = c { Some(c) } else { None }).collect();
             let vals = [val];
@@ -3303,6 +3380,7 @@ impl Exec {
                 si0 = si0.wait_semaphores(&wait_sems).wait_dst_stage_mask(&stages);
             }
             let si = [si0.push_next(&mut ts)];
+            wait_host_writes(host_writes::mark());
             let _q = crate::gpu::queue_lock();
             vkr(unsafe { self.gpu.device.queue_submit(queue, &si, vk::Fence::null()) }, "submit")?;
         }
@@ -4079,6 +4157,8 @@ impl Exec {
 
 impl Drop for Exec {
     fn drop(&mut self) {
+        // (The staging ring's bytes outlive the writes into them.)
+        host_writes::wait(host_writes::mark());
         let _ = self.wait_idle();
         if let Some(mut s) = self.sub.take() {
             s.stop();

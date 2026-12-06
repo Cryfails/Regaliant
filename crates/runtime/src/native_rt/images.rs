@@ -208,6 +208,11 @@ pub struct Reg {
     retex_turn: usize,
     sampled: HashMap<u32, ([u32; 8], View)>,
     storage: HashMap<u32, ([u32; 8], View)>,
+    /// The heap indices of `sampled` and `storage` (index, storage) by their T#s' base address
+    /// (`t_insert`): the looks for an image's other T#s go there. Each of them decoded every T#
+    /// registered, for every image made: 32% of the images' preparing in the arrivals' frames,
+    /// run -054033.
+    by_base: HashMap<u64, Vec<(u32, bool)>>,
     samplers: HashMap<u32, ([u32; 4], bool)>,
     /// The same T#s and views by heap index in dense tables (the sampled heap's, the storage
     /// heap's), and the storage heap's image keys (`Images::key_of` of their T#s): the draws and
@@ -830,7 +835,7 @@ impl Reg {
     /// The indices the title side's registry gave since the last call.
     pub fn register(&mut self, views: Vec<(u32, [u32; 8], View)>, samplers: Vec<(u32, [u32; 4], bool)>) {
         for (i, t, v) in views {
-            let prev = if v.storage { self.storage.insert(i, (t, v)) } else { self.sampled.insert(i, (t, v)) };
+            let prev = self.t_insert(i, t, v);
             self.dense_set(i, t, v);
             // (An index the title's registry gave back and gave again, `shadow::IdRegistry::recycle`:
             // its view made again at its next use. The old view stays with its image's views, given
@@ -1072,7 +1077,7 @@ impl Reg {
             return;
         }
         self.stencil_of.insert(plane, k);
-        let stale: Vec<u32> = self.sampled.iter().filter(|(_, (raw, _))| Tsharp::decode(raw).base == plane).map(|(i, _)| *i).collect();
+        let stale: Vec<u32> = self.by_base.get(&plane).into_iter().flatten().filter(|e| !e.1).map(|e| e.0).collect();
         for i in stale {
             self.made.remove(&(i, 0));
         }
@@ -1113,7 +1118,7 @@ impl Reg {
             for k in main.iter().filter(|k| over(k)) {
                 layers = layers.max(k.layers);
             }
-            for (raw, _) in self.sampled.values().chain(self.storage.values()) {
+            for (_, (raw, _)) in self.ts_at(key.base) {
                 let t = Tsharp::decode(raw);
                 if t.base == key.base {
                     if let Some(k) = Images::key_of(&t) {
@@ -1146,7 +1151,7 @@ impl Reg {
         // for this texture from a T# of it the title registered, its uploads submitted and waited
         // for, so that it can be shared. Not for images the executor writes.)
         if super::exec::alone() && super::exec::shares_textures() && !self.no_share.contains(&grown) && !self.written.contains_key(&grown) {
-            let raw = self.sampled.values().map(|(r, _)| r.clone()).find(|r| {
+            let raw = self.ts_at(key.base).filter(|(st, _)| !st).map(|(_, (r, _))| *r).find(|r| {
                 let t = Tsharp::decode(r);
                 t.base == key.base && Images::key_of(&t).is_some_and(|k| k.width == key.width && k.height == key.height && k.format == key.format)
             });
@@ -1542,14 +1547,14 @@ impl Reg {
         if let Some(r) = self.cur_raw.filter(|r| fits(r)) {
             return Some(r);
         }
-        self.sampled.values().map(|(r, _)| *r).find(|r| fits(r))
+        self.ts_at(key.base).filter(|(st, _)| !st).map(|(_, (r, _))| *r).find(|r| fits(r))
     }
 
     /// Native textures: whether a storage T# the title registered writes `key`'s memory at level
     /// 0 (its size, or its blocks' for a block-compressed image): the GPU makes that image.
     fn storage_writes(&self, key: &ImageKey) -> bool {
         let block = block_format(key.format);
-        self.storage.values().any(|(r, _)| {
+        self.ts_at(key.base).filter(|(st, _)| *st).any(|(_, (r, _))| {
             let t = Tsharp::decode(r);
             t.base == key.base && t.base_level == 0 && ((t.width == key.width && t.height == key.height) || (block && t.width == key.width.div_ceil(4) && t.height == key.height.div_ceil(4)))
         })
@@ -1983,6 +1988,37 @@ impl Reg {
         self.dense[storage as usize].get(i as usize).and_then(|x| x.as_ref())
     }
 
+    /// A T# and view registered at heap index `i` (`register`, `local_index`) into `sampled` or
+    /// `storage`, and its index under its base in `by_base` (out of its old one's): the entry it
+    /// replaced.
+    fn t_insert(&mut self, i: u32, raw: [u32; 8], v: View) -> Option<([u32; 8], View)> {
+        let prev = if v.storage { self.storage.insert(i, (raw, v)) } else { self.sampled.insert(i, (raw, v)) };
+        let base = Tsharp::decode(&raw).base;
+        let e = (i, v.storage);
+        if let Some((p, _)) = prev {
+            let old = Tsharp::decode(&p).base;
+            if old == base {
+                return prev;
+            }
+            if let Some(l) = self.by_base.get_mut(&old) {
+                l.retain(|&x| x != e);
+                if l.is_empty() {
+                    self.by_base.remove(&old);
+                }
+            }
+        }
+        let l = self.by_base.entry(base).or_default();
+        if !l.contains(&e) {
+            l.push(e);
+        }
+        prev
+    }
+
+    /// The T#s registered with base `base` (`by_base`): (storage, T# and view) each.
+    fn ts_at(&self, base: u64) -> impl Iterator<Item = (bool, &([u32; 8], View))> + '_ {
+        self.by_base.get(&base).into_iter().flatten().filter_map(move |&(i, st)| if st { self.storage.get(&i) } else { self.sampled.get(&i) }.map(|x| (st, x)))
+    }
+
     /// A T# and view registered at heap index `i` into the dense tables (`register`,
     /// `local_index`), with a storage view's image key.
     fn dense_set(&mut self, i: u32, raw: [u32; 8], v: View) {
@@ -2017,11 +2053,7 @@ impl Reg {
         }
         let i = next - n;
         self.local_next[s][c] = i;
-        if view.storage {
-            self.storage.insert(i, (raw, view));
-        } else {
-            self.sampled.insert(i, (raw, view));
-        }
+        self.t_insert(i, raw, view);
         self.dense_set(i, raw, view);
         self.local.insert(key, i);
         Some(i)
@@ -2162,7 +2194,7 @@ impl Reg {
             return Some(s);
         }
         let mut found = None;
-        for (raw, _) in self.storage.values().chain(self.sampled.values()) {
+        for (_, (raw, _)) in self.ts_at(k.base) {
             let t = Tsharp::decode(raw);
             let Some(kk) = Images::key_of(&t) else { continue };
             if kk.base != k.base || kk.width != k.width || kk.height != k.height || kk.ty3d != k.ty3d || kk.layers < k.layers {
@@ -2188,7 +2220,7 @@ impl Reg {
     /// The swizzle mode of `k`'s T# among the views bound so far (the same format first).
     fn sw_mode_of(&self, k: &ImageKey) -> Option<u32> {
         let mut any = None;
-        for (raw, _) in self.storage.values().chain(self.sampled.values()) {
+        for (_, (raw, _)) in self.ts_at(k.base) {
             let t = Tsharp::decode(raw);
             if let Some(kk) = Images::key_of(&t) {
                 if kk.base == k.base && kk.width == k.width && kk.height == k.height && kk.ty3d == k.ty3d {

@@ -483,6 +483,13 @@ sysv! {
                             crate::native_rt::shadow::created(addr, stage, v);
                         }
                     }
+                    // (A compute object's group size and RSRC2, for the native look-ahead's note of
+                    // a program dispatched in a shape it was not met in before.)
+                    if stage == 0 {
+                        let reg = |r: u32| (0..n).map(|k| regs + 8 * k).find(|&a| rd32(a) == r).map(|a| rd32(a + 4));
+                        let threads = |r: u32| (reg(r).unwrap_or(1) & 0xFFFF).max(1);
+                        crate::native_rt::exec::note_cs_object(addr, [threads(0x207), threads(0x208), threads(0x209)], reg(0x213).unwrap_or(0));
+                    }
                     if matches!(stage, 1 | 2) && crate::gpu::tune::precompile() > 0 {
                         crate::gpu::precompile::created_graphics(addr);
                     }

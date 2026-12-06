@@ -9,9 +9,10 @@
 //! (the rainbow fault's suspect, NATIVE-FINDINGS.md 2026-12-04 night).
 //!
 //! - A texture (an image made to be sampled that the GPU does not write) is filled at its first
-//!   use on the executor's thread: the parts guest memory maps detiled straight into the
-//!   executor's staging ring (on several threads when large), the others zeroed, and copied in the
-//!   executor's own command stream before the work that samples it (`first_fill`).
+//!   use: the executor records its copy from the staging ring before the work that samples it,
+//!   and the "native-fill" thread detiles the parts guest memory maps straight into the ring's
+//!   bytes (on several threads when large), the others zeroed, while the executor goes on; the
+//!   submission of that copy waits for them (`first_fill`, `::native::exec::host_writes`).
 //! - Its memory is watched (a region of native's own write tracking, `super::watch`; main's
 //!   tracking and caches are not made, NATIVE-DESIGN.md 7o): the title's CPU writes found in the
 //!   write watch's marks, file reads into it, mapping changes and the executor's own write-backs. The
@@ -52,7 +53,7 @@ pub fn on() -> bool {
 }
 
 /// Counts since boot (`line`).
-static STATS: [AtomicU64; 15] = [const { AtomicU64::new(0) }; 15];
+static STATS: [AtomicU64; 18] = [const { AtomicU64::new(0) }; 18];
 const FILLS: usize = 0;
 const FILL_BYTES: usize = 1;
 const FILL_US: usize = 2;
@@ -68,6 +69,16 @@ const BUSY: usize = 11;
 const APPLIED: usize = 12;
 const APPLY_US: usize = 13;
 const UNKNOWN: usize = 14;
+const FILLER_US: usize = 15;
+const LATE_UNMAPPED: usize = 16;
+const FILLER_JOBS: usize = 17;
+
+/// `DS_NATIVE_FILL_ASYNC=0`: first fills detiled on the executor's thread, as before 2026-12-06
+/// (for the A/B).
+fn fill_async() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_NATIVE_FILL_ASYNC").ok().as_deref() != Some("0"))
+}
 
 fn add(i: usize, n: u64) {
     STATS[i].fetch_add(n, Ordering::Relaxed);
@@ -86,12 +97,18 @@ pub fn note_not_filled() {
 /// The counts, for the windows' reports.
 pub fn line() -> String {
     let s: Vec<u64> = STATS.iter().map(|a| a.load(Ordering::Relaxed)).collect();
+    let (hw, hw_ns) = ::native::exec::host_writes::waited();
     format!(
-        "native textures: {} first fills ({} MiB, {:.0} ms on the executor's thread, {} parts not mapped zeroed), {} images made zeroed for the GPU's writes, {} textures not filled (no layout or T#); {} checks ({} where the write watch could not tell), {} parts read, {} changed ({} MiB detiled again; the checking thread {:.0} ms, {} batches put off while it was busy), {} copied in ({:.0} ms on the executor's thread)",
+        "native textures: {} first fills ({} MiB, {:.0} ms on the executor's thread; {} pieces detiled by the fill thread, {:.0} ms, the submissions waiting for it {} times, {:.0} ms; {} parts not mapped zeroed, {} more found unmapped by the fill thread), {} images made zeroed for the GPU's writes, {} textures not filled (no layout or T#); {} checks ({} where the write watch could not tell), {} parts read, {} changed ({} MiB detiled again; the checking thread {:.0} ms, {} batches put off while it was busy), {} copied in ({:.0} ms on the executor's thread)",
         s[FILLS],
         s[FILL_BYTES] >> 20,
         s[FILL_US] as f64 / 1e3,
+        s[FILLER_JOBS],
+        s[FILLER_US] as f64 / 1e3,
+        hw,
+        hw_ns as f64 / 1e6,
         s[FILL_ZEROED],
+        s[LATE_UNMAPPED],
         s[GPU_ZEROED],
         s[NOT_FILLED],
         s[CHECKS],
@@ -270,6 +287,11 @@ fn map_table(base: u64, plan: &Plan, parts: &[usize]) -> Table {
 /// Under the guest-reader lock: whether each of `parts` is mapped, the table's answer while no
 /// mapping changed since it was read, else the operating system's.
 fn mapped_now(t: &Table, base: u64, plan: &Plan, parts: &[usize]) -> Vec<bool> {
+    mapped_now_from(t, base, plan, parts, 0)
+}
+
+/// `mapped_now` for `parts`, those of the table's from its part `from` on.
+fn mapped_now_from(t: &Table, base: u64, plan: &Plan, parts: &[usize], from: usize) -> Vec<bool> {
     let held = crate::mem::table_view_held(t.g0) || crate::mem::table_view_held_for(t.g0, base, base + plan.size);
     let whole = if held { t.whole } else { crate::gpu::cp::valid(base, plan.size) && crate::mem::os_readable(base, plan.size) };
     parts
@@ -280,7 +302,7 @@ fn mapped_now(t: &Table, base: u64, plan: &Plan, parts: &[usize]) -> Vec<bool> {
                 return true;
             }
             if held {
-                return t.parts[k];
+                return t.parts[from + k];
             }
             let (o, l) = plan.range(i);
             crate::gpu::cp::valid(base + o, l) && crate::mem::os_readable(base + o, l)
@@ -372,19 +394,88 @@ fn hash_parts(base: u64, plan: &Plan, parts: &[usize], mapped: &[bool]) -> Vec<u
     out.into_iter().map(AtomicU64::into_inner).collect()
 }
 
-/// A new texture's first fill, on the executor's thread: the write watch's marks over it taken
-/// first (what the title writes from here on is the checks' to find), then in pieces of at most
-/// `PIECE` bytes each mapped part detiled straight into the staging ring and the others zeroed,
-/// each piece copied into `img` after the work recorded so far. The parts zeroed.
-pub fn first_fill(ex: &mut Exec, img: &NImage, base: u64, plan: &Plan, region: u32) -> Result<Vec<u32>, String> {
+/// A piece of a first fill for the fill thread (`filler`): its parts (part, offset in `dst`,
+/// mapped when the executor looked), the mapping table then, the staging ring's bytes it writes,
+/// and the write held until they are written.
+struct FillJob {
+    base: u64,
+    plan: Arc<Plan>,
+    parts: Vec<(usize, usize, bool)>,
+    table: Table,
+    dst: usize,
+    len: usize,
+    _write: ::native::exec::host_writes::HostWrite,
+}
+
+static FILL_TX: OnceLock<std::sync::mpsc::Sender<FillJob>> = OnceLock::new();
+
+/// The guest-reader lock held by the fill thread for this many detiled bytes at most (a larger
+/// part alone): a mapping change waits for it, and the memory manager's lock with it
+/// (`mem::retry_deferred`), which the executor's looks at the mapping take.
+const FILL_HOLD: u64 = 4 << 20;
+
+/// The fill thread: each piece's mapped parts detiled into the ring's bytes, a batch of parts
+/// at a time under the guest-reader lock and by its own look at the mapping (a part unmapped
+/// since the executor's look zeroed instead, counted), the others zeroed; its write then done.
+fn filler(rx: std::sync::mpsc::Receiver<FillJob>) {
+    while let Ok(j) = rx.recv() {
+        let t0 = std::time::Instant::now();
+        let plan = &*j.plan;
+        let idx: Vec<usize> = j.parts.iter().map(|p| p.0).collect();
+        // SAFETY: `len` bytes of the staging ring the executor reserved for this piece: theirs
+        // until the submission of its copy, which waits for this job's write.
+        let dst = unsafe { std::slice::from_raw_parts_mut(j.dst as *mut u8, j.len) };
+        let mut a = 0;
+        while a < j.parts.len() {
+            let (mut b, mut held) = (a, 0u64);
+            while b < j.parts.len() && (b == a || held + plan.packed(j.parts[b].0) <= FILL_HOLD) {
+                held += plan.packed(j.parts[b].0);
+                b += 1;
+            }
+            let ps = &j.parts[a..b];
+            let _readers = crate::mem::GUEST_READERS.read();
+            let now = mapped_now_from(&j.table, j.base, plan, &idx[a..b], a);
+            let todo: Vec<(usize, usize)> = ps.iter().zip(&now).filter(|(p, m)| p.2 && **m).map(|(p, _)| (p.0, p.1)).collect();
+            let end = todo.iter().map(|&(p, _)| plan.range(p)).map(|(o, l)| o + l).max().unwrap_or(0);
+            // SAFETY: as in `first_fill`: only the parts mapped now, under the guest-reader lock.
+            let src = unsafe { std::slice::from_raw_parts(j.base as *const u8, end as usize) };
+            detile_parts(plan, src, &todo, dst);
+            for (p, m) in ps.iter().zip(&now) {
+                if !(p.2 && *m) {
+                    dst[p.1..p.1 + plan.packed(p.0) as usize].fill(0);
+                    if p.2 {
+                        add(LATE_UNMAPPED, 1);
+                    }
+                }
+            }
+            a = b;
+        }
+        add(FILLER_JOBS, 1);
+        add(FILLER_US, t0.elapsed().as_micros() as u64);
+    }
+}
+
+/// A new texture's first fill: the write watch's marks over it taken first (what the title writes
+/// from here on is the checks' to find), then in pieces of at most `PIECE` bytes each piece's
+/// copy into `img` recorded after the work recorded so far, its bytes in the staging ring: the
+/// mapped parts detiled straight into them and the others zeroed, by the fill thread (its
+/// submission waits for that, `fill_async`) or here. The parts zeroed.
+pub fn first_fill(ex: &mut Exec, img: &NImage, base: u64, plan: &Arc<Plan>, region: u32) -> Result<Vec<u32>, String> {
     let t0 = std::time::Instant::now();
     let mut pages = Vec::new();
     let _ = super::watch::take(base, plan.size, &mut pages, Some(region), 4);
     let _ = super::watch::take_dirty(region);
     let n = plan.parts();
     let (mut i, mut bytes, mut zeroed) = (0usize, 0u64, Vec::new());
-    // (`DS_NATIVE_WATCH_INIT`: a watched base's bytes as filled, for their summary.)
+    // (`DS_NATIVE_WATCH_INIT`: a watched base's bytes as filled, for their summary: here.)
     let mut seen: Option<Vec<u8>> = super::images::watch_init(base).then(Vec::new);
+    let tx = (fill_async() && seen.is_none()).then(|| {
+        FILL_TX.get_or_init(|| {
+            let (tx, rx) = std::sync::mpsc::channel::<FillJob>();
+            std::thread::Builder::new().name("native-fill".into()).spawn(move || filler(rx)).expect("the native fills' thread");
+            tx
+        })
+    });
     while i < n {
         let mut j = i + 1;
         let mut len = (plan.packed(i) as usize).next_multiple_of(16);
@@ -400,10 +491,31 @@ pub fn first_fill(ex: &mut Exec, img: &NImage, base: u64, plan: &Plan, region: u
         let (offs, len) = lay_out(plan, i..j);
         // (The ring's bytes before the lock: taking them may wait for the GPU.)
         let (at, ptr) = ex.staging_block(len as u64)?;
+        let table = map_table(base, plan, &idx);
+        if let Some(tx) = tx {
+            // (The write begun before the copy is recorded: no submission of it before its bytes.)
+            let write = ::native::exec::host_writes::begin();
+            let mapped = {
+                let _readers = crate::mem::GUEST_READERS.read();
+                mapped_now(&table, base, plan, &idx)
+            };
+            for (&(p, _), m) in offs.iter().zip(&mapped) {
+                if !*m {
+                    zeroed.push(p as u32);
+                }
+            }
+            let parts: Vec<(usize, usize, bool)> = offs.iter().zip(&mapped).map(|(&(p, off), &m)| (p, off, m)).collect();
+            let regions: Vec<vk::BufferImageCopy> = offs.iter().map(|&(p, off)| plan.region(p, at + off as u64)).collect();
+            ex.upload_regions(img, &regions)?;
+            let job = FillJob { base, plan: plan.clone(), parts, table, dst: ptr as usize, len, _write: write };
+            tx.send(job).map_err(|_| "the fill thread is gone".to_string())?;
+            bytes += len as u64;
+            i = j;
+            continue;
+        }
         // SAFETY: `len` bytes of the staging ring, the executor's own until the copy recorded
         // below has run.
         let dst = unsafe { std::slice::from_raw_parts_mut(ptr, len) };
-        let table = map_table(base, plan, &idx);
         {
             let _readers = crate::mem::GUEST_READERS.read();
             let mapped = mapped_now(&table, base, plan, &idx);

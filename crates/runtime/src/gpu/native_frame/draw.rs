@@ -1793,7 +1793,13 @@ impl DrawLane {
         let Some(issue) = planned else { return Ok(Drawn::default()) };
         let regs = c.regs;
         self.stored.clear();
-        let pair: &StagePair = prepared.insert(self.stages.prepare(regs, &StageMem { arena: cx.io.arena, images: &*cx.images, sub: cx.io.arena.submission(at.queue, at.submit) })?);
+        let mut made = self.stages.prepare(regs, &StageMem { arena: cx.io.arena, images: &*cx.images, sub: cx.io.arena.submission(at.queue, at.submit) })?;
+        if cx.unrun.run_all() {
+            // `--run-all` stand-in (test side only): a buffer of unknown extent is bound to the end of the arena run that holds it.
+            let _ = cx.images.take_stand_ins();
+            global_extent_stand_in(&mut made, cx);
+        }
+        let pair: &StagePair = prepared.insert(made);
         for io in [Some(&pair.vertex), pair.pixel.as_ref()].into_iter().flatten() {
             for b in &io.bindings {
                 if let BindingKind::StorageImage(res) = b.kind {
@@ -2023,6 +2029,12 @@ impl DrawLane {
         let reads = reads::reads_of(&state, tgt, sel);
         let (over, rect) = (reads::overwrites_of(&state, tgt, sel, &reads), reads::rect_of(&state));
         self.refuse_old_reads(cx, regs, &reads, rect)?;
+        // `--run-all`: the image store's stand-ins this draw's fetches made are reasons it is tainted.
+        if cx.unrun.run_all() {
+            for (kind, addr) in cx.images.take_stand_ins() {
+                cx.unrun.taint_note(&kind, addr, &[]);
+            }
+        }
         // Reads that follow a skipped writer (after the checks above, so those keep their names): the draw refuses.
         check_unrun_reads(cx, pair, [&v_items, &p_items], issue)?;
         let group = self.group.as_ref().expect("a group is open");
@@ -2299,6 +2311,13 @@ impl DrawLane {
                                 return Err(super::images::name::SURFACE_GROWN_IN_FETCH);
                             }
                         }
+                        // `--run-all` stand-in `target_read_copy`: a read of a surface the draw renders into samples a copy of it.
+                        let into_target = g.colors.iter().flatten().any(|a| a.image == s.image) || (g.depth.iter().any(|a| a.image == s.image) && (facts.z_write || facts.s_write || facts.clear_z || facts.clear_s));
+                        if into_target && cx.unrun.run_all() {
+                            let c = cx.images.texture_copy(&mut cx.io, &t, uses)?;
+                            g.textures.push((t, c));
+                            continue;
+                        }
                         if g.colors.iter().flatten().any(|a| a.image == s.image) {
                             return Err(refusal::TEXTURE_IS_TARGET);
                         }
@@ -2389,6 +2408,40 @@ impl DrawLane {
         self.dev.begin_rendering(cb, &views);
         self.group = Some(g);
         Ok(())
+    }
+}
+
+/// The most a stand-in extent covers: what a storage buffer binding may hold at least (Vulkan `maxStorageBufferRange` is
+/// at least 2^27).
+const STAND_IN_EXTENT_MAX: u64 = 1 << 27;
+
+/// `--run-all` stand-in `global_extent_to_run_end`: a buffer whose extent the code does not bound (`Resolved::Global` with no
+/// extent) is bound from its base to the end of the arena run that holds it (at most `STAND_IN_EXTENT_MAX`), where the strict
+/// path refuses `buffer_unbounded:global_extent_unknown`. The draw is tainted by the stand-in and the refusal's name.
+fn global_extent_stand_in(pair: &mut StagePair, cx: &mut Ctx<'_>) {
+    let mut found: Vec<u64> = Vec::new();
+    for io in std::iter::once(&mut pair.vertex).chain(pair.pixel.as_mut()) {
+        for r in io.resources.iter_mut() {
+            let Resolved::Global(base, extent @ None) = r else { continue };
+            // The longest range from the base the arena places in one buffer (a range grows by dwords; the run is contiguous).
+            let (mut lo, mut hi) = (0u64, STAND_IN_EXTENT_MAX / 4);
+            while lo < hi {
+                let mid = (lo + hi).div_ceil(2);
+                if cx.io.arena.locate(GuestRange { base: *base, len: mid * 4 }).is_ok() {
+                    lo = mid;
+                } else {
+                    hi = mid - 1;
+                }
+            }
+            if lo > 0 {
+                *extent = Some(lo * 4);
+                found.push(*base);
+            }
+        }
+    }
+    for base in found {
+        cx.unrun.taint_note("stand_in:global_extent_to_run_end", base, &[]);
+        cx.unrun.taint_note(refusal::BUFFER_UNBOUNDED_GLOBAL, base, &[]);
     }
 }
 

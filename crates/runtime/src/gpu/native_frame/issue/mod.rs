@@ -234,6 +234,10 @@ impl Session {
         let first = self.done == 0;
         let Parts { mut consumers, mut rec, mut arena } = self.parts.take().ok_or("session: an earlier frame failed")?;
         let submits_before = rec.submits;
+        // `--run-all` (replay test side only): the image store makes its stand-ins (`images/standin.rs`).
+        if self.run_all {
+            consumers.images.set_run_all(true);
+        }
         let t0 = std::time::Instant::now();
         let save = host.save().clone();
         let trace_path = save.trace_path(frame);
@@ -282,9 +286,9 @@ impl Session {
             // Everything recorded is on the card before the arena goes.
             w.rec.submit_wait().map_err(|e| format!("final submit: {e}"))?;
         }
-        let (holes, also, draws, dispatches, submits, barriers, carry, unrun, fills, tainted_at) = {
+        let (holes, also, draws, dispatches, submits, barriers, carry, unrun, fills, tainted_at, refused_at) = {
             let w = sh.world();
-            (w.holes.0.clone(), w.holes.1.clone(), w.draws.clone(), w.dispatches.clone(), w.rec.submits, w.rec.buffer_barriers(), w.images.carry_note(), w.unrun.clone(), w.images.fill_notes(), w.tainted_at.clone())
+            (w.holes.0.clone(), w.holes.1.clone(), w.draws.clone(), w.dispatches.clone(), w.rec.submits, w.rec.buffer_barriers(), w.images.carry_note(), w.unrun.clone(), w.images.fill_notes(), w.tainted_at.clone(), w.refused_at.clone())
         };
         let ms = t0.elapsed().as_secs_f64() * 1e3;
         // The frame's work is complete on the card (the final submit waited on its fence): the replay's image dump.
@@ -328,6 +332,15 @@ impl Session {
         let _ = writeln!(txt, "# draws {}: {}; dispatches {}: {}", draws.total(), tally_text(&draws), dispatches.total(), tally_text(&dispatches));
         if self.run_all {
             let _ = writeln!(txt, "# run-all: draws ran clean {}, ran tainted {}, refused {}; dispatches ran clean {}, ran tainted {}, refused {}", draws.done, draws.tainted, draws.refused(), dispatches.done, dispatches.tainted, dispatches.refused());
+            // Commands that ran on a TEST-ONLY STAND-IN, by stand-in (a command counts once for each it used).
+            let mut stand: BTreeMap<&str, u64> = BTreeMap::new();
+            for reasons in unrun.taint.cmds.values() {
+                for r in reasons.iter().filter(|r| r.kind.starts_with("stand_in:")) {
+                    *stand.entry(r.kind.as_str()).or_default() += 1;
+                }
+            }
+            let list: Vec<String> = stand.iter().map(|(n, c)| format!("{n} {c}")).collect();
+            let _ = writeln!(txt, "# run-all stand-ins: {}", if list.is_empty() { "none".to_string() } else { list.join(", ") });
         }
         let why: Vec<String> = unrun.why.iter().map(|(n, c)| format!("{n} {c}")).collect();
         let _ = writeln!(txt, "# unrun: {} commands with unknown ranges ({}; the first: {}); noted buffer ranges {}, image ranges {}", unrun.unknown, why.join(", "), unrun.first.unwrap_or("-"), unrun.ranges.len(), unrun.images.len());
@@ -354,6 +367,11 @@ impl Session {
                 let _ = writeln!(txt, "taint {} {:#x} q{} #{} {}", if *dispatch { "dispatch" } else { "draw" }, at.packet, at.queue, at.seq, reasons.join("; "));
             }
             txt.push_str(&taint::tables(&unrun.taint));
+            // Every command still refused under `--run-all`, with the verdict and the hole it named.
+            let _ = writeln!(txt, "refused_commands {}", refused_at.len());
+            for (at, dispatch, verdict, hole) in &refused_at {
+                let _ = writeln!(txt, "refused {} {:#x} q{} #{} {} {}", if *dispatch { "dispatch" } else { "draw" }, at.packet, at.queue, at.seq, verdict, hole);
+            }
         }
         let areas: Vec<Area> = holes.iter().filter_map(|h| h.area).collect();
         let holes_png = display.map(|d| crate::gpu::png::encode(d.width, d.height, &offscreen::holes_picture(d.width, d.height, d.address, &areas)));

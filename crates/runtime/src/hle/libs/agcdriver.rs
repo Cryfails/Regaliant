@@ -68,6 +68,13 @@ pub fn resource_at(addr: u64) -> Option<Resource> {
     RESOURCES.lock().values().find(|r| addr >= r.addr && addr < r.addr + r.size.max(1)).cloned()
 }
 
+/// Every registered resource: (handle, owner, owner name, address, size, kind, name), by handle. The table is kept whether or
+/// not the registration history is observed (`sceAgcDriverRegisterResource`). The kind is the game's own number, raw.
+pub fn resources_snapshot() -> Vec<(u32, u32, String, u64, u64, u32, String)> {
+    let owners = OWNERS.lock().clone();
+    RESOURCES.lock().iter().map(|(h, r)| (*h, r.owner, owners.get(&r.owner).cloned().unwrap_or_default(), r.addr, r.size, r.kind, r.name.clone())).collect()
+}
+
 fn submit_one(queue: u32, api: u64, packet: u64, addr: u64, size: u32) {
     // Native frame (`DS_NATIVE_FRAME=1`): no old-core preparation (observer records, native_pass seals, order attempts).
     if crate::gpu::native_frame::selected() {

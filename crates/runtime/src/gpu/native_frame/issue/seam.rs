@@ -42,6 +42,7 @@
 use super::super::compute::{At, ComputeStore, CsBinding, DispatchPacket, GuestRange, Verdict};
 use super::super::reader::CommandCtx;
 use super::super::regs::Regs;
+use super::super::savefmt::SavedTexels;
 use crate::gpu::native_pass::direct::store_id::MrtClasses;
 use ash::vk;
 use std::collections::BTreeSet;
@@ -156,6 +157,12 @@ pub trait Arena {
     /// The first save hole that overlaps the range and is not of kind `kind`. The default is the strict one: any hole.
     fn save_hole_besides(&self, r: GuestRange, _kind: &str) -> Option<&str> {
         self.save_hole(r)
+    }
+    /// The texels the save tool read back from the old core's GPU image at `base` at the hold that starts the session's
+    /// first frame (`gimg-<i>.bin`). Only the replay of saved frame 0 as the first frame of a session has them: the
+    /// default, and every other frame, is None (the live arena never has one).
+    fn gpu_image(&self, _base: u64) -> Option<&SavedTexels> {
+        None
     }
     /// The frame's submission number (the save tool's own: the order of the trace's `START` records) of the submission
     /// `submit` of `queue` (`At::queue`, `At::submit`). None: the save gives no numbering.

@@ -79,6 +79,9 @@ pub struct Meta {
     /// Per frame: the count of page versions `cpuv-<i>.bin` holds (`frame.<i>.cpuv=cpuv-<i>.bin versions=<n>`); `None`: the
     /// save has no such file for the frame.
     pub cpuv: Vec<Option<u64>>,
+    /// Per frame: the GPU image texels `gimg-<i>.bin` holds (`frame.<i>.gimg=...` and its `gimg.<i>.<k>` lines); `None`: the
+    /// save has no such file for the frame.
+    pub gimg: Vec<Option<super::savefmt::GimgMeta>>,
 }
 
 fn parse_num(s: &str) -> Option<u64> {
@@ -115,6 +118,7 @@ impl Meta {
         let mut display = Vec::new();
         let mut holes = Vec::new();
         let mut cpuv = Vec::new();
+        let mut gimg = Vec::new();
         for i in 0..frames {
             let f = get(&format!("frame.{i}.flip"))?;
             flip.push(parse_num(f).ok_or_else(|| format!("meta.txt: frame.{i}.flip={f:?} is not a number"))?);
@@ -143,6 +147,7 @@ impl Meta {
                     Some(n.ok_or_else(|| format!("meta.txt: frame.{i}.cpuv={v:?} is not cpuv-<i>.bin versions=<count>"))?)
                 }
             });
+            gimg.push(super::savefmt::parse_gimg(i, &|k| kv.get(k).copied())?);
             let mut hs = Vec::new();
             for k in 0.. {
                 let Some(v) = kv.get(format!("hole.{i}.{k}").as_str()) else { break };
@@ -151,7 +156,7 @@ impl Meta {
             }
             holes.push(hs);
         }
-        Ok(Meta { format: format.to_string(), screen: get("screen")?.to_string(), exe: get("exe")?.to_string(), frames, flip, display, holes, cpuv })
+        Ok(Meta { format: format.to_string(), screen: get("screen")?.to_string(), exe: get("exe")?.to_string(), frames, flip, display, holes, cpuv, gimg })
     }
 }
 
@@ -230,6 +235,15 @@ impl Save {
                 }
                 Ok(Some(v))
             }
+            _ => Ok(None),
+        }
+    }
+
+    /// The GPU image texels of frame `i` (`gimg-<i>.bin`): None for a save with no such file for the frame. A file the meta
+    /// names that is missing, cut or does not match its checksums is an error, never an empty list.
+    pub fn gpu_images(&self, i: usize) -> Result<Option<Vec<super::savefmt::SavedTexels>>, String> {
+        match self.meta.gimg.get(i) {
+            Some(Some(m)) => super::savefmt::read_gimg(&self.dir, i, m).map(Some),
             _ => Ok(None),
         }
     }
@@ -897,6 +911,12 @@ mod tests {
         let wide = Meta::parse(&ok.replace(":2:", ":9295429631463129088:")).unwrap();
         assert_eq!(wide.display[0].unwrap().format, 9_295_429_631_463_129_088);
         assert!(Meta::parse(&ok.replace("frame.0.flip=7\n", "")).unwrap_err().contains("frame.0.flip"));
+        // The GPU image texels: no line, none; a line, its records; a line that does not agree with its records, an error.
+        assert_eq!(m.gimg, vec![None]);
+        let with = format!("{ok}frame.0.gimg=gimg-0.bin images=1 bytes=64\ngimg.0.0=base=400100000 vkformat=37 width=4 height=4 layers=1 levels=1 offset=0 bytes=64 fnv=00000000000000ab\n");
+        let g = Meta::parse(&with).unwrap().gimg[0].clone().unwrap();
+        assert_eq!((g.bytes, g.recs.len(), g.recs[0].base, g.recs[0].fnv), (64, 1, 0x4_0010_0000, 0xab));
+        assert!(Meta::parse(&with.replace("images=1", "images=2")).is_err());
     }
 
     #[test]

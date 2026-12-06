@@ -1348,3 +1348,118 @@ fn a_targets_metadata_is_read_from_the_registers_the_game_sets() {
     set(&mut r, 0x28ABC, 0);
     assert_eq!(htile_bind(&r, &t).size, Err(metaclear::name::EXTENT_UNPROVEN));
 }
+
+// ---------------------------------------------------------------------------------------------
+// A texture the GPU wrote: the texels the save tool read back, when they are native's own spec
+// ---------------------------------------------------------------------------------------------
+
+/// The arena of a replay of saved frame 0: one run of guest memory with its save holes, and the texels read back.
+struct WithTexels {
+    run: crate::gpu::native_frame::issue::seam::fakes::OneRun,
+    texels: Vec<SavedTexels>,
+}
+
+impl Arena for WithTexels {
+    fn locate(&self, r: GuestRange) -> Result<crate::gpu::native_frame::issue::seam::BufRef, &'static str> {
+        self.run.locate(r)
+    }
+    fn read(&self, r: GuestRange, out: &mut [u8]) -> Result<(), &'static str> {
+        self.run.read(r, out)
+    }
+    fn save_hole(&self, r: GuestRange) -> Option<&str> {
+        self.run.save_hole(r)
+    }
+    fn gpu_image(&self, base: u64) -> Option<&SavedTexels> {
+        self.texels.iter().find(|t| t.base == base)
+    }
+}
+
+/// The saved image of `view_tsharp(6, ..)`'s texture: 256x256 RGBA8, 6 levels, 3 layers; every byte says its level and layer.
+fn saved_rgba(base: u64, vkformat: i32) -> SavedTexels {
+    let mut data = Vec::new();
+    for level in 0..6u32 {
+        let (w, h) = ((256u32 >> level).max(1), (256u32 >> level).max(1));
+        for layer in 0..3u32 {
+            data.extend((0..w * h * 4).map(|k| (k as u8).wrapping_add((level * 16 + layer) as u8) | 1));
+        }
+    }
+    SavedTexels { base, vkformat, width: 256, height: 256, layers: 3, depth: 1, levels: 6, data }
+}
+
+fn plan_of(s: &TextureSpec) -> Plan {
+    Plan { base: s.t.base, format: s.format, width: s.t.width, height: s.t.height, levels: s.levels, layers: s.layers, cube: false, made: Made::Texture, layout: s.layout.clone(), start_hole: None, stencil_hole: false, view: view_fill(s) }
+}
+
+#[test]
+fn saved_3d_texels_fit_only_a_3d_plan_of_the_same_depth_and_upload_as_one_region() {
+    let fmt = vk::Format::R32G32_UINT;
+    let vol = SavedTexels { base: 0x10_f84e_0000, vkformat: fmt.as_raw(), width: 8, height: 4, layers: 1, depth: 6, levels: 1, data: (0..8 * 4 * 6 * 8).map(|i| (i % 251) as u8).collect() };
+    assert!(saved_texels_fit(&vol, fmt, 8, 4, 1, 6, 0));
+    assert!(!saved_texels_fit(&vol, fmt, 8, 4, 1, 1, 0), "a 2D plan never takes a 3D save");
+    assert!(!saved_texels_fit(&vol, fmt, 8, 4, 1, 5, 0), "another depth");
+    assert!(!saved_texels_fit(&vol, fmt, 8, 4, 6, 6, 0), "a 3D plan has one layer");
+    let (mut staging, mut regions) = (Vec::new(), Vec::new());
+    upload_saved(&vol, 0..=0, &mut staging, &mut regions);
+    assert_eq!(regions, vec![Region { mip: 0, layer: 0, buffer_offset: 0, width: 8, height: 4, depth: 6 }]);
+    assert_eq!(staging, vol.data, "the slices go up z-major as saved");
+    // Where it must change nothing: a 2D save still fits a 2D plan and uploads regions of depth 1.
+    let flat = SavedTexels { depth: 1, layers: 2, data: vol.data[..8 * 4 * 2 * 8].to_vec(), ..vol };
+    assert!(saved_texels_fit(&flat, fmt, 8, 4, 2, 1, 0));
+    let (mut staging, mut regions) = (Vec::new(), Vec::new());
+    upload_saved(&flat, 0..=0, &mut staging, &mut regions);
+    assert!(regions.len() == 2 && regions.iter().all(|r| r.depth == 1), "{regions:?}");
+}
+
+#[test]
+fn a_gpu_written_texture_takes_the_saved_texels_when_the_spec_matches() {
+    use crate::gpu::native_frame::issue::seam::fakes::OneRun;
+    let s = texture_spec(&view_tsharp(6, 1, 5, 3)).unwrap();
+    let layout = s.layout.as_ref().unwrap();
+    let base = s.t.base;
+    let holes = vec![(GuestRange { base, len: 3 * layout.slice_size }, "gpu_image_contents".to_string())];
+    let arena = WithTexels { run: OneRun { base, bytes: Vec::new(), save_holes: holes.clone() }, texels: vec![saved_rgba(base, vk::Format::R8G8B8A8_UNORM.as_raw())] };
+    let (mut names, mut staging, mut regions) = (BTreeSet::new(), Vec::new(), Vec::new());
+    let done = first_upload(&plan_of(&s), layout, &arena, &mut names, &mut staging, &mut regions);
+    assert!(names.is_empty(), "no read_before_write, no other hole: {names:?}");
+    assert_eq!(done.len(), 3);
+    // The view's levels 1..=5 of each layer, the bytes the save holds, each region at its own aligned offset.
+    assert_eq!(regions.len(), 3 * 5);
+    let saved = &arena.texels[0];
+    for r in &regions {
+        let (off, w, h) = saved.region(r.mip, r.layer).unwrap();
+        assert_eq!((r.width, r.height), (w, h));
+        assert_eq!(r.buffer_offset % STAGE_ALIGN as u64, 0);
+        let n = w as usize * h as usize * 4;
+        assert_eq!(&staging[r.buffer_offset as usize..r.buffer_offset as usize + n], &saved.data[off as usize..off as usize + n], "level {} layer {}", r.mip, r.layer);
+    }
+    assert!(regions.iter().all(|r| (1..=5).contains(&r.mip)), "nothing of level 0, which no view reaches");
+    // Where it must change nothing: a texture the save holds no texels for keeps the refusal, with no extra name.
+    let none = WithTexels { run: OneRun { base, bytes: Vec::new(), save_holes: holes.clone() }, texels: Vec::new() };
+    let (mut names, mut staging, mut regions) = (BTreeSet::new(), Vec::new(), Vec::new());
+    first_upload(&plan_of(&s), layout, &none, &mut names, &mut staging, &mut regions);
+    assert_eq!(names.iter().map(String::as_str).collect::<Vec<_>>(), vec![hole::READ_BEFORE_WRITE]);
+    assert!(regions.is_empty());
+    // A format that is not native's own, a size, a layer count or levels that do not reach the view: today's refusal stands,
+    // and the reason is named.
+    let other = |f: &dyn Fn(&mut SavedTexels)| {
+        let mut t = saved_rgba(base, vk::Format::R8G8B8A8_UNORM.as_raw());
+        f(&mut t);
+        WithTexels { run: OneRun { base, bytes: Vec::new(), save_holes: holes.clone() }, texels: vec![t] }
+    };
+    let cases: Vec<WithTexels> = vec![
+        other(&|t| t.vkformat = vk::Format::B8G8R8A8_UNORM.as_raw()),
+        other(&|t| t.width = 128),
+        other(&|t| t.layers = 2),
+        other(&|t| {
+            t.levels = 5;
+            t.data.truncate(t.data.len() / 2);
+        }),
+    ];
+    for (i, arena) in cases.iter().enumerate() {
+        let (mut names, mut staging, mut regions) = (BTreeSet::new(), Vec::new(), Vec::new());
+        let done = first_upload(&plan_of(&s), layout, arena, &mut names, &mut staging, &mut regions);
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        assert_eq!(names, vec![name::GPU_IMAGE_SAVED_SPEC_DIFFERS, hole::READ_BEFORE_WRITE], "case {i}");
+        assert!(done.is_empty() && regions.is_empty(), "case {i}");
+    }
+}

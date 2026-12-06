@@ -23,6 +23,12 @@
 //!   (page, first_sub). A record says: submissions `first_sub..=last_sub` of the frame (the walk's submission numbers, in
 //!   the order of the `START` records of `cmd-<i>.nftrace`) see the page with these bytes. `meta.txt` names it:
 //!   `frame.<i>.cpuv=cpuv-<i>.bin versions=<count>`. No line: no versions were saved and the frame replays as before.
+//! - `gimg-<i>.bin` (optional, save tool v6): the texels of the GPU-written images frame i reads, read back from the old
+//!   core's Vulkan images at the frame's start hold: raw bytes, the images one after another, each level-major then layer,
+//!   rows tightly packed (the bytes `vkCmdCopyImageToBuffer` writes for the image's `VkFormat`; a level's width and height
+//!   are `max(1, w >> level)` and `max(1, h >> level)`). `meta.txt` names it: `frame.<i>.gimg=gimg-<i>.bin images=<n>
+//!   bytes=<total>` and, per image k, `gimg.<i>.<k>=base=<hex> vkformat=<i32> width= height= layers= levels= offset=
+//!   bytes= fnv=<hex16>` (`fnv`: FNV-1a 64 of the image's bytes). No line: nothing was read back.
 //! - `regs-<i>.bin` (NFSAVE2): each queue's register state at the frame's start (`RegSeed`, `encode_regs`).
 //! - `picture-<i>.png`: the old core's presented picture of frame i.
 //!
@@ -229,6 +235,214 @@ pub fn read_cpuv(dir: &Path, i: usize) -> Result<Vec<CpuVer>, String> {
     decode_cpuv(&std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?).map_err(|e| format!("{}: {e}", path.display()))
 }
 
+// ---------------------------------------------------------------------------------------------
+// GPU image texels (`gimg-<i>.bin`, save tool v6)
+// ---------------------------------------------------------------------------------------------
+
+/// One GPU-written image read back at the frame's start: `data` is level-major then layer, rows tightly packed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SavedTexels {
+    /// The T#'s guest base address.
+    pub base: u64,
+    /// The `VkFormat` the texels are in (the old core's image format).
+    pub vkformat: i32,
+    pub width: u32,
+    pub height: u32,
+    pub layers: u32,
+    /// Slices of a 3D image (`layers` is 1 then, `levels` 1); 1 for a 2D image, an array or a cube.
+    pub depth: u32,
+    pub levels: u32,
+    pub data: Vec<u8>,
+}
+
+/// A level's size in texels.
+pub fn level_extent(width: u32, height: u32, level: u32) -> (u32, u32) {
+    ((width >> level.min(31)).max(1), (height >> level.min(31)).max(1))
+}
+
+impl SavedTexels {
+    /// Texels of all levels and layers.
+    fn texels(&self) -> u64 {
+        (0..self.levels).map(|l| level_extent(self.width, self.height, l)).map(|(w, h)| w as u64 * h as u64).sum::<u64>() * self.layers as u64 * self.depth.max(1) as u64
+    }
+
+    /// Bytes per texel the data holds (None: the data is not a whole number of texels, or empty).
+    pub fn texel_bytes(&self) -> Option<u32> {
+        let n = self.texels();
+        (n > 0 && !self.data.is_empty() && self.data.len() as u64 % n == 0).then(|| (self.data.len() as u64 / n) as u32)
+    }
+
+    /// (byte offset, width, height) of one level of one layer. For a 3D image (`depth` > 1) the slices of the level follow
+    /// each other, z-major, tightly packed: the offset is the start of the level's slice 0 (layer 0 only).
+    pub fn region(&self, level: u32, layer: u32) -> Option<(u64, u32, u32)> {
+        if level >= self.levels || layer >= self.layers {
+            return None;
+        }
+        let tb = self.texel_bytes()? as u64;
+        let at = |l: u32| level_extent(self.width, self.height, l);
+        let before: u64 = (0..level).map(at).map(|(w, h)| w as u64 * h as u64 * tb * self.layers as u64 * self.depth.max(1) as u64).sum();
+        let (w, h) = at(level);
+        Some((before + layer as u64 * w as u64 * h as u64 * tb, w, h))
+    }
+}
+
+/// FNV-1a, 64 bits.
+pub fn fnv1a64(data: &[u8]) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for &b in data {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
+/// One image's line in `meta.txt` (`gimg.<i>.<k>`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GimgRec {
+    pub base: u64,
+    pub vkformat: i32,
+    pub width: u32,
+    pub height: u32,
+    pub layers: u32,
+    /// Slices of a 3D image; 1 otherwise (a line without `depth=` is 1).
+    pub depth: u32,
+    pub levels: u32,
+    pub offset: u64,
+    pub bytes: u64,
+    pub fnv: u64,
+}
+
+/// What `meta.txt` says of a frame's `gimg-<i>.bin`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct GimgMeta {
+    /// Total bytes of the file.
+    pub bytes: u64,
+    pub recs: Vec<GimgRec>,
+}
+
+impl GimgRec {
+    fn text(&self) -> String {
+        format!(
+            "base={:x} vkformat={} width={} height={} layers={}{} levels={} offset={} bytes={} fnv={:016x}",
+            self.base,
+            self.vkformat,
+            self.width,
+            self.height,
+            self.layers,
+            if self.depth > 1 { format!(" depth={}", self.depth) } else { String::new() },
+            self.levels,
+            self.offset,
+            self.bytes,
+            self.fnv
+        )
+    }
+
+    fn parse(text: &str) -> Result<GimgRec, String> {
+        let mut kv: HashMap<&str, &str> = HashMap::new();
+        for t in text.split_whitespace() {
+            let (k, v) = t.split_once('=').ok_or_else(|| format!("{t:?} is not key=value"))?;
+            kv.insert(k, v);
+        }
+        let num = |k: &str| -> Result<u64, String> { kv.get(k).ok_or_else(|| format!("no {k}"))?.parse().map_err(|_| format!("{k} is not a number")) };
+        let hex = |k: &str| -> Result<u64, String> { u64::from_str_radix(kv.get(k).ok_or_else(|| format!("no {k}"))?, 16).map_err(|_| format!("{k} is not hex")) };
+        Ok(GimgRec {
+            base: hex("base")?,
+            vkformat: kv.get("vkformat").ok_or("no vkformat")?.parse().map_err(|_| "vkformat is not a number".to_string())?,
+            width: num("width")? as u32,
+            height: num("height")? as u32,
+            layers: num("layers")? as u32,
+            depth: if kv.contains_key("depth") { num("depth")? as u32 } else { 1 },
+            levels: num("levels")? as u32,
+            offset: num("offset")?,
+            bytes: num("bytes")?,
+            fnv: hex("fnv")?,
+        })
+    }
+}
+
+/// The meta lines of frame `i`'s images, read back: `get` finds a key's value. None: no `frame.<i>.gimg` line. A line whose
+/// count or total does not match the per-image lines is an error.
+pub fn parse_gimg<'a>(i: usize, get: &dyn Fn(&str) -> Option<&'a str>) -> Result<Option<GimgMeta>, String> {
+    let Some(line) = get(&format!("frame.{i}.gimg")) else { return Ok(None) };
+    let bad = || format!("meta.txt: frame.{i}.gimg={line:?} is not gimg-<i>.bin images=<count> bytes=<total>");
+    let mut parts = line.split_whitespace();
+    if parts.next() != Some(&format!("gimg-{i}.bin")) {
+        return Err(bad());
+    }
+    let (mut images, mut bytes) = (None, None);
+    for t in parts {
+        if let Some(n) = t.strip_prefix("images=") {
+            images = n.parse::<u64>().ok();
+        } else if let Some(n) = t.strip_prefix("bytes=") {
+            bytes = n.parse::<u64>().ok();
+        } else {
+            return Err(bad());
+        }
+    }
+    let (images, bytes) = (images.ok_or_else(bad)?, bytes.ok_or_else(bad)?);
+    let mut recs = Vec::new();
+    for k in 0..images {
+        let text = get(&format!("gimg.{i}.{k}")).ok_or_else(|| format!("meta.txt: gimg.{i}.{k} is missing (frame.{i}.gimg says {images} images)"))?;
+        recs.push(GimgRec::parse(text).map_err(|e| format!("meta.txt: gimg.{i}.{k}: {e}"))?);
+    }
+    if get(&format!("gimg.{i}.{images}")).is_some() {
+        return Err(format!("meta.txt: gimg.{i}.{images} exists but frame.{i}.gimg says {images} images"));
+    }
+    if recs.iter().map(|r| r.bytes).sum::<u64>() != bytes {
+        return Err(format!("meta.txt: the gimg.{i} lines do not add up to the {bytes} bytes frame.{i}.gimg names"));
+    }
+    Ok(Some(GimgMeta { bytes, recs }))
+}
+
+/// Writes `gimg-<i>.bin` (the images one after another) and returns the meta record of each.
+pub fn write_gimg(dir: &Path, i: usize, imgs: &[SavedTexels]) -> std::io::Result<GimgMeta> {
+    let f = std::fs::OpenOptions::new().write(true).create_new(true).open(dir.join(format!("gimg-{i}.bin")))?;
+    let mut w = BufWriter::new(f);
+    let mut recs = Vec::with_capacity(imgs.len());
+    let mut at = 0u64;
+    for t in imgs {
+        w.write_all(&t.data)?;
+        recs.push(GimgRec {
+            base: t.base,
+            vkformat: t.vkformat,
+            width: t.width,
+            height: t.height,
+            layers: t.layers,
+            depth: t.depth,
+            levels: t.levels,
+            offset: at,
+            bytes: t.data.len() as u64,
+            fnv: fnv1a64(&t.data),
+        });
+        at += t.data.len() as u64;
+    }
+    w.flush()?;
+    Ok(GimgMeta { bytes: at, recs })
+}
+
+/// Reads `gimg-<i>.bin` as `meta` describes it. A cut file, a record outside the file, a byte count that is not a whole
+/// number of texels or an `fnv` that does not match is an error, never an empty or short image.
+pub fn read_gimg(dir: &Path, i: usize, meta: &GimgMeta) -> Result<Vec<SavedTexels>, String> {
+    let path = dir.join(format!("gimg-{i}.bin"));
+    let raw = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    if raw.len() as u64 != meta.bytes {
+        return Err(format!("{}: {} bytes, meta.txt says {}", path.display(), raw.len(), meta.bytes));
+    }
+    let mut out = Vec::with_capacity(meta.recs.len());
+    for (k, r) in meta.recs.iter().enumerate() {
+        let end = r.offset.checked_add(r.bytes).filter(|&e| e <= raw.len() as u64).ok_or_else(|| format!("{}: image {k} lies outside the file", path.display()))?;
+        let t = SavedTexels { base: r.base, vkformat: r.vkformat, width: r.width, height: r.height, layers: r.layers, depth: r.depth, levels: r.levels, data: raw[r.offset as usize..end as usize].to_vec() };
+        if t.texel_bytes().is_none() {
+            return Err(format!("{}: image {k} ({:x}) holds {} bytes, not a whole number of texels of {}x{} x{} layers x{} levels", path.display(), r.base, r.bytes, r.width, r.height, r.layers, r.levels));
+        }
+        if fnv1a64(&t.data) != r.fnv {
+            return Err(format!("{}: image {k} ({:x}) does not match its fnv", path.display(), r.base));
+        }
+        out.push(t);
+    }
+    Ok(out)
+}
+
 /// Writes `frame-<i>.blocks`.
 pub fn write_frame_blocks(dir: &Path, i: usize, blocks: &[(u64, u64)]) -> std::io::Result<()> {
     let mut out = Vec::with_capacity(blocks.len() * FRAME_BLOCK_BYTES);
@@ -394,6 +608,8 @@ pub struct FrameMeta {
     pub cpuw: Option<(u64, u32)>,
     /// The page versions written beside the frame (`cpuv-<i>.bin`): the count of records. None: no file.
     pub cpuv: Option<u64>,
+    /// The image texels written beside the frame (`gimg-<i>.bin`). None: no file.
+    pub gimg: Option<GimgMeta>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -417,6 +633,12 @@ impl Meta {
             if let Some(n) = f.cpuv {
                 s.push_str(&format!("frame.{i}.cpuv=cpuv-{i}.bin versions={n}
 "));
+            }
+            if let Some(g) = &f.gimg {
+                s.push_str(&format!("frame.{i}.gimg=gimg-{i}.bin images={} bytes={}\n", g.recs.len(), g.bytes));
+                for (k, r) in g.recs.iter().enumerate() {
+                    s.push_str(&format!("gimg.{i}.{k}={}\n", r.text()));
+                }
             }
             for (k, (name, a)) in f.holes.iter().enumerate() {
                 s.push_str(&format!("hole.{i}.{k}={name} {a:x}\n"));
@@ -498,6 +720,14 @@ impl SaveReader {
         }
     }
 
+    /// Frame i's GPU image texels (`gimg-<i>.bin`): None for a save with no `gimg` line for the frame.
+    pub fn gpu_images(&self, i: usize) -> Result<Option<Vec<SavedTexels>>, String> {
+        match parse_gimg(i, &|k| self.meta.get(k).map(String::as_str))? {
+            None => Ok(None),
+            Some(m) => read_gimg(&self.dir, i, &m).map(Some),
+        }
+    }
+
     /// Frame i's registers: None for an NFSAVE1 save.
     pub fn regs(&self, i: usize) -> Result<Option<Vec<(u32, RegSeed)>>, String> {
         if self.meta.get("format").map(String::as_str) == Some(FORMAT_V1) {
@@ -536,7 +766,7 @@ mod tests {
         let hb = s.add(0x20_0000, &b).unwrap();
         s.flush().unwrap();
         write_frame_blocks(&dir, 0, &[(0x10_0000, ha), (0x20_0000, hb)]).unwrap();
-        Meta { screen: "title".into(), exe: "dsport.exe".into(), frames: vec![FrameMeta { flip: 7, display: Some((1920, 1080, 0, 0x4_1000_0000)), holes: vec![("target_contents".into(), 0x4_1000_0000)], cpuw: None, cpuv: None }] }.write(&dir).unwrap();
+        Meta { screen: "title".into(), exe: "dsport.exe".into(), frames: vec![FrameMeta { flip: 7, display: Some((1920, 1080, 0, 0x4_1000_0000)), holes: vec![("target_contents".into(), 0x4_1000_0000)], cpuw: None, cpuv: None, gimg: None }] }.write(&dir).unwrap();
         let r = SaveReader::open(&dir).unwrap();
         assert_eq!(r.frames(), 1);
         assert_eq!(r.meta["screen"], "title");
@@ -574,7 +804,7 @@ mod tests {
         std::fs::write(dir.join("cpuw-1.pages"), raw).unwrap();
         assert!(read_cpuw_pages(&dir, 1).is_err());
         // The meta line names the file, its count and the failed takes.
-        let f = |c| FrameMeta { flip: 1, display: None, holes: vec![], cpuw: c, cpuv: None };
+        let f = |c| FrameMeta { flip: 1, display: None, holes: vec![], cpuw: c, cpuv: None, gimg: None };
         let text = Meta { screen: "s".into(), exe: "e".into(), frames: vec![f(Some((3, 0))), f(None)] }.render();
         assert!(text.contains("frame.0.cpuw=cpuw-0.pages pages=3 failed_takes=0\n"), "{text}");
         assert!(!text.contains("frame.1.cpuw"), "{text}");
@@ -596,7 +826,7 @@ mod tests {
         write_cpuv(&dir, 3, &[]).unwrap();
         assert_eq!(read_cpuv(&dir, 3).unwrap(), Vec::<CpuVer>::new());
         // The meta line names the file and its count; a frame with none says nothing.
-        let f = |c| FrameMeta { flip: 1, display: None, holes: vec![], cpuw: None, cpuv: c };
+        let f = |c| FrameMeta { flip: 1, display: None, holes: vec![], cpuw: None, cpuv: c, gimg: None };
         let text = Meta { screen: "s".into(), exe: "e".into(), frames: vec![f(Some(3)), f(None)] }.render();
         assert!(text.contains("frame.0.cpuv=cpuv-0.bin versions=3
 "), "{text}");
@@ -627,6 +857,109 @@ frame.2.cpuv=cpuv-2.bin versions=3
         assert!(decode_cpuv(&encode_cpuv(&unsorted)).is_err());
         let empty_range = vec![CpuVer { first_sub: 5, last_sub: 4, ..vers[0].clone() }];
         assert!(decode_cpuv(&encode_cpuv(&empty_range)).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Two images: 4x4 RGBA8 (VkFormat 37), 2 levels x 2 layers; and 5x3 R16 (VkFormat 70), 3 levels x 1 layer.
+    fn gimg_images() -> Vec<SavedTexels> {
+        let a = SavedTexels { base: 0x4_0010_0000, vkformat: 37, width: 4, height: 4, layers: 2, depth: 1, levels: 2, data: (0..(16 * 2 + 4 * 2) * 4).map(|i| (i * 3 + 1) as u8).collect() };
+        let b = SavedTexels { base: 0x4_0020_0000, vkformat: 70, width: 5, height: 3, layers: 1, depth: 1, levels: 3, data: (0..(15 + 2 + 1) * 2).map(|i| (i * 7 + 5) as u8).collect() };
+        vec![a, b]
+    }
+
+    /// A 3D image: one layer, one level, `depth` slices z-major. Its line names `depth=`; a line without it reads as 1.
+    #[test]
+    fn a_3d_image_round_trips_with_its_depth_and_a_2d_line_is_unchanged() {
+        let dir = scratch("gimg3d");
+        std::fs::create_dir_all(&dir).unwrap();
+        let v = SavedTexels { base: 0x10_f84e_0000, vkformat: 109, width: 4, height: 3, layers: 1, depth: 5, levels: 1, data: (0..4 * 3 * 5 * 8).map(|i| (i * 5 + 2) as u8).collect() };
+        assert_eq!((v.texel_bytes(), v.region(0, 0), v.region(0, 1)), (Some(8), Some((0, 4, 3)), None));
+        let mut imgs = gimg_images();
+        imgs.push(v.clone());
+        let m = write_gimg(&dir, 0, &imgs).unwrap();
+        assert_eq!(read_gimg(&dir, 0, &m).unwrap(), imgs);
+        let f = FrameMeta { flip: 1, display: None, holes: vec![], cpuw: None, cpuv: None, gimg: Some(m.clone()) };
+        let text = Meta { screen: "s".into(), exe: "e".into(), frames: vec![f] }.render();
+        assert!(text.contains("layers=1 depth=5 levels=1"), "{text}");
+        assert!(!text.lines().filter(|l| l.starts_with("gimg.0.0=") || l.starts_with("gimg.0.1=")).any(|l| l.contains("depth=")), "a 2D line has no depth: {text}");
+        let kv: HashMap<String, String> = text.lines().filter_map(|l| l.split_once('=')).map(|(k, v)| (k.to_string(), v.to_string())).collect();
+        assert_eq!(parse_gimg(0, &|k| kv.get(k).map(String::as_str)).unwrap(), Some(m));
+        // A byte count that is not whole slices of texels is refused.
+        let mut cut = v;
+        cut.data.pop();
+        assert_eq!(cut.texel_bytes(), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_gpu_image_texels_round_trip_and_a_cut_file_is_refused() {
+        let dir = scratch("gimg");
+        std::fs::create_dir_all(&dir).unwrap();
+        let imgs = gimg_images();
+        // The layout: level-major then layer, rows tightly packed, a level's size is max(1, w >> l) x max(1, h >> l).
+        let a = &imgs[0];
+        assert_eq!(a.texel_bytes(), Some(4));
+        assert_eq!(a.region(0, 0), Some((0, 4, 4)));
+        assert_eq!(a.region(0, 1), Some((64, 4, 4)));
+        assert_eq!(a.region(1, 0), Some((128, 2, 2)));
+        assert_eq!(a.region(1, 1), Some((144, 2, 2)));
+        assert_eq!((a.region(2, 0), a.region(0, 2)), (None, None));
+        let b = &imgs[1];
+        assert_eq!((b.texel_bytes(), b.region(1, 0), b.region(2, 0)), (Some(2), Some((30, 2, 1)), Some((34, 1, 1))), "the 5x3 chain is 5x3, 2x1, 1x1");
+        let m = write_gimg(&dir, 0, &imgs).unwrap();
+        assert_eq!((m.recs.len(), m.bytes, m.recs[1].offset), (2, 160 + 36, 160));
+        assert_eq!(std::fs::metadata(dir.join("gimg-0.bin")).unwrap().len(), 196);
+        // Never overwrites a save's file.
+        assert!(write_gimg(&dir, 0, &imgs).is_err());
+        assert_eq!(read_gimg(&dir, 0, &m).unwrap(), imgs);
+        // The meta text names the file, the count and the total, and one line per image; the reader follows it.
+        let f = |g| FrameMeta { flip: 1, display: None, holes: vec![], cpuw: None, cpuv: None, gimg: g };
+        let text = Meta { screen: "s".into(), exe: "e".into(), frames: vec![f(Some(m.clone())), f(None)] }.render();
+        assert!(text.contains("frame.0.gimg=gimg-0.bin images=2 bytes=196\n"), "{text}");
+        assert!(text.contains("gimg.0.1=base=400200000 vkformat=70 width=5 height=3 layers=1 levels=3 offset=160 bytes=36 fnv="), "{text}");
+        assert!(!text.contains("frame.1.gimg"), "{text}");
+        std::fs::write(dir.join("meta.txt"), &text).unwrap();
+        std::fs::write(dir.join("blocks.idx"), []).unwrap();
+        let r = SaveReader::open(&dir).unwrap();
+        assert_eq!(r.gpu_images(0).unwrap(), Some(imgs.clone()));
+        assert_eq!(r.gpu_images(1).unwrap(), None, "a frame with no gimg line has none");
+        // A save with no gimg line at all (every earlier save) has none.
+        std::fs::write(dir.join("meta.txt"), Meta { screen: "s".into(), exe: "e".into(), frames: vec![f(None)] }.render()).unwrap();
+        assert_eq!(SaveReader::open(&dir).unwrap().gpu_images(0).unwrap(), None);
+        // A cut file, a changed byte and a record outside the file are errors, never an empty or short image.
+        let path = dir.join("gimg-0.bin");
+        let whole = std::fs::read(&path).unwrap();
+        std::fs::write(&path, &whole[..whole.len() - 1]).unwrap();
+        assert!(read_gimg(&dir, 0, &m).unwrap_err().contains("meta.txt says"));
+        let mut flipped = whole.clone();
+        flipped[5] ^= 1;
+        std::fs::write(&path, &flipped).unwrap();
+        assert!(read_gimg(&dir, 0, &m).unwrap_err().contains("fnv"));
+        std::fs::write(&path, &whole).unwrap();
+        let mut far = m.clone();
+        far.recs[1].offset = 190;
+        assert!(read_gimg(&dir, 0, &far).unwrap_err().contains("outside"));
+        let mut odd = m.clone();
+        odd.recs[0].bytes = 159;
+        odd.recs[1].offset = 159;
+        odd.bytes = 195;
+        assert!(read_gimg(&dir, 0, &odd).is_err());
+        std::fs::remove_file(&path).unwrap();
+        assert!(read_gimg(&dir, 0, &m).is_err());
+        // Lines that do not agree are refused: a missing image line, an extra one, a total that does not add up.
+        let kv = |s: &str| -> HashMap<String, String> { s.lines().filter_map(|l| l.split_once('=')).map(|(k, v)| (k.to_string(), v.to_string())).collect() };
+        let ok = kv(&text);
+        let parse = |h: &HashMap<String, String>| parse_gimg(0, &|k| h.get(k).map(String::as_str));
+        assert_eq!(parse(&ok).unwrap(), Some(m.clone()));
+        let mut h = ok.clone();
+        h.remove("gimg.0.1");
+        assert!(parse(&h).is_err());
+        let mut h = ok.clone();
+        h.insert("gimg.0.2".into(), ok["gimg.0.1"].clone());
+        assert!(parse(&h).is_err());
+        let mut h = ok.clone();
+        h.insert("frame.0.gimg".into(), "gimg-0.bin images=2 bytes=197".into());
+        assert!(parse(&h).is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

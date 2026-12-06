@@ -249,6 +249,8 @@ impl World {
     /// Runs a CP op on `r`: finds its device place (a new frame-space block is mapped into the recorder), runs `op`,
     /// and notes the bytes as written only after `op` succeeded.
     fn cp_op(&mut self, r: GuestRange, op: impl FnOnce(&mut VkRecorder, BufRef) -> Result<(), &'static str>) -> Result<(), &'static str> {
+        // Whatever becomes of the write, a fill proven earlier no longer holds over it.
+        self.images.memory_written(r);
         let (b, added) = self.arena.cp_target(r)?;
         if let Some((buffer, base, len)) = added {
             self.rec.add_run(buffer, base, len);

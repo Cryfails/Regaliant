@@ -1,0 +1,359 @@
+//! A proof, once per program, that a dispatch fills a range of memory with one value its user data names.
+//!
+//! The proof is a dataflow over the decoded program (no program is named by its address, hash or instruction list):
+//! a straight-line program, every instruction of which has a rule below, whose only memory effect is one formatted
+//! buffer store through a descriptor held in unmodified user SGPRs, at the element index
+//! `(workgroup id X << log2(group size)) + thread id X`, storing components that are unmodified user SGPRs. Any
+//! instruction without a rule means there is no proof. The sources are the AMD RDNA2 ISA: user data SGPRs come first,
+//! then the workgroup id X when COMPUTE_PGM_RSRC2.tgid_x_en is set (initial SGPR state of a compute shader), VGPR0 is
+//! the thread id in the group, X dimension (initial wave state); `BUFFER_STORE_FORMAT_{x,xy,xyz,xyzw}` stores the
+//! components through the descriptor's format.
+//!
+//! [`dispatch_fill`] then checks one dispatch against the proved shape: the descriptor's words, the launch, and that
+//! the stored components are one 32-bit word. It answers the guest range every byte of which holds that word.
+
+use super::compute::GuestRange;
+use crate::gpu::desc::Vsharp;
+use rdna::{Enc, Ext, Inst};
+
+/// What the program does, in terms of user data (every index below is a user SGPR number).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FillShape {
+    /// The first of the four user SGPRs holding the buffer descriptor.
+    pub vsharp: u16,
+    /// Components the store writes (1 to 4), and the user SGPR each one is.
+    pub comps: u8,
+    pub data: [u16; 4],
+    /// The element index is `(workgroup id X << shift) + thread id X`; the workgroup id X is SGPR `sys`.
+    pub shift: u32,
+    pub sys: u16,
+}
+
+/// A value the program can be proved to hold.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Sym {
+    Unknown,
+    Const(u32),
+    /// The word user SGPR `n` held at the start.
+    User(u16),
+    /// A system SGPR after the user data (the workgroup id X when enabled).
+    Sys(u16),
+    /// The thread id in the group, X dimension.
+    Tid,
+    /// `(Sys(sys) << shift) + Tid`.
+    Lin { shift: u32, sys: u16 },
+}
+
+const NO_BRANCH: &str = "fill_proof_branch_or_unlisted_scalar_op";
+const UNLISTED: &str = "fill_proof_instruction_without_rule";
+const NO_STORE: &str = "fill_proof_no_store";
+const ONE_STORE: &str = "fill_proof_more_than_one_store";
+const STORE_FORM: &str = "fill_proof_store_form";
+const STORE_INDEX: &str = "fill_proof_index_not_linear_thread_id";
+const STORE_DATA: &str = "fill_proof_data_not_user_data";
+const STORE_DESC: &str = "fill_proof_descriptor_not_user_data";
+const MODIFIERS: &str = "fill_proof_instruction_modifiers";
+
+/// The proof for a decoded program run with `user_sgprs` words of user data.
+pub fn prove(insts: &[Inst], user_sgprs: u16) -> Result<FillShape, &'static str> {
+    let mut sgpr = vec![Sym::Unknown; 128];
+    for (n, s) in sgpr.iter_mut().enumerate().take(106) {
+        *s = if (n as u16) < user_sgprs { Sym::User(n as u16) } else { Sym::Sys(n as u16) };
+    }
+    let mut vgpr = vec![Sym::Unknown; 256];
+    vgpr[0] = Sym::Tid;
+    let value = |code: u16, i: &Inst, sgpr: &[Sym], vgpr: &[Sym]| -> Sym {
+        match code {
+            0..=105 => sgpr[code as usize],
+            128..=192 => Sym::Const((code - 128) as u32),
+            193..=208 => Sym::Const((-((code - 192) as i32)) as u32),
+            rdna::OP_LITERAL => i.lit.map_or(Sym::Unknown, Sym::Const),
+            c if c >= rdna::OP_VGPR0 => vgpr[(c - rdna::OP_VGPR0) as usize],
+            _ => Sym::Unknown,
+        }
+    };
+    let mut shape: Option<FillShape> = None;
+    let mut ended = false;
+    for i in insts {
+        if ended {
+            return Err(NO_BRANCH);
+        }
+        let name = i.name().ok_or(UNLISTED)?;
+        match (i.enc, name) {
+            (Enc::Sopp, "s_endpgm") => ended = true,
+            (Enc::Sopp, "s_nop" | "s_waitcnt") | (Enc::Sopk, "s_waitcnt_vscnt" | "s_waitcnt_vmcnt") => {}
+            (Enc::Sopp, _) => return Err(NO_BRANCH),
+            (Enc::Vop1, "v_mov_b32") => {
+                if i.ext != Ext::None {
+                    return Err(MODIFIERS);
+                }
+                let v = value(i.src(0), i, &sgpr, &vgpr);
+                vgpr[i.vdst() as usize] = v;
+            }
+            (Enc::Vop3, "v_lshl_add_u32") => {
+                if i.vop3_abs() != 0 || i.vop3_neg() != 0 || i.vop3_clamp() || i.vop3_omod() != 0 || i.vop3_opsel() != 0 {
+                    return Err(MODIFIERS);
+                }
+                let (a, b, c) = (value(i.src(0), i, &sgpr, &vgpr), value(i.src(1), i, &sgpr, &vgpr), value(i.src(2), i, &sgpr, &vgpr));
+                vgpr[i.vdst() as usize] = match (a, b, c) {
+                    (Sym::Sys(sys), Sym::Const(k), Sym::Tid) if k < 32 => Sym::Lin { shift: k, sys },
+                    _ => Sym::Unknown,
+                };
+            }
+            (Enc::Mubuf, n) if n.starts_with("buffer_store_format_") => {
+                if shape.is_some() {
+                    return Err(ONE_STORE);
+                }
+                let comps = match &n["buffer_store_format_".len()..] {
+                    "x" => 1u16,
+                    "xy" => 2,
+                    "xyz" => 3,
+                    "xyzw" => 4,
+                    _ => return Err(STORE_FORM),
+                };
+                if !i.buf_idxen() || i.buf_offen() || i.buf_offset() != 0 || !matches!(i.buf_soffset(), 128 | rdna::OP_NULL) {
+                    return Err(STORE_FORM);
+                }
+                let (sys, shift) = match vgpr[i.buf_vaddr() as usize] {
+                    Sym::Lin { shift, sys } => (sys, shift),
+                    _ => return Err(STORE_INDEX),
+                };
+                let mut data = [0u16; 4];
+                for (k, d) in data.iter_mut().enumerate().take(comps as usize) {
+                    match vgpr[(i.vdst() as usize + k).min(255)] {
+                        Sym::User(n) => *d = n,
+                        _ => return Err(STORE_DATA),
+                    }
+                }
+                let vsharp = i.buf_srsrc();
+                if (0..4).any(|k| sgpr[vsharp as usize + k] != Sym::User(vsharp + k as u16)) {
+                    return Err(STORE_DESC);
+                }
+                shape = Some(FillShape { vsharp, comps: comps as u8, data, shift, sys });
+            }
+            _ => return Err(UNLISTED),
+        }
+    }
+    if !ended {
+        return Err(NO_BRANCH);
+    }
+    shape.ok_or(NO_STORE)
+}
+
+/// The words a fill dispatch stores, from one dispatch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Filled {
+    /// Every byte of the range holds this word's bytes (`word` repeated).
+    pub range: GuestRange,
+    pub word: u32,
+}
+
+/// The dispatch's refusal names, one each.
+pub mod why {
+    pub const USER_SHORT: &str = "fill_user_data_short";
+    pub const FORMAT: &str = "fill_format_not_32_bit_components";
+    pub const SWIZZLE: &str = "fill_descriptor_swizzled_components";
+    pub const ADDRESSING: &str = "fill_descriptor_thread_id_or_swizzled_addressing";
+    pub const UNCHECKED: &str = "fill_descriptor_indices_not_checked";
+    pub const STRIDE: &str = "fill_components_do_not_fill_stride";
+    pub const LAUNCH: &str = "fill_launch_not_one_dimensional_whole_groups";
+    pub const GROUP_SIZE: &str = "fill_group_size_not_the_index_shift";
+    pub const WORKGROUP_ID: &str = "fill_workgroup_id_register_differs";
+    pub const COMPONENTS: &str = "fill_stored_components_differ";
+    pub const FLOAT_WORD: &str = "fill_float_word_unproven";
+    pub const EMPTY: &str = "fill_empty";
+}
+
+/// The range one dispatch of a proved program fills. `user`: the dispatch's user data; `rsrc2`: its
+/// COMPUTE_PGM_RSRC2; `groups` and `local`: the launch; `whole_groups`: the thread count the launch asked for is a
+/// whole number of groups (no partial group) and no start offset was set.
+pub fn dispatch_fill(shape: &FillShape, user: &[u32], rsrc2: u32, groups: [u32; 3], local: [u32; 3], whole_groups: bool) -> Result<Filled, &'static str> {
+    let at = shape.vsharp as usize;
+    if user.len() < at + 4 || shape.data[..shape.comps as usize].iter().any(|&k| k as usize >= user.len()) {
+        return Err(why::USER_SHORT);
+    }
+    let d = Vsharp::decode(&user[at..at + 4]);
+    // The format's components must all be 32 bits wide: the stored dwords are the stored words (RDNA2 ISA, typed buffer
+    // stores convert per the descriptor's format; a 32-bit integer or float component converts to itself).
+    let f = rdna::format::gfx10(d.format as u16).ok_or(why::FORMAT)?;
+    let n = f.components() as u32;
+    if n == 0 || f.bits.iter().take(n as usize).any(|&b| b != 32) {
+        return Err(why::FORMAT);
+    }
+    // Identity destination selects (x, y, z, w = 4, 5, 6, 7).
+    if d.dst_sel != 0xFAC {
+        return Err(why::SWIZZLE);
+    }
+    if d.add_tid || d.raw[1] >> 30 != 0 {
+        return Err(why::ADDRESSING);
+    }
+    if d.oob_select > 1 {
+        return Err(why::UNCHECKED);
+    }
+    if d.stride != 4 * n || (shape.comps as u32) < n {
+        return Err(why::STRIDE);
+    }
+    let lx = local[0].max(1);
+    if !whole_groups || groups[1] > 1 || groups[2] > 1 || local[1] > 1 || local[2] > 1 || !lx.is_power_of_two() {
+        return Err(why::LAUNCH);
+    }
+    if lx.trailing_zeros() != shape.shift {
+        return Err(why::GROUP_SIZE);
+    }
+    // The workgroup id X follows the user SGPRs (COMPUTE_PGM_RSRC2.tgid_x_en, bit 7).
+    if rsrc2 & (1 << 7) == 0 || ((rsrc2 >> 1) & 0x1F) as u16 != shape.sys {
+        return Err(why::WORKGROUP_ID);
+    }
+    let word = user[shape.data[0] as usize];
+    if shape.data[..n as usize].iter().any(|&k| user[k as usize] != word) {
+        return Err(why::COMPONENTS);
+    }
+    // A float component passes through as its bits only for zero (+0.0 under any conversion); another word is not proven.
+    if matches!(f.num, rdna::format::Num::Float) && word != 0 {
+        return Err(why::FLOAT_WORD);
+    }
+    let threads = groups[0] as u64 * lx as u64;
+    let elements = threads.min(d.num_records as u64);
+    if elements == 0 {
+        return Err(why::EMPTY);
+    }
+    Ok(Filled { range: GuestRange { base: d.base, len: elements * d.stride as u64 }, word })
+}
+
+/// The byte every byte of `word` is, if they are all one value.
+pub fn uniform_byte(word: u32) -> Option<u8> {
+    let b = (word & 0xFF) as u8;
+    (word == u32::from_ne_bytes([b; 4])).then_some(b)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rdna::tables::*;
+
+    fn op(t: &[(u16, &str)], n: &str) -> u32 {
+        t.iter().find(|(_, x)| x.split('/').next() == Some(n)).unwrap().0 as u32
+    }
+
+    fn vop1_mov(vdst: u32, src: u32) -> Vec<u32> {
+        vec![0x7E00_0000 | (vdst << 17) | (op(VOP1, "v_mov_b32") << 9) | src]
+    }
+
+    /// v_lshl_add_u32 vdst, src0, src1, src2 (VOP3).
+    fn lshl_add(vdst: u32, a: u32, b: u32, c: u32) -> Vec<u32> {
+        vec![0xD400_0000 | (op(VOP3, "v_lshl_add_u32") << 16) | vdst, a | (b << 9) | (c << 18)]
+    }
+
+    fn store(name: &str, vaddr: u32, vdata: u32, srsrc: u32) -> Vec<u32> {
+        vec![(0x38 << 26) | (op(MUBUF, name) << 18) | (1 << 13), vaddr | (vdata << 8) | ((srsrc / 4) << 16) | (0x80 << 24)]
+    }
+
+    const ENDPGM: u32 = 0xBF81_0000;
+
+    /// The kernel shape: index v4 = (s8 << 6) + v0; v0..v3 = s4..s7; store v[0:3] at v4 through s[0:3]; end.
+    fn kernel(shift: u32) -> Vec<u32> {
+        let mut w = lshl_add(4, 8, 128 + shift, 256);
+        for k in 0..4 {
+            w.extend(vop1_mov(k, 4 + k));
+        }
+        w.extend(store("buffer_store_format_xyzw", 4, 0, 0));
+        w.push(ENDPGM);
+        w
+    }
+
+    fn insts(w: &[u32]) -> Vec<Inst> {
+        rdna::decode_program(w).unwrap()
+    }
+
+    const RSRC2: u32 = (8 << 1) | (1 << 7);
+
+    /// A V# of 32_32_32_32_UINT (format 75), stride 16, 1024 records, identity selects, index checked.
+    fn vsharp(base: u64) -> [u32; 4] {
+        [base as u32, ((base >> 32) as u32 & 0xFFFF) | (16 << 16), 1024, 0xFAC | (75 << 12) | (1 << 28)]
+    }
+
+    fn user(v: [u32; 4], word: [u32; 4]) -> Vec<u32> {
+        let mut u = v.to_vec();
+        u.extend(word);
+        u
+    }
+
+    #[test]
+    fn the_proof_accepts_the_kernel_shape_built_here() {
+        let s = prove(&insts(&kernel(6)), 8).unwrap();
+        assert_eq!(s, FillShape { vsharp: 0, comps: 4, data: [4, 5, 6, 7], shift: 6, sys: 8 });
+        // 16 groups of 64 threads over 1024 records: the whole range.
+        let u = user(vsharp(0x10_0000_0000), [0; 4]);
+        let f = dispatch_fill(&s, &u, RSRC2, [16, 1, 1], [64, 1, 1], true).unwrap();
+        assert_eq!((f.range, f.word), (GuestRange { base: 0x10_0000_0000, len: 16 * 1024 }, 0));
+        // 0xFFFFFFFF into a UINT format; fewer threads than records fill fewer elements.
+        let u = user(vsharp(0x10_0000_0000), [u32::MAX; 4]);
+        let f = dispatch_fill(&s, &u, RSRC2, [4, 1, 1], [64, 1, 1], true).unwrap();
+        assert_eq!((f.range.len, f.word, uniform_byte(f.word)), (256 * 16, u32::MAX, Some(0xFF)));
+        assert_eq!(uniform_byte(0x0101_0100), None);
+    }
+
+    #[test]
+    fn the_proof_rejects_a_store_offset_a_lane_dependent_value_and_other_programs() {
+        // A store offset.
+        let mut w = lshl_add(4, 8, 128 + 6, 256);
+        for k in 0..4 {
+            w.extend(vop1_mov(k, 4 + k));
+        }
+        let mut st = store("buffer_store_format_xyzw", 4, 0, 0);
+        st[0] |= 16;
+        w.extend(st);
+        w.push(ENDPGM);
+        assert_eq!(prove(&insts(&w), 8).unwrap_err(), STORE_FORM);
+        // A lane-dependent value: component y is the thread id (v0 is never overwritten for it).
+        let mut w = lshl_add(4, 8, 128 + 6, 256);
+        w.extend(vop1_mov(1, 256));
+        w.extend(vop1_mov(2, 6));
+        w.extend(vop1_mov(3, 7));
+        w.extend(vop1_mov(0, 4));
+        let mut w2 = w.clone();
+        w2.extend(store("buffer_store_format_xyzw", 4, 0, 0));
+        w2.push(ENDPGM);
+        assert_eq!(prove(&insts(&w2), 8).unwrap_err(), STORE_DATA);
+        // An index that is the thread id alone; a program with a branch; one with no store.
+        let mut w = vop1_mov(4, 256);
+        for k in 0..4 {
+            w.extend(vop1_mov(k, 4 + k));
+        }
+        w.extend(store("buffer_store_format_xyzw", 4, 0, 0));
+        w.push(ENDPGM);
+        assert_eq!(prove(&insts(&w), 8).unwrap_err(), STORE_INDEX);
+        assert_eq!(prove(&insts(&[ENDPGM]), 8).unwrap_err(), NO_STORE);
+        let mut w = kernel(6);
+        w.insert(0, 0xBF82_0000);
+        assert_eq!(prove(&insts(&w), 8).unwrap_err(), NO_BRANCH);
+    }
+
+    #[test]
+    fn a_dispatch_that_is_not_a_whole_fill_is_refused_by_name() {
+        let s = prove(&insts(&kernel(6)), 8).unwrap();
+        let u = user(vsharp(0x10_0000_0000), [0; 4]);
+        let go = |u: &[u32], rsrc2: u32, g: [u32; 3], l: [u32; 3], whole: bool| dispatch_fill(&s, u, rsrc2, g, l, whole).unwrap_err();
+        assert_eq!(go(&u, RSRC2, [16, 1, 1], [64, 1, 1], false), why::LAUNCH);
+        assert_eq!(go(&u, RSRC2, [16, 2, 1], [64, 1, 1], true), why::LAUNCH);
+        assert_eq!(go(&u, RSRC2, [16, 1, 1], [32, 1, 1], true), why::GROUP_SIZE);
+        assert_eq!(go(&u, (7 << 1) | (1 << 7), [16, 1, 1], [64, 1, 1], true), why::WORKGROUP_ID);
+        let mut v = u.clone();
+        v[5] = 1;
+        assert_eq!(go(&v, RSRC2, [16, 1, 1], [64, 1, 1], true), why::COMPONENTS);
+        let mut v = u.clone();
+        v[3] = (v[3] & !0xFFF) | 0xFAB;
+        assert_eq!(go(&v, RSRC2, [16, 1, 1], [64, 1, 1], true), why::SWIZZLE);
+        let mut v = u.clone();
+        v[1] = (v[1] & 0xFFFF) | (8 << 16);
+        assert_eq!(go(&v, RSRC2, [16, 1, 1], [64, 1, 1], true), why::STRIDE);
+        // A float format stores only zero as proven bits.
+        let mut v = u.clone();
+        v[3] = 0xFAC | (77 << 12) | (1 << 28);
+        assert!(dispatch_fill(&s, &v, RSRC2, [16, 1, 1], [64, 1, 1], true).is_ok());
+        for k in 4..8 {
+            v[k] = u32::MAX;
+        }
+        assert_eq!(go(&v, RSRC2, [16, 1, 1], [64, 1, 1], true), why::FLOAT_WORD);
+    }
+}

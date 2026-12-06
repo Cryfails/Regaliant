@@ -128,6 +128,45 @@ fn color_target_from_cb_registers() {
 }
 
 #[test]
+fn colour_target_refuses_endian_and_unproven_srgb_formats() {
+    let mut r = Regs::new();
+    let slot = 1u32;
+    set(&mut r, 0x28C60 + 0x3C * slot, 0x10bf_9000);
+    set(&mut r, 0x28EC0 + 4 * slot, (63 << 14) | 31);
+    set(&mut r, 0x28EE0 + 4 * slot, 27 << 14);
+    let info = 0x28C70 + 0x3C * slot;
+    // ENDIAN 2 is refused whatever the format; ENDIAN 0 is as before.
+    set(&mut r, info, (10 << 2) | (6 << 8) | 2);
+    assert_eq!(color_target_spec(&r, slot).unwrap_err(), name::TARGET_ENDIAN);
+    set(&mut r, info, (10 << 2) | (6 << 8));
+    assert_eq!(color_target_spec(&r, slot).unwrap().format, vk::Format::R8G8B8A8_SRGB);
+    // SRGB number type on the 8 and 8_8 formats is refused; on 8_8_8_8 it is not.
+    for fmt in [1u32, 3] {
+        set(&mut r, info, (fmt << 2) | (6 << 8));
+        assert_eq!(color_target_spec(&r, slot).unwrap_err(), name::TARGET_FORMAT, "format {fmt}");
+    }
+    // The same formats with another number type are as before.
+    set(&mut r, info, (1 << 2) | (4 << 8));
+    assert_eq!(color_target_spec(&r, slot).unwrap().format, vk::Format::R8_UINT);
+}
+
+#[test]
+fn depth_target_with_stencil_needs_the_float_z_format() {
+    let mut r = Regs::new();
+    set(&mut r, 0x28048, 0x10d2_9600);
+    set(&mut r, 0x2801C, 1919 | (1079 << 16));
+    set(&mut r, 0x28044, 1);
+    // Z_32_FLOAT (3) with stencil is D32S8; Z_16 (1) with stencil is refused.
+    set(&mut r, 0x28040, 0x183);
+    assert_eq!(depth_target_spec(&r).unwrap().format, vk::Format::D32_SFLOAT_S8_UINT);
+    set(&mut r, 0x28040, 0x181);
+    assert_eq!(depth_target_spec(&r).unwrap_err(), name::TARGET_ZS_FORMAT);
+    // Without stencil, Z_16 is still D16.
+    set(&mut r, 0x28044, 0);
+    assert_eq!(depth_target_spec(&r).unwrap().format, vk::Format::D16_UNORM);
+}
+
+#[test]
 fn colour_slots_on_one_array_share_its_layers() {
     // The title's G3: slots 1 to 3 are slices 1, 2, 3 of one R32_UINT surface (CB_COLORn_VIEW = start | max << 13).
     let mut r = Regs::new();
@@ -1174,4 +1213,107 @@ fn unproven_contents_are_named_by_what_is_known_of_the_surface() {
     assert_eq!(n(false, false, true, true, false), Some(hole::READ_BEFORE_WRITE));
     assert_eq!(n(false, false, false, true, false), Some(hole::IMAGE_CONTENTS_UNPROVEN));
     assert_eq!(n(false, false, false, false, true), Some(name::CARRY_INCOMPLETE));
+}
+
+#[test]
+fn a_fill_byte_means_one_exact_clear_value_or_a_named_refusal() {
+    let f = |fmt: vk::Format, b: u8| fill_clear_value(fmt, b);
+    // 0x00 is zero in every colour format.
+    for fmt in [vk::Format::R8G8B8A8_UNORM, vk::Format::R16G16B16A16_SFLOAT, vk::Format::R8_SNORM, vk::Format::R32_UINT, vk::Format::R32_SINT, vk::Format::B10G11R11_UFLOAT_PACK32, vk::Format::R8G8B8A8_SRGB] {
+        assert!(f(fmt, 0).is_ok(), "{fmt:?}");
+    }
+    unsafe {
+        // 0xFF: 1.0 in UNORM and SRGB, the component maximum in UINT, -1 in SINT.
+        assert_eq!(f(vk::Format::R8G8B8A8_UNORM, 0xFF).unwrap().float32, [1.0; 4]);
+        assert_eq!(f(vk::Format::R8G8B8A8_SRGB, 0xFF).unwrap().float32, [1.0; 4]);
+        assert_eq!(f(vk::Format::R8_UINT, 0xFF).unwrap().uint32, [255; 4]);
+        assert_eq!(f(vk::Format::R16G16_UINT, 0xFF).unwrap().uint32, [65535; 4]);
+        assert_eq!(f(vk::Format::R32_UINT, 0xFF).unwrap().uint32, [u32::MAX; 4]);
+        assert_eq!(f(vk::Format::A2B10G10R10_UINT_PACK32, 0xFF).unwrap().uint32, [1023, 1023, 1023, 3]);
+        assert_eq!(f(vk::Format::R16_SINT, 0xFF).unwrap().int32, [-1; 4]);
+    }
+    // FLOAT and SNORM with 0xFF have no exact value; another byte is unproven; depth is not modelled.
+    for fmt in [vk::Format::R16G16B16A16_SFLOAT, vk::Format::R32_SFLOAT, vk::Format::B10G11R11_UFLOAT_PACK32, vk::Format::R8G8B8A8_SNORM] {
+        assert_eq!(f(fmt, 0xFF).err().unwrap(), name::FILL_CLEAR_INEXACT, "{fmt:?}");
+    }
+    assert_eq!(f(vk::Format::R8G8B8A8_UNORM, 0x3F).err().unwrap(), name::FILL_VALUE_UNPROVEN);
+    assert_eq!(f(vk::Format::D32_SFLOAT, 0).err().unwrap(), name::FILL_FORMAT);
+}
+
+#[test]
+fn a_fill_covers_a_surface_only_over_its_whole_footprint_and_a_later_write_cuts_it() {
+    // A 64x32 RGBA8 surface in 64 KiB S (one block): its footprint is the extent the layout gives.
+    let desc = SurfaceDesc { sw_mode: 9, format: 56, width: 64, height: 32, levels: 1, slices: 1, linear_pitch: None };
+    let size = extent_bytes(&desc).unwrap();
+    assert_eq!(size, 64 * 1024);
+    let base = 0x10_d098_0000u64;
+    let mut s = NativeImages::new();
+    s.fills_add(base, base + size, 0);
+    assert_eq!(s.fill_over(base, base + size), Some(0));
+    // One 64 KiB block short of the footprint covers nothing of it.
+    let mut short = NativeImages::new();
+    short.fills_add(base, base + size - 64 * 1024, 0);
+    assert_eq!(short.fill_over(base, base + size), None);
+    // Different bytes side by side do not make one fill; equal bytes do.
+    let mut two = NativeImages::new();
+    two.fills_add(base, base + size / 2, 0);
+    two.fills_add(base + size / 2, base + size, 0xFF);
+    assert_eq!(two.fill_over(base, base + size), None);
+    two.fills_add(base + size / 2, base + size, 0);
+    assert_eq!(two.fill_over(base, base + size), Some(0));
+    // A recorded write inside the range cuts it; a write elsewhere changes nothing.
+    ImageStore::memory_written(&mut two, GuestRange { base: base + 4096, len: 4 });
+    assert_eq!(two.fill_over(base, base + size), None);
+    assert_eq!(two.fill_over(base, base + 4096), Some(0));
+    assert_eq!(two.fill_over(base + 8192, base + size), Some(0));
+    let mut far = NativeImages::new();
+    far.fills_add(base, base + size, 0);
+    ImageStore::memory_written(&mut far, GuestRange { base: base + 2 * size, len: 64 });
+    assert_eq!(far.fill_over(base, base + size), Some(0));
+    // A later fill over part of an earlier one with another byte wins there.
+    far.fills_add(base, base + 4096, 0xFF);
+    assert_eq!((far.fill_over(base, base + 4096), far.fill_over(base + 4096, base + size)), (Some(0xFF), Some(0)));
+}
+
+#[test]
+fn a_targets_metadata_is_read_from_the_registers_the_game_sets() {
+    // The title's 4K RGBA16F colour target (slot 1: swizzle 27, DCC, DCC_PIPE_ALIGNED) and its HTILE-enabled 1024x512
+    // depth target (DB_Z_INFO 0xa0000183, DB_HTILE_SURFACE.PIPE_ALIGNED): the sizes the game's own fills have.
+    let mut r = Regs::new();
+    let slot = 1u32;
+    set(&mut r, 0x28C60 + 0x3C * slot, 0x10bf_9000_00u64.wrapping_shr(8) as u32);
+    set(&mut r, 0x28C70 + 0x3C * slot, (12 << 2) | (7 << 8) | (1 << 28));
+    set(&mut r, 0x28EC0 + 4 * slot, (3839 << 14) | 2159);
+    set(&mut r, 0x28EE0 + 4 * slot, (27 << 14) | (1 << 24) | (1 << 30));
+    set(&mut r, 0x28C94 + 0x3C * slot, 0x10ea_7f80_00u64.wrapping_shr(8) as u32);
+    set(&mut r, 0x28C8C + 0x3C * slot, 0x1234);
+    let t = color_target_spec(&r, slot).unwrap();
+    let m = dcc_bind(&r, slot, &t);
+    assert_eq!((m.base, m.size), (0x10ea7f8000, Ok(0x48000)));
+    assert!(matches!(m.kind, MetaKind::Dcc { comp_swap: 0, words: [0x1234, 0], shared: false }));
+    // A second slot on the same DCC with another image: the clear's image is not known.
+    set(&mut r, 0x28C60, 0x10c1_2500_00u64.wrapping_shr(8) as u32);
+    set(&mut r, 0x28C70, (12 << 2) | (7 << 8) | (1 << 28));
+    set(&mut r, 0x28C94, 0x10ea_7f80_00u64.wrapping_shr(8) as u32);
+    assert!(matches!(dcc_bind(&r, slot, &t).kind, MetaKind::Dcc { shared: true, .. }));
+    // Without the pipe alignment bit the size is not proven.
+    set(&mut r, 0x28EE0 + 4 * slot, (27 << 14) | (1 << 24));
+    assert_eq!(dcc_bind(&r, slot, &t).size, Err(metaclear::name::EXTENT_UNPROVEN));
+
+    let mut r = Regs::new();
+    set(&mut r, 0x28048, 0x1102_5900);
+    set(&mut r, 0x2801C, 1023 | (511 << 16));
+    set(&mut r, 0x28040, 0xa000_0183);
+    set(&mut r, 0x28014, 0x1102_7900);
+    set(&mut r, 0x28ABC, 1 << 18);
+    set(&mut r, 0x2802C, 0.5f32.to_bits());
+    set(&mut r, 0x28028, 0x77);
+    set(&mut r, 0x28044, 1 << 29);
+    let t = depth_target_spec(&r).unwrap();
+    assert!(t.compressed);
+    let m = htile_bind(&r, &t);
+    assert_eq!((m.base, m.size), (0x1102790000, Ok(0x8000)));
+    assert!(matches!(m.kind, MetaKind::Htile { depth_bits: 0x3F00_0000, stencil_clear: 0x77, tile_stencil_disabled: true }));
+    set(&mut r, 0x28ABC, 0);
+    assert_eq!(htile_bind(&r, &t).size, Err(metaclear::name::EXTENT_UNPROVEN));
 }

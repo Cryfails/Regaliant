@@ -50,6 +50,7 @@ use super::issue::taint;
 use super::issue::seam::{Area, BufRef, Ctx, DrawConsumer, GfxStage, GraphicsKey, GraphicsProgram, Hole, ImageUses, Surface, Use, hole};
 use super::reader::CommandCtx;
 use super::regs::{Regs, Space};
+use super::resolve::{self, GpuRes, Job};
 use super::targets::{self, ColorSelect, PassViews, Targets};
 use std::collections::BTreeSet;
 use crate::gpu::native_pass::direct::device::Capabilities;
@@ -232,6 +233,10 @@ pub struct StageIo {
     pub reads: Vec<(u64, u64)>,
     /// The SGPR data block (user data, resolved loads, resource info blocks) as prepared.
     pub sgpr_data: Vec<u32>,
+    /// Device copies into this stage's SGPR block for scalar words that the CPU cannot read.
+    pub gpu_loads: Vec<Job>,
+    /// The resources whose descriptor words a shader of the frame wrote: the device resolves them into the stage's bind block.
+    pub gpu_res: Vec<GpuRes>,
     /// Dword offset of the resource info blocks in `sgpr_data`.
     pub res_info: usize,
     /// The stage reads its SGPR data offset from the push constants at this byte offset.
@@ -270,6 +275,8 @@ impl StageIo {
             read: tr.plan.resources.iter().map(|r| r.read).collect(),
             reads,
             sgpr_data,
+            gpu_loads: Vec::new(),
+            gpu_res: Vec::new(),
             res_info: d.res_info as usize,
             sgpr_pc: tr.out.sgpr_pc,
             hw_bounds: tr.spec.hw_bounds,
@@ -398,6 +405,8 @@ pub struct StageMem<'a> {
     pub images: &'a dyn super::issue::seam::ImageStore,
     /// The frame's number of the submission the draw is in (`Arena::submission`): the page versions it sees. None: no numbering.
     pub sub: Option<u32>,
+    /// The shader store: the pairs a stage whose image descriptors a shader of the frame wrote takes its specs from (None: none).
+    pub shaders: Option<&'a dyn super::issue::seam::ShaderStore>,
 }
 
 /// One resource a stage's code stores to, as its plan names it: the descriptor words are still to be read (by the
@@ -459,6 +468,12 @@ pub trait DrawDevice {
     fn min_uniform_alignment(&self) -> u64;
     /// A host-written block of dwords the draw reads (SGPR data). Never reused within the frame.
     fn upload(&mut self, words: &[u32], align: u64) -> Result<BufRef, &'static str>;
+    fn upload_resolved(&mut self, _cb: vk::CommandBuffer, _words: &[u32], _align: u64) -> Result<BufRef, &'static str> {
+        Err(resolve::refusal::RESOLVER_UNAVAILABLE)
+    }
+    fn resolve_loads(&mut self, _cb: vk::CommandBuffer, _jobs: &[Job], _at: &At, _ring: u64, _runs: &super::issue::arena::DeviceRuns, _uses: bool) -> Result<(), &'static str> {
+        Err(resolve::refusal::RESOLVER_UNAVAILABLE)
+    }
     fn begin_rendering(&mut self, cb: vk::CommandBuffer, views: &PassViews);
     fn end_rendering(&mut self, cb: vk::CommandBuffer);
     /// The state commands from `old` to `new`.
@@ -520,6 +535,10 @@ pub struct VkDraw {
     ring: vk::Buffer,
     mapped: *mut u8,
     used: u64,
+    /// Device-local SGPR data that the resolver will complete. The ordinary mapped ring is used for CPU data.
+    resolved: Option<(vk::Buffer, vk::DeviceMemory)>,
+    resolved_used: u64,
+    resolver: resolve::Resolver,
     /// The loop watchdog's buffer (`WATCHDOG_SLOTS` slots), made at the first draw that has a loop.
     #[cfg(feature = "loop-watchdog")]
     watchdog: Option<vk::Buffer>,
@@ -532,7 +551,19 @@ impl VkDraw {
             return Err("the shader-object device is not up (direct::device::enable_tool before vk::init)".into());
         }
         let (ring, _mem, mapped) = c.host_buffer(RING_BYTES, vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::UNIFORM_BUFFER)?;
-        Ok(VkDraw { ring, mapped, used: 0, #[cfg(feature = "loop-watchdog")] watchdog: None })
+        Ok(VkDraw { ring, mapped, used: 0, resolved: None, resolved_used: 0, resolver: resolve::Resolver::new(), #[cfg(feature = "loop-watchdog")] watchdog: None })
+    }
+}
+
+impl Drop for VkDraw {
+    fn drop(&mut self) {
+        if let Some((buffer, memory)) = self.resolved.take() {
+            let c = crate::gpu::vk::ctx();
+            unsafe {
+                c.device.destroy_buffer(buffer, None);
+                c.device.free_memory(memory, None);
+            }
+        }
     }
 }
 
@@ -589,6 +620,41 @@ impl DrawDevice for VkDraw {
         Ok(at)
     }
 
+    fn upload_resolved(&mut self, cb: vk::CommandBuffer, words: &[u32], align: u64) -> Result<BufRef, &'static str> {
+        let len = std::mem::size_of_val(words) as u64;
+        let offset = self.resolved_used.next_multiple_of(align.max(16));
+        let end = offset + len.next_multiple_of(16);
+        // Vulkan, vkCmdUpdateBuffer: "This command must only be called outside of a render pass instance."
+        // VUIDs 00034, 00036–00038 and arraylength require TRANSFER_DST, dword alignment and 1–65536 bytes.
+        if end > RING_BYTES || len == 0 || len > 65536 {
+            return Err(refusal::SGPR_RING_FULL);
+        }
+        let c = crate::gpu::vk::ctx();
+        let buffer = if let Some((buffer, _)) = self.resolved {
+            buffer
+        } else {
+            let usage = vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::UNIFORM_BUFFER | vk::BufferUsageFlags::TRANSFER_DST;
+            let (buffer, memory, address) = c.device_buffer_addressed(RING_BYTES, usage).map_err(|_| refusal::SGPR_RING_FULL)?;
+            if address == 0 {
+                unsafe {
+                    c.device.destroy_buffer(buffer, None);
+                    c.device.free_memory(memory, None);
+                }
+                return Err(resolve::refusal::RESOLVER_UNAVAILABLE);
+            }
+            self.resolved = Some((buffer, memory));
+            buffer
+        };
+        let bytes = unsafe { std::slice::from_raw_parts(words.as_ptr().cast::<u8>(), len as usize) };
+        unsafe { c.device.cmd_update_buffer(cb, buffer, offset, bytes) };
+        self.resolved_used = end;
+        Ok(BufRef { buffer, offset, len })
+    }
+
+    fn resolve_loads(&mut self, cb: vk::CommandBuffer, jobs: &[Job], at: &At, ring: u64, runs: &super::issue::arena::DeviceRuns, uses: bool) -> Result<(), &'static str> {
+        self.resolver.record(cb, jobs, at.seq as u32, at.queue, ring, runs, uses)
+    }
+
     fn reserve(&mut self, dwords: usize, align: u64) -> Result<BufRef, &'static str> {
         let at = self.used.next_multiple_of(align.max(16));
         let bytes = 4 * dwords as u64;
@@ -606,6 +672,8 @@ impl DrawDevice for VkDraw {
 
     fn begin_frame(&mut self) {
         self.used = 0;
+        self.resolved_used = 0;
+        self.resolver.reset();
     }
 
     fn begin_rendering(&mut self, cb: vk::CommandBuffer, views: &PassViews) {
@@ -872,10 +940,18 @@ impl StageIo {
         Ok(out)
     }
 
+    /// `items` without the images and samplers the device resolves (`gpu_res`): the CPU has no resource to bind for them.
+    pub fn cpu_items(&self, mut items: Vec<Item>) -> Vec<Item> {
+        if !self.gpu_res.is_empty() {
+            items.retain(|i| !matches!(*i, Item::Image { res, .. } | Item::Sampler { res, .. } if self.gpu_res.iter().any(|g| g.res == res)));
+        }
+        items
+    }
+
     /// The buffer a resource names: guest range, stride and the structured-range limit of its info block.
     fn buffer(&self, res: usize) -> Result<(GuestRange, u32, u32), &'static str> {
         let (base, size, stride, limit, unbounded) = match self.resources.get(res) {
-            Some(Resolved::Buffer(v)) => (v.base, v.byte_size(), v.stride, v.index_limit(), refusal::BUFFER_UNBOUNDED),
+            Some(Resolved::Buffer(v)) => (v.base, v.isa_bytes(), v.stride, v.index_limit(), refusal::BUFFER_UNBOUNDED),
             Some(Resolved::Global(base, n)) => (*base, *n, 0, u32::MAX, refusal::BUFFER_UNBOUNDED_GLOBAL),
             _ => return Err(refusal::BINDING_MISMATCH),
         };
@@ -1080,6 +1156,7 @@ enum UseKey {
 /// One open rendering instance and what its draws have declared and resolved.
 struct Group {
     cb: vk::CommandBuffer,
+    rendering: bool,
     targets: Targets,
     colors: Vec<Option<Surface>>,
     depth: Option<Surface>,
@@ -1456,7 +1533,7 @@ fn note_stage_writes(io: &StageIo, cx: &mut Ctx<'_>, unknown: &mut Option<&'stat
             continue;
         }
         match io.resources.get(res) {
-            Some(Resolved::Buffer(v)) => match v.byte_size() {
+            Some(Resolved::Buffer(v)) => match v.isa_bytes() {
                 Some(0) => {}
                 Some(n) => cx.unrun.note(GuestRange { base: v.base, len: n }),
                 None => { unknown.get_or_insert("stage_store_buffer_unbounded"); },
@@ -1588,7 +1665,9 @@ impl DrawLane {
 
     fn end_group(&mut self) {
         if let Some(g) = self.group.take() {
-            self.dev.end_rendering(g.cb);
+            if g.rendering {
+                self.dev.end_rendering(g.cb);
+            }
         }
     }
 
@@ -1604,7 +1683,7 @@ impl DrawLane {
         let pair = match prepared {
             Some(p) => Some(p),
             None if refusal_name == refusal::STAGE_PREPARE_FAILED => None,
-            None => match self.stages.prepare(c.regs, &StageMem { arena: cx.io.arena, images: &*cx.images, sub: cx.io.arena.submission(at.queue, at.submit) }) {
+            None => match self.stages.prepare(c.regs, &StageMem { arena: cx.io.arena, images: &*cx.images, sub: cx.io.arena.submission(at.queue, at.submit), shaders: Some(cx.shaders) }) {
                 Ok(p) => {
                     fresh = p;
                     Some(&fresh)
@@ -1639,7 +1718,7 @@ impl DrawLane {
             *unknown = Some("draw_stages_unprepared");
             return;
         }
-        let stores = match self.stages.code_only(c.regs, &StageMem { arena: cx.io.arena, images: &*cx.images, sub: cx.io.arena.submission(at.queue, at.submit) }) {
+        let stores = match self.stages.code_only(c.regs, &StageMem { arena: cx.io.arena, images: &*cx.images, sub: cx.io.arena.submission(at.queue, at.submit), shaders: Some(cx.shaders) }) {
             Ok(s) => s,
             Err(why) => {
                 *unknown = Some(why);
@@ -1674,7 +1753,7 @@ impl DrawLane {
                 match s.kind {
                     rdna::analysis::ResKind::Buffer => {
                         let v = crate::gpu::desc::Vsharp::decode(&w);
-                        match v.byte_size() {
+                        match v.isa_bytes() {
                             Some(0) => {}
                             Some(n) => found.push(Store::Buffer(GuestRange { base: v.base, len: n })),
                             None => { unknown.get_or_insert("stage_store_buffer_unbounded"); }
@@ -1919,7 +1998,7 @@ impl DrawLane {
         let Some(issue) = planned else { return Ok(Drawn::default()) };
         let regs = c.regs;
         self.stored.clear();
-        let pair: &StagePair = prepared.insert(self.stages.prepare(regs, &StageMem { arena: cx.io.arena, images: &*cx.images, sub: cx.io.arena.submission(at.queue, at.submit) })?);
+        let pair: &StagePair = prepared.insert(self.stages.prepare(regs, &StageMem { arena: cx.io.arena, images: &*cx.images, sub: cx.io.arena.submission(at.queue, at.submit), shaders: Some(cx.shaders) })?);
         for io in [Some(&pair.vertex), pair.pixel.as_ref()].into_iter().flatten() {
             for b in &io.bindings {
                 if let BindingKind::StorageImage(res) = b.kind {
@@ -2014,13 +2093,23 @@ impl DrawLane {
         if program.pixel.is_some() != pair.pixel.is_some() {
             return Err(refusal::STORE_BINDINGS_DIFFER);
         }
+        let job_count = [Some(&pair.vertex), pair.pixel.as_ref()].into_iter().flatten().map(|io| io.gpu_loads.len() + io.gpu_res.len()).sum::<usize>();
+        if job_count > resolve::MAX_JOBS {
+            return Err(resolve::refusal::TOO_MANY);
+        }
+        if job_count != 0 && cx.ring == 0 {
+            return Err(resolve::refusal::NO_RING);
+        }
+        // The stored program names every resource the translation binds, those the device resolves too; the lane binds the
+        // others (`StageIo::cpu_items`).
         let v_items = pair.vertex.items()?;
         check_program(program, GfxStage::Vertex, &v_items)?;
+        let v_items = pair.vertex.cpu_items(v_items);
         let p_items = match &pair.pixel {
             Some(p) => {
                 let items = p.items()?;
                 check_program(program, GfxStage::Pixel, &items)?;
-                items
+                p.cpu_items(items)
             }
             None => Vec::new(),
         };
@@ -2132,7 +2221,7 @@ impl DrawLane {
         // may be declared inside it when the recorder says no barrier is owed for them.
         let cb = cx.io.rec.cmd();
         let same = self.group.as_ref().is_some_and(|g| {
-            g.cb == cb
+            job_count == 0 && g.rendering && g.cb == cb
                 && g.targets == *tgt
                 // A group that samples its own depth target keeps the depth attachment read-only: a draw that writes
                 // depth or stencil opens its own.
@@ -2151,7 +2240,7 @@ impl DrawLane {
             }
         } else {
             self.end_group();
-            self.begin_group(cx, regs, tgt, facts, &needs, &uses, cb, pair, &v_items, &p_items)?;
+            self.begin_group(cx, regs, tgt, facts, &needs, &uses, cb, pair, &v_items, &p_items, job_count == 0)?;
         }
         let reads = reads::reads_of(&state, tgt, sel);
         let (over, rect) = (reads::overwrites_of(&state, tgt, sel, &reads), reads::rect_of(&state));
@@ -2159,11 +2248,7 @@ impl DrawLane {
         // Reads that follow a skipped writer (after the checks above, so those keep their names): the draw refuses.
         check_unrun_reads(cx, pair, [&v_items, &p_items], issue)?;
         let group = self.group.as_ref().expect("a group is open");
-        // State, shaders, descriptors, the draw.
-        let old = self.last.as_ref().filter(|(lcb, _)| *lcb == cb).map(|(_, s)| s);
-        self.dev.set_state(cb, old, &state);
-        self.last = Some((cb, state));
-        self.dev.bind_shaders(cb, program.vertex, program.pixel);
+        let mut jobs = Vec::with_capacity(job_count);
         let mut writes: Vec<DescWrite> = Vec::new();
         let mut sgpr_pc_used = false;
         for (si, (io, items, stage)) in [(Some(&pair.vertex), &v_items, GfxStage::Vertex), (pair.pixel.as_ref(), &p_items, GfxStage::Pixel)].into_iter().enumerate() {
@@ -2261,19 +2346,72 @@ impl DrawLane {
                     }
                 }
             }
+            // The images and samplers whose descriptors a shader wrote: the device writes their bindless indices into the bind block.
+            let mut stage_jobs: Vec<Job> = Vec::with_capacity(io.gpu_res.len());
+            for g in &io.gpu_res {
+                if !program.bindless {
+                    return Err(resolve::refusal::NOT_BINDLESS);
+                }
+                let expect = program.bindless_slots.iter().find(|(s, r, _)| *s == stage && *r as usize == g.res).map(|b| b.2).ok_or(refusal::STORE_BINDINGS_DIFFER)?;
+                let out = (bind_at + tr::BIND_INFO_DWORDS as usize * g.res) as u32;
+                stage_jobs.push(match g.kind {
+                    resolve::Kind::Image => Job::image(g.words.clone(), out, expect),
+                    resolve::Kind::Sampler => Job::sampler(g.words.clone(), out, expect),
+                    _ => return Err(resolve::refusal::NOT_ADDRESSED),
+                });
+            }
             if let Some((binding, uniform)) = sgpr_item {
                 // The stored translation declared a uniform block only where the block with its bind block fit one.
                 if program.bindless && uniform && data.len() as u32 > tr::SGPR_UBO_MAX_DWORDS {
                     return Err(refusal::BINDLESS_SGPR_FORM);
                 }
                 let align = if uniform { self.dev.min_uniform_alignment() } else { self.dev.min_storage_alignment() };
-                let up = self.dev.upload(&data, align)?;
+                let up = if io.gpu_loads.is_empty() && stage_jobs.is_empty() {
+                    self.dev.upload(&data, align)?
+                } else {
+                    if uniform {
+                        data.resize(data.len().next_multiple_of(4), 0);
+                    }
+                    let up = self.dev.upload_resolved(cb, &data, align)?;
+                    jobs.extend(io.gpu_loads.iter().cloned().chain(stage_jobs.drain(..)).map(|mut j| {
+                        j.block = (up.buffer, up.offset);
+                        j
+                    }));
+                    up
+                };
                 let range = if uniform { up.len.next_multiple_of(16) } else { up.len };
                 writes.push(DescWrite::Buffer { binding, uniform, buffer: up.buffer, offset: up.offset, range });
             }
             sgpr_pc_used |= io.sgpr_pc.is_some();
             writes.extend(stage_writes);
         }
+        if job_count != 0 {
+            if jobs.len() != job_count {
+                return Err(refusal::STORE_BINDINGS_DIFFER);
+            }
+            let runs = cx.io.arena.device_runs().ok_or(resolve::refusal::NO_RING)?;
+            // A load of known data must be at a mapped, aligned address (its first chain is the data itself); the other jobs follow
+            // chains the kernel checks on the device.
+            for job in jobs.iter().filter(|j| j.kind == resolve::Kind::Load) {
+                let base = job.first_addr();
+                let (address, _) = resolve::find_run(&runs.runs, base, 4 * u64::from(job.out2)).ok_or(resolve::refusal::LOAD_ADDRESS_UNPROVEN)?;
+                if base % 4 != 0 || address == 0 || address % 4 != 0 {
+                    return Err(resolve::refusal::LOAD_ADDRESS_UNPROVEN);
+                }
+            }
+            let uses = cx.unrun.is_replay();
+            self.dev.resolve_loads(cb, &jobs, at, cx.ring, &runs, uses)?;
+            cx.io.rec.read_unbounded();
+            if uses {
+                resolve::note_proofs(cx, at, &jobs);
+            }
+            self.open_group()?;
+        }
+        // State, shaders, descriptors, the draw.
+        let old = self.last.as_ref().filter(|(lcb, _)| *lcb == cb).map(|(_, s)| s);
+        self.dev.set_state(cb, old, &state);
+        self.last = Some((cb, state));
+        self.dev.bind_shaders(cb, program.vertex, program.pixel);
         if program.bindless {
             if self.bindless_in != Some(cb) {
                 self.dev.bind_bindless_set(cb, program.pipeline_layout);
@@ -2430,7 +2568,7 @@ impl DrawLane {
     #[allow(clippy::too_many_arguments)]
     fn begin_group(
         &mut self, cx: &mut Ctx<'_>, regs: &Regs, tgt: &Targets, facts: &DsFacts, needs: &[UseKey], uses: &[(UseKey, BufRef, Use)], cb: vk::CommandBuffer,
-        pair: &StagePair, v_items: &[Item], p_items: &[Item],
+        pair: &StagePair, v_items: &[Item], p_items: &[Item], open: bool,
     ) -> Result<(), &'static str> {
         let mut colors: Vec<Option<Surface>> = Vec::new();
         for slot in 0..tgt.color_count() {
@@ -2444,7 +2582,7 @@ impl DrawLane {
             None => None,
         };
         let mut grown = cx.images.grown();
-        let mut g = Group { cb, targets: *tgt, colors, depth, textures: Vec::new(), depth_read: Vec::new(), storage: Vec::new(), samplers: Vec::new(), buffers: Vec::new(), declared: Vec::new(), table_failed: Vec::new(), index: None };
+        let mut g = Group { cb, rendering: false, targets: *tgt, colors, depth, textures: Vec::new(), depth_read: Vec::new(), storage: Vec::new(), samplers: Vec::new(), buffers: Vec::new(), declared: Vec::new(), table_failed: Vec::new(), index: None };
         // The images a stage stores to first: they are made for writing, and may be no target and no sampled texture.
         for (io, items) in [(Some(&pair.vertex), v_items), (pair.pixel.as_ref(), p_items)] {
             let Some(io) = io else { continue };
@@ -2594,6 +2732,16 @@ impl DrawLane {
         if let Some(d) = &g.depth {
             cx.io.rec.image_use(d.image, d.image_aspect, Use::Depth { write: facts.z_write || facts.s_write });
         }
+        self.group = Some(g);
+        if open {
+            self.open_group()?;
+        }
+        Ok(())
+    }
+
+    fn open_group(&mut self) -> Result<(), &'static str> {
+        let g = self.group.as_mut().expect("a group is prepared");
+        let tgt = &g.targets;
         let views = PassViews {
             area: tgt.area().ok_or(targets::refusal::NO_TARGET)?,
             colors: g.colors.iter().map(|s| s.map(|s| s.view)).collect(),
@@ -2603,8 +2751,8 @@ impl DrawLane {
             },
             depth_read_only: !g.depth_read.is_empty(),
         };
-        self.dev.begin_rendering(cb, &views);
-        self.group = Some(g);
+        self.dev.begin_rendering(g.cb, &views);
+        g.rendering = true;
         Ok(())
     }
 }
@@ -2649,6 +2797,9 @@ impl DrawConsumer for DrawLane {
                 Verdict::Done
             }
             Err(s) => {
+                if self.group.as_ref().is_some_and(|g| !g.rendering) {
+                    self.end_group();
+                }
                 // What was found for it as tainted is dropped: it does not run (the survey names its reasons).
                 cx.unrun.taint_discard();
                 // The stages the refusal's notes and the replay report need (prepared here once, as the notes did).
@@ -2661,7 +2812,7 @@ impl DrawConsumer for DrawLane {
                         prepare_err = Some(s.name);
                         None
                     }
-                    None => match self.stages.prepare(c.regs, &StageMem { arena: cx.io.arena, images: &*cx.images, sub: cx.io.arena.submission(at.queue, at.submit) }) {
+                    None => match self.stages.prepare(c.regs, &StageMem { arena: cx.io.arena, images: &*cx.images, sub: cx.io.arena.submission(at.queue, at.submit), shaders: Some(cx.shaders) }) {
                         Ok(p) => {
                             fresh = p;
                             Some(&fresh)

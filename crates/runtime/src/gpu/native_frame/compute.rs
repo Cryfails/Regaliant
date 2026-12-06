@@ -1674,7 +1674,7 @@ impl SeamCompute {
                         if buffer_spec(res.formatted, &v) != slot.spec {
                             return Err(Why::at(refusal::SPEC_DIFFERS, v.base));
                         }
-                        (v.base, v.byte_size(), v.stride, v.index_limit())
+                        (v.base, v.isa_bytes(), v.stride, v.index_limit())
                     } else {
                         (w[0] as u64 | (w[1] as u64) << 32, res.extent.map(u64::from), 0, u32::MAX)
                     };
@@ -2100,7 +2100,7 @@ impl SeamCompute {
                     continue;
                 }
                 stores.push(match res.kind {
-                    ResKind::Buffer => match Vsharp::decode(&w).byte_size() {
+                    ResKind::Buffer => match Vsharp::decode(&w).isa_bytes() {
                         Some(0) => continue,
                         Some(n) => Store::Buffer(GuestRange { base: Vsharp::decode(&w).base, len: n }),
                         None => Store::Unknown("dispatch_store_buffer_unbounded"),

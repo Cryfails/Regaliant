@@ -223,6 +223,10 @@ impl ShaderStore for Arc<SavedStore> {
     fn headerless_compute(&self) -> Vec<u64> {
         (**self).headerless_compute()
     }
+
+    fn graphics_variants(&self, vertex: u64, pixel: Option<u64>, instance_slot: Option<u8>) -> Vec<super::issue::seam::GfxVariant> {
+        (**self).graphics_variants(vertex, pixel, instance_slot)
+    }
 }
 
 impl ShaderStore for SavedStore {
@@ -232,6 +236,10 @@ impl ShaderStore for SavedStore {
 
     fn headerless_compute(&self) -> Vec<u64> {
         self.compute.from_registers()
+    }
+
+    fn graphics_variants(&self, vertex: u64, pixel: Option<u64>, instance_slot: Option<u8>) -> Vec<super::issue::seam::GfxVariant> {
+        self.store.graphics_variants(vertex, pixel, instance_slot)
     }
 
     fn graphics(&self, key: &GraphicsKey) -> Result<Arc<GraphicsProgram>, &'static str> {

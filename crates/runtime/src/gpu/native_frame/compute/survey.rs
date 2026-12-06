@@ -223,7 +223,7 @@ impl SeamCompute {
                                 out.push(Reason::own(refusal::SPEC_DIFFERS));
                             }
                         }
-                        (v.base, v.byte_size())
+                        (v.base, v.isa_bytes())
                     } else {
                         (w[0] as u64 | (w[1] as u64) << 32, res.extent.map(u64::from))
                     };

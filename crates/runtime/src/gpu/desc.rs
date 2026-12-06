@@ -61,9 +61,25 @@ impl Vsharp {
         }
     }
 
-    /// Bytes addressable through the descriptor (None: no bounds check).
+    /// Bytes addressable through the descriptor (None: no bounds check). The old core's rule; the native lanes use `isa_bytes`.
     pub fn byte_size(&self) -> Option<u64> {
         if self.oob_select == 2 {
+            return None;
+        }
+        Some(self.extent())
+    }
+
+    /// Bytes addressable through the descriptor (None: the byte offset is not range checked), by the RDNA2 ISA, 8.1 Range
+    /// Checking, Table 35: OOB_SELECT 0 checks `index >= NumRecords` and `offset >= stride`, so the bytes are the extent;
+    /// 1 checks `index >= NumRecords` only (Mesa names it the structured check) and 2 checks `NumRecords == 0` only ("do not
+    /// check bounds"): the byte offset is not bounded; 3 (raw) bounds the offset by `NumRecords` bytes. A V# with no records is
+    /// out of range for every access under every select (0 and 1: index >= 0; 2: the check itself; 3: offset + payload > 0).
+    /// The resolver kernel (`rdna::kernels::desc_resolve`) and `resolve::buffer_record` are the same rule.
+    pub fn isa_bytes(&self) -> Option<u64> {
+        if self.num_records == 0 {
+            return Some(0);
+        }
+        if self.oob_select == 1 || self.oob_select == 2 {
             return None;
         }
         Some(self.extent())

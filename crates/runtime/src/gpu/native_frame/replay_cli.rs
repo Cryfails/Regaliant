@@ -324,6 +324,8 @@ fn replay(a: &ReplayArgs) -> Result<(), String> {
         std::fs::write(&holes_txt, &native.holes_txt).map_err(|e| format!("{}: {e}", holes_txt.display()))?;
         // The programs a dispatch with a V# a shader wrote found no dyn_buffers variant of (`resolve::note_want`): rows for the
         // store builder's input, none when nothing was missing.
+        let cost = super::resolve::take_stats();
+        println!("frame {i}: resolver cost per frame: {} commands with GPU-written words, {} jobs, {} dispatches, {} barriers, {} bytes sent", cost.commands, cost.jobs, cost.dispatches, cost.barriers, cost.bytes);
         let wants = super::resolve::want_rows();
         if !wants.is_empty() {
             let path = a.out.join(format!("gpu-wants-{i}.txt"));

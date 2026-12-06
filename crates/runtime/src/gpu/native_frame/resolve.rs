@@ -38,12 +38,19 @@ pub mod refusal {
     pub const REFUSED: &str = "desc_gpu_refused";
     /// More jobs in one command than the lane records.
     pub const TOO_MANY: &str = "desc_gpu_written_too_many_words";
+    /// An SGPR load cannot be proved to read a mapped and aligned device address before the draw executes.
+    pub const LOAD_ADDRESS_UNPROVEN: &str = "desc_gpu_load_address_unproven";
     /// A descriptor a shader wrote, for a stored program that is not in the bindless form (its images and samplers are
     /// descriptors of its own set, which the CPU would have to write).
     pub const NOT_BINDLESS: &str = "desc_gpu_not_bindless";
     /// A buffer a shader wrote the V# of, for a stored program that reads its buffers through descriptors (the dyn_buffers
     /// variant reads them by address: `store_miss_dyn` names the lookup that found none).
     pub const NOT_ADDRESSED: &str = "desc_gpu_not_addressed";
+    /// An image a shader wrote the T# of, and the store holds no pair of the stage's programs whose specs of every other
+    /// resource are the draw's (or the stage has none): nothing says what the image's translation is.
+    pub const VARIANT_MISSING: &str = "desc_gpu_variant_missing";
+    /// Two pairs of the store agree on every resource the CPU knows and differ in an image a shader wrote the T# of.
+    pub const VARIANT_AMBIGUOUS: &str = "desc_gpu_variant_ambiguous";
 }
 
 /// Bytes of a lane's job buffer: a frame's job records are copied into it in order.
@@ -52,6 +59,25 @@ const BUFFER_BYTES: u64 = 32 << 20;
 pub const MAX_JOBS: usize = 64;
 /// A key of the pipeline cache file of the engine's own kernels ('i').
 const PIPELINE_KEY: u64 = 0x47_44_37_02;
+
+/// What the frame's resolves cost on the device and in the command stream (`take_stats`, printed by the replay): commands that
+/// recorded a resolve, their jobs, the bytes of job records sent with `vkCmdUpdateBuffer`, kernel dispatches and global barriers
+/// (the pair around each dispatch, and the write-after-read barrier before an update of the run table or the key table).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Stats {
+    pub commands: u64,
+    pub jobs: u64,
+    pub bytes: u64,
+    pub dispatches: u64,
+    pub barriers: u64,
+}
+
+static STATS: Mutex<Stats> = Mutex::new(Stats { commands: 0, jobs: 0, bytes: 0, dispatches: 0, barriers: 0 });
+
+/// The cost so far; counting starts over.
+pub fn take_stats() -> Stats {
+    std::mem::take(&mut *STATS.lock())
+}
 
 /// One step of a chain, from the first GPU-written word on. The accumulator starts as the chain's known base address.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -106,6 +132,18 @@ impl Kind {
 pub const IMAGE_PURPOSES: [u8; 3] = [super::bindless::Purpose::SampledReadOnly as u8, super::bindless::Purpose::Sampled as u8, super::bindless::Purpose::DepthRead as u8];
 /// An S# lookup: a plain sampler or a compare sampler.
 pub const SAMPLER_PURPOSES: [u8; 3] = [super::bindless::Purpose::Sampler as u8, super::bindless::Purpose::CompareSampler as u8, 0];
+
+/// A resource of a draw's stage whose descriptor words a shader of the frame wrote: the words as chains, resolved on the device
+/// into the stage's bind block (the draw knows where it is, and the stored program's binding of the resource).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GpuRes {
+    /// The plan's resource index.
+    pub res: usize,
+    /// Image or Sampler (a buffer through GPU-written words needs the by-address form: `desc_gpu_not_addressed`).
+    pub kind: Kind,
+    /// The words: 8 for a T#, 4 for an S#.
+    pub words: Vec<Src>,
+}
 
 /// One resource (or scalar load) of a command whose words a shader of the frame wrote, and where its outcome goes.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -251,8 +289,11 @@ pub struct BufRec {
 /// stride in word 1, a raw buffer (OOB_SELECT 3) with a stride (ISA Table 35: whether it is swizzled decides its check), a range
 /// of more than 32 bits. The range by ISA Table 35: OOB_SELECT 0 checks the offset against the stride, so the range is
 /// `num_records * stride` (`num_records` when the stride is 0); 1 and 2 do not bound the byte offset, so the range is the rest of
-/// the run (cut to a 32-bit field); 3 (stride 0) is `num_records`. A destination select of SEL_1 reads 1 out of range (note 1)
-/// where the translator reads 0: refused (`desc_gpu_dst_sel_one`).
+/// the run (cut to a 32-bit field), but a V# with no records (`num_records` 0) is out of range for every access (index 0 >= 0
+/// for 1, the check itself for 2): an empty range; 3 (stride 0) is `num_records`. `Vsharp::byte_size` is the same rule. A
+/// destination select of SEL_1 reads 1 out of range (note 1) where the translator reads 0: refused (`desc_gpu_dst_sel_one`), but
+/// only for a program that reads the V#'s format (`formatted`): every other buffer instruction takes the identity select (ISA
+/// 8.1.4, Table 31).
 pub fn buffer_record(w: &[u32; 4], formatted: bool, expect: (u8, u16), runs: &[DevRun]) -> Result<BufRec, u32> {
     let base = u64::from(w[0]) | u64::from(w[1] & 0xffff) << 32;
     let stride = (w[1] >> 16) & 0x3fff;
@@ -266,12 +307,12 @@ pub fn buffer_record(w: &[u32; 4], formatted: bool, expect: (u8, u16), runs: &[D
     if got != expect {
         return Err(rc::CODE_DESC_GPU_SPEC_DIFFERS);
     }
-    if (0..4).any(|j| (dsel >> (3 * j)) & 7 == 1) {
+    if formatted && (0..4).any(|j| (dsel >> (3 * j)) & 7 == 1) {
         return Err(rc::CODE_DESC_GPU_DST_SEL_ONE);
     }
     let limit = if oob <= 1 && stride != 0 { w[2] } else { u32::MAX };
     let extent = if stride == 0 { u64::from(w[2]) } else { u64::from(w[2]) * u64::from(stride) };
-    if oob == 1 || oob == 2 {
+    if (oob == 1 || oob == 2) && w[2] != 0 {
         let (dev, end) = find_run(runs, base, 1).ok_or(rc::CODE_DESC_GPU_UNMAPPED)?;
         let size = (end - base).min(u64::from(rdna::kernels::RESOLVE_UNBOUNDED_CAP)) as u32;
         return Ok(BufRec { addr: dev, size, stride, limit });
@@ -401,6 +442,11 @@ impl Resolver {
                 .dst_stage_mask(vk::PipelineStageFlags2::ALL_TRANSFER)
                 .dst_access_mask(vk::AccessFlags2::TRANSFER_WRITE)];
             let bytes: Vec<u8> = run_records(&table.runs).iter().flat_map(|w| w.to_le_bytes()).collect();
+            {
+                let mut s = STATS.lock();
+                s.barriers += 1;
+                s.bytes += bytes.len() as u64;
+            }
             unsafe {
                 c.device.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(&war));
                 for (k, chunk) in bytes.chunks(65536).enumerate() {
@@ -448,6 +494,7 @@ impl Resolver {
                     .dst_stage_mask(vk::PipelineStageFlags2::ALL_TRANSFER)
                     .dst_access_mask(vk::AccessFlags2::TRANSFER_WRITE)];
                 unsafe { c.device.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(&war)) };
+                STATS.lock().barriers += 1;
                 t.flush_keys(cb);
             }
             t.key_table()
@@ -498,6 +545,12 @@ impl Resolver {
             c.device.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(&after));
         }
         self.at = at + bytes;
+        let mut s = STATS.lock();
+        s.commands += 1;
+        s.jobs += jobs.len() as u64;
+        s.bytes += bytes + pc.len() as u64;
+        s.dispatches += 1;
+        s.barriers += 2;
         Ok(())
     }
 }
@@ -664,8 +717,12 @@ mod tests {
         assert_eq!(buffer_record(&v(4, 1, 2, 0), false, (0, 0), &r).unwrap().size, 0xF00);
         // OOB_SELECT 1 does not bound the offset: the rest of the run, and the index limit stays.
         assert_eq!(buffer_record(&v(4, 3, 1, 0), false, (0, 0), &r).unwrap(), BufRec { addr: 0xA100, size: 0xF00, stride: 4, limit: 3 });
-        // Zero records: nothing is read.
+        // Zero records: nothing is read, whatever the select (1: index 0 >= 0 is out of range; 2: NumRecords == 0 is the check).
         assert_eq!(buffer_record(&v(0, 0, 3, 0), false, (0, 0), &r).unwrap().size, 0);
+        for oob in 0..4 {
+            let b = buffer_record(&v(0, 0, oob, 0), false, (0, 0), &r).unwrap();
+            assert_eq!((b.addr, b.size), (0, 0), "OOB_SELECT {oob}");
+        }
         // A range past its run, and a base in a gap.
         assert_eq!(buffer_record(&v(0, 0x2000, 3, 0), false, (0, 0), &r), Err(rc::CODE_DESC_GPU_UNMAPPED));
         let mut gap = v(0, 4, 3, 0);
@@ -684,6 +741,8 @@ mod tests {
         let mut one = f;
         one[3] = one[3] & !7 | 1;
         assert_eq!(buffer_record(&one, true, (75, (one[3] & 0xFFF) as u16), &r), Err(rc::CODE_DESC_GPU_DST_SEL_ONE));
+        // A program that does not read the V#'s format never reads its destination select (ISA Table 31): SEL_1 is no refusal.
+        assert_eq!(buffer_record(&one, false, (0, 0), &r).unwrap().size, 4);
     }
 
     #[test]

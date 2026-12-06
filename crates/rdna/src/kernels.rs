@@ -3531,7 +3531,10 @@ fn build_desc_resolve() -> Rr<Vec<u32>> {
             let d2 = k.ne(got_sel, exp_sel)?;
             let differs = k.or(d1, d2)?;
             k.if_(differs, |k| k.set_fail_first(CODE_DESC_GPU_SPEC_DIFFERS))?;
-            // A SEL_1 component reads 1 out of range (ISA Table 35 note 1); the translator's out-of-range read is 0: refused.
+            // A SEL_1 component reads 1 out of range (ISA Table 35 note 1); the translator's out-of-range read is 0: refused. The
+            // resource's destination select is read only by BUFFER_LOAD_FORMAT_* and BUFFER_STORE_FORMAT_*; every other buffer
+            // instruction takes the identity select (ISA 8.1.4, Table 31: "Dst_sel comes from the resource, but is ignored for
+            // many operations"), so a program that does not read the V#'s format (`formatted` clear) is never refused for it.
             let mut any_one = k.eq(z, one)?;
             for j in 0..4u32 {
                 let c = k.shr(dsel, 3 * j)?;
@@ -3539,11 +3542,16 @@ fn build_desc_resolve() -> Rr<Vec<u32>> {
                 let is1 = k.eq(c, one)?;
                 any_one = k.or(any_one, is1)?;
             }
+            let any_one = k.and(any_one, formatted)?;
             k.if_(any_one, |k| k.set_fail_first(CODE_DESC_GPU_DST_SEL_ONE))?;
-            // The range by ISA Table 35: OOB_SELECT 1 and 2 do not bound the byte offset (the rest of the run, cut to the field).
+            // The range by ISA Table 35: OOB_SELECT 1 (index >= NumRecords) and 2 (NumRecords == 0) do not bound the byte offset
+            // (the rest of the run, cut to the field), unless NumRecords is 0: then every access is out of range (for 1, index 0
+            // >= 0; for 2, the check itself) and the range is empty (the extent below, 0).
             let c1b = k.eq(oob, one)?;
             let c2b = k.eq(oob, c2)?;
-            let unbounded = k.or(c1b, c2b)?;
+            let u12 = k.or(c1b, c2b)?;
+            let nr_set = k.ne(w2, z)?;
+            let unbounded = k.and(u12, nr_set)?;
             let st64 = k.b.u_convert(k.u64t, None, stride)?;
             let nr64 = k.b.u_convert(k.u64t, None, w2)?;
             let prod = k.b.i_mul(k.u64t, None, nr64, st64)?;

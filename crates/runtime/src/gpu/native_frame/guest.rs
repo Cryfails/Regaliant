@@ -205,17 +205,17 @@ impl Guest<'_> {
                 u32::from_le_bytes(b)
             }
         };
-        self.note_read(addr);
+        self.note_read(GuestRange { base: addr, len: 4 });
         Ok(value)
     }
 
-    /// The word at `addr` goes on the read log (a decode's reads are checked against what skipped commands wrote).
-    fn note_read(&self, addr: u64) {
+    /// A known range used by a stage goes on the read log, so the draw can check it against skipped writers.
+    pub(super) fn note_read(&self, range: GuestRange) {
         if let Some(log) = self.log {
             let mut log = log.borrow_mut();
             match log.last_mut() {
-                Some(last) if last.0 + last.1 == addr => last.1 += 4,
-                _ => log.push((addr, 4)),
+                Some(last) if last.0 + last.1 == range.base => last.1 += range.len,
+                _ => log.push((range.base, range.len)),
             }
         }
     }

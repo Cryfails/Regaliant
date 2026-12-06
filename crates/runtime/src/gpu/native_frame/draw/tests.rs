@@ -42,6 +42,17 @@ impl DrawDevice for FakeDev {
         let n = self.uploads.borrow().len() as u64;
         Ok(BufRef { buffer: vk::Buffer::from_raw(900 + n), offset: 0, len: 4 * words.len() as u64 })
     }
+    fn upload_resolved(&mut self, _cb: vk::CommandBuffer, words: &[u32], align: u64) -> Result<BufRef, &'static str> {
+        self.upload(words, align)
+    }
+    fn resolve_loads(&mut self, _cb: vk::CommandBuffer, jobs: &[Job], _at: &At, _ring: u64, _runs: &super::super::issue::arena::DeviceRuns, _uses: bool) -> Result<(), &'static str> {
+        let blocks = jobs.iter().map(|j| j.block.0.as_raw()).collect::<Vec<_>>();
+        self.log.borrow_mut().push(format!("resolve {blocks:?}"));
+        for j in jobs {
+            self.log.borrow_mut().push(format!("job {:?} out={} expect={}", j.kind, j.out, j.expect));
+        }
+        Ok(())
+    }
     fn reserve(&mut self, dwords: usize, _align: u64) -> Result<BufRef, &'static str> {
         self.log.borrow_mut().push(format!("reserve {dwords}"));
         self.uploads.borrow_mut().push(Vec::new());
@@ -178,6 +189,11 @@ impl seam::Arena for Spy {
     fn save_hole(&self, r: GuestRange) -> Option<&str> {
         self.inner.save_hole(r)
     }
+    fn device_runs(&self) -> Option<super::super::issue::arena::DeviceRuns> {
+        use super::super::issue::arena::{DevRun, DeviceRuns};
+        let run = DevRun { start: self.inner.base, end: self.inner.base + self.inner.bytes.len() as u64, dev: 0x20_0000 };
+        Some(DeviceRuns { version: self.stamp.get(), runs: Arc::new(vec![run]) })
+    }
     fn content_stamp(&self) -> Option<u64> {
         Some(self.stamp.get())
     }
@@ -295,6 +311,17 @@ fn program(bindings: Vec<(GfxStage, CsBinding)>, pixel: bool) -> Arc<GraphicsPro
         ps_early_tests: false,
         mrt: [None; 8],
     })
+}
+
+/// A bindless program (`GraphicsProgram::bindless`): `slots` are the arrays of its images and samplers (stage, resource,
+/// binding), `buffers` the push bindings of its buffers.
+fn bindless_program(bindings: Vec<(GfxStage, CsBinding)>, slots: Vec<(GfxStage, u32, u32)>, buffers: Vec<(GfxStage, u32, u32)>) -> Arc<GraphicsProgram> {
+    let mut p = program(bindings, true);
+    let m = Arc::get_mut(&mut p).expect("one owner");
+    m.bindless = true;
+    m.bindless_slots = slots;
+    m.buffer_slots = buffers;
+    p
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -451,6 +478,8 @@ fn io(code_hash: u64, bindings: Vec<tr::Binding>, resources: Vec<Resolved>) -> S
         read: Vec::new(),
         reads: Vec::new(),
         sgpr_data: vec![0; 64],
+        gpu_loads: Vec::new(),
+        gpu_res: Vec::new(),
         res_info: 32,
         sgpr_pc: None,
         hw_bounds: false,
@@ -542,6 +571,79 @@ fn consecutive_draws_with_the_same_targets_share_one_rendering_instance() {
     assert_eq!(uses.len(), 3, "buffer, texture, colour target: {log:#?}");
     assert!(uses.iter().all(|&i| i < begin));
     assert!(log.iter().any(|l| l == "use image 282105856 Color"), "{log:#?}");
+}
+
+#[test]
+fn a_draw_resolves_both_stages_in_separate_blocks_outside_rendering() {
+    use resolve::{Chain, Src};
+    let mut r = rig();
+    r.live = true;
+    r.ring = 1;
+    let regs = regs_with(0x10d0980000);
+    script_textured(&mut r, 0x1000, 0x10_0100);
+    assert_eq!(r.auto(&regs), Verdict::Done);
+    let job = |base, out| Job::load(Src::Chain(Chain { base, ops: Vec::new() }), 0, out, 1);
+    if let Some(Ok((vs, Some(ps)))) = r.script.borrow_mut().as_mut() {
+        vs.gpu_loads.push(job(0x10_0000, 16));
+        ps.gpu_loads.push(job(0x10_0004, 23));
+    } else {
+        panic!("expected both stages");
+    }
+    assert_eq!(r.auto(&regs), Verdict::Done);
+    let log = r.take();
+    let end = log.iter().position(|x| x.starts_with("end ")).unwrap();
+    let resolve = log.iter().position(|x| x == "resolve [903, 904]").unwrap();
+    let next = log.iter().rposition(|x| x.starts_with("begin ")).unwrap();
+    assert!(end < resolve && resolve < next, "{log:#?}");
+    assert_eq!(count(&log, "resolve "), 1);
+}
+
+/// An image and a sampler whose descriptor words a shader of the frame wrote are bound by no CPU resource: the device resolves them
+/// into the pixel stage's bind block, with the stored program's own arrays as the bindings to expect, outside the rendering
+/// instance and once for the draw (one dispatch for the stage's jobs).
+#[test]
+fn an_image_and_a_sampler_a_shader_wrote_are_resolved_on_the_device_into_the_bind_block() {
+    use resolve::{Chain, Kind, Op, Src};
+    let mut r = rig();
+    r.live = true;
+    r.ring = 1;
+    let regs = regs_with(0x10d0980000);
+    let (vs, ps, named) = textured(0x1000, 0x10_0100);
+    let mut ps = ps.unwrap();
+    let words = |n: u32| (0..n).map(|k| Src::Chain(Chain { base: 0x10_0000, ops: vec![Op::Deref32(4 * k)] })).collect::<Vec<_>>();
+    ps.gpu_res = vec![GpuRes { res: 0, kind: Kind::Image, words: words(8) }, GpuRes { res: 1, kind: Kind::Sampler, words: words(4) }];
+    *r.script.borrow_mut() = Some(Ok((vs, Some(ps))));
+    r.store = Store(Ok(bindless_program(named, vec![(GfxStage::Pixel, 0, 7), (GfxStage::Pixel, 1, 8)], vec![(GfxStage::Vertex, 0, 1)])));
+    assert_eq!(r.auto(&regs), Verdict::Done);
+    let log = r.take();
+    let bind = tr::BIND_INFO_DWORDS as usize;
+    assert!(log.contains(&format!("job Image out={} expect=7", 64)), "{log:#?}");
+    assert!(log.contains(&format!("job Sampler out={} expect=8", 64 + bind)), "{log:#?}");
+    assert_eq!(count(&log, "resolve "), 1, "{log:#?}");
+    // The instance begins after the resolve, never before it.
+    let resolve = log.iter().position(|x| x.starts_with("resolve ")).unwrap();
+    let begin = log.iter().position(|x| x.starts_with("begin ")).unwrap();
+    assert!(resolve < begin, "{log:#?}");
+    // The CPU bound neither the image nor the sampler: the push set holds the vertex stage's buffer and the two SGPR blocks only.
+    assert!(!log.iter().any(|l| l.starts_with("use image") && !l.ends_with(" Color")), "{log:#?}");
+}
+
+/// A GPU-written image in a program that is not in the bindless form is a named refusal (its image would be a descriptor of its
+/// own set, which the CPU would have to write).
+#[test]
+fn a_gpu_written_image_in_a_program_that_is_not_bindless_is_refused_by_name() {
+    use resolve::{Chain, Kind, Op, Src};
+    let mut r = rig();
+    r.live = true;
+    r.ring = 1;
+    let regs = regs_with(0x10d0980000);
+    script_textured(&mut r, 0x1000, 0x10_0100);
+    if let Some(Ok((_, Some(ps)))) = r.script.borrow_mut().as_mut() {
+        ps.gpu_res.push(GpuRes { res: 0, kind: Kind::Image, words: (0..8).map(|k| Src::Chain(Chain { base: 0x10_0000, ops: vec![Op::Deref32(4 * k)] })).collect() });
+    }
+    assert_eq!(r.auto(&regs), Verdict::Skip(resolve::refusal::NOT_BINDLESS));
+    let log = r.take();
+    assert!(count(&log, "begin ") == 0 && count(&log, "draw") == 0 && !r.lane.is_open(), "{log:#?}");
 }
 
 #[test]

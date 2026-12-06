@@ -219,6 +219,17 @@ pub(super) fn mode_clauses(program: &Program) -> (Option<&'static str>, Option<&
     (clause(&program.vs), program.ps.as_ref().and_then(clause))
 }
 
+/// Whether a stage of the program has a loop-watchdog binding: a store built before graphics stages named it in a recipe
+/// row refused the pair as `recipe_unsupported_mode:binding_watchdog`; the same code admits it.
+pub(super) fn has_watchdog(program: &Program) -> bool {
+    let has = |stage: &StageRecord| -> bool {
+        stage.key_spec().ok()
+            .and_then(|spec| crate::gpu::shaders::translate_code_unkept(&stage.code, stage.code_hash, spec).ok())
+            .is_some_and(|t| t.out.bindings.iter().any(|b| b.kind == rdna::translate::BindingKind::Watchdog))
+    };
+    has(&program.vs) || program.ps.as_ref().is_some_and(has)
+}
+
 impl SavedInput {
     /// Adds the draw of the packet at `at` (a family of its own, one draw). `prim` is VGT_PRIMITIVE_TYPE.
     /// Err: the pair has no native form the capture can carry, by name.

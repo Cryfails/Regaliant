@@ -258,6 +258,13 @@ pub struct GraphicsProgram {
     pub set_layout: vk::DescriptorSetLayout,
     pub pipeline_layout: vk::PipelineLayout,
     pub bindings: Vec<(GfxStage, CsBinding)>,
+    /// The descriptor binding of each stage's loop-watchdog scratch buffer (a stage with a loop has one: a PC safety
+    /// record, not one of the game's inputs; the draw gives each draw its own zeroed slot and reads them back).
+    pub watchdogs: Vec<(GfxStage, u32)>,
+    /// Each stage's storage images: (stage, plan resource index, descriptor binding).
+    pub storage_images: Vec<(GfxStage, u32, u32)>,
+    /// The pixel stage was built with the early depth and stencil tests (the game's own DEPTH_BEFORE_SHADER bit).
+    pub ps_early_tests: bool,
     /// The class of each colour slot the pixel stage exports (None: not exported), as the store built it. The draw
     /// refuses a target of another class (`mrt_class_mismatch`).
     pub mrt: MrtClasses,
@@ -273,6 +280,12 @@ pub trait ShaderStore: ComputeStore {
     /// address no header names only if its code hashes to one of these.
     fn headerless_compute(&self) -> Vec<u64> {
         Vec::new()
+    }
+    /// Why the store input refused the dispatch whose packet is at `packet` (the name `storecap` wrote), when the
+    /// store has no program for it: a miss then names what is missing instead of `store_miss`. None: not known.
+    fn compute_refusal(&self, packet: u64) -> Option<&'static str> {
+        let _ = packet;
+        None
     }
 }
 
@@ -294,6 +307,9 @@ pub trait DrawConsumer {
     /// Ends an open rendering instance. The walk calls it before anything it records itself (a CP op, a read
     /// back, a dispatch, the final copy); the next draw begins rendering again.
     fn close(&mut self, cx: &mut Ctx<'_>);
+    /// Called once after the last command and the final copy, before the final submit: what the draws left on the
+    /// device that only the CPU can name (a hole per finding). Nothing by default.
+    fn frame_end(&mut self, _cx: &mut Ctx<'_>) {}
 }
 
 /// Lane G: called by the walk at each dispatch, as `compute::DispatchSink` (`program`: the registered content

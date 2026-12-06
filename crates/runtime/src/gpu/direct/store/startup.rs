@@ -324,6 +324,9 @@ pub(in crate::gpu) struct NativeStore {
 /// What the saved-frame replay needs of a loaded pair: the objects, and the resources each stage binds.
 pub(in crate::gpu) struct GraphicsEntry {
     pub objects: PreparedObjects,
+    /// The pixel stage was built with the early depth and stencil tests (`Spec::early_tests`, from the game's own
+    /// DEPTH_BEFORE_SHADER bit); false without a pixel stage.
+    pub ps_early_tests: bool,
     pub vertex: Vec<StoredBinding>,
     pub pixel: Vec<StoredBinding>,
     /// The class of each slot the pixel stage exports (None: not exported), checked against the draw's targets.
@@ -614,6 +617,7 @@ impl NativeStore {
         };
         Ok(GraphicsEntry {
             objects: ready.prepared,
+            ps_early_tests: ready.ps_spec.as_ref().is_some_and(|spec| spec.early_tests),
             vertex: stage(ready.vs_recipe.rows(&self.recipes), &ready.vs_write_bits),
             pixel: ready.ps_recipe.map(|r| stage(r.rows(&self.recipes), &ready.ps_write_bits)).unwrap_or_default(),
             mrt: self.mrt_classes[usize::from(ready.handle)],
@@ -727,6 +731,11 @@ fn refusal_name(poison: Poison, program: &super::Program) -> &'static str {
         let (vs, ps) = super::fromsave::mode_clauses(program);
         if let Some(clause) = vs.or(ps) {
             return Box::leak(format!("recipe_unsupported_mode:{clause}").into_boxed_str());
+        }
+        // The code admits a stage with a loop watchdog (a recipe row names its slot): a store that lacks the pair was
+        // built before that, and a rebuild makes it.
+        if super::fromsave::has_watchdog(program) {
+            return "recipe_watchdog_row_not_in_this_store_build";
         }
     }
     poison.label()

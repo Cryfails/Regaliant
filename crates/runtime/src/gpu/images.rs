@@ -9640,8 +9640,11 @@ impl Images {
         if how != "exact" {
             return Err(("gpu_image_alias_not_saved", format!("the cache resolves the T# as {how}")));
         }
-        if k.ty3d || is_depth(k.format) || is_compressed(k.format) {
-            return Err(no_read(format!("{:?} 3d={} is not read back", k.format, k.ty3d)));
+        if is_depth(k.format) || is_compressed(k.format) {
+            return Err(no_read(format!("{:?} is not read back", k.format)));
+        }
+        if k.ty3d && k.levels != 1 {
+            return Err(("texture_3d_mips_unmodeled", format!("a 3D image of {} levels is not read back", k.levels)));
         }
         let tb = texel_bytes(k.format) as u64;
         if tb == 0 {
@@ -9651,6 +9654,8 @@ impl Images {
             Some(i) => (i.image, i.gpu_written),
             None => return Err(("gpu_image_not_cached", "the key resolved but holds no image".to_string())),
         };
+        // A 3D image's key holds its depth in `layers`; it is one region of that many slices.
+        let (layers, depth) = if k.ty3d { (1, k.layers) } else { (k.layers, 1) };
         let size: u64 = (0..k.levels).map(|l| level_extent(k.width, k.height, l)).map(|(w, h)| w as u64 * h as u64 * tb * k.layers as u64).sum();
         if size == 0 || size > room {
             return Err(("gpu_image_over_cap", format!("{size} bytes, {room} left")));
@@ -9659,14 +9664,14 @@ impl Images {
         let mut at = 0u64;
         for level in 0..k.levels {
             let (w, h) = level_extent(k.width, k.height, level);
-            for layer in 0..k.layers {
+            for layer in 0..layers {
                 regions.push(
                     vk::BufferImageCopy::default()
                         .buffer_offset(at)
                         .image_subresource(vk::ImageSubresourceLayers { aspect_mask: vk::ImageAspectFlags::COLOR, mip_level: level, base_array_layer: layer, layer_count: 1 })
-                        .image_extent(vk::Extent3D { width: w, height: h, depth: 1 }),
+                        .image_extent(vk::Extent3D { width: w, height: h, depth }),
                 );
-                at += w as u64 * h as u64 * tb;
+                at += w as u64 * h as u64 * depth as u64 * tb;
             }
         }
         let c = ctx();
@@ -9684,7 +9689,7 @@ impl Images {
             c.device.unmap_memory(mem);
             c.device.free_memory(mem, None);
         }
-        Ok((SavedTexels { base: k.base, vkformat: k.format.as_raw(), width: k.width, height: k.height, layers: k.layers, levels: k.levels, data }, gpu_written))
+        Ok((SavedTexels { base: k.base, vkformat: k.format.as_raw(), width: k.width, height: k.height, layers: if k.ty3d { 1 } else { k.layers }, depth: if k.ty3d { k.layers } else { 1 }, levels: k.levels, data }, gpu_written))
     }
 
     /// `read_back_aspect` of one mip level (`width`, `height`: that level's size).

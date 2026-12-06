@@ -249,6 +249,8 @@ pub struct SavedTexels {
     pub width: u32,
     pub height: u32,
     pub layers: u32,
+    /// Slices of a 3D image (`layers` is 1 then, `levels` 1); 1 for a 2D image, an array or a cube.
+    pub depth: u32,
     pub levels: u32,
     pub data: Vec<u8>,
 }
@@ -261,7 +263,7 @@ pub fn level_extent(width: u32, height: u32, level: u32) -> (u32, u32) {
 impl SavedTexels {
     /// Texels of all levels and layers.
     fn texels(&self) -> u64 {
-        (0..self.levels).map(|l| level_extent(self.width, self.height, l)).map(|(w, h)| w as u64 * h as u64).sum::<u64>() * self.layers as u64
+        (0..self.levels).map(|l| level_extent(self.width, self.height, l)).map(|(w, h)| w as u64 * h as u64).sum::<u64>() * self.layers as u64 * self.depth.max(1) as u64
     }
 
     /// Bytes per texel the data holds (None: the data is not a whole number of texels, or empty).
@@ -270,14 +272,15 @@ impl SavedTexels {
         (n > 0 && !self.data.is_empty() && self.data.len() as u64 % n == 0).then(|| (self.data.len() as u64 / n) as u32)
     }
 
-    /// (byte offset, width, height) of one level of one layer.
+    /// (byte offset, width, height) of one level of one layer. For a 3D image (`depth` > 1) the slices of the level follow
+    /// each other, z-major, tightly packed: the offset is the start of the level's slice 0 (layer 0 only).
     pub fn region(&self, level: u32, layer: u32) -> Option<(u64, u32, u32)> {
         if level >= self.levels || layer >= self.layers {
             return None;
         }
         let tb = self.texel_bytes()? as u64;
         let at = |l: u32| level_extent(self.width, self.height, l);
-        let before: u64 = (0..level).map(at).map(|(w, h)| w as u64 * h as u64 * tb * self.layers as u64).sum();
+        let before: u64 = (0..level).map(at).map(|(w, h)| w as u64 * h as u64 * tb * self.layers as u64 * self.depth.max(1) as u64).sum();
         let (w, h) = at(level);
         Some((before + layer as u64 * w as u64 * h as u64 * tb, w, h))
     }
@@ -301,6 +304,8 @@ pub struct GimgRec {
     pub width: u32,
     pub height: u32,
     pub layers: u32,
+    /// Slices of a 3D image; 1 otherwise (a line without `depth=` is 1).
+    pub depth: u32,
     pub levels: u32,
     pub offset: u64,
     pub bytes: u64,
@@ -318,8 +323,17 @@ pub struct GimgMeta {
 impl GimgRec {
     fn text(&self) -> String {
         format!(
-            "base={:x} vkformat={} width={} height={} layers={} levels={} offset={} bytes={} fnv={:016x}",
-            self.base, self.vkformat, self.width, self.height, self.layers, self.levels, self.offset, self.bytes, self.fnv
+            "base={:x} vkformat={} width={} height={} layers={}{} levels={} offset={} bytes={} fnv={:016x}",
+            self.base,
+            self.vkformat,
+            self.width,
+            self.height,
+            self.layers,
+            if self.depth > 1 { format!(" depth={}", self.depth) } else { String::new() },
+            self.levels,
+            self.offset,
+            self.bytes,
+            self.fnv
         )
     }
 
@@ -337,6 +351,7 @@ impl GimgRec {
             width: num("width")? as u32,
             height: num("height")? as u32,
             layers: num("layers")? as u32,
+            depth: if kv.contains_key("depth") { num("depth")? as u32 } else { 1 },
             levels: num("levels")? as u32,
             offset: num("offset")?,
             bytes: num("bytes")?,
@@ -393,6 +408,7 @@ pub fn write_gimg(dir: &Path, i: usize, imgs: &[SavedTexels]) -> std::io::Result
             width: t.width,
             height: t.height,
             layers: t.layers,
+            depth: t.depth,
             levels: t.levels,
             offset: at,
             bytes: t.data.len() as u64,
@@ -415,7 +431,7 @@ pub fn read_gimg(dir: &Path, i: usize, meta: &GimgMeta) -> Result<Vec<SavedTexel
     let mut out = Vec::with_capacity(meta.recs.len());
     for (k, r) in meta.recs.iter().enumerate() {
         let end = r.offset.checked_add(r.bytes).filter(|&e| e <= raw.len() as u64).ok_or_else(|| format!("{}: image {k} lies outside the file", path.display()))?;
-        let t = SavedTexels { base: r.base, vkformat: r.vkformat, width: r.width, height: r.height, layers: r.layers, levels: r.levels, data: raw[r.offset as usize..end as usize].to_vec() };
+        let t = SavedTexels { base: r.base, vkformat: r.vkformat, width: r.width, height: r.height, layers: r.layers, depth: r.depth, levels: r.levels, data: raw[r.offset as usize..end as usize].to_vec() };
         if t.texel_bytes().is_none() {
             return Err(format!("{}: image {k} ({:x}) holds {} bytes, not a whole number of texels of {}x{} x{} layers x{} levels", path.display(), r.base, r.bytes, r.width, r.height, r.layers, r.levels));
         }
@@ -846,9 +862,33 @@ frame.2.cpuv=cpuv-2.bin versions=3
 
     /// Two images: 4x4 RGBA8 (VkFormat 37), 2 levels x 2 layers; and 5x3 R16 (VkFormat 70), 3 levels x 1 layer.
     fn gimg_images() -> Vec<SavedTexels> {
-        let a = SavedTexels { base: 0x4_0010_0000, vkformat: 37, width: 4, height: 4, layers: 2, levels: 2, data: (0..(16 * 2 + 4 * 2) * 4).map(|i| (i * 3 + 1) as u8).collect() };
-        let b = SavedTexels { base: 0x4_0020_0000, vkformat: 70, width: 5, height: 3, layers: 1, levels: 3, data: (0..(15 + 2 + 1) * 2).map(|i| (i * 7 + 5) as u8).collect() };
+        let a = SavedTexels { base: 0x4_0010_0000, vkformat: 37, width: 4, height: 4, layers: 2, depth: 1, levels: 2, data: (0..(16 * 2 + 4 * 2) * 4).map(|i| (i * 3 + 1) as u8).collect() };
+        let b = SavedTexels { base: 0x4_0020_0000, vkformat: 70, width: 5, height: 3, layers: 1, depth: 1, levels: 3, data: (0..(15 + 2 + 1) * 2).map(|i| (i * 7 + 5) as u8).collect() };
         vec![a, b]
+    }
+
+    /// A 3D image: one layer, one level, `depth` slices z-major. Its line names `depth=`; a line without it reads as 1.
+    #[test]
+    fn a_3d_image_round_trips_with_its_depth_and_a_2d_line_is_unchanged() {
+        let dir = scratch("gimg3d");
+        std::fs::create_dir_all(&dir).unwrap();
+        let v = SavedTexels { base: 0x10_f84e_0000, vkformat: 109, width: 4, height: 3, layers: 1, depth: 5, levels: 1, data: (0..4 * 3 * 5 * 8).map(|i| (i * 5 + 2) as u8).collect() };
+        assert_eq!((v.texel_bytes(), v.region(0, 0), v.region(0, 1)), (Some(8), Some((0, 4, 3)), None));
+        let mut imgs = gimg_images();
+        imgs.push(v.clone());
+        let m = write_gimg(&dir, 0, &imgs).unwrap();
+        assert_eq!(read_gimg(&dir, 0, &m).unwrap(), imgs);
+        let f = FrameMeta { flip: 1, display: None, holes: vec![], cpuw: None, cpuv: None, gimg: Some(m.clone()) };
+        let text = Meta { screen: "s".into(), exe: "e".into(), frames: vec![f] }.render();
+        assert!(text.contains("layers=1 depth=5 levels=1"), "{text}");
+        assert!(!text.lines().filter(|l| l.starts_with("gimg.0.0=") || l.starts_with("gimg.0.1=")).any(|l| l.contains("depth=")), "a 2D line has no depth: {text}");
+        let kv: HashMap<String, String> = text.lines().filter_map(|l| l.split_once('=')).map(|(k, v)| (k.to_string(), v.to_string())).collect();
+        assert_eq!(parse_gimg(0, &|k| kv.get(k).map(String::as_str)).unwrap(), Some(m));
+        // A byte count that is not whole slices of texels is refused.
+        let mut cut = v;
+        cut.data.pop();
+        assert_eq!(cut.texel_bytes(), None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

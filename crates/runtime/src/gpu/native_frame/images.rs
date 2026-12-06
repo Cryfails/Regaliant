@@ -546,6 +546,8 @@ pub struct Region {
     /// The mip's size in texels.
     pub width: u32,
     pub height: u32,
+    /// Slices the copy covers: 1, except one region of a whole 3D mip (slices z-major, tightly packed).
+    pub depth: u32,
 }
 
 /// Alignment of each copy's start in the staging buffer (a multiple of every texel and block size, and of 4).
@@ -566,7 +568,7 @@ pub fn detile_slice_levels(layout: &NativeLayout, slice: &[u8], layer: u32, mips
         let bytes = m.width as usize * m.height as usize * (1usize << layout.elem_log2);
         staging.resize(at + bytes, 0);
         layout.detile_mip_into(slice, mip, 0, &mut staging[at..at + bytes]);
-        regions.push(Region { mip: mip as u32, layer, buffer_offset: at as u64, width: m.texel_w, height: m.texel_h });
+        regions.push(Region { mip: mip as u32, layer, buffer_offset: at as u64, width: m.texel_w, height: m.texel_h, depth: 1 });
     }
 }
 
@@ -583,7 +585,7 @@ pub fn compressed_hole_mips(width: u32, height: u32, mips: impl IntoIterator<Ite
         let (w, h) = ((width >> mip).max(1), (height >> mip).max(1));
         let at = staging.len().next_multiple_of(STAGE_ALIGN);
         staging.resize(at + w.div_ceil(4) as usize * h.div_ceil(4) as usize * block_bytes as usize, 0xFF);
-        regions.push(Region { mip, layer, buffer_offset: at as u64, width: w, height: h });
+        regions.push(Region { mip, layer, buffer_offset: at as u64, width: w, height: h, depth: 1 });
     }
 }
 
@@ -592,22 +594,26 @@ const GPU_IMAGE_HOLE: &str = "gpu_image_contents";
 
 /// Whether the saved texels are the contents of a native image of this spec: native's own format, size and layer count, the
 /// texel size that format has, and levels that reach `last_level` (the last level the view reads). Nothing is converted.
-pub fn saved_texels_fit(t: &SavedTexels, format: vk::Format, width: u32, height: u32, layers: u32, last_level: u32) -> bool {
+/// `depth` is the slice count of a 3D plan (1 for 2D, arrays and cubes): a 3D image fits only a 3D save of that depth, one
+/// layer and one level, and a 2D plan never takes a 3D save.
+pub fn saved_texels_fit(t: &SavedTexels, format: vk::Format, width: u32, height: u32, layers: u32, depth: u32, last_level: u32) -> bool {
     let bytes = old::texel_bytes(format);
-    bytes != 0 && !old::is_depth(format) && t.vkformat == format.as_raw() && (t.width, t.height, t.layers) == (width, height, layers) && t.levels > last_level && t.texel_bytes() == Some(bytes)
+    let shape = depth == t.depth.max(1) && (depth <= 1 || (layers == 1 && t.levels == 1));
+    bytes != 0 && !old::is_depth(format) && shape && t.vkformat == format.as_raw() && (t.width, t.height, t.layers) == (width, height, layers) && t.levels > last_level && t.texel_bytes() == Some(bytes)
 }
 
 /// Copies the levels `mips` of every layer of saved texels into the staging buffer and the copy list (level `mip` of layer
 /// `layer` is one region; each region starts aligned). The caller checked `saved_texels_fit`.
 pub fn upload_saved(t: &SavedTexels, mips: std::ops::RangeInclusive<u32>, staging: &mut Vec<u8>, regions: &mut Vec<Region>) {
+    let depth = t.depth.max(1);
     for layer in 0..t.layers {
         for mip in mips.clone() {
             let Some((off, w, h)) = t.region(mip, layer) else { continue };
-            let bytes = w as usize * h as usize * t.texel_bytes().unwrap_or(0) as usize;
+            let bytes = w as usize * h as usize * depth as usize * t.texel_bytes().unwrap_or(0) as usize;
             let at = staging.len().next_multiple_of(STAGE_ALIGN);
             staging.resize(at, 0);
             staging.extend_from_slice(&t.data[off as usize..off as usize + bytes]);
-            regions.push(Region { mip, layer, buffer_offset: at as u64, width: w, height: h });
+            regions.push(Region { mip, layer, buffer_offset: at as u64, width: w, height: h, depth });
         }
     }
 }
@@ -622,7 +628,7 @@ fn first_upload(p: &Plan, layout: &NativeLayout, arena: &dyn Arena, names: &mut 
     let last = p.view.as_ref().map_or(p.levels.saturating_sub(1), |v| v.last_level);
     let first = p.view.as_ref().map_or(0, |v| v.base_level);
     match saved {
-        Some(t) if saved_texels_fit(t, p.format, p.width, p.height, p.layers, last) => {
+        Some(t) if saved_texels_fit(t, p.format, p.width, p.height, p.layers, 1, last) => {
             upload_saved(t, first..=last, staging, regions);
             (0..p.layers).collect()
         }
@@ -1210,7 +1216,7 @@ impl NativeImages {
                     vk::BufferImageCopy::default()
                         .buffer_offset(r.buffer_offset)
                         .image_subresource(vk::ImageSubresourceLayers { aspect_mask: copy_aspect, mip_level: r.mip, base_array_layer: r.layer, layer_count: 1 })
-                        .image_extent(vk::Extent3D { width: r.width, height: r.height, depth: 1 })
+                        .image_extent(vk::Extent3D { width: r.width, height: r.height, depth: r.depth })
                 })
                 .collect();
             unsafe { c.device.cmd_copy_buffer_to_image(io.rec.cmd(), buffer, image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &copies) };

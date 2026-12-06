@@ -874,11 +874,31 @@ fn saved_rgba(base: u64, vkformat: i32) -> SavedTexels {
             data.extend((0..w * h * 4).map(|k| (k as u8).wrapping_add((level * 16 + layer) as u8) | 1));
         }
     }
-    SavedTexels { base, vkformat, width: 256, height: 256, layers: 3, levels: 6, data }
+    SavedTexels { base, vkformat, width: 256, height: 256, layers: 3, depth: 1, levels: 6, data }
 }
 
 fn plan_of(s: &TextureSpec) -> Plan {
     Plan { base: s.t.base, format: s.format, width: s.t.width, height: s.t.height, levels: s.levels, layers: s.layers, cube: false, made: Made::Texture, layout: s.layout.clone(), start_hole: None, stencil_hole: false, view: view_fill(s) }
+}
+
+#[test]
+fn saved_3d_texels_fit_only_a_3d_plan_of_the_same_depth_and_upload_as_one_region() {
+    let fmt = vk::Format::R32G32_UINT;
+    let vol = SavedTexels { base: 0x10_f84e_0000, vkformat: fmt.as_raw(), width: 8, height: 4, layers: 1, depth: 6, levels: 1, data: (0..8 * 4 * 6 * 8).map(|i| (i % 251) as u8).collect() };
+    assert!(saved_texels_fit(&vol, fmt, 8, 4, 1, 6, 0));
+    assert!(!saved_texels_fit(&vol, fmt, 8, 4, 1, 1, 0), "a 2D plan never takes a 3D save");
+    assert!(!saved_texels_fit(&vol, fmt, 8, 4, 1, 5, 0), "another depth");
+    assert!(!saved_texels_fit(&vol, fmt, 8, 4, 6, 6, 0), "a 3D plan has one layer");
+    let (mut staging, mut regions) = (Vec::new(), Vec::new());
+    upload_saved(&vol, 0..=0, &mut staging, &mut regions);
+    assert_eq!(regions, vec![Region { mip: 0, layer: 0, buffer_offset: 0, width: 8, height: 4, depth: 6 }]);
+    assert_eq!(staging, vol.data, "the slices go up z-major as saved");
+    // Where it must change nothing: a 2D save still fits a 2D plan and uploads regions of depth 1.
+    let flat = SavedTexels { depth: 1, layers: 2, data: vol.data[..8 * 4 * 2 * 8].to_vec(), ..vol };
+    assert!(saved_texels_fit(&flat, fmt, 8, 4, 2, 1, 0));
+    let (mut staging, mut regions) = (Vec::new(), Vec::new());
+    upload_saved(&flat, 0..=0, &mut staging, &mut regions);
+    assert!(regions.len() == 2 && regions.iter().all(|r| r.depth == 1), "{regions:?}");
 }
 
 #[test]

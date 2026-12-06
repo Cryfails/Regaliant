@@ -112,6 +112,9 @@ pub mod refusal {
     pub const BUFFER_EMPTY: &str = "buffer_empty";
     pub const BINDING_MISMATCH: &str = "binding_resource_mismatch";
     pub const IMAGE_TABLE: &str = "image_table_unsupported";
+    /// An entry of an image table that is no usable T# (a null base, a format or type no image has, or another dimension
+    /// than the table's first): the whole array is bound, so none may be unusable.
+    pub const IMAGE_TABLE_ENTRY: &str = "image_table_entry_unusable";
     pub const TEXTURE_IS_TARGET: &str = "texture_is_target";
     /// The draw samples the image of its own depth target and writes depth or stencil: no source gives that read a
     /// fixed value, so it stays refused (the read-only depth form needs a draw that writes neither).
@@ -437,8 +440,8 @@ pub fn code_changed(seen: Option<(u64, u64)>, now: u64, frame: u64) -> bool {
 // The device
 // ---------------------------------------------------------------------------------------------
 
-/// One descriptor write of the draw's push set.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// One descriptor write of the draw's descriptor set (pushed, or written into an ordinary set).
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DescWrite {
     Buffer { binding: u32, uniform: bool, buffer: vk::Buffer, offset: u64, range: u64 },
     Image { binding: u32, view: vk::ImageView },
@@ -447,6 +450,9 @@ pub enum DescWrite {
     /// A sampled view of the draw's own depth target, written with layout DEPTH_STENCIL_READ_ONLY_OPTIMAL (the layout
     /// the draw's `Use::Depth { write: false }` leaves the image in).
     DepthRead { binding: u32, view: vk::ImageView },
+    /// An image table: the array's `IMAGE_TABLE_LEN` sampled views in order (null past the table's own entries), each with
+    /// whether its image is read as a depth plane (DEPTH_STENCIL_READ_ONLY_OPTIMAL, else GENERAL).
+    ImageTable { binding: u32, views: Vec<(vk::ImageView, bool)> },
 }
 
 /// The Vulkan side of the lane: every call records into the command buffer `cb` the recorder hands out.
@@ -462,6 +468,12 @@ pub trait DrawDevice {
     fn set_state(&mut self, cb: vk::CommandBuffer, old: Option<&EmitState>, new: &EmitState);
     fn bind_shaders(&mut self, cb: vk::CommandBuffer, vertex: vk::ShaderEXT, pixel: Option<vk::ShaderEXT>);
     fn push_descriptors(&mut self, cb: vk::CommandBuffer, layout: vk::PipelineLayout, writes: &[DescWrite]);
+    /// The same writes for a program whose set layout is not a push layout (more descriptors than `maxPushDescriptors`
+    /// guarantees, an image table's 64 images): written into a set allocated for the draw and bound. Refused by name when no
+    /// set can be had.
+    fn bind_set(&mut self, _cb: vk::CommandBuffer, _layout: vk::PipelineLayout, _set_layout: vk::DescriptorSetLayout, _writes: &[DescWrite]) -> Result<(), &'static str> {
+        Err(cs_refusal::DESCRIPTOR_SET_UNAVAILABLE)
+    }
     /// The 8-byte SGPR push range: the dword offsets of the vertex and the pixel stage's data.
     fn push_sgpr_bases(&mut self, cb: vk::CommandBuffer, layout: vk::PipelineLayout, bases: [u32; 2]);
     fn draw(&mut self, cb: vk::CommandBuffer, vertices: u32);
@@ -488,11 +500,63 @@ const RING_BYTES: u64 = 16 << 20;
 /// (the offset a SET_SH_REG of it carries). The GS stage has 32 user words from there; an NGG draw's vertex stage is it.
 const GS_USER_DATA: u32 = 0x8C;
 
+/// The Vulkan writes of `writes` (their buffer and image infos kept alive for `f`), for a push or for a set.
+fn with_descriptor_writes<R>(writes: &[DescWrite], f: impl FnOnce(&[vk::WriteDescriptorSet]) -> R) -> R {
+    let buffers: Vec<[vk::DescriptorBufferInfo; 1]> = writes
+        .iter()
+        .map(|w| match *w {
+            DescWrite::Buffer { buffer, offset, range, .. } => [vk::DescriptorBufferInfo { buffer, offset, range }],
+            _ => [vk::DescriptorBufferInfo::default()],
+        })
+        .collect();
+    let images: Vec<[vk::DescriptorImageInfo; 1]> = writes
+        .iter()
+        .map(|w| match *w {
+            DescWrite::Image { view, .. } | DescWrite::StorageImage { view, .. } => [vk::DescriptorImageInfo { sampler: vk::Sampler::null(), image_view: view, image_layout: vk::ImageLayout::GENERAL }],
+            DescWrite::DepthRead { view, .. } => [vk::DescriptorImageInfo { sampler: vk::Sampler::null(), image_view: view, image_layout: vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL }],
+            DescWrite::Sampler { sampler, .. } => [vk::DescriptorImageInfo { sampler, image_view: vk::ImageView::null(), image_layout: vk::ImageLayout::UNDEFINED }],
+            _ => [vk::DescriptorImageInfo::default()],
+        })
+        .collect();
+    // An image table's entries: one info each, in the array's order (an empty list, no allocation, for every other write).
+    let tables: Vec<Vec<vk::DescriptorImageInfo>> = writes
+        .iter()
+        .map(|w| match w {
+            DescWrite::ImageTable { views, .. } => views
+                .iter()
+                .map(|&(view, depth)| vk::DescriptorImageInfo {
+                    sampler: vk::Sampler::null(),
+                    image_view: view,
+                    image_layout: if depth { vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL } else { vk::ImageLayout::GENERAL },
+                })
+                .collect(),
+            _ => Vec::new(),
+        })
+        .collect();
+    let sets: Vec<vk::WriteDescriptorSet> = writes
+        .iter()
+        .enumerate()
+        .map(|(i, w)| match w {
+            DescWrite::Buffer { binding, uniform, .. } => vk::WriteDescriptorSet::default()
+                .dst_binding(*binding)
+                .descriptor_type(if *uniform { vk::DescriptorType::UNIFORM_BUFFER } else { vk::DescriptorType::STORAGE_BUFFER })
+                .buffer_info(&buffers[i]),
+            DescWrite::Image { binding, .. } | DescWrite::DepthRead { binding, .. } => vk::WriteDescriptorSet::default().dst_binding(*binding).descriptor_type(vk::DescriptorType::SAMPLED_IMAGE).image_info(&images[i]),
+            DescWrite::StorageImage { binding, .. } => vk::WriteDescriptorSet::default().dst_binding(*binding).descriptor_type(vk::DescriptorType::STORAGE_IMAGE).image_info(&images[i]),
+            DescWrite::Sampler { binding, .. } => vk::WriteDescriptorSet::default().dst_binding(*binding).descriptor_type(vk::DescriptorType::SAMPLER).image_info(&images[i]),
+            DescWrite::ImageTable { binding, .. } => vk::WriteDescriptorSet::default().dst_binding(*binding).descriptor_type(vk::DescriptorType::SAMPLED_IMAGE).image_info(&tables[i]),
+        })
+        .collect();
+    f(&sets)
+}
+
 /// The real device: the process's Vulkan context and its shader-object device (`ctx().direct`).
 pub struct VkDraw {
     ring: vk::Buffer,
     mapped: *mut u8,
     used: u64,
+    /// The frame's ordinary (non-push) descriptor sets (`setpool`).
+    sets: super::setpool::SetPool,
     /// The loop watchdog's buffer (`WATCHDOG_SLOTS` slots), made at the first draw that has a loop.
     #[cfg(feature = "loop-watchdog")]
     watchdog: Option<vk::Buffer>,
@@ -505,7 +569,7 @@ impl VkDraw {
             return Err("the shader-object device is not up (direct::device::enable_tool before vk::init)".into());
         }
         let (ring, _mem, mapped) = c.host_buffer(RING_BYTES, vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::UNIFORM_BUFFER)?;
-        Ok(VkDraw { ring, mapped, used: 0, #[cfg(feature = "loop-watchdog")] watchdog: None })
+        Ok(VkDraw { ring, mapped, used: 0, sets: Default::default(), #[cfg(feature = "loop-watchdog")] watchdog: None })
     }
 }
 
@@ -535,6 +599,8 @@ impl DrawDevice for VkDraw {
 
     fn begin_frame(&mut self) {
         self.used = 0;
+        // The earlier frame is complete: every ordinary set it used is free again, all at once.
+        self.sets.reset();
     }
 
     fn begin_rendering(&mut self, cb: vk::CommandBuffer, views: &PassViews) {
@@ -579,36 +645,18 @@ impl DrawDevice for VkDraw {
     }
 
     fn push_descriptors(&mut self, cb: vk::CommandBuffer, layout: vk::PipelineLayout, writes: &[DescWrite]) {
-        let buffers: Vec<[vk::DescriptorBufferInfo; 1]> = writes
-            .iter()
-            .map(|w| match *w {
-                DescWrite::Buffer { buffer, offset, range, .. } => [vk::DescriptorBufferInfo { buffer, offset, range }],
-                _ => [vk::DescriptorBufferInfo::default()],
-            })
-            .collect();
-        let images: Vec<[vk::DescriptorImageInfo; 1]> = writes
-            .iter()
-            .map(|w| match *w {
-                DescWrite::Image { view, .. } | DescWrite::StorageImage { view, .. } => [vk::DescriptorImageInfo { sampler: vk::Sampler::null(), image_view: view, image_layout: vk::ImageLayout::GENERAL }],
-                DescWrite::DepthRead { view, .. } => [vk::DescriptorImageInfo { sampler: vk::Sampler::null(), image_view: view, image_layout: vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL }],
-                DescWrite::Sampler { sampler, .. } => [vk::DescriptorImageInfo { sampler, image_view: vk::ImageView::null(), image_layout: vk::ImageLayout::UNDEFINED }],
-                _ => [vk::DescriptorImageInfo::default()],
-            })
-            .collect();
-        let sets: Vec<vk::WriteDescriptorSet> = writes
-            .iter()
-            .enumerate()
-            .map(|(i, w)| match *w {
-                DescWrite::Buffer { binding, uniform, .. } => vk::WriteDescriptorSet::default()
-                    .dst_binding(binding)
-                    .descriptor_type(if uniform { vk::DescriptorType::UNIFORM_BUFFER } else { vk::DescriptorType::STORAGE_BUFFER })
-                    .buffer_info(&buffers[i]),
-                DescWrite::Image { binding, .. } | DescWrite::DepthRead { binding, .. } => vk::WriteDescriptorSet::default().dst_binding(binding).descriptor_type(vk::DescriptorType::SAMPLED_IMAGE).image_info(&images[i]),
-                DescWrite::StorageImage { binding, .. } => vk::WriteDescriptorSet::default().dst_binding(binding).descriptor_type(vk::DescriptorType::STORAGE_IMAGE).image_info(&images[i]),
-                DescWrite::Sampler { binding, .. } => vk::WriteDescriptorSet::default().dst_binding(binding).descriptor_type(vk::DescriptorType::SAMPLER).image_info(&images[i]),
-            })
-            .collect();
-        unsafe { crate::gpu::vk::ctx().push_descriptors(cb, vk::PipelineBindPoint::GRAPHICS, layout, 0, &sets) };
+        with_descriptor_writes(writes, |sets| unsafe { crate::gpu::vk::ctx().push_descriptors(cb, vk::PipelineBindPoint::GRAPHICS, layout, 0, sets) });
+    }
+
+    fn bind_set(&mut self, cb: vk::CommandBuffer, layout: vk::PipelineLayout, set_layout: vk::DescriptorSetLayout, writes: &[DescWrite]) -> Result<(), &'static str> {
+        let set = self.sets.set_for(set_layout)?;
+        let c = crate::gpu::vk::ctx();
+        with_descriptor_writes(writes, |sets| unsafe {
+            let sets: Vec<vk::WriteDescriptorSet> = sets.iter().map(|w| w.dst_set(set)).collect();
+            c.device.update_descriptor_sets(&sets, &[]);
+            c.device.cmd_bind_descriptor_sets(cb, vk::PipelineBindPoint::GRAPHICS, layout, 0, &[set], &[]);
+        });
+        Ok(())
     }
 
     fn push_sgpr_bases(&mut self, cb: vk::CommandBuffer, layout: vk::PipelineLayout, bases: [u32; 2]) {
@@ -769,6 +817,9 @@ pub enum Item {
     Sgpr { binding: u32, uniform: bool },
     Buffer { binding: u32, res: usize },
     Image { binding: u32, res: usize },
+    /// A table of T#s the stage indexes at run time (`ResKind::ImageTable`): one binding of `IMAGE_TABLE_LEN` sampled
+    /// images, an array every entry of which is bound.
+    ImageTable { binding: u32, res: usize },
     Sampler { binding: u32, res: usize },
     /// The stage's loop-watchdog scratch buffer: a slot of the draw lane's own zeroed buffer.
     #[cfg(feature = "loop-watchdog")]
@@ -793,6 +844,7 @@ impl StageIo {
                 BindingKind::SgprUniform => Item::Sgpr { binding: b.binding, uniform: true },
                 BindingKind::Buffer(res) => Item::Buffer { binding: b.binding, res },
                 BindingKind::Image(res) => Item::Image { binding: b.binding, res },
+                BindingKind::ImageArray(res) => Item::ImageTable { binding: b.binding, res },
                 BindingKind::Sampler(res) => Item::Sampler { binding: b.binding, res },
                 BindingKind::CompareSampler(_) => return Err(refusal::COMPARE_SAMPLER),
                 #[cfg(feature = "loop-watchdog")]
@@ -822,6 +874,15 @@ impl StageIo {
         match self.resources.get(res) {
             Some(Resolved::Image(t)) => Ok(t.raw),
             Some(Resolved::ImageTable(_)) => Err(refusal::IMAGE_TABLE),
+            _ => Err(refusal::BINDING_MISMATCH),
+        }
+    }
+
+    /// The T#s of the table a resource names, every entry a usable T# (`stagedecode`'s resolution kept the ones it could not
+    /// use as holes in the list: an array the shader may index at any entry binds none of them unproven).
+    fn table(&self, res: usize) -> Result<Vec<[u32; 8]>, &'static str> {
+        match self.resources.get(res) {
+            Some(Resolved::ImageTable(entries)) => entries.iter().map(|e| e.map(|t| t.raw).ok_or(refusal::IMAGE_TABLE_ENTRY)).collect(),
             _ => Err(refusal::BINDING_MISMATCH),
         }
     }
@@ -923,6 +984,7 @@ fn check_program(program: &GraphicsProgram, stage: GfxStage, items: &[Item]) -> 
             Item::Sgpr { .. } => true,
             Item::Buffer { res, .. } => named(res, BindKind::Buffer),
             Item::Image { res, .. } => named(res, BindKind::Image),
+            Item::ImageTable { res, .. } => named(res, BindKind::ImageTable),
             Item::Sampler { res, .. } => named(res, BindKind::Sampler),
             #[cfg(feature = "loop-watchdog")]
             Item::Watchdog { binding } => program.watchdogs.contains(&(stage, binding)),
@@ -953,6 +1015,60 @@ enum UseKey {
     Watchdog,
     /// A T# a pixel stage stores to.
     StorageTexture([u32; 8]),
+}
+
+/// The texture the T# `t` names, fetched for the draw whose group is `g`: made once for every binding of the draw that
+/// names it (`table_uses`: what a table's instructions do with its entries, merged with the plain bindings' of the same T#),
+/// refused when it is a target of the draw or aliases one (the draw's own depth target is read in its read-only form).
+#[allow(clippy::too_many_arguments)]
+fn bind_texture(
+    cx: &mut Ctx<'_>, g: &mut Group, grown: &mut u64, facts: &DsFacts, pair: &StagePair, v_items: &[Item], p_items: &[Item],
+    t: [u32; 8], table_uses: ImageUses,
+) -> Result<(), &'static str> {
+    if g.textures.iter().any(|(k, _)| *k == t) {
+        return Ok(());
+    }
+    // Every operation of both stages on this T# (a T# bound in two stages is made once).
+    let mut uses = table_uses;
+    for (o, its) in [(Some(&pair.vertex), v_items), (pair.pixel.as_ref(), p_items)] {
+        let Some(o) = o else { continue };
+        for it in its {
+            match *it {
+                Item::Image { res, .. } if o.texture(res).is_ok_and(|w| w == t) => uses = uses.merge(o.image_uses_of(res)),
+                Item::ImageTable { res, .. } if o.table(res).is_ok_and(|e| e.contains(&t)) => uses = uses.merge(o.image_uses_of(res)),
+                _ => {}
+            }
+        }
+    }
+    let s = cx.images.texture_used(&mut cx.io, &t, false, uses)?;
+    // This read made the image of a surface larger (a read of more layers than a bind named): a handle an earlier fetch of
+    // this draw holds on that base is the image that was replaced.
+    if cx.images.grown() != *grown {
+        *grown = cx.images.grown();
+        if g.colors.iter().flatten().chain(g.depth.iter()).chain(g.textures.iter().map(|(_, a)| a)).chain(g.storage.iter().map(|(_, a)| a)).any(|a| a.base == s.base) {
+            return Err(super::images::name::SURFACE_GROWN_IN_FETCH);
+        }
+    }
+    if g.colors.iter().flatten().any(|a| a.image == s.image) {
+        return Err(refusal::TEXTURE_IS_TARGET);
+    }
+    if g.depth.iter().any(|a| a.image == s.image) {
+        // The draw's own depth target as a texture: read-only depth form, only when the draw writes neither depth nor
+        // stencil (no clear either) and the view is the depth plane.
+        if facts.z_write || facts.s_write || facts.clear_z || facts.clear_s {
+            return Err(refusal::TEXTURE_IS_TARGET_DEPTH_WRITTEN);
+        }
+        // One plane of the target: the depth plane, or the stencil plane of a depth and stencil image.
+        if s.aspect != vk::ImageAspectFlags::DEPTH && s.aspect != vk::ImageAspectFlags::STENCIL {
+            return Err(refusal::TEXTURE_IS_TARGET);
+        }
+        g.depth_read.push(t);
+    }
+    if g.storage.iter().any(|(_, w)| w.image == s.image) {
+        return Err(refusal::STORAGE_IMAGE_ALIASED);
+    }
+    g.textures.push((t, s));
+    Ok(())
 }
 
 /// One open rendering instance and what its draws have declared and resolved.
@@ -1240,25 +1356,33 @@ fn unrun_findings(cx: &Ctx<'_>, pair: &StagePair, items: [&[Item]; 2], issue: &I
                         found!(refusal::UNRUN_WRITER_READ, r.base, unrun.roots_or_unknown(r), true);
                     }
                 }
-                Item::Image { res, .. } => {
-                    let t = match io.texture(res) {
+                Item::Image { .. } | Item::ImageTable { .. } => {
+                    // A table's every entry is read as a plain texture is: the shader may index any of them.
+                    let textures = match *item {
+                        Item::Image { res, .. } => io.texture(res).map(|t| vec![t]),
+                        Item::ImageTable { res, .. } => io.table(res),
+                        _ => unreachable!(),
+                    };
+                    let textures = match textures {
                         Ok(t) => t,
                         Err(e) => return (out, Some(e)),
                     };
-                    let d = Tsharp::decode(&t);
-                    let bytes = super::images::texture_bytes(&t).ok();
-                    if bytes.is_some_and(|r| unrun.covers_memory(r)) {
-                        found!(hole::READ_BEFORE_WRITE, d.base, image_roots(cx, d.base, bytes), true);
-                    }
-                    // The image's own contents, level by level over the view: nothing that ran wrote them and the save does not
-                    // prove them.
-                    if let Some((name, _level, refused)) = cx.images.unproven_contents_why(d.base, d.base_level, d.last_level, super::images::texture_layers(&t)) {
-                        found!(name, d.base, if refused { image_roots(cx, d.base, bytes) } else { Vec::new() }, refused);
-                    }
-                    // `--run-all`: something tainted or refused wrote the surface, whatever the ledger says of it now.
-                    if run_all {
-                        if let Some(roots) = unrun.image_taint_roots(d.base) {
-                            found!(hole::READ_BEFORE_WRITE, d.base, roots, true);
+                    for t in textures {
+                        let d = Tsharp::decode(&t);
+                        let bytes = super::images::texture_bytes(&t).ok();
+                        if bytes.is_some_and(|r| unrun.covers_memory(r)) {
+                            found!(hole::READ_BEFORE_WRITE, d.base, image_roots(cx, d.base, bytes), true);
+                        }
+                        // The image's own contents, level by level over the view: nothing that ran wrote them and the save does
+                        // not prove them.
+                        if let Some((name, _level, refused)) = cx.images.unproven_contents_why(d.base, d.base_level, d.last_level, super::images::texture_layers(&t)) {
+                            found!(name, d.base, if refused { image_roots(cx, d.base, bytes) } else { Vec::new() }, refused);
+                        }
+                        // `--run-all`: something tainted or refused wrote the surface, whatever the ledger says of it now.
+                        if run_all {
+                            if let Some(roots) = unrun.image_taint_roots(d.base) {
+                                found!(hole::READ_BEFORE_WRITE, d.base, roots, true);
+                            }
                         }
                     }
                 }
@@ -1931,6 +2055,14 @@ impl DrawLane {
                         needs.push(UseKey::Buffer { base: r.base, len: r.len, write: io.is_written(res) });
                     }
                     Item::Image { res, .. } => needs.push(UseKey::Texture(io.texture(res)?)),
+                    Item::ImageTable { res, .. } => {
+                        for t in io.table(res)? {
+                            let key = UseKey::Texture(t);
+                            if !needs.contains(&key) {
+                                needs.push(key);
+                            }
+                        }
+                    }
                     Item::Sampler { res, .. } => {
                         io.sampler(res)?;
                     }
@@ -2055,6 +2187,19 @@ impl DrawLane {
                         let depth_image = s.image_aspect.intersects(vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL);
                         stage_writes.push(if group.depth_read.contains(&t) || depth_image { DescWrite::DepthRead { binding, view: s.view } } else { DescWrite::Image { binding, view: s.view } });
                     }
+                    Item::ImageTable { binding, res } => {
+                        // Every entry, its view and the layout the entry's image is read in.
+                        let mut views = Vec::new();
+                        for t in io.table(res)? {
+                            let (_, s) = group.textures.iter().find(|(k, _)| *k == t).ok_or(refusal::BINDING_MISMATCH)?;
+                            let depth_image = s.image_aspect.intersects(vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL);
+                            views.push((s.view, group.depth_read.contains(&t) || depth_image));
+                        }
+                        // The array is `IMAGE_TABLE_LEN` descriptors wide and every one is statically used: the entries past the
+                        // table's own are null descriptors (the device enables `nullDescriptor`), never read by the shader.
+                        views.resize(tr::IMAGE_TABLE_LEN as usize, (vk::ImageView::null(), false));
+                        stage_writes.push(DescWrite::ImageTable { binding, views });
+                    }
                     Item::Sampler { binding, res } => {
                         let s = (io.sampler(res)?, io.uses_of(res));
                         let (_, smp) = group.samplers.iter().find(|(k, _)| *k == s).ok_or(refusal::BINDING_MISMATCH)?;
@@ -2083,7 +2228,13 @@ impl DrawLane {
             sgpr_pc_used |= io.sgpr_pc.is_some();
             writes.extend(stage_writes);
         }
-        self.dev.push_descriptors(cb, program.pipeline_layout, &writes);
+        // A program with more descriptors than a push set holds (an image table is 64) has an ordinary set layout: its set is
+        // allocated for the draw, written and bound; the sets of a frame are all freed when the next frame starts.
+        if program.push {
+            self.dev.push_descriptors(cb, program.pipeline_layout, &writes);
+        } else {
+            self.dev.bind_set(cb, program.pipeline_layout, program.set_layout, &writes)?;
+        }
         if sgpr_pc_used {
             // Each stage's data block starts at its binding's offset: the dword offset the shader adds is 0.
             self.dev.push_sgpr_bases(cb, program.pipeline_layout, [0, 0]);
@@ -2275,49 +2426,15 @@ impl DrawLane {
                     }
                     Item::Image { res, .. } => {
                         let t = io.texture(res)?;
-                        if g.textures.iter().any(|(k, _)| *k == t) {
-                            continue;
+                        bind_texture(cx, &mut g, &mut grown, facts, pair, v_items, p_items, t, ImageUses::default())?;
+                    }
+                    Item::ImageTable { res, .. } => {
+                        // Every entry of the array, each as a plain texture of the draw, with what the table's own
+                        // instructions do with an entry added to what the stages do with the same T#.
+                        let uses = io.image_uses_of(res);
+                        for t in io.table(res)? {
+                            bind_texture(cx, &mut g, &mut grown, facts, pair, v_items, p_items, t, uses)?;
                         }
-                        // Every operation of both stages on this T# (a T# bound in two stages is made once).
-                        let mut uses = ImageUses::default();
-                        for (o, its) in [(Some(&pair.vertex), v_items), (pair.pixel.as_ref(), p_items)] {
-                            let Some(o) = o else { continue };
-                            for it in its {
-                                if let Item::Image { res, .. } = *it {
-                                    if o.texture(res).is_ok_and(|w| w == t) {
-                                        uses = uses.merge(o.image_uses_of(res));
-                                    }
-                                }
-                            }
-                        }
-                        let s = cx.images.texture_used(&mut cx.io, &t, false, uses)?;
-                        // This read made the image of a surface larger (a read of more layers than a bind named): a handle
-                        // an earlier fetch of this draw holds on that base is the image that was replaced.
-                        if cx.images.grown() != grown {
-                            grown = cx.images.grown();
-                            if g.colors.iter().flatten().chain(g.depth.iter()).chain(g.textures.iter().map(|(_, a)| a)).chain(g.storage.iter().map(|(_, a)| a)).any(|a| a.base == s.base) {
-                                return Err(super::images::name::SURFACE_GROWN_IN_FETCH);
-                            }
-                        }
-                        if g.colors.iter().flatten().any(|a| a.image == s.image) {
-                            return Err(refusal::TEXTURE_IS_TARGET);
-                        }
-                        if g.depth.iter().any(|a| a.image == s.image) {
-                            // The draw's own depth target as a texture: read-only depth form, only when the draw writes
-                            // neither depth nor stencil (no clear either) and the view is the depth plane.
-                            if facts.z_write || facts.s_write || facts.clear_z || facts.clear_s {
-                                return Err(refusal::TEXTURE_IS_TARGET_DEPTH_WRITTEN);
-                            }
-                            // One plane of the target: the depth plane, or the stencil plane of a depth and stencil image.
-                            if s.aspect != vk::ImageAspectFlags::DEPTH && s.aspect != vk::ImageAspectFlags::STENCIL {
-                                return Err(refusal::TEXTURE_IS_TARGET);
-                            }
-                            g.depth_read.push(t);
-                        }
-                        if g.storage.iter().any(|(_, w)| w.image == s.image) {
-                            return Err(refusal::STORAGE_IMAGE_ALIASED);
-                        }
-                        g.textures.push((t, s));
                     }
                     Item::Sampler { res, .. } => {
                         let s = (io.sampler(res)?, io.uses_of(res));

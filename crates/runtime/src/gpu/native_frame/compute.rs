@@ -107,8 +107,14 @@ pub mod refusal {
     pub const DESC_NOT_PROVEN: &str = "desc_not_proven";
     /// An image table's length is not proven: a V# with no range check, or a pointer the analysis saw no entry loaded through.
     pub const IMAGE_TABLE_EXTENT: &str = "image_table_extent_unknown";
-    /// An image table of no entry, or of more than the `IMAGE_TABLE_LEN` entries the translation indexes.
-    pub const IMAGE_TABLE_ENTRIES: &str = "image_table_entries_out_of_range";
+    /// A V# table with no range check (OOB_SELECT 2): its record count bounds nothing.
+    pub const IMAGE_TABLE_UNCHECKED: &str = "image_table_extent_unknown:v_sharp_unchecked";
+    /// An image table of no entry.
+    pub const IMAGE_TABLE_EMPTY: &str = "image_table_entries_out_of_range:none";
+    /// An image table of more than the `IMAGE_TABLE_LEN` entries the translation indexes.
+    pub const IMAGE_TABLE_OVER: &str = "image_table_entries_out_of_range:over_limit";
+    /// An image table the program writes (a table is read only).
+    pub const IMAGE_TABLE_WRITTEN: &str = "image_table_written";
     /// A storage image with per-mip views that the dispatch cannot bind: a read of it, a view range over `MIP_VIEWS`, or
     /// levels the program's stores do not prove (`mipproof.rs`).
     pub const STORAGE_MIPS: &str = "storage_mips_unbindable";
@@ -143,6 +149,20 @@ pub mod refusal {
     /// `--run-all`: the arguments a command that did not run may have written name a group count beyond the device's
     /// `maxComputeWorkGroupCount` (Vulkan's rule for a dispatch): refused, never clamped.
     pub const INDIRECT_GROUPS_OVER_LIMIT: &str = "indirect_groups_over_limit";
+}
+
+/// How many entries an image table has, from its base's bytes (a V#'s range check, or the length the analysis proved for a
+/// pointer: `ptr_form`), or the refusal that names why there is no count the translation can index.
+pub fn table_entries(ptr_form: bool, written: bool, bytes: Option<u64>) -> Result<u64, &'static str> {
+    if written {
+        return Err(refusal::IMAGE_TABLE_WRITTEN);
+    }
+    let bytes = bytes.ok_or(if ptr_form { refusal::IMAGE_TABLE_EXTENT } else { refusal::IMAGE_TABLE_UNCHECKED })?;
+    match bytes / 32 {
+        0 => Err(refusal::IMAGE_TABLE_EMPTY),
+        n if n > u64::from(tr::IMAGE_TABLE_LEN) => Err(refusal::IMAGE_TABLE_OVER),
+        n => Ok(n),
+    }
 }
 
 /// The detail of a refusal name that has none.
@@ -1563,11 +1583,7 @@ impl SeamCompute {
                         let v = Vsharp::decode(&w);
                         (v.base, v.byte_size())
                     };
-                    let bytes = bytes.ok_or(Why::at(refusal::IMAGE_TABLE_EXTENT, tbase))?;
-                    let entries = bytes / 32;
-                    if res.written || entries == 0 || entries > u64::from(tr::IMAGE_TABLE_LEN) {
-                        return Err(Why::at(refusal::IMAGE_TABLE_ENTRIES, tbase));
-                    }
+                    let entries = table_entries(res.dwords.len() == 2, res.written, bytes).map_err(|n| Why::at(n, tbase))?;
                     let uses = analysed.image_uses.get(i).copied().unwrap_or_default();
                     let mut surfaces = Vec::with_capacity(entries as usize);
                     for k in 0..entries {
@@ -1968,12 +1984,8 @@ pub struct VkGpu {
     shaders: ash::ext::shader_object::Device,
     ring: Option<(vk::Buffer, vk::DeviceMemory)>,
     at: u64,
-    /// The descriptor pools of the frame's ordinary (non-push) sets, and the one being allocated from: reset together when
-    /// the frame starts over (`reset`), their sets all free (the earlier frame is complete).
-    pools: Vec<vk::DescriptorPool>,
-    /// The sets given out of each pool since the last reset.
-    given: Vec<u32>,
-    pool: usize,
+    /// The frame's ordinary (non-push) descriptor sets (`setpool`).
+    sets: super::setpool::SetPool,
     /// The loop watchdog's buffer (`WATCHDOG_SLOTS` slots), made once.
     #[cfg(feature = "loop-watchdog")]
     watchdog: Option<(vk::Buffer, vk::DeviceMemory)>,
@@ -1982,7 +1994,7 @@ pub struct VkGpu {
 impl VkGpu {
     pub fn new() -> VkGpu {
         let c = crate::gpu::vk::ctx();
-        VkGpu { shaders: ash::ext::shader_object::Device::new(&c.instance, &c.device), ring: None, at: 0, pools: Vec::new(), given: Vec::new(), pool: 0, #[cfg(feature = "loop-watchdog")] watchdog: None }
+        VkGpu { shaders: ash::ext::shader_object::Device::new(&c.instance, &c.device), ring: None, at: 0, sets: Default::default(), #[cfg(feature = "loop-watchdog")] watchdog: None }
     }
 
     fn ring(&mut self) -> Result<vk::Buffer, &'static str> {
@@ -2011,45 +2023,6 @@ impl VkGpu {
     }
 }
 
-/// What one descriptor pool of ordinary sets holds: `POOL_SETS` sets, each of up to the per-type counts below (an image
-/// table is 64 sampled images, a per-mip storage image 16 storage images; a program has a handful of tables and buffers).
-const POOL_SETS: u32 = 64;
-const POOL_PER_SET: [(vk::DescriptorType, u32); 5] = [
-    (vk::DescriptorType::SAMPLED_IMAGE, 4 * tr::IMAGE_TABLE_LEN),
-    (vk::DescriptorType::STORAGE_IMAGE, 4 * tr::MIP_VIEWS),
-    (vk::DescriptorType::STORAGE_BUFFER, 64),
-    (vk::DescriptorType::UNIFORM_BUFFER, 4),
-    (vk::DescriptorType::SAMPLER, 32),
-];
-
-impl VkGpu {
-    /// A set of `layout` from the frame's pools: the current pool, else the next (made when there is none).
-    fn set_for(&mut self, layout: vk::DescriptorSetLayout) -> Result<vk::DescriptorSet, &'static str> {
-        let c = crate::gpu::vk::ctx();
-        let layouts = [layout];
-        loop {
-            if self.pool == self.pools.len() {
-                let sizes: Vec<vk::DescriptorPoolSize> = POOL_PER_SET.iter().map(|&(ty, n)| vk::DescriptorPoolSize { ty, descriptor_count: n * POOL_SETS }).collect();
-                let info = vk::DescriptorPoolCreateInfo::default().max_sets(POOL_SETS).pool_sizes(&sizes);
-                let pool = unsafe { c.device.create_descriptor_pool(&info, None) }.map_err(|_| refusal::DESCRIPTOR_SET_UNAVAILABLE)?;
-                self.pools.push(pool);
-                self.given.push(0);
-            }
-            let info = vk::DescriptorSetAllocateInfo::default().descriptor_pool(self.pools[self.pool]).set_layouts(&layouts);
-            match unsafe { c.device.allocate_descriptor_sets(&info) } {
-                Ok(mut sets) => {
-                    self.given[self.pool] += 1;
-                    return sets.pop().ok_or(refusal::DESCRIPTOR_SET_UNAVAILABLE);
-                }
-                // This pool is used up (its sets, or one type's descriptors): the next one. A set an empty pool cannot hold
-                // is refused by name.
-                Err(vk::Result::ERROR_OUT_OF_POOL_MEMORY | vk::Result::ERROR_FRAGMENTED_POOL) if self.given[self.pool] > 0 => self.pool += 1,
-                Err(_) => return Err(refusal::DESCRIPTOR_SET_UNAVAILABLE),
-            }
-        }
-    }
-}
-
 impl Default for VkGpu {
     fn default() -> Self {
         Self::new()
@@ -2062,9 +2035,6 @@ impl Drop for VkGpu {
         let held = [self.ring.take(), self.watchdog.take()];
         #[cfg(not(feature = "loop-watchdog"))]
         let held = [self.ring.take()];
-        for pool in self.pools.drain(..) {
-            unsafe { crate::gpu::vk::ctx().device.destroy_descriptor_pool(pool, None) };
-        }
         for (b, m) in held.into_iter().flatten() {
             let c = crate::gpu::vk::ctx();
             unsafe {
@@ -2146,7 +2116,7 @@ impl CsGpu for VkGpu {
             .collect();
         // A push layout takes the writes as they are; any other is written into a set allocated for this dispatch (a table's
         // 64 sampled images and a storage image's 16 views do not fit the push limit).
-        let set = if object.push { None } else { Some(self.set_for(object.set_layout)?) };
+        let set = if object.push { None } else { Some(self.sets.set_for(object.set_layout)?) };
         unsafe {
             crate::gpu::vk::defer::bind_shaders(cb, self.shaders.fp(), &[vk::ShaderStageFlags::COMPUTE], &[object.shader]);
             match set {
@@ -2200,14 +2170,7 @@ impl CsGpu for VkGpu {
     fn reset(&mut self) {
         self.at = 0;
         // The earlier frame is complete: every ordinary set it used is free again, all at once.
-        let c = crate::gpu::vk::ctx();
-        for (pool, given) in self.pools.iter().zip(self.given.iter_mut()) {
-            if *given > 0 {
-                let _ = unsafe { c.device.reset_descriptor_pool(*pool, vk::DescriptorPoolResetFlags::empty()) };
-                *given = 0;
-            }
-        }
-        self.pool = 0;
+        self.sets.reset();
     }
 }
 

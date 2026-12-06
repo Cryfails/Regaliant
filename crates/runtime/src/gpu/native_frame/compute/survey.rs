@@ -264,10 +264,9 @@ impl SeamCompute {
                         let v = Vsharp::decode(&w);
                         (v.base, v.byte_size())
                     };
-                    match bytes.map(|b| b / 32) {
-                        None => out.push(Reason::own(refusal::IMAGE_TABLE_EXTENT)),
-                        Some(n) if n == 0 || n > u64::from(tr::IMAGE_TABLE_LEN) => out.push(Reason::own(refusal::IMAGE_TABLE_ENTRIES)),
-                        Some(n) => {
+                    match super::table_entries(res.dwords.len() == 2, res.written, bytes) {
+                        Err(n) => out.push(Reason::own(n)),
+                        Ok(n) => {
                             let uses = image_uses.get(i).copied().unwrap_or_default();
                             for k in 0..n {
                                 let mut tw = [0u32; 8];

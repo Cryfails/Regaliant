@@ -224,6 +224,12 @@ fn user_mask(count: u32, first: u32, width: u32) -> Result<u32, &'static str> {
     Ok(((1 << width) - 1) << first)
 }
 
+/// Whether an image table has a form in the recipe: read only, its base read as a V# (four words) or a pointer (two), the
+/// plan having seen the instruction that indexes it.
+fn table_form(res: &rdna::analysis::Resource) -> bool {
+    !res.written && res.table.is_some() && matches!(res.dwords.len(), 2 | 4)
+}
+
 /// Which clause of `project`'s mode checks refuses a stage as `recipe_unsupported_mode`, by name (a report for
 /// a saved frame's pairs, lane F1: what a refusal needs). `None`: the mode checks admit it.
 pub(super) fn mode_clause(t: &Translated) -> Option<&'static str> {
@@ -238,12 +244,11 @@ pub(super) fn mode_clause(t: &Translated) -> Option<&'static str> {
     if t.out.bary_gs.is_some() { return Some("out_bary_gs"); }
     let [sgpr, outputs @ ..] = t.out.bindings.as_slice() else { return Some("no_bindings") };
     if !matches!(sgpr.kind, BindingKind::SgprData | BindingKind::SgprUniform) { return Some("first_binding_not_sgpr"); }
-    if t.plan.resources.iter().any(|res| res.kind == ResKind::ImageTable) { return Some("resource_image_table"); }
+    if t.plan.resources.iter().any(|res| res.kind == ResKind::ImageTable && !table_form(res)) { return Some("resource_image_table"); }
     outputs.iter().find_map(|output| match output.kind {
         BindingKind::Buffer(_) | BindingKind::Image(_) | BindingKind::ImageAlt(_) | BindingKind::StorageImage(_)
-            | BindingKind::StorageImageMips(_) | BindingKind::Sampler(_) | BindingKind::CompareSampler(_)
+            | BindingKind::StorageImageMips(_) | BindingKind::ImageArray(_) | BindingKind::Sampler(_) | BindingKind::CompareSampler(_)
             | BindingKind::Watchdog => None,
-        BindingKind::ImageArray(_) => Some("binding_image_array"),
         BindingKind::Gds => Some("binding_gds"),
         BindingKind::Debug => Some("binding_debug"),
         BindingKind::LodStats => Some("binding_lod_stats"),
@@ -264,6 +269,8 @@ pub(in crate::gpu) enum BindingClass {
     Watchdog,
     /// A storage image (a stage that stores to a T#): `res` is its plan resource index.
     StorageImage,
+    /// An image table's array (`IMAGE_TABLE_LEN` sampled images): `res` is its plan resource index.
+    ImageTable,
     Other,
 }
 
@@ -276,6 +283,7 @@ pub(super) fn binding_rows(rows: &[RecipeRow]) -> Vec<(u32, u32, BindingClass)> 
         COMPARE_SAMPLE => BindingClass::CompareSampler,
         WATCHDOG => BindingClass::Watchdog,
         STORAGE_IMAGE => BindingClass::StorageImage,
+        IMAGE_ARRAY => BindingClass::ImageTable,
         _ => BindingClass::Other,
     })).collect()
 }
@@ -319,15 +327,15 @@ pub(super) fn project(t: &Translated, record: &StageRecord, layout: &[Binding]) 
         dst += load.dwords;
     }
     for (index, res) in plan.resources.iter().enumerate() {
-        // An image table (a compute stage only; the graphics lane has no form for one) is an image resource whose words
-        // are those of the table's base, a V# or a pointer, and whose length is the V#'s range or the extent the analysis
-        // proved. It is read only (`Resource::written` is refused by the translation).
+        // An image table (any stage) is an image resource whose words are those of the table's base, a V# or a pointer,
+        // and whose length is the V#'s range or the extent the analysis proved. It is read only (a written one has no
+        // form: `table_form`).
         let (kind, table) = match res.kind {
             ResKind::Buffer => (BUFFER, 0),
             ResKind::Global => (GLOBAL, 0),
             ResKind::Image => (IMAGE, 0),
             ResKind::Sampler => (SAMPLER, 0),
-            ResKind::ImageTable if spec.stage == Stage::Compute && !res.written && res.table.is_some() => match res.dwords.len() {
+            ResKind::ImageTable if table_form(res) => match res.dwords.len() {
                 4 => (IMAGE, TABLE_V),
                 2 => (IMAGE, TABLE_PTR),
                 _ => return Err(PROVENANCE),
@@ -367,7 +375,7 @@ pub(super) fn project(t: &Translated, record: &StageRecord, layout: &[Binding]) 
             BindingKind::StorageImageMips(i) => (IMAGE_MIPS, i, tr::MIP_VIEWS),
             BindingKind::Sampler(i) => (SAMPLE, i, 1),
             BindingKind::CompareSampler(i) => (COMPARE_SAMPLE, i, 1),
-            BindingKind::ImageArray(i) if spec.stage == Stage::Compute => (IMAGE_ARRAY, i, tr::IMAGE_TABLE_LEN),
+            BindingKind::ImageArray(i) => (IMAGE_ARRAY, i, tr::IMAGE_TABLE_LEN),
             _ => return Err(MODE),
         };
         if index >= plan.resources.len() { return Err(INVALID); }
@@ -436,8 +444,8 @@ pub(super) fn validate(rows: &[RecipeRow], spec: &Spec, record: &StageRecord, la
                 && a as usize == resources.len() && b == dst => {
                 let kind = flags & 3;
                 let table = flags & TABLE_BITS;
-                // An image table: an image row of a compute stage that is read only, with one of the two word forms.
-                if table != 0 && (kind != IMAGE || table == TABLE_BITS || spec.stage != tr::Stage::Compute || flags & WRITTEN != 0) {
+                // An image table: an image row, of any stage, that is read only, with one of the two word forms.
+                if table != 0 && (kind != IMAGE || table == TABLE_BITS || flags & WRITTEN != 0) {
                     return Err(INVALID);
                 }
                 let global = match kind { BUFFER => Some(false), GLOBAL => Some(true), _ => None };

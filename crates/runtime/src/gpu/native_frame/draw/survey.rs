@@ -278,6 +278,20 @@ impl DrawLane {
                             }
                         }
                     },
+                    Item::ImageTable { res, .. } => match io.table(res) {
+                        Err(n) => out.push(Reason::own(n)),
+                        Ok(entries) => {
+                            // Every entry is read as a plain texture is; a name the entries share is given once.
+                            let uses = io.image_uses_of(res);
+                            for t in entries {
+                                for n in cx.images.survey_texture(&t, false, uses) {
+                                    if !out.iter().any(|r| r.name == n) {
+                                        out.push(Reason::own(n));
+                                    }
+                                }
+                            }
+                        }
+                    },
                     Item::Sampler { res, .. } => match io.sampler(res) {
                         Err(n) => out.push(Reason::own(n)),
                         Ok(s) => {

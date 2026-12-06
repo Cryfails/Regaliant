@@ -922,26 +922,15 @@ impl NativeStages {
                     // Entries of 32 bytes (T#s) from the table's base: a V#'s range, or, from a pointer (a T#-sized s_load
                     // at a run-time offset), as many as the offset register is proven to reach (`Resource::proven_extent`,
                     // `rdna::tableidx`). A pointer table whose offset is not proven bounded has no length: refused by name.
-                    let len = u64::from(translate::IMAGE_TABLE_LEN);
-                    let (tbase, n) = if res.dwords.len() == 2 {
-                        let b = u64::from(w[0]) | (u64::from(w[1]) << 32);
-                        match res.proven_extent {
-                            Some(e) => (b, u64::from(e) / 32),
-                            None => return Err(failed("image_table_extent_unknown")),
-                        }
+                    let (tbase, bytes) = if res.dwords.len() == 2 {
+                        (u64::from(w[0]) | (u64::from(w[1]) << 32), res.proven_extent.map(u64::from))
                     } else {
                         let v = Vsharp::decode(&w);
-                        // A V# with no range check (OOB_SELECT 2) does not bound the index: no length.
-                        match v.byte_size() {
-                            Some(bytes) => (v.base, bytes / 32),
-                            None => return Err(failed("image_table_extent_unknown")),
-                        }
+                        (v.base, v.byte_size())
                     };
-                    // The translation indexes `IMAGE_TABLE_LEN` entries: a table of none or of more is refused by name, never
-                    // cut (an index past the cut would read an entry the shader never had).
-                    if n == 0 || n > len {
-                        return Err(failed("image_table_entries_out_of_range"));
-                    }
+                    // None, or more than the `IMAGE_TABLE_LEN` entries the translation indexes, is refused by name, never cut
+                    // (an index past the cut would read an entry the shader never had).
+                    let n = compute::table_entries(res.dwords.len() == 2, res.written, bytes).map_err(failed)?;
                     let mut entries = Vec::with_capacity(n as usize);
                     let mut first: Option<(ImageDim, u16)> = None;
                     for k in 0..n {

@@ -898,6 +898,9 @@ pub struct GraphicsProgram {
     pub storage_images: Vec<(GfxStage, u32, u32)>,
     /// The pixel stage was built with the early depth and stencil tests (the game's own DEPTH_BEFORE_SHADER bit).
     pub ps_early_tests: bool,
+    /// The set layout is a push layout (its descriptors fit the least `maxPushDescriptors`): the draw pushes them. Else
+    /// an ordinary set is allocated for the draw and bound.
+    pub push: bool,
     /// The class of each colour slot the pixel stage exports (None: not exported), as the store built it. The draw
     /// refuses a target of another class (`mrt_class_mismatch`).
     pub mrt: MrtClasses,

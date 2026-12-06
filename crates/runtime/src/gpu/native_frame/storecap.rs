@@ -89,13 +89,13 @@ struct State {
 impl State {
     /// A preparation's error with the range its descriptor chain could not read (`[unread <addr>]`, from
     /// `shaders::prepare`) replaced by what the save says of it: the kind of save hole there (the memory holds no bytes the
-    /// save proves: a GPU-written table, a surface), or `not_in_save` (no hole is named and the memory is not mapped). A
-    /// descriptor word the chain does read but that a hole covers is not this: the replay names it by its own rules.
+    /// save proves: a GPU-written table, a surface), or `unmapped` (no hole is named and no block maps it: a pointer the
+    /// frame-start memory holds as null or stale, a table a command of the frame fills). A descriptor word the chain does
+    /// read but that a hole covers is not this: the replay names it by its own rules.
     fn unread_named(&self, e: String) -> String {
         let Some(at) = e.find(" [unread ") else { return e };
         let Some(addr) = e[at + 9..].split(']').next().and_then(|a| u64::from_str_radix(a.trim_start_matches("0x"), 16).ok()) else { return e };
-        eprintln!("DIAG unread {addr:#x} in {}", &e[..at]);
-        let cause = save_hole_of(&self.holes, GuestRange { base: addr, len: 4 }).map_or("not_in_save".to_string(), |kind| format!("save_hole_{kind}"));
+        let cause = save_hole_of(&self.holes, GuestRange { base: addr, len: 4 }).map_or("unmapped".to_string(), |kind| format!("save_hole_{kind}"));
         format!("{} @{cause}", &e[..at])
     }
 

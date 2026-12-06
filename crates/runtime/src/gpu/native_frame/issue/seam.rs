@@ -285,20 +285,28 @@ pub struct FrameStart {
     pub prev_incomplete: bool,
 }
 
+/// Why a mip level is not the frame's own work (`ImageStore::levels_complete`): no recorded write of it this frame.
+pub const LEVEL_NOT_RECORDED: &str = "not_recorded";
+/// A writer of the level was refused or skipped.
+pub const LEVEL_WRITER_REFUSED: &str = "writer_refused";
+/// The level was written by work that read something that was not the frame's own work.
+pub const LEVEL_SOURCE_NOT_CLEAN: &str = "source_not_clean";
+
 /// The image operations a program applies to one image resource, by kind. All false: nothing is proven (a resource no
-/// instruction names). `other` is any instruction that is not a plain sample, a non-compare gather or a fetch
-/// (compare, store, atomic, resource info, lod query, an unnamed opcode).
+/// instruction names). `store` is `image_store` or `image_store_mip`. `other` is any instruction that is not a plain
+/// sample, a non-compare gather, a fetch or a store (compare, atomic, resource info, lod query, an unnamed opcode).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct ImageUses {
     pub sample: bool,
     pub gather: bool,
     pub fetch: bool,
+    pub store: bool,
     pub other: bool,
 }
 
 impl ImageUses {
     pub fn merge(self, o: ImageUses) -> ImageUses {
-        ImageUses { sample: self.sample || o.sample, gather: self.gather || o.gather, fetch: self.fetch || o.fetch, other: self.other || o.other }
+        ImageUses { sample: self.sample || o.sample, gather: self.gather || o.gather, fetch: self.fetch || o.fetch, store: self.store || o.store, other: self.other || o.other }
     }
 }
 
@@ -340,6 +348,25 @@ pub trait ImageStore {
     /// a later read of the surface is of contents the frame's writer did not produce (named `read_before_write`).
     fn refused_write(&mut self, base: u64) {
         let _ = base;
+    }
+    /// [`ImageStore::mark_written`] for mip levels `lo..=hi` of the surface at `base`. `clean`: every image the
+    /// recorded work read was complete (`levels_complete`) when it was recorded, so what it wrote is the frame's own
+    /// work all the way down. The default is the whole-surface call and keeps no level record.
+    fn mark_written_levels(&mut self, base: u64, lo: u32, hi: u32, clean: bool) {
+        let _ = (lo, hi, clean);
+        self.mark_written(base);
+    }
+    /// [`ImageStore::refused_write`] for mip levels `lo..=hi`.
+    fn refused_write_levels(&mut self, base: u64, lo: u32, hi: u32) {
+        let _ = (lo, hi);
+        self.refused_write(base);
+    }
+    /// Whether every mip level `lo..=hi` of the surface at `base` is the frame's own work: recorded this frame, with no
+    /// refused or skipped writer, and clean. Err: the reason and the first level that fails. The default has no level
+    /// record, so nothing is complete.
+    fn levels_complete(&self, base: u64, lo: u32, hi: u32) -> Result<(), (&'static str, u32)> {
+        let _ = (base, hi);
+        Err((LEVEL_NOT_RECORDED, lo))
     }
     /// One line on what the store did with surfaces of earlier frames in this frame (for the frame's text); None by default.
     fn carry_note(&self) -> Option<String> {

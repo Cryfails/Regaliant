@@ -1371,6 +1371,10 @@ mod seam_consumer {
         wave_order_can_matter(&rdna::decode_program(words).unwrap())
     }
 
+    fn order_of(words: &[u32]) -> WaveOrder {
+        wave_order(&rdna::decode_program(words).unwrap())
+    }
+
     #[test]
     fn only_returnless_integer_atomics_of_one_kind_leave_the_order_free() {
         let (add, sub, smin, umin, smax, umax, and, or, xor, add2) = (0x32, 0x33, 0x35, 0x36, 0x37, 0x38, 0x39, 0x3a, 0x3b, 0x52);
@@ -1391,6 +1395,24 @@ mod seam_consumer {
         assert!(!order_matters(&WRITER) && !order_matters(&READER), "no atomic: nothing depends on the order");
     }
 
+    #[test]
+    fn only_the_returned_buffer_add_is_the_measured_order_shape_and_every_other_reason_stays_unproven() {
+        // buffer_atomic_add (0x32) with a return value: the one measured shape.
+        assert_eq!(order_of(&atomic_words(0x32, true)), WaveOrder::ReturnedAdd);
+        assert_eq!(order_of(&atomic_words(0x32, false)), WaveOrder::Free);
+        // The 64-bit add, and every other returned op, were not measured.
+        assert_eq!(order_of(&atomic_words(0x52, true)), WaveOrder::Unproven);
+        for op in [0x33, 0x35, 0x36, 0x37, 0x38, 0x39, 0x3a, 0x3b, 0x30, 0x31] {
+            assert_eq!(order_of(&atomic_words(op, true)), WaveOrder::Unproven, "op {op:#x}");
+        }
+        // A returned add together with a returnless atomic of another kind is two kinds: unproven.
+        let mix = [atomic_words(0x32, true)[..5].to_vec(), atomic_words(0x33, false)[3..].to_vec()].concat();
+        assert_eq!(order_of(&mix), WaveOrder::Unproven);
+        // A returned add together with a returnless add of the same kind stays the measured shape.
+        let same = [atomic_words(0x32, true)[..5].to_vec(), atomic_words(0x32, false)[3..].to_vec()].concat();
+        assert_eq!(order_of(&same), WaveOrder::ReturnedAdd);
+    }
+
     /// A rig whose program at WRITER_AT's slot is `words`; the program's hash.
     fn atomic_rig(words: &[u32]) -> (Rig, u64) {
         let mut t = rig(vec![]);
@@ -1406,7 +1428,8 @@ mod seam_consumer {
     #[test]
     fn a_graphics_queue_dispatch_with_a_returning_atomic_is_refused_and_the_same_program_on_async_compute_runs() {
         let gfx = At { queue: crate::gpu::GFX, ..at() };
-        let (mut t, p) = atomic_rig(&atomic_words(0x32, true));
+        // A returned swap (0x30): not the measured add shape.
+        let (mut t, p) = atomic_rig(&atomic_words(0x30, true));
         let v = t.dispatch_at(&gfx, &direct_packet([1, 1, 1], 0), p, &regs_for(WRITER_AT, TABLE + 0x800));
         assert_eq!(v, Verdict::Skip(refusal::GFX_DISPATCH_ORDER_UNPROVEN));
         assert_eq!((t.holes.0[0].name.as_str(), t.holes.0[0].addr), (refusal::GFX_DISPATCH_ORDER_UNPROVEN, WRITER_AT));
@@ -1414,8 +1437,17 @@ mod seam_consumer {
         // The same program on an asynchronous compute queue (the launch order is unordered there, as in Vulkan), on a
         // fresh rig: the refused dispatch above is on the book as a writer of its buffer, so a second dispatch of the
         // same writer would read memory it may have written (`unrun_writer_read`).
-        let (mut t, p) = atomic_rig(&atomic_words(0x32, true));
+        let (mut t, p) = atomic_rig(&atomic_words(0x30, true));
         let v = t.dispatch(&direct_packet([1, 1, 1], 0), p, &regs_for(WRITER_AT, TABLE + 0x800));
+        assert_eq!(v, Verdict::Done);
+        assert_eq!(t.gpu.lock().runs.len(), 1);
+    }
+
+    #[test]
+    fn a_graphics_queue_dispatch_with_the_returned_buffer_add_runs() {
+        let gfx = At { queue: crate::gpu::GFX, ..at() };
+        let (mut t, p) = atomic_rig(&atomic_words(0x32, true));
+        let v = t.dispatch_at(&gfx, &direct_packet([1, 1, 1], 0), p, &regs_for(WRITER_AT, TABLE + 0x800));
         assert_eq!(v, Verdict::Done);
         assert_eq!(t.gpu.lock().runs.len(), 1);
     }

@@ -36,6 +36,7 @@ const F_BC7_UNORM: u16 = 181;
 const SAMPLE: u8 = 1;
 const GATHER: u8 = 2;
 const FETCH: u8 = 4;
+const STORE: u8 = 8;
 const ALL: u8 = SAMPLE | GATHER | FETCH;
 
 /// The levels a row proves.
@@ -55,7 +56,7 @@ pub struct Row {
     pub format: u16,
     /// The format's AMD name, for the reader.
     pub format_name: &'static str,
-    /// Op kinds: bits of `SAMPLE`, `GATHER`, `FETCH`.
+    /// Op kinds: bits of `SAMPLE`, `GATHER`, `FETCH`, `STORE`.
     pub ops: u8,
     /// Whether the T# has DCC compression enabled (word 6 bit 21).
     pub dcc_off: bool,
@@ -68,7 +69,7 @@ pub struct Row {
 }
 
 /// One row per proven combination (image type, data format, number format, op kind, DCC, level range).
-pub const ROWS: [Row; 9] = [
+pub const ROWS: [Row; 11] = [
     Row {
         ty: T_2D,
         format: F_16_16_16_16_FLOAT,
@@ -158,6 +159,28 @@ pub const ROWS: [Row; 9] = [
         proof: "51789593 rl_probe arr_128x6 (6 layers, 8 mips): V0 = V1 in sample, gather, fetch; gather and nearest sample against the CPU",
     },
     Row {
+        ty: T_2D,
+        format: F_32_FLOAT,
+        format_name: "32_FLOAT (R32_SFLOAT colour pyramid)",
+        ops: SAMPLE | FETCH | STORE,
+        dcc_off: true,
+        dcc_on: false,
+        levels: Levels::Upto(9),
+        size: Some((512, 256)),
+        proof: "d7ac2bb4 rl_probe round4 (m1-out/H-rlprobe4/) r32f_512x256 (R32_SFLOAT, 9 mips; full chain and every single-level view; sample_l, load, and stores through single-level views): V0 = V1, other levels untouched",
+    },
+    Row {
+        ty: T_2D,
+        format: F_32_FLOAT,
+        format_name: "32_FLOAT (D32 depth view, one level)",
+        ops: SAMPLE | FETCH,
+        dcc_off: true,
+        dcc_on: false,
+        levels: Levels::ZeroOnly,
+        size: Some((1024, 512)),
+        proof: "d7ac2bb4 rl_probe round4 (m1-out/H-rlprobe4/) d32_1024x512 (D32_SFLOAT depth image, 1 mip; sample_l and load against the CPU): V0 = V1",
+    },
+    Row {
         ty: T_3D,
         format: F_8_8_8_8_UNORM,
         format_name: "8_8_8_8_UNORM",
@@ -171,7 +194,7 @@ pub const ROWS: [Row; 9] = [
 ];
 
 fn ops_of(u: ImageUses) -> u8 {
-    u8::from(u.sample) * SAMPLE | u8::from(u.gather) * GATHER | u8::from(u.fetch) * FETCH
+    u8::from(u.sample) * SAMPLE | u8::from(u.gather) * GATHER | u8::from(u.fetch) * FETCH | u8::from(u.store) * STORE
 }
 
 /// The T# resource level 0 check: Ok when the use is inside a row, else the refusal name with its clause.
@@ -215,12 +238,14 @@ pub fn check(words: &[u32; 8], uses: ImageUses) -> Result<(), &'static str> {
 }
 
 /// The op kind of one image instruction. Sample = a plain `image_sample*` (not a compare), gather = a non-compare
-/// `image_gather4*`, fetch = `image_load` or `image_load_mip`; anything else (or an unnamed opcode) is `other`.
+/// `image_gather4*`, fetch = `image_load` or `image_load_mip`, store = `image_store` or `image_store_mip`; anything
+/// else (an atomic, a packed load, resource info, an unnamed opcode) is `other`.
 pub fn kind_of(name: Option<&str>) -> ImageUses {
     match name {
         Some(n) if crate::gpu::native_frame::draw::is_plain_sample(n) => ImageUses { sample: true, ..Default::default() },
         Some(n) if n.starts_with("image_gather4") && n != "image_gather4_c" && !n.starts_with("image_gather4_c_") => ImageUses { gather: true, ..Default::default() },
         Some("image_load" | "image_load_mip") => ImageUses { fetch: true, ..Default::default() },
+        Some("image_store" | "image_store_mip") => ImageUses { store: true, ..Default::default() },
         _ => ImageUses { other: true, ..Default::default() },
     }
 }

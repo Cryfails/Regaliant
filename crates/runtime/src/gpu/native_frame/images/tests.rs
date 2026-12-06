@@ -215,10 +215,11 @@ fn with_level(mut w: [u32; 8], level: u32) -> [u32; 8] {
     w
 }
 
-const S: ImageUses = ImageUses { sample: true, gather: false, fetch: false, other: false };
-const G: ImageUses = ImageUses { sample: false, gather: true, fetch: false, other: false };
-const F: ImageUses = ImageUses { sample: false, gather: false, fetch: true, other: false };
-const SGF: ImageUses = ImageUses { sample: true, gather: true, fetch: true, other: false };
+const S: ImageUses = ImageUses { sample: true, gather: false, fetch: false, store: false, other: false };
+const G: ImageUses = ImageUses { sample: false, gather: true, fetch: false, store: false, other: false };
+const F: ImageUses = ImageUses { sample: false, gather: false, fetch: true, store: false, other: false };
+const SGF: ImageUses = ImageUses { sample: true, gather: true, fetch: true, store: false, other: false };
+const ST: ImageUses = ImageUses { sample: false, gather: false, fetch: false, store: true, other: false };
 
 /// A T# of type `ty` and format code `fmt`, `w` x `h`, views level `base`..=`last` of a chain of `max_mip + 1` levels
 /// (`max_mip` 0: the view's last level is the chain), DCC on or off, resource level `level`; identity selectors, 64 KiB S.
@@ -241,7 +242,7 @@ fn tsharp(ty: u32, fmt: u32, (w, h): (u32, u32), (base, last, max_mip): (u32, u3
 /// ops of the row and decodes to exactly what the bit 31 = 1 T# does. Where it must change: this is what was refused.
 #[test]
 fn level_zero_inside_a_row_is_accepted_and_read_as_one() {
-    assert_eq!(ROWS.len(), 9);
+    assert_eq!(ROWS.len(), 11);
     let same = |zero: &[u32; 8], uses: ImageUses| {
         let one = {
             let mut w = *zero;
@@ -280,6 +281,65 @@ fn level_zero_inside_a_row_is_accepted_and_read_as_one() {
     let (a, b) = (texture_spec_for(&TITLE_A, S).unwrap(), texture_spec_for(&TITLE_B, S).unwrap());
     assert!(a.dcc && !b.dcc);
     assert_eq!(texture_spec_for(&TITLE_A, SGF).unwrap().format, texture_spec(&with_level(TITLE_A, 1)).unwrap().format);
+}
+
+/// The Hi-Z pyramid's and its depth source's T# words as the title's 4-2 frame binds them (resource level bit 0,
+/// 32_FLOAT, 2D, swizzle mode 9 and 24, no DCC), from the census of that frame: the consumers P2 to P5 sample the
+/// whole chain (`image_sample_l`, levels 0 to 8 of 9); the producer loads level k-1 (or the depth) and stores level k.
+const HIZ_CHAIN: [u32; 8] = [0x1102_7a00, 0xc160_0000, 0x003f_c07f, 0x9098_0924, 0, 0x0070_0080, 0, 0];
+const HIZ_DEPTH: [u32; 8] = [0x1102_5900, 0xc160_0000, 0x007f_c0ff, 0x9180_0924, 0, 0x0070_0000, 0, 0];
+
+fn hiz_level(k: u32) -> [u32; 8] {
+    let mut w = HIZ_CHAIN;
+    w[3] = 0x9090_0924 | k << 12 | k << 16;
+    w
+}
+
+/// The exact T# words the 4-2 trace shows are accepted for the ops the program applies to them, and the
+/// accepted T# decodes as the resource level 1 T# does. A variant with ten mips refuses `:levels`, a 1024x256 chain
+/// refuses `:size`, an image atomic (or any op outside the row) refuses `:op`.
+#[test]
+fn the_hiz_pyramid_and_its_depth_source_are_inside_the_envelope() {
+    // The words from the trace, one by one (the census prints levels 0 to 8 for the producer, the full chain for P2 to P5).
+    assert_eq!(hiz_level(0)[3], 0x9090_0924);
+    assert_eq!(hiz_level(1)[3], 0x9091_1924);
+    assert_eq!(hiz_level(8)[3], 0x9098_8924);
+    let one = |mut w: [u32; 8]| {
+        w[2] |= 1 << 31;
+        w
+    };
+    let chain = texture_spec_for(&HIZ_CHAIN, S).unwrap();
+    assert_eq!((chain.levels, chain.base_level, chain.view_levels, chain.format), (9, 0, 9, vk::Format::R32_SFLOAT));
+    assert_eq!((chain.t.width, chain.t.height, chain.dcc), (512, 256, false));
+    assert_eq!(chain.view_levels, texture_spec(&one(HIZ_CHAIN)).unwrap().view_levels);
+    for k in 0..9 {
+        let w = hiz_level(k);
+        for u in [F, ST, ImageUses { fetch: true, store: true, ..Default::default() }, S] {
+            let z = texture_spec_for(&w, u).unwrap();
+            let o = texture_spec(&one(w)).unwrap();
+            assert_eq!((z.levels, z.base_level, z.view_levels, z.format, z.t.base), (o.levels, k, 1, o.format, o.t.base), "level {k}");
+        }
+    }
+    // The depth source: the producer loads it, a consumer would sample it; one level, 1024x512.
+    for u in [F, S, ImageUses { sample: true, fetch: true, ..Default::default() }] {
+        let z = texture_spec_for(&HIZ_DEPTH, u).unwrap();
+        assert_eq!((z.t.width, z.t.height, z.levels, z.dcc), (1024, 512, 1, false));
+    }
+    // Without a proven op, a store on the depth row, and an atomic (`other`) on either: refused by the op clause.
+    let op = "texture_resource_level_zero:op";
+    assert_eq!(texture_spec(&HIZ_CHAIN).unwrap_err(), op);
+    assert_eq!(texture_spec_for(&HIZ_DEPTH, ST).unwrap_err(), op);
+    assert_eq!(texture_spec_for(&hiz_level(3), ImageUses { other: true, ..Default::default() }).unwrap_err(), op);
+    assert_eq!(texture_spec_for(&hiz_level(3), ImageUses { store: true, other: true, ..Default::default() }).unwrap_err(), op);
+    assert_eq!(texture_spec_for(&HIZ_CHAIN, G).unwrap_err(), op);
+    // Ten mips in the resource: past the row's chain.
+    let mut ten = HIZ_CHAIN;
+    ten[5] = (ten[5] & !0xf0) | 0x90;
+    assert_eq!(texture_spec_for(&ten, S).unwrap_err(), "texture_resource_level_zero:levels");
+    // A 1024x256 chain of nine levels: the row was measured on 512x256 only.
+    let mut wide = HIZ_CHAIN;
+    wide[2] = (wide[2] & !0x3fff) | 0xff;
+    assert_eq!(texture_spec_for(&wide, S).unwrap_err(), "texture_resource_level_zero:size");
 }
 
 /// Outside every row: refused as `texture_resource_level_zero:<clause>`, the clause the first failing column.
@@ -629,8 +689,129 @@ fn image_op_kinds_by_name() {
         assert_eq!(k(n), F, "{n}");
     }
     let other = ImageUses { other: true, ..Default::default() };
-    for n in ["image_sample_c", "image_sample_c_l", "image_gather4_c", "image_gather4_c_lz", "image_load_pck", "image_load_mip_pck_sgn", "image_store", "image_store_mip", "image_atomic_add", "image_get_resinfo", "image_get_lod"] {
+    for n in ["image_sample_c", "image_sample_c_l", "image_gather4_c", "image_gather4_c_lz", "image_load_pck", "image_load_mip_pck_sgn", "image_atomic_add", "image_get_resinfo", "image_get_lod"] {
         assert_eq!(k(n), other, "{n}");
     }
     assert_eq!(envelope::kind_of(None), other);
+}
+
+// ---------------------------------------------------------------------------------------------
+// The write ledger by mip level (the Hi-Z pyramid gate)
+// ---------------------------------------------------------------------------------------------
+
+mod ledger {
+    use super::super::*;
+    use crate::gpu::native_frame::issue::seam::{LEVEL_NOT_RECORDED, LEVEL_SOURCE_NOT_CLEAN, LEVEL_WRITER_REFUSED};
+
+    const PYRAMID: u64 = 0x11_027a_0000;
+    const DEPTH: u64 = 0x11_0259_0000;
+
+    /// One producer dispatch for level `k`, as `SeamCompute` records it: it reads the depth (level 0) or level k-1 of
+    /// the pyramid, and what it writes is clean only when what it read was complete.
+    fn produce(l: &mut WriteLedger, k: u32) {
+        let clean = if k == 0 { l.levels_complete(DEPTH, 0, 0).is_ok() } else { l.levels_complete(PYRAMID, k - 1, k - 1).is_ok() };
+        l.record_levels(PYRAMID, k, k, clean);
+    }
+
+    fn drawn_depth(l: &mut WriteLedger) {
+        l.record(DEPTH);
+    }
+
+    #[test]
+    fn one_recorded_level_of_nine_refuses_at_level_one() {
+        let mut l = WriteLedger::default();
+        drawn_depth(&mut l);
+        produce(&mut l, 0);
+        assert_eq!(l.levels_complete(PYRAMID, 0, 0), Ok(()));
+        assert_eq!(l.levels_complete(PYRAMID, 0, 8), Err((LEVEL_NOT_RECORDED, 1)));
+        // Nothing recorded at all: level 0.
+        assert_eq!(WriteLedger::default().levels_complete(PYRAMID, 0, 8), Err((LEVEL_NOT_RECORDED, 0)));
+    }
+
+    #[test]
+    fn a_refused_writer_of_level_four_refuses_at_level_four() {
+        let mut l = WriteLedger::default();
+        drawn_depth(&mut l);
+        for k in 0..9 {
+            produce(&mut l, k);
+        }
+        assert_eq!(l.levels_complete(PYRAMID, 0, 8), Ok(()));
+        // A skipped dispatch that would have written level 4 as well: every level is recorded, level 4 has a refused writer.
+        l.refuse_levels(PYRAMID, 4, 4);
+        assert_eq!(l.levels_complete(PYRAMID, 0, 8), Err((LEVEL_WRITER_REFUSED, 4)));
+        assert_eq!(l.levels_complete(PYRAMID, 0, 3), Ok(()));
+        assert_eq!(l.levels_complete(PYRAMID, 5, 8), Ok(()));
+    }
+
+    #[test]
+    fn a_source_that_is_not_clean_propagates_down_the_chain() {
+        // The depth was drawn, but a draw of it was refused: nothing built from it is complete.
+        let mut l = WriteLedger::default();
+        drawn_depth(&mut l);
+        l.refuse_levels(DEPTH, 0, 0);
+        for k in 0..9 {
+            produce(&mut l, k);
+        }
+        // Every level is recorded and no writer of the pyramid was refused, but each was built from the unclean one.
+        assert_eq!(l.levels_complete(PYRAMID, 0, 8), Err((LEVEL_SOURCE_NOT_CLEAN, 0)));
+        assert_eq!(l.levels_complete(PYRAMID, 8, 8), Err((LEVEL_SOURCE_NOT_CLEAN, 8)));
+        // A depth that was never drawn this frame is not the frame's own work either.
+        let mut m = WriteLedger::default();
+        produce(&mut m, 0);
+        assert_eq!(m.levels_complete(PYRAMID, 0, 0), Err((LEVEL_SOURCE_NOT_CLEAN, 0)));
+        // One unclean level in the middle: the next level is built from it and is unclean too.
+        let mut n = WriteLedger::default();
+        drawn_depth(&mut n);
+        produce(&mut n, 0);
+        produce(&mut n, 1);
+        n.record_levels(PYRAMID, 2, 2, false);
+        produce(&mut n, 3);
+        assert_eq!(n.levels_complete(PYRAMID, 0, 1), Ok(()));
+        assert_eq!(n.levels_complete(PYRAMID, 0, 3), Err((LEVEL_SOURCE_NOT_CLEAN, 2)));
+        assert_eq!(n.levels_complete(PYRAMID, 3, 3), Err((LEVEL_SOURCE_NOT_CLEAN, 3)));
+        // A clean write after an unclean one does not make the level clean: it may not cover what the first wrote.
+        n.record_levels(PYRAMID, 2, 2, true);
+        assert_eq!(n.levels_complete(PYRAMID, 2, 2), Err((LEVEL_SOURCE_NOT_CLEAN, 2)));
+    }
+
+    #[test]
+    fn all_nine_levels_clean_pass_and_the_next_frame_starts_empty() {
+        let mut l = WriteLedger::default();
+        drawn_depth(&mut l);
+        for k in 0..9 {
+            produce(&mut l, k);
+        }
+        assert_eq!(l.levels_complete(PYRAMID, 0, 8), Ok(()));
+        assert_eq!(l.levels_complete(PYRAMID, 3, 5), Ok(()));
+        // One level past the chain was never written.
+        assert_eq!(l.levels_complete(PYRAMID, 0, 9), Err((LEVEL_NOT_RECORDED, 9)));
+        // Another surface is not covered by it.
+        assert_eq!(l.levels_complete(PYRAMID + 0x10000, 0, 0), Err((LEVEL_NOT_RECORDED, 0)));
+        let l = WriteLedger::default();
+        assert_eq!(l.levels_complete(PYRAMID, 0, 0), Err((LEVEL_NOT_RECORDED, 0)));
+    }
+
+    /// Where it must change nothing: the surface-wide answers (`is_recorded`, `read_needs_name`) are "any level".
+    #[test]
+    fn the_surface_wide_answers_are_any_level() {
+        let mut l = WriteLedger::default();
+        assert!(!l.is_recorded(PYRAMID));
+        assert!(!l.read_needs_name(PYRAMID));
+        // A refused writer and nothing recorded: the read is named once.
+        l.refuse_levels(PYRAMID, 3, 3);
+        assert!(!l.is_recorded(PYRAMID));
+        assert!(l.read_needs_name(PYRAMID));
+        assert!(!l.read_needs_name(PYRAMID));
+        // One level recorded makes the surface recorded; a later read is not named.
+        let mut m = WriteLedger::default();
+        m.attempt(PYRAMID);
+        m.record_levels(PYRAMID, 5, 5, true);
+        assert!(m.is_recorded(PYRAMID));
+        assert!(!m.read_needs_name(PYRAMID));
+        // A draw's whole-surface write is level 0, clean; a neighbour surface is not recorded by it.
+        let mut d = WriteLedger::default();
+        d.record(DEPTH);
+        assert!(d.is_recorded(DEPTH) && !d.is_recorded(PYRAMID) && !d.is_recorded(DEPTH - 1));
+        assert_eq!(d.levels_complete(DEPTH, 0, 0), Ok(()));
+    }
 }

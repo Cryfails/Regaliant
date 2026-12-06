@@ -588,34 +588,89 @@ enum Purpose {
 /// Which surfaces the frame's recorded work wrote, apart from which ones a writer only tried to write. A target is
 /// made by the draw that renders into it, and that draw can still be refused afterwards (or refused before it got
 /// that far), so making a target proves nothing: only work that was recorded counts as a write.
+///
+/// The record is by (surface base, mip level). `read_needs_name`, `is_recorded` and the `read_before_write` naming are
+/// surface-wide: any level. `levels_complete` is the per-level question the Hi-Z pyramid gate asks.
 #[derive(Default)]
 struct WriteLedger {
-    /// A surface a draw or dispatch fetched for writing, or one a refused or skipped draw would have written.
-    attempted: BTreeSet<u64>,
-    /// A surface work was recorded to.
-    recorded: BTreeSet<u64>,
+    /// A level a draw or dispatch fetched for writing, or one a refused or skipped draw would have written.
+    attempted: BTreeSet<(u64, u32)>,
+    /// A level work was recorded to.
+    recorded: BTreeSet<(u64, u32)>,
+    /// A level a refused or skipped writer would have written. Never cleared inside the frame: a later recorded
+    /// write may not cover what the refused one would have.
+    refused: BTreeSet<(u64, u32)>,
+    /// A recorded level whose every recorded write read only complete levels (`levels_complete`).
+    clean: BTreeSet<(u64, u32)>,
     /// A surface whose `read_before_write` is already named (by its creation or by a read).
     named: BTreeSet<u64>,
 }
 
+/// Whether `set` holds any level of the surface `base`.
+fn any_level(set: &BTreeSet<(u64, u32)>, base: u64) -> bool {
+    set.range((base, 0)..=(base, u32::MAX)).next().is_some()
+}
+
 impl WriteLedger {
+    /// A surface fetched for writing, levels not known: level 0 stands for it.
     fn attempt(&mut self, base: u64) {
-        self.attempted.insert(base);
+        self.attempted.insert((base, 0));
     }
 
+    /// A whole-surface write: a draw's (a target is one level at mip 0), clean.
     fn record(&mut self, base: u64) {
-        self.attempted.insert(base);
-        self.recorded.insert(base);
+        self.record_levels(base, 0, 0, true);
+    }
+
+    /// Work was recorded to levels `lo..=hi`. A level that has a recorded write that was not clean stays unclean.
+    fn record_levels(&mut self, base: u64, lo: u32, hi: u32, clean: bool) {
+        for l in lo..=hi.max(lo) {
+            let k = (base, l);
+            let was_unclean = self.recorded.contains(&k) && !self.clean.contains(&k);
+            self.attempted.insert(k);
+            self.recorded.insert(k);
+            if clean && !was_unclean {
+                self.clean.insert(k);
+            } else {
+                self.clean.remove(&k);
+            }
+        }
+    }
+
+    /// A writer of levels `lo..=hi` was refused or skipped.
+    fn refuse_levels(&mut self, base: u64, lo: u32, hi: u32) {
+        for l in lo..=hi.max(lo) {
+            self.attempted.insert((base, l));
+            self.refused.insert((base, l));
+        }
     }
 
     fn is_recorded(&self, base: u64) -> bool {
-        self.recorded.contains(&base)
+        any_level(&self.recorded, base)
+    }
+
+    /// Every level `lo..=hi` of `base` is recorded this frame, has no refused writer and is clean; else the first
+    /// level that is not, with why.
+    fn levels_complete(&self, base: u64, lo: u32, hi: u32) -> Result<(), (&'static str, u32)> {
+        for l in lo..=hi.max(lo) {
+            let k = (base, l);
+            if !self.recorded.contains(&k) {
+                return Err((super::issue::seam::LEVEL_NOT_RECORDED, l));
+            }
+            if self.refused.contains(&k) {
+                return Err((super::issue::seam::LEVEL_WRITER_REFUSED, l));
+            }
+            if !self.clean.contains(&k) {
+                return Err((super::issue::seam::LEVEL_SOURCE_NOT_CLEAN, l));
+            }
+        }
+        Ok(())
     }
 
     /// A read of `base`: true once when a writer tried to write it and none of that was recorded, so the read sees
     /// contents the frame did not produce.
     fn read_needs_name(&mut self, base: u64) -> bool {
-        self.attempted.contains(&base) && !self.recorded.contains(&base) && self.named.insert(base)
+        any_level(&self.attempted, base) && !any_level(&self.recorded, base) && self.named.insert(base)
     }
 }
 
@@ -1177,8 +1232,8 @@ impl NativeImages {
 
     /// The surface of a T# (made at its first use), without the read check of [`ImageStore::texture`].
     fn texture_surface(&mut self, io: &mut Io<'_>, tsharp: &[u32; 8], write: bool, uses: ImageUses) -> Result<Surface, &'static str> {
-        // A store through the T# is an operation no envelope row proves.
-        let uses = if write { ImageUses { other: true, ..uses } } else { uses };
+        // A store through the T# is an operation only an envelope row with the store op proves.
+        let uses = if write { ImageUses { store: true, ..uses } } else { uses };
         let s = texture_spec_with(tsharp, self.lax_unread, uses)?;
         let t = &s.t;
         let same = self.surfaces.get(&t.base).is_some_and(|e| {
@@ -1304,7 +1359,19 @@ impl ImageStore for NativeImages {
     }
 
     fn refused_write(&mut self, base: u64) {
-        self.ledger.attempt(base);
+        self.ledger.refuse_levels(base, 0, 0);
+    }
+
+    fn mark_written_levels(&mut self, base: u64, lo: u32, hi: u32, clean: bool) {
+        self.ledger.record_levels(base, lo, hi, clean);
+    }
+
+    fn refused_write_levels(&mut self, base: u64, lo: u32, hi: u32) {
+        self.ledger.refuse_levels(base, lo, hi);
+    }
+
+    fn levels_complete(&self, base: u64, lo: u32, hi: u32) -> Result<(), (&'static str, u32)> {
+        self.ledger.levels_complete(base, lo, hi)
     }
 
     fn written(&self, base: u64) -> Option<Surface> {

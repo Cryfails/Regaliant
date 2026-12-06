@@ -49,7 +49,7 @@ pub const MAX_USER_SGPRS: u32 = 16;
 /// So on an asynchronous compute queue the game gets no launch-order promise, which is what Vulkan gives too. On the
 /// graphics queue the bit is ignored and the launch order the game gets there is unproven: a dispatch on the graphics
 /// queue whose program's result can depend on the order its waves run is refused `gfx_dispatch_order_unproven`
-/// (`wave_order_can_matter`).
+/// (`wave_order`), except the one measured shape, returned 32-bit integer adds of one kind (`WaveOrder::ReturnedAdd`).
 pub const INITIATOR_USE_THREAD_DIMENSIONS: u32 = 1 << 5;
 pub const INITIATOR_W32: u32 = 1 << 15;
 pub const INITIATOR_COMPUTE_SHADER_EN: u32 = 1;
@@ -64,8 +64,9 @@ pub mod refusal {
     pub const PGM_UNREADABLE: &str = "cs_pgm_unreadable";
     pub const PGM_UNDECODABLE: &str = "cs_pgm_undecodable";
     /// A dispatch on the graphics queue, whose program's result can depend on the order its waves run in (a memory
-    /// atomic that returns a value, a swap, compare-swap or float atomic, more than one kind of memory atomic, or
-    /// anything the decoder cannot classify). The graphics pipe ignores ORDER_MODE; the order it gives is unproven.
+    /// atomic that returns a value other than the 32-bit integer add of a buffer or global instruction, a swap,
+    /// compare-swap or float atomic, more than one kind of memory atomic, or anything the decoder cannot classify).
+    /// The graphics pipe ignores ORDER_MODE; the order it gives is unproven (`WaveOrder::Unproven`).
     pub const GFX_DISPATCH_ORDER_UNPROVEN: &str = "gfx_dispatch_order_unproven";
     pub const PGM_EMPTY: &str = "cs_pgm_empty";
     /// The registration changed twice while it was read.
@@ -79,6 +80,10 @@ pub mod refusal {
     pub const USER_SGPR_OVER_16: &str = "user_sgpr_over_16";
     pub const DESC_BLOCK_GPU_WRITTEN: &str = "desc_block_gpu_written";
     pub const HIZ_SOURCE_UNPROVEN: &str = "hiz_source_unproven";
+    /// A Hi-Z consumer (P2 to P5) whose pyramid view has a mip level that is not the frame's own work: not recorded
+    /// this frame, a refused or skipped writer, or written from a source that was not complete. The detail is the
+    /// first such level (`ImageStore::levels_complete`).
+    pub const HIZ_PYRAMID_INCOMPLETE: &str = "hiz_pyramid_incomplete";
     pub const BUFFER_UNRESOLVED: &str = "buffer_unresolved";
     pub const IMAGE_UNRESOLVED: &str = "image_unresolved";
     pub const SAMPLER_UNRESOLVED: &str = "sampler_unresolved";
@@ -150,8 +155,19 @@ pub fn readback_mark(hash: u64) -> Option<&'static str> {
 pub const HIZ_PROGRAMS: [&str; 4] = ["P2", "P3", "P4", "P5"];
 /// The Hi-Z image's resource index in P2 to P5 (m8/read-0x1008993700.md).
 pub const HIZ_RESOURCE: u32 = 4;
-/// Flips to true only when a native writer of the Hi-Z pyramid is proven (U2 named and native).
+/// Flips to true only when a native writer of the Hi-Z pyramid is proven (U2 named and native). The old consumer
+/// (`ComputeConsumer`) has no image ledger and keeps it.
 pub const HIZ_PRODUCER_PROVEN: bool = false;
+/// The seam consumer's (`SeamCompute`) rule for the pyramid. True: a P2 to P5 dispatch is judged level by level on the
+/// pyramid view it binds (`ImageStore::levels_complete`, `hiz_pyramid_incomplete`). False: every one refuses
+/// `hiz_source_unproven` before it resolves anything, as `HIZ_PRODUCER_PROVEN` does for the old consumer. It is true
+/// only with all of these proven: the producer's T# with resource level 0 (envelope rows for the pyramid format and
+/// the depth source), its stores through single-level views, and the depth source's HTILE (`draw.rs`, `htile_only`).
+pub const HIZ_LEVEL_GATE: bool = false;
+/// Whether a dispatch of the program `program` reads the Hi-Z pyramid (P2 to P5 with an image at resource 4).
+fn hiz_consumer(program: u64, bindings: &[CsBinding]) -> bool {
+    readback_mark(program).is_some_and(|m| HIZ_PROGRAMS.contains(&m)) && bindings.iter().any(|b| b.res == HIZ_RESOURCE && b.kind == BindKind::Image)
+}
 
 // ---------------------------------------------------------------------------------------------
 // The content hash (ported from shaders.rs: hash_words, program_checked)
@@ -1029,31 +1045,47 @@ pub(super) struct Placed {
 
 enum Bound {
     Buffer { binding: u32, placed: Placed, stride: u32, limit: u32, written: bool },
-    Image { binding: u32, surface: Surface, written: bool },
+    Image { binding: u32, surface: Surface, written: bool, words: [u32; 8] },
     Sampler { binding: u32, sampler: vk::Sampler },
 }
 
-/// Whether the result of the program can depend on the order its waves run in. True for a memory atomic that returns
-/// a value (GLC = 1), a swap, compare-swap or float atomic, any atomic other than integer add, sub, min, max, and, or
-/// xor, more than one kind of memory atomic in the program (a kind is the operation, its signedness and its width),
-/// a global-data-share, GWS or ordered-count instruction, and any instruction of a memory encoding the decoder cannot
-/// name. The memory atomics are the buffer, global, flat and image ones; the local data share is the work-group's own.
-/// Integer add, sub, min, max, and, or and xor without a return value, all of one kind, give the same memory in any
-/// order. Only decoded words are read.
-pub fn wave_order_can_matter(insts: &[rdna::Inst]) -> bool {
+/// What the order a program's waves run in can do to its result.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WaveOrder {
+    /// Nothing: no memory atomic that returns a value, and at most one kind of the integer ones that do not. The same
+    /// memory in any order.
+    Free,
+    /// Only returned integer adds (`buffer_atomic_add`, `global_atomic_add`, GLC set, 32 bit) of one kind, plus
+    /// returnless adds of that kind: the slot each lane gets depends on the order. Accepted on the graphics queue by
+    /// the measured probe (d) (`rl_probe/order.rs`): the slot-to-id map of 41 groups of 64 lanes differs between runs
+    /// of the same dispatch on the AMD iGPU's graphics queue, so a program that reads the slot as an id cannot count
+    /// on a launch order there, and the game's own result does not either.
+    ReturnedAdd,
+    /// Anything else that can depend on the order: a returned atomic other than that add, a swap, compare-swap or float
+    /// atomic, more than one kind of memory atomic, a global-data-share, GWS or ordered-count instruction, an atomic
+    /// of the flat or scalar-memory encodings, and any instruction of a memory encoding the decoder cannot name.
+    /// Refused `gfx_dispatch_order_unproven` on the graphics queue.
+    Unproven,
+}
+
+/// `WaveOrder` of the program. The memory atomics are the buffer, global, flat and image ones; the local data share is
+/// the work-group's own. Integer add, sub, min, max, and, or and xor without a return value, all of one kind, give the
+/// same memory in any order (`Free`). Only decoded words are read.
+pub fn wave_order(insts: &[rdna::Inst]) -> WaveOrder {
     use rdna::Enc;
     let mut kind: Option<&str> = None;
+    let mut returned = false;
     for i in insts {
         let memory = matches!(i.enc, Enc::Smem | Enc::Mubuf | Enc::Mtbuf | Enc::Mimg | Enc::Flat | Enc::Global | Enc::Scratch);
         let Some(name) = i.name() else {
             if memory || i.enc == Enc::Ds {
-                return true;
+                return WaveOrder::Unproven;
             }
             continue;
         };
         if i.enc == Enc::Ds {
             if i.ds_gds() || name.contains("gws") || name.contains("ordered") {
-                return true;
+                return WaveOrder::Unproven;
             }
             continue;
         }
@@ -1064,32 +1096,44 @@ pub fn wave_order_can_matter(insts: &[rdna::Inst]) -> bool {
             continue;
         }
         // A scalar-memory atomic is not one of the four the rule names: not classified.
-        let Some((_, op)) = name.split_once("_atomic_") else { return true };
-        if i.enc == Enc::Smem || i.glc() {
-            return true;
+        let Some((_, op)) = name.split_once("_atomic_") else { return WaveOrder::Unproven };
+        if i.enc == Enc::Smem {
+            return WaveOrder::Unproven;
+        }
+        if i.glc() {
+            // Only the 32-bit add of a buffer or global instruction was measured.
+            if op != "add" || !matches!(i.enc, Enc::Mubuf | Enc::Global) {
+                return WaveOrder::Unproven;
+            }
+            returned = true;
         }
         let base = op.strip_suffix("_x2").unwrap_or(op);
         if !matches!(base, "add" | "sub" | "smin" | "umin" | "smax" | "umax" | "and" | "or" | "xor") {
-            return true;
+            return WaveOrder::Unproven;
         }
         match kind {
             None => kind = Some(op),
             Some(k) if k == op => {}
-            Some(_) => return true,
+            Some(_) => return WaveOrder::Unproven,
         }
     }
-    false
+    if returned { WaveOrder::ReturnedAdd } else { WaveOrder::Free }
+}
+
+/// Whether the result of the program can depend on the order its waves run in at all (`WaveOrder` other than `Free`).
+pub fn wave_order_can_matter(insts: &[rdna::Inst]) -> bool {
+    wave_order(insts) != WaveOrder::Free
 }
 
 /// The program's plan, the one its dispatches share.
 type Facts = Result<Arc<Analysed>, &'static str>;
 
 /// The plan, what its instructions do with each image resource (`images::image_uses`), and whether its result can
-/// depend on the order its waves run in (`wave_order_can_matter`).
+/// depend on the order its waves run in (`wave_order`).
 pub struct Analysed {
     pub plan: Plan,
     pub image_uses: Vec<super::issue::seam::ImageUses>,
-    pub order_matters: bool,
+    pub order: WaveOrder,
 }
 
 /// The consumer lane G adds to the M1 walk: one per frame replay, on the walk's thread.
@@ -1168,9 +1212,9 @@ impl SeamCompute {
             if !plan.errors.is_empty() {
                 return Err(refusal::PLAN_ERRORS);
             }
-            let order_matters = wave_order_can_matter(&insts);
+            let order = wave_order(&insts);
             let image_uses = super::images::image_uses(&insts, &plan);
-            return Ok(Arc::new(Analysed { plan, image_uses, order_matters }));
+            return Ok(Arc::new(Analysed { plan, image_uses, order }));
         }
         Err(if read_any { refusal::PGM_HASH_DIFFERS } else { refusal::PGM_UNREADABLE })
     }
@@ -1256,10 +1300,8 @@ impl SeamCompute {
         if !prog.object.push {
             return Err(Why::named(refusal::BINDING_UNSUPPORTED, "set_not_push", at.packet));
         }
-        if !HIZ_PRODUCER_PROVEN
-            && readback_mark(program).is_some_and(|m| HIZ_PROGRAMS.contains(&m))
-            && prog.bindings.iter().any(|b| b.res == HIZ_RESOURCE && b.kind == BindKind::Image)
-        {
+        let hiz = hiz_consumer(program, &prog.bindings);
+        if hiz && !HIZ_LEVEL_GATE {
             return Err(Why::new(refusal::HIZ_SOURCE_UNPROVEN));
         }
 
@@ -1305,7 +1347,7 @@ impl SeamCompute {
         let plan = &analysed.plan;
         // The graphics pipe ignores ORDER_MODE: what order it launches the waves in is unproven (`INITIATOR_ORDER_MODE`).
         // An asynchronous compute queue is unordered, as Vulkan is.
-        if at.queue == crate::gpu::GFX && analysed.order_matters {
+        if at.queue == crate::gpu::GFX && analysed.order == WaveOrder::Unproven {
             return Err(Why::at(refusal::GFX_DISPATCH_ORDER_UNPROVEN, code_base));
         }
         let same = plan.resources.len() == prog.bindings.len()
@@ -1353,6 +1395,8 @@ impl SeamCompute {
         // The first read of memory a skipped command may have written (named after the loop, so that the refusals
         // the resources have of their own keep their names).
         let mut unrun_read: Option<(&'static str, u64)> = None;
+        // The image levels the dispatch reads, as (base, first level, last level).
+        let mut reads: Vec<(u64, u32, u32)> = Vec::new();
         for (i, res) in plan.resources.iter().enumerate() {
             let slot = slots.res.iter().find(|s| s.res as usize == i).ok_or(Why::new(refusal::SLOT_MISSING))?;
             if let Some(n) = slot.unsupported {
@@ -1405,7 +1449,17 @@ impl SeamCompute {
                     if super::images::texture_bytes(&w).is_ok_and(|r| cx.unrun.covers_memory(r)) {
                         unrun_read.get_or_insert((hole::READ_BEFORE_WRITE, t.base));
                     }
-                    bound.push(Bound::Image { binding: slot.binding, surface, written: res.written });
+                    // The pyramid a Hi-Z consumer reads must be the frame's own work, level by level (the view's levels).
+                    if hiz && i as u32 == HIZ_RESOURCE {
+                        cx.images
+                            .levels_complete(surface.base, t.base_level, t.last_level)
+                            .map_err(|(_, level)| Why { detail: Some(level), ..Why::at(refusal::HIZ_PYRAMID_INCOMPLETE, t.base) })?;
+                    }
+                    // A level this dispatch reads (a sampled or loaded one, also through a binding it stores to).
+                    if !res.written || uses.sample || uses.gather || uses.fetch || uses.other {
+                        reads.push((surface.base, t.base_level, t.last_level));
+                    }
+                    bound.push(Bound::Image { binding: slot.binding, surface, written: res.written, words: w });
                 }
                 ResKind::Sampler => {
                     let s = [w[0], w[1], w[2], w[3]];
@@ -1470,7 +1524,7 @@ impl SeamCompute {
                     offset: placed.offset,
                     range: if placed.buf.is_some() { placed.vk_range } else { vk::WHOLE_SIZE },
                 },
-                Bound::Image { binding, surface, written } => {
+                Bound::Image { binding, surface, written, .. } => {
                     let write = images.iter().any(|(s, w)| s.image == surface.image && *w);
                     if *written {
                         Desc::StorageImage { binding: *binding, view: surface.view }
@@ -1490,10 +1544,13 @@ impl SeamCompute {
             None => Launch::Direct(groups),
         };
         self.gpu.dispatch(cb, &prog.object, &descs, launch);
-        // Recorded: only now do the images it writes count as written.
+        // Recorded: only now do the images it writes count as written, level by level. What it wrote is clean only when
+        // everything it read was the frame's own complete work.
+        let clean = reads.iter().all(|&(base, lo, hi)| cx.images.levels_complete(base, lo, hi).is_ok());
         for b in &bound {
-            if let Bound::Image { surface, written: true, .. } = b {
-                cx.images.mark_written(surface.base);
+            if let Bound::Image { written: true, words, surface, .. } = b {
+                let t = Tsharp::decode(words);
+                cx.images.mark_written_levels(surface.base, t.base_level, t.last_level, clean);
             }
         }
         for b in &bound {
@@ -1592,7 +1649,8 @@ impl SeamCompute {
             match s {
                 Store::Buffer(r) => cx.unrun.note(r),
                 Store::Image(w) => {
-                    cx.images.refused_write(Tsharp::decode(&w).base);
+                    let t = Tsharp::decode(&w);
+                    cx.images.refused_write_levels(t.base, t.base_level, t.last_level);
                     match super::images::texture_bytes(&w) {
                         Ok(r) => cx.unrun.note_image(r),
                         Err(why) => {

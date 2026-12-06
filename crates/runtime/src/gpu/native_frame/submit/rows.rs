@@ -5,6 +5,8 @@
 //! NFRAME LABEL queue=<q> label_writes= eop= timestamps= label_before_complete= label_value_backstep= data_at_once= data_deferred= copy_past_effect= history_full= latency_us_p50= latency_us_p95=
 //! NFRAME COMPLETE queue=<q> read= submitted= complete_through= complete_writes= lag= refused=
 //! NFRAME WAIT queue=<q> met_now= met_poll= wait_ms= wait_native_label= wait_never_signalled= wait_unknown_writer= wait_cycle= wait_value_passed= ring_full_timeout= gpu_stall= timeouts=
+//! NFRAME CPU_READ_WAIT queue=<q> count=
+//! NFRAME SUBMITS_PER_FRAME frames= vk_submits= submits_per_frame=
 //! ```
 //! Token order is append-only. Counts are window totals; `complete_through`, `complete_writes` and `refused` are
 //! the values at the window's end (gauges).
@@ -65,6 +67,7 @@ stats! {
     subs_submitted,
     met_now,
     met_poll,
+    cpu_read_waits,
     wait_ns,
     t_native_label,
     t_never_signalled,
@@ -128,10 +131,12 @@ pub fn render(base: &[QueueSnapshot], now: &[QueueSnapshot], flips: u64) -> Vec<
     qs.sort_by_key(|q| (q.queue != "gfx", q.queue.clone()));
     let mut out = Vec::new();
     let per = |n: u64| if flips == 0 { 0.0 } else { n as f64 / flips as f64 };
+    let mut submits = 0;
     for q in qs {
         let b = base.iter().find(|b| b.queue == q.queue).map(|b| b.stats).unwrap_or_default();
         let s = q.stats.since(&b);
         let g = q.gauges;
+        submits += s.vk_submits;
         out.push(format!(
             "NFRAME SUBMIT queue={} batches={} empty_batches={} vk_submits={} request_flushes={} batches_per_flip={:.2} vk_submits_per_flip={:.2}",
             q.queue, s.batches, s.empty_batches, s.vk_submits, s.request_flushes, per(s.batches), per(s.vk_submits)
@@ -150,6 +155,8 @@ pub fn render(base: &[QueueSnapshot], now: &[QueueSnapshot], flips: u64) -> Vec<
             q.queue, s.met_now, s.met_poll, s.wait_ns as f64 / 1e6, s.t_native_label, s.t_never_signalled, s.t_unknown_writer, s.t_cycle, s.t_value_passed, s.t_ring_full, s.gpu_stall,
             s.timeouts()
         ));
+        out.push(format!("NFRAME CPU_READ_WAIT queue={} count={}", q.queue, s.cpu_read_waits));
     }
+    out.push(format!("NFRAME SUBMITS_PER_FRAME frames={flips} vk_submits={submits} submits_per_frame={:.2}", per(submits)));
     out
 }

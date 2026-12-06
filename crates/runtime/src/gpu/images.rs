@@ -9625,6 +9625,73 @@ impl Images {
         self.read_back_level(image, format, aspect, width, height, 0)
     }
 
+    /// The save tool's read of the image a sampled T# names (`native_frame::save`): every level of every layer, as the bytes
+    /// `vkCmdCopyImageToBuffer` writes for the image's own `VkFormat` (tightly packed, level-major then layer). Only the
+    /// cache's exact image is read; anything else is a named refusal `(hole name, why)`, never a guess: an alias, a depth
+    /// or stencil view of another image (`gpu_image_alias_not_saved`), a compressed, depth or 3D image
+    /// (`gpu_image_format_not_read_back`), an image not in the cache (`gpu_image_not_cached`), a read that failed
+    /// (`gpu_image_read_failed`), more than `room` bytes (`gpu_image_over_cap`). The flag says whether the image is one GPU
+    /// work wrote. The caller holds the title with the queues idle.
+    pub fn read_back_tsharp(&mut self, t: &Tsharp, room: u64) -> Result<(super::native_frame::savefmt::SavedTexels, bool), (&'static str, String)> {
+        use super::native_frame::savefmt::{level_extent, SavedTexels};
+        let no_read = |why: String| ("gpu_image_format_not_read_back", why);
+        let key = Self::key_of(t).ok_or_else(|| no_read(format!("T# format {} has no VkFormat", t.format)))?;
+        let (k, how) = self.lookup(&key, false).ok_or(("gpu_image_not_cached", "no image at the T#'s key".to_string()))?;
+        if how != "exact" {
+            return Err(("gpu_image_alias_not_saved", format!("the cache resolves the T# as {how}")));
+        }
+        if is_depth(k.format) || is_compressed(k.format) {
+            return Err(no_read(format!("{:?} is not read back", k.format)));
+        }
+        if k.ty3d && k.levels != 1 {
+            return Err(("texture_3d_mips_unmodeled", format!("a 3D image of {} levels is not read back", k.levels)));
+        }
+        let tb = texel_bytes(k.format) as u64;
+        if tb == 0 {
+            return Err(no_read(format!("{:?} has no texel size", k.format)));
+        }
+        let (image, gpu_written) = match self.map.get(&k) {
+            Some(i) => (i.image, i.gpu_written),
+            None => return Err(("gpu_image_not_cached", "the key resolved but holds no image".to_string())),
+        };
+        // A 3D image's key holds its depth in `layers`; it is one region of that many slices.
+        let (layers, depth) = if k.ty3d { (1, k.layers) } else { (k.layers, 1) };
+        let size: u64 = (0..k.levels).map(|l| level_extent(k.width, k.height, l)).map(|(w, h)| w as u64 * h as u64 * tb * k.layers as u64).sum();
+        if size == 0 || size > room {
+            return Err(("gpu_image_over_cap", format!("{size} bytes, {room} left")));
+        }
+        let mut regions = Vec::with_capacity(k.levels as usize * k.layers as usize);
+        let mut at = 0u64;
+        for level in 0..k.levels {
+            let (w, h) = level_extent(k.width, k.height, level);
+            for layer in 0..layers {
+                regions.push(
+                    vk::BufferImageCopy::default()
+                        .buffer_offset(at)
+                        .image_subresource(vk::ImageSubresourceLayers { aspect_mask: vk::ImageAspectFlags::COLOR, mip_level: level, base_array_layer: layer, layer_count: 1 })
+                        .image_extent(vk::Extent3D { width: w, height: h, depth }),
+                );
+                at += w as u64 * h as u64 * depth as u64 * tb;
+            }
+        }
+        let c = ctx();
+        let (buf, mem, ptr) = c.host_buffer(size, vk::BufferUsageFlags::TRANSFER_DST).map_err(|e| ("gpu_image_read_failed", format!("staging {size} bytes: {e}")))?;
+        self.one_shot(|cmd| unsafe {
+            let mb = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::MEMORY_WRITE).dst_access_mask(vk::AccessFlags::TRANSFER_READ);
+            c.device.cmd_pipeline_barrier(cmd, vk::PipelineStageFlags::ALL_COMMANDS, vk::PipelineStageFlags::TRANSFER, vk::DependencyFlags::empty(), &[mb], &[], &[]);
+            c.device.cmd_copy_image_to_buffer(cmd, image, vk::ImageLayout::GENERAL, buf, &regions);
+            let hb = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::TRANSFER_WRITE).dst_access_mask(vk::AccessFlags::HOST_READ);
+            c.device.cmd_pipeline_barrier(cmd, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::HOST, vk::DependencyFlags::empty(), &[hb], &[], &[]);
+        });
+        let data = unsafe { std::slice::from_raw_parts(ptr, size as usize).to_vec() };
+        unsafe {
+            c.device.destroy_buffer(buf, None);
+            c.device.unmap_memory(mem);
+            c.device.free_memory(mem, None);
+        }
+        Ok((SavedTexels { base: k.base, vkformat: k.format.as_raw(), width: k.width, height: k.height, layers: if k.ty3d { 1 } else { k.layers }, depth: if k.ty3d { k.layers } else { 1 }, levels: k.levels, data }, gpu_written))
+    }
+
     /// `read_back_aspect` of one mip level (`width`, `height`: that level's size).
     pub fn read_back_level(&mut self, image: vk::Image, format: vk::Format, aspect: vk::ImageAspectFlags, width: u32, height: u32, level: u32) -> Result<Vec<u8>, String> {
         let bpp = if aspect == vk::ImageAspectFlags::STENCIL {

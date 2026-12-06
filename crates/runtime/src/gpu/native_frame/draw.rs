@@ -43,7 +43,9 @@
 
 #![allow(dead_code)]
 
-use super::compute::{At, BindKind, GuestRange, LOOP_WATCHDOG_STOPPED, LOOP_WATCHDOG_UNREAD, Verdict, WATCHDOG_SLOT_BYTES, WATCHDOG_SLOTS, refusal as cs_refusal};
+use super::compute::{At, BindKind, GuestRange, Verdict, refusal as cs_refusal};
+#[cfg(feature = "loop-watchdog")]
+use super::compute::{LOOP_WATCHDOG_STOPPED, LOOP_WATCHDOG_UNREAD, WATCHDOG_SLOT_BYTES, WATCHDOG_SLOTS};
 use super::issue::seam::{Area, BufRef, Ctx, DrawConsumer, GfxStage, GraphicsKey, GraphicsProgram, Hole, ImageUses, Surface, Use, hole};
 use super::reader::CommandCtx;
 use super::regs::{Regs, Space};
@@ -152,6 +154,9 @@ pub mod refusal {
     pub const INDIRECT_BASE_VERTEX: &str = "indirect_base_vertex";
     /// A readable argument record has a start instance and the vertex stage has no slot for it.
     pub const INDIRECT_START_INSTANCE: &str = "indirect_start_instance";
+    /// An indirect packet's start-instance location is neither 0 nor the user-data register of the slot the vertex
+    /// stage's header names (or the header names no slot): not the request the game made, so not issued.
+    pub const INDIRECT_START_INSTANCE_LOC_MISMATCH: &str = "indirect_start_instance_loc_mismatch";
     /// Drawn, but the base vertex words are GPU-written: not proven zero (a hole named with the draw).
     pub const INDIRECT_BASE_VERTEX_UNREAD: &str = "indirect_base_vertex_unread";
     /// Drawn, but the start instance words are GPU-written: not proven zero (a hole named with the draw).
@@ -242,6 +247,12 @@ impl StageIo {
     /// A prepared stage as the lane takes it: the program, its translation, the descriptors it read and the SGPR data.
     pub fn build(insts: &[rdna::Inst], tr: &Translated, code_hash: u64, resources: Vec<Resolved>, reads: Vec<(u64, u64)>, sgpr_data: Vec<u32>) -> StageIo {
         let d = tr.derived();
+        // A global base the old core leaves unsized takes the extent the shader's own loads prove (`proven_extent`:
+        // only this path reads it; the resolved resources the old core sizes its bindings by keep `extent`).
+        let resources = resources.into_iter().enumerate().map(|(i, r)| match (r, tr.plan.resources.get(i)) {
+            (Resolved::Global(base, None), Some(res)) if res.kind == rdna::analysis::ResKind::Global => Resolved::Global(base, res.proven_extent.map(u64::from)),
+            (r, _) => r,
+        }).collect();
         StageIo {
             code_hash,
             bindings: tr.out.bindings.clone(),
@@ -442,6 +453,7 @@ pub trait DrawDevice {
     /// The next frame of a session starts (the last was submitted and waited for): data given out by `upload` may be reused.
     fn begin_frame(&mut self) {}
     /// The loop watchdog's buffer, `WATCHDOG_SLOTS` slots of `WATCHDOG_SLOT_BYTES` (made at the first call).
+    #[cfg(feature = "loop-watchdog")]
     fn watchdog(&mut self) -> Result<vk::Buffer, &'static str> {
         Err(cs_refusal::WATCHDOG_UNAVAILABLE)
     }
@@ -449,6 +461,9 @@ pub trait DrawDevice {
 
 /// Bytes of the SGPR data ring: a draw's stages take a few KiB each.
 const RING_BYTES: u64 = 16 << 20;
+/// SPI_SHADER_USER_DATA_GS_0 as a draw packet's location field names it: its dword offset from the SH register base
+/// (the offset a SET_SH_REG of it carries). The GS stage has 32 user words from there; an NGG draw's vertex stage is it.
+const GS_USER_DATA: u32 = 0x8C;
 
 /// The real device: the process's Vulkan context and its shader-object device (`ctx().direct`).
 pub struct VkDraw {
@@ -456,6 +471,7 @@ pub struct VkDraw {
     mapped: *mut u8,
     used: u64,
     /// The loop watchdog's buffer (`WATCHDOG_SLOTS` slots), made at the first draw that has a loop.
+    #[cfg(feature = "loop-watchdog")]
     watchdog: Option<vk::Buffer>,
 }
 
@@ -466,7 +482,7 @@ impl VkDraw {
             return Err("the shader-object device is not up (direct::device::enable_tool before vk::init)".into());
         }
         let (ring, _mem, mapped) = c.host_buffer(RING_BYTES, vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::UNIFORM_BUFFER)?;
-        Ok(VkDraw { ring, mapped, used: 0, watchdog: None })
+        Ok(VkDraw { ring, mapped, used: 0, #[cfg(feature = "loop-watchdog")] watchdog: None })
     }
 }
 
@@ -623,6 +639,7 @@ impl DrawDevice for VkDraw {
     fn draw_indirect(&mut self, cb: vk::CommandBuffer, buffer: vk::Buffer, offset: u64, count: u32, stride: u32) {
         unsafe { crate::gpu::vk::ctx().device.cmd_draw_indirect(cb, buffer, offset, count, stride) };
     }
+    #[cfg(feature = "loop-watchdog")]
     fn watchdog(&mut self) -> Result<vk::Buffer, &'static str> {
         if let Some(b) = self.watchdog {
             return Ok(b);
@@ -756,6 +773,7 @@ pub enum Item {
     Image { binding: u32, res: usize },
     Sampler { binding: u32, res: usize },
     /// The stage's loop-watchdog scratch buffer: a slot of the draw lane's own zeroed buffer.
+    #[cfg(feature = "loop-watchdog")]
     Watchdog { binding: u32 },
     /// A T# the stage stores to (a storage image view in GENERAL).
     StorageImage { binding: u32, res: usize },
@@ -781,7 +799,11 @@ impl StageIo {
                 BindingKind::Image(res) => Item::Image { binding: b.binding, res },
                 BindingKind::Sampler(res) => Item::Sampler { binding: b.binding, res },
                 BindingKind::CompareSampler(_) => return Err(refusal::COMPARE_SAMPLER),
+                #[cfg(feature = "loop-watchdog")]
                 BindingKind::Watchdog => Item::Watchdog { binding: b.binding },
+                // A default build binds no watchdog: a stage whose translation has one is refused by name.
+                #[cfg(not(feature = "loop-watchdog"))]
+                BindingKind::Watchdog => return Err(cs_refusal::LOOP_WATCHDOG_NOT_BUILT),
                 BindingKind::StorageImage(res) => Item::StorageImage { binding: b.binding, res },
                 BindingKind::ImageArray(res) => Item::ImageTable { binding: b.binding, res },
                 other => return Err(refusal::binding_kind(other)),
@@ -958,6 +980,7 @@ fn check_program(program: &GraphicsProgram, stage: GfxStage, items: &[Item]) -> 
             Item::Buffer { res, .. } => named(res, BindKind::Buffer),
             Item::Image { res, .. } => named(res, BindKind::Image),
             Item::Sampler { res, .. } => named(res, BindKind::Sampler),
+            #[cfg(feature = "loop-watchdog")]
             Item::Watchdog { binding } => program.watchdogs.contains(&(stage, binding)),
             // A bindless program's storage image is an element of the table: the stored row names its array, the
             // translation the old core made names a push set binding that does not exist there.
@@ -988,6 +1011,7 @@ enum UseKey {
     /// An indirect draw's argument records (an indirect-command read).
     Args { base: u64, len: u64 },
     /// The lane's loop-watchdog buffer, written by the shaders.
+    #[cfg(feature = "loop-watchdog")]
     Watchdog,
     /// A T# a pixel stage stores to.
     StorageTexture([u32; 8]),
@@ -1020,6 +1044,7 @@ pub struct DrawLane {
     group: Option<Group>,
     /// The state last recorded, and the command buffer it was recorded into.
     last: Option<(vk::CommandBuffer, EmitState)>,
+    #[cfg(feature = "loop-watchdog")]
     wd: WatchdogBook,
     /// The guest bases of the images the last prepared draw's stages store to (a refused draw names them to the
     /// image store: `ImageStore::refused_write`).
@@ -1035,6 +1060,7 @@ pub struct DrawLane {
 /// The loop watchdog's slots of the frame: the buffer is zeroed once, at the first draw that needs one, and each
 /// stage of a draw with a loop takes the next slot (the translation's record is `WATCHDOG_DWORDS` dwords at the
 /// start of it). The dispatch lane has its own buffer.
+#[cfg(feature = "loop-watchdog")]
 #[derive(Default)]
 struct WatchdogBook {
     buffer: Option<vk::Buffer>,
@@ -1043,6 +1069,7 @@ struct WatchdogBook {
     slots: Vec<At>,
 }
 
+#[cfg(feature = "loop-watchdog")]
 const WATCHDOG_RANGE: u64 = tr::WATCHDOG_DWORDS as u64 * 4;
 
 /// Why a draw is skipped, and where on screen (best effort: known once the targets decode).
@@ -1085,7 +1112,7 @@ enum Issue {
     /// DRAW_INDEX_OFFSET_2: `count` indices starting at the placed index range.
     Indexed { ty: vk::IndexType, index: Place, count: u32 },
     /// The indirect forms: `count` argument records `stride` bytes apart; an indexed one also fetches its indices.
-    Indirect { indexed: bool, args: Place, count: u32, stride: u32, index: Option<(vk::IndexType, Place)> },
+    Indirect { indexed: bool, args: Place, count: u32, stride: u32, index: Option<(vk::IndexType, Place)>, start_loc: u32 },
 }
 
 impl Issue {
@@ -1323,7 +1350,7 @@ fn note_target_writes(regs: &Regs, cx: &mut Ctx<'_>, unknown: &mut Option<&'stat
 
 impl DrawLane {
     pub fn new(dev: Box<dyn DrawDevice>, stages: Box<dyn Stages>) -> DrawLane {
-        DrawLane { dev, stages, group: None, last: None, wd: WatchdogBook::default(), stored: Vec::new(), named: BTreeSet::new(), wrote: reads::Wrote::default(), bindless_in: None }
+        DrawLane { dev, stages, group: None, last: None, #[cfg(feature = "loop-watchdog")] wd: WatchdogBook::default(), stored: Vec::new(), named: BTreeSet::new(), wrote: reads::Wrote::default(), bindless_in: None }
     }
 
     /// The real lane: the process's Vulkan device and the native stage decode.
@@ -1429,7 +1456,9 @@ impl DrawLane {
         if initiator != if indexed { 0 } else { 2 } {
             return Err(Skip::of(refusal::DRAW_INITIATOR));
         }
-        if p(1) != 0 || p(2) != 0 {
+        // The base vertex location is 0. The start instance location is 0 or one of the 32 GS user-data registers (the
+        // vertex stage's header says which one it is: `check_indirect`).
+        if p(1) != 0 || (p(2) != 0 && !(GS_USER_DATA..GS_USER_DATA + 32).contains(&p(2))) {
             return Err(Skip::of(refusal::INDIRECT_SGPR_LOCS));
         }
         let record = record_bytes(indexed);
@@ -1488,18 +1517,40 @@ impl DrawLane {
         } else {
             None
         };
-        Ok(Some(Issue::Indirect { indexed, args, count, stride, index }))
+        Ok(Some(Issue::Indirect { indexed, args, count, stride, index, start_loc: p(2) }))
     }
 
-    /// What an indirect draw needs once its stages are prepared: a start-instance slot decision that is read, no skipped
-    /// command that may have written its arguments or indices, and base vertex and start instance words that are
-    /// zero (read from the arena while no recorded command wrote them; else named after the draw). Returns the holes
-    /// to name with a draw that goes through.
+    /// What an indirect draw needs once its stages are prepared: a start-instance slot decision that is read and a
+    /// packet whose start-instance location is the one that decision allows, and in a replay no skipped command that may
+    /// have written its arguments or indices, and base vertex words that are zero (read from the arena while no
+    /// recorded command wrote them; else named after the draw). The live engine reads no record. Returns the holes to
+    /// name with a draw that goes through.
+    ///
+    /// The game's draw modifier names the user word the start instance goes to (`pair.instance`); the packet's
+    /// location field is 0 or that word's register. The command processor writes a record's start instance to the
+    /// register a location names; the translation reads it back as `gl_BaseInstance` (the base-instance form), which is
+    /// the record's start instance. So with a slot any record start instance is what the game asked for; with none, a
+    /// nonzero one has nowhere to go.
     fn check_indirect(&self, cx: &Ctx<'_>, pair: &StagePair, issue: &Issue) -> Result<Vec<&'static str>, Skip> {
-        let Issue::Indirect { indexed, args, count, stride, index } = issue else { return Ok(Vec::new()) };
-        match pair.instance {
+        let Issue::Indirect { indexed, args, count, stride, index, start_loc } = issue else { return Ok(Vec::new()) };
+        let slotted = match pair.instance {
             Instance::Unread => return Err(Skip::of(refusal::INSTANCE_SLOT_UNREAD)),
-            Instance::Slot(_) | Instance::NoSlot => {}
+            Instance::Slot(slot) => {
+                if *start_loc != 0 && *start_loc != GS_USER_DATA + u32::from(slot) {
+                    return Err(Skip::of(refusal::INDIRECT_START_INSTANCE_LOC_MISMATCH));
+                }
+                true
+            }
+            Instance::NoSlot => {
+                if *start_loc != 0 {
+                    return Err(Skip::of(refusal::INDIRECT_START_INSTANCE_LOC_MISMATCH));
+                }
+                false
+            }
+        };
+        // The record words are read only in a replay (the save holds the arena); a live engine reads no record.
+        if !cx.unrun.is_replay() {
+            return Ok(Vec::new());
         }
         let unrun = |name: &'static str| Skip { detail: Some(cx.unrun.unknown().min(u64::from(u32::MAX)) as u32), ..Skip::of(name) };
         if cx.unrun.covers(args.range) {
@@ -1521,13 +1572,13 @@ impl DrawLane {
                     if word(vertex_word) != 0 {
                         return Err(Skip::of(refusal::INDIRECT_BASE_VERTEX));
                     }
-                    if word(instance_word) != 0 {
+                    if !slotted && word(instance_word) != 0 {
                         return Err(Skip::of(refusal::INDIRECT_START_INSTANCE));
                     }
                 }
                 Err(super::compute::refusal::DESC_BLOCK_GPU_WRITTEN) => {
                     vertex_unread = true;
-                    instance_unread = true;
+                    instance_unread = !slotted;
                 }
                 Err(e) => return Err(Skip::of(e)),
             }
@@ -1577,7 +1628,18 @@ impl DrawLane {
             }
         }
         if inert(regs, &[&pair.vertex].into_iter().chain(pair.pixel.as_ref()).collect::<Vec<_>>()) {
-            // It writes nothing the native frame holds (HTILE only): it draws no pixel, as an empty scissor does.
+            // It writes nothing the native frame holds (HTILE only): it draws no pixel, as an empty scissor does. Its
+            // depth surface is still the surface the game binds from here on: it is planned now (made, or made again
+            // over an image only a read made), so a read of it that comes before the first draw that renders into it
+            // finds the depth image and not a second one of the same memory. Planning records no draw; making the image
+            // records its first contents (a clear), which cannot sit inside a rendering instance, so one that is open
+            // ends first, and only when an image has to be made.
+            let (zinfo, sinfo) = (targets::ctx(regs, 0x28040), targets::ctx(regs, 0x28044));
+            if (zinfo & 3 != 0 || sinfo & 1 != 0) && !cx.images.depth_planned(regs) {
+                self.end_group();
+                // A refusal here is the later draw's to name: nothing was asked of the surface yet.
+                let _ = cx.images.depth_target(&mut cx.io, regs);
+            }
             return Ok(Drawn::default());
         }
         self.issue(at, c, cx, pair, issue)
@@ -1631,6 +1693,7 @@ impl DrawLane {
 
     /// Records the draw. Ok(true): drawn; Ok(false): nothing of it is inside the scissor.
     #[allow(clippy::too_many_arguments)]
+    #[cfg_attr(not(feature = "loop-watchdog"), allow(unused_variables))]
     fn draw_checked(
         &mut self, at: &At, c: &CommandCtx<'_>, cx: &mut Ctx<'_>, pair: &StagePair, program: &GraphicsProgram, tgt: &Targets, facts: &DsFacts,
         sel: ColorSelect, issue: &Issue,
@@ -1703,13 +1766,17 @@ impl DrawLane {
                             }
                         }
                     }
-                    Item::Sgpr { .. } | Item::Watchdog { .. } => {}
+                    Item::Sgpr { .. } => {}
+                    #[cfg(feature = "loop-watchdog")]
+                    Item::Watchdog { .. } => {}
                 }
             }
         }
         // A stage with a loop writes its watchdog slot: the buffer is zeroed once, before any rendering instance
         // that uses it (a fill cannot be recorded inside one).
+        #[cfg(feature = "loop-watchdog")]
         let slots_needed = v_items.iter().chain(&p_items).filter(|i| matches!(i, Item::Watchdog { .. })).count();
+        #[cfg(feature = "loop-watchdog")]
         if slots_needed > 0 {
             if self.wd.slots.len() + slots_needed > WATCHDOG_SLOTS as usize {
                 return Err(cs_refusal::WATCHDOG_SLOTS_FULL);
@@ -1790,7 +1857,10 @@ impl DrawLane {
                     Item::Image { binding, res } => {
                         let t = io.texture(res)?;
                         let (_, s) = group.textures.iter().find(|(k, _)| *k == t).ok_or(refusal::BINDING_MISMATCH)?;
-                        let depth = group.depth_read.contains(&t);
+                        // A plane of a depth or stencil image is in DEPTH_STENCIL_READ_ONLY_OPTIMAL when read (`barrier.rs`
+                        // `layout_of`), as the draw's own read-only depth target is: the descriptor names that layout.
+                        let depth_image = s.image_aspect.intersects(vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL);
+                        let depth = group.depth_read.contains(&t) || depth_image;
                         if program.bindless {
                             let layout = if depth { vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL } else { vk::ImageLayout::GENERAL };
                             data[bind_at + tr::BIND_INFO_DWORDS as usize * res] = bindless_index(program, stage, res, Bound::Sampled(s.view, layout, super::bindless::Key::tsharp(&t, if depth { super::bindless::Purpose::DepthRead } else { super::bindless::Purpose::Sampled })))?;
@@ -1846,6 +1916,7 @@ impl DrawLane {
                             }
                         }
                     }
+                    #[cfg(feature = "loop-watchdog")]
                     Item::Watchdog { binding } => {
                         let buffer = self.wd.buffer.ok_or(cs_refusal::WATCHDOG_UNAVAILABLE)?;
                         let offset = self.wd.slots.len() as u64 * WATCHDOG_SLOT_BYTES;
@@ -2064,7 +2135,8 @@ impl DrawLane {
                             if facts.z_write || facts.s_write || facts.clear_z || facts.clear_s {
                                 return Err(refusal::TEXTURE_IS_TARGET_DEPTH_WRITTEN);
                             }
-                            if s.aspect != vk::ImageAspectFlags::DEPTH {
+                            // One plane of the target: the depth plane, or the stencil plane of a depth and stencil image.
+                            if s.aspect != vk::ImageAspectFlags::DEPTH && s.aspect != vk::ImageAspectFlags::STENCIL {
                                 return Err(refusal::TEXTURE_IS_TARGET);
                             }
                             g.depth_read.push(t);
@@ -2098,7 +2170,9 @@ impl DrawLane {
                             }
                         }
                     }
-                    Item::Sgpr { .. } | Item::Watchdog { .. } | Item::StorageImage { .. } => {}
+                    Item::Sgpr { .. } | Item::StorageImage { .. } => {}
+                    #[cfg(feature = "loop-watchdog")]
+                    Item::Watchdog { .. } => {}
                 }
             }
         }
@@ -2117,16 +2191,17 @@ impl DrawLane {
                     // A depth-read texture is the depth attachment's image: its one use is the `Use::Depth` below, which
                     // already leaves it in DEPTH_STENCIL_READ_ONLY_OPTIMAL; a `Use::Read` would add a conflicting change.
                     if let Some((_, s)) = g.textures.iter().find(|(k, _)| *k == t).filter(|_| !g.depth_read.contains(&t)) {
-                        cx.io.rec.image_use(s.image, s.aspect, Use::Read);
+                        cx.io.rec.image_use(s.image, s.image_aspect, Use::Read);
                     }
                 }
                 // The draw's own ranges are in `uses`.
                 UseKey::Index { .. } | UseKey::Args { .. } => {}
                 UseKey::StorageTexture(t) => {
                     if let Some((_, s)) = g.storage.iter().find(|(k, _)| *k == t) {
-                        cx.io.rec.image_use(s.image, s.aspect, Use::Write);
+                        cx.io.rec.image_use(s.image, s.image_aspect, Use::Write);
                     }
                 }
+                #[cfg(feature = "loop-watchdog")]
                 UseKey::Watchdog => {
                     if let Some(buffer) = self.wd.buffer {
                         cx.io.rec.buffer_use(BufRef { buffer, offset: 0, len: WATCHDOG_SLOTS * WATCHDOG_SLOT_BYTES }, Use::Write);
@@ -2140,10 +2215,10 @@ impl DrawLane {
             g.declared.push(*k);
         }
         for s in g.colors.iter().flatten() {
-            cx.io.rec.image_use(s.image, s.aspect, Use::Color);
+            cx.io.rec.image_use(s.image, s.image_aspect, Use::Color);
         }
         if let Some(d) = &g.depth {
-            cx.io.rec.image_use(d.image, d.aspect, Use::Depth { write: facts.z_write || facts.s_write });
+            cx.io.rec.image_use(d.image, d.image_aspect, Use::Depth { write: facts.z_write || facts.s_write });
         }
         let views = PassViews {
             area: tgt.area().ok_or(targets::refusal::NO_TARGET)?,
@@ -2235,8 +2310,17 @@ impl DrawConsumer for DrawLane {
     /// translation counts each stopped invocation there and stores its program address (`LOOP_LIMIT`'s record).
     /// The draw itself already returned `Done`: a tripped loop is done with a loud hole, so a draw counted done is not
     /// a proof that its output is right.
+    #[cfg_attr(not(feature = "loop-watchdog"), allow(unused_variables))]
     fn frame_end(&mut self, cx: &mut Ctx<'_>) {
         self.end_group();
+        #[cfg(feature = "loop-watchdog")]
+        self.read_watchdog(cx);
+    }
+}
+
+#[cfg(feature = "loop-watchdog")]
+impl DrawLane {
+    fn read_watchdog(&mut self, cx: &mut Ctx<'_>) {
         let Some(buffer) = self.wd.buffer.filter(|_| !self.wd.slots.is_empty()) else { return };
         let mut bytes = vec![0u8; self.wd.slots.len() * WATCHDOG_SLOT_BYTES as usize];
         if cx.io.rec.read_back(BufRef { buffer, offset: 0, len: bytes.len() as u64 }, &mut bytes).is_err() {

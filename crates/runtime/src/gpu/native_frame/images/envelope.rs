@@ -38,7 +38,12 @@
 //!
 //! [`ROWS5`] is the fourth table, from probe round 5 (commit `871a998b`, branch `rperf-m2-lzsweep`, test `rl_probe/round5.rs`):
 //! the stores and loads of the three screens that round 4 did not cover, one exact row per measured case with 0 differing
-//! cells. Cases with a resource-info or compare instruction, and those the driver gave no DCC for, are not rows.
+//! cells. Cases the driver gave no DCC for are not rows.
+//!
+//! [`ROWS5Q`] is the fifth table: the seven round 5 cases that also ran `image_get_resinfo`, `image_sample_c_lz` or
+//! `image_gather4_c_lz_o`, every output compared, 0 differing cells. Those instructions have form bits and are `other`
+//! for the first four tables; a use is checked against [`ROWS5Q`] only when it has one of them and no instruction
+//! without a form (`F_OTHER`).
 
 use super::name;
 use crate::gpu::desc::Tsharp;
@@ -214,6 +219,17 @@ pub const F_SAMPLE_LZ: u16 = 128;
 pub const F_STORE: u16 = 256;
 /// A plain sample, non-compare gather or fetch form the probes did not run: no row has this bit.
 pub const F_UNLISTED: u16 = 0x8000;
+/// `image_get_resinfo` (round 5: size and level outputs compared, at view level 0 in cases 2, 8, 15 and 17).
+pub const F_RESINFO: u16 = 0x200;
+/// `image_sample_c_lz` (round 5, a LESS_OR_EQUAL sampler).
+pub const F_SAMPLE_C_LZ: u16 = 0x400;
+/// `image_gather4_c_lz_o` (round 5, a LESS_OR_EQUAL sampler).
+pub const F_GATHER4_C_LZ_O: u16 = 0x800;
+/// The three instructions of [`ROWS5Q`]; each is `other` for every other table.
+pub const F_QC: u16 = F_RESINFO | F_SAMPLE_C_LZ | F_GATHER4_C_LZ_O;
+/// An instruction with no form bit (any other compare form, `image_get_lod`, a packed load, an atomic, an unnamed
+/// opcode): it blocks every exact table.
+pub const F_OTHER: u16 = 0x1000;
 
 /// One combination proven by round 3. Everything but `forms` must match exactly.
 #[derive(Clone, Copy, Debug)]
@@ -345,8 +361,8 @@ pub const ROWS4: [Row3; 11] = [
 /// the case's type, format, size, level range (and DCC enable where the case has it), the same program run through it with
 /// word 2 bit 31 kept and cleared, every output byte or cell compared: 0 differing in every row below. A row is exact like
 /// those of [`ROWS3`] (type, format, DCC enable, base and last level, mip count, size, layers or depth and each instruction
-/// form), is one case of the probe and only that case (a case with `image_get_resinfo` or a compare instruction has no form
-/// bit, and a case the driver gave no DCC for was not measured: neither is a row). The layout (swizzle mode) in the probe is
+/// form), is one case of the probe and only that case (a case with `image_get_resinfo` or a compare instruction is in
+/// [`ROWS5Q`], and a case the driver gave no DCC for was not measured, so is not a row). The layout (swizzle mode) in the probe is
 /// the driver's, not the game's, as in the earlier rounds. Rows 11 and 12 were measured with the driver's DCC enable bit set
 /// on a cleared image; whether its metadata was real was not checked. The row's witnesses are the probe commit and the case.
 pub const ROWS5: [Row3; 18] = [
@@ -368,6 +384,21 @@ pub const ROWS5: [Row3; 18] = [
     Row3 { ty: 9, format: 20, dcc: false, base: 0, last: 0, max_mip: 0, size: Some((240, 135)), depth: None, forms: F_LOAD | F_STORE, witnesses: "871a998b rl_probe5 case 21" }, // R32_UINT 240x135 load and store
     Row3 { ty: 13, format: 71, dcc: false, base: 0, last: 0, max_mip: 0, size: Some((256, 256)), depth: Some(360), forms: F_STORE, witnesses: "871a998b rl_probe5 case 30" }, // R16G16B16A16_SFLOAT array of 360, 256x256 store
     Row3 { ty: 13, format: 20, dcc: false, base: 0, last: 0, max_mip: 0, size: Some((3840, 2160)), depth: Some(4), forms: F_LOAD | F_STORE, witnesses: "871a998b rl_probe5 case 32" }, // R32_UINT array of 4, 3840x2160 load and store (pixel stage storage)
+];
+
+/// The round 5 cases with a resource-info or compare instruction (probe commit `871a998b`, test `rl_probe/round5.rs`): the
+/// same measurement as [`ROWS5`], and the ops compared are the size and level outputs of `image_get_resinfo` (view level 0
+/// in cases 2, 8, 15 and 17, levels 0, 1, 2 and 8 in case 29) and the results of `image_sample_c_lz` and `image_gather4_c_lz_o`
+/// with LESS_OR_EQUAL samplers, beside the fetch and sample forms the row lists: 0 differing cells in each. Exact like the
+/// other tables; the layout is the driver's, as before. Case 17 was drawn with real DCC.
+pub const ROWS5Q: [Row3; 7] = [
+    Row3 { ty: 10, format: 71, dcc: false, base: 0, last: 0, max_mip: 0, size: Some((256, 256)), depth: Some(4), forms: F_LOAD | F_RESINFO, witnesses: "871a998b rl_probe5 case 2" }, // R16G16B16A16_SFLOAT volume 256x256x4 fetch and resinfo
+    Row3 { ty: 9, format: 22, dcc: false, base: 1, last: 1, max_mip: 8, size: Some((1920, 1080)), depth: None, forms: F_LOAD | F_RESINFO, witnesses: "871a998b rl_probe5 case 8" }, // R32_SFLOAT 1920x1080 level 1 of 9 fetch and resinfo
+    Row3 { ty: 13, format: 22, dcc: false, base: 0, last: 0, max_mip: 0, size: Some((1024, 1024)), depth: Some(4), forms: F_GATHER4_C_LZ_O, witnesses: "871a998b rl_probe5 case 13" }, // R32_SFLOAT array of 4, 1024x1024 compare gather
+    Row3 { ty: 13, format: 22, dcc: false, base: 0, last: 0, max_mip: 0, size: Some((1024, 1024)), depth: Some(4), forms: F_GATHER4_C_LZ_O | F_SAMPLE_C_LZ, witnesses: "871a998b rl_probe5 case 14" }, // same, compare gather and compare sample
+    Row3 { ty: 9, format: 22, dcc: false, base: 0, last: 0, max_mip: 0, size: Some((1920, 1080)), depth: None, forms: F_LOAD | F_RESINFO, witnesses: "871a998b rl_probe5 case 15" }, // R32_SFLOAT 1920x1080 fetch and resinfo
+    Row3 { ty: 9, format: 71, dcc: true, base: 0, last: 0, max_mip: 0, size: Some((3840, 2160)), depth: None, forms: F_SAMPLE_LZ | F_RESINFO, witnesses: "871a998b rl_probe5 case 17" }, // R16G16B16A16_SFLOAT 3840x2160 drawn, sample_lz and resinfo
+    Row3 { ty: 9, format: 22, dcc: false, base: 0, last: 8, max_mip: 8, size: Some((512, 256)), depth: None, forms: F_SAMPLE_L | F_RESINFO, witnesses: "871a998b rl_probe5 case 29" }, // R32_SFLOAT 512x256 chain, sample_l and resinfo
 ];
 
 /// The clause that failed, in the order `check` tries them.
@@ -427,6 +458,13 @@ pub fn check(words: &[u32; 8], uses: ImageUses) -> Result<(), &'static str> {
     // Round 5 likewise: exact rows, stores among them.
     if uses.forms != 0 && !uses.other {
         match check_rows5(&t, dcc, uses) {
+            Ok(()) => return Ok(()),
+            Err(c) => worst = worst.max(c),
+        }
+    }
+    // The resource-info and compare forms: exact rows of their own, and only for a use that names nothing else unlisted.
+    if uses.forms & F_QC != 0 && uses.forms & F_OTHER == 0 {
+        match check_exact(&ROWS5Q, &t, dcc, uses) {
             Ok(()) => return Ok(()),
             Err(c) => worst = worst.max(c),
         }
@@ -535,7 +573,10 @@ pub fn kind_of(name: Option<&str>) -> ImageUses {
         }
         Some(n @ ("image_load" | "image_load_mip")) => ImageUses { fetch: true, forms: if n == "image_load" { F_LOAD } else { F_LOAD_MIP }, ..Default::default() },
         Some(n @ ("image_store" | "image_store_mip")) => ImageUses { store: true, forms: form(if n == "image_store" { F_STORE } else { 0 }), ..Default::default() },
-        _ => ImageUses { other: true, ..Default::default() },
+        Some("image_get_resinfo") => ImageUses { other: true, forms: F_RESINFO, ..Default::default() },
+        Some("image_sample_c_lz") => ImageUses { other: true, forms: F_SAMPLE_C_LZ, ..Default::default() },
+        Some("image_gather4_c_lz_o") => ImageUses { other: true, forms: F_GATHER4_C_LZ_O, ..Default::default() },
+        _ => ImageUses { other: true, forms: F_OTHER, ..Default::default() },
     }
 }
 

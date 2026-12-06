@@ -777,6 +777,7 @@ mod seam_consumer {
                 format: vk::Format::R8G8B8A8_UNORM,
                 extent: vk::Extent3D { width: 4, height: 4, depth: 1 },
                 aspect: vk::ImageAspectFlags::COLOR,
+                image_aspect: vk::ImageAspectFlags::COLOR,
             })
         }
         fn color_target(&mut self, _io: &mut Io<'_>, _regs: &Regs, _slot: u32) -> Result<Surface, &'static str> {
@@ -862,6 +863,7 @@ mod seam_consumer {
         fn dispatch(&mut self, _cb: vk::CommandBuffer, _object: &ComputeObject, descs: &[Desc], launch: Launch) {
             self.0.lock().runs.push((descs.to_vec(), launch));
         }
+        #[cfg(feature = "loop-watchdog")]
         fn watchdog(&mut self) -> Result<vk::Buffer, &'static str> {
             Ok(vk::Buffer::from_raw(60))
         }
@@ -979,6 +981,7 @@ mod seam_consumer {
     }
 
     #[test]
+    #[cfg(feature = "loop-watchdog")]
     fn a_program_with_a_loop_watchdog_gets_its_slot_of_the_scratch_buffer_at_its_binding() {
         let mut t = rig(vec![]);
         let p = hash_of(&READER);
@@ -1581,6 +1584,7 @@ mod seam_consumer {
     }
 
     #[test]
+    #[cfg(feature = "loop-watchdog")]
     fn two_loop_dispatches_take_slots_zero_and_one_with_one_fill_and_no_barrier_between_them() {
         let mut t = rig(vec![]);
         t.with_loops();
@@ -1606,6 +1610,7 @@ mod seam_consumer {
     }
 
     #[test]
+    #[cfg(feature = "loop-watchdog")]
     fn frame_end_names_a_stopped_loop_by_its_slot_and_a_clean_frame_names_none() {
         let mut t = rig(vec![]);
         t.with_loops();
@@ -1644,13 +1649,33 @@ mod seam_consumer {
         assert_eq!(t.holes.0[0].name, refusal::BINDING_UNFILLED);
         assert!(t.rec.log.is_empty() && t.gpu.lock().runs.is_empty());
         // A watchdog binding the slots do not name counts the same way.
-        let mut s = Slots::default();
-        s.0.insert(hash_of(&READER), ComputeSlots { sgpr: 0, res: vec![slot(0, 1, raw_buffer())], watchdog: Some(2), bindings: 2 });
-        t.c = SeamCompute::new(Arc::new(s), Box::new(FakeGpu(t.gpu.clone())));
-        assert_eq!(t.dispatch(&direct_packet([1, 1, 1], 0), hash_of(&READER), &regs_for(READER_AT, TABLE)), Verdict::Skip(refusal::BINDING_UNFILLED));
+        #[cfg(feature = "loop-watchdog")]
+        {
+            let mut s = Slots::default();
+            s.0.insert(hash_of(&READER), ComputeSlots { sgpr: 0, res: vec![slot(0, 1, raw_buffer())], watchdog: Some(2), bindings: 2 });
+            t.c = SeamCompute::new(Arc::new(s), Box::new(FakeGpu(t.gpu.clone())));
+            assert_eq!(t.dispatch(&direct_packet([1, 1, 1], 0), hash_of(&READER), &regs_for(READER_AT, TABLE)), Verdict::Skip(refusal::BINDING_UNFILLED));
+        }
+    }
+
+    /// A default build binds no watchdog and reads none back: a program whose translation carries one is refused by
+    /// name with nothing recorded, and the frame's end reads nothing (the case that must change nothing for a
+    /// program without a loop is every other test of this file).
+    #[test]
+    #[cfg(not(feature = "loop-watchdog"))]
+    fn a_default_build_refuses_a_program_with_a_watchdog_binding_by_name_and_reads_nothing_back() {
+        let mut t = rig(vec![]);
+        t.with_loops();
+        let p = hash_of(&READER);
+        assert_eq!(t.dispatch(&direct_packet([1, 1, 1], 0), p, &regs_for(READER_AT, TABLE)), Verdict::Skip(refusal::LOOP_WATCHDOG_NOT_BUILT));
+        assert_eq!(t.holes.0.last().unwrap().name, refusal::LOOP_WATCHDOG_NOT_BUILT);
+        assert!(t.rec.log.is_empty() && t.gpu.lock().runs.is_empty(), "{:?}", t.rec.log);
+        t.frame_end();
+        assert!(t.rec.log.is_empty(), "{:?}", t.rec.log);
     }
 
     #[test]
+    #[cfg(feature = "loop-watchdog")]
     fn the_watchdog_slots_run_out_by_name() {
         let mut t = rig(vec![]);
         t.with_loops();

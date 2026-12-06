@@ -33,7 +33,10 @@ fn texture_spec_names_what_it_cannot_map() {
     assert_eq!(n(with(7, 0x8000)), name::TEXTURE_WORDS);
     assert_eq!(n(with(5, 1)), name::TEXTURE_WORDS);
     assert_eq!(n(with(1, good()[1] | (1 << 8))), name::TEXTURE_MIN_LOD);
-    assert_eq!(n(with(3, (good()[3] & 0x0fff_ffff) | (10 << 28))), name::TEXTURE_3D);
+    // Type 10 is a volume now (mode 9, one level): a 64x32 one slice deep.
+    let v = texture_spec(&with(3, (good()[3] & 0x0fff_ffff) | (10 << 28))).unwrap();
+    assert_eq!((v.dim, v.depth, v.layers, v.levels), (Dim::D3, 1, 1, 1));
+    assert_eq!(v.layout.as_ref().unwrap().slice_size, 64 * 32 * 16 * 4);
     for ty in [0u32, 1, 8, 12, 14, 15] {
         assert_eq!(n(with(3, (good()[3] & 0x0fff_ffff) | (ty << 28))), name::TEXTURE_TYPE, "type {ty}");
     }
@@ -108,7 +111,7 @@ fn color_target_from_cb_registers() {
     set(&mut r, 0x28EC0 + 4 * slot, (3839 << 14) | 2159);
     set(&mut r, 0x28EE0 + 4 * slot, 27 << 14);
     let t = color_target_spec(&r, slot).unwrap();
-    assert_eq!(t, TargetSpec { base: 0x10bf900000, format: vk::Format::R16G16B16A16_SFLOAT, width: 3840, height: 2160, layers: 1, slice: 0, slice_count: 1, sw_mode: 27, compressed: true, stencil: false });
+    assert_eq!(t, TargetSpec { base: 0x10bf900000, format: vk::Format::R16G16B16A16_SFLOAT, width: 3840, height: 2160, layers: 1, slice: 0, slice_count: 1, sw_mode: 27, compressed: true, stencil: false, stencil_base: 0 });
     assert_eq!(color_target_spec(&r, 0).unwrap_err(), name::TARGET_UNBOUND);
     assert_eq!(color_target_spec(&r, 8).unwrap_err(), name::TARGET_UNBOUND);
     // A format with no Vulkan format; a mip; an array.
@@ -194,9 +197,12 @@ fn depth_target_from_db_registers() {
     set(&mut r, 0x2801C, 1919 | (1079 << 16));
     let t = depth_target_spec(&r).unwrap();
     assert_eq!((t.format, t.width, t.height, t.sw_mode, t.compressed, t.stencil), (vk::Format::D32_SFLOAT, 1920, 1080, 24, true, false));
-    // Stencil bound: D32 with S8.
+    assert_eq!(t.stencil_base, 0, "no stencil bound: no stencil plane");
+    // Stencil bound: D32 with S8, its plane at DB_STENCIL_READ_BASE (the title's 0x10c9860000 = 0x10c98600 << 8).
     set(&mut r, 0x28044, 1);
+    set(&mut r, 0x2804C, 0x10c9_8600);
     assert_eq!(depth_target_spec(&r).unwrap().format, vk::Format::D32_SFLOAT_S8_UINT);
+    assert_eq!(depth_target_spec(&r).unwrap().stencil_base, 0x10c9860000);
     // A slice other than the first is not modelled.
     set(&mut r, 0x28008, 1);
     assert_eq!(depth_target_spec(&r).unwrap_err(), name::TARGET_VIEW);
@@ -306,10 +312,12 @@ fn level_zero_inside_a_row_is_accepted_and_read_as_one() {
     let mut arr = tsharp(13, 56, (128, 128), (0, 7, 7), false, 0);
     arr[4] = 5;
     same(&arr, SGF);
-    // 3D RGBA8: the envelope takes sample and fetch; the rest of the decode still refuses a volume.
+    // 3D RGBA8: the envelope takes sample and fetch; a volume of four levels is refused by the decode, one level is made.
     let vol = tsharp(10, 56, (64, 64), (0, 3, 3), false, 0);
     assert_eq!(envelope::check(&vol, ImageUses { sample: true, fetch: true, ..Default::default() }), Ok(()));
-    assert_eq!(texture_spec_for(&vol, ImageUses { sample: true, fetch: true, ..Default::default() }).unwrap_err(), name::TEXTURE_3D);
+    assert_eq!(texture_spec_for(&vol, ImageUses { sample: true, fetch: true, ..Default::default() }).unwrap_err(), name::TEXTURE_3D_MIPS);
+    let one = tsharp(10, 56, (64, 64), (0, 0, 0), false, 0);
+    assert_eq!(texture_spec_for(&one, ImageUses { sample: true, fetch: true, ..Default::default() }).unwrap().dim, Dim::D3);
     // The title's render-target T# (3840x2160 RGBA16F, level 0, one mip), DCC on and off: sample, gather, fetch.
     for dcc in [true, false] {
         let w = tsharp(9, 71, (3840, 2160), (0, 0, 0), dcc, 0);
@@ -792,7 +800,7 @@ fn the_memory_a_surface_covers_counts_every_array_slice_and_names_what_it_cannot
     // A type that is no surface of either kind: the texture's own refusal.
     assert_eq!(texture_bytes(&with(3, (good()[3] & 0x0fff_ffff) | (8 << 28))), Err(name::TEXTURE_TYPE));
     // A colour target: the base and the layout of its registers' size (3840x2160 RG16F in mode 27 pads to 128x128 blocks).
-    let t = TargetSpec { base: 0x10d0980000, format: vk::Format::R16G16_SFLOAT, width: 3840, height: 2160, layers: 1, slice: 0, slice_count: 1, sw_mode: 27, compressed: false, stencil: false };
+    let t = TargetSpec { base: 0x10d0980000, format: vk::Format::R16G16_SFLOAT, width: 3840, height: 2160, layers: 1, slice: 0, slice_count: 1, sw_mode: 27, compressed: false, stencil: false, stencil_base: 0 };
     assert_eq!(target_bytes(&t, false), Ok(GuestRange { base: 0x10d0980000, len: 3840 * 2176 * 4 }));
     // The stencil plane: one byte a texel, its own base and mode.
     let t = TargetSpec { format: vk::Format::D32_SFLOAT_S8_UINT, ..t };
@@ -820,7 +828,7 @@ fn image_op_kinds_by_name() {
     for n in ["image_sample_c", "image_sample_c_l", "image_gather4_c", "image_gather4_c_lz", "image_load_pck", "image_load_mip_pck_sgn", "image_atomic_add", "image_get_resinfo", "image_get_lod"] {
         assert_eq!(k(n), other, "{n}");
     }
-    assert_eq!(envelope::kind_of(None), other);
+    assert_eq!(envelope::kind_of(None), ImageUses { other: true, forms: envelope::F_OTHER, ..Default::default() });
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1119,6 +1127,91 @@ fn round5_rows_are_accepted_and_read_as_one() {
     }
 }
 
+/// The uses of a program with the given image instruction names.
+fn uses_named(names: &[&str]) -> ImageUses {
+    names.iter().fold(ImageUses::default(), |u, n| u.merge(envelope::kind_of(Some(n))))
+}
+
+/// The names of the instructions a round 5 compare row's forms stand for.
+fn names_of(forms: u16) -> Vec<&'static str> {
+    use envelope::*;
+    [
+        (F_LOAD, "image_load"),
+        (F_SAMPLE_L, "image_sample_l"),
+        (F_SAMPLE_LZ, "image_sample_lz"),
+        (F_RESINFO, "image_get_resinfo"),
+        (F_SAMPLE_C_LZ, "image_sample_c_lz"),
+        (F_GATHER4_C_LZ_O, "image_gather4_c_lz_o"),
+    ]
+    .into_iter()
+    .filter(|(f, _)| forms & f != 0)
+    .map(|(_, n)| n)
+    .collect()
+}
+
+/// Every round 5 resource-info and compare row: accepted alone and for each form subset, read as the bit 31 = 1 T# is;
+/// refused with another instruction beside it, another size, or in the rows of the other tables.
+#[test]
+fn round5q_rows() {
+    use envelope::*;
+    assert_eq!(ROWS5Q.len(), 7);
+    for r in ROWS5Q.iter() {
+        assert!(r.witnesses.starts_with("871a998b rl_probe5 case ") && r.forms & F_QC != 0 && r.forms & (F_UNLISTED | F_OTHER) == 0 && r.size.is_some(), "{r:?}");
+        let zero = row3_tsharp(r);
+        let mut one = zero;
+        one[2] |= 1 << 31;
+        let mut sets: Vec<u16> = (0..16).map(|b| r.forms & (1 << b)).filter(|f| *f != 0).collect();
+        sets.push(r.forms);
+        for f in sets {
+            let u = uses_named(&names_of(f));
+            assert_eq!(u.forms, f, "{r:?}");
+            assert_eq!(envelope::check(&zero, u), Ok(()), "{r:?} forms {f}");
+            if let Ok(o) = texture_spec(&one) {
+                let z = texture_spec_for(&zero, u).unwrap();
+                assert_eq!((z.format, z.dim, z.levels, z.layers, z.base_level, z.view_levels, z.dcc), (o.format, o.dim, o.levels, o.layers, o.base_level, o.view_levels, o.dcc), "{r:?}");
+            }
+        }
+        // Not measured: another size.
+        let (w, h) = r.size.unwrap();
+        let mut t = tsharp(r.ty, u32::from(r.format), (w + 1, h), (r.base, r.last, r.max_mip), r.dcc, 0);
+        t[4] = r.depth.map_or(0, |d| d - 1);
+        assert!(envelope::check(&t, uses_named(&names_of(r.forms))).is_err(), "{r:?}");
+        // An instruction without a form beside it (and any extra measured form the row does not list).
+        for extra in ["image_atomic_add", "image_sample_c", "image_get_lod"] {
+            let mut n = names_of(r.forms);
+            n.push(extra);
+            assert!(envelope::check(&zero, uses_named(&n)).is_err(), "{r:?} {extra}");
+        }
+        let all = uses_named(&["image_get_resinfo", "image_sample_c_lz", "image_gather4_c_lz_o", "image_load", "image_sample_l", "image_sample_lz"]);
+        assert!(envelope::check(&zero, all).is_err(), "{r:?}");
+    }
+    // The ROWS3 71/0-5-5 row takes sample_l/lz, but not with a resource-info instruction.
+    let r3 = ROWS3.iter().find(|r| r.format == 71 && !r.dcc && r.last == 5 && r.max_mip == 5 && r.base == 0).unwrap();
+    assert_eq!(envelope::check(&row3_tsharp(r3), uses_named(&["image_get_resinfo", "image_sample_l", "image_sample_lz"])), Err("texture_resource_level_zero:levels"));
+    // The ROWS4 chain row (512x256 chain, F_SAMPLE_L | F_LOAD) with resinfo and sample_l is case 29's row only: ROWS5Q's row for it is
+    // the 0-8-8 chain, and the single level 3 of that chain is not one.
+    let lvl3 = tsharp(9, 22, (512, 256), (3, 3, 8), false, 0);
+    assert_eq!(envelope::check(&lvl3, uses_named(&["image_get_resinfo", "image_sample_l"])), Err("texture_resource_level_zero:levels"));
+    // Case 29's fields with a compare form the probe did not run.
+    let c29 = tsharp(9, 22, (512, 256), (0, 8, 8), false, 0);
+    assert_eq!(envelope::check(&c29, uses_named(&["image_get_resinfo", "image_sample_l"])), Ok(()));
+    assert!(envelope::check(&c29, uses_named(&["image_get_resinfo", "image_sample_l", "image_sample_c"])).is_err());
+    // Case 15's fields with an atomic.
+    let c15 = tsharp(9, 22, (1920, 1080), (0, 0, 0), false, 0);
+    assert_eq!(envelope::check(&c15, uses_named(&["image_get_resinfo", "image_load"])), Ok(()));
+    assert!(envelope::check(&c15, uses_named(&["image_get_resinfo", "image_load", "image_atomic_add"])).is_err());
+    // Must change nothing: every row of the four earlier tables gives the same result as before, and a `{other: true}` use
+    // beside the listed forms of those rows is still refused.
+    for r in ROWS3.iter().chain(ROWS4.iter()).chain(ROWS5.iter()) {
+        let t = row3_tsharp(r);
+        assert_eq!(envelope::check(&t, uses_of(r.forms)), Ok(()), "{r:?}");
+        assert!(envelope::check(&t, ImageUses { other: true, ..uses_of(r.forms) }).is_err(), "{r:?}");
+        // A resource-info use is refused there unless it is one of ROWS5Q's own T# (the same fields, which is its row).
+        let q = ROWS5Q.iter().any(|q| (q.ty, q.format, q.dcc, q.base, q.last, q.max_mip, q.size.unwrap(), q.depth) == (r.ty, r.format, r.dcc, r.base, r.last, r.max_mip, r.size.unwrap_or((256, 256)), r.depth));
+        assert_eq!(envelope::check(&t, uses_named(&["image_get_resinfo"])).is_ok(), q, "{r:?}");
+    }
+}
+
 /// Where it must change nothing: the existing rgba8 sample/gather/fetch row, a round 3 `F_SAMPLE_L_LZ` row (both
 /// `sample_l` and `sample_lz` stay accepted), and a bit 31 = 1 T# are as before; the category rows take no store.
 #[test]
@@ -1166,8 +1259,12 @@ fn round3_forms_by_name() {
     for n in ["image_sample_b", "image_sample_cl", "image_sample_o", "image_gather4_l", "image_gather4", "image_gather4_lz_o"] {
         assert_eq!(f(n), F_UNLISTED, "{n}");
     }
+    assert_eq!((f("image_get_resinfo"), f("image_sample_c_lz"), f("image_gather4_c_lz_o")), (F_RESINFO, F_SAMPLE_C_LZ, F_GATHER4_C_LZ_O));
+    assert_eq!(F_QC, F_RESINFO | F_SAMPLE_C_LZ | F_GATHER4_C_LZ_O);
+    for n in ["image_sample_c", "image_sample_c_l", "image_gather4_c", "image_gather4_c_lz", "image_get_lod", "image_atomic_add", "image_load_pck"] {
+        assert_eq!(f(n), F_OTHER, "{n}");
+    }
     for n in ["image_sample_c_lz", "image_gather4_c_lz_o", "image_get_resinfo", "image_load_pck"] {
-        assert_eq!(f(n), 0, "{n}");
         assert!(envelope::kind_of(Some(n)).other);
     }
     let m = envelope::kind_of(Some("image_sample_l")).merge(envelope::kind_of(Some("image_load")));
@@ -1201,8 +1298,115 @@ fn a_volume_is_sized_by_the_thick_block_of_the_address_library() {
     based[3] |= 1 << 12;
     assert_eq!(texture_bytes(&based), Err(name::TEXTURE_3D_MIPS));
     assert_eq!(texture_bytes(&volume(0, 4, 9)), Err(name::TEXTURE_BASE));
-    // The read path still refuses a volume as a texture.
-    assert_eq!(texture_spec(&volume(0x1000_0000, 4, 9)).unwrap_err(), name::TEXTURE_3D);
+    // The read path makes a volume of the same T#, and refuses by the same names.
+    let s = texture_spec(&volume(0x1000_0000, 4, 9)).unwrap();
+    assert_eq!((s.dim, s.depth, s.layers, s.view_layers), (Dim::D3, 4, 1, 1));
+    assert_eq!(s.layout.as_ref().unwrap().slice_size, 256 * 256 * 16 * 4);
+    assert_eq!(texture_spec(&volume(0x1000_0000, 4, 5)).unwrap_err(), name::TEXTURE_3D_MODE);
+    assert_eq!(texture_spec(&two).unwrap_err(), name::TEXTURE_3D_MIPS);
+    assert_eq!(texture_spec(&based).unwrap_err(), name::TEXTURE_3D_MIPS);
+}
+
+/// A 3D T# of `w` x `h` x `d` texels of gfx10 format `fmt`, mode 9, one level, at `base`.
+fn volume_of(base: u64, (w, h, d): (u32, u32, u32), fmt: u32) -> [u32; 8] {
+    let dst = 4 | (5 << 3) | (6 << 6) | (7 << 9);
+    let (wm, hm) = (w - 1, h - 1);
+    [(base >> 8) as u32, (fmt << 20) | ((wm & 3) << 30) | (base >> 40) as u32, (wm >> 2) | (hm << 14) | (1 << 31), dst | (9 << 20) | (10 << 28), d - 1, 0, 0, 0]
+}
+
+fn thick(w: u32, h: u32, d: u32, fmt: u16) -> NativeLayout {
+    NativeLayout::for_game_3d(&SurfaceDesc { sw_mode: 9, format: fmt, width: w, height: h, levels: 1, slices: d, linear_pitch: None }).unwrap()
+}
+
+#[test]
+fn the_thick_layout_is_sized_as_texture_3d_bytes_sizes_it() {
+    // The two measured volumes of the title (40x23x9 of 4 bytes, 320x180x72 of 8 bytes), the 8x8x8 and 32x32x32 ones, and
+    // one of each element size.
+    for (size, fmt) in [((40, 23, 9), 56u16), ((320, 180, 72), 64), ((8, 8, 8), 56), ((32, 32, 32), 56), ((100, 37, 21), 14), ((70, 33, 17), 1), ((50, 20, 9), 77)] {
+        let l = thick(size.0, size.1, size.2, fmt);
+        let want = texture_bytes(&volume_of(0x1000_0000, size, fmt as u32)).unwrap();
+        assert_eq!(l.slice_size, want.len, "{size:?} fmt {fmt}");
+        assert_eq!(l.block_log2, 16);
+    }
+    // The memory gaps of the title's volumes: 0x10f5f60000, 0x10f84e0000 and 0x10faa60000 are 320x192x80 of 8 bytes
+    // apart (a thin 2D array would be 0x2880000), and the 40x23x9 one is 0x20000 long (the next surface is 0x10d9040000).
+    assert_eq!(thick(320, 180, 72, 64).slice_size, 0x258_0000);
+    assert_eq!(0x10f5_f600_00u64 + 0x258_0000, 0x10f8_4e00_00);
+    assert_eq!(0x10f8_4e00_00u64 + 0x258_0000, 0x10fa_a600_00);
+    assert_eq!(thick(40, 23, 9, 56).slice_size, 0x2_0000);
+    assert_eq!(0x10d9_0200_00u64 + 0x2_0000, 0x10d9_0400_00);
+}
+
+#[test]
+fn the_thick_layout_is_a_bijection_of_the_volume_onto_its_blocks() {
+    for (size, fmt) in [((40, 23, 9), 56u16), ((320, 180, 72), 64)] {
+        let l = thick(size.0, size.1, size.2, fmt);
+        let e = 1u64 << l.elem_log2;
+        let mut seen = vec![false; (l.slice_size / e) as usize];
+        for z in 0..size.2 {
+            for y in 0..size.1 {
+                for x in 0..size.0 {
+                    let o = l.offset_3d(x, y, z);
+                    assert_eq!(o % e, 0);
+                    assert!(o < l.slice_size, "{x},{y},{z}");
+                    assert!(!std::mem::replace(&mut seen[(o / e) as usize], true), "{size:?}: {x},{y},{z} lands on an element another coordinate has");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn the_thick_layout_places_blocks_and_slabs_by_the_address_librarys_formula() {
+    // 4-byte elements: the block is 32x32x16 (64 KiB). 40x40x20 pads to 64x64x32: blocks of a slab in row order, a slab
+    // is pitch x height x block depth x 4 bytes.
+    let l = thick(40, 40, 20, 56);
+    assert_eq!((l.block_w, l.block_h, l.thick.as_ref().unwrap().block_d), (32, 32, 16));
+    assert_eq!(l.offset_3d(0, 0, 0), 0);
+    assert_eq!(l.offset_3d(32, 0, 0), 0x1_0000);
+    assert_eq!(l.offset_3d(0, 32, 0), 2 * 0x1_0000);
+    assert_eq!(l.offset_3d(0, 0, 16), 64 * 64 * 16 * 4);
+    assert_eq!(l.offset_3d(32, 32, 16), 64 * 64 * 16 * 4 + 3 * 0x1_0000);
+    // Inside a block the offset is below 64 KiB.
+    assert!(l.offset_3d(31, 31, 15) < 0x1_0000);
+    // 8-byte elements: 32x16x16.
+    let l8 = thick(40, 40, 20, 64);
+    assert_eq!((l8.block_w, l8.block_h, l8.thick.as_ref().unwrap().block_d), (32, 16, 16));
+}
+
+#[test]
+fn the_thick_layout_detiles_what_it_tiled() {
+    let l = thick(40, 23, 9, 56);
+    let (w, h, d) = (40usize, 23usize, 9usize);
+    let mut tiled = vec![0u8; l.slice_size as usize];
+    for z in 0..d {
+        for y in 0..h {
+            for x in 0..w {
+                let o = l.offset_3d(x as u32, y as u32, z as u32) as usize;
+                tiled[o..o + 4].copy_from_slice(&(((z * h + y) * w + x) as u32).to_le_bytes());
+            }
+        }
+    }
+    let mut out = vec![0u8; w * h * d * 4];
+    l.detile_volume_into(&tiled, &mut out);
+    for (i, c) in out.chunks(4).enumerate() {
+        assert_eq!(u32::from_le_bytes(c.try_into().unwrap()), i as u32);
+    }
+}
+
+#[test]
+fn the_thick_layout_refuses_what_it_does_not_model() {
+    let d = |sw, levels, fmt| SurfaceDesc { sw_mode: sw, format: fmt, width: 40, height: 23, levels, slices: 9, linear_pitch: None };
+    assert_eq!(NativeLayout::for_game_3d(&d(5, 1, 56)).unwrap_err(), Refusal::ThickUnmodeled);
+    assert_eq!(NativeLayout::for_game_3d(&d(25, 1, 56)).unwrap_err(), Refusal::ThickUnmodeled);
+    assert_eq!(NativeLayout::for_game_3d(&d(9, 2, 56)).unwrap_err(), Refusal::ThickUnmodeled);
+    // A block format (BC1) is refused by the T# decode before it gets here, and by the layout.
+    assert_eq!(texture_spec(&volume_of(0x1000_0000, (8, 8, 8), 169)).unwrap_err(), name::TEXTURE_3D_MIPS);
+    assert_eq!(NativeLayout::for_game_3d(&d(9, 1, 169)).unwrap_err(), Refusal::ThickUnmodeled);
+    // Every 64 KiB S pattern of the five element sizes keeps all its bits inside the block (the gate does not fire).
+    for fmt in [1u16, 14, 56, 64, 77] {
+        assert!(NativeLayout::for_game_3d(&SurfaceDesc { sw_mode: 9, format: fmt, width: 33, height: 33, levels: 1, slices: 17, linear_pitch: None }).is_ok(), "{fmt}");
+    }
 }
 
 #[test]
@@ -1347,4 +1551,235 @@ fn a_targets_metadata_is_read_from_the_registers_the_game_sets() {
     assert!(matches!(m.kind, MetaKind::Htile { depth_bits: 0x3F00_0000, stencil_clear: 0x77, tile_stencil_disabled: true }));
     set(&mut r, 0x28ABC, 0);
     assert_eq!(htile_bind(&r, &t).size, Err(metaclear::name::EXTENT_UNPROVEN));
+}
+
+// ---------------------------------------------------------------------------------------------
+// A texture the GPU wrote: the texels the save tool read back, when they are native's own spec
+// ---------------------------------------------------------------------------------------------
+
+/// The arena of a replay of saved frame 0: one run of guest memory with its save holes, and the texels read back.
+struct WithTexels {
+    run: crate::gpu::native_frame::issue::seam::fakes::OneRun,
+    texels: Vec<SavedTexels>,
+}
+
+impl Arena for WithTexels {
+    fn locate(&self, r: GuestRange) -> Result<crate::gpu::native_frame::issue::seam::BufRef, &'static str> {
+        self.run.locate(r)
+    }
+    fn read(&self, r: GuestRange, out: &mut [u8]) -> Result<(), &'static str> {
+        self.run.read(r, out)
+    }
+    fn save_hole(&self, r: GuestRange) -> Option<&str> {
+        self.run.save_hole(r)
+    }
+    fn gpu_image(&self, base: u64) -> Option<&SavedTexels> {
+        self.texels.iter().find(|t| t.base == base)
+    }
+}
+
+/// The saved image of `view_tsharp(6, ..)`'s texture: 256x256 RGBA8, 6 levels, 3 layers; every byte says its level and layer.
+fn saved_rgba(base: u64, vkformat: i32) -> SavedTexels {
+    let mut data = Vec::new();
+    for level in 0..6u32 {
+        let (w, h) = ((256u32 >> level).max(1), (256u32 >> level).max(1));
+        for layer in 0..3u32 {
+            data.extend((0..w * h * 4).map(|k| (k as u8).wrapping_add((level * 16 + layer) as u8) | 1));
+        }
+    }
+    SavedTexels { base, vkformat, width: 256, height: 256, layers: 3, depth: 1, levels: 6, data }
+}
+
+fn plan_of(s: &TextureSpec) -> Plan {
+    Plan { base: s.t.base, format: s.format, width: s.t.width, height: s.t.height, levels: s.levels, layers: s.layers, cube: false, volume: s.dim == Dim::D3, depth: s.depth, made: Made::Texture, layout: s.layout.clone(), start_hole: None, stencil_hole: false, view: view_fill(s) }
+}
+
+#[test]
+fn saved_3d_texels_fit_only_a_3d_plan_of_the_same_depth_and_upload_as_one_region() {
+    let fmt = vk::Format::R32G32_UINT;
+    let vol = SavedTexels { base: 0x10_f84e_0000, vkformat: fmt.as_raw(), width: 8, height: 4, layers: 1, depth: 6, levels: 1, data: (0..8 * 4 * 6 * 8).map(|i| (i % 251) as u8).collect() };
+    assert!(saved_texels_fit(&vol, fmt, 8, 4, 1, 6, 0));
+    assert!(!saved_texels_fit(&vol, fmt, 8, 4, 1, 1, 0), "a 2D plan never takes a 3D save");
+    assert!(!saved_texels_fit(&vol, fmt, 8, 4, 1, 5, 0), "another depth");
+    assert!(!saved_texels_fit(&vol, fmt, 8, 4, 6, 6, 0), "a 3D plan has one layer");
+    let (mut staging, mut regions) = (Vec::new(), Vec::new());
+    upload_saved(&vol, 0..=0, &mut staging, &mut regions);
+    assert_eq!(regions, vec![Region { mip: 0, layer: 0, buffer_offset: 0, width: 8, height: 4, depth: 6 }]);
+    assert_eq!(staging, vol.data, "the slices go up z-major as saved");
+    // Where it must change nothing: a 2D save still fits a 2D plan and uploads regions of depth 1.
+    let flat = SavedTexels { depth: 1, layers: 2, data: vol.data[..8 * 4 * 2 * 8].to_vec(), ..vol };
+    assert!(saved_texels_fit(&flat, fmt, 8, 4, 2, 1, 0));
+    let (mut staging, mut regions) = (Vec::new(), Vec::new());
+    upload_saved(&flat, 0..=0, &mut staging, &mut regions);
+    assert!(regions.len() == 2 && regions.iter().all(|r| r.depth == 1), "{regions:?}");
+}
+
+#[test]
+fn a_gpu_written_texture_takes_the_saved_texels_when_the_spec_matches() {
+    use crate::gpu::native_frame::issue::seam::fakes::OneRun;
+    let s = texture_spec(&view_tsharp(6, 1, 5, 3)).unwrap();
+    let layout = s.layout.as_ref().unwrap();
+    let base = s.t.base;
+    let holes = vec![(GuestRange { base, len: 3 * layout.slice_size }, "gpu_image_contents".to_string())];
+    let arena = WithTexels { run: OneRun { base, bytes: Vec::new(), save_holes: holes.clone() }, texels: vec![saved_rgba(base, vk::Format::R8G8B8A8_UNORM.as_raw())] };
+    let (mut names, mut staging, mut regions) = (BTreeSet::new(), Vec::new(), Vec::new());
+    let done = first_upload(&plan_of(&s), layout, &arena, &mut names, &mut staging, &mut regions);
+    assert!(names.is_empty(), "no read_before_write, no other hole: {names:?}");
+    assert_eq!(done.len(), 3);
+    // The view's levels 1..=5 of each layer, the bytes the save holds, each region at its own aligned offset.
+    assert_eq!(regions.len(), 3 * 5);
+    let saved = &arena.texels[0];
+    for r in &regions {
+        let (off, w, h) = saved.region(r.mip, r.layer).unwrap();
+        assert_eq!((r.width, r.height), (w, h));
+        assert_eq!(r.buffer_offset % STAGE_ALIGN as u64, 0);
+        let n = w as usize * h as usize * 4;
+        assert_eq!(&staging[r.buffer_offset as usize..r.buffer_offset as usize + n], &saved.data[off as usize..off as usize + n], "level {} layer {}", r.mip, r.layer);
+    }
+    assert!(regions.iter().all(|r| (1..=5).contains(&r.mip)), "nothing of level 0, which no view reaches");
+    // Where it must change nothing: a texture the save holds no texels for keeps the refusal, with no extra name.
+    let none = WithTexels { run: OneRun { base, bytes: Vec::new(), save_holes: holes.clone() }, texels: Vec::new() };
+    let (mut names, mut staging, mut regions) = (BTreeSet::new(), Vec::new(), Vec::new());
+    first_upload(&plan_of(&s), layout, &none, &mut names, &mut staging, &mut regions);
+    assert_eq!(names.iter().map(String::as_str).collect::<Vec<_>>(), vec![hole::READ_BEFORE_WRITE]);
+    assert!(regions.is_empty());
+    // A format that is not native's own, a size, a layer count or levels that do not reach the view: today's refusal stands,
+    // and the reason is named.
+    let other = |f: &dyn Fn(&mut SavedTexels)| {
+        let mut t = saved_rgba(base, vk::Format::R8G8B8A8_UNORM.as_raw());
+        f(&mut t);
+        WithTexels { run: OneRun { base, bytes: Vec::new(), save_holes: holes.clone() }, texels: vec![t] }
+    };
+    let cases: Vec<WithTexels> = vec![
+        other(&|t| t.vkformat = vk::Format::B8G8R8A8_UNORM.as_raw()),
+        other(&|t| t.width = 128),
+        other(&|t| t.layers = 2),
+        other(&|t| {
+            t.levels = 5;
+            t.data.truncate(t.data.len() / 2);
+        }),
+    ];
+    for (i, arena) in cases.iter().enumerate() {
+        let (mut names, mut staging, mut regions) = (BTreeSet::new(), Vec::new(), Vec::new());
+        let done = first_upload(&plan_of(&s), layout, arena, &mut names, &mut staging, &mut regions);
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        assert_eq!(names, vec![name::GPU_IMAGE_SAVED_SPEC_DIFFERS, hole::READ_BEFORE_WRITE], "case {i}");
+        assert!(done.is_empty() && regions.is_empty(), "case {i}");
+    }
+}
+
+// ---- Depth and stencil planes ----
+
+/// What the store holds of one image, as the planning rules ask.
+fn held(made: Made, format: vk::Format, written: bool) -> SurfaceFacts {
+    SurfaceFacts { made, format, width: 3840, height: 2160, levels: 1, layers: 1, volume: false, depth: 1, written }
+}
+
+/// The title's depth target: D32 with stencil, 3840x2160, one layer, HTILE on, its stencil plane at 0x10c9860000.
+fn title_depth() -> TargetSpec {
+    TargetSpec {
+        base: 0x10c7880000,
+        format: vk::Format::D32_SFLOAT_S8_UINT,
+        width: 3840,
+        height: 2160,
+        layers: 1,
+        slice: 0,
+        slice_count: 1,
+        sw_mode: 24,
+        compressed: true,
+        stencil: true,
+        stencil_base: 0x10c9860000,
+    }
+}
+
+/// A TextureSpec of a plain 2D texture of the title's size: a 32_FLOAT (the depth plane's T#) or an 8_UINT (the stencil
+/// plane's), the words the census lists for gfx #34 and #59.
+fn plane_tsharp(base: u64, fmt: u32) -> TextureSpec {
+    let mut w = [0u32; 8];
+    // w0 base 8..39, w1 base 40..47 | format 20..28 | width low 30..31, w2 width high | height | level 1, w3 dst_sel | sw_mode 24 | type 9.
+    w[0] = (base >> 8) as u32;
+    w[1] = ((base >> 40) as u32 & 0xff) | (fmt << 20) | (((3840 - 1) & 3) << 30);
+    w[2] = ((3840 - 1) >> 2) | ((2160 - 1) << 14) | (1 << 31);
+    w[3] = 4 | (5 << 3) | (6 << 6) | (7 << 9) | (24 << 20) | (9 << 28);
+    texture_spec(&w).unwrap()
+}
+
+#[test]
+fn a_depth_bind_replaces_an_image_only_reads_made() {
+    let t = title_depth();
+    // The title: gfx #34 read the plane as R32 before any draw bound it, nothing wrote it.
+    assert!(replaces_depth_read(&held(Made::Texture, vk::Format::R32_SFLOAT, false), &t));
+    // Anything a write touched (recorded, attempted, or native work of an earlier frame) keeps the alias refusal.
+    assert!(!replaces_depth_read(&held(Made::Texture, vk::Format::R32_SFLOAT, true), &t));
+    // Not a read-made image, or not the depth family's colour format, or not the target's size or layers.
+    assert!(!replaces_depth_read(&held(Made::Depth, vk::Format::D32_SFLOAT, false), &t));
+    assert!(!replaces_depth_read(&held(Made::Color, vk::Format::R32_SFLOAT, false), &t));
+    assert!(!replaces_depth_read(&held(Made::Texture, vk::Format::R16_UNORM, false), &t));
+    assert!(!replaces_depth_read(&held(Made::Texture, vk::Format::R8G8B8A8_UNORM, false), &t));
+    assert!(!replaces_depth_read(&SurfaceFacts { width: 1920, ..held(Made::Texture, vk::Format::R32_SFLOAT, false) }, &t));
+    assert!(!replaces_depth_read(&SurfaceFacts { layers: 2, ..held(Made::Texture, vk::Format::R32_SFLOAT, false) }, &t));
+    assert!(!replaces_depth_read(&SurfaceFacts { levels: 2, ..held(Made::Texture, vk::Format::R32_SFLOAT, false) }, &t));
+    // The 16-bit family replaces for a 16-bit target only.
+    let d16 = TargetSpec { format: vk::Format::D16_UNORM, ..t };
+    assert!(replaces_depth_read(&held(Made::Texture, vk::Format::R16_UNORM, false), &d16));
+    assert!(!replaces_depth_read(&held(Made::Texture, vk::Format::R32_SFLOAT, false), &d16));
+}
+
+#[test]
+fn a_stencil_plane_image_only_reads_made_is_replaced_the_same_way() {
+    let t = title_depth();
+    assert!(replaces_stencil_read(&held(Made::Texture, vk::Format::R8_UINT, false), &t));
+    assert!(!replaces_stencil_read(&held(Made::Texture, vk::Format::R8_UINT, true), &t), "written: the alias refusal stays");
+    assert!(!replaces_stencil_read(&held(Made::Texture, vk::Format::R8_UNORM, false), &t));
+    assert!(!replaces_stencil_read(&held(Made::Color, vk::Format::R8_UINT, false), &t));
+    assert!(!replaces_stencil_read(&SurfaceFacts { height: 1080, ..held(Made::Texture, vk::Format::R8_UINT, false) }, &t));
+}
+
+#[test]
+fn the_planes_of_a_depth_image_are_read_through_the_depth_and_the_stencil_aspect() {
+    // After the first bind (gfx #31) the image is the D32 with S8 the target made.
+    let img = held(Made::Depth, vk::Format::D32_SFLOAT_S8_UINT, true);
+    // gfx #34: the 32_FLOAT T# at the depth base is the depth plane.
+    let depth = plane_tsharp(0x10c7880000, 22);
+    assert_eq!(depth.format, vk::Format::R32_SFLOAT);
+    assert!(reads_depth_plane(&img, &depth));
+    // gfx #59: the 8_UINT T# at the stencil base is the stencil plane (unsigned, 8 bits, the image's size, one layer).
+    let stencil = plane_tsharp(0x10c9860000, 5);
+    assert_eq!(stencil.format, vk::Format::R8_UINT);
+    assert!(stencil_fits(&img, &stencil, false));
+    assert!(!stencil_fits(&img, &stencil, true), "a store through the stencil T# is not a read of the plane");
+    assert!(!reads_depth_plane(&img, &stencil), "and the 8-bit T# is not the depth plane");
+    // A T# of another size, another format or an array is not the plane.
+    assert!(!stencil_fits(&SurfaceFacts { width: 1920, ..img }, &stencil, false));
+    assert!(!stencil_fits(&img, &depth, false));
+    // A colour image is no depth plane whatever the T# says.
+    assert!(!reads_depth_plane(&held(Made::Texture, vk::Format::R32_SFLOAT, false), &depth));
+}
+
+#[test]
+fn a_planes_start_holes_are_its_own_and_the_surfaces() {
+    let pending: Vec<String> = [name::TARGET_HTILE, name::TARGET_STENCIL].iter().map(|s| s.to_string()).collect();
+    let depth: Vec<&String> = plane_holes(&pending, false).collect();
+    assert_eq!(depth, [&name::TARGET_HTILE.to_string()], "the depth plane names the HTILE, not the stencil");
+    let stencil: Vec<&String> = plane_holes(&pending, true).collect();
+    assert_eq!(stencil.len(), 2);
+    // The reason a compressed depth target keeps `target_htile` is named, and no clear is made for it.
+    assert_eq!(name::DEPTH_FAST_CLEAR_UNPROVEN, "depth_fast_clear_unproven");
+    assert_eq!(name::IMAGE_PLANE_BUFFER_WRITE, "image_plane_buffer_write");
+}
+
+#[test]
+fn each_plane_of_a_depth_image_is_named_once_of_its_own() {
+    let mut l = WriteLedger::default();
+    let (depth, stencil) = (0x10c7880000u64, 0x10c9860000u64);
+    // The bind fetched the surface for writing; nothing recorded wrote it.
+    l.attempt(depth);
+    assert!(l.read_needs_name_of(depth, depth), "the first depth read names the holes");
+    assert!(!l.read_needs_name_of(depth, depth), "once");
+    assert!(l.read_needs_name_of(depth, stencil), "the stencil plane has its own, by its own base");
+    assert!(!l.read_needs_name_of(depth, stencil));
+    // A recorded write proves the contents: nothing to name.
+    let mut l = WriteLedger::default();
+    l.record(depth);
+    assert!(!l.read_needs_name_of(depth, stencil));
 }

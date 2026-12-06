@@ -79,6 +79,9 @@ pub struct Meta {
     /// Per frame: the count of page versions `cpuv-<i>.bin` holds (`frame.<i>.cpuv=cpuv-<i>.bin versions=<n>`); `None`: the
     /// save has no such file for the frame.
     pub cpuv: Vec<Option<u64>>,
+    /// Per frame: the GPU image texels `gimg-<i>.bin` holds (`frame.<i>.gimg=...` and its `gimg.<i>.<k>` lines); `None`: the
+    /// save has no such file for the frame.
+    pub gimg: Vec<Option<super::savefmt::GimgMeta>>,
 }
 
 fn parse_num(s: &str) -> Option<u64> {
@@ -115,6 +118,7 @@ impl Meta {
         let mut display = Vec::new();
         let mut holes = Vec::new();
         let mut cpuv = Vec::new();
+        let mut gimg = Vec::new();
         for i in 0..frames {
             let f = get(&format!("frame.{i}.flip"))?;
             flip.push(parse_num(f).ok_or_else(|| format!("meta.txt: frame.{i}.flip={f:?} is not a number"))?);
@@ -143,6 +147,7 @@ impl Meta {
                     Some(n.ok_or_else(|| format!("meta.txt: frame.{i}.cpuv={v:?} is not cpuv-<i>.bin versions=<count>"))?)
                 }
             });
+            gimg.push(super::savefmt::parse_gimg(i, &|k| kv.get(k).copied())?);
             let mut hs = Vec::new();
             for k in 0.. {
                 let Some(v) = kv.get(format!("hole.{i}.{k}").as_str()) else { break };
@@ -151,7 +156,7 @@ impl Meta {
             }
             holes.push(hs);
         }
-        Ok(Meta { format: format.to_string(), screen: get("screen")?.to_string(), exe: get("exe")?.to_string(), frames, flip, display, holes, cpuv })
+        Ok(Meta { format: format.to_string(), screen: get("screen")?.to_string(), exe: get("exe")?.to_string(), frames, flip, display, holes, cpuv, gimg })
     }
 }
 
@@ -230,6 +235,15 @@ impl Save {
                 }
                 Ok(Some(v))
             }
+            _ => Ok(None),
+        }
+    }
+
+    /// The GPU image texels of frame `i` (`gimg-<i>.bin`): None for a save with no such file for the frame. A file the meta
+    /// names that is missing, cut or does not match its checksums is an error, never an empty list.
+    pub fn gpu_images(&self, i: usize) -> Result<Option<Vec<super::savefmt::SavedTexels>>, String> {
+        match self.meta.gimg.get(i) {
+            Some(Some(m)) => super::savefmt::read_gimg(&self.dir, i, m).map(Some),
             _ => Ok(None),
         }
     }
@@ -360,6 +374,9 @@ pub struct FileHost {
     mirror: std::sync::atomic::AtomicBool,
     /// The guest ranges written into the mapped copy since the last `take_mirrored`.
     mirrored: Mutex<super::issue::arena::RangeSet>,
+    /// Every change of the CPU view's bytes (a write of the walk, another frame) is noted here, for the readers that
+    /// remember what they read.
+    vers: Arc<super::issue::arena::PageVersions>,
 }
 
 impl FileHost {
@@ -375,7 +392,13 @@ impl FileHost {
             flip_log: Mutex::new(Vec::new()),
             mirror: std::sync::atomic::AtomicBool::new(false),
             mirrored: Mutex::new(Default::default()),
+            vers: Arc::new(Default::default()),
         })
+    }
+
+    /// The change stamps of the frame's memory.
+    pub fn versions(&self) -> Arc<super::issue::arena::PageVersions> {
+        self.vers.clone()
     }
 
     /// Whether the walk's writes are copied into the frame's mapped blocks as well (see `mirror`). A session has it on only around the frame's issue: the reader-only pass of the replay's text
@@ -418,6 +441,8 @@ impl FileHost {
         self.flips.store(0, Ordering::Relaxed);
         self.eops.store(0, Ordering::Relaxed);
         self.flip_log.lock().clear();
+        drop(st);
+        self.vers.changed_all();
         Ok(())
     }
 
@@ -564,6 +589,7 @@ impl FileHost {
             }
             i += n;
         }
+        self.vers.changed(a, a.wrapping_add(data.len() as u64));
     }
 }
 
@@ -897,6 +923,12 @@ mod tests {
         let wide = Meta::parse(&ok.replace(":2:", ":9295429631463129088:")).unwrap();
         assert_eq!(wide.display[0].unwrap().format, 9_295_429_631_463_129_088);
         assert!(Meta::parse(&ok.replace("frame.0.flip=7\n", "")).unwrap_err().contains("frame.0.flip"));
+        // The GPU image texels: no line, none; a line, its records; a line that does not agree with its records, an error.
+        assert_eq!(m.gimg, vec![None]);
+        let with = format!("{ok}frame.0.gimg=gimg-0.bin images=1 bytes=64\ngimg.0.0=base=400100000 vkformat=37 width=4 height=4 layers=1 levels=1 offset=0 bytes=64 fnv=00000000000000ab\n");
+        let g = Meta::parse(&with).unwrap().gimg[0].clone().unwrap();
+        assert_eq!((g.bytes, g.recs.len(), g.recs[0].base, g.recs[0].fnv), (64, 1, 0x4_0010_0000, 0xab));
+        assert!(Meta::parse(&with.replace("images=1", "images=2")).is_err());
     }
 
     #[test]
@@ -988,7 +1020,14 @@ mod tests {
         write(&dir, "title", &[TestFrame { flip: 1, display: display(), trace: trace_of(B, &[]), blocks: vec![(B, block)] }], Deflate::Zlib);
         let host = FileHost::new(open(&dir), 0).unwrap();
         let (saved, unsaved) = (B + 0x20, B + 0x4_0000);
+        // Every write of the walk is noted for the readers that remember what they read; a read changes nothing.
+        let vers = host.versions();
+        let s0 = vers.stamp();
+        assert_eq!(host.rd32(saved), 0x1111_1111);
+        assert!(vers.unchanged(&[(saved, 4)], s0));
         host.wr32(saved, 0xDEAD_BEEF);
+        assert!(!vers.unchanged(&[(saved, 4)], s0), "the written page");
+        assert!(vers.unchanged(&[(unsaved, 4)], s0), "another page");
         host.wr32(unsaved, 0x1234_5678);
         host.wr64(unsaved + 8, 0x0102_0304_0506_0708);
         assert_eq!(host.rd32(saved), 0xDEAD_BEEF);
@@ -1002,7 +1041,9 @@ mod tests {
         // memmove: the source's known bytes move, a source hole stays a hole at the destination.
         host.copy(B + 0x100, unsaved, 24);
         assert_eq!(host.rd32(B + 0x100), 0x1234_5678);
+        let s1 = vers.stamp();
         host.reset(0).unwrap();
+        assert!(!vers.unchanged(&[], s1), "a run's reset changes everything");
         assert!(host.holes().is_empty());
         assert_eq!(host.rd32(saved), 0x1111_1111, "the overlay is dropped with the run");
         assert_eq!(host.rd32(unsaved), 0);

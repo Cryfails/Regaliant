@@ -42,6 +42,7 @@
 use super::super::compute::{At, ComputeStore, CsBinding, DispatchPacket, GuestRange, Verdict};
 use super::super::reader::CommandCtx;
 use super::super::regs::Regs;
+use super::super::savefmt::SavedTexels;
 use crate::gpu::native_pass::direct::store_id::MrtClasses;
 use ash::vk;
 use std::collections::BTreeSet;
@@ -157,6 +158,12 @@ pub trait Arena {
     fn save_hole_besides(&self, r: GuestRange, _kind: &str) -> Option<&str> {
         self.save_hole(r)
     }
+    /// The texels the save tool read back from the old core's GPU image at `base` at the hold that starts the session's
+    /// first frame (`gimg-<i>.bin`). Only the replay of saved frame 0 as the first frame of a session has them: the
+    /// default, and every other frame, is None (the live arena never has one).
+    fn gpu_image(&self, _base: u64) -> Option<&SavedTexels> {
+        None
+    }
     /// The frame's submission number (the save tool's own: the order of the trace's `START` records) of the submission
     /// `submit` of `queue` (`At::queue`, `At::submit`). None: the save gives no numbering.
     fn submission(&self, _queue: u32, _submit: u64) -> Option<u32> {
@@ -166,6 +173,24 @@ pub trait Arena {
     /// holds no version of that page for that submission.
     fn cpu_word(&self, _sub: u32, _addr: u64) -> Option<u32> {
         None
+    }
+    /// Whether recorded device work of this frame wrote any byte of the range through a buffer (a shader store to a
+    /// storage buffer, a draw's stream write). An image made from this memory does not see such a write: a `VkImage` in
+    /// optimal tiling is a separate allocation, and Vulkan does not mirror a buffer write into it. The default says no
+    /// (an arena that keeps no such record).
+    fn gpu_written(&self, _r: GuestRange) -> bool {
+        false
+    }
+    /// A stamp that grows with every change to what [`Arena::read`], [`Arena::save_hole`] and the other reads of this
+    /// arena return, taken before a reader reads (see `arena::PageVersions`). None: this arena keeps none, and nothing is
+    /// remembered over its reads.
+    fn content_stamp(&self) -> Option<u64> {
+        None
+    }
+    /// Whether none of the ranges (start, length) a reader tried to read changed after `stamp` (a [`Arena::content_stamp`]
+    /// of this arena), the frame's own change included. Without a stamp: never.
+    fn unchanged_since(&self, _ranges: &[(u64, u64)], _stamp: u64) -> bool {
+        false
     }
 }
 
@@ -387,7 +412,11 @@ pub struct Surface {
     pub view: vk::ImageView,
     pub format: vk::Format,
     pub extent: vk::Extent3D,
+    /// The aspect of the view (a depth image's plane: `DEPTH` or `STENCIL`; a colour image's `COLOR`).
     pub aspect: vk::ImageAspectFlags,
+    /// Every aspect of the image behind the view. The recorder keeps one layout per image, so a barrier or a layout
+    /// change covers all of them (`DEPTH | STENCIL` for a depth and stencil image, whatever plane the view reads).
+    pub image_aspect: vk::ImageAspectFlags,
 }
 
 /// What a later frame of a session tells the image store when it starts (the first frame of a run needs none).
@@ -529,6 +558,12 @@ pub trait ImageStore {
         let _ = base;
         Vec::new()
     }
+    /// Whether the depth (and stencil) target the DB registers name is already made and kept for this frame, so binding
+    /// it again needs no new image (the default says yes: a store that plans nothing has nothing to plan).
+    fn depth_planned(&self, regs: &Regs) -> bool {
+        let _ = regs;
+        true
+    }
     /// One line on what the store did with surfaces of earlier frames in this frame (for the frame's text); None by default.
     fn carry_note(&self) -> Option<String> {
         None
@@ -586,6 +621,7 @@ pub struct GraphicsProgram {
     pub buffer_slots: Vec<(GfxStage, u32, u32)>,
     /// The descriptor binding of each stage's loop-watchdog scratch buffer (a stage with a loop has one: a PC safety
     /// record, not one of the game's inputs; the draw gives each draw its own zeroed slot and reads them back).
+    #[cfg(feature = "loop-watchdog")]
     pub watchdogs: Vec<(GfxStage, u32)>,
     /// Each stage's storage images: (stage, plan resource index, descriptor binding).
     pub storage_images: Vec<(GfxStage, u32, u32)>,

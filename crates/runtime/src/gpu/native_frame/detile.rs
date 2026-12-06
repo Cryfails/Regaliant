@@ -33,7 +33,8 @@
 //! `detile_slice_xor_unmodeled`.
 //!
 //! Unchanged from the old core: block sizes, the mip chain with its tail block (except the 256 B
-//! modes, `LAYOUT_DIVERGENCE_256B`) and the 4x4 block element rule for BCn. Not covered (refused or absent, see `Refusal`): thick 3D volumes, the
+//! modes, `LAYOUT_DIVERGENCE_256B`) and the 4x4 block element rule for BCn. Thick 3D volumes are `NativeLayout::for_game_3d` (64 KiB S only). Not covered (refused or absent, see `Refusal`): the
+//! other thick modes, the
 //! modes without a pattern table (3, 4, 7, 8, 11, 12..=15, 16, 19, 20, 23, 28..), MSAA, any
 //! pipe-bank XOR from the T# (the old core ignores it too), DCC/HTILE/CMASK metadata.
 
@@ -70,6 +71,9 @@ pub enum Refusal {
     /// A proven game mode (see `game_record_proven`) with more than one array slice or depth: the
     /// library XORs the reversed slice bits into address bits 8..11, which is not modelled.
     SliceXorUnmodeled,
+    /// A thick 3D volume outside what is modelled: a mode other than 64 KiB S (9), more than one level, a block
+    /// format, or a pattern that has a bit above the block (see `NativeLayout::for_game_3d`).
+    ThickUnmodeled,
 }
 
 impl Refusal {
@@ -86,6 +90,7 @@ impl Refusal {
             Refusal::TailRuleUnproven => "detile_tail_rule_unproven",
             Refusal::XorUnproven => "detile_xor_unproven",
             Refusal::SliceXorUnmodeled => "detile_slice_xor_unmodeled",
+            Refusal::ThickUnmodeled => "detile_thick_unmodeled",
         }
     }
 }
@@ -349,6 +354,29 @@ pub struct NativeLayout {
     /// the in-block offset of (x, y) is `xs[x] ^ ys[y]` (parity is linear over XOR).
     xs: Vec<u32>,
     ys: Vec<u32>,
+    /// A thick 3D volume (`for_game_3d`): `slice_size` is then the whole volume.
+    pub thick: Option<Thick>,
+}
+
+/// What a thick 3D volume adds to its layout: the block's depth, the volume's depth in slices (and padded to the block),
+/// and the per-slice offset table of the pattern's third field.
+#[derive(Clone, Debug)]
+pub struct Thick {
+    pub block_d: u32,
+    pub depth: u32,
+    pub padded_depth: u32,
+    zs: Vec<u32>,
+}
+
+/// log2 of the 64 KiB block's width, height and depth in elements for a thick 3D volume of 2^`elem_log2`-byte elements:
+/// AMD's address library `Block1K_3d` (`ComputeThickBlockDimension`) grown evenly over the three axes, the odd bit to
+/// the depth first, then the height (the rule `images.rs::texture_3d_bytes` sizes the extent by).
+pub fn thick_block_log2(elem_log2: u32, block_log2: u32) -> (u32, u32, u32) {
+    const BLOCK_1K_3D_LOG2: [(u32, u32, u32); 5] = [(4, 3, 3), (3, 3, 3), (3, 3, 2), (3, 2, 2), (2, 2, 2)];
+    let (w0, h0, d0) = BLOCK_1K_3D_LOG2[elem_log2 as usize];
+    let in_1k = block_log2 - 10;
+    let (avg, rest) = (in_1k / 3, in_1k % 3);
+    (w0 + avg, h0 + avg + rest / 2, d0 + avg + u32::from(rest != 0))
 }
 
 fn shift_ceil(v: u32, s: u32) -> u32 {
@@ -374,6 +402,76 @@ impl NativeLayout {
     pub fn for_game(desc: &SurfaceDesc) -> Result<NativeLayout, Refusal> {
         let (elem_log2, _) = format_elem(desc.format)?;
         Self::build(desc, game_pipes(desc.sw_mode, elem_log2), true)
+    }
+
+    /// The layout of a thick 3D volume in the 64 KiB S mode (9): one level, a plain element of 1 to 16 bytes. `desc.slices`
+    /// is the depth. The source is AMD's address library (Mesa `gfx10addrlib.cpp`): `GetSwizzlePatternInfo` takes
+    /// `GFX10_SW_64K_S3_PATINFO` for a 3D resource in this mode, `HwlIsThick` is true, and
+    /// `ComputeSurfaceAddrFromCoordMacroTiled` gives `sliceSize * blockSlices * (z / blockSlices) + ((y / blockHeight) *
+    /// pitchBlocks + x / blockWidth) << 16 + pattern(x, y, z)` with no pipe or bank XOR (`IsXor` is false for mode 9),
+    /// where the pattern's address bit i is the parity of `x & mask_x[i]`, `y & mask_y[i]` and `z & mask_z[i]`
+    /// (`Lib::ComputeOffsetFromSwizzlePattern`: the third 16-bit field is z, the fourth the sample). The first row of each
+    /// element size is read: every group of the table has the same five rows. Gate: refused as `detile_thick_unmodeled`
+    /// when any pattern bit takes a coordinate bit above the block, or a sample bit, so that the in-block rule is the whole
+    /// rule; and for a mode other than 9, a block format, an element that is not 1 to 16 bytes or more than one level.
+    pub fn for_game_3d(desc: &SurfaceDesc) -> Result<NativeLayout, Refusal> {
+        let (elem_log2, block) = format_elem(desc.format)?;
+        if desc.sw_mode != 9 || block || desc.levels > 1 || desc.width == 0 || desc.height == 0 || desc.slices == 0 {
+            return Err(Refusal::ThickUnmodeled);
+        }
+        let block_log2 = 16;
+        let info = t::GFX10_SW_64K_S3_PATINFO.get(elem_log2 as usize).ok_or(Refusal::PipeIndexUnmapped)?;
+        let mut p = [0u64; 20];
+        p[..8].copy_from_slice(t::GFX10_SW_PATTERN_NIBBLE01.get(info[1] as usize).ok_or(Refusal::PipeIndexUnmapped)?);
+        p[8..12].copy_from_slice(t::GFX10_SW_PATTERN_NIBBLE2.get(info[2] as usize).ok_or(Refusal::PipeIndexUnmapped)?);
+        p[12..16].copy_from_slice(t::GFX10_SW_PATTERN_NIBBLE3.get(info[3] as usize).ok_or(Refusal::PipeIndexUnmapped)?);
+        p[16..20].copy_from_slice(t::GFX10_SW_PATTERN_NIBBLE4.get(info[4] as usize).ok_or(Refusal::PipeIndexUnmapped)?);
+        let (lw, lh, ld) = thick_block_log2(elem_log2, block_log2);
+        for b in p.iter().take(block_log2 as usize) {
+            let (mx, my, mz, ms) = ((b & 0xFFFF) as u32, ((b >> 16) & 0xFFFF) as u32, ((b >> 32) & 0xFFFF) as u32, (b >> 48) as u32);
+            if mx >> lw != 0 || my >> lh != 0 || mz >> ld != 0 || ms != 0 {
+                return Err(Refusal::ThickUnmodeled);
+            }
+        }
+        let (bw, bh, bd) = (1u32 << lw, 1u32 << lh, 1u32 << ld);
+        let (pitch, ph, pd) = (desc.width.next_multiple_of(bw), desc.height.next_multiple_of(bh), desc.slices.next_multiple_of(bd));
+        let slice_size = (pitch as u64 * ph as u64 * pd as u64) << elem_log2;
+        let xs = (0..pitch).map(|x| field_offset(&p, block_log2, 0, x)).collect();
+        let ys = (0..ph).map(|y| field_offset(&p, block_log2, 1, y)).collect();
+        let zs = (0..pd).map(|z| field_offset(&p, block_log2, 2, z)).collect();
+        let mips = vec![MipLayout { width: desc.width, height: desc.height, texel_w: desc.width, texel_h: desc.height, pitch, padded_height: ph, offset: 0, tail: None }];
+        Ok(NativeLayout { sw: desc.sw_mode, elem_log2, block_w: bw, block_h: bh, block_log2, linear: false, slice_size, mips, xs, ys, thick: Some(Thick { block_d: bd, depth: desc.slices, padded_depth: pd, zs }) })
+    }
+
+    /// Byte offset of element (x, y, z) of a thick volume (`for_game_3d`). `x < pitch`, `y < padded height`, `z < padded depth`.
+    pub fn offset_3d(&self, x: u32, y: u32, z: u32) -> u64 {
+        let t = self.thick.as_ref().expect("offset_3d: a thick layout");
+        let m = &self.mips[0];
+        let blocks_per_row = (m.pitch / self.block_w) as u64;
+        let slab = (z / t.block_d) as u64 * ((m.pitch as u64 * m.padded_height as u64 * t.block_d as u64) << self.elem_log2);
+        let blk = ((y / self.block_h) as u64 * blocks_per_row + (x / self.block_w) as u64) << self.block_log2;
+        slab + blk + (self.xs[x as usize] ^ self.ys[y as usize] ^ t.zs[z as usize]) as u64
+    }
+
+    /// The volume from tiled `src` as tightly packed texels (x fastest, then y, then z). Elements beyond `src` are zeros.
+    pub fn detile_volume_into(&self, src: &[u8], dst: &mut [u8]) {
+        let t = self.thick.as_ref().expect("detile_volume_into: a thick layout");
+        let e = 1usize << self.elem_log2;
+        let m = &self.mips[0];
+        let (w, h, d) = (m.texel_w as usize, m.texel_h as usize, t.depth as usize);
+        assert_eq!(dst.len(), w * h * d * e, "detile_volume_into: destination size");
+        for z in 0..d {
+            for y in 0..h {
+                for x in 0..w {
+                    let o = self.offset_3d(x as u32, y as u32, z as u32) as usize;
+                    let at = ((z * h + y) * w + x) * e;
+                    match src.get(o..o + e) {
+                        Some(s) => dst[at..at + e].copy_from_slice(s),
+                        None => dst[at..at + e].fill(0),
+                    }
+                }
+            }
+        }
     }
 
     /// The same layout without the two proof gates: test evidence only, never a public path.
@@ -483,7 +581,7 @@ impl NativeLayout {
         let yn = mips[0].padded_height.max(bh);
         let xs = (0..xn).map(|x| field_offset(&p, block_log2, 0, x)).collect();
         let ys = (0..yn).map(|y| field_offset(&p, block_log2, 1, y)).collect();
-        Ok(NativeLayout { sw: desc.sw_mode, elem_log2, block_w: bw, block_h: bh, block_log2, linear: false, slice_size, mips, xs, ys })
+        Ok(NativeLayout { sw: desc.sw_mode, elem_log2, block_w: bw, block_h: bh, block_log2, linear: false, slice_size, mips, xs, ys, thick: None })
     }
 
     fn new_linear(desc: &SurfaceDesc, elem_log2: u32, width: u32, height: u32) -> Result<NativeLayout, Refusal> {
@@ -496,7 +594,7 @@ impl NativeLayout {
         }
         let slice_size = pitch as u64 * height as u64 * (1u64 << elem_log2);
         let mips = vec![MipLayout { width, height, texel_w: desc.width.max(1), texel_h: desc.height.max(1), pitch, padded_height: height, offset: 0, tail: None }];
-        Ok(NativeLayout { sw: 0, elem_log2, block_w: 1, block_h: 1, block_log2: 0, linear: true, slice_size, mips, xs: Vec::new(), ys: Vec::new() })
+        Ok(NativeLayout { sw: 0, elem_log2, block_w: 1, block_h: 1, block_log2: 0, linear: true, slice_size, mips, xs: Vec::new(), ys: Vec::new(), thick: None })
     }
 
     /// Total bytes of `slices` array slices.

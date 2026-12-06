@@ -118,9 +118,15 @@ pub mod refusal {
     /// shader uses would be left without a resource.
     pub const BINDING_UNFILLED: &str = "binding_unfilled";
     /// Every slot of the frame's loop-watchdog buffer is taken.
+    #[cfg(feature = "loop-watchdog")]
     pub const WATCHDOG_SLOTS_FULL: &str = "watchdog_slots_full";
     /// The device could not make the loop-watchdog buffer.
+    #[cfg(feature = "loop-watchdog")]
     pub const WATCHDOG_UNAVAILABLE: &str = "watchdog_unavailable";
+    /// The program's translation carries a loop-watchdog binding, which only a build with the `loop-watchdog` feature
+    /// binds (the default build never translates one; a store from a test build is not found by its hash).
+    #[cfg(not(feature = "loop-watchdog"))]
+    pub const LOOP_WATCHDOG_NOT_BUILT: &str = "loop_watchdog_not_built";
     /// A T# whose TYPE names no image dimension (`ImageDim::from_type`).
     pub const IMAGE_TYPE_UNKNOWN: &str = "image_type_unknown";
     /// A skipped command may have written memory the dispatch reads (a buffer it binds, a descriptor or scalar-load
@@ -419,6 +425,7 @@ struct Cached {
 pub struct ComputeBook {
     registry: Arc<dyn ProgramRegistry>,
     cache: HashMap<u64, Cached>,
+    pub(super) spine: Option<(Arc<super::submit::Spine>, usize)>,
     /// Counted since the last `take_pending` (the reader's window step publishes and clears it).
     pub pending: CsCounts,
     pub sink: Option<Box<dyn DispatchSink>>,
@@ -428,7 +435,7 @@ pub struct ComputeBook {
 
 impl ComputeBook {
     pub fn new(registry: Arc<dyn ProgramRegistry>) -> ComputeBook {
-        ComputeBook { registry, cache: HashMap::new(), pending: CsCounts::default(), sink: None, hashed: 0 }
+        ComputeBook { registry, cache: HashMap::new(), spine: None, pending: CsCounts::default(), sink: None, hashed: 0 }
     }
 
     /// The book of a native boot: the game's own shader registry.
@@ -463,6 +470,9 @@ impl ComputeBook {
                         return e.id;
                     }
                 }
+                if let Some((spine, slot)) = &self.spine {
+                    spine.before_cpu_read(*slot, addr, (size / 4 * 4) as u64).map_err(|s| s.0)?;
+                }
                 let id = hash_program(host, addr, size);
                 self.hashed += 1;
                 // A read failure may pass (the mapping can change); a decode failure is the code's own.
@@ -496,6 +506,9 @@ fn hash_program(host: &dyn Host, addr: u64, size: usize) -> Result<u64, &'static
     let n = size / 4;
     if n == 0 || !host.mapped(addr, 4 * n as u64) {
         return Err(refusal::PGM_UNREADABLE);
+    }
+    if !host.check_read(addr, 4 * n as u64, super::name::CPU_READ_SHADER_WRITTEN) {
+        return Err(super::name::CPU_READ_SHADER_WRITTEN);
     }
     let code: Vec<u32> = (0..n as u64).map(|i| host.rd32(addr + 4 * i)).collect();
     let words = program_extent(&code)?;
@@ -829,6 +842,8 @@ use rdna::translate::{self as tr, ImageDim, NumClass, ResSpec};
 /// The layouts a dispatch's descriptors carry: the recorder's `image_use` moves an image to the layout of its
 /// `Use` (`Read`: sampled, `Write`: storage).
 pub const LAYOUT_READ: vk::ImageLayout = vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL;
+/// The layout a read of a depth or stencil image is in (`issue/barrier.rs` `layout_of`).
+pub const LAYOUT_DEPTH_READ: vk::ImageLayout = vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL;
 pub const LAYOUT_WRITE: vk::ImageLayout = vk::ImageLayout::GENERAL;
 
 /// An unbounded base pointer is bound as far as the arena holds bytes behind it, at most this many.
@@ -845,12 +860,17 @@ const SGPR_ALIGN: u64 = 256;
 /// The loop watchdog's scratch buffer: one slot of `WATCHDOG_SLOT_BYTES` for each dispatch of a program with a loop
 /// (the translation's record is `WATCHDOG_DWORDS` dwords at the start of its slot; the slot's offset is aligned to
 /// what a storage-buffer offset may be, at most 256 bytes by the Vulkan limits).
+#[cfg(feature = "loop-watchdog")]
 pub const WATCHDOG_SLOTS: u64 = 1024;
+#[cfg(feature = "loop-watchdog")]
 pub const WATCHDOG_SLOT_BYTES: u64 = 256;
+#[cfg(feature = "loop-watchdog")]
 const WATCHDOG_RANGE: u64 = tr::WATCHDOG_DWORDS as u64 * 4;
 /// The hole a stopped loop is named by (its address: the program's, from the record).
+#[cfg(feature = "loop-watchdog")]
 pub const LOOP_WATCHDOG_STOPPED: &str = "loop_watchdog_stopped";
 /// The hole when the slots could not be read back.
+#[cfg(feature = "loop-watchdog")]
 pub const LOOP_WATCHDOG_UNREAD: &str = "loop_watchdog_unread";
 
 /// Where one resource of a stored program sits in its descriptor set, and what it was lowered with.
@@ -918,6 +938,7 @@ pub trait CsGpu {
     /// Binds the object, pushes the descriptors and dispatches.
     fn dispatch(&mut self, cb: vk::CommandBuffer, object: &ComputeObject, descs: &[Desc], launch: Launch);
     /// The loop watchdog's buffer, `WATCHDOG_SLOTS` slots of `WATCHDOG_SLOT_BYTES` (made at the first call).
+    #[cfg(feature = "loop-watchdog")]
     fn watchdog(&mut self) -> Result<vk::Buffer, &'static str>;
     /// A new frame: the ring starts over (the earlier frame is complete).
     fn reset(&mut self);
@@ -1152,6 +1173,7 @@ pub struct SeamCompute {
     /// Guest ranges the frame's dispatches wrote so far.
     written: Vec<GuestRange>,
     /// The dispatch that holds each watchdog slot of the frame in use, by slot (the frame's first one filled them all with 0).
+    #[cfg(feature = "loop-watchdog")]
     watchdog: Vec<At>,
     /// The part of `written` the CPU view does not hold yet (its bytes are not the CPU's to read until asked for).
     stale: RangeSet,
@@ -1168,7 +1190,7 @@ pub(super) const CODE_READS: [u64; 5] = [512, 2048, 8192, 32768, 131072];
 
 impl SeamCompute {
     pub fn new(slots: Arc<dyn ComputeSlotSource>, gpu: Box<dyn CsGpu>) -> SeamCompute {
-        SeamCompute { slots, gpu, facts: HashMap::new(), written: Vec::new(), watchdog: Vec::new(), stale: RangeSet::default(), wants: Vec::new(), asking: None, asked: Vec::new() }
+        SeamCompute { slots, gpu, facts: HashMap::new(), written: Vec::new(), #[cfg(feature = "loop-watchdog")] watchdog: Vec::new(), stale: RangeSet::default(), wants: Vec::new(), asking: None, asked: Vec::new() }
     }
 
     /// On the process's Vulkan device.
@@ -1179,6 +1201,7 @@ impl SeamCompute {
     /// A new frame: nothing was written yet; the SGPR ring starts over.
     pub fn new_frame(&mut self) {
         self.written.clear();
+        #[cfg(feature = "loop-watchdog")]
         self.watchdog.clear();
         self.stale = RangeSet::default();
         self.wants.clear();
@@ -1272,6 +1295,7 @@ impl SeamCompute {
 
     /// The next free watchdog slot for the dispatch at `at`: its range of the frame's buffer. The first slot of the
     /// frame zeroes the whole buffer, so each slot's own range needs no barrier against the others.
+    #[cfg(feature = "loop-watchdog")]
     fn take_watchdog(&mut self, at: &At, cx: &mut Ctx<'_>) -> Result<BufRef, Why> {
         let buffer = self.gpu.watchdog().map_err(Why::new)?;
         let n = self.watchdog.len() as u64;
@@ -1571,6 +1595,11 @@ impl SeamCompute {
             }
         }
 
+        // A default build binds no watchdog: a program whose translation has one is refused by name.
+        #[cfg(not(feature = "loop-watchdog"))]
+        if slots.watchdog.is_some() {
+            return Err(Why::new(refusal::LOOP_WATCHDOG_NOT_BUILT));
+        }
         // The set pushed is the whole layout: a binding the shader uses is never left unwritten. A bindless program's
         // images and samplers are elements of the bindless table, not bindings of its own set.
         let pushed = bound.iter().filter(|b| !bindless || matches!(b, Bound::Buffer { .. })).count();
@@ -1585,6 +1614,7 @@ impl SeamCompute {
             return Err(Why { detail: level, ..Why::at(name, addr) });
         }
         // A program with a loop gets a slot of the frame's watchdog buffer, zeroed once at the frame's first use.
+        #[cfg(feature = "loop-watchdog")]
         let watchdog = match slots.watchdog {
             Some(binding) => Some((binding, self.take_watchdog(at, cx)?)),
             None => None,
@@ -1663,8 +1693,9 @@ impl SeamCompute {
             }
         }
         for (surface, write) in &images {
-            cx.io.rec.image_use(surface.image, surface.aspect, if *write { Use::Write } else { Use::Read });
+            cx.io.rec.image_use(surface.image, surface.image_aspect, if *write { Use::Write } else { Use::Read });
         }
+        #[cfg(feature = "loop-watchdog")]
         if let Some((_, slot)) = watchdog {
             cx.io.rec.buffer_use(slot, Use::Write);
         }
@@ -1690,12 +1721,13 @@ impl SeamCompute {
                     if *written {
                         Desc::StorageImage { binding: *binding, view: surface.view }
                     } else {
-                        Desc::Sampled { binding: *binding, view: surface.view, layout: if write { LAYOUT_WRITE } else { LAYOUT_READ } }
+                        Desc::Sampled { binding: *binding, view: surface.view, layout: if write { LAYOUT_WRITE } else if surface.image_aspect.intersects(vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL) { LAYOUT_DEPTH_READ } else { LAYOUT_READ } }
                     }
                 }
                 Bound::Sampler { binding, sampler, .. } => Desc::Sampler { binding: *binding, sampler: *sampler },
             });
         }
+        #[cfg(feature = "loop-watchdog")]
         if let Some((binding, slot)) = watchdog {
             descs.push(Desc::Storage { binding, buffer: slot.buffer, offset: slot.offset, range: slot.len });
         }
@@ -1898,6 +1930,8 @@ impl DispatchConsumer for SeamCompute {
 
     /// Reads the frame's watchdog slots back once. A slot whose first dword is not 0 holds a stopped loop: the
     /// translation counts each stopped invocation there and stores its program address (`LOOP_LIMIT`'s record).
+    /// (Only in a build with the `loop-watchdog` feature: a default build reads nothing back.)
+    #[cfg(feature = "loop-watchdog")]
     fn frame_end(&mut self, cx: &mut Ctx<'_>) {
         if self.watchdog.is_empty() {
             return;
@@ -1928,6 +1962,7 @@ pub struct VkGpu {
     ring: Option<(vk::Buffer, vk::DeviceMemory)>,
     at: u64,
     /// The loop watchdog's buffer (`WATCHDOG_SLOTS` slots), made once.
+    #[cfg(feature = "loop-watchdog")]
     watchdog: Option<(vk::Buffer, vk::DeviceMemory)>,
     /// The command buffer and recording the bindless table is bound as set 0 of, for the compute bind point.
     table_in: Option<(vk::CommandBuffer, u64)>,
@@ -1936,7 +1971,7 @@ pub struct VkGpu {
 impl VkGpu {
     pub fn new() -> VkGpu {
         let c = crate::gpu::vk::ctx();
-        VkGpu { shaders: ash::ext::shader_object::Device::new(&c.instance, &c.device), ring: None, at: 0, watchdog: None, table_in: None }
+        VkGpu { shaders: ash::ext::shader_object::Device::new(&c.instance, &c.device), ring: None, at: 0, #[cfg(feature = "loop-watchdog")] watchdog: None, table_in: None }
     }
 
     fn ring(&mut self) -> Result<vk::Buffer, &'static str> {
@@ -1973,7 +2008,11 @@ impl Default for VkGpu {
 
 impl Drop for VkGpu {
     fn drop(&mut self) {
-        for (b, m) in [self.ring.take(), self.watchdog.take()].into_iter().flatten() {
+        #[cfg(feature = "loop-watchdog")]
+        let held = [self.ring.take(), self.watchdog.take()];
+        #[cfg(not(feature = "loop-watchdog"))]
+        let held = [self.ring.take()];
+        for (b, m) in held.into_iter().flatten() {
             let c = crate::gpu::vk::ctx();
             unsafe {
                 c.device.destroy_buffer(b, None);
@@ -2056,6 +2095,7 @@ impl CsGpu for VkGpu {
         }
     }
 
+    #[cfg(feature = "loop-watchdog")]
     fn watchdog(&mut self) -> Result<vk::Buffer, &'static str> {
         if let Some((b, _)) = self.watchdog {
             return Ok(b);

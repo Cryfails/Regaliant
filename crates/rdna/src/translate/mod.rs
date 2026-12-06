@@ -840,7 +840,8 @@ pub enum BindingKind {
 /// Size of the global data share.
 pub const GDS_BYTES: u32 = 64 << 10;
 
-/// Loop watchdog: an invocation of a program with backward branches leaves
+/// Loop watchdog (only in builds with the `loop-watchdog` feature; a default build translates loops unchanged):
+/// an invocation of a program with backward branches leaves
 /// after this many blocks. A lane that never leaves a loop would otherwise
 /// run until the driver declares the device lost (seen in Outpost Passage),
 /// which also stalls other applications' GPU work. A stopped invocation adds
@@ -3077,6 +3078,9 @@ pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
         tr.decorate_binding(v, bnd);
         tr.marks = Some(v);
     }
+    // Only test builds cap loops (feature `loop-watchdog`): a default build translates every loop as the game wrote
+    // it, and a loop that never ends is the driver's device loss.
+    #[cfg(feature = "loop-watchdog")]
     if code.iter().any(|i| i.branch_target().is_some_and(|t| t <= i.pc)) {
         let v = tr.sb_var();
         let bnd = tr.alloc_binding(BindingKind::Watchdog);
@@ -5765,6 +5769,25 @@ mod tests {
         b.code_base = 0x7_1234_5000;
         let (ta, tb) = (translate(&code, &plan, &a).unwrap(), translate(&code, &plan, &b).unwrap());
         assert_eq!(ta.spirv, tb.spirv);
+    }
+
+    /// Only a build with the `loop-watchdog` feature caps a loop and binds its record; a default build translates the
+    /// loop as the game wrote it (no binding, no counter), and a program without a loop is the same in both.
+    #[test]
+    fn a_loop_gets_the_watchdog_binding_only_in_a_watchdog_build() {
+        // s_mov_b32 s0, 0; s_getpc_b64 s[4:5]; loop: s_add_u32 s0, s0, 1; s_cmp_lt_u32 s0, 10; s_cbranch_scc1 loop; s_endpgm
+        let looped = [0xbe800380, 0xbe841f00, 0x80008100, 0xbf0a8a00, 0xbf85fffd, 0xbf810000];
+        // s_mov_b32 s0, 0; s_endpgm
+        let straight = [0xbe800380, 0xbf810000];
+        let spec = cs_spec([64, 1, 1]);
+        let kinds = |words: &[u32], start: u16| {
+            let code = crate::decode_program(words).unwrap();
+            let plan = crate::analysis::analyze(&code, start, 0);
+            translate(&code, &plan, &spec).unwrap().bindings.iter().map(|b| b.kind).collect::<Vec<_>>()
+        };
+        let loop_kinds = kinds(&looped, 2);
+        assert_eq!(loop_kinds.contains(&BindingKind::Watchdog), cfg!(feature = "loop-watchdog"), "{loop_kinds:?}");
+        assert!(!kinds(&straight, 0).contains(&BindingKind::Watchdog));
     }
 
     fn ps_spec(inputs: &[(u8, bool)]) -> Spec {

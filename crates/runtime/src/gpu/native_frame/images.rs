@@ -1757,7 +1757,7 @@ impl NativeImages {
             self.unprove(base);
         } else if !self.ledger.is_recorded(base) && self.overlap.get(&base).is_some_and(|ps| ps.iter().any(|b| self.surfaces.get(b).is_some_and(|e| self.wrote(*b, e)))) {
             // Made from the save over bytes another surface's writer wrote: the save does not hold them.
-            self.unprove(base);
+            self.unprove_shared(base);
         }
         Ok(())
     }
@@ -2104,7 +2104,19 @@ impl NativeImages {
             for k in rows {
                 self.ledger.recorded.remove(&k);
             }
-            self.unprove(b);
+            self.unprove_shared(b);
+        }
+    }
+
+    /// The image at `base` shares bytes another surface's write changed: its contents are unproven (a read of it is
+    /// `image_contents_unproven`) until a write of its own is recorded. It is not a same-base shape change, so its own
+    /// base's reshape rule still sees the image as it was.
+    fn unprove_shared(&mut self, base: u64) {
+        if let Some(e) = self.surfaces.get_mut(&base) {
+            e.created_holes = true;
+            if e.made != Made::Texture && !e.pending.iter().any(|n| n == hole::IMAGE_CONTENTS_UNPROVEN) {
+                e.pending.push(hole::IMAGE_CONTENTS_UNPROVEN.to_string());
+            }
         }
     }
 

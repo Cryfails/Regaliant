@@ -548,7 +548,7 @@ fn cs_indirect_arguments_the_gpu_writes_are_read_only_when_their_writer_is_compl
     // Writer not complete: refused, nothing read.
     let mut c = consumer(Some(program(vec![])), Box::new(Resolves), 4);
     c.mem.lock().settle = Some(Settle::Pending { q: 0x50, tick: Tick(5) });
-    assert_eq!(c.consumer.dispatch(&at(), &indirect_packet(), PROG, &regs()), Verdict::Skip(refusal::DESC_BLOCK_GPU_WRITTEN));
+    assert_eq!(c.consumer.dispatch(&at(), &indirect_packet(), PROG, &regs()), Verdict::Skip(refusal::DESC_GPU_WRITTEN_LOAD));
     assert!(c.mem.lock().reads.is_empty());
     // Complete through its tick: read, and the groups are the arguments.
     let mut c = consumer(Some(program(vec![])), Box::new(Resolves), 5);
@@ -831,6 +831,8 @@ mod seam_consumer {
         requests: Vec<(u32, i32, crate::gpu::native_frame::bindless::Purpose)>,
         binds: u32,
         pushes: Vec<(u32, u64)>,
+        /// The descriptor checks recorded before a command (`CsGpu::resolve`): each call's jobs.
+        resolved: Vec<Vec<crate::gpu::native_frame::resolve::Job>>,
     }
 
     impl GpuLog {
@@ -873,6 +875,10 @@ mod seam_consumer {
         }
         fn push_ring(&mut self, _cb: vk::CommandBuffer, _object: &ComputeObject, seq: u32, ring: u64) {
             self.0.lock().pushes.push((seq, ring));
+        }
+        fn resolve(&mut self, _cb: vk::CommandBuffer, jobs: &[crate::gpu::native_frame::resolve::Job], _seq: u32, _queue: u32, _ring: u64) -> Result<(), &'static str> {
+            self.0.lock().resolved.push(jobs.to_vec());
+            Ok(())
         }
         fn slot_sampled(&mut self, view: vk::ImageView, layout: vk::ImageLayout, binding: u32, key: crate::gpu::native_frame::bindless::Key) -> Result<crate::gpu::native_frame::bindless::Slot, &'static str> {
             Ok(self.0.lock().slot(view.as_raw(), layout.as_raw(), binding, key.purpose))
@@ -1168,38 +1174,39 @@ mod seam_consumer {
     }
 
     #[test]
-    fn a_descriptor_an_earlier_dispatch_wrote_is_asked_of_the_walk_and_read_once_it_is_in_the_cpu_view() {
+    fn a_descriptor_an_earlier_dispatch_wrote_is_read_as_its_hint_and_checked_on_the_device() {
+        use crate::gpu::native_frame::resolve::Kind;
         let mut t = rig(vec![]);
         // The writer's V# covers the reader's table.
         let v = t.dispatch(&direct_packet([4, 1, 1], 0), hash_of(&WRITER), &regs_for(WRITER_AT, TABLE + 0x800));
         assert_eq!(v, Verdict::Done, "{:?}", t.holes.0);
         assert_eq!(t.rec.log, vec!["buffer 0x1000+0x100 Write".to_string()]);
-        assert!(t.c.take_wants().is_empty(), "a write asks for nothing");
-        // The reader skips without a hole and asks for the table.
+        assert!(t.gpu.lock().resolved.is_empty(), "a write checks nothing");
+        // Without the refusal ring there is nowhere for a difference to be named: skipped.
         let v = t.dispatch(&direct_packet([4, 1, 1], 0), hash_of(&READER), &regs_for(READER_AT, TABLE));
-        assert_eq!(v, Verdict::Skip(refusal::DESC_BLOCK_GPU_WRITTEN));
-        assert!(t.holes.0.is_empty(), "{:?}", t.holes.0);
-        assert_eq!(t.c.take_wants(), vec![GuestRange { base: TABLE, len: 0x100 }]);
-        assert!(t.c.take_wants().is_empty(), "taken once");
-        // The walk put the device's bytes in the CPU view; the same command is called again.
-        put(&mut t.arena.bytes, TABLE + 0x10, &[0x5678]);
+        assert_eq!(v, Verdict::Skip(refusal::RING_UNAVAILABLE));
+        assert!(t.gpu.lock().resolved.is_empty());
+        // With it the command runs on the words as the save holds them, and the device checks them first: the V# words are
+        // compared with their hints, the scalar load's data word is copied (the shader reads the device's, not the hint).
+        t.ring = 0x9000;
+        t.holes.0.clear();
         let v = t.dispatch(&direct_packet([4, 1, 1], 0), hash_of(&READER), &regs_for(READER_AT, TABLE));
         assert_eq!(v, Verdict::Done, "{:?}", t.holes.0);
         assert!(t.holes.0.is_empty());
-        assert_eq!(t.gpu.lock().blocks.last().unwrap()[36], 0x5678);
-        // Another writer dispatch makes the table stale again: the reader asks again.
-        assert_eq!(t.dispatch(&direct_packet([4, 1, 1], 0), hash_of(&WRITER), &regs_for(WRITER_AT, TABLE + 0x800)), Verdict::Done);
-        let v = t.dispatch(&direct_packet([4, 1, 1], 0), hash_of(&READER), &regs_for(READER_AT, TABLE));
-        assert_eq!(v, Verdict::Skip(refusal::DESC_BLOCK_GPU_WRITTEN));
-        assert_eq!(t.c.take_wants(), vec![GuestRange { base: TABLE, len: 0x100 }]);
-        assert!(t.holes.0.is_empty());
-        // A new frame forgets what was written and what was asked.
-        t.c.new_frame();
-        assert_eq!(t.dispatch(&direct_packet([4, 1, 1], 0), hash_of(&READER), &regs_for(READER_AT, TABLE)), Verdict::Done);
+        let g = t.gpu.lock();
+        assert_eq!(g.resolved.len(), 1);
+        let jobs = &g.resolved[0];
+        assert!(jobs.iter().any(|j| j.kind == Kind::Buffer && j.checks.iter().all(|c| c.copy_to.is_none())), "{jobs:?}");
+        let load = jobs.iter().find(|j| j.kind == Kind::Load && j.checks.iter().any(|c| c.word.addr == TABLE + 0x10)).expect("the data word is a load");
+        assert_eq!(load.checks.len(), 1);
+        assert_eq!((load.checks[0].word.hint, load.checks[0].copy_to), (0x1234, Some(36)));
+        // The block holds the hint where the copy lands (the device overwrites it).
+        assert_eq!(g.blocks.last().unwrap()[36], 0x1234);
+        // The block has its place, the jobs' patch and copies are dwords of it.
+        assert!(jobs.iter().all(|j| j.block.0 == vk::Buffer::from_raw(50)));
     }
 
-    /// An arena whose bytes in `stale` the walk keeps refusing (the walk's own `Written` set, which a read back
-    /// would have cleared).
+    /// An arena whose bytes in `stale` the walk holds as written by a shader of the frame.
     struct StaleArena {
         run: OneRun,
         stale: GuestRange,
@@ -1210,10 +1217,16 @@ mod seam_consumer {
             self.run.locate(r)
         }
         fn read(&self, r: GuestRange, out: &mut [u8]) -> Result<(), &'static str> {
-            if r.base < self.stale.base + self.stale.len && self.stale.base < r.base + r.len {
-                return Err(refusal::DESC_BLOCK_GPU_WRITTEN);
+            if self.gpu_written(r) {
+                return Err(refusal::DESC_GPU_WRITTEN_LOAD);
             }
             self.run.read(r, out)
+        }
+        fn read_stale(&self, r: GuestRange, out: &mut [u8]) -> Result<(), &'static str> {
+            self.run.read(r, out)
+        }
+        fn gpu_written(&self, r: GuestRange) -> bool {
+            r.base < self.stale.base + self.stale.len && self.stale.base < r.base + r.len
         }
         fn save_hole(&self, r: GuestRange) -> Option<&str> {
             self.run.save_hole(r)
@@ -1221,28 +1234,20 @@ mod seam_consumer {
     }
 
     #[test]
-    fn asking_the_same_word_twice_names_the_hole() {
+    fn a_word_the_walk_holds_as_gpu_written_is_checked_on_the_device_not_refused() {
         let mut t = rig(vec![]);
+        t.ring = 0x9000;
         let arena = StaleArena { run: memory(vec![]), stale: GuestRange { base: TABLE + 8, len: 8 } };
         let d = direct_packet([1, 1, 1], 0);
         let regs = regs_for(READER_AT, TABLE);
-        let call = |t: &mut Rig, at: &At| {
-            let mut cx = Ctx::replay(Io { arena: &arena, rec: &mut t.rec, holes: &mut t.holes }, &mut t.images, &t.store, &mut t.unrun);
-            t.c.dispatch(at, &d, hash_of(&READER), &regs, &mut cx)
-        };
-        // The word is the walk's to refuse, and no dispatch of the frame wrote it: asked as one dword.
-        assert_eq!(call(&mut t, &at()), Verdict::Skip(refusal::DESC_BLOCK_GPU_WRITTEN));
-        assert!(t.holes.0.is_empty());
-        assert_eq!(t.c.take_wants(), vec![GuestRange { base: TABLE + 8, len: 4 }]);
-        // The walk could not put it in the CPU view: the same word again is the hole, and nothing more is asked.
-        assert_eq!(call(&mut t, &at()), Verdict::Skip(refusal::DESC_BLOCK_GPU_WRITTEN));
-        assert_eq!(t.holes.0.len(), 1);
-        assert_eq!((t.holes.0[0].name.as_str(), t.holes.0[0].addr), (refusal::DESC_BLOCK_GPU_WRITTEN, TABLE + 8));
-        assert!(t.c.take_wants().is_empty());
-        // Another command may ask for it again.
-        assert_eq!(call(&mut t, &At { seq: at().seq + 1, ..at() }), Verdict::Skip(refusal::DESC_BLOCK_GPU_WRITTEN));
-        assert_eq!(t.holes.0.len(), 1);
-        assert_eq!(t.c.take_wants().len(), 1);
+        let mut cx = Ctx::replay(Io { arena: &arena, rec: &mut t.rec, holes: &mut t.holes }, &mut t.images, &t.store, &mut t.unrun);
+        cx.ring = t.ring;
+        assert_eq!(t.c.dispatch(&at(), &d, hash_of(&READER), &regs, &mut cx), Verdict::Done);
+        assert!(t.holes.0.is_empty(), "{:?}", t.holes.0);
+        let g = t.gpu.lock();
+        let words: Vec<u64> = g.resolved.iter().flatten().flat_map(|j| j.checks.iter().map(|c| c.word.addr)).collect();
+        // The V#'s two words the shader reads as scalar-load data (copied) and the resource decode's (compared).
+        assert_eq!(words, vec![TABLE + 8, TABLE + 12, TABLE + 8, TABLE + 12], "{:?}", g.resolved);
     }
 
     #[test]
@@ -1288,13 +1293,13 @@ mod seam_consumer {
         assert_eq!(t.dispatch(&indirect, p, &regs_for(READER_AT, TABLE)), Verdict::Skip(refusal::DESC_NOT_PROVEN));
         assert_eq!((t.holes.0[0].name.as_str(), t.holes.0[0].addr), ("cpu_write_during_frame", ARGS + 4));
         assert!(t.gpu.lock().runs.is_empty());
-        // Written by an earlier dispatch: asked of the walk (the writer's V# covers the arguments).
+        // Written by an earlier dispatch (the writer's V# covers the arguments): the arguments are the device's own words, and
+        // the launch is the indirect one, read by the device. Nothing is read as a hint.
         let mut t = rig(vec![]);
         put(&mut t.arena.bytes, TABLE + 0x800, &vsharp(ARGS, 0x40));
         assert_eq!(t.dispatch(&direct_packet([1, 1, 1], 0), hash_of(&WRITER), &regs_for(WRITER_AT, TABLE + 0x800)), Verdict::Done);
-        assert_eq!(t.dispatch(&indirect, p, &regs_for(READER_AT, TABLE)), Verdict::Skip(refusal::DESC_BLOCK_GPU_WRITTEN));
-        assert!(t.holes.0.is_empty());
-        assert_eq!(t.c.take_wants(), vec![GuestRange { base: ARGS, len: 0x40 }]);
+        assert_eq!(t.dispatch(&indirect, p, &regs_for(READER_AT, TABLE)), Verdict::Skip(refusal::DESC_GPU_WRITTEN_LOAD));
+        assert!(t.gpu.lock().resolved.is_empty(), "the arguments are not a descriptor: no hint, no device check");
     }
 
     #[test]

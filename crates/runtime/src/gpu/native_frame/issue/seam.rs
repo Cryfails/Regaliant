@@ -146,6 +146,13 @@ pub trait Arena {
     /// The range's bytes as the CPU walk sees them: the frame-start contents with the CP writes walked so far.
     /// Not what shaders wrote (that is [`Recorder::read_back`]). For descriptors, program words and detile input.
     fn read(&self, r: GuestRange, out: &mut [u8]) -> Result<(), &'static str>;
+    /// The range's bytes as the CPU walk sees them, a range recorded shader or draw work of this frame wrote included:
+    /// what [`Arena::read`] would return if nothing had written it (the frame-start contents with the CP writes walked), not
+    /// what the device holds now. A descriptor word read this way is a hint the device checks before the command that
+    /// stands on it (`resolve.rs`). The default is [`Arena::read`] (an arena that keeps no such record).
+    fn read_stale(&self, r: GuestRange, out: &mut [u8]) -> Result<(), &'static str> {
+        self.read(r, out)
+    }
     /// The first save hole (meta.txt kind, e.g. `gpu_image_contents`, `cpu_write_during_frame`) that overlaps the
     /// range: its bytes are not the frame-start contents the game had. None: the save proves them.
     fn save_hole(&self, r: GuestRange) -> Option<&str>;
@@ -216,7 +223,8 @@ pub enum Use {
 /// `buffer_use` and `image_use` order a command after earlier uses in this recorder only; earlier recorders are
 /// joined at submit. A consumer never keeps `cmd()` across calls; no consumer state outlives
 /// `DrawConsumer::close` except Send+Sync caches. `read_back` belongs to the walk, ends a segment, and consumers do
-/// not call it: they ask the walk ([`DispatchConsumer::take_wants`]) or name a hole.
+/// not call it: a descriptor word a shader of the frame wrote is read as the save's own word and checked on the device
+/// (`resolve.rs`), or a hole is named.
 pub trait Recorder {
     /// The open command buffer; B and G record their commands into it. May change after a read back.
     fn cmd(&mut self) -> vk::CommandBuffer;
@@ -712,13 +720,6 @@ pub trait DispatchConsumer {
     fn frame_end(&mut self, _cx: &mut Ctx<'_>) {}
     /// The next frame of a session starts: per-frame state (ranges written, watchdog slots, the data ring) starts over.
     fn begin_frame(&mut self) {}
-
-    /// The guest ranges the last `dispatch` call asks the walk to read back into the CPU view before it is called
-    /// again for the same command (the walk calls this after each call). A consumer that asks names no hole for
-    /// that call.
-    fn take_wants(&mut self) -> Vec<GuestRange> {
-        vec![]
-    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -872,11 +873,6 @@ mod tests {
                 }
             }
         }
-    }
-
-    #[test]
-    fn a_consumer_that_does_not_ask_has_no_wants() {
-        assert!(Skipper.take_wants().is_empty());
     }
 
     #[test]

@@ -7,6 +7,7 @@ use crate::gpu::native_frame::compute::{ComputeId, ComputeStore, CsBinding, CsPr
 use crate::gpu::native_frame::issue::seam::fakes::{HoleList, OneRun};
 use crate::gpu::native_frame::issue::seam::{self, HoleSink, Io, Recorder, ShaderStore, Unrun, hole};
 use crate::gpu::native_frame::regs::Space;
+use crate::gpu::native_frame::resolve::{Job, Kind as GpuKind, Want, Word};
 use ash::vk::Handle;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -41,6 +42,21 @@ impl DrawDevice for FakeDev {
         self.uploads.borrow_mut().push(words.to_vec());
         let n = self.uploads.borrow().len() as u64;
         Ok(BufRef { buffer: vk::Buffer::from_raw(900 + n), offset: 0, len: 4 * words.len() as u64 })
+    }
+    fn reserve(&mut self, dwords: usize, _align: u64) -> Result<BufRef, &'static str> {
+        self.log.borrow_mut().push(format!("reserve {dwords}"));
+        self.uploads.borrow_mut().push(Vec::new());
+        let n = self.uploads.borrow().len() as u64;
+        Ok(BufRef { buffer: vk::Buffer::from_raw(900 + n), offset: 0, len: 4 * dwords as u64 })
+    }
+    fn fill(&mut self, at: BufRef, words: &[u32]) {
+        self.log.borrow_mut().push(format!("fill {}", at.buffer.as_raw()));
+        self.uploads.borrow_mut()[(at.buffer.as_raw() - 901) as usize] = words.to_vec();
+    }
+    fn resolve(&mut self, cb: vk::CommandBuffer, jobs: &[Job], seq: u32, queue: u32, ring: u64) -> Result<(), &'static str> {
+        let jobs: Vec<(GpuKind, usize, u64)> = jobs.iter().map(|j| (j.kind, j.checks.len(), j.block.0.as_raw())).collect();
+        self.log.borrow_mut().push(format!("resolve cb{} #{seq} q{queue} ring {ring:#x} {jobs:?}", cb.as_raw()));
+        Ok(())
     }
     fn begin_rendering(&mut self, cb: vk::CommandBuffer, v: &PassViews) {
         let colors: Vec<String> = v.colors.iter().map(|c| c.map_or("-".into(), |c| c.as_raw().to_string())).collect();
@@ -141,6 +157,9 @@ struct Spy {
     inner: OneRun,
     reads: RefCell<Vec<GuestRange>>,
     gpu_written: Vec<GuestRange>,
+    /// The content stamp, and the (address, stamp) of each rewrite after it was first taken.
+    stamp: Cell<u64>,
+    rewrites: RefCell<Vec<(u64, u64)>>,
 }
 
 impl seam::Arena for Spy {
@@ -150,12 +169,18 @@ impl seam::Arena for Spy {
     fn read(&self, r: GuestRange, out: &mut [u8]) -> Result<(), &'static str> {
         self.reads.borrow_mut().push(r);
         if self.gpu_written.iter().any(|w| w.base < r.base + r.len && r.base < w.base + w.len) {
-            return Err(cs_refusal::DESC_BLOCK_GPU_WRITTEN);
+            return Err(cs_refusal::DESC_GPU_WRITTEN_LOAD);
         }
         self.inner.read(r, out)
     }
     fn save_hole(&self, r: GuestRange) -> Option<&str> {
         self.inner.save_hole(r)
+    }
+    fn content_stamp(&self) -> Option<u64> {
+        Some(self.stamp.get())
+    }
+    fn unchanged_since(&self, ranges: &[(u64, u64)], stamp: u64) -> bool {
+        !self.rewrites.borrow().iter().any(|(a, at)| *at > stamp && ranges.iter().any(|(s, n)| a >= s && *a < s + n))
     }
 }
 
@@ -299,6 +324,8 @@ struct Rig {
     index_base: u64,
     index_count: u32,
     draw_indirect_base: u64,
+    /// The refusal ring's address the walk's context carries.
+    ring: u64,
 }
 
 fn rig() -> Rig {
@@ -315,7 +342,7 @@ fn rig() -> Rig {
         uploads,
         script,
         cb: cb.clone(),
-        arena: Spy { inner: OneRun { base: 0x10_0000, bytes: vec![0; 0x4000], save_holes: Vec::new() }, reads: Default::default(), gpu_written: Vec::new() },
+        arena: Spy { inner: OneRun { base: 0x10_0000, bytes: vec![0; 0x4000], save_holes: Vec::new() }, reads: Default::default(), gpu_written: Vec::new(), stamp: Cell::new(1), rewrites: Default::default() },
         rec: Rec { cb, log: log.clone(), barrier: barrier.clone(), readback: None },
         holes: HoleList::default(),
         imgs: Imgs { log, fail_texture: None, depth_words: Vec::new(), writes: Vec::new(), start: Vec::new(), unproven: Vec::new() },
@@ -328,6 +355,7 @@ fn rig() -> Rig {
         index_base: 0,
         index_count: 0,
         draw_indirect_base: 0,
+        ring: 0,
     }
 }
 
@@ -351,6 +379,7 @@ impl Rig {
         };
         let io = Io { arena: &self.arena, rec: &mut self.rec, holes: &mut self.holes };
         let mut cx = if self.live { Ctx::live(io, &mut self.imgs, &self.store) } else { Ctx::replay(io, &mut self.imgs, &self.store, &mut self.unrun) };
+        cx.ring = self.ring;
         self.lane.draw(&at, &c, &mut cx)
     }
 
@@ -426,6 +455,7 @@ fn io(code_hash: u64, bindings: Vec<tr::Binding>, resources: Vec<Resolved>) -> S
         batched: false,
         sample_uses: Vec::new(),
         image_uses: Vec::new(),
+        gpu_jobs: Vec::new(),
     }
 }
 
@@ -2345,4 +2375,64 @@ fn a_draw_whose_test_can_discard_pixels_overwrites_nothing() {
     set(&mut regs, 0x28800, zctl(7));
     assert_eq!(r.auto(&regs), Verdict::Done);
     assert_eq!(r.auto(&blend), Verdict::Done);
+}
+
+/// A load of the vertex stage (a data word the device copies to dword 3 of its block) and a check of the pixel stage's texture word.
+fn script_gpu_words(r: &mut Rig) {
+    let (mut vs, mut ps, named) = textured(0x1000, 0x10_0100);
+    vs.gpu_jobs = vec![Want { kind: GpuKind::Load, res: None, words: vec![(Word { addr: 0x10_0200, hint: 7 }, Some(3))], patch: None }];
+    ps.as_mut().unwrap().gpu_jobs = vec![Want { kind: GpuKind::Image, res: Some(0), words: vec![(Word { addr: 0x10_0300, hint: 9 }, None)], patch: Some((1, 1)) }];
+    *r.script.borrow_mut() = Some(Ok((vs, ps)));
+    r.store = Store(Ok(program(named, true)));
+    r.ring = 0x9000;
+}
+
+#[test]
+fn words_a_shader_wrote_are_checked_before_the_draw_outside_the_rendering_instance() {
+    let mut r = rig();
+    script_gpu_words(&mut r);
+    let regs = regs_with(0x10d0980000);
+    assert_eq!(r.auto(&regs), Verdict::Done, "{:?}", r.holes.0);
+    // The second draw shares the instance: the load (its data word is the device's, copied into the block) runs again, the
+    // texture word was checked and nothing rewrote it, so it is not checked twice. The check cannot be inside the instance.
+    assert_eq!(r.auto(&regs), Verdict::Done);
+    r.close();
+    let log = r.take();
+    let at = |p: &str| log.iter().position(|l| l.starts_with(p));
+    let resolves: Vec<&String> = log.iter().filter(|l| l.starts_with("resolve")).collect();
+    assert_eq!(resolves.len(), 2, "{log:#?}");
+    assert!(resolves[0].contains("(Load, 1, 901), (Image, 1, 0)"), "{}", resolves[0]);
+    assert!(resolves[0].contains("#3 q0 ring 0x9000"), "{}", resolves[0]);
+    assert!(resolves[1].contains("[(Load, 1, 9") && !resolves[1].contains("Image"), "{}", resolves[1]);
+    // The first resolve is before the instance begins; the second ends the open one first.
+    assert!(at("resolve").unwrap() < at("begin").unwrap(), "{log:#?}");
+    let second = log.iter().rposition(|l| l.starts_with("resolve")).unwrap();
+    assert!(log[..second].iter().rposition(|l| l.starts_with("end")).unwrap() < second, "{log:#?}");
+    assert_eq!(count(&log, "begin"), 2, "{log:#?}");
+    // The load's block was reserved before the resolve and filled when the draw's data was built, not uploaded.
+    assert_eq!(count(&log, "reserve 64"), 2, "{log:#?}");
+    assert_eq!(count(&log, "fill"), 2, "{log:#?}");
+    assert!(r.uploads.borrow().iter().filter(|u| u.is_empty()).count() == 0);
+}
+
+#[test]
+fn a_rewritten_word_is_checked_again_and_without_a_ring_the_draw_is_refused() {
+    let mut r = rig();
+    script_gpu_words(&mut r);
+    let regs = regs_with(0x10d0980000);
+    assert_eq!(r.auto(&regs), Verdict::Done);
+    // The CPU rewrites the texture word after it was checked: the memo must not hold.
+    r.arena.stamp.set(2);
+    r.arena.rewrites.borrow_mut().push((0x10_0300, 2));
+    r.take();
+    assert_eq!(r.auto(&regs), Verdict::Done);
+    let log = r.take();
+    assert!(log.iter().any(|l| l.starts_with("resolve") && l.contains("Image")), "{log:#?}");
+    r.close();
+    // No ring: nowhere to name a difference.
+    let mut r = rig();
+    script_gpu_words(&mut r);
+    r.ring = 0;
+    assert_eq!(r.auto(&regs), Verdict::Skip(cs_refusal::RING_UNAVAILABLE));
+    assert!(r.take().iter().all(|l| !l.starts_with("resolve") && !l.starts_with("draw")));
 }

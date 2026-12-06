@@ -21,6 +21,7 @@
 use super::effects::Host;
 use super::bindless::{Key, Purpose};
 use super::guest::{Guest, Why, covered};
+use super::resolve::{Job, Kind, Want, Word};
 use super::regs::{Regs, Space};
 use ash::vk;
 use std::collections::{BTreeMap, HashMap};
@@ -85,7 +86,12 @@ pub mod refusal {
     pub const PARTIAL_GROUP: &str = "partial_group";
     pub const REGS_DIFFER_HEADER: &str = "cs_regs_differ_header";
     pub const USER_SGPR_OVER_16: &str = "user_sgpr_over_16";
-    pub const DESC_BLOCK_GPU_WRITTEN: &str = "desc_block_gpu_written";
+    /// A word a shader of the frame wrote that the command reads where it takes no hint (a launch argument, what a skipped
+    /// command would have written): refused by name.
+    pub const DESC_GPU_WRITTEN_LOAD: &str = "desc_gpu_written_load";
+    /// A store, a Global pointer or a storage image reached through descriptor words a shader of the frame wrote: the CPU
+    /// must know the written range when it records the command (barriers, the ledgers).
+    pub const DESC_GPU_WRITTEN_STORE: &str = "desc_gpu_written_store";
     pub const BUFFER_UNRESOLVED: &str = "buffer_unresolved";
     pub const IMAGE_UNRESOLVED: &str = "image_unresolved";
     pub const SAMPLER_UNRESOLVED: &str = "sampler_unresolved";
@@ -721,7 +727,7 @@ impl ComputeConsumer {
                     Settle::Proven(_) => {}
                     Settle::Pending { q, tick } => {
                         if self.completion.complete_through(q) < tick.0 {
-                            return Err(Verdict::Skip(refusal::DESC_BLOCK_GPU_WRITTEN));
+                            return Err(Verdict::Skip(refusal::DESC_GPU_WRITTEN_LOAD));
                         }
                     }
                     Settle::Unknown(n) => return Err(Verdict::Skip(n)),
@@ -848,10 +854,6 @@ pub const LAYOUT_WRITE: vk::ImageLayout = vk::ImageLayout::GENERAL;
 
 /// An unbounded base pointer is bound as far as the arena holds bytes behind it, at most this many.
 pub const UNBOUNDED_MAX: u64 = 256 << 20;
-/// The most ranges a consumer asks the walk to read back for one dispatch.
-pub const MAX_ASKS: usize = 16;
-/// The largest range one ask names: the 1 MiB window of the refused word.
-pub const READ_BACK_MAX: u64 = 1 << 20;
 /// The words of the SGPR block a uniform binding holds (`translate::SGPR_UBO_MAX_DWORDS`).
 const SGPR_BLOCK_MAX: u32 = tr::SGPR_UBO_MAX_DWORDS;
 /// The per-frame ring the SGPR blocks are copied into (one block per dispatch, 256-byte aligned).
@@ -942,6 +944,12 @@ pub trait CsGpu {
     fn watchdog(&mut self) -> Result<vk::Buffer, &'static str>;
     /// A new frame: the ring starts over (the earlier frame is complete).
     fn reset(&mut self);
+    /// Records the check of the descriptor words a command stands on that a shader of the frame wrote (`resolve.rs`), after
+    /// `upload` copied the command's block (each job's `block`) and before the dispatch. Nothing by default.
+    fn resolve(&mut self, cb: vk::CommandBuffer, jobs: &[Job], seq: u32, queue: u32, ring: u64) -> Result<(), &'static str> {
+        let _ = (cb, jobs, seq, queue, ring);
+        Ok(())
+    }
     /// A bindless program (`ComputeObject::bindless`): binds the bindless table as set 0 of `cb`, once for each recording of it
     /// (`recording` is another number when the command buffer is begun again after a submit). Nothing by default.
     fn bind_table(&mut self, cb: vk::CommandBuffer, object: &ComputeObject, recording: u64) {
@@ -1050,7 +1058,7 @@ fn read_table(guest: &Guest<'_>, res: &rdna::analysis::Resource, w: &[u32; 8]) -
         for (j, dw) in d.iter_mut().enumerate() {
             match guest.word(a + 4 * j as u64) {
                 Ok(v) => *dw = v,
-                Err(e) if e.verdict == refusal::DESC_NOT_PROVEN || e.verdict == refusal::DESC_BLOCK_GPU_WRITTEN => return Err(e),
+                Err(e) if e.verdict == refusal::DESC_NOT_PROVEN || e.verdict == refusal::DESC_GPU_WRITTEN_LOAD => return Err(e),
                 Err(e) => {
                     why = Some(e.verdict);
                     break;
@@ -1165,6 +1173,9 @@ pub struct Analysed {
     pub fill: Result<super::fillproof::FillShape, &'static str>,
 }
 
+/// The most jobs of one command (one for each of its resources and loads).
+const MAX_JOBS: usize = super::resolve::MAX_JOBS;
+
 /// The consumer lane G adds to the M1 walk: one per frame replay, on the walk's thread.
 pub struct SeamCompute {
     slots: Arc<dyn ComputeSlotSource>,
@@ -1175,14 +1186,9 @@ pub struct SeamCompute {
     /// The dispatch that holds each watchdog slot of the frame in use, by slot (the frame's first one filled them all with 0).
     #[cfg(feature = "loop-watchdog")]
     watchdog: Vec<At>,
-    /// The part of `written` the CPU view does not hold yet (its bytes are not the CPU's to read until asked for).
+    /// The part of `written` the CPU view does not hold (its bytes are the device's: a descriptor read from it is a hint the
+    /// device checks, `resolve.rs`).
     stale: RangeSet,
-    /// Ranges asked of the walk by the last call, for `take_wants`.
-    wants: Vec<GuestRange>,
-    /// The command the asks below belong to.
-    asking: Option<At>,
-    /// The refused addresses already asked for in that command.
-    asked: Vec<u64>,
 }
 
 /// Program words are read in these sizes, the smallest first: a program ends at its own s_endpgm.
@@ -1190,7 +1196,7 @@ pub(super) const CODE_READS: [u64; 5] = [512, 2048, 8192, 32768, 131072];
 
 impl SeamCompute {
     pub fn new(slots: Arc<dyn ComputeSlotSource>, gpu: Box<dyn CsGpu>) -> SeamCompute {
-        SeamCompute { slots, gpu, facts: HashMap::new(), written: Vec::new(), #[cfg(feature = "loop-watchdog")] watchdog: Vec::new(), stale: RangeSet::default(), wants: Vec::new(), asking: None, asked: Vec::new() }
+        SeamCompute { slots, gpu, facts: HashMap::new(), written: Vec::new(), #[cfg(feature = "loop-watchdog")] watchdog: Vec::new(), stale: RangeSet::default() }
     }
 
     /// On the process's Vulkan device.
@@ -1204,9 +1210,6 @@ impl SeamCompute {
         #[cfg(feature = "loop-watchdog")]
         self.watchdog.clear();
         self.stale = RangeSet::default();
-        self.wants.clear();
-        self.asking = None;
-        self.asked.clear();
         self.gpu.reset();
         // An analysis that failed was judged on the memory of its frame: the next frame judges its own. (One that
         // succeeded is of code that hashed to its key: it holds for any frame.)
@@ -1321,7 +1324,7 @@ impl SeamCompute {
         let analysed = self.plan(arena, program, code_base, user_sgprs)?;
         let plan = &analysed.plan;
         let user: Vec<u32> = (0..user_sgprs).map(|i| regs.get(Space::Sh, REG_USER_DATA + i)).collect();
-        let guest = Guest { arena, written: &self.written, stale: &self.stale, unrun, blanket: true, log: None, sub: arena.submission(at.queue, at.submit) };
+        let guest = Guest { arena, stale: &self.stale, unrun, blanket: true, log: None, sub: arena.submission(at.queue, at.submit), hints: None };
         plan.resources.iter().map(|res| {
             if !matches!(res.kind, ResKind::Buffer | ResKind::Image | ResKind::ImageTable) {
                 return Ok(None);
@@ -1402,7 +1405,7 @@ impl SeamCompute {
                     return Err(Why { detail: Some(cx.unrun.unknown().min(u64::from(u32::MAX)) as u32), ..Why::at(refusal::INDIRECT_ARGS_UNRUN_WRITER, r.base) });
                 }
                 if thread_dims || start != [0, 0, 0] {
-                    let g = Guest { arena: cx.io.arena, written: &self.written, stale: &self.stale, unrun: cx.unrun.book(), blanket: true, log: None, sub: cx.io.arena.submission(at.queue, at.submit) };
+                    let g = Guest { arena: cx.io.arena, stale: &self.stale, unrun: cx.unrun.book(), blanket: true, log: None, sub: cx.io.arena.submission(at.queue, at.submit), hints: None };
                     [g.word(r.base)?, g.word(r.base + 4)?, g.word(r.base + 8)?]
                 } else {
                     args = Some(BufRef { len: 12, ..buf });
@@ -1469,15 +1472,31 @@ impl SeamCompute {
             return Err(Why::new(refusal::SGPR_BLOCK_TOO_LARGE));
         }
         let user: Vec<u32> = (0..user_sgprs).map(|i| regs.get(Space::Sh, REG_USER_DATA + i)).collect();
-        let guest = Guest { arena: cx.io.arena, written: &self.written, stale: &self.stale, unrun: cx.unrun.book(), blanket: true, log: None, sub: cx.io.arena.submission(at.queue, at.submit) };
+        let hints = std::cell::RefCell::new(Vec::new());
+        let guest = Guest { arena: cx.io.arena, stale: &self.stale, unrun: cx.unrun.book(), blanket: true, log: None, sub: cx.io.arena.submission(at.queue, at.submit), hints: Some(&hints) };
 
         // The SGPR block: user data, scalar loads the CPU resolves, resource info, the program's address.
         let mut block = vec![0u32; (block_dwords as usize).next_multiple_of(4).max(tr::SGPR_DATA_USER as usize)];
         block[..user.len()].copy_from_slice(&user);
+        // What the command stands on that a shader of the frame wrote: the words read as the save holds them, to check on the
+        // device (`resolve.rs`), by the resource (or load) they belong to.
+        let mut pending: Vec<Want> = Vec::new();
         for (l, off) in plan.loads.iter().zip(tr::load_offsets(&plan)) {
+            let m = hints.borrow().len();
             let base = guest.ptr(&l.ptr, &user, code_base)? + l.offset as u64;
+            let m_ptr = hints.borrow().len();
             for k in 0..l.dwords as u64 {
                 block[off as usize + k as usize] = guest.word(base + 4 * k)?;
+            }
+            // The words the pointer chain stood on are compared with their hints; the data words a shader wrote are what the
+            // shader reads, so the device copies them into the block as they are (a pointer that differs zeroes the load).
+            let words: Vec<(Word, Option<u32>)> = hints.borrow()[m..]
+                .iter()
+                .enumerate()
+                .map(|(i, w)| (*w, (m + i >= m_ptr).then(|| off + ((w.addr - base) / 4) as u32)))
+                .collect();
+            if !words.is_empty() {
+                pending.push(Want { kind: Kind::Load, res: None, words, patch: Some((off, l.dwords)) });
             }
         }
         let cb_at = tr::code_base_offset(&plan) as usize;
@@ -1497,6 +1516,7 @@ impl SeamCompute {
             if let Some(n) = slot.unsupported {
                 return Err(Why::named(refusal::BINDING_UNSUPPORTED, n, at.packet));
             }
+            let m = hints.borrow().len();
             let mut w = [0u32; 8];
             for (k, p) in res.dwords.iter().take(8).enumerate() {
                 w[k] = guest.prov(p, &user, code_base)?;
@@ -1592,6 +1612,22 @@ impl SeamCompute {
                     }
                     bound.push(Bound::Table { res: i, binding: slot.binding, spec: slot.spec, entries, failed, len: read.len() as u32 });
                 }
+            }
+            let words: Vec<(Word, Option<u32>)> = hints.borrow()[m..].iter().map(|w| (*w, None)).collect();
+            if !words.is_empty() {
+                // A write through a descriptor a shader wrote: the CPU must know the range the dispatch writes (barriers, the
+                // ledgers), so it is not taken on a hint.
+                if res.written || res.kind == ResKind::Global {
+                    return Err(Why::at(refusal::DESC_GPU_WRITTEN_STORE, words[0].0.addr));
+                }
+                let kind = match res.kind {
+                    ResKind::Buffer => Kind::Buffer,
+                    ResKind::Image => Kind::Image,
+                    ResKind::Sampler => Kind::Sampler,
+                    ResKind::ImageTable => Kind::Table,
+                    ResKind::Global => unreachable!("a Global pointer is refused above"),
+                };
+                pending.push(Want { kind, res: Some(i), words, patch: None });
             }
         }
 
@@ -1702,8 +1738,39 @@ impl SeamCompute {
         if let Some(a) = args {
             cx.io.rec.buffer_use(a, Use::Indirect);
         }
+        // The words a shader of the frame wrote that the command's decode stood on: checked on the device just before it, where
+        // a difference zeroes what stands on them (a bindless index of 0 is the null slot; a range of 0 reads nothing).
+        let mut jobs: Vec<Job> = Vec::with_capacity(pending.len());
+        if !pending.is_empty() {
+            if cx.ring == 0 {
+                return Err(Why::at(refusal::RING_UNAVAILABLE, pending[0].words[0].0.addr));
+            }
+            if pending.len() > MAX_JOBS {
+                return Err(Why::at(super::resolve::refusal::TOO_MANY_WORDS, pending[0].words[0].0.addr));
+            }
+            for p in &pending {
+                let patch = match (p.kind, p.res) {
+                    (Kind::Load, _) => p.patch,
+                    (Kind::Buffer, Some(i)) => Some(((ri + tr::RES_INFO_DWORDS as usize * i + 2) as u32, 1)),
+                    (Kind::Image | Kind::Sampler, Some(i)) if bindless => Some(((tr::bind_info_offset(plan) as usize + tr::BIND_INFO_DWORDS as usize * i) as u32, 1)),
+                    (Kind::Table, Some(i)) if bindless => Some(((tr::table_block_offset(plan) as usize + tr::IMAGE_TABLE_LEN as usize * tr::table_slot(plan, i) as usize) as u32, tr::IMAGE_TABLE_LEN)),
+                    _ => None,
+                };
+                let job = Job::place_copying(cx.io.arena, p.kind, &p.words, patch).map_err(|n| Why::at(n, p.words[0].0.addr))?;
+                for b in job.reads() {
+                    cx.io.rec.buffer_use(b, Use::Read);
+                }
+                jobs.push(job);
+            }
+        }
         let cb = cx.io.rec.cmd();
         let (ring, ring_at) = self.gpu.upload(cb, &block).map_err(Why::new)?;
+        for j in &mut jobs {
+            j.block = (ring, ring_at);
+        }
+        if !jobs.is_empty() {
+            self.gpu.resolve(cb, &jobs, at.seq as u32, at.queue, cx.ring).map_err(Why::new)?;
+        }
         let mut descs = vec![Desc::Uniform { binding: slots.sgpr, buffer: ring, offset: ring_at, range: block.len() as u64 * 4 }];
         for b in &bound {
             descs.push(match b {
@@ -1784,29 +1851,6 @@ impl SeamCompute {
 }
 
 impl SeamCompute {
-    /// A descriptor or argument word a dispatch (or a draw) wrote: the range to ask the walk to read back, if this
-    /// word was not asked for in this command yet and the command has asks left. The asked part is then no longer
-    /// stale here (the walk puts the device's bytes in the CPU view, or the dispatch is refused again by name).
-    fn ask_for(&mut self, why: &Why) -> Option<GuestRange> {
-        if why.verdict != refusal::DESC_BLOCK_GPU_WRITTEN || self.asked.len() >= MAX_ASKS {
-            return None;
-        }
-        let a = why.addr?;
-        if self.asked.contains(&a) {
-            return None;
-        }
-        let window = a & !(READ_BACK_MAX - 1);
-        let (lo, hi) = match self.stale.span_at(a) {
-            Some((s, e)) => (s.max(window), e.min(window + READ_BACK_MAX)),
-            None => (a, a + 4),
-        };
-        self.stale.remove(lo, hi);
-        self.asked.push(a);
-        let ask = GuestRange { base: lo, len: hi - lo };
-        self.wants.push(ask);
-        Some(ask)
-    }
-
     /// What a dispatch that was not recorded would have written, from its program's code and the registers (the
     /// plan names each resource and whether the code stores to it; the descriptor words are read as a dispatch reads
     /// them; nothing runs). `program` is the registered hash, 0 for a program no registration names (the code at
@@ -1831,7 +1875,7 @@ impl SeamCompute {
         }
         let mut stores: Vec<Store> = Vec::new();
         {
-            let guest = Guest { arena: cx.io.arena, written: &self.written, stale: &self.stale, unrun: cx.unrun.book(), blanket: false, log: None, sub: cx.io.arena.submission(at.queue, at.submit) };
+            let guest = Guest { arena: cx.io.arena, stale: &self.stale, unrun: cx.unrun.book(), blanket: false, log: None, sub: cx.io.arena.submission(at.queue, at.submit), hints: None };
             for res in plan.resources.iter().filter(|r| r.written) {
                 let mut w = [0u32; 8];
                 let mut unread: Option<&'static str> = None;
@@ -1894,34 +1938,21 @@ impl DispatchConsumer for SeamCompute {
     }
 
     fn dispatch(&mut self, at: &At, d: &DispatchPacket, program: u64, regs: &Regs, cx: &mut Ctx<'_>) -> Verdict {
-        if self.asking != Some(*at) {
-            self.asking = Some(*at);
-            self.asked.clear();
-        }
         let mut notes = Vec::new();
         match self.run(at, d, program, regs, cx, &mut notes) {
             Ok(()) => {
-                self.asked.clear();
                 for h in notes {
                     cx.io.holes.hole(h);
                 }
                 Verdict::Done
             }
             Err(why) => {
-                // Asking names no hole for this call: the walk calls again once the range is in the CPU view.
-                if self.ask_for(&why).is_some() {
-                    return why.verdict();
-                }
                 cx.io.holes.hole(Hole { name: why.hole.clone(), addr: why.addr.unwrap_or(at.packet), at: Some(*at), area: None, detail: why.detail });
                 // Nothing of it was recorded: what it would have written goes on the walk's book.
                 self.note_writes(at, program_address(regs), program, regs, cx);
                 why.verdict()
             }
         }
-    }
-
-    fn take_wants(&mut self) -> Vec<GuestRange> {
-        std::mem::take(&mut self.wants)
     }
 
     fn skipped_before(&mut self, at: &At, addr: u64, regs: &Regs, _why: &'static str, cx: &mut Ctx<'_>) {
@@ -1966,37 +1997,27 @@ pub struct VkGpu {
     watchdog: Option<(vk::Buffer, vk::DeviceMemory)>,
     /// The command buffer and recording the bindless table is bound as set 0 of, for the compute bind point.
     table_in: Option<(vk::CommandBuffer, u64)>,
+    /// The descriptor check of the dispatches' GPU-written descriptor words.
+    resolver: super::resolve::Resolver,
 }
 
 impl VkGpu {
     pub fn new() -> VkGpu {
         let c = crate::gpu::vk::ctx();
-        VkGpu { shaders: ash::ext::shader_object::Device::new(&c.instance, &c.device), ring: None, at: 0, #[cfg(feature = "loop-watchdog")] watchdog: None, table_in: None }
+        VkGpu { shaders: ash::ext::shader_object::Device::new(&c.instance, &c.device), ring: None, at: 0, #[cfg(feature = "loop-watchdog")] watchdog: None, table_in: None, resolver: super::resolve::Resolver::new() }
     }
 
     fn ring(&mut self) -> Result<vk::Buffer, &'static str> {
         if let Some((b, _)) = self.ring {
             return Ok(b);
         }
+        // Addressable and a storage buffer: the descriptor check (`resolve.rs`) zeroes words of a block through its address.
         let c = crate::gpu::vk::ctx();
-        unsafe {
-            let info = vk::BufferCreateInfo::default().size(SGPR_RING_BYTES).usage(vk::BufferUsageFlags::UNIFORM_BUFFER | vk::BufferUsageFlags::TRANSFER_DST);
-            let buffer = c.device.create_buffer(&info, None).map_err(|_| refusal::SGPR_RING_FULL)?;
-            let memory = match c.alloc_buffer_mem(c.device.get_buffer_memory_requirements(buffer), vk::MemoryPropertyFlags::DEVICE_LOCAL) {
-                Ok(m) => m,
-                Err(_) => {
-                    c.device.destroy_buffer(buffer, None);
-                    return Err(refusal::SGPR_RING_FULL);
-                }
-            };
-            if c.device.bind_buffer_memory(buffer, memory, 0).is_err() {
-                c.device.destroy_buffer(buffer, None);
-                c.device.free_memory(memory, None);
-                return Err(refusal::SGPR_RING_FULL);
-            }
-            self.ring = Some((buffer, memory));
-            Ok(buffer)
-        }
+        let (buffer, memory, _) = c
+            .device_buffer_addressed(SGPR_RING_BYTES, vk::BufferUsageFlags::UNIFORM_BUFFER | vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST)
+            .map_err(|_| refusal::SGPR_RING_FULL)?;
+        self.ring = Some((buffer, memory));
+        Ok(buffer)
     }
 }
 
@@ -2128,6 +2149,15 @@ impl CsGpu for VkGpu {
 
     fn reset(&mut self) {
         self.at = 0;
+        self.resolver.reset();
+    }
+
+    fn resolve(&mut self, cb: vk::CommandBuffer, jobs: &[Job], seq: u32, queue: u32, ring: u64) -> Result<(), &'static str> {
+        if !jobs.is_empty() {
+            // The pipeline bound here has no set 0: the next bindless dispatch binds the table again.
+            self.table_in = None;
+        }
+        self.resolver.record(cb, jobs, seq, queue, ring)
     }
 
     fn bind_table(&mut self, cb: vk::CommandBuffer, object: &ComputeObject, recording: u64) {

@@ -37,12 +37,13 @@ impl Why {
     }
 }
 
-/// Guest words as the walk may use them: not written by an earlier dispatch of the frame (the CPU does not
-/// know those bytes), and proven by the save.
+/// Guest words as the walk may use them: proven by the save, and not written by a skipped command. A word a shader of
+/// the frame wrote is the device's, not the CPU's: it is refused by name, or (where `hints` is set) read as the hint
+/// the save holds, the word the CPU decodes with and the device checks before the command that stands on it
+/// (`resolve.rs`).
 pub(super) struct Guest<'a> {
     pub(super) arena: &'a dyn Arena,
-    pub(super) written: &'a [GuestRange],
-    /// What dispatches wrote that the CPU view has not been given yet (read back by the walk when asked).
+    /// What dispatches wrote this frame (the CPU view has not been given it).
     pub(super) stale: &'a RangeSet,
     /// What the walk skipped: a word a skipped command may have written is not the save's.
     pub(super) unrun: Option<&'a Unrun>,
@@ -55,6 +56,9 @@ pub(super) struct Guest<'a> {
     /// The save tool's number of the submission the dispatch is in (`Arena::submission`), for the page versions the save
     /// holds of a page the CPU rewrote between reads. None: the save gives no numbering.
     pub(super) sub: Option<u32>,
+    /// A read that stands on a descriptor: a word a shader of the frame wrote is read as the save's own word (the hint),
+    /// and noted here (guest address, hint) for the device to check. None: such a word is refused (`desc_gpu_written_load`).
+    pub(super) hints: Option<&'a std::cell::RefCell<Vec<super::resolve::Word>>>,
 }
 
 /// The save hole kind whose pages the save holds versions of (`cpuv-<i>.bin`).
@@ -81,39 +85,50 @@ pub(super) fn covered(written: &[GuestRange], r: GuestRange) -> bool {
 impl Guest<'_> {
     pub(super) fn word(&self, addr: u64) -> Result<u32, Why> {
         let r = GuestRange { base: addr, len: 4 };
+        // A word a shader of the frame wrote: the CPU view holds what the save does (before the frame's writes).
+        let gpu = self.stale.overlaps(addr, addr + 4) || (self.hints.is_some() && self.arena.gpu_written(r));
+        if gpu && self.hints.is_none() {
+            return Err(Why::at(refusal::DESC_GPU_WRITTEN_LOAD, addr));
+        }
         if self.log.is_none() {
-            if self.stale.overlaps(addr, addr + 4) {
-                return Err(Why::at(refusal::DESC_BLOCK_GPU_WRITTEN, addr));
-            }
             // A word a skipped command may have written is not the save's.
             if self.unrun.is_some_and(|u| if self.blanket { u.covers(r) } else { u.covers_known(r) }) {
                 return Err(Why::at(refusal::UNRUN_WRITER_READ, addr));
             }
         }
-        // A word a dispatch wrote and the walk read back is the device's, whatever the save says of the frame start.
-        if !covered(self.written, r) {
-            if let Some(kind) = self.arena.save_hole(r) {
-                // A page the CPU rewrote between reads: the save holds the version each submission sees. The word is
-                // that version's when no other hole names it (the kind is checked besides this one: any other one stays
-                // a refusal) and the save holds a version of the page for this submission.
-                if kind == REWROTE_KIND && self.arena.save_hole_besides(r, REWROTE_KIND).is_none() {
-                    if let Some(w) = self.sub.and_then(|s| self.arena.cpu_word(s, addr)) {
-                        return Ok(w);
-                    }
-                }
+        let mut version = None;
+        if let Some(kind) = self.arena.save_hole(r) {
+            // A page the CPU rewrote between reads: the save holds the version each submission sees. The word is
+            // that version's when no other hole names it (the kind is checked besides this one: any other one stays
+            // a refusal) and the save holds a version of the page for this submission.
+            if kind == REWROTE_KIND && self.arena.save_hole_besides(r, REWROTE_KIND).is_none() {
+                version = self.sub.and_then(|s| self.arena.cpu_word(s, addr));
+            }
+            if version.is_none() {
                 return Err(Why::named(refusal::DESC_NOT_PROVEN, kind, addr));
             }
         }
-        let mut b = [0u8; 4];
-        self.arena.read(r, &mut b).map_err(|n| Why::at(n, addr))?;
-        if let Some(log) = self.log {
-            let mut log = log.borrow_mut();
-            match log.last_mut() {
-                Some(last) if last.0 + last.1 == addr => last.1 += 4,
-                _ => log.push((addr, 4)),
+        let value = match version {
+            Some(w) => w,
+            None => {
+                let mut b = [0u8; 4];
+                if gpu { self.arena.read_stale(r, &mut b) } else { self.arena.read(r, &mut b) }.map_err(|n| Why::at(n, addr))?;
+                if let Some(log) = self.log {
+                    let mut log = log.borrow_mut();
+                    match log.last_mut() {
+                        Some(last) if last.0 + last.1 == addr => last.1 += 4,
+                        _ => log.push((addr, 4)),
+                    }
+                }
+                u32::from_le_bytes(b)
+            }
+        };
+        if gpu {
+            if let Some(h) = self.hints {
+                h.borrow_mut().push(super::resolve::Word { addr, hint: value });
             }
         }
-        Ok(u32::from_le_bytes(b))
+        Ok(value)
     }
 
     pub(super) fn ptr(&self, p: &Ptr, user: &[u32], code_base: u64) -> Result<u64, Why> {

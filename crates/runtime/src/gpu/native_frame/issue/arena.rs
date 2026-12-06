@@ -14,7 +14,8 @@
 //! * the CPU view (`FileHost`: the frame's blocks with the CP writes walked so far), which descriptors, program
 //!   words and detile input are read from ([`Arena::read`]).
 //! A range a shader wrote ([`Written`]) is not in the CPU view: reading it through `read` is refused by name
-//! (`desc_block_gpu_written`), and the walk reads a word of it back from the device when a wait, a CP read or a consumer asks.
+//! (`desc_gpu_written_load`). A native command that stands on such a word reads it as the save's own (`read_stale`, the hint)
+//! and the device checks it before the command (`resolve.rs`).
 
 use super::super::compute::{GuestRange, refusal};
 use super::super::file_host::{BLOCK_BYTES, FileHost};
@@ -837,8 +838,17 @@ impl Arena for GpuArena {
         }
         self.space.place_read(&*self.table, r)?;
         if self.written.overlaps(r.base, r.base + r.len) {
-            return Err(refusal::DESC_BLOCK_GPU_WRITTEN);
+            return Err(refusal::DESC_GPU_WRITTEN_LOAD);
         }
+        self.host.read_bytes(r.base, out);
+        Ok(())
+    }
+
+    fn read_stale(&self, r: GuestRange, out: &mut [u8]) -> Result<(), &'static str> {
+        if out.len() as u64 != r.len {
+            return Err("arena_read_length");
+        }
+        self.space.place_read(&*self.table, r)?;
         self.host.read_bytes(r.base, out);
         Ok(())
     }

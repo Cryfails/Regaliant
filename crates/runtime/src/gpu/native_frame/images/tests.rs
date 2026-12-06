@@ -1855,3 +1855,51 @@ fn each_plane_of_a_depth_image_is_named_once_of_its_own() {
     l.record_levels(depth, 0, 0, (0, 1));
     assert!(!l.read_needs_name_of(depth, stencil));
 }
+
+fn fam(format: vk::Format, w: u32, h: u32) -> Family {
+    (format, w, h, false)
+}
+
+#[test]
+fn another_shape_of_one_memory_block_is_its_own_image_and_a_read_of_overwritten_memory_stays_refused() {
+    let r32 = fam(vk::Format::R32_SFLOAT, 1024, 1024);
+    let rgba = fam(vk::Format::R16G16B16A16_SFLOAT, 1920, 1080);
+    let held = |family, wrote| HeldShape { family, depth: false, wrote };
+    let ask = |family, write| AskedShape { family, depth: false, write };
+    // The same format and size: not a reshape (the level and layer rules decide).
+    assert_eq!(reshape_of(&held(r32, true), &ask(r32, false), &[]), Reshape::Keep);
+    // The title: an R32 array only read, then a colour write or a read of the RGBA16F shape: a new image from the save.
+    assert_eq!(reshape_of(&held(r32, false), &ask(rgba, true), &[]), Reshape::New { unproven: false });
+    assert_eq!(reshape_of(&held(r32, false), &ask(rgba, false), &[]), Reshape::New { unproven: false });
+    // The held image was written: a write makes a new image with unproven contents, a read of the memory is refused.
+    assert_eq!(reshape_of(&held(r32, true), &ask(rgba, true), &[]), Reshape::New { unproven: true });
+    assert_eq!(reshape_of(&held(r32, true), &ask(rgba, false), &[]), Reshape::Refuse);
+    // The R32 image comes back when nothing wrote the memory since; it is refused for a read, and made new for a write, when something did.
+    assert_eq!(reshape_of(&held(rgba, false), &ask(r32, false), &[(r32, false)]), Reshape::Restore(0));
+    assert_eq!(reshape_of(&held(rgba, true), &ask(r32, false), &[(r32, false)]), Reshape::Refuse);
+    assert_eq!(reshape_of(&held(rgba, false), &ask(r32, false), &[(r32, true)]), Reshape::Refuse);
+    assert_eq!(reshape_of(&held(rgba, true), &ask(r32, true), &[(r32, false)]), Reshape::Replace(0));
+    assert_eq!(reshape_of(&held(rgba, false), &ask(r32, true), &[(rgba, false), (r32, true)]), Reshape::Replace(1));
+    // Depth, stencil and volume images keep the checks that refuse them.
+    assert_eq!(reshape_of(&HeldShape { depth: true, ..held(r32, true) }, &ask(rgba, true), &[]), Reshape::Keep);
+    assert_eq!(reshape_of(&held(r32, false), &AskedShape { depth: true, ..ask(rgba, true) }, &[]), Reshape::Keep);
+    assert_eq!(reshape_of(&held(r32, false), &ask((vk::Format::R32_SFLOAT, 1024, 1024, true), false), &[]), Reshape::Keep);
+    assert_eq!(reshape_of(&held((vk::Format::R32_SFLOAT, 1024, 1024, true), false), &ask(rgba, false), &[]), Reshape::Keep);
+}
+
+#[test]
+fn the_ledger_rows_of_a_base_leave_and_come_back_whole() {
+    let mut l = WriteLedger::default();
+    l.attempt(0x1000);
+    l.record_levels(0x1000, 0, 1, (0, 2));
+    l.refuse_levels(0x1000, 1, 1, (1, 1));
+    l.named.insert(0x1000);
+    l.attempt(0x2000);
+    l.record_levels(0x2000, 0, 0, (0, 1));
+    let rows = l.take_rows(0x1000);
+    // Nothing of the base is left, and the next base is untouched.
+    assert!(!any_level(&l.attempted, 0x1000) && !any_layer(&l.recorded, 0x1000) && !any_layer(&l.refused, 0x1000) && !l.named.contains(&0x1000));
+    assert!(any_level(&l.attempted, 0x2000) && l.is_recorded(0x2000));
+    l.put_rows(0x1000, rows);
+    assert!(l.level_recorded(0x1000, 1, (0, 2)) && l.refused.contains(&(0x1000, 1, 1)) && l.named.contains(&0x1000) && l.is_recorded(0x2000));
+}

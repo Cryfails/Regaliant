@@ -94,7 +94,10 @@ pub mod name {
     pub const TEXTURE_MIPS: &str = "texture_mip_range_unmapped";
     /// A texture base of 0.
     pub const TEXTURE_BASE: &str = "texture_base_null";
-    /// A surface already made at this base has another format, size, mip count or layer count.
+    /// A surface already made at this base has another format, size, mip count or layer count and cannot be told apart
+    /// from the memory the request names: a volume against a 2D image, a depth or stencil plane, fewer levels or layers,
+    /// or an image of another format or size that a command wrote (its bytes are not those of the shape asked for; see
+    /// [`reshape_of`]).
     pub const SURFACE_ALIAS: &str = "surface_alias_mismatch";
     /// A command fetched surfaces one after another and a later fetch made an earlier one's image larger in layers
     /// (`NativeImages::grow`): the earlier handle is the image that was replaced. The next command finds the larger one.
@@ -979,6 +982,16 @@ struct WriteLedger {
     writers: BTreeMap<(u64, u32, u32), BTreeSet<u64>>,
 }
 
+/// The ledger rows of one base: kept with an image that another shape of the base took the place of.
+#[derive(Default)]
+struct Rows {
+    attempted: Vec<(u64, u32)>,
+    recorded: Vec<(u64, u32, u32)>,
+    refused: Vec<(u64, u32, u32)>,
+    named: bool,
+    writers: Vec<((u64, u32, u32), BTreeSet<u64>)>,
+}
+
 /// Whether `set` holds any level of the surface `base`.
 fn any_level(set: &BTreeSet<(u64, u32)>, base: u64) -> bool {
     set.range((base, 0)..=(base, u32::MAX)).next().is_some()
@@ -1026,6 +1039,38 @@ impl WriteLedger {
 
     fn is_recorded(&self, base: u64) -> bool {
         any_layer(&self.recorded, base)
+    }
+
+    /// Takes every row of `base` out (the image at `base` is being parked).
+    fn take_rows(&mut self, base: u64) -> Rows {
+        let attempted: Vec<(u64, u32)> = self.attempted.range((base, 0)..=(base, u32::MAX)).copied().collect();
+        let recorded: Vec<(u64, u32, u32)> = self.recorded.range((base, 0, 0)..=(base, u32::MAX, u32::MAX)).copied().collect();
+        let refused: Vec<(u64, u32, u32)> = self.refused.range((base, 0, 0)..=(base, u32::MAX, u32::MAX)).copied().collect();
+        let writers: Vec<((u64, u32, u32), BTreeSet<u64>)> = self.writers.range((base, 0, 0)..=(base, u32::MAX, u32::MAX)).map(|(k, v)| (*k, v.clone())).collect();
+        for k in &attempted {
+            self.attempted.remove(k);
+        }
+        for k in &recorded {
+            self.recorded.remove(k);
+        }
+        for k in &refused {
+            self.refused.remove(k);
+        }
+        for (k, _) in &writers {
+            self.writers.remove(k);
+        }
+        Rows { attempted, recorded, refused, named: self.named.remove(&base), writers }
+    }
+
+    /// Puts the rows of a parked image back (it is the image at its base again).
+    fn put_rows(&mut self, base: u64, r: Rows) {
+        self.attempted.extend(r.attempted);
+        self.recorded.extend(r.recorded);
+        self.refused.extend(r.refused);
+        if r.named {
+            self.named.insert(base);
+        }
+        self.writers.extend(r.writers);
     }
 
     /// Whether work was recorded to `level` of `base` in every layer of `layers` (first, count).
@@ -1118,6 +1163,14 @@ struct Entry {
     stencil_hole: bool,
 }
 
+/// An image of a base that another shape (format or size) of the same memory took the place of: its ledger rows, and
+/// whether a later shape's writer may have overwritten its memory (then its bytes are not the memory's).
+struct Parked {
+    e: Entry,
+    rows: Rows,
+    shadowed: bool,
+}
+
 struct Staging {
     buffer: vk::Buffer,
     memory: vk::DeviceMemory,
@@ -1130,6 +1183,9 @@ pub struct NativeImages {
     /// The field the last refused sampler named (`rres_sampler`'s refusal has a name and a field).
     pub last_sampler_field: &'static str,
     surfaces: HashMap<u64, Entry>,
+    /// Images of a base whose memory a later shape took (see [`reshape_of`]): a native engine gives each use of a memory
+    /// block its own image.
+    parked: HashMap<u64, Vec<Parked>>,
     /// Images made larger in layers (`grow`) so far: a fetch that spans one may hold the image it replaced.
     grown: u64,
     ledger: WriteLedger,
@@ -1390,9 +1446,82 @@ fn plane_holes(pending: &[String], stencil: bool) -> impl Iterator<Item = &Strin
     })
 }
 
+/// The shape of the memory behind an image: format, size and whether it is a volume.
+type Family = (vk::Format, u32, u32, bool);
+
+/// What the store knows of the image at a base, for [`reshape_of`].
+#[derive(Clone, Copy, Debug)]
+struct HeldShape {
+    family: Family,
+    /// A depth image, or a depth or stencil format: the depth rules decide, not this one.
+    depth: bool,
+    /// A command fetched it for writing, or a writer of it was refused or skipped, in this frame, or recorded work of an
+    /// earlier frame wrote it: the memory is no longer what the save holds.
+    wrote: bool,
+}
+
+/// What a bind or a T# asks of a base.
+#[derive(Clone, Copy, Debug)]
+struct AskedShape {
+    family: Family,
+    depth: bool,
+    /// A colour bind or a store through the T#: it writes. Else it reads.
+    write: bool,
+}
+
+/// What the store does with a request of another shape at a base that already holds an image.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Reshape {
+    /// The image fits, or the request is of a kind the depth, volume, level and layer checks decide (they keep their
+    /// refusals): nothing here.
+    Keep,
+    /// The parked image `i` of that shape becomes the image of the base (its contents are the memory's: nothing wrote
+    /// the memory since).
+    Restore(usize),
+    /// A new image of this shape is made and the held one is parked. `unproven`: a command wrote the held one, so the
+    /// memory is not the save's and the new image's contents are named unproven until a recorded write.
+    New { unproven: bool },
+    /// As [`Reshape::New`], and the parked image `i` of the shape is dropped first: a writer overwrote its memory.
+    Replace(usize),
+    /// `surface_alias_mismatch`: a read of memory a command wrote through another shape.
+    Refuse,
+}
+
+/// One memory block used as two images in one frame (the title's 0x10d54d0000 is a 1024x1024 R32 array for one command
+/// and the 1920x1080 RGBA16F scene target for others). A PC engine gives each use its own `VkImage` and never reads the
+/// bytes one image's writer left through another image's format: Vulkan leaves the contents of an image undefined after
+/// its memory is written through a different image (Vulkan spec, "Memory Aliasing"). So:
+/// * a shape the base had before comes back as its own image, when no other shape's writer ran since;
+/// * a shape the base never had is a new image, made as a first touch is (from the save: nothing wrote the held one),
+///   or with its contents named unproven (a command wrote the held one, the save does not say what is there now);
+/// * a read of a shape that a writer of another shape overwrote is `surface_alias_mismatch`; a write of such a shape
+///   makes it a new image whose contents are unproven.
+///
+/// Depth and stencil images and volumes keep the checks that refuse them; a request of the same format and size is not
+/// reshaped (the level and layer rules decide). Pure.
+fn reshape_of(held: &HeldShape, ask: &AskedShape, parked: &[(Family, bool)]) -> Reshape {
+    if held.family == ask.family || held.depth || ask.depth || held.family.3 || ask.family.3 {
+        return Reshape::Keep;
+    }
+    match parked.iter().position(|(f, _)| *f == ask.family) {
+        Some(i) => {
+            if !(parked[i].1 || held.wrote) {
+                Reshape::Restore(i)
+            } else if ask.write {
+                Reshape::Replace(i)
+            } else {
+                Reshape::Refuse
+            }
+        }
+        None if ask.write => Reshape::New { unproven: held.wrote },
+        None if held.wrote => Reshape::Refuse,
+        None => Reshape::New { unproven: false },
+    }
+}
+
 impl NativeImages {
     pub fn new() -> NativeImages {
-        NativeImages { lax_unread: false, last_sampler_field: "", surfaces: HashMap::new(), grown: 0, ledger: WriteLedger::default(), samplers: HashMap::new(), staging: Vec::new(), frame_no: 0, graveyard: Vec::new(), stencil_of: HashMap::new(), touches: [0; 3], touches_native: [0; 3], fills: Vec::new(), fill_lines: Vec::new(), meta: metaclear::Pending::default() }
+        NativeImages { lax_unread: false, last_sampler_field: "", surfaces: HashMap::new(), parked: HashMap::new(), grown: 0, ledger: WriteLedger::default(), samplers: HashMap::new(), staging: Vec::new(), frame_no: 0, graveyard: Vec::new(), stencil_of: HashMap::new(), touches: [0; 3], touches_native: [0; 3], fills: Vec::new(), fill_lines: Vec::new(), meta: metaclear::Pending::default() }
     }
 
     /// Removes `lo..hi` from the proven fills (a write was recorded there).
@@ -1457,6 +1586,87 @@ impl NativeImages {
         match self.stencil_of.get(&base) {
             Some(d) if self.surfaces.contains_key(d) => *d,
             _ => base,
+        }
+    }
+
+    /// Whether the image `e` at `base` was fetched for writing, or a writer of it refused or skipped, in this frame, or
+    /// recorded work of an earlier frame wrote it (the save of a later frame is the authority on the rest: a parked image
+    /// that comes back goes through `touch`, which keeps it only when the save still proves its bytes).
+    fn wrote(&self, base: u64, e: &Entry) -> bool {
+        any_level(&self.ledger.attempted, base) || e.native_made
+    }
+
+    /// The family and parked facts [`reshape_of`] decides on for `base`; None when no image is held there.
+    fn reshape_facts(&self, base: u64) -> Option<(HeldShape, Vec<(Family, bool)>)> {
+        let e = self.surfaces.get(&base)?;
+        let held = HeldShape { family: (e.format, e.width, e.height, e.volume), depth: e.made == Made::Depth || old::is_depth(e.format), wrote: self.wrote(base, e) };
+        let parked = self.parked.get(&base).map(|v| v.iter().map(|p| ((p.e.format, p.e.width, p.e.height, p.e.volume), p.shadowed)).collect()).unwrap_or_default();
+        Some((held, parked))
+    }
+
+    /// Parks the image at `base` with its ledger rows. A writer of it overwrote the memory of every image parked before.
+    fn park_current(&mut self, base: u64) {
+        let wrote = self.surfaces.get(&base).is_some_and(|e| self.wrote(base, e));
+        let Some(cur) = self.surfaces.remove(&base) else { return };
+        let rows = self.ledger.take_rows(base);
+        let list = self.parked.entry(base).or_default();
+        if wrote {
+            for p in list.iter_mut() {
+                p.shadowed = true;
+            }
+        }
+        list.push(Parked { e: cur, rows, shadowed: false });
+    }
+
+    /// Makes the base hold the image the request needs (see [`reshape_of`]): `Ok(Some(unproven))` when a new image is to be
+    /// made now (the base holds none; the caller makes it and calls [`NativeImages::unprove`] when `unproven`).
+    fn reshape(&mut self, base: u64, ask: &AskedShape) -> Result<Option<bool>, &'static str> {
+        let Some(e) = self.surfaces.get(&base) else { return Ok(None) };
+        if (e.format, e.width, e.height, e.volume) == ask.family {
+            return Ok(None);
+        }
+        let Some((held, parked)) = self.reshape_facts(base) else { return Ok(None) };
+        match reshape_of(&held, ask, &parked) {
+            Reshape::Keep => Ok(None),
+            Reshape::Refuse => Err(name::SURFACE_ALIAS),
+            Reshape::Restore(i) => {
+                let p = self.parked.get_mut(&base).map(|v| v.remove(i)).ok_or(name::SURFACE_ALIAS)?;
+                self.park_current(base);
+                self.ledger.put_rows(base, p.rows);
+                self.surfaces.insert(base, p.e);
+                Ok(None)
+            }
+            Reshape::Replace(i) => {
+                if let Some(p) = self.parked.get_mut(&base).map(|v| v.remove(i)) {
+                    self.graveyard.push(p.e);
+                }
+                self.park_current(base);
+                Ok(Some(true))
+            }
+            Reshape::New { unproven } => {
+                self.park_current(base);
+                Ok(Some(unproven))
+            }
+        }
+    }
+
+    /// The image just made at `base` holds memory another shape's writer wrote: until a recorded write, its contents are
+    /// unproven (a read of it is `image_contents_unproven`, a draw's destination read names it).
+    fn unprove(&mut self, base: u64) {
+        if let Some(e) = self.surfaces.get_mut(&base) {
+            e.created_holes = true;
+            if e.made != Made::Texture {
+                e.pending.push(hole::IMAGE_CONTENTS_UNPROVEN.to_string());
+            }
+        }
+    }
+
+    /// A recorded write or fill of `lo..hi` happened: the memory of every parked image over it is no longer theirs.
+    fn shadow_parked(&mut self, lo: u64, hi: u64) {
+        for p in self.parked.values_mut().flatten() {
+            if p.e.range.is_some_and(|(b, l)| b < hi && lo < b + l) {
+                p.shadowed = true;
+            }
         }
     }
 
@@ -1854,6 +2064,8 @@ impl NativeImages {
 
     fn target(&mut self, io: &mut Io<'_>, t: TargetSpec, made: Made, meta: Option<MetaBind>, stencil: Option<GuestRange>) -> Result<Surface, &'static str> {
         let depth = made == Made::Depth;
+        // A bind of another format or size over memory an image of this base holds: a native engine's own image of the shape.
+        let unproven = self.reshape(t.base, &AskedShape { family: (t.format, t.width, t.height, false), depth, write: true })?;
         // A target's image that has fewer layers than this bind names is made larger below (`grow`), so its first touch
         // of a later frame keeps it as it keeps any other image of the spec.
         let same = self.surfaces.get(&t.base).is_some_and(|e| !e.volume && (e.format, e.width, e.height, e.levels) == (t.format, t.width, t.height, 1) && (e.layers >= t.layers || e.made == made));
@@ -1909,6 +2121,9 @@ impl NativeImages {
                 dcc_saved,
             };
             self.create(io, plan)?;
+            if unproven == Some(true) {
+                self.unprove(t.base);
+            }
         }
         if let Some(m) = meta {
             self.meta_clear(io, &t, m);
@@ -2114,6 +2329,8 @@ impl NativeImages {
             }
         }
         let volume = (s.dim == Dim::D3, s.depth);
+        // A T# of another format or size over memory an image of this base holds: see `reshape_of`.
+        let unproven = self.reshape(t.base, &AskedShape { family: (s.format, t.width, t.height, s.dim == Dim::D3), depth: old::is_depth(s.format), write })?;
         let same = self.facts(t.base).is_some_and(|e| {
             if reads_depth_plane(&e, &s) {
                 e.levels >= s.levels && (e.layers >= s.layers || e.made == Made::Depth)
@@ -2183,6 +2400,9 @@ impl NativeImages {
                 dcc_saved,
             };
             self.create(io, plan)?;
+            if unproven == Some(true) {
+                self.unprove(t.base);
+            }
         }
         // A storage view is single level and keeps the identity mapping; a sampled view carries the T#'s swizzle.
         let ty = match s.dim {
@@ -2318,6 +2538,7 @@ impl ImageStore for NativeImages {
     }
 
     fn memory_written(&mut self, r: GuestRange) {
+        self.shadow_parked(r.base, r.base.saturating_add(r.len));
         self.fills_subtract(r.base, r.base.saturating_add(r.len));
         self.meta.subtract(r.base, r.base.saturating_add(r.len));
     }
@@ -2328,6 +2549,7 @@ impl ImageStore for NativeImages {
 
     fn memory_filled(&mut self, io: &mut Io<'_>, r: GuestRange, byte: u8) {
         let (lo, hi) = (r.base, r.base.saturating_add(r.len));
+        self.shadow_parked(lo, hi);
         self.fills_add(lo, hi, byte);
         // The surfaces this frame has used whose whole memory the fill covers.
         let bases: Vec<u64> = self.surfaces.iter().filter(|(_, e)| e.touched == self.frame_no && !e.metadata && e.range.is_some_and(|(b, l)| lo <= b && b + l <= hi)).map(|(b, _)| *b).collect();
@@ -2436,7 +2658,17 @@ impl ImageStore for NativeImages {
         if e.touched != self.frame_no || reads_depth_plane(&f, &s) {
             return Vec::new();
         }
-        if (e.volume, e.depth) != (s.dim == Dim::D3, s.depth) || (e.format, e.width, e.height) != (s.format, t.width, t.height) || e.levels < s.levels || e.layers < s.layers {
+        if (e.format, e.width, e.height, e.volume) != (s.format, t.width, t.height, s.dim == Dim::D3) {
+            // Another shape of the memory: the reshape rule decides (a refusal is the only thing it can say before it acts).
+            let Some((held, parked)) = self.reshape_facts(t.base) else { return Vec::new() };
+            let ask = AskedShape { family: (s.format, t.width, t.height, s.dim == Dim::D3), depth: old::is_depth(s.format), write };
+            return match reshape_of(&held, &ask, &parked) {
+                Reshape::Refuse => vec![name::SURFACE_ALIAS],
+                Reshape::Keep => vec![name::SURFACE_ALIAS],
+                _ => Vec::new(),
+            };
+        }
+        if (e.volume, e.depth) != (s.dim == Dim::D3, s.depth) || e.levels < s.levels || e.layers < s.layers {
             return vec![name::SURFACE_ALIAS];
         }
         let layers = (s.base_layer, s.view_layers);
@@ -2483,6 +2715,20 @@ impl ImageStore for NativeImages {
                 None => e.stale = true,
             }
         }
+        // The rows of an image parked this frame are of this frame too.
+        for p in self.parked.values_mut().flatten() {
+            if !p.rows.recorded.is_empty() {
+                p.e.native_made = true;
+                p.e.incomplete |= f.prev_incomplete;
+            }
+            p.rows = Rows::default();
+            // The next frame's save says what the memory holds at its start; the image's own first touch checks it against that.
+            p.shadowed = false;
+            match p.e.range {
+                Some((start, len)) => p.e.stale |= meets_block(&f.changed, start, len),
+                None => p.e.stale = true,
+            }
+        }
         // `written()` and the final copy mean the frame's own writes: the record starts empty.
         self.ledger = WriteLedger { log_on: self.ledger.log_on, cmd: Unrun::NO_CMD, ..WriteLedger::default() };
         self.fills.clear();
@@ -2510,13 +2756,13 @@ pub fn meets_block(changed: &Arc<BTreeSet<u64>>, start: u64, len: u64) -> bool {
 
 impl Drop for NativeImages {
     fn drop(&mut self) {
-        if self.surfaces.is_empty() && self.graveyard.is_empty() && self.samplers.is_empty() && self.staging.is_empty() {
+        if self.surfaces.is_empty() && self.parked.is_empty() && self.graveyard.is_empty() && self.samplers.is_empty() && self.staging.is_empty() {
             return;
         }
         let c = ctx();
         unsafe {
             c.device.device_wait_idle().ok();
-            for e in self.graveyard.drain(..).chain(self.surfaces.drain().map(|(_, e)| e)) {
+            for e in self.graveyard.drain(..).chain(self.parked.drain().flat_map(|(_, v)| v.into_iter().map(|p| p.e))).chain(self.surfaces.drain().map(|(_, e)| e)) {
                 for v in e.views.values() {
                     c.device.destroy_image_view(*v, None);
                 }

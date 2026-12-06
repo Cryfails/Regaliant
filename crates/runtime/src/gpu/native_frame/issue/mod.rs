@@ -250,9 +250,9 @@ impl Session {
             // Everything recorded is on the card before the arena goes.
             w.rec.submit_wait().map_err(|e| format!("final submit: {e}"))?;
         }
-        let (holes, draws, dispatches, submits, barriers, carry, unrun) = {
+        let (holes, draws, dispatches, submits, barriers, carry, unrun, fills) = {
             let w = sh.world();
-            (w.holes.0.clone(), w.draws.clone(), w.dispatches.clone(), w.rec.submits, w.rec.buffer_barriers(), w.images.carry_note(), w.unrun.clone())
+            (w.holes.0.clone(), w.draws.clone(), w.dispatches.clone(), w.rec.submits, w.rec.buffer_barriers(), w.images.carry_note(), w.unrun.clone(), w.images.fill_notes())
         };
         let ms = t0.elapsed().as_secs_f64() * 1e3;
         // The consumers, the recorder and the arena go on to the next frame.
@@ -280,6 +280,9 @@ impl Session {
             if let Some(c) = &carry {
                 let _ = writeln!(txt, "# session: {c}");
             }
+        }
+        for f in &fills {
+            let _ = writeln!(txt, "# {f}");
         }
         let _ = writeln!(txt, "# draws {}: {}; dispatches {}: {}", draws.total(), tally_text(&draws), dispatches.total(), tally_text(&dispatches));
         let why: Vec<String> = unrun.why.iter().map(|(n, c)| format!("{n} {c}")).collect();

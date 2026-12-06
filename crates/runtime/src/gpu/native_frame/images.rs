@@ -1160,9 +1160,20 @@ impl NativeImages {
         };
         // Memory a recorded dispatch filled with one byte over the surface's whole extent: the clear value that byte
         // means in the format, recorded instead of an upload (nothing of the save or the hole pattern is in it).
-        let filled_with = match range {
-            Some((base, len)) if p.start_hole.is_none() && p.made != Made::Depth => self.fill_over(base, base + len).and_then(|b| fill_clear_value(p.format, b).ok()),
+        let fill_byte = match range {
+            Some((base, len)) if p.start_hole.is_none() => self.fill_over(base, base + len),
             _ => None,
+        };
+        let filled_with = match fill_byte.map(|b| (b, fill_clear_value(p.format, b))) {
+            Some((b, Ok(v))) => {
+                self.fill_line(format!("fill byte {b:#04x}: surface {:#x} {:?} made by a clear", p.base, p.format));
+                Some(v)
+            }
+            Some((b, Err(why))) => {
+                self.fill_line(format!("fill byte {b:#04x}: surface {:#x} {:?} made from the save, not cleared ({why})", p.base, p.format));
+                None
+            }
+            None => None,
         };
         let filled = if filled_with.is_some() { (0, p.levels.saturating_sub(1)) } else { filled };
         let names = match filled_with {
@@ -1556,6 +1567,10 @@ impl ImageStore for NativeImages {
         self.fill_line(line);
     }
 
+    fn fill_notes(&self) -> Vec<String> {
+        self.fill_lines.clone()
+    }
+
     fn start_holes(&self, base: u64) -> Vec<Hole> {
         NativeImages::start_holes(self, base)
     }
@@ -1576,13 +1591,7 @@ impl ImageStore for NativeImages {
 
     fn carry_note(&self) -> Option<String> {
         let (t, n) = (self.touches, self.touches_native);
-        let mut note = format!("surfaces of earlier frames met: kept {} (native-made {}), kept named {} (native-made {}), replaced {} (native-made {})", t[0], n[0], t[1], n[1], t[2], n[2]);
-        for l in &self.fill_lines {
-            note.push_str("
-# ");
-            note.push_str(l);
-        }
-        Some(note)
+        Some(format!("surfaces of earlier frames met: kept {} (native-made {}), kept named {} (native-made {}), replaced {} (native-made {})", t[0], n[0], t[1], n[1], t[2], n[2]))
     }
 
     fn begin_frame(&mut self, f: &FrameStart) {

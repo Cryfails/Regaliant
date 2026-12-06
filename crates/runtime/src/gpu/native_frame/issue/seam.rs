@@ -363,9 +363,13 @@ pub trait ImageStore {
     fn memory_filled(&mut self, io: &mut Io<'_>, r: GuestRange, byte: u8) {
         let _ = (io, r, byte);
     }
-    /// One line on a fill the proof refused (for the frame's text). Nothing by default.
+    /// One line on what a fill did or why the proof refused it (for the frame's text). Nothing by default.
     fn note_fill(&mut self, line: String) {
         let _ = line;
+    }
+    /// The lines [`ImageStore::note_fill`] and the store's own fills made in this frame. None by default.
+    fn fill_notes(&self) -> Vec<String> {
+        Vec::new()
     }
     /// A draw that would have written the surface at `base` was refused or skipped: nothing of it was recorded, so
     /// a later read of the surface is of contents the frame's writer did not produce (named `read_before_write`).

@@ -135,6 +135,11 @@ pub trait Arena {
     /// The first save hole (meta.txt kind, e.g. `gpu_image_contents`, `cpu_write_during_frame`) that overlaps the
     /// range: its bytes are not the frame-start contents the game had. None: the save proves them.
     fn save_hole(&self, r: GuestRange) -> Option<&str>;
+    /// The first save hole of a surface kind (not a 64 KiB block kind) named exactly at `base`: the kind a texture's
+    /// own base carries (`gpu_image_contents`). A view that starts above the base does not contain it in its range.
+    fn save_hole_at(&self, base: u64) -> Option<&str> {
+        self.save_hole(GuestRange { base, len: 1 })
+    }
 }
 
 /// How a command uses a buffer range or an image; the recorder derives access, stage and layout from it.

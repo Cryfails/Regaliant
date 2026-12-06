@@ -397,6 +397,7 @@ fn io(code_hash: u64, bindings: Vec<tr::Binding>, resources: Vec<Resolved>) -> S
         address_mode: false,
         batched: false,
         sample_uses: Vec::new(),
+        image_uses: Vec::new(),
     }
 }
 

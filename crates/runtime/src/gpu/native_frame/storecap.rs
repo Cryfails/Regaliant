@@ -14,7 +14,7 @@ use super::file_host::{FileHost, Save};
 use super::reader::{CommandCtx, CommandHook, Reader};
 use super::trace;
 use crate::gpu::native_pass::direct::capture as a7_capture;
-use crate::gpu::native_pass::direct::store::compute::{ComputeCapture, ComputeRegs, ComputeShape};
+use crate::gpu::native_pass::direct::store::compute::{ComputeCapture, ComputeRegs, ComputeShape, resource_specs};
 use crate::gpu::native_pass::direct::store::fromsave::{Made, SavedCompute, SavedInput, Stage};
 use crate::gpu::shaders::{self, Prepared, RegRead};
 use crate::hle::libs::agc_cmd::op;
@@ -135,7 +135,10 @@ impl State {
             if capture.code_hash != prepared.code_hash {
                 return Err("compute_hash_differs".into());
             }
-            let shape = ComputeShape { capture, wave64, resources: prepared.tr.spec.resources.clone() };
+            // The resource facts are the store's own rule over the descriptors the dispatch resolved (the same
+            // functions the dispatch consumer checks them by), not the old core's prepared spec.
+            let resources = resource_specs(&capture, &prepared.found.resources).map_err(|e| e.to_string())?;
+            let shape = ComputeShape { capture, wave64, resources };
             Ok(self.compute.add(shape))
         })();
         self.dispatches.push(row);

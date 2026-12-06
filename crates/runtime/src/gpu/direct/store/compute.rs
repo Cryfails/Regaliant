@@ -17,9 +17,10 @@ use super::{
 };
 use super::recipe::{self, RecipeRow};
 use crate::gpu::native_pass::direct::bindings::ResourceWriteBits;
-use crate::gpu::native_pass::direct::plan::{self, LoweredStage};
 use crate::gpu::native_pass::direct::store_id::Fnv;
-use crate::gpu::shaders::{self, hash_words};
+use crate::gpu::desc::{Tsharp, Vsharp};
+use crate::gpu::native_frame::compute::{buffer_spec, image_spec};
+use crate::gpu::shaders::{self, Resolved, hash_words};
 use crate::gpu::spirv_code;
 use rdna::analysis::ResKind;
 use rdna::translate::{self as tr, BindingKind, ResSpec, Spec, Stage};
@@ -102,9 +103,9 @@ pub(crate) mod refusal {
     pub const TRANSLATOR_WARNING: &str = "translator_warning";
     pub const BINDING_UNSUPPORTED: &str = "compute_binding_unsupported";
     pub const SGPR_BLOCK_NOT_UNIFORM: &str = "sgpr_block_not_uniform";
-    pub const STORAGE_IMAGE_UNPLACED: &str = "compute_storage_image_unplaced";
     pub const IMAGE_TABLE: &str = "compute_image_table";
-    pub const PROGRAM_INTERFACE: &str = "program_interface";
+    /// The dispatch's resources are not the ones the program's own analysis lists (their kinds or count differ).
+    pub const RESOURCE_PLAN_DIFFERS: &str = "resource_plan_differs";
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -363,10 +364,6 @@ pub(crate) struct Lowered {
     pub spirv: Vec<u32>,
     pub recipe: Vec<RecipeRow>,
     pub resources: Vec<Resource>,
-    /// The SGPR block's lowering (`plan::lower_stage`). Refused where the draw lowering has no place for
-    /// the program (a storage image or per-mip binding): the name is in the census, the program still
-    /// has its SPIR-V, layout and recipe.
-    pub sgpr_block: Result<LoweredStage, Refusal>,
     pub warnings: Vec<String>,
 }
 
@@ -416,9 +413,31 @@ fn normalized(text: &str) -> String {
 fn default_resource(res: &rdna::analysis::Resource) -> Option<ResSpec> {
     match res.kind {
         ResKind::Global => Some(ResSpec::Global),
-        ResKind::Buffer if !res.formatted => Some(ResSpec::Buffer { format: 0, dst_sel: 0xFAC }),
+        ResKind::Buffer if !res.formatted => Some(ResSpec::Buffer { format: 0, dst_sel: 0 }),
         _ => None,
     }
+}
+
+/// The resource specs of a dispatch's resolved descriptors, in the plan's order (the plan the lowering makes of the
+/// capture), by the rules the dispatch consumer checks them with (`buffer_spec`, `image_spec`). A resource the dispatch resolved as another kind than the plan names, or an image table, refuses.
+pub(crate) fn resource_specs(capture: &ComputeCapture, resolved: &[Resolved]) -> Result<Vec<ResSpec>, Refusal> {
+    let regs = ComputeRegs::read(&capture.header)?;
+    let insts = rdna::decode_program(&capture.code).map_err(|e| Refusal::with(refusal::CODE_UNDECODABLE, e.0))?;
+    let plan = rdna::analysis::analyze_opts(&insts, regs.user_sgprs() as u16, 0, false);
+    if !plan.errors.is_empty() {
+        return Err(Refusal::with(refusal::TRANSLATE_REFUSED, format!("analysis: {}", normalized(&plan.errors.join("; ")))));
+    }
+    if plan.resources.len() != resolved.len() {
+        return Err(Refusal::with(refusal::RESOURCE_PLAN_DIFFERS, format!("{} for {}", resolved.len(), plan.resources.len())));
+    }
+    plan.resources.iter().zip(resolved).enumerate().map(|(i, (res, got))| match (res.kind, got) {
+        (ResKind::ImageTable, _) => Err(Refusal::new(refusal::IMAGE_TABLE)),
+        (ResKind::Buffer, Resolved::Buffer(v)) => Ok(buffer_spec(res.formatted, v)),
+        (ResKind::Global, Resolved::Global(..)) => Ok(ResSpec::Global),
+        (ResKind::Sampler, Resolved::Sampler(_)) => Ok(ResSpec::Sampler),
+        (ResKind::Image, Resolved::Image(t)) => image_spec(t).map_err(|n| Refusal::with(n, i.to_string())),
+        _ => Err(Refusal::with(refusal::RESOURCE_PLAN_DIFFERS, format!("resource {i}"))),
+    }).collect()
 }
 
 /// Lowers `capture` for the wave size and the resource specs of one dispatch shape. `resources` is
@@ -511,16 +530,8 @@ pub(crate) fn lower(capture: &ComputeCapture, wave64: bool, resources: Option<&[
         };
         kinds.push(Resource { res: index as u32, kind, writes: res.written });
     }
-    let storage_image = translated.out.bindings.iter()
-        .any(|b| matches!(b.kind, BindingKind::StorageImage(_) | BindingKind::StorageImageMips(_)));
-    let sgpr_block = if storage_image {
-        Err(Refusal::new(refusal::STORAGE_IMAGE_UNPLACED))
-    } else {
-        plan::lower_stage(&rows, &record.key_spec().map_err(Refusal::new)?, record.write_bits.as_deref(), record.code_hash)
-            .map_err(|_| Refusal::new(refusal::PROGRAM_INTERFACE))
-    };
     let program = ComputeProgram { cs: record, modifier: capture.modifier, from_registers: capture.from_registers, push: true, sgpr_pc, flags, bindings, watchdog };
-    Ok(Lowered { program, spirv, recipe: rows, resources: kinds, sgpr_block, warnings: translated.out.warnings.clone() })
+    Ok(Lowered { program, spirv, recipe: rows, resources: kinds, warnings: translated.out.warnings.clone() })
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -711,10 +722,6 @@ pub(crate) struct Census {
     pub items: u64,
     /// SPIR-V, layout and recipe all made.
     pub lowered: u64,
-    /// Of the lowered: the SGPR block's lowering (`plan::lower_stage`) also made.
-    pub sgpr_block: u64,
-    /// Of the lowered: the SGPR block's refusal names.
-    pub sgpr_refused: BTreeMap<String, u64>,
     pub refused: BTreeMap<String, u64>,
     /// One example of each refusal's detail.
     pub examples: BTreeMap<String, String>,
@@ -727,12 +734,8 @@ impl Census {
     pub(crate) fn note(&mut self, outcome: &Result<Lowered, Refusal>) {
         self.items += 1;
         match outcome {
-            Ok(lowered) => {
+            Ok(_) => {
                 self.lowered += 1;
-                match &lowered.sgpr_block {
-                    Ok(_) => self.sgpr_block += 1,
-                    Err(refusal) => *self.sgpr_refused.entry(refusal.name.clone()).or_default() += 1,
-                }
             }
             Err(refusal) => {
                 *self.refused.entry(refusal.name.clone()).or_default() += 1;
@@ -748,15 +751,12 @@ impl Census {
 
     pub(crate) fn rows(&self, label: &str) -> Vec<String> {
         let mut rows = vec![format!(
-            "COMPUTE CENSUS {label} items={} lowered={} sgpr_block_lowered={} refused={}",
-            self.items, self.lowered, self.sgpr_block, self.items - self.lowered
+            "COMPUTE CENSUS {label} items={} lowered={} refused={}",
+            self.items, self.lowered, self.items - self.lowered
         )];
         for (name, count) in &self.refused {
             rows.push(format!("COMPUTE CENSUS {label} refused name={name} count={count} example=[{}]",
                 self.examples.get(name).map_or("", String::as_str)));
-        }
-        for (name, count) in &self.sgpr_refused {
-            rows.push(format!("COMPUTE CENSUS {label} lowered_but_sgpr_block_refused name={name} count={count}"));
         }
         let mut details: Vec<_> = self.details.iter().collect();
         details.sort_by(|a, b| b.1.cmp(a.1));
@@ -908,7 +908,7 @@ impl ComputeSlotSource for ComputeIndex {
             let spec = facts.resources.get(res as usize).copied().ok_or("compute_slot_without_spec")?;
             Ok(ResSlot { res, binding, spec, unsupported })
         }).collect::<Result<Vec<_>, &'static str>>()?;
-        Ok(ComputeSlots { sgpr: *sgpr, res, watchdog: facts.watchdog })
+        Ok(ComputeSlots { sgpr: *sgpr, res, watchdog: facts.watchdog, bindings: facts.layout.len() as u32 })
     }
 }
 
@@ -1057,6 +1057,7 @@ pub(crate) fn read_shapes(input: &Path) -> Result<Vec<ComputeShape>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::gpu::native_frame::compute::{num_class, refusal as consumer};
     use rdna::translate::{ImageDim, NumClass};
 
     /// A compute header: 0x1e fixed bytes (stage 0, no CX pairs, `pairs` SH pairs), then the SH pairs.
@@ -1158,11 +1159,8 @@ mod tests {
         let spec = program.cs.key_spec().unwrap();
         assert_eq!((spec.stage, spec.sgpr_ubo, spec.sgpr_pc, spec.code_base, spec.cs_local_size), (Stage::Compute, 1, None, 0, [64, 1, 1]));
         assert!(spec.wave64 && !spec.batched && !spec.addresses && !spec.per_lane && !spec.sg_waves);
-        // The recipe validates against the saved layout and write bits, and the SGPR block lowers.
+        // The recipe validates against the saved layout and write bits.
         recipe::validate(&lowered.recipe, &spec, &program.cs, &program.recipe_bindings()).unwrap();
-        let block = lowered.sgpr_block.as_ref().ok().unwrap();
-        assert!(block.iface.is_uniform());
-        assert_eq!(block.user_count, 2);
         assert!(lowered.resources.is_empty());
         // The module is what the store hashes.
         assert_eq!(program.cs.spirv_hash, super::super::words_hash(&lowered.spirv));
@@ -1454,6 +1452,7 @@ mod tests {
         let seam: &dyn ComputeSlotSource = &index;
         let slots = seam.slots(&id).unwrap();
         assert_eq!(slots.watchdog, lowered.program.watchdog);
+        assert_eq!(slots.bindings as usize, lowered.program.bindings.len(), "the whole layout, the watchdog's included");
         assert!(slots.watchdog.is_some(), "the loop program has a watchdog binding");
         assert_eq!(slots.res.iter().map(|r| (r.res, r.spec, r.unsupported)).collect::<Vec<_>>(),
             vec![(0, buffer(20, 4), None), (1, buffer(20, 4), None)]);
@@ -1626,5 +1625,105 @@ mod tests {
         for row in census.rows("capture_folders") {
             println!("{row}");
         }
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // The resource-spec rule of the build and of the dispatch check (lane H)
+    // ---------------------------------------------------------------------------------------
+
+    /// A T# with TYPE `ty`, `layers` layers and format 0.
+    fn tsharp(ty: u32, layers: u32) -> Tsharp {
+        Tsharp::decode(&[0x1000, 0, 0, ty << 28, layers - 1, 0, 0, 0])
+    }
+
+    fn image(dim: ImageDim) -> ResSpec {
+        ResSpec::Image { dim, class: NumClass::Float, depth: false }
+    }
+
+    #[test]
+    fn an_image_spec_is_the_dimension_of_the_t_sharp_type_and_never_the_runtime_pair() {
+        assert_eq!(image_spec(&tsharp(9, 1)), Ok(image(ImageDim::D2)));
+        assert_eq!(image_spec(&tsharp(10, 1)), Ok(image(ImageDim::D3)));
+        assert_eq!(image_spec(&tsharp(13, 4)), Ok(image(ImageDim::D2Array)));
+        assert_eq!(image_spec(&tsharp(11, 7)), Ok(image(ImageDim::CubeArray)));
+        assert_eq!(image_spec(&tsharp(11, 6)), Ok(image(ImageDim::Cube)));
+        // A TYPE that names no dimension refuses by name.
+        assert_eq!(image_spec(&tsharp(0, 1)), Err(consumer::IMAGE_TYPE_UNKNOWN));
+        for ty in 0..16 {
+            assert_ne!(image_spec(&tsharp(ty, 1)), Ok(image(ImageDim::D3OrD2)), "type {ty}");
+        }
+        // The class is the format's number kind, and the view is not a depth view.
+        let t = Tsharp::decode(&[0x1000, 0, 0, 9 << 28, 0, 0, 0, 0]);
+        assert_eq!(image_spec(&t), Ok(ResSpec::Image { dim: ImageDim::D2, class: num_class(t.format), depth: false }));
+    }
+
+    #[test]
+    fn a_buffer_spec_is_zero_for_a_raw_buffer_and_the_v_sharps_format_for_a_formatted_one() {
+        // A V# of 32_32_32_32_UINT with the identity swizzle (the saved frame's fill kernel).
+        let v = Vsharp::decode(&[0xf667_0000, 0x0010_0010, 0x0000_0800, 0x0004_bfac]);
+        assert_eq!((v.format, v.dst_sel), (75, 0xFAC));
+        assert_eq!(buffer_spec(false, &v), buffer(0, 0));
+        assert_eq!(buffer_spec(true, &v), buffer(75, 0xFAC));
+        assert_eq!(default_resource(&rdna::analysis::Resource { kind: ResKind::Buffer, dwords: Vec::new(), written: false, read: true, formatted: false, atomic: false, table: None, extent: None }), Some(buffer(0, 0)));
+    }
+
+    #[test]
+    fn the_resources_a_dispatch_resolved_become_specs_by_the_plan_of_the_program() {
+        let cap = ComputeCapture::new(object_header(0x8, [1, 1, 1]), &STORE_CODE, 0x1).unwrap();
+        let v = Vsharp::decode(&[0xf667_0000, 0x0010_0010, 0x0000_0800, 0x0004_bfac]);
+        // One buffer the program stores to raw: (0, 0), whatever the V# says.
+        assert_eq!(resource_specs(&cap, &[Resolved::Buffer(v)]), Ok(vec![buffer(0, 0)]));
+        // Another count, or another kind than the plan's: refused by name.
+        assert_eq!(resource_specs(&cap, &[]).err().map(|r| r.name), Some(refusal::RESOURCE_PLAN_DIFFERS.to_string()));
+        assert_eq!(resource_specs(&cap, &[Resolved::Sampler([0; 4])]).err().map(|r| r.name), Some(refusal::RESOURCE_PLAN_DIFFERS.to_string()));
+    }
+
+    /// The header of the title's 127-word program (shader object 0x...; RSRC2 0xb84, 8x8x1).
+    fn title_header() -> Vec<u8> {
+        let mut bytes = vec![0x30, 0x01, 0, 0, 0x50, 0x03, 0, 0, 0, 0, 0, 0, 0x0e, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x30, 0, 0, 0, 0x0a, 0];
+        for (reg, value) in [(0x20c, 0), (0x20d, 0), (0x22a, 0x2800_0320), (0x22a, 0xd2fe_41ca), (0x212, 0x402c_0145), (0x213, 0xb84), (0x228, 0),
+            (0x207, 8), (0x208, 8), (0x209, 1)] {
+            bytes.extend_from_slice(&u32::to_le_bytes(reg));
+            bytes.extend_from_slice(&u32::to_le_bytes(value));
+        }
+        bytes
+    }
+
+    /// The title program 85a29fc888af97de (code hash 645f9da569b6ccbe), the words of the game's shader object.
+    const TITLE_CODE: [u32; 127] = [
+        0xbfa00003, 0xd746000c, 0x04010602, 0xd746000d, 0x04050603, 0xf4040080, 0xfa000008, 0xbf8cc07f,
+        0xf4100201, 0xfa0000c0, 0xf40c0601, 0xfa000070, 0x7e000204, 0xbf8cc07f, 0xf0000108, 0x0004080c,
+        0xf4040181, 0xfa0000b0, 0xbf8cc07f, 0x101c0cf9, 0x868606f0, 0x7e1e4ef9, 0x00a60618, 0xf0000f12,
+        0x0002000c, 0x0000000d, 0x062034f9, 0x86860619, 0x7e080280, 0x7e0a0280, 0x7e0c0280, 0x7e0e02f2,
+        0xbea0047e, 0xf4001a81, 0xfa0000b8, 0xf40c0901, 0xfa000100, 0xbf8c3f71, 0xd5410008, 0x0076101c,
+        0x7e104f08, 0x1010101e, 0xd5410008, 0x007e10ff, 0x3f317218, 0x7e104508, 0xd5570008, 0x020210ff,
+        0x428e0000, 0x7e220f08, 0x7e100204, 0x7da62204, 0xbf880037, 0x7e240204, 0x81048104, 0xbf8cc07f,
+        0xd5418013, 0x81aa2007, 0x7e280c04, 0xf0000f12, 0x0002080c, 0x0000120d, 0x10281ef9, 0x06160614,
+        0x7e284b14, 0xd5410015, 0x006a2819, 0x08282115, 0x7e200315, 0xbf8c3f70, 0xd5410015, 0x04022708,
+        0xd5410017, 0x040a270a, 0xd5410016, 0x04062709, 0x10002708, 0x10022709, 0x1004270a, 0xd541000a,
+        0x040e270b, 0x10102f0e, 0x10122d0e, 0x1006270b, 0x1016150e, 0x4226150e, 0x3727c5ac, 0x10142b0e,
+        0x1016290b, 0x7e265513, 0x102816ff, 0xbfb8aa3b, 0x10162707, 0x7e264b14, 0xd51f000a, 0x2002270a,
+        0xd51f0008, 0x20022708, 0xd51f0009, 0x20022709, 0x100e0f13, 0x3e08170a, 0x3e0c1708, 0x3e0a1709,
+        0xf0200f12, 0x0009040c, 0x0000120d, 0xbf82ffc6, 0xbf8cc07f, 0xf4041a80, 0xfa000000, 0xbf8cc07f,
+        0xf4001ab5, 0xfa000310, 0xbf8cc07f, 0xbf0d886a, 0xbefe0420, 0xbf840008, 0x7da810ff, 0x00000048,
+        0xbf880005, 0xf0200f12, 0x0009040c, 0x0000080d, 0x4a101081, 0xbf82fff8, 0xbf810000,
+    ];
+
+    #[test]
+    fn the_title_program_lowered_by_the_t_sharp_types_has_one_binding_per_resource() {
+        let cap = ComputeCapture::new(title_header(), &TITLE_CODE, 1).unwrap();
+        assert_eq!(cap.code_hash, 0x645f_9da5_69b6_ccbe);
+        // As built before: the second resource a 2D-or-3D pair, which the translator gives two bindings.
+        let old = lower(&cap, true, Some(&[image(ImageDim::D2), image(ImageDim::D3OrD2), image(ImageDim::D3)])).ok().unwrap();
+        assert_eq!(recipe::binding_rows(&old.recipe).len(), 4, "one more binding than resources");
+        // By the T# types (a 2D, a 3D and a written 3D): one binding for each of the three resources.
+        let new = lower(&cap, true, Some(&[image(ImageDim::D2), image(ImageDim::D3), image(ImageDim::D3)])).ok().unwrap();
+        assert_eq!(new.resources.len(), 3);
+        assert_eq!(recipe::binding_rows(&new.recipe).len(), 3);
+        // The layout: the SGPR block, the three resources and the loop watchdog.
+        assert_eq!(new.program.bindings.len(), 5);
+        assert!(new.program.watchdog.is_some());
+        assert_eq!(new.program.recipe_bindings().len(), 4);
+        assert_ne!(old.program.id(), new.program.id());
     }
 }

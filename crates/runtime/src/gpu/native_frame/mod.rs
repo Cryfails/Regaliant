@@ -28,6 +28,7 @@ pub mod file_host;
 pub mod fillproof;
 pub mod images;
 pub mod issue;
+pub mod metaclear;
 pub(crate) mod offscreen;
 pub mod reader;
 pub mod regs;

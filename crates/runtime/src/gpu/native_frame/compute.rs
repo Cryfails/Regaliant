@@ -73,6 +73,11 @@ pub mod refusal {
     pub const PACKET_SHORT: &str = "dispatch_packet_short";
     pub const PREDICATION_UNPROVEN: &str = "predication_unproven";
     pub const STORE_MISS: &str = "store_miss";
+    /// More than one stored program of one id matches the dispatch's own resource specs (`ComputeStore::compute_for`).
+    pub const STORE_SPEC_AMBIGUOUS: &str = "store_resource_spec_ambiguous";
+    /// The id has stored programs but the dispatch's own resource specs match none of them: the store holds no
+    /// translation for those specs.
+    pub const STORE_SPEC_UNMATCHED: &str = "store_resource_spec_unmatched";
     pub const INITIATOR_BITS_UNKNOWN: &str = "initiator_bits_unknown";
     pub const PARTIAL_GROUP: &str = "partial_group";
     pub const REGS_DIFFER_HEADER: &str = "cs_regs_differ_header";
@@ -604,7 +609,20 @@ pub struct CsProgram {
 /// Contracts section 5, `ShaderStore::compute`. Lookup only: nothing compiles in a frame.
 pub trait ComputeStore: Send + Sync {
     fn compute(&self, id: &ComputeId) -> Result<CsProgram, &'static str>;
+
+    /// `compute`, choosing among several stored programs of one id by the dispatch's own resource specs. The default
+    /// ignores them. A store that holds one id under several resource specs overrides it: exactly one match, else a
+    /// named refusal (`STORE_SPEC_UNMATCHED`, `STORE_SPEC_AMBIGUOUS`).
+    fn compute_for(&self, id: &ComputeId, specs: &DispatchSpecs) -> Result<CsProgram, &'static str> {
+        let _ = specs;
+        self.compute(id)
+    }
 }
+
+/// The resource specs a dispatch's own descriptors give, by the plan's resource index: `Some` for a buffer and an
+/// image (by `buffer_spec` and `image_spec`, the rule the store builds its programs' resource facts by), `None` for
+/// a global and a sampler.
+pub type DispatchSpecs = [Option<ResSpec>];
 
 /// The native store has no compute form yet (lane F, after g181 merges): every lookup misses.
 pub struct NoComputeStore;
@@ -864,6 +882,12 @@ pub struct ComputeSlots {
 /// Lane F's side of the lookup: `slots` of the program `compute` returned for `id`.
 pub trait ComputeSlotSource: Send + Sync {
     fn slots(&self, id: &ComputeId) -> Result<ComputeSlots, &'static str>;
+
+    /// `slots` of the program `ComputeStore::compute_for` returned for `id` and `specs`. The default ignores them.
+    fn slots_for(&self, id: &ComputeId, specs: &DispatchSpecs) -> Result<ComputeSlots, &'static str> {
+        let _ = specs;
+        self.slots(id)
+    }
 }
 
 /// One descriptor of a dispatch's push set.
@@ -1249,17 +1273,55 @@ impl SeamCompute {
         Ok(BufRef { buffer, offset: n * WATCHDOG_SLOT_BYTES, len: WATCHDOG_RANGE })
     }
 
+    /// The resource specs the dispatch's own descriptors give, by the plan's resource index (`DispatchSpecs`): the rule
+    /// the loop in `run` checks each Buffer and Image against the stored program's. Reads descriptor words only; records
+    /// nothing. The user data is the dispatch's own, its user-SGPR count from the dispatch's own RSRC2.
+    fn dispatch_specs(&mut self, arena: &dyn Arena, regs: &Regs, program: u64) -> Result<Vec<Option<ResSpec>>, Why> {
+        let user_sgprs = (regs.get(Space::Sh, REG_RSRC2) >> 1) & 0x1F;
+        if user_sgprs > MAX_USER_SGPRS {
+            return Err(Why::new(refusal::USER_SGPR_OVER_16));
+        }
+        let code_base = program_address(regs);
+        let plan = self.plan(arena, program, code_base, user_sgprs)?;
+        let user: Vec<u32> = (0..user_sgprs).map(|i| regs.get(Space::Sh, REG_USER_DATA + i)).collect();
+        let guest = Guest { arena, written: &self.written };
+        plan.resources.iter().map(|res| {
+            if !matches!(res.kind, ResKind::Buffer | ResKind::Image) {
+                return Ok(None);
+            }
+            let mut w = [0u32; 8];
+            for (k, p) in res.dwords.iter().take(8).enumerate() {
+                w[k] = guest.prov(p, &user, code_base)?;
+            }
+            if res.kind == ResKind::Buffer {
+                return Ok(Some(buffer_spec(res.formatted, &Vsharp::decode(&w))));
+            }
+            let t = Tsharp::decode(&w);
+            image_spec(&t).map(Some).map_err(|n| Why::named(refusal::SPEC_DIFFERS, n, t.base))
+        }).collect()
+    }
+
     fn run(&mut self, at: &At, d: &DispatchPacket, program: u64, regs: &Regs, cx: &mut Ctx<'_>, notes: &mut Vec<Hole>) -> Result<(), Why> {
         if d.predicated {
             return Err(Why::new(refusal::PREDICATION_UNPROVEN));
         }
         let cs = NonZeroU64::new(program).ok_or(Why::new(refusal::PGM_EMPTY))?;
         let id = ComputeId { cs, spec: ComputeSpec { wave64: d.initiator & INITIATOR_W32 == 0 } };
-        let prog = cx.shaders.compute(&id).map_err(|name| match name {
-            // A store with no program for it: the store input's own refusal of this dispatch, when it recorded one.
+        // One id under several stored programs of different resource facts (`STORE_SPEC_AMBIGUOUS`): the store's lookup
+        // chooses by the dispatch's own descriptors, by the equality the loop below checks again against what it chose.
+        // A store with no program for it (`STORE_MISS`) is the store input's own refusal of this dispatch, when it recorded one.
+        let missed = |cx: &Ctx<'_>, name: &'static str| match name {
             refusal::STORE_MISS => Why::new(cx.shaders.compute_refusal(at.packet).unwrap_or(name)),
             _ => Why::new(name),
-        })?;
+        };
+        let (prog, specs) = match cx.shaders.compute(&id) {
+            Ok(p) => (p, None),
+            Err(refusal::STORE_SPEC_AMBIGUOUS) => {
+                let specs = self.dispatch_specs(cx.io.arena, regs, program)?;
+                (cx.shaders.compute_for(&id, &specs).map_err(|n| missed(cx, n))?, Some(specs))
+            }
+            Err(n) => return Err(missed(cx, n)),
+        };
         let unknown = d.initiator & !INITIATOR_KNOWN;
         if unknown != 0 {
             return Err(Why { detail: Some(unknown), ..Why::new(refusal::INITIATOR_BITS_UNKNOWN) });
@@ -1350,7 +1412,10 @@ impl SeamCompute {
             }
             return Err(Why::new(refusal::PLAN_DIFFERS_STORE));
         }
-        let slots = self.slots.slots(&id).map_err(Why::new)?;
+        let slots = match &specs {
+            Some(s) => self.slots.slots_for(&id, s),
+            None => self.slots.slots(&id),
+        }.map_err(Why::new)?;
         let block_dwords = tr::sgpr_data_dwords(&plan);
         if block_dwords > SGPR_BLOCK_MAX {
             return Err(Why::new(refusal::SGPR_BLOCK_TOO_LARGE));

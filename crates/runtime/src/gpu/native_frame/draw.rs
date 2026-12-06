@@ -13,8 +13,15 @@
 //!    the descriptors and the SGPR data block, and records the draw.
 //!
 //! Strict: a draw this lane cannot prove is skipped and named (`Verdict::Skip(name)` and a hole with the draw's
-//! address and screen area), never drawn with a guessed value. Only DRAW_INDEX_AUTO is drawn; the other forms refuse
-//! by name.
+//! address and screen area), never drawn with a guessed value. Drawn forms: DRAW_INDEX_AUTO, DRAW_INDEX_OFFSET_2
+//! (16 and 32-bit indices from the arena), DRAW_INDEX_INDIRECT, DRAW_INDEX_INDIRECT_MULTI and DRAW_INDIRECT (straight
+//! from the arena with `vkCmdDrawIndexedIndirect` and `vkCmdDrawIndirect`: the argument records are never read on the
+//! CPU, except the base vertex and start instance words while no recorded command wrote them). The other forms
+//! (DRAW_INDEX_2, DRAW_INDEX_MULTI_AUTO, DRAW_INDIRECT_MULTI) refuse by name.
+//!
+//! An indirect draw reads memory the walk's skipped commands may have written (the culls and copies write the argument
+//! records and the culled index buffers): the walk's [`Unrun`](super::issue::seam::Unrun) book says whether any
+//! skipped command may have; if so the draw refuses by name (`indirect_args_unrun_writer`, `index_unrun_writer`).
 //!
 //! The Vulkan calls sit behind [`DrawDevice`], the stage preparation behind [`Stages`]: tests drive the lane with
 //! fakes of both and of the seam's traits. [`VkDraw`] and [`OldStages`] are the real ones.
@@ -34,7 +41,7 @@
 #![allow(dead_code)]
 
 use super::compute::{At, BindKind, GuestRange, Verdict};
-use super::issue::seam::{Area, BufRef, Ctx, DrawConsumer, GfxStage, GraphicsKey, GraphicsProgram, Hole, Surface, Use};
+use super::issue::seam::{Area, BufRef, Ctx, DrawConsumer, GfxStage, GraphicsKey, GraphicsProgram, Hole, Surface, Use, hole};
 use super::reader::CommandCtx;
 use super::regs::{Regs, Space};
 use super::targets::{self, ColorSelect, PassViews, Targets};
@@ -75,6 +82,66 @@ pub mod refusal {
     pub const IMAGE_TABLE: &str = "image_table_unsupported";
     pub const TEXTURE_IS_TARGET: &str = "texture_is_target";
     pub const SGPR_RING_FULL: &str = "sgpr_ring_full";
+    /// The draw initiator is not the plain form measured on the saved frames (0 indexed, 2 auto index).
+    pub const DRAW_INITIATOR: &str = "draw_initiator_unsupported";
+    /// VGT_INDEX_TYPE is not 16 or 32 bits.
+    pub const INDEX_TYPE_UNSUPPORTED: &str = "index_type_unsupported";
+    pub const INDEX_BASE_MISALIGNED: &str = "index_base_misaligned";
+    /// DRAW_INDEX_OFFSET_2: offset + count past the packet's max size.
+    pub const INDEX_PAST_MAX_SIZE: &str = "index_past_max_size";
+    /// VGT_INDX_OFFSET is not 0.
+    pub const INDEX_OFFSET_UNSUPPORTED: &str = "index_offset_unsupported";
+    /// Primitive restart on a strip or fan with a reset index that is not all ones of the index width.
+    pub const RESTART_INDEX_UNSUPPORTED: &str = "restart_index_unsupported";
+    /// An indirect packet names an SGPR for the base vertex, start index or start instance.
+    pub const INDIRECT_SGPR_LOCS: &str = "indirect_sgpr_locs";
+    pub const MULTI_COUNT_INDIRECT: &str = "multi_count_indirect";
+    pub const MULTI_DRAW_INDEX: &str = "multi_draw_index";
+    pub const MULTI_USE_VGPRS: &str = "multi_use_vgprs";
+    pub const MULTI_DRAW_INDIRECT_UNAVAILABLE: &str = "multi_draw_indirect_unavailable";
+    pub const MULTI_STRIDE: &str = "multi_stride";
+    /// The device was not brought up with `drawIndirectFirstInstance`: records with a start instance are invalid.
+    pub const INDIRECT_FIRST_INSTANCE_UNAVAILABLE: &str = "indirect_first_instance_unavailable";
+    /// An indirect argument range is not 4-byte aligned on the device.
+    pub const INDIRECT_ARGS_MISALIGNED: &str = "indirect_args_misaligned";
+    /// The vertex stage's header names no readable start-instance slot decision.
+    pub const INSTANCE_SLOT_UNREAD: &str = "instance_slot_unread";
+    /// The vertex stage takes the start instance from a user SGPR: the saved store has no base-instance form yet.
+    pub const STORE_BASE_INSTANCE_FORM: &str = "store_base_instance_form";
+    /// A skipped command may have written the argument records.
+    pub const INDIRECT_ARGS_UNRUN_WRITER: &str = "indirect_args_unrun_writer";
+    /// A skipped command may have written the index buffer an indirect draw reads.
+    pub const INDEX_UNRUN_WRITER: &str = "index_unrun_writer";
+    /// A readable argument record has a nonzero base vertex (indexed) or start vertex.
+    pub const INDIRECT_BASE_VERTEX: &str = "indirect_base_vertex";
+    /// A readable argument record has a start instance and the vertex stage has no slot for it.
+    pub const INDIRECT_START_INSTANCE: &str = "indirect_start_instance";
+    /// Drawn, but the base vertex words are GPU-written: not proven zero (a hole named with the draw).
+    pub const INDIRECT_BASE_VERTEX_UNREAD: &str = "indirect_base_vertex_unread";
+    /// Drawn, but the start instance words are GPU-written: not proven zero (a hole named with the draw).
+    pub const INDIRECT_START_INSTANCE_UNREAD: &str = "indirect_start_instance_unread";
+}
+
+/// A save hole kind (meta.txt) as a refusal name: the GPU-written contents are `read_before_write` (as the image
+/// store names them), the others keep the save's own name.
+fn save_kind_name(kind: &str) -> &'static str {
+    use std::sync::{Mutex, OnceLock};
+    match kind {
+        "gpu_image_contents" | "target_contents" => hole::READ_BEFORE_WRITE,
+        other => {
+            // A handful of kinds exist (save.rs): each is leaked once.
+            static NAMES: OnceLock<Mutex<Vec<&'static str>>> = OnceLock::new();
+            let mut names = NAMES.get_or_init(Default::default).lock().unwrap();
+            match names.iter().find(|n| **n == other) {
+                Some(n) => n,
+                None => {
+                    let n: &'static str = Box::leak(other.to_string().into_boxed_str());
+                    names.push(n);
+                    n
+                }
+            }
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -128,10 +195,66 @@ impl StageIo {
     }
 }
 
+/// Where the vertex stage takes the start instance of an indirect draw, as its shader header says.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Instance {
+    /// The header could not be found or read, or is not a vertex stage's: not proven.
+    Unread,
+    /// The header's draw modifier names no start-instance slot: the stage does not read one.
+    NoSlot,
+    /// The stage reads the start instance from this user SGPR slot (SGPR 8 + slot; the CP writes START_INST_LOC there).
+    Slot(u8),
+}
+
+impl StageIo {
+    /// Whether the stage stores to any resource it binds.
+    pub fn writes_any(&self) -> bool {
+        self.written.iter().any(|w| *w)
+    }
+}
+
 /// The two stages of a draw.
 pub struct StagePair {
     pub vertex: StageIo,
     pub pixel: Option<StageIo>,
+    /// The vertex stage's start-instance slot (only an indirect draw needs it).
+    pub instance: Instance,
+}
+
+impl StagePair {
+    /// Whether a draw of these stages may write a buffer (a stage stores to a resource).
+    pub fn writes_any(&self) -> bool {
+        self.vertex.writes_any() || self.pixel.as_ref().is_some_and(StageIo::writes_any)
+    }
+}
+
+/// The start-instance slot a vertex shader header names: the draw modifier of its specials (as the title's decoder
+/// reads it: `store_id.rs` `RegisteredStage::read`). `rd32` reads the process's mapped guest memory. The specials
+/// pointer is an absolute address in the saved frame (the header was relocated before the save) or an offset from the
+/// pointer's own address in a freshly registered one.
+pub(super) fn instance_of_header(h: u64, kind: u8, rd32: &dyn Fn(u64) -> Option<u32>) -> Instance {
+    let rd64 = |a: u64| Some(rd32(a)? as u64 | (rd32(a + 4)? as u64) << 32);
+    if kind != 2 {
+        return Instance::Unread;
+    }
+    let (Some(header_size), Some(w58)) = (rd32(h + 0x40), rd32(h + 0x58)) else { return Instance::Unread };
+    // The specials are 0x30 bytes (header +0x58); a header of another shape is not decoded.
+    if w58 & 0xFFFF != 0x30 || !(0x60..=64 * 1024).contains(&header_size) {
+        return Instance::Unread;
+    }
+    let Some(off) = rd64(h + 0x28) else { return Instance::Unread };
+    if off == 0 {
+        return Instance::Unread;
+    }
+    let sp = if off >= h { off } else { h + 0x28 + off };
+    if sp < h + 0x60 || sp + 0x30 > h + header_size as u64 {
+        return Instance::Unread;
+    }
+    if rd32(sp + 8) != Some(0x2d5) {
+        return Instance::Unread;
+    }
+    let Some(modifier) = rd64(sp + 0x18) else { return Instance::Unread };
+    if modifier & 0x14 == 4 { Instance::Slot(((modifier >> 19) & 31) as u8) } else { Instance::NoSlot }
 }
 
 /// Where a draw's stages come from.
@@ -155,8 +278,9 @@ impl RegRead for RegView<'_> {
 pub struct OldStages {
     /// The text of the last failure (the refusal name stays `stage_prepare_failed`).
     pub last_error: Option<String>,
-    /// Stage addresses whose shader object was registered (see `register`).
-    registered: std::collections::HashSet<u64>,
+    /// Stage addresses whose shader object was registered (see `register`), with the start-instance slot of the
+    /// header found next to the code.
+    registered: std::collections::HashMap<u64, Instance>,
 }
 
 impl OldStages {
@@ -164,17 +288,24 @@ impl OldStages {
     /// store input's walk did (`census::locate_header`): the program's size is then the registered one, which is
     /// what the stage's code hash covers (and so what the store's `GraphicsKey` holds). A stage without a header
     /// next to its code (the eboot's) stays unregistered.
-    fn register(&mut self, addr: u64) {
-        if addr != 0 && self.registered.insert(addr) {
-            let _ = super::census::locate_header(addr);
+    fn register(&mut self, addr: u64) -> Instance {
+        if addr == 0 {
+            return Instance::Unread;
         }
+        *self.registered.entry(addr).or_insert_with(|| match super::census::locate_header(addr) {
+            Some((h, kind, _)) => {
+                let rd = |a: u64| -> Option<u32> { crate::mem::readable(a, 4).then(|| unsafe { std::ptr::read_unaligned(a as *const u32) }) };
+                instance_of_header(h, kind, &rd)
+            }
+            None => Instance::Unread,
+        })
     }
 }
 
 impl Stages for OldStages {
     fn prepare(&mut self, regs: &Regs) -> Result<StagePair, &'static str> {
         let view = RegView(regs);
-        self.register(shaders::ngg_addr_of(&view));
+        let instance = self.register(shaders::ngg_addr_of(&view));
         self.register(shaders::ps_addr_of(&view));
         let mut fail = |e: String| {
             self.last_error = Some(e);
@@ -182,7 +313,7 @@ impl Stages for OldStages {
         };
         let vs = shaders::prepare_ngg(&view).map_err(&mut fail)?;
         let ps = if shaders::ps_addr_of(&view) != 0 { Some(shaders::prepare_ps(&view).map_err(&mut fail)?) } else { None };
-        Ok(StagePair { vertex: StageIo::of(&vs), pixel: ps.as_ref().map(StageIo::of) })
+        Ok(StagePair { vertex: StageIo::of(&vs), pixel: ps.as_ref().map(StageIo::of), instance })
     }
 }
 
@@ -214,6 +345,14 @@ pub trait DrawDevice {
     /// The 8-byte SGPR push range: the dword offsets of the vertex and the pixel stage's data.
     fn push_sgpr_bases(&mut self, cb: vk::CommandBuffer, layout: vk::PipelineLayout, bases: [u32; 2]);
     fn draw(&mut self, cb: vk::CommandBuffer, vertices: u32);
+    /// Binds the index buffer: `offset` bytes into `buffer`, indices of type `ty`.
+    fn bind_index(&mut self, cb: vk::CommandBuffer, buffer: vk::Buffer, offset: u64, ty: vk::IndexType);
+    /// `count` indices from the bound index buffer's start, one instance (no first index, vertex offset or instance).
+    fn draw_indexed(&mut self, cb: vk::CommandBuffer, count: u32);
+    /// `count` records of 20 bytes `stride` apart from `buffer` at `offset`.
+    fn draw_indexed_indirect(&mut self, cb: vk::CommandBuffer, buffer: vk::Buffer, offset: u64, count: u32, stride: u32);
+    /// `count` records of 16 bytes `stride` apart from `buffer` at `offset`.
+    fn draw_indirect(&mut self, cb: vk::CommandBuffer, buffer: vk::Buffer, offset: u64, count: u32, stride: u32);
 }
 
 /// Bytes of the SGPR data ring: a draw's stages take a few KiB each.
@@ -337,6 +476,22 @@ impl DrawDevice for VkDraw {
     fn draw(&mut self, cb: vk::CommandBuffer, vertices: u32) {
         unsafe { crate::gpu::vk::ctx().device.cmd_draw(cb, vertices, 1, 0, 0) };
     }
+
+    fn bind_index(&mut self, cb: vk::CommandBuffer, buffer: vk::Buffer, offset: u64, ty: vk::IndexType) {
+        unsafe { crate::gpu::vk::ctx().device.cmd_bind_index_buffer(cb, buffer, offset, ty) };
+    }
+
+    fn draw_indexed(&mut self, cb: vk::CommandBuffer, count: u32) {
+        unsafe { crate::gpu::vk::ctx().device.cmd_draw_indexed(cb, count, 1, 0, 0, 0) };
+    }
+
+    fn draw_indexed_indirect(&mut self, cb: vk::CommandBuffer, buffer: vk::Buffer, offset: u64, count: u32, stride: u32) {
+        unsafe { crate::gpu::vk::ctx().device.cmd_draw_indexed_indirect(cb, buffer, offset, count, stride) };
+    }
+
+    fn draw_indirect(&mut self, cb: vk::CommandBuffer, buffer: vk::Buffer, offset: u64, count: u32, stride: u32) {
+        unsafe { crate::gpu::vk::ctx().device.cmd_draw_indirect(cb, buffer, offset, count, stride) };
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -346,7 +501,7 @@ impl DrawDevice for VkDraw {
 /// The pipeline state of a draw: the native part's `State` over the registers (`from_facts`), the blend of each
 /// written slot, and the seven fields a register file proves. A value Vulkan or the old core's pipeline cannot
 /// express is a named refusal.
-pub(in crate::gpu) fn state_of(regs: &Regs, t: &Targets, facts: &DsFacts, sel: ColorSelect) -> Result<EmitState, &'static str> {
+pub(in crate::gpu) fn state_of(regs: &Regs, t: &Targets, facts: &DsFacts, sel: ColorSelect, indexed: bool) -> Result<EmitState, &'static str> {
     use targets::ctx;
     let area = t.area().ok_or(targets::refusal::NO_TARGET)?;
     let clip = ctx(regs, 0x28810);
@@ -356,7 +511,8 @@ pub(in crate::gpu) fn state_of(regs: &Regs, t: &Targets, facts: &DsFacts, sel: C
         return Err(refusal::RECT_LIST);
     }
     let console = [0x2843C, 0x28440, 0x28444, 0x28448, 0x2844C, 0x28450].map(|a| ctx(regs, a));
-    let (viewport, approximated) = viewport_of(ctx(regs, 0x2840C), console, area);
+    // PA_CL_VTE_CNTL (0x28818); 0x2840C is the primitive restart index.
+    let (viewport, approximated) = viewport_of(ctx(regs, 0x28818), console, area);
     if approximated {
         return Err(refusal::VIEWPORT_TRANSFORM_OFF);
     }
@@ -381,7 +537,7 @@ pub(in crate::gpu) fn state_of(regs: &Regs, t: &Targets, facts: &DsFacts, sel: C
         mode,
         rect,
         prim,
-        indexed: false,
+        indexed,
         restart_word: ctx(regs, 0x28A94),
         dctl: ctx(regs, 0x28800),
         sctl: ctx(regs, 0x2842C),
@@ -538,6 +694,10 @@ fn check_program(program: &GraphicsProgram, stage: GfxStage, items: &[Item]) -> 
 enum UseKey {
     Texture([u32; 8]),
     Buffer { base: u64, len: u64, write: bool },
+    /// An index range the draw fetches from (a read).
+    Index { base: u64, len: u64 },
+    /// An indirect draw's argument records (an indirect-command read).
+    Args { base: u64, len: u64 },
 }
 
 /// One open rendering instance and what its draws have declared and resolved.
@@ -550,6 +710,8 @@ struct Group {
     samplers: Vec<([u32; 4], vk::Sampler)>,
     buffers: Vec<((u64, u64), BufRef)>,
     declared: Vec<UseKey>,
+    /// The index buffer bound inside this instance: (buffer, offset, type).
+    index: Option<(vk::Buffer, u64, vk::IndexType)>,
 }
 
 /// The draw consumer.
@@ -566,11 +728,14 @@ struct Skip {
     name: &'static str,
     detail: Option<u32>,
     area: Option<Area>,
+    /// The skipped draw may have written memory (its stages were not prepared, or a stage stores to a resource): the
+    /// walk's [`Unrun`](super::issue::seam::Unrun) book notes it.
+    may_write: bool,
 }
 
 impl Skip {
     fn of(name: &'static str) -> Skip {
-        Skip { name, detail: None, area: None }
+        Skip { name, detail: None, area: None, may_write: true }
     }
 }
 
@@ -578,6 +743,111 @@ impl From<&'static str> for Skip {
     fn from(name: &'static str) -> Skip {
         Skip::of(name)
     }
+}
+
+/// What a draw that went through names beside its verdict: holes for what it drew without proof.
+#[derive(Default)]
+struct Drawn {
+    notes: Vec<&'static str>,
+    area: Option<Area>,
+}
+
+/// A guest range and where it lies on the device.
+#[derive(Clone, Copy, Debug)]
+struct Place {
+    range: GuestRange,
+    buf: BufRef,
+}
+
+/// What one draw issues, with its ranges already placed.
+enum Issue {
+    /// DRAW_INDEX_AUTO: this many vertices.
+    Auto(u32),
+    /// DRAW_INDEX_OFFSET_2: `count` indices starting at the placed index range.
+    Indexed { ty: vk::IndexType, index: Place, count: u32 },
+    /// The indirect forms: `count` argument records `stride` bytes apart; an indexed one also fetches its indices.
+    Indirect { indexed: bool, args: Place, count: u32, stride: u32, index: Option<(vk::IndexType, Place)> },
+}
+
+impl Issue {
+    fn indexed(&self) -> bool {
+        match self {
+            Issue::Auto(_) => false,
+            Issue::Indexed { .. } => true,
+            Issue::Indirect { indexed, .. } => *indexed,
+        }
+    }
+
+    /// The ranges the draw reads through its own commands (not through a stage's descriptors).
+    fn uses(&self) -> Vec<(UseKey, BufRef, Use)> {
+        let index_use = |p: &Place| (UseKey::Index { base: p.range.base, len: p.range.len }, p.buf, Use::Read);
+        match self {
+            Issue::Auto(_) => Vec::new(),
+            Issue::Indexed { index, .. } => vec![index_use(index)],
+            Issue::Indirect { args, index, .. } => {
+                let mut v = vec![(UseKey::Args { base: args.range.base, len: args.range.len }, args.buf, Use::Indirect)];
+                if let Some((_, p)) = index {
+                    v.push(index_use(p));
+                }
+                v
+            }
+        }
+    }
+}
+
+/// An argument record is 20 bytes for an indexed draw and 16 for the others (`VkDrawIndexedIndirectCommand` and
+/// `VkDrawIndirectCommand`, the layouts AMD's driver headers give and the saved frames agree with).
+const fn record_bytes(indexed: bool) -> u64 {
+    if indexed { 20 } else { 16 }
+}
+
+/// A save hole kind found on a range, or the range's arena run and offset: the range placed for the draw.
+fn place(cx: &Ctx<'_>, range: GuestRange, align: u64, misaligned: &'static str) -> Result<Place, &'static str> {
+    let buf = cx.io.arena.locate(range)?;
+    if let Some(kind) = cx.io.arena.save_hole(range) {
+        return Err(save_kind_name(kind));
+    }
+    if buf.offset % align != 0 {
+        return Err(misaligned);
+    }
+    Ok(Place { range, buf })
+}
+
+/// VGT_INDEX_TYPE (uconfig 0x243, bits 1:0: 0 16-bit, 1 32-bit, 2 8-bit; AMD's `VGT_INDEX_TYPE_MODE`): the Vulkan type
+/// and the index width in bytes. The 8-bit type needs an extension this lane does not use.
+fn index_type_of(regs: &Regs) -> Result<(vk::IndexType, u64), &'static str> {
+    match regs.get(Space::Uc, 0x243) & 3 {
+        0 => Ok((vk::IndexType::UINT16, 2)),
+        1 => Ok((vk::IndexType::UINT32, 4)),
+        _ => Err(refusal::INDEX_TYPE_UNSUPPORTED),
+    }
+}
+
+/// The index state Vulkan does not express: a VGT_INDX_OFFSET (0x28408) other than 0, and a primitive restart whose
+/// reset index (0x2840C) is not all ones of the index width (Vulkan's restart index is fixed).
+fn index_state_ok(regs: &Regs, width: u64) -> Result<(), &'static str> {
+    use targets::ctx;
+    if ctx(regs, 0x28408) != 0 {
+        return Err(refusal::INDEX_OFFSET_UNSUPPORTED);
+    }
+    let prim = regs.get(Space::Uc, 0x242) & 0x3F;
+    if ctx(regs, 0x28A94) & 1 != 0 && matches!(prim, 3 | 5 | 6) {
+        let all_ones = if width == 2 { 0xFFFF } else { 0xFFFF_FFFF };
+        if ctx(regs, 0x2840C) != all_ones {
+            return Err(refusal::RESTART_INDEX_UNSUPPORTED);
+        }
+    }
+    Ok(())
+}
+
+/// The hole area of a draw: the first target's base and the draw's scissor.
+fn area_of(regs: &Regs, tgt: &Targets, facts: &DsFacts, sel: ColorSelect, indexed: bool) -> Option<Area> {
+    let mut a = tgt.first_base().zip(tgt.area()).map(|(surface, (w, h))| Area { surface, x: 0, y: 0, w, h })?;
+    // The scissor of the draw is the area it would have touched.
+    if let Ok(s) = state_of(regs, tgt, facts, sel, indexed) {
+        (a.x, a.y, a.w, a.h) = (s.scissor.offset.x.max(0) as u32, s.scissor.offset.y.max(0) as u32, s.scissor.extent.width, s.scissor.extent.height);
+    }
+    Some(a)
 }
 
 impl DrawLane {
@@ -601,50 +871,228 @@ impl DrawLane {
         }
     }
 
-    fn run(&mut self, at: &At, c: &CommandCtx<'_>, cx: &mut Ctx<'_>) -> Result<(), Skip> {
+    /// DRAW_INDEX_OFFSET_2 (payload: max size, index offset, index count, draw initiator): the checks before the stages
+    /// are prepared. None: nothing to draw.
+    fn plan_offset(&self, c: &CommandCtx<'_>, cx: &Ctx<'_>) -> Result<Option<Issue>, Skip> {
+        let regs = c.regs;
+        let Some(&[max_size, offset, count, initiator]) = c.payload.get(..4) else { return Err(Skip { detail: Some(c.opcode), ..Skip::of(refusal::DRAW_OPCODE_UNSUPPORTED) }) };
+        if initiator != 0 {
+            return Err(Skip::of(refusal::DRAW_INITIATOR));
+        }
+        let (ty, width) = index_type_of(regs)?;
+        if c.index_base % width != 0 {
+            return Err(Skip::of(refusal::INDEX_BASE_MISALIGNED));
+        }
+        if u64::from(offset) + u64::from(count) > u64::from(max_size) {
+            return Err(Skip::of(refusal::INDEX_PAST_MAX_SIZE));
+        }
+        if count == 0 {
+            return Ok(None);
+        }
+        index_state_ok(regs, width)?;
+        let base = c.index_base.checked_add(u64::from(offset) * width).ok_or(hole::ARENA_GAP)?;
+        let index = place(cx, GuestRange { base, len: u64::from(count) * width }, width, refusal::INDEX_BASE_MISALIGNED)?;
+        Ok(Some(Issue::Indexed { ty, index, count }))
+    }
+
+    /// DRAW_INDEX_INDIRECT, DRAW_INDEX_INDIRECT_MULTI and DRAW_INDIRECT: the checks before the stages are prepared.
+    /// Payloads: [data offset, base vertex loc | start index loc << 16, start instance loc, initiator] and, multi,
+    /// [data offset, locs, start instance loc, flags, count, count address lo, hi, stride, initiator] (AMD's packet
+    /// layouts). None: nothing to draw.
+    fn plan_indirect(&self, c: &CommandCtx<'_>, cx: &Ctx<'_>) -> Result<Option<Issue>, Skip> {
+        let regs = c.regs;
+        let indexed = c.opcode != op::DRAW_INDIRECT;
+        let multi = c.opcode == op::DRAW_INDEX_INDIRECT_MULTI;
+        let words = if multi { 9 } else { 4 };
+        if c.payload.len() < words {
+            return Err(Skip { detail: Some(c.opcode), ..Skip::of(refusal::DRAW_OPCODE_UNSUPPORTED) });
+        }
+        let p = |i: usize| c.payload[i];
+        // The initiator the saved frames carry: DMA source for the indexed forms, auto index for DRAW_INDIRECT.
+        let initiator = if multi { p(8) } else { p(3) };
+        if initiator != if indexed { 0 } else { 2 } {
+            return Err(Skip::of(refusal::DRAW_INITIATOR));
+        }
+        if p(1) != 0 || p(2) != 0 {
+            return Err(Skip::of(refusal::INDIRECT_SGPR_LOCS));
+        }
+        let record = record_bytes(indexed);
+        let caps = self.dev.caps();
+        let (count, stride) = if multi {
+            let flags = p(3);
+            // Bits 15:0 draw index loc, 28 start index enable (both name an SGPR the CP would write).
+            if flags & 0xFFFF != 0 || flags & (1 << 28) != 0 {
+                return Err(Skip::of(refusal::INDIRECT_SGPR_LOCS));
+            }
+            if flags & (1 << 30) != 0 {
+                return Err(Skip::of(refusal::MULTI_COUNT_INDIRECT));
+            }
+            if flags & (1 << 31) != 0 {
+                return Err(Skip::of(refusal::MULTI_DRAW_INDEX));
+            }
+            if flags & (1 << 27) != 0 {
+                return Err(Skip::of(refusal::MULTI_USE_VGPRS));
+            }
+            let (count, stride) = (p(4), p(7));
+            if count == 0 {
+                return Ok(None);
+            }
+            if count > caps.max_indirect_count.max(1) {
+                return Err(Skip::of(refusal::MULTI_DRAW_INDIRECT_UNAVAILABLE));
+            }
+            if count > 1 && (stride % 4 != 0 || u64::from(stride) < record) {
+                return Err(Skip::of(refusal::MULTI_STRIDE));
+            }
+            (count, if count > 1 { stride } else { record as u32 })
+        } else {
+            (1, record as u32)
+        };
+        // Records may carry a start instance (the GPU wrote them: unread): Vulkan allows that only with the feature.
+        if !caps.draw_indirect_first_instance {
+            return Err(Skip::of(refusal::INDIRECT_FIRST_INSTANCE_UNAVAILABLE));
+        }
+        let mut width = 0;
+        let mut ty = vk::IndexType::UINT16;
+        if indexed {
+            (ty, width) = index_type_of(regs)?;
+            if c.index_base % width != 0 {
+                return Err(Skip::of(refusal::INDEX_BASE_MISALIGNED));
+            }
+            index_state_ok(regs, width)?;
+        }
+        let args_base = c.draw_indirect_base.checked_add(u64::from(p(0))).ok_or(hole::ARENA_GAP)?;
+        let args_len = u64::from(count - 1) * u64::from(stride) + record;
+        let args = place(cx, GuestRange { base: args_base, len: args_len }, 4, refusal::INDIRECT_ARGS_MISALIGNED)?;
+        let index = if indexed {
+            if c.index_count == 0 {
+                return Err(Skip::of(refusal::BUFFER_EMPTY));
+            }
+            let range = GuestRange { base: c.index_base, len: u64::from(c.index_count) * width };
+            Some((ty, place(cx, range, width, refusal::INDEX_BASE_MISALIGNED)?))
+        } else {
+            None
+        };
+        Ok(Some(Issue::Indirect { indexed, args, count, stride, index }))
+    }
+
+    /// What an indirect draw needs once its stages are prepared: the start-instance form the store has, no skipped
+    /// command that may have written its arguments or indices, and base vertex and start instance words that are
+    /// zero (read from the arena while no recorded command wrote them; else named after the draw). Returns the holes
+    /// to name with a draw that goes through.
+    fn check_indirect(&self, cx: &Ctx<'_>, pair: &StagePair, issue: &Issue) -> Result<Vec<&'static str>, Skip> {
+        let Issue::Indirect { indexed, args, count, stride, index } = issue else { return Ok(Vec::new()) };
+        match pair.instance {
+            Instance::Unread => return Err(Skip::of(refusal::INSTANCE_SLOT_UNREAD)),
+            Instance::Slot(_) => return Err(Skip::of(refusal::STORE_BASE_INSTANCE_FORM)),
+            Instance::NoSlot => {}
+        }
+        let unrun = |name: &'static str| Skip { detail: Some(cx.unrun.unknown.min(u64::from(u32::MAX)) as u32), ..Skip::of(name) };
+        if cx.unrun.covers(args.range) {
+            return Err(unrun(refusal::INDIRECT_ARGS_UNRUN_WRITER));
+        }
+        if index.as_ref().is_some_and(|(_, p)| cx.unrun.covers(p.range)) {
+            return Err(unrun(refusal::INDEX_UNRUN_WRITER));
+        }
+        // Words per record: (base vertex or start vertex, start instance).
+        let (vertex_word, instance_word) = if *indexed { (3, 4) } else { (2, 3) };
+        let record = record_bytes(*indexed) as usize;
+        let (mut vertex_unread, mut instance_unread) = (false, false);
+        for i in 0..u64::from(*count) {
+            let at = GuestRange { base: args.range.base + i * u64::from(*stride), len: record as u64 };
+            let mut bytes = [0u8; 20];
+            match cx.io.arena.read(at, &mut bytes[..record]) {
+                Ok(()) => {
+                    let word = |k: usize| u32::from_le_bytes([bytes[4 * k], bytes[4 * k + 1], bytes[4 * k + 2], bytes[4 * k + 3]]);
+                    if word(vertex_word) != 0 {
+                        return Err(Skip::of(refusal::INDIRECT_BASE_VERTEX));
+                    }
+                    if word(instance_word) != 0 {
+                        return Err(Skip::of(refusal::INDIRECT_START_INSTANCE));
+                    }
+                }
+                Err(super::compute::refusal::DESC_BLOCK_GPU_WRITTEN) => {
+                    vertex_unread = true;
+                    instance_unread = true;
+                }
+                Err(e) => return Err(Skip::of(e)),
+            }
+        }
+        let mut notes = Vec::new();
+        if vertex_unread {
+            notes.push(refusal::INDIRECT_BASE_VERTEX_UNREAD);
+        }
+        if instance_unread {
+            notes.push(refusal::INDIRECT_START_INSTANCE_UNREAD);
+        }
+        Ok(notes)
+    }
+
+    fn run(&mut self, at: &At, c: &CommandCtx<'_>, cx: &mut Ctx<'_>) -> Result<Drawn, Skip> {
         let _ = at;
-        if c.opcode != op::DRAW_INDEX_AUTO {
-            return Err(Skip { name: refusal::DRAW_OPCODE_UNSUPPORTED, detail: Some(c.opcode), area: None });
+        let direct = matches!(c.opcode, op::DRAW_INDEX_AUTO | op::DRAW_INDEX_OFFSET_2);
+        let indirect = matches!(c.opcode, op::DRAW_INDEX_INDIRECT | op::DRAW_INDEX_INDIRECT_MULTI | op::DRAW_INDIRECT);
+        if !direct && !indirect {
+            return Err(Skip { detail: Some(c.opcode), ..Skip::of(refusal::DRAW_OPCODE_UNSUPPORTED) });
         }
         if c.predicated {
             return Err(Skip::of(refusal::DRAW_PREDICATED));
         }
-        if c.num_instances != 1 {
-            return Err(Skip { name: refusal::DRAW_INSTANCES, detail: Some(c.num_instances), area: None });
+        if direct && c.num_instances != 1 {
+            return Err(Skip { detail: Some(c.num_instances), ..Skip::of(refusal::DRAW_INSTANCES) });
         }
-        let vertices = c.payload.first().copied().ok_or(refusal::DRAW_OPCODE_UNSUPPORTED)?;
-        if vertices == 0 {
-            return Ok(());
-        }
+        let planned = match c.opcode {
+            op::DRAW_INDEX_AUTO => {
+                let vertices = c.payload.first().copied().ok_or(refusal::DRAW_OPCODE_UNSUPPORTED)?;
+                (vertices != 0).then_some(Issue::Auto(vertices))
+            }
+            op::DRAW_INDEX_OFFSET_2 => self.plan_offset(c, cx)?,
+            _ => self.plan_indirect(c, cx)?,
+        };
+        let Some(issue) = planned else { return Ok(Drawn::default()) };
         let regs = c.regs;
         let pair = self.stages.prepare(regs)?;
-        let key = GraphicsKey { vertex: pair.vertex.code_hash, pixel: pair.pixel.as_ref().map(|p| p.code_hash) };
-        let program = cx.shaders.graphics(&key)?;
-        let sel = ColorSelect::of(regs, pair.pixel.as_ref().map_or(0, |p| p.mrt_mask));
-        let (tgt, facts) = targets::decode(regs, sel)?;
-        let mut area_hint = tgt.first_base().zip(tgt.area()).map(|(surface, (w, h))| Area { surface, x: 0, y: 0, w, h });
-        let result = self.draw_checked(c, cx, &pair, &program, &tgt, &facts, sel, vertices);
-        if let Err(e) = result {
-            // The scissor of the draw is the area it would have touched.
-            if let (Some(a), Ok(s)) = (area_hint.as_mut(), state_of(regs, &tgt, &facts, sel)) {
-                (a.x, a.y, a.w, a.h) = (s.scissor.offset.x.max(0) as u32, s.scissor.offset.y.max(0) as u32, s.scissor.extent.width, s.scissor.extent.height);
-            }
-            return Err(Skip { area: area_hint, ..Skip::of(e) });
-        }
-        Ok(())
+        let writes = pair.writes_any();
+        // From here a skipped draw is on the book only when a stage stores to a resource.
+        self.issue(c, cx, &pair, issue).map_err(|mut s| {
+            s.may_write = writes;
+            s
+        })
     }
 
+    fn issue(&mut self, c: &CommandCtx<'_>, cx: &mut Ctx<'_>, pair: &StagePair, issue: Issue) -> Result<Drawn, Skip> {
+        let regs = c.regs;
+        let indexed = issue.indexed();
+        let sel = ColorSelect::of(regs, pair.pixel.as_ref().map_or(0, |p| p.mrt_mask));
+        let notes = match self.check_indirect(cx, pair, &issue) {
+            Ok(n) => n,
+            Err(mut s) => {
+                // Best effort: where on screen the draw would have been.
+                s.area = targets::decode(regs, sel).ok().and_then(|(t, f)| area_of(regs, &t, &f, sel, indexed));
+                return Err(s);
+            }
+        };
+        let key = GraphicsKey { vertex: pair.vertex.code_hash, pixel: pair.pixel.as_ref().map(|p| p.code_hash) };
+        let program = cx.shaders.graphics(&key)?;
+        let (tgt, facts) = targets::decode(regs, sel)?;
+        match self.draw_checked(c, cx, pair, &program, &tgt, &facts, sel, &issue) {
+            Err(e) => Err(Skip { area: area_of(regs, &tgt, &facts, sel, indexed), ..Skip::of(e) }),
+            Ok(false) => Ok(Drawn::default()),
+            Ok(true) => Ok(Drawn { area: if notes.is_empty() { None } else { area_of(regs, &tgt, &facts, sel, indexed) }, notes }),
+        }
+    }
+
+    /// Records the draw. Ok(true): drawn; Ok(false): nothing of it is inside the scissor.
     #[allow(clippy::too_many_arguments)]
     fn draw_checked(
         &mut self, c: &CommandCtx<'_>, cx: &mut Ctx<'_>, pair: &StagePair, program: &GraphicsProgram, tgt: &Targets, facts: &DsFacts,
-        sel: ColorSelect, vertices: u32,
-    ) -> Result<(), &'static str> {
+        sel: ColorSelect, issue: &Issue,
+    ) -> Result<bool, &'static str> {
         let regs = c.regs;
         let caps = self.dev.caps();
-        let state = state_of(regs, tgt, facts, sel)?;
+        let state = state_of(regs, tgt, facts, sel, issue.indexed())?;
         if state.scissor.extent.width == 0 || state.scissor.extent.height == 0 {
             // Nothing of the draw is inside the scissor: it draws no pixel.
-            return Ok(());
+            return Ok(false);
         }
         state.validate(caps, GraphicsShaders { vertex: program.vertex, geometry: vk::ShaderEXT::null(), fragment: program.pixel.unwrap_or_default() })?;
         if program.pixel.is_some() != pair.pixel.is_some() {
@@ -678,13 +1126,29 @@ impl DrawLane {
                 }
             }
         }
+        let uses = issue.uses();
         // The rendering instance goes on only when the targets are the same and every use is already declared
-        // (a barrier or an upload cannot be recorded inside it).
+        // (a barrier or an upload cannot be recorded inside it). An index range or argument records not yet declared
+        // may be declared inside it when the recorder says no barrier is owed for them.
         let cb = cx.io.rec.cmd();
-        let same = self.group.as_ref().is_some_and(|g| g.cb == cb && g.targets == *tgt && needs.iter().all(|n| g.declared.contains(n)));
-        if !same {
+        let same = self.group.as_ref().is_some_and(|g| {
+            g.cb == cb
+                && g.targets == *tgt
+                && needs.iter().all(|n| g.declared.contains(n))
+                && uses.iter().all(|(k, b, u)| g.declared.contains(k) || !cx.io.rec.would_barrier(*b, *u))
+        });
+        if same {
+            if let Some(g) = self.group.as_mut() {
+                for (k, b, u) in &uses {
+                    if !g.declared.contains(k) {
+                        cx.io.rec.buffer_use(*b, *u);
+                        g.declared.push(*k);
+                    }
+                }
+            }
+        } else {
             self.end_group();
-            self.begin_group(cx, regs, tgt, facts, &needs, cb, pair, &v_items, &p_items)?;
+            self.begin_group(cx, regs, tgt, facts, &needs, &uses, cb, pair, &v_items, &p_items)?;
         }
         let group = self.group.as_ref().expect("a group is open");
         // State, shaders, descriptors, the draw.
@@ -734,16 +1198,35 @@ impl DrawLane {
             // Each stage's data block starts at its binding's offset: the dword offset the shader adds is 0.
             self.dev.push_sgpr_bases(cb, program.pipeline_layout, [0, 0]);
         }
-        self.dev.draw(cb, vertices);
-        Ok(())
+        // The index buffer, bound again only when it changes inside the instance.
+        let index = match issue {
+            Issue::Indexed { ty, index, .. } => Some((*ty, index)),
+            Issue::Indirect { index: Some((ty, p)), .. } => Some((*ty, p)),
+            _ => None,
+        };
+        if let Some((ty, p)) = index {
+            let bind = (p.buf.buffer, p.buf.offset, ty);
+            let g = self.group.as_mut().expect("a group is open");
+            if g.index != Some(bind) {
+                g.index = Some(bind);
+                self.dev.bind_index(cb, bind.0, bind.1, ty);
+            }
+        }
+        match issue {
+            Issue::Auto(vertices) => self.dev.draw(cb, *vertices),
+            Issue::Indexed { count, .. } => self.dev.draw_indexed(cb, *count),
+            Issue::Indirect { indexed: true, args, count, stride, .. } => self.dev.draw_indexed_indirect(cb, args.buf.buffer, args.buf.offset, *count, *stride),
+            Issue::Indirect { indexed: false, args, count, stride, .. } => self.dev.draw_indirect(cb, args.buf.buffer, args.buf.offset, *count, *stride),
+        }
+        Ok(true)
     }
 
     /// Opens a rendering instance: resolves the targets and every resource the draw needs, declares their uses to
     /// the recorder, then begins.
     #[allow(clippy::too_many_arguments)]
     fn begin_group(
-        &mut self, cx: &mut Ctx<'_>, regs: &Regs, tgt: &Targets, facts: &DsFacts, needs: &[UseKey], cb: vk::CommandBuffer, pair: &StagePair,
-        v_items: &[Item], p_items: &[Item],
+        &mut self, cx: &mut Ctx<'_>, regs: &Regs, tgt: &Targets, facts: &DsFacts, needs: &[UseKey], uses: &[(UseKey, BufRef, Use)], cb: vk::CommandBuffer,
+        pair: &StagePair, v_items: &[Item], p_items: &[Item],
     ) -> Result<(), &'static str> {
         let mut colors: Vec<Option<Surface>> = Vec::new();
         for slot in 0..tgt.color_count() {
@@ -756,7 +1239,7 @@ impl DrawLane {
             Some(_) => Some(cx.images.depth_target(&mut cx.io, regs)?),
             None => None,
         };
-        let mut g = Group { cb, targets: *tgt, colors, depth, textures: Vec::new(), samplers: Vec::new(), buffers: Vec::new(), declared: Vec::new() };
+        let mut g = Group { cb, targets: *tgt, colors, depth, textures: Vec::new(), samplers: Vec::new(), buffers: Vec::new(), declared: Vec::new(), index: None };
         for (io, items) in [(Some(&pair.vertex), v_items), (pair.pixel.as_ref(), p_items)] {
             let Some(io) = io else { continue };
             for item in items {
@@ -805,8 +1288,14 @@ impl DrawLane {
                         cx.io.rec.image_use(s.image, s.aspect, Use::Read);
                     }
                 }
+                // The draw's own ranges are in `uses`.
+                UseKey::Index { .. } | UseKey::Args { .. } => {}
             }
             g.declared.push(*n);
+        }
+        for (k, b, u) in uses {
+            cx.io.rec.buffer_use(*b, *u);
+            g.declared.push(*k);
         }
         for s in g.colors.iter().flatten() {
             cx.io.rec.image_use(s.image, s.aspect, Use::Color);
@@ -853,8 +1342,20 @@ fn place_buffer(
 impl DrawConsumer for DrawLane {
     fn draw(&mut self, at: &At, c: &CommandCtx<'_>, cx: &mut Ctx<'_>) -> Verdict {
         match self.run(at, c, cx) {
-            Ok(()) => Verdict::Done,
+            Ok(d) => {
+                // Drawn, with holes for what was not proven (GPU-written argument words).
+                for name in d.notes {
+                    let mut h = Hole::new(name, c.at);
+                    h.at = Some(*at);
+                    h.area = d.area;
+                    cx.io.holes.hole(h);
+                }
+                Verdict::Done
+            }
             Err(s) => {
+                if s.may_write {
+                    cx.unrun.unknown += 1;
+                }
                 let mut h = Hole::new(s.name, c.at);
                 h.at = Some(*at);
                 h.area = s.area;

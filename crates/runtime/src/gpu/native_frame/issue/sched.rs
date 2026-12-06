@@ -16,7 +16,7 @@
 
 use super::arena::{GpuArena, RunTable, Written};
 use super::barrier::VkRecorder;
-use super::seam::{Arena, Ctx, DispatchConsumer, DrawConsumer, Hole, HoleSink, ImageStore, Io, Recorder, ShaderStore, hole};
+use super::seam::{Arena, Ctx, DispatchConsumer, DrawConsumer, Hole, HoleSink, ImageStore, Io, Recorder, ShaderStore, Unrun, hole};
 use crate::gpu::native_frame::compute::{At, ComputeBook, DispatchPacket, DispatchSink, GuestRange, Lookup, ProgramRegistry, Verdict};
 use crate::gpu::native_frame::effects::{FlipInfo, Host, LabelBook};
 use crate::gpu::native_frame::file_host::FileHost;
@@ -209,6 +209,8 @@ pub struct World {
     pub holes: HoleBook,
     pub draws: Tally,
     pub dispatches: Tally,
+    /// What the walk skipped that may have written memory (the consumers add to it; see [`Unrun`]).
+    pub unrun: Unrun,
     /// A CP write run (guest address, dwords) not yet recorded.
     pending: Option<(u64, Vec<u32>)>,
     pub arena: GpuArena,
@@ -216,13 +218,13 @@ pub struct World {
 
 impl World {
     pub fn new(arena: GpuArena, rec: VkRecorder, c: Consumers) -> World {
-        World { images: c.images, shaders: c.shaders, draw: c.draw, dispatch: c.dispatch, rec, holes: HoleBook::default(), draws: Tally::default(), dispatches: Tally::default(), pending: None, arena }
+        World { images: c.images, shaders: c.shaders, draw: c.draw, dispatch: c.dispatch, rec, holes: HoleBook::default(), draws: Tally::default(), dispatches: Tally::default(), unrun: Unrun::default(), pending: None, arena }
     }
 
     /// Runs `f` with the seam's context and the two consumers.
     pub fn with_ctx<R>(&mut self, f: impl FnOnce(&mut Ctx<'_>, &mut dyn DrawConsumer, &mut dyn DispatchConsumer) -> R) -> R {
-        let World { images, shaders, draw, dispatch, rec, holes, arena, .. } = self;
-        let mut cx = Ctx { io: Io { arena: &*arena, rec: &mut *rec as &mut dyn Recorder, holes: &mut *holes as &mut dyn HoleSink }, images: &mut **images, shaders: &**shaders };
+        let World { images, shaders, draw, dispatch, rec, holes, arena, unrun, .. } = self;
+        let mut cx = Ctx { io: Io { arena: &*arena, rec: &mut *rec as &mut dyn Recorder, holes: &mut *holes as &mut dyn HoleSink }, images: &mut **images, shaders: &**shaders, unrun };
         f(&mut cx, &mut **draw, &mut **dispatch)
     }
 
@@ -239,6 +241,8 @@ impl World {
         let done = self.arena.locate(r).and_then(|b| self.rec.cp_write(b, &words));
         if let Err(n) = done {
             self.holes.hole(Hole::new(n, addr));
+            // The run is not on the device: what a later command reads of this range is not what the CP wrote.
+            self.unrun.ranges.add(r.base, r.base.saturating_add(r.len));
         }
     }
 
@@ -365,6 +369,7 @@ impl Host for QueueHost {
         let r = GuestRange { base: a, len: 4 * dwords };
         if let Err(n) = w.arena.locate(r).and_then(|b| w.rec.cp_fill(b, v)) {
             w.holes.hole(Hole::new(n, a));
+            w.unrun.ranges.add(r.base, r.base.saturating_add(r.len));
         }
     }
 
@@ -375,14 +380,26 @@ impl Host for QueueHost {
         w.flush_pending();
         w.close_draw();
         let located = (w.arena.locate(GuestRange { base: src, len: bytes }), w.arena.locate(GuestRange { base: dst, len: bytes }));
-        match located {
-            (Ok(s), Ok(d)) => {
-                if let Err(n) = w.rec.cp_copy(s, d) {
+        // A copy that is not recorded leaves its destination as the device had it: the range is on the book.
+        let not_recorded = match located {
+            (Ok(s), Ok(d)) => match w.rec.cp_copy(s, d) {
+                Ok(()) => false,
+                Err(n) => {
                     w.holes.hole(Hole::new(n, dst));
+                    true
                 }
+            },
+            (Err(n), _) => {
+                w.holes.hole(Hole::new(n, src));
+                true
             }
-            (Err(n), _) => w.holes.hole(Hole::new(n, src)),
-            (_, Err(n)) => w.holes.hole(Hole::new(n, dst)),
+            (_, Err(n)) => {
+                w.holes.hole(Hole::new(n, dst));
+                true
+            }
+        };
+        if not_recorded {
+            w.unrun.ranges.add(dst, dst.saturating_add(bytes));
         }
         // What was copied from a range a shader wrote is that range's device copy, which the CPU view has not seen.
         if self.sh.written.overlaps(src, src + bytes) {
@@ -459,6 +476,8 @@ impl CommandHook for Hook {
                 h.at = Some(at);
                 w.holes.hole(h);
                 w.dispatches.note(Verdict::Skip(n));
+                // A dispatch whose program is not identified may have written anywhere.
+                w.unrun.unknown += 1;
             }
             return;
         }
@@ -482,7 +501,12 @@ impl DispatchSink for DispatchAdapter {
         w.flush_pending();
         let v = w.with_ctx(|cx, draw, dispatch| {
             draw.close(cx);
-            dispatch.dispatch(at, d, program, regs, cx)
+            let v = dispatch.dispatch(at, d, program, regs, cx);
+            // A skipped dispatch may have written anywhere (until its consumer names the ranges it writes).
+            if matches!(v, Verdict::Skip(_) | Verdict::SkipDetail(..)) {
+                cx.unrun.unknown += 1;
+            }
+            v
         });
         w.dispatches.note(v);
         v

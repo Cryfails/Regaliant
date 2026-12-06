@@ -1372,7 +1372,23 @@ mod tests {
         assert_eq!(name(lower(&cap, true, None)), "");
     }
 
+    /// A default build translates the loop as the game wrote it: no watchdog slot anywhere in the record.
     #[test]
+    #[cfg(not(feature = "loop-watchdog"))]
+    fn a_program_with_a_loop_has_no_watchdog_in_a_default_build() {
+        let lowered = lower(&loop_capture(), true, Some(&[buffer(20, 4), buffer(20, 4)])).ok().unwrap();
+        let program = &lowered.program;
+        assert_eq!(program.watchdog, None);
+        // The SGPR block and the two buffers, all of them the recipe's.
+        assert_eq!(program.bindings.len(), 3);
+        assert_eq!(program.recipe_bindings(), program.bindings);
+        let spec = program.cs.key_spec().unwrap();
+        recipe::validate(&lowered.recipe, &spec, &program.cs, &program.bindings).unwrap();
+        assert_eq!(ComputeProgram::decode(&program.encode().unwrap()).unwrap().watchdog, None);
+    }
+
+    #[test]
+    #[cfg(feature = "loop-watchdog")]
     fn a_program_with_a_loop_carries_the_watchdog_slot_in_its_layout_and_not_in_its_recipe() {
         let lowered = lower(&loop_capture(), true, Some(&[buffer(20, 4), buffer(20, 4)])).ok().unwrap();
         let program = &lowered.program;
@@ -1564,11 +1580,11 @@ mod tests {
         let slots = seam.slots(&id).unwrap();
         assert_eq!(slots.watchdog, lowered.program.watchdog);
         assert_eq!(slots.bindings as usize, lowered.program.bindings.len(), "the whole layout, the watchdog's included");
-        assert!(slots.watchdog.is_some(), "the loop program has a watchdog binding");
+        assert_eq!(slots.watchdog.is_some(), cfg!(feature = "loop-watchdog"), "only a build with the watchdog gives the loop program its binding");
         assert_eq!(slots.res.iter().map(|r| (r.res, r.spec, r.unsupported)).collect::<Vec<_>>(),
             vec![(0, buffer(20, 4), None), (1, buffer(20, 4), None)]);
-        // The block, the two buffers and the watchdog are four distinct slots of the stored layout.
-        let mut used: Vec<u32> = slots.res.iter().map(|r| r.binding).chain([slots.sgpr, slots.watchdog.unwrap()]).collect();
+        // The block, the two buffers and (a watchdog build) the watchdog are distinct slots of the stored layout.
+        let mut used: Vec<u32> = slots.res.iter().map(|r| r.binding).chain([slots.sgpr]).chain(slots.watchdog).collect();
         used.sort_unstable();
         used.dedup();
         assert_eq!(used, { let mut l: Vec<u32> = lowered.program.bindings.iter().map(|b| b.slot).collect(); l.sort_unstable(); l });
@@ -1831,9 +1847,9 @@ mod tests {
         let new = lower(&cap, true, Some(&[image(ImageDim::D2), image(ImageDim::D3), image(ImageDim::D3)])).ok().unwrap();
         assert_eq!(new.resources.len(), 3);
         assert_eq!(recipe::binding_rows(&new.recipe).len(), 3);
-        // The layout: the SGPR block, the three resources and the loop watchdog.
-        assert_eq!(new.program.bindings.len(), 5);
-        assert!(new.program.watchdog.is_some());
+        // The layout: the SGPR block, the three resources and (a watchdog build) the loop watchdog.
+        assert_eq!(new.program.bindings.len(), 4 + usize::from(cfg!(feature = "loop-watchdog")));
+        assert_eq!(new.program.watchdog.is_some(), cfg!(feature = "loop-watchdog"));
         assert_eq!(new.program.recipe_bindings().len(), 4);
         assert_ne!(old.program.id(), new.program.id());
     }

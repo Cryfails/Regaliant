@@ -29,6 +29,13 @@ fn main() {
     files.sort();
     // FNV-1a over each file's path and bytes.
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    // The `loop-watchdog` feature changes what the same source translates to: stores and caches of the two builds
+    // must not meet under one hash.
+    if std::env::var_os("CARGO_FEATURE_LOOP_WATCHDOG").is_some() {
+        for b in b"loop-watchdog" {
+            h = (h ^ *b as u64).wrapping_mul(0x100_0000_01b3);
+        }
+    }
     for f in &files {
         let name = f.to_string_lossy().replace('\\', "/");
         if name.starts_with("src/bin/") {

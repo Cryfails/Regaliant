@@ -15,6 +15,10 @@ use ash::vk::Handle;
 use std::collections::HashMap;
 use std::sync::Arc;
 
+/// The named stop of a device the driver lost (the live path's `submit::name::STOP_DEVICE_LOST`): a loop that never ends
+/// is one, and a default build does not cap loops.
+const DEVICE_LOST: &str = super::super::submit::name::STOP_DEVICE_LOST;
+
 // ---------------------------------------------------------------------------------------------
 // Hazards (pure)
 // ---------------------------------------------------------------------------------------------
@@ -231,13 +235,14 @@ impl VkRecorder {
             }
             if let Err(e) = c.submit(self.cmd, &[], &[], self.fence) {
                 crate::error!("native issue: submit: {e}");
-                return Err("vk_submit_failed");
+                return Err(if e.contains("ERROR_DEVICE_LOST") { DEVICE_LOST } else { "vk_submit_failed" });
             }
             self.submits += 1;
             self.submitted = true;
             if let Err(e) = c.device.wait_for_fences(&[self.fence], true, 120_000_000_000) {
                 crate::error!("native issue: the frame's work did not finish in 120 s: {e}");
-                return Err("vk_wait_failed");
+                // A loop that never ends is the driver's device loss, named as the live path names it.
+                return Err(if e == vk::Result::ERROR_DEVICE_LOST { DEVICE_LOST } else { "vk_wait_failed" });
             }
             if let Err(e) = c.device.reset_command_buffer(self.cmd, vk::CommandBufferResetFlags::empty()) {
                 crate::error!("native issue: vkResetCommandBuffer: {e}");

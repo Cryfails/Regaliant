@@ -76,6 +76,7 @@ impl DrawDevice for FakeDev {
     fn draw_indirect(&mut self, cb: vk::CommandBuffer, buffer: vk::Buffer, offset: u64, count: u32, stride: u32) {
         self.log.borrow_mut().push(format!("draw_indirect cb{} {} {offset:#x} {count} {stride}", cb.as_raw(), buffer.as_raw()));
     }
+    #[cfg(feature = "loop-watchdog")]
     fn watchdog(&mut self) -> Result<vk::Buffer, &'static str> {
         Ok(vk::Buffer::from_raw(777))
     }
@@ -251,6 +252,7 @@ fn program(bindings: Vec<(GfxStage, CsBinding)>, pixel: bool) -> Arc<GraphicsPro
         set_layout: vk::DescriptorSetLayout::null(),
         pipeline_layout: vk::PipelineLayout::from_raw(5),
         bindings,
+        #[cfg(feature = "loop-watchdog")]
         watchdogs: Vec::new(),
         storage_images: Vec::new(),
         ps_early_tests: false,
@@ -707,11 +709,13 @@ fn looped(binding: u32) -> (StageIo, Option<StageIo>) {
     (io(0xaa, vec![], vec![]), Some(io(0xbb, vec![bind(2, BindingKind::SgprData), bind(binding, BindingKind::Watchdog)], vec![])))
 }
 
+#[cfg(feature = "loop-watchdog")]
 fn watchdog_descs(log: &[String]) -> Vec<String> {
     log.iter().filter(|l| l.starts_with("desc ") && l.contains("binding: 3")).cloned().collect()
 }
 
 #[test]
+#[cfg(feature = "loop-watchdog")]
 fn a_stage_with_a_loop_takes_a_zeroed_slot_of_the_lanes_watchdog_buffer_for_each_draw() {
     let mut r = rig();
     let mut p = (*program(vec![], true)).clone();
@@ -757,6 +761,7 @@ fn a_frame_with_no_loop_has_no_watchdog_buffer_use_and_no_readback() {
 }
 
 #[test]
+#[cfg(feature = "loop-watchdog")]
 fn a_watchdog_binding_the_store_did_not_name_is_store_bindings_differ_and_a_readback_that_fails_is_a_hole() {
     let mut r = rig();
     *r.script.borrow_mut() = Some(Ok(looped(3)));
@@ -774,6 +779,18 @@ fn a_watchdog_binding_the_store_did_not_name_is_store_bindings_differ_and_a_read
     let mut cx = Ctx { io: Io { arena: &r.arena, rec: &mut r.rec, holes: &mut r.holes }, images: &mut r.imgs, shaders: &r.store, unrun: &mut r.unrun };
     r.lane.frame_end(&mut cx);
     assert_eq!(r.holes.0.last().map(|h| h.name.as_str()), Some("loop_watchdog_unread"));
+}
+
+/// A default build binds no watchdog and reads none back: a stage whose translation has one is refused by name, with
+/// nothing recorded for it.
+#[test]
+#[cfg(not(feature = "loop-watchdog"))]
+fn a_stage_with_a_watchdog_binding_is_refused_by_name_in_a_default_build() {
+    let mut r = rig();
+    *r.script.borrow_mut() = Some(Ok(looped(3)));
+    assert_eq!(r.auto(&regs_with(0x10d0980000)), Verdict::Skip(cs_refusal::LOOP_WATCHDOG_NOT_BUILT));
+    let log = r.take();
+    assert!(!log.iter().any(|l| l.starts_with("fill ") || l.starts_with("desc ")), "{log:?}");
 }
 
 /// A pixel stage that stores to one image (res 0, binding 3).

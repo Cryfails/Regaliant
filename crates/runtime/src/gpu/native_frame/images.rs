@@ -136,15 +136,26 @@ pub fn hole_name_of_save_kind(kind: &str) -> String {
 
 /// The bits of each T# word the decode does not read, with the field's name. This is not the R-RES table of the pass
 /// close: w2 bit 31 (resource level, ISA Table 45 "set to 1": 1 is read, 0 is read only inside the measured envelope `envelope.rs`, else refuses `texture_resource_level_zero:<clause>`) and
-/// w5 bits 22:20 (perf_mod, which only scales sampler fields that are refused when nonzero) are read here. Every dword not listed is read whole.
+/// w5 bits 22:20 (perf_mod, which only scales sampler fields that are refused when nonzero) are read here. So are the
+/// two hardware LOD counter fields, w5 bit 25 (LOD_HDW_CNT_EN) and w6 bits 7:0 (COUNTER_BANK_ID: Mesa
+/// `gfx10-rsrc.json` names them; the ISA's Table 45 does not list them): they are read and ignored for texel results.
+/// They are not without meaning: the counters feed the hardware LOD statistics, which the game reads back on the CPU
+/// (eboot 0xad504f). That output is not made here and stays refused (the reader's `lod_stats_not_written` skip; the
+/// native store never builds `lod_stats`). The texel results are measured on the AMD iGPU 1002:164e through raw
+/// descriptors (`lodcnt_probe`, test only): for 8 textures (2D, array, 3D, depth, BC1, BC7; the RGBA16F one has w6 bit 21
+/// COMPRESSION_EN set in the driver's own descriptor, the others clear) and a full and a sub-range view, all 2 x 256
+/// values of (bit 25, bank) give bit-identical results, twice: in compute with explicit-LOD samples (driver and title
+/// samplers, 7 LODs), gathers and fetches, and in pixel-shader draws with implicit-derivative LOD (7 samplers incl. an
+/// anisotropic one, 6 screen-space scales, 4 to 6 distinct mips chosen). Controls (dst_sel swap, base level + 1) differ.
+/// Every dword not listed is read whole.
 const UNMAPPED: [&[(u32, &str)]; 8] = [
     &[],
     &[(1 << 29, "format_bit29")],
     &[(0x3 << 12, "width_hi_gap"), (0x3 << 28, "height_hi_gap"), (1 << 30, "w2_bit30")],
     &[(0x7 << 25, "bc_swizzle")],
     &[(0x7 << 13, "w4_gap"), (0x7 << 29, "w4_upper")],
-    &[(0xf, "array_pitch"), (!0xff & !(0x7 << 20), "w5_upper")],
-    &[(!0, "w6")],
+    &[(0xf, "array_pitch"), (!0xff & !(0x7 << 20) & !(1 << 25), "w5_upper")],
+    &[(!0xff, "w6")],
     &[(!0, "w7")],
 ];
 

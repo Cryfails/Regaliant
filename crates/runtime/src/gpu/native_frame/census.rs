@@ -604,7 +604,7 @@ fn tex_of(index: usize, t: &Tsharp, written: bool, gpu_holes: &BTreeSet<u64>) ->
         _ => 1,
     };
     let desc = SurfaceDesc { sw_mode: t.sw_mode, format: t.format, width: t.width, height: t.height, levels, slices, linear_pitch: None };
-    let detile = match NativeLayout::for_game(&desc) {
+    let detile = match if t.ty == 10 { NativeLayout::for_game_3d(&desc) } else { NativeLayout::for_game(&desc) } {
         Ok(_) => "yes".to_string(),
         Err(r) => r.name().to_string(),
     };

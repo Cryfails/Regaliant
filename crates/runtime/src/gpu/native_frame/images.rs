@@ -650,10 +650,8 @@ fn target_desc(t: &TargetSpec, depth: bool) -> SurfaceDesc {
     SurfaceDesc { sw_mode: t.sw_mode, format: layout_format(bytes), width: t.width, height: t.height, levels: 1, slices: t.layers, linear_pitch: None }
 }
 
-/// The bytes a surface's array slices cover: `slices` times the slice size of its layout. The slice size is the
-/// padded mip chain of one slice (the layout's `slice_size`); the array slice XOR the layout does not model
-/// (`detile_slice_xor_unmodeled`) permutes addresses inside a 4 KiB block and so does not change the extent. Any other
-/// refusal of the layout (an unmapped mode or format, unproven pipes) leaves the extent unknown, by its name.
+/// The bytes a surface's array slices cover: `slices` times the size of the padded mip chain. The slice XOR
+/// permutes addresses inside the selected block and leaves the extent unchanged. An unknown layout names its refusal.
 pub fn extent_bytes(desc: &SurfaceDesc) -> Result<u64, &'static str> {
     let one = SurfaceDesc { slices: 1, ..*desc };
     let layout = NativeLayout::for_game(&one).map_err(|r| r.name())?;
@@ -661,9 +659,7 @@ pub fn extent_bytes(desc: &SurfaceDesc) -> Result<u64, &'static str> {
 }
 
 /// The bytes of one array slice of a surface whose layout refused as `detile_slice_xor_unmodeled`, and only then. The
-/// refusal is about which address inside a 4 KiB block holds a texel of slice 1 and up, so it does not touch the slice
-/// size (`extent_bytes`); a one-slice layout of the same description gives it. Every other layout refusal leaves the
-/// extent unknown and gives None.
+/// fallback accepts the extent of a proven one-slice layout of the same description. Other refusals leave the extent unknown.
 fn slice_extent(layout: &Result<NativeLayout, Refusal>, desc: &SurfaceDesc) -> Option<u64> {
     match layout {
         Err(Refusal::SliceXorUnmodeled) => NativeLayout::for_game(&SurfaceDesc { slices: 1, ..*desc }).ok().map(|l| l.slice_size),
@@ -780,7 +776,7 @@ pub fn detile_slice_levels(layout: &NativeLayout, slice: &[u8], layer: u32, mips
         staging.resize(at, 0);
         let bytes = m.width as usize * m.height as usize * (1usize << layout.elem_log2);
         staging.resize(at + bytes, 0);
-        layout.detile_mip_into(slice, mip, 0, &mut staging[at..at + bytes]);
+        layout.detile_mip_of_slice_into(slice, mip, layer, &mut staging[at..at + bytes]);
         regions.push(Region { mip: mip as u32, layer, buffer_offset: at as u64, width: m.texel_w, height: m.texel_h, depth: 1 });
     }
 }
@@ -1139,6 +1135,7 @@ struct Entry {
     height: u32,
     levels: u32,
     layers: u32,
+    sw_mode: u32,
     /// A volume (`TYPE_3D`, one layer) and its depth in slices; 1 and false for every other surface.
     depth: u32,
     volume: bool,
@@ -1146,6 +1143,8 @@ struct Entry {
     made: Made,
     views: HashMap<ViewKey, vk::ImageView>,
     last: Option<Surface>,
+    /// The command that last bound this image for writing, while its write ledger is still keyed by base.
+    bound_writer: Option<(u64, u64)>,
     /// A target's frame-start holes (names), not yet named: see the module doc.
     pending: Vec<String>,
     /// The mip levels (first, last) whose bytes were looked up in the save and uploaded: the creating T#'s view
@@ -1159,6 +1158,8 @@ struct Entry {
     native_made: bool,
     /// It was made with holes named: what the contents cover is unknown.
     created_holes: bool,
+    /// A preceding shape wrote the backing bytes before this image was created.
+    prior_shape_wrote: bool,
     /// A block of its range differs in the save from the one it was filled from.
     stale: bool,
     /// An earlier frame that wrote it had holes.
@@ -1295,6 +1296,7 @@ struct Plan {
     height: u32,
     levels: u32,
     layers: u32,
+    sw_mode: u32,
     cube: bool,
     /// A volume: a `TYPE_3D` image of `depth` slices (one layer, one level).
     volume: bool,
@@ -1409,9 +1411,9 @@ struct SurfaceFacts {
     height: u32,
     levels: u32,
     layers: u32,
+    sw_mode: u32,
     /// A volume (`TYPE_3D`): never a depth plane or a stencil plane. Its depth in slices.
     volume: bool,
-    depth: u32,
     /// A recorded or attempted write of this frame, or recorded work of an earlier frame wrote it.
     written: bool,
 }
@@ -1420,7 +1422,7 @@ struct SurfaceFacts {
 /// the memory of a depth format of its family (R32 over D32 and D32 with stencil, R16 over D16). The view is of the
 /// image's depth aspect.
 fn reads_depth_plane(e: &SurfaceFacts, s: &TextureSpec) -> bool {
-    !e.volume && s.dim != Dim::D3 && old::is_depth(e.format) && (e.width, e.height) == (s.t.width, s.t.height) && old::Images::depth_family(s.format).contains(&e.format)
+    !e.volume && s.dim != Dim::D3 && old::is_depth(e.format) && (e.width, e.height, e.sw_mode) == (s.t.width, s.t.height, s.t.sw_mode) && old::Images::depth_family(s.format).contains(&e.format)
 }
 
 /// A depth bind over a surface an earlier read made: the read made a colour image (R32 over the depth plane) because no
@@ -1435,7 +1437,7 @@ fn replaces_depth_read(e: &SurfaceFacts, t: &TargetSpec) -> bool {
         && !e.written
         && e.format != t.format
         && old::Images::depth_family(e.format).contains(&t.format)
-        && (e.width, e.height, e.levels) == (t.width, t.height, 1)
+        && (e.width, e.height, e.levels, e.sw_mode) == (t.width, t.height, 1, t.sw_mode)
 }
 
 /// A depth bind whose stencil plane has an image of its own made by a read (an 8-bit texture of the plane's memory):
@@ -1461,15 +1463,23 @@ fn plane_holes(pending: &[String], stencil: bool) -> impl Iterator<Item = &Strin
     })
 }
 
-/// The shape of the memory behind an image: format, size and whether it is a volume.
-type Family = (vk::Format, u32, u32, bool);
+/// Guest address interpretation of an image's plane. AMD AddrLib's macro-tiled layout uses the swizzle
+/// mode, element size, extent and mip count. Array layers repeat that layout at its slice stride.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Family {
+    format: vk::Format,
+    width: u32,
+    height: u32,
+    volume_depth: Option<u32>,
+    levels: u32,
+    sw_mode: u32,
+}
 
 /// What the store knows of the image at a base, for [`reshape_of`].
 #[derive(Clone, Copy, Debug)]
 struct HeldShape {
     family: Family,
-    /// A depth image, or a depth or stencil format: the depth rules decide, not this one.
-    depth: bool,
+    stencil: bool,
     /// A command fetched it for writing, or a writer of it was refused or skipped, in this frame, or recorded work of an
     /// earlier frame wrote it: the memory is no longer what the save holds.
     wrote: bool,
@@ -1479,7 +1489,10 @@ struct HeldShape {
 #[derive(Clone, Copy, Debug)]
 struct AskedShape {
     family: Family,
-    depth: bool,
+    stencil: bool,
+    /// A T# reading the depth plane of the depth image held at the base (a float texture of the image's own size over
+    /// its depth format family): the held image holds it, the depth rules decide.
+    plane_of_held: bool,
     /// A colour bind or a store through the T#: it writes. Else it reads.
     write: bool,
 }
@@ -1487,8 +1500,8 @@ struct AskedShape {
 /// What the store does with a request of another shape at a base that already holds an image.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Reshape {
-    /// The image fits, or the request is of a kind the depth, volume, level and layer checks decide (they keep their
-    /// refusals): nothing here.
+    /// The image fits, or the request reads the held depth image's own plane (the depth, level and layer checks decide):
+    /// nothing here.
     Keep,
     /// The parked image `i` of that shape becomes the image of the base (its contents are the memory's: nothing wrote
     /// the memory since).
@@ -1512,10 +1525,16 @@ enum Reshape {
 /// * a read of a shape that a writer of another shape overwrote is `surface_alias_mismatch`; a write of such a shape
 ///   makes it a new image whose contents are unproven.
 ///
-/// Depth and stencil images and volumes keep the checks that refuse them; a request of the same format and size is not
-/// reshaped (the level and layer rules decide). Pure.
+/// Single-plane depth images, colour images, textures and volumes can each have their own `VkImage`. A matching depth
+/// read uses the held image's depth aspect. Changes involving a separate stencil plane stay with the plane checks.
+/// Vulkan, Memory Aliasing: "they interpret the contents of the memory in consistent ways, and data written to one
+/// alias can be read by the other alias" under the identical-image conditions. Changing shape here creates a separate
+/// allocation, so the previous image or the original bytes must prove the new image's contents.
 fn reshape_of(held: &HeldShape, ask: &AskedShape, parked: &[(Family, bool)]) -> Reshape {
-    if held.family == ask.family || held.depth || ask.depth || held.family.3 || ask.family.3 {
+    if held.family == ask.family || (ask.plane_of_held && !ask.write) {
+        return Reshape::Keep;
+    }
+    if held.stencil || ask.stencil || ask.plane_of_held {
         return Reshape::Keep;
     }
     match parked.iter().position(|(f, _)| *f == ask.family) {
@@ -1532,6 +1551,15 @@ fn reshape_of(held: &HeldShape, ask: &AskedShape, parked: &[(Family, bool)]) -> 
         None if held.wrote => Reshape::Refuse,
         None => Reshape::New { unproven: false },
     }
+}
+/// The shape of the memory an image holds.
+fn family_of(e: &Entry) -> Family {
+    Family { format: e.format, width: e.width, height: e.height, volume_depth: e.volume.then_some(e.depth), levels: e.levels, sw_mode: e.sw_mode }
+}
+
+/// The shape a T# asks for.
+fn family_of_spec(s: &TextureSpec) -> Family {
+    Family { format: s.format, width: s.t.width, height: s.t.height, volume_depth: (s.dim == Dim::D3).then_some(s.depth), levels: s.levels, sw_mode: s.t.sw_mode }
 }
 
 impl NativeImages {
@@ -1593,7 +1621,7 @@ impl NativeImages {
 
     fn facts(&self, base: u64) -> Option<SurfaceFacts> {
         let e = self.surfaces.get(&base)?;
-        Some(SurfaceFacts { made: e.made, format: e.format, width: e.width, height: e.height, levels: e.levels, layers: e.layers, volume: e.volume, depth: e.depth, written: any_level(&self.ledger.attempted, base) || e.native_made })
+        Some(SurfaceFacts { made: e.made, format: e.format, width: e.width, height: e.height, levels: e.levels, layers: e.layers, sw_mode: e.sw_mode, volume: e.volume, written: self.wrote(base, e) })
     }
 
     /// The base of the image whose memory `base` is: the depth image's own base for its stencil plane, else `base`.
@@ -1608,14 +1636,14 @@ impl NativeImages {
     /// recorded work of an earlier frame wrote it (the save of a later frame is the authority on the rest: a parked image
     /// that comes back goes through `touch`, which keeps it only when the save still proves its bytes).
     fn wrote(&self, base: u64, e: &Entry) -> bool {
-        any_level(&self.ledger.attempted, base) || e.native_made
+        any_level(&self.ledger.attempted, base) || e.native_made || e.prior_shape_wrote
     }
 
     /// The family and parked facts [`reshape_of`] decides on for `base`; None when no image is held there.
     fn reshape_facts(&self, base: u64) -> Option<(HeldShape, Vec<(Family, bool)>)> {
         let e = self.surfaces.get(&base)?;
-        let held = HeldShape { family: (e.format, e.width, e.height, e.volume), depth: e.made == Made::Depth || old::is_depth(e.format), wrote: self.wrote(base, e) };
-        let parked = self.parked.get(&base).map(|v| v.iter().map(|p| ((p.e.format, p.e.width, p.e.height, p.e.volume), p.shadowed)).collect()).unwrap_or_default();
+        let held = HeldShape { family: family_of(e), stencil: e.aspect.contains(vk::ImageAspectFlags::STENCIL), wrote: self.wrote(base, e) };
+        let parked = self.parked.get(&base).map(|v| v.iter().map(|p| (family_of(&p.e), p.shadowed)).collect()).unwrap_or_default();
         Some((held, parked))
     }
 
@@ -1636,9 +1664,18 @@ impl NativeImages {
     /// Makes the base hold the image the request needs (see [`reshape_of`]): `Ok(Some(unproven))` when a new image is to be
     /// made now (the base holds none; the caller makes it and calls [`NativeImages::unprove`] when `unproven`).
     fn reshape(&mut self, base: u64, ask: &AskedShape) -> Result<Option<bool>, &'static str> {
-        let Some(e) = self.surfaces.get(&base) else { return Ok(None) };
-        if (e.format, e.width, e.height, e.volume) == ask.family {
+        let Some(e) = self.surfaces.get(&base) else {
+            if self.parked.get(&base).is_some_and(|parked| parked.iter().any(|p| p.shadowed || p.e.native_made || p.e.prior_shape_wrote || !p.rows.attempted.is_empty())) {
+                return Err(name::SURFACE_ALIAS);
+            }
             return Ok(None);
+        };
+        if family_of(e) == ask.family || (ask.plane_of_held && !ask.write) {
+            return Ok(None);
+        }
+        // Two shapes bound for writing by one command would both report their writes to the same ledger row.
+        if ask.write && e.bound_writer == Some((self.frame_no, self.ledger.cmd)) {
+            return Err(name::SURFACE_ALIAS);
         }
         let Some((held, parked)) = self.reshape_facts(base) else { return Ok(None) };
         match reshape_of(&held, ask, &parked) {
@@ -1665,11 +1702,32 @@ impl NativeImages {
         }
     }
 
+    /// Create a new interpretation. If Vulkan creation fails, put back the image and write rows the reshape parked.
+    fn create_reshaped(&mut self, io: &mut Io<'_>, plan: Plan, reshaped: Option<bool>) -> Result<(), &'static str> {
+        let base = plan.base;
+        if let Err(why) = self.create(io, plan) {
+            if reshaped.is_some() {
+                if let Some(p) = self.parked.get_mut(&base).and_then(Vec::pop) {
+                    self.ledger.put_rows(base, p.rows);
+                    self.surfaces.insert(base, p.e);
+                }
+            }
+            return Err(why);
+        }
+        if reshaped == Some(true) {
+            // A fill during creation cannot certify bytes after the preceding shape's writer.
+            self.ledger.take_rows(base);
+            self.unprove(base);
+        }
+        Ok(())
+    }
+
     /// The image just made at `base` holds memory another shape's writer wrote: until a recorded write, its contents are
     /// unproven (a read of it is `image_contents_unproven`, a draw's destination read names it).
     fn unprove(&mut self, base: u64) {
         if let Some(e) = self.surfaces.get_mut(&base) {
             e.created_holes = true;
+            e.prior_shape_wrote = true;
             if e.made != Made::Texture {
                 e.pending.push(hole::IMAGE_CONTENTS_UNPROVEN.to_string());
             }
@@ -1931,18 +1989,21 @@ impl NativeImages {
                 height: p.height,
                 levels: p.levels,
                 layers: p.layers,
+                sw_mode: p.sw_mode,
                 depth: p.depth,
                 volume: p.volume,
                 aspect,
                 made: p.made,
                 views: HashMap::new(),
                 last: None,
+                bound_writer: None,
                 pending,
                 filled,
                 metadata: p.start_hole.is_some(),
                 touched: self.frame_no,
                 native_made: false,
                 created_holes,
+                prior_shape_wrote: false,
                 stale: false,
                 incomplete: false,
                 range: range.or(free.filter(|_| filled_with.is_some()).map(|f| f.0)),
@@ -2072,6 +2133,9 @@ impl NativeImages {
         if let Some(e) = self.surfaces.get_mut(&s.base) {
             if written {
                 // Fetched for writing: not yet a write (`mark_written` is, once the work is recorded).
+                if self.ledger.cmd != Unrun::NO_CMD {
+                    e.bound_writer = Some((self.frame_no, self.ledger.cmd));
+                }
                 self.ledger.attempt(s.base);
             }
             if written || e.last.is_none() {
@@ -2084,20 +2148,24 @@ impl NativeImages {
     fn target(&mut self, io: &mut Io<'_>, t: TargetSpec, made: Made, meta: Option<MetaBind>, stencil: Option<GuestRange>) -> Result<Surface, &'static str> {
         let depth = made == Made::Depth;
         // A bind of another format or size over memory an image of this base holds: a native engine's own image of the shape.
-        let unproven = self.reshape(t.base, &AskedShape { family: (t.format, t.width, t.height, false), depth, write: true })?;
-        // A target's image that has fewer layers than this bind names is made larger below (`grow`), so its first touch
-        // of a later frame keeps it as it keeps any other image of the spec.
-        let same = self.surfaces.get(&t.base).is_some_and(|e| !e.volume && (e.format, e.width, e.height, e.levels) == (t.format, t.width, t.height, 1) && (e.layers >= t.layers || e.made == made));
-        self.touch(io, t.base, same, t.compressed);
+        // An earlier read made a colour image of the depth plane (R32 over D32) when only reads touched it: the depth image
+        // replaces it, with the layers the read named too (see `replaces_depth_read`). Any other held image of another shape
+        // is parked below by `reshape`.
         let mut layers = t.layers;
         if depth {
-            // A read that came before the first bind made a colour image of the depth plane: only reads made it, so the
-            // depth image replaces it (see `replaces_depth_read`), with the layers the read named too.
             if let Some(f) = self.facts(t.base).filter(|f| replaces_depth_read(f, &t)) {
                 layers = layers.max(f.layers);
                 self.retire(t.base);
             }
-            // The same for an 8-bit image a read made of the stencil plane's memory.
+        }
+        let family = Family { format: t.format, width: t.width, height: t.height, volume_depth: None, levels: 1, sw_mode: t.sw_mode };
+        let unproven = self.reshape(t.base, &AskedShape { family, stencil: t.stencil, plane_of_held: false, write: true })?;
+        // A target's image that has fewer layers than this bind names is made larger below (`grow`), so its first touch
+        // of a later frame keeps it as it keeps any other image of the spec.
+        let same = self.surfaces.get(&t.base).is_some_and(|e| family_of(e) == family && (e.layers >= t.layers || e.made == made));
+        self.touch(io, t.base, same, t.compressed);
+        if depth {
+            // An 8-bit image a read made of the stencil plane's memory is replaced as the depth read's is.
             if t.stencil_base != 0 && t.stencil_base != t.base && self.stencil_of.get(&t.stencil_base) != Some(&t.base) {
                 match self.facts(t.stencil_base) {
                     Some(f) if replaces_stencil_read(&f, &t) => self.retire(t.stencil_base),
@@ -2109,7 +2177,7 @@ impl NativeImages {
         if let Some(e) = self.surfaces.get(&t.base) {
             // The same base, format, size and level count with more layers than the image has: the image grows. A texture's
             // image does not (its layers are what its T# named); anything else is a real reinterpretation.
-            if e.volume || (e.format, e.width, e.height, e.levels) != (t.format, t.width, t.height, 1) || (e.layers < t.layers && e.made != made) {
+            if family_of(e) != family || (e.layers < t.layers && e.made != made) {
                 return Err(name::SURFACE_ALIAS);
             }
             if e.layers < t.layers {
@@ -2130,6 +2198,7 @@ impl NativeImages {
                 height: t.height,
                 levels: 1,
                 layers,
+                sw_mode: t.sw_mode,
                 cube: false,
                 volume: false,
                 depth: 1,
@@ -2141,10 +2210,7 @@ impl NativeImages {
                 view: None,
                 dcc_saved,
             };
-            self.create(io, plan)?;
-            if unproven == Some(true) {
-                self.unprove(t.base);
-            }
+            self.create_reshaped(io, plan, unproven)?;
         }
         if let Some(m) = meta {
             self.meta_clear(io, &t, m);
@@ -2179,6 +2245,9 @@ impl NativeImages {
     /// flags carry over, and the write ledger (by base, level and layer) is kept: a layer nothing wrote stays unproven.
     /// Cost: once per surface and growth; a carried frame pays nothing.
     fn grow(&mut self, io: &mut Io<'_>, base: u64, layers: u32) -> Result<(), &'static str> {
+        if self.surfaces.get(&base).is_some_and(|e| e.bound_writer == Some((self.frame_no, self.ledger.cmd))) {
+            return Err(name::SURFACE_ALIAS);
+        }
         let Some(old) = self.surfaces.remove(&base) else { return Ok(()) };
         // The copied layers hold what the old image held, so their ledger stays what it was: a clear `create` makes of
         // the new image records every layer, the copied ones too, and would drop a refused writer of one of them.
@@ -2192,6 +2261,7 @@ impl NativeImages {
             height: old.height,
             levels: old.levels,
             layers,
+            sw_mode: old.sw_mode,
             cube: false,
             volume: false,
             depth: 1,
@@ -2221,6 +2291,7 @@ impl NativeImages {
         self.ledger.refused.extend(kept_refused);
         let c = ctx();
         let Some(new) = self.surfaces.get_mut(&base) else { return Err(name::IMAGE_CREATE) };
+        new.prior_shape_wrote = old.prior_shape_wrote;
         io.rec.image_use(old.image, old.aspect, Use::TransferSrc);
         io.rec.image_use(new.image, new.aspect, Use::TransferDst);
         let regions: Vec<vk::ImageCopy> = (0..old.levels)
@@ -2350,18 +2421,23 @@ impl NativeImages {
                 return self.stencil_surface(io, &s, write, dbase, &f);
             }
         }
-        let volume = (s.dim == Dim::D3, s.depth);
         // A T# of another format or size over memory an image of this base holds: see `reshape_of`.
-        let unproven = self.reshape(t.base, &AskedShape { family: (s.format, t.width, t.height, s.dim == Dim::D3), depth: old::is_depth(s.format), write })?;
-        let same = self.facts(t.base).is_some_and(|e| {
-            if reads_depth_plane(&e, &s) {
+        let family = family_of_spec(&s);
+        let plane_of_held = self.facts(t.base).is_some_and(|f| reads_depth_plane(&f, &s));
+        let stencil = old::aspects(s.format).contains(vk::ImageAspectFlags::STENCIL);
+        let unproven = self.reshape(t.base, &AskedShape { family, stencil, plane_of_held, write })?;
+        let same = self.surfaces.get(&t.base).is_some_and(|e| {
+            if plane_of_held {
                 e.levels >= s.levels && (e.layers >= s.layers || e.made == Made::Depth)
             } else {
-                (e.volume, e.depth) == volume && (e.format, e.width, e.height) == (s.format, t.width, t.height) && e.levels >= s.levels && e.layers >= s.layers
+                family_of(e) == family && e.layers >= s.layers
             }
         });
         self.touch(io, t.base, same, s.dcc);
         let depth_read = self.facts(t.base).is_some_and(|f| reads_depth_plane(&f, &s));
+        if depth_read && matches!(s.dim, Dim::Cube | Dim::CubeArray) {
+            return Err(name::SURFACE_ALIAS);
+        }
         // A read of more layers than the depth target's image has (a bind of one slice came first): the image grows.
         if depth_read && !write && self.surfaces.get(&t.base).is_some_and(|e| e.made == Made::Depth && e.levels >= s.levels && e.layers < s.layers) {
             self.grow(io, t.base, s.layers)?;
@@ -2391,7 +2467,7 @@ impl NativeImages {
                 let extent = vk::Extent3D { width: (t.width >> s.base_level).max(1), height: (t.height >> s.base_level).max(1), depth: 1 };
                 return Ok(self.remember(Surface { base: t.base, image, view, format, extent, aspect: vk::ImageAspectFlags::DEPTH, image_aspect }, false));
             }
-            if (e.volume, e.depth) != volume || (e.format, e.width, e.height) != (s.format, t.width, t.height) || e.levels < s.levels || e.layers < s.layers {
+            if family_of(e) != family || e.layers < s.layers {
                 return Err(name::SURFACE_ALIAS);
             }
             // Only the creating T#'s view interval was filled: a view of other levels would read the hole pattern as data.
@@ -2411,6 +2487,7 @@ impl NativeImages {
                 height: t.height,
                 levels: s.levels,
                 layers: s.layers,
+                sw_mode: t.sw_mode,
                 cube: matches!(s.dim, Dim::Cube | Dim::CubeArray),
                 volume: s.dim == Dim::D3,
                 depth: s.depth,
@@ -2422,10 +2499,7 @@ impl NativeImages {
                 view: view_fill(&s),
                 dcc_saved,
             };
-            self.create(io, plan)?;
-            if unproven == Some(true) {
-                self.unprove(t.base);
-            }
+            self.create_reshaped(io, plan, unproven)?;
         }
         // A storage view is single level and keeps the identity mapping; a sampled view carries the T#'s swizzle.
         let ty = match s.dim {
@@ -2535,7 +2609,7 @@ impl ImageStore for NativeImages {
         let stencil_ok = t.stencil_base == 0 || self.stencil_of.get(&t.stencil_base) == Some(&t.base);
         stencil_ok
             && self.surfaces.get(&t.base).is_some_and(|e| {
-                e.touched == self.frame_no && (e.format, e.width, e.height, e.levels) == (t.format, t.width, t.height, 1) && e.layers >= t.layers
+                e.touched == self.frame_no && !e.volume && (e.format, e.width, e.height, e.levels, e.sw_mode) == (t.format, t.width, t.height, 1, t.sw_mode) && e.layers >= t.layers
             })
     }
 
@@ -2678,20 +2752,23 @@ impl ImageStore for NativeImages {
             return Vec::new();
         }
         let (Some(e), Some(f)) = (self.surfaces.get(&t.base), self.facts(t.base)) else { return Vec::new() };
-        if e.touched != self.frame_no || reads_depth_plane(&f, &s) {
+        if e.touched != self.frame_no {
             return Vec::new();
         }
-        if (e.format, e.width, e.height, e.volume) != (s.format, t.width, t.height, s.dim == Dim::D3) {
+        let plane_of_held = reads_depth_plane(&f, &s);
+        if plane_of_held {
+            return if write || matches!(s.dim, Dim::Cube | Dim::CubeArray) { vec![name::SURFACE_ALIAS] } else { Vec::new() };
+        }
+        if family_of(e) != family_of_spec(&s) {
             // Another shape of the memory: the reshape rule decides (a refusal is the only thing it can say before it acts).
             let Some((held, parked)) = self.reshape_facts(t.base) else { return Vec::new() };
-            let ask = AskedShape { family: (s.format, t.width, t.height, s.dim == Dim::D3), depth: old::is_depth(s.format), write };
+            let ask = AskedShape { family: family_of_spec(&s), stencil: old::aspects(s.format).contains(vk::ImageAspectFlags::STENCIL), plane_of_held, write };
             return match reshape_of(&held, &ask, &parked) {
-                Reshape::Refuse => vec![name::SURFACE_ALIAS],
-                Reshape::Keep => vec![name::SURFACE_ALIAS],
+                Reshape::Refuse | Reshape::Keep => vec![name::SURFACE_ALIAS],
                 _ => Vec::new(),
             };
         }
-        if (e.volume, e.depth) != (s.dim == Dim::D3, s.depth) || e.levels < s.levels || e.layers < s.layers {
+        if e.layers < s.layers {
             return vec![name::SURFACE_ALIAS];
         }
         let layers = (s.base_layer, s.view_layers);

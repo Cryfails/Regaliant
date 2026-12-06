@@ -71,12 +71,12 @@ fn texture_spec_cube_array_and_mips() {
     a[4] = 7 | (2 << 16);
     let s = texture_spec(&a).unwrap();
     assert_eq!((s.dim, s.layers, s.base_layer, s.view_layers), (Dim::D2Array, 8, 2, 6));
-    // slice_xor_unmodeled is a layout refusal (a hole), not a decode refusal.
+    // An array of the game's mode 27 has a layout: the slice XOR is modelled.
     let mut x = good();
     x[3] = (x[3] & !(0x1f << 20) & 0x0fff_ffff) | (13 << 28) | (27 << 20);
     x[4] = 3;
     let s = texture_spec(&x).unwrap();
-    assert_eq!(s.layout.unwrap_err(), Refusal::SliceXorUnmodeled);
+    assert_eq!(s.layout.unwrap().slice_size, 65536);
 }
 
 #[test]
@@ -785,11 +785,10 @@ fn the_memory_a_surface_covers_counts_every_array_slice_and_names_what_it_cannot
     use super::super::compute::GuestRange;
     // good(): one 64 KiB slice at base 0x1000_0000.
     assert_eq!(texture_bytes(&good()), Ok(GuestRange { base: 0x1000_0000, len: 64 * 1024 }));
-    // Mode 27 (the game's own record), four slices: the layout refuses the slice XOR it does not model, the extent is
-    // four slices all the same.
+    // Mode 27 (the game's own record), four slices: the layout models the slice XOR, the extent is four slices.
     let one = SurfaceDesc { sw_mode: 27, format: 56, width: 256, height: 256, levels: 1, slices: 1, linear_pitch: None };
     let four = SurfaceDesc { slices: 4, ..one };
-    assert_eq!(NativeLayout::for_game(&four).unwrap_err().name(), "detile_slice_xor_unmodeled");
+    assert_eq!(NativeLayout::for_game(&four).unwrap().slice_size, NativeLayout::for_game(&one).unwrap().slice_size);
     let slice = NativeLayout::for_game(&one).unwrap().slice_size;
     assert_eq!(extent_bytes(&four), Ok(4 * slice));
     // A mode whose pattern is not proven for the console has no extent here, by the layout's own name.
@@ -1536,13 +1535,13 @@ fn a_fill_covers_a_surface_only_over_its_whole_footprint_and_a_later_write_cuts_
 }
 
 #[test]
-fn a_slice_xor_refusal_still_has_one_slice_extent_and_no_other_refusal_has() {
-    // The title's G-buffer array: 4 slices of 3840x2160 R32_UINT in 64 KiB R_X (mode 27). The layout refuses the slice XOR;
-    // one slice is 0x1fe0000 bytes, the stride of the game's own four fills of it.
+fn modeled_slice_xor_keeps_the_surface_extent() {
+    // An array of 4 slices of 3840x2160 R32_UINT in 64 KiB R_X (mode 27): the layout models the slice XOR, one slice is
+    // 0x1fe0000 bytes, the stride of the game's own four fills of it, and no refusal is left to take an extent from.
     let desc = SurfaceDesc { sw_mode: 27, format: layout_format(4), width: 3840, height: 2160, levels: 1, slices: 4, linear_pitch: None };
     let layout = NativeLayout::for_game(&desc);
-    assert_eq!(layout.as_ref().unwrap_err(), &Refusal::SliceXorUnmodeled);
-    assert_eq!(slice_extent(&layout, &desc), Some(0x1fe0000));
+    assert_eq!(layout.as_ref().unwrap().slice_size, 0x1fe0000);
+    assert_eq!(slice_extent(&layout, &desc), None);
     assert_eq!(extent_bytes(&desc), Ok(4 * 0x1fe0000));
     // One slice has a layout: no extent is needed from the refusal. A mode with no table keeps its own refusal.
     let one = SurfaceDesc { slices: 1, ..desc };
@@ -1641,7 +1640,7 @@ fn saved_rgba(base: u64, vkformat: i32) -> SavedTexels {
 }
 
 fn plan_of(s: &TextureSpec) -> Plan {
-    Plan { base: s.t.base, format: s.format, width: s.t.width, height: s.t.height, levels: s.levels, layers: s.layers, cube: false, volume: s.dim == Dim::D3, depth: s.depth, made: Made::Texture, layout: s.layout.clone(), slice_extent: slice_extent(&s.layout, &s.desc), start_hole: None, stencil_hole: false, view: view_fill(s), dcc_saved: false }
+    Plan { base: s.t.base, format: s.format, width: s.t.width, height: s.t.height, levels: s.levels, layers: s.layers, sw_mode: s.t.sw_mode, cube: false, volume: s.dim == Dim::D3, depth: s.depth, made: Made::Texture, layout: s.layout.clone(), slice_extent: slice_extent(&s.layout, &s.desc), start_hole: None, stencil_hole: false, view: view_fill(s), dcc_saved: false }
 }
 
 #[test]
@@ -1768,7 +1767,7 @@ fn a_dcc_texture_has_no_start_hole_only_when_saved_texels_fit_whole() {
 
 /// What the store holds of one image, as the planning rules ask.
 fn held(made: Made, format: vk::Format, written: bool) -> SurfaceFacts {
-    SurfaceFacts { made, format, width: 3840, height: 2160, levels: 1, layers: 1, volume: false, depth: 1, written }
+    SurfaceFacts { made, format, width: 3840, height: 2160, levels: 1, layers: 1, sw_mode: 24, volume: false, written }
 }
 
 /// The title's depth target: D32 with stencil, 3840x2160, one layer, HTILE on, its stencil plane at 0x10c9860000.
@@ -1816,6 +1815,7 @@ fn a_depth_bind_replaces_an_image_only_reads_made() {
     // A read of more or fewer layers than the target names is replaced too: the depth image has the larger count.
     assert!(replaces_depth_read(&SurfaceFacts { layers: 80, ..held(Made::Texture, vk::Format::R32_SFLOAT, false) }, &t));
     assert!(!replaces_depth_read(&SurfaceFacts { levels: 2, ..held(Made::Texture, vk::Format::R32_SFLOAT, false) }, &t));
+    assert!(!replaces_depth_read(&SurfaceFacts { sw_mode: 27, ..held(Made::Texture, vk::Format::R32_SFLOAT, false) }, &t));
     // The 16-bit family replaces for a 16-bit target only.
     let d16 = TargetSpec { format: vk::Format::D16_UNORM, ..t };
     assert!(replaces_depth_read(&held(Made::Texture, vk::Format::R16_UNORM, false), &d16));
@@ -1840,6 +1840,7 @@ fn the_planes_of_a_depth_image_are_read_through_the_depth_and_the_stencil_aspect
     let depth = plane_tsharp(0x10c7880000, 22);
     assert_eq!(depth.format, vk::Format::R32_SFLOAT);
     assert!(reads_depth_plane(&img, &depth));
+    assert!(!reads_depth_plane(&SurfaceFacts { sw_mode: 27, ..img }, &depth));
     // gfx #59: the 8_UINT T# at the stencil base is the stencil plane (unsigned, 8 bits, the image's size, one layer).
     let stencil = plane_tsharp(0x10c9860000, 5);
     assert_eq!(stencil.format, vk::Format::R8_UINT);
@@ -1882,17 +1883,21 @@ fn each_plane_of_a_depth_image_is_named_once_of_its_own() {
 }
 
 fn fam(format: vk::Format, w: u32, h: u32) -> Family {
-    (format, w, h, false)
+    Family { format, width: w, height: h, volume_depth: None, levels: 1, sw_mode: 24 }
 }
 
 #[test]
 fn another_shape_of_one_memory_block_is_its_own_image_and_a_read_of_overwritten_memory_stays_refused() {
     let r32 = fam(vk::Format::R32_SFLOAT, 1024, 1024);
     let rgba = fam(vk::Format::R16G16B16A16_SFLOAT, 1920, 1080);
-    let held = |family, wrote| HeldShape { family, depth: false, wrote };
-    let ask = |family, write| AskedShape { family, depth: false, write };
-    // The same format and size: not a reshape (the level and layer rules decide).
+    let held = |family, wrote| HeldShape { family, stencil: false, wrote };
+    let ask = |family, write| AskedShape { family, stencil: false, plane_of_held: false, write };
+    // Identical addressing: no reshape. Different swizzle modes or mip chains may interpret different bytes.
     assert_eq!(reshape_of(&held(r32, true), &ask(r32, false), &[]), Reshape::Keep);
+    for different in [Family { sw_mode: 27, ..r32 }, Family { levels: 3, ..r32 }] {
+        assert_eq!(reshape_of(&held(r32, true), &ask(different, false), &[]), Reshape::Refuse);
+        assert_eq!(reshape_of(&held(r32, false), &ask(different, false), &[]), Reshape::New { unproven: false });
+    }
     // The title: an R32 array only read, then a colour write or a read of the RGBA16F shape: a new image from the save.
     assert_eq!(reshape_of(&held(r32, false), &ask(rgba, true), &[]), Reshape::New { unproven: false });
     assert_eq!(reshape_of(&held(r32, false), &ask(rgba, false), &[]), Reshape::New { unproven: false });
@@ -1905,11 +1910,25 @@ fn another_shape_of_one_memory_block_is_its_own_image_and_a_read_of_overwritten_
     assert_eq!(reshape_of(&held(rgba, false), &ask(r32, false), &[(r32, true)]), Reshape::Refuse);
     assert_eq!(reshape_of(&held(rgba, true), &ask(r32, true), &[(r32, false)]), Reshape::Replace(0));
     assert_eq!(reshape_of(&held(rgba, false), &ask(r32, true), &[(rgba, false), (r32, true)]), Reshape::Replace(1));
-    // Depth, stencil and volume images keep the checks that refuse them.
-    assert_eq!(reshape_of(&HeldShape { depth: true, ..held(r32, true) }, &ask(rgba, true), &[]), Reshape::Keep);
-    assert_eq!(reshape_of(&held(r32, false), &AskedShape { depth: true, ..ask(rgba, true) }, &[]), Reshape::Keep);
-    assert_eq!(reshape_of(&held(r32, false), &ask((vk::Format::R32_SFLOAT, 1024, 1024, true), false), &[]), Reshape::Keep);
-    assert_eq!(reshape_of(&held((vk::Format::R32_SFLOAT, 1024, 1024, true), false), &ask(rgba, false), &[]), Reshape::Keep);
+    // A depth image, a colour image and a volume are shapes like any other: a depth bind over a written colour image is a new
+    // depth image with unproven contents; a colour write over a written depth image the same. Access through the depth
+    // plane's own format is left to the aspect checks, as is a change involving a separate stencil plane.
+    let d32 = fam(vk::Format::D32_SFLOAT, 1024, 1024);
+    assert_eq!(reshape_of(&held(r32, true), &ask(d32, true), &[]), Reshape::New { unproven: true });
+    assert_eq!(reshape_of(&held(r32, false), &ask(d32, true), &[]), Reshape::New { unproven: false });
+    assert_eq!(reshape_of(&held(d32, true), &ask(rgba, true), &[]), Reshape::New { unproven: true });
+    assert_eq!(reshape_of(&held(d32, true), &ask(rgba, false), &[]), Reshape::Refuse);
+    let plane = |write| AskedShape { family: r32, stencil: false, plane_of_held: true, write };
+    assert_eq!(reshape_of(&held(d32, true), &plane(false), &[]), Reshape::Keep);
+    assert_eq!(reshape_of(&held(d32, true), &plane(true), &[]), Reshape::Keep);
+    let ds = fam(vk::Format::D32_SFLOAT_S8_UINT, 1024, 1024);
+    assert_eq!(reshape_of(&HeldShape { stencil: true, ..held(ds, true) }, &ask(rgba, true), &[]), Reshape::Keep);
+    assert_eq!(reshape_of(&held(rgba, true), &AskedShape { stencil: true, ..ask(ds, true) }, &[]), Reshape::Keep);
+    let vol = Family { volume_depth: Some(16), sw_mode: 9, ..r32 };
+    assert_eq!(reshape_of(&held(r32, false), &ask(vol, false), &[]), Reshape::New { unproven: false });
+    assert_eq!(reshape_of(&held(vol, true), &ask(r32, false), &[]), Reshape::Refuse);
+    assert_eq!(reshape_of(&held(vol, true), &ask(Family { volume_depth: Some(32), ..vol }, true), &[]), Reshape::New { unproven: true });
+    assert_eq!(reshape_of(&held(vol, true), &ask(vol, true), &[]), Reshape::Keep);
 }
 
 #[test]

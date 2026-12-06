@@ -828,7 +828,7 @@ fn image_op_kinds_by_name() {
     for n in ["image_sample_c", "image_sample_c_l", "image_gather4_c", "image_gather4_c_lz", "image_load_pck", "image_load_mip_pck_sgn", "image_atomic_add", "image_get_resinfo", "image_get_lod"] {
         assert_eq!(k(n), other, "{n}");
     }
-    assert_eq!(envelope::kind_of(None), other);
+    assert_eq!(envelope::kind_of(None), ImageUses { other: true, forms: envelope::F_OTHER, ..Default::default() });
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1127,6 +1127,91 @@ fn round5_rows_are_accepted_and_read_as_one() {
     }
 }
 
+/// The uses of a program with the given image instruction names.
+fn uses_named(names: &[&str]) -> ImageUses {
+    names.iter().fold(ImageUses::default(), |u, n| u.merge(envelope::kind_of(Some(n))))
+}
+
+/// The names of the instructions a round 5 compare row's forms stand for.
+fn names_of(forms: u16) -> Vec<&'static str> {
+    use envelope::*;
+    [
+        (F_LOAD, "image_load"),
+        (F_SAMPLE_L, "image_sample_l"),
+        (F_SAMPLE_LZ, "image_sample_lz"),
+        (F_RESINFO, "image_get_resinfo"),
+        (F_SAMPLE_C_LZ, "image_sample_c_lz"),
+        (F_GATHER4_C_LZ_O, "image_gather4_c_lz_o"),
+    ]
+    .into_iter()
+    .filter(|(f, _)| forms & f != 0)
+    .map(|(_, n)| n)
+    .collect()
+}
+
+/// Every round 5 resource-info and compare row: accepted alone and for each form subset, read as the bit 31 = 1 T# is;
+/// refused with another instruction beside it, another size, or in the rows of the other tables.
+#[test]
+fn round5q_rows() {
+    use envelope::*;
+    assert_eq!(ROWS5Q.len(), 7);
+    for r in ROWS5Q.iter() {
+        assert!(r.witnesses.starts_with("871a998b rl_probe5 case ") && r.forms & F_QC != 0 && r.forms & (F_UNLISTED | F_OTHER) == 0 && r.size.is_some(), "{r:?}");
+        let zero = row3_tsharp(r);
+        let mut one = zero;
+        one[2] |= 1 << 31;
+        let mut sets: Vec<u16> = (0..16).map(|b| r.forms & (1 << b)).filter(|f| *f != 0).collect();
+        sets.push(r.forms);
+        for f in sets {
+            let u = uses_named(&names_of(f));
+            assert_eq!(u.forms, f, "{r:?}");
+            assert_eq!(envelope::check(&zero, u), Ok(()), "{r:?} forms {f}");
+            if let Ok(o) = texture_spec(&one) {
+                let z = texture_spec_for(&zero, u).unwrap();
+                assert_eq!((z.format, z.dim, z.levels, z.layers, z.base_level, z.view_levels, z.dcc), (o.format, o.dim, o.levels, o.layers, o.base_level, o.view_levels, o.dcc), "{r:?}");
+            }
+        }
+        // Not measured: another size.
+        let (w, h) = r.size.unwrap();
+        let mut t = tsharp(r.ty, u32::from(r.format), (w + 1, h), (r.base, r.last, r.max_mip), r.dcc, 0);
+        t[4] = r.depth.map_or(0, |d| d - 1);
+        assert!(envelope::check(&t, uses_named(&names_of(r.forms))).is_err(), "{r:?}");
+        // An instruction without a form beside it (and any extra measured form the row does not list).
+        for extra in ["image_atomic_add", "image_sample_c", "image_get_lod"] {
+            let mut n = names_of(r.forms);
+            n.push(extra);
+            assert!(envelope::check(&zero, uses_named(&n)).is_err(), "{r:?} {extra}");
+        }
+        let all = uses_named(&["image_get_resinfo", "image_sample_c_lz", "image_gather4_c_lz_o", "image_load", "image_sample_l", "image_sample_lz"]);
+        assert!(envelope::check(&zero, all).is_err(), "{r:?}");
+    }
+    // The ROWS3 71/0-5-5 row takes sample_l/lz, but not with a resource-info instruction.
+    let r3 = ROWS3.iter().find(|r| r.format == 71 && !r.dcc && r.last == 5 && r.max_mip == 5 && r.base == 0).unwrap();
+    assert_eq!(envelope::check(&row3_tsharp(r3), uses_named(&["image_get_resinfo", "image_sample_l", "image_sample_lz"])), Err("texture_resource_level_zero:levels"));
+    // The ROWS4 chain row (512x256 chain, F_SAMPLE_L | F_LOAD) with resinfo and sample_l is case 29's row only: ROWS5Q's row for it is
+    // the 0-8-8 chain, and the single level 3 of that chain is not one.
+    let lvl3 = tsharp(9, 22, (512, 256), (3, 3, 8), false, 0);
+    assert_eq!(envelope::check(&lvl3, uses_named(&["image_get_resinfo", "image_sample_l"])), Err("texture_resource_level_zero:levels"));
+    // Case 29's fields with a compare form the probe did not run.
+    let c29 = tsharp(9, 22, (512, 256), (0, 8, 8), false, 0);
+    assert_eq!(envelope::check(&c29, uses_named(&["image_get_resinfo", "image_sample_l"])), Ok(()));
+    assert!(envelope::check(&c29, uses_named(&["image_get_resinfo", "image_sample_l", "image_sample_c"])).is_err());
+    // Case 15's fields with an atomic.
+    let c15 = tsharp(9, 22, (1920, 1080), (0, 0, 0), false, 0);
+    assert_eq!(envelope::check(&c15, uses_named(&["image_get_resinfo", "image_load"])), Ok(()));
+    assert!(envelope::check(&c15, uses_named(&["image_get_resinfo", "image_load", "image_atomic_add"])).is_err());
+    // Must change nothing: every row of the four earlier tables gives the same result as before, and a `{other: true}` use
+    // beside the listed forms of those rows is still refused.
+    for r in ROWS3.iter().chain(ROWS4.iter()).chain(ROWS5.iter()) {
+        let t = row3_tsharp(r);
+        assert_eq!(envelope::check(&t, uses_of(r.forms)), Ok(()), "{r:?}");
+        assert!(envelope::check(&t, ImageUses { other: true, ..uses_of(r.forms) }).is_err(), "{r:?}");
+        // A resource-info use is refused there unless it is one of ROWS5Q's own T# (the same fields, which is its row).
+        let q = ROWS5Q.iter().any(|q| (q.ty, q.format, q.dcc, q.base, q.last, q.max_mip, q.size.unwrap(), q.depth) == (r.ty, r.format, r.dcc, r.base, r.last, r.max_mip, r.size.unwrap_or((256, 256)), r.depth));
+        assert_eq!(envelope::check(&t, uses_named(&["image_get_resinfo"])).is_ok(), q, "{r:?}");
+    }
+}
+
 /// Where it must change nothing: the existing rgba8 sample/gather/fetch row, a round 3 `F_SAMPLE_L_LZ` row (both
 /// `sample_l` and `sample_lz` stay accepted), and a bit 31 = 1 T# are as before; the category rows take no store.
 #[test]
@@ -1174,8 +1259,12 @@ fn round3_forms_by_name() {
     for n in ["image_sample_b", "image_sample_cl", "image_sample_o", "image_gather4_l", "image_gather4", "image_gather4_lz_o"] {
         assert_eq!(f(n), F_UNLISTED, "{n}");
     }
+    assert_eq!((f("image_get_resinfo"), f("image_sample_c_lz"), f("image_gather4_c_lz_o")), (F_RESINFO, F_SAMPLE_C_LZ, F_GATHER4_C_LZ_O));
+    assert_eq!(F_QC, F_RESINFO | F_SAMPLE_C_LZ | F_GATHER4_C_LZ_O);
+    for n in ["image_sample_c", "image_sample_c_l", "image_gather4_c", "image_gather4_c_lz", "image_get_lod", "image_atomic_add", "image_load_pck"] {
+        assert_eq!(f(n), F_OTHER, "{n}");
+    }
     for n in ["image_sample_c_lz", "image_gather4_c_lz_o", "image_get_resinfo", "image_load_pck"] {
-        assert_eq!(f(n), 0, "{n}");
         assert!(envelope::kind_of(Some(n)).other);
     }
     let m = envelope::kind_of(Some("image_sample_l")).merge(envelope::kind_of(Some("image_load")));

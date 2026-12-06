@@ -660,6 +660,17 @@ pub fn extent_bytes(desc: &SurfaceDesc) -> Result<u64, &'static str> {
     layout.slice_size.checked_mul(u64::from(desc.slices.max(1))).ok_or("extent_overflow")
 }
 
+/// The bytes of one array slice of a surface whose layout refused as `detile_slice_xor_unmodeled`, and only then. The
+/// refusal is about which address inside a 4 KiB block holds a texel of slice 1 and up, so it does not touch the slice
+/// size (`extent_bytes`); a one-slice layout of the same description gives it. Every other layout refusal leaves the
+/// extent unknown and gives None.
+fn slice_extent(layout: &Result<NativeLayout, Refusal>, desc: &SurfaceDesc) -> Option<u64> {
+    match layout {
+        Err(Refusal::SliceXorUnmodeled) => NativeLayout::for_game(&SurfaceDesc { slices: 1, ..*desc }).ok().map(|l| l.slice_size),
+        _ => None,
+    }
+}
+
 /// The guest memory a target covers, or the name of why its extent is not known.
 pub fn target_bytes(t: &TargetSpec, depth: bool) -> Result<super::compute::GuestRange, &'static str> {
     Ok(super::compute::GuestRange { base: t.base, len: extent_bytes(&target_desc(t, depth))? })
@@ -1155,6 +1166,8 @@ struct Entry {
     /// Its guest range (base, bytes) and the stride of a layer; None when `detile.rs` has no layout for it.
     range: Option<(u64, u64)>,
     slice: Option<u64>,
+    /// The bytes of one array slice when the layout refused only as `detile_slice_xor_unmodeled` (see `slice_extent`).
+    slice_extent: Option<u64>,
     /// A depth image's stencil plane: its guest base and bytes. The T# at that base reads the image's stencil aspect.
     stencil: Option<(u64, u64)>,
     /// The detile layout it was made with (its slice size is what a grown image's range is made of).
@@ -1289,6 +1302,8 @@ struct Plan {
     made: Made,
     /// The detile layout, or why there is none.
     layout: Result<NativeLayout, Refusal>,
+    /// The bytes of one array slice when `layout` refused only as `detile_slice_xor_unmodeled` ([`slice_extent`]).
+    slice_extent: Option<u64>,
     /// The frame-start contents are not usable whatever the save holds (DCC, HTILE): the hole's name.
     start_hole: Option<&'static str>,
     /// A depth image's stencil plane exists and its contents are a hole.
@@ -1843,9 +1858,12 @@ impl NativeImages {
             Ok(l) => (Some((p.base, l.slice_size * p.layers as u64)), Some(l.slice_size)),
             Err(_) => (None, None),
         };
+        // The extent of a layout that refused only as `detile_slice_xor_unmodeled`: enough to say whether one byte fills
+        // the whole surface, since a surface whose every byte is one value reads the same under any address order.
+        let free = p.slice_extent.map(|sz| ((p.base, sz * p.layers as u64), sz));
         // Memory a recorded dispatch filled with one byte over the surface's whole extent: the clear value that byte
         // means in the format, recorded instead of an upload (nothing of the save or the hole pattern is in it).
-        let fill_byte = match range {
+        let fill_byte = match range.or(free.map(|f| f.0)) {
             Some((base, len)) if p.start_hole.is_none() => self.fill_over(base, base + len),
             _ => None,
         };
@@ -1927,8 +1945,9 @@ impl NativeImages {
                 created_holes,
                 stale: false,
                 incomplete: false,
-                range,
-                slice,
+                range: range.or(free.filter(|_| filled_with.is_some()).map(|f| f.0)),
+                slice: slice.or(free.filter(|_| filled_with.is_some()).map(|f| f.1)),
+                slice_extent: p.slice_extent,
                 stencil: None,
                 layout: p.layout.clone(),
                 stencil_hole: p.stencil_hole,
@@ -2099,6 +2118,7 @@ impl NativeImages {
         } else {
             let desc = target_desc(&TargetSpec { layers, ..t }, depth);
             let layout = NativeLayout::for_game(&desc);
+            let slice_extent = slice_extent(&layout, &desc);
             // A colour target with DCC whose old-core image the save holds whole: the native image is plain and takes
             // the saved values; no DCC byte is decoded. Else the DCC start hole stays. A recorded one-byte fill over its
             // memory keeps the hole too: the fill wrote the data bytes, not the DCC keys, so neither it nor the save is proven.
@@ -2115,6 +2135,7 @@ impl NativeImages {
                 depth: 1,
                 made,
                 layout,
+                slice_extent,
                 start_hole: (t.compressed && !dcc_saved).then_some(if depth { name::TARGET_HTILE } else { name::TARGET_DCC }),
                 stencil_hole: depth && t.stencil,
                 view: None,
@@ -2176,6 +2197,7 @@ impl NativeImages {
             depth: 1,
             made: old.made,
             layout: old.layout.clone(),
+            slice_extent: old.slice_extent,
             start_hole: old.metadata.then_some(match old.made {
                 Made::Depth => name::TARGET_HTILE,
                 Made::Color => name::TARGET_DCC,
@@ -2394,6 +2416,7 @@ impl NativeImages {
                 depth: s.depth,
                 made: Made::Texture,
                 layout: s.layout.clone(),
+                slice_extent: slice_extent(&s.layout, &s.desc),
                 start_hole: (s.dcc && !dcc_saved).then_some(name::TEXTURE_DCC),
                 stencil_hole: false,
                 view: view_fill(&s),

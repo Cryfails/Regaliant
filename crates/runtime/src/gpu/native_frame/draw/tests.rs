@@ -1221,6 +1221,29 @@ fn a_draw_that_writes_nothing_is_inert_and_draws_no_pixel_and_asks_no_store() {
 }
 
 #[test]
+fn a_metadata_draw_whose_stages_did_not_prepare_is_inert_when_its_code_stores_nothing() {
+    // The stages' descriptors cannot be read (a block the GPU wrote this frame): the registers write nothing and the code
+    // stores nothing, so the draw is as inert as the one whose stages prepared.
+    CODE_ONLY.with(|c| *c.borrow_mut() = Some(Ok(vec![])));
+    let mut r = rig();
+    *r.script.borrow_mut() = Some(Err(refusal::STAGE_PREPARE_FAILED));
+    assert_eq!(r.auto(&decompress_regs()), Verdict::Done);
+    assert!(r.take().is_empty() && r.holes.0.is_empty());
+    // Must change nothing: an ordinary draw (a colour slot written) that does not prepare is still refused,
+    let mut r = rig();
+    *r.script.borrow_mut() = Some(Err(refusal::STAGE_PREPARE_FAILED));
+    assert_eq!(r.auto(&regs_with(0x10d0980000)), Verdict::Skip(refusal::STAGE_PREPARE_FAILED));
+    // and so is a draw with no effect in its registers whose code stores, or whose code is not known.
+    for code in [Ok(vec![code_buffer_store()]), Err("store_flat"), Err("draw_stages_unprepared")] {
+        CODE_ONLY.with(|c| *c.borrow_mut() = Some(code));
+        let mut r = rig();
+        *r.script.borrow_mut() = Some(Err(refusal::STAGE_PREPARE_FAILED));
+        assert_eq!(r.auto(&decompress_regs()), Verdict::Skip(refusal::STAGE_PREPARE_FAILED));
+    }
+    CODE_ONLY.with(|c| *c.borrow_mut() = None);
+}
+
+#[test]
 fn a_draw_with_any_effect_is_not_inert() {
     let (vs, ps, _) = textured(0x1000, 0x10_0100);
     let ps = ps.unwrap();

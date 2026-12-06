@@ -202,6 +202,23 @@ pub struct Surface {
     pub aspect: vk::ImageAspectFlags,
 }
 
+/// The image operations a program applies to one image resource, by kind. All false: nothing is proven (a resource no
+/// instruction names). `other` is any instruction that is not a plain sample, a non-compare gather or a fetch
+/// (compare, store, atomic, resource info, lod query, an unnamed opcode).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct ImageUses {
+    pub sample: bool,
+    pub gather: bool,
+    pub fetch: bool,
+    pub other: bool,
+}
+
+impl ImageUses {
+    pub fn merge(self, o: ImageUses) -> ImageUses {
+        ImageUses { sample: self.sample || o.sample, gather: self.gather || o.gather, fetch: self.fetch || o.fetch, other: self.other || o.other }
+    }
+}
+
 /// Lane D: surfaces from saved memory and registers. A surface is created at its first use and found again by its
 /// guest base, so a texture read after a target or a compute write in this frame is the same image. Contents of
 /// a surface read before anything in the frame wrote it: detiled from the arena through `detile.rs` when the save
@@ -210,6 +227,13 @@ pub struct Surface {
 pub trait ImageStore {
     /// A texture or storage image from its 8 T# dwords (`write`: a shader stores to it).
     fn texture(&mut self, io: &mut Io<'_>, tsharp: &[u32; 8], write: bool) -> Result<Surface, &'static str>;
+    /// A texture for a program that proved which image operations use it (`images/envelope.rs`: a T# with the resource
+    /// level bit clear is accepted only inside the checked envelope, and the operation is part of it). The default
+    /// ignores the proof, so a store that does not take it keeps its own rule.
+    fn texture_used(&mut self, io: &mut Io<'_>, tsharp: &[u32; 8], write: bool, uses: ImageUses) -> Result<Surface, &'static str> {
+        let _ = uses;
+        self.texture(io, tsharp, write)
+    }
     /// Colour target `slot` (0 to 7) from the CB registers.
     fn color_target(&mut self, io: &mut Io<'_>, regs: &Regs, slot: u32) -> Result<Surface, &'static str>;
     /// The depth (and stencil) target from the DB registers.

@@ -34,7 +34,7 @@
 #![allow(dead_code)]
 
 use super::compute::{At, BindKind, GuestRange, LOOP_WATCHDOG_STOPPED, LOOP_WATCHDOG_UNREAD, Verdict, WATCHDOG_SLOT_BYTES, WATCHDOG_SLOTS, refusal as cs_refusal};
-use super::issue::seam::{Area, BufRef, Ctx, DrawConsumer, GfxStage, GraphicsKey, GraphicsProgram, Hole, Surface, Use};
+use super::issue::seam::{Area, BufRef, Ctx, DrawConsumer, GfxStage, GraphicsKey, GraphicsProgram, Hole, ImageUses, Surface, Use};
 use super::reader::CommandCtx;
 use super::regs::{Regs, Space};
 use super::targets::{self, ColorSelect, PassViews, Targets};
@@ -142,6 +142,8 @@ pub struct StageIo {
     pub batched: bool,
     /// Every sampling instruction: (image res, sampler res, plain image_sample*, MIMG dim).
     pub sample_uses: Vec<(usize, usize, bool, u32)>,
+    /// Per plan resource: the image operations the stage applies to it (`images::image_uses`).
+    pub image_uses: Vec<ImageUses>,
 }
 
 impl StageIo {
@@ -170,6 +172,7 @@ impl StageIo {
                 v.sort_unstable();
                 v
             },
+            image_uses: super::images::image_uses(&p.insts, &p.tr.plan),
         }
     }
 }
@@ -596,6 +599,11 @@ impl StageIo {
             plain && dim == 1 && matches!(self.resources.get(img), Some(Resolved::Image(t)) if (t.raw[3] >> 28) == 9)
         });
         crate::gpu::native_pass::rres_sampler::SampleUses { plain_2d_only: any && ok }
+    }
+
+    /// What the stage's instructions do with image resource `res`.
+    fn image_uses_of(&self, res: usize) -> ImageUses {
+        self.image_uses.get(res).copied().unwrap_or_default()
     }
 
     fn is_written(&self, res: usize) -> bool {
@@ -1050,7 +1058,19 @@ impl DrawLane {
                         if g.textures.iter().any(|(k, _)| *k == t) {
                             continue;
                         }
-                        let s = cx.images.texture(&mut cx.io, &t, false)?;
+                        // Every operation of both stages on this T# (a T# bound in two stages is made once).
+                        let mut uses = ImageUses::default();
+                        for (o, its) in [(Some(&pair.vertex), v_items), (pair.pixel.as_ref(), p_items)] {
+                            let Some(o) = o else { continue };
+                            for it in its {
+                                if let Item::Image { res, .. } = *it {
+                                    if o.texture(res).is_ok_and(|w| w == t) {
+                                        uses = uses.merge(o.image_uses_of(res));
+                                    }
+                                }
+                            }
+                        }
+                        let s = cx.images.texture_used(&mut cx.io, &t, false, uses)?;
                         if g.colors.iter().flatten().chain(g.depth.iter()).any(|a| a.image == s.image) {
                             return Err(refusal::TEXTURE_IS_TARGET);
                         }

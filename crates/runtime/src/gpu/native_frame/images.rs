@@ -31,11 +31,12 @@
 
 #![allow(dead_code)]
 
+mod envelope;
 mod sheet;
 
 use super::compute::GuestRange;
 use super::detile::{NativeLayout, Refusal, SurfaceDesc};
-use super::issue::seam::{Area, Hole, ImageStore, Io, Surface, Use, hole};
+use super::issue::seam::{Area, Hole, ImageStore, ImageUses, Io, Surface, Use, hole};
 use super::regs::Regs;
 use crate::gpu::desc::Tsharp;
 use crate::gpu::native_pass::rres_sampler::{self, SamplerCaps};
@@ -44,6 +45,7 @@ use crate::gpu::images as old;
 use ash::vk;
 use std::collections::{BTreeSet, HashMap};
 
+pub use envelope::{image_uses, Levels, Row, ROWS};
 pub use sheet::hook as sheet_hook;
 
 // ---------------------------------------------------------------------------------------------
@@ -54,7 +56,23 @@ pub mod name {
     /// The T# has a nonzero bit the decode does not read (w6, w7, the gaps and the unread fields).
     pub const TEXTURE_WORDS: &str = "texture_words_unmapped";
     /// The T# resource level (word 2 bit 31) is 0: AMD's RDNA2 ISA (Table 45) says "set to 1" and gives 0 no meaning.
+    /// Accepted only inside the measured envelope (`images/envelope.rs`); the refusals below name what is outside.
     pub const TEXTURE_RESOURCE_LEVEL_ZERO: &str = "texture_resource_level_zero";
+    /// Resource level 0, outside the envelope: an MSAA type (14, 15), which also stands for FMASK.
+    pub const TEXTURE_LEVEL_ZERO_MSAA: &str = "texture_resource_level_zero:msaa";
+    /// Resource level 0, outside the envelope: no row has this image type.
+    pub const TEXTURE_LEVEL_ZERO_TYPE: &str = "texture_resource_level_zero:type";
+    /// Resource level 0, outside the envelope: no row has this type with this data and number format.
+    pub const TEXTURE_LEVEL_ZERO_FORMAT: &str = "texture_resource_level_zero:format";
+    /// Resource level 0, outside the envelope: no row has this type and format with this DCC state.
+    pub const TEXTURE_LEVEL_ZERO_DCC: &str = "texture_resource_level_zero:dcc";
+    /// Resource level 0, outside the envelope: the levels are not the row's.
+    pub const TEXTURE_LEVEL_ZERO_LEVELS: &str = "texture_resource_level_zero:levels";
+    /// Resource level 0, outside the envelope: the row was only measured on another image size.
+    pub const TEXTURE_LEVEL_ZERO_SIZE: &str = "texture_resource_level_zero:size";
+    /// Resource level 0, outside the envelope: an operation the row does not prove (store, atomic, resource info,
+    /// compare, 3D gather, or no instruction proven for the resource).
+    pub const TEXTURE_LEVEL_ZERO_OP: &str = "texture_resource_level_zero:op";
     /// The T# min lod is nonzero (no `VK_EXT_image_view_min_lod` here).
     pub const TEXTURE_MIN_LOD: &str = "texture_min_lod";
     /// 1D, 1D array, MSAA or no type.
@@ -105,7 +123,7 @@ pub fn hole_name_of_save_kind(kind: &str) -> String {
 // ---------------------------------------------------------------------------------------------
 
 /// The bits of each T# word the decode does not read, with the field's name. This is not the R-RES table of the pass
-/// close: w2 bit 31 (resource level, ISA Table 45 "set to 1": 1 is read, 0 refuses `texture_resource_level_zero`) and
+/// close: w2 bit 31 (resource level, ISA Table 45 "set to 1": 1 is read, 0 is read only inside the measured envelope `envelope.rs`, else refuses `texture_resource_level_zero:<clause>`) and
 /// w5 bits 22:20 (perf_mod, which only scales sampler fields that are refused when nonzero) are read here. Every dword not listed is read whole.
 const UNMAPPED: [&[(u32, &str)]; 8] = [
     &[],
@@ -192,21 +210,28 @@ pub fn swizzle_of(dst_sel: u16) -> Option<vk::ComponentMapping> {
 pub const IDENTITY: vk::ComponentMapping = vk::ComponentMapping { r: vk::ComponentSwizzle::IDENTITY, g: vk::ComponentSwizzle::IDENTITY, b: vk::ComponentSwizzle::IDENTITY, a: vk::ComponentSwizzle::IDENTITY };
 
 /// The pure T# decode: the 8 words in, a checked description or a named refusal out. Checks run in this order:
-/// unread bits, resource level, min lod, type, format, swizzle, mip range. The layout (`detile.rs`, the console's own pipe count) is
+/// unread bits, resource level (the envelope), min lod, type, format, swizzle, mip range. The layout (`detile.rs`, the console's own pipe count) is
 /// not a refusal here: a surface `detile.rs` cannot lay out is a hole.
 pub fn texture_spec(words: &[u32; 8]) -> Result<TextureSpec, &'static str> {
-    texture_spec_with(words, false)
+    texture_spec_with(words, false, ImageUses::default())
+}
+
+/// [`texture_spec`] for a program that proved which image operations use the texture: a T# with the resource level bit
+/// clear is accepted when the use is inside a row of the measured envelope (`envelope.rs`).
+pub fn texture_spec_for(words: &[u32; 8], uses: ImageUses) -> Result<TextureSpec, &'static str> {
+    texture_spec_with(words, false, uses)
 }
 
 /// [`texture_spec`]; `lax` skips the unread-bits check (the sheet tool only: it shows textures the strict store
 /// refuses, and lists the bits it ignored).
-pub fn texture_spec_with(words: &[u32; 8], lax: bool) -> Result<TextureSpec, &'static str> {
+pub fn texture_spec_with(words: &[u32; 8], lax: bool, uses: ImageUses) -> Result<TextureSpec, &'static str> {
     if !lax && unread_field(words).is_some() {
         return Err(name::TEXTURE_WORDS);
     }
-    // Resource level (w2 bit 31): the ISA says "set to 1"; no source gives 0 a meaning, so 0 is not proven (strict).
+    // Resource level (w2 bit 31): the ISA says "set to 1"; no source gives 0 a meaning, so 0 is accepted only inside the
+    // rows measured on the hardware (`envelope.rs`), where it reads as 1, and refused by clause anywhere else.
     if !lax && words[2] >> 31 == 0 {
-        return Err(name::TEXTURE_RESOURCE_LEVEL_ZERO);
+        envelope::check(words, uses)?;
     }
     let t = Tsharp::decode(words);
     if t.min_lod != 0 {
@@ -825,8 +850,10 @@ impl NativeImages {
     }
 
     /// The surface of a T# (made at its first use), without the read check of [`ImageStore::texture`].
-    fn texture_surface(&mut self, io: &mut Io<'_>, tsharp: &[u32; 8], write: bool) -> Result<Surface, &'static str> {
-        let s = texture_spec_with(tsharp, self.lax_unread)?;
+    fn texture_surface(&mut self, io: &mut Io<'_>, tsharp: &[u32; 8], write: bool, uses: ImageUses) -> Result<Surface, &'static str> {
+        // A store through the T# is an operation no envelope row proves.
+        let uses = if write { ImageUses { other: true, ..uses } } else { uses };
+        let s = texture_spec_with(tsharp, self.lax_unread, uses)?;
         let t = &s.t;
         if let Some(e) = self.surfaces.get(&t.base) {
             // A depth target sampled as a float texture (R32 over D32, R16 over D16): the view is of the depth plane.
@@ -896,7 +923,11 @@ impl NativeImages {
 
 impl ImageStore for NativeImages {
     fn texture(&mut self, io: &mut Io<'_>, tsharp: &[u32; 8], write: bool) -> Result<Surface, &'static str> {
-        let s = self.texture_surface(io, tsharp, write)?;
+        self.texture_used(io, tsharp, write, ImageUses::default())
+    }
+
+    fn texture_used(&mut self, io: &mut Io<'_>, tsharp: &[u32; 8], write: bool, uses: ImageUses) -> Result<Surface, &'static str> {
+        let s = self.texture_surface(io, tsharp, write, uses)?;
         // A read of a surface only refused or skipped writers touched: the frame did not produce its contents.
         if !write && self.ledger.read_needs_name(s.base) {
             let (w, h) = self.surfaces.get(&s.base).map_or((s.extent.width, s.extent.height), |e| (e.width, e.height));

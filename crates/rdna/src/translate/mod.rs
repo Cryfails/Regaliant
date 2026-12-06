@@ -1025,6 +1025,25 @@ pub mod ring {
     pub const CODE_IMAGE_TABLE_INDEX_OUT_OF_RANGE: u32 = 2;
     /// An image table entry that holds the null slot: `extra` is the entry's index.
     pub const CODE_IMAGE_TABLE_ENTRY: u32 = 3;
+    /// A GPU-resolved chain reached memory no run of the arena's run table holds (a gap, or a range that straddles two runs).
+    pub const CODE_DESC_GPU_UNMAPPED: u32 = 16;
+    /// A T# or S# whose exact words the key table (C4) does not hold.
+    pub const CODE_DESC_GPU_KEY_MISS: u32 = 17;
+    /// The descriptor the device found is not of the kind (dimension, class, binding or buffer format) the stored program was made for.
+    pub const CODE_DESC_GPU_SPEC_DIFFERS: u32 = 18;
+    /// The view the key names is not in the layout its slot says (its image is out of that layout).
+    pub const CODE_DESC_GPU_LAYOUT: u32 = 19;
+    /// A descriptor field the engine does not decode (add_tid, swizzle bits, a swizzled raw buffer, a range past 32 bits).
+    pub const CODE_DESC_GPU_REFUSED: u32 = 20;
+    /// Several stored variants fit the program (named by the CPU, never written by a shader).
+    pub const CODE_DESC_GPU_VARIANT_AMBIGUOUS: u32 = 21;
+    /// `kind` of an entry that records what a GPU-resolved read bound (replay and test builds only).
+    pub const KIND_USE: u32 = 1;
+    /// A USE entry's `code`: a buffer (`addr` its guest base, `extra` its size in bytes), an image (`addr` its binding, `extra` its
+    /// index), a scalar load's data words (`addr` the guest address, `extra` the bytes).
+    pub const USE_BUFFER: u32 = 1;
+    pub const USE_IMAGE: u32 = 2;
+    pub const USE_LOAD: u32 = 3;
     /// Byte offset of the command's sequence number in the push constants (the stages' own SGPR offsets take 0 and 4).
     pub const PUSH_SEQ: u32 = 8;
     /// Byte offset of the ring's device address in the push constants.

@@ -2731,39 +2731,302 @@ fn build_sharpen() -> Result<Vec<u32>, rspirv::dr::Error> {
     Ok(b.module().assemble())
 }
 
-/// Invocations per workgroup of `desc_check`.
-pub fn desc_check_local_size() -> u32 {
-    64
+
+// ---------------------------------------------------------------------------------------------
+// desc_resolve: the GPU descriptor resolver (GPU-data plan, step 7)
+// ---------------------------------------------------------------------------------------------
+
+/// Invocations per workgroup of `desc_resolve`.
+pub const RESOLVE_LOCAL_SIZE: u32 = 64;
+/// Dwords of one job record: a header of [`RESOLVE_WORDS_AT`] dwords, then up to 8 word records of [`RESOLVE_WORD_DWORDS`].
+pub const RESOLVE_JOB_DWORDS: u32 = 80;
+pub const RESOLVE_WORDS_AT: u32 = 16;
+pub const RESOLVE_WORD_DWORDS: u32 = 8;
+/// The most chain ops a word record holds.
+pub const RESOLVE_MAX_OPS: usize = 5;
+/// Push constant dwords: `{jobs (low, high), job count, ring (low, high), seq, queue, runs (low, high), run count, keys (low, high),
+/// key entries, flags}`; bit 0 of the flags: write USE entries.
+pub const RESOLVE_PC_DWORDS: u32 = 14;
+/// Dwords of one run record `{guest start (low, high), guest end (low, high), device address (low, high), pad, pad}`.
+pub const RESOLVE_RUN_DWORDS: u32 = 8;
+/// Dwords of one key table entry (`bindless.rs`): `[0..8)` the key words, `[8]` tag, `[9]` index, `[10]` dim, `[11]` class,
+/// `[12]` binding, `[13]` layout_ok.
+pub const RESOLVE_KEY_DWORDS: u32 = 16;
+/// The tag's live bit (the low bits are the key's purpose).
+pub const RESOLVE_KEY_LIVE: u32 = 1 << 31;
+/// Job kinds (dword 0 of a job record).
+pub const JOB_BUFFER: u32 = 0;
+pub const JOB_IMAGE: u32 = 1;
+pub const JOB_SAMPLER: u32 = 2;
+pub const JOB_LOAD: u32 = 3;
+/// Chain op codes (the top two bits of an op dword; the low 30 bits are the operand).
+pub const OP_DEREF64: u32 = 0;
+pub const OP_DEREF32: u32 = 1;
+pub const OP_LO: u32 = 2;
+pub const OP_HI: u32 = 3;
+/// Bytes a buffer's range is cut to when its V# does not bound it (a 32-bit field's last dword).
+pub const RESOLVE_UNBOUNDED_CAP: u32 = 0xFFFF_FFFC;
+
+type Rr<T> = Result<T, rspirv::dr::Error>;
+
+struct K {
+    b: Builder,
+    void: Word,
+    bool_: Word,
+    u32t: Word,
+    u64t: Word,
+    p_dev: Word,
+    p_pcu: Word,
+    pcv: Word,
+    p_priv: Word,
+    g_fail: Word,
+    g_w: Word,
+    g_run_end: Word,
+    c32: std::collections::HashMap<u32, Word>,
+    c64: std::collections::HashMap<u64, Word>,
+    f_dev: Word,
+    f_rd32: Word,
+    f_rd64: Word,
+    f_eval: Word,
+    f_put: Word,
+    f_lookup: Word,
 }
 
-/// Dwords of one job record of `desc_check`: `{first check, check count, patch address (low, high), patch dwords, code,
-/// address (low, high)}`.
-pub fn desc_check_job_dwords() -> u32 {
-    8
+impl K {
+    fn c(&mut self, v: u32) -> Word {
+        if let Some(w) = self.c32.get(&v) {
+            return *w;
+        }
+        let w = self.b.constant_bit32(self.u32t, v);
+        self.c32.insert(v, w);
+        w
+    }
+
+    fn k64(&mut self, v: u64) -> Word {
+        if let Some(w) = self.c64.get(&v) {
+            return *w;
+        }
+        let w = self.b.constant_bit64(self.u64t, v);
+        self.c64.insert(v, w);
+        w
+    }
+
+    fn pc(&mut self, k: u32) -> Rr<Word> {
+        let kc = self.c(k);
+        let p = self.b.access_chain(self.p_pcu, None, self.pcv, [kc])?;
+        self.b.load(self.u32t, None, p, None, [])
+    }
+
+    fn join(&mut self, lo: Word, hi: Word) -> Rr<Word> {
+        let l = self.b.u_convert(self.u64t, None, lo)?;
+        let h = self.b.u_convert(self.u64t, None, hi)?;
+        let s = self.k64(32);
+        let h = self.b.shift_left_logical(self.u64t, None, h, s)?;
+        self.b.bitwise_or(self.u64t, None, l, h)
+    }
+
+    fn lo(&mut self, a: Word) -> Rr<Word> {
+        self.b.u_convert(self.u32t, None, a)
+    }
+
+    fn hi(&mut self, a: Word) -> Rr<Word> {
+        let s = self.k64(32);
+        let h = self.b.shift_right_logical(self.u64t, None, a, s)?;
+        self.b.u_convert(self.u32t, None, h)
+    }
+
+    fn at(&mut self, a: Word, off: u64) -> Rr<Word> {
+        let o = self.k64(off);
+        self.b.i_add(self.u64t, None, a, o)
+    }
+
+    fn ld(&mut self, a: Word) -> Rr<Word> {
+        let p = self.b.convert_u_to_ptr(self.p_dev, None, a)?;
+        self.b.load(self.u32t, None, p, Some(spirv::MemoryAccess::ALIGNED), [Operand::LiteralBit32(4)])
+    }
+
+    fn ld_at(&mut self, a: Word, off: u64) -> Rr<Word> {
+        let x = self.at(a, off)?;
+        self.ld(x)
+    }
+
+    fn ld64(&mut self, a: Word) -> Rr<Word> {
+        let lo = self.ld(a)?;
+        let a4 = self.at(a, 4)?;
+        let hi = self.ld(a4)?;
+        self.join(lo, hi)
+    }
+
+    fn st(&mut self, a: Word, v: Word) -> Rr<()> {
+        let p = self.b.convert_u_to_ptr(self.p_dev, None, a)?;
+        self.b.store(p, v, Some(spirv::MemoryAccess::ALIGNED), [Operand::LiteralBit32(4)])
+    }
+
+    /// `base + 4 * dword` as a device address.
+    fn dw(&mut self, base: Word, dword: Word) -> Rr<Word> {
+        let d = self.b.u_convert(self.u64t, None, dword)?;
+        let f = self.k64(4);
+        let o = self.b.i_mul(self.u64t, None, d, f)?;
+        self.b.i_add(self.u64t, None, base, o)
+    }
+
+    fn fail(&mut self) -> Rr<Word> {
+        self.b.load(self.u32t, None, self.g_fail, None, [])
+    }
+
+    /// Whether no failure is set.
+    fn clean(&mut self) -> Rr<Word> {
+        let f = self.fail()?;
+        let z = self.c(0);
+        self.b.i_equal(self.bool_, None, f, z)
+    }
+
+    /// Sets the failure only when none is set yet (the first cause stays).
+    fn set_fail_first(&mut self, code: u32) -> Rr<()> {
+        let ok = self.clean()?;
+        self.if_(ok, |k| {
+            let c = k.c(code);
+            k.b.store(k.g_fail, c, None, [])
+        })
+    }
+
+    fn if_(&mut self, cond: Word, then: impl FnOnce(&mut K) -> Rr<()>) -> Rr<()> {
+        let (t, m) = (self.b.id(), self.b.id());
+        self.b.selection_merge(m, SelectionControl::NONE)?;
+        self.b.branch_conditional(cond, t, m, [])?;
+        self.b.begin_block(Some(t))?;
+        then(self)?;
+        self.b.branch(m)?;
+        self.b.begin_block(Some(m))?;
+        Ok(())
+    }
+
+    fn if_else(&mut self, cond: Word, then: impl FnOnce(&mut K) -> Rr<()>, els: impl FnOnce(&mut K) -> Rr<()>) -> Rr<()> {
+        let (t, e, m) = (self.b.id(), self.b.id(), self.b.id());
+        self.b.selection_merge(m, SelectionControl::NONE)?;
+        self.b.branch_conditional(cond, t, e, [])?;
+        self.b.begin_block(Some(t))?;
+        then(self)?;
+        self.b.branch(m)?;
+        self.b.begin_block(Some(e))?;
+        els(self)?;
+        self.b.branch(m)?;
+        self.b.begin_block(Some(m))?;
+        Ok(())
+    }
+
+    fn while_(&mut self, cond: impl FnOnce(&mut K) -> Rr<Word>, body: impl FnOnce(&mut K) -> Rr<()>) -> Rr<()> {
+        let (h, bd, ct, m) = (self.b.id(), self.b.id(), self.b.id(), self.b.id());
+        self.b.branch(h)?;
+        self.b.begin_block(Some(h))?;
+        self.b.loop_merge(m, ct, spirv::LoopControl::NONE, [])?;
+        let c = cond(self)?;
+        self.b.branch_conditional(c, bd, m, [])?;
+        self.b.begin_block(Some(bd))?;
+        body(self)?;
+        self.b.branch(ct)?;
+        self.b.begin_block(Some(ct))?;
+        self.b.branch(h)?;
+        self.b.begin_block(Some(m))?;
+        Ok(())
+    }
+
+    /// A function-scope u32 variable (declared where the function's first block is open; set at once).
+    fn var32(&mut self, init: Word) -> Rr<Word> {
+        let pt = self.b.type_pointer(None, StorageClass::Function, self.u32t);
+        let v = self.b.variable(pt, None, StorageClass::Function, None);
+        self.b.store(v, init, None, [])?;
+        Ok(v)
+    }
+
+    fn var64(&mut self, init: Word) -> Rr<Word> {
+        let pt = self.b.type_pointer(None, StorageClass::Function, self.u64t);
+        let v = self.b.variable(pt, None, StorageClass::Function, None);
+        self.b.store(v, init, None, [])?;
+        Ok(v)
+    }
+
+    fn get32(&mut self, v: Word) -> Rr<Word> {
+        self.b.load(self.u32t, None, v, None, [])
+    }
+
+    fn get64(&mut self, v: Word) -> Rr<Word> {
+        self.b.load(self.u64t, None, v, None, [])
+    }
+
+    fn put32(&mut self, v: Word, x: Word) -> Rr<()> {
+        self.b.store(v, x, None, [])
+    }
+
+    fn w(&mut self, k: Word) -> Rr<Word> {
+        let p = self.b.access_chain(self.p_priv, None, self.g_w, [k])?;
+        self.b.load(self.u32t, None, p, None, [])
+    }
+
+    fn set_w(&mut self, k: Word, v: Word) -> Rr<()> {
+        let p = self.b.access_chain(self.p_priv, None, self.g_w, [k])?;
+        self.b.store(p, v, None, [])
+    }
+
+    fn eq(&mut self, a: Word, b: Word) -> Rr<Word> {
+        self.b.i_equal(self.bool_, None, a, b)
+    }
+
+    fn ne(&mut self, a: Word, b: Word) -> Rr<Word> {
+        self.b.i_not_equal(self.bool_, None, a, b)
+    }
+
+    fn and(&mut self, a: Word, b: Word) -> Rr<Word> {
+        self.b.logical_and(self.bool_, None, a, b)
+    }
+
+    fn or(&mut self, a: Word, b: Word) -> Rr<Word> {
+        self.b.logical_or(self.bool_, None, a, b)
+    }
+
+    fn shr(&mut self, a: Word, n: u32) -> Rr<Word> {
+        let s = self.c(n);
+        self.b.shift_right_logical(self.u32t, None, a, s)
+    }
+
+    fn mask(&mut self, a: Word, m: u32) -> Rr<Word> {
+        let c = self.c(m);
+        self.b.bitwise_and(self.u32t, None, a, c)
+    }
+
+    fn add(&mut self, a: Word, b: Word) -> Rr<Word> {
+        self.b.i_add(self.u32t, None, a, b)
+    }
+
+    fn bump(&mut self, v: Word) -> Rr<()> {
+        let x = self.get32(v)?;
+        let one = self.c(1);
+        let n = self.add(x, one)?;
+        self.put32(v, n)
+    }
 }
 
-/// Dwords of one check record of `desc_check`: `{device address (low, high), expected word, mode, destination (low, high),
-/// pad, pad}`. Mode 0 compares the word with the expected one; mode 1 copies the device's word to the destination (a scalar
-/// load's data word: what the shader reads is the word the device holds, with no decode of it to be proven).
-pub fn desc_check_check_dwords() -> u32 {
-    8
-}
-
-/// The descriptor words a GPU-written read stood on, checked on the device (GPU-data plan, step 7). The CPU decoded
-/// a descriptor from the words the save holds (the "hint") where a shader of the frame wrote them; before the command
-/// that reads them, one invocation per job compares each word the decode stood on with the word the device holds now.
-/// All equal: the CPU's decode is the device's, nothing happens. Any different: the job's patch (a run of dwords of
-/// the command's SGPR block at a device address) is zeroed and one HOLE entry is appended to the refusal ring, whose
-/// `extra` is the first difference as `{actual (low), expected (high)}`.
+/// The descriptor resolver of the GPU-data plan (step 7): one invocation per job, no descriptors. A job names one resource of
+/// a command (a V#, a T#, an S#) or one scalar load whose words a shader of the frame wrote, by the chain of pointers the
+/// program followed to reach them; the invocation follows the chain through the arena's run table (a guest address to a device
+/// address, as `RunTable::find` does for the CPU), and
+/// * a V#: decodes it exactly as `desc.rs` `Vsharp::decode` and `buffer_address` do (Mesa gfx10-rsrc.json bit positions), the
+///   range by ISA Table 35 per OOB_SELECT, and writes the command's resource info block and address entry;
+/// * a T# or S#: looks the exact words up in the key table (C4: FNV-1a over the words and the purpose, linear probing, the
+///   words matched exactly) and takes the slot only if the entry's binding is the stored program's and its layout is ok;
+/// * a scalar load: copies the words from the device into the command's SGPR block.
+/// A failure writes the null outcome (bindless slot 0, size 0) and appends one HOLE entry to the refusal ring; with the USE flag a
+/// success appends a USE entry (what the read bound), for the replay's strict check after the frame's fence.
 ///
-/// Push constants `{jobs (low, high), job count, ring (low, high), seq, queue}`. The job records come first at the jobs
-/// address, then the check records (a job's checks start at its `first check`). No bindings.
-pub fn desc_check() -> Vec<u32> {
-    build_desc_check().expect("descriptor check kernel")
+/// Push constants: [`RESOLVE_PC_DWORDS`] dwords. The job records are at the jobs address, [`RESOLVE_JOB_DWORDS`] each:
+/// `{kind, word count, block (low, high), out dword, out2 dword, expected, purposes, flags, load offset, ..}` then, from
+/// [`RESOLVE_WORDS_AT`], the word records `{tag (0 known, 1 chain | op count << 8), base (low, high), ops 0..4}`.
+pub fn desc_resolve() -> Vec<u32> {
+    build_desc_resolve().expect("descriptor resolver kernel")
 }
 
-fn build_desc_check() -> Result<Vec<u32>, rspirv::dr::Error> {
-    let lit = Operand::LiteralBit32;
+fn build_desc_resolve() -> Rr<Vec<u32>> {
+    use crate::translate::ring::{CODE_DESC_GPU_DST_SEL_ONE, CODE_DESC_GPU_KEY_MISS, CODE_DESC_GPU_LAYOUT, CODE_DESC_GPU_REFUSED, CODE_DESC_GPU_SPEC_DIFFERS, CODE_DESC_GPU_UNMAPPED};
     let mut b = Builder::new();
     b.set_version(1, 3);
     b.capability(Capability::Shader);
@@ -2777,205 +3040,754 @@ fn build_desc_check() -> Result<Vec<u32>, rspirv::dr::Error> {
     let u64t = b.type_int(64, 0);
     let v3 = b.type_vector(u32t, 3);
     let p_dev = b.type_pointer(None, StorageClass::PhysicalStorageBuffer, u32t);
-    let pc = b.type_struct(vec![u32t; 7]);
+    let n = RESOLVE_PC_DWORDS;
+    let pc = b.type_struct(vec![u32t; n as usize]);
     b.decorate(pc, Decoration::Block, []);
-    for k in 0..7u32 {
-        b.member_decorate(pc, k, Decoration::Offset, [lit(4 * k)]);
+    for k in 0..n {
+        b.member_decorate(pc, k, Decoration::Offset, [Operand::LiteralBit32(4 * k)]);
     }
     let p_pc = b.type_pointer(None, StorageClass::PushConstant, pc);
     let p_pcu = b.type_pointer(None, StorageClass::PushConstant, u32t);
     let p_in = b.type_pointer(None, StorageClass::Input, v3);
+    let p_priv = b.type_pointer(None, StorageClass::Private, u32t);
+    let p_priv_arr_elem = p_priv;
+    let p_priv64 = b.type_pointer(None, StorageClass::Private, u64t);
+    let eight = b.constant_bit32(u32t, 8);
+    let arr = b.type_array(u32t, eight);
+    let p_priv_arr = b.type_pointer(None, StorageClass::Private, arr);
     let gid_v = global(&mut b, p_in, StorageClass::Input);
     b.decorate(gid_v, Decoration::BuiltIn, [Operand::BuiltIn(BuiltIn::GlobalInvocationId)]);
     let pcv = global(&mut b, p_pc, StorageClass::PushConstant);
-    let c = |b: &mut Builder, v: u32| b.constant_bit32(u32t, v);
-    let (c0, c1, c2, c3, c4, c5, c6, c7) = (c(&mut b, 0), c(&mut b, 1), c(&mut b, 2), c(&mut b, 3), c(&mut b, 4), c(&mut b, 5), c(&mut b, 6), c(&mut b, 7));
-    let c8 = c(&mut b, 8);
-    let c32_64 = b.constant_bit64(u64t, 32);
-    let c4_64 = b.constant_bit64(u64t, 4);
-    let c8_64 = b.constant_bit64(u64t, 8);
-    let rec_bytes = b.constant_bit64(u64t, 32);
-    let c16_64 = b.constant_bit64(u64t, 16);
-    let c12_64 = b.constant_bit64(u64t, 12);
-    let c20_64 = b.constant_bit64(u64t, 20);
-    let c32b_64 = b.constant_bit64(u64t, 32);
-    let head_bytes = b.constant_bit64(u64t, u64::from(crate::translate::ring::HEADER_BYTES));
-    let entry_bytes = b.constant_bit64(u64t, u64::from(crate::translate::ring::ENTRY_BYTES));
-    let hole_kind = c(&mut b, crate::translate::ring::KIND_HOLE);
-    let scope_dev = c1;
-    let sem_none = c0;
-    let fty = b.type_function(void, []);
-    let f = b.begin_function(void, None, FunctionControl::NONE, fty)?;
-    let (l_entry, l_work, l_end) = (b.id(), b.id(), b.id());
-    b.begin_block(Some(l_entry))?;
-    let g = b.load(v3, None, gid_v, None, [])?;
-    let gx = b.composite_extract(u32t, None, g, [0])?;
-    let pc_at = |b: &mut Builder, k: u32| -> Result<Word, rspirv::dr::Error> {
-        let kc = b.constant_bit32(u32t, k);
-        let p = b.access_chain(p_pcu, None, pcv, [kc])?;
-        b.load(u32t, None, p, None, [])
+    let g_fail = global(&mut b, p_priv, StorageClass::Private);
+    let g_w = global(&mut b, p_priv_arr, StorageClass::Private);
+    let g_run_end = global(&mut b, p_priv64, StorageClass::Private);
+    let (f_dev, f_rd32, f_rd64, f_eval, f_put, f_lookup) = (b.id(), b.id(), b.id(), b.id(), b.id(), b.id());
+    let mut k = K {
+        b, void, bool_, u32t, u64t, p_dev, p_pcu, pcv, p_priv: p_priv_arr_elem, g_fail, g_w, g_run_end,
+        c32: Default::default(), c64: Default::default(), f_dev, f_rd32, f_rd64, f_eval, f_put, f_lookup,
     };
-    let njobs = pc_at(&mut b, 2)?;
-    let inside = b.u_less_than(bool_, None, gx, njobs)?;
-    b.selection_merge(l_end, SelectionControl::NONE)?;
-    b.branch_conditional(inside, l_work, l_end, [])?;
-    b.begin_block(Some(l_work))?;
-    let addr64 = |b: &mut Builder, lo: Word, hi: Word| -> Result<Word, rspirv::dr::Error> {
-        let lo64 = b.u_convert(u64t, None, lo)?;
-        let hi64 = b.u_convert(u64t, None, hi)?;
-        let hi64 = b.shift_left_logical(u64t, None, hi64, c32_64)?;
-        b.bitwise_or(u64t, None, lo64, hi64)
-    };
-    let word_at = |b: &mut Builder, a: Word| -> Result<Word, rspirv::dr::Error> {
-        let p = b.convert_u_to_ptr(p_dev, None, a)?;
-        b.load(u32t, None, p, Some(spirv::MemoryAccess::ALIGNED), [lit(4)])
-    };
-    let (jlo, jhi) = (pc_at(&mut b, 0)?, pc_at(&mut b, 1)?);
-    let jobs = addr64(&mut b, jlo, jhi)?;
-    let g64 = b.u_convert(u64t, None, gx)?;
-    let jb = b.i_mul(u64t, None, g64, c32b_64)?;
-    let job = b.i_add(u64t, None, jobs, jb)?;
-    let mut f_job = [c0; 8];
-    for (k, slot) in f_job.iter_mut().enumerate() {
-        let off = b.constant_bit64(u64t, 4 * k as u64);
-        let a = b.i_add(u64t, None, job, off)?;
-        *slot = word_at(&mut b, a)?;
-    }
-    let [first, n, plo, phi, pn, code, alo, ahi] = f_job;
-    // The checks follow the jobs: job count x 32 bytes, then 32 bytes each.
-    let nj64 = b.u_convert(u64t, None, njobs)?;
-    let jobs_bytes = b.i_mul(u64t, None, nj64, c32b_64)?;
-    let first64 = b.u_convert(u64t, None, first)?;
-    let first_bytes = b.i_mul(u64t, None, first64, rec_bytes)?;
-    let checks0 = b.i_add(u64t, None, jobs, jobs_bytes)?;
-    let checks = b.i_add(u64t, None, checks0, first_bytes)?;
-    // The comparison loop: `bad` (1 once a word differs), the first difference's actual and expected words.
-    let (l_head, l_body, l_cont, l_merge) = (b.id(), b.id(), b.id(), b.id());
-    let (i_next, bad_next, got_next, exp_next) = (b.id(), b.id(), b.id(), b.id());
-    b.branch(l_head)?;
-    b.begin_block(Some(l_head))?;
-    let i = b.phi(u32t, None, [(c0, l_work), (i_next, l_cont)])?;
-    let bad = b.phi(u32t, None, [(c0, l_work), (bad_next, l_cont)])?;
-    let got = b.phi(u32t, None, [(c0, l_work), (got_next, l_cont)])?;
-    let expd = b.phi(u32t, None, [(c0, l_work), (exp_next, l_cont)])?;
-    b.loop_merge(l_merge, l_cont, spirv::LoopControl::NONE, [])?;
-    let more = b.u_less_than(bool_, None, i, n)?;
-    b.branch_conditional(more, l_body, l_merge, [])?;
-    b.begin_block(Some(l_body))?;
-    let i64_ = b.u_convert(u64t, None, i)?;
-    let ib = b.i_mul(u64t, None, i64_, rec_bytes)?;
-    let rec = b.i_add(u64t, None, checks, ib)?;
-    let a0 = rec;
-    let a1 = b.i_add(u64t, None, rec, c4_64)?;
-    let a2 = b.i_add(u64t, None, rec, c8_64)?;
-    let a3 = b.i_add(u64t, None, rec, c12_64)?;
-    let a4 = b.i_add(u64t, None, rec, c16_64)?;
-    let a5 = b.i_add(u64t, None, rec, c20_64)?;
-    let (dlo, dhi, want) = (word_at(&mut b, a0)?, word_at(&mut b, a1)?, word_at(&mut b, a2)?);
-    let (mode, tlo, thi) = (word_at(&mut b, a3)?, word_at(&mut b, a4)?, word_at(&mut b, a5)?);
-    let dev = addr64(&mut b, dlo, dhi)?;
-    let have = word_at(&mut b, dev)?;
-    let copy = b.i_not_equal(bool_, None, mode, c0)?;
-    let (l_copy, l_copied) = (b.id(), b.id());
-    b.selection_merge(l_copied, SelectionControl::NONE)?;
-    b.branch_conditional(copy, l_copy, l_copied, [])?;
-    b.begin_block(Some(l_copy))?;
-    let target = addr64(&mut b, tlo, thi)?;
-    let tp = b.convert_u_to_ptr(p_dev, None, target)?;
-    b.store(tp, have, Some(spirv::MemoryAccess::ALIGNED), [lit(4)])?;
-    b.branch(l_copied)?;
-    b.begin_block(Some(l_copied))?;
-    let same_word = b.i_equal(bool_, None, have, want)?;
-    let is_copy_or_same = b.logical_or(bool_, None, same_word, copy)?;
-    let differs = b.logical_not(bool_, None, is_copy_or_same)?;
-    let was_clean = b.i_equal(bool_, None, bad, c0)?;
-    let first_diff = b.logical_and(bool_, None, differs, was_clean)?;
-    b.select(u32t, Some(got_next), first_diff, have, got)?;
-    b.select(u32t, Some(exp_next), first_diff, want, expd)?;
-    b.select(u32t, Some(bad_next), differs, c1, bad)?;
-    b.branch(l_cont)?;
-    b.begin_block(Some(l_cont))?;
-    b.i_add(u32t, Some(i_next), i, c1)?;
-    b.branch(l_head)?;
-    b.begin_block(Some(l_merge))?;
-    // A difference: one HOLE entry in the refusal ring.
-    let is_bad = b.i_not_equal(bool_, None, bad, c0)?;
-    let (l_bad, l_after) = (b.id(), b.id());
-    b.selection_merge(l_after, SelectionControl::NONE)?;
-    b.branch_conditional(is_bad, l_bad, l_after, [])?;
-    b.begin_block(Some(l_bad))?;
+
+    // ---- dev(g: u64, len: u64) -> u64: the device address of guest range [g, g + len), or 0 and the failure UNMAPPED.
     {
-        let (rlo, rhi) = (pc_at(&mut b, 3)?, pc_at(&mut b, 4)?);
-        let ring = addr64(&mut b, rlo, rhi)?;
-        let (seq, queue) = (pc_at(&mut b, 5)?, pc_at(&mut b, 6)?);
-        let count_p = b.convert_u_to_ptr(p_dev, None, ring)?;
-        let slot = b.atomic_i_add(u32t, None, count_p, scope_dev, sem_none, c1)?;
-        let cap_a = b.i_add(u64t, None, ring, c4_64)?;
-        let cap = word_at(&mut b, cap_a)?;
-        let room = b.u_less_than(bool_, None, slot, cap)?;
-        let full = b.logical_not(bool_, None, room)?;
-        let (l_over, l_over_d) = (b.id(), b.id());
-        b.selection_merge(l_over_d, SelectionControl::NONE)?;
-        b.branch_conditional(full, l_over, l_over_d, [])?;
-        b.begin_block(Some(l_over))?;
-        let over_a = b.i_add(u64t, None, ring, c8_64)?;
-        let over_p = b.convert_u_to_ptr(p_dev, None, over_a)?;
-        b.store(over_p, c1, Some(spirv::MemoryAccess::ALIGNED), [lit(4)])?;
-        b.branch(l_over_d)?;
-        b.begin_block(Some(l_over_d))?;
-        let (l_put, l_put_d) = (b.id(), b.id());
-        b.selection_merge(l_put_d, SelectionControl::NONE)?;
-        b.branch_conditional(room, l_put, l_put_d, [])?;
-        b.begin_block(Some(l_put))?;
-        let slot64 = b.u_convert(u64t, None, slot)?;
-        let at = b.i_mul(u64t, None, slot64, entry_bytes)?;
-        let at = b.i_add(u64t, None, at, head_bytes)?;
-        let entry = b.i_add(u64t, None, ring, at)?;
-        // {seq, code, addr (low, high), detail (queue), kind, extra (low, high)}.
-        for (k, v) in [seq, code, alo, ahi, queue, hole_kind, got, expd].into_iter().enumerate() {
-            let off = b.constant_bit64(u64t, 4 * k as u64);
-            let a = b.i_add(u64t, None, entry, off)?;
-            let p = b.convert_u_to_ptr(p_dev, None, a)?;
-            b.store(p, v, Some(spirv::MemoryAccess::ALIGNED), [lit(4)])?;
-        }
-        b.branch(l_put_d)?;
-        b.begin_block(Some(l_put_d))?;
-        b.branch(l_after)?;
+        let fty = k.b.type_function(u64t, [u64t, u64t]);
+        k.b.begin_function(u64t, Some(f_dev), FunctionControl::NONE, fty)?;
+        let g = k.b.function_parameter(u64t)?;
+        let len = k.b.function_parameter(u64t)?;
+        k.b.begin_block(None)?;
+        let z64 = k.k64(0);
+        let z = k.c(0);
+        let res = k.var64(z64)?;
+        let (lo_v, hi_v, ok) = (k.var32(z)?, k.var32(z)?, k.var32(z)?);
+        let nruns = k.pc(9)?;
+        k.put32(hi_v, nruns)?;
+        let (rlo, rhi) = (k.pc(7)?, k.pc(8)?);
+        let runs = k.join(rlo, rhi)?;
+        // lo = the number of runs that start at or before g (a binary search over the sorted table).
+        k.while_(
+            |k| {
+                let (l, h) = (k.get32(lo_v)?, k.get32(hi_v)?);
+                k.b.u_less_than(k.bool_, None, l, h)
+            },
+            |k| {
+                let (l, h) = (k.get32(lo_v)?, k.get32(hi_v)?);
+                let s = k.add(l, h)?;
+                let mid = k.shr(s, 1)?;
+                let m64 = k.b.u_convert(k.u64t, None, mid)?;
+                let rb = k.k64(u64::from(RESOLVE_RUN_DWORDS) * 4);
+                let off = k.b.i_mul(k.u64t, None, m64, rb)?;
+                let rec = k.b.i_add(k.u64t, None, runs, off)?;
+                let start = k.ld64(rec)?;
+                let le = k.b.u_less_than_equal(k.bool_, None, start, g)?;
+                let one = k.c(1);
+                let m1 = k.add(mid, one)?;
+                let nl = k.b.select(k.u32t, None, le, m1, l)?;
+                let nh = k.b.select(k.u32t, None, le, h, mid)?;
+                k.put32(lo_v, nl)?;
+                k.put32(hi_v, nh)
+            },
+        )?;
+        let l = k.get32(lo_v)?;
+        let zero = k.c(0);
+        let some = k.b.u_greater_than(k.bool_, None, l, zero)?;
+        k.if_(some, |k| {
+            let one = k.c(1);
+            let idx = k.b.i_sub(k.u32t, None, l, one)?;
+            let i64_ = k.b.u_convert(k.u64t, None, idx)?;
+            let rb = k.k64(u64::from(RESOLVE_RUN_DWORDS) * 4);
+            let off = k.b.i_mul(k.u64t, None, i64_, rb)?;
+            let rec = k.b.i_add(k.u64t, None, runs, off)?;
+            let start = k.ld64(rec)?;
+            let r8 = k.at(rec, 8)?;
+            let end = k.ld64(r8)?;
+            let r16 = k.at(rec, 16)?;
+            let dev = k.ld64(r16)?;
+            let want = k.b.i_add(k.u64t, None, g, len)?;
+            let no_wrap = k.b.u_greater_than_equal(k.bool_, None, want, g)?;
+            let fits = k.b.u_less_than_equal(k.bool_, None, want, end)?;
+            let good = k.and(no_wrap, fits)?;
+            k.if_(good, |k| {
+                let d = k.b.i_sub(k.u64t, None, g, start)?;
+                let a = k.b.i_add(k.u64t, None, dev, d)?;
+                k.b.store(res, a, None, [])?;
+                k.b.store(k.g_run_end, end, None, [])?;
+                let one = k.c(1);
+                k.put32(ok, one)
+            })
+        })?;
+        let okv = k.get32(ok)?;
+        let z = k.c(0);
+        let bad = k.eq(okv, z)?;
+        k.if_(bad, |k| k.set_fail_first(CODE_DESC_GPU_UNMAPPED))?;
+        let r = k.get64(res)?;
+        k.b.ret_value(r)?;
+        k.b.end_function()?;
     }
-    b.begin_block(Some(l_after))?;
-    // The patch (when a difference was found and the job has one): the run of dwords zeroed.
-    let patch = addr64(&mut b, plo, phi)?;
-    let zero64 = b.constant_bit64(u64t, 0);
-    let has_patch = b.i_not_equal(bool_, None, patch, zero64)?;
-    let go = b.logical_and(bool_, None, is_bad, has_patch)?;
-    let count = b.select(u32t, None, go, pn, c0)?;
-    let (l_p_head, l_p_body, l_p_cont, l_p_merge, l_pre) = (b.id(), b.id(), b.id(), b.id(), b.id());
-    let pi_next = b.id();
-    b.branch(l_pre)?;
-    b.begin_block(Some(l_pre))?;
-    b.branch(l_p_head)?;
-    b.begin_block(Some(l_p_head))?;
-    let pi = b.phi(u32t, None, [(c0, l_pre), (pi_next, l_p_cont)])?;
-    b.loop_merge(l_p_merge, l_p_cont, spirv::LoopControl::NONE, [])?;
-    let pmore = b.u_less_than(bool_, None, pi, count)?;
-    b.branch_conditional(pmore, l_p_body, l_p_merge, [])?;
-    b.begin_block(Some(l_p_body))?;
-    let pi64 = b.u_convert(u64t, None, pi)?;
-    let pb = b.i_mul(u64t, None, pi64, c4_64)?;
-    let pa = b.i_add(u64t, None, patch, pb)?;
-    let pp = b.convert_u_to_ptr(p_dev, None, pa)?;
-    b.store(pp, c0, Some(spirv::MemoryAccess::ALIGNED), [lit(4)])?;
-    b.branch(l_p_cont)?;
-    b.begin_block(Some(l_p_cont))?;
-    b.i_add(u32t, Some(pi_next), pi, c1)?;
-    b.branch(l_p_head)?;
-    b.begin_block(Some(l_p_merge))?;
-    b.branch(l_end)?;
-    b.begin_block(Some(l_end))?;
-    b.ret()?;
-    b.end_function()?;
-    b.entry_point(ExecutionModel::GLCompute, f, "main", [gid_v]);
-    b.execution_mode(f, ExecutionMode::LocalSize, [64, 1, 1]);
-    let _ = (c2, c3, c4, c5, c6, c7, c8);
-    Ok(b.module().assemble())
+
+    // ---- rd32(g: u64) -> u32 and rd64(g: u64) -> u64: a guest word (or two) read through the run table.
+    for (f, wide) in [(f_rd32, false), (f_rd64, true)] {
+        let rty = if wide { u64t } else { u32t };
+        let fty = k.b.type_function(rty, [u64t]);
+        k.b.begin_function(rty, Some(f), FunctionControl::NONE, fty)?;
+        let g = k.b.function_parameter(u64t)?;
+        k.b.begin_block(None)?;
+        let res = if wide {
+            let z = k.k64(0);
+            k.var64(z)?
+        } else {
+            let z = k.c(0);
+            k.var32(z)?
+        };
+        let three = k.k64(3);
+        let low = k.b.bitwise_and(k.u64t, None, g, three)?;
+        let z64 = k.k64(0);
+        let unaligned = k.b.i_not_equal(k.bool_, None, low, z64)?;
+        k.if_else(
+            unaligned,
+            |k| k.set_fail_first(CODE_DESC_GPU_REFUSED),
+            |k| {
+                let len = k.k64(if wide { 8 } else { 4 });
+                let d = k.b.function_call(k.u64t, None, k.f_dev, [g, len])?;
+                let ok = k.clean()?;
+                k.if_(ok, |k| {
+                    let v = if wide { k.ld64(d)? } else { k.ld(d)? };
+                    k.b.store(res, v, None, [])
+                })
+            },
+        )?;
+        let r = k.b.load(rty, None, res, None, [])?;
+        k.b.ret_value(r)?;
+        k.b.end_function()?;
+    }
+
+    // ---- eval(rec: u64) -> u64: one word record's value.
+    {
+        let fty = k.b.type_function(u64t, [u64t]);
+        k.b.begin_function(u64t, Some(f_eval), FunctionControl::NONE, fty)?;
+        let rec = k.b.function_parameter(u64t)?;
+        k.b.begin_block(None)?;
+        let z64 = k.k64(0);
+        let zero = k.c(0);
+        let acc = k.var64(z64)?;
+        let i_v = k.var32(zero)?;
+        let tag = k.ld(rec)?;
+        let kind = k.mask(tag, 0xff)?;
+        let nops = k.shr(tag, 8)?;
+        let (blo, bhi) = (k.ld_at(rec, 4)?, k.ld_at(rec, 8)?);
+        let base = k.join(blo, bhi)?;
+        k.b.store(acc, base, None, [])?;
+        let known = k.eq(kind, zero)?;
+        k.if_else(
+            known,
+            |k| {
+                let v = k.b.u_convert(k.u64t, None, blo)?;
+                k.b.store(acc, v, None, [])
+            },
+            |k| {
+                k.while_(
+                    |k| {
+                        let i = k.get32(i_v)?;
+                        let more = k.b.u_less_than(k.bool_, None, i, nops)?;
+                        let ok = k.clean()?;
+                        k.and(more, ok)
+                    },
+                    |k| {
+                        let i = k.get32(i_v)?;
+                        let three = k.c(3);
+                        let at = k.add(i, three)?;
+                        let a = k.dw(rec, at)?;
+                        let op = k.ld(a)?;
+                        let code = k.shr(op, 30)?;
+                        let v = k.mask(op, 0x3fff_ffff)?;
+                        let v64 = k.b.u_convert(k.u64t, None, v)?;
+                        let cur = k.get64(acc)?;
+                        let sum = k.b.i_add(k.u64t, None, cur, v64)?;
+                        let (c0, c1, c2) = (k.c(OP_DEREF64), k.c(OP_DEREF32), k.c(OP_LO));
+                        let is0 = k.eq(code, c0)?;
+                        let is1 = k.eq(code, c1)?;
+                        let is2 = k.eq(code, c2)?;
+                        k.if_else(
+                            is0,
+                            |k| {
+                                let r = k.b.function_call(k.u64t, None, k.f_rd64, [sum])?;
+                                k.b.store(acc, r, None, [])
+                            },
+                            |k| {
+                                k.if_else(
+                                    is1,
+                                    |k| {
+                                        let r = k.b.function_call(k.u32t, None, k.f_rd32, [sum])?;
+                                        let r = k.b.u_convert(k.u64t, None, r)?;
+                                        k.b.store(acc, r, None, [])
+                                    },
+                                    |k| {
+                                        k.if_else(
+                                            is2,
+                                            |k| {
+                                                let m = k.k64(0xffff_ffff);
+                                                let r = k.b.bitwise_and(k.u64t, None, sum, m)?;
+                                                k.b.store(acc, r, None, [])
+                                            },
+                                            |k| {
+                                                let s = k.k64(32);
+                                                let r = k.b.shift_right_logical(k.u64t, None, sum, s)?;
+                                                k.b.store(acc, r, None, [])
+                                            },
+                                        )
+                                    },
+                                )
+                            },
+                        )?;
+                        k.bump(i_v)
+                    },
+                )
+            },
+        )?;
+        let r = k.get64(acc)?;
+        k.b.ret_value(r)?;
+        k.b.end_function()?;
+    }
+
+    // ---- put(kind, code, addr (low, high), extra (low, high)): one entry in the refusal ring.
+    {
+        let fty = k.b.type_function(void, [u32t; 6]);
+        k.b.begin_function(void, Some(f_put), FunctionControl::NONE, fty)?;
+        let mut ps: Vec<Word> = Vec::new();
+        for _ in 0..6 {
+            ps.push(k.b.function_parameter(u32t)?);
+        }
+        k.b.begin_block(None)?;
+        let (rlo, rhi) = (k.pc(3)?, k.pc(4)?);
+        let ring = k.join(rlo, rhi)?;
+        let (seq, queue) = (k.pc(5)?, k.pc(6)?);
+        let cp = k.b.convert_u_to_ptr(k.p_dev, None, ring)?;
+        let (scope, none) = (k.c(1), k.c(0));
+        let one = k.c(1);
+        let slot = k.b.atomic_i_add(k.u32t, None, cp, scope, none, one)?;
+        let cap = k.ld_at(ring, 4)?;
+        let room = k.b.u_less_than(k.bool_, None, slot, cap)?;
+        let full = k.b.logical_not(k.bool_, None, room)?;
+        k.if_(full, |k| {
+            let a = k.at(ring, 8)?;
+            let one = k.c(1);
+            k.st(a, one)
+        })?;
+        k.if_(room, |k| {
+            let s64 = k.b.u_convert(k.u64t, None, slot)?;
+            let eb = k.k64(u64::from(crate::translate::ring::ENTRY_BYTES));
+            let off = k.b.i_mul(k.u64t, None, s64, eb)?;
+            let hb = k.k64(u64::from(crate::translate::ring::HEADER_BYTES));
+            let off = k.b.i_add(k.u64t, None, off, hb)?;
+            let entry = k.b.i_add(k.u64t, None, ring, off)?;
+            // {seq, code, addr (low, high), detail (queue), kind, extra (low, high)}.
+            for (i, v) in [seq, ps[1], ps[2], ps[3], queue, ps[0], ps[4], ps[5]].into_iter().enumerate() {
+                let a = k.at(entry, 4 * i as u64)?;
+                k.st(a, v)?;
+            }
+            Ok(())
+        })?;
+        k.b.ret()?;
+        k.b.end_function()?;
+    }
+
+    // ---- lookup(purpose) -> u64: the key table entry of the words in g_w and the purpose (0: none).
+    {
+        let fty = k.b.type_function(u64t, [u32t]);
+        k.b.begin_function(u64t, Some(f_lookup), FunctionControl::NONE, fty)?;
+        let purpose = k.b.function_parameter(u32t)?;
+        k.b.begin_block(None)?;
+        let init = k.c(0x811C_9DC5);
+        let zero = k.c(0);
+        let z64 = k.k64(0);
+        let h_v = k.var32(init)?;
+        let wi_v = k.var32(zero)?;
+        let res = k.var64(z64)?;
+        let n_v = k.var32(zero)?;
+        let done_v = k.var32(zero)?;
+        let pos_v = k.var32(zero)?;
+        k.while_(
+            |k| {
+                let wi = k.get32(wi_v)?;
+                let nine = k.c(9);
+                k.b.u_less_than(k.bool_, None, wi, nine)
+            },
+            |k| {
+                let wi = k.get32(wi_v)?;
+                let seven = k.c(7);
+                let lt8 = k.b.u_less_than_equal(k.bool_, None, wi, seven)?;
+                let idx = k.b.select(k.u32t, None, lt8, wi, seven)?;
+                let w = k.w(idx)?;
+                let w = k.b.select(k.u32t, None, lt8, w, purpose)?;
+                let mut h = k.get32(h_v)?;
+                for j in 0..4u32 {
+                    let byte = k.shr(w, 8 * j)?;
+                    let byte = k.mask(byte, 0xff)?;
+                    h = k.b.bitwise_xor(k.u32t, None, h, byte)?;
+                    let prime = k.c(0x0100_0193);
+                    h = k.b.i_mul(k.u32t, None, h, prime)?;
+                }
+                k.put32(h_v, h)?;
+                k.bump(wi_v)
+            },
+        )?;
+        let (klo, khi) = (k.pc(10)?, k.pc(11)?);
+        let keys = k.join(klo, khi)?;
+        let cap = k.pc(12)?;
+        let one = k.c(1);
+        let mask = k.b.i_sub(k.u32t, None, cap, one)?;
+        let h = k.get32(h_v)?;
+        let pos0 = k.b.bitwise_and(k.u32t, None, h, mask)?;
+        k.put32(pos_v, pos0)?;
+        let live = k.c(RESOLVE_KEY_LIVE);
+        let want_tag = k.b.bitwise_or(k.u32t, None, live, purpose)?;
+        k.while_(
+            |k| {
+                let n = k.get32(n_v)?;
+                let more = k.b.u_less_than(k.bool_, None, n, cap)?;
+                let d = k.get32(done_v)?;
+                let z = k.c(0);
+                let go = k.eq(d, z)?;
+                k.and(more, go)
+            },
+            |k| {
+                let pos = k.get32(pos_v)?;
+                let p64 = k.b.u_convert(k.u64t, None, pos)?;
+                let eb = k.k64(u64::from(RESOLVE_KEY_DWORDS) * 4);
+                let off = k.b.i_mul(k.u64t, None, p64, eb)?;
+                let e = k.b.i_add(k.u64t, None, keys, off)?;
+                let tag = k.ld_at(e, 32)?;
+                let mut all = k.eq(tag, want_tag)?;
+                for j in 0..8u32 {
+                    let kw = k.c(j);
+                    let have = k.ld_at(e, 4 * u64::from(j))?;
+                    let mine = k.w(kw)?;
+                    let same = k.eq(have, mine)?;
+                    all = k.and(all, same)?;
+                }
+                k.if_else(
+                    all,
+                    |k| {
+                        k.b.store(res, e, None, [])?;
+                        let one = k.c(1);
+                        k.put32(done_v, one)
+                    },
+                    |k| {
+                        let z = k.c(0);
+                        let empty = k.eq(tag, z)?;
+                        k.if_(empty, |k| {
+                            let one = k.c(1);
+                            k.put32(done_v, one)
+                        })
+                    },
+                )?;
+                let one = k.c(1);
+                let np = k.add(pos, one)?;
+                let np = k.b.bitwise_and(k.u32t, None, np, mask)?;
+                k.put32(pos_v, np)?;
+                k.bump(n_v)
+            },
+        )?;
+        let r = k.get64(res)?;
+        k.b.ret_value(r)?;
+        k.b.end_function()?;
+    }
+
+    // ---- main
+    let fty = k.b.type_function(void, []);
+    let f = k.b.begin_function(void, None, FunctionControl::NONE, fty)?;
+    k.b.begin_block(None)?;
+    let zero = k.c(0);
+    let z64 = k.k64(0);
+    // Every function-scope variable of main is declared here, in the first block.
+    let (ptr_v, dev_v, base_v) = (k.var64(z64)?, k.var64(z64)?, k.var64(z64)?);
+    let (kv, kv2, size_v, lim_v, stride_v, slot_v, bind_v, i_v) = (k.var32(zero)?, k.var32(zero)?, k.var32(zero)?, k.var32(zero)?, k.var32(zero)?, k.var32(zero)?, k.var32(zero)?, k.var32(zero)?);
+    let entry_v = k.var64(z64)?;
+    let g = k.b.load(v3, None, gid_v, None, [])?;
+    let gx = k.b.composite_extract(u32t, None, g, [0])?;
+    let njobs = k.pc(2)?;
+    let inside = k.b.u_less_than(k.bool_, None, gx, njobs)?;
+    k.if_(inside, |k| {
+        let (jlo, jhi) = (k.pc(0)?, k.pc(1)?);
+        let jobs = k.join(jlo, jhi)?;
+        let gx64 = k.b.u_convert(k.u64t, None, gx)?;
+        let jb = k.k64(u64::from(RESOLVE_JOB_DWORDS) * 4);
+        let off = k.b.i_mul(k.u64t, None, gx64, jb)?;
+        let job = k.b.i_add(k.u64t, None, jobs, off)?;
+        let kind = k.ld(job)?;
+        let nw = k.ld_at(job, 4)?;
+        let (blo, bhi) = (k.ld_at(job, 8)?, k.ld_at(job, 12)?);
+        let blk = k.join(blo, bhi)?;
+        let out = k.ld_at(job, 16)?;
+        let out2 = k.ld_at(job, 20)?;
+        let expect = k.ld_at(job, 24)?;
+        let purp = k.ld_at(job, 28)?;
+        let flags = k.ld_at(job, 32)?;
+        let ldoff = k.ld_at(job, 36)?;
+        let zero = k.c(0);
+        let z64 = k.k64(0);
+        k.put32(k.g_fail, zero)?;
+        let wbytes = u64::from(RESOLVE_WORDS_AT) * 4;
+        let (fa_lo, fa_hi) = (k.ld_at(job, wbytes + 4)?, k.ld_at(job, wbytes + 8)?);
+        let (kc_buf, kc_img, kc_smp, kc_load) = (k.c(JOB_BUFFER), k.c(JOB_IMAGE), k.c(JOB_SAMPLER), k.c(JOB_LOAD));
+        let is_load = k.eq(kind, kc_load)?;
+        let is_buf = k.eq(kind, kc_buf)?;
+        let is_img = k.eq(kind, kc_img)?;
+        let is_smp = k.eq(kind, kc_smp)?;
+        let use_flag = {
+            let pcf = k.pc(13)?;
+            let b = k.mask(pcf, 1)?;
+            k.ne(b, zero)?
+        };
+        // The words (a load's pointer is a 64-bit value).
+        k.put32(kv, zero)?;
+        k.if_else(
+            is_load,
+            |k| {
+                let rec = k.at(job, wbytes)?;
+                let p = k.b.function_call(k.u64t, None, k.f_eval, [rec])?;
+                k.b.store(ptr_v, p, None, [])
+            },
+            |k| {
+                k.while_(
+                    |k| {
+                        let i = k.get32(kv)?;
+                        let more = k.b.u_less_than(k.bool_, None, i, nw)?;
+                        let ok = k.clean()?;
+                        k.and(more, ok)
+                    },
+                    |k| {
+                        let i = k.get32(kv)?;
+                        let i64_ = k.b.u_convert(k.u64t, None, i)?;
+                        let wb = k.k64(u64::from(RESOLVE_WORD_DWORDS) * 4);
+                        let o = k.b.i_mul(k.u64t, None, i64_, wb)?;
+                        let o = k.at(o, wbytes)?;
+                        let rec = k.b.i_add(k.u64t, None, job, o)?;
+                        let v = k.b.function_call(k.u64t, None, k.f_eval, [rec])?;
+                        let v = k.lo(v)?;
+                        k.set_w(i, v)?;
+                        k.bump(kv)
+                    },
+                )
+            },
+        )?;
+        // ---- a buffer
+        let ok = k.clean()?;
+        let do_buf = k.and(is_buf, ok)?;
+        k.if_(do_buf, |k| {
+            let (c0, c1, c2, c3) = (k.c(0), k.c(1), k.c(2), k.c(3));
+            let (w0, w1, w2, w3) = (k.w(c0)?, k.w(c1)?, k.w(c2)?, k.w(c3)?);
+            let hi16 = k.mask(w1, 0xffff)?;
+            let base = k.join(w0, hi16)?;
+            k.b.store(base_v, base, None, [])?;
+            let st = k.shr(w1, 16)?;
+            let stride = k.mask(st, 0x3fff)?;
+            k.put32(stride_v, stride)?;
+            let dsel = k.mask(w3, 0xfff)?;
+            let fm = k.shr(w3, 12)?;
+            let fmt = k.mask(fm, 0x7f)?;
+            let at_ = k.shr(w3, 23)?;
+            let add_tid = k.mask(at_, 1)?;
+            let ob = k.shr(w3, 28)?;
+            let oob = k.mask(ob, 3)?;
+            let sw = k.shr(w1, 30)?;
+            let z = k.c(0);
+            let one = k.c(1);
+            let r_tid = k.ne(add_tid, z)?;
+            let r_sw = k.ne(sw, z)?;
+            let raw = k.eq(oob, c3)?;
+            let strided = k.ne(stride, z)?;
+            let r_raw = k.and(raw, strided)?;
+            let refused = k.or(r_tid, r_sw)?;
+            let refused = k.or(refused, r_raw)?;
+            k.if_(refused, |k| k.set_fail_first(CODE_DESC_GPU_REFUSED))?;
+            // The spec the stored program was made for (the raw form is (0, 0)).
+            let formatted = k.mask(flags, 1)?;
+            let formatted = k.ne(formatted, z)?;
+            let got_fmt = k.b.select(k.u32t, None, formatted, fmt, z)?;
+            let got_sel = k.b.select(k.u32t, None, formatted, dsel, z)?;
+            let exp_fmt = k.mask(expect, 0xff)?;
+            let es = k.shr(expect, 8)?;
+            let exp_sel = k.mask(es, 0xfff)?;
+            let d1 = k.ne(got_fmt, exp_fmt)?;
+            let d2 = k.ne(got_sel, exp_sel)?;
+            let differs = k.or(d1, d2)?;
+            k.if_(differs, |k| k.set_fail_first(CODE_DESC_GPU_SPEC_DIFFERS))?;
+            // A SEL_1 component reads 1 out of range (ISA Table 35 note 1); the translator's out-of-range read is 0: refused.
+            let mut any_one = k.eq(z, one)?;
+            for j in 0..4u32 {
+                let c = k.shr(dsel, 3 * j)?;
+                let c = k.mask(c, 7)?;
+                let is1 = k.eq(c, one)?;
+                any_one = k.or(any_one, is1)?;
+            }
+            k.if_(any_one, |k| k.set_fail_first(CODE_DESC_GPU_DST_SEL_ONE))?;
+            // The range by ISA Table 35: OOB_SELECT 1 and 2 do not bound the byte offset (the rest of the run, cut to the field).
+            let c1b = k.eq(oob, one)?;
+            let c2b = k.eq(oob, c2)?;
+            let unbounded = k.or(c1b, c2b)?;
+            let st64 = k.b.u_convert(k.u64t, None, stride)?;
+            let nr64 = k.b.u_convert(k.u64t, None, w2)?;
+            let prod = k.b.i_mul(k.u64t, None, nr64, st64)?;
+            let zs = k.eq(stride, z)?;
+            let extent = k.b.select(k.u64t, None, zs, nr64, prod)?;
+            let le1 = k.b.u_less_than_equal(k.bool_, None, oob, one)?;
+            let lim_on = k.and(le1, strided)?;
+            let none = k.c(u32::MAX);
+            let limit = k.b.select(k.u32t, None, lim_on, w2, none)?;
+            k.put32(lim_v, limit)?;
+            let ok = k.clean()?;
+            k.if_(ok, |k| {
+                k.if_else(
+                    unbounded,
+                    |k| {
+                        let one64 = k.k64(1);
+                        let d = k.b.function_call(k.u64t, None, k.f_dev, [base, one64])?;
+                        let ok = k.clean()?;
+                        k.if_(ok, |k| {
+                            let end = k.get64(k.g_run_end)?;
+                            let avail = k.b.i_sub(k.u64t, None, end, base)?;
+                            let cap = k.k64(u64::from(RESOLVE_UNBOUNDED_CAP));
+                            let big = k.b.u_greater_than(k.bool_, None, avail, cap)?;
+                            let sz = k.b.select(k.u64t, None, big, cap, avail)?;
+                            let sz = k.lo(sz)?;
+                            k.put32(size_v, sz)?;
+                            k.b.store(dev_v, d, None, [])
+                        })
+                    },
+                    |k| {
+                        let z64 = k.k64(0);
+                        let bigc = k.k64(0xffff_ffff);
+                        let too_big = k.b.u_greater_than(k.bool_, None, extent, bigc)?;
+                        k.if_else(
+                            too_big,
+                            |k| k.set_fail_first(CODE_DESC_GPU_REFUSED),
+                            |k| {
+                                let empty = k.eq(extent, z64)?;
+                                k.if_else(
+                                    empty,
+                                    |_| Ok(()),
+                                    |k| {
+                                        let d = k.b.function_call(k.u64t, None, k.f_dev, [base, extent])?;
+                                        let ok = k.clean()?;
+                                        k.if_(ok, |k| {
+                                            let sz = k.lo(extent)?;
+                                            k.put32(size_v, sz)?;
+                                            k.b.store(dev_v, d, None, [])
+                                        })
+                                    },
+                                )
+                            },
+                        )
+                    },
+                )
+            })
+        })?;
+        // ---- a T# or an S#: the key table
+        let ok = k.clean()?;
+        let img_or_smp = k.or(is_img, is_smp)?;
+        let do_key = k.and(img_or_smp, ok)?;
+        k.if_(do_key, |k| {
+            // An S# is 4 words: the key's other words are zero.
+            k.if_(is_smp, |k| {
+                for j in 4..8u32 {
+                    let kj = k.c(j);
+                    let z = k.c(0);
+                    k.set_w(kj, z)?;
+                }
+                Ok(())
+            })?;
+            let z64 = k.k64(0);
+            k.b.store(entry_v, z64, None, [])?;
+            for j in 0..3u32 {
+                let p = k.shr(purp, 8 * j)?;
+                let p = k.mask(p, 0xff)?;
+                let z = k.c(0);
+                let have_p = k.ne(p, z)?;
+                let cur = k.get64(entry_v)?;
+                let none_yet = k.eq(cur, z64)?;
+                let go = k.and(have_p, none_yet)?;
+                k.if_(go, |k| {
+                    let e = k.b.function_call(k.u64t, None, k.f_lookup, [p])?;
+                    k.b.store(entry_v, e, None, [])
+                })?;
+            }
+            let e = k.get64(entry_v)?;
+            let miss = k.eq(e, z64)?;
+            k.if_else(
+                miss,
+                |k| k.set_fail_first(CODE_DESC_GPU_KEY_MISS),
+                |k| {
+                    let binding = k.ld_at(e, 48)?;
+                    let layout_ok = k.ld_at(e, 52)?;
+                    let index = k.ld_at(e, 36)?;
+                    k.put32(bind_v, binding)?;
+                    let wrong = k.ne(binding, expect)?;
+                    k.if_else(
+                        wrong,
+                        |k| k.set_fail_first(CODE_DESC_GPU_SPEC_DIFFERS),
+                        |k| {
+                            let z = k.c(0);
+                            let out_of_layout = k.eq(layout_ok, z)?;
+                            k.if_else(out_of_layout, |k| k.set_fail_first(CODE_DESC_GPU_LAYOUT), |k| k.put32(slot_v, index))
+                        },
+                    )
+                },
+            )
+        })?;
+        // ---- a scalar load: the words copied from the device into the block
+        let ok = k.clean()?;
+        let do_load = k.and(is_load, ok)?;
+        k.put32(kv2, zero)?;
+        k.if_(do_load, |k| {
+            let ptr = k.get64(ptr_v)?;
+            let lo64 = k.b.u_convert(k.u64t, None, ldoff)?;
+            let at = k.b.i_add(k.u64t, None, ptr, lo64)?;
+            k.while_(
+                |k| {
+                    let i = k.get32(kv2)?;
+                    let more = k.b.u_less_than(k.bool_, None, i, out2)?;
+                    let ok = k.clean()?;
+                    k.and(more, ok)
+                },
+                |k| {
+                    let i = k.get32(kv2)?;
+                    let i64_ = k.b.u_convert(k.u64t, None, i)?;
+                    let four = k.k64(4);
+                    let o = k.b.i_mul(k.u64t, None, i64_, four)?;
+                    let a = k.b.i_add(k.u64t, None, at, o)?;
+                    let v = k.b.function_call(k.u32t, None, k.f_rd32, [a])?;
+                    let ok = k.clean()?;
+                    k.if_(ok, |k| {
+                        let d = k.add(out, i)?;
+                        let da = k.dw(blk, d)?;
+                        k.st(da, v)
+                    })?;
+                    k.bump(kv2)
+                },
+            )
+        })?;
+        // ---- the outcome: success writes the command's block (and a USE entry), a failure the null outcome and a HOLE
+        let fcode = k.fail()?;
+        let failed = k.ne(fcode, zero)?;
+        k.if_else(
+            failed,
+            |k| {
+                k.if_(is_buf, |k| {
+                    let zero = k.c(0);
+                    let two = k.c(2);
+                    let d = k.add(out, two)?;
+                    let a = k.dw(blk, d)?;
+                    k.st(a, zero)?;
+                    let d2 = k.add(out2, two)?;
+                    let a2 = k.dw(blk, d2)?;
+                    k.st(a2, zero)
+                })?;
+                k.if_(img_or_smp, |k| {
+                    let zero = k.c(0);
+                    let a = k.dw(blk, out)?;
+                    k.st(a, zero)
+                })?;
+                k.if_(is_load, |k| {
+                    let z = k.c(0);
+                    k.put32(i_v, z)?;
+                    k.while_(
+                        |k| {
+                            let i = k.get32(i_v)?;
+                            k.b.u_less_than(k.bool_, None, i, out2)
+                        },
+                        |k| {
+                            let i = k.get32(i_v)?;
+                            let d = k.add(out, i)?;
+                            let a = k.dw(blk, d)?;
+                            let z = k.c(0);
+                            k.st(a, z)?;
+                            k.bump(i_v)
+                        },
+                    )
+                })?;
+                let z = k.c(0);
+                k.b.function_call(k.void, None, k.f_put, [z, fcode, fa_lo, fa_hi, z, z])?;
+                Ok(())
+            },
+            |k| {
+                let z = k.c(0);
+                k.if_(is_buf, |k| {
+                    let (size, stride, lim) = (k.get32(size_v)?, k.get32(stride_v)?, k.get32(lim_v)?);
+                    let dev = k.get64(dev_v)?;
+                    for (i, v) in [z, stride, size, lim].into_iter().enumerate() {
+                        let d = k.c(i as u32);
+                        let d = k.add(out, d)?;
+                        let a = k.dw(blk, d)?;
+                        k.st(a, v)?;
+                    }
+                    let (dl, dh) = (k.lo(dev)?, k.hi(dev)?);
+                    let none = k.c(u32::MAX);
+                    for (i, v) in [dl, dh, size, none].into_iter().enumerate() {
+                        let d = k.c(i as u32);
+                        let d = k.add(out2, d)?;
+                        let a = k.dw(blk, d)?;
+                        k.st(a, v)?;
+                    }
+                    k.if_(use_flag, |k| {
+                        let base = k.get64(base_v)?;
+                        let (bl, bh) = (k.lo(base)?, k.hi(base)?);
+                        let z = k.c(0);
+                        let (kd, cd) = (k.c(crate::translate::ring::KIND_USE), k.c(crate::translate::ring::USE_BUFFER));
+                        k.b.function_call(k.void, None, k.f_put, [kd, cd, bl, bh, size, z])?;
+                        Ok(())
+                    })
+                })?;
+                k.if_(img_or_smp, |k| {
+                    let slot = k.get32(slot_v)?;
+                    let a = k.dw(blk, out)?;
+                    k.st(a, slot)?;
+                    k.if_(use_flag, |k| {
+                        let bind = k.get32(bind_v)?;
+                        let z = k.c(0);
+                        let (kd, cd) = (k.c(crate::translate::ring::KIND_USE), k.c(crate::translate::ring::USE_IMAGE));
+                        k.b.function_call(k.void, None, k.f_put, [kd, cd, bind, z, slot, z])?;
+                        Ok(())
+                    })
+                })?;
+                k.if_(is_load, |k| {
+                    k.if_(use_flag, |k| {
+                        let ptr = k.get64(ptr_v)?;
+                        let lo64 = k.b.u_convert(k.u64t, None, ldoff)?;
+                        let at = k.b.i_add(k.u64t, None, ptr, lo64)?;
+                        let (al, ah) = (k.lo(at)?, k.hi(at)?);
+                        let z = k.c(0);
+                        let two = k.c(2);
+                        let bytes = k.b.shift_left_logical(k.u32t, None, out2, two)?;
+                        let (kd, cd) = (k.c(crate::translate::ring::KIND_USE), k.c(crate::translate::ring::USE_LOAD));
+                        k.b.function_call(k.void, None, k.f_put, [kd, cd, al, ah, bytes, z])?;
+                        Ok(())
+                    })
+                })
+            },
+        )
+    })?;
+    k.b.ret()?;
+    k.b.end_function()?;
+    k.b.entry_point(ExecutionModel::GLCompute, f, "main", [gid_v]);
+    k.b.execution_mode(f, ExecutionMode::LocalSize, [RESOLVE_LOCAL_SIZE, 1, 1]);
+    Ok(k.b.module().assemble())
 }

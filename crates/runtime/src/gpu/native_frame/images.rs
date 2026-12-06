@@ -1859,6 +1859,11 @@ impl NativeImages {
     /// Cost: once per surface and growth; a carried frame pays nothing.
     fn grow(&mut self, io: &mut Io<'_>, base: u64, layers: u32) -> Result<(), &'static str> {
         let Some(old) = self.surfaces.remove(&base) else { return Ok(()) };
+        // The copied layers hold what the old image held, so their ledger stays what it was: a clear `create` makes of
+        // the new image records every layer, the copied ones too, and would drop a refused writer of one of them.
+        let old_layers = old.layers;
+        let of_old = |set: &BTreeSet<(u64, u32, u32)>| -> Vec<(u64, u32, u32)> { set.range((base, 0, 0)..=(base, u32::MAX, u32::MAX)).filter(|k| k.2 < old_layers).copied().collect() };
+        let (kept_recorded, kept_refused) = (of_old(&self.ledger.recorded), of_old(&self.ledger.refused));
         let plan = Plan {
             base,
             format: old.format,
@@ -1883,6 +1888,14 @@ impl NativeImages {
             self.surfaces.insert(base, old);
             return Err(e);
         }
+        for k in of_old(&self.ledger.recorded) {
+            self.ledger.recorded.remove(&k);
+        }
+        for k in of_old(&self.ledger.refused) {
+            self.ledger.refused.remove(&k);
+        }
+        self.ledger.recorded.extend(kept_recorded);
+        self.ledger.refused.extend(kept_refused);
         let c = ctx();
         let Some(new) = self.surfaces.get_mut(&base) else { return Err(name::IMAGE_CREATE) };
         io.rec.image_use(old.image, old.aspect, Use::TransferSrc);

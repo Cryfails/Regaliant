@@ -17610,7 +17610,12 @@ fn run(rx: Receiver<Msg>) {
                     g.tick(phys);
                 }
                 let budget = device_budget();
-                let vram_hot = budget.is_some_and(|(u, b)| b > 0 && u * 100 > b * pressure_vram_pct());
+                // (Alone mode: short of commit, the executor's video memory given back sooner
+                // instead of sitting out frames: it is the title's only GPU, and the submissions
+                // dropped while it sat out never wrote the labels the title waits on, which froze
+                // the game for good, run -213859. The commit fell 6.3 GB as its video memory did.)
+                let commit_short = alone() && commit < LOW_COMMIT_MIB;
+                let vram_hot = commit_short || budget.is_some_and(|(u, b)| b > 0 && u * 100 > b * pressure_vram_pct());
                 let hot = vram_hot || phys < PRESSURE_MEMORY_MIB;
                 VRAM_PRESSURE.store(vram_hot, Ordering::Relaxed);
                 let holes = EXEC_SLAB_FREE.load(Ordering::Relaxed);
@@ -17618,7 +17623,7 @@ fn run(rx: Receiver<Msg>) {
                 // (Every change logged: on even ticks only, the level load's spells went unseen in
                 // half the boots, NATIVE-FINDINGS 2026-12-03.)
                 if hot != MEM_PRESSURE.swap(hot, Ordering::Relaxed) {
-                    crate::info!("native exec: memory pressure {} ({phys} MiB free, video memory {} MiB of budget {} MiB)", if !hot { "off" } else if vram_hot || !super::tex::on() { "on: textures unused for 30 flips given back" } else { "on: the mirror's pages given back sooner (textures as before: video memory has room)" }, budget.map_or(0, |b| b.0 >> 20), budget.map_or(0, |b| b.1 >> 20));
+                    crate::info!("native exec: memory pressure {} ({phys} MiB free, {commit} MiB of commit, video memory {} MiB of budget {} MiB)", if !hot { "off" } else if vram_hot || !super::tex::on() { "on: textures unused for 30 flips given back" } else { "on: the mirror's pages given back sooner (textures as before: video memory has room)" }, budget.map_or(0, |b| b.0 >> 20), budget.map_or(0, |b| b.1 >> 20));
                 }
                 if ticks % 20 == 0 {
                     crate::info!("native exec: memory: {}", memory_line(phys, commit));
@@ -17653,7 +17658,9 @@ fn run(rx: Receiver<Msg>) {
                         }
                     }
                 }
-                if !EXEC_PAUSED.load(Ordering::Relaxed) {
+                if alone() {
+                    // (Never sits out frames: `commit_short` above.)
+                } else if !EXEC_PAUSED.load(Ordering::Relaxed) {
                     if (phys < low_memory_mib().0 && gov.is_none()) || commit < LOW_COMMIT_MIB {
                         crate::warn!("native exec: {}: the every-frame executor sits out frames until there is more", memory_line(phys, commit));
                         EXEC_PAUSED.store(true, Ordering::Relaxed);
@@ -17691,6 +17698,7 @@ fn run(rx: Receiver<Msg>) {
             // GiB and ~3 GiB at the gate's load: they stayed while it sat out, and the PC ran out
             // of memory all the same. The rejoin's sync makes the images again.)
             r.stats.released_for_pause = true;
+            doing("sitting out frames");
             SNAPS.lock().clear();
             if r.ex.wait_idle().is_ok() {
                 r.img.clear_used();

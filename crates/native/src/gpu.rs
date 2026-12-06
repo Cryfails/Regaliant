@@ -1190,14 +1190,32 @@ impl Gpu {
         self.buffer_in(size, want, true, vk::BufferUsageFlags::empty())
     }
 
+    /// A buffer in system memory (host-visible, never a device-local type, not mapped), left out
+    /// of the live census (`buf_note`, whose unmapped buffers are video memory's): what the GPU
+    /// copies an image's content into and back from (`Exec::page_out`), freed by the executor.
+    #[track_caller]
+    pub fn buffer_system(&self, size: u64) -> Result<Buffer, String> {
+        let hv = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
+        let b = self.buffer_avoiding(size, hv, vk::MemoryPropertyFlags::DEVICE_LOCAL, false, vk::BufferUsageFlags::empty())?;
+        buf_note(b.memory, false, 0, false, None);
+        Ok(b)
+    }
+
     #[track_caller]
     fn buffer_in(&self, size: u64, want: vk::MemoryPropertyFlags, map: bool, extra: vk::BufferUsageFlags) -> Result<Buffer, String> {
+        self.buffer_avoiding(size, want, vk::MemoryPropertyFlags::empty(), map, extra)
+    }
+
+    /// `buffer_in` in a memory type with `want` and none of `avoid`.
+    #[track_caller]
+    fn buffer_avoiding(&self, size: u64, want: vk::MemoryPropertyFlags, avoid: vk::MemoryPropertyFlags, map: bool, extra: vk::BufferUsageFlags) -> Result<Buffer, String> {
         let usage = vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS | vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST | vk::BufferUsageFlags::UNIFORM_BUFFER | extra;
         let ci = vk::BufferCreateInfo::default().size(size.max(4)).usage(usage);
         let ci = if self.share_families.len() > 1 { ci.sharing_mode(vk::SharingMode::CONCURRENT).queue_family_indices(&self.share_families) } else { ci };
         let buffer = vkr(unsafe { self.device.create_buffer(&ci, None) }, "buffer")?;
         let req = unsafe { self.device.get_buffer_memory_requirements(buffer) };
-        let Some(mt) = self.memory_type(req.memory_type_bits, want) else {
+        let mt = (0..self.mem.memory_type_count).find(|&i| req.memory_type_bits & (1 << i) != 0 && self.mem.memory_types[i as usize].property_flags.contains(want) && !self.mem.memory_types[i as usize].property_flags.intersects(avoid));
+        let Some(mt) = mt else {
             unsafe { self.device.destroy_buffer(buffer, None) };
             return Err("no memory type".into());
         };

@@ -87,11 +87,10 @@ fn slabs_on() -> bool {
     *ON.get_or_init(|| std::env::var("DS_NATIVE_IMAGE_SLABS").ok().as_deref() != Some("0"))
 }
 
-/// A slab: its memory type, class (`ImageArena::class`) and memory, its free ranges by offset
-/// (adjacent ones joined) and the bytes given out.
+/// A slab: its memory type and memory, its free ranges by offset (adjacent ones joined) and the
+/// bytes given out.
 struct Slab {
     mt: u32,
-    class: u8,
     mem: vk::DeviceMemory,
     free: std::collections::BTreeMap<u64, u64>,
     used: u64,
@@ -188,10 +187,10 @@ pub struct ImageArena {
     helper: Option<SlabHelper>,
     /// The slab being drained (`set_draining`): no new image is placed there.
     draining: Option<u32>,
-    /// The class of the images made next (0 textures, 1 those the GPU writes, set by the
-    /// registry around `make_image`): each class has slabs of its own, so that the targets in use
-    /// every frame, which a slab's draining cannot give back, hold no slab of textures.
-    pub class: u8,
+    /// The image made next gets memory of its own, not a slab's range (set by the registry
+    /// around `make_image` for its dummies, kept for the run: one in a slab kept that slab from
+    /// emptying, its draining stuck there, run -203956).
+    pub own_next: bool,
     pub slab_bytes: u64,
     pub slab_counts: [u64; 3],
     /// Images whose memory of their own was freed.
@@ -234,11 +233,6 @@ impl ImageArena {
         self.draining = s;
     }
 
-    /// Slab `s`'s class (`class`), while it stands.
-    pub fn slab_class(&self, s: u32) -> Option<u8> {
-        self.slabs.get(s as usize).and_then(|x| x.as_ref()).map(|x| x.class)
-    }
-
     /// The slab being drained, while it stands.
     pub fn draining(&self) -> Option<u32> {
         self.draining.filter(|&s| self.slabs.get(s as usize).is_some_and(|x| x.is_some()))
@@ -278,7 +272,7 @@ impl ImageArena {
         let mut best: Option<(usize, (u64, u64, u64), (std::cmp::Reverse<u64>, u64))> = None;
         for (i, s) in self.slabs.iter().enumerate() {
             let Some(s) = s else { continue };
-            if s.mt != mt || s.class != self.class || SLAB - s.used < need || self.draining == Some(i as u32) {
+            if s.mt != mt || SLAB - s.used < need || self.draining == Some(i as u32) {
                 continue;
             }
             if let Some(f) = fit(&s.free, need, align) {
@@ -306,7 +300,7 @@ impl ImageArena {
                 };
                 let _ = helper.tx.send(SlabJob::Make(mt));
                 self.slab_bytes += SLAB;
-                let s = Slab { mt, class: self.class, mem, free: std::collections::BTreeMap::from([(0, SLAB)]), used: 0 };
+                let s = Slab { mt, mem, free: std::collections::BTreeMap::from([(0, SLAB)]), used: 0 };
                 let i = match self.slabs.iter().position(|s| s.is_none()) {
                     Some(i) => {
                         self.slabs[i] = Some(s);
@@ -349,6 +343,15 @@ impl ImageArena {
 
 fn is_depth(f: vk::Format) -> bool {
     matches!(f, vk::Format::D16_UNORM | vk::Format::D32_SFLOAT | vk::Format::D32_SFLOAT_S8_UINT | vk::Format::D24_UNORM_S8_UINT | vk::Format::D16_UNORM_S8_UINT)
+}
+
+/// An image's content in system memory (`Exec::page_out`): the buffer, its memory, its bytes and
+/// the regions of its levels.
+pub struct Paged {
+    pub buffer: vk::Buffer,
+    pub memory: vk::DeviceMemory,
+    pub bytes: u64,
+    pub regions: Vec<vk::BufferImageCopy>,
 }
 
 /// Block-compressed formats: (block width, height, bytes).
@@ -439,7 +442,7 @@ impl Exec {
         let placed = (|| -> Result<vk::DeviceMemory, String> {
             let mt = self.gpu.device_memory_type(req.memory_type_bits).ok_or("no device memory type for an image")?;
             let need = req.size;
-            if slabs_on() && need < OWN_MIN && !must_alone {
+            if slabs_on() && need < OWN_MIN && !must_alone && !self.images.own_next {
                 let (i, at, memory) = self.images.place(&self.gpu.device, mt, need, req.alignment)?;
                 if let Err(e) = vkr(unsafe { self.gpu.device.bind_image_memory(image, memory, at) }, "bind image") {
                     self.images.give_back((i, at, need));
@@ -769,6 +772,55 @@ impl Exec {
         self.need_full();
         self.stats.upload_bytes += (bytes.len() * texels.len()) as u64;
         Ok(())
+    }
+
+    /// Every level and layer of `img` (one aspect: no stencil plane) copied into a new buffer in
+    /// system memory after the work recorded so far, `texel` bytes a texel: the content of a GPU's
+    /// image kept while its own memory is given back, `page_in` putting it back.
+    pub fn page_out(&mut self, img: &NImage, texel: u32) -> Result<Paged, String> {
+        let d = img.desc;
+        if texel == 0 && block_of(d.format).is_none() {
+            return Err(format!("no texel size for {:?}", d.format));
+        }
+        let layers = if d.ty3d { 1 } else { d.layers.max(1) };
+        let mut regions = Vec::with_capacity(d.levels.max(1) as usize);
+        let mut at = 0u64;
+        for level in 0..d.levels.max(1) {
+            regions.push(Self::level_region(img, level, 0, layers, at));
+            at += Self::level_bytes(img, level, layers, texel).next_multiple_of(16);
+        }
+        let b = self.gpu.buffer_system(at)?;
+        let paged = Paged { buffer: b.buffer, memory: b.memory, bytes: at, regions };
+        self.need_full();
+        let cb = match self.cb() {
+            Ok(cb) => cb,
+            Err(e) => {
+                self.retire_mem_pending.push((paged.memory, paged.buffer));
+                return Err(e);
+            }
+        };
+        unsafe { self.rc.cmd_copy_image_to_buffer(cb, img.image, vk::ImageLayout::GENERAL, paged.buffer, &paged.regions) };
+        self.need_full();
+        self.stats.paged_out += 1;
+        self.stats.paged_out_bytes += at;
+        Ok(paged)
+    }
+
+    /// `page_out`'s copy put back into `img` (made again as it was) after the work recorded so
+    /// far, its buffer freed once the GPU has passed it.
+    pub fn page_in(&mut self, img: &NImage, p: Paged) -> Result<(), String> {
+        self.need_full();
+        let r = self.cb().map(|cb| unsafe { self.rc.cmd_copy_buffer_to_image(cb, p.buffer, img.image, vk::ImageLayout::GENERAL, &p.regions) });
+        self.need_full();
+        self.retire_mem_pending.push((p.memory, p.buffer));
+        self.stats.paged_in += 1;
+        r
+    }
+
+    /// A page no longer needed (its image given up for good): freed once the GPU has passed the
+    /// work recorded so far.
+    pub fn drop_page(&mut self, p: Paged) {
+        self.retire_mem_pending.push((p.memory, p.buffer));
     }
 
     /// Level 0 of `src` into level 0 of `dst` (the same size), `layers`

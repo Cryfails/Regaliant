@@ -192,10 +192,23 @@ impl Made {
     }
 }
 
+/// The flips a GPU's image must have been written in, each read within the flip that wrote it,
+/// before it may be given back unused (`Reg::keeps_content`): a target drawn every flip, not a
+/// bake.
+const PER_FRAME_WRITES: u32 = 8;
+
+/// The system memory the GPU's images given back with their content may hold (`Reg::paged`):
+/// past it the longest held is dropped (its image counted as lost, `lost_gpu`), so that the pages
+/// of places left long ago do not keep the newest out.
+const PAGED_MAX: u64 = 512 << 20;
+
 #[derive(Default)]
 pub struct Reg {
     /// Slabs `evict_slabs` gave up on, and the flip until which they are not drained again.
     drain_skip: HashMap<u32, u64>,
+    /// The flip from which the slab being drained held none of the registry's images (it is
+    /// given up 60 flips on if it still stands: memory made outside the registry keeps it).
+    drain_empty_since: Option<(u32, u64)>,
     /// The program and handle `prepare` is at (kind: 0 sampled, 1 3D or 2D, 2 storage, 3 a
     /// table's entry; the entry), for `ensure_view`'s log of giant images.
     cur_writer: u64,
@@ -296,6 +309,9 @@ pub struct Reg {
     /// The title's flip of the executor's last flip (`exec`'s flip op).
     pub title_flip: u64,
     idx_flip: [Vec<u64>; 2],
+    /// `idx_flip` stamped by handles other than a table's 256 views (`census_line`: the textures
+    /// only tables keep in use).
+    idx_direct: [Vec<u64>; 2],
     /// Images whose refill failed, tried again at the next flip (`refresh_inner`).
     refill_retry: HashSet<ImageKey>,
     /// Refills of large images in progress (`refresh_inner`, `REFILL_FLIP_BYTES`): main's sequence
@@ -306,6 +322,12 @@ pub struct Reg {
     local: HashMap<([u32; 8], View), u32>,
     local_next: [[u32; 3]; 2],
     view_users: HashMap<ImageKey, Vec<(u32, bool, Vec<vk::ImageView>)>>,
+    /// The image whose view each heap index holds now (sampled, storage): an index the title
+    /// pointed at another texture since stays in the old one's `view_users` (its views are
+    /// destroyed with it) but is no use of it (`idx_use`). Counted, it kept the old texture in
+    /// use while the index's new one was used: the shadow atlas's 320 MiB colour twin, unused
+    /// since the depth surface took its index, among them (run -204716).
+    idx_owner: [Vec<Option<ImageKey>>; 2],
     /// Every frame drawn, `exec::shares_textures`: the images made over main's memory (main's
     /// allocation, the image's offset there), the keys the executor writes (made its own), and
     /// imports main freed, given back a few flips later (images over them may be in flight).
@@ -333,6 +355,34 @@ pub struct Reg {
     share_later: std::collections::VecDeque<(ImageKey, u32)>,
     /// The executor's flip of each image's last draw to it or depth feed into it (`evict_unused`).
     last_drawn: HashMap<ImageKey, u64>,
+    /// The executor's flip of each image's last write by the GPU (a draw to it, a store, a depth
+    /// feed), for `keeps_content`.
+    written_at: HashMap<ImageKey, u64>,
+    /// The GPU's images given back by `evict_unused` or a slab's draining (base, width, height),
+    /// for the report when one is made again zeroed (`tex_new`), and the count of those.
+    lost_gpu: HashSet<(u64, u32, u32)>,
+    lost_gpu_remade: u64,
+    /// Diagnosis: the GPU's images made again zeroed, until the GPU writes them (the flip made
+    /// again), and the count of those a sampled view read first (directly, named in a table of
+    /// views): content lost on screen (`zeroed_check`).
+    zeroed_unread: HashMap<ImageKey, u64>,
+    zeroed_read: [u64; 2],
+    /// The GPU's images a sampled view read in a flip after the one that last wrote them, kept
+    /// once seen: a history read before its write in the same flip would else look unread at
+    /// that flip's end (`keeps_content`).
+    carried: HashSet<ImageKey>,
+    /// The flips in which the GPU wrote each of its images (a draw, a store, a depth or block
+    /// feed), 1 at the first: one written in a single flip may be a bake the game samples much
+    /// later (`keeps_content`).
+    write_flips: HashMap<ImageKey, u32>,
+    /// The GPU's images given back while they may hold content a later flip reads
+    /// (`keeps_content`): their content in system memory (`Exec::page_out`), put back when they
+    /// are made again (`tex_new`), and the bytes held so (at most `PAGED_MAX`).
+    paged: HashMap<ImageKey, ::native::exec::Paged>,
+    paged_bytes: u64,
+    /// Each page's flip of giving back, and the pages dropped at `PAGED_MAX` so far.
+    paged_at: HashMap<ImageKey, u64>,
+    paged_dropped: u64,
     /// Native textures (`super::tex`): the textures the executor fills from guest memory itself.
     ntex: HashMap<ImageKey, super::tex::NTex>,
     /// Native textures: the memory (base, width, height) of every image the executor wrote this
@@ -997,6 +1047,16 @@ impl Reg {
             self.unpin(p, false);
         }
         self.view_users.clear();
+        self.idx_owner = Default::default();
+        self.written_at.clear();
+        self.carried.clear();
+        self.write_flips.clear();
+        self.zeroed_unread.clear();
+        for (_, p) in self.paged.drain() {
+            ex.drop_page(p);
+        }
+        self.paged_bytes = 0;
+        self.paged_at.clear();
         ex.images.free(&ex.gpu.device);
         ex.images.bytes = 0;
         // (Samplers stay: views are made again as handles bind them.)
@@ -1074,6 +1134,7 @@ impl Reg {
         ex.copy_through(s, d, layers, texel)?;
         self.fed.insert(k, g);
         self.last_drawn.insert(k, self.now);
+        self.note_written(k);
         self.stats.feeds += 1;
         Ok(())
     }
@@ -1183,20 +1244,16 @@ impl Reg {
         }
         let t_made = std::time::Instant::now();
         let shared_from = if super::exec::shares_textures() && !self.no_share.contains(&grown) { Some(self.share(ex, &grown, &d, false)) } else { None };
-        // (In the slabs of its class: the GPU's images apart from textures, `ImageArena::class`.)
-        ex.images.class = self.for_gpu(&grown) as u8;
-        let made = match shared_from {
-            Some(Ok((n, at))) => Ok((n, Some(at))),
+        let (n, share_at) = match shared_from {
+            Some(Ok((n, at))) => (n, Some(at)),
             Some(Err(later)) => {
                 if later {
                     self.share_later.push_back((grown, 0));
                 }
-                ex.make_image(&d).map(|n| (n, None))
+                (ex.make_image(&d)?, None)
             }
-            None => ex.make_image(&d).map(|n| (n, None)),
+            None => (ex.make_image(&d)?, None),
         };
-        ex.images.class = 0;
-        let (n, share_at) = made?;
         // (The hitch census, NATIVE-DESIGN.md 9 step 1: an image made at its first use.)
         crate::gpu::hitch::note_since(crate::gpu::hitch::Kind::Image, t_made, || format!("{:#x} {}x{}x{} {:?} ({} levels) made at flip {}", grown.base, grown.width, grown.height, grown.layers, grown.format, grown.levels, self.title_flip));
         // (Images of 32 MiB or more, in memory of their own, named: at the spot where the rainbow
@@ -1517,6 +1574,42 @@ impl Reg {
         if gpu && watch_init(key.base) {
             crate::info!("native exec: watch init: {:#x} {:?} {}x{}x{} made zeroed for the GPU's writes at title flip {} (to be written {}, depth {}, written before {}, a storage T# {})", key.base, key.format, key.width, key.height, key.layers, self.title_flip, self.for_write, crate::gpu::images::is_depth(key.format), self.gpu_made.contains(&(key.base, key.width, key.height)), self.storage_writes(key));
         }
+        // (A GPU image given back with its content in system memory: put back, the GPU's own.)
+        if gpu {
+            if let Some(p) = self.paged.remove(key) {
+                self.paged_bytes -= p.bytes;
+                self.paged_at.remove(key);
+                let r = match self.images.get(key) {
+                    Some(img) => ex.page_in(&img.n, p),
+                    None => {
+                        ex.drop_page(p);
+                        Err("no image".into())
+                    }
+                };
+                match r {
+                    Ok(()) => {
+                        let n = ex.stats.paged_in;
+                        if n <= 20 || n.is_power_of_two() {
+                            crate::info!("native exec: the GPU's image {:#x} {}x{}x{} {:?} made again at flip {}, its content put back from system memory ({n} so far)", key.base, key.width, key.height, key.layers, key.format, self.now);
+                        }
+                        self.lost_gpu.remove(&(key.base, key.width, key.height));
+                        self.drawn.insert(*key);
+                        self.carried.insert(*key);
+                        return;
+                    }
+                    Err(e) => *self.why.entry(format!("page in: {}", e.chars().take(60).collect::<String>())).or_insert(0) += 1,
+                }
+            }
+        }
+        // (A GPU image given back, made again zeroed: its content lost unless the GPU writes it all
+        // again before it is read, `keeps_content`.)
+        if gpu && self.lost_gpu.remove(&(key.base, key.width, key.height)) {
+            self.lost_gpu_remade += 1;
+            if self.lost_gpu_remade <= 40 || self.lost_gpu_remade.is_power_of_two() {
+                crate::info!("native exec: the GPU's image {:#x} {}x{}x{} {:?}, given back, made again zeroed at flip {} ({} so far)", key.base, key.width, key.height, key.layers, key.format, self.now, self.lost_gpu_remade);
+            }
+            self.zeroed_unread.insert(*key, self.now);
+        }
         let raw = if gpu { None } else { self.tex_raw(key) };
         let planned = raw.ok_or_else(|| "no T# of it".to_string()).and_then(|r| super::tex::Plan::of(key, &Tsharp::decode(&r)).map(|p| (r, std::sync::Arc::new(p))));
         let filled = planned.and_then(|(raw, plan)| {
@@ -1652,6 +1745,10 @@ impl Reg {
     fn retire_one(&mut self, ex: &mut Exec, k: ImageKey, why: &str) -> Option<u64> {
         let img = self.images.remove(&k)?;
         self.layout_gen += 1;
+        self.written_at.remove(&k);
+        self.zeroed_unread.remove(&k);
+        self.carried.remove(&k);
+        self.write_flips.remove(&k);
         self.shared_remove(&k);
         self.tex_forget(&k);
         if let Some(p) = img.n.pin {
@@ -1664,7 +1761,11 @@ impl Reg {
         }
         let mut views = Vec::new();
         for (i, st, vs) in self.view_users.remove(&k).unwrap_or_default() {
-            self.made.remove(&(i, st as u32));
+            // (An index holding another image's view now keeps it, `idx_owner`.)
+            if let Some(o) = self.idx_owner[st as usize].get_mut(i as usize).filter(|o| **o == Some(k)) {
+                *o = None;
+                self.made.remove(&(i, st as u32));
+            }
             views.extend(vs);
         }
         let att: Vec<(ImageKey, i32, u32, u32)> = self.att.keys().filter(|a| a.0 == k).copied().collect();
@@ -1749,7 +1850,12 @@ impl Reg {
             vk::ImageViewType::CUBE | vk::ImageViewType::CUBE_ARRAY => (false, true, 6),
             _ => (false, false, 1),
         };
-        let n = ex.make_image(&ImageDesc { format, width: 1, height: 1, layers, levels: 1, ty3d, cube })?;
+        // (In memory of its own, `ImageArena::own_next`: kept for the run, a dummy in a slab kept
+        // that slab from emptying, its draining stuck there, run -203956.)
+        ex.images.own_next = true;
+        let n = ex.make_image(&ImageDesc { format, width: 1, height: 1, layers, levels: 1, ty3d, cube });
+        ex.images.own_next = false;
+        let n = n?;
         // (Zero, as main's dummies: an image's memory is the executor's earlier images', and a
         // dummy read what they left, NaNs among it.)
         ex.clear_image(&n, None, Some(vk::ClearColorValue { uint32: [0; 4] }), 0, layers)?;
@@ -1775,7 +1881,15 @@ impl Reg {
             ex.heap_put(binding, i + k, v, vk::Sampler::null());
         }
         self.dummy_at.insert((i, storage));
+        self.idx_owner_clear(i, storage);
         Ok(())
+    }
+
+    /// Heap index `i` holds no image's view now (a dummy's, a stencil plane's): `idx_owner`.
+    fn idx_owner_clear(&mut self, i: u32, storage: bool) {
+        if let Some(o) = self.idx_owner[storage as usize].get_mut(i as usize) {
+            *o = None;
+        }
     }
 
     /// Makes the view of heap index `i` (`storage`: of the storage heap) and
@@ -1847,6 +1961,7 @@ impl Reg {
                 self.stats.views += 1;
                 self.stats.stencil_views += 1;
                 ex.heap_put(HEAP_SAMPLED, i, v, vk::Sampler::null());
+                self.idx_owner_clear(i, false);
                 return Ok(());
             }
         }
@@ -1980,8 +2095,112 @@ impl Reg {
             };
             ex.heap_put(binding, i + k, v, vk::Sampler::null());
         }
-        self.view_users.entry(key).or_default().push((i, storage, made_views));
+        let owners = &mut self.idx_owner[storage as usize];
+        if owners.len() <= i as usize {
+            owners.resize((i as usize + 1).next_power_of_two(), None);
+        }
+        owners[i as usize] = Some(key);
+        let users = self.view_users.entry(key).or_default();
+        match users.iter_mut().find(|e| e.0 == i && e.1 == storage) {
+            Some(e) => e.2.extend(made_views),
+            None => users.push((i, storage, made_views)),
+        }
         Ok(())
+    }
+
+    /// Whether the GPU's image `k` may hold content a later flip reads: one of its sampled views
+    /// used after the flip of its last write (a texture the GPU made once, a history), or written
+    /// in fewer than `PER_FRAME_WRITES` flips so far (a bake read later: 256x256 tiles written in
+    /// one flip, given back, were read again before any write, runs -211550 and -211857; one
+    /// written in two flips or more, run -212401). Given back, that content is lost: made again
+    /// it is zeroed (`tex_new`), and the character's face drew black in every walk at an 8 GB
+    /// card's budget (runs -202051 to -205503). So only a target drawn in many flips, each read
+    /// within the flip that drew it, goes.
+    fn keeps_content(&self, k: &ImageKey) -> bool {
+        self.carried.contains(k) || self.write_flips.get(k).copied().unwrap_or(0) < PER_FRAME_WRITES || self.sampled_after(k, self.written_at.get(k).copied().unwrap_or(0))
+    }
+
+    /// Whether the GPU's image `k` can be given back with its content kept in system memory
+    /// (`Exec::page_out`): one aspect (no stencil plane), under `PAGED_MAX` itself.
+    fn pageable(&self, k: &ImageKey) -> bool {
+        !crate::gpu::images::has_stencil(k.format) && self.images.get(k).is_some_and(|img| !img.n.shared && img.n.bytes <= PAGED_MAX)
+    }
+
+    /// The GPU's image `k`, given back next while it may hold content, put into system memory
+    /// first: false when that failed (it is then kept).
+    fn page_out(&mut self, ex: &mut Exec, k: ImageKey) -> bool {
+        let Some(img) = self.images.get(&k) else { return false };
+        match ex.page_out(&img.n, unit_of(k.format)) {
+            Ok(p) => {
+                if let Some(old) = self.paged.remove(&k) {
+                    self.paged_bytes -= old.bytes;
+                    ex.drop_page(old);
+                }
+                // (Past `PAGED_MAX`: the longest held dropped first.)
+                while self.paged_bytes + p.bytes > PAGED_MAX {
+                    let Some(o) = self.paged_at.iter().min_by_key(|e| *e.1).map(|e| *e.0) else { break };
+                    self.paged_at.remove(&o);
+                    if let Some(old) = self.paged.remove(&o) {
+                        self.paged_bytes -= old.bytes;
+                        ex.drop_page(old);
+                        self.lost_gpu.insert((o.base, o.width, o.height));
+                        self.paged_dropped += 1;
+                        if self.paged_dropped <= 10 || self.paged_dropped.is_power_of_two() {
+                            crate::info!("native exec: the GPU's image {:#x} {}x{}x{} {:?}: its content in system memory dropped at flip {} for room ({} so far)", o.base, o.width, o.height, o.layers, o.format, self.now, self.paged_dropped);
+                        }
+                    }
+                }
+                self.paged_bytes += p.bytes;
+                let b = p.bytes;
+                self.paged.insert(k, p);
+                self.paged_at.insert(k, self.now);
+                let n = ex.stats.paged_out;
+                if n <= 20 || n.is_power_of_two() {
+                    crate::info!("native exec: the GPU's image {:#x} {}x{}x{} {:?}, given back at flip {}, its content put into system memory ({} KiB; {n} so far, {} MiB held)", k.base, k.width, k.height, k.layers, k.format, self.now, b >> 10, self.paged_bytes >> 20);
+                }
+                true
+            }
+            Err(e) => {
+                *self.why.entry(format!("page out: {}", e.chars().take(60).collect::<String>())).or_insert(0) += 1;
+                false
+            }
+        }
+    }
+
+    /// Whether a sampled view of image `k` was used after flip `w`.
+    fn sampled_after(&self, k: &ImageKey, w: u64) -> bool {
+        self.view_users.get(k).is_some_and(|v| v.iter().any(|e| !e.1 && self.idx_use(k, e.0, false) > w))
+    }
+
+    /// The GPU wrote image `k` (a draw to it, a store, a depth feed): its write's flip, and kept
+    /// as `carried` when a sampled view read it after its previous write's flip.
+    fn note_written(&mut self, k: ImageKey) {
+        let now = self.now;
+        match self.written_at.insert(k, now) {
+            Some(p) if p < now => {
+                let n = self.write_flips.entry(k).or_insert(1);
+                *n = n.saturating_add(1);
+                if !self.carried.contains(&k) && self.sampled_after(&k, p) {
+                    self.carried.insert(k);
+                }
+            }
+            Some(_) => {}
+            None => {
+                self.write_flips.insert(k, 1);
+            }
+        }
+        if !self.zeroed_unread.is_empty() {
+            self.zeroed_unread.remove(&k);
+        }
+    }
+
+    /// The flip heap index `i` (`st`: of the storage heap) was last made ready, as a use of image
+    /// `k`: 0 when the index holds another image's view now (`idx_owner`).
+    fn idx_use(&self, k: &ImageKey, i: u32, st: bool) -> u64 {
+        if self.idx_owner[st as usize].get(i as usize).copied().flatten() != Some(*k) {
+            return 0;
+        }
+        self.idx_flip[st as usize].get(i as usize).copied().unwrap_or(0)
     }
 
     /// Every frame drawn: the images not used in the last `keep` flips given back (their views and
@@ -1996,7 +2215,6 @@ impl Reg {
         if now <= keep {
             return (0, 0);
         }
-        let last = |idx: &[Vec<u64>; 2], i: u32, st: bool| idx[st as usize].get(i as usize).copied().unwrap_or(0);
         // (Images the executor drew or stored to are judged by their last use too: kept until a
         // sync before, and with checks rare there is none, the load's passing targets held ~5.7
         // GB at the gate's first gameplay frames and video memory ran out, run -191612. Their
@@ -2006,8 +2224,11 @@ impl Reg {
             .images
             .keys()
             .filter(|k| !self.unfilled.contains_key(k) && !self.stencil_of.values().any(|d| d == *k))
+            // (The GPU's images that may hold content a later flip reads, `keeps_content`, only
+            // when that content can be kept in system memory, `pageable`.)
+            .filter(|k| !(self.gpu_written(k) && self.keeps_content(k) && !self.pageable(k)))
             .filter_map(|k| {
-                let v = self.view_users.get(k).and_then(|v| v.iter().map(|&(i, st, _)| last(&self.idx_flip, i, st)).max());
+                let v = self.view_users.get(k).and_then(|v| v.iter().map(|e| self.idx_use(k, e.0, e.1)).max());
                 let d = self.last_drawn.get(k).copied();
                 let at = v.unwrap_or(0).max(d.unwrap_or(0));
                 ((v.is_some() || d.is_some()) && at + keep < now).then_some((at, *k))
@@ -2022,6 +2243,11 @@ impl Reg {
         }
         let (mut n, mut bytes) = (0u64, 0u64);
         for (_, k) in victims {
+            let gw = self.gpu_written(&k);
+            let kept = gw && self.keeps_content(&k);
+            if kept && !(self.pageable(&k) && self.page_out(ex, k)) {
+                continue;
+            }
             if let Some(b) = self.retire_one(ex, k, "unused") {
                 self.written.remove(&k);
                 self.drawn.remove(&k);
@@ -2029,6 +2255,10 @@ impl Reg {
                 self.layout_gen += 1;
                 self.write_gen.remove(&k);
                 self.last_drawn.remove(&k);
+                self.written_at.remove(&k);
+                if gw && !kept {
+                    self.lost_gpu.insert((k.base, k.width, k.height));
+                }
                 n += 1;
                 bytes += b;
             }
@@ -2040,7 +2270,7 @@ impl Reg {
     /// The executor's flip of image `k`'s last use: a view of it made ready, or a draw to it or a
     /// depth feed into it (0: none).
     fn last_use(&self, k: &ImageKey) -> u64 {
-        let v = self.view_users.get(k).and_then(|v| v.iter().map(|&(i, st, _)| self.idx_flip[st as usize].get(i as usize).copied().unwrap_or(0)).max()).unwrap_or(0);
+        let v = self.view_users.get(k).and_then(|v| v.iter().map(|e| self.idx_use(k, e.0, e.1)).max()).unwrap_or(0);
         v.max(self.last_drawn.get(k).copied().unwrap_or(0))
     }
 
@@ -2059,8 +2289,19 @@ impl Reg {
         let mib = |b: u64| b as f64 / (1u64 << 20) as f64;
         let (mut n, mut all, mut slab, mut own, mut shared) = (0u64, 0u64, 0u64, 0u64, 0u64);
         let (mut wn, mut wb, mut tn, mut tb, mut cn, mut cb) = (0u64, 0u64, 0u64, 0u64, 0u64, 0u64);
+        // (Textures in use whose handles in the last `keep` flips were tables' only.)
+        let (mut on, mut ob) = (0u64, 0u64);
+        // (The GPU's images holding content a later flip read, kept, `keeps_content`.)
+        let (mut kn, mut kb) = (0u64, 0u64);
+        // (Of those, kept as written in a single flip so far.)
+        let (mut sn, mut sb) = (0u64, 0u64);
+        // (The GPU's images no sampled view of which was used: depth, targets read otherwise.)
+        let (mut un, mut ub) = (0u64, 0u64);
+        let direct = |k: &ImageKey| self.view_users.get(k).and_then(|v| v.iter().filter(|e| self.idx_use(k, e.0, e.1) > 0).map(|e| self.idx_direct[e.1 as usize].get(e.0 as usize).copied().unwrap_or(0)).max()).unwrap_or(0);
         let mut by_fmt: HashMap<i32, (u64, u64)> = HashMap::default();
         let mut big: Vec<(u64, ImageKey)> = Vec::new();
+        // (The working set: the bytes of the images used in the last 2 and 8 flips.)
+        let (mut r2, mut r8) = (0u64, 0u64);
         for (k, img) in &self.images {
             let b = img.n.bytes;
             n += 1;
@@ -2070,15 +2311,36 @@ impl Reg {
                 continue;
             }
             if img.n.slab.is_some() { slab += b } else { own += b }
+            let lu = self.last_use(k);
+            if lu > 0 && lu + 2 >= now {
+                r2 += b;
+            }
+            if lu > 0 && lu + 8 >= now {
+                r8 += b;
+            }
             if self.gpu_written(k) {
                 wn += 1;
                 wb += b;
+                if self.keeps_content(k) {
+                    kn += 1;
+                    kb += b;
+                    if self.write_flips.get(k).copied().unwrap_or(0) < PER_FRAME_WRITES && !self.carried.contains(k) {
+                        sn += 1;
+                        sb += b;
+                    }
+                } else if !self.sampled_after(k, 0) {
+                    un += 1;
+                    ub += b;
+                }
             } else {
                 tn += 1;
                 tb += b;
                 if self.last_use(k) + keep < now {
                     cn += 1;
                     cb += b;
+                } else if direct(k) + keep < now {
+                    on += 1;
+                    ob += b;
                 }
             }
             let e = by_fmt.entry(img.n.desc.format.as_raw()).or_insert((0, 0));
@@ -2097,19 +2359,23 @@ impl Reg {
                 let img = self.images.get(k)?;
                 let d = &img.n.desc;
                 let lu = self.last_use(k);
-                Some(format!("{:?} {}x{}x{}{} {} levels {:.0} MiB {} {}", d.format, d.width, d.height, d.layers, if d.ty3d { " 3d" } else if d.cube { " cube" } else { "" }, d.levels, mib(*b), if self.gpu_written(k) { "written" } else { "texture" }, if lu == 0 { "never used".to_string() } else { format!("used {} flips ago", now.saturating_sub(lu)) }))
+                // (Its views: by heap index, sampled or storage, the latest used first.)
+                let mut vu: Vec<(u64, u32, bool)> = self.view_users.get(k).map(|v| v.iter().map(|e| (self.idx_use(k, e.0, e.1), e.0, e.1)).collect()).unwrap_or_default();
+                vu.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+                let views: Vec<String> = vu.iter().take(3).map(|&(f, i, st)| if f == 0 { format!("{}{i} another's now", if st { "storage " } else { "" }) } else { format!("{}{i} at {}", if st { "storage " } else { "" }, now.saturating_sub(f)) }).collect();
+                Some(format!("{:?} {:#x} {}x{}x{}{} {} levels {:.0} MiB {} {} (views {}: {})", d.format, k.base, d.width, d.height, d.layers, if d.ty3d { " 3d" } else if d.cube { " cube" } else { "" }, d.levels, mib(*b), if self.gpu_written(k) { "written" } else { "texture" }, if lu == 0 { "never used".to_string() } else { format!("used {} flips ago", now.saturating_sub(lu)) }, vu.len(), views.join(", ")))
             })
             .collect();
-        format!("{n} images, {:.0} MiB ({:.0} in slabs, {:.0} of their own, {:.0} over another device's); written by the GPU {wn} ({:.0} MiB), textures {tn} ({:.0} MiB), of them unused for {keep} flips {cn} ({:.0} MiB); by format: {}; the largest: {}", mib(all), mib(slab), mib(own), mib(shared), mib(wb), mib(tb), mib(cb), fmts.join(", "), big.join("; "))
+        format!("{n} images, {:.0} MiB ({:.0} in slabs, {:.0} of their own, {:.0} over another device's; used in the last 2 flips {:.0} MiB, the last 8 {:.0}); written by the GPU {wn} ({:.0} MiB; of them holding content a later flip may read {kn}, {:.0} MiB ({} seen read so, {sn} written in fewer flips than {PER_FRAME_WRITES}, {:.0} MiB), never sampled {un}, {:.0} MiB; in system memory {} ({:.0} MiB); given back and made again zeroed so far {}, read before the GPU wrote them again {} directly and {} named in tables), textures {tn} ({:.0} MiB), of them unused for {keep} flips {cn} ({:.0} MiB) and used only through tables of views {on} ({:.0} MiB); by format: {}; the largest: {}", mib(all), mib(slab), mib(own), mib(shared), mib(r2), mib(r8), mib(wb), mib(kb), self.carried.len(), mib(sb), mib(ub), self.paged.len(), mib(self.paged_bytes), self.lost_gpu_remade, self.zeroed_read[0], self.zeroed_read[1], mib(tb), mib(cb), mib(ob), fmts.join(", "), big.join("; "))
     }
 
     /// Under video memory's pressure, after `evict_unused`: one slab drained at a time. Images
     /// given back one by one leave a slab's memory held by the few still in it (an 8 GB card's
     /// budget on this one, runs -190635 and -191659: the slabs 4.6 GB with 3.1 GB of it free,
     /// video memory 12.6-12.7 GB against a budget of 7.3; draining only slabs whose images were
-    /// all unused for 8 flips gave back 7 images, nearly every slab holding one in use; the GPU's
-    /// images in use pinned every slab, 1.7 GB of holes at the walk's end, run -203104: they have
-    /// slabs of their own since, `ImageArena::class`). While
+    /// all unused for 8 flips gave back 7 images, nearly every slab holding one in use; at -203104
+    /// the draining stopped after 7 slabs, a slab kept by a dummy made outside the registry, 1.7
+    /// GB of holes at the walk's end: such a slab is given up since, `drain_empty_since`). While
     /// the slabs' free bytes come to more than a slab and a quarter of those given out, the
     /// emptiest slab holding no image the executor wrote and used in the last `keep` flips is
     /// drained: no new image is placed there (`ImageArena::set_draining`) and its images are given
@@ -2133,7 +2399,7 @@ impl Reg {
                     let Some((s, _, size)) = img.n.slab else { continue };
                     let e = per.entry(s).or_insert((0, false));
                     e.0 += size;
-                    if !e.1 && (self.unfilled.contains_key(k) || stencils.contains(k) || (self.gpu_written(k) && self.last_use(k) + keep >= now)) {
+                    if !e.1 && (self.unfilled.contains_key(k) || stencils.contains(k) || (self.gpu_written(k) && (self.last_use(k) + keep >= now || (self.keeps_content(k) && !self.pageable(k))))) {
                         e.1 = true;
                     }
                 }
@@ -2154,13 +2420,25 @@ impl Reg {
                 continue;
             }
             let at = self.last_use(k);
-            if self.gpu_written(k) && at + keep >= now {
+            if self.gpu_written(k) && (at + keep >= now || (self.keeps_content(k) && !self.pageable(k))) {
                 stuck = u32::MAX;
                 break;
             }
             imgs.push((at, *k));
         }
-        if stuck == u32::MAX || (imgs.is_empty() && stuck > 0) {
+        // (None of the registry's images left in it, yet the slab stands: given up once their
+        // ranges are long back, `drain_empty_since`.)
+        let stranded = imgs.is_empty() && stuck == 0 && {
+            let since = match self.drain_empty_since {
+                Some((s, f)) if s == target => f,
+                _ => {
+                    self.drain_empty_since = Some((target, now));
+                    now
+                }
+            };
+            now > since + 60
+        };
+        if stuck == u32::MAX || (imgs.is_empty() && stuck > 0) || stranded {
             ex.images.set_draining(None);
             self.drain_skip.insert(target, now + 600);
             self.stats.drain_gaveup += 1;
@@ -2172,6 +2450,11 @@ impl Reg {
             if n as usize >= max_images || bytes >= max_bytes {
                 break;
             }
+            let gw = self.gpu_written(&k);
+            let kept = gw && self.keeps_content(&k);
+            if kept && !(self.pageable(&k) && self.page_out(ex, k)) {
+                continue;
+            }
             if let Some(b) = self.retire_one(ex, k, "a slab drained") {
                 self.written.remove(&k);
                 self.drawn.remove(&k);
@@ -2179,6 +2462,10 @@ impl Reg {
                 self.layout_gen += 1;
                 self.write_gen.remove(&k);
                 self.last_drawn.remove(&k);
+                self.written_at.remove(&k);
+                if gw && !kept {
+                    self.lost_gpu.insert((k.base, k.width, k.height));
+                }
                 n += 1;
                 bytes += b;
             }
@@ -2289,6 +2576,16 @@ impl Reg {
             slots.resize((i as usize + 1).next_power_of_two(), 0);
         }
         slots[i as usize] = self.now;
+        if self.cur_handle.0 != 3 {
+            let d = &mut self.idx_direct[storage as usize];
+            if d.len() <= i as usize {
+                d.resize((i as usize + 1).next_power_of_two(), 0);
+            }
+            d[i as usize] = self.now;
+        }
+        if !storage && !self.zeroed_unread.is_empty() {
+            self.zeroed_check(i);
+        }
         if self.made.is_ok(i, k.1) {
             return Ok(());
         }
@@ -2296,6 +2593,9 @@ impl Reg {
             return r.clone();
         }
         let r = self.make_view(ex, i, storage);
+        if !storage && r.is_ok() && !self.zeroed_unread.is_empty() {
+            self.zeroed_check(i);
+        }
         if let Err(e) = &r {
             self.stats.failed += 1;
             *self.why.entry(e.chars().take(60).collect()).or_insert(0) += 1;
@@ -2321,6 +2621,19 @@ impl Reg {
             self.stats.null_retries += 1;
         }
         r
+    }
+
+    /// Diagnosis: sampled heap index `i` made ready while its image is one of the GPU's made
+    /// again zeroed and not written since (`zeroed_unread`): a read of lost content, logged.
+    fn zeroed_check(&mut self, i: u32) {
+        let Some(k) = self.idx_owner[0].get(i as usize).copied().flatten() else { return };
+        let Some(at) = self.zeroed_unread.remove(&k) else { return };
+        let table = self.cur_handle.0 == 3;
+        self.zeroed_read[table as usize] += 1;
+        let n = self.zeroed_read[0] + self.zeroed_read[1];
+        if n <= 40 || n.is_power_of_two() {
+            crate::info!("native exec: the GPU's image {:#x} {}x{}x{} {:?}, made again zeroed at flip {at}, read at flip {} before the GPU wrote it ({}, program {:016x}): its content lost ({n} so far)", k.base, k.width, k.height, k.layers, k.format, self.now, if table { "named in a table of views" } else { "directly" }, self.cur_writer);
+        }
     }
 
     fn ensure_sampler(&mut self, ex: &mut Exec, i: u32) -> Result<(), String> {
@@ -2576,6 +2889,7 @@ impl Reg {
                         self.written.insert(k, writer);
                         self.stores += 1;
                         self.write_gen.insert(k, self.stores);
+                        self.note_written(k);
                         if !block_format(k.format) && !k.ty3d && matches!(texel_size(k.format), 8 | 16) {
                             let v = self.block_srcs.entry(k.base).or_default();
                             if !v.contains(&k) {
@@ -3111,6 +3425,7 @@ impl Reg {
             let layers = src.layers.min(k.layers).max(1);
             ex.copy_blocks(s, d, levels, layers)?;
             self.fed.insert(k, g);
+            self.note_written(k);
             let by = self.written.get(&src).copied().unwrap_or(0);
             self.written.insert(k, by);
             self.stats.block_feeds += 1;
@@ -3539,6 +3854,7 @@ impl Reg {
         self.unfilled.remove(&k);
         self.drawn.insert(k);
         self.last_drawn.insert(k, self.now);
+        self.note_written(k);
         if let Some((order, by)) = self.frame_touched.as_mut() {
             if by.insert(k, 0).is_none() {
                 order.push(k);

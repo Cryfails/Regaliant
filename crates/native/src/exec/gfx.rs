@@ -790,9 +790,12 @@ impl Exec {
     /// thread (`build_gfx`, then `gfx_from`).
     pub fn gfx_pipe(&self, vh: u64, ph: u64, vs: (&[rdna::Inst], &rdna::analysis::Plan, &rdna::translate::Spec), ps: Option<(&[rdna::Inst], &rdna::analysis::Plan, &rdna::translate::Spec)>, d: &GfxDesc) -> Result<GfxPipe, String> {
         super::PIPE_PHASE.store(1, std::sync::atomic::Ordering::Relaxed);
-        let b = build_gfx(&self.pipe_factory(), vh, ph, vs, ps, d)?;
-        super::PIPE_PHASE.store(2, std::sync::atomic::Ordering::Relaxed);
-        self.gfx_from(b)
+        let r = build_gfx(&self.pipe_factory(), vh, ph, vs, ps, d).and_then(|b| {
+            super::PIPE_PHASE.store(2, std::sync::atomic::Ordering::Relaxed);
+            self.gfx_from(b)
+        });
+        super::PIPE_PHASE.store(0, std::sync::atomic::Ordering::Relaxed);
+        r
     }
 
     /// A graphics pipeline built by `build_gfx` made usable: its set 0 bound to the executor's

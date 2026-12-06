@@ -50,7 +50,7 @@ pub fn submitted_at(value: u64) -> Option<u64> {
 }
 pub use share::{share_usage, SlotHandle, SHARE_SLOTS};
 pub use gfx::{build_gfx, gpl_in_play, BuiltGfx, DrawArgs, DynState, GfxDesc, GfxLibs, GfxPipe, Targets, JOIN_EXAMPLE, JOIN_WHY};
-pub use images::{block_of, ImageArena, ImageDesc, NImage, SLAB_BYTES};
+pub use images::{block_of, ImageArena, ImageDesc, NImage, Paged, SLAB_BYTES};
 use ash::vk;
 use defer::Cmds;
 use std::collections::VecDeque;
@@ -992,6 +992,10 @@ pub enum Groups {
 pub struct Stats {
     /// Pictures copied into the shared slots (`share_copy`).
     pub shared_copies: u64,
+    /// Images put into system memory (`page_out`), their bytes, and those put back (`page_in`).
+    pub paged_out: u64,
+    pub paged_out_bytes: u64,
+    pub paged_in: u64,
     /// Rendering instances begun (`draw`: consecutive draws with the same targets share one).
     pub passes: u64,
     pub dispatches: u64,
@@ -1566,9 +1570,10 @@ pub struct Exec {
     released_pins: Vec<(u64, u64)>,
     retire_queue: VecDeque<(u64, NImage, Vec<vk::ImageView>)>,
     /// Mirror blocks no page uses any more (`mirror_release`), freed once the GPU has passed the
-    /// submission after their pages' unbind.
-    retire_mem_pending: Vec<vk::DeviceMemory>,
-    retire_mem_queue: VecDeque<(u64, vk::DeviceMemory)>,
+    /// submission after their pages' unbind; and buffers retired (`retire_buffer`: a page of an
+    /// image put back, `page_in`), destroyed with their memory (a null buffer for a block).
+    retire_mem_pending: Vec<(vk::DeviceMemory, vk::Buffer)>,
+    retire_mem_queue: VecDeque<(u64, (vk::DeviceMemory, vk::Buffer))>,
     free: Vec<vk::CommandBuffer>,
     pub stats: Stats,
     /// The memory of its images (`make_image`).
@@ -1812,9 +1817,14 @@ impl Exec {
     /// executor's record ring and helper buffers.
     pub fn pipe(&self, hash: u64, insts: &[rdna::Inst], plan: &rdna::analysis::Plan, spec: &rdna::translate::Spec) -> Result<Pipe, String> {
         PIPE_PHASE.store(1, std::sync::atomic::Ordering::Relaxed);
-        let b = build_compute(&self.pipe_factory(), hash, insts, plan, spec)?;
-        PIPE_PHASE.store(2, std::sync::atomic::Ordering::Relaxed);
-        self.pipe_from(b)
+        let r = build_compute(&self.pipe_factory(), hash, insts, plan, spec).and_then(|b| {
+            PIPE_PHASE.store(2, std::sync::atomic::Ordering::Relaxed);
+            self.pipe_from(b)
+        });
+        // (Back to none once made: left at 2, a later stall named the driver and saved the last
+        // pipeline's modules as if it were stuck there, run -213859.)
+        PIPE_PHASE.store(0, std::sync::atomic::Ordering::Relaxed);
+        r
     }
 
     /// The device's part of pipeline making for other threads (`build_compute`).
@@ -1974,7 +1984,7 @@ impl Exec {
     pub fn mirror_release(&mut self, pages: &[u64]) -> u64 {
         let before = self.mirror.pages;
         let freed = self.mirror.unclaim(pages);
-        self.retire_mem_pending.extend(freed);
+        self.retire_mem_pending.extend(freed.into_iter().map(|m| (m, vk::Buffer::null())));
         before - self.mirror.pages
     }
 
@@ -2328,8 +2338,13 @@ impl Exec {
             None => done,
         };
         while self.retire_mem_queue.front().is_some_and(|r| r.0 <= rdone) {
-            let (_, m) = self.retire_mem_queue.pop_front().unwrap();
-            unsafe { self.gpu.device.free_memory(m, None) };
+            let (_, (m, b)) = self.retire_mem_queue.pop_front().unwrap();
+            unsafe {
+                if b != vk::Buffer::null() {
+                    self.gpu.device.destroy_buffer(b, None);
+                }
+                self.gpu.device.free_memory(m, None);
+            }
         }
         while self.retire_queue.front().is_some_and(|r| r.0 <= rdone) {
             let (_, img, views) = self.retire_queue.pop_front().unwrap();

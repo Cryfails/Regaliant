@@ -360,6 +360,9 @@ pub struct FileHost {
     mirror: std::sync::atomic::AtomicBool,
     /// The guest ranges written into the mapped copy since the last `take_mirrored`.
     mirrored: Mutex<super::issue::arena::RangeSet>,
+    /// Every change of the CPU view's bytes (a write of the walk, another frame) is noted here, for the readers that
+    /// remember what they read.
+    vers: Arc<super::issue::arena::PageVersions>,
 }
 
 impl FileHost {
@@ -375,7 +378,13 @@ impl FileHost {
             flip_log: Mutex::new(Vec::new()),
             mirror: std::sync::atomic::AtomicBool::new(false),
             mirrored: Mutex::new(Default::default()),
+            vers: Arc::new(Default::default()),
         })
+    }
+
+    /// The change stamps of the frame's memory.
+    pub fn versions(&self) -> Arc<super::issue::arena::PageVersions> {
+        self.vers.clone()
     }
 
     /// Whether the walk's writes are copied into the frame's mapped blocks as well (see `mirror`). A session has it on only around the frame's issue: the reader-only pass of the replay's text
@@ -418,6 +427,8 @@ impl FileHost {
         self.flips.store(0, Ordering::Relaxed);
         self.eops.store(0, Ordering::Relaxed);
         self.flip_log.lock().clear();
+        drop(st);
+        self.vers.changed_all();
         Ok(())
     }
 
@@ -564,6 +575,7 @@ impl FileHost {
             }
             i += n;
         }
+        self.vers.changed(a, a.wrapping_add(data.len() as u64));
     }
 }
 
@@ -988,7 +1000,14 @@ mod tests {
         write(&dir, "title", &[TestFrame { flip: 1, display: display(), trace: trace_of(B, &[]), blocks: vec![(B, block)] }], Deflate::Zlib);
         let host = FileHost::new(open(&dir), 0).unwrap();
         let (saved, unsaved) = (B + 0x20, B + 0x4_0000);
+        // Every write of the walk is noted for the readers that remember what they read; a read changes nothing.
+        let vers = host.versions();
+        let s0 = vers.stamp();
+        assert_eq!(host.rd32(saved), 0x1111_1111);
+        assert!(vers.unchanged(&[(saved, 4)], s0));
         host.wr32(saved, 0xDEAD_BEEF);
+        assert!(!vers.unchanged(&[(saved, 4)], s0), "the written page");
+        assert!(vers.unchanged(&[(unsaved, 4)], s0), "another page");
         host.wr32(unsaved, 0x1234_5678);
         host.wr64(unsaved + 8, 0x0102_0304_0506_0708);
         assert_eq!(host.rd32(saved), 0xDEAD_BEEF);
@@ -1002,7 +1021,9 @@ mod tests {
         // memmove: the source's known bytes move, a source hole stays a hole at the destination.
         host.copy(B + 0x100, unsaved, 24);
         assert_eq!(host.rd32(B + 0x100), 0x1234_5678);
+        let s1 = vers.stamp();
         host.reset(0).unwrap();
+        assert!(!vers.unchanged(&[], s1), "a run's reset changes everything");
         assert!(host.holes().is_empty());
         assert_eq!(host.rd32(saved), 0x1111_1111, "the overlay is dropped with the run");
         assert_eq!(host.rd32(unsaved), 0);

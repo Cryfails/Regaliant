@@ -84,7 +84,7 @@ struct FakeStages(Rc<RefCell<Option<Result<(StageIo, Option<StageIo>), &'static 
 impl Stages for FakeStages {
     fn prepare(&mut self, _regs: &Regs) -> Result<StagePair, &'static str> {
         match self.0.borrow().clone().expect("a stage script") {
-            Ok((vertex, pixel)) => Ok(StagePair { vertex, pixel, instance: self.1.get() }),
+            Ok((vertex, pixel)) => Ok(StagePair { vertex, pixel, instance: self.1.get(), header: None }),
             Err(e) => Err(e),
         }
     }
@@ -212,8 +212,14 @@ impl ComputeStore for Store {
     }
 }
 
+thread_local! {
+    /// The start-instance slot of every key the test's store was asked for, in order.
+    static ASKED_SLOTS: RefCell<Vec<Option<u8>>> = const { RefCell::new(Vec::new()) };
+}
+
 impl ShaderStore for Store {
-    fn graphics(&self, _key: &GraphicsKey) -> Result<Arc<GraphicsProgram>, &'static str> {
+    fn graphics(&self, key: &GraphicsKey) -> Result<Arc<GraphicsProgram>, &'static str> {
+        ASKED_SLOTS.with(|a| a.borrow_mut().push(key.instance_slot));
         self.0.clone()
     }
 }
@@ -1228,18 +1234,30 @@ fn indirect_packets_that_name_registers_or_flags_native_does_not_issue_refuse() 
 }
 
 #[test]
-fn a_vertex_stage_with_a_start_instance_slot_refuses_by_the_stores_form_and_an_unread_header_by_its_own_name() {
+fn an_indirect_draw_asks_the_store_for_the_form_its_vertex_header_names_and_an_unread_header_refuses_by_its_own_name() {
+    let asked = || ASKED_SLOTS.with(|a| std::mem::take(&mut *a.borrow_mut()));
     let mut r = indexed_rig();
+    asked();
+    // A slot: the base-instance form with that slot, for both indirect shapes.
     r.instance.set(Instance::Slot(2));
-    assert_eq!(r.indexed_indirect(&index_regs(1), 0x40), Verdict::Skip(refusal::STORE_BASE_INSTANCE_FORM));
-    assert_eq!(r.array_indirect(&regs_with(0x10d0980000), 0x40), Verdict::Skip(refusal::STORE_BASE_INSTANCE_FORM));
+    assert_eq!(r.indexed_indirect(&index_regs(1), 0x40), Verdict::Done);
+    assert_eq!(r.array_indirect(&regs_with(0x10d0980000), 0x40), Verdict::Done);
+    assert_eq!(asked(), vec![Some(2), Some(2)]);
+    // No slot: the plain form.
+    r.instance.set(Instance::NoSlot);
+    assert_eq!(r.indexed_indirect(&index_regs(1), 0x40), Verdict::Done);
+    assert_eq!(asked(), vec![None]);
+    // An unread header is refused before the store is asked.
     r.instance.set(Instance::Unread);
     assert_eq!(r.indexed_indirect(&index_regs(1), 0x40), Verdict::Skip(refusal::INSTANCE_SLOT_UNREAD));
-    // The direct forms do not care (their start instance is the register file's 0).
+    assert!(asked().is_empty());
+    // The direct forms ask for the plain form whatever the header says (their start instance is the register file's 0).
+    r.instance.set(Instance::Slot(2));
     assert_eq!(r.offset2(&index_regs(1), 64, 0, 6), Verdict::Done);
     assert_eq!(r.auto(&regs_with(0x10d0980000)), Verdict::Done);
+    assert_eq!(asked(), vec![None, None]);
     // The refusal carries the draw's screen area.
-    assert!(r.holes.0.iter().any(|h| h.name == refusal::STORE_BASE_INSTANCE_FORM && h.area.is_some()));
+    assert!(r.holes.0.iter().any(|h| h.name == refusal::INSTANCE_SLOT_UNREAD && h.area.is_some()));
 }
 
 #[test]

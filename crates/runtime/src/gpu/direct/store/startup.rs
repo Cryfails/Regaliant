@@ -316,9 +316,10 @@ pub(in crate::gpu) struct NativeStore {
     lower_stages: Vec<&'static str>,
     mrt_classes: Vec<MrtClasses>,
     misses: AtomicU64,
-    /// Why a record of the capture folder did not load, by the code hashes of its two stages (the saved-frame
-    /// replay finds a pair by them). Only records whose capture could be read are here.
-    refused: BTreeMap<(u64, Option<u64>), &'static str>,
+    /// Why a record of the capture folder did not load, by the code hashes of its two stages and the vertex stage's
+    /// start-instance SGPR (`Spec::base_instance_sgpr`: the form it was built in; the saved-frame replay finds a pair
+    /// by them). Only records whose capture could be read are here.
+    refused: BTreeMap<(u64, Option<u64>, Option<u16>), &'static str>,
 }
 
 /// What the saved-frame replay needs of a loaded pair: the objects, and the resources each stage binds.
@@ -442,6 +443,8 @@ impl NativeStore {
                 valid
             });
             if rows.is_empty() { continue; }
+            // A record whose spec cannot be read has no form to be refused in: it is a `store_miss` for both.
+            let form = raw.vs.key_spec().ok().map(|spec| spec.base_instance_sgpr);
             let codes = (raw.vs.code_hash, raw.ps.as_ref().map(|ps| ps.code_hash));
             let program = match tool::canonical_program(raw) {
                 Ok(program) => program,
@@ -453,7 +456,7 @@ impl NativeStore {
                     } else {
                         Poison::Annotation
                     };
-                    self.refused.insert(codes, poison.label());
+                    if let Some(form) = form { self.refused.insert((codes.0, codes.1, form), poison.label()); }
                     for (_, row) in rows { self.index_row(row, Err(poison)); }
                     continue;
                 }
@@ -486,7 +489,7 @@ impl NativeStore {
                     .then_some(ready).ok_or(Poison::RecipeDiffers)
             });
             if let Err(poison) = candidate {
-                self.refused.insert(codes, refusal_name(poison, &program));
+                if let Some(form) = form { self.refused.insert((codes.0, codes.1, form), refusal_name(poison, &program)); }
             }
             for (family, row) in rows {
                 if let Ok(id) = candidate {
@@ -599,11 +602,17 @@ impl NativeStore {
 
     /// The pair whose stages have these code hashes (`Prepared::code_hash`), for the saved-frame replay: its
     /// objects and bindings, or the name of why the capture's record did not load, else `store_miss`.
-    pub(in crate::gpu) fn graphics_by_code(&self, vs: u64, ps: Option<u64>) -> Result<GraphicsEntry, &'static str> {
-        let mut found = self.programs.values().filter(|r| r.vs_key.code_hash == vs && r.ps_key.map(|k| k.code_hash) == ps);
+    /// `instance_slot` is the form of the vertex stage: None the plain form, Some(slot) the base-instance form that
+    /// takes the draw's start instance from user-data word `slot` (`Spec::base_instance_sgpr` = 8 + slot). A pair
+    /// built in the other form is never an answer (not a hit, not a refusal name).
+    pub(in crate::gpu) fn graphics_by_code(&self, vs: u64, ps: Option<u64>, instance_slot: Option<u8>) -> Result<GraphicsEntry, &'static str> {
+        let form = instance_slot.map(|slot| 8 + u16::from(slot));
+        let mut found = self.programs.values().filter(|r| {
+            r.vs_key.code_hash == vs && r.ps_key.map(|k| k.code_hash) == ps && r.vs_spec.base_instance_sgpr == form
+        });
         let ready = match (found.next(), found.next()) {
             (Some(ready), None) => ready,
-            (None, _) => return Err(self.refused.get(&(vs, ps)).copied().unwrap_or("store_miss")),
+            (None, _) => return Err(self.refused.get(&(vs, ps, form)).copied().unwrap_or("store_miss")),
             (Some(_), Some(_)) => return Err("store_pair_ambiguous"),
         };
         let stage = |rows: &[RecipeRow], bits: &Option<Vec<ResourceWriteBits>>| -> Vec<StoredBinding> {
@@ -1024,6 +1033,62 @@ mod tests {
                 assert!(store.lookup_store_id(&store_id).is_none());
             }
         }
+    }
+
+    /// A loaded graphics pair of the sample vertex stage whose vertex spec takes the start instance from user SGPR
+    /// `base` (None: the plain form); `generation` tells which pair a lookup answered with.
+    fn loaded_in_form(store: &mut NativeStore, id: u64, base: Option<u16>, generation: u64) {
+        let program = super::super::tests::sample();
+        let mut spec = program.vs.key_spec().unwrap();
+        spec.base_instance_sgpr = base;
+        let headers = Headers { vs: super::super::BinaryHeader {
+            stage: 1, next_stage: 0, spirv_hash: 1, bindings_hash: 2, subgroup_size: 0, ps_facts: PsFacts::default(),
+        }, fs: None };
+        let handle = store.handles.len() as u16;
+        store.handles.push(id);
+        store.mrt_classes.push([None; 8]);
+        store.programs.insert(id, Ready {
+            handle, headers, vs_key: StageKey::record(&program.vs, &spec), ps_key: None,
+            vs_spec: spec, ps_spec: None, bindings: Vec::new(),
+            vs_write_bits: Some(Vec::new()), ps_write_bits: None,
+            vs_recipe: RecipeRange { start: 0, count: 0 }, ps_recipe: None, ps_shader_control: None,
+            prepared: PreparedObjects {
+                shaders: GraphicsShaders { vertex: vk::ShaderEXT::null(), geometry: vk::ShaderEXT::null(), fragment: vk::ShaderEXT::null() },
+                set_layout: vk::DescriptorSetLayout::null(), pipeline_layout: vk::PipelineLayout::null(),
+                layout_generation: generation, push: false, sgpr_pc: false,
+            },
+        });
+    }
+
+    #[test]
+    fn a_lookup_of_one_instance_form_never_answers_with_the_other() {
+        let code = super::super::tests::sample().vs.code_hash;
+        let generation = |store: &NativeStore, slot| store.graphics_by_code(code, None, slot).map(|e| e.objects.layout_generation);
+        // Both forms of the same code are loaded: each lookup finds its own, another slot finds none.
+        let mut both = NativeStore::default();
+        loaded_in_form(&mut both, 1, None, 11);
+        loaded_in_form(&mut both, 2, Some(10), 22);
+        assert_eq!(generation(&both, None), Ok(11));
+        assert_eq!(generation(&both, Some(2)), Ok(22));
+        assert_eq!(generation(&both, Some(3)), Err("store_miss"));
+        // Only the plain form is loaded (every store built before the base-instance form): no indirect draw finds it.
+        let mut plain = NativeStore::default();
+        loaded_in_form(&mut plain, 1, None, 11);
+        assert_eq!(generation(&plain, None), Ok(11));
+        assert_eq!(generation(&plain, Some(2)), Err("store_miss"));
+        // Only the base-instance form is loaded: a direct draw does not find it.
+        let mut based = NativeStore::default();
+        loaded_in_form(&mut based, 2, Some(10), 22);
+        assert_eq!(generation(&based, Some(2)), Ok(22));
+        assert_eq!(generation(&based, None), Err("store_miss"));
+        // A refusal belongs to the form it was made in.
+        let mut refused = NativeStore::default();
+        refused.refused.insert((code, None, Some(10)), "recipe_differs");
+        assert_eq!(generation(&refused, Some(2)), Err("recipe_differs"));
+        assert_eq!(generation(&refused, None), Err("store_miss"));
+        refused.refused.insert((code, None, None), "pixel_input_control");
+        assert_eq!(generation(&refused, None), Err("pixel_input_control"));
+        assert_eq!(generation(&refused, Some(2)), Err("recipe_differs"));
     }
 
     fn p7_capture(export: u8, instructions: &[u32]) -> super::super::Program {

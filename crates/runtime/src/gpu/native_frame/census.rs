@@ -551,6 +551,33 @@ pub(super) fn locate_header(code: u64) -> Option<(u64, u8, Result<u64, &'static 
     None
 }
 
+/// The user-data slot a vertex shader object's header says the draw's start instance goes in (None: it names none),
+/// read from the saved, relocated header at `h`. The header's specials (the pointer at header+0x28, relocated by the
+/// game's own shader creation before the save; its word 2 is 0x2d5) carry the draw modifier at +0x18: the slot is
+/// bits 19..23 when `modifier & 0x14 == 4` (`store_id.rs` decodes the registered header the same way). A header that
+/// does not lay out so is a named refusal, never a guess.
+pub(super) fn header_instance_slot(h: u64) -> Result<Option<u8>, &'static str> {
+    instance_slot_with(h, |a, out| {
+        crate::mem::readable(a, out.len() as u64).then(|| unsafe { std::ptr::copy_nonoverlapping(a as *const u8, out.as_mut_ptr(), out.len()) })
+    })
+}
+
+fn instance_slot_with(h: u64, mut read: impl FnMut(u64, &mut [u8]) -> Option<()>) -> Result<Option<u8>, &'static str> {
+    let mut pointer = [0u8; 8];
+    read(h + 0x28, &mut pointer).ok_or("header_specials_unreadable")?;
+    let specials = u64::from_le_bytes(pointer);
+    if specials == 0 {
+        return Err("header_specials_absent");
+    }
+    let mut block = [0u8; 0x20];
+    read(specials, &mut block).ok_or("header_specials_unreadable")?;
+    if u32::from_le_bytes(block[8..12].try_into().unwrap()) != 0x2d5 {
+        return Err("header_specials_layout");
+    }
+    let modifier = u64::from_le_bytes(block[0x18..0x20].try_into().unwrap());
+    Ok((modifier & 0x14 == 4).then_some(((modifier >> 19) & 31) as u8))
+}
+
 fn find_header(code: u64) -> String {
     let rd = |a: u64| -> Option<u32> { crate::mem::readable(a, 4).then(|| unsafe { std::ptr::read_unaligned(a as *const u32) }) };
     for k in 1..=0x400u64 {
@@ -1016,6 +1043,34 @@ mod tests {
         r.sh.fill(UNSET);
         r.uc.fill(UNSET);
         r
+    }
+
+    /// A header at 0x1000 whose specials pointer (+0x28) points at 0x2000: word 2 `word2`, modifier `modifier`.
+    fn fake_header(word2: u32, modifier: u64) -> impl FnMut(u64, &mut [u8]) -> Option<()> {
+        move |a, out| {
+            let mut mem = vec![0u8; 0x3000];
+            mem[0x1028..0x1030].copy_from_slice(&0x2000u64.to_le_bytes());
+            mem[0x2008..0x200c].copy_from_slice(&word2.to_le_bytes());
+            mem[0x2018..0x2020].copy_from_slice(&modifier.to_le_bytes());
+            let a = a as usize;
+            out.copy_from_slice(mem.get(a..a + out.len())?);
+            Some(())
+        }
+    }
+
+    #[test]
+    fn the_header_names_the_instance_slot_the_game_gave() {
+        // The measured modifier of every indirect vertex stage: slot 2.
+        assert_eq!(instance_slot_with(0x1000, fake_header(0x2d5, 0x4010_0004)), Ok(Some(2)));
+        assert_eq!(instance_slot_with(0x1000, fake_header(0x2d5, 0x4000_0004 | 7 << 19)), Ok(Some(7)));
+        // No instance-offset flag, or a different flag pattern: no slot.
+        assert_eq!(instance_slot_with(0x1000, fake_header(0x2d5, 0x4000_0000)), Ok(None));
+        assert_eq!(instance_slot_with(0x1000, fake_header(0x2d5, 0x4010_0014)), Ok(None));
+        // A header that does not lay out is named, not read as "none".
+        assert_eq!(instance_slot_with(0x1000, fake_header(0x2d6, 0x4010_0004)), Err("header_specials_layout"));
+        assert_eq!(instance_slot_with(0x5000, fake_header(0x2d5, 0x4010_0004)), Err("header_specials_unreadable"));
+        let zero = |a: u64, out: &mut [u8]| -> Option<()> { let _ = a; out.fill(0); Some(()) };
+        assert_eq!(instance_slot_with(0x1000, zero), Err("header_specials_absent"));
     }
 
     #[test]

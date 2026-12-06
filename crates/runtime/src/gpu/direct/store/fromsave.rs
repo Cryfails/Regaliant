@@ -16,7 +16,10 @@
 //!   prefix, all zero: no stage kind (1 pixel, 2 vertex), no register pairs, no semantic words. A vertex
 //!   stage's header is read by the build only for its semantic output words and its stage kind; with the kind
 //!   absent the pixel inputs come from the pixel stage's registered controls alone (`pixel_input_controls`).
-//!   The instance-offset slot is only read for draws whose arguments the GPU reads (indirect), none here.
+//!   The instance-offset slot is read for draws whose arguments the GPU reads (indirect): the draw's vertex stage is
+//!   then prepared in the base-instance form (`shaders::with_base_instance`, the translator's `base_instance_sgpr`
+//!   = 8 + slot), and the record's spec says so. That record is a pair of its own (its id covers the spec), so a
+//!   pair made in the plain form and one made in the base-instance form are never the same entry.
 //! - A draw that needs a geometry stage the store has no form of (rect list, barycentric) is refused by name
 //!   here: `rect_list_gs`, `bary_gs`.
 
@@ -53,6 +56,8 @@ pub(crate) struct Made {
     pub vs_header: bool,
     pub ps_header: bool,
     pub push: bool,
+    /// The user-data slot the vertex stage takes the draw's start instance from (None: the plain form).
+    pub instance_slot: Option<u8>,
     /// The clause of the recipe's mode check each stage fails (`recipe::mode_clause`) in the translation the
     /// build makes (the record's canonical spec), if any: what the build will name `recipe_unsupported_mode`.
     pub vs_mode: Option<&'static str>,
@@ -221,10 +226,20 @@ pub(super) fn mode_clauses(program: &Program) -> (Option<&'static str>, Option<&
 
 impl SavedInput {
     /// Adds the draw of the packet at `at` (a family of its own, one draw). `prim` is VGT_PRIMITIVE_TYPE.
+    /// `instance_slot` is the user-data slot the draw's start instance goes in, for an indirect draw whose vertex
+    /// stage names one (None: the plain form); the vertex stage must have been prepared in that form.
     /// Err: the pair has no native form the capture can carry, by name.
-    pub(crate) fn add(&mut self, at: u64, prim: u32, vs: Stage, ps: Option<Stage>, ctx: &dyn Fn(u32) -> u32) -> Result<Made, &'static str> {
+    pub(crate) fn add(&mut self, at: u64, prim: u32, vs: Stage, ps: Option<Stage>, ctx: &dyn Fn(u32) -> u32, instance_slot: Option<u8>) -> Result<Made, &'static str> {
+        self.add_with(crate::gpu::exec::push_fits, at, prim, vs, ps, ctx, instance_slot)
+    }
+
+    /// `add`, with whether the stages' descriptors fit a push layout asked of `push_fits` (the device's limit).
+    fn add_with(&mut self, push_fits: fn(&[&Prepared]) -> bool, at: u64, prim: u32, vs: Stage, ps: Option<Stage>, ctx: &dyn Fn(u32) -> u32, instance_slot: Option<u8>) -> Result<Made, &'static str> {
         if prim & 0x3F == RECT_LIST {
             return Err("rect_list_gs");
+        }
+        if vs.prepared.tr.spec.base_instance_sgpr != instance_slot.map(instance_sgpr) {
+            return Err("instance_form_differs");
         }
         if ps.as_ref().is_some_and(|ps| ps.prepared.tr.out.bary_gs.is_some()) {
             return Err("bary_gs");
@@ -241,7 +256,7 @@ impl SavedInput {
         if let Some(record) = ps_record.as_mut().filter(|_| !vs_header && ps_header) {
             controls = controls_from_registers(record, ctx)?;
         }
-        let push = crate::gpu::exec::push_fits(&[vs.prepared].into_iter().chain(ps.as_ref().map(|ps| ps.prepared)).collect::<Vec<_>>());
+        let push = push_fits(&[vs.prepared].into_iter().chain(ps.as_ref().map(|ps| ps.prepared)).collect::<Vec<_>>());
         let (flags, sgpr_pc, bindings) = crate::gpu::exec::draw::a7_layout(&vs.prepared.tr.0, ps.as_ref().map(|ps| &*ps.prepared.tr.0), push);
         let program = Program {
             vs: vs_record, ps: ps_record, push, sgpr_pc, flags, bindings,
@@ -258,7 +273,7 @@ impl SavedInput {
         self.counts.insert(family, Counts { draws: 1, recorded: 1, dropped: 0, busy: 0, cap: 0, unreadable: 0, missing: 0 });
         let made = Made {
             id, vs_code_hash: program.vs.code_hash, ps_code_hash: program.ps.as_ref().map(|ps| ps.code_hash),
-            vs_header, ps_header, push,
+            vs_header, ps_header, push, instance_slot,
             vs_mode: None, ps_mode: None, canonical: None, spec_differs: Vec::new(),
             controls_from_registers: controls, built_id: None,
         };
@@ -318,10 +333,16 @@ impl SavedCompute {
     }
 }
 
+/// The translator's user SGPR that takes the start instance for header slot `slot` (`Spec::base_instance_sgpr`):
+/// the user data starts at s8.
+pub(crate) fn instance_sgpr(slot: u8) -> u16 {
+    8 + u16::from(slot)
+}
+
 /// The pair record id of two stages the way a draw would give it, for a lookup: the same record
 /// `add` makes, without keeping it. `None` when the pair has no record (`add`'s refusals).
-pub(crate) fn pair_id(prim: u32, vs: Stage, ps: Option<Stage>, ctx: &dyn Fn(u32) -> u32) -> Option<u64> {
-    SavedInput::default().add(0, prim, vs, ps, ctx).ok().map(|made| made.id)
+pub(crate) fn pair_id(prim: u32, vs: Stage, ps: Option<Stage>, ctx: &dyn Fn(u32) -> u32, instance_slot: Option<u8>) -> Option<u64> {
+    SavedInput::default().add(0, prim, vs, ps, ctx, instance_slot).ok().map(|made| made.id)
 }
 
 #[cfg(test)]
@@ -345,6 +366,72 @@ mod tests {
 
     fn registers(values: &[(u32, u32)]) -> impl Fn(u32) -> u32 + '_ {
         move |index| values.iter().find(|(reg, _)| *reg == index).map_or(0, |(_, value)| *value)
+    }
+
+    /// Without a device there is no push-descriptor limit: the descriptors do not fit.
+    const NO_PUSH: fn(&[&Prepared]) -> bool = |_| false;
+
+    /// A vertex stage that is only `s_endpgm`, translated in the plain form or with the start instance in user
+    /// SGPR `base` (what `shaders::with_base_instance` makes of a real draw's stage).
+    fn vertex(base: Option<u16>) -> Prepared {
+        use crate::gpu::shaders::{Found, Local};
+        let program = sample();
+        let mut spec = program.vs.key_spec().unwrap();
+        spec.user_base = 8;
+        spec.base_instance_sgpr = base;
+        let translated = crate::gpu::shaders::translate_code_unkept(&program.vs.code, program.vs.code_hash, spec).unwrap();
+        let insts = std::sync::Arc::new(Local(std::sync::Arc::new(rdna::decode_program(&program.vs.code).unwrap())));
+        let found = std::sync::Arc::new(Found {
+            insts, tr: std::sync::Arc::new(Local(std::sync::Arc::new(translated))), resources: Vec::new(), res_addrs: Vec::new(),
+            reads: Vec::new(), words: Vec::new(), unread: Vec::new(), data_loads: Vec::new(),
+        });
+        Prepared {
+            stage: rdna::translate::Stage::Vertex, addr: 0x1000, found: found.into(), sgpr_data: Vec::new(),
+            user: crate::gpu::shaders::UserData::new(&[]), map_gen: 0, images_gen: 0, cmp_images: 0, cmp_depth: 0,
+            code_hash: program.vs.code_hash, ahead: 0,
+        }
+    }
+
+    #[test]
+    fn a_pair_in_the_base_instance_form_is_an_entry_of_its_own() {
+        let (plain, based) = (vertex(None), vertex(Some(instance_sgpr(2))));
+        let stage = |prepared| Stage { prepared, header: None };
+        let ctx = |_: u32| 0;
+        let mut input = SavedInput::default();
+        let a = input.add_with(NO_PUSH, 0x10, 4, stage(&plain), None, &ctx, None).unwrap();
+        let b = input.add_with(NO_PUSH, 0x20, 4, stage(&based), None, &ctx, Some(2)).unwrap();
+        // Same code, same registers: two records, told apart by the form their spec records.
+        assert_ne!(a.id, b.id);
+        assert_eq!((a.instance_slot, b.instance_slot), (None, Some(2)));
+        assert_eq!(input.pair_count(), 2);
+        assert_eq!(input.programs[&a.id].vs.key_spec().unwrap().base_instance_sgpr, None);
+        assert_eq!(input.programs[&b.id].vs.key_spec().unwrap().base_instance_sgpr, Some(10));
+        // The same draw again gives the same pair, in either form.
+        assert_eq!(input.add_with(NO_PUSH, 0x30, 4, stage(&plain), None, &ctx, None).unwrap().id, a.id);
+        assert_eq!(input.add_with(NO_PUSH, 0x40, 4, stage(&based), None, &ctx, Some(2)).unwrap().id, b.id);
+        assert_eq!(input.pair_count(), 2);
+        assert_eq!(input.add_with(NO_PUSH, 0, 4, stage(&plain), None, &ctx, None).map(|made| made.id), Ok(a.id));
+    }
+
+    #[test]
+    fn the_plain_form_record_is_what_the_stage_was_prepared_as() {
+        // Where it must change nothing: a plain draw's record is made of the stage's own spec, as before.
+        let plain = vertex(None);
+        let mut input = SavedInput::default();
+        let made = input.add_with(NO_PUSH, 0x10, 4, Stage { prepared: &plain, header: None }, None, &|_| 0, None).unwrap();
+        assert_eq!(input.programs[&made.id].vs.spec, plain.tr.spec.to_words());
+        assert_eq!(made.instance_slot, None);
+    }
+
+    #[test]
+    fn the_form_asked_for_must_be_the_form_prepared() {
+        let (plain, based) = (vertex(None), vertex(Some(instance_sgpr(2))));
+        let mut input = SavedInput::default();
+        let ctx = |_: u32| 0;
+        assert_eq!(input.add_with(NO_PUSH, 0x10, 4, Stage { prepared: &plain, header: None }, None, &ctx, Some(2)).err(), Some("instance_form_differs"));
+        assert_eq!(input.add_with(NO_PUSH, 0x10, 4, Stage { prepared: &based, header: None }, None, &ctx, None).err(), Some("instance_form_differs"));
+        assert_eq!(input.add_with(NO_PUSH, 0x10, 4, Stage { prepared: &based, header: None }, None, &ctx, Some(3)).err(), Some("instance_form_differs"));
+        assert_eq!(input.pair_count(), 0);
     }
 
     #[test]

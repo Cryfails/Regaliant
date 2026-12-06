@@ -106,8 +106,6 @@ pub mod refusal {
     pub const INDIRECT_ARGS_MISALIGNED: &str = "indirect_args_misaligned";
     /// The vertex stage's header names no readable start-instance slot decision.
     pub const INSTANCE_SLOT_UNREAD: &str = "instance_slot_unread";
-    /// The vertex stage takes the start instance from a user SGPR: the saved store has no base-instance form yet.
-    pub const STORE_BASE_INSTANCE_FORM: &str = "store_base_instance_form";
     /// A skipped command may have written the argument records.
     pub const INDIRECT_ARGS_UNRUN_WRITER: &str = "indirect_args_unrun_writer";
     /// A skipped command may have written the index buffer an indirect draw reads.
@@ -231,6 +229,9 @@ pub struct StagePair {
     pub pixel: Option<StageIo>,
     /// The vertex stage's start-instance slot (only an indirect draw needs it).
     pub instance: Instance,
+    /// The address of the vertex stage's shader object header (`census::locate_header`), None when the stage has none
+    /// next to its code or the source of the stages has no guest memory behind it.
+    pub header: Option<u64>,
 }
 
 impl StagePair {
@@ -269,6 +270,28 @@ pub(super) fn instance_of_header(h: u64, kind: u8, rd32: &dyn Fn(u64) -> Option<
     if modifier & 0x14 == 4 { Instance::Slot(((modifier >> 19) & 31) as u8) } else { Instance::NoSlot }
 }
 
+/// The form of the vertex stage the store is asked for. A direct draw: the plain form (None). An indirect draw: the
+/// base-instance form with the slot the vertex shader object's header names (`census::header_instance_slot`), the plain
+/// form when it names none. The header is read twice (the draw's own decode, `pair.instance`, and the census's); a pair
+/// whose two reads differ is refused, never looked up. A pair with no header address (stages from no guest memory) has
+/// only the first read.
+fn instance_slot_of(issue: &Issue, pair: &StagePair) -> Result<Option<u8>, &'static str> {
+    if !matches!(issue, Issue::Indirect { .. }) {
+        return Ok(None);
+    }
+    let decoded = match pair.instance {
+        Instance::Unread => return Err(refusal::INSTANCE_SLOT_UNREAD),
+        Instance::NoSlot => None,
+        Instance::Slot(slot) => Some(slot),
+    };
+    if let Some(h) = pair.header {
+        if super::census::header_instance_slot(h) != Ok(decoded) {
+            return Err(refusal::INSTANCE_SLOT_UNREAD);
+        }
+    }
+    Ok(decoded)
+}
+
 /// Where a draw's stages come from.
 pub trait Stages {
     fn prepare(&mut self, regs: &Regs) -> Result<StagePair, &'static str>;
@@ -292,7 +315,7 @@ pub struct OldStages {
     pub last_error: Option<String>,
     /// Stage addresses whose shader object was registered (see `register`), with the start-instance slot of the
     /// header found next to the code.
-    registered: std::collections::HashMap<u64, Instance>,
+    registered: std::collections::HashMap<u64, (Instance, Option<u64>)>,
 }
 
 impl OldStages {
@@ -300,16 +323,16 @@ impl OldStages {
     /// store input's walk did (`census::locate_header`): the program's size is then the registered one, which is
     /// what the stage's code hash covers (and so what the store's `GraphicsKey` holds). A stage without a header
     /// next to its code (the eboot's) stays unregistered.
-    fn register(&mut self, addr: u64) -> Instance {
+    fn register(&mut self, addr: u64) -> (Instance, Option<u64>) {
         if addr == 0 {
-            return Instance::Unread;
+            return (Instance::Unread, None);
         }
         *self.registered.entry(addr).or_insert_with(|| match super::census::locate_header(addr) {
             Some((h, kind, _)) => {
                 let rd = |a: u64| -> Option<u32> { crate::mem::readable(a, 4).then(|| unsafe { std::ptr::read_unaligned(a as *const u32) }) };
-                instance_of_header(h, kind, &rd)
+                (instance_of_header(h, kind, &rd), Some(h))
             }
-            None => Instance::Unread,
+            None => (Instance::Unread, None),
         })
     }
 }
@@ -317,7 +340,7 @@ impl OldStages {
 impl Stages for OldStages {
     fn prepare(&mut self, regs: &Regs) -> Result<StagePair, &'static str> {
         let view = RegView(regs);
-        let instance = self.register(shaders::ngg_addr_of(&view));
+        let (instance, header) = self.register(shaders::ngg_addr_of(&view));
         self.register(shaders::ps_addr_of(&view));
         let mut fail = |e: String| {
             self.last_error = Some(e);
@@ -325,7 +348,7 @@ impl Stages for OldStages {
         };
         let vs = shaders::prepare_ngg(&view).map_err(&mut fail)?;
         let ps = if shaders::ps_addr_of(&view) != 0 { Some(shaders::prepare_ps(&view).map_err(&mut fail)?) } else { None };
-        Ok(StagePair { vertex: StageIo::of(&vs), pixel: ps.as_ref().map(StageIo::of), instance })
+        Ok(StagePair { vertex: StageIo::of(&vs), pixel: ps.as_ref().map(StageIo::of), instance, header })
     }
 }
 
@@ -1053,7 +1076,7 @@ impl DrawLane {
         Ok(Some(Issue::Indirect { indexed, args, count, stride, index }))
     }
 
-    /// What an indirect draw needs once its stages are prepared: the start-instance form the store has, no skipped
+    /// What an indirect draw needs once its stages are prepared: a start-instance slot decision that is read, no skipped
     /// command that may have written its arguments or indices, and base vertex and start instance words that are
     /// zero (read from the arena while no recorded command wrote them; else named after the draw). Returns the holes
     /// to name with a draw that goes through.
@@ -1061,8 +1084,7 @@ impl DrawLane {
         let Issue::Indirect { indexed, args, count, stride, index } = issue else { return Ok(Vec::new()) };
         match pair.instance {
             Instance::Unread => return Err(Skip::of(refusal::INSTANCE_SLOT_UNREAD)),
-            Instance::Slot(_) => return Err(Skip::of(refusal::STORE_BASE_INSTANCE_FORM)),
-            Instance::NoSlot => {}
+            Instance::Slot(_) | Instance::NoSlot => {}
         }
         let unrun = |name: &'static str| Skip { detail: Some(cx.unrun.unknown.min(u64::from(u32::MAX)) as u32), ..Skip::of(name) };
         if cx.unrun.covers(args.range) {
@@ -1153,7 +1175,14 @@ impl DrawLane {
                 return Err(s);
             }
         };
-        let key = GraphicsKey { vertex: pair.vertex.code_hash, pixel: pair.pixel.as_ref().map(|p| p.code_hash) };
+        let instance_slot = match instance_slot_of(&issue, pair) {
+            Ok(slot) => slot,
+            Err(name) => {
+                let area = targets::decode(regs, sel).ok().and_then(|(t, f)| area_of(regs, &t, &f, sel, indexed));
+                return Err(Skip { area, ..Skip::of(name) });
+            }
+        };
+        let key = GraphicsKey { vertex: pair.vertex.code_hash, pixel: pair.pixel.as_ref().map(|p| p.code_hash), instance_slot };
         let program = cx.shaders.graphics(&key)?;
         let (tgt, facts) = targets::decode(regs, sel)?;
         match self.draw_checked(c, cx, pair, &program, &tgt, &facts, sel, &issue) {

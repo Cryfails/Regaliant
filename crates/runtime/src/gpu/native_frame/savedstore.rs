@@ -5,8 +5,9 @@
 //! and `programs/<id>.a7p`. It is loaded with the startup loader (`NativeStore::load`), which validates every
 //! binary and recipe, and is only read: nothing is built, written or compiled in a frame.
 //!
-//! A draw's pair is found by the code hashes of its two stages (`GraphicsKey`, the old core's `Prepared::code_hash`),
-//! which the capture records carry (the saved frame's records have no formed shader store id). A pair that is not
+//! A draw's pair is found by the code hashes of its two stages and the form of its vertex stage (`GraphicsKey`, the
+//! old core's `Prepared::code_hash`; plain, or the base-instance form of an indirect draw), which the capture records
+//! carry (the saved frame's records have no formed shader store id). A pair that is not
 //! in the store is refused by the name the loader gave the record (`pixel_input_control`,
 //! `recipe_unsupported_mode:<clause>`, ...), else `store_miss`. Compute programs come from the store's `compute` folder (lane F2: records and driver binaries,
 //! loaded with no compile); a program not in it is `store_miss`, one the build refused is not in it.
@@ -33,7 +34,7 @@ pub fn default_folders(save: &Path) -> Option<(PathBuf, PathBuf)> {
 pub struct SavedStore {
     store: NativeStore,
     compute: ComputeIndex,
-    found: Mutex<BTreeMap<(u64, Option<u64>), Result<Arc<GraphicsProgram>, &'static str>>>,
+    found: Mutex<BTreeMap<(u64, Option<u64>, Option<u8>), Result<Arc<GraphicsProgram>, &'static str>>>,
 }
 
 fn kind_of(c: BindingClass) -> Option<BindKind> {
@@ -109,11 +110,11 @@ impl ShaderStore for SavedStore {
     }
 
     fn graphics(&self, key: &GraphicsKey) -> Result<Arc<GraphicsProgram>, &'static str> {
-        let k = (key.vertex, key.pixel);
+        let k = (key.vertex, key.pixel, key.instance_slot);
         if let Some(hit) = self.found.lock().get(&k) {
             return hit.clone();
         }
-        let made = self.store.graphics_by_code(key.vertex, key.pixel).and_then(program_of).map(Arc::new);
+        let made = self.store.graphics_by_code(key.vertex, key.pixel, key.instance_slot).and_then(program_of).map(Arc::new);
         self.found.lock().insert(k, made.clone());
         made
     }

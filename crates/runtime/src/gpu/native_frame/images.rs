@@ -494,9 +494,9 @@ pub struct TargetSpec {
     pub stencil: bool,
     /// Depth only: the guest base of the stencil plane (DB_STENCIL_READ_BASE) when it is bound, else 0.
     pub stencil_base: u64,
-    /// Depth only: DB_STENCIL_INFO.TILE_STENCIL_DISABLE (bit 29), set when HTILE holds no stencil state, so the stencil
-    /// plane is plain bytes (Mesa gfx103.json DB_STENCIL_INFO; Linux gc_10_3_0_sh_mask.h).
-    pub stencil_tile_off: bool,
+    /// Depth only: HTILE is on and DB_STENCIL_INFO.TILE_STENCIL_DISABLE is 0, so the HTILE tiles carry stencil and the
+    /// plane's memory alone is not the stencil's contents.
+    pub stencil_tiled: bool,
 }
 
 /// The slice range a CB or DB view register names: (first, last).
@@ -540,7 +540,7 @@ pub fn color_target_spec(regs: &Regs, slot: u32) -> Result<TargetSpec, &'static 
     }
     // The image must hold every slice any slot on this base views.
     let layers = (0..8).filter_map(one).filter(|o| o.0 == base).map(|o| (o.3 + 1).max(o.4)).max().unwrap_or(1).max(last + 1).max(a3_layers);
-    Ok(TargetSpec { base, format, width: ((a2 >> 14) & 0x3FFF) + 1, height: (a2 & 0x3FFF) + 1, layers, slice: first, slice_count: last - first + 1, sw_mode: (a3 >> 14) & 0x1F, compressed: info & (1 << 28) != 0, stencil: false, stencil_base: 0, stencil_tile_off: false })
+    Ok(TargetSpec { base, format, width: ((a2 >> 14) & 0x3FFF) + 1, height: (a2 & 0x3FFF) + 1, layers, slice: first, slice_count: last - first + 1, sw_mode: (a3 >> 14) & 0x1F, compressed: info & (1 << 28) != 0, stencil: false, stencil_base: 0, stencil_tiled: false })
 }
 
 /// The depth (and stencil) target from DB_*: D16, D32, or D32 with the stencil plane.
@@ -579,15 +579,9 @@ pub fn depth_target_spec(regs: &Regs) -> Result<TargetSpec, &'static str> {
         compressed: zinfo & (1 << 29) != 0,
         stencil: sinfo & 1 != 0,
         stencil_base: if sinfo & 1 != 0 { stencil_base } else { 0 },
-        stencil_tile_off: sinfo & (1 << 29) != 0,
+        // DB_STENCIL_INFO bit 29, TILE_STENCIL_DISABLE (the bit `htile_bind` reads).
+        stencil_tiled: zinfo & (1 << 29) != 0 && sinfo & (1 << 29) == 0,
     })
-}
-
-/// The byte a depth target's stencil plane holds from a proven fill over the whole plane (`fill`): only when the target
-/// has the plane and DB_STENCIL_INFO.TILE_STENCIL_DISABLE is set (HTILE then holds no stencil state, so the plane is
-/// plain bytes). With the bit clear the plane's meaning lives in HTILE and the fill proves nothing.
-pub(super) fn stencil_plane_byte(t: &TargetSpec, fill: Option<u8>) -> Option<u8> {
-    fill.filter(|_| t.stencil && t.stencil_tile_off)
 }
 
 /// What the registers of a target say about its metadata (DCC or HTILE): where it is, how big it is, and what a clear of
@@ -1127,6 +1121,11 @@ struct Entry {
     layout: Result<NativeLayout, Refusal>,
     /// A depth image's stencil plane exists and its contents were a hole when it was made.
     stencil_hole: bool,
+    /// The byte a whole-plane one-byte fill of the stencil plane's memory was recorded into the image's stencil aspect
+    /// as (a `vkCmdClearDepthStencilImage` of the STENCIL aspect). None: no such clear was made.
+    stencil_fill: Option<u8>,
+    /// The bind's HTILE carries stencil ([`TargetSpec::stencil_tiled`]).
+    stencil_tiled: bool,
 }
 
 struct Staging {
@@ -1408,6 +1407,40 @@ fn plane_holes(pending: &[String], stencil: bool) -> impl Iterator<Item = &Strin
     })
 }
 
+/// The byte one proven fill still holds over all of `lo..hi`.
+fn fill_in(fills: &[(u64, u64, u8)], lo: u64, hi: u64) -> Option<u8> {
+    fills.iter().find(|&&(a, b, _)| a <= lo && hi <= b).map(|f| f.2)
+}
+
+/// The stencil value a proven whole-plane one-byte fill gives a depth image's stencil plane (guest base, bytes). A fill of
+/// every byte of the plane with `b` makes the stencil of every sample `b` (the plane is one byte a texel). None when no
+/// proven fill covers the whole plane, or when the bind's HTILE carries stencil: then the plane's memory is not the
+/// stencil's contents.
+fn stencil_plane_fill(fills: &[(u64, u64, u8)], plane: (u64, u64), tiled: bool) -> Option<u8> {
+    if tiled || plane.1 == 0 {
+        return None;
+    }
+    fill_in(fills, plane.0, plane.0.saturating_add(plane.1))
+}
+
+/// Whether the image's stencil aspect holds what the plane's memory holds as far as buffer writes go: the image was cleared
+/// to the byte a proven whole-plane fill still holds (a later write over the plane drops that proof). Without it, a
+/// recorded buffer write over the plane is not in the image.
+fn stencil_plane_in_image(fills: &[(u64, u64, u8)], plane: (u64, u64), tiled: bool, image_fill: Option<u8>) -> bool {
+    image_fill.is_some() && image_fill == stencil_plane_fill(fills, plane, tiled)
+}
+
+/// The refusal of a stencil-plane T# read: a recorded buffer write over the plane that the image does not hold.
+fn stencil_plane_refusal(gpu_written: bool, in_image: bool) -> Option<&'static str> {
+    (gpu_written && !in_image).then_some(name::IMAGE_PLANE_BUFFER_WRITE)
+}
+
+/// The clear of the stencil aspect a whole-plane fill with `byte` is. The depth member is not read (the range's aspect is
+/// STENCIL alone; Vulkan spec, vkCmdClearDepthStencilImage: the aspects named by the range are the ones cleared).
+fn stencil_plane_clear(byte: u8) -> (vk::ClearDepthStencilValue, vk::ImageAspectFlags) {
+    (vk::ClearDepthStencilValue { depth: 0.0, stencil: u32::from(byte) }, vk::ImageAspectFlags::STENCIL)
+}
+
 impl NativeImages {
     pub fn new() -> NativeImages {
         NativeImages { lax_unread: false, last_sampler_field: "", surfaces: HashMap::new(), grown: 0, ledger: WriteLedger::default(), samplers: HashMap::new(), staging: Vec::new(), frame_no: 0, graveyard: Vec::new(), stencil_of: HashMap::new(), touches: [0; 3], touches_native: [0; 3], fills: Vec::new(), fill_lines: Vec::new(), meta: metaclear::Pending::default() }
@@ -1451,7 +1484,7 @@ impl NativeImages {
 
     /// The byte a proven fill still holds over all of `lo..hi`.
     fn fill_over(&self, lo: u64, hi: u64) -> Option<u8> {
-        self.fills.iter().find(|&&(a, b, _)| a <= lo && hi <= b).map(|f| f.2)
+        fill_in(&self.fills, lo, hi)
     }
 
     fn fill_line(&mut self, line: String) {
@@ -1740,6 +1773,8 @@ impl NativeImages {
                 stencil: None,
                 layout: p.layout.clone(),
                 stencil_hole: p.stencil_hole,
+                stencil_fill: None,
+                stencil_tiled: false,
             },
         );
         if filled_with.is_some() {
@@ -1875,9 +1910,11 @@ impl NativeImages {
         // A target's image that has fewer layers than this bind names is made larger below (`grow`), so its first touch
         // of a later frame keeps it as it keeps any other image of the spec.
         let same = self.surfaces.get(&t.base).is_some_and(|e| !e.volume && (e.format, e.width, e.height, e.levels) == (t.format, t.width, t.height, 1) && (e.layers >= t.layers || e.made == made));
+        // An image of an earlier frame this frame meets for the first time: a whole-plane fill of its stencil plane that came
+        // before this bind (a fill after it clears the image in `memory_filled`).
+        let first_use = self.surfaces.get(&t.base).is_some_and(|e| e.touched != self.frame_no);
         self.touch(io, t.base, same, t.compressed);
         let mut layers = t.layers;
-        let mut fresh = false;
         if depth {
             // A read that came before the first bind made a colour image of the depth plane: only reads made it, so the
             // depth image replaces it (see `replaces_depth_read`), with the layers the read named too.
@@ -1903,9 +1940,19 @@ impl NativeImages {
             if e.layers < t.layers {
                 self.grow(io, t.base, t.layers)?;
             }
+            // An image of an earlier frame this bind meets first, after a whole-plane fill of its stencil plane: the stencil
+            // aspect is made the fill's byte.
+            if first_use {
+                if let Some(b) = stencil.filter(|_| depth && t.stencil_base != 0 && t.stencil_base != t.base).and_then(|r| stencil_plane_fill(&self.fills, (t.stencil_base, r.len), t.stencil_tiled)) {
+                    self.clear_stencil_plane(io, t.base, b);
+                }
+            }
         } else {
             let desc = target_desc(&TargetSpec { layers, ..t }, depth);
             let layout = NativeLayout::for_game(&desc);
+            // A whole-plane one-byte fill of the stencil plane the bind names: the stencil aspect is cleared to that byte
+            // after the image is made, so the plane is no hole.
+            let plane_fill = stencil.filter(|_| depth && t.stencil_base != 0 && t.stencil_base != t.base).and_then(|r| stencil_plane_fill(&self.fills, (t.stencil_base, r.len), t.stencil_tiled));
             // A colour target with DCC whose old-core image the save holds whole: the native image is plain and takes
             // the saved values; no DCC byte is decoded. Else the DCC start hole stays. A recorded one-byte fill over its
             // memory keeps the hole too: the fill wrote the data bytes, not the DCC keys, so neither it nor the save is proven.
@@ -1923,24 +1970,24 @@ impl NativeImages {
                 made,
                 layout,
                 start_hole: (t.compressed && !dcc_saved).then_some(if depth { name::TARGET_HTILE } else { name::TARGET_DCC }),
-                stencil_hole: depth && t.stencil,
+                stencil_hole: depth && t.stencil && plane_fill.is_none(),
                 view: None,
                 dcc_saved,
             };
             self.create(io, plan)?;
-            fresh = true;
+            if let Some(b) = plane_fill {
+                self.clear_stencil_plane(io, t.base, b);
+            }
         }
         if let Some(m) = meta {
             self.meta_clear(io, &t, m);
-        }
-        if fresh && depth && layers == t.layers {
-            self.stencil_plane_fill(io, &t, stencil);
         }
         // The stencil plane of a depth image is the image's stencil aspect: the T# at its base reads through it.
         if let (true, Some(r)) = (depth && t.stencil_base != 0 && t.stencil_base != t.base, stencil) {
             self.stencil_of.insert(t.stencil_base, t.base);
             if let Some(e) = self.surfaces.get_mut(&t.base) {
                 e.stencil = Some((t.stencil_base, r.len));
+                e.stencil_tiled = t.stencil_tiled;
             }
         }
         let aspect = self.surfaces[&t.base].aspect;
@@ -1989,7 +2036,8 @@ impl NativeImages {
                 Made::Color => name::TARGET_DCC,
                 Made::Texture => name::TEXTURE_DCC,
             }),
-            stencil_hole: old.stencil_hole,
+            // A new layer's stencil was not cleared by the fill: it stays a named hole.
+            stencil_hole: old.stencil_hole || old.stencil_fill.is_some(),
             view: None,
             dcc_saved: false,
         };
@@ -2113,29 +2161,24 @@ impl NativeImages {
         }
     }
 
-    /// A new depth image whose stencil plane is plain bytes (DB_STENCIL_INFO.TILE_STENCIL_DISABLE set: HTILE holds no
-    /// stencil state) and whose whole plane a recorded one-byte fill covers: the plane holds that byte, recorded as a
-    /// Vulkan clear of the stencil aspect only (depth is not touched). With the bit clear HTILE holds the stencil state
-    /// and a fill of the plane proves nothing here, so the hole stays; so it does for a fill covering part of the plane.
-    fn stencil_plane_fill(&mut self, io: &mut Io<'_>, t: &TargetSpec, stencil: Option<GuestRange>) {
-        let Some(r) = stencil else { return };
-        let Some(byte) = stencil_plane_byte(t, self.fill_over(r.base, r.base.saturating_add(r.len))) else { return };
-        let c = ctx();
-        let Some(e) = self.surfaces.get_mut(&t.base) else { return };
-        if !e.stencil_hole || !e.aspect.contains(vk::ImageAspectFlags::STENCIL) || !e.pending.iter().any(|n| n == name::TARGET_STENCIL) {
+    /// The stencil aspect of the depth image at `base` cleared to `byte`: a whole-plane one-byte fill of its stencil plane
+    /// (the plane is one byte a texel, so every sample's stencil is `byte`). Only the stencil aspect is cleared. Cost: one
+    /// clear command per fill and image.
+    fn clear_stencil_plane(&mut self, io: &mut Io<'_>, base: u64, byte: u8) {
+        let Some(e) = self.surfaces.get_mut(&base) else { return };
+        if !e.aspect.contains(vk::ImageAspectFlags::STENCIL) {
             return;
         }
+        let (value, aspect) = stencil_plane_clear(byte);
         io.rec.image_use(e.image, e.aspect, Use::TransferDst);
         let cmd = io.rec.cmd();
-        let value = vk::ClearDepthStencilValue { depth: 0.0, stencil: u32::from(byte) };
-        unsafe { c.device.cmd_clear_depth_stencil_image(cmd, e.image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &value, &[full_range(vk::ImageAspectFlags::STENCIL, e.levels, e.layers)]) };
-        e.pending.retain(|n| n != name::TARGET_STENCIL);
-        e.stencil_hole = false;
-        e.created_holes = !e.pending.is_empty();
-        let (base, levels, layers) = (t.base, e.levels, e.layers);
-        self.ledger.record_levels(base, 0, levels.saturating_sub(1), (0, layers));
-        self.fills_subtract(r.base, r.base.saturating_add(r.len));
-        self.fill_line(format!("stencil plane {:#x}+{:#x} fill byte {byte:#04x}: depth target {:#x} TILE_STENCIL_DISABLE 1 cleared", r.base, r.len, t.base));
+        unsafe { ctx().device.cmd_clear_depth_stencil_image(cmd, e.image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &value, &[full_range(aspect, e.levels, e.layers)]) };
+        e.stencil_fill = Some(byte);
+        if e.pending.iter().any(|n| n == name::TARGET_STENCIL) {
+            e.pending.retain(|n| n != name::TARGET_STENCIL);
+            e.created_holes = !e.pending.is_empty();
+        }
+        self.fill_line(format!("fill byte {byte:#04x}: depth image {base:#x} stencil plane made by a stencil-aspect clear"));
     }
 
     /// The surface at `base` was cleared whole by a metadata clear: it holds a value the frame wrote, whatever the memory held.
@@ -2272,10 +2315,12 @@ impl NativeImages {
             return Err(name::SURFACE_ALIAS);
         }
         let e = &self.surfaces[&dbase];
-        // A recorded buffer write over the plane's memory is not in the image (the title memsets the plane with a compute program).
+        // A recorded buffer write over the plane's memory is not in the image, unless it is a whole-plane one-byte fill the
+        // image's stencil aspect was cleared to (the title memsets the plane with a compute program).
         if let Some((base, len)) = e.stencil {
-            if io.arena.gpu_written(GuestRange { base, len }) {
-                return Err(name::IMAGE_PLANE_BUFFER_WRITE);
+            let in_image = stencil_plane_in_image(&self.fills, (base, len), e.stencil_tiled, e.stencil_fill);
+            if let Some(n) = stencil_plane_refusal(io.arena.gpu_written(GuestRange { base, len }), in_image) {
+                return Err(n);
             }
         }
         let (image, format, image_aspect) = (e.image, e.format, e.aspect);
@@ -2407,6 +2452,13 @@ impl ImageStore for NativeImages {
                 }
             }
         }
+        // The depth images this frame has used whose stencil plane the fill covers whole: their stencil aspect is that byte.
+        let planes: Vec<u64> = self.surfaces.iter().filter(|(_, e)| e.touched == self.frame_no && e.stencil.is_some_and(|(b, l)| lo <= b && b.saturating_add(l) <= hi)).map(|(b, _)| *b).collect();
+        for base in planes {
+            if self.surfaces.get(&base).is_some_and(|e| !e.stencil_tiled) {
+                self.clear_stencil_plane(io, base, byte);
+            }
+        }
         self.fill_line(format!("fill {lo:#x}+{:#x} byte {byte:#04x}: accepted by the proof, {cleared} surfaces cleared, {refused} refused", hi - lo));
     }
 
@@ -2527,6 +2579,8 @@ impl ImageStore for NativeImages {
         // The uploads of the frame that ended completed with its final submit.
         self.release_staging();
         for (base, e) in self.surfaces.iter_mut() {
+            // The frame's fills end with it: the stencil aspect no longer holds a fill's byte as a proof.
+            e.stencil_fill = None;
             if self.ledger.is_recorded(*base) {
                 e.native_made = true;
                 e.incomplete |= f.prev_incomplete;

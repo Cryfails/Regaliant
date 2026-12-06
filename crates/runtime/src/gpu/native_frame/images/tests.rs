@@ -111,7 +111,7 @@ fn color_target_from_cb_registers() {
     set(&mut r, 0x28EC0 + 4 * slot, (3839 << 14) | 2159);
     set(&mut r, 0x28EE0 + 4 * slot, 27 << 14);
     let t = color_target_spec(&r, slot).unwrap();
-    assert_eq!(t, TargetSpec { base: 0x10bf900000, format: vk::Format::R16G16B16A16_SFLOAT, width: 3840, height: 2160, layers: 1, slice: 0, slice_count: 1, sw_mode: 27, compressed: true, stencil: false, stencil_base: 0, stencil_tile_off: false });
+    assert_eq!(t, TargetSpec { base: 0x10bf900000, format: vk::Format::R16G16B16A16_SFLOAT, width: 3840, height: 2160, layers: 1, slice: 0, slice_count: 1, sw_mode: 27, compressed: true, stencil: false, stencil_base: 0, stencil_tiled: false });
     assert_eq!(color_target_spec(&r, 0).unwrap_err(), name::TARGET_UNBOUND);
     assert_eq!(color_target_spec(&r, 8).unwrap_err(), name::TARGET_UNBOUND);
     // A format with no Vulkan format; a mip; an array.
@@ -800,7 +800,7 @@ fn the_memory_a_surface_covers_counts_every_array_slice_and_names_what_it_cannot
     // A type that is no surface of either kind: the texture's own refusal.
     assert_eq!(texture_bytes(&with(3, (good()[3] & 0x0fff_ffff) | (8 << 28))), Err(name::TEXTURE_TYPE));
     // A colour target: the base and the layout of its registers' size (3840x2160 RG16F in mode 27 pads to 128x128 blocks).
-    let t = TargetSpec { base: 0x10d0980000, format: vk::Format::R16G16_SFLOAT, width: 3840, height: 2160, layers: 1, slice: 0, slice_count: 1, sw_mode: 27, compressed: false, stencil: false, stencil_base: 0, stencil_tile_off: false };
+    let t = TargetSpec { base: 0x10d0980000, format: vk::Format::R16G16_SFLOAT, width: 3840, height: 2160, layers: 1, slice: 0, slice_count: 1, sw_mode: 27, compressed: false, stencil: false, stencil_base: 0, stencil_tiled: false };
     assert_eq!(target_bytes(&t, false), Ok(GuestRange { base: 0x10d0980000, len: 3840 * 2176 * 4 }));
     // The stencil plane: one byte a texel, its own base and mode.
     let t = TargetSpec { format: vk::Format::D32_SFLOAT_S8_UINT, ..t };
@@ -1760,7 +1760,7 @@ fn title_depth() -> TargetSpec {
         compressed: true,
         stencil: true,
         stencil_base: 0x10c9860000,
-        stencil_tile_off: true,
+        stencil_tiled: false,
     }
 }
 
@@ -1869,18 +1869,33 @@ fn a_whole_image_metadata_clear_drops_the_carried_name() {
 }
 
 #[test]
-fn a_stencil_plane_fill_counts_only_with_tile_stencil_disabled_and_the_whole_plane() {
-    let t = title_depth();
-    let r = stencil_bytes(&t, 0x2000_0181, t.stencil_base).unwrap();
-    let mut ni = NativeImages::new();
-    ni.fills_add(r.base, r.base + r.len, 0);
-    // The title: TILE_STENCIL_DISABLE set, the whole plane filled with byte 0: one STENCIL-aspect clear of that byte.
-    assert_eq!(stencil_plane_byte(&t, ni.fill_over(r.base, r.base + r.len)), Some(0));
-    // Must change nothing: the bit clear (HTILE holds the stencil state), or a fill over part of the plane only.
-    assert_eq!(stencil_plane_byte(&TargetSpec { stencil_tile_off: false, ..t }, ni.fill_over(r.base, r.base + r.len)), None);
-    let mut part = NativeImages::new();
-    part.fills_add(r.base, r.base + r.len / 2, 0);
-    assert_eq!(stencil_plane_byte(&t, part.fill_over(r.base, r.base + r.len)), None);
-    // No stencil plane bound: nothing.
-    assert_eq!(stencil_plane_byte(&TargetSpec { stencil: false, ..t }, Some(0)), None);
+fn a_whole_plane_one_byte_fill_is_a_stencil_clear_and_anything_less_stays_a_named_refusal() {
+    let plane = (0x10c9860000u64, 0x7e9000u64);
+    let whole = [(0x10c9860000u64, 0x10c9860000 + 0x870000, 0u8)];
+    // Whole plane, one byte, no HTILE stencil: the stencil of every sample is that byte; the clear is of the STENCIL aspect alone.
+    assert_eq!(stencil_plane_fill(&whole, plane, false), Some(0));
+    let (value, aspect) = stencil_plane_clear(0x5A);
+    assert_eq!((value.stencil, aspect), (0x5A, vk::ImageAspectFlags::STENCIL));
+    // The image was cleared to the byte the fill still holds: the buffer write is in the image, no refusal.
+    assert!(stencil_plane_in_image(&whole, plane, false, Some(0)));
+    assert_eq!(stencil_plane_refusal(true, true), None);
+    // No write recorded: nothing to refuse.
+    assert_eq!(stencil_plane_refusal(false, false), None);
+    // Must change nothing: a fill that stops short of the plane, a later write that cut the fill, a different byte, no clear
+    // made, or HTILE tiles that carry stencil keep image_plane_buffer_write.
+    let short = [(0x10c9860000u64, 0x10c9860000 + 0x1000, 0u8)];
+    assert_eq!(stencil_plane_fill(&short, plane, false), None);
+    assert!(!stencil_plane_in_image(&short, plane, false, Some(0)));
+    assert!(!stencil_plane_in_image(&[], plane, false, Some(0)));
+    assert!(!stencil_plane_in_image(&whole, plane, false, Some(1)));
+    assert!(!stencil_plane_in_image(&whole, plane, false, None));
+    assert!(!stencil_plane_in_image(&whole, plane, true, Some(0)));
+    assert_eq!(stencil_plane_refusal(true, false), Some(name::IMAGE_PLANE_BUFFER_WRITE));
+    // A whole-plane fill, then a partial write on the plane: the write drops the fill's proof.
+    let mut s = NativeImages::new();
+    s.fills_add(plane.0, plane.0 + 0x870000, 0);
+    assert_eq!(stencil_plane_fill(&s.fills, plane, false), Some(0));
+    ImageStore::memory_written(&mut s, GuestRange { base: plane.0 + 4096, len: 4 });
+    assert_eq!(stencil_plane_fill(&s.fills, plane, false), None);
+    assert!(!stencil_plane_in_image(&s.fills, plane, false, Some(0)));
 }

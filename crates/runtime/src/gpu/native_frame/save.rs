@@ -26,7 +26,9 @@
 //! submissions that read it saw different bytes; the first one's are saved), `read_after_cpu_wait` (a queue waited on a
 //! label the frame does not write, and the CPU wrote the page after the read's submission), `cpu_version_not_kept` (the
 //! version cap was reached), `cpu_take_failed`, and `cpu_write_after_frame` (written after the tail take, while the frame
-//! was analysed and written, and saved from live memory). Other holes: `gpu_write_not_undone`, `cp_write_not_undone` (blocks
+//! was analysed and written, and saved from live memory) and `cpu_write_unseen` (at the frame's end a page of a saved block
+//! differs from what the tool predicts there, its last kept version or the hold's copy, and no take reported it: a writer
+//! write watching does not see; `unseen_candidates`). Other holes: `gpu_write_not_undone`, `cp_write_not_undone` (blocks
 //! outside the copy only), `gpu_home_not_written_back`, `pred_open_at_start`, `regs_walk_differs`.
 
 use super::effects::{FlipInfo, Host, LabelBook};
@@ -1147,6 +1149,61 @@ pub fn post_holes(a: &Analysis, post: &[u64]) -> Vec<(String, u64)> {
         .collect()
 }
 
+/// The cross-check of the takes, made at the frame's end (armed saves only): for every page of a saved block, the bytes the
+/// tool predicts there now (the last kept version of the page, or the hold's copy when no take reported it) against the live
+/// bytes. A page that differs was changed by a writer no take saw. Left out, because the live bytes legitimately differ or
+/// the tool has no prediction: pages the frame's own effects cover (CP writes, GPU writes), blocks whose home was stale at
+/// the copy, pages reported in the tail or past the version cap (their bytes are not kept), and pages outside the copy that
+/// no take reported (the tool has no frame-start content for them). The caller keeps the result until the take that follows
+/// (`unseen_holes`): a write between the tail take and this read shows in that take.
+pub fn unseen_candidates(a: &Analysis, mem: &dyn GuestMem) -> Vec<u64> {
+    let Some(ci) = &a.start.cpu else { return Vec::new() };
+    let effects = &a.start.effects;
+    let in_effects = |p: u64| {
+        let i = effects.partition_point(|x| x.1 <= p);
+        effects.get(i).is_some_and(|x| x.0 < p + PAGE)
+    };
+    let mut out = Vec::new();
+    let mut live = Vec::new();
+    for &(addr, len, _) in &a.blocks {
+        if !mem.mapped(addr, len as u64) {
+            continue;
+        }
+        if a.start.snap.as_ref().is_some_and(|c| c.home_stale.contains(&addr)) {
+            continue;
+        }
+        live.resize(len as usize, 0);
+        mem.read(addr, &mut live);
+        let mut off = 0usize;
+        while off < live.len() {
+            let page = addr + off as u64;
+            let n = (PAGE as usize).min(live.len() - off);
+            let predicted: Option<&[u8]> = match ci.pages.binary_search_by_key(&page, |p| p.0) {
+                Ok(k) => match ci.ents[ci.pages[k].2 as usize - 1] {
+                    (TAIL, ..) | (_, NO_RUN, _) => None,
+                    (_, run, j) => a.start.sel_bytes(ci, Sel::Ver(run, j), page),
+                },
+                Err(_) => a.start.sel_bytes_snap(page),
+            };
+            if let Some(p) = predicted {
+                let m = n.min(p.len());
+                if m > 0 && live[off..off + m] != p[..m] && !in_effects(page) {
+                    out.push(page);
+                }
+            }
+            off += PAGE as usize;
+        }
+    }
+    out
+}
+
+/// The pages of `unseen_candidates` that the take after them did not report (`post`: written since the tail take, so
+/// explained by the write between the two) are the named hole `cpu_write_unseen`.
+pub fn unseen_holes(cands: &[u64], post: &[u64]) -> Vec<(String, u64)> {
+    let post: HashSet<u64> = post.iter().map(|&p| p & !(PAGE - 1)).collect();
+    cands.iter().filter(|p| !post.contains(p)).map(|&p| ("cpu_write_unseen".to_string(), p)).collect()
+}
+
 /// Whether one merged range holds all of [lo, hi).
 fn covered_by(r: &[(u64, u64)], lo: u64, hi: u64) -> bool {
     let i = r.partition_point(|x| x.1 <= lo);
@@ -1732,6 +1789,66 @@ mod tests {
     }
 
     #[test]
+    fn a_page_changed_with_no_take_reporting_it_is_named_cpu_write_unseen() {
+        // The hold's copy has the index page as 0x1111; the live word is 0x2222 at the frame's end and no take saw a write.
+        let m = mem();
+        let (mut input, index) = frame_of(&m, &[true, false], 0x2222);
+        let page = index & !4095;
+        input.cpu = Some(Arc::new(CpuTakes::default()));
+        input.start_copy = Some(copy_with(index, 0x1111));
+        let a = analyse(&input, m.clone(), no_gpu_image(), no_display());
+        let cands = unseen_candidates(&a, &*m);
+        assert_eq!(cands, vec![page]);
+        assert_eq!(unseen_holes(&cands, &[]), vec![("cpu_write_unseen".to_string(), page)]);
+        // A write between the tail take and the read shows in the take after them: explained, not named.
+        assert!(unseen_holes(&cands, &[page]).is_empty());
+        // A page whose last kept version is not the live bytes is named the same way.
+        input.start_copy = None;
+        input.cpu = Some(Arc::new(CpuTakes { dirty: vec![(0, page, page_with(0x0A0A))], ..Default::default() }));
+        let b = analyse(&input, m.clone(), no_gpu_image(), no_display());
+        assert_eq!(unseen_candidates(&b, &*m), vec![page]);
+    }
+
+    #[test]
+    fn a_page_every_write_to_which_was_seen_names_nothing_new() {
+        let m = mem();
+        let (mut input, index) = frame_of(&m, &[true, false], 0x2222);
+        let page = index & !4095;
+        // The copy equals the live bytes: nothing changed.
+        input.cpu = Some(Arc::new(CpuTakes::default()));
+        input.start_copy = Some(copy_with(index, 0x2222));
+        let a = analyse(&input, m.clone(), no_gpu_image(), no_display());
+        assert!(unseen_candidates(&a, &*m).is_empty());
+        // Changed, and a take kept the new bytes as the last version.
+        input.start_copy = Some(copy_with(index, 0x1111));
+        input.cpu = Some(Arc::new(CpuTakes { dirty: vec![(0, page, page_with(0x1111)), (1, page, page_with(0x2222))], ..Default::default() }));
+        let b = analyse(&input, m.clone(), no_gpu_image(), no_display());
+        assert!(unseen_candidates(&b, &*m).is_empty(), "{:?}", b.holes);
+        // Changed, and reported in the tail or lost past the cap: reported, their bytes are not kept.
+        input.cpu = Some(Arc::new(CpuTakes { tail: vec![page], ..Default::default() }));
+        let c = analyse(&input, m.clone(), no_gpu_image(), no_display());
+        assert!(unseen_candidates(&c, &*m).is_empty());
+        input.cpu = Some(Arc::new(CpuTakes { lost: vec![(0, page)], ..Default::default() }));
+        let d = analyse(&input, m.clone(), no_gpu_image(), no_display());
+        assert!(unseen_candidates(&d, &*m).is_empty());
+        // Changed under the frame's own effects (a declared GPU write over it): the live bytes legitimately differ.
+        input.cpu = Some(Arc::new(CpuTakes::default()));
+        input.gpu_writes = vec![(index, 4)];
+        let e = analyse(&input, m.clone(), no_gpu_image(), no_display());
+        assert!(unseen_candidates(&e, &*m).is_empty());
+        // No takes recorded (no save armed: tests only): nothing is checked.
+        input.gpu_writes.clear();
+        input.cpu = None;
+        let f = analyse(&input, m.clone(), no_gpu_image(), no_display());
+        assert!(unseen_candidates(&f, &*m).is_empty());
+        // A page outside the copy that no take reported has no frame-start content: not checked.
+        input.cpu = Some(Arc::new(CpuTakes::default()));
+        input.start_copy = Some(Arc::new(StartCopy::default()));
+        let g = analyse(&input, m.clone(), no_gpu_image(), no_display());
+        assert!(unseen_candidates(&g, &*m).is_empty());
+    }
+
+    #[test]
     fn a_carried_over_register_reaches_the_dry_walk_and_the_replay() {
         use super::super::file_host::Save;
         use crate::hle::libs::agc_cmd::REG_VGT_INDEX_TYPE;
@@ -1865,6 +1982,11 @@ mod tests {
         crate::gpu::replay::hold();
         assert_eq!(crate::gpu::replay::cpu_state_len(), (0, 0, 0));
         assert_eq!(crate::mem::save_state_len(), (0, 0));
+        // The cross-check of the takes is made by the armed save's own driver only: an analysis without takes checks nothing.
+        let m0 = mem();
+        let (input0, ..) = frame(&m0);
+        let a0 = analyse(&input0, m0.clone(), no_gpu_image(), no_display());
+        assert!(unseen_candidates(&a0, &*m0).is_empty());
         // The reader without a hook behaves as before: a draw is counted, nothing else.
         let m = mem();
         let (input, ..) = frame(&m);

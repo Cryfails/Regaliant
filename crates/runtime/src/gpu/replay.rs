@@ -1104,10 +1104,13 @@ fn drive_save(mut target: Option<(std::path::PathBuf, super::native_frame::savef
                     break;
                 }
                 // What the CPU wrote since the tail take, while the frame was analysed and written: pages the frame reads
-                // that were saved from live memory are named.
+                // that were saved from live memory are named. Before that take, the cross-check of the takes at the frame's end
+                // (a write in between shows in the take).
+                let unseen = save::unseen_candidates(&a, &save::LiveMem);
                 let mut post = Vec::new();
                 if crate::mem::save_take(&mut post).is_some() {
                     extra.extend(save::post_holes(&a, &post));
+                    extra.extend(save::unseen_holes(&unseen, &post));
                 } else {
                     extra.push(("cpu_take_failed".to_string(), u32::MAX as u64));
                 }
@@ -1129,9 +1132,11 @@ fn drive_save(mut target: Option<(std::path::PathBuf, super::native_frame::savef
                 );
             }
             None => {
+                let unseen = save::unseen_candidates(&a, &save::LiveMem);
                 let mut post = Vec::new();
                 if crate::mem::save_take(&mut post).is_some() {
-                    let named = save::post_holes(&a, &post);
+                    let mut named = save::post_holes(&a, &post);
+                    named.extend(save::unseen_holes(&unseen, &post));
                     a.holes.extend(named);
                 } else {
                     a.holes.push(("cpu_take_failed".to_string(), u32::MAX as u64));

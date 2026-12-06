@@ -571,6 +571,7 @@ impl CommandHook for Hook {
         let mut w = self.sh.world();
         w.flush_pending();
         w.unrun.cmd = at.seq;
+        w.images.set_command(at.seq);
         let v = w.with_ctx(|cx, draw, _| draw.draw(&at, c, cx));
         let tainted = w.unrun.taint.is_tainted(at.seq);
         if tainted && v == Verdict::Done {
@@ -592,6 +593,7 @@ impl DispatchSink for DispatchAdapter {
         let mut w = self.sh.world();
         w.flush_pending();
         w.unrun.cmd = at.seq;
+        w.images.set_command(at.seq);
         let mut v = w.with_ctx(|cx, draw, dispatch| {
             draw.close(cx);
             // A skipped dispatch notes the ranges it would have written (the consumer's duty, see `Unrun`).

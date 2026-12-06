@@ -185,6 +185,7 @@ fn spec_differs(old: &rdna::translate::Spec, new: &StageRecord, pixel: bool) -> 
         if old.ps_inputs != new.ps_inputs { out.push("ps_inputs"); }
         if old.early_tests != new.early_tests { out.push("early_tests"); }
         if old.mrt.iter().zip(&new.mrt).any(|(a, b)| a.export_format != b.export_format) { out.push("mrt_export_format"); }
+        if old.mrt.iter().zip(&new.mrt).any(|(a, b)| a.class != b.class) { out.push("mrt_class"); }
     }
     out
 }

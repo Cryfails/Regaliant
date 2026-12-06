@@ -353,6 +353,8 @@ pub(super) fn canonical_program(mut program: Program) -> Result<Program, String>
         }
         vertex = Some(id.spec.vertex);
     }
+    // Read before the ids are projected: only a record of a saved frame carries the draw's own render target classes.
+    let saved = program.from_saved_frame();
     program.store_ids = program.store_ids.into_iter().map(NativeTag::projected).collect();
     let ps_inputs = program.ps.as_ref().map(|ps| pixel_input_controls(&program.vs.header, &ps.header)).transpose()?;
     if let Some(inputs) = vertex {
@@ -374,9 +376,10 @@ pub(super) fn canonical_program(mut program: Program) -> Result<Program, String>
         spec.early_ok = false;
         // Native recipes do not admit the LOD-statistics binding.
         (spec.lod_stats, spec.lod_lean) = (false, false);
+        let original = spec.mrt;
         spec.mrt = std::array::from_fn(|slot| {
             let export_format = ((inputs.export_formats >> (4 * slot)) & 0xf) as u8;
-            let class = MrtClass::from_export(export_format).map_or(0, MrtClass::spec_value);
+            let class = MrtClass::of_slot(MrtSpec { export_format, class: original[slot].class }, saved).map_or(0, MrtClass::spec_value);
             MrtSpec { export_format, class }
         });
         stage.spec = spec.to_words();
@@ -1443,6 +1446,32 @@ mod tests {
             Some(rspirv::dr::Operand::ExecutionMode(mode)) => Some(*mode),
             _ => None,
         }).collect()
+    }
+
+    #[test]
+    fn a_saved_frame_record_keeps_the_class_of_its_32_bit_exports_and_another_record_does_not() {
+        let root = Temp::new();
+        // EXP MRT0 with all four channels, done; s_endpgm. Export format 1 (32_R), class 2 (uint, from CB_COLOR0_INFO).
+        let code = || vec![0xf800080f, 0, 0xbf810000];
+        let (_, saved) = import_fixture(&root.0, captured_ps(code(), 0, 1, true, 2), "unformed:saved_frame");
+        assert!(saved.from_saved_frame());
+        let spec = saved.ps.as_ref().unwrap().key_spec().unwrap();
+        assert_eq!(spec.mrt[0], MrtSpec { export_format: 1, class: 2 });
+        let facts = Sources::check(&saved).unwrap().sources.unwrap().ps_facts.unwrap();
+        assert_eq!(facts.mrt_mask, 1);
+        // A float class stays float, a sint class sint.
+        for class in [0u8, 1] {
+            let (_, other) = import_fixture(&root.0, captured_ps(code(), 0, 1, true, class), "unformed:saved_frame");
+            assert_eq!(other.ps.as_ref().unwrap().key_spec().unwrap().mrt[0].class, class);
+        }
+        // The same record under a formed or legacy tag has no proven class: class 0 and the old refusal.
+        let (_, live) = import_fixture(&root.0, captured_ps(code(), 0, 1, true, 2), "unformed:registered_bytes");
+        assert!(!live.from_saved_frame());
+        assert_eq!(live.ps.as_ref().unwrap().key_spec().unwrap().mrt[0], MrtSpec { export_format: 1, class: 0 });
+        assert!(matches!(Sources::check(&live), Err(reason) if reason == "mrt_export_class_unknown slot=0 format=1"));
+        // Formats that name their type ignore the record's class in both.
+        let (_, typed) = import_fixture(&root.0, captured_ps(vec![0xf8000c0f, 0, 0xbf810000], 0, 7, true, 0), "unformed:saved_frame");
+        assert_eq!(typed.ps.as_ref().unwrap().key_spec().unwrap().mrt[0], MrtSpec { export_format: 7, class: 2 });
     }
 
     #[test]

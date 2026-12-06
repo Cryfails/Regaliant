@@ -222,6 +222,13 @@ fn replay(a: &ReplayArgs) -> Result<(), String> {
     std::fs::create_dir_all(&a.out).map_err(|e| format!("{}: {e}", a.out.display()))?;
     // The native draws use the shader-object device (`direct::device`): its switch is set before Vulkan comes up.
     crate::gpu::native_pass::direct::device::enable_tool();
+    // Stage translations leave out front end 2's written-bit map (`Spec::write_marks`, `BindingKind::Marks`): it is the
+    // emulator's map for writing GPU results back to guest memory, which the PS5 does not have and the replay does not
+    // do. With it the store would refuse the pairs as `binding_marks` and the draw lane as `address_mode`. Read when a
+    // stage is prepared: set before the first one.
+    if !crate::gpu::tune::set("write_marks", 0) {
+        return Err("tune write_marks is not a switch".into());
+    }
     crate::gpu::vk::init().map_err(|e| format!("Vulkan: {e}"))?;
     let host = Arc::new(FileHost::new(save.clone(), frames[0])?);
     // The native store of the saved frame, if its folders exist (else every draw is `store_miss`, named).

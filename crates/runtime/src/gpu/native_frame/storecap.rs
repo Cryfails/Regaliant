@@ -9,6 +9,7 @@
 //! reason, in `store-input-<i>.txt` (one row per draw, then one per pair); nothing else is written.
 
 use super::census::{CleanRegs, MirrorHost, clean_copy, locate_header, map_frame};
+use super::draw::{StageIo, inert};
 use super::effects::{Host, LabelBook};
 use super::file_host::{FileHost, Save};
 use super::reader::{CommandCtx, CommandHook, Reader};
@@ -76,6 +77,12 @@ impl State {
                 }
                 (Some(shaders::prepare_ps(&clean).map_err(|e| format!("prepare_ps: {e}"))?), ph)
             };
+            // A draw that writes nothing the native frame holds (HTILE decompress, resummarize) gets no record, as the
+            // replay draws nothing for it.
+            let stages: Vec<StageIo> = [&vs].into_iter().chain(ps_prepared.as_ref()).map(StageIo::of).collect();
+            if inert(c.regs, &stages.iter().collect::<Vec<_>>()) {
+                return Err("inert_draw".into());
+            }
             let vs_stage = Stage { prepared: &vs, header: eh.map(|(h, _)| h) };
             let ps_stage = ps_prepared.as_ref().map(|prepared| Stage { prepared, header: ph.map(|(h, _)| h) });
             let ctx = |index: u32| c.regs.ctx.get(index as usize).copied().unwrap_or(0);

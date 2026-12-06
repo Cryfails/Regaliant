@@ -258,18 +258,18 @@ pub(in crate::gpu::native_pass) fn objects(handle: u16) -> Option<PreparedObject
     crate::gpu::vk::try_ctx()?.direct.as_ref()?.store.as_ref()?.lookup_handle(handle)
 }
 
-pub(in crate::gpu::native_pass) mod mrt {
+pub(in crate::gpu) mod mrt {
     use super::MrtClass;
 
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-    pub(in crate::gpu::native_pass) enum Refusal {
+    pub(in crate::gpu) enum Refusal {
         StoreMiss,
         ClassMismatch { slot: u8, expected: MrtClass, observed: MrtClass },
         TargetClassUnknown { slot: u8 },
     }
 
     impl Refusal {
-        pub(in crate::gpu::native_pass) fn name(self) -> &'static str {
+        pub(in crate::gpu) fn name(self) -> &'static str {
             match self {
                 Self::StoreMiss => "store_miss",
                 Self::ClassMismatch { .. } => "mrt_class_mismatch",
@@ -302,7 +302,7 @@ pub(in crate::gpu::native_pass) fn mrt_check(
     check_mrt_classes(classes, bound)
 }
 
-pub(in crate::gpu::native_pass) fn check_mrt_classes(classes: &MrtClasses, bound: &[Option<ash::vk::Format>; 8]) -> Result<(), mrt::Refusal> {
+pub(in crate::gpu) fn check_mrt_classes(classes: &MrtClasses, bound: &[Option<ash::vk::Format>; 8]) -> Result<(), mrt::Refusal> {
     for (slot, (&expected, &format)) in classes.iter().zip(bound).enumerate() {
         let (Some(expected), Some(format)) = (expected, format) else { continue };
         let slot = slot as u8;

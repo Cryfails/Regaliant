@@ -512,6 +512,39 @@ impl StageIo {
     }
 }
 
+/// A draw that changes no colour, depth, stencil or memory: it can only act on the depth surface's HTILE metadata
+/// (an in-place decompress or a resummarize), which native targets do not have. The replay draws nothing for it.
+/// True only when every one of these holds (AMD field names, `gc_10_1_0_sh_mask.h`):
+/// * DB_RENDER_CONTROL (0x28000) has no bit outside 4 to 6 (RESUMMARIZE_ENABLE, STENCIL_COMPRESS_DISABLE,
+///   DEPTH_COMPRESS_DISABLE): not DEPTH_CLEAR_ENABLE (0), STENCIL_CLEAR_ENABLE (1), the copies, DECOMPRESS_ENABLE (12);
+/// * CB_COLOR_CONTROL.MODE (0x28808 bits 4 to 6) is CB_DISABLE (0), or CB_NORMAL (1) with no slot written
+///   (CB_TARGET_MASK and CB_SHADER_MASK, SPI_SHADER_COL_FORMAT: `ColorSelect`); any other mode is not inert;
+/// * the depth and stencil registers (DB_Z_INFO, DB_STENCIL_INFO, DB_DEPTH_CONTROL Z_WRITE_ENABLE, the stencil
+///   write masks) give no depth write, stencil write or clear;
+/// * VGT_STRMOUT_CONFIG (0x28B94) is 0: no streamout;
+/// * neither stage writes a resource or reads through the page table (marks, GPU-resolved loads).
+pub(in crate::gpu) fn inert(regs: &Regs, stages: &[&StageIo]) -> bool {
+    let ctx = |a: u32| targets::ctx(regs, a);
+    if ctx(0x28000) & !0x70 != 0 || ctx(0x28B94) != 0 {
+        return false;
+    }
+    match (ctx(0x28808) >> 4) & 7 {
+        0 => {}
+        1 => {
+            let sel = ColorSelect::of(regs, 0xFF);
+            if (0..8).any(|i| sel.mask(i) != 0) {
+                return false;
+            }
+        }
+        _ => return false,
+    }
+    let f = targets::ds_regs(regs, ctx(0x28040) & 3 != 0, ctx(0x28044) & 1 != 0).facts();
+    if f.z_write || f.s_write || f.clear_z || f.clear_s {
+        return false;
+    }
+    stages.iter().all(|s| !s.address_mode && !s.written.iter().any(|&w| w))
+}
+
 /// The store names every resource the translation binds (`store_bindings_differ` otherwise).
 fn check_program(program: &GraphicsProgram, stage: GfxStage, items: &[Item]) -> Result<(), &'static str> {
     let named = |res: usize, kind: BindKind| program.bindings.iter().any(|(s, b)| *s == stage && b.res as usize == res && b.kind == kind);
@@ -618,6 +651,10 @@ impl DrawLane {
         }
         let regs = c.regs;
         let pair = self.stages.prepare(regs)?;
+        if inert(regs, &[&pair.vertex].into_iter().chain(pair.pixel.as_ref()).collect::<Vec<_>>()) {
+            // It writes nothing the native frame holds (HTILE only): it draws no pixel, as an empty scissor does.
+            return Ok(());
+        }
         let key = GraphicsKey { vertex: pair.vertex.code_hash, pixel: pair.pixel.as_ref().map(|p| p.code_hash) };
         let program = cx.shaders.graphics(&key)?;
         let sel = ColorSelect::of(regs, pair.pixel.as_ref().map_or(0, |p| p.mrt_mask));
@@ -646,6 +683,9 @@ impl DrawLane {
             // Nothing of the draw is inside the scissor: it draws no pixel.
             return Ok(());
         }
+        // The class of each exported slot against the bound target's (a store record made from a saved frame knows it).
+        let bound: [Option<vk::Format>; 8] = std::array::from_fn(|i| tgt.colors[i].map(|c| c.format));
+        crate::gpu::native_pass::direct::store_client::check_mrt_classes(&program.mrt, &bound).map_err(|r| r.name())?;
         state.validate(caps, GraphicsShaders { vertex: program.vertex, geometry: vk::ShaderEXT::null(), fragment: program.pixel.unwrap_or_default() })?;
         if program.pixel.is_some() != pair.pixel.is_some() {
             return Err(refusal::STORE_BINDINGS_DIFFER);

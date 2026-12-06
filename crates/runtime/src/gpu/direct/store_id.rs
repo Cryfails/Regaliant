@@ -357,11 +357,28 @@ impl MrtClass {
         }
     }
 
+    /// The class of one exported slot. Formats 4 to 8 name their own type (`from_export`). The 32-bit export formats
+    /// (SPI_SHADER_EX_FORMAT 1 = 32_R, 2 = 32_GR, 3 = 32_AR, 9 = 32_ABGR) pass the shader's bits with no conversion
+    /// and name no type: the type is the render target's CB_COLORn_INFO.NUMBER_TYPE (4 = UINT, 5 = SINT), which a
+    /// record made from a draw's own registers (`from_registers`) already holds as `mrt.class` (0 float, 1 sint,
+    /// 2 uint). Without that, the class of these formats is unknown (None). A class above 2 is no class.
+    pub(super) fn of_slot(mrt: rdna::translate::MrtSpec, from_registers: bool) -> Option<Self> {
+        match mrt.export_format {
+            1 | 2 | 3 | 9 if from_registers => match mrt.class {
+                0 => Some(Self::Float),
+                1 => Some(Self::Sint),
+                2 => Some(Self::Uint),
+                _ => None,
+            },
+            format => Self::from_export(format),
+        }
+    }
+
     pub(super) fn spec_value(self) -> u8 {
         match self { Self::Float => 0, Self::Uint => 2, Self::Sint => 1 }
     }
 
-    pub(in crate::gpu::native_pass) fn name(self) -> &'static str {
+    pub(in crate::gpu) fn name(self) -> &'static str {
         match self { Self::Float => "float", Self::Uint => "uint", Self::Sint => "sint" }
     }
 }
@@ -397,6 +414,24 @@ impl StoreId {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_32_bit_export_takes_its_class_from_a_record_of_the_draws_own_registers() {
+        use rdna::translate::MrtSpec;
+        let slot = |export_format, class| MrtSpec { export_format, class };
+        assert_eq!(MrtClass::of_slot(slot(1, 2), true), Some(MrtClass::Uint));
+        assert_eq!(MrtClass::of_slot(slot(1, 2), false), None);
+        assert_eq!(MrtClass::of_slot(slot(7, 0), false), Some(MrtClass::Uint));
+        assert_eq!(MrtClass::of_slot(slot(7, 0), true), Some(MrtClass::Uint));
+        assert_eq!(MrtClass::of_slot(slot(9, 1), true), Some(MrtClass::Sint));
+        assert_eq!(MrtClass::of_slot(slot(2, 0), true), Some(MrtClass::Float));
+        assert_eq!(MrtClass::of_slot(slot(3, 2), true), Some(MrtClass::Uint));
+        assert_eq!(MrtClass::of_slot(slot(1, 3), true), None);
+        // Formats with no type and no 32-bit meaning stay unknown, with or without the registers.
+        for format in [0u8, 10, 15] {
+            assert_eq!(MrtClass::of_slot(slot(format, 2), true), None);
+        }
+    }
 
     #[test]
     fn registered_raw_input_controls_are_strict() {

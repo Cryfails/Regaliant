@@ -171,6 +171,7 @@ fn program(bindings: Vec<(GfxStage, CsBinding)>, pixel: bool) -> Arc<GraphicsPro
         set_layout: vk::DescriptorSetLayout::null(),
         pipeline_layout: vk::PipelineLayout::from_raw(5),
         bindings,
+        mrt: [None; 8],
     })
 }
 
@@ -672,6 +673,123 @@ fn the_scissor_outside_the_target_draws_no_pixel() {
     set(&mut regs, 0x28208, (20 << 16) | 6000);
     assert_eq!(r.auto(&regs), Verdict::Done);
     assert!(r.take().is_empty() && r.holes.0.is_empty());
+}
+
+/// The registers of the title's HTILE decompress draws: DB_RENDER_CONTROL 0x60, no depth test, no colour, no export.
+fn decompress_regs() -> Regs {
+    let mut r = regs_with(0x10d0980000);
+    set(&mut r, 0x28000, 0x60);
+    set(&mut r, 0x28800, 0);
+    set(&mut r, 0x28808, 0x00CC0000);
+    set(&mut r, 0x28238, 0);
+    set(&mut r, 0x28714, 0);
+    r
+}
+
+/// The title's resummarize draw: DB_RENDER_CONTROL 0x10, depth test ALWAYS with the write off, a depth plane and no stencil plane.
+fn resummarize_regs() -> Regs {
+    let mut r = regs_with(0x10d0980000);
+    set(&mut r, 0x28000, 0x10);
+    set(&mut r, 0x28040, 3);
+    set(&mut r, 0x28044, 0);
+    set(&mut r, 0x28800, 0x7007f3);
+    set(&mut r, 0x28714, 0);
+    r
+}
+
+#[test]
+fn a_draw_that_writes_nothing_is_inert_and_draws_no_pixel_and_asks_no_store() {
+    for regs in [decompress_regs(), resummarize_regs()] {
+        let mut r = rig();
+        script_textured(&mut r, 0x1000, 0x10_0100);
+        r.store = Store(Err(hole::STORE_MISS));
+        assert_eq!(r.auto(&regs), Verdict::Done);
+        assert!(r.take().is_empty() && r.holes.0.is_empty());
+        let (vs, ps, _) = textured(0x1000, 0x10_0100);
+        assert!(inert(&regs, &[&vs, ps.as_ref().unwrap()]));
+        assert!(inert(&regs, &[&vs]));
+    }
+}
+
+#[test]
+fn a_draw_with_any_effect_is_not_inert() {
+    let (vs, ps, _) = textured(0x1000, 0x10_0100);
+    let ps = ps.unwrap();
+    let base = decompress_regs();
+    assert!(inert(&base, &[&vs, &ps]));
+    // A stage that stores to a resource, or reads through the page table.
+    let mut writes = ps.clone();
+    writes.written[0] = true;
+    assert!(!inert(&base, &[&vs, &writes]));
+    let mut marks = ps.clone();
+    marks.address_mode = true;
+    assert!(!inert(&base, &[&vs, &marks]));
+    // DB_RENDER_CONTROL bits outside 4 to 6: a clear (0, 1), a copy, DECOMPRESS_ENABLE (12).
+    for bit in [0x1, 0x2, 0x4, 0x8, 0x1000, 0x80] {
+        let mut regs = decompress_regs();
+        set(&mut regs, 0x28000, 0x60 | bit);
+        assert!(!inert(&regs, &[&vs, &ps]), "DB_RENDER_CONTROL {bit:#x}");
+    }
+    // A colour channel: the ordinary draw (CB_NORMAL, masks 0xF, col_format 4), and CB modes other than 0 and 1.
+    assert!(!inert(&regs_with(0x10d0980000), &[&vs, &ps]));
+    let mut regs = decompress_regs();
+    set(&mut regs, 0x28808, 0x00CC0000 | (2 << 4));
+    assert!(!inert(&regs, &[&vs, &ps]));
+    // CB_NORMAL with a slot written, and with none written.
+    let mut regs = regs_with(0x10d0980000);
+    set(&mut regs, 0x28238, 0);
+    assert!(inert(&regs, &[&vs, &ps]));
+    set(&mut regs, 0x28238, 0x10);
+    set(&mut regs, 0x2823C, 0x10);
+    set(&mut regs, 0x28714, 0x40);
+    assert!(!inert(&regs, &[&vs, &ps]));
+    // A depth write, a stencil write, streamout.
+    let mut regs = resummarize_regs();
+    set(&mut regs, 0x28800, 0x7007f3 | 4);
+    assert!(!inert(&regs, &[&vs, &ps]));
+    let mut regs = resummarize_regs();
+    set(&mut regs, 0x28044, 1);
+    set(&mut regs, 0x2842C, 0x00_0000_07);
+    set(&mut regs, 0x28430, 0x00FF_0000);
+    assert!(!inert(&regs, &[&vs, &ps]));
+    let mut regs = decompress_regs();
+    set(&mut regs, 0x28B94, 1);
+    assert!(!inert(&regs, &[&vs, &ps]));
+}
+
+#[test]
+fn an_ordinary_colour_draw_is_still_drawn() {
+    let mut r = rig();
+    script_textured(&mut r, 0x1000, 0x10_0100);
+    assert_eq!(r.auto(&regs_with(0x10d0980000)), Verdict::Done);
+    assert_eq!(count(&r.take(), "draw"), 1);
+}
+
+#[test]
+fn an_export_class_the_target_does_not_have_is_refused_by_name() {
+    use crate::gpu::native_pass::direct::store_id::MrtClass;
+    let uint_program = |r: &mut Rig| {
+        script_textured(r, 0x1000, 0x10_0100);
+        let (_, _, named) = textured(0x1000, 0x10_0100);
+        let mut p = (*program(named, true)).clone();
+        p.mrt[0] = Some(MrtClass::Uint);
+        r.store = Store(Ok(Arc::new(p)));
+    };
+    // Slot 0 is R16G16_SFLOAT in `regs_with`: a uint export does not fit it.
+    let mut r = rig();
+    uint_program(&mut r);
+    assert_eq!(r.auto(&regs_with(0x10d0980000)), Verdict::Skip("mrt_class_mismatch"));
+    assert!(!r.lane.is_open());
+    // COLOR_32 (format 4) with NUMBER_TYPE 4 (UINT) is R32_UINT: it fits.
+    let mut r = rig();
+    uint_program(&mut r);
+    let mut regs = regs_with(0x10d0980000);
+    set(&mut regs, 0x28C70, (4 << 2) | (4 << 8));
+    assert_eq!(r.auto(&regs), Verdict::Done);
+    // A slot the store does not export is not checked.
+    let mut r = rig();
+    script_textured(&mut r, 0x1000, 0x10_0100);
+    assert_eq!(r.auto(&regs_with(0x10d0980000)), Verdict::Done);
 }
 
 #[allow(dead_code)]

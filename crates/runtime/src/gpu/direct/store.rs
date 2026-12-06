@@ -250,6 +250,14 @@ pub(super) struct Program {
 }
 
 impl Program {
+    /// The record was made from a saved frame's own registers (`fromsave`): its store ids are exactly
+    /// `unformed:saved_frame`. Its spec words (the render target classes of the exports) came from the draw's
+    /// CB_COLORn_INFO, which a formed store id or a legacy record does not carry.
+    pub(super) fn from_saved_frame(&self) -> bool {
+        use super::store_id::Unformed;
+        self.store_ids.len() == 1 && self.store_ids.contains(&native::NativeTag::Unformed(Unformed::SavedFrame))
+    }
+
     pub(super) fn id(&self) -> u64 {
         let mut hash = Fnv::new();
         hash.u64(self.vs.id());

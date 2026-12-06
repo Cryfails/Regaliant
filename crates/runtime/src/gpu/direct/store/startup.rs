@@ -317,6 +317,8 @@ pub(in crate::gpu) struct GraphicsEntry {
     pub objects: PreparedObjects,
     pub vertex: Vec<StoredBinding>,
     pub pixel: Vec<StoredBinding>,
+    /// The class of each slot the pixel stage exports (None: not exported), checked against the draw's targets.
+    pub mrt: MrtClasses,
 }
 
 /// One Binding row of a stage's recipe: the descriptor slot, the translator's resource index, what it is.
@@ -519,7 +521,7 @@ impl NativeStore {
         if let Some((spec, (_, facts))) = ps_spec.as_ref().zip(modules.fs) {
             for (slot, class) in mrt_classes.iter_mut().enumerate() {
                 if facts.mrt_mask & (1 << slot) == 0 { continue; }
-                let Some(emitted) = MrtClass::from_export(spec.mrt[slot].export_format) else {
+                let Some(emitted) = MrtClass::of_slot(spec.mrt[slot], program.from_saved_frame()) else {
                     *missing += 1;
                     return Ok(Err(Poison::MrtExportClassUnknown));
                 };
@@ -605,6 +607,7 @@ impl NativeStore {
             objects: ready.prepared,
             vertex: stage(ready.vs_recipe.rows(&self.recipes), &ready.vs_write_bits),
             pixel: ready.ps_recipe.map(|r| stage(r.rows(&self.recipes), &ready.ps_write_bits)).unwrap_or_default(),
+            mrt: self.mrt_classes[usize::from(ready.handle)],
         })
     }
 

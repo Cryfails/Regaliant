@@ -795,4 +795,19 @@ mod tests {
         // Under a known full EXEC the form is proven as measured and nothing is left to the translation.
         assert_eq!(scan(&decode(&with(vec![], asm::vop1("v_readfirstlane_b32", 7, v(3)))), true, 64, 0), Scan::default());
     }
+
+    #[test]
+    #[ignore]
+    fn scan_tmp() {
+        let dirs = std::env::var("SCAN_DIRS").unwrap();
+        for d in dirs.split(';') {
+            for sh in super::super::compute::read_shapes(std::path::Path::new(d)).unwrap() {
+                let regs = super::super::compute::ComputeRegs::read(&sh.capture.header).unwrap();
+                let threads = u64::from(regs.num_thread[0]) * u64::from(regs.num_thread[1]) * u64::from(regs.num_thread[2]);
+                let insts = rdna::decode_program(&sh.capture.code).unwrap();
+                let r = scan(&insts, sh.wave64, threads, u64::from(regs.lds_dwords()) * 4);
+                println!("SCAN {:016x} thr {} lds {} {:?}", sh.capture.code_hash, threads, regs.lds_dwords(), r);
+            }
+        }
+    }
 }

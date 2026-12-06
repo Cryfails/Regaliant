@@ -368,13 +368,17 @@ impl Exec {
         // (The first usage the device takes for this format and shape.)
         let mut usage = None;
         for u in wants {
-            let ok = unsafe { self.gpu.instance.get_physical_device_image_format_properties(self.gpu.pdev, d.format, ty, vk::ImageTiling::OPTIMAL, u, flags) };
-            if ok.is_ok() {
-                usage = Some(u);
+            if let Ok(p) = unsafe { self.gpu.instance.get_physical_device_image_format_properties(self.gpu.pdev, d.format, ty, vk::ImageTiling::OPTIMAL, u, flags) } {
+                usage = Some((u, p));
                 break;
             }
         }
-        let usage = usage.ok_or_else(|| format!("no usage the device offers for {:?} {}x{}x{} ({} levels)", d.format, d.width, d.height, d.layers, d.levels))?;
+        let (usage, lim) = usage.ok_or_else(|| format!("no usage the device offers for {:?} {}x{}x{} ({} levels)", d.format, d.width, d.height, d.layers, d.levels))?;
+        // (Past the device's limits for this format and shape an image is refused, not made:
+        // one made past them is laid out past its memory, `chain_levels`.)
+        if extent.width > lim.max_extent.width || extent.height > lim.max_extent.height || extent.depth > lim.max_extent.depth || layers > lim.max_array_layers || d.levels > lim.max_mip_levels {
+            return Err(format!("{:?} {}x{}x{} ({} levels) past the device's limits for it ({}x{}x{}, {} layers, {} levels)", d.format, d.width, d.height, d.layers, d.levels, lim.max_extent.width, lim.max_extent.height, lim.max_extent.depth, lim.max_array_layers, lim.max_mip_levels));
+        }
         let ci = vk::ImageCreateInfo::default()
             .flags(flags)
             .image_type(ty)

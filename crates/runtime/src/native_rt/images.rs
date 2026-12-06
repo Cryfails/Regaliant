@@ -1917,7 +1917,8 @@ impl Reg {
     /// made ready, or a draw to it or a depth feed into it (`last_drawn`). Not a depth image whose
     /// stencil plane the draws sample (its stencil views are not the image's view users), nor
     /// one not yet filled. Returns the images and bytes given back.
-    pub fn evict_unused(&mut self, ex: &mut Exec, keep: u64) -> (u64, u64) {
+    /// At most `max` a call, the longest unused first.
+    pub fn evict_unused(&mut self, ex: &mut Exec, keep: u64, max: usize) -> (u64, u64) {
         let now = self.now;
         if now <= keep {
             return (0, 0);
@@ -1928,22 +1929,26 @@ impl Reg {
         // GB at the gate's first gameplay frames and video memory ran out, run -191612. Their
         // attachment views go with them, `retire_one`; a drift check's hold once gave back
         // targets whose cached attachment views later draws used, run -162812.)
-        let victims: Vec<ImageKey> = self
+        let mut victims: Vec<(u64, ImageKey)> = self
             .images
             .keys()
             .filter(|k| !self.unfilled.contains_key(k) && !self.stencil_of.values().any(|d| d == *k))
-            .filter(|k| {
+            .filter_map(|k| {
                 let v = self.view_users.get(k).and_then(|v| v.iter().map(|&(i, st, _)| last(&self.idx_flip, i, st)).max());
                 let d = self.last_drawn.get(k).copied();
-                (v.is_some() || d.is_some()) && v.unwrap_or(0).max(d.unwrap_or(0)) + keep < now
+                let at = v.unwrap_or(0).max(d.unwrap_or(0));
+                ((v.is_some() || d.is_some()) && at + keep < now).then_some((at, *k))
             })
-            .copied()
             .collect();
         if victims.is_empty() {
             return (0, 0);
         }
+        if victims.len() > max {
+            victims.select_nth_unstable_by_key(max, |v| v.0);
+            victims.truncate(max);
+        }
         let (mut n, mut bytes) = (0u64, 0u64);
-        for k in victims {
+        for (_, k) in victims {
             if let Some(b) = self.retire_one(ex, k, "unused") {
                 self.written.remove(&k);
                 self.drawn.remove(&k);

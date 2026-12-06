@@ -21,7 +21,8 @@ static PROFILE: Mutex<Option<Profile>> = Mutex::new(None);
 
 /// `DS_PROFILE_GUEST_DUMP=1` (the native line's diagnosis): from `profile reset` to `profile report`
 /// every sample in our code written raw to the run's profile-samples.txt (its thread kind, the CPU
-/// cycles it stands for and its host frames as module+offset, innermost first), to name offline.
+/// cycles it stands for, its host frames as module+offset, innermost first, and the log's clock
+/// in ms when it was taken: a window of flips is profiled by its time), to name offline.
 static DUMP: Mutex<Option<std::io::BufWriter<std::fs::File>>> = Mutex::new(None);
 
 /// Starts the sampler if `DS_PROFILE_GUEST=1`.
@@ -113,7 +114,7 @@ fn sampler() {
                     .collect();
                 use std::io::Write as _;
                 if let Some(f) = DUMP.lock().as_mut() {
-                    let _ = writeln!(f, "{}	{used}	{}", kind_of(&name), frames.join(" "));
+                    let _ = writeln!(f, "{}	{used}	{}	{:.0}", kind_of(&name), frames.join(" "), crate::log::elapsed_ms());
                 }
             }
             if inner && host.iter().any(|&a| a >= ours_lo && a < ours_hi) {

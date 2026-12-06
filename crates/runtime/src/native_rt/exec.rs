@@ -1235,6 +1235,9 @@ static MEM_PRESSURE: AtomicBool = AtomicBool::new(false);
 /// system memory's pressure alone, ~4 GB free on this PC most of the time, the turn at 1-1's load
 /// made 2,474 textures anew (8.6 GB, ~0.8 s of the executor's thread, run -210505).
 static VRAM_PRESSURE: AtomicBool = AtomicBool::new(false);
+/// The process's video memory under `room_vram_pct` of its budget (the memory thread's): the
+/// executor's images kept however long unused (`Run`'s eviction rounds).
+static VRAM_ROOMY: AtomicBool = AtomicBool::new(false);
 const PRESSURE_MEMORY_MIB: u64 = 4096;
 
 /// Set while the every-frame executor sits out frames for memory.
@@ -4457,6 +4460,13 @@ fn pressure_vram_pct() -> u64 {
     *N.get_or_init(|| std::env::var("DS_NATIVE_PRESSURE_VRAM_PCT").ok().and_then(|v| v.parse().ok()).unwrap_or(90))
 }
 
+/// `DS_NATIVE_ROOM_VRAM_PCT=<n>`: below n% of the budget video memory has room (default 75):
+/// unused images are not given back (0: given back after 300 flips as before 2026-12-06).
+fn room_vram_pct() -> u64 {
+    static N: OnceLock<u64> = OnceLock::new();
+    *N.get_or_init(|| std::env::var("DS_NATIVE_ROOM_VRAM_PCT").ok().and_then(|v| v.parse().ok()).unwrap_or(75))
+}
+
 fn evict_keep() -> Option<u64> {
     static N: OnceLock<Option<u64>> = OnceLock::new();
     *N.get_or_init(|| std::env::var("DS_NATIVE_EXEC_EVICT_KEEP").ok().and_then(|v| v.parse().ok()))
@@ -4715,8 +4725,9 @@ static EXEC_MIRROR_HELD: AtomicU64 = AtomicU64::new(0);
 /// dedicated images' count, for the memory line (`ImageArena::census`).
 static EXEC_IMG_CENSUS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 /// The executor's image slabs (`ImageArena`): bytes given out, slabs taken from the helper, made
-/// on the executor's thread, freed empty.
-static EXEC_SLABS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+/// on the executor's thread, freed empty; and the images made with fewer levels than their T#s
+/// name, the uploads and stores past their chain left out (`images::chain_levels`).
+static EXEC_SLABS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 
 /// Every frame drawn: the title's flip (plus one; 0: never) at which the walk last read or wrote
 /// each 64 KiB of the span (`Front::take`, its CP writes, fills and copies): the executor gives
@@ -4931,7 +4942,7 @@ fn memory_line_own(phys: u64, commit: u64) -> String {
     let (bl, bn, bm, bmn) = ::native::gpu::buffer_census();
     let ic = |i: usize| EXEC_IMG_CENSUS[i].load(Ordering::Relaxed);
     format!(
-        "{phys} MiB of memory and {commit} MiB of commit available; this process {private} MiB committed, {resident} MiB resident; video memory (the process) {vram}; the executor's images {} MiB (and {} MiB over main's memory; its image blocks and slabs {} MiB (the slabs' {} MiB given out; slabs made ahead {}, on its thread {}, freed empty {}), {} images in memory of their own, its imports of main's memory {} ({} MiB)), its mirror's pages {} MiB (in {} MiB of blocks; by owner: {}; bound so far by the records' V#s {} MiB, their global pointers with an extent {} MiB, without one {} MiB; records whose V#s claimed short of their range {}), its buffers {} MiB in video memory ({}) and {} MiB mapped ({}; the largest, MiB: {}), snapshots held {} MiB, queued uploads {} MiB",
+        "{phys} MiB of memory and {commit} MiB of commit available; this process {private} MiB committed, {resident} MiB resident; video memory (the process) {vram}; the executor's images {} MiB (and {} MiB over main's memory; its image blocks and slabs {} MiB (the slabs' {} MiB given out; slabs made ahead {}, on its thread {}, freed empty {}), {} images in memory of their own, {} made with fewer levels than their T#s name (their extent's chain; {} uploads past it left out), its imports of main's memory {} ({} MiB)), its mirror's pages {} MiB (in {} MiB of blocks; by owner: {}; bound so far by the records' V#s {} MiB, their global pointers with an extent {} MiB, without one {} MiB; records whose V#s claimed short of their range {}), its buffers {} MiB in video memory ({}) and {} MiB mapped ({}; the largest, MiB: {}), snapshots held {} MiB, queued uploads {} MiB",
         EXEC_IMAGE_BYTES.load(Ordering::Relaxed) >> 20,
         EXEC_SHARED_BYTES.load(Ordering::Relaxed) >> 20,
         ic(0) >> 20,
@@ -4940,6 +4951,8 @@ fn memory_line_own(phys: u64, commit: u64) -> String {
         EXEC_SLABS[2].load(Ordering::Relaxed),
         EXEC_SLABS[3].load(Ordering::Relaxed),
         ic(3),
+        EXEC_SLABS[4].load(Ordering::Relaxed),
+        EXEC_SLABS[5].load(Ordering::Relaxed),
         ic(1),
         ic(2) >> 20,
         EXEC_MIRROR_BYTES.load(Ordering::Relaxed) >> 20,
@@ -13832,14 +13845,22 @@ impl Run {
                     // executor's images only grew, ~6 GiB at the gate beside main's copies, and
                     // with the user's programs open the GPU's memory ran out.)
                     let pressed = if super::tex::on() { VRAM_PRESSURE.load(Ordering::Relaxed) } else { MEM_PRESSURE.load(Ordering::Relaxed) };
+                    // (While video memory has room, textures are not given back: the census
+                    // walk's twelve windows filled 6,282 textures, 22.7 GB, 2.6 s on the
+                    // executor's thread, 3,033 given back unused for 300 flips and filled again
+                    // on the way back. Kept, 2,272 fills, 8.5 GB, 1.1 s, the windows' hitches
+                    // 9.4 -> 6.1 s and video memory's peak 61 -> 70% of its budget, runs -023056
+                    // and -023442. Given back again, at most 256 a round, the longest unused
+                    // first, unless under pressure.)
+                    let roomy = super::tex::on() && !pressed && VRAM_ROOMY.load(Ordering::Relaxed);
                     let (every, keep) = if pressed { (15, 30) } else { (120, 300) };
                     // (`DS_NATIVE_EXEC_EVICT_KEEP=<flips>`, diagnosis: the flips an unused image is
-                    // kept, under memory pressure too.)
+                    // kept, under memory pressure and with room too.)
                     let keep = evict_keep().unwrap_or(keep);
-                    if self.flips >= self.stats.last_evict + every {
+                    if self.flips >= self.stats.last_evict + every && (!roomy || evict_keep().is_some()) {
                         self.stats.last_evict = self.flips;
                         let te = Instant::now();
-                        let (n, b) = self.img.evict_unused(&mut self.ex, keep);
+                        let (n, b) = self.img.evict_unused(&mut self.ex, keep, if pressed { usize::MAX } else { 256 });
                         tp[1] += te.elapsed();
                         self.stats.evict_rounds += 1;
                         if n > 0 && self.img.stats.evicted <= 20_000 && (self.img.stats.evicted == n || self.stats.evict_rounds % 10 == 0) {
@@ -13867,7 +13888,7 @@ impl Run {
                     EXEC_IMG_CENSUS[2].store(imp, Ordering::Relaxed);
                     EXEC_IMG_CENSUS[3].store(self.ex.images.dedicated.saturating_sub(self.ex.images.own_freed), Ordering::Relaxed);
                     let sc = self.ex.images.slab_counts;
-                    for (i, v) in [self.ex.images.slab_used(), sc[0], sc[1], sc[2]].into_iter().enumerate() {
+                    for (i, v) in [self.ex.images.slab_used(), sc[0], sc[1], sc[2], self.ex.stats.levels_clamped, self.ex.stats.past_chain].into_iter().enumerate() {
                         EXEC_SLABS[i].store(v, Ordering::Relaxed);
                     }
                     EXEC_MIRROR_BYTES.store(self.ex.mirror.pages * self.ex.mirror.page, Ordering::Relaxed);
@@ -16631,6 +16652,7 @@ fn run(rx: Receiver<Msg>) {
                 let vram_hot = budget.is_some_and(|(u, b)| b > 0 && u * 100 > b * pressure_vram_pct());
                 let hot = vram_hot || phys < PRESSURE_MEMORY_MIB;
                 VRAM_PRESSURE.store(vram_hot, Ordering::Relaxed);
+                VRAM_ROOMY.store(budget.is_some_and(|(u, b)| b > 0 && u * 100 < b * room_vram_pct()), Ordering::Relaxed);
                 // (Every change logged: on even ticks only, the level load's spells went unseen in
                 // half the boots, NATIVE-FINDINGS 2026-12-03.)
                 if hot != MEM_PRESSURE.swap(hot, Ordering::Relaxed) {

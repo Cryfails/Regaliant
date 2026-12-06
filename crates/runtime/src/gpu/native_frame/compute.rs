@@ -1074,6 +1074,8 @@ pub struct Analysed {
     pub order_matters: bool,
     /// What the program stores when it fills memory with its user data (`fillproof.rs`), or why it is not proven to.
     pub fill: Result<super::fillproof::FillShape, &'static str>,
+    /// A write of the code that no descriptor bounds (`rdna::analysis::unbounded_store`), by name.
+    pub unbounded_store: Option<&'static str>,
 }
 
 /// The consumer lane G adds to the M1 walk: one per frame replay, on the walk's thread.
@@ -1169,7 +1171,8 @@ impl SeamCompute {
             let order_matters = wave_order_can_matter(&insts);
             let image_uses = super::images::image_uses(&insts, &plan);
             let fill = super::fillproof::prove(&insts, user_sgprs as u16);
-            return Ok(Arc::new(Analysed { plan, image_uses, order_matters, fill }));
+            let unbounded_store = rdna::analysis::unbounded_store(&insts);
+            return Ok(Arc::new(Analysed { plan, image_uses, order_matters, fill, unbounded_store }));
         }
         Err(if read_any { refusal::PGM_HASH_DIFFERS } else { refusal::PGM_UNREADABLE })
     }
@@ -1763,7 +1766,8 @@ impl SeamCompute {
                 });
             }
         }
-        let mut unknown = None;
+        // A flat, scratch, global-by-VGPR or GDS write has no descriptor in the plan: nothing bounds it.
+        let mut unknown = analysed.unbounded_store;
         for s in stores {
             match s {
                 Store::Buffer(r) => cx.unrun.note(r),

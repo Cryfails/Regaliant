@@ -245,6 +245,8 @@ pub struct StageIo {
     pub sample_uses: Vec<(usize, usize, bool, u32)>,
     /// Per plan resource: the image operations the stage applies to it (`images::image_uses`).
     pub image_uses: Vec<ImageUses>,
+    /// A write of the stage's code that no descriptor bounds (`rdna::analysis::unbounded_store`), by name.
+    pub unbounded_store: Option<&'static str>,
 }
 
 impl StageIo {
@@ -283,6 +285,7 @@ impl StageIo {
                 v
             },
             image_uses: super::images::image_uses(insts, &tr.plan),
+            unbounded_store: rdna::analysis::unbounded_store(insts),
         }
     }
 }
@@ -394,6 +397,16 @@ pub struct StageMem<'a> {
     pub sub: Option<u32>,
 }
 
+/// One resource a stage's code stores to, as its plan names it: the descriptor words are still to be read (by the
+/// user data and the program's address).
+#[derive(Clone, Debug)]
+pub struct CodeStore {
+    pub kind: rdna::analysis::ResKind,
+    pub dwords: Vec<rdna::analysis::Prov>,
+    pub user: [u32; 32],
+    pub code_base: u64,
+}
+
 /// Where a draw's stages come from.
 pub trait Stages {
     /// The draw's two stages from its registers; `mem` is what the lane reads guest words and the frame's surfaces from.
@@ -401,6 +414,12 @@ pub trait Stages {
     /// The detail of the last refusal of `prepare`, when the lane keeps one.
     fn last_refusal(&self) -> Option<&'static str> {
         None
+    }
+    /// What the draw's stages write, from their code alone (no resolved descriptors, no translation): the program of
+    /// each stage is read, and a write no descriptor bounds names its cause. A stage whose code stores nothing is
+    /// absent from the answer. Used for a draw whose stages did not prepare (`note_skipped_writes`).
+    fn code_only(&mut self, _regs: &Regs, _mem: &StageMem<'_>) -> Result<Vec<CodeStore>, &'static str> {
+        Err("draw_stages_unprepared")
     }
     /// The next frame of a session starts.
     fn begin_frame(&mut self) {}
@@ -1302,6 +1321,10 @@ fn area_to_taint(a: Option<Area>) -> taint::Rect {
 /// named to the image store. A pointer store, an unbounded buffer or an image whose extent is not modelled cannot be
 /// bounded: `unknown`, with its cause.
 fn note_stage_writes(io: &StageIo, cx: &mut Ctx<'_>, unknown: &mut Option<&'static str>) {
+    // A flat, scratch, global-by-VGPR or GDS write has no descriptor in the plan: nothing bounds it.
+    if let Some(why) = io.unbounded_store {
+        unknown.get_or_insert(why);
+    }
     for (res, w) in io.written.iter().enumerate() {
         if !*w {
             continue;
@@ -1471,12 +1494,84 @@ impl DrawLane {
                     note_stage_writes(px, cx, &mut unknown);
                 }
             }
-            None => unknown = Some("draw_stages_unprepared"),
+            None => self.note_code_writes(at, c, cx, &mut unknown),
         }
         note_target_writes(c.regs, cx, &mut unknown, rect);
         // One command, one unknown: the first thing about it that cannot be bounded.
         if let Some(why) = unknown {
             cx.unrun.raise(why);
+        }
+    }
+
+    /// A skipped draw whose stages did not prepare: what its stages' code writes, from the code alone (a replay only;
+    /// the live engine runs every command). A stage with no store writes nothing. A write no descriptor bounds, a
+    /// resource that cannot be bounded (a pointer, an image table, an unbounded V#, an image whose extent is not
+    /// modelled) and a descriptor word that cannot be read raise `unknown` under their own names; a code that cannot
+    /// be read or analysed raises `draw_stages_unprepared` (or the cause `code_only` names).
+    fn note_code_writes(&mut self, at: &At, c: &CommandCtx<'_>, cx: &mut Ctx<'_>, unknown: &mut Option<&'static str>) {
+        if !cx.unrun.is_replay() {
+            *unknown = Some("draw_stages_unprepared");
+            return;
+        }
+        let stores = match self.stages.code_only(c.regs, &StageMem { arena: cx.io.arena, images: &*cx.images, sub: cx.io.arena.submission(at.queue, at.submit) }) {
+            Ok(s) => s,
+            Err(why) => {
+                *unknown = Some(why);
+                return;
+            }
+        };
+        enum Store {
+            Buffer(GuestRange),
+            Image([u32; 8]),
+        }
+        let mut found: Vec<Store> = Vec::new();
+        {
+            // Not `blanket`: an unknown writer would block every word, and the cause named here is the draw's own (the
+            // unknown only grows within a frame, so every reader is gated while it is above zero anyway). Words a
+            // skipped command may have written, or the GPU wrote, are refused by name.
+            let guest = super::guest::Guest { arena: cx.io.arena, written: &[], stale: &Default::default(), unrun: cx.unrun.book(), blanket: false, log: None, sub: cx.io.arena.submission(at.queue, at.submit), lax: None };
+            for s in &stores {
+                let mut w = [0u32; 8];
+                let mut unread: Option<&'static str> = None;
+                for (k, p) in s.dwords.iter().take(8).enumerate() {
+                    match guest.prov(p, &s.user, s.code_base) {
+                        Ok(v) => w[k] = v,
+                        Err(e) => {
+                            unread.get_or_insert(if e.verdict == super::compute::refusal::DESC_NOT_PROVEN { save_kind_name(&e.hole) } else { e.verdict });
+                        }
+                    }
+                }
+                if let Some(e) = unread {
+                    unknown.get_or_insert(e);
+                    continue;
+                }
+                match s.kind {
+                    rdna::analysis::ResKind::Buffer => {
+                        let v = crate::gpu::desc::Vsharp::decode(&w);
+                        match v.byte_size() {
+                            Some(0) => {}
+                            Some(n) => found.push(Store::Buffer(GuestRange { base: v.base, len: n })),
+                            None => { unknown.get_or_insert("stage_store_buffer_unbounded"); }
+                        }
+                    }
+                    rdna::analysis::ResKind::Image => found.push(Store::Image(w)),
+                    rdna::analysis::ResKind::Global => { unknown.get_or_insert("stage_store_pointer"); }
+                    rdna::analysis::ResKind::ImageTable => { unknown.get_or_insert("stage_store_image_table"); }
+                    rdna::analysis::ResKind::Sampler => {}
+                }
+            }
+        }
+        for s in found {
+            match s {
+                Store::Buffer(r) => cx.unrun.note(r),
+                Store::Image(w) => {
+                    cx.images.refused_write(Tsharp::decode(&w).base);
+                    match super::images::texture_write_bytes(&w) {
+                        Ok(r) => cx.unrun.note_image(r),
+                        Err(why) => { unknown.get_or_insert(why); }
+                    }
+                }
+            }
         }
     }
 

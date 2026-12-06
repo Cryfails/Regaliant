@@ -1755,6 +1755,22 @@ mod seam_consumer {
     }
 
     #[test]
+    fn a_skipped_dispatch_with_a_store_no_descriptor_bounds_raises_by_the_stores_name() {
+        // global_store_dword with SADDR NULL (the address is VGPR + offset): the plan names no resource for it.
+        let words = [0xdc70_8000, 0x007d_0100, 0xbf81_0000];
+        let mut t = rig(vec![]);
+        put(&mut t.arena.bytes, WRITER_AT, &words);
+        assert_eq!(t.dispatch(&direct_packet([4, 1, 1], 0), hash_of(&words), &regs_for(WRITER_AT, TABLE + 0x800)), Verdict::Skip(refusal::STORE_MISS));
+        assert_eq!((t.unrun.unknown, t.unrun.why.get("store_global_vaddr")), (1, Some(&1)), "{:?}", t.unrun.why);
+        // Where it must change nothing: the same skip with a buffer store (the writer) is bounded by its V#.
+        let mut t = rig(vec![]);
+        writer_over(&mut t, BUFFER, 0x40);
+        t.store.0.remove(&hash_of(&WRITER));
+        t.dispatch(&direct_packet([4, 1, 1], 0), hash_of(&WRITER), &regs_for(WRITER_AT, TABLE + 0x800));
+        assert_eq!(t.unrun.unknown, 0, "{:?}", t.unrun.why);
+    }
+
+    #[test]
     fn a_skipped_dispatch_whose_descriptors_cannot_be_read_raises_unknown_by_its_cause_and_refuses_every_read_after() {
         // The writer's table lies in a save hole: its V# is not proven, so what it would have written is not known.
         let mut t = rig(vec![(GuestRange { base: TABLE + 0x800, len: 0x10 }, "cpu_write_during_frame".into())]);

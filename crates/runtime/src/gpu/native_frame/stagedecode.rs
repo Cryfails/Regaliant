@@ -9,7 +9,7 @@
 //! name (`stage_prepare_failed`, detail `ps_input_offset`), never read as a guess.
 
 use super::compute::{self, AgcRegistry, GuestRange, Lookup, ProgramRegistry, content_hash, program_extent, refusal as cs_refusal};
-use super::draw::{Instance, StageIo, StageMem, StagePair, Stages, code_changed, instance_of_header, refusal};
+use super::draw::{CodeStore, Instance, StageIo, StageMem, StagePair, Stages, code_changed, instance_of_header, refusal};
 use super::guest::{Guest, Why};
 use super::issue::seam::{Arena, BufRef, Unrun};
 use super::regs::Regs;
@@ -1064,6 +1064,37 @@ impl Stages for NativeStages {
 
     fn set_run_all(&mut self, on: bool) {
         self.run_all = on;
+    }
+
+    fn code_only(&mut self, regs: &Regs, mem: &StageMem<'_>) -> Result<Vec<CodeStore>, &'static str> {
+        let vs_addr = program_addr(sh(regs, ES_PGM_LO), sh(regs, ES_PGM_HI));
+        let ps_addr = program_addr(sh(regs, PS_PGM_LO), sh(regs, PS_PGM_HI));
+        // The vertex stage's user data and counts as `vertex_spec` and `pixel_spec` take them.
+        let mut stages = vec![(vs_addr, user_count(sh(regs, GS_RSRC2)), NGG_USER_BASE, GS_USER_DATA)];
+        if ps_addr != 0 {
+            stages.push((ps_addr, user_count(sh(regs, PS_RSRC2)), 0, PS_USER_DATA));
+        }
+        let mut stores = Vec::new();
+        for (addr, user_sgprs, user_base, user_data) in stages {
+            let code = self.program(mem, addr).map_err(|r| r.detail)?;
+            // Code that jumps or calls through a register, or branches out of what was read, runs code not read here:
+            // what that code writes is not known.
+            if !closed_prefix(&code.insts) {
+                return Err("stage_code_leaves");
+            }
+            if let Some(why) = rdna::analysis::unbounded_store(&code.insts) {
+                return Err(why);
+            }
+            if !rdna::analysis::has_store(&code.insts) {
+                continue;
+            }
+            let planned = self.plan(&code, user_sgprs, user_base).map_err(|r| r.detail)?;
+            let user: [u32; 32] = std::array::from_fn(|i| sh(regs, user_data + i as u32));
+            for res in planned.plan.resources.iter().filter(|r| r.written) {
+                stores.push(CodeStore { kind: res.kind, dwords: res.dwords.clone(), user, code_base: addr });
+            }
+        }
+        Ok(stores)
     }
 
     fn begin_frame(&mut self) {

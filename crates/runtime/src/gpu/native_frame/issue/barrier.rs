@@ -305,6 +305,29 @@ impl VkRecorder {
         Ok(out)
     }
 
+    /// Replay test tool (`--dump-image`): copies one mip level and one array layer of an image to the CPU, `bytes` bytes,
+    /// row after row. `image_aspect` is every aspect of the image (the recorder keeps one layout per image: it takes the
+    /// image barrier), `copy_aspect` the one aspect copied. Called only after the frame's final submit, outside any
+    /// rendering instance. A volume's slice 0 is copied (extent depth 1).
+    #[allow(clippy::too_many_arguments)]
+    pub fn read_image_sub(&mut self, image: vk::Image, image_aspect: vk::ImageAspectFlags, copy_aspect: vk::ImageAspectFlags, level: u32, layer: u32, width: u32, height: u32, bytes: u64) -> Result<Vec<u8>, &'static str> {
+        self.image_use(image, image_aspect, Use::TransferSrc);
+        let (buf, ptr) = self.staging(bytes)?;
+        let cmd = self.cmd();
+        let region = vk::BufferImageCopy::default()
+            .image_subresource(vk::ImageSubresourceLayers { aspect_mask: copy_aspect, mip_level: level, base_array_layer: layer, layer_count: 1 })
+            .image_extent(vk::Extent3D { width, height, depth: 1 });
+        let c = ctx();
+        unsafe {
+            c.device.cmd_copy_image_to_buffer(cmd, image, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, buf, &[region]);
+        }
+        self.to_host();
+        self.submit_wait()?;
+        let mut out = vec![0u8; bytes as usize];
+        unsafe { std::ptr::copy_nonoverlapping(ptr, out.as_mut_ptr(), bytes as usize) };
+        Ok(out)
+    }
+
     fn to_host(&mut self) {
         let c = ctx();
         let mb = [vk::MemoryBarrier2::default()

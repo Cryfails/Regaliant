@@ -251,7 +251,7 @@ fn refused(w: Why) -> Refuse {
     } else if w.verdict == cs_refusal::DESC_UNRESOLVED {
         failed("resource_dword_unresolvable")
     } else {
-        failed("pgm_or_descriptor_unreadable")
+        failed(w.verdict)
     }
 }
 

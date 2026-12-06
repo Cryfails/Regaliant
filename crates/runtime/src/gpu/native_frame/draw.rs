@@ -694,7 +694,7 @@ pub(in crate::gpu) fn state_of(regs: &Regs, t: &Targets, facts: &DsFacts, sel: C
     let dctl = ctx(regs, 0x28800);
     let restart = ds::restart(ctx(regs, 0x28A94), topology, indexed)?;
     let stencil = ds::stencil(dctl, ctx(regs, 0x2842C), facts.refm, facts.refm_bf, facts.s_test, facts.z_test)?;
-    let (bias_on, bias) = ds::depth_bias(regs, mode, false, t.depth.map(|d| d.format))?;
+    let (bias_on, bias, _) = ds::depth_bias(regs, mode, false, t.depth.map(|d| d.format))?;
     let raster = RasterFacts {
         cull: match (mode & 1 != 0, mode & 2 != 0) {
             (false, false) => vk::CullModeFlags::NONE,
@@ -1933,6 +1933,10 @@ impl DrawLane {
                 // The clip volume Vulkan holds only approximately (`drawstate::clip_volume`): drawn, with the named hole.
                 if super::drawstate::clip_approximated(targets::ctx(regs, 0x28810)) {
                     notes.push(super::drawstate::refusal::CLIP_PLANES_DIFFER);
+                }
+                // The depth bias of the two faces, when Vulkan's one state is the front face's (`drawstate::depth_bias`).
+                if super::drawstate::depth_bias(regs, targets::ctx(regs, 0x28814), false, tgt.depth.map(|d| d.format)).is_ok_and(|b| b.2) {
+                    notes.push(super::drawstate::refusal::DEPTH_BIAS_FACES);
                 }
                 Ok(Drawn { area: if notes.is_empty() { None } else { area_of(regs, &tgt, &facts, sel, indexed) }, notes })
             }

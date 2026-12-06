@@ -23,7 +23,7 @@ pub mod refusal {
     /// Vulkan has one reference per face.
     pub const STENCIL_REFERENCE_DIFFERS: &str = "stencil_reference_differs";
     /// Depth bias on one rasterized face and not the other, or with other scale and offset words: Vulkan has one depth
-    /// bias state for both faces.
+    /// bias state for both faces (the draw is recorded with the front face's, and this named hole).
     pub const DEPTH_BIAS_FACES: &str = "depth_bias_faces_differ";
     /// Depth bias with a PA_SU_POLY_OFFSET_DB_FMT_CNTL that is not the one RADV writes for the bound depth format.
     pub const DEPTH_BIAS_FORMAT: &str = "depth_bias_format_unproven";
@@ -247,37 +247,38 @@ pub fn polygon_mode(mode: u32, rect: bool) -> Result<vk::PolygonMode, &'static s
 // Depth bias
 // ---------------------------------------------------------------------------------------------
 
-/// The depth bias state: (enabled, [constant factor, clamp, slope factor] as f32 bits).
+/// The depth bias state: (enabled, [constant factor, clamp, slope factor] as f32 bits, approximated).
 ///
 /// PA_SU_SC_MODE_CNTL POLY_OFFSET_FRONT_ENABLE (bit 11) and POLY_OFFSET_BACK_ENABLE (bit 12) are one Vulkan `depthBiasEnable`
 /// (RADV writes both from it, `radv_emit_raster_state`), and PA_SU_POLY_OFFSET_{FRONT,BACK}_SCALE and _OFFSET one slope and
 /// constant factor (`radv_emit_depth_bias_state` writes the same words to both faces, and the scale as slope * 16). The
-/// faces that rasterize (`visible_faces`) must agree on the enable and on the words. The offset's unit is set by
+/// faces that rasterize (`visible_faces`) are the ones the state must be right for: a culled face has no pixels. When the
+/// faces that rasterize disagree on the enable or on the words, Vulkan has no state for both: the front face's is taken (the
+/// project's host mapping, which the old core made the same way) and the third value is true, so that the draw is recorded
+/// with the named hole `depth_bias_faces_differ` (the exact form is one draw for each face, which changes the order of the
+/// pixels). The offset's unit is set by
 /// PA_SU_POLY_OFFSET_DB_FMT_CNTL (NEG_NUM_DB_BITS bits 0..7, DB_IS_FLOAT_FMT bit 8): RADV writes -16 (not float) for a D16
 /// depth format and -23 (float) for a D32 float one, which is Vulkan's least representable value (`radv_emit_depth_bias_state`);
 /// any other word for the bound format is a unit this state does not express and is refused. A draw with no depth
 /// attachment has nothing to bias.
-pub fn depth_bias(regs: &Regs, mode: u32, rect: bool, depth: Option<vk::Format>) -> Result<(bool, Option<[u32; 3]>), &'static str> {
+pub fn depth_bias(regs: &Regs, mode: u32, rect: bool, depth: Option<vk::Format>) -> Result<(bool, Option<[u32; 3]>, bool), &'static str> {
     let (front, back) = visible_faces(mode, rect);
     let en = |bit: u32| mode & (1 << bit) != 0;
-    let faces: [Option<(bool, u32)>; 2] = [front.then_some((en(11), 0)), back.then_some((en(12), 1))];
-    let mut enabled: Option<bool> = None;
-    for (e, _) in faces.iter().flatten() {
-        match enabled {
-            Some(prev) if prev != *e => return Err(refusal::DEPTH_BIAS_FACES),
-            _ => enabled = Some(*e),
-        }
-    }
-    if enabled != Some(true) {
-        return Ok((false, None));
-    }
     let [clamp, front_scale, front_offset, back_scale, back_offset] = [0x28B7C, 0x28B80, 0x28B84, 0x28B88, 0x28B8C].map(|a| ctx(regs, a));
-    let (scale, offset) = match (front, back) {
-        (true, true) if (front_scale, front_offset) != (back_scale, back_offset) => return Err(refusal::DEPTH_BIAS_FACES),
-        (true, _) => (front_scale, front_offset),
-        _ => (back_scale, back_offset),
+    // The face the state is taken from, and whether the other rasterized face has the same state.
+    let (enabled, scale, offset, approx) = match (front, back) {
+        (false, false) => return Ok((false, None, false)),
+        (true, false) => (en(11), front_scale, front_offset, false),
+        (false, true) => (en(12), back_scale, back_offset, false),
+        (true, true) => {
+            let same = en(11) == en(12) && (!en(11) || (front_scale, front_offset) == (back_scale, back_offset));
+            (en(11), front_scale, front_offset, !same)
+        }
     };
-    let Some(format) = depth else { return Ok((false, None)) };
+    if !enabled {
+        return Ok((false, None, approx));
+    }
+    let Some(format) = depth else { return Ok((false, None, approx)) };
     let fmt_cntl = ctx(regs, 0x28B78);
     let (neg_bits, float) = ((fmt_cntl & 0xFF) as u8 as i8, (fmt_cntl >> 8) & 1 != 0);
     let want = match format {
@@ -288,7 +289,7 @@ pub fn depth_bias(regs: &Regs, mode: u32, rect: bool, depth: Option<vk::Format>)
     if (neg_bits, float) != want || fmt_cntl >> 9 != 0 {
         return Err(refusal::DEPTH_BIAS_FORMAT);
     }
-    Ok((true, Some([offset, clamp, (f32::from_bits(scale) / 16.0).to_bits()])))
+    Ok((true, Some([offset, clamp, (f32::from_bits(scale) / 16.0).to_bits()]), approx))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -733,9 +734,9 @@ mod tests {
         let on = 3 << 11;
         let r = bias_regs(f32_units);
         // Off: nothing.
-        assert_eq!(depth_bias(&r, 0, false, d32), Ok((false, None)));
+        assert_eq!(depth_bias(&r, 0, false, d32), Ok((false, None, false)));
         // On for both faces with the same words, D32 float units: offset, clamp, slope = scale / 16.
-        assert_eq!(depth_bias(&r, on, false, d32), Ok((true, Some([3f32.to_bits(), 0, 2f32.to_bits()]))));
+        assert_eq!(depth_bias(&r, on, false, d32), Ok((true, Some([3f32.to_bits(), 0, 2f32.to_bits()]), false)));
         // D16 wants -16 and not float.
         assert_eq!(depth_bias(&r, on, false, d16), Err(refusal::DEPTH_BIAS_FORMAT));
         assert_eq!(depth_bias(&bias_regs(0xF0), on, false, d16).map(|b| b.0), Ok(true));
@@ -744,17 +745,18 @@ mod tests {
         assert_eq!(depth_bias(&bias_regs(0xE9), on, false, d32), Err(refusal::DEPTH_BIAS_FORMAT));
         assert_eq!(depth_bias(&bias_regs(f32_units | (1 << 9)), on, false, d32), Err(refusal::DEPTH_BIAS_FORMAT));
         // No depth attachment: nothing to bias.
-        assert_eq!(depth_bias(&bias_regs(0), on, false, None), Ok((false, None)));
-        // One face on, the other off: refused, unless the off face is culled.
-        assert_eq!(depth_bias(&r, 1 << 11, false, d32), Err(refusal::DEPTH_BIAS_FACES));
-        assert!(depth_bias(&r, (1 << 11) | 2, false, d32).unwrap().0, "the back face is culled");
-        assert!(!depth_bias(&r, (1 << 11) | 1, false, d32).unwrap().0, "the front face is culled and the back is off");
-        // Different words on the faces: refused, unless one is culled.
+        assert_eq!(depth_bias(&bias_regs(0), on, false, None), Ok((false, None, false)));
+        // One face on, the other off: the front's state, approximate, unless the other face is culled.
+        assert_eq!(depth_bias(&r, 1 << 11, false, d32).map(|b| (b.0, b.2)), Ok((true, true)));
+        assert_eq!(depth_bias(&r, 1 << 12, false, d32).map(|b| (b.0, b.2)), Ok((false, true)));
+        assert_eq!(depth_bias(&r, (1 << 11) | 2, false, d32).map(|b| (b.0, b.2)), Ok((true, false)), "the back face is culled");
+        assert_eq!(depth_bias(&r, (1 << 11) | 1, false, d32).map(|b| (b.0, b.2)), Ok((false, false)), "the front face is culled and the back is off");
+        // Different words on the faces: approximate, unless one is culled (then the one that rasterizes decides).
         let mut other = bias_regs(f32_units);
         set(&mut other, 0x28B8C, 4f32.to_bits());
-        assert_eq!(depth_bias(&other, on, false, d32), Err(refusal::DEPTH_BIAS_FACES));
-        assert_eq!(depth_bias(&other, on | 2, false, d32).map(|b| b.1.map(|v| v[0])), Ok(Some(3f32.to_bits())));
-        assert_eq!(depth_bias(&other, on | 1, false, d32).map(|b| b.1.map(|v| v[0])), Ok(Some(4f32.to_bits())));
+        assert_eq!(depth_bias(&other, on, false, d32).map(|b| (b.1.map(|v| v[0]), b.2)), Ok((Some(3f32.to_bits()), true)));
+        assert_eq!(depth_bias(&other, on | 2, false, d32).map(|b| (b.1.map(|v| v[0]), b.2)), Ok((Some(3f32.to_bits()), false)));
+        assert_eq!(depth_bias(&other, on | 1, false, d32).map(|b| (b.1.map(|v| v[0]), b.2)), Ok((Some(4f32.to_bits()), false)));
     }
 
     fn console(xs: f32, ys: f32, zs: f32, zo: f32) -> [u32; 6] {

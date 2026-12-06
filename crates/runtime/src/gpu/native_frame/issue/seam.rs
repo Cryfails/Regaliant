@@ -671,6 +671,30 @@ impl ImageUses {
     }
 }
 
+/// What `--dump-image` asks of the image store about one (level, layer) of the image built at a guest base.
+#[derive(Clone, Debug)]
+pub struct DumpFacts {
+    pub image: vk::Image,
+    pub format: vk::Format,
+    /// Every aspect of the image.
+    pub aspect: vk::ImageAspectFlags,
+    /// Size of level 0, mip levels and array layers the image was built with; a volume's depth (0: not a volume).
+    pub width: u32,
+    pub height: u32,
+    pub levels: u32,
+    pub layers: u32,
+    pub volume_depth: u32,
+    /// The level and layer are proven: None; else the refusal name a reader is met by, and whether a refused or skipped
+    /// writer is the reason (`ImageStore::unproven_contents_why`).
+    pub unproven: Option<(&'static str, bool)>,
+    /// The commands (`At::seq`; `Unrun::NO_CMD` for none) whose recorded work wrote the level and layer this frame.
+    pub writers: Vec<u64>,
+    /// A refused or skipped writer of the level and layer is not followed by a recorded write.
+    pub refused_writer: bool,
+    /// The frame-start holes the image was built with and has not named yet.
+    pub start_holes: Vec<String>,
+}
+
 /// Lane D: surfaces from saved memory and registers. A surface is created at its first use and found again by its
 /// guest base, so a texture read after a target or a compute write in this frame is the same image. Contents of
 /// a surface read before anything in the frame wrote it: detiled from the arena through `detile.rs` when the save
@@ -794,6 +818,17 @@ pub trait ImageStore {
     /// skipped (a cascade: it goes away when that command runs) and not because of the save. Report only.
     fn unproven_contents_why(&self, base: u64, lo: u32, hi: u32, layers: (u32, u32)) -> Option<(&'static str, u32, bool)> {
         self.unproven_contents(base, lo, hi, layers).map(|(n, l)| (n, l, false))
+    }
+    /// Replay test tool (`--dump-image`): the command (`At::seq`, `Unrun::NO_CMD` for none) the walk is at, so the store
+    /// can name which commands wrote a level. Nothing by default.
+    fn set_command(&mut self, seq: u64) {
+        let _ = seq;
+    }
+    /// Replay test tool (`--dump-image`): what the store built at the guest `base` and what its ledger says of `level`
+    /// and `layer`. None: the store never built an image at `base`. None by default.
+    fn dump_facts(&self, base: u64, level: u32, layer: u32) -> Option<DumpFacts> {
+        let _ = (base, level, layer);
+        None
     }
     /// The frame-start holes of the target at `base` that are not named yet: its contents at the start of the frame, as
     /// far as the save does not prove them (unproven contents, DCC, depth, HTILE, stencil), each with the surface's

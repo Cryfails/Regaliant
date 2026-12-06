@@ -966,7 +966,13 @@ struct Guest<'a> {
     /// Whether an unknown writer counts (a dispatch about to run: yes; naming what a skipped one would have written:
     /// no, so that its own cause shows and one unknown does not make every later one).
     blanket: bool,
+    /// The save tool's number of the submission the dispatch is in (`Arena::submission`), for the page versions the save
+    /// holds of a page the CPU rewrote between reads. None: the save gives no numbering.
+    sub: Option<u32>,
 }
+
+/// The save hole kind whose pages the save holds versions of (`cpuv-<i>.bin`).
+const REWROTE_KIND: &str = "cpu_rewrote_between_reads";
 
 fn overlaps(a: GuestRange, b: GuestRange) -> bool {
     a.base < b.base + b.len && b.base < a.base + a.len
@@ -999,6 +1005,14 @@ impl Guest<'_> {
         // A word a dispatch wrote and the walk read back is the device's, whatever the save says of the frame start.
         if !covered(self.written, r) {
             if let Some(kind) = self.arena.save_hole(r) {
+                // A page the CPU rewrote between reads: the save holds the version each submission sees. The word is
+                // that version's when no other hole names it (the kind is checked besides this one: any other one stays
+                // a refusal) and the save holds a version of the page for this submission.
+                if kind == REWROTE_KIND && self.arena.save_hole_besides(r, REWROTE_KIND).is_none() {
+                    if let Some(w) = self.sub.and_then(|s| self.arena.cpu_word(s, addr)) {
+                        return Ok(w);
+                    }
+                }
                 return Err(Why::named(refusal::DESC_NOT_PROVEN, kind, addr));
             }
         }
@@ -1276,7 +1290,7 @@ impl SeamCompute {
     /// The resource specs the dispatch's own descriptors give, by the plan's resource index (`DispatchSpecs`): the rule
     /// the loop in `run` checks each Buffer and Image against the stored program's. Reads descriptor words only; records
     /// nothing. The user data is the dispatch's own, its user-SGPR count from the dispatch's own RSRC2.
-    fn dispatch_specs(&mut self, arena: &dyn Arena, unrun: &Unrun, regs: &Regs, program: u64) -> Result<Vec<Option<ResSpec>>, Why> {
+    fn dispatch_specs(&mut self, arena: &dyn Arena, unrun: &Unrun, at: &At, regs: &Regs, program: u64) -> Result<Vec<Option<ResSpec>>, Why> {
         let user_sgprs = (regs.get(Space::Sh, REG_RSRC2) >> 1) & 0x1F;
         if user_sgprs > MAX_USER_SGPRS {
             return Err(Why::new(refusal::USER_SGPR_OVER_16));
@@ -1285,7 +1299,7 @@ impl SeamCompute {
         let analysed = self.plan(arena, program, code_base, user_sgprs)?;
         let plan = &analysed.plan;
         let user: Vec<u32> = (0..user_sgprs).map(|i| regs.get(Space::Sh, REG_USER_DATA + i)).collect();
-        let guest = Guest { arena, written: &self.written, stale: &self.stale, unrun, blanket: true };
+        let guest = Guest { arena, written: &self.written, stale: &self.stale, unrun, blanket: true, sub: arena.submission(at.queue, at.submit) };
         plan.resources.iter().map(|res| {
             if !matches!(res.kind, ResKind::Buffer | ResKind::Image) {
                 return Ok(None);
@@ -1318,7 +1332,7 @@ impl SeamCompute {
         let (prog, specs) = match cx.shaders.compute(&id) {
             Ok(p) => (p, None),
             Err(refusal::STORE_SPEC_AMBIGUOUS) => {
-                let specs = self.dispatch_specs(cx.io.arena, &*cx.unrun, regs, program)?;
+                let specs = self.dispatch_specs(cx.io.arena, &*cx.unrun, at, regs, program)?;
                 (cx.shaders.compute_for(&id, &specs).map_err(|n| missed(cx, n))?, Some(specs))
             }
             Err(n) => return Err(missed(cx, n)),
@@ -1367,7 +1381,7 @@ impl SeamCompute {
                     return Err(Why { detail: Some(cx.unrun.unknown.min(u64::from(u32::MAX)) as u32), ..Why::at(refusal::INDIRECT_ARGS_UNRUN_WRITER, r.base) });
                 }
                 if thread_dims || start != [0, 0, 0] {
-                    let g = Guest { arena: cx.io.arena, written: &self.written, stale: &self.stale, unrun: &*cx.unrun, blanket: true };
+                    let g = Guest { arena: cx.io.arena, written: &self.written, stale: &self.stale, unrun: &*cx.unrun, blanket: true, sub: cx.io.arena.submission(at.queue, at.submit) };
                     [g.word(r.base)?, g.word(r.base + 4)?, g.word(r.base + 8)?]
                 } else {
                     args = Some(BufRef { len: 12, ..buf });
@@ -1422,7 +1436,7 @@ impl SeamCompute {
             return Err(Why::new(refusal::SGPR_BLOCK_TOO_LARGE));
         }
         let user: Vec<u32> = (0..user_sgprs).map(|i| regs.get(Space::Sh, REG_USER_DATA + i)).collect();
-        let guest = Guest { arena: cx.io.arena, written: &self.written, stale: &self.stale, unrun: &*cx.unrun, blanket: true };
+        let guest = Guest { arena: cx.io.arena, written: &self.written, stale: &self.stale, unrun: &*cx.unrun, blanket: true, sub: cx.io.arena.submission(at.queue, at.submit) };
 
         // The SGPR block: user data, scalar loads the CPU resolves, resource info, the program's address.
         let mut block = vec![0u32; (block_dwords as usize).next_multiple_of(4).max(tr::SGPR_DATA_USER as usize)];
@@ -1630,7 +1644,7 @@ impl SeamCompute {
     /// `addr` is what the dispatch runs). A buffer is its V# range, an image its T# extent (and is named to the image
     /// store); what cannot be bounded (a pointer store, an unbounded V#, a descriptor that cannot be read, a code
     /// that does not analyse, an image whose extent is not modelled) raises `unknown`, with its cause.
-    fn note_writes(&mut self, addr: u64, program: u64, regs: &Regs, cx: &mut Ctx<'_>) {
+    fn note_writes(&mut self, at: &At, addr: u64, program: u64, regs: &Regs, cx: &mut Ctx<'_>) {
         let user_sgprs = (regs.get(Space::Sh, REG_RSRC2) >> 1) & 0x1F;
         if user_sgprs > MAX_USER_SGPRS {
             return cx.unrun.raise("dispatch_user_sgprs");
@@ -1648,7 +1662,7 @@ impl SeamCompute {
         }
         let mut stores: Vec<Store> = Vec::new();
         {
-            let guest = Guest { arena: cx.io.arena, written: &self.written, stale: &self.stale, unrun: &*cx.unrun, blanket: false };
+            let guest = Guest { arena: cx.io.arena, written: &self.written, stale: &self.stale, unrun: &*cx.unrun, blanket: false, sub: cx.io.arena.submission(at.queue, at.submit) };
             for res in plan.resources.iter().filter(|r| r.written) {
                 let mut w = [0u32; 8];
                 let mut unread: Option<&'static str> = None;
@@ -1730,7 +1744,7 @@ impl DispatchConsumer for SeamCompute {
                 }
                 cx.io.holes.hole(Hole { name: why.hole.clone(), addr: why.addr.unwrap_or(at.packet), at: Some(*at), area: None });
                 // Nothing of it was recorded: what it would have written goes on the walk's book.
-                self.note_writes(program_address(regs), program, regs, cx);
+                self.note_writes(at, program_address(regs), program, regs, cx);
                 why.verdict()
             }
         }
@@ -1740,8 +1754,8 @@ impl DispatchConsumer for SeamCompute {
         std::mem::take(&mut self.wants)
     }
 
-    fn skipped_before(&mut self, _at: &At, addr: u64, regs: &Regs, _why: &'static str, cx: &mut Ctx<'_>) {
-        self.note_writes(addr, 0, regs, cx);
+    fn skipped_before(&mut self, at: &At, addr: u64, regs: &Regs, _why: &'static str, cx: &mut Ctx<'_>) {
+        self.note_writes(at, addr, 0, regs, cx);
     }
 
     /// Reads the frame's watchdog slots back once. A slot whose first dword is not 0 holds a stopped loop: the

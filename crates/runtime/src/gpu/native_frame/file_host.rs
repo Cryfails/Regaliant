@@ -76,6 +76,9 @@ pub struct Meta {
     pub display: Vec<Option<Display>>,
     /// Per frame: the holes the save tool named (`hole.<i>.<k>=<name> <address hex>`), carried to the replay's text.
     pub holes: Vec<Vec<(String, u64)>>,
+    /// Per frame: the count of page versions `cpuv-<i>.bin` holds (`frame.<i>.cpuv=cpuv-<i>.bin versions=<n>`); `None`: the
+    /// save has no such file for the frame.
+    pub cpuv: Vec<Option<u64>>,
 }
 
 fn parse_num(s: &str) -> Option<u64> {
@@ -111,6 +114,7 @@ impl Meta {
         let mut flip = Vec::new();
         let mut display = Vec::new();
         let mut holes = Vec::new();
+        let mut cpuv = Vec::new();
         for i in 0..frames {
             let f = get(&format!("frame.{i}.flip"))?;
             flip.push(parse_num(f).ok_or_else(|| format!("meta.txt: frame.{i}.flip={f:?} is not a number"))?);
@@ -132,6 +136,13 @@ impl Meta {
                     }));
                 }
             }
+            cpuv.push(match kv.get(format!("frame.{i}.cpuv").as_str()).copied() {
+                None => None,
+                Some(v) => {
+                    let n = v.split_whitespace().find_map(|t| t.strip_prefix("versions=")).and_then(|n| n.parse().ok());
+                    Some(n.ok_or_else(|| format!("meta.txt: frame.{i}.cpuv={v:?} is not cpuv-<i>.bin versions=<count>"))?)
+                }
+            });
             let mut hs = Vec::new();
             for k in 0.. {
                 let Some(v) = kv.get(format!("hole.{i}.{k}").as_str()) else { break };
@@ -140,7 +151,7 @@ impl Meta {
             }
             holes.push(hs);
         }
-        Ok(Meta { format: format.to_string(), screen: get("screen")?.to_string(), exe: get("exe")?.to_string(), frames, flip, display, holes })
+        Ok(Meta { format: format.to_string(), screen: get("screen")?.to_string(), exe: get("exe")?.to_string(), frames, flip, display, holes, cpuv })
     }
 }
 
@@ -206,6 +217,21 @@ impl Save {
             return Ok(None);
         }
         super::savefmt::read_regs(&self.dir, i).map(Some)
+    }
+
+    /// The page versions of frame `i` (`cpuv-<i>.bin`): None for a save with no such file for the frame. A file the meta
+    /// names that is missing or does not decode is an error, never an empty list.
+    pub fn cpu_versions(&self, i: usize) -> Result<Option<Vec<super::savefmt::CpuVer>>, String> {
+        match self.meta.cpuv.get(i) {
+            Some(Some(n)) => {
+                let v = super::savefmt::read_cpuv(&self.dir, i)?;
+                if v.len() as u64 != *n {
+                    return Err(format!("cpuv-{i}.bin holds {} versions, meta.txt says {n}", v.len()));
+                }
+                Ok(Some(v))
+            }
+            _ => Ok(None),
+        }
     }
 
     /// The command trace of frame `i` (`cmd-<i>.nftrace`).

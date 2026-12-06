@@ -18,6 +18,11 @@
 //!   submission interval, the tail and the take after the frame was written), little-endian u64 page addresses. `meta.txt`
 //!   names it: `frame.<i>.cpuw=cpuw-<i>.pages pages=<count> failed_takes=<count>`. A page not listed was not written by
 //!   the CPU in that window, unless a take failed (`failed_takes` > 0: the list is then incomplete and says so).
+//! - `cpuv-<i>.bin` (optional): the versions of the pages the save names `cpu_rewrote_between_reads` that the replay can
+//!   prove: the raw deflate (`miniz_oxide`) of records {page u64, first_sub u32, last_sub u32, bytes [u8; 4096]} sorted by
+//!   (page, first_sub). A record says: submissions `first_sub..=last_sub` of the frame (the walk's submission numbers, in
+//!   the order of the `START` records of `cmd-<i>.nftrace`) see the page with these bytes. `meta.txt` names it:
+//!   `frame.<i>.cpuv=cpuv-<i>.bin versions=<count>`. No line: no versions were saved and the frame replays as before.
 //! - `regs-<i>.bin` (NFSAVE2): each queue's register state at the frame's start (`RegSeed`, `encode_regs`).
 //! - `picture-<i>.png`: the old core's presented picture of frame i.
 //!
@@ -159,6 +164,69 @@ pub fn read_cpuw_pages(dir: &Path, i: usize) -> Result<Vec<u64>, String> {
         return Err(format!("{} is truncated", path.display()));
     }
     Ok(raw.chunks_exact(8).map(|c| u64::from_le_bytes(c.try_into().unwrap())).collect())
+}
+
+/// One version of a CPU-written page: submissions `first_sub..=last_sub` see `bytes` there (`cpuv-<i>.bin`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CpuVer {
+    pub page: u64,
+    pub first_sub: u32,
+    pub last_sub: u32,
+    /// Exactly `CPUV_PAGE` bytes.
+    pub bytes: Vec<u8>,
+}
+
+/// The page size of `cpuv-<i>.bin`.
+pub const CPUV_PAGE: usize = 4096;
+/// One record of `cpuv-<i>.bin` before deflate.
+const CPUV_REC: usize = 16 + CPUV_PAGE;
+
+/// Encodes versions (sorted by page and first submission) as the raw deflate of their records.
+pub fn encode_cpuv(vers: &[CpuVer]) -> Vec<u8> {
+    let mut raw = Vec::with_capacity(vers.len() * CPUV_REC);
+    for v in vers {
+        raw.extend_from_slice(&v.page.to_le_bytes());
+        raw.extend_from_slice(&v.first_sub.to_le_bytes());
+        raw.extend_from_slice(&v.last_sub.to_le_bytes());
+        raw.extend_from_slice(&v.bytes);
+    }
+    miniz_oxide::deflate::compress_to_vec(&raw, 3)
+}
+
+/// Decodes `cpuv-<i>.bin`. A cut, unsorted or empty-range record is refused, never read as something else.
+pub fn decode_cpuv(z: &[u8]) -> Result<Vec<CpuVer>, String> {
+    let raw = miniz_oxide::inflate::decompress_to_vec(z).map_err(|e| format!("inflate: {e:?}"))?;
+    if raw.len() % CPUV_REC != 0 {
+        return Err("cpuv file is truncated".into());
+    }
+    let mut out: Vec<CpuVer> = Vec::with_capacity(raw.len() / CPUV_REC);
+    for c in raw.chunks_exact(CPUV_REC) {
+        let v = CpuVer {
+            page: u64::from_le_bytes(c[0..8].try_into().unwrap()),
+            first_sub: u32::from_le_bytes(c[8..12].try_into().unwrap()),
+            last_sub: u32::from_le_bytes(c[12..16].try_into().unwrap()),
+            bytes: c[16..].to_vec(),
+        };
+        if v.first_sub > v.last_sub {
+            return Err(format!("cpuv file: page {:x} has the range {}..={}", v.page, v.first_sub, v.last_sub));
+        }
+        if out.last().is_some_and(|p| (p.page, p.first_sub) >= (v.page, v.first_sub)) {
+            return Err("cpuv file: records are not sorted by (page, first submission)".into());
+        }
+        out.push(v);
+    }
+    Ok(out)
+}
+
+/// Writes `cpuv-<i>.bin`.
+pub fn write_cpuv(dir: &Path, i: usize, vers: &[CpuVer]) -> std::io::Result<()> {
+    std::fs::write(dir.join(format!("cpuv-{i}.bin")), encode_cpuv(vers))
+}
+
+/// Reads `cpuv-<i>.bin`.
+pub fn read_cpuv(dir: &Path, i: usize) -> Result<Vec<CpuVer>, String> {
+    let path = dir.join(format!("cpuv-{i}.bin"));
+    decode_cpuv(&std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?).map_err(|e| format!("{}: {e}", path.display()))
 }
 
 /// Writes `frame-<i>.blocks`.
@@ -324,6 +392,8 @@ pub struct FrameMeta {
     pub holes: Vec<(String, u64)>,
     /// The CPU-written page list written beside the frame (`cpuw-<i>.pages`): (pages listed, takes that failed).
     pub cpuw: Option<(u64, u32)>,
+    /// The page versions written beside the frame (`cpuv-<i>.bin`): the count of records. None: no file.
+    pub cpuv: Option<u64>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -343,6 +413,10 @@ impl Meta {
             }
             if let Some((pages, failed)) = f.cpuw {
                 s.push_str(&format!("frame.{i}.cpuw=cpuw-{i}.pages pages={pages} failed_takes={failed}\n"));
+            }
+            if let Some(n) = f.cpuv {
+                s.push_str(&format!("frame.{i}.cpuv=cpuv-{i}.bin versions={n}
+"));
             }
             for (k, (name, a)) in f.holes.iter().enumerate() {
                 s.push_str(&format!("hole.{i}.{k}={name} {a:x}\n"));
@@ -416,6 +490,14 @@ impl SaveReader {
         }
     }
 
+    /// Frame i's page versions (`cpuv-<i>.bin`): None for a save with no `cpuv` line for the frame.
+    pub fn cpu_versions(&self, i: usize) -> Result<Option<Vec<CpuVer>>, String> {
+        match self.meta.get(&format!("frame.{i}.cpuv")) {
+            None => Ok(None),
+            Some(_) => read_cpuv(&self.dir, i).map(Some),
+        }
+    }
+
     /// Frame i's registers: None for an NFSAVE1 save.
     pub fn regs(&self, i: usize) -> Result<Option<Vec<(u32, RegSeed)>>, String> {
         if self.meta.get("format").map(String::as_str) == Some(FORMAT_V1) {
@@ -454,7 +536,7 @@ mod tests {
         let hb = s.add(0x20_0000, &b).unwrap();
         s.flush().unwrap();
         write_frame_blocks(&dir, 0, &[(0x10_0000, ha), (0x20_0000, hb)]).unwrap();
-        Meta { screen: "title".into(), exe: "dsport.exe".into(), frames: vec![FrameMeta { flip: 7, display: Some((1920, 1080, 0, 0x4_1000_0000)), holes: vec![("target_contents".into(), 0x4_1000_0000)], cpuw: None }] }.write(&dir).unwrap();
+        Meta { screen: "title".into(), exe: "dsport.exe".into(), frames: vec![FrameMeta { flip: 7, display: Some((1920, 1080, 0, 0x4_1000_0000)), holes: vec![("target_contents".into(), 0x4_1000_0000)], cpuw: None, cpuv: None }] }.write(&dir).unwrap();
         let r = SaveReader::open(&dir).unwrap();
         assert_eq!(r.frames(), 1);
         assert_eq!(r.meta["screen"], "title");
@@ -464,6 +546,9 @@ mod tests {
         // A frame with no page list says nothing about one: the meta text has no cpuw line and no list is read.
         assert!(!std::fs::read_to_string(dir.join("meta.txt")).unwrap().contains("cpuw"));
         assert_eq!(r.cpuw_pages(0).unwrap(), None);
+        // The same for the page versions: no `cpuv` line reads as None, and the text names nothing.
+        assert!(!std::fs::read_to_string(dir.join("meta.txt")).unwrap().contains("cpuv"));
+        assert_eq!(r.cpu_versions(0).unwrap(), None);
         let list = r.frame_blocks(0).unwrap();
         assert_eq!(list, vec![(0x10_0000, ha), (0x20_0000, hb)]);
         assert_eq!(r.block(0x10_0000, ha).unwrap(), a);
@@ -489,10 +574,59 @@ mod tests {
         std::fs::write(dir.join("cpuw-1.pages"), raw).unwrap();
         assert!(read_cpuw_pages(&dir, 1).is_err());
         // The meta line names the file, its count and the failed takes.
-        let f = |c| FrameMeta { flip: 1, display: None, holes: vec![], cpuw: c };
+        let f = |c| FrameMeta { flip: 1, display: None, holes: vec![], cpuw: c, cpuv: None };
         let text = Meta { screen: "s".into(), exe: "e".into(), frames: vec![f(Some((3, 0))), f(None)] }.render();
         assert!(text.contains("frame.0.cpuw=cpuw-0.pages pages=3 failed_takes=0\n"), "{text}");
         assert!(!text.contains("frame.1.cpuw"), "{text}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_page_versions_round_trip() {
+        let dir = scratch("cpuv");
+        std::fs::create_dir_all(&dir).unwrap();
+        let page = |seed: u8| -> Vec<u8> { block(seed, CPUV_PAGE) };
+        let vers = vec![
+            CpuVer { page: 0x4_0000_1000, first_sub: 0, last_sub: 0, bytes: page(1) },
+            CpuVer { page: 0x4_0000_1000, first_sub: 1, last_sub: u32::MAX, bytes: page(2) },
+            CpuVer { page: 0x4_0000_5000, first_sub: 3, last_sub: 4, bytes: page(3) },
+        ];
+        write_cpuv(&dir, 2, &vers).unwrap();
+        assert_eq!(read_cpuv(&dir, 2).unwrap(), vers);
+        write_cpuv(&dir, 3, &[]).unwrap();
+        assert_eq!(read_cpuv(&dir, 3).unwrap(), Vec::<CpuVer>::new());
+        // The meta line names the file and its count; a frame with none says nothing.
+        let f = |c| FrameMeta { flip: 1, display: None, holes: vec![], cpuw: None, cpuv: c };
+        let text = Meta { screen: "s".into(), exe: "e".into(), frames: vec![f(Some(3)), f(None)] }.render();
+        assert!(text.contains("frame.0.cpuv=cpuv-0.bin versions=3
+"), "{text}");
+        assert!(!text.contains("frame.1.cpuv"), "{text}");
+        // The reader follows the line.
+        std::fs::write(dir.join("meta.txt"), "format=NFSAVE2
+screen=s
+exe=e
+frames=1
+frame.0.flip=1
+").unwrap();
+        std::fs::write(dir.join("blocks.idx"), []).unwrap();
+        assert_eq!(SaveReader::open(&dir).unwrap().cpu_versions(0).unwrap(), None);
+        std::fs::write(dir.join("meta.txt"), "format=NFSAVE2
+screen=s
+exe=e
+frames=3
+frame.0.flip=1
+frame.1.flip=1
+frame.2.flip=1
+frame.2.cpuv=cpuv-2.bin versions=3
+").unwrap();
+        assert_eq!(SaveReader::open(&dir).unwrap().cpu_versions(2).unwrap(), Some(vers.clone()));
+        // A cut file, an unsorted one and an empty range are refused, never read as something else.
+        let z = encode_cpuv(&vers);
+        assert!(decode_cpuv(&z[..z.len() - 3]).is_err());
+        let unsorted = vec![vers[1].clone(), vers[0].clone()];
+        assert!(decode_cpuv(&encode_cpuv(&unsorted)).is_err());
+        let empty_range = vec![CpuVer { first_sub: 5, last_sub: 4, ..vers[0].clone() }];
+        assert!(decode_cpuv(&encode_cpuv(&empty_range)).is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

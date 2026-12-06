@@ -18,6 +18,7 @@
 
 use super::super::compute::{GuestRange, refusal};
 use super::super::file_host::{BLOCK_BYTES, FileHost};
+use super::super::savefmt::CpuVer;
 use super::seam::{Arena, BufRef, hole};
 use crate::gpu::vk::ctx;
 use ash::vk;
@@ -375,25 +376,59 @@ fn page_kind(name: &str) -> bool {
     )
 }
 
-/// The first save hole that overlaps the range. A block kind covers the 64 KiB block holding its address, a page kind
-/// the 4 KiB page; every other kind names a surface or a range by its base address (the save prints no length), so it
-/// is found when the range contains that base.
-pub fn save_hole_of<'a>(holes: &'a [(String, u64)], r: GuestRange) -> Option<&'a str> {
+/// Whether the save hole `name` at `a` overlaps the range. A block kind covers the 64 KiB block holding its address, a
+/// page kind the 4 KiB page; every other kind names a surface or a range by its base address (the save prints no length),
+/// so it is found when the range contains that base.
+fn hole_overlaps(name: &str, a: u64, r: GuestRange) -> bool {
     let end = r.base.saturating_add(r.len);
-    holes
-        .iter()
-        .find(|(n, a)| {
-            if block_kind(n) {
-                let b = a & !(BLOCK_BYTES - 1);
-                b < end && r.base < b + BLOCK_BYTES
-            } else if page_kind(n) {
-                let p = a & !(SAVE_PAGE - 1);
-                p < end && r.base < p + SAVE_PAGE
-            } else {
-                r.base <= *a && *a < end
-            }
-        })
-        .map(|(n, _)| n.as_str())
+    if block_kind(name) {
+        let b = a & !(BLOCK_BYTES - 1);
+        b < end && r.base < b + BLOCK_BYTES
+    } else if page_kind(name) {
+        let p = a & !(SAVE_PAGE - 1);
+        p < end && r.base < p + SAVE_PAGE
+    } else {
+        r.base <= a && a < end
+    }
+}
+
+/// The first save hole that overlaps the range.
+pub fn save_hole_of<'a>(holes: &'a [(String, u64)], r: GuestRange) -> Option<&'a str> {
+    holes.iter().find(|(n, a)| hole_overlaps(n, *a, r)).map(|(n, _)| n.as_str())
+}
+
+/// The first save hole that overlaps the range and is not of kind `kind`.
+pub fn save_hole_besides_of<'a>(holes: &'a [(String, u64)], r: GuestRange, kind: &str) -> Option<&'a str> {
+    holes.iter().find(|(n, a)| n != kind && hole_overlaps(n, *a, r)).map(|(n, _)| n.as_str())
+}
+
+/// The numbering of a frame's submissions the save tool uses (`save.rs`: the walk runs the submissions in order and writes
+/// a `START` record for each, with the queue's own count): (queue, the record's base) to the record's place among the
+/// `START` records of the trace, in file order.
+pub fn submission_map(records: &[super::super::trace::Record]) -> HashMap<(u32, u64), u32> {
+    let mut m = HashMap::new();
+    let mut k = 0u32;
+    for r in records.iter().filter(|r| r.kind == super::super::trace::KIND_SUBMISSION_START) {
+        m.insert((r.queue, r.base), k);
+        k += 1;
+    }
+    m
+}
+
+/// The word at `addr` in the version of its page that submission `sub` sees: `vers` is sorted by (page, first
+/// submission). None: no record of that page covers the submission, or `addr` is not 4-aligned.
+pub fn cpu_word_of(vers: &[CpuVer], sub: u32, addr: u64) -> Option<u32> {
+    if addr % 4 != 0 {
+        return None;
+    }
+    let page = addr & !(SAVE_PAGE - 1);
+    let n = vers.partition_point(|v| (v.page, v.first_sub) <= (page, sub));
+    let v = vers.get(n.checked_sub(1)?)?;
+    if v.page != page || sub > v.last_sub {
+        return None;
+    }
+    let off = (addr - page) as usize;
+    Some(u32::from_le_bytes(v.bytes.get(off..off + 4)?.try_into().ok()?))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -482,6 +517,10 @@ pub struct GpuArena {
     runs: Vec<Run>,
     host: Arc<FileHost>,
     save_holes: Vec<(String, u64)>,
+    /// The current frame's page versions (`cpuv-<i>.bin`), empty when the save has none.
+    cpu_vers: Arc<Vec<CpuVer>>,
+    /// The current frame's submission numbering (`submission_map`), empty until the frame's trace is known.
+    subs: HashMap<(u32, u64), u32>,
     pub written: Arc<Written>,
     pub stats: ArenaStats,
 }
@@ -536,6 +575,8 @@ impl GpuArena {
             runs,
             host: host.clone(),
             save_holes: Vec::new(),
+            cpu_vers: Arc::new(Vec::new()),
+            subs: HashMap::new(),
             written: Arc::new(Written::default()),
             stats: ArenaStats::default(),
         };
@@ -597,10 +638,17 @@ impl GpuArena {
         self.table = Arc::new(LiveTable::new(self.runs_table.clone(), live));
         self.prev_list = Some(list);
         self.save_holes = save.meta.holes[frame].clone();
+        self.cpu_vers = Arc::new(save.cpu_versions(frame)?.unwrap_or_default());
+        self.subs.clear();
         self.written = Arc::new(Written::default());
         self.space = FrameSpace::default();
         self.stats = stats;
         Ok(changed)
+    }
+
+    /// The current frame's submission numbering (`submission_map` of its trace's records).
+    pub fn set_submissions(&mut self, subs: HashMap<(u32, u64), u32>) {
+        self.subs = subs;
     }
 
     /// The runs seen through the current frame's blocks.
@@ -699,6 +747,18 @@ impl Arena for GpuArena {
 
     fn save_hole_at(&self, base: u64) -> Option<&str> {
         self.save_holes.iter().find(|(n, a)| !block_kind(n) && *a == base).map(|(n, _)| n.as_str())
+    }
+
+    fn save_hole_besides(&self, r: GuestRange, kind: &str) -> Option<&str> {
+        save_hole_besides_of(&self.save_holes, r, kind)
+    }
+
+    fn submission(&self, queue: u32, submit: u64) -> Option<u32> {
+        self.subs.get(&(queue, submit)).copied()
+    }
+
+    fn cpu_word(&self, sub: u32, addr: u64) -> Option<u32> {
+        cpu_word_of(&self.cpu_vers, sub, addr)
     }
 }
 
@@ -1012,6 +1072,59 @@ mod tests {
         assert_eq!(save_hole_of(&holes, r(0x11dc_1100_00, 4)), None);
         assert_eq!(save_hole_of(&holes, r(0x2000_0000, 4)), Some("cpu_write_during_frame"), "the block holding the first differing byte");
         assert_eq!(save_hole_of(&[], r(0, 4)), None);
+    }
+
+    #[test]
+    fn a_hole_besides_a_kind_ignores_that_kind_only() {
+        let holes = vec![("cpu_rewrote_between_reads".to_string(), 0x144a906000), ("read_after_cpu_wait".to_string(), 0x144a906000), ("block_not_snapshotted".to_string(), 0x144a900000)];
+        let r = |base, len| GuestRange { base, len };
+        assert_eq!(save_hole_of(&holes, r(0x144a906010, 4)), Some("cpu_rewrote_between_reads"));
+        assert_eq!(save_hole_besides_of(&holes, r(0x144a906010, 4), "cpu_rewrote_between_reads"), Some("read_after_cpu_wait"));
+        assert_eq!(save_hole_besides_of(&holes[..1], r(0x144a906010, 4), "cpu_rewrote_between_reads"), None);
+        assert_eq!(save_hole_besides_of(&holes[..1], r(0x144a907010, 4), "x"), None, "outside the page");
+        // The block kind covers the page's block: it is a hole besides.
+        assert_eq!(save_hole_besides_of(&holes[..1].iter().cloned().chain(holes[2..].iter().cloned()).collect::<Vec<_>>(), r(0x144a906010, 4), "cpu_rewrote_between_reads"), Some("block_not_snapshotted"));
+    }
+
+    #[test]
+    fn a_word_is_the_version_the_submission_sees() {
+        let ver = |page, first_sub, last_sub, w: u32| {
+            let mut bytes = vec![0u8; 4096];
+            bytes[0x10..0x14].copy_from_slice(&w.to_le_bytes());
+            CpuVer { page, first_sub, last_sub, bytes }
+        };
+        let vers = vec![ver(0x1000, 0, 0, 0xA), ver(0x1000, 1, u32::MAX, 0xB), ver(0x5000, 3, 4, 0xC)];
+        assert_eq!(cpu_word_of(&vers, 0, 0x1010), Some(0xA));
+        assert_eq!(cpu_word_of(&vers, 1, 0x1010), Some(0xB));
+        assert_eq!(cpu_word_of(&vers, 99, 0x1010), Some(0xB));
+        assert_eq!(cpu_word_of(&vers, 3, 0x5010), Some(0xC));
+        assert_eq!(cpu_word_of(&vers, 2, 0x5010), None, "before the page's first record");
+        assert_eq!(cpu_word_of(&vers, 5, 0x5010), None, "past the page's last record");
+        assert_eq!(cpu_word_of(&vers, 3, 0x3010), None, "no record of the page");
+        assert_eq!(cpu_word_of(&vers, 0, 0x1012), None, "not 4-aligned");
+        assert_eq!(cpu_word_of(&vers, 0, 0x1ffc), Some(0), "the page's last word");
+        assert_eq!(cpu_word_of(&[], 0, 0x1000), None);
+    }
+
+    #[test]
+    fn submissions_are_numbered_by_the_start_records_in_file_order() {
+        use super::super::super::trace::{KIND_INDIRECT_BUFFER, KIND_SUBMISSION_BUFFER, KIND_SUBMISSION_START, Record};
+        let rec = |queue, kind, base, n: usize| Record { queue, kind, base, words: vec![0; n] };
+        // Interleaved queues, each with its own count (1-based) in the records' base, as the save's walk writes them.
+        let m = submission_map(&[
+            rec(u32::MAX, KIND_SUBMISSION_START, 1, 0),
+            rec(u32::MAX, KIND_SUBMISSION_BUFFER, 0x1000, 16),
+            rec(0x50, KIND_SUBMISSION_START, 1, 0),
+            rec(0x50, KIND_SUBMISSION_BUFFER, 0x2000, 4),
+            rec(u32::MAX, KIND_SUBMISSION_START, 2, 0),
+            rec(u32::MAX, KIND_INDIRECT_BUFFER, 0x500, 8),
+            rec(0x50, KIND_SUBMISSION_START, 2, 0),
+            rec(u32::MAX, KIND_SUBMISSION_START, 3, 0),
+        ]);
+        assert_eq!(m.len(), 5);
+        assert_eq!([m[&(u32::MAX, 1)], m[&(0x50, 1)], m[&(u32::MAX, 2)], m[&(0x50, 2)], m[&(u32::MAX, 3)]], [0, 1, 2, 3, 4]);
+        assert_eq!(m.get(&(0x50, 3)), None);
+        assert!(submission_map(&[]).is_empty());
     }
 
     #[test]

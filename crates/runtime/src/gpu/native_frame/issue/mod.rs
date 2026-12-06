@@ -227,6 +227,8 @@ impl Session {
                 host.put(r.base, &r.words);
             }
         }
+        // The save tool's numbering of the frame's submissions (the order of the START records), for its page versions.
+        arena.set_submissions(arena::submission_map(&records));
         let plan = plan_queues(&records);
         let mut world = World::new(arena, rec, consumers);
         if seeds.is_none() {

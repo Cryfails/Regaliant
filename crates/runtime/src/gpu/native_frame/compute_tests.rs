@@ -1040,6 +1040,74 @@ mod seam_consumer {
         assert!(t.gpu.lock().runs.is_empty());
     }
 
+    /// An arena over the run with the save's page versions and numbering (`cpuv-<i>.bin`): submission numbers are the
+    /// `At::submit` of queue 0x50, and `besides` filters the run's holes by kind as the real arena does.
+    struct VersionedArena {
+        run: OneRun,
+        vers: Vec<crate::gpu::native_frame::savefmt::CpuVer>,
+    }
+
+    impl Arena for VersionedArena {
+        fn locate(&self, r: GuestRange) -> Result<BufRef, &'static str> {
+            self.run.locate(r)
+        }
+        fn read(&self, r: GuestRange, out: &mut [u8]) -> Result<(), &'static str> {
+            self.run.read(r, out)
+        }
+        fn save_hole(&self, r: GuestRange) -> Option<&str> {
+            self.run.save_hole(r)
+        }
+        fn save_hole_besides(&self, r: GuestRange, kind: &str) -> Option<&str> {
+            self.run.save_holes.iter().find(|(h, n)| n != kind && h.base < r.base + r.len && r.base < h.base + h.len).map(|(_, n)| n.as_str())
+        }
+        fn submission(&self, queue: u32, submit: u64) -> Option<u32> {
+            (queue == 0x50).then_some(submit as u32)
+        }
+        fn cpu_word(&self, sub: u32, addr: u64) -> Option<u32> {
+            super::super::issue::arena::cpu_word_of(&self.vers, sub, addr)
+        }
+    }
+
+    #[test]
+    fn a_descriptor_in_a_rewritten_page_is_the_version_its_submission_sees() {
+        use crate::gpu::native_frame::savefmt::CpuVer;
+        // The page's frame-start bytes in the arena are not the descriptor (the first read's version is not this one's).
+        let mut run = memory(vec![(GuestRange { base: TABLE, len: 0x1000 }, "cpu_rewrote_between_reads".into())]);
+        put(&mut run.bytes, TABLE, &[0; 8]);
+        let mut page = vec![0u8; 4096];
+        page[..16].copy_from_slice(&vsharp(BUFFER, 64).iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>());
+        page[0x10..0x14].copy_from_slice(&0x1234u32.to_le_bytes());
+        let b = CpuVer { page: TABLE, first_sub: 2, last_sub: 4, bytes: page };
+        let mut arena = VersionedArena { run, vers: vec![b] };
+        let d = direct_packet([1, 1, 1], 0);
+        let regs = regs_for(READER_AT, TABLE);
+        let call = |t: &mut Rig, arena: &VersionedArena, at: &At| {
+            let mut cx = Ctx { io: Io { arena, rec: &mut t.rec, holes: &mut t.holes }, images: &mut t.images, shaders: &t.store, unrun: &mut t.unrun };
+            t.c.dispatch(at, &d, hash_of(&READER), &regs, &mut cx)
+        };
+        // Submission 3 sees the version: the dispatch runs, on the version's descriptor.
+        let mut t = rig(vec![]);
+        assert_eq!(call(&mut t, &arena, &at()), Verdict::Done, "{:?}", t.holes.0);
+        assert_eq!(t.gpu.lock().runs.len(), 1);
+        // The same page for a submission the save holds no version for (5): the named refusal, as before.
+        let mut t = rig(vec![]);
+        assert_eq!(call(&mut t, &arena, &At { submit: 5, ..at() }), Verdict::Skip(refusal::DESC_NOT_PROVEN));
+        assert_eq!((t.holes.0[0].name.as_str(), t.holes.0[0].addr), ("cpu_rewrote_between_reads", TABLE));
+        assert!(t.gpu.lock().runs.is_empty());
+        // A queue the save does not number: the same.
+        let mut t = rig(vec![]);
+        assert_eq!(call(&mut t, &arena, &At { queue: 0x51, ..at() }), Verdict::Skip(refusal::DESC_NOT_PROVEN));
+        // Another hole over the page (a read after a wait the CPU releases): refused, never lifted by the versions.
+        arena.run.save_holes.push((GuestRange { base: TABLE + 4, len: 4 }, "read_after_cpu_wait".into()));
+        let mut t = rig(vec![]);
+        assert_eq!(call(&mut t, &arena, &At { submit: 3, ..at() }), Verdict::Skip(refusal::DESC_NOT_PROVEN));
+        assert_eq!(t.holes.0[0].name, "cpu_rewrote_between_reads");
+        assert!(t.gpu.lock().runs.is_empty());
+        // The strict default: an arena that does not say what else names the range lifts nothing.
+        let strict = OneRun { base: MEM, bytes: vec![0; 16], save_holes: vec![(GuestRange { base: MEM, len: 16 }, "cpu_rewrote_between_reads".into())] };
+        assert_eq!(strict.save_hole_besides(GuestRange { base: MEM, len: 4 }, "cpu_rewrote_between_reads"), Some("cpu_rewrote_between_reads"));
+    }
+
     #[test]
     fn a_read_of_unproven_buffer_bytes_still_runs_and_names_the_hole() {
         let mut t = rig(vec![(GuestRange { base: BUFFER + 0x10, len: 0x10 }, "gpu_image_contents".into())]);

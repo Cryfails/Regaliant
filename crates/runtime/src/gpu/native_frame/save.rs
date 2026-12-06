@@ -34,7 +34,7 @@
 use super::effects::{FlipInfo, Host, LabelBook};
 use super::reader::{CommandCtx, CommandHook, Reader};
 use super::regs::Regs;
-use super::savefmt::{self, BLOCK, BlockStore, FrameMeta, RegSeed};
+use super::savefmt::{self, BLOCK, BlockStore, CpuVer, FrameMeta, RegSeed};
 use super::trace::{SharedBuf, TraceWriter};
 use super::FlipSink;
 use crate::gpu::shaders::{self, Prepared, RegRead, Resolved};
@@ -959,6 +959,9 @@ pub struct Analysis {
     pub end_regs: Vec<(u32, RegSeed)>,
     /// The guest ranges the walk read from memory and the collector added, merged (`post_holes`).
     pub read_ranges: Vec<(u64, u64)>,
+    /// The versions of the pages named `cpu_rewrote_between_reads` that the replay can prove (`cpu_versions`; written as
+    /// `cpuv-<i>.bin`). The holes still name those pages.
+    pub cpuv: Vec<CpuVer>,
     start: Arc<StartView>,
 }
 
@@ -1053,12 +1056,14 @@ pub fn analyse(input: &FrameInput, mem: Arc<dyn GuestMem>, gpu_image: Arc<dyn Fn
     let mut t = std::mem::take(&mut *touch.lock());
     holes.extend(std::mem::take(&mut t.holes));
     // What each page the CPU wrote is saved as, and what stays unknown about it.
+    let mut cpuv = Vec::new();
     if let Some(ci) = &start.cpu {
         let reads: Vec<(u64, u64, u32)> = rec_reads.iter().copied().chain(t.ranges.iter().zip(&t.range_subs).map(|(r, &sub)| (r.0, r.1, sub))).collect();
         let (sel, named) = resolve_cpu(ci, &start, &*mem, &reads, &input.subs, &wait_from);
         let _ = start.sel.set(sel);
         holes.extend(named);
         holes.extend(ci.takes.failed.iter().map(|&i| ("cpu_take_failed".to_string(), i as u64)));
+        cpuv = cpu_versions(ci, &start, &holes);
     }
     let read_ranges = merged(rec_reads.iter().map(|r| (r.0, r.1)).chain(t.ranges.iter().map(|r| (r.0, r.1))).collect());
     // Every touched block, with the reasons.
@@ -1110,7 +1115,7 @@ pub fn analyse(input: &FrameInput, mem: Arc<dyn GuestMem>, gpu_image: Arc<dyn Fn
         }
     }
     let bytes = std::mem::take(&mut *sink.0.lock());
-    Analysis { trace: bytes, blocks, holes, display, draws: t.draws, dispatches: t.dispatches, packets, start_regs: input.regs.clone(), end_regs, read_ranges, start }
+    Analysis { trace: bytes, blocks, holes, display, draws: t.draws, dispatches: t.dispatches, packets, start_regs: input.regs.clone(), end_regs, read_ranges, cpuv, start }
 }
 
 /// What each page the CPU wrote is saved as: the content its first read saw (`CpuIndex`), and the holes that remain.
@@ -1174,6 +1179,60 @@ fn resolve_cpu(ci: &CpuIndex, start: &StartView, mem: &dyn GuestMem, reads: &[(u
         }
     }
     (sel, holes)
+}
+
+/// The versions of the pages named `cpu_rewrote_between_reads` that the replay can prove, for `cpuv-<i>.bin`.
+///
+/// A page the frame reads in two submissions that see different bytes is saved as what the first read saw, and named. The
+/// walk's own model says what each submission sees (`CpuIndex::at`: interval `r` is the CPU's writes as of submission `r`'s
+/// queueing), so every usable version of the page is recorded with the submissions that see it: the hold's copy before the
+/// first write, then each kept take until the next one's interval. Recorded only where the layers above the CPU's add
+/// nothing: a page that overlaps the frame's effects (CP writes, undone bytes, GPU writes) or the command words as
+/// fetched is left out, so the version's bytes are what the page holds. A version that is not kept (`Live`, a lost take or
+/// the tail), or whose bytes the save does not have in full, gets no record. The holes are not touched.
+fn cpu_versions(ci: &CpuIndex, start: &StartView, holes: &[(String, u64)]) -> Vec<CpuVer> {
+    let mut pages: Vec<u64> = holes.iter().filter(|(n, _)| n == "cpu_rewrote_between_reads").map(|&(_, a)| a & !(PAGE - 1)).collect();
+    pages.sort_unstable();
+    pages.dedup();
+    let meets = |r: &[(u64, u64)], page: u64| {
+        let i = r.partition_point(|x| x.1 <= page);
+        r.get(i).is_some_and(|x| x.0 < page + PAGE)
+    };
+    let mut out = Vec::new();
+    for page in pages {
+        let Ok(i) = ci.pages.binary_search_by_key(&page, |p| p.0) else { continue };
+        if meets(&start.effects, page) || meets(&start.fetched_ranges, page) {
+            continue;
+        }
+        let e = &ci.ents[ci.pages[i].1 as usize..ci.pages[i].2 as usize];
+        // (first, last, what the submissions first..=last see), by `at`'s own definition.
+        let mut spans: Vec<(u32, u32, Sel)> = Vec::new();
+        if e[0].0 > 0 {
+            spans.push((0, e[0].0 - 1, Sel::Snap));
+        }
+        for (j, ent) in e.iter().enumerate() {
+            let next = e.get(j + 1).map(|n| n.0);
+            // `at` takes the last entry of an interval: an entry the next one shares its interval with is never seen.
+            if next == Some(ent.0) {
+                continue;
+            }
+            spans.push((ent.0, next.map_or(u32::MAX, |n| n - 1), sel_of(Some(*ent))));
+        }
+        for (first_sub, last_sub, sel) in spans {
+            let usable = match sel {
+                Sel::Live => false,
+                Sel::Ver(..) => true,
+                Sel::Snap => start.snap_has(page),
+            };
+            if !usable {
+                continue;
+            }
+            if let Some(b) = start.sel_bytes(ci, sel, page).filter(|b| b.len() == PAGE as usize) {
+                out.push(CpuVer { page, first_sub, last_sub, bytes: b.to_vec() });
+            }
+        }
+    }
+    out
 }
 
 /// The pages the CPU wrote after the frame's tail take (`post`: while the frame was analysed and written) that the frame
@@ -1284,6 +1343,9 @@ pub fn write_frame(dir: &Path, i: usize, store: &mut BlockStore, a: &Analysis, m
     }
     savefmt::write_frame_blocks(dir, i, &list)?;
     savefmt::write_regs(dir, i, &a.start_regs)?;
+    if !a.cpuv.is_empty() {
+        savefmt::write_cpuv(dir, i, &a.cpuv)?;
+    }
     store.flush()
 }
 
@@ -1291,7 +1353,7 @@ pub fn write_frame(dir: &Path, i: usize, store: &mut BlockStore, a: &Analysis, m
 pub fn frame_meta(a: &Analysis, flip: u64, extra_holes: &[(String, u64)]) -> FrameMeta {
     let mut holes = a.holes.clone();
     holes.extend_from_slice(extra_holes);
-    FrameMeta { flip, display: a.display.map(|d| (d.width, d.height, d.pixel_format, d.address)), holes, cpuw: None }
+    FrameMeta { flip, display: a.display.map(|d| (d.width, d.height, d.pixel_format, d.address)), holes, cpuw: None, cpuv: (!a.cpuv.is_empty()).then_some(a.cpuv.len() as u64) }
 }
 
 /// The pages the CPU wrote during a frame (armed saves only), sorted and distinct: every page of every submission
@@ -1793,6 +1855,77 @@ mod tests {
         input.cpu = Some(Arc::new(CpuTakes { dirty: vec![(0, page, page_with(0x0A0A)), (2, page, page_with(0x0A0A))], ..Default::default() }));
         let b = analyse(&input, m.clone(), no_gpu_image(), no_display());
         assert!(cpu_holes(&b).is_empty(), "{:?}", b.holes);
+    }
+
+    #[test]
+    fn the_versions_of_a_rewritten_page_are_saved_beside_its_hole() {
+        let m = mem();
+        // Submissions 0 and 2 read the page; the CPU wrote it once, at interval 1 (after submission 0 was queued).
+        let (mut input, index) = frame_of(&m, &[true, false, true], 0x2222);
+        let page = index & !4095;
+        let off = (index - page) as usize;
+        input.start_copy = Some(copy_with(index, 0x0C0C));
+        input.cpu = Some(Arc::new(CpuTakes { dirty: vec![(1, page, page_with(0x0B0B))], ..Default::default() }));
+        let a = analyse(&input, m.clone(), no_gpu_image(), no_display());
+        assert_eq!(cpu_holes(&a), vec![("cpu_rewrote_between_reads".to_string(), page)], "the hole stays: {:?}", a.holes);
+        assert_eq!(a.cpuv.len(), 2, "{:?}", a.cpuv.iter().map(|v| (v.page, v.first_sub, v.last_sub)).collect::<Vec<_>>());
+        let word = |v: &CpuVer, at: usize| u32::from_le_bytes(v.bytes[at..at + 4].try_into().unwrap());
+        // Before the first write: the hold's copy, for submission 0 alone (interval 1 is the write).
+        assert_eq!((a.cpuv[0].page, a.cpuv[0].first_sub, a.cpuv[0].last_sub), (page, 0, 0));
+        assert_eq!(word(&a.cpuv[0], off), 0x0C0C);
+        // From the write on: the version, for every submission that follows.
+        assert_eq!((a.cpuv[1].page, a.cpuv[1].first_sub, a.cpuv[1].last_sub), (page, 1, u32::MAX));
+        assert_eq!(word(&a.cpuv[1], 0), 0x0B0B);
+        assert!(a.cpuv.iter().all(|v| v.bytes.len() == 4096));
+        // The meta line and the file follow the count.
+        assert_eq!(frame_meta(&a, 1, &[]).cpuv, Some(2));
+        let dir = scratch("cpuv-file");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut store = BlockStore::create(&dir).unwrap();
+        write_frame(&dir, 0, &mut store, &a, &*m).unwrap();
+        savefmt::Meta { screen: "t".into(), exe: "x.exe".into(), frames: vec![frame_meta(&a, 1, &[])] }.write(&dir).unwrap();
+        assert_eq!(SaveReader::open(&dir).unwrap().cpu_versions(0).unwrap(), Some(a.cpuv.clone()));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Two kept versions read by submissions 0 and 2: each one's span runs to the next one's interval.
+        input.start_copy = None;
+        input.cpu = Some(Arc::new(CpuTakes { dirty: vec![(0, page, page_with(0x0A0A)), (2, page, page_with(0x2222))], ..Default::default() }));
+        let b = analyse(&input, m.clone(), no_gpu_image(), no_display());
+        let spans: Vec<(u32, u32)> = b.cpuv.iter().map(|v| (v.first_sub, v.last_sub)).collect();
+        assert_eq!(spans, vec![(0, 1), (2, u32::MAX)]);
+        assert_eq!((word(&b.cpuv[0], 0), word(&b.cpuv[1], 0)), (0x0A0A, 0x2222));
+        // A version that is not kept (a lost take, the tail) gets no record, and the spans before it end where it starts.
+        let (mut input4, index4) = frame_of(&m, &[true, false, true, false], 0x2222);
+        assert_eq!(index4, index);
+        input4.cpu = Some(Arc::new(CpuTakes { dirty: vec![(0, page, page_with(0x0A0A)), (2, page, page_with(0x2222))], lost: vec![(3, page)], tail: vec![page], ..Default::default() }));
+        let c = analyse(&input4, m.clone(), no_gpu_image(), no_display());
+        assert_eq!(cpu_holes(&c), vec![("cpu_rewrote_between_reads".to_string(), page)], "{:?}", c.holes);
+        let spans: Vec<(u32, u32)> = c.cpuv.iter().map(|v| (v.first_sub, v.last_sub)).collect();
+        assert_eq!(spans, vec![(0, 1), (2, 2)], "the lost take and the tail have no record");
+    }
+
+    #[test]
+    fn a_page_in_the_frames_own_effects_gets_no_versions() {
+        let m = mem();
+        let (mut input, index) = frame_of(&m, &[true, false, true], 0x2222);
+        let page = index & !4095;
+        input.start_copy = Some(copy_with(index, 0x0C0C));
+        input.cpu = Some(Arc::new(CpuTakes { dirty: vec![(1, page, page_with(0x0B0B))], ..Default::default() }));
+        // A GPU write elsewhere on the page: the layers above the CPU's reach the page, the versions would not be its bytes.
+        input.gpu_writes = vec![(page + 0x800, 4)];
+        let a = analyse(&input, m.clone(), no_gpu_image(), no_display());
+        assert_eq!(cpu_holes(&a), vec![("cpu_rewrote_between_reads".to_string(), page)], "the hole stays: {:?}", a.holes);
+        assert!(a.cpuv.is_empty(), "{:?}", a.cpuv.len());
+        assert_eq!(frame_meta(&a, 1, &[]).cpuv, None);
+        // A CP write undone on it: the same.
+        input.gpu_writes.clear();
+        input.before = vec![(page + 0x900, vec![1, 2, 3, 4])];
+        let b = analyse(&input, m.clone(), no_gpu_image(), no_display());
+        assert!(b.cpuv.is_empty());
+        // Nothing on the page: the versions are recorded (the control of the same input).
+        input.before.clear();
+        let c = analyse(&input, m.clone(), no_gpu_image(), no_display());
+        assert_eq!(c.cpuv.len(), 2);
     }
 
     #[test]

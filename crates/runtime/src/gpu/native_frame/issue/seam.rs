@@ -142,6 +142,20 @@ pub trait Arena {
     fn save_hole_at(&self, base: u64) -> Option<&str> {
         self.save_hole(GuestRange { base, len: 1 })
     }
+    /// The first save hole that overlaps the range and is not of kind `kind`. The default is the strict one: any hole.
+    fn save_hole_besides(&self, r: GuestRange, _kind: &str) -> Option<&str> {
+        self.save_hole(r)
+    }
+    /// The frame's submission number (the save tool's own: the order of the trace's `START` records) of the submission
+    /// `submit` of `queue` (`At::queue`, `At::submit`). None: the save gives no numbering.
+    fn submission(&self, _queue: u32, _submit: u64) -> Option<u32> {
+        None
+    }
+    /// The word at `addr` (4-aligned) as the page's version that submission `sub` sees (`cpuv-<i>.bin`). None: the save
+    /// holds no version of that page for that submission.
+    fn cpu_word(&self, _sub: u32, _addr: u64) -> Option<u32> {
+        None
+    }
 }
 
 /// How a command uses a buffer range or an image; the recorder derives access, stage and layout from it.

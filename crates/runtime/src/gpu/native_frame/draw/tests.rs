@@ -259,6 +259,7 @@ fn program(bindings: Vec<(GfxStage, CsBinding)>, pixel: bool) -> Arc<GraphicsPro
         bindings,
         bindless: false,
         bindless_slots: Vec::new(),
+        buffer_slots: Vec::new(),
         watchdogs: Vec::new(),
         storage_images: Vec::new(),
         ps_early_tests: false,

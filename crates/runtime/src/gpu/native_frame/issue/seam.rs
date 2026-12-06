@@ -497,6 +497,9 @@ pub struct GraphicsProgram {
     /// With `bindless`: (stage, plan resource index, the array's binding in the table) of each image and sampler the
     /// stored translation reads, and each storage image.
     pub bindless_slots: Vec<(GfxStage, u32, u32)>,
+    /// A bindless program's buffer resources: (stage, resource, push set binding). Its translation numbers the push set
+    /// without the images and samplers the table holds, so the bindings of the stage preparation do not apply.
+    pub buffer_slots: Vec<(GfxStage, u32, u32)>,
     /// The descriptor binding of each stage's loop-watchdog scratch buffer (a stage with a loop has one: a PC safety
     /// record, not one of the game's inputs; the draw gives each draw its own zeroed slot and reads them back).
     pub watchdogs: Vec<(GfxStage, u32)>,

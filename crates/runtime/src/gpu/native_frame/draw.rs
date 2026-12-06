@@ -1045,6 +1045,11 @@ fn bindless_index(program: &GraphicsProgram, stage: GfxStage, res: usize, what: 
     Ok(slot.index)
 }
 
+/// The push set binding of a buffer resource in a bindless program's stored translation.
+fn stored_buffer_slot(program: &GraphicsProgram, stage: GfxStage, res: usize) -> Result<u32, &'static str> {
+    program.buffer_slots.iter().find(|(s, r, _)| *s == stage && *r as usize == res).map(|b| b.2).ok_or(refusal::STORE_BINDINGS_DIFFER)
+}
+
 /// The store names every resource the translation binds (`store_bindings_differ` otherwise).
 fn check_program(program: &GraphicsProgram, stage: GfxStage, items: &[Item]) -> Result<(), &'static str> {
     let named = |res: usize, kind: BindKind| program.bindings.iter().any(|(s, b)| *s == stage && b.res as usize == res && b.kind == kind);
@@ -1055,6 +1060,9 @@ fn check_program(program: &GraphicsProgram, stage: GfxStage, items: &[Item]) -> 
             Item::Image { res, .. } => named(res, BindKind::Image),
             Item::Sampler { res, .. } => named(res, BindKind::Sampler),
             Item::Watchdog { binding } => program.watchdogs.contains(&(stage, binding)),
+            // A bindless program's storage image is an element of the table: the stored row names its array, the
+            // translation the old core made names a push set binding that does not exist there.
+            Item::StorageImage { res, .. } if program.bindless => program.bindless_slots.iter().any(|(s, r, _)| *s == stage && *r as usize == res),
             Item::StorageImage { binding, res } => program.storage_images.contains(&(stage, res as u32, binding)),
         };
         if !ok {
@@ -1852,6 +1860,8 @@ impl DrawLane {
                 match *item {
                     Item::Sgpr { binding, uniform } => sgpr_item = Some((binding, uniform)),
                     Item::Buffer { binding, res } => {
+                        // A bindless translation numbers its push set bindings without the table's images: the stored row's slot.
+                        let binding = if program.bindless { stored_buffer_slot(program, stage, res)? } else { binding };
                         let (r, stride, limit) = io.buffer(res)?;
                         let (_, placed) = group.buffers.iter().find(|(k, _)| *k == (r.base, r.len)).ok_or(refusal::BINDING_MISMATCH)?;
                         let (buffer, offset, range) = place_buffer(io, res, r.len, *placed, self.dev.min_storage_alignment(), stride, limit, &mut data)?;

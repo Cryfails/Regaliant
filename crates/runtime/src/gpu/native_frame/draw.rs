@@ -1798,7 +1798,10 @@ impl DrawLane {
                     Item::Image { binding, res } => {
                         let t = io.texture(res)?;
                         let (_, s) = group.textures.iter().find(|(k, _)| *k == t).ok_or(refusal::BINDING_MISMATCH)?;
-                        stage_writes.push(if group.depth_read.contains(&t) { DescWrite::DepthRead { binding, view: s.view } } else { DescWrite::Image { binding, view: s.view } });
+                        // A plane of a depth or stencil image is in DEPTH_STENCIL_READ_ONLY_OPTIMAL when read (`barrier.rs`
+                        // `layout_of`), as the draw's own read-only depth target is: the descriptor names that layout.
+                        let depth_image = s.image_aspect.intersects(vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL);
+                        stage_writes.push(if group.depth_read.contains(&t) || depth_image { DescWrite::DepthRead { binding, view: s.view } } else { DescWrite::Image { binding, view: s.view } });
                     }
                     Item::Sampler { binding, res } => {
                         let s = (io.sampler(res)?, io.uses_of(res));

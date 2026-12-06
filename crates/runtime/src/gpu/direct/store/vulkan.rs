@@ -255,29 +255,29 @@ fn create_objects<'a>(
 
 #[repr(C, align(16))]
 #[derive(Clone)]
-struct Block([u8; 16]);
+pub(super) struct Block([u8; 16]);
 
-struct Aligned {
+pub(super) struct Aligned {
     blocks: Vec<Block>,
     len: usize,
 }
 
 impl Aligned {
-    fn new(len: usize) -> Self {
+    pub(super) fn new(len: usize) -> Self {
         Self { blocks: vec![Block([0; 16]); len.div_ceil(16)], len }
     }
 
-    fn from_bytes(bytes: &[u8]) -> Self {
+    pub(super) fn from_bytes(bytes: &[u8]) -> Self {
         let mut buffer = Self::new(bytes.len());
         buffer.bytes_mut().copy_from_slice(bytes);
         buffer
     }
 
-    fn bytes(&self) -> &[u8] {
+    pub(super) fn bytes(&self) -> &[u8] {
         unsafe { std::slice::from_raw_parts(self.blocks.as_ptr().cast(), self.len) }
     }
 
-    fn bytes_mut(&mut self) -> &mut [u8] {
+    pub(super) fn bytes_mut(&mut self) -> &mut [u8] {
         unsafe { std::slice::from_raw_parts_mut(self.blocks.as_mut_ptr().cast(), self.len) }
     }
 }

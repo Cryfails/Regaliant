@@ -654,6 +654,13 @@ pub(super) fn saved_header(h: u64, program_lo: u32) -> Option<Vec<u8>> {
     Header::snapshot(h, program_lo).map(|header| header.bytes[..header.len].to_vec())
 }
 
+/// A saved frame (no game, lane F2): the registration of the compute shader object at `h` (program `addr`,
+/// `size` code bytes as the registry has them), read from the guest range the replay mapped through the same
+/// reader the live registration uses (`compute_registered`).
+pub(crate) fn saved_compute(addr: u64, h: u64, size: usize) -> Result<ComputeCapture, ComputeRefusal> {
+    read_compute_registration(addr, h, compute_store::REG_PGM_LO, size)
+}
+
 struct Header {
     len: usize,
     hash: u64,
@@ -1620,7 +1627,7 @@ pub(super) fn miss(family: Family, vs: &Prepared, ps: Option<&Prepared>, push: b
 
 /// The selected decoded instructions preserve all source words, including
 /// literal, DPP/SDWA and NSA words. Their extent is the same as program_code.
-pub(super) fn code_words(insts: &[rdna::Inst], code_hash: u64) -> Option<Vec<u32>> {
+pub(crate) fn code_words(insts: &[rdna::Inst], code_hash: u64) -> Option<Vec<u32>> {
     use rdna::{Enc, Ext};
     let last = insts.last()?;
     let len = last.pc as usize / 4 + usize::from(last.len);

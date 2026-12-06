@@ -285,6 +285,38 @@ impl SavedInput {
     }
 }
 
+/// The compute shapes of a saved frame (lane F2): one per (registered program, wave size, resource facts)
+/// its dispatches ran with, written as `compute/<id>.a7cd` beside the graphics input. The lowering and the
+/// device build are `store::compute` and `store::computevk`; nothing is lowered here.
+#[derive(Default)]
+pub(crate) struct SavedCompute {
+    shapes: BTreeMap<u64, super::compute::ComputeShape>,
+}
+
+impl SavedCompute {
+    /// Adds a shape; its id.
+    pub(crate) fn add(&mut self, shape: super::compute::ComputeShape) -> u64 {
+        let id = shape.id();
+        self.shapes.entry(id).or_insert(shape);
+        id
+    }
+
+    pub(crate) fn remove(&mut self, id: u64) {
+        self.shapes.remove(&id);
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.shapes.len()
+    }
+
+    pub(crate) fn write(&self, dir: &Path) -> Result<(), String> {
+        for shape in self.shapes.values() {
+            shape.write(dir)?;
+        }
+        Ok(())
+    }
+}
+
 /// The pair record id of two stages the way a draw would give it, for a lookup: the same record
 /// `add` makes, without keeping it. `None` when the pair has no record (`add`'s refusals).
 pub(crate) fn pair_id(prim: u32, vs: Stage, ps: Option<Stage>, ctx: &dyn Fn(u32) -> u32) -> Option<u64> {

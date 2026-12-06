@@ -2150,6 +2150,46 @@ impl ImageStore for NativeImages {
         self.ledger.unproven_of(image, base, lo, hi, e.created_holes, e.incomplete)
     }
 
+    fn unproven_contents_why(&self, base: u64, lo: u32, hi: u32) -> Option<(&'static str, u32, bool)> {
+        let image = self.canon(base);
+        let (name, level) = self.unproven_contents(base, lo, hi)?;
+        Some((name, level, self.ledger.refused.contains(&(image, level))))
+    }
+
+    fn survey_texture(&self, tsharp: &[u32; 8], write: bool, uses: ImageUses) -> Vec<&'static str> {
+        // The checks of `texture_surface` that come before it makes or changes anything, for a surface this frame already
+        // touched; a surface it would make, take from an earlier frame or view as a stencil or depth plane is not simulated.
+        let uses = if write { ImageUses { store: true, ..uses } } else { uses };
+        let s = match texture_spec_with(tsharp, self.lax_unread, uses) {
+            Ok(s) => s,
+            Err(n) => return vec![n],
+        };
+        let t = &s.t;
+        if self.stencil_of.contains_key(&t.base) {
+            return Vec::new();
+        }
+        let (Some(e), Some(f)) = (self.surfaces.get(&t.base), self.facts(t.base)) else { return Vec::new() };
+        if e.touched != self.frame_no || reads_depth_plane(&f, &s) {
+            return Vec::new();
+        }
+        if (e.volume, e.depth) != (s.dim == Dim::D3, s.depth) || (e.format, e.width, e.height) != (s.format, t.width, t.height) || e.levels < s.levels || e.layers < s.layers {
+            return vec![name::SURFACE_ALIAS];
+        }
+        if !levels_filled_or_written(e.filled, s.t.base_level, s.t.last_level, |l| self.ledger.recorded.contains(&(t.base, l))) {
+            return vec![name::TEXTURE_VIEW_UNFILLED];
+        }
+        Vec::new()
+    }
+
+    fn survey_sampler(&self, ssharp: &[u32; 4], uses: rres_sampler::SampleUses) -> Option<&'static str> {
+        if self.samplers.contains_key(&(*ssharp, false)) {
+            return None;
+        }
+        let c = ctx();
+        let caps = SamplerCaps { mirror_once: crate::gpu::vk::mirror_clamp(), max_lod_bias: c.limits.max_sampler_lod_bias, max_anisotropy: c.limits.max_sampler_anisotropy, anisotropy: crate::gpu::vk::sampler_anisotropy() };
+        rres_sampler::decode_for(*ssharp, false, caps, uses).err().map(rres_sampler::refusal_name)
+    }
+
     fn written(&self, base: u64) -> Option<Surface> {
         self.surfaces.get(&base).filter(|_| self.ledger.is_recorded(base)).and_then(|e| e.last)
     }

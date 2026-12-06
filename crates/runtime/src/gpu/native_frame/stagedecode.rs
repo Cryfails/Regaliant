@@ -549,6 +549,10 @@ pub struct NativeStages {
     log: RefCell<Vec<(u64, u64)>>,
     /// The unrun book a draw's reads are not asked (`Guest::log`); the lane checks the logged ranges itself.
     none: Unrun,
+    /// `--run-all`: a word the save does not prove is read as the arena holds it (the lane names the taint from the ranges
+    /// `reads` lists, `Guest::lax`); the scratch is where the guest notes them.
+    run_all: bool,
+    lax_scratch: RefCell<Vec<(u64, &'static str)>>,
     /// The detail of the last refusal.
     pub last_error: Option<&'static str>,
 }
@@ -581,6 +585,8 @@ impl NativeStages {
             memo: HashMap::new(),
             log: RefCell::new(Vec::new()),
             none: Unrun::default(),
+            run_all: false,
+            lax_scratch: RefCell::new(Vec::new()),
             last_error: None,
         }
     }
@@ -822,7 +828,7 @@ impl NativeStages {
         let tried = Tried::new(mem.arena);
         self.log.borrow_mut().clear();
         let out = (|| -> Result<Arc<Facts>, Refuse> {
-            let guest = Guest { arena: &tried, written: &[], stale: &Default::default(), unrun: Some(&self.none), blanket: false, log: Some(&self.log), sub: None };
+            let guest = Guest { arena: &tried, written: &[], stale: &Default::default(), unrun: Some(&self.none), blanket: false, log: Some(&self.log), sub: None, lax: self.run_all.then_some(&self.lax_scratch) };
             let (spec_resources, resources) = self.resolve(&guest, planned, user, addr)?;
             let sgpr = Self::sgpr_block(&guest, &planned.plan, user, addr);
             let reads = std::mem::take(&mut *self.log.borrow_mut());
@@ -1031,6 +1037,10 @@ impl NativeStages {
 impl Stages for NativeStages {
     fn prepare(&mut self, regs: &Regs, mem: &StageMem<'_>) -> Result<StagePair, &'static str> {
         self.prepare_stages(regs, mem).map(|(pair, ..)| pair)
+    }
+
+    fn set_run_all(&mut self, on: bool) {
+        self.run_all = on;
     }
 
     fn begin_frame(&mut self) {

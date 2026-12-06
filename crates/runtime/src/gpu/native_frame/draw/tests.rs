@@ -296,6 +296,8 @@ struct Rig {
     index_base: u64,
     index_count: u32,
     draw_indirect_base: u64,
+    /// The command number of the next draw.
+    seq: u64,
 }
 
 fn rig() -> Rig {
@@ -325,12 +327,13 @@ fn rig() -> Rig {
         index_base: 0,
         index_count: 0,
         draw_indirect_base: 0,
+        seq: 3,
     }
 }
 
 impl Rig {
     fn draw(&mut self, regs: &Regs, opcode: u32, payload: &[u32], instances: u32, predicated: bool) -> Verdict {
-        let at = At { queue: 0, submit: 1, packet: 0x2000, seq: 3 };
+        let at = At { queue: 0, submit: 1, packet: 0x2000, seq: self.seq };
         let c = CommandCtx {
             queue: at.queue,
             submit: at.submit,
@@ -2342,4 +2345,72 @@ fn a_draw_whose_test_can_discard_pixels_overwrites_nothing() {
     set(&mut regs, 0x28800, zctl(7));
     assert_eq!(r.auto(&regs), Verdict::Done);
     assert_eq!(r.auto(&blend), Verdict::Done);
+}
+
+// ---------------------------------------------------------------------------------------------
+// --run-all: commands whose input data is unproven run on what the arena holds and are marked tainted
+// ---------------------------------------------------------------------------------------------
+
+#[test]
+fn run_all_runs_a_reader_of_an_unrun_writers_range_taints_it_with_that_root_and_taints_its_readers() {
+    let target = 0x10d0980000u64;
+    let mut r = indexed_rig();
+    r.unrun.run_all = true;
+    // Command 1 should have written the vertex buffer the draw reads (0x10_0100..0x10_0140).
+    r.unrun.cmd = 1;
+    r.unrun.note(GuestRange { base: 0x10_0100, len: 0x40 });
+    r.seq = 3;
+    assert_eq!(r.auto(&regs_with(target)), Verdict::Done);
+    let reasons = r.unrun.taint.cmds.get(&3).expect("the draw ran tainted");
+    let kinds: Vec<&str> = reasons.iter().map(|t| t.kind.as_str()).collect();
+    assert_eq!(kinds, [refusal::UNRUN_WRITER_READ]);
+    assert_eq!(reasons[0].roots, vec![1]);
+    assert!(!r.holes.0.iter().any(|h| h.name == refusal::UNRUN_WRITER_READ), "no refusal is named");
+    // Its colour target is tainted for every later reader, by surface and by memory range.
+    assert!(r.unrun.taint.images.contains_key(&target));
+    // A later draw that samples that surface runs, tainted: its origin is command 1, not the tainted draw 3.
+    let mut later = indexed_rig();
+    later.unrun = std::mem::take(&mut r.unrun);
+    later.seq = 7;
+    later.unrun.cmd = 7;
+    let (vs, mut ps, named) = textured(0x1000, 0x10_0200);
+    if let Some(Resolved::Image(t)) = ps.as_mut().map(|p| &mut p.resources[0]) {
+        *t = Tsharp::decode(&good_t(target));
+    }
+    *later.script.borrow_mut() = Some(Ok((vs, ps)));
+    later.store = Store(Ok(program(named, true)));
+    assert_eq!(later.auto(&regs_with(0x20_0000)), Verdict::Done);
+    assert!(later.unrun.taint.is_tainted(7), "{:?}", later.unrun.taint.cmds);
+    assert_eq!(later.unrun.taint.origin[&7], std::collections::BTreeSet::from([1]));
+    // Where it must change nothing: the same book without run-all refuses the first draw by name.
+    let mut r = indexed_rig();
+    r.unrun.cmd = 1;
+    r.unrun.note(GuestRange { base: 0x10_0100, len: 0x40 });
+    assert_eq!(r.auto(&regs_with(target)), Verdict::Skip(refusal::UNRUN_WRITER_READ));
+    assert!(r.unrun.taint.cmds.is_empty());
+}
+
+#[test]
+fn run_all_does_not_run_a_command_that_cannot_be_recorded() {
+    let mut r = indexed_rig();
+    r.unrun.run_all = true;
+    r.unrun.cmd = 1;
+    r.unrun.note(GuestRange { base: 0x10_0100, len: 0x40 });
+    r.store = Store(Err(hole::STORE_MISS));
+    assert_eq!(r.auto(&regs_with(0x10d0980000)), Verdict::Skip(hole::STORE_MISS));
+    assert!(r.unrun.taint.cmds.is_empty(), "a refused command is not marked tainted");
+    assert_eq!(r.holes.0[0].name, hole::STORE_MISS);
+}
+
+#[test]
+fn a_command_blocked_by_an_unrun_writer_that_also_misses_the_store_lists_both_reasons() {
+    let mut r = indexed_rig();
+    r.unrun.cmd = 1;
+    r.unrun.note(GuestRange { base: 0x10_0100, len: 0x40 });
+    r.store = Store(Err(hole::STORE_MISS));
+    assert_eq!(r.auto(&regs_with(0x10d0980000)), Verdict::Skip(hole::STORE_MISS));
+    assert_eq!(r.holes.1.len(), 1);
+    let also = &r.holes.1[0].also;
+    let c = also.iter().find(|a| a.name == refusal::UNRUN_WRITER_READ).unwrap_or_else(|| panic!("{also:?}"));
+    assert!(c.cascade && c.roots == vec![1], "{c:?}");
 }

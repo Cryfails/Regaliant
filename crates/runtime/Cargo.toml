@@ -14,6 +14,11 @@ rust-version.workspace = true
 name = "dsport"
 path = "src/main.rs"
 
+[features]
+# Test builds only: the translator caps every loop (`rdna/loop-watchdog`) and the native frame binds the record buffer
+# and reads it back each frame. Default builds run the game's loops as written.
+loop-watchdog = ["rdna/loop-watchdog"]
+
 [dependencies]
 sce-elf = { path = "../sce-elf" }
 dsconfig = { path = "../dsconfig" }

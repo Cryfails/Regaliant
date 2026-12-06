@@ -43,7 +43,9 @@
 
 #![allow(dead_code)]
 
-use super::compute::{At, BindKind, GuestRange, LOOP_WATCHDOG_STOPPED, LOOP_WATCHDOG_UNREAD, Verdict, WATCHDOG_SLOT_BYTES, WATCHDOG_SLOTS, refusal as cs_refusal};
+use super::compute::{At, BindKind, GuestRange, Verdict, refusal as cs_refusal};
+#[cfg(feature = "loop-watchdog")]
+use super::compute::{LOOP_WATCHDOG_STOPPED, LOOP_WATCHDOG_UNREAD, WATCHDOG_SLOT_BYTES, WATCHDOG_SLOTS};
 use super::issue::seam::{Area, BufRef, Ctx, DrawConsumer, GfxStage, GraphicsKey, GraphicsProgram, Hole, ImageUses, Surface, Use, hole};
 use super::reader::CommandCtx;
 use super::regs::{Regs, Space};
@@ -425,6 +427,7 @@ pub trait DrawDevice {
     /// The next frame of a session starts (the last was submitted and waited for): data given out by `upload` may be reused.
     fn begin_frame(&mut self) {}
     /// The loop watchdog's buffer, `WATCHDOG_SLOTS` slots of `WATCHDOG_SLOT_BYTES` (made at the first call).
+    #[cfg(feature = "loop-watchdog")]
     fn watchdog(&mut self) -> Result<vk::Buffer, &'static str> {
         Err(cs_refusal::WATCHDOG_UNAVAILABLE)
     }
@@ -439,6 +442,7 @@ pub struct VkDraw {
     mapped: *mut u8,
     used: u64,
     /// The loop watchdog's buffer (`WATCHDOG_SLOTS` slots), made at the first draw that has a loop.
+    #[cfg(feature = "loop-watchdog")]
     watchdog: Option<vk::Buffer>,
 }
 
@@ -449,7 +453,7 @@ impl VkDraw {
             return Err("the shader-object device is not up (direct::device::enable_tool before vk::init)".into());
         }
         let (ring, _mem, mapped) = c.host_buffer(RING_BYTES, vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::UNIFORM_BUFFER)?;
-        Ok(VkDraw { ring, mapped, used: 0, watchdog: None })
+        Ok(VkDraw { ring, mapped, used: 0, #[cfg(feature = "loop-watchdog")] watchdog: None })
     }
 }
 
@@ -581,6 +585,7 @@ impl DrawDevice for VkDraw {
     fn draw_indirect(&mut self, cb: vk::CommandBuffer, buffer: vk::Buffer, offset: u64, count: u32, stride: u32) {
         unsafe { crate::gpu::vk::ctx().device.cmd_draw_indirect(cb, buffer, offset, count, stride) };
     }
+    #[cfg(feature = "loop-watchdog")]
     fn watchdog(&mut self) -> Result<vk::Buffer, &'static str> {
         if let Some(b) = self.watchdog {
             return Ok(b);
@@ -714,6 +719,7 @@ pub enum Item {
     Image { binding: u32, res: usize },
     Sampler { binding: u32, res: usize },
     /// The stage's loop-watchdog scratch buffer: a slot of the draw lane's own zeroed buffer.
+    #[cfg(feature = "loop-watchdog")]
     Watchdog { binding: u32 },
     /// A T# the stage stores to (a storage image view in GENERAL).
     StorageImage { binding: u32, res: usize },
@@ -737,7 +743,11 @@ impl StageIo {
                 BindingKind::Image(res) => Item::Image { binding: b.binding, res },
                 BindingKind::Sampler(res) => Item::Sampler { binding: b.binding, res },
                 BindingKind::CompareSampler(_) => return Err(refusal::COMPARE_SAMPLER),
+                #[cfg(feature = "loop-watchdog")]
                 BindingKind::Watchdog => Item::Watchdog { binding: b.binding },
+                // A default build binds no watchdog: a stage whose translation has one is refused by name.
+                #[cfg(not(feature = "loop-watchdog"))]
+                BindingKind::Watchdog => return Err(cs_refusal::LOOP_WATCHDOG_NOT_BUILT),
                 BindingKind::StorageImage(res) => Item::StorageImage { binding: b.binding, res },
                 other => return Err(refusal::binding_kind(other)),
             });
@@ -862,6 +872,7 @@ fn check_program(program: &GraphicsProgram, stage: GfxStage, items: &[Item]) -> 
             Item::Buffer { res, .. } => named(res, BindKind::Buffer),
             Item::Image { res, .. } => named(res, BindKind::Image),
             Item::Sampler { res, .. } => named(res, BindKind::Sampler),
+            #[cfg(feature = "loop-watchdog")]
             Item::Watchdog { binding } => program.watchdogs.contains(&(stage, binding)),
             Item::StorageImage { binding, res } => program.storage_images.contains(&(stage, res as u32, binding)),
         };
@@ -886,6 +897,7 @@ enum UseKey {
     /// An indirect draw's argument records (an indirect-command read).
     Args { base: u64, len: u64 },
     /// The lane's loop-watchdog buffer, written by the shaders.
+    #[cfg(feature = "loop-watchdog")]
     Watchdog,
     /// A T# a pixel stage stores to.
     StorageTexture([u32; 8]),
@@ -916,6 +928,7 @@ pub struct DrawLane {
     group: Option<Group>,
     /// The state last recorded, and the command buffer it was recorded into.
     last: Option<(vk::CommandBuffer, EmitState)>,
+    #[cfg(feature = "loop-watchdog")]
     wd: WatchdogBook,
     /// The guest bases of the images the last prepared draw's stages store to (a refused draw names them to the
     /// image store: `ImageStore::refused_write`).
@@ -929,6 +942,7 @@ pub struct DrawLane {
 /// The loop watchdog's slots of the frame: the buffer is zeroed once, at the first draw that needs one, and each
 /// stage of a draw with a loop takes the next slot (the translation's record is `WATCHDOG_DWORDS` dwords at the
 /// start of it). The dispatch lane has its own buffer.
+#[cfg(feature = "loop-watchdog")]
 #[derive(Default)]
 struct WatchdogBook {
     buffer: Option<vk::Buffer>,
@@ -937,6 +951,7 @@ struct WatchdogBook {
     slots: Vec<At>,
 }
 
+#[cfg(feature = "loop-watchdog")]
 const WATCHDOG_RANGE: u64 = tr::WATCHDOG_DWORDS as u64 * 4;
 
 /// Why a draw is skipped, and where on screen (best effort: known once the targets decode).
@@ -1217,7 +1232,7 @@ fn note_target_writes(regs: &Regs, cx: &mut Ctx<'_>, unknown: &mut Option<&'stat
 
 impl DrawLane {
     pub fn new(dev: Box<dyn DrawDevice>, stages: Box<dyn Stages>) -> DrawLane {
-        DrawLane { dev, stages, group: None, last: None, wd: WatchdogBook::default(), stored: Vec::new(), named: BTreeSet::new(), wrote: reads::Wrote::default() }
+        DrawLane { dev, stages, group: None, last: None, #[cfg(feature = "loop-watchdog")] wd: WatchdogBook::default(), stored: Vec::new(), named: BTreeSet::new(), wrote: reads::Wrote::default() }
     }
 
     /// The real lane: the process's Vulkan device and the native stage decode.
@@ -1525,6 +1540,7 @@ impl DrawLane {
 
     /// Records the draw. Ok(true): drawn; Ok(false): nothing of it is inside the scissor.
     #[allow(clippy::too_many_arguments)]
+    #[cfg_attr(not(feature = "loop-watchdog"), allow(unused_variables))]
     fn draw_checked(
         &mut self, at: &At, c: &CommandCtx<'_>, cx: &mut Ctx<'_>, pair: &StagePair, program: &GraphicsProgram, tgt: &Targets, facts: &DsFacts,
         sel: ColorSelect, issue: &Issue,
@@ -1590,13 +1606,17 @@ impl DrawLane {
                         io.sampler(res)?;
                     }
                     Item::StorageImage { res, .. } => needs.push(UseKey::StorageTexture(io.storage_texture(res)?)),
-                    Item::Sgpr { .. } | Item::Watchdog { .. } => {}
+                    Item::Sgpr { .. } => {}
+                    #[cfg(feature = "loop-watchdog")]
+                    Item::Watchdog { .. } => {}
                 }
             }
         }
         // A stage with a loop writes its watchdog slot: the buffer is zeroed once, before any rendering instance
         // that uses it (a fill cannot be recorded inside one).
+        #[cfg(feature = "loop-watchdog")]
         let slots_needed = v_items.iter().chain(&p_items).filter(|i| matches!(i, Item::Watchdog { .. })).count();
+        #[cfg(feature = "loop-watchdog")]
         if slots_needed > 0 {
             if self.wd.slots.len() + slots_needed > WATCHDOG_SLOTS as usize {
                 return Err(cs_refusal::WATCHDOG_SLOTS_FULL);
@@ -1679,6 +1699,7 @@ impl DrawLane {
                         let (_, s) = group.storage.iter().find(|(k, _)| *k == t).ok_or(refusal::BINDING_MISMATCH)?;
                         stage_writes.push(DescWrite::StorageImage { binding, view: s.view });
                     }
+                    #[cfg(feature = "loop-watchdog")]
                     Item::Watchdog { binding } => {
                         let buffer = self.wd.buffer.ok_or(cs_refusal::WATCHDOG_UNAVAILABLE)?;
                         let offset = self.wd.slots.len() as u64 * WATCHDOG_SLOT_BYTES;
@@ -1901,7 +1922,9 @@ impl DrawLane {
                         let smp = cx.images.sampler_used(&s.0, s.1)?;
                         g.samplers.push((s, smp));
                     }
-                    Item::Sgpr { .. } | Item::Watchdog { .. } | Item::StorageImage { .. } => {}
+                    Item::Sgpr { .. } | Item::StorageImage { .. } => {}
+                    #[cfg(feature = "loop-watchdog")]
+                    Item::Watchdog { .. } => {}
                 }
             }
         }
@@ -1930,6 +1953,7 @@ impl DrawLane {
                         cx.io.rec.image_use(s.image, s.aspect, Use::Write);
                     }
                 }
+                #[cfg(feature = "loop-watchdog")]
                 UseKey::Watchdog => {
                     if let Some(buffer) = self.wd.buffer {
                         cx.io.rec.buffer_use(BufRef { buffer, offset: 0, len: WATCHDOG_SLOTS * WATCHDOG_SLOT_BYTES }, Use::Write);
@@ -2036,8 +2060,17 @@ impl DrawConsumer for DrawLane {
     /// translation counts each stopped invocation there and stores its program address (`LOOP_LIMIT`'s record).
     /// The draw itself already returned `Done`: a tripped loop is done with a loud hole, so a draw counted done is not
     /// a proof that its output is right.
+    #[cfg_attr(not(feature = "loop-watchdog"), allow(unused_variables))]
     fn frame_end(&mut self, cx: &mut Ctx<'_>) {
         self.end_group();
+        #[cfg(feature = "loop-watchdog")]
+        self.read_watchdog(cx);
+    }
+}
+
+#[cfg(feature = "loop-watchdog")]
+impl DrawLane {
+    fn read_watchdog(&mut self, cx: &mut Ctx<'_>) {
         let Some(buffer) = self.wd.buffer.filter(|_| !self.wd.slots.is_empty()) else { return };
         let mut bytes = vec![0u8; self.wd.slots.len() * WATCHDOG_SLOT_BYTES as usize];
         if cx.io.rec.read_back(BufRef { buffer, offset: 0, len: bytes.len() as u64 }, &mut bytes).is_err() {

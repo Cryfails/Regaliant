@@ -573,6 +573,7 @@ pub struct GraphicsProgram {
     pub bindings: Vec<(GfxStage, CsBinding)>,
     /// The descriptor binding of each stage's loop-watchdog scratch buffer (a stage with a loop has one: a PC safety
     /// record, not one of the game's inputs; the draw gives each draw its own zeroed slot and reads them back).
+    #[cfg(feature = "loop-watchdog")]
     pub watchdogs: Vec<(GfxStage, u32)>,
     /// Each stage's storage images: (stage, plan resource index, descriptor binding).
     pub storage_images: Vec<(GfxStage, u32, u32)>,

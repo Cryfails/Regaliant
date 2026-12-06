@@ -6,5 +6,10 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 
+[features]
+# Test builds only: loops get the instruction-count cap and the record binding (translate::LOOP_LIMIT).
+# Default builds translate every loop as the game wrote it.
+loop-watchdog = []
+
 [dependencies]
 rspirv = "0.13"

@@ -2730,3 +2730,252 @@ fn build_sharpen() -> Result<Vec<u32>, rspirv::dr::Error> {
     b.execution_mode(f, ExecutionMode::LocalSize, [SHARPEN_LOCAL, SHARPEN_LOCAL, 1]);
     Ok(b.module().assemble())
 }
+
+/// Invocations per workgroup of `desc_check`.
+pub fn desc_check_local_size() -> u32 {
+    64
+}
+
+/// Dwords of one job record of `desc_check`: `{first check, check count, patch address (low, high), patch dwords, code,
+/// address (low, high)}`.
+pub fn desc_check_job_dwords() -> u32 {
+    8
+}
+
+/// Dwords of one check record of `desc_check`: `{device address (low, high), expected word, mode, destination (low, high),
+/// pad, pad}`. Mode 0 compares the word with the expected one; mode 1 copies the device's word to the destination (a scalar
+/// load's data word: what the shader reads is the word the device holds, with no decode of it to be proven).
+pub fn desc_check_check_dwords() -> u32 {
+    8
+}
+
+/// The descriptor words a GPU-written read stood on, checked on the device (GPU-data plan, step 7). The CPU decoded
+/// a descriptor from the words the save holds (the "hint") where a shader of the frame wrote them; before the command
+/// that reads them, one invocation per job compares each word the decode stood on with the word the device holds now.
+/// All equal: the CPU's decode is the device's, nothing happens. Any different: the job's patch (a run of dwords of
+/// the command's SGPR block at a device address) is zeroed and one HOLE entry is appended to the refusal ring, whose
+/// `extra` is the first difference as `{actual (low), expected (high)}`.
+///
+/// Push constants `{jobs (low, high), job count, ring (low, high), seq, queue}`. The job records come first at the jobs
+/// address, then the check records (a job's checks start at its `first check`). No bindings.
+pub fn desc_check() -> Vec<u32> {
+    build_desc_check().expect("descriptor check kernel")
+}
+
+fn build_desc_check() -> Result<Vec<u32>, rspirv::dr::Error> {
+    let lit = Operand::LiteralBit32;
+    let mut b = Builder::new();
+    b.set_version(1, 3);
+    b.capability(Capability::Shader);
+    b.capability(Capability::Int64);
+    b.capability(Capability::PhysicalStorageBufferAddresses);
+    b.extension("SPV_KHR_physical_storage_buffer");
+    b.memory_model(spirv::AddressingModel::PhysicalStorageBuffer64, spirv::MemoryModel::GLSL450);
+    let void = b.type_void();
+    let bool_ = b.type_bool();
+    let u32t = b.type_int(32, 0);
+    let u64t = b.type_int(64, 0);
+    let v3 = b.type_vector(u32t, 3);
+    let p_dev = b.type_pointer(None, StorageClass::PhysicalStorageBuffer, u32t);
+    let pc = b.type_struct(vec![u32t; 7]);
+    b.decorate(pc, Decoration::Block, []);
+    for k in 0..7u32 {
+        b.member_decorate(pc, k, Decoration::Offset, [lit(4 * k)]);
+    }
+    let p_pc = b.type_pointer(None, StorageClass::PushConstant, pc);
+    let p_pcu = b.type_pointer(None, StorageClass::PushConstant, u32t);
+    let p_in = b.type_pointer(None, StorageClass::Input, v3);
+    let gid_v = global(&mut b, p_in, StorageClass::Input);
+    b.decorate(gid_v, Decoration::BuiltIn, [Operand::BuiltIn(BuiltIn::GlobalInvocationId)]);
+    let pcv = global(&mut b, p_pc, StorageClass::PushConstant);
+    let c = |b: &mut Builder, v: u32| b.constant_bit32(u32t, v);
+    let (c0, c1, c2, c3, c4, c5, c6, c7) = (c(&mut b, 0), c(&mut b, 1), c(&mut b, 2), c(&mut b, 3), c(&mut b, 4), c(&mut b, 5), c(&mut b, 6), c(&mut b, 7));
+    let c8 = c(&mut b, 8);
+    let c32_64 = b.constant_bit64(u64t, 32);
+    let c4_64 = b.constant_bit64(u64t, 4);
+    let c8_64 = b.constant_bit64(u64t, 8);
+    let rec_bytes = b.constant_bit64(u64t, 32);
+    let c16_64 = b.constant_bit64(u64t, 16);
+    let c12_64 = b.constant_bit64(u64t, 12);
+    let c20_64 = b.constant_bit64(u64t, 20);
+    let c32b_64 = b.constant_bit64(u64t, 32);
+    let head_bytes = b.constant_bit64(u64t, u64::from(crate::translate::ring::HEADER_BYTES));
+    let entry_bytes = b.constant_bit64(u64t, u64::from(crate::translate::ring::ENTRY_BYTES));
+    let hole_kind = c(&mut b, crate::translate::ring::KIND_HOLE);
+    let scope_dev = c1;
+    let sem_none = c0;
+    let fty = b.type_function(void, []);
+    let f = b.begin_function(void, None, FunctionControl::NONE, fty)?;
+    let (l_entry, l_work, l_end) = (b.id(), b.id(), b.id());
+    b.begin_block(Some(l_entry))?;
+    let g = b.load(v3, None, gid_v, None, [])?;
+    let gx = b.composite_extract(u32t, None, g, [0])?;
+    let pc_at = |b: &mut Builder, k: u32| -> Result<Word, rspirv::dr::Error> {
+        let kc = b.constant_bit32(u32t, k);
+        let p = b.access_chain(p_pcu, None, pcv, [kc])?;
+        b.load(u32t, None, p, None, [])
+    };
+    let njobs = pc_at(&mut b, 2)?;
+    let inside = b.u_less_than(bool_, None, gx, njobs)?;
+    b.selection_merge(l_end, SelectionControl::NONE)?;
+    b.branch_conditional(inside, l_work, l_end, [])?;
+    b.begin_block(Some(l_work))?;
+    let addr64 = |b: &mut Builder, lo: Word, hi: Word| -> Result<Word, rspirv::dr::Error> {
+        let lo64 = b.u_convert(u64t, None, lo)?;
+        let hi64 = b.u_convert(u64t, None, hi)?;
+        let hi64 = b.shift_left_logical(u64t, None, hi64, c32_64)?;
+        b.bitwise_or(u64t, None, lo64, hi64)
+    };
+    let word_at = |b: &mut Builder, a: Word| -> Result<Word, rspirv::dr::Error> {
+        let p = b.convert_u_to_ptr(p_dev, None, a)?;
+        b.load(u32t, None, p, Some(spirv::MemoryAccess::ALIGNED), [lit(4)])
+    };
+    let (jlo, jhi) = (pc_at(&mut b, 0)?, pc_at(&mut b, 1)?);
+    let jobs = addr64(&mut b, jlo, jhi)?;
+    let g64 = b.u_convert(u64t, None, gx)?;
+    let jb = b.i_mul(u64t, None, g64, c32b_64)?;
+    let job = b.i_add(u64t, None, jobs, jb)?;
+    let mut f_job = [c0; 8];
+    for (k, slot) in f_job.iter_mut().enumerate() {
+        let off = b.constant_bit64(u64t, 4 * k as u64);
+        let a = b.i_add(u64t, None, job, off)?;
+        *slot = word_at(&mut b, a)?;
+    }
+    let [first, n, plo, phi, pn, code, alo, ahi] = f_job;
+    // The checks follow the jobs: job count x 32 bytes, then 32 bytes each.
+    let nj64 = b.u_convert(u64t, None, njobs)?;
+    let jobs_bytes = b.i_mul(u64t, None, nj64, c32b_64)?;
+    let first64 = b.u_convert(u64t, None, first)?;
+    let first_bytes = b.i_mul(u64t, None, first64, rec_bytes)?;
+    let checks0 = b.i_add(u64t, None, jobs, jobs_bytes)?;
+    let checks = b.i_add(u64t, None, checks0, first_bytes)?;
+    // The comparison loop: `bad` (1 once a word differs), the first difference's actual and expected words.
+    let (l_head, l_body, l_cont, l_merge) = (b.id(), b.id(), b.id(), b.id());
+    let (i_next, bad_next, got_next, exp_next) = (b.id(), b.id(), b.id(), b.id());
+    b.branch(l_head)?;
+    b.begin_block(Some(l_head))?;
+    let i = b.phi(u32t, None, [(c0, l_work), (i_next, l_cont)])?;
+    let bad = b.phi(u32t, None, [(c0, l_work), (bad_next, l_cont)])?;
+    let got = b.phi(u32t, None, [(c0, l_work), (got_next, l_cont)])?;
+    let expd = b.phi(u32t, None, [(c0, l_work), (exp_next, l_cont)])?;
+    b.loop_merge(l_merge, l_cont, spirv::LoopControl::NONE, [])?;
+    let more = b.u_less_than(bool_, None, i, n)?;
+    b.branch_conditional(more, l_body, l_merge, [])?;
+    b.begin_block(Some(l_body))?;
+    let i64_ = b.u_convert(u64t, None, i)?;
+    let ib = b.i_mul(u64t, None, i64_, rec_bytes)?;
+    let rec = b.i_add(u64t, None, checks, ib)?;
+    let a0 = rec;
+    let a1 = b.i_add(u64t, None, rec, c4_64)?;
+    let a2 = b.i_add(u64t, None, rec, c8_64)?;
+    let a3 = b.i_add(u64t, None, rec, c12_64)?;
+    let a4 = b.i_add(u64t, None, rec, c16_64)?;
+    let a5 = b.i_add(u64t, None, rec, c20_64)?;
+    let (dlo, dhi, want) = (word_at(&mut b, a0)?, word_at(&mut b, a1)?, word_at(&mut b, a2)?);
+    let (mode, tlo, thi) = (word_at(&mut b, a3)?, word_at(&mut b, a4)?, word_at(&mut b, a5)?);
+    let dev = addr64(&mut b, dlo, dhi)?;
+    let have = word_at(&mut b, dev)?;
+    let copy = b.i_not_equal(bool_, None, mode, c0)?;
+    let (l_copy, l_copied) = (b.id(), b.id());
+    b.selection_merge(l_copied, SelectionControl::NONE)?;
+    b.branch_conditional(copy, l_copy, l_copied, [])?;
+    b.begin_block(Some(l_copy))?;
+    let target = addr64(&mut b, tlo, thi)?;
+    let tp = b.convert_u_to_ptr(p_dev, None, target)?;
+    b.store(tp, have, Some(spirv::MemoryAccess::ALIGNED), [lit(4)])?;
+    b.branch(l_copied)?;
+    b.begin_block(Some(l_copied))?;
+    let same_word = b.i_equal(bool_, None, have, want)?;
+    let is_copy_or_same = b.logical_or(bool_, None, same_word, copy)?;
+    let differs = b.logical_not(bool_, None, is_copy_or_same)?;
+    let was_clean = b.i_equal(bool_, None, bad, c0)?;
+    let first_diff = b.logical_and(bool_, None, differs, was_clean)?;
+    b.select(u32t, Some(got_next), first_diff, have, got)?;
+    b.select(u32t, Some(exp_next), first_diff, want, expd)?;
+    b.select(u32t, Some(bad_next), differs, c1, bad)?;
+    b.branch(l_cont)?;
+    b.begin_block(Some(l_cont))?;
+    b.i_add(u32t, Some(i_next), i, c1)?;
+    b.branch(l_head)?;
+    b.begin_block(Some(l_merge))?;
+    // A difference: one HOLE entry in the refusal ring.
+    let is_bad = b.i_not_equal(bool_, None, bad, c0)?;
+    let (l_bad, l_after) = (b.id(), b.id());
+    b.selection_merge(l_after, SelectionControl::NONE)?;
+    b.branch_conditional(is_bad, l_bad, l_after, [])?;
+    b.begin_block(Some(l_bad))?;
+    {
+        let (rlo, rhi) = (pc_at(&mut b, 3)?, pc_at(&mut b, 4)?);
+        let ring = addr64(&mut b, rlo, rhi)?;
+        let (seq, queue) = (pc_at(&mut b, 5)?, pc_at(&mut b, 6)?);
+        let count_p = b.convert_u_to_ptr(p_dev, None, ring)?;
+        let slot = b.atomic_i_add(u32t, None, count_p, scope_dev, sem_none, c1)?;
+        let cap_a = b.i_add(u64t, None, ring, c4_64)?;
+        let cap = word_at(&mut b, cap_a)?;
+        let room = b.u_less_than(bool_, None, slot, cap)?;
+        let full = b.logical_not(bool_, None, room)?;
+        let (l_over, l_over_d) = (b.id(), b.id());
+        b.selection_merge(l_over_d, SelectionControl::NONE)?;
+        b.branch_conditional(full, l_over, l_over_d, [])?;
+        b.begin_block(Some(l_over))?;
+        let over_a = b.i_add(u64t, None, ring, c8_64)?;
+        let over_p = b.convert_u_to_ptr(p_dev, None, over_a)?;
+        b.store(over_p, c1, Some(spirv::MemoryAccess::ALIGNED), [lit(4)])?;
+        b.branch(l_over_d)?;
+        b.begin_block(Some(l_over_d))?;
+        let (l_put, l_put_d) = (b.id(), b.id());
+        b.selection_merge(l_put_d, SelectionControl::NONE)?;
+        b.branch_conditional(room, l_put, l_put_d, [])?;
+        b.begin_block(Some(l_put))?;
+        let slot64 = b.u_convert(u64t, None, slot)?;
+        let at = b.i_mul(u64t, None, slot64, entry_bytes)?;
+        let at = b.i_add(u64t, None, at, head_bytes)?;
+        let entry = b.i_add(u64t, None, ring, at)?;
+        // {seq, code, addr (low, high), detail (queue), kind, extra (low, high)}.
+        for (k, v) in [seq, code, alo, ahi, queue, hole_kind, got, expd].into_iter().enumerate() {
+            let off = b.constant_bit64(u64t, 4 * k as u64);
+            let a = b.i_add(u64t, None, entry, off)?;
+            let p = b.convert_u_to_ptr(p_dev, None, a)?;
+            b.store(p, v, Some(spirv::MemoryAccess::ALIGNED), [lit(4)])?;
+        }
+        b.branch(l_put_d)?;
+        b.begin_block(Some(l_put_d))?;
+        b.branch(l_after)?;
+    }
+    b.begin_block(Some(l_after))?;
+    // The patch (when a difference was found and the job has one): the run of dwords zeroed.
+    let patch = addr64(&mut b, plo, phi)?;
+    let zero64 = b.constant_bit64(u64t, 0);
+    let has_patch = b.i_not_equal(bool_, None, patch, zero64)?;
+    let go = b.logical_and(bool_, None, is_bad, has_patch)?;
+    let count = b.select(u32t, None, go, pn, c0)?;
+    let (l_p_head, l_p_body, l_p_cont, l_p_merge, l_pre) = (b.id(), b.id(), b.id(), b.id(), b.id());
+    let pi_next = b.id();
+    b.branch(l_pre)?;
+    b.begin_block(Some(l_pre))?;
+    b.branch(l_p_head)?;
+    b.begin_block(Some(l_p_head))?;
+    let pi = b.phi(u32t, None, [(c0, l_pre), (pi_next, l_p_cont)])?;
+    b.loop_merge(l_p_merge, l_p_cont, spirv::LoopControl::NONE, [])?;
+    let pmore = b.u_less_than(bool_, None, pi, count)?;
+    b.branch_conditional(pmore, l_p_body, l_p_merge, [])?;
+    b.begin_block(Some(l_p_body))?;
+    let pi64 = b.u_convert(u64t, None, pi)?;
+    let pb = b.i_mul(u64t, None, pi64, c4_64)?;
+    let pa = b.i_add(u64t, None, patch, pb)?;
+    let pp = b.convert_u_to_ptr(p_dev, None, pa)?;
+    b.store(pp, c0, Some(spirv::MemoryAccess::ALIGNED), [lit(4)])?;
+    b.branch(l_p_cont)?;
+    b.begin_block(Some(l_p_cont))?;
+    b.i_add(u32t, Some(pi_next), pi, c1)?;
+    b.branch(l_p_head)?;
+    b.begin_block(Some(l_p_merge))?;
+    b.branch(l_end)?;
+    b.begin_block(Some(l_end))?;
+    b.ret()?;
+    b.end_function()?;
+    b.entry_point(ExecutionModel::GLCompute, f, "main", [gid_v]);
+    b.execution_mode(f, ExecutionMode::LocalSize, [64, 1, 1]);
+    let _ = (c2, c3, c4, c5, c6, c7, c8);
+    Ok(b.module().assemble())
+}

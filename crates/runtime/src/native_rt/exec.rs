@@ -4836,7 +4836,7 @@ static EXEC_IMG_CENSUS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 /// The executor's image slabs (`ImageArena`): bytes given out, slabs taken from the helper, made
 /// on the executor's thread, freed empty; and the images made with fewer levels than their T#s
 /// name, the uploads and stores past their chain left out (`images::chain_levels`).
-static EXEC_SLABS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+static EXEC_SLABS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
 /// The image slabs' free bytes (made and not given out): room for the next images, which take
 /// them first, so the room's check (`room_vram_pct`) does not count them as used. Counted, the
 /// holes textures given back left kept a walk past 75% of the budget, and textures kept going
@@ -5347,7 +5347,7 @@ fn memory_line_own(phys: u64, commit: u64) -> String {
     let (bl, bn, bm, bmn) = ::native::gpu::buffer_census();
     let ic = |i: usize| EXEC_IMG_CENSUS[i].load(Ordering::Relaxed);
     format!(
-        "{phys} MiB of memory and {commit} MiB of commit available; this process {private} MiB committed, {resident} MiB resident ({} page faults a second{}); video memory (the process) {vram}; the executor's images {} MiB (and {} MiB over main's memory; its image blocks and slabs {} MiB (the slabs' {} MiB given out, {} MiB free; slabs made ahead {}, on its thread {}, freed empty {}), {} images in memory of their own, {} made with fewer levels than their T#s name (their extent's chain; {} uploads past it left out), its imports of main's memory {} ({} MiB)), its mirror's pages {} MiB (in {} MiB of blocks; the written-bit map's {}; by owner: {}; bound so far by the records' V#s {} MiB, their global pointers with an extent {} MiB, without one {} MiB; records whose V#s claimed short of their range {}), its buffers {} MiB in video memory ({}) and {} MiB mapped ({}; the largest, MiB: {}), snapshots held {} MiB, queued uploads {} MiB",
+        "{phys} MiB of memory and {commit} MiB of commit available; this process {private} MiB committed, {resident} MiB resident ({} page faults a second{}); video memory (the process) {vram}; the executor's images {} MiB (and {} MiB over main's memory; its image blocks and slabs {} MiB (the slabs' {} MiB given out, {} MiB free; slabs made ahead {} ({} held now, {} freed unused), on its thread {}, freed empty {}), {} images in memory of their own, {} made with fewer levels than their T#s name (their extent's chain; {} uploads past it left out), its imports of main's memory {} ({} MiB)), its mirror's pages {} MiB (in {} MiB of blocks; the written-bit map's {}; by owner: {}; bound so far by the records' V#s {} MiB, their global pointers with an extent {} MiB, without one {} MiB; records whose V#s claimed short of their range {}), its buffers {} MiB in video memory ({}) and {} MiB mapped ({}; the largest, MiB: {}), snapshots held {} MiB, queued uploads {} MiB",
         fault_rate(),
         ws_cap_note(),
         EXEC_IMAGE_BYTES.load(Ordering::Relaxed) >> 20,
@@ -5356,6 +5356,8 @@ fn memory_line_own(phys: u64, commit: u64) -> String {
         EXEC_SLABS[0].load(Ordering::Relaxed) >> 20,
         EXEC_SLAB_FREE.load(Ordering::Relaxed) >> 20,
         EXEC_SLABS[1].load(Ordering::Relaxed),
+        EXEC_SLABS[6].load(Ordering::Relaxed),
+        EXEC_SLABS[7].load(Ordering::Relaxed),
         EXEC_SLABS[2].load(Ordering::Relaxed),
         EXEC_SLABS[3].load(Ordering::Relaxed),
         ic(3),
@@ -14733,6 +14735,11 @@ impl Run {
                     // and -023442. Given back again, at most 256 a round, the longest unused
                     // first, unless under pressure.)
                     let roomy = super::tex::on() && !pressed && VRAM_ROOMY.load(Ordering::Relaxed);
+                    // (Under video memory's pressure no image slab made ahead, the spares freed:
+                    // 256 MiB a memory type no image used.)
+                    if super::tex::on() {
+                        self.ex.images.set_ahead(!pressed);
+                    }
                     let (every, keep) = if pressed { (15, 30) } else { (120, 300) };
                     // (`DS_NATIVE_EXEC_EVICT_KEEP=<flips>`, diagnosis: the flips an unused image is
                     // kept, under memory pressure and with room too.)
@@ -14786,7 +14793,7 @@ impl Run {
                     let sc = self.ex.images.slab_counts;
                     let slab_used = self.ex.images.slab_used();
                     EXEC_SLAB_FREE.store(self.ex.images.slab_bytes.saturating_sub(slab_used), Ordering::Relaxed);
-                    for (i, v) in [slab_used, sc[0], sc[1], sc[2], self.ex.stats.levels_clamped, self.ex.stats.past_chain].into_iter().enumerate() {
+                    for (i, v) in [slab_used, sc[0], sc[1], sc[2], self.ex.stats.levels_clamped, self.ex.stats.past_chain, self.ex.images.ahead_now(), self.ex.images.ahead_freed].into_iter().enumerate() {
                         EXEC_SLABS[i].store(v, Ordering::Relaxed);
                     }
                     EXEC_MIRROR_BYTES.store(self.ex.mirror.pages * self.ex.mirror.page, Ordering::Relaxed);

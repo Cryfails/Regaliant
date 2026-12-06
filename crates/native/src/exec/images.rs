@@ -191,6 +191,9 @@ pub struct ImageArena {
     /// around `make_image` for its dummies, kept for the run: one in a slab kept that slab from
     /// emptying, its draining stuck there, run -203956).
     pub own_next: bool,
+    /// No slab made ahead (`set_ahead`), and the spares freed unused so far.
+    ahead_off: bool,
+    pub ahead_freed: u64,
     pub slab_bytes: u64,
     pub slab_counts: [u64; 3],
     /// Images whose memory of their own was freed.
@@ -231,6 +234,28 @@ impl ImageArena {
     /// as its images are given back and is freed (`give_back`).
     pub fn set_draining(&mut self, s: Option<u32>) {
         self.draining = s;
+    }
+
+    /// Slabs made ahead or not. Under video memory's pressure a spare slab (256 MiB a memory
+    /// type, made ahead whenever one is taken) is video memory no image uses: off, the spares are
+    /// freed and a slab is made when needed, on the executor's thread (2-4 ms each).
+    pub fn set_ahead(&mut self, on: bool) {
+        self.ahead_off = !on;
+        if on {
+            return;
+        }
+        if let Some(h) = self.helper.as_ref() {
+            let spare: Vec<vk::DeviceMemory> = h.ready.lock().unwrap_or_else(|e| e.into_inner()).drain().map(|(_, m)| m).collect();
+            for m in spare {
+                let _ = h.tx.send(SlabJob::Free(m));
+                self.ahead_freed += 1;
+            }
+        }
+    }
+
+    /// The slabs made ahead and not yet taken.
+    pub fn ahead_now(&self) -> u64 {
+        self.helper.as_ref().map_or(0, |h| h.ready.lock().unwrap_or_else(|e| e.into_inner()).len() as u64)
     }
 
     /// The slab being drained, while it stands.
@@ -298,7 +323,9 @@ impl ImageArena {
                         m
                     }
                 };
-                let _ = helper.tx.send(SlabJob::Make(mt));
+                if !self.ahead_off {
+                    let _ = helper.tx.send(SlabJob::Make(mt));
+                }
                 self.slab_bytes += SLAB;
                 let s = Slab { mt, mem, free: std::collections::BTreeMap::from([(0, SLAB)]), used: 0 };
                 let i = match self.slabs.iter().position(|s| s.is_none()) {
@@ -817,6 +844,18 @@ impl Exec {
         r
     }
 
+    /// Part of a page copied into `img` by `regions` (in `img`'s terms) after the work recorded so
+    /// far, the page kept: the blocks the GPU stored through an uncompressed view given back, into
+    /// a block-compressed image of the same memory made later.
+    pub fn page_copy(&mut self, img: &NImage, p: &Paged, regions: &[vk::BufferImageCopy]) -> Result<(), String> {
+        self.need_full();
+        let cb = self.cb()?;
+        unsafe { self.rc.cmd_copy_buffer_to_image(cb, p.buffer, img.image, vk::ImageLayout::GENERAL, regions) };
+        self.need_full();
+        self.stats.copies += 1;
+        Ok(())
+    }
+
     /// A page no longer needed (its image given up for good): freed once the GPU has passed the
     /// work recorded so far.
     pub fn drop_page(&mut self, p: Paged) {
@@ -897,6 +936,37 @@ impl Exec {
     /// stray store through a null buffer may land there). With `poison` (diagnosis) the record
     /// ring's bytes instead: garbage blocks. The number of regions.
     pub fn zero_image(&mut self, img: &NImage, poison: bool) -> Result<u32, String> {
+        self.zero_some(img, None, poison)
+    }
+
+    /// The parts (level, layer) of `img` named zeroed after the work recorded so far: a
+    /// block-compressed image's from the zero page as `zero_image`, another's cleared unless it
+    /// was zeroed as made (`zero_images`): a texture's parts not mapped at its first fill, mips
+    /// the title has not streamed in, without zeros staged and copied over the bus. The number
+    /// of regions or ranges.
+    pub fn zero_parts(&mut self, img: &NImage, parts: &[(u32, u32)]) -> Result<u32, String> {
+        let have = img.desc.levels.max(1);
+        let parts: Vec<(u32, u32)> = parts.iter().filter(|p| p.0 < have).copied().collect();
+        if parts.is_empty() {
+            return Ok(0);
+        }
+        if block_of(img.desc.format).is_some() {
+            return self.zero_some(img, Some(&parts), false);
+        }
+        if zero_images() || is_depth(img.desc.format) {
+            return Ok(0);
+        }
+        self.need_full();
+        let cb = self.cb()?;
+        let ranges: Vec<vk::ImageSubresourceRange> = parts.iter().map(|&(l, y)| vk::ImageSubresourceRange { aspect_mask: img.aspect, base_mip_level: l, level_count: 1, base_array_layer: if img.desc.ty3d { 0 } else { y }, layer_count: 1 }).collect();
+        unsafe { self.rc.cmd_clear_color_image(cb, img.image, vk::ImageLayout::GENERAL, &vk::ClearColorValue { uint32: [0; 4] }, &ranges) };
+        self.need_full();
+        self.stats.clears += 1;
+        Ok(ranges.len() as u32)
+    }
+
+    /// `zero_image` of every part, or of `parts` (level, layer) only.
+    fn zero_some(&mut self, img: &NImage, parts: Option<&[(u32, u32)]>, poison: bool) -> Result<u32, String> {
         let d = img.desc;
         let Some((bw, bh, bb)) = block_of(d.format) else { return Err(format!("{:?} is not block-compressed", d.format)) };
         let zb = super::ZERO_BYTES;
@@ -911,14 +981,21 @@ impl Exec {
         for level in 0..d.levels.max(1) {
             let (w, h) = ((d.width >> level).max(1), (d.height >> level).max(1));
             let (depth, layers) = if d.ty3d { ((d.layers >> level).max(1), 1) } else { (1, d.layers.max(1)) };
+            let sel: Vec<u32> = match parts {
+                None => (0..layers).collect(),
+                Some(ps) => ps.iter().filter(|p| p.0 == level && p.1 < layers).map(|p| p.1).collect(),
+            };
+            if sel.is_empty() {
+                continue;
+            }
             let (bx, by) = (w.div_ceil(bw), h.div_ceil(bh));
             let row = bx as u64 * bb as u64;
-            if depth == 1 && row * by as u64 * layers as u64 <= zb {
+            if parts.is_none() && depth == 1 && row * by as u64 * layers as u64 <= zb {
                 regions.push(region(level, 0, layers, 0, 0, 0, w, h));
                 continue;
             }
             for z in 0..depth {
-                for layer in 0..layers {
+                for &layer in &sel {
                     if row <= zb {
                         let rows = ((zb / row) as u32).max(1);
                         let mut y = 0;

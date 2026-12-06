@@ -53,7 +53,7 @@ pub fn on() -> bool {
 }
 
 /// Counts since boot (`line`).
-static STATS: [AtomicU64; 18] = [const { AtomicU64::new(0) }; 18];
+static STATS: [AtomicU64; 21] = [const { AtomicU64::new(0) }; 21];
 const FILLS: usize = 0;
 const FILL_BYTES: usize = 1;
 const FILL_US: usize = 2;
@@ -72,6 +72,19 @@ const UNKNOWN: usize = 14;
 const FILLER_US: usize = 15;
 const LATE_UNMAPPED: usize = 16;
 const FILLER_JOBS: usize = 17;
+/// The bytes of the parts not mapped at a first fill (zeroed): mips the title has not streamed in.
+const FILL_ZEROED_BYTES: usize = 18;
+/// The bytes of such parts copied in later, once the title mapped them.
+const ZEROED_IN_BYTES: usize = 19;
+/// The parts not mapped at a first fill zeroed by the GPU, not staged (`gpu_zeros`).
+const GPU_ZEROED_PARTS: usize = 20;
+
+/// `DS_NATIVE_FILL_GPU_ZEROS=0`: a first fill's parts not mapped staged as zeros, as before
+/// 2026-12-06 night (for the A/B).
+fn gpu_zeros() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_NATIVE_FILL_GPU_ZEROS").ok().as_deref() != Some("0"))
+}
 
 /// `DS_NATIVE_FILL_ASYNC=0`: first fills detiled on the executor's thread, as before 2026-12-06
 /// (for the A/B).
@@ -82,6 +95,12 @@ fn fill_async() -> bool {
 
 fn add(i: usize, n: u64) {
     STATS[i].fetch_add(n, Ordering::Relaxed);
+}
+
+/// The bytes of texture `n`'s parts its first fill zeroed, not mapped then (mips the title had
+/// not streamed in; some copied in since): the images census.
+pub fn zeroed_bytes(n: &NTex) -> u64 {
+    n.zeroed.iter().map(|&p| n.plan.packed(p as usize)).sum()
 }
 
 /// An image made zeroed for the GPU's writes (`images::Reg::tex_new`).
@@ -99,7 +118,7 @@ pub fn line() -> String {
     let s: Vec<u64> = STATS.iter().map(|a| a.load(Ordering::Relaxed)).collect();
     let (hw, hw_ns) = ::native::exec::host_writes::waited();
     format!(
-        "native textures: {} first fills ({} MiB, {:.0} ms on the executor's thread; {} pieces detiled by the fill thread, {:.0} ms, the submissions waiting for it {} times, {:.0} ms; {} parts not mapped zeroed, {} more found unmapped by the fill thread), {} images made zeroed for the GPU's writes, {} textures not filled (no layout or T#); {} checks ({} where the write watch could not tell), {} parts read, {} changed ({} MiB detiled again; the checking thread {:.0} ms, {} batches put off while it was busy), {} copied in ({:.0} ms on the executor's thread)",
+        "native textures: {} first fills ({} MiB, {:.0} ms on the executor's thread; {} pieces detiled by the fill thread, {:.0} ms, the submissions waiting for it {} times, {:.0} ms; {} parts not mapped zeroed ({} MiB, {} of them by the GPU), {} more found unmapped by the fill thread, {} MiB of them copied in once mapped), {} images made zeroed for the GPU's writes, {} textures not filled (no layout or T#); {} checks ({} where the write watch could not tell), {} parts read, {} changed ({} MiB detiled again; the checking thread {:.0} ms, {} batches put off while it was busy), {} copied in ({:.0} ms on the executor's thread)",
         s[FILLS],
         s[FILL_BYTES] >> 20,
         s[FILL_US] as f64 / 1e3,
@@ -108,7 +127,10 @@ pub fn line() -> String {
         hw,
         hw_ns as f64 / 1e6,
         s[FILL_ZEROED],
+        s[FILL_ZEROED_BYTES] >> 20,
+        s[GPU_ZEROED_PARTS],
         s[LATE_UNMAPPED],
+        s[ZEROED_IN_BYTES] >> 20,
         s[GPU_ZEROED],
         s[NOT_FILLED],
         s[CHECKS],
@@ -175,6 +197,12 @@ impl Plan {
         let l = tiling::layout(t.sw_mode, el, key.width, key.height, levels, block).ok_or_else(|| format!("swizzle mode {}", t.sw_mode))?;
         let size = l.size(layers);
         Ok(Plan { lay: Lay::D2(l), elem: 1 << el, block, layers, levels, size })
+    }
+
+    /// Part `i`'s level and layer, the image's.
+    pub fn level_layer(&self, i: usize) -> (u32, u32) {
+        let (m, l) = self.at(i);
+        (m as u32, l)
     }
 
     /// Its parts.
@@ -469,6 +497,32 @@ pub fn first_fill(ex: &mut Exec, img: &NImage, base: u64, plan: &Arc<Plan>, regi
     let (mut i, mut bytes, mut zeroed) = (0usize, 0u64, Vec::new());
     // (`DS_NATIVE_WATCH_INIT`: a watched base's bytes as filled, for their summary: here.)
     let mut seen: Option<Vec<u8>> = super::images::watch_init(base).then(Vec::new);
+    // (The parts the mapping names unmapped, mips the title has not streamed in, zeroed by the
+    // GPU, not staged: two thirds of the first fills' bytes were such zeros, written by the fill
+    // thread and copied over the bus, runs -222723 to -223527. One mapped since is copied in at
+    // its next check, as one the fill found unmapped.)
+    let all: Vec<usize> = (0..n).collect();
+    let staged: Vec<usize> = if seen.is_some() || !gpu_zeros() {
+        all
+    } else {
+        let t = map_table(base, plan, &all);
+        if t.whole {
+            all
+        } else {
+            let (m, u): (Vec<usize>, Vec<usize>) = all.into_iter().partition(|&p| t.parts[p]);
+            if !u.is_empty() {
+                let lp: Vec<(u32, u32)> = u.iter().map(|&p| plan.level_layer(p)).collect();
+                ex.zero_parts(img, &lp)?;
+                for &p in &u {
+                    zeroed.push(p as u32);
+                    add(FILL_ZEROED_BYTES, plan.packed(p));
+                }
+                add(GPU_ZEROED_PARTS, u.len() as u64);
+            }
+            m
+        }
+    };
+    let n = staged.len();
     let tx = (fill_async() && seen.is_none()).then(|| {
         FILL_TX.get_or_init(|| {
             let (tx, rx) = std::sync::mpsc::channel::<FillJob>();
@@ -478,17 +532,17 @@ pub fn first_fill(ex: &mut Exec, img: &NImage, base: u64, plan: &Arc<Plan>, regi
     });
     while i < n {
         let mut j = i + 1;
-        let mut len = (plan.packed(i) as usize).next_multiple_of(16);
+        let mut len = (plan.packed(staged[i]) as usize).next_multiple_of(16);
         while j < n {
-            let p = (plan.packed(j) as usize).next_multiple_of(16);
+            let p = (plan.packed(staged[j]) as usize).next_multiple_of(16);
             if len + p > PIECE {
                 break;
             }
             len += p;
             j += 1;
         }
-        let idx: Vec<usize> = (i..j).collect();
-        let (offs, len) = lay_out(plan, i..j);
+        let idx: Vec<usize> = staged[i..j].to_vec();
+        let (offs, len) = lay_out(plan, idx.iter().copied());
         // (The ring's bytes before the lock: taking them may wait for the GPU.)
         let (at, ptr) = ex.staging_block(len as u64)?;
         let table = map_table(base, plan, &idx);
@@ -502,6 +556,7 @@ pub fn first_fill(ex: &mut Exec, img: &NImage, base: u64, plan: &Arc<Plan>, regi
             for (&(p, _), m) in offs.iter().zip(&mapped) {
                 if !*m {
                     zeroed.push(p as u32);
+                    add(FILL_ZEROED_BYTES, plan.packed(p) as u64);
                 }
             }
             let parts: Vec<(usize, usize, bool)> = offs.iter().zip(&mapped).map(|(&(p, off), &m)| (p, off, m)).collect();
@@ -529,6 +584,7 @@ pub fn first_fill(ex: &mut Exec, img: &NImage, base: u64, plan: &Arc<Plan>, regi
                 if !*m {
                     dst[off..off + plan.packed(p) as usize].fill(0);
                     zeroed.push(p as u32);
+                    add(FILL_ZEROED_BYTES, plan.packed(p) as u64);
                 }
             }
             if let Some(v) = seen.as_mut() {
@@ -714,6 +770,9 @@ fn check(j: &Job, s: &mut Seen, pages: &mut Vec<u64>) -> Option<Ready> {
             s.hashes[i] = h;
         }
         if changed {
+            if before == ZEROED {
+                add(ZEROED_IN_BYTES, plan.packed(i));
+            }
             up.push(i);
         }
     }

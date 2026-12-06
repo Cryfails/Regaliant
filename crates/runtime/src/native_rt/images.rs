@@ -383,11 +383,20 @@ pub struct Reg {
     /// Each page's flip of giving back, and the pages dropped at `PAGED_MAX` so far.
     paged_at: HashMap<ImageKey, u64>,
     paged_dropped: u64,
+    /// Pages put back into an image made again under another key over the same memory, and the
+    /// GPU's images made again zeroed beside a page of their memory they could not take
+    /// (`page_for`).
+    paged_other: u64,
+    paged_unfit: u64,
+    /// Block-compressed images given their blocks as they were made (`feed_new`): from the
+    /// uncompressed view held, and from its content in system memory.
+    fed_at_make: [u64; 2],
     /// Native textures (`super::tex`): the textures the executor fills from guest memory itself.
     ntex: HashMap<ImageKey, super::tex::NTex>,
-    /// Native textures: the memory (base, width, height) of every image the executor wrote this
-    /// session, kept through evictions: never filled from guest memory again (`tex_new`).
-    gpu_made: HashSet<(u64, u32, u32)>,
+    /// Native textures: the memory (base, width, height) and kind of format of every image the
+    /// executor wrote this session (`gpu_mem`), kept through evictions: never filled from guest
+    /// memory again (`tex_new`).
+    gpu_made: HashSet<(u64, u32, u32, u32)>,
     /// Native textures given up since the checking thread's last batch (key, generation).
     ntex_forgot: Vec<(ImageKey, u64)>,
     /// Native textures: `new_image`'s caller makes the image to write it (a target, a storage
@@ -410,6 +419,17 @@ fn depth_view_format(depth: vk::Format, color: vk::Format) -> bool {
         F::D16_UNORM | F::D16_UNORM_S8_UINT => matches!(color, F::R16_UNORM | F::R16_SFLOAT | F::D16_UNORM | F::D16_UNORM_S8_UINT),
         _ => false,
     }
+}
+
+/// `Reg::gpu_made`'s key of `key`: its memory (base, width, height) and kind of format (a
+/// block-compressed family, else the bytes a texel). A texture the title streams later into
+/// memory the GPU drew at, of that size but another kind, is not the GPU's: the reflection
+/// probes' BC6H cubes over 256x256 RGBA8 targets' memory were made zeroed for the GPU's writes,
+/// never filled, and read so, runs -224328 to -225244.
+fn gpu_mem(key: &ImageKey) -> (u64, u32, u32, u32) {
+    let (r, lo, hi) = (key.format.as_raw(), vk::Format::BC1_RGB_UNORM_BLOCK.as_raw(), vk::Format::BC7_SRGB_BLOCK.as_raw());
+    let kind = if (lo..=hi).contains(&r) { 1000 + ((r - lo) / 2) as u32 } else { texel_size(key.format) };
+    (key.base, key.width, key.height, kind)
 }
 
 fn same_class(a: vk::Format, b: vk::Format) -> bool {
@@ -1522,10 +1542,10 @@ impl Reg {
     pub fn writable(&mut self, ex: &mut Exec, key: &ImageKey) -> Result<ImageKey, String> {
         // (Native textures: the image the GPU's from now on, never filled from guest memory again.)
         if super::tex::on() {
-            if watch_init(key.base) && !self.gpu_made.contains(&(key.base, key.width, key.height)) {
+            if watch_init(key.base) && !self.gpu_made.contains(&gpu_mem(key)) {
                 crate::info!("native exec: watch init: {:#x} {:?} {}x{}x{} written by the GPU from title flip {} on ({})", key.base, key.format, key.width, key.height, key.layers, self.title_flip, if self.ntex.contains_key(key) { "filled from guest memory before" } else { "not filled from guest memory" });
             }
-            self.gpu_made.insert((key.base, key.width, key.height));
+            self.gpu_made.insert(gpu_mem(key));
             self.tex_forget(key);
             return Ok(*key);
         }
@@ -1560,7 +1580,7 @@ impl Reg {
     fn for_gpu(&self, key: &ImageKey) -> bool {
         self.for_write
             || crate::gpu::images::is_depth(key.format)
-            || self.gpu_made.contains(&(key.base, key.width, key.height))
+            || self.gpu_made.contains(&gpu_mem(key))
             || self.storage_writes(key)
             || self.at_base.get(&key.base).is_some_and(|v| v.iter().any(|o| crate::gpu::images::is_depth(o.format)))
     }
@@ -1572,15 +1592,35 @@ impl Reg {
     fn tex_new(&mut self, ex: &mut Exec, key: &ImageKey) {
         let gpu = self.for_gpu(key);
         if gpu && watch_init(key.base) {
-            crate::info!("native exec: watch init: {:#x} {:?} {}x{}x{} made zeroed for the GPU's writes at title flip {} (to be written {}, depth {}, written before {}, a storage T# {})", key.base, key.format, key.width, key.height, key.layers, self.title_flip, self.for_write, crate::gpu::images::is_depth(key.format), self.gpu_made.contains(&(key.base, key.width, key.height)), self.storage_writes(key));
+            crate::info!("native exec: watch init: {:#x} {:?} {}x{}x{} made zeroed for the GPU's writes at title flip {} (to be written {}, depth {}, written before {}, a storage T# {})", key.base, key.format, key.width, key.height, key.layers, self.title_flip, self.for_write, crate::gpu::images::is_depth(key.format), self.gpu_made.contains(&gpu_mem(key)), self.storage_writes(key));
         }
-        // (A GPU image given back with its content in system memory: put back, the GPU's own.)
-        if gpu {
-            if let Some(p) = self.paged.remove(key) {
+        // (A GPU image given back with its content in system memory: put back, the GPU's own. Made
+        // again under its own key or under another over the same memory (another format of its
+        // class, other levels or layers): giving it back took the aliases of the keys the title
+        // samples it by, and the first of them to come back made it again zeroed, its content
+        // never put back. The character's face, compressed on the GPU as BC7 and sampled under
+        // another key, was given back at the title screen and came back black, runs -221052 to
+        // -221815.)
+        let page = self.page_for(key);
+        if let Some(pk) = page {
+            if let Some(mut p) = self.paged.remove(&pk) {
                 self.paged_bytes -= p.bytes;
-                self.paged_at.remove(key);
+                self.paged_at.remove(&pk);
+                let whole = pk == *key || (pk.levels >= key.levels && (key.ty3d || pk.layers >= key.layers));
                 let r = match self.images.get(key) {
-                    Some(img) => ex.page_in(&img.n, p),
+                    Some(img) => {
+                        if pk != *key {
+                            let (lv, ly) = (key.levels.max(1), if key.ty3d { u32::MAX } else { key.layers.max(1) });
+                            p.regions.retain(|r| r.image_subresource.mip_level < lv);
+                            for r in &mut p.regions {
+                                r.image_subresource.layer_count = r.image_subresource.layer_count.min(ly);
+                            }
+                        }
+                        // (A block-compressed image is made with its memory as it was: the levels
+                        // or layers its page does not hold zeroed first.)
+                        let zeroed = if !whole && block_format(key.format) { ex.zero_image(&img.n, false).map(|_| ()) } else { Ok(()) };
+                        zeroed.and_then(|()| ex.page_in(&img.n, p))
+                    }
                     None => {
                         ex.drop_page(p);
                         Err("no image".into())
@@ -1589,10 +1629,16 @@ impl Reg {
                 match r {
                     Ok(()) => {
                         let n = ex.stats.paged_in;
-                        if n <= 20 || n.is_power_of_two() {
+                        if pk != *key {
+                            self.paged_other += 1;
+                            if self.paged_other <= 20 || self.paged_other.is_power_of_two() {
+                                crate::info!("native exec: the GPU's image {:#x} {}x{}x{} {:?} ({} levels) made again at flip {} as {:?} {}x{}x{} ({} levels), its content put back from system memory{} ({} so far under another key)", pk.base, pk.width, pk.height, pk.layers, pk.format, pk.levels, self.now, key.format, key.width, key.height, key.layers, key.levels, if whole { "" } else { " for the levels and layers it held" }, self.paged_other);
+                            }
+                        } else if n <= 20 || n.is_power_of_two() {
                             crate::info!("native exec: the GPU's image {:#x} {}x{}x{} {:?} made again at flip {}, its content put back from system memory ({n} so far)", key.base, key.width, key.height, key.layers, key.format, self.now);
                         }
                         self.lost_gpu.remove(&(key.base, key.width, key.height));
+                        self.gpu_made.insert(gpu_mem(key));
                         self.drawn.insert(*key);
                         self.carried.insert(*key);
                         return;
@@ -1600,6 +1646,24 @@ impl Reg {
                     Err(e) => *self.why.entry(format!("page in: {}", e.chars().take(60).collect::<String>())).or_insert(0) += 1,
                 }
             }
+        }
+        // (A block-compressed image made where the GPU stored its blocks through an uncompressed
+        // view: given them now, from the view or its content in system memory if it was given
+        // back, as the flip's feed (`feed_blocks`) would have from the view itself. The view of
+        // the character's face, compressed at the load, was given back before the face was first
+        // drawn, and the face never got its blocks: black, run -222723.)
+        if block_format(key.format) && !key.ty3d && self.feed_new(ex, key) {
+            return;
+        }
+        if page.is_none() && gpu && !self.paged.is_empty() && self.paged.keys().any(|p| p.base == key.base) {
+            // (Made again zeroed beside a page of its memory it cannot take: counted and its reads
+            // watched, `zeroed_unread`, as a GPU image made again without its content.)
+            self.paged_unfit += 1;
+            if self.paged_unfit <= 20 || self.paged_unfit.is_power_of_two() {
+                let there: Vec<String> = self.paged.keys().filter(|p| p.base == key.base).take(3).map(|p| format!("{:?} {}x{}x{} ({} levels{})", p.format, p.width, p.height, p.layers, p.levels, if self.block_srcs.get(&key.base).is_some_and(|v| v.contains(p)) { ", a block view" } else { "" })).collect();
+                crate::info!("native exec: the GPU's image {:#x} {}x{}x{} {:?} ({} levels) made again zeroed at flip {} beside content of its memory in system memory it does not fit: {} ({} so far)", key.base, key.width, key.height, key.layers, key.format, key.levels, self.now, there.join(", "), self.paged_unfit);
+            }
+            self.zeroed_unread.insert(*key, self.now);
         }
         // (A GPU image given back, made again zeroed: its content lost unless the GPU writes it all
         // again before it is read, `keeps_content`.)
@@ -2120,6 +2184,86 @@ impl Reg {
         self.carried.contains(k) || self.write_flips.get(k).copied().unwrap_or(0) < PER_FRAME_WRITES || self.sampled_after(k, self.written_at.get(k).copied().unwrap_or(0))
     }
 
+    /// The page (`paged`) a new image of `key` takes: its own, else that of an image given back
+    /// over the same memory, of its size, kind and class of format (as `covering` would have
+    /// found the image itself), the one holding the most of its layers and levels.
+    fn page_for(&self, key: &ImageKey) -> Option<ImageKey> {
+        if self.paged.is_empty() {
+            return None;
+        }
+        if self.paged.contains_key(key) {
+            return Some(*key);
+        }
+        self.paged
+            .keys()
+            .filter(|p| p.base == key.base && p.width == key.width && p.height == key.height && p.ty3d == key.ty3d && (!key.ty3d || p.layers == key.layers) && same_class(p.format, key.format))
+            .max_by_key(|p| (p.layers.min(key.layers), p.levels.min(key.levels), p.layers, p.levels))
+            .copied()
+    }
+
+    /// A new block-compressed image `key` given the blocks the GPU stored through an uncompressed
+    /// view of its memory (`block_srcs`, a texel a block): from the view itself while it is held,
+    /// else from its content in system memory (`paged`, kept for the view), the levels the view
+    /// has, the rest zeroed. True when fed so.
+    fn feed_new(&mut self, ex: &mut Exec, key: &ImageKey) -> bool {
+        let bb = bc_block_bytes(key.format);
+        let fits = |s: &ImageKey| s.base == key.base && !block_format(s.format) && !s.ty3d && texel_size(s.format) == bb && s.width == key.width.div_ceil(4) && s.height == key.height.div_ceil(4);
+        let Some(srcs) = self.block_srcs.get(&key.base) else { return false };
+        // (Held: written through, or put back from system memory, `gpu_written`.)
+        let held = srcs.iter().filter(|s| fits(*s) && self.images.contains_key(*s) && self.gpu_written(s)).max_by_key(|s| self.write_gen.get(*s).copied().unwrap_or(0)).copied();
+        let paged = if held.is_some() { None } else { srcs.iter().filter(|s| fits(*s) && self.paged.contains_key(*s)).max_by_key(|s| self.paged_at.get(*s).copied().unwrap_or(0)).copied() };
+        if held.is_none() && paged.is_none() {
+            return false;
+        }
+        let Some(img) = self.images.get(key) else { return false };
+        // (Made with its memory as it was: zeroed first, block-compressed images are not.)
+        let mut r = ex.zero_image(&img.n, false).map(|_| ());
+        let (lv, ly) = (key.levels.max(1), key.layers.max(1));
+        if let Some(src) = held {
+            let s = &self.images[&src].n;
+            r = r.and_then(|()| ex.copy_blocks(s, &img.n, src.levels.min(lv).max(1), src.layers.min(ly).max(1)));
+        } else if let Some(src) = paged {
+            let p = &self.paged[&src];
+            let regions: Vec<vk::BufferImageCopy> = p
+                .regions
+                .iter()
+                .filter(|g| g.image_subresource.mip_level < lv)
+                .filter_map(|g| {
+                    let i = g.image_subresource.mip_level;
+                    let (w, h) = ((key.width >> i).max(1), (key.height >> i).max(1));
+                    (w.div_ceil(4) == g.image_extent.width && h.div_ceil(4) == g.image_extent.height).then(|| vk::BufferImageCopy {
+                        buffer_offset: g.buffer_offset,
+                        buffer_row_length: 0,
+                        buffer_image_height: 0,
+                        image_subresource: vk::ImageSubresourceLayers { aspect_mask: vk::ImageAspectFlags::COLOR, mip_level: i, base_array_layer: 0, layer_count: g.image_subresource.layer_count.min(ly) },
+                        image_offset: vk::Offset3D::default(),
+                        image_extent: vk::Extent3D { width: w, height: h, depth: 1 },
+                    })
+                })
+                .collect();
+            r = if regions.is_empty() { Err("no level of the view fits".into()) } else { r.and_then(|()| ex.page_copy(&img.n, p, &regions)) };
+        }
+        let src = held.or(paged).unwrap_or(*key);
+        if let Err(e) = r {
+            *self.why.entry(format!("blocks at a make: {}", e.chars().take(60).collect::<String>())).or_insert(0) += 1;
+            return false;
+        }
+        // (As `feed_blocks` marks a feed: a later store through the view feeds it again.)
+        self.fed.insert(*key, self.stores);
+        self.note_written(*key);
+        let by = self.written.get(&src).copied().unwrap_or(0);
+        self.written.insert(*key, by);
+        self.gpu_made.insert(gpu_mem(key));
+        self.lost_gpu.remove(&(key.base, key.width, key.height));
+        self.stats.block_feeds += 1;
+        self.fed_at_make[held.is_none() as usize] += 1;
+        let n = self.fed_at_make[0] + self.fed_at_make[1];
+        if n <= 20 || n.is_power_of_two() {
+            crate::info!("native exec: {:?} {}x{} ({} levels) at {:#x} made at flip {} with the blocks stored as {:?} {}x{} ({} levels){} ({n} so far)", key.format, key.width, key.height, key.levels, key.base, self.now, src.format, src.width, src.height, src.levels, if held.is_none() { ", from its content in system memory" } else { "" });
+        }
+        true
+    }
+
     /// Whether the GPU's image `k` can be given back with its content kept in system memory
     /// (`Exec::page_out`): one aspect (no stencil plane), under `PAGED_MAX` itself.
     fn pageable(&self, k: &ImageKey) -> bool {
@@ -2289,6 +2433,7 @@ impl Reg {
         let mib = |b: u64| b as f64 / (1u64 << 20) as f64;
         let (mut n, mut all, mut slab, mut own, mut shared) = (0u64, 0u64, 0u64, 0u64, 0u64);
         let (mut wn, mut wb, mut tn, mut tb, mut cn, mut cb) = (0u64, 0u64, 0u64, 0u64, 0u64, 0u64);
+        let (mut zn, mut zb) = (0u64, 0u64);
         // (Textures in use whose handles in the last `keep` flips were tables' only.)
         let (mut on, mut ob) = (0u64, 0u64);
         // (The GPU's images holding content a later flip read, kept, `keeps_content`.)
@@ -2335,6 +2480,10 @@ impl Reg {
             } else {
                 tn += 1;
                 tb += b;
+                if let Some(z) = self.ntex.get(k).map(super::tex::zeroed_bytes).filter(|&z| z > 0) {
+                    zn += 1;
+                    zb += z;
+                }
                 if self.last_use(k) + keep < now {
                     cn += 1;
                     cb += b;
@@ -2366,7 +2515,7 @@ impl Reg {
                 Some(format!("{:?} {:#x} {}x{}x{}{} {} levels {:.0} MiB {} {} (views {}: {})", d.format, k.base, d.width, d.height, d.layers, if d.ty3d { " 3d" } else if d.cube { " cube" } else { "" }, d.levels, mib(*b), if self.gpu_written(k) { "written" } else { "texture" }, if lu == 0 { "never used".to_string() } else { format!("used {} flips ago", now.saturating_sub(lu)) }, vu.len(), views.join(", ")))
             })
             .collect();
-        format!("{n} images, {:.0} MiB ({:.0} in slabs, {:.0} of their own, {:.0} over another device's; used in the last 2 flips {:.0} MiB, the last 8 {:.0}); written by the GPU {wn} ({:.0} MiB; of them holding content a later flip may read {kn}, {:.0} MiB ({} seen read so, {sn} written in fewer flips than {PER_FRAME_WRITES}, {:.0} MiB), never sampled {un}, {:.0} MiB; in system memory {} ({:.0} MiB); given back and made again zeroed so far {}, read before the GPU wrote them again {} directly and {} named in tables), textures {tn} ({:.0} MiB), of them unused for {keep} flips {cn} ({:.0} MiB) and used only through tables of views {on} ({:.0} MiB); by format: {}; the largest: {}", mib(all), mib(slab), mib(own), mib(shared), mib(r2), mib(r8), mib(wb), mib(kb), self.carried.len(), mib(sb), mib(ub), self.paged.len(), mib(self.paged_bytes), self.lost_gpu_remade, self.zeroed_read[0], self.zeroed_read[1], mib(tb), mib(cb), mib(ob), fmts.join(", "), big.join("; "))
+        format!("{n} images, {:.0} MiB ({:.0} in slabs, {:.0} of their own, {:.0} over another device's; used in the last 2 flips {:.0} MiB, the last 8 {:.0}); written by the GPU {wn} ({:.0} MiB; of them holding content a later flip may read {kn}, {:.0} MiB ({} seen read so, {sn} written in fewer flips than {PER_FRAME_WRITES}, {:.0} MiB), never sampled {un}, {:.0} MiB; in system memory {} ({:.0} MiB; put back under another key so far {}, made again zeroed beside one they did not fit {}; block-compressed images given their blocks as made {}, {} of them from there); given back and made again zeroed so far {}, read before the GPU wrote them again {} directly and {} named in tables), textures {tn} ({:.0} MiB; of it parts not mapped at their first fill, mips not streamed in then, {:.0} MiB in {zn}), of them unused for {keep} flips {cn} ({:.0} MiB) and used only through tables of views {on} ({:.0} MiB); by format: {}; the largest: {}", mib(all), mib(slab), mib(own), mib(shared), mib(r2), mib(r8), mib(wb), mib(kb), self.carried.len(), mib(sb), mib(ub), self.paged.len(), mib(self.paged_bytes), self.paged_other, self.paged_unfit, self.fed_at_make[0] + self.fed_at_make[1], self.fed_at_make[1], self.lost_gpu_remade, self.zeroed_read[0], self.zeroed_read[1], mib(tb), mib(zb), mib(cb), mib(ob), fmts.join(", "), big.join("; "))
     }
 
     /// Under video memory's pressure, after `evict_unused`: one slab drained at a time. Images

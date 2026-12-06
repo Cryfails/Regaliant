@@ -270,6 +270,7 @@ fn program(bindings: Vec<(GfxStage, CsBinding)>, pixel: bool) -> Arc<GraphicsPro
         #[cfg(feature = "loop-watchdog")]
         watchdogs: Vec::new(),
         storage_images: Vec::new(),
+        compare_samplers: Vec::new(),
         ps_early_tests: false,
         mrt: [None; 8],
     })
@@ -434,6 +435,7 @@ fn io(code_hash: u64, bindings: Vec<tr::Binding>, resources: Vec<Resolved>) -> S
         batched: false,
         sample_uses: Vec::new(),
         image_uses: Vec::new(),
+        compare_pairs: Vec::new(),
         unbounded_store: None,
     }
 }
@@ -725,6 +727,20 @@ fn bindings_this_lane_does_not_bind_refuse_by_name() {
     vs.address_mode = true;
     *r.script.borrow_mut() = Some(Ok((vs, Some(io(0xbb, vec![], vec![])))));
     assert_eq!(r.auto(&regs_with(0x10d0980000)), Verdict::Skip(refusal::ADDRESS_MODE));
+}
+
+#[test]
+fn compare_sampler_requires_a_pair_and_the_exact_store_slot() {
+    let mut stage = io(0, vec![bind(3, BindingKind::CompareSampler(0))], vec![]);
+    assert_eq!(stage.items().unwrap_err(), refusal::COMPARE_SAMPLER);
+    stage.compare_pairs.push((1, 0));
+    let items = stage.items().unwrap();
+    assert!(matches!(items.as_slice(), [Item::CompareSampler { binding: 3, res: 0 }]));
+
+    let mut program = program(vec![named(GfxStage::Pixel, 0, BindKind::Sampler)], true);
+    assert_eq!(check_program(&program, GfxStage::Pixel, &items), Err(refusal::STORE_BINDINGS_DIFFER));
+    Arc::get_mut(&mut program).unwrap().compare_samplers.push((GfxStage::Pixel, 0, 3));
+    assert_eq!(check_program(&program, GfxStage::Pixel, &items), Ok(()));
 }
 
 /// A pixel stage with a loop: its SGPR block and the translation's watchdog binding.

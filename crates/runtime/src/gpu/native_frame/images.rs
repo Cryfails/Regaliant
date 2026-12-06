@@ -48,7 +48,7 @@ use ash::vk;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
-pub use envelope::image_uses;
+pub use envelope::{image_uses, is_compare_sample};
 pub use sheet::hook as sheet_hook;
 
 // ---------------------------------------------------------------------------------------------
@@ -165,6 +165,8 @@ pub fn hole_name_of_save_kind(kind: &str) -> String {
 /// values of (bit 25, bank) give bit-identical results, twice: in compute with explicit-LOD samples (driver and title
 /// samplers, 7 LODs), gathers and fetches, and in pixel-shader draws with implicit-derivative LOD (7 samplers incl. an
 /// anisotropic one, 6 screen-space scales, 4 to 6 distinct mips chosen). Controls (dst_sel swap, base level + 1) differ.
+/// RDNA2 ISA Table 45 defines w6 bits 9:8 (LLC No-alloc) as cache allocation hints. All four values leave
+/// the texels unchanged. Vulkan chooses placement and caching for its own images.
 /// Every dword not listed is read whole.
 const UNMAPPED: [&[(u32, &str)]; 8] = [
     &[],
@@ -173,7 +175,7 @@ const UNMAPPED: [&[(u32, &str)]; 8] = [
     &[(0x7 << 25, "bc_swizzle")],
     &[(0x7 << 13, "w4_gap"), (0x7 << 29, "w4_upper")],
     &[(0xf, "array_pitch"), (!0xff & !(0x7 << 20) & !(1 << 25), "w5_upper")],
-    &[(!0xff, "w6")],
+    &[(!0x3ff, "w6")],
     &[(!0, "w7")],
 ];
 
@@ -340,14 +342,13 @@ pub fn texture_layers(words: &[u32; 8]) -> (u32, u32) {
 }
 
 /// The pure T# decode: the 8 words in, a checked description or a named refusal out. Checks run in this order:
-/// unread bits, resource level (the envelope), min lod, type, format, swizzle, mip range. The layout (`detile.rs`, the console's own pipe count) is
+/// unread bits, min lod, type, format, swizzle, mip range. The layout (`detile.rs`, the console's own pipe count) is
 /// not a refusal here: a surface `detile.rs` cannot lay out is a hole.
 pub fn texture_spec(words: &[u32; 8]) -> Result<TextureSpec, &'static str> {
     texture_spec_with(words, false, ImageUses::default())
 }
 
-/// [`texture_spec`] for a program that proved which image operations use the texture: a T# with the resource level bit
-/// clear is accepted when the use is inside a row of the measured envelope (`envelope.rs`).
+/// [`texture_spec`] for a program that proved which image operations use the texture.
 pub fn texture_spec_for(words: &[u32; 8], uses: ImageUses) -> Result<TextureSpec, &'static str> {
     texture_spec_with(words, false, uses)
 }
@@ -1093,6 +1094,7 @@ pub struct NativeImages {
     grown: u64,
     ledger: WriteLedger,
     samplers: HashMap<([u32; 4], bool), vk::Sampler>,
+    compare_formats: HashMap<vk::Format, bool>,
     staging: Vec<Staging>,
     /// The frame of a session the store is in (0 for the first).
     frame_no: u64,
@@ -1351,7 +1353,7 @@ fn plane_holes(pending: &[String], stencil: bool) -> impl Iterator<Item = &Strin
 
 impl NativeImages {
     pub fn new() -> NativeImages {
-        NativeImages { lax_unread: false, last_sampler_field: "", surfaces: HashMap::new(), grown: 0, ledger: WriteLedger::default(), samplers: HashMap::new(), staging: Vec::new(), frame_no: 0, graveyard: Vec::new(), stencil_of: HashMap::new(), touches: [0; 3], touches_native: [0; 3], fills: Vec::new(), fill_lines: Vec::new(), meta: metaclear::Pending::default() }
+        NativeImages { lax_unread: false, last_sampler_field: "", surfaces: HashMap::new(), grown: 0, ledger: WriteLedger::default(), samplers: HashMap::new(), compare_formats: HashMap::new(), staging: Vec::new(), frame_no: 0, graveyard: Vec::new(), stencil_of: HashMap::new(), touches: [0; 3], touches_native: [0; 3], fills: Vec::new(), fill_lines: Vec::new(), meta: metaclear::Pending::default() }
     }
 
     /// Removes `lo..hi` from the proven fills (a write was recorded there).
@@ -2059,7 +2061,7 @@ impl NativeImages {
 
     /// The surface of a T# (made at its first use), without the read check of [`ImageStore::texture`].
     fn texture_surface(&mut self, io: &mut Io<'_>, tsharp: &[u32; 8], write: bool, uses: ImageUses) -> Result<Surface, &'static str> {
-        // A store through the T# is an operation only an envelope row with the store op proves.
+        // A storage view reads existing contents only when its instructions also read.
         // The view reads when its uses say so; no declared use is taken as a read.
         let reads = uses.sample || uses.gather || uses.fetch || uses.other || uses == ImageUses::default();
         let uses = if write { ImageUses { store: true, ..uses } } else { uses };
@@ -2263,6 +2265,20 @@ impl ImageStore for NativeImages {
         self.sampler_inner(ssharp, false, uses)
     }
 
+    fn sampler_compare(&mut self, ssharp: &[u32; 4], compare: bool, uses: rres_sampler::SampleUses) -> Result<vk::Sampler, &'static str> {
+        self.sampler_inner(ssharp, compare, uses)
+    }
+
+    fn depth_compare_format(&mut self, format: vk::Format) -> bool {
+        *self.compare_formats.entry(format).or_insert_with(|| {
+            let c = ctx();
+            let mut p3 = vk::FormatProperties3::default();
+            let mut p2 = vk::FormatProperties2::default().push_next(&mut p3);
+            unsafe { c.instance.get_physical_device_format_properties2(c.pdev, format, &mut p2) };
+            p3.optimal_tiling_features.contains(vk::FormatFeatureFlags2::SAMPLED_IMAGE_DEPTH_COMPARISON)
+        })
+    }
+
     fn grown(&self) -> u64 {
         self.grown
     }
@@ -2406,12 +2422,16 @@ impl ImageStore for NativeImages {
     }
 
     fn survey_sampler(&self, ssharp: &[u32; 4], uses: rres_sampler::SampleUses) -> Option<&'static str> {
-        if self.samplers.contains_key(&(*ssharp, false)) {
+        self.survey_sampler_compare(ssharp, false, uses)
+    }
+
+    fn survey_sampler_compare(&self, ssharp: &[u32; 4], compare: bool, uses: rres_sampler::SampleUses) -> Option<&'static str> {
+        if self.samplers.contains_key(&(*ssharp, compare)) {
             return None;
         }
         let c = ctx();
         let caps = SamplerCaps { mirror_once: crate::gpu::vk::mirror_clamp(), max_lod_bias: c.limits.max_sampler_lod_bias, max_anisotropy: c.limits.max_sampler_anisotropy, anisotropy: crate::gpu::vk::sampler_anisotropy() };
-        rres_sampler::decode_for(*ssharp, false, caps, uses).err().map(rres_sampler::refusal_name)
+        rres_sampler::decode_for(*ssharp, compare, caps, uses).err().map(rres_sampler::refusal_name)
     }
 
     fn written(&self, base: u64) -> Option<Surface> {

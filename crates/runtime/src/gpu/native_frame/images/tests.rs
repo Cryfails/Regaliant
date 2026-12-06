@@ -29,7 +29,7 @@ fn texture_spec_reads_the_games_words() {
 #[test]
 fn texture_spec_names_what_it_cannot_map() {
     let n = |w: [u32; 8]| texture_spec(&w).unwrap_err();
-    assert_eq!(n(with(6, 1 << 8)), name::TEXTURE_WORDS);
+    assert_eq!(n(with(6, 1 << 10)), name::TEXTURE_WORDS);
     assert_eq!(n(with(7, 0x8000)), name::TEXTURE_WORDS);
     assert_eq!(n(with(5, 1)), name::TEXTURE_WORDS);
     assert_eq!(n(with(1, good()[1] | (1 << 8))), name::TEXTURE_MIN_LOD);
@@ -356,20 +356,22 @@ fn texture_spec_still_refuses_unproven_bits() {
     // The M2 frames' w6 values (0x5b, 0x88, 0xd7) are banks: read.
     assert!(texture_spec(&with(6, 0x5b)).is_ok());
     assert!(texture_spec(&with(5, 1 << 25)).is_ok());
-    // The bank does not hide the bits above it.
-    assert_eq!(unread(with(6, 0x15b)), Some("w6"));
+    // The hardware cache hint can be any of its four values, independently of the counter bank.
+    for value in 0..4 {
+        assert!(texture_spec(&with(6, 0x5b | (value << 8))).is_ok());
+    }
     assert_eq!(unread(with(6, 0x8000_00d7)), Some("w6"));
     // DCC fields without the compression bit: w6 above the bank and w7 refuse.
     assert_eq!(unread(with(6, 0x00f6_0000 & !DCC_ENABLE)), Some("w6"));
     assert_eq!(unread(with(7, 0x0010_ea7f)), Some("w7"));
-    assert_eq!(texture_spec(&with(6, 0x15b)).unwrap_err(), name::TEXTURE_WORDS);
-    // With the compression bit set: w6 bits 8-14 still refuse, the bank (7:0) and w6 bits 15 and up and w7 are read.
+    assert_eq!(texture_spec(&with(6, 0x45b)).unwrap_err(), name::TEXTURE_WORDS);
+    // With the compression bit set: w6 bits 10-14 still refuse. The bank, cache hint and DCC fields are read.
     let mut dcc = TITLE_A;
     assert_eq!(unread(dcc), None);
     dcc[6] |= 0xff;
     assert_eq!(unread(dcc), None);
     dcc[6] = TITLE_A[6] | (1 << 8);
-    assert_eq!(unread(dcc), Some("w6"));
+    assert_eq!(unread(dcc), None);
     dcc[6] = TITLE_A[6] | (1 << 14);
     assert_eq!(unread(dcc), Some("w6"));
     // w7 alone, without the compression bit in w6, refuses.

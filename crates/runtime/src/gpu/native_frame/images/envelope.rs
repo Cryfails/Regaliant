@@ -69,3 +69,11 @@ pub fn image_uses(insts: &[rdna::Inst], plan: &rdna::analysis::Plan) -> Vec<Imag
     }
     out
 }
+
+/// Whether an image instruction samples with depth comparison, as the translation reads it (`rdna` `translate/mem.rs`
+/// `sample`): a sample or gather whose modifier list (the name after `image_sample` or `image_gather4`, split at `_`)
+/// has the modifier `c`. `image_get_lod` has none; `cl` (clamp) and `cd` (derivatives) are other modifiers.
+pub fn is_compare_sample(name: &str) -> bool {
+    name.strip_prefix("image_sample_").or_else(|| name.strip_prefix("image_gather4_"))
+        .is_some_and(|mods| mods.split('_').any(|m| m == "c"))
+}

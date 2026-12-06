@@ -12,6 +12,7 @@ use crate::gpu::shaders::hash_words;
 use rdna::translate::{Spec, Stage};
 
 pub(crate) mod compute;
+pub(crate) mod fromsave;
 pub(in crate::gpu::native_pass) mod kinds;
 mod layout;
 mod native;

@@ -647,6 +647,13 @@ impl NativeWitness {
     }
 }
 
+/// A saved frame (no game, lane F1): the header record of the shader object at `h`, read from the guest
+/// range the replay mapped, as `shader_created` reads it from the game after relocation. `program_lo` is the
+/// stage's program register (0xC8 for an NGG stage, 0x8 for a pixel stage).
+pub(super) fn saved_header(h: u64, program_lo: u32) -> Option<Vec<u8>> {
+    Header::snapshot(h, program_lo).map(|header| header.bytes[..header.len].to_vec())
+}
+
 struct Header {
     len: usize,
     hash: u64,
@@ -1613,7 +1620,7 @@ pub(super) fn miss(family: Family, vs: &Prepared, ps: Option<&Prepared>, push: b
 
 /// The selected decoded instructions preserve all source words, including
 /// literal, DPP/SDWA and NSA words. Their extent is the same as program_code.
-fn code_words(insts: &[rdna::Inst], code_hash: u64) -> Option<Vec<u32>> {
+pub(super) fn code_words(insts: &[rdna::Inst], code_hash: u64) -> Option<Vec<u32>> {
     use rdna::{Enc, Ext};
     let last = insts.last()?;
     let len = last.pc as usize / 4 + usize::from(last.len);

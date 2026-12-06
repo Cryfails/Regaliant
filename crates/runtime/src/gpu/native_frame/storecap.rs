@@ -1,0 +1,189 @@
+//! `dsport --native-replay <save> --frame i --store-input <folder>`: the native store's capture input, made from a
+//! saved frame (lane F1, test tool).
+//!
+//! The frame's blocks are mapped into this process as the census does, and the native reader walks every queue
+//! seeded from `regs-<i>.bin` (the exact registers at the frame's start). At each draw the stages the registers
+//! bind are prepared by the old core's stage preparation, each stage's shader object is found next to its code
+//! (as the game lays it out), and `store::fromsave` writes the pair's record. The folder is a capture input for
+//! `dsport --native-objects prepare <folder> <store>`. A draw whose pair cannot be recorded is named, with the
+//! reason, in `store-input-<i>.txt` (one row per draw, then one per pair); nothing else is written.
+
+use super::census::{CleanRegs, MirrorHost, clean_copy, locate_header, map_frame};
+use super::effects::{Host, LabelBook};
+use super::file_host::{FileHost, Save};
+use super::reader::{CommandCtx, CommandHook, Reader};
+use super::trace;
+use crate::gpu::native_pass::direct::store::fromsave::{Made, SavedInput, Stage};
+use crate::gpu::shaders::{self, Prepared};
+use crate::hle::libs::agc_cmd::op;
+use parking_lot::Mutex;
+use std::collections::{BTreeMap, HashMap};
+use std::fmt::Write as _;
+use std::path::Path;
+use std::sync::Arc;
+
+/// Where a stage's shader object is, by the address of its code (None: no header next to the code).
+type Headers = HashMap<u64, Option<(u64, u8)>>;
+
+struct Row {
+    queue: String,
+    index: u64,
+    at: u64,
+    es: u64,
+    ps: u64,
+    es_header: Option<u64>,
+    ps_header: Option<u64>,
+    prim: u32,
+    outcome: Result<Made, String>,
+}
+
+#[derive(Default)]
+struct State {
+    input: SavedInput,
+    rows: Vec<Row>,
+    headers: Headers,
+}
+
+impl State {
+    /// The shader object next to `code`, registered as the game's own registration did (its size is known).
+    fn header(&mut self, code: u64) -> Option<(u64, u8)> {
+        *self.headers.entry(code).or_insert_with(|| locate_header(code).map(|(h, kind, _)| (h, kind)))
+    }
+
+    fn on_draw(&mut self, queue: &str, index: u64, c: &CommandCtx) {
+        let clean: CleanRegs = clean_copy(c.regs);
+        let prim = c.regs.uc.get(0x242).copied().unwrap_or(0);
+        let (es, ps) = (shaders::ngg_addr_of(&clean), shaders::ps_addr_of(&clean));
+        let (mut es_header, mut ps_header) = (None, None);
+        let outcome = (|| -> Result<Made, String> {
+            if es == 0 {
+                return Err("no_vertex_stage".into());
+            }
+            let eh = self.header(es);
+            es_header = eh.map(|(h, _)| h);
+            // A shader object of another stage kind next to the code would be a different program.
+            if eh.is_some_and(|(_, kind)| kind != 2) {
+                return Err("es_header_kind".into());
+            }
+            let vs: Prepared = shaders::prepare_ngg(&clean).map_err(|e| format!("prepare_es: {e}"))?;
+            let (ps_prepared, ph) = if ps == 0 {
+                (None, None)
+            } else {
+                let ph = self.header(ps);
+                ps_header = ph.map(|(h, _)| h);
+                if ph.is_some_and(|(_, kind)| kind != 1) {
+                    return Err("ps_header_kind".into());
+                }
+                (Some(shaders::prepare_ps(&clean).map_err(|e| format!("prepare_ps: {e}"))?), ph)
+            };
+            let vs_stage = Stage { prepared: &vs, header: eh.map(|(h, _)| h) };
+            let ps_stage = ps_prepared.as_ref().map(|prepared| Stage { prepared, header: ph.map(|(h, _)| h) });
+            let ctx = |index: u32| c.regs.ctx.get(index as usize).copied().unwrap_or(0);
+            self.input.add(c.at, prim, vs_stage, ps_stage, &ctx).map_err(str::to_string)
+        })();
+        self.rows.push(Row { queue: queue.to_string(), index, at: c.at, es, ps, es_header, ps_header, prim, outcome });
+    }
+}
+
+struct Hook {
+    shared: Arc<Mutex<State>>,
+    queue: String,
+    index: u64,
+}
+
+impl CommandHook for Hook {
+    fn command(&mut self, c: &CommandCtx) {
+        if matches!(c.opcode, op::DRAW_INDEX_2 | op::DRAW_INDEX_OFFSET_2 | op::DRAW_INDEX_AUTO | op::DRAW_INDEX_MULTI_AUTO
+            | op::DRAW_INDIRECT | op::DRAW_INDIRECT_MULTI | op::DRAW_INDEX_INDIRECT | op::DRAW_INDEX_INDIRECT_MULTI)
+        {
+            let shared = self.shared.clone();
+            shared.lock().on_draw(&self.queue, self.index, c);
+        }
+        self.index += 1;
+    }
+}
+
+fn queue_name(id: u32) -> String {
+    if id == crate::gpu::GFX { "gfx".to_string() } else { format!("acb{id:#x}") }
+}
+
+/// The census's walk, started from the frame's saved registers.
+fn walk(records: &[trace::Record], host: Arc<dyn Host>, put: &dyn Fn(u64, &[u32]), seeds: &[(u32, super::savefmt::RegSeed)], shared: &Arc<Mutex<State>>) {
+    let book = Arc::new(LabelBook::default());
+    let mut readers: Vec<Reader> = Vec::new();
+    for r in records {
+        let i = match readers.iter().position(|x| x.queue == r.queue) {
+            Some(i) => i,
+            None => {
+                let name = queue_name(r.queue);
+                let mut rd = Reader::new(&name, r.queue, r.queue != crate::gpu::GFX, host.clone(), book.clone());
+                if let Some((_, seed)) = seeds.iter().find(|(q, _)| *q == r.queue) {
+                    rd.seed(seed);
+                }
+                rd.hook = Some(Box::new(Hook { shared: shared.clone(), queue: name, index: 0 }));
+                readers.push(rd);
+                readers.len() - 1
+            }
+        };
+        match r.kind {
+            trace::KIND_SUBMISSION_START => readers[i].counts.submits += 1,
+            trace::KIND_INDIRECT_BUFFER | trace::KIND_SUBMISSION_BUFFER => {
+                put(r.base, &r.words);
+                if r.kind == trace::KIND_SUBMISSION_BUFFER {
+                    readers[i].run(r.base, r.words.len() as u32);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Makes the capture input of frame `frame` in `dir`. Returns the text of `store-input-<frame>.txt`.
+pub fn run(save: &Arc<Save>, host: &Arc<FileHost>, frame: usize, dir: &Path) -> Result<String, String> {
+    let seeds = save.regs(frame)?.ok_or("the save holds no registers for this frame (NFSAVE1): a store input needs regs-<i>.bin")?;
+    let (blocks, bytes, problems) = map_frame(save, frame)?;
+    let shared = Arc::new(Mutex::new(State::default()));
+    let records = trace::parse(&std::fs::read(save.trace_path(frame)).map_err(|e| format!("trace: {e}"))?)?;
+    host.reset(frame)?;
+    let mirror: Arc<dyn Host> = Arc::new(MirrorHost { inner: host.clone() });
+    let h2 = host.clone();
+    walk(&records, mirror, &move |a, w| h2.put(a, w), &seeds, &shared);
+    let state = Arc::try_unwrap(shared).map_err(|_| "store input still shared".to_string())?.into_inner();
+    let mut text = format!("# store input frame {frame}: {blocks} blocks, {:.1} MiB mapped from the save; registers seeded from regs-{frame}.bin\n", bytes as f64 / 1048576.0);
+    for p in &problems {
+        let _ = writeln!(text, "map_problem {p}");
+    }
+    let mut pairs: BTreeMap<u64, (Made, Vec<u64>, u64, u64)> = BTreeMap::new();
+    for r in &state.rows {
+        let hdr = |h: Option<u64>| h.map_or("none".to_string(), |h| format!("{h:#x}"));
+        match &r.outcome {
+            Ok(m) => {
+                let _ = writeln!(text, "draw {}#{} at {:#x} prim {:#x} es {:#x} header {} ps {:#x} header {} pair {:016x}",
+                    r.queue, r.index, r.at, r.prim & 0x3F, r.es, hdr(r.es_header), r.ps, hdr(r.ps_header), m.id);
+                let e = pairs.entry(m.id).or_insert_with(|| (m.clone(), Vec::new(), r.es, r.ps));
+                e.1.push(r.index);
+            }
+            Err(why) => {
+                let _ = writeln!(text, "draw {}#{} at {:#x} prim {:#x} es {:#x} header {} ps {:#x} header {} refused {why}",
+                    r.queue, r.index, r.at, r.prim & 0x3F, r.es, hdr(r.es_header), r.ps, hdr(r.ps_header));
+            }
+        }
+    }
+    let refused = state.rows.iter().filter(|r| r.outcome.is_err()).count();
+    let _ = writeln!(text, "draws {} recorded {} refused {refused} pairs {}", state.rows.len(), state.rows.len() - refused, pairs.len());
+    for (id, (m, draws, es, ps)) in &pairs {
+        let _ = writeln!(text, "pair {id:016x} draws {} es {es:#x} (code {:016x}, header {}) ps {} (code {}, header {}) push {} mode vs={} ps={} canonical {} controls_from_registers {} spec_differs {}",
+            draws.len(), m.vs_code_hash, if m.vs_header { "read" } else { "absent" },
+            if *ps == 0 { "none".to_string() } else { format!("{ps:#x}") },
+            m.ps_code_hash.map_or("-".to_string(), |h| format!("{h:016x}")), if m.ps_header { "read" } else { "absent" }, m.push,
+            m.vs_mode.unwrap_or("ok"), m.ps_mode.unwrap_or("ok"), m.canonical.as_deref().unwrap_or("ok"), m.controls_from_registers,
+            if m.spec_differs.is_empty() { "none".to_string() } else { m.spec_differs.join(",") });
+    }
+    if state.input.pair_count() > 0 {
+        state.input.write(dir)?;
+        let _ = writeln!(text, "wrote {} pairs to {}", state.input.pair_count(), dir.display());
+    } else {
+        let _ = writeln!(text, "no pair recorded; nothing written to {}", dir.display());
+    }
+    Ok(text)
+}

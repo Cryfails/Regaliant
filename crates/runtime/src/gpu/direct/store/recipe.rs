@@ -202,6 +202,35 @@ fn user_mask(count: u32, first: u32, width: u32) -> Result<u32, &'static str> {
     Ok(((1 << width) - 1) << first)
 }
 
+/// Which clause of `project`'s mode checks refuses a stage as `recipe_unsupported_mode`, by name (a report for
+/// a saved frame's pairs, lane F1: what a refusal needs). `None`: the mode checks admit it.
+pub(super) fn mode_clause(t: &Translated) -> Option<&'static str> {
+    let spec = &t.spec;
+    if spec.batched { return Some("spec_batched"); }
+    if spec.addresses { return Some("spec_addresses"); }
+    if spec.gpu_loads != 0 { return Some("spec_gpu_loads"); }
+    if spec.gpu_res != 0 { return Some("spec_gpu_res"); }
+    if spec.sgpr_ubo > 3 { return Some("spec_sgpr_ubo_over_3"); }
+    if spec.sgpr_pc.is_some_and(|pc| pc != tr::sgpr_pc_offset(spec.stage)) { return Some("spec_sgpr_pc_offset"); }
+    if t.out.batched { return Some("out_batched"); }
+    if t.out.bary_gs.is_some() { return Some("out_bary_gs"); }
+    let [sgpr, outputs @ ..] = t.out.bindings.as_slice() else { return Some("no_bindings") };
+    if !matches!(sgpr.kind, BindingKind::SgprData | BindingKind::SgprUniform) { return Some("first_binding_not_sgpr"); }
+    if t.plan.resources.iter().any(|res| res.kind == ResKind::ImageTable) { return Some("resource_image_table"); }
+    outputs.iter().find_map(|output| match output.kind {
+        BindingKind::Buffer(_) | BindingKind::Image(_) | BindingKind::ImageAlt(_) | BindingKind::StorageImage(_)
+            | BindingKind::StorageImageMips(_) | BindingKind::Sampler(_) | BindingKind::CompareSampler(_) => None,
+        BindingKind::ImageArray(_) => Some("binding_image_array"),
+        BindingKind::Gds => Some("binding_gds"),
+        BindingKind::Debug => Some("binding_debug"),
+        BindingKind::Watchdog => Some("binding_watchdog"),
+        BindingKind::LodStats => Some("binding_lod_stats"),
+        BindingKind::Address(_) => Some("binding_address"),
+        BindingKind::Marks => Some("binding_marks"),
+        BindingKind::SgprData | BindingKind::SgprUniform => Some("binding_sgpr_twice"),
+    })
+}
+
 pub(super) fn project(t: &Translated, record: &StageRecord, layout: &[Binding]) -> Result<Vec<RecipeRow>, &'static str> {
     let spec = &t.spec;
     if !supported(spec) || t.out.batched || t.out.bary_gs.is_some() { return Err(MODE); }

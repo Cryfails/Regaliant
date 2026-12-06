@@ -127,6 +127,8 @@ pub struct IssueRun {
     pub taint_map: Option<Vec<u8>>,
     /// The display buffer's surface was written by recorded work (else the picture is the hole pattern).
     pub display_written: bool,
+    /// The files `--dump-image` wrote for the frame (none without it).
+    pub dumped: Vec<std::path::PathBuf>,
 }
 
 /// Counts of the hole names, in name order.
@@ -196,6 +198,8 @@ pub struct Session {
     incomplete: bool,
     /// `--run-all`: every command that can run does, and input data nothing proved taints it instead of refusing it.
     run_all: bool,
+    /// `--dump-image` (the replay's test side): the images dumped after each frame's final submit.
+    dump: Option<super::dump::DumpPlan>,
 }
 
 impl Session {
@@ -204,12 +208,17 @@ impl Session {
     pub fn new(host: &Arc<FileHost>, frames: &[usize], consumers: Consumers) -> Result<Session, String> {
         let arena = GpuArena::build_run(host, frames)?;
         let rec = VkRecorder::new(arena.buffers(), arena.written.clone())?;
-        Ok(Session { parts: Some(Parts { consumers, rec, arena }), frames: frames.to_vec(), done: 0, dirty: arena::RangeSet::default(), incomplete: false, run_all: false })
+        Ok(Session { parts: Some(Parts { consumers, rec, arena }), frames: frames.to_vec(), done: 0, dirty: arena::RangeSet::default(), incomplete: false, run_all: false, dump: None })
     }
 
     /// `--run-all` (the replay's test side): see `taint.rs`. Set before the first frame.
     pub fn set_run_all(&mut self, on: bool) {
         self.run_all = on;
+    }
+
+    /// `--dump-image` (the replay's test side): see `dump.rs`. Set before the first frame.
+    pub fn set_dump(&mut self, plan: super::dump::DumpPlan) {
+        self.dump = Some(plan);
     }
 
     /// The guest ranges the last frame's recorded work wrote (the device bytes there are not the save's).
@@ -278,6 +287,15 @@ impl Session {
             (w.holes.0.clone(), w.holes.1.clone(), w.draws.clone(), w.dispatches.clone(), w.rec.submits, w.rec.buffer_barriers(), w.images.carry_note(), w.unrun.clone(), w.images.fill_notes(), w.tainted_at.clone())
         };
         let ms = t0.elapsed().as_secs_f64() * 1e3;
+        // The frame's work is complete on the card (the final submit waited on its fence): the replay's image dump.
+        let dumped = match &self.dump {
+            Some(plan) => {
+                let mut w = sh.world();
+                let w = &mut *w;
+                super::dump::run(plan, frame, display, &*w.images, &mut w.rec, &w.unrun).map_err(|e| format!("frame {frame}: image dump: {e}"))?
+            }
+            None => Vec::new(),
+        };
         // The consumers, the recorder and the arena go on to the next frame.
         let (consumers, mut rec, arena) = Shared::into_world(sh)?.into_parts();
         // What the device work wrote, and what the walk mirrored into the process's mapped copy.
@@ -344,7 +362,7 @@ impl Session {
         let summary = format!("native issue: {} holes ({}), {} draws and {} dispatches", holes.len(), counts.iter().map(|(n, c)| format!("{n} {c}")).collect::<Vec<_>>().join(", "), draws.total(), dispatches.total());
         // The display pixels that depend on tainted or refused work: a buffer no recorded command wrote is all of them.
         let taint_map = display.map(|d| if display_written { unrun.taint.map(d.address, d.width, d.height) } else { vec![1u8; d.width as usize * d.height as usize] });
-        Ok(IssueRun { holes, holes_txt: txt, native_png, holes_png, summary, draws, dispatches, taint_map, display_written })
+        Ok(IssueRun { holes, holes_txt: txt, native_png, holes_png, summary, draws, dispatches, taint_map, display_written, dumped })
     }
 }
 

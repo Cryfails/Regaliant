@@ -246,8 +246,17 @@ impl World {
     /// Runs `f` with the seam's context and the two consumers.
     pub fn with_ctx<R>(&mut self, f: impl FnOnce(&mut Ctx<'_>, &mut dyn DrawConsumer, &mut dyn DispatchConsumer) -> R) -> R {
         let World { images, shaders, draw, dispatch, rec, holes, arena, unrun, .. } = self;
+        let (unknown, noted) = (unrun.unknown, unrun.log.len());
         let mut cx = Ctx::replay(Io { arena: &*arena, rec: &mut *rec as &mut dyn Recorder, holes: &mut *holes as &mut dyn HoleSink }, &mut **images, &**shaders, unrun);
-        f(&mut cx, &mut **draw, &mut **dispatch)
+        let result = f(&mut cx, &mut **draw, &mut **dispatch);
+        if unrun.unknown != unknown {
+            images.memory_write_unknown();
+        } else {
+            for &(base, end, _) in &unrun.log[noted..] {
+                images.memory_written(GuestRange { base, len: end - base });
+            }
+        }
+        result
     }
 
     /// Ends an open rendering instance (before anything the walk records itself).
@@ -487,7 +496,9 @@ impl Host for QueueHost {
         };
         if not_recorded {
             w.unrun.cmd = Unrun::NO_CMD;
-            w.unrun.note(GuestRange { base: dst, len: bytes });
+            let r = GuestRange { base: dst, len: bytes };
+            w.unrun.note(r);
+            w.images.memory_written(r);
         }
         // What was copied from a range a shader wrote is that range's device copy, which the CPU view has not seen.
         if self.sh.written.overlaps(src, src + bytes) {

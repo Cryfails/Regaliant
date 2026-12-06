@@ -266,14 +266,14 @@ fn register_value(num: Num, width: u32, words: [u32; 2]) -> Result<vk::ClearColo
 
 /// The clear a DCC code asks for, on a colour target of `format`. `comp_swap`: CB_COLORn_INFO.COMP_SWAP; `words`:
 /// CB_COLORn_CLEAR_WORD0/1 (used by the register code only).
-pub fn dcc_clear(code: DccCode, format: vk::Format, comp_swap: u32, words: [u32; 2]) -> Result<vk::ClearColorValue, &'static str> {
+pub fn dcc_clear(code: DccCode, format: vk::Format, comp_swap: u32, words: Option<[u32; 2]>) -> Result<vk::ClearColorValue, &'static str> {
     match code {
         // Every bit 0 is zero in every colour format.
         DccCode::C0000 => Ok(if is_int(format) { vk::ClearColorValue { uint32: [0; 4] } } else { vk::ClearColorValue { float32: [0.0; 4] } }),
         DccCode::C0001 | DccCode::C1110 | DccCode::C1111 => {
-            // Alpha is channel 3 only for four components of the standard swap.
+            // Mixed codes need channel 3 to be alpha. All-one is independent of component order.
             let (num, width) = match rgba(format) {
-                Some(f) if comp_swap == 0 => f,
+                Some(f) if comp_swap == 0 || code == DccCode::C1111 => f,
                 _ => return Err(name::DCC_ALPHA_UNPROVEN),
             };
             let v = match code {
@@ -283,8 +283,8 @@ pub fn dcc_clear(code: DccCode, format: vk::Format, comp_swap: u32, words: [u32;
             };
             Ok(one_or_zero(num, width, v))
         }
-        DccCode::Register => match rgba(format) {
-            Some((num, width)) if comp_swap == 0 => register_value(num, width, words),
+        DccCode::Register => match (rgba(format), words) {
+            (Some((num, width)), Some(words)) if comp_swap == 0 => register_value(num, width, words),
             _ => Err(name::CLEAR_WORD_UNPROVEN),
         },
     }
@@ -363,11 +363,11 @@ pub struct MetaFill {
 /// What a target's metadata range finds among the pending fills.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Found {
-    /// No fill touches the range's first byte.
+    /// No fill touches the range.
     None,
     /// A fill holds the whole range.
     Whole(MetaFill),
-    /// A fill holds the first byte but not the whole range.
+    /// A fill touches the range without proving the whole range.
     Partial(MetaFill),
 }
 
@@ -404,19 +404,34 @@ impl Pending {
     /// A proven fill of `lo..hi` with `word` (the second fill replaces the first where they overlap).
     pub fn add(&mut self, lo: u64, hi: u64, word: u32) {
         self.subtract(lo, hi);
-        if lo < hi {
-            self.fills.push(MetaFill { lo, hi, word, index: self.seen });
+        // A metadata word must have the same byte phase throughout the range. The compute proof emits aligned stores.
+        if lo < hi && (lo | hi) & 3 == 0 {
+            let at = self.fills.partition_point(|f| f.lo < lo);
+            self.fills.insert(at, MetaFill { lo, hi, word, index: self.seen });
         }
         self.seen += 1;
     }
 
-    /// The fill that holds the metadata `lo..hi`.
+    /// The fill that holds the metadata `lo..hi`. A game clears one metadata block with several fills (a memset in pieces):
+    /// fills that follow each other with no gap and carry one word hold the range together, as one fill (the first piece's
+    /// number). A gap, or a piece with another word, leaves the range partial: its clear value is not one value.
     pub fn find(&self, lo: u64, hi: u64) -> Found {
-        match self.fills.iter().find(|f| f.lo <= lo && lo < f.hi) {
-            Some(&f) if hi <= f.hi => Found::Whole(f),
-            Some(&f) => Found::Partial(f),
-            None => Found::None,
+        if lo >= hi {
+            return Found::None;
         }
+        let at = self.fills.partition_point(|f| f.hi <= lo);
+        let Some(&first) = self.fills.get(at).filter(|f| f.lo < hi) else { return Found::None };
+        if first.lo > lo {
+            return Found::Partial(first);
+        }
+        let mut end = first.hi;
+        for next in &self.fills[at + 1..] {
+            if end >= hi || next.lo != end || next.word != first.word {
+                break;
+            }
+            end = next.hi;
+        }
+        if end >= hi { Found::Whole(MetaFill { hi: end, ..first }) } else { Found::Partial(first) }
     }
 
     /// A target took the metadata `lo..hi`: no later target takes it again.
@@ -478,41 +493,43 @@ mod tests {
         use vk::Format as F;
         // 0x00 is exact in every colour format.
         unsafe {
-            assert_eq!(dcc_clear(DccCode::C0000, F::R16G16B16A16_SFLOAT, 0, [0; 2]).unwrap().float32, [0.0; 4]);
-            assert_eq!(dcc_clear(DccCode::C0000, F::R8_UINT, 0, [0; 2]).unwrap().uint32, [0; 4]);
+            assert_eq!(dcc_clear(DccCode::C0000, F::R16G16B16A16_SFLOAT, 0, None).unwrap().float32, [0.0; 4]);
+            assert_eq!(dcc_clear(DccCode::C0000, F::R8_UINT, 0, None).unwrap().uint32, [0; 4]);
             // 0xC0 and 0x40 and 0x80: 1.0, the unsigned maximum, the signed maximum.
-            assert_eq!(dcc_clear(DccCode::C1111, F::R8G8B8A8_UNORM, 0, [0; 2]).unwrap().float32, [1.0; 4]);
-            assert_eq!(dcc_clear(DccCode::C0001, F::R16G16B16A16_SFLOAT, 0, [0; 2]).unwrap().float32, [0.0, 0.0, 0.0, 1.0]);
-            assert_eq!(dcc_clear(DccCode::C1110, F::R8G8B8A8_UINT, 0, [0; 2]).unwrap().uint32, [255, 255, 255, 0]);
-            assert_eq!(dcc_clear(DccCode::C1111, F::R16G16B16A16_SINT, 0, [0; 2]).unwrap().int32, [32767; 4]);
-            assert_eq!(dcc_clear(DccCode::C1111, F::R32G32B32A32_UINT, 0, [0; 2]).unwrap().uint32, [u32::MAX; 4]);
+            assert_eq!(dcc_clear(DccCode::C1111, F::R8G8B8A8_UNORM, 0, None).unwrap().float32, [1.0; 4]);
+            assert_eq!(dcc_clear(DccCode::C1111, F::R8G8B8A8_UNORM, 1, None).unwrap().float32, [1.0; 4]);
+            assert_eq!(dcc_clear(DccCode::C0001, F::R16G16B16A16_SFLOAT, 0, None).unwrap().float32, [0.0, 0.0, 0.0, 1.0]);
+            assert_eq!(dcc_clear(DccCode::C1110, F::R8G8B8A8_UINT, 0, None).unwrap().uint32, [255, 255, 255, 0]);
+            assert_eq!(dcc_clear(DccCode::C1111, F::R16G16B16A16_SINT, 0, None).unwrap().int32, [32767; 4]);
+            assert_eq!(dcc_clear(DccCode::C1111, F::R32G32B32A32_UINT, 0, None).unwrap().uint32, [u32::MAX; 4]);
         }
         // Alpha is not proven for another swap, a format of fewer channels or a packed one.
-        assert_eq!(dcc_clear(DccCode::C1111, F::R8G8B8A8_UNORM, 1, [0; 2]).err().unwrap(), name::DCC_ALPHA_UNPROVEN);
-        assert_eq!(dcc_clear(DccCode::C0001, F::R8G8_UNORM, 0, [0; 2]).err().unwrap(), name::DCC_ALPHA_UNPROVEN);
-        assert_eq!(dcc_clear(DccCode::C1110, F::A2B10G10R10_UNORM_PACK32, 0, [0; 2]).err().unwrap(), name::DCC_ALPHA_UNPROVEN);
+        assert_eq!(dcc_clear(DccCode::C1110, F::R8G8B8A8_UNORM, 1, None).err().unwrap(), name::DCC_ALPHA_UNPROVEN);
+        assert_eq!(dcc_clear(DccCode::C0001, F::R8G8_UNORM, 0, None).err().unwrap(), name::DCC_ALPHA_UNPROVEN);
+        assert_eq!(dcc_clear(DccCode::C1110, F::A2B10G10R10_UNORM_PACK32, 0, None).err().unwrap(), name::DCC_ALPHA_UNPROVEN);
     }
 
     #[test]
     fn a_register_clear_is_taken_only_when_the_bits_come_back() {
         use vk::Format as F;
         // 8888 unorm: R = 0x10, G = 0x20, B = 0x30, A = 0xFF.
-        let v = dcc_clear(DccCode::Register, F::R8G8B8A8_UNORM, 0, [0xFF30_2010, 0]).unwrap();
+        let v = dcc_clear(DccCode::Register, F::R8G8B8A8_UNORM, 0, Some([0xFF30_2010, 0])).unwrap();
         let f = unsafe { v.float32 };
         assert_eq!(f.map(|x| (x * 255.0).round() as u32), [0x10, 0x20, 0x30, 0xFF]);
         // 16 bit float: 1.0 (0x3C00), 0.5 (0x3800), -2.0 (0xC000), 0.
-        let v = dcc_clear(DccCode::Register, F::R16G16B16A16_SFLOAT, 0, [0x3800_3C00, 0x0000_C000]).unwrap();
+        let v = dcc_clear(DccCode::Register, F::R16G16B16A16_SFLOAT, 0, Some([0x3800_3C00, 0x0000_C000])).unwrap();
         assert_eq!(unsafe { v.float32 }, [1.0, 0.5, -2.0, 0.0]);
         // A NaN (0x7E00) is refused; the most negative snorm code has no bit-exact value.
-        assert_eq!(dcc_clear(DccCode::Register, F::R16G16B16A16_SFLOAT, 0, [0x0000_7E00, 0]).err().unwrap(), name::CLEAR_INEXACT);
-        assert_eq!(dcc_clear(DccCode::Register, F::R8G8B8A8_SNORM, 0, [0x0000_0080, 0]).err().unwrap(), name::CLEAR_INEXACT);
+        assert_eq!(dcc_clear(DccCode::Register, F::R16G16B16A16_SFLOAT, 0, Some([0x0000_7E00, 0])).err().unwrap(), name::CLEAR_INEXACT);
+        assert_eq!(dcc_clear(DccCode::Register, F::R8G8B8A8_SNORM, 0, Some([0x0000_0080, 0])).err().unwrap(), name::CLEAR_INEXACT);
         // Integers are exact; a signed value is sign extended.
-        let v = dcc_clear(DccCode::Register, F::R8G8B8A8_SINT, 0, [0x0000_00FF, 0]).unwrap();
+        let v = dcc_clear(DccCode::Register, F::R8G8B8A8_SINT, 0, Some([0x0000_00FF, 0])).unwrap();
         assert_eq!(unsafe { v.int32 }, [-1, 0, 0, 0]);
         // 32 bit components do not fit the two words; sRGB and another swap are unproven.
-        assert_eq!(dcc_clear(DccCode::Register, F::R32G32B32A32_UINT, 0, [0; 2]).err().unwrap(), name::CLEAR_WORD_UNPROVEN);
-        assert_eq!(dcc_clear(DccCode::Register, F::R8G8B8A8_SRGB, 0, [0; 2]).err().unwrap(), name::CLEAR_WORD_UNPROVEN);
-        assert_eq!(dcc_clear(DccCode::Register, F::R8G8B8A8_UNORM, 1, [0; 2]).err().unwrap(), name::CLEAR_WORD_UNPROVEN);
+        assert_eq!(dcc_clear(DccCode::Register, F::R32G32B32A32_UINT, 0, Some([0; 2])).err().unwrap(), name::CLEAR_WORD_UNPROVEN);
+        assert_eq!(dcc_clear(DccCode::Register, F::R8G8B8A8_SRGB, 0, Some([0; 2])).err().unwrap(), name::CLEAR_WORD_UNPROVEN);
+        assert_eq!(dcc_clear(DccCode::Register, F::R8G8B8A8_UNORM, 1, Some([0; 2])).err().unwrap(), name::CLEAR_WORD_UNPROVEN);
+        assert_eq!(dcc_clear(DccCode::Register, F::R8G8B8A8_UNORM, 0, None).err().unwrap(), name::CLEAR_WORD_UNPROVEN);
     }
 
     #[test]
@@ -574,6 +591,20 @@ mod tests {
         assert_eq!(f.index, 2);
         p.take(0x1000, 0x1000 + 0x48000);
         assert!(p.is_empty());
+        // A memset in pieces: fills that follow each other with one word hold the range together; a gap or another word does not.
+        let mut q = Pending::default();
+        for i in 0..8u64 {
+            q.add(0x10_0000 + i * 0x10000, 0x10_0000 + (i + 1) * 0x10000, 0);
+        }
+        assert!(matches!(q.find(0x10_0000, 0x10_0000 + 0x80000), Found::Whole(f) if f.lo == 0x10_0000 && f.hi == 0x18_0000 && f.word == 0));
+        assert!(matches!(q.find(0x10_0000, 0x10_0000 + 0x90000), Found::Partial(_)));
+        q.add(0x13_0000, 0x14_0000, 7);
+        assert!(matches!(q.find(0x10_0000, 0x10_0000 + 0x80000), Found::Partial(_)));
+        q.take(0x10_0000, 0x11_0000);
+        assert!(matches!(q.find(0x10_0000, 0x12_0000), Found::Partial(_)));
+        q.take(0x10_0000, 0x12_0000);
+        q.add(0x10_0000, 0x11_0000, 0);
+        assert!(matches!(q.find(0x10_0000, 0x12_0000), Found::Partial(_)));
         // A write over a fill removes it.
         p.add(0, 0x100, 0x40404040);
         p.subtract(0x40, 0x80);

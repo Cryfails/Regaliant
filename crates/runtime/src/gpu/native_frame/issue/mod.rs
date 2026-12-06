@@ -194,8 +194,8 @@ pub struct Session {
     done: usize,
     /// Guest ranges the last frame's recorded work wrote.
     dirty: arena::RangeSet,
-    /// The last frame had any hole.
-    incomplete: bool,
+    /// What the last frame may have written that the image store did not record (see [`seam::PrevWrites`]).
+    prev: seam::PrevWrites,
     /// `--run-all`: every command that can run does, and input data nothing proved taints it instead of refusing it.
     run_all: bool,
     /// `--dump-image` (the replay's test side): the images dumped after each frame's final submit.
@@ -208,7 +208,7 @@ impl Session {
     pub fn new(host: &Arc<FileHost>, frames: &[usize], consumers: Consumers) -> Result<Session, String> {
         let arena = GpuArena::build_run(host, frames)?;
         let rec = VkRecorder::new(arena.buffers(), arena.written.clone())?;
-        Ok(Session { parts: Some(Parts { consumers, rec, arena }), frames: frames.to_vec(), done: 0, dirty: arena::RangeSet::default(), incomplete: false, run_all: false, dump: None })
+        Ok(Session { parts: Some(Parts { consumers, rec, arena }), frames: frames.to_vec(), done: 0, dirty: arena::RangeSet::default(), prev: seam::PrevWrites::default(), run_all: false, dump: None })
     }
 
     /// `--run-all` (the replay's test side): see `taint.rs`. Set before the first frame.
@@ -242,7 +242,7 @@ impl Session {
         if !first {
             let changed = arena.begin_frame(frame, &self.dirty)?;
             rec.begin_frame(arena.written.clone());
-            consumers.images.begin_frame(&FrameStart { frame, changed: Arc::new(changed), prev_incomplete: self.incomplete });
+            consumers.images.begin_frame(&FrameStart { frame, changed: Arc::new(changed), prev: self.prev.clone() });
             consumers.draw.begin_frame();
             consumers.dispatch.begin_frame();
         }
@@ -301,7 +301,10 @@ impl Session {
         // What the device work wrote, and what the walk mirrored into the process's mapped copy.
         self.dirty = rec.take_dirty();
         self.dirty.union_with(&host.take_mirrored());
-        self.incomplete = !holes.is_empty();
+        // The writes the frame's refused and skipped commands may have made, for each surface's carry (`images.rs` `begin_frame`).
+        let mut ranges = unrun.ranges.clone();
+        ranges.union_with(&unrun.images);
+        self.prev = seam::PrevWrites { unknown_writer: unrun.unknown > 0, ranges: Arc::new(ranges), surfaces: Arc::new(unrun.taint.images.keys().copied().collect()) };
         self.parts = Some(Parts { consumers, rec, arena });
         self.done += 1;
         let counts = hole_counts(&holes);

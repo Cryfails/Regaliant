@@ -1858,6 +1858,31 @@ fn each_plane_of_a_depth_image_is_named_once_of_its_own() {
 }
 
 #[test]
+fn a_carried_surface_is_incomplete_only_where_a_refused_or_skipped_command_may_have_written_it() {
+    use super::super::issue::arena::RangeSet;
+    let none = PrevWrites::default();
+    let range = Some((0x10_0000u64, 0x1_0000u64));
+    // Nothing refused, skipped or tainted touched it: complete, whatever else the frame had.
+    assert!(!carried_incomplete(&none, 0x10_0000, range, None, false));
+    // The image store's own record: a writer of it was refused.
+    assert!(carried_incomplete(&none, 0x10_0000, range, None, true));
+    // A skipped command that may have written anywhere: no surface is known whole.
+    assert!(carried_incomplete(&PrevWrites { unknown_writer: true, ..PrevWrites::default() }, 0x10_0000, range, None, false));
+    // A skipped command wrote guest memory that meets the surface (or its stencil plane), and not one next to it.
+    let mut r = RangeSet::default();
+    r.add(0x10_8000, 0x10_9000);
+    let near = PrevWrites { ranges: Arc::new(r), ..PrevWrites::default() };
+    assert!(carried_incomplete(&near, 0x10_0000, range, None, false));
+    assert!(!carried_incomplete(&near, 0x20_0000, Some((0x20_0000, 0x1000)), None, false));
+    assert!(carried_incomplete(&near, 0x20_0000, Some((0x20_0000, 0x1000)), Some((0x10_8800, 0x100)), false));
+    // A surface with no known extent cannot be told apart from the ranges: they count when there are any.
+    assert!(carried_incomplete(&near, 0x20_0000, None, None, false));
+    assert!(!carried_incomplete(&none, 0x20_0000, None, None, false));
+    // The replay's taint book names the surface.
+    assert!(carried_incomplete(&PrevWrites { surfaces: Arc::new([0x20_0000u64].into_iter().collect()), ..PrevWrites::default() }, 0x20_0000, Some((0x20_0000, 0x1000)), None, false));
+}
+
+#[test]
 fn a_whole_image_metadata_clear_drops_the_carried_name() {
     let p = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
     // A carried D32 target and an HTILE clear: no names left.

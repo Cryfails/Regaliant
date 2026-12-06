@@ -223,7 +223,7 @@ impl seam::ImageStore for Imgs {
     fn refused_write(&mut self, base: u64) {
         self.writes.push(("refused", base));
     }
-    fn unproven_contents(&self, base: u64, lo: u32, _hi: u32) -> Option<(&'static str, u32)> {
+    fn unproven_contents(&self, base: u64, lo: u32, _hi: u32, _layers: (u32, u32)) -> Option<(&'static str, u32)> {
         self.unproven.iter().find(|(b, _)| *b == base).map(|(_, n)| (*n, lo))
     }
     fn start_holes(&self, base: u64) -> Vec<Hole> {

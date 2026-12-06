@@ -1382,6 +1382,7 @@ impl SeamCompute {
         let mut bound: Vec<Bound> = Vec::with_capacity(plan.resources.len());
         // The pages of this submission's version to put on the device before the dispatch reads them (`swap_pages`).
         let mut swaps: Vec<(u64, u32)> = Vec::new();
+        let mut grown = cx.images.grown();
         // The first read of memory a skipped command may have written (named after the loop, so that the refusals
         // the resources have of their own keep their names).
         let mut unrun_read: Option<(&'static str, u64, Option<u32>)> = None;
@@ -1438,6 +1439,14 @@ impl SeamCompute {
                     }
                     let uses = analysed.image_uses.get(i).copied().unwrap_or_default();
                     let surface = cx.images.texture_used(&mut cx.io, &w, res.written, uses).map_err(|n| Why::named(refusal::IMAGE_UNRESOLVED, n, t.base))?;
+                    // This read made a surface's image larger (more layers than an earlier bind named): a handle an earlier
+                    // binding of this dispatch holds on that base is the image that was replaced.
+                    if cx.images.grown() != grown {
+                        grown = cx.images.grown();
+                        if bound.iter().any(|b| matches!(b, Bound::Image { surface: s, .. } if s.base == surface.base)) {
+                            return Err(Why::named(refusal::IMAGE_UNRESOLVED, super::images::name::SURFACE_GROWN_IN_FETCH, t.base));
+                        }
+                    }
                     // A texture a skipped buffer write may have overwritten (an image a skipped command would have
                     // written is the image store's: `read_before_write` by the surface's base).
                     if super::images::texture_bytes(&w).is_ok_and(|r| cx.unrun.covers_memory(r)) {
@@ -1449,7 +1458,7 @@ impl SeamCompute {
                     // A read of anything else is refused by name with the first level.
                     let (lo, hi) = if res.written { (t.base_level, t.base_level) } else { (t.base_level, t.last_level) };
                     if res.read && cx.unrun.is_replay() {
-                        if let Some((name, level)) = cx.images.unproven_contents(t.base, lo, hi) {
+                        if let Some((name, level)) = cx.images.unproven_contents(t.base, lo, hi, super::images::texture_layers(&w)) {
                             unrun_read.get_or_insert((name, t.base, Some(level)));
                         }
                     }
@@ -1555,7 +1564,7 @@ impl SeamCompute {
         // image it read had its contents proven above, so what it wrote rests on proven contents all the way down.
         for b in &bound {
             if let Bound::Image { written: true, words, surface, .. } = b {
-                cx.images.mark_written_levels(surface.base, Tsharp::decode(words).base_level, Tsharp::decode(words).base_level);
+                cx.images.mark_written_levels(surface.base, Tsharp::decode(words).base_level, Tsharp::decode(words).base_level, super::images::texture_layers(words));
             }
         }
         for b in &bound {
@@ -1675,7 +1684,7 @@ impl SeamCompute {
                 Store::Buffer(r) => cx.unrun.note(r),
                 Store::Image(w) => {
                     let t = Tsharp::decode(&w);
-                    cx.images.refused_write_levels(t.base, t.base_level, t.last_level);
+                    cx.images.refused_write_levels(t.base, t.base_level, t.last_level, super::images::texture_layers(&w));
                     match super::images::texture_write_bytes(&w) {
                         Ok(r) => cx.unrun.note_image(r),
                         Err(why) => {

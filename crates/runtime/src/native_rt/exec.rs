@@ -9493,6 +9493,8 @@ struct XStats {
     /// background (`general_on`).
     general_uses: u64,
     general_uses_gfx: u64,
+    /// Of them, by a dynamic form (`general_of`'s `DYN_FORM`): dispatches and draws.
+    dyn_uses: [u64; 2],
     /// Dispatches made alone while their program's batched pipeline was made (`batch_later`).
     batch_later: u64,
     gfx_waits: u64,
@@ -13840,7 +13842,7 @@ impl Run {
                     crate::info!("native exec: compute pipelines so far: {} made on the executor's thread, {} taken built ahead of {} started (building {:.0} ms in all wherever it ran; the dispatches waiting {:.0} ms for the ones built ahead)", self.stats.pipes.saturating_sub(self.stats.prebuilt), self.stats.prebuilt, self.stats.prebuilds, self.stats.compile.as_secs_f64() * 1e3, self.stats.prebuild_wait.as_secs_f64() * 1e3);
                     crate::info!("native exec: graphics pipelines so far: {} made at their draw on the executor's thread ({:.0} ms), {} taken built ahead of {} started (the draws waiting {:.0} ms for the ones built ahead)", self.stats.gfx_pipes.saturating_sub(self.stats.gfx_prebuilt), self.stats.gfx_inline.as_secs_f64() * 1e3, self.stats.gfx_prebuilt, self.stats.gfx_prebuilds, self.stats.gfx_prebuild_wait.as_secs_f64() * 1e3);
                     if self.stats.miss_scans > 0 {
-                        crate::info!("native exec: pipelines started on the workers at a miss so far: {} for the work queued then ({} scans, {:.1} ms); dispatches and draws served by a general form while their variant was made: {} and {}; dispatches made alone while their batched pipeline was made: {}", self.stats.miss_started, self.stats.miss_scans, self.stats.miss_time.as_secs_f64() * 1e3, self.stats.general_uses, self.stats.general_uses_gfx, self.stats.batch_later);
+                        crate::info!("native exec: pipelines started on the workers at a miss so far: {} for the work queued then ({} scans, {:.1} ms); dispatches and draws served by a general form while their variant was made: {} and {} (by a dynamic form {} and {}); dispatches made alone while their batched pipeline was made: {}", self.stats.miss_started, self.stats.miss_scans, self.stats.miss_time.as_secs_f64() * 1e3, self.stats.general_uses, self.stats.general_uses_gfx, self.stats.dyn_uses[0], self.stats.dyn_uses[1], self.stats.batch_later);
                     }
                     if let Some(pb) = self.prebuild.as_ref().filter(|_| self.stats.prep_started > 0) {
                         let ready = pb.done.0.lock().keys().filter(|k| pb.prep_keys.contains(k)).count();
@@ -15154,6 +15156,7 @@ impl Run {
                     }
                     if self.prebuild.is_some() {
                         key = (pkey.0, pkey.1, pkey.2, pkey.3, class_key(&gclasses), batched);
+                        self.stats.dyn_uses[0] += gclasses.iter().any(|&(r, _)| r == DYN_FORM) as u64;
                         classes = gclasses;
                         self.stats.general_uses += 1;
                     }
@@ -15497,6 +15500,7 @@ impl Run {
                     }
                     if self.prebuild.is_some() {
                         key = gkey;
+                        self.stats.dyn_uses[1] += gv.iter().chain(&gp).any(|&(r, _)| r == DYN_FORM) as u64;
                         (vclasses, pclasses) = (gv, gp);
                         self.stats.general_uses_gfx += 1;
                     }

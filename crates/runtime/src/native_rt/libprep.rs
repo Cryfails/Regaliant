@@ -283,7 +283,28 @@ struct LibGfx {
     forms: Vec<super::draws::PsState>,
     /// Its semantic words (a pixel stage's inputs, a vertex stage's outputs), for the check.
     sem: Vec<u32>,
+    /// Whether it is the executable's own: its vertex stages are prepared with depth clamping off
+    /// too (`jobs_of`).
+    exe: bool,
 }
+
+/// How many libraries the preparation makes of a stage: a pixel stage's states, a vertex stage's
+/// `VS_FORMS` with depth clamping, and for the executable's own also without (its full-screen
+/// passes draw without: all six kept vertex variants without depth clamping, 2026-12-06 night).
+fn jobs_of(s: &LibGfx) -> usize {
+    match s.kind {
+        2 => VS_FORMS.len() * if s.exe { 2 } else { 1 },
+        _ => s.forms.len(),
+    }
+}
+
+/// A vertex job's form and whether with depth clamping (`jobs_of`).
+fn vs_job(k: usize) -> ((Option<u16>, bool), bool) {
+    (VS_FORMS[k % VS_FORMS.len()], k < VS_FORMS.len())
+}
+
+/// The key `ids` notes a vertex stage prepared without depth clamping under, beside its own (2).
+const VS_UNCLAMPED: u8 = 3;
 
 /// The vertex stages' forms prepared: the base instance's user-data slot (none, and the third
 /// word: every kept draw's, 2026-12-05), and a rect list's (its geometry stage; 284 of the 5,908
@@ -387,6 +408,7 @@ fn gfx_library(bundles: &[::native::shaderlib::Bundle], params: &HashMap<u8, u8>
         // (A bundle without vertex stages: its pixel stages follow the executable's own, full-screen
         // passes, their inputs at the registers' defaults, `ps_forms`.)
         let alone = !b.programs.iter().any(|p| ::native::shaderlib::Object::parse(&p.object).is_some_and(|o| o.kind() == ::native::shaderlib::Kind::Ngg));
+        let exe = b.origin == ::native::shaderlib::Origin::Executable;
         for p in &b.programs {
             let Some(o) = ::native::shaderlib::Object::parse(&p.object) else { continue };
             let kind = match o.kind() {
@@ -399,9 +421,9 @@ fn gfx_library(bundles: &[::native::shaderlib::Bundle], params: &HashMap<u8, u8>
             let forms = if kind == 1 { ps_forms(&o, params, alone) } else { Vec::new() };
             let mut h = std::collections::hash_map::DefaultHasher::new();
             forms.hash(&mut h);
-            if seen.insert((kind, ::native::shaderlib::hash_words(words), o.user_sgprs(), h.finish())) {
+            if seen.insert((kind, ::native::shaderlib::hash_words(words), o.user_sgprs(), h.finish(), exe)) {
                 let sem = if kind == 1 { o.input_semantic_words() } else { o.output_semantic_words() };
-                out.push(LibGfx { kind, words: words.to_vec(), user_sgprs: o.user_sgprs(), forms, sem });
+                out.push(LibGfx { kind, words: words.to_vec(), user_sgprs: o.user_sgprs(), forms, sem, exe });
             }
         }
     }
@@ -425,8 +447,7 @@ fn prepare_gfx(f: &::native::exec::PipeFactory, store: &::native::store::Store, 
     let stages = gfx_library(bundles, &params);
     let mut jobs: Vec<(usize, usize)> = Vec::new();
     for (i, s) in stages.iter().enumerate() {
-        let n = if s.kind == 2 { VS_FORMS.len() } else { s.forms.len() };
-        jobs.extend((0..n).map(|k| (i, k)));
+        jobs.extend((0..jobs_of(s)).map(|k| (i, k)));
     }
     jobs.sort_by_key(|&(i, _)| std::cmp::Reverse(stages[i].words.len()));
     let nv = stages.iter().filter(|s| s.kind == 2).count();
@@ -449,13 +470,20 @@ fn prepare_gfx(f: &::native::exec::PipeFactory, store: &::native::store::Store, 
         mk.words(&s.words);
         mk.u64(s.user_sgprs as u64);
         if s.kind == 2 {
-            VS_FORMS[k].hash(&mut mk);
+            let (vf, clamp) = vs_job(k);
+            vf.hash(&mut mk);
+            if !clamp {
+                mk.bytes(b"unclamped");
+            }
         } else {
             s.forms[k].hash(&mut mk);
         }
         let mk = mk.get();
         let note = |id: u64| {
             let mut m = ids.lock().unwrap_or_else(|e| e.into_inner());
+            if s.kind == 2 && !vs_job(k).1 {
+                m.entry((VS_UNCLAMPED, id)).or_default();
+            }
             let e = m.entry((s.kind, id)).or_default();
             if s.kind == 1 {
                 e.insert(s.forms[k].clone());
@@ -472,7 +500,7 @@ fn prepare_gfx(f: &::native::exec::PipeFactory, store: &::native::store::Store, 
             // `exec::general_of`.)
             let forms: &[&[(usize, rdna::translate::NumClass)]] = if prog.dyn_images != 0 { &[&[], &DYN] } else { &[&[]] };
             for &classes in forms {
-                let spec = if s.kind == 2 { super::exec::vs_spec_of(&prog, classes, true, VS_FORMS[k].0, part) } else { super::exec::ps_spec_of(&prog, classes, &s.forms[k], part) };
+                let spec = if s.kind == 2 { super::exec::vs_spec_of(&prog, classes, true, vs_job(k).0 .0, part) } else { super::exec::ps_spec_of(&prog, classes, &s.forms[k], part) };
                 let mut o = ::native::exec::trcache::translate(prog.hash, &prog.insts, &prog.plan, &spec)?;
                 // (A stage whose marked module is past the limit made unmarked, as `build_gfx`
                 // makes a pair's.)
@@ -480,7 +508,8 @@ fn prepare_gfx(f: &::native::exec::PipeFactory, store: &::native::store::Store, 
                     o = ::native::exec::trcache::translate(prog.hash, &prog.insts, &prog.plan, &::native::exec::unmarked(&spec))?;
                 }
                 if s.kind == 2 {
-                    libs.prepare_vertex(f, &o, VS_FORMS[k].1, true)?;
+                    let ((_, rect), clamp) = vs_job(k);
+                    libs.prepare_vertex(f, &o, rect, clamp)?;
                 } else {
                     libs.prepare_pixel(f, &o)?;
                 }
@@ -533,6 +562,34 @@ fn ints_unsampled(prog: u64, classes: &[(usize, rdna::translate::NumClass)]) -> 
     Some(super::exec::general_classes(classes).iter().filter(|&&(_, c)| c != rdna::translate::NumClass::Float).all(|&(r, _)| !sampled(r)))
 }
 
+/// Why a kept program's integer classes in `classes` are not its dynamic form's (`general_of`):
+/// each integer image's handle kind, and whether past the mask's 64 resources or sampled; None
+/// when it does not read back. For the check's examples and its tally of the kinds.
+fn dyn_why(prog: u64, classes: &[(usize, rdna::translate::NumClass)]) -> Option<Vec<String>> {
+    use rdna::translate::native::HandleKind as H;
+    let p = super::prep::program(prog)?;
+    let sampled = |r: usize| p.insts.iter().any(|i| p.plan.inst_res.get(&i.pc).is_some_and(|&(ri, _)| ri == r) && i.name().is_some_and(|n| n.starts_with("image_sample") || n.starts_with("image_gather") || n == "image_get_lod"));
+    Some(
+        super::exec::general_classes(classes)
+            .iter()
+            .filter(|&&(r, c)| c != rdna::translate::NumClass::Float && (r >= 64 || p.dyn_images >> r & 1 == 0))
+            .map(|&(r, _)| {
+                let kind = p.layout.handles.iter().find(|h| h.resource == r).map_or("no handle", |h| match h.kind {
+                    H::Sampled { depth: true, .. } => "a depth view",
+                    H::Sampled { .. } => "sampled",
+                    H::Sampled3dOr2d { cube: false, .. } => "3D or 2D",
+                    H::Sampled3dOr2d { cube: true, .. } => "cube or 2D",
+                    H::Storage { .. } => "storage",
+                    H::StorageMips { .. } => "storage by level",
+                    H::Table { .. } => "a table",
+                    H::Sampler => "a sampler",
+                });
+                format!("{kind}{}{}", if r >= 64 { ", past 64" } else { "" }, if sampled(r) { ", sampled" } else { "" })
+            })
+            .collect(),
+    )
+}
+
 /// A dynamic form's classes (`exec::general_of`): what the preparation makes it with.
 const DYN: [(usize, rdna::translate::NumClass); 1] = [(super::exec::DYN_FORM, rdna::translate::NumClass::Uint)];
 
@@ -550,8 +607,11 @@ fn check_gfx(ids: &HashMap<(u8, u64), HashSet<super::draws::PsState>>, sems: &Ha
     use super::prep::Variant;
     let ints = |c: &[(usize, rdna::translate::NumClass)]| super::exec::general_classes(c).iter().any(|&(_, k)| k != rdna::translate::NumClass::Float);
     let (mut vn, mut vc, mut pn, mut pc) = (0u64, 0u64, 0u64, 0u64);
-    // (Integer classes: the variants, those whose integer images are all unsampled, unread.)
+    // (Integer classes: the variants, those whose integer images are all unsampled, unread; why
+    // they were not the dynamic form's, by kind, `dyn_why`.)
     let mut int_un = [(0u64, 0u64, 0u64); 2];
+    let mut dyn_kinds: HashMap<String, u64> = HashMap::new();
+    let mut dyn_ex: Vec<String> = Vec::new();
     let mut why: HashMap<&'static str, (u64, Vec<String>)> = HashMap::new();
     let mut add = |k: &'static str, ex: String| {
         let e = why.entry(k).or_default();
@@ -581,7 +641,7 @@ fn check_gfx(ids: &HashMap<(u8, u64), HashSet<super::draws::PsState>>, sems: &Ha
             Some(if desc.rect { "vertex: a rect list with a base instance" } else { "vertex: another base instance" })
         } else if !vs_wave64 {
             Some("vertex: waves of 32")
-        } else if !desc.depth_clamp {
+        } else if !desc.depth_clamp && !ids.contains_key(&(VS_UNCLAMPED, vs)) {
             Some("vertex: no depth clamping")
         } else {
             None
@@ -600,6 +660,14 @@ fn check_gfx(ids: &HashMap<(u8, u64), HashSet<super::draws::PsState>>, sems: &Ha
                     Some(true) => int_un[1].1 += 1,
                     Some(false) => {}
                     None => int_un[1].2 += 1,
+                }
+                if let Some(ks) = dyn_why(ps, &pclasses) {
+                    if dyn_ex.len() < 6 {
+                        dyn_ex.push(format!("{ps:016x}: {}", ks.join("; ")));
+                    }
+                    for k in ks {
+                        *dyn_kinds.entry(k).or_default() += 1;
+                    }
                 }
                 Some("pixel: integer image classes")
             }
@@ -638,6 +706,9 @@ fn check_gfx(ids: &HashMap<(u8, u64), HashSet<super::draws::PsState>>, sems: &Ha
         crate::info!("native prepare: {k}, for example: {}", ex.join("; "));
     }
     crate::info!("native prepare: the graphics variants with integer image classes: vertex {} ({} with those images all unsampled, {} not read back), pixel {} ({}, {})", int_un[0].0, int_un[0].1, int_un[0].2, int_un[1].0, int_un[1].1, int_un[1].2);
+    let mut dk: Vec<_> = dyn_kinds.into_iter().collect();
+    dk.sort_by_key(|x| std::cmp::Reverse(x.1));
+    crate::info!("native prepare: the pixel stages' integer images outside the dynamic forms, by kind: {}; for example: {}", dk.iter().map(|(k, n)| format!("{k} {n}")).collect::<Vec<_>>().join(", "), dyn_ex.join(" | "));
 }
 
 /// A program's identity as the walk makes it (`shadow::make_prog`'s hash over the words its
@@ -813,7 +884,12 @@ fn check_only(root: &std::path::Path) -> i32 {
                 let i = next.fetch_add(1, Ordering::Relaxed);
                 let Some(st) = stages.get(i) else { break };
                 if let Some(id) = ident(st.kind, st.user_sgprs, &st.words) {
-                    gids.lock().unwrap_or_else(|e| e.into_inner()).entry((st.kind, id)).or_default().extend(st.forms.iter().cloned());
+                    let mut g = gids.lock().unwrap_or_else(|e| e.into_inner());
+                    if st.kind == 2 && st.exe {
+                        g.entry((VS_UNCLAMPED, id)).or_default();
+                    }
+                    g.entry((st.kind, id)).or_default().extend(st.forms.iter().cloned());
+                    drop(g);
                     sems.lock().unwrap_or_else(|e| e.into_inner()).insert((st.kind, id), st.sem.clone());
                 }
             });
@@ -821,7 +897,7 @@ fn check_only(root: &std::path::Path) -> i32 {
     });
     let nv = stages.iter().filter(|st| st.kind == 2).count();
     let np: usize = stages.iter().map(|st| st.forms.len()).sum();
-    crate::info!("native prepare: check: graphics: {nv} vertex and {} pixel stages, {} libraries ({np} pixel)", stages.len() - nv, nv * VS_FORMS.len() + np);
+    crate::info!("native prepare: check: graphics: {nv} vertex and {} pixel stages, {} libraries ({np} pixel)", stages.len() - nv, stages.iter().map(jobs_of).sum::<usize>());
     check_gfx(&gids.into_inner().unwrap_or_else(|e| e.into_inner()), &sems.into_inner().unwrap_or_else(|e| e.into_inner()));
     crate::info!("native prepare: check done in {:.1} s", t0.elapsed().as_secs_f64());
     0
@@ -841,6 +917,9 @@ fn check(forms: &[Form]) {
     let mut programs: HashSet<u64> = HashSet::new();
     let mut covered_programs: HashSet<u64> = HashSet::new();
     let mut int_un = (0u64, 0u64, 0u64);
+    // (Why integer images were not the dynamic form's, by kind: `dyn_why`.)
+    let mut dyn_kinds: HashMap<String, u64> = HashMap::new();
+    let mut dyn_ex: Vec<String> = Vec::new();
     for v in super::prep::variants() {
         let Variant::Cs { prog, wave64, local, rsrc2, classes, batched } = v else { continue };
         total += 1;
@@ -864,6 +943,14 @@ fn check(forms: &[Form]) {
                 Some(true) => int_un.1 += 1,
                 Some(false) => {}
                 None => int_un.2 += 1,
+            }
+            if let Some(ks) = dyn_why(prog, &classes) {
+                if dyn_ex.len() < 6 {
+                    dyn_ex.push(format!("{prog:016x}: {}", ks.join("; ")));
+                }
+                for k in ks {
+                    *dyn_kinds.entry(k).or_default() += 1;
+                }
             }
             "integer image classes"
         } else if batched {
@@ -892,4 +979,7 @@ fn check(forms: &[Form]) {
         crate::info!("native prepare: {k}, for example: {}", ex.join("; "));
     }
     crate::info!("native prepare: the compute variants with integer image classes: {} ({} with those images all unsampled, {} not read back)", int_un.0, int_un.1, int_un.2);
+    let mut dk: Vec<_> = dyn_kinds.into_iter().collect();
+    dk.sort_by_key(|x| std::cmp::Reverse(x.1));
+    crate::info!("native prepare: their integer images outside the dynamic forms, by kind: {}; for example: {}", dk.iter().map(|(k, n)| format!("{k} {n}")).collect::<Vec<_>>().join(", "), dyn_ex.join(" | "));
 }

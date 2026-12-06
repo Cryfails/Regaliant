@@ -332,7 +332,7 @@ pub struct TargetSpec {
 }
 
 /// The slice range a CB or DB view register names: (first, last).
-fn view_slices(view: u32) -> (u32, u32) {
+pub(super) fn view_slices(view: u32) -> (u32, u32) {
     ((view & 0x7FF) | (((view >> 11) & 3) << 11), ((view >> 13) & 0x7FF) | (((view >> 30) & 3) << 11))
 }
 

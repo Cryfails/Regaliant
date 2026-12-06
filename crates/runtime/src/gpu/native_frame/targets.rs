@@ -6,7 +6,7 @@
 //! themselves come from the seam's `ImageStore` (lane D); nothing here creates an image.
 //!
 //! Register addresses are the old core's, read from its draw path (`exec/draw.rs` `color_surface`, `depth_surface`,
-//! `gfx_key_ahead`): CB_COLORn_BASE 0x28C60 + 0x3C n, _INFO +0x10, _BASE_EXT 0x28E40 + 4 n, _ATTRIB2 0x28EC0 + 4 n
+//! `gfx_key_ahead`): CB_COLORn_BASE 0x28C60 + 0x3C n, _INFO +0x10, _VIEW +0xC (SLICE_START bits 10:0 and 12:11, SLICE_MAX bits 23:13 and 31:30), _BASE_EXT 0x28E40 + 4 n, _ATTRIB2 0x28EC0 + 4 n
 //! (width and height), _ATTRIB3 0x28EE0 + 4 n (swizzle mode); DB_Z_INFO 0x28040, DB_STENCIL_INFO 0x28044,
 //! DB_DEPTH_SIZE_XY 0x2801C, DB_Z_READ_BASE 0x28048 (+ HI 0x28068), DB_STENCIL_READ_BASE 0x2804C (+ HI 0x2806C).
 
@@ -26,7 +26,8 @@ pub mod refusal {
     /// A colour format, number type and swap pair the native table does not admit.
     pub const COLOR_FORMAT_UNMAPPED: &str = "color_format_unmapped";
     pub const DEPTH_FORMAT_UNMAPPED: &str = "depth_format_unmapped";
-    /// Two written colour slots name one surface (Vulkan has no defined result for one image in two attachments).
+    /// Two written colour slots name one surface and an overlapping slice range (Vulkan has no defined result for one
+    /// image subresource in two attachments). Slots on one base with disjoint slice ranges are layers of one array.
     pub const COLOR_SLOTS_ALIAS: &str = "color_slots_alias";
     /// More than one sample per pixel (PA_SC_AA_CONFIG.MSAA_NUM_SAMPLES).
     pub const MSAA_UNSUPPORTED: &str = "msaa_unsupported";
@@ -79,6 +80,8 @@ pub struct ColorTarget {
     pub format: vk::Format,
     /// CB_COLORn_ATTRIB3 swizzle mode (the surface identity, with the base).
     pub sw_mode: u32,
+    /// CB_COLORn_VIEW SLICE_START and SLICE_MAX: the array layers the slot renders to (the pass identity, with the base).
+    pub slices: (u32, u32),
 }
 
 /// The depth and stencil attachment.
@@ -167,13 +170,17 @@ fn colors_of(regs: &Regs, sel: ColorSelect) -> Result<[Option<ColorTarget>; MAX_
             height,
             format,
             sw_mode: (a3 >> 14) & 0x1F,
+            slices: super::images::view_slices(ctx(regs, 0x28C6C + 0x3C * n)),
         });
     }
-    // Two written slots on one surface: the hole `color_slots_alias`.
+    // Two written slots on one surface and the same layers: the hole `color_slots_alias`. Slots on one base whose slice
+    // ranges are disjoint render to different layers of one array image (the G-buffer: CB_COLORn_VIEW selects the
+    // slice); `images::color_target_spec` sizes that image for every slice any slot on the base names.
     for i in 0..MAX_COLOR {
         for j in i + 1..MAX_COLOR {
             if let (Some(a), Some(b)) = (out[i], out[j]) {
-                if a.base == b.base {
+                let layers_of_one_array = (a.format, a.width, a.height, a.sw_mode) == (b.format, b.width, b.height, b.sw_mode) && (a.slices.1 < b.slices.0 || b.slices.1 < a.slices.0);
+                if a.base == b.base && !layers_of_one_array {
                     return Err(refusal::COLOR_SLOTS_ALIAS);
                 }
             }
@@ -340,6 +347,47 @@ mod tests {
         set(&mut r, 0x28C60 + 0x3C * n, (0x10d0980000u64 >> 8) as u32);
         set(&mut r, 0x28E40 + 4 * n, (0x10d0980000u64 >> 40) as u32);
         assert_eq!(decode(&r, ColorSelect::of(&r, 0b101)), Err(refusal::COLOR_SLOTS_ALIAS));
+    }
+
+    /// Slots 0 and 1 on one R16G16B16A16 surface (`color0`), slot 1 with the view register `view1`.
+    fn two_slots_one_base(view1: u32) -> Regs {
+        let mut r = Regs::new();
+        color0(&mut r);
+        set(&mut r, 0x28238, 0xFF);
+        set(&mut r, 0x2823C, 0xFF);
+        set(&mut r, 0x28714, 0x44);
+        let n = 1u32;
+        set(&mut r, 0x28C60 + 0x3C * n, (0x10d0980000u64 >> 8) as u32);
+        set(&mut r, 0x28E40 + 4 * n, (0x10d0980000u64 >> 40) as u32);
+        set(&mut r, 0x28C70 + 0x3C * n, (5 << 2) | (7 << 8));
+        set(&mut r, 0x28EC0 + 4 * n, ((3840 - 1) << 14) | (2160 - 1));
+        set(&mut r, 0x28EE0 + 4 * n, 27 << 14);
+        set(&mut r, 0x28C6C + 0x3C * n, view1);
+        r
+    }
+
+    #[test]
+    fn slots_on_one_base_with_disjoint_slices_are_layers_of_one_array() {
+        // The game's G-buffer: slot n views slice n (SLICE_START n, SLICE_MAX n).
+        let r = two_slots_one_base((1 << 13) | 1);
+        let (t, _) = decode(&r, ColorSelect::of(&r, 0b11)).unwrap();
+        let (a, b) = (t.colors[0].unwrap(), t.colors[1].unwrap());
+        assert_eq!((a.base, a.slices, b.base, b.slices), (0x10d0980000, (0, 0), 0x10d0980000, (1, 1)));
+        // The slice range is part of the pass identity.
+        let r2 = two_slots_one_base((2 << 13) | 2);
+        let (t2, _) = decode(&r2, ColorSelect::of(&r2, 0b11)).unwrap();
+        assert_ne!(t, t2);
+    }
+
+    #[test]
+    fn slots_on_one_base_with_overlapping_slices_or_another_layout_still_refuse() {
+        // Slot 1 views slices 0 to 1, slot 0 slice 0: slice 0 is in both attachments.
+        let r = two_slots_one_base(1 << 13);
+        assert_eq!(decode(&r, ColorSelect::of(&r, 0b11)), Err(refusal::COLOR_SLOTS_ALIAS));
+        // Disjoint slices but another swizzle mode: not the same array.
+        let mut r = two_slots_one_base((1 << 13) | 1);
+        set(&mut r, 0x28EE0 + 4, 26 << 14);
+        assert_eq!(decode(&r, ColorSelect::of(&r, 0b11)), Err(refusal::COLOR_SLOTS_ALIAS));
     }
 
     #[test]

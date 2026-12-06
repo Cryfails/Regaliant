@@ -1108,13 +1108,23 @@ fn drive_save(mut target: Option<(std::path::PathBuf, super::native_frame::savef
                 // (a write in between shows in the take).
                 let unseen = save::unseen_candidates(&a, &save::LiveMem);
                 let mut post = Vec::new();
+                let mut failed_takes = input.cpu.as_ref().map_or(0, |c| c.failed.len() as u32);
                 if crate::mem::save_take(&mut post).is_some() {
                     extra.extend(save::post_holes(&a, &post));
                     extra.extend(save::unseen_holes(&unseen, &post));
                 } else {
                     extra.push(("cpu_take_failed".to_string(), u32::MAX as u64));
+                    failed_takes += 1;
                 }
-                meta.frames.push(save::frame_meta(&a, flip, &extra));
+                // The pages the CPU wrote during the frame, beside frame-<i>.blocks (every interval, the tail and this take).
+                let cpuw = save::cpu_written_pages(input.cpu.as_deref().unwrap_or(&save::CpuTakes::default()), &post);
+                if let Err(e) = super::native_frame::savefmt::write_cpuw_pages(dir, i, &cpuw) {
+                    crate::warn!("save: frame {i}: cpuw-{i}.pages not written: {e}");
+                    break;
+                }
+                let mut fm = save::frame_meta(&a, flip, &extra);
+                fm.cpuw = Some((cpuw.len() as u64, failed_takes));
+                meta.frames.push(fm);
                 if let Err(e) = meta.write(dir) {
                     crate::warn!("save: meta.txt not written: {e}");
                     break;

@@ -14,6 +14,10 @@
 //!   (same hash and length) are stored once: their records share the offset.
 //! - `frame-<i>.blocks`: little-endian records of 16 bytes {addr u64, hash u64}: the guest memory frame i's
 //!   replay needs as it was at the start of that frame. Later frames list only what they touch.
+//! - `cpuw-<i>.pages` (optional, save tool v4): the sorted, distinct 4 KiB pages the CPU wrote during frame i (every
+//!   submission interval, the tail and the take after the frame was written), little-endian u64 page addresses. `meta.txt`
+//!   names it: `frame.<i>.cpuw=cpuw-<i>.pages pages=<count> failed_takes=<count>`. A page not listed was not written by
+//!   the CPU in that window, unless a take failed (`failed_takes` > 0: the list is then incomplete and says so).
 //! - `regs-<i>.bin` (NFSAVE2): each queue's register state at the frame's start (`RegSeed`, `encode_regs`).
 //! - `picture-<i>.png`: the old core's presented picture of frame i.
 //!
@@ -136,6 +140,25 @@ impl BlockStore {
     pub fn records(&self) -> usize {
         self.idx.len()
     }
+}
+
+/// Writes `cpuw-<i>.pages` (`pages` sorted and distinct).
+pub fn write_cpuw_pages(dir: &Path, i: usize, pages: &[u64]) -> std::io::Result<()> {
+    let mut out = Vec::with_capacity(pages.len() * 8);
+    for p in pages {
+        out.extend_from_slice(&p.to_le_bytes());
+    }
+    std::fs::write(dir.join(format!("cpuw-{i}.pages")), out)
+}
+
+/// Reads `cpuw-<i>.pages`.
+pub fn read_cpuw_pages(dir: &Path, i: usize) -> Result<Vec<u64>, String> {
+    let path = dir.join(format!("cpuw-{i}.pages"));
+    let raw = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    if raw.len() % 8 != 0 {
+        return Err(format!("{} is truncated", path.display()));
+    }
+    Ok(raw.chunks_exact(8).map(|c| u64::from_le_bytes(c.try_into().unwrap())).collect())
 }
 
 /// Writes `frame-<i>.blocks`.
@@ -299,6 +322,8 @@ pub struct FrameMeta {
     pub display: Option<(u32, u32, u64, u64)>,
     /// Named holes: (name, address).
     pub holes: Vec<(String, u64)>,
+    /// The CPU-written page list written beside the frame (`cpuw-<i>.pages`): (pages listed, takes that failed).
+    pub cpuw: Option<(u64, u32)>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -315,6 +340,9 @@ impl Meta {
             s.push_str(&format!("frame.{i}.flip={}\n", f.flip));
             if let Some((w, h, fmt, a)) = f.display {
                 s.push_str(&format!("frame.{i}.display={w}x{h}:{fmt}:{a:x}\n"));
+            }
+            if let Some((pages, failed)) = f.cpuw {
+                s.push_str(&format!("frame.{i}.cpuw=cpuw-{i}.pages pages={pages} failed_takes={failed}\n"));
             }
             for (k, (name, a)) in f.holes.iter().enumerate() {
                 s.push_str(&format!("hole.{i}.{k}={name} {a:x}\n"));
@@ -380,6 +408,14 @@ impl SaveReader {
         self.idx.len()
     }
 
+    /// Frame i's CPU-written pages (sorted): None for a save with no `cpuw` line for the frame.
+    pub fn cpuw_pages(&self, i: usize) -> Result<Option<Vec<u64>>, String> {
+        match self.meta.get(&format!("frame.{i}.cpuw")) {
+            None => Ok(None),
+            Some(_) => read_cpuw_pages(&self.dir, i).map(Some),
+        }
+    }
+
     /// Frame i's registers: None for an NFSAVE1 save.
     pub fn regs(&self, i: usize) -> Result<Option<Vec<(u32, RegSeed)>>, String> {
         if self.meta.get("format").map(String::as_str) == Some(FORMAT_V1) {
@@ -418,13 +454,16 @@ mod tests {
         let hb = s.add(0x20_0000, &b).unwrap();
         s.flush().unwrap();
         write_frame_blocks(&dir, 0, &[(0x10_0000, ha), (0x20_0000, hb)]).unwrap();
-        Meta { screen: "title".into(), exe: "dsport.exe".into(), frames: vec![FrameMeta { flip: 7, display: Some((1920, 1080, 0, 0x4_1000_0000)), holes: vec![("target_contents".into(), 0x4_1000_0000)] }] }.write(&dir).unwrap();
+        Meta { screen: "title".into(), exe: "dsport.exe".into(), frames: vec![FrameMeta { flip: 7, display: Some((1920, 1080, 0, 0x4_1000_0000)), holes: vec![("target_contents".into(), 0x4_1000_0000)], cpuw: None }] }.write(&dir).unwrap();
         let r = SaveReader::open(&dir).unwrap();
         assert_eq!(r.frames(), 1);
         assert_eq!(r.meta["screen"], "title");
         assert_eq!(r.meta["frame.0.flip"], "7");
         assert_eq!(r.meta["frame.0.display"], "1920x1080:0:410000000");
         assert_eq!(r.meta["hole.0.0"], "target_contents 410000000");
+        // A frame with no page list says nothing about one: the meta text has no cpuw line and no list is read.
+        assert!(!std::fs::read_to_string(dir.join("meta.txt")).unwrap().contains("cpuw"));
+        assert_eq!(r.cpuw_pages(0).unwrap(), None);
         let list = r.frame_blocks(0).unwrap();
         assert_eq!(list, vec![(0x10_0000, ha), (0x20_0000, hb)]);
         assert_eq!(r.block(0x10_0000, ha).unwrap(), a);
@@ -432,6 +471,28 @@ mod tests {
         // The 32-byte records round trip.
         let rec = IdxRec { addr: 5, len: 6, clen: 7, offset: 8, hash: 9 };
         assert_eq!(IdxRec::decode(&rec.encode()), rec);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_cpu_written_page_list_round_trips() {
+        let dir = scratch("cpuw");
+        std::fs::create_dir_all(&dir).unwrap();
+        let pages = vec![0x4_0000_1000u64, 0x4_0000_2000, 0x4_0003_0000];
+        write_cpuw_pages(&dir, 1, &pages).unwrap();
+        assert_eq!(read_cpuw_pages(&dir, 1).unwrap(), pages);
+        write_cpuw_pages(&dir, 2, &[]).unwrap();
+        assert_eq!(read_cpuw_pages(&dir, 2).unwrap(), Vec::<u64>::new());
+        // A cut file is refused, never read short.
+        let mut raw = std::fs::read(dir.join("cpuw-1.pages")).unwrap();
+        raw.pop();
+        std::fs::write(dir.join("cpuw-1.pages"), raw).unwrap();
+        assert!(read_cpuw_pages(&dir, 1).is_err());
+        // The meta line names the file, its count and the failed takes.
+        let f = |c| FrameMeta { flip: 1, display: None, holes: vec![], cpuw: c };
+        let text = Meta { screen: "s".into(), exe: "e".into(), frames: vec![f(Some((3, 0))), f(None)] }.render();
+        assert!(text.contains("frame.0.cpuw=cpuw-0.pages pages=3 failed_takes=0\n"), "{text}");
+        assert!(!text.contains("frame.1.cpuw"), "{text}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

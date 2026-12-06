@@ -637,8 +637,16 @@ impl Touch {
 
     /// Adds [start, start + len), clipped to the mapped memory; what is not mapped is the named hole `unmapped`.
     pub fn range(&mut self, mem: &dyn GuestMem, start: u64, len: u64, origin: u32, unmapped: &str) {
+        if let Some(a) = self.range_open(mem, start, len, origin) {
+            self.hole(unmapped, a);
+        }
+    }
+
+    /// `range` without the hole: adds the mapped prefix of [start, start + len) and returns the first unmapped byte, or
+    /// None if all of it is mapped.
+    pub fn range_open(&mut self, mem: &dyn GuestMem, start: u64, len: u64, origin: u32) -> Option<u64> {
         if len == 0 || start == 0 {
-            return;
+            return None;
         }
         let end = start.saturating_add(len);
         let mut a = start;
@@ -650,12 +658,27 @@ impl Touch {
                     self.range_subs.push(self.cur_sub);
                     a = to;
                 }
-                _ => {
-                    self.hole(unmapped, a);
-                    return;
-                }
+                _ => return Some(a),
             }
         }
+        None
+    }
+
+    /// Joins the ranges added since entry `from` that touch the one before them (same origin and submission).
+    fn join_from(&mut self, from: usize) {
+        let mut w = from;
+        for r in from..self.ranges.len() {
+            let (cur, sub) = (self.ranges[r], self.range_subs[r]);
+            if w > from && self.ranges[w - 1].1 == cur.0 && self.ranges[w - 1].2 == cur.2 && self.range_subs[w - 1] == sub {
+                self.ranges[w - 1].1 = cur.1;
+            } else {
+                self.ranges[w] = cur;
+                self.range_subs[w] = sub;
+                w += 1;
+            }
+        }
+        self.ranges.truncate(w);
+        self.range_subs.truncate(w);
     }
 }
 
@@ -735,6 +758,25 @@ impl Collector {
         }
         if (self.gpu_image)(tex.base) {
             t.hole("gpu_image_contents", tex.base);
+            return;
+        }
+        // The view's levels only (BASE_LEVEL..=LAST_LEVEL) of each layer: a mip the view cannot reach is not read, so it
+        // is neither saved nor a hole. One hole per run of unmapped layers, at the run's first unmapped byte; layers
+        // mapped after a gap are saved. 3D, no layout or a bad level range take the whole range.
+        if let Some((slice, layers, lo, hi)) = crate::gpu::images::guest_view_extent(tex) {
+            let n0 = t.ranges.len();
+            let mut in_gap = false;
+            for l in 0..layers as u64 {
+                match t.range_open(&*self.mem, tex.base + l * slice + lo, hi - lo, origin::TEXTURE) {
+                    Some(a) if !in_gap => {
+                        in_gap = true;
+                        t.hole("texture_unmapped", a);
+                    }
+                    Some(_) => {}
+                    None => in_gap = false,
+                }
+            }
+            t.join_from(n0);
             return;
         }
         match crate::gpu::images::guest_size(tex).filter(|&n| n > 0) {
@@ -1249,7 +1291,23 @@ pub fn write_frame(dir: &Path, i: usize, store: &mut BlockStore, a: &Analysis, m
 pub fn frame_meta(a: &Analysis, flip: u64, extra_holes: &[(String, u64)]) -> FrameMeta {
     let mut holes = a.holes.clone();
     holes.extend_from_slice(extra_holes);
-    FrameMeta { flip, display: a.display.map(|d| (d.width, d.height, d.pixel_format, d.address)), holes }
+    FrameMeta { flip, display: a.display.map(|d| (d.width, d.height, d.pixel_format, d.address)), holes, cpuw: None }
+}
+
+/// The pages the CPU wrote during a frame (armed saves only), sorted and distinct: every page of every submission
+/// interval's takes (kept versions and lost ones), the tail and the take after the frame was written (`post`). Failed takes
+/// are not pages: the caller counts them (`CpuTakes::failed`) and the list says so in `meta.txt`.
+pub fn cpu_written_pages(takes: &CpuTakes, post: &[u64]) -> Vec<u64> {
+    let mut v: Vec<u64> = Vec::new();
+    for (_, at, bytes) in &takes.dirty {
+        v.extend((0..bytes.len() as u64 / PAGE).map(|k| (at & !(PAGE - 1)) + k * PAGE));
+    }
+    v.extend(takes.lost.iter().map(|&(_, p)| p & !(PAGE - 1)));
+    v.extend(takes.tail.iter().map(|&p| p & !(PAGE - 1)));
+    v.extend(post.iter().map(|&p| p & !(PAGE - 1)));
+    v.sort_unstable();
+    v.dedup();
+    v
 }
 
 /// The counting mode's line for one frame.
@@ -1760,6 +1818,38 @@ mod tests {
     }
 
     #[test]
+    fn the_cpu_written_page_list_is_what_the_takes_reported() {
+        let two = || vec![0u8; 2 * PAGE as usize].into_boxed_slice();
+        // Interval 0: a run of two pages; interval 2: one of them again and a page elsewhere (kept versions); a lost page;
+        // the tail; the take after the frame was written (a page already listed and a new one).
+        let takes = CpuTakes {
+            dirty: vec![(0, BASE + 0x1000, two()), (2, BASE + 0x2000, page_with(1)), (2, BASE + 0x9_0000, page_with(2))],
+            lost: vec![(1, BASE + 0x7000)],
+            tail: vec![BASE + 0x3000, BASE + 0x2000],
+            failed: vec![5],
+        };
+        let post = [BASE + 0x9_0000, BASE + 0x20_0000];
+        let want = vec![BASE + 0x1000, BASE + 0x2000, BASE + 0x3000, BASE + 0x7000, BASE + 0x9_0000, BASE + 0x20_0000];
+        assert_eq!(cpu_written_pages(&takes, &post), want, "sorted, distinct, exactly the reported pages");
+        // Nothing reported: an empty list (a save with no CPU writes), not a missing one.
+        assert!(cpu_written_pages(&CpuTakes::default(), &[]).is_empty());
+        // Written and read back through the file, with the failed takes named in the meta line.
+        let dir = scratch("cpuw-list");
+        std::fs::create_dir_all(&dir).unwrap();
+        savefmt::write_cpuw_pages(&dir, 0, &want).unwrap();
+        assert_eq!(savefmt::read_cpuw_pages(&dir, 0).unwrap(), want);
+        let m = mem();
+        let a = analyse(&frame(&m).0, m.clone(), no_gpu_image(), no_display());
+        let mut fm = frame_meta(&a, 1, &[]);
+        assert_eq!(fm.cpuw, None, "frame_meta alone adds no page list");
+        fm.cpuw = Some((want.len() as u64, takes.failed.len() as u32));
+        let text = savefmt::Meta { screen: "t".into(), exe: "e".into(), frames: vec![fm] }.render();
+        assert!(text.contains("frame.0.cpuw=cpuw-0.pages pages=6 failed_takes=1
+"), "{text}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn versions_past_the_cap_and_failed_takes_are_named() {
         let m = mem();
         let (mut input, index) = frame_of(&m, &[true], 0x44);
@@ -1943,6 +2033,93 @@ mod tests {
         w2[0] = ((BASE + 0x5000) >> 8) as u32;
         g.resolved(&mut t, &Resolved::Image(Tsharp::decode(&w2)));
         assert!(t.holes.contains(&("gpu_image_contents".to_string(), BASE + 0x5000)));
+    }
+
+    /// A T# for a block-compressed (BC1) texture of `size` texels, sw 9, `levels` levels, view levels `base_level..=last`.
+    fn bc1(base: u64, size: u32, levels: u32, base_level: u32, last: u32, ty: u32, depth: u32) -> Tsharp {
+        let mut w = [0u32; 8];
+        w[0] = (base >> 8) as u32;
+        w[1] = (169 << 20) | (((base >> 40) as u32) & 0xFF) | (((size - 1) & 3) << 30);
+        w[2] = ((size - 1) >> 2) | ((size - 1) << 14);
+        w[3] = (base_level << 12) | (last << 16) | (9 << 20) | (ty << 28);
+        w[4] = depth - 1;
+        w[5] = (levels - 1) << 4;
+        Tsharp::decode(&w)
+    }
+
+    fn texture_run(mem: &Arc<FakeMem>, tex: Tsharp) -> Touch {
+        let touch = Arc::new(Mutex::new(Touch::default()));
+        let c = Collector::new(touch.clone(), mem.clone(), no_gpu_image());
+        c.resolved(&mut touch.lock(), &Resolved::Image(tex));
+        std::mem::take(&mut *touch.lock())
+    }
+
+    #[test]
+    fn a_texture_is_saved_by_its_view_interval() {
+        // BC1 2048x2048, 12 levels, sw 9: the tail block and levels 3.. are 0..0x10000, L2 to 0x30000, L1 to 0xB0000, L0 from
+        // 0xB0000. The memory ends where L0 starts.
+        let start = BASE + 0x50_0000 - 0xB_0000;
+        let m = mem();
+        let tex = |b: u32, l: u32| bc1(start, 2048, 12, b, l, 9, 1);
+        let (slice, layers, lo, hi) = crate::gpu::images::guest_view_extent(&tex(0, 11)).unwrap();
+        assert_eq!((layers, lo, hi), (1, 0, slice), "the whole chain: lo 0, hi the slice");
+        assert_eq!(crate::gpu::images::guest_size(&tex(0, 11)), Some(slice));
+        assert_eq!(crate::gpu::images::guest_view_extent(&tex(1, 11)), Some((slice, 1, 0, 0xB_0000)));
+        // BASE_LEVEL 1, mapped to the L0 start: no hole, the range is exactly [base, base + 0xB0000).
+        let t = texture_run(&m, tex(1, 11));
+        assert!(t.holes.is_empty(), "{:?}", t.holes);
+        assert_eq!(t.ranges, vec![(start, start + 0xB_0000, origin::TEXTURE)]);
+        // BASE_LEVEL 2: [base, base + 0x30000).
+        let t = texture_run(&m, tex(2, 11));
+        assert!(t.holes.is_empty(), "{:?}", t.holes);
+        assert_eq!(t.ranges, vec![(start, start + 0x3_0000, origin::TEXTURE)]);
+        // A view of the middle levels: lo is the offset of LAST_LEVEL (level 2 starts at 0x10000).
+        assert_eq!(crate::gpu::images::guest_view_extent(&tex(1, 2)), Some((slice, 1, 0x1_0000, 0xB_0000)));
+        // The tail alone: one block.
+        assert_eq!(crate::gpu::images::guest_view_extent(&tex(5, 11)), Some((slice, 1, 0, 0x1_0000)));
+        // BASE_LEVEL 0: what today names, the first unmapped byte (the L0 start); the mapped prefix is saved.
+        let t = texture_run(&m, tex(0, 11));
+        assert_eq!(t.holes, vec![("texture_unmapped".to_string(), start + 0xB_0000)]);
+        assert_eq!(t.ranges, vec![(start, start + 0xB_0000, origin::TEXTURE)]);
+        // A bad level range (LAST_LEVEL below BASE_LEVEL, or past the resource's levels) takes the whole range, as today.
+        for bad in [tex(3, 2), tex(0, 12)] {
+            assert!(crate::gpu::images::guest_view_extent(&bad).is_none());
+            let t = texture_run(&m, bad);
+            assert_eq!(t.holes, vec![("texture_unmapped".to_string(), start + 0xB_0000)]);
+            assert_eq!(t.ranges, vec![(start, start + 0xB_0000, origin::TEXTURE)]);
+        }
+    }
+
+    #[test]
+    fn a_texture_array_names_one_hole_per_run_of_unmapped_layers() {
+        // BC1 2048x2048, 12 levels, a 2D array of 4 layers; layers 0-1 and 3 are mapped, layer 2 is not.
+        let t4 = |b: u64, base_level: u32| bc1(b, 2048, 12, base_level, 11, 13, 4);
+        let (slice, layers, lo, hi) = crate::gpu::images::guest_view_extent(&t4(BASE, 0)).unwrap();
+        assert_eq!((layers, lo, hi), (4, 0, slice));
+        let m = FakeMem::new(&[(BASE, BASE + 2 * slice), (BASE + 3 * slice, BASE + 4 * slice)]);
+        let t = texture_run(&m, t4(BASE, 0));
+        assert_eq!(t.holes, vec![("texture_unmapped".to_string(), BASE + 2 * slice)], "one hole, at the layer 2 start");
+        assert_eq!(t.ranges, vec![(BASE, BASE + 2 * slice, origin::TEXTURE), (BASE + 3 * slice, BASE + 4 * slice, origin::TEXTURE)], "layers 0, 1 and 3 are saved");
+        // Two unmapped layers in a row are one run: one hole.
+        let m = FakeMem::new(&[(BASE, BASE + slice)]);
+        let t = texture_run(&m, t4(BASE, 0));
+        assert_eq!(t.holes, vec![("texture_unmapped".to_string(), BASE + slice)]);
+        assert_eq!(t.ranges, vec![(BASE, BASE + slice, origin::TEXTURE)]);
+        // A view that starts below level 0 reaches only the lower part of each layer: the gaps between the layers' views
+        // are not holes, and each layer's interval is its own range.
+        let (_, _, lo1, hi1) = crate::gpu::images::guest_view_extent(&t4(BASE, 1)).unwrap();
+        assert!(hi1 < slice, "{slice:x} {lo1:x} {hi1:x}");
+        let m = FakeMem::new(&[(BASE, BASE + 3 * slice + hi1)]);
+        let t = texture_run(&m, t4(BASE, 1));
+        assert!(t.holes.is_empty(), "{:?}", t.holes);
+        assert_eq!(t.ranges.len(), 4);
+        assert_eq!(t.ranges[3], (BASE + 3 * slice + lo1, BASE + 3 * slice + hi1, origin::TEXTURE));
+    }
+
+    #[test]
+    fn a_3d_texture_has_no_view_extent() {
+        // 3D keeps the whole-range path (`guest_size`): the view's levels are not slices of one chain.
+        assert!(crate::gpu::images::guest_view_extent(&bc1(BASE + 0x4F_0000, 64, 1, 0, 0, 10, 64)).is_none());
     }
 
     #[test]

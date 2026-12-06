@@ -766,10 +766,15 @@ fn an_arena_gap_names_the_hole_and_unbounded_buffers_refuse() {
     script_textured(&mut r, 0x1000, 0x20_0000);
     assert_eq!(r.auto(&regs_with(0x10d0980000)), Verdict::Skip(hole::ARENA_GAP));
     assert!(!r.lane.is_open());
-    // A V# with no range check.
+    // A global with no known extent.
     let vs = io(0xaa, vec![bind(1, BindingKind::Buffer(0))], vec![Resolved::Global(0x10_0100, None)]);
     *r.script.borrow_mut() = Some(Ok((vs, Some(io(0xbb, vec![], vec![])))));
     r.store = Store(Ok(program(vec![named(GfxStage::Vertex, 0, BindKind::Buffer)], true)));
+    assert_eq!(r.auto(&regs_with(0x10d0980000)), Verdict::Skip(refusal::BUFFER_UNBOUNDED_GLOBAL));
+    // A V# with no range check.
+    let v = Resolved::Buffer(Vsharp { base: 0x10_0100, stride: 4, num_records: 4, dst_sel: 0, format: 0, add_tid: false, oob_select: 2, raw: [0; 4] });
+    let vs = io(0xaa, vec![bind(1, BindingKind::Buffer(0))], vec![v]);
+    *r.script.borrow_mut() = Some(Ok((vs, Some(io(0xbb, vec![], vec![])))));
     assert_eq!(r.auto(&regs_with(0x10d0980000)), Verdict::Skip(refusal::BUFFER_UNBOUNDED));
 }
 

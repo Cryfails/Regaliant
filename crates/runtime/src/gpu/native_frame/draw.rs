@@ -87,7 +87,10 @@ pub mod refusal {
     pub const COMPARE_SAMPLER: &str = "compare_sampler_unsupported";
     pub const ADDRESS_MODE: &str = "address_mode_unsupported";
     pub const BATCHED: &str = "batched_stage_unsupported";
-    pub const BUFFER_UNBOUNDED: &str = "buffer_unbounded";
+    /// A V# whose OOB_SELECT says no range check (`Vsharp::byte_size`): nothing proves how far the shader reaches.
+    pub const BUFFER_UNBOUNDED: &str = "buffer_unbounded:v_sharp_no_range_check";
+    /// A global (pointer) resource whose extent the program's own code does not give (`Resolved::Global`'s size).
+    pub const BUFFER_UNBOUNDED_GLOBAL: &str = "buffer_unbounded:global_extent_unknown";
     pub const BUFFER_EMPTY: &str = "buffer_empty";
     pub const BINDING_MISMATCH: &str = "binding_resource_mismatch";
     pub const IMAGE_TABLE: &str = "image_table_unsupported";
@@ -550,12 +553,12 @@ impl StageIo {
 
     /// The buffer a resource names: guest range, stride and the structured-range limit of its info block.
     fn buffer(&self, res: usize) -> Result<(GuestRange, u32, u32), &'static str> {
-        let (base, size, stride, limit) = match self.resources.get(res) {
-            Some(Resolved::Buffer(v)) => (v.base, v.byte_size(), v.stride, v.index_limit()),
-            Some(Resolved::Global(base, n)) => (*base, *n, 0, u32::MAX),
+        let (base, size, stride, limit, unbounded) = match self.resources.get(res) {
+            Some(Resolved::Buffer(v)) => (v.base, v.byte_size(), v.stride, v.index_limit(), refusal::BUFFER_UNBOUNDED),
+            Some(Resolved::Global(base, n)) => (*base, *n, 0, u32::MAX, refusal::BUFFER_UNBOUNDED_GLOBAL),
             _ => return Err(refusal::BINDING_MISMATCH),
         };
-        let size = size.ok_or(refusal::BUFFER_UNBOUNDED)?;
+        let size = size.ok_or(unbounded)?;
         Ok((GuestRange { base, len: size }, stride, limit))
     }
 

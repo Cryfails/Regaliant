@@ -216,6 +216,21 @@ pub struct Imports {
     pub made_bytes: u64,
     pub dropped: u64,
     pub fails: u64,
+    /// The time spent making imports in the executor's flip `spent_flip` (`import_budget`), the
+    /// rounds of asks the budget cut short so far, and the most asks a cut left queued.
+    spent_flip: u64,
+    spent: std::time::Duration,
+    pub put_off: u64,
+    pub put_off_asks: u64,
+}
+
+/// `DS_NATIVE_IMPORT_BUDGET_US=<n>`: the time the imports' making may take of an executor's flip
+/// (3 ms by default, 0 none); the asks left are asked again at the next guest point. Made all at
+/// once, an arrival's imports held the executor's thread 30-80 ms in a submission's end (the
+/// driver pins each 4 MiB window's pages; run -034051's profile).
+fn import_budget() -> std::time::Duration {
+    static N: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    std::time::Duration::from_micros(*N.get_or_init(|| std::env::var("DS_NATIVE_IMPORT_BUDGET_US").ok().and_then(|v| v.parse().ok()).unwrap_or(3000)))
 }
 
 // (The table's pointer is the executor's own mapping, used on its thread only.)
@@ -225,7 +240,7 @@ impl Imports {
     /// Over [base, base + span), the table mapped at `table` (the gather's, zeroed).
     pub fn new(table: *mut u8, base: u64, span: u64) -> Self {
         ON.store(true, Ordering::Relaxed);
-        Imports { base, span, table: table as *mut u64, settles: 0, entries: Vec::new(), entries_late: 0, live: BTreeMap::new(), graveyard: Vec::new(), grave_flips: Vec::new(), made_at: HashMap::new(), failed: HashMap::new(), made: 0, made_bytes: 0, dropped: 0, fails: 0 }
+        Imports { base, span, table: table as *mut u64, settles: 0, entries: Vec::new(), entries_late: 0, live: BTreeMap::new(), graveyard: Vec::new(), grave_flips: Vec::new(), made_at: HashMap::new(), failed: HashMap::new(), made: 0, made_bytes: 0, dropped: 0, fails: 0, spent_flip: u64::MAX, spent: std::time::Duration::ZERO, put_off: 0, put_off_asks: 0 }
     }
 
     pub fn live(&self) -> usize {
@@ -374,12 +389,29 @@ impl Imports {
                 }
             }
         }
+        if self.spent_flip != flip {
+            self.spent_flip = flip;
+            self.spent = std::time::Duration::ZERO;
+        }
+        let budget = import_budget();
+        // (The flip's time spent: the asks stay queued, untouched, until the next flip. Sorted and
+        // put back at every guest point instead, a walk counted 254 million asks put off, run
+        // -044452.)
+        if !budget.is_zero() && self.spent >= budget {
+            return;
+        }
         let mut asks = std::mem::take(&mut *ASKS.lock());
         asks.sort_unstable();
         asks.dedup();
         let align = gpu.import_align.max(BLOCK);
-        for addr in asks {
+        for (i, &addr) in asks.iter().enumerate() {
             if self.live.len() >= MAX_LIVE {
+                break;
+            }
+            if !budget.is_zero() && self.spent >= budget {
+                ASKS.lock().extend_from_slice(&asks[i..]);
+                self.put_off += 1;
+                self.put_off_asks = self.put_off_asks.max((asks.len() - i) as u64);
                 break;
             }
             if addr < self.base || addr >= self.base + self.span || self.covering(addr, 1).is_some() {
@@ -425,6 +457,7 @@ impl Imports {
                     continue;
                 }
                 // (No protection over pages the driver pins: as main's imports.)
+                let t_imp = std::time::Instant::now();
                 crate::hosted::disarm_if_armed(g0, g1 - g0);
                 crate::hostcensus::release(g0, g1 - g0);
                 let ro = unwritable(g0, g1);
@@ -435,7 +468,9 @@ impl Imports {
                         crate::warn!("native exec: alone mode: importing guest {g0:#x}..{g1:#x} over pages the CPU cannot write: {}", parts.join(", "));
                     }
                 }
-                match gpu.import_host(g0, g1 - g0) {
+                let made = gpu.import_host(g0, g1 - g0);
+                self.spent += t_imp.elapsed();
+                match made {
                     Ok(b) => {
                         if table_now() {
                             self.set_blocks(g0, g1, Some(b.address));

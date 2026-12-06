@@ -1179,6 +1179,14 @@ impl Reg {
         };
         // (The hitch census, NATIVE-DESIGN.md 9 step 1: an image made at its first use.)
         crate::gpu::hitch::note_since(crate::gpu::hitch::Kind::Image, t_made, || format!("{:#x} {}x{}x{} {:?} ({} levels) made at flip {}", grown.base, grown.width, grown.height, grown.layers, grown.format, grown.levels, self.title_flip));
+        // (Images of 32 MiB or more, in memory of their own, named: at the spot where the rainbow
+        // fault came back, run -035022 held one more of them than -033446 and 2 GB more images.)
+        if n.mem != ash::vk::DeviceMemory::null() && n.bytes >= 32 << 20 {
+            static OWN_SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            if OWN_SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 64 {
+                crate::info!("native exec: an image in memory of its own: {:#x} {}x{}x{} {:?} ({} levels{}, {} MiB) made at flip {}", grown.base, grown.width, grown.height, grown.layers, grown.format, grown.levels, if grown.ty3d { ", 3D" } else { "" }, n.bytes >> 20, self.title_flip);
+            }
+        }
         self.stats.images += 1;
         let base = key.base;
         let others = self.at_base.get(&base).cloned().unwrap_or_default();

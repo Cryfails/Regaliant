@@ -4471,8 +4471,9 @@ fn pressure_vram_pct() -> u64 {
     *N.get_or_init(|| std::env::var("DS_NATIVE_PRESSURE_VRAM_PCT").ok().and_then(|v| v.parse().ok()).unwrap_or(90))
 }
 
-/// `DS_NATIVE_ROOM_VRAM_PCT=<n>`: below n% of the budget video memory has room (default 75):
-/// unused images are not given back (0: given back after 300 flips as before 2026-12-06).
+/// `DS_NATIVE_ROOM_VRAM_PCT=<n>`: below n% of the budget video memory has room (default 75; the
+/// image slabs' free bytes not counted, `EXEC_SLAB_FREE`): unused images are not given back (0:
+/// given back after 300 flips as before 2026-12-06).
 fn room_vram_pct() -> u64 {
     static N: OnceLock<u64> = OnceLock::new();
     *N.get_or_init(|| std::env::var("DS_NATIVE_ROOM_VRAM_PCT").ok().and_then(|v| v.parse().ok()).unwrap_or(75))
@@ -4739,6 +4740,12 @@ static EXEC_IMG_CENSUS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 /// on the executor's thread, freed empty; and the images made with fewer levels than their T#s
 /// name, the uploads and stores past their chain left out (`images::chain_levels`).
 static EXEC_SLABS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+/// The image slabs' free bytes (made and not given out): room for the next images, which take
+/// them first, so the room's check (`room_vram_pct`) does not count them as used. Counted, the
+/// holes textures given back left kept a walk past 75% of the budget, and textures kept going
+/// for nothing: no slab is freed until it is empty (run -032732: 795 given back, 2.9 GB free in
+/// the slabs at its end).
+static EXEC_SLAB_FREE: AtomicU64 = AtomicU64::new(0);
 
 /// Every frame drawn: the title's flip (plus one; 0: never) at which the walk last read or wrote
 /// each 64 KiB of the span (`Front::take`, its CP writes, fills and copies): the executor gives
@@ -4953,11 +4960,12 @@ fn memory_line_own(phys: u64, commit: u64) -> String {
     let (bl, bn, bm, bmn) = ::native::gpu::buffer_census();
     let ic = |i: usize| EXEC_IMG_CENSUS[i].load(Ordering::Relaxed);
     format!(
-        "{phys} MiB of memory and {commit} MiB of commit available; this process {private} MiB committed, {resident} MiB resident; video memory (the process) {vram}; the executor's images {} MiB (and {} MiB over main's memory; its image blocks and slabs {} MiB (the slabs' {} MiB given out; slabs made ahead {}, on its thread {}, freed empty {}), {} images in memory of their own, {} made with fewer levels than their T#s name (their extent's chain; {} uploads past it left out), its imports of main's memory {} ({} MiB)), its mirror's pages {} MiB (in {} MiB of blocks; by owner: {}; bound so far by the records' V#s {} MiB, their global pointers with an extent {} MiB, without one {} MiB; records whose V#s claimed short of their range {}), its buffers {} MiB in video memory ({}) and {} MiB mapped ({}; the largest, MiB: {}), snapshots held {} MiB, queued uploads {} MiB",
+        "{phys} MiB of memory and {commit} MiB of commit available; this process {private} MiB committed, {resident} MiB resident; video memory (the process) {vram}; the executor's images {} MiB (and {} MiB over main's memory; its image blocks and slabs {} MiB (the slabs' {} MiB given out, {} MiB free; slabs made ahead {}, on its thread {}, freed empty {}), {} images in memory of their own, {} made with fewer levels than their T#s name (their extent's chain; {} uploads past it left out), its imports of main's memory {} ({} MiB)), its mirror's pages {} MiB (in {} MiB of blocks; by owner: {}; bound so far by the records' V#s {} MiB, their global pointers with an extent {} MiB, without one {} MiB; records whose V#s claimed short of their range {}), its buffers {} MiB in video memory ({}) and {} MiB mapped ({}; the largest, MiB: {}), snapshots held {} MiB, queued uploads {} MiB",
         EXEC_IMAGE_BYTES.load(Ordering::Relaxed) >> 20,
         EXEC_SHARED_BYTES.load(Ordering::Relaxed) >> 20,
         ic(0) >> 20,
         EXEC_SLABS[0].load(Ordering::Relaxed) >> 20,
+        EXEC_SLAB_FREE.load(Ordering::Relaxed) >> 20,
         EXEC_SLABS[1].load(Ordering::Relaxed),
         EXEC_SLABS[2].load(Ordering::Relaxed),
         EXEC_SLABS[3].load(Ordering::Relaxed),
@@ -11673,7 +11681,7 @@ impl Run {
                 crate::info!("native exec: alone mode: exact write-backs so far: {} gathers, {} pages ({} dwords) written to guest memory, {} pages dropped (the ring full; its peak {} of {} records), {} skipped (not wanted); {} effects held to a gather point, {} points forced by a blocked executor; the title's reads of GPU results that waited {} ({} ms, {} at the limit)", self.ex.stats.wb_gathers, WB_APPLIED[0].load(Ordering::Relaxed), WB_APPLIED[1].load(Ordering::Relaxed), WB_APPLIED[2].load(Ordering::Relaxed), WB_PEAK.load(Ordering::Relaxed), ::native::exec::WB_RING_N.load(Ordering::Relaxed), WB_APPLIED[3].load(Ordering::Relaxed), self.stats.held_acts, self.stats.forced_points, ALONE_READ_WAITS[0].load(Ordering::Relaxed), ALONE_READ_WAITS[1].load(Ordering::Relaxed) / 1000, ALONE_READ_WAITS[2].load(Ordering::Relaxed));
                 if let Some(im) = self.imports.as_ref() {
                     let direct = self.ex.wbg.as_ref().map_or(0, |g| unsafe { std::ptr::read_volatile((g.ring.ptr as *const u32).add(5)) });
-                    crate::info!("native exec: alone mode: imports: {} live, {} made ({} MiB), {} dropped, {} failed, {} put off beside fresh unmaps, {} with their table entries written once the work before them was done; {} pages stored straight into guest memory by the gather; {} copies from them into the mirror ({} MiB; {} of them a snapshot's pages), {} gathers before such a copy; takes at execution {} ({} looks of the write watch, {} pages copied by the GPU, {} from here, {} windows the write watch could not tell), {} records' load words read from guest memory, {} copied from the mirror; take checks {} ({} pages compared, {} differed: {} marked at the take, {} marked after it, {} marked by neither)", im.live(), im.made, im.made_bytes >> 20, im.dropped, im.fails, im.settles, im.entries_late, direct, self.ex.stats.import_copies, self.ex.stats.import_bytes >> 20, self.stats.snap_import_pages, self.stats.import_gathers, self.stats.takes, self.stats.take_looks, self.stats.take_gpu_pages, self.stats.take_cpu_pages, self.stats.take_untold, self.stats.guest_words, self.stats.mirror_words, self.stats.take_checks, self.stats.check_pages, self.stats.check_differ, self.stats.check_at_take, self.stats.check_after, self.stats.check_unmarked);
+                    crate::info!("native exec: alone mode: imports: {} live, {} made ({} MiB), {} dropped, {} failed, {} put off beside fresh unmaps, {} rounds of asks cut short by the time budget (at most {} asks left to a later flip), {} with their table entries written once the work before them was done; {} pages stored straight into guest memory by the gather; {} copies from them into the mirror ({} MiB; {} of them a snapshot's pages), {} gathers before such a copy; takes at execution {} ({} looks of the write watch, {} pages copied by the GPU, {} from here, {} windows the write watch could not tell), {} records' load words read from guest memory, {} copied from the mirror; take checks {} ({} pages compared, {} differed: {} marked at the take, {} marked after it, {} marked by neither)", im.live(), im.made, im.made_bytes >> 20, im.dropped, im.fails, im.settles, im.put_off, im.put_off_asks, im.entries_late, direct, self.ex.stats.import_copies, self.ex.stats.import_bytes >> 20, self.stats.snap_import_pages, self.stats.import_gathers, self.stats.takes, self.stats.take_looks, self.stats.take_gpu_pages, self.stats.take_cpu_pages, self.stats.take_untold, self.stats.guest_words, self.stats.mirror_words, self.stats.take_checks, self.stats.check_pages, self.stats.check_differ, self.stats.check_at_take, self.stats.check_after, self.stats.check_unmarked);
                 }
             }
         }
@@ -12073,30 +12081,55 @@ impl Run {
                 self.drain_cause(1, &r);
                 self.drain_guest();
             }
-            let mut items: Vec<(u64, Vec<u8>)> = Vec::new();
-            for &p in &cpu {
-                let a = p << 12;
-                if readable(a, PAGE) {
-                    let mut v = vec![0u8; PAGE as usize];
-                    unsafe { std::ptr::copy_nonoverlapping(a as *const u8, v.as_mut_ptr(), PAGE as usize) };
-                    items.push((a, v));
+            // (Runs of consecutive readable pages, each copied once straight into the staging
+            // ring (`upload_guest`), the label overlays written over the copies there. Page by
+            // page into zeroed buffers and then into the ring, these copies were ~30% of the
+            // executor's samples in the arrival frames that uploads led, run -034051.)
+            let mut runs: Vec<(u64, u64)> = Vec::new();
+            let mut taken = 0u64;
+            let mut k = 0;
+            while k < cpu.len() {
+                let mut e = k + 1;
+                while e < cpu.len() && cpu[e] == cpu[e - 1] + 1 {
+                    e += 1;
                 }
-            }
-            self.stats.take_cpu_pages += items.len() as u64;
-            if label_overlay() && !self.pending_labels.is_empty() {
-                let done = GUEST_V_DONE.load(Ordering::Acquire);
-                for (a, v) in items.iter_mut() {
-                    for (&x, e) in self.pending_labels.range(*a..*a + PAGE) {
-                        if e.0 > done {
-                            let o = (x - *a) as usize;
-                            v[o..o + 4].copy_from_slice(&e.1.to_le_bytes());
-                            self.stats.label_overlays += 1;
+                let (a, n) = (cpu[k] << 12, (e - k) as u64 * PAGE);
+                if readable(a, n) {
+                    runs.push((a, n));
+                    taken += (e - k) as u64;
+                } else {
+                    for &p in &cpu[k..e] {
+                        if readable(p << 12, PAGE) {
+                            match runs.last_mut() {
+                                Some(r) if r.0 + r.1 == p << 12 => r.1 += PAGE,
+                                _ => runs.push((p << 12, PAGE)),
+                            }
+                            taken += 1;
                         }
                     }
                 }
+                k = e;
             }
-            let refs: Vec<(u64, &[u8])> = items.iter().map(|(a, b)| (*a, &b[..])).collect();
-            self.ex.upload_many(&refs)?;
+            self.stats.take_cpu_pages += taken;
+            let overlay = label_overlay() && !self.pending_labels.is_empty();
+            let done = if overlay { GUEST_V_DONE.load(Ordering::Acquire) } else { 0 };
+            let labels = &self.pending_labels;
+            let mut overlays = 0u64;
+            let mut patch = |g: u64, b: &mut [u8]| {
+                if overlay {
+                    let end = g + b.len() as u64;
+                    for (&x, e) in labels.range(g..end) {
+                        if e.0 > done && x + 4 <= end {
+                            let o = (x - g) as usize;
+                            b[o..o + 4].copy_from_slice(&e.1.to_le_bytes());
+                            overlays += 1;
+                        }
+                    }
+                }
+            };
+            // SAFETY: each run's pages were found readable host memory at their guest addresses.
+            unsafe { self.ex.upload_guest(&runs, &mut patch)? };
+            self.stats.label_overlays += overlays;
         }
         self.stats.take_parts[3] += Tick::now() - tk3;
         if !check.is_empty() {
@@ -14000,7 +14033,9 @@ impl Run {
                     EXEC_IMG_CENSUS[2].store(imp, Ordering::Relaxed);
                     EXEC_IMG_CENSUS[3].store(self.ex.images.dedicated.saturating_sub(self.ex.images.own_freed), Ordering::Relaxed);
                     let sc = self.ex.images.slab_counts;
-                    for (i, v) in [self.ex.images.slab_used(), sc[0], sc[1], sc[2], self.ex.stats.levels_clamped, self.ex.stats.past_chain].into_iter().enumerate() {
+                    let slab_used = self.ex.images.slab_used();
+                    EXEC_SLAB_FREE.store(self.ex.images.slab_bytes.saturating_sub(slab_used), Ordering::Relaxed);
+                    for (i, v) in [slab_used, sc[0], sc[1], sc[2], self.ex.stats.levels_clamped, self.ex.stats.past_chain].into_iter().enumerate() {
                         EXEC_SLABS[i].store(v, Ordering::Relaxed);
                     }
                     EXEC_MIRROR_BYTES.store(self.ex.mirror.pages * self.ex.mirror.page, Ordering::Relaxed);
@@ -16764,7 +16799,8 @@ fn run(rx: Receiver<Msg>) {
                 let vram_hot = budget.is_some_and(|(u, b)| b > 0 && u * 100 > b * pressure_vram_pct());
                 let hot = vram_hot || phys < PRESSURE_MEMORY_MIB;
                 VRAM_PRESSURE.store(vram_hot, Ordering::Relaxed);
-                VRAM_ROOMY.store(budget.is_some_and(|(u, b)| b > 0 && u * 100 < b * room_vram_pct()), Ordering::Relaxed);
+                let holes = EXEC_SLAB_FREE.load(Ordering::Relaxed);
+                VRAM_ROOMY.store(budget.is_some_and(|(u, b)| b > 0 && u.saturating_sub(holes) * 100 < b * room_vram_pct()), Ordering::Relaxed);
                 // (Every change logged: on even ticks only, the level load's spells went unseen in
                 // half the boots, NATIVE-FINDINGS 2026-12-03.)
                 if hot != MEM_PRESSURE.swap(hot, Ordering::Relaxed) {

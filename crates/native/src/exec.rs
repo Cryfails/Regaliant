@@ -3554,29 +3554,63 @@ impl Exec {
     #[track_caller]
     pub fn upload_many(&mut self, items: &[(u64, &[u8])]) -> Result<(), String> {
         let site = std::panic::Location::caller();
+        let src: Vec<(u64, *const u8, usize)> = items.iter().map(|&(g, b)| (g, b.as_ptr(), b.len())).collect();
+        // SAFETY: each source is a slice alive for the call.
+        unsafe { self.upload_from(site, &src, None) }
+    }
+
+    /// Copies guest memory into the mirror in one copy, straight into the staging ring: each
+    /// (guest address, bytes) read at the same address of the host's view of guest memory,
+    /// `patch` given each piece's staging bytes after their copy (the takes' label overlays).
+    /// Page by page into zeroed buffers and then into the ring, the takes' CPU pages were ~30%
+    /// of the executor's samples in the arrival frames that uploads led (run -034051).
+    ///
+    /// # Safety
+    /// Each range must be readable host memory at its guest address for the call.
+    #[track_caller]
+    pub unsafe fn upload_guest(&mut self, runs: &[(u64, u64)], patch: &mut dyn FnMut(u64, &mut [u8])) -> Result<(), String> {
+        let site = std::panic::Location::caller();
+        let src: Vec<(u64, *const u8, usize)> = runs.iter().map(|&(g, n)| (g, g as *const u8, n as usize)).collect();
+        // SAFETY: the caller's.
+        unsafe { self.upload_from(site, &src, Some(patch)) }
+    }
+
+    /// `upload_many`'s and `upload_guest`'s copies: (guest address, source, bytes) each.
+    ///
+    /// # Safety
+    /// Each source must be readable for its bytes for the call.
+    unsafe fn upload_from(&mut self, site: &'static std::panic::Location<'static>, items: &[(u64, *const u8, usize)], mut patch: Option<&mut dyn FnMut(u64, &mut [u8])>) -> Result<(), String> {
         // (One copy command for them all, pieces next to each other in both the staging ring and
         // the mirror merged: a snapshot's pages, ~6,400 a flip at the main menu, were a command
         // each.)
         let mut regions: Vec<vk::BufferCopy> = Vec::new();
         if !self.marks_open.is_empty() {
-            for &(guest, bytes) in items {
-                self.after_marks(guest, guest + bytes.len() as u64);
+            for &(guest, _, len) in items {
+                self.after_marks(guest, guest + len as u64);
             }
         }
-        for &(guest, bytes) in items {
-            if private_hit(guest, bytes.len() as u64) {
-                private_note(site, guest, bytes.len() as u64);
+        for &(guest, src, len) in items {
+            if private_hit(guest, len as u64) {
+                private_note(site, guest, len as u64);
             }
-            for (k, chunk) in bytes.chunks(CHUNK).enumerate() {
-                let g = guest + (k * CHUNK) as u64;
-                let n = chunk.len() as u64;
+            let mut k = 0usize;
+            while k < len {
+                let c = (len - k).min(CHUNK);
+                let g = guest + k as u64;
+                let n = c as u64;
                 self.mirror.claim(&self.gpu, g, n)?;
                 // (The copies so far recorded before the ring wraps: its wait submits them.)
                 if self.st_head + n.next_multiple_of(256) > self.st_size && !regions.is_empty() {
                     self.record_uploads(&mut regions)?;
                 }
                 let at = self.staging_alloc(n)?;
-                unsafe { std::ptr::copy_nonoverlapping(chunk.as_ptr(), self.staging.ptr.add(at as usize), chunk.len()) };
+                // SAFETY: `n` bytes of the staging ring, ours until the copy recorded below has
+                // run; the source the caller's.
+                let dstp = unsafe { self.staging.ptr.add(at as usize) };
+                unsafe { std::ptr::copy_nonoverlapping(src.add(k), dstp, c) };
+                if let Some(p) = patch.as_deref_mut() {
+                    p(g, unsafe { std::slice::from_raw_parts_mut(dstp, c) });
+                }
                 let dst = g - self.mirror.base;
                 match regions.last_mut() {
                     Some(r) if r.src_offset + r.size == at && r.dst_offset + r.size == dst => r.size += n,
@@ -3584,6 +3618,7 @@ impl Exec {
                 }
                 self.stats.uploads += 1;
                 self.stats.upload_bytes += n;
+                k += c;
             }
         }
         self.record_uploads(&mut regions)

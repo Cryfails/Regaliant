@@ -132,6 +132,12 @@ extern "sysv64" fn read_wait_observed(r10: u64, observed: &mut DepthObservation)
 
 #[inline(always)]
 fn read_wait_inner(r10: u64, mut observed: Option<&mut DepthObservation>) {
+    if let Some(result) = live_wait(r10, ARRAY_BYTES) {
+        if let Some(o) = observed {
+            o.result = result;
+        }
+        return;
+    }
     if ARRAY.load(Ordering::Acquire) == 0 && ARRAY.compare_exchange(0, r10, Ordering::AcqRel, Ordering::Acquire).is_ok() {
         // (Batches submitted from now on are noted; earlier ones are found by their ranges.)
         let seq = crate::gpu::exec::pending_writes(r10, ARRAY_BYTES).unwrap_or(0);
@@ -169,6 +175,18 @@ fn read_wait_inner(r10: u64, mut observed: Option<&mut DepthObservation>) {
         o.elapsed = elapsed;
         o.result = wait_result(ok, waited);
     }
+}
+
+/// With the native frame's live engine installed, the wait for the native writers of [start, start+len) (the live write
+/// table, then the writers' batches on their timelines): the walk's result code, None when no live engine is installed
+/// (the walk then does what it always did).
+fn live_wait(start: u64, len: u64) -> Option<u64> {
+    use crate::gpu::native_frame::live::Wait;
+    crate::gpu::native_frame::live::wait_for_writers(start, len).map(|w| match w {
+        Wait::NoWriter => vis::NO_PENDING,
+        Wait::Done => vis::WAITED,
+        Wait::TimedOut => vis::TIMED_OUT,
+    })
 }
 
 fn wait_result(ok: bool, waited: std::time::Duration) -> u64 {
@@ -387,6 +405,23 @@ fn wait_masks(masks: &[(u64, u64)], walk: &WalkObservation) {
             crate::gpu::titlemap::note_title_read(m, n);
         }
     }
+    if !masks.is_empty() {
+        // (The live engine's writers are waited for on their own timelines, each mask on its own.)
+        let mut live = None;
+        for &(m, n) in masks {
+            if let Some(r) = live_wait(m, n) {
+                live = Some(match (live, r) {
+                    (Some(vis::TIMED_OUT), _) | (_, vis::TIMED_OUT) => vis::TIMED_OUT,
+                    (Some(vis::WAITED), _) | (_, vis::WAITED) => vis::WAITED,
+                    _ => vis::NO_PENDING,
+                });
+            }
+        }
+        if let Some(r) = live {
+            walk.wait(masks, vis::WRITER, U, 0, r);
+            return;
+        }
+    }
     mask_env();
     if !MASK_WAIT_ON.load(Ordering::Relaxed) {
         if !masks.is_empty() {
@@ -546,6 +581,10 @@ pub extern "sysv64" fn decal_mask_wait(regs: *const u64, _arg: u32) {
     let bytes = (count as u64).div_ceil(32) * 4;
     let masks = [(mask, bytes)];
     walk.extents(&masks);
+    if let Some(r) = live_wait(mask, bytes) {
+        walk.wait(&masks, vis::WRITER, U, 0, r);
+        return;
+    }
     if mode >= 2 {
         let gr = crate::gpu::flightrec::gpu_read_begin();
         let start = walk.start();

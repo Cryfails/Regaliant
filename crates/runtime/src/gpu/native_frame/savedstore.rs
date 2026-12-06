@@ -128,6 +128,18 @@ impl SavedStore {
     }
 }
 
+impl SavedStore {
+    /// The live engine's store: every key of every key list under the shared store `root` (no save, so no one list), with no
+    /// compile. Vulkan is up (the shader-object device). Reads the store; writes nothing.
+    pub fn open_live(root: &Path) -> Result<SavedStore, String> {
+        let c = crate::gpu::vk::ctx();
+        let (store, keys) = NativeStore::load_shared_all(c, root)?;
+        let (compute, report) = startup::load_shared_compute(c, root, &keys)?;
+        crate::info!("live store {}: {} graphics keys, {} compute programs loaded, {} failed to load", root.display(), keys.graphics.len(), report.loaded, report.failed.len());
+        Ok(SavedStore { store, compute, shared: true, refusals: BTreeMap::new(), found: Mutex::new(BTreeMap::new()) })
+    }
+}
+
 impl ComputeStore for SavedStore {
     fn compute(&self, id: &ComputeId) -> Result<CsProgram, &'static str> {
         self.compute.compute(id)

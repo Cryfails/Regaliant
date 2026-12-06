@@ -238,6 +238,12 @@ pub trait Recorder {
     /// Submits everything recorded, waits its fence, and copies `src` back to the CPU: the words shaders wrote
     /// (wait words, the display buffer). Costs one submit and one wait each call.
     fn read_back(&mut self, src: BufRef, out: &mut [u8]) -> Result<(), &'static str>;
+    /// A live recorder that could not open its command buffer (the queue's ring stayed full, the device is lost): the name
+    /// of the last such failure since this was last asked (it is taken), asked once per dispatch after [`Recorder::cmd`].
+    /// Nothing was recorded then, and a consumer refuses by this name. A replay's recorder never fails that way.
+    fn failed(&self) -> Option<&'static str> {
+        None
+    }
 }
 
 /// What the walk skipped that may have written guest memory: a command a consumer skipped (or could not record)

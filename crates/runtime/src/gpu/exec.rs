@@ -1132,6 +1132,7 @@ pub fn enabled() -> bool {
         if !wanted_on() {
             return false;
         }
+        super::native_frame::live::before_device();
         match super::vk::init() {
             Ok(()) => {
                 crate::info!("gpu: executing the GPU work on Vulkan");

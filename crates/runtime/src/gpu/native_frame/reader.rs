@@ -9,7 +9,7 @@
 //! semantics. Draws and dispatches are decoded and counted (by form), not run, and their indirect
 //! arguments are not read (the GPU writes them, and no GPU work runs: no unproven read).
 
-use super::compute::{At, ComputeBook, DispatchPacket, GuestRange, ProgramRegistry, refusal};
+use super::compute::{At, ComputeBook, DispatchPacket, GuestRange, ProgramRegistry, Verdict, refusal};
 use super::effects::{Host, LabelBook, addr64, compare};
 use super::regs::{REG_VGT_INDEX_TYPE, Regs, Space};
 use super::savefmt::RegSeed;
@@ -148,6 +148,9 @@ pub struct Reader {
     sub_stopped: bool,
     /// Compute dispatch accounting and the dispatch consumer (`compute.rs`); None: dispatches are only counted by form.
     pub cs: Option<ComputeBook>,
+    /// M3 (live consumers, `live.rs`): the queue's CP operations that go in its command stream, and the guard of what the
+    /// consumers read. None (the default, and every replay): the reader runs its CP operations on the CPU as before.
+    pub live: Option<Arc<dyn super::effects::LiveCp>>,
     pub(super) index_base: u64,
     pub(super) index_count: u32,
     pub(super) num_instances: u32,
@@ -186,6 +189,7 @@ impl Reader {
             spine_error: None,
             sub_stopped: false,
             cs: None,
+            live: None,
             index_base: 0,
             index_count: 0,
             num_instances: 1,
@@ -609,7 +613,9 @@ impl Reader {
     /// core's stage prepare or raw memory, not through `Host`, so `before_cpu_read` does not see them. A reader that has
     /// one holds every ordered cross-queue wait until the writer's batch has published (`Spine::wait_mem_for`).
     pub(super) fn consumers_read_unguarded(&self) -> bool {
-        self.hook.is_some() || self.cs.as_ref().is_some_and(|c| c.sink.is_some())
+        // (A live engine's consumers read through its arena, which refuses a word a pending GPU write has not published and
+        // answers an unpublished CP word from its overlay: that is their guard.)
+        self.live.is_none() && (self.hook.is_some() || self.cs.as_ref().is_some_and(|c| c.sink.is_some()))
     }
 
     /// Hands a draw or dispatch to the hook (one `Option` test when there is none).
@@ -635,7 +641,10 @@ impl Reader {
     }
 
     fn dispatch(&mut self, opcode: u32, h: u32, n: u64, p: &dyn Fn(u64) -> u32) {
-        self.note_unrun_writer();
+        // A live engine runs the dispatches its consumer records: only one it did not run keeps `complete_writes` back.
+        if self.live.is_none() {
+            self.note_unrun_writer();
+        }
         self.counts.dispatches += 1;
         if opcode == op::DISPATCH_INDIRECT {
             self.counts.indirect_dispatches += 1;
@@ -644,15 +653,16 @@ impl Reader {
         if predicated {
             self.skips.note(name::PREDICATION_NOT_APPLIED);
         }
-        if self.cs.is_some() {
-            self.cs_dispatch(opcode, predicated, n, p);
+        let verdict = if self.cs.is_some() { self.cs_dispatch(opcode, predicated, n, p) } else { None };
+        if self.live.is_some() && verdict != Some(Verdict::Done) {
+            self.note_unrun_writer();
         }
     }
 
     /// The compute accounting of one dispatch: its program (by the registered content hash), direct or
     /// indirect, and the consumer if one is installed. The indirect arguments are not read here (the GPU
     /// writes them): the packet names their range.
-    fn cs_dispatch(&mut self, opcode: u32, predicated: bool, n: u64, p: &dyn Fn(u64) -> u32) {
+    fn cs_dispatch(&mut self, opcode: u32, predicated: bool, n: u64, p: &dyn Fn(u64) -> u32) -> Option<Verdict> {
         let indirect = opcode == op::DISPATCH_INDIRECT;
         // Direct: [x, y, z, initiator]. Indirect, compute queues: [address lo, address hi, initiator];
         // graphics ring: [offset from the SET_BASE base, initiator] (as the old core reads them).
@@ -671,9 +681,8 @@ impl Reader {
         };
         let at = At { queue: self.queue, submit: self.counts.submits, packet: self.cur_packet, seq: self.counts.packets };
         let addr = super::compute::program_address(&self.regs);
-        if let Some(cs) = self.cs.as_mut() {
-            cs.dispatch(&*self.host, &at, packet, addr, &self.regs, indirect);
-        }
+        let cs = self.cs.as_mut()?;
+        cs.dispatch(&*self.host, &at, packet, addr, &self.regs, indirect)
     }
 
     /// Lane S: a draw or dispatch was decoded and not run (nothing runs yet): `complete_writes` stays below this submission.

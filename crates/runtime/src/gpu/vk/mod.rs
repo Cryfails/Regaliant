@@ -2182,6 +2182,19 @@ impl Ctx {
     /// buffer (VK_EXT_external_memory_host): the GPU reads and writes it in place.
     /// The third value is the buffer's GPU address (0 without bufferDeviceAddress).
     pub fn import_host(&self, ptr: u64, size: u64, usage: vk::BufferUsageFlags) -> Result<(vk::Buffer, vk::DeviceMemory, u64), String> {
+        self.import_host_mode(ptr, size, usage, false)
+    }
+
+    /// [`Ctx::import_host`] for work whose results the game's CPU reads in place (native frame, live): the import is only
+    /// of a host-visible, host-coherent memory type, so a GPU write is visible to the CPU once the batch that made it is
+    /// done (Vulkan 1.3, "Host Write Ordering Guarantees" and "Memory Domains": host-coherent memory needs no
+    /// vkInvalidateMappedMemoryRanges, and a memory barrier to the HOST stage makes the write available). A type that is
+    /// not coherent is refused as `import_not_coherent` and the buffer is not created.
+    pub fn import_host_coherent(&self, ptr: u64, size: u64, usage: vk::BufferUsageFlags) -> Result<(vk::Buffer, vk::DeviceMemory, u64), String> {
+        self.import_host_mode(ptr, size, usage, true)
+    }
+
+    fn import_host_mode(&self, ptr: u64, size: u64, usage: vk::BufferUsageFlags, coherent_only: bool) -> Result<(vk::Buffer, vk::DeviceMemory, u64), String> {
         let usage = if self.device_addresses { usage | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS } else { usage };
         let ext = self.ext_host.as_ref().ok_or("VK_EXT_external_memory_host not available")?;
         let ht = vk::ExternalMemoryHandleTypeFlags::HOST_ALLOCATION_EXT;
@@ -2197,13 +2210,11 @@ impl Ctx {
             let req = self.device.get_buffer_memory_requirements(buf);
             let bits = req.memory_type_bits & props.memory_type_bits;
             let hv = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
-            let ty = self
-                .memory_type(bits, hv | vk::MemoryPropertyFlags::HOST_CACHED)
-                .or_else(|| self.memory_type(bits, hv))
-                .or_else(|| self.memory_type(bits, vk::MemoryPropertyFlags::empty()));
+            let ty = self.memory_type(bits, hv | vk::MemoryPropertyFlags::HOST_CACHED).or_else(|| self.memory_type(bits, hv));
+            let ty = if coherent_only { ty } else { ty.or_else(|| self.memory_type(bits, vk::MemoryPropertyFlags::empty())) };
             let Some(ty) = ty else {
                 self.device.destroy_buffer(buf, None);
-                return Err(format!("no memory type for imported host memory (bits {bits:#x})"));
+                return Err(if coherent_only { "import_not_coherent".to_string() } else { format!("no memory type for imported host memory (bits {bits:#x})") });
             };
             if self.sim_host_fails(ty, size) {
                 self.device.destroy_buffer(buf, None);

@@ -674,14 +674,28 @@ impl NativeStore {
     /// The shared store's graphics pairs for the keys of save `name` (no game, nothing compiled): each key's
     /// entry is read and loaded as a per-save record is (`load_record`), or its stored refusal, or neither.
     pub(in crate::gpu) fn load_shared(c: &runtime_vk::Ctx, shared_root: &Path, name: &str) -> Result<(NativeStore, super::shared::KeyList), String> {
-        use super::shared::{KeyList, SharedRoot};
-        let d = c.direct.as_ref().ok_or("VK_EXT_shader_object is unavailable")?;
-        let start = Instant::now();
-        let root = SharedRoot::open(shared_root, &Identity::query(c), false)?;
-        let keys = KeyList::read(shared_root, name)?;
+        let keys = super::shared::KeyList::read(shared_root, name)?;
         if keys.graphics.is_empty() && keys.compute.is_empty() {
             return Err(format!("the shared store has no key list for {name}"));
         }
+        Self::load_shared_keys(c, shared_root, keys)
+    }
+
+    /// `load_shared` for every key any save's list names (`<root>/saves/*.keys`): the live engine's store (no save, so no one
+    /// list). Reads the store only; a key with no entry under this driver and translator is `missing`, as in a save's list.
+    pub(in crate::gpu) fn load_shared_all(c: &runtime_vk::Ctx, shared_root: &Path) -> Result<(NativeStore, super::shared::KeyList), String> {
+        let keys = super::shared::KeyList::read_all(shared_root)?;
+        if keys.graphics.is_empty() && keys.compute.is_empty() {
+            return Err("the shared store has no key list".to_string());
+        }
+        Self::load_shared_keys(c, shared_root, keys)
+    }
+
+    fn load_shared_keys(c: &runtime_vk::Ctx, shared_root: &Path, keys: super::shared::KeyList) -> Result<(NativeStore, super::shared::KeyList), String> {
+        use super::shared::SharedRoot;
+        let d = c.direct.as_ref().ok_or("VK_EXT_shader_object is unavailable")?;
+        let start = Instant::now();
+        let root = SharedRoot::open(shared_root, &Identity::query(c), false)?;
         let mut store = Self::default();
         store.note_conflicts(root.conflict_keys()?);
         let (mut incompatible, mut missing) = (0, 0);

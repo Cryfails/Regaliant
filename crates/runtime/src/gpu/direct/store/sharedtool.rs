@@ -284,3 +284,97 @@ fn compute_entries(
     }
     Ok(())
 }
+
+/// `--native-objects lax <lax-input> <new-lax-root> <save-name>` (test side only; `lax.rs`): the lax capture's compute shapes
+/// built into a NEW lax store root, each entry recording the forms its program was translated with (`lax.txt`, written into the
+/// entry before it is published), and the keys listed under the save name. Nothing of any other store is read or written.
+pub(super) fn run_lax(c: &runtime_vk::Ctx, d: &Device, identity: &Identity, input: &Path, root: &Path, name: &str) -> Result<(), String> {
+    use super::computevk;
+    let root = shared::check_location(root)?;
+    if root.file_name().is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case("shared")) {
+        return Err("a lax store is never the shared store".into());
+    }
+    let start = Instant::now();
+    let forms = super::lax::read_input(input)?;
+    let shared = SharedRoot::open(&root, identity, true)?;
+    let mut list = KeyList::read(&root, name)?;
+    let mut tally = Tally::default();
+    let mut seen = std::collections::BTreeSet::new();
+    // One program can come from several shapes (frames): its forms are the union of theirs.
+    let mut entry_forms: BTreeMap<u64, Vec<&'static str>> = BTreeMap::new();
+    let mut lowered_of: BTreeMap<u64, super::compute::Lowered> = BTreeMap::new();
+    for shape in super::compute::read_shapes(input)? {
+        let Some(shape_forms) = forms.get(&shape.id()) else {
+            tally.refuse("shape_not_in_lax_forms");
+            continue;
+        };
+        let lowered = match shape.lower_lax() {
+            Ok(lowered) => lowered,
+            Err(refusal) => {
+                tally.refuse(&refusal.name);
+                list.refuse(shape.capture.code_hash, shape.wave64, &refusal.name);
+                continue;
+            }
+        };
+        let k = lowered.program.id();
+        let e = entry_forms.entry(k).or_default();
+        for f in shape_forms {
+            if !e.contains(f) {
+                e.push(f);
+            }
+        }
+        lowered_of.entry(k).or_insert(lowered);
+    }
+    for (k, lowered) in &lowered_of {
+        let k = *k;
+        if !seen.insert(k) {
+            continue;
+        }
+        list.compute.insert(k);
+        if shared.has_entry(k) {
+            tally.have += 1;
+            continue;
+        }
+        let stage = shared.new_stage(k)?;
+        let folder = Folder { dir: stage.clone(), identity: shared.identity().to_owned() };
+        let built = lowered.program.encode()
+            .and_then(|record| atomic_write(&stage.join(format!("{k:016x}.a7cp")), &record).map_err(|e| e.to_string()))
+            .and_then(|()| atomic_write(&stage.join(super::lax::ENTRY_FILE), super::lax::render_entry(&entry_forms[&k]).as_bytes()).map_err(|e| e.to_string()));
+        let built = match built {
+            Ok(()) => computevk::make_binary(c, d, &folder, lowered).map(|_| ()).map_err(|r| format!("{} {}", r.name, r.detail)),
+            Err(e) => Err(e),
+        };
+        match built {
+            Ok(()) => match shared::publish_entry(&shared, k, &stage, Kind::Compute) {
+                Ok(Added::New) => tally.added += 1,
+                Ok(Added::Already) => tally.have += 1,
+                Err(e) if e == shared::STORE_KEY_CONFLICT => tally.conflicts += 1,
+                Err(e) => {
+                    eprintln!("A7 LAX_ERROR compute key={k:016x} {e}");
+                    tally.errors += 1;
+                    list.compute.remove(&k);
+                }
+            },
+            Err(why) => {
+                let _ = fs::remove_dir_all(&stage);
+                eprintln!("A7 LAX_ERROR compute key={k:016x} {why}");
+                tally.errors += 1;
+                list.compute.remove(&k);
+            }
+        }
+    }
+    println!("{}", tally.row("LAX_COMPUTE"));
+    let mut by_form: BTreeMap<&str, u32> = BTreeMap::new();
+    for list in entry_forms.values() {
+        for f in list {
+            *by_form.entry(f).or_default() += 1;
+        }
+    }
+    println!("A7 LAX_FORMS programs={} {}", entry_forms.len(), by_form.iter().map(|(f, n)| format!("{f}={n}")).collect::<Vec<_>>().join(" "));
+    list.write(&root, name)?;
+    println!("A7 LAX_STORE keys_compute={} seconds={:.3}", list.compute.len(), start.elapsed().as_secs_f64());
+    if tally.errors != 0 {
+        return Err(format!("A7 LAX errors={}", tally.errors));
+    }
+    Ok(())
+}

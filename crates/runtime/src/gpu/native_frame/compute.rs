@@ -111,6 +111,8 @@ pub mod refusal {
     pub const SGPR_BLOCK_TOO_LARGE: &str = "sgpr_block_too_large";
     /// The per-frame ring of SGPR blocks is full.
     pub const SGPR_RING_FULL: &str = "sgpr_ring_full";
+    /// A dispatch whose set is not pushed (an image table) found no set left in the frame's pool.
+    pub const TABLE_SETS_FULL: &str = "table_sets_full";
     /// The descriptors the dispatch pushes are not as many as the program's layout has bindings: a binding the
     /// shader uses would be left without a resource.
     pub const BINDING_UNFILLED: &str = "binding_unfilled";
@@ -593,6 +595,8 @@ pub enum BindKind {
     Buffer,
     Image,
     Sampler,
+    /// An array of `IMAGE_TABLE_LEN` sampled images indexed by the shader (the lax store's programs only, `store/lax.rs`).
+    ImageTable,
 }
 
 /// One resource of a stored program (DRAFT-S2-COMPUTE-STORE section 5: `bindings`).
@@ -613,6 +617,16 @@ pub struct CsProgram {
     pub bindings: Vec<CsBinding>,
     /// COMPUTE_PGM_RSRC2 of the header (its user-SGPR count is bits 1 to 5).
     pub rsrc2: u32,
+}
+
+/// What the lax store gives a dispatch the strict store has no program for (`--run-all` only, `ShaderStore::lax_compute`): the
+/// program and slots as the strict store gives them, and the forms the program was translated with taken one stated way
+/// (`direct/store/lax.rs`). The dispatch is tainted `stand_in:lax_<form>` for each.
+#[derive(Clone, Debug)]
+pub struct LaxProgram {
+    pub program: CsProgram,
+    pub slots: ComputeSlots,
+    pub forms: Vec<&'static str>,
 }
 
 /// Contracts section 5, `ShaderStore::compute`. Lookup only: nothing compiles in a frame.
@@ -669,6 +683,7 @@ impl ResourceResolver for Unresolved {
             BindKind::Buffer => refusal::BUFFER_UNRESOLVED,
             BindKind::Image => refusal::IMAGE_UNRESOLVED,
             BindKind::Sampler => refusal::SAMPLER_UNRESOLVED,
+            BindKind::ImageTable => refusal::IMAGE_UNRESOLVED,
         })
     }
 }
@@ -910,6 +925,8 @@ pub enum Desc {
     Uniform { binding: u32, buffer: vk::Buffer, offset: u64, range: u64 },
     Storage { binding: u32, buffer: vk::Buffer, offset: u64, range: u64 },
     Sampled { binding: u32, view: vk::ImageView, layout: vk::ImageLayout },
+    /// An image table (`BindKind::ImageTable`): every element's view and layout.
+    SampledArray { binding: u32, elements: [(vk::ImageView, vk::ImageLayout); tr::IMAGE_TABLE_LEN as usize] },
     StorageImage { binding: u32, view: vk::ImageView },
     /// `--run-all` (`storage_mips`): one storage view per mip level, the array the shader declares for the slot.
     StorageImageMips { binding: u32, views: [vk::ImageView; tr::MIP_VIEWS as usize] },
@@ -932,7 +949,12 @@ pub trait CsGpu {
     fn max_range(&self) -> u64;
     /// Copies `words` into the frame's SGPR ring, ordered before the next dispatch; the block's buffer and offset.
     fn upload(&mut self, cb: vk::CommandBuffer, words: &[u32]) -> Result<(vk::Buffer, u64), &'static str>;
-    /// Binds the object, pushes the descriptors and dispatches.
+    /// Before a dispatch of an object whose set is not pushed: has the set ready (the next `dispatch` binds it). Pushed sets need nothing.
+    fn reserve_set(&mut self, object: &ComputeObject) -> Result<(), &'static str> {
+        let _ = object;
+        Ok(())
+    }
+    /// Binds the object, pushes the descriptors (or binds the reserved set) and dispatches.
     fn dispatch(&mut self, cb: vk::CommandBuffer, object: &ComputeObject, descs: &[Desc], launch: Launch);
     /// The loop watchdog's buffer, `WATCHDOG_SLOTS` slots of `WATCHDOG_SLOT_BYTES` (made at the first call).
     #[cfg(feature = "loop-watchdog")]
@@ -987,6 +1009,8 @@ enum Bound {
     /// `--run-all` (`storage_mips`): the storage view of each mip level, as an array descriptor.
     ImageMips { binding: u32, surface: Surface, views: [vk::ImageView; tr::MIP_VIEWS as usize], words: [u32; 8] },
     Sampler { binding: u32, sampler: vk::Sampler },
+    /// An image table: the entries that resolved, by index (`IMAGE_TABLE_LEN` slots), and the one every other element is bound as.
+    ImageTable { binding: u32, entries: Vec<Option<Surface>>, fallback: Surface },
 }
 
 /// Whether the result of the program can depend on the order its waves run in.
@@ -1107,6 +1131,14 @@ pub struct SeamCompute {
     /// the CPU view holds it (stand-in `desc_words_saved_bytes`). Set only while the command is run once more for it.
     saved_bytes: bool,
 }
+
+/// A refusal name as the `&'static str` the taint book names it by (the names are a small fixed set: interned once each).
+fn intern_name(name: &str) -> &'static str {
+    crate::gpu::native_pass::direct::store::shared::intern(name)
+}
+
+/// The sets of the dispatches whose set is not pushed one frame may allocate (`VkGpu::reserve_set`).
+const TABLE_SETS_PER_FRAME: u32 = 64;
 
 /// Program words are read in these sizes, the smallest first: a program ends at its own s_endpgm.
 pub(super) const CODE_READS: [u64; 5] = [512, 2048, 8192, 32768, 131072];
@@ -1282,13 +1314,33 @@ impl SeamCompute {
             refusal::STORE_MISS => Why::new(cx.shaders.compute_refusal(at.packet).unwrap_or(name)),
             _ => Why::new(name),
         };
+        // `--run-all`: a program the strict store lacks comes from the lax store, if there is one (`lax`: its forms and slots, the
+        // refusal it covers); the dispatch is tainted `stand_in:lax_<form>` below. Never outside `--run-all`.
+        let mut stand_in: Option<(LaxProgram, &'static str)> = None;
         let (prog, specs) = match cx.shaders.compute(&id) {
             Ok(p) => (p, None),
             Err(refusal::STORE_SPEC_AMBIGUOUS) => {
                 let specs = self.dispatch_specs(cx.io.arena, cx.unrun.book(), at, regs, program)?;
-                (cx.shaders.compute_for(&id, &specs).map_err(|n| missed(cx, n))?, Some(specs))
+                match cx.shaders.compute_for(&id, &specs) {
+                    Ok(p) => (p, Some(specs)),
+                    Err(n) => match run_all.then(|| cx.shaders.lax_compute(&id, Some(&specs[..]))).flatten() {
+                        Some(l) => {
+                            let covers = missed(cx, n).hole;
+                            stand_in = Some((l.clone(), intern_name(&covers)));
+                            (l.program, Some(specs))
+                        }
+                        None => return Err(missed(cx, n)),
+                    },
+                }
             }
-            Err(n) => return Err(missed(cx, n)),
+            Err(n) => match run_all.then(|| cx.shaders.lax_compute(&id, None)).flatten() {
+                Some(l) => {
+                    let covers = missed(cx, n).hole;
+                    stand_in = Some((l.clone(), intern_name(&covers)));
+                    (l.program, None)
+                }
+                None => return Err(missed(cx, n)),
+            },
         };
         let unknown = d.initiator & !INITIATOR_KNOWN;
         if unknown != 0 {
@@ -1309,7 +1361,8 @@ impl SeamCompute {
         if user_sgprs > MAX_USER_SGPRS {
             return Err(Why::new(refusal::USER_SGPR_OVER_16));
         }
-        if !prog.object.push {
+        // (A lax program with an image table takes an ordinary set: its array is over the push-descriptor limit.)
+        if !prog.object.push && !prog.bindings.iter().any(|b| b.kind == BindKind::ImageTable) {
             return Err(Why::named(refusal::BINDING_UNSUPPORTED, "set_not_push", at.packet));
         }
 
@@ -1400,7 +1453,7 @@ impl SeamCompute {
                     ResKind::Buffer | ResKind::Global => BindKind::Buffer,
                     ResKind::Image => BindKind::Image,
                     ResKind::Sampler => BindKind::Sampler,
-                    ResKind::ImageTable => return false,
+                    ResKind::ImageTable => BindKind::ImageTable,
                 };
                 b.res as usize == i && b.kind == kind && b.writes == r.written
             });
@@ -1410,9 +1463,10 @@ impl SeamCompute {
             }
             return Err(Why::new(refusal::PLAN_DIFFERS_STORE));
         }
-        let slots = match &specs {
-            Some(s) => self.slots.slots_for(&id, s),
-            None => self.slots.slots(&id),
+        let slots = match (&stand_in, &specs) {
+            (Some((l, _)), _) => Ok(l.slots.clone()),
+            (None, Some(s)) => self.slots.slots_for(&id, s),
+            (None, None) => self.slots.slots(&id),
         }.map_err(Why::new)?;
         let block_dwords = tr::sgpr_data_dwords(&plan);
         if block_dwords > SGPR_BLOCK_MAX {
@@ -1581,7 +1635,73 @@ impl SeamCompute {
                     .map_err(|n| Why::named(refusal::SAMPLER_UNRESOLVED, n, at.packet))?;
                     bound.push(Bound::Sampler { binding: slot.binding, sampler });
                 }
-                ResKind::ImageTable => return Err(Why::new(refusal::IMAGE_TABLE)),
+                ResKind::ImageTable => {
+                    // The lax store's program (`stand_in:lax_image_table`): the table is read from its base pointer as the
+                    // dispatch has it, a T# of 32 bytes each, as many as the analysis saw loaded (else up to the first that is no
+                    // usable T#, at most 32), every entry of the one spec the program was lowered with. An entry that does not
+                    // resolve is bound as the first that does.
+                    // The table's base is the V# its `s_buffer_load` reads through: RDNA2 ISA, scalar memory reads using a buffer
+                    // constant (m_base = { SGPR[SBASE*2+1][15:0], SGPR[SBASE*2] }); the stride bits above 15 are not address.
+                    let base = (w[0] as u64 | ((w[1] & 0xFFFF) as u64) << 32) & !3;
+                    let len = u64::from(tr::IMAGE_TABLE_LEN);
+                    let (n, stop) = match res.extent {
+                        Some(e) => ((u64::from(e) / 32).min(len), false),
+                        None => (32.min(len), true),
+                    };
+                    let uses = analysed.image_uses.get(i).copied().unwrap_or_default();
+                    let mut entries: Vec<Option<Surface>> = Vec::with_capacity(len as usize);
+                    for k in 0..n {
+                        let mut d = [0u32; 8];
+                        let mut read = true;
+                        for (j, dw) in d.iter_mut().enumerate() {
+                            match guest.word(base + 32 * k + 4 * j as u64) {
+                                Ok(v) => *dw = v,
+                                Err(_) => {
+                                    read = false;
+                                    break;
+                                }
+                            }
+                        }
+                        let t = Tsharp::decode(&d);
+                        let resolved = if read && t.base != 0 && image_spec(&t).ok() == Some(slot.spec) {
+                            cx.images.texture_used(&mut cx.io, &d, false, uses).ok().map(|surface| (surface, t))
+                        } else {
+                            None
+                        };
+                        let Some((surface, t)) = resolved else {
+                            if stop {
+                                break;
+                            }
+                            entries.push(None);
+                            continue;
+                        };
+                        // The entry's contents are proven as an image binding's are; what is not, taints the dispatch.
+                        let bytes = super::images::texture_bytes(&d).ok();
+                        if bytes.is_some_and(|r| cx.unrun.covers_memory(r)) {
+                            unrun_read.get_or_insert((hole::READ_BEFORE_WRITE, t.base, None));
+                            if run_all {
+                                taints.push((hole::READ_BEFORE_WRITE, t.base, super::draw::image_roots(cx, t.base, bytes)));
+                            }
+                        }
+                        if cx.unrun.is_replay() {
+                            if let Some((name, level)) = cx.images.unproven_contents(t.base, t.base_level, t.last_level, super::images::texture_layers(&d)) {
+                                unrun_read.get_or_insert((name, t.base, Some(level)));
+                            }
+                            if run_all {
+                                if let Some((name, _, refused)) = cx.images.unproven_contents_why(t.base, t.base_level, t.last_level, super::images::texture_layers(&d)) {
+                                    taints.push((name, t.base, if refused { super::draw::image_roots(cx, t.base, bytes) } else { Vec::new() }));
+                                }
+                                if let Some(roots) = cx.unrun.image_taint_roots(t.base) {
+                                    taints.push((hole::READ_BEFORE_WRITE, t.base, roots));
+                                }
+                            }
+                        }
+                        entries.push(Some(surface));
+                    }
+                    let fallback = entries.iter().flatten().next().copied().ok_or(Why::named(refusal::IMAGE_UNRESOLVED, "image_table_no_entry", base))?;
+                    entries.resize(len as usize, None);
+                    bound.push(Bound::ImageTable { binding: slot.binding, entries, fallback });
+                }
             }
         }
 
@@ -1610,6 +1730,13 @@ impl SeamCompute {
             // The stand-ins the image store made for this dispatch's fetches (`images/standin.rs`).
             for (kind, addr) in cx.images.take_stand_ins() {
                 cx.unrun.taint_note(&kind, addr, &[]);
+            }
+            // A stand-in names itself, beside the refusal it covers (the lax store's program; its forms).
+            if let Some((l, covers)) = &stand_in {
+                for form in &l.forms {
+                    cx.unrun.taint_note(&format!("{}{form}", super::issue::taint::STAND_IN_LAX), at.packet, &[]);
+                }
+                cx.unrun.taint_note(covers, at.packet, &[]);
             }
             if cx.unrun.unknown() > 0 {
                 let roots = cx.unrun.unknown_roots();
@@ -1655,6 +1782,13 @@ impl SeamCompute {
                     None => images.push((*surface, true)),
                 },
                 Bound::Sampler { .. } => {}
+                Bound::ImageTable { entries, .. } => {
+                    for surface in entries.iter().flatten() {
+                        if !images.iter().any(|(s, _)| s.image == surface.image) {
+                            images.push((*surface, false));
+                        }
+                    }
+                }
             }
         }
         for (surface, write) in &images {
@@ -1668,6 +1802,7 @@ impl SeamCompute {
             cx.io.rec.buffer_use(a, Use::Indirect);
         }
         let cb = cx.io.rec.cmd();
+        self.gpu.reserve_set(&prog.object).map_err(Why::new)?;
         let (ring, ring_at) = self.gpu.upload(cb, &block).map_err(Why::new)?;
         let mut descs = vec![Desc::Uniform { binding: slots.sgpr, buffer: ring, offset: ring_at, range: block.len() as u64 * 4 }];
         for b in &bound {
@@ -1688,6 +1823,21 @@ impl SeamCompute {
                 }
                 Bound::ImageMips { binding, views, .. } => Desc::StorageImageMips { binding: *binding, views: *views },
                 Bound::Sampler { binding, sampler } => Desc::Sampler { binding: *binding, sampler: *sampler },
+                Bound::ImageTable { binding, entries, fallback } => {
+                    let element = |surface: &Surface| {
+                        let write = images.iter().any(|(s, w)| s.image == surface.image && *w);
+                        let layout = if write { LAYOUT_WRITE } else if surface.image_aspect.intersects(vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL) { LAYOUT_DEPTH_READ } else { LAYOUT_READ };
+                        (surface.view, layout)
+                    };
+                    let first = element(fallback);
+                    let mut elements = [first; tr::IMAGE_TABLE_LEN as usize];
+                    for (e, entry) in elements.iter_mut().zip(entries) {
+                        if let Some(surface) = entry {
+                            *e = element(surface);
+                        }
+                    }
+                    Desc::SampledArray { binding: *binding, elements }
+                }
             });
         }
         #[cfg(feature = "loop-watchdog")]
@@ -1956,6 +2106,11 @@ pub struct VkGpu {
     shaders: ash::ext::shader_object::Device,
     ring: Option<(vk::Buffer, vk::DeviceMemory)>,
     at: u64,
+    /// The pool the sets of the dispatches whose set is not pushed come from (the lax store's image-table programs), reset with
+    /// the ring, and the set `reserve_set` made for the next `dispatch`.
+    pool: Option<vk::DescriptorPool>,
+    pool_sets: u32,
+    reserved: Option<vk::DescriptorSet>,
     /// The loop watchdog's buffer (`WATCHDOG_SLOTS` slots), made once.
     #[cfg(feature = "loop-watchdog")]
     watchdog: Option<(vk::Buffer, vk::DeviceMemory)>,
@@ -1964,7 +2119,7 @@ pub struct VkGpu {
 impl VkGpu {
     pub fn new() -> VkGpu {
         let c = crate::gpu::vk::ctx();
-        VkGpu { shaders: ash::ext::shader_object::Device::new(&c.instance, &c.device), ring: None, at: 0, #[cfg(feature = "loop-watchdog")] watchdog: None }
+        VkGpu { shaders: ash::ext::shader_object::Device::new(&c.instance, &c.device), ring: None, at: 0, pool: None, pool_sets: 0, reserved: None, #[cfg(feature = "loop-watchdog")] watchdog: None }
     }
 
     fn ring(&mut self) -> Result<vk::Buffer, &'static str> {
@@ -2028,6 +2183,39 @@ impl CsGpu for VkGpu {
         u64::from(crate::gpu::vk::ctx().limits.max_storage_buffer_range)
     }
 
+    fn reserve_set(&mut self, object: &ComputeObject) -> Result<(), &'static str> {
+        self.reserved = None;
+        if object.push {
+            return Ok(());
+        }
+        let c = crate::gpu::vk::ctx();
+        if self.pool_sets >= TABLE_SETS_PER_FRAME {
+            return Err(refusal::TABLE_SETS_FULL);
+        }
+        let pool = match self.pool {
+            Some(p) => p,
+            None => {
+                let sizes = [
+                    vk::DescriptorPoolSize::default().ty(vk::DescriptorType::UNIFORM_BUFFER).descriptor_count(TABLE_SETS_PER_FRAME),
+                    vk::DescriptorPoolSize::default().ty(vk::DescriptorType::STORAGE_BUFFER).descriptor_count(32 * TABLE_SETS_PER_FRAME),
+                    vk::DescriptorPoolSize::default().ty(vk::DescriptorType::SAMPLED_IMAGE).descriptor_count((tr::IMAGE_TABLE_LEN + 32) * TABLE_SETS_PER_FRAME),
+                    vk::DescriptorPoolSize::default().ty(vk::DescriptorType::STORAGE_IMAGE).descriptor_count(32 * TABLE_SETS_PER_FRAME),
+                    vk::DescriptorPoolSize::default().ty(vk::DescriptorType::SAMPLER).descriptor_count(32 * TABLE_SETS_PER_FRAME),
+                ];
+                let info = vk::DescriptorPoolCreateInfo::default().max_sets(TABLE_SETS_PER_FRAME).pool_sizes(&sizes);
+                let p = unsafe { c.device.create_descriptor_pool(&info, None) }.map_err(|_| refusal::TABLE_SETS_FULL)?;
+                self.pool = Some(p);
+                p
+            }
+        };
+        let layouts = [object.set_layout];
+        let info = vk::DescriptorSetAllocateInfo::default().descriptor_pool(pool).set_layouts(&layouts);
+        let set = unsafe { c.device.allocate_descriptor_sets(&info) }.map_err(|_| refusal::TABLE_SETS_FULL)?;
+        self.pool_sets += 1;
+        self.reserved = set.first().copied();
+        Ok(())
+    }
+
     fn upload(&mut self, cb: vk::CommandBuffer, words: &[u32]) -> Result<(vk::Buffer, u64), &'static str> {
         let buffer = self.ring()?;
         let bytes = words.len() as u64 * 4;
@@ -2050,11 +2238,12 @@ impl CsGpu for VkGpu {
         let c = crate::gpu::vk::ctx();
         let mut buffers = vec![vk::DescriptorBufferInfo::default(); descs.len()];
         let mut images = vec![vk::DescriptorImageInfo::default(); descs.len()];
-        // The array descriptors (`Desc::StorageImageMips`), by descriptor.
-        let mut arrays: Vec<Vec<vk::DescriptorImageInfo>> = vec![Vec::new(); descs.len()];
+        // Allocate array descriptor backing only when a test stand-in binds one.
+        let mut arrays = Vec::new();
         for (i, d) in descs.iter().enumerate() {
             match *d {
                 Desc::StorageImageMips { views, .. } => {
+                    arrays.resize_with(descs.len(), Vec::new);
                     arrays[i] = views.iter().map(|&v| vk::DescriptorImageInfo { sampler: vk::Sampler::null(), image_view: v, image_layout: LAYOUT_WRITE }).collect();
                 }
                 Desc::Uniform { buffer, offset, range, .. } | Desc::Storage { buffer, offset, range, .. } => {
@@ -2063,26 +2252,41 @@ impl CsGpu for VkGpu {
                 Desc::Sampled { view, layout, .. } => images[i] = vk::DescriptorImageInfo { sampler: vk::Sampler::null(), image_view: view, image_layout: layout },
                 Desc::StorageImage { view, .. } => images[i] = vk::DescriptorImageInfo { sampler: vk::Sampler::null(), image_view: view, image_layout: LAYOUT_WRITE },
                 Desc::Sampler { sampler, .. } => images[i] = vk::DescriptorImageInfo { sampler, image_view: vk::ImageView::null(), image_layout: vk::ImageLayout::UNDEFINED },
+                Desc::SampledArray { elements, .. } => {
+                    arrays.resize_with(descs.len(), Vec::new);
+                    arrays[i] = elements.into_iter().map(|(view, layout)| vk::DescriptorImageInfo {
+                        sampler: vk::Sampler::null(), image_view: view, image_layout: layout,
+                    }).collect();
+                }
             }
         }
+        // A set that is not pushed (`reserve_set`) is written and bound; a pushed one is pushed.
+        let set = self.reserved.take();
         let writes: Vec<vk::WriteDescriptorSet> = descs
             .iter()
             .enumerate()
             .map(|(i, d)| {
-                let w = vk::WriteDescriptorSet::default().dst_set(vk::DescriptorSet::null()).descriptor_count(1);
+                let w = vk::WriteDescriptorSet::default().dst_set(set.unwrap_or(vk::DescriptorSet::null())).descriptor_count(1);
                 match *d {
-                    Desc::StorageImageMips { binding, .. } => vk::WriteDescriptorSet::default().dst_set(vk::DescriptorSet::null()).dst_binding(binding).descriptor_type(vk::DescriptorType::STORAGE_IMAGE).image_info(&arrays[i]),
+                    Desc::StorageImageMips { binding, .. } => w.dst_binding(binding).descriptor_type(vk::DescriptorType::STORAGE_IMAGE).image_info(&arrays[i]),
                     Desc::Uniform { binding, .. } => w.dst_binding(binding).descriptor_type(vk::DescriptorType::UNIFORM_BUFFER).buffer_info(std::slice::from_ref(&buffers[i])),
                     Desc::Storage { binding, .. } => w.dst_binding(binding).descriptor_type(vk::DescriptorType::STORAGE_BUFFER).buffer_info(std::slice::from_ref(&buffers[i])),
                     Desc::Sampled { binding, .. } => w.dst_binding(binding).descriptor_type(vk::DescriptorType::SAMPLED_IMAGE).image_info(std::slice::from_ref(&images[i])),
                     Desc::StorageImage { binding, .. } => w.dst_binding(binding).descriptor_type(vk::DescriptorType::STORAGE_IMAGE).image_info(std::slice::from_ref(&images[i])),
                     Desc::Sampler { binding, .. } => w.dst_binding(binding).descriptor_type(vk::DescriptorType::SAMPLER).image_info(std::slice::from_ref(&images[i])),
+                    Desc::SampledArray { binding, .. } => w.dst_binding(binding).descriptor_type(vk::DescriptorType::SAMPLED_IMAGE).descriptor_count(tr::IMAGE_TABLE_LEN).image_info(&arrays[i][..]),
                 }
             })
             .collect();
         unsafe {
             crate::gpu::vk::defer::bind_shaders(cb, self.shaders.fp(), &[vk::ShaderStageFlags::COMPUTE], &[object.shader]);
-            c.push_descriptors(cb, vk::PipelineBindPoint::COMPUTE, object.pipeline_layout, 0, &writes);
+            match set {
+                Some(set) => {
+                    c.device.update_descriptor_sets(&writes, &[]);
+                    c.device.cmd_bind_descriptor_sets(cb, vk::PipelineBindPoint::COMPUTE, object.pipeline_layout, 0, &[set], &[]);
+                }
+                None => c.push_descriptors(cb, vk::PipelineBindPoint::COMPUTE, object.pipeline_layout, 0, &writes),
+            }
             match launch {
                 Launch::Direct(g) => c.device.cmd_dispatch(cb, g[0], g[1], g[2]),
                 Launch::Base { start, count } => c.device.cmd_dispatch_base(cb, start[0], start[1], start[2], count[0], count[1], count[2]),
@@ -2124,6 +2328,15 @@ impl CsGpu for VkGpu {
 
     fn reset(&mut self) {
         self.at = 0;
+        // The earlier frame is complete: its sets are free.
+        if let Some(pool) = self.pool {
+            if self.pool_sets > 0 {
+                let c = crate::gpu::vk::ctx();
+                let _ = unsafe { c.device.reset_descriptor_pool(pool, vk::DescriptorPoolResetFlags::empty()) };
+            }
+        }
+        self.pool_sets = 0;
+        self.reserved = None;
     }
 }
 

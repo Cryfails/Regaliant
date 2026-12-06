@@ -39,7 +39,7 @@
 // The lanes that use the contract land after it.
 #![allow(dead_code)]
 
-use super::super::compute::{At, ComputeStore, CsBinding, DispatchPacket, GuestRange, Verdict};
+use super::super::compute::{At, ComputeId, ComputeStore, CsBinding, DispatchPacket, DispatchSpecs, GuestRange, LaxProgram, Verdict};
 use super::super::reader::CommandCtx;
 use super::super::regs::Regs;
 use super::super::savefmt::SavedTexels;
@@ -966,6 +966,12 @@ pub trait ShaderStore: ComputeStore {
     /// store has no program for it: a miss then names what is missing instead of `store_miss`. None: not known.
     fn compute_refusal(&self, packet: u64) -> Option<&'static str> {
         let _ = packet;
+        None
+    }
+    /// The lax store's program for `id` (`--run-all` only: the caller asks after `compute`/`compute_for` refused it, and only
+    /// when the replay runs every command), with its slots and the forms it was taken in. None: no lax store, or no program.
+    fn lax_compute(&self, id: &ComputeId, specs: Option<&DispatchSpecs>) -> Option<LaxProgram> {
+        let _ = (id, specs);
         None
     }
 }

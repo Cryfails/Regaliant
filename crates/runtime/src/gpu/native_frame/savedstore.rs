@@ -12,7 +12,7 @@
 //! `recipe_unsupported_mode:<clause>`, ...), else `store_miss`. Compute programs come from the store's `compute` folder (lane F2: records and driver binaries,
 //! loaded with no compile); a program not in it is `store_miss`, one the build refused is not in it.
 
-use super::compute::{BindKind, ComputeId, ComputeSlotSource, ComputeSlots, ComputeStore, CsBinding, CsProgram, DispatchSpecs};
+use super::compute::{BindKind, ComputeId, ComputeSlotSource, ComputeSlots, ComputeStore, CsBinding, CsProgram, DispatchSpecs, LaxProgram};
 use super::issue::seam::{GfxStage, GraphicsKey, GraphicsProgram, ShaderStore};
 use crate::gpu::native_pass::direct::store::compute::ComputeIndex;
 use crate::gpu::native_pass::direct::store::startup::{self, BindingClass, GraphicsEntry, NativeStore, StoredBinding};
@@ -51,6 +51,38 @@ pub struct SavedStore {
     /// program for the id gives back that name instead of `store_miss`. Empty for a per-save store.
     compute_refused: BTreeMap<(u64, bool), &'static str>,
     found: Mutex<BTreeMap<(u64, Option<u64>, Option<u8>, Option<u64>), Result<Arc<GraphicsProgram>, &'static str>>>,
+    /// `--run-all --lax-store`: the lax store, asked only after this store has no program for a dispatch (`lax_compute`).
+    lax: Option<LaxStore>,
+}
+
+/// The lax compute store of a save (`direct/store/lax.rs`): programs the strict translator or capture refused for a form, each
+/// translated with the form taken one stated way, in a store folder of their own. Read only under `--run-all`.
+pub struct LaxStore {
+    compute: ComputeIndex,
+    /// The forms each entry records, by program id.
+    forms: BTreeMap<u64, Vec<&'static str>>,
+}
+
+impl LaxStore {
+    /// Loads the lax store's compute programs for the keys of save `name` (`<root>/saves/<name>.keys`). Vulkan is up.
+    pub fn open(root: &Path, name: &str) -> Result<LaxStore, String> {
+        let c = crate::gpu::vk::ctx();
+        let keys = crate::gpu::native_pass::direct::store::shared::KeyList::read(root, name)?;
+        if keys.compute.is_empty() {
+            return Err(format!("the lax store has no compute keys for {name}"));
+        }
+        let (compute, report, forms) = startup::load_lax_compute(c, root, &keys)?;
+        println!("lax store {name}: {} compute programs loaded, {} failed to load", report.loaded, report.failed.len());
+        for (id, why) in &report.failed {
+            println!("lax store {name}: program {id:016x} failed to load: {why}");
+        }
+        Ok(LaxStore { compute, forms })
+    }
+
+    fn lookup(&self, id: &ComputeId, specs: Option<&DispatchSpecs>) -> Option<LaxProgram> {
+        let (program, slots, program_id) = self.compute.lax_lookup(id, specs).ok()?;
+        Some(LaxProgram { program, slots, forms: self.forms.get(&program_id).cloned().unwrap_or_default() })
+    }
 }
 
 fn kind_of(c: BindingClass) -> Option<BindKind> {
@@ -121,7 +153,7 @@ impl SavedStore {
         let (compute, report) = startup::load_saved_compute(c)?;
         println!("native store: {} compute programs loaded, {} failed to load", report.loaded, report.failed.len());
         let refusals = read_refusals(input);
-        Ok(SavedStore { store, compute, shared: false, refusals, compute_refused: BTreeMap::new(), found: Mutex::new(BTreeMap::new()) })
+        Ok(SavedStore { store, compute, shared: false, refusals, compute_refused: BTreeMap::new(), found: Mutex::new(BTreeMap::new()), lax: None })
     }
 
     /// Loads the shared store's programs for the keys of save `name` (`shared/saves/<name>.keys`), graphics and
@@ -134,7 +166,12 @@ impl SavedStore {
         let intern = crate::gpu::native_pass::direct::store::shared::intern;
         let refusals = keys.dispatch.iter().map(|(p, n)| (*p, intern(n))).collect();
         let compute_refused = keys.refused.iter().map(|(id, n)| (*id, intern(n))).collect();
-        Ok(SavedStore { store, compute, shared: true, refusals, compute_refused, found: Mutex::new(BTreeMap::new()) })
+        Ok(SavedStore { store, compute, shared: true, refusals, compute_refused, found: Mutex::new(BTreeMap::new()), lax: None })
+    }
+
+    /// Adds the lax store (`--run-all --lax-store`).
+    pub fn set_lax(&mut self, lax: LaxStore) {
+        self.lax = Some(lax);
     }
 
     /// A miss (`store_miss`) of `id` by the name the build's lowering refused it with, when it did.
@@ -197,6 +234,10 @@ impl ShaderStore for Arc<SavedStore> {
         (**self).compute_refusal(packet)
     }
 
+    fn lax_compute(&self, id: &ComputeId, specs: Option<&DispatchSpecs>) -> Option<LaxProgram> {
+        (**self).lax_compute(id, specs)
+    }
+
     fn graphics(&self, key: &GraphicsKey) -> Result<Arc<GraphicsProgram>, &'static str> {
         (**self).graphics(key)
     }
@@ -209,6 +250,10 @@ impl ShaderStore for Arc<SavedStore> {
 impl ShaderStore for SavedStore {
     fn compute_refusal(&self, packet: u64) -> Option<&'static str> {
         self.refusals.get(&packet).copied()
+    }
+
+    fn lax_compute(&self, id: &ComputeId, specs: Option<&DispatchSpecs>) -> Option<LaxProgram> {
+        self.lax.as_ref()?.lookup(id, specs)
     }
 
     fn headerless_compute(&self) -> Vec<u64> {

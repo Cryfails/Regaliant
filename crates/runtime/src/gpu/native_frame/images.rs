@@ -34,6 +34,8 @@
 mod envelope;
 mod sheet;
 
+use super::dccextent;
+
 use super::compute::GuestRange;
 use super::detile::{NativeLayout, Refusal, SurfaceDesc};
 use super::metaclear;
@@ -106,9 +108,15 @@ pub mod name {
     /// Frame-start texture contents are DCC compressed (native does not use DCC).
     pub const TEXTURE_DCC: &str = "texture_dcc";
     /// A DCC texture whose metadata the T# names was not proven cleared: the T# metadata address and extent are not the
-    /// extent of a recorded fill (the extent is proven for one 2D level, one layer, 64 KiB R_X, pipe aligned only), or
-    /// the fill's byte is not the clear code that is a zero in every format. The frame's text says which.
+    /// extent of a recorded fill (the extent is addrlib's for the allocation the T# describes: `texture_dcc_meta`). The
+    /// frame's text says which.
     pub const TEXTURE_DCC_CLEAR: &str = "texture_dcc_clear_unproven";
+    /// A DCC texture whose metadata a proven fill holds with a clear code that means a colour in the format of the surface
+    /// that was written (0x40, 0x80, 0xC0: "one" is the format's own one, so it depends on the writer's number type; 0x20: the
+    /// colour is in the writing target's CB_COLORn_CLEAR_WORD registers). The texture is the first user of the image: no
+    /// target of this frame wrote it, so neither the writer's format nor its registers are proven. A target that binds the
+    /// image takes the same fill (`meta_clear`) with the CB format and registers.
+    pub const TEXTURE_DCC_WRITER: &str = "texture_dcc_writer_unproven";
     /// The save holds texels read back from the old core's GPU image at this base, and they are not native's own image spec
     /// (format, size, layers, levels): the save's refusal of the GPU-written contents stands.
     pub const GPU_IMAGE_SAVED_SPEC_DIFFERS: &str = "gpu_image_saved_spec_differs";
@@ -157,16 +165,27 @@ pub fn hole_name_of_save_kind(kind: &str) -> String {
 /// The bits of each T# word the decode does not read, with the field's name. This is not the R-RES table of the pass
 /// close: w2 bit 31 (resource level) and
 /// w5 bits 22:20 (perf_mod, which only scales sampler fields that are refused when nonzero) are read here and ignored.
-/// w2 bit 31 has no Vulkan meaning: RDNA2 ISA Table 45 says "set to 1" and gives 0 no meaning; Mesa `gfx10-rsrc.json`
-/// says "must be 1", and `ac_gpu_info.c` sets it only on GFX10 and GFX10.3 (GFX11 has no such field); PAL `gfx9Device.cpp`
-/// sets resource_level = 1 and perf_mod = 0. In the game's data, bit 31 = 0 always comes with perf_mod 7 and bit 31 = 1
-/// with perf_mod 0: the bit tells which builder wrote the descriptor, not what a use asks for. The VkImage, VkImageView
-/// and sampler come only from format, type, extent, levels, layers and dst_sel, so the bit cannot reach the card. So are the
-/// two hardware LOD counter fields, w5 bit 25 (LOD_HDW_CNT_EN) and w6 bits 7:0 (COUNTER_BANK_ID: Mesa
-/// `gfx10-rsrc.json` names them; the ISA's Table 45 does not list them): they are read and ignored for texel results.
+///
+/// w2 bit 31 (T# bit 95, "Resource level"). The rule rests on three AMD-authored sources and one fact about Vulkan.
+/// 1. RDNA2 ISA Table 45 (Image Resource Definition): bit 95 "Resource level, Set to 1." Only the value 1 is defined; the
+///    document gives 0 no meaning, so no use of the bit is described that a draw could ask for.
+/// 2. PAL `gfx9Device.cpp` (`BuildImageViewSrd`, lines 4880 and 4966): `srd.gfx10.resource_level = 1` in every image
+///    descriptor it builds; Mesa `ac_gpu_info.c` (`has_desc_resource_level`, GFX10 and GFX10.3 only, GFX11 has no such
+///    field) writes it the same way (`gfx10-rsrc.json`: "must be 1").
+/// 3. Vulkan has no such field: the VkImage, VkImageView and VkSampler come only from format, type, extent, levels, layers and
+///    dst_sel, so the bit cannot reach the card. Both values are therefore taken and the bit is ignored.
+/// Supporting claims, not the basis of the rule (CLAIMS in the lane's report): in the game's own descriptors bit 31 = 0
+/// always comes with perf_mod 7 and bit 31 = 1 with perf_mod 0 (the bit tells which builder wrote the descriptor, not what
+/// a use asks for); and probes on the AMD iGPU 1002:164e, an RDNA2 card of the PC family where the port runs
+/// (`lodcnt_probe.rs`, `rl_probe/round4.rs`, test only, raw descriptors): bit 31 = 0 against 1 gives bit-identical texels
+/// for sample at explicit LODs, gather, fetch and store through single-level and chain views. A probe on a PC card shows
+/// what that family does; it cannot define a PS5 T# field, which is why the ISA table is the first leg.
+///
+/// The two hardware LOD counter fields, w5 bit 25 (LOD_HDW_CNT_EN) and w6 bits 7:0 (COUNTER_BANK_ID: Mesa
+/// `gfx10-rsrc.json` names them; the ISA's Table 45 does not list them) are read and ignored for texel results.
 /// They are not without meaning: the counters feed the hardware LOD statistics, which the game reads back on the CPU
 /// (eboot 0xad504f). That output is not made here and stays refused (the reader's `lod_stats_not_written` skip; the
-/// native store never builds `lod_stats`). The texel results are measured on the AMD iGPU 1002:164e through raw
+/// native store never builds `lod_stats`). The texel results are measured on the same iGPU through raw
 /// descriptors (`lodcnt_probe`, test only): for 8 textures (2D, array, 3D, depth, BC1, BC7; the RGBA16F one has w6 bit 21
 /// COMPRESSION_EN set in the driver's own descriptor, the others clear) and a full and a sub-range view, all 2 x 256
 /// values of (bit 25, bank) give bit-identical results, twice: in compute with explicit-LOD samples (driver and title
@@ -212,22 +231,37 @@ pub const DCC_PIPE_ALIGNED: u32 = 1 << 19;
 
 /// The metadata a T# with `Compression Enable` names: its guest base and byte size, or why the size is not proven. The base
 /// is the T#'s `Meta Data Address` (ISA Table 45, bits 255:216, address bits 47:8: word 6 bits 31:24 are its low byte, word 7
-/// the rest). The size is addrlib's DCC size (`metaclear::dcc_size`, `Gfx10Lib::HwlComputeDccInfo`, checked against the
-/// game's own 3840x2160 RGBA16F fill of 0x48000) and is asked for the one thing a T# proves about the resource: a 2D
-/// image of one level and one layer (T# MAX_MIP and BASE_LEVEL..LAST_LEVEL 0, TYPE 2D). A T# of more levels or layers
-/// leaves the allocation's extent unknown (a view is not the allocation), and the caller refuses it by name; the T# also has
-/// no META_LINEAR bit (a colour target's register has), so the caller asks that a recorded fill has exactly this size.
+/// the rest). The size is addrlib's `HwlComputeDccInfo` (`dccextent::dcc_extent`, checked against the game's own fills: 3840x2160
+/// RGBA16F = 0x48000, 1920x1080 RGBA16F of four levels = 0x1d000) for the allocation the T# describes: a one-sample thin
+/// 2D resource of `levels` mip levels (T# MAX_MIP, the resource's count; BASE_LEVEL 0) and `layers` array slices, in a
+/// render-target-optimized X mode (4 KiB or 64 KiB), pipe aligned or not (T# `Meta Pipe Aligned`). The mips the texel layout
+/// keeps in its tail (`MipLayout::tail`) are addrlib's `firstMipIdInTail`. A volume, a compressed or depth format, a view that
+/// does not start at level 0 or a chain whose size the T# does not prove is `target_meta_extent_unproven`. The T# has no
+/// META_LINEAR bit (a colour target's register has), so the caller asks that a recorded fill has exactly this size.
 pub fn texture_dcc_meta(s: &TextureSpec) -> Result<(u64, u64), &'static str> {
     let w = &s.t.raw;
-    if !s.dcc || s.dim != Dim::D2 || s.layers != 1 || s.levels != 1 || s.t.base_level != 0 || s.t.last_level != 0 {
+    let t = &s.t;
+    if !s.dcc || s.dim == Dim::D3 || t.base_level != 0 || is_compressed(s.format) || old::is_depth(s.format) {
         return Err(metaclear::name::EXTENT_UNPROVEN);
     }
     let base = ((u64::from(w[6] >> 24)) | (u64::from(w[7]) << 8)) << 8;
     if base == 0 {
         return Err(metaclear::name::EXTENT_UNPROVEN);
     }
-    let bytes = old::texel_bytes(s.format).min(16);
-    let size = metaclear::dcc_size(s.t.width, s.t.height, 1, bytes, s.t.sw_mode, w[6] & DCC_PIPE_ALIGNED != 0, 1, false)?;
+    // The resource's mip count: MAX_MIP + 1 when set; without it only a view of level 0 alone proves a one level resource.
+    let levels = if t.max_mip > 0 { t.max_mip + 1 } else if t.last_level == 0 { 1 } else { return Err(metaclear::name::EXTENT_UNPROVEN) };
+    if levels != s.levels {
+        return Err(metaclear::name::EXTENT_UNPROVEN);
+    }
+    let first_tail = if levels > 1 {
+        match &s.layout {
+            Ok(l) if l.mips.len() as u32 == levels => l.mips.iter().position(|m| m.tail.is_some()).unwrap_or(l.mips.len()) as u32,
+            _ => return Err(metaclear::name::EXTENT_UNPROVEN),
+        }
+    } else {
+        1
+    };
+    let size = dccextent::dcc_extent(t.width, t.height, s.layers, old::texel_bytes(s.format), t.sw_mode, w[6] & DCC_PIPE_ALIGNED != 0, levels, first_tail)?;
     Ok((base, size))
 }
 
@@ -1244,6 +1278,16 @@ fn full_range(aspect: vk::ImageAspectFlags, levels: u32, layers: u32) -> vk::Ima
     vk::ImageSubresourceRange { aspect_mask: aspect, base_mip_level: 0, level_count: levels, base_array_layer: 0, layer_count: layers }
 }
 
+/// Whether an image is made cube compatible: a cube T# made it, or it is a 2D image of at least six layers whose width and
+/// height are equal. Vulkan (VkImageCreateInfo, `VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT`): "imageType must be VK_IMAGE_TYPE_2D,
+/// extent.width and extent.height must be equal, arrayLayers must be greater than or equal to 6", and the flag is what lets
+/// a CUBE or CUBE_ARRAY view be made of the layers later. A game renders the faces of a cube map (a shadow map of a point
+/// light) as the layers of an array target, and then reads the same memory through a cube T#; the image is made before
+/// either use is known, so every square array of six layers or more is made so. The flag costs nothing per frame.
+fn cube_compatible(p: &Plan) -> bool {
+    p.cube || (!p.volume && p.depth == 1 && p.layers >= 6 && p.width == p.height)
+}
+
 /// What a new surface is, before the device sees it.
 struct Plan {
     base: u64,
@@ -1627,7 +1671,7 @@ impl NativeImages {
         let depth = old::is_depth(p.format);
         let aspect = old::aspects(p.format);
         let ci = vk::ImageCreateInfo::default()
-            .flags(if p.cube { vk::ImageCreateFlags::CUBE_COMPATIBLE } else { vk::ImageCreateFlags::empty() })
+            .flags(if cube_compatible(&p) { vk::ImageCreateFlags::CUBE_COMPATIBLE } else { vk::ImageCreateFlags::empty() })
             .image_type(if p.volume { vk::ImageType::TYPE_3D } else { vk::ImageType::TYPE_2D })
             .format(p.format)
             .extent(vk::Extent3D { width: p.width, height: p.height, depth: p.depth })
@@ -2171,7 +2215,7 @@ impl NativeImages {
                 Some(value)
             }
             Ok(_) => {
-                self.fill_line(format!("{head} not cleared ({}: a nonzero clear code means the surface's format and registers, which a T# does not carry)", name::TEXTURE_DCC_CLEAR));
+                self.fill_line(format!("{head} not cleared ({}: a nonzero clear code means the writing target's format and registers, which a T# does not carry)", name::TEXTURE_DCC_WRITER));
                 None
             }
             Err(why) => {
@@ -2223,7 +2267,12 @@ impl NativeImages {
                     return Err(name::IMAGE_PLANE_BUFFER_WRITE);
                 }
                 let (image, format, image_aspect) = (e.image, e.format, e.aspect);
-                let ty = if s.dim == Dim::D2 { vk::ImageViewType::TYPE_2D } else { vk::ImageViewType::TYPE_2D_ARRAY };
+                let ty = match s.dim {
+                    Dim::D2 => vk::ImageViewType::TYPE_2D,
+                    Dim::Cube => vk::ImageViewType::CUBE,
+                    Dim::CubeArray => vk::ImageViewType::CUBE_ARRAY,
+                    _ => vk::ImageViewType::TYPE_2D_ARRAY,
+                };
                 let key = ViewKey {
                     ty: ty.as_raw(),
                     format: format.as_raw(),

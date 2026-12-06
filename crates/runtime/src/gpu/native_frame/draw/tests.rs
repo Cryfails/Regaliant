@@ -2492,3 +2492,14 @@ fn a_skipped_draw_whose_stages_did_not_prepare_is_bounded_by_what_its_code_write
     r.auto(&regs);
     assert_eq!((r.unrun.unknown, r.unrun.why.get("store_global_vaddr")), (1, Some(&1)));
 }
+
+#[test]
+fn a_depth_comparison_takes_2d_cube_and_array_views_and_nothing_else() {
+    // 2D, cube (and cube array), 2D array: taken. 3D, multisampled, buffer and the 1D kinds: not.
+    for ty in [9, 11, 13] {
+        assert!(compare_view_type(ty), "TYPE {ty}");
+    }
+    for ty in [0, 8, 10, 12, 14, 15] {
+        assert!(!compare_view_type(ty), "TYPE {ty}");
+    }
+}

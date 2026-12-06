@@ -376,6 +376,14 @@ pub(super) fn instance_of_header(h: u64, kind: u8, rd32: &dyn Fn(u64) -> Option<
 /// form when it names none. The header is read twice (the draw's own decode, `pair.instance`, and the census's); a pair
 /// whose two reads differ is refused, never looked up. A pair with no header address (stages from no guest memory) has
 /// only the first read.
+/// Whether a T# TYPE (RDNA2 ISA Table 45: 9 2D, 11 cube or cube array, 13 2D array) can be the image of a depth comparison.
+/// Vulkan: "OpImage*Dref* instructions must not consume an image whose Dim is 3D" (VUID-StandaloneSpirv-OpImage-04777);
+/// SPIR-V `OpImageSampleDref*Lod`: "The MS operand of the underlying OpTypeImage must be 0" (a multisampled image, T# TYPE
+/// 14 and 15, is not one) and the Dim is anything but Buffer. 1D and 1D array T#s (8, 12) are not built as images.
+pub(crate) fn compare_view_type(ty: u32) -> bool {
+    matches!(ty, 9 | 11 | 13)
+}
+
 fn instance_slot_of(issue: &Issue, pair: &StagePair) -> Result<Option<u8>, &'static str> {
     instance_slot_for(matches!(issue, Issue::Indirect { .. }), pair)
 }
@@ -2365,7 +2373,7 @@ impl DrawLane {
                 }
                 let t = io.texture(img)?;
                 let (_, surface) = g.textures.iter().find(|(k, _)| *k == t).ok_or(refusal::COMPARE_SAMPLER)?;
-                if surface.aspect != vk::ImageAspectFlags::DEPTH || !matches!(t[3] >> 28, 9 | 13) {
+                if surface.aspect != vk::ImageAspectFlags::DEPTH || !compare_view_type(t[3] >> 28) {
                     return Err(refusal::COMPARE_SAMPLER_NOT_DEPTH);
                 }
                 if !cx.images.depth_compare_format(surface.format) {

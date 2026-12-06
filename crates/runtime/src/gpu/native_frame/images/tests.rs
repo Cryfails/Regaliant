@@ -1379,32 +1379,63 @@ fn view_min_lod_maps_every_value_the_view_can_hold() {
 }
 
 #[test]
-fn the_extent_of_a_texture_dcc_is_proven_for_one_2d_level_only() {
-    // 3840x2160 RGBA16F in 64 KiB R_X (27) with the DCC fields of the T#: pipe aligned (w6 bit 19), compression enable (bit 21),
+fn the_extent_of_a_texture_dcc_is_addrlibs_for_the_allocation_the_t_sharp_describes() {
+    // RGBA16F in 64 KiB R_X (27) with the DCC fields of the T#: pipe aligned (w6 bit 19), compression enable (bit 21),
     // the metadata address 0x10ea7f8000 (address bits 47:8 = 0x10ea7f80: low byte in w6 bits 31:24, the rest in w7).
     let dst = 4 | (5 << 3) | (6 << 6) | (7 << 9);
-    let w = |sw: u32, w6: u32| {
-        let (width, height) = (3840u32 - 1, 2160u32 - 1);
+    let words = |sw: u32, w6: u32, width: u32, height: u32| {
+        let (width, height) = (width - 1, height - 1);
         [0x0010_0000, (71 << 20) | ((width & 3) << 30), (width >> 2) | (height << 14), dst | (sw << 20) | (9 << 28), 0, 0, w6 | (0x80 << 24), 0x0010_ea7f]
     };
+    let w = |sw: u32, w6: u32| words(sw, w6, 3840, 2160);
     let on = DCC_ENABLE | DCC_PIPE_ALIGNED;
     let s = texture_spec(&w(27, on)).unwrap();
     assert!(s.dcc);
     // The size is the game's own: 0x48000 for this surface.
     assert_eq!(texture_dcc_meta(&s), Ok((0x10ea_7f80_00, 0x48000)));
-    // No compression, another swizzle mode, no pipe alignment, more levels or layers: not proven.
-    // (Without compression the metadata words are unread bits: the T# itself is refused.)
+    // Without compression the metadata words are unread bits: the T# itself is refused.
     assert_eq!(texture_spec(&w(27, 0)).unwrap_err(), name::TEXTURE_WORDS);
+    // Another swizzle mode (64KB_S_X): addrlib asserts a render-target-optimized mode for DCC; refused by name.
     assert_eq!(texture_dcc_meta(&texture_spec(&w(25, on)).unwrap()), Err(metaclear::name::EXTENT_UNPROVEN));
-    assert_eq!(texture_dcc_meta(&texture_spec(&w(27, DCC_ENABLE)).unwrap()), Err(metaclear::name::EXTENT_UNPROVEN));
+    // Not pipe aligned: the block is Min(data block, 12) = the same 4 KiB, so the same size.
+    assert_eq!(texture_dcc_meta(&texture_spec(&w(27, DCC_ENABLE)).unwrap()), Ok((0x10ea_7f80_00, 0x48000)));
+    // The 4 KiB R_X mode (23) has the same metadata block.
+    assert_eq!(texture_dcc_meta(&texture_spec(&w(23, on)).unwrap()).map(|m| m.1), Ok(0x48000));
+    // Two levels (MAX_MIP 1, LAST_LEVEL 1): level 1 (1920x1080) adds 4 x 5 blocks of 4 KiB.
     let mut levels = w(27, on);
     levels[5] = 1 << 4;
     levels[3] |= 1 << 16;
-    assert_eq!(texture_dcc_meta(&texture_spec(&levels).unwrap()), Err(metaclear::name::EXTENT_UNPROVEN));
+    assert_eq!(texture_dcc_meta(&texture_spec(&levels).unwrap()), Ok((0x10ea_7f80_00, 0x48000 + 0x14000)));
+    // A last level past a resource that names no chain (MAX_MIP 0) does not prove the chain.
+    let mut open = w(27, on);
+    open[3] |= 1 << 16;
+    assert_eq!(texture_dcc_meta(&texture_spec(&open).unwrap()), Err(metaclear::name::EXTENT_UNPROVEN));
+    // The game's own chain: 1920x1080 RGBA16F of four levels is 0x1d000 bytes of DCC.
+    let mut chain = words(27, on, 1920, 1080);
+    chain[5] = 3 << 4;
+    chain[3] |= 3 << 16;
+    assert_eq!(texture_dcc_meta(&texture_spec(&chain).unwrap()).map(|m| m.1), Ok(0x1d000));
+    // A view that starts at a level other than 0 is not the allocation.
+    let mut view = chain;
+    view[3] |= 1 << 12;
+    assert_eq!(texture_dcc_meta(&texture_spec(&view).unwrap()), Err(metaclear::name::EXTENT_UNPROVEN));
+    // A 2D array of two slices repeats the metadata for each slice.
     let mut array = w(27, on);
     array[3] = (array[3] & 0x0fff_ffff) | (13 << 28);
     array[4] = 1;
-    assert_eq!(texture_dcc_meta(&texture_spec(&array).unwrap()), Err(metaclear::name::EXTENT_UNPROVEN));
+    assert_eq!(texture_dcc_meta(&texture_spec(&array).unwrap()).map(|m| m.1), Ok(2 * 0x48000));
+    // A cube is six slices of a 2D resource.
+    let mut cube = words(27, on, 1024, 1024);
+    cube[3] = (cube[3] & 0x0fff_ffff) | (11 << 28);
+    cube[4] = 5;
+    assert_eq!(texture_dcc_meta(&texture_spec(&cube).unwrap()).map(|m| m.1), Ok(6 * 2 * 0x1000 * 4));
+    // A volume's DCC has its own thick block rule: not sized.
+    let mut volume = words(9, on, 64, 64);
+    volume[3] = (volume[3] & 0x0fff_ffff) | (10 << 28);
+    volume[4] = 3;
+    if let Ok(v) = texture_spec(&volume) {
+        assert_eq!(texture_dcc_meta(&v), Err(metaclear::name::EXTENT_UNPROVEN));
+    }
 }
 
 #[test]
@@ -1426,4 +1457,34 @@ fn a_storage_view_reads_the_base_level_only() {
     assert_eq!(texture_spec_view(&long, false, ImageUses::default(), true).unwrap_err(), name::TEXTURE_MIPS);
     // A view that reads is checked as before whether or not a storage T# of the same words is taken.
     assert_eq!(texture_spec_view(&w, false, ImageUses::default(), false).unwrap_err(), name::TEXTURE_MIPS);
+}
+
+#[test]
+fn a_square_array_of_six_layers_or_more_is_cube_compatible() {
+    let plan = |width: u32, height: u32, layers: u32, volume: bool, depth: u32, cube: bool| Plan {
+        base: 0x1000_0000,
+        format: vk::Format::D32_SFLOAT,
+        width,
+        height,
+        levels: 1,
+        layers,
+        cube,
+        volume,
+        depth,
+        made: Made::Depth,
+        layout: Err(Refusal::ThickUnmodeled),
+        start_hole: None,
+        stencil_hole: false,
+        view: None,
+        dcc_saved: false,
+        dcc_clear: None,
+    };
+    // Vulkan: CUBE_COMPATIBLE needs a 2D image, equal width and height, six layers or more.
+    assert!(cube_compatible(&plan(1024, 1024, 6, false, 1, false)));
+    assert!(cube_compatible(&plan(512, 512, 12, false, 1, false)));
+    assert!(!cube_compatible(&plan(1024, 1024, 5, false, 1, false)));
+    assert!(!cube_compatible(&plan(1024, 512, 6, false, 1, false)));
+    assert!(!cube_compatible(&plan(64, 64, 1, true, 64, false)));
+    // A cube T# made it: as before.
+    assert!(cube_compatible(&plan(64, 64, 6, false, 1, true)));
 }

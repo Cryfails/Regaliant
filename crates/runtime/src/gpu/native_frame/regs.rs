@@ -77,6 +77,16 @@ impl Regs {
         }
     }
 
+    /// The register array of `space` (a pair table is written into it in one pass).
+    #[inline]
+    pub fn array_mut(&mut self, space: Space) -> &mut [u32] {
+        match space {
+            Space::Ctx => &mut self.ctx,
+            Space::Sh => &mut self.sh,
+            Space::Uc => &mut self.uc,
+        }
+    }
+
     #[inline]
     pub fn get(&self, space: Space, index: u32) -> u32 {
         let v = match space {

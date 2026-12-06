@@ -214,6 +214,9 @@ impl Rig {
     fn draw(&mut self, regs: &Regs, opcode: u32, payload: &[u32], instances: u32, predicated: bool) -> Verdict {
         let at = At { queue: 0, submit: 1, packet: 0x2000, seq: 3 };
         let c = CommandCtx {
+            queue: at.queue,
+            submit: at.submit,
+            seq: at.seq,
             opcode,
             at: 0x2000,
             payload,

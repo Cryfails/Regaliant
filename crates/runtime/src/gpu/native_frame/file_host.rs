@@ -7,17 +7,21 @@
 //!
 //! `FileHost` is the reader's `Host` over one frame of a save:
 //! - Reads come from the frame's own blocks, inflated the first time a block is touched (and kept, so a loop of
-//!   runs does not inflate again), or from the run's write overlay (what the replay itself wrote, byte by byte).
+//!   runs does not inflate again), or from what the replay itself wrote, byte by byte. Both live in one table of
+//!   64 KiB blocks (`saved_mem`) and are read by pointer: no lock, no allocation and no byte loop on a read whose
+//!   bytes are all known, and `view` hands the reader a command buffer or a register table in place.
 //! - A read of any byte that is in neither is a hole, never a silent zero: it is named `unsaved_read` with the
 //!   address (`block_missing` and `block_unreadable` when the frame lists a block the save does not hold or whose
 //!   bytes do not check), counted per 64 KiB range and printed once per range (`Hole`). The read returns zero so
 //!   the reader goes on, but the hole stays on the list: the replay's result is only as whole as that list is empty.
-//! - Writes go to the overlay only. `reset` drops the overlay, the holes and the counters at the start of a run.
+//! - Writes go to the block's memory, never to the saved file. `reset` puts the blocks back as the frame started and
+//!   drops the holes and the counters at the start of a run.
 //!
 //! No guest memory is mapped: every address inside the guest's range is "valid" and "mapped" (the replay cannot
 //! know more); what the stream really reads decides what is a hole.
 
-use super::effects::{FlipInfo, Host};
+use super::effects::{FlipInfo, Host, Words};
+use super::saved_mem::{BLOCK_MASK, Blk, SavedMem};
 use parking_lot::Mutex;
 use std::collections::{BTreeMap, HashMap};
 use std::io::{Read, Seek, SeekFrom};
@@ -31,8 +35,7 @@ use std::time::Duration;
 pub const FORMAT: &str = "NFSAVE2";
 pub const FORMAT_V1: &str = "NFSAVE1";
 /// A block is guest memory at an address aligned to this, this long (shorter only at the end of a mapping).
-pub const BLOCK_BYTES: u64 = 65536;
-const BLOCK_MASK: u64 = !(BLOCK_BYTES - 1);
+pub const BLOCK_BYTES: u64 = super::saved_mem::BLOCK as u64;
 const IDX_RECORD: usize = 32;
 const LIST_RECORD: usize = 16;
 
@@ -310,47 +313,18 @@ impl Hole {
     }
 }
 
-struct OPage {
-    data: Box<[u8; 4096]>,
-    known: [u64; 64],
-}
-
-impl OPage {
-    fn new() -> OPage {
-        OPage { data: Box::new([0; 4096]), known: [0; 64] }
-    }
-
-    #[inline]
-    fn is_known(&self, o: usize) -> bool {
-        self.known[o >> 6] >> (o & 63) & 1 != 0
-    }
-
-    #[inline]
-    fn set_known(&mut self, o: usize) {
-        self.known[o >> 6] |= 1 << (o & 63);
-    }
-}
-
-/// What one block address resolves to for this frame.
-#[derive(Clone)]
-enum Block {
-    Data(Arc<Vec<u8>>),
-    Hole(&'static str, String),
-}
-
 struct State {
     frame: usize,
     list: Arc<HashMap<u64, u64>>,
-    overlay: HashMap<u64, OPage>,
     holes: BTreeMap<u64, Hole>,
-    /// The last block resolved (a stream's reads stay in one block for long stretches).
-    last: Option<(u64, Block)>,
     clock: u64,
 }
 
 pub struct FileHost {
     save: Arc<Save>,
     st: Mutex<State>,
+    /// The frame's memory: saved blocks by address, the replay's writes on top (see `saved_mem`).
+    mem: SavedMem,
     pub flips: AtomicU64,
     pub eops: AtomicU64,
     /// Flips accepted this run, in order: (handle, index, arg).
@@ -363,7 +337,8 @@ impl FileHost {
         let list = save.frame_blocks(frame)?;
         Ok(FileHost {
             save,
-            st: Mutex::new(State { frame, list, overlay: HashMap::new(), holes: BTreeMap::new(), last: None, clock: 0 }),
+            st: Mutex::new(State { frame, list, holes: BTreeMap::new(), clock: 0 }),
+            mem: SavedMem::new(),
             flips: AtomicU64::new(0),
             eops: AtomicU64::new(0),
             flip_log: Mutex::new(Vec::new()),
@@ -374,15 +349,19 @@ impl FileHost {
         &self.save
     }
 
-    /// Starts a run of frame `frame`: the overlay, the holes and the counters are dropped (the inflated blocks stay).
+    /// Starts a run of frame `frame`: the writes, the holes and the counters are dropped (the inflated blocks stay).
     pub fn reset(&self, frame: usize) -> Result<(), String> {
         let list = self.save.frame_blocks(frame)?;
         let mut st = self.st.lock();
+        // The same frame: its blocks are put back (the pages a write touched). Another frame: another list, so none stay.
+        if Arc::ptr_eq(&st.list, &list) {
+            self.mem.restore();
+        } else {
+            self.mem.clear();
+        }
         st.frame = frame;
         st.list = list;
-        st.overlay.clear();
         st.holes.clear();
-        st.last = None;
         st.clock = 0;
         self.flips.store(0, Ordering::Relaxed);
         self.eops.store(0, Ordering::Relaxed);
@@ -399,119 +378,139 @@ impl FileHost {
         self.st.lock().holes.values().cloned().collect()
     }
 
-    /// Puts dwords at `a` as the replay's own input (the saved command buffers): in the overlay, known.
+    /// Puts dwords at `a` as the replay's own input (the saved command buffers): written, known.
     pub fn put(&self, a: u64, words: &[u32]) {
-        let mut bytes = Vec::with_capacity(4 * words.len());
-        for w in words {
-            bytes.extend_from_slice(&w.to_le_bytes());
-        }
-        scatter(&mut self.st.lock().overlay, a, &bytes, None);
+        #[cfg(target_endian = "little")]
+        let bytes: &[u8] = unsafe { std::slice::from_raw_parts(words.as_ptr() as *const u8, 4 * words.len()) };
+        #[cfg(not(target_endian = "little"))]
+        let bytes: &[u8] = &words.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>();
+        self.scatter(a, bytes, None);
     }
 
-    /// The bytes at `a` as the frame has them now (overlay over the frame's blocks); what is in neither is zero and a hole.
+    /// The bytes at `a` as the frame has them now (writes over the frame's blocks); what is in neither is zero and a hole.
     pub(super) fn read_bytes(&self, a: u64, out: &mut [u8]) {
-        let mut known = vec![false; out.len()];
-        gather(&self.save, &mut self.st.lock(), a, out, &mut known);
+        self.gather(a, out, None);
     }
 
     fn write_bytes(&self, a: u64, data: &[u8]) {
-        scatter(&mut self.st.lock().overlay, a, data, None);
+        self.scatter(a, data, None);
     }
-}
 
-/// The block at `baddr` as this frame has it.
-fn resolve(save: &Save, st: &mut State, baddr: u64) -> Block {
-    if let Some((b, r)) = &st.last {
-        if *b == baddr {
-            return r.clone();
+    /// A read of `N` bytes inside one block whose bytes are all known: by pointer, no lock.
+    #[inline]
+    fn fast<const N: usize>(&self, a: u64) -> Option<[u8; N]> {
+        let off = (a & (BLOCK_BYTES - 1)) as usize;
+        if off + N > BLOCK_BYTES as usize {
+            return None;
         }
+        let b = self.mem.find(a)?;
+        if !b.known_range(off, N) {
+            return None;
+        }
+        Some(unsafe { std::ptr::read_volatile(b.ptr(off) as *const [u8; N]) })
     }
-    let r = match st.list.get(&baddr) {
-        None => Block::Hole(HOLE_UNSAVED_READ, String::new()),
-        Some(&hash) => match save.raw_block(hash) {
-            Ok(d) => Block::Data(d),
-            Err((kind, why)) => Block::Hole(kind, why),
-        },
-    };
-    st.last = Some((baddr, r.clone()));
-    r
-}
 
-/// Reads `out.len()` bytes at `a`: overlay bytes first, then the frame's blocks. `known[i]` says byte i was found; the
-/// others are zero and every range that has one is noted as a hole.
-fn gather(save: &Save, st: &mut State, a: u64, out: &mut [u8], known: &mut [bool]) {
-    let len = out.len();
-    let mut i = 0usize;
-    // The ranges this read already counted in (one read counts once in a range, however many pages it spans).
-    let mut counted: Vec<u64> = Vec::new();
-    while i < len {
-        let addr = a.wrapping_add(i as u64);
-        let off = (addr & 0xFFF) as usize;
-        let n = (4096 - off).min(len - i);
-        let mut missing = n;
-        if let Some(p) = st.overlay.get(&(addr >> 12)) {
-            for k in 0..n {
-                if p.is_known(off + k) {
-                    out[i + k] = p.data[off + k];
-                    known[i + k] = true;
-                    missing -= 1;
-                } else {
-                    out[i + k] = 0;
-                    known[i + k] = false;
-                }
+    /// The block at `baddr` for a read of bytes it may not hold: made from the frame's list when it is not there yet,
+    /// its saved data merged in (inflated on first use). None: the frame does not list the address.
+    fn block_for_read<'a>(&'a self, st: &State, baddr: u64) -> Option<&'a Blk> {
+        let b = match self.mem.find(baddr) {
+            Some(b) => b,
+            None => {
+                let hash = *st.list.get(&baddr)?;
+                self.mem.get_or_insert(baddr, || Blk::new(Some(hash), HOLE_UNSAVED_READ))
             }
-        } else {
-            out[i..i + n].fill(0);
-            known[i..i + n].fill(false);
+        };
+        if !b.resolved() {
+            let got = match b.hash {
+                Some(h) => self.save.raw_block(h),
+                None => Err((HOLE_UNSAVED_READ, String::new())),
+            };
+            b.resolve(got, HOLE_UNSAVED_READ);
         }
-        if missing > 0 {
+        Some(b)
+    }
+
+    /// Reads `out.len()` bytes at `a`: the replay's writes first, then the frame's blocks. `known[i]` (when given) says
+    /// byte i was found; the others are zero and every range that has one is noted as a hole (once per read).
+    fn gather(&self, a: u64, out: &mut [u8], mut known: Option<&mut [bool]>) {
+        let len = out.len();
+        let mut st = self.st.lock();
+        let mut i = 0usize;
+        // The ranges this read already counted in (one read counts once in a range, however many blocks' worth it spans).
+        let mut counted: Vec<u64> = Vec::new();
+        while i < len {
+            let addr = a.wrapping_add(i as u64);
             let baddr = addr & BLOCK_MASK;
-            let block = resolve(save, st, baddr);
+            let off = (addr - baddr) as usize;
+            let n = (BLOCK_BYTES as usize - off).min(len - i);
+            // A block that holds the bytes the replay wrote is not inflated for them.
+            let mut blk = self.mem.find(baddr);
+            if !blk.is_some_and(|b| b.bits_all(off, n)) {
+                blk = self.block_for_read(&st, baddr);
+            }
             let mut first_bad = None;
-            for k in 0..n {
-                if known[i + k] {
-                    continue;
+            match blk {
+                Some(b) => {
+                    let saved = b.len().clamp(off, off + n) - off;
+                    unsafe { std::ptr::copy_nonoverlapping(b.ptr(off) as *const u8, out[i..].as_mut_ptr(), saved) };
+                    if let Some(k) = known.as_deref_mut() {
+                        k[i..i + saved].fill(true);
+                    }
+                    for k in saved..n {
+                        let ok = b.bit(off + k);
+                        out[i + k] = if ok { unsafe { *b.ptr(off + k) } } else { 0 };
+                        if let Some(kn) = known.as_deref_mut() {
+                            kn[i + k] = ok;
+                        }
+                        if !ok {
+                            first_bad.get_or_insert(addr + k as u64);
+                        }
+                    }
                 }
-                let boff = (addr + k as u64 - baddr) as usize;
-                match &block {
-                    Block::Data(d) if boff < d.len() => {
-                        out[i + k] = d[boff];
-                        known[i + k] = true;
+                None => {
+                    out[i..i + n].fill(0);
+                    if let Some(k) = known.as_deref_mut() {
+                        k[i..i + n].fill(false);
                     }
-                    _ => {
-                        first_bad.get_or_insert(addr + k as u64);
-                    }
+                    first_bad = Some(addr);
                 }
             }
             if let Some(first) = first_bad {
-                let (kind, detail) = match &block {
-                    Block::Hole(k, d) => (*k, d.clone()),
-                    Block::Data(_) => (HOLE_UNSAVED_READ, String::new()),
+                let (kind, detail) = match blk.and_then(|b| b.info()) {
+                    Some(info) => (info.kind, info.detail.clone()),
+                    None => (HOLE_UNSAVED_READ, String::new()),
                 };
                 let again = counted.contains(&baddr);
                 counted.push(baddr);
                 st.holes.entry(baddr).and_modify(|h| h.reads += u64::from(!again)).or_insert(Hole { kind, first, start: baddr, reads: 1, detail });
             }
+            i += n;
         }
-        i += n;
     }
-}
 
-/// Writes bytes into the overlay (only those flagged in `known`, when given).
-fn scatter(overlay: &mut HashMap<u64, OPage>, a: u64, data: &[u8], known: Option<&[bool]>) {
-    let mut i = 0usize;
-    while i < data.len() {
-        let addr = a.wrapping_add(i as u64);
-        let off = (addr & 0xFFF) as usize;
-        let n = (4096 - off).min(data.len() - i);
-        let page = overlay.entry(addr >> 12).or_insert_with(OPage::new);
-        for k in 0..n {
-            if known.is_none_or(|m| m[i + k]) {
-                page.data[off + k] = data[i + k];
-                page.set_known(off + k);
+    /// Writes bytes (only those flagged in `known`, when given). A block the frame lists is not inflated for a write.
+    fn scatter(&self, a: u64, data: &[u8], known: Option<&[bool]>) {
+        let mut i = 0usize;
+        while i < data.len() {
+            let addr = a.wrapping_add(i as u64);
+            let baddr = addr & BLOCK_MASK;
+            let off = (addr - baddr) as usize;
+            let n = (BLOCK_BYTES as usize - off).min(data.len() - i);
+            let blk = match self.mem.find(baddr) {
+                Some(b) => b,
+                None => {
+                    let hash = self.st.lock().list.get(&baddr).copied();
+                    self.mem.get_or_insert(baddr, || Blk::new(hash, HOLE_UNSAVED_READ))
+                }
+            };
+            // A block whose saved data is not merged yet: the merge must not run under this write.
+            let _g = (!blk.resolved()).then(|| self.st.lock());
+            match known {
+                None => blk.write(off, &data[i..i + n]),
+                Some(k) => blk.write_known(off, &data[i..i + n], &k[i..i + n]),
             }
+            i += n;
         }
-        i += n;
     }
 }
 
@@ -525,15 +524,33 @@ impl Host for FileHost {
     }
 
     fn rd32(&self, a: u64) -> u32 {
+        if let Some(b) = self.fast::<4>(a) {
+            return u32::from_le_bytes(b);
+        }
         let mut b = [0u8; 4];
-        self.read_bytes(a, &mut b);
+        self.gather(a, &mut b, None);
         u32::from_le_bytes(b)
     }
 
     fn rd64(&self, a: u64) -> u64 {
+        if let Some(b) = self.fast::<8>(a) {
+            return u64::from_le_bytes(b);
+        }
         let mut b = [0u8; 8];
-        self.read_bytes(a, &mut b);
+        self.gather(a, &mut b, None);
         u64::from_le_bytes(b)
+    }
+
+    /// The dwords in place when they lie in one block and every byte of them is known: no lock, no copy. Otherwise
+    /// None, and the reader reads dword by dword (what is not known is named a hole there).
+    fn view(&self, a: u64, dwords: u64) -> Option<Words> {
+        let bytes = usize::try_from(dwords).ok()?.checked_mul(4)?;
+        let off = (a & (BLOCK_BYTES - 1)) as usize;
+        if bytes == 0 || off + bytes > BLOCK_BYTES as usize {
+            return None;
+        }
+        let b = self.mem.find(a)?;
+        b.known_range(off, bytes).then(|| Words::new(b.ptr(off) as *const u8, bytes / 4))
     }
 
     fn wr32(&self, a: u64, v: u32) {
@@ -560,9 +577,8 @@ impl Host for FileHost {
         let n = bytes as usize;
         let mut data = vec![0u8; n];
         let mut known = vec![false; n];
-        let mut st = self.st.lock();
-        gather(&self.save, &mut st, src, &mut data, &mut known);
-        scatter(&mut st.overlay, dst, &data, Some(&known));
+        self.gather(src, &mut data, Some(&mut known));
+        self.scatter(dst, &data, Some(&known));
     }
 
     fn clock(&self) -> u64 {
@@ -736,6 +752,7 @@ mod tests {
     use super::testsave::*;
     use super::*;
     use crate::gpu::native_frame::reader::Reader;
+    use crate::gpu::native_frame::regs::Space;
     use crate::gpu::native_frame::trace::{self, SharedBuf, TraceWriter};
     use crate::gpu::native_frame::{LabelBook, SparseHost};
     use crate::hle::libs::agc_cmd::{DS_MAGIC, op, pop};
@@ -1032,6 +1049,201 @@ mod tests {
         assert_eq!(host.rd32(B + 0x3_0000), 3);
         assert!(host.holes().is_empty());
         assert_eq!(bytes_of(&[1]).len(), 4);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The file host without its in-place views: every reader read goes dword by dword, as it did before the views.
+    struct NoView(Arc<FileHost>);
+
+    impl Host for NoView {
+        fn valid(&self, a: u64, len: u64) -> bool {
+            self.0.valid(a, len)
+        }
+        fn mapped(&self, a: u64, len: u64) -> bool {
+            self.0.mapped(a, len)
+        }
+        fn rd32(&self, a: u64) -> u32 {
+            self.0.rd32(a)
+        }
+        fn rd64(&self, a: u64) -> u64 {
+            self.0.rd64(a)
+        }
+        fn wr32(&self, a: u64, v: u32) {
+            self.0.wr32(a, v)
+        }
+        fn wr64(&self, a: u64, v: u64) {
+            self.0.wr64(a, v)
+        }
+        fn fill32(&self, a: u64, v: u32, dwords: u64) {
+            self.0.fill32(a, v, dwords)
+        }
+        fn copy(&self, dst: u64, src: u64, bytes: u64) {
+            self.0.copy(dst, src, bytes)
+        }
+        fn clock(&self) -> u64 {
+            self.0.clock()
+        }
+        fn shutting_down(&self) -> bool {
+            false
+        }
+        fn eop(&self, ctx: u32) {
+            self.0.eop(ctx)
+        }
+        fn flip(&self, handle: i32, index: i32, arg: i64) -> Result<FlipInfo, i32> {
+            self.0.flip(handle, index, arg)
+        }
+        fn display_busy(&self, handle: i32, index: i32) -> bool {
+            self.0.display_busy(handle, index)
+        }
+        fn note_flip(&self) -> u64 {
+            self.0.note_flip()
+        }
+        fn pause(&self, spins: u32) {
+            self.0.pause(spins)
+        }
+        fn wait_budget(&self) -> Duration {
+            Duration::ZERO
+        }
+    }
+
+    /// A frame whose commands load register tables (in the saved block, across its end, and in an unsaved range) and
+    /// whose submission buffer is longer than the fetch size (so the packets are read as they execute).
+    fn table_frame() -> (PathBuf, Vec<u32>, u64) {
+        let saved = B + 0x1_0000;
+        let cmd = B + 0x10_0000;
+        let mut block = vec![0u8; 65536];
+        // Pairs {register, value} at 0x100 (3 pairs), and at the very end of the block: one inside, one past it.
+        for (i, (r, v)) in [(5u32, 0x111u32), (0x10003, 0x222), (7, 0x333)].into_iter().enumerate() {
+            block[0x100 + 8 * i..0x100 + 8 * i + 4].copy_from_slice(&r.to_le_bytes());
+            block[0x100 + 8 * i + 4..0x100 + 8 * i + 8].copy_from_slice(&v.to_le_bytes());
+        }
+        block[65528..65532].copy_from_slice(&9u32.to_le_bytes());
+        block[65532..65536].copy_from_slice(&0x444u32.to_le_bytes());
+        let ld = |op: u32, t: u64, n: u32| pkt(op, &[lo(t), hi(t), n]);
+        let mut parts = vec![
+            ld(op::LOAD_CONTEXT_REG_INDEX, saved + 0x100, 3),
+            ld(op::LOAD_SH_REG_INDEX, saved + 65528, 2),
+            ld(op::LOAD_UCONFIG_REG, B + 0x7_0000 + 0x40, 2),
+        ];
+        for k in 0..300u32 {
+            parts.push(pkt(op::SET_CONTEXT_REG, &[0x100 + (k & 0xFF), k, k + 1]));
+        }
+        parts.push(ld(op::LOAD_CONTEXT_REG_INDEX, saved + 0x100, 2));
+        let stream = cat(&parts);
+        assert!(stream.len() > 512 + 300, "a buffer longer than the fetch size");
+        let dir = temp_dir("tables");
+        write(&dir, "title", &[TestFrame { flip: 1, display: display(), trace: trace_of(cmd, &stream), blocks: vec![(saved, block)] }], Deflate::Zlib);
+        (dir, stream, cmd)
+    }
+
+    fn run_tables(host: Arc<dyn Host>, stream: &[u32], cmd: u64, put: &dyn Fn(u64, &[u32])) -> Reader {
+        put(cmd, stream);
+        let mut r = Reader::new("gfx", crate::gpu::GFX, false, host, Arc::new(LabelBook::default()));
+        r.run(cmd, stream.len() as u32);
+        r
+    }
+
+    #[test]
+    fn register_tables_and_long_buffers_read_in_place_equal_dword_by_dword() {
+        let (dir, stream, cmd) = table_frame();
+        let save = open(&dir);
+        let direct = Arc::new(FileHost::new(save.clone(), 0).unwrap());
+        let a = run_tables(direct.clone(), &stream, cmd, &|x, w| direct.put(x, w));
+        let plain = Arc::new(FileHost::new(save.clone(), 0).unwrap());
+        let view_less: Arc<dyn Host> = Arc::new(NoView(plain.clone()));
+        let b = run_tables(view_less, &stream, cmd, &|x, w| plain.put(x, w));
+        // The registers, the counts and the named holes are the same.
+        assert_eq!((&a.regs.ctx, &a.regs.sh, &a.regs.uc), (&b.regs.ctx, &b.regs.sh, &b.regs.uc));
+        assert_eq!((a.counts.packets, a.counts.draws), (b.counts.packets, b.counts.draws));
+        assert_eq!(direct.holes(), plain.holes());
+        assert_eq!(a.reg(Space::Ctx, 5), 0x111);
+        assert_eq!(a.reg(Space::Ctx, 0x10003 & 0xFFFF), 0x222, "the register index is masked to 16 bits");
+        assert_eq!(a.reg(Space::Ctx, 0x1FF), 255);
+        // The table across the block's end: its first pair is read, the second is outside the saved bytes and named.
+        assert_eq!(a.reg(Space::Sh, 9), 0x444);
+        let h = direct.holes();
+        assert!(h.iter().any(|x| x.kind == HOLE_UNSAVED_READ && x.start == B + 0x2_0000), "{h:?}");
+        assert!(h.iter().any(|x| x.kind == HOLE_UNSAVED_READ && x.start == B + 0x7_0000), "{h:?}");
+        assert_eq!(h.len(), 2, "{h:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_view_is_given_only_for_bytes_that_are_all_known_and_names_nothing() {
+        let dir = temp_dir("view");
+        let mut block = vec![0u8; 65536];
+        block[..16].copy_from_slice(&bytes_of(&[1, 2, 3, 4]));
+        write(&dir, "title", &[TestFrame { flip: 1, display: display(), trace: trace_of(B, &[]), blocks: vec![(B + 0x1_0000, block), (B + 0x3_0000, vec![9u8; 100])] }], Deflate::Zlib);
+        let host = FileHost::new(open(&dir), 0).unwrap();
+        let saved = B + 0x1_0000;
+        assert!(host.view(saved, 4).is_none(), "a block not read yet is not in place: the reader reads dwords, which inflates it");
+        assert_eq!(host.rd32(saved), 1);
+        let v = host.view(saved, 4).expect("known bytes, one block");
+        assert_eq!(v.to_vec(), vec![1, 2, 3, 4]);
+        assert_eq!(v.get(3), 4);
+        // Across the end of the block, into unsaved bytes: no view, and asking named no hole.
+        assert!(host.view(saved + 65532, 2).is_none());
+        assert!(host.view(B + 0x5_0000, 1).is_none());
+        // A short block: only its saved bytes.
+        assert_eq!(host.rd32(B + 0x3_0000), 0x0909_0909);
+        assert!(host.view(B + 0x3_0000, 25).is_some());
+        assert!(host.view(B + 0x3_0000, 26).is_none());
+        assert!(host.holes().is_empty(), "{:?}", host.holes());
+        // The words the replay wrote are known wherever they are, and the view shows them.
+        host.put(B + 0x6_0010, &[7, 8, 9]);
+        assert_eq!(host.view(B + 0x6_0010, 3).unwrap().to_vec(), vec![7, 8, 9]);
+        assert!(host.view(B + 0x6_0010, 4).is_none());
+        assert!(host.holes().is_empty());
+        // After a reset the writes are gone.
+        host.reset(0).unwrap();
+        assert!(host.view(B + 0x6_0010, 3).is_none());
+        assert_eq!(host.view(saved, 4).unwrap().to_vec(), vec![1, 2, 3, 4]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_write_does_not_inflate_a_block_and_the_saved_bytes_merge_under_it() {
+        let dir = temp_dir("merge");
+        write(&dir, "title", &[TestFrame { flip: 1, display: display(), trace: trace_of(B, &[]), blocks: vec![(B, vec![0x11u8; 65536])] }], Deflate::Zlib);
+        let host = FileHost::new(open(&dir), 0).unwrap();
+        host.wr32(B + 0x20, 0xDEAD_BEEF);
+        assert_eq!(host.save().inflated.load(Ordering::Relaxed), 0, "a write alone inflates nothing");
+        assert_eq!(host.rd32(B + 0x20), 0xDEAD_BEEF, "the written word is known without the saved data");
+        assert_eq!(host.save().inflated.load(Ordering::Relaxed), 0);
+        assert_eq!(host.rd32(B + 0x24), 0x1111_1111, "a byte the replay did not write is the saved one");
+        assert_eq!(host.rd32(B + 0x20), 0xDEAD_BEEF, "and the merge did not undo the write");
+        assert_eq!(host.save().inflated.load(Ordering::Relaxed), 1);
+        assert!(host.holes().is_empty());
+        host.reset(0).unwrap();
+        assert_eq!(host.rd32(B + 0x20), 0x1111_1111);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn every_listed_block_is_reachable_and_a_read_outside_them_is_still_named() {
+        let dir = temp_dir("reach");
+        let blocks: Vec<(u64, Vec<u8>)> = (0..40u64).map(|i| (B + 0x10_0000 + i * 0x1_0000 * 3, vec![i as u8 + 1; 65536])).collect();
+        write(&dir, "title", &[TestFrame { flip: 1, display: display(), trace: trace_of(B, &[]), blocks: blocks.clone() }], Deflate::Zlib);
+        let host = FileHost::new(open(&dir), 0).unwrap();
+        // The blocks, in any order, none read before.
+        for (a, d) in blocks.iter().rev() {
+            assert_eq!(host.rd32(*a + 0x1234), u32::from_ne_bytes([d[0]; 4]));
+        }
+        assert!(host.holes().is_empty());
+        // The gaps between them, and addresses far from any block (the top of the guest range and past it).
+        for a in [B + 0x10_0000 + 0x1_0000, B + 0x10_0000 + 0x2_0000, B, crate::mem::GUEST_END - 0x1_0000, crate::mem::GUEST_END + 0x5_0000] {
+            assert_eq!(host.rd32(a + 8), 0);
+            assert_eq!(host.rd64(a + 8), 0);
+        }
+        let h = host.holes();
+        assert_eq!(h.len(), 5, "{h:?}");
+        assert!(h.iter().all(|x| x.kind == HOLE_UNSAVED_READ && x.reads == 2), "{h:?}");
+        // A write far outside lands and is known; the neighbouring byte is still a hole.
+        host.wr32(crate::mem::GUEST_END + 0x5_0010, 77);
+        assert_eq!(host.rd32(crate::mem::GUEST_END + 0x5_0010), 77);
+        assert_eq!(host.holes().len(), 5);
+        assert_eq!(host.rd32(crate::mem::GUEST_END + 0x5_0014), 0);
+        assert_eq!(host.holes().iter().find(|x| x.start == crate::mem::GUEST_END + 0x5_0000).unwrap().reads, 3);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

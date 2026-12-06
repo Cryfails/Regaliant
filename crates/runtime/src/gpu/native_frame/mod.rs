@@ -30,6 +30,7 @@ pub mod issue;
 pub(crate) mod offscreen;
 pub mod reader;
 pub mod regs;
+pub(crate) mod saved_mem;
 pub mod replay_cli;
 pub(crate) mod present;
 pub mod save;

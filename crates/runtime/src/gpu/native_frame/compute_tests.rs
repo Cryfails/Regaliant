@@ -853,6 +853,7 @@ mod seam_consumer {
         rec: LogRec,
         holes: HoleList,
         images: Imgs,
+        unrun: crate::gpu::native_frame::issue::seam::Unrun,
     }
 
     fn slot(res: u32, binding: u32, spec: ResSpec) -> ResSlot {
@@ -872,17 +873,17 @@ mod seam_consumer {
         store.0.insert(hash_of(&WRITER), program(vec![buffer(0, true)]));
         slots.0.insert(hash_of(&WRITER), ComputeSlots { sgpr: 0, res: vec![slot(0, 1, raw_buffer())], watchdog: None, bindings: 2 });
         let c = SeamCompute::new(Arc::new(slots), Box::new(FakeGpu(gpu.clone())));
-        Rig { c, gpu, store, arena: memory(holes), rec: LogRec::default(), holes: HoleList::default(), images: Imgs::default() }
+        Rig { c, gpu, store, arena: memory(holes), rec: LogRec::default(), holes: HoleList::default(), images: Imgs::default(), unrun: Default::default() }
     }
 
     impl Rig {
         fn dispatch(&mut self, d: &DispatchPacket, program: u64, regs: &Regs) -> Verdict {
-            let mut cx = Ctx { io: Io { arena: &self.arena, rec: &mut self.rec, holes: &mut self.holes }, images: &mut self.images, shaders: &self.store };
+            let mut cx = Ctx { io: Io { arena: &self.arena, rec: &mut self.rec, holes: &mut self.holes }, images: &mut self.images, shaders: &self.store, unrun: &mut self.unrun };
             self.c.dispatch(&at(), d, program, regs, &mut cx)
         }
 
         fn frame_end(&mut self) {
-            let mut cx = Ctx { io: Io { arena: &self.arena, rec: &mut self.rec, holes: &mut self.holes }, images: &mut self.images, shaders: &self.store };
+            let mut cx = Ctx { io: Io { arena: &self.arena, rec: &mut self.rec, holes: &mut self.holes }, images: &mut self.images, shaders: &self.store, unrun: &mut self.unrun };
             self.c.frame_end(&mut cx);
         }
 

@@ -16703,6 +16703,9 @@ pub struct Exec {
     save_w: super::ranges::Ranges,
     /// Set while `gpu_cp_write` notes its target.
     noting_cp: bool,
+    /// Set while a note is not a GPU result written over memory the tool could still copy (a CP write, a write-back of
+    /// results into guest memory): the saved-frame tool keeps nothing of guest memory there (`replay::note_gpu_before`).
+    save_nocap: bool,
     pending_log: Vec<(u64, u64)>,
     /// `tune title_waits`: the batch's writes as `TW_ALT` takes them (`tw_alt_for`), and the noted
     /// range of each narrowed binding with its other version (`tw_narrow`).
@@ -19228,6 +19231,7 @@ impl Exec {
                 pending: Default::default(),
                 save_w: Default::default(),
                 noting_cp: false,
+                save_nocap: false,
                 pending_log: Vec::new(),
                 pending_alt: Default::default(),
                 tw_map: Default::default(),
@@ -21118,7 +21122,10 @@ impl Exec {
         for (a, n) in written {
             self.rd_kind = "copy";
             super::flipw::set_tag(super::flipw::SITE_HOME, 0);
+            // (Results of earlier GPU work moving into guest memory: guest memory is not the frame's start there.)
+            self.save_nocap = true;
             self.note_write(a, n);
+            self.save_nocap = false;
             super::flipw::set_tag(0, 0);
         }
     }
@@ -26983,8 +26990,15 @@ impl Exec {
             self.note_open_write(a, n);
         }
         self.pending.insert(a, n);
-        if !self.noting_cp && super::replay::gpu_noting() {
-            self.save_w.insert(a, n);
+        if super::replay::gpu_noting() {
+            // (A CP write whose contents before the save keeps is not a GPU write of the frame: the save undoes it itself.)
+            let how = if self.noting_cp {
+                super::replay::Before::Cp
+            } else {
+                self.save_w.insert(a, n);
+                if self.save_nocap { super::replay::Before::Mark } else { super::replay::Before::Capture }
+            };
+            super::replay::note_gpu_before(a, n, how);
         }
         if !self.x3s_log.is_empty() {
             // (Core2 X3S: a later write of the batch over an immediate write ends it.)
@@ -27318,7 +27332,9 @@ impl Exec {
         super::flipw::set_tag(super::flipw::SITE_CPW, 0);
         // (A write whose contents before the saved frame keeps is undone by the save: not a GPU write there.)
         self.noting_cp = super::replay::cp_kept(a, bytes);
+        self.save_nocap = true;
         self.note_write(a, bytes);
+        self.save_nocap = false;
         self.noting_cp = false;
         super::flipw::set_tag(0, 0);
         // (Core2 X3S: on the committer's executor only, after its own note so that it stays live.)
@@ -31514,6 +31530,7 @@ impl Exec {
                 self.pending.insert(b, n);
                 if super::replay::gpu_noting() {
                     self.save_w.insert(b, n);
+                    super::replay::note_gpu_before(b, n, super::replay::Before::Capture);
                 }
                 if super::flipw::on() {
                     super::flipw::set_tag(super::flipw::SITE_REPEAT, Self::flipw_prog(addr));
@@ -32337,7 +32354,12 @@ impl Exec {
                     }
                     self.rd_kind = "fill";
                     super::flipw::set_tag(super::flipw::SITE_FILL, 0);
+                    // (A fill is the CP's own write: undone by the save when its contents before are kept, as a label write.)
+                    self.noting_cp = super::replay::cp_kept(base, len);
+                    self.save_nocap = true;
                     self.note_write(base, len);
+                    self.save_nocap = false;
+                    self.noting_cp = false;
                     super::flipw::set_tag(0, 0);
                     if lazy_barriers() {
                         self.dispatched = true;
@@ -33096,6 +33118,7 @@ impl Exec {
                 self.pending.insert(b, n);
                 if super::replay::gpu_noting() {
                     self.save_w.insert(b, n);
+                    super::replay::note_gpu_before(b, n, super::replay::Before::Capture);
                 }
                 if super::flipw::on() {
                     super::flipw::set_tag(super::flipw::SITE_REPEAT, Self::flipw_prog(p.addr));

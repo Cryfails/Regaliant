@@ -431,7 +431,14 @@ pub(super) fn validate(rows: &[RecipeRow], spec: &Spec, record: &StageRecord, la
                 let &kind = resources.get(b as usize).ok_or(INVALID)?;
                 let (ty, count) = binding_type(flags, kind).ok_or(MODE)?;
                 if c != count { return Err(LAYOUT); }
-                bind(a, ty, count)?;
+                if spec.bindless && flags != STORAGE_BUFFER && flags != IMAGE_MIPS {
+                    // An element of the bindless set: `a` is its array's binding there, of the descriptor type the kind
+                    // names, and the program's own layout has no row for it.
+                    let want = match ty { vk::DescriptorType::SAMPLER => 0, vk::DescriptorType::SAMPLED_IMAGE => 1, _ => 2 };
+                    if tr::bindless_binding_shape(a).map(|s| s.1) != Some(want) { return Err(LAYOUT); }
+                } else {
+                    bind(a, ty, count)?;
+                }
             }
             _ => return Err(INVALID),
         }

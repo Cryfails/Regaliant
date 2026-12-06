@@ -75,6 +75,8 @@ fn header(c: &runtime_vk::Ctx, program: &ComputeProgram) -> BinaryHeader {
     }
 }
 
+/// The program's own set layout and the pipeline layout; a bindless program's pipeline layout is `[the bindless set, its own
+/// set]` and the fixed push range (`native_frame::bindless`, contract C2).
 fn layouts(c: &runtime_vk::Ctx, program: &ComputeProgram) -> Result<(vk::DescriptorSetLayout, vk::PipelineLayout), Refusal> {
     let bad = |why: &str| Refusal::with(refusal::LAYOUT, why);
     let mut slots = BTreeSet::new();
@@ -99,8 +101,23 @@ fn layouts(c: &runtime_vk::Ctx, program: &ComputeProgram) -> Result<(vk::Descrip
     let set_layout = unsafe { c.device.create_descriptor_set_layout(
         &vk::DescriptorSetLayoutCreateInfo::default().flags(flags).bindings(&bindings), None,
     ) }.map_err(|e| Refusal::with(refusal::LAYOUT, format!("{e:?}")))?;
-    let set_layouts = [set_layout];
-    let info = vk::PipelineLayoutCreateInfo::default().set_layouts(&set_layouts);
+    let bindless = program.cs.key_spec().is_ok_and(|s| s.bindless);
+    let table = if bindless {
+        match crate::gpu::native_frame::bindless::set_layout() {
+            Ok(l) => l,
+            Err(e) => {
+                unsafe { c.device.destroy_descriptor_set_layout(set_layout, None) };
+                return Err(Refusal::with(refusal::LAYOUT, e));
+            }
+        }
+    } else {
+        vk::DescriptorSetLayout::null()
+    };
+    let both = [table, set_layout];
+    let own = [set_layout];
+    let info = vk::PipelineLayoutCreateInfo::default()
+        .set_layouts(if bindless { &both } else { &own })
+        .push_constant_ranges(if bindless { &crate::gpu::native_frame::bindless::PUSH_RANGE } else { &[] });
     match unsafe { c.device.create_pipeline_layout(&info, None) } {
         Ok(layout) => Ok((set_layout, layout)),
         Err(e) => {
@@ -117,12 +134,18 @@ fn create(c: &runtime_vk::Ctx, d: &Device, program: &ComputeProgram, code_type: 
     }
     let regs = program.regs()?;
     let (set_layout, pipeline_layout) = layouts(c, program)?;
-    let set_layouts = [set_layout];
-    let interface = Interface { set_layouts: &set_layouts, push_ranges: &[], layout_generation: 0 };
+    let bindless = program.cs.key_spec().is_ok_and(|s| s.bindless);
+    let table = if bindless { crate::gpu::native_frame::bindless::set_layout().unwrap_or_default() } else { vk::DescriptorSetLayout::null() };
+    let both = [table, set_layout];
+    let interface = Interface {
+        set_layouts: &both[usize::from(!bindless)..],
+        push_ranges: if bindless { &crate::gpu::native_frame::bindless::PUSH_RANGE } else { &[] },
+        layout_generation: 0,
+    };
     let subgroup = c.wants_subgroup32(vk::ShaderStageFlags::COMPUTE).then_some(32);
     match unsafe { d.create_stage(&interface, vk::ShaderStageFlags::COMPUTE, vk::ShaderStageFlags::empty(), code_type, bytes, subgroup) } {
         Ok(shader) => Ok(ComputeObject {
-            shader, set_layout, pipeline_layout, push: program.push, sgpr_pc: program.sgpr_pc,
+            shader, set_layout, pipeline_layout, push: program.push, sgpr_pc: program.sgpr_pc, bindless,
             local_size: [regs.num_thread[0] & 0xFFFF, regs.num_thread[1] & 0xFFFF, regs.num_thread[2] & 0xFFFF],
         }),
         Err(e) => {

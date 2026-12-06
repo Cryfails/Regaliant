@@ -40,9 +40,12 @@ pub(super) fn compute_push_ranges(sgpr_pc: bool) -> &'static [vk::PushConstantRa
 
 /// The descriptor type and count of a binding, or None for one that is no descriptor (an
 /// address-mode buffer). No wildcard arm: a new `BindingKind` does not build until it is placed.
-fn descriptor(kind: BindingKind) -> Option<(vk::DescriptorType, u32)> {
+fn descriptor(kind: BindingKind, bindless: bool) -> Option<(vk::DescriptorType, u32)> {
     use vk::DescriptorType as T;
     match kind {
+        // A bindless translation's images and samplers are elements of the bindless set, no descriptors of the program's own.
+        BindingKind::Image(_) | BindingKind::ImageAlt(_) | BindingKind::StorageImage(_) | BindingKind::Sampler(_) | BindingKind::CompareSampler(_)
+            if bindless => None,
         BindingKind::Address(_) => None,
         BindingKind::SgprData | BindingKind::Buffer(_) | BindingKind::Gds | BindingKind::Debug
             | BindingKind::Watchdog | BindingKind::LodStats | BindingKind::Marks => Some((T::STORAGE_BUFFER, 1)),
@@ -63,7 +66,7 @@ pub(super) fn layout(vs: &Translated, ps: Option<&Translated>, push: bool) -> (u
     let mut bindings = Vec::new();
     for (stage, flags) in [(Some(vs), vk::ShaderStageFlags::VERTEX), (ps, vk::ShaderStageFlags::FRAGMENT)] {
         for b in stage.into_iter().flat_map(|t| &t.out.bindings) {
-            if let Some((kind, count)) = descriptor(b.kind) {
+            if let Some((kind, count)) = descriptor(b.kind, stage.is_some_and(|t| t.spec.bindless)) {
                 bindings.push(Binding { slot: b.binding, kind: kind.as_raw() as u32, count, stages: flags.as_raw() });
             }
         }
@@ -78,7 +81,7 @@ pub(super) fn layout(vs: &Translated, ps: Option<&Translated>, push: bool) -> (u
 pub(super) fn compute_layout(cs: &Translated, push: bool) -> (u32, bool, Vec<Binding>) {
     let mut bindings = Vec::new();
     for b in &cs.out.bindings {
-        if let Some((kind, count)) = descriptor(b.kind) {
+        if let Some((kind, count)) = descriptor(b.kind, cs.spec.bindless) {
             bindings.push(Binding { slot: b.binding, kind: kind.as_raw() as u32, count, stages: vk::ShaderStageFlags::COMPUTE.as_raw() });
         }
     }

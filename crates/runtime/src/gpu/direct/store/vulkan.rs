@@ -100,18 +100,35 @@ fn hex(bytes: &[u8]) -> String {
 #[derive(Clone, Copy)]
 pub(crate) struct PreparedObjects {
     pub(crate) shaders: GraphicsShaders,
+    /// The program's own (push-descriptor) set.
     pub(crate) set_layout: vk::DescriptorSetLayout,
     pub(crate) pipeline_layout: vk::PipelineLayout,
     pub(crate) layout_generation: u64,
     pub(crate) push: bool,
     pub(crate) sgpr_pc: bool,
+    /// Its images and samplers are in the bindless set: the pipeline layout is `[bindless set, set_layout]` and has the one
+    /// fixed push range (`native_frame::bindless`, contract C2).
+    pub(crate) bindless: bool,
+    /// The bindless set's layout where `bindless` (else null), and the layouts in set order.
+    pub(crate) bindless_layout: vk::DescriptorSetLayout,
+    /// `[bindless set, set_layout]`; a program that is not bindless has the second only.
+    layouts: [vk::DescriptorSetLayout; 2],
 }
 
 impl PreparedObjects {
+    /// Objects of a program that is not bindless: its own layout is the whole pipeline layout.
+    pub(crate) fn plain(
+        shaders: GraphicsShaders, set_layout: vk::DescriptorSetLayout, pipeline_layout: vk::PipelineLayout, layout_generation: u64,
+        push: bool, sgpr_pc: bool,
+    ) -> Self {
+        let none = vk::DescriptorSetLayout::null();
+        Self { shaders, set_layout, pipeline_layout, layout_generation, push, sgpr_pc, bindless: false, bindless_layout: none, layouts: [none, set_layout] }
+    }
+
     pub(crate) fn interface<'a>(&'a self) -> Interface<'a> {
         Interface {
-            set_layouts: std::slice::from_ref(&self.set_layout),
-            push_ranges: ranges(self.sgpr_pc),
+            set_layouts: &self.layouts[usize::from(!self.bindless)..],
+            push_ranges: if self.bindless { &crate::gpu::native_frame::bindless::PUSH_RANGE } else { ranges(self.sgpr_pc) },
             layout_generation: self.layout_generation,
         }
     }
@@ -176,11 +193,21 @@ fn create_layout(c: &runtime_vk::Ctx, program: &Program) -> Result<PreparedObjec
     }
 
     let flags = vk::DescriptorSetLayoutCreateFlags::from_raw(program.flags);
+    let bindless = program.bindless();
+    // A bindless program's layout is the table's set (0) and the program's own set (1), and the one fixed push range.
+    let bindless_layout = if bindless {
+        crate::gpu::native_frame::bindless::set_layout().map_err(|_| vk::Result::ERROR_FEATURE_NOT_PRESENT)?
+    } else {
+        vk::DescriptorSetLayout::null()
+    };
     let set_layout = unsafe { c.device.create_descriptor_set_layout(
         &vk::DescriptorSetLayoutCreateInfo::default().flags(flags).bindings(&bindings), None,
     )? };
-    let layouts = [set_layout];
-    let info = vk::PipelineLayoutCreateInfo::default().set_layouts(&layouts).push_constant_ranges(ranges(program.sgpr_pc));
+    let both = [bindless_layout, set_layout];
+    let own = [set_layout];
+    let info = vk::PipelineLayoutCreateInfo::default()
+        .set_layouts(if bindless { &both } else { &own })
+        .push_constant_ranges(if bindless { &crate::gpu::native_frame::bindless::PUSH_RANGE } else { ranges(program.sgpr_pc) });
     let pipeline_layout = match unsafe { c.device.create_pipeline_layout(&info, None) } {
         Ok(layout) => layout,
         Err(e) => {
@@ -191,6 +218,7 @@ fn create_layout(c: &runtime_vk::Ctx, program: &Program) -> Result<PreparedObjec
     Ok(PreparedObjects {
         shaders: GraphicsShaders { vertex: vk::ShaderEXT::null(), geometry: vk::ShaderEXT::null(), fragment: vk::ShaderEXT::null() },
         set_layout, pipeline_layout, layout_generation: 0, push: program.push, sgpr_pc: program.sgpr_pc,
+        bindless, bindless_layout, layouts: both,
     })
 }
 
@@ -232,10 +260,10 @@ fn create_objects<'a>(
 ) -> Result<(Objects<'a>, u128), (vk::Result, u128)> {
     let prepared = create_layout(c, program).map_err(|error| (error, 0))?;
     let mut objects = Objects { ctx: c, direct: d, prepared };
-    let set_layout = objects.prepared.set_layout;
+    let (layouts, bindless) = (objects.prepared.layouts, objects.prepared.bindless);
     let interface = Interface {
-        set_layouts: std::slice::from_ref(&set_layout),
-        push_ranges: ranges(program.sgpr_pc),
+        set_layouts: &layouts[usize::from(!bindless)..],
+        push_ranges: if bindless { &crate::gpu::native_frame::bindless::PUSH_RANGE } else { ranges(program.sgpr_pc) },
         layout_generation: 0,
     };
     let create = |head: BinaryHeader, bytes| unsafe {

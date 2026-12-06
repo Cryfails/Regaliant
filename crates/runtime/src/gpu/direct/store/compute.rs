@@ -330,6 +330,7 @@ pub(crate) fn native_spec(regs: &ComputeRegs, wave64: bool, resources: Vec<ResSp
         marks_untouched: false,
         touch_test: false,
         pkrtz_rtz: true,
+        bindless: false,
         mark_twice: false,
         touch_twice: false,
         part_twice: false,
@@ -1561,7 +1562,7 @@ mod tests {
         assert_eq!(store.compute(&id).err(), Some(lookup::STORE_NOT_READY));
         let object = ComputeObject {
             shader: ash::vk::ShaderEXT::null(), set_layout: ash::vk::DescriptorSetLayout::null(),
-            pipeline_layout: ash::vk::PipelineLayout::null(), push: true, sgpr_pc: false, local_size: [1, 1, 1],
+            pipeline_layout: ash::vk::PipelineLayout::null(), push: true, sgpr_pc: false, bindless: false, local_size: [1, 1, 1],
         };
         index.set_object(lowered.program.id(), object);
         let store: &dyn Seam = &index;

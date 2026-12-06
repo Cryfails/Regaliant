@@ -104,14 +104,26 @@ pub(crate) struct KeyList {
 
 static NEXT: AtomicU64 = AtomicU64::new(0);
 
-/// `m1-store/shared` is the only place the shared store lives (G181): a root that does not resolve to it is refused.
+/// `m1-store/shared` is the only place the shared store lives (G181), and `m1-store/bindless-<sha>` the only place a store of
+/// bindless programs lives (its keys differ from the shared store's, and its layouts are another shape; the shared store itself
+/// stays as it is): a root that does not resolve to one of them is refused.
 pub(super) fn check_location(root: &Path) -> Result<PathBuf, String> {
     let resolved = resolved(root)?;
     let parts: Vec<String> = resolved.components().map(|c| c.as_os_str().to_string_lossy().to_lowercase()).collect();
     match parts.as_slice() {
-        [.., store, shared] if store == "m1-store" && shared == "shared" => Ok(resolved),
-        _ => Err(format!("the shared store lives only under m1-store/shared, not {}", root.display())),
+        [.., store, shared] if store == "m1-store" && (shared == "shared" || is_bindless_name(shared)) => Ok(resolved),
+        _ => Err(format!("the shared store lives only under m1-store/shared or m1-store/bindless-*, not {}", root.display())),
     }
+}
+
+fn is_bindless_name(name: &str) -> bool {
+    name.len() > "bindless-".len() && name.starts_with("bindless-")
+}
+
+/// Whether `root` is a store of bindless programs (a folder `m1-store/bindless-*`). Decided by the name alone.
+pub(crate) fn is_bindless_root(root: &Path) -> bool {
+    root.file_name().and_then(|n| n.to_str()).is_some_and(|n| is_bindless_name(&n.to_lowercase()))
+        && root.parent().and_then(Path::file_name).and_then(|n| n.to_str()).is_some_and(|n| n.eq_ignore_ascii_case("m1-store"))
 }
 
 fn hex(k: u64) -> String {
@@ -637,6 +649,9 @@ mod tests {
         assert!(keys_path(Path::new("r"), "../x").is_err());
         assert!(keys_path(Path::new("r"), "title-782062f5").is_ok());
         assert!(check_location(Path::new("G:/a/m1-store/shared")).is_ok());
+        assert!(check_location(Path::new("G:/a/m1-store/bindless-0123abcd")).is_ok());
+        assert!(check_location(Path::new("G:/a/m1-store/bindless-")).is_err());
+        assert!(is_bindless_root(Path::new("G:/a/m1-store/bindless-0123abcd")) && !is_bindless_root(Path::new("G:/a/m1-store/shared")));
         assert!(check_location(Path::new("G:/a/m1-store/title-782062f5")).is_err());
         assert!(check_location(Path::new("G:/a/m1-store")).is_err());
     }

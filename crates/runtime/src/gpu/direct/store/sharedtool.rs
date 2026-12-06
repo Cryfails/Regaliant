@@ -54,6 +54,7 @@ fn deterministic(lines: &[String]) -> bool {
 
 pub(super) fn run(c: &runtime_vk::Ctx, d: &Device, identity: &Identity, input: &Path, root: &Path, name: &str) -> Result<(), String> {
     let root = shared::check_location(root)?;
+    tool::set_bindless_records(shared::is_bindless_root(&root));
     let start = Instant::now();
     let shared = SharedRoot::open(&root, identity, true)?;
     let mut list = KeyList::read(&root, name)?;
@@ -80,9 +81,12 @@ pub(super) fn run(c: &runtime_vk::Ctx, d: &Device, identity: &Identity, input: &
         let folder = Folder { dir: stage.clone(), identity: shared.identity().to_owned() };
         let mut refusals = Vec::new();
         let built = (|| -> Result<(), String> {
+            // A bindless program's layout is the one its translation has (the key, made before, is of the canonical record).
+            let mut canon = canon.clone();
+            tool::bindless_layout(&mut canon)?;
             atomic_write(&stage.join("record.a7p"), &canon.encode()?).map_err(|e| e.to_string())?;
             let row = PairRow { id: k, ..row.clone() };
-            tool::compile_sink(c, d, &folder, &[(row, canon.clone())], false, &mut |_| {}, &mut |line| refusals.push(line.to_owned()), &|_| k)?;
+            tool::compile_sink(c, d, &folder, &[(row, canon)], false, &mut |_| {}, &mut |line| refusals.push(line.to_owned()), &|_| k)?;
             // The entry is the key's files only; the per-save tool's marker of the driver is not part of it.
             let _ = fs::remove_file(stage.join("identity.txt"));
             Ok(())

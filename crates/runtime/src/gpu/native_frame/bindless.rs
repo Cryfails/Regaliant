@@ -1,0 +1,797 @@
+//! The bindless table (GPU-data plan, step 6, contracts C2 and C4): one descriptor set every program shares as set 0,
+//! holding every sampled image, storage image and sampler the engine has made, each at an index the engine handed out
+//! when it made the view or sampler. A command's SGPR data carries the indices of the resources it uses (the bind
+//! block, `rdna::translate::bind_info_offset`), so a draw or dispatch writes no descriptor for them.
+//!
+//! Layout. Binding [`tr::BINDLESS_SAMPLERS`] is an array of samplers. Then one array of sampled images and one array of
+//! storage images for each (view dimension, numeric class): a shader variable's declared type is then the type of every
+//! descriptor in its array (see the Vulkan rule quoted in `rdna::translate`). Element 0 of every array is the null slot:
+//! a null descriptor (robustness2 `nullDescriptor`; its reads return zero), and for the sampler array a plain sampler.
+//!
+//! Vulkan rules this relies on (Vulkan specification, "Descriptor Indexing" and "Pipeline Layout Compatibility"):
+//! * A binding created with `UPDATE_AFTER_BIND` may be updated after the set is bound and while a command buffer that
+//!   uses the set is pending; with `UPDATE_UNUSED_WHILE_PENDING` a descriptor the pending work does not access may be
+//!   updated. `PARTIALLY_BOUND` lets a shader name an array whose elements are not all written, as long as it accesses
+//!   only written ones. The pool needs `UPDATE_AFTER_BIND` and the layout `UPDATE_AFTER_BIND_POOL`.
+//! * Samplers are covered by `descriptorBindingSampledImageUpdateAfterBind`: "If descriptorBindingSampledImageUpdateAfterBind
+//!   is not enabled, all bindings with descriptor type VK_DESCRIPTOR_TYPE_SAMPLER, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+//!   or VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE must not use VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT".
+//! * Set 0 stays bound across program switches only while the sets 0..N and the push constant ranges of the two
+//!   pipeline layouts are identically defined: every program's layout is `[this set, its push-descriptor set]` and the
+//!   one fixed push range ([`PUSH_RANGE`]).
+//!
+//! Slot reuse. A slot freed when its surface is replaced is handed out again only after the fence of the last frame that
+//! used it (`Slots`): the table is told each frame's number at its start and so which earlier frames are finished.
+//!
+//! The key table (C4) is the GPU's way to find a slot from the exact raw words of a T# or S#. Entries are written by
+//! the host through mapped memory when the CPU's own decode makes the view or sampler, and invalidated when the surface
+//! is replaced. The GPU never reads a T# field: equal words mean the CPU decode already proved that view.
+
+use crate::gpu::vk::ctx;
+use ash::vk;
+use parking_lot::{Mutex, MutexGuard};
+use rdna::translate::{self as tr};
+use std::collections::HashMap;
+use std::sync::OnceLock;
+
+/// The engine stops by this name when the device lacks what the table needs.
+pub const UNAVAILABLE: &str = "bindless_unavailable";
+/// A table array has no free slot.
+pub const ARRAY_FULL: &str = "bindless_array_full";
+/// The key table has no room for another key.
+pub const KEY_TABLE_FULL: &str = "bindless_key_table_full";
+/// The view or sampler a slot was asked for is of a kind no array of the table holds.
+pub const KIND_UNSUPPORTED: &str = "bindless_kind_unsupported";
+/// A resource's view is of another array than the stored translation declared (dimension or numeric class).
+pub const BINDING_DIFFERS: &str = "bindless_binding_differs";
+pub const WRITE_FAILED: &str = "bindless_write_failed";
+
+/// The fixed push constant range every program's layout has, vertex, fragment and compute stages alike:
+/// `{sgpr base of the vertex or compute stage u32, of the pixel stage u32, seq u32, pad u32, ring address u64}` (C2).
+/// The first two dwords are the `Spec::sgpr_pc` offsets the translator reads (`tr::sgpr_pc_offset`); the rest is for the
+/// GPU refusal ring (`ring.rs`).
+pub const PUSH_BYTES: u32 = 24;
+pub const PUSH_RANGE: [vk::PushConstantRange; 1] = [vk::PushConstantRange {
+    stage_flags: vk::ShaderStageFlags::from_raw(
+        vk::ShaderStageFlags::VERTEX.as_raw() | vk::ShaderStageFlags::FRAGMENT.as_raw() | vk::ShaderStageFlags::COMPUTE.as_raw(),
+    ),
+    offset: 0,
+    size: PUSH_BYTES,
+}];
+
+/// The stages the bindless set is visible to.
+const STAGES: vk::ShaderStageFlags = vk::ShaderStageFlags::from_raw(
+    vk::ShaderStageFlags::VERTEX.as_raw() | vk::ShaderStageFlags::FRAGMENT.as_raw() | vk::ShaderStageFlags::COMPUTE.as_raw(),
+);
+
+/// What kind of descriptor a binding of the table holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ArrayKind {
+    Sampler,
+    Sampled,
+    Storage,
+}
+
+pub fn array_kind(binding: u32) -> Option<ArrayKind> {
+    Some(match tr::bindless_binding_shape(binding)?.1 {
+        0 => ArrayKind::Sampler,
+        1 => ArrayKind::Sampled,
+        _ => ArrayKind::Storage,
+    })
+}
+
+/// The (view dimension index, numeric class index) an image array holds.
+pub fn array_dim_class(binding: u32) -> Option<(u32, u32)> {
+    let images = tr::BINDLESS_DIMS * 3;
+    let i = match binding {
+        b if (1..=images).contains(&b) => b - 1,
+        b if (images + 1..=2 * images).contains(&b) => b - 1 - images,
+        _ => return None,
+    };
+    Some((i / 3, i % 3))
+}
+
+/// The binding a sampled or storage view belongs to: its view type's dimension and the numeric class of its format.
+/// None for a view type or format no array holds (a 1D view, a 3D one, a depth or stencil format sampled as integers).
+pub fn binding_of_view(view_type: vk::ImageViewType, format: vk::Format, storage: bool) -> Option<u32> {
+    let dim = match view_type {
+        vk::ImageViewType::TYPE_2D => 0,
+        vk::ImageViewType::TYPE_2D_ARRAY => 1,
+        vk::ImageViewType::TYPE_3D => 2,
+        vk::ImageViewType::CUBE => 3,
+        vk::ImageViewType::CUBE_ARRAY => 4,
+        _ => return None,
+    };
+    let name = format!("{format:?}");
+    let class = if name.contains("SINT") {
+        rdna::translate::NumClass::Sint
+    } else if name.contains("UINT") {
+        rdna::translate::NumClass::Uint
+    } else {
+        rdna::translate::NumClass::Float
+    };
+    Some(if storage { tr::bindless_storage_binding(dim, class) } else { tr::bindless_sampled_binding(dim, class) })
+}
+
+// ---------------------------------------------------------------------------------------------
+// Slots: the allocator of one array
+// ---------------------------------------------------------------------------------------------
+
+/// The free list of one array. Slot 0 is the null slot and is never handed out. A released slot waits until the fence
+/// of the last frame that used it has passed.
+#[derive(Debug)]
+pub struct Slots {
+    size: u32,
+    next: u32,
+    free: Vec<u32>,
+    /// The last frame each slot handed out was used in (index by slot).
+    last_use: Vec<u64>,
+    /// Released slots and the last frame that used them.
+    pending: Vec<(u32, u64)>,
+}
+
+impl Slots {
+    pub fn new(size: u32) -> Slots {
+        Slots { size, next: 1, free: Vec::new(), last_use: vec![0], pending: Vec::new() }
+    }
+
+    /// A slot not in use, first a reused one. `frame`: the frame being recorded, the slot's first use.
+    pub fn alloc(&mut self, frame: u64) -> Option<u32> {
+        let slot = match self.free.pop() {
+            Some(s) => s,
+            None if self.next < self.size => {
+                self.next += 1;
+                self.last_use.push(0);
+                self.next - 1
+            }
+            None => return None,
+        };
+        self.last_use[slot as usize] = frame;
+        Some(slot)
+    }
+
+    /// Slot `slot` is used by a command of `frame`.
+    pub fn used(&mut self, slot: u32, frame: u64) {
+        if let Some(l) = self.last_use.get_mut(slot as usize) {
+            *l = (*l).max(frame);
+        }
+    }
+
+    /// Slot `slot` is no longer wanted: it is handed out again once the last frame that used it is finished.
+    pub fn release(&mut self, slot: u32) {
+        if slot != 0 && (slot as usize) < self.last_use.len() && !self.pending.iter().any(|p| p.0 == slot) && !self.free.contains(&slot) {
+            self.pending.push((slot, self.last_use[slot as usize]));
+        }
+    }
+
+    /// Every frame up to `frame` is finished (its fence passed).
+    pub fn complete(&mut self, frame: u64) {
+        let free = &mut self.free;
+        self.pending.retain(|&(slot, last)| {
+            if last <= frame {
+                free.push(slot);
+                false
+            } else {
+                true
+            }
+        });
+    }
+
+    pub fn live(&self) -> u32 {
+        self.next - 1 - self.free.len() as u32 - self.pending.len() as u32
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The key table (C4)
+// ---------------------------------------------------------------------------------------------
+
+/// Dwords per key table entry.
+pub const KEY_ENTRY_DWORDS: usize = 16;
+/// Entries of the key table. Half of them at most are live.
+pub const KEY_CAP: u32 = 1 << 16;
+const TAG: usize = 8;
+const TAG_LIVE: u32 = 1 << 31;
+const TAG_DEAD: u32 = 1 << 30;
+
+/// What a key names. The purpose is part of the key: one view may sit in two slots (a layout each).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Purpose {
+    Sampled = 1,
+    Storage = 2,
+    DepthRead = 3,
+    Sampler = 4,
+    CompareSampler = 5,
+}
+
+/// An entry's key: the T# (8 dwords) or the S# (4 dwords, then zeros) and the purpose.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Key {
+    pub words: [u32; 8],
+    pub purpose: Purpose,
+}
+
+impl Key {
+    pub fn tsharp(t: &[u32; 8], purpose: Purpose) -> Key {
+        Key { words: *t, purpose }
+    }
+
+    pub fn ssharp(s: &[u32; 4], compare: bool) -> Key {
+        let mut words = [0; 8];
+        words[..4].copy_from_slice(s);
+        Key { words, purpose: if compare { Purpose::CompareSampler } else { Purpose::Sampler } }
+    }
+
+    fn hash(&self) -> u32 {
+        let mut h = 0x811C_9DC5u32;
+        for w in self.words.iter().copied().chain(std::iter::once(self.purpose as u32)) {
+            for b in w.to_le_bytes() {
+                h = (h ^ u32::from(b)).wrapping_mul(0x0100_0193);
+            }
+        }
+        h
+    }
+}
+
+/// What a key resolves to: `{bindless index, dim, class}` plus the binding the index is in (derived from the three, kept so
+/// a reader needs no table).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Value {
+    pub index: u32,
+    pub dim: u32,
+    pub class: u32,
+    pub binding: u32,
+}
+
+/// The hash table over a block of dwords (the mapped buffer, or a vector in tests). An entry is 16 dwords:
+/// `[0..8)` the key words, `[8]` tag (live bit, or dead bit) | purpose, `[9]` index, `[10]` dim, `[11]` class,
+/// `[12]` binding, the rest zero. The tag is written last, so a reader never takes a half-written entry for a live one.
+pub struct KeyIndex<'a> {
+    pub mem: &'a mut [u32],
+}
+
+impl KeyIndex<'_> {
+    fn entry(&self, pos: u32) -> &[u32] {
+        let o = pos as usize * KEY_ENTRY_DWORDS;
+        &self.mem[o..o + KEY_ENTRY_DWORDS]
+    }
+
+    fn matches(e: &[u32], key: &Key) -> bool {
+        e[TAG] == TAG_LIVE | key.purpose as u32 && e[..8] == key.words
+    }
+
+    /// Where `key` is stored, if it is.
+    pub fn find(&self, key: &Key) -> Option<u32> {
+        let cap = (self.mem.len() / KEY_ENTRY_DWORDS) as u32;
+        let mut pos = key.hash() & (cap - 1);
+        for _ in 0..cap {
+            let e = self.entry(pos);
+            if Self::matches(e, key) {
+                return Some(pos);
+            }
+            if e[TAG] == 0 {
+                return None;
+            }
+            pos = (pos + 1) & (cap - 1);
+        }
+        None
+    }
+
+    /// Stores `key` with `value` (replacing its value when it is there). Err when half the entries are live.
+    pub fn insert(&mut self, key: &Key, value: Value, live: &mut u32) -> Result<(), &'static str> {
+        let cap = (self.mem.len() / KEY_ENTRY_DWORDS) as u32;
+        let mut pos = key.hash() & (cap - 1);
+        let mut dead = None;
+        let mut target = None;
+        for _ in 0..cap {
+            let e = self.entry(pos);
+            if Self::matches(e, key) {
+                target = Some(pos);
+                break;
+            }
+            if e[TAG] == TAG_DEAD && dead.is_none() {
+                dead = Some(pos);
+            }
+            if e[TAG] == 0 {
+                break;
+            }
+            pos = (pos + 1) & (cap - 1);
+        }
+        let at = match (target, dead) {
+            (Some(p), _) => p,
+            (None, d) => {
+                if *live >= cap / 2 {
+                    return Err(KEY_TABLE_FULL);
+                }
+                *live += 1;
+                d.unwrap_or(pos)
+            }
+        };
+        let o = at as usize * KEY_ENTRY_DWORDS;
+        let e = &mut self.mem[o..o + KEY_ENTRY_DWORDS];
+        e[TAG] = 0;
+        std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
+        e[..8].copy_from_slice(&key.words);
+        e[9..16].copy_from_slice(&[value.index, value.dim, value.class, value.binding, 0, 0, 0]);
+        std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
+        e[TAG] = TAG_LIVE | key.purpose as u32;
+        Ok(())
+    }
+
+    /// Takes `key` out (its entry stays as a dead one, so the probe chains through it keep working).
+    pub fn remove(&mut self, key: &Key, live: &mut u32) -> bool {
+        match self.find(key) {
+            Some(pos) => {
+                let o = pos as usize * KEY_ENTRY_DWORDS;
+                self.mem[o + TAG] = TAG_DEAD;
+                *live -= 1;
+                true
+            }
+            None => false,
+        }
+    }
+
+    pub fn get(&self, key: &Key) -> Option<Value> {
+        let e = self.entry(self.find(key)?);
+        Some(Value { index: e[9], dim: e[10], class: e[11], binding: e[12] })
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The table
+// ---------------------------------------------------------------------------------------------
+
+/// A slot of the table: the array's binding and the element.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Slot {
+    pub binding: u32,
+    pub index: u32,
+}
+
+pub struct Table {
+    pub layout: vk::DescriptorSetLayout,
+    pool: vk::DescriptorPool,
+    pub set: vk::DescriptorSet,
+    slots: Vec<Slots>,
+    null_sampler: vk::Sampler,
+    views: HashMap<(vk::ImageView, vk::ImageLayout), Slot>,
+    samplers: HashMap<vk::Sampler, Slot>,
+    /// The frame being recorded (the number `frame_start` was given).
+    frame: u64,
+    key_buffer: vk::Buffer,
+    key_mem: vk::DeviceMemory,
+    key_mapped: *mut u32,
+    key_live: u32,
+    /// Keys written for a slot, so that releasing it takes them out.
+    keys_of: HashMap<Slot, Vec<Key>>,
+}
+
+// The mapped pointer is used behind the table's lock only.
+unsafe impl Send for Table {}
+
+static TABLE: OnceLock<Result<Mutex<Table>, String>> = OnceLock::new();
+
+/// The process's table, made at the first call (Vulkan is up). Err: why it cannot be (`bindless_unavailable`).
+pub fn table() -> Result<MutexGuard<'static, Table>, String> {
+    TABLE.get_or_init(|| Table::create().map(Mutex::new)).as_ref().map(|m| m.lock()).map_err(|e| e.clone())
+}
+
+/// The table when it has been made already (a process that never ran a bindless program has none, and nothing to release).
+pub fn existing() -> Option<MutexGuard<'static, Table>> {
+    TABLE.get().and_then(|r| r.as_ref().ok()).map(|m| m.lock())
+}
+
+/// The descriptor set layout of the table, which every program's pipeline layout has as set 0.
+pub fn set_layout() -> Result<vk::DescriptorSetLayout, String> {
+    table().map(|t| t.layout)
+}
+
+impl Table {
+    fn create() -> Result<Table, String> {
+        if let Some(missing) = crate::gpu::vk::bindless_missing() {
+            return Err(format!("{UNAVAILABLE}: {missing}"));
+        }
+        let c = ctx();
+        // The limits the table's sizes must fit (Vulkan: maxDescriptorSetUpdateAfterBind*, maxPerStageDescriptorUpdateAfterBind*).
+        let mut p12 = vk::PhysicalDeviceVulkan12Properties::default();
+        {
+            let mut all = vk::PhysicalDeviceProperties2::default().push_next(&mut p12);
+            unsafe { c.instance.get_physical_device_properties2(c.pdev, &mut all) };
+        }
+        let (mut sampled, mut storage) = (0u64, 0u64);
+        let mut slots = Vec::new();
+        for b in 0..tr::BINDLESS_BINDINGS {
+            let (n, kind) = tr::bindless_binding_shape(b).ok_or("bindless binding shape")?;
+            match kind {
+                1 => sampled += u64::from(n),
+                2 => storage += u64::from(n),
+                _ => {}
+            }
+            slots.push(Slots::new(n));
+        }
+        let samplers = u64::from(tr::BINDLESS_SAMPLER_SLOTS);
+        let fits = |have: u32, need: u64| u64::from(have) >= need;
+        if !fits(p12.max_descriptor_set_update_after_bind_sampled_images, sampled)
+            || !fits(p12.max_per_stage_descriptor_update_after_bind_sampled_images, sampled)
+            || !fits(p12.max_descriptor_set_update_after_bind_storage_images, storage)
+            || !fits(p12.max_per_stage_descriptor_update_after_bind_storage_images, storage)
+            || !fits(p12.max_descriptor_set_update_after_bind_samplers, samplers)
+            || !fits(p12.max_per_stage_descriptor_update_after_bind_samplers, samplers)
+            || !fits(c.limits.max_sampler_allocation_count, samplers)
+            || c.limits.max_bound_descriptor_sets < 2
+        {
+            return Err(format!(
+                "{UNAVAILABLE}: limits (sampled images {sampled}, storage images {storage}, samplers {samplers}) past the device's update-after-bind limits"
+            ));
+        }
+        unsafe {
+            let flags = vk::DescriptorBindingFlags::UPDATE_AFTER_BIND | vk::DescriptorBindingFlags::PARTIALLY_BOUND | vk::DescriptorBindingFlags::UPDATE_UNUSED_WHILE_PENDING;
+            let mut bindings = Vec::new();
+            for b in 0..tr::BINDLESS_BINDINGS {
+                let (n, _) = tr::bindless_binding_shape(b).unwrap_or_default();
+                let ty = match array_kind(b) {
+                    Some(ArrayKind::Sampler) => vk::DescriptorType::SAMPLER,
+                    Some(ArrayKind::Sampled) => vk::DescriptorType::SAMPLED_IMAGE,
+                    _ => vk::DescriptorType::STORAGE_IMAGE,
+                };
+                bindings.push(vk::DescriptorSetLayoutBinding::default().binding(b).descriptor_type(ty).descriptor_count(n).stage_flags(STAGES));
+            }
+            let binding_flags = vec![flags; bindings.len()];
+            let mut bf = vk::DescriptorSetLayoutBindingFlagsCreateInfo::default().binding_flags(&binding_flags);
+            let layout = c
+                .device
+                .create_descriptor_set_layout(
+                    &vk::DescriptorSetLayoutCreateInfo::default().flags(vk::DescriptorSetLayoutCreateFlags::UPDATE_AFTER_BIND_POOL).bindings(&bindings).push_next(&mut bf),
+                    None,
+                )
+                .map_err(|e| format!("{UNAVAILABLE}: vkCreateDescriptorSetLayout: {e}"))?;
+            let sizes = [
+                vk::DescriptorPoolSize { ty: vk::DescriptorType::SAMPLER, descriptor_count: samplers as u32 },
+                vk::DescriptorPoolSize { ty: vk::DescriptorType::SAMPLED_IMAGE, descriptor_count: sampled as u32 },
+                vk::DescriptorPoolSize { ty: vk::DescriptorType::STORAGE_IMAGE, descriptor_count: storage as u32 },
+            ];
+            let pool = c
+                .device
+                .create_descriptor_pool(&vk::DescriptorPoolCreateInfo::default().flags(vk::DescriptorPoolCreateFlags::UPDATE_AFTER_BIND).max_sets(1).pool_sizes(&sizes), None)
+                .map_err(|e| format!("{UNAVAILABLE}: vkCreateDescriptorPool: {e}"))?;
+            let layouts = [layout];
+            let set = c
+                .device
+                .allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo::default().descriptor_pool(pool).set_layouts(&layouts))
+                .map_err(|e| format!("{UNAVAILABLE}: vkAllocateDescriptorSets: {e}"))?[0];
+            // Slot 0 of the sampler array: a plain sampler (a sampler has no null form).
+            let sci = vk::SamplerCreateInfo::default()
+                .mag_filter(vk::Filter::NEAREST)
+                .min_filter(vk::Filter::NEAREST)
+                .mipmap_mode(vk::SamplerMipmapMode::NEAREST)
+                .address_mode_u(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+                .address_mode_v(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+                .address_mode_w(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+                .max_lod(0.25)
+                .border_color(vk::BorderColor::FLOAT_TRANSPARENT_BLACK);
+            let null_sampler = c.device.create_sampler(&sci, None).map_err(|e| format!("{UNAVAILABLE}: vkCreateSampler: {e}"))?;
+            // The key table: host-visible, zeroed (no live entry).
+            let bytes = u64::from(KEY_CAP) * (KEY_ENTRY_DWORDS as u64) * 4;
+            let (key_buffer, key_mem, mapped) = c.host_buffer(bytes, vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST).map_err(|e| format!("{UNAVAILABLE}: key table: {e}"))?;
+            std::ptr::write_bytes(mapped, 0, bytes as usize);
+            let mut t = Table {
+                layout,
+                pool,
+                set,
+                slots,
+                null_sampler,
+                views: HashMap::new(),
+                samplers: HashMap::new(),
+                frame: 0,
+                key_buffer,
+                key_mem,
+                key_mapped: mapped.cast(),
+                key_live: 0,
+                keys_of: HashMap::new(),
+            };
+            t.write_nulls();
+            Ok(t)
+        }
+    }
+
+    /// Element 0 of every array.
+    fn write_nulls(&self) {
+        let c = ctx();
+        let null_image = [vk::DescriptorImageInfo { sampler: vk::Sampler::null(), image_view: vk::ImageView::null(), image_layout: vk::ImageLayout::GENERAL }];
+        let null_sampler = [vk::DescriptorImageInfo { sampler: self.null_sampler, image_view: vk::ImageView::null(), image_layout: vk::ImageLayout::UNDEFINED }];
+        let writes: Vec<vk::WriteDescriptorSet> = (0..tr::BINDLESS_BINDINGS)
+            .map(|b| {
+                let w = vk::WriteDescriptorSet::default().dst_set(self.set).dst_binding(b).dst_array_element(0);
+                match array_kind(b) {
+                    Some(ArrayKind::Sampler) => w.descriptor_type(vk::DescriptorType::SAMPLER).image_info(&null_sampler),
+                    Some(ArrayKind::Sampled) => w.descriptor_type(vk::DescriptorType::SAMPLED_IMAGE).image_info(&null_image),
+                    _ => w.descriptor_type(vk::DescriptorType::STORAGE_IMAGE).image_info(&null_image),
+                }
+            })
+            .collect();
+        unsafe { c.device.update_descriptor_sets(&writes, &[]) };
+    }
+
+    /// The frame `frame` is recorded from now on, and every earlier frame is finished (its fence passed): the slots released
+    /// by then are handed out again.
+    pub fn frame_start(&mut self, frame: u64) {
+        for s in &mut self.slots {
+            s.complete(frame.saturating_sub(1));
+        }
+        self.frame = frame;
+    }
+
+    pub fn frame(&self) -> u64 {
+        self.frame
+    }
+
+    fn keys_mut(&mut self) -> KeyIndex<'_> {
+        // The mapped block is `KEY_CAP` entries; it lives as long as the process.
+        let mem = unsafe { std::slice::from_raw_parts_mut(self.key_mapped, KEY_CAP as usize * KEY_ENTRY_DWORDS) };
+        KeyIndex { mem }
+    }
+
+    /// The device address-free handle of the key table's buffer (the GPU resolver binds it).
+    pub fn key_buffer(&self) -> vk::Buffer {
+        self.key_buffer
+    }
+
+    /// The slot of a sampled view in `layout`, made at the first request: the descriptor is written (the view is used
+    /// as `layout` says), and the frame counts as a use. `key`: the T# words the CPU's decode made the view from; its entry
+    /// is written once.
+    pub fn sampled(&mut self, view: vk::ImageView, layout: vk::ImageLayout, binding: u32, key: Option<Key>) -> Result<Slot, &'static str> {
+        self.image(view, layout, binding, ArrayKind::Sampled, key)
+    }
+
+    /// The slot of a storage view (its layout is GENERAL).
+    pub fn storage(&mut self, view: vk::ImageView, binding: u32, key: Option<Key>) -> Result<Slot, &'static str> {
+        self.image(view, vk::ImageLayout::GENERAL, binding, ArrayKind::Storage, key)
+    }
+
+    fn image(&mut self, view: vk::ImageView, layout: vk::ImageLayout, binding: u32, kind: ArrayKind, key: Option<Key>) -> Result<Slot, &'static str> {
+        if array_kind(binding) != Some(kind) {
+            return Err(KIND_UNSUPPORTED);
+        }
+        let frame = self.frame;
+        let slot = match self.views.get(&(view, layout)).copied() {
+            Some(s) => {
+                self.slots[s.binding as usize].used(s.index, frame);
+                s
+            }
+            None => {
+                let index = self.slots[binding as usize].alloc(frame).ok_or(ARRAY_FULL)?;
+                let s = Slot { binding, index };
+                let info = [vk::DescriptorImageInfo { sampler: vk::Sampler::null(), image_view: view, image_layout: layout }];
+                let ty = if kind == ArrayKind::Sampled { vk::DescriptorType::SAMPLED_IMAGE } else { vk::DescriptorType::STORAGE_IMAGE };
+                let w = [vk::WriteDescriptorSet::default().dst_set(self.set).dst_binding(binding).dst_array_element(index).descriptor_type(ty).image_info(&info)];
+                unsafe { ctx().device.update_descriptor_sets(&w, &[]) };
+                self.views.insert((view, layout), s);
+                s
+            }
+        };
+        if let Some(key) = key {
+            self.key(slot, key)?;
+        }
+        Ok(slot)
+    }
+
+    /// The slot of a sampler.
+    pub fn sampler(&mut self, sampler: vk::Sampler, key: Option<Key>) -> Result<Slot, &'static str> {
+        let frame = self.frame;
+        let slot = match self.samplers.get(&sampler).copied() {
+            Some(s) => {
+                self.slots[s.binding as usize].used(s.index, frame);
+                s
+            }
+            None => {
+                let index = self.slots[tr::BINDLESS_SAMPLERS as usize].alloc(frame).ok_or(ARRAY_FULL)?;
+                let s = Slot { binding: tr::BINDLESS_SAMPLERS, index };
+                let info = [vk::DescriptorImageInfo { sampler, image_view: vk::ImageView::null(), image_layout: vk::ImageLayout::UNDEFINED }];
+                let w = [vk::WriteDescriptorSet::default().dst_set(self.set).dst_binding(tr::BINDLESS_SAMPLERS).dst_array_element(index).descriptor_type(vk::DescriptorType::SAMPLER).image_info(&info)];
+                unsafe { ctx().device.update_descriptor_sets(&w, &[]) };
+                self.samplers.insert(sampler, s);
+                s
+            }
+        };
+        if let Some(key) = key {
+            self.key(slot, key)?;
+        }
+        Ok(slot)
+    }
+
+    /// The slot already made for a view, counted as a use of this frame.
+    pub fn slot_of_view(&mut self, view: vk::ImageView, layout: vk::ImageLayout) -> Option<Slot> {
+        let s = self.views.get(&(view, layout)).copied()?;
+        let frame = self.frame;
+        self.slots[s.binding as usize].used(s.index, frame);
+        Some(s)
+    }
+
+    /// The slot already made for a sampler, counted as a use of this frame.
+    pub fn slot_of_sampler(&mut self, sampler: vk::Sampler) -> Option<Slot> {
+        let s = self.samplers.get(&sampler).copied()?;
+        let frame = self.frame;
+        self.slots[s.binding as usize].used(s.index, frame);
+        Some(s)
+    }
+
+    fn key(&mut self, slot: Slot, key: Key) -> Result<(), &'static str> {
+        if self.keys_of.get(&slot).is_some_and(|k| k.contains(&key)) {
+            return Ok(());
+        }
+        let (dim, class) = array_dim_class(slot.binding).unwrap_or((0, 0));
+        let value = Value { index: slot.index, dim, class, binding: slot.binding };
+        let mut live = self.key_live;
+        self.keys_mut().insert(&key, value, &mut live)?;
+        self.key_live = live;
+        self.keys_of.entry(slot).or_default().push(key);
+        Ok(())
+    }
+
+    /// A view is gone (its surface was replaced): its slots are released, their keys taken out, and the slots are handed out
+    /// again after the last frame that used them is finished. The descriptors stay as they are until then.
+    pub fn release_view(&mut self, view: vk::ImageView) {
+        let gone: Vec<(vk::ImageView, vk::ImageLayout)> = self.views.keys().filter(|k| k.0 == view).copied().collect();
+        for k in gone {
+            if let Some(slot) = self.views.remove(&k) {
+                self.drop_slot(slot);
+            }
+        }
+    }
+
+    fn drop_slot(&mut self, slot: Slot) {
+        for key in self.keys_of.remove(&slot).unwrap_or_default() {
+            let mut live = self.key_live;
+            self.keys_mut().remove(&key, &mut live);
+            self.key_live = live;
+        }
+        self.slots[slot.binding as usize].release(slot.index);
+    }
+
+    /// Slots of an array that are handed out and not released.
+    pub fn live(&self, binding: u32) -> u32 {
+        self.slots.get(binding as usize).map_or(0, Slots::live)
+    }
+
+    pub fn key_value(&mut self, key: &Key) -> Option<Value> {
+        self.keys_mut().get(key)
+    }
+
+    pub fn key_count(&self) -> u32 {
+        self.key_live
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_slot_is_not_handed_out_before_the_fence_of_its_last_frame() {
+        let mut s = Slots::new(8);
+        let a = s.alloc(1).unwrap();
+        let b = s.alloc(1).unwrap();
+        assert_ne!(a, 0);
+        assert_ne!(a, b);
+        // `a` is used by frame 3, then released while frame 3 is recorded.
+        s.used(a, 3);
+        s.release(a);
+        // Frames up to 2 finished: `a` is still pending, a new slot is a fresh one.
+        s.complete(2);
+        let c = s.alloc(4).unwrap();
+        assert!(c != a && c != b, "slot {a} handed out again while frame 3 may still use it");
+        // Frame 3 finished: now it may be reused.
+        s.complete(3);
+        assert_eq!(s.alloc(5), Some(a));
+    }
+
+    #[test]
+    fn released_twice_or_never_used_is_safe_and_the_null_slot_is_never_handed_out() {
+        let mut s = Slots::new(3);
+        let a = s.alloc(7).unwrap();
+        s.release(a);
+        s.release(a);
+        s.release(0);
+        s.complete(7);
+        // Slots 1 and 2 exist (size 3: slot 0 is the null): `a` once, then the other.
+        let first = s.alloc(8).unwrap();
+        let second = s.alloc(8).unwrap();
+        assert_eq!(first, a);
+        assert!(second != 0 && second != first);
+        assert_eq!(s.alloc(8), None);
+    }
+
+    #[test]
+    fn a_use_after_the_release_request_keeps_the_slot_until_that_frame_is_done() {
+        let mut s = Slots::new(8);
+        let a = s.alloc(1).unwrap();
+        s.release(a);
+        // (the slot's last use is the creating frame, 1)
+        s.complete(0);
+        assert_ne!(s.alloc(2), Some(a));
+        s.complete(1);
+        assert_eq!(s.alloc(3), Some(a));
+    }
+
+    fn key(n: u32) -> Key {
+        Key::tsharp(&[n, n ^ 7, 3, 4, 5, 6, 7, 8], Purpose::Sampled)
+    }
+
+    fn value(n: u32) -> Value {
+        Value { index: n, dim: 0, class: 0, binding: 1 }
+    }
+
+    #[test]
+    fn keys_are_found_by_their_exact_words_and_purpose() {
+        let mut mem = vec![0u32; 64 * KEY_ENTRY_DWORDS];
+        let mut live = 0;
+        let mut t = KeyIndex { mem: &mut mem };
+        for n in 0..20 {
+            t.insert(&key(n), value(n + 1), &mut live).unwrap();
+        }
+        assert_eq!(live, 20);
+        for n in 0..20 {
+            assert_eq!(t.get(&key(n)), Some(value(n + 1)));
+        }
+        // The same words with another purpose, or one word different, are other keys.
+        assert_eq!(t.get(&Key::tsharp(&key(3).words, Purpose::Storage)), None);
+        let mut other = key(3);
+        other.words[7] ^= 1;
+        assert_eq!(t.get(&other), None);
+        // An insert of an existing key replaces its value and counts once.
+        t.insert(&key(3), value(99), &mut live).unwrap();
+        assert_eq!((live, t.get(&key(3))), (20, Some(value(99))));
+    }
+
+    #[test]
+    fn a_removed_key_leaves_the_chain_through_it_working() {
+        let mut mem = vec![0u32; 8 * KEY_ENTRY_DWORDS];
+        let mut live = 0;
+        let mut t = KeyIndex { mem: &mut mem };
+        // Enough keys in 8 entries to share chains.
+        for n in 0..4 {
+            t.insert(&key(n), value(n + 1), &mut live).unwrap();
+        }
+        assert!(t.remove(&key(1), &mut live));
+        assert!(!t.remove(&key(1), &mut live));
+        assert_eq!(t.get(&key(1)), None);
+        for n in [0, 2, 3] {
+            assert_eq!(t.get(&key(n)), Some(value(n + 1)), "key {n} after another was removed");
+        }
+        // The dead entry is reused.
+        t.insert(&key(9), value(10), &mut live).unwrap();
+        assert_eq!((live, t.get(&key(9))), (4, Some(value(10))));
+    }
+
+    #[test]
+    fn the_key_table_refuses_by_name_when_half_full() {
+        let mut mem = vec![0u32; 8 * KEY_ENTRY_DWORDS];
+        let mut live = 0;
+        let mut t = KeyIndex { mem: &mut mem };
+        for n in 0..4 {
+            t.insert(&key(n), value(n), &mut live).unwrap();
+        }
+        assert_eq!(t.insert(&key(40), value(1), &mut live), Err(KEY_TABLE_FULL));
+        assert_eq!(live, 4);
+    }
+
+    #[test]
+    fn views_and_formats_pick_their_array() {
+        let s = binding_of_view(vk::ImageViewType::TYPE_2D, vk::Format::R8G8B8A8_UNORM, false).unwrap();
+        assert_eq!(s, tr::bindless_sampled_binding(0, rdna::translate::NumClass::Float));
+        assert_eq!(array_kind(s), Some(ArrayKind::Sampled));
+        let u = binding_of_view(vk::ImageViewType::TYPE_2D_ARRAY, vk::Format::R32_UINT, true).unwrap();
+        assert_eq!(array_kind(u), Some(ArrayKind::Storage));
+        assert_eq!(array_dim_class(u), Some((1, 2)));
+        assert_eq!(array_dim_class(s), Some((0, 0)));
+        assert_eq!(binding_of_view(vk::ImageViewType::TYPE_1D, vk::Format::R8_UNORM, false), None);
+        assert_eq!(array_kind(0), Some(ArrayKind::Sampler));
+        assert_eq!(array_kind(tr::BINDLESS_BINDINGS), None);
+    }
+
+    #[test]
+    fn the_push_range_holds_the_two_stage_bases_and_the_ring_address() {
+        assert_eq!(PUSH_BYTES, 4 + 4 + 4 + 4 + 8);
+        assert_eq!(tr::sgpr_pc_offset(tr::Stage::Fragment) + 4, 8);
+    }
+}

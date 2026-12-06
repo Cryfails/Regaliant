@@ -1109,11 +1109,10 @@ mod tests {
                     vs_spec: spec.clone(), ps_spec: None, bindings: Vec::new(),
                     vs_write_bits: Some(Vec::new()), ps_write_bits: None,
                     vs_recipe, ps_recipe: None, ps_shader_control,
-                    prepared: PreparedObjects {
-                        shaders: GraphicsShaders { vertex: vk::ShaderEXT::null(), geometry: vk::ShaderEXT::null(), fragment: vk::ShaderEXT::null() },
-                        set_layout: vk::DescriptorSetLayout::null(), pipeline_layout: vk::PipelineLayout::null(),
-                        layout_generation: 0, push: false, sgpr_pc: false,
-                    },
+                    prepared: PreparedObjects::plain(
+                        GraphicsShaders { vertex: vk::ShaderEXT::null(), geometry: vk::ShaderEXT::null(), fragment: vk::ShaderEXT::null() },
+                        vk::DescriptorSetLayout::null(), vk::PipelineLayout::null(), 0, false, false,
+                    ),
                 };
                 let binding = |value| match op {
                     RecipeOp::Binding => RecipeRow { op, flags: value as u16, a: 5, b: 1, c: 1 },
@@ -1166,11 +1165,10 @@ mod tests {
             vs_spec: spec, ps_spec: None, bindings: Vec::new(),
             vs_write_bits: Some(Vec::new()), ps_write_bits: None,
             vs_recipe: RecipeRange { start: 0, count: 0 }, ps_recipe: None, ps_shader_control: None,
-            prepared: PreparedObjects {
-                shaders: GraphicsShaders { vertex: vk::ShaderEXT::null(), geometry: vk::ShaderEXT::null(), fragment: vk::ShaderEXT::null() },
-                set_layout: vk::DescriptorSetLayout::null(), pipeline_layout: vk::PipelineLayout::null(),
-                layout_generation: generation, push: false, sgpr_pc: false,
-            },
+            prepared: PreparedObjects::plain(
+                GraphicsShaders { vertex: vk::ShaderEXT::null(), geometry: vk::ShaderEXT::null(), fragment: vk::ShaderEXT::null() },
+                vk::DescriptorSetLayout::null(), vk::PipelineLayout::null(), generation, false, false,
+            ),
         });
     }
 

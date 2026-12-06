@@ -1,0 +1,1078 @@
+//! Stage 2, step 2 (lane S): native submit and completion.
+//!
+//! Each game queue (the graphics queue and up to 7 compute queues) has its own command-pool ring and its own
+//! timeline semaphore. The reader hands S its effects (label writes, the clock stamp, the end-of-pipe interrupt,
+//! WRITE_DATA words behind them); S attaches them to a native batch of that queue and writes them from a
+//! completion thread only after the queue's timeline has passed the batch's value, never before
+//! (`label_before_complete`, must be 0). WAIT_REG_MEM waits on the native timeline or refuses by name.
+//! `complete_through` per queue is answered from native timeline values.
+//!
+//! Layout: this file is the device-free core (batches, values, effects, the write history, waits, completion,
+//! rows); `Backend` is the seam to the device, a handful of calls (`device::VkBackend` is the thin Vulkan side and
+//! the only part no unit test runs). `waits` holds the pure wait rules, `rows` the counters.
+//!
+//! Selector: the one switch `native_frame::selected` (`DS_NATIVE_FRAME=1`). With it on, every native reader attaches to the one
+//! `Spine` (`global`, built on the first reader). With it off the native worker never runs, so nothing here is built or called
+//! and the old command processor runs as before. There is no second switch.
+//!
+//! Order and deadlock rules (draft DRAFT-S2-SUBMIT.md section 2.4):
+//! * per queue, batches are submitted in value order by the queue's own reader thread; values are 1, 2, 3 ... with
+//!   no gaps, so "the next value to wait for" is always done + 1;
+//! * a reader submits everything it holds before it blocks in any wait, at the end of each game submission, and at
+//!   FLIP; another queue's waiter can ask it to submit earlier (the request flag, served at a packet boundary);
+//! * the completion thread never waits on a reader or on a lock a reader holds while waiting;
+//! * no GPU-side wait is recorded in wave 2.
+
+pub mod device;
+pub mod rows;
+pub mod waits;
+#[cfg(test)]
+mod tests;
+
+use super::effects::{Host, compare};
+use parking_lot::{Condvar, Mutex, MutexGuard};
+use rows::{Gauges, QStats, QueueSnapshot, lat_bucket};
+use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
+
+/// The game's queues: the graphics queue (slot 0) and seven compute queues (the old table is 8 wide).
+pub const MAX_QUEUES: usize = 8;
+/// Command pools per queue (each its own VkCommandPool).
+pub const RING: usize = 3;
+/// The write history holds at most this many addresses.
+const HISTORY_CAP: usize = 1 << 18;
+/// Latest writes kept per address in the history.
+const HIST_DEPTH: usize = 4;
+
+/// Refusal and stop names added by lane S. Stable: lane T's scorer matches them.
+pub mod name {
+    /// A pending native write to the awaited word would meet the compare, but its batch did not complete in time (a GPU stall).
+    pub const WAIT_NATIVE_LABEL: &str = "wait_native_label";
+    /// No pending or later native write meets the compare.
+    pub const WAIT_NEVER_SIGNALLED: &str = "wait_never_signalled";
+    /// The word has no native write history: the writer is the CPU or a shader.
+    pub const WAIT_UNKNOWN_WRITER: &str = "wait_unknown_writer";
+    /// Two or more readers wait on words only each other wrote.
+    pub const WAIT_CYCLE: &str = "wait_cycle";
+    /// The history holds a matching value written after the wait began, but the word no longer meets the compare.
+    pub const WAIT_VALUE_PASSED: &str = "wait_value_passed";
+    /// The command-pool ring stayed full.
+    pub const RING_FULL_TIMEOUT: &str = "ring_full_timeout";
+    // Stops.
+    pub const STOP_DEVICE_LOST: &str = "device_lost";
+    pub const STOP_SUBMIT_FAILED: &str = "submit_failed";
+    pub const STOP_NO_DEVICE: &str = "submit_no_device";
+    pub const STOP_QUEUE_TABLE_FULL: &str = "submit_queue_table_full";
+    pub const STOP_DEVICE_SETUP: &str = "submit_device_setup";
+    // complete_through refusals.
+    pub const REFUSED_NONE: &str = "none";
+    pub const REFUSED_READER_STOPPED: &str = "reader_stopped";
+}
+
+/// An effect S cannot carry out: the reader stops by this name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Stop(pub &'static str);
+
+/// What the device side can report.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BackendError {
+    DeviceLost,
+    Failed(&'static str),
+}
+
+/// An opaque recorded-command handle (the VkCommandBuffer's raw handle on the device side).
+pub type CmdId = u64;
+
+/// One closed batch as it goes to the device: it signals its queue's timeline with `value`.
+#[derive(Clone, Copy, Debug)]
+pub struct SubmitItem {
+    pub value: u64,
+    pub cmd: Option<CmdId>,
+}
+
+/// The seam to the device. Kept to the calls that touch it; every rule above it is device free.
+pub trait Backend: Send + Sync {
+    /// Resets a pool of the ring (its last batch has completed).
+    fn reset_pool(&self, slot: usize, pool: usize) -> Result<(), BackendError>;
+    /// A command buffer of the pool, begun.
+    fn begin_cmd(&self, slot: usize, pool: usize) -> Result<CmdId, BackendError>;
+    /// Ends the items' command buffers and submits them in order, one call; each signals its value on `slot`'s timeline.
+    fn submit(&self, slot: usize, items: &[SubmitItem]) -> Result<(), BackendError>;
+    /// The queue's timeline now.
+    fn value(&self, slot: usize) -> Result<u64, BackendError>;
+    /// Returns when any `(slot, value)` target is reached, or after `timeout` (both are Ok).
+    fn wait_any(&self, targets: &[(usize, u64)], timeout: Duration) -> Result<(), BackendError>;
+}
+
+/// Timeouts and polls. The defaults are the draft's.
+#[derive(Clone, Copy, Debug)]
+pub struct Cfg {
+    /// A pending native write that would meet the compare has not completed: `wait_native_label` after this.
+    pub gpu_stall: Duration,
+    /// No pending write meets the compare: named after this.
+    pub never: Duration,
+    /// The wait report, and the cycle check, every this long.
+    pub report: Duration,
+    /// `ring_full_timeout` after this.
+    pub ring_full: Duration,
+    /// Work in flight with no timeline progress for this long counts one `gpu_stall`.
+    pub progress_stall: Duration,
+    /// How often a waiter looks at the pending writes and the timeouts.
+    pub scan: Duration,
+}
+
+impl Default for Cfg {
+    fn default() -> Cfg {
+        Cfg {
+            gpu_stall: Duration::from_secs(2),
+            never: Duration::from_secs(5),
+            report: Duration::from_secs(3),
+            ring_full: Duration::from_secs(2),
+            progress_stall: Duration::from_secs(2),
+            scan: Duration::from_millis(1),
+        }
+    }
+}
+
+/// What a batch does when its value has passed, in program order.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Effect {
+    /// WRITE_DATA words (address, value). `label`: the words are one label dword or a 64-bit pair (address, value, wide), for the history.
+    Words { words: Vec<(u64, u32)>, label: Option<(u64, u64, bool)> },
+    /// RELEASE_MEM data_sel 1 or 2: a 32 or 64-bit label.
+    Label { addr: u64, value: u64, wide: bool },
+    /// RELEASE_MEM data_sel 3 or 4: the GPU clock, written at completion.
+    Stamp { addr: u64 },
+    /// RELEASE_MEM end-of-pipe interrupt (after the write).
+    Eop { ctx: u32 },
+}
+
+impl Effect {
+    fn end_of_pipe(&self) -> bool {
+        !matches!(self, Effect::Words { .. })
+    }
+}
+
+#[derive(Default)]
+struct Batch {
+    value: u64,
+    effects: Vec<Effect>,
+    cmd: Option<CmdId>,
+    pool: Option<usize>,
+}
+
+#[derive(Clone, Copy, Default)]
+struct RingSlot {
+    used: bool,
+    /// Claimed by the open batch (its value is not assigned yet).
+    held: bool,
+    last_value: u64,
+}
+
+struct Waiting {
+    addr: u64,
+}
+
+struct Q {
+    last_value: u64,
+    open: Batch,
+    closed: VecDeque<Batch>,
+    inflight: VecDeque<Batch>,
+    /// The completion thread is running a batch's effects.
+    taken: bool,
+    /// Effects not yet run (open, closed, inflight and taken).
+    pending: u64,
+    submitted: u64,
+    done: u64,
+    ring: [RingSlot; RING],
+    /// (game submission index, last batch value at its end), in order, until the value is done.
+    subs: VecDeque<(u64, u64)>,
+    stopped: bool,
+    dead: Option<&'static str>,
+    waiting: Option<Waiting>,
+    seen_reached: u64,
+    last_progress: Instant,
+    stall_flagged: bool,
+    stats: QStats,
+}
+
+impl Q {
+    fn new() -> Q {
+        Q {
+            last_value: 0,
+            open: Batch::default(),
+            closed: VecDeque::new(),
+            inflight: VecDeque::new(),
+            taken: false,
+            pending: 0,
+            submitted: 0,
+            done: 0,
+            ring: [RingSlot::default(); RING],
+            subs: VecDeque::new(),
+            stopped: false,
+            dead: None,
+            waiting: None,
+            seen_reached: 0,
+            last_progress: Instant::now(),
+            stall_flagged: false,
+            stats: QStats::default(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct Written {
+    value: u64,
+    wide: bool,
+    seq: u64,
+}
+
+#[derive(Default)]
+struct Hist {
+    /// Queues that wrote the address.
+    writers: u8,
+    last: Option<u64>,
+    recent: [Written; HIST_DEPTH],
+    n: usize,
+}
+
+/// What a waiter learns from the pending writes of every queue.
+#[derive(Clone, Copy, Debug, Default)]
+struct Pending {
+    /// Queues with a pending write to the address.
+    mask: u8,
+    /// Queues whose write to it sits in an open or closed (unsubmitted) batch.
+    unsubmitted: u8,
+    /// Some queue's newest pending write meets the compare.
+    meets: bool,
+}
+
+/// A WAIT_REG_MEM against guest memory.
+#[derive(Clone, Copy, Debug)]
+pub struct WaitReq {
+    pub addr: u64,
+    pub wide: bool,
+    pub func: u32,
+    pub mask: u64,
+    pub reference: u64,
+}
+
+/// How a memory wait ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WaitEnd {
+    /// `polled`: it was not met at the first read.
+    Met { polled: bool },
+    /// Skipped by this name; the reader goes on (Q5 a).
+    Timeout(&'static str),
+    /// The process is shutting down.
+    Shutdown,
+    /// Submit failed or the device is lost.
+    Failed(Stop),
+}
+
+/// The one submit-and-completion state of the process.
+pub struct Spine {
+    backend: Arc<dyn Backend>,
+    host: Arc<dyn Host>,
+    cfg: Cfg,
+    /// Game queue id and short name per slot (slot 0 is graphics).
+    ids: Mutex<[Option<(u32, String)>; MAX_QUEUES]>,
+    qs: [Mutex<Q>; MAX_QUEUES],
+    request: [AtomicBool; MAX_QUEUES],
+    /// complete_through per queue (submission index).
+    ct: [AtomicU64; MAX_QUEUES],
+    /// First submission index holding a decoded writer that native did not run (0: none).
+    unrun: [AtomicU64; MAX_QUEUES],
+    done_a: [AtomicU64; MAX_QUEUES],
+    wake: (Mutex<u64>, Condvar),
+    hist: Mutex<HashMap<u64, Hist>>,
+    wseq: AtomicU64,
+    fatal: OnceLock<&'static str>,
+}
+
+fn warn_rows(what: &str) {
+    crate::warn!("native_frame submit: {what}");
+}
+
+impl Spine {
+    pub fn new(backend: Arc<dyn Backend>, host: Arc<dyn Host>, cfg: Cfg) -> Arc<Spine> {
+        Arc::new(Spine {
+            backend,
+            host,
+            cfg,
+            ids: Mutex::new(std::array::from_fn(|_| None)),
+            qs: std::array::from_fn(|_| Mutex::new(Q::new())),
+            request: std::array::from_fn(|_| AtomicBool::new(false)),
+            ct: std::array::from_fn(|_| AtomicU64::new(0)),
+            unrun: std::array::from_fn(|_| AtomicU64::new(0)),
+            done_a: std::array::from_fn(|_| AtomicU64::new(0)),
+            wake: (Mutex::new(0), Condvar::new()),
+            hist: Mutex::new(HashMap::new()),
+            wseq: AtomicU64::new(0),
+            fatal: OnceLock::new(),
+        })
+    }
+
+    pub fn cfg(&self) -> &Cfg {
+        &self.cfg
+    }
+
+    // -------------------------------------------------------------------------------------------
+    // Queues
+    // -------------------------------------------------------------------------------------------
+
+    /// The slot of a game queue: graphics is slot 0, a compute queue takes the next free one on first sight.
+    pub fn attach(&self, queue_id: u32, short_name: &str) -> Result<usize, Stop> {
+        let mut ids = self.ids.lock();
+        if let Some(i) = ids.iter().position(|e| e.as_ref().is_some_and(|(id, _)| *id == queue_id)) {
+            return Ok(i);
+        }
+        let slot = if queue_id == crate::gpu::GFX { Some(0) } else { (1..MAX_QUEUES).find(|&i| ids[i].is_none()) };
+        match slot {
+            Some(i) if ids[i].is_none() => {
+                ids[i] = Some((queue_id, short_name.to_string()));
+                Ok(i)
+            }
+            _ => Err(Stop(name::STOP_QUEUE_TABLE_FULL)),
+        }
+    }
+
+    fn slot_of_id(&self, queue_id: u32) -> Option<usize> {
+        self.ids.lock().iter().position(|e| e.as_ref().is_some_and(|(id, _)| *id == queue_id))
+    }
+
+    fn q(&self, slot: usize) -> MutexGuard<'_, Q> {
+        self.qs[slot].lock()
+    }
+
+    fn check(&self, q: &Q) -> Result<(), Stop> {
+        if let Some(f) = self.fatal.get() {
+            return Err(Stop(f));
+        }
+        match q.dead {
+            Some(d) => Err(Stop(d)),
+            None => Ok(()),
+        }
+    }
+
+    /// Marks the process's native submit dead for a device error. Readers see it at their next call into S.
+    fn fail(&self, e: BackendError, what: &str) {
+        let n = match e {
+            BackendError::DeviceLost => name::STOP_DEVICE_LOST,
+            BackendError::Failed(_) => name::STOP_SUBMIT_FAILED,
+        };
+        if self.fatal.set(n).is_ok() {
+            crate::error!("native_frame submit: {what}: {e:?}: NFRAME STOP name={n}");
+        }
+        self.wake_all();
+    }
+
+    fn fail_stop(&self, e: BackendError, what: &str) -> Stop {
+        self.fail(e, what);
+        Stop(self.fatal.get().copied().unwrap_or(name::STOP_SUBMIT_FAILED))
+    }
+
+    pub fn fatal(&self) -> Option<&'static str> {
+        self.fatal.get().copied()
+    }
+
+    fn wake_all(&self) {
+        *self.wake.0.lock() += 1;
+        self.wake.1.notify_all();
+    }
+
+    fn wait_wake(&self, d: Duration) {
+        let mut g = self.wake.0.lock();
+        let seen = *g;
+        let _ = self.wake.1.wait_while_for(&mut g, |n| *n == seen, d);
+    }
+
+    // -------------------------------------------------------------------------------------------
+    // Batches
+    // -------------------------------------------------------------------------------------------
+
+    /// Closes the open batch if it holds commands or effects: assigns its value. Returns the queue's newest value.
+    fn close_open(q: &mut Q) -> u64 {
+        if q.open.cmd.is_none() && q.open.effects.is_empty() {
+            return q.last_value;
+        }
+        q.last_value += 1;
+        let v = q.last_value;
+        q.open.value = v;
+        if let Some(p) = q.open.pool {
+            q.ring[p].held = false;
+            q.ring[p].last_value = v;
+        }
+        let b = std::mem::take(&mut q.open);
+        q.stats.batches += 1;
+        if b.cmd.is_none() {
+            q.stats.empty_batches += 1;
+        }
+        q.closed.push_back(b);
+        v
+    }
+
+    /// Submits every closed batch of the queue, in one device call, in value order.
+    fn submit_closed(&self, slot: usize, q: &mut Q) -> Result<(), Stop> {
+        if q.closed.is_empty() {
+            return Ok(());
+        }
+        let items: Vec<SubmitItem> = q.closed.iter().map(|b| SubmitItem { value: b.value, cmd: b.cmd }).collect();
+        if let Err(e) = self.backend.submit(slot, &items) {
+            let s = self.fail_stop(e, "vkQueueSubmit2");
+            q.dead = Some(s.0);
+            return Err(s);
+        }
+        if q.inflight.is_empty() {
+            q.last_progress = Instant::now();
+            q.stall_flagged = false;
+        }
+        q.stats.vk_submits += 1;
+        q.submitted = q.last_value;
+        while let Some(b) = q.closed.pop_front() {
+            q.inflight.push_back(b);
+        }
+        Ok(())
+    }
+
+    /// Closes the open batch (if it holds anything) and submits every closed batch; returns the queue's newest value.
+    pub fn flush(&self, slot: usize) -> Result<u64, Stop> {
+        let mut q = self.q(slot);
+        self.check(&q)?;
+        Self::close_open(&mut q);
+        self.submit_closed(slot, &mut q)?;
+        Ok(q.last_value)
+    }
+
+    /// The tick the queue reaches once all work recorded so far is done: closes the open batch, does not submit.
+    pub fn mark(&self, slot: usize) -> Result<u64, Stop> {
+        let mut q = self.q(slot);
+        self.check(&q)?;
+        Ok(Self::close_open(&mut q))
+    }
+
+    /// A packet boundary of the queue's reader: serves another queue's request to submit.
+    #[inline]
+    pub fn poll_request(&self, slot: usize) -> Result<(), Stop> {
+        if let Some(f) = self.fatal.get() {
+            return Err(Stop(f));
+        }
+        if !self.request[slot].load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        self.request[slot].store(false, Ordering::Relaxed);
+        self.flush(slot)?;
+        self.q(slot).stats.request_flushes += 1;
+        Ok(())
+    }
+
+    /// FLIP: the open batch closes and every closed batch is submitted. Returns the queue's newest value (the flip's tick).
+    pub fn at_flip(&self, slot: usize) -> Result<u64, Stop> {
+        self.flush(slot)
+    }
+
+    /// The reader's call before it blocks in a wait that is not a label wait (flip queue, display buffer, REWIND).
+    pub fn before_block(&self, slot: usize) -> Result<(), Stop> {
+        self.flush(slot).map(|_| ())
+    }
+
+    // -------------------------------------------------------------------------------------------
+    // Effects
+    // -------------------------------------------------------------------------------------------
+
+    /// WRITE_DATA words to memory. Written at once when no effect of the queue is pending ahead of them; else they
+    /// join an effect list in order: the open batch's, or (open batch empty) the newest closed or in-flight batch's.
+    pub fn write_words(&self, slot: usize, words: Vec<(u64, u32)>, label: Option<(u64, u64, bool)>) -> Result<(), Stop> {
+        let mut q = self.q(slot);
+        self.check(&q)?;
+        let e = Effect::Words { words, label };
+        if q.pending == 0 {
+            q.stats.data_at_once += 1;
+            drop(q);
+            let mut acc = QStats::default();
+            self.run_plain(slot, &e, &mut acc);
+            self.q(slot).stats.add(&acc);
+            return Ok(());
+        }
+        q.stats.data_deferred += 1;
+        q.pending += 1;
+        if q.open.cmd.is_none() && q.open.effects.is_empty() {
+            if let Some(b) = q.closed.back_mut() {
+                b.effects.push(e);
+                return Ok(());
+            }
+            if let Some(b) = q.inflight.back_mut() {
+                b.effects.push(e);
+                return Ok(());
+            }
+        }
+        q.open.effects.push(e);
+        Ok(())
+    }
+
+    /// RELEASE_MEM end-of-pipe effects (label, stamp, interrupt, in this order): attached to the open batch, which closes
+    /// at once (an end-of-pipe label closes its batch; an empty batch is legal). Returns the batch's value. Submitted
+    /// at the end of the game submission, before a wait, at FLIP or on request.
+    pub fn release(&self, slot: usize, effects: Vec<Effect>) -> Result<u64, Stop> {
+        let mut q = self.q(slot);
+        self.check(&q)?;
+        q.pending += effects.len() as u64;
+        q.open.effects.extend(effects);
+        Ok(Self::close_open(&mut q))
+    }
+
+    /// COPY_DATA or DMA_DATA run by the reader at once: counted when an effect of the queue is pending (INFO).
+    pub fn note_copy(&self, slot: usize) {
+        let mut q = self.q(slot);
+        if q.pending != 0 {
+            q.stats.copy_past_effect += 1;
+        }
+    }
+
+    /// A draw or dispatch was decoded in game submission `index` and not run: `complete_writes` stays below it.
+    #[inline]
+    pub fn note_unrun_writer(&self, slot: usize, index: u64) {
+        if self.unrun[slot].load(Ordering::Relaxed) == 0 {
+            let _ = self.unrun[slot].compare_exchange(0, index.max(1), Ordering::AcqRel, Ordering::Relaxed);
+        }
+    }
+
+    /// An effect that needs no timeline check (WRITE_DATA words).
+    fn run_plain(&self, slot: usize, e: &Effect, acc: &mut QStats) {
+        if let Effect::Words { words, label } = e {
+            for &(a, v) in words {
+                self.host.wr32(a, v);
+            }
+            if let Some((a, v, wide)) = *label {
+                self.hist_note(slot, a, v, wide, acc);
+                acc.label_writes += 1;
+            }
+        }
+    }
+
+    fn hist_note(&self, slot: usize, addr: u64, value: u64, wide: bool, acc: &mut QStats) {
+        let seq = self.wseq.fetch_add(1, Ordering::AcqRel) + 1;
+        let mut g = self.hist.lock();
+        if !g.contains_key(&addr) && g.len() >= HISTORY_CAP {
+            acc.history_full += 1;
+            return;
+        }
+        let h = g.entry(addr).or_default();
+        h.writers |= 1 << slot;
+        if h.last.is_some_and(|l| value < l) {
+            acc.label_value_backstep += 1;
+        }
+        h.last = Some(value);
+        h.recent[h.n % HIST_DEPTH] = Written { value, wide, seq };
+        h.n += 1;
+    }
+
+    // -------------------------------------------------------------------------------------------
+    // Game submissions and complete_through
+    // -------------------------------------------------------------------------------------------
+
+    /// The reader finished game submission `index`. `read_ok` false: the reader stopped inside it (a buffer it could not
+    /// read): complete_through never passes it. Closes the open batch if it holds anything and submits everything.
+    pub fn end_submission(&self, slot: usize, index: u64, read_ok: bool) -> Result<(), Stop> {
+        let mut q = self.q(slot);
+        self.check(&q)?;
+        Self::close_open(&mut q);
+        self.submit_closed(slot, &mut q)?;
+        q.stats.subs_read += 1;
+        if !read_ok {
+            q.stopped = true;
+        }
+        if !q.stopped {
+            q.stats.subs_submitted += 1;
+            let v = q.last_value;
+            q.subs.push_back((index, v));
+            self.advance_ct(slot, &mut q);
+        }
+        Ok(())
+    }
+
+    fn advance_ct(&self, slot: usize, q: &mut Q) {
+        while let Some(&(i, v)) = q.subs.front() {
+            if v > q.done {
+                break;
+            }
+            self.ct[slot].fetch_max(i, Ordering::AcqRel);
+            q.subs.pop_front();
+        }
+    }
+
+    /// The newest game submission of the queue whose GPU work is done and whose effects have all run; Err: why it is refused.
+    pub fn complete_through(&self, slot: usize) -> Result<u64, &'static str> {
+        if let Some(f) = self.fatal.get() {
+            return Err(f);
+        }
+        if self.q(slot).stopped {
+            return Err(name::REFUSED_READER_STOPPED);
+        }
+        Ok(self.ct[slot].load(Ordering::Acquire))
+    }
+
+    /// `complete_through` capped before the first submission holding a decoded writer native did not run (0 when refused).
+    pub fn complete_writes(&self, slot: usize) -> u64 {
+        let ct = self.complete_through(slot).unwrap_or(0);
+        match self.unrun[slot].load(Ordering::Acquire) {
+            0 => ct,
+            first => ct.min(first - 1),
+        }
+    }
+
+    // -------------------------------------------------------------------------------------------
+    // Command pools
+    // -------------------------------------------------------------------------------------------
+
+    /// The open batch's command buffer, begun (one per batch). Claims a pool of the queue's ring on the batch's first
+    /// call; with the ring full it submits what is closed and waits for a pool whose last batch is done, then
+    /// refuses `ring_full_timeout` after `cfg.ring_full`.
+    pub fn open_cmd(&self, slot: usize) -> Result<CmdId, Stop> {
+        let start = Instant::now();
+        let mut flushed = false;
+        loop {
+            let mut q = self.q(slot);
+            self.check(&q)?;
+            if let Some(c) = q.open.cmd {
+                return Ok(c);
+            }
+            let done = q.done;
+            if let Some(p) = (0..RING).find(|&p| !q.ring[p].held && q.ring[p].last_value <= done) {
+                if q.ring[p].used {
+                    self.backend.reset_pool(slot, p).map_err(|e| self.fail_stop(e, "vkResetCommandPool"))?;
+                }
+                let c = self.backend.begin_cmd(slot, p).map_err(|e| self.fail_stop(e, "vkBeginCommandBuffer"))?;
+                q.ring[p] = RingSlot { used: true, held: true, last_value: 0 };
+                q.open.cmd = Some(c);
+                q.open.pool = Some(p);
+                return Ok(c);
+            }
+            if !flushed {
+                // Closed batches hold pools until they are submitted and done: submit them first.
+                self.submit_closed(slot, &mut q)?;
+                flushed = true;
+            }
+            if start.elapsed() >= self.cfg.ring_full {
+                q.stats.t_ring_full += 1;
+                return Err(Stop(name::RING_FULL_TIMEOUT));
+            }
+            drop(q);
+            self.wait_wake(Duration::from_millis(1));
+        }
+    }
+
+    // -------------------------------------------------------------------------------------------
+    // Completion
+    // -------------------------------------------------------------------------------------------
+
+    /// One pass over the queues: runs the effects of every batch whose value the timeline has passed. `now` is when
+    /// the pass was observed (label latency counts from it).
+    pub fn step(&self, now: Instant) {
+        for slot in 0..MAX_QUEUES {
+            self.step_queue(slot, now);
+        }
+    }
+
+    fn step_queue(&self, slot: usize, now: Instant) {
+        if self.q(slot).inflight.is_empty() {
+            return;
+        }
+        let reached = match self.backend.value(slot) {
+            Ok(v) => v,
+            Err(e) => {
+                self.fail(e, "vkGetSemaphoreCounterValue");
+                return;
+            }
+        };
+        let mut run: Vec<Batch> = Vec::new();
+        {
+            let mut q = self.q(slot);
+            if reached > q.seen_reached {
+                q.seen_reached = reached;
+                q.last_progress = now;
+                q.stall_flagged = false;
+            } else if !q.stall_flagged && now.saturating_duration_since(q.last_progress) >= self.cfg.progress_stall {
+                q.stall_flagged = true;
+                q.stats.gpu_stall += 1;
+                warn_rows(&format!("NFRAME WAIT slot={slot} gpu_stall=1 in_flight={} reached={reached} submitted={}", q.inflight.len(), q.submitted));
+            }
+            while q.inflight.front().is_some_and(|b| b.value <= reached) {
+                let b = q.inflight.pop_front().unwrap();
+                run.push(b);
+            }
+            if !run.is_empty() {
+                q.taken = true;
+            }
+        }
+        if run.is_empty() {
+            return;
+        }
+        let mut acc = QStats::default();
+        let mut effects = 0u64;
+        for b in &run {
+            effects += b.effects.len() as u64;
+            if b.effects.iter().any(Effect::end_of_pipe) {
+                // The proof: the queue's counter, read again, is at least the batch's value at every end-of-pipe write.
+                match self.backend.value(slot) {
+                    Ok(v) if v >= b.value => {}
+                    Ok(v) => {
+                        for e in b.effects.iter().filter(|e| e.end_of_pipe()) {
+                            acc.label_before_complete += 1;
+                            crate::error!("native_frame submit: label_before_complete: slot {slot} batch {} counter {v}: {e:?}", b.value);
+                        }
+                    }
+                    Err(e) => {
+                        self.fail(e, "vkGetSemaphoreCounterValue");
+                        return;
+                    }
+                }
+            }
+            for e in &b.effects {
+                self.run_effect(slot, e, now, &mut acc);
+            }
+        }
+        let last = run.last().map_or(0, |b| b.value);
+        {
+            let mut q = self.q(slot);
+            q.done = q.done.max(last);
+            self.done_a[slot].fetch_max(q.done, Ordering::AcqRel);
+            q.taken = false;
+            q.pending = q.pending.saturating_sub(effects);
+            q.stats.add(&acc);
+            self.advance_ct(slot, &mut q);
+        }
+        self.wake_all();
+    }
+
+    fn run_effect(&self, slot: usize, e: &Effect, observed: Instant, acc: &mut QStats) {
+        let late = |acc: &mut QStats| {
+            let us = Instant::now().saturating_duration_since(observed).as_micros() as u64;
+            acc.lat[lat_bucket(us)] += 1;
+        };
+        match e {
+            Effect::Words { .. } => self.run_plain(slot, e, acc),
+            Effect::Label { addr, value, wide } => {
+                if *wide {
+                    self.host.wr64(*addr, *value);
+                } else {
+                    self.host.wr32(*addr, *value as u32);
+                }
+                let v = if *wide { *value } else { *value as u32 as u64 };
+                self.hist_note(slot, *addr, v, *wide, acc);
+                acc.label_writes += 1;
+                late(acc);
+            }
+            Effect::Stamp { addr } => {
+                self.host.wr64(*addr, self.host.clock());
+                acc.timestamps += 1;
+                late(acc);
+            }
+            Effect::Eop { ctx } => {
+                self.host.eop(*ctx);
+                acc.eop += 1;
+                late(acc);
+            }
+        }
+    }
+
+    /// The completion thread's body: waits on all eight timelines (any), 100 ms at a time, and steps. Ends at shutdown
+    /// or a fatal device error. Never waits on a reader or on a lock a reader holds while it waits.
+    pub fn run(self: Arc<Self>) {
+        crate::log::set_thread_name("nframe-complete");
+        loop {
+            if self.host.shutting_down() || self.fatal.get().is_some() {
+                break;
+            }
+            // Every queue's next value is done + 1 (values have no gaps), so one wait covers batches submitted later too.
+            let targets: Vec<(usize, u64)> = (0..MAX_QUEUES).map(|s| (s, self.done_a[s].load(Ordering::Acquire) + 1)).collect();
+            if let Err(e) = self.backend.wait_any(&targets, Duration::from_millis(100)) {
+                self.fail(e, "vkWaitSemaphores");
+                break;
+            }
+            self.step(Instant::now());
+        }
+    }
+
+    // -------------------------------------------------------------------------------------------
+    // Waits
+    // -------------------------------------------------------------------------------------------
+
+    fn meets(req: &WaitReq, value: u64, wide: bool) -> bool {
+        if req.wide && !wide {
+            return false;
+        }
+        let v = if req.wide { value } else { value & 0xFFFF_FFFF };
+        compare(req.func, v & req.mask, req.reference & req.mask)
+    }
+
+    /// The value an effect writes to `addr`, if it writes it.
+    fn effect_value(e: &Effect, addr: u64) -> Option<(u64, bool)> {
+        match e {
+            Effect::Words { words, label } => {
+                if let Some((a, v, wide)) = *label {
+                    if a == addr {
+                        return Some((v, wide));
+                    }
+                }
+                words.iter().rev().find(|(a, _)| *a == addr).map(|&(_, v)| (v as u64, false))
+            }
+            Effect::Label { addr: a, value, wide } => {
+                if *a == addr {
+                    Some((if *wide { *value } else { *value as u32 as u64 }, *wide))
+                } else if *wide && *a + 4 == addr {
+                    Some((*value >> 32, false))
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
+
+    fn pending_for(&self, req: &WaitReq) -> Pending {
+        let mut p = Pending::default();
+        for slot in 0..MAX_QUEUES {
+            let q = self.q(slot);
+            let mut newest: Option<(u64, bool)> = None;
+            let mut unsub = false;
+            let mut scan = |b: &Batch, unsubmitted: bool| {
+                for e in &b.effects {
+                    if let Some(w) = Self::effect_value(e, req.addr) {
+                        newest = Some(w);
+                        if unsubmitted {
+                            unsub = true;
+                        }
+                    }
+                }
+            };
+            for b in &q.inflight {
+                scan(b, false);
+            }
+            for b in &q.closed {
+                scan(b, true);
+            }
+            scan(&q.open, true);
+            if let Some((v, wide)) = newest {
+                p.mask |= 1 << slot;
+                if unsub {
+                    p.unsubmitted |= 1 << slot;
+                }
+                if Self::meets(req, v, wide) {
+                    p.meets = true;
+                }
+            }
+        }
+        p
+    }
+
+    /// (a matching value was written after `seq0`, the address has any native write, the queues that wrote it).
+    fn history_facts(&self, req: &WaitReq, seq0: u64) -> (bool, bool, u8) {
+        let g = self.hist.lock();
+        match g.get(&req.addr) {
+            None => (false, false, 0),
+            Some(h) => {
+                let after = h.recent.iter().take(h.n.min(HIST_DEPTH)).any(|w| w.seq > seq0 && Self::meets(req, w.value, w.wide));
+                (after, true, h.writers)
+            }
+        }
+    }
+
+    /// Whether the wait-for graph holds this queue in a cycle of two or more readers.
+    fn in_cycle(&self, slot: usize) -> bool {
+        let mut edges: [Option<u8>; MAX_QUEUES] = [None; MAX_QUEUES];
+        for (i, edge) in edges.iter_mut().enumerate() {
+            let addr = match self.q(i).waiting.as_ref() {
+                Some(w) => w.addr,
+                None => continue,
+            };
+            // A word with a pending write is on its way: that waiter is not stuck on other readers.
+            let p = self.pending_for(&WaitReq { addr, wide: false, func: 0, mask: 0, reference: 0 });
+            if p.mask != 0 {
+                continue;
+            }
+            let writers = self.hist.lock().get(&addr).map_or(0, |h| h.writers) & !(1 << i);
+            if writers != 0 {
+                *edge = Some(writers);
+            }
+        }
+        waits::stuck(&edges) & (1 << slot) != 0
+    }
+
+    /// WAIT_REG_MEM against guest memory. Reads the word; when it does not meet, submits everything the queue holds, then
+    /// polls the word (the completion thread's writes wake it, and it asks other queues to submit a write to the word they
+    /// hold). A wait that cannot be met ends by name (`waits::classify`) and the reader goes on.
+    pub fn wait_mem(&self, slot: usize, req: WaitReq, flag: Option<&AtomicBool>) -> WaitEnd {
+        let read = || if req.wide { self.host.rd64(req.addr) } else { self.host.rd32(req.addr) as u64 };
+        let ok = |v: u64| compare(req.func, v & req.mask, req.reference & req.mask);
+        if ok(read()) {
+            self.q(slot).stats.met_now += 1;
+            return WaitEnd::Met { polled: false };
+        }
+        if let Err(s) = self.flush(slot) {
+            return WaitEnd::Failed(s);
+        }
+        let seq0 = self.wseq.load(Ordering::Acquire);
+        self.q(slot).waiting = Some(Waiting { addr: req.addr });
+        if let Some(f) = flag {
+            f.store(true, Ordering::SeqCst);
+        }
+        let start = Instant::now();
+        let mut next_scan = start;
+        let mut next_report = start + self.cfg.report;
+        let mut spins = 0u32;
+        let end = loop {
+            if self.host.shutting_down() {
+                break WaitEnd::Shutdown;
+            }
+            if let Some(f) = self.fatal.get() {
+                break WaitEnd::Failed(Stop(f));
+            }
+            if ok(read()) {
+                break WaitEnd::Met { polled: true };
+            }
+            let now = Instant::now();
+            if now >= next_scan {
+                next_scan = now + self.cfg.scan;
+                let p = self.pending_for(&req);
+                // Another queue holds a write to the word it has not submitted: ask it to.
+                for other in 0..MAX_QUEUES {
+                    if other != slot && p.unsubmitted & (1 << other) != 0 {
+                        self.request[other].store(true, Ordering::Release);
+                    }
+                }
+                let (history_match_after, history_any, _) = self.history_facts(&req, seq0);
+                let mut facts = waits::Facts { cycle: false, pending_meets: p.meets, pending_any: p.mask != 0, history_match_after, history_any };
+                if now >= next_report {
+                    next_report += self.cfg.report;
+                    facts.cycle = self.in_cycle(slot);
+                    warn_rows(&format!(
+                        "NFRAME WAIT slot={slot} waiting {} ms on [{:#x}] func {} ref {:#x} mask {:#x}: pending_writers={:#04x} history={} cycle={}",
+                        (now - start).as_millis(),
+                        req.addr,
+                        req.func,
+                        req.reference,
+                        req.mask,
+                        p.mask,
+                        history_any,
+                        facts.cycle
+                    ));
+                }
+                if let Some(n) = waits::classify(now - start, &self.cfg, facts) {
+                    break WaitEnd::Timeout(n);
+                }
+            }
+            if spins < 200 {
+                self.host.pause(spins);
+            } else {
+                self.wait_wake(Duration::from_micros(500));
+            }
+            spins = spins.wrapping_add(1);
+        };
+        if let Some(f) = flag {
+            f.store(false, Ordering::SeqCst);
+        }
+        let mut q = self.q(slot);
+        q.waiting = None;
+        q.stats.wait_ns += start.elapsed().as_nanos() as u64;
+        match end {
+            WaitEnd::Met { .. } => q.stats.met_poll += 1,
+            WaitEnd::Timeout(n) => match n {
+                name::WAIT_NATIVE_LABEL => q.stats.t_native_label += 1,
+                name::WAIT_NEVER_SIGNALLED => q.stats.t_never_signalled += 1,
+                name::WAIT_UNKNOWN_WRITER => q.stats.t_unknown_writer += 1,
+                name::WAIT_CYCLE => q.stats.t_cycle += 1,
+                _ => q.stats.t_value_passed += 1,
+            },
+            _ => {}
+        }
+        end
+    }
+
+    // -------------------------------------------------------------------------------------------
+    // Reporting
+    // -------------------------------------------------------------------------------------------
+
+    /// Per attached queue: the counters and the gauges, in slot order (graphics first).
+    pub fn snapshot(&self) -> Vec<QueueSnapshot> {
+        let names: Vec<(usize, String)> = self.ids.lock().iter().enumerate().filter_map(|(i, e)| e.as_ref().map(|(_, n)| (i, n.clone()))).collect();
+        names
+            .into_iter()
+            .map(|(slot, queue)| {
+                let stats = self.q(slot).stats;
+                let gauges = Gauges {
+                    complete_through: self.ct[slot].load(Ordering::Acquire),
+                    complete_writes: self.complete_writes(slot),
+                    refused: self.complete_through(slot).err().unwrap_or(name::REFUSED_NONE),
+                };
+                QueueSnapshot { queue, stats, gauges }
+            })
+            .collect()
+    }
+
+    /// `WriteFacts::complete_through` by game queue id (0 for an unknown queue or a refusal).
+    pub fn complete_writes_by_id(&self, queue_id: u32) -> u64 {
+        self.slot_of_id(queue_id).map_or(0, |s| self.complete_writes(s))
+    }
+
+    /// The first queue with a pending native write to this word, if any.
+    pub fn wait_source(&self, addr: u64) -> Option<usize> {
+        let p = self.pending_for(&WaitReq { addr, wide: false, func: 0, mask: 0, reference: 0 });
+        (p.mask != 0).then(|| p.mask.trailing_zeros() as usize)
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// WriteFacts adapter
+// ---------------------------------------------------------------------------------------------
+
+use crate::gpu::native_pass::clip::stamp::reach::{DrawKey, DrawWrites, WriteFacts};
+
+/// The native completion as the 7B clip and stamp code reads it (`WriteFacts::complete_through`, by game queue id).
+/// It answers `complete_writes`, so a skipped writer never counts as done. It knows no draw or dispatch facts (`fill`
+/// is false: every lookup with an earlier draw stays `shader_write_unknown`); lane M's tracker supplies those.
+/// Nothing installs it here.
+pub struct NativeFacts(pub Arc<Spine>);
+
+impl WriteFacts for NativeFacts {
+    fn epoch(&self) -> u64 {
+        0
+    }
+
+    fn fill(&self, _key: &DrawKey, _epoch: u64, _out: &mut DrawWrites) -> bool {
+        false
+    }
+
+    fn complete_through(&self, queue: u32) -> u64 {
+        self.0.complete_writes_by_id(queue)
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The process's spine and the selector
+// ---------------------------------------------------------------------------------------------
+
+static GLOBAL: OnceLock<Result<Arc<Spine>, &'static str>> = OnceLock::new();
+
+/// The process's spine, built on first use with the Vulkan device (its completion thread started). Err: the stop name
+/// every reader reports (no device).
+pub fn global() -> Result<Arc<Spine>, &'static str> {
+    GLOBAL
+        .get_or_init(|| {
+            let backend = device::VkBackend::new()?;
+            let spine = Spine::new(Arc::new(backend), Arc::new(super::effects::LiveHost::new()), Cfg::default());
+            let s = spine.clone();
+            if crate::thread::spawn_host("nframe-complete", 1 << 20, Box::new(move || s.run())).is_err() {
+                return Err(name::STOP_DEVICE_SETUP);
+            }
+            Ok(spine)
+        })
+        .clone()
+}
+
+/// The queues' counters now, if S is running.
+pub fn snapshot() -> Option<Vec<QueueSnapshot>> {
+    GLOBAL.get().and_then(|g| g.as_ref().ok()).map(|s| s.snapshot())
+}

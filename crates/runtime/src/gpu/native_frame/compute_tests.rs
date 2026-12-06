@@ -1,0 +1,663 @@
+//! Tests of the compute dispatch lane: program identification and counts (part 1), the consumer's
+//! refusals and its path to a recording (part 2). No game, no GPU: a sparse memory, hand-built PM4
+//! streams, mock registry, store, memory, completion, resolver and recorder.
+
+use super::compute::*;
+use super::effects::{LabelBook, SparseHost};
+use super::reader::Reader;
+use super::regs::{Regs, Space};
+use super::tests::REGISTRY_TURN;
+use crate::hle::libs::agc_cmd::op;
+use parking_lot::Mutex;
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+const BASE: u64 = 0x4_0000_0000;
+/// A program: s_endpgm, then words that do not decode (the program stops at its first s_endpgm).
+const ENDPGM: u32 = 0xBF81_0000;
+/// s_nop 0: a program of two instructions, to tell it from the one-instruction program.
+const NOP: u32 = 0xBF80_0000;
+
+fn pkt(opcode: u32, payload: &[u32]) -> Vec<u32> {
+    let mut v = vec![(3 << 30) | (((payload.len() as u32) - 1) << 16) | (opcode << 8)];
+    v.extend_from_slice(payload);
+    v
+}
+
+fn cat(parts: &[Vec<u32>]) -> Vec<u32> {
+    parts.iter().flatten().copied().collect()
+}
+
+/// SET_SH_REG of COMPUTE_PGM_LO and HI naming the program at `addr`.
+fn set_program(addr: u64) -> Vec<u32> {
+    pkt(op::SET_SH_REG, &[REG_PGM_LO, (addr >> 8) as u32, (addr >> 40) as u32 & 0xFF])
+}
+
+fn direct() -> Vec<u32> {
+    pkt(op::DISPATCH_DIRECT, &[4, 1, 1, 1])
+}
+
+/// The compute-queue form: [address lo, address hi, initiator].
+fn indirect_cq() -> Vec<u32> {
+    pkt(op::DISPATCH_INDIRECT, &[BASE as u32, (BASE >> 32) as u32, 1])
+}
+
+/// The graphics-ring form: [offset from the SET_BASE base, initiator].
+fn indirect_gfx() -> Vec<u32> {
+    pkt(op::DISPATCH_INDIRECT, &[0, 1])
+}
+
+#[derive(Default)]
+struct MockRegistry {
+    epoch: AtomicU64,
+    map: Mutex<HashMap<u64, (u64, usize)>>,
+    lookups: AtomicU64,
+}
+
+impl MockRegistry {
+    fn register(&self, addr: u64, number: u64, bytes: usize) {
+        self.map.lock().insert(addr, (number, bytes));
+        self.epoch.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+impl ProgramRegistry for MockRegistry {
+    fn epoch(&self) -> u64 {
+        self.epoch.load(Ordering::SeqCst)
+    }
+
+    fn lookup(&self, addr: u64) -> Lookup {
+        self.lookups.fetch_add(1, Ordering::SeqCst);
+        match self.map.lock().get(&addr) {
+            Some(&(number, size)) => Lookup::Registered { number, size },
+            None => Lookup::Absent,
+        }
+    }
+}
+
+struct Rig {
+    host: Arc<SparseHost>,
+    reg: Arc<MockRegistry>,
+    reader: Reader,
+    next: u64,
+}
+
+impl Rig {
+    fn new() -> Rig {
+        Self::named("gpu-acb0x50", 0x50)
+    }
+
+    fn named(name: &str, queue: u32) -> Rig {
+        let host = Arc::new(SparseHost::new());
+        let reg = Arc::new(MockRegistry::default());
+        let mut reader = Reader::new(name, queue, queue != crate::gpu::GFX, host.clone(), Arc::new(LabelBook::default()));
+        reader.enable_compute(reg.clone());
+        Rig { host, reg, reader, next: BASE + 0x10_0000 }
+    }
+
+    /// Places `words` at a fresh page-aligned address.
+    fn place(&mut self, words: &[u32]) -> u64 {
+        let at = self.next;
+        self.host.put(at, words);
+        self.next += (4 * words.len() as u64 + 0x1FFF) & !0xFFF;
+        at
+    }
+
+    /// Places a program and registers it as the game's shader object.
+    fn program(&mut self, words: &[u32], number: u64) -> u64 {
+        let at = self.place(words);
+        self.reg.register(at, number, 4 * words.len());
+        at
+    }
+
+    fn run(&mut self, stream: &[u32]) {
+        let at = self.place(stream);
+        self.reader.run(at, stream.len() as u32);
+    }
+
+    fn pending(&self) -> &CsCounts {
+        &self.reader.cs.as_ref().unwrap().pending
+    }
+}
+
+// -------------------------------------------------------------------------------------------
+// Part 1: identification and counts
+// -------------------------------------------------------------------------------------------
+
+#[test]
+fn cs_the_hash_is_the_old_cores_registered_content_hash() {
+    // Words after the first s_endpgm are not the program: the hash covers up to the last decoded instruction.
+    let code = [ENDPGM, 0xFFFF_FFFF, 0xFFFF_FFFF];
+    assert_eq!(program_extent(&code), Ok(1));
+    let mut rig = Rig::new();
+    let at = rig.program(&code, 1);
+    let native = rig.reader.cs.as_mut().unwrap().identify(&*rig.host, at).unwrap();
+    // The old core's own hash function over the same extent (a test may call it; the lane's code does not).
+    assert_eq!(native, crate::gpu::shaders::hash_words(&code[..1]));
+    assert_eq!(native, content_hash(&code[..1]));
+    // A different program hashes differently; the same words at another address hash the same.
+    let other = rig.program(&[NOP, ENDPGM], 2);
+    let at2 = rig.program(&code, 3);
+    let cs = rig.reader.cs.as_mut().unwrap();
+    assert_ne!(cs.identify(&*rig.host, other).unwrap(), native);
+    assert_eq!(cs.identify(&*rig.host, at2).unwrap(), native);
+}
+
+#[test]
+fn cs_the_program_address_is_the_registers_lo_shifted_and_hi_low_byte() {
+    let mut r = Regs::new();
+    r.set(Space::Sh, REG_PGM_LO, 0x40_0100);
+    r.set(Space::Sh, REG_PGM_LO + 1, 0x1FF);
+    assert_eq!(program_address(&r), (0x40_0100u64 << 8) | (0xFFu64 << 40));
+}
+
+#[test]
+fn cs_dispatches_are_counted_per_program_direct_and_indirect() {
+    let mut rig = Rig::new();
+    let a = rig.program(&[ENDPGM], 1);
+    let b = rig.program(&[NOP, ENDPGM], 2);
+    let ghost = rig.place(&[ENDPGM]); // never registered
+    rig.run(&cat(&[
+        set_program(a),
+        direct(),
+        direct(),
+        indirect_cq(),
+        indirect_gfx(),
+        set_program(b),
+        direct(),
+        set_program(ghost),
+        direct(),
+        indirect_cq(),
+    ]));
+    let ha = content_hash(&[ENDPGM]);
+    let hb = content_hash(&[NOP, ENDPGM]);
+    let p = rig.pending();
+    assert_eq!(p.of(ha), (2, 2));
+    assert_eq!(p.of(hb), (1, 0));
+    assert_eq!(p.unhashed[refusal::PGM_UNREGISTERED], (1, 1));
+    assert_eq!(p.totals(), (4, 3));
+    // The reader's own counts by form are what they were.
+    let c = rig.reader.counts;
+    assert_eq!((c.dispatches, c.indirect_dispatches), (7, 3));
+}
+
+#[test]
+fn cs_a_short_dispatch_packet_is_counted_under_its_program_and_refused_by_name() {
+    let mut rig = Rig::new();
+    let a = rig.program(&[ENDPGM], 1);
+    rig.run(&cat(&[set_program(a), pkt(op::DISPATCH_DIRECT, &[1, 1])]));
+    assert_eq!(rig.pending().of(content_hash(&[ENDPGM])), (1, 0));
+}
+
+#[test]
+fn cs_a_program_is_hashed_once_per_registration() {
+    let mut rig = Rig::new();
+    let a = rig.program(&[ENDPGM], 1);
+    let stream = cat(&[set_program(a), direct(), direct(), direct(), direct()]);
+    rig.run(&stream);
+    rig.run(&stream);
+    let lookups = rig.reg.lookups.load(Ordering::SeqCst);
+    assert_eq!(rig.reader.cs.as_ref().unwrap().hashed, 1);
+    assert_eq!(lookups, 1, "no registration since: the epoch check alone answers");
+    // Another shader object registered (anywhere): the entry is checked once, its code not read again.
+    rig.reg.register(BASE + 0x7000_0000, 9, 4);
+    rig.run(&stream);
+    assert_eq!(rig.reader.cs.as_ref().unwrap().hashed, 1);
+    assert_eq!(rig.reg.lookups.load(Ordering::SeqCst), 2);
+    // The same address registered again with new code: hashed again, and counted under the new hash.
+    rig.host.put(a, &[NOP, ENDPGM]);
+    rig.reg.register(a, 10, 8);
+    rig.run(&stream);
+    assert_eq!(rig.reader.cs.as_ref().unwrap().hashed, 2);
+    assert_eq!(rig.pending().of(content_hash(&[NOP, ENDPGM])), (4, 0));
+    assert_eq!(rig.pending().of(content_hash(&[ENDPGM])), (12, 0));
+}
+
+#[test]
+fn cs_programs_that_cannot_be_hashed_are_counted_by_name() {
+    let mut rig = Rig::new();
+    let unreadable = rig.place(&[ENDPGM]);
+    rig.reg.register(unreadable, 1, 0); // no code size: nothing to read
+    // An undecodable program: 0xFFFFFFFF is no instruction.
+    let junk = rig.program(&[0xFFFF_FFFF], 2);
+    rig.run(&cat(&[set_program(unreadable), direct(), set_program(junk), direct(), direct()]));
+    let p = rig.pending();
+    assert_eq!(p.unhashed[refusal::PGM_UNREADABLE], (1, 0));
+    assert_eq!(p.unhashed[refusal::PGM_UNDECODABLE], (2, 0));
+    assert!(p.programs.is_empty());
+}
+
+#[test]
+fn cs_a_reader_without_the_book_only_counts_by_form() {
+    // DS_NATIVE_FRAME on but no compute book installed (the offline replay): the walk is what it was.
+    let host = Arc::new(SparseHost::new());
+    let mut reader = Reader::new("gpu-gfx", crate::gpu::GFX, false, host.clone(), Arc::new(LabelBook::default()));
+    let words = cat(&[direct(), indirect_cq(), indirect_gfx()]);
+    host.put(BASE, &words);
+    reader.run(BASE, words.len() as u32);
+    assert!(reader.cs.is_none());
+    assert_eq!((reader.counts.dispatches, reader.counts.indirect_dispatches), (3, 2));
+}
+
+#[test]
+fn cs_rows_mark_the_seven_readback_programs_and_the_unregistered_ones() {
+    let mut c = CsCounts::default();
+    c.note(Ok(READBACK[0].1), false);
+    c.note(Ok(READBACK[0].1), false);
+    c.note(Ok(READBACK[1].1), true);
+    c.note(Ok(0xABCD), false);
+    c.note(Ok(0xABCD), true);
+    c.note(Ok(0x1234), false);
+    c.note(Err(refusal::PGM_UNREGISTERED), true);
+    c.note(Err(refusal::PGM_UNREADABLE), false);
+    let rows = c.rows();
+    assert_eq!(rows[0], "NFRAME CS total decoded=8 direct=5 indirect=3 programs=4 unhashed=2 recorded=0 refused=0");
+    assert_eq!(rows[1], "NFRAME CS program=6825ea61efbc0222 readback=P1 direct=2 indirect=0");
+    assert_eq!(rows[2], "NFRAME CS program=4c2d416528595ddd readback=P2 direct=0 indirect=1");
+    for (i, (mark, hash, _)) in READBACK.iter().enumerate() {
+        assert_eq!(rows[1 + i], format!("NFRAME CS program={hash:016x} readback={mark} direct={} indirect={}", c.of(*hash).0, c.of(*hash).1));
+    }
+    assert_eq!(rows[8], "NFRAME CS program=cs_pgm_unregistered readback=- direct=0 indirect=1");
+    assert_eq!(rows[9], "NFRAME CS program=cs_pgm_unreadable readback=- direct=1 indirect=0");
+    // Other programs: most dispatches first.
+    assert_eq!(rows[10], "NFRAME CS program=000000000000abcd readback=- direct=1 indirect=1");
+    assert_eq!(rows[11], "NFRAME CS program=0000000000001234 readback=- direct=1 indirect=0");
+    assert_eq!(rows.len(), 12);
+    // Every one of the seven names appears once, in P order.
+    let marks: Vec<&str> = rows[1..8].iter().map(|r| r.split("readback=").nth(1).unwrap().split(' ').next().unwrap()).collect();
+    assert_eq!(marks, ["P1", "P2", "P3", "P4", "P5", "P6", "P7"]);
+    // Nothing counted: no rows (the old rows stay as they were).
+    assert!(CsCounts::default().rows().is_empty());
+}
+
+#[test]
+fn cs_rows_reach_the_window_report_cumulatively_over_all_queues() {
+    let _turn = REGISTRY_TURN.lock();
+    super::reset_registry();
+    let mut gfx = Rig::named("gpu-gfx", crate::gpu::GFX);
+    let mut acb = Rig::new();
+    let ga = gfx.program(&[ENDPGM], 1);
+    let aa = acb.program(&[ENDPGM], 1);
+    let sub = |rig: &mut Rig, words: &[u32]| {
+        let at = rig.place(words);
+        rig.reader.run_submission(&[(at, words.len() as u32)]);
+    };
+    let armed = Some((5, "A", 2));
+    // Dispatches before the window count too (the list is the whole boot's).
+    sub(&mut gfx, &cat(&[set_program(ga), direct()]));
+    let _ = super::window_rows(&mut gfx.reader, false, 0, None);
+    assert!(super::window_rows(&mut gfx.reader, true, 5, armed).0.is_empty());
+    sub(&mut acb, &cat(&[set_program(aa), direct(), indirect_cq()]));
+    assert!(super::window_rows(&mut acb.reader, false, 5, armed).0.is_empty());
+    let flip = || cat(&[direct(), pkt(op::NOP, &[crate::hle::libs::agc_cmd::DS_MAGIC, crate::hle::libs::agc_cmd::pop::FLIP, 1, 0, 0, 0, 0])]);
+    let mut rows = Vec::new();
+    for _ in 0..2 {
+        sub(&mut gfx, &flip());
+        rows = super::window_rows(&mut gfx.reader, false, 5, armed).0;
+    }
+    let h = content_hash(&[ENDPGM]);
+    let cs: Vec<&String> = rows.iter().filter(|r| r.starts_with("NFRAME CS ")).collect();
+    // gfx: 1 before + 2 in the window = 3 direct; acb: 1 direct + 1 indirect (4 direct, 1 indirect).
+    assert_eq!(cs[0], "NFRAME CS total decoded=5 direct=4 indirect=1 programs=1 unhashed=0 recorded=0 refused=0", "{rows:?}");
+    assert!(cs.iter().any(|r| **r == format!("NFRAME CS program={h:016x} readback=- direct=4 indirect=1")), "{cs:?}");
+    assert!(rows.last().unwrap().starts_with("NFRAME WINDOW"));
+    // The CS rows sit between the SKIP rows and the WINDOW row.
+    let first_cs = rows.iter().position(|r| r.starts_with("NFRAME CS ")).unwrap();
+    assert!(rows[..first_cs].iter().all(|r| r.starts_with("NFRAME READ") || r.starts_with("NFRAME SKIP")));
+    super::reset_registry();
+}
+
+// -------------------------------------------------------------------------------------------
+// Part 2: the consumer
+// -------------------------------------------------------------------------------------------
+
+const LOCAL: [u32; 3] = [64, 1, 1];
+const RSRC2: u32 = (2 << 1) | (1 << 7);
+
+struct OneStore(Option<CsProgram>);
+
+impl ComputeStore for OneStore {
+    fn compute(&self, _id: &ComputeId) -> Result<CsProgram, &'static str> {
+        self.0.clone().ok_or(refusal::STORE_MISS)
+    }
+}
+
+fn program(bindings: Vec<CsBinding>) -> CsProgram {
+    CsProgram {
+        object: ComputeObject {
+            shader: Default::default(),
+            set_layout: Default::default(),
+            pipeline_layout: Default::default(),
+            push: true,
+            sgpr_pc: false,
+            local_size: LOCAL,
+        },
+        bindings,
+        rsrc2: RSRC2,
+    }
+}
+
+#[derive(Default)]
+struct MemLog {
+    settle: Option<Settle>,
+    args: [u32; 3],
+    reads: Vec<GuestRange>,
+    writes: Vec<(u32, Tick, GuestRange)>,
+}
+
+struct MockMem(Arc<Mutex<MemLog>>);
+
+impl GuestMem for MockMem {
+    fn read(&mut self, r: GuestRange, out: &mut [u8]) -> Result<Gen, &'static str> {
+        let mut g = self.0.lock();
+        g.reads.push(r);
+        for (i, w) in g.args.iter().enumerate() {
+            out[4 * i..4 * i + 4].copy_from_slice(&w.to_le_bytes());
+        }
+        Ok(Gen(1))
+    }
+
+    fn settled(&self, _r: GuestRange) -> Settle {
+        self.0.lock().settle.unwrap_or(Settle::Unknown(refusal::CPU_WRITE_UNKNOWN))
+    }
+
+    fn gpu_write(&mut self, q: u32, tick: Tick, r: GuestRange) {
+        self.0.lock().writes.push((q, tick, r));
+    }
+}
+
+struct MockCompletion(u64);
+
+impl Completion for MockCompletion {
+    fn complete_through(&self, _q: u32) -> u64 {
+        self.0
+    }
+}
+
+/// Resolves every resource to a buffer or image of its own index, with a guest range for buffers.
+struct Resolves;
+
+impl ResourceResolver for Resolves {
+    fn resolve(&mut self, _at: &At, _regs: &Regs, _program: &CsProgram, b: &CsBinding) -> Result<Resolved, &'static str> {
+        Ok(Resolved { res: b.res, kind: b.kind, handle: 100 + b.res as u64, offset: 0, size: 64, range: (b.kind == BindKind::Buffer).then_some(GuestRange { base: 0x1000 * (1 + b.res as u64), len: 64 }) })
+    }
+}
+
+type Recorded = Arc<Mutex<Vec<([u32; 3], [u32; 3], Vec<u32>, usize, bool)>>>;
+
+struct Records(Recorded, Result<Tick, &'static str>);
+
+impl DispatchRecorder for Records {
+    fn record(&mut self, r: &Recording<'_>) -> Result<Tick, &'static str> {
+        self.0.lock().push((r.groups, r.start, r.user_data.to_vec(), r.bindings.len(), r.id.spec.wave64));
+        self.1
+    }
+}
+
+struct Parts {
+    consumer: ComputeConsumer,
+    mem: Arc<Mutex<MemLog>>,
+    recorded: Recorded,
+}
+
+fn consumer(store: Option<CsProgram>, resolver: Box<dyn ResourceResolver>, completes: u64) -> Parts {
+    let mem = Arc::new(Mutex::new(MemLog::default()));
+    let recorded: Recorded = Default::default();
+    let consumer = ComputeConsumer {
+        store: Arc::new(OneStore(store)),
+        mem: Box::new(MockMem(mem.clone())),
+        completion: Arc::new(MockCompletion(completes)),
+        resolver,
+        recorder: Box::new(Records(recorded.clone(), Ok(Tick(7)))),
+    };
+    Parts { consumer, mem, recorded }
+}
+
+fn regs() -> Regs {
+    let mut r = Regs::new();
+    for k in 0..3 {
+        r.set(Space::Sh, REG_NUM_THREAD_X + k, LOCAL[k as usize]);
+    }
+    r.set(Space::Sh, REG_RSRC2, RSRC2);
+    r.set(Space::Sh, REG_USER_DATA, 0xAAAA);
+    r.set(Space::Sh, REG_USER_DATA + 1, 0xBBBB);
+    r.set(Space::Sh, REG_USER_DATA + 2, 0xCCCC);
+    r
+}
+
+fn at() -> At {
+    At { queue: 0x50, submit: 3, packet: BASE, seq: 9 }
+}
+
+fn direct_packet(groups: [u32; 3], initiator: u32) -> DispatchPacket {
+    DispatchPacket { groups: Some(groups), indirect: None, initiator, predicated: false }
+}
+
+fn indirect_packet() -> DispatchPacket {
+    DispatchPacket { groups: None, indirect: Some(GuestRange { base: BASE, len: 12 }), initiator: 0, predicated: false }
+}
+
+const PROG: u64 = 0xABCD_EF01;
+
+fn buffer(res: u32, writes: bool) -> CsBinding {
+    CsBinding { res, kind: BindKind::Buffer, writes }
+}
+
+#[test]
+fn cs_consumer_refuses_store_miss_while_the_store_has_no_compute() {
+    let mut c = consumer(None, Box::new(Unresolved), 0);
+    assert_eq!(c.consumer.dispatch(&at(), &direct_packet([1, 1, 1], 0), PROG, &regs()), Verdict::Skip(refusal::STORE_MISS));
+    // The default store is the one that has no compute form.
+    assert_eq!(NoComputeStore.compute(&ComputeId { cs: std::num::NonZeroU64::new(PROG).unwrap(), spec: ComputeSpec { wave64: true } }).unwrap_err(), refusal::STORE_MISS);
+    assert!(c.recorded.lock().is_empty());
+}
+
+#[test]
+fn cs_consumer_refuses_buffers_until_lane_m_lands() {
+    let mut c = consumer(Some(program(vec![buffer(0, false), buffer(1, true)])), Box::new(Unresolved), 0);
+    assert_eq!(c.consumer.dispatch(&at(), &direct_packet([1, 1, 1], 0), PROG, &regs()), Verdict::Skip(refusal::BUFFER_UNRESOLVED));
+    let img = CsBinding { res: 0, kind: BindKind::Image, writes: false };
+    let smp = CsBinding { res: 1, kind: BindKind::Sampler, writes: false };
+    let mut c = consumer(Some(program(vec![img])), Box::new(Unresolved), 0);
+    assert_eq!(c.consumer.dispatch(&at(), &direct_packet([1, 1, 1], 0), PROG, &regs()), Verdict::Skip(refusal::IMAGE_UNRESOLVED));
+    let mut c = consumer(Some(program(vec![smp])), Box::new(Unresolved), 0);
+    assert_eq!(c.consumer.dispatch(&at(), &direct_packet([1, 1, 1], 0), PROG, &regs()), Verdict::Skip(refusal::SAMPLER_UNRESOLVED));
+}
+
+#[test]
+fn cs_the_hiz_image_refuses_before_any_buffer_for_p2_to_p5_only() {
+    let hiz = CsBinding { res: HIZ_RESOURCE, kind: BindKind::Image, writes: false };
+    let bindings = vec![buffer(0, false), hiz];
+    for (mark, hash, _) in READBACK {
+        let mut c = consumer(Some(program(bindings.clone())), Box::new(Unresolved), 0);
+        let v = c.consumer.dispatch(&at(), &direct_packet([1, 1, 1], 0), hash, &regs());
+        let want = if HIZ_PROGRAMS.contains(&mark) { refusal::HIZ_SOURCE_UNPROVEN } else { refusal::BUFFER_UNRESOLVED };
+        assert_eq!(v, Verdict::Skip(want), "{mark}");
+    }
+    // Even a resolver that could bind it does not: the pyramid has no proven writer.
+    let mut c = consumer(Some(program(bindings.clone())), Box::new(Resolves), 0);
+    assert_eq!(c.consumer.dispatch(&at(), &direct_packet([1, 1, 1], 0), READBACK[1].1, &regs()), Verdict::Skip(refusal::HIZ_SOURCE_UNPROVEN));
+    // A program that is not a readback program with an image at 4 is not touched by the rule.
+    let mut c = consumer(Some(program(bindings)), Box::new(Resolves), 0);
+    assert_eq!(c.consumer.dispatch(&at(), &direct_packet([1, 1, 1], 0), PROG, &regs()), Verdict::Done);
+}
+
+#[test]
+fn cs_unknown_initiator_bits_and_registers_that_differ_from_the_header_refuse_by_name() {
+    let mut c = consumer(Some(program(vec![])), Box::new(Resolves), 0);
+    let bits = (1 << 3) | (1 << 9);
+    assert_eq!(c.consumer.dispatch(&at(), &direct_packet([1, 1, 1], bits | INITIATOR_W32), PROG, &regs()), Verdict::SkipDetail(refusal::INITIATOR_BITS_UNKNOWN, bits));
+    // NUM_THREAD high half set: partial groups.
+    let mut r = regs();
+    r.set(Space::Sh, REG_NUM_THREAD_X + 1, 0x0001_0001);
+    assert_eq!(c.consumer.dispatch(&at(), &direct_packet([1, 1, 1], 0), PROG, &r), Verdict::Skip(refusal::PARTIAL_GROUP));
+    // The live thread count or RSRC2 differs from the object's.
+    let mut r = regs();
+    r.set(Space::Sh, REG_NUM_THREAD_X, 32);
+    assert_eq!(c.consumer.dispatch(&at(), &direct_packet([1, 1, 1], 0), PROG, &r), Verdict::Skip(refusal::REGS_DIFFER_HEADER));
+    let mut r = regs();
+    r.set(Space::Sh, REG_RSRC2, RSRC2 | 1 << 20);
+    assert_eq!(c.consumer.dispatch(&at(), &direct_packet([1, 1, 1], 0), PROG, &r), Verdict::Skip(refusal::REGS_DIFFER_HEADER));
+    // A header asking for more than 16 user dwords.
+    let mut p = program(vec![]);
+    p.rsrc2 = 17 << 1;
+    let mut c = consumer(Some(p), Box::new(Resolves), 0);
+    let mut r = regs();
+    r.set(Space::Sh, REG_RSRC2, 17 << 1);
+    assert_eq!(c.consumer.dispatch(&at(), &direct_packet([1, 1, 1], 0), PROG, &r), Verdict::Skip(refusal::USER_SGPR_OVER_16));
+    // A predicated dispatch is not run.
+    let mut c = consumer(Some(program(vec![])), Box::new(Resolves), 0);
+    let mut d = direct_packet([1, 1, 1], 0);
+    d.predicated = true;
+    assert_eq!(c.consumer.dispatch(&at(), &d, PROG, &regs()), Verdict::Skip(refusal::PREDICATION_UNPROVEN));
+    assert!(c.recorded.lock().is_empty());
+}
+
+#[test]
+fn cs_a_direct_dispatch_is_recorded_with_its_user_data_start_and_wave_size() {
+    let mut c = consumer(Some(program(vec![buffer(0, false), buffer(1, true)])), Box::new(Resolves), 0);
+    let mut r = regs();
+    r.set(Space::Sh, REG_START_X + 1, 5);
+    assert_eq!(c.consumer.dispatch(&at(), &direct_packet([3, 2, 1], 0), PROG, &r), Verdict::Done);
+    assert_eq!(c.consumer.dispatch(&at(), &direct_packet([3, 2, 1], INITIATOR_W32), PROG, &r), Verdict::Done);
+    let rec = c.recorded.lock();
+    // RSRC2 says 2 user dwords.
+    assert_eq!(rec[0], ([3, 2, 1], [0, 5, 0], vec![0xAAAA, 0xBBBB], 2, true));
+    assert!(!rec[1].4, "CS_W32_EN set: not wave64");
+    // The write is declared to the memory contract at the tick the recorder returned: only for the buffer it stores to.
+    let mem = c.mem.lock();
+    let w = &mem.writes;
+    assert_eq!(w.len(), 2);
+    assert_eq!(w[0], (0x50, Tick(7), GuestRange { base: 0x2000, len: 64 }));
+}
+
+#[test]
+fn cs_use_thread_dimensions_converts_threads_to_groups_and_zero_groups_record_nothing() {
+    let mut c = consumer(Some(program(vec![])), Box::new(Resolves), 0);
+    assert_eq!(c.consumer.dispatch(&at(), &direct_packet([129, 3, 1], INITIATOR_USE_THREAD_DIMENSIONS), PROG, &regs()), Verdict::Done);
+    assert_eq!(c.recorded.lock()[0].0, [3, 3, 1], "ceil(129 / 64), ceil(3 / 1), ceil(1 / 1)");
+    assert_eq!(c.consumer.dispatch(&at(), &direct_packet([0, 1, 1], 0), PROG, &regs()), Verdict::Done);
+    assert_eq!(c.recorded.lock().len(), 1, "a dispatch of zero groups is a no-op");
+}
+
+#[test]
+fn cs_indirect_arguments_the_gpu_writes_are_read_only_when_their_writer_is_complete() {
+    // Writer not complete: refused, nothing read.
+    let mut c = consumer(Some(program(vec![])), Box::new(Resolves), 4);
+    c.mem.lock().settle = Some(Settle::Pending { q: 0x50, tick: Tick(5) });
+    assert_eq!(c.consumer.dispatch(&at(), &indirect_packet(), PROG, &regs()), Verdict::Skip(refusal::DESC_BLOCK_GPU_WRITTEN));
+    assert!(c.mem.lock().reads.is_empty());
+    // Complete through its tick: read, and the groups are the arguments.
+    let mut c = consumer(Some(program(vec![])), Box::new(Resolves), 5);
+    {
+        let mut m = c.mem.lock();
+        m.settle = Some(Settle::Pending { q: 0x50, tick: Tick(5) });
+        m.args = [7, 8, 9];
+    }
+    assert_eq!(c.consumer.dispatch(&at(), &indirect_packet(), PROG, &regs()), Verdict::Done);
+    assert_eq!(c.recorded.lock()[0].0, [7, 8, 9]);
+    assert_eq!(c.mem.lock().reads, vec![GuestRange { base: BASE, len: 12 }]);
+    // Proven (no GPU writer): read.
+    let mut c = consumer(Some(program(vec![])), Box::new(Resolves), 0);
+    {
+        let mut m = c.mem.lock();
+        m.settle = Some(Settle::Proven(Gen(2)));
+        m.args = [1, 1, 2];
+    }
+    assert_eq!(c.consumer.dispatch(&at(), &indirect_packet(), PROG, &regs()), Verdict::Done);
+    // Unknown (no lane M yet): refused by the name the memory contract gives.
+    let mut c = consumer(Some(program(vec![])), Box::new(Resolves), 0);
+    assert_eq!(c.consumer.dispatch(&at(), &indirect_packet(), PROG, &regs()), Verdict::Skip(refusal::CPU_WRITE_UNKNOWN));
+    let mut c = consumer(Some(program(vec![])), Box::new(Resolves), 0);
+    c.mem.lock().settle = Some(Settle::Unknown("guest_fault"));
+    assert_eq!(c.consumer.dispatch(&at(), &indirect_packet(), PROG, &regs()), Verdict::Skip("guest_fault"));
+}
+
+#[test]
+fn cs_a_recorder_refusal_is_the_dispatchs_refusal_and_declares_no_write() {
+    let mut c = consumer(Some(program(vec![buffer(0, true)])), Box::new(Resolves), 0);
+    c.consumer.recorder = Box::new(Records(c.recorded.clone(), Err("queue_not_recording")));
+    assert_eq!(c.consumer.dispatch(&at(), &direct_packet([1, 1, 1], 0), PROG, &regs()), Verdict::Skip("queue_not_recording"));
+    assert!(c.mem.lock().writes.is_empty());
+}
+
+#[test]
+fn cs_the_book_offers_identified_dispatches_to_the_consumer_and_counts_its_verdicts() {
+    let mut rig = Rig::new();
+    let a = rig.program(&[ENDPGM], 1);
+    let ghost = rig.place(&[ENDPGM]);
+    // The default consumer: no compute store, no memory, nothing resolves.
+    let c = consumer(None, Box::new(Unresolved), 0);
+    rig.reader.cs.as_mut().unwrap().sink = Some(Box::new(c.consumer));
+    rig.run(&cat(&[set_program(a), direct(), direct(), indirect_cq(), pkt(op::DISPATCH_DIRECT, &[1, 1]), set_program(ghost), direct()]));
+    let p = rig.pending();
+    assert_eq!(p.recorded, 0);
+    assert_eq!(p.refused[&(refusal::STORE_MISS, NO_DETAIL)], 3);
+    assert_eq!(p.refused[&(refusal::PGM_UNREGISTERED, NO_DETAIL)], 1);
+    assert_eq!(p.refused[&(refusal::PACKET_SHORT, NO_DETAIL)], 1);
+    // Decoded = recorded + refused, and the rows say so.
+    let rows = p.rows();
+    assert!(rows[0].contains("decoded=5 ") && rows[0].contains("recorded=0 refused=5"), "{}", rows[0]);
+    assert!(rows.contains(&"NFRAME SKIP class=dispatch by=compute name=store_miss count=3".to_string()), "{rows:?}");
+}
+
+// -------------------------------------------------------------------------------------------
+// Strict, and the old behaviour
+// -------------------------------------------------------------------------------------------
+
+#[test]
+fn cs_no_old_core_function_runs_in_the_lane() {
+    // The lane's code (comments and the test file excluded) names no old-core module.
+    let code: String = include_str!("compute.rs").lines().filter(|l| !l.trim_start().starts_with("//")).collect::<Vec<_>>().join("\n");
+    for needle in ["cp::", "exec::", "gpu::exec", "shaders::", "precompile", "gfx_key", "pcache", "native_pass", "fe2", "core2::", "program_hash", "program_local", "guest_readable"] {
+        assert!(!code.contains(needle), "compute.rs uses {needle}");
+    }
+    // The only outside reads are the HLE shader registry and the host's memory.
+    assert!(code.contains("hle::libs::agc::shader_registrations"));
+    // The reader's compute path calls only this lane.
+    let reader: String = include_str!("reader.rs").lines().filter(|l| !l.trim_start().starts_with("//")).collect::<Vec<_>>().join("\n");
+    for needle in ["shaders::", "precompile", "gfx_key", "exec::"] {
+        assert!(!reader.contains(needle), "reader.rs uses {needle}");
+    }
+}
+
+#[test]
+fn cs_the_selector_off_path_keeps_the_old_core_untouched() {
+    // Unset, nothing here runs: the compute book is installed only by the native worker.
+    assert!(!super::enabled_by(None));
+    let m = include_str!("mod.rs");
+    assert_eq!(m.matches("compute::ComputeBook::live()").count(), 1);
+    let worker = &m[m.find("pub(super) fn worker(").unwrap()..];
+    assert!(worker.contains("compute::ComputeBook::live()"));
+    // gpu/mod.rs gained nothing for this lane (its three selector lines are checked beside the reader).
+    assert_eq!(include_str!("../mod.rs").lines().filter(|l| l.contains("native_frame::")).count(), 3);
+    assert!(!include_str!("../mod.rs").contains("native_frame::compute"));
+}
+
+#[test]
+fn cs_the_seven_readback_programs_hash_to_their_names_from_a_kept_code_file() {
+    // `DS_CS_CODE_FILE`: the old store's code file (records of [hash u64, words u32, words...]). Unset: skipped.
+    let Some(path) = std::env::var_os("DS_CS_CODE_FILE") else { return };
+    let b = std::fs::read(path).expect("the code file");
+    let mut seen = std::collections::HashSet::new();
+    let mut at = 0;
+    while at + 12 <= b.len() {
+        let h = u64::from_le_bytes(b[at..at + 8].try_into().unwrap());
+        let n = u32::from_le_bytes(b[at + 8..at + 12].try_into().unwrap()) as usize;
+        let end = at + 12 + 4 * n;
+        if end > b.len() {
+            at += 4;
+            continue;
+        }
+        if let Some(mark) = readback_mark(h) {
+            let words: Vec<u32> = b[at + 12..end].chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+            // The kept words are the program's extent: the native extent and hash give the registered hash back.
+            assert_eq!(program_extent(&words), Ok(words.len()), "{mark}");
+            assert_eq!(content_hash(&words), h, "{mark}");
+            seen.insert(mark);
+        }
+        at = end;
+    }
+    assert_eq!(seen.len(), 7, "{seen:?}");
+}

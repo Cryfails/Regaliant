@@ -21,6 +21,7 @@
 
 pub(crate) mod detile;
 pub mod census;
+pub mod compute;
 pub mod effects;
 pub mod file_host;
 pub(crate) mod offscreen;
@@ -31,6 +32,7 @@ pub(crate) mod present;
 pub mod save;
 pub mod savefmt;
 pub mod storecap;
+pub mod submit;
 pub mod trace;
 pub(crate) mod worker;
 
@@ -309,6 +311,8 @@ pub struct QueueWindow {
     pub queue: String,
     pub counts: Counts,
     pub skips: Skips,
+    /// Dispatch counts by program, cumulative since the readers started.
+    pub cs: compute::CsCounts,
 }
 
 /// What a window closed with.
@@ -335,6 +339,8 @@ pub struct WindowEnd {
 ///
 /// `NFRAME SKIP name=<refusal> count=` (one row per name, CUMULATIVE since the readers started, all
 /// queues added), `NFRAME STOP name=<name> queue=<queue>` (only an unreadable stream),
+/// `NFRAME CS ...` and `NFRAME SKIP class=dispatch ...` (dispatch counts by program, CUMULATIVE like SKIP,
+/// all queues added; see `compute::CsCounts::rows`; none when no dispatch was counted),
 /// `NFRAME WINDOW flips= unknown_ops=` (exactly one, at window close; `unknown_ops` is cumulative, the
 /// sum of the `unknown_op_*` and `unknown_private_op_*` SKIP counts) then the appended
 /// `skips= stops= label= epoch= intervals=`. The READ counts are WINDOW totals.
@@ -347,6 +353,7 @@ pub fn render_rows(end: &WindowEnd) -> Vec<String> {
     queues.sort_by_key(|q| (q.queue != "gfx", q.queue.clone()));
     let mut skips: BTreeMap<String, u64> = BTreeMap::new();
     let mut unknown_ops = 0;
+    let mut cs = compute::CsCounts::default();
     for q in &queues {
         let c = &q.counts;
         let busy = c.busy_ns as f64 / 1e6;
@@ -359,11 +366,13 @@ pub fn render_rows(end: &WindowEnd) -> Vec<String> {
             c.events, c.display_waits,
         ));
         q.skips.add_into(&mut skips);
+        cs.add(&q.cs);
         unknown_ops += q.skips.unknown_ops();
     }
     for (n, c) in &skips {
         rows.push(format!("NFRAME SKIP name={n} count={c}"));
     }
+    rows.extend(cs.rows());
     for (queue, n) in &end.stops {
         rows.push(format!("NFRAME STOP name={n} queue={queue}"));
     }
@@ -383,6 +392,8 @@ struct Slot {
     name: String,
     counts: Counts,
     skips: Skips,
+    /// Dispatch counts by program, cumulative (the reader publishes what it counted since the last step).
+    cs: compute::CsCounts,
 }
 
 struct OpenWindow {
@@ -391,6 +402,8 @@ struct OpenWindow {
     intervals: usize,
     base: Vec<Slot>,
     stops: Vec<(String, String)>,
+    /// Lane S's counters when the window opened (empty when S is not running).
+    spine_base: Vec<submit::rows::QueueSnapshot>,
 }
 
 #[derive(Default)]
@@ -445,6 +458,7 @@ fn window_step(reader: &mut Reader, begin: bool) {
 fn window_rows(reader: &mut Reader, begin: bool, armed: u64, info: Option<(u64, &'static str, usize)>) -> (Vec<String>, Vec<String>) {
     let mut stop_rows = Vec::new();
     let mut ended: Option<WindowEnd> = None;
+    let mut spine_base = Vec::new();
     {
         let mut g = REGISTRY.lock();
         let reg = &mut *g;
@@ -452,6 +466,9 @@ fn window_rows(reader: &mut Reader, begin: bool, armed: u64, info: Option<(u64, 
             let s = slot_of(&mut reg.slots, short(&reader.name));
             s.counts = reader.counts;
             s.skips = reader.skips.clone();
+            if let Some(cs) = reader.cs.as_mut() {
+                s.cs.add(&cs.take_pending());
+            }
         }
         for stop in reader.stops.drain(..) {
             let q = short(&reader.name).to_string();
@@ -465,7 +482,7 @@ fn window_rows(reader: &mut Reader, begin: bool, armed: u64, info: Option<(u64, 
             if let Some((epoch, label, intervals)) = info {
                 let base = reg.slots.clone();
                 trace::arm(true);
-                reg.window = Some(OpenWindow { epoch, label, intervals, base, stops: Vec::new() });
+                reg.window = Some(OpenWindow { epoch, label, intervals, base, stops: Vec::new(), spine_base: submit::snapshot().unwrap_or_default() });
             }
         }
         let close = reg.window.as_ref().is_some_and(|w| {
@@ -473,14 +490,26 @@ fn window_rows(reader: &mut Reader, begin: bool, armed: u64, info: Option<(u64, 
             !w.stops.is_empty() || armed != w.epoch || (!begin && window_flips(&reg.slots, &w.base) >= w.intervals as u64)
         });
         if close {
-            if let Some(w) = reg.window.take() {
+            if let Some(mut w) = reg.window.take() {
                 reg.reported = w.epoch;
                 trace::arm(false);
+                spine_base = std::mem::take(&mut w.spine_base);
                 ended = Some(close_window(&reg.slots, w));
             }
         }
     }
-    (ended.map(|end| render_rows(&end)).unwrap_or_default(), stop_rows)
+    let rows = ended.map(|end| {
+        let flips = end.flips;
+        let mut rows = render_rows(&end);
+        // Lane S's rows (SUBMIT, LABEL, COMPLETE, WAIT per queue) go before the closing WINDOW row.
+        if let Some(now) = submit::snapshot() {
+            let closing = rows.pop();
+            rows.extend(submit::rows::render(&spine_base, &now, flips));
+            rows.extend(closing);
+        }
+        rows
+    });
+    (rows.unwrap_or_default(), stop_rows)
 }
 
 fn armed_window_info(armed_epoch: u64) -> Option<(u64, &'static str, usize)> {
@@ -504,6 +533,7 @@ fn close_window(slots: &[Slot], w: OpenWindow) -> WindowEnd {
                 counts: s.counts.since(&b.map(|b| b.counts).unwrap_or_default()),
                 // Cumulative since the reader started: the counted list is the whole boot's.
                 skips: s.skips.clone(),
+                cs: s.cs.clone(),
             }
         })
         .collect();
@@ -525,7 +555,7 @@ pub fn status_rows() -> Vec<String> {
             epoch: 0,
             intervals: 0,
             flips,
-            queues: g.slots.iter().map(|s| QueueWindow { queue: s.name.clone(), counts: s.counts, skips: s.skips.clone() }).collect(),
+            queues: g.slots.iter().map(|s| QueueWindow { queue: s.name.clone(), counts: s.counts, skips: s.skips.clone(), cs: s.cs.clone() }).collect(),
             stops: g.stops.clone(),
         };
         render_rows(&end)
@@ -608,6 +638,13 @@ pub(super) fn worker(q: &'static super::Queue, name: &str) {
     let mut reader = Reader::new(name, q.id, q.id != super::GFX, Arc::new(LiveHost::new()), LABELS.get_or_init(Default::default).clone());
     reader.wait_flag = Some(&q.cp_waiting);
     reader.trace = trace::global();
+    // Lane S: this queue's labels, interrupts and waits go through its native timeline. This worker only runs when
+    // `native_frame::selected()` is on (the one switch), so with it off the spine is never built.
+    match submit::global() {
+        Ok(spine) => reader.attach_spine(spine),
+        Err(n) => reader.spine_error = Some(n),
+    }
+    reader.cs = Some(compute::ComputeBook::live());
     loop {
         super::prio::apply();
         let batch = {
@@ -634,3 +671,5 @@ pub(super) fn worker(q: &'static super::Queue, name: &str) {
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod compute_tests;

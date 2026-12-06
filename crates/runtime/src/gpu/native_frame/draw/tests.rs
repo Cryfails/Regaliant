@@ -5,10 +5,10 @@ use super::*;
 use crate::gpu::desc::{Tsharp, Vsharp};
 use crate::gpu::native_frame::compute::{ComputeId, ComputeStore, CsBinding, CsProgram, NoComputeStore, refusal as cs_refusal};
 use crate::gpu::native_frame::issue::seam::fakes::{HoleList, OneRun};
-use crate::gpu::native_frame::issue::seam::{self, HoleSink, Io, Recorder, ShaderStore, hole};
+use crate::gpu::native_frame::issue::seam::{self, HoleSink, Io, Recorder, ShaderStore, Unrun, hole};
 use crate::gpu::native_frame::regs::Space;
 use ash::vk::Handle;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -23,11 +23,13 @@ struct FakeDev {
     log: Log,
     uploads: Rc<RefCell<Vec<Vec<u32>>>>,
     storage_align: u64,
+    /// (the multi-draw limit, drawIndirectFirstInstance) the device reports.
+    indirect: Rc<Cell<(u32, bool)>>,
 }
 
 impl DrawDevice for FakeDev {
     fn caps(&self) -> Capabilities {
-        Capabilities { depth_clamp: true, depth_clip: true, depth_bounds: true, depth_bias_clamp: true, ..Default::default() }
+        Capabilities { depth_clamp: true, depth_clip: true, depth_bounds: true, depth_bias_clamp: true, max_indirect_count: self.indirect.get().0, draw_indirect_first_instance: self.indirect.get().1, ..Default::default() }
     }
     fn min_storage_alignment(&self) -> u64 {
         self.storage_align
@@ -62,15 +64,27 @@ impl DrawDevice for FakeDev {
     fn draw(&mut self, cb: vk::CommandBuffer, vertices: u32) {
         self.log.borrow_mut().push(format!("draw cb{} {vertices}", cb.as_raw()));
     }
+    fn bind_index(&mut self, cb: vk::CommandBuffer, buffer: vk::Buffer, offset: u64, ty: vk::IndexType) {
+        self.log.borrow_mut().push(format!("bind_index cb{} {} {offset:#x} {ty:?}", cb.as_raw(), buffer.as_raw()));
+    }
+    fn draw_indexed(&mut self, cb: vk::CommandBuffer, count: u32) {
+        self.log.borrow_mut().push(format!("draw_indexed cb{} {count}", cb.as_raw()));
+    }
+    fn draw_indexed_indirect(&mut self, cb: vk::CommandBuffer, buffer: vk::Buffer, offset: u64, count: u32, stride: u32) {
+        self.log.borrow_mut().push(format!("draw_indexed_indirect cb{} {} {offset:#x} {count} {stride}", cb.as_raw(), buffer.as_raw()));
+    }
+    fn draw_indirect(&mut self, cb: vk::CommandBuffer, buffer: vk::Buffer, offset: u64, count: u32, stride: u32) {
+        self.log.borrow_mut().push(format!("draw_indirect cb{} {} {offset:#x} {count} {stride}", cb.as_raw(), buffer.as_raw()));
+    }
 }
 
 /// Stages scripted by the test.
-struct FakeStages(Rc<RefCell<Option<Result<(StageIo, Option<StageIo>), &'static str>>>>);
+struct FakeStages(Rc<RefCell<Option<Result<(StageIo, Option<StageIo>), &'static str>>>>, Rc<Cell<Instance>>);
 
 impl Stages for FakeStages {
     fn prepare(&mut self, _regs: &Regs) -> Result<StagePair, &'static str> {
         match self.0.borrow().clone().expect("a stage script") {
-            Ok((vertex, pixel)) => Ok(StagePair { vertex, pixel }),
+            Ok((vertex, pixel)) => Ok(StagePair { vertex, pixel, instance: self.1.get() }),
             Err(e) => Err(e),
         }
     }
@@ -80,6 +94,8 @@ impl Stages for FakeStages {
 struct Rec {
     cb: Rc<RefCell<u64>>,
     log: Log,
+    /// What `would_barrier` answers.
+    barrier: Rc<Cell<bool>>,
 }
 
 impl Recorder for Rec {
@@ -88,6 +104,9 @@ impl Recorder for Rec {
     }
     fn buffer_use(&mut self, b: BufRef, u: Use) {
         self.log.borrow_mut().push(format!("use buffer {:#x}+{:#x} {u:?}", b.offset, b.len));
+    }
+    fn would_barrier(&self, _b: BufRef, _u: Use) -> bool {
+        self.barrier.get()
     }
     fn image_use(&mut self, image: vk::Image, _aspect: vk::ImageAspectFlags, u: Use) {
         self.log.borrow_mut().push(format!("use image {} {u:?}", image.as_raw()));
@@ -103,6 +122,29 @@ impl Recorder for Rec {
     }
     fn read_back(&mut self, _src: BufRef, _out: &mut [u8]) -> Result<(), &'static str> {
         Err("no_device")
+    }
+}
+
+/// The arena over one run that notes every CPU read and can name ranges a shader wrote (its CPU read is refused).
+struct Spy {
+    inner: OneRun,
+    reads: RefCell<Vec<GuestRange>>,
+    gpu_written: Vec<GuestRange>,
+}
+
+impl seam::Arena for Spy {
+    fn locate(&self, r: GuestRange) -> Result<BufRef, &'static str> {
+        self.inner.locate(r)
+    }
+    fn read(&self, r: GuestRange, out: &mut [u8]) -> Result<(), &'static str> {
+        self.reads.borrow_mut().push(r);
+        if self.gpu_written.iter().any(|w| w.base < r.base + r.len && r.base < w.base + w.len) {
+            return Err(cs_refusal::DESC_BLOCK_GPU_WRITTEN);
+        }
+        self.inner.read(r, out)
+    }
+    fn save_hole(&self, r: GuestRange) -> Option<&str> {
+        self.inner.save_hole(r)
     }
 }
 
@@ -197,11 +239,23 @@ struct Rig {
     uploads: Rc<RefCell<Vec<Vec<u32>>>>,
     script: Rc<RefCell<Option<Result<(StageIo, Option<StageIo>), &'static str>>>>,
     cb: Rc<RefCell<u64>>,
-    arena: OneRun,
+    arena: Spy,
     rec: Rec,
     holes: HoleList,
     imgs: Imgs,
     store: Store,
+    /// What the walk's book says was skipped.
+    unrun: Unrun,
+    /// The vertex stage's start-instance slot the fake stages report.
+    instance: Rc<Cell<Instance>>,
+    /// What the recorder's `would_barrier` answers.
+    barrier: Rc<Cell<bool>>,
+    /// What the device reports: (the multi-draw limit, drawIndirectFirstInstance).
+    indirect: Rc<Cell<(u32, bool)>>,
+    /// INDEX_BASE, INDEX_BUFFER_SIZE and the SET_BASE of draw arguments, as the reader holds them.
+    index_base: u64,
+    index_count: u32,
+    draw_indirect_base: u64,
 }
 
 fn rig() -> Rig {
@@ -209,17 +263,27 @@ fn rig() -> Rig {
     let uploads: Rc<RefCell<Vec<Vec<u32>>>> = Default::default();
     let script = Rc::new(RefCell::new(None));
     let cb = Rc::new(RefCell::new(1u64));
+    let instance = Rc::new(Cell::new(Instance::NoSlot));
+    let barrier = Rc::new(Cell::new(true));
+    let indirect = Rc::new(Cell::new((64u32, true)));
     Rig {
-        lane: DrawLane::new(Box::new(FakeDev { log: log.clone(), uploads: uploads.clone(), storage_align: 256 }), Box::new(FakeStages(script.clone()))),
+        lane: DrawLane::new(Box::new(FakeDev { log: log.clone(), uploads: uploads.clone(), storage_align: 256, indirect: indirect.clone() }), Box::new(FakeStages(script.clone(), instance.clone()))),
         log: log.clone(),
         uploads,
         script,
         cb: cb.clone(),
-        arena: OneRun { base: 0x10_0000, bytes: vec![0; 0x4000], save_holes: Vec::new() },
-        rec: Rec { cb, log: log.clone() },
+        arena: Spy { inner: OneRun { base: 0x10_0000, bytes: vec![0; 0x4000], save_holes: Vec::new() }, reads: Default::default(), gpu_written: Vec::new() },
+        rec: Rec { cb, log: log.clone(), barrier: barrier.clone() },
         holes: HoleList::default(),
         imgs: Imgs { log, fail_texture: None, writes: Vec::new() },
         store: Store(Ok(program(vec![], true))),
+        unrun: Unrun::default(),
+        instance,
+        barrier,
+        indirect,
+        index_base: 0,
+        index_count: 0,
+        draw_indirect_base: 0,
     }
 }
 
@@ -234,14 +298,14 @@ impl Rig {
             at: 0x2000,
             payload,
             regs,
-            index_base: 0,
-            index_count: 0,
-            draw_indirect_base: 0,
+            index_base: self.index_base,
+            index_count: self.index_count,
+            draw_indirect_base: self.draw_indirect_base,
             dispatch_indirect_base: 0,
             num_instances: instances,
             predicated,
         };
-        let mut cx = Ctx { io: Io { arena: &self.arena, rec: &mut self.rec, holes: &mut self.holes }, images: &mut self.imgs, shaders: &self.store };
+        let mut cx = Ctx { io: Io { arena: &self.arena, rec: &mut self.rec, holes: &mut self.holes }, images: &mut self.imgs, shaders: &self.store, unrun: &mut self.unrun };
         self.lane.draw(&at, &c, &mut cx)
     }
 
@@ -250,7 +314,7 @@ impl Rig {
     }
 
     fn close(&mut self) {
-        let mut cx = Ctx { io: Io { arena: &self.arena, rec: &mut self.rec, holes: &mut self.holes }, images: &mut self.imgs, shaders: &self.store };
+        let mut cx = Ctx { io: Io { arena: &self.arena, rec: &mut self.rec, holes: &mut self.holes }, images: &mut self.imgs, shaders: &self.store, unrun: &mut self.unrun };
         self.lane.close(&mut cx);
     }
 
@@ -267,7 +331,8 @@ fn set(r: &mut Regs, a: u32, v: u32) {
 fn regs_with(base: u64) -> Regs {
     let mut r = Regs::new();
     r.set(Space::Uc, 0x242, 4);
-    set(&mut r, 0x2840C, 0x3F);
+    // PA_CL_VTE_CNTL: the viewport transform on.
+    set(&mut r, 0x28818, 0x3F);
     for (a, v) in [(0x2843C, 1920.0f32), (0x28440, 1920.0), (0x28444, 1080.0), (0x28448, 1080.0), (0x2844C, 1.0), (0x28450, 0.0)] {
         set(&mut r, a, v.to_bits());
     }
@@ -541,10 +606,14 @@ fn only_draw_index_auto_with_one_instance_and_no_predicate_is_drawn() {
     assert_eq!(r.draw(&regs, op::DRAW_INDEX_2, &[3, 0], 1, false), Verdict::SkipDetail(refusal::DRAW_OPCODE_UNSUPPORTED, op::DRAW_INDEX_2));
     assert_eq!(r.draw(&regs, op::DRAW_INDEX_AUTO, &[3, 2], 1, true), Verdict::Skip(refusal::DRAW_PREDICATED));
     assert_eq!(r.draw(&regs, op::DRAW_INDEX_AUTO, &[3, 2], 2, false), Verdict::SkipDetail(refusal::DRAW_INSTANCES, 2));
-    assert_eq!(r.holes.0.len(), 3);
+    // The other forms refuse by name, with the opcode.
+    for opcode in [op::DRAW_INDEX_MULTI_AUTO, op::DRAW_INDIRECT_MULTI] {
+        assert_eq!(r.draw(&regs, opcode, &[3, 2], 1, false), Verdict::SkipDetail(refusal::DRAW_OPCODE_UNSUPPORTED, opcode));
+    }
+    assert_eq!(r.holes.0.len(), 5);
     // A draw of no vertices records nothing and is no hole.
     assert_eq!(r.draw(&regs, op::DRAW_INDEX_AUTO, &[0, 2], 1, false), Verdict::Done);
-    assert_eq!(r.holes.0.len(), 3);
+    assert_eq!(r.holes.0.len(), 5);
     assert!(r.take().is_empty());
 }
 
@@ -621,7 +690,7 @@ fn a_depth_only_draw_has_no_colour_attachment_and_no_pixel_stage() {
     set(&mut regs, 0x2801C, (511 << 16) | 1023);
     set(&mut regs, 0x28048, (0x1102590000u64 >> 8) as u32);
     set(&mut regs, 0x28068, (0x1102590000u64 >> 40) as u32);
-    set(&mut regs, 0x2840C, 0x3F);
+    set(&mut regs, 0x28818, 0x3F);
     for (a, v) in [(0x2843C, 512.0f32), (0x28440, 512.0), (0x28444, 256.0), (0x28448, 256.0)] {
         set(&mut regs, a, v.to_bits());
     }
@@ -639,7 +708,7 @@ fn a_depth_only_draw_has_no_colour_attachment_and_no_pixel_stage() {
 fn state(regs: &Regs, pixel_mrt: u32) -> Result<EmitState, &'static str> {
     let sel = ColorSelect::of(regs, pixel_mrt);
     let (t, facts) = targets::decode(regs, sel)?;
-    state_of(regs, &t, &facts, sel)
+    state_of(regs, &t, &facts, sel, false)
 }
 
 #[test]
@@ -684,7 +753,7 @@ fn what_the_registers_cannot_prove_refuses_by_name() {
     expect(&|r| { r.set(Space::Uc, 0x242, 0x11); }, refusal::RECT_LIST);
     expect(&|r| { r.set(Space::Uc, 0x242, 20); }, refusal::PRIMITIVE_UNSUPPORTED);
     // The transform is off: the old core falls back to the render area; native names it.
-    expect(&|r| set(r, 0x2840C, 0), refusal::VIEWPORT_TRANSFORM_OFF);
+    expect(&|r| set(r, 0x28818, 0), refusal::VIEWPORT_TRANSFORM_OFF);
     expect(&|r| set(r, 0x28814, 1 << 3), refusal::POLYGON_MODE);
     // The dual mode with a back type of lines is not the fill the pipeline draws.
     expect(&|r| set(r, 0x28814, (1 << 3) | (2 << 5) | (1 << 8)), refusal::POLYGON_MODE);
@@ -828,6 +897,56 @@ fn compare_samples_are_not_plain() {
     }
 }
 
+// ---------------------------------------------------------------------------------------------
+// Indexed and indirect draws (M2)
+// ---------------------------------------------------------------------------------------------
+
+/// Index base, args base: guest 0x101000 and 0x102000 in the rig's run.
+const INDEX_AT: u64 = 0x10_1000;
+const ARGS_AT: u64 = 0x10_2000;
+
+fn put(r: &mut Rig, addr: u64, words: &[u32]) {
+    let off = (addr - r.arena.inner.base) as usize;
+    for (i, w) in words.iter().enumerate() {
+        r.arena.inner.bytes[off + 4 * i..off + 4 * i + 4].copy_from_slice(&w.to_le_bytes());
+    }
+}
+
+/// The registers of an indexed draw: index type 0 (16 bit), 1 (32 bit) or 2 (8 bit).
+fn index_regs(ty: u32) -> Regs {
+    let mut regs = regs_with(0x10d0980000);
+    regs.set(Space::Uc, 0x243, ty);
+    regs
+}
+
+/// A rig with textured stages and the index buffer and argument base set as the reader would hold them.
+fn indexed_rig() -> Rig {
+    let mut r = rig();
+    script_textured(&mut r, 0x1000, 0x10_0100);
+    r.index_base = INDEX_AT;
+    r.index_count = 64;
+    r.draw_indirect_base = ARGS_AT;
+    r
+}
+
+impl Rig {
+    fn offset2(&mut self, regs: &Regs, max: u32, offset: u32, count: u32) -> Verdict {
+        self.draw(regs, op::DRAW_INDEX_OFFSET_2, &[max, offset, count, 0], 1, false)
+    }
+    fn indexed_indirect(&mut self, regs: &Regs, data_offset: u32) -> Verdict {
+        self.draw(regs, op::DRAW_INDEX_INDIRECT, &[data_offset, 0, 0, 0], 1, false)
+    }
+    fn array_indirect(&mut self, regs: &Regs, data_offset: u32) -> Verdict {
+        self.draw(regs, op::DRAW_INDIRECT, &[data_offset, 0, 0, 2], 1, false)
+    }
+    fn multi_indexed(&mut self, regs: &Regs, data_offset: u32, flags: u32, count: u32, stride: u32) -> Verdict {
+        self.draw(regs, op::DRAW_INDEX_INDIRECT_MULTI, &[data_offset, 0, 0, flags, count, 0, 0, stride, 0], 1, false)
+    }
+    fn last_hole(&self) -> String {
+        self.holes.0.last().map(|h| h.name.clone()).unwrap_or_default()
+    }
+}
+
 #[test]
 fn a_target_counts_as_written_only_when_its_draw_was_recorded() {
     let base = 0x10d0980000;
@@ -900,6 +1019,398 @@ fn an_export_class_the_target_does_not_have_is_refused_by_name() {
     let mut r = rig();
     script_textured(&mut r, 0x1000, 0x10_0100);
     assert_eq!(r.auto(&regs_with(0x10d0980000)), Verdict::Done);
+}
+
+#[test]
+fn offset_2_binds_the_index_range_and_draws_its_count() {
+    for (ty, width, name) in [(0u32, 2u64, "UINT16"), (1, 4, "UINT32")] {
+        let mut r = indexed_rig();
+        // Offset 8 indices into the buffer, 6 of them, in a buffer of 64.
+        assert_eq!(r.offset2(&index_regs(ty), 64, 8, 6), Verdict::Done);
+        r.close();
+        let log = r.take();
+        let at = 0x1000 + 8 * width;
+        assert!(log.contains(&format!("bind_index cb1 0 {at:#x} {name}")), "{log:#?}");
+        assert!(log.contains(&"draw_indexed cb1 6".to_string()), "{log:#?}");
+        assert!(log.contains(&format!("use buffer {at:#x}+{:#x} Read", 6 * width)), "{log:#?}");
+        // The use is declared before the rendering begins; the index is bound before the draw.
+        let begin = log.iter().position(|l| l.starts_with("begin")).unwrap();
+        let used = log.iter().position(|l| l.starts_with(&format!("use buffer {at:#x}"))).unwrap();
+        let bind = log.iter().position(|l| l.starts_with("bind_index")).unwrap();
+        let draw = log.iter().position(|l| l.starts_with("draw_indexed")).unwrap();
+        assert!(used < begin && begin < bind && bind < draw, "{log:#?}");
+        assert!(r.holes.0.is_empty());
+        // Nothing of the index data was read on the CPU.
+        assert!(r.arena.reads.borrow().is_empty());
+    }
+}
+
+#[test]
+fn offset_2_with_no_indices_is_nothing_and_a_second_draw_binds_again_only_when_it_changes() {
+    let mut r = indexed_rig();
+    assert_eq!(r.offset2(&index_regs(0), 0, 0, 0), Verdict::Done);
+    assert!(r.take().is_empty() && r.holes.0.is_empty());
+    assert_eq!(r.offset2(&index_regs(0), 64, 0, 6), Verdict::Done);
+    assert_eq!(r.offset2(&index_regs(0), 64, 0, 6), Verdict::Done);
+    assert_eq!(r.offset2(&index_regs(0), 64, 6, 6), Verdict::Done);
+    r.close();
+    let log = r.take();
+    // The same range twice binds once; the next range binds again; one rendering instance (the uses were free).
+    assert_eq!((count(&log, "bind_index"), count(&log, "draw_indexed")), (2, 3), "{log:#?}");
+}
+
+#[test]
+fn offset_2_refuses_what_it_cannot_prove_by_name() {
+    let go = |regs: &Regs, max, offset, count, name: &'static str| {
+        let mut r = indexed_rig();
+        assert_eq!(r.offset2(regs, max, offset, count), Verdict::Skip(name), "{name}");
+        assert_eq!(r.last_hole(), name);
+        assert!(!r.lane.is_open());
+        let log = r.take();
+        assert!(!log.iter().any(|l| l.starts_with("draw_indexed") || l.starts_with("begin")), "{log:#?}");
+    };
+    go(&index_regs(2), 64, 0, 6, refusal::INDEX_TYPE_UNSUPPORTED);
+    go(&index_regs(3), 64, 0, 6, refusal::INDEX_TYPE_UNSUPPORTED);
+    go(&index_regs(1), 64, 60, 6, refusal::INDEX_PAST_MAX_SIZE);
+    // offset + count past 2^32 does not wrap.
+    go(&index_regs(1), 64, u32::MAX, 6, refusal::INDEX_PAST_MAX_SIZE);
+    let mut regs = index_regs(1);
+    set(&mut regs, 0x28408, 4);
+    go(&regs, 64, 0, 6, refusal::INDEX_OFFSET_UNSUPPORTED);
+    // Restart on a strip needs the reset index to be all ones of the index width.
+    let mut regs = index_regs(0);
+    regs.set(Space::Uc, 0x242, 6);
+    set(&mut regs, 0x28A94, 1);
+    set(&mut regs, 0x2840C, 0xFFFF_FFFF);
+    go(&regs, 64, 0, 6, refusal::RESTART_INDEX_UNSUPPORTED);
+    // A save hole under the index range, and a range outside the arena.
+    let mut r = indexed_rig();
+    r.arena.inner.save_holes.push((GuestRange { base: INDEX_AT, len: 0x10 }, "cpu_write_during_frame".into()));
+    assert_eq!(r.offset2(&index_regs(1), 64, 0, 6), Verdict::Skip("cpu_write_during_frame"));
+    r.arena.inner.save_holes.push((GuestRange { base: INDEX_AT + 0x80, len: 0x10 }, "gpu_image_contents".into()));
+    assert_eq!(r.offset2(&index_regs(1), 64, 32, 6), Verdict::Skip(hole::READ_BEFORE_WRITE));
+    r.index_base = 0x20_0000;
+    assert_eq!(r.offset2(&index_regs(1), 64, 0, 6), Verdict::Skip(hole::ARENA_GAP));
+    r.arena.inner.save_holes.clear();
+    // A misaligned INDEX_BASE, and a draw initiator that is not the plain one.
+    r.index_base = INDEX_AT + 2;
+    assert_eq!(r.offset2(&index_regs(1), 64, 0, 6), Verdict::Skip(refusal::INDEX_BASE_MISALIGNED));
+    assert_eq!(r.offset2(&index_regs(0), 64, 0, 6), Verdict::Done);
+    r.index_base = INDEX_AT;
+    assert_eq!(r.draw(&index_regs(0), op::DRAW_INDEX_OFFSET_2, &[64, 0, 6, 2], 1, false), Verdict::Skip(refusal::DRAW_INITIATOR));
+    // One instance and no predicate, as for DRAW_INDEX_AUTO.
+    assert_eq!(r.draw(&index_regs(0), op::DRAW_INDEX_OFFSET_2, &[64, 0, 6, 0], 2, false), Verdict::SkipDetail(refusal::DRAW_INSTANCES, 2));
+    assert_eq!(r.draw(&index_regs(0), op::DRAW_INDEX_OFFSET_2, &[64, 0, 6, 0], 1, true), Verdict::Skip(refusal::DRAW_PREDICATED));
+}
+
+#[test]
+fn a_restart_with_the_reset_index_of_the_width_is_the_vulkan_restart() {
+    let mut r = indexed_rig();
+    let mut regs = index_regs(0);
+    regs.set(Space::Uc, 0x242, 6);
+    set(&mut regs, 0x28A94, 1);
+    set(&mut regs, 0x2840C, 0xFFFF);
+    assert_eq!(r.offset2(&regs, 64, 0, 6), Verdict::Done);
+    // A list with the restart bit on is no strip: nothing to prove.
+    let mut regs = index_regs(0);
+    set(&mut regs, 0x28A94, 1);
+    set(&mut regs, 0x2840C, 0x1234);
+    assert_eq!(r.offset2(&regs, 64, 0, 6), Verdict::Done);
+}
+
+#[test]
+fn an_indexed_indirect_draw_issues_from_the_arena_and_reads_none_of_its_words() {
+    let mut r = indexed_rig();
+    // count, instances, first index: GPU-driven values the CPU does not read; vertex offset 0; start instance 0.
+    put(&mut r, ARGS_AT + 0x40, &[300, 7, 9, 0, 0]);
+    assert_eq!(r.indexed_indirect(&index_regs(1), 0x40), Verdict::Done);
+    r.close();
+    let log = r.take();
+    assert!(log.contains(&"draw_indexed_indirect cb1 0 0x2040 1 20".to_string()), "{log:#?}");
+    assert!(log.contains(&"bind_index cb1 0 0x1000 UINT32".to_string()), "{log:#?}");
+    // Arguments declared as an indirect read, the index range as a read, both before the rendering begins.
+    let begin = log.iter().position(|l| l.starts_with("begin")).unwrap();
+    for u in ["use buffer 0x2040+0x14 Indirect", "use buffer 0x1000+0x100 Read"] {
+        let at = log.iter().position(|l| l == u).unwrap_or_else(|| panic!("{u} in {log:#?}"));
+        assert!(at < begin);
+    }
+    // The only CPU read is of the vertex offset and start instance words (words 3 and 4 of the record), as one record.
+    assert_eq!(*r.arena.reads.borrow(), vec![GuestRange { base: ARGS_AT + 0x40, len: 20 }]);
+    assert!(r.holes.0.is_empty());
+}
+
+#[test]
+fn a_multi_draw_issues_its_count_at_the_packets_stride_and_reads_every_record() {
+    let mut r = indexed_rig();
+    assert_eq!(r.multi_indexed(&index_regs(1), 0x40, 0, 3, 20), Verdict::Done);
+    r.close();
+    let log = r.take();
+    assert!(log.contains(&"draw_indexed_indirect cb1 0 0x2040 3 20".to_string()), "{log:#?}");
+    // The args range is (count - 1) * stride + record.
+    assert!(log.contains(&"use buffer 0x2040+0x3c Indirect".to_string()), "{log:#?}");
+    assert_eq!(r.arena.reads.borrow().len(), 3);
+    // A stride past the record is the packet's stride.
+    assert_eq!(r.multi_indexed(&index_regs(1), 0x40, 0, 2, 32), Verdict::Done);
+    assert!(r.take().contains(&"draw_indexed_indirect cb1 0 0x2040 2 32".to_string()));
+    // No records: nothing.
+    assert_eq!(r.multi_indexed(&index_regs(1), 0x40, 0, 0, 0), Verdict::Done);
+    assert!(r.take().is_empty());
+}
+
+#[test]
+fn a_non_indexed_indirect_draw_has_no_index_buffer_and_a_16_byte_record() {
+    let mut r = indexed_rig();
+    put(&mut r, ARGS_AT + 0x40, &[300, 7, 0, 0]);
+    assert_eq!(r.array_indirect(&regs_with(0x10d0980000), 0x40), Verdict::Done);
+    r.close();
+    let log = r.take();
+    assert!(log.contains(&"draw_indirect cb1 0 0x2040 1 16".to_string()), "{log:#?}");
+    assert!(log.contains(&"use buffer 0x2040+0x10 Indirect".to_string()), "{log:#?}");
+    assert!(!log.iter().any(|l| l.starts_with("bind_index")), "{log:#?}");
+    // Its words are start vertex (2) and start instance (3).
+    put(&mut r, ARGS_AT + 0x40, &[300, 7, 5, 0]);
+    assert_eq!(r.array_indirect(&regs_with(0x10d0980000), 0x40), Verdict::Skip(refusal::INDIRECT_BASE_VERTEX));
+    put(&mut r, ARGS_AT + 0x40, &[300, 7, 0, 1]);
+    assert_eq!(r.array_indirect(&regs_with(0x10d0980000), 0x40), Verdict::Skip(refusal::INDIRECT_START_INSTANCE));
+}
+
+#[test]
+fn indirect_packets_that_name_registers_or_flags_native_does_not_issue_refuse() {
+    let regs = index_regs(1);
+    let mut r = indexed_rig();
+    for payload in [[0x40, 1, 0, 0], [0x40, 0x10000, 0, 0], [0x40, 0, 4, 0]] {
+        assert_eq!(r.draw(&regs, op::DRAW_INDEX_INDIRECT, &payload, 1, false), Verdict::Skip(refusal::INDIRECT_SGPR_LOCS), "{payload:?}");
+    }
+    assert_eq!(r.draw(&regs, op::DRAW_INDEX_INDIRECT, &[0x40, 0, 0, 2], 1, false), Verdict::Skip(refusal::DRAW_INITIATOR));
+    assert_eq!(r.draw(&regs, op::DRAW_INDIRECT, &[0x40, 0, 0, 0], 1, false), Verdict::Skip(refusal::DRAW_INITIATOR));
+    for (flags, name) in [
+        (1, refusal::INDIRECT_SGPR_LOCS),
+        (1 << 28, refusal::INDIRECT_SGPR_LOCS),
+        (1 << 30, refusal::MULTI_COUNT_INDIRECT),
+        (1 << 31, refusal::MULTI_DRAW_INDEX),
+        (1 << 27, refusal::MULTI_USE_VGPRS),
+    ] {
+        assert_eq!(r.multi_indexed(&regs, 0x40, flags, 3, 20), Verdict::Skip(name), "{flags:#x}");
+    }
+    // More draws than the device's multi-draw limit, and a stride that is not a multiple of 4 or is under the record.
+    assert_eq!(r.multi_indexed(&regs, 0x40, 0, 65, 20), Verdict::Skip(refusal::MULTI_DRAW_INDIRECT_UNAVAILABLE));
+    r.indirect.set((1, true));
+    assert_eq!(r.multi_indexed(&regs, 0x40, 0, 2, 20), Verdict::Skip(refusal::MULTI_DRAW_INDIRECT_UNAVAILABLE));
+    r.indirect.set((64, true));
+    assert_eq!(r.multi_indexed(&regs, 0x40, 0, 3, 18), Verdict::Skip(refusal::MULTI_STRIDE));
+    assert_eq!(r.multi_indexed(&regs, 0x40, 0, 3, 16), Verdict::Skip(refusal::MULTI_STRIDE));
+    // Without drawIndirectFirstInstance a record's start instance would be invalid.
+    r.indirect.set((64, false));
+    assert_eq!(r.indexed_indirect(&regs, 0x40), Verdict::Skip(refusal::INDIRECT_FIRST_INSTANCE_UNAVAILABLE));
+    r.indirect.set((64, true));
+    // Index state Vulkan does not express, as for the direct form; 8-bit indices.
+    assert_eq!(r.indexed_indirect(&index_regs(2), 0x40), Verdict::Skip(refusal::INDEX_TYPE_UNSUPPORTED));
+    let mut off = index_regs(1);
+    set(&mut off, 0x28408, 1);
+    assert_eq!(r.indexed_indirect(&off, 0x40), Verdict::Skip(refusal::INDEX_OFFSET_UNSUPPORTED));
+    // No index buffer set, an index range outside the arena, a save hole under the arguments, args outside the arena.
+    r.index_count = 0;
+    assert_eq!(r.indexed_indirect(&regs, 0x40), Verdict::Skip(refusal::BUFFER_EMPTY));
+    r.index_count = 64;
+    r.index_base = 0x20_0000;
+    assert_eq!(r.indexed_indirect(&regs, 0x40), Verdict::Skip(hole::ARENA_GAP));
+    r.index_base = INDEX_AT;
+    r.arena.inner.save_holes.push((GuestRange { base: ARGS_AT + 0x40, len: 4 }, "cp_write_not_undone".into()));
+    assert_eq!(r.indexed_indirect(&regs, 0x40), Verdict::Skip("cp_write_not_undone"));
+    r.arena.inner.save_holes.clear();
+    r.draw_indirect_base = 0x20_0000;
+    assert_eq!(r.indexed_indirect(&regs, 0x40), Verdict::Skip(hole::ARENA_GAP));
+    r.draw_indirect_base = ARGS_AT;
+    // Arguments that are not 4-byte aligned on the device.
+    assert_eq!(r.indexed_indirect(&regs, 0x42), Verdict::Skip(refusal::INDIRECT_ARGS_MISALIGNED));
+    // Nothing of any of these recorded a draw.
+    assert!(!r.take().iter().any(|l| l.starts_with("draw_indexed_indirect") || l.starts_with("begin")));
+}
+
+#[test]
+fn a_vertex_stage_with_a_start_instance_slot_refuses_by_the_stores_form_and_an_unread_header_by_its_own_name() {
+    let mut r = indexed_rig();
+    r.instance.set(Instance::Slot(2));
+    assert_eq!(r.indexed_indirect(&index_regs(1), 0x40), Verdict::Skip(refusal::STORE_BASE_INSTANCE_FORM));
+    assert_eq!(r.array_indirect(&regs_with(0x10d0980000), 0x40), Verdict::Skip(refusal::STORE_BASE_INSTANCE_FORM));
+    r.instance.set(Instance::Unread);
+    assert_eq!(r.indexed_indirect(&index_regs(1), 0x40), Verdict::Skip(refusal::INSTANCE_SLOT_UNREAD));
+    // The direct forms do not care (their start instance is the register file's 0).
+    assert_eq!(r.offset2(&index_regs(1), 64, 0, 6), Verdict::Done);
+    assert_eq!(r.auto(&regs_with(0x10d0980000)), Verdict::Done);
+    // The refusal carries the draw's screen area.
+    assert!(r.holes.0.iter().any(|h| h.name == refusal::STORE_BASE_INSTANCE_FORM && h.area.is_some()));
+}
+
+#[test]
+fn a_skipped_command_that_may_have_written_refuses_the_draws_that_read_its_output() {
+    let regs = index_regs(1);
+    // An unknown writer: refuses, naming how many there are.
+    let mut r = indexed_rig();
+    r.unrun.unknown = 3;
+    assert_eq!(r.indexed_indirect(&regs, 0x40), Verdict::SkipDetail(refusal::INDIRECT_ARGS_UNRUN_WRITER, 3));
+    assert_eq!(r.array_indirect(&regs_with(0x10d0980000), 0x40), Verdict::SkipDetail(refusal::INDIRECT_ARGS_UNRUN_WRITER, 3));
+    // A writer of a known range: only a range that meets the arguments or the index refuses.
+    let mut r = indexed_rig();
+    r.unrun.ranges.add(ARGS_AT + 0x100, ARGS_AT + 0x200);
+    assert_eq!(r.indexed_indirect(&regs, 0x40), Verdict::Done);
+    r.unrun.ranges.add(ARGS_AT + 0x48, ARGS_AT + 0x50);
+    assert_eq!(r.indexed_indirect(&regs, 0x40), Verdict::SkipDetail(refusal::INDIRECT_ARGS_UNRUN_WRITER, 0));
+    let mut r = indexed_rig();
+    r.unrun.ranges.add(INDEX_AT + 0x20, INDEX_AT + 0x24);
+    assert_eq!(r.indexed_indirect(&regs, 0x40), Verdict::SkipDetail(refusal::INDEX_UNRUN_WRITER, 0));
+    // The non-indexed form has no index range to name.
+    assert_eq!(r.array_indirect(&regs_with(0x10d0980000), 0x40), Verdict::Done);
+}
+
+#[test]
+fn a_direct_draw_after_an_unrun_writer_draws_exactly_as_before() {
+    let regs = regs_with(0x10d0980000);
+    let log_of = |unknown: u64| {
+        let mut r = indexed_rig();
+        r.unrun.unknown = unknown;
+        assert_eq!(r.auto(&regs), Verdict::Done);
+        r.close();
+        r.take()
+    };
+    assert_eq!(log_of(0), log_of(5));
+}
+
+#[test]
+fn a_skipped_draw_goes_on_the_book_only_when_it_may_have_written() {
+    let regs = regs_with(0x10d0980000);
+    // Refused before its stages are prepared: unknown.
+    let mut r = indexed_rig();
+    r.draw(&regs, op::DRAW_INDEX_2, &[3, 0], 1, false);
+    assert_eq!(r.unrun.unknown, 1);
+    r.draw(&regs, op::DRAW_INDEX_AUTO, &[3, 2], 1, true);
+    assert_eq!(r.unrun.unknown, 2);
+    // Stages that do not prepare: unknown.
+    *r.script.borrow_mut() = Some(Err(refusal::STAGE_PREPARE_FAILED));
+    r.auto(&regs);
+    assert_eq!(r.unrun.unknown, 3);
+    // Prepared stages that write nothing: the draw writes only its targets, so it is not on the book.
+    let mut r = indexed_rig();
+    r.store = Store(Err(hole::STORE_MISS));
+    assert_eq!(r.auto(&regs), Verdict::Skip(hole::STORE_MISS));
+    assert_eq!(r.unrun.unknown, 0);
+    // A stage that stores to a buffer: on the book.
+    let (mut vs, ps, named) = textured(0x1000, 0x10_0100);
+    vs.written = vec![true];
+    *r.script.borrow_mut() = Some(Ok((vs, ps)));
+    r.store = Store(Err(hole::STORE_MISS));
+    let _ = named;
+    assert_eq!(r.auto(&regs), Verdict::Skip(hole::STORE_MISS));
+    assert_eq!(r.unrun.unknown, 1);
+    // A draw that goes through is not.
+    let mut r = indexed_rig();
+    assert_eq!(r.auto(&regs), Verdict::Done);
+    assert_eq!(r.offset2(&index_regs(1), 64, 0, 6), Verdict::Done);
+    assert_eq!(r.unrun.unknown, 0);
+}
+
+#[test]
+fn a_nonzero_base_vertex_or_start_instance_refuses_and_gpu_written_words_are_named_after_the_draw() {
+    let regs = index_regs(1);
+    let mut r = indexed_rig();
+    put(&mut r, ARGS_AT + 0x40, &[10, 1, 0, 3, 0]);
+    assert_eq!(r.indexed_indirect(&regs, 0x40), Verdict::Skip(refusal::INDIRECT_BASE_VERTEX));
+    put(&mut r, ARGS_AT + 0x40, &[10, 1, 0, 0, 2]);
+    assert_eq!(r.indexed_indirect(&regs, 0x40), Verdict::Skip(refusal::INDIRECT_START_INSTANCE));
+    // One record of a multi draw with a base vertex refuses the whole draw.
+    put(&mut r, ARGS_AT + 0x40, &[10, 1, 0, 0, 0]);
+    put(&mut r, ARGS_AT + 0x40 + 40, &[10, 1, 0, 8, 0]);
+    assert_eq!(r.multi_indexed(&regs, 0x40, 0, 3, 20), Verdict::Skip(refusal::INDIRECT_BASE_VERTEX));
+    // Words a shader wrote cannot be read: drawn, and the two holes are named with the draw (with its area).
+    let mut r = indexed_rig();
+    r.arena.gpu_written.push(GuestRange { base: ARGS_AT, len: 0x1000 });
+    assert_eq!(r.indexed_indirect(&regs, 0x40), Verdict::Done);
+    let names: Vec<&str> = r.holes.0.iter().map(|h| h.name.as_str()).collect();
+    assert_eq!(names, vec![refusal::INDIRECT_BASE_VERTEX_UNREAD, refusal::INDIRECT_START_INSTANCE_UNREAD]);
+    assert!(r.holes.0.iter().all(|h| h.area.is_some() && h.addr == 0x2000));
+    r.close();
+    assert!(r.take().contains(&"draw_indexed_indirect cb1 0 0x2040 1 20".to_string()));
+    // A draw that put nothing on the screen names nothing.
+    let mut r = indexed_rig();
+    r.arena.gpu_written.push(GuestRange { base: ARGS_AT, len: 0x1000 });
+    let mut off_screen = index_regs(1);
+    set(&mut off_screen, 0x28204, (10 << 16) | 5000);
+    set(&mut off_screen, 0x28208, (20 << 16) | 6000);
+    assert_eq!(r.indexed_indirect(&off_screen, 0x40), Verdict::Done);
+    assert!(r.holes.0.is_empty());
+}
+
+#[test]
+fn indirect_draws_whose_ranges_need_no_barrier_share_one_rendering_instance() {
+    let regs = index_regs(1);
+    for (barrier, begins) in [(false, 1), (true, 2)] {
+        let mut r = indexed_rig();
+        r.barrier.set(barrier);
+        assert_eq!(r.indexed_indirect(&regs, 0x40), Verdict::Done);
+        // Other arguments: a new range the instance has not declared.
+        assert_eq!(r.indexed_indirect(&regs, 0x80), Verdict::Done);
+        // The same arguments again: already declared, whatever the recorder says.
+        assert_eq!(r.indexed_indirect(&regs, 0x80), Verdict::Done);
+        r.close();
+        let log = r.take();
+        assert_eq!((count(&log, "begin"), count(&log, "draw_indexed_indirect")), (begins, 3), "barrier {barrier}: {log:#?}");
+        if !barrier {
+            // The second draw's arguments were declared inside the open instance, after its begin.
+            let begin = log.iter().position(|l| l.starts_with("begin")).unwrap();
+            let used = log.iter().position(|l| l == "use buffer 0x2080+0x14 Indirect").unwrap();
+            assert!(begin < used, "{log:#?}");
+            assert_eq!(count(&log, "use buffer 0x2080"), 1, "{log:#?}");
+        }
+    }
+}
+
+#[test]
+fn viewport_reads_the_transform_register_not_the_restart_index() {
+    // PA_CL_VTE_CNTL 0x28818 decides; 0x2840C (the reset index) does not.
+    let mut regs = regs_with(0x10d0980000);
+    set(&mut regs, 0x2840C, 0xFFFF_FFFF);
+    assert!(state(&regs, 1).is_ok());
+    set(&mut regs, 0x28818, 0x43F);
+    assert!(state(&regs, 1).is_ok());
+    set(&mut regs, 0x28818, 0);
+    set(&mut regs, 0x2840C, 0x3F);
+    assert_eq!(state(&regs, 1).err(), Some(refusal::VIEWPORT_TRANSFORM_OFF));
+}
+
+#[test]
+fn the_instance_slot_is_the_header_modifiers_when_it_names_one() {
+    use std::collections::HashMap;
+    // A relocated vertex header at h: kind 2, specials 0x30 bytes at h + 0x60 (an absolute pointer at +0x28).
+    let h = 0x7000_0000u64;
+    let build = |modifier: u64, pointer: u64, word8: u32, kind: u8| {
+        let mut m: HashMap<u64, u32> = HashMap::new();
+        m.insert(h + 0x40, 0x100);
+        m.insert(h + 0x58, 0x30 | (u32::from(kind) << 16));
+        m.insert(h + 0x28, pointer as u32);
+        m.insert(h + 0x2c, (pointer >> 32) as u32);
+        m.insert(h + 0x60 + 8, word8);
+        m.insert(h + 0x60 + 0x18, modifier as u32);
+        m.insert(h + 0x60 + 0x1c, (modifier >> 32) as u32);
+        m
+    };
+    let decode = |m: HashMap<u64, u32>, kind: u8| instance_of_header(h, kind, &|a| m.get(&a).copied());
+    // modifier & 0x14 == 4: the slot is bits 23:19.
+    assert_eq!(decode(build(0x0040_0100 | 4, h + 0x60, 0x2d5, 2), 2), Instance::Slot(8));
+    assert_eq!(decode(build(0x0010_0000 | 4, h + 0x60, 0x2d5, 2), 2), Instance::Slot(2));
+    // The same through a relative pointer (the header as registered, before the save relocated it).
+    assert_eq!(decode(build(0x0010_0000 | 4, 0x38, 0x2d5, 2), 2), Instance::Slot(2));
+    // No slot named: the stage reads none.
+    assert_eq!(decode(build(0x0010_0000, h + 0x60, 0x2d5, 2), 2), Instance::NoSlot);
+    assert_eq!(decode(build(0x14, h + 0x60, 0x2d5, 2), 2), Instance::NoSlot);
+    // Anything the decode cannot prove is unread: another kind, a specials word that is not the title's, a pointer
+    // outside the header, a missing word.
+    assert_eq!(decode(build(4, h + 0x60, 0x2d5, 1), 1), Instance::Unread);
+    assert_eq!(decode(build(4, h + 0x60, 0x2d6, 2), 2), Instance::Unread);
+    assert_eq!(decode(build(4, h + 0x200, 0x2d5, 2), 2), Instance::Unread);
+    assert_eq!(decode(build(4, 0, 0x2d5, 2), 2), Instance::Unread);
+    let mut m = build(4, h + 0x60, 0x2d5, 2);
+    m.remove(&(h + 0x60 + 0x1c));
+    assert_eq!(decode(m, 2), Instance::Unread);
 }
 
 #[allow(dead_code)]

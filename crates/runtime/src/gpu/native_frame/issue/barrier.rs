@@ -41,12 +41,18 @@ pub struct Hazards {
 }
 
 impl Hazards {
+    /// Whether noting this use would need a barrier before it (the pure part of [`Hazards::note`]: nothing changes).
+    pub fn would(&self, buffer: u64, start: u64, end: u64, u: Use) -> bool {
+        let s = (buffer, start, end);
+        self.wrote.iter().any(|x| meet(x, &s)) || (writes(u) && self.read.iter().any(|x| meet(x, &s)))
+    }
+
     /// Notes a use; true when a barrier must come before it (an earlier write meets this use, or an earlier read meets
     /// this write). The barrier clears everything noted before it.
     pub fn note(&mut self, buffer: u64, start: u64, end: u64, u: Use) -> bool {
         let s = (buffer, start, end);
         let w = writes(u);
-        let hazard = self.wrote.iter().any(|x| meet(x, &s)) || (w && self.read.iter().any(|x| meet(x, &s)));
+        let hazard = self.would(buffer, start, end, u);
         if hazard {
             self.wrote.clear();
             self.read.clear();
@@ -332,6 +338,12 @@ impl Recorder for VkRecorder {
         }
     }
 
+    fn would_barrier(&self, b: BufRef, u: Use) -> bool {
+        // The first command of a new command buffer after a submit is a barrier (`begin`); the draw lane asks with
+        // the command buffer open, so only the hazards decide.
+        self.hazards.would(b.buffer.as_raw(), b.offset, b.offset + b.len, u)
+    }
+
     fn image_use(&mut self, image: vk::Image, aspect: vk::ImageAspectFlags, u: Use) {
         self.begin();
         let (step, after) = image_step(self.images.get(&image).copied(), u);
@@ -446,6 +458,23 @@ mod tests {
         assert_eq!(h.barriers, 3);
         h.reset();
         assert!(!h.note(7, 8, 24, Use::Read), "a reset forgets all");
+    }
+
+    #[test]
+    fn would_is_the_pure_part_of_note() {
+        let mut h = Hazards::default();
+        assert!(!h.would(1, 0, 64, Use::Read));
+        h.note(1, 0, 64, Use::Write);
+        // A read of the written range would need a barrier; asking changes nothing.
+        assert!(h.would(1, 32, 96, Use::Indirect));
+        assert!(h.would(1, 32, 96, Use::Indirect), "asking twice gives the same answer");
+        assert!(!h.would(1, 64, 128, Use::Indirect), "another range of the buffer");
+        assert!(!h.would(2, 0, 64, Use::Indirect), "another buffer");
+        assert_eq!(h.barriers, 0);
+        assert!(h.note(1, 32, 96, Use::Indirect), "note agrees with would");
+        assert!(!h.would(1, 32, 96, Use::Indirect), "and clears after the barrier");
+        // A read noted, then a write of it: write after read.
+        assert!(h.would(1, 32, 96, Use::Write));
     }
 
     #[test]

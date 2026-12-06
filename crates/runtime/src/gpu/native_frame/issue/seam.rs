@@ -161,6 +161,12 @@ pub trait Recorder {
     /// Declares the next command's use of a range: a barrier is recorded if an earlier command wrote it (or now
     /// writes what an earlier one read). Not inside a rendering instance.
     fn buffer_use(&mut self, b: BufRef, u: Use);
+    /// Whether [`Recorder::buffer_use`] of this range and use would record a barrier now (a pure query: nothing is
+    /// noted). A barrier cannot sit inside a rendering instance: a draw whose only new uses would need none stays
+    /// in the open instance. The default says "yes" (the safe answer: the instance ends and begins again).
+    fn would_barrier(&self, _b: BufRef, _u: Use) -> bool {
+        true
+    }
     /// The same for an image (the whole `aspect` of it); also moves it to the layout `u` needs.
     fn image_use(&mut self, image: vk::Image, aspect: vk::ImageAspectFlags, u: Use);
     /// CP ops at their packet: WRITE_DATA and labels (words), COPY_DATA and DMA_DATA (copy), DMA fills (fill).
@@ -170,6 +176,25 @@ pub trait Recorder {
     /// Submits everything recorded, waits its fence, and copies `src` back to the CPU: the words shaders wrote
     /// (wait words, the display buffer). Costs one submit and one wait each call.
     fn read_back(&mut self, src: BufRef, out: &mut [u8]) -> Result<(), &'static str>;
+}
+
+/// What the walk skipped that may have written guest memory: a command a consumer skipped (or could not record)
+/// when it cannot prove the command writes nothing notes it here. A later command that reads memory such a command
+/// may have written (an indirect draw's argument records and culled index buffer) cannot be proven and refuses by
+/// name. Owners: the walk (`sched.rs`) holds it; consumers add to it through [`Ctx::unrun`].
+#[derive(Default, Debug, Clone, PartialEq, Eq)]
+pub struct Unrun {
+    /// Skipped commands that may have written anywhere (their written ranges are not known).
+    pub unknown: u64,
+    /// Ranges a skipped command is known to have written (not recorded on the device).
+    pub ranges: super::arena::RangeSet,
+}
+
+impl Unrun {
+    /// Whether the range may hold something a skipped command wrote.
+    pub fn covers(&self, r: GuestRange) -> bool {
+        self.unknown > 0 || self.ranges.overlaps(r.base, r.base.saturating_add(r.len))
+    }
 }
 
 /// Everything a consumer or a store reaches during the walk (one thread; the walk owns them all).
@@ -285,6 +310,9 @@ pub struct Ctx<'a> {
     pub io: Io<'a>,
     pub images: &'a mut dyn ImageStore,
     pub shaders: &'a dyn ShaderStore,
+    /// Commands skipped so far that may have written memory. A consumer that skips a command it cannot prove
+    /// writes nothing notes it here (`unknown += 1`, or the written ranges when it knows them).
+    pub unrun: &'a mut Unrun,
 }
 
 /// Lane B: called by the walk at each draw, with the register file after the packet's own writes (`c.regs`).
@@ -450,6 +478,8 @@ mod tests {
                     let mut h = Hole::new(n, at.packet);
                     h.at = Some(*at);
                     cx.io.holes.hole(h);
+                    // A skipped dispatch may have written anywhere: later readers of its output cannot be proven.
+                    cx.unrun.unknown += 1;
                     Verdict::Skip(n)
                 }
             }
@@ -460,7 +490,8 @@ mod tests {
     fn consumer_names_its_hole_through_the_seam() {
         let arena = OneRun { base: 0x1000, bytes: vec![0; 0x100], save_holes: vec![(GuestRange { base: 0x1080, len: 0x10 }, "gpu_image_contents".into())] };
         let (mut rec, mut holes, mut images) = (NoteRecorder::default(), HoleList::default(), NoImages);
-        let mut cx = Ctx { io: Io { arena: &arena, rec: &mut rec, holes: &mut holes }, images: &mut images, shaders: &NoShaders };
+        let mut unrun = Unrun::default();
+        let mut cx = Ctx { io: Io { arena: &arena, rec: &mut rec, holes: &mut holes }, images: &mut images, shaders: &NoShaders, unrun: &mut unrun };
         let at = At { queue: 0, submit: 1, packet: 0x2000, seq: 3 };
         let d = DispatchPacket { groups: Some([1, 1, 1]), indirect: None, initiator: 1, predicated: false };
         let regs = Regs::new();
@@ -468,7 +499,22 @@ mod tests {
         assert_eq!(cx.io.arena.locate(GuestRange { base: 0x10F8, len: 0x10 }), Err(hole::ARENA_GAP));
         assert_eq!(cx.io.arena.save_hole(GuestRange { base: 0x1070, len: 0x14 }), Some("gpu_image_contents"));
         assert_eq!(cx.io.arena.save_hole(GuestRange { base: 0x1000, len: 0x80 }), None);
+        // The skipped dispatch is on the book: any range may hold what it wrote.
+        assert_eq!(cx.unrun.unknown, 1);
+        assert!(cx.unrun.covers(GuestRange { base: 0x5000, len: 4 }));
         assert_eq!(holes.0.len(), 1);
         assert_eq!(holes.0[0].to_string(), "hole store_miss 0x2000 q0 #3");
+    }
+
+    #[test]
+    fn unrun_covers_by_unknown_or_by_range() {
+        let mut u = Unrun::default();
+        assert!(!u.covers(GuestRange { base: 0x1000, len: 0x100 }), "nothing skipped");
+        u.ranges.add(0x2000, 0x2100);
+        assert!(u.covers(GuestRange { base: 0x20f0, len: 0x20 }), "overlaps the written range");
+        assert!(!u.covers(GuestRange { base: 0x2100, len: 0x20 }), "starts where it ends");
+        assert!(!u.covers(GuestRange { base: 0x1000, len: 0x100 }));
+        u.unknown += 1;
+        assert!(u.covers(GuestRange { base: 0x1000, len: 0x100 }), "an unknown writer may have written anywhere");
     }
 }

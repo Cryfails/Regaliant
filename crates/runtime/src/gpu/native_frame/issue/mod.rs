@@ -42,6 +42,8 @@ impl DrawConsumer for NotDrawnYet {
         let mut h = Hole::new(NOT_DRAWN_YET, c.at);
         h.at = Some(*at);
         cx.io.holes.hole(h);
+        // A draw not drawn may have written (targets, storage buffers): later readers cannot be proven.
+        cx.unrun.unknown += 1;
         Verdict::Skip(NOT_DRAWN_YET)
     }
 

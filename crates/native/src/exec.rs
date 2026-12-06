@@ -1005,6 +1005,9 @@ pub struct Stats {
     pub upload_bytes: u64,
     pub writes: u64,
     pub fills: u64,
+    /// Runs of a take's pages filled with zeros (`zero_runs`), and their bytes.
+    pub zero_fills: u64,
+    pub zero_fill_bytes: u64,
     pub copies: u64,
     pub submits: u64,
     /// Changes of lane (`Exec::set_lane`), and waits across the lanes (`Exec::lane_wait`).
@@ -4056,6 +4059,35 @@ impl Exec {
         unsafe { self.rc.cmd_fill_buffer(cb, self.mirror.buffer, guest - self.mirror.base, bytes, value) };
         self.need_full();
         self.stats.fills += 1;
+        Ok(())
+    }
+
+    /// Fills runs of the mirror with zeros (guest address, bytes each, whole dwords), by the GPU in
+    /// its order, one light barrier after them, as the uploads: a take's pages still all zeros
+    /// since their commit, whose copies from guest memory would read each page in at a fault.
+    #[track_caller]
+    pub fn zero_runs(&mut self, runs: &[(u64, u64)]) -> Result<(), String> {
+        let site = std::panic::Location::caller();
+        if runs.is_empty() {
+            return Ok(());
+        }
+        for &(g, n) in runs {
+            if g & 3 != 0 || n & 3 != 0 || n == 0 || !self.mirror.contains(g, n) {
+                return Err(format!("a zero fill of {n} bytes at {g:#x}"));
+            }
+            self.mirror.claim(&self.gpu, g, n)?;
+            if private_hit(g, n) {
+                private_note(site, g, n);
+            }
+            self.after_marks(g, g + n);
+        }
+        let cb = self.cb()?;
+        for &(g, n) in runs {
+            unsafe { self.rc.cmd_fill_buffer(cb, self.mirror.buffer, g - self.mirror.base, n, 0) };
+            self.stats.zero_fill_bytes += n;
+        }
+        self.stats.zero_fills += runs.len() as u64;
+        self.need_light();
         Ok(())
     }
 

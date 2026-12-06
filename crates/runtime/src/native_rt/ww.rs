@@ -30,6 +30,37 @@ static ENDED: AtomicU64 = AtomicU64::new(0);
 static BITS: OnceLock<Vec<AtomicU64>> = OnceLock::new();
 static BASE: AtomicU64 = AtomicU64::new(0);
 static END: AtomicU64 = AtomicU64::new(0);
+/// The pages of the executor's span (`exec::SPAN_BASE`..`SPAN_END`) all zeros since their commit
+/// as far as anything here knows: a bit a page, set where the memory manager commits fresh host
+/// pages (`committed`, from the first commit on: the title commits its large pools at the boot,
+/// before the executor starts) and cleared by every write seen (a take of the OS's marks
+/// reporting the page, a look of the walk's, a host write, a mapping change, a write-back landing,
+/// the guest thread's writes of GPU results, a look that cannot tell), and by the take that fills
+/// the page's mirror with zeros (`zero_take`): a take's copy of a page never touched since its
+/// commit reads it in at a page fault, ~2 us a page (runs -061227, -061924), and the read alone
+/// makes the OS's write watch report the page written, copied again at the next take (a 90 MiB
+/// take two flips after the first, run -064834). Only the memory manager's takes reset the OS's
+/// marks, each reporting its pages (`take_end`). `DS_NATIVE_ZERO_FILL=0`: none set, every such
+/// page copied as before.
+static ZERO: OnceLock<Vec<AtomicU64>> = OnceLock::new();
+/// `DS_NATIVE_ZERO_WHY=1` (diagnosis): what last changed each page's zero mark (`zero_why`), a
+/// byte a page of the span.
+static ZWHY: OnceLock<Vec<std::sync::atomic::AtomicU8>> = OnceLock::new();
+/// Pages marked zero at commits, and taken as zeros.
+static ZERO_STATS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+/// Zero marks cleared, by what cleared them (`ZC_*`).
+static ZERO_CLEARS: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
+/// What clears zero marks: a take of the OS's marks, a look of the walk's, a host write, a mapping
+/// change, a look that cannot tell, a write-back range landed, the landed stamps, the guest
+/// thread's writes of GPU results.
+pub const ZC_TAKE: usize = 0;
+pub const ZC_LOOK: usize = 1;
+pub const ZC_HOST: usize = 2;
+pub const ZC_REMAP: usize = 3;
+pub const ZC_UNTOLD: usize = 4;
+pub const ZC_LANDED: usize = 5;
+pub const ZC_STAMP: usize = 6;
+pub const ZC_GUEST: usize = 7;
 /// Alone mode: the pages a look took marks of (`dirty`, `take`), by the walk's flip, `EPOCHS`
 /// deep. A wait's snapshot made at an earlier flip counts them as written: the walk runs ahead
 /// of the executor, and a later command's look took marks the snapshot still needed (its pages
@@ -153,6 +184,8 @@ pub fn take_begin(who: usize) -> u64 {
 
 /// A take ended (`take_begin`'s count), reporting (and having reset) `pages` (page addresses).
 pub fn take_end(counted: u64, pages: &[u64]) {
+    // (The OS's marks of these pages are gone now: their zero marks go with them, whoever took.)
+    zero_clear_pages(pages.iter().map(|&a| a >> 12), ZC_TAKE);
     if counted == 0 {
         return;
     }
@@ -212,6 +245,8 @@ pub fn peek(p0: u64, p1: u64, out: &mut Vec<u64>) -> bool {
 /// Pages [p0, p1) (page numbers) seen as they are now: the marks here for them are dropped (the
 /// executor's own work wrote them; a CPU write after this marks them again).
 pub fn forget(p0: u64, p1: u64) {
+    // (Their zero marks stay: pages GPU work wrote are left out of zero fills while its results
+    // are pending, `Run::take_op`, and their landing clears the marks.)
     let Some(bits) = BITS.get() else { return };
     let (b, e) = (BASE.load(Ordering::Relaxed) >> 12, END.load(Ordering::Relaxed) >> 12);
     let (p0, p1) = (p0.max(b), p1.min(e));
@@ -270,6 +305,10 @@ fn take(bits: &[AtomicU64], b: u64, p0: u64, p1: u64, out: &mut Vec<u64>) -> boo
     }
     v.sort_unstable();
     v.dedup();
+    // (No zero marks cleared here: the OS's marks taken were cleared with them (`take_end`), and the
+    // marks here come from commits, decommits, host writes and other takes, which clear or set
+    // them themselves. Cleared here, a commit's own marks undid its zero marks at the next look:
+    // 1.6 M pages copied from here as zeros by faults in a walk, run -070159.)
     note_taken(&v);
     out.extend(v);
     true
@@ -334,6 +373,8 @@ pub fn dirty(p0: u64, p1: u64, out: &mut Vec<u64>) -> bool {
         // A quiet look: the marks read are taken (marks set since stay), and the pages are those
         // the OS marks and those marked here.
         let mut v: Vec<u64> = os.iter().map(|a| a >> 12).filter(|&p| p >= p0 && p < p1).collect();
+        // (The OS's marks read without a take: their zero marks cleared here, `take` above.)
+        zero_clear_pages(v.iter().copied(), ZC_LOOK);
         for (w, m) in seen {
             bits[w].fetch_and(!m, Ordering::SeqCst);
             let lo = b + 64 * w as u64;
@@ -350,4 +391,139 @@ pub fn dirty(p0: u64, p1: u64, out: &mut Vec<u64>) -> bool {
         return true;
     }
     false
+}
+
+/// `DS_NATIVE_ZERO_FILL=0` (diagnosis): no zero marks, a take's never-touched pages copied as
+/// before.
+pub fn zero_fill() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_NATIVE_ZERO_FILL").ok().as_deref() != Some("0"))
+}
+
+/// The zero marks' span in pages.
+fn zero_span() -> (u64, u64) {
+    (super::exec::SPAN_BASE >> 12, super::exec::SPAN_END >> 12)
+}
+
+/// The memory manager committed fresh host pages at guest [base, base + len), all zeros (the
+/// pages whole inside it marked; the marks made at the first such commit, native on its own).
+pub fn committed(base: u64, len: u64) {
+    if !zero_fill() || !super::own() {
+        return;
+    }
+    let (b, e) = zero_span();
+    let z = ZERO.get_or_init(|| {
+        if std::env::var("DS_NATIVE_ZERO_WHY").ok().as_deref() == Some("1") {
+            let _ = ZWHY.set((0..(e - b) as usize).map(|_| std::sync::atomic::AtomicU8::new(0)).collect());
+        }
+        (0..((e - b) as usize).div_ceil(64)).map(|_| AtomicU64::new(0)).collect()
+    });
+    let (p0, p1) = ((base.next_multiple_of(4096) >> 12).max(b), ((base + len) >> 12).min(e));
+    if p1 > p0 {
+        let n = zero_bits(z, b, p0, p1, true, 0);
+        ZERO_STATS[0].fetch_add(n, Ordering::Relaxed);
+    }
+}
+
+/// Guest [base, base + len) written or changed: its pages' zero marks cleared (`src`: `ZC_*`).
+pub fn zero_clear(base: u64, len: u64, src: usize) {
+    let Some(z) = ZERO.get() else { return };
+    if len == 0 {
+        return;
+    }
+    let (b, e) = zero_span();
+    let (p0, p1) = ((base >> 12).max(b), (((base + len - 1) >> 12) + 1).min(e));
+    if p1 <= p0 {
+        return;
+    }
+    let n = zero_bits(z, b, p0, p1, false, src);
+    if n > 0 {
+        ZERO_CLEARS[src].fetch_add(n, Ordering::Relaxed);
+    }
+}
+
+/// Pages (page numbers) written: their zero marks cleared (`src`: `ZC_*`).
+pub fn zero_clear_pages(pages: impl Iterator<Item = u64>, src: usize) {
+    let Some(z) = ZERO.get() else { return };
+    let (b, e) = zero_span();
+    let mut n = 0u64;
+    for p in pages {
+        if p >= b && p < e {
+            let i = (p - b) as usize;
+            let m = 1u64 << (i % 64);
+            if z[i / 64].fetch_and(!m, Ordering::SeqCst) & m != 0 {
+                n += 1;
+                why_note(i, 2 + src as u8);
+            }
+        }
+    }
+    if n > 0 {
+        ZERO_CLEARS[src].fetch_add(n, Ordering::Relaxed);
+    }
+}
+
+/// Zero marks cleared so far, by `ZC_*`.
+pub fn zero_clears() -> [u64; 9] {
+    std::array::from_fn(|i| ZERO_CLEARS[i].load(Ordering::Relaxed))
+}
+
+/// Whether page `p` (a page number) is still all zeros since its commit, its mark taken: the
+/// caller fills the page's mirror with zeros instead of copying it.
+pub fn zero_take(p: u64) -> bool {
+    let Some(z) = ZERO.get() else { return false };
+    let (b, e) = zero_span();
+    if p < b || p >= e {
+        return false;
+    }
+    let i = (p - b) as usize;
+    let m = 1u64 << (i % 64);
+    let hit = z[i / 64].fetch_and(!m, Ordering::SeqCst) & m != 0;
+    if hit {
+        ZERO_STATS[1].fetch_add(1, Ordering::Relaxed);
+        why_note(i, 20);
+    }
+    hit
+}
+
+/// `DS_NATIVE_ZERO_WHY=1`: what last changed page `p`'s zero mark: 0 never marked, 1 marked at a
+/// commit, 2 + `ZC_*` cleared by that, 20 taken as zeros; None when off.
+pub fn zero_why(p: u64) -> Option<u8> {
+    let w = ZWHY.get()?;
+    let (b, e) = zero_span();
+    (p >= b && p < e).then(|| w[(p - b) as usize].load(Ordering::Relaxed))
+}
+
+fn why_note(i: usize, v: u8) {
+    if let Some(w) = ZWHY.get() {
+        w[i].store(v, Ordering::Relaxed);
+    }
+}
+
+/// [pages marked zero at commits, pages taken as zeros].
+pub fn zero_stats() -> [u64; 2] {
+    [ZERO_STATS[0].load(Ordering::Relaxed), ZERO_STATS[1].load(Ordering::Relaxed)]
+}
+
+/// Sets (`set`) or clears the zero marks of pages [p0, p1) (page numbers inside the span, `b` its
+/// first); the bits changed.
+fn zero_bits(z: &[AtomicU64], b: u64, p0: u64, p1: u64, set: bool, src: usize) -> u64 {
+    let mut p = p0;
+    let mut n = 0u64;
+    while p < p1 {
+        let i = (p - b) as usize;
+        let (w, o) = (i / 64, i % 64);
+        let k = (64 - o as u64).min(p1 - p);
+        let m = if k == 64 { u64::MAX } else { ((1u64 << k) - 1) << o };
+        let changed = if set { !z[w].fetch_or(m, Ordering::SeqCst) & m } else { z[w].fetch_and(!m, Ordering::SeqCst) & m };
+        n += changed.count_ones() as u64;
+        if ZWHY.get().is_some() {
+            let mut c = changed;
+            while c != 0 {
+                why_note(w * 64 + c.trailing_zeros() as usize, if set { 1 } else { 2 + src as u8 });
+                c &= c - 1;
+            }
+        }
+        p += k;
+    }
+    n
 }

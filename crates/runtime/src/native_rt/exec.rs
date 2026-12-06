@@ -1590,6 +1590,15 @@ fn frame_bucket(subs: u64) -> u8 {
     }
 }
 
+/// `DS_NATIVE_ZERO_AUDIT=1` (diagnosis): each page a take would fill with zeros read from guest
+/// memory at the decision; one holding data copied instead and logged, as written since the look
+/// (the OS marks it written by then) or a write the zero marks missed (run -073032: 346,561 read,
+/// 2 written since the look, none missed).
+fn zero_audit() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_NATIVE_ZERO_AUDIT").ok().as_deref() == Some("1"))
+}
+
 fn take_owners() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| matches!(std::env::var("DS_NATIVE_TAKE_OWNERS").ok().as_deref(), Some("1" | "2")))
@@ -4162,6 +4171,7 @@ fn guest_send(dev: ash::Device, sem: ash::vk::Semaphore, v: u64, acts: Vec<Guest
                                 if wb_turn_on() {
                                     wb_turn_count(2, addr, &data);
                                 }
+                                super::ww::zero_clear(addr, data.len() as u64 * 4, super::ww::ZC_GUEST);
                                 crate::gpu::cp::native_guest_write(addr, &data)
                             }
                             GuestDone::Clock(addr) => crate::gpu::cp::native_timestamp(addr),
@@ -4202,6 +4212,7 @@ fn guest_send(dev: ash::Device, sem: ash::vk::Semaphore, v: u64, acts: Vec<Guest
                                         if wb_turn_on() {
                                             wb_turn_count(0, a, &words);
                                         }
+                                        super::ww::zero_clear(a, n, super::ww::ZC_GUEST);
                                         crate::gpu::cp::native_guest_write(a, &words);
                                     }
                                 }
@@ -5138,12 +5149,24 @@ fn fmt_variants_on() -> bool {
 /// (the look-ahead's note of a program dispatched in a new shape: made with that shape or not).
 static CS_OBJECTS: parking_lot::Mutex<Option<HashMap<u64, Vec<([u32; 3], u32, u64)>>>> = parking_lot::Mutex::new(None);
 
+/// Compute shader objects the title made in a shape new for their code (`note_cs_object`): the
+/// executor begins its program's pipelines in that shape at once (`Run::start_new_shapes`). The
+/// title makes them 5-8 flips before their first dispatch, whose pipeline built only once that
+/// dispatch was listed held the executor 333 and 437 ms (runs -061227, -061924).
+static CS_NEW: parking_lot::Mutex<Vec<(u64, [u32; 3], u32, u64)>> = parking_lot::Mutex::new(Vec::new());
+static CS_NEW_ANY: AtomicBool = AtomicBool::new(false);
+
 pub(crate) fn note_cs_object(addr: u64, local: [u32; 3], rsrc2: u32) {
     let flip = crate::hle::libs::videoout::QUEUED_FLIP.load(Ordering::Relaxed);
     let mut g = CS_OBJECTS.lock();
     let v = g.get_or_insert_with(HashMap::new).entry(addr).or_default();
     if v.len() < 8 && !v.iter().any(|&(l, r, _)| l == local && r == rsrc2) {
         v.push((local, rsrc2, flip));
+        let mut q = CS_NEW.lock();
+        if q.len() < 4096 {
+            q.push((addr, local, rsrc2, flip));
+            CS_NEW_ANY.store(true, Ordering::Release);
+        }
     }
 }
 
@@ -9626,6 +9649,10 @@ struct XStats {
     prebuild_wait: Duration,
     /// Programs the look-ahead met again in a new shape (`cs_shape`), their pipelines begun.
     shape_starts: u64,
+    /// The title's objects in a new shape for code dispatched before whose pipelines were begun
+    /// at once (`start_new_shapes`), and the pipelines begun.
+    shape_ahead: u64,
+    shape_ahead_pipes: u64,
     /// Graphics pipelines started on the workers by the look-ahead, taken from them at their
     /// draw, and the draws' time waiting for them (`Prebuild`).
     gfx_prebuilds: u64,
@@ -9679,6 +9706,18 @@ struct XStats {
     check_unmarked: u64,
     take_gpu_pages: u64,
     take_cpu_pages: u64,
+    /// A take's pages still all zeros since their commit, their mirror filled with zeros
+    /// (`ww::zero_take`).
+    take_zero_pages: u64,
+    /// A take's pages from here not filled with zeros: the write watch could not tell, the OS
+    /// marks them written now, GPU results pending, no zero mark.
+    zero_rej: [u64; 4],
+    /// `DS_NATIVE_ZERO_WHY=1`: the pages left out for having no zero mark, by what last changed it
+    /// (`ww::zero_why`).
+    zero_nomark: [u64; 21],
+    /// `DS_NATIVE_ZERO_AUDIT=1`: the pages read at the decision, those holding data written since
+    /// the look, and those holding data the zero marks missed.
+    zero_audit: [u64; 3],
     take_untold: u64,
     snap_wait: Duration,
     /// Snapshots not taken within `SNAP_WAIT` at their marks, and those the executor copied
@@ -10066,6 +10105,10 @@ struct Run {
     streak: ((u64, bool, [u32; 3], u32, u64), u32),
     /// Compute pipelines built ahead on worker threads (`Prebuild`), once started.
     prebuild: Option<Prebuild>,
+    /// By code address: the program dispatched from it and the forms its dispatches took (wave
+    /// size and the variant's classes, four at most), for `start_new_shapes`.
+    #[allow(clippy::type_complexity)]
+    code_progs: HashMap<u64, (&'static Prog, Vec<(bool, Vec<(usize, rdna::translate::NumClass)>)>)>,
     /// `DS_NATIVE_EXEC_COND_LOG=<n>` (diagnosis): the dispatches and draws under each COND_EXEC
     /// word this flip (`cond_log_tick`).
     cond_seen: HashMap<u64, (u32, u32)>,
@@ -10180,6 +10223,9 @@ impl Run {
         // (A program met for the first time: its dispatch's pipeline started on a worker,
         // `Prebuild`.)
         if prebuild_on() && alone() {
+            if CS_NEW_ANY.load(Ordering::Acquire) {
+                self.start_new_shapes();
+            }
             for o in &ops {
                 // (A draw of a pair of stages met for the first time: its pipeline started on a
                 // worker, as the dispatches' are; the pair's other states made at their draw.)
@@ -10243,6 +10289,15 @@ impl Run {
                     let mut classes = self.image_classes(&d.prog.layout, d.rec.words());
                     variant_entries(d.prog, d.w, d.rec.words(), &d.rec.srcs().formats, d.rec.srcs().lod_counted, &mut classes);
                     let pkey = (pid, d.wave64, d.local, d.rsrc2, class_key(&classes));
+                    {
+                        let e = self.code_progs.entry(d.rec.code()).or_insert_with(|| (d.prog, Vec::new()));
+                        if e.0.id != pid {
+                            *e = (d.prog, Vec::new());
+                        }
+                        if e.1.len() < 4 && !e.1.iter().any(|(w, c)| *w == d.wave64 && *c == classes) {
+                            e.1.push((d.wave64, classes.clone()));
+                        }
+                    }
                     let small = matches!(d.groups, Groups::Direct(g) if g[1] == 1 && g[2] == 1 && g[0] >= 1 && g[0] <= ::native::exec::RUN_SMALL) && d.cond.is_none() && runs_for(d.prog.hash);
                     let batched = small && runs_on() && self.batchable.contains(&pkey);
                     let key = (pkey.0, pkey.1, pkey.2, pkey.3, pkey.4, batched);
@@ -11765,7 +11820,7 @@ impl Run {
                 crate::info!("native exec: alone mode: exact write-backs so far: {} gathers, {} pages ({} dwords) written to guest memory, {} pages dropped (the ring full; its peak {} of {} records), {} skipped (not wanted); {} effects held to a gather point, {} points forced by a blocked executor; the title's reads of GPU results that waited {} ({} ms, {} at the limit)", self.ex.stats.wb_gathers, WB_APPLIED[0].load(Ordering::Relaxed), WB_APPLIED[1].load(Ordering::Relaxed), WB_APPLIED[2].load(Ordering::Relaxed), WB_PEAK.load(Ordering::Relaxed), ::native::exec::WB_RING_N.load(Ordering::Relaxed), WB_APPLIED[3].load(Ordering::Relaxed), self.stats.held_acts, self.stats.forced_points, ALONE_READ_WAITS[0].load(Ordering::Relaxed), ALONE_READ_WAITS[1].load(Ordering::Relaxed) / 1000, ALONE_READ_WAITS[2].load(Ordering::Relaxed));
                 if let Some(im) = self.imports.as_ref() {
                     let direct = self.ex.wbg.as_ref().map_or(0, |g| unsafe { std::ptr::read_volatile((g.ring.ptr as *const u32).add(5)) });
-                    crate::info!("native exec: alone mode: imports: {} live, {} made ({} MiB), {} dropped, {} failed, {} put off beside fresh unmaps, {} rounds of asks cut short by the time budget (at most {} asks left to a later flip), {} with their table entries written once the work before them was done; {} pages stored straight into guest memory by the gather; {} copies from them into the mirror ({} MiB; {} of them a snapshot's pages), {} gathers before such a copy; takes at execution {} ({} looks of the write watch, {} pages copied by the GPU, {} from here, {} windows the write watch could not tell), {} records' load words read from guest memory, {} copied from the mirror; take checks {} ({} pages compared, {} differed: {} marked at the take, {} marked after it, {} marked by neither)", im.live(), im.made, im.made_bytes >> 20, im.dropped, im.fails, im.settles, im.put_off, im.put_off_asks, im.entries_late, direct, self.ex.stats.import_copies, self.ex.stats.import_bytes >> 20, self.stats.snap_import_pages, self.stats.import_gathers, self.stats.takes, self.stats.take_looks, self.stats.take_gpu_pages, self.stats.take_cpu_pages, self.stats.take_untold, self.stats.guest_words, self.stats.mirror_words, self.stats.take_checks, self.stats.check_pages, self.stats.check_differ, self.stats.check_at_take, self.stats.check_after, self.stats.check_unmarked);
+                    crate::info!("native exec: alone mode: imports: {} live, {} made ({} MiB), {} dropped, {} failed, {} put off beside fresh unmaps, {} rounds of asks cut short by the time budget (at most {} asks left to a later flip), {} with their table entries written once the work before them was done; {} pages stored straight into guest memory by the gather; {} copies from them into the mirror ({} MiB; {} of them a snapshot's pages), {} gathers before such a copy; takes at execution {} ({} looks of the write watch, {} pages copied by the GPU, {} from here, {} filled with zeros of {} marked zero at commits (left out: {:?} by not told, marked written, GPU results pending, no mark; marks cleared {:?} by OS takes, looks, host writes, mapping changes, untold looks, landed ranges, landed stamps, guest writes; without a mark by what last changed it {:?}; audited {:?}: read, holding data written since the look, holding data the marks missed), {} windows the write watch could not tell), {} records' load words read from guest memory, {} copied from the mirror; take checks {} ({} pages compared, {} differed: {} marked at the take, {} marked after it, {} marked by neither)", im.live(), im.made, im.made_bytes >> 20, im.dropped, im.fails, im.settles, im.put_off, im.put_off_asks, im.entries_late, direct, self.ex.stats.import_copies, self.ex.stats.import_bytes >> 20, self.stats.snap_import_pages, self.stats.import_gathers, self.stats.takes, self.stats.take_looks, self.stats.take_gpu_pages, self.stats.take_cpu_pages, self.stats.take_zero_pages, super::ww::zero_stats()[0], self.stats.zero_rej, &super::ww::zero_clears()[..8], &self.stats.zero_nomark[..10], self.stats.zero_audit, self.stats.take_untold, self.stats.guest_words, self.stats.mirror_words, self.stats.take_checks, self.stats.check_pages, self.stats.check_differ, self.stats.check_at_take, self.stats.check_after, self.stats.check_unmarked);
                 }
             }
         }
@@ -11805,8 +11860,29 @@ impl Run {
     /// the command: those imported guest memory covers by the GPU, in its order (a gather first
     /// where GPU work wrote them since the last one), the rest from here (a drain first where GPU
     /// work wrote them since the last drain).
+    /// The counts an upload or a take moves (`run_op`'s log of a long one): the take's pages by
+    /// the GPU and from here, its four parts' ns, its looks, the drains and their ns, the bytes
+    /// through the ring, the imports' copies and the uploads, the ring waits and the GPU waits' ns.
+    fn up_counts(&self) -> [u64; 15] {
+        let (st, x) = (&self.stats, &self.ex.stats);
+        let ns = |d: Duration| d.as_nanos() as u64;
+        [st.take_gpu_pages, st.take_cpu_pages, ns(st.take_parts[0]), ns(st.take_parts[1]), ns(st.take_parts[2]), ns(st.take_parts[3]), st.take_looks, st.sync_drains, ns(st.t_sync), x.ring_copied_bytes, x.import_bytes, x.upload_bytes, x.ring_waits, x.wait_ns, st.take_zero_pages]
+    }
+
     fn take_op(&mut self, mut ranges: Vec<(u64, u64)>, at: u64) -> Result<(), String> {
+        fn page_faults() -> u64 {
+            use windows_sys::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+            use windows_sys::Win32::System::Threading::GetCurrentProcess;
+            // SAFETY: a counters struct of its own size, filled by the call.
+            let mut c: PROCESS_MEMORY_COUNTERS = unsafe { std::mem::zeroed() };
+            c.cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
+            if unsafe { GetProcessMemoryInfo(GetCurrentProcess(), &mut c, c.cb) } == 0 {
+                return 0;
+            }
+            c.PageFaultCount as u64
+        }
         let tk0 = Tick::now();
+        let ta0 = Instant::now();
         // (A merged take's ranges, many of them the same constants' pages, sorted and joined: the
         // walk sorts and joins a stretch's, `Front::flush_takes`.)
         if ranges.len() > 4 && !ranges.is_sorted() {
@@ -11990,6 +12066,7 @@ impl Run {
                 }
                 wdirty_mark(l, &w, w0, w1);
             } else {
+                super::ww::zero_clear(w0 << 12, (w1 - w0) << 12, super::ww::ZC_UNTOLD);
                 wdirty_all(l, w0, w1);
                 self.stats.take_untold += 1;
             }
@@ -12095,6 +12172,10 @@ impl Run {
         }
         let tk3 = Tick::now();
         self.stats.take_parts[2] += tk3 - tk2;
+        // (A take of 20 ms or more: its parts after the listing timed, the first 80 logged.)
+        let ti0 = Instant::now();
+        let mut tparts = [Duration::ZERO; 5];
+        let mut tcounts = [0u64; 4];
         let mut copies: Vec<(ash::vk::Buffer, u64, u64, u64)> = Vec::new();
         let mut cpu: Vec<u64> = Vec::new();
         let mut gpu_pages = 0u64;
@@ -12132,6 +12213,8 @@ impl Run {
                 k = e;
             }
         }
+        tparts[0] = ti0.elapsed();
+        let tg0 = Instant::now();
         if !copies.is_empty() {
             if copies.iter().any(|&(_, _, a, n)| self.dirty_gather.overlaps(a >> 12, (a + n) >> 12)) {
                 let empty = GuestOp { addr: 0, data: Vec::new(), timestamp: false, interrupt: None, flip: None, copy: None, lod: None };
@@ -12159,6 +12242,7 @@ impl Run {
                 }
             }
         }
+        tparts[1] = tg0.elapsed();
         if !cpu.is_empty() && cpu.iter().any(|&p| self.gpu_dirty.overlaps(p, p + 1)) {
             self.settle_gathers();
             if cpu.iter().any(|&p| self.needs_drain(p, p + 1)) {
@@ -12167,6 +12251,104 @@ impl Run {
                 self.drain_guest();
             } else {
                 self.stats.drains_landed += 1;
+            }
+        }
+        // (Pages still all zeros since their commit (`ww::zero_take`; none the OS marks written
+        // now, none with GPU results pending or landed): their mirror filled with zeros on the GPU
+        // instead of copied from here, where each such page is read in at a fault, ~2 us a page
+        // (runs -061227, -061924), the pending labels written over the fills. After the drain:
+        // its landings clear the marks of the pages they wrote.)
+        let mut nomark = [0u64; 21];
+        let tz0 = Instant::now();
+        if super::ww::zero_fill() && !cpu.is_empty() {
+            let mut zeros: Vec<(u64, u64)> = Vec::new();
+            let mut rest: Vec<u64> = Vec::with_capacity(cpu.len());
+            let mut os: Vec<u64> = Vec::new();
+            let mut k = 0;
+            while k < cpu.len() {
+                let mut e = k + 1;
+                while e < cpu.len() && cpu[e] == cpu[e - 1] + 1 {
+                    e += 1;
+                }
+                let (p0, p1) = (cpu[k], cpu[e - 1] + 1);
+                os.clear();
+                let told = crate::mem::written_pages(p0 << 12, p1 << 12, &mut os).is_some();
+                let mut oi = 0;
+                for &p in &cpu[k..e] {
+                    while oi < os.len() && os[oi] >> 12 < p {
+                        oi += 1;
+                    }
+                    let written = oi < os.len() && os[oi] >> 12 == p;
+                    let gpu = self.gpu_dirty.overlaps(p, p + 1) || self.dirty_gather.overlaps(p, p + 1) || self.dma_dirty.overlaps(p, p + 1) || self.pending_union.overlaps(p, p + 1);
+                    let why = if !told { 0 } else if written { 1 } else if gpu { 2 } else { 3 };
+                    let pre = if zero_audit() { super::ww::zero_why(p) } else { None };
+                    if told && !written && !gpu && super::ww::zero_take(p) {
+                        // (DS_NATIVE_ZERO_AUDIT=1: each such page read here, at the decision. One
+                        // holding data is copied instead, and the OS asked again: marked written
+                        // now, the title wrote it since the look above; not marked, a write the
+                        // marks missed. Reading a page never touched marks it written.)
+                        if zero_audit() && readable(p << 12, PAGE) {
+                            self.stats.zero_audit[0] += 1;
+                            // SAFETY: a readable page of guest memory.
+                            let w = unsafe { std::slice::from_raw_parts((p << 12) as *const u32, (PAGE / 4) as usize) };
+                            if let Some(i) = w.iter().position(|&x| x != 0) {
+                                let mut o2 = Vec::new();
+                                let now = crate::mem::written_pages(p << 12, (p + 1) << 12, &mut o2).map(|_| !o2.is_empty());
+                                let missed = now != Some(true);
+                                let c = if missed { 2 } else { 1 };
+                                self.stats.zero_audit[c] += 1;
+                                if self.stats.zero_audit[c] <= if missed { 40 } else { 8 } {
+                                    let nz = w.iter().filter(|&&x| x != 0).count();
+                                    let pa = p << 12;
+                                    crate::warn!("native exec: zero audit at flip {}: page {pa:#x} marked zero holds {nz} non-zero dwords at the decision (the first {:#x} at +{:#x}), copied instead; the OS marks it written now {:?} ({}); its allocator {}, its mark before the take {:?} (1 set at a commit), a view window {}; {}", self.flips, w[i], i * 4, now, if missed { "a write the marks missed" } else { "written since the look" }, crate::engine::owner(pa), pre, crate::mem::view_window(pa), crate::mem::describe_host(pa, PAGE));
+                                }
+                                rest.push(p);
+                                continue;
+                            }
+                        }
+                        match zeros.last_mut() {
+                            Some(r) if r.0 + r.1 == p << 12 => r.1 += PAGE,
+                            _ => zeros.push((p << 12, PAGE)),
+                        }
+                    } else {
+                        self.stats.zero_rej[why] += 1;
+                        if why == 3 {
+                            if let Some(v) = super::ww::zero_why(p) {
+                                nomark[v.min(20) as usize] += 1;
+                                self.stats.zero_nomark[v.min(20) as usize] += 1;
+                            }
+                        }
+                        rest.push(p);
+                    }
+                }
+                k = e;
+            }
+            tparts[2] = tz0.elapsed();
+            if !zeros.is_empty() {
+                let (tz1, b0) = (Instant::now(), self.ex.mirror.pages);
+                self.ex.zero_runs(&zeros)?;
+                tparts[3] = tz1.elapsed();
+                tcounts[0] = zeros.iter().map(|r| r.1 / PAGE).sum::<u64>();
+                tcounts[1] = self.ex.mirror.pages.saturating_sub(b0);
+                self.stats.take_zero_pages += zeros.iter().map(|r| r.1 / PAGE).sum::<u64>();
+                if label_overlay() && !self.pending_labels.is_empty() {
+                    let done = GUEST_V_DONE.load(Ordering::Acquire);
+                    let mut again: Vec<(u64, u32)> = Vec::new();
+                    for &(a, n) in &zeros {
+                        again.extend(self.pending_labels.range(a..a + n).filter(|(_, e)| e.0 > done).map(|(&x, e)| (x, e.1)));
+                    }
+                    if !again.is_empty() {
+                        // (After the fills, in the GPU's order.)
+                        self.ex.order_why(0);
+                        for (x, v) in again {
+                            if in_span(x, 4) {
+                                self.ex.write(x, &[v])?;
+                            }
+                        }
+                        self.stats.label_overlays += 1;
+                    }
+                }
+                cpu = rest;
             }
         }
         if !cpu.is_empty() {
@@ -12216,11 +12398,44 @@ impl Run {
                     }
                 }
             };
+            // (A copy of 8 MiB or more taking 20 ms or more: the process's page faults during it
+            // and its pages found all zeros, the first 60: 64 MiB in 27-30 ms, ~1.6 us a page,
+            // run -061227.)
+            let big = taken >= 2048;
+            let (pf0, tc) = if big { (page_faults(), Some(Instant::now())) } else { (0, None) };
             // SAFETY: each run's pages were found readable host memory at their guest addresses.
+            let (tu0, b1) = (Instant::now(), self.ex.mirror.pages);
             unsafe { self.ex.upload_guest(&runs, &mut patch)? };
+            tparts[4] = tu0.elapsed();
+            tcounts[2] = taken;
+            tcounts[3] = self.ex.mirror.pages.saturating_sub(b1);
             self.stats.label_overlays += overlays;
+            if let Some(tc) = tc.filter(|t| t.elapsed() >= Duration::from_millis(20)) {
+                let el = tc.elapsed();
+                static SAID: AtomicU64 = AtomicU64::new(0);
+                if SAID.fetch_add(1, Ordering::Relaxed) < 60 {
+                    let pf = page_faults().saturating_sub(pf0);
+                    let mut zero = 0u64;
+                    for &(a, n) in &runs {
+                        for pa in (a..a + n).step_by(PAGE as usize) {
+                            if readable(pa, PAGE) && unsafe { std::slice::from_raw_parts(pa as *const u64, (PAGE / 8) as usize) }.iter().all(|&w| w == 0) {
+                                zero += 1;
+                            }
+                        }
+                    }
+                    crate::info!("native exec: a take's copies at flip {}: {} pages in {} runs from here took {:.1} ms ({:.2} GB/s), the process's page faults meanwhile {}, {} of the pages all zeros; pages without a zero mark by what last changed it (never, marked, cleared by OS takes, looks, host writes, mapping changes, untold looks, landed ranges, landed stamps, guest writes): {:?}", self.flips, taken, runs.len(), el.as_secs_f64() * 1e3, (taken * PAGE) as f64 / el.as_secs_f64() / 1e9, pf, zero, &nomark[..10]);
+                }
+            }
         }
         self.stats.take_parts[3] += Tick::now() - tk3;
+        let all = ta0.elapsed();
+        if all >= Duration::from_millis(20) {
+            static SAID: AtomicU64 = AtomicU64::new(0);
+            if SAID.fetch_add(1, Ordering::Relaxed) < 80 {
+                let ms = |d: Duration| d.as_secs_f64() * 1e3;
+                crate::info!("native exec: a take's parts at flip {}: {:.1} ms in all, {} pages; after the listing: the imports' lookups {:.1} ms, the GPU copies {:.1} ms, the zero decision {:.1} ms, the zero fills {:.1} ms ({} pages, {} mirror pages bound for them), the copies from here {:.1} ms ({} pages, {} mirror pages bound for them)", self.flips, ms(all), pages.len(), ms(tparts[0]), ms(tparts[1]), ms(tparts[2]), ms(tparts[3]), tcounts[0], tcounts[1], ms(tparts[4]), tcounts[2], tcounts[3]);
+            }
+        }
         if !check.is_empty() {
             self.take_check_now(&check);
         }
@@ -12427,6 +12642,10 @@ impl Run {
     /// in guest memory, stamped on the takes' copy clock (`loads_changed`): the write watch does
     /// not see them, and a record's words read before they landed are stale.
     fn stamp_landed(&mut self, p: &Pages) {
+        // (Pages the GPU's results landed in are no longer zeros since their commit.)
+        for (&a, &b) in &p.0 {
+            super::ww::zero_clear(a << 12, b.saturating_sub(a) << 12, super::ww::ZC_STAMP);
+        }
         if p.is_empty() || !(load_filter() || late_words_on() || landed_on()) {
             return;
         }
@@ -12454,6 +12673,7 @@ impl Run {
     /// `landed_exact`: the pages a gather's records wrote dwords into (absolute page numbers)
     /// stamped as landed, each with its block.
     fn stamp_landed_pages(&mut self, pages: &[u64]) {
+        super::ww::zero_clear_pages(pages.iter().copied(), super::ww::ZC_STAMP);
         if pages.is_empty() || !(load_filter() || late_words_on() || landed_on()) {
             return;
         }
@@ -13436,6 +13656,15 @@ impl Run {
         }
         let tk = Tick::now();
         let before = (self.stats.pipes + self.stats.gfx_pipes, self.img.stats.now_fills + self.img.stats.refills, self.ex.stats.binds, self.ex.stats.wait_ns, self.stats.t_frame_wait);
+        // (An upload or a take: its ranges and bytes, and the counts it moves, for the log of a
+        // long one, `up_counts`: 186 ms of uploads in one hitch frame, one take of 116 ms, run
+        // -055551, with no wait for the GPU in it.)
+        let up_desc = match &o {
+            Op::Take(r, _) => Some(("a take", r.len() as u64, r.iter().map(|&(a, b)| b.saturating_sub(a)).sum::<u64>() * PAGE)),
+            Op::Upload(v) => Some(("an upload", v.len() as u64, v.iter().map(|i| i.1.len() as u64).sum::<u64>())),
+            _ => None,
+        };
+        let up0 = up_desc.map(|_| self.up_counts());
         let is_draw = matches!(o, Op::Draw(_));
         let r = match o {
             Op::Take(ranges, at) => self.take_op(ranges, at),
@@ -14182,7 +14411,7 @@ impl Run {
                         self.stats.flip_parts = [Duration::ZERO; 11];
                         self.stats.flip_parts_n = 0;
                     }
-                    crate::info!("native exec: compute pipelines so far: {} made on the executor's thread, {} taken built ahead of {} started (building {:.0} ms in all wherever it ran; the dispatches waiting {:.0} ms for the ones built ahead; {} programs met again in a new shape)", self.stats.pipes.saturating_sub(self.stats.prebuilt), self.stats.prebuilt, self.stats.prebuilds, self.stats.compile.as_secs_f64() * 1e3, self.stats.prebuild_wait.as_secs_f64() * 1e3, self.stats.shape_starts);
+                    crate::info!("native exec: compute pipelines so far: {} made on the executor's thread, {} taken built ahead of {} started (building {:.0} ms in all wherever it ran; the dispatches waiting {:.0} ms for the ones built ahead; {} programs met again in a new shape, {} new shapes of the title's objects begun ahead with {} pipelines)", self.stats.pipes.saturating_sub(self.stats.prebuilt), self.stats.prebuilt, self.stats.prebuilds, self.stats.compile.as_secs_f64() * 1e3, self.stats.prebuild_wait.as_secs_f64() * 1e3, self.stats.shape_starts, self.stats.shape_ahead, self.stats.shape_ahead_pipes);
                     crate::info!("native exec: graphics pipelines so far: {} made at their draw on the executor's thread ({:.0} ms), {} taken built ahead of {} started (the draws waiting {:.0} ms for the ones built ahead)", self.stats.gfx_pipes.saturating_sub(self.stats.gfx_prebuilt), self.stats.gfx_inline.as_secs_f64() * 1e3, self.stats.gfx_prebuilt, self.stats.gfx_prebuilds, self.stats.gfx_prebuild_wait.as_secs_f64() * 1e3);
                     if self.stats.miss_scans > 0 {
                         crate::info!("native exec: pipelines started on the workers at a miss so far: {} for the work queued then ({} scans, {:.1} ms); dispatches and draws served by a general form while their variant was made: {} and {} (by a dynamic form {} and {}); dispatches made alone while their batched pipeline was made: {}", self.stats.miss_started, self.stats.miss_scans, self.stats.miss_time.as_secs_f64() * 1e3, self.stats.general_uses, self.stats.general_uses_gfx, self.stats.dyn_uses[0], self.stats.dyn_uses[1], self.stats.batch_later);
@@ -14318,6 +14547,15 @@ impl Run {
         };
         if let Some(i) = qi {
             self.stats.t_queues[i] += took;
+        }
+        if let (Some((what, n, bytes)), Some(c0), true) = (up_desc, up0, took >= Duration::from_millis(20)) {
+            static SAID: AtomicU64 = AtomicU64::new(0);
+            if SAID.fetch_add(1, Ordering::Relaxed) < 120 {
+                let c1 = self.up_counts();
+                let d = |i: usize| c1[i].saturating_sub(c0[i]);
+                let ms = |i: usize| d(i) as f64 / 1e6;
+                crate::info!("native exec: a long upload op at flip {}: {what} of {n} ranges ({} MiB) took {:.1} ms: pages copied by the GPU from imports {}, from here {}, filled with zeros {}; its parts: windows due {:.1} ms, looks {:.1} ({} looks), pages listed {:.1}, copies {:.1}; drains {} ({:.1} ms); through the ring {} MiB, the imports' copies {} MiB, the uploads' {} MiB; {} ring waits ({:.1} ms waiting for the GPU)", self.flips, bytes >> 20, took.as_secs_f64() * 1e3, d(0), d(1), d(14), ms(2), ms(3), d(6), ms(4), ms(5), d(7), ms(8), d(9) >> 20, d(10) >> 20, d(11) >> 20, d(12), ms(13));
+            }
         }
         // (Every frame drawn: an op that held its thread 30 ms or more, logged: a stutter's cause.)
         if continuous() && took >= Duration::from_millis(30) {
@@ -14707,6 +14945,53 @@ impl Run {
 
     /// The pipeline variants kept from earlier runs started on the prebuild workers below the
     /// look-ahead's work (`prep`, NATIVE-DESIGN.md 8.1), at the executor's start.
+    /// The title's compute objects made in a shape new for their code (`CS_NEW`): where a program
+    /// was dispatched from that code before, its pipelines in the new shape begun on the workers
+    /// in each form its dispatches took, as the look-ahead begins them at a new shape's first
+    /// dispatch (the general form first, the variant behind it), only earlier.
+    fn start_new_shapes(&mut self) {
+        CS_NEW_ANY.store(false, Ordering::Release);
+        let new = std::mem::take(&mut *CS_NEW.lock());
+        let part = self.ex.gpu.partitioned;
+        for (addr, local, rsrc2, flip) in new {
+            let Some((prog, forms)) = self.code_progs.get(&addr).map(|(p, f)| (*p, f.clone())) else { continue };
+            if self.prebuild.is_none() {
+                self.prebuild = Some(Prebuild::start(self.ex.pipe_factory()));
+            }
+            let Some(pb) = self.prebuild.as_mut() else { return };
+            let mut begun = 0u64;
+            for (wave64, classes) in forms {
+                if pb.seen_shapes.contains(&cs_shape(prog.id, wave64, local, rsrc2)) {
+                    continue;
+                }
+                let key = (prog.id, wave64, local, rsrc2, class_key(&classes), false);
+                let gclasses = general_of(prog, &classes);
+                if general_on() && gclasses != classes {
+                    let gkey = (prog.id, wave64, local, rsrc2, class_key(&gclasses), false);
+                    if !self.pipes.contains_key(&gkey) && pb.begin(PreKey::Cs(gkey), 0) {
+                        let _ = pb.tx.send((PreKey::Cs(gkey), PreJob::Cs(prog, cs_spec(prog, wave64, local, rsrc2, &gclasses, false, part))));
+                        begun += 1;
+                    }
+                    if !self.pipes.contains_key(&key) && pb.begin(PreKey::Cs(key), 3) {
+                        let _ = pb.tx_prep.send((PreKey::Cs(key), PreJob::Cs(prog, cs_spec(prog, wave64, local, rsrc2, &classes, false, part))));
+                        begun += 1;
+                    }
+                } else if !self.pipes.contains_key(&key) && pb.begin(PreKey::Cs(key), 0) {
+                    let _ = pb.tx.send((PreKey::Cs(key), PreJob::Cs(prog, cs_spec(prog, wave64, local, rsrc2, &classes, false, part))));
+                    begun += 1;
+                }
+            }
+            if begun > 0 {
+                self.stats.shape_ahead += 1;
+                self.stats.shape_ahead_pipes += begun;
+                self.stats.prebuilds += begun;
+                if self.stats.shape_ahead <= 40 {
+                    crate::info!("native exec: the title made an object of program {:016x}'s code {addr:#x} in a new shape at title flip {flip} (the executor at flip {}): group {local:?}, RSRC2 {rsrc2:#x}: {begun} pipelines begun on the workers", prog.hash, self.flips);
+                }
+            }
+        }
+    }
+
     fn start_prep(&mut self) {
         let vars = super::prep::variants();
         if vars.is_empty() {
@@ -16862,7 +17147,7 @@ fn run(rx: Receiver<Msg>) {
             Err(e) => crate::warn!("native exec: alone mode: no written-bit map ({e}): ranges written back as before"),
         }
     }
-    let mut r = Run { miss_scanned: BTreeMap::new(), wb_pending: Vec::new(), alone_ends: HashMap::new(), gather_due: false, held: Vec::new(), gpu_dirty: Pages::default(), dirty_gather: Pages::default(), gather_pending: VecDeque::new(), pending_union: Pages::default(), dirty_by_lane: Default::default(), gath_lanes: VecDeque::new(), dma_dirty: Pages::default(), imports: None, known: Vec::new(), look_floor: 0, label_due: Default::default(), pending_labels: BTreeMap::new(), label_rel: Default::default(), win_copy: Default::default(), gath_flip: Pages::default(), copied_at: Vec::new(), landed_at: Vec::new(), landed_pg: Vec::new(), ranges_pending: VecDeque::new(), ab_phase: (0, 0, 0, Duration::ZERO), chunk_t: None, batchable: Default::default(), streak: ((0, false, [0; 3], 0, 0), 0), prebuild: None, cond_seen: HashMap::new(), probed: false, depth_draws: 0, bisect: [0, 0, u64::MAX, 0], seqs: BTreeMap::new(), next_seq: 0, order: Vec::new(), seq: 0, cur_queue: 0, ex, queues: BTreeMap::new(), labels: Default::default(), writers: HashMap::new(), guest_too: HashSet::new(), pipes: Default::default(), img: super::images::Reg::default(), gfx: Default::default(), null_checked: Default::default(), last_gfx_key: None, last_tgt: None, prev_draw: false, rec_bufs: Default::default(), op_n: 0, member_tpl: None, grave: Vec::new(), grave_tx: None, blocked: HashMap::new(), flips: 0, flips_in: 0, cpu_labels: HashSet::new(), lost: None, timed_out: false, watch_last: None, watch_lines: 0, fresh: Default::default(), last_wait: HashMap::new(), pending_writes: Default::default(), stats: XStats::default(), drain_note: None, share_form: 0, share_n: 0, share_slots: [0; ::native::exec::SHARE_SLOTS], share_skipped: 0, sample_after: 0, cur_snap: HashMap::new(), holds: 0, last_rep: None, fill_decisions: HashMap::new(), clear_decisions: HashMap::new(), probe_checks: Vec::new(), frame_values: VecDeque::new(), win_level: Vec::new(), arm_faults_seen: 0, arm_pause_until: 0, disarm_q: Vec::new(), arm_targets: [false; 256], arm_rounds: 0, arm_was_on: false, arm_cpu_was: false, private_ids: [false; 256], private_ids_at: 0, private_mibs: Vec::new(), private_armed: Vec::new(), clear_ranges: HashMap::new(), clear_gpu_ids: [false; 256], clear_reads_seen: 0, clear_draws_at: 0, clear_play: 0, clear_light: 0, clear_open: false };
+    let mut r = Run { miss_scanned: BTreeMap::new(), wb_pending: Vec::new(), alone_ends: HashMap::new(), gather_due: false, held: Vec::new(), gpu_dirty: Pages::default(), dirty_gather: Pages::default(), gather_pending: VecDeque::new(), pending_union: Pages::default(), dirty_by_lane: Default::default(), gath_lanes: VecDeque::new(), dma_dirty: Pages::default(), imports: None, known: Vec::new(), look_floor: 0, label_due: Default::default(), pending_labels: BTreeMap::new(), label_rel: Default::default(), win_copy: Default::default(), gath_flip: Pages::default(), copied_at: Vec::new(), landed_at: Vec::new(), landed_pg: Vec::new(), ranges_pending: VecDeque::new(), ab_phase: (0, 0, 0, Duration::ZERO), chunk_t: None, batchable: Default::default(), streak: ((0, false, [0; 3], 0, 0), 0), prebuild: None, code_progs: HashMap::new(), cond_seen: HashMap::new(), probed: false, depth_draws: 0, bisect: [0, 0, u64::MAX, 0], seqs: BTreeMap::new(), next_seq: 0, order: Vec::new(), seq: 0, cur_queue: 0, ex, queues: BTreeMap::new(), labels: Default::default(), writers: HashMap::new(), guest_too: HashSet::new(), pipes: Default::default(), img: super::images::Reg::default(), gfx: Default::default(), null_checked: Default::default(), last_gfx_key: None, last_tgt: None, prev_draw: false, rec_bufs: Default::default(), op_n: 0, member_tpl: None, grave: Vec::new(), grave_tx: None, blocked: HashMap::new(), flips: 0, flips_in: 0, cpu_labels: HashSet::new(), lost: None, timed_out: false, watch_last: None, watch_lines: 0, fresh: Default::default(), last_wait: HashMap::new(), pending_writes: Default::default(), stats: XStats::default(), drain_note: None, share_form: 0, share_n: 0, share_slots: [0; ::native::exec::SHARE_SLOTS], share_skipped: 0, sample_after: 0, cur_snap: HashMap::new(), holds: 0, last_rep: None, fill_decisions: HashMap::new(), clear_decisions: HashMap::new(), probe_checks: Vec::new(), frame_values: VecDeque::new(), win_level: Vec::new(), arm_faults_seen: 0, arm_pause_until: 0, disarm_q: Vec::new(), arm_targets: [false; 256], arm_rounds: 0, arm_was_on: false, arm_cpu_was: false, private_ids: [false; 256], private_ids_at: 0, private_mibs: Vec::new(), private_armed: Vec::new(), clear_ranges: HashMap::new(), clear_gpu_ids: [false; 256], clear_reads_seen: 0, clear_draws_at: 0, clear_play: 0, clear_light: 0, clear_open: false };
     // (The pipelines kept from earlier runs started on the prebuild workers, NATIVE-DESIGN.md 8.1;
     // not with the translator's probe, whose spec they lack.)
     if alone() && prebuild_on() && super::prep::on() && probe_spec().is_none() {

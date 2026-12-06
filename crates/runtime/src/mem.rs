@@ -2353,6 +2353,15 @@ fn host_commit(addr: u64, size: u64, prot: u32) -> Result<(), MemError> {
         }
     }
     note_since(Mirror, t, || format!("a commit of {addr:#x}+{size:#x}: VirtualAlloc"));
+    // (Fresh private pages are all zeros, the deferred decommits' left zeroed above: the native
+    // renderer's takes fill their mirror with zeros instead of reading each in at a fault,
+    // `native_rt::ww::committed`. Not view windows, whose views keep their contents, nor with
+    // `DS_PHYS_CARRY`, whose contents come back.)
+    if ok && !phys_carry() {
+        for (a, e) in host_pieces(addr, addr + size).filter(|&(a, _)| !view_window(a)) {
+            crate::native_rt::ww::committed(a, e - a);
+        }
+    }
     let t = std::time::Instant::now();
     crate::gpu::resident::settled(addr, size);
     note_since(Mirror, t, || format!("a commit of {addr:#x}+{size:#x}: its pages' states reset"));

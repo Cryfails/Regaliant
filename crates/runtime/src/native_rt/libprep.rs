@@ -794,6 +794,40 @@ fn check_only(root: &std::path::Path) -> i32 {
     forms.sort_unstable_by_key(|f| (f.0, f.1, f.2, f.3));
     forms.dedup();
     check(&forms);
+    // (The compute forms by group size and RSRC2, the executable's own apart (the last bundle), and
+    // the kept variants in a shape the library does not give, with where their program is: the
+    // title makes some programs' objects again in another shape, 2026-12-06.)
+    {
+        let exe = bundles.len().checked_sub(1).filter(|_| bad.iter().all(|b| b.0 != "eboot.bin"));
+        let mut exe_ids: HashSet<u64> = HashSet::new();
+        let mut shapes: HashMap<([u32; 3], u32), (HashSet<u64>, HashSet<u64>)> = HashMap::new();
+        for &(i, id) in &ids {
+            let (kind, _, _, local, rsrc2, _, bi) = all[i];
+            if kind != 0 {
+                continue;
+            }
+            let e = shapes.entry((local, rsrc2)).or_default();
+            if Some(bi) == exe {
+                exe_ids.insert(id);
+                e.1.insert(id);
+            } else {
+                e.0.insert(id);
+            }
+        }
+        let mut v: Vec<_> = shapes.iter().map(|(k, (l, x))| (*k, l.len(), x.len())).collect();
+        v.sort_by(|a, b| (b.1 + b.2).cmp(&(a.1 + a.2)));
+        let top: Vec<String> = v.iter().take(14).map(|((l, r), a, b)| format!("{l:?} {r:x}: {a} + {b}")).collect();
+        crate::info!("native prepare: check: the compute programs by group size and RSRC2 (the library's + the executable's): {}", top.join(", "));
+        let lib: HashSet<Form> = forms.iter().copied().collect();
+        let known: HashSet<u64> = forms.iter().map(|f| f.0).collect();
+        for v in super::prep::variants() {
+            let super::prep::Variant::Cs { prog, wave64, local, rsrc2, .. } = v else { continue };
+            if known.contains(&prog) && !lib.contains(&(prog, wave64, local, rsrc2)) {
+                let theirs: Vec<String> = forms.iter().filter(|f| f.0 == prog).map(|f| format!("{:?} {:x}", f.2, f.3)).collect();
+                crate::info!("native prepare: check: kept {prog:016x} in {local:?} {rsrc2:x}, the files' {}; its program {}", theirs.join(" / "), if exe_ids.contains(&prog) { "the executable's own" } else { "the library's" });
+            }
+        }
+    }
     // The graphics pairs.
     let bundle_pairs: u64 = per_bundle.values().map(|(v, p)| v.len() as u64 * p.len().max(1) as u64).sum();
     let both = per_bundle.values().filter(|(v, p)| !v.is_empty() && !p.is_empty()).count();

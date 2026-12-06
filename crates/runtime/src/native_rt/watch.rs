@@ -157,7 +157,10 @@ pub fn take(base: u64, size: u64, out: &mut Vec<u64>, except: Option<u32>, who: 
                 cpu_pages(&out[first..], except);
             }
         }
-        None => mark(base, size, except, 3),
+        None => {
+            super::ww::zero_clear(base, size, super::ww::ZC_UNTOLD);
+            mark(base, size, except, 3)
+        }
     }
     r
 }
@@ -223,6 +226,7 @@ pub fn remapped(base: u64, len: u64) {
 
 /// The executor's write-backs of [base, base+len) are in guest memory.
 pub fn landed(base: u64, len: u64) {
+    super::ww::zero_clear(base, len, super::ww::ZC_LANDED);
     add(6, 1);
     mark(base, len, None, 7);
 }

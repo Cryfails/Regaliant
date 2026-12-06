@@ -16,6 +16,7 @@ impl Drop for HostWrite {
         if let HostWrite::Native(base, len) = *self {
             // (After the write too: a look or a check between the two would take the first bytes.)
             crate::native_rt::ww::host_written(base, len);
+            crate::native_rt::ww::zero_clear(base, len, crate::native_rt::ww::ZC_HOST);
             crate::native_rt::watch::host_write_end(base, len);
         }
     }
@@ -28,6 +29,7 @@ impl Drop for HostWrite {
 pub fn host_write(base: u64, len: u64) -> HostWrite {
     if crate::native_rt::own() {
         crate::native_rt::ww::host_written(base, len);
+        crate::native_rt::ww::zero_clear(base, len, crate::native_rt::ww::ZC_HOST);
         crate::native_rt::watch::host_write(base, len);
         crate::hosted::disarm_if_armed(base, len);
         return HostWrite::Native(base, len);
@@ -40,6 +42,10 @@ pub fn host_write(base: u64, len: u64) -> HostWrite {
 pub fn remapped(base: u64, len: u64, op: u8) {
     if crate::native_rt::own() {
         crate::native_rt::ww::host_written(base, len);
+        // (A commit's fresh pages are marked zero once committed, `mem::host_commit`.)
+        if op != REMAP_PROTECT {
+            crate::native_rt::ww::zero_clear(base, len, crate::native_rt::ww::ZC_REMAP);
+        }
         crate::native_rt::imports::remapped(base, len);
         crate::native_rt::watch::remapped(base, len);
         return;

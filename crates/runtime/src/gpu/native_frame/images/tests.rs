@@ -613,6 +613,13 @@ fn a_view_outside_the_filled_levels_is_refused_by_name() {
     assert!(!levels_filled((1, 3), 0, 3));
     assert!(!levels_filled((1, 3), 1, 4));
     assert_eq!(name::TEXTURE_VIEW_UNFILLED, "texture_view_unfilled");
+    // The interval a new image counts as filled: the creating view's when the save proved what it looked up, else every level
+    // (the hole pattern is everywhere, named: the contents proof answers for each level).
+    assert_eq!(filled_interval(Some((1, 3)), true, false, false, 9), (1, 3));
+    assert_eq!(filled_interval(Some((1, 3)), true, false, true, 9), (0, 8), "the save named a hole: the pattern is everywhere");
+    assert_eq!(filled_interval(Some((1, 3)), true, true, false, 9), (0, 8), "a start hole");
+    assert_eq!(filled_interval(Some((1, 3)), false, false, false, 9), (0, 8), "no layout");
+    assert_eq!(filled_interval(None, true, false, false, 9), (0, 8));
     // A layout the old and the native tiling disagree on gives no interval (the whole slice is read: never trusted).
     let mut s = texture_spec(&view_tsharp(6, 1, 5, 1)).unwrap();
     s.layers = 2;

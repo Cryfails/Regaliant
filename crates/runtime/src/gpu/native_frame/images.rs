@@ -239,6 +239,18 @@ pub fn levels_filled(filled: (u32, u32), base: u32, last: u32) -> bool {
     filled.0 <= base && last <= filled.1
 }
 
+/// The levels of a new image whose bytes were looked up in the save and uploaded, or whose contents are the hole pattern
+/// with its name already given: the creating T#'s view interval when the surface has a layout, no start hole and the save
+/// proved everything it looked up; else every level (the hole pattern is everywhere and named, `holes_named`, and whether
+/// a level holds anything is the contents proof's question: `WriteLedger::unproven`), so a store to any level of it is
+/// not a view of levels nothing filled.
+pub fn filled_interval(view: Option<(u32, u32)>, layout_ok: bool, start_hole: bool, holes_named: bool, levels: u32) -> (u32, u32) {
+    match view {
+        Some(v) if layout_ok && !start_hole && !holes_named => v,
+        _ => (0, levels.saturating_sub(1)),
+    }
+}
+
 /// [`levels_filled`] where a level outside the uploaded interval also counts when `written` says a command that ran
 /// wrote it this frame (the write ledger's record).
 pub fn levels_filled_or_written(filled: (u32, u32), base: u32, last: u32, written: impl Fn(u32) -> bool) -> bool {
@@ -1071,12 +1083,6 @@ impl NativeImages {
             }
             return Err(name::IMAGE_CREATE);
         }
-        // Only the view interval was uploaded when the surface has a layout and no start hole; else the hole pattern
-        // everywhere and no level was proven, so every level counts as the pattern already named.
-        let filled = match (&p.view, &p.layout, p.start_hole) {
-            (Some(v), Ok(_), None) => (v.base_level, v.last_level),
-            _ => (0, p.levels.saturating_sub(1)),
-        };
         let names = match self.fill(io, image, &p, aspect, depth) {
             Ok(n) => n,
             Err(e) => {
@@ -1087,6 +1093,7 @@ impl NativeImages {
                 return Err(e);
             }
         };
+        let filled = filled_interval(p.view.as_ref().map(|v| (v.base_level, v.last_level)), p.layout.is_ok(), p.start_hole.is_some(), !names.is_empty(), p.levels);
         let (range, slice) = match &p.layout {
             Ok(l) => (Some((p.base, l.slice_size * p.layers as u64)), Some(l.slice_size)),
             Err(_) => (None, None),

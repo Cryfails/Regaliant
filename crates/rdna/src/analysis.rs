@@ -188,12 +188,27 @@ impl Plan {
     }
 }
 
+/// An SGPR pair `reg`, `reg + 1` that holds `S0` when the SCC was set and zero otherwise, or the other way round (a
+/// `s_cselect_b64` with a zero operand: RDNA2 ISA, SOP2, S_CSELECT_B64 `D.u64 = SCC ? S0.u64 : S1.u64`), and copies of
+/// it. The pair is not zero only if the compare `cmp` came out `holds` (a pair that is not zero is not the zero operand).
+#[derive(Clone)]
+struct Gate {
+    reg: u16,
+    cmp: Inst,
+    holds: bool,
+}
+
 #[derive(Clone)]
 struct State {
     s: Vec<Prov>,
     /// The values a scalar register can hold, as an unsigned interval `(lowest, highest)`, where it is not a `Const`: the
     /// counter of a loop whose compare against a constant bounds it (see `refine_edge`). None: any value.
     rng: Vec<Option<(u32, u32)>>,
+    /// The scalar compare (SOPC) whose result the SCC holds, while nothing since has written the SCC or one of its operand
+    /// registers. Only valid inside a block (cleared when a block is entered).
+    scc: Option<Inst>,
+    /// SGPR pairs known to be zero unless a scalar compare held (see `Gate`). Only valid inside a block.
+    gates: Vec<Gate>,
     /// SGPR values spilled into VGPR lanes (v_writelane with constant lanes).
     lanes: Vec<((u16, u32), Prov)>,
     /// EXEC and compare masks and the value ranges of VGPRs per lane set (see `Lanes`).
@@ -262,7 +277,15 @@ impl State {
         if (r as usize) < self.s.len() && r != crate::OP_NULL {
             self.s[r as usize] = p;
             self.rng[r as usize] = None;
+            self.forget(r);
         }
+    }
+    /// Register `r` was written: a compare that read it and a pair that held it no longer say what they said.
+    fn forget(&mut self, r: u16) {
+        if self.scc.is_some_and(|c| reads_reg(&c, r)) {
+            self.scc = None;
+        }
+        self.gates.retain(|g| g.reg != r && g.reg + 1 != r && !reads_reg(&g.cmp, r));
     }
     /// Scalar register `r` holds an unknown value inside `lo..=hi` (unsigned).
     fn set_range(&mut self, r: u16, lo: u32, hi: u32) {
@@ -949,7 +972,7 @@ fn data_only_loads(plan: &Plan) -> Vec<bool> {
 /// The analysis proper; s_load instructions at the pcs in `force` are read
 /// at run time through a binding of their base (see `analyze_opts`).
 fn run(code: &[Inst], user_sgprs: u16, user_base: u16, force: &HashSet<u32>) -> Plan {
-    let mut init = State { s: vec![Prov::Unknown; 128], rng: vec![None; 128], lanes: Vec::new(), lm: Lanes::new() };
+    let mut init = State { s: vec![Prov::Unknown; 128], rng: vec![None; 128], scc: None, gates: Vec::new(), lanes: Vec::new(), lm: Lanes::new() };
     for i in 0..user_sgprs.min(32) {
         if let Some(s) = init.s.get_mut((user_base + i) as usize) {
             *s = Prov::User(i);
@@ -1035,6 +1058,9 @@ fn run(code: &[Inst], user_sgprs: u16, user_base: u16, force: &HashSet<u32>) -> 
     while let Some(b) = work.pop_front() {
         queued[b] = false;
         let mut st = entry[b].clone().unwrap();
+        // The SCC and the pairs gated by a compare belong to the block that made them.
+        st.scc = None;
+        st.gates.clear();
         for ins in &code[starts[b]..end(b)] {
             step(&mut st, ins, &mut scratch, force);
         }
@@ -1053,13 +1079,24 @@ fn run(code: &[Inst], user_sgprs: u16, user_base: u16, force: &HashSet<u32>) -> 
             if let Some(e) = &mut edge {
                 e.lm.exec_is_zero();
             }
-            // A branch on the SCC of the compare just before it: the edge's state holds what the compare says on that edge.
-            if target != fall && end(b) - starts[b] >= 2 {
-                if let Some(taken) = scc_branch_taken(last) {
+            if target != fall {
+                // A branch on the SCC: the edge's state holds what the compare that set the SCC says on that edge.
+                if let (Some(taken), Some(cmp)) = (scc_branch_taken(last), st.scc) {
                     let holds = if target == Some(sb) { taken } else { !taken };
                     let mut e = edge.take().unwrap_or_else(|| st.clone());
-                    refine_edge(&mut e, &code[end(b) - 2], holds);
+                    refine_edge(&mut e, &cmp, holds);
                     edge = Some(e);
+                }
+                // A branch on VCC: on the edge where VCC is not zero, a pair VCC was copied from that is zero unless a compare
+                // held says that compare held (RDNA2 ISA, SOPP: S_CBRANCH_VCCZ jumps if VCC == 0, S_CBRANCH_VCCNZ if VCC != 0).
+                if let Some(nonzero_on_target) = vcc_branch_nonzero_on_target(last) {
+                    if (target == Some(sb)) == nonzero_on_target {
+                        if let Some(g) = st.gates.iter().find(|g| g.reg == crate::OP_VCC_LO) {
+                            let mut e = edge.take().unwrap_or_else(|| st.clone());
+                            refine_edge(&mut e, &g.cmp, g.holds);
+                            edge = Some(e);
+                        }
+                    }
                 }
             }
             let es = edge.as_ref().unwrap_or(&st);
@@ -1095,6 +1132,8 @@ fn run(code: &[Inst], user_sgprs: u16, user_base: u16, force: &HashSet<u32>) -> 
     let mut plan = Plan::default();
     for b in 0..starts.len() {
         let Some(mut st) = entry[b].clone() else { continue };
+        st.scc = None;
+        st.gates.clear();
         for ins in &code[starts[b]..end(b)] {
             step(&mut st, ins, &mut plan, force);
         }
@@ -1123,6 +1162,27 @@ fn scc_branch_taken(ins: &Inst) -> Option<bool> {
         Some("s_cbranch_scc0") => Some(false),
         _ => None,
     }
+}
+
+/// Whether the branch `ins` is a VCC branch, and if so whether VCC is not zero on the edge to its target (`Some(true)` for
+/// s_cbranch_vccnz, `Some(false)` for s_cbranch_vccz: RDNA2 ISA, SOPP).
+fn vcc_branch_nonzero_on_target(ins: &Inst) -> Option<bool> {
+    match ins.name() {
+        Some("s_cbranch_vccnz") => Some(true),
+        Some("s_cbranch_vccz") => Some(false),
+        _ => None,
+    }
+}
+
+/// Whether the compare `cmp` reads scalar register `r`.
+fn reads_reg(cmp: &Inst, r: u16) -> bool {
+    r < 128 && (cmp.ssrc0() == r || cmp.ssrc1() == r)
+}
+
+/// Whether a scalar instruction leaves the SCC as it was (RDNA2 ISA, SOP1 and SOP2: the moves and S_CSELECT do not write
+/// it; the other scalar ALU instructions set it from their result and so lose the compare that set it).
+fn leaves_scc(name: &str) -> bool {
+    matches!(name, "s_mov_b32" | "s_mov_b64" | "s_cmov_b32" | "s_cmov_b64" | "s_cselect_b32" | "s_cselect_b64" | "s_movk_i32" | "s_cmovk_i32" | "s_getpc_b64")
 }
 
 /// The value of an inline-constant or literal operand of `ins` (RDNA2 ISA, operand encoding: 128 is 0, 129 to 192 are 1 to
@@ -1201,6 +1261,14 @@ fn refine_edge(st: &mut State, cmp: &Inst, holds: bool) {
 
 /// Transfer function of one instruction (records resources/loads in `plan`).
 fn step(st: &mut State, ins: &Inst, plan: &mut Plan, force: &HashSet<u32>) {
+    // The SCC: a scalar compare sets it, any other scalar ALU instruction but the moves and selects writes it. A vector
+    // instruction can write VCC, EXEC or any SGPR pair, so no pair stays gated across one.
+    match ins.enc {
+        Enc::Sopc => st.scc = Some(*ins),
+        Enc::Sop1 | Enc::Sop2 | Enc::Sopk if !leaves_scc(ins.base_name().unwrap_or("")) => st.scc = None,
+        Enc::Sop1 | Enc::Sop2 | Enc::Sopk | Enc::Sopp | Enc::Smem => {}
+        _ => st.gates.clear(),
+    }
     // What a global load can reach is read before the instruction's own result
     // (it can be written over its address register).
     let extent = if ins.enc == Enc::Global { ins.base_name().and_then(|n| global_load_extent(&st.lm, ins, n)) } else { None };
@@ -1252,9 +1320,14 @@ fn step(st: &mut State, ins: &Inst, plan: &mut Plan, force: &HashSet<u32>) {
                     st.set(d, v);
                 }
                 "s_mov_b64" => {
+                    let gate = st.gates.iter().find(|g| g.reg == s).map(|g| (g.cmp, g.holds));
                     st.set(d, src_operand(st, ins, s));
                     let hi = if s < 128 { st.get(s + 1) } else { Prov::Const(0) };
                     st.set(d + 1, hi);
+                    // A copy of a gated pair is gated by the same compare (unless the copy overwrote a register the compare read).
+                    if let Some((cmp, holds)) = gate.filter(|(c, _)| d + 1 < 128 && !reads_reg(c, d) && !reads_reg(c, d + 1)) {
+                        st.gates.push(Gate { reg: d, cmp, holds });
+                    }
                 }
                 _ => {
                     st.set(d, Prov::Unknown);
@@ -1334,6 +1407,28 @@ fn step(st: &mut State, ins: &Inst, plan: &mut Plan, force: &HashSet<u32>) {
                     let (lo, hi) = (((al as u64) << k) + bl as u64, ((ah as u64) << k) + bh as u64);
                     (hi <= u32::MAX as u64).then_some((lo as u32, hi as u32))
                 }
+                // The other scalar ALU instructions whose result stays in an interval when their operands do (RDNA2 ISA, SOP2:
+                // S_SUB_{U32,I32} D = S0 - S1, only where no value wraps below 0; S_LSHL_B32 D = S0 << S1[4:0] and S_LSHR_B32
+                // D = S0 >> S1[4:0] by a constant; S_MUL_I32 D = S0 * S1 (low 32 bits) where the product fits; S_MIN_U32 and
+                // S_MAX_U32; S_AND_B32 with a constant mask, which is at most the mask and at most the other side).
+                (None, Some((al, ah)), Some((bl, bh))) if result == Prov::Unknown => match name {
+                    "s_sub_u32" | "s_sub_i32" if al >= bh => Some((al - bh, ah - bl)),
+                    "s_lshl_b32" if bl == bh && (ah as u64) << (bl & 31) <= u32::MAX as u64 => Some((al << (bl & 31), ah << (bl & 31))),
+                    "s_lshr_b32" if bl == bh => Some((al >> (bl & 31), ah >> (bl & 31))),
+                    "s_mul_i32" if (ah as u64) * (bh as u64) <= u32::MAX as u64 => Some((al * bl, ah * bh)),
+                    "s_min_u32" => Some((al.min(bl), ah.min(bh))),
+                    "s_max_u32" => Some((al.max(bl), ah.max(bh))),
+                    "s_and_b32" if bl == bh => Some((0, ah.min(bl))),
+                    "s_and_b32" if al == ah => Some((0, bh.min(al))),
+                    _ => None,
+                },
+                _ => None,
+            };
+            // A select of the SCC that has zero for one of its sides: the pair is not zero only on the other side (RDNA2 ISA,
+            // SOP2, S_CSELECT_B64 D.u64 = SCC ? S0.u64 : S1.u64; an inline 0 is operand 128).
+            let gate = match (name, st.scc) {
+                ("s_cselect_b64", Some(cmp)) if ins.ssrc1() == 128 => Some((cmp, true)),
+                ("s_cselect_b64", Some(cmp)) if ins.ssrc0() == 128 => Some((cmp, false)),
                 _ => None,
             };
             st.set(d, result);
@@ -1342,6 +1437,9 @@ fn step(st: &mut State, ins: &Inst, plan: &mut Plan, force: &HashSet<u32>) {
             }
             if writes_pair(name) {
                 st.set(d + 1, Prov::Unknown);
+            }
+            if let Some((cmp, holds)) = gate.filter(|(c, _)| d + 1 < 128 && !reads_reg(c, d) && !reads_reg(c, d + 1)) {
+                st.gates.push(Gate { reg: d, cmp, holds });
             }
         }
         Enc::Sopk => {
@@ -1674,5 +1772,56 @@ mod tests {
         let g: Vec<_> = plan.resources.iter().filter(|r| r.kind == ResKind::Global).collect();
         assert_eq!(g.len(), 1);
         assert_eq!((g[0].proven_extent, g[0].extent), (None, None));
+    }
+
+    /// The same counted loop the way the title's shaders compile it: the compare feeds `s_cselect_b64 s[24:25], exec, 0`, the
+    /// pair is copied into VCC and EXEC, and `s_cbranch_vccz` leaves the loop. `select_word` is the select.
+    fn counted_loop_by_select(select_word: u32) -> Plan {
+        let words = [0xBE9A0380, 0xBF04B11A, 0xBF800000, select_word, 0xBEEA0418, 0xBEFE0418, 0xBF860005, 0x98EAA01A, 0xF4080400, 0xD4000000, 0x811A811A, 0xBF82FFF5, 0xBF810000];
+        let code = crate::decode_program(&words).unwrap();
+        let names: Vec<_> = code.iter().map(|i| i.name().unwrap_or("")).collect();
+        assert_eq!(
+            names,
+            ["s_mov_b32", "s_cmp_lt_i32", "s_nop", "s_cselect_b64", "s_mov_b64", "s_mov_b64", "s_cbranch_vccz", "s_lshl4_add_u32", "s_load_dwordx4", "s_add_i32", "s_branch", "s_endpgm"]
+        );
+        analyze(&code, 2, 0)
+    }
+
+    /// VCC is not zero only when the compare held (its other side of the select is zero), so the body sees the counter
+    /// below the bound: `32 + 16 * 48 + 16` bytes of the base.
+    #[test]
+    fn a_pair_selected_by_a_compare_and_branched_on_through_vcc_bounds_the_counter() {
+        // s_cselect_b64 s[24:25], exec, 0
+        let plan = counted_loop_by_select(0x8598807E);
+        let g: Vec<_> = plan.resources.iter().filter(|r| r.kind == ResKind::Global).collect();
+        assert_eq!(g.len(), 1);
+        assert_eq!(g[0].proven_extent, Some(816));
+    }
+
+    /// Must change nothing: a select whose other side is not zero (`exec` or 2) leaves VCC non-zero when the compare failed,
+    /// so the branch says nothing about the compare.
+    #[test]
+    fn a_pair_selected_between_two_non_zero_values_proves_no_extent() {
+        // s_cselect_b64 s[24:25], exec, 2
+        let plan = counted_loop_by_select(0x8598827E);
+        let g: Vec<_> = plan.resources.iter().filter(|r| r.kind == ResKind::Global).collect();
+        assert_eq!(g.len(), 1);
+        assert_eq!(g[0].proven_extent, None);
+    }
+
+    /// A loop that counts down: `s_sub_i32 s26, s26, 1` keeps the counter in `1..=48` inside the body (the compare against 0 cuts
+    /// the lower end, the entry value the upper), so the load reaches `32 + 16 * 48 + 16` bytes.
+    #[test]
+    fn a_counter_that_counts_down_bounds_the_offset_of_an_s_load() {
+        // s_mov_b32 s26, 48; loop: s_cmp_gt_i32 s26, 0; s_cbranch_scc0 exit; s_lshl4_add_u32 vcc_lo, s26, 32;
+        // s_load_dwordx4 .. + vcc_lo; s_sub_i32 s26, s26, 1; s_branch loop
+        let words = [0xBE9A03B0, 0xBF02801A, 0xBF840005, 0x98EAA01A, 0xF4080400, 0xD4000000, 0x819A811A, 0xBF82FFF9, 0xBF810000];
+        let code = crate::decode_program(&words).unwrap();
+        let names: Vec<_> = code.iter().map(|i| i.name().unwrap_or("")).collect();
+        assert_eq!(names, ["s_mov_b32", "s_cmp_gt_i32", "s_cbranch_scc0", "s_lshl4_add_u32", "s_load_dwordx4", "s_sub_i32", "s_branch", "s_endpgm"]);
+        let plan = analyze(&code, 2, 0);
+        let g: Vec<_> = plan.resources.iter().filter(|r| r.kind == ResKind::Global).collect();
+        assert_eq!(g.len(), 1);
+        assert_eq!(g[0].proven_extent, Some(816));
     }
 }

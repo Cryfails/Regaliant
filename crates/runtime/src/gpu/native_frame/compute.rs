@@ -843,6 +843,14 @@ pub const LAYOUT_WRITE: vk::ImageLayout = vk::ImageLayout::GENERAL;
 
 /// An unbounded base pointer is bound as far as the arena holds bytes behind it, at most this many.
 pub const UNBOUNDED_MAX: u64 = 256 << 20;
+
+/// The bytes of a global base the dispatch binds: what the old core's analysis sized it by (`extent`), else what the
+/// program's own scalar loads prove it reaches (`proven_extent`: a loop counter bounded by the program's compares, see
+/// `rdna::analysis`), else None (bound as far as the arena goes, `UNBOUNDED_MAX`). A base the program also reaches any other
+/// way has neither (the analysis keeps an extent for a base only while every access of it has one).
+pub(super) fn global_extent(res: &rdna::analysis::Resource) -> Option<u64> {
+    res.extent.or(res.proven_extent).map(u64::from)
+}
 /// The most ranges a consumer asks the walk to read back for one dispatch.
 pub const MAX_ASKS: usize = 16;
 /// The largest range one ask names: the 1 MiB window of the refused word.
@@ -1444,7 +1452,7 @@ impl SeamCompute {
                         }
                         (v.base, v.byte_size(), v.stride, v.index_limit())
                     } else {
-                        (w[0] as u64 | (w[1] as u64) << 32, res.extent.map(u64::from), 0, u32::MAX)
+                        (w[0] as u64 | (w[1] as u64) << 32, global_extent(res), 0, u32::MAX)
                     };
                     let placed = self.place(cx.io.arena, base, size)?;
                     let info = ri + tr::RES_INFO_DWORDS as usize * i;

@@ -1828,4 +1828,14 @@ mod seam_consumer {
         assert_eq!(v, Verdict::Skip(refusal::UNRUN_WRITER_READ));
         assert_eq!(t.holes.0.last().unwrap().addr, TABLE + 0x10);
     }
+
+    /// A global base is bound by the old core's extent when it has one, else by what the program's own loads prove; a base with
+    /// neither is bound as far as the arena goes.
+    #[test]
+    fn a_global_base_is_sized_by_the_extent_else_by_what_the_loads_prove() {
+        let res = |extent, proven_extent| rdna::analysis::Resource { kind: rdna::analysis::ResKind::Global, dwords: Vec::new(), written: false, read: true, formatted: false, atomic: false, table: None, extent, proven_extent };
+        assert_eq!(global_extent(&res(Some(64), Some(32))), Some(64));
+        assert_eq!(global_extent(&res(None, Some(816))), Some(816));
+        assert_eq!(global_extent(&res(None, None)), None);
+    }
 }

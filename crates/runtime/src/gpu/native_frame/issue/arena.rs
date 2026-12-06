@@ -22,7 +22,7 @@ use super::seam::{Arena, BufRef, hole};
 use crate::gpu::vk::ctx;
 use ash::vk;
 use parking_lot::Mutex;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -80,9 +80,15 @@ impl RangeSet {
         self.0.range(..=start).next_back().is_some_and(|(_, &e)| e >= end)
     }
 
-    #[cfg(test)]
     pub fn ranges(&self) -> Vec<(u64, u64)> {
         self.0.iter().map(|(&s, &e)| (s, e)).collect()
+    }
+
+    /// Adds every range of `other`.
+    pub fn union_with(&mut self, other: &RangeSet) {
+        for (&s, &e) in &other.0 {
+            self.add(s, e);
+        }
     }
 }
 
@@ -166,6 +172,61 @@ impl RunTable {
     }
 }
 
+/// What frame space needs to know of where the saved blocks lie: the run holding a whole range, and whether any saved
+/// byte lies in a span.
+pub trait Layout {
+    fn find(&self, r: GuestRange) -> Result<(usize, u64), &'static str>;
+    fn touches(&self, start: u64, end: u64) -> bool;
+}
+
+impl Layout for RunTable {
+    fn find(&self, r: GuestRange) -> Result<(usize, u64), &'static str> {
+        RunTable::find(self, r)
+    }
+
+    fn touches(&self, start: u64, end: u64) -> bool {
+        RunTable::touches(self, start, end)
+    }
+}
+
+/// The runs of a session (the union of its frames' blocks) seen through the blocks the current frame lists: a range
+/// is found only when every byte of it lies in a block this frame lists (`live`); a block only other frames list is
+/// `arena_gap` for this one, as in a one-frame run.
+#[derive(Clone, Debug, Default)]
+pub struct LiveTable {
+    runs: Arc<RunTable>,
+    live: RangeSet,
+}
+
+impl LiveTable {
+    pub fn new(runs: Arc<RunTable>, live: RangeSet) -> LiveTable {
+        LiveTable { runs, live }
+    }
+
+    /// Whether the range lies inside one run and in listed blocks.
+    pub fn contains(&self, base: u64, len: u64) -> bool {
+        Layout::find(self, GuestRange { base, len }).is_ok()
+    }
+
+    pub fn is_live(&self, start: u64, end: u64) -> bool {
+        self.live.covers(start, end)
+    }
+}
+
+impl Layout for LiveTable {
+    fn find(&self, r: GuestRange) -> Result<(usize, u64), &'static str> {
+        let found = self.runs.find(r)?;
+        if r.len > 0 && !self.live.covers(r.base, r.base + r.len) {
+            return Err(hole::ARENA_GAP);
+        }
+        Ok(found)
+    }
+
+    fn touches(&self, start: u64, end: u64) -> bool {
+        self.live.overlaps(start, end)
+    }
+}
+
 /// Where a guest range is on the device.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Place {
@@ -183,7 +244,7 @@ pub struct FrameSpace {
 
 impl FrameSpace {
     /// Where a CP write of `r` goes: a run, or frame space when `r` lies in one block no run touches.
-    pub fn place_write(&self, table: &RunTable, r: GuestRange) -> Result<Place, &'static str> {
+    pub fn place_write(&self, table: &impl Layout, r: GuestRange) -> Result<Place, &'static str> {
         if let Ok((i, off)) = table.find(r) {
             return Ok(Place::Run(i, off));
         }
@@ -199,7 +260,7 @@ impl FrameSpace {
     }
 
     /// Where a read of `r` goes: a run, or frame space only when every byte was written by the frame.
-    pub fn place_read(&self, table: &RunTable, r: GuestRange) -> Result<Place, &'static str> {
+    pub fn place_read(&self, table: &impl Layout, r: GuestRange) -> Result<Place, &'static str> {
         if let Ok((i, off)) = table.find(r) {
             return Ok(Place::Run(i, off));
         }
@@ -281,13 +342,19 @@ pub struct Run {
     memory: vk::DeviceMemory,
 }
 
-/// What building the arena did.
+/// What loading a frame into the arena did.
 #[derive(Clone, Debug, Default)]
 pub struct ArenaStats {
+    /// Blocks the frame lists and the save can give.
     pub blocks: u64,
+    /// Bytes of those blocks (a one-frame run: the bytes of its runs).
     pub bytes: u64,
+    /// Runs of the arena (a session: of the union of its frames).
     pub runs: usize,
     pub upload_ms: f64,
+    /// Blocks and bytes sent to the device for this frame (a session's later frames send only what changed).
+    pub uploaded_blocks: u64,
+    pub uploaded_bytes: u64,
     /// Blocks the frame lists that the save cannot give: (kind, address, why).
     pub problems: Vec<(String, u64, String)>,
 }
@@ -304,8 +371,47 @@ fn arena_usage() -> vk::BufferUsageFlags {
         | vk::BufferUsageFlags::TRANSFER_DST
 }
 
+/// The blocks a later frame sends to the device: those it lists that the device does not hold as listed. A block is
+/// sent when it is new, when its hash differs from the one last uploaded, or when device work wrote it since (`dirty`:
+/// the save wins, so the device bytes go back to the save's). Pure. Sorted by address.
+pub fn upload_plan(uploaded: &HashMap<u64, u64>, list: &HashMap<u64, u64>, dirty: &RangeSet) -> Vec<u64> {
+    let mut v: Vec<u64> = list
+        .iter()
+        .filter(|(addr, hash)| uploaded.get(addr) != Some(hash) || dirty.overlaps(**addr, **addr + BLOCK_BYTES))
+        .map(|(addr, _)| *addr)
+        .collect();
+    v.sort_unstable();
+    v
+}
+
+/// The blocks whose bytes frame k does not share with the frame before it: listed in only one of the two, or listed
+/// with another hash. Pure.
+pub fn changed_blocks(prev: &HashMap<u64, u64>, list: &HashMap<u64, u64>) -> BTreeSet<u64> {
+    let mut out = BTreeSet::new();
+    for (addr, hash) in list {
+        if prev.get(addr) != Some(hash) {
+            out.insert(*addr);
+        }
+    }
+    for addr in prev.keys() {
+        if !list.contains_key(addr) {
+            out.insert(*addr);
+        }
+    }
+    out
+}
+
 pub struct GpuArena {
-    table: Arc<RunTable>,
+    /// The runs: the blocks of every frame of the session (a one-frame run: the frame's).
+    runs_table: Arc<RunTable>,
+    /// The runs seen through the blocks the current frame lists.
+    table: Arc<LiveTable>,
+    /// Where each block address of the union lies: (run, offset in it).
+    places: HashMap<u64, (usize, u64)>,
+    /// The hash of the bytes the device holds at each block address, as last sent from the save.
+    uploaded: HashMap<u64, u64>,
+    /// The block list of the frame loaded last.
+    prev_list: Option<Arc<HashMap<u64, u64>>>,
     space: FrameSpace,
     space_bufs: BTreeMap<u64, (vk::Buffer, vk::DeviceMemory)>,
     runs: Vec<Run>,
@@ -318,21 +424,28 @@ pub struct GpuArena {
 impl GpuArena {
     /// Places frame `frame`'s saved blocks on the device (inflates every block the frame lists).
     pub fn build(host: &Arc<FileHost>, frame: usize) -> Result<GpuArena, String> {
+        Self::build_run(host, &[frame])
+    }
+
+    /// The runs of the union of the frames' blocks, with `frames[0]` loaded. Later frames of the session are loaded
+    /// with [`GpuArena::begin_frame`].
+    pub fn build_run(host: &Arc<FileHost>, frames: &[usize]) -> Result<GpuArena, String> {
         let t0 = std::time::Instant::now();
         let save = host.save().clone();
-        let list = save.frame_blocks(frame)?;
-        let mut listed: Vec<(u64, u64)> = list.iter().map(|(&a, &h)| (a, h)).collect();
-        listed.sort_unstable();
-        let mut stats = ArenaStats::default();
-        let mut blocks: Vec<(u64, Arc<Vec<u8>>)> = Vec::with_capacity(listed.len());
-        for (addr, hash) in listed {
-            match save.raw_block(hash) {
-                Ok(d) => blocks.push((addr, d)),
-                Err((kind, why)) => stats.problems.push((kind.to_string(), addr, why)),
+        let first = *frames.first().ok_or("an arena of no frames")?;
+        // Every address any frame lists, with the longest block the save gives for it.
+        let mut longest: BTreeMap<u64, u64> = BTreeMap::new();
+        for &f in frames {
+            for (&addr, &hash) in save.frame_blocks(f)?.iter() {
+                if let Ok(d) = save.raw_block(hash) {
+                    let e = longest.entry(addr).or_default();
+                    *e = (*e).max(d.len() as u64);
+                }
             }
         }
-        let sizes: Vec<(u64, u64)> = blocks.iter().map(|(a, d)| (*a, d.len() as u64)).collect();
-        let (table, places) = plan_runs(&sizes, RUN_CAP);
+        let sizes: Vec<(u64, u64)> = longest.into_iter().collect();
+        let (table, placed) = plan_runs(&sizes, RUN_CAP);
+        let places: HashMap<u64, (usize, u64)> = sizes.iter().zip(placed).map(|((a, _), p)| (*a, p)).collect();
         let c = ctx();
         let mut runs: Vec<Run> = Vec::with_capacity(table.len());
         let usage = arena_usage();
@@ -346,19 +459,87 @@ impl GpuArena {
                 }
             }
         }
-        if let Err(e) = upload(&runs, &blocks, &places) {
-            free_runs(&runs);
-            return Err(e);
-        }
-        stats.blocks = blocks.len() as u64;
-        stats.bytes = table.total_bytes();
-        stats.runs = table.len();
-        stats.upload_ms = t0.elapsed().as_secs_f64() * 1e3;
-        let save_holes = save.meta.holes[frame].clone();
-        Ok(GpuArena { table: Arc::new(table), space: FrameSpace::default(), space_bufs: BTreeMap::new(), runs, host: host.clone(), save_holes, written: Arc::new(Written::default()), stats })
+        let runs_table = Arc::new(table);
+        let mut arena = GpuArena {
+            runs_table: runs_table.clone(),
+            table: Arc::new(LiveTable::new(runs_table, RangeSet::default())),
+            places,
+            uploaded: HashMap::new(),
+            prev_list: None,
+            space: FrameSpace::default(),
+            space_bufs: BTreeMap::new(),
+            runs,
+            host: host.clone(),
+            save_holes: Vec::new(),
+            written: Arc::new(Written::default()),
+            stats: ArenaStats::default(),
+        };
+        // (On an error the arena's drop frees the runs.)
+        arena.load_frame(first, &RangeSet::default())?;
+        arena.stats.upload_ms = t0.elapsed().as_secs_f64() * 1e3;
+        Ok(arena)
     }
 
-    pub fn table(&self) -> Arc<RunTable> {
+    /// Starts frame `frame` of the session: the blocks it lists are the arena's live blocks, and those whose bytes the
+    /// device does not hold as listed are sent (new, another hash, or written by device work since: `dirty`, so the save
+    /// wins). Nothing was written yet, the frame space starts empty. Returns the blocks whose bytes differ from the
+    /// previous frame's list (new, another hash, or no longer listed), for the image store.
+    pub fn begin_frame(&mut self, frame: usize, dirty: &RangeSet) -> Result<BTreeSet<u64>, String> {
+        let t0 = std::time::Instant::now();
+        let changed = self.load_frame(frame, dirty)?;
+        self.stats.upload_ms = t0.elapsed().as_secs_f64() * 1e3;
+        Ok(changed)
+    }
+
+    fn load_frame(&mut self, frame: usize, dirty: &RangeSet) -> Result<BTreeSet<u64>, String> {
+        let save = self.host.save().clone();
+        let list = save.frame_blocks(frame)?;
+        let mut stats = ArenaStats { runs: self.runs_table.len(), ..ArenaStats::default() };
+        // The blocks the save can give, and where this frame's live ones lie.
+        let mut live = RangeSet::default();
+        let mut data: HashMap<u64, Arc<Vec<u8>>> = HashMap::with_capacity(list.len());
+        let mut listed: Vec<(u64, u64)> = list.iter().map(|(&a, &h)| (a, h)).collect();
+        listed.sort_unstable();
+        for (addr, hash) in listed {
+            match save.raw_block(hash) {
+                Ok(d) => {
+                    if !self.places.contains_key(&addr) {
+                        return Err(format!("frame {frame} lists block {addr:#x}, which is not in this arena's frames"));
+                    }
+                    live.add(addr, addr + d.len() as u64);
+                    stats.blocks += 1;
+                    stats.bytes += d.len() as u64;
+                    data.insert(addr, d);
+                }
+                Err((kind, why)) => stats.problems.push((kind.to_string(), addr, why)),
+            }
+        }
+        let send: Vec<u64> = upload_plan(&self.uploaded, &list, dirty).into_iter().filter(|a| data.contains_key(a)).collect();
+        // A block device work wrote no longer holds what was uploaded, whether or not this frame lists it.
+        self.uploaded.retain(|a, _| !dirty.overlaps(*a, *a + BLOCK_BYTES));
+        let blocks: Vec<(u64, Arc<Vec<u8>>)> = send.iter().map(|a| (*a, data[a].clone())).collect();
+        let places: Vec<(usize, u64)> = send.iter().map(|a| self.places[a]).collect();
+        upload(&self.runs, &blocks, &places)?;
+        for a in &send {
+            self.uploaded.insert(*a, list[a]);
+        }
+        stats.uploaded_blocks = send.len() as u64;
+        stats.uploaded_bytes = blocks.iter().map(|b| b.1.len() as u64).sum();
+        let changed = match &self.prev_list {
+            Some(prev) => changed_blocks(prev, &list),
+            None => BTreeSet::new(),
+        };
+        self.table = Arc::new(LiveTable::new(self.runs_table.clone(), live));
+        self.prev_list = Some(list);
+        self.save_holes = save.meta.holes[frame].clone();
+        self.written = Arc::new(Written::default());
+        self.space = FrameSpace::default();
+        self.stats = stats;
+        Ok(changed)
+    }
+
+    /// The runs seen through the current frame's blocks.
+    pub fn table(&self) -> Arc<LiveTable> {
         self.table.clone()
     }
 
@@ -370,11 +551,13 @@ impl GpuArena {
     /// Where a CP op on `r` goes. A new frame-space block gets its buffer here; the second value is then
     /// (buffer, guest base, length) for the recorder (`VkRecorder::add_run`).
     pub fn cp_target(&mut self, r: GuestRange) -> Result<(BufRef, Option<(vk::Buffer, u64, u64)>), &'static str> {
-        match self.space.place_write(&self.table, r)? {
+        match self.space.place_write(&*self.table, r)? {
             Place::Run(i, off) => Ok((BufRef { buffer: self.runs[i].buffer, offset: off, len: r.len }, None)),
             Place::Space { block, offset, new } => {
                 let mut added = None;
-                if new {
+                // (A later frame of a session finds the block's buffer from an earlier one: made once, and its old bytes
+                // are not readable, the frame space's written set starts empty.)
+                if new && !self.space_bufs.contains_key(&block) {
                     let (buffer, memory) = ctx().device_buffer(BLOCK_BYTES, arena_usage()).map_err(|_| ARENA_FRAME_SPACE_ALLOC)?;
                     self.space_bufs.insert(block, (buffer, memory));
                     added = Some((buffer, block, BLOCK_BYTES));
@@ -430,14 +613,14 @@ fn free_runs(runs: &[Run]) {
 
 impl Arena for GpuArena {
     fn locate(&self, r: GuestRange) -> Result<BufRef, &'static str> {
-        Ok(self.bufref(self.space.place_read(&self.table, r)?, r.len))
+        Ok(self.bufref(self.space.place_read(&*self.table, r)?, r.len))
     }
 
     fn read(&self, r: GuestRange, out: &mut [u8]) -> Result<(), &'static str> {
         if out.len() as u64 != r.len {
             return Err("arena_read_length");
         }
-        self.space.place_read(&self.table, r)?;
+        self.space.place_read(&*self.table, r)?;
         if self.written.overlaps(r.base, r.base + r.len) {
             return Err(refusal::DESC_BLOCK_GPU_WRITTEN);
         }
@@ -639,6 +822,62 @@ mod tests {
             let want = t.find(r).map(|(i, o)| Place::Run(i, o));
             assert_eq!(fs.place_read(&t, r), want, "{r:?}");
         }
+    }
+
+    fn live_of(runs: &Arc<RunTable>, blocks: &[(u64, u64)]) -> LiveTable {
+        let mut live = RangeSet::default();
+        for &(a, l) in blocks {
+            live.add(a, a + l);
+        }
+        LiveTable::new(runs.clone(), live)
+    }
+
+    #[test]
+    fn live_set_refuses_unlisted_blocks() {
+        // Three adjacent blocks are one run of the session; the frame lists only the first and the third.
+        let runs = Arc::new(RunTable::new(vec![(0x10_0000, 3 * B)]));
+        let t = live_of(&runs, &[(0x10_0000, B), (0x12_0000, B)]);
+        assert_eq!(t.find(gr(0x10_0000, 16)), Ok((0, 0)));
+        assert_eq!(t.find(gr(0x12_0010, 16)), Ok((0, 2 * B + 0x10)));
+        assert_eq!(t.find(gr(0x11_0000, 16)), Err(hole::ARENA_GAP), "a block only another frame lists");
+        assert_eq!(t.find(gr(0x10_fff8, 16)), Err(hole::ARENA_GAP), "a range into an unlisted block");
+        assert!(t.contains(0x10_0000, B) && !t.contains(0x10_0000, 2 * B));
+        // Listed neighbours give one range.
+        let both = live_of(&runs, &[(0x10_0000, B), (0x11_0000, B)]);
+        assert_eq!(both.find(gr(0x10_fff8, 16)), Ok((0, B - 8)));
+        // Frame space follows the live blocks: an unlisted block of a run takes CP writes like a block outside every run.
+        let fs = FrameSpace::default();
+        assert_eq!(fs.place_write(&t, gr(0x11_0010, 8)), Ok(Place::Space { block: 0x11_0000, offset: 0x10, new: true }));
+        assert_eq!(fs.place_write(&t, gr(0x10_0010, 8)), Ok(Place::Run(0, 0x10)), "a listed block keeps its run");
+        assert_eq!(fs.place_read(&t, gr(0x11_0010, 8)), Err(hole::ARENA_GAP), "nothing written there yet");
+        // With every block live it answers as the plain run table (a one-frame run).
+        let one = live_of(&runs, &[(0x10_0000, 3 * B)]);
+        for r in [gr(0x10_0000, 4), gr(0x12_fffc, 4), gr(0x12_fffc, 8), gr(0x13_0000, 4), gr(0x0f_0000, 4), gr(0x10_fff8, 16)] {
+            assert_eq!(Layout::find(&one, r), runs.find(r), "{r:?}");
+        }
+    }
+
+    #[test]
+    fn upload_plan_sends_new_changed_and_dirty_only() {
+        let uploaded: HashMap<u64, u64> = [(0x10_0000, 1), (0x11_0000, 2), (0x12_0000, 3)].into_iter().collect();
+        // List: the first the same, the second another hash, the third the same but written by device work, a new fourth.
+        let list: HashMap<u64, u64> = [(0x10_0000, 1), (0x11_0000, 22), (0x12_0000, 3), (0x13_0000, 4)].into_iter().collect();
+        let mut dirty = RangeSet::default();
+        dirty.add(0x12_0100, 0x12_0200);
+        // A write in a block the frame does not list sends nothing for it.
+        dirty.add(0x40_0000, 0x40_0010);
+        assert_eq!(upload_plan(&uploaded, &list, &dirty), vec![0x11_0000, 0x12_0000, 0x13_0000]);
+        assert!(upload_plan(&uploaded, &list, &RangeSet::default()).contains(&0x11_0000));
+        assert_eq!(upload_plan(&uploaded, &list, &RangeSet::default()), vec![0x11_0000, 0x13_0000], "nothing dirty: the same block stays");
+        assert_eq!(upload_plan(&HashMap::new(), &list, &RangeSet::default()).len(), 4, "the first frame sends all");
+    }
+
+    #[test]
+    fn changed_blocks_are_new_other_or_dropped() {
+        let prev: HashMap<u64, u64> = [(1 * B, 10), (2 * B, 20), (3 * B, 30)].into_iter().collect();
+        let list: HashMap<u64, u64> = [(1 * B, 10), (2 * B, 21), (4 * B, 40)].into_iter().collect();
+        assert_eq!(changed_blocks(&prev, &list).into_iter().collect::<Vec<_>>(), vec![2 * B, 3 * B, 4 * B]);
+        assert!(changed_blocks(&list, &list).is_empty());
     }
 
     #[test]

@@ -457,6 +457,31 @@ fn a_new_command_buffer_starts_the_state_from_nothing() {
 }
 
 #[test]
+fn close_forgets_the_emitted_state() {
+    let mut r = rig();
+    script_textured(&mut r, 0x1000, 0x10_0100);
+    let regs = regs_with(0x10d0980000);
+    r.auto(&regs);
+    r.close();
+    // The same command buffer handle, but recording was begun again after a submit: its state is undefined (Vulkan spec),
+    // so the next draw sets all state from nothing.
+    r.auto(&regs);
+    r.close();
+    let log = r.take();
+    assert_eq!(count(&log, "state cb1 old false"), 2, "{log:#?}");
+    assert_eq!(count(&log, "state cb1 old true"), 0, "{log:#?}");
+}
+
+#[test]
+fn a_stage_whose_code_changed_in_a_later_frame_is_refused() {
+    use super::code_changed;
+    assert!(!code_changed(None, 7, 0), "first sight");
+    assert!(!code_changed(Some((7, 0)), 9, 0), "another hash in the same frame is what a one-frame run always allowed");
+    assert!(!code_changed(Some((7, 0)), 7, 3), "the same code in a later frame");
+    assert!(code_changed(Some((7, 0)), 9, 3), "other code in a later frame");
+}
+
+#[test]
 fn buffers_are_aligned_down_and_their_info_block_holds_the_bias() {
     let mut r = rig();
     // The V# at guest 0x100110: arena offset 0x110, device alignment 256: bound at 0x100 with bias 0x10.

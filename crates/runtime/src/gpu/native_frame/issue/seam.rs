@@ -43,6 +43,7 @@ use super::super::reader::CommandCtx;
 use super::super::regs::Regs;
 use crate::gpu::native_pass::direct::store_id::MrtClasses;
 use ash::vk;
+use std::collections::BTreeSet;
 use std::fmt;
 use std::sync::Arc;
 
@@ -196,6 +197,18 @@ pub struct Surface {
     pub aspect: vk::ImageAspectFlags,
 }
 
+/// What a later frame of a session tells the image store when it starts (the first frame of a run needs none).
+#[derive(Clone, Debug)]
+pub struct FrameStart {
+    /// The save's frame number.
+    pub frame: usize,
+    /// 64 KiB guest blocks whose bytes in this frame's list differ from the previous frame's: new, another hash, or
+    /// no longer listed. A surface kept from an earlier frame whose range meets one is stale.
+    pub changed: Arc<BTreeSet<u64>>,
+    /// The frame that just ended had any hole (a surface it wrote may be only partly right).
+    pub prev_incomplete: bool,
+}
+
 /// Lane D: surfaces from saved memory and registers. A surface is created at its first use and found again by its
 /// guest base, so a texture read after a target or a compute write in this frame is the same image. Contents of
 /// a surface read before anything in the frame wrote it: detiled from the arena through `detile.rs` when the save
@@ -227,6 +240,11 @@ pub trait ImageStore {
     /// a later read of the surface is of contents the frame's writer did not produce (named `read_before_write`).
     fn refused_write(&mut self, base: u64) {
         let _ = base;
+    }
+    /// The next frame of a session starts (every earlier frame was submitted and waited for): what was written is
+    /// remembered, the frame's own record starts empty. Nothing by default.
+    fn begin_frame(&mut self, f: &FrameStart) {
+        let _ = f;
     }
 }
 
@@ -294,6 +312,8 @@ pub trait DrawConsumer {
     /// Ends an open rendering instance. The walk calls it before anything it records itself (a CP op, a read
     /// back, a dispatch, the final copy); the next draw begins rendering again.
     fn close(&mut self, cx: &mut Ctx<'_>);
+    /// The next frame of a session starts: per-frame state (a ring of draw data, the last recorded state) starts over.
+    fn begin_frame(&mut self) {}
 }
 
 /// Lane G: called by the walk at each dispatch, as `compute::DispatchSink` (`program`: the registered content
@@ -303,6 +323,8 @@ pub trait DispatchConsumer {
     /// Called once after the last command and the final copy, before the final submit: what the dispatches left on the
     /// device that only the CPU can name (a hole per finding). Nothing by default.
     fn frame_end(&mut self, _cx: &mut Ctx<'_>) {}
+    /// The next frame of a session starts: per-frame state (ranges written, watchdog slots, the data ring) starts over.
+    fn begin_frame(&mut self) {}
 }
 
 // ---------------------------------------------------------------------------------------------

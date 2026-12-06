@@ -56,6 +56,9 @@ pub mod refusal {
     pub const DRAW_PREDICATED: &str = "draw_predicated_unproven";
     pub const DRAW_INSTANCES: &str = "draw_instances_unsupported";
     pub const STAGE_PREPARE_FAILED: &str = "stage_prepare_failed";
+    /// A stage address whose code hashed to another value in an earlier frame of the session: the registration the
+    /// store's pair was built with is no longer proven for it.
+    pub const STAGE_CODE_CHANGED: &str = "stage_code_changed";
     pub const PRIMITIVE_UNSUPPORTED: &str = "primitive_unsupported";
     /// A rect list needs the geometry stage the store pair does not carry.
     pub const RECT_LIST: &str = "rect_list_unsupported";
@@ -149,6 +152,8 @@ pub struct StagePair {
 /// Where a draw's stages come from.
 pub trait Stages {
     fn prepare(&mut self, regs: &Regs) -> Result<StagePair, &'static str>;
+    /// The next frame of a session starts.
+    fn begin_frame(&mut self) {}
 }
 
 struct RegView<'a>(&'a Regs);
@@ -169,6 +174,10 @@ pub struct OldStages {
     pub last_error: Option<String>,
     /// Stage addresses whose shader object was registered (see `register`).
     registered: std::collections::HashSet<u64>,
+    /// The code hash each stage address had when first prepared, and the frame of the session it was.
+    seen: std::collections::HashMap<u64, (u64, u64)>,
+    /// The frame of the session (0 for the first).
+    frame: u64,
 }
 
 impl OldStages {
@@ -183,18 +192,43 @@ impl OldStages {
     }
 }
 
+/// Whether a stage address's code hash `now` contradicts the one it had in an earlier frame (`seen`: hash and frame).
+pub fn code_changed(seen: Option<(u64, u64)>, now: u64, frame: u64) -> bool {
+    matches!(seen, Some((hash, first)) if first < frame && hash != now)
+}
+
+impl OldStages {
+    fn note_code(&mut self, addr: u64, hash: u64) -> Result<(), &'static str> {
+        let seen = self.seen.get(&addr).copied();
+        if code_changed(seen, hash, self.frame) {
+            return Err(refusal::STAGE_CODE_CHANGED);
+        }
+        self.seen.entry(addr).or_insert((hash, self.frame));
+        Ok(())
+    }
+}
+
 impl Stages for OldStages {
     fn prepare(&mut self, regs: &Regs) -> Result<StagePair, &'static str> {
         let view = RegView(regs);
-        self.register(shaders::ngg_addr_of(&view));
-        self.register(shaders::ps_addr_of(&view));
+        let (vs_addr, ps_addr) = (shaders::ngg_addr_of(&view), shaders::ps_addr_of(&view));
+        self.register(vs_addr);
+        self.register(ps_addr);
         let mut fail = |e: String| {
             self.last_error = Some(e);
             refusal::STAGE_PREPARE_FAILED
         };
         let vs = shaders::prepare_ngg(&view).map_err(&mut fail)?;
-        let ps = if shaders::ps_addr_of(&view) != 0 { Some(shaders::prepare_ps(&view).map_err(&mut fail)?) } else { None };
+        let ps = if ps_addr != 0 { Some(shaders::prepare_ps(&view).map_err(&mut fail)?) } else { None };
+        self.note_code(vs_addr, vs.code_hash)?;
+        if let Some(p) = &ps {
+            self.note_code(ps_addr, p.code_hash)?;
+        }
         Ok(StagePair { vertex: StageIo::of(&vs), pixel: ps.as_ref().map(StageIo::of) })
+    }
+
+    fn begin_frame(&mut self) {
+        self.frame += 1;
     }
 }
 
@@ -226,6 +260,8 @@ pub trait DrawDevice {
     /// The 8-byte SGPR push range: the dword offsets of the vertex and the pixel stage's data.
     fn push_sgpr_bases(&mut self, cb: vk::CommandBuffer, layout: vk::PipelineLayout, bases: [u32; 2]);
     fn draw(&mut self, cb: vk::CommandBuffer, vertices: u32);
+    /// The next frame of a session starts (the last was submitted and waited for): data given out by `upload` may be reused.
+    fn begin_frame(&mut self) {}
 }
 
 /// Bytes of the SGPR data ring: a draw's stages take a few KiB each.
@@ -271,6 +307,10 @@ impl DrawDevice for VkDraw {
         unsafe { std::ptr::copy_nonoverlapping(words.as_ptr().cast::<u8>(), self.mapped.add(at as usize), bytes as usize) };
         self.used = at + bytes;
         Ok(BufRef { buffer: self.ring, offset: at, len: bytes })
+    }
+
+    fn begin_frame(&mut self) {
+        self.used = 0;
     }
 
     fn begin_rendering(&mut self, cb: vk::CommandBuffer, views: &PassViews) {
@@ -964,6 +1004,16 @@ impl DrawConsumer for DrawLane {
 
     fn close(&mut self, _cx: &mut Ctx<'_>) {
         self.end_group();
+        // Command buffer state is undefined when recording begins again (Vulkan spec, vkBeginCommandBuffer), and the
+        // recorder begins the same handle after each submit: the emitted state of before the close proves nothing.
+        self.last = None;
+    }
+
+    fn begin_frame(&mut self) {
+        self.end_group();
+        self.last = None;
+        self.dev.begin_frame();
+        self.stages.begin_frame();
     }
 }
 

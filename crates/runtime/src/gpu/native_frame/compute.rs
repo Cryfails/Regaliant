@@ -1025,6 +1025,9 @@ impl SeamCompute {
         self.written.clear();
         self.watchdog.clear();
         self.gpu.reset();
+        // An analysis that failed was judged on the memory of its frame: the next frame judges its own. (One that
+        // succeeded is of code that hashed to its key: it holds for any frame.)
+        self.facts.retain(|_, f| f.is_ok());
     }
 
     /// The analysis plan of the program at `addr`, proven to be the program the walk named by its hash.
@@ -1359,6 +1362,10 @@ impl SeamCompute {
 }
 
 impl DispatchConsumer for SeamCompute {
+    fn begin_frame(&mut self) {
+        self.new_frame();
+    }
+
     fn dispatch(&mut self, at: &At, d: &DispatchPacket, program: u64, regs: &Regs, cx: &mut Ctx<'_>) -> Verdict {
         let mut notes = Vec::new();
         match self.run(at, d, program, regs, cx, &mut notes) {

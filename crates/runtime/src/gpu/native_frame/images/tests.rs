@@ -1591,7 +1591,7 @@ fn saved_rgba(base: u64, vkformat: i32) -> SavedTexels {
 }
 
 fn plan_of(s: &TextureSpec) -> Plan {
-    Plan { base: s.t.base, format: s.format, width: s.t.width, height: s.t.height, levels: s.levels, layers: s.layers, cube: false, volume: s.dim == Dim::D3, depth: s.depth, made: Made::Texture, layout: s.layout.clone(), start_hole: None, stencil_hole: false, view: view_fill(s) }
+    Plan { base: s.t.base, format: s.format, width: s.t.width, height: s.t.height, levels: s.levels, layers: s.layers, cube: false, volume: s.dim == Dim::D3, depth: s.depth, made: Made::Texture, layout: s.layout.clone(), start_hole: None, stencil_hole: false, view: view_fill(s), dcc_saved: false }
 }
 
 #[test]
@@ -1626,8 +1626,9 @@ fn a_gpu_written_texture_takes_the_saved_texels_when_the_spec_matches() {
     let done = first_upload(&plan_of(&s), layout, &arena, &mut names, &mut staging, &mut regions);
     assert!(names.is_empty(), "no read_before_write, no other hole: {names:?}");
     assert_eq!(done.len(), 3);
-    // The view's levels 1..=5 of each layer, the bytes the save holds, each region at its own aligned offset.
-    assert_eq!(regions.len(), 3 * 5);
+    // The saved image holds all 6 levels of the plan: every level of each layer, the bytes the save holds, each region at
+    // its own aligned offset.
+    assert_eq!(regions.len(), 3 * 6);
     let saved = &arena.texels[0];
     for r in &regions {
         let (off, w, h) = saved.region(r.mip, r.layer).unwrap();
@@ -1636,7 +1637,13 @@ fn a_gpu_written_texture_takes_the_saved_texels_when_the_spec_matches() {
         let n = w as usize * h as usize * 4;
         assert_eq!(&staging[r.buffer_offset as usize..r.buffer_offset as usize + n], &saved.data[off as usize..off as usize + n], "level {} layer {}", r.mip, r.layer);
     }
-    assert!(regions.iter().all(|r| (1..=5).contains(&r.mip)), "nothing of level 0, which no view reaches");
+    assert!(regions.iter().all(|r| r.mip <= 5));
+    let mut names2 = BTreeSet::new();
+    let (_, range) = first_upload_range(&plan_of(&s), layout, &arena, &mut names2, &mut Vec::new(), &mut Vec::new());
+    assert_eq!(range, Some((0, 5)), "the whole chain was filled");
+    assert!(saved_whole(&arena, Made::Texture, false, base, s.format, s.t.width, s.t.height, s.layers, s.depth, s.levels).is_some());
+    // A colour target takes the saved texels only when it has DCC.
+    assert!(saved_whole(&arena, Made::Color, false, base, s.format, s.t.width, s.t.height, s.layers, s.depth, s.levels).is_none());
     // Where it must change nothing: a texture the save holds no texels for keeps the refusal, with no extra name.
     let none = WithTexels { run: OneRun { base, bytes: Vec::new(), save_holes: holes.clone() }, texels: Vec::new() };
     let (mut names, mut staging, mut regions) = (BTreeSet::new(), Vec::new(), Vec::new());
@@ -1666,6 +1673,45 @@ fn a_gpu_written_texture_takes_the_saved_texels_when_the_spec_matches() {
         assert_eq!(names, vec![name::GPU_IMAGE_SAVED_SPEC_DIFFERS, hole::READ_BEFORE_WRITE], "case {i}");
         assert!(done.is_empty() && regions.is_empty(), "case {i}");
     }
+}
+
+#[test]
+fn the_view_check_asks_only_for_the_levels_the_view_reads() {
+    let none = |_: u32| false;
+    // Filled (0,0) like a level-0 store's image (the Hi-Z chain of 9 levels).
+    // A store-only view of an unfilled level passes.
+    assert_eq!(view_levels_check((0, 0), 3, 3, true, false, none, none), None);
+    // A storage view that reads is one level: the base.
+    assert_eq!(view_levels_check((0, 0), 3, 8, true, true, none, none), Some(name::TEXTURE_VIEW_UNFILLED));
+    assert_eq!(view_levels_check((0, 0), 0, 8, true, true, none, none), None);
+    // A plain read of 0..8 reaches the unfilled levels.
+    assert_eq!(view_levels_check((0, 0), 0, 8, false, true, none, none), Some(name::TEXTURE_VIEW_UNFILLED));
+    // A level a command that ran wrote counts.
+    assert_eq!(view_levels_check((0, 0), 0, 2, false, true, |l| l > 0, none), None);
+    // A refused writer of the level: the read is refused under its root name.
+    assert_eq!(view_levels_check((0, 0), 0, 8, false, true, none, |l| l == 4), Some(hole::READ_BEFORE_WRITE));
+    // Must change nothing: with no writer tried, a read of an unfilled level is still `texture_view_unfilled`, and
+    // levels inside the filled interval pass.
+    assert_eq!(view_levels_check((1, 3), 1, 3, false, true, none, none), None);
+    assert_eq!(view_levels_check((1, 3), 0, 3, false, true, none, none), Some(name::TEXTURE_VIEW_UNFILLED));
+}
+
+#[test]
+fn a_dcc_texture_has_no_start_hole_only_when_saved_texels_fit_whole() {
+    use crate::gpu::native_frame::issue::seam::fakes::OneRun;
+    let s = texture_spec(&view_tsharp(6, 1, 5, 3)).unwrap();
+    let base = s.t.base;
+    let holes = vec![(GuestRange { base, len: 1 << 20 }, "gpu_image_contents".to_string())];
+    let mk = |texels: Vec<SavedTexels>| WithTexels { run: OneRun { base, bytes: Vec::new(), save_holes: holes.clone() }, texels };
+    let fits = mk(vec![saved_rgba(base, vk::Format::R8G8B8A8_UNORM.as_raw())]);
+    assert!(saved_whole(&fits, Made::Texture, false, base, s.format, s.t.width, s.t.height, s.layers, s.depth, s.levels).is_some());
+    // No saved texels: the hole stays.
+    assert!(saved_whole(&mk(Vec::new()), Made::Texture, false, base, s.format, s.t.width, s.t.height, s.layers, s.depth, s.levels).is_none());
+    // Saved levels that stop short of the plan's: not whole, the hole stays.
+    let mut short = saved_rgba(base, vk::Format::R8G8B8A8_UNORM.as_raw());
+    short.levels = 5;
+    short.data.truncate(short.data.len() / 2);
+    assert!(saved_whole(&mk(vec![short]), Made::Texture, false, base, s.format, s.t.width, s.t.height, s.layers, s.depth, s.levels).is_none());
 }
 
 // ---- Depth and stencil planes ----

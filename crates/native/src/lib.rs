@@ -25,6 +25,7 @@
 //! - [`store`]: the pipeline store, a file of the driver's cache data a
 //!   pipeline (NATIVE-DESIGN.md 9 step 3).
 
+pub mod addrbook;
 pub mod capture;
 pub mod check;
 pub mod compile;

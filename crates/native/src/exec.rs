@@ -953,6 +953,10 @@ pub struct Stats {
     pub readback_bytes: u64,
     /// Images made zeroed (`images::zero_images`).
     pub images_zeroed: u64,
+    /// Images whose T# named more levels than their extent's chain has, made with the chain's
+    /// (`images::chain_levels`), and the uploads, stores and copies aimed past it left out.
+    pub levels_clamped: u64,
+    pub past_chain: u64,
     /// Time in `flush` (sparse binds and the submission), and the binds.
     pub flush_ns: u64,
     /// The submission thread's own time (`Submitter`), as of the last submission, and its time

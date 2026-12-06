@@ -11280,7 +11280,7 @@ impl Run {
             if shares_textures() {
                 crate::info!("native exec: its own images (not over main's memory): {}", self.img.private_report());
             }
-            crate::info!("native exec: images made zeroed {} so far", self.ex.stats.images_zeroed);
+            crate::info!("native exec: images made zeroed {} so far; made with fewer levels than their T#s name (their extent's chain) {}, uploads and stores past that chain left out {}", self.ex.stats.images_zeroed, self.ex.stats.levels_clamped, self.ex.stats.past_chain);
             if shares_textures() {
                 let st = &self.img.stats;
                 crate::info!("native exec: images over main's memory so far: {} made ({} of them promoted), {} given up ({} for the executor's writes, {} main dropped or moved), {} images superseded", st.shared, st.promoted, st.share_retired, st.unshared, st.share_dropped, st.superseded);
@@ -13131,6 +13131,12 @@ impl Run {
         if let Some(im) = self.imports.as_ref() {
             let w: Vec<String> = addrs.iter().map(|&a| im.which(a)).collect();
             crate::error!("native exec: the faulting addresses against the imports: {}", if w.is_empty() { "none reported".to_string() } else { w.join("; ") });
+        }
+        // (What the driver had bound at each faulting address and what it unbound there lately,
+        // as it reported them: `native::addrbook`.)
+        if self.ex.gpu.book_on() {
+            let w: Vec<String> = addrs.iter().map(|&a| ::native::addrbook::which(a)).collect();
+            crate::error!("native exec: the faulting addresses against the device's address bindings ({}): {}", ::native::addrbook::census(), if w.is_empty() { "none reported".to_string() } else { w.join("; ") });
         }
     }
 
@@ -16492,7 +16498,7 @@ fn run(rx: Receiver<Msg>) {
             // needed, in the single cache file's place. `DS_NATIVE_STORE=0`: the file instead.)
             let store_dir = super::native_cache().join("native-store");
             let stored = ::native::store::device_for_store() && g.open_store(store_dir.clone(), ::native::store::budget());
-            crate::info!("native exec: graphics pipelines by stage (NATIVE-DESIGN.md 9 step 4): {} (the device: {})", if g.gfx_libs.is_some() && ::native::exec::gpl_in_play() { "on" } else if g.gfx_libs.is_some() { "off (DS_NATIVE_GPL=0)" } else { "off" }, g.gpl_said);
+            crate::info!("native exec: graphics pipelines by stage (NATIVE-DESIGN.md 9 step 4): {} (the device: {}); the address book (a lost device's faulting addresses named): {}", if g.gfx_libs.is_some() && ::native::exec::gpl_in_play() { "on" } else if g.gfx_libs.is_some() { "off (DS_NATIVE_GPL=0)" } else { "off" }, g.gpl_said, if g.book_on() { "on" } else if ::native::addrbook::on() { "off (the driver reports no bindings)" } else { "off (DS_NATIVE_ADDRESS_BOOK=0)" });
             if ::native::store::device_for_store() {
                 crate::info!(
                     "native exec: the pipeline store {} ({}); the driver's own cache {} (pipeline binaries: {}); the driver asked whether a pipeline's data makes it: {}",

@@ -132,6 +132,8 @@ pub struct Gpu {
     pub gfx_libs: Option<std::sync::Arc<crate::exec::GfxLibs>>,
     /// What the device said about pipeline libraries, for the log.
     pub gpl_said: String,
+    /// The address book's messenger (`addrbook`), where the driver reports bindings.
+    book: Option<(ash::ext::debug_utils::Instance, vk::DebugUtilsMessengerEXT)>,
     /// The pipeline cache (`load_pipeline_cache`, kept in a file), null
     /// without one, and whether pipelines were made since it was saved.
     pub pcache: vk::PipelineCache,
@@ -589,8 +591,21 @@ impl Gpu {
         let inst_exts = unsafe { entry.enumerate_instance_extension_properties(None) }.unwrap_or_default();
         let inst_has = |n: &std::ffi::CStr| inst_exts.iter().any(|e| e.extension_name_as_c_str().is_ok_and(|x| x == n));
         let want_surface = inst_has(ash::khr::surface::NAME) && inst_has(ash::khr::win32_surface::NAME);
-        let iexts: Vec<*const std::ffi::c_char> = if want_surface { vec![ash::khr::surface::NAME.as_ptr(), ash::khr::win32_surface::NAME.as_ptr()] } else { Vec::new() };
+        let mut iexts: Vec<*const std::ffi::c_char> = if want_surface { vec![ash::khr::surface::NAME.as_ptr(), ash::khr::win32_surface::NAME.as_ptr()] } else { Vec::new() };
+        // (The device's address bindings reported to the book through a messenger, `addrbook`.)
+        let want_book = crate::addrbook::on() && inst_has(ash::ext::debug_utils::NAME);
+        if want_book {
+            iexts.push(ash::ext::debug_utils::NAME.as_ptr());
+        }
         let instance = vkr(unsafe { entry.create_instance(&vk::InstanceCreateInfo::default().application_info(&app).enabled_extension_names(&iexts), None) }, "instance")?;
+        let mut book = if want_book {
+            let du = ash::ext::debug_utils::Instance::new(&entry, &instance);
+            let sev = vk::DebugUtilsMessageSeverityFlagsEXT::VERBOSE | vk::DebugUtilsMessageSeverityFlagsEXT::INFO | vk::DebugUtilsMessageSeverityFlagsEXT::WARNING | vk::DebugUtilsMessageSeverityFlagsEXT::ERROR;
+            let ci = vk::DebugUtilsMessengerCreateInfoEXT::default().message_severity(sev).message_type(vk::DebugUtilsMessageTypeFlagsEXT::DEVICE_ADDRESS_BINDING).pfn_user_callback(Some(crate::addrbook::callback));
+            unsafe { du.create_debug_utils_messenger(&ci, None) }.ok().map(|m| (du, m))
+        } else {
+            None
+        };
         let surface_i = want_surface.then(|| ash::khr::surface::Instance::new(&entry, &instance));
         let win32_i = want_surface.then(|| ash::khr::win32_surface::Instance::new(&entry, &instance));
         let pdevs = vkr(unsafe { instance.enumerate_physical_devices() }, "devices")?;
@@ -703,6 +718,17 @@ impl Gpu {
         };
         if want_fault {
             ext_names.push(ash::ext::device_fault::NAME.as_ptr());
+        }
+        // (The address bindings, for the book's messenger: `addrbook`.)
+        let mut abr = vk::PhysicalDeviceAddressBindingReportFeaturesEXT::default().report_address_binding(true);
+        let want_abr = book.is_some() && has_ext(ash::ext::device_address_binding_report::NAME) && {
+            let mut q = vk::PhysicalDeviceAddressBindingReportFeaturesEXT::default();
+            let mut f2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut q);
+            unsafe { instance.get_physical_device_features2(pick, &mut f2) };
+            q.report_address_binding == vk::TRUE
+        };
+        if want_abr {
+            ext_names.push(ash::ext::device_address_binding_report::NAME.as_ptr());
         }
         // (Only with `DS_NATIVE_EXEC_CHECKPOINTS=1`, for a hunt: a hang or a lost device then
         // names its dispatch or draw. On by default from 2026-11-28 to 2026-12-03, they cost the
@@ -841,6 +867,9 @@ impl Gpu {
         if want_fault {
             dinfo = dinfo.push_next(&mut faultf);
         }
+        if want_abr {
+            dinfo = dinfo.push_next(&mut abr);
+        }
         if want_mr {
             dinfo = dinfo.push_next(&mut mr_f).push_next(&mut ucf_f);
         }
@@ -858,6 +887,11 @@ impl Gpu {
             }
         }
         let device = vkr(unsafe { instance.create_device(pick, &dinfo, None) }, "device")?;
+        if !want_abr {
+            if let Some((du, m)) = book.take() {
+                unsafe { du.destroy_debug_utils_messenger(m, None) };
+            }
+        }
         let pbin = if want_pbin && bins_asked { unsafe { crate::pbin::Fns::load(&instance, pick, device.handle()) }.map(std::sync::Arc::new) } else { None };
         let cond = want_cond.then(|| ash::ext::conditional_rendering::Device::new(&instance, &device));
         let fault = want_fault.then(|| ash::ext::device_fault::Device::new(&instance, &device));
@@ -901,7 +935,12 @@ impl Gpu {
         } else {
             (None, gpl_said)
         };
-        Ok(Gpu { _entry: entry, instance, pdev: pick, device, queue, family, cqueue, jqueue, share_families, name, driver_id: format!("{:08x}-{}", props.driver_version, props.pipeline_cache_uuid.iter().map(|b| format!("{b:02x}")).collect::<String>()), subgroup_size, sparse: sparse_ok, sparse_strict: sparse_ok && props.sparse_properties.residency_non_resident_strict == vk::TRUE, partitioned: want_part, ext_host, import_align, max_reconv: want_mr, mem, heap_layout, heap_pool, heap_set, cmd_pool, cond, fault, ckpt, marker, sampler_aniso: base.sampler_anisotropy == vk::TRUE, mirror_clamp: have12.sampler_mirror_clamp_to_edge == vk::TRUE, ext_mem, device_uuid, pcache: vk::PipelineCache::null(), pcache_path: None, pcache_dirty: std::sync::atomic::AtomicBool::new(false), pcache_saver: std::sync::Mutex::new(None), surface_i, win32_i, swapchain_d, pqueue, memory_budget, pbin, pbin_internal_off, pbin_said, cache_control, store: None, gfx_libs, gpl_said })
+        Ok(Gpu { _entry: entry, instance, pdev: pick, device, queue, family, cqueue, jqueue, share_families, name, driver_id: format!("{:08x}-{}", props.driver_version, props.pipeline_cache_uuid.iter().map(|b| format!("{b:02x}")).collect::<String>()), subgroup_size, sparse: sparse_ok, sparse_strict: sparse_ok && props.sparse_properties.residency_non_resident_strict == vk::TRUE, partitioned: want_part, ext_host, import_align, max_reconv: want_mr, mem, heap_layout, heap_pool, heap_set, cmd_pool, cond, fault, ckpt, marker, sampler_aniso: base.sampler_anisotropy == vk::TRUE, mirror_clamp: have12.sampler_mirror_clamp_to_edge == vk::TRUE, ext_mem, device_uuid, pcache: vk::PipelineCache::null(), pcache_path: None, pcache_dirty: std::sync::atomic::AtomicBool::new(false), pcache_saver: std::sync::Mutex::new(None), surface_i, win32_i, swapchain_d, pqueue, memory_budget, pbin, pbin_internal_off, pbin_said, cache_control, store: None, gfx_libs, gpl_said, book })
+    }
+
+    /// Whether the driver reports the device's address bindings to the book (`addrbook`).
+    pub fn book_on(&self) -> bool {
+        self.book.is_some()
     }
 
     /// The video memory budget's probe, for another thread (`Budget`).
@@ -920,12 +959,14 @@ impl Gpu {
 
     /// A buffer usable as storage and by device address; host-visible and
     /// mapped when `host`.
+    #[track_caller]
     pub fn buffer(&self, size: u64, host: bool) -> Result<Buffer, String> {
         self.buffer_usage(size, host, vk::BufferUsageFlags::empty())
     }
 
     /// A buffer as `buffer` makes it, with `extra` usage beside (the guard's
     /// scratch: indirect commands read it).
+    #[track_caller]
     pub fn buffer_usage(&self, size: u64, host: bool, extra: vk::BufferUsageFlags) -> Result<Buffer, String> {
         let want = if host { vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT } else { vk::MemoryPropertyFlags::DEVICE_LOCAL };
         self.buffer_in(size, want, host, extra)
@@ -936,6 +977,7 @@ impl Gpu {
     /// is the write-combined one here, read one uncached access at a time (~110 ns a dword: the
     /// write-backs' gather ring cost the guest thread 1-3.6 s a gather, NATIVE-FINDINGS.md
     /// 2026-12-04 morning).
+    #[track_caller]
     pub fn buffer_cached(&self, size: u64) -> Result<(Buffer, bool), String> {
         let want = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT | vk::MemoryPropertyFlags::HOST_CACHED;
         match self.buffer_in(size, want, true, vk::BufferUsageFlags::empty()) {
@@ -948,11 +990,13 @@ impl Gpu {
     /// BAR, a small heap of its own), when there is such a memory type with room. The shaders
     /// then read it at video memory's speed: in system memory every read crosses the bus. For
     /// what the CPU only writes, front to back (write-combined: reading it back is slow).
+    #[track_caller]
     pub fn buffer_vram_mapped(&self, size: u64) -> Result<Buffer, String> {
         let want = vk::MemoryPropertyFlags::DEVICE_LOCAL | vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
         self.buffer_in(size, want, true, vk::BufferUsageFlags::empty())
     }
 
+    #[track_caller]
     fn buffer_in(&self, size: u64, want: vk::MemoryPropertyFlags, map: bool, extra: vk::BufferUsageFlags) -> Result<Buffer, String> {
         let usage = vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS | vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST | vk::BufferUsageFlags::UNIFORM_BUFFER | extra;
         let ci = vk::BufferCreateInfo::default().size(size.max(4)).usage(usage);
@@ -974,6 +1018,9 @@ impl Gpu {
         vkr(unsafe { self.device.bind_buffer_memory(buffer, memory, 0) }, "bind")?;
         // (Counted for the memory line, the large ones named once each: `BUF_CENSUS`.)
         buf_note(memory, map, req.size, true);
+        let at = std::panic::Location::caller();
+        crate::addrbook::name_of(buffer, || crate::addrbook::Name::Buffer { bytes: req.size, at });
+        crate::addrbook::name_of(memory, || crate::addrbook::Name::Buffer { bytes: req.size, at });
         let address = unsafe { self.device.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(buffer)) };
         let ptr = if map { vkr(unsafe { self.device.map_memory(memory, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty()) }, "map")? as *mut u8 } else { std::ptr::null_mut() };
         Ok(Buffer { buffer, memory, address, size, ptr })
@@ -1023,6 +1070,8 @@ impl Gpu {
                 self.device.free_memory(memory, None);
                 return Err(format!("bind imported buffer: {e}"));
             }
+            crate::addrbook::name_of(buffer, || crate::addrbook::Name::Import { ptr, bytes: size });
+            crate::addrbook::name_of(memory, || crate::addrbook::Name::Import { ptr, bytes: size });
             let address = self.device.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(buffer));
             Ok(Buffer { buffer, memory, address, size, ptr: ptr as *mut u8 })
         }
@@ -1490,6 +1539,9 @@ impl Drop for Gpu {
             self.device.destroy_descriptor_pool(self.heap_pool, None);
             self.device.destroy_descriptor_set_layout(self.heap_layout, None);
             self.device.destroy_device(None);
+            if let Some((du, m)) = self.book.take() {
+                du.destroy_debug_utils_messenger(m, None);
+            }
             self.instance.destroy_instance(None);
         }
     }

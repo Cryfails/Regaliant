@@ -858,6 +858,8 @@ impl Exec {
 
     /// An attachment view of one level and layer of `img`.
     pub fn attachment_view(&self, img: &super::NImage, format: vk::Format, level: u32, layer: u32) -> Result<vk::ImageView, String> {
+        // (A level past the image's chain: its last, `images::chain_levels`.)
+        let level = level.min(img.desc.levels.max(1) - 1);
         let depth = img.aspect.contains(vk::ImageAspectFlags::DEPTH);
         let aspect = if depth && matches!(img.desc.format, vk::Format::D32_SFLOAT_S8_UINT | vk::Format::D24_UNORM_S8_UINT | vk::Format::D16_UNORM_S8_UINT) { vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL } else { img.aspect };
         let range = vk::ImageSubresourceRange { aspect_mask: aspect, base_mip_level: level, level_count: 1, base_array_layer: layer, layer_count: 1 };

@@ -67,6 +67,19 @@ const DEDICATED_MIN: u64 = 1 << 20;
 const SLAB: u64 = 256 << 20;
 const OWN_MIN: u64 = SLAB / 8;
 
+/// The levels an image of `d`'s extent has at most (its whole chain down to 1x1): a T#'s MAX_MIP
+/// may name more (a 4x4 texture of 7 levels), levels past the chain the hardware keeps as more
+/// 1x1 levels in the texture's memory. Vulkan has none such: an image made with them was laid out
+/// past its memory, and writes to them went past it. The executor's device was lost three times
+/// on 2026-12-06 by a write just past the end of a slab where such an image lay last (runs -015638,
+/// -020741, -022511: a 4x4 RGBA8 image of 7 levels, 1,536 bytes, at the slab's end, the address
+/// book's report). The key keeps the T#'s count (its memory's layout depends on it); the device's
+/// image, its views and its uploads keep to the chain.
+pub fn chain_levels(d: &ImageDesc) -> u32 {
+    let m = d.width.max(d.height).max(if d.ty3d { d.layers } else { 1 }).max(1);
+    32 - m.leading_zeros()
+}
+
 fn slabs_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("DS_NATIVE_IMAGE_SLABS").ok().as_deref() != Some("0"))
@@ -269,6 +282,7 @@ impl ImageArena {
                         self.slabs.len() - 1
                     }
                 };
+                crate::addrbook::name_of(mem, || crate::addrbook::Name::Slab { n: i as u32, mt });
                 (i, (0, SLAB, 0))
             }
         };
@@ -327,6 +341,11 @@ impl Exec {
     /// the device allows it for the format (its views may differ:
     /// MUTABLE_FORMAT with EXTENDED_USAGE, as the translated renderer's).
     pub fn make_image(&mut self, d: &ImageDesc) -> Result<NImage, String> {
+        let chain = chain_levels(d);
+        if d.levels > chain {
+            self.stats.levels_clamped += 1;
+        }
+        let d = &ImageDesc { levels: d.levels.clamp(1, chain), ..*d };
         let depth = is_depth(d.format);
         let block = block_of(d.format).is_some();
         let mut flags = if depth { vk::ImageCreateFlags::empty() } else { vk::ImageCreateFlags::MUTABLE_FORMAT | vk::ImageCreateFlags::EXTENDED_USAGE };
@@ -422,6 +441,11 @@ impl Exec {
             }
         };
         self.images.bytes += req.size;
+        crate::addrbook::name_of(image, || crate::addrbook::Name::Image { format: d.format, w: d.width, h: d.height, layers: d.layers, levels: d.levels, bytes: req.size, slab: slab.map(|(i, at, _)| (i, at)) });
+        if mem != vk::DeviceMemory::null() {
+            use ash::vk::Handle;
+            crate::addrbook::name_of(mem, || crate::addrbook::Name::OwnMemory { image: image.as_raw(), bytes: req.size });
+        }
         let aspect = if depth { vk::ImageAspectFlags::DEPTH } else { vk::ImageAspectFlags::COLOR };
         // Into GENERAL before any use (the barrier recorded in the next work).
         let full = if d.format == vk::Format::D32_SFLOAT_S8_UINT || d.format == vk::Format::D24_UNORM_S8_UINT || d.format == vk::Format::D16_UNORM_S8_UINT { vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL } else { aspect };
@@ -573,6 +597,10 @@ impl Exec {
     /// A view of `img` (`storage`: a storage view, else sampled).
     #[allow(clippy::too_many_arguments)]
     pub fn image_view(&self, img: &NImage, view_type: vk::ImageViewType, format: vk::Format, components: vk::ComponentMapping, base_level: u32, levels: u32, base_layer: u32, layers: u32, storage: bool) -> Result<vk::ImageView, String> {
+        // (Levels past the image's chain, `chain_levels`: its last level, as 1x1 as theirs.)
+        let have = img.desc.levels.max(1);
+        let base_level = base_level.min(have - 1);
+        let levels = levels.clamp(1, have - base_level);
         let range = vk::ImageSubresourceRange { aspect_mask: img.aspect, base_mip_level: base_level, level_count: levels.max(1), base_array_layer: base_layer, layer_count: layers.max(1) };
         let mut usage = vk::ImageViewUsageCreateInfo::default().usage(if storage { vk::ImageUsageFlags::STORAGE } else { vk::ImageUsageFlags::SAMPLED });
         let ci = vk::ImageViewCreateInfo::default().image(img.image).view_type(view_type).format(format).components(if storage { vk::ComponentMapping::default() } else { components }).subresource_range(range).push_next(&mut usage);
@@ -616,6 +644,10 @@ impl Exec {
         if bytes.is_empty() {
             return Ok(());
         }
+        if level >= img.desc.levels.max(1) {
+            self.stats.past_chain += 1;
+            return Ok(());
+        }
         let at = self.staging_alloc(bytes.len() as u64)?;
         if bytes.len() as u64 > self.st_size {
             return Err(format!("a level of {} bytes", bytes.len()));
@@ -644,6 +676,16 @@ impl Exec {
     /// Copies `regions` of the staging ring (their buffer offsets `staging_block`'s) into `img`,
     /// after the work recorded before and before the work after (native textures' uploads).
     pub fn upload_regions(&mut self, img: &NImage, regions: &[vk::BufferImageCopy]) -> Result<(), String> {
+        // (Levels past the image's chain left out, `chain_levels`.)
+        let have = img.desc.levels.max(1);
+        let kept: Vec<vk::BufferImageCopy>;
+        let regions = if regions.iter().any(|r| r.image_subresource.mip_level >= have) {
+            kept = regions.iter().filter(|r| r.image_subresource.mip_level < have).copied().collect();
+            self.stats.past_chain += (regions.len() - kept.len()) as u64;
+            &kept[..]
+        } else {
+            regions
+        };
         if regions.is_empty() {
             return Ok(());
         }
@@ -665,9 +707,11 @@ impl Exec {
         unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), self.staging.ptr.add(at as usize), bytes.len()) };
         self.need_full();
         let cb = self.cb()?;
+        let have = img.desc.levels.max(1);
         for chunk in texels.chunks(8192) {
             let regions: Vec<vk::BufferImageCopy> = chunk
                 .iter()
+                .filter(|t| t.0 < have)
                 .map(|&(level, layer, x, y)| {
                     vk::BufferImageCopy::default()
                         .buffer_offset(at)
@@ -676,7 +720,9 @@ impl Exec {
                         .image_extent(vk::Extent3D { width: 1, height: 1, depth: 1 })
                 })
                 .collect();
-            unsafe { self.rc.cmd_copy_buffer_to_image(cb, self.staging.buffer, img.image, vk::ImageLayout::GENERAL, &regions) };
+            if !regions.is_empty() {
+                unsafe { self.rc.cmd_copy_buffer_to_image(cb, self.staging.buffer, img.image, vk::ImageLayout::GENERAL, &regions) };
+            }
         }
         self.need_full();
         self.stats.upload_bytes += (bytes.len() * texels.len()) as u64;
@@ -714,7 +760,7 @@ impl Exec {
     pub fn copy_blocks(&mut self, src: &NImage, dst: &NImage, levels: u32, layers: u32) -> Result<(), String> {
         self.need_full();
         let cb = self.cb()?;
-        let regions: Vec<vk::ImageCopy> = (0..levels.max(1))
+        let regions: Vec<vk::ImageCopy> = (0..levels.clamp(1, src.desc.levels.max(1).min(dst.desc.levels.max(1))))
             .map(|k| {
                 let (w, h) = ((src.desc.width >> k).max(1), (src.desc.height >> k).max(1));
                 let sub = vk::ImageSubresourceLayers { aspect_mask: vk::ImageAspectFlags::COLOR, mip_level: k, base_array_layer: 0, layer_count: layers.max(1) };
@@ -819,6 +865,9 @@ impl Exec {
 
     /// The bytes of a level of `img` once the work recorded so far is done.
     pub fn read_level(&mut self, img: &NImage, level: u32, layer: u32, count: u32, len: u64) -> Result<Vec<u8>, String> {
+        if level >= img.desc.levels.max(1) {
+            return Err(format!("level {level} past the image's {}", img.desc.levels));
+        }
         if len > self.st_size {
             return Err(format!("a level of {len} bytes"));
         }
@@ -851,6 +900,7 @@ impl Exec {
         for (r, &a) in reqs.iter().zip(&at) {
             let &(img, level, layer, x, y, w, h, _) = r;
             let d = &img.desc;
+            let level = level.min(d.levels.max(1) - 1);
             let (lw, lh) = ((d.width >> level).max(1), (d.height >> level).max(1));
             let (x, y) = (x.min(lw - 1), y.min(lh - 1));
             let (w, h) = (w.min(lw - x).max(1), h.min(lh - y).max(1));
@@ -868,6 +918,7 @@ impl Exec {
         for (r, &a) in reqs.iter().zip(&at) {
             let &(img, level, _, x, y, w, h, t) = r;
             let d = &img.desc;
+            let level = level.min(d.levels.max(1) - 1);
             let (lw, lh) = ((d.width >> level).max(1), (d.height >> level).max(1));
             let (x, y) = (x.min(lw - 1), y.min(lh - 1));
             let n = (w.min(lw - x).max(1) * h.min(lh - y).max(1) * t) as usize;
@@ -883,6 +934,9 @@ impl Exec {
     /// byte a texel, once the work recorded so far is done (diagnosis).
     pub fn read_stencil(&mut self, img: &NImage, level: u32, layer: u32) -> Result<Vec<u8>, String> {
         let d = &img.desc;
+        if level >= d.levels.max(1) {
+            return Err(format!("level {level} past the image's {}", d.levels));
+        }
         let (w, h) = ((d.width >> level).max(1) as u64, (d.height >> level).max(1) as u64);
         let len = w * h;
         if len > self.st_size {
@@ -914,6 +968,16 @@ impl Exec {
 mod slab_tests {
     use super::*;
     use std::collections::BTreeMap;
+
+    #[test]
+    fn chain_levels_stop_at_one_texel() {
+        let d = |w, h, layers, ty3d| ImageDesc { format: vk::Format::R8G8B8A8_UNORM, width: w, height: h, layers, levels: 7, ty3d, cube: false };
+        assert_eq!(chain_levels(&d(4, 4, 1, false)), 3);
+        assert_eq!(chain_levels(&d(1, 1, 6, false)), 1);
+        assert_eq!(chain_levels(&d(5, 3, 1, false)), 3);
+        assert_eq!(chain_levels(&d(2560, 1440, 1, false)), 12);
+        assert_eq!(chain_levels(&d(4, 4, 64, true)), 7);
+    }
 
     #[test]
     fn ranges_given_out_never_overlap_and_join_back() {

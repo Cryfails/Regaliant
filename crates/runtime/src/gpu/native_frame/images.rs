@@ -1372,6 +1372,13 @@ fn stencil_fits(e: &SurfaceFacts, s: &TextureSpec, write: bool) -> bool {
     !write && s.format == vk::Format::R8_UINT && s.dim == Dim::D2 && (s.t.width, s.t.height) == (e.width, e.height) && s.levels == 1 && s.layers == 1 && e.layers >= 1
 }
 
+/// A target's frame-start names after a metadata clear: the names of the metadata cleared (`dropped`) are gone, and so is
+/// [`name::CARRY_INCOMPLETE`] when the clear covered every aspect of the image (`whole`): a whole-image clear writes what
+/// the earlier frame's native draws may have left unwritten, so nothing of the carried contents is read any more.
+fn pending_after_meta_clear(pending: &[String], dropped: &[&str], whole: bool) -> Vec<String> {
+    pending.iter().filter(|n| !dropped.contains(&n.as_str()) && !(whole && n.as_str() == name::CARRY_INCOMPLETE)).cloned().collect()
+}
+
 /// The start holes of a depth image that matter to a read of one plane: the stencil plane's contents are
 /// `target_stencil`, the depth plane's `target_depth`; the others are of the surface as a whole.
 fn plane_holes(pending: &[String], stencil: bool) -> impl Iterator<Item = &String> {
@@ -2041,7 +2048,8 @@ impl NativeImages {
                 io.rec.image_use(e.image, e.aspect, Use::TransferDst);
                 let cmd = io.rec.cmd();
                 unsafe { c.device.cmd_clear_color_image(cmd, e.image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &value, &[full_range(e.aspect, e.levels, e.layers)]) };
-                e.pending.retain(|n| n != name::TARGET_DCC);
+                // The colour plane is the image's only aspect: the clear covers the whole image.
+                e.pending = pending_after_meta_clear(&e.pending, &[name::TARGET_DCC], true);
                 let bits = unsafe { value.uint32 };
                 let line = format!("{head} cleared to {bits:08x?}");
                 self.after_meta_clear(t.base);
@@ -2062,7 +2070,11 @@ impl NativeImages {
                 let cmd = io.rec.cmd();
                 let value = vk::ClearDepthStencilValue { depth: c2.depth, stencil: c2.stencil.unwrap_or(0) };
                 unsafe { c.device.cmd_clear_depth_stencil_image(cmd, e.image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &value, &[full_range(aspect, e.levels, e.layers)]) };
-                e.pending.retain(|n| n != name::TARGET_HTILE && !(c2.stencil.is_some() && n == name::TARGET_STENCIL));
+                // The clear covers the whole image when every aspect it has is cleared: the depth plane always, the stencil
+                // plane only when the layout carries a stencil value (`vkCmdClearDepthStencilImage` clears the aspects named).
+                let whole = c2.stencil.is_some() || !e.aspect.contains(vk::ImageAspectFlags::STENCIL);
+                let dropped: &[&str] = if c2.stencil.is_some() { &[name::TARGET_HTILE, name::TARGET_STENCIL] } else { &[name::TARGET_HTILE] };
+                e.pending = pending_after_meta_clear(&e.pending, dropped, whole);
                 let line = format!("{head} cleared to depth {} stencil {:?}", c2.depth, c2.stencil);
                 self.after_meta_clear(t.base);
                 self.fill_line(line);

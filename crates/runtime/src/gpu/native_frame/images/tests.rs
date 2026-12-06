@@ -1855,3 +1855,14 @@ fn each_plane_of_a_depth_image_is_named_once_of_its_own() {
     l.record_levels(depth, 0, 0, (0, 1));
     assert!(!l.read_needs_name_of(depth, stencil));
 }
+
+#[test]
+fn a_whole_image_metadata_clear_drops_the_carried_name() {
+    let p = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    // A carried D32 target and an HTILE clear: no names left.
+    assert!(pending_after_meta_clear(&p(&[name::TARGET_HTILE, name::CARRY_INCOMPLETE]), &[name::TARGET_HTILE], true).is_empty());
+    // A carried colour target and a DCC clear: no names left.
+    assert!(pending_after_meta_clear(&p(&[name::TARGET_DCC, name::CARRY_INCOMPLETE]), &[name::TARGET_DCC], true).is_empty());
+    // Must change nothing: a D32S8 target cleared with stencil None keeps the carried name and its stencil name.
+    assert_eq!(pending_after_meta_clear(&p(&[name::TARGET_HTILE, name::TARGET_STENCIL, name::CARRY_INCOMPLETE]), &[name::TARGET_HTILE], false), p(&[name::TARGET_STENCIL, name::CARRY_INCOMPLETE]));
+}

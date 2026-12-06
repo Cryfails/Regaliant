@@ -408,12 +408,22 @@ pub fn texture_spec_for(words: &[u32; 8], uses: ImageUses) -> Result<TextureSpec
 /// [`texture_spec`]; `lax` skips the unread-bits check (the sheet tool only: it shows textures the strict store
 /// refuses, and lists the bits it ignored).
 pub fn texture_spec_with(words: &[u32; 8], lax: bool, uses: ImageUses) -> Result<TextureSpec, &'static str> {
-    texture_spec_levels(words, lax, false, uses)
+    texture_spec_levels(words, lax, false, false, uses)
+}
+
+/// [`texture_spec_with`] for the T# of a storage view (`storage`: a shader stores through it). A storage view is one level:
+/// RDNA2 ISA Table 4x (MIMG opcodes) says `image_load` and `image_store` address the "largest miplevel in resource view", T#
+/// BASE_LEVEL (Table 45: "largest mip level in the resource view"); only the `_mip` variants take another level, and those
+/// are the `storage_mips` binding the stores' own lowering refuses. So LAST_LEVEL is not read, whatever it holds (the game's
+/// own UAV T#s of a mip chain carry a LAST_LEVEL past the resource's last level): the decode checks the base level against the
+/// resource's chain and takes the view as that one level.
+pub fn texture_spec_view(words: &[u32; 8], lax: bool, uses: ImageUses, storage: bool) -> Result<TextureSpec, &'static str> {
+    texture_spec_levels(words, lax, false, storage, uses)
 }
 
 /// [`texture_spec_with`]. `all_levels`: the mip range is not read; the resource is taken to hold every level its size
 /// allows (an upper bound of its memory, for the extent of a write whose T# names a range the decode does not map).
-fn texture_spec_levels(words: &[u32; 8], lax: bool, all_levels: bool, _uses: ImageUses) -> Result<TextureSpec, &'static str> {
+fn texture_spec_levels(words: &[u32; 8], lax: bool, all_levels: bool, storage: bool, _uses: ImageUses) -> Result<TextureSpec, &'static str> {
     if !lax && unread_field(words).is_some() {
         return Err(name::TEXTURE_WORDS);
     }
@@ -447,7 +457,14 @@ fn texture_spec_levels(words: &[u32; 8], lax: bool, all_levels: bool, _uses: Ima
     // The resource's mip count (T# MAX_MIP) when it is set, else the view's last level.
     let longest = t.width.max(t.height);
     let levels = if all_levels { 32 - longest.leading_zeros() } else if t.max_mip > 0 { t.max_mip + 1 } else { (t.last_level + 1).max(1) };
-    if !all_levels && (t.last_level < t.base_level || t.last_level >= levels || levels > 32 - longest.leading_zeros()) {
+    // A storage view reads BASE_LEVEL only (`texture_spec_view`): its LAST_LEVEL is not checked and the view is that level.
+    let mut t = t;
+    if storage && !all_levels {
+        if t.base_level >= levels || levels > 32 - longest.leading_zeros() {
+            return Err(name::TEXTURE_MIPS);
+        }
+        t.last_level = t.base_level;
+    } else if !all_levels && (t.last_level < t.base_level || t.last_level >= levels || levels > 32 - longest.leading_zeros()) {
         return Err(name::TEXTURE_MIPS);
     }
     let layers = match dim {
@@ -696,7 +713,7 @@ pub fn texture_bytes(words: &[u32; 8]) -> Result<super::compute::GuestRange, &'s
 pub fn texture_write_bytes(words: &[u32; 8]) -> Result<super::compute::GuestRange, &'static str> {
     match texture_bytes(words) {
         Err(name::TEXTURE_MIPS) => {
-            let s = texture_spec_levels(words, true, true, ImageUses::default())?;
+            let s = texture_spec_levels(words, true, true, false, ImageUses::default())?;
             Ok(super::compute::GuestRange { base: s.t.base, len: extent_bytes(&s.desc)? })
         }
         other => other,
@@ -2170,7 +2187,7 @@ impl NativeImages {
         // The view reads when its uses say so; no declared use is taken as a read.
         let reads = uses.sample || uses.gather || uses.fetch || uses.other || uses == ImageUses::default();
         let uses = if write { ImageUses { store: true, ..uses } } else { uses };
-        let s = texture_spec_with(tsharp, self.lax_unread, uses)?;
+        let s = texture_spec_view(tsharp, self.lax_unread, uses, write)?;
         let t = &s.t;
         // The view's minimum LOD (the T# MIN_LOD field): a clamp on the sampled view, or a named refusal.
         let min_lod = view_min_lod(t, s.view_levels, write, crate::gpu::vk::image_view_min_lod())?;
@@ -2513,7 +2530,7 @@ impl ImageStore for NativeImages {
         // touched; a surface it would make, take from an earlier frame or view as a stencil or depth plane is not simulated.
         let reads = uses.sample || uses.gather || uses.fetch || uses.other || uses == ImageUses::default();
         let uses = if write { ImageUses { store: true, ..uses } } else { uses };
-        let s = match texture_spec_with(tsharp, self.lax_unread, uses) {
+        let s = match texture_spec_view(tsharp, self.lax_unread, uses, write) {
             Ok(s) => s,
             Err(n) => return vec![n],
         };

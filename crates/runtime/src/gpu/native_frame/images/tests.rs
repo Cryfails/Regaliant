@@ -1406,3 +1406,24 @@ fn the_extent_of_a_texture_dcc_is_proven_for_one_2d_level_only() {
     array[4] = 1;
     assert_eq!(texture_dcc_meta(&texture_spec(&array).unwrap()), Err(metaclear::name::EXTENT_UNPROVEN));
 }
+
+#[test]
+fn a_storage_view_reads_the_base_level_only() {
+    // A UAV T# of one level of a four level 8192x128 RGBA16F chain whose LAST_LEVEL (4) is past the chain (MAX_MIP 3): the
+    // words the game's mip-chain compute programs bind (resource level 0, perf mod 7).
+    let w = [0x10f4_8600, 0xc470_0000, 0x001f_c7ff, 0x91b4_1fac, 0, 0x0070_0030, 0, 0];
+    // As a sampled view the range reaches past the chain: refused by name.
+    assert_eq!(texture_spec(&w).unwrap_err(), name::TEXTURE_MIPS);
+    // As a storage view only BASE_LEVEL is read: one level, the chain is the T#'s four.
+    let s = texture_spec_view(&w, false, ImageUses::default(), true).unwrap();
+    assert_eq!((s.levels, s.base_level, s.view_levels, s.t.last_level), (4, 1, 1, 1));
+    // The base level must still be inside the chain; the chain may not be longer than the size allows.
+    let mut out = w;
+    out[3] = (out[3] & !(0xf << 12)) | (4 << 12);
+    assert_eq!(texture_spec_view(&out, false, ImageUses::default(), true).unwrap_err(), name::TEXTURE_MIPS);
+    let mut long = w;
+    long[5] = (long[5] & !(0xf << 4)) | (14 << 4);
+    assert_eq!(texture_spec_view(&long, false, ImageUses::default(), true).unwrap_err(), name::TEXTURE_MIPS);
+    // A view that reads is checked as before whether or not a storage T# of the same words is taken.
+    assert_eq!(texture_spec_view(&w, false, ImageUses::default(), false).unwrap_err(), name::TEXTURE_MIPS);
+}

@@ -148,6 +148,9 @@ pub mod refusal {
     pub const INDIRECT_BASE_VERTEX: &str = "indirect_base_vertex";
     /// A readable argument record has a start instance and the vertex stage has no slot for it.
     pub const INDIRECT_START_INSTANCE: &str = "indirect_start_instance";
+    /// An indirect draw whose vertex stage names a start-instance slot, with both location fields of the packet 0: no
+    /// source says anything writes the slot (see `check_indirect`), so the draw is refused.
+    pub const INDIRECT_START_INSTANCE_UNMAPPED: &str = "indirect_start_instance_unmapped";
     /// Drawn, but the base vertex words are GPU-written: not proven zero (a hole named with the draw).
     pub const INDIRECT_BASE_VERTEX_UNREAD: &str = "indirect_base_vertex_unread";
     /// Drawn, but the start instance words are GPU-written: not proven zero (a hole named with the draw).
@@ -1505,15 +1508,24 @@ impl DrawLane {
         Ok(Some(Issue::Indirect { indexed, args, count, stride, index }))
     }
 
-    /// What an indirect draw needs once its stages are prepared: a start-instance slot decision that is read, no skipped
-    /// command that may have written its arguments or indices, and base vertex and start instance words that are
-    /// zero (read from the arena while no recorded command wrote them; else named after the draw). Returns the holes
-    /// to name with a draw that goes through.
+    /// What an indirect draw needs once its stages are prepared: a start-instance slot decision that is read and names
+    /// no slot, and in a replay no skipped command that may have written its arguments or indices, and base vertex
+    /// and start instance words that are zero (read from the arena while no recorded command wrote them; else named
+    /// after the draw). The live engine reads no record. Returns the holes to name with a draw that goes through.
     fn check_indirect(&self, cx: &Ctx<'_>, pair: &StagePair, issue: &Issue) -> Result<Vec<&'static str>, Skip> {
         let Issue::Indirect { indexed, args, count, stride, index } = issue else { return Ok(Vec::new()) };
         match pair.instance {
             Instance::Unread => return Err(Skip::of(refusal::INSTANCE_SLOT_UNREAD)),
-            Instance::Slot(_) | Instance::NoSlot => {}
+            // Both location fields are 0 here (`plan_indirect` refuses any other): PAL's draw-indirect packet writes
+            // neither the base vertex nor the start instance to a register then, so a slot the vertex stage reads its
+            // start instance from is never written. Nothing in a primary source says what it holds, and the translation
+            // used to overwrite it with `gl_BaseInstance`: the draw is refused by name.
+            Instance::Slot(_) => return Err(Skip::of(refusal::INDIRECT_START_INSTANCE_UNMAPPED)),
+            Instance::NoSlot => {}
+        }
+        // The record words are read only in a replay (the save holds the arena); a live engine reads no record.
+        if !cx.unrun.is_replay() {
+            return Ok(Vec::new());
         }
         let unrun = |name: &'static str| Skip { detail: Some(cx.unrun.unknown().min(u64::from(u32::MAX)) as u32), ..Skip::of(name) };
         if cx.unrun.covers(args.range) {

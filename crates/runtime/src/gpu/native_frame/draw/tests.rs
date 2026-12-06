@@ -1585,11 +1585,11 @@ fn an_indirect_draw_asks_the_store_for_the_form_its_vertex_header_names_and_an_u
     let asked = || ASKED_SLOTS.with(|a| std::mem::take(&mut *a.borrow_mut()));
     let mut r = indexed_rig();
     asked();
-    // A slot: the base-instance form with that slot, for both indirect shapes.
+    // A slot (both location fields are 0): nothing writes it, so both indirect shapes are refused before the store is asked.
     r.instance.set(Instance::Slot(2));
-    assert_eq!(r.indexed_indirect(&index_regs(1), 0x40), Verdict::Done);
-    assert_eq!(r.array_indirect(&regs_with(0x10d0980000), 0x40), Verdict::Done);
-    assert_eq!(asked(), vec![Some(2), Some(2)]);
+    assert_eq!(r.indexed_indirect(&index_regs(1), 0x40), Verdict::Skip(refusal::INDIRECT_START_INSTANCE_UNMAPPED));
+    assert_eq!(r.array_indirect(&regs_with(0x10d0980000), 0x40), Verdict::Skip(refusal::INDIRECT_START_INSTANCE_UNMAPPED));
+    assert!(asked().is_empty());
     // No slot: the plain form.
     r.instance.set(Instance::NoSlot);
     assert_eq!(r.indexed_indirect(&index_regs(1), 0x40), Verdict::Done);
@@ -1605,6 +1605,30 @@ fn an_indirect_draw_asks_the_store_for_the_form_its_vertex_header_names_and_an_u
     assert_eq!(asked(), vec![None, None]);
     // The refusal carries the draw's screen area.
     assert!(r.holes.0.iter().any(|h| h.name == refusal::INSTANCE_SLOT_UNREAD && h.area.is_some()));
+}
+
+#[test]
+fn with_both_location_fields_zero_a_start_instance_slot_is_refused_and_a_live_draw_reads_no_record() {
+    let regs = index_regs(1);
+    // Live context, no slot: drawn, and not one arena read (the replay reads each record's words).
+    let mut r = indexed_rig();
+    r.live = true;
+    assert_eq!(r.indexed_indirect(&regs, 0x40), Verdict::Done);
+    assert_eq!(r.array_indirect(&regs_with(0x10d0980000), 0x40), Verdict::Done);
+    assert!(r.arena.reads.borrow().is_empty(), "{:?}", r.arena.reads.borrow());
+    assert!(r.take().iter().any(|l| l.starts_with("draw_indexed_indirect")));
+    // A slot: refused by name, live or in a replay, with nothing recorded and no read.
+    for live in [true, false] {
+        let mut r = indexed_rig();
+        r.live = live;
+        r.instance.set(Instance::Slot(2));
+        assert_eq!(r.indexed_indirect(&regs, 0x40), Verdict::Skip(refusal::INDIRECT_START_INSTANCE_UNMAPPED), "live {live}");
+        assert!(r.arena.reads.borrow().is_empty());
+        assert!(!r.take().iter().any(|l| l.starts_with("draw_indexed_indirect")));
+        assert!(r.holes.0.iter().any(|h| h.name == refusal::INDIRECT_START_INSTANCE_UNMAPPED && h.area.is_some()));
+        // A nonzero location field keeps its own refusal, slot or not.
+        assert_eq!(r.draw(&regs, op::DRAW_INDEX_INDIRECT, &[0x40, 1, 0, 0], 1, false), Verdict::Skip(refusal::INDIRECT_SGPR_LOCS));
+    }
 }
 
 #[test]

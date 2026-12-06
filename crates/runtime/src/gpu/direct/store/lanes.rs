@@ -1,0 +1,263 @@
+//! The cross-lane forms the native compute store has proven, and the check that refuses the rest.
+//!
+//! A wave64 guest program reads other lanes through DPP, permlanes, lane reads and the LDS lane-exchange
+//! instructions. The translator emulates each invocation as one lane and exchanges values with Vulkan subgroup
+//! operations, so a form is exact only where its result was measured equal to the ISA guide's own definition.
+//! `gpu/lane_probe.rs` (test only, ignored) builds each form from the game's exact words, runs it through
+//! `compute::lower`'s own translation on the AMD integrated GPU (1002:164E, subgroup sizes 32 and 64 and the default),
+//! and compares every lane with a CPU model written from the RDNA2 ISA guide, over 77 EXEC patterns.
+//!
+//! Measured (guide sections in brackets), all lanes equal:
+//! - DPP16 `row_shr:1/2/4/8` (0x111, 0x112, 0x114, 0x118), bound_ctrl 0, fetch_inactive 0, bank and row masks f, for
+//!   v_or_b32, v_min_f32 and v_max_f32, also with the destination, source and second operand one register: equal
+//!   under a full EXEC only. Under a partial EXEC the translator skips the write where the source lane is off
+//!   and the guide's rule reads zero, so they differ there (section 6.9: scans need a full EXEC).
+//! - DPP16 `quad_perm [1,0,3,2]` (0xb1) and `row_half_mirror` (0x128), bound_ctrl 1, for v_mov_b32 and v_sub_f32: equal
+//!   under every one of the 77 EXEC patterns.
+//! - v_permlanex16_b32 with both lane selects -1, opsel 2 (bound_ctrl 1, fetch_inactive 0; section 12.12): equal where the guide
+//!   defines the result (a full EXEC; with lanes off it does not, so it counts as proven under a full EXEC only). Section 6.10:
+//!   it may not follow a v_cmpx directly, which the scan refuses.
+//! - v_readlane_b32 with a constant lane (0, 17, 31, 40, 63): equal under every pattern (section 12.12, V_READLANE_B32:
+//!   it ignores EXEC).
+//! - v_readfirstlane_b32 (section 12.8: the first set EXEC lane, lane 0 if EXEC is 0): equal under a full EXEC. With lane 0 off and the first set lane in the upper half the
+//!   translator reads another lane (differs on lane63 and high32 at subgroup 64 and the default size).
+//! - ds_write_addtid_b32 / ds_read_addtid_b32 (section 12.13) with offset0 0, 4 or 64 and offset1 0, M0 0, 128 or 256: equal under every pattern.
+//!
+//! The scan keeps one fact: whether EXEC is known all ones. It holds at the program start of a wave64 program whose
+//! group is a multiple of 64 threads (guide section 3.12.1, Table 6: EXEC starts as the work-item valid mask, and
+//! section 1: waves are 64 work-items, so every lane has a work-item), and after `s_mov_b64 exec, -1` and
+//! `s_orn2_saveexec_b64 *, exec` (section 12.3, S_ORN2_SAVEEXEC_B64: EXEC = S0 | ~EXEC). Any other write to EXEC
+//! and any branch target clears it. Anything else is unknown.
+
+use rdna::{Enc, Ext, Inst};
+use std::collections::HashSet;
+
+/// Where a proven form holds.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Exec {
+    /// Under every EXEC measured.
+    Any,
+    /// Under a full EXEC only.
+    Full,
+}
+
+/// Proven forms: the key `form` builds, and where it holds.
+pub(crate) const PROVEN: &[(&str, Exec)] = &[
+    ("dpp16:v_or_b32:0x111:bc0:fi0:bank f:row f", Exec::Full),
+    ("dpp16:v_or_b32:0x112:bc0:fi0:bank f:row f", Exec::Full),
+    ("dpp16:v_or_b32:0x114:bc0:fi0:bank f:row f", Exec::Full),
+    ("dpp16:v_or_b32:0x118:bc0:fi0:bank f:row f", Exec::Full),
+    ("dpp16:v_min_f32:0x111:bc0:fi0:bank f:row f", Exec::Full),
+    ("dpp16:v_min_f32:0x112:bc0:fi0:bank f:row f", Exec::Full),
+    ("dpp16:v_min_f32:0x114:bc0:fi0:bank f:row f", Exec::Full),
+    ("dpp16:v_min_f32:0x118:bc0:fi0:bank f:row f", Exec::Full),
+    ("dpp16:v_max_f32:0x111:bc0:fi0:bank f:row f", Exec::Full),
+    ("dpp16:v_max_f32:0x112:bc0:fi0:bank f:row f", Exec::Full),
+    ("dpp16:v_max_f32:0x114:bc0:fi0:bank f:row f", Exec::Full),
+    ("dpp16:v_max_f32:0x118:bc0:fi0:bank f:row f", Exec::Full),
+    ("dpp16:v_mov_b32:0xb1:bc1:fi0:bank f:row f", Exec::Any),
+    ("dpp16:v_mov_b32:0x128:bc1:fi0:bank f:row f", Exec::Any),
+    ("dpp16:v_sub_f32:0xb1:bc1:fi0:bank f:row f", Exec::Any),
+    ("dpp16:v_sub_f32:0x128:bc1:fi0:bank f:row f", Exec::Any),
+    ("permlanex16:s1=193:s2=193:opsel2", Exec::Full),
+    ("readlane:imm0", Exec::Any),
+    ("readlane:imm17", Exec::Any),
+    ("readlane:imm31", Exec::Any),
+    ("readlane:imm40", Exec::Any),
+    ("readlane:imm63", Exec::Any),
+    ("readfirstlane", Exec::Full),
+    ("addtid:ds_write_addtid_b32:off0=0:off1=0", Exec::Any),
+    ("addtid:ds_write_addtid_b32:off0=4:off1=0", Exec::Any),
+    ("addtid:ds_write_addtid_b32:off0=64:off1=0", Exec::Any),
+    ("addtid:ds_read_addtid_b32:off0=0:off1=0", Exec::Any),
+    ("addtid:ds_read_addtid_b32:off0=4:off1=0", Exec::Any),
+    ("addtid:ds_read_addtid_b32:off0=64:off1=0", Exec::Any),
+];
+
+/// The VOP3 modifier bits (abs, clamp, neg, omod) as one number, 0 when none is set.
+fn vop3_mods(i: &Inst) -> u32 {
+    (i.w0 >> 8 & 7) | (i.w0 >> 15 & 1) << 3 | (i.w1 >> 29 & 7) << 4 | (i.w1 >> 27 & 3) << 7
+}
+
+/// The key of `i` if it is a cross-lane form (or an addtid form), else None.
+pub(crate) fn form(i: &Inst) -> Option<String> {
+    let name = i.base_name()?;
+    match i.ext {
+        Ext::Dpp16(d) => {
+            let ctrl = d >> 8 & 0x1FF;
+            let (fi, bc, mods, bank, row) = (d >> 18 & 1, d >> 19 & 1, d >> 20 & 0xF, d >> 24 & 0xF, d >> 28);
+            let tail = if mods == 0 { String::new() } else { format!(":mods{mods:x}") };
+            return Some(format!("dpp16:{name}:{ctrl:#x}:bc{bc}:fi{fi}:bank {bank:x}:row {row:x}{tail}"));
+        }
+        Ext::Dpp8(..) => return Some(format!("dpp8:{name}")),
+        _ => {}
+    }
+    match name {
+        "v_readlane_b32" => {
+            let lane = i.src(1);
+            let tail = if vop3_mods(i) == 0 { String::new() } else { format!(":mods{:x}", vop3_mods(i)) };
+            Some(if (128..192).contains(&lane) { format!("readlane:imm{}{tail}", lane - 128) } else { format!("readlane:src{lane}{tail}") })
+        }
+        "v_readfirstlane_b32" => Some("readfirstlane".into()),
+        "v_permlanex16_b32" => {
+            let tail = if vop3_mods(i) == 0 { String::new() } else { format!(":mods{:x}", vop3_mods(i)) };
+            Some(format!("permlanex16:s1={}:s2={}:opsel{:x}{tail}", i.src(1), i.src(2), i.w0 >> 11 & 0xF))
+        }
+        "v_permlane16_b32" | "ds_swizzle_b32" | "ds_permute_b32" | "ds_bpermute_b32" => Some(name.to_string()),
+        "ds_write_addtid_b32" | "ds_read_addtid_b32" => Some(format!("addtid:{name}:off0={}:off1={}", i.ds_offset0(), i.ds_offset1())),
+        _ => None,
+    }
+}
+
+/// Whether `i` writes EXEC (an explicit destination, a save-exec form, or a v_cmpx).
+fn writes_exec(i: &Inst) -> bool {
+    let name = i.base_name().unwrap_or("");
+    if name.contains("saveexec") || name.starts_with("v_cmpx") {
+        return true;
+    }
+    let is_exec = |r: u16| matches!(r, 126 | 127);
+    match i.enc {
+        Enc::Sop1 | Enc::Sop2 | Enc::Sopk | Enc::Smem => is_exec(i.sdst()),
+        Enc::Vop3 | Enc::Vop3p => is_exec(i.sdst()) || is_exec(i.vdst()),
+        Enc::Vop1 => name == "v_readfirstlane_b32" && is_exec(i.vdst()),
+        _ => false,
+    }
+}
+
+/// Whether `i` leaves EXEC all ones whatever it was: `s_mov_b64 exec, -1` and `s_orn2_saveexec_b64 *, exec`.
+fn sets_exec_full(i: &Inst) -> bool {
+    match (i.enc, i.base_name()) {
+        (Enc::Sop1, Some("s_mov_b64")) => i.sdst() == 126 && i.ssrc0() == 193,
+        (Enc::Sop1, Some("s_orn2_saveexec_b64")) => i.ssrc0() == 126,
+        _ => false,
+    }
+}
+
+/// The first cross-lane form of `insts` that is not proven where it stands, as its key (with `@exec_not_full` where
+/// it holds under a full EXEC only and the scan cannot show one, `@wave32` for a wave32 program: the probe ran wave64).
+pub(crate) fn unproven_cross_lane(insts: &[Inst], wave64: bool, group_threads: u64) -> Option<String> {
+    let targets: HashSet<u32> = insts.iter().filter_map(|i| i.branch_target()).collect();
+    let mut full = wave64 && group_threads % 64 == 0;
+    let mut prev_cmpx = false;
+    for i in insts {
+        if targets.contains(&i.pc) {
+            full = false;
+        }
+        if let Some(key) = form(i) {
+            if prev_cmpx && key.starts_with("permlane") {
+                return Some(format!("{key}@after_cmpx"));
+            }
+            if !wave64 {
+                return Some(format!("{key}@wave32"));
+            }
+            match PROVEN.iter().find(|(k, _)| *k == key) {
+                None => return Some(key),
+                Some((_, Exec::Full)) if !full => return Some(format!("{key}@exec_not_full")),
+                Some(_) => {}
+            }
+        }
+        prev_cmpx = i.base_name().is_some_and(|n| n.starts_with("v_cmpx"));
+        if sets_exec_full(i) {
+            full = true;
+        } else if writes_exec(i) {
+            full = false;
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gpu::lane_probe::asm::{self, *};
+
+    fn decode(words: &[u32]) -> Vec<Inst> {
+        rdna::decode_program(words).unwrap()
+    }
+
+    /// The game's OR-reduction block (DPP row_shr 1, 2, 4, 8; permlanex16; readlane 31 and 63).
+    fn reduce() -> Vec<u32> {
+        let mut p = Vec::new();
+        for ctrl in [0x111, 0x112, 0x114, 0x118] {
+            p.extend(asm::vop2_dpp("v_or_b32", 1, 1, 1, ctrl, 0, 0, 0xF, 0xF));
+        }
+        p.extend(asm::vop3("v_permlanex16_b32", 0, v(1), NEG1, NEG1, 2));
+        p.extend(asm::vop3("v_readlane_b32_e64", 28, v(1), k(31), 0, 0));
+        p.extend(asm::vop3("v_readlane_b32_e64", 29, v(1), k(63), 0, 0));
+        p
+    }
+
+    fn with(head: Vec<u32>, body: Vec<u32>) -> Vec<u32> {
+        head.into_iter().chain(body).chain(asm::sopp("s_endpgm", 0)).collect()
+    }
+
+    #[test]
+    fn the_games_reduction_is_proven_after_orn2_saveexec_and_not_after_a_partial_exec() {
+        // s_orn2_saveexec_b64 is SOP1: vcc = exec; exec = exec | ~exec.
+        let orn2 = asm::sop1("s_orn2_saveexec_b64", VCC, EXEC);
+        let full = with(orn2, reduce());
+        assert_eq!(unproven_cross_lane(&decode(&full), true, 64), None);
+        // The same block after `s_mov_b64 exec, vcc` (EXEC unknown): the first row_shr form is held back.
+        let unknown = with(asm::sop1("s_mov_b64", EXEC, VCC), reduce());
+        assert_eq!(unproven_cross_lane(&decode(&unknown), true, 64).as_deref(), Some("dpp16:v_or_b32:0x111:bc0:fi0:bank f:row f@exec_not_full"));
+        // `s_mov_b64 exec, -1` is a full EXEC again.
+        let again = with([asm::sop1("s_mov_b64", EXEC, VCC), asm::sop1("s_mov_b64", EXEC, NEG1)].concat(), reduce());
+        assert_eq!(unproven_cross_lane(&decode(&again), true, 64), None);
+        // A v_cmpx in between clears it.
+        let cmpx = with([asm::sop1("s_mov_b64", EXEC, NEG1), asm::vopc("v_cmpx_lg_u32", ZERO, v(6))].concat(), reduce());
+        assert!(unproven_cross_lane(&decode(&cmpx), true, 64).unwrap().ends_with("@exec_not_full"));
+    }
+
+    #[test]
+    fn a_branch_target_clears_the_full_exec() {
+        // s_mov_b64 exec, -1; s_cbranch_execz +0 (the next instruction is its own target); the reduction.
+        let p = with([asm::sop1("s_mov_b64", EXEC, NEG1), asm::sopp("s_cbranch_execz", 0)].concat(), reduce());
+        assert!(unproven_cross_lane(&decode(&p), true, 64).unwrap().ends_with("@exec_not_full"));
+    }
+
+    #[test]
+    fn the_gradient_forms_hold_under_any_exec_and_other_controls_are_refused() {
+        let grad = |ctrl: u32, name: &str, bc: u32| {
+            let body = if name == "v_mov_b32" { asm::vop1_dpp(name, 3, 1, ctrl, bc, 0, 0xF, 0xF) } else { asm::vop2_dpp(name, 3, 1, 5, ctrl, bc, 0, 0xF, 0xF) };
+            with(asm::sop1("s_mov_b64", EXEC, VCC), body)
+        };
+        for ctrl in [0xb1, 0x128] {
+            for name in ["v_mov_b32", "v_sub_f32"] {
+                assert_eq!(unproven_cross_lane(&decode(&grad(ctrl, name, 1)), true, 8), None, "{name} {ctrl:#x}");
+            }
+        }
+        // bound_ctrl 0 on a gradient control, another control (row_ror 3), a fetch-inactive set.
+        assert_eq!(unproven_cross_lane(&decode(&grad(0xb1, "v_sub_f32", 0)), true, 64).as_deref(), Some("dpp16:v_sub_f32:0xb1:bc0:fi0:bank f:row f"));
+        assert_eq!(unproven_cross_lane(&decode(&grad(0x123, "v_mov_b32", 1)), true, 64).as_deref(), Some("dpp16:v_mov_b32:0x123:bc1:fi0:bank f:row f"));
+        let fi = with(vec![], asm::vop2_dpp("v_sub_f32", 3, 1, 5, 0xb1, 1, 1, 0xF, 0xF));
+        assert_eq!(unproven_cross_lane(&decode(&fi), true, 64).as_deref(), Some("dpp16:v_sub_f32:0xb1:bc1:fi1:bank f:row f"));
+    }
+
+    #[test]
+    fn readfirstlane_needs_a_full_exec_and_the_start_of_a_64_thread_group_is_one() {
+        let p = with(vec![], asm::vop1("v_readfirstlane_b32", 7, v(3)));
+        assert_eq!(unproven_cross_lane(&decode(&p), true, 64), None);
+        assert_eq!(unproven_cross_lane(&decode(&p), true, 128), None);
+        assert_eq!(unproven_cross_lane(&decode(&p), true, 40).as_deref(), Some("readfirstlane@exec_not_full"));
+        assert_eq!(unproven_cross_lane(&decode(&p), false, 64).as_deref(), Some("readfirstlane@wave32"));
+        let after = with(asm::sop1("s_mov_b64", EXEC, VCC), asm::vop1("v_readfirstlane_b32", 7, v(3)));
+        assert_eq!(unproven_cross_lane(&decode(&after), true, 64).as_deref(), Some("readfirstlane@exec_not_full"));
+    }
+
+    #[test]
+    fn lane_reads_by_other_lanes_and_the_lds_exchanges_are_refused() {
+        let lane = |n: u32| with(vec![], asm::vop3("v_readlane_b32_e64", 28, v(1), k(n), 0, 0));
+        assert_eq!(unproven_cross_lane(&decode(&lane(31)), true, 8), None);
+        assert_eq!(unproven_cross_lane(&decode(&lane(5)), true, 8).as_deref(), Some("readlane:imm5"));
+        let sgpr = with(vec![], asm::vop3("v_readlane_b32_e64", 28, v(1), 4, 0, 0));
+        assert_eq!(unproven_cross_lane(&decode(&sgpr), true, 8).as_deref(), Some("readlane:src4"));
+        let swz = with(vec![], asm::ds("ds_swizzle_b32", 0, 0, 1, 0, 0));
+        assert_eq!(unproven_cross_lane(&decode(&swz), true, 64).as_deref(), Some("ds_swizzle_b32"));
+        let addtid = |off: u32| with(vec![], asm::ds("ds_read_addtid_b32", 0, 0, 1, off, 0));
+        assert_eq!(unproven_cross_lane(&decode(&addtid(0)), true, 8), None);
+        assert_eq!(unproven_cross_lane(&decode(&addtid(8)), true, 8).as_deref(), Some("addtid:ds_read_addtid_b32:off0=8:off1=0"));
+        // No cross-lane form: nothing to refuse.
+        let plain = with(vec![], asm::vop2("v_or_b32", 1, v(1), 1));
+        assert_eq!(unproven_cross_lane(&decode(&plain), true, 8), None);
+    }
+}

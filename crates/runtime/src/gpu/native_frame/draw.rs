@@ -1686,8 +1686,8 @@ impl DrawLane {
         let uses = issue.uses();
         // Pages the CPU rewrote between reads: this submission's version goes on the device before the draw reads them. A
         // write cannot be recorded inside a rendering instance: an open one ends first, and only when a page changes.
-        {
-            let sub = cx.io.arena.submission(at.queue, at.submit);
+        // (No submission number: no page has a version, so there is nothing to swap; the walk is skipped.)
+        if let Some(sub) = cx.io.arena.submission(at.queue, at.submit) {
             let mut ranges: Vec<GuestRange> = Vec::new();
             for (io, items) in [(Some(&pair.vertex), &v_items), (pair.pixel.as_ref(), &p_items)] {
                 let Some(io) = io else { continue };
@@ -1709,11 +1709,11 @@ impl DrawLane {
             }
             let mut pages: Vec<(u64, u32)> = Vec::new();
             for r in ranges.into_iter().filter(|r| r.len > 0) {
-                pages.extend(super::guest::rewrote_pages(cx.io.arena, &[], sub, r).unwrap_or_default());
+                pages.extend(super::guest::rewrote_pages(cx.io.arena, &[], Some(sub), r).unwrap_or_default());
             }
             pages.sort_unstable();
             pages.dedup();
-            if let Some(sub) = sub.filter(|_| super::guest::swaps_needed(cx.io.arena, &pages)) {
+            if super::guest::swaps_needed(cx.io.arena, &pages) {
                 self.end_group();
                 super::guest::swap_pages(cx.io.arena, cx.io.rec, sub, &pages)?;
             }

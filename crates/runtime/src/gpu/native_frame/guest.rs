@@ -69,7 +69,12 @@ pub(super) fn rewrote_pages(arena: &dyn Arena, written: &[GuestRange], sub: Opti
     const PAGE: u64 = 4096;
     let mut out = Vec::new();
     let mut page = r.base & !(PAGE - 1);
-    while page < r.base.saturating_add(r.len) {
+    // The whole pages `r` touches carry no hole: nothing to walk (the same answer as the walk, without a lookup per page).
+    let end = r.base.saturating_add(r.len);
+    if arena.save_hole(GuestRange { base: page, len: end.saturating_add(PAGE - 1).saturating_sub(page) & !(PAGE - 1) }).is_none() {
+        return Some(out);
+    }
+    while page < end {
         let gp = GuestRange { base: page, len: PAGE };
         if let Some(kind) = arena.save_hole(gp) {
             if kind != REWROTE_KIND || arena.save_hole_besides(gp, REWROTE_KIND).is_some() {

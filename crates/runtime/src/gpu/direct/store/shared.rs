@@ -104,13 +104,15 @@ pub(crate) struct KeyList {
 
 static NEXT: AtomicU64 = AtomicU64::new(0);
 
-/// `m1-store/shared` is the only place the shared store lives (G181): a root that does not resolve to it is refused.
+/// `m1-store/shared` is the place the shared store lives (G181), and `m1-store/bound-<sha>` the one other kind of root: the
+/// store of a build whose analysis proves more (its records differ, so it is a store of its own, never added to
+/// `shared`). A root that does not resolve to either is refused.
 pub(super) fn check_location(root: &Path) -> Result<PathBuf, String> {
     let resolved = resolved(root)?;
     let parts: Vec<String> = resolved.components().map(|c| c.as_os_str().to_string_lossy().to_lowercase()).collect();
     match parts.as_slice() {
-        [.., store, shared] if store == "m1-store" && shared == "shared" => Ok(resolved),
-        _ => Err(format!("the shared store lives only under m1-store/shared, not {}", root.display())),
+        [.., store, shared] if store == "m1-store" && (shared == "shared" || shared.starts_with("bound-")) => Ok(resolved),
+        _ => Err(format!("the shared store lives only under m1-store/shared or m1-store/bound-<sha>, not {}", root.display())),
     }
 }
 
@@ -637,6 +639,7 @@ mod tests {
         assert!(keys_path(Path::new("r"), "../x").is_err());
         assert!(keys_path(Path::new("r"), "title-782062f5").is_ok());
         assert!(check_location(Path::new("G:/a/m1-store/shared")).is_ok());
+        assert!(check_location(Path::new("a/m1-store/bound-0123abcd")).is_ok());
         assert!(check_location(Path::new("G:/a/m1-store/title-782062f5")).is_err());
         assert!(check_location(Path::new("G:/a/m1-store")).is_err());
     }

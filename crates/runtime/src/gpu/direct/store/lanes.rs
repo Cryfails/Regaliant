@@ -171,12 +171,15 @@ pub(crate) fn form(i: &Inst) -> Option<String> {
 /// `s_andn2_wrexec_b32/b64`), or a v_cmpx).
 fn writes_exec(i: &Inst) -> bool {
     let name = i.base_name().unwrap_or("");
-    if name.contains("saveexec") || name.contains("wrexec") || name.starts_with("v_cmpx") {
+    // s_movreld writes SGPR[D.addr + M0] (ISA section 12.3, S_MOVRELD_B32/B64): M0 is not known here, so it may be EXEC.
+    if name.contains("saveexec") || name.contains("wrexec") || name.starts_with("v_cmpx") || name.starts_with("s_movreld") {
         return true;
     }
     let is_exec = |r: u16| matches!(r, 126 | 127);
     match i.enc {
         Enc::Sop1 | Enc::Sop2 | Enc::Sopk | Enc::Smem => is_exec(i.sdst()),
+        // An SDWA compare with SD set writes its SDST (ISA section 13.3.8, SDWAB fields SDST and SD).
+        Enc::Vopc => i.sdwa_sdst().is_some_and(is_exec),
         Enc::Vop3 | Enc::Vop3p => is_exec(i.sdst()) || is_exec(i.vdst()),
         Enc::Vop1 => name == "v_readfirstlane_b32" && is_exec(i.vdst()),
         _ => false,

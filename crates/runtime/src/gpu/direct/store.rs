@@ -15,9 +15,6 @@ pub(crate) mod compute;
 pub(crate) mod computevk;
 pub(crate) mod fromsave;
 pub(in crate::gpu::native_pass) mod kinds;
-// Not called by `compute::lower` yet: calling it there refuses 38 of the 103 title shapes that are built today (their DPP, lane-read
-// and addtid forms are not all measured), which the milestone's byte-identical rule does not allow. The lead decides (see lanes.rs).
-#[allow(dead_code)]
 mod lanes;
 pub(crate) mod layout;
 mod native;

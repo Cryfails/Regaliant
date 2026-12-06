@@ -35,6 +35,11 @@
 //! `rl_probe/round4.rs`, raw output `m1-out/H-rlprobe4/`): the Hi-Z pyramid chain of the title's 4-2 frame and its depth
 //! source. Exact rows like [`ROWS3`], and the only rows that take a store (`image_store`, through a single-level view).
 
+//!
+//! [`ROWS5`] is the fourth table, from probe round 5 (commit `871a998b`, branch `rperf-m2-lzsweep`, test `rl_probe/round5.rs`):
+//! the stores and loads of the three screens that round 4 did not cover, one exact row per measured case with 0 differing
+//! cells. Cases with a resource-info or compare instruction, and those the driver gave no DCC for, are not rows.
+
 use super::name;
 use crate::gpu::desc::Tsharp;
 use crate::gpu::native_frame::issue::seam::ImageUses;
@@ -335,6 +340,36 @@ pub const ROWS4: [Row3; 11] = [
     Row3 { ty: 9, format: 22, dcc: false, base: 0, last: 0, max_mip: 0, size: Some((1024, 512)), depth: None, forms: F_SAMPLE_L | F_LOAD, witnesses: "d7ac2bb4 H-rlprobe4 (c) d32_1024x512" }, // D32 depth view, one level
 ];
 
+/// The round 5 table: the uses the title, 4-2 and 1-1 screens still refused after round 4, measured on the AMD iGPU by
+/// test `rl_probe/round5.rs` (probe commit `871a998b`, branch `rperf-m2-lzsweep`): the driver's own descriptor for an image of
+/// the case's type, format, size, level range (and DCC enable where the case has it), the same program run through it with
+/// word 2 bit 31 kept and cleared, every output byte or cell compared: 0 differing in every row below. A row is exact like
+/// those of [`ROWS3`] (type, format, DCC enable, base and last level, mip count, size, layers or depth and each instruction
+/// form), is one case of the probe and only that case (a case with `image_get_resinfo` or a compare instruction has no form
+/// bit, and a case the driver gave no DCC for was not measured: neither is a row). The layout (swizzle mode) in the probe is
+/// the driver's, not the game's, as in the earlier rounds. Rows 11 and 12 were measured with the driver's DCC enable bit set
+/// on a cleared image; whether its metadata was real was not checked. The row's witnesses are the probe commit and the case.
+pub const ROWS5: [Row3; 18] = [
+    Row3 { ty: 9, format: 22, dcc: false, base: 0, last: 0, max_mip: 8, size: Some((512, 256)), depth: None, forms: F_STORE, witnesses: "871a998b rl_probe5 case 0" }, // R32_SFLOAT 512x256 store
+    Row3 { ty: 9, format: 22, dcc: false, base: 1, last: 1, max_mip: 8, size: Some((512, 256)), depth: None, forms: F_STORE, witnesses: "871a998b rl_probe5 case 1" }, // R32_SFLOAT 512x256 store, level 1
+    Row3 { ty: 9, format: 71, dcc: false, base: 0, last: 0, max_mip: 0, size: Some((32, 16)), depth: None, forms: F_STORE, witnesses: "871a998b rl_probe5 case 3" }, // R16G16B16A16_SFLOAT 32x16 store
+    Row3 { ty: 10, format: 20, dcc: false, base: 0, last: 0, max_mip: 0, size: Some((40, 23)), depth: Some(9), forms: F_STORE, witnesses: "871a998b rl_probe5 case 4" }, // R32_UINT volume 40x23x9 store
+    Row3 { ty: 9, format: 22, dcc: false, base: 0, last: 0, max_mip: 0, size: Some((1920, 1080)), depth: None, forms: F_STORE, witnesses: "871a998b rl_probe5 case 5" }, // R32_SFLOAT 1920x1080 store
+    Row3 { ty: 9, format: 22, dcc: false, base: 1, last: 1, max_mip: 8, size: Some((1920, 1080)), depth: None, forms: F_STORE, witnesses: "871a998b rl_probe5 case 6" }, // R32_SFLOAT 1920x1080 store, level 1 of 9
+    Row3 { ty: 9, format: 64, dcc: false, base: 1, last: 1, max_mip: 8, size: Some((1920, 1080)), depth: None, forms: F_STORE, witnesses: "871a998b rl_probe5 case 7" }, // R32G32_SFLOAT 1920x1080 store, level 1 of 9
+    Row3 { ty: 9, format: 13, dcc: false, base: 0, last: 0, max_mip: 0, size: Some((320, 180)), depth: None, forms: F_STORE, witnesses: "871a998b rl_probe5 case 9" }, // R16_SFLOAT 320x180 store
+    Row3 { ty: 9, format: 13, dcc: false, base: 0, last: 0, max_mip: 0, size: Some((320, 180)), depth: None, forms: F_LOAD | F_STORE, witnesses: "871a998b rl_probe5 case 10" }, // R16_SFLOAT 320x180 load and store
+    Row3 { ty: 9, format: 62, dcc: true, base: 0, last: 0, max_mip: 0, size: Some((1920, 1080)), depth: None, forms: F_STORE, witnesses: "871a998b rl_probe5 case 11" }, // R32G32_UINT 1920x1080 store, DCC enable set
+    Row3 { ty: 9, format: 56, dcc: true, base: 0, last: 0, max_mip: 0, size: Some((1920, 1080)), depth: None, forms: F_STORE, witnesses: "871a998b rl_probe5 case 12" }, // R8G8B8A8_UNORM 1920x1080 store, DCC enable set
+    Row3 { ty: 9, format: 71, dcc: false, base: 0, last: 0, max_mip: 0, size: Some((1920, 1080)), depth: None, forms: F_STORE, witnesses: "871a998b rl_probe5 case 16" }, // R16G16B16A16_SFLOAT 1920x1080 store
+    Row3 { ty: 9, format: 14, dcc: false, base: 0, last: 0, max_mip: 0, size: Some((240, 135)), depth: None, forms: F_STORE, witnesses: "871a998b rl_probe5 case 18" }, // R8G8_UNORM 240x135 store
+    Row3 { ty: 9, format: 20, dcc: false, base: 0, last: 0, max_mip: 0, size: Some((240, 1080)), depth: None, forms: F_STORE, witnesses: "871a998b rl_probe5 case 19" }, // R32_UINT 240x1080 store
+    Row3 { ty: 9, format: 20, dcc: false, base: 0, last: 0, max_mip: 0, size: Some((240, 135)), depth: None, forms: F_STORE, witnesses: "871a998b rl_probe5 case 20" }, // R32_UINT 240x135 store
+    Row3 { ty: 9, format: 20, dcc: false, base: 0, last: 0, max_mip: 0, size: Some((240, 135)), depth: None, forms: F_LOAD | F_STORE, witnesses: "871a998b rl_probe5 case 21" }, // R32_UINT 240x135 load and store
+    Row3 { ty: 13, format: 71, dcc: false, base: 0, last: 0, max_mip: 0, size: Some((256, 256)), depth: Some(360), forms: F_STORE, witnesses: "871a998b rl_probe5 case 30" }, // R16G16B16A16_SFLOAT array of 360, 256x256 store
+    Row3 { ty: 13, format: 20, dcc: false, base: 0, last: 0, max_mip: 0, size: Some((3840, 2160)), depth: Some(4), forms: F_LOAD | F_STORE, witnesses: "871a998b rl_probe5 case 32" }, // R32_UINT array of 4, 3840x2160 load and store (pixel stage storage)
+];
+
 /// The clause that failed, in the order `check` tries them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Clause {
@@ -389,6 +424,13 @@ pub fn check(words: &[u32; 8], uses: ImageUses) -> Result<(), &'static str> {
             Err(c) => worst = worst.max(c),
         }
     }
+    // Round 5 likewise: exact rows, stores among them.
+    if uses.forms != 0 && !uses.other {
+        match check_rows5(&t, dcc, uses) {
+            Ok(()) => return Ok(()),
+            Err(c) => worst = worst.max(c),
+        }
+    }
     Err(worst.name())
 }
 
@@ -430,6 +472,11 @@ fn check_rows(t: &Tsharp, dcc: bool, uses: ImageUses) -> Result<(), Clause> {
 /// The round 4 table: exact rows (the same match as [`check_rows3`]). Err is the clause where the furthest row failed.
 fn check_rows4(t: &Tsharp, dcc: bool, uses: ImageUses) -> Result<(), Clause> {
     check_exact(&ROWS4, t, dcc, uses)
+}
+
+/// The round 5 table: exact rows (the same match as [`check_rows3`]).
+fn check_rows5(t: &Tsharp, dcc: bool, uses: ImageUses) -> Result<(), Clause> {
+    check_exact(&ROWS5, t, dcc, uses)
 }
 
 /// The round 3 table: exact rows. Err is the clause where the furthest row failed.

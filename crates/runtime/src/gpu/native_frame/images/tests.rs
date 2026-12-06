@@ -1088,6 +1088,37 @@ fn round4_rows_are_accepted_and_read_as_one() {
     }
 }
 
+/// Every round 5 row: its T# is accepted for each of its forms alone and all together and is read as the bit 31 = 1 T# is;
+/// the table has no duplicate key (the forms count in it), every row names the probe commit, and a use with another size or a
+/// resource-info or compare instruction is still refused.
+#[test]
+fn round5_rows_are_accepted_and_read_as_one() {
+    use envelope::*;
+    assert_eq!(ROWS5.len(), ROWS5.iter().map(|r| (r.ty, r.format, r.dcc, r.base, r.last, r.max_mip, r.size, r.depth, r.forms)).collect::<std::collections::BTreeSet<_>>().len());
+    assert_eq!(ROWS5.len(), 18);
+    for r in ROWS5.iter() {
+        assert!(r.witnesses.starts_with("871a998b rl_probe5 case ") && r.forms & F_STORE != 0 && r.forms & F_UNLISTED == 0 && r.size.is_some(), "{r:?}");
+        let zero = row3_tsharp(r);
+        let mut one = zero;
+        one[2] |= 1 << 31;
+        let mut sets: Vec<u16> = (0..16).map(|b| r.forms & (1 << b)).filter(|f| *f != 0).collect();
+        sets.push(r.forms);
+        for f in sets {
+            assert_eq!(envelope::check(&zero, uses_of(f)), Ok(()), "{r:?} forms {f}");
+            if let Ok(o) = texture_spec(&one) {
+                let z = texture_spec_for(&zero, uses_of(f)).unwrap();
+                assert_eq!((z.format, z.dim, z.levels, z.layers, z.base_level, z.view_levels, z.dcc), (o.format, o.dim, o.levels, o.layers, o.base_level, o.view_levels, o.dcc), "{r:?}");
+            }
+        }
+        // Not measured: a resource-info or compare instruction beside it, another size.
+        assert!(envelope::check(&zero, ImageUses { other: true, ..uses_of(r.forms) }).is_err(), "{r:?}");
+        let (w, h) = r.size.unwrap();
+        let mut t = tsharp(r.ty, u32::from(r.format), (w + 1, h), (r.base, r.last, r.max_mip), r.dcc, 0);
+        t[4] = r.depth.map_or(0, |d| d - 1);
+        assert!(envelope::check(&t, uses_of(r.forms)).is_err(), "{r:?}");
+    }
+}
+
 /// Where it must change nothing: the existing rgba8 sample/gather/fetch row, a round 3 `F_SAMPLE_L_LZ` row (both
 /// `sample_l` and `sample_lz` stay accepted), and a bit 31 = 1 T# are as before; the category rows take no store.
 #[test]

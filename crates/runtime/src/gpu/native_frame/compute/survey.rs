@@ -76,9 +76,6 @@ impl SeamCompute {
                 if local != p.object.local_size || regs.get(Space::Sh, REG_RSRC2) != p.rsrc2 {
                     out.push(Reason::own(refusal::REGS_DIFFER_HEADER));
                 }
-                if !p.object.push {
-                    out.push(Reason::own("set_not_push"));
-                }
             }
             None => out.push(Reason::unknown("store_program")),
         }
@@ -262,7 +259,7 @@ impl SeamCompute {
                 ResKind::ImageTable => {
                     // The entries as the dispatch reads them: T#s from the table's base, each against the store's spec.
                     let (tbase, bytes) = if res.dwords.len() == 2 {
-                        (u64::from(w[0]) | (u64::from(w[1]) << 32), res.extent.map(u64::from))
+                        (u64::from(w[0]) | (u64::from(w[1]) << 32), res.proven_extent.map(u64::from))
                     } else {
                         let v = Vsharp::decode(&w);
                         (v.base, v.byte_size())

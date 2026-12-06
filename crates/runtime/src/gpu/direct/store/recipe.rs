@@ -340,8 +340,11 @@ pub(super) fn project(t: &Translated, record: &StageRecord, layout: &[Binding]) 
         let flags = kind | (u16::from(res.written) << 4) | (u16::from(res.read) << 5)
             | (u16::from(res.formatted) << 6) | (u16::from(res.atomic) << 7)
             | (u16::from(plan.blocks.get(index).copied().unwrap_or(false)) << 8)
-            | (u16::from(res.extent.is_some()) << 9);
-        p.add(RecipeOp::Resource, flags, index as u32, dst, res.extent.unwrap_or(0))?;
+            | (u16::from(if table != 0 { res.proven_extent.is_some() } else { res.extent.is_some() }) << 9);
+        // A table's length is the native path's proven one (`Resource::proven_extent`); the other resources' extent is
+        // the old core's, unchanged.
+        let extent = if table != 0 { res.proven_extent } else { res.extent };
+        p.add(RecipeOp::Resource, flags, index as u32, dst, extent.unwrap_or(0))?;
         dst += tr::RES_INFO_DWORDS;
         for word in &res.dwords { p.word(word)?; }
     }

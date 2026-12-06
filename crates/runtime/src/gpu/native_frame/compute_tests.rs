@@ -841,8 +841,9 @@ mod seam_consumer {
             g.blocks.push(words.to_vec());
             Ok((vk::Buffer::from_raw(50), 0x100 * g.blocks.len() as u64))
         }
-        fn dispatch(&mut self, _cb: vk::CommandBuffer, _object: &ComputeObject, descs: &[Desc], launch: Launch) {
+        fn dispatch(&mut self, _cb: vk::CommandBuffer, _object: &ComputeObject, descs: &[Desc], launch: Launch) -> Result<(), &'static str> {
             self.0.lock().runs.push((descs.to_vec(), launch));
+            Ok(())
         }
         #[cfg(feature = "loop-watchdog")]
         fn watchdog(&mut self) -> Result<vk::Buffer, &'static str> {

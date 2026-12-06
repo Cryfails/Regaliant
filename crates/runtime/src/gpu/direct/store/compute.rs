@@ -416,6 +416,10 @@ fn default_resource(res: &rdna::analysis::Resource) -> Option<ResSpec> {
     }
 }
 
+/// The `maxPushDescriptors` every device that offers VK_KHR_push_descriptor has at least (the extension's table of
+/// limits gives 32 as the minimum): a program whose descriptors are no more than this is pushed.
+pub(crate) const PUSH_DESCRIPTORS_GUARANTEED: u32 = 32;
+
 /// The image spec an image table's entries share: `image_spec` of each T# the capture resolved, all one spec (the
 /// dispatch consumer checks every entry of the table against it again). A table with no entry, or whose entries differ
 /// in dimension or number class, has none.
@@ -510,7 +514,12 @@ pub(crate) fn lower(capture: &ComputeCapture, wave64: bool, resources: Option<&[
         Some(BindingKind::SgprUniform) => {}
         _ => return Err(Refusal::new(refusal::SGPR_BLOCK_NOT_UNIFORM)),
     }
-    let (flags, sgpr_pc, bindings) = super::layout::compute_layout(&translated, true);
+    // Push descriptors while every descriptor of the set (array elements counted) fits the least `maxPushDescriptors` a
+    // device may report (VK_KHR_push_descriptor: the limit's minimum is 32), so one stored program serves every device;
+    // a program with more (an image table is 64 sampled images, a per-mip storage image 16 views) takes an ordinary
+    // descriptor set, which the dispatch allocates and writes (`VkGpu::dispatch`).
+    let push = super::layout::descriptor_total(&translated.out) <= PUSH_DESCRIPTORS_GUARANTEED;
+    let (flags, sgpr_pc, bindings) = super::layout::compute_layout(&translated, push);
     let watchdog = translated.out.bindings.iter().find(|b| b.kind == BindingKind::Watchdog).map(|b| b.binding);
     // The recipe describes the game's inputs: the watchdog's slot is left out of the layout it is checked against.
     let recipe_layout: Vec<Binding> = bindings.iter().filter(|b| Some(b.slot) != watchdog).copied().collect();
@@ -544,7 +553,7 @@ pub(crate) fn lower(capture: &ComputeCapture, wave64: bool, resources: Option<&[
         };
         kinds.push(Resource { res: index as u32, kind, writes: res.written });
     }
-    let program = ComputeProgram { cs: record, modifier: capture.modifier, from_registers: capture.from_registers, push: true, sgpr_pc, flags, bindings, watchdog };
+    let program = ComputeProgram { cs: record, modifier: capture.modifier, from_registers: capture.from_registers, push, sgpr_pc, flags, bindings, watchdog };
     Ok(Lowered { program, spirv, recipe: rows, resources: kinds, warnings: translated.out.warnings.clone() })
 }
 

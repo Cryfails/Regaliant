@@ -238,6 +238,16 @@ pub struct Refuse {
     pub detail: &'static str,
 }
 
+/// The refusal of a T# whose TYPE field no image instruction defines: 0 is a buffer (V#) and 1 to 7 are reserved
+/// (RDNA 2 ISA, Table 45, image resource TYPE), each named by its value.
+fn image_type_name(ty: u32) -> &'static str {
+    const NAMES: [&str; 8] = [
+        "image_type_unknown:0_buffer", "image_type_unknown:1_reserved", "image_type_unknown:2_reserved", "image_type_unknown:3_reserved",
+        "image_type_unknown:4_reserved", "image_type_unknown:5_reserved", "image_type_unknown:6_reserved", "image_type_unknown:7_reserved",
+    ];
+    NAMES.get(ty as usize).copied().unwrap_or("image_type_unknown")
+}
+
 fn failed(detail: &'static str) -> Refuse {
     Refuse { name: refusal::STAGE_PREPARE_FAILED, detail }
 }
@@ -899,7 +909,7 @@ impl NativeStages {
                 }
                 ResKind::Image => {
                     let t = Tsharp::decode(&w);
-                    let dim = ImageDim::from_type(t.ty, t.depth).ok_or(failed("image_type_unknown"))?;
+                    let dim = ImageDim::from_type(t.ty, t.depth).ok_or(failed(image_type_name(t.ty)))?;
                     // `depth` is decided below for the images comparisons sample.
                     specs.push(ResSpec::Image { dim, class: compute::num_class(t.format), depth: !OPTIONS.cmp_emulate });
                     resources.push(Resolved::Image(t));
@@ -909,45 +919,32 @@ impl NativeStages {
                     resources.push(Resolved::Sampler([w[0], w[1], w[2], w[3]]));
                 }
                 ResKind::ImageTable => {
-                    // Entries of 32 bytes (T#s) from the table's base: a V#'s range, or from a pointer (a T#-sized
-                    // s_load at a run-time offset) as many as the analysis saw loaded at constant offsets, else up
-                    // to the first entry that is no usable T# (at most 32: the title's waterfall loops select
-                    // entries by a 32-bit mask).
+                    // Entries of 32 bytes (T#s) from the table's base: a V#'s range, or, from a pointer (a T#-sized s_load
+                    // at a run-time offset), as many as the offset register is proven to reach (`Resource::proven_extent`,
+                    // `rdna::tableidx`). A pointer table whose offset is not proven bounded has no length: refused by name.
                     let len = u64::from(translate::IMAGE_TABLE_LEN);
-                    let (tbase, n, stop) = if res.dwords.len() == 2 {
+                    let (tbase, n) = if res.dwords.len() == 2 {
                         let b = u64::from(w[0]) | (u64::from(w[1]) << 32);
-                        match res.extent {
-                            Some(e) => (b, (u64::from(e) / 32).min(len), false),
-                            None => (b, 32.min(len), true),
+                        match res.proven_extent {
+                            Some(e) => (b, (u64::from(e) / 32).min(len)),
+                            None => return Err(failed("image_table_extent_unknown")),
                         }
                     } else {
                         let v = Vsharp::decode(&w);
-                        (v.base, (v.extent() / 32).min(len), false)
+                        (v.base, (v.extent() / 32).min(len))
                     };
                     let mut entries = Vec::with_capacity(n as usize);
                     let mut first: Option<(ImageDim, u16)> = None;
                     for k in 0..n {
                         let a = tbase + 32 * k;
                         let mut d = [0u32; 8];
-                        let mut ok = true;
                         for (j, dw) in d.iter_mut().enumerate() {
-                            match guest.word(a + 4 * j as u64) {
-                                Ok(v) => *dw = v,
-                                // Only the end of the memory a probing scan (no extent known) walks past is an entry that is
-                                // not usable; every other word error (not proven, written by the GPU) is a named refusal.
-                                Err(why) if stop && why.verdict == super::issue::seam::hole::ARENA_GAP => {
-                                    ok = false;
-                                    break;
-                                }
-                                Err(why) => return Err(refused(why)),
-                            }
+                            // Every word error (not proven, a gap, written by the GPU) is a named refusal.
+                            *dw = guest.word(a + 4 * j as u64).map_err(refused)?;
                         }
                         let t = Tsharp::decode(&d);
                         let dim = ImageDim::from_type(t.ty, t.depth);
-                        let usable = ok && t.base != 0 && crate::gpu::images::vk_format(t.format).is_some() && dim.is_some() && first.is_none_or(|(fd, _)| Some(fd) == dim);
-                        if !usable && stop {
-                            break;
-                        }
+                        let usable = t.base != 0 && crate::gpu::images::vk_format(t.format).is_some() && dim.is_some() && first.is_none_or(|(fd, _)| Some(fd) == dim);
                         if usable && first.is_none() {
                             first = Some((dim.unwrap(), t.format));
                         }

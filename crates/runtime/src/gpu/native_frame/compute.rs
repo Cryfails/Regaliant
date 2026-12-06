@@ -117,6 +117,9 @@ pub mod refusal {
     pub const SGPR_BLOCK_TOO_LARGE: &str = "sgpr_block_too_large";
     /// The per-frame ring of SGPR blocks is full.
     pub const SGPR_RING_FULL: &str = "sgpr_ring_full";
+    /// A program whose descriptor set is not a push set (more descriptors than `maxPushDescriptors` guarantees): no set
+    /// could be allocated for the dispatch.
+    pub const DESCRIPTOR_SET_UNAVAILABLE: &str = "descriptor_set_unavailable";
     /// The descriptors the dispatch pushes are not as many as the program's layout has bindings: a binding the
     /// shader uses would be left without a resource.
     pub const BINDING_UNFILLED: &str = "binding_unfilled";
@@ -945,8 +948,9 @@ pub trait CsGpu {
     fn max_range(&self) -> u64;
     /// Copies `words` into the frame's SGPR ring, ordered before the next dispatch; the block's buffer and offset.
     fn upload(&mut self, cb: vk::CommandBuffer, words: &[u32]) -> Result<(vk::Buffer, u64), &'static str>;
-    /// Binds the object, pushes the descriptors and dispatches.
-    fn dispatch(&mut self, cb: vk::CommandBuffer, object: &ComputeObject, descs: &[Desc], launch: Launch);
+    /// Binds the object, pushes the descriptors (a program whose layout is not a push layout gets a set of its own,
+    /// allocated for the dispatch and written) and dispatches. Refused by name when no descriptor set can be had.
+    fn dispatch(&mut self, cb: vk::CommandBuffer, object: &ComputeObject, descs: &[Desc], launch: Launch) -> Result<(), &'static str>;
     /// The loop watchdog's buffer, `WATCHDOG_SLOTS` slots of `WATCHDOG_SLOT_BYTES` (made at the first call).
     #[cfg(feature = "loop-watchdog")]
     fn watchdog(&mut self) -> Result<vk::Buffer, &'static str>;
@@ -1335,9 +1339,6 @@ impl SeamCompute {
         if user_sgprs > MAX_USER_SGPRS {
             return Err(Why::new(refusal::USER_SGPR_OVER_16));
         }
-        if !prog.object.push {
-            return Err(Why::named(refusal::BINDING_UNSUPPORTED, "set_not_push", at.packet));
-        }
 
         // The launch: direct groups, or the arguments. Arguments the device cannot use as they are (thread
         // dimensions, a start offset) are read as guest words: the CPU view, or what the walk read back of a
@@ -1557,7 +1558,7 @@ impl SeamCompute {
                     // run-time offset, so every entry is bound, and every entry is a T# of the stored program's spec whose
                     // image this dispatch may read, as any texture is.
                     let (tbase, bytes) = if res.dwords.len() == 2 {
-                        (u64::from(w[0]) | (u64::from(w[1]) << 32), res.extent.map(u64::from))
+                        (u64::from(w[0]) | (u64::from(w[1]) << 32), res.proven_extent.map(u64::from))
                     } else {
                         let v = Vsharp::decode(&w);
                         (v.base, v.byte_size())
@@ -1715,7 +1716,7 @@ impl SeamCompute {
             None if start != [0, 0, 0] => Launch::Base { start, count: [groups[0].saturating_sub(start[0]), groups[1].saturating_sub(start[1]), groups[2].saturating_sub(start[2])] },
             None => Launch::Direct(groups),
         };
-        self.gpu.dispatch(cb, &prog.object, &descs, launch);
+        self.gpu.dispatch(cb, &prog.object, &descs, launch).map_err(Why::new)?;
         // Recorded: only now do the images it writes count as written, level by level (the storage view's level). Every
         // image it read had its contents proven above, so what it wrote rests on proven contents all the way down.
         for b in &bound {
@@ -1967,6 +1968,12 @@ pub struct VkGpu {
     shaders: ash::ext::shader_object::Device,
     ring: Option<(vk::Buffer, vk::DeviceMemory)>,
     at: u64,
+    /// The descriptor pools of the frame's ordinary (non-push) sets, and the one being allocated from: reset together when
+    /// the frame starts over (`reset`), their sets all free (the earlier frame is complete).
+    pools: Vec<vk::DescriptorPool>,
+    /// The sets given out of each pool since the last reset.
+    given: Vec<u32>,
+    pool: usize,
     /// The loop watchdog's buffer (`WATCHDOG_SLOTS` slots), made once.
     #[cfg(feature = "loop-watchdog")]
     watchdog: Option<(vk::Buffer, vk::DeviceMemory)>,
@@ -1975,7 +1982,7 @@ pub struct VkGpu {
 impl VkGpu {
     pub fn new() -> VkGpu {
         let c = crate::gpu::vk::ctx();
-        VkGpu { shaders: ash::ext::shader_object::Device::new(&c.instance, &c.device), ring: None, at: 0, #[cfg(feature = "loop-watchdog")] watchdog: None }
+        VkGpu { shaders: ash::ext::shader_object::Device::new(&c.instance, &c.device), ring: None, at: 0, pools: Vec::new(), given: Vec::new(), pool: 0, #[cfg(feature = "loop-watchdog")] watchdog: None }
     }
 
     fn ring(&mut self) -> Result<vk::Buffer, &'static str> {
@@ -2004,6 +2011,45 @@ impl VkGpu {
     }
 }
 
+/// What one descriptor pool of ordinary sets holds: `POOL_SETS` sets, each of up to the per-type counts below (an image
+/// table is 64 sampled images, a per-mip storage image 16 storage images; a program has a handful of tables and buffers).
+const POOL_SETS: u32 = 64;
+const POOL_PER_SET: [(vk::DescriptorType, u32); 5] = [
+    (vk::DescriptorType::SAMPLED_IMAGE, 4 * tr::IMAGE_TABLE_LEN),
+    (vk::DescriptorType::STORAGE_IMAGE, 4 * tr::MIP_VIEWS),
+    (vk::DescriptorType::STORAGE_BUFFER, 64),
+    (vk::DescriptorType::UNIFORM_BUFFER, 4),
+    (vk::DescriptorType::SAMPLER, 32),
+];
+
+impl VkGpu {
+    /// A set of `layout` from the frame's pools: the current pool, else the next (made when there is none).
+    fn set_for(&mut self, layout: vk::DescriptorSetLayout) -> Result<vk::DescriptorSet, &'static str> {
+        let c = crate::gpu::vk::ctx();
+        let layouts = [layout];
+        loop {
+            if self.pool == self.pools.len() {
+                let sizes: Vec<vk::DescriptorPoolSize> = POOL_PER_SET.iter().map(|&(ty, n)| vk::DescriptorPoolSize { ty, descriptor_count: n * POOL_SETS }).collect();
+                let info = vk::DescriptorPoolCreateInfo::default().max_sets(POOL_SETS).pool_sizes(&sizes);
+                let pool = unsafe { c.device.create_descriptor_pool(&info, None) }.map_err(|_| refusal::DESCRIPTOR_SET_UNAVAILABLE)?;
+                self.pools.push(pool);
+                self.given.push(0);
+            }
+            let info = vk::DescriptorSetAllocateInfo::default().descriptor_pool(self.pools[self.pool]).set_layouts(&layouts);
+            match unsafe { c.device.allocate_descriptor_sets(&info) } {
+                Ok(mut sets) => {
+                    self.given[self.pool] += 1;
+                    return sets.pop().ok_or(refusal::DESCRIPTOR_SET_UNAVAILABLE);
+                }
+                // This pool is used up (its sets, or one type's descriptors): the next one. A set an empty pool cannot hold
+                // is refused by name.
+                Err(vk::Result::ERROR_OUT_OF_POOL_MEMORY | vk::Result::ERROR_FRAGMENTED_POOL) if self.given[self.pool] > 0 => self.pool += 1,
+                Err(_) => return Err(refusal::DESCRIPTOR_SET_UNAVAILABLE),
+            }
+        }
+    }
+}
+
 impl Default for VkGpu {
     fn default() -> Self {
         Self::new()
@@ -2016,6 +2062,9 @@ impl Drop for VkGpu {
         let held = [self.ring.take(), self.watchdog.take()];
         #[cfg(not(feature = "loop-watchdog"))]
         let held = [self.ring.take()];
+        for pool in self.pools.drain(..) {
+            unsafe { crate::gpu::vk::ctx().device.destroy_descriptor_pool(pool, None) };
+        }
         for (b, m) in held.into_iter().flatten() {
             let c = crate::gpu::vk::ctx();
             unsafe {
@@ -2057,7 +2106,7 @@ impl CsGpu for VkGpu {
         Ok((buffer, at))
     }
 
-    fn dispatch(&mut self, cb: vk::CommandBuffer, object: &ComputeObject, descs: &[Desc], launch: Launch) {
+    fn dispatch(&mut self, cb: vk::CommandBuffer, object: &ComputeObject, descs: &[Desc], launch: Launch) -> Result<(), &'static str> {
         let c = crate::gpu::vk::ctx();
         let mut buffers = vec![vk::DescriptorBufferInfo::default(); descs.len()];
         let mut images = vec![vk::DescriptorImageInfo::default(); descs.len()];
@@ -2095,15 +2144,26 @@ impl CsGpu for VkGpu {
                 }
             })
             .collect();
+        // A push layout takes the writes as they are; any other is written into a set allocated for this dispatch (a table's
+        // 64 sampled images and a storage image's 16 views do not fit the push limit).
+        let set = if object.push { None } else { Some(self.set_for(object.set_layout)?) };
         unsafe {
             crate::gpu::vk::defer::bind_shaders(cb, self.shaders.fp(), &[vk::ShaderStageFlags::COMPUTE], &[object.shader]);
-            c.push_descriptors(cb, vk::PipelineBindPoint::COMPUTE, object.pipeline_layout, 0, &writes);
+            match set {
+                None => c.push_descriptors(cb, vk::PipelineBindPoint::COMPUTE, object.pipeline_layout, 0, &writes),
+                Some(set) => {
+                    let writes: Vec<vk::WriteDescriptorSet> = writes.into_iter().map(|w| w.dst_set(set)).collect();
+                    c.device.update_descriptor_sets(&writes, &[]);
+                    c.device.cmd_bind_descriptor_sets(cb, vk::PipelineBindPoint::COMPUTE, object.pipeline_layout, 0, &[set], &[]);
+                }
+            }
             match launch {
                 Launch::Direct(g) => c.device.cmd_dispatch(cb, g[0], g[1], g[2]),
                 Launch::Base { start, count } => c.device.cmd_dispatch_base(cb, start[0], start[1], start[2], count[0], count[1], count[2]),
                 Launch::Indirect { buffer, offset } => c.device.cmd_dispatch_indirect(cb, buffer, offset),
             }
         }
+        Ok(())
     }
 
     #[cfg(feature = "loop-watchdog")]
@@ -2139,6 +2199,15 @@ impl CsGpu for VkGpu {
 
     fn reset(&mut self) {
         self.at = 0;
+        // The earlier frame is complete: every ordinary set it used is free again, all at once.
+        let c = crate::gpu::vk::ctx();
+        for (pool, given) in self.pools.iter().zip(self.given.iter_mut()) {
+            if *given > 0 {
+                let _ = unsafe { c.device.reset_descriptor_pool(*pool, vk::DescriptorPoolResetFlags::empty()) };
+                *given = 0;
+            }
+        }
+        self.pool = 0;
     }
 }
 

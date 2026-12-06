@@ -161,6 +161,11 @@ impl VkRecorder {
         }
     }
 
+    /// Maps another buffer (a frame-space block) to guest memory, so shader writes into it are marked `Written`.
+    pub fn add_run(&mut self, buffer: vk::Buffer, base: u64, len: u64) {
+        self.runs.push((buffer, base, len));
+    }
+
     /// The guest range of a buffer range of an arena run (None: not an arena buffer).
     fn guest_of(&self, b: &BufRef) -> Option<(u64, u64)> {
         let &(_, base, len) = self.runs.iter().find(|r| r.0 == b.buffer)?;

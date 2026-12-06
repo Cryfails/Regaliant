@@ -106,6 +106,8 @@ pub struct StageIo {
     /// Address mode, GPU-resolved loads or written-bit marks: the stage reads through the page table.
     pub address_mode: bool,
     pub batched: bool,
+    /// Every sampling instruction: (image res, sampler res, plain image_sample*, MIMG dim).
+    pub sample_uses: Vec<(usize, usize, bool, u32)>,
 }
 
 impl StageIo {
@@ -124,6 +126,16 @@ impl StageIo {
             mrt_mask: p.tr.out.mrt_mask,
             address_mode: d.zero_page || d.has_marks || d.gpu_res != 0 || d.gpu_loads != 0,
             batched: p.tr.out.batched,
+            sample_uses: {
+                let mut v: Vec<(usize, usize, bool, u32)> = p.tr.plan.inst_res.iter().filter_map(|(pc, &(img, smp))| {
+                    let smp = smp?;
+                    let ins = p.insts.binary_search_by_key(pc, |i| i.pc).ok().map(|k| &p.insts[k]);
+                    let plain = ins.and_then(|i| i.name()).is_some_and(|n| n.starts_with("image_sample"));
+                    Some((img, smp, plain, ins.map_or(u32::MAX, |i| i.mimg_dim())))
+                }).collect();
+                v.sort_unstable();
+                v
+            },
         }
     }
 }
@@ -507,6 +519,15 @@ impl StageIo {
         }
     }
 
+    fn uses_of(&self, smp: usize) -> crate::gpu::native_pass::rres_sampler::SampleUses {
+        let mut any = false;
+        let ok = self.sample_uses.iter().filter(|u| u.1 == smp).all(|&(img, _, plain, dim)| {
+            any = true;
+            plain && dim == 1 && matches!(self.resources.get(img), Some(Resolved::Image(t)) if (t.raw[3] >> 28) == 9)
+        });
+        crate::gpu::native_pass::rres_sampler::SampleUses { plain_2d_only: any && ok }
+    }
+
     fn is_written(&self, res: usize) -> bool {
         self.written.get(res).copied().unwrap_or(false)
     }
@@ -547,7 +568,7 @@ struct Group {
     colors: Vec<Option<Surface>>,
     depth: Option<Surface>,
     textures: Vec<([u32; 8], Surface)>,
-    samplers: Vec<([u32; 4], vk::Sampler)>,
+    samplers: Vec<(([u32; 4], crate::gpu::native_pass::rres_sampler::SampleUses), vk::Sampler)>,
     buffers: Vec<((u64, u64), BufRef)>,
     declared: Vec<UseKey>,
 }
@@ -714,7 +735,7 @@ impl DrawLane {
                         stage_writes.push(DescWrite::Image { binding, view: s.view });
                     }
                     Item::Sampler { binding, res } => {
-                        let s = io.sampler(res)?;
+                        let s = (io.sampler(res)?, io.uses_of(res));
                         let (_, smp) = group.samplers.iter().find(|(k, _)| *k == s).ok_or(refusal::BINDING_MISMATCH)?;
                         stage_writes.push(DescWrite::Sampler { binding, sampler: *smp });
                     }
@@ -781,11 +802,11 @@ impl DrawLane {
                         g.textures.push((t, s));
                     }
                     Item::Sampler { res, .. } => {
-                        let s = io.sampler(res)?;
+                        let s = (io.sampler(res)?, io.uses_of(res));
                         if g.samplers.iter().any(|(k, _)| *k == s) {
                             continue;
                         }
-                        let smp = cx.images.sampler(&s)?;
+                        let smp = cx.images.sampler_used(&s.0, s.1)?;
                         g.samplers.push((s, smp));
                     }
                     Item::Sgpr { .. } => {}

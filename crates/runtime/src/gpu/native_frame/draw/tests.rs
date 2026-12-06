@@ -145,6 +145,10 @@ impl seam::ImageStore for Imgs {
     fn sampler(&mut self, s: &[u32; 4]) -> Result<vk::Sampler, &'static str> {
         Ok(vk::Sampler::from_raw(7000 + s[0] as u64))
     }
+    /// A different handle when the draw proved a plain 2D use, so a test sees the flag arrive.
+    fn sampler_used(&mut self, s: &[u32; 4], uses: crate::gpu::native_pass::rres_sampler::SampleUses) -> Result<vk::Sampler, &'static str> {
+        Ok(vk::Sampler::from_raw(if uses.plain_2d_only { 8000 } else { 7000 } + s[0] as u64))
+    }
     fn written(&self, _base: u64) -> Option<Surface> {
         None
     }
@@ -299,6 +303,7 @@ fn io(code_hash: u64, bindings: Vec<tr::Binding>, resources: Vec<Resolved>) -> S
         mrt_mask: 1,
         address_mode: false,
         batched: false,
+        sample_uses: Vec::new(),
     }
 }
 
@@ -458,6 +463,50 @@ fn buffers_are_aligned_down_and_their_info_block_holds_the_bias() {
     // The sampler and the view reach their bindings.
     assert!(desc.contains("Sampler { binding: 4, sampler: 0x1b5d }"), "{desc}");
     assert!(desc.contains("Image { binding: 3"), "{desc}");
+}
+
+/// A stage with one image (res 0, type 9 unless `ty` says otherwise) and one sampler (res 1), and these sampling uses.
+fn uses_io(ty: u32, uses: Vec<(usize, usize, bool, u32)>) -> StageIo {
+    let t = Resolved::Image(Tsharp::decode(&[0x1000, 0, 0, ty << 28, 0, 0, 0, 0]));
+    let mut s = io(0xbb, vec![], vec![t, Resolved::Sampler([5, 0, 0, 0])]);
+    s.sample_uses = uses;
+    s
+}
+
+#[test]
+fn sampler_uses_prove_plain_2d_only_when_every_use_is() {
+    let plain = |s: &StageIo| s.uses_of(1).plain_2d_only;
+    assert!(plain(&uses_io(9, vec![(0, 1, true, 1)])));
+    assert!(plain(&uses_io(9, vec![(0, 1, true, 1), (0, 1, true, 1)])));
+    // A gather4 (not a plain image_sample), a dim other than 2D, a T# type other than 2D, and no use at all: no proof.
+    assert!(!plain(&uses_io(9, vec![(0, 1, false, 1)])));
+    assert!(!plain(&uses_io(9, vec![(0, 1, true, 1), (0, 1, false, 1)])));
+    assert!(!plain(&uses_io(9, vec![(0, 1, true, 5)])));
+    assert!(!plain(&uses_io(13, vec![(0, 1, true, 1)])));
+    assert!(!plain(&uses_io(9, vec![])));
+    // A use that is not in the stage's table (an instruction the plan could not place) gives no proof either.
+    assert!(!plain(&uses_io(9, vec![(0, 1, true, u32::MAX)])));
+    // Another sampler's uses do not count for this one.
+    assert!(!plain(&uses_io(9, vec![(0, 0, true, 1)])));
+    // The image resource is not a T# at all.
+    assert!(!plain(&uses_io(9, vec![(1, 1, true, 1)])));
+}
+
+#[test]
+fn the_sampler_store_sees_the_draws_proof() {
+    for (proved, want) in [(true, "Sampler { binding: 4, sampler: 0x1f45 }"), (false, "Sampler { binding: 4, sampler: 0x1b5d }")] {
+        let mut r = rig();
+        let (vs, mut ps, named) = textured(0x1000, 0x10_0100);
+        if proved {
+            ps.as_mut().unwrap().sample_uses = vec![(0, 1, true, 1)];
+        }
+        *r.script.borrow_mut() = Some(Ok((vs, ps)));
+        r.store = Store(Ok(program(named, true)));
+        assert_eq!(r.auto(&regs_with(0x10d0980000)), Verdict::Done);
+        let log = r.take();
+        let desc = log.iter().find(|l| l.starts_with("desc")).unwrap();
+        assert!(desc.contains(want), "{desc}");
+    }
 }
 
 #[test]

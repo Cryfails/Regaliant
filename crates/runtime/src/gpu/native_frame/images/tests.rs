@@ -197,3 +197,70 @@ fn compressed_hole_is_all_ones_per_block() {
     assert!(staging[16..].iter().all(|&b| b == 0xFF));
     assert_eq!(staging.len(), 16 + 2 * (48 + 16));
 }
+
+/// The title frame's T#s. A is a render target read as a texture with DCC on; B is the same without DCC; the 4 asset
+/// words have w2 bit 31 (resource level 1). Render targets have perf_mod 7 (w5 bits 22:20), which only scales sampler
+/// fields that the sampler decode refuses when nonzero.
+const TITLE_A: [u32; 8] = [0x10c1_2500, 0xc470_0000, 0x021b_c3bf, 0x91b0_0fac, 0, 0x0070_0000, 0x807b_0000, 0x0010_ea7f];
+const TITLE_B: [u32; 8] = [0x1102_c700, 0xc470_0000, 0x021b_c3bf, 0x91b0_0fac, 0, 0x0070_0000, 0, 0];
+const TITLE_ASSETS: [[u32; 8]; 4] = [
+    [0x1008_a500, 0xcb10_0000, 0x8007_c007, 0x9090_022c, 0, 0, 0, 0],
+    [0x100f_1000, 0xc380_0000, 0x80ff_c0ff, 0x909a_0fac, 0, 0x0000_00a0, 0, 0],
+    [0x1191_f000, 0xc820_0000, 0x83ff_c3ff, 0xd090_0fac, 0x0000_0004, 0, 0, 0],
+    [0x1190_9000, 0xc820_0000, 0x81ff_c1ff, 0xd09b_0fac, 0, 0x0000_00b0, 0, 0],
+];
+
+#[test]
+fn texture_spec_reads_resource_level_perf_mod_and_dcc() {
+    assert_eq!(unread_field(&TITLE_A), None);
+    assert_eq!(unread_field(&TITLE_B), None);
+    for w in TITLE_ASSETS {
+        assert_eq!(unread_field(&w), None, "{w:08x?}");
+    }
+    // The decode (not only the unread-bit check) takes them; `dcc` is set for A only.
+    let a = texture_spec(&TITLE_A).unwrap();
+    assert!(a.dcc);
+    assert!(!texture_spec(&TITLE_B).unwrap().dcc);
+    for w in TITLE_ASSETS {
+        assert!(!texture_spec(&w).unwrap().dcc, "{w:08x?}");
+    }
+    // A texture without the compression bit starts with no hole; the hole name is its own.
+    assert_eq!(name::TEXTURE_DCC, "texture_dcc");
+}
+
+/// Where it must change nothing: bits no source proves still refuse, and the DCC fields are read only with the
+/// compression bit set and only from bit 15 of w6.
+#[test]
+fn texture_spec_still_refuses_unproven_bits() {
+    let unread = |w: [u32; 8]| unread_field(&w).map(|f| f.0);
+    // w2 bits 28, 29 (height high bits that must be zero) and 30 (reserved).
+    for (bit, field) in [(28, "height_hi_gap"), (29, "height_hi_gap"), (30, "w2_bit30")] {
+        assert_eq!(unread(with(2, good()[2] | (1 << bit))), Some(field), "w2 bit {bit}");
+    }
+    // w5 bits that are not perf_mod: the low byte (array pitch and below), bit 23 and bit 25.
+    assert_eq!(unread(with(5, 1 << 8)), Some("w5_upper"));
+    assert_eq!(unread(with(5, 1 << 23)), Some("w5_upper"));
+    assert_eq!(unread(with(5, 1 << 25)), Some("w5_upper"));
+    assert_eq!(unread(with(5, 1)), Some("array_pitch"));
+    // perf_mod alone (all 8 values) and w2 bit 31 alone are read.
+    for v in 0..8u32 {
+        assert_eq!(unread(with(5, v << 20)), None, "perf_mod {v}");
+    }
+    assert_eq!(unread(with(2, good()[2] | (1 << 31))), None);
+    // DCC fields without the compression bit: w6 whole and w7 refuse (the M2 frames' w6 = 0x5b is one).
+    assert_eq!(unread(with(6, 0x5b)), Some("w6"));
+    assert_eq!(unread(with(6, 0x00f6_0000 & !DCC_ENABLE)), Some("w6"));
+    assert_eq!(unread(with(7, 0x0010_ea7f)), Some("w7"));
+    assert_eq!(texture_spec(&with(6, 0x5b)).unwrap_err(), name::TEXTURE_WORDS);
+    // With the compression bit set: w6 bits 0-14 still refuse, w6 bits 15 and up and w7 are read.
+    let mut dcc = TITLE_A;
+    assert_eq!(unread(dcc), None);
+    dcc[6] |= 1;
+    assert_eq!(unread(dcc), Some("w6"));
+    dcc[6] = TITLE_A[6] | (1 << 14);
+    assert_eq!(unread(dcc), Some("w6"));
+    // w7 alone, without the compression bit in w6, refuses.
+    let mut w7 = TITLE_A;
+    w7[6] = 0;
+    assert_eq!(unread(w7), Some("w7"));
+}

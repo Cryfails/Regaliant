@@ -81,6 +81,8 @@ pub mod name {
     pub const IMAGE_UPLOAD: &str = "image_upload_failed";
     /// Frame-start colour contents are DCC compressed (native does not use DCC).
     pub const TARGET_DCC: &str = "target_dcc";
+    /// Frame-start texture contents are DCC compressed (native does not use DCC).
+    pub const TEXTURE_DCC: &str = "texture_dcc";
     /// Frame-start depth contents are HTILE compressed (native does not use HTILE).
     pub const TARGET_HTILE: &str = "target_htile";
     /// The stencil plane's frame-start contents are not read yet.
@@ -100,21 +102,31 @@ pub fn hole_name_of_save_kind(kind: &str) -> String {
 // T# decode (pure)
 // ---------------------------------------------------------------------------------------------
 
-/// The bits of each T# word the decode does not read, with the field's name (the same table the R-RES decode of
-/// the pass close uses). Every dword not listed is read whole.
+/// The bits of each T# word the decode does not read, with the field's name. This is not the R-RES table of the pass
+/// close: w2 bit 31 (resource level, ISA Table 45 "set to 1") and w5 bits 22:20 (perf_mod, which only scales sampler
+/// fields that are refused when nonzero) are read here. Every dword not listed is read whole.
 const UNMAPPED: [&[(u32, &str)]; 8] = [
     &[],
     &[(1 << 29, "format_bit29")],
-    &[(0x3 << 12, "width_hi_gap"), (0xf << 28, "perf_mod_and_up")],
+    &[(0x3 << 12, "width_hi_gap"), (0x3 << 28, "height_hi_gap"), (1 << 30, "w2_bit30")],
     &[(0x7 << 25, "bc_swizzle")],
     &[(0x7 << 13, "w4_gap"), (0x7 << 29, "w4_upper")],
-    &[(0xf, "array_pitch"), (!0xff, "w5_upper")],
+    &[(0xf, "array_pitch"), (!0xff & !(0x7 << 20), "w5_upper")],
     &[(!0, "w6")],
     &[(!0, "w7")],
 ];
 
+/// T# word 6 bit 21: delta colour compression on (RDNA2 ISA Table 45, "compression enable"). DCC is lossless, so a
+/// texture fetch returns the values written; with it set, the DCC fields (w6 bits 15 and up, all of w7) are read.
+pub const DCC_ENABLE: u32 = 1 << 21;
+
 /// The first nonzero unread T# bit, as (field name, bits). For the rows; the refusal itself is [`name::TEXTURE_WORDS`].
 pub fn unread_field(words: &[u32; 8]) -> Option<(&'static str, u32)> {
+    let mut words = *words;
+    if words[6] & DCC_ENABLE != 0 {
+        words[6] &= 0x7fff;
+        words[7] = 0;
+    }
     for (w, table) in words.iter().zip(UNMAPPED.iter()) {
         for &(mask, field) in *table {
             if w & mask != 0 {
@@ -150,6 +162,7 @@ pub struct TextureSpec {
     pub view_layers: u32,
     pub swizzle: vk::ComponentMapping,
     pub layout: Result<NativeLayout, Refusal>,
+    pub dcc: bool,
 }
 
 fn component(sel: u16) -> Option<vk::ComponentSwizzle> {
@@ -222,7 +235,7 @@ pub fn texture_spec_with(words: &[u32; 8], lax: bool) -> Result<TextureSpec, &'s
     };
     let desc = SurfaceDesc { sw_mode: t.sw_mode, format: t.format, width: t.width, height: t.height, levels, slices: layers, linear_pitch: None };
     let layout = NativeLayout::for_game(&desc);
-    Ok(TextureSpec { t, format, dim, levels, layers, base_level: t.base_level, view_levels: t.last_level - t.base_level + 1, base_layer, view_layers, swizzle, layout })
+    Ok(TextureSpec { t, format, dim, levels, layers, base_level: t.base_level, view_levels: t.last_level - t.base_level + 1, base_layer, view_layers, swizzle, layout, dcc: words[6] & DCC_ENABLE != 0 })
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -437,7 +450,7 @@ pub struct NativeImages {
     /// The field the last refused sampler named (`rres_sampler`'s refusal has a name and a field).
     pub last_sampler_field: &'static str,
     surfaces: HashMap<u64, Entry>,
-    samplers: HashMap<([u32; 4], bool), vk::Sampler>,
+    samplers: HashMap<([u32; 4], bool, rres_sampler::SampleUses), vk::Sampler>,
     staging: Vec<Staging>,
 }
 
@@ -515,12 +528,16 @@ impl NativeImages {
 
     /// A sampler from the S# and the recipe's compare flag (the seam's `sampler` has no flag: it passes false).
     pub fn sampler_cmp(&mut self, s: &[u32; 4], compare: bool) -> Result<vk::Sampler, &'static str> {
-        if let Some(&v) = self.samplers.get(&(*s, compare)) {
+        self.sampler_inner(s, compare, rres_sampler::SampleUses::default())
+    }
+
+    fn sampler_inner(&mut self, s: &[u32; 4], compare: bool, uses: rres_sampler::SampleUses) -> Result<vk::Sampler, &'static str> {
+        if let Some(&v) = self.samplers.get(&(*s, compare, uses)) {
             return Ok(v);
         }
         let c = ctx();
         let caps = SamplerCaps { mirror_once: crate::gpu::vk::mirror_clamp(), max_lod_bias: c.limits.max_sampler_lod_bias, max_anisotropy: c.limits.max_sampler_anisotropy };
-        let spec = rres_sampler::decode(*s, compare, caps).map_err(|r| {
+        let spec = rres_sampler::decode_for(*s, compare, caps, uses).map_err(|r| {
             self.last_sampler_field = r.field;
             r.name
         })?;
@@ -529,7 +546,7 @@ impl NativeImages {
             crate::warn!("native images: vkCreateSampler: {e}");
             name::IMAGE_CREATE
         })?;
-        self.samplers.insert((*s, compare), sampler);
+        self.samplers.insert((*s, compare, uses), sampler);
         Ok(sampler)
     }
 
@@ -801,7 +818,7 @@ impl ImageStore for NativeImages {
                 cube: matches!(s.dim, Dim::Cube | Dim::CubeArray),
                 made: Made::Texture,
                 layout: s.layout.clone(),
-                start_hole: None,
+                start_hole: s.dcc.then_some(name::TEXTURE_DCC),
                 stencil_hole: false,
             };
             self.create(io, plan)?;
@@ -843,6 +860,10 @@ impl ImageStore for NativeImages {
 
     fn sampler(&mut self, ssharp: &[u32; 4]) -> Result<vk::Sampler, &'static str> {
         self.sampler_cmp(ssharp, false)
+    }
+
+    fn sampler_used(&mut self, ssharp: &[u32; 4], uses: rres_sampler::SampleUses) -> Result<vk::Sampler, &'static str> {
+        self.sampler_inner(ssharp, false, uses)
     }
 
     fn written(&self, base: u64) -> Option<Surface> {

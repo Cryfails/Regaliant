@@ -58,8 +58,11 @@ pub use sheet::hook as sheet_hook;
 pub mod name {
     /// The T# has a nonzero bit the decode does not read (w6, w7, the gaps and the unread fields).
     pub const TEXTURE_WORDS: &str = "texture_words_unmapped";
-    /// The T# min lod is nonzero (no `VK_EXT_image_view_min_lod` here).
+    /// The T# min lod is nonzero and the view cannot carry it: the device has no `VK_EXT_image_view_min_lod`, or the view is a
+    /// storage view (a minimum LOD clamps sampling; nothing in Vulkan gives a store one).
     pub const TEXTURE_MIN_LOD: &str = "texture_min_lod";
+    /// The T# min lod is above the index of the view's last mip level (Vulkan VUID-VkImageViewMinLodCreateInfoEXT-minLod-06456).
+    pub const TEXTURE_MIN_LOD_RANGE: &str = "texture_min_lod_beyond_view";
     /// 1D, 1D array, MSAA or no type.
     pub const TEXTURE_TYPE: &str = "texture_type_unmapped";
     /// A 3D volume the store does not model (kept as a name: the T# reads as a volume only in the 64 KiB S mode, one level).
@@ -102,6 +105,10 @@ pub mod name {
     pub const TARGET_DCC: &str = "target_dcc";
     /// Frame-start texture contents are DCC compressed (native does not use DCC).
     pub const TEXTURE_DCC: &str = "texture_dcc";
+    /// A DCC texture whose metadata the T# names was not proven cleared: the T# metadata address and extent are not the
+    /// extent of a recorded fill (the extent is proven for one 2D level, one layer, 64 KiB R_X, pipe aligned only), or
+    /// the fill's byte is not the clear code that is a zero in every format. The frame's text says which.
+    pub const TEXTURE_DCC_CLEAR: &str = "texture_dcc_clear_unproven";
     /// The save holds texels read back from the old core's GPU image at this base, and they are not native's own image spec
     /// (format, size, layers, levels): the save's refusal of the GPU-written contents stands.
     pub const GPU_IMAGE_SAVED_SPEC_DIFFERS: &str = "gpu_image_saved_spec_differs";
@@ -198,6 +205,30 @@ pub fn unread_field(words: &[u32; 8]) -> Option<(&'static str, u32)> {
         }
     }
     None
+}
+
+/// T# word 6 bit 19, `Meta Pipe Aligned` (RDNA2 ISA Table 45, bit 211): the metadata keeps pipe alignment.
+pub const DCC_PIPE_ALIGNED: u32 = 1 << 19;
+
+/// The metadata a T# with `Compression Enable` names: its guest base and byte size, or why the size is not proven. The base
+/// is the T#'s `Meta Data Address` (ISA Table 45, bits 255:216, address bits 47:8: word 6 bits 31:24 are its low byte, word 7
+/// the rest). The size is addrlib's DCC size (`metaclear::dcc_size`, `Gfx10Lib::HwlComputeDccInfo`, checked against the
+/// game's own 3840x2160 RGBA16F fill of 0x48000) and is asked for the one thing a T# proves about the resource: a 2D
+/// image of one level and one layer (T# MAX_MIP and BASE_LEVEL..LAST_LEVEL 0, TYPE 2D). A T# of more levels or layers
+/// leaves the allocation's extent unknown (a view is not the allocation), and the caller refuses it by name; the T# also has
+/// no META_LINEAR bit (a colour target's register has), so the caller asks that a recorded fill has exactly this size.
+pub fn texture_dcc_meta(s: &TextureSpec) -> Result<(u64, u64), &'static str> {
+    let w = &s.t.raw;
+    if !s.dcc || s.dim != Dim::D2 || s.layers != 1 || s.levels != 1 || s.t.base_level != 0 || s.t.last_level != 0 {
+        return Err(metaclear::name::EXTENT_UNPROVEN);
+    }
+    let base = ((u64::from(w[6] >> 24)) | (u64::from(w[7]) << 8)) << 8;
+    if base == 0 {
+        return Err(metaclear::name::EXTENT_UNPROVEN);
+    }
+    let bytes = old::texel_bytes(s.format).min(16);
+    let size = metaclear::dcc_size(s.t.width, s.t.height, 1, bytes, s.t.sw_mode, w[6] & DCC_PIPE_ALIGNED != 0, 1, false)?;
+    Ok((base, size))
 }
 
 /// The resource's view type.
@@ -307,6 +338,27 @@ pub fn levels_filled_or_written(filled: (u32, u32), base: u32, last: u32, writte
     (base..=last).all(|l| (filled.0 <= l && l <= filled.1) || written(l))
 }
 
+/// The minimum LOD a sampled view of a T# carries, in 1/256 (the T# MIN_LOD field, unsigned 4.8 fixed point: RDNA2 ISA
+/// Table 45 "min lod ... 4.8 (four uint bits, eight fraction bits)"). PAL writes it from the Vulkan view's own minimum LOD
+/// (`gfx9Device.cpp` `BuildImageSrd`: `FloatToUFixed(viewInfo.minLod, 4, 8)` into `srd.gfx10.min_lod`), and Vulkan's
+/// `VkImageViewMinLodCreateInfoEXT::minLod` is "the value to clamp the minimum LOD accessible by this VkImageView" during
+/// level selection, gathers and integer texel operations, so the field and the extension are the same request. Every value
+/// 0 to 4095 maps: 0 needs no extension; a nonzero value needs the device's `minLod` feature (`supported`), a sampled
+/// (not storage) view, and (VUID-VkImageViewMinLodCreateInfoEXT-minLod-06456) a value no larger than the index of the
+/// view's last mip level, `view_levels - 1`. Anything else refuses by name.
+pub fn view_min_lod(t: &Tsharp, view_levels: u32, write: bool, supported: bool) -> Result<u32, &'static str> {
+    if t.min_lod == 0 {
+        return Ok(0);
+    }
+    if write || !supported {
+        return Err(name::TEXTURE_MIN_LOD);
+    }
+    if t.min_lod > view_levels.saturating_sub(1) * 256 {
+        return Err(name::TEXTURE_MIN_LOD_RANGE);
+    }
+    Ok(t.min_lod)
+}
+
 fn component(sel: u16) -> Option<vk::ComponentSwizzle> {
     Some(match sel {
         0 => vk::ComponentSwizzle::ZERO,
@@ -342,7 +394,7 @@ pub fn texture_layers(words: &[u32; 8]) -> (u32, u32) {
 }
 
 /// The pure T# decode: the 8 words in, a checked description or a named refusal out. Checks run in this order:
-/// unread bits, min lod, type, format, swizzle, mip range. The layout (`detile.rs`, the console's own pipe count) is
+/// unread bits, type, format, swizzle, mip range (the min lod is the view's: [`view_min_lod`]). The layout (`detile.rs`, the console's own pipe count) is
 /// not a refusal here: a surface `detile.rs` cannot lay out is a hole.
 pub fn texture_spec(words: &[u32; 8]) -> Result<TextureSpec, &'static str> {
     texture_spec_with(words, false, ImageUses::default())
@@ -366,9 +418,6 @@ fn texture_spec_levels(words: &[u32; 8], lax: bool, all_levels: bool, _uses: Ima
         return Err(name::TEXTURE_WORDS);
     }
     let t = Tsharp::decode(words);
-    if t.min_lod != 0 {
-        return Err(name::TEXTURE_MIN_LOD);
-    }
     if t.base == 0 {
         return Err(name::TEXTURE_BASE);
     }
@@ -661,9 +710,6 @@ pub fn texture_write_bytes(words: &[u32; 8]) -> Result<super::compute::GuestRang
 /// more than one level, or an element that is not 1 to 16 plain bytes is refused by name.
 fn texture_3d_bytes(words: &[u32; 8]) -> Result<super::compute::GuestRange, &'static str> {
     let t = Tsharp::decode(words);
-    if t.min_lod != 0 {
-        return Err(name::TEXTURE_MIN_LOD);
-    }
     if t.base == 0 {
         return Err(name::TEXTURE_BASE);
     }
@@ -901,6 +947,8 @@ struct ViewKey {
     comps: [i32; 4],
     levels: (u32, u32),
     layers: (u32, u32),
+    /// The view's minimum LOD in 1/256 (`view_min_lod`; 0 adds nothing to the create info).
+    min_lod: u32,
     /// What the view is for.
     purpose: Purpose,
 }
@@ -1203,6 +1251,8 @@ struct Plan {
     /// The DCC start hole was not set because the saved texels of the old core's image fit this plan whole (a colour
     /// target takes saved texels only then).
     dcc_saved: bool,
+    /// A DCC texture whose metadata a recorded fill cleared whole: the image is made by this clear (`texture_dcc_clear`).
+    dcc_clear: Option<vk::ClearColorValue>,
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1524,7 +1574,7 @@ impl NativeImages {
             return Ok(v);
         }
         let c = ctx();
-        let caps = SamplerCaps { mirror_once: crate::gpu::vk::mirror_clamp(), max_lod_bias: c.limits.max_sampler_lod_bias, max_anisotropy: c.limits.max_sampler_anisotropy, anisotropy: crate::gpu::vk::sampler_anisotropy() };
+        let caps = SamplerCaps { mirror_once: crate::gpu::vk::mirror_clamp(), max_lod_bias: c.limits.max_sampler_lod_bias, max_anisotropy: c.limits.max_sampler_anisotropy, anisotropy: crate::gpu::vk::sampler_anisotropy(), non_seamless: crate::gpu::vk::non_seamless_cube() };
         let spec = rres_sampler::decode_for(*s, compare, caps, uses).map_err(|r| {
             self.last_sampler_field = r.field;
             rres_sampler::refusal_name(r)
@@ -1597,10 +1647,10 @@ impl NativeImages {
         // Memory a recorded dispatch filled with one byte over the surface's whole extent: the clear value that byte
         // means in the format, recorded instead of an upload (nothing of the save or the hole pattern is in it).
         let fill_byte = match range {
-            Some((base, len)) if p.start_hole.is_none() => self.fill_over(base, base + len),
+            Some((base, len)) if p.start_hole.is_none() && p.dcc_clear.is_none() => self.fill_over(base, base + len),
             _ => None,
         };
-        let filled_with = match fill_byte.map(|b| (b, fill_clear_value(p.format, b))) {
+        let filled_with = if p.dcc_clear.is_some() { p.dcc_clear } else { match fill_byte.map(|b| (b, fill_clear_value(p.format, b))) {
             Some((b, Ok(v))) => {
                 self.fill_line(format!("fill byte {b:#04x}: surface {:#x} {:?} made by a clear", p.base, p.format));
                 Some(v)
@@ -1610,7 +1660,7 @@ impl NativeImages {
                 None
             }
             None => None,
-        };
+        } };
         let names = match filled_with {
             Some(value) => {
                 io.rec.image_use(image, aspect, Use::TransferDst);
@@ -1792,6 +1842,9 @@ impl NativeImages {
             .components(comps)
             .subresource_range(vk::ImageSubresourceRange { aspect_mask: vk::ImageAspectFlags::from_raw(key.aspect), base_mip_level: key.levels.0, level_count: key.levels.1, base_array_layer: key.layers.0, layer_count: key.layers.1 })
             .push_next(&mut usage);
+        // Vulkan VK_EXT_image_view_min_lod: `minLod` is the value that clamps the minimum LOD accessible by this view.
+        let mut min_lod = vk::ImageViewMinLodCreateInfoEXT::default().min_lod(key.min_lod as f32 / 256.0);
+        let ci = if key.min_lod != 0 { ci.push_next(&mut min_lod) } else { ci };
         let v = unsafe { ctx().device.create_image_view(&ci, None) }.map_err(|er| {
             crate::warn!("native images: vkCreateImageView {key:?}: {er}");
             name::IMAGE_CREATE
@@ -1868,6 +1921,7 @@ impl NativeImages {
                 stencil_hole: depth && t.stencil,
                 view: None,
                 dcc_saved,
+                dcc_clear: None,
             };
             self.create(io, plan)?;
         }
@@ -1885,7 +1939,7 @@ impl NativeImages {
         let ty = if t.slice_count == 1 { vk::ImageViewType::TYPE_2D } else { vk::ImageViewType::TYPE_2D_ARRAY };
         let view = self.view(
             t.base,
-            ViewKey { ty: ty.as_raw(), format: t.format.as_raw(), aspect: aspect.as_raw(), comps: [0; 4], levels: (0, 1), layers: (t.slice, t.slice_count), purpose: if depth { Purpose::Depth } else { Purpose::Color } },
+            ViewKey { ty: ty.as_raw(), format: t.format.as_raw(), aspect: aspect.as_raw(), comps: [0; 4], levels: (0, 1), layers: (t.slice, t.slice_count), min_lod: 0, purpose: if depth { Purpose::Depth } else { Purpose::Color } },
         )?;
         let image = self.surfaces[&t.base].image;
         Ok(self.remember(Surface { base: t.base, image, view, format: t.format, extent: vk::Extent3D { width: t.width, height: t.height, depth: 1 }, aspect, image_aspect: aspect }, true))
@@ -1930,6 +1984,7 @@ impl NativeImages {
             stencil_hole: old.stencil_hole,
             view: None,
             dcc_saved: false,
+            dcc_clear: None,
         };
         if let Err(e) = self.create(io, plan) {
             self.surfaces.insert(base, old);
@@ -2059,6 +2114,56 @@ impl NativeImages {
         }
     }
 
+    /// A texture whose T# has `Compression Enable` and whose metadata a proven fill of the frame cleared whole: the value the
+    /// image holds. The fill is the dispatch the dataflow proved (`fillproof.rs`) writing one word over the T#'s own metadata
+    /// range, exactly its extent (`texture_dcc_meta`); the word is a DCC clear code (`metaclear::dcc_code`). Only code 0x00 is
+    /// taken: every bit zero is a zero in every format, so it does not depend on which format the surface was written in
+    /// (the T# names the view's format; "1" and the register colour are the surface's format and the CB registers, which
+    /// no T# carries). A fill that does not match stays pending for a target that binds it, and the texture keeps
+    /// `texture_dcc`, the frame's text naming why. Cost: once per DCC texture made, a few comparisons and one clear.
+    fn texture_dcc_clear(&mut self, s: &TextureSpec) -> Option<vk::ClearColorValue> {
+        let t = &s.t;
+        let (lo, size) = match texture_dcc_meta(s) {
+            Ok(m) => m,
+            Err(why) => {
+                // Only a T# whose metadata a fill holds has a line (the survey of every other one is the hole itself).
+                let first = if s.dcc { ((u64::from(t.raw[6] >> 24)) | (u64::from(t.raw[7]) << 8)) << 8 } else { 0 };
+                if first != 0 {
+                    if let metaclear::Found::Whole(f) | metaclear::Found::Partial(f) = self.meta.find(first, first + 1) {
+                        self.fill_line(format!("meta fill #{} dcc {first:#x}: texture {:#x} {:?} {}x{} lv{} sw_mode {} not cleared ({why})", f.index, t.base, s.format, t.width, t.height, s.levels, t.sw_mode));
+                    }
+                }
+                return None;
+            }
+        };
+        let hi = lo + size;
+        let f = match self.meta.find(lo, hi) {
+            metaclear::Found::None => return None,
+            metaclear::Found::Whole(f) if f.lo == lo && f.hi == hi => f,
+            metaclear::Found::Whole(f) | metaclear::Found::Partial(f) => {
+                self.fill_line(format!("meta fill #{} dcc {lo:#x}+{size:#x}: texture {:#x} {:?} not cleared ({})", f.index, t.base, s.format, name::TEXTURE_DCC_CLEAR));
+                return None;
+            }
+        };
+        let head = format!("meta fill #{} dcc {lo:#x}+{size:#x} word {:#010x}: texture {:#x} {:?}", f.index, f.word, t.base, s.format);
+        match metaclear::dcc_code(f.word) {
+            Ok(metaclear::DccCode::C0000) => {
+                self.meta.take(lo, hi);
+                let value = metaclear::dcc_clear(metaclear::DccCode::C0000, s.format, 0, [0; 2]).ok()?;
+                self.fill_line(format!("{head} cleared to zero"));
+                Some(value)
+            }
+            Ok(_) => {
+                self.fill_line(format!("{head} not cleared ({}: a nonzero clear code means the surface's format and registers, which a T# does not carry)", name::TEXTURE_DCC_CLEAR));
+                None
+            }
+            Err(why) => {
+                self.fill_line(format!("{head} not cleared ({why})"));
+                None
+            }
+        }
+    }
+
     /// The surface of a T# (made at its first use), without the read check of [`ImageStore::texture`].
     fn texture_surface(&mut self, io: &mut Io<'_>, tsharp: &[u32; 8], write: bool, uses: ImageUses) -> Result<Surface, &'static str> {
         // A storage view reads existing contents only when its instructions also read.
@@ -2067,6 +2172,8 @@ impl NativeImages {
         let uses = if write { ImageUses { store: true, ..uses } } else { uses };
         let s = texture_spec_with(tsharp, self.lax_unread, uses)?;
         let t = &s.t;
+        // The view's minimum LOD (the T# MIN_LOD field): a clamp on the sampled view, or a named refusal.
+        let min_lod = view_min_lod(t, s.view_levels, write, crate::gpu::vk::image_view_min_lod())?;
         // The stencil plane of a depth image: the T# at its base reads the image's stencil aspect.
         if let Some(&dbase) = self.stencil_of.get(&t.base) {
             self.touch(io, dbase, true, false);
@@ -2107,6 +2214,7 @@ impl NativeImages {
                     comps: [s.swizzle.r.as_raw(), s.swizzle.g.as_raw(), s.swizzle.b.as_raw(), s.swizzle.a.as_raw()],
                     levels: (s.base_level, s.view_levels),
                     layers: (s.base_layer, s.view_layers),
+                    min_lod,
                     purpose: Purpose::Sampled,
                 };
                 let view = self.view(t.base, key)?;
@@ -2126,6 +2234,8 @@ impl NativeImages {
             // A DCC texture whose old-core image the save holds whole: the native image is plain and takes the saved values.
             // A recorded one-byte fill over its memory keeps the DCC hole (the fill wrote the data bytes, not the DCC keys).
             let dcc_saved = s.dcc && s.layout.as_ref().is_ok_and(|l| self.fill_over(t.base, t.base + l.slice_size * s.layers as u64).is_none()) && saved_whole(io.arena, Made::Texture, false, t.base, s.format, t.width, t.height, s.layers, s.depth, s.levels).is_some();
+            // A DCC texture the frame's own fill of its metadata cleared whole is that clear (and has no start hole).
+            let dcc_clear = if s.dcc && !dcc_saved && s.layout.as_ref().is_ok_and(|l| self.fill_over(t.base, t.base + l.slice_size * s.layers as u64).is_none()) { self.texture_dcc_clear(&s) } else { None };
             let plan = Plan {
                 base: t.base,
                 format: s.format,
@@ -2138,10 +2248,11 @@ impl NativeImages {
                 depth: s.depth,
                 made: Made::Texture,
                 layout: s.layout.clone(),
-                start_hole: (s.dcc && !dcc_saved).then_some(name::TEXTURE_DCC),
+                start_hole: (s.dcc && !dcc_saved && dcc_clear.is_none()).then_some(name::TEXTURE_DCC),
                 stencil_hole: false,
                 view: view_fill(&s),
                 dcc_saved,
+                dcc_clear,
             };
             self.create(io, plan)?;
         }
@@ -2164,6 +2275,7 @@ impl NativeImages {
             comps: [comps.r.as_raw(), comps.g.as_raw(), comps.b.as_raw(), comps.a.as_raw()],
             levels,
             layers: (s.base_layer, s.view_layers),
+            min_lod,
             purpose: if write { Purpose::Storage } else { Purpose::Sampled },
         };
         let view = self.view(t.base, key)?;
@@ -2194,6 +2306,8 @@ impl NativeImages {
             comps: [s.swizzle.r.as_raw(), s.swizzle.g.as_raw(), s.swizzle.b.as_raw(), s.swizzle.a.as_raw()],
             levels: (0, 1),
             layers: (0, 1),
+            // (A nonzero T# min lod never reaches here: the one level view's last index is 0, `view_min_lod`.)
+            min_lod: 0,
             purpose: Purpose::Sampled,
         };
         let view = self.view(dbase, key)?;
@@ -2404,6 +2518,9 @@ impl ImageStore for NativeImages {
             Err(n) => return vec![n],
         };
         let t = &s.t;
+        if let Err(n) = view_min_lod(t, s.view_levels, write, crate::gpu::vk::image_view_min_lod()) {
+            return vec![n];
+        }
         if self.stencil_of.contains_key(&t.base) {
             return Vec::new();
         }
@@ -2430,7 +2547,7 @@ impl ImageStore for NativeImages {
             return None;
         }
         let c = ctx();
-        let caps = SamplerCaps { mirror_once: crate::gpu::vk::mirror_clamp(), max_lod_bias: c.limits.max_sampler_lod_bias, max_anisotropy: c.limits.max_sampler_anisotropy, anisotropy: crate::gpu::vk::sampler_anisotropy() };
+        let caps = SamplerCaps { mirror_once: crate::gpu::vk::mirror_clamp(), max_lod_bias: c.limits.max_sampler_lod_bias, max_anisotropy: c.limits.max_sampler_anisotropy, anisotropy: crate::gpu::vk::sampler_anisotropy(), non_seamless: crate::gpu::vk::non_seamless_cube() };
         rres_sampler::decode_for(*ssharp, compare, caps, uses).err().map(rres_sampler::refusal_name)
     }
 

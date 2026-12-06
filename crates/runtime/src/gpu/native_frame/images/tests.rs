@@ -32,7 +32,6 @@ fn texture_spec_names_what_it_cannot_map() {
     assert_eq!(n(with(6, 1 << 10)), name::TEXTURE_WORDS);
     assert_eq!(n(with(7, 0x8000)), name::TEXTURE_WORDS);
     assert_eq!(n(with(5, 1)), name::TEXTURE_WORDS);
-    assert_eq!(n(with(1, good()[1] | (1 << 8))), name::TEXTURE_MIN_LOD);
     // Type 10 is a volume now (mode 9, one level): a 64x32 one slice deep.
     let v = texture_spec(&with(3, (good()[3] & 0x0fff_ffff) | (10 << 28))).unwrap();
     assert_eq!((v.dim, v.depth, v.layers, v.levels), (Dim::D3, 1, 1, 1));
@@ -1111,7 +1110,7 @@ fn saved_rgba(base: u64, vkformat: i32) -> SavedTexels {
 }
 
 fn plan_of(s: &TextureSpec) -> Plan {
-    Plan { base: s.t.base, format: s.format, width: s.t.width, height: s.t.height, levels: s.levels, layers: s.layers, cube: false, volume: s.dim == Dim::D3, depth: s.depth, made: Made::Texture, layout: s.layout.clone(), start_hole: None, stencil_hole: false, view: view_fill(s), dcc_saved: false }
+    Plan { base: s.t.base, format: s.format, width: s.t.width, height: s.t.height, levels: s.levels, layers: s.layers, cube: false, volume: s.dim == Dim::D3, depth: s.depth, made: Made::Texture, layout: s.layout.clone(), start_hole: None, stencil_hole: false, view: view_fill(s), dcc_saved: false , dcc_clear: None}
 }
 
 #[test]
@@ -1349,4 +1348,61 @@ fn each_plane_of_a_depth_image_is_named_once_of_its_own() {
     let mut l = WriteLedger::default();
     l.record_levels(depth, 0, 0, (0, 1));
     assert!(!l.read_needs_name_of(depth, stencil));
+}
+
+#[test]
+fn view_min_lod_maps_every_value_the_view_can_hold() {
+    // The T# decode takes any MIN_LOD (4.8 fixed point, w1 bits 19:8); the view decides.
+    let mut w = good();
+    w[5] = 3 << 4;
+    w[3] |= 3 << 16;
+    let at = |lod: u32| {
+        let mut x = w;
+        x[1] |= lod << 8;
+        texture_spec(&x).unwrap()
+    };
+    assert_eq!(at(0).t.min_lod, 0);
+    let s = at(0x180);
+    assert_eq!((s.t.min_lod, s.view_levels), (0x180, 4));
+    // Zero needs no extension; a nonzero value needs the feature and a sampled view.
+    assert_eq!(view_min_lod(&at(0).t, 4, false, false), Ok(0));
+    assert_eq!(view_min_lod(&at(0).t, 4, true, false), Ok(0));
+    assert_eq!(view_min_lod(&s.t, 4, false, true), Ok(0x180));
+    assert_eq!(view_min_lod(&s.t, 4, false, false), Err(name::TEXTURE_MIN_LOD));
+    assert_eq!(view_min_lod(&s.t, 4, true, true), Err(name::TEXTURE_MIN_LOD));
+    // Up to the last level's index (levels - 1) maps; past it is the Vulkan VUID's refusal. 4.8 allows up to 15.996.
+    assert_eq!(view_min_lod(&at(3 * 256).t, 4, false, true), Ok(3 * 256));
+    assert_eq!(view_min_lod(&at(3 * 256 + 1).t, 4, false, true), Err(name::TEXTURE_MIN_LOD_RANGE));
+    assert_eq!(view_min_lod(&at(0xf00).t, 16, false, true), Ok(0xf00));
+    assert_eq!(view_min_lod(&at(0xf01).t, 16, false, true), Err(name::TEXTURE_MIN_LOD_RANGE));
+    assert_eq!(view_min_lod(&at(0xfff).t, 16, false, true), Err(name::TEXTURE_MIN_LOD_RANGE));
+}
+
+#[test]
+fn the_extent_of_a_texture_dcc_is_proven_for_one_2d_level_only() {
+    // 3840x2160 RGBA16F in 64 KiB R_X (27) with the DCC fields of the T#: pipe aligned (w6 bit 19), compression enable (bit 21),
+    // the metadata address 0x10ea7f8000 (address bits 47:8 = 0x10ea7f80: low byte in w6 bits 31:24, the rest in w7).
+    let dst = 4 | (5 << 3) | (6 << 6) | (7 << 9);
+    let w = |sw: u32, w6: u32| {
+        let (width, height) = (3840u32 - 1, 2160u32 - 1);
+        [0x0010_0000, (71 << 20) | ((width & 3) << 30), (width >> 2) | (height << 14), dst | (sw << 20) | (9 << 28), 0, 0, w6 | (0x80 << 24), 0x0010_ea7f]
+    };
+    let on = DCC_ENABLE | DCC_PIPE_ALIGNED;
+    let s = texture_spec(&w(27, on)).unwrap();
+    assert!(s.dcc);
+    // The size is the game's own: 0x48000 for this surface.
+    assert_eq!(texture_dcc_meta(&s), Ok((0x10ea_7f80_00, 0x48000)));
+    // No compression, another swizzle mode, no pipe alignment, more levels or layers: not proven.
+    // (Without compression the metadata words are unread bits: the T# itself is refused.)
+    assert_eq!(texture_spec(&w(27, 0)).unwrap_err(), name::TEXTURE_WORDS);
+    assert_eq!(texture_dcc_meta(&texture_spec(&w(25, on)).unwrap()), Err(metaclear::name::EXTENT_UNPROVEN));
+    assert_eq!(texture_dcc_meta(&texture_spec(&w(27, DCC_ENABLE)).unwrap()), Err(metaclear::name::EXTENT_UNPROVEN));
+    let mut levels = w(27, on);
+    levels[5] = 1 << 4;
+    levels[3] |= 1 << 16;
+    assert_eq!(texture_dcc_meta(&texture_spec(&levels).unwrap()), Err(metaclear::name::EXTENT_UNPROVEN));
+    let mut array = w(27, on);
+    array[3] = (array[3] & 0x0fff_ffff) | (13 << 28);
+    array[4] = 1;
+    assert_eq!(texture_dcc_meta(&texture_spec(&array).unwrap()), Err(metaclear::name::EXTENT_UNPROVEN));
 }

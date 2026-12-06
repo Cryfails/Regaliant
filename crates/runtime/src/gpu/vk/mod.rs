@@ -292,6 +292,13 @@ pub fn name_object<H: vk::Handle>(handle: H, name: &str) {
 static MIRROR_CLAMP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// The device has `samplerAnisotropy` enabled (the feature is turned on wherever the card offers it).
 static SAMPLER_ANISOTROPY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// The extension names (ash has the feature and create-info types of both, and no loader module: they add no commands).
+const MIN_LOD_EXT: &CStr = c"VK_EXT_image_view_min_lod";
+const NON_SEAMLESS_EXT: &CStr = c"VK_EXT_non_seamless_cube_map";
+/// The device has `VK_EXT_image_view_min_lod` with its `minLod` feature enabled (the T# MIN_LOD field of a sampled view).
+static IMAGE_VIEW_MIN_LOD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// The device has `VK_EXT_non_seamless_cube_map` with its `nonSeamlessCubeMap` feature enabled (the S# DISABLE_CUBE_WRAP bit).
+static NON_SEAMLESS_CUBE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// The device waits for presents (`DS_PRESENT_STATS=1`: VK_KHR_present_id and present_wait).
 pub static PRESENT_WAIT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -303,6 +310,17 @@ pub fn mirror_clamp() -> bool {
 /// Whether samplers may turn anisotropy on (`samplerAnisotropy` enabled on the device).
 pub fn sampler_anisotropy() -> bool {
     SAMPLER_ANISOTROPY.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Whether a sampled image view may carry a minimum LOD (`VkImageViewMinLodCreateInfoEXT`, feature `minLod` enabled).
+pub fn image_view_min_lod() -> bool {
+    IMAGE_VIEW_MIN_LOD.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Whether a sampler may turn seamless cube filtering off (`VK_SAMPLER_CREATE_NON_SEAMLESS_CUBE_MAP_BIT_EXT`, feature
+/// `nonSeamlessCubeMap` enabled).
+pub fn non_seamless_cube() -> bool {
+    NON_SEAMLESS_CUBE.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 pub fn ctx() -> &'static Ctx {
@@ -664,6 +682,33 @@ fn init_inner() -> Result<(), String> {
         if has_fault {
             dexts.push(ash::ext::device_fault::NAME.as_ptr());
         }
+        // Image view minimum LOD (the T# MIN_LOD field) and non-seamless cube sampling (the S# DISABLE_CUBE_WRAP bit): each
+        // where the card offers the extension and its feature; native images and samplers refuse by name without them.
+        let (has_min_lod, has_nonseamless) = {
+            let exts = instance.enumerate_device_extension_properties(pdev).unwrap_or_default();
+            let has = |n: &CStr| exts.iter().any(|e| CStr::from_ptr(e.extension_name.as_ptr()) == n);
+            let mut ml = vk::PhysicalDeviceImageViewMinLodFeaturesEXT::default();
+            let mut ns = vk::PhysicalDeviceNonSeamlessCubeMapFeaturesEXT::default();
+            let mut f2 = vk::PhysicalDeviceFeatures2::default();
+            if has(MIN_LOD_EXT) {
+                f2 = f2.push_next(&mut ml);
+            }
+            if has(NON_SEAMLESS_EXT) {
+                f2 = f2.push_next(&mut ns);
+            }
+            instance.get_physical_device_features2(pdev, &mut f2);
+            (has(MIN_LOD_EXT) && ml.min_lod != 0, has(NON_SEAMLESS_EXT) && ns.non_seamless_cube_map != 0)
+        };
+        let mut min_lod_f = vk::PhysicalDeviceImageViewMinLodFeaturesEXT::default().min_lod(true);
+        let mut nonseamless_f = vk::PhysicalDeviceNonSeamlessCubeMapFeaturesEXT::default().non_seamless_cube_map(true);
+        if has_min_lod {
+            dexts.push(MIN_LOD_EXT.as_ptr());
+        }
+        if has_nonseamless {
+            dexts.push(NON_SEAMLESS_EXT.as_ptr());
+        }
+        IMAGE_VIEW_MIN_LOD.store(has_min_lod, std::sync::atomic::Ordering::Relaxed);
+        NON_SEAMLESS_CUBE.store(has_nonseamless, std::sync::atomic::Ordering::Relaxed);
         let want_ckpt = std::env::var("DS_GPU_CHECKPOINTS").ok().as_deref() == Some("1");
         let has_ckpt = want_ckpt
             && instance
@@ -1048,6 +1093,12 @@ fn init_inner() -> Result<(), String> {
         }
         if has_fault {
             dci = dci.push_next(&mut fault_f);
+        }
+        if has_min_lod {
+            dci = dci.push_next(&mut min_lod_f);
+        }
+        if has_nonseamless {
+            dci = dci.push_next(&mut nonseamless_f);
         }
         if has_stats {
             dci = dci.push_next(&mut stats_f);

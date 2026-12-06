@@ -109,6 +109,9 @@ pub(in crate::gpu) struct SamplerCaps {
     pub max_anisotropy: f32,
     /// `samplerAnisotropy` is enabled (`vk::sampler_anisotropy`). Without it no ratio above 1:1 maps.
     pub anisotropy: bool,
+    /// `nonSeamlessCubeMap` is enabled (`vk::non_seamless_cube`) and the caller takes the S# DISABLE_CUBE_WRAP bit: it maps to
+    /// the sampler flag `VK_SAMPLER_CREATE_NON_SEAMLESS_CUBE_MAP_BIT_EXT`. Without it the bit refuses by name.
+    pub non_seamless: bool,
 }
 
 /// Address mode, from the S# clamp field. 0 wrap, 1 mirror, 2 clamp to the last texel, 3 mirror once to the last
@@ -155,6 +158,10 @@ pub(in crate::gpu) struct SamplerSpec {
     pub compare: bool,
     /// The S# compare function (0 never .. 7 always). Applies only when `compare`.
     pub compare_func: u8,
+    /// S# DISABLE_CUBE_WRAP (word 0 bit 28): no seamless cube filtering ("disables seamless DX10 cubemaps, allows cubemaps to
+    /// clamp according to clamp_x and clamp_y fields", RDNA2 ISA Table 46). Vulkan filters cube maps seamlessly always, unless
+    /// the sampler has `VK_SAMPLER_CREATE_NON_SEAMLESS_CUBE_MAP_BIT_EXT` (VK_EXT_non_seamless_cube_map), which is that request.
+    pub non_seamless_cube: bool,
 }
 
 /// Fields the decode does not read and cannot map. Any nonzero bit refuses `rres_sampler_bits_unmapped` with the field's
@@ -169,6 +176,7 @@ const UNMAPPED: [&[(u32, &str)]; 4] = [
         (1 << 19, "mc_coord_trunc"),
         (1 << 20, "force_degamma"),
         // VK_EXT_non_seamless_cube_map is not enabled.
+        // Taken when the device has VK_EXT_non_seamless_cube_map (`SamplerCaps::non_seamless`, `decode_for`).
         (1 << 28, "disable_cube_wrap"),
         // VkSamplerReductionMode: the key has no image format to prove FILTER_MINMAX.
         (0x3 << 29, "filter_mode"),
@@ -311,6 +319,9 @@ pub(in crate::gpu) fn decode(s: [u32; 4], compare: bool, caps: SamplerCaps) -> R
 pub(in crate::gpu) fn decode_for(s: [u32; 4], compare: bool, caps: SamplerCaps, _uses: SampleUses) -> Result<SamplerSpec, SamplerRefusal> {
     for (word, table) in s.iter().zip(UNMAPPED.iter()) {
         for &(mask, name) in *table {
+            if name == "disable_cube_wrap" && caps.non_seamless {
+                continue;
+            }
             if let Some(name) = unread_name(s, name).filter(|_| word & mask != 0) {
                 return refuse(BITS_UNMAPPED, name);
             }
@@ -363,7 +374,7 @@ pub(in crate::gpu) fn decode_for(s: [u32; 4], compare: bool, caps: SamplerCaps, 
     }
     Ok(SamplerSpec {
         addr, mag_linear: mag & 1 != 0, min_linear: min & 1 != 0, mip, aniso_log2, lod_bias, min_lod, max_lod, border,
-        compare, compare_func: field(s[0], 12, 3) as u8,
+        compare, compare_func: field(s[0], 12, 3) as u8, non_seamless_cube: caps.non_seamless && field(s[0], 28, 1) == 1,
     })
 }
 
@@ -383,6 +394,7 @@ pub(in crate::gpu) fn create_info(spec: &SamplerSpec) -> vk::SamplerCreateInfo<'
     let min_lod = spec.min_lod as f32 / 256.0;
     let max_lod = if spec.mip == Mip::None { min_lod + 0.25 } else { spec.max_lod as f32 / 256.0 };
     vk::SamplerCreateInfo::default()
+        .flags(if spec.non_seamless_cube { vk::SamplerCreateFlags::from_raw(0x4) } else { vk::SamplerCreateFlags::empty() })
         .mag_filter(filter(spec.mag_linear))
         .min_filter(filter(spec.min_linear))
         .mipmap_mode(if spec.mip == Mip::Linear { vk::SamplerMipmapMode::LINEAR } else { vk::SamplerMipmapMode::NEAREST })
@@ -540,6 +552,8 @@ pub(in crate::gpu::native_pass) fn device_caps() -> Option<SamplerCaps> {
         max_lod_bias: ctx.limits.max_sampler_lod_bias,
         max_anisotropy: ctx.limits.max_sampler_anisotropy,
         anisotropy: crate::gpu::vk::sampler_anisotropy(),
+        // (The owned pass keeps refusing DISABLE_CUBE_WRAP: only the native frame's own samplers take it.)
+        non_seamless: false,
     })
 }
 
@@ -573,7 +587,7 @@ mod tests {
     use super::*;
     use ash::vk::Handle;
 
-    const CAPS: SamplerCaps = SamplerCaps { mirror_once: true, max_lod_bias: 15.0, max_anisotropy: 16.0, anisotropy: true };
+    const CAPS: SamplerCaps = SamplerCaps { mirror_once: true, max_lod_bias: 15.0, max_anisotropy: 16.0, anisotropy: true, non_seamless: false };
 
     /// A plain trilinear wrap sampler: bilinear mag and min, linear mips, lod 0..16.
     fn plain() -> [u32; 4] { [0, 2048 << 12, (2 << 26) | (1 << 22) | (1 << 20), 0] }
@@ -692,6 +706,20 @@ mod tests {
         for kind in 0..3u32 {
             assert!(decode(with(plain(), 3, kind << 30), false, CAPS).is_ok());
         }
+    }
+
+    #[test]
+    fn rres_sampler_disable_cube_wrap_maps_to_the_non_seamless_flag_where_the_device_has_it() {
+        let words = with(plain(), 0, plain()[0] | (1 << 28));
+        // Without the feature: refused by name, as before. With it: the flag, and only for the words that set the bit.
+        assert_eq!(refusal(decode(words, false, CAPS)), (BITS_UNMAPPED, "disable_cube_wrap"));
+        let on = SamplerCaps { non_seamless: true, ..CAPS };
+        let spec = decode(words, false, on).unwrap();
+        assert!(spec.non_seamless_cube);
+        assert_eq!(create_info(&spec).flags, vk::SamplerCreateFlags::from_raw(0x4));
+        let plain_spec = decode(plain(), false, on).unwrap();
+        assert!(!plain_spec.non_seamless_cube);
+        assert_eq!(create_info(&plain_spec).flags, vk::SamplerCreateFlags::empty());
     }
 
     #[test]

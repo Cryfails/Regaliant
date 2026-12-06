@@ -46,6 +46,7 @@
 use super::compute::{At, BindKind, GuestRange, Verdict, refusal as cs_refusal};
 #[cfg(feature = "loop-watchdog")]
 use super::compute::{LOOP_WATCHDOG_STOPPED, LOOP_WATCHDOG_UNREAD, WATCHDOG_SLOT_BYTES, WATCHDOG_SLOTS};
+use super::issue::taint;
 use super::issue::seam::{Area, BufRef, Ctx, DrawConsumer, GfxStage, GraphicsKey, GraphicsProgram, Hole, ImageUses, Surface, Use, hole};
 use super::reader::CommandCtx;
 use super::regs::{Regs, Space};
@@ -147,6 +148,12 @@ pub mod refusal {
     /// A skipped command may have written memory the draw reads (a vertex or constant buffer it binds, the index
     /// buffer of a direct indexed draw), or one may have written anywhere (an unknown writer precedes the draw).
     pub const UNRUN_WRITER_READ: &str = "unrun_writer_read";
+    /// `--run-all`: a readable argument record of a draw whose arguments a command that did not run wrote names indices
+    /// past the index buffer the draw binds (Vulkan's index range rule for an indexed draw).
+    pub const INDIRECT_ARGS_PAST_INDEX_BUFFER: &str = "indirect_args_past_index_buffer";
+    /// `--run-all`: an argument record a command that did not run (or ran tainted) may have written that a recorded command
+    /// also wrote, so the CPU cannot read it: it cannot be checked against Vulkan's rules, so the draw is refused.
+    pub const INDIRECT_ARGS_TAINTED_UNREAD: &str = "indirect_args_tainted_unread";
     /// A readable argument record has a nonzero base vertex (indexed) or start vertex.
     pub const INDIRECT_BASE_VERTEX: &str = "indirect_base_vertex";
     /// A readable argument record has a start instance and the vertex stage has no slot for it.
@@ -357,7 +364,12 @@ pub(super) fn instance_of_header(h: u64, kind: u8, rd32: &dyn Fn(u64) -> Option<
 /// whose two reads differ is refused, never looked up. A pair with no header address (stages from no guest memory) has
 /// only the first read.
 fn instance_slot_of(issue: &Issue, pair: &StagePair) -> Result<Option<u8>, &'static str> {
-    if !matches!(issue, Issue::Indirect { .. }) {
+    instance_slot_for(matches!(issue, Issue::Indirect { .. }), pair)
+}
+
+/// [`instance_slot_of`] for a draw known to be indirect or not.
+fn instance_slot_for(indirect: bool, pair: &StagePair) -> Result<Option<u8>, &'static str> {
+    if !indirect {
         return Ok(None);
     }
     let decoded = match pair.instance {
@@ -392,6 +404,9 @@ pub trait Stages {
     }
     /// The next frame of a session starts.
     fn begin_frame(&mut self) {}
+    /// `--run-all` (a replay only): a word the save does not prove is read as the arena holds it, and the lane names the
+    /// taint from the ranges the stage's `reads` lists. Off by default.
+    fn set_run_all(&mut self, _on: bool) {}
 }
 
 /// Whether a stage address's code hash `now` contradicts the one it had in an earlier frame (`seen`: hash and frame).
@@ -1048,13 +1063,18 @@ const fn record_bytes(indexed: bool) -> u64 {
 }
 
 /// A save hole kind found on a range, or the range's arena run and offset: the range placed for the draw.
-fn place(cx: &Ctx<'_>, range: GuestRange, align: u64, misaligned: &'static str, sub: Option<u32>) -> Result<Place, &'static str> {
-    let buf = cx.io.arena.locate(range)?;
-    if let Some(kind) = cx.io.arena.save_hole(range) {
+fn place(cx: &mut Ctx<'_>, range: GuestRange, align: u64, misaligned: &'static str, sub: Option<u32>) -> Result<Place, &'static str> {
+    let arena = cx.io.arena;
+    let buf = arena.locate(range)?;
+    if let Some(kind) = arena.save_hole(range) {
         // Pages the CPU rewrote between reads, each with the version this submission sees in the save, are put on the
         // device before the draw (`swap_pages`); any other hole stays the draw's refusal.
-        if super::guest::rewrote_pages(cx.io.arena, &[], sub, range).is_none() {
-            return Err(save_kind_name(kind));
+        if super::guest::rewrote_pages(arena, &[], sub, range).is_none() {
+            // `--run-all`: the range's bytes are whatever the arena holds, and the draw is tainted by the save's own hole.
+            if !cx.unrun.run_all() {
+                return Err(save_kind_name(kind));
+            }
+            cx.unrun.taint_note(save_kind_name(kind), range.base, &[]);
         }
     }
     if buf.offset % align != 0 {
@@ -1100,6 +1120,30 @@ fn area_of(regs: &Regs, tgt: &Targets, facts: &DsFacts, sel: ColorSelect, indexe
     Some(a)
 }
 
+/// One thing a draw reads that no command that ran proved: what it is named by, where, and the commands it comes from.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct Finding {
+    pub kind: &'static str,
+    pub addr: u64,
+    /// The commands (`At::seq`) whose writes it may see; none: the save itself does not hold it.
+    pub roots: Vec<u64>,
+    /// It depends on a command that did not run or ran on unproven data (it goes away when that one is proven), not on the
+    /// save.
+    pub cascade: bool,
+}
+
+/// The commands whose writes a read of the image at `base` (memory `range`, when known) may see: the refused, skipped or
+/// tainted commands that wrote the surface, and those that noted a write of its memory.
+pub(super) fn image_roots(cx: &Ctx<'_>, base: u64, range: Option<GuestRange>) -> Vec<u64> {
+    let mut v = cx.unrun.image_taint_roots(base).unwrap_or_default();
+    if let Some(r) = range {
+        v.extend(cx.unrun.roots(r));
+    }
+    v.sort_unstable();
+    v.dedup();
+    v
+}
+
 /// What a draw reads that a skipped command may have written. An unknown writer may have written anything the draw
 /// reads (its descriptors, constants and every buffer and texture it binds): the draw refuses. Otherwise the memory
 /// each stage's preparation read (its pointer chains, descriptors and scalar-loaded constants), each buffer
@@ -1107,60 +1151,151 @@ fn area_of(regs: &Regs, tgt: &Targets, facts: &DsFacts, sel: ColorSelect, indexe
 /// is `unrun_writer_read` for buffers and `read_before_write` for a texture (the name the image store gives the
 /// surfaces a skipped draw would have written). Indirect arguments and an indirect draw's indices are
 /// `check_indirect`'s.
-fn check_unrun_reads(cx: &Ctx<'_>, pair: &StagePair, items: [&[Item]; 2], issue: &Issue) -> Result<(), &'static str> {
+///
+/// Returns every finding up to the first error of resolving what is read (`all`), or only the first finding (not `all`:
+/// then the first finding is what the refusal is named by, as it always was), and the error that stopped the walk over
+/// the draw's items, if one did (it is the refusal when no finding came before it).
+fn unrun_findings(cx: &Ctx<'_>, pair: &StagePair, items: [&[Item]; 2], issue: &Issue, all: bool) -> (Vec<Finding>, Option<&'static str>) {
+    let mut out: Vec<Finding> = Vec::new();
     // A live engine runs every command: nothing was skipped, so no read follows a skipped writer, and the image store
     // keeps no unproven contents to name. Only a replay (the unrun book) checks.
     if !cx.unrun.is_replay() {
-        return Ok(());
+        return (out, None);
     }
     let unrun = &cx.unrun;
+    let run_all = unrun.run_all();
+    macro_rules! found {
+        ($kind:expr, $addr:expr, $roots:expr, $cascade:expr) => {{
+            out.push(Finding { kind: $kind, addr: $addr, roots: $roots, cascade: $cascade });
+            if !all {
+                return (out, None);
+            }
+        }};
+    }
     if unrun.unknown() > 0 {
-        return Err(refusal::UNRUN_WRITER_READ);
+        found!(refusal::UNRUN_WRITER_READ, 0, unrun.unknown_roots(), true);
     }
     if let Issue::Indexed { index, .. } = issue {
         if unrun.covers(index.range) {
-            return Err(refusal::UNRUN_WRITER_READ);
+            found!(refusal::UNRUN_WRITER_READ, index.range.base, unrun.roots_or_unknown(index.range), true);
         }
     }
     for (io, items) in [(Some(&pair.vertex), items[0]), (pair.pixel.as_ref(), items[1])] {
         let Some(io) = io else { continue };
         // The stage's own words: the pointer chains, descriptors and scalar-loaded constants it was prepared from.
-        if io.reads.iter().any(|&(base, len)| unrun.covers(GuestRange { base, len })) {
-            return Err(refusal::UNRUN_WRITER_READ);
+        let mut hit: Option<(u64, Vec<u64>)> = None;
+        for &(base, len) in &io.reads {
+            let r = GuestRange { base, len };
+            if unrun.covers(r) {
+                let roots = unrun.roots_or_unknown(r);
+                match &mut hit {
+                    Some((_, v)) => v.extend(roots),
+                    None => hit = Some((base, roots)),
+                }
+                if !all {
+                    break;
+                }
+            }
+        }
+        if let Some((base, mut roots)) = hit {
+            roots.sort_unstable();
+            roots.dedup();
+            found!(refusal::UNRUN_WRITER_READ, base, roots, true);
+        }
+        // `--run-all`: the words were read as the arena holds them where the save does not prove them.
+        if run_all {
+            for &(base, len) in &io.reads {
+                if let Some(kind) = cx.io.arena.save_hole(GuestRange { base, len }) {
+                    found!(save_kind_name(kind), base, Vec::new(), false);
+                }
+            }
         }
         for item in items {
             match *item {
                 Item::Buffer { res, .. } if io.is_read(res) => {
-                    let (r, ..) = io.buffer(res)?;
+                    let r = match io.buffer(res) {
+                        Ok((r, ..)) => r,
+                        Err(e) => return (out, Some(e)),
+                    };
                     if unrun.covers(r) {
-                        return Err(refusal::UNRUN_WRITER_READ);
+                        found!(refusal::UNRUN_WRITER_READ, r.base, unrun.roots_or_unknown(r), true);
                     }
                 }
                 Item::Image { res, .. } => {
-                    let t = io.texture(res)?;
-                    if super::images::texture_bytes(&t).is_ok_and(|r| unrun.covers_memory(r)) {
-                        return Err(hole::READ_BEFORE_WRITE);
+                    let t = match io.texture(res) {
+                        Ok(t) => t,
+                        Err(e) => return (out, Some(e)),
+                    };
+                    let d = Tsharp::decode(&t);
+                    let bytes = super::images::texture_bytes(&t).ok();
+                    if bytes.is_some_and(|r| unrun.covers_memory(r)) {
+                        found!(hole::READ_BEFORE_WRITE, d.base, image_roots(cx, d.base, bytes), true);
                     }
                     // The image's own contents, level by level over the view: nothing that ran wrote them and the save does not
                     // prove them.
-                    let d = Tsharp::decode(&t);
-                    if let Some((name, _level)) = cx.images.unproven_contents(d.base, d.base_level, d.last_level, super::images::texture_layers(&t)) {
-                        return Err(name);
+                    if let Some((name, _level, refused)) = cx.images.unproven_contents_why(d.base, d.base_level, d.last_level, super::images::texture_layers(&t)) {
+                        found!(name, d.base, if refused { image_roots(cx, d.base, bytes) } else { Vec::new() }, refused);
+                    }
+                    // `--run-all`: something tainted or refused wrote the surface, whatever the ledger says of it now.
+                    if run_all {
+                        if let Some(roots) = unrun.image_taint_roots(d.base) {
+                            found!(hole::READ_BEFORE_WRITE, d.base, roots, true);
+                        }
                     }
                 }
                 Item::StorageImage { res, .. } if io.is_read(res) => {
                     // A storage view is its base level only.
-                    let t = io.storage_texture(res)?;
+                    let t = match io.storage_texture(res) {
+                        Ok(t) => t,
+                        Err(e) => return (out, Some(e)),
+                    };
                     let d = Tsharp::decode(&t);
-                    if let Some((name, _level)) = cx.images.unproven_contents(d.base, d.base_level, d.base_level, super::images::texture_layers(&t)) {
-                        return Err(name);
+                    if let Some((name, _level, refused)) = cx.images.unproven_contents_why(d.base, d.base_level, d.base_level, super::images::texture_layers(&t)) {
+                        found!(name, d.base, if refused { image_roots(cx, d.base, None) } else { Vec::new() }, refused);
+                    }
+                    if run_all {
+                        if let Some(roots) = unrun.image_taint_roots(d.base) {
+                            found!(hole::READ_BEFORE_WRITE, d.base, roots, true);
+                        }
                     }
                 }
                 _ => {}
             }
         }
     }
-    Ok(())
+    (out, None)
+}
+
+/// Reads that follow a skipped writer (after the other checks, so those keep their names): the draw refuses; under
+/// `--run-all` it is tainted by each of them instead.
+fn check_unrun_reads(cx: &mut Ctx<'_>, pair: &StagePair, items: [&[Item]; 2], issue: &Issue) -> Result<(), &'static str> {
+    if !cx.unrun.is_replay() {
+        return Ok(());
+    }
+    let run_all = cx.unrun.run_all();
+    let (found, err) = unrun_findings(cx, pair, items, issue, run_all);
+    if !run_all {
+        return match (found.first(), err) {
+            (Some(f), _) => Err(f.kind),
+            (None, Some(e)) => Err(e),
+            (None, None) => Ok(()),
+        };
+    }
+    for f in &found {
+        cx.unrun.taint_note(f.kind, f.addr, &f.roots);
+    }
+    err.map_or(Ok(()), Err)
+}
+
+/// A draw's scissor as the taint book's rectangle (pixels of the surface's first level).
+fn rect_to_taint(r: reads::Rect) -> taint::Rect {
+    let c = |v: i64| v.clamp(0, i64::from(u32::MAX)) as u32;
+    (c(r.0), c(r.1), c(r.2), c(r.3))
+}
+
+/// The hole area of a refused draw as the taint book's rectangle: the whole surface when the area is not known.
+fn area_to_taint(a: Option<Area>) -> taint::Rect {
+    a.map_or(taint::ALL, |a| (a.x, a.y, a.x.saturating_add(a.w), a.y.saturating_add(a.h)))
 }
 
 /// A skipped stage's stores: the range of each buffer it stores to, the memory of each storage image, and the image
@@ -1180,6 +1315,7 @@ fn note_stage_writes(io: &StageIo, cx: &mut Ctx<'_>, unknown: &mut Option<&'stat
             Some(Resolved::Global(..)) => { unknown.get_or_insert("stage_store_pointer"); },
             Some(Resolved::Image(t)) => {
                 cx.images.refused_write_levels(t.base, 0, 0, super::images::texture_layers(&t.raw));
+                cx.unrun.taint_image(t.base, taint::ALL);
                 match super::images::texture_write_bytes(&t.raw) {
                     Ok(r) => cx.unrun.note_image(r),
                     Err(why) => { unknown.get_or_insert(why); },
@@ -1194,7 +1330,7 @@ fn note_stage_writes(io: &StageIo, cx: &mut Ctx<'_>, unknown: &mut Option<&'stat
 /// A skipped draw's targets, from the registers alone: every colour slot the draw could write (whatever the pixel
 /// stage exports) and the depth surface when it writes depth. Each is named to the image store (`refused_write`) and its
 /// memory goes on the book; a surface whose extent is not modelled (or MSAA) raises `unknown`.
-fn note_target_writes(regs: &Regs, cx: &mut Ctx<'_>, unknown: &mut Option<&'static str>) {
+fn note_target_writes(regs: &Regs, cx: &mut Ctx<'_>, unknown: &mut Option<&'static str>, rect: taint::Rect) {
     use targets::ctx;
     let msaa = ctx(regs, 0x28BE0) & 7 != 0;
     let cb_mode = (ctx(regs, 0x28808) >> 4) & 7;
@@ -1209,6 +1345,7 @@ fn note_target_writes(regs: &Regs, cx: &mut Ctx<'_>, unknown: &mut Option<&'stat
             match super::images::color_target_spec(regs, i as u32) {
                 Ok(spec) => {
                     cx.images.refused_write_layers(spec.base, (spec.slice, spec.slice_count));
+                    cx.unrun.taint_image(spec.base, rect);
                     match super::images::target_bytes(&spec, false) {
                         Ok(_) if msaa => { unknown.get_or_insert("target_msaa_extent"); },
                         Ok(r) => cx.unrun.note_image(r),
@@ -1229,6 +1366,7 @@ fn note_target_writes(regs: &Regs, cx: &mut Ctx<'_>, unknown: &mut Option<&'stat
             match super::images::depth_target_spec(regs) {
                 Ok(spec) => {
                     cx.images.refused_write_layers(spec.base, (spec.slice, spec.slice_count));
+                    cx.unrun.taint_image(spec.base, rect);
                     let stencil_base = ((ctx(regs, 0x2804C) as u64) << 8) | ((ctx(regs, 0x2806C) as u64 & 0xFF) << 40);
                     // The depth plane when it is bound; the stencil plane is memory of its own (a stencil-only
                     // surface is that plane alone).
@@ -1253,6 +1391,26 @@ fn note_target_writes(regs: &Regs, cx: &mut Ctx<'_>, unknown: &mut Option<&'stat
     }
 }
 
+/// Whether the vertex stage takes the start instance from a user word (Some(true)), or none (false), and the refusals of
+/// the packet's start-instance location against that decision: the checks of an indirect draw that need only the stages.
+fn indirect_slot(pair: &StagePair, start_loc: u32) -> Result<bool, &'static str> {
+    match pair.instance {
+        Instance::Unread => Err(refusal::INSTANCE_SLOT_UNREAD),
+        Instance::Slot(slot) => {
+            if start_loc != 0 && start_loc != GS_USER_DATA + u32::from(slot) {
+                return Err(refusal::INDIRECT_START_INSTANCE_LOC_MISMATCH);
+            }
+            Ok(true)
+        }
+        Instance::NoSlot => {
+            if start_loc != 0 {
+                return Err(refusal::INDIRECT_START_INSTANCE_LOC_MISMATCH);
+            }
+            Ok(false)
+        }
+    }
+}
+
 impl DrawLane {
     pub fn new(dev: Box<dyn DrawDevice>, stages: Box<dyn Stages>) -> DrawLane {
         DrawLane { dev, stages, group: None, last: None, #[cfg(feature = "loop-watchdog")] wd: WatchdogBook::default(), stored: Vec::new(), named: BTreeSet::new(), wrote: reads::Wrote::default() }
@@ -1266,6 +1424,12 @@ impl DrawLane {
     /// `live`, with each draw's shared-store key made (the replay's store is the shared one).
     pub fn live_shared() -> Result<DrawLane, String> {
         Ok(DrawLane::new(Box::new(VkDraw::new()?), Box::new(super::stagedecode::NativeStages::new(true))))
+    }
+
+    /// `--run-all` (the replay's test side): the stage preparation reads a word the save does not prove as the arena holds it, and
+    /// the lane taints the draw instead of refusing it. Off by default.
+    pub fn set_run_all(&mut self, on: bool) {
+        self.stages.set_run_all(on);
     }
 
     /// Whether a rendering instance is open (tests).
@@ -1286,7 +1450,7 @@ impl DrawLane {
     /// it, and their memory goes on the book; the buffer and image ranges its stages store to go on the book. Only
     /// what cannot be known (stages that did not prepare, an unbounded or pointer store, a target whose extent is not
     /// modelled) raises `unknown`, with its cause.
-    fn note_skipped_writes(&mut self, at: &At, c: &CommandCtx<'_>, cx: &mut Ctx<'_>, prepared: Option<&StagePair>, refusal_name: &'static str) {
+    fn note_skipped_writes(&mut self, at: &At, c: &CommandCtx<'_>, cx: &mut Ctx<'_>, prepared: Option<&StagePair>, refusal_name: &'static str, rect: taint::Rect) {
         let fresh;
         let pair = match prepared {
             Some(p) => Some(p),
@@ -1309,7 +1473,7 @@ impl DrawLane {
             }
             None => unknown = Some("draw_stages_unprepared"),
         }
-        note_target_writes(c.regs, cx, &mut unknown);
+        note_target_writes(c.regs, cx, &mut unknown, rect);
         // One command, one unknown: the first thing about it that cannot be bounded.
         if let Some(why) = unknown {
             cx.unrun.raise(why);
@@ -1318,7 +1482,7 @@ impl DrawLane {
 
     /// DRAW_INDEX_OFFSET_2 (payload: max size, index offset, index count, draw initiator): the checks before the stages
     /// are prepared. None: nothing to draw.
-    fn plan_offset(&self, c: &CommandCtx<'_>, cx: &Ctx<'_>) -> Result<Option<Issue>, Skip> {
+    fn plan_offset(&self, c: &CommandCtx<'_>, cx: &mut Ctx<'_>) -> Result<Option<Issue>, Skip> {
         let regs = c.regs;
         let Some(&[max_size, offset, count, initiator]) = c.payload.get(..4) else { return Err(Skip { detail: Some(c.opcode), ..Skip::of(refusal::DRAW_OPCODE_UNSUPPORTED) }) };
         if initiator != 0 {
@@ -1344,7 +1508,7 @@ impl DrawLane {
     /// Payloads: [data offset, base vertex loc | start index loc << 16, start instance loc, initiator] and, multi,
     /// [data offset, locs, start instance loc, flags, count, count address lo, hi, stride, initiator] (AMD's packet
     /// layouts). None: nothing to draw.
-    fn plan_indirect(&self, c: &CommandCtx<'_>, cx: &Ctx<'_>) -> Result<Option<Issue>, Skip> {
+    fn plan_indirect(&self, c: &CommandCtx<'_>, cx: &mut Ctx<'_>) -> Result<Option<Issue>, Skip> {
         let regs = c.regs;
         let indexed = c.opcode != op::DRAW_INDIRECT;
         let multi = c.opcode == op::DRAW_INDEX_INDIRECT_MULTI;
@@ -1433,33 +1597,37 @@ impl DrawLane {
     /// register a location names; the translation reads it back as `gl_BaseInstance` (the base-instance form), which is
     /// the record's start instance. So with a slot any record start instance is what the game asked for; with none, a
     /// nonzero one has nowhere to go.
-    fn check_indirect(&self, cx: &Ctx<'_>, pair: &StagePair, issue: &Issue) -> Result<Vec<&'static str>, Skip> {
+    fn check_indirect(&self, cx: &mut Ctx<'_>, pair: &StagePair, issue: &Issue) -> Result<Vec<&'static str>, Skip> {
         let Issue::Indirect { indexed, args, count, stride, index, start_loc } = issue else { return Ok(Vec::new()) };
-        let slotted = match pair.instance {
-            Instance::Unread => return Err(Skip::of(refusal::INSTANCE_SLOT_UNREAD)),
-            Instance::Slot(slot) => {
-                if *start_loc != 0 && *start_loc != GS_USER_DATA + u32::from(slot) {
-                    return Err(Skip::of(refusal::INDIRECT_START_INSTANCE_LOC_MISMATCH));
-                }
-                true
-            }
-            Instance::NoSlot => {
-                if *start_loc != 0 {
-                    return Err(Skip::of(refusal::INDIRECT_START_INSTANCE_LOC_MISMATCH));
-                }
-                false
-            }
-        };
+        let slotted = indirect_slot(pair, *start_loc).map_err(Skip::of)?;
         // The record words are read only in a replay (the save holds the arena); a live engine reads no record.
         if !cx.unrun.is_replay() {
             return Ok(Vec::new());
         }
-        let unrun = |name: &'static str| Skip { detail: Some(cx.unrun.unknown().min(u64::from(u32::MAX)) as u32), ..Skip::of(name) };
+        let run_all = cx.unrun.run_all();
+        let detail = cx.unrun.unknown().min(u64::from(u32::MAX)) as u32;
+        // Whether the arguments are what a command that did not run may have left (`--run-all`): their records are then
+        // checked against what Vulkan allows, since the device reads them as they stand.
+        let mut guessed = false;
+        let mut args_tainted = false;
+        // The arguments and indices a command that did not run may have written: refused, or (`--run-all`) read as the
+        // arena holds them, and the draw is tainted.
         if cx.unrun.covers(args.range) {
-            return Err(unrun(refusal::INDIRECT_ARGS_UNRUN_WRITER));
+            if !run_all {
+                return Err(Skip { detail: Some(detail), ..Skip::of(refusal::INDIRECT_ARGS_UNRUN_WRITER) });
+            }
+            let roots = cx.unrun.roots_or_unknown(args.range);
+            cx.unrun.taint_note(refusal::INDIRECT_ARGS_UNRUN_WRITER, args.range.base, &roots);
+            guessed = true;
+            args_tainted = true;
         }
-        if index.as_ref().is_some_and(|(_, p)| cx.unrun.covers(p.range)) {
-            return Err(unrun(refusal::INDEX_UNRUN_WRITER));
+        if let Some((_, p)) = index.as_ref().filter(|(_, p)| cx.unrun.covers(p.range)) {
+            if !run_all {
+                return Err(Skip { detail: Some(detail), ..Skip::of(refusal::INDEX_UNRUN_WRITER) });
+            }
+            let roots = cx.unrun.roots_or_unknown(p.range);
+            cx.unrun.taint_note(refusal::INDEX_UNRUN_WRITER, p.range.base, &roots);
+            guessed = true;
         }
         // Words per record: (base vertex or start vertex, start instance).
         let (vertex_word, instance_word) = if *indexed { (3, 4) } else { (2, 3) };
@@ -1477,7 +1645,18 @@ impl DrawLane {
                     if !slotted && word(instance_word) != 0 {
                         return Err(Skip::of(refusal::INDIRECT_START_INSTANCE));
                     }
+                    // (indexCount, instanceCount, firstIndex, ..): the indices the record fetches lie inside the index buffer
+                    // the draw binds. Only for arguments a command that did not run may have written.
+                    if guessed && *indexed {
+                        let width = index.as_ref().map_or(2, |(ty, _)| if *ty == vk::IndexType::UINT32 { 4 } else { 2 });
+                        let have = index.as_ref().map_or(0, |(_, p)| p.range.len / width);
+                        if u64::from(word(0)) != 0 && u64::from(word(2)) + u64::from(word(0)) > have {
+                            return Err(Skip::of(refusal::INDIRECT_ARGS_PAST_INDEX_BUFFER));
+                        }
+                    }
                 }
+                // Tainted arguments the CPU cannot read cannot be checked: never run unchecked.
+                Err(super::compute::refusal::DESC_BLOCK_GPU_WRITTEN) if args_tainted => return Err(Skip::of(refusal::INDIRECT_ARGS_TAINTED_UNREAD)),
                 Err(super::compute::refusal::DESC_BLOCK_GPU_WRITTEN) => {
                     vertex_unread = true;
                     instance_unread = !slotted;
@@ -1859,6 +2038,19 @@ impl DrawLane {
         // Only `refuse_old_reads` reads what this notes: a replay's.
         if cx.unrun.is_replay() {
             self.note_overwrites(regs, &over, rect);
+            // `--run-all`: a draw that ran on data nothing proved. What it wrote is tainted for every later reader, as the
+            // book keeps what a skipped draw would have written (the same ranges and surfaces, from the same registers).
+            if cx.unrun.tainted_now() {
+                let mut unknown = None;
+                note_stage_writes(&pair.vertex, cx, &mut unknown);
+                if let Some(px) = &pair.pixel {
+                    note_stage_writes(px, cx, &mut unknown);
+                }
+                note_target_writes(regs, cx, &mut unknown, rect_to_taint(rect));
+                if let Some(why) = unknown {
+                    cx.unrun.raise(why);
+                }
+            }
         }
         Ok(true)
     }
@@ -1874,6 +2066,7 @@ impl DrawLane {
         }
         let group = self.group.as_ref().expect("a group is open");
         let mut refused = false;
+        let mut refused_bases: Vec<u64> = Vec::new();
         let mut name = |cx: &mut Ctx<'_>, base: u64, names: &[String]| {
             for n in names {
                 if self.named.insert((base, n.clone())) {
@@ -1889,6 +2082,7 @@ impl DrawLane {
                 continue;
             }
             refused = true;
+            refused_bases.push(s.base);
             name(cx, s.base, &names);
         }
         if let Some(d) = &group.depth {
@@ -1899,10 +2093,22 @@ impl DrawLane {
                     continue;
                 }
                 refused = true;
+                refused_bases.push(d.base);
                 name(cx, d.base, &names);
             }
         }
-        if refused { Err(refusal::TARGET_READ) } else { Ok(()) }
+        if !refused {
+            return Ok(());
+        }
+        // `--run-all`: the draw runs on the old contents the arena holds (the surface's hole pattern) and is tainted. The
+        // holes are named all the same.
+        if cx.unrun.run_all() {
+            for base in refused_bases {
+                cx.unrun.taint_note(refusal::TARGET_READ, base, &[]);
+            }
+            return Ok(());
+        }
+        Err(refusal::TARGET_READ)
     }
 
     /// The draw was recorded: the planes it wrote without reading their old contents are overwritten over its scissor
@@ -2116,8 +2322,11 @@ fn place_buffer(
 impl DrawConsumer for DrawLane {
     fn draw(&mut self, at: &At, c: &CommandCtx<'_>, cx: &mut Ctx<'_>) -> Verdict {
         let mut prepared = None;
+        cx.unrun.taint_begin();
         match self.run(at, c, cx, &mut prepared) {
             Ok(d) => {
+                // (`--run-all`: it ran; with a reason found it is tainted.)
+                cx.unrun.taint_finish(at.seq);
                 // Drawn, with holes for what was not proven (GPU-written argument words).
                 for name in d.notes {
                     let mut h = Hole::new(name, c.at);
@@ -2128,7 +2337,33 @@ impl DrawConsumer for DrawLane {
                 Verdict::Done
             }
             Err(s) => {
-                self.note_skipped_writes(at, c, cx, prepared.as_ref(), s.name);
+                // What was found for it as tainted is dropped: it does not run (the survey names its reasons).
+                cx.unrun.taint_discard();
+                // The stages the refusal's notes and the replay report need (prepared here once, as the notes did).
+                let fresh;
+                // (The stages' own refusal, when they did not prepare: a reason of its own for the report.)
+                let mut prepare_err = None;
+                let pair = match prepared.as_ref() {
+                    Some(p) => Some(p),
+                    None if s.name == refusal::STAGE_PREPARE_FAILED => {
+                        prepare_err = Some(s.name);
+                        None
+                    }
+                    None => match self.stages.prepare(c.regs, &StageMem { arena: cx.io.arena, images: &*cx.images, sub: cx.io.arena.submission(at.queue, at.submit) }) {
+                        Ok(p) => {
+                            fresh = p;
+                            Some(&fresh)
+                        }
+                        Err(e) => {
+                            prepare_err = Some(e);
+                            None
+                        }
+                    },
+                };
+                // Report only, before this command's own unknown writes are booked: every other reason it fails for.
+                let reasons = cx.unrun.is_replay().then(|| self.survey(at, c, cx, pair, prepare_err, s.name));
+                // (No stages: they were just tried, so the notes need not try again.)
+                self.note_skipped_writes(at, c, cx, pair, if pair.is_none() { refusal::STAGE_PREPARE_FAILED } else { s.name }, area_to_taint(s.area));
                 for base in std::mem::take(&mut self.stored) {
                     cx.images.refused_write(base);
                 }
@@ -2140,6 +2375,9 @@ impl DrawConsumer for DrawLane {
                 h.at = Some(*at);
                 h.area = s.area;
                 cx.io.holes.hole(h);
+                if let Some(r) = reasons {
+                    cx.io.holes.also(r);
+                }
                 match s.detail {
                     Some(d) => Verdict::SkipDetail(s.name, d),
                     None => Verdict::Skip(s.name),
@@ -2195,5 +2433,6 @@ impl DrawLane {
 }
 
 pub mod reads;
+mod survey;
 #[cfg(test)]
 mod tests;

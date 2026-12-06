@@ -55,6 +55,10 @@ pub(super) struct Guest<'a> {
     /// The save tool's number of the submission the dispatch is in (`Arena::submission`), for the page versions the save
     /// holds of a page the CPU rewrote between reads. None: the save gives no numbering.
     pub(super) sub: Option<u32>,
+    /// `--run-all`: a word a skipped command may have written, or the save does not prove, is read from the arena as it
+    /// stands and noted here (address, the name it would have been refused by) instead of being refused. A word a
+    /// recorded dispatch wrote that the CPU view has not been given is still not read (`desc_block_gpu_written`).
+    pub(super) lax: Option<&'a std::cell::RefCell<Vec<(u64, &'static str)>>>,
 }
 
 /// The save hole kind whose pages the save holds versions of (`cpuv-<i>.bin`).
@@ -141,7 +145,10 @@ impl Guest<'_> {
             }
             // A word a skipped command may have written is not the save's.
             if self.unrun.is_some_and(|u| if self.blanket { u.covers(r) } else { u.covers_known(r) }) {
-                return Err(Why::at(refusal::UNRUN_WRITER_READ, addr));
+                match self.lax {
+                    Some(l) => l.borrow_mut().push((addr, refusal::UNRUN_WRITER_READ)),
+                    None => return Err(Why::at(refusal::UNRUN_WRITER_READ, addr)),
+                }
             }
         }
         // A word a dispatch wrote and the walk read back is the device's, whatever the save says of the frame start.
@@ -156,7 +163,10 @@ impl Guest<'_> {
                         return Ok(w);
                     }
                 }
-                return Err(Why::named(refusal::DESC_NOT_PROVEN, kind, addr));
+                match self.lax {
+                    Some(l) => l.borrow_mut().push((addr, super::draw::save_kind_name(kind))),
+                    None => return Err(Why::named(refusal::DESC_NOT_PROVEN, kind, addr)),
+                }
             }
         }
         let mut b = [0u8; 4];

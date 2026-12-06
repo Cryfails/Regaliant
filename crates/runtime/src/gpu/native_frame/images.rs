@@ -988,12 +988,18 @@ impl WriteLedger {
     /// once of its own, by [`WriteLedger::read_needs_name_of`]).
     #[allow(clippy::too_many_arguments)]
     fn unproven_of(&self, base: u64, key: u64, lo: u32, hi: u32, layers: (u32, u32), created_holes: bool, incomplete: bool) -> Option<(&'static str, u32)> {
+        self.unproven_of_why(base, key, lo, hi, layers, created_holes, incomplete).map(|(n, l, _)| (n, l))
+    }
+
+    /// [`WriteLedger::unproven_of`] with whether the first unproven (level, layer) is so because a writer of it was refused
+    /// or skipped.
+    fn unproven_of_why(&self, base: u64, key: u64, lo: u32, hi: u32, layers: (u32, u32), created_holes: bool, incomplete: bool) -> Option<(&'static str, u32, bool)> {
         let named = self.named.contains(&key);
         (lo..=hi.max(lo)).find_map(|l| {
             layer_span(layers).find_map(|y| {
                 let k = (base, l, y);
                 let refused = self.refused.contains(&k);
-                unproven_name(self.recorded.contains(&k) && !refused, refused, named, created_holes, incomplete).map(|n| (n, l))
+                unproven_name(self.recorded.contains(&k) && !refused, refused, named, created_holes, incomplete).map(|n| (n, l, refused))
             })
         })
     }
@@ -2295,6 +2301,46 @@ impl ImageStore for NativeImages {
         let image = self.canon(base);
         let e = self.surfaces.get(&image)?;
         self.ledger.unproven_of(image, base, lo, hi, layers, e.created_holes, e.incomplete)
+    }
+
+    fn unproven_contents_why(&self, base: u64, lo: u32, hi: u32, layers: (u32, u32)) -> Option<(&'static str, u32, bool)> {
+        let image = self.canon(base);
+        let e = self.surfaces.get(&image)?;
+        self.ledger.unproven_of_why(image, base, lo, hi, layers, e.created_holes, e.incomplete)
+    }
+
+    fn survey_texture(&self, tsharp: &[u32; 8], write: bool, uses: ImageUses) -> Vec<&'static str> {
+        // The checks of `texture_surface` that come before it makes or changes anything, for a surface this frame already
+        // touched; a surface it would make, take from an earlier frame or view as a stencil or depth plane is not simulated.
+        let uses = if write { ImageUses { store: true, ..uses } } else { uses };
+        let s = match texture_spec_with(tsharp, self.lax_unread, uses) {
+            Ok(s) => s,
+            Err(n) => return vec![n],
+        };
+        let t = &s.t;
+        if self.stencil_of.contains_key(&t.base) {
+            return Vec::new();
+        }
+        let (Some(e), Some(f)) = (self.surfaces.get(&t.base), self.facts(t.base)) else { return Vec::new() };
+        if e.touched != self.frame_no || reads_depth_plane(&f, &s) {
+            return Vec::new();
+        }
+        if (e.volume, e.depth) != (s.dim == Dim::D3, s.depth) || (e.format, e.width, e.height) != (s.format, t.width, t.height) || e.levels < s.levels || e.layers < s.layers {
+            return vec![name::SURFACE_ALIAS];
+        }
+        if !levels_filled_or_written(e.filled, s.t.base_level, s.t.last_level, |l| layer_span(texture_layers(tsharp)).all(|y| self.ledger.recorded.contains(&(t.base, l, y)))) {
+            return vec![name::TEXTURE_VIEW_UNFILLED];
+        }
+        Vec::new()
+    }
+
+    fn survey_sampler(&self, ssharp: &[u32; 4], uses: rres_sampler::SampleUses) -> Option<&'static str> {
+        if self.samplers.contains_key(&(*ssharp, false)) {
+            return None;
+        }
+        let c = ctx();
+        let caps = SamplerCaps { mirror_once: crate::gpu::vk::mirror_clamp(), max_lod_bias: c.limits.max_sampler_lod_bias, max_anisotropy: c.limits.max_sampler_anisotropy, anisotropy: crate::gpu::vk::sampler_anisotropy() };
+        rres_sampler::decode_for(*ssharp, false, caps, uses).err().map(rres_sampler::refusal_name)
     }
 
     fn written(&self, base: u64) -> Option<Surface> {

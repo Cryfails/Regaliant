@@ -131,6 +131,9 @@ pub mod refusal {
     pub const UNRUN_WRITER_READ: &str = "unrun_writer_read";
     /// A skipped command may have written the indirect arguments the dispatch launches by.
     pub const INDIRECT_ARGS_UNRUN_WRITER: &str = "indirect_args_unrun_writer";
+    /// `--run-all`: the arguments a command that did not run may have written name a group count beyond the device's
+    /// `maxComputeWorkGroupCount` (Vulkan's rule for a dispatch): refused, never clamped.
+    pub const INDIRECT_GROUPS_OVER_LIMIT: &str = "indirect_groups_over_limit";
 }
 
 /// The detail of a refusal name that has none.
@@ -934,6 +937,11 @@ pub trait CsGpu {
     fn watchdog(&mut self) -> Result<vk::Buffer, &'static str>;
     /// A new frame: the ring starts over (the earlier frame is complete).
     fn reset(&mut self);
+    /// `maxComputeWorkGroupCount`: the most groups one dispatch may launch in each dimension. A stand-in device without a
+    /// limit says so (no limit).
+    fn max_group_count(&self) -> [u32; 3] {
+        [u32::MAX; 3]
+    }
 }
 
 /// The number class of a T# format (`NumClass`): integer formats by their number kind, every other one float.
@@ -1086,6 +1094,9 @@ pub struct SeamCompute {
     asking: Option<At>,
     /// The refused addresses already asked for in that command.
     asked: Vec<u64>,
+    /// `--run-all`: the words the guest reads of this command took as the arena holds them (address, what they would have
+    /// been refused by).
+    lax: std::cell::RefCell<Vec<(u64, &'static str)>>,
 }
 
 /// Program words are read in these sizes, the smallest first: a program ends at its own s_endpgm.
@@ -1093,7 +1104,7 @@ pub(super) const CODE_READS: [u64; 5] = [512, 2048, 8192, 32768, 131072];
 
 impl SeamCompute {
     pub fn new(slots: Arc<dyn ComputeSlotSource>, gpu: Box<dyn CsGpu>) -> SeamCompute {
-        SeamCompute { slots, gpu, facts: HashMap::new(), written: Vec::new(), #[cfg(feature = "loop-watchdog")] watchdog: Vec::new(), stale: RangeSet::default(), wants: Vec::new(), asking: None, asked: Vec::new() }
+        SeamCompute { slots, gpu, facts: HashMap::new(), written: Vec::new(), #[cfg(feature = "loop-watchdog")] watchdog: Vec::new(), stale: RangeSet::default(), wants: Vec::new(), asking: None, asked: Vec::new(), lax: std::cell::RefCell::new(Vec::new()) }
     }
 
     /// On the process's Vulkan device.
@@ -1224,7 +1235,8 @@ impl SeamCompute {
         let analysed = self.plan(arena, program, code_base, user_sgprs)?;
         let plan = &analysed.plan;
         let user: Vec<u32> = (0..user_sgprs).map(|i| regs.get(Space::Sh, REG_USER_DATA + i)).collect();
-        let guest = Guest { arena, written: &self.written, stale: &self.stale, unrun, blanket: true, log: None, sub: arena.submission(at.queue, at.submit) };
+        let lax = unrun.is_some_and(|u| u.run_all).then_some(&self.lax);
+        let guest = Guest { arena, written: &self.written, stale: &self.stale, unrun, blanket: true, log: None, sub: arena.submission(at.queue, at.submit), lax };
         plan.resources.iter().map(|res| {
             if !matches!(res.kind, ResKind::Buffer | ResKind::Image) {
                 return Ok(None);
@@ -1242,6 +1254,8 @@ impl SeamCompute {
     }
 
     fn run(&mut self, at: &At, d: &DispatchPacket, program: u64, regs: &Regs, cx: &mut Ctx<'_>, notes: &mut Vec<Hole>) -> Result<(), Why> {
+        let run_all = cx.unrun.run_all();
+        self.lax.borrow_mut().clear();
         if d.predicated {
             return Err(Why::new(refusal::PREDICATION_UNPROVEN));
         }
@@ -1297,12 +1311,29 @@ impl SeamCompute {
             (None, Some(r)) => {
                 let buf = cx.io.arena.locate(r).map_err(|n| Why::named(refusal::BUFFER_UNRESOLVED, n, r.base))?;
                 // The arguments a skipped command may have written are not what the device holds.
-                if cx.unrun.covers(r) {
-                    return Err(Why { detail: Some(cx.unrun.unknown().min(u64::from(u32::MAX)) as u32), ..Why::at(refusal::INDIRECT_ARGS_UNRUN_WRITER, r.base) });
+                let args_unproven = cx.unrun.covers(r);
+                if args_unproven {
+                    if !run_all {
+                        return Err(Why { detail: Some(cx.unrun.unknown().min(u64::from(u32::MAX)) as u32), ..Why::at(refusal::INDIRECT_ARGS_UNRUN_WRITER, r.base) });
+                    }
+                    // `--run-all`: the device reads them as they stand, so they are read here as well, and a count the device
+                    // may not launch is refused (below).
+                    let roots = cx.unrun.roots_or_unknown(r);
+                    cx.unrun.taint_note(refusal::INDIRECT_ARGS_UNRUN_WRITER, r.base, &roots);
                 }
-                if thread_dims || start != [0, 0, 0] {
-                    let g = Guest { arena: cx.io.arena, written: &self.written, stale: &self.stale, unrun: cx.unrun.book(), blanket: true, log: None, sub: cx.io.arena.submission(at.queue, at.submit) };
-                    [g.word(r.base)?, g.word(r.base + 4)?, g.word(r.base + 8)?]
+                if thread_dims || start != [0, 0, 0] || args_unproven {
+                    let lax = run_all.then_some(&self.lax);
+                    let g = Guest { arena: cx.io.arena, written: &self.written, stale: &self.stale, unrun: cx.unrun.book(), blanket: true, log: None, sub: cx.io.arena.submission(at.queue, at.submit), lax };
+                    let words = [g.word(r.base)?, g.word(r.base + 4)?, g.word(r.base + 8)?];
+                    if thread_dims || start != [0, 0, 0] {
+                        words
+                    } else {
+                        args = Some(BufRef { len: 12, ..buf });
+                        if args_unproven {
+                            self.check_group_counts(words)?;
+                        }
+                        [0; 3]
+                    }
                 } else {
                     args = Some(BufRef { len: 12, ..buf });
                     [0; 3]
@@ -1316,6 +1347,9 @@ impl SeamCompute {
                     whole_threads &= groups[k] % local[k].max(1) == 0;
                     groups[k] = groups[k].div_ceil(local[k].max(1));
                 }
+            }
+            if (cx.unrun.is_replay() && matches!(d.indirect, Some(r) if cx.unrun.covers(r))) && run_all {
+                self.check_group_counts(groups)?;
             }
             if groups.contains(&0) {
                 // Nothing to run (the old core counts a no-op too).
@@ -1360,7 +1394,8 @@ impl SeamCompute {
             return Err(Why::new(refusal::SGPR_BLOCK_TOO_LARGE));
         }
         let user: Vec<u32> = (0..user_sgprs).map(|i| regs.get(Space::Sh, REG_USER_DATA + i)).collect();
-        let guest = Guest { arena: cx.io.arena, written: &self.written, stale: &self.stale, unrun: cx.unrun.book(), blanket: true, log: None, sub: cx.io.arena.submission(at.queue, at.submit) };
+        let lax = run_all.then_some(&self.lax);
+        let guest = Guest { arena: cx.io.arena, written: &self.written, stale: &self.stale, unrun: cx.unrun.book(), blanket: true, log: None, sub: cx.io.arena.submission(at.queue, at.submit), lax };
 
         // The SGPR block: user data, scalar loads the CPU resolves, resource info, the program's address.
         let mut block = vec![0u32; (block_dwords as usize).next_multiple_of(4).max(tr::SGPR_DATA_USER as usize)];
@@ -1386,6 +1421,8 @@ impl SeamCompute {
         // The first read of memory a skipped command may have written (named after the loop, so that the refusals
         // the resources have of their own keep their names).
         let mut unrun_read: Option<(&'static str, u64, Option<u32>)> = None;
+        // `--run-all`: every such read, with the commands it comes from (the dispatch runs and is tainted by each).
+        let mut taints: Vec<(&'static str, u64, Vec<u64>)> = Vec::new();
         for (i, res) in plan.resources.iter().enumerate() {
             let slot = slots.res.iter().find(|s| s.res as usize == i).ok_or(Why::new(refusal::SLOT_MISSING))?;
             if let Some(n) = slot.unsupported {
@@ -1415,6 +1452,9 @@ impl SeamCompute {
                     if res.read && placed.range.len > 0 && cx.unrun.covers(placed.range) {
                         // The detail is the first command that noted a write of the range (none: an unknown writer).
                         unrun_read.get_or_insert((refusal::UNRUN_WRITER_READ, base, cx.unrun.writer(placed.range).map(|c| c.min(u64::from(u32::MAX - 1)) as u32)));
+                        if run_all {
+                            taints.push((refusal::UNRUN_WRITER_READ, base, cx.unrun.roots_or_unknown(placed.range)));
+                        }
                     }
                     if !res.written && placed.range.len > 0 {
                         if let Some(kind) = cx.io.arena.save_hole(placed.range) {
@@ -1423,7 +1463,13 @@ impl SeamCompute {
                                 // device holds that version when the dispatch runs (swapped below), so no hole is noted.
                                 match super::guest::rewrote_pages(cx.io.arena, &self.written, cx.io.arena.submission(at.queue, at.submit), placed.range) {
                                     Some(pages) => swaps.extend(pages),
-                                    None => notes.push(Hole { name: kind.to_string(), addr: base, at: Some(*at), area: None, detail: None }),
+                                    None => {
+                                        notes.push(Hole { name: kind.to_string(), addr: base, at: Some(*at), area: None, detail: None });
+                                        // (Run, with the hole named; under `--run-all` it is also a taint, as any read of what the save does not prove.)
+                                        if run_all {
+                                            taints.push((super::draw::save_kind_name(kind), base, Vec::new()));
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -1449,8 +1495,12 @@ impl SeamCompute {
                     }
                     // A texture a skipped buffer write may have overwritten (an image a skipped command would have
                     // written is the image store's: `read_before_write` by the surface's base).
-                    if super::images::texture_bytes(&w).is_ok_and(|r| cx.unrun.covers_memory(r)) {
+                    let bytes = super::images::texture_bytes(&w).ok();
+                    if bytes.is_some_and(|r| cx.unrun.covers_memory(r)) {
                         unrun_read.get_or_insert((hole::READ_BEFORE_WRITE, t.base, None));
+                        if run_all {
+                            taints.push((hole::READ_BEFORE_WRITE, t.base, super::draw::image_roots(cx, t.base, bytes)));
+                        }
                     }
                     // The image's own contents, level by level (the view's levels; a storage view is its base level only,
                     // as the surface's view is): the save proves them, or a command that ran wrote them this frame with no
@@ -1460,6 +1510,15 @@ impl SeamCompute {
                     if res.read && cx.unrun.is_replay() {
                         if let Some((name, level)) = cx.images.unproven_contents(t.base, lo, hi, super::images::texture_layers(&w)) {
                             unrun_read.get_or_insert((name, t.base, Some(level)));
+                        }
+                        if run_all {
+                            if let Some((name, _, refused)) = cx.images.unproven_contents_why(t.base, lo, hi, super::images::texture_layers(&w)) {
+                                taints.push((name, t.base, if refused { super::draw::image_roots(cx, t.base, bytes) } else { Vec::new() }));
+                            }
+                            // Something tainted or refused wrote the surface, whatever the ledger says of it now.
+                            if let Some(roots) = cx.unrun.image_taint_roots(t.base) {
+                                taints.push((hole::READ_BEFORE_WRITE, t.base, roots));
+                            }
                         }
                     }
                     bound.push(Bound::Image { binding: slot.binding, surface, written: res.written, words: w });
@@ -1482,12 +1541,28 @@ impl SeamCompute {
         if 1 + bound.len() + usize::from(slots.watchdog.is_some()) != slots.bindings as usize {
             return Err(Why::at(refusal::BINDING_UNFILLED, at.packet));
         }
-        if cx.unrun.unknown() > 0 {
-            // A command whose writes are not known precedes this one: nothing it reads is proven.
-            return Err(Why { detail: Some(cx.unrun.unknown().min(u64::from(u32::MAX)) as u32), ..Why::new(refusal::UNRUN_WRITER_READ) });
-        }
-        if let Some((name, addr, level)) = unrun_read {
-            return Err(Why { detail: level, ..Why::at(name, addr) });
+        if run_all {
+            // Words the guest read as the arena holds them, and every read of unproven data: the dispatch runs, tainted.
+            let lax: Vec<(u64, &'static str)> = self.lax.borrow_mut().drain(..).collect();
+            for (addr, kind) in lax {
+                let roots = if kind == refusal::UNRUN_WRITER_READ { cx.unrun.roots_or_unknown(GuestRange { base: addr, len: 4 }) } else { Vec::new() };
+                cx.unrun.taint_note(kind, addr, &roots);
+            }
+            for (name, addr, roots) in &taints {
+                cx.unrun.taint_note(name, *addr, roots);
+            }
+            if cx.unrun.unknown() > 0 {
+                let roots = cx.unrun.unknown_roots();
+                cx.unrun.taint_note(refusal::UNRUN_WRITER_READ, at.packet, &roots);
+            }
+        } else {
+            if cx.unrun.unknown() > 0 {
+                // A command whose writes are not known precedes this one: nothing it reads is proven.
+                return Err(Why { detail: Some(cx.unrun.unknown().min(u64::from(u32::MAX)) as u32), ..Why::new(refusal::UNRUN_WRITER_READ) });
+            }
+            if let Some((name, addr, level)) = unrun_read {
+                return Err(Why { detail: level, ..Why::at(name, addr) });
+            }
         }
         // A program with a loop gets a slot of the frame's watchdog buffer, zeroed once at the frame's first use.
         #[cfg(feature = "loop-watchdog")]
@@ -1600,6 +1675,16 @@ impl SeamCompute {
 }
 
 impl SeamCompute {
+    /// `--run-all`: the group counts of arguments a command that did not run may have written, against what the device may
+    /// launch (`maxComputeWorkGroupCount`): over it, the dispatch is refused by name (never clamped).
+    fn check_group_counts(&self, groups: [u32; 3]) -> Result<(), Why> {
+        let max = self.gpu.max_group_count();
+        if (0..3).any(|k| groups[k] > max[k]) {
+            return Err(Why::new(refusal::INDIRECT_GROUPS_OVER_LIMIT));
+        }
+        Ok(())
+    }
+
     /// A descriptor or argument word a dispatch (or a draw) wrote: the range to ask the walk to read back, if this
     /// word was not asked for in this command yet and the command has asks left. The asked part is then no longer
     /// stale here (the walk puts the device's bytes in the CPU view, or the dispatch is refused again by name).
@@ -1647,7 +1732,7 @@ impl SeamCompute {
         }
         let mut stores: Vec<Store> = Vec::new();
         {
-            let guest = Guest { arena: cx.io.arena, written: &self.written, stale: &self.stale, unrun: cx.unrun.book(), blanket: false, log: None, sub: cx.io.arena.submission(at.queue, at.submit) };
+            let guest = Guest { arena: cx.io.arena, written: &self.written, stale: &self.stale, unrun: cx.unrun.book(), blanket: false, log: None, sub: cx.io.arena.submission(at.queue, at.submit), lax: None };
             for res in plan.resources.iter().filter(|r| r.written) {
                 let mut w = [0u32; 8];
                 let mut unread: Option<&'static str> = None;
@@ -1685,6 +1770,7 @@ impl SeamCompute {
                 Store::Image(w) => {
                     let t = Tsharp::decode(&w);
                     cx.images.refused_write_levels(t.base, t.base_level, t.last_level, super::images::texture_layers(&w));
+                    cx.unrun.taint_image(t.base, super::issue::taint::ALL);
                     match super::images::texture_write_bytes(&w) {
                         Ok(r) => cx.unrun.note_image(r),
                         Err(why) => {
@@ -1715,20 +1801,34 @@ impl DispatchConsumer for SeamCompute {
             self.asked.clear();
         }
         let mut notes = Vec::new();
+        cx.unrun.taint_begin();
         match self.run(at, d, program, regs, cx, &mut notes) {
             Ok(()) => {
                 self.asked.clear();
+                // `--run-all`: it ran; with a reason found it is tainted, and what it wrote is tainted for later readers (as the
+                // book keeps what a skipped dispatch would have written).
+                if cx.unrun.tainted_now() {
+                    cx.unrun.taint_finish(at.seq);
+                    self.note_writes(at, program_address(regs), program, regs, cx);
+                }
                 for h in notes {
                     cx.io.holes.hole(h);
                 }
                 Verdict::Done
             }
             Err(why) => {
+                // What was found for it as tainted is dropped: it does not run (the survey names its reasons).
+                cx.unrun.taint_discard();
                 // Asking names no hole for this call: the walk calls again once the range is in the CPU view.
                 if self.ask_for(&why).is_some() {
                     return why.verdict();
                 }
+                // Report only, before its own unknown writes are booked: every other reason it fails for.
+                let reasons = cx.unrun.is_replay().then(|| self.survey(at, d, program, regs, cx, &why));
                 cx.io.holes.hole(Hole { name: why.hole.clone(), addr: why.addr.unwrap_or(at.packet), at: Some(*at), area: None, detail: why.detail });
+                if let Some(r) = reasons {
+                    cx.io.holes.also(r);
+                }
                 // Nothing of it was recorded: what it would have written goes on the walk's book.
                 self.note_writes(at, program_address(regs), program, regs, cx);
                 why.verdict()
@@ -1837,6 +1937,10 @@ impl Drop for VkGpu {
 }
 
 impl CsGpu for VkGpu {
+    fn max_group_count(&self) -> [u32; 3] {
+        crate::gpu::vk::ctx().limits.max_compute_work_group_count
+    }
+
     fn storage_align(&self) -> u64 {
         crate::gpu::vk::ctx().limits.min_storage_buffer_offset_alignment.max(4)
     }
@@ -1937,3 +2041,5 @@ impl CsGpu for VkGpu {
         self.at = 0;
     }
 }
+
+mod survey;

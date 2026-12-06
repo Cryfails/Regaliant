@@ -247,9 +247,9 @@ impl Session {
             // Everything recorded is on the card before the arena goes.
             w.rec.submit_wait().map_err(|e| format!("final submit: {e}"))?;
         }
-        let (holes, draws, dispatches, submits, barriers) = {
+        let (holes, draws, dispatches, submits, barriers, carry) = {
             let w = sh.world();
-            (w.holes.0.clone(), w.draws.clone(), w.dispatches.clone(), w.rec.submits, w.rec.buffer_barriers())
+            (w.holes.0.clone(), w.draws.clone(), w.dispatches.clone(), w.rec.submits, w.rec.buffer_barriers(), w.images.carry_note())
         };
         let ms = t0.elapsed().as_secs_f64() * 1e3;
         // The consumers, the recorder and the arena go on to the next frame.
@@ -274,6 +274,9 @@ impl Session {
         let _ = writeln!(txt, "# arena {} blocks in {} runs ({:.1} MiB), upload {:.0} ms; walk order: {}", stats.blocks, stats.runs, stats.bytes as f64 / 1048576.0, stats.upload_ms, queue_order(&ends));
         if !first {
             let _ = writeln!(txt, "# session: {} blocks ({:.1} MiB) sent to the device for this frame, the rest as the device held them", stats.uploaded_blocks, stats.uploaded_bytes as f64 / 1048576.0);
+            if let Some(c) = &carry {
+                let _ = writeln!(txt, "# session: {c}");
+            }
         }
         let _ = writeln!(txt, "# draws {}: {}; dispatches {}: {}", draws.total(), tally_text(&draws), dispatches.total(), tally_text(&dispatches));
         let _ = writeln!(txt, "# recorder: {submits} submits, {barriers} buffer barriers; whole issue {ms:.0} ms");

@@ -241,6 +241,10 @@ pub trait ImageStore {
     fn refused_write(&mut self, base: u64) {
         let _ = base;
     }
+    /// One line on what the store did with surfaces of earlier frames in this frame (for the frame's text); None by default.
+    fn carry_note(&self) -> Option<String> {
+        None
+    }
     /// The next frame of a session starts (every earlier frame was submitted and waited for): what was written is
     /// remembered, the frame's own record starts empty. Nothing by default.
     fn begin_frame(&mut self, f: &FrameStart) {

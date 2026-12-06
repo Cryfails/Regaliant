@@ -514,6 +514,10 @@ pub struct NativeImages {
     frame_no: u64,
     /// Surfaces a later frame replaced: kept until the store goes (the recorder still knows their handles' layouts).
     graveyard: Vec<Entry>,
+    /// This frame's first touches of surfaces of earlier frames: kept, kept named, replaced; and of those, by whether
+    /// native had written the surface.
+    touches: [u32; 3],
+    touches_native: [u32; 3],
 }
 
 impl Default for NativeImages {
@@ -636,7 +640,7 @@ pub fn first_touch(f: &TouchFacts<'_>) -> Touch {
 
 impl NativeImages {
     pub fn new() -> NativeImages {
-        NativeImages { lax_unread: false, last_sampler_field: "", surfaces: HashMap::new(), ledger: WriteLedger::default(), samplers: HashMap::new(), staging: Vec::new(), frame_no: 0, graveyard: Vec::new() }
+        NativeImages { lax_unread: false, last_sampler_field: "", surfaces: HashMap::new(), ledger: WriteLedger::default(), samplers: HashMap::new(), staging: Vec::new(), frame_no: 0, graveyard: Vec::new(), touches: [0; 3], touches_native: [0; 3] }
     }
 
     /// A surface made in an earlier frame of a session, asked for the first time in this one: kept, kept named, or
@@ -657,7 +661,17 @@ impl NativeImages {
             })
             .collect();
         let facts = TouchFacts { same_spec, native_made: e.native_made, layers: &layers, created_holes: e.created_holes, stale: e.stale, incomplete: e.incomplete };
-        match first_touch(&facts) {
+        let verdict = first_touch(&facts);
+        let slot = match verdict {
+            Touch::Keep => 0,
+            Touch::KeepNamed => 1,
+            Touch::Replace => 2,
+        };
+        self.touches[slot] += 1;
+        if facts.native_made {
+            self.touches_native[slot] += 1;
+        }
+        match verdict {
             Touch::Replace => {
                 if let Some(old) = self.surfaces.remove(&base) {
                     self.graveyard.push(old);
@@ -1124,7 +1138,14 @@ impl ImageStore for NativeImages {
         self.surfaces.get(&base).filter(|_| self.ledger.is_recorded(base)).and_then(|e| e.last)
     }
 
+    fn carry_note(&self) -> Option<String> {
+        let (t, n) = (self.touches, self.touches_native);
+        Some(format!("surfaces of earlier frames met: kept {} (native-made {}), kept named {} (native-made {}), replaced {} (native-made {})", t[0], n[0], t[1], n[1], t[2], n[2]))
+    }
+
     fn begin_frame(&mut self, f: &FrameStart) {
+        self.touches = [0; 3];
+        self.touches_native = [0; 3];
         // The uploads of the frame that ended completed with its final submit.
         self.release_staging();
         for (base, e) in self.surfaces.iter_mut() {

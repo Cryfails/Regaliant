@@ -893,6 +893,72 @@ fn take_seed() -> Option<Vec<(u32, super::native_frame::savefmt::RegSeed)>> {
 struct FrameStart {
     regs: Vec<(u32, super::native_frame::savefmt::RegSeed)>,
     copy: super::native_frame::save::StartCopy,
+    /// The GPU images read back at this hold (the first saved frame of a save only).
+    gimg: GimgRead,
+    /// The registered resources at this hold (the first saved frame of a save only).
+    resources: Vec<Registered>,
+}
+
+/// The registered resources at a hold: (handle, owner, owner name, address, size, kind, name).
+type Registered = (u32, u32, String, u64, u64, u32, String);
+
+/// A save's cap on the texels it reads back from GPU images.
+const GIMG_CAP: u64 = 2 << 30;
+
+/// The GPU images read back at a hold, and the images refused with the hole name each carries: (name, base, why).
+#[derive(Default)]
+struct GimgRead {
+    images: Vec<super::native_frame::savefmt::SavedTexels>,
+    /// Per image read: whether GPU work wrote it.
+    written: Vec<bool>,
+    refused: Vec<(&'static str, u64, String)>,
+}
+
+/// Reads back the old core's exact image of each T# (the title is held and the queues are idle). One image per base: a
+/// second image at a base already read, or the same image met through another T#, is read once.
+fn read_gpu_images(texs: &[crate::gpu::desc::Tsharp]) -> GimgRead {
+    let t0 = Instant::now();
+    let mut out = GimgRead::default();
+    let mut room = GIMG_CAP;
+    let mut seen_keys = std::collections::HashSet::new();
+    for t in texs {
+        if let Some(k) = crate::gpu::images::Images::key_of(t) {
+            if !seen_keys.insert(k) {
+                continue;
+            }
+        }
+        if out.images.iter().any(|i| i.base == t.base) {
+            out.refused.push(("gpu_image_second_at_base_not_saved", t.base, "another image at this base was read".to_string()));
+            continue;
+        }
+        match crate::gpu::images::with(|im| im.read_back_tsharp(t, room)) {
+            Ok((img, written)) => {
+                room -= img.data.len() as u64;
+                out.images.push(img);
+                out.written.push(written);
+            }
+            Err((name, why)) => out.refused.push((name, t.base, why)),
+        }
+    }
+    let bytes: u64 = out.images.iter().map(|i| i.data.len() as u64).sum();
+    crate::info!("save: gpu images: {} read ({:.1} MiB), {} refused; {:.1} s", out.images.len(), bytes as f64 / (1 << 20) as f64, out.refused.len(), t0.elapsed().as_secs_f64());
+    for (img, written) in out.images.iter().zip(&out.written) {
+        crate::info!(
+            "save:   gpu image {:#x} {:?} {}x{} levels {} layers {} {} bytes: exact{}",
+            img.base,
+            ash::vk::Format::from_raw(img.vkformat),
+            img.width,
+            img.height,
+            img.levels,
+            img.layers,
+            img.data.len(),
+            if *written { "" } else { " (not written by the GPU)" }
+        );
+    }
+    for (name, base, why) in &out.refused {
+        crate::info!("save:   gpu image {base:#x} refused {name}: {why}");
+    }
+    out
 }
 
 /// One frame recorded for the save: from a held submission after a flip (the first frame waits for it; later frames
@@ -901,7 +967,10 @@ struct FrameStart {
 /// blocks earlier frames touched, copied at the hold with the registers (`FrameStart`), just before the title is
 /// released: a submission noted late at the hold (`State::late`) drops the attempt, as a queue that does not go idle
 /// does.
-fn record_save_frame(first: bool, shot: Option<&std::path::Path>, cand: &std::collections::BTreeMap<u64, u32>) -> Option<FrameStart> {
+///
+/// `gpu_tex`: the T#s whose GPU images are read back at this hold (None: none are; Some for the first saved frame of a
+/// save).
+fn record_save_frame(first: bool, shot: Option<&std::path::Path>, cand: &std::collections::BTreeMap<u64, u32>, gpu_tex: Option<&[crate::gpu::desc::Tsharp]>) -> Option<FrameStart> {
     use super::native_frame::save;
     let mut at_end = !first;
     for attempt in 1..=3 {
@@ -955,7 +1024,10 @@ fn record_save_frame(first: bool, shot: Option<&std::path::Path>, cand: &std::co
         let start = take_seed().map(|regs| {
             let live = save::LiveMem;
             let copy = save::copy_blocks(cand, &live, SNAPSHOT_MAX_BYTES, &|a, n| !super::homes::stale_parts(a, n, false).is_empty());
-            FrameStart { regs, copy }
+            // (Beside the blocks: the queues are idle and the title is held, so the images hold the frame's start.)
+            let gimg = gpu_tex.map(read_gpu_images).unwrap_or_default();
+            let resources = if gpu_tex.is_some() { crate::hle::libs::agcdriver::resources_snapshot() } else { Vec::new() };
+            FrameStart { regs, copy, gimg, resources }
         });
         let Some(start) = start else {
             RECORDING.store(false, Ordering::SeqCst);
@@ -1032,6 +1104,30 @@ fn wait_picture(path: &std::path::Path) -> bool {
     path.exists()
 }
 
+/// Writes the registered resources (`resources.txt`, saved frame 0 only): one line each, the kind raw (its meaning is not
+/// proven here) and the game's own name last.
+fn write_resources(dir: &std::path::Path, rs: &[Registered]) -> std::io::Result<()> {
+    let mut s = String::new();
+    for (h, owner, owner_name, addr, size, kind, name) in rs {
+        let clean = |t: &str| t.replace(['\n', '\r'], " ");
+        s.push_str(&format!("handle={h} owner={owner} owner_name={} addr={addr:#x} size={size:#x} kind={kind} name={}\n", clean(owner_name), clean(name)));
+    }
+    std::fs::write(dir.join("resources.txt"), s)
+}
+
+/// Logs, for each colour or depth target base the frame binds, the registration that covers it (or that none does).
+fn log_target_registrations(holes: &[(String, u64)], rs: &[Registered]) {
+    let mut seen = std::collections::BTreeSet::new();
+    for (n, base) in holes {
+        if (n == "target_contents" || n == "target_depth") && seen.insert(*base) {
+            match rs.iter().find(|r| *base >= r.3 && *base < r.3 + r.4.max(1)) {
+                Some((h, _, _, addr, size, kind, name)) => crate::info!("save: target {base:#x} registered {h} '{name}' kind {kind} size {size:#x} (starts {addr:#x})"),
+                None => crate::info!("save: target {base:#x} not registered"),
+            }
+        }
+    }
+}
+
 fn drive_save(mut target: Option<(std::path::PathBuf, super::native_frame::savefmt::BlockStore)>, frames: u32, screen: String) {
     use super::native_frame::{save, savefmt};
     let mut meta = savefmt::Meta { screen, exe: save::exe_name(), frames: Vec::new() };
@@ -1042,12 +1138,15 @@ fn drive_save(mut target: Option<(std::path::PathBuf, super::native_frame::savef
     // The blocks the earlier frames of this run touched (address, length): copied at each hold.
     let mut cand: std::collections::BTreeMap<u64, u32> = std::collections::BTreeMap::new();
     let mut done = 0;
+    // The T#s of the GPU-written images the lead frame read: read back at the hold that starts saved frame 0.
+    let mut lead_tex: Vec<crate::gpu::desc::Tsharp> = Vec::new();
     // Step 0 is the lead frame; step k + 1 is saved frame k.
     for step in 0..=frames as usize {
         let lead = step == 0;
         let i = step.saturating_sub(1);
         let shot = if lead { None } else { target.as_ref().map(|(d, _)| d.join(format!("picture-{i}.png"))) };
-        let Some(start) = record_save_frame(lead, shot.as_deref(), &cand) else { break };
+        let read_images = (step == 1 && target.is_some()).then_some(lead_tex.as_slice());
+        let Some(start) = record_save_frame(lead, shot.as_deref(), &cand, read_images) else { break };
         let flip = super::FRAMES.load(Ordering::Relaxed);
         let subs: Vec<(u32, Vec<(u64, u32)>)> = {
             let mut g = ST.lock();
@@ -1064,6 +1163,7 @@ fn drive_save(mut target: Option<(std::path::PathBuf, super::native_frame::savef
             (std::mem::take(&mut g.takes), g.bytes as f64 / (1 << 20) as f64, g.ns as f64 / 1e6)
         };
         let cpu_note = format!("{} page runs ({:.1} MiB) kept over {} takes, {} pages tail, {:.1} ms in takes", cpu.dirty.len(), cpu_mib, subs.len() + 1, cpu.tail.len(), cpu_take_ms);
+        let (gimg, resources) = (start.gimg, start.resources);
         let input = save::FrameInput { subs, fetched, before, unrestored, refetched_changed, regs: start.regs, start_copy: Some(Arc::new(start.copy)), gpu_writes, cpu: Some(Arc::new(cpu)) };
         let t0 = Instant::now();
         let mut a = save::analyse(&input, Arc::new(save::LiveMem), save::live_gpu_image(), save::live_display());
@@ -1072,6 +1172,7 @@ fn drive_save(mut target: Option<(std::path::PathBuf, super::native_frame::savef
             cand.insert(b.0, b.1);
         }
         if lead {
+            lead_tex = std::mem::take(&mut a.gpu_textures);
             crate::info!("save: lead frame (flip {flip}): {} blocks, {:.1} MiB raw; analysed in {:.1} s, not written", a.blocks.len(), a.bytes() as f64 / (1 << 20) as f64, took.as_secs_f64());
             continue;
         }
@@ -1091,6 +1192,36 @@ fn drive_save(mut target: Option<(std::path::PathBuf, super::native_frame::savef
                     break;
                 }
                 let mut extra: Vec<(String, u64)> = Vec::new();
+                // Saved frame 0 only: the GPU images read at its hold. Each base the frame names `gpu_image_contents` that no
+                // image was read for is `gpu_image_not_captured`; each refusal keeps its own name.
+                let gimg_meta = if step == 1 {
+                    extra.extend(gimg.refused.iter().map(|(n, b, _)| (n.to_string(), *b)));
+                    let captured: std::collections::HashSet<u64> = gimg.images.iter().map(|i| i.base).collect();
+                    let mut seen = std::collections::HashSet::new();
+                    for (n, b) in &a.holes {
+                        if n == "gpu_image_contents" && !captured.contains(b) && seen.insert(*b) {
+                            extra.push(("gpu_image_not_captured".to_string(), *b));
+                        }
+                    }
+                    log_target_registrations(&a.holes, &resources);
+                    match write_resources(dir, &resources) {
+                        Ok(()) => {}
+                        Err(e) => crate::warn!("save: resources.txt not written: {e}"),
+                    }
+                    if gimg.images.is_empty() {
+                        None
+                    } else {
+                        match savefmt::write_gimg(dir, i, &gimg.images) {
+                            Ok(m) => Some(m),
+                            Err(e) => {
+                                crate::warn!("save: frame {i}: gimg-{i}.bin not written: {e}");
+                                break;
+                            }
+                        }
+                    }
+                } else {
+                    None
+                };
                 if let Some(p) = &shot {
                     if !wait_picture(p) {
                         extra.push(("picture_not_taken".to_string(), flip));
@@ -1124,6 +1255,7 @@ fn drive_save(mut target: Option<(std::path::PathBuf, super::native_frame::savef
                 }
                 let mut fm = save::frame_meta(&a, flip, &extra);
                 fm.cpuw = Some((cpuw.len() as u64, failed_takes));
+                fm.gimg = gimg_meta;
                 meta.frames.push(fm);
                 if let Err(e) = meta.write(dir) {
                     crate::warn!("save: meta.txt not written: {e}");

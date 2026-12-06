@@ -1861,6 +1861,10 @@ impl ImageStore for NativeImages {
         self.surfaces.get(&base).filter(|_| self.ledger.is_recorded(base)).and_then(|e| e.last)
     }
 
+    fn held(&self, base: u64) -> Option<Surface> {
+        self.surfaces.get(&base).and_then(|e| e.last)
+    }
+
     fn carry_note(&self) -> Option<String> {
         let (t, n) = (self.touches, self.touches_native);
         Some(format!("surfaces of earlier frames met: kept {} (native-made {}), kept named {} (native-made {}), replaced {} (native-made {})", t[0], n[0], t[1], n[1], t[2], n[2]))

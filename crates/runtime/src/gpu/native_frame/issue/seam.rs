@@ -350,6 +350,11 @@ impl<'a> UnrunBook<'a> {
         self.0.as_deref().is_some_and(|u| u.covers(r))
     }
 
+    /// See [`Unrun::writer`]; none without a book.
+    pub fn writer(&self, r: GuestRange) -> Option<u64> {
+        self.0.as_deref().and_then(|u| u.writer(r))
+    }
+
     /// See [`Unrun::covers_memory`]; false without a book.
     pub fn covers_memory(&self, r: GuestRange) -> bool {
         self.0.as_deref().is_some_and(|u| u.covers_memory(r))
@@ -449,6 +454,11 @@ pub trait ImageStore {
     /// The surface at `base` if a command of this frame wrote it (the final copy reads the display buffer here).
     /// Only work that was actually recorded counts (see [`ImageStore::mark_written`]).
     fn written(&self, base: u64) -> Option<Surface>;
+    /// The surface the store holds at `base`, written in this frame or kept from an earlier one. None when it has
+    /// none (a texture made now is a colour image from its T#). The default knows no more than `written`.
+    fn held(&self, base: u64) -> Option<Surface> {
+        self.written(base)
+    }
     /// A draw or dispatch that writes the surface at `base` was recorded. Fetching a target or a storage image does
     /// not count: a draw can still be refused after its targets were made. The default keeps no record.
     fn mark_written(&mut self, base: u64) {

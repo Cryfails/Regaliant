@@ -73,5 +73,9 @@ windows-sys = { version = "0.61", features = [
     "Win32_System_IO",
 ] }
 
+[features]
+# Test-only: every draw's stages are prepared by the old core and by the native decode, and compared (`native_frame::stage_compare`).
+stage-compare = []
+
 [build-dependencies]
 cc = "1"

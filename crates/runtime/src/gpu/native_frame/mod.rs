@@ -26,6 +26,7 @@ pub mod compute;
 pub mod effects;
 pub mod file_host;
 pub mod fillproof;
+mod guest;
 pub mod images;
 pub mod issue;
 pub mod metaclear;
@@ -36,6 +37,9 @@ pub(crate) mod saved_mem;
 pub mod replay_cli;
 pub(crate) mod present;
 pub mod save;
+#[cfg(feature = "stage-compare")]
+pub mod stage_compare;
+pub mod stagedecode;
 pub mod savedstore;
 pub mod savefmt;
 pub mod storecap;

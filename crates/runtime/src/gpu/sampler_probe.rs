@@ -12,9 +12,9 @@ use rspirv::binary::Assemble;
 use rspirv::dr::{Builder, Operand};
 use rspirv::spirv;
 
-const NS_MAX: usize = 32; // samplers in the descriptor array
+const NS_MAX: usize = 64; // samplers in the descriptor array
 const NL: usize = 7; // explicit LOD values
-const NG: usize = 8; // gradient cases
+const NG: usize = 12; // gradient cases (the first 8 are the original set, kept first)
 const GRID: usize = 4096; // 64 x 64 coordinates
 const LODS: [f32; NL] = [-1.0, 0.0, 0.37, 1.0, 1.5, 3.0, 10.0];
 // gradient cases in texel units: dPdx.x, dPdx.y, dPdy.x, dPdy.y
@@ -27,6 +27,11 @@ const GRADS: [[f32; 4]; NG] = [
     [0.7071, 0.7071, -0.1768, 0.1768],
     [2.0, 0.0, 0.0, 0.1],
     [0.5, 0.0, 0.0, 0.5],
+    // minification cases: Vulkan isotropic rho of 2^0.37 and 2^1.5 texels, then two anisotropic ones (5.17 / 1.2924 and 11.31 / 2.8284)
+    [1.2924, 0.0, 0.0, 1.2924],
+    [2.8284, 0.0, 0.0, 2.8284],
+    [5.17, 0.0, 0.0, 1.2924],
+    [11.31, 0.0, 0.0, 2.8284],
 ];
 const SECT: [&str; 3] = ["sample-lod", "sample-grad", "gather"];
 
@@ -163,7 +168,9 @@ fn sec_of(ns: usize, z: usize) -> (usize, usize, usize) {
     }
 }
 
-fn build_shader(ns: usize) -> Vec<u32> {
+/// `snap`: the shader floors the coordinate to a grid of 2^-k (k from the third push constant, as the f32 2^k) before it
+/// samples. Gradients stay the unsnapped ones.
+fn build_shader(ns: usize, snap: bool) -> Vec<u32> {
     let mut b = Builder::new();
     b.set_version(1, 3);
     b.capability(spirv::Capability::Shader);
@@ -209,9 +216,9 @@ fn build_shader(ns: usize) -> Vec<u32> {
     b.decorate(v_out, spirv::Decoration::DescriptorSet, lit(0));
     b.decorate(v_out, spirv::Decoration::Binding, lit(1));
     // push constants: width, height
-    let t_pc = b.type_struct([t_u32; 2]);
+    let t_pc = b.type_struct(if snap { vec![t_u32; 3] } else { vec![t_u32; 2] });
     b.decorate(t_pc, spirv::Decoration::Block, []);
-    for i in 0..2u32 {
+    for i in 0..(if snap { 3u32 } else { 2 }) {
         b.member_decorate(t_pc, i, spirv::Decoration::Offset, lit(i * 4));
     }
     let t_p_pc = b.type_pointer(None, spirv::StorageClass::PushConstant, t_pc);
@@ -297,6 +304,20 @@ fn build_shader(ns: usize) -> Vec<u32> {
     let vy = b.f_add(t_f32, None, gyf, fy).unwrap();
     let vy = b.f_mul(t_f32, None, vy, c_step).unwrap();
     let v = b.f_add(t_f32, None, vy, c_off).unwrap();
+    let (u, v) = if snap {
+        let p2 = b.access_chain(t_p_pc_u32, None, v_pc, [cs[2]]).unwrap();
+        let pk = b.load(t_u32, None, p2, None, []).unwrap();
+        let sc = b.bitcast(t_f32, None, pk).unwrap();
+        let glsl = b.ext_inst_import("GLSL.std.450");
+        let snap1 = |b: &mut Builder, x: u32| -> u32 {
+            let m = b.f_mul(t_f32, None, x, sc).unwrap();
+            let fl = b.ext_inst(t_f32, None, glsl, 8, [Operand::IdRef(m)]).unwrap(); // Floor
+            b.f_div(t_f32, None, fl, sc).unwrap()
+        };
+        (snap1(&mut b, u), snap1(&mut b, v))
+    } else {
+        (u, v)
+    };
     let coord = b.composite_construct(t_v2f, None, [u, v]).unwrap();
     let zg = b.i_mul(t_u32, None, zz, c_grid).unwrap();
     let ry = b.i_mul(t_u32, None, gy, c_u64).unwrap();
@@ -408,6 +429,11 @@ struct Diff {
 
 /// Compares the slots of sampler `sa` against those of sampler `sb`, section by section.
 fn diff(ns: usize, o: &[u32], sa: usize, sb: usize) -> Diff {
+    diff2(ns, o, sa, o, sb)
+}
+
+/// Same, with sampler `sa` read from `oa` and sampler `sb` from `ob`.
+fn diff2(ns: usize, oa_buf: &[u32], sa: usize, ob_buf: &[u32], sb: usize) -> Diff {
     let mut d = Diff { texels: [0; 3], differ: [0; 3], maxd: [0.0; 3], first: None };
     for za in 0..nz(ns) {
         let (sec, sub, case) = sec_of(ns, za);
@@ -423,17 +449,17 @@ fn diff(ns: usize, o: &[u32], sa: usize, sb: usize) -> Diff {
         for cell in 0..GRID {
             let (oa, ob) = ((za * GRID + cell) * 4, (zb * GRID + cell) * 4);
             d.texels[sec] += 1;
-            if o[oa..oa + 4] != o[ob..ob + 4] {
+            if oa_buf[oa..oa + 4] != ob_buf[ob..ob + 4] {
                 d.differ[sec] += 1;
                 for c in 0..4 {
-                    let m = (f32::from_bits(o[oa + c]) - f32::from_bits(o[ob + c])).abs();
+                    let m = (f32::from_bits(oa_buf[oa + c]) - f32::from_bits(ob_buf[ob + c])).abs();
                     if m.is_nan() || m > d.maxd[sec] {
                         d.maxd[sec] = m;
                     }
                 }
                 if d.first.is_none() {
                     let fl = |s: &[u32]| s.iter().map(|w| f32::from_bits(*w)).collect::<Vec<_>>();
-                    d.first = Some(format!("{} case {} cell (gx {}, gy {}): {:?} vs {:?}", SECT[sec], case, cell % 64, cell / 64, fl(&o[oa..oa + 4]), fl(&o[ob..ob + 4])));
+                    d.first = Some(format!("{} case {} cell (gx {}, gy {}): {:?} vs {:?}", SECT[sec], case, cell % 64, cell / 64, fl(&oa_buf[oa..oa + 4]), fl(&ob_buf[ob..ob + 4])));
                 }
             }
         }
@@ -467,18 +493,24 @@ fn raw_samplers() -> Vec<(&'static str, [u32; 4])> {
         ("B2 B1 aniso_threshold 0", [0x0000_0000, w1, 0x0650_0000, 0x4000_0000]),
         ("B3 B0 aniso_threshold 0", [0x0800_0000, w1, 0x0650_0000, 0x4000_0000]),
         ("B4 bilinear clamp trunc 0 cmp 7 z 2 mip-point", [0x0000_7092, w1, 0x0650_0000, 0x4000_0000]),
+        // G1 (game 4:1 words, trunc_coord 0) with one driver field patched in at a time (field names from the decode table)
+        ("G10 G1 + perf_mip_z 8", [0x0000_7492, w1 | 0x0800_0000, 0x0af0_0000, 0x4000_0000]),
+        ("G11 G1 + aniso_threshold 1", [0x0001_7492, w1, 0x0af0_0000, 0x4000_0000]),
+        ("G12 G1 + aniso_bias 2", [0x0040_7492, w1, 0x0af0_0000, 0x4000_0000]),
+        ("G13 G1 z_filter 0", [0x0000_7492, w1, 0x08f0_0000, 0x4000_0000]),
+        ("G14 G1 + all four (equals D2 apart from compare_func)", [0x0041_7492, w1 | 0x0800_0000, 0x08f0_0000, 0x4000_0000]),
     ]
 }
 
 fn find(names: &[String], p: &str) -> usize {
-    names.iter().position(|n| n.starts_with(p)).unwrap_or_else(|| panic!("no sampler {p}"))
+    names.iter().position(|n| n.split(' ').next() == Some(p)).unwrap_or_else(|| panic!("no sampler {p}"))
 }
 
 unsafe fn run() -> R<()> {
     let cx = Ctx::new()?;
     println!("{}", cx.info);
     let dev = &cx.dev;
-    let mk = |mag: vk::Filter, mip: vk::SamplerMipmapMode, aniso: f32, mode: vk::SamplerAddressMode| -> R<vk::Sampler> {
+    let mk2 = |mag: vk::Filter, mip: vk::SamplerMipmapMode, aniso: f32, mode: vk::SamplerAddressMode, bias: f32, min_lod: f32| -> R<vk::Sampler> {
         ve(
             dev.create_sampler(
                 &vk::SamplerCreateInfo::default()
@@ -490,7 +522,8 @@ unsafe fn run() -> R<()> {
                     .address_mode_w(mode)
                     .anisotropy_enable(aniso > 1.0)
                     .max_anisotropy(aniso)
-                    .min_lod(0.0)
+                    .mip_lod_bias(bias)
+                    .min_lod(min_lod)
                     .max_lod(16.0)
                     .border_color(vk::BorderColor::FLOAT_OPAQUE_BLACK),
                 None,
@@ -498,6 +531,7 @@ unsafe fn run() -> R<()> {
             "sampler",
         )
     };
+    let mk = |mag: vk::Filter, mip: vk::SamplerMipmapMode, aniso: f32, mode: vk::SamplerAddressMode| mk2(mag, mip, aniso, mode, 0.0, 0.0);
     use vk::Filter as F;
     use vk::SamplerAddressMode as A;
     use vk::SamplerMipmapMode as M;
@@ -511,10 +545,29 @@ unsafe fn run() -> R<()> {
         ("D6 driver aniso 4 repeat", mk(F::LINEAR, M::LINEAR, 4.0, A::REPEAT)?),
         ("D7 driver linear mip-nearest clamp", mk(F::LINEAR, M::NEAREST, 1.0, A::CLAMP_TO_EDGE)?),
     ];
+    let mut drv: Vec<(String, vk::Sampler)> = drv.into_iter().map(|(n, s)| (n.to_string(), s)).collect();
+    // Q1: more driver samplers (clamp), each with a repeat twin (R<n>) for the wrap checks of Q2
+    let q1: [(&str, f32, f32, f32); 8] = [
+        ("D8 driver aniso 2.5", 2.5, 0.0, 0.0),
+        ("D9 driver aniso 3.0", 3.0, 0.0, 0.0),
+        ("D10 driver aniso 3.5", 3.5, 0.0, 0.0),
+        ("D11 driver aniso 3.99", 3.99, 0.0, 0.0),
+        ("D12 driver aniso 4.5", 4.5, 0.0, 0.0),
+        ("D13 driver aniso 7.99", 7.99, 0.0, 0.0),
+        ("D14 driver aniso 4 mipLodBias -0.001", 4.0, -0.001, 0.0),
+        ("D15 driver aniso 4 minLod 0.001", 4.0, 0.0, 0.001),
+    ];
+    for (n, a, bias, ml) in q1 {
+        drv.push((n.to_string(), mk2(F::LINEAR, M::LINEAR, a, A::CLAMP_TO_EDGE, bias, ml)?));
+    }
+    for (n, a, bias, ml) in q1 {
+        let tok = n.split(' ').next().unwrap();
+        drv.push((format!("R{} repeat twin of {tok}", &tok[1..]), mk2(F::LINEAR, M::LINEAR, a, A::REPEAT, bias, ml)?));
+    }
     let mut names: Vec<String> = Vec::new();
     let mut sdesc: Vec<[u32; 4]> = Vec::new();
     for (n, s) in &drv {
-        names.push(n.to_string());
+        names.push(n.clone());
         sdesc.push(cx.sampler_desc(*s)?);
     }
     for (n, w) in raw_samplers() {
@@ -534,15 +587,20 @@ unsafe fn run() -> R<()> {
     let l1 = [vk::DescriptorSetLayoutBinding::default().binding(0).descriptor_type(vk::DescriptorType::SAMPLER).descriptor_count(ns as u32).stage_flags(stages)];
     let sl0 = ve(dev.create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default().flags(vk::DescriptorSetLayoutCreateFlags::DESCRIPTOR_BUFFER_EXT).bindings(&l0), None), "dsl0")?;
     let sl1 = ve(dev.create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default().flags(vk::DescriptorSetLayoutCreateFlags::DESCRIPTOR_BUFFER_EXT).bindings(&l1), None), "dsl1")?;
-    let pcr = [vk::PushConstantRange::default().stage_flags(stages).offset(0).size(8)];
+    let pcr = [vk::PushConstantRange::default().stage_flags(stages).offset(0).size(12)];
     let sls = [sl0, sl1];
     let pl = ve(dev.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&sls).push_constant_ranges(&pcr), None), "pipeline layout")?;
-    let code = build_shader(ns);
-    let sm = ve(dev.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None), "shader module")?;
-    let stage = vk::PipelineShaderStageCreateInfo::default().stage(stages).module(sm).name(c"main");
-    let ci = [vk::ComputePipelineCreateInfo::default().flags(vk::PipelineCreateFlags::DESCRIPTOR_BUFFER_EXT).stage(stage).layout(pl)];
-    let pipe = dev.create_compute_pipelines(vk::PipelineCache::null(), &ci, None).map_err(|(_, e)| format!("create_compute_pipelines: {e:?}"))?[0];
-    dev.destroy_shader_module(sm, None);
+    let mkpipe = |snap: bool| -> R<vk::Pipeline> {
+        let code = build_shader(ns, snap);
+        let sm = ve(dev.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None), "shader module")?;
+        let stage = vk::PipelineShaderStageCreateInfo::default().stage(stages).module(sm).name(c"main");
+        let ci = [vk::ComputePipelineCreateInfo::default().flags(vk::PipelineCreateFlags::DESCRIPTOR_BUFFER_EXT).stage(stage).layout(pl)];
+        let p = dev.create_compute_pipelines(vk::PipelineCache::null(), &ci, None).map_err(|(_, e)| format!("create_compute_pipelines: {e:?}"))?[0];
+        dev.destroy_shader_module(sm, None);
+        Ok(p)
+    };
+    let pipe = mkpipe(false)?;
+    let pipe_snap = mkpipe(true)?;
     let size0 = align_up(cx.db.get_descriptor_set_layout_size(sl0), cx.desc_align);
     let off_img = cx.db.get_descriptor_set_layout_binding_offset(sl0, 0);
     let off_sbuf = cx.db.get_descriptor_set_layout_binding_offset(sl0, 1);
@@ -578,6 +636,36 @@ unsafe fn run() -> R<()> {
         ("G3", "G9", "z_filter 2 vs 0, 4:1 aniso-linear wrap"),
         ("P2", "D5", "game point clamp (trunc 1, compare func 7) vs driver nearest"),
         ("B4", "D7", "game bilinear clamp mip-point (trunc 0, compare func 7, z_filter 2) vs driver linear mip-nearest"),
+        // Q1: which patched field closes the G1 vs D2 explicit-LOD difference
+        ("G10", "G1", "G1 + perf_mip_z 8 vs G1"),
+        ("G11", "G1", "G1 + aniso_threshold 1 vs G1"),
+        ("G12", "G1", "G1 + aniso_bias 2 vs G1"),
+        ("G13", "G1", "G1 z_filter 0 vs G1"),
+        ("G14", "G1", "G1 + all four vs G1"),
+        ("G10", "D2", "G1 + perf_mip_z 8 vs driver aniso 4"),
+        ("G11", "D2", "G1 + aniso_threshold 1 vs driver aniso 4"),
+        ("G12", "D2", "G1 + aniso_bias 2 vs driver aniso 4"),
+        ("G13", "D2", "G1 z_filter 0 vs driver aniso 4"),
+        ("G14", "D2", "G1 + all four vs driver aniso 4"),
+        ("G1", "D8", "G1 vs driver aniso 2.5"),
+        ("G1", "D9", "G1 vs driver aniso 3.0"),
+        ("G1", "D10", "G1 vs driver aniso 3.5"),
+        ("G1", "D11", "G1 vs driver aniso 3.99"),
+        ("G1", "D12", "G1 vs driver aniso 4.5"),
+        ("G1", "D13", "G1 vs driver aniso 7.99"),
+        ("G1", "D14", "G1 vs driver aniso 4 mipLodBias -0.001"),
+        ("G1", "D15", "G1 vs driver aniso 4 minLod 0.001"),
+        ("D2", "D14", "driver aniso 4 bias 0 vs -0.001"),
+        ("D2", "D15", "driver aniso 4 minLod 0 vs 0.001"),
+        ("G4", "D6", "G3 trunc 0 (wrap) vs driver aniso 4 repeat"),
+        ("G4", "R8", "G4 vs repeat twin aniso 2.5"),
+        ("G4", "R9", "G4 vs repeat twin aniso 3.0"),
+        ("G4", "R10", "G4 vs repeat twin aniso 3.5"),
+        ("G4", "R11", "G4 vs repeat twin aniso 3.99"),
+        ("G4", "R12", "G4 vs repeat twin aniso 4.5"),
+        ("G4", "R13", "G4 vs repeat twin aniso 7.99"),
+        ("G4", "R14", "G4 vs repeat twin aniso 4 bias -0.001"),
+        ("G4", "R15", "G4 vs repeat twin aniso 4 minLod 0.001"),
         ("P0", "P1", "trunc_coord 1 vs 0, point"),
         ("P2", "P3", "trunc_coord 1 vs 0, point clamp"),
         ("B0", "B1", "trunc_coord 1 vs 0, bilinear mip point"),
@@ -585,6 +673,33 @@ unsafe fn run() -> R<()> {
         ("B1", "B2", "aniso_threshold 6 vs 0 with trunc 0, bilinear ratio 0"),
     ];
 
+    let g1 = find(&names, "G1");
+    let g0i = find(&names, "G0");
+    let g3i = find(&names, "G3");
+    let mut q1tot: Vec<[u64; 3]> = vec![[0; 3]; ns]; // per sampler: differing vs G1, summed over all formats
+    // Q2 state: candidate sampler -> (wrap twin, per k: [clamp lod, clamp grad, clamp gather, wrap lod, wrap grad, wrap gather])
+    let mut cands: Vec<(usize, Option<usize>)> = Vec::new();
+    let mut q2tot: Vec<Vec<[u64; 6]>> = Vec::new();
+    for pass in 0..2 {
+        if pass == 1 {
+            for c in 0..ns {
+                let tok = names[c].split(' ').next().unwrap().to_string();
+                if !tok.starts_with('D') || tok == "D6" {
+                    continue;
+                }
+                println!("Q1 {}: differing vs G1 over all formats: sample-lod {}, sample-grad {}, gather {}", names[c], q1tot[c][0], q1tot[c][1], q1tot[c][2]);
+                if q1tot[c] == [0; 3] {
+                    let twin = if tok == "D2" { Some(find(&names, "D6")) } else { names.iter().position(|n| n.split(' ').next() == Some(&format!("R{}", &tok[1..]))) };
+                    cands.push((c, twin));
+                    q2tot.push(vec![[0; 6]; 17]);
+                }
+            }
+            if cands.is_empty() {
+                println!("Q1 result: no driver sampler equals G1 on all sections and all formats; Q2 not run (the 4:1 aniso-linear refusal is final for the Vulkan path)");
+                break;
+            }
+            println!("Q1 result: driver samplers equal to G1 on all sections: {:?}; Q2 runs", cands.iter().map(|c| names[c.0].clone()).collect::<Vec<_>>());
+        }
     for tx in texes() {
         let extent = vk::Extent3D { width: tx.w, height: tx.h, depth: 1 };
         let mut usage = vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST;
@@ -626,22 +741,55 @@ unsafe fn run() -> R<()> {
         for j in 0..8 {
             std::ptr::copy_nonoverlapping(dimg[j].to_le_bytes().as_ptr(), res_buf.ptr.add(off_img as usize + j * 4), 4);
         }
+        let disp = |pp: vk::Pipeline, kk: u32| -> R<()> {
         std::ptr::write_bytes(out_buf.ptr, 0xA5, out_buf.size as usize);
         cx.submit(|cb| {
-            dev.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, pipe);
+            dev.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, pp);
             let bi = [
                 vk::DescriptorBufferBindingInfoEXT::default().address(res_buf.addr).usage(vk::BufferUsageFlags::RESOURCE_DESCRIPTOR_BUFFER_EXT),
                 vk::DescriptorBufferBindingInfoEXT::default().address(samp_buf.addr).usage(vk::BufferUsageFlags::SAMPLER_DESCRIPTOR_BUFFER_EXT),
             ];
             cx.db.cmd_bind_descriptor_buffers(cb, &bi);
             cx.db.cmd_set_descriptor_buffer_offsets(cb, vk::PipelineBindPoint::COMPUTE, pl, 0, &[0, 1], &[0, 0]);
-            let pc: [u32; 2] = [tx.w, tx.h];
+            let pc: [u32; 3] = [tx.w, tx.h, if kk == 0 { 0 } else { 2f32.powi(kk as i32).to_bits() }];
             dev.cmd_push_constants(cb, pl, stages, 0, &words_bytes(&pc));
             dev.cmd_dispatch(cb, 64, nz(ns) as u32, 1);
-        })?;
+        })
+        };
+        disp(pipe, 0)?;
         let readback_ok = std::slice::from_raw_parts(samp_buf.ptr, size1 as usize) == &samp_snapshot[..];
         let o: &[u32] = std::slice::from_raw_parts(out_buf.ptr as *const u32, nz(ns) * GRID * 4);
+        if pass == 1 {
+            let ref_o: Vec<u32> = o.to_vec();
+            for k in 8..=24u32 {
+                disp(pipe_snap, k)?;
+                let os: &[u32] = std::slice::from_raw_parts(out_buf.ptr as *const u32, nz(ns) * GRID * 4);
+                for (ci, (c, twin)) in cands.iter().enumerate() {
+                    let dc = diff2(ns, os, *c, &ref_o, g0i);
+                    let dw = twin.map(|w| diff2(ns, os, w, &ref_o, g3i));
+                    let t = &mut q2tot[ci][(k - 8) as usize];
+                    for j in 0..3 {
+                        t[j] += dc.differ[j];
+                        if let Some(dw) = &dw {
+                            t[3 + j] += dw.differ[j];
+                        }
+                    }
+                    println!(
+                        "  Q2 {} k={k}: snapped {} vs G0 differing sample-lod {}/{}, sample-grad {}/{}, gather {}/{}{}",
+                        tx.name, names[*c], dc.differ[0], dc.texels[0], dc.differ[1], dc.texels[1], dc.differ[2], dc.texels[2],
+                        dw.map(|d| format!("; snapped wrap twin vs G3 sample-lod {}/{}, sample-grad {}/{}, gather {}/{}", d.differ[0], d.texels[0], d.differ[1], d.texels[1], d.differ[2], d.texels[2])).unwrap_or_else(|| "; no wrap twin".to_string())
+                    );
+                }
+            }
+            println!("{} (sampler descriptor buffer unchanged after the Q2 dispatches: {})", tx.name, std::slice::from_raw_parts(samp_buf.ptr, size1 as usize) == &samp_snapshot[..]);
+        } else {
         println!("{} (sampler descriptor buffer unchanged after the dispatch: {})", tx.name, readback_ok);
+        for c in 0..ns {
+            let d = diff(ns, o, g1, c);
+            for j in 0..3 {
+                q1tot[c][j] += d.differ[j];
+            }
+        }
         for (a, b, what) in &pairs {
             let (ia, ib) = (find(&names, a), find(&names, b));
             let d = diff(ns, o, ia, ib);
@@ -652,14 +800,25 @@ unsafe fn run() -> R<()> {
                 d.first.as_ref().map(|f| format!(" first: {f}")).unwrap_or_default()
             );
         }
+        }
         dev.destroy_image_view(view, None);
         dev.destroy_image(img, None);
         dev.free_memory(imem, None);
+    }
+    }
+    for (ci, (c, twin)) in cands.iter().enumerate() {
+        for k in 8..=24u32 {
+            let t = q2tot[ci][(k - 8) as usize];
+            // a k counts only if lod and grad are 0 on clamp (G0) and on wrap (G3), over all formats
+            let counts = twin.is_some() && t[0] == 0 && t[1] == 0 && t[3] == 0 && t[4] == 0;
+            println!("Q2 total {} k={k}: clamp lod {} grad {} gather {}; wrap lod {} grad {} gather {}; counts: {counts}", names[*c], t[0], t[1], t[2], t[3], t[4], t[5]);
+        }
     }
     for (_, s) in drv {
         dev.destroy_sampler(s, None);
     }
     dev.destroy_pipeline(pipe, None);
+    dev.destroy_pipeline(pipe_snap, None);
     dev.destroy_pipeline_layout(pl, None);
     dev.destroy_descriptor_set_layout(sl0, None);
     dev.destroy_descriptor_set_layout(sl1, None);

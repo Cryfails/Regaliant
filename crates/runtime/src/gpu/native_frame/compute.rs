@@ -1194,7 +1194,11 @@ impl SeamCompute {
         }
         let cs = NonZeroU64::new(program).ok_or(Why::new(refusal::PGM_EMPTY))?;
         let id = ComputeId { cs, spec: ComputeSpec { wave64: d.initiator & INITIATOR_W32 == 0 } };
-        let prog = cx.shaders.compute(&id).map_err(Why::new)?;
+        let prog = cx.shaders.compute(&id).map_err(|name| match name {
+            // A store with no program for it: the store input's own refusal of this dispatch, when it recorded one.
+            refusal::STORE_MISS => Why::new(cx.shaders.compute_refusal(at.packet).unwrap_or(name)),
+            _ => Why::new(name),
+        })?;
         let unknown = d.initiator & !INITIATOR_KNOWN;
         if unknown != 0 {
             return Err(Why { detail: Some(unknown), ..Why::new(refusal::INITIATOR_BITS_UNKNOWN) });

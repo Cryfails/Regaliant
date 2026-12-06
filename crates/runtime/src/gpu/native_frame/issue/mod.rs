@@ -190,7 +190,10 @@ pub fn run(host: &Arc<FileHost>, frame: usize, consumers: Consumers) -> Result<I
         if let Some(d) = display {
             picture = Some(final_copy(&mut w, d)?);
         }
-        w.with_ctx(|cx, _, dispatch| dispatch.frame_end(cx));
+        w.with_ctx(|cx, draw, dispatch| {
+            draw.frame_end(cx);
+            dispatch.frame_end(cx);
+        });
         // Everything recorded is on the card before the arena goes.
         w.rec.submit_wait().map_err(|e| format!("final submit: {e}"))?;
     }

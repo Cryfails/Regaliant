@@ -33,7 +33,7 @@
 
 #![allow(dead_code)]
 
-use super::compute::{At, BindKind, GuestRange, Verdict};
+use super::compute::{At, BindKind, GuestRange, LOOP_WATCHDOG_STOPPED, LOOP_WATCHDOG_UNREAD, Verdict, WATCHDOG_SLOT_BYTES, WATCHDOG_SLOTS, refusal as cs_refusal};
 use super::issue::seam::{Area, BufRef, Ctx, DrawConsumer, GfxStage, GraphicsKey, GraphicsProgram, Hole, Surface, Use};
 use super::reader::CommandCtx;
 use super::regs::{Regs, Space};
@@ -44,6 +44,7 @@ use crate::gpu::native_pass::direct::part::{
 };
 use crate::gpu::native_pass::direct::shaders::GraphicsShaders;
 use crate::gpu::native_pass::tables;
+use crate::gpu::desc::Tsharp;
 use crate::gpu::shaders::{self, Prepared, RegRead, Resolved};
 use crate::hle::libs::agc_cmd::op;
 use ash::vk;
@@ -66,15 +67,44 @@ pub mod refusal {
     pub const SAMPLE_MASK: &str = "sample_mask_unsupported";
     pub const STORE_BINDINGS_DIFFER: &str = "store_bindings_differ";
     pub const BINDING_KIND: &str = "binding_kind_unsupported";
+    /// `binding_kind_unsupported`, naming the translation's binding kind the lane has no form for (the kinds it
+    /// binds are `Item`'s: SGPR block, buffer, sampled image, sampler).
+    pub fn binding_kind(kind: super::BindingKind) -> &'static str {
+        use super::BindingKind as K;
+        match kind {
+            K::ImageAlt(_) => "binding_kind_unsupported:image_alt",
+            K::StorageImage(_) => "binding_kind_unsupported:storage_image",
+            K::StorageImageMips(_) => "binding_kind_unsupported:storage_image_mips",
+            K::ImageArray(_) => "binding_kind_unsupported:image_array",
+            K::Gds => "binding_kind_unsupported:gds",
+            K::Debug => "binding_kind_unsupported:debug",
+            K::LodStats => "binding_kind_unsupported:lod_stats",
+            K::Address(_) => "binding_kind_unsupported:address",
+            K::Marks => "binding_kind_unsupported:marks",
+            K::SgprData | K::SgprUniform | K::Buffer(_) | K::Image(_) | K::Sampler(_) | K::CompareSampler(_) | K::Watchdog => BINDING_KIND,
+        }
+    }
     pub const COMPARE_SAMPLER: &str = "compare_sampler_unsupported";
     pub const ADDRESS_MODE: &str = "address_mode_unsupported";
     pub const BATCHED: &str = "batched_stage_unsupported";
-    pub const BUFFER_UNBOUNDED: &str = "buffer_unbounded";
+    /// A V# whose OOB_SELECT says no range check (`Vsharp::byte_size`): nothing proves how far the shader reaches.
+    pub const BUFFER_UNBOUNDED: &str = "buffer_unbounded:v_sharp_no_range_check";
+    /// A global (pointer) resource whose extent the program's own code does not give (`Resolved::Global`'s size).
+    pub const BUFFER_UNBOUNDED_GLOBAL: &str = "buffer_unbounded:global_extent_unknown";
     pub const BUFFER_EMPTY: &str = "buffer_empty";
     pub const BINDING_MISMATCH: &str = "binding_resource_mismatch";
     pub const IMAGE_TABLE: &str = "image_table_unsupported";
     pub const TEXTURE_IS_TARGET: &str = "texture_is_target";
     pub const SGPR_RING_FULL: &str = "sgpr_ring_full";
+    /// A pixel stage that stores to an image, whose depth and stencil tests may reject a fragment, built without the
+    /// early tests: where the hardware ran the shader for a rejected fragment is not proven.
+    pub const PS_STORE_TEST_ORDER: &str = "ps_image_store_test_order_unproven";
+    /// The draw's DEPTH_BEFORE_SHADER is not what the stored pixel stage was built with.
+    pub const PS_EARLY_TESTS_DIFFER: &str = "ps_early_tests_differ_from_store";
+    /// A storage image of a stage the lane has no form for (only the pixel stage's are bound).
+    pub const STORAGE_IMAGE_VERTEX: &str = "binding_kind_unsupported:storage_image_vertex";
+    /// A storage image that is also a target or sampled in the same draw.
+    pub const STORAGE_IMAGE_ALIASED: &str = "storage_image_aliased";
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -207,6 +237,7 @@ impl Stages for OldStages {
 pub enum DescWrite {
     Buffer { binding: u32, uniform: bool, buffer: vk::Buffer, offset: u64, range: u64 },
     Image { binding: u32, view: vk::ImageView },
+    StorageImage { binding: u32, view: vk::ImageView },
     Sampler { binding: u32, sampler: vk::Sampler },
 }
 
@@ -226,6 +257,10 @@ pub trait DrawDevice {
     /// The 8-byte SGPR push range: the dword offsets of the vertex and the pixel stage's data.
     fn push_sgpr_bases(&mut self, cb: vk::CommandBuffer, layout: vk::PipelineLayout, bases: [u32; 2]);
     fn draw(&mut self, cb: vk::CommandBuffer, vertices: u32);
+    /// The loop watchdog's buffer, `WATCHDOG_SLOTS` slots of `WATCHDOG_SLOT_BYTES` (made at the first call).
+    fn watchdog(&mut self) -> Result<vk::Buffer, &'static str> {
+        Err(cs_refusal::WATCHDOG_UNAVAILABLE)
+    }
 }
 
 /// Bytes of the SGPR data ring: a draw's stages take a few KiB each.
@@ -236,6 +271,8 @@ pub struct VkDraw {
     ring: vk::Buffer,
     mapped: *mut u8,
     used: u64,
+    /// The loop watchdog's buffer (`WATCHDOG_SLOTS` slots), made at the first draw that has a loop.
+    watchdog: Option<vk::Buffer>,
 }
 
 impl VkDraw {
@@ -245,7 +282,7 @@ impl VkDraw {
             return Err("the shader-object device is not up (direct::device::enable_tool before vk::init)".into());
         }
         let (ring, _mem, mapped) = c.host_buffer(RING_BYTES, vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::UNIFORM_BUFFER)?;
-        Ok(VkDraw { ring, mapped, used: 0 })
+        Ok(VkDraw { ring, mapped, used: 0, watchdog: None })
     }
 }
 
@@ -319,7 +356,7 @@ impl DrawDevice for VkDraw {
         let images: Vec<[vk::DescriptorImageInfo; 1]> = writes
             .iter()
             .map(|w| match *w {
-                DescWrite::Image { view, .. } => [vk::DescriptorImageInfo { sampler: vk::Sampler::null(), image_view: view, image_layout: vk::ImageLayout::GENERAL }],
+                DescWrite::Image { view, .. } | DescWrite::StorageImage { view, .. } => [vk::DescriptorImageInfo { sampler: vk::Sampler::null(), image_view: view, image_layout: vk::ImageLayout::GENERAL }],
                 DescWrite::Sampler { sampler, .. } => [vk::DescriptorImageInfo { sampler, image_view: vk::ImageView::null(), image_layout: vk::ImageLayout::UNDEFINED }],
                 _ => [vk::DescriptorImageInfo::default()],
             })
@@ -333,6 +370,7 @@ impl DrawDevice for VkDraw {
                     .descriptor_type(if uniform { vk::DescriptorType::UNIFORM_BUFFER } else { vk::DescriptorType::STORAGE_BUFFER })
                     .buffer_info(&buffers[i]),
                 DescWrite::Image { binding, .. } => vk::WriteDescriptorSet::default().dst_binding(binding).descriptor_type(vk::DescriptorType::SAMPLED_IMAGE).image_info(&images[i]),
+                DescWrite::StorageImage { binding, .. } => vk::WriteDescriptorSet::default().dst_binding(binding).descriptor_type(vk::DescriptorType::STORAGE_IMAGE).image_info(&images[i]),
                 DescWrite::Sampler { binding, .. } => vk::WriteDescriptorSet::default().dst_binding(binding).descriptor_type(vk::DescriptorType::SAMPLER).image_info(&images[i]),
             })
             .collect();
@@ -348,6 +386,20 @@ impl DrawDevice for VkDraw {
 
     fn draw(&mut self, cb: vk::CommandBuffer, vertices: u32) {
         unsafe { crate::gpu::vk::ctx().device.cmd_draw(cb, vertices, 1, 0, 0) };
+    }
+
+    fn watchdog(&mut self) -> Result<vk::Buffer, &'static str> {
+        if let Some(b) = self.watchdog {
+            return Ok(b);
+        }
+        // A slot's offset must be a valid storage-buffer offset: the Vulkan limit is at most 256 bytes.
+        if self.min_storage_alignment() > WATCHDOG_SLOT_BYTES {
+            return Err(cs_refusal::WATCHDOG_UNAVAILABLE);
+        }
+        let usage = vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST | vk::BufferUsageFlags::TRANSFER_SRC;
+        let (buffer, _memory) = crate::gpu::vk::ctx().device_buffer(WATCHDOG_SLOTS * WATCHDOG_SLOT_BYTES, usage).map_err(|_| cs_refusal::WATCHDOG_UNAVAILABLE)?;
+        self.watchdog = Some(buffer);
+        Ok(buffer)
     }
 }
 
@@ -467,6 +519,10 @@ pub enum Item {
     Buffer { binding: u32, res: usize },
     Image { binding: u32, res: usize },
     Sampler { binding: u32, res: usize },
+    /// The stage's loop-watchdog scratch buffer: a slot of the draw lane's own zeroed buffer.
+    Watchdog { binding: u32 },
+    /// A T# the stage stores to (a storage image view in GENERAL).
+    StorageImage { binding: u32, res: usize },
 }
 
 impl StageIo {
@@ -487,7 +543,9 @@ impl StageIo {
                 BindingKind::Image(res) => Item::Image { binding: b.binding, res },
                 BindingKind::Sampler(res) => Item::Sampler { binding: b.binding, res },
                 BindingKind::CompareSampler(_) => return Err(refusal::COMPARE_SAMPLER),
-                _ => return Err(refusal::BINDING_KIND),
+                BindingKind::Watchdog => Item::Watchdog { binding: b.binding },
+                BindingKind::StorageImage(res) => Item::StorageImage { binding: b.binding, res },
+                other => return Err(refusal::binding_kind(other)),
             });
         }
         Ok(out)
@@ -495,12 +553,12 @@ impl StageIo {
 
     /// The buffer a resource names: guest range, stride and the structured-range limit of its info block.
     fn buffer(&self, res: usize) -> Result<(GuestRange, u32, u32), &'static str> {
-        let (base, size, stride, limit) = match self.resources.get(res) {
-            Some(Resolved::Buffer(v)) => (v.base, v.byte_size(), v.stride, v.index_limit()),
-            Some(Resolved::Global(base, n)) => (*base, *n, 0, u32::MAX),
+        let (base, size, stride, limit, unbounded) = match self.resources.get(res) {
+            Some(Resolved::Buffer(v)) => (v.base, v.byte_size(), v.stride, v.index_limit(), refusal::BUFFER_UNBOUNDED),
+            Some(Resolved::Global(base, n)) => (*base, *n, 0, u32::MAX, refusal::BUFFER_UNBOUNDED_GLOBAL),
             _ => return Err(refusal::BINDING_MISMATCH),
         };
-        let size = size.ok_or(refusal::BUFFER_UNBOUNDED)?;
+        let size = size.ok_or(unbounded)?;
         Ok((GuestRange { base, len: size }, stride, limit))
     }
 
@@ -510,6 +568,14 @@ impl StageIo {
             Some(Resolved::ImageTable(_)) => Err(refusal::IMAGE_TABLE),
             _ => Err(refusal::BINDING_MISMATCH),
         }
+    }
+
+    /// The T# a stage stores to: the resource must be one the stage's code writes.
+    fn storage_texture(&self, res: usize) -> Result<[u32; 8], &'static str> {
+        if !self.is_written(res) {
+            return Err(refusal::BINDING_MISMATCH);
+        }
+        self.texture(res)
     }
 
     fn sampler(&self, res: usize) -> Result<[u32; 4], &'static str> {
@@ -583,6 +649,8 @@ fn check_program(program: &GraphicsProgram, stage: GfxStage, items: &[Item]) -> 
             Item::Buffer { res, .. } => named(res, BindKind::Buffer),
             Item::Image { res, .. } => named(res, BindKind::Image),
             Item::Sampler { res, .. } => named(res, BindKind::Sampler),
+            Item::Watchdog { binding } => program.watchdogs.contains(&(stage, binding)),
+            Item::StorageImage { binding, res } => program.storage_images.contains(&(stage, res as u32, binding)),
         };
         if !ok {
             return Err(refusal::STORE_BINDINGS_DIFFER);
@@ -600,6 +668,10 @@ fn check_program(program: &GraphicsProgram, stage: GfxStage, items: &[Item]) -> 
 enum UseKey {
     Texture([u32; 8]),
     Buffer { base: u64, len: u64, write: bool },
+    /// The lane's loop-watchdog buffer, written by the shaders.
+    Watchdog,
+    /// A T# a pixel stage stores to.
+    StorageTexture([u32; 8]),
 }
 
 /// One open rendering instance and what its draws have declared and resolved.
@@ -609,6 +681,8 @@ struct Group {
     colors: Vec<Option<Surface>>,
     depth: Option<Surface>,
     textures: Vec<([u32; 8], Surface)>,
+    /// The T#s the pixel stage stores to, resolved for writing.
+    storage: Vec<([u32; 8], Surface)>,
     samplers: Vec<(([u32; 4], crate::gpu::native_pass::rres_sampler::SampleUses), vk::Sampler)>,
     buffers: Vec<((u64, u64), BufRef)>,
     declared: Vec<UseKey>,
@@ -621,7 +695,24 @@ pub struct DrawLane {
     group: Option<Group>,
     /// The state last recorded, and the command buffer it was recorded into.
     last: Option<(vk::CommandBuffer, EmitState)>,
+    wd: WatchdogBook,
+    /// The guest bases of the images the last prepared draw's stages store to (a refused draw names them to the
+    /// image store: `ImageStore::refused_write`).
+    stored: Vec<u64>,
 }
+
+/// The loop watchdog's slots of the frame: the buffer is zeroed once, at the first draw that needs one, and each
+/// stage of a draw with a loop takes the next slot (the translation's record is `WATCHDOG_DWORDS` dwords at the
+/// start of it). The dispatch lane has its own buffer.
+#[derive(Default)]
+struct WatchdogBook {
+    buffer: Option<vk::Buffer>,
+    filled: bool,
+    /// The draw that holds each slot in use, by slot.
+    slots: Vec<At>,
+}
+
+const WATCHDOG_RANGE: u64 = tr::WATCHDOG_DWORDS as u64 * 4;
 
 /// Why a draw is skipped, and where on screen (best effort: known once the targets decode).
 struct Skip {
@@ -644,7 +735,7 @@ impl From<&'static str> for Skip {
 
 impl DrawLane {
     pub fn new(dev: Box<dyn DrawDevice>, stages: Box<dyn Stages>) -> DrawLane {
-        DrawLane { dev, stages, group: None, last: None }
+        DrawLane { dev, stages, group: None, last: None, wd: WatchdogBook::default(), stored: Vec::new() }
     }
 
     /// The real lane: the process's Vulkan device and the old core's stage preparation.
@@ -695,7 +786,17 @@ impl DrawLane {
             return Ok(());
         }
         let regs = c.regs;
+        self.stored.clear();
         let pair = self.stages.prepare(regs)?;
+        for io in [Some(&pair.vertex), pair.pixel.as_ref()].into_iter().flatten() {
+            for b in &io.bindings {
+                if let BindingKind::StorageImage(res) = b.kind {
+                    if let Ok(t) = io.storage_texture(res) {
+                        self.stored.push(Tsharp::decode(&t).base);
+                    }
+                }
+            }
+        }
         if inert(regs, &[&pair.vertex].into_iter().chain(pair.pixel.as_ref()).collect::<Vec<_>>()) {
             // It writes nothing the native frame holds (HTILE only): it draws no pixel, as an empty scissor does.
             return Ok(());
@@ -705,7 +806,7 @@ impl DrawLane {
         let sel = ColorSelect::of(regs, pair.pixel.as_ref().map_or(0, |p| p.mrt_mask));
         let (tgt, facts) = targets::decode(regs, sel)?;
         let mut area_hint = tgt.first_base().zip(tgt.area()).map(|(surface, (w, h))| Area { surface, x: 0, y: 0, w, h });
-        let result = self.draw_checked(c, cx, &pair, &program, &tgt, &facts, sel, vertices);
+        let result = self.draw_checked(at, c, cx, &pair, &program, &tgt, &facts, sel, vertices);
         if let Err(e) = result {
             // The scissor of the draw is the area it would have touched.
             if let (Some(a), Ok(s)) = (area_hint.as_mut(), state_of(regs, &tgt, &facts, sel)) {
@@ -718,7 +819,7 @@ impl DrawLane {
 
     #[allow(clippy::too_many_arguments)]
     fn draw_checked(
-        &mut self, c: &CommandCtx<'_>, cx: &mut Ctx<'_>, pair: &StagePair, program: &GraphicsProgram, tgt: &Targets, facts: &DsFacts,
+        &mut self, at: &At, c: &CommandCtx<'_>, cx: &mut Ctx<'_>, pair: &StagePair, program: &GraphicsProgram, tgt: &Targets, facts: &DsFacts,
         sel: ColorSelect, vertices: u32,
     ) -> Result<(), &'static str> {
         let regs = c.regs;
@@ -745,6 +846,25 @@ impl DrawLane {
             }
             None => Vec::new(),
         };
+        // A pixel stage that stores to an image: where the shader runs against the depth and stencil tests decides what
+        // it stores. The stored stage has the early tests exactly when the game's DEPTH_BEFORE_SHADER (DB_SHADER_CONTROL
+        // bit 12) asked; the draw's own bit must be that. Without the early tests the order is proven only when the
+        // tests cannot reject a fragment (DB_DEPTH_CONTROL bit 0 stencil, bit 1 depth test, bit 3 depth bounds, bits 4 to
+        // 6 ZFUNC where 7 is always).
+        if p_items.iter().any(|i| matches!(i, Item::StorageImage { .. })) {
+            let early = targets::ctx(regs, 0x2880C) & (1 << 12) != 0;
+            if early != program.ps_early_tests {
+                return Err(refusal::PS_EARLY_TESTS_DIFFER);
+            }
+            let dctl = targets::ctx(regs, 0x28800);
+            let may_reject = dctl & 1 != 0 || dctl & (1 << 3) != 0 || (dctl & 2 != 0 && (dctl >> 4) & 7 != 7);
+            if !early && may_reject {
+                return Err(refusal::PS_STORE_TEST_ORDER);
+            }
+        }
+        if v_items.iter().any(|i| matches!(i, Item::StorageImage { .. })) {
+            return Err(refusal::STORAGE_IMAGE_VERTEX);
+        }
         // What the draw reads and writes, resolved to keys now (nothing recorded yet).
         let mut needs: Vec<UseKey> = Vec::new();
         for (io, items) in [(Some(&pair.vertex), &v_items), (pair.pixel.as_ref(), &p_items)] {
@@ -759,9 +879,26 @@ impl DrawLane {
                     Item::Sampler { res, .. } => {
                         io.sampler(res)?;
                     }
-                    Item::Sgpr { .. } => {}
+                    Item::StorageImage { res, .. } => needs.push(UseKey::StorageTexture(io.storage_texture(res)?)),
+                    Item::Sgpr { .. } | Item::Watchdog { .. } => {}
                 }
             }
+        }
+        // A stage with a loop writes its watchdog slot: the buffer is zeroed once, before any rendering instance
+        // that uses it (a fill cannot be recorded inside one).
+        let slots_needed = v_items.iter().chain(&p_items).filter(|i| matches!(i, Item::Watchdog { .. })).count();
+        if slots_needed > 0 {
+            if self.wd.slots.len() + slots_needed > WATCHDOG_SLOTS as usize {
+                return Err(cs_refusal::WATCHDOG_SLOTS_FULL);
+            }
+            let buffer = self.dev.watchdog()?;
+            if !self.wd.filled {
+                self.end_group();
+                cx.io.rec.cp_fill(BufRef { buffer, offset: 0, len: WATCHDOG_SLOTS * WATCHDOG_SLOT_BYTES }, 0)?;
+                self.wd.buffer = Some(buffer);
+                self.wd.filled = true;
+            }
+            needs.push(UseKey::Watchdog);
         }
         // The rendering instance goes on only when the targets are the same and every use is already declared
         // (a barrier or an upload cannot be recorded inside it).
@@ -803,6 +940,17 @@ impl DrawLane {
                         let (_, smp) = group.samplers.iter().find(|(k, _)| *k == s).ok_or(refusal::BINDING_MISMATCH)?;
                         stage_writes.push(DescWrite::Sampler { binding, sampler: *smp });
                     }
+                    Item::StorageImage { binding, res } => {
+                        let t = io.storage_texture(res)?;
+                        let (_, s) = group.storage.iter().find(|(k, _)| *k == t).ok_or(refusal::BINDING_MISMATCH)?;
+                        stage_writes.push(DescWrite::StorageImage { binding, view: s.view });
+                    }
+                    Item::Watchdog { binding } => {
+                        let buffer = self.wd.buffer.ok_or(cs_refusal::WATCHDOG_UNAVAILABLE)?;
+                        let offset = self.wd.slots.len() as u64 * WATCHDOG_SLOT_BYTES;
+                        self.wd.slots.push(*at);
+                        stage_writes.push(DescWrite::Buffer { binding, uniform: false, buffer, offset, range: WATCHDOG_RANGE });
+                    }
                 }
             }
             if let Some((binding, uniform)) = sgpr_item {
@@ -829,6 +977,16 @@ impl DrawLane {
         if let Some(d) = group.depth.filter(|_| facts.z_write || facts.s_write || facts.clear_z || facts.clear_s) {
             cx.images.mark_written(d.base);
         }
+        for item in &p_items {
+            if let Item::StorageImage { res, .. } = *item {
+                if let Some(io) = pair.pixel.as_ref() {
+                    let t = io.storage_texture(res)?;
+                    if let Some((_, s)) = group.storage.iter().find(|(k, _)| *k == t) {
+                        cx.images.mark_written(s.base);
+                    }
+                }
+            }
+        }
         Ok(())
     }
 
@@ -850,7 +1008,24 @@ impl DrawLane {
             Some(_) => Some(cx.images.depth_target(&mut cx.io, regs)?),
             None => None,
         };
-        let mut g = Group { cb, targets: *tgt, colors, depth, textures: Vec::new(), samplers: Vec::new(), buffers: Vec::new(), declared: Vec::new() };
+        let mut g = Group { cb, targets: *tgt, colors, depth, textures: Vec::new(), storage: Vec::new(), samplers: Vec::new(), buffers: Vec::new(), declared: Vec::new() };
+        // The images a stage stores to first: they are made for writing, and may be no target and no sampled texture.
+        for (io, items) in [(Some(&pair.vertex), v_items), (pair.pixel.as_ref(), p_items)] {
+            let Some(io) = io else { continue };
+            for item in items {
+                if let Item::StorageImage { res, .. } = *item {
+                    let t = io.storage_texture(res)?;
+                    if g.storage.iter().any(|(k, _)| *k == t) {
+                        continue;
+                    }
+                    let s = cx.images.texture(&mut cx.io, &t, true)?;
+                    if g.colors.iter().flatten().chain(g.depth.iter()).any(|a| a.image == s.image) {
+                        return Err(refusal::STORAGE_IMAGE_ALIASED);
+                    }
+                    g.storage.push((t, s));
+                }
+            }
+        }
         for (io, items) in [(Some(&pair.vertex), v_items), (pair.pixel.as_ref(), p_items)] {
             let Some(io) = io else { continue };
             for item in items {
@@ -872,6 +1047,9 @@ impl DrawLane {
                         if g.colors.iter().flatten().chain(g.depth.iter()).any(|a| a.image == s.image) {
                             return Err(refusal::TEXTURE_IS_TARGET);
                         }
+                        if g.storage.iter().any(|(_, w)| w.image == s.image) {
+                            return Err(refusal::STORAGE_IMAGE_ALIASED);
+                        }
                         g.textures.push((t, s));
                     }
                     Item::Sampler { res, .. } => {
@@ -882,7 +1060,7 @@ impl DrawLane {
                         let smp = cx.images.sampler_used(&s.0, s.1)?;
                         g.samplers.push((s, smp));
                     }
-                    Item::Sgpr { .. } => {}
+                    Item::Sgpr { .. } | Item::Watchdog { .. } | Item::StorageImage { .. } => {}
                 }
             }
         }
@@ -897,6 +1075,16 @@ impl DrawLane {
                 UseKey::Texture(t) => {
                     if let Some((_, s)) = g.textures.iter().find(|(k, _)| *k == t) {
                         cx.io.rec.image_use(s.image, s.aspect, Use::Read);
+                    }
+                }
+                UseKey::StorageTexture(t) => {
+                    if let Some((_, s)) = g.storage.iter().find(|(k, _)| *k == t) {
+                        cx.io.rec.image_use(s.image, s.aspect, Use::Write);
+                    }
+                }
+                UseKey::Watchdog => {
+                    if let Some(buffer) = self.wd.buffer {
+                        cx.io.rec.buffer_use(BufRef { buffer, offset: 0, len: WATCHDOG_SLOTS * WATCHDOG_SLOT_BYTES }, Use::Write);
                     }
                 }
             }
@@ -950,6 +1138,9 @@ impl DrawConsumer for DrawLane {
             Ok(()) => Verdict::Done,
             Err(s) => {
                 self.note_refused_writes(c.regs, cx);
+                for base in std::mem::take(&mut self.stored) {
+                    cx.images.refused_write(base);
+                }
                 let mut h = Hole::new(s.name, c.at);
                 h.at = Some(*at);
                 h.area = s.area;
@@ -964,6 +1155,24 @@ impl DrawConsumer for DrawLane {
 
     fn close(&mut self, _cx: &mut Ctx<'_>) {
         self.end_group();
+    }
+
+    /// Reads the frame's watchdog slots back once. A slot whose first dword is not 0 holds a stopped loop: the
+    /// translation counts each stopped invocation there and stores its program address (`LOOP_LIMIT`'s record).
+    fn frame_end(&mut self, cx: &mut Ctx<'_>) {
+        self.end_group();
+        let Some(buffer) = self.wd.buffer.filter(|_| !self.wd.slots.is_empty()) else { return };
+        let mut bytes = vec![0u8; self.wd.slots.len() * WATCHDOG_SLOT_BYTES as usize];
+        if cx.io.rec.read_back(BufRef { buffer, offset: 0, len: bytes.len() as u64 }, &mut bytes).is_err() {
+            cx.io.holes.hole(Hole::new(LOOP_WATCHDOG_UNREAD, 0));
+            return;
+        }
+        for (at, slot) in self.wd.slots.iter().zip(bytes.chunks_exact(WATCHDOG_SLOT_BYTES as usize)) {
+            let word = |i: usize| u32::from_le_bytes([slot[4 * i], slot[4 * i + 1], slot[4 * i + 2], slot[4 * i + 3]]);
+            if word(0) != 0 {
+                cx.io.holes.hole(Hole { name: LOOP_WATCHDOG_STOPPED.to_string(), addr: word(1) as u64 | (word(2) as u64) << 32, at: Some(*at), area: None });
+            }
+        }
     }
 }
 

@@ -62,6 +62,9 @@ impl DrawDevice for FakeDev {
     fn draw(&mut self, cb: vk::CommandBuffer, vertices: u32) {
         self.log.borrow_mut().push(format!("draw cb{} {vertices}", cb.as_raw()));
     }
+    fn watchdog(&mut self) -> Result<vk::Buffer, &'static str> {
+        Ok(vk::Buffer::from_raw(777))
+    }
 }
 
 /// Stages scripted by the test.
@@ -80,6 +83,8 @@ impl Stages for FakeStages {
 struct Rec {
     cb: Rc<RefCell<u64>>,
     log: Log,
+    /// What a read back returns (the bytes from its start; the rest 0); None: the read back fails.
+    readback: Option<Vec<u8>>,
 }
 
 impl Recorder for Rec {
@@ -98,11 +103,15 @@ impl Recorder for Rec {
     fn cp_copy(&mut self, _src: BufRef, _dst: BufRef) -> Result<(), &'static str> {
         Ok(())
     }
-    fn cp_fill(&mut self, _dst: BufRef, _value: u32) -> Result<(), &'static str> {
+    fn cp_fill(&mut self, dst: BufRef, value: u32) -> Result<(), &'static str> {
+        self.log.borrow_mut().push(format!("fill buffer {} {:#x}+{:#x} {value}", dst.buffer.as_raw(), dst.offset, dst.len));
         Ok(())
     }
-    fn read_back(&mut self, _src: BufRef, _out: &mut [u8]) -> Result<(), &'static str> {
-        Err("no_device")
+    fn read_back(&mut self, _src: BufRef, out: &mut [u8]) -> Result<(), &'static str> {
+        let bytes = self.readback.as_ref().ok_or("no_device")?;
+        let n = bytes.len().min(out.len());
+        out[..n].copy_from_slice(&bytes[..n]);
+        Ok(())
     }
 }
 
@@ -183,6 +192,9 @@ fn program(bindings: Vec<(GfxStage, CsBinding)>, pixel: bool) -> Arc<GraphicsPro
         set_layout: vk::DescriptorSetLayout::null(),
         pipeline_layout: vk::PipelineLayout::from_raw(5),
         bindings,
+        watchdogs: Vec::new(),
+        storage_images: Vec::new(),
+        ps_early_tests: false,
         mrt: [None; 8],
     })
 }
@@ -216,7 +228,7 @@ fn rig() -> Rig {
         script,
         cb: cb.clone(),
         arena: OneRun { base: 0x10_0000, bytes: vec![0; 0x4000], save_holes: Vec::new() },
-        rec: Rec { cb, log: log.clone() },
+        rec: Rec { cb, log: log.clone(), readback: None },
         holes: HoleList::default(),
         imgs: Imgs { log, fail_texture: None, writes: Vec::new() },
         store: Store(Ok(program(vec![], true))),
@@ -557,7 +569,13 @@ fn a_stage_that_does_not_prepare_is_named() {
 
 #[test]
 fn bindings_this_lane_does_not_bind_refuse_by_name() {
-    for (kind, name) in [(BindingKind::Gds, refusal::BINDING_KIND), (BindingKind::CompareSampler(0), refusal::COMPARE_SAMPLER), (BindingKind::ImageArray(0), refusal::BINDING_KIND)] {
+    for (kind, name) in [
+        (BindingKind::Gds, "binding_kind_unsupported:gds"),
+        (BindingKind::CompareSampler(0), refusal::COMPARE_SAMPLER),
+        (BindingKind::ImageArray(0), "binding_kind_unsupported:image_array"),
+        (BindingKind::StorageImageMips(0), "binding_kind_unsupported:storage_image_mips"),
+        (BindingKind::ImageAlt(0), "binding_kind_unsupported:image_alt"),
+    ] {
         let mut r = rig();
         let vs = io(0xaa, vec![bind(0, kind)], vec![]);
         *r.script.borrow_mut() = Some(Ok((vs, Some(io(0xbb, vec![], vec![])))));
@@ -568,6 +586,162 @@ fn bindings_this_lane_does_not_bind_refuse_by_name() {
     vs.address_mode = true;
     *r.script.borrow_mut() = Some(Ok((vs, Some(io(0xbb, vec![], vec![])))));
     assert_eq!(r.auto(&regs_with(0x10d0980000)), Verdict::Skip(refusal::ADDRESS_MODE));
+}
+
+/// A pixel stage with a loop: its SGPR block and the translation's watchdog binding.
+fn looped(binding: u32) -> (StageIo, Option<StageIo>) {
+    (io(0xaa, vec![], vec![]), Some(io(0xbb, vec![bind(2, BindingKind::SgprData), bind(binding, BindingKind::Watchdog)], vec![])))
+}
+
+fn watchdog_descs(log: &[String]) -> Vec<String> {
+    log.iter().filter(|l| l.starts_with("desc ") && l.contains("binding: 3")).cloned().collect()
+}
+
+#[test]
+fn a_stage_with_a_loop_takes_a_zeroed_slot_of_the_lanes_watchdog_buffer_for_each_draw() {
+    let mut r = rig();
+    let mut p = (*program(vec![], true)).clone();
+    p.watchdogs = vec![(GfxStage::Pixel, 3)];
+    r.store = Store(Ok(Arc::new(p)));
+    *r.script.borrow_mut() = Some(Ok(looped(3)));
+    assert_eq!(r.auto(&regs_with(0x10d0980000)), Verdict::Done);
+    assert_eq!(r.auto(&regs_with(0x10d0980000)), Verdict::Done);
+    let log = r.take();
+    let whole = WATCHDOG_SLOTS * WATCHDOG_SLOT_BYTES;
+    // Zeroed once, before the first rendering instance; declared written when the instance begins.
+    let fills: Vec<&String> = log.iter().filter(|l| l.starts_with("fill ")).collect();
+    assert_eq!(fills, [&format!("fill buffer 777 0x0+{whole:#x} 0")]);
+    assert!(log.iter().position(|l| l.starts_with("fill ")) < log.iter().position(|l| l.starts_with("begin ")));
+    assert_eq!(log.iter().filter(|l| **l == format!("use buffer 0x0+{whole:#x} Write")).count(), 1, "one declaration for the instance both draws share");
+    let descs = watchdog_descs(&log);
+    assert_eq!(descs.len(), 2);
+    assert!(descs[0].contains("offset: 0, range: 144"), "{}", descs[0]);
+    assert!(descs[1].contains(&format!("offset: {WATCHDOG_SLOT_BYTES}, range: 144")), "{}", descs[1]);
+    // A stopped loop is named at the frame's end by its slot's draw and the program address its record holds.
+    let mut bytes = vec![0u8; 2 * WATCHDOG_SLOT_BYTES as usize];
+    let at = WATCHDOG_SLOT_BYTES as usize;
+    bytes[at..at + 4].copy_from_slice(&3u32.to_le_bytes());
+    bytes[at + 4..at + 8].copy_from_slice(&0x89be_d400u32.to_le_bytes());
+    bytes[at + 8..at + 12].copy_from_slice(&0x10u32.to_le_bytes());
+    r.rec.readback = Some(bytes);
+    let mut cx = Ctx { io: Io { arena: &r.arena, rec: &mut r.rec, holes: &mut r.holes }, images: &mut r.imgs, shaders: &r.store };
+    r.lane.frame_end(&mut cx);
+    let holes: Vec<String> = r.holes.0.iter().map(|h| h.to_string()).collect();
+    assert_eq!(holes, ["hole loop_watchdog_stopped 0x1089bed400 q0 #3"]);
+}
+
+#[test]
+fn a_frame_with_no_loop_has_no_watchdog_buffer_use_and_no_readback() {
+    let mut r = rig();
+    *r.script.borrow_mut() = Some(Ok((io(0xaa, vec![], vec![]), Some(io(0xbb, vec![bind(2, BindingKind::SgprData)], vec![])))));
+    assert_eq!(r.auto(&regs_with(0x10d0980000)), Verdict::Done);
+    let log = r.take();
+    assert!(!log.iter().any(|l| l.starts_with("fill ") || l.contains("Write")), "{log:?}");
+    let mut cx = Ctx { io: Io { arena: &r.arena, rec: &mut r.rec, holes: &mut r.holes }, images: &mut r.imgs, shaders: &r.store };
+    r.lane.frame_end(&mut cx);
+    assert!(r.holes.0.is_empty());
+}
+
+#[test]
+fn a_watchdog_binding_the_store_did_not_name_is_store_bindings_differ_and_a_readback_that_fails_is_a_hole() {
+    let mut r = rig();
+    *r.script.borrow_mut() = Some(Ok(looped(3)));
+    // The program names none (no watchdog row in its recipe).
+    assert_eq!(r.auto(&regs_with(0x10d0980000)), Verdict::Skip(refusal::STORE_BINDINGS_DIFFER));
+    // Named at another slot: the same refusal.
+    let mut p = (*program(vec![], true)).clone();
+    p.watchdogs = vec![(GfxStage::Pixel, 4)];
+    r.store = Store(Ok(Arc::new(p.clone())));
+    assert_eq!(r.auto(&regs_with(0x10d0980000)), Verdict::Skip(refusal::STORE_BINDINGS_DIFFER));
+    p.watchdogs = vec![(GfxStage::Pixel, 3)];
+    r.store = Store(Ok(Arc::new(p)));
+    assert_eq!(r.auto(&regs_with(0x10d0980000)), Verdict::Done);
+    // No read back possible (the fake's default): the frame names it.
+    let mut cx = Ctx { io: Io { arena: &r.arena, rec: &mut r.rec, holes: &mut r.holes }, images: &mut r.imgs, shaders: &r.store };
+    r.lane.frame_end(&mut cx);
+    assert_eq!(r.holes.0.last().map(|h| h.name.as_str()), Some("loop_watchdog_unread"));
+}
+
+/// A pixel stage that stores to one image (res 0, binding 3).
+fn storing(texture_word: u32) -> (StageIo, Option<StageIo>) {
+    let mut ps = io(0xbb, vec![bind(2, BindingKind::SgprData), bind(3, BindingKind::StorageImage(0))], vec![tsharp(texture_word)]);
+    ps.written = vec![true];
+    (io(0xaa, vec![], vec![]), Some(ps))
+}
+
+fn storing_rig(early_tests: bool) -> Rig {
+    let mut r = rig();
+    let mut p = (*program(vec![], true)).clone();
+    p.storage_images = vec![(GfxStage::Pixel, 0, 3)];
+    p.ps_early_tests = early_tests;
+    r.store = Store(Ok(Arc::new(p)));
+    *r.script.borrow_mut() = Some(Ok(storing(0x1234)));
+    r
+}
+
+#[test]
+fn a_pixel_stage_that_stores_to_an_image_binds_it_for_writing_and_the_store_hears_of_it() {
+    let mut r = storing_rig(true);
+    let mut regs = regs_with(0x10d0980000);
+    set(&mut regs, 0x2880C, 1 << 12);
+    set(&mut regs, 0x28800, 1);
+    assert_eq!(r.auto(&regs), Verdict::Done);
+    let log = r.take();
+    assert!(log.contains(&"texture 0x1234".to_string()), "{log:?}");
+    assert!(log.contains(&format!("use image {} Write", 0x1234)), "{log:?}");
+    assert!(log.iter().any(|l| l.starts_with("desc ") && l.contains("StorageImage { binding: 3, view: 0x1234 }")), "{log:?}");
+    assert!(r.imgs.writes.contains(&("written", 0x1234 << 8)), "{:?}", r.imgs.writes);
+}
+
+#[test]
+fn a_store_to_an_image_without_the_early_tests_needs_tests_that_cannot_reject() {
+    // No early tests built, none asked: depth and stencil tests off, or depth ALWAYS, can reject nothing.
+    for dctl in [0u32, 2 | (7 << 4)] {
+        let mut r = storing_rig(false);
+        let mut regs = regs_with(0x10d0980000);
+        set(&mut regs, 0x28800, dctl);
+        assert_eq!(r.auto(&regs), Verdict::Done, "dctl {dctl:#x}");
+    }
+    // A stencil test, a depth test that is not ALWAYS, depth bounds: refused by name, and the image is named refused.
+    for dctl in [1u32, 2 | (3 << 4), 8] {
+        let mut r = storing_rig(false);
+        let mut regs = regs_with(0x10d0980000);
+        set(&mut regs, 0x28800, dctl);
+        assert_eq!(r.auto(&regs), Verdict::Skip(refusal::PS_STORE_TEST_ORDER), "dctl {dctl:#x}");
+        assert!(r.imgs.writes.contains(&("refused", 0x1234 << 8)), "{:?}", r.imgs.writes);
+    }
+    // The draw's own DEPTH_BEFORE_SHADER must be what the stored stage was built with, either way.
+    let mut r = storing_rig(false);
+    let mut regs = regs_with(0x10d0980000);
+    set(&mut regs, 0x2880C, 1 << 12);
+    assert_eq!(r.auto(&regs), Verdict::Skip(refusal::PS_EARLY_TESTS_DIFFER));
+    let mut r = storing_rig(true);
+    assert_eq!(r.auto(&regs_with(0x10d0980000)), Verdict::Skip(refusal::PS_EARLY_TESTS_DIFFER));
+}
+
+#[test]
+fn a_storage_image_the_store_did_not_name_or_a_vertex_stage_one_or_a_read_only_one_is_refused() {
+    let mut r = storing_rig(true);
+    let mut p = (*program(vec![], true)).clone();
+    p.ps_early_tests = true;
+    r.store = Store(Ok(Arc::new(p)));
+    let mut regs = regs_with(0x10d0980000);
+    set(&mut regs, 0x2880C, 1 << 12);
+    assert_eq!(r.auto(&regs), Verdict::Skip(refusal::STORE_BINDINGS_DIFFER));
+    let mut r = storing_rig(true);
+    let (vs, mut ps) = storing(0x1234);
+    let mut ps = ps.take().unwrap();
+    ps.written = vec![false];
+    *r.script.borrow_mut() = Some(Ok((vs, Some(ps))));
+    assert_eq!(r.auto(&regs), Verdict::Skip(refusal::BINDING_MISMATCH));
+    let mut r = storing_rig(true);
+    let mut p = (*program(vec![], true)).clone();
+    p.storage_images = vec![(GfxStage::Vertex, 0, 1)];
+    r.store = Store(Ok(Arc::new(p)));
+    let mut vs = io(0xaa, vec![bind(1, BindingKind::StorageImage(0))], vec![tsharp(0x99)]);
+    vs.written = vec![true];
+    *r.script.borrow_mut() = Some(Ok((vs, Some(io(0xbb, vec![], vec![])))));
+    assert_eq!(r.auto(&regs), Verdict::Skip(refusal::STORAGE_IMAGE_VERTEX));
 }
 
 #[test]
@@ -592,10 +766,15 @@ fn an_arena_gap_names_the_hole_and_unbounded_buffers_refuse() {
     script_textured(&mut r, 0x1000, 0x20_0000);
     assert_eq!(r.auto(&regs_with(0x10d0980000)), Verdict::Skip(hole::ARENA_GAP));
     assert!(!r.lane.is_open());
-    // A V# with no range check.
+    // A global with no known extent.
     let vs = io(0xaa, vec![bind(1, BindingKind::Buffer(0))], vec![Resolved::Global(0x10_0100, None)]);
     *r.script.borrow_mut() = Some(Ok((vs, Some(io(0xbb, vec![], vec![])))));
     r.store = Store(Ok(program(vec![named(GfxStage::Vertex, 0, BindKind::Buffer)], true)));
+    assert_eq!(r.auto(&regs_with(0x10d0980000)), Verdict::Skip(refusal::BUFFER_UNBOUNDED_GLOBAL));
+    // A V# with no range check.
+    let v = Resolved::Buffer(Vsharp { base: 0x10_0100, stride: 4, num_records: 4, dst_sel: 0, format: 0, add_tid: false, oob_select: 2, raw: [0; 4] });
+    let vs = io(0xaa, vec![bind(1, BindingKind::Buffer(0))], vec![v]);
+    *r.script.borrow_mut() = Some(Ok((vs, Some(io(0xbb, vec![], vec![])))));
     assert_eq!(r.auto(&regs_with(0x10d0980000)), Verdict::Skip(refusal::BUFFER_UNBOUNDED));
 }
 

@@ -957,6 +957,36 @@ mod seam_consumer {
     }
 
     #[test]
+    fn a_store_miss_the_store_input_refused_is_named_by_that_refusal() {
+        struct Refusing(Store);
+        impl ComputeStore for Refusing {
+            fn compute(&self, id: &ComputeId) -> Result<CsProgram, &'static str> {
+                self.0.compute(id)
+            }
+        }
+        impl ShaderStore for Refusing {
+            fn graphics(&self, _key: &GraphicsKey) -> Result<Arc<GraphicsProgram>, &'static str> {
+                Err(hole::STORE_MISS)
+            }
+            fn compute_refusal(&self, packet: u64) -> Option<&'static str> {
+                (packet == BASE).then_some("wave_mode_unproven:per_lane")
+            }
+        }
+        let mut t = rig(vec![]);
+        t.store.0.clear();
+        let store = Refusing(std::mem::take(&mut t.store));
+        let mut cx = Ctx { io: Io { arena: &t.arena, rec: &mut t.rec, holes: &mut t.holes }, images: &mut t.images, shaders: &store };
+        let v = t.c.dispatch(&at(), &direct_packet([1, 1, 1], 0), hash_of(&READER), &regs_for(READER_AT, TABLE), &mut cx);
+        assert_eq!(v, Verdict::Skip("wave_mode_unproven:per_lane"));
+        assert_eq!(t.holes.0[0].to_string(), format!("hole wave_mode_unproven:per_lane {BASE:#x} q{} #{}", at().queue, at().seq));
+        // A packet the input did not refuse stays a plain miss.
+        let mut other = at();
+        other.packet += 4;
+        let mut cx = Ctx { io: Io { arena: &t.arena, rec: &mut t.rec, holes: &mut t.holes }, images: &mut t.images, shaders: &store };
+        assert_eq!(t.c.dispatch(&other, &direct_packet([1, 1, 1], 0), hash_of(&READER), &regs_for(READER_AT, TABLE), &mut cx), Verdict::Skip(refusal::STORE_MISS));
+    }
+
+    #[test]
     fn the_program_must_hash_to_the_name_the_walk_gave() {
         let mut t = rig(vec![]);
         let wrong = hash_of(&READER) ^ 1;

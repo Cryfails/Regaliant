@@ -33,6 +33,9 @@ pub fn default_folders(save: &Path) -> Option<(PathBuf, PathBuf)> {
 pub struct SavedStore {
     store: NativeStore,
     compute: ComputeIndex,
+    /// Why the store input refused each dispatch it could not make a shape for, by the dispatch packet's address
+    /// (`dispatch-refusals.txt` of the input folder; none for an input made before it existed).
+    refusals: BTreeMap<u64, &'static str>,
     found: Mutex<BTreeMap<(u64, Option<u64>), Result<Arc<GraphicsProgram>, &'static str>>>,
 }
 
@@ -42,7 +45,7 @@ fn kind_of(c: BindingClass) -> Option<BindKind> {
         BindingClass::Image => Some(BindKind::Image),
         BindingClass::Sampler => Some(BindKind::Sampler),
         // The draw lane refuses these by their own names (`compare_sampler_unsupported`, `binding_kind_unsupported`).
-        BindingClass::CompareSampler | BindingClass::Other => None,
+        BindingClass::CompareSampler | BindingClass::Watchdog | BindingClass::StorageImage | BindingClass::Other => None,
     }
 }
 
@@ -53,8 +56,41 @@ fn program_of(e: GraphicsEntry) -> Result<GraphicsProgram, &'static str> {
         .flat_map(|(stage, list)| list.iter().map(move |b: &StoredBinding| (stage, b)))
         .filter_map(|(stage, b)| kind_of(b.kind).map(|kind| (stage, CsBinding { res: b.res, kind, writes: b.written })))
         .collect();
+    let watchdogs = [(GfxStage::Vertex, &e.vertex), (GfxStage::Pixel, &e.pixel)]
+        .into_iter()
+        .flat_map(|(stage, list)| list.iter().filter(|b| b.kind == BindingClass::Watchdog).map(move |b| (stage, b.slot)))
+        .collect();
+    let storage_images = [(GfxStage::Vertex, &e.vertex), (GfxStage::Pixel, &e.pixel)]
+        .into_iter()
+        .flat_map(|(stage, list)| list.iter().filter(|b| b.kind == BindingClass::StorageImage).map(move |b| (stage, b.res, b.slot)))
+        .collect();
     let pixel = (o.shaders.fragment != ash::vk::ShaderEXT::null()).then_some(o.shaders.fragment);
-    Ok(GraphicsProgram { vertex: o.shaders.vertex, pixel, set_layout: o.set_layout, pipeline_layout: o.pipeline_layout, bindings, mrt: e.mrt })
+    Ok(GraphicsProgram { vertex: o.shaders.vertex, pixel, set_layout: o.set_layout, pipeline_layout: o.pipeline_layout, bindings, watchdogs, storage_images, ps_early_tests: e.ps_early_tests, mrt: e.mrt })
+}
+
+/// The file `storecap` writes next to the capture input's manifest: one `<packet address> <refusal name>` row for each
+/// dispatch it made no shape for.
+pub const DISPATCH_REFUSALS: &str = "dispatch-refusals.txt";
+
+/// Reads the file. A packet address named twice with different refusals is left out (the miss then stays `store_miss`).
+fn read_refusals(input: &Path) -> BTreeMap<u64, &'static str> {
+    let mut seen: BTreeMap<u64, Option<&'static str>> = BTreeMap::new();
+    let Ok(text) = std::fs::read_to_string(input.join(DISPATCH_REFUSALS)) else { return BTreeMap::new() };
+    for line in text.lines() {
+        let Some((addr, name)) = line.split_once(' ') else { continue };
+        let Some(addr) = addr.strip_prefix("0x").and_then(|a| u64::from_str_radix(a, 16).ok()) else { continue };
+        let name: &'static str = Box::leak(name.trim().to_string().into_boxed_str());
+        let entry = seen.entry(addr).or_insert(Some(name));
+        if *entry != Some(name) {
+            *entry = None;
+        }
+    }
+    seen.into_iter().filter_map(|(a, n)| n.map(|n| (a, n))).collect()
+}
+
+#[cfg(test)]
+pub(super) fn read_refusals_for_test(input: &Path) -> BTreeMap<u64, &'static str> {
+    read_refusals(input)
 }
 
 impl SavedStore {
@@ -65,7 +101,8 @@ impl SavedStore {
         let store = NativeStore::load(c).ok_or("the native store did not load (the shader-object device is not up)")?;
         let (compute, report) = startup::load_saved_compute(c)?;
         println!("native store: {} compute programs loaded, {} failed to load", report.loaded, report.failed.len());
-        Ok(SavedStore { store, compute, found: Mutex::new(BTreeMap::new()) })
+        let refusals = read_refusals(input);
+        Ok(SavedStore { store, compute, refusals, found: Mutex::new(BTreeMap::new()) })
     }
 }
 
@@ -94,6 +131,10 @@ impl ComputeStore for Arc<SavedStore> {
 }
 
 impl ShaderStore for Arc<SavedStore> {
+    fn compute_refusal(&self, packet: u64) -> Option<&'static str> {
+        (**self).compute_refusal(packet)
+    }
+
     fn graphics(&self, key: &GraphicsKey) -> Result<Arc<GraphicsProgram>, &'static str> {
         (**self).graphics(key)
     }
@@ -104,6 +145,10 @@ impl ShaderStore for Arc<SavedStore> {
 }
 
 impl ShaderStore for SavedStore {
+    fn compute_refusal(&self, packet: u64) -> Option<&'static str> {
+        self.refusals.get(&packet).copied()
+    }
+
     fn headerless_compute(&self) -> Vec<u64> {
         self.compute.from_registers()
     }

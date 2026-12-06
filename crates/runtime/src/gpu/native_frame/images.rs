@@ -1811,8 +1811,9 @@ impl NativeImages {
             let desc = target_desc(&t, depth);
             let layout = NativeLayout::for_game(&desc);
             // A colour target with DCC whose old-core image the save holds whole: the native image is plain and takes
-            // the saved values; no DCC byte is decoded. Else the DCC start hole stays.
-            let dcc_saved = t.compressed && !depth && layout.is_ok() && saved_whole(io.arena, made, true, t.base, t.format, t.width, t.height, t.layers, 1, 1).is_some();
+            // the saved values; no DCC byte is decoded. Else the DCC start hole stays. A recorded one-byte fill over its
+            // memory keeps the hole too: the fill wrote the data bytes, not the DCC keys, so neither it nor the save is proven.
+            let dcc_saved = t.compressed && !depth && layout.as_ref().is_ok_and(|l| self.fill_over(t.base, t.base + l.slice_size * t.layers as u64).is_none()) && saved_whole(io.arena, made, true, t.base, t.format, t.width, t.height, t.layers, 1, 1).is_some();
             let plan = Plan {
                 base: t.base,
                 format: t.format,
@@ -1998,7 +1999,8 @@ impl NativeImages {
             }
         } else {
             // A DCC texture whose old-core image the save holds whole: the native image is plain and takes the saved values.
-            let dcc_saved = s.dcc && s.layout.is_ok() && saved_whole(io.arena, Made::Texture, false, t.base, s.format, t.width, t.height, s.layers, s.depth, s.levels).is_some();
+            // A recorded one-byte fill over its memory keeps the DCC hole (the fill wrote the data bytes, not the DCC keys).
+            let dcc_saved = s.dcc && s.layout.as_ref().is_ok_and(|l| self.fill_over(t.base, t.base + l.slice_size * s.layers as u64).is_none()) && saved_whole(io.arena, Made::Texture, false, t.base, s.format, t.width, t.height, s.layers, s.depth, s.levels).is_some();
             let plan = Plan {
                 base: t.base,
                 format: s.format,

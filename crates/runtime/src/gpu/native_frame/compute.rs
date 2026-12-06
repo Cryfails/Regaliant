@@ -162,6 +162,23 @@ pub fn program_extent(code: &[u32]) -> Result<usize, &'static str> {
     Ok(words.min(code.len()))
 }
 
+/// The longest prefix of `[addr, addr + len)` the arena reads (a multiple of 4 bytes), or None when not even 4 bytes
+/// read. A read that works makes every shorter one work, so the length is found by halving.
+fn read_prefix(arena: &dyn Arena, addr: u64, len: u64) -> Option<Vec<u8>> {
+    let (mut ok, mut bad) = (0u64, len / 4);
+    let mut best = Vec::new();
+    while bad - ok > 1 {
+        let mid = (ok + bad) / 2;
+        let mut bytes = vec![0u8; 4 * mid as usize];
+        if arena.read(GuestRange { base: addr, len: 4 * mid }, &mut bytes).is_ok() {
+            (ok, best) = (mid, bytes);
+        } else {
+            bad = mid;
+        }
+    }
+    (ok > 0).then_some(best)
+}
+
 /// The program address the compute registers name: COMPUTE_PGM_LO << 8 | (HI & 0xFF) << 40.
 pub fn program_address(regs: &Regs) -> u64 {
     let lo = regs.get(Space::Sh, REG_PGM_LO) as u64;
@@ -1059,11 +1076,19 @@ impl SeamCompute {
 
     fn analyse(arena: &dyn Arena, program: u64, addr: u64, user_sgprs: u32) -> Facts {
         let mut read_any = false;
+        // The longest read tried so far, in bytes.
+        let mut tried = 0u64;
         for len in CODE_READS {
             let mut bytes = vec![0u8; len as usize];
             if arena.read(GuestRange { base: addr, len }, &mut bytes).is_err() {
-                continue;
+                // A program that ends near the end of what the save holds (or of what a shader wrote): the longest
+                // prefix that reads, when it is longer than the read before.
+                match read_prefix(arena, addr, len) {
+                    Some(b) if b.len() as u64 > tried => bytes = b,
+                    _ => continue,
+                }
             }
+            tried = bytes.len() as u64;
             read_any = true;
             let words: Vec<u32> = bytes.chunks_exact(4).map(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]])).collect();
             let Ok(n) = program_extent(&words) else { continue };
@@ -1461,7 +1486,7 @@ impl SeamCompute {
                 Store::Buffer(r) => cx.unrun.note(r),
                 Store::Image(w) => {
                     cx.images.refused_write(Tsharp::decode(&w).base);
-                    match super::images::texture_bytes(&w) {
+                    match super::images::texture_write_bytes(&w) {
                         Ok(r) => cx.unrun.note_image(r),
                         Err(why) => {
                             unknown.get_or_insert(why);

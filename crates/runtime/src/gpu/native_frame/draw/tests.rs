@@ -370,6 +370,7 @@ fn io(code_hash: u64, bindings: Vec<tr::Binding>, resources: Vec<Resolved>) -> S
         resources,
         written: vec![false; n],
         read: Vec::new(),
+        reads: Vec::new(),
         sgpr_data: vec![0; 64],
         res_info: 32,
         sgpr_pc: None,
@@ -1303,6 +1304,39 @@ fn a_vertex_buffer_read_after_a_skipped_writer_of_its_range_is_refused() {
     r.store = Store(Ok(program(named, true)));
     r.unrun.note(GuestRange { base: 0x10_0100, len: 0x40 });
     assert_eq!(r.auto(&regs_with(0x10d0980000)), Verdict::Done);
+}
+
+#[test]
+fn the_memory_a_stage_was_prepared_from_is_checked_against_the_ranges_skipped_writers_noted() {
+    // The stage read its descriptor words at 0x10_0200..0x10_0210 and a constant at 0x10_0300..0x10_0304 (not the buffer
+    // it binds, which sits at 0x10_0100..0x10_0140).
+    let go = |stage: usize, note: Option<GuestRange>| {
+        let mut r = indexed_rig();
+        let (mut vs, mut ps, named) = textured(0x1000, 0x10_0100);
+        let reads = vec![(0x10_0200u64, 16u64), (0x10_0300, 4)];
+        if stage == 0 {
+            vs.reads = reads;
+        } else if let Some(p) = ps.as_mut() {
+            p.reads = reads;
+        }
+        *r.script.borrow_mut() = Some(Ok((vs, ps)));
+        r.store = Store(Ok(program(named, true)));
+        if let Some(n) = note {
+            r.unrun.note(n);
+        }
+        r.auto(&regs_with(0x10d0980000))
+    };
+    for stage in [0, 1] {
+        assert_eq!(go(stage, None), Verdict::Done);
+        // Where it must change nothing: ranges beside the words, by one byte either side.
+        for far in [GuestRange { base: 0x10_0210, len: 0x40 }, GuestRange { base: 0x10_01F0, len: 0x10 }, GuestRange { base: 0x10_0304, len: 4 }] {
+            assert_eq!(go(stage, Some(far)), Verdict::Done, "{far:?}");
+        }
+        // Where it must change: one byte of the descriptor words, one byte of the constant.
+        for near in [GuestRange { base: 0x10_020F, len: 1 }, GuestRange { base: 0x10_01F0, len: 0x11 }, GuestRange { base: 0x10_0303, len: 4 }] {
+            assert_eq!(go(stage, Some(near)), Verdict::Skip(refusal::UNRUN_WRITER_READ), "stage {stage} {near:?}");
+        }
+    }
 }
 
 #[test]

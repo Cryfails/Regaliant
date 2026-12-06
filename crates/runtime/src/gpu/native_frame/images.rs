@@ -61,6 +61,10 @@ pub mod name {
     pub const TEXTURE_TYPE: &str = "texture_type_unmapped";
     /// A 3D volume: its slice layout is not modelled.
     pub const TEXTURE_3D: &str = "texture_3d_unmodeled";
+    /// A 3D T# whose swizzle mode is not the one the extent is sized for (64 KiB S, mode 9).
+    pub const TEXTURE_3D_MODE: &str = "texture_3d_mode_unmodeled";
+    /// A 3D T# of more than one level (the chain's layout is not sized), or whose element is not 1 to 16 bytes plain.
+    pub const TEXTURE_3D_MIPS: &str = "texture_3d_mips_unmodeled";
     /// The T# format has no Vulkan format here.
     pub const TEXTURE_FORMAT: &str = "texture_format_unmapped";
     /// A swizzle selector the view cannot express (not 0, 1, 4 to 7).
@@ -203,6 +207,12 @@ pub fn texture_spec(words: &[u32; 8]) -> Result<TextureSpec, &'static str> {
 /// [`texture_spec`]; `lax` skips the unread-bits check (the sheet tool only: it shows textures the strict store
 /// refuses, and lists the bits it ignored).
 pub fn texture_spec_with(words: &[u32; 8], lax: bool) -> Result<TextureSpec, &'static str> {
+    texture_spec_levels(words, lax, false)
+}
+
+/// [`texture_spec_with`]. `all_levels`: the mip range is not read; the resource is taken to hold every level its size
+/// allows (an upper bound of its memory, for the extent of a write whose T# names a range the decode does not map).
+fn texture_spec_levels(words: &[u32; 8], lax: bool, all_levels: bool) -> Result<TextureSpec, &'static str> {
     if !lax && unread_field(words).is_some() {
         return Err(name::TEXTURE_WORDS);
     }
@@ -228,9 +238,9 @@ pub fn texture_spec_with(words: &[u32; 8], lax: bool) -> Result<TextureSpec, &'s
     let format = old::vk_format(t.format).filter(|f| old::texel_bytes(*f) != 0).ok_or(name::TEXTURE_FORMAT)?;
     let swizzle = swizzle_of(t.dst_sel).ok_or(name::TEXTURE_DST_SEL)?;
     // The resource's mip count (T# MAX_MIP) when it is set, else the view's last level.
-    let levels = if t.max_mip > 0 { t.max_mip + 1 } else { (t.last_level + 1).max(1) };
     let longest = t.width.max(t.height);
-    if t.last_level < t.base_level || t.last_level >= levels || levels > 32 - longest.leading_zeros() {
+    let levels = if all_levels { 32 - longest.leading_zeros() } else if t.max_mip > 0 { t.max_mip + 1 } else { (t.last_level + 1).max(1) };
+    if !all_levels && (t.last_level < t.base_level || t.last_level >= levels || levels > 32 - longest.leading_zeros()) {
         return Err(name::TEXTURE_MIPS);
     }
     let layers = match dim {
@@ -243,7 +253,7 @@ pub fn texture_spec_with(words: &[u32; 8], lax: bool) -> Result<TextureSpec, &'s
     };
     let desc = SurfaceDesc { sw_mode: t.sw_mode, format: t.format, width: t.width, height: t.height, levels, slices: layers, linear_pitch: None };
     let layout = NativeLayout::for_game(&desc);
-    Ok(TextureSpec { t, format, dim, levels, layers, base_level: t.base_level, view_levels: t.last_level - t.base_level + 1, base_layer, view_layers, swizzle, layout, dcc: words[6] & DCC_ENABLE != 0, desc })
+    Ok(TextureSpec { t, format, dim, levels, layers, base_level: t.base_level, view_levels: t.last_level.saturating_sub(t.base_level) + 1, base_layer, view_layers, swizzle, layout, dcc: words[6] & DCC_ENABLE != 0, desc })
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -386,8 +396,64 @@ pub fn stencil_bytes(t: &TargetSpec, sinfo: u32, base: u64) -> Result<super::com
 /// The guest memory a T# covers (every slice of its mip chain), or the name of why its extent is not known (the T#
 /// or its layout is not modelled). The decode is the lax one: it only needs the geometry fields.
 pub fn texture_bytes(words: &[u32; 8]) -> Result<super::compute::GuestRange, &'static str> {
+    if Tsharp::decode(words).ty == 10 {
+        return texture_3d_bytes(words);
+    }
     let s = texture_spec_with(words, true)?;
     Ok(super::compute::GuestRange { base: s.t.base, len: extent_bytes(&s.desc)? })
+}
+
+/// The memory a shader store through this T# may write, for a command that was not recorded: [`texture_bytes`], and
+/// where the T#'s mip range is not mapped (`texture_mip_range_unmapped`: the view's levels reach past the resource's
+/// count as the T# names it) the memory of the whole chain the T#'s size allows. Every level of a resource lies in it,
+/// whatever the range means, so it only ever bounds more than the exact extent would; a layout that cannot size that
+/// chain refuses by its own name as before.
+pub fn texture_write_bytes(words: &[u32; 8]) -> Result<super::compute::GuestRange, &'static str> {
+    match texture_bytes(words) {
+        Err(name::TEXTURE_MIPS) => {
+            let s = texture_spec_levels(words, true, true)?;
+            Ok(super::compute::GuestRange { base: s.t.base, len: extent_bytes(&s.desc)? })
+        }
+        other => other,
+    }
+}
+
+/// A 3D volume's memory (single level, thick standard swizzle), from AMD's address library
+/// (`Lib::ComputeThickBlockDimension`, `Gfx10Lib::ComputeSurfaceInfoMacroTiled`): the block is `Block1K_3d[element]`
+/// grown evenly over width, height and depth (the odd bit to depth first, then height); the pitch and height round up
+/// to the block, the depth to the block's slices, and the surface is pitch x height x slices elements. Any other mode,
+/// more than one level, or an element that is not 1 to 16 plain bytes is refused by name.
+fn texture_3d_bytes(words: &[u32; 8]) -> Result<super::compute::GuestRange, &'static str> {
+    let t = Tsharp::decode(words);
+    if t.min_lod != 0 {
+        return Err(name::TEXTURE_MIN_LOD);
+    }
+    if t.base == 0 {
+        return Err(name::TEXTURE_BASE);
+    }
+    // 64 KiB S (9): the thick standard mode of the 64 KiB block (the one the game's volumes are in); the 4 KiB, the
+    // transposed and the XOR variants have the same sizing rule but are not covered here.
+    let block_log2 = match t.sw_mode {
+        9 => 16,
+        _ => return Err(name::TEXTURE_3D_MODE),
+    };
+    // One level: the same rule the 2D decode reads the level count by (T# MAX_MIP, else the last level).
+    let levels = if t.max_mip > 0 { t.max_mip + 1 } else { t.last_level + 1 };
+    if levels != 1 || t.base_level != 0 {
+        return Err(name::TEXTURE_3D_MIPS);
+    }
+    let (elem_log2, block) = super::detile::format_elem(t.format).map_err(|r| r.name())?;
+    if block {
+        return Err(name::TEXTURE_3D_MIPS);
+    }
+    const BLOCK_1K_3D: [(u32, u32, u32); 5] = [(16, 8, 8), (8, 8, 8), (8, 8, 4), (8, 4, 4), (4, 4, 4)];
+    let (w0, h0, d0) = BLOCK_1K_3D[elem_log2 as usize];
+    let in_1k = block_log2 - 10;
+    let (avg, rest) = (in_1k / 3, in_1k % 3);
+    let (bw, bh, bd) = (w0 << avg, h0 << (avg + rest / 2), d0 << (avg + u32::from(rest != 0)));
+    let (pitch, height, slices) = (u64::from(t.width.next_multiple_of(bw)), u64::from(t.height.next_multiple_of(bh)), u64::from(t.depth.next_multiple_of(bd)));
+    let len = pitch.checked_mul(height).and_then(|v| v.checked_mul(slices)).and_then(|v| v.checked_mul(1 << elem_log2)).ok_or("extent_overflow")?;
+    Ok(super::compute::GuestRange { base: t.base, len })
 }
 
 // ---------------------------------------------------------------------------------------------

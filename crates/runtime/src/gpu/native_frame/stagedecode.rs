@@ -9,7 +9,7 @@
 //! name (`stage_prepare_failed`, detail `ps_input_offset`), never read as a guess.
 
 use super::compute::{self, AgcRegistry, GuestRange, Lookup, ProgramRegistry, content_hash, program_extent, refusal as cs_refusal};
-use super::draw::{Instance, StageIo, StageMem, StagePair, Stages, code_changed, instance_of_header, refusal};
+use super::draw::{CodeStore, Instance, StageIo, StageMem, StagePair, Stages, code_changed, instance_of_header, refusal};
 use super::guest::{Guest, Why};
 use super::issue::seam::{Arena, BufRef, Unrun};
 use super::regs::Regs;
@@ -572,6 +572,10 @@ pub struct NativeStages {
     log: RefCell<Vec<(u64, u64)>>,
     /// The unrun book a draw's reads are not asked (`Guest::log`); the lane checks the logged ranges itself.
     none: Unrun,
+    /// `--run-all`: a word the save does not prove is read as the arena holds it (the lane names the taint from the ranges
+    /// `reads` lists, `Guest::lax`); the scratch is where the guest notes them.
+    run_all: bool,
+    lax_scratch: RefCell<Vec<(u64, &'static str)>>,
     /// The detail of the last refusal.
     pub last_error: Option<&'static str>,
 }
@@ -604,6 +608,8 @@ impl NativeStages {
             memo: HashMap::new(),
             log: RefCell::new(Vec::new()),
             none: Unrun::default(),
+            run_all: false,
+            lax_scratch: RefCell::new(Vec::new()),
             last_error: None,
         }
     }
@@ -846,7 +852,7 @@ impl NativeStages {
         let tried = Tried::new(mem.arena);
         self.log.borrow_mut().clear();
         let out = (|| -> Result<Arc<Facts>, Refuse> {
-            let guest = Guest { arena: &tried, stale: &Default::default(), unrun: Some(&self.none), blanket: false, log: Some(&self.log), sub: mem.sub };
+            let guest = Guest { arena: &tried, stale: &Default::default(), unrun: Some(&self.none), blanket: false, log: Some(&self.log), sub: mem.sub, lax: self.run_all.then_some(&self.lax_scratch) };
             let (spec_resources, resources) = self.resolve(&guest, planned, user, addr)?;
             let sgpr = Self::sgpr_block(&guest, &planned.plan, user, addr);
             let reads = std::mem::take(&mut *self.log.borrow_mut());
@@ -1060,6 +1066,41 @@ impl Stages for NativeStages {
 
     fn last_refusal(&self) -> Option<&'static str> {
         self.last_error
+    }
+
+    fn set_run_all(&mut self, on: bool) {
+        self.run_all = on;
+    }
+
+    fn code_only(&mut self, regs: &Regs, mem: &StageMem<'_>) -> Result<Vec<CodeStore>, &'static str> {
+        let vs_addr = program_addr(sh(regs, ES_PGM_LO), sh(regs, ES_PGM_HI));
+        let ps_addr = program_addr(sh(regs, PS_PGM_LO), sh(regs, PS_PGM_HI));
+        // The vertex stage's user data and counts as `vertex_spec` and `pixel_spec` take them.
+        let mut stages = vec![(vs_addr, user_count(sh(regs, GS_RSRC2)), NGG_USER_BASE, GS_USER_DATA)];
+        if ps_addr != 0 {
+            stages.push((ps_addr, user_count(sh(regs, PS_RSRC2)), 0, PS_USER_DATA));
+        }
+        let mut stores = Vec::new();
+        for (addr, user_sgprs, user_base, user_data) in stages {
+            let code = self.program(mem, addr).map_err(|r| r.detail)?;
+            // Code that jumps or calls through a register, or branches out of what was read, runs code not read here:
+            // what that code writes is not known.
+            if !closed_prefix(&code.insts) {
+                return Err("stage_code_leaves");
+            }
+            if let Some(why) = rdna::analysis::unbounded_store(&code.insts) {
+                return Err(why);
+            }
+            if !rdna::analysis::has_store(&code.insts) {
+                continue;
+            }
+            let planned = self.plan(&code, user_sgprs, user_base).map_err(|r| r.detail)?;
+            let user: [u32; 32] = std::array::from_fn(|i| sh(regs, user_data + i as u32));
+            for res in planned.plan.resources.iter().filter(|r| r.written) {
+                stores.push(CodeStore { kind: res.kind, dwords: res.dwords.clone(), user, code_base: addr });
+            }
+        }
+        Ok(stores)
     }
 
     fn begin_frame(&mut self) {

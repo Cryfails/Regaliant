@@ -56,6 +56,10 @@ pub(super) struct Guest<'a> {
     /// The save tool's number of the submission the dispatch is in (`Arena::submission`), for the page versions the save
     /// holds of a page the CPU rewrote between reads. None: the save gives no numbering.
     pub(super) sub: Option<u32>,
+    /// `--run-all`: a word a skipped command may have written, or the save does not prove, is read from the arena as it
+    /// stands and noted here (address, the name it would have been refused by) instead of being refused. A word a
+    /// shader of the frame wrote is still not read (`desc_gpu_written_load`): the device resolves it.
+    pub(super) lax: Option<&'a std::cell::RefCell<Vec<(u64, &'static str)>>>,
 }
 
 /// A 32-bit value as the CPU knows it, or the chain of pointers the device follows to it from the first word a shader wrote.
@@ -172,7 +176,10 @@ impl Guest<'_> {
         if self.log.is_none() {
             // A word a skipped command may have written is not the save's.
             if self.unrun.is_some_and(|u| if self.blanket { u.covers(r) } else { u.covers_known(r) }) {
-                return Err(Why::at(refusal::UNRUN_WRITER_READ, addr));
+                match self.lax {
+                    Some(l) => l.borrow_mut().push((addr, refusal::UNRUN_WRITER_READ)),
+                    None => return Err(Why::at(refusal::UNRUN_WRITER_READ, addr)),
+                }
             }
         }
         let mut version = None;
@@ -184,7 +191,10 @@ impl Guest<'_> {
                 version = self.sub.and_then(|s| self.arena.cpu_word(s, addr));
             }
             if version.is_none() {
-                return Err(Why::named(refusal::DESC_NOT_PROVEN, kind, addr));
+                match self.lax {
+                    Some(l) => l.borrow_mut().push((addr, super::draw::save_kind_name(kind))),
+                    None => return Err(Why::named(refusal::DESC_NOT_PROVEN, kind, addr)),
+                }
             }
         }
         let value = match version {

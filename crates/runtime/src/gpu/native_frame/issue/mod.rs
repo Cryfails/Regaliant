@@ -13,8 +13,10 @@
 
 pub mod arena;
 pub mod barrier;
+pub mod report;
 pub mod sched;
 pub mod seam;
+pub mod taint;
 
 use super::compute::{At, ComputeId, ComputeStore, CsProgram, DispatchPacket, NoComputeStore, Verdict};
 use super::file_host::{Display, FileHost, HOLE_REGS_NOT_SAVED};
@@ -118,6 +120,15 @@ pub struct IssueRun {
     pub holes_png: Option<Vec<u8>>,
     /// One line for the replay's text.
     pub summary: String,
+    /// What the commands did: ran clean, ran tainted (`--run-all`), refused by name.
+    pub draws: sched::Tally,
+    pub dispatches: sched::Tally,
+    /// The pixels of the display buffer that depend on tainted or refused work (1 each, row after row); None: no display.
+    pub taint_map: Option<Vec<u8>>,
+    /// The display buffer's surface was written by recorded work (else the picture is the hole pattern).
+    pub display_written: bool,
+    /// The files `--dump-image` wrote for the frame (none without it).
+    pub dumped: Vec<std::path::PathBuf>,
 }
 
 /// Counts of the hole names, in name order.
@@ -131,7 +142,7 @@ pub fn hole_counts(holes: &[Hole]) -> BTreeMap<&str, usize> {
 
 /// The final copy: the display buffer's surface from the image store, read back and converted by the display format
 /// word; else, or when the transfer is not proven, the hole pattern (read back the same way) and the named hole.
-fn final_copy(w: &mut World, d: Display) -> Result<Vec<u8>, String> {
+fn final_copy(w: &mut World, d: Display) -> Result<(Vec<u8>, bool), String> {
     let all = Area { surface: d.address, x: 0, y: 0, w: d.width, h: d.height };
     let named = |w: &mut World, name: &str| {
         let mut h = Hole::new(name, d.address);
@@ -144,7 +155,7 @@ fn final_copy(w: &mut World, d: Display) -> Result<Vec<u8>, String> {
         let fits = (s.extent.width, s.extent.height, s.extent.depth) == (d.width, d.height, 1);
         if let (Some(l), true, true) = (layout, fits, offscreen::transfer_proven(d.format)) {
             let raw = w.rec.read_image(s.image, s.aspect, s.extent, bytes).map_err(|e| format!("display read back: {e}"))?;
-            return Ok(offscreen::display_rgba8(l, &raw, d.width, d.height));
+            return Ok((offscreen::display_rgba8(l, &raw, d.width, d.height), true));
         }
         // A surface written, but its format or size is not the display's, or the format word does not prove the transfer.
         named(w, hole::DISPLAY_TRANSFER);
@@ -154,7 +165,7 @@ fn final_copy(w: &mut World, d: Display) -> Result<Vec<u8>, String> {
     }
     let layout = DisplayLayout::A2B10G10R10;
     let raw = offscreen::pattern_picture(&mut w.rec, d.width, d.height, layout)?;
-    Ok(offscreen::display_rgba8(layout, &raw, d.width, d.height))
+    Ok((offscreen::display_rgba8(layout, &raw, d.width, d.height), false))
 }
 
 /// Issues frame `frame` of the save on the device: the arena, the walk over every queue, the final copy. The holes
@@ -185,6 +196,10 @@ pub struct Session {
     dirty: arena::RangeSet,
     /// The last frame had any hole.
     incomplete: bool,
+    /// `--run-all`: every command that can run does, and input data nothing proved taints it instead of refusing it.
+    run_all: bool,
+    /// `--dump-image` (the replay's test side): the images dumped after each frame's final submit.
+    dump: Option<super::dump::DumpPlan>,
 }
 
 impl Session {
@@ -193,7 +208,17 @@ impl Session {
     pub fn new(host: &Arc<FileHost>, frames: &[usize], consumers: Consumers) -> Result<Session, String> {
         let arena = GpuArena::build_run(host, frames)?;
         let rec = VkRecorder::new(arena.buffers(), arena.written.clone())?;
-        Ok(Session { parts: Some(Parts { consumers, rec, arena }), frames: frames.to_vec(), done: 0, dirty: arena::RangeSet::default(), incomplete: false })
+        Ok(Session { parts: Some(Parts { consumers, rec, arena }), frames: frames.to_vec(), done: 0, dirty: arena::RangeSet::default(), incomplete: false, run_all: false, dump: None })
+    }
+
+    /// `--run-all` (the replay's test side): see `taint.rs`. Set before the first frame.
+    pub fn set_run_all(&mut self, on: bool) {
+        self.run_all = on;
+    }
+
+    /// `--dump-image` (the replay's test side): see `dump.rs`. Set before the first frame.
+    pub fn set_dump(&mut self, plan: super::dump::DumpPlan) {
+        self.dump = Some(plan);
     }
 
     /// The guest ranges the last frame's recorded work wrote (the device bytes there are not the save's).
@@ -232,6 +257,7 @@ impl Session {
         arena.set_submissions(arena::submission_map(&records));
         let plan = plan_queues(&records);
         let mut world = World::new(arena, rec, consumers);
+        world.unrun.run_all = self.run_all;
         if seeds.is_none() {
             world.holes.0.push(Hole::new(HOLE_REGS_NOT_SAVED, 0));
         }
@@ -242,23 +268,35 @@ impl Session {
         let ends = walk(&sh, &plan, seeds.as_deref().unwrap_or(&[]));
         let display = save.meta.display[frame];
         let mut picture = None;
+        let mut display_written = false;
         {
             let mut w = sh.world();
             w.flush_pending();
             w.close_draw();
             if let Some(d) = display {
-                picture = Some(final_copy(&mut w, d)?);
+                let (rgba, real) = final_copy(&mut w, d)?;
+                picture = Some(rgba);
+                display_written = real;
             }
             w.with_ctx(|cx, _, dispatch| dispatch.frame_end(cx));
             // Everything recorded is on the card before the arena goes.
             w.rec.submit_wait().map_err(|e| format!("final submit: {e}"))?;
             w.holes_after_fence();
         }
-        let (holes, draws, dispatches, submits, barriers, carry, unrun, fills) = {
+        let (holes, also, draws, dispatches, submits, barriers, carry, unrun, fills, tainted_at) = {
             let w = sh.world();
-            (w.holes.0.clone(), w.draws.clone(), w.dispatches.clone(), w.rec.submits, w.rec.buffer_barriers(), w.images.carry_note(), w.unrun.clone(), w.images.fill_notes())
+            (w.holes.0.clone(), w.holes.1.clone(), w.draws.clone(), w.dispatches.clone(), w.rec.submits, w.rec.buffer_barriers(), w.images.carry_note(), w.unrun.clone(), w.images.fill_notes(), w.tainted_at.clone())
         };
         let ms = t0.elapsed().as_secs_f64() * 1e3;
+        // The frame's work is complete on the card (the final submit waited on its fence): the replay's image dump.
+        let dumped = match &self.dump {
+            Some(plan) => {
+                let mut w = sh.world();
+                let w = &mut *w;
+                super::dump::run(plan, frame, display, &*w.images, &mut w.rec, &w.unrun).map_err(|e| format!("frame {frame}: image dump: {e}"))?
+            }
+            None => Vec::new(),
+        };
         // The consumers, the recorder and the arena go on to the next frame.
         let (consumers, mut rec, arena) = Shared::into_world(sh)?.into_parts();
         // What the device work wrote, and what the walk mirrored into the process's mapped copy.
@@ -293,20 +331,43 @@ impl Session {
         if let Some(note) = super::bindless::note() {
             let _ = writeln!(txt, "# {note}");
         }
+        if self.run_all {
+            let _ = writeln!(txt, "# run-all: draws ran clean {}, ran tainted {}, refused {}; dispatches ran clean {}, ran tainted {}, refused {}", draws.done, draws.tainted, draws.refused(), dispatches.done, dispatches.tainted, dispatches.refused());
+        }
         let why: Vec<String> = unrun.why.iter().map(|(n, c)| format!("{n} {c}")).collect();
         let _ = writeln!(txt, "# unrun: {} commands with unknown ranges ({}; the first: {}); noted buffer ranges {}, image ranges {}", unrun.unknown, why.join(", "), unrun.first.unwrap_or("-"), unrun.ranges.len(), unrun.images.len());
         let _ = writeln!(txt, "# recorder: {submits} submits, {barriers} buffer barriers; whole issue {ms:.0} ms");
+        let _ = writeln!(txt, "{}", report::SURVEY_LIMITS);
         let _ = writeln!(txt, "holes {}", holes.len());
-        for h in &holes {
-            let _ = writeln!(txt, "{h}");
+        let mut also_of = also.iter().peekable();
+        for (i, h) in holes.iter().enumerate() {
+            match also_of.next_if(|(at, _)| *at == i) {
+                Some((_, r)) => {
+                    let _ = writeln!(txt, "{h}{} also: {}", r.first_text(), r.text());
+                }
+                None => {
+                    let _ = writeln!(txt, "{h}");
+                }
+            }
         }
         let _ = writeln!(txt, "hole_names {}", counts.iter().map(|(n, c)| format!("{n}={c}")).collect::<Vec<_>>().join(" "));
+        txt.push_str(&report::tables(&holes, &also));
+        if self.run_all {
+            let _ = writeln!(txt, "tainted {}", tainted_at.len());
+            for (at, dispatch) in &tainted_at {
+                let reasons: Vec<String> = unrun.taint.cmds.get(&at.seq).map(|v| v.iter().map(|r| r.text()).collect()).unwrap_or_default();
+                let _ = writeln!(txt, "taint {} {:#x} q{} #{} {}", if *dispatch { "dispatch" } else { "draw" }, at.packet, at.queue, at.seq, reasons.join("; "));
+            }
+            txt.push_str(&taint::tables(&unrun.taint));
+        }
         let areas: Vec<Area> = holes.iter().filter_map(|h| h.area).collect();
         let holes_png = display.map(|d| crate::gpu::png::encode(d.width, d.height, &offscreen::holes_picture(d.width, d.height, d.address, &areas)));
         let native_png = display.zip(picture).map(|(d, rgba)| crate::gpu::png::encode(d.width, d.height, &rgba));
         crate::info!("NFRAME SUBMITS_PER_FRAME frame={frame} vk_submits={} submits_per_frame={}", submits - submits_before, submits - submits_before);
         let summary = format!("native issue: {} holes ({}), {} draws and {} dispatches", holes.len(), counts.iter().map(|(n, c)| format!("{n} {c}")).collect::<Vec<_>>().join(", "), draws.total(), dispatches.total());
-        Ok(IssueRun { holes, holes_txt: txt, native_png, holes_png, summary })
+        // The display pixels that depend on tainted or refused work: a buffer no recorded command wrote is all of them.
+        let taint_map = display.map(|d| if display_written { unrun.taint.map(d.address, d.width, d.height) } else { vec![1u8; d.width as usize * d.height as usize] });
+        Ok(IssueRun { holes, holes_txt: txt, native_png, holes_png, summary, draws, dispatches, taint_map, display_written, dumped })
     }
 }
 

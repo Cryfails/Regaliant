@@ -14,7 +14,7 @@
 
 use super::arena::{GpuArena, LiveTable, Written};
 use super::barrier::VkRecorder;
-use super::seam::{Arena, BufRef, Ctx, DispatchConsumer, DrawConsumer, Hole, HoleSink, ImageStore, Io, Recorder, ShaderStore, Unrun, hole};
+use super::seam::{Arena, BufRef, Ctx, DispatchConsumer, DrawConsumer, Hole, HoleSink, ImageStore, Io, Reasons, Recorder, ShaderStore, Unrun, hole};
 use crate::gpu::native_frame::compute::{At, ComputeBook, DispatchPacket, DispatchSink, GuestRange, Lookup, ProgramRegistry, Verdict};
 use crate::gpu::native_frame::effects::{FlipInfo, Host, LabelBook, Words};
 use crate::gpu::native_frame::file_host::FileHost;
@@ -161,7 +161,10 @@ impl Baton {
 /// What the consumers did, by verdict.
 #[derive(Default, Debug, Clone, PartialEq, Eq)]
 pub struct Tally {
+    /// Commands that ran with every input proven.
     pub done: u64,
+    /// Commands that ran on data nothing proved (`--run-all` only; always 0 otherwise).
+    pub tainted: u64,
     pub skipped: BTreeMap<&'static str, u64>,
 }
 
@@ -173,18 +176,37 @@ impl Tally {
         }
     }
 
+    /// [`Tally::note`] for a command the taint book says ran tainted.
+    pub fn note_taint(&mut self, v: Verdict, tainted: bool) {
+        if tainted && v == Verdict::Done {
+            self.tainted += 1;
+        } else {
+            self.note(v);
+        }
+    }
+
     pub fn total(&self) -> u64 {
-        self.done + self.skipped.values().sum::<u64>()
+        self.done + self.tainted + self.skipped.values().sum::<u64>()
+    }
+
+    pub fn refused(&self) -> u64 {
+        self.skipped.values().sum::<u64>()
     }
 }
 
 /// The holes of the frame, in the order they were named.
 #[derive(Default)]
-pub struct HoleBook(pub Vec<Hole>);
+pub struct HoleBook(pub Vec<Hole>, pub Vec<(usize, Reasons)>);
 
 impl HoleSink for HoleBook {
     fn hole(&mut self, h: Hole) {
         self.0.push(h);
+    }
+
+    fn also(&mut self, reasons: Reasons) {
+        if let Some(last) = self.0.len().checked_sub(1) {
+            self.1.push((last, reasons));
+        }
     }
 }
 
@@ -209,6 +231,8 @@ pub struct World {
     pub dispatches: Tally,
     /// What the walk skipped that may have written memory (the consumers add to it; see [`Unrun`]).
     pub unrun: Unrun,
+    /// The commands that ran tainted (`--run-all`), in the order they ran: the command and whether it is a dispatch.
+    pub tainted_at: Vec<(At, bool)>,
     /// A CP write run (guest address, dwords) not yet recorded.
     pending: Option<(u64, Vec<u32>)>,
     pub arena: GpuArena,
@@ -216,7 +240,7 @@ pub struct World {
 
 impl World {
     pub fn new(arena: GpuArena, rec: VkRecorder, c: Consumers) -> World {
-        World { images: c.images, shaders: c.shaders, draw: c.draw, dispatch: c.dispatch, rec, holes: HoleBook::default(), draws: Tally::default(), dispatches: Tally::default(), unrun: Unrun::default(), pending: None, arena }
+        World { images: c.images, shaders: c.shaders, draw: c.draw, dispatch: c.dispatch, rec, holes: HoleBook::default(), draws: Tally::default(), dispatches: Tally::default(), unrun: Unrun::default(), tainted_at: Vec::new(), pending: None, arena }
     }
 
     /// Runs `f` with the seam's context and the two consumers.
@@ -511,8 +535,13 @@ impl CommandHook for Hook {
         let mut w = self.sh.world();
         w.flush_pending();
         w.unrun.cmd = at.seq;
+        w.images.set_command(at.seq);
         let v = w.with_ctx(|cx, draw, _| draw.draw(&at, c, cx));
-        w.draws.note(v);
+        let tainted = w.unrun.taint.is_tainted(at.seq);
+        if tainted && v == Verdict::Done {
+            w.tainted_at.push((at, false));
+        }
+        w.draws.note_taint(v, tainted);
     }
 }
 
@@ -528,12 +557,17 @@ impl DispatchSink for DispatchAdapter {
         let mut w = self.sh.world();
         w.flush_pending();
         w.unrun.cmd = at.seq;
+        w.images.set_command(at.seq);
         let v = w.with_ctx(|cx, draw, dispatch| {
             draw.close(cx);
             // A skipped dispatch notes the ranges it would have written (the consumer's duty, see `Unrun`).
             dispatch.dispatch(at, d, program, regs, cx)
         });
-        w.dispatches.note(v);
+        let tainted = w.unrun.taint.is_tainted(at.seq);
+        if tainted && v == Verdict::Done {
+            w.tainted_at.push((*at, true));
+        }
+        w.dispatches.note_taint(v, tainted);
         v
     }
 

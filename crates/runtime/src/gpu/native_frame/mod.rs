@@ -23,6 +23,7 @@ pub(crate) mod detile;
 pub mod bindless;
 pub mod census;
 pub mod draw;
+pub mod dump;
 pub mod compute;
 pub mod effects;
 pub mod file_host;

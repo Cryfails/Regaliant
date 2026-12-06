@@ -1,0 +1,311 @@
+//! The replay's report of every reason a refused dispatch fails for on its own (`holes-<i>.txt`, `also:`). Report only: it
+//! reads what `SeamCompute::run` decides with, each check by itself and not behind the first refusal, and records and
+//! changes nothing. A check that needs an input a failed one left unknown is not run: the input is named
+//! `unknown:<input>`. Reasons that depend on a command that did not run (or ran on unproven data) are cascade ones (`*`).
+
+use super::*;
+use crate::gpu::native_frame::issue::seam::{Reason, Reasons};
+
+impl SeamCompute {
+    /// Every reason the dispatch fails for on its own; `why`: the refusal the walk named.
+    pub(super) fn survey(&mut self, at: &At, d: &DispatchPacket, program: u64, regs: &Regs, cx: &mut Ctx<'_>, why: &Why) -> Reasons {
+        let mut found: Vec<Reason> = Vec::new();
+        self.survey_into(at, d, program, regs, cx, &mut found);
+        self.lax.borrow_mut().clear();
+        Reasons::of(&why.hole, found)
+    }
+
+    fn survey_into(&mut self, at: &At, d: &DispatchPacket, program: u64, regs: &Regs, cx: &mut Ctx<'_>, out: &mut Vec<Reason>) {
+        let hole_of = |w: &Why| Reason::own(w.hole.clone());
+        let replay = cx.unrun.is_replay();
+        let run_all = cx.unrun.run_all();
+        if d.predicated {
+            out.push(Reason::own(refusal::PREDICATION_UNPROVEN));
+        }
+        let Some(cs) = NonZeroU64::new(program) else {
+            out.push(Reason::own(refusal::PGM_EMPTY));
+            out.push(Reason::unknown("store_program"));
+            return;
+        };
+        let id = ComputeId { cs, spec: ComputeSpec { wave64: d.initiator & INITIATOR_W32 == 0 } };
+        let user_sgprs = (regs.get(Space::Sh, REG_RSRC2) >> 1) & 0x1F;
+        let code_base = program_address(regs);
+
+        // The store's answer.
+        let mut specs: Option<(Vec<Option<ResSpec>>, bool)> = None;
+        let prog = match cx.shaders.compute(&id) {
+            Ok(p) => Some(p),
+            Err(refusal::STORE_SPEC_AMBIGUOUS) => match self.dispatch_specs(cx.io.arena, cx.unrun.book(), at, regs, program) {
+                Ok((s, addresses)) => {
+                    let r = cx.shaders.compute_for(&id, &s[..], addresses);
+                    specs = Some((s, addresses));
+                    match r {
+                        Ok(p) => Some(p),
+                        Err(n) => {
+                            out.push(Reason::own(if n == refusal::STORE_MISS { cx.shaders.compute_refusal(at.packet).unwrap_or(n) } else { n }));
+                            None
+                        }
+                    }
+                }
+                Err(w) => {
+                    out.push(hole_of(&w));
+                    out.push(Reason::unknown("dispatch_specs"));
+                    None
+                }
+            },
+            Err(n) => {
+                out.push(Reason::own(if n == refusal::STORE_MISS { cx.shaders.compute_refusal(at.packet).unwrap_or(n) } else { n }));
+                None
+            }
+        };
+        // The packet's own words.
+        let unknown_bits = d.initiator & !INITIATOR_KNOWN;
+        if unknown_bits != 0 {
+            out.push(Reason::own(refusal::INITIATOR_BITS_UNKNOWN));
+        }
+        let mut local = [0u32; 3];
+        for (k, l) in local.iter_mut().enumerate() {
+            let w = regs.get(Space::Sh, REG_NUM_THREAD_X + k as u32);
+            if w >> 16 != 0 {
+                out.push(Reason::own(refusal::PARTIAL_GROUP));
+            }
+            *l = w & 0xFFFF;
+        }
+        match &prog {
+            Some(p) => {
+                if local != p.object.local_size || regs.get(Space::Sh, REG_RSRC2) != p.rsrc2 {
+                    out.push(Reason::own(refusal::REGS_DIFFER_HEADER));
+                }
+                if !p.object.push {
+                    out.push(Reason::own("set_not_push"));
+                }
+            }
+            None => out.push(Reason::unknown("store_program")),
+        }
+        if user_sgprs > MAX_USER_SGPRS {
+            out.push(Reason::own(refusal::USER_SGPR_OVER_16));
+        }
+
+        // The launch.
+        let start = [regs.get(Space::Sh, REG_START_X), regs.get(Space::Sh, REG_START_X + 1), regs.get(Space::Sh, REG_START_X + 2)];
+        match (d.groups, d.indirect) {
+            (Some(_), None) => {}
+            (None, Some(r)) => {
+                if let Err(n) = cx.io.arena.locate(r) {
+                    out.push(Reason::own(n));
+                }
+                if replay && cx.unrun.covers(r) {
+                    out.push(Reason::with(refusal::INDIRECT_ARGS_UNRUN_WRITER, true, cx.unrun.roots_or_unknown(r)));
+                    out.push(Reason::unknown("indirect_args_words"));
+                }
+                let _ = start;
+            }
+            _ => out.push(Reason::own(refusal::PACKET_SHORT)),
+        }
+
+        // The program's plan.
+        if user_sgprs > MAX_USER_SGPRS {
+            out.push(Reason::unknown("plan"));
+            return;
+        }
+        let analysed = match self.plan(cx.io.arena, program, code_base, user_sgprs) {
+            Ok(a) => a,
+            Err(w) => {
+                out.push(hole_of(&w));
+                out.push(Reason::unknown("plan"));
+                return;
+            }
+        };
+        let plan = &analysed.plan;
+        if at.queue == crate::gpu::GFX && analysed.order_matters {
+            out.push(Reason::own(refusal::GFX_DISPATCH_ORDER_UNPROVEN));
+        }
+        if plan.resources.iter().any(|r| r.kind == ResKind::ImageTable) {
+            out.push(Reason::own(refusal::IMAGE_TABLE));
+        }
+        let Some(prog) = prog else {
+            out.push(Reason::unknown("store_slots"));
+            self.survey_resources(at, regs, cx, plan, &analysed.image_uses, None, user_sgprs, code_base, out);
+            return;
+        };
+        let same = plan.resources.len() == prog.bindings.len()
+            && plan.resources.iter().zip(&prog.bindings).enumerate().all(|(i, (r, b))| {
+                let kind = match r.kind {
+                    ResKind::Buffer | ResKind::Global => BindKind::Buffer,
+                    ResKind::Image => BindKind::Image,
+                    ResKind::Sampler => BindKind::Sampler,
+                    ResKind::ImageTable => return false,
+                };
+                b.res as usize == i && b.kind == kind && b.writes == r.written
+            });
+        if !same && !plan.resources.iter().any(|r| r.kind == ResKind::ImageTable) {
+            out.push(Reason::own(refusal::PLAN_DIFFERS_STORE));
+        }
+        let slots = match &specs {
+            Some((s, addresses)) => self.slots.slots_for(&id, &s[..], *addresses),
+            None => self.slots.slots(&id),
+        };
+        let slots = match slots {
+            Ok(s) => Some(s),
+            Err(n) => {
+                out.push(Reason::own(n));
+                None
+            }
+        };
+        if tr::sgpr_data_dwords(plan) > SGPR_BLOCK_MAX {
+            out.push(Reason::own(refusal::SGPR_BLOCK_TOO_LARGE));
+        }
+        if let Some(s) = &slots {
+            for r in &s.res {
+                if let Some(n) = r.unsupported {
+                    out.push(Reason::own(n));
+                }
+            }
+        } else {
+            out.push(Reason::unknown("store_slots"));
+        }
+        let _ = run_all;
+        self.survey_resources(at, regs, cx, plan, &analysed.image_uses, slots.as_ref(), user_sgprs, code_base, out);
+    }
+
+    /// The descriptors the program names and what each resolves to: words read as the walk reads them (the words a skipped
+    /// command may have written, or the save does not prove, are the reasons), the V# and T# against the store's spec, the
+    /// buffer's place, the image's and sampler's decode, and what the dispatch reads that nothing that ran proved.
+    #[allow(clippy::too_many_arguments)]
+    fn survey_resources(
+        &mut self, at: &At, regs: &Regs, cx: &mut Ctx<'_>, plan: &Plan, image_uses: &[crate::gpu::native_frame::issue::seam::ImageUses], slots: Option<&ComputeSlots>,
+        user_sgprs: u32, code_base: u64, out: &mut Vec<Reason>,
+    ) {
+        let replay = cx.unrun.is_replay();
+        let run_all = cx.unrun.run_all();
+        let user: Vec<u32> = (0..user_sgprs).map(|i| regs.get(Space::Sh, REG_USER_DATA + i)).collect();
+        let guest = Guest { arena: cx.io.arena, stale: &self.stale, unrun: cx.unrun.book(), blanket: true, log: None, sub: cx.io.arena.submission(at.queue, at.submit), lax: None };
+        // Scalar loads: the words the SGPR block holds.
+        for (l, _) in plan.loads.iter().zip(tr::load_offsets(plan)) {
+            match guest.ptr(&l.ptr, &user, code_base) {
+                Ok(base) => {
+                    for k in 0..l.dwords as u64 {
+                        if let Err(w) = guest.word(base + l.offset as u64 + 4 * k) {
+                            out.push(word_reason(&w, cx));
+                            break;
+                        }
+                    }
+                }
+                Err(w) => out.push(word_reason(&w, cx)),
+            }
+        }
+        let mut any_unread = false;
+        let mut unknown_writers_done = false;
+        for (i, res) in plan.resources.iter().enumerate() {
+            let slot = slots.and_then(|s| s.res.iter().find(|s| s.res as usize == i));
+            let mut w = [0u32; 8];
+            let mut readable = true;
+            for (k, p) in res.dwords.iter().take(8).enumerate() {
+                match guest.prov(p, &user, code_base) {
+                    Ok(v) => w[k] = v,
+                    Err(e) => {
+                        out.push(word_reason(&e, cx));
+                        readable = false;
+                        break;
+                    }
+                }
+            }
+            if !readable {
+                any_unread = true;
+                continue;
+            }
+            match res.kind {
+                ResKind::Buffer | ResKind::Global => {
+                    let (base, size) = if res.kind == ResKind::Buffer {
+                        let v = Vsharp::decode(&w);
+                        if let Some(slot) = slot {
+                            if buffer_spec(res.formatted, &v) != slot.spec {
+                                out.push(Reason::own(refusal::SPEC_DIFFERS));
+                            }
+                        }
+                        (v.base, v.byte_size())
+                    } else {
+                        (w[0] as u64 | (w[1] as u64) << 32, res.extent.map(u64::from))
+                    };
+                    match self.place(cx.io.arena, base, size) {
+                        Err(e) => out.push(hole_name(&e)),
+                        Ok(placed) => {
+                            if replay && res.read && placed.range.len > 0 && cx.unrun.covers(placed.range) {
+                                out.push(Reason::with(refusal::UNRUN_WRITER_READ, true, cx.unrun.roots_or_unknown(placed.range)));
+                            }
+                            if run_all && !res.written && placed.range.len > 0 {
+                                if let Some(kind) = cx.io.arena.save_hole(placed.range) {
+                                    if !covered(&self.written, placed.range) {
+                                        out.push(Reason::own(crate::gpu::native_frame::draw::save_kind_name(kind)));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                ResKind::Image => {
+                    let t = Tsharp::decode(&w);
+                    match image_spec(&t) {
+                        Err(n) => out.push(Reason::own(n)),
+                        Ok(want) => {
+                            if let Some(slot) = slot {
+                                if want != slot.spec {
+                                    out.push(Reason::own(refusal::SPEC_DIFFERS));
+                                }
+                            }
+                        }
+                    }
+                    let uses = image_uses.get(i).copied().unwrap_or_default();
+                    for n in cx.images.survey_texture(&w, res.written, uses) {
+                        out.push(Reason::own(n));
+                    }
+                    if replay {
+                        let bytes = crate::gpu::native_frame::images::texture_bytes(&w).ok();
+                        if bytes.is_some_and(|r| cx.unrun.covers_memory(r)) {
+                            out.push(Reason::with(hole::READ_BEFORE_WRITE, true, crate::gpu::native_frame::draw::image_roots(cx, t.base, bytes)));
+                        }
+                        let (lo, hi) = if res.written { (t.base_level, t.base_level) } else { (t.base_level, t.last_level) };
+                        if res.read {
+                            if let Some((name, _, refused)) = cx.images.unproven_contents_why(t.base, lo, hi, crate::gpu::native_frame::images::texture_layers(&w)) {
+                                out.push(Reason::with(name, refused, if refused { crate::gpu::native_frame::draw::image_roots(cx, t.base, bytes) } else { Vec::new() }));
+                            }
+                            if run_all {
+                                if let Some(roots) = cx.unrun.image_taint_roots(t.base) {
+                                    out.push(Reason::with(hole::READ_BEFORE_WRITE, true, roots));
+                                }
+                            }
+                        }
+                    }
+                }
+                ResKind::Sampler => {
+                    if let Some(n) = cx.images.survey_sampler(&[w[0], w[1], w[2], w[3]], Default::default()) {
+                        out.push(Reason::own(n));
+                    }
+                }
+                ResKind::ImageTable => {}
+            }
+        }
+        if any_unread {
+            out.push(Reason::unknown("descriptor_words"));
+        }
+        if replay && cx.unrun.unknown() > 0 && !unknown_writers_done {
+            unknown_writers_done = true;
+            out.push(Reason::with(refusal::UNRUN_WRITER_READ, true, cx.unrun.unknown_roots()));
+        }
+        let _ = unknown_writers_done;
+    }
+}
+
+/// What a refused word read is, as a reason: a word a skipped command may have written is a cascade one; a word the save
+/// does not prove is named by the save's own kind; any other refusal (a word a shader of the frame wrote included) by its own name.
+fn word_reason(w: &Why, cx: &Ctx<'_>) -> Reason {
+    if w.verdict == refusal::UNRUN_WRITER_READ {
+        let roots = w.addr.map(|a| cx.unrun.roots_or_unknown(GuestRange { base: a, len: 4 })).unwrap_or_default();
+        return Reason::with(refusal::UNRUN_WRITER_READ, true, roots);
+    }
+    Reason::own(w.hole.clone())
+}
+
+fn hole_name(w: &Why) -> Reason {
+    Reason::own(w.hole.clone())
+}

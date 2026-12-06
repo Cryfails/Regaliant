@@ -28,7 +28,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
-const USAGE_REPLAY: &str = "usage: dsport --native-replay <save dir> [--frame i] [--loop n] [--out <dir>] [--census [--a7 <folder>]] [--store-input <folder>] [--store <folder> --store-from <folder> | --shared <root|auto> [--keys <name>]]";
+const USAGE_REPLAY: &str = "usage: dsport --native-replay <save dir> [--frame i] [--loop n] [--out <dir>] [--run-all] [--dump-image <display | hexbase[:level][@layer]>]... [--census [--a7 <folder>]] [--store-input <folder>] [--store <folder> --store-from <folder> | --shared <root|auto> [--keys <name>]]";
 const USAGE_COMPARE: &str = "usage: dsport --native-compare <a.png> <b.png> [--out diff.png]";
 
 /// What the process sets before it brings Vulkan up here: no window, no error popups, no upscaler library.
@@ -64,6 +64,11 @@ pub struct ReplayArgs {
     /// `<root>/saves/<name>.keys` (name: the save folder's name unless `--keys` gives one). `auto`: the `m1-store/shared` beside the save.
     pub shared: Option<String>,
     pub keys: Option<String>,
+    /// `--run-all`: every command that can be recorded runs, on whatever the arena holds; one whose only refusals are about
+    /// its input data runs tainted (`issue/taint.rs`). Test side only.
+    pub run_all: bool,
+    /// `--dump-image <what>` (repeatable): the images written after each frame's final submit (`dump.rs`). Test side only.
+    pub dump: Vec<super::dump::DumpWhat>,
 }
 
 pub fn parse_replay_args(args: &[String]) -> Result<ReplayArgs, String> {
@@ -72,6 +77,8 @@ pub fn parse_replay_args(args: &[String]) -> Result<ReplayArgs, String> {
     let (mut frame, mut loops, mut out) = (None, 0usize, PathBuf::from("native-replay-out"));
     let (mut census, mut a7, mut store_input, mut store, mut store_from) = (false, None, None, None, None);
     let (mut shared, mut keys) = (None, None);
+    let mut run_all = false;
+    let mut dump = Vec::new();
     while let Some(a) = it.next() {
         let mut value = |what: &str| it.next().cloned().ok_or_else(|| format!("{a} needs {what}. {USAGE_REPLAY}"));
         match a.as_str() {
@@ -85,6 +92,8 @@ pub fn parse_replay_args(args: &[String]) -> Result<ReplayArgs, String> {
             "--store-from" => store_from = Some(PathBuf::from(value("a folder")?)),
             "--shared" => shared = Some(value("a folder or auto")?),
             "--keys" => keys = Some(value("a save name")?),
+            "--run-all" => run_all = true,
+            "--dump-image" => dump.push(super::dump::DumpWhat::parse(&value("display or a hex guest base")?).map_err(|e| format!("{e}. {USAGE_REPLAY}"))?),
             other => return Err(format!("unknown argument {other}. {USAGE_REPLAY}")),
         }
     }
@@ -96,7 +105,13 @@ pub fn parse_replay_args(args: &[String]) -> Result<ReplayArgs, String> {
     if shared.is_some() && store.is_some() || keys.is_some() && shared.is_none() {
         return Err(format!("--shared replaces --store/--store-from, and --keys goes with --shared. {USAGE_REPLAY}"));
     }
-    Ok(ReplayArgs { save, frame, loops, out, census, a7, store_input, store, shared, keys })
+    if run_all && (census || store_input.is_some()) {
+        return Err(format!("--run-all goes with the draws, not with --census or --store-input. {USAGE_REPLAY}"));
+    }
+    if !dump.is_empty() && (census || store_input.is_some()) {
+        return Err(format!("--dump-image goes with the draws, not with --census or --store-input. {USAGE_REPLAY}"));
+    }
+    Ok(ReplayArgs { save, frame, loops, out, census, a7, store_input, store, shared, keys, run_all, dump })
 }
 
 /// What one run of a frame made.
@@ -266,14 +281,24 @@ fn replay(a: &ReplayArgs) -> Result<(), String> {
     // from frame to frame (no `--frame`: every frame in order; `--frame i`: that one alone, as it always ran).
     let mut consumers = Consumers::not_drawn_yet();
     if draws {
-        consumers.images = Box::new(super::images::NativeImages::new());
-        consumers.draw = Box::new(if shared.is_some() { super::draw::DrawLane::live_shared() } else { super::draw::DrawLane::live() }.map_err(|e| format!("draw lane: {e}"))?);
+        let mut images = super::images::NativeImages::new();
+        if !a.dump.is_empty() {
+            images.log_writers();
+        }
+        consumers.images = Box::new(images);
+        let mut lane = if shared.is_some() { super::draw::DrawLane::live_shared() } else { super::draw::DrawLane::live() }.map_err(|e| format!("draw lane: {e}"))?;
+        lane.set_run_all(a.run_all);
+        consumers.draw = Box::new(lane);
         if let Some(s) = &shaders {
             consumers.shaders = Box::new(s.clone());
             consumers.dispatch = Box::new(super::compute::SeamCompute::on_device(s.clone()));
         }
     }
     let mut session = issue::Session::new(&host, &frames, consumers).map_err(|e| format!("native issue: {e}"))?;
+    session.set_run_all(a.run_all);
+    if !a.dump.is_empty() {
+        session.set_dump(super::dump::DumpPlan { out: a.out.clone(), what: a.dump.clone() });
+    }
     // The old core's stage preparation reads the frame's code and descriptors from this process's memory: the frame's
     // blocks are mapped, and for the next frame only what differs is unmapped, mapped or copied.
     let mut map = super::census::FrameMap::new();
@@ -317,6 +342,9 @@ fn replay(a: &ReplayArgs) -> Result<(), String> {
             std::fs::write(&report, &text).map_err(|e| format!("{}: {e}", report.display()))?;
             println!("frame {i}: store input wrote {}", report.display());
         }
+        for p in &native.dumped {
+            println!("frame {i}: dump wrote {}", p.display());
+        }
         let (Some(png), Some(holes_png)) = (&native.native_png, &native.holes_png) else {
             println!("frame {i}: {}; wall {:.1} s; no native picture: the save names no display for this frame; wrote {} and {}", native.summary, frame_start.elapsed().as_secs_f64(), txt.display(), holes_txt.display());
             continue;
@@ -328,6 +356,26 @@ fn replay(a: &ReplayArgs) -> Result<(), String> {
         }
         std::fs::write(&png_path, png).map_err(|e| format!("{}: {e}", png_path.display()))?;
         std::fs::write(&holes_png_path, holes_png).map_err(|e| format!("{}: {e}", holes_png_path.display()))?;
+        // The old core's own picture of the frame, when the save holds one: a hint for a person to look at, never a pass line.
+        let old_path = save.dir.join(format!("picture-{i}.png"));
+        if let (true, Some(map)) = (old_path.exists(), &native.taint_map) {
+            let made = std::fs::read(&old_path).map_err(|e| format!("{}: {e}", old_path.display())).and_then(|b| decode_png(&b)).and_then(|old| {
+                let new = decode_png(png)?;
+                compare_sheet(&new, &old, map)
+            });
+            match made {
+                Ok((sheet, line)) => {
+                    let p = a.out.join(format!("compare-{i}.png"));
+                    std::fs::write(&p, &sheet).map_err(|e| format!("{}: {e}", p.display()))?;
+                    println!("frame {i}: {line}; wrote {}", p.display());
+                }
+                Err(e) => println!("frame {i}: no compare-{i}.png: {e}"),
+            }
+        }
+        println!(
+            "frame {i}: draws ran clean {}, ran tainted {}, refused {}; dispatches ran clean {}, ran tainted {}, refused {}",
+            native.draws.done, native.draws.tainted, native.draws.refused(), native.dispatches.done, native.dispatches.tainted, native.dispatches.refused()
+        );
         let timing = stats(&run.loop_ms).map_or(String::new(), |(lo, mid, hi)| format!(" cpu_ms min={lo:.3} median={mid:.3} max={hi:.3}"));
         println!("frame {i}: {}{timing}; wall {:.1} s; wrote {}, {}, {} and {}", native.summary, frame_start.elapsed().as_secs_f64(), txt.display(), holes_txt.display(), png_path.display(), holes_png_path.display());
     }
@@ -412,6 +460,86 @@ pub fn decode_png(bytes: &[u8]) -> Result<Picture, String> {
     }
     let rgba = if bpp == 4 { px } else { px.chunks_exact(3).flat_map(|p| [p[0], p[1], p[2], 255]).collect() };
     Ok(Picture { width: w, height: ht, rgba })
+}
+
+/// A picture at half the size in each direction: each pixel the mean of its 2 x 2 block (the last row and column
+/// repeat when the size is odd).
+fn halve(p: &Picture) -> Picture {
+    let (w, h) = (p.width.div_ceil(2), p.height.div_ceil(2));
+    let mut rgba = Vec::with_capacity(w as usize * h as usize * 4);
+    for y in 0..h {
+        for x in 0..w {
+            let mut sum = [0u32; 4];
+            for (dx, dy) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
+                let (sx, sy) = ((2 * x + dx).min(p.width - 1), (2 * y + dy).min(p.height - 1));
+                let at = (sy as usize * p.width as usize + sx as usize) * 4;
+                for c in 0..4 {
+                    sum[c] += p.rgba[at + c] as u32;
+                }
+            }
+            rgba.extend(sum.iter().map(|s| (s / 4) as u8));
+        }
+    }
+    Picture { width: w, height: h, rgba }
+}
+
+/// `compare-<i>.png`: four panels at half size, the native picture, the old core's own, their difference (red where the
+/// pictures differ, the native picture dimmed elsewhere) and the taint map (magenta where the pixel depends on tainted or
+/// refused work, the native picture dimmed elsewhere); and the line that counts them. The old core's picture is a hint to
+/// look at, never a pass line: native samplers use the card's own filter, so a native picture is not bit-exact to the PS5's.
+pub fn compare_sheet(native: &Picture, old: &Picture, taint: &[u8]) -> Result<(Vec<u8>, String), String> {
+    let n = native.width as usize * native.height as usize;
+    if taint.len() != n {
+        return Err(format!("the taint map has {} pixels, the native picture {n}", taint.len()));
+    }
+    let same_size = (native.width, native.height) == (old.width, old.height);
+    let d = if same_size { Some(diff(native, old)?) } else { None };
+    let dim = |p: &[u8]| [p[0] / 4, p[1] / 4, p[2] / 4, 255];
+    let mut taint_px = Vec::with_capacity(n * 4);
+    let mut diff_px = Vec::with_capacity(n * 4);
+    let (mut tainted, mut differing, mut differing_clean) = (0u64, 0u64, 0u64);
+    for (i, p) in native.rgba.chunks_exact(4).enumerate() {
+        let t = taint[i] != 0;
+        tainted += t as u64;
+        taint_px.extend_from_slice(&if t { [200, 40, 200, 255] } else { dim(p) });
+        match &d {
+            Some(d) => {
+                let q = &d.picture[i * 4..i * 4 + 4];
+                let differs = q[1] == 0 && q[0] >= 64 && (p != &old.rgba[i * 4..i * 4 + 4]);
+                if differs {
+                    differing += 1;
+                    differing_clean += !t as u64;
+                }
+                diff_px.extend_from_slice(q);
+            }
+            None => diff_px.extend_from_slice(&[0, 0, 0, 255]),
+        }
+    }
+    let panels = [
+        halve(native),
+        halve(&if same_size { Picture { width: old.width, height: old.height, rgba: old.rgba.clone() } } else { Picture { width: native.width, height: native.height, rgba: vec![0; n * 4] } }),
+        halve(&Picture { width: native.width, height: native.height, rgba: diff_px }),
+        halve(&Picture { width: native.width, height: native.height, rgba: taint_px }),
+    ];
+    let (pw, ph) = (panels[0].width as usize, panels[0].height as usize);
+    let mut sheet = vec![0u8; 2 * pw * 2 * ph * 4];
+    for (k, p) in panels.iter().enumerate() {
+        let (ox, oy) = ((k % 2) * pw, (k / 2) * ph);
+        for y in 0..ph {
+            let dst = ((oy + y) * 2 * pw + ox) * 4;
+            sheet[dst..dst + pw * 4].copy_from_slice(&p.rgba[y * pw * 4..(y + 1) * pw * 4]);
+        }
+    }
+    let pct = |a: u64, b: usize| if b == 0 { 0.0 } else { 100.0 * a as f64 / b as f64 };
+    let line = if same_size {
+        format!(
+            "compare: differing pixels {differing} of {n} ({:.2}%), tainted pixels {tainted} ({:.2}%), differing on untainted pixels {differing_clean} ({:.2}% of the untainted {})",
+            pct(differing, n), pct(tainted, n), pct(differing_clean, n - tainted as usize), n as u64 - tainted
+        )
+    } else {
+        format!("compare: the pictures differ in size ({}x{} native, {}x{} old core): no difference map; tainted pixels {tainted} of {n} ({:.2}%)", native.width, native.height, old.width, old.height, pct(tainted, n))
+    };
+    Ok((crate::gpu::png::encode(2 * pw as u32, 2 * ph as u32, &sheet), line))
 }
 
 /// What two pictures differ in.
@@ -570,7 +698,14 @@ mod tests {
     fn replay_args() {
         let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
         let a = parse_replay_args(&s(&["save", "--frame", "2", "--loop", "50", "--out", "o"])).unwrap();
-        assert_eq!(a, ReplayArgs { save: "save".into(), frame: Some(2), loops: 50, out: "o".into(), census: false, a7: None, store_input: None, store: None, shared: None, keys: None });
+        assert_eq!(a, ReplayArgs { save: "save".into(), frame: Some(2), loops: 50, out: "o".into(), census: false, a7: None, store_input: None, store: None, shared: None, keys: None, run_all: false, dump: Vec::new() });
+        let a = parse_replay_args(&s(&["save", "--dump-image", "display", "--dump-image", "0x2000:1@2"])).unwrap();
+        assert_eq!(a.dump, vec![super::super::dump::DumpWhat::Display, super::super::dump::DumpWhat::Image { base: 0x2000, level: 1, layer: 2 }]);
+        assert!(parse_replay_args(&s(&["save", "--dump-image"])).is_err());
+        assert!(parse_replay_args(&s(&["save", "--dump-image", "nope"])).is_err());
+        assert!(parse_replay_args(&s(&["save", "--dump-image", "display", "--census"])).is_err());
+        assert!(parse_replay_args(&s(&["save", "--run-all"])).unwrap().run_all);
+        assert!(parse_replay_args(&s(&["save", "--run-all", "--census"])).is_err());
         let a = parse_replay_args(&s(&["save"])).unwrap();
         assert_eq!((a.frame, a.loops), (None, 0));
         let a = parse_replay_args(&s(&["save", "--census", "--a7", "x"])).unwrap();

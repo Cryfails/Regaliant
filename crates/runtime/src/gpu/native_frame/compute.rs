@@ -1492,7 +1492,7 @@ impl SeamCompute {
                     if !res.written && placed.range.len > 0 {
                         if let Some(kind) = cx.io.arena.save_hole(placed.range) {
                             if !covered(&self.written, placed.range) {
-                                notes.push(Hole { name: kind.to_string(), addr: base, at: Some(*at), area: None });
+                                notes.push(Hole { name: kind.to_string(), addr: base, at: Some(*at), area: None, detail: None });
                             }
                         }
                     }
@@ -1754,7 +1754,7 @@ impl DispatchConsumer for SeamCompute {
                 if self.ask_for(&why).is_some() {
                     return why.verdict();
                 }
-                cx.io.holes.hole(Hole { name: why.hole.clone(), addr: why.addr.unwrap_or(at.packet), at: Some(*at), area: None });
+                cx.io.holes.hole(Hole { name: why.hole.clone(), addr: why.addr.unwrap_or(at.packet), at: Some(*at), area: None, detail: why.detail });
                 // Nothing of it was recorded: what it would have written goes on the walk's book.
                 self.note_writes(program_address(regs), program, regs, cx);
                 why.verdict()
@@ -1785,7 +1785,7 @@ impl DispatchConsumer for SeamCompute {
         for (at, slot) in self.watchdog.iter().zip(bytes.chunks_exact(WATCHDOG_SLOT_BYTES as usize)) {
             let word = |i: usize| u32::from_le_bytes([slot[4 * i], slot[4 * i + 1], slot[4 * i + 2], slot[4 * i + 3]]);
             if word(0) != 0 {
-                cx.io.holes.hole(Hole { name: LOOP_WATCHDOG_STOPPED.to_string(), addr: word(1) as u64 | (word(2) as u64) << 32, at: Some(*at), area: None });
+                cx.io.holes.hole(Hole { name: LOOP_WATCHDOG_STOPPED.to_string(), addr: word(1) as u64 | (word(2) as u64) << 32, at: Some(*at), area: None, detail: None });
             }
         }
     }

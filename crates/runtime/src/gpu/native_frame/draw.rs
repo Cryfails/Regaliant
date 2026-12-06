@@ -1869,7 +1869,7 @@ impl DrawLane {
             for n in names {
                 if self.named.insert((base, n.clone())) {
                     let area = cx.images.start_holes(base).into_iter().find(|h| &h.name == n).and_then(|h| h.area);
-                    cx.io.holes.hole(Hole { name: n.clone(), addr: base, at: None, area });
+                    cx.io.holes.hole(Hole { name: n.clone(), addr: base, at: None, area, detail: None });
                 }
             }
         };
@@ -2136,7 +2136,7 @@ impl DrawConsumer for DrawLane {
         for (at, slot) in self.wd.slots.iter().zip(bytes.chunks_exact(WATCHDOG_SLOT_BYTES as usize)) {
             let word = |i: usize| u32::from_le_bytes([slot[4 * i], slot[4 * i + 1], slot[4 * i + 2], slot[4 * i + 3]]);
             if word(0) != 0 {
-                cx.io.holes.hole(Hole { name: LOOP_WATCHDOG_STOPPED.to_string(), addr: word(1) as u64 | (word(2) as u64) << 32, at: Some(*at), area: None });
+                cx.io.holes.hole(Hole { name: LOOP_WATCHDOG_STOPPED.to_string(), addr: word(1) as u64 | (word(2) as u64) << 32, at: Some(*at), area: None, detail: None });
             }
         }
     }

@@ -91,15 +91,19 @@ pub struct Hole {
     /// The command it belongs to, if any.
     pub at: Option<At>,
     pub area: Option<Area>,
+    /// What the refusal adds to its name, when it has more than the name: the first level whose contents nothing proved
+    /// (`image_contents_unproven`, `read_before_write` of a dispatch's image), or the first command that noted a write of
+    /// the range read (`unrun_writer_read`). Printed as `detail <n>`.
+    pub detail: Option<u32>,
 }
 
 impl Hole {
     pub fn new(name: impl Into<String>, addr: u64) -> Hole {
-        Hole { name: name.into(), addr, at: None, area: None }
+        Hole { name: name.into(), addr, at: None, area: None, detail: None }
     }
 }
 
-/// The line `holes-<i>.txt` holds for a hole: `hole <name> <addr> [q<queue> #<seq>] [area <surface> x,y wxh]`.
+/// The line `holes-<i>.txt` holds for a hole: `hole <name> <addr> [q<queue> #<seq>] [area <surface> x,y wxh] [detail <n>]`.
 impl fmt::Display for Hole {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "hole {} {:#x}", self.name, self.addr)?;
@@ -108,6 +112,9 @@ impl fmt::Display for Hole {
         }
         if let Some(a) = &self.area {
             write!(f, " area {:#x} {},{} {}x{}", a.surface, a.x, a.y, a.w, a.h)?;
+        }
+        if let Some(d) = self.detail {
+            write!(f, " detail {d}")?;
         }
         Ok(())
     }
@@ -710,6 +717,12 @@ mod tests {
         assert!(cx.unrun.covers(GuestRange { base: 0x5000, len: 4 }));
         assert_eq!(holes.0.len(), 1);
         assert_eq!(holes.0[0].to_string(), "hole store_miss 0x2000 q0 #3");
+        // A hole with a detail prints it last; one without prints as before.
+        let mut d = Hole::new("unrun_writer_read", 0x10_0936_22b0);
+        d.at = Some(at);
+        assert_eq!(d.to_string(), "hole unrun_writer_read 0x10093622b0 q0 #3");
+        d.detail = Some(2044);
+        assert_eq!(d.to_string(), "hole unrun_writer_read 0x10093622b0 q0 #3 detail 2044");
     }
 
     #[test]

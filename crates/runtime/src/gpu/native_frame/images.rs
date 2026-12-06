@@ -956,7 +956,7 @@ impl NativeImages {
                 e.pending.clear();
                 if t == Touch::KeepNamed {
                     if e.made == Made::Texture {
-                        io.holes.hole(Hole { name: name::CARRY_INCOMPLETE.to_string(), addr: base, at: None, area: Some(Area { surface: base, x: 0, y: 0, w: e.width, h: e.height }) });
+                        io.holes.hole(Hole { name: name::CARRY_INCOMPLETE.to_string(), addr: base, at: None, area: Some(Area { surface: base, x: 0, y: 0, w: e.width, h: e.height }), detail: None });
                     } else {
                         e.pending.push(name::CARRY_INCOMPLETE.to_string());
                     }
@@ -985,7 +985,7 @@ impl NativeImages {
     /// stencil), each with the surface's whole area. Lane B names them when its draw reads the target's old contents.
     pub fn start_holes(&self, base: u64) -> Vec<Hole> {
         let Some(e) = self.surfaces.get(&base) else { return Vec::new() };
-        e.pending.iter().map(|n| Hole { name: n.clone(), addr: base, at: None, area: Some(Area { surface: base, x: 0, y: 0, w: e.width, h: e.height }) }).collect()
+        e.pending.iter().map(|n| Hole { name: n.clone(), addr: base, at: None, area: Some(Area { surface: base, x: 0, y: 0, w: e.width, h: e.height }), detail: None }).collect()
     }
 
     /// Guest bases of every surface made so far, in address order.
@@ -1099,7 +1099,7 @@ impl NativeImages {
             }
             named_any = !names.is_empty();
             for n in names {
-                io.holes.hole(Hole { name: n, addr: p.base, at: None, area: Some(Area { surface: p.base, x: 0, y: 0, w: p.width, h: p.height }) });
+                io.holes.hole(Hole { name: n, addr: p.base, at: None, area: Some(Area { surface: p.base, x: 0, y: 0, w: p.width, h: p.height }), detail: None });
             }
             Vec::new()
         } else {
@@ -1390,7 +1390,7 @@ impl ImageStore for NativeImages {
                 names.extend(e.pending.iter().filter(|n| n.as_str() != hole::READ_BEFORE_WRITE).cloned());
             }
             for n in names {
-                io.holes.hole(Hole { name: n, addr: s.base, at: None, area: Some(Area { surface: s.base, x: 0, y: 0, w, h }) });
+                io.holes.hole(Hole { name: n, addr: s.base, at: None, area: Some(Area { surface: s.base, x: 0, y: 0, w, h }), detail: None });
             }
         }
         Ok(s)

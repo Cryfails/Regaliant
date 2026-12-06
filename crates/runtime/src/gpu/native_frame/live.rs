@@ -23,7 +23,7 @@
 
 use super::compute::{At, ComputeSlotSource, CsGpu, DispatchPacket, DispatchSink, GuestRange, SeamCompute, Verdict, refusal};
 use super::draw::DrawLane;
-use super::effects::{FlipInfo, Host, LiveCp, LiveHost, Words};
+use super::effects::{FlipInfo, Host, LiveCp, LiveHost, StreamWords, Words};
 use super::issue::barrier::{Hazards, ImgState, ImgStep, image_step};
 use super::issue::seam::{Arena, BufRef, Ctx, DispatchConsumer, Hole, HoleSink, ImageStore, Io, Recorder, ShaderStore, Unrun, Use, hole};
 use super::reader::{CommandCtx, CommandHook, Reader};
@@ -759,13 +759,10 @@ impl LiveCp for LiveQueue {
         self.spine.holds_work(self.slot)
     }
 
-    fn words(&self, words: &[(u64, u32)], batch: Option<u64>) -> Result<(), &'static str> {
-        if let Some(b) = batch {
-            self.shared.arena.note_cp_words(words, self.slot, b);
-        } else if !self.spine.holds_work(self.slot) {
-            // Written at once, with no recorded GPU work behind it: memory already holds them.
-            return Ok(());
-        }
+    fn stream_words(&self, words: &[(u64, u32)], label: Option<(u64, u64, bool)>) -> Result<StreamWords, Stop> {
+        // Each run of adjacent words is one update of the game's memory in the stream (the stream is their one writer).
+        let mut recorded = 0;
+        let mut refused = None;
         for (addr, vals) in runs(words) {
             let r = GuestRange { base: addr, len: 4 * vals.len() as u64 };
             let done = (|| {
@@ -773,10 +770,22 @@ impl LiveCp for LiveQueue {
                 self.rec.lock().cp_write(b, &vals)
             })();
             if let Err(n) = done {
-                return Err(self.unrecorded(r, if n == hole::ARENA_GAP { name::CP_NOT_RECORDED } else { n }));
+                refused = Some(self.unrecorded(r, if n == hole::ARENA_GAP { name::CP_NOT_RECORDED } else { n }));
+                break;
             }
+            recorded += vals.len();
         }
-        Ok(())
+        if recorded == 0 {
+            return Ok(StreamWords { recorded, batch: None, refused });
+        }
+        let taken = words[..recorded].to_vec();
+        let batch = self.spine.book_stream_words(self.slot, taken, if recorded == words.len() { label } else { None })?;
+        self.shared.arena.note_cp_words(&words[..recorded], self.slot, batch);
+        Ok(StreamWords { recorded, batch: Some(batch), refused })
+    }
+
+    fn cpu_words(&self, words: &[(u64, u32)], batch: u64) {
+        self.shared.arena.note_cp_words(words, self.slot, batch);
     }
 
     fn copy(&self, dst: u64, src: u64, bytes: u64) -> Result<(), &'static str> {
@@ -1292,6 +1301,12 @@ mod tests {
         next: AtomicU64,
         /// (queue slot, batch value, command buffer) of every submitted item.
         submits: Mutex<Vec<(usize, u64, Option<CmdId>)>>,
+        /// (command buffer, offset in the one window, bytes) of every buffer update recorded: what the device writes into the
+        /// game's memory when it runs the command buffer.
+        updates: Mutex<Vec<(u64, u64, Vec<u8>)>>,
+        /// The game's memory the device writes into (the window is imported in place), and how many submits it has run.
+        mem: Mutex<Option<Arc<SparseHost>>>,
+        ran: std::sync::atomic::AtomicUsize,
     }
 
     impl Backend for Fake {
@@ -1319,7 +1334,24 @@ mod tests {
     }
 
     impl Fake {
+        /// The device runs the submitted command buffers: their buffer updates reach the game's memory (not yet signalled done).
+        fn run_device(&self) {
+            let submits = self.submits.lock();
+            let from = self.ran.swap(submits.len(), Ordering::SeqCst);
+            let Some(host) = self.mem.lock().clone() else { return };
+            let updates = self.updates.lock();
+            for (_, _, cmd) in submits.iter().skip(from) {
+                for (cb, off, data) in updates.iter().filter(|u| Some(u.0) == *cmd) {
+                    let _ = cb;
+                    for (i, w) in data.chunks(4).enumerate() {
+                        host.put(BASE + off + 4 * i as u64, &[u32::from_le_bytes([w[0], w[1], w[2], w[3]])]);
+                    }
+                }
+            }
+        }
+
         fn complete_all(&self) {
+            self.run_device();
             for s in 0..MAX_QUEUES {
                 self.vals[s].fetch_max(self.top[s].load(Ordering::SeqCst), Ordering::SeqCst);
             }
@@ -1350,7 +1382,7 @@ mod tests {
     }
 
     /// Logs the commands a batch's command buffer is given: (command buffer, what).
-    struct LogOps(Log);
+    struct LogOps(Log, Arc<Fake>);
 
     impl CmdOps for LogOps {
         fn barrier_all(&self, cb: vk::CommandBuffer) {
@@ -1364,6 +1396,7 @@ mod tests {
         }
         fn update_buffer(&self, cb: vk::CommandBuffer, _b: vk::Buffer, offset: u64, data: &[u8]) {
             self.0.lock().push((cb.as_raw(), format!("update {offset:#x} {}", data.len())));
+            self.1.updates.lock().push((cb.as_raw(), offset, data.to_vec()));
         }
         fn copy_buffer(&self, cb: vk::CommandBuffer, _s: vk::Buffer, _d: vk::Buffer, so: u64, d: u64, n: u64) {
             self.0.lock().push((cb.as_raw(), format!("copy {so:#x} {d:#x} {n}")));
@@ -1501,6 +1534,7 @@ mod tests {
         fn new(live: bool) -> Rig {
             let fake = Arc::new(Fake::default());
             let host = Arc::new(SparseHost::new());
+            *fake.mem.lock() = Some(host.clone());
             let spine = Spine::new(fake.clone(), host.clone(), quick());
             if live {
                 spine.set_live();
@@ -1510,7 +1544,7 @@ mod tests {
             let shared = LiveShared::new(arena.clone(), Arc::new(NoShaders), Box::new(NoImages), Box::new(NoDraw));
             let log: Log = Arc::new(Mutex::new(Vec::new()));
             let ring = FakeRing { used: 0, cap: u64::MAX, resets: Arc::new(AtomicU64::new(0)) };
-            let (queue, _dispatch, _draws) = queue_parts(shared, spine.clone(), slot, true, Arc::new(NoSlots), Box::new(LogOps(log.clone())), Box::new(ring));
+            let (queue, _dispatch, _draws) = queue_parts(shared, spine.clone(), slot, true, Arc::new(NoSlots), Box::new(LogOps(log.clone(), fake.clone())), Box::new(ring));
             Rig { fake, host, spine, arena, queue, log, slot }
         }
 
@@ -1542,7 +1576,7 @@ mod tests {
             rec.cp_copy(r.buf(a + 0x1000, 0x40), r.buf(a + 0x2000, 0x40)).unwrap();
             rec.cp_fill(r.buf(a + 0x3000, 0x40), 0xAB).unwrap();
         }
-        r.queue.words(&[(a + 0x4000, 7)], r.spine.write_words(r.slot, vec![(a + 0x4000, 7)], None).unwrap()).unwrap();
+        assert_eq!(r.queue.stream_words(&[(a + 0x4000, 7)], None).unwrap().recorded, 1);
         r.queue.rec.lock().buffer_use(r.buf(a + 0x5000, 0x80), Use::Write);
         assert!(r.queue.recording(), "the queue holds recorded GPU work");
         // The label follows the seven operations (RELEASE_MEM after them in the stream).
@@ -1586,9 +1620,9 @@ mod tests {
         let r = Rig::new(true);
         let w = BASE + 0x2000;
         r.queue.rec.lock().buffer_use(r.buf(BASE + 0x1000, 0x80), Use::Write);
-        let batch = r.spine.write_words(r.slot, vec![(w, 0x55)], None).unwrap();
-        assert_eq!(batch, Some(r.spine.open_value(r.slot)), "behind recorded GPU work the words wait for it");
-        r.queue.words(&[(w, 0x55)], batch).unwrap();
+        assert!(r.spine.would_defer_words(r.slot), "behind recorded GPU work the words wait for it");
+        let s = r.queue.stream_words(&[(w, 0x55)], None).unwrap();
+        assert_eq!((s.recorded, s.batch), (1, Some(r.spine.open_value(r.slot))));
         assert_eq!(r.host.get(w), 0, "not in memory yet");
         let mut out = [0u8; 4];
         r.arena.read(GuestRange { base: w, len: 4 }, &mut out).unwrap();
@@ -1597,6 +1631,41 @@ mod tests {
         r.fake.complete_all();
         r.spine.step(std::time::Instant::now());
         assert_eq!(r.host.get(w), 0x55);
+    }
+
+    #[test]
+    fn live_deferred_word_has_one_writer_the_stream_and_a_game_rewrite_is_not_undone() {
+        let r = Rig::new(true);
+        let w = BASE + 0x2000;
+        r.queue.rec.lock().buffer_use(r.buf(BASE + 0x1000, 0x80), Use::Write);
+        let s = r.queue.stream_words(&[(w, 0x55)], Some((w, 0x55, false))).unwrap();
+        assert_eq!(s.recorded, 1);
+        r.spine.end_submission(r.slot, 1, true).unwrap();
+        // The device runs the batch: the stream's update puts the word in the game's memory, ahead of the batch's completion.
+        r.fake.run_device();
+        assert_eq!(r.host.get(w), 0x55, "the stream wrote the word at its place");
+        // The game sees it and resets it (a label reset) before the batch is published.
+        r.host.put(w, &[0x77]);
+        r.fake.complete_all();
+        r.spine.step(std::time::Instant::now());
+        assert!(r.spine.done_value(r.slot) >= s.batch.unwrap(), "the batch is published");
+        assert_eq!(r.host.get(w), 0x77, "no CPU effect writes the word again");
+        assert_eq!(r.arena.pending(), (0, 0));
+    }
+
+    #[test]
+    fn live_word_after_a_pending_cpu_label_to_its_address_keeps_the_cpu_effect() {
+        let r = Rig::new(true);
+        let w = BASE + 0x2000;
+        r.queue.rec.lock().buffer_use(r.buf(BASE + 0x1000, 0x80), Use::Write);
+        r.spine.release(r.slot, vec![Effect::Label { addr: w, value: 5, wide: false }]).unwrap();
+        assert!(r.spine.cpu_effect_over(r.slot, &[(w, 0)]), "a pending label writes the address");
+        assert!(!r.spine.cpu_effect_over(r.slot, &[(w + 4, 0)]));
+        // Once published it no longer holds the stream back.
+        r.spine.end_submission(r.slot, 1, true).unwrap();
+        r.fake.complete_all();
+        r.spine.step(std::time::Instant::now());
+        assert!(!r.spine.cpu_effect_over(r.slot, &[(w, 0)]));
     }
 
     // ---- must change nothing: native options off ----

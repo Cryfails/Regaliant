@@ -67,6 +67,9 @@ struct DispatchRow {
     /// The native spec has none of them (`compute::native_spec`).
     modes: Vec<&'static str>,
     outcome: Result<u64, String>,
+    /// The dyn_buffers form of the shape (the program reads its buffers by device address), made for every program that has a
+    /// buffer: a dispatch whose V# a shader of the frame wrote can only use it (`resolve.rs`).
+    variant: Option<u64>,
 }
 
 #[derive(Default)]
@@ -93,7 +96,7 @@ impl State {
         let clean: CleanRegs = clean_copy(c.regs);
         let addr = (((clean.sh(0x20C) as u64) | ((clean.sh(0x20D) as u64 & 0xFF) << 32)) << 8) as u64;
         let (rsrc2, threads) = (clean.sh(0x213), [clean.sh(0x207), clean.sh(0x208), clean.sh(0x209)]);
-        let mut row = DispatchRow { queue: queue.to_string(), index, at: c.at, addr, code_hash: None, header: None, wave64, regs: "-", from_regs: None, modes: Vec::new(), outcome: Err(String::new()) };
+        let mut row = DispatchRow { queue: queue.to_string(), index, at: c.at, addr, code_hash: None, header: None, wave64, regs: "-", from_regs: None, modes: Vec::new(), outcome: Err(String::new()), variant: None };
         row.outcome = (|| -> Result<u64, String> {
             if addr == 0 {
                 return Err("cs_pgm_unset".into());
@@ -150,6 +153,11 @@ impl State {
             // functions the dispatch consumer checks them by), not the old core's prepared spec.
             let resources = resource_specs(&capture, &prepared.found.resources).map_err(|e| e.to_string())?;
             let shape = ComputeShape { capture, wave64, resources, addresses: false };
+            // The program with every buffer read by address: the store builder lowers it only in a bindless store, and names the
+            // refusal when it cannot.
+            if shape.resources.iter().any(|r| matches!(r, rdna::translate::ResSpec::Buffer { .. })) {
+                row.variant = Some(self.compute.add(ComputeShape { addresses: true, ..shape.clone() }));
+            }
             Ok(self.compute.add(shape))
         })();
         self.dispatches.push(row);
@@ -171,6 +179,9 @@ impl State {
         for r in &mut self.dispatches {
             if r.from_regs.is_some() && seen[&r.addr].len() > 1 {
                 if let Ok(id) = r.outcome {
+                    self.compute.remove(id);
+                }
+                if let Some(id) = r.variant.take() {
                     self.compute.remove(id);
                 }
                 r.outcome = Err("eboot_regs_vary".into());
@@ -425,7 +436,7 @@ mod tests {
         let id = state.compute.add(ComputeShape { capture, wave64: true, resources: Vec::new(), addresses: false });
         state.dispatches.push(DispatchRow {
             queue: "gfx".into(), index: state.dispatches.len() as u64, at: 0, addr, code_hash: None, header: None, wave64: true,
-            regs: "no_header", from_regs: Some((rsrc2, [64, 1, 1])), modes: Vec::new(), outcome: Ok(id),
+            regs: "no_header", from_regs: Some((rsrc2, [64, 1, 1])), modes: Vec::new(), outcome: Ok(id), variant: None,
         });
     }
 
@@ -436,7 +447,7 @@ mod tests {
         for (at, why) in [(0x11e0_0007_9cu64, "wave_mode_unproven:per_lane,lane_votes"), (0x11e0_0010_78, "compute_image_table"), (0x11e0_0010_78, "prepare_cs: a b")] {
             state.dispatches.push(DispatchRow {
                 queue: "gfx".into(), index: 1, at, addr: 0x9000, code_hash: None, header: None, wave64: true, regs: "-",
-                from_regs: None, modes: Vec::new(), outcome: Err(why.to_string()),
+                from_regs: None, modes: Vec::new(), outcome: Err(why.to_string()), variant: None,
             });
         }
         let text = refusal_rows(&state);

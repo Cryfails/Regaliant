@@ -243,8 +243,12 @@ fn compute_entries(
             Ok(lowered) => lowered,
             Err(refusal) => {
                 tally.refuse(&refusal.name);
-                // The lookup finds no program for this id: it gives back this name (`SavedStore::compute`).
-                list.refuse(shape.capture.code_hash, shape.wave64, &refusal.name);
+                // The lookup finds no program for this id: it gives back this name (`SavedStore::compute`). A dyn_buffers variant
+                // that cannot be made names nothing here: the plain program's own name stands, and a dispatch that needs the
+                // variant is `store_miss_dyn`.
+                if !shape.addresses {
+                    list.refuse(shape.capture.code_hash, shape.wave64, &refusal.name);
+                }
                 continue;
             }
         };

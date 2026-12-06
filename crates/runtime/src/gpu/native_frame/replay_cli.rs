@@ -297,6 +297,13 @@ fn replay(a: &ReplayArgs) -> Result<(), String> {
         std::fs::write(&txt, format!("{}{}\n", run.text, native.summary)).map_err(|e| format!("{}: {e}", txt.display()))?;
         let holes_txt = a.out.join(format!("holes-{i}.txt"));
         std::fs::write(&holes_txt, &native.holes_txt).map_err(|e| format!("{}: {e}", holes_txt.display()))?;
+        // The programs a dispatch with a V# a shader wrote found no dyn_buffers variant of (`resolve::note_want`): rows for the
+        // store builder's input, none when nothing was missing.
+        let wants = super::resolve::want_rows();
+        if !wants.is_empty() {
+            let path = a.out.join(format!("gpu-wants-{i}.txt"));
+            std::fs::write(&path, wants).map_err(|e| format!("{}: {e}", path.display()))?;
+        }
         if a.census {
             let c = super::census::run(&save, &host, i, a.a7.as_deref())?;
             let (rows, groups) = (a.out.join(format!("census-{i}.txt")), a.out.join(format!("census-{i}-groups.txt")));

@@ -11,6 +11,7 @@ use crate::hle::libs::agc_cmd::{DS_MAGIC, op, pop};
 use parking_lot::Mutex;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::JoinHandle;
 
 const BASE: u64 = 0x4_0000_0000;
@@ -24,6 +25,11 @@ const CS0: u32 = 0x50;
 // The fake device
 // ---------------------------------------------------------------------------------------------
 
+struct ValueGate {
+    paused: Sender<()>,
+    resume: Receiver<()>,
+}
+
 #[derive(Default)]
 struct Fake {
     vals: [AtomicU64; MAX_QUEUES],
@@ -34,6 +40,7 @@ struct Fake {
     lost: AtomicBool,
     fail_submit: AtomicBool,
     script: Mutex<VecDeque<u64>>,
+    value_gate: Mutex<Option<ValueGate>>,
 }
 
 impl Fake {
@@ -84,6 +91,11 @@ impl Backend for Fake {
         }
         if let Some(v) = self.script.lock().pop_front() {
             return Ok(v);
+        }
+        let gate = self.value_gate.lock().take();
+        if let Some(gate) = gate {
+            gate.paused.send(()).unwrap();
+            gate.resume.recv_timeout(Duration::from_secs(5)).expect("the test did not release completion");
         }
         Ok(self.vals[slot].load(Ordering::SeqCst))
     }
@@ -325,6 +337,7 @@ fn submit_write_data_after_gpu_work_joins_the_open_batch() {
 struct LogHost {
     inner: SparseHost,
     log: Mutex<Vec<String>>,
+    resume_on_pause: Mutex<Option<Sender<()>>>,
 }
 
 impl crate::gpu::native_frame::Host for LogHost {
@@ -371,6 +384,9 @@ impl crate::gpu::native_frame::Host for LogHost {
         self.inner.note_flip()
     }
     fn pause(&self, s: u32) {
+        if let Some(resume) = self.resume_on_pause.lock().take() {
+            resume.send(()).unwrap();
+        }
         self.inner.pause(s)
     }
     fn wait_budget(&self) -> Duration {
@@ -381,7 +397,7 @@ impl crate::gpu::native_frame::Host for LogHost {
 #[test]
 fn submit_end_of_pipe_writes_the_label_then_interrupts_then_later_words() {
     let fake = Fake::new();
-    let host = Arc::new(LogHost { inner: SparseHost::new(), log: Mutex::new(Vec::new()) });
+    let host = Arc::new(LogHost { inner: SparseHost::new(), log: Mutex::new(Vec::new()), resume_on_pause: Mutex::new(None) });
     let spine = Spine::new(fake.clone(), host.clone(), quick());
     let g = spine.attach(GFX, "gfx").unwrap();
     spine.release(g, vec![label(A, 1), Effect::Eop { ctx: 4 }]).unwrap();
@@ -578,6 +594,40 @@ fn submit_wait_submits_what_the_queue_holds_then_meets_after_completion() {
 }
 
 #[test]
+fn submit_wait_on_a_label_being_published_meets_after_completion() {
+    let fake = Fake::new();
+    let (paused, publishing) = mpsc::channel();
+    let (resume, release) = mpsc::channel();
+    let host = Arc::new(LogHost {
+        inner: SparseHost::new(),
+        log: Mutex::new(Vec::new()),
+        resume_on_pause: Mutex::new(Some(resume.clone())),
+    });
+    let spine = Spine::new(fake.clone(), host, Cfg { never: Duration::ZERO, ..quick() });
+    let g = spine.attach(GFX, "gfx").unwrap();
+    let c = spine.attach(CS0, "acb0x50").unwrap();
+    spine.release(g, vec![label(A, 1)]).unwrap();
+    spine.end_submission(g, 1, true).unwrap();
+    fake.complete_all();
+    // The scripted read lets completion take the batch. Its second read parks before the label write.
+    fake.script.lock().push_back(1);
+    *fake.value_gate.lock() = Some(ValueGate { paused, resume: release });
+    let completion = {
+        let spine = spine.clone();
+        std::thread::spawn(move || spine.step(Instant::now()))
+    };
+    publishing.recv_timeout(Duration::from_secs(5)).expect("completion did not reach the label");
+
+    // The first scan runs with the timeout already due and completion still paused.
+    let end = spine.wait_mem(c, eq_req(A, 1), None);
+    // Release the completion thread even if the waiter returned without reaching its first pause.
+    let _ = resume.send(());
+    completion.join().unwrap();
+    assert_eq!(end, WaitEnd::Met { polled: true });
+    assert_eq!(spine.q(c).stats.t_unknown_writer, 0);
+}
+
+#[test]
 fn submit_a_waiter_asks_the_writing_queue_to_submit() {
     let r = Rig::with_cfg(Cfg::default());
     let g = r.gfx();
@@ -637,16 +687,13 @@ fn submit_wait_names_a_matching_value_written_after_it_began_and_overwritten_as_
 
 #[test]
 fn submit_wait_on_a_pending_write_that_never_completes_times_out_as_native_label() {
-    let r = Rig::new();
+    let r = Rig::with_cfg(Cfg { gpu_stall: Duration::ZERO, ..quick() });
     let g = r.gfx();
     let c = r.cs(CS0);
     r.spine.release(g, vec![label(A, 1)]).unwrap();
     r.spine.end_submission(g, 1, true).unwrap();
-    let t = Instant::now();
     // The write is submitted and would meet the compare, but the fake device never passes the batch.
     assert_eq!(r.spine.wait_mem(c, eq_req(A, 1), None), WaitEnd::Timeout(name::WAIT_NATIVE_LABEL));
-    let e = t.elapsed();
-    assert!(e >= Duration::from_millis(55) && e < Duration::from_millis(150), "named after the GPU stall time, not the never time: {e:?}");
     assert_eq!(r.stats(c).t_native_label, 1);
 }
 

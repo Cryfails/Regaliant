@@ -180,9 +180,9 @@ struct Q {
     open: Batch,
     closed: VecDeque<Batch>,
     inflight: VecDeque<Batch>,
-    /// The completion thread is running a batch's effects.
-    taken: bool,
-    /// Effects not yet run (open, closed, inflight and taken).
+    /// Batches removed from inflight whose effects the completion thread is publishing.
+    publishing: Option<Arc<Vec<Batch>>>,
+    /// Effects not yet retired (open, closed, inflight and publishing).
     pending: u64,
     submitted: u64,
     done: u64,
@@ -205,7 +205,7 @@ impl Q {
             open: Batch::default(),
             closed: VecDeque::new(),
             inflight: VecDeque::new(),
-            taken: false,
+            publishing: None,
             pending: 0,
             submitted: 0,
             done: 0,
@@ -247,6 +247,8 @@ struct Pending {
     unsubmitted: u8,
     /// Some queue's newest pending write meets the compare.
     meets: bool,
+    /// The completion thread is publishing a batch that writes the address.
+    publishing: bool,
 }
 
 /// A WAIT_REG_MEM against guest memory.
@@ -687,9 +689,11 @@ impl Spine {
                 return;
             }
         };
-        let mut run: Vec<Batch> = Vec::new();
-        {
+        let run = {
             let mut q = self.q(slot);
+            if q.publishing.is_some() {
+                return;
+            }
             if reached > q.seen_reached {
                 q.seen_reached = reached;
                 q.last_progress = now;
@@ -699,20 +703,20 @@ impl Spine {
                 q.stats.gpu_stall += 1;
                 warn_rows(&format!("NFRAME WAIT slot={slot} gpu_stall=1 in_flight={} reached={reached} submitted={}", q.inflight.len(), q.submitted));
             }
+            let mut run = Vec::new();
             while q.inflight.front().is_some_and(|b| b.value <= reached) {
-                let b = q.inflight.pop_front().unwrap();
-                run.push(b);
+                run.push(q.inflight.pop_front().unwrap());
             }
-            if !run.is_empty() {
-                q.taken = true;
+            if run.is_empty() {
+                return;
             }
-        }
-        if run.is_empty() {
-            return;
-        }
+            let run = Arc::new(run);
+            q.publishing = Some(Arc::clone(&run));
+            run
+        };
         let mut acc = QStats::default();
         let mut effects = 0u64;
-        for b in &run {
+        for b in run.iter() {
             effects += b.effects.len() as u64;
             if b.effects.iter().any(Effect::end_of_pipe) {
                 // The proof: the queue's counter, read again, is at least the batch's value at every end-of-pipe write.
@@ -726,6 +730,7 @@ impl Spine {
                     }
                     Err(e) => {
                         self.fail(e, "vkGetSemaphoreCounterValue");
+                        self.q(slot).publishing = None;
                         return;
                     }
                 }
@@ -739,12 +744,12 @@ impl Spine {
             let mut q = self.q(slot);
             q.done = q.done.max(last);
             self.done_a[slot].fetch_max(q.done, Ordering::AcqRel);
-            q.taken = false;
+            q.publishing = None;
             q.pending = q.pending.saturating_sub(effects);
             q.stats.add(&acc);
             self.advance_ct(slot, &mut q);
+            self.wake_all();
         }
-        self.wake_all();
     }
 
     fn run_effect(&self, slot: usize, e: &Effect, observed: Instant, acc: &mut QStats) {
@@ -839,15 +844,23 @@ impl Spine {
             let mut newest: Option<(u64, bool)> = None;
             let mut unsub = false;
             let mut scan = |b: &Batch, unsubmitted: bool| {
+                let mut writes_address = false;
                 for e in &b.effects {
                     if let Some(w) = Self::effect_value(e, req.addr) {
                         newest = Some(w);
+                        writes_address = true;
                         if unsubmitted {
                             unsub = true;
                         }
                     }
                 }
+                writes_address
             };
+            if let Some(batches) = &q.publishing {
+                for b in batches.iter() {
+                    p.publishing |= scan(b, false);
+                }
+            }
             for b in &q.inflight {
                 scan(b, false);
             }
@@ -960,8 +973,11 @@ impl Spine {
                         facts.cycle
                     ));
                 }
-                if let Some(n) = waits::classify(now - start, &self.cfg, facts) {
-                    break WaitEnd::Timeout(n);
+                // A reached batch can still be writing the word and recording its history.
+                if !p.publishing {
+                    if let Some(n) = waits::classify(now - start, &self.cfg, facts) {
+                        break if ok(read()) { WaitEnd::Met { polled: true } } else { WaitEnd::Timeout(n) };
+                    }
                 }
             }
             if spins < 200 {

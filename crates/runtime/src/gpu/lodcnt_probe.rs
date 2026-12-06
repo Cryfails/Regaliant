@@ -28,6 +28,16 @@ const VNAMES: [&str; 1] = ["V0"];
 // (bit31 = 0 variant, bit31 = 1 variant)
 const PAIRS: [(usize, usize); 6] = [(1, 0), (3, 2), (5, 4), (7, 6), (9, 8), (11, 10)];
 const SECT: [&str; 3] = ["sample", "gather", "fetch"];
+// The pixel-shader pass (implicit LOD from screen-space derivatives): one draw per (variant, sampler), a 192 x 32 pixel strip each.
+const NSP: usize = 7; // samplers: 4 from the driver, 2 raw title S#, 1 anisotropic (driver, max anisotropy 16)
+const NSC: usize = 6; // screen-space scales: the footprint is 2^k texels per pixel in x, k = 0..5
+const PCELL: u32 = 32; // pixels per cell edge
+const PW: u32 = NSC as u32 * PCELL; // 192 pixels per strip row
+const PVH: u32 = NSP as u32 * PCELL; // 224 rows per variant
+const PH: u32 = NV as u32 * PVH; // render target rows
+const PIX_VAR_WORDS: usize = (PW * PVH * 4) as usize;
+const PIX_SENTINEL: u32 = 0xA5A5_A5A5;
+const ANISO_IDX: usize = 6;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Kind {
@@ -650,6 +660,132 @@ fn build_rt_fs() -> Vec<u32> {
 }
 
 // ---------------------------------------------------------------------------------------------
+// The pixel-shader pass: OpImageSampleImplicitLod, the LOD comes from the derivatives of the coordinate over the 2 x 2 quad.
+// Push constants: [image slot, sampler index, w, h, d, anisotropic (0/1), 0, 0]. FragCoord x / 32 is the scale index k: the
+// footprint is 2^k texels per pixel (the anisotropic sampler is drawn 8:1 stretched in x). The result words go to an RGBA32UI
+// render target unchanged.
+// ---------------------------------------------------------------------------------------------
+
+fn build_pix_fs(kind: Kind, uint: bool) -> Vec<u32> {
+    let mut b = Builder::new();
+    b.set_version(1, 3);
+    b.capability(spirv::Capability::Shader);
+    b.memory_model(spirv::AddressingModel::Logical, spirv::MemoryModel::GLSL450);
+    let t_void = b.type_void();
+    let t_fn = b.type_function(t_void, []);
+    let t_u32 = b.type_int(32, 0);
+    let t_f32 = b.type_float(32, None);
+    let t_v2f = b.type_vector(t_f32, 2);
+    let t_v3f = b.type_vector(t_f32, 3);
+    let t_v4f = b.type_vector(t_f32, 4);
+    let t_v4u = b.type_vector(t_u32, 4);
+    let t_bool = b.type_bool();
+    let t_elem = if uint { t_u32 } else { t_f32 };
+    let t_v4e = if uint { t_v4u } else { t_v4f };
+    let (dim, arrayed) = match kind {
+        Kind::D2 => (spirv::Dim::Dim2D, 0),
+        Kind::Arr => (spirv::Dim::Dim2D, 1),
+        Kind::D3 => (spirv::Dim::Dim3D, 0),
+    };
+    let t_img = b.type_image(t_elem, dim, 2, arrayed, 0, 1, spirv::ImageFormat::Unknown, None);
+    let t_smp = b.type_sampler();
+    let t_simg = b.type_sampled_image(t_img);
+    let cu = |b: &mut Builder, v: u32| b.constant_bit32(t_u32, v);
+    let cf = |b: &mut Builder, v: f32| b.constant_bit32(t_f32, v.to_bits());
+    let c_nv = cu(&mut b, NV as u32);
+    let c_nsp = cu(&mut b, NSP as u32);
+    let t_arr_img = b.type_array(t_img, c_nv);
+    let t_arr_smp = b.type_array(t_smp, c_nsp);
+    let t_p_arr_img = b.type_pointer(None, spirv::StorageClass::UniformConstant, t_arr_img);
+    let t_p_arr_smp = b.type_pointer(None, spirv::StorageClass::UniformConstant, t_arr_smp);
+    let t_p_img = b.type_pointer(None, spirv::StorageClass::UniformConstant, t_img);
+    let t_p_smp = b.type_pointer(None, spirv::StorageClass::UniformConstant, t_smp);
+    let v_imgs = b.variable(t_p_arr_img, None, spirv::StorageClass::UniformConstant, None);
+    let v_smps = b.variable(t_p_arr_smp, None, spirv::StorageClass::UniformConstant, None);
+    let lit = |v: u32| [Operand::LiteralBit32(v)];
+    b.decorate(v_imgs, spirv::Decoration::DescriptorSet, lit(0));
+    b.decorate(v_imgs, spirv::Decoration::Binding, lit(0));
+    b.decorate(v_smps, spirv::Decoration::DescriptorSet, lit(1));
+    b.decorate(v_smps, spirv::Decoration::Binding, lit(0));
+    let t_pc = b.type_struct([t_u32; 8]);
+    b.decorate(t_pc, spirv::Decoration::Block, []);
+    for i in 0..8u32 {
+        b.member_decorate(t_pc, i, spirv::Decoration::Offset, lit(i * 4));
+    }
+    let t_p_pc = b.type_pointer(None, spirv::StorageClass::PushConstant, t_pc);
+    let t_p_pc_u32 = b.type_pointer(None, spirv::StorageClass::PushConstant, t_u32);
+    let v_pc = b.variable(t_p_pc, None, spirv::StorageClass::PushConstant, None);
+    let t_p_in_v4 = b.type_pointer(None, spirv::StorageClass::Input, t_v4f);
+    let t_p_out_v4u = b.type_pointer(None, spirv::StorageClass::Output, t_v4u);
+    let v_frag = b.variable(t_p_in_v4, None, spirv::StorageClass::Input, None);
+    let v_out = b.variable(t_p_out_v4u, None, spirv::StorageClass::Output, None);
+    b.decorate(v_frag, spirv::Decoration::BuiltIn, [Operand::BuiltIn(spirv::BuiltIn::FragCoord)]);
+    b.decorate(v_out, spirv::Decoration::Location, lit(0));
+    let (c0, c1, c5, c7, c31) = (cu(&mut b, 0), cu(&mut b, 1), cu(&mut b, 5), cu(&mut b, 7), cu(&mut b, 31));
+    let cs: Vec<u32> = (0..8u32).map(|i| cu(&mut b, i)).collect();
+    let (f_half, f_eighth) = (cf(&mut b, 0.5), cf(&mut b, 0.125));
+    let f = b.begin_function(t_void, None, spirv::FunctionControl::NONE, t_fn).unwrap();
+    b.begin_block(None).unwrap();
+    let mut pcw = Vec::new();
+    for i in 0..8usize {
+        let p = b.access_chain(t_p_pc_u32, None, v_pc, [cs[i]]).unwrap();
+        pcw.push(b.load(t_u32, None, p, None, []).unwrap());
+    }
+    let (img_idx, smp_idx, pw, ph, pd, an) = (pcw[0], pcw[1], pcw[2], pcw[3], pcw[4], pcw[5]);
+    let fc = b.load(t_v4f, None, v_frag, None, []).unwrap();
+    let fx = b.composite_extract(t_f32, None, fc, [0]).unwrap();
+    let fy = b.composite_extract(t_f32, None, fc, [1]).unwrap();
+    let ix = b.convert_f_to_u(t_u32, None, fx).unwrap();
+    let iy = b.convert_f_to_u(t_u32, None, fy).unwrap();
+    let k = b.shift_right_logical(t_u32, None, ix, c5).unwrap();
+    let cx = b.bitwise_and(t_u32, None, ix, c31).unwrap();
+    let cy = b.bitwise_and(t_u32, None, iy, c31).unwrap();
+    let one_k = b.shift_left_logical(t_u32, None, c1, k).unwrap();
+    let fxk = b.convert_u_to_f(t_f32, None, one_k).unwrap();
+    let wf = b.convert_u_to_f(t_f32, None, pw).unwrap();
+    let hf = b.convert_u_to_f(t_f32, None, ph).unwrap();
+    let df = b.convert_u_to_f(t_f32, None, pd).unwrap();
+    let cxf = b.convert_u_to_f(t_f32, None, cx).unwrap();
+    let cxf = b.f_add(t_f32, None, cxf, f_half).unwrap();
+    let cyf = b.convert_u_to_f(t_f32, None, cy).unwrap();
+    let cyf = b.f_add(t_f32, None, cyf, f_half).unwrap();
+    let is_an = b.i_equal(t_bool, None, an, c1).unwrap();
+    let fxk8 = b.f_mul(t_f32, None, fxk, f_eighth).unwrap();
+    let fyk = b.select(t_f32, None, is_an, fxk8, fxk).unwrap();
+    let un = b.f_mul(t_f32, None, cxf, fxk).unwrap();
+    let u = b.f_div(t_f32, None, un, wf).unwrap();
+    let vn = b.f_mul(t_f32, None, cyf, fyk).unwrap();
+    let v = b.f_div(t_f32, None, vn, hf).unwrap();
+    let coord = match kind {
+        Kind::D2 => b.composite_construct(t_v2f, None, [u, v]).unwrap(),
+        Kind::Arr => {
+            let l = b.bitwise_and(t_u32, None, cx, c7).unwrap();
+            let lf = b.convert_u_to_f(t_f32, None, l).unwrap();
+            b.composite_construct(t_v3f, None, [u, v, lf]).unwrap()
+        }
+        Kind::D3 => {
+            let wn = b.f_mul(t_f32, None, cyf, fxk).unwrap();
+            let w = b.f_div(t_f32, None, wn, df).unwrap();
+            b.composite_construct(t_v3f, None, [u, v, w]).unwrap()
+        }
+    };
+    let pi = b.access_chain(t_p_img, None, v_imgs, [img_idx]).unwrap();
+    let im = b.load(t_img, None, pi, None, []).unwrap();
+    let ps = b.access_chain(t_p_smp, None, v_smps, [smp_idx]).unwrap();
+    let sm = b.load(t_smp, None, ps, None, []).unwrap();
+    let si = b.sampled_image(t_simg, None, im, sm).unwrap();
+    let res = b.image_sample_implicit_lod(t_v4e, None, si, coord, None, []).unwrap();
+    let out = if uint { res } else { b.bitcast(t_v4u, None, res).unwrap() };
+    b.store(v_out, out, None, []).unwrap();
+    let _ = c0;
+    b.ret().unwrap();
+    b.end_function().unwrap();
+    b.entry_point(spirv::ExecutionModel::Fragment, f, "main", [v_frag, v_out]);
+    b.execution_mode(f, spirv::ExecutionMode::OriginUpperLeft, []);
+    b.module().assemble()
+}
+
+// ---------------------------------------------------------------------------------------------
 // Vulkan plumbing
 // ---------------------------------------------------------------------------------------------
 
@@ -717,10 +853,13 @@ impl Ctx {
         let qci = [vk::DeviceQueueCreateInfo::default().queue_family_index(qf).queue_priorities(&pri)];
         let mut en_db = vk::PhysicalDeviceDescriptorBufferFeaturesEXT::default().descriptor_buffer(true);
         let mut en12 = vk::PhysicalDeviceVulkan12Features::default().buffer_device_address(true);
-        let feats = vk::PhysicalDeviceFeatures::default().texture_compression_bc(true).shader_sampled_image_array_dynamic_indexing(true);
+        let feats = vk::PhysicalDeviceFeatures::default().texture_compression_bc(true).shader_sampled_image_array_dynamic_indexing(true).sampler_anisotropy(true);
         let mut icf = vk::PhysicalDeviceImageCompressionControlFeaturesEXT::default();
         let mut f2b = vk::PhysicalDeviceFeatures2::default().push_next(&mut icf);
         inst.get_physical_device_features2(pd, &mut f2b);
+        if f2b.features.sampler_anisotropy == 0 {
+            return Err("samplerAnisotropy missing".into());
+        }
         let icc = has(ash::ext::image_compression_control::NAME) && icf.image_compression_control != 0;
         let mut en_icc = vk::PhysicalDeviceImageCompressionControlFeaturesEXT::default().image_compression_control(true);
         let mut en13 = vk::PhysicalDeviceVulkan13Features::default().dynamic_rendering(true);
@@ -1113,10 +1252,278 @@ struct Verdict {
     b_min: Option<u64>,
     fetch_note: String,
     run_hash: u64,
+    // the pixel pass (implicit LOD)
+    pix_variants: u64,
+    pix_differing_variants: u64,
+    pix_differing_px: u64,
+    pix_first: Option<String>,
+    px_x_min: Option<u64>,
+    px_b_min: Option<u64>,
+    pix_unwritten: u64,
+    mip_note: String,
+    mips_seen: Vec<u32>,
+    w6_bit21: [u32; 2],
+    pix_hash: u64,
+    /// One tab-separated row per descriptor variant run: pass, texture, view, round, slot, bit25, bank, hash, differing.
+    rows: Vec<String>,
+    /// What the probe requires of itself (live controls, DCC bit, more than one mip chosen); reported, asserted by the test.
+    problems: Vec<String>,
 }
 
 struct TexOut {
     hashes: [u64; NV],
+}
+
+// ---------------------------------------------------------------------------------------------
+// The pixel pass: pipelines, descriptor buffers, the render target and its readback buffer
+// ---------------------------------------------------------------------------------------------
+
+struct Pix {
+    sl0: vk::DescriptorSetLayout,
+    sl1: vk::DescriptorSetLayout,
+    pl: vk::PipelineLayout,
+    pipes: Vec<vk::Pipeline>,
+    res: Buf,
+    samp: Buf,
+    off_img: u64,
+    rt: vk::Image,
+    rtmem: vk::DeviceMemory,
+    rtv: vk::ImageView,
+    rbuf: Buf,
+}
+
+impl Pix {
+    unsafe fn new(cx: &Ctx, sdesc: &[[u32; 4]]) -> R<Pix> {
+        let dev = &cx.dev;
+        let fs = vk::ShaderStageFlags::FRAGMENT;
+        let l0 = [vk::DescriptorSetLayoutBinding::default().binding(0).descriptor_type(vk::DescriptorType::SAMPLED_IMAGE).descriptor_count(NV as u32).stage_flags(fs)];
+        let l1 = [vk::DescriptorSetLayoutBinding::default().binding(0).descriptor_type(vk::DescriptorType::SAMPLER).descriptor_count(NSP as u32).stage_flags(fs)];
+        let sl0 = ve(dev.create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default().flags(vk::DescriptorSetLayoutCreateFlags::DESCRIPTOR_BUFFER_EXT).bindings(&l0), None), "pix dsl0")?;
+        let sl1 = ve(dev.create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default().flags(vk::DescriptorSetLayoutCreateFlags::DESCRIPTOR_BUFFER_EXT).bindings(&l1), None), "pix dsl1")?;
+        let pcr = [vk::PushConstantRange::default().stage_flags(fs).offset(0).size(32)];
+        let sls = [sl0, sl1];
+        let pl = ve(dev.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&sls).push_constant_ranges(&pcr), None), "pix pipeline layout")?;
+        let vs_code = build_rt_vs();
+        let vs = ve(dev.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&vs_code), None), "pix vs")?;
+        let mut pipes = Vec::new();
+        for &(kd, ui) in &[(Kind::D2, false), (Kind::D2, true), (Kind::Arr, false), (Kind::D3, false)] {
+            let code = build_pix_fs(kd, ui);
+            let fsm = ve(dev.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None), "pix fs")?;
+            let stages = [
+                vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::VERTEX).module(vs).name(c"main"),
+                vk::PipelineShaderStageCreateInfo::default().stage(fs).module(fsm).name(c"main"),
+            ];
+            let vi = vk::PipelineVertexInputStateCreateInfo::default();
+            let ia = vk::PipelineInputAssemblyStateCreateInfo::default().topology(vk::PrimitiveTopology::TRIANGLE_LIST);
+            let vp = vk::PipelineViewportStateCreateInfo::default().viewport_count(1).scissor_count(1);
+            let rs = vk::PipelineRasterizationStateCreateInfo::default().polygon_mode(vk::PolygonMode::FILL).cull_mode(vk::CullModeFlags::NONE).front_face(vk::FrontFace::COUNTER_CLOCKWISE).line_width(1.0);
+            let ms = vk::PipelineMultisampleStateCreateInfo::default().rasterization_samples(vk::SampleCountFlags::TYPE_1);
+            let cba = [vk::PipelineColorBlendAttachmentState::default().color_write_mask(vk::ColorComponentFlags::RGBA)];
+            let cb = vk::PipelineColorBlendStateCreateInfo::default().attachments(&cba);
+            let dyns = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR];
+            let dy = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dyns);
+            let fmts = [vk::Format::R32G32B32A32_UINT];
+            let mut pr = vk::PipelineRenderingCreateInfo::default().color_attachment_formats(&fmts);
+            let gci = [vk::GraphicsPipelineCreateInfo::default()
+                .flags(vk::PipelineCreateFlags::DESCRIPTOR_BUFFER_EXT)
+                .stages(&stages)
+                .vertex_input_state(&vi)
+                .input_assembly_state(&ia)
+                .viewport_state(&vp)
+                .rasterization_state(&rs)
+                .multisample_state(&ms)
+                .color_blend_state(&cb)
+                .dynamic_state(&dy)
+                .layout(pl)
+                .push_next(&mut pr)];
+            let p = dev.create_graphics_pipelines(vk::PipelineCache::null(), &gci, None).map_err(|(_, e)| format!("create_graphics_pipelines: {e:?}"))?;
+            pipes.push(p[0]);
+            dev.destroy_shader_module(fsm, None);
+        }
+        dev.destroy_shader_module(vs, None);
+        let size0 = align_up(cx.db.get_descriptor_set_layout_size(sl0), cx.desc_align);
+        let off_img = cx.db.get_descriptor_set_layout_binding_offset(sl0, 0);
+        let size1 = align_up(cx.db.get_descriptor_set_layout_size(sl1), cx.desc_align);
+        let off_samp = cx.db.get_descriptor_set_layout_binding_offset(sl1, 0);
+        let res = cx.buf(size0.max(4096), vk::BufferUsageFlags::RESOURCE_DESCRIPTOR_BUFFER_EXT, true)?;
+        let samp = cx.buf(size1.max(4096), vk::BufferUsageFlags::SAMPLER_DESCRIPTOR_BUFFER_EXT, true)?;
+        assert_eq!(sdesc.len(), NSP);
+        for (i, w) in sdesc.iter().enumerate() {
+            for j in 0..4 {
+                std::ptr::copy_nonoverlapping(w[j].to_le_bytes().as_ptr(), samp.ptr.add(off_samp as usize + i * 16 + j * 4), 4);
+            }
+        }
+        // render target
+        let rt = ve(
+            dev.create_image(
+                &vk::ImageCreateInfo::default()
+                    .image_type(vk::ImageType::TYPE_2D)
+                    .format(vk::Format::R32G32B32A32_UINT)
+                    .extent(vk::Extent3D { width: PW, height: PH, depth: 1 })
+                    .mip_levels(1)
+                    .array_layers(1)
+                    .samples(vk::SampleCountFlags::TYPE_1)
+                    .tiling(vk::ImageTiling::OPTIMAL)
+                    .usage(vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::TRANSFER_SRC)
+                    .initial_layout(vk::ImageLayout::UNDEFINED),
+                None,
+            ),
+            "pix rt",
+        )?;
+        let rq = dev.get_image_memory_requirements(rt);
+        let mt = cx.mem_type(rq.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL).ok_or("no device-local type")?;
+        let rtmem = ve(dev.allocate_memory(&vk::MemoryAllocateInfo::default().allocation_size(rq.size).memory_type_index(mt), None), "pix rt mem")?;
+        ve(dev.bind_image_memory(rt, rtmem, 0), "pix rt bind")?;
+        let rtv = ve(
+            dev.create_image_view(
+                &vk::ImageViewCreateInfo::default().image(rt).view_type(vk::ImageViewType::TYPE_2D).format(vk::Format::R32G32B32A32_UINT).subresource_range(vk::ImageSubresourceRange { aspect_mask: vk::ImageAspectFlags::COLOR, base_mip_level: 0, level_count: 1, base_array_layer: 0, layer_count: 1 }),
+                None,
+            ),
+            "pix rt view",
+        )?;
+        let rbuf = cx.buf(PW as u64 * PH as u64 * 16, vk::BufferUsageFlags::TRANSFER_DST, false)?;
+        Ok(Pix { sl0, sl1, pl, pipes, res, samp, off_img, rt, rtmem, rtv, rbuf })
+    }
+
+    /// One round: the NV image descriptors `var`, every (slot, sampler) drawn as one strip. Returns the readback words (valid until the next round).
+    unsafe fn round<'a>(&'a self, cx: &Ctx, kind_idx: usize, tx: &Tex, var: &[[u32; 8]; NV]) -> R<&'a [u32]> {
+        let dev = &cx.dev;
+        for i in 0..NV {
+            for j in 0..8 {
+                let o = self.off_img as usize + i * 32 + j * 4;
+                std::ptr::copy_nonoverlapping(var[i][j].to_le_bytes().as_ptr(), self.res.ptr.add(o), 4);
+            }
+        }
+        let range = vk::ImageSubresourceRange { aspect_mask: vk::ImageAspectFlags::COLOR, base_mip_level: 0, level_count: 1, base_array_layer: 0, layer_count: 1 };
+        cx.submit(|cb| {
+            let b1 = [vk::ImageMemoryBarrier::default().image(self.rt).subresource_range(range).old_layout(vk::ImageLayout::UNDEFINED).new_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL).dst_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE).src_queue_family_index(vk::QUEUE_FAMILY_IGNORED).dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)];
+            dev.cmd_pipeline_barrier(cb, vk::PipelineStageFlags::TOP_OF_PIPE, vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT, vk::DependencyFlags::empty(), &[], &[], &b1);
+            let att = [vk::RenderingAttachmentInfo::default()
+                .image_view(self.rtv)
+                .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+                .load_op(vk::AttachmentLoadOp::CLEAR)
+                .store_op(vk::AttachmentStoreOp::STORE)
+                .clear_value(vk::ClearValue { color: vk::ClearColorValue { uint32: [PIX_SENTINEL; 4] } })];
+            let ri = vk::RenderingInfo::default().render_area(vk::Rect2D { offset: vk::Offset2D { x: 0, y: 0 }, extent: vk::Extent2D { width: PW, height: PH } }).layer_count(1).color_attachments(&att);
+            dev.cmd_begin_rendering(cb, &ri);
+            dev.cmd_bind_pipeline(cb, vk::PipelineBindPoint::GRAPHICS, self.pipes[kind_idx]);
+            let bi = [
+                vk::DescriptorBufferBindingInfoEXT::default().address(self.res.addr).usage(vk::BufferUsageFlags::RESOURCE_DESCRIPTOR_BUFFER_EXT),
+                vk::DescriptorBufferBindingInfoEXT::default().address(self.samp.addr).usage(vk::BufferUsageFlags::SAMPLER_DESCRIPTOR_BUFFER_EXT),
+            ];
+            cx.db.cmd_bind_descriptor_buffers(cb, &bi);
+            cx.db.cmd_set_descriptor_buffer_offsets(cb, vk::PipelineBindPoint::GRAPHICS, self.pl, 0, &[0, 1], &[0, 0]);
+            for v in 0..NV {
+                for s in 0..NSP {
+                    let pc: [u32; 8] = [v as u32, s as u32, tx.w, tx.h, tx.d, (s == ANISO_IDX) as u32, 0, 0];
+                    let bytes: Vec<u8> = pc.iter().flat_map(|w| w.to_le_bytes()).collect();
+                    dev.cmd_push_constants(cb, self.pl, vk::ShaderStageFlags::FRAGMENT, 0, &bytes);
+                    let y = ((v * NSP + s) as u32 * PCELL) as i32;
+                    dev.cmd_set_viewport(cb, 0, &[vk::Viewport { x: 0.0, y: y as f32, width: PW as f32, height: PCELL as f32, min_depth: 0.0, max_depth: 1.0 }]);
+                    dev.cmd_set_scissor(cb, 0, &[vk::Rect2D { offset: vk::Offset2D { x: 0, y }, extent: vk::Extent2D { width: PW, height: PCELL } }]);
+                    dev.cmd_draw(cb, 3, 1, 0, 0);
+                }
+            }
+            dev.cmd_end_rendering(cb);
+            let b2 = [vk::ImageMemoryBarrier::default().image(self.rt).subresource_range(range).old_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL).new_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL).src_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE).dst_access_mask(vk::AccessFlags::TRANSFER_READ).src_queue_family_index(vk::QUEUE_FAMILY_IGNORED).dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)];
+            dev.cmd_pipeline_barrier(cb, vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT, vk::PipelineStageFlags::TRANSFER, vk::DependencyFlags::empty(), &[], &[], &b2);
+            let reg = [vk::BufferImageCopy::default().image_subresource(vk::ImageSubresourceLayers { aspect_mask: vk::ImageAspectFlags::COLOR, mip_level: 0, base_array_layer: 0, layer_count: 1 }).image_extent(vk::Extent3D { width: PW, height: PH, depth: 1 })];
+            dev.cmd_copy_image_to_buffer(cb, self.rt, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, self.rbuf.buf, &reg);
+            let b3 = [vk::BufferMemoryBarrier::default().buffer(self.rbuf.buf).size(vk::WHOLE_SIZE).src_access_mask(vk::AccessFlags::TRANSFER_WRITE).dst_access_mask(vk::AccessFlags::HOST_READ).src_queue_family_index(vk::QUEUE_FAMILY_IGNORED).dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)];
+            dev.cmd_pipeline_barrier(cb, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::HOST, vk::DependencyFlags::empty(), &[], &b3, &[]);
+        })?;
+        Ok(std::slice::from_raw_parts(self.rbuf.ptr as *const u32, (PW * PH * 4) as usize))
+    }
+
+    unsafe fn free(self, cx: &Ctx) {
+        let dev = &cx.dev;
+        for p in self.pipes {
+            dev.destroy_pipeline(p, None);
+        }
+        dev.destroy_pipeline_layout(self.pl, None);
+        dev.destroy_descriptor_set_layout(self.sl0, None);
+        dev.destroy_descriptor_set_layout(self.sl1, None);
+        dev.destroy_image_view(self.rtv, None);
+        dev.destroy_image(self.rt, None);
+        dev.free_memory(self.rtmem, None);
+        cx.free_buf(self.res);
+        cx.free_buf(self.samp);
+        cx.free_buf(self.rbuf);
+    }
+}
+
+/// Pixels (of 4 words) that differ between two variant regions, and the first of them as (sampler, scale k, x, y).
+fn pix_diff(a: &[u32], b: &[u32]) -> (u64, Option<String>) {
+    let mut n = 0u64;
+    let mut first = None;
+    for px in 0..(PW * PVH) as usize {
+        let o = px * 4;
+        if a[o..o + 4] != b[o..o + 4] {
+            n += 1;
+            if first.is_none() {
+                let (x, y) = (px as u32 % PW, px as u32 / PW);
+                first = Some(format!("sampler {} scale k={} cell px ({},{}): {:08x?} vs {:08x?}", y / PCELL, x / PCELL, x % PCELL, y % PCELL, &a[o..o + 4], &b[o..o + 4]));
+            }
+        }
+    }
+    (n, first)
+}
+
+/// Pixels of a variant region that kept the clear sentinel in all four words (not written by the draw).
+fn pix_unwritten(a: &[u32]) -> u64 {
+    a.chunks_exact(4).filter(|c| c.iter().all(|&w| w == PIX_SENTINEL)).count() as u64
+}
+
+/// For the nearest-filter, nearest-mip, clamp sampler (index 0): which mip level of the texture each pixel's result equals, per
+/// scale k. Only for 2D and array textures of a format this file decodes. `slot0` is variant slot 0's region of the readback.
+/// Returns (text, set of mips that matched anywhere).
+fn pix_mip_hist(t: &Tex, slot0: &[u32]) -> (String, Vec<u32>) {
+    if t.kind == Kind::D3 || matches!(t.cls, Cls::Bc1 | Cls::Bc7) {
+        return ("mip identification: not decoded for this format".to_string(), vec![]);
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    let mut txt = String::new();
+    for k in 0..NSC as u32 {
+        let mut hist = vec![0u64; t.mips as usize];
+        let (mut none, mut amb, mut multi) = (0u64, 0u64, 0u64);
+        for cy in 0..PCELL {
+            for cx in 0..PCELL {
+                let fxk = (1u32 << k) as f64;
+                let u = (cx as f64 + 0.5) * fxk / t.w as f64;
+                let v = (cy as f64 + 0.5) * fxk / t.h as f64;
+                let layer = if t.kind == Kind::Arr { (cx & 7).min(t.d - 1) } else { 0 };
+                let o = ((cy * PW + k * PCELL + cx) * 4) as usize; // sampler 0 is the first strip of the variant region
+                let got = &slot0[o..o + 4];
+                let mut matched = Vec::new();
+                let mut ambiguous = false;
+                for m in 0..t.mips {
+                    let (wm, hm, _) = mip_dims(t, m);
+                    let (i, ax) = edge(u * wm as f64);
+                    let (j, ay) = edge(v * hm as f64);
+                    if ax || ay {
+                        ambiguous = true;
+                        continue;
+                    }
+                    let e = expect_fetch(t, m, layer, addr_i(j, hm, false), addr_i(i, wm, false)).unwrap();
+                    if (0..4).all(|c| e[c].map(|w| w == got[c]).unwrap_or(true)) {
+                        matched.push(m);
+                    }
+                }
+                match matched.len() {
+                    1 => {
+                        hist[matched[0] as usize] += 1;
+                        seen.insert(matched[0]);
+                    }
+                    0 if ambiguous => amb += 1,
+                    0 => none += 1,
+                    _ => multi += 1,
+                }
+            }
+        }
+        let cells: Vec<String> = hist.iter().enumerate().filter(|&(_, &n)| n > 0).map(|(m, n)| format!("mip{m}:{n}")).collect();
+        txt += &format!(" k{k}[{} none {none} edge {amb} multi {multi}]", cells.join(" "));
+    }
+    (format!("sampler 0 (nearest, mip nearest) result equals mip:{txt}"), seen.into_iter().collect())
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1197,6 +1604,31 @@ unsafe fn run_once(run: usize, outdir: &Path, v: &mut Vec<(String, Verdict)>) ->
         sdesc.push(t);
     }
     println!("  samplers (words): {}", sdesc.iter().map(|w| hex8(w)).collect::<Vec<_>>().join(" | "));
+    // the anisotropic sampler of the pixel pass: the driver's own words (linear, mip linear, clamp, max anisotropy 16)
+    let aniso = ve(
+        dev.create_sampler(
+            &vk::SamplerCreateInfo::default()
+                .mag_filter(vk::Filter::LINEAR)
+                .min_filter(vk::Filter::LINEAR)
+                .mipmap_mode(vk::SamplerMipmapMode::LINEAR)
+                .address_mode_u(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+                .address_mode_v(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+                .address_mode_w(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+                .anisotropy_enable(true)
+                .max_anisotropy(16.0)
+                .min_lod(0.0)
+                .max_lod(16.0)
+                .border_color(vk::BorderColor::FLOAT_TRANSPARENT_BLACK),
+            None,
+        ),
+        "aniso sampler",
+    )?;
+    let mut sdesc_p = sdesc.clone();
+    sdesc_p.insert(ANISO_IDX, cx.sampler_desc(aniso)?);
+    println!("  pixel pass samplers (words): {}", sdesc_p.iter().map(|w| hex8(w)).collect::<Vec<_>>().join(" | "));
+    let aniso_differs = sdesc_p[ANISO_IDX] != sdesc_p[1];
+    println!("  anisotropic sampler words differ from the linear clamp sampler's: {aniso_differs}");
+    let pix = Pix::new(&cx, &sdesc_p)?;
     for (i, w) in sdesc.iter().enumerate() {
         for j in 0..4 {
             std::ptr::copy_nonoverlapping(w[j].to_le_bytes().as_ptr(), samp_buf.ptr.add(off_samp as usize + i * 16 + j * 4), 4);
@@ -1292,11 +1724,21 @@ unsafe fn run_once(run: usize, outdir: &Path, v: &mut Vec<(String, Verdict)>) ->
         println!("{}: driver T# full {}", tx.name, hex8(&dfull));
         println!("{}: driver T# view(base 1, 2 levels) {}", tx.name, hex8(&dsub));
         let mut vd = Verdict::default();
+        vd.pix_hash = 0xcbf2_9ce4_8422_2325;
+        // w6 bit 21 is COMPRESSION_EN (Mesa gfx10-rsrc.json, SQ_IMG_RSRC_WORD6)
+        vd.w6_bit21 = [(dfull[6] >> 21) & 1, (dsub[6] >> 21) & 1];
+        println!("{}: w6 bit 21 (COMPRESSION_EN) full view {} sub view {}; w6 {:08x} / {:08x}", tx.name, vd.w6_bit21[0], vd.w6_bit21[1], dfull[6], dsub[6]);
+        if tx.id == 1 && vd.w6_bit21[0] != 1 {
+            vd.problems.push(format!("{}: w6 bit 21 (COMPRESSION_EN) of the full view is {}, not 1: no DCC claim can be made", tx.name, vd.w6_bit21[0]));
+        }
+        if !aniso_differs {
+            vd.problems.push("the anisotropic sampler's words equal the linear sampler's: the anisotropy field is not live".to_string());
+        }
         vd.driver_clear = (dfull[5] & (1 << 25)) == 0 && (dfull[6] & 0xFF) == 0 && (dsub[5] & (1 << 25)) == 0 && (dsub[6] & 0xFF) == 0;
         let mut run_hash = 0xcbf2_9ce4_8422_2325u64;
         let mut first_round_v0: Option<Vec<u32>> = None;
         for (vi, base) in [dfull, dsub].iter().enumerate() {
-            for chunk in list.chunks(NV - 3) {
+            for (ri, chunk) in list.chunks(NV - 3).enumerate() {
                 let mut var = [[0u32; 8]; NV];
                 var[0] = *base;
                 for k in 1..NV - 2 {
@@ -1348,9 +1790,12 @@ unsafe fn run_once(run: usize, outdir: &Path, v: &mut Vec<(String, Verdict)>) ->
                 let vo = |i: usize| &o[i * VAR_WORDS..(i + 1) * VAR_WORDS];
                 let h0 = fnv(vo(0));
                 run_hash = (run_hash ^ h0).wrapping_mul(0x100_0000_01b3);
+                vd.rows.push(format!("compute\t{}\tview{vi}\tround{ri}\tslot0\t-\t-\t{h0:016x}\t0", tx.name));
                 for (k, &(b25, bank)) in chunk.iter().enumerate() {
                     vd.variants += 1;
                     let hk = fnv(vo(1 + k));
+                    let dt = if hk != h0 { diff(vo(0), vo(1 + k)).total() } else { 0 };
+                    vd.rows.push(format!("compute\t{}\tview{vi}\tround{ri}\tvariant\t{b25}\t{bank}\t{hk:016x}\t{dt}", tx.name));
                     if hk != h0 {
                         let d = diff(vo(0), vo(1 + k));
                         vd.differing_variants += 1;
@@ -1364,6 +1809,52 @@ unsafe fn run_once(run: usize, outdir: &Path, v: &mut Vec<(String, Verdict)>) ->
                 let (dx, db) = (diff(vo(0), vo(NV - 2)).total(), diff(vo(0), vo(NV - 1)).total());
                 vd.x_min = vd.x_min.map_or(Some(dx), |m| Some(m.min(dx)));
                 vd.b_min = vd.b_min.map_or(Some(db), |m| Some(m.min(db)));
+                vd.rows.push(format!("compute\t{}\tview{vi}\tround{ri}\tcontrol_dst_sel_swap\t-\t-\t{:016x}\t{dx}", tx.name, fnv(vo(NV - 2))));
+                vd.rows.push(format!("compute\t{}\tview{vi}\tround{ri}\tcontrol_base_level_plus1\t-\t-\t{:016x}\t{db}", tx.name, fnv(vo(NV - 1))));
+                // ---- the pixel pass over the same descriptors: implicit LOD, several scales, an anisotropic sampler ----
+                {
+                    let po = pix.round(&cx, kind_idx, &tx, &var)?;
+                    let pv = |i: usize| &po[i * PIX_VAR_WORDS..(i + 1) * PIX_VAR_WORDS];
+                    vd.pix_unwritten += pix_unwritten(po);
+                    let ph0 = fnv(pv(0));
+                    vd.pix_hash = (vd.pix_hash ^ ph0).wrapping_mul(0x100_0000_01b3);
+                    vd.rows.push(format!("pixel\t{}\tview{vi}\tround{ri}\tslot0\t-\t-\t{ph0:016x}\t0", tx.name));
+                    for (k, &(b25, bank)) in chunk.iter().enumerate() {
+                        vd.pix_variants += 1;
+                        let hk = fnv(pv(1 + k));
+                        let n = if hk != ph0 {
+                            let (n, first) = pix_diff(pv(0), pv(1 + k));
+                            vd.pix_differing_variants += 1;
+                            vd.pix_differing_px += n;
+                            if vd.pix_first.is_none() {
+                                vd.pix_first = Some(format!("view {vi} bit25 {b25} bank {bank:#x}: {} pixels, first {}", n, first.unwrap_or_default()));
+                            }
+                            n
+                        } else {
+                            0
+                        };
+                        vd.rows.push(format!("pixel\t{}\tview{vi}\tround{ri}\tvariant\t{b25}\t{bank}\t{hk:016x}\t{n}", tx.name));
+                    }
+                    let (px, _) = pix_diff(pv(0), pv(NV - 2));
+                    let (pb, _) = pix_diff(pv(0), pv(NV - 1));
+                    vd.px_x_min = vd.px_x_min.map_or(Some(px), |m| Some(m.min(px)));
+                    vd.px_b_min = vd.px_b_min.map_or(Some(pb), |m| Some(m.min(pb)));
+                    vd.rows.push(format!("pixel\t{}\tview{vi}\tround{ri}\tcontrol_dst_sel_swap\t-\t-\t{:016x}\t{px}", tx.name, fnv(pv(NV - 2))));
+                    vd.rows.push(format!("pixel\t{}\tview{vi}\tround{ri}\tcontrol_base_level_plus1\t-\t-\t{:016x}\t{pb}", tx.name, fnv(pv(NV - 1))));
+                    if ri == 0 {
+                        let (txt, seen) = pix_mip_hist(&tx, pv(0));
+                        vd.mip_note += &format!("view {vi}: {txt}; ");
+                        let decodable = !(tx.kind == Kind::D3 || matches!(tx.cls, Cls::Bc1 | Cls::Bc7));
+                        if decodable && seen.len() < 2 {
+                            vd.problems.push(format!("{} view {vi}: the pixel pass picked {} mip(s) {:?} for sampler 0 over the 6 scales", tx.name, seen.len(), seen));
+                        }
+                        for m in seen {
+                            if !vd.mips_seen.contains(&m) {
+                                vd.mips_seen.push(m);
+                            }
+                        }
+                    }
+                }
                 // slot 0 itself against the uploaded data (fetch section), non-BC formats
                 if first_round_v0.is_none() {
                     first_round_v0 = Some(vo(0).to_vec());
@@ -1392,6 +1883,14 @@ unsafe fn run_once(run: usize, outdir: &Path, v: &mut Vec<(String, Verdict)>) ->
             }
         }
         vd.run_hash = run_hash;
+        for (what, v) in [("compute control dst_sel swap", vd.x_min), ("compute control base level + 1", vd.b_min), ("pixel control dst_sel swap", vd.px_x_min), ("pixel control base level + 1", vd.px_b_min)] {
+            if v.unwrap_or(0) == 0 {
+                vd.problems.push(format!("{}: {what} did not differ from slot 0 in some round: the sampling is not live", tx.name));
+            }
+        }
+        if vd.pix_unwritten != 0 {
+            vd.problems.push(format!("{}: {} pixels of the pixel pass kept the clear sentinel", tx.name, vd.pix_unwritten));
+        }
         println!(
             "  {} variants (bit25 x bank, two views): differing from slot 0: {} variants, {} texels{}; descriptor-buffer readback mismatches {}; controls differ from slot 0 by at least X {:?} B {:?} texels; driver words clear {}; {}",
             vd.variants,
@@ -1404,6 +1903,17 @@ unsafe fn run_once(run: usize, outdir: &Path, v: &mut Vec<(String, Verdict)>) ->
             vd.driver_clear,
             vd.fetch_note
         );
+        println!(
+            "  pixel pass (implicit LOD, 7 samplers incl. anisotropic, 6 scales): {} variants, differing from slot 0: {} variants, {} pixels{}; controls differ from slot 0 by at least X {:?} B {:?} pixels; unwritten pixels {}; {}",
+            vd.pix_variants,
+            vd.pix_differing_variants,
+            vd.pix_differing_px,
+            vd.pix_first.as_ref().map(|f| format!(" (first {f})")).unwrap_or_default(),
+            vd.px_x_min,
+            vd.px_b_min,
+            vd.pix_unwritten,
+            vd.mip_note
+        );
         let hashes = [run_hash; NV];
         v.push((tx.name.to_string(), vd));
         outs.push((tx.name.to_string(), TexOut { hashes }));
@@ -1412,7 +1922,17 @@ unsafe fn run_once(run: usize, outdir: &Path, v: &mut Vec<(String, Verdict)>) ->
         dev.destroy_image(img, None);
         dev.free_memory(imem, None);
     }
-    std::fs::write(outdir.join("samplers.bin"), sdesc.iter().flat_map(|w| words_bytes(w)).collect::<Vec<u8>>()).ok();
+    std::fs::write(outdir.join("samplers.bin"), sdesc_p.iter().flat_map(|w| words_bytes(w)).collect::<Vec<u8>>()).ok();
+    let mut tsv = String::from("pass\ttexture\tview\tround\tslot\tbit25\tbank\thash_fnv64\tdiffering_vs_slot0\n");
+    for (_, vd) in v.iter() {
+        for r in &vd.rows {
+            tsv += r;
+            tsv.push('\n');
+        }
+    }
+    std::fs::write(outdir.join("variants.tsv"), tsv).map_err(|e| format!("write variants.tsv: {e}"))?;
+    pix.free(&cx);
+    dev.destroy_sampler(aniso, None);
     for s in smps {
         dev.destroy_sampler(s, None);
     }
@@ -1435,6 +1955,7 @@ unsafe fn run_once(run: usize, outdir: &Path, v: &mut Vec<(String, Verdict)>) ->
 #[ignore]
 fn lodcnt_probe() {
     let root = PathBuf::from(std::env::var_os("LODCNT_PROBE_OUT").expect("set LODCNT_PROBE_OUT to a new output folder: the probe refuses to run without it"));
+    assert!(!root.exists(), "LODCNT_PROBE_OUT must be a new folder: evidence is never overwritten");
     std::fs::create_dir_all(&root).unwrap();
     let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
     let mut runs: Vec<Vec<(String, TexOut)>> = Vec::new();
@@ -1457,20 +1978,42 @@ fn lodcnt_probe() {
             }
         }
     }
-    println!("--- summary ---");
+    let mut sum: Vec<String> = Vec::new();
+    sum.push("--- summary ---".to_string());
     if let Some(f) = &failed {
-        println!("UNKNOWN: a run failed ({f}); a device loss would be an effect that cannot be interpreted");
+        sum.push(format!("UNKNOWN: a run failed ({f}); a device loss would be an effect that cannot be interpreted"));
     }
+    let mut problems: Vec<String> = Vec::new();
     for (r, vs) in verdicts.iter().enumerate() {
         for (n, v) in vs {
-            println!(
-                "run {r} {n}: variants {} differing {} (texels {}) | readback mismatches {} | controls X>={:?} B>={:?} | driver clear {} | {}",
+            sum.push(format!(
+                "run {r} {n}: compute: variants {} differing {} (texels {}) | readback mismatches {} | controls X>={:?} B>={:?} | driver clear {} | {}",
                 v.variants, v.differing_variants, v.differing_texels, v.readback_bad, v.x_min, v.b_min, v.driver_clear, v.fetch_note
-            );
+            ));
+            sum.push(format!(
+                "run {r} {n}: pixel (implicit LOD): variants {} differing {} (pixels {}) | controls X>={:?} B>={:?} pixels | unwritten {} | mips seen {:?} | w6 bit21 (COMPRESSION_EN) full {} sub {}",
+                v.pix_variants, v.pix_differing_variants, v.pix_differing_px, v.px_x_min, v.px_b_min, v.pix_unwritten, v.mips_seen, v.w6_bit21[0], v.w6_bit21[1]
+            ));
+            for p in &v.problems {
+                problems.push(format!("run {r} {p}"));
+            }
         }
     }
     if runs.len() == 2 {
         let same = runs[0].iter().zip(runs[1].iter()).all(|((_, a), (_, b))| a.hashes[0] == b.hashes[0]);
-        println!("run0 vs run1 identical for every texture: {same}");
+        sum.push(format!("run0 vs run1 compute hash identical for every texture: {same}"));
+        let psame = verdicts[0].iter().zip(verdicts[1].iter()).all(|((_, a), (_, b))| a.pix_hash == b.pix_hash);
+        sum.push(format!("run0 vs run1 pixel hash identical for every texture: {psame}"));
     }
+    for p in &problems {
+        sum.push(format!("PROBLEM: {p}"));
+    }
+    for l in &sum {
+        println!("{l}");
+    }
+    std::fs::write(root.join(format!("summary-{stamp}.txt")), sum.join("
+") + "
+").unwrap();
+    assert!(failed.is_none(), "a run failed");
+    assert!(problems.is_empty(), "the probe's own requirements failed: {problems:#?}");
 }

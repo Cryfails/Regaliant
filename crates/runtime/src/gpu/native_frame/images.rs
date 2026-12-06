@@ -117,10 +117,13 @@ pub fn hole_name_of_save_kind(kind: &str) -> String {
 /// w5 bits 22:20 (perf_mod, which only scales sampler fields that are refused when nonzero) are read here. So are the
 /// two hardware LOD statistics fields, w5 bit 25 (LOD_HDW_CNT_EN) and w6 bits 7:0 (COUNTER_BANK_ID: Mesa
 /// `gfx10-rsrc.json` names them; the ISA's Table 45 does not list them): they feed no texel. Measured on the AMD
-/// iGPU 1002:164e through raw descriptors (`lodcnt_probe`, test only): for 8 textures (2D, array, 3D, depth, BC1, BC7,
-/// RGBA16F with DCC on) and a full and a sub-range view, all 2 x 256 values of (bit 25, bank) give bit-identical
-/// samples (driver and title samplers, 7 LODs), gathers and fetches, twice. The statistics themselves are not made
-/// here (the reader's `lod_stats_not_written` skip, and the native store never builds `lod_stats`). Every dword not listed is read whole.
+/// iGPU 1002:164e through raw descriptors (`lodcnt_probe`, test only): for 8 textures (2D, array, 3D, depth, BC1, BC7;
+/// the RGBA16F one has w6 bit 21 COMPRESSION_EN set in the driver's own descriptor, the others clear) and a full and a
+/// sub-range view, all 2 x 256 values of (bit 25, bank) give bit-identical results, twice: in compute with explicit-LOD
+/// samples (driver and title samplers, 7 LODs), gathers and fetches, and in pixel-shader draws with implicit-derivative
+/// LOD (7 samplers incl. an anisotropic one, 6 screen-space scales, 4 to 6 distinct mips chosen). Controls (dst_sel swap, base level + 1) differ.
+/// The statistics themselves are not made here (the reader's `lod_stats_not_written` skip, and the native store never
+/// builds `lod_stats`). Every dword not listed is read whole.
 const UNMAPPED: [&[(u32, &str)]; 8] = [
     &[],
     &[(1 << 29, "format_bit29")],

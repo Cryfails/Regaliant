@@ -163,7 +163,13 @@ pub const HIZ_PRODUCER_PROVEN: bool = false;
 /// `hiz_source_unproven` before it resolves anything, as `HIZ_PRODUCER_PROVEN` does for the old consumer. It is true
 /// only with all of these proven: the producer's T# with resource level 0 (envelope rows for the pyramid format and
 /// the depth source), its stores through single-level views, and the depth source's HTILE (`draw.rs`, `htile_only`).
-pub const HIZ_LEVEL_GATE: bool = false;
+/// All three hold: probes (a) to (c) of `rl_probe/round4.rs` (d7ac2bb4, `m1-out/H-rlprobe4/`) on the 1002:164e, and the
+/// 4-2 packets: every depth target the frame reads as a T# ends its depth draws with one draw whose DB_RENDER_CONTROL is
+/// 0x60 (DEPTH_COMPRESS_DISABLE and STENCIL_COMPRESS_DISABLE, no RESUMMARIZE_ENABLE, no clear or copy) and
+/// DB_DEPTH_CONTROL 0: AMD's own depth expand (PAL `gfx9DepthStencilView.cpp`, `isExpand`, commit
+/// c5e800072a32f68b6ccc4422936d96167c6e0728). The depth the console reads is decompressed, which is the logical depth
+/// native holds.
+pub const HIZ_LEVEL_GATE: bool = true;
 /// Whether a dispatch of the program `program` reads the Hi-Z pyramid (P2 to P5 with an image at resource 4).
 fn hiz_consumer(program: u64, bindings: &[CsBinding]) -> bool {
     readback_mark(program).is_some_and(|m| HIZ_PROGRAMS.contains(&m)) && bindings.iter().any(|b| b.res == HIZ_RESOURCE && b.kind == BindKind::Image)

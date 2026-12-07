@@ -1244,7 +1244,8 @@ fn canon_pieces(mut v: Vec<Piece>) -> Vec<Piece> {
     out
 }
 
-/// The VGPRs whose values can reach the address of a global access that takes an SGPR base: the register the access reads and,
+/// The VGPRs whose values can reach the address of a global access that takes an SGPR base, or the slice operand of a 2D-array image
+/// instruction: the register the access reads and,
 /// transitively, every VGPR a VALU instruction that writes one of them reads. None when the program has no such access.
 pub(crate) fn relevant_vgprs(code: &[Inst]) -> Option<Vec<bool>> {
     let mut live = vec![false; 256];
@@ -1252,6 +1253,13 @@ pub(crate) fn relevant_vgprs(code: &[Inst]) -> Option<Vec<bool>> {
     for ins in code {
         if ins.enc == Enc::Global && ins.flat_saddr() != crate::OP_NULL && ins.flat_saddr() != crate::OP_EXEC_HI {
             if let Some(l) = live.get_mut(ins.flat_addr() as usize) {
+                *l = true;
+                any = true;
+            }
+        }
+        // The slice operand of a 2D-array image instruction (`analysis::mimg_slice_zero`).
+        if ins.enc == Enc::Mimg && crate::analysis::slice_operand(ins).is_some() {
+            if let Some(l) = live.get_mut(ins.mimg_addr_vgpr(2) as usize) {
                 *l = true;
                 any = true;
             }

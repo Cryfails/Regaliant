@@ -42,7 +42,8 @@ pub mod refusal {
     /// The command has no refusal ring or no run table to resolve through.
     pub const NO_RING: &str = "desc_gpu_resolver_no_ring";
     /// A chain the job record cannot hold (too many ops, an offset past 30 bits), or a resource the resolver does not take
-    /// (an image table through GPU-written words, a write or a Global pointer is `desc_gpu_written_store` before this).
+    /// (a written image table through GPU-written words is `desc_gpu_written_table_store`, a Global pointer
+    /// `desc_gpu_global_pointer`, before this).
     pub const REFUSED: &str = "desc_gpu_refused";
     /// More jobs in one command than the lane records.
     pub const TOO_MANY: &str = "desc_gpu_written_too_many_words";
@@ -160,6 +161,9 @@ pub struct GpuRes {
     pub words: Vec<Src>,
     /// The resource is an image table (`kind` Image): its entries are resolved into the table block (`Job::table_entry`).
     pub table: bool,
+    /// The stage stores to it (`Resource::written`): a buffer is written by address, an image is a storage view
+    /// (`Job::storage_image`). The command writes memory the CPU cannot bound (`Recorder::write_unbounded`).
+    pub written: bool,
 }
 
 /// One resource (or scalar load) of a command whose words a shader of the frame wrote, and where its outcome goes.
@@ -231,6 +235,12 @@ impl Job {
     /// A T# (8 words); the slot goes to dword `out` of the block; `binding` is the bindless array of the stored program's view.
     pub fn image(words: Vec<Src>, out: u32, binding: u32) -> Job {
         Job { out, expect: binding, purposes: IMAGE_PURPOSES, ..Job::with(Kind::Image, words) }
+    }
+
+    /// A T# (8 words) a program stores to: as `image`, but the key table is asked for a storage view (`Purpose::Storage`, the
+    /// descriptor of a storage image array) and for no sampled one.
+    pub fn storage_image(words: Vec<Src>, out: u32, binding: u32) -> Job {
+        Job { purposes: [super::bindless::Purpose::Storage as u8, 0, 0], ..Job::image(words, out, binding) }
     }
 
     /// A T# (8 words) that is one entry of an image table: as `image`, and a T# the device cannot have (no key, or not the stored
@@ -875,7 +885,7 @@ pub fn strict_check(uses: &[UseEntry], unrun: &Unrun) -> Vec<Hole> {
                     match writer {
                         Some(c) => {
                             let mut h = Hole::new(super::compute::refusal::UNRUN_WRITER_READ, u.addr);
-                            h.detail = Some(c.min(u64::from(u32::MAX - 1)) as u32);
+                            h.detail = Some(super::compute::cmd_seq(c).min(u64::from(u32::MAX - 1)) as u32);
                             Some(h)
                         }
                         None if m.unknown > 0 => {

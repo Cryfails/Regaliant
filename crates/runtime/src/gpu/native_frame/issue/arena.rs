@@ -279,7 +279,7 @@ impl Written {
         let Some(v) = &self.versions else { return };
         self.drop_forwards(c.dst.base, c.dst.base + c.dst.len);
         let id = v.watch(c.src.base, c.src.base + c.src.len);
-        self.fwd.lock().insert(c.dst.base, (*c, id));
+        self.fwd.lock().insert(c.dst.base, (c.clone(), id));
     }
 
     /// The address of the dword a forwarded copy made the dword at `addr` from, while its source and destination are unchanged.
@@ -1167,7 +1167,7 @@ mod tests {
         let versions = Arc::new(PageVersions::default());
         let w = Written::tracked(versions.clone());
         // 72 elements of 4 bytes copied to 0x10000 from 0x20000 by `e mod 8`.
-        let c = Copied { dst: GuestRange { base: 0x10000, len: 288 }, elem: 4, modulus: Some(8), src_base: 0x20000, src: GuestRange { base: 0x20000, len: 32 } };
+        let c = Copied::plain(0x10000, 0x20000, 288, Some(8));
         w.add(0x10000, 0x10400);
         assert!(!w.forwarded(0x10000, 0x10020));
         assert_eq!(w.forward_source(0x10000), None);

@@ -97,6 +97,10 @@ pub mod refusal {
     pub const DESC_GPU_WRITTEN_STORE: &str = "desc_gpu_written_store";
     /// A formatted buffer access through a V# a shader wrote: the unit that converts needs the format on the CPU (a vertex attribute or a texel buffer view is made from it), and the device-resolved V# has none.
     pub const DESC_GPU_FORMATTED_BUFFER_WRITTEN: &str = "desc_gpu_formatted_buffer_written";
+    /// A Global pointer a shader of the frame wrote the words of: the resolver has no pointer job (a V# or a T# only).
+    pub const DESC_GPU_GLOBAL_POINTER: &str = "desc_gpu_global_pointer";
+    /// A store through an image table (or an entry of one) a shader of the frame wrote: its entries are resolved for sampling only.
+    pub const DESC_GPU_WRITTEN_TABLE_STORE: &str = "desc_gpu_written_table_store";
     pub const BUFFER_UNRESOLVED: &str = "buffer_unresolved";
     pub const IMAGE_UNRESOLVED: &str = "image_unresolved";
     pub const SAMPLER_UNRESOLVED: &str = "sampler_unresolved";
@@ -428,6 +432,33 @@ pub struct At {
     pub packet: u64,
     /// The queue's packet number.
     pub seq: u64,
+}
+
+/// The bits of a command key (`At::cmd`) that hold the queue's packet number.
+pub const CMD_SEQ_BITS: u32 = 40;
+
+impl At {
+    /// The command's key in the books (the unrun book's log, the taint book, the image store's ledger, the roots of a refusal):
+    /// the packet number is the queue's own, so two queues number their commands alike and the number alone names none.
+    pub fn cmd(&self) -> u64 {
+        (u64::from(self.queue & 0xFFFF) << CMD_SEQ_BITS) | (self.seq & ((1 << CMD_SEQ_BITS) - 1))
+    }
+}
+
+/// The packet number a command key (`At::cmd`) holds.
+pub fn cmd_seq(key: u64) -> u64 {
+    key & ((1 << CMD_SEQ_BITS) - 1)
+}
+
+/// A command key as the reports print it: `q<queue>#<packet number>` (`gfx` for the graphics queue), `cp` for none (`Unrun::NO_CMD`).
+pub fn cmd_name(key: u64) -> String {
+    if key == u64::MAX {
+        return "cp".to_string();
+    }
+    match key >> CMD_SEQ_BITS {
+        0xFFFF => format!("gfx#{}", cmd_seq(key)),
+        q => format!("q{q}#{}", cmd_seq(key)),
+    }
 }
 
 /// A range of guest memory.
@@ -1059,8 +1090,8 @@ pub trait CsGpu {
     }
     /// A bindless program: the fixed push range's sequence number, the refusal ring's address and the device address of the
     /// dispatch's SGPR block (`bindless::PUSH_RANGE`, the two stage bases stay 0). Nothing by default.
-    fn push_fixed(&mut self, cb: vk::CommandBuffer, object: &ComputeObject, seq: u32, ring: u64, sgpr: u64) {
-        let _ = (cb, object, seq, ring, sgpr);
+    fn push_fixed(&mut self, cb: vk::CommandBuffer, object: &ComputeObject, seq: u32, queue: u32, ring: u64, sgpr: u64) {
+        let _ = (cb, object, seq, queue, ring, sgpr);
     }
     /// The slot of a sampled view in `layout` in the bindless table's array `binding` (made at the first request; a later
     /// request of the view is no descriptor write), and of a storage view and a sampler; `key` is the C4 entry of the
@@ -1833,6 +1864,8 @@ impl SeamCompute {
         // The first read of memory a skipped command may have written (named after the loop, so that the refusals
         // the resources have of their own keep their names).
         let mut unrun_read: Option<(&'static str, u64, Option<u32>)> = None;
+        // A store through a descriptor a shader of the frame wrote: where it writes is on the device only.
+        let mut device_ranged = false;
         // `--run-all`: every such read, with the commands it comes from (the dispatch runs and is tainted by each).
         let mut taints: Vec<(&'static str, u64, Vec<u64>)> = Vec::new();
         for (i, res) in plan.resources.iter().enumerate() {
@@ -1859,15 +1892,21 @@ impl SeamCompute {
             }
             if any_gpu {
                 // A descriptor a shader of the frame wrote: the device resolves it before the dispatch, and the CPU knows no more
-                // of it than the chain. A write through it, or a Global pointer, must be known to the CPU (barriers, ledgers).
+                // of it than the chain. A store through it runs: the device writes where the descriptor says (a buffer by its
+                // address, an image through its storage view), the CPU cannot bound it, and the dispatch is booked as a device-ranged
+                // writer below (`Recorder::write_unbounded`). A Global pointer has no resolver job (it is no V# or T#).
                 let first = gpu_words.iter().find_map(|s| if let Src::Chain(c) = s { Some(c.base) } else { None }).unwrap_or(0);
-                if res.written || res.kind == ResKind::Global {
-                    return Err(Why::at(refusal::DESC_GPU_WRITTEN_STORE, first));
+                if res.kind == ResKind::Global {
+                    return Err(Why::at(refusal::DESC_GPU_GLOBAL_POINTER, first));
                 }
                 // A formatted access through it: the card's unit needs the format on the CPU, and the device-resolved V# has none.
                 if res.formatted {
                     return Err(Why::at(refusal::DESC_GPU_FORMATTED_BUFFER_WRITTEN, first));
                 }
+                if res.written && res.kind == ResKind::ImageTable {
+                    return Err(Why::at(refusal::DESC_GPU_WRITTEN_TABLE_STORE, first));
+                }
+                device_ranged |= res.written;
                 match res.kind {
                     ResKind::Buffer => {
                         // The fixed layout reads every buffer by address (`Spec::addresses`).
@@ -1884,7 +1923,11 @@ impl SeamCompute {
                             return Err(Why::at(super::resolve::refusal::NOT_BINDLESS, first));
                         }
                         let out = (tr::bind_info_offset(plan) as usize + tr::BIND_INFO_DWORDS as usize * i) as u32;
-                        jobs.push(if res.kind == ResKind::Image { Job::image(gpu_words, out, slot.binding) } else { Job::sampler(gpu_words, out, slot.binding) });
+                        jobs.push(match (res.kind, res.written) {
+                            (ResKind::Image, true) => Job::storage_image(gpu_words, out, slot.binding),
+                            (ResKind::Image, false) => Job::image(gpu_words, out, slot.binding),
+                            _ => Job::sampler(gpu_words, out, slot.binding),
+                        });
                     }
                     // A table whose own address or length words a shader wrote: its entries are resolved over the count the
                     // analysis proves (`read_table`: a V# a shader wrote has no length the CPU can check).
@@ -1914,7 +1957,12 @@ impl SeamCompute {
                     } else {
                         (w[0] as u64 | (w[1] as u64) << 32, global_extent(res), 0, u32::MAX)
                     };
-                    if size.is_none() && !run_all {
+                    // A global pointer the analysis does not bound is read and written by address (`Spec::addresses`): the program is
+                    // translated to append `global_out_of_extent` to the refusal ring for a lane whose offset leaves the arena run bound
+                    // here (`translate::unproven_global`), so the run decides what the CPU holds instead of a guess of the span. The
+                    // fixed layout has no ring: it keeps the refusal.
+                    let by_address = res.kind == ResKind::Global && size.is_none() && bindless && addressed && cx.ring != 0;
+                    if size.is_none() && !run_all && !by_address {
                         let name = if res.kind == ResKind::Global { super::draw::refusal::BUFFER_UNBOUNDED_GLOBAL } else { super::draw::refusal::BUFFER_UNBOUNDED };
                         return Err(Why::at(name, base));
                     }
@@ -1927,7 +1975,7 @@ impl SeamCompute {
                     block[info + 3] = limit;
                     if res.read && placed.range.len > 0 && cx.unrun.covers(placed.range) {
                         // The detail is the first command that noted a write of the range (none: an unknown writer).
-                        unrun_read.get_or_insert((refusal::UNRUN_WRITER_READ, base, cx.unrun.writer(placed.range).map(|c| c.min(u64::from(u32::MAX - 1)) as u32)));
+                        unrun_read.get_or_insert((refusal::UNRUN_WRITER_READ, base, cx.unrun.writer(placed.range).map(|c| cmd_seq(c).min(u64::from(u32::MAX - 1)) as u32)));
                         if run_all {
                             taints.push((refusal::UNRUN_WRITER_READ, base, cx.unrun.roots_or_unknown(placed.range)));
                         }
@@ -2282,6 +2330,10 @@ impl SeamCompute {
         if let Some(runs) = &runs {
             let uses = cx.unrun.is_replay();
             let stamp = super::resolve::Stamp { recording: cx.io.rec.recording(), start: epoch0, now: cx.io.rec.write_epoch() };
+            // An image whose descriptor a shader wrote is read with no use declared: the images written before are made visible.
+            if jobs.iter().any(|j| j.kind == super::resolve::Kind::Image) {
+                cx.io.rec.sync_unbounded_images();
+            }
             self.gpu.resolve(cb, &jobs, stamp, at.seq as u32, at.queue, cx.ring, runs, uses).map_err(Why::new)?;
             // Memory no range names was read by address: a later write waits for it.
             cx.io.rec.read_unbounded();
@@ -2342,9 +2394,16 @@ impl SeamCompute {
             let recording = cx.io.rec.recording();
             self.gpu.bind_table(cb, &prog.object, recording);
             let block_at = self.gpu.address_of(ring).map_err(Why::new)? + ring_at;
-            self.gpu.push_fixed(cb, &prog.object, at.seq as u32, cx.ring, block_at);
+            self.gpu.push_fixed(cb, &prog.object, at.seq as u32, at.queue, cx.ring, block_at);
         }
         self.gpu.dispatch(cb, &prog.object, &descs, launch).map_err(Why::new)?;
+        // A store through a descriptor the device decoded: the dispatch may have written any byte of the arena. The next use of
+        // anything waits for it (one global barrier), the CPU view of the arena is stale everywhere (`--run-all`: an unknown
+        // writer, as before), and no fill proof holds.
+        if device_ranged {
+            cx.io.rec.write_unbounded(!run_all);
+            cx.unrun.device_ranged(refusal::DESC_GPU_WRITTEN_STORE);
+        }
         // Recorded: only now do the images it writes count as written, level by level (the storage view's level). Every
         // image it read had its contents proven above, so what it wrote rests on proven contents all the way down.
         for b in &bound {
@@ -2376,13 +2435,20 @@ impl SeamCompute {
         // the destination GPU-written.
         if let Ok(shape) = &analysed.copy {
             let guest = Guest { arena: cx.io.arena, stale: &self.stale, unrun: cx.unrun.book(), blanket: true, log: None, sub: cx.io.arena.submission(at.queue, at.submit), lax: None };
-            let word = |a: u64| guest.word(a).map_err(|e| e.verdict);
+            // The first word the walk would not hold, with why: a refusal names it.
+            let unread: std::cell::RefCell<Option<(u64, String)>> = std::cell::RefCell::new(None);
+            let word = |a: u64| {
+                guest.word(a).map_err(|e| {
+                    unread.borrow_mut().get_or_insert((e.addr.unwrap_or(a), e.hole.clone()));
+                    e.verdict
+                })
+            };
             match super::copyproof::dispatch_copy(shape, &user, prog.rsrc2, groups, local, whole_groups, &word) {
                 Ok(c) => {
                     cx.io.arena.set_forward(&c);
-                    cx.images.note_fill(format!("copy {:#x}+{:#x} from {:#x}+{:#x}{}: forwarded", c.dst.base, c.dst.len, c.src.base, c.src.len, c.modulus.map_or(String::new(), |m| format!(" mod {m} elements"))));
+                    cx.images.note_fill(format!("copy {:#x}+{:#x} from {:#x}+{:#x}: forwarded", c.dst.base, c.dst.len, c.src.base, c.src.len));
                 }
-                Err(why) => cx.images.note_fill(format!("copy proof refused for cs {code_base:#x}: {why}")),
+                Err(why) => cx.images.note_fill(format!("copy proof refused for cs {code_base:#x} #{}: {why}{}", at.seq, unread.borrow().as_ref().map_or(String::new(), |(a, v)| format!(" (word {a:#x}: {v})")))),
             }
         }
         // A dispatch the dataflow proves fills memory with one word of its user data: the surfaces that memory holds are
@@ -2517,7 +2583,7 @@ impl DispatchConsumer for SeamCompute {
                 // `--run-all`: it ran; with a reason found it is tainted, and what it wrote is tainted for later readers (as the
                 // book keeps what a skipped dispatch would have written).
                 if cx.unrun.tainted_now() {
-                    cx.unrun.taint_finish(at.seq);
+                    cx.unrun.taint_finish(at.cmd());
                     self.note_writes(at, program_address(regs), program, regs, cx);
                 }
                 for h in notes {
@@ -2856,9 +2922,10 @@ impl CsGpu for VkGpu {
         }
     }
 
-    fn push_fixed(&mut self, cb: vk::CommandBuffer, object: &ComputeObject, seq: u32, ring: u64, sgpr: u64) {
+    fn push_fixed(&mut self, cb: vk::CommandBuffer, object: &ComputeObject, seq: u32, queue: u32, ring: u64, sgpr: u64) {
         let mut bytes = [0u8; super::bindless::PUSH_BYTES as usize];
         bytes[8..12].copy_from_slice(&seq.to_le_bytes());
+        bytes[12..16].copy_from_slice(&queue.to_le_bytes());
         bytes[16..24].copy_from_slice(&ring.to_le_bytes());
         bytes[24..32].copy_from_slice(&sgpr.to_le_bytes());
         // Every stage of the range (Vulkan, vkCmdPushConstants: stageFlags names all stages of each range the bytes meet).

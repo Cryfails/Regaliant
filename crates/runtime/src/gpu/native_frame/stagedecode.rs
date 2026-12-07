@@ -865,8 +865,17 @@ pub(crate) fn one_form_mrt(mrt: &mut [MrtSpec; 8], code: &[rdna::Inst]) {
     }
 }
 
-/// The (T# TYPE, MIMG DIM) pairs `image_type_not_dim` refused, counted per run. The ISA defines the DIM field as the image's
-/// type (RDNA2 ISA, MIMG: "DIM ... must match the T# TYPE"), so a refused pair is a game-code fact the replay report prints.
+/// The (T# TYPE, MIMG DIM) pairs `image_type_not_dim` refused, counted per run, so a refused pair is a game-code fact the replay
+/// report prints. What the sources say of the pair: RDNA 2 ISA, MIMG fields: DIM is the "Dimensionality of the resource constant.
+/// Set to bits [3:1] of the resource type field"; Table 45 (Image Resource Definition): `depth` is the "last array slice for a
+/// 2D-array or 1D-array or cube-map" and `base array` the "First slice in array of the resource view", both only in the 256-bit
+/// resource, and `type` 9 (2d) is among the 128-bit resources ("1D-tex, 2d-tex, 2d-msaa"). No text of the ISA says what an image
+/// instruction of DIM 2D-array does with a T# of type 2D (whether the slice is clamped to the view's layers, or what a 128-bit
+/// resource holds as its layers); Mesa's resource builder (`si_state.c`, `si_make_texture_descriptor`) fills `depth` with the last
+/// layer for 2D types too but says nothing of the instruction side. Nothing proves what the hardware does with a slice other than 0 of a 2D T#, so a 2D T# read with DIM 2D-array
+/// is the one-layer 2D-array view only where the code proves every slice operand is 0 (`translate::array_view_of_2d`,
+/// `analysis::Plan::slice_zero`: a constant move, `dim_agrees`); the other slices (an interpolated attribute, a loaded value)
+/// and every other pair stay the named refusal, counted here.
 static TYPE_DIM: std::sync::Mutex<Vec<(String, u32)>> = std::sync::Mutex::new(Vec::new());
 
 fn note_type_dim(dim: ImageDim, mimg: &std::collections::BTreeSet<u8>) {
@@ -886,6 +895,20 @@ pub fn take_type_dim() -> Vec<String> {
     v.into_iter().map(|(k, n)| format!("{k} n={n}")).collect()
 }
 
+/// Whether the instructions' DIM and the T#'s dimension `dim` agree, making the image's dimension the code's where the code proves
+/// a 2D T# is read as the one-layer array of its layer (`translate::array_view_of_2d`): the shader then declares a 2D array image
+/// and the draw views the T# as a 2D array of layerCount 1 (`ImageUses::array_form`). Any other pair is `image_type_not_dim`.
+fn dim_agrees(dim: &mut ImageDim, f: &translate::MimgFacts) -> bool {
+    if f.dims.iter().any(|&d| translate::dims_of_mimg(d).contains(dim)) {
+        return true;
+    }
+    if translate::array_view_of_2d(*dim, f) {
+        *dim = ImageDim::D2Array;
+        return true;
+    }
+    false
+}
+
 /// A stage's image resources in the one form (the one form): an unfiltered image the class its T# names, a cube a cube array, a
 /// compared image a depth-comparison one, and the other images as they are. An image whose T# TYPE is not the dimension the code
 /// names is `image_type_not_dim` (the MIMG DIM, `translate::dims_of_mimg`). `compared`: the images comparisons sample (a bit each).
@@ -895,7 +918,7 @@ pub(crate) fn one_form_images(resources: &mut [ResSpec], facts: &[(usize, transl
         if f.dims.is_empty() {
             continue;
         }
-        if !f.dims.iter().any(|&d| translate::dims_of_mimg(d).contains(dim)) {
+        if !dim_agrees(dim, f) {
             note_type_dim(*dim, &f.dims);
             return Err("image_type_not_dim");
         }
@@ -1260,7 +1283,7 @@ impl NativeStages {
                     compute::TableRead::Device(entries) => {
                         specs.push(ResSpec::Sampler);
                         resources.push(Resolved::ImageTable(Vec::new()));
-                        gpu.push(GpuRes { res: i, kind: Kind::Image, words: entries.into_iter().flatten().collect(), table: true });
+                        gpu.push(GpuRes { res: i, kind: Kind::Image, words: entries.into_iter().flatten().collect(), table: true, written: res.written });
                     }
                 }
                 continue;
@@ -1278,28 +1301,32 @@ impl NativeStages {
             }
             if any_gpu {
                 // A descriptor a shader of the frame wrote is never decoded here: the device resolves it before the draw
-                // (`resolve.rs`), and what the CPU needs of it (its spec) comes from the stored pair (`stages`). A write through
-                // it, or a Global pointer, must be known to the CPU (barriers, ledgers).
-                if res.written || res.kind == ResKind::Global {
-                    return Err(failed(cs_refusal::DESC_GPU_WRITTEN_STORE));
+                // (`resolve.rs`), and what the CPU needs of it (its spec) comes from the stored pair (`stages`). A store through
+                // it runs: the device writes where the descriptor says, the CPU cannot bound it, and the draw is booked as a
+                // device-ranged writer (`Recorder::write_unbounded`). A Global pointer has no resolver job (it is no V# or T#).
+                if res.kind == ResKind::Global {
+                    return Err(failed(cs_refusal::DESC_GPU_GLOBAL_POINTER));
+                }
+                if res.written && res.kind == ResKind::ImageTable {
+                    return Err(failed(cs_refusal::DESC_GPU_WRITTEN_TABLE_STORE));
                 }
                 match res.kind {
                     ResKind::Image => {
                         specs.push(ResSpec::Sampler);
                         resources.push(Resolved::Image(Tsharp::decode(&[0; 8])));
-                        gpu.push(GpuRes { res: i, kind: Kind::Image, words, table: false });
+                        gpu.push(GpuRes { res: i, kind: Kind::Image, words, table: false, written: res.written });
                     }
                     ResKind::Sampler => {
                         specs.push(ResSpec::Sampler);
                         resources.push(Resolved::Sampler([0; 4]));
-                        gpu.push(GpuRes { res: i, kind: Kind::Sampler, words, table: false });
+                        gpu.push(GpuRes { res: i, kind: Kind::Sampler, words, table: false, written: false });
                     }
                     // A buffer a shader wrote the V# of is read by its device address (the dyn_buffers form of the pair): the
                     // device resolves it before the draw, and its spec is the stored pair's (`stages`).
                     ResKind::Buffer => {
                         specs.push(ResSpec::Buffer { format: 0, dst_sel: 0 });
                         resources.push(Resolved::Buffer(Vsharp::decode(&[0; 4])));
-                        gpu.push(GpuRes { res: i, kind: Kind::Buffer, words, table: false });
+                        gpu.push(GpuRes { res: i, kind: Kind::Buffer, words, table: false, written: res.written });
                     }
                     ResKind::ImageTable => unreachable!("an image table is read above"),
                     ResKind::Global => unreachable!("refused above"),
@@ -1470,10 +1497,12 @@ impl NativeStages {
                 if facts.dims.is_empty() {
                     continue;
                 }
-                if !facts.dims.iter().any(|&d| translate::dims_of_mimg(d).contains(dim)) {
+                let before = *dim;
+                if !dim_agrees(dim, facts) {
                     note_type_dim(*dim, &facts.dims);
                     return Err("image_type_not_dim");
                 }
+                changed |= *dim != before;
                 if facts.class_agnostic() && *class != NumClass::Any {
                     *class = NumClass::Any;
                     changed = true;
@@ -1681,6 +1710,30 @@ mod tests {
         fn save_hole(&self, _: GuestRange) -> Option<&str> {
             None
         }
+    }
+
+    /// A 2D T# read by 2D-array instructions is the code's dimension (2D array) only where every slice is proven 0; a slice not
+    /// proven, a mixed DIM and any other pair keep `image_type_not_dim`.
+    #[test]
+    fn a_2d_t_sharp_read_with_the_2d_array_dim_agrees_only_with_a_proven_slice() {
+        let facts = |dims: &[u8], unproven: bool| translate::MimgFacts { dims: dims.iter().copied().collect(), filtered: true, compared: false, slice_unproven: unproven };
+        let spec = |dim| vec![ResSpec::Image { dim, class: NumClass::Float, depth: false }];
+        let run = |dim, f| {
+            let mut r = spec(dim);
+            let out = one_form_images(&mut r, &[(0, f)], 0);
+            (out, r)
+        };
+        let (out, r) = run(ImageDim::D2, facts(&[5], false));
+        assert_eq!(out, Ok(()));
+        assert!(matches!(r[0], ResSpec::Image { dim: ImageDim::D2Array, .. }));
+        assert_eq!(run(ImageDim::D2, facts(&[5], true)).0, Err("image_type_not_dim"));
+        // Another type with the 2D-array DIM, and a 2D T# read by DIM 1 as always.
+        assert_eq!(run(ImageDim::D3, facts(&[5], false)).0, Err("image_type_not_dim"));
+        let (out, r) = run(ImageDim::D2, facts(&[1], false));
+        assert_eq!(out, Ok(()));
+        assert!(matches!(r[0], ResSpec::Image { dim: ImageDim::D2, .. }));
+        // A 2D-array T# is as before.
+        assert_eq!(run(ImageDim::D2Array, facts(&[5], true)).0, Ok(()));
     }
 
     const NOP: u32 = 0xBF80_0000;

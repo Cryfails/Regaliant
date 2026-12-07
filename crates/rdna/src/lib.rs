@@ -351,6 +351,11 @@ impl Inst {
     pub fn mimg_dim(&self) -> u32 {
         bits(self.w0, 3, 3)
     }
+    /// Address VGPR `k` of an image instruction: the contiguous form counts up from the first, the NSA form names each one.
+    pub fn mimg_addr_vgpr(&self, k: u32) -> u32 {
+        let nsa = bits(self.w0, 1, 2);
+        if nsa == 0 || k == 0 { bits(self.w1, 0, 8) + if nsa == 0 { k } else { 0 } } else { self.nsa[(k - 1) as usize] as u32 }
+    }
     pub fn mimg_unorm(&self) -> bool {
         bits(self.w0, 12, 1) != 0
     }

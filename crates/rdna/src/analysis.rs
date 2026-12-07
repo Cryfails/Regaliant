@@ -136,6 +136,9 @@ pub struct Plan {
     /// chain once; `chain_count` of them. Empty for a plan not numbered.
     pub chain_ids: Vec<u32>,
     pub chain_count: u32,
+    /// The 2D-array image instructions by pc: whether the code proves the slice operand is 0 in every lane that runs them,
+    /// on every visit of the instruction (`mimg_slice_zero`).
+    pub slice_zero: HashMap<u32, bool>,
 }
 
 impl Plan {
@@ -327,6 +330,23 @@ fn global_access_extent(lm: &Lanes, ins: &Inst) -> Option<u32> {
         return None;
     }
     access_extent(lm.reg_range(ins.flat_addr())?, ins.flat_offset() as i64, bytes)
+}
+
+/// Whether the slice operand of a 2D-array image instruction is 0 in every lane that runs it (RDNA 2 ISA, section 8.2.3 Table
+/// 42 and 8.2.4 Table 43: `image_load` takes `x, y, slice` and the samples without an offset, bias, compare or gradient take `x,
+/// y, slice` (`_l`: then the lod) from the address VGPRs, in this order; an integer for a load, a float for a sample). The
+/// register's value range over the lanes that run the instruction is exactly 0, which is the integer 0 and the float +0.0.
+/// Another opcode, or 16-bit addresses (A16), is not proven.
+fn mimg_slice_zero(lm: &Lanes, ins: &Inst) -> bool {
+    slice_operand(ins).is_some_and(|r| lm.reg_range(r) == Some((0, 0)))
+}
+
+/// The address VGPR that holds the slice of a 2D-array image instruction of the forms `mimg_slice_zero` reads, else None.
+pub(crate) fn slice_operand(ins: &Inst) -> Option<u16> {
+    if ins.mimg_dim() != 5 || ins.mimg_a16() || !matches!(ins.name(), Some("image_load" | "image_sample" | "image_sample_l" | "image_sample_lz")) {
+        return None;
+    }
+    Some(ins.mimg_addr_vgpr(2) as u16)
 }
 
 fn access_extent((lo, hi): (u32, u32), offset: i64, bytes: i64) -> Option<u32> {
@@ -879,6 +899,10 @@ fn step(st: &mut State, ins: &Inst, plan: &mut Plan, force: &HashSet<u32>, last:
     // What a global load can reach is read before the instruction's own result
     // (it can be written over its address register).
     let extent = if last && ins.enc == Enc::Global { global_access_extent(&st.lm, ins) } else { None };
+    if last && ins.enc == Enc::Mimg && ins.mimg_dim() == 5 {
+        let proven = mimg_slice_zero(&st.lm, ins);
+        plan.slice_zero.entry(ins.pc).and_modify(|b| *b &= proven).or_insert(proven);
+    }
     if st.lm.is_on() {
         // The intervals the scalar side proved for the scalar source operands of a vector instruction.
         let mut sr = [None; 3];
@@ -1291,6 +1315,11 @@ fn step(st: &mut State, ins: &Inst, plan: &mut Plan, force: &HashSet<u32>, last:
     }
 }
 
+/// A pixel stage of the title screen: it samples one 2D-array image at `[x, y, slice]` twice (`image_sample ... dim:5`), the slice
+/// being `v_rndne_f32 v17, v2` of an interpolated attribute (test fixture of the slice proof and of the translation of the form).
+#[cfg(test)]
+pub(crate) const TEXT_PS_2DA: [u32; 162] = [0xbfa00003, 0xbefc0302, 0xf4080200, 0xfa000018, 0xbf8cc07f, 0xf4080305, 0xfa0000c0, 0xf40c0004, 0xfa000050, 0xf4040504, 0xfa000044, 0xf4000604, 0xfa000038, 0xbe9a047e, 0xbefe0a7e, 0xc8080600, 0xc8280400, 0xc8240500, 0xbf8cc07f, 0x7c0700f9, 0x86869018, 0xc8090601, 0xc8290401, 0xc8250501, 0x7e224702, 0x7e1002fa, 0xff08000a, 0x7e0c02fa, 0xff080009, 0xf0800f2a, 0x0060020a, 0x00001109, 0x081010fa, 0xff08550a, 0x080c0cfa, 0xff08aa09, 0x060c0cf9, 0x26260608, 0xd541000c, 0x20520c15, 0x100c0c15, 0x0a161818, 0xbf8c3f70, 0x7c0c16f9, 0x06069205, 0x7c0c0a14, 0x87ea6a12, 0x8bea6a10, 0xbe96246a, 0xbf880004, 0x7c0900f9, 0x86860018, 0x7e1002f2, 0x0216170c, 0x8afe7e16, 0xbf880019, 0x0a1e0a14, 0xf4001a84, 0xfa00003c, 0xbf8cc07f, 0x7e1054f9, 0x0096066a, 0xf4080404, 0xfa000010, 0xbf8cc07f, 0x08180410, 0x081a0611, 0x081c0812, 0x10201ef9, 0x06062608, 0x061026f9, 0x868606f3, 0x421e20f5, 0x40400000, 0x10202110, 0x101e1f10, 0xd5410008, 0x03ca110f, 0x3e041f0c, 0x3e061f0d, 0x3e081f0e, 0xbefe0416, 0xf4041a84, 0xfa000030, 0xbf8cc07f, 0x061e146a, 0x0620126b, 0x10120cf4, 0x08161705, 0xf4001a84, 0xfa000040, 0xbf8cc07f, 0x200a0c6a, 0xf0800828, 0x0060070f, 0x7e125509, 0x101416f9, 0x06062609, 0x08120a14, 0x420a14f5, 0x40400000, 0x1014150a, 0x10140b0a, 0x10161502, 0x10181503, 0x101a1504, 0x10041508, 0xbf8c3f70, 0x7c281307, 0xbf88001e, 0x080e1307, 0xf4001a84, 0xfa00004c, 0xbf8cc07f, 0x200c0cf9, 0x0686466a, 0xf4080004, 0xfa000020, 0x7e0c5506, 0x100e0ef9, 0x06062606, 0x420c0ef5, 0x40400000, 0x100e0f07, 0x100c0d07, 0xbf8cc07f, 0xd5410005, 0x242e0c00, 0x10160c00, 0xd5410003, 0x24320c01, 0x10180c01, 0xd5410004, 0x24360c02, 0x101a0c02, 0x100c0c03, 0x3e160505, 0x3e180503, 0x3e1a0504, 0x20040d02, 0xbefe0416, 0xc8200000, 0xc81c0100, 0xc8180200, 0xc8000300, 0x100a050b, 0xc8210001, 0xc81d0101, 0x1006050c, 0xc8190201, 0x1008050d, 0xc8010301, 0x10021105, 0x10060f03, 0x10080d04, 0x10000102, 0x5e020701, 0x5e000104, 0xbefe041a, 0xf8001c0f, 0x00000001, 0xbf810000];
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1533,5 +1562,29 @@ mod tests {
         let g: Vec<_> = plan.resources.iter().filter(|r| r.kind == ResKind::Global).collect();
         assert_eq!(g.len(), 1);
         assert_eq!(g[0].proven_extent, Some(816));
+    }
+
+    /// A pixel stage of the title screen that samples one 2D-array image at `[x, y, slice]` twice (`image_sample ... dim:5`),
+    /// the slice being `v_rndne_f32 v17, v2` of an interpolated attribute. The code proves nothing of that slice. With the
+    /// `v_rndne_f32` replaced by `v_mov_b32 v17, 0` the slice is 0 in every lane at both samples, and a move of 1.0 is not 0.
+    #[test]
+    fn a_2d_array_slice_is_proven_zero_only_when_the_code_makes_it_zero() {
+        let slices = |patch: Option<u32>| {
+            let mut words = TEXT_PS_2DA.to_vec();
+            let at = words.iter().position(|&w| w == 0x7e224702).unwrap();
+            if let Some(w) = patch {
+                words[at] = w;
+            }
+            let code = crate::decode_program(&words).unwrap();
+            let plan = analyze(&code, 2, 0);
+            let mut v: Vec<_> = plan.slice_zero.iter().map(|(&pc, &z)| (pc, z)).collect();
+            v.sort();
+            v
+        };
+        assert_eq!(slices(None), vec![(0x74, false), (0x174, false)]);
+        // v_mov_b32 v17, 0 (VOP1: src0 0x80 is the inline constant 0).
+        assert_eq!(slices(Some(0x7e220280)), vec![(0x74, true), (0x174, true)]);
+        // v_mov_b32 v17, 1.0 (src0 0xf2).
+        assert_eq!(slices(Some(0x7e2202f2)), vec![(0x74, false), (0x174, false)]);
     }
 }

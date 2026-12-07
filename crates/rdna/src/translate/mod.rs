@@ -192,8 +192,8 @@ pub struct MimgFacts {
     /// it (`analysis::Plan::slice_zero`).
     pub slice_unproven: bool,
     /// Some 2D-array instruction (DIM 5) of the resource has a slice operand the code does not prove is 0 and is not a form the
-    /// translation checks the slice of (`mem::slice_guard`: the loads, samples and gathers of a sampled image, never a store, an
-    /// atomic or any access of a written (storage) image).
+    /// translation checks the slice of (`mem::slice_guard`: the loads, stores, samples and gathers of a sampled or a storage image,
+    /// never an atomic, a resource info or a LOD query).
     pub slice_unguarded: bool,
 }
 
@@ -224,10 +224,10 @@ pub fn mimg_facts(insts: &[Inst], plan: &Plan) -> std::collections::BTreeMap<usi
         let name = inst.name().unwrap_or("");
         if inst.mimg_dim() == 5 && !plan.slice_zero.get(&inst.pc).copied().unwrap_or(false) {
             facts.slice_unproven = true;
-            // The guard (`mem::slice_guard`) is made for the loads, samples and gathers of a sampled image; a written resource is a
-            // storage image, whose slice the translation of a 2D T# read as an array does not check.
-            let form = matches!(name, "image_load" | "image_load_mip") || name.starts_with("image_sample") || name.starts_with("image_gather4");
-            if !form || plan.resources[r].written {
+            // The guard (`mem::slice_guard`) is made for the loads, stores, samples and gathers, of a sampled image and of a storage
+            // one (a written resource); any other instruction (an atomic, a resource info or LOD query) has no check.
+            let form = matches!(name, "image_load" | "image_load_mip" | "image_store" | "image_store_mip") || name.starts_with("image_sample") || name.starts_with("image_gather4");
+            if !form {
                 facts.slice_unguarded = true;
             }
         }
@@ -6960,6 +6960,63 @@ mod tests {
         assert!(array_view_of_2d(ImageDim::D2, &facts[&0], false));
         assert_eq!(ops(&translated(&code, &plan, true).spirv, IMAGE_QUERY_SIZE_LOD), 0);
         assert_eq!(ops(&translated_as(&code, &plan, true, ImageDim::D2).spirv, ATOMIC_I_ADD), 0);
+    }
+
+    /// A store through a 2D-array instruction (DIM 5) checks its slice as a load does (`mem::slice_guard`, RDNA 2 ISA, Table 42: one
+    /// address row for `load / store / atomics`, `x, y, slice`): the facts name the store a form the translation checks, a written
+    /// image included; a lane outside writes nothing and appends its hole; a slice the code proves 0 needs neither.
+    #[test]
+    fn a_2d_array_store_checks_the_slice_it_does_not_prove() {
+        use crate::tables::*;
+        let op = |t: &[(u16, &str)], n: &str| t.iter().find(|(_, x)| x.split('/').next() == Some(n)).unwrap().0 as u32;
+        // [v_mov_b32 v10, 0 when proven;] image_store v[4:7], v[8:10], s[0:7] dmask 0xf dim 2D-array ; s_endpgm
+        let program = |name: &str, proven: bool| {
+            let mut words = Vec::new();
+            if proven {
+                words.push(0x7e140280);
+            }
+            words.extend([(0x3C << 26) | (op(MIMG, name) << 18) | (0xF << 8) | (5 << 3), 8 | 4 << 8, 0xBF81_0000]);
+            let code = crate::decode_program(&words).unwrap();
+            let plan = crate::analysis::analyze(&code, 16, 0);
+            (code, plan)
+        };
+        let translated = |code: &[Inst], plan: &Plan, dim: ImageDim, ring: bool| {
+            let mut spec = cs_spec([64, 1, 1]);
+            spec.user_sgprs = 16;
+            spec.bindless = ring;
+            spec.addresses = ring;
+            spec.resources = plan.resources.iter().map(|r| if r.kind == ResKind::Image { ResSpec::Image { dim, class: NumClass::Float, depth: false } } else { ResSpec::Buffer { format: 0, dst_sel: 0 } }).collect();
+            translate(code, plan, &spec).unwrap()
+        };
+        let ops = |spirv: &[u32], op: u32| {
+            let (mut i, mut n) = (5, 0);
+            while i < spirv.len() {
+                n += usize::from(spirv[i] & 0xFFFF == op);
+                i += ((spirv[i] >> 16) as usize).max(1);
+            }
+            n
+        };
+        const IMAGE_QUERY_SIZE: u32 = 104;
+        const ATOMIC_I_ADD: u32 = 234;
+        let (code, plan) = program("image_store", false);
+        let f = &mimg_facts(&code, &plan)[&0];
+        assert!(plan.resources[0].written && f.slice_unproven && !f.slice_unguarded, "{f:?}");
+        // The check is the array view's in the fixed layout; a 2D resource the code reads with the array DIM is its one layer.
+        assert!(array_view_of_2d(ImageDim::D2, f, true) && !array_view_of_2d(ImageDim::D2, f, false));
+        let array = translated(&code, &plan, ImageDim::D2Array, true);
+        assert_eq!((ops(&array.spirv, IMAGE_QUERY_SIZE), ops(&array.spirv, ATOMIC_I_ADD)), (1, 1), "a size query and a hole");
+        let one = translated(&code, &plan, ImageDim::D2, true);
+        assert_eq!((ops(&one.spirv, IMAGE_QUERY_SIZE), ops(&one.spirv, ATOMIC_I_ADD)), (0, 1), "one layer: no query, a hole");
+        assert_eq!(ops(&translated(&code, &plan, ImageDim::D2Array, false).spirv, ATOMIC_I_ADD), 0, "no ring, no check");
+        // An atomic is no form the translation checks.
+        let (code, plan) = program("image_atomic_add", false);
+        assert!(mimg_facts(&code, &plan)[&0].slice_unguarded);
+        // A slice the code proves 0 (v_mov_b32 v10, 0) needs no check and no ring.
+        let (code, plan) = program("image_store", true);
+        let f = &mimg_facts(&code, &plan)[&0];
+        assert!(!f.slice_unproven && array_view_of_2d(ImageDim::D2, f, false));
+        let proven = translated(&code, &plan, ImageDim::D2Array, true);
+        assert_eq!((ops(&proven.spirv, IMAGE_QUERY_SIZE), ops(&proven.spirv, ATOMIC_I_ADD)), (0, 0));
     }
 
     /// Two attributes on one parameter, one read per vertex and one flat (ps

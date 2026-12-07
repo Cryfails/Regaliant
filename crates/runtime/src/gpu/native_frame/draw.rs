@@ -3680,7 +3680,21 @@ impl DrawLane {
                     if g.storage.iter().any(|(k, _)| *k == t) {
                         continue;
                     }
-                    let s = cx.images.texture(&mut cx.io, &t, true)?;
+                    // The form each binding of the T# reads it in (`ImageUses::array_form`, `plain_form`): a written 2D T# its stage reads as a
+                    // 2D array is the one-layer 2D-array storage view, as a sampled one is; two bindings in both forms are refused.
+                    let mut forms = ImageUses::default();
+                    for (o, its) in [(Some(&pair.vertex), v_items), (pair.pixel.as_ref(), p_items)] {
+                        let Some(o) = o else { continue };
+                        for it in its {
+                            if let Item::StorageImage { res: r, .. } = *it {
+                                if o.storage_texture(r).is_ok_and(|w| w == t) {
+                                    let u = o.image_uses_of(r);
+                                    (forms.array_form, forms.plain_form) = (forms.array_form || u.array_form, forms.plain_form || u.plain_form);
+                                }
+                            }
+                        }
+                    }
+                    let s = cx.images.texture_used(&mut cx.io, &t, true, forms)?;
                     if g.colors.iter().flatten().chain(g.depth.iter()).any(|a| a.image == s.image) {
                         return Err(refusal::STORAGE_IMAGE_ALIASED);
                     }

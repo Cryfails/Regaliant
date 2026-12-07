@@ -486,9 +486,10 @@ fn texture_spec_levels(words: &[u32; 8], lax: bool, all_levels: bool, storage: b
         _ => return Err(name::TEXTURE_TYPE),
     };
     // A 2D T# the stage's code reads as a 2D array of slice 0 (`stagedecode::dim_agrees`): the one-layer 2D-array view of its
-    // layer. A T# two bindings read in both forms is one view of one type, so it is refused.
-    let array_view = dim == Dim::D2 && uses.array_form && !storage;
-    if dim == Dim::D2 && uses.array_form && (uses.plain_form || storage) {
+    // layer, sampled or stored through (a storage view of a 2D image is a 2D-array view of layerCount 1 as well: Vulkan, "Image View
+    // Type" table, a 2D-array view of a 2D image). A T# two bindings read in both forms is one view of one type, so it is refused.
+    let array_view = dim == Dim::D2 && uses.array_form;
+    if dim == Dim::D2 && uses.array_form && uses.plain_form {
         return Err(name::IMAGE_VIEW_FORMS_DIFFER);
     }
     if dim == Dim::D3 {
@@ -3330,7 +3331,7 @@ impl NativeImages {
     fn texture_surface_of(&mut self, io: &mut Io<'_>, tsharp: &[u32; 8], write: bool, uses: ImageUses) -> Result<Surface, &'static str> {
         // A storage view reads existing contents only when its instructions also read.
         // The view reads when its uses say so; no declared use is taken as a read.
-        let reads = uses.sample || uses.gather || uses.fetch || uses.other || uses == ImageUses::default();
+        let reads = uses.sample || uses.gather || uses.fetch || uses.other || ImageUses { array_form: false, plain_form: false, ..uses } == ImageUses::default();
         let uses = if write { ImageUses { store: true, ..uses } } else { uses };
         let s = self.spec_face(tsharp, uses, write)?;
         let t = &s.t;
@@ -3571,7 +3572,7 @@ impl ImageStore for NativeImages {
         // A read of a surface only refused or skipped writers touched: the frame did not produce its contents. A depth
         // image's two planes are read by their own bases (the stencil plane's base is not the image's), each named once.
         let image = self.canon(s.base);
-        if (uses.sample || uses.gather || uses.fetch || uses.other || (!write && uses == ImageUses::default())) && image == s.base {
+        if (uses.sample || uses.gather || uses.fetch || uses.other || (!write && ImageUses { array_form: false, plain_form: false, ..uses } == ImageUses::default())) && image == s.base {
             if let Some(e) = self.surfaces.get_mut(&image).filter(|e| e.made == Made::Texture) {
                 if let Some(i) = e.pending.iter().position(|n| n == name::CARRY_INCOMPLETE) {
                     let name = e.pending.remove(i);
@@ -3798,7 +3799,7 @@ impl ImageStore for NativeImages {
     fn survey_texture(&self, tsharp: &[u32; 8], write: bool, uses: ImageUses) -> Vec<&'static str> {
         // The checks of `texture_surface` that come before it makes or changes anything, for a surface this frame already
         // touched; a surface it would make, take from an earlier frame or view as a stencil or depth plane is not simulated.
-        let reads = uses.sample || uses.gather || uses.fetch || uses.other || uses == ImageUses::default();
+        let reads = uses.sample || uses.gather || uses.fetch || uses.other || ImageUses { array_form: false, plain_form: false, ..uses } == ImageUses::default();
         let uses = if write { ImageUses { store: true, ..uses } } else { uses };
         let s = match texture_spec_view(tsharp, self.lax_unread, uses, write) {
             Ok(s) => s,

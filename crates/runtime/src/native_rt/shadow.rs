@@ -507,6 +507,9 @@ pub(super) struct Prog {
     /// Its images its dynamic form types by their views' indices (resources below 64,
     /// `rdna::translate::native::dynamic_images`), found once (`exec::general_of`).
     pub(super) dyn_images: u64,
+    /// The parameters its exports write (bit p: parameter p), found once: a vertex program's draws
+    /// join with user words of their own (`exec::Front::join_items`) only with `BATCH_VARYING` free.
+    pub(super) params: u32,
 }
 
 #[derive(Default)]
@@ -1248,8 +1251,9 @@ pub(crate) fn make_stats_line() -> String {
     let m = |i: usize| MAKE_STATS[i].load(std::sync::atomic::Ordering::Relaxed);
     let n = m(0).max(1) as f64;
     format!(
-        "{} programs made: decoding {:.3} ms each, analysing {:.3} ms, the rest {:.3} ms; each {:.1} KiB of decoded instructions, {:.1} KiB of code, {:.1} KiB of plan (about)",
+        "{} programs made ({} with chains to read-only buffers read on the GPU, `gpu_chains_for`): decoding {:.3} ms each, analysing {:.3} ms, the rest {:.3} ms; each {:.1} KiB of decoded instructions, {:.1} KiB of code, {:.1} KiB of plan (about)",
         m(0),
+        GPU_CHAIN_PROGS.load(std::sync::atomic::Ordering::Relaxed),
         m(1) as f64 / n / 1e6,
         m(2) as f64 / n / 1e6,
         m(3) as f64 / n / 1e6,
@@ -1345,7 +1349,8 @@ pub(super) fn make_prog(kind: u8, user_sgprs: u16, words: &[u32]) -> Result<(Pro
     for (i, v) in [1, (t1 - t0).as_nanos() as u64, (t2 - t1).as_nanos() as u64, t2.elapsed().as_nanos() as u64, (insts.capacity() * std::mem::size_of::<rdna::Inst>()) as u64, 4 * words.len() as u64, plan_bytes(&plan)].into_iter().enumerate() {
         MAKE_STATS[i].fetch_add(v, Relaxed);
     }
-    Ok((Prog { hash, id, insts, plan, spec, layout, mrt, writes, fmt_rt, dyn_images }, end))
+    let params = insts.iter().filter(|i| i.enc == rdna::Enc::Exp && (32..64).contains(&i.exp_target())).fold(0u32, |m, i| m | 1 << (i.exp_target() - 32));
+    Ok((Prog { hash, id, insts, plan, spec, layout, mrt, writes, fmt_rt, dyn_images, params }, end))
 }
 
 /// `DS_NATIVE_GPU_CHAINS=<hash>+<hash>` or `all` (core system 3's batches, NATIVE-DESIGN.md 10

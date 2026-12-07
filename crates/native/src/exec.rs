@@ -1132,6 +1132,12 @@ pub struct Stats {
     pub conditional: u64,
     /// Record words copied from the mirror before their command (`rec_loads`).
     pub ring_loads: u64,
+    /// Draws drawn as one multi-draw with records of their own (`draw_items`), and their records.
+    pub item_draws: u64,
+    pub item_records: u64,
+    /// Guard passes over records gathered from anywhere (`guard_gather`): the joined draws whose
+    /// records do not lie one stride apart or whose index buffers differ.
+    pub guard_gathers: u64,
     /// Bytes of the records' ring copied to video memory (`ring_dev`).
     pub ring_copied_bytes: u64,
     /// Images cleared (`clear_image`).
@@ -2025,6 +2031,15 @@ impl Exec {
         }
         let e = w.address_entry(r);
         if e + 2 >= rec.len() {
+            return Ok(());
+        }
+        // (A buffer resolved on the GPU, `Spec::gpu_res` with `pt_linear`: the mirror's device
+        // address of the translator's span base, where the shader adds the guest offset of what
+        // it reads. Its pages are the takes' and their uploads' to claim.)
+        if w.gpu_resolved(r) {
+            let m = self.mirror.device_address(rdna::translate::PT_BASE);
+            rec[e] = m as u32;
+            rec[e + 1] = (m >> 32) as u32;
             return Ok(());
         }
         let zero = self.zero.address;

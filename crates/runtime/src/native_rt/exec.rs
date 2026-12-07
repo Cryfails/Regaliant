@@ -2265,7 +2265,7 @@ fn build_prepared(f: &::native::exec::PipeFactory, v: &super::prep::Variant, par
             let spec = cs_spec(p, *wave64, *local, *rsrc2, classes, *batched, part);
             PreOut::Cs(::native::exec::build_compute(f, p.hash, &p.insts, &p.plan, &spec))
         }
-        V::Gfx { vs, ps, vclasses, pclasses, desc, ps_state, vs_wave64, base_instance } => {
+        V::Gfx { vs, ps, vclasses, pclasses, desc, ps_state, vs_wave64, base_instance, batched } => {
             let Some(v) = super::prep::program(*vs) else { return PreOut::Missing };
             let p = match ps {
                 Some(id) => match super::prep::program(*id) {
@@ -2274,7 +2274,7 @@ fn build_prepared(f: &::native::exec::PipeFactory, v: &super::prep::Variant, par
                 },
                 None => None,
             };
-            let (vspec, pspec) = gfx_specs_of(v, p, vclasses, pclasses, ps_state, *vs_wave64, *base_instance, part);
+            let (vspec, pspec) = gfx_specs_of(v, p, vclasses, pclasses, ps_state, *vs_wave64, *base_instance, *batched, part);
             PreOut::Gfx(::native::exec::build_gfx(f, v.hash, p.map_or(0, |x| x.hash), (&v.insts, &v.plan, &vspec), p.zip(pspec.as_ref()).map(|(x, s)| (&x.insts[..], &x.plan, s)), desc))
         }
     }
@@ -2296,8 +2296,16 @@ pub(super) fn cs_spec(prog: &Prog, wave64: bool, local: [u32; 3], rsrc2: u32, cl
 /// A draw's stages' specs for its graphics pipeline (`Run::gfx_specs`; the preparation's,
 /// `build_prepared`).
 #[allow(clippy::too_many_arguments)]
-fn gfx_specs_of(vs: &Prog, ps: Option<&Prog>, vclasses: &[(usize, rdna::translate::NumClass)], pclasses: &[(usize, rdna::translate::NumClass)], ps_state: &super::draws::PsState, vs_wave64: bool, base_instance: Option<u16>, partitioned: bool) -> (rdna::translate::Spec, Option<rdna::translate::Spec>) {
-    (vs_spec_of(vs, vclasses, vs_wave64, base_instance, partitioned), ps.map(|x| ps_spec_of(x, pclasses, ps_state, partitioned)))
+fn gfx_specs_of(vs: &Prog, ps: Option<&Prog>, vclasses: &[(usize, rdna::translate::NumClass)], pclasses: &[(usize, rdna::translate::NumClass)], ps_state: &super::draws::PsState, vs_wave64: bool, base_instance: Option<u16>, batched: bool, partitioned: bool) -> (rdna::translate::Spec, Option<rdna::translate::Spec>) {
+    let mut v = vs_spec_of(vs, vclasses, vs_wave64, base_instance, partitioned);
+    let mut p = ps.map(|x| ps_spec_of(x, pclasses, ps_state, partitioned));
+    // (Draws joined with user words of their own, `Front::join_items`: each draw's records by
+    // `DrawIndex` from a table.)
+    v.batched = batched;
+    if let Some(p) = p.as_mut() {
+        p.batched = batched;
+    }
+    (v, p)
 }
 
 /// A draw's vertex stage's spec (`gfx_specs_of`; the preparation's, `libprep`).
@@ -3293,10 +3301,70 @@ fn draw_runs() -> bool {
 /// The most records a joined draw takes (`Front::join_draw`).
 const DRAW_RUN_MAX: u32 = 4096;
 
+/// Core system 3's batches (NATIVE-DESIGN.md 10 step 3): draws alike but for their vertex stage's
+/// user words, their single indirect records laid one stride apart, joined as one multi-draw of
+/// the batched pipeline (`Front::join_items`, `Exec::draw_items`). `DS_NATIVE_DRAW_ITEMS=0` off.
+/// (The per-record join of 2026-12-02, each draw with a record of its own written and checked as
+/// before, saved nothing and was taken out, c275fa95; these share all but their user words.)
+fn draw_items_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_NATIVE_DRAW_ITEMS").ok().as_deref() != Some("0"))
+}
+
+/// The look-ahead's program pair for a batched pipeline (`Run::take`'s `seen_pairs`).
+const ITEMS_PAIR: u64 = 0x4241_5443_4845_4421;
+
 /// Two draws' plans alike but for their arguments and the bytes those read (`Front::join_draw`):
 /// the pipeline's state, the dynamic state bit for bit, the targets, the indices.
 fn plan_same_but_args(a: &super::draws::Plan, b: &super::draws::Plan) -> bool {
-    a.indices == b.indices && a.base_instance == b.base_instance && (std::sync::Arc::ptr_eq(&a.st, &b.st) || super::draws::state_same(&a.st, &b.st))
+    a.indices == b.indices && plan_same_but_indices(a, b)
+}
+
+/// `plan_same_but_args` but for the indices too (`Front::join_items` with records anywhere: the
+/// draws' index buffers bound once, each draw's first index rebased).
+fn plan_same_but_indices(a: &super::draws::Plan, b: &super::draws::Plan) -> bool {
+    a.base_instance == b.base_instance && (std::sync::Arc::ptr_eq(&a.st, &b.st) || super::draws::state_same(&a.st, &b.st))
+}
+
+/// Core system 3's batches from records anywhere (NATIVE-DESIGN.md 10 step 3): draws alike but
+/// for their user words join `Front::join_items`'s op though their indirect records do not lie one
+/// stride on from its last (the shadow pass's items: their records in one array, others' between
+/// them) or their index buffers are other ones of the same type; the guard pass gathers their
+/// records and rebases their first indices (`Exec::guard_gather`). `DS_NATIVE_ITEMS_GATHER=0` off.
+fn items_gather_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_NATIVE_ITEMS_GATHER").ok().as_deref() != Some("0"))
+}
+
+/// The bytes of an index of type `t`.
+fn index_size(t: ash::vk::IndexType) -> u64 {
+    if t == ash::vk::IndexType::UINT32 {
+        4
+    } else {
+        2
+    }
+}
+
+/// A joined op's records gathered (`DrawOp::item_args`, `item_index`): its arguments with the
+/// lowest of its index buffers bound, and each draw's record and first index's rebase (its index
+/// buffer's distance from that one, in indices); none when its records lie one stride apart with
+/// one index buffer.
+fn item_gather(item_args: &[u64], item_index: &[u64], args: ::native::exec::DrawArgs) -> (::native::exec::DrawArgs, Vec<(u64, u32)>) {
+    use ::native::exec::DrawArgs;
+    let DrawArgs::Indirect { args: pa, max, stride, count: None, index } = args else { return (args, Vec::new()) };
+    if item_args.is_empty() && item_index.is_empty() {
+        return (args, Vec::new());
+    }
+    let at = |j: usize| item_args.get(j).copied().unwrap_or(pa + j as u64 * stride as u64);
+    match index {
+        Some((b0, ty)) if !item_index.is_empty() => {
+            let lo = item_index.iter().copied().min().unwrap_or(b0);
+            let sz = index_size(ty);
+            let g = (0..max as usize).map(|j| (at(j), ((item_index.get(j).copied().unwrap_or(b0) - lo) / sz) as u32)).collect();
+            (DrawArgs::Indirect { args: pa, max, stride, count: None, index: Some((lo, ty)) }, g)
+        }
+        _ => (args, (0..max as usize).map(|j| (at(j), 0)).collect()),
+    }
 }
 
 /// `batch_census`: a draw as the next one is compared with it (vertex and pixel stage).
@@ -5822,8 +5890,9 @@ fn join_images() -> bool {
 type LastTargets = ([Option<super::draws::Surface>; 8], Option<(super::draws::Surface, bool)>, [Option<ash::vk::ImageView>; 8], Option<(ash::vk::ImageView, bool)>);
 
 /// A graphics pipeline key's parts (`Run::draw`): the stages' image classes, the programs, the
-/// baked state, the pixel stage's state, the vertex stage's wave size and its start instance SGPR.
-type GfxKeyParts = (u64, u64, u64, Option<u64>, ::native::exec::GfxDesc, super::draws::PsState, bool, Option<u16>);
+/// baked state, the pixel stage's state, the vertex stage's wave size and its start instance SGPR,
+/// and whether its draws read their records from a table (`Spec::batched`, `Front::join_items`).
+type GfxKeyParts = (u64, u64, u64, Option<u64>, ::native::exec::GfxDesc, super::draws::PsState, bool, Option<u16>, bool);
 
 /// A graphics pipeline key's hash (`Run::draw`; the look-ahead's, `Run::gfx_key_of`).
 fn gfx_key_hash(parts: &GfxKeyParts) -> u64 {
@@ -5837,6 +5906,10 @@ fn gfx_key_hash(parts: &GfxKeyParts) -> u64 {
     parts.5.hash(&mut h);
     parts.6.hash(&mut h);
     parts.7.hash(&mut h);
+    // (Hashed only when set: the keys of the pipelines kept before it stay as they were.)
+    if parts.8 {
+        0x4241_5443u32.hash(&mut h);
+    }
     h.finish()
 }
 
@@ -6536,6 +6609,16 @@ struct DrawOp {
     join: (bool, Option<(u64, u64)>, Option<(u64, u64)>),
     /// (`gpu_loads_check`: its stages' loads read on the GPU, with their programs.)
     gpu: Vec<(u64, u32, u64)>,
+    /// `Front::join_items`: the vertex stage's user words of the draws joined with user words of
+    /// their own past the op's own, and each of its draws' (0 the op's own, k item k - 1); both
+    /// empty when its draws share its records.
+    items: Vec<Vec<u32>>,
+    item_of: Vec<u32>,
+    /// `Front::join_items` with records anywhere (`items_gather_on`): each of its draws' indirect
+    /// record (empty while they lie one stride apart from its first) and index buffer (empty while
+    /// they are all its first's).
+    item_args: Vec<u64>,
+    item_index: Vec<u64>,
 }
 
 /// A write that reached a surface's fast-clear metadata: the surface, its
@@ -7012,8 +7095,19 @@ struct FStats {
     events: BTreeMap<u32, u64>,
     /// Draws for the executor, and those left out by why.
     draws: u64,
-    /// Of those, joined to the draw before them as one more record (`Front::join_draw`).
+    /// Of those, joined to the draw before them as one more record (`Front::join_draw`), and
+    /// joined with user words of their own (`Front::join_items`).
     draws_joined: u64,
+    draws_items: u64,
+    /// `join_items`'s answers for draws whose stages read nothing on the CPU through their user
+    /// words (no load words, no images, no stores): joined, then refused by why (the last op not a
+    /// draw, its indirect records not one stride on, its condition, hand-over or kind, another
+    /// vertex program, the vertex record's other words, the pixel stage's record, the plan, the
+    /// varying, the walk's mode), since the last window line.
+    items_why: [u64; 14],
+    /// Of those refused for their indirect record not one stride on, the gaps from where it would
+    /// be (bytes), counted.
+    items_gaps: HashMap<i64, u64>,
     draw_skips: BTreeMap<&'static str, u64>,
     upload_pages: u64,
     upload_bytes: u64,
@@ -7050,7 +7144,7 @@ struct FStats {
     /// `stream_ops`: parts of submissions sent before their end.
     streamed: u64,
     /// The frame windows' marks (`window_mark`): the counters at the last, and when.
-    window_prev: [u64; 7],
+    window_prev: [u64; 8],
     window_at: Option<Instant>,
     /// `DS_NATIVE_EXEC_FLIPLOG`: the counters at the last flip logged, and when.
     fliplog_prev: [u64; 13],
@@ -9166,7 +9260,7 @@ impl Front {
         }
         // (The draw before it again but for its indirect record, one stride on: one more record of
         // that draw's op, `join_draw`.)
-        if draw_runs() && self.join_draw(&stages, vs, ps, &plan) {
+        if draw_runs() && (self.join_draw(&stages, vs, ps, &plan) || (draw_items_on() && self.join_items(&stages, vs, ps, &plan))) {
             if prog_census() {
                 prog_census_note(1, vs.map_or(0, |i| stages[i].prog.hash), ps.map_or(0, |i| stages[i].prog.hash), true, true, true);
             }
@@ -9530,7 +9624,7 @@ impl Front {
         drop(stage_ranges);
         let rec_of = |i: usize| (stages[i].prog, stages[i].w, RecRef::new(stages[i].pre.clone()));
         let (vsr, psr) = (rec_of(vs.unwrap()), ps.map(rec_of));
-        let op = DrawOp { vs: vsr, ps: psr, plan, cond: self.cond, vs_own_loads, ps_own_loads, snap, loads_done: false, h: self.load_h, xdump, args_writers, args_note, args_log_at: self.rule.log.len(), args_after: Vec::new(), wb: if alone() { alone_wb(&dwr, self.queue) } else { WbRanges::new() }, join, gpu: gl };
+        let op = DrawOp { vs: vsr, ps: psr, plan, cond: self.cond, vs_own_loads, ps_own_loads, snap, loads_done: false, h: self.load_h, xdump, args_writers, args_note, args_log_at: self.rule.log.len(), args_after: Vec::new(), wb: if alone() { alone_wb(&dwr, self.queue) } else { WbRanges::new() }, join, gpu: gl, items: Vec::new(), item_of: Vec::new(), item_args: Vec::new(), item_index: Vec::new() };
         if prog_census() {
             let ph = |p: &Option<(&'static Prog, &'static Writer<'static>, RecRef)>| p.as_ref().map_or(0, |x| x.0.hash);
             let after = matches!(self.ops.last(), Some(Op::Draw(d)) if d.vs.0.hash == op.vs.0.hash && ph(&d.ps) == ph(&op.ps));
@@ -9566,7 +9660,7 @@ impl Front {
         if pst != stride || pi != index || pm >= DRAW_RUN_MAX || pa + pm as u64 * stride as u64 != args {
             return false;
         }
-        if d.cond != cond || d.h != h || d.snap.is_some() || !d.wb.is_empty() || d.join.2.is_some() || d.xdump.is_some() {
+        if d.cond != cond || d.h != h || d.snap.is_some() || !d.wb.is_empty() || d.join.2.is_some() || d.xdump.is_some() || !d.item_args.is_empty() || !d.item_index.is_empty() {
             return false;
         }
         // (The same record: one the pre-walk kept, or the same words.)
@@ -9582,6 +9676,10 @@ impl Front {
         if !plan_same_but_args(&d.plan, plan) {
             return false;
         }
+        // (An op with items: its own user words again, `join_items`.)
+        if !d.item_of.is_empty() {
+            d.item_of.push(0);
+        }
         let n = (pm + 1) as u64 * stride as u64;
         d.plan.args = DrawArgs::Indirect { args: pa, max: pm + 1, stride, count: None, index };
         d.plan.reads = vec![(pa, n)];
@@ -9593,6 +9691,172 @@ impl Front {
         self.stats.draws += 1;
         self.stats.draws_joined += 1;
         true
+    }
+
+    /// Core system 3's batches (NATIVE-DESIGN.md 10 step 3, `draw_items_on`): a draw alike the
+    /// stretch's last op (the same programs and writers, pipeline and dynamic state, targets,
+    /// indices, typed buffers' formats, condition and hand-over, nothing walked between them, no
+    /// memory written) but for its vertex stage's user words, its single indirect record laid one
+    /// stride past that op's, joins it with user words of its own: the executor draws the op as
+    /// one multi-draw of the batched pipeline, each draw's record its user words in the op's record
+    /// (`Exec::draw_items`). Only records whose other words are the op's (no load words read on
+    /// the CPU, no images: what such a program reads through its user words it reads on the GPU,
+    /// `shadow::gpu_chains_for`), the pixel stage's the same record. Its pages taken as a draw's.
+    fn join_items(&mut self, stages: &[Stage], vs: Option<usize>, ps: Option<usize>, plan: &super::draws::Plan) -> bool {
+        use ::native::exec::DrawArgs;
+        let DrawArgs::Indirect { args, max: 1, stride, count: None, index } = plan.args else { return false };
+        let Some(vi) = vs else { return false };
+        let v = &stages[vi];
+        if stages.iter().any(|s| s.prog.writes || !s.sources().loads.is_empty() || !s.sources().images.is_empty()) {
+            return false;
+        }
+        let why = self.items_refusal(stages, v, ps, plan, args, stride, index);
+        self.stats.items_why[why] += 1;
+        if why != 0 {
+            return false;
+        }
+        let Some(Op::Draw(d)) = self.ops.last_mut() else { return false };
+        let DrawArgs::Indirect { args: pa, max: pm, index: pi, .. } = d.plan.args else { return false };
+        if d.item_of.is_empty() {
+            d.item_of = vec![0; pm as usize];
+        }
+        // (Records anywhere, `items_gather_on`: each draw's record, and its index buffer where one
+        // is another.)
+        let (ib, ib0) = (index.map(|x| x.0), pi.map(|x| x.0));
+        if ib != ib0 || !d.item_index.is_empty() {
+            if d.item_index.is_empty() {
+                d.item_index = vec![ib0.unwrap_or(0); pm as usize];
+            }
+            d.item_index.push(ib.unwrap_or(0));
+        }
+        let scattered = args != pa + pm as u64 * stride as u64 || !d.item_args.is_empty();
+        if scattered {
+            if d.item_args.is_empty() {
+                d.item_args = (0..pm as u64).map(|j| pa + j * stride as u64).collect();
+            }
+            d.item_args.push(args);
+        }
+        let other_indices = (plan.indices != d.plan.indices).then_some(plan.indices).flatten();
+        // (The last draw's user words again: its entry again.)
+        let user = &v.pre.user;
+        let last = d.item_of.last().copied().unwrap_or(0);
+        let last_user: &[u32] = if last == 0 { d.vs.2.user() } else { &d.items[last as usize - 1] };
+        if last_user == &user[..] {
+            d.item_of.push(last);
+        } else if d.vs.2.user() == &user[..] {
+            d.item_of.push(0);
+        } else {
+            d.items.push(user.clone());
+            d.item_of.push(d.items.len() as u32);
+        }
+        let n = (pm + 1) as u64 * stride as u64;
+        d.plan.args = DrawArgs::Indirect { args: pa, max: pm + 1, stride, count: None, index: pi };
+        if scattered {
+            // (Its first records' span as it was, then each record.)
+            d.plan.reads.push((args, stride as u64));
+        } else {
+            d.plan.reads = vec![(pa, n)];
+        }
+        let mut rs = d.join.1;
+        for &(_, b, len) in &v.sources().ranges {
+            let e = b.saturating_add(len.max(1));
+            rs = Some(rs.map_or((b, e), |(lo, hi)| (lo.min(b), hi.max(e))));
+        }
+        let (r0, r1) = if scattered { (args, args + stride as u64) } else { (pa, pa + n) };
+        rs = Some(rs.map_or((r0, r1), |(lo, hi)| (lo.min(r0), hi.max(r1))));
+        if let Some((a, len)) = other_indices {
+            rs = Some(rs.map_or((a, a + len), |(lo, hi)| (lo.min(a), hi.max(a + len))));
+        }
+        d.join.1 = rs;
+        // (Its pages taken as a draw's: its buffers, the loads its program reads on the GPU and its
+        // indirect record.)
+        let mut ups = Vec::new();
+        for &(_, b, len) in &v.sources().ranges {
+            self.take(b, len, false, v.prog.hash, &mut ups);
+        }
+        for &(a, n) in &v.sources().gpu {
+            self.take_gpu_load(a, n, &mut ups);
+        }
+        self.take(args, stride as u64, false, 0, &mut ups);
+        if let Some((a, len)) = other_indices {
+            self.take(a, len, false, 0, &mut ups);
+        }
+        self.upload(ups);
+        self.stats.draws += 1;
+        self.stats.draws_items += 1;
+        if scattered {
+            self.stats.items_why[12] += 1;
+        }
+        if ib != ib0 {
+            self.stats.items_why[13] += 1;
+        }
+        true
+    }
+
+    /// Why a draw does not join the stretch's last op with user words of its own (`join_items`,
+    /// `FStats::items_why`): 0 it joins.
+    #[allow(clippy::too_many_arguments)]
+    fn items_refusal(&mut self, stages: &[Stage], v: &Stage, ps: Option<usize>, plan: &super::draws::Plan, args: u64, stride: u32, index: Option<(u64, ash::vk::IndexType)>) -> usize {
+        use ::native::exec::DrawArgs;
+        use rdna::translate::BATCH_VARYING;
+        if self.exact || guard_read() || gpu_loads_check() > 0 || self.ops.len() <= self.stretch_start || !self.rule.tainted.is_empty() || !self.rule.tainted_bases.is_empty() {
+            return 9;
+        }
+        // (The batched stages' varying: a vertex program exporting a parameter there, or a pixel
+        // state reading one there, keeps its draws apart; so do rectangle lists, whose geometry
+        // stage passes the parameters only.)
+        if v.prog.params >> BATCH_VARYING != 0 || plan.ps.inputs.iter().any(|&(p, _, def)| def.is_none() && p as u32 == BATCH_VARYING) || plan.desc.rect {
+            return 8;
+        }
+        let Some(Op::Draw(d)) = self.ops.last() else { return 1 };
+        let DrawArgs::Indirect { args: pa, max: pm, stride: pst, count: None, index: pi } = d.plan.args else { return 2 };
+        let gather = items_gather_on();
+        if pi != index {
+            // (Another index buffer: joined with its first index rebased where its type is the
+            // op's and its distance a whole number of indices below 2^30, `item_gather`.)
+            let near = match (pi, index) {
+                (Some((b0, t0)), Some((b1, t1))) if t0 == t1 => {
+                    let (sz, dist) = (index_size(t1), b1.abs_diff(b0));
+                    dist % sz == 0 && dist / sz < 1 << 30
+                }
+                _ => false,
+            };
+            if !gather || !near {
+                return 10;
+            }
+        }
+        if pst != stride || pm >= DRAW_RUN_MAX {
+            return 2;
+        }
+        if pa + pm as u64 * stride as u64 != args && d.item_args.is_empty() {
+            let gap = args as i64 - (pa + pm as u64 * stride as u64) as i64;
+            *self.stats.items_gaps.entry(gap).or_insert(0) += 1;
+            if !gather {
+                return 11;
+            }
+        }
+        if d.cond != self.cond || d.h != self.load_h || d.snap.is_some() || !d.wb.is_empty() || d.join.2.is_some() || d.xdump.is_some() || !d.gpu.is_empty() || !d.vs_own_loads.is_empty() || !d.ps_own_loads.is_empty() {
+            return 3;
+        }
+        if !std::ptr::eq(d.vs.0, v.prog) || !std::ptr::eq(d.vs.1, v.w) || d.vs.2.code() != v.pre.addr {
+            return 4;
+        }
+        // (Its record past its user words the op's, its loads none and its formats the op's.)
+        let k = (rdna::translate::SGPR_DATA_USER as usize).min(v.pre.rec.len());
+        let (dw, nw) = (d.vs.2.words(), &v.pre.rec[..]);
+        if dw.len() != nw.len() || dw[k..] != nw[k..] || !d.vs.2.srcs().loads.is_empty() || !d.vs.2.srcs().images.is_empty() || d.vs.2.srcs().formats != v.sources().formats || d.vs.2.user().len() != v.pre.user.len() {
+            return 5;
+        }
+        let same = |x: &(&'static Prog, &'static Writer<'static>, RecRef), s: &Stage| std::ptr::eq(x.0, s.prog) && std::ptr::eq(x.1, s.w) && ((x.2.own.is_none() && std::sync::Arc::ptr_eq(&x.2.pre, &s.pre)) || (x.2.words() == &s.pre.rec[..] && x.2.user() == &s.pre.user[..] && x.2.code() == s.pre.addr));
+        match (&d.ps, ps) {
+            (None, None) => {}
+            (Some(x), Some(i)) if same(x, &stages[i]) => {}
+            _ => return 6,
+        }
+        if !(if gather { plan_same_but_indices(&d.plan, plan) } else { plan_same_but_args(&d.plan, plan) }) {
+            return 7;
+        }
+        0
     }
 
     /// New heap indices from the title side's registry: for the executor,
@@ -9999,12 +10263,17 @@ impl Front {
         let mark = WINDOW_MARK_WALK.lock().take();
         if let Some(n) = mark {
             use super::shadow::{SEND_BLOCKED_NS, SUBMIT_N, SUBMIT_NS};
-            let now = [SUBMIT_NS.load(Ordering::Relaxed), SUBMIT_N.load(Ordering::Relaxed), self.stats.ns, self.flips, SEND_BLOCKED_NS.load(Ordering::Relaxed), self.stats.draws, self.stats.draws_joined];
+            let now = [SUBMIT_NS.load(Ordering::Relaxed), SUBMIT_N.load(Ordering::Relaxed), self.stats.ns, self.flips, SEND_BLOCKED_NS.load(Ordering::Relaxed), self.stats.draws, self.stats.draws_joined, self.stats.draws_items];
             let p = self.stats.window_prev;
             let fl = now[3].saturating_sub(p[3]).max(1) as f64;
             let secs = self.stats.window_at.map_or(0.0, |t| t.elapsed().as_secs_f64());
             let d = |i: usize| now[i].saturating_sub(p[i]) as f64;
-            crate::info!("native exec: window \"{n}\" at walk flip {}: the walk since the last mark: {} flips in {secs:.1} s ({:.1} a second), the walk {:.1} ms a flip over {:.1} submissions (the title blocked handing them over {:.1}), its commands {:.1} ms a flip; draws {:.0} a flip, {:.0} of them joined to the draw before them as one more record", self.flips, d(3), d(3) / secs.max(1e-9), d(0) / 1e6 / fl, d(1) / fl, d(4) / 1e6 / fl, d(2) / 1e6 / fl, d(5) / fl, d(6) / fl);
+            crate::info!("native exec: window \"{n}\" at walk flip {}: the walk since the last mark: {} flips in {secs:.1} s ({:.1} a second), the walk {:.1} ms a flip over {:.1} submissions (the title blocked handing them over {:.1}), its commands {:.1} ms a flip; draws {:.0} a flip, {:.0} of them joined to the draw before them as one more record, {:.0} with user words of their own (of the draws reading nothing on the CPU through their user words: joined, then refused for the last op not a draw, its records, its kind, another program, the vertex record, the pixel record, the plan, the varying, the mode, another index buffer, records not one stride on, and of the joined, those whose records were gathered and those rebased to another index buffer: {:?} a flip; the gaps, bytes: {})", self.flips, d(3), d(3) / secs.max(1e-9), d(0) / 1e6 / fl, d(1) / fl, d(4) / 1e6 / fl, d(2) / 1e6 / fl, d(5) / fl, d(6) / fl, d(7) / fl, self.stats.items_why.map(|x| (x as f64 / fl).round() as u64), {
+                let mut g: Vec<(i64, u64)> = self.stats.items_gaps.drain().collect();
+                g.sort_by(|a, b| b.1.cmp(&a.1));
+                g.iter().take(8).map(|(k, n)| format!("{k:+} {:.0}", *n as f64 / fl)).collect::<Vec<_>>().join(", ")
+            });
+            self.stats.items_why = [0; 14];
             self.stats.window_prev = now;
             self.stats.window_at = Some(Instant::now());
         }
@@ -10634,6 +10903,10 @@ struct XStats {
     gfx_pipes: u64,
     gfx_failed: u64,
     draws_no_pipe: u64,
+    /// Ops of draws joined with user words of their own (`Front::join_items`) drawn as one
+    /// multi-draw, and drawn a draw at a time (no `DrawIndex`).
+    items_ops: u64,
+    items_split: u64,
     t_draws: Duration,
     busy: Duration,
     lag_max: usize,
@@ -11049,6 +11322,9 @@ struct Run {
     holds: u64,
     /// The totals at the last time report (`report_time`).
     last_rep: Option<TimeRep>,
+    /// The joined draws' counts at the last report (`Exec::draw_items`): multi-draws, those drawn
+    /// one at a time, their draws, their records, their guard passes gathering records.
+    items_rep: [u64; 5],
     /// Every frame drawn: the decisions of image fills and fast clears by (what, writer)
     /// (`predict`), and the probes that check them.
     fill_decisions: HashMap<(crate::gpu::images::ImageKey, u64), bool>,
@@ -11122,7 +11398,7 @@ impl Run {
                     if !prebuild_gfx_on() {
                         continue;
                     }
-                    let pair = (d.vs.0.id, d.ps.as_ref().map_or(0, |x| x.0.id));
+                    let pair = (d.vs.0.id, d.ps.as_ref().map_or(0, |x| x.0.id) ^ if d.item_of.is_empty() { 0 } else { ITEMS_PAIR });
                     if let Some(p) = self.prebuild.as_mut() {
                         if p.last_pair == pair {
                             continue;
@@ -12248,6 +12524,12 @@ impl Run {
             // (The ops' time by queue, a line of its own: `nwin.py` reads the line below.)
             let byq: Vec<String> = (0..8).filter(|&i| cur.queue_ids[i] != 0 || cur.queues[i] > Duration::ZERO).map(|i| format!("{:#x} {:.2}", cur.queue_ids[i], ms(cur.queues[i], p.queues[i]))).collect();
             crate::info!("native exec: the last {} flips' ops by queue (ms a flip): {}", fl as u64, byq.join(", "));
+            let it = [self.stats.items_ops, self.stats.items_split, x.item_draws, x.item_records, x.guard_gathers];
+            if it != self.items_rep {
+                let d = |i: usize| it[i].saturating_sub(self.items_rep[i]) as f64 / fl;
+                crate::info!("native exec: the last {} flips' draws joined with user words of their own: {:.1} multi-draws a flip of {:.1} draws and {:.1} records ({:.1} of them with their records gathered), {:.1} ops drawn a draw at a time", fl as u64, d(0), d(2), d(3), d(4), d(1));
+                self.items_rep = it;
+            }
             kinds.sort_by(|a, b| b.0.total_cmp(&a.0));
             let kinds: Vec<String> = kinds.iter().map(|(t, n)| format!("{n} {t:.2}")).collect();
             crate::info!(
@@ -16303,9 +16585,9 @@ impl Run {
                     nc += 1;
                     PreKey::Cs((*prog, *wave64, *local, *rsrc2, class_key(classes), *batched))
                 }
-                super::prep::Variant::Gfx { vs, ps, vclasses, pclasses, desc, ps_state, vs_wave64, base_instance } => {
+                super::prep::Variant::Gfx { vs, ps, vclasses, pclasses, desc, ps_state, vs_wave64, base_instance, batched } => {
                     ng += 1;
-                    PreKey::Gfx(gfx_key_hash(&(class_key(vclasses), class_key(pclasses), *vs, *ps, *desc, ps_state.clone(), *vs_wave64, *base_instance)))
+                    PreKey::Gfx(gfx_key_hash(&(class_key(vclasses), class_key(pclasses), *vs, *ps, *desc, ps_state.clone(), *vs_wave64, *base_instance, *batched)))
                 }
             };
             if pb.inflight.insert(key) {
@@ -16335,13 +16617,13 @@ impl Run {
             for id in gids {
                 let Some(vs) = pb.prep_gfx.remove(&id) else { continue };
                 for v in vs {
-                    let super::prep::Variant::Gfx { vs, ps, vclasses, pclasses, desc, ps_state, vs_wave64, base_instance } = &v else { continue };
+                    let super::prep::Variant::Gfx { vs, ps, vclasses, pclasses, desc, ps_state, vs_wave64, base_instance, batched } = &v else { continue };
                     // (Its other stage's program not made, in this run or the last: held by it.)
                     if let Some(o) = [*vs, ps.unwrap_or(*vs)].into_iter().find(|&p| p != id && !last.contains(&p) && !super::shadow::made_gfx(p)) {
                         pb.prep_gfx.entry(o).or_default().push(v);
                         continue;
                     }
-                    let h = gfx_key_hash(&(class_key(vclasses), class_key(pclasses), *vs, *ps, *desc, ps_state.clone(), *vs_wave64, *base_instance));
+                    let h = gfx_key_hash(&(class_key(vclasses), class_key(pclasses), *vs, *ps, *desc, ps_state.clone(), *vs_wave64, *base_instance, *batched));
                     if self.gfx.contains_key(&h) {
                         continue;
                     }
@@ -16381,12 +16663,43 @@ impl Run {
         self.stats.prep_made += n;
     }
 
+    /// An op of draws joined with user words of their own (`Front::join_items`): one multi-draw
+    /// of the batched pipeline (`Exec::draw_items`), or on a device without `DrawIndex` each draw
+    /// on its own, its user words in the op's record (`vrec`, placed) and its indirect record.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_joined(ex: &mut ::native::exec::Exec, stats: &mut XStats, pipe: &::native::exec::GfxPipe, batched: bool, vrec: &mut [u32], users: &[&[u32]], of: &[u32], prec: Option<&[u32]>, t: &::native::exec::Targets, s: &::native::exec::DynState, args: ::native::exec::DrawArgs, gather: &[(u64, u32)]) -> Result<(), String> {
+        use ::native::exec::DrawArgs;
+        if batched {
+            stats.items_ops += 1;
+            return ex.draw_items(pipe, vrec, users, of, prec, t, s, args, gather);
+        }
+        let DrawArgs::Indirect { args: a, stride, index, .. } = args else { return Err("draws joined with user words of their own not indirect".to_string()) };
+        stats.items_split += 1;
+        let own = users.first().map_or(&[][..], |u| *u).to_vec();
+        let k = (rdna::translate::SGPR_DATA_USER as usize).min(vrec.len());
+        for (j, &r) in of.iter().enumerate() {
+            let u = users.get(r as usize).copied().unwrap_or(&own[..]);
+            let n = u.len().min(k);
+            vrec[..n].copy_from_slice(&u[..n]);
+            // (Its own record and index buffer: gathered, `item_gather`.)
+            let (at, index) = match gather.get(j) {
+                Some(&(g, k)) => (g, index.map(|(b, ty)| (b + k as u64 * index_size(ty), ty))),
+                None => (a + j as u64 * stride as u64, index),
+            };
+            // (Each draw's own loads: none, `join_items` joins only records without them.)
+            ex.draw(pipe, vrec, prec, t, s, DrawArgs::Indirect { args: at, max: 1, stride, count: None, index })?;
+        }
+        let n = own.len().min(k);
+        vrec[..n].copy_from_slice(&own[..n]);
+        Ok(())
+    }
+
     /// A draw's graphics pipeline key's hash and its stages' image classes, as `draw` makes them
     /// (the look-ahead's, `take`).
     fn gfx_key_of(&self, d: &DrawOp) -> (u64, Vec<(usize, rdna::translate::NumClass)>, Vec<(usize, rdna::translate::NumClass)>) {
         let (vclasses, pclasses) = self.stage_classes(d);
         let p = &d.plan;
-        let parts = (class_key(&vclasses), class_key(&pclasses), d.vs.0.id, d.ps.as_ref().map(|x| x.0.id), p.desc, p.ps.clone(), p.vs_wave64, p.base_instance);
+        let parts = (class_key(&vclasses), class_key(&pclasses), d.vs.0.id, d.ps.as_ref().map(|x| x.0.id), p.desc, p.ps.clone(), p.vs_wave64, p.base_instance, self.batched(d));
         (gfx_key_hash(&parts), vclasses, pclasses)
     }
 
@@ -16402,14 +16715,21 @@ impl Run {
             return None;
         }
         let p = &d.plan;
-        let parts = (class_key(&gv), class_key(&gp), d.vs.0.id, d.ps.as_ref().map(|x| x.0.id), p.desc, p.ps.clone(), p.vs_wave64, p.base_instance);
+        let parts = (class_key(&gv), class_key(&gp), d.vs.0.id, d.ps.as_ref().map(|x| x.0.id), p.desc, p.ps.clone(), p.vs_wave64, p.base_instance, self.batched(d));
         Some((gfx_key_hash(&parts), gv, gp))
     }
 
     /// A draw's stages' specs for its graphics pipeline (`draw`; the look-ahead's, `take`).
     fn gfx_specs(&self, d: &DrawOp, vclasses: &[(usize, rdna::translate::NumClass)], pclasses: &[(usize, rdna::translate::NumClass)]) -> (rdna::translate::Spec, Option<rdna::translate::Spec>) {
         let p = &d.plan;
-        gfx_specs_of(d.vs.0, d.ps.as_ref().map(|x| x.0), vclasses, pclasses, &p.ps, p.vs_wave64, p.base_instance, self.ex.gpu.partitioned)
+        gfx_specs_of(d.vs.0, d.ps.as_ref().map(|x| x.0), vclasses, pclasses, &p.ps, p.vs_wave64, p.base_instance, self.batched(d), self.ex.gpu.partitioned)
+    }
+
+    /// Whether a draw op's draws read their records from a table (`Front::join_items`): joined
+    /// with user words of their own, on a device that reads `DrawIndex` (else drawn one at a time,
+    /// `draw`).
+    fn batched(&self, d: &DrawOp) -> bool {
+        !d.item_of.is_empty() && self.ex.gpu.draw_params
     }
 
     /// A draw's stages' image classes as its pipeline's key and specs take them, each with its
@@ -17483,10 +17803,11 @@ impl Run {
         // the executor's thread in heavy views, run -025608, and a batch's draws share them.)
         let (vck, pck) = (class_key(&vclasses), class_key(&pclasses));
         let (vsp, psp) = (d.vs.0.id, d.ps.as_ref().map(|x| x.0.id));
+        let batched = self.batched(&d);
         let mut key = match &self.last_gfx_key {
-            Some((l, k)) if l.0 == vck && l.1 == pck && l.2 == vsp && l.3 == psp && l.4 == p.desc && l.5 == p.ps && l.6 == p.vs_wave64 && l.7 == p.base_instance => *k,
+            Some((l, k)) if l.0 == vck && l.1 == pck && l.2 == vsp && l.3 == psp && l.4 == p.desc && l.5 == p.ps && l.6 == p.vs_wave64 && l.7 == p.base_instance && l.8 == batched => *k,
             _ => {
-                let parts = (vck, pck, vsp, psp, p.desc, p.ps.clone(), p.vs_wave64, p.base_instance);
+                let parts = (vck, pck, vsp, psp, p.desc, p.ps.clone(), p.vs_wave64, p.base_instance, batched);
                 let k = gfx_key_hash(&parts);
                 self.last_gfx_key = Some((parts, k));
                 k
@@ -17525,10 +17846,10 @@ impl Run {
             // (The queued work's other missing pipelines started on the workers first.)
             self.miss_note(PreKey::Gfx(key));
             // (Kept for the preparation of later runs, `prep`.)
-            super::prep::note(&super::prep::Variant::Gfx { vs: d.vs.0.id, ps: d.ps.as_ref().map(|x| x.0.id), vclasses: vclasses.clone(), pclasses: pclasses.clone(), desc: p.desc, ps_state: p.ps.clone(), vs_wave64: p.vs_wave64, base_instance: p.base_instance });
+            super::prep::note(&super::prep::Variant::Gfx { vs: d.vs.0.id, ps: d.ps.as_ref().map(|x| x.0.id), vclasses: vclasses.clone(), pclasses: pclasses.clone(), desc: p.desc, ps_state: p.ps.clone(), vs_wave64: p.vs_wave64, base_instance: p.base_instance, batched });
             let (vspec, pspec) = self.gfx_specs(&d, &vclasses, &pclasses);
             // (Built ahead on a worker, `Prebuild`: taken, or waited for while it is being built.)
-            let pair = (d.vs.0.id, d.ps.as_ref().map_or(0, |x| x.0.id));
+            let pair = (d.vs.0.id, d.ps.as_ref().map_or(0, |x| x.0.id) ^ if batched { ITEMS_PAIR } else { 0 });
             let (began, seen) = self.prebuild.as_ref().map_or((None, false), |x| (x.began.get(&PreKey::Gfx(key)).copied(), x.seen_pairs.contains(&pair)));
             let pre = self.prebuild.as_mut().and_then(|x| x.take(&PreKey::Gfx(key))).and_then(|(o, w)| match o {
                 PreOut::Gfx(r) => Some((r, w)),
@@ -17602,6 +17923,8 @@ impl Run {
         // (A draw whose stages store ends the batch of draws it joins, `Exec::draw_writes`.)
         let writes = d.vs.0.plan.resources.iter().any(|r| r.written) || d.ps.as_ref().is_some_and(|x| x.0.plan.resources.iter().any(|r| r.written));
         let t_key = Tick::now();
+        // (`Front::join_items`: the op's own user words, its first draw's, beside its items'.)
+        let own_user: Vec<u32> = if d.item_of.is_empty() { Vec::new() } else { d.vs.2.user().to_vec() };
         let mut vrec = d.vs.2.into_vec_in(std::mem::take(&mut self.rec_bufs[0]), grave_on().then_some(&mut self.grave));
         self.ex.place(d.vs.1, &d.vs.0.plan, &mut vrec)?;
         if !d.vs.0.layout.handles.is_empty() {
@@ -17727,7 +18050,15 @@ impl Run {
                 }
             }
         }
-        let r = self.ex.draw(pipe, &vrec, prec.as_ref().map(|x| &x.0[..]), &targets, &p.dynamic, p.args);
+        let r = if d.item_of.is_empty() {
+            self.ex.draw(pipe, &vrec, prec.as_ref().map(|x| &x.0[..]), &targets, &p.dynamic, p.args)
+        } else {
+            let mut users: Vec<&[u32]> = Vec::with_capacity(d.items.len() + 1);
+            users.push(&own_user);
+            users.extend(d.items.iter().map(|u| &u[..]));
+            let (args, gather) = item_gather(&d.item_args, &d.item_index, p.args);
+            Self::draw_joined(&mut self.ex, &mut self.stats, pipe, batched, &mut vrec, &users, &d.item_of, prec.as_ref().map(|x| &x.0[..]), &targets, &p.dynamic, args, &gather)
+        };
         self.ex.checkpoint(prec.as_ref().map_or(d.vs.0.hash, |x| x.1), true);
         self.img.probe_after(&mut self.ex);
         let t_rec = Tick::now();
@@ -18541,7 +18872,7 @@ fn run(rx: Receiver<Msg>) {
             Err(e) => crate::warn!("native exec: alone mode: no written-bit map ({e}): ranges written back as before"),
         }
     }
-    let mut r = Run { miss_scanned: BTreeMap::new(), wb_pending: Vec::new(), alone_ends: HashMap::new(), gather_due: false, held: Vec::new(), gpu_dirty: Pages::default(), dirty_gather: Pages::default(), gather_pending: VecDeque::new(), pending_union: Pages::default(), dirty_by_lane: Default::default(), gath_lanes: VecDeque::new(), dma_dirty: Pages::default(), wb_bytes: Bytes::default(), wb_bytes_pending: VecDeque::new(), imports: None, known: Vec::new(), look_floor: 0, label_due: Default::default(), pending_labels: BTreeMap::new(), label_rel: Default::default(), win_copy: Default::default(), gath_flip: Pages::default(), copied_at: Vec::new(), landed_at: Vec::new(), landed_pg: Vec::new(), ranges_pending: VecDeque::new(), ab_phase: (0, 0, 0, Duration::ZERO), chunk_t: None, batchable: Default::default(), streak: ((0, false, [0; 3], 0, 0), 0), prebuild: None, code_progs: HashMap::new(), cond_seen: HashMap::new(), probed: false, depth_draws: 0, bisect: [0, 0, u64::MAX, 0], seqs: BTreeMap::new(), next_seq: 0, order: Vec::new(), seq: 0, cur_queue: 0, ex, queues: BTreeMap::new(), labels: Default::default(), writers: HashMap::new(), guest_too: HashSet::new(), pipes: Default::default(), img: super::images::Reg::default(), gfx: Default::default(), null_checked: Default::default(), last_gfx_key: None, last_tgt: None, prev_draw: false, rec_bufs: Default::default(), op_n: 0, member_tpl: None, grave: Vec::new(), grave_tx: None, blocked: HashMap::new(), flips: 0, flips_in: 0, cpu_labels: HashSet::new(), lost: None, timed_out: false, watch_last: None, watch_lines: 0, fresh: Default::default(), last_wait: HashMap::new(), pending_writes: Default::default(), stats: XStats::default(), drain_note: None, share_form: 0, share_n: 0, share_slots: [0; ::native::exec::SHARE_SLOTS], share_skipped: 0, sample_after: 0, cur_snap: HashMap::new(), holds: 0, last_rep: None, fill_decisions: HashMap::new(), clear_decisions: HashMap::new(), probe_checks: Vec::new(), frame_values: VecDeque::new(), win_level: Vec::new(), arm_faults_seen: 0, arm_pause_until: 0, disarm_q: Vec::new(), arm_targets: [false; 256], arm_rounds: 0, arm_was_on: false, arm_cpu_was: false, private_ids: [false; 256], private_ids_at: 0, private_mibs: Vec::new(), private_armed: Vec::new(), clear_ranges: HashMap::new(), clear_gpu_ids: [false; 256], clear_reads_seen: 0, clear_draws_at: 0, clear_play: 0, clear_light: 0, clear_open: false };
+    let mut r = Run { miss_scanned: BTreeMap::new(), wb_pending: Vec::new(), alone_ends: HashMap::new(), gather_due: false, held: Vec::new(), gpu_dirty: Pages::default(), dirty_gather: Pages::default(), gather_pending: VecDeque::new(), pending_union: Pages::default(), dirty_by_lane: Default::default(), gath_lanes: VecDeque::new(), dma_dirty: Pages::default(), wb_bytes: Bytes::default(), wb_bytes_pending: VecDeque::new(), imports: None, known: Vec::new(), look_floor: 0, label_due: Default::default(), pending_labels: BTreeMap::new(), label_rel: Default::default(), win_copy: Default::default(), gath_flip: Pages::default(), copied_at: Vec::new(), landed_at: Vec::new(), landed_pg: Vec::new(), ranges_pending: VecDeque::new(), ab_phase: (0, 0, 0, Duration::ZERO), chunk_t: None, batchable: Default::default(), streak: ((0, false, [0; 3], 0, 0), 0), prebuild: None, code_progs: HashMap::new(), cond_seen: HashMap::new(), probed: false, depth_draws: 0, bisect: [0, 0, u64::MAX, 0], seqs: BTreeMap::new(), next_seq: 0, order: Vec::new(), seq: 0, cur_queue: 0, ex, queues: BTreeMap::new(), labels: Default::default(), writers: HashMap::new(), guest_too: HashSet::new(), pipes: Default::default(), img: super::images::Reg::default(), gfx: Default::default(), null_checked: Default::default(), last_gfx_key: None, last_tgt: None, prev_draw: false, rec_bufs: Default::default(), op_n: 0, member_tpl: None, grave: Vec::new(), grave_tx: None, blocked: HashMap::new(), flips: 0, flips_in: 0, cpu_labels: HashSet::new(), lost: None, timed_out: false, watch_last: None, watch_lines: 0, fresh: Default::default(), last_wait: HashMap::new(), pending_writes: Default::default(), stats: XStats::default(), drain_note: None, share_form: 0, share_n: 0, share_slots: [0; ::native::exec::SHARE_SLOTS], share_skipped: 0, sample_after: 0, cur_snap: HashMap::new(), holds: 0, last_rep: None, items_rep: [0; 5], fill_decisions: HashMap::new(), clear_decisions: HashMap::new(), probe_checks: Vec::new(), frame_values: VecDeque::new(), win_level: Vec::new(), arm_faults_seen: 0, arm_pause_until: 0, disarm_q: Vec::new(), arm_targets: [false; 256], arm_rounds: 0, arm_was_on: false, arm_cpu_was: false, private_ids: [false; 256], private_ids_at: 0, private_mibs: Vec::new(), private_armed: Vec::new(), clear_ranges: HashMap::new(), clear_gpu_ids: [false; 256], clear_reads_seen: 0, clear_draws_at: 0, clear_play: 0, clear_light: 0, clear_open: false };
     // (The pipelines kept from earlier runs started on the prebuild workers, NATIVE-DESIGN.md 8.1;
     // not with the translator's probe, whose spec they lack.)
     if alone() && prebuild_on() && super::prep::on() && probe_spec().is_none() {

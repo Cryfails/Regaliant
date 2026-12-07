@@ -82,6 +82,9 @@ pub struct Gpu {
     pub import_align: u64,
     /// Every module declares maximal reconvergence (`decl`, `device_code`).
     pub max_reconv: bool,
+    /// shaderDrawParameters is enabled: batched draws read their records by `DrawIndex`
+    /// (`Exec::draw_items`).
+    pub draw_params: bool,
     mem: vk::PhysicalDeviceMemoryProperties,
     pub heap_layout: vk::DescriptorSetLayout,
     heap_pool: vk::DescriptorPool,
@@ -2029,7 +2032,7 @@ impl Gpu {
         } else {
             (None, gpl_said)
         };
-        Ok(Gpu { _entry: entry, instance, pdev: pick, device, queue, family, cqueue, jqueue, share_families, name, devices, driver_id: format!("{:08x}-{}", props.driver_version, props.pipeline_cache_uuid.iter().map(|b| format!("{b:02x}")).collect::<String>()), subgroup_size, sparse: sparse_ok, sparse_strict: sparse_ok && props.sparse_properties.residency_non_resident_strict == vk::TRUE, sparse_image: sparse_img, partitioned: want_part, ext_host, import_align, max_reconv: want_mr, mem, heap_layout, heap_pool, heap_set, cmd_pool, cond, fault, ckpt, marker, sampler_aniso: base.sampler_anisotropy == vk::TRUE, min_lod: want_min_lod, mirror_clamp: have12.sampler_mirror_clamp_to_edge == vk::TRUE, ext_mem, device_uuid, pcache: vk::PipelineCache::null(), pcache_path: None, pcache_dirty: std::sync::atomic::AtomicBool::new(false), pcache_saver: std::sync::Mutex::new(None), surface_i, win32_i, swapchain_d, pqueue, memory_budget, pageable: want_pageable, pbin, pbin_internal_off, pbin_said, cache_control, store: None, gfx_libs, gpl_said, book })
+        Ok(Gpu { _entry: entry, instance, pdev: pick, device, queue, family, cqueue, jqueue, share_families, name, devices, driver_id: format!("{:08x}-{}", props.driver_version, props.pipeline_cache_uuid.iter().map(|b| format!("{b:02x}")).collect::<String>()), subgroup_size, sparse: sparse_ok, sparse_strict: sparse_ok && props.sparse_properties.residency_non_resident_strict == vk::TRUE, sparse_image: sparse_img, partitioned: want_part, ext_host, import_align, max_reconv: want_mr, draw_params: have11.shader_draw_parameters == vk::TRUE, mem, heap_layout, heap_pool, heap_set, cmd_pool, cond, fault, ckpt, marker, sampler_aniso: base.sampler_anisotropy == vk::TRUE, min_lod: want_min_lod, mirror_clamp: have12.sampler_mirror_clamp_to_edge == vk::TRUE, ext_mem, device_uuid, pcache: vk::PipelineCache::null(), pcache_path: None, pcache_dirty: std::sync::atomic::AtomicBool::new(false), pcache_saver: std::sync::Mutex::new(None), surface_i, win32_i, swapchain_d, pqueue, memory_budget, pageable: want_pageable, pbin, pbin_internal_off, pbin_said, cache_control, store: None, gfx_libs, gpl_said, book })
     }
 
     /// Whether the driver reports the device's address bindings to the book (`addrbook`).

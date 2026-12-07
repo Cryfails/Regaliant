@@ -632,7 +632,8 @@ fn check_gfx(ids: &HashMap<(u8, u64), HashSet<super::draws::PsState>>, sems: &Ha
         }
     };
     for v in super::prep::variants() {
-        let Variant::Gfx { vs, ps, vclasses, pclasses, desc, mut ps_state, vs_wave64, base_instance } = v else { continue };
+        // (A batched pair's stages, `Spec::batched`: their libraries made at their link.)
+        let Variant::Gfx { vs, ps, vclasses, pclasses, desc, mut ps_state, vs_wave64, base_instance, batched: false } = v else { continue };
         // (Variants kept before 2026-12-06 carry a class on targets the shader exports nothing to.)
         for s in ps_state.mrt.iter_mut().filter(|s| s.0 == 0) {
             s.1 = 0;

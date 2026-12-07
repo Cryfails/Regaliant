@@ -524,6 +524,13 @@ impl<'a> Writer<'a> {
         Some(w)
     }
 
+    /// Whether resource `r` is a buffer the program resolves on the GPU (`Spec::gpu_res`): its V#
+    /// read by the shader from the mirror, its information and address entries unused but for the
+    /// mirror's address the executor places there (`Exec::place`).
+    pub fn gpu_resolved(&self, r: usize) -> bool {
+        r < 64 && (self.spec.gpu_res >> r) & 1 != 0
+    }
+
     /// The loads the program reads on the GPU (`gpu_load`).
     fn n_gpu(&self) -> usize {
         if self.spec.gpu_loads == 0 && !self.gpu_data {
@@ -670,6 +677,13 @@ impl<'a> Writer<'a> {
         let (base, stride, records, oob) = vsharp(v);
         let extent = if stride == 0 { records as u64 } else { records as u64 * stride as u64 };
         let b3 = base & 3;
+        // (Resolved on the GPU: its entries left as the zeroed record has them, so that records
+        // differing only in such buffers are alike but for their user words; the shader checks the
+        // span itself. Its range for the takes as any buffer's.)
+        if self.gpu_resolved(i) {
+            out[ai + 3] = u32::MAX;
+            return (base - b3, (b3 + extent).next_multiple_of(4));
+        }
         let limit = if oob <= 1 && stride != 0 { records } else { u32::MAX };
         let bias = base & mark_align();
         let range = (bias + extent).next_multiple_of(4);

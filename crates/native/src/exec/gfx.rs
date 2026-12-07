@@ -7,6 +7,7 @@
 //! layout, the index buffer and its records read from the mirror and the
 //! record ring.
 
+use super::defer::Cmds;
 use super::{vkr, Exec};
 use ash::vk;
 
@@ -936,16 +937,120 @@ impl Exec {
             }
             None => 0,
         };
+        // (Its records' loads copied from the mirror before it.)
+        let mut copies = std::mem::take(&mut self.draw_copies);
+        copies.clear();
+        self.rec_load_copies(0, at_v, &mut copies);
+        if ps_rec.is_some() {
+            self.rec_load_copies(1, at_p, &mut copies);
+        }
+        self.rec_loads = [Vec::new(), Vec::new()];
+        let mut push = [0u8; 8];
+        push[..4].copy_from_slice(&((at_v / 4) as u32).to_le_bytes());
+        push[4..].copy_from_slice(&((at_p / 4) as u32).to_le_bytes());
+        self.draw_placed(p, push, copies, t, s, args, &[])
+    }
+
+    /// `rec_loads[k]` as copies from the mirror into the record at ring offset `at` (bytes).
+    fn rec_load_copies(&self, k: usize, at: u64, copies: &mut Vec<vk::BufferCopy>) {
+        for &(d, a, n) in &self.rec_loads[k] {
+            if n > 0 && a & 3 == 0 && self.mirror.contains(a, 4 * n as u64) {
+                copies.push(vk::BufferCopy { src_offset: a - self.mirror.base, dst_offset: at + 4 * d as u64, size: 4 * n as u64 });
+            }
+        }
+    }
+
+    /// Draws joined with user words of their own (the runtime's `Front::join_items`: records alike
+    /// but for their user words, NATIVE-DESIGN.md 10 step 3) as one multi-draw of the batched
+    /// pipeline (`Spec::batched`): the vertex stage's record (placed) written to the ring once for
+    /// each of `users` with those user words in it, its loads (`rec_loads`, as `draw`'s) copied
+    /// into each, the pixel stage's once; then a table of `BATCH_DRAW_ENTRY_DWORDS` a draw, draw
+    /// `k`'s entry its record `of[k]`'s SGPR data offset and the pixel stage's; push byte 0 the
+    /// table's offset. The rest as `draw`. `gather` (empty: the indirect records `args` names):
+    /// each draw's indirect record's guest address and the rebase added to its first index (its
+    /// index buffer's distance from the one `args` binds, in indices), the records gathered by
+    /// the guard pass (`guard_gather`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_items(&mut self, p: &GfxPipe, vs_rec: &[u32], users: &[&[u32]], of: &[u32], ps_rec: Option<&[u32]>, t: &Targets, s: &DynState, args: DrawArgs, gather: &[(u64, u32)]) -> Result<(), String> {
+        if of.iter().any(|&r| r as usize >= users.len()) {
+            return Err(format!("a joined draw's table names a record past its {}", users.len()));
+        }
+        let at_p = match ps_rec {
+            Some(r) => {
+                let a = self.ring_alloc(4 * r.len() as u64)?;
+                unsafe { std::ptr::copy_nonoverlapping(r.as_ptr() as *const u8, self.ring.ptr.add(a as usize), 4 * r.len()) };
+                a
+            }
+            None => 0,
+        };
+        let mut copies = std::mem::take(&mut self.draw_copies);
+        copies.clear();
+        if ps_rec.is_some() {
+            self.rec_load_copies(1, at_p, &mut copies);
+        }
+        let k = (rdna::translate::SGPR_DATA_USER as usize).min(vs_rec.len());
+        let mut at: Vec<u32> = Vec::with_capacity(users.len());
+        for u in users {
+            let a = self.ring_alloc(4 * vs_rec.len() as u64)?;
+            let n = u.len().min(k);
+            // SAFETY: the ring's `4 * vs_rec.len()` bytes at `a`, ours until the work reading them
+            // has run.
+            unsafe {
+                let dst = self.ring.ptr.add(a as usize);
+                std::ptr::copy_nonoverlapping(vs_rec.as_ptr() as *const u8, dst, 4 * vs_rec.len());
+                std::ptr::copy_nonoverlapping(u.as_ptr() as *const u8, dst, 4 * n);
+            }
+            self.rec_load_copies(0, a, &mut copies);
+            at.push((a / 4) as u32);
+        }
+        self.rec_loads = [Vec::new(), Vec::new()];
+        let entry = rdna::translate::BATCH_DRAW_ENTRY_DWORDS as usize;
+        let tab = self.ring_alloc(4 * (entry * of.len()) as u64)?;
+        // SAFETY: as above, the table's bytes.
+        unsafe {
+            let w = self.ring.ptr.add(tab as usize) as *mut u32;
+            for (j, &r) in of.iter().enumerate() {
+                std::ptr::write_unaligned(w.add(entry * j), at[r as usize]);
+                std::ptr::write_unaligned(w.add(entry * j + 1), (at_p / 4) as u32);
+            }
+        }
+        let mut push = [0u8; 8];
+        push[..4].copy_from_slice(&((tab / 4) as u32).to_le_bytes());
+        self.stats.item_draws += of.len() as u64;
+        self.stats.item_records += users.len() as u64;
+        self.draw_placed(p, push, copies, t, s, args, gather)
+    }
+
+    /// A draw whose records are in the ring (`draw`, `draw_items`): `push` its SGPR data offsets
+    /// (or its table's), `copies` its records' loads from the mirror, `gather` its indirect
+    /// records gathered from anywhere (`draw_items`).
+    #[allow(clippy::too_many_arguments)]
+    fn draw_placed(&mut self, p: &GfxPipe, push: [u8; 8], mut copies: Vec<vk::BufferCopy>, t: &Targets, s: &DynState, args: DrawArgs, gather: &[(u64, u32)]) -> Result<(), String> {
         if let DrawArgs::Indexed { index, .. } = args {
             if !self.mirror.contains(index, 4) {
                 return Err(format!("indices at {index:#x} outside the mirror"));
             }
         }
         if let DrawArgs::Indirect { args: a, max, stride, count, index } = args {
-            if !self.mirror.contains(a, max as u64 * stride as u64) || count.is_some_and(|c| !self.mirror.contains(c, 4)) || index.is_some_and(|(i, _)| !self.mirror.contains(i, 4)) {
-                return Err(format!("indirect arguments at {a:#x} outside the mirror"));
+            if index.is_some_and(|(i, _)| !self.mirror.contains(i, 4)) {
+                return Err(format!("indices at {:#x} outside the mirror", index.map_or(0, |x| x.0)));
             }
-            self.mirror.claim(&self.gpu, a, max as u64 * stride as u64)?;
+            if gather.is_empty() {
+                if !self.mirror.contains(a, max as u64 * stride as u64) || count.is_some_and(|c| !self.mirror.contains(c, 4)) {
+                    return Err(format!("indirect arguments at {a:#x} outside the mirror"));
+                }
+                self.mirror.claim(&self.gpu, a, max as u64 * stride as u64)?;
+            } else {
+                if gather.len() != max as usize || count.is_some() {
+                    return Err(format!("a gathered draw's {} records for {max}", gather.len()));
+                }
+                for &(g, _) in gather {
+                    if !self.mirror.contains(g, stride as u64) {
+                        return Err(format!("indirect arguments at {g:#x} outside the mirror"));
+                    }
+                    self.mirror.claim(&self.gpu, g, stride as u64)?;
+                }
+            }
         }
         if let Some(a) = self.when {
             if self.mirror.contains(a & !3, 4) {
@@ -958,12 +1063,9 @@ impl Exec {
         for (k, c) in t.colors.iter().enumerate().take(8) {
             key.colors[k] = c.unwrap_or(vk::ImageView::null());
         }
-        let mut push = [0u8; 8];
-        push[..4].copy_from_slice(&((at_v / 4) as u32).to_le_bytes());
-        push[4..].copy_from_slice(&((at_p / 4) as u32).to_le_bytes());
         let clear_only = t.ds_clear.is_some() && t.colors.iter().all(|c| c.is_none());
         if self.when.is_some() || self.stencil_probe || !batch_on() {
-            return self.draw_alone(p, ps_rec.is_some(), at_v, at_p, key, push, clear_only, t, s, args);
+            return self.draw_alone(p, copies, key, push, clear_only, t, s, args, gather);
         }
         // (An indirect draw's records through the guard pass, recorded before the batch's rendering
         // instance: a record past 2^28 vertices (count times instances) is not the console's draw,
@@ -972,6 +1074,13 @@ impl Exec {
         let (call, guard) = match args {
             DrawArgs::Direct { count, instances, first_vertex, first_instance } => (Call::Direct { count, instances, first_vertex, first_instance }, None),
             DrawArgs::Indexed { count, instances, index, ty, base_vertex, first_instance } => (Call::Indexed { count, instances, index: index - self.mirror.base, ty, base_vertex, first_instance }, None),
+            DrawArgs::Indirect { max, count: None, index, .. } if !gather.is_empty() => {
+                // (Gathered: the copies end to end, a record's dwords apart.)
+                let m = self.mirror.base;
+                let words = if index.is_some() { 5 } else { 4 };
+                let (b, o, j) = self.guard_gather(gather, words, 1 << 28, super::GUARD_DRAW)?;
+                (Call::Indirect { buf: b, off: o, max, stride: 4 * words, count: None, index: index.map(|(i, ty)| (i - m, ty)) }, Some(j))
+            }
             DrawArgs::Indirect { args: a, max, stride, count, index } => {
                 let m = self.mirror.base;
                 // (After the open batch's last draw of the same pipeline and shape: its records end
@@ -986,20 +1095,7 @@ impl Exec {
                 (Call::Indirect { buf: rb, off: ro, max, stride, count: count.map(|c| c - m), index: index.map(|(i, ty)| (i - m, ty)) }, job)
             }
         };
-        // (Its records' loads copied from the mirror before the batch's rendering instance.)
-        let mut copies = std::mem::take(&mut self.draw_copies);
-        copies.clear();
-        for (k, at) in [(0usize, at_v), (1, at_p)] {
-            if k == 1 && ps_rec.is_none() {
-                continue;
-            }
-            for &(d, a, n) in &self.rec_loads[k] {
-                if n > 0 && a & 3 == 0 && self.mirror.contains(a, 4 * n as u64) {
-                    copies.push(vk::BufferCopy { src_offset: a - self.mirror.base, dst_offset: at + 4 * d as u64, size: 4 * n as u64 });
-                }
-            }
-        }
-        self.rec_loads = [Vec::new(), Vec::new()];
+        // (Its records' loads copied from the mirror before the batch's rendering instance, `copies`.)
         // (Other targets, a barrier due, no command buffer, or a batch a draw that writes memory
         // ended: the batch so far recorded, the barrier after it, and a new batch.)
         let (jok, rs, ws) = self.draw_join;
@@ -1082,18 +1178,21 @@ impl Exec {
     /// A draw recorded at once in a rendering instance of its own (`draw`): conditional ones, the
     /// stencil probe's, and every draw with `DS_NATIVE_EXEC_BATCH=0`.
     #[allow(clippy::too_many_arguments)]
-    fn draw_alone(&mut self, p: &GfxPipe, has_ps: bool, at_v: u64, at_p: u64, key: super::PassKey, push: [u8; 8], clear_only: bool, t: &Targets, s: &DynState, args: DrawArgs) -> Result<(), String> {
+    fn draw_alone(&mut self, p: &GfxPipe, mut copies: Vec<vk::BufferCopy>, key: super::PassKey, push: [u8; 8], clear_only: bool, t: &Targets, s: &DynState, args: DrawArgs, gather: &[(u64, u32)]) -> Result<(), String> {
         // (Its records through the guard pass outside the rendering instance, as `draw`'s.)
         let guarded = match args {
+            DrawArgs::Indirect { index, .. } if !gather.is_empty() => Some(self.guard_args_gather(gather, if index.is_some() { 5 } else { 4 }, 1 << 28, super::GUARD_DRAW)?),
             DrawArgs::Indirect { args: a, max, stride, index, .. } if max > 0 => Some(self.guard_args(a, max, stride, if index.is_some() { 5 } else { 4 }, 1 << 28, super::GUARD_DRAW)?),
             _ => None,
         };
         let cb = self.cb_in(false)?;
-        let copied = self.copy_rec_loads(cb, 0, at_v) | (has_ps && self.copy_rec_loads(cb, 1, at_p));
-        self.rec_loads[1].clear();
-        if copied {
+        if !copies.is_empty() {
+            unsafe { self.rc.cmd_copy_buffer(cb, self.mirror.buffer, self.ring_gpu(), &copies) };
+            self.stats.ring_loads += copies.iter().map(|r| r.size / 4).sum::<u64>();
             self.full_barrier(cb);
         }
+        copies.clear();
+        self.draw_copies = copies;
         // (Begun outside the rendering instance, ended after it.)
         let begun = self.begin_when(cb)?;
         let att = |v: vk::ImageView| vk::RenderingAttachmentInfo::default().image_view(v).image_layout(vk::ImageLayout::GENERAL).load_op(vk::AttachmentLoadOp::LOAD).store_op(vk::AttachmentStoreOp::STORE);
@@ -1113,6 +1212,8 @@ impl Exec {
             DrawArgs::Indirect { args: a, max, stride, count, index } => {
                 let m = self.mirror.base;
                 let (rb, ro) = guarded.unwrap_or((self.mirror.buffer, a - m));
+                // (Gathered: the copies end to end, a record's dwords apart.)
+                let stride = if gather.is_empty() { stride } else if index.is_some() { 20 } else { 16 };
                 Call::Indirect { buf: rb, off: ro, max, stride, count: count.map(|c| c - m), index: index.map(|(i, ty)| (i - m, ty)) }
             }
         };

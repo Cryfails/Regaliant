@@ -23,6 +23,7 @@ pub(crate) mod detile;
 pub(crate) mod dccextent;
 pub mod census;
 pub mod draw;
+pub mod drawstate;
 pub mod dump;
 pub mod compute;
 pub mod effects;

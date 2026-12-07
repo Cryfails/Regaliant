@@ -16,11 +16,11 @@
 //!    overwrote the draw's scissor of that plane and view; a draw that only overwrites a target names nothing.
 //!
 //! Strict: a draw this lane cannot prove is skipped and named (`Verdict::Skip(name)` and a hole with the draw's
-//! address and screen area), never drawn with a guessed value. Drawn forms: DRAW_INDEX_AUTO, DRAW_INDEX_OFFSET_2
-//! (16 and 32-bit indices from the arena), DRAW_INDEX_INDIRECT, DRAW_INDEX_INDIRECT_MULTI and DRAW_INDIRECT (straight
+//! address and screen area), never drawn with a guessed value. Drawn forms: DRAW_INDEX_AUTO, DRAW_INDEX_OFFSET_2 and
+//! DRAW_INDEX_2 (16 and 32-bit indices from the arena; one instance count, NUM_INSTANCES, for every direct draw), DRAW_INDEX_INDIRECT, DRAW_INDEX_INDIRECT_MULTI and DRAW_INDIRECT (straight
 //! from the arena with `vkCmdDrawIndexedIndirect` and `vkCmdDrawIndirect`: the argument records are never read on the
 //! CPU, except the base vertex and start instance words while no recorded command wrote them). The other forms
-//! (DRAW_INDEX_2, DRAW_INDEX_MULTI_AUTO, DRAW_INDIRECT_MULTI) refuse by name.
+//! (DRAW_INDEX_MULTI_AUTO, DRAW_INDIRECT_MULTI) refuse by name.
 //!
 //! An indirect draw reads memory the walk's skipped commands may have written (the culls and copies write the argument
 //! records and the culled index buffers): the walk's [`Unrun`](super::issue::seam::Unrun) book says whether any
@@ -54,7 +54,7 @@ use super::targets::{self, ColorSelect, PassViews, Targets};
 use std::collections::BTreeSet;
 use crate::gpu::native_pass::direct::device::Capabilities;
 use crate::gpu::native_pass::direct::part::{
-    DsFacts, EmitState, RasterEmission, RasterRegs, Seven, depth_clamp_of, scissor_of, topology_of, viewport_of,
+    DsFacts, EmitState, RasterEmission, RasterFacts, Seven, scissor_of,
 };
 use crate::gpu::native_pass::direct::shaders::GraphicsShaders;
 use crate::gpu::native_pass::tables;
@@ -494,11 +494,11 @@ pub trait DrawDevice {
     }
     /// The 8-byte SGPR push range: the dword offsets of the vertex and the pixel stage's data.
     fn push_sgpr_bases(&mut self, cb: vk::CommandBuffer, layout: vk::PipelineLayout, bases: [u32; 2]);
-    fn draw(&mut self, cb: vk::CommandBuffer, vertices: u32);
+    fn draw(&mut self, cb: vk::CommandBuffer, vertices: u32, instances: u32);
     /// Binds the index buffer: `offset` bytes into `buffer`, indices of type `ty`.
     fn bind_index(&mut self, cb: vk::CommandBuffer, buffer: vk::Buffer, offset: u64, ty: vk::IndexType);
     /// `count` indices from the bound index buffer's start, one instance (no first index, vertex offset or instance).
-    fn draw_indexed(&mut self, cb: vk::CommandBuffer, count: u32);
+    fn draw_indexed(&mut self, cb: vk::CommandBuffer, count: u32, instances: u32);
     /// `count` records of 20 bytes `stride` apart from `buffer` at `offset`.
     fn draw_indexed_indirect(&mut self, cb: vk::CommandBuffer, buffer: vk::Buffer, offset: u64, count: u32, stride: u32);
     /// `count` records of 16 bytes `stride` apart from `buffer` at `offset`.
@@ -684,16 +684,16 @@ impl DrawDevice for VkDraw {
         unsafe { crate::gpu::vk::ctx().device.cmd_push_constants(cb, layout, vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT, 0, &bytes) };
     }
 
-    fn draw(&mut self, cb: vk::CommandBuffer, vertices: u32) {
-        unsafe { crate::gpu::vk::ctx().device.cmd_draw(cb, vertices, 1, 0, 0) };
+    fn draw(&mut self, cb: vk::CommandBuffer, vertices: u32, instances: u32) {
+        unsafe { crate::gpu::vk::ctx().device.cmd_draw(cb, vertices, instances, 0, 0) };
     }
 
     fn bind_index(&mut self, cb: vk::CommandBuffer, buffer: vk::Buffer, offset: u64, ty: vk::IndexType) {
         unsafe { crate::gpu::vk::ctx().device.cmd_bind_index_buffer(cb, buffer, offset, ty) };
     }
 
-    fn draw_indexed(&mut self, cb: vk::CommandBuffer, count: u32) {
-        unsafe { crate::gpu::vk::ctx().device.cmd_draw_indexed(cb, count, 1, 0, 0, 0) };
+    fn draw_indexed(&mut self, cb: vk::CommandBuffer, count: u32, instances: u32) {
+        unsafe { crate::gpu::vk::ctx().device.cmd_draw_indexed(cb, count, instances, 0, 0, 0) };
     }
 
     fn draw_indexed_indirect(&mut self, cb: vk::CommandBuffer, buffer: vk::Buffer, offset: u64, count: u32, stride: u32) {
@@ -723,24 +723,23 @@ impl DrawDevice for VkDraw {
 // State from the registers
 // ---------------------------------------------------------------------------------------------
 
-/// The pipeline state of a draw: the native part's `State` over the registers (`from_facts`), the blend of each
-/// written slot, and the seven fields a register file proves. A value Vulkan or the old core's pipeline cannot
-/// express is a named refusal.
+/// The pipeline state of a draw: the native part's `State` over the registers, each field decided by the rule of
+/// `drawstate` for every value its register can take (its sources are cited there), the blend of each written slot, and the
+/// seven fields a register file proves. A value Vulkan cannot express, or that no cited source defines, is a named refusal.
+/// Pure: a few dozen bit operations a draw, no allocation (the one string of a format name is made only for a logic op).
 pub(in crate::gpu) fn state_of(regs: &Regs, t: &Targets, facts: &DsFacts, sel: ColorSelect, indexed: bool) -> Result<EmitState, &'static str> {
+    use super::drawstate as ds;
     use targets::ctx;
     let area = t.area().ok_or(targets::refusal::NO_TARGET)?;
-    let clip = ctx(regs, 0x28810);
     let prim = regs.get(Space::Uc, 0x242) & 0x3F;
-    let (topology, _class, rect) = topology_of(prim).ok_or(refusal::PRIMITIVE_UNSUPPORTED)?;
-    if rect {
-        return Err(refusal::RECT_LIST);
-    }
+    let topology = match ds::primitive(prim)? {
+        ds::Prim::Topology(t) => t,
+        // The rectangle list: the translator lane's rectangle expansion (`rect_list_gs`) owns it.
+        ds::Prim::Rect => return Err(refusal::RECT_LIST),
+    };
     let console = [0x2843C, 0x28440, 0x28444, 0x28448, 0x2844C, 0x28450].map(|a| ctx(regs, a));
     // PA_CL_VTE_CNTL (0x28818); 0x2840C is the primitive restart index.
-    let (viewport, approximated) = viewport_of(ctx(regs, 0x28818), console, area);
-    if approximated {
-        return Err(refusal::VIEWPORT_TRANSFORM_OFF);
-    }
+    let viewport = ds::viewport(ctx(regs, 0x28818), console)?;
     let rect_of = |tl: u32, br: u32| (ctx(regs, tl), ctx(regs, br));
     let vport = ctx(regs, 0x28A48) & 2 != 0;
     let s = scissor_of(
@@ -753,71 +752,93 @@ pub(in crate::gpu) fn state_of(regs: &Regs, t: &Targets, facts: &DsFacts, sel: C
         extent: vk::Extent2D { width: (s.2 - s.0).max(0) as u32, height: (s.3 - s.1).max(0) as u32 },
     };
     let mode = ctx(regs, 0x28814);
-    // POLY_MODE (bits 3 to 4) is the dual mode: a front and a back polygon type (bits 5 to 7 and 8 to 10, 2 = triangles).
-    // Both triangles is the fill the pipeline draws; any other type is a point or line mode this lane does not draw.
-    if mode & (3 << 3) != 0 && ((mode >> 5) & 7 != 2 || (mode >> 8) & 7 != 2) {
-        return Err(refusal::POLYGON_MODE);
-    }
-    let raster = RasterRegs {
-        mode,
-        rect,
-        prim,
-        indexed,
-        restart_word: ctx(regs, 0x28A94),
-        dctl: ctx(regs, 0x28800),
-        sctl: ctx(regs, 0x2842C),
-        z_test: facts.z_test,
-        z_write: facts.z_write,
-        refm: facts.refm,
-        refm_bf: facts.refm_bf,
-        poly: [0x28B7C, 0x28B80, 0x28B84, 0x28B88, 0x28B8C].map(|a| ctx(regs, a)),
-        depth_clear: ctx(regs, 0x2802C),
-        eq_bias: None,
-    }
-    .facts();
-    let depth_clamp = depth_clamp_of(clip);
+    let polygon = ds::polygon_mode(mode, false)?;
+    let lines = matches!(topology, vk::PrimitiveTopology::LINE_LIST | vk::PrimitiveTopology::LINE_STRIP) || polygon == vk::PolygonMode::LINE;
+    ds::points(topology, polygon)?;
+    ds::assembly(mode, ctx(regs, 0x28200), ctx(regs, 0x2881C), ctx(regs, 0x28B94), ctx(regs, 0x2820C), lines)?;
+    ds::shader_control(ctx(regs, 0x2880C))?;
+    let dctl = ctx(regs, 0x28800);
+    let restart = ds::restart(ctx(regs, 0x28A94), topology, indexed)?;
+    let stencil = ds::stencil(dctl, ctx(regs, 0x2842C), facts.refm, facts.refm_bf, facts.s_test, facts.z_test)?;
+    let (bias_on, bias, _) = ds::depth_bias(regs, mode, false, t.depth.map(|d| d.format))?;
+    let raster = RasterFacts {
+        cull: match (mode & 1 != 0, mode & 2 != 0) {
+            (false, false) => vk::CullModeFlags::NONE,
+            (true, false) => vk::CullModeFlags::FRONT,
+            (false, true) => vk::CullModeFlags::BACK,
+            (true, true) => vk::CullModeFlags::FRONT_AND_BACK,
+        },
+        front: if mode & 4 != 0 { vk::FrontFace::CLOCKWISE } else { vk::FrontFace::COUNTER_CLOCKWISE },
+        restart,
+        zop: tables::compare_op((dctl >> 4) & 7).map_err(|_| ds::refusal::STENCIL_OP)?,
+        stencil,
+        bias_on,
+        bias,
+    };
+    let (depth_clamp, depth_clip, discard) =
+        ds::clip_volume(ctx(regs, 0x28810), ctx(regs, 0x2800C), ctx(regs, 0x282D0), ctx(regs, 0x282D4), [viewport[4], viewport[5]])?;
     // The seven fields: what the registers prove, or a refusal.
-    if (ctx(regs, 0x28C38), ctx(regs, 0x28C3C)) != (!0, !0) {
-        return Err(refusal::SAMPLE_MASK);
-    }
-    if (ctx(regs, 0x28808) >> 16) & 0xFF != 0xCC {
-        return Err(refusal::LOGIC_OP);
-    }
-    let bounds_on = ctx(regs, 0x28800) & (1 << 3) != 0;
+    let (bounds_on, depth_bounds) = ds::depth_bounds(dctl, ctx(regs, 0x28020), ctx(regs, 0x28024))?;
+    let rop3 = (ctx(regs, 0x28808) >> 16) & 0xFF;
+    let logic = ds::logic_op(rop3)?;
     let seven = Seven {
-        sample_mask: [!0; 2],
-        alpha_to_coverage: ctx(regs, 0x28B70) & 1 != 0,
+        sample_mask: ds::sample_mask(ctx(regs, 0x28C38), ctx(regs, 0x28C3C))?,
+        alpha_to_coverage: ds::alpha_to_coverage(ctx(regs, 0x28B70))?,
         alpha_to_one: false,
-        logic_enable: false,
-        logic_op: None,
-        depth_clip: !depth_clamp,
+        logic_enable: logic.is_some(),
+        logic_op: logic,
+        depth_clip,
         depth_bounds_test: bounds_on,
-        depth_bounds: if bounds_on { [ctx(regs, 0x28020), ctx(regs, 0x28024)] } else { [0; 2] },
+        depth_bounds,
     };
     let emission = RasterEmission {
-        discard: clip & (1 << 22) != 0,
-        polygon: vk::PolygonMode::FILL,
-        line_width: 1f32.to_bits(),
+        discard,
+        polygon,
+        line_width: ds::line_width(ctx(regs, 0x28A08), lines)?,
         samples: vk::SampleCountFlags::TYPE_1,
     };
     let mut state = EmitState::from_facts(topology, viewport, scissor, &raster, facts, depth_clamp, &seven, emission);
     let count = t.color_count();
     state.color_count = count as u8;
+    // The logic op (one for the draw in Vulkan) applies to the slots whose CB_BLENDn_CONTROL.DISABLE_ROP3 (bit 31) is clear:
+    // they must all be the written ones, none blends, and none is a float or sRGB target (the Vulkan specification applies a
+    // logic op to neither).
+    let mut rop_slots = (false, false);
     for (i, slot) in t.colors.iter().enumerate() {
-        if slot.is_none() {
-            continue;
-        }
+        let Some(slot) = slot else { continue };
         let control = ctx(regs, 0x28780 + 4 * i as u32);
         let enable = control & (1 << 30) != 0;
         let mut blend = state.colors[i];
         blend.write_mask = vk::ColorComponentFlags::from_raw(u32::from(sel.mask(i)));
         if enable {
             let e = tables::blend_equation(control).map_err(|_| refusal::BLEND_UNSUPPORTED)?;
+            if ds::is_integer(slot.format) {
+                return Err(ds::refusal::BLEND_INTEGER);
+            }
+            if [e.src_color, e.dst_color, e.src_alpha, e.dst_alpha].into_iter().any(ds::dual_source) {
+                return Err(ds::refusal::BLEND_DUAL_SOURCE);
+            }
             blend.enable = true;
             blend.color = (e.src_color, e.dst_color, e.color_op);
             blend.alpha = (e.src_alpha, e.dst_alpha, e.alpha_op);
         }
+        if logic.is_some() && sel.mask(i) != 0 {
+            if control & (1 << 31) == 0 {
+                rop_slots.0 = true;
+                if enable {
+                    return Err(ds::refusal::LOGIC_OP_BLEND);
+                }
+                if !ds::takes_logic_op(slot.format) {
+                    return Err(ds::refusal::LOGIC_OP_FLOAT);
+                }
+            } else {
+                rop_slots.1 = true;
+            }
+        }
         state.colors[i] = blend;
+    }
+    if rop_slots.0 && rop_slots.1 {
+        return Err(ds::refusal::LOGIC_OP_SLOTS);
     }
     if count > 0 {
         state.blend_constants = Some([0x28414, 0x28418, 0x2841C, 0x28420].map(|a| ctx(regs, a)));
@@ -1749,6 +1770,32 @@ impl DrawLane {
         Ok(Some(Issue::Indexed { ty, index, count }))
     }
 
+    /// DRAW_INDEX_2 (payload: max size, index base low and high dwords, index count, draw initiator; RADV's
+    /// `radv_cs_emit_draw_indexed_packet` writes it as `max_index_count, index_va, index_va >> 32, index_count`, and the
+    /// initiator `DI_SRC_SEL_DMA` | NOT_EOP): the same checks as `plan_offset` over an index base the packet carries itself. A
+    /// count past the max size (where the hardware returns 0 for the indices) is the same named refusal. None: nothing to draw.
+    fn plan_index2(&self, c: &CommandCtx<'_>, cx: &mut Ctx<'_>) -> Result<Option<Issue>, Skip> {
+        let regs = c.regs;
+        let Some(&[max_size, lo, hi, count, initiator]) = c.payload.get(..5) else { return Err(Skip { detail: Some(c.opcode), ..Skip::of(refusal::DRAW_OPCODE_UNSUPPORTED) }) };
+        if initiator != 0 {
+            return Err(Skip::of(refusal::DRAW_INITIATOR));
+        }
+        let (ty, width) = index_type_of(regs)?;
+        let base = u64::from(lo) | (u64::from(hi) << 32);
+        if base % width != 0 {
+            return Err(Skip::of(refusal::INDEX_BASE_MISALIGNED));
+        }
+        if u64::from(count) > u64::from(max_size) {
+            return Err(Skip::of(refusal::INDEX_PAST_MAX_SIZE));
+        }
+        if count == 0 {
+            return Ok(None);
+        }
+        index_state_ok(regs, width)?;
+        let index = place(cx, GuestRange { base, len: u64::from(count) * width }, width, refusal::INDEX_BASE_MISALIGNED, cx.io.arena.submission(c.queue, c.submit))?;
+        Ok(Some(Issue::Indexed { ty, index, count }))
+    }
+
     /// DRAW_INDEX_INDIRECT, DRAW_INDEX_INDIRECT_MULTI and DRAW_INDIRECT: the checks before the stages are prepared.
     /// Payloads: [data offset, base vertex loc | start index loc << 16, start instance loc, initiator] and, multi,
     /// [data offset, locs, start instance loc, flags, count, count address lo, hi, stride, initiator] (AMD's packet
@@ -1921,7 +1968,7 @@ impl DrawLane {
 
     fn run(&mut self, at: &At, c: &CommandCtx<'_>, cx: &mut Ctx<'_>, prepared: &mut Option<StagePair>) -> Result<Drawn, Skip> {
         let _ = at;
-        let direct = matches!(c.opcode, op::DRAW_INDEX_AUTO | op::DRAW_INDEX_OFFSET_2);
+        let direct = matches!(c.opcode, op::DRAW_INDEX_AUTO | op::DRAW_INDEX_OFFSET_2 | op::DRAW_INDEX_2);
         let indirect = matches!(c.opcode, op::DRAW_INDEX_INDIRECT | op::DRAW_INDEX_INDIRECT_MULTI | op::DRAW_INDIRECT);
         if !direct && !indirect {
             return Err(Skip { detail: Some(c.opcode), ..Skip::of(refusal::DRAW_OPCODE_UNSUPPORTED) });
@@ -1929,15 +1976,13 @@ impl DrawLane {
         if c.predicated {
             return Err(Skip::of(refusal::DRAW_PREDICATED));
         }
-        if direct && c.num_instances != 1 {
-            return Err(Skip { detail: Some(c.num_instances), ..Skip::of(refusal::DRAW_INSTANCES) });
-        }
         let planned = match c.opcode {
             op::DRAW_INDEX_AUTO => {
                 let vertices = c.payload.first().copied().ok_or(refusal::DRAW_OPCODE_UNSUPPORTED)?;
                 (vertices != 0).then_some(Issue::Auto(vertices))
             }
             op::DRAW_INDEX_OFFSET_2 => self.plan_offset(c, cx)?,
+            op::DRAW_INDEX_2 => self.plan_index2(c, cx)?,
             _ => self.plan_indirect(c, cx)?,
         };
         let Some(issue) = planned else { return Ok(Drawn::default()) };
@@ -1994,7 +2039,7 @@ impl DrawLane {
         let regs = c.regs;
         let indexed = issue.indexed();
         let sel = ColorSelect::of(regs, pair.pixel.as_ref().map_or(0, |p| p.mrt_mask));
-        let notes = match self.check_indirect(cx, pair, &issue) {
+        let mut notes = match self.check_indirect(cx, pair, &issue) {
             Ok(n) => n,
             Err(mut s) => {
                 // Best effort: where on screen the draw would have been.
@@ -2032,7 +2077,17 @@ impl DrawLane {
                 }
                 Ok(Drawn::default())
             }
-            Ok(true) => Ok(Drawn { area: if notes.is_empty() { None } else { area_of(regs, &tgt, &facts, sel, indexed) }, notes }),
+            Ok(true) => {
+                // The clip volume Vulkan holds only approximately (`drawstate::clip_volume`): drawn, with the named hole.
+                if super::drawstate::clip_approximated(targets::ctx(regs, 0x28810)) {
+                    notes.push(super::drawstate::refusal::CLIP_PLANES_DIFFER);
+                }
+                // The depth bias of the two faces, when Vulkan's one state is the front face's (`drawstate::depth_bias`).
+                if super::drawstate::depth_bias(regs, targets::ctx(regs, 0x28814), false, tgt.depth.map(|d| d.format)).is_ok_and(|b| b.2) {
+                    notes.push(super::drawstate::refusal::DEPTH_BIAS_FACES);
+                }
+                Ok(Drawn { area: if notes.is_empty() { None } else { area_of(regs, &tgt, &facts, sel, indexed) }, notes })
+            }
         }
     }
 
@@ -2304,8 +2359,8 @@ impl DrawLane {
             }
         }
         match issue {
-            Issue::Auto(vertices) => self.dev.draw(cb, *vertices),
-            Issue::Indexed { count, .. } => self.dev.draw_indexed(cb, *count),
+            Issue::Auto(vertices) => self.dev.draw(cb, *vertices, c.num_instances),
+            Issue::Indexed { count, .. } => self.dev.draw_indexed(cb, *count, c.num_instances),
             Issue::Indirect { indexed: true, args, count, stride, .. } => self.dev.draw_indexed_indirect(cb, args.buf.buffer, args.buf.offset, *count, *stride),
             Issue::Indirect { indexed: false, args, count, stride, .. } => self.dev.draw_indirect(cb, args.buf.buffer, args.buf.offset, *count, *stride),
         }

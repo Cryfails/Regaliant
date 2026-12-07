@@ -1354,7 +1354,22 @@ impl NativeStages {
         if let Some(found) = self.translations.get(&(code.hash, spec_hash)).and_then(|v| v.iter().find(|t| t.spec == spec)) {
             return Ok(found.clone());
         }
-        let out = translate::translate(&code.insts, plan, &spec).map_err(|_| failed("translate_failed"))?;
+        let out = translate::translate(&code.insts, plan, &spec).map_err(|e| {
+            // A refusal of the formatted-buffer plan keeps its own name (`rdna::translate::fmtplan::refusal`); any other translator
+            // error is `translate_failed`, its text noted once for each.
+            use translate::fmtplan::refusal as fr;
+            if let Some(name) = [fr::LDS_TFE, fr::D16, fr::ATTR_CLASS_UNKNOWN, fr::TEXEL_OFFSET_NOT_ELEMENT].into_iter().find(|n| *n == e) {
+                return failed(name);
+            }
+            static SEEN: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+            if let Ok(mut seen) = SEEN.lock() {
+                if !seen.contains(&e) && seen.len() < 64 {
+                    crate::info!("stage translation failed: {e}");
+                    seen.push(e);
+                }
+            }
+            failed("translate_failed")
+        })?;
         let plan_key = code.hash ^ u64::from(spec.user_sgprs) << 48 ^ u64::from(spec.user_base) << 56;
         let made = Arc::new(translated(&code.insts, out, plan, plan_key, spec_hash, spec));
         self.translations.entry((code.hash, spec_hash)).or_default().push(made.clone());

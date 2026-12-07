@@ -152,10 +152,11 @@ fn bgra(f: vk::Format) -> Option<vk::Format> {
     })
 }
 
-/// Whether the swizzle `dst_sel` of a format with `comps` components is expressible without one: each component selects
-/// itself, or (a component the format lacks) itself or its default constant (0 for X, Y and Z, 1 for W).
-fn identity_like(dst_sel: u16, comps: u8) -> bool {
-    (0..4u32).all(|i| {
+/// Whether the swizzle `dst_sel` of a format with `comps` components is expressible without one for the first `used` components the
+/// program takes (a component it does not take is never seen): each selects itself, or (a component the format lacks) itself or its
+/// default constant (0 for X, Y and Z, 1 for W).
+fn identity_like(dst_sel: u16, comps: u8, used: u8) -> bool {
+    (0..u32::from(used.min(4))).all(|i| {
         let s = (dst_sel >> (3 * i)) & 7;
         s == sel(i) || (i >= u32::from(comps) && s == if i == 3 { 1 } else { 0 })
     })
@@ -164,6 +165,11 @@ fn identity_like(dst_sel: u16, comps: u8) -> bool {
 /// The Vulkan format a V# with this unified `format` and `dst_sel` maps to, or the refusal that names why not. The V#'s other
 /// words are checked by the callers (`swizzled`, stride, range).
 pub fn map(format: u16, dst_sel: u16) -> Result<Mapped, &'static str> {
+    map_used(format, dst_sel, 4)
+}
+
+/// `map` for a program that takes the first `used` components of the V#'s value (1 to 4): the swizzle of the others is not seen.
+pub fn map_used(format: u16, dst_sel: u16, used: u8) -> Result<Mapped, &'static str> {
     let f = format::gfx10(format).filter(|f| !f.block && f.components() > 0).ok_or(refusal::FORMAT_UNSUPPORTED)?;
     if f.num == Num::Srgb {
         return Err(refusal::FORMAT_UNSUPPORTED);
@@ -174,7 +180,7 @@ pub fn map(format: u16, dst_sel: u16) -> Result<Mapped, &'static str> {
     if (0..4u32).any(|i| matches!((dst_sel >> (3 * i)) & 7, 2 | 3)) {
         return Err(refusal::SWIZZLE_UNSUPPORTED);
     }
-    if !identity_like(dst_sel, comps) {
+    if !identity_like(dst_sel, comps, used) {
         match (dst_sel & 0xFFF == BGRA, bgra(vkf)) {
             (true, Some(b)) => vkf = b,
             _ => {
@@ -301,7 +307,8 @@ pub fn texel_view(
         return Err(refusal::SWIZZLED_ADDRESSING);
     }
     let own = mine.iter().find_map(|t| t.own_format);
-    let m = map(own.unwrap_or(u16::from(v.format)), v.dst_sel)?;
+    let used = mine.iter().map(|t| t.comps).max().unwrap_or(4);
+    let m = map_used(own.unwrap_or(u16::from(v.format)), v.dst_sel, used)?;
     // (`NumClass::Any`: the code says no one class, the V#'s own format's is the view's.)
     if class != NumClass::Any && m.class != class {
         return Err(refusal::TEXEL_CLASS_MISMATCH);
@@ -528,5 +535,17 @@ mod tests {
         assert_eq!(view_alignment(&l, false, 128), 64);
         assert_eq!(view_alignment(&l, true, 8), 32);
         assert_eq!(view_alignment(&Limits::GUARANTEED, false, 4), 16);
+    }
+
+    /// A swizzle of components the program does not take is not seen: R32_UINT read as `x` under (R, 0, 0, 0) is the plain format; read
+    /// as `xyzw` it needs the W the swizzle zeroes.
+    #[test]
+    fn a_swizzle_of_components_the_program_does_not_take_is_not_seen() {
+        let dst = sel(0);
+        assert!(map_used(20, dst, 1).is_ok());
+        assert_eq!(map_used(20, dst, 4), Err(refusal::SWIZZLE_UNSUPPORTED));
+        assert_eq!(map_used(20, dst, 1).unwrap().format, map(20, IDENTITY).unwrap().format);
+        // The component that is taken still has to select itself.
+        assert_eq!(map_used(20, sel(1), 1), Err(refusal::SWIZZLE_UNSUPPORTED));
     }
 }

@@ -76,7 +76,7 @@ pub fn of_stage(io: &StageIo, limits: &Limits, first_instance: u32, placed: &dyn
             if a.instance && first_instance != 0 {
                 return Err(fmtbuf::refusal::VERTEX_FIRST_INSTANCE);
             }
-            let m = fmtbuf::map(a.own_format.unwrap_or(u16::from(v.format)), v.dst_sel)?;
+            let m = fmtbuf::map_used(a.own_format.unwrap_or(u16::from(v.format)), v.dst_sel, a.comps)?;
             if !supports(m.format) {
                 return Err(fmtbuf::refusal::FORMAT_UNSUPPORTED);
             }

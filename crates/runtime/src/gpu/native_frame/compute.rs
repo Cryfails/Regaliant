@@ -1373,6 +1373,9 @@ pub struct Analysed {
     pub order_matters: bool,
     /// What the program stores when it fills memory with its user data (`fillproof.rs`), or why it is not proven to.
     pub fill: Result<super::fillproof::FillShape, &'static str>,
+    /// What the program stores when it copies dwords from one buffer to another by a rule of its user data (`copyproof.rs`), or
+    /// why it is not proven to.
+    pub copy: Result<super::copyproof::CopyShape, &'static str>,
     /// A write of the code that no descriptor bounds (`rdna::analysis::unbounded_store`), by name.
     pub unbounded_store: Option<&'static str>,
     /// For each image resource the program writes: the levels its stores write, counted from the T#'s base level
@@ -1473,11 +1476,12 @@ impl SeamCompute {
             let order_matters = wave_order_can_matter(&insts);
             let image_uses = super::images::image_uses(&insts, &plan);
             let fill = super::fillproof::prove(&insts, user_sgprs as u16);
+            let copy = super::copyproof::prove(&insts, user_sgprs as u16);
             let unbounded_store = rdna::analysis::unbounded_store(&insts);
             let store_levels = plan.resources.iter().enumerate().map(|(i, r)| {
                 if r.kind == ResKind::Image && r.written { super::mipproof::written_levels(&insts, &plan, i) } else { Ok(Vec::new()) }
             }).collect();
-            return Ok(Arc::new(Analysed { plan, image_uses, order_matters, fill, unbounded_store, store_levels }));
+            return Ok(Arc::new(Analysed { plan, image_uses, order_matters, fill, copy, unbounded_store, store_levels }));
         }
         Err(if read_any { refusal::PGM_HASH_DIFFERS } else { refusal::PGM_UNREADABLE })
     }
@@ -2307,6 +2311,21 @@ impl SeamCompute {
                     // A fill proven earlier no longer holds where this dispatch wrote.
                     cx.images.memory_written(placed.range);
                 }
+            }
+        }
+        // A dispatch the dataflow proves copies dwords of memory the walk holds (a descriptor table built from a staging table): its
+        // destination is, from here on, the words of its source (`Arena::forward_source`), so a descriptor read from it is a
+        // descriptor the CPU holds. Only words the walk proves are used: a constant buffer or a source it does not hold keeps
+        // the destination GPU-written.
+        if let Ok(shape) = &analysed.copy {
+            let guest = Guest { arena: cx.io.arena, stale: &self.stale, unrun: cx.unrun.book(), blanket: true, log: None, sub: cx.io.arena.submission(at.queue, at.submit), lax: None };
+            let word = |a: u64| guest.word(a).map_err(|e| e.verdict);
+            match super::copyproof::dispatch_copy(shape, &user, prog.rsrc2, groups, local, whole_groups, &word) {
+                Ok(c) => {
+                    cx.io.arena.set_forward(&c);
+                    cx.images.note_fill(format!("copy {:#x}+{:#x} from {:#x}+{:#x}{}: forwarded", c.dst.base, c.dst.len, c.src.base, c.src.len, c.modulus.map_or(String::new(), |m| format!(" mod {m} elements"))));
+                }
+                Err(why) => cx.images.note_fill(format!("copy proof refused for cs {code_base:#x}: {why}")),
             }
         }
         // A dispatch the dataflow proves fills memory with one word of its user data: the surfaces that memory holds are

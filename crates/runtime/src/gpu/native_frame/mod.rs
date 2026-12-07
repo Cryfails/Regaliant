@@ -29,6 +29,7 @@ pub mod dump;
 pub mod compute;
 pub mod effects;
 pub mod file_host;
+pub mod copyproof;
 pub mod fillproof;
 mod guest;
 pub mod images;

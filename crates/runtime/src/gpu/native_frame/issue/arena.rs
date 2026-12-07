@@ -147,6 +147,10 @@ pub struct PageVersions {
     /// The stamp of the last change noted for everything (a new frame, a bulk change).
     floor: std::sync::atomic::AtomicU64,
     pages: Mutex<HashMap<u64, u64>>,
+    /// Ranges whose first change matters to one reader (a proven copy's source): id to range. A change that touches one ends
+    /// the watch, a bulk change elsewhere does not (the floor above would end every copy's claim at once).
+    watched: Mutex<BTreeMap<u64, (u64, u64)>>,
+    next_watch: std::sync::atomic::AtomicU64,
 }
 
 impl PageVersions {
@@ -156,14 +160,36 @@ impl PageVersions {
         self.now.load(Ordering::Acquire)
     }
 
+    /// Starts watching `start..end`: the id is live until a change touches the range (or everything changes).
+    pub fn watch(&self, start: u64, end: u64) -> u64 {
+        let id = self.next_watch.fetch_add(1, Ordering::AcqRel) + 1;
+        self.watched.lock().insert(id, (start, end));
+        id
+    }
+
+    /// Whether nothing changed in the range of watch `id` since it began.
+    pub fn watching(&self, id: u64) -> bool {
+        self.watched.lock().contains_key(&id)
+    }
+
+    pub fn unwatch(&self, id: u64) {
+        self.watched.lock().remove(&id);
+    }
+
     /// The bytes of `start..end` changed (call after they did).
     pub fn changed(&self, start: u64, end: u64) {
         if start >= end {
             return;
         }
+        {
+            let mut w = self.watched.lock();
+            if !w.is_empty() {
+                w.retain(|_, &mut (s, e)| !(s < end && start < e));
+            }
+        }
         let (first, last) = (start / VERSION_PAGE, (end - 1) / VERSION_PAGE);
         if last - first >= VERSION_PAGES_MAX {
-            self.changed_all();
+            self.changed_all_pages();
             return;
         }
         let mut pages = self.pages.lock();
@@ -175,6 +201,11 @@ impl PageVersions {
 
     /// Everything may have changed (another frame, another list of blocks).
     pub fn changed_all(&self) {
+        self.watched.lock().clear();
+        self.changed_all_pages();
+    }
+
+    fn changed_all_pages(&self) {
         let mut pages = self.pages.lock();
         let v = self.now.fetch_add(1, Ordering::AcqRel) + 1;
         self.floor.store(v, Ordering::Release);
@@ -206,6 +237,9 @@ impl PageVersions {
 pub struct Written {
     any: AtomicBool,
     set: Mutex<RangeSet>,
+    /// The parts of `set` a proven copy made from other memory (`copyproof.rs`): by destination start, with the watch (`PageVersions::watch`)
+    /// of its source. A later write over a destination drops it; a change to its source ends the watch and voids it.
+    fwd: Mutex<BTreeMap<u64, (super::super::copyproof::Copied, u64)>>, // by destination start: the copy and the watch id of its source
     /// Where a change of the set is noted (reads of a range turn refused when it is written, and readable again when it
     /// is cleared).
     versions: Option<Arc<PageVersions>>,
@@ -218,11 +252,67 @@ impl Written {
     }
 
     pub fn add(&self, start: u64, end: u64) {
+        self.drop_forwards(start, end);
         self.set.lock().add(start, end);
         self.any.store(true, Ordering::Release);
         if let Some(v) = &self.versions {
             v.changed(start, end);
         }
+    }
+
+    /// A write over `start..end`: no copy forwarded there holds any more.
+    fn drop_forwards(&self, start: u64, end: u64) {
+        let mut f = self.fwd.lock();
+        if f.is_empty() {
+            return;
+        }
+        let hit: Vec<u64> = f.iter().filter(|(_, (c, _))| (c.dst.base < end && start < c.dst.base + c.dst.len) || (c.src.base < end && start < c.src.base + c.src.len)).map(|(k, _)| *k).collect();
+        for k in hit {
+            if let (Some((_, id)), Some(v)) = (f.remove(&k), &self.versions) {
+                v.unwatch(id);
+            }
+        }
+    }
+
+    /// The dispatch recorded just now copied `c` (call after its write was noted). Nothing is forwarded without a version clock.
+    pub fn set_forward(&self, c: &super::super::copyproof::Copied) {
+        let Some(v) = &self.versions else { return };
+        self.drop_forwards(c.dst.base, c.dst.base + c.dst.len);
+        let id = v.watch(c.src.base, c.src.base + c.src.len);
+        self.fwd.lock().insert(c.dst.base, (*c, id));
+    }
+
+    /// The address of the dword a forwarded copy made the dword at `addr` from, while its source and destination are unchanged.
+    pub fn forward_source(&self, addr: u64) -> Option<u64> {
+        let v = self.versions.as_ref()?;
+        let f = self.fwd.lock();
+        let (_, (c, id)) = f.range(..=addr).next_back()?;
+        if addr >= c.dst.base + c.dst.len || !v.watching(*id) {
+            return None;
+        }
+        Some(c.source_of(addr))
+    }
+
+    /// Whether `start..end` is written and every written part of it is forwarded.
+    pub fn forwarded(&self, start: u64, end: u64) -> bool {
+        let Some(v) = &self.versions else { return false };
+        let pieces = self.pieces(start, end);
+        if pieces.is_empty() {
+            return false;
+        }
+        let f = self.fwd.lock();
+        pieces.into_iter().all(|(a, b)| {
+            let mut at = a;
+            while at < b {
+                let Some((_, (c, id))) = f.range(..=at).next_back() else { return false };
+                let end = c.dst.base + c.dst.len;
+                if at >= end || !v.watching(*id) {
+                    return false;
+                }
+                at = end;
+            }
+            true
+        })
     }
 
     /// One relaxed load while nothing was written yet.
@@ -241,6 +331,7 @@ impl Written {
 
     /// `start..end` is no longer written as far as the CPU view goes (it was read back into it).
     pub fn clear(&self, start: u64, end: u64) {
+        self.drop_forwards(start, end);
         self.set.lock().remove(start, end);
         if let Some(v) = &self.versions {
             v.changed(start, end);
@@ -931,6 +1022,18 @@ impl Arena for GpuArena {
         self.written.pieces(r.base, r.base.saturating_add(r.len))
     }
 
+    fn forward_source(&self, addr: u64) -> Option<u64> {
+        self.written.forward_source(addr)
+    }
+
+    fn forwarded(&self, r: GuestRange) -> bool {
+        self.written.forwarded(r.base, r.base.saturating_add(r.len))
+    }
+
+    fn set_forward(&self, c: &super::super::copyproof::Copied) {
+        self.written.set_forward(c);
+    }
+
     fn device_runs(&self) -> Option<DeviceRuns> {
         Some(GpuArena::device_runs(self))
     }
@@ -1052,6 +1155,33 @@ mod tests {
     use super::*;
 
     const B: u64 = BLOCK_BYTES;
+
+    #[test]
+    fn a_proven_copy_makes_its_destination_the_words_of_its_source_until_either_changes() {
+        use super::super::super::copyproof::Copied;
+        let versions = Arc::new(PageVersions::default());
+        let w = Written::tracked(versions.clone());
+        // 72 elements of 4 bytes copied to 0x10000 from 0x20000 by `e mod 8`.
+        let c = Copied { dst: GuestRange { base: 0x10000, len: 288 }, elem: 4, modulus: Some(8), src_base: 0x20000, src: GuestRange { base: 0x20000, len: 32 } };
+        w.add(0x10000, 0x10400);
+        assert!(!w.forwarded(0x10000, 0x10020));
+        assert_eq!(w.forward_source(0x10000), None);
+        w.set_forward(&c);
+        assert_eq!(w.forward_source(0x10000 + 4 * 9), Some(0x20000 + 4));
+        assert_eq!(w.forward_source(0x10000 + 288), None);
+        // Every written part of the range is a copy: the range is forwarded; one that reaches written bytes no copy covers is not.
+        assert!(w.forwarded(0x10000, 0x10000 + 288));
+        assert!(!w.forwarded(0x10000, 0x10400));
+        // A change to the source voids the copy.
+        versions.changed(0x20000, 0x20004);
+        assert_eq!(w.forward_source(0x10000), None);
+        assert!(!w.forwarded(0x10000, 0x10020));
+        // A later shader write over the destination drops it.
+        w.set_forward(&c);
+        assert!(w.forwarded(0x10000, 0x10020));
+        w.add(0x10040, 0x10044);
+        assert_eq!(w.forward_source(0x10000), None);
+    }
 
     #[test]
     fn range_set_merges_and_finds_overlaps() {

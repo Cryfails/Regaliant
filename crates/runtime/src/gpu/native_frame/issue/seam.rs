@@ -315,6 +315,18 @@ pub trait Arena {
     fn gpu_written_pieces(&self, _r: GuestRange) -> Vec<(u64, u64)> {
         Vec::new()
     }
+    /// A dword recorded device work wrote that a proven copy (`copyproof.rs`) made from memory the walk holds: the address of the
+    /// dword it was copied from, as long as nothing wrote the destination or the source since. None by default (an arena that
+    /// keeps no such record), and for a dword no proof covers.
+    fn forward_source(&self, _addr: u64) -> Option<u64> {
+        None
+    }
+    /// Whether the range was written by recorded device work and every written part of it is a proven copy (`forward_source`).
+    fn forwarded(&self, _r: GuestRange) -> bool {
+        false
+    }
+    /// The dispatch just recorded stores what `c` names: its destination is, from here, the words of its source.
+    fn set_forward(&self, _c: &crate::gpu::native_frame::copyproof::Copied) {}
     /// A stamp that grows with every change to what [`Arena::read`], [`Arena::save_hole`] and the other reads of this
     /// arena return, taken before a reader reads (see `arena::PageVersions`). None: this arena keeps none, and nothing is
     /// remembered over its reads.

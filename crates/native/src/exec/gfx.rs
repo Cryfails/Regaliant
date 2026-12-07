@@ -605,7 +605,7 @@ impl GfxLibs {
 /// A graphics pipeline made off the executor's thread, its descriptor set not yet made
 /// (`Exec::gfx_from`, on the executor's thread: the set binds the executor's buffers).
 pub struct BuiltGfx {
-    pipeline: vk::Pipeline,
+    pub pipeline: vk::Pipeline,
     layout: vk::PipelineLayout,
     set_layout: vk::DescriptorSetLayout,
     /// Its layouts are the libraries' shared ones (`GfxLibs`), not its own.

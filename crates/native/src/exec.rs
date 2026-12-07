@@ -437,7 +437,7 @@ impl Built {
 /// A compute pipeline made off the executor's thread, its descriptor set not yet made
 /// (`Exec::pipe_from`, on the executor's thread: the set binds the executor's buffers).
 pub struct Built {
-    pipeline: vk::Pipeline,
+    pub pipeline: vk::Pipeline,
     layout: vk::PipelineLayout,
     set_layout: vk::DescriptorSetLayout,
     bindings: Vec<rdna::translate::Binding>,

@@ -2020,6 +2020,7 @@ impl SeamCompute {
                         }
                     }
                     let mut texel_binding = None;
+                    let mut texel_words = None;
                     let texel = match (&analysed.fmt, vsharp, res.formatted) {
                         (_, _, false) => None,
                         (Err(n), _, true) => return Err(Why::at(n, base)),
@@ -2030,7 +2031,9 @@ impl SeamCompute {
                             let mine: Vec<_> = f.texels.iter().filter(|t| t.res == i).collect();
                             let limits = self.gpu.fmt_limits();
                             let gpu = &*self.gpu;
-                            let (format, range, view_class) = super::fmtbuf::texel_view(&limits, &|fm, ft| gpu.buffer_format_supports(fm, ft), &v, &mine, class, storage, stride, placed.range.len, buf.offset).map_err(|n| Why::at(n, base))?;
+                            let (format, range, view_class, info) = super::fmtbuf::texel_view(&limits, &|fm, ft| gpu.buffer_format_supports(fm, ft), &v, &mine, class, storage, stride, placed.range.len, buf.offset).map_err(|n| Why::at(n, base))?;
+                            // (The info block's stride and index limit words, as the shader's texel access reads them.)
+                            texel_words = Some((info.stride, info.index_scale));
                             // The array of the view's class (a class the code says is the stored translation's only one); a class the code does
                             // not say is picked in the shader by the word the dispatch writes in the resource's bind block.
                             texel_binding = slots.res.iter().filter(|s| s.res as usize == i).map(|s| s.binding).find(|&b| super::bindless::array_dim_class(b).is_some_and(|(_, k)| k == view_class.code()));
@@ -2038,6 +2041,7 @@ impl SeamCompute {
                         }
                         (Ok(_), _, true) => None,
                     };
+                    let (stride, limit) = texel_words.unwrap_or((stride, limit));
                     bound.push(Bound::Buffer { res: i, binding: texel_binding.unwrap_or(slot.binding), placed, stride, limit, written: res.written, texel });
                 }
                 ResKind::Image => {

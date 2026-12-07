@@ -274,7 +274,10 @@ pub fn view_alignment(l: &Limits, storage: bool, element: u32) -> u64 {
 /// The checks of one texel buffer binding: a V# range (`range` bytes at `offset` in its buffer) used by accesses at `offsets`
 /// (their constant byte offsets) with the V#'s `stride`, in a format of `m`. Checked in this order, each its own name.
 pub fn texel_binding(l: &Limits, storage: bool, m: &Mapped, stride: u32, offset: u64, range: u64, offsets: &[u32], stored_comps: Option<u8>) -> Result<(), &'static str> {
-    if stride != m.bytes {
+    // A stride of 0 adds no index term to the address (RDNA 2 ISA, Table 37, swizzle enable: "else linear (stride * index +
+    // offset)") and counts NUM_RECORDS in bytes ("In units of stride if (stride >= 1), else in bytes"): the access is of the element at
+    // the constant offset, whatever the index. Any other stride that is not the element's is not a texel buffer.
+    if stride != m.bytes && stride != 0 {
         return Err(refusal::TEXEL_STRIDE_NOT_ELEMENT);
     }
     if offsets.iter().any(|o| o % m.bytes != 0) {
@@ -318,7 +321,7 @@ pub fn unpacked_ok(v: &crate::gpu::desc::Vsharp, mine: &[&rdna::translate::fmtpl
 pub fn texel_view(
     l: &Limits, supports: &dyn Fn(vk::Format, vk::FormatFeatureFlags) -> bool, v: &crate::gpu::desc::Vsharp, mine: &[&rdna::translate::fmtplan::TexelAccess],
     class: NumClass, storage: bool, stride: u32, len: u64, offset: u64,
-) -> Result<(vk::Format, u64, NumClass), &'static str> {
+) -> Result<(vk::Format, u64, NumClass, TexelInfo), &'static str> {
     if swizzled(v) {
         return Err(refusal::SWIZZLED_ADDRESSING);
     }
@@ -340,7 +343,16 @@ pub fn texel_view(
     if range == 0 {
         return Err(refusal::TEXEL_RANGE_EMPTY);
     }
-    Ok((m.format, range, m.class))
+    // What the shader's bind block says of the resource: the element's size as its stride and an index scale of 0 for a V# of stride 0.
+    let info = if stride == 0 { TexelInfo { stride: m.bytes, index_scale: 0 } } else { TexelInfo { stride, index_scale: 1 } };
+    Ok((m.format, range, m.class, info))
+}
+
+/// The stride and index scale words of a texel buffer resource's info block (`texel_access` reads them).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TexelInfo {
+    pub stride: u32,
+    pub index_scale: u32,
 }
 
 /// The checks of one vertex attribute: its class against the V#'s format, its constant offset against the device's limit, the
@@ -508,7 +520,9 @@ mod tests {
         assert_eq!(m.bytes, 8);
         assert_eq!(texel_binding(&l, false, &m, 8, 64, 800, &[0, 8, 16], None), Ok(()));
         assert_eq!(texel_binding(&l, false, &m, 16, 64, 800, &[0], None), Err(refusal::TEXEL_STRIDE_NOT_ELEMENT));
-        assert_eq!(texel_binding(&l, false, &m, 0, 64, 800, &[0], None), Err(refusal::TEXEL_STRIDE_NOT_ELEMENT));
+        // Stride 0: the constant-offset element, whatever the index; a stride that is neither 0 nor the element's is refused.
+        assert_eq!(texel_binding(&l, false, &m, 0, 64, 800, &[0], None), Ok(()));
+        assert_eq!(texel_binding(&l, false, &m, 12, 64, 800, &[0], None), Err(refusal::TEXEL_STRIDE_NOT_ELEMENT));
         assert_eq!(texel_binding(&l, false, &m, 8, 64, 800, &[4], None), Err(refusal::TEXEL_OFFSET_NOT_ELEMENT));
         // 8-byte aligned is not enough for a uniform view with 16-byte alignment; a storage view with the single-texel property needs 8.
         assert_eq!(texel_binding(&l, false, &m, 8, 72, 800, &[0], None), Err(refusal::TEXEL_OFFSET_ALIGNMENT));

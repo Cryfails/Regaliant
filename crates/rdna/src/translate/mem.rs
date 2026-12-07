@@ -1796,7 +1796,14 @@ fn texel_access(tr: &mut T, ins: &Inst, r: usize, ir: super::ImageRes) -> R<()> 
     let stride = tr.glsl2(u, GLOp::UMax, stride, one)?;
     let len = tr.res_info(r, 2)?;
     let count = e(tr.b.u_div(u, None, len, stride))?;
-    let idx = if acc.idxen { tr.vreg(ins.buf_vaddr() as u32)? } else { tr.u(0) };
+    // The index scale (the info block's fourth word: 1, or 0 for a V# of stride 0, whose address has no index term).
+    let idx = if acc.idxen {
+        let idx = tr.vreg(ins.buf_vaddr() as u32)?;
+        let scale = tr.res_info(r, 3)?;
+        e(tr.b.i_mul(u, None, idx, scale))?
+    } else {
+        tr.u(0)
+    };
     let off = if acc.offset != 0 {
         let k = tr.u(acc.offset);
         e(tr.b.u_div(u, None, k, stride))?

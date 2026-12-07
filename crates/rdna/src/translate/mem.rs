@@ -1785,6 +1785,9 @@ fn native_formatted(tr: &mut T, ins: &Inst, r: usize) -> R<()> {
             // (The plain form has no bind block; its class word is the resource's own info block's, never run.)
             let at = ir.bind.map_or(tr.res_info + super::RES_INFO_DWORDS * r as u32 + super::IMAGE_CLASS_INFO, |b| b + 1);
             let class = tr.sgpr_data(at)?;
+            // (Bits 0 to 3: the class code; the word's upper bits are the V#'s swizzle, `FMT_SWIZZLE_SHIFT`.)
+            let mask = tr.u(0xF);
+            let class = e(tr.b.bitwise_and(tr.t.u32, None, class, mask))?;
             let (merge, b_float, b_sint, b_uint) = (tr.b.id(), tr.b.id(), tr.b.id(), tr.b.id());
             ok(tr.b.selection_merge(merge, spirv::SelectionControl::NONE))?;
             ok(tr.b.switch(class, b_float, [(Operand::LiteralBit32(1), b_sint), (Operand::LiteralBit32(2), b_uint)]))?;
@@ -1802,15 +1805,106 @@ fn native_formatted(tr: &mut T, ins: &Inst, r: usize) -> R<()> {
         return Err(format!("{:#x}: formatted access of resource {r} has no vertex attribute", ins.pc));
     }
     let (var, vty) = tr.attr_vars[&ins.pc];
-    let n = tr.fmt_plan.as_ref().and_then(|p| p.attrs.iter().find(|a| a.pc == ins.pc)).map(|a| a.comps).ok_or("an attribute without its plan")? as usize;
+    let acc = tr.fmt_plan.as_ref().and_then(|p| p.attrs.iter().find(|a| a.pc == ins.pc)).copied().ok_or("an attribute without its plan")?;
+    // A class the code does not say: the float, sint or uint input by the class word of the resource's bind block (0, 1, 2; another
+    // value takes the float one), as a texel buffer's variable is. One uniform switch; each path is the load of that class's input.
+    if let Some([sint, uint]) = tr.attr_alts.get(&ins.pc).copied() {
+        let at = super::bind_info_offset(tr.plan) + super::BIND_INFO_DWORDS * r as u32 + 1;
+        let class = tr.sgpr_data(at)?;
+        let mask = tr.u(0xF);
+        let class = e(tr.b.bitwise_and(tr.t.u32, None, class, mask))?;
+        let (merge, b_float, b_sint, b_uint) = (tr.b.id(), tr.b.id(), tr.b.id(), tr.b.id());
+        ok(tr.b.selection_merge(merge, spirv::SelectionControl::NONE))?;
+        ok(tr.b.switch(class, b_float, [(Operand::LiteralBit32(1), b_sint), (Operand::LiteralBit32(2), b_uint)]))?;
+        for (block, (var, vty)) in [(b_float, (var, vty)), (b_sint, sint), (b_uint, uint)] {
+            e(tr.b.begin_block(Some(block)))?;
+            attribute_load(tr, ins, r, &acc, var, vty)?;
+            ok(tr.b.branch(merge))?;
+        }
+        e(tr.b.begin_block(Some(merge)))?;
+        return Ok(());
+    }
+    attribute_load(tr, ins, r, &acc, var, vty)
+}
+
+/// The load of one vertex attribute from its input variable `var` of type `vty`.
+fn attribute_load(tr: &mut T, ins: &Inst, r: usize, acc: &super::fmtplan::AttrFetch, var: Word, vty: Word) -> R<()> {
+    let n = acc.comps as usize;
     let val = e(tr.b.load(vty, None, var, None, []))?;
     let scalar = if vty == tr.t.v4f { tr.t.f32 } else if vty == tr.t.v4i { tr.t.i32 } else { tr.t.u32 };
-    let vd = ins.vdst() as u32;
-    for k in 0..n {
+    let mut bits = [tr.u(0); 4];
+    for (k, slot) in bits.iter_mut().enumerate() {
         let c = e(tr.b.composite_extract(scalar, None, val, [k as u32]))?;
-        let c = tr.to_u(c)?;
+        *slot = tr.to_u(c)?;
+    }
+    let one = if vty == tr.t.v4f { tr.u(1.0f32.to_bits()) } else { tr.u(1) };
+    // The V#'s DST_SEL, where the draw gave one (MTBUF: the identity, RDNA 2 ISA Table 31).
+    let swz = if acc.own_format.is_some() { None } else { fmt_swizzle_word(tr, r)? };
+    set_components(tr, ins.vdst() as u32, &bits, n, swz, one, None)
+}
+
+/// The V# swizzle word of formatted resource `r` (`FMT_SWIZZLE_SHIFT`, the bind block's dword 1), when the program has a bind block.
+fn fmt_swizzle_word(tr: &mut T, r: usize) -> R<Option<Word>> {
+    if !tr.spec.bindless {
+        return Ok(None);
+    }
+    let at = super::bind_info_offset(tr.plan) + super::BIND_INFO_DWORDS * r as u32 + 1;
+    let w = tr.sgpr_data(at)?;
+    Ok(Some(swizzle_of_word(tr, w)?))
+}
+
+/// The swizzle field (`FMT_SWIZZLE_SHIFT`, `FMT_SWIZZLE_MASK`) of a bind block word.
+fn swizzle_of_word(tr: &mut T, w: Word) -> R<Word> {
+    let (sh, mask) = (tr.u(super::FMT_SWIZZLE_SHIFT), tr.u(super::FMT_SWIZZLE_MASK));
+    let x = e(tr.b.shift_right_logical(tr.t.u32, None, w, sh))?;
+    e(tr.b.bitwise_and(tr.t.u32, None, x, mask))
+}
+
+/// The `n` components a formatted load takes, from the unit's four (`bits`: raw 32-bit words), into the registers from `vd`: as they
+/// are, or (`swz`: the V#'s DST_SEL xor the identity, not 0) selected by DST_SEL (RDNA 2 ISA, Table 37: 0 the constant 0, 1 the constant
+/// `one`, 4 to 7 the unit's R, G, B, A; `valid`: false reads 0 in every component). One uniform branch on the word; the plain side is the load as it was.
+fn set_components(tr: &mut T, vd: u32, bits: &[Word; 4], n: usize, swz: Option<Word>, one: Word, valid: Option<Word>) -> R<()> {
+    let Some(swz) = swz else {
+        for k in 0..n {
+            tr.set_vreg(vd + k as u32, bits[k])?;
+        }
+        return Ok(());
+    };
+    let (u, b) = (tr.t.u32, tr.t.bool_);
+    let zero = tr.u(0);
+    let plain = e(tr.b.i_equal(b, None, swz, zero))?;
+    let (merge, b_plain, b_swz) = (tr.b.id(), tr.b.id(), tr.b.id());
+    ok(tr.b.selection_merge(merge, spirv::SelectionControl::NONE))?;
+    ok(tr.b.branch_conditional(plain, b_plain, b_swz, []))?;
+    e(tr.b.begin_block(Some(b_plain)))?;
+    for k in 0..n {
+        tr.set_vreg(vd + k as u32, bits[k])?;
+    }
+    ok(tr.b.branch(merge))?;
+    e(tr.b.begin_block(Some(b_swz)))?;
+    let ident = tr.u(super::FMT_IDENTITY_SEL);
+    let sel = e(tr.b.bitwise_xor(u, None, swz, ident))?;
+    let v4 = e(tr.b.composite_construct(tr.t.v4u, None, *bits))?;
+    let (one_i, four, three, seven) = (tr.u(1), tr.u(4), tr.u(3), tr.u(7));
+    for k in 0..n {
+        let sh = tr.u(3 * k as u32);
+        let s = e(tr.b.shift_right_logical(u, None, sel, sh))?;
+        let s = e(tr.b.bitwise_and(u, None, s, seven))?;
+        let constant = e(tr.b.u_less_than(b, None, s, four))?;
+        let is_one = e(tr.b.i_equal(b, None, s, one_i))?;
+        let cv = e(tr.b.select(u, None, is_one, one, zero))?;
+        let at = e(tr.b.bitwise_and(u, None, s, three))?;
+        let dynv = e(tr.b.vector_extract_dynamic(u, None, v4, at))?;
+        // (An access past the range reads 0, "except for components with V#.dst_sel = SEL_1 that return 1": RDNA 2 ISA, Table 35, note 1.)
+        let dynv = match valid {
+            Some(v) => e(tr.b.select(u, None, v, dynv, zero))?,
+            None => dynv,
+        };
+        let c = e(tr.b.select(u, None, constant, cv, dynv))?;
         tr.set_vreg(vd + k as u32, c)?;
     }
+    ok(tr.b.branch(merge))?;
+    e(tr.b.begin_block(Some(merge)))?;
     Ok(())
 }
 
@@ -1829,10 +1923,15 @@ fn texel_access(tr: &mut T, ins: &Inst, r: usize, ir: super::ImageRes) -> R<()> 
         NumClass::Any => return Err("a texel buffer with no class".into()),
     };
     let one = tr.u(1);
+    // The info block: the element's size, the count of elements an access can reach and the index scale (`fmtbuf::TexelInfo`).
     let stride = tr.res_info(r, 1)?;
     let stride = tr.glsl2(u, GLOp::UMax, stride, one)?;
-    let len = tr.res_info(r, 2)?;
-    let count = e(tr.b.u_div(u, None, len, stride))?;
+    let count = tr.res_info(r, 2)?;
+    // The bind block's word: the swizzle, and the elements the view starts before the V#'s range (`FMT_LEAD_SHIFT`).
+    let bind_word = match ir.bind {
+        Some(bind) => Some(tr.sgpr_data(bind + 1)?),
+        None => None,
+    };
     // The index scale (the info block's fourth word: 1, or 0 for a V# of stride 0, whose address has no index term).
     let idx = if acc.idxen {
         let idx = tr.vreg(ins.buf_vaddr() as u32)?;
@@ -1853,6 +1952,14 @@ fn texel_access(tr: &mut T, ins: &Inst, r: usize, ir: super::ImageRes) -> R<()> 
     let fits = e(tr.b.u_greater_than(b, None, room, off))?;
     let inr = e(tr.b.logical_and(b, None, below, fits))?;
     let at = e(tr.b.i_add(u, None, idx, off))?;
+    let at = match bind_word {
+        Some(w) => {
+            let sh = tr.u(super::FMT_LEAD_SHIFT);
+            let lead = e(tr.b.shift_right_logical(u, None, w, sh))?;
+            e(tr.b.i_add(u, None, at, lead))?
+        }
+        None => at,
+    };
     let z = tr.u(0);
     let coord = e(tr.b.select(u, None, inr, at, z))?;
     let p = match ir.bind {
@@ -1876,13 +1983,20 @@ fn texel_access(tr: &mut T, ins: &Inst, r: usize, ir: super::ImageRes) -> R<()> 
             NumClass::Sint => tr.i(0),
             _ => tr.u(0),
         };
-        for k in 0..acc.comps as u32 {
-            let c = e(tr.b.composite_extract(comp_ty, None, texel, [k]))?;
+        // (Every component of the texel, out of range 0; the load takes the first `comps`, selected by the V#'s DST_SEL when it has one.)
+        let zero_u = tr.u(0);
+        let mut bits = [zero_u; 4];
+        for (k, slot) in bits.iter_mut().enumerate() {
+            let c = e(tr.b.composite_extract(comp_ty, None, texel, [k as u32]))?;
             let c = e(tr.b.select(comp_ty, None, inr, c, zero))?;
-            let c = tr.to_u(c)?;
-            tr.set_vreg(vd + k, c)?;
+            *slot = tr.to_u(c)?;
         }
-        return Ok(());
+        let one = if ir.class == NumClass::Float { tr.u(1.0f32.to_bits()) } else { tr.u(1) };
+        let swz = match (ir.bind, acc.own_format) {
+            (Some(_), None) => Some(swizzle_of_word(tr, bind_word.unwrap())?),
+            _ => None,
+        };
+        return set_components(tr, vd, &bits, acc.comps as usize, swz, one, Some(inr));
     }
     if !ir.storage {
         return Err("a texel store through a sampled view".into());

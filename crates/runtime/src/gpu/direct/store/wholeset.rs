@@ -451,6 +451,8 @@ pub(super) struct Facts {
     /// the vertex or instance id as it started, or it stores): a texel buffer element, which the draw takes only for a V# whose stride
     /// is its element's.
     pub fmt_index_other: bool,
+    /// The vertex input Locations of the stage's attributes (`fmtplan::AttrFetch::span`: three for a fetch of no class the code says).
+    pub fmt_locations: u32,
     /// For the dry run: what leaves each vertex attribute fetch of the stage without a class (`fmtplan::unknown_why`), one name per fetch.
     pub fmt_unknown: Vec<&'static str>,
 }
@@ -468,7 +470,10 @@ pub(super) fn facts_of(code: &[u32], user_sgprs: u16, user_base: u16) -> Facts {
     if formats != 0 {
         match rdna::translate::fmtplan::format_plan(&insts, &plan, user_base == 8) {
             Err(why) => f.fmt_refusal = Some(why),
-            Ok(p) => f.fmt_index_other = user_base == 8 && !p.texels.is_empty(),
+            Ok(p) => {
+                f.fmt_index_other = user_base == 8 && !p.texels.is_empty();
+                f.fmt_locations = p.attrs.iter().map(rdna::translate::fmtplan::AttrFetch::span).sum();
+            }
         }
         if user_base == 8 {
             use rdna::translate::export_class as ec;

@@ -35,9 +35,6 @@ pub mod refusal {
     pub const LDS_TFE: &str = "buffer_format_lds_tfe_unsupported";
     /// A 16-bit-data formatted access (`buffer_load_format_d16_*`): the data layout of D16 is not translated.
     pub const D16: &str = "buffer_format_d16_unsupported";
-    /// A vertex attribute fetch whose value the code uses as no one class or as two (`unknown_why`): a float input, and the draw
-    /// names a V# of another class `vertex_attr_class_mismatch`.
-    pub const ATTR_CLASS_UNKNOWN: &str = "vertex_attr_class_unknown";
     /// A texel buffer access with a VGPR byte offset, an SGPR byte offset or a stored-through resource whose accesses cannot be
     /// proven whole elements.
     pub const TEXEL_OFFSET_NOT_ELEMENT: &str = "texel_offset_not_element";
@@ -139,15 +136,26 @@ pub struct AttrFetch {
     pub res: usize,
     /// The vertex input Location, in program order of the attribute loads.
     pub location: u32,
+    /// The class the code uses the value as, or `NumClass::Any` for none (`span`).
     pub class: NumClass,
     /// Components the instruction takes (1 to 4).
     pub comps: u8,
     /// The index is the instance id (instance rate), else the vertex id.
     pub instance: bool,
+    /// The index is the id plus this user SGPR (`export_class::Access::base`): the stage's user data word is the element the first
+    /// vertex or instance reads (a base the game adds itself); the draw starts the binding that many records on.
+    pub base: Option<u16>,
     /// The instruction's byte offset: the attribute's offset in the binding.
     pub offset: u32,
     /// MTBUF: the instruction's own unified format.
     pub own_format: Option<u16>,
+}
+
+impl AttrFetch {
+    /// The Locations the access takes: one, or (`NumClass::Any`) one of each class, float, sint, uint in that order (`NumClass::code`).
+    pub fn span(&self) -> u32 {
+        if self.class == NumClass::Any { 3 } else { 1 }
+    }
 }
 
 /// One texel buffer access.
@@ -212,7 +220,8 @@ fn access_class(a: &Access) -> Option<NumClass> {
     class_of(a.class).or_else(|| a.own_format.and_then(format_class).and_then(class_of))
 }
 
-/// An attribute-form load: an index that is the vertex or instance id as it started, no byte offset in a register.
+/// An attribute-form load: an index that is the vertex or instance id as it started (or plus a user SGPR the program did not write), no
+/// byte offset in a register.
 fn attribute_like(a: &Access) -> bool {
     !a.store && a.idxen && !a.offen && a.soffset == 128 && (a.index == IX_VERTEX || a.index == IX_INSTANCE)
 }
@@ -259,12 +268,14 @@ fn decide(accesses: &[Access], formatted: &[usize], res_of: &dyn Fn(u32) -> Opti
         if !attr.is_empty() {
             out.forms.push((i, Form::Attribute));
             for a in attr {
-                // A value the code uses as no one class (or as two: only moved on, to an export) is declared a float input, and the draw
-                // gives it only a V# whose format's values are floats (UNORM, SNORM, SCALED, FLOAT); an integer V# is the named refusal
-                // `vertex_attr_class_mismatch`, never a conversion (integer data is not read as the float format of the same bits: Vulkan
-                // does not say a float vertex attribute keeps every NaN or denormal bit pattern).
-                let class = access_class(a).unwrap_or(NumClass::Float);
-                out.attrs.push(AttrFetch { pc: a.pc, res: i, location: 0, class, comps: a.comps, instance: a.index == IX_INSTANCE, offset: a.offset, own_format: a.own_format });
+                // A value the code uses as no one class (or as two: only moved on, to an export) is `NumClass::Any`: the shader has an input
+                // of each class on consecutive Locations (`AttrFetch::span`) and reads the one of the V#'s own format's class (a word of
+                // the resource's bind block says which); the draw gives the unit's attribute that Location and the V#'s format, and the
+                // other Locations a one-component attribute of their own class's (`vtxin`). The bits are the unit's, never a conversion of
+                // them (integer data is not read as the float format of the same bits: Vulkan does not say a float vertex attribute keeps
+                // every NaN or denormal bit pattern).
+                let class = access_class(a).unwrap_or(NumClass::Any);
+                out.attrs.push(AttrFetch { pc: a.pc, res: i, location: 0, class, comps: a.comps, instance: a.index == IX_INSTANCE, base: a.base, offset: a.offset, own_format: a.own_format });
             }
         }
         if !texel.is_empty() {
@@ -282,8 +293,10 @@ fn decide(accesses: &[Access], formatted: &[usize], res_of: &dyn Fn(u32) -> Opti
         }
     }
     out.attrs.sort_by_key(|a| a.pc);
-    for (n, a) in out.attrs.iter_mut().enumerate() {
-        a.location = n as u32;
+    let mut at = 0;
+    for a in out.attrs.iter_mut() {
+        a.location = at;
+        at += a.span();
     }
     out.texels.sort_by_key(|t| t.pc);
     out.unpacked.sort_by_key(|u| u.pc);
@@ -305,7 +318,7 @@ mod tests {
     use export_class::{IX_OTHER, I};
 
     fn access(pc: u32, class: u8, index: u8) -> Access {
-        Access { pc, store: false, own_format: None, d16: false, comps: 4, idxen: true, offen: false, offset: 0, soffset: 128, lds: false, tfe: false, srsrc: 0, index, class }
+        Access { pc, store: false, own_format: None, d16: false, comps: 4, idxen: true, offen: false, offset: 0, soffset: 128, lds: false, tfe: false, srsrc: 0, index, base: None, class }
     }
 
     fn plan_of(accesses: &[Access], vertex: bool) -> Result<FormatPlan, &'static str> {
@@ -346,9 +359,10 @@ mod tests {
 
     #[test]
     fn a_vertex_attribute_class_the_code_does_not_name_is_refused_and_a_texel_buffers_is_the_v_sharps() {
-        // A vertex attribute the code types as no one class (or as two) is a float input (the draw refuses an integer V# by name).
+        // A vertex attribute the code types as no one class (or as two) takes an input of each class, on three Locations.
         for class in [ALL, I] {
-            assert_eq!(plan_of(&[access(2, class, IX_VERTEX)], true).unwrap().attrs[0].class, NumClass::Float);
+            let p = plan_of(&[access(2, class, IX_VERTEX), access(6, F, IX_VERTEX)], true).unwrap();
+            assert_eq!(p.attrs.iter().map(|a| (a.class, a.location, a.span())).collect::<Vec<_>>(), vec![(NumClass::Any, 0, 3), (NumClass::Float, 3, 1)]);
         }
         // A texel buffer's unknown class is the V#'s own (`NumClass::Any`).
         assert_eq!(plan_of(&[access(2, ALL, IX_OTHER)], true).unwrap().texel_of(0), Some((NumClass::Any, false)));

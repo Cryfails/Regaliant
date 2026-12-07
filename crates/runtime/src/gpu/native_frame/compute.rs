@@ -1183,7 +1183,7 @@ pub(super) struct Placed {
 enum Bound {
     /// `texel`: a formatted buffer read or written through a texel buffer view of the bindless table (its Vulkan format and the
     /// view's range in bytes); it has no descriptor and no address entry.
-    Buffer { res: usize, binding: u32, placed: Placed, stride: u32, limit: u32, written: bool, texel: Option<(vk::Format, u64, Option<u32>)> },
+    Buffer { res: usize, binding: u32, placed: Placed, stride: u32, limit: u32, count: u32, back: u64, written: bool, texel: Option<(vk::Format, u64, u32)> },
     Image { res: usize, binding: u32, surface: Surface, written: bool, words: [u32; 8] },
     /// A storage image bound one view per level from the T#'s base: the view of each level (the last repeats past the T#'s
     /// last level) and the levels, counted from the base, the program's stores are proven to write.
@@ -2021,6 +2021,7 @@ impl SeamCompute {
                     }
                     let mut texel_binding = None;
                     let mut texel_words = None;
+                    let mut texel_back = 0u64;
                     let texel = match (&analysed.fmt, vsharp, res.formatted) {
                         (_, _, false) => None,
                         (Err(n), _, true) => return Err(Why::at(n, base)),
@@ -2033,16 +2034,23 @@ impl SeamCompute {
                             let gpu = &*self.gpu;
                             let (format, range, view_class, info) = super::fmtbuf::texel_view(&limits, &|fm, ft| gpu.buffer_format_supports(fm, ft), &v, &mine, class, storage, stride, placed.range.len, buf.offset).map_err(|n| Why::at(n, base))?;
                             // (The info block's stride and index limit words, as the shader's texel access reads them.)
-                            texel_words = Some((info.stride, info.index_scale));
+                            texel_words = Some((info.stride, info.index_scale, info.count));
+                            texel_back = info.back;
                             // The array of the view's class (a class the code says is the stored translation's only one); a class the code does
                             // not say is picked in the shader by the word the dispatch writes in the resource's bind block.
                             texel_binding = slots.res.iter().filter(|s| s.res as usize == i).map(|s| s.binding).find(|&b| super::bindless::array_dim_class(b).is_some_and(|(_, k)| k == view_class.code()));
-                            Some((format, range, (class == NumClass::Any).then(|| view_class.code())))
+                            Some((format, range, super::fmtbuf::bind_word((class == NumClass::Any).then(|| view_class.code()), info.swizzle, info.lead)))
                         }
                         (Ok(_), _, true) => None,
                     };
-                    let (stride, limit) = texel_words.unwrap_or((stride, limit));
-                    bound.push(Bound::Buffer { res: i, binding: texel_binding.unwrap_or(slot.binding), placed, stride, limit, written: res.written, texel });
+                    let (stride, limit, count) = texel_words.unwrap_or((stride, limit, placed.range.len.min(u32::MAX as u64) as u32));
+                    // A texel buffer's info block: the element's size, the count of elements, the index scale (`fmtbuf::TexelInfo`).
+                    if texel_words.is_some() {
+                        block[info + 1] = stride;
+                        block[info + 2] = count;
+                        block[info + 3] = limit;
+                    }
+                    bound.push(Bound::Buffer { res: i, binding: texel_binding.unwrap_or(slot.binding), placed, stride, limit, count, back: texel_back, written: res.written, texel });
                 }
                 ResKind::Image => {
                     let t = Tsharp::decode(&w);
@@ -2273,17 +2281,15 @@ impl SeamCompute {
                             }
                         }
                     }
-                    Bound::Buffer { res, binding, placed, texel: Some((format, range, class_word)), .. } => {
+                    Bound::Buffer { res, binding, placed, back, texel: Some((format, range, class_word)), .. } => {
                         // A texel buffer view: the view of the V#'s range in the table (a request of a view already made is no descriptor write).
                         let buf = placed.buf.ok_or(Why::new(super::bindless::BINDING_DIFFERS))?;
-                        let slot = self.gpu.slot_texel(buf.buffer, buf.offset, *range, *format, *binding).map_err(Why::new)?;
+                        let slot = self.gpu.slot_texel(buf.buffer, buf.offset - *back, *range, *format, *binding).map_err(Why::new)?;
                         if slot.binding != *binding {
                             return Err(Why::new(super::bindless::BINDING_DIFFERS));
                         }
                         block[bind_at + tr::BIND_INFO_DWORDS as usize * res] = slot.index;
-                        if let Some(c) = class_word {
-                            block[bind_at + tr::BIND_INFO_DWORDS as usize * res + 1] = *c;
-                        }
+                        block[bind_at + tr::BIND_INFO_DWORDS as usize * res + 1] = *class_word;
                     }
                     Bound::Buffer { .. } | Bound::Mips { .. } => {}
                 }

@@ -196,11 +196,15 @@ pub(super) fn run_dry(game: &Path, existing: Option<&Path>, device: DeviceFacts)
             *unknown.entry(why).or_default() += 1;
         }
     }
-    println!("A7 WHOLE_AXIS vertex_attr_class_unknown (float input, integer V# refused at the draw): stages={unknown_stages} of {typed_vs_all} fetches_without_a_class_by_cause=[{}]", unknown.iter().map(|(k, n)| format!("{k}={n}")).collect::<Vec<_>>().join(","));
+    println!("A7 WHOLE_AXIS vertex_attr_class_unknown (an input of each class on three Locations, no refusal): stages={unknown_stages} of {typed_vs_all} fetches_without_a_class_by_cause=[{}]", unknown.iter().map(|(k, n)| format!("{k}={n}")).collect::<Vec<_>>().join(","));
+    {
+        let most = vs.iter().map(|e| e.facts.fmt_locations).max().unwrap_or(0);
+        println!("A7 WHOLE_AXIS vertex_input_locations: max={most} over16={} over32={} (the device's maxVertexInputAttributes; an input of each class on three Locations for a fetch the code gives no class)", vs.iter().filter(|e| e.facts.fmt_locations > 16).count(), vs.iter().filter(|e| e.facts.fmt_locations > 32).count());
+    }
     let typed_vs = vs.iter().filter(|e| !e.facts.formatted.is_empty()).count();
     let typed_ps = ps.iter().filter(|e| !e.facts.formatted.is_empty()).count();
     println!("A7 WHOLE_AXIS typed_buffers (read at run time): vertex_stages={typed_vs} pixel_stages={typed_ps}");
-    println!("A7 WHOLE_AXIS vertex_fetch_index_not_attribute: vertex_stages_with_a_formatted_access_that_is_not_an_attribute={} of {typed_vs} (a texel buffer element when its V#'s stride is its element's, else texel_stride_not_element at the draw)", vs.iter().filter(|e| e.facts.fmt_index_other).count());
+    println!("A7 WHOLE_AXIS vertex_fetch_index_not_attribute: vertex_stages_with_a_formatted_access_that_is_not_an_attribute={} of {typed_vs} (no refusal: the program computes the index, vertex pulling, so the access is a texel buffer element; an id or instance id plus a user word is an attribute with a start; the draw names a stride or offset no texel buffer takes)", vs.iter().filter(|e| e.facts.fmt_index_other).count());
     // The compute programs: one record each (the wave size from the object's own dispatch modifier, the resources by the same one
     // form as the graphics stages).
     {

@@ -529,6 +529,17 @@ pub(crate) fn compare_view_type(ty: u32) -> bool {
 /// stage's header names (the SGPR the stage would read), so that word is the first instance: the stage's SGPR then holds that
 /// word and its instance index (`InstanceIndex - BaseInstance`) counts from 0, as the plain form's did. Indirect draws take it
 /// from their records. Per draw: one read of a word of the stage's data.
+/// The first instance the draw passes where the CPU knows it: a direct draw's (`first_instance_of`), 0 for an indirect draw of a stage that
+/// reads no start instance (its records' start instance is 0 or the draw is refused), None for an indirect draw of a stage that does read
+/// one (the records, which a shader may have written, name it: Vulkan's instance-rate vertex fetch starts at it).
+fn first_instance_known(issue: &Issue, pair: &StagePair) -> Option<u32> {
+    match (issue, pair.instance) {
+        (Issue::Indirect { .. }, Instance::NoSlot) => Some(0),
+        (Issue::Indirect { .. }, _) => None,
+        _ => Some(first_instance_of(issue, pair)),
+    }
+}
+
 fn first_instance_of(issue: &Issue, pair: &StagePair) -> u32 {
     match (issue, pair.instance) {
         (Issue::Auto(_) | Issue::Indexed { .. }, Instance::Slot(slot)) => pair.vertex.sgpr_data.get(usize::from(slot)).copied().unwrap_or(0),
@@ -1595,7 +1606,8 @@ fn texel_index(
     // The array of the view's class (a class the code says is the stored translation's only one).
     let binding = bindless_binding_of(&program.bindless_slots, stage, res, Some(view_class.code())).ok_or(refusal::STORE_BINDINGS_DIFFER)?;
     let mut table = super::bindless::table().map_err(|_| super::bindless::UNAVAILABLE)?;
-    let slot = table.texel(placed.buffer, placed.offset, range, format, binding)?;
+    // (The view starts `info.back` bytes before the V#'s range when its offset is not one a view may have: `fmtbuf::view_lead`.)
+    let slot = table.texel(placed.buffer, placed.offset - info.back, range, format, binding)?;
     // (A class the code does not say: the translation picks its variable by this word of the bind block.)
     Ok((slot.index, (class == tr::NumClass::Any).then(|| view_class.code()), info))
 }
@@ -3070,13 +3082,41 @@ impl DrawLane {
                             let limits = self.dev.fmt_limits();
                             let (index, class_word, info) = texel_index(program, stage, io, res, r.len, stride, *placed, &limits, &|f, features| self.dev.buffer_format_supports(f, features))?;
                             let ri = io.res_info + tr::RES_INFO_DWORDS as usize * res;
-                            let len = r.len.min(u64::from(u32::MAX)) as u32;
-                            // (A texel buffer's info block: the element size as the stride, the index scale where the index limit is.)
-                            let _ = limit;
-                            data.get_mut(ri..ri + 4).ok_or(refusal::BINDING_MISMATCH)?.copy_from_slice(&[0, info.stride, len, info.index_scale]);
+                            // (A texel buffer's info block: the element size, the count of elements, the index scale: `fmtbuf::TexelInfo`.)
+                            let _ = (limit, r);
+                            data.get_mut(ri..ri + 4).ok_or(refusal::BINDING_MISMATCH)?.copy_from_slice(&[0, info.stride, info.count, info.index_scale]);
                             *data.get_mut(bind_at + tr::BIND_INFO_DWORDS as usize * res).ok_or(refusal::BINDING_MISMATCH)? = index;
-                            if let Some(c) = class_word {
-                                *data.get_mut(bind_at + tr::BIND_INFO_DWORDS as usize * res + 1).ok_or(refusal::BINDING_MISMATCH)? = c;
+                            // A V# with vertex fetches and texel accesses has one swizzle word: the two must agree (one word, not two).
+                            let mut class_word = class_word;
+                            if io.fmt.has_form(res, Form::Attribute) {
+                                let Some(Resolved::Buffer(v)) = io.resources.get(res) else { return Err(refusal::BINDING_MISMATCH) };
+                                let attrs: Vec<_> = io.fmt.attrs.iter().filter(|a| a.res == res).collect();
+                                let (swizzle, _, attr_class) = super::fmtbuf::attribute_swizzle(v, &attrs)?;
+                                if swizzle != info.swizzle {
+                                    return Err(super::fmtbuf::refusal::SWIZZLE_UNSUPPORTED);
+                                }
+                                // (Both read the class of the V#'s own format from the one word.)
+                                class_word = class_word.or(attr_class);
+                            }
+                            // (The class of a view the code gave none, and the swizzle word the loads apply: `fmtbuf::bind_word`.)
+                            *data.get_mut(bind_at + tr::BIND_INFO_DWORDS as usize * res + 1).ok_or(refusal::BINDING_MISMATCH)? = super::fmtbuf::bind_word(class_word, info.swizzle, info.lead);
+                        } else if io.fmt.has_form(res, Form::Attribute) {
+                            // A vertex attribute: the V#'s DST_SEL, for the loads that take it, in the bind block (a program with no bind
+                            // block has no word for it: a swizzle is the named refusal there).
+                            let Some(Resolved::Buffer(v)) = io.resources.get(res) else { return Err(refusal::BINDING_MISMATCH) };
+                            let mine: Vec<_> = io.fmt.attrs.iter().filter(|a| a.res == res).collect();
+                            let (swizzle, _, class_word) = super::fmtbuf::attribute_swizzle(v, &mine)?;
+                            if swizzle != 0 || class_word.is_some() {
+                                if !program.bindless {
+                                    // (No word to choose by: the float input only, an integer V# is the named mismatch.)
+                                    if swizzle != 0 {
+                                        return Err(super::fmtbuf::refusal::SWIZZLE_UNSUPPORTED);
+                                    }
+                                    if class_word != Some(0) {
+                                        return Err(super::fmtbuf::refusal::VERTEX_ATTR_CLASS_MISMATCH);
+                                    }
+                                }
+                                *data.get_mut(bind_at + tr::BIND_INFO_DWORDS as usize * res + 1).ok_or(refusal::BINDING_MISMATCH)? = super::fmtbuf::bind_word(class_word, swizzle, 0);
                             }
                         }
                     }
@@ -3324,7 +3364,7 @@ impl DrawLane {
         // The vertex input: the vertex stage's attribute loads (`vtxin`), set when it or its buffers differ from what the command
         // buffer holds (a command buffer's first draw has the empty input `set_state` gave it).
         {
-            let first = first_instance_of(issue, pair);
+            let first = first_instance_known(issue, pair);
             let group = self.group.as_ref().expect("a group is open");
             let limits = self.dev.fmt_limits();
             let input = super::vtxin::of_stage(

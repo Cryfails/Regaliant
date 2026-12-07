@@ -722,15 +722,25 @@ pub fn provoking_last(mode: u32) -> bool {
     mode & (1 << 19) != 0
 }
 
-/// A point has a size Vulkan takes from the vertex shader's PointSize output (the Vulkan specification: a point's size is
-/// undefined when no pre-rasterization stage writes it); the translated stages write none, so a draw that rasterizes points
-/// (the point list topology, or the point polygon mode) is refused by name.
-pub fn points(topology: vk::PrimitiveTopology, polygon: vk::PolygonMode) -> Result<(), &'static str> {
-    if topology == vk::PrimitiveTopology::POINT_LIST || polygon == vk::PolygonMode::POINT {
-        Err(refusal::POINT_SIZE)
-    } else {
-        Ok(())
+/// A point's size. Vulkan takes it from the vertex shader's PointSize output and uses 1.0 when no stage writes it (the Vulkan
+/// specification, Built-in Variables, PointSize: "If PointSize is not written, a default value of 1.0 is used"); the translated
+/// stages write none. The console's point is the vertex stage's size when PA_CL_VS_OUT_CNTL.USE_VTX_POINT_SIZE (bit 16) is set, and
+/// else PA_SU_POINT_SIZE (HEIGHT bits 0..15 and WIDTH bits 16..31, in 12.4 fixed point of the half size), in both cases clamped
+/// to PA_SU_POINT_MINMAX (MIN_SIZE bits 0..15, MAX_SIZE bits 16..31, the same unit). radeonsi writes a size of one pixel as 8 in
+/// both fields of the size register and in both limits (`si_state.c`, the point size words: `HEIGHT = WIDTH = size * 8`, the
+/// limits `si_pack_float_12p4(size / 2)` and, without a per-vertex size, the min and the max both that size). So a point list
+/// whose vertex stage does not write the size, with both fields 8 and 8 inside the limits, is a point of one pixel: Vulkan's
+/// default. Any other point size, and the point polygon mode (the hardware's size for it is not one cited source), is refused
+/// by name.
+pub fn points(topology: vk::PrimitiveTopology, polygon: vk::PolygonMode, vs_out: u32, size: u32, minmax: u32) -> Result<(), &'static str> {
+    if polygon == vk::PolygonMode::POINT {
+        return Err(refusal::POINT_SIZE);
     }
+    if topology != vk::PrimitiveTopology::POINT_LIST {
+        return Ok(());
+    }
+    let one_pixel = vs_out & (1 << 16) == 0 && size & 0xFFFF == 8 && size >> 16 == 8 && (minmax & 0xFFFF) <= 8 && (minmax >> 16) >= 8;
+    if one_pixel { Ok(()) } else { Err(refusal::POINT_SIZE) }
 }
 
 /// DB_SHADER_CONTROL bits the translated pixel stage does not honour: COVERAGE_TO_MASK_ENABLE (bit 7) and MASK_EXPORT_ENABLE
@@ -1125,9 +1135,17 @@ mod tests {
         assert_eq!(ok(0, 0, 1 << 27, 0, 0xFFFF, false), Ok(()));
         assert_eq!(ok(0, 0, 1 << 27, 0, 0xFFFF, true), Err(refusal::VS_OUT_LINE_WIDTH));
         assert_eq!(ok(0, 0, 0x1240000 & !(1 << 18), 0, 0xFFFF, false), Ok(()));
-        assert_eq!(points(vk::PrimitiveTopology::POINT_LIST, vk::PolygonMode::FILL), Err(refusal::POINT_SIZE));
-        assert_eq!(points(vk::PrimitiveTopology::TRIANGLE_LIST, vk::PolygonMode::POINT), Err(refusal::POINT_SIZE));
-        assert_eq!(points(vk::PrimitiveTopology::TRIANGLE_LIST, vk::PolygonMode::LINE), Ok(()));
+        let (p, l) = (vk::PrimitiveTopology::POINT_LIST, vk::PolygonMode::FILL);
+        let unit = (8 | (8 << 16), 8 | (8 << 16));
+        assert_eq!(points(p, l, 0, 0, 0), Err(refusal::POINT_SIZE), "size 0");
+        assert_eq!(points(p, l, 0, unit.0, unit.1), Ok(()), "one pixel, limits 8..8: Vulkan's default size");
+        assert_eq!(points(p, l, 0, unit.0, 4 | (16 << 16)), Ok(()), "inside wider limits");
+        assert_eq!(points(p, l, 0, unit.0, 9 | (16 << 16)), Err(refusal::POINT_SIZE), "the limit raises it");
+        assert_eq!(points(p, l, 0, unit.0, 2 | (7 << 16)), Err(refusal::POINT_SIZE), "the limit lowers it");
+        assert_eq!(points(p, l, 0, 16 | (16 << 16), unit.1), Err(refusal::POINT_SIZE), "two pixels");
+        assert_eq!(points(p, l, 1 << 16, unit.0, unit.1), Err(refusal::POINT_SIZE), "the vertex stage's size");
+        assert_eq!(points(vk::PrimitiveTopology::TRIANGLE_LIST, vk::PolygonMode::POINT, 0, 8 | (8 << 16), 8 | (8 << 16)), Err(refusal::POINT_SIZE));
+        assert_eq!(points(vk::PrimitiveTopology::TRIANGLE_LIST, vk::PolygonMode::LINE, 0, 0, 0), Ok(()));
         assert_eq!(shader_control(0x1410), Ok(()));
         assert_eq!(shader_control(0x80), Err(refusal::PS_MASK_EXPORT));
         assert_eq!(shader_control(0x100), Err(refusal::PS_MASK_EXPORT));

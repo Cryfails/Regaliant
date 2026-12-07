@@ -251,13 +251,15 @@ impl World {
     /// Runs `f` with the seam's context and the two consumers.
     pub fn with_ctx<R>(&mut self, f: impl FnOnce(&mut Ctx<'_>, &mut dyn DrawConsumer, &mut dyn DispatchConsumer) -> R) -> R {
         let World { images, shaders, draw, dispatch, rec, holes, arena, unrun, .. } = self;
-        let (unknown, noted) = (unrun.unknown, unrun.log.len());
+        let (unknown, ranged, noted) = (unrun.unknown, unrun.ranged, unrun.log.len());
         let (ring, notes) = (rec.ring().address(), rec.ring().notes());
         let mut cx = Ctx::replay(Io { arena: &*arena, rec: &mut *rec as &mut dyn Recorder, holes: &mut *holes as &mut dyn HoleSink }, &mut **images, &**shaders, unrun);
         cx.ring = ring;
         cx.notes = Some(notes);
         let result = f(&mut cx, &mut **draw, &mut **dispatch);
-        if unrun.unknown != unknown {
+        // A command that ran and wrote where only the device knows (`Unrun::device_ranged`) leaves every fill proof void as an
+        // unknown writer does.
+        if unrun.unknown != unknown || unrun.ranged != ranged {
             images.memory_write_unknown();
         } else {
             for &(base, end, _) in &unrun.log[noted..] {
@@ -550,15 +552,15 @@ impl CommandHook for Hook {
         }
         let mut w = self.sh.world();
         w.flush_pending();
-        w.unrun.cmd = at.seq;
-        w.images.set_command(at.seq);
+        w.unrun.cmd = at.cmd();
+        w.images.set_command(at.cmd());
         let v = w.with_ctx(|cx, draw, _| draw.draw(&at, c, cx));
-        let tainted = w.unrun.taint.is_tainted(at.seq);
+        let tainted = w.unrun.taint.is_tainted(at.cmd());
         if tainted && v == Verdict::Done {
             w.tainted_at.push((at, false));
         }
         if w.unrun.run_all && let Verdict::Skip(n) | Verdict::SkipDetail(n, _) = v {
-            let hole = w.holes.0.iter().rev().take(4).find(|h| h.at.is_some_and(|a| a.seq == at.seq)).map_or_else(|| n.to_string(), |h| h.name.clone());
+            let hole = w.holes.0.iter().rev().take(4).find(|h| h.at.is_some_and(|a| a.seq == at.seq && a.queue == at.queue)).map_or_else(|| n.to_string(), |h| h.name.clone());
             w.refused_at.push((at, false, n, hole));
         }
         w.draws.note_taint(v, tainted);
@@ -576,19 +578,19 @@ impl DispatchSink for DispatchAdapter {
         self.sh.baton.progress();
         let mut w = self.sh.world();
         w.flush_pending();
-        w.unrun.cmd = at.seq;
-        w.images.set_command(at.seq);
+        w.unrun.cmd = at.cmd();
+        w.images.set_command(at.cmd());
         let v = w.with_ctx(|cx, draw, dispatch| {
             draw.close(cx);
             // A skipped dispatch notes the ranges it would have written (the consumer's duty, see `Unrun`).
             dispatch.dispatch(at, d, program, regs, cx)
         });
-        let tainted = w.unrun.taint.is_tainted(at.seq);
+        let tainted = w.unrun.taint.is_tainted(at.cmd());
         if tainted && v == Verdict::Done {
             w.tainted_at.push((*at, true));
         }
         if w.unrun.run_all && let Verdict::Skip(n) | Verdict::SkipDetail(n, _) = v {
-            let hole = w.holes.0.iter().rev().take(4).find(|h| h.at.is_some_and(|a| a.seq == at.seq)).map_or_else(|| n.to_string(), |h| h.name.clone());
+            let hole = w.holes.0.iter().rev().take(4).find(|h| h.at.is_some_and(|a| a.seq == at.seq && a.queue == at.queue)).map_or_else(|| n.to_string(), |h| h.name.clone());
             w.refused_at.push((*at, true, n, hole));
         }
         w.dispatches.note_taint(v, tainted);
@@ -597,7 +599,7 @@ impl DispatchSink for DispatchAdapter {
 
     fn skipped(&mut self, at: &At, addr: u64, regs: &Regs, why: &'static str) {
         let mut w = self.sh.world();
-        w.unrun.cmd = at.seq;
+        w.unrun.cmd = at.cmd();
         w.with_ctx(|cx, _, dispatch| dispatch.skipped_before(at, addr, regs, why, cx));
     }
 }

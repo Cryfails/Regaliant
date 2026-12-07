@@ -1249,7 +1249,7 @@ impl NativeStages {
                     compute::TableRead::Device(entries) => {
                         specs.push(ResSpec::Sampler);
                         resources.push(Resolved::ImageTable(Vec::new()));
-                        gpu.push(GpuRes { res: i, kind: Kind::Image, words: entries.into_iter().flatten().collect(), table: true });
+                        gpu.push(GpuRes { res: i, kind: Kind::Image, words: entries.into_iter().flatten().collect(), table: true, written: res.written });
                     }
                 }
                 continue;
@@ -1267,28 +1267,32 @@ impl NativeStages {
             }
             if any_gpu {
                 // A descriptor a shader of the frame wrote is never decoded here: the device resolves it before the draw
-                // (`resolve.rs`), and what the CPU needs of it (its spec) comes from the stored pair (`stages`). A write through
-                // it, or a Global pointer, must be known to the CPU (barriers, ledgers).
-                if res.written || res.kind == ResKind::Global {
-                    return Err(failed(cs_refusal::DESC_GPU_WRITTEN_STORE));
+                // (`resolve.rs`), and what the CPU needs of it (its spec) comes from the stored pair (`stages`). A store through
+                // it runs: the device writes where the descriptor says, the CPU cannot bound it, and the draw is booked as a
+                // device-ranged writer (`Recorder::write_unbounded`). A Global pointer has no resolver job (it is no V# or T#).
+                if res.kind == ResKind::Global {
+                    return Err(failed(cs_refusal::DESC_GPU_GLOBAL_POINTER));
+                }
+                if res.written && res.kind == ResKind::ImageTable {
+                    return Err(failed(cs_refusal::DESC_GPU_WRITTEN_TABLE_STORE));
                 }
                 match res.kind {
                     ResKind::Image => {
                         specs.push(ResSpec::Sampler);
                         resources.push(Resolved::Image(Tsharp::decode(&[0; 8])));
-                        gpu.push(GpuRes { res: i, kind: Kind::Image, words, table: false });
+                        gpu.push(GpuRes { res: i, kind: Kind::Image, words, table: false, written: res.written });
                     }
                     ResKind::Sampler => {
                         specs.push(ResSpec::Sampler);
                         resources.push(Resolved::Sampler([0; 4]));
-                        gpu.push(GpuRes { res: i, kind: Kind::Sampler, words, table: false });
+                        gpu.push(GpuRes { res: i, kind: Kind::Sampler, words, table: false, written: false });
                     }
                     // A buffer a shader wrote the V# of is read by its device address (the dyn_buffers form of the pair): the
                     // device resolves it before the draw, and its spec is the stored pair's (`stages`).
                     ResKind::Buffer => {
                         specs.push(ResSpec::Buffer { format: 0, dst_sel: 0 });
                         resources.push(Resolved::Buffer(Vsharp::decode(&[0; 4])));
-                        gpu.push(GpuRes { res: i, kind: Kind::Buffer, words, table: false });
+                        gpu.push(GpuRes { res: i, kind: Kind::Buffer, words, table: false, written: res.written });
                     }
                     ResKind::ImageTable => unreachable!("an image table is read above"),
                     ResKind::Global => unreachable!("refused above"),

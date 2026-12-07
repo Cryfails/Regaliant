@@ -880,7 +880,7 @@ mod seam_consumer {
         fn bind_table(&mut self, _cb: vk::CommandBuffer, _object: &ComputeObject, _recording: u64) {
             self.0.lock().binds += 1;
         }
-        fn push_fixed(&mut self, _cb: vk::CommandBuffer, _object: &ComputeObject, seq: u32, ring: u64, _sgpr: u64) {
+        fn push_fixed(&mut self, _cb: vk::CommandBuffer, _object: &ComputeObject, seq: u32, _queue: u32, ring: u64, _sgpr: u64) {
             self.0.lock().pushes.push((seq, ring));
         }
         fn address_of(&mut self, buffer: vk::Buffer) -> Result<u64, &'static str> {
@@ -1724,10 +1724,36 @@ mod seam_consumer {
         let mut r = regs_for(MEM + 0x800, TABLE + 0x200);
         r.set(Space::Sh, REG_RSRC2, rsrc2);
         t.ring = 0xA000_0000;
-        // The table's pointer is a global base the analysis cannot bound: the strict dispatch names that first (a global base is
-        // never sized by a guess); where a run-every instrument skips that rule, the table's own extent rule names it.
-        assert_eq!(t.dispatch(&direct_packet([2, 1, 1], 0), p, &r), Verdict::Skip(crate::gpu::native_frame::draw::refusal::BUFFER_UNBOUNDED_GLOBAL));
+        // The table's pointer is a global base the analysis cannot bound. The bindless program reads it by address with the refusal
+        // ring (`translate::unproven_global`), so the base needs no span guessed; the table's own extent rule (a table is never cut
+        // to a guessed count) names the refusal.
+        assert_eq!(t.dispatch(&direct_packet([2, 1, 1], 0), p, &r), Verdict::Skip(refusal::IMAGE_TABLE_EXTENT));
         assert!(t.gpu.lock().resolved.is_empty() && t.gpu.lock().runs.is_empty());
+    }
+
+    /// A global pointer no instruction bounds is read by address in the bindless form: the dispatch binds the arena run behind it
+    /// and the translation names a lane past the run to the refusal ring (`global_out_of_extent`), so the strict dispatch runs where
+    /// it once refused. Without the ring (no address to append to) the old refusal stands: the extent is never guessed.
+    #[test]
+    fn a_global_pointer_with_no_proven_extent_runs_by_address_with_the_ring_and_is_refused_without_it() {
+        // s_load_dwordx4 s[8:11], s[0:1], s2 (a run-time offset: no extent can be proven); s_waitcnt; s_endpgm.
+        let words = vec![0xf408_0200, 0x0400_0000, 0xbf8c_c07f, 0xBF81_0000];
+        let p = hash_of(&words);
+        let insts = rdna::decode_program(&words).unwrap();
+        let plan = rdna::analysis::analyze_opts(&insts, 8, 0, false);
+        assert_eq!(plan.resources.len(), 1);
+        assert!(rdna::translate::unproven_global(&plan.resources[0]));
+        let rsrc2 = (8 << 1) | (1 << 7);
+        let mk = || bindless_rig(&words, p, rsrc2, vec![buffer(0, false)], vec![slot(0, 3, ResSpec::Global)], 1);
+        let mut r = regs_for(MEM + 0x800, TABLE + 0x200);
+        r.set(Space::Sh, REG_RSRC2, rsrc2);
+        let mut t = mk();
+        t.ring = 0xA000_0000;
+        assert_eq!(t.dispatch(&direct_packet([1, 1, 1], 0), p, &r), Verdict::Done, "{:?}", t.holes.0);
+        assert_eq!(t.gpu.lock().pushes.last().map(|x| x.1), Some(0xA000_0000));
+        let mut t = mk();
+        t.ring = 0;
+        assert_eq!(t.dispatch(&direct_packet([1, 1, 1], 0), p, &r), Verdict::Skip(crate::gpu::native_frame::draw::refusal::BUFFER_UNBOUNDED_GLOBAL));
     }
 
     #[test]

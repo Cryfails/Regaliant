@@ -279,6 +279,10 @@ pub struct StageIo {
     pub compare_pairs: Vec<(usize, usize)>,
     /// A write of the stage's code that no descriptor bounds (`rdna::analysis::unbounded_store`), by name.
     pub unbounded_store: Option<&'static str>,
+    /// A global pointer of the stage has no extent the analysis proves, and the translation reads and writes it by address with
+    /// the refusal ring told of every lane outside the extent the CPU binds (`rdna::translate::unproven_global`): the span need
+    /// not be guessed, the run reports what the arena did not hold.
+    pub ring_global: bool,
     /// The image resources whose class the shader of a class-agnostic form reads from their info block's dword
     /// `tr::IMAGE_CLASS_INFO` (`rdna::translate::class_agnostic_images`), ascending. Written for every draw that binds the
     /// image, whatever form the program is in (a form with a concrete class never reads it).
@@ -336,6 +340,7 @@ impl StageIo {
             image_uses: Vec::new(),
             compare_pairs: Vec::new(),
             unbounded_store: None,
+            ring_global: false,
             class_agnostic: std::sync::Arc::from([]),
             clip_info: None,
             mrt_split: 0,
@@ -392,6 +397,7 @@ impl StageIo {
             image_uses: super::images::image_uses(insts, &tr.plan),
             compare_pairs,
             unbounded_store: rdna::analysis::unbounded_store(insts),
+            ring_global: tr.spec.bindless && tr.spec.addresses && tr.plan.resources.iter().any(rdna::translate::unproven_global),
             class_agnostic: tr.class_agnostic(insts),
             clip_info: tr.spec.clip_planes.then(|| tr::clip_info_offset(&tr.plan, tr.spec.bindless) as usize),
             mrt_split: (0..8u8).filter(|&n| tr::mrt_multi(&tr.spec.mrt[n as usize]) && tr.out.mrt_mask >> n & 1 != 0).fold(0, |m, n| m | 1 << n),
@@ -682,8 +688,8 @@ pub trait DrawDevice {
     }
     /// A bindless program's fixed push range (`bindless::PUSH_RANGE`): the two stages' SGPR bases, the draw's sequence number
     /// and the GPU refusal ring's address. The default is `push_sgpr_bases`.
-    fn push_bindless_constants(&mut self, cb: vk::CommandBuffer, layout: vk::PipelineLayout, bases: [u32; 2], seq: u32, ring: u64, sgpr: [u64; 2]) {
-        let _ = (seq, ring, sgpr);
+    fn push_bindless_constants(&mut self, cb: vk::CommandBuffer, layout: vk::PipelineLayout, bases: [u32; 2], seq: u32, queue: u32, ring: u64, sgpr: [u64; 2]) {
+        let _ = (seq, queue, ring, sgpr);
         self.push_sgpr_bases(cb, layout, bases);
     }
     fn draw(&mut self, cb: vk::CommandBuffer, vertices: u32, instances: u32);
@@ -997,11 +1003,12 @@ impl DrawDevice for VkDraw {
         push_set(cb, layout, tr::PUSH_SET, writes);
     }
 
-    fn push_bindless_constants(&mut self, cb: vk::CommandBuffer, layout: vk::PipelineLayout, bases: [u32; 2], seq: u32, ring: u64, sgpr: [u64; 2]) {
+    fn push_bindless_constants(&mut self, cb: vk::CommandBuffer, layout: vk::PipelineLayout, bases: [u32; 2], seq: u32, queue: u32, ring: u64, sgpr: [u64; 2]) {
         let mut bytes = [0u8; super::bindless::PUSH_BYTES as usize];
         bytes[..4].copy_from_slice(&bases[0].to_le_bytes());
         bytes[4..8].copy_from_slice(&bases[1].to_le_bytes());
         bytes[8..12].copy_from_slice(&seq.to_le_bytes());
+        bytes[12..16].copy_from_slice(&queue.to_le_bytes());
         bytes[16..24].copy_from_slice(&ring.to_le_bytes());
         bytes[24..32].copy_from_slice(&sgpr[0].to_le_bytes());
         bytes[32..40].copy_from_slice(&sgpr[1].to_le_bytes());
@@ -1282,10 +1289,10 @@ impl StageIo {
         Ok(out)
     }
 
-    /// `items` without the images and samplers the device resolves (`gpu_res`): the CPU has no resource to bind for them.
+    /// `items` without the images (sampled or stored) and samplers the device resolves (`gpu_res`): the CPU has no resource to bind for them.
     pub fn cpu_items(&self, mut items: Vec<Item>) -> Vec<Item> {
         if !self.gpu_res.is_empty() {
-            items.retain(|i| !matches!(*i, Item::Image { res, .. } | Item::Sampler { res, .. } | Item::Address { res } if self.gpu_res.iter().any(|g| g.res == res)));
+            items.retain(|i| !matches!(*i, Item::Image { res, .. } | Item::StorageImage { res, .. } | Item::Sampler { res, .. } | Item::Address { res } if self.gpu_res.iter().any(|g| g.res == res)));
         }
         items
     }
@@ -1965,6 +1972,11 @@ fn note_stage_writes(io: &StageIo, cx: &mut Ctx<'_>, unknown: &mut Option<&'stat
         if !*w {
             continue;
         }
+        // A resource the device resolves (`gpu_res`) was written where only the device knows: the draw is a device-ranged writer.
+        if io.gpu_res.iter().any(|g| g.res == res) {
+            unknown.get_or_insert(super::compute::refusal::DESC_GPU_WRITTEN_STORE);
+            continue;
+        }
         match io.resources.get(res) {
             Some(Resolved::Buffer(v)) => match v.isa_bytes() {
                 Some(0) => {}
@@ -2505,12 +2517,16 @@ impl DrawLane {
         if run_all {
             // Test-only stand-in: bind an unknown extent to the end of its arena run.
             let _ = cx.images.take_stand_ins();
-            global_extent_stand_in(&mut made, cx);
         }
+        global_extent_stand_in(&mut made, cx, run_all);
         let pair: &StagePair = prepared.insert(made);
         for io in [Some(&pair.vertex), pair.pixel.as_ref()].into_iter().flatten() {
             for b in &io.bindings {
                 if let BindingKind::StorageImage(res) = b.kind {
+                    // (A storage image a shader wrote is the device's: its T# words here are not the draw's.)
+                    if io.gpu_res.iter().any(|g| g.res == res) {
+                        continue;
+                    }
                     if let Ok(t) = io.storage_texture(res) {
                         self.stored.push(Tsharp::decode(&t).base);
                     }
@@ -2666,7 +2682,9 @@ impl DrawLane {
         // bit 12) asked; the draw's own bit must be that. Without the early tests the order is proven only when the
         // tests cannot reject a fragment (DB_DEPTH_CONTROL bit 0 stencil, bit 1 depth test, bit 3 depth bounds, bits 4 to
         // 6 ZFUNC where 7 is always).
-        if p_items.iter().any(|i| matches!(i, Item::StorageImage { .. })) {
+        // A storage image whose T# a shader wrote is no item here (the device resolves it): it is the same store.
+        let stores_gpu_image = |io: &StageIo| io.gpu_res.iter().any(|g| g.written && g.kind == resolve::Kind::Image && !g.table);
+        if p_items.iter().any(|i| matches!(i, Item::StorageImage { .. })) || pair.pixel.as_ref().is_some_and(stores_gpu_image) {
             let early = targets::ctx(regs, 0x2880C) & (1 << 12) != 0;
             if early != program.ps_early_tests {
                 return Err(refusal::PS_EARLY_TESTS_DIFFER);
@@ -2680,7 +2698,7 @@ impl DrawLane {
                 return Err(refusal::PS_STORE_TEST_ORDER);
             }
         }
-        if v_items.iter().any(|i| matches!(i, Item::StorageImage { .. })) {
+        if v_items.iter().any(|i| matches!(i, Item::StorageImage { .. })) || stores_gpu_image(&pair.vertex) {
             return Err(refusal::STORAGE_IMAGE_VERTEX);
         }
         // What the draw reads and writes, resolved to keys now (nothing recorded yet).
@@ -2990,7 +3008,11 @@ impl DrawLane {
                     }
                     resolve::Kind::Image | resolve::Kind::Sampler => {
                         let expect = program.bindless_slots.iter().find(|(s, r, _)| *s == stage && *r as usize == g.res).map(|b| b.2).ok_or(refusal::STORE_BINDINGS_DIFFER)?;
-                        if g.kind == resolve::Kind::Image { Job::image(g.words.clone(), out, expect) } else { Job::sampler(g.words.clone(), out, expect) }
+                        match (g.kind, g.written) {
+                            (resolve::Kind::Image, true) => Job::storage_image(g.words.clone(), out, expect),
+                            (resolve::Kind::Image, false) => Job::image(g.words.clone(), out, expect),
+                            _ => Job::sampler(g.words.clone(), out, expect),
+                        }
                     }
                     resolve::Kind::Load | resolve::Kind::Args => return Err(resolve::refusal::NOT_ADDRESSED),
                 });
@@ -3108,7 +3130,7 @@ impl DrawLane {
             if !writes.is_empty() {
                 return Err(refusal::BINDING_MISMATCH);
             }
-            self.dev.push_bindless_constants(cb, program.pipeline_layout, [0, 0], at.seq as u32, cx.ring, sgpr_addrs);
+            self.dev.push_bindless_constants(cb, program.pipeline_layout, [0, 0], at.seq as u32, at.queue, cx.ring, sgpr_addrs);
         } else {
             // A plain program with more descriptors than a push set holds (an image table is no part of this form) has an
             // ordinary set layout: its set is allocated for the draw, written and bound.
@@ -3155,6 +3177,10 @@ impl DrawLane {
                 }
             }
         }
+        // A store through a descriptor the device decoded: the draw may have written any byte of the arena. The next use of anything
+        // waits for it (one global barrier, `Recorder::write_unbounded`), so the instance ends here; the CPU view of the arena is
+        // stale everywhere (`--run-all`: an unknown writer, as before).
+        let ranged = [Some(&pair.vertex), pair.pixel.as_ref()].into_iter().flatten().any(|io| io.gpu_res.iter().any(|g| g.written && !g.table));
         // The draw is recorded: only now do its targets count as written (a draw refused above wrote nothing).
         let group = self.group.as_ref().expect("a group is open");
         for (i, color) in group.colors.iter().enumerate() {
@@ -3176,6 +3202,11 @@ impl DrawLane {
                     }
                 }
             }
+        }
+        if ranged {
+            cx.io.rec.write_unbounded(!cx.unrun.run_all());
+            cx.unrun.device_ranged(super::compute::refusal::DESC_GPU_WRITTEN_STORE);
+            self.end_group();
         }
         // Only `refuse_old_reads` reads what this notes: a replay's.
         if cx.unrun.is_replay() {
@@ -3458,12 +3489,19 @@ impl DrawLane {
 /// at least 2^27).
 const STAND_IN_EXTENT_MAX: u64 = 1 << 27;
 
-/// `--run-all` stand-in `global_extent_to_run_end`: a buffer whose extent the code does not bound (`Resolved::Global` with no
-/// extent) is bound from its base to the end of the arena run that holds it (at most `STAND_IN_EXTENT_MAX`), where the strict
-/// path refuses `buffer_unbounded:global_extent_unknown`. The draw is tainted by the stand-in and the refusal's name.
-fn global_extent_stand_in(pair: &mut StagePair, cx: &mut Ctx<'_>) {
+/// A buffer whose extent the code does not bound (`Resolved::Global` with no extent) is bound from its base to the end of the arena
+/// run that holds it (at most `STAND_IN_EXTENT_MAX`). A stage translated to read and write by address with the refusal ring
+/// (`StageIo::ring_global`) takes that run as its extent in strict and in `--run-all` alike: a lane past the run appends
+/// `global_out_of_extent` to the ring, so the bound is a fact the device checks and not a guess. Any other stage keeps the
+/// strict path's `buffer_unbounded:global_extent_unknown`, and in `--run-all` the stand-in `global_extent_to_run_end` taints
+/// the draw by it.
+fn global_extent_stand_in(pair: &mut StagePair, cx: &mut Ctx<'_>, run_all: bool) {
     let mut found: Vec<u64> = Vec::new();
     for io in std::iter::once(&mut pair.vertex).chain(pair.pixel.as_mut()) {
+        let by_address = io.ring_global && cx.ring != 0;
+        if !run_all && !by_address {
+            continue;
+        }
         for r in io.resources.iter_mut() {
             let Resolved::Global(base, extent @ None) = r else { continue };
             // The longest range from the base the arena places in one buffer (a range grows by dwords; the run is contiguous).
@@ -3478,7 +3516,9 @@ fn global_extent_stand_in(pair: &mut StagePair, cx: &mut Ctx<'_>) {
             }
             if lo > 0 {
                 *extent = Some(lo * 4);
-                found.push(*base);
+                if !by_address {
+                    found.push(*base);
+                }
             }
         }
     }
@@ -3528,7 +3568,7 @@ impl DrawConsumer for DrawLane {
         match self.run(at, c, cx, &mut prepared) {
             Ok(d) => {
                 // (`--run-all`: it ran; with a reason found it is tainted.)
-                cx.unrun.taint_finish(at.seq);
+                cx.unrun.taint_finish(at.cmd());
                 // Drawn, with holes for what was not proven (GPU-written argument words).
                 for name in d.notes {
                     let mut h = Hole::new(name, c.at);

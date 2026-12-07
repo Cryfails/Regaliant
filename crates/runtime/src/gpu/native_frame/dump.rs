@@ -323,17 +323,17 @@ fn one(txt: &mut String, f: &DumpFacts, base: u64, level: u32, layer: u32, _imag
     if f.writers.is_empty() {
         txt.push_str("written this frame by: no recorded command\n");
     } else {
-        let list: Vec<String> = f.writers.iter().map(|&c| if c == Unrun::NO_CMD { "cp-or-none".to_string() } else { format!("#{c}") }).collect();
+        let list: Vec<String> = f.writers.iter().map(|&c| if c == Unrun::NO_CMD { "cp-or-none".to_string() } else { super::compute::cmd_name(c) }).collect();
         txt.push_str(&format!("written this frame by commands: {}\n", list.join(" ")));
     }
     txt.push_str(&format!("refused or skipped writer since the last recorded write: {}\n", if f.refused_writer { "yes" } else { "no" }));
     txt.push_str(&format!("frame-start holes not yet named: {}\n", if f.start_holes.is_empty() { "none".to_string() } else { f.start_holes.join(" ") }));
     if unrun.run_all {
-        let tainted: Vec<String> = f.writers.iter().filter(|&&c| unrun.taint.is_tainted(c)).map(|c| format!("#{c}")).collect();
+        let tainted: Vec<String> = f.writers.iter().filter(|&&c| unrun.taint.is_tainted(c)).map(|c| super::compute::cmd_name(*c)).collect();
         txt.push_str(&format!("run-all: tainted writers of it: {}\n", if tainted.is_empty() { "none".to_string() } else { tainted.join(" ") }));
         match unrun.taint.images.get(&base) {
             Some(v) => {
-                let list: Vec<String> = v.iter().map(|((x0, y0, x1, y1), c)| format!("[{x0},{y0},{x1},{y1}) by {}", if *c == Unrun::NO_CMD { "cp-or-none".to_string() } else { format!("#{c}") })).collect();
+                let list: Vec<String> = v.iter().map(|((x0, y0, x1, y1), c)| format!("[{x0},{y0},{x1},{y1}) by {}", if *c == Unrun::NO_CMD { "cp-or-none".to_string() } else { super::compute::cmd_name(*c) })).collect();
                 txt.push_str(&format!("run-all: tainted or refused writes to the surface (screen rectangles, level 0 pixels): {}\n", list.join("; ")));
             }
             None => txt.push_str("run-all: tainted or refused writes to the surface: none\n"),

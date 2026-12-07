@@ -281,6 +281,15 @@ fn addr_ref(tr: &mut T, r: usize, off: Word, ty: Word, bytes: u32) -> R<(Word, W
     let a = e(tr.b.select(u64t, None, inr, a, z))?;
     let pt = tr.b.type_pointer(None, StorageClass::PhysicalStorageBuffer, ty);
     let p = e(tr.b.convert_u_to_ptr(pt, None, a))?;
+    // A global pointer with no proven extent is bound as far as the arena holds memory behind it: an access past that is no access the
+    // engine can make, so the lane says so in the refusal ring (the zero page above is what it reads, not an answer).
+    if tr.ring_push.is_some() && tr.plan.resources.get(r).is_some_and(crate::translate::unproven_global) {
+        let act = tr.active()?;
+        let out = e(tr.b.logical_not(b, None, inr))?;
+        let out = e(tr.b.logical_and(b, None, out, act))?;
+        let rc = tr.u(r as u32);
+        tr.guarded(out, &mut |tr| ring_hole(tr, super::ring::CODE_GLOBAL_OUT_OF_EXTENT, off, rc))?;
+    }
     Ok((p, inr))
 }
 
@@ -2885,6 +2894,15 @@ fn ring_hole(tr: &mut T, code: u32, addr: Word, extra: Word) -> R<()> {
     let (i1, i2) = (tr.u(m_seq), tr.u(m_addr));
     let ps = e(tr.b.access_chain(pu, None, var, [i1]))?;
     let seq = e(tr.b.load(u, None, ps, None, []))?;
+    // The command's queue: the sequence number is the queue's own, so two queues number their commands alike.
+    let queue = match tr.ring_queue {
+        Some(m) => {
+            let im = tr.u(m);
+            let pq32 = e(tr.b.access_chain(pu, None, var, [im]))?;
+            Some(e(tr.b.load(u, None, pq32, None, []))?)
+        }
+        None => None,
+    };
     let pa = e(tr.b.access_chain(pq, None, var, [i2]))?;
     let ring = e(tr.b.load(u64t, None, pa, None, []))?;
     let p32 = tr.b.type_pointer(None, StorageClass::PhysicalStorageBuffer, u);
@@ -2924,10 +2942,11 @@ fn ring_hole(tr: &mut T, code: u32, addr: Word, extra: Word) -> R<()> {
         };
         let code_c = tr.u(code);
         let zero = tr.u(0);
+        let detail = queue.unwrap_or(zero);
         let hole = tr.u(rg::KIND_HOLE);
         let addr64 = e(tr.b.u_convert(u64t, None, addr))?;
         let extra64 = e(tr.b.u_convert(u64t, None, extra))?;
-        for (by, wide, v) in [(0u64, false, seq), (4, false, code_c), (8, true, addr64), (16, false, zero), (20, false, hole), (24, true, extra64)] {
+        for (by, wide, v) in [(0u64, false, seq), (4, false, code_c), (8, true, addr64), (16, false, detail), (20, false, hole), (24, true, extra64)] {
             let p = field(tr, if wide { p64 } else { p32 }, by)?;
             let (ma, ops) = aligned(if wide { 8 } else { 4 });
             ok(tr.b.store(p, v, ma, ops))?;

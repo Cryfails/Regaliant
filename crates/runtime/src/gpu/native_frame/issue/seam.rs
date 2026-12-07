@@ -172,7 +172,7 @@ impl fmt::Display for Reason {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}", self.key())?;
         if !self.roots.is_empty() {
-            let list: Vec<String> = self.roots.iter().take(4).map(|r| if *r == Unrun::NO_CMD { "cp".to_string() } else { format!("#{r}") }).collect();
+            let list: Vec<String> = self.roots.iter().take(4).map(|r| super::super::compute::cmd_name(*r)).collect();
             write!(f, "[{}{}]", list.join(","), if self.roots.len() > 4 { ",.." } else { "" })?;
         }
         Ok(())
@@ -222,7 +222,7 @@ impl Reasons {
         if self.first_roots.is_empty() {
             return String::new();
         }
-        let list: Vec<String> = self.first_roots.iter().take(4).map(|r| if *r == Unrun::NO_CMD { "cp".to_string() } else { format!("#{r}") }).collect();
+        let list: Vec<String> = self.first_roots.iter().take(4).map(|r| super::super::compute::cmd_name(*r)).collect();
         format!(" roots {}{}", list.join(","), if self.first_roots.len() > 4 { ",.." } else { "" })
     }
 
@@ -398,6 +398,14 @@ pub trait Recorder {
     /// The command just recorded reads memory that no range names (a buffer a resolver kernel found by an address): the next
     /// write the recorder is asked for waits for it. Nothing by default.
     fn read_unbounded(&mut self) {}
+    /// The command just recorded may have written any byte of guest memory (a store through a descriptor the resolver kernel
+    /// decoded on the device: its range is on the device only). Vulkan: a write is visible to a later access only through a
+    /// memory dependency whose source scope includes it, and no buffer range names this one, so the next use of any buffer or
+    /// image, and the next resolve, starts with one global barrier (shader write to every later access). The device bytes are no
+    /// longer the save's anywhere (`take_dirty`: the next frame sends the saved blocks again). `follow`: the CPU view of the arena
+    /// is stale everywhere from here (`Written`: a descriptor word read from it is followed on the device); false in `--run-all`,
+    /// where the unrun book's unknown writer taints the later reads instead. Nothing by default.
+    fn write_unbounded(&mut self, _follow: bool) {}
 }
 
 /// What the walk skipped that may have written guest memory: a command a consumer skipped (or could not record)
@@ -428,6 +436,13 @@ pub struct Unrun {
     pub run_all: bool,
     /// The commands that raised an unknown writer (the first `Unrun::MAX_UNKNOWN_LOG`), for the roots of a taint.
     pub unknown_cmds: Vec<u64>,
+    /// Commands that ran and wrote guest memory the CPU cannot bound (a store through a descriptor a shader of the frame wrote,
+    /// `Unrun::device_ranged`): the device holds what they wrote, the CPU view does not. Their reach is the whole arena (the
+    /// arena records no protection of a mapping), so a word the CPU reads after one is followed on the device
+    /// (`Guest::gpu_written`) and a texture built from memory after one is refused (`covers_memory`).
+    pub ranged: u64,
+    /// The first `Unrun::MAX_UNKNOWN_LOG` of them (`At::cmd` keys), for the roots of a refusal.
+    pub ranged_cmds: Vec<u64>,
     /// The taint book of the run (see `taint.rs`).
     pub taint: super::taint::Taint,
 }
@@ -445,6 +460,20 @@ impl Unrun {
         *self.why.entry(why).or_insert(0) += 1;
         if self.unknown_cmds.len() < Self::MAX_UNKNOWN_LOG && !self.unknown_cmds.contains(&self.cmd) {
             self.unknown_cmds.push(self.cmd);
+        }
+    }
+
+    /// A command that ran wrote memory the CPU cannot bound. A later texture built from memory is refused (`covers_memory`); the
+    /// recorder notes the whole arena as written by the device (`Recorder::write_unbounded`), so a descriptor word read after it is
+    /// followed on the device. `--run-all`: it is also an unknown writer, so every later read is tainted as it was when such a
+    /// command was skipped.
+    pub fn device_ranged(&mut self, why: &'static str) {
+        self.ranged += 1;
+        if self.ranged_cmds.len() < Self::MAX_UNKNOWN_LOG && !self.ranged_cmds.contains(&self.cmd) {
+            self.ranged_cmds.push(self.cmd);
+        }
+        if self.run_all {
+            self.raise(why);
         }
     }
 
@@ -507,7 +536,7 @@ impl Unrun {
     /// The same for a texture read: an image a skipped command would have written is the image store's to name
     /// (`read_before_write`, by the surface's base), so only the buffer-like writes and the unknown count here.
     pub fn covers_memory(&self, r: GuestRange) -> bool {
-        self.unknown > 0 || self.ranges.overlaps(r.base, r.base.saturating_add(r.len))
+        self.unknown > 0 || self.ranged > 0 || self.ranges.overlaps(r.base, r.base.saturating_add(r.len))
     }
 }
 
@@ -545,6 +574,13 @@ impl<'a> UnrunBook<'a> {
     pub fn raise(&mut self, why: &'static str) {
         if let Some(u) = self.0.as_deref_mut() {
             u.raise(why);
+        }
+    }
+
+    /// See [`Unrun::device_ranged`]; nothing without a book (a live engine runs every command and reads no CPU view of memory).
+    pub fn device_ranged(&mut self, why: &'static str) {
+        if let Some(u) = self.0.as_deref_mut() {
+            u.device_ranged(why);
         }
     }
 
@@ -1352,6 +1388,42 @@ mod tests {
         assert_eq!(u.writer(r(0x3000, 4)), None);
         // Where it must change nothing: the answers of `covers` are the same ranges as before.
         assert!(u.covers(r(0x1030, 4)) && u.covers(r(0x8010, 4)) && !u.covers(r(0x3000, 4)));
+    }
+
+    #[test]
+    fn a_command_that_ran_and_wrote_where_only_the_device_knows_covers_textures_but_no_buffer_range() {
+        let mut u = Unrun::default();
+        let (buffer, texture) = (GuestRange { base: 0x2000, len: 16 }, GuestRange { base: 0x9000, len: 16 });
+        u.cmd = 7;
+        u.device_ranged("desc_gpu_written_store");
+        // It ran: its writes are on the device, so a read the device makes (a buffer by address, indirect arguments) is right and no
+        // unknown writer is on the book; a texture built from the CPU view of memory is not the device's bytes.
+        assert_eq!((u.ranged, u.unknown, u.ranged_cmds.clone()), (1, 0, vec![7]));
+        assert!(!u.covers(buffer) && u.covers_memory(texture));
+        // `--run-all`: the same command is also an unknown writer, so every later read is tainted as when it was skipped.
+        let mut ra = Unrun { run_all: true, ..Unrun::default() };
+        ra.device_ranged("desc_gpu_written_store");
+        assert_eq!((ra.ranged, ra.unknown, ra.first), (1, 1, Some("desc_gpu_written_store")));
+        assert!(ra.covers(buffer));
+    }
+
+    #[test]
+    fn two_queues_number_their_commands_alike_and_the_books_key_them_apart() {
+        let a = At { queue: 40, submit: 1, packet: 0x1000, seq: 17 };
+        let b = At { queue: 80, submit: 1, packet: 0x2000, seq: 17 };
+        let gfx = At { queue: crate::gpu::GFX, submit: 1, packet: 0x3000, seq: 17 };
+        let keys = [a.cmd(), b.cmd(), gfx.cmd()];
+        assert!(keys[0] != keys[1] && keys[1] != keys[2] && keys[0] != keys[2]);
+        assert!(keys.iter().all(|k| *k != Unrun::NO_CMD && crate::gpu::native_frame::compute::cmd_seq(*k) == 17));
+        assert_eq!(crate::gpu::native_frame::compute::cmd_name(a.cmd()), "q40#17");
+        assert_eq!(crate::gpu::native_frame::compute::cmd_name(gfx.cmd()), "gfx#17");
+        assert_eq!(crate::gpu::native_frame::compute::cmd_name(Unrun::NO_CMD), "cp");
+        // A taint of one is not the other's.
+        let mut t = super::super::taint::Taint::default();
+        t.begin();
+        t.note("unrun_writer_read", 0x10, &[]);
+        assert!(t.finish(a.cmd()));
+        assert!(t.is_tainted(a.cmd()) && !t.is_tainted(b.cmd()));
     }
 
     #[test]

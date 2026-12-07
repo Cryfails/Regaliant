@@ -277,6 +277,41 @@ impl Build {
         if let (Some(x), Some(y)) = (self.c(a), self.c(b)) {
             return self.konst(u64::from(alu(op, x as u32, y as u32)));
         }
+        // The division by a constant the compiler emits as a multiply by a reciprocal and a shift (see `magic_divisor`), and the
+        // remainder made from it.
+        match op {
+            Op::MulHi => {
+                let (x, m) = if let Some(m) = self.c(b) { (a, m) } else if let Some(m) = self.c(a) { (b, m) } else { (UNK, 0) };
+                if x != UNK {
+                    if let Some(d) = magic_divisor(m, 0) {
+                        let d = self.konst(d);
+                        return self.mk(Nd::Div(x, d));
+                    }
+                }
+            }
+            Op::Shr => {
+                if let (Nd::Bin(Op::MulHi, p, q), Some(sh)) = (self.nodes[a as usize], self.c(b)) {
+                    let (x, m) = if let Some(m) = self.c(q) { (p, m) } else if let Some(m) = self.c(p) { (q, m) } else { (UNK, 0) };
+                    if let (true, Some(d)) = (x != UNK && (1..32).contains(&sh), magic_divisor(m, sh as u32)) {
+                        let d = self.konst(d);
+                        return self.mk(Nd::Div(x, d));
+                    }
+                }
+            }
+            Op::Sub => {
+                // `x - (x div d) * d` is `x mod d`.
+                if let Nd::Bin(Op::Mul, p, q) = self.nodes[b as usize] {
+                    for (qt, dv) in [(p, q), (q, p)] {
+                        if let Nd::Div(x, d) = self.nodes[qt as usize] {
+                            if x == a && d == dv {
+                                return self.mk(Nd::Mod(a, d));
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
         match (op, self.c(a), self.c(b)) {
             (Op::Add | Op::Or | Op::Xor, Some(0), _) => b,
             (Op::Add | Op::Sub | Op::Or | Op::Xor | Op::Shl | Op::Shr, _, Some(0)) => a,
@@ -285,6 +320,23 @@ impl Build {
             _ => self.mk(Nd::Bin(op, a, b)),
         }
     }
+}
+
+/// The divisor `d` for which `mulhi(x, m) >> s` is `x / d` for every 32-bit `x`, when there is one. With `m * d = 2^(32 + s) + e`
+/// and `0 <= e <= 2^s`: write `x = q d + r`, `0 <= r < d`; then `x m / 2^(32 + s) = x / d + x e / (d 2^(32 + s))`, whose
+/// second term is under `1 / d` (as `x < 2^32` and `e <= 2^s`) and whose first is `q + r / d <= q + (d - 1) / d`, so the sum is
+/// under `q + 1` and at least `q`: the floor is `q`. `d` is the least integer with `m d >= 2^(32 + s)`. A pair for which the
+/// compiler adds a fix-up (a multiplier of more than 32 bits) fails the test and is not recognised.
+fn magic_divisor(m: u64, s: u32) -> Option<u64> {
+    if m == 0 || m > u64::from(u32::MAX) || s > 31 {
+        return None;
+    }
+    let two = 1u128 << (32 + s);
+    let d = two.div_ceil(u128::from(m));
+    if !(2..=u128::from(u32::MAX)).contains(&d) {
+        return None;
+    }
+    (u128::from(m) * d - two <= 1u128 << s).then_some(d as u64)
 }
 
 /// The exact 32-bit result of an ISA integer operation (shift counts use their low five bits).
@@ -1328,7 +1380,8 @@ pub fn dispatch_copy(shape: &CopyShape, user: &[u32], rsrc2: u32, groups: [u32; 
     let rank_terms: Vec<i128> = (0..6).map(|k| digits.iter().find(|d| d.leaf as usize == k).map_or(0, |d| i128::from(d.coeff / elem))).collect();
     // An expression is the lane's rank when it is that linear form and its 32-bit operations cannot wrap.
     let is_rank = |nodes: &[Fnd], id: u32| {
-        affine(nodes, id).is_some_and(|(t, c)| c == 0 && t.iter().zip(&rank_terms).all(|(a, b)| a == b)) && Spans { nodes, ext, clip: Vec::new(), memo: HashMap::new() }.iv(id).is_ok()
+        // A leaf that counts one value (a launch of one group, say) is 0 whatever its step: only the leaves that count more matter.
+        affine(nodes, id).is_some_and(|(t, c)| c == 0 && (0..6).all(|k| ext[k] <= 1 || t[k] == rank_terms[k])) && Spans { nodes, ext, clip: Vec::new(), memo: HashMap::new() }.iv(id).is_ok()
     };
 
     // The lanes that store: every guard keeps a prefix (`rank < n`), and a buffer store drops what is out of its descriptor's range.
@@ -1592,6 +1645,10 @@ mod tests {
         assert_eq!(c.source_of(0x10_0000), 0x20_0000);
         assert_eq!(c.source_of(0x10_0000 + 4 * 73), 0x20_0000 + 4);
         assert_eq!(c.source_of(0x10_0000 + 4 * 179), 0x20_0000 + 4 * (179 % 72));
+        // One group (the launch counts one value on the group axis): the guard and the index are the lane's rank all the same.
+        let one = dispatch_copy(&s, &u, RSRC2, [1, 1, 1], [64, 1, 1], true, &mem).unwrap();
+        assert_eq!(one.dst.len, 256);
+        assert_eq!(one.source_of(0x10_0000 + 4 * 63), 0x20_0000 + 4 * (63 % 72));
         // The guard cuts the copy; a modulus past the source range is refused; a zero modulus is refused.
         let mem2 = |a: u64| -> Result<u32, &'static str> { Ok(if a == 0x1000 { 10 } else { 72 }) };
         assert_eq!(dispatch_copy(&s, &u, RSRC2, [3, 1, 1], [64, 1, 1], true, &mem2).unwrap().dst.len, 40);
@@ -1751,6 +1808,50 @@ mod tests {
         w.remove(at - 1);
         w.remove(at - 2);
         assert!(prove(&insts(&w), 12).is_err());
+    }
+
+    fn vop3_lit(name: &str, d: u32, s0: u32, s1: u32, s2: u32, lit: u32) -> [u32; 3] {
+        let a = vop3(name, d, s0, s1, s2);
+        [a[0], a[1], lit]
+    }
+
+    #[test]
+    fn a_division_by_a_constant_through_a_reciprocal_and_a_shift_is_exact_or_refused() {
+        // 10: x / 10 = mulhi(x, 0xCCCCCCCD) >> 3 for every 32-bit x (m * 10 = 2^35 + 4, e = 4 <= 2^3).
+        assert_eq!(magic_divisor(0xCCCC_CCCD, 3), Some(10));
+        assert_eq!(magic_divisor(0xCCCC_CCCD, 2), Some(5));
+        // 7 needs a 33-bit multiplier: with the 32-bit one the error term is above 2^s.
+        assert_eq!(magic_divisor(0x2492_4925, 0), None);
+        assert_eq!(magic_divisor(0x2492_4925, 1), None);
+        // The claim of the comment, over the boundary values of every multiple's neighbours for a few divisors.
+        for (m, s) in [(0xCCCC_CCCDu64, 3u32), (0xCCCC_CCCD, 2), (0xAAAA_AAABu64, 1)] {
+            let d = magic_divisor(m, s).unwrap();
+            let mut k = 0u64;
+            while k * d + d < (1 << 32) {
+                for x in [k * d, k * d + d - 1] {
+                    assert_eq!(((x * m) >> 32) >> s, x / d, "{m:#x} {s} {x}");
+                }
+                k += 1;
+            }
+        }
+        // The index map x / 5 and x - (x / 5) * 5 from the instructions: typed copy, load index from the map, 64 lanes.
+        let q = vop3_lit("v_mul_hi_u32", 2, 255, V + 1, 0, 0xCCCC_CCCD);
+        let sh = vop2("v_lshrrev_b32", 2, 130, 2);
+        let mul5 = vop3("v_mul_lo_u32", 3, 133, V + 2, 0);
+        let rem = vop2("v_sub_u32", 4, V + 1, 3);
+        let quot = prog(&[&lane_index(), &q, &[sh], &mubuf("buffer_load_format_x", 5, 2, 0, true, false, 0), &[sopp("s_waitcnt", 0)], &mubuf("buffer_store_format_x", 5, 1, 4, true, false, 0), &[sopp("s_endpgm", 0)]]);
+        let remp = prog(&[&lane_index(), &q, &[sh], &mul5, &[rem], &mubuf("buffer_load_format_x", 5, 4, 0, true, false, 0), &[sopp("s_waitcnt", 0)], &mubuf("buffer_store_format_x", 5, 1, 4, true, false, 0), &[sopp("s_endpgm", 0)]]);
+        let u = user(&[&vs(0x20_0000, 64), &vs(0x10_0000, 64), &[0; 4]]);
+        let none = |_: u64| -> Result<u32, &'static str> { Err("x") };
+        let c = dispatch_copy(&prove(&insts(&quot), 12).unwrap(), &u, RSRC2, [1, 1, 1], [64, 1, 1], true, &none).unwrap();
+        assert_eq!((c.source_of(0x10_0000 + 4 * 63), c.src.len), (0x20_0000 + 4 * 12, 52));
+        let c = dispatch_copy(&prove(&insts(&remp), 12).unwrap(), &u, RSRC2, [1, 1, 1], [64, 1, 1], true, &none).unwrap();
+        assert_eq!((c.source_of(0x10_0000 + 4 * 63), c.src.len), (0x20_0000 + 4 * 3, 20));
+        // 7 (the 33-bit multiplier's low part): the value is not a division but it is still the exact value of the two operations,
+        // which the lanes evaluate as they are.
+        let bad = prog(&[&lane_index(), &vop3_lit("v_mul_hi_u32", 2, 255, V + 1, 0, 0x2492_4925), &[sh], &mubuf("buffer_load_format_x", 5, 2, 0, true, false, 0), &[sopp("s_waitcnt", 0)], &mubuf("buffer_store_format_x", 5, 1, 4, true, false, 0), &[sopp("s_endpgm", 0)]]);
+        let c = dispatch_copy(&prove(&insts(&bad), 12).unwrap(), &u, RSRC2, [1, 1, 1], [64, 1, 1], true, &none).unwrap();
+        assert_eq!(c.source_of(0x10_0000 + 4 * 63), 0x20_0000 + 4 * ((63u64 * 0x2492_4925) >> 32 >> 2));
     }
 
     #[test]

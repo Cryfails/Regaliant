@@ -2320,10 +2320,10 @@ impl SeamCompute {
         if let Ok(shape) = &analysed.copy {
             let guest = Guest { arena: cx.io.arena, stale: &self.stale, unrun: cx.unrun.book(), blanket: true, log: None, sub: cx.io.arena.submission(at.queue, at.submit), lax: None };
             // The first word the walk would not hold, with why: a refusal names it.
-            let unread: std::cell::Cell<Option<(u64, &'static str)>> = std::cell::Cell::new(None);
+            let unread: std::cell::RefCell<Option<(u64, String)>> = std::cell::RefCell::new(None);
             let word = |a: u64| {
                 guest.word(a).map_err(|e| {
-                    unread.set(unread.get().or(Some((a, e.verdict))));
+                    unread.borrow_mut().get_or_insert((e.addr.unwrap_or(a), e.hole.clone()));
                     e.verdict
                 })
             };
@@ -2332,7 +2332,7 @@ impl SeamCompute {
                     cx.io.arena.set_forward(&c);
                     cx.images.note_fill(format!("copy {:#x}+{:#x} from {:#x}+{:#x}: forwarded", c.dst.base, c.dst.len, c.src.base, c.src.len));
                 }
-                Err(why) => cx.images.note_fill(format!("copy proof refused for cs {code_base:#x} #{}: {why}{}", at.seq, unread.get().map_or(String::new(), |(a, v)| format!(" (word {a:#x}: {v})")))),
+                Err(why) => cx.images.note_fill(format!("copy proof refused for cs {code_base:#x} #{}: {why}{}", at.seq, unread.borrow().as_ref().map_or(String::new(), |(a, v)| format!(" (word {a:#x}: {v})")))),
             }
         }
         // A dispatch the dataflow proves fills memory with one word of its user data: the surfaces that memory holds are

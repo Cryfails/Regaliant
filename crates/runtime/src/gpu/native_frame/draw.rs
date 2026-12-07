@@ -31,8 +31,8 @@
 //! fakes of both and of the seam's traits. [`VkDraw`] and `stagedecode::NativeStages` are the real ones.
 //!
 //! What this lane needs from the others (checked at the draw, refused by name when it does not hold):
-//! * Lane A: `Recorder::image_use` leaves a surface in `GENERAL` for every use (attachments and sampled images are
-//!   bound in GENERAL, as the old core does); `Recorder::buffer_use` is declared before the rendering begins (this
+//! * Lane A: `Recorder::image_use` leaves a surface in the layout of its use (`barrier::layout_of`: a sampled image in
+//!   SHADER_READ_ONLY_OPTIMAL; [`sampled_layout`] names the descriptor's); `Recorder::buffer_use` is declared before the rendering begins (this
 //!   lane does); the arena buffers have STORAGE_BUFFER usage. The replay brings Vulkan up with
 //!   `direct::device::enable_tool()` called first (the shader-object device), and the frame's blocks are mapped in
 //!   the process while a draw is prepared (the shader objects' headers are found there, as `census.rs` does).
@@ -650,7 +650,8 @@ pub fn code_changed(seen: Option<(u64, u64)>, now: u64, frame: u64) -> bool {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DescWrite {
     Buffer { binding: u32, uniform: bool, buffer: vk::Buffer, offset: u64, range: u64 },
-    Image { binding: u32, view: vk::ImageView },
+    /// A sampled view in `layout`: the layout the draw's declared use leaves the image in ([`sampled_layout`]).
+    Image { binding: u32, view: vk::ImageView, layout: vk::ImageLayout },
     StorageImage { binding: u32, view: vk::ImageView },
     Sampler { binding: u32, sampler: vk::Sampler },
     /// A sampled view of the draw's own depth target, written with layout DEPTH_STENCIL_READ_ONLY_OPTIMAL (the layout
@@ -808,7 +809,8 @@ fn with_descriptor_writes<R>(writes: &[DescWrite], f: impl FnOnce(&[vk::WriteDes
     let images: Vec<[vk::DescriptorImageInfo; 1]> = writes
         .iter()
         .map(|w| match *w {
-            DescWrite::Image { view, .. } | DescWrite::StorageImage { view, .. } => [vk::DescriptorImageInfo { sampler: vk::Sampler::null(), image_view: view, image_layout: vk::ImageLayout::GENERAL }],
+            DescWrite::Image { view, layout, .. } => [vk::DescriptorImageInfo { sampler: vk::Sampler::null(), image_view: view, image_layout: layout }],
+            DescWrite::StorageImage { view, .. } => [vk::DescriptorImageInfo { sampler: vk::Sampler::null(), image_view: view, image_layout: vk::ImageLayout::GENERAL }],
             DescWrite::DepthRead { view, .. } => [vk::DescriptorImageInfo { sampler: vk::Sampler::null(), image_view: view, image_layout: vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL }],
             DescWrite::Sampler { sampler, .. } => [vk::DescriptorImageInfo { sampler, image_view: vk::ImageView::null(), image_layout: vk::ImageLayout::UNDEFINED }],
             _ => [vk::DescriptorImageInfo::default()],
@@ -871,7 +873,8 @@ fn push_set(cb: vk::CommandBuffer, layout: vk::PipelineLayout, set: u32, writes:
         let images: Vec<[vk::DescriptorImageInfo; 1]> = writes
             .iter()
             .map(|w| match *w {
-                DescWrite::Image { view, .. } | DescWrite::StorageImage { view, .. } => [vk::DescriptorImageInfo { sampler: vk::Sampler::null(), image_view: view, image_layout: vk::ImageLayout::GENERAL }],
+                DescWrite::Image { view, layout, .. } => [vk::DescriptorImageInfo { sampler: vk::Sampler::null(), image_view: view, image_layout: layout }],
+                DescWrite::StorageImage { view, .. } => [vk::DescriptorImageInfo { sampler: vk::Sampler::null(), image_view: view, image_layout: vk::ImageLayout::GENERAL }],
                 DescWrite::DepthRead { view, .. } => [vk::DescriptorImageInfo { sampler: vk::Sampler::null(), image_view: view, image_layout: vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL }],
                 DescWrite::Sampler { sampler, .. } => [vk::DescriptorImageInfo { sampler, image_view: vk::ImageView::null(), image_layout: vk::ImageLayout::UNDEFINED }],
                 _ => [vk::DescriptorImageInfo::default()],
@@ -1523,6 +1526,22 @@ pub(super) fn table_entry_unproven(unrun: &super::issue::seam::UnrunBook<'_>, im
     // Level by level over the view, as `check_unrun_reads` asks for an `Image` item.
     let d = Tsharp::decode(t);
     images.unproven_contents(d.base, d.base_level, d.last_level, super::images::texture_layers(t)).map(|(name, _level)| name)
+}
+
+/// The layout a sampled view of a draw is bound in, and the key purpose of its slot: the layout the draw's declared use leaves
+/// the image in (`Recorder::image_use`, `barrier::layout_of`), because a descriptor's layout must match the image's layout at the
+/// access (Vulkan, "Descriptor Set Binding" / `VkDescriptorImageInfo::imageLayout`: the layout must match the actual layout of
+/// each image subresource accessed through the descriptor). A plane of a depth or stencil image is read in
+/// DEPTH_STENCIL_READ_ONLY_OPTIMAL; any other image is a read, in SHADER_READ_ONLY_OPTIMAL (the purpose a dispatch's read-only view
+/// has too, so the GPU resolver's key lookup finds one slot for one view). An image the draw also stores to is refused before
+/// (`storage_image_aliased`), so no sampled view of a draw is in GENERAL.
+fn sampled_layout(depth: bool) -> (vk::ImageLayout, super::bindless::Purpose) {
+    use super::bindless::Purpose;
+    if depth {
+        (vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL, Purpose::DepthRead)
+    } else {
+        (vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL, Purpose::SampledReadOnly)
+    }
 }
 
 /// What a bindless resource is bound as.
@@ -3077,11 +3096,11 @@ impl DrawLane {
                         // `layout_of`), as the draw's own read-only depth target is: the descriptor names that layout.
                         let depth_image = s.image_aspect.intersects(vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL);
                         let depth = group.depth_read.contains(&t) || depth_image;
+                        let (layout, purpose) = sampled_layout(depth);
                         if program.bindless {
-                            let layout = if depth { vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL } else { vk::ImageLayout::GENERAL };
-                            data[bind_at + tr::BIND_INFO_DWORDS as usize * res] = bindless_index(program, stage, res, Bound::Sampled(s.view, layout, super::bindless::Key::tsharp(&t, if depth { super::bindless::Purpose::DepthRead } else { super::bindless::Purpose::Sampled })), Some(super::compute::num_class(Tsharp::decode(&t).format).code()))?;
+                            data[bind_at + tr::BIND_INFO_DWORDS as usize * res] = bindless_index(program, stage, res, Bound::Sampled(s.view, layout, super::bindless::Key::tsharp(&t, purpose)), Some(super::compute::num_class(Tsharp::decode(&t).format).code()))?;
                         } else {
-                            stage_writes.push(if depth { DescWrite::DepthRead { binding, view: s.view } } else { DescWrite::Image { binding, view: s.view } });
+                            stage_writes.push(if depth { DescWrite::DepthRead { binding, view: s.view } } else { DescWrite::Image { binding, view: s.view, layout } });
                         }
                     }
                     Item::Sampler { binding, res } => {
@@ -3134,7 +3153,9 @@ impl DrawLane {
                             if let Some(name) = table_entry_unproven(&cx.unrun, &*cx.images, &t.raw) {
                                 failed.push((k as u32, name.to_string(), t.base));
                             } else if let Some((_, s)) = group.textures.iter().find(|(k, _)| *k == t.raw) {
-                                known.push(super::bindless::TableEntry { index: k as u32, words: t.raw, view: s.view, layout: vk::ImageLayout::GENERAL, purpose: super::bindless::Purpose::Sampled, base: t.base });
+                                let depth = group.depth_read.contains(&t.raw) || s.image_aspect.intersects(vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL);
+                                let (layout, purpose) = sampled_layout(depth);
+                                known.push(super::bindless::TableEntry { index: k as u32, words: t.raw, view: s.view, layout, purpose, base: t.base });
                             } else {
                                 failed.push((k as u32, group.table_failed.iter().find(|(k, _)| *k == t.raw).map_or("texture_unresolved", |f| f.1).to_string(), t.base));
                             }

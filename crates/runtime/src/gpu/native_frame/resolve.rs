@@ -1084,12 +1084,16 @@ mod tests {
         put(bp, 0x30, &[9, 8, 7, 6]);
         put(bp, 0x40, &t(2));
         put(bp, 0x50, &t(3));
+        // B+0x180: a T# with two entries, the read-only one out of layout and the `GENERAL` one in it: the second is taken.
+        put(bp, 0x60, &t(4));
         put(bp, 0xC0, &[0x11, 0x22, 0x33]);
         {
             let mut tb = super::super::bindless::table().unwrap();
             tb.test_key(Key::tsharp(&t(1), Purpose::SampledReadOnly), Value { index: 7, dim: 0, class: 0, binding: 1, layout_ok: 1 });
             tb.test_key(Key::tsharp(&t(3), Purpose::SampledReadOnly), Value { index: 9, dim: 0, class: 0, binding: 1, layout_ok: 0 });
             tb.test_key(Key::ssharp(&[9, 8, 7, 6], false), Value { index: 4, dim: 0, class: 0, binding: 0, layout_ok: 1 });
+            tb.test_key(Key::tsharp(&t(4), Purpose::SampledReadOnly), Value { index: 11, dim: 0, class: 0, binding: 1, layout_ok: 0 });
+            tb.test_key(Key::tsharp(&t(4), Purpose::Sampled), Value { index: 12, dim: 0, class: 0, binding: 1, layout_ok: 1 });
         }
         let ptr = Chain { base: ga + 0x100, ops: vec![Op::Deref64(0)] };
         let word = |off: u32, k: u32| Src::Chain(Chain { base: ptr.base, ops: vec![Op::Deref64(0), Op::Deref32(off + 4 * k)] });
@@ -1107,6 +1111,7 @@ mod tests {
             // The entries of an image table (`Job::table_entry`): a hit takes its slot; a key no entry holds and an unmapped chain are the
             // null slot with no hole (the table has entries no lane picks).
             Job { flags: rdna::kernels::JOB_FLAG_TABLE_ENTRY, ..job(Kind::Image, (0..8).map(|k| word(0x40, k)).collect(), 26, 0, 1, IMAGE_PURPOSES) },
+            job(Kind::Image, (0..8).map(|k| word(0x140, k)).collect(), 29, 0, 1, IMAGE_PURPOSES),
             Job { flags: rdna::kernels::JOB_FLAG_TABLE_ENTRY, ..job(Kind::Image, (0..8).map(|k| word(0xC0, k)).collect(), 27, 0, 1, IMAGE_PURPOSES) },
             Job { flags: rdna::kernels::JOB_FLAG_TABLE_ENTRY, ..job(Kind::Image, (0..8).map(|k| Src::Chain(Chain { base: ga + 0x5000, ops: vec![Op::Deref32(4 * k)] })).collect(), 28, 0, 1, IMAGE_PURPOSES) },
         ];
@@ -1129,6 +1134,7 @@ mod tests {
         // A T# hit takes its slot; a miss, a differing binding, an unmapped chain and a key out of layout take the null slot; the
         // S# hit takes its slot.
         assert_eq!((d[20], d[21], d[22], d[23], d[24], d[25]), (7, 0, 0, 0, 0, 4));
+        assert_eq!(d[29], 12, "of two entries of one T# the one in its layout is taken, not the first found");
         assert_eq!(&d[30..33], &[0x11, 0x22, 0x33], "the load's words are copied from B+0x300");
         assert_eq!((d[26], d[27], d[28]), (7, 0, 0), "a table entry: a hit takes its slot, a miss and an unmapped chain the null slot");
         let mut h: Vec<String> = rec.ring().holes_after_fence().iter().map(|h| h.name.clone()).collect();

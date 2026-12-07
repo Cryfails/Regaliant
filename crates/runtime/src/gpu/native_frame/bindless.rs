@@ -387,8 +387,33 @@ pub fn note_layout(image: vk::Image, layout: vk::ImageLayout) {
     }
 }
 
+/// The images among `images` that have a slot in the table (a descriptor a shader wrote can name them).
+pub fn reachable_among(images: impl Iterator<Item = vk::Image>) -> Vec<vk::Image> {
+    match existing() {
+        Some(t) => images.filter(|i| t.by_image.get(i).is_some_and(|v| !v.is_empty())).collect(),
+        None => Vec::new(),
+    }
+}
+
+/// Whether any of `images` has a slot in the table.
+pub fn any_reachable(images: impl Iterator<Item = vk::Image>) -> bool {
+    existing().is_some_and(|t| images.into_iter().any(|i| t.by_image.get(&i).is_some_and(|v| !v.is_empty())))
+}
+
 fn layout_of(image: vk::Image) -> vk::ImageLayout {
     LAYOUTS.get_or_init(Default::default).lock().get(&image).copied().unwrap_or(vk::ImageLayout::UNDEFINED)
+}
+
+/// The other layout a sampled color view can be read in, and its key purpose: a read-only sampled view (`SampledReadOnly`) is
+/// also read in `GENERAL` (the layout the image is in after a shader wrote it, `Purpose::Sampled`) and the other way round.
+/// Vulkan, "Image Layouts": `GENERAL` "supports all types of device access", so a `SAMPLED_IMAGE` descriptor may name it.
+/// A depth read has no twin.
+fn sampled_twin(layout: vk::ImageLayout, purpose: Purpose) -> Option<(vk::ImageLayout, Purpose)> {
+    match (purpose, layout) {
+        (Purpose::SampledReadOnly, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL) => Some((vk::ImageLayout::GENERAL, Purpose::Sampled)),
+        (Purpose::Sampled, vk::ImageLayout::GENERAL) => Some((vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL, Purpose::SampledReadOnly)),
+        _ => None,
+    }
 }
 
 /// A slot of the table: the array's binding and the element.
@@ -864,7 +889,15 @@ impl Table {
             }
         };
         if let Some(key) = key {
-            self.key(slot, key)?;
+            if self.key(slot, key)? {
+                // A sampled read of this T# through a descriptor a shader wrote finds the entry by the T# words, in whichever layout
+                // the image is in then: a view that can be read in `SHADER_READ_ONLY_OPTIMAL` or in `GENERAL` (a shader wrote it
+                // since) has a slot and an entry for each, made here once, with the view (the GPU resolver takes the one whose image
+                // is in its layout). A twin the table has no room for is only absent: the lookup then refuses by name, as before.
+                if let Some((layout, purpose)) = sampled_twin(layout, key.purpose).filter(|_| kind == ArrayKind::Sampled) {
+                    let _ = self.image(view, layout, binding, kind, Some(Key { words: key.words, purpose }));
+                }
+            }
         }
         Ok(slot)
     }
@@ -950,9 +983,10 @@ impl Table {
         Some(s)
     }
 
-    fn key(&mut self, slot: Slot, key: Key) -> Result<(), &'static str> {
+    /// Writes the entry of `key` for `slot`; Ok(false) when the slot had it already.
+    fn key(&mut self, slot: Slot, key: Key) -> Result<bool, &'static str> {
         if self.keys_of.get(&slot).is_some_and(|k| k.contains(&key)) {
-            return Ok(());
+            return Ok(false);
         }
         let (dim, class) = array_dim_class(slot.binding).unwrap_or((0, 0));
         // An image entry is `layout_ok` when its image is in its descriptor's layout now; a slot of a view the image store did not
@@ -968,7 +1002,7 @@ impl Table {
         self.key_version += 1;
         self.key_live = live;
         self.keys_of.entry(slot).or_default().push(key);
-        Ok(())
+        Ok(true)
     }
 
     /// A view is gone (its surface was replaced): its slots are released, their keys taken out, and the slots are handed out
@@ -1039,6 +1073,16 @@ pub fn note() -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A read-only sampled view and a `GENERAL` one are twins: each is the other's other layout; a depth read and anything else has none.
+    #[test]
+    fn a_sampled_color_view_has_a_slot_in_each_layout_it_can_be_read_in() {
+        use vk::ImageLayout as L;
+        assert_eq!(sampled_twin(L::SHADER_READ_ONLY_OPTIMAL, Purpose::SampledReadOnly), Some((L::GENERAL, Purpose::Sampled)));
+        assert_eq!(sampled_twin(L::GENERAL, Purpose::Sampled), Some((L::SHADER_READ_ONLY_OPTIMAL, Purpose::SampledReadOnly)));
+        assert_eq!(sampled_twin(L::DEPTH_STENCIL_READ_ONLY_OPTIMAL, Purpose::DepthRead), None);
+        assert_eq!(sampled_twin(L::GENERAL, Purpose::Storage), None);
+    }
 
     #[test]
     fn a_slot_is_not_handed_out_before_the_fence_of_its_last_frame() {

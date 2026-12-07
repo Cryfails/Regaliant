@@ -404,7 +404,7 @@ fn regs_with(base: u64) -> Regs {
 }
 
 fn vsharp(base: u64, bytes: u32) -> Resolved {
-    Resolved::Buffer(Vsharp { base, stride: 4, num_records: bytes / 4, dst_sel: 0, format: 0, add_tid: false, oob_select: 3, raw: [0; 4] })
+    Resolved::Buffer(Vsharp { base, stride: 4, num_records: bytes, dst_sel: 0, format: 0, add_tid: false, oob_select: 3, raw: [0; 4] })
 }
 
 fn tsharp(word0: u32) -> Resolved {

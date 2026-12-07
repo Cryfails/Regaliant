@@ -1,0 +1,1369 @@
+//! Per-lane facts under the EXEC mask: which lanes run an instruction, and the values a vector register holds in them.
+//!
+//! A global load adds a per-lane 32-bit VGPR offset to its SGPR base (RDNA2 ISA, "Flat, Global and Scratch Microcode
+//! Formats": "Use the SGPR to provide a base address; the VGPR provides a 32-bit offset per lane"), so how many bytes of the
+//! base it can reach follows from the largest value that VGPR holds in a lane that executes the load. A lane that does not
+//! execute it does not matter ("A thread only writes a result if the associated bit in the EXEC mask is set to 1"; RDNA2 ISA,
+//! 3.9: "V_CMP_* VCC[n] = EXEC[n] & (test passed for thread[n])"), so the values are kept per set of lanes.
+//!
+//! A set of lanes (`Set`) is a union of cubes over atoms (a boolean function in disjunctive form, kept reduced). Atom
+//! `ENTRY_ATOM` is the EXEC the wave started with (the lanes the hardware launched), every compare that runs makes an atom of
+//! its own (its per-lane result), and every write to EXEC (or another mask register) that is not followed makes a fresh atom:
+//! an unknown set of lanes, which is a sound stand-in for what the write produced. The number of atoms is not capped; a set
+//! that would need more than `MAX_CUBES` cubes is not built (its user keeps nothing), and a question over several sets (is
+//! this set inside that one?) is answered by a truth table over the atoms they name (at most `MAX_ATOMS`; more is "not
+//! proven"). An atom stands for the result of the most recent execution of its instruction: running it again frees the old
+//! one (everything that said something about it is dropped or widened), and a loop's back edge frees every atom made inside
+//! the loop.
+//!
+//! `imp` holds the atom assignments that cannot occur (an `s_cbranch_execz` that is taken says EXEC is zero in every
+//! lane, so assignments with EXEC set cannot occur on that edge); it is kept as the union of what is excluded, so adding an
+//! exclusion never needs a complement. A piece says: in the lanes of `mask` (that can occur) VGPR `reg` holds a value in `lo..=hi`. A lane that no piece covers is unknown. Nothing is guessed: what is not
+//! followed is unknown.
+
+use crate::{Enc, Ext, Inst, OP_EXEC_LO, OP_VCC_LO, OP_VGPR0};
+use std::cell::Cell;
+use std::rc::Rc;
+
+/// Atoms one truth table may name.
+const MAX_ATOMS: usize = 14;
+/// Pieces one register keeps, and all registers together.
+const MAX_REG_PIECES: usize = 24;
+const MAX_PIECES: usize = 512;
+/// Truth-table words one analysis may spend: a program that needs more keeps no lane facts for the rest of the run.
+pub(crate) const BUDGET: u64 = 60_000_000;
+
+const ENTRY_ATOM: u32 = u32::MAX;
+const K_CMP: u32 = 0;
+const K_UNKNOWN: u32 = 1;
+const K_JOIN: u32 = 2;
+const K_SCC: u32 = 3;
+
+fn atom_id(pc: u32, kind: u32) -> u32 {
+    (pc / 4) * 4 + kind
+}
+
+/// One conjunction of atoms (`true`: the atom, `false`: its negation), sorted by atom, no atom twice.
+type Cube = Vec<(u32, bool)>;
+
+/// Cubes of one set and literals of all of them a set may hold: a set that would be larger is not built (its user keeps
+/// nothing, which is always sound).
+const MAX_CUBES: usize = 48;
+const MAX_LITS: usize = 400;
+
+/// A set of lanes: a union of cubes, kept reduced (no cube inside another, two cubes that differ in one literal merged), so
+/// the sets this analysis builds from a few nested conditions stay small and an empty set is the one with no cube.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Set(Rc<Vec<Cube>>);
+
+fn cube_and(a: &Cube, b: &Cube) -> Option<Cube> {
+    let mut out = Vec::with_capacity(a.len() + b.len());
+    let (mut i, mut j) = (0, 0);
+    while i < a.len() || j < b.len() {
+        match (a.get(i), b.get(j)) {
+            (Some(x), Some(y)) if x.0 == y.0 => {
+                if x.1 != y.1 {
+                    return None;
+                }
+                out.push(*x);
+                i += 1;
+                j += 1;
+            }
+            (Some(x), Some(y)) if x.0 < y.0 => {
+                out.push(*x);
+                i += 1;
+            }
+            (Some(_), Some(y)) => {
+                out.push(*y);
+                j += 1;
+            }
+            (Some(x), None) => {
+                out.push(*x);
+                i += 1;
+            }
+            (None, Some(y)) => {
+                out.push(*y);
+                j += 1;
+            }
+            (None, None) => break,
+        }
+    }
+    Some(out)
+}
+
+/// Whether every literal of `small` is in `big` (the cube `big` lies inside the cube `small`).
+fn cube_within(big: &Cube, small: &Cube) -> bool {
+    small.iter().all(|l| big.binary_search_by_key(&l.0, |x| x.0).is_ok_and(|k| big[k].1 == l.1))
+}
+
+fn reduce(mut cubes: Vec<Cube>) -> Option<Set> {
+    loop {
+        cubes.sort();
+        cubes.dedup();
+        let mut changed = false;
+        // A cube inside another one adds nothing.
+        let mut keep = vec![true; cubes.len()];
+        for i in 0..cubes.len() {
+            if !keep[i] {
+                continue;
+            }
+            for j in 0..cubes.len() {
+                if i != j && keep[j] && cube_within(&cubes[j], &cubes[i]) {
+                    keep[j] = false;
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            let mut k = keep.into_iter();
+            cubes.retain(|_| k.next().unwrap_or(true));
+        }
+        // Two cubes that differ only in one atom's polarity are the cube without it.
+        'merge: for i in 0..cubes.len() {
+            for j in i + 1..cubes.len() {
+                if cubes[i].len() == cubes[j].len() {
+                    let diff: Vec<usize> = (0..cubes[i].len()).filter(|&k| cubes[i][k] != cubes[j][k]).collect();
+                    if let [k] = diff[..] {
+                        if cubes[i][k].0 == cubes[j][k].0 {
+                            let mut c = cubes[i].clone();
+                            c.remove(k);
+                            cubes.remove(j);
+                            cubes[i] = c;
+                            changed = true;
+                            break 'merge;
+                        }
+                    }
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    (cubes.len() <= MAX_CUBES && cubes.iter().map(|c| c.len() + 1).sum::<usize>() <= MAX_LITS).then(|| Set(Rc::new(cubes)))
+}
+
+impl Set {
+    fn full() -> Set {
+        Set(Rc::new(vec![Vec::new()]))
+    }
+    fn empty() -> Set {
+        Set(Rc::new(Vec::new()))
+    }
+    fn atom(i: u32) -> Set {
+        Set(Rc::new(vec![vec![(i, true)]]))
+    }
+    fn is_full(&self) -> bool {
+        self.0.first().is_some_and(|c| c.is_empty())
+    }
+    fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+    /// The size the caps are counted in.
+    fn size(&self) -> usize {
+        self.0.iter().map(|c| c.len() + 1).sum()
+    }
+    fn not(&self) -> Option<Set> {
+        let mut acc = Set::full();
+        for c in self.0.iter() {
+            // not (l1 & l2 & ..) = !l1 | !l2 | ..; an empty cube (everything) has the empty set as its complement.
+            let neg = reduce(c.iter().map(|&(i, v)| vec![(i, !v)]).collect())?;
+            acc = acc.and(&neg)?;
+        }
+        Some(acc)
+    }
+    fn and(&self, o: &Set) -> Option<Set> {
+        if self.is_empty() || o.is_empty() {
+            return Some(Set::empty());
+        }
+        if self.is_full() || self == o {
+            return Some(o.clone());
+        }
+        if o.is_full() {
+            return Some(self.clone());
+        }
+        let mut out = Vec::new();
+        for a in self.0.iter() {
+            for b in o.0.iter() {
+                if let Some(c) = cube_and(a, b) {
+                    out.push(c);
+                }
+            }
+            if out.len() > 4 * MAX_CUBES {
+                return None;
+            }
+        }
+        reduce(out)
+    }
+    fn or(&self, o: &Set) -> Option<Set> {
+        if self.is_full() || o.is_full() {
+            return Some(Set::full());
+        }
+        if self.is_empty() || self == o {
+            return Some(o.clone());
+        }
+        if o.is_empty() {
+            return Some(self.clone());
+        }
+        reduce(self.0.iter().chain(o.0.iter()).cloned().collect())
+    }
+    fn mentions(&self, id: u32) -> bool {
+        self.0.iter().any(|c| c.binary_search_by_key(&id, |x| x.0).is_ok())
+    }
+    fn collect(&self, out: &mut Vec<u32>) {
+        out.extend(self.0.iter().flat_map(|c| c.iter().map(|l| l.0)));
+    }
+    /// The set with atom `id` replaced by the constant `v`.
+    fn subst(&self, id: u32, v: bool) -> Option<Set> {
+        if !self.mentions(id) {
+            return Some(self.clone());
+        }
+        let mut out = Vec::with_capacity(self.0.len());
+        for c in self.0.iter() {
+            match c.binary_search_by_key(&id, |x| x.0) {
+                Ok(k) if c[k].1 != v => {}
+                Ok(k) => {
+                    let mut c = c.clone();
+                    c.remove(k);
+                    out.push(c);
+                }
+                Err(_) => out.push(c.clone()),
+            }
+        }
+        reduce(out)
+    }
+}
+
+/// Truth of atom `j` (of the sorted atoms of a table) in word `w`: bit `b` of the word is atom assignment `64 * w + b`.
+const ATOM_TT: [u64; 6] = [0xAAAA_AAAA_AAAA_AAAA, 0xCCCC_CCCC_CCCC_CCCC, 0xF0F0_F0F0_F0F0_F0F0, 0xFF00_FF00_FF00_FF00, 0xFFFF_0000_FFFF_0000, 0xFFFF_FFFF_0000_0000];
+
+/// Truth tables of sets over the atoms they name.
+struct Tables {
+    atoms: Vec<u32>,
+    words: usize,
+    /// Valid bits of the only word of a table of fewer than 6 atoms.
+    valid: u64,
+}
+
+impl Tables {
+    fn new(sets: &[&Set]) -> Option<Tables> {
+        let mut atoms = Vec::new();
+        for s in sets {
+            s.collect(&mut atoms);
+        }
+        atoms.sort_unstable();
+        atoms.dedup();
+        if atoms.len() > MAX_ATOMS {
+            return None;
+        }
+        let bits = 1usize << atoms.len();
+        let valid = if bits >= 64 { !0 } else { (1u64 << bits) - 1 };
+        Some(Tables { atoms, words: bits.div_ceil(64).max(1), valid })
+    }
+    fn mask(&self, _w: usize) -> u64 {
+        if self.words == 1 { self.valid } else { !0 }
+    }
+    fn eval(&self, s: &Set) -> Vec<u64> {
+        let mut out = vec![0u64; self.words];
+        for c in s.0.iter() {
+            let mut t = vec![!0u64; self.words];
+            for &(i, v) in c {
+                let j = self.atoms.binary_search(&i).unwrap_or(0);
+                for (w, x) in t.iter_mut().enumerate() {
+                    let a = if j < 6 { ATOM_TT[j] } else if (w >> (j - 6)) & 1 == 1 { !0 } else { 0 };
+                    *x &= if v { a } else { !a };
+                }
+            }
+            for (o, x) in out.iter_mut().zip(t) {
+                *o |= x;
+            }
+        }
+        out
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Piece {
+    reg: u16,
+    mask: Set,
+    lo: u32,
+    hi: u32,
+}
+
+#[derive(Clone)]
+pub(crate) struct Lanes {
+    /// Nothing is tracked unless the program has a global access whose address a lane range can bound.
+    on: bool,
+    wave32: bool,
+    /// The mask SGPR `r` holds. Wave64: a pair is held at its even register; wave32: one register.
+    masks: Vec<Option<Set>>,
+    /// Atom assignments that cannot occur in any lane.
+    imp: Set,
+    pieces: Vec<Piece>,
+    budget: Rc<Cell<u64>>,
+    /// VGPRs whose values can reach a global access address (`relevant_vgprs`): the only ones given pieces.
+    live: Rc<Vec<bool>>,
+}
+
+/// The unsigned interval hull of the values of `r` (an unsigned interval) that satisfy `value REL other` (`holds`) or its
+/// negation, where `rel` is 0 equal, 1 not equal, 2 greater, 3 greater or equal, 4 less, 5 less or equal (RDNA2 ISA, VOPC
+/// V_CMP_{EQ,NE,GT,GE,LT,LE}_{I32,U32}). None: no value satisfies it.
+pub(crate) fn refine_range(r: (u32, u32), other: (u32, u32), signed: bool, rel: u8, holds: bool) -> Option<(u32, u32)> {
+    let rel = if holds { rel } else { [1, 0, 5, 4, 3, 2][usize::from(rel)] };
+    let sign = 1u32 << 31;
+    let domain = if signed { (i64::from(i32::MIN), i64::from(i32::MAX)) } else { (0, i64::from(u32::MAX)) };
+    let ordered = |x: u32| if signed { i64::from(x as i32) } else { i64::from(x) };
+    let (x, y) = if signed && other.0 < sign && other.1 >= sign { domain } else { (ordered(other.0), ordered(other.1)) };
+    let halves = if signed { [(r.0, r.1.min(sign - 1)), (r.0.max(sign), r.1)] } else { [r, (1, 0)] };
+    let mut result: Option<(u32, u32)> = None;
+    for (l, h) in halves {
+        if l > h {
+            continue;
+        }
+        let (mut l, mut h) = (ordered(l), ordered(h));
+        match rel {
+            0 => {
+                l = l.max(x);
+                h = h.min(y);
+            }
+            1 => {
+                if x == y {
+                    if l == x {
+                        l += 1;
+                    }
+                    if h == x {
+                        h -= 1;
+                    }
+                }
+            }
+            2 => l = l.max(x + 1),
+            3 => l = l.max(x),
+            4 => h = h.min(y - 1),
+            5 => h = h.min(y),
+            _ => return None,
+        }
+        if l <= h {
+            let (l, h) = (l as u32, h as u32);
+            result = Some(result.map_or((l, h), |(a, b)| (a.min(l), b.max(h))));
+        }
+    }
+    result
+}
+
+/// Source operand `i` of a vector instruction in the numbering of `Inst::src` (256 and up: a VGPR; below: an SGPR or an inline
+/// constant). An SDWA instruction whose selects take whole dwords and that has no modifiers is the plain instruction (RDNA2 ISA,
+/// 13.3.7 SDWA and 13.3.8 SDWAB: SRC0 is [7:0] of the SDWA dword and S0 [23] says whether it is a VGPR or an SGPR (or an inline
+/// constant, the scalar operand encoding of the ISA's source table); S1 [31] says the same for the VOP2/VOPC VSRC1 field; the
+/// selects are DST_SEL [10:8], SRC0_SEL [18:16], SRC1_SEL [26:24] with 6 = data[31:0]; DST_U [12:11], CLMP [13], OMOD [15:14] of
+/// a VOP1/VOP2 and SEXT, NEG and ABS of both sources must be clear). None: an operand not followed (DPP, a sub-dword select, a
+/// modifier).
+pub(crate) fn operand_code(ins: &Inst, i: usize) -> Option<u16> {
+    match ins.ext {
+        Ext::None => Some(ins.src(i)),
+        Ext::Sdwa(d) if matches!(ins.enc, Enc::Vop1 | Enc::Vop2 | Enc::Vopc) => {
+            let dst_ok = ins.enc == Enc::Vopc || (crate::bits(d, 8, 3) == 6 && crate::bits(d, 13, 3) == 0 && crate::bits(d, 14, 2) == 0);
+            let src_ok = crate::bits(d, 16, 3) == 6 && crate::bits(d, 19, 3) == 0 && crate::bits(d, 24, 3) == 6 && crate::bits(d, 27, 3) == 0 && crate::bits(d, 29, 1) == 0;
+            if !dst_ok || !src_ok {
+                return None;
+            }
+            match i {
+                0 => Some(if crate::bits(d, 23, 1) != 0 { crate::bits(d, 0, 8) as u16 } else { OP_VGPR0 + crate::bits(d, 0, 8) as u16 }),
+                1 if ins.enc != Enc::Vop1 => {
+                    let raw = crate::bits(ins.w0, 9, 8) as u16;
+                    Some(if crate::bits(d, 31, 1) != 0 { raw } else { OP_VGPR0 + raw })
+                }
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+fn next_mask(hi: u32) -> u32 {
+    if hi == 0 { 0 } else { u32::MAX >> hi.leading_zeros() }
+}
+
+/// Dwords a VALU instruction can write at `vdst` (over-approximated: 64-bit results two, v_mqsad_u32_u8 four).
+fn valu_dwords(name: &str) -> u16 {
+    if name.contains("mqsad_u32") {
+        4
+    } else if name.contains("64") || name.contains("qsad_pk") {
+        2
+    } else {
+        1
+    }
+}
+
+fn flat_dwords(name: &str) -> u16 {
+    if name.ends_with("x4") {
+        4
+    } else if name.ends_with("x3") {
+        3
+    } else if name.ends_with("x2") {
+        2
+    } else {
+        1
+    }
+}
+
+/// SALU ops whose destination is a 64-bit register pair.
+fn writes_pair(name: &str) -> bool {
+    name.ends_with("_b64") || name.ends_with("_u64") || name.ends_with("_i64") || name == "s_getpc_b64" || name == "s_swappc_b64"
+}
+
+/// The mask combiner named by an `s_<op>_b64`/`_b32` instruction or the stem of a saveexec form (RDNA2 ISA, SOP2 and SOP1:
+/// ANDN2 is `S0 & ~S1`, ORN2 is `S0 | ~S1`; saveexec: ANDN2 `EXEC = S0 & ~EXEC`, ORN2 `EXEC = S0 | ~EXEC`, ANDN1
+/// `EXEC = ~S0 & EXEC`, ORN1 `EXEC = ~S0 | EXEC`). `a` is S0 and `b` is S1 (EXEC for a saveexec).
+fn combine(op: &str, a: &Set, b: &Set) -> Option<Set> {
+    match op {
+        "and" => a.and(b),
+        "or" => a.or(b),
+        "xor" => a.and(&b.not()?)?.or(&a.not()?.and(b)?),
+        "andn2" => a.and(&b.not()?),
+        "orn2" => a.or(&b.not()?),
+        "andn1" => a.not()?.and(b),
+        "orn1" => a.not()?.or(b),
+        "nand" => a.and(b)?.not(),
+        "nor" => a.or(b)?.not(),
+        "xnor" => a.and(&b.not()?)?.or(&a.not()?.and(b)?)?.not(),
+        _ => None,
+    }
+}
+
+impl Lanes {
+    /// `live`: the VGPRs worth tracking (None: the program has no global access, so nothing is tracked).
+    pub(crate) fn new(live: Option<Vec<bool>>, wave32: bool) -> Lanes {
+        let mut masks = vec![None; 128];
+        masks[OP_EXEC_LO as usize] = Some(Set::atom(ENTRY_ATOM));
+        Lanes { on: live.is_some(), wave32, masks, imp: Set::empty(), pieces: Vec::new(), budget: Rc::new(Cell::new(BUDGET)), live: Rc::new(live.unwrap_or_default()) }
+    }
+
+    pub(crate) fn is_on(&self) -> bool {
+        self.on
+    }
+
+    fn charge(&self, n: u64) -> bool {
+        let b = self.budget.get();
+        if b < n {
+            self.budget.set(0);
+            false
+        } else {
+            self.budget.set(b - n);
+            true
+        }
+    }
+
+    /// Runs `f` on the truth tables of `sets` (None: too many atoms, or the budget is spent).
+    fn tt<R>(&self, sets: &[&Set], f: impl FnOnce(&Tables, &[Vec<u64>]) -> R) -> Option<R> {
+        let t = Tables::new(sets)?;
+        let cost = sets.iter().map(|s| s.size() as u64).sum::<u64>() * t.words as u64 + 1;
+        if !self.charge(cost) {
+            return None;
+        }
+        let v: Vec<Vec<u64>> = sets.iter().map(|s| t.eval(s)).collect();
+        Some(f(&t, &v))
+    }
+
+    fn equivalent(&self, a: &Set, b: &Set) -> bool {
+        a == b || self.tt(&[a, b], |t, v| (0..t.words).all(|w| (v[0][w] ^ v[1][w]) & t.mask(w) == 0)).unwrap_or(false)
+    }
+
+    fn exec(&self) -> Set {
+        self.masks[OP_EXEC_LO as usize].clone().unwrap_or_else(Set::empty)
+    }
+
+    /// EXEC is never left unknown: a write that is not followed gives it an atom of its own, an unknown set of lanes.
+    fn ensure_exec(&mut self, pc: u32) {
+        if self.masks[OP_EXEC_LO as usize].is_none() {
+            let id = atom_id(pc, K_UNKNOWN);
+            self.free_atom(id);
+            self.masks[OP_EXEC_LO as usize] = Some(Set::atom(id));
+        }
+    }
+
+    /// Everything that says something about atom `id` is dropped (masks, pieces) or widened (the care set).
+    fn free_atom(&mut self, id: u32) {
+        for m in self.masks.iter_mut() {
+            if m.as_ref().is_some_and(|s| s.mentions(id)) {
+                *m = None;
+            }
+        }
+        self.pieces.retain(|p| !p.mask.mentions(id));
+        self.exists_care(id);
+    }
+
+    /// The excluded set with atom `id` quantified out: an atom that can take any value in any lane, so an assignment stays
+    /// excluded only if it is excluded for both values.
+    fn exists_care(&mut self, id: u32) {
+        if self.imp.mentions(id) {
+            self.imp = match (self.imp.subst(id, false), self.imp.subst(id, true)) {
+                (Some(a), Some(b)) => a.and(&b).unwrap_or_else(Set::empty),
+                _ => Set::empty(),
+            };
+        }
+    }
+
+    /// Quantifies out of the excluded set every atom that no mask or piece names any more: nothing can ask about it, and what
+    /// it said about the others stays as the projection.
+    fn prune_care(&mut self) {
+        if self.imp.is_empty() {
+            return;
+        }
+        let mut used = Vec::new();
+        for m in self.masks.iter().flatten() {
+            m.collect(&mut used);
+        }
+        for p in &self.pieces {
+            p.mask.collect(&mut used);
+        }
+        used.sort_unstable();
+        used.dedup();
+        let mut cs = Vec::new();
+        self.imp.collect(&mut cs);
+        cs.sort_unstable();
+        cs.dedup();
+        for id in cs {
+            if used.binary_search(&id).is_err() {
+                self.exists_care(id);
+            }
+        }
+    }
+
+    /// Frees every atom made by an instruction in `lo_pc..=hi_pc`: a loop's back edge brings the next iteration, whose atoms are
+    /// new tests.
+    pub(crate) fn free_range(&mut self, lo_pc: u32, hi_pc: u32) {
+        if !self.on {
+            return;
+        }
+        let mut ids = Vec::new();
+        for m in self.masks.iter().flatten() {
+            m.collect(&mut ids);
+        }
+        for p in &self.pieces {
+            p.mask.collect(&mut ids);
+        }
+        self.imp.collect(&mut ids);
+        ids.sort_unstable();
+        ids.dedup();
+        for id in ids {
+            if id != ENTRY_ATOM && id / 4 >= lo_pc / 4 && id / 4 <= hi_pc / 4 {
+                self.free_atom(id);
+            }
+        }
+    }
+
+    /// The registers `lo..lo+n` are written with something not followed: a mask held there is gone.
+    fn kill(&mut self, lo: u16, n: u16) {
+        for r in lo..lo.saturating_add(n) {
+            if r < 128 {
+                let k = if self.wave32 { r } else { r & !1 };
+                self.masks[k as usize] = None;
+            }
+        }
+    }
+
+    fn set_mask(&mut self, d: u16, m: Option<Set>) {
+        if self.wave32 {
+            if d < 128 {
+                self.masks[d as usize] = m;
+            }
+        } else if d < 127 && d % 2 == 0 {
+            self.masks[d as usize] = m;
+            self.masks[d as usize + 1] = None;
+        } else {
+            self.kill(d, 2);
+        }
+    }
+
+    /// The mask scalar operand `op` holds (a pair in wave64, a register in wave32, or the constants 0 and -1).
+    fn read_mask(&self, op: u16) -> Option<Set> {
+        match op {
+            128 => Some(Set::empty()),
+            193 => Some(Set::full()),
+            0..=127 if self.wave32 || op % 2 == 0 => self.masks[op as usize].clone(),
+            _ => None,
+        }
+    }
+
+    /// `care` loses the assignments where `mask` (the register an `s_cbranch_*z` tests) is not zero.
+    pub(crate) fn is_zero(&mut self, reg: u16) {
+        if !self.on {
+            return;
+        }
+        if let Some(m) = self.read_mask(reg) {
+            if let Some(c) = self.imp.or(&m) {
+                self.imp = c;
+                self.prune_care();
+            }
+        }
+    }
+
+    /// Gives up every range fact (a loop that keeps changing).
+    pub(crate) fn widen(&mut self) {
+        self.pieces.clear();
+        self.imp = Set::empty();
+    }
+
+    fn live(&self, reg: u16) -> bool {
+        self.live.get(reg as usize).copied().unwrap_or(false)
+    }
+
+    /// VGPRs `lo..lo+n` are written with something not followed, in every lane.
+    fn drop_regs(&mut self, lo: u16, n: u16) {
+        self.pieces.retain(|p| p.reg < lo || p.reg >= lo.saturating_add(n));
+    }
+
+    /// The values VGPR `reg` holds in the lanes of `x` that can occur: None when some of them are not covered by a piece.
+    fn range_over(&self, reg: u16, x: &Set) -> Option<(u32, u32)> {
+        let ps: Vec<&Piece> = self.pieces.iter().filter(|p| p.reg == reg).collect();
+        if ps.is_empty() {
+            return None;
+        }
+        let mut sets: Vec<&Set> = vec![x, &self.imp];
+        sets.extend(ps.iter().map(|p| &p.mask));
+        self.tt(&sets, |t, v| {
+            let need: Vec<u64> = (0..t.words).map(|w| v[0][w] & !v[1][w] & t.mask(w)).collect();
+            if need.iter().all(|&w| w == 0) {
+                return None;
+            }
+            let mut covered = vec![0u64; t.words];
+            let (mut lo, mut hi) = (u32::MAX, 0u32);
+            for (k, p) in ps.iter().enumerate() {
+                if (0..t.words).any(|w| v[2 + k][w] & need[w] != 0) {
+                    for w in 0..t.words {
+                        covered[w] |= v[2 + k][w];
+                    }
+                    lo = lo.min(p.lo);
+                    hi = hi.max(p.hi);
+                }
+            }
+            (0..t.words).all(|w| need[w] & !covered[w] == 0).then_some((lo, hi))
+        })
+        .flatten()
+    }
+
+    /// The values VGPR `reg` holds in the lanes that run the instruction now (EXEC).
+    pub(crate) fn reg_range(&self, reg: u16) -> Option<(u32, u32)> {
+        if !self.on {
+            return None;
+        }
+        self.range_over(reg, &self.exec())
+    }
+
+    /// VGPR `reg` is written in the lanes of `x` with a value in `r`; lanes outside `x` keep theirs.
+    fn write_range(&mut self, reg: u16, x: &Set, r: Option<(u32, u32)>) {
+        if !self.live(reg) {
+            return;
+        }
+        let nx = x.not();
+        let mut kept = Vec::with_capacity(self.pieces.len());
+        for p in self.pieces.drain(..) {
+            if p.reg != reg {
+                kept.push(p);
+                continue;
+            }
+            match nx.as_ref().and_then(|n| p.mask.and(n)) {
+                Some(m) if !m.is_empty() => kept.push(Piece { mask: m, ..p }),
+                _ => {}
+            }
+        }
+        self.pieces = kept;
+        if let (Some((lo, hi)), false) = (r, x.is_empty()) {
+            self.pieces.push(Piece { reg, mask: x.clone(), lo, hi });
+            if let Some(i) = self.pieces.iter().position(|p| p.reg == reg).filter(|_| self.pieces.iter().filter(|p| p.reg == reg).count() > MAX_REG_PIECES) {
+                self.pieces.remove(i);
+            }
+            if self.pieces.len() > MAX_PIECES {
+                self.pieces.remove(0);
+            }
+        }
+    }
+
+    /// The range of source operand `i` of `ins` in the lanes of `x`: a VGPR's pieces, or what the scalar side proved.
+    fn operand_range(&self, ins: &Inst, i: usize, x: &Set, sr: &[Option<(u32, u32)>; 3]) -> Option<(u32, u32)> {
+        let op = operand_code(ins, i)?;
+        if op >= OP_VGPR0 {
+            self.range_over(op - OP_VGPR0, x)
+        } else {
+            sr.get(i).copied().flatten()
+        }
+    }
+
+    /// v_cmp / v_cmpx: "VCC[n] = EXEC[n] & (test passed for thread[n])"; v_cmpx writes the result to EXEC.
+    fn compare(&mut self, ins: &Inst, name: &str, sr: &[Option<(u32, u32)>; 3]) {
+        let id = atom_id(ins.pc, K_CMP);
+        self.free_atom(id);
+        self.ensure_exec(ins.pc);
+        let e = self.exec();
+        let a = Set::atom(id);
+        let m = e.and(&a);
+        let cmpx = name.starts_with("v_cmpx_");
+        let sdst = if ins.enc == Enc::Vop3 { Some(ins.vdst()) } else { ins.sdwa_sdst() };
+        if let Some(m) = &m {
+            self.refine(ins, name, sr, &e, &a, m);
+        }
+        if cmpx {
+            if let Some(d) = sdst {
+                self.kill(d, 2);
+            }
+            self.masks[OP_EXEC_LO as usize] = m;
+        } else {
+            self.set_mask(sdst.unwrap_or(OP_VCC_LO), m);
+        }
+    }
+
+    /// What a 32-bit integer compare says about the VGPR it reads, in the lanes that passed (`m`) and, when the register's
+    /// range is known, in the lanes that ran and failed.
+    fn refine(&mut self, ins: &Inst, name: &str, sr: &[Option<(u32, u32)>; 3], e: &Set, a: &Set, m: &Set) {
+        if ins.enc == Enc::Vop3 && (ins.vop3_abs() != 0 || ins.vop3_neg() != 0 || ins.vop3_clamp() || ins.vop3_omod() != 0 || ins.vop3_opsel() != 0) {
+            return;
+        }
+        if operand_code(ins, 0).is_none() || operand_code(ins, 1).is_none() {
+            return;
+        }
+        let rest = name.strip_prefix("v_cmpx_").or_else(|| name.strip_prefix("v_cmp_")).unwrap_or("");
+        let Some((rel, ty)) = rest.split_once('_') else { return };
+        let signed = match ty {
+            "u32" => false,
+            "i32" => true,
+            _ => return,
+        };
+        // S0 REL S1 (RDNA2 ISA, VOPC: V_CMP_LT_U32 is `D = (S0 < S1)`; `lg` is not equal).
+        let rel = match rel {
+            "eq" => 0u8,
+            "lg" | "ne" => 1,
+            "gt" => 2,
+            "ge" => 3,
+            "lt" => 4,
+            "le" => 5,
+            _ => return,
+        };
+        let swapped = [0u8, 1, 4, 5, 2, 3][usize::from(rel)];
+        for (v_slot, o_slot, rel) in [(0usize, 1usize, rel), (1, 0, swapped)] {
+            let Some(op) = operand_code(ins, v_slot) else { continue };
+            if op < OP_VGPR0 || !self.live(op - OP_VGPR0) {
+                continue;
+            }
+            let reg = op - OP_VGPR0;
+            let Some(other) = self.operand_range(ins, o_slot, e, sr) else { continue };
+            let na = a.not();
+            // Per piece: the lanes of the piece that ran and passed (failed) hold what the piece's own range leaves of the
+            // relation; lanes where nothing is left cannot occur (their atom assignment leaves the care set). Lanes of EXEC
+            // no piece covers pass with the full range of the register.
+            let mine: Vec<Piece> = self.pieces.iter().filter(|p| p.reg == reg).cloned().collect();
+            let mut writes: Vec<(Set, (u32, u32))> = Vec::new();
+            let mut never: Vec<Set> = Vec::new();
+            let mut covered = Set::empty();
+            let mut exact = true;
+            for p in &mine {
+                let Some(pe) = p.mask.and(e) else {
+                    exact = false;
+                    continue;
+                };
+                if pe.is_empty() {
+                    continue;
+                }
+                match covered.or(&pe) {
+                    Some(c) => covered = c,
+                    None => exact = false,
+                }
+                for (lanes, holds) in [(pe.and(a), true), (na.as_ref().and_then(|n| pe.and(n)), false)] {
+                    let Some(lanes) = lanes else { continue };
+                    if lanes.is_empty() {
+                        continue;
+                    }
+                    match refine_range((p.lo, p.hi), other, signed, rel, holds) {
+                        Some(r) => writes.push((lanes, r)),
+                        None => never.push(lanes),
+                    }
+                }
+            }
+            if mine.is_empty() || !exact {
+                // Nothing per lane is known: the passing lanes hold what the relation allows of any value.
+                if let Some(r) = refine_range((0, u32::MAX), other, signed, rel, true) {
+                    writes.push((m.clone(), r));
+                }
+            } else if let Some(rest) = covered.not().and_then(|n| m.and(&n)) {
+                if !rest.is_empty() {
+                    if let Some(r) = refine_range((0, u32::MAX), other, signed, rel, true) {
+                        writes.push((rest, r));
+                    }
+                }
+            }
+            for (x, r) in writes {
+                self.write_range(reg, &x, Some(r));
+            }
+            for x in never {
+                if let Some(c) = self.imp.or(&x) {
+                    self.imp = c;
+                }
+            }
+        }
+    }
+
+    /// The range an integer VALU instruction of the few followed gives its result in the lanes of `x` (VOP1, VOP2 or VOP3
+    /// without modifiers, no SDWA or DPP). Every rule is the ISA's operation on the operand intervals; where a result could wrap
+    /// past 2^32 nothing is claimed.
+    fn alu_range(&self, ins: &Inst, name: &str, x: &Set, sr: &[Option<(u32, u32)>; 3]) -> Option<(u32, u32)> {
+        if operand_code(ins, 0).is_none() || (ins.enc == Enc::Vop2 && operand_code(ins, 1).is_none()) {
+            return None;
+        }
+        if ins.enc == Enc::Vop3 && (ins.vop3_abs() != 0 || ins.vop3_neg() != 0 || ins.vop3_clamp() || ins.vop3_omod() != 0 || ins.vop3_opsel() != 0) {
+            return None;
+        }
+        if !matches!(ins.enc, Enc::Vop1 | Enc::Vop2 | Enc::Vop3) {
+            return None;
+        }
+        let r = |i: usize| self.operand_range(ins, i, x, sr);
+        let konst = |i: usize| r(i).filter(|(l, h)| l == h).map(|(l, _)| l);
+        let add = |a: (u32, u32), b: (u32, u32)| u32::try_from(u64::from(a.0) + u64::from(b.0)).ok().zip(u32::try_from(u64::from(a.1) + u64::from(b.1)).ok());
+        let shl = |a: (u32, u32), s: u32| ((u64::from(a.1) << s) <= u64::from(u32::MAX)).then(|| (a.0 << s, a.1 << s));
+        match name {
+            // D = S0.
+            "v_mov_b32" => r(0),
+            // D = ~S0.
+            "v_not_b32" => r(0).map(|(l, h)| (!h, !l)),
+            // D = S0 + S1 (no carry out); D = S0 - S1 (S1 - S0 for the rev form).
+            "v_add_u32" => add(r(0)?, r(1)?),
+            "v_sub_u32" | "v_subrev_u32" => {
+                let (a, b) = if name == "v_sub_u32" { (r(0)?, r(1)?) } else { (r(1)?, r(0)?) };
+                (a.0 >= b.1).then(|| (a.0 - b.1, a.1 - b.0))
+            }
+            // D.u32 = S1.u32 << S0[4:0]; D.u32 = S1.u32 >> S0[4:0]; the arithmetic shift of a non-negative value.
+            "v_lshlrev_b32" => shl(r(1)?, konst(0)? & 31),
+            "v_lshrrev_b32" => {
+                let (l, h) = r(1)?;
+                let s = konst(0)? & 31;
+                Some((l >> s, h >> s))
+            }
+            "v_ashrrev_i32" => {
+                let (l, h) = r(1)?;
+                let s = konst(0)? & 31;
+                (h < 1 << 31).then(|| (l >> s, h >> s))
+            }
+            // D = S0 & S1 is at most either operand.
+            "v_and_b32" => {
+                let (a, b) = (r(0), r(1));
+                let hi = match (a, b) {
+                    (Some(a), Some(b)) => a.1.min(b.1),
+                    (Some(a), None) | (None, Some(a)) => a.1,
+                    (None, None) => return None,
+                };
+                Some((0, hi))
+            }
+            // D = S0 | S1 and D = S0 ^ S1 stay below the next power of two of the larger operand.
+            "v_or_b32" => {
+                let (a, b) = (r(0)?, r(1)?);
+                Some((a.0.max(b.0), next_mask(a.1.max(b.1))))
+            }
+            "v_xor_b32" => {
+                let (a, b) = (r(0)?, r(1)?);
+                Some((0, next_mask(a.1.max(b.1))))
+            }
+            "v_min_u32" => {
+                let (a, b) = (r(0)?, r(1)?);
+                Some((a.0.min(b.0), a.1.min(b.1)))
+            }
+            "v_max_u32" => {
+                let (a, b) = (r(0)?, r(1)?);
+                Some((a.0.max(b.0), a.1.max(b.1)))
+            }
+            // D = S0.u[23:0] * S1.u[23:0] (low 32 bits), D = that + S2.
+            "v_mul_u32_u24" | "v_mad_u32_u24" => {
+                let (a, b) = (r(0)?, r(1)?);
+                let m = 0xFF_FFFF;
+                if a.1 > m || b.1 > m {
+                    return None;
+                }
+                let (lo, hi) = (u64::from(a.0) * u64::from(b.0), u64::from(a.1) * u64::from(b.1));
+                let (lo, hi) = if name == "v_mad_u32_u24" {
+                    let c = r(2)?;
+                    (lo + u64::from(c.0), hi + u64::from(c.1))
+                } else {
+                    (lo, hi)
+                };
+                (hi <= u64::from(u32::MAX)).then_some((lo as u32, hi as u32))
+            }
+            // D = S0 * S1 (low 32 bits).
+            "v_mul_lo_u32" => {
+                let (a, b) = (r(0)?, r(1)?);
+                let hi = u64::from(a.1) * u64::from(b.1);
+                (hi <= u64::from(u32::MAX)).then(|| ((u64::from(a.0) * u64::from(b.0)) as u32, hi as u32))
+            }
+            // D = (S0 << S1[4:0]) + S2.
+            "v_lshl_add_u32" => add(shl(r(0)?, konst(1)? & 31)?, r(2)?),
+            // D = (S0 + S1) << S2[4:0].
+            "v_add_lshl_u32" => shl(add(r(0)?, r(1)?)?, konst(2)? & 31),
+            // D = (S0 << S1[4:0]) | S2: at least either side, at most their sum.
+            "v_lshl_or_b32" => {
+                let a = shl(r(0)?, konst(1)? & 31)?;
+                let c = r(2)?;
+                Some((a.0.max(c.0), add(a, c)?.1))
+            }
+            // D = (S0 & S1) | S2.
+            "v_and_or_b32" => {
+                let (a, b, c) = (r(0), r(1), r(2)?);
+                let hi = match (a, b) {
+                    (Some(a), Some(b)) => a.1.min(b.1),
+                    (Some(a), None) | (None, Some(a)) => a.1,
+                    (None, None) => return None,
+                };
+                Some((c.0, u32::try_from(u64::from(hi) + u64::from(c.1)).ok()?))
+            }
+            // D = S0 | S1 | S2.
+            "v_or3_b32" => {
+                let (a, b, c) = (r(0)?, r(1)?, r(2)?);
+                Some((a.0.max(b.0).max(c.0), add(add(a, b)?, c)?.1))
+            }
+            // D = S0 + S1 + S2.
+            "v_add3_u32" => add(add(r(0)?, r(1)?)?, r(2)?),
+            // D = (S0 ^ S1) + S2.
+            "v_xad_u32" => {
+                let (a, b, c) = (r(0)?, r(1)?, r(2)?);
+                add((0, next_mask(a.1.max(b.1))), c).map(|(_, hi)| (c.0, hi))
+            }
+            // D.u = (S0.u >> S1.u[4:0]) & ((1 << S2.u[4:0]) - 1).
+            "v_bfe_u32" => {
+                let w = konst(2)? & 31;
+                let mask = (1u32 << w) - 1;
+                match (r(0), konst(1)) {
+                    (Some((_, h)), Some(off)) => Some((0, (h >> (off & 31)).min(mask))),
+                    _ => Some((0, mask)),
+                }
+            }
+            // D = VCC[lane] ? S1 : S0: one of the two sources, whatever the mask says.
+            "v_cndmask_b32" => {
+                let (a, b) = (r(0)?, r(1)?);
+                Some((a.0.min(b.0), a.1.max(b.1)))
+            }
+            // D = popcount(S0 & lanes below this one) + S1: at most 32 set bits are counted (RDNA2 ISA, V_MBCNT_{LO,HI}_U32_B32).
+            "v_mbcnt_lo_u32_b32" | "v_mbcnt_hi_u32_b32" => {
+                let b = r(1)?;
+                Some((b.0, u32::try_from(u64::from(b.1) + 32).ok()?))
+            }
+            // D = popcount(S0) + S1.
+            "v_bcnt_u32_b32" => {
+                let b = r(1)?;
+                Some((b.0, u32::try_from(u64::from(b.1) + 32).ok()?))
+            }
+            _ => None,
+        }
+    }
+
+    fn valu(&mut self, ins: &Inst, name: &str, sr: &[Option<(u32, u32)>; 3]) {
+        let ex = self.exec();
+        let d = ins.vdst();
+        let n = valu_dwords(name);
+        let range = self.alu_range(ins, name, &ex, sr);
+        self.write_range(d, &ex, range);
+        for k in 1..n {
+            self.write_range(d + k, &ex, None);
+        }
+    }
+
+    /// Effect of one instruction on the masks and ranges. `sr` holds the intervals the scalar side proved for the instruction's
+    /// source operands 0 to 2 that are not VGPRs.
+    pub(crate) fn step(&mut self, ins: &Inst, sr: &[Option<(u32, u32)>; 3]) {
+        if !self.on {
+            return;
+        }
+        self.ensure_exec(ins.pc);
+        self.step_inner(ins, sr);
+        self.ensure_exec(ins.pc);
+    }
+
+    fn step_inner(&mut self, ins: &Inst, sr: &[Option<(u32, u32)>; 3]) {
+        let Some(name) = ins.base_name() else {
+            self.masks.fill(None);
+            self.pieces.clear();
+            return;
+        };
+        match ins.enc {
+            Enc::Sop1 => self.sop1(ins, name),
+            Enc::Sop2 => self.sop2(ins, name),
+            Enc::Sopk => self.kill(ins.sdst(), if writes_pair(name) { 2 } else { 1 }),
+            Enc::Smem => {
+                if name.starts_with("s_store") || name.starts_with("s_buffer_store") {
+                    return;
+                }
+                let n = if name.ends_with("dwordx16") {
+                    16
+                } else if name.ends_with("dwordx8") {
+                    8
+                } else if name.ends_with("dwordx4") {
+                    4
+                } else if name.ends_with("dwordx2") {
+                    2
+                } else if name.ends_with("dword") {
+                    1
+                } else {
+                    4
+                };
+                self.kill(ins.sdst(), n);
+            }
+            Enc::Sopc | Enc::Sopp | Enc::Exp => {}
+            Enc::Vopc => self.compare(ins, name, sr),
+            Enc::Vop3 if crate::vop3_kind(ins.op) == crate::Vop3Kind::FromVopc => self.compare(ins, name, sr),
+            Enc::Vop1 | Enc::Vop2 | Enc::Vop3 | Enc::Vop3p | Enc::Vintrp => {
+                // Results in SGPRs.
+                if matches!(name, "v_readfirstlane_b32" | "v_readlane_b32") {
+                    self.kill(ins.vdst(), 1);
+                    return;
+                }
+                if ins.enc == Enc::Vop3 && ins.is_vop3b() {
+                    self.kill(ins.vop3_sdst(), 2);
+                }
+                if ins.enc == Enc::Vop2 && name.contains("_co_") {
+                    self.kill(OP_VCC_LO, 2);
+                }
+                // Results in VGPRs.
+                if name.starts_with("v_swap") || name.starts_with("v_movrel") {
+                    self.pieces.clear();
+                    return;
+                }
+                // v_writelane writes one lane whatever EXEC says.
+                if name == "v_writelane_b32" {
+                    self.drop_regs(ins.vdst(), 1);
+                    return;
+                }
+                self.valu(ins, name, sr);
+            }
+            Enc::Ds => self.drop_regs(ins.vdst(), 4),
+            Enc::Mubuf | Enc::Mtbuf => {
+                if !name.contains("_store") {
+                    // The components named, and the status dword of tfe (MUBUF and MTBUF word 1 bit 23, "TFE [55]").
+                    let comps = if name.ends_with("xyzw") || name.ends_with("x4") {
+                        4
+                    } else if name.ends_with("xyz") || name.ends_with("x3") {
+                        3
+                    } else if name.ends_with("xy") || name.ends_with("x2") {
+                        2
+                    } else {
+                        1
+                    };
+                    self.write_exec_none(ins.vdst(), comps + crate::bits(ins.w1, 23, 1) as u16);
+                }
+            }
+            Enc::Mimg => {
+                if !name.starts_with("image_store") {
+                    let comps = if name.starts_with("image_gather4") { 4 } else { (ins.mimg_dmask().count_ones() as u16).max(1) };
+                    // Plus the status dwords of tfe and lwe (MIMG word 0 bits 16 and 17, "TFE [16]", "LWE [17]").
+                    self.write_exec_none(ins.vdst(), comps + crate::bits(ins.w0, 16, 2).count_ones() as u16);
+                }
+            }
+            Enc::Flat | Enc::Global | Enc::Scratch => {
+                if !name.contains("_store") {
+                    self.write_exec_none(ins.vdst(), flat_dwords(name));
+                }
+            }
+        }
+    }
+
+    /// VGPRs `lo..lo+n` are written with something not followed, in the lanes of EXEC.
+    fn write_exec_none(&mut self, lo: u16, n: u16) {
+        let ex = self.exec();
+        for r in lo..lo.saturating_add(n) {
+            self.write_range(r, &ex, None);
+        }
+    }
+
+    fn sop1(&mut self, ins: &Inst, name: &str) {
+        let (d, s) = (ins.sdst(), ins.ssrc0());
+        let wide = !self.wave32;
+        let width_ok = |n: &str| if wide { n.ends_with("_b64") } else { n.ends_with("_b32") };
+        // S_<OP>_SAVEEXEC: "D.u64 = EXEC; EXEC = <op>(S0.u64, EXEC); SCC = (EXEC != 0)".
+        if let Some(stem) = name.strip_suffix("_saveexec_b64").or_else(|| name.strip_suffix("_saveexec_b32")) {
+            let op = stem.strip_prefix("s_").unwrap_or(stem);
+            let old = self.masks[OP_EXEC_LO as usize].clone();
+            let new = match (width_ok(name), self.read_mask(s), &old) {
+                (true, Some(v), Some(e)) => combine(op, &v, e),
+                _ => None,
+            };
+            self.set_mask(d, if width_ok(name) { old } else { None });
+            self.masks[OP_EXEC_LO as usize] = new;
+            return;
+        }
+        match name {
+            "s_mov_b64" | "s_mov_b32" if width_ok(name) => {
+                let v = self.read_mask(s);
+                self.set_mask(d, v);
+            }
+            "s_not_b64" | "s_not_b32" if width_ok(name) => {
+                let v = self.read_mask(s).and_then(|v| v.not());
+                self.set_mask(d, v);
+            }
+            "s_movreld_b32" | "s_movreld_b64" => self.masks.fill(None),
+            _ => {
+                self.kill(d, if writes_pair(name) { 2 } else { 1 });
+                if name.contains("exec") {
+                    self.kill(OP_EXEC_LO, 2);
+                }
+            }
+        }
+    }
+
+    fn sop2(&mut self, ins: &Inst, name: &str) {
+        let d = ins.sdst();
+        let wide = !self.wave32;
+        let width_ok = if wide { name.ends_with("_b64") } else { name.ends_with("_b32") };
+        let stem = name.strip_suffix("_b64").or_else(|| name.strip_suffix("_b32")).and_then(|n| n.strip_prefix("s_"));
+        match stem {
+            // RDNA2 ISA, SOP2: S_AND, S_OR, S_XOR, S_ANDN2, S_ORN2, S_NAND, S_NOR, S_XNOR on the whole mask.
+            Some(op @ ("and" | "or" | "xor" | "andn2" | "orn2" | "nand" | "nor" | "xnor")) if width_ok => {
+                let v = match (self.read_mask(ins.ssrc0()), self.read_mask(ins.ssrc1())) {
+                    (Some(a), Some(b)) => combine(op, &a, &b),
+                    _ => None,
+                };
+                self.set_mask(d, v);
+            }
+            // RDNA2 ISA, SOP2: S_CSELECT_B64 `D.u64 = SCC ? S0.u64 : S1.u64`. The SCC is one value for the whole wave; treating
+            // it as a per-lane atom is a superset of that.
+            Some("cselect") if width_ok => {
+                let id = atom_id(ins.pc, K_SCC);
+                self.free_atom(id);
+                let c = Set::atom(id);
+                let v = match (self.read_mask(ins.ssrc0()), self.read_mask(ins.ssrc1())) {
+                    (Some(a), Some(b)) => c.not().and_then(|nc| a.and(&c)?.or(&b.and(&nc)?)),
+                    _ => None,
+                };
+                self.set_mask(d, v);
+            }
+            _ => self.kill(d, if writes_pair(name) { 2 } else { 1 }),
+        }
+    }
+
+    /// Joins the state of another path into this one (`join_pc`: the block both reach); returns whether it changed.
+    pub(crate) fn merge(&mut self, o: &Lanes, join_pc: u32) -> bool {
+        if !self.on {
+            return false;
+        }
+        let mut changed = false;
+        // The join's own atom is an unknown set that stands for EXEC at the block entry; an older one in the other path is a
+        // different set.
+        let mut b = o.clone();
+        let jid = atom_id(join_pc, K_JOIN);
+        b.free_atom(jid);
+        // The pieces first (they read both care sets as they were).
+        let pieces = self.join_pieces(&b);
+        for r in 0..self.masks.len() {
+            let same = match (&self.masks[r], &b.masks[r]) {
+                (Some(x), Some(y)) => x == y || self.equivalent(x, y),
+                _ => false,
+            };
+            if !same && self.masks[r].is_some() {
+                if r == OP_EXEC_LO as usize {
+                    let j = Set::atom(jid);
+                    if self.masks[r].as_ref() != Some(&j) {
+                        self.masks[r] = Some(j);
+                        changed = true;
+                    }
+                } else {
+                    self.masks[r] = None;
+                    changed = true;
+                }
+            }
+        }
+        if self.masks[OP_EXEC_LO as usize].is_none() {
+            self.masks[OP_EXEC_LO as usize] = Some(Set::atom(jid));
+            changed = true;
+        }
+        // What cannot occur shrinks to what neither path can have.
+        let imp = self.imp.and(&b.imp).unwrap_or_else(Set::empty);
+        if imp != self.imp && !self.equivalent(&imp, &self.imp) {
+            self.imp = imp;
+            changed = true;
+        }
+        if pieces != canon_pieces(self.pieces.clone()) {
+            self.pieces = pieces;
+            changed = true;
+        }
+        self.prune_care();
+        changed
+    }
+
+    /// The pieces both paths agree on: per lane, the hull of what either path says; a lane only one path can have takes that
+    /// path's piece.
+    fn join_pieces(&self, o: &Lanes) -> Vec<Piece> {
+        let mut out: Vec<Piece> = Vec::new();
+        let mut regs: Vec<u16> = self.pieces.iter().chain(o.pieces.iter()).map(|p| p.reg).collect();
+        regs.sort_unstable();
+        regs.dedup();
+        for reg in regs {
+            let p1: Vec<&Piece> = self.pieces.iter().filter(|p| p.reg == reg).collect();
+            let p2: Vec<&Piece> = o.pieces.iter().filter(|p| p.reg == reg).collect();
+            if p1 == p2 {
+                out.extend(p1.into_iter().cloned());
+                continue;
+            }
+            let push = |_this: &Lanes, mask: Option<Set>, lo: u32, hi: u32, out: &mut Vec<Piece>| {
+                if let Some(m) = mask {
+                    if !m.is_empty() && !out.iter().any(|p| p.reg == reg && p.mask == m && p.lo <= lo && p.hi >= hi) && out.iter().filter(|p| p.reg == reg).count() < MAX_REG_PIECES {
+                        out.push(Piece { reg, mask: m, lo, hi });
+                    }
+                }
+            };
+            for a in &p1 {
+                for b in &p2 {
+                    push(self, a.mask.and(&b.mask), a.lo.min(b.lo), a.hi.max(b.hi), &mut out);
+                }
+                push(self, a.mask.and(&o.imp), a.lo, a.hi, &mut out);
+            }
+            for b in &p2 {
+                push(self, b.mask.and(&self.imp), b.lo, b.hi, &mut out);
+            }
+        }
+        out.truncate(MAX_PIECES);
+        canon_pieces(out)
+    }
+}
+
+/// The pieces in one fixed form: pieces of one register with the same range are one piece (the union of their lanes), a piece
+/// whose lanes lie inside those of a piece with a range that holds its own is dropped, and the order is fixed. The same facts
+/// then always have the same form, so a join that learns nothing new leaves the pieces as they were.
+fn canon_pieces(mut v: Vec<Piece>) -> Vec<Piece> {
+    v.sort_by_key(|p| (p.reg, p.lo, p.hi));
+    let mut out: Vec<Piece> = Vec::with_capacity(v.len());
+    for p in v {
+        match out.last_mut() {
+            Some(q) if q.reg == p.reg && q.lo == p.lo && q.hi == p.hi => match q.mask.or(&p.mask) {
+                Some(m) => q.mask = m,
+                None => out.push(p),
+            },
+            _ => out.push(p),
+        }
+    }
+    let keep: Vec<bool> = (0..out.len())
+        .map(|i| {
+            !out.iter().enumerate().any(|(j, q)| {
+                j != i && q.reg == out[i].reg && q.lo <= out[i].lo && q.hi >= out[i].hi && (q.lo, q.hi) != (out[i].lo, out[i].hi) && out[i].mask.and(&q.mask).is_some_and(|m| m == out[i].mask)
+            })
+        })
+        .collect();
+    let mut k = keep.into_iter();
+    out.retain(|_| k.next().unwrap_or(true));
+    out
+}
+
+/// The VGPRs whose values can reach the address of a global access that takes an SGPR base: the register the access reads and,
+/// transitively, every VGPR a VALU instruction that writes one of them reads. None when the program has no such access.
+pub(crate) fn relevant_vgprs(code: &[Inst]) -> Option<Vec<bool>> {
+    let mut live = vec![false; 256];
+    let mut any = false;
+    for ins in code {
+        if ins.enc == Enc::Global && ins.flat_saddr() != crate::OP_NULL && ins.flat_saddr() != crate::OP_EXEC_HI {
+            if let Some(l) = live.get_mut(ins.flat_addr() as usize) {
+                *l = true;
+                any = true;
+            }
+        }
+    }
+    if !any {
+        return None;
+    }
+    loop {
+        let mut grew = false;
+        for ins in code {
+            if !matches!(ins.enc, Enc::Vop1 | Enc::Vop2 | Enc::Vop3 | Enc::Vop3p | Enc::Vintrp) {
+                continue;
+            }
+            let name = ins.base_name().unwrap_or("");
+            let d = usize::from(ins.vdst());
+            let n = usize::from(valu_dwords(name));
+            if !(d..d + n).any(|r| live.get(r).copied().unwrap_or(false)) {
+                continue;
+            }
+            let nsrc = match ins.enc {
+                Enc::Vop1 => 1,
+                Enc::Vop2 => 2,
+                Enc::Vop3 | Enc::Vop3p => 3,
+                _ => 0,
+            };
+            for i in 0..nsrc {
+                let Some(op) = operand_code(ins, i) else { continue };
+                if op >= OP_VGPR0 && !live[usize::from(op - OP_VGPR0)] {
+                    live[usize::from(op - OP_VGPR0)] = true;
+                    grew = true;
+                }
+            }
+        }
+        if !grew {
+            break;
+        }
+    }
+    Some(live)
+}
+
+/// Whether the program is wave32: it writes EXEC as a 32-bit mask (a `_b32` saveexec form or a `_b32` mask operation writing
+/// EXEC) and no instruction treats EXEC as a 64-bit mask. Anything else is read as wave64.
+pub(crate) fn is_wave32(code: &[Inst]) -> bool {
+    let (mut w32, mut w64) = (false, false);
+    for ins in code {
+        let name = ins.base_name().unwrap_or("");
+        match ins.enc {
+            Enc::Sop1 | Enc::Sop2 => {
+                let exec_dst = ins.sdst() == OP_EXEC_LO;
+                let uses_exec = exec_dst || ins.ssrc0() == OP_EXEC_LO || (ins.enc == Enc::Sop2 && ins.ssrc1() == OP_EXEC_LO);
+                if name.ends_with("_saveexec_b32") || (exec_dst && name.ends_with("_b32") && !name.starts_with("s_mov")) {
+                    w32 = true;
+                }
+                if name.ends_with("_saveexec_b64") || (uses_exec && name.ends_with("_b64")) {
+                    w64 = true;
+                }
+            }
+            _ => {}
+        }
+    }
+    w32 && !w64
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn atoms(n: u32) -> Vec<Set> {
+        (0..n).map(|i| Set::atom(i * 4)).collect()
+    }
+
+    /// The set algebra the lane facts rest on: De Morgan, absorption, merging of cubes that differ in one literal, and
+    /// substitution of a constant for an atom.
+    #[test]
+    fn set_algebra() {
+        let a = atoms(3);
+        let (x, y, z) = (&a[0], &a[1], &a[2]);
+        let xy = x.and(y).unwrap();
+        // x | (x & y) = x.
+        assert_eq!(x.or(&xy).unwrap(), *x);
+        // (x & y) | (x & !y) = x.
+        assert_eq!(xy.or(&x.and(&y.not().unwrap()).unwrap()).unwrap(), *x);
+        // !(x & y) = !x | !y, and its complement is x & y again.
+        let n = xy.not().unwrap();
+        assert_eq!(n, x.not().unwrap().or(&y.not().unwrap()).unwrap());
+        assert_eq!(n.not().unwrap(), xy);
+        // x & !x is empty, x | !x is everything.
+        assert!(x.and(&x.not().unwrap()).unwrap().is_empty());
+        assert!(x.or(&x.not().unwrap()).unwrap().is_full());
+        // Setting x true in (x & z) | y leaves z | y; setting it false leaves y.
+        let f = x.and(z).unwrap().or(y).unwrap();
+        assert_eq!(f.subst(0, true).unwrap(), z.or(y).unwrap());
+        assert_eq!(f.subst(0, false).unwrap(), *y);
+    }
+
+    /// A set that would need more cubes than the cap is not built (its user keeps nothing).
+    #[test]
+    fn oversized_sets_are_not_built() {
+        // (a0 | b0) & (a1 | b1) & ... has 2^n cubes.
+        let mut acc = Set::full();
+        let mut built = true;
+        for i in 0..12u32 {
+            let t = Set::atom(8 * i).or(&Set::atom(8 * i + 4)).unwrap();
+            match acc.and(&t) {
+                Some(s) => acc = s,
+                None => {
+                    built = false;
+                    break;
+                }
+            }
+        }
+        assert!(!built);
+    }
+}

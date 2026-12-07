@@ -38,11 +38,10 @@ pub struct Vsharp {
     pub dst_sel: u16,
     pub format: u8,
     pub add_tid: bool,
-    /// Range check: 0 structured (index and offset), 1 structured (index),
-    /// 2 none, 3 raw (byte offset). Values from LLVM's MLIR AMDGPU lowering
-    /// (makeBufferRsrc: "0 = structured, 1 = check index, 2 = none, 3 =
-    /// either swizzles or testing against offset field"); the title's raw
-    /// buffers use 3.
+    /// Range check (RDNA2 ISA 8.1.5 table 35): 0 index and offset, 1 index,
+    /// 2 only NumRecords == 0, 3 raw (byte offset against NumRecords; a
+    /// swizzled strided surface checks index and offset against the
+    /// stride). The title's raw buffers use 3.
     pub oob_select: u8,
     pub raw: [u32; 4],
 }
@@ -61,23 +60,41 @@ impl Vsharp {
         }
     }
 
-    /// Bytes addressable through the descriptor (None: no bounds check).
+    /// SWIZZLE_ENABLE: word 1 bit 31 (Mesa `S_008F04_SWIZZLE_ENABLE_GFX6`; word 1 bit 30 is CACHE_SWIZZLE).
+    pub fn swizzle_en(&self) -> bool {
+        self.raw[1] >> 31 != 0
+    }
+
+    /// Whether NUM_RECORDS counts records of `stride` bytes. RDNA2 ISA 8.1.5 (tables 33 and 35): the structured checks
+    /// (OOB_SELECT 0 and 1) compare the index with NumRecords, and raw OOB_SELECT 3 does so only for a swizzled, strided
+    /// surface (it checks `offset + payload > NumRecords` in bytes otherwise); NumRecords is in bytes when the stride is 0 or
+    /// the surface is not swizzled, and in records otherwise (table 33, the rule OOB_SELECT 2 leaves).
+    fn counts_records(&self) -> bool {
+        self.stride != 0
+            && match self.oob_select {
+                0 | 1 => true,
+                _ => self.swizzle_en(),
+            }
+    }
+
+    /// Bytes addressable through the descriptor (None: no bounds check). OOB_SELECT 2 checks only `NumRecords == 0`
+    /// (table 35): everything is out of bounds then, and nothing otherwise.
     pub fn byte_size(&self) -> Option<u64> {
         if self.oob_select == 2 {
-            return None;
+            return (self.num_records == 0).then_some(0);
         }
         Some(self.extent())
     }
 
     /// Bytes the descriptor describes (whatever its range check).
     pub fn extent(&self) -> u64 {
-        if self.stride == 0 { self.num_records as u64 } else { self.num_records as u64 * self.stride as u64 }
+        if self.counts_records() { self.num_records as u64 * self.stride as u64 } else { self.num_records as u64 }
     }
 
-    /// Records an index may address (structured range checks: an index at
+    /// Records an index may address (the index checks: an index at
     /// or beyond reads 0 and drops writes); u32::MAX when not checked.
     pub fn index_limit(&self) -> u32 {
-        if self.oob_select <= 1 && self.stride != 0 { self.num_records } else { u32::MAX }
+        if self.stride != 0 && (self.oob_select <= 1 || (self.oob_select == 3 && self.swizzle_en())) { self.num_records } else { u32::MAX }
     }
 }
 
@@ -136,6 +153,30 @@ mod tests {
         assert_eq!(v.format, 75);
         assert_eq!(v.dst_sel, 0xFAC);
         assert_eq!(v.byte_size(), Some(0x8000));
+    }
+
+    /// RDNA2 ISA 8.1.5 tables 33 and 35: the structured checks count records, raw OOB_SELECT 3 counts bytes unless the
+    /// surface is swizzled and strided, and OOB_SELECT 2 only tells NumRecords == 0 from the rest.
+    #[test]
+    fn range_check_selects_size_the_buffer() {
+        // Word 1: stride 16 in bits 16..30, swizzle enable in bit 31.
+        let v = |oob: u32, swizzle: bool, stride: u32| Vsharp::decode(&[0, stride << 16 | (swizzle as u32) << 31, 100, oob << 28]);
+        for (oob, swizzle, stride, bytes, limit) in [
+            (0, false, 16, Some(1600), 100),
+            (1, false, 16, Some(1600), 100),
+            (1, false, 0, Some(100), u32::MAX),
+            // Raw: bytes, even for a strided descriptor, until it is swizzled and strided.
+            (3, false, 16, Some(100), u32::MAX),
+            (3, false, 0, Some(100), u32::MAX),
+            (3, true, 0, Some(100), u32::MAX),
+            (3, true, 16, Some(1600), 100),
+            (2, false, 16, None, u32::MAX),
+        ] {
+            let d = v(oob, swizzle, stride);
+            assert_eq!((d.byte_size(), d.index_limit()), (bytes, limit), "oob {oob} swizzle {swizzle} stride {stride}");
+        }
+        // No records: out of bounds everywhere under every check.
+        assert_eq!(Vsharp::decode(&[0, 0, 0, 2 << 28]).byte_size(), Some(0));
     }
 }
 

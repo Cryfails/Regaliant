@@ -346,24 +346,38 @@ fn rt_vsharp(tr: &mut T, r: usize, sr: u32) -> R<super::RtVsharp> {
     let st = e(tr.b.shift_right_logical(u, None, w1, sixteen))?;
     let m14 = tr.u(0x3FFF);
     let stride = e(tr.b.bitwise_and(u, None, st, m14))?;
-    // OOB_SELECT (word 3 bits 28-29): 2 checks nothing.
+    // OOB_SELECT (word 3 bits 28-29), RDNA2 ISA 8.1.5 table 35: 0 and 1 check the index against NumRecords (0 also the offset
+    // against the stride); 2 checks only NumRecords == 0; 3 (raw) checks the byte offset against NumRecords, unless the
+    // surface is swizzled (word 1 bit 31, SWIZZLE_ENABLE) and strided, which checks the index against NumRecords and the
+    // offset against the stride. NumRecords is bytes when the stride is 0 or the surface is not swizzled (table 33) and
+    // records otherwise; an index-checked buffer counts records (Mesa: GFX10 structured buffers hold NUM_RECORDS in units of
+    // STRIDE).
     let k28 = tr.u(28);
     let os = e(tr.b.shift_right_logical(u, None, w3, k28))?;
     let three = tr.u(3);
     let os = e(tr.b.bitwise_and(u, None, os, three))?;
     let two = tr.u(2);
     let one = tr.u(1);
+    let k31 = tr.u(31);
+    let sw = e(tr.b.shift_right_logical(u, None, w1, k31))?;
+    let swizzled = e(tr.b.i_equal(b, None, sw, one))?;
     let unchecked = e(tr.b.i_equal(b, None, os, two))?;
     let z = tr.u(0);
-    let structured = e(tr.b.i_not_equal(b, None, stride, z))?;
-    let idx_checked = e(tr.b.u_less_than_equal(b, None, os, one))?;
-    let idx_checked = e(tr.b.logical_and(b, None, idx_checked, structured))?;
+    let strided = e(tr.b.i_not_equal(b, None, stride, z))?;
+    let idx_mode = e(tr.b.u_less_than_equal(b, None, os, one))?;
+    let raw_mode = e(tr.b.i_equal(b, None, os, three))?;
+    let raw_swizzled = e(tr.b.logical_and(b, None, raw_mode, swizzled))?;
+    let idx_mode = e(tr.b.logical_or(b, None, idx_mode, raw_swizzled))?;
+    let idx_checked = e(tr.b.logical_and(b, None, idx_mode, strided))?;
     let all = tr.u(u32::MAX);
     let limit = e(tr.b.select(u, None, idx_checked, w2, all))?;
     let bytes = e(tr.b.i_mul(u, None, w2, stride))?;
-    let extent = e(tr.b.select(u, None, structured, bytes, w2))?;
+    let extent = e(tr.b.select(u, None, idx_checked, bytes, w2))?;
     let extent = e(tr.b.i_add(u, None, extent, bias))?;
-    let range = e(tr.b.select(u, None, unchecked, all, extent))?;
+    // OOB_SELECT 2 is out of bounds only for NumRecords == 0.
+    let none = e(tr.b.i_equal(b, None, w2, z))?;
+    let free = e(tr.b.select(u, None, none, z, all))?;
+    let range = e(tr.b.select(u, None, unchecked, free, extent))?;
     Ok(super::RtVsharp { r, base, bias, stride, limit, range })
 }
 

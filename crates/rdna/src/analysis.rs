@@ -8,6 +8,7 @@
 //! merged at joins (values that differ between paths become unknown), so a
 //! register clobbered on one branch does not affect the others.
 
+use crate::lanes::{self, Lanes};
 use crate::{Enc, Inst};
 use std::collections::{BTreeSet, HashSet, VecDeque};
 use crate::HashMap;
@@ -214,8 +215,9 @@ struct State {
 }
 
 impl State {
-    /// Merges another path's state into this one; returns whether it changed.
-    fn merge(&mut self, o: &State, widen: bool, bounds: Option<&[u32]>) -> bool {
+    /// Merges another path's state into this one.
+    /// Returns whether the scalar facts changed and whether the lane facts did.
+    fn merge(&mut self, o: &State, widen: bool, bounds: Option<&[u32]>, join_pc: u32) -> (bool, bool) {
         let mut changed = false;
         // The interval of each register on either path (a `Const` is the interval of its one value); `widen` gives it up
         // (a loop whose entry keeps changing). At a loop head (`bounds` given) an end that moves out jumps to the next
@@ -252,8 +254,8 @@ impl State {
         }
         let before = self.lanes.len();
         self.lanes.retain(|(k, v)| o.lanes.iter().any(|(k2, v2)| k2 == k && v2 == v));
-        let lm = self.lm.merge(&o.lm);
-        changed || self.lanes.len() != before || lm
+        let lm = self.lm.merge(&o.lm, join_pc);
+        (changed || self.lanes.len() != before, lm)
     }
     /// The interval of values scalar register `r` holds: a `Const`'s value, or what `rng` proves.
     fn range(&self, r: u16) -> Option<(u32, u32)> {
@@ -288,7 +290,7 @@ impl State {
     /// Scalar register `r` holds an unknown value inside `lo..=hi` (unsigned).
     fn set_range(&mut self, r: u16, lo: u32, hi: u32) {
         self.set(r, Prov::Unknown);
-        if (r as usize) < self.s.len() && r != crate::OP_NULL {
+        if (r as usize) < self.s.len() && r != crate::OP_NULL && (lo, hi) != (0, u32::MAX) {
             self.rng[r as usize] = Some((lo, hi));
         }
     }
@@ -303,485 +305,7 @@ impl State {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Per-lane value ranges under the EXEC mask.
-//
-// A global load adds a per-lane 32-bit VGPR offset to its SGPR base (RDNA2
-// ISA, "Flat, Global and Scratch Microcode Formats": "Use the SGPR to provide
-// a base address; the VGPR provides a 32-bit offset per lane"), so how many
-// bytes of the base the load can reach follows from the largest value that
-// VGPR can hold in a lane that executes the load. A lane that does not
-// execute it does not matter ("A thread only writes a result if the
-// associated bit in the EXEC mask is set to 1"), so ranges are kept per set of
-// lanes, and a set of lanes is a boolean function of a few per-lane facts.
-//
-// Masks (EXEC, an SGPR pair that holds one) are truth tables over at most six
-// atoms: atom 0 is the EXEC bit the wave started with, every v_cmp/v_cmpx that
-// runs gets an atom of its own (its per-lane test result). A mask is a u64
-// whose bit `k` is the mask's value for the atom assignment `k` (bit `i` of
-// `k` is atom `i`). The care set (`Lanes::care`) holds the assignments that
-// can still occur (an s_cbranch_execz that is taken says EXEC is zero in
-// every lane, so assignments with EXEC set cannot occur on that edge).
-// A piece says: in the lanes of `mask` (that are in the care set) VGPR `reg`
-// holds a value in `lo..=hi`. A lane that no piece covers is unknown.
-// Everything not followed is unknown: no widening and no guess.
-// ---------------------------------------------------------------------------
-
-type Tt = u64;
-const ATOMS: usize = 6;
-/// Truth table of atom `i`: bit `k` is bit `i` of `k`.
-const ATOM_TT: [Tt; ATOMS] = [0xAAAA_AAAA_AAAA_AAAA, 0xCCCC_CCCC_CCCC_CCCC, 0xF0F0_F0F0_F0F0_F0F0, 0xFF00_FF00_FF00_FF00, 0xFFFF_0000_FFFF_0000, 0xFFFF_FFFF_0000_0000];
-/// Index of the pair EXEC (s126, s127) in `Lanes::pair`.
-const EXEC_PAIR: usize = 63;
-const MAX_PIECES: usize = 48;
-
-/// Whether truth table `t` depends on atom `i`.
-fn depends(t: Tt, i: usize) -> bool {
-    ((t >> (1 << i)) ^ t) & !ATOM_TT[i] != 0
-}
-
-/// `t` with atom `i` quantified out existentially: an assignment is in the
-/// result when it is in `t` for either value of atom `i`. A freed atom can
-/// take any value in any lane, so the care set may only grow; keeping only
-/// the assignments in `t` for both values would drop lanes that can occur
-/// and let a piece look like it covers every lane that runs a load.
-fn exists_atom(t: Tt, i: usize) -> Tt {
-    let s = 1 << i;
-    let either = (t | (t >> s)) & !ATOM_TT[i];
-    either | (either << s)
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct Piece {
-    reg: u16,
-    mask: Tt,
-    lo: u32,
-    hi: u32,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct Lanes {
-    /// Mask held by SGPR pair `r / 2` (r even), None when not known.
-    pair: [Option<Tt>; 64],
-    /// Pc of the compare that made atom `i` (atom 0: the wave's entry EXEC).
-    atom_pc: [Option<u32>; ATOMS],
-    /// Atom assignments that can occur.
-    care: Tt,
-    pieces: Vec<Piece>,
-}
-
-/// Value of an inline constant or literal source operand.
-fn const_value(ins: &Inst, op: u16) -> Option<u32> {
-    match op {
-        128 => Some(0),
-        129..=192 => Some((op - 128) as u32),
-        193..=208 => Some((-((op - 192) as i32)) as u32),
-        crate::OP_LITERAL => ins.lit,
-        _ => None,
-    }
-}
-
-/// Dwords a VALU instruction can write at `vdst` (over-approximated: 64-bit
-/// results two, v_mqsad_u32_u8 four).
-fn valu_dwords(name: &str) -> u16 {
-    if name.contains("mqsad_u32") {
-        4
-    } else if name.contains("64") || name.contains("qsad_pk") {
-        2
-    } else {
-        1
-    }
-}
-
-/// Dwords a flat/global/scratch instruction can write at `vdst`.
-fn flat_dwords(name: &str) -> u16 {
-    if name.ends_with("x4") {
-        4
-    } else if name.ends_with("x3") {
-        3
-    } else if name.ends_with("x2") {
-        2
-    } else {
-        1
-    }
-}
-
-impl Lanes {
-    fn new() -> Lanes {
-        let mut pair = [None; 64];
-        pair[EXEC_PAIR] = Some(ATOM_TT[0]);
-        let mut atom_pc = [None; ATOMS];
-        atom_pc[0] = Some(u32::MAX);
-        Lanes { pair, atom_pc, care: !0, pieces: Vec::new() }
-    }
-
-    /// The mask SGPR operand `op` holds (a pair, or the constants 0 and -1).
-    fn op_mask(&self, op: u16) -> Option<Tt> {
-        match op {
-            128 => Some(0),
-            193 => Some(!0),
-            0..=127 if op % 2 == 0 => self.pair[(op / 2) as usize],
-            _ => None,
-        }
-    }
-
-    /// SGPRs `lo..lo+n` are written with something not followed.
-    fn kill(&mut self, lo: u16, n: u16) {
-        for r in lo..lo.saturating_add(n) {
-            if r < 128 {
-                self.pair[(r / 2) as usize] = None;
-            }
-        }
-    }
-
-    fn set_pair(&mut self, d: u16, m: Option<Tt>) {
-        if d < 128 && d % 2 == 0 {
-            self.pair[(d / 2) as usize] = m;
-        } else {
-            self.kill(d, 2);
-        }
-    }
-
-    fn kill_all(&mut self) {
-        self.pair = [None; 64];
-        self.pieces.clear();
-    }
-
-    /// VGPRs `lo..lo+n` are written with something not followed.
-    fn drop_regs(&mut self, lo: u16, n: u16) {
-        self.pieces.retain(|p| p.reg < lo || p.reg >= lo.saturating_add(n));
-    }
-
-    /// Frees atom `i`: every mask and piece that names it is dropped, and the
-    /// care set forgets what it said about it.
-    fn free_atom(&mut self, i: usize) {
-        for m in self.pair.iter_mut() {
-            if m.is_some_and(|t| depends(t, i)) {
-                *m = None;
-            }
-        }
-        self.pieces.retain(|p| !depends(p.mask, i));
-        self.care = exists_atom(self.care, i);
-        self.atom_pc[i] = None;
-    }
-
-    /// An atom for the compare at `pc` (None: no atom to give).
-    fn alloc_atom(&mut self, pc: u32) -> Option<usize> {
-        // The same compare running again is a new test: the old one is gone.
-        if let Some(i) = (1..ATOMS).find(|&i| self.atom_pc[i] == Some(pc)) {
-            self.free_atom(i);
-        }
-        let by_mask = |s: &Lanes, i: usize| s.pair.iter().flatten().any(|&t| depends(t, i));
-        let by_piece = |s: &Lanes, i: usize| s.pieces.iter().any(|p| depends(p.mask, i));
-        let pick = (1..ATOMS)
-            .find(|&i| self.atom_pc[i].is_none())
-            .or_else(|| (1..ATOMS).find(|&i| !by_mask(self, i) && !by_piece(self, i)))
-            .or_else(|| (1..ATOMS).find(|&i| !by_mask(self, i)))?;
-        if self.atom_pc[pick].is_some() {
-            self.free_atom(pick);
-        }
-        self.atom_pc[pick] = Some(pc);
-        Some(pick)
-    }
-
-    /// The values VGPR `reg` holds in the lanes of `x` that can occur: None
-    /// when some of them are not covered by a piece.
-    fn range_over(&self, reg: u16, x: Tt) -> Option<(u32, u32)> {
-        let need = x & self.care;
-        if need == 0 {
-            return None;
-        }
-        let (mut covered, mut lo, mut hi) = (0, u32::MAX, 0);
-        for p in self.pieces.iter().filter(|p| p.reg == reg && p.mask & need != 0) {
-            covered |= p.mask;
-            lo = lo.min(p.lo);
-            hi = hi.max(p.hi);
-        }
-        if need & !covered != 0 {
-            None
-        } else {
-            Some((lo, hi))
-        }
-    }
-
-    fn operand_range(&self, ins: &Inst, op: u16, x: Tt) -> Option<(u32, u32)> {
-        if op >= crate::OP_VGPR0 {
-            self.range_over(op - crate::OP_VGPR0, x)
-        } else {
-            const_value(ins, op).map(|c| (c, c))
-        }
-    }
-
-    /// VGPR `reg` is written in the lanes of `x` with a value in `r`; lanes
-    /// outside `x` keep theirs.
-    fn write_range(&mut self, reg: u16, x: Option<Tt>, r: Option<(u32, u32)>) {
-        let Some(x) = x else {
-            self.drop_regs(reg, 1);
-            return;
-        };
-        for p in self.pieces.iter_mut().filter(|p| p.reg == reg) {
-            p.mask &= !x;
-        }
-        self.pieces.retain(|p| p.mask != 0);
-        if let (Some((lo, hi)), true) = (r, x != 0) {
-            self.pieces.push(Piece { reg, mask: x, lo, hi });
-            if self.pieces.len() > MAX_PIECES {
-                self.pieces.remove(0);
-            }
-        }
-    }
-
-    /// The range an integer VALU instruction of the few followed gives its
-    /// result in the lanes of `x` (VOP2 or VOP3 without modifiers, no SDWA or
-    /// DPP).
-    fn alu_range(&self, ins: &Inst, name: &str, x: Tt) -> Option<(u32, u32)> {
-        if ins.ext != crate::Ext::None {
-            return None;
-        }
-        if ins.enc == Enc::Vop3 && (ins.vop3_abs() != 0 || ins.vop3_neg() != 0 || ins.vop3_clamp() || ins.vop3_omod() != 0 || ins.vop3_opsel() != 0) {
-            return None;
-        }
-        match (ins.enc, name) {
-            // D.u = (S0.u >> S1.u[4:0]) & ((1 << S2.u[4:0]) - 1): below 2^width.
-            (Enc::Vop3, "v_bfe_u32") => {
-                let w = const_value(ins, ins.src(2))? & 31;
-                Some((0, (1u32 << w) - 1))
-            }
-            // D.u32 = S1.u32 << S0[4:0].
-            (Enc::Vop2 | Enc::Vop3, "v_lshlrev_b32") => {
-                let s = const_value(ins, ins.src(0))? & 31;
-                let (lo, hi) = self.operand_range(ins, ins.src(1), x)?;
-                if (hi as u64) << s > u32::MAX as u64 {
-                    return None;
-                }
-                Some((lo << s, hi << s))
-            }
-            // D = S0 & S1 is at most either operand.
-            (Enc::Vop2 | Enc::Vop3, "v_and_b32") => {
-                let c = const_value(ins, ins.src(0)).or_else(|| const_value(ins, ins.src(1)))?;
-                Some((0, c))
-            }
-            _ => None,
-        }
-    }
-
-    /// v_cmp / v_cmpx: "VCC[n] = EXEC[n] & (test passed for thread[n])"; v_cmpx
-    /// writes the result to EXEC.
-    fn compare(&mut self, ins: &Inst, name: &str) {
-        let cmpx = name.starts_with("v_cmpx_");
-        let sdst = if ins.enc == Enc::Vop3 { Some(ins.vdst()) } else { ins.sdwa_sdst() };
-        let dpp = matches!(ins.ext, crate::Ext::Dpp16(_) | crate::Ext::Dpp8(..));
-        let atom = if dpp { None } else { self.alloc_atom(ins.pc) };
-        let ex = self.pair[EXEC_PAIR];
-        let m = match (atom, ex) {
-            (Some(i), Some(e)) => Some(e & ATOM_TT[i]),
-            _ => None,
-        };
-        if cmpx {
-            if let Some(d) = sdst {
-                self.kill(d, 2);
-            }
-            self.pair[EXEC_PAIR] = m;
-        } else {
-            self.set_pair(sdst.unwrap_or(crate::OP_VCC_LO), m);
-        }
-    }
-
-    /// Effect of one instruction on the masks and ranges.
-    fn step(&mut self, ins: &Inst) {
-        use crate::OP_VCC_LO;
-        let Some(name) = ins.base_name() else {
-            self.kill_all();
-            return;
-        };
-        match ins.enc {
-            Enc::Sop1 => {
-                let (d, s) = (ins.sdst(), ins.ssrc0());
-                match name {
-                    "s_mov_b64" => {
-                        let v = self.op_mask(s);
-                        self.set_pair(d, v);
-                    }
-                    // D.u64 = EXEC; EXEC = S0.u64 & EXEC (andn1: ~S0.u64 & EXEC).
-                    "s_and_saveexec_b64" | "s_andn1_saveexec_b64" => {
-                        let ex = self.pair[EXEC_PAIR];
-                        let new = match (ex, self.op_mask(s)) {
-                            (Some(e), Some(v)) => Some(if name == "s_and_saveexec_b64" { v & e } else { !v & e }),
-                            _ => None,
-                        };
-                        self.set_pair(d, ex);
-                        self.pair[EXEC_PAIR] = new;
-                    }
-                    _ => {
-                        self.kill(d, if writes_pair(name) { 2 } else { 1 });
-                        if name.contains("exec") {
-                            self.kill(crate::OP_EXEC_LO, 2);
-                        }
-                        // The register written is picked by M0.
-                        if name.starts_with("s_movreld") {
-                            self.pair = [None; 64];
-                        }
-                    }
-                }
-            }
-            Enc::Sop2 => {
-                let d = ins.sdst();
-                match name {
-                    // D = S0 & S1; D = ~(S0 | S1).
-                    "s_and_b64" | "s_nor_b64" => {
-                        let v = match (self.op_mask(ins.ssrc0()), self.op_mask(ins.ssrc1())) {
-                            (Some(a), Some(b)) => Some(if name == "s_and_b64" { a & b } else { !(a | b) }),
-                            _ => None,
-                        };
-                        self.set_pair(d, v);
-                    }
-                    _ => self.kill(d, if writes_pair(name) { 2 } else { 1 }),
-                }
-            }
-            Enc::Sopk => self.kill(ins.sdst(), if writes_pair(name) { 2 } else { 1 }),
-            Enc::Smem => {
-                if name.starts_with("s_store") || name.starts_with("s_buffer_store") {
-                    return;
-                }
-                let n = if name.ends_with("dwordx16") {
-                    16
-                } else if name.ends_with("dwordx8") {
-                    8
-                } else if name.ends_with("dwordx4") {
-                    4
-                } else if name.ends_with("dwordx2") {
-                    2
-                } else if name.ends_with("dword") {
-                    1
-                } else {
-                    4
-                };
-                self.kill(ins.sdst(), n);
-            }
-            Enc::Sopc | Enc::Sopp | Enc::Exp => {}
-            Enc::Vopc => self.compare(ins, name),
-            Enc::Vop3 if crate::vop3_kind(ins.op) == crate::Vop3Kind::FromVopc => self.compare(ins, name),
-            Enc::Vop1 | Enc::Vop2 | Enc::Vop3 | Enc::Vop3p | Enc::Vintrp => {
-                // Results in SGPRs.
-                if matches!(name, "v_readfirstlane_b32" | "v_readlane_b32") {
-                    self.kill(ins.vdst(), 1);
-                    return;
-                }
-                if ins.enc == Enc::Vop3 && ins.is_vop3b() {
-                    self.kill(ins.vop3_sdst(), 2);
-                }
-                if ins.enc == Enc::Vop2 && name.contains("_co_") {
-                    self.kill(OP_VCC_LO, 2);
-                }
-                // Results in VGPRs.
-                if name.starts_with("v_swap") || name.starts_with("v_movrel") {
-                    self.pieces.clear();
-                    return;
-                }
-                let d = ins.vdst();
-                let followed = matches!(name, "v_bfe_u32" | "v_lshlrev_b32" | "v_and_b32") && matches!(ins.enc, Enc::Vop2 | Enc::Vop3);
-                if followed {
-                    // A VALU instruction writes the lanes of EXEC only.
-                    let ex = self.pair[EXEC_PAIR];
-                    let r = ex.and_then(|x| self.alu_range(ins, name, x));
-                    self.write_range(d, ex, r);
-                } else {
-                    self.drop_regs(d, valu_dwords(name));
-                }
-            }
-            Enc::Ds => self.drop_regs(ins.vdst(), 4),
-            Enc::Mubuf | Enc::Mtbuf => {
-                if !name.contains("_store") {
-                    // The components named, and the status dword of tfe (MUBUF
-                    // and MTBUF word 1 bit 23, "TFE [55]").
-                    let comps = if name.ends_with("xyzw") || name.ends_with("x4") {
-                        4
-                    } else if name.ends_with("xyz") || name.ends_with("x3") {
-                        3
-                    } else if name.ends_with("xy") || name.ends_with("x2") {
-                        2
-                    } else {
-                        1
-                    };
-                    self.drop_regs(ins.vdst(), comps + crate::bits(ins.w1, 23, 1) as u16);
-                }
-            }
-            Enc::Mimg => {
-                if !name.starts_with("image_store") {
-                    let comps = if name.starts_with("image_gather4") { 4 } else { (ins.mimg_dmask().count_ones() as u16).max(1) };
-                    // Plus the status dwords of tfe and lwe (MIMG word 0 bits 16
-                    // and 17, "TFE [16]", "LWE [17]").
-                    self.drop_regs(ins.vdst(), comps + crate::bits(ins.w0, 16, 2).count_ones() as u16);
-                }
-            }
-            Enc::Flat | Enc::Global | Enc::Scratch => {
-                if !name.contains("_store") {
-                    self.drop_regs(ins.vdst(), flat_dwords(name));
-                }
-            }
-        }
-    }
-
-    /// An s_cbranch_execz that is taken (an s_cbranch_execnz that is not)
-    /// leaves EXEC zero in every lane: assignments with EXEC set cannot occur.
-    fn exec_is_zero(&mut self) {
-        if let Some(e) = self.pair[EXEC_PAIR] {
-            self.care &= !e;
-        }
-    }
-
-    /// Joins another path's state into this one; returns whether it changed.
-    fn merge(&mut self, o: &Lanes) -> bool {
-        let mut changed = false;
-        let mut adjusted: Option<Lanes> = None;
-        // Atoms made by different compares on the two paths mean different
-        // things: what names them is dropped on both.
-        for i in 1..ATOMS {
-            if self.atom_pc[i] != o.atom_pc[i] {
-                if self.atom_pc[i].is_some() {
-                    self.free_atom(i);
-                    changed = true;
-                }
-                if o.atom_pc[i].is_some() {
-                    adjusted.get_or_insert_with(|| o.clone()).free_atom(i);
-                }
-            }
-        }
-        let o = adjusted.as_ref().unwrap_or(o);
-        for (a, b) in self.pair.iter_mut().zip(o.pair.iter()) {
-            if a.is_some() && a != b {
-                *a = None;
-                changed = true;
-            }
-        }
-        // A piece stays when both paths have it for the same lanes (the
-        // ranges join), or when the other path has no lane of it that can occur.
-        let mut out: Vec<Piece> = Vec::with_capacity(self.pieces.len());
-        for p in &self.pieces {
-            match o.pieces.iter().find(|q| q.reg == p.reg && q.mask == p.mask) {
-                Some(q) => out.push(Piece { reg: p.reg, mask: p.mask, lo: p.lo.min(q.lo), hi: p.hi.max(q.hi) }),
-                None if p.mask & o.care == 0 => out.push(p.clone()),
-                None => {}
-            }
-        }
-        for q in &o.pieces {
-            if q.mask & self.care == 0 && !self.pieces.iter().any(|p| p.reg == q.reg && p.mask == q.mask) {
-                out.push(q.clone());
-            }
-        }
-        out.truncate(MAX_PIECES);
-        if out != self.pieces {
-            self.pieces = out;
-            changed = true;
-        }
-        let care = self.care | o.care;
-        if care != self.care {
-            self.care = care;
-            changed = true;
-        }
-        changed
-    }
-}
+// The per-lane ranges under the EXEC mask live in `lanes.rs`.
 
 /// RDNA 2 ISA, Table 51 and the Global instructions in sections 12.18 and 13.8.
 /// "The VGPR provides a 32-bit offset per lane." OFFSET is signed. An atomic
@@ -802,7 +326,7 @@ fn global_access_extent(lm: &Lanes, ins: &Inst) -> Option<u32> {
     if crate::bits(ins.w0, 13, 1) != 0 || ins.flat_saddr() == crate::OP_EXEC_HI || ins.flat_saddr() == crate::OP_NULL {
         return None;
     }
-    access_extent(lm.range_over(ins.flat_addr(), lm.pair[EXEC_PAIR]?)?, ins.flat_offset() as i64, bytes)
+    access_extent(lm.reg_range(ins.flat_addr())?, ins.flat_offset() as i64, bytes)
 }
 
 fn access_extent((lo, hi): (u32, u32), offset: i64, bytes: i64) -> Option<u32> {
@@ -973,7 +497,7 @@ fn data_only_loads(plan: &Plan) -> Vec<bool> {
 /// The analysis proper; s_load instructions at the pcs in `force` are read
 /// at run time through a binding of their base (see `analyze_opts`).
 fn run(code: &[Inst], user_sgprs: u16, user_base: u16, force: &HashSet<u32>) -> Plan {
-    let mut init = State { s: vec![Prov::Unknown; 128], rng: vec![None; 128], scc: None, gates: Vec::new(), lanes: Vec::new(), lm: Lanes::new() };
+    let mut init = State { s: vec![Prov::Unknown; 128], rng: vec![None; 128], scc: None, gates: Vec::new(), lanes: Vec::new(), lm: Lanes::new(lanes::relevant_vgprs(code), lanes::is_wave32(code)) };
     for i in 0..user_sgprs.min(32) {
         if let Some(s) = init.s.get_mut((user_base + i) as usize) {
             *s = Prov::User(i);
@@ -1055,7 +579,11 @@ fn run(code: &[Inst], user_sgprs: u16, user_base: u16, force: &HashSet<u32>) -> 
     // Value ranges can widen without end around a loop: a block entry that
     // changed more than `MAX_VISITS` times keeps none.
     const MAX_VISITS: u32 = 8;
+    // The lane facts of a block that is not a loop head only follow what its predecessors settle on (each of their changes
+    // is one more visit), so they get a much larger count; a loop head keeps the small one.
+    let lm_cap = |head: bool| if head { MAX_VISITS } else { 16 * MAX_VISITS };
     let mut visits = vec![0u32; starts.len()];
+    let mut lm_visits = vec![0u32; starts.len()];
     while let Some(b) = work.pop_front() {
         queued[b] = false;
         let mut st = entry[b].clone().unwrap();
@@ -1063,7 +591,7 @@ fn run(code: &[Inst], user_sgprs: u16, user_base: u16, force: &HashSet<u32>) -> 
         st.scc = None;
         st.gates.clear();
         for ins in &code[starts[b]..end(b)] {
-            step(&mut st, ins, &mut scratch, force);
+            step(&mut st, ins, &mut scratch, force, false);
         }
         scratch = Plan::default();
         // s_cbranch_execz taken, s_cbranch_execnz not taken: EXEC is zero.
@@ -1071,14 +599,20 @@ fn run(code: &[Inst], user_sgprs: u16, user_base: u16, force: &HashSet<u32>) -> 
         let target = last.branch_target().and_then(|t| index.get(&t)).map(|j| block_at[j]);
         let fall = if end(b) < n { Some(block_at[&end(b)]) } else { None };
         for &sb in &succ[b] {
+            // The mask the branch tests (RDNA2 ISA, SOPP: S_CBRANCH_EXECZ / EXECNZ / VCCZ / VCCNZ branch when EXEC or VCC is zero
+            // / not zero; VCCZ is updated by every write of VCC, scalar writes included: 3.9) is zero on the taken edge of a
+            // `z` branch and on the fall-through edge of an `nz` branch.
             let zero = match last.name() {
                 Some("s_cbranch_execz") => target == Some(sb) && fall != Some(sb),
                 Some("s_cbranch_execnz") => fall == Some(sb) && target != Some(sb),
+                Some("s_cbranch_vccz") => target == Some(sb) && fall != Some(sb),
+                Some("s_cbranch_vccnz") => fall == Some(sb) && target != Some(sb),
                 _ => false,
             };
-            let mut edge = if zero { Some(st.clone()) } else { None };
+            let mut edge = if zero && st.lm.is_on() { Some(st.clone()) } else { None };
             if let Some(e) = &mut edge {
-                e.lm.exec_is_zero();
+                let reg = if matches!(last.name(), Some("s_cbranch_execz" | "s_cbranch_execnz")) { crate::OP_EXEC_LO } else { crate::OP_VCC_LO };
+                e.lm.is_zero(reg);
             }
             if target != fall {
                 // A branch on the SCC: the edge's state holds what the compare that set the SCC says on that edge.
@@ -1099,7 +633,16 @@ fn run(code: &[Inst], user_sgprs: u16, user_base: u16, force: &HashSet<u32>) -> 
                     }
                 }
             }
-            let es = edge.as_ref().unwrap_or(&st);
+            // A back edge brings the next iteration: the tests the loop makes are new ones there.
+            let back = if sb <= b && st.lm.is_on() {
+                let mut c = edge.clone().unwrap_or_else(|| st.clone());
+                c.lm.free_range(code[starts[sb]].pc, last.pc);
+                Some(c)
+            } else {
+                None
+            };
+            let es = back.as_ref().or(edge.as_ref()).unwrap_or(&st);
+            let join_pc = code[starts[sb]].pc;
             let changed = match &mut entry[sb] {
                 None => {
                     entry[sb] = Some(es.clone());
@@ -1107,19 +650,31 @@ fn run(code: &[Inst], user_sgprs: u16, user_base: u16, force: &HashSet<u32>) -> 
                 }
                 Some(old) if visits[sb] > MAX_VISITS => {
                     let mut e2 = es.clone();
-                    e2.lm.pieces.clear();
-                    old.merge(&e2, true, None)
+                    if lm_visits[sb] > lm_cap(head[sb]) {
+                        e2.lm.widen();
+                    }
+                    let (a, b) = old.merge(&e2, true, None, join_pc);
+                    if b {
+                        lm_visits[sb] += 1;
+                    }
+                    a || b
                 }
                 Some(old) => {
-                    let changed = old.merge(es, false, head[sb].then_some(&bounds[..]));
-                    if changed {
+                    let (sc, lm) = old.merge(es, false, head[sb].then_some(&bounds[..]), join_pc);
+                    if sc {
                         visits[sb] += 1;
                         if visits[sb] > MAX_VISITS {
-                            old.lm.pieces.clear();
                             old.rng.fill(None);
                         }
                     }
-                    changed
+                    // The lane facts have their own count: a scalar that keeps moving does not make them give up.
+                    if lm {
+                        lm_visits[sb] += 1;
+                        if lm_visits[sb] > lm_cap(head[sb]) {
+                            old.lm.widen();
+                        }
+                    }
+                    sc || lm
                 }
             };
             if changed && !queued[sb] {
@@ -1143,7 +698,7 @@ fn run(code: &[Inst], user_sgprs: u16, user_base: u16, force: &HashSet<u32>) -> 
         st.scc = None;
         st.gates.clear();
         for ins in &code[starts[b]..end(b)] {
-            step(&mut st, ins, &mut plan, force);
+            step(&mut st, ins, &mut plan, force, true);
         }
     }
     plan.blocks = plan
@@ -1280,7 +835,7 @@ fn refine_edge(st: &mut State, cmp: &Inst, holds: bool) {
 }
 
 /// Transfer function of one instruction (records resources/loads in `plan`).
-fn step(st: &mut State, ins: &Inst, plan: &mut Plan, force: &HashSet<u32>) {
+fn step(st: &mut State, ins: &Inst, plan: &mut Plan, force: &HashSet<u32>, last: bool) {
     // The SCC: a scalar compare sets it, any other scalar ALU instruction but the moves and selects writes it. A vector
     // instruction can write VCC, EXEC or any SGPR pair, so no pair stays gated across one.
     match ins.enc {
@@ -1291,8 +846,19 @@ fn step(st: &mut State, ins: &Inst, plan: &mut Plan, force: &HashSet<u32>) {
     }
     // What a global load can reach is read before the instruction's own result
     // (it can be written over its address register).
-    let extent = if ins.enc == Enc::Global { global_access_extent(&st.lm, ins) } else { None };
-    st.lm.step(ins);
+    let extent = if last && ins.enc == Enc::Global { global_access_extent(&st.lm, ins) } else { None };
+    if st.lm.is_on() {
+        // The intervals the scalar side proved for the scalar source operands of a vector instruction.
+        let mut sr = [None; 3];
+        if matches!(ins.enc, Enc::Vop1 | Enc::Vop2 | Enc::Vop3 | Enc::Vop3p | Enc::Vopc) {
+            for (i, r) in sr.iter_mut().enumerate() {
+                if let Some(op) = lanes::operand_code(ins, i).filter(|&op| op < crate::OP_VGPR0) {
+                    *r = operand_range(st, ins, op);
+                }
+            }
+        }
+        st.lm.step(ins, &sr);
+    }
     // SGPR spills through VGPR lanes.
     if let Some((write, vgpr, lane)) = ins.const_lane_op() {
         if write {
@@ -1325,7 +891,7 @@ fn step(st: &mut State, ins: &Inst, plan: &mut Plan, force: &HashSet<u32>) {
                         }
                     }
                 }
-                "s_not_b32" => {
+                "s_not_b32" if matches!(src_operand(st, ins, s), Prov::Const(_)) => {
                     let v = match src_operand(st, ins, s) {
                         Prov::Const(x) => Prov::Const(!x),
                         _ => Prov::Unknown,
@@ -1350,9 +916,31 @@ fn step(st: &mut State, ins: &Inst, plan: &mut Plan, force: &HashSet<u32>) {
                     }
                 }
                 _ => {
+                    // What the result can hold, from the interval of the operand (RDNA2 ISA, SOP1).
+                    let a = operand_range(st, ins, s);
+                    let old = if d < 128 { st.range(d) } else { None };
+                    let range = match name {
+                        // D.i = the index of the lowest set bit of S0.u (-1 for zero): below the highest set bit of S0.
+                        "s_ff1_i32_b32" => a.filter(|r| r.0 >= 1).map(|r| (0, 31 - r.1.leading_zeros())),
+                        // D.i = the number of zero bits above the highest set bit of S0.u (-1 for zero).
+                        "s_flbit_i32_b32" => a.filter(|r| r.0 >= 1).map(|r| (r.1.leading_zeros(), r.0.leading_zeros())),
+                        // D.i = the number of set bits of S0.u; of clear bits.
+                        "s_bcnt1_i32_b32" => Some((u32::from(a.is_some_and(|r| r.0 > 0)), a.map_or(32, |r| 32 - r.1.leading_zeros()))),
+                        "s_bcnt0_i32_b32" => Some((0, 32)),
+                        "s_bcnt1_i32_b64" | "s_bcnt0_i32_b64" => Some((0, 64)),
+                        // D = ~S0.
+                        "s_not_b32" => a.map(|(l, h)| (!h, !l)),
+                        // D.u[S0.u[4:0]] = 0 on the old D: it cannot grow.
+                        "s_bitset0_b32" => old.map(|(_, h)| (0, h)),
+                        // D = SCC ? S0 : D.
+                        "s_cmov_b32" => a.zip(old).map(|(a, o)| (a.0.min(o.0), a.1.max(o.1))),
+                        _ => None,
+                    };
                     st.set(d, Prov::Unknown);
                     if writes_pair(name) {
                         st.set(d + 1, Prov::Unknown);
+                    } else if let Some((lo, hi)) = range {
+                        st.set_range(d, lo, hi);
                     }
                     // saveexec forms also write EXEC (no provenance kept for it).
                 }
@@ -1431,17 +1019,39 @@ fn step(st: &mut State, ins: &Inst, plan: &mut Plan, force: &HashSet<u32>) {
                 // S_SUB_{U32,I32} D = S0 - S1, only where no value wraps below 0; S_LSHL_B32 D = S0 << S1[4:0] and S_LSHR_B32
                 // D = S0 >> S1[4:0] by a constant; S_MUL_I32 D = S0 * S1 (low 32 bits) where the product fits; S_MIN_U32 and
                 // S_MAX_U32; S_AND_B32 with a constant mask, which is at most the mask and at most the other side).
-                (None, Some((al, ah)), Some((bl, bh))) if result == Prov::Unknown => match name {
-                    "s_sub_u32" | "s_sub_i32" if al >= bh => Some((al - bh, ah - bl)),
-                    "s_lshl_b32" if bl == bh && (ah as u64) << (bl & 31) <= u32::MAX as u64 => Some((al << (bl & 31), ah << (bl & 31))),
-                    "s_lshr_b32" if bl == bh => Some((al >> (bl & 31), ah >> (bl & 31))),
-                    "s_mul_i32" if (ah as u64) * (bh as u64) <= u32::MAX as u64 => Some((al * bl, ah * bh)),
-                    "s_min_u32" => Some((al.min(bl), ah.min(bh))),
-                    "s_max_u32" => Some((al.max(bl), ah.max(bh))),
-                    "s_and_b32" if bl == bh => Some((0, ah.min(bl))),
-                    "s_and_b32" if al == ah => Some((0, bh.min(al))),
-                    _ => None,
-                },
+                (None, _, _) if result == Prov::Unknown => {
+                    let known = ra.is_some() && rb.is_some();
+                    let (al, ah) = ra.unwrap_or((0, u32::MAX));
+                    let (bl, bh) = rb.unwrap_or((0, u32::MAX));
+                    let up = |h: u32| if h == 0 { 0 } else { u32::MAX >> h.leading_zeros() };
+                    match name {
+                        "s_sub_u32" | "s_sub_i32" if known && al >= bh => Some((al - bh, ah - bl)),
+                        // The shifts take the amount from S1[4:0] (RDNA2 ISA, SOP2): an amount interval inside 0..=31 gives the
+                        // interval of the result.
+                        "s_lshl_b32" if rb.is_some() && bh < 32 && (ah as u64) << bh <= u32::MAX as u64 => Some((al << bl, ah << bh)),
+                        "s_lshr_b32" if rb.is_some() && bh < 32 => Some((al >> bh, ah >> bl)),
+                        "s_ashr_i32" if known && ah < 1 << 31 && bh < 32 => Some((al >> bh, ah >> bl)),
+                        "s_mul_i32" if known && (ah as u64) * (bh as u64) <= u32::MAX as u64 => Some((al * bl, ah * bh)),
+                        "s_min_u32" => Some((al.min(bl), ah.min(bh))),
+                        "s_max_u32" => Some((al.max(bl), ah.max(bh))),
+                        // S_MIN_I32 and S_MAX_I32 where both sides are below 2^31 compare like the unsigned ones.
+                        "s_min_i32" if known && ah < 1 << 31 && bh < 1 << 31 => Some((al.min(bl), ah.min(bh))),
+                        "s_max_i32" if known && ah < 1 << 31 && bh < 1 << 31 => Some((al.max(bl), ah.max(bh))),
+                        // D = S0 & S1 is at most either side.
+                        "s_and_b32" => Some((0, ah.min(bh))),
+                        // D = S0 | S1 is at least either side and below the next power of two of the larger; D = S0 ^ S1 too.
+                        "s_or_b32" if known => Some((al.max(bl), up(ah.max(bh)))),
+                        "s_xor_b32" if known => Some((0, up(ah.max(bh)))),
+                        // D.u = (S0.u >> S1.u[4:0]) & ((1 << S1.u[22:16]) - 1).
+                        "s_bfe_u32" if rb.is_some() && bl == bh => {
+                            let (off, w) = (bl & 31, (bl >> 16) & 0x7F);
+                            Some((0, (ah >> off).min(if w >= 32 { u32::MAX } else { (1u32 << w) - 1 })))
+                        }
+                        // D = SCC ? S0 : S1.
+                        "s_cselect_b32" if known => Some((al.min(bl), ah.max(bh))),
+                        _ => None,
+                    }
+                }
                 _ => None,
             };
             // A select of the SCC that has zero for one of its sides: the pair is not zero only on the other side (RDNA2 ISA,
@@ -1468,6 +1078,18 @@ fn step(st: &mut State, ins: &Inst, plan: &mut Plan, force: &HashSet<u32>) {
                 "s_movk_i32" => st.set(d, Prov::Const(ins.simm16() as i16 as i32 as u32)),
                 n if n.starts_with("s_cmpk_") => {}
                 "s_setreg_b32" | "s_setreg_imm32_b32" => {}
+                // D.i = D.i + signext(SIMM16): the interval moves by the immediate where it stays inside 0..2^32.
+                "s_addk_i32" => {
+                    let r = st.range(d).and_then(|(l, h)| {
+                        let k = i64::from(ins.simm16() as i16);
+                        let (l, h) = (i64::from(l) + k, i64::from(h) + k);
+                        (l >= 0 && h <= i64::from(u32::MAX)).then_some((l as u32, h as u32))
+                    });
+                    st.set(d, Prov::Unknown);
+                    if let Some((l, h)) = r {
+                        st.set_range(d, l, h);
+                    }
+                }
                 _ => st.set(d, Prov::Unknown),
             }
         }
@@ -1744,6 +1366,37 @@ mod tests {
         assert_eq!(extent(true, false), None);
         assert_eq!(extent(true, true), None);
     }
+    /// Seven nested lane tests (more atoms than any small fixed set): a VGPR is 0 in every lane of the wave, then set to 1 to 7
+    /// in the lanes that pass the first compare, the first two, and so on. Restoring EXEC to the lanes the wave started with, a
+    /// global load at `v7 << 5` reads at most `7 * 32 + 12 + 4` bytes of its base; without the first write the lanes that
+    /// failed the first compare hold nothing known and no extent is proven.
+    #[test]
+    fn global_load_extent_through_nested_lane_tests() {
+        let extent = |init: bool| {
+            // s_load_dwordx4 s[48:51], s[0:1], 0x8; [v_mov_b32 v7, 0;]
+            let mut words = vec![0xf4080c00, 0xfa000008];
+            if init {
+                words.push(0x7e0e0280);
+            }
+            for k in 1..=7u32 {
+                // v_cmp_ge_f32 vcc, 0, v0; s_and_saveexec_b64 s[2k:2k+1], vcc; v_mov_b32 v7, k.
+                words.extend_from_slice(&[0x7c0c0080, 0xbe80246a | (2 * k) << 16, 0x7e0e0280 + k]);
+            }
+            // s_mov_b64 exec, s[2:3]; v_lshlrev_b32 v1, 5, v7; global_load_dword v1, v1, s48 offset:12; s_endpgm.
+            words.extend_from_slice(&[0xbefe0402, 0x34020e85, 0xdc30800c, 0x01300001, 0xbf810000]);
+            let code = crate::decode_program(&words).unwrap();
+            let names: Vec<_> = code.iter().map(|i| i.name().unwrap()).collect();
+            assert_eq!(names.iter().filter(|n| **n == "s_and_saveexec_b64").count(), 7);
+            assert_eq!(&names[names.len() - 4..], ["s_mov_b64", "v_lshlrev_b32", "global_load_dword", "s_endpgm"]);
+            let plan = analyze(&code, 2, 0);
+            let g: Vec<_> = plan.resources.iter().filter(|r| r.kind == ResKind::Global).collect();
+            assert_eq!(g.len(), 1);
+            g[0].proven_extent
+        };
+        assert_eq!(extent(true), Some(7 * 32 + 12 + 4));
+        assert_eq!(extent(false), None);
+    }
+
     /// `unbounded_store` names the writes no descriptor bounds and passes the ones a V# or a base pointer bounds
     /// (RDNA2 ISA: flat addresses take no V#, a global address with SADDR NULL is VGPR plus offset, scratch is private
     /// memory, DS GDS bit 1 = GDS). Each program is one store and s_endpgm.

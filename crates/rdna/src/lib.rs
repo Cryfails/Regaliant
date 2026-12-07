@@ -18,6 +18,7 @@ pub mod capture;
 pub mod emu;
 pub mod format;
 pub mod kernels;
+mod lanes;
 pub mod translate;
 pub mod tables;
 pub mod uniform;

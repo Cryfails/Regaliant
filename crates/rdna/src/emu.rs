@@ -339,6 +339,7 @@ struct Vsharp {
     format: u16,
     add_tid: bool,
     oob: u32,
+    swizzle: bool,
 }
 
 fn vsharp(w: &[u32]) -> Vsharp {
@@ -350,6 +351,7 @@ fn vsharp(w: &[u32]) -> Vsharp {
         format: bits(w[3], 12, 7) as u16,
         add_tid: bits(w[3], 23, 1) != 0,
         oob: bits(w[3], 28, 2),
+        swizzle: bits(w[1], 31, 1) != 0,
     }
 }
 
@@ -981,9 +983,10 @@ impl<'a, E: Env> Group<'a, E> {
             }
         } else if name.starts_with("s_buffer_load_dword") {
             let v = vsharp(&self.waves[w].s[sb..sb + 4]);
-            // Bytes the descriptor covers (records x stride when strided;
-            // OOB_SELECT 2 checks nothing), as the runtime binds it.
-            let limit = if v.oob == 2 { u64::MAX } else if v.stride == 0 { v.num_records as u64 } else { v.num_records as u64 * v.stride as u64 };
+            // Bytes the descriptor covers (RDNA2 ISA 8.1.5 tables 33 and 35: records x stride when the index is checked
+            // against NumRecords, bytes otherwise; OOB_SELECT 2 checks only NumRecords == 0), as the runtime binds it.
+            let counts_records = v.stride != 0 && (v.oob <= 1 || v.swizzle);
+            let limit = if v.oob == 2 { if v.num_records == 0 { 0 } else { u64::MAX } } else if counts_records { v.num_records as u64 * v.stride as u64 } else { v.num_records as u64 };
             for k in 0..n {
                 let o = (off as u64 & !3) + 4 * k as u64;
                 let x = if o + 4 <= limit {
@@ -1949,7 +1952,11 @@ impl<'a, E: Env> Group<'a, E> {
             let voff = if offen { self.waves[w].v[va + idxen as usize][l] } else { 0 };
             let offset = ins.buf_offset() as u64 + soff as u64 + voff as u64;
             let oob = match vs.oob {
-                3 => false,
+                // Table 35: only NumRecords == 0 is out of bounds.
+                2 => vs.num_records == 0,
+                // Raw: the byte offset against NumRecords; a swizzled strided surface checks the index and the stride.
+                3 if vs.swizzle && vs.stride != 0 => index >= vs.num_records || offset + esize > vs.stride as u64,
+                3 => offset + esize > vs.num_records as u64,
                 _ if idxen && vs.stride != 0 => index >= vs.num_records || (vs.oob == 0 && offset + esize > vs.stride as u64),
                 _ => {
                     let size = if vs.stride == 0 { vs.num_records as u64 } else { vs.num_records as u64 * vs.stride as u64 };

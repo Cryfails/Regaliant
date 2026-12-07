@@ -667,6 +667,13 @@ pub struct Spec {
     /// packs as 65504) instead of GLSL's nearest (an infinity from 65520 up); `tune pkrtz_rtz`.
     /// Part of the spec's words and hash, so translations made either way never mix.
     pub pkrtz_rtz: bool,
+    /// Images and samplers are not bound by the program's own descriptor set: each is an element of the
+    /// bindless table (set [`BINDLESS_SET`], one array binding per image kind, [`bindless_sampled_binding`],
+    /// [`bindless_storage_binding`], [`BINDLESS_SAMPLERS`]) at the index the SGPR data's bind block holds
+    /// ([`bind_info_offset`]); every other binding is in the push-descriptor set ([`PUSH_SET`]). An image table's
+    /// entries are indices in the table block ([`table_block_offset`]), and storage images with mip views keep their
+    /// own pushed bindings.
+    pub bindless: bool,
     /// Vertex stage: the two Z clip planes are clip distances. The stage writes `ClipDistance[0]` (the near plane, the
     /// position's z) and `ClipDistance[1]` (the far plane, its w minus z) and the draw says, in the dword at
     /// [`clip_info_offset`] of the SGPR data (bit 0 the near plane, bit 1 the far plane), which of them clip: the one
@@ -846,6 +853,9 @@ impl std::hash::Hash for Spec {
         if self.pkrtz_rtz {
             0x504B_5254u32.hash(state);
         }
+        if self.bindless {
+            0x424E_444Cu32.hash(state);
+        }
         if self.clip_planes {
             0x434C_4950u32.hash(state);
         }
@@ -876,6 +886,85 @@ pub const IMAGE_TABLE_LEN: u32 = 64;
 /// Views bound for a storage image whose program selects mip levels
 /// (`BindingKind::StorageImageMips`).
 pub const MIP_VIEWS: u32 = 16;
+
+// The bindless table (`Spec::bindless`).
+//
+// Vulkan, "DescriptorSet and Binding Assignment": "If multiple shader variables with the same set and binding values are
+// declared in a single shader" but "with different declared types, where any of those are not supported by the relevant
+// bound descriptor", the shader "can only be executed if the variables with the unsupported type are not statically
+// used". One binding holding views of several image types would therefore make every program that declares two kinds
+// invalid; the table has one array binding per (view dimension, numeric class) instead, so each variable's declared type
+// is the type of every descriptor in its array.
+
+/// The descriptor set of the bindless table: the same layout in every program.
+pub const BINDLESS_SET: u32 = 0;
+
+/// Byte offset in the fixed layout's push constants of the device address (u64) of the SGPR data of a stage: the vertex or compute
+/// stage's, the pixel stage's.
+pub fn push_sgpr_addr_offset(stage: Stage) -> u32 {
+    if stage == Stage::Fragment { 32 } else { 24 }
+}
+/// The program's own push-descriptor set (SGPR data, buffers, the watchdog, image tables, mip-view storage images).
+pub const PUSH_SET: u32 = 1;
+/// The binding of the sampler array.
+pub const BINDLESS_SAMPLERS: u32 = 0;
+/// Elements of the sampler array. Vulkan's minimum for `maxSamplerAllocationCount` is 4000.
+pub const BINDLESS_SAMPLER_SLOTS: u32 = 2048;
+/// The image view kinds the table has an array for: the host view type a shader image dimension is bound with.
+pub const BINDLESS_DIMS: u32 = 7;
+/// Elements of the array of 2D float sampled images (the common kind), and of every other image array.
+pub const BINDLESS_SLOTS_2D_FLOAT: u32 = 65536;
+pub const BINDLESS_SLOTS_OTHER: u32 = 4096;
+/// Bindings of the bindless set: the samplers, then a sampled array and a storage array per (dimension, class).
+pub const BINDLESS_BINDINGS: u32 = 1 + 2 * BINDLESS_DIMS * 3;
+/// Dwords per resource in the SGPR data's bind block: the table index of the resource (0: the null slot), and, for a
+/// sampler resource, of its depth-comparing form, or, for a `D3OrD2` image, of its 2D variable.
+pub const BIND_INFO_DWORDS: u32 = 2;
+
+/// The index (0..[`BINDLESS_DIMS`]) of the array a shader image dimension is bound from: 1D and 2D images are 2D views.
+/// `D3OrD2` is the 3D kind (its 2D variable is `D2`).
+pub fn bindless_dim(dim: ImageDim) -> u32 {
+    match dim {
+        ImageDim::D1 | ImageDim::D2 => 0,
+        ImageDim::D1Array | ImageDim::D2Array => 1,
+        ImageDim::D3 | ImageDim::D3OrD2 => 2,
+        ImageDim::Cube => 3,
+        ImageDim::CubeArray => 4,
+        ImageDim::D2Msaa => 5,
+        ImageDim::D2MsaaArray => 6,
+    }
+}
+
+fn bindless_class(class: NumClass) -> u32 {
+    match class {
+        NumClass::Float => 0,
+        NumClass::Sint => 1,
+        NumClass::Uint => 2,
+        NumClass::Any => unreachable!("a bindless array holds one concrete class"),
+    }
+}
+
+/// The binding of the sampled-image array for a dimension index (`bindless_dim`) and numeric class.
+pub fn bindless_sampled_binding(dim: u32, class: NumClass) -> u32 {
+    1 + dim * 3 + bindless_class(class)
+}
+
+/// The binding of the storage-image array.
+pub fn bindless_storage_binding(dim: u32, class: NumClass) -> u32 {
+    1 + BINDLESS_DIMS * 3 + dim * 3 + bindless_class(class)
+}
+
+/// Elements of the array at binding `binding` of the bindless set, and its descriptor type's kind
+/// (0 sampler, 1 sampled image, 2 storage image); None past the last binding.
+pub fn bindless_binding_shape(binding: u32) -> Option<(u32, u32)> {
+    let images = BINDLESS_DIMS * 3;
+    match binding {
+        BINDLESS_SAMPLERS => Some((BINDLESS_SAMPLER_SLOTS, 0)),
+        b if b <= images => Some((if b == 1 { BINDLESS_SLOTS_2D_FLOAT } else { BINDLESS_SLOTS_OTHER }, 1)),
+        b if b <= 2 * images => Some((BINDLESS_SLOTS_OTHER, 2)),
+        _ => None,
+    }
+}
 
 /// Count slots per counter bank of the LOD-statistics binding: with
 /// `Spec::lod_lean` a subgroup adds its lanes to the slot its position
@@ -1142,16 +1231,76 @@ pub fn addr_info_offset(plan: &Plan) -> u32 {
     lod_info_offset(plan) + IMAGE_TABLE_LEN * plan.resources.iter().filter(|x| x.kind == ResKind::ImageTable).count() as u32
 }
 
-/// Dword offset of the clip control of a vertex stage translated with `Spec::clip_planes`: one dword after the
-/// SGPR data (bit 0: the near plane clips, bit 1: the far plane clips). The draw sizes the stage's data one dword
-/// longer (`clip_data_dwords`).
-pub fn clip_info_offset(plan: &Plan) -> u32 {
+/// Dword offset of the bind block ([`BIND_INFO_DWORDS`] per plan resource: `Spec::bindless`), after the address block:
+/// where the CPU-built SGPR data ends.
+pub fn bind_info_offset(plan: &Plan) -> u32 {
     sgpr_data_dwords(plan)
 }
 
+/// Dword offset of the table block of a bindless translation ([`IMAGE_TABLE_LEN`] dwords per image table, in plan
+/// order): the bindless index of each entry of each table, after the bind block. 0 is the null slot.
+pub fn table_block_offset(plan: &Plan) -> u32 {
+    bind_info_offset(plan) + BIND_INFO_DWORDS * plan.resources.len() as u32
+}
+
+/// Total dwords of the SGPR data buffer of a bindless translation: the block `sgpr_data_dwords` counts, the bind block
+/// and the table block.
+pub fn sgpr_data_dwords_bindless(plan: &Plan) -> u32 {
+    table_block_offset(plan) + IMAGE_TABLE_LEN * plan.resources.iter().filter(|x| x.kind == ResKind::ImageTable).count() as u32
+}
+
+/// The GPU refusal ring a shader appends to (`native_frame::ring`, GPU-data plan contract C1): the layout of its header
+/// and entries, and the push constant bytes that hold the command's sequence number and the ring's device address.
+pub mod ring {
+    /// Bytes of the header `{count, cap, overflow, frame}`.
+    pub const HEADER_BYTES: u32 = 16;
+    /// Bytes of an entry `{seq u32, code u32, addr u64, detail u32, kind u32, extra u64}`.
+    pub const ENTRY_BYTES: u32 = 32;
+    /// `kind` of an entry that is a refusal.
+    pub const KIND_HOLE: u32 = 0;
+    /// A destination-select component of an image descriptor was SEL_1 (RDNA2 ISA).
+    pub const CODE_DESC_GPU_DST_SEL_ONE: u32 = 1;
+    /// An image table index at or past [`super::IMAGE_TABLE_LEN`]: `addr` is the index.
+    pub const CODE_IMAGE_TABLE_INDEX_OUT_OF_RANGE: u32 = 2;
+    /// An image table entry that holds the null slot: `extra` is the entry's index.
+    pub const CODE_IMAGE_TABLE_ENTRY: u32 = 3;
+    /// A GPU-resolved chain reached memory no run of the arena's run table holds (a gap, or a range that straddles two runs).
+    pub const CODE_DESC_GPU_UNMAPPED: u32 = 16;
+    /// A T# a shader wrote that the key table (C4) holds no view of (`desc_gpu_image_unregistered`): the engine made no view of those
+    /// words, because no command the CPU decoded named them. Vulkan has no device-made image descriptor.
+    pub const CODE_DESC_GPU_IMAGE_UNREGISTERED: u32 = 17;
+    /// An S# a shader wrote that the key table holds no sampler of (`desc_gpu_sampler_unregistered`): as for a T#, a sampler is made on the CPU.
+    pub const CODE_DESC_GPU_SAMPLER_UNREGISTERED: u32 = 26;
+    /// The descriptor the device found is not of the kind (dimension, class, binding or buffer format) the stored program was made for.
+    pub const CODE_DESC_GPU_SPEC_DIFFERS: u32 = 18;
+    /// The view the key names is not in the layout its slot says (its image is out of that layout).
+    pub const CODE_DESC_GPU_LAYOUT: u32 = 19;
+    /// A descriptor field the engine does not decode (add_tid, swizzle bits, a swizzled raw buffer, a range past 32 bits).
+    pub const CODE_DESC_GPU_REFUSED: u32 = 20;
+    /// Several stored variants fit the program (named by the CPU, never written by a shader).
+    /// `kind` of an entry that records what a GPU-resolved read bound (replay and test builds only).
+    pub const KIND_USE: u32 = 1;
+    /// A USE entry's `code`: a buffer (`addr` its guest base, `extra` its size in bytes), an image (`addr` its binding, `extra` its
+    /// index), a scalar load's data words (`addr` the guest address, `extra` the bytes).
+    pub const USE_BUFFER: u32 = 1;
+    pub const USE_IMAGE: u32 = 2;
+    pub const USE_LOAD: u32 = 3;
+    /// Byte offset of the command's sequence number in the push constants (the stages' own SGPR offsets take 0 and 4).
+    pub const PUSH_SEQ: u32 = 8;
+    /// Byte offset of the ring's device address in the push constants.
+    pub const PUSH_ADDR: u32 = 16;
+}
+
+/// Dword offset of the clip control of a vertex stage translated with `Spec::clip_planes`: one dword after the
+/// SGPR data (bit 0: the near plane clips, bit 1: the far plane clips). The draw sizes the stage's data one dword
+/// longer (`clip_data_dwords`).
+pub fn clip_info_offset(plan: &Plan, bindless: bool) -> u32 {
+    if bindless { sgpr_data_dwords_bindless(plan) } else { sgpr_data_dwords(plan) }
+}
+
 /// The dwords of a stage's SGPR data with its clip control (`Spec::clip_planes`) when it has one.
-pub fn clip_data_dwords(plan: &Plan, clip_planes: bool) -> u32 {
-    sgpr_data_dwords(plan) + u32::from(clip_planes)
+pub fn clip_data_dwords(plan: &Plan, bindless: bool, clip_planes: bool) -> u32 {
+    clip_info_offset(plan, bindless) + u32::from(clip_planes)
 }
 
 /// Total dwords of the SGPR data buffer.
@@ -1190,6 +1339,9 @@ pub(crate) struct ImageRes {
     pub depth: bool,
     /// Bound as MIP_VIEWS views, one per mip level (`var` is their array).
     pub mips: bool,
+    /// `Spec::bindless`: `var` is the runtime array of the table's binding, and the dword of the SGPR data holding the
+    /// element's index.
+    pub bind: Option<u32>,
 }
 
 pub(crate) struct T<'a> {
@@ -1219,6 +1371,9 @@ pub(crate) struct T<'a> {
     /// The command's offset into the SGPR data binding (`Spec::sgpr_pc`),
     /// loaded in the entry block.
     pub sgpr_base: Option<Word>,
+    /// The fixed layout (`Spec::bindless`): the SGPR data's device address (u64), loaded from the push constants in the entry
+    /// block ([`push_sgpr_addr_offset`]).
+    pub sgpr_addr: Option<Word>,
     pub load_offsets: Vec<u32>,
     pub res_info: u32,
     /// Offset of the program's address in the SGPR data.
@@ -1234,12 +1389,17 @@ pub(crate) struct T<'a> {
     /// Image tables: resource -> pc of the load that reads its T#, and the
     /// byte offset each such load used (Function variables).
     pub image_tables: HashMap<usize, u32>,
+    /// `ring_writes`: the push constant block variable holding the command's sequence number and the refusal ring's
+    /// address (`ring::PUSH_SEQ`, `ring::PUSH_ADDR`), and the members of the two in it.
+    pub ring_push: Option<(Word, u32, u32)>,
     pub table_offsets: HashMap<u32, Word>,
     /// Sampler resources, and their variables (declared at first use) for
     /// plain and for depth-compare instructions.
     pub sampler_res: BTreeSet<usize>,
     pub samplers: HashMap<usize, Word>,
     pub compare_sampler_vars: HashMap<usize, Word>,
+    /// `Spec::bindless`: the runtime array of samplers, declared at the first sampler use.
+    pub sampler_array: Option<Word>,
     pub sampler_ty: Word,
     pub bindings: Vec<Binding>,
     pub next_binding: u32,
@@ -1815,6 +1975,19 @@ impl<'a> T<'a> {
 
     /// Reads dword `i` of the SGPR data binding itself (no command offset).
     pub fn sgpr_raw(&mut self, i: Word) -> R<Word> {
+        if let Some(base) = self.sgpr_addr {
+            // The fixed layout: dword `i` at `base + 4 * i`, a Vulkan physical storage buffer access (aligned to its 4 bytes).
+            let (u64t, pu) = (self.t.u64, self.t.u32);
+            let two = self.u(2);
+            let i64_ = e(self.b.u_convert(u64t, None, i))?;
+            let two64 = self.u64c(2);
+            let _ = two;
+            let off = e(self.b.shift_left_logical(u64t, None, i64_, two64))?;
+            let a = e(self.b.i_add(u64t, None, base, off))?;
+            let pt = self.b.type_pointer(None, StorageClass::PhysicalStorageBuffer, pu);
+            let p = e(self.b.convert_u_to_ptr(pt, None, a))?;
+            return e(self.b.load(pu, None, p, Some(spirv::MemoryAccess::ALIGNED), [Operand::LiteralBit32(4)]));
+        }
         let z = self.u(0);
         if let Some(pt) = self.sgpr_ub {
             let two = self.u(2);
@@ -1871,9 +2044,36 @@ impl<'a> T<'a> {
         id
     }
 
+    /// The sampler of resource `i` for instructions with (`compare`) or without depth comparison, loaded.
+    pub fn sampler_value(&mut self, i: usize, compare: bool) -> R<Word> {
+        if !self.spec.bindless {
+            let svar = self.sampler_var(i, compare)?;
+            return e(self.b.load(self.sampler_ty, None, svar, None, []));
+        }
+        if !self.sampler_res.contains(&i) {
+            return Err(format!("resource {i} is not a sampler"));
+        }
+        let var = match self.sampler_array {
+            Some(v) => v,
+            None => {
+                let v = self.bindless_array(self.sampler_ty, BINDLESS_SAMPLERS);
+                self.sampler_array = Some(v);
+                v
+            }
+        };
+        let known = if compare { &mut self.compare_sampler_vars } else { &mut self.samplers };
+        if !known.contains_key(&i) {
+            known.insert(i, var);
+            self.bindings.push(Binding { binding: BINDLESS_SAMPLERS, kind: if compare { BindingKind::CompareSampler(i) } else { BindingKind::Sampler(i) } });
+        }
+        let at = bind_info_offset(self.plan) + BIND_INFO_DWORDS * i as u32 + compare as u32;
+        let p = self.bindless_element(var, self.sampler_ty, at)?;
+        e(self.b.load(self.sampler_ty, None, p, None, []))
+    }
+
     /// The variable of sampler resource `i` for instructions with (`compare`)
     /// or without depth comparison, declared and bound at its first use.
-    pub fn sampler_var(&mut self, i: usize, compare: bool) -> R<Word> {
+    fn sampler_var(&mut self, i: usize, compare: bool) -> R<Word> {
         let known = if compare { self.compare_sampler_vars.get(&i) } else { self.samplers.get(&i) };
         if let Some(&v) = known {
             return Ok(v);
@@ -1901,8 +2101,40 @@ impl<'a> T<'a> {
     }
 
     fn decorate_binding(&mut self, var: Word, binding: u32) {
-        self.b.decorate(var, Decoration::DescriptorSet, [Operand::LiteralBit32(0)]);
+        let set = if self.spec.bindless { PUSH_SET } else { 0 };
+        self.b.decorate(var, Decoration::DescriptorSet, [Operand::LiteralBit32(set)]);
         self.b.decorate(var, Decoration::Binding, [Operand::LiteralBit32(binding)]);
+    }
+
+    /// A variable of the bindless table: a runtime array of `elem` at `binding` of the bindless set, declared with the
+    /// extension and capability runtime descriptor arrays need. The caller lists the binding in the output with the
+    /// resource's kind; it is no descriptor of the program's own set.
+    fn bindless_array(&mut self, elem: Word, binding: u32) -> Word {
+        self.b.extension("SPV_EXT_descriptor_indexing");
+        self.b.capability(Capability::RuntimeDescriptorArray);
+        let arr = self.b.type_runtime_array(elem);
+        let pt = self.b.type_pointer(None, StorageClass::UniformConstant, arr);
+        let v = self.global_var(pt, StorageClass::UniformConstant);
+        self.b.decorate(v, Decoration::DescriptorSet, [Operand::LiteralBit32(BINDLESS_SET)]);
+        self.b.decorate(v, Decoration::Binding, [Operand::LiteralBit32(binding)]);
+        v
+    }
+
+    /// The element of a bindless array at the index dword `at` of the SGPR data holds: its pointer type, the
+    /// access chain. The index is the same for every invocation of a command, except in a batched translation (many
+    /// commands in one dispatch), where it is non-uniform.
+    pub(crate) fn bindless_element(&mut self, var: Word, elem: Word, at: u32) -> R<Word> {
+        let idx = self.sgpr_data(at)?;
+        let pt = self.b.type_pointer(None, StorageClass::UniformConstant, elem);
+        let p = e(self.b.access_chain(pt, None, var, [idx]))?;
+        if self.spec.batched {
+            self.b.extension("SPV_EXT_descriptor_indexing");
+            self.b.capability(Capability::ShaderNonUniform);
+            self.b.capability(Capability::SampledImageArrayNonUniformIndexing);
+            self.b.capability(Capability::StorageImageArrayNonUniformIndexing);
+            self.b.decorate(p, Decoration::NonUniform, []);
+        }
+        Ok(p)
     }
 
     /// Uniform buffer `struct { uvec4 data[n]; }` variable holding `dwords`
@@ -2955,12 +3187,22 @@ pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
     b.capability(Capability::ImageCubeArray);
     b.capability(Capability::ImageGatherExtended);
     b.extension("SPV_KHR_storage_buffer_storage_class");
-    if spec.addresses {
+    // A bindless image table's refusals are appended to the GPU refusal ring through its device address.
+    let ring_writes = spec.bindless && plan.resources.iter().any(|x| x.kind == ResKind::ImageTable);
+    // A batched translation's commands share one dispatch: its push constants cannot name one command's sequence number.
+    if ring_writes && spec.batched {
+        return Err("a bindless image table is not a batched translation's (the refusal ring's push constants name one command)".into());
+    }
+    // The fixed layout (`Spec::bindless`): the SGPR data is read by its device address from the push constants.
+    if spec.bindless && spec.batched {
+        return Err("layout_fixed_unsupported:batched".into());
+    }
+    if spec.addresses || ring_writes || spec.bindless {
         b.capability(Capability::PhysicalStorageBufferAddresses);
         b.extension("SPV_KHR_physical_storage_buffer");
     }
     let glsl = b.ext_inst_import("GLSL.std.450");
-    let addressing = if spec.addresses { spirv::AddressingModel::PhysicalStorageBuffer64 } else { spirv::AddressingModel::Logical };
+    let addressing = if spec.addresses || ring_writes || spec.bindless { spirv::AddressingModel::PhysicalStorageBuffer64 } else { spirv::AddressingModel::Logical };
     b.memory_model(addressing, spirv::MemoryModel::GLSL450);
     let void = b.type_void();
     let bool_ = b.type_bool();
@@ -3054,6 +3296,7 @@ pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
         sgpr_data: 0,
         sgpr_ub: None,
         sgpr_base: None,
+        sgpr_addr: None,
         load_offsets: load_offsets(plan),
         res_info: res_info_offset(plan),
         code_base_at: code_base_offset(plan),
@@ -3064,6 +3307,7 @@ pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
         sampler_res: BTreeSet::new(),
         samplers: HashMap::default(),
         compare_sampler_vars: HashMap::default(),
+        sampler_array: None,
         sampler_ty,
         bindings: Vec::new(),
         next_binding: 0,
@@ -3106,6 +3350,7 @@ pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
         sg_lane_var: None,
         lane_slots: HashMap::default(),
         image_tables: HashMap::default(),
+        ring_push: None,
         table_offsets: HashMap::default(),
         // In wave-mask mode lane reads and elections are exact.
         first_lane: Vec::new(),
@@ -3161,27 +3406,56 @@ pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
         tr.warn(format!("{pc:#x}: lane-0 election of a wave-aggregated atomic taken by every lane (each appends itself)"));
     }
     // SGPR data buffer (binding base + 0).
-    let sgpr_dwords = clip_data_dwords(plan, spec.clip_planes);
-    let window = spec.sgpr_ubo == 3 && spec.batched && spec.stage == Stage::Compute;
-    let ubo = window || (spec.sgpr_ubo & 1 == 1 && !spec.batched && spec.sgpr_pc.is_none() && sgpr_dwords <= SGPR_UBO_MAX_DWORDS);
-    let sd = if ubo { tr.sgpr_ubo_var(if window { SGPR_WINDOW_DWORDS } else { sgpr_dwords }) } else { tr.sb_var() };
-    let bnd = tr.alloc_binding(if ubo { BindingKind::SgprUniform } else { BindingKind::SgprData });
-    tr.decorate_binding(sd, bnd);
-    if !ubo && (spec.addresses || spec.sgpr_ubo != 0) {
-        // Read-only: its loads need not wait for device-pointer stores.
-        tr.b.decorate(sd, Decoration::NonWritable, []);
+    let sgpr_dwords = clip_data_dwords(plan, spec.bindless, spec.clip_planes);
+    let window = !spec.bindless && spec.sgpr_ubo == 3 && spec.batched && spec.stage == Stage::Compute;
+    let ubo = window || (!spec.bindless && spec.sgpr_ubo & 1 == 1 && !spec.batched && spec.sgpr_pc.is_none() && sgpr_dwords <= SGPR_UBO_MAX_DWORDS);
+    if spec.bindless {
+        // The fixed layout: no descriptor, the data is at the address the push constants hold (listed with no binding slot, as an
+        // address-form buffer is).
+        tr.bindings.push(Binding { binding: u32::MAX, kind: BindingKind::SgprData });
+    } else {
+        let sd = if ubo { tr.sgpr_ubo_var(if window { SGPR_WINDOW_DWORDS } else { sgpr_dwords }) } else { tr.sb_var() };
+        let bnd = tr.alloc_binding(if ubo { BindingKind::SgprUniform } else { BindingKind::SgprData });
+        tr.decorate_binding(sd, bnd);
+        if !ubo && (spec.addresses || spec.sgpr_ubo != 0) {
+            // Read-only: its loads need not wait for device-pointer stores.
+            tr.b.decorate(sd, Decoration::NonWritable, []);
+        }
+        tr.sgpr_data = sd;
+        if ubo {
+            tr.sgpr_ub = Some(tr.b.type_pointer(None, StorageClass::Uniform, tr.t.u32));
+        }
     }
-    tr.sgpr_data = sd;
-    if ubo {
-        tr.sgpr_ub = Some(tr.b.type_pointer(None, StorageClass::Uniform, tr.t.u32));
+    if spec.bindless {
+        // A binding of the old per-program set has no place in the fixed layout: refused by name, never bound as a guess.
+        let own = |why: &str| Err(format!("layout_fixed_unsupported:{why}"));
+        if code.iter().any(|i| i.enc == Enc::Ds && i.ds_gds()) {
+            return own("gds");
+        }
+        if spec.write_marks && plan.resources.iter().any(|r| r.written) {
+            return own("marks");
+        }
+        if spec.dump.is_some() && matches!(spec.stage, Stage::Compute | Stage::Vertex) || spec.outlier.is_some() && matches!(spec.stage, Stage::Vertex) {
+            return own("debug");
+        }
+        if spec.lod_stats && code.iter().any(|i| i.name().is_some_and(|n| n.starts_with("image_sample"))) {
+            return own("lod_stats");
+        }
+        #[cfg(feature = "loop-watchdog")]
+        if code.iter().any(|i| i.branch_target().is_some_and(|t| t <= i.pc)) {
+            return own("watchdog");
+        }
+        if !spec.addresses && plan.resources.iter().any(|r| matches!(r.kind, ResKind::Buffer | ResKind::Global)) {
+            return own("buffer_descriptor");
+        }
     }
-    if code.iter().any(|i| i.enc == Enc::Ds && i.ds_gds()) {
+    if !spec.bindless && code.iter().any(|i| i.enc == Enc::Ds && i.ds_gds()) {
         let v = tr.sb_var();
         let bnd = tr.alloc_binding(BindingKind::Gds);
         tr.decorate_binding(v, bnd);
         tr.gds = Some(v);
     }
-    if spec.write_marks && plan.resources.iter().any(|r| r.written) {
+    if !spec.bindless && spec.write_marks && plan.resources.iter().any(|r| r.written) {
         let v = tr.sb_var();
         let bnd = tr.alloc_binding(BindingKind::Marks);
         tr.decorate_binding(v, bnd);
@@ -3190,19 +3464,19 @@ pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
     // Only test builds cap loops (feature `loop-watchdog`): a default build translates every loop as the game wrote
     // it, and a loop that never ends is the driver's device loss.
     #[cfg(feature = "loop-watchdog")]
-    if code.iter().any(|i| i.branch_target().is_some_and(|t| t <= i.pc)) {
+    if !spec.bindless && code.iter().any(|i| i.branch_target().is_some_and(|t| t <= i.pc)) {
         let v = tr.sb_var();
         let bnd = tr.alloc_binding(BindingKind::Watchdog);
         tr.decorate_binding(v, bnd);
         tr.watchdog = Some(v);
     }
-    if (spec.dump.is_some() && matches!(spec.stage, Stage::Compute | Stage::Vertex)) || (spec.outlier.is_some() && matches!(spec.stage, Stage::Vertex)) {
+    if !spec.bindless && ((spec.dump.is_some() && matches!(spec.stage, Stage::Compute | Stage::Vertex)) || (spec.outlier.is_some() && matches!(spec.stage, Stage::Vertex))) {
         let v = tr.sb_var();
         let bnd = tr.alloc_binding(BindingKind::Debug);
         tr.decorate_binding(v, bnd);
         tr.dump_buf = Some(v);
     }
-    if spec.lod_stats && code.iter().any(|i| i.name().is_some_and(|n| n.starts_with("image_sample"))) {
+    if !spec.bindless && spec.lod_stats && code.iter().any(|i| i.name().is_some_and(|n| n.starts_with("image_sample"))) {
         let v = tr.sb_var();
         let bnd = tr.alloc_binding(BindingKind::LodStats);
         tr.decorate_binding(v, bnd);
@@ -3250,11 +3524,20 @@ pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
                 };
                 for (alt, sd, dim) in [(false, spirv::Dim::Dim3D, ImageDim::D3), (true, spirv::Dim::Dim2D, ImageDim::D2)] {
                     let img_ty = tr.b.type_image(sampled_ty, sd, 0, 0, 0, 1, spirv::ImageFormat::Unknown, None);
-                    let pt = tr.b.type_pointer(None, StorageClass::UniformConstant, img_ty);
-                    let v = tr.global_var(pt, StorageClass::UniformConstant);
-                    let bnd = tr.alloc_binding(if alt { BindingKind::ImageAlt(i) } else { BindingKind::Image(i) });
-                    tr.decorate_binding(v, bnd);
-                    let res = ImageRes { var: v, img_ty, dim, class, storage: false, depth, mips: false };
+                    let kind = if alt { BindingKind::ImageAlt(i) } else { BindingKind::Image(i) };
+                    let (v, bind) = if tr.spec.bindless {
+                        let binding = bindless_sampled_binding(bindless_dim(dim), class);
+                        let v = tr.bindless_array(img_ty, binding);
+                        tr.bindings.push(Binding { binding, kind });
+                        (v, Some(bind_info_offset(plan) + BIND_INFO_DWORDS * i as u32 + alt as u32))
+                    } else {
+                        let pt = tr.b.type_pointer(None, StorageClass::UniformConstant, img_ty);
+                        let v = tr.global_var(pt, StorageClass::UniformConstant);
+                        let bnd = tr.alloc_binding(kind);
+                        tr.decorate_binding(v, bnd);
+                        (v, None)
+                    };
+                    let res = ImageRes { var: v, img_ty, dim, class, storage: false, depth, mips: false, bind };
                     if alt {
                         tr.image_alts.insert(i, res);
                     } else {
@@ -3281,7 +3564,8 @@ pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
                 };
                 let storage = r.written;
                 let mips = storage && spec.mip_views && mip_res.contains(&i);
-                // One variable of the resource's class, or (`NumClass::Any`) one of each class on the same binding.
+                // One variable of the resource's class, or (`NumClass::Any`) one of each class: on one binding of the push set, or
+                // (the bindless table) each on its own class's array, the draw filling the array of the bound T#'s class.
                 let classes: &[NumClass] = if any { &[NumClass::Float, NumClass::Sint, NumClass::Uint] } else { std::slice::from_ref(&class) };
                 let mut made: Vec<ImageRes> = Vec::with_capacity(3);
                 let mut bnd = None;
@@ -3303,22 +3587,30 @@ pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
                     } else {
                         img_ty
                     };
-                    let pt = tr.b.type_pointer(None, StorageClass::UniformConstant, var_ty);
-                    let v = tr.global_var(pt, StorageClass::UniformConstant);
-                    let b = *bnd.get_or_insert_with(|| {
-                        tr.alloc_binding(if mips {
-                            BindingKind::StorageImageMips(i)
-                        } else if storage {
-                            BindingKind::StorageImage(i)
-                        } else {
-                            BindingKind::Image(i)
-                        })
-                    });
-                    tr.decorate_binding(v, b);
-                    if any {
-                        tr.b.decorate(v, Decoration::Aliased, []);
-                    }
-                    made.push(ImageRes { var: v, img_ty, dim, class, storage, depth, mips });
+                    let kind = if mips {
+                        BindingKind::StorageImageMips(i)
+                    } else if storage {
+                        BindingKind::StorageImage(i)
+                    } else {
+                        BindingKind::Image(i)
+                    };
+                    let (v, bind) = if tr.spec.bindless && !mips {
+                        let d = bindless_dim(dim);
+                        let binding = if storage { bindless_storage_binding(d, class) } else { bindless_sampled_binding(d, class) };
+                        let v = tr.bindless_array(img_ty, binding);
+                        tr.bindings.push(Binding { binding, kind });
+                        (v, Some(bind_info_offset(plan) + BIND_INFO_DWORDS * i as u32))
+                    } else {
+                        let pt = tr.b.type_pointer(None, StorageClass::UniformConstant, var_ty);
+                        let v = tr.global_var(pt, StorageClass::UniformConstant);
+                        let b = *bnd.get_or_insert_with(|| tr.alloc_binding(kind));
+                        tr.decorate_binding(v, b);
+                        if any {
+                            tr.b.decorate(v, Decoration::Aliased, []);
+                        }
+                        (v, None)
+                    };
+                    made.push(ImageRes { var: v, img_ty, dim, class, storage, depth, mips, bind });
                 }
                 tr.images.insert(i, made[0]);
                 if any {
@@ -3350,6 +3642,21 @@ pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
                 tr.b.extension("SPV_EXT_descriptor_indexing");
                 tr.b.capability(Capability::ShaderNonUniform);
                 tr.b.capability(Capability::SampledImageArrayNonUniformIndexing);
+                if tr.spec.bindless {
+                    // The entries are indices into the bindless table's array of this view kind (the table block holds
+                    // one per entry); the array is the same one a plain image of the kind is an element of.
+                    if dim == ImageDim::D3OrD2 {
+                        return Err(format!("image table {i} is a 3D-or-2D view (not in the bindless form)"));
+                    }
+                    let ms = u32::from(matches!(dim, ImageDim::D2Msaa | ImageDim::D2MsaaArray));
+                    let img_ty = tr.b.type_image(sampled_ty, sd, 0, arrayed, ms, 1, spirv::ImageFormat::Unknown, None);
+                    let binding = bindless_sampled_binding(bindless_dim(dim), class);
+                    let v = tr.bindless_array(img_ty, binding);
+                    tr.bindings.push(Binding { binding, kind: BindingKind::ImageArray(i) });
+                    tr.images.insert(i, ImageRes { var: v, img_ty, dim, class, storage: false, depth: false, mips: false, bind: None });
+                    tr.image_tables.insert(i, r.table.ok_or("image table without its load")?);
+                    continue;
+                }
                 let img_ty = tr.b.type_image(sampled_ty, sd, 0, arrayed, 0, 1, spirv::ImageFormat::Unknown, None);
                 let n = tr.u(IMAGE_TABLE_LEN);
                 let arr = tr.b.type_array(img_ty, n);
@@ -3357,7 +3664,7 @@ pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
                 let v = tr.global_var(pt, StorageClass::UniformConstant);
                 let bnd = tr.alloc_binding(BindingKind::ImageArray(i));
                 tr.decorate_binding(v, bnd);
-                tr.images.insert(i, ImageRes { var: v, img_ty, dim, class, storage: false, depth: false, mips: false });
+                tr.images.insert(i, ImageRes { var: v, img_ty, dim, class, storage: false, depth: false, mips: false, bind: None });
                 tr.image_tables.insert(i, r.table.ok_or("image table without its load")?);
             }
             (ResKind::Image | ResKind::ImageTable, _) => return Err(format!("image resource {i} has no specialization")),
@@ -3526,19 +3833,66 @@ pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
         let v = tr.input(tr.t.u32, None, Some(BATCH_VARYING));
         tr.b.decorate(v, Decoration::Flat, []);
         tr.sgpr_base = Some(e(tr.b.load(tr.t.u32, None, v, None, []))?);
+    } else if spec.bindless {
+        // The fixed layout's one push constant block ([`PUSH_RANGE`] of the runtime: every stage of every program has these
+        // members at these offsets): the stage's SGPR data offset (when it has one), the command's sequence number, the refusal
+        // ring's address and the SGPR data's device address (one for the vertex or compute stage, one for the pixel stage).
+        let st = tr.b.id();
+        tr.b.type_struct_id(Some(st), [tr.t.u32, tr.t.u32, tr.t.u64, tr.t.u64]);
+        tr.b.decorate(st, Decoration::Block, []);
+        tr.b.member_decorate(st, 0, Decoration::Offset, [Operand::LiteralBit32(spec.sgpr_pc.unwrap_or(0))]);
+        tr.b.member_decorate(st, 1, Decoration::Offset, [Operand::LiteralBit32(ring::PUSH_SEQ)]);
+        tr.b.member_decorate(st, 2, Decoration::Offset, [Operand::LiteralBit32(ring::PUSH_ADDR)]);
+        tr.b.member_decorate(st, 3, Decoration::Offset, [Operand::LiteralBit32(push_sgpr_addr_offset(spec.stage))]);
+        let pt = tr.b.type_pointer(None, StorageClass::PushConstant, st);
+        let var = tr.global_var(pt, StorageClass::PushConstant);
+        let pu = tr.b.type_pointer(None, StorageClass::PushConstant, tr.t.u32);
+        let p64 = tr.b.type_pointer(None, StorageClass::PushConstant, tr.t.u64);
+        let (z, three) = (tr.u(0), tr.u(3));
+        if spec.sgpr_pc.is_some() {
+            let p = e(tr.b.access_chain(pu, None, var, [z]))?;
+            tr.sgpr_base = Some(e(tr.b.load(tr.t.u32, None, p, None, []))?);
+        }
+        let p = e(tr.b.access_chain(p64, None, var, [three]))?;
+        tr.sgpr_addr = Some(e(tr.b.load(tr.t.u64, None, p, None, []))?);
+        if ring_writes {
+            tr.ring_push = Some((var, 1, 2));
+        }
     } else if let Some(off) = spec.sgpr_pc {
         // A struct type of its own (rspirv merges identical ones, and
-        // this one's member offset is the stage's).
+        // this one's member offset is the stage's). With a refusal ring the one push constant block of the entry point
+        // also holds the sequence number and the ring's address (Vulkan allows one push constant block per entry point).
         let st = tr.b.id();
-        tr.b.type_struct_id(Some(st), [tr.t.u32]);
+        if ring_writes {
+            tr.b.type_struct_id(Some(st), [tr.t.u32, tr.t.u32, tr.t.u64]);
+        } else {
+            tr.b.type_struct_id(Some(st), [tr.t.u32]);
+        }
         tr.b.decorate(st, Decoration::Block, []);
         tr.b.member_decorate(st, 0, Decoration::Offset, [Operand::LiteralBit32(off)]);
+        if ring_writes {
+            tr.b.member_decorate(st, 1, Decoration::Offset, [Operand::LiteralBit32(ring::PUSH_SEQ)]);
+            tr.b.member_decorate(st, 2, Decoration::Offset, [Operand::LiteralBit32(ring::PUSH_ADDR)]);
+        }
         let pt = tr.b.type_pointer(None, StorageClass::PushConstant, st);
         let var = tr.global_var(pt, StorageClass::PushConstant);
         let pu = tr.b.type_pointer(None, StorageClass::PushConstant, tr.t.u32);
         let z = tr.u(0);
         let p = e(tr.b.access_chain(pu, None, var, [z]))?;
         tr.sgpr_base = Some(e(tr.b.load(tr.t.u32, None, p, None, []))?);
+        if ring_writes {
+            tr.ring_push = Some((var, 1, 2));
+        }
+    } else if ring_writes {
+        // No SGPR offset in the push constants (the stage's data block starts at its binding's offset): the block holds
+        // the sequence number and the ring's address only.
+        let st = tr.b.id();
+        tr.b.type_struct_id(Some(st), [tr.t.u32, tr.t.u64]);
+        tr.b.decorate(st, Decoration::Block, []);
+        tr.b.member_decorate(st, 0, Decoration::Offset, [Operand::LiteralBit32(ring::PUSH_SEQ)]);
+        tr.b.member_decorate(st, 1, Decoration::Offset, [Operand::LiteralBit32(ring::PUSH_ADDR)]);
+        let pt = tr.b.type_pointer(None, StorageClass::PushConstant, st);
+        tr.ring_push = Some((tr.global_var(pt, StorageClass::PushConstant), 0, 1));
     }
     // Initial state: all registers defined (zero), this lane active.
     let f = tr.bool_c(false);
@@ -3715,6 +4069,13 @@ pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
     // offsets come from a table): the runtime takes that from `sgpr_pc`.
     let batched = spec.batched;
     let sgpr_pc = if batched { Some(sgpr_pc_offset(spec.stage)) } else { spec.sgpr_pc };
+    if spec.bindless {
+        // The fixed layout has set 0 and the push constants only: a binding of the old per-program set (a storage buffer or a
+        // storage image's per-mip array) is refused by name.
+        if let Some(b) = tr.bindings.iter().find(|b| matches!(b.kind, BindingKind::SgprUniform | BindingKind::Buffer(_) | BindingKind::Gds | BindingKind::Debug | BindingKind::Watchdog | BindingKind::LodStats | BindingKind::Marks | BindingKind::StorageImageMips(_))) {
+            return Err(format!("layout_fixed_unsupported:{:?}", b.kind));
+        }
+    }
     Ok(Output { spirv, bindings: tr.bindings, params: tr.params, mrt_mask: tr.mrt_mask, param_mask, writes_depth: tr.out_depth.is_some(), warnings: tr.warnings, sgpr_pc, batched, masked_skips: tr.masked_skips, lockstep: tr.lockstep, wave_masks: tr.wave_masks, sg_waves: tr.sg_waves, sg_appends: tr.sg.leaders.len() as u32, known_active: tr.known_active.len() as u32, unchecked_res: tr.unchecked_res, in_mask: tr.in_locs, bary_gs: tr.bary_io, first_lane: tr.first_lane })
 }
 
@@ -4904,6 +5265,7 @@ impl Spec {
             pt_linear,
             outlier,
             pkrtz_rtz,
+            bindless,
             clip_planes,
             out_semantics,
             lane_identity,
@@ -4942,6 +5304,7 @@ impl Spec {
             *marks_held,
             *pt_linear,
             *pkrtz_rtz,
+            *bindless,
             *clip_planes,
             *lane_identity,
         ];
@@ -5221,9 +5584,10 @@ impl Spec {
             pt_linear: f(31),
             outlier,
             pkrtz_rtz: f(32),
-            clip_planes: f(33),
+            bindless: f(33),
+            clip_planes: f(34),
             out_semantics,
-            lane_identity: f(34),
+            lane_identity: f(35),
         })
     }
 }
@@ -5316,13 +5680,49 @@ mod tests {
         s.outlier = Some((11, 0xabc));
         s.pkrtz_rtz = true;
         s.lane_identity = b();
+        s.bindless = true;
         let w = s.to_words();
         assert_eq!(Spec::from_words(&w).as_ref(), Some(&s), "{w}");
+        // The flag is part of the words and the hash, and a spec without it is the words it always had.
+        let mut off = s.clone();
+        off.bindless = false;
+        assert_ne!(off.to_words(), w);
+        let hash = |s: &Spec| {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            s.hash(&mut h);
+            h.finish()
+        };
+        assert_ne!(hash(&off), hash(&s));
         // The defaults too, and every flag on in turn (the mask's bits stay apart).
         let d = cs_spec([8, 8, 1]);
         assert_eq!(Spec::from_words(&d.to_words()).as_ref(), Some(&d));
         assert!(Spec::from_words("s1 c 2").is_none());
         assert!(Spec::from_words(&format!("{w} extra")).is_none());
+    }
+
+    /// The bindless table's shape: every binding is named once, in the order the layout lists them, with the sizes
+    /// the layout is made with; the image arrays are one per (dimension, class).
+    #[test]
+    fn bindless_bindings_are_distinct_and_sized() {
+        let mut seen = std::collections::BTreeSet::new();
+        assert!(seen.insert(BINDLESS_SAMPLERS));
+        let dims = [ImageDim::D2, ImageDim::D2Array, ImageDim::D3, ImageDim::Cube, ImageDim::CubeArray, ImageDim::D2Msaa, ImageDim::D2MsaaArray];
+        for dim in dims {
+            for class in [NumClass::Float, NumClass::Sint, NumClass::Uint] {
+                let (sampled, storage) = (bindless_sampled_binding(bindless_dim(dim), class), bindless_storage_binding(bindless_dim(dim), class));
+                assert!(seen.insert(sampled) && seen.insert(storage), "{dim:?} {class:?}");
+                assert_eq!(bindless_binding_shape(sampled).map(|s| s.1), Some(1));
+                assert_eq!(bindless_binding_shape(storage).map(|s| s.1), Some(2));
+            }
+        }
+        assert_eq!(seen.len() as u32, BINDLESS_BINDINGS);
+        assert_eq!(seen.iter().copied().collect::<Vec<_>>(), (0..BINDLESS_BINDINGS).collect::<Vec<_>>());
+        assert_eq!(bindless_binding_shape(BINDLESS_BINDINGS), None);
+        assert_eq!(bindless_binding_shape(BINDLESS_SAMPLERS), Some((BINDLESS_SAMPLER_SLOTS, 0)));
+        assert_eq!(bindless_binding_shape(bindless_sampled_binding(0, NumClass::Float)), Some((BINDLESS_SLOTS_2D_FLOAT, 1)));
+        // 1D and 2D images are 2D views, a D3OrD2 resource's main variable is the 3D kind.
+        assert_eq!((bindless_dim(ImageDim::D1), bindless_dim(ImageDim::D3OrD2)), (bindless_dim(ImageDim::D2), bindless_dim(ImageDim::D3)));
     }
 
     /// V_MED3_F32 with the fog's operands, med3(71.0, v0, 0) (assembled here: VOP3 0x157, a
@@ -5392,6 +5792,41 @@ mod tests {
             x.finish()
         };
         assert_ne!(h(&a), h(&b));
+    }
+
+    /// The fixed layout (`Spec::bindless`): the SGPR data is no binding of a set (its row has no binding number), it is read through
+    /// the device address in the push constants (a PhysicalStorageBuffer pointer); the plain form still has its set-1 binding.
+    /// A buffer read through a descriptor of the old per-program set has no place in the fixed layout: refused by name.
+    #[test]
+    fn the_fixed_layout_reads_the_sgpr_data_by_address_and_refuses_a_descriptor_buffer() {
+        let code = crate::decode_program(&[0xBF81_0000]).unwrap();
+        let plan = crate::analysis::analyze(&code, 4, 0);
+        let mut fixed = cs_spec([64, 1, 1]);
+        fixed.bindless = true;
+        let out = translate(&code, &plan, &fixed).unwrap();
+        let sgpr = out.bindings.iter().find(|b| b.kind == BindingKind::SgprData).expect("the SGPR data row");
+        assert_eq!(sgpr.binding, u32::MAX);
+        assert!(out.bindings.iter().all(|b| b.binding == u32::MAX || bindless_binding_shape(b.binding).is_some() || !matches!(b.kind, BindingKind::SgprData)));
+        let has_pointer = |spirv: &[u32]| {
+            let mut i = 5;
+            while i < spirv.len() {
+                // OpTypePointer (32) of the storage class PhysicalStorageBuffer (5349).
+                if spirv[i] & 0xFFFF == 32 && spirv[i + 2] == 5349 {
+                    return true;
+                }
+                i += ((spirv[i] >> 16) as usize).max(1);
+            }
+            false
+        };
+        assert!(has_pointer(&out.spirv));
+        let plain = translate(&code, &plan, &cs_spec([64, 1, 1])).unwrap();
+        assert!(!has_pointer(&plain.spirv));
+        assert_ne!(plain.bindings.iter().find(|b| b.kind == BindingKind::SgprData).unwrap().binding, u32::MAX);
+        // A buffer with no device address form (`Spec::addresses` off) is a descriptor of the program's own set.
+        let mut with_buffer = plan.clone();
+        with_buffer.resources.push(crate::analysis::Resource { kind: ResKind::Buffer, dwords: Vec::new(), written: false, read: true, formatted: false, atomic: false, table: None, extent: None, proven_extent: None });
+        let refused = translate(&code, &with_buffer, &fixed).err().expect("refused");
+        assert_eq!(refused, "layout_fixed_unsupported:buffer_descriptor");
     }
 
     /// s_trap with no trap handler (compute RSRC2 TRAP_PRESENT = 0) is a nop.
@@ -5470,6 +5905,7 @@ mod tests {
             pt_linear: false,
             outlier: None,
             pkrtz_rtz: false,
+            bindless: false,
             clip_planes: false,
             out_semantics: Vec::new(),
             lane_identity: false,
@@ -5876,6 +6312,28 @@ mod tests {
         assert!(class_agnostic_images(&code, &plan).is_empty());
         assert!(mimg_facts(&code, &plan)[&0].filtered);
         assert!(make("image_sample", NumClass::Any).is_err());
+        // In the bindless form the same image is one variable per class, each on the class's own array binding.
+        let (code, plan) = program("image_load");
+        let mut spec = cs_spec([64, 1, 1]);
+        spec.user_sgprs = 16;
+        spec.bindless = true;
+        // The fixed layout reads buffers by address.
+        spec.addresses = true;
+        spec.resources = plan
+            .resources
+            .iter()
+            .map(|r| match r.kind {
+                ResKind::Image => ResSpec::Image { dim: ImageDim::D2, class: NumClass::Any, depth: false },
+                ResKind::Sampler => ResSpec::Sampler,
+                _ => ResSpec::Buffer { format: 0, dst_sel: 0 },
+            })
+            .collect();
+        let bl = translate(&code, &plan, &spec).unwrap();
+        let mut want: Vec<u32> = [NumClass::Float, NumClass::Sint, NumClass::Uint].iter().map(|c| bindless_sampled_binding(bindless_dim(ImageDim::D2), *c)).collect();
+        let mut got: Vec<u32> = bl.bindings.iter().filter(|b| matches!(b.kind, BindingKind::Image(_))).map(|b| b.binding).collect();
+        want.sort();
+        got.sort();
+        assert_eq!(got, want);
         // Its spec survives the words form.
         let mut s = cs_spec([64, 1, 1]);
         s.resources = vec![ResSpec::Image { dim: ImageDim::Cube, class: NumClass::Any, depth: false }];

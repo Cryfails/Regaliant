@@ -14,7 +14,8 @@
 //! * the CPU view (`FileHost`: the frame's blocks with the CP writes walked so far), which descriptors, program
 //!   words and detile input are read from ([`Arena::read`]).
 //! A range a shader wrote ([`Written`]) is not in the CPU view: reading it through `read` is refused by name
-//! (`desc_block_gpu_written`), and the walk reads a word of it back from the device when a wait, a CP read or a consumer asks.
+//! (`desc_gpu_written_load`). A native command that stands on such a word never reads it on the CPU: the descriptor resolver
+//! kernel follows the chain on the device, through the device run table (`GpuArena::device_runs`, `resolve.rs`).
 
 use super::super::compute::{GuestRange, refusal};
 use super::super::file_host::{BLOCK_BYTES, FileHost};
@@ -619,6 +620,27 @@ pub struct GpuArena {
     subs: HashMap<(u32, u64), u32>,
     pub written: Arc<Written>,
     pub stats: ArenaStats,
+    /// A number that grows with every change to where guest memory lies on the device (a frame load, a frame-space block, a
+    /// range the frame space holds): the run table the resolver kernel reads is sent again when it differs.
+    devver: u64,
+    /// The device run table of `devver`.
+    dev_cache: std::sync::Mutex<Option<(u64, Arc<Vec<DevRun>>)>>,
+}
+
+/// One run of the device run table (`GpuArena::device_runs`): a guest range that lies in one device buffer, with the buffer's
+/// device address at its start.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DevRun {
+    pub start: u64,
+    pub end: u64,
+    pub dev: u64,
+}
+
+/// The device run table: sorted and disjoint, with a version number that changes when it does.
+#[derive(Clone, Debug)]
+pub struct DeviceRuns {
+    pub version: u64,
+    pub runs: Arc<Vec<DevRun>>,
 }
 
 impl GpuArena {
@@ -678,6 +700,8 @@ impl GpuArena {
             subs: HashMap::new(),
             written: Arc::new(Written::tracked(host.versions())),
             stats: ArenaStats::default(),
+            devver: 1,
+            dev_cache: std::sync::Mutex::new(None),
         };
         // (On an error the arena's drop frees the runs.)
         arena.load_frame(first, &RangeSet::default())?;
@@ -752,6 +776,7 @@ impl GpuArena {
         self.subs.clear();
         self.written = Arc::new(Written::tracked(self.vers.clone()));
         self.space = FrameSpace::default();
+        self.devver += 1;
         self.stats = stats;
         // (After the frame's holes, list and written set are in: a read made before them is stale.)
         self.vers.changed_all();
@@ -766,6 +791,37 @@ impl GpuArena {
     /// The runs seen through the current frame's blocks.
     pub fn table(&self) -> Arc<LiveTable> {
         self.table.clone()
+    }
+
+    /// The runs the device holds guest memory in, as a sorted table of the pieces `locate` finds: each live part of an arena
+    /// run (the blocks the frame lists, merged where they touch inside one run) and each part of a frame-space block the frame
+    /// wrote. A range lies in exactly one piece when `locate` places it (the twin of `RunTable::find`); the resolver kernel
+    /// searches the same table on the device. The table is made again only when `devver` changed.
+    pub fn device_runs(&self) -> DeviceRuns {
+        let mut cache = self.dev_cache.lock().unwrap();
+        if let Some((v, runs)) = cache.as_ref() {
+            if *v == self.devver {
+                return DeviceRuns { version: *v, runs: runs.clone() };
+            }
+        }
+        let c = ctx();
+        let mut out: Vec<DevRun> = Vec::new();
+        for r in &self.runs {
+            let addr = c.buffer_address(r.buffer);
+            for (s, e) in self.table.live.pieces(r.base, r.base + r.len) {
+                out.push(DevRun { start: s, end: e, dev: addr + (s - r.base) });
+            }
+        }
+        for (&block, (buffer, _)) in &self.space_bufs {
+            let addr = c.buffer_address(*buffer);
+            for (s, e) in self.space.written.pieces(block, block + BLOCK_BYTES) {
+                out.push(DevRun { start: s, end: e, dev: addr + (s - block) });
+            }
+        }
+        out.sort_unstable_by_key(|r| r.start);
+        let runs = Arc::new(out);
+        *cache = Some((self.devver, runs.clone()));
+        DeviceRuns { version: self.devver, runs }
     }
 
     /// (buffer, guest base, length) of each run: the recorder maps a buffer range back to guest memory with it.
@@ -785,6 +841,7 @@ impl GpuArena {
                 if new && !self.space_bufs.contains_key(&block) {
                     let (buffer, memory) = ctx().device_buffer(BLOCK_BYTES, arena_usage()).map_err(|_| ARENA_FRAME_SPACE_ALLOC)?;
                     self.space_bufs.insert(block, (buffer, memory));
+                    self.devver += 1;
                     added = Some((buffer, block, BLOCK_BYTES));
                 }
                 let buffer = self.space_bufs[&block].0;
@@ -801,6 +858,7 @@ impl GpuArena {
         let block = r.base & !(BLOCK_BYTES - 1);
         if self.space_bufs.contains_key(&block) {
             self.space.note_written(block, r);
+            self.devver += 1;
             // A range the frame space now holds is readable.
             self.vers.changed(r.base, r.base + r.len);
         }
@@ -849,7 +907,7 @@ impl Arena for GpuArena {
         }
         self.space.place_read(&*self.table, r)?;
         if self.written.overlaps(r.base, r.base + r.len) {
-            return Err(refusal::DESC_BLOCK_GPU_WRITTEN);
+            return Err(refusal::DESC_GPU_WRITTEN_LOAD);
         }
         self.host.read_bytes(r.base, out);
         Ok(())
@@ -871,6 +929,10 @@ impl Arena for GpuArena {
 
     fn gpu_written_pieces(&self, r: GuestRange) -> Vec<(u64, u64)> {
         self.written.pieces(r.base, r.base.saturating_add(r.len))
+    }
+
+    fn device_runs(&self) -> Option<DeviceRuns> {
+        Some(GpuArena::device_runs(self))
     }
 
     fn save_hole(&self, r: GuestRange) -> Option<&str> {

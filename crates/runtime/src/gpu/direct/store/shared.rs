@@ -144,13 +144,13 @@ static NEXT: AtomicU64 = AtomicU64::new(0);
 /// add to it (`publish_entry` never replaces). Any other root is a NEW folder directly under `m1-store/`: it is empty or
 /// absent, or it holds only this build's own translator folders (a second save built into the same root), so a root
 /// made by another build, and any other folder (a capture input, a per-save store), is never written into another
-/// root's name. The old pipeline cache (`pipelines`) is never a root.
+/// root's name. The old pipeline cache (`pipelines`) is never a root, and a `bindless-` name needs something after the dash.
 pub(super) fn check_location(root: &Path) -> Result<PathBuf, String> {
     let resolved = resolved(root)?;
     let parts: Vec<String> = resolved.components().map(|c| c.as_os_str().to_string_lossy().to_lowercase()).collect();
     let refuse = || Err(format!("the store builds only into m1-store/shared or a new folder directly under m1-store, not {}", root.display()));
     let [.., store, name] = parts.as_slice() else { return refuse() };
-    if store != "m1-store" || name.is_empty() || parts.iter().any(|part| part == "pipelines") {
+    if store != "m1-store" || name.is_empty() || (name.starts_with("bindless-") && !is_bindless_name(name)) || parts.iter().any(|part| part == "pipelines") {
         return refuse();
     }
     if name == "shared" || owns_or_empty(&resolved) {
@@ -185,6 +185,16 @@ fn owns_or_empty(root: &Path) -> bool {
         }
     }
     true
+}
+
+fn is_bindless_name(name: &str) -> bool {
+    name.len() > "bindless-".len() && name.starts_with("bindless-")
+}
+
+/// Whether `root` is a store of bindless programs (a folder `m1-store/bindless-*`). Decided by the name alone.
+pub(crate) fn is_bindless_root(root: &Path) -> bool {
+    root.file_name().and_then(|n| n.to_str()).is_some_and(|n| is_bindless_name(&n.to_lowercase()))
+        && root.parent().and_then(Path::file_name).and_then(|n| n.to_str()).is_some_and(|n| n.eq_ignore_ascii_case("m1-store"))
 }
 
 fn hex(k: u64) -> String {
@@ -793,6 +803,9 @@ c 0000000000000002
         assert!(keys_path(Path::new("r"), "../x").is_err());
         assert!(keys_path(Path::new("r"), "title-782062f5").is_ok());
         assert!(check_location(Path::new("G:/a/m1-store/shared")).is_ok());
+        assert!(check_location(Path::new("G:/a/m1-store/bindless-0123abcd")).is_ok());
+        assert!(check_location(Path::new("G:/a/m1-store/bindless-")).is_err());
+        assert!(is_bindless_root(Path::new("G:/a/m1-store/bindless-0123abcd")) && !is_bindless_root(Path::new("G:/a/m1-store/shared")));
         assert!(check_location(Path::new("G:/a/m1-store")).is_err());
     }
 

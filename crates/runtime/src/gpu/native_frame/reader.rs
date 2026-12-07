@@ -66,6 +66,9 @@ pub struct CommandCtx<'a> {
     pub index_count: u32,
     pub draw_indirect_base: u64,
     pub dispatch_indirect_base: u64,
+    /// Which indirect bases a SET_BASE the reader does not decode may have changed since the last one it did (bit 0 the draw
+    /// base, bit 1 the dispatch base): an indirect command that stands on one refuses (`set_base_unknown`).
+    pub bases_unknown: u8,
     /// NUM_INSTANCES as the walk holds it (1 until a packet sets it): what a DRAW_INDEX_AUTO draws.
     pub num_instances: u32,
     /// The packet carries the predicate bit and a SET_PREDICATION is active.
@@ -153,6 +156,8 @@ pub struct Reader {
     pub(super) num_instances: u32,
     pub(super) draw_indirect_base: u64,
     pub(super) dispatch_indirect_base: u64,
+    /// See `CommandCtx::bases_unknown`.
+    pub(super) bases_unknown: u8,
     pub(super) pred: Option<Pred>,
     ctx_stack: Vec<super::regs::ContextState>,
     pub(super) markers: u32,
@@ -191,6 +196,7 @@ impl Reader {
             num_instances: 1,
             draw_indirect_base: 0,
             dispatch_indirect_base: 0,
+            bases_unknown: 0,
             pred: None,
             ctx_stack: Vec::new(),
             markers: 0,
@@ -495,11 +501,25 @@ impl Reader {
             op::INDEX_BUFFER_SIZE => self.index_count = p(0),
             op::NUM_INSTANCES => self.num_instances = p(0).max(1),
             op::SET_BASE => {
-                let base = addr64(p(1), p(2));
-                if p(0) == 2 {
-                    self.dispatch_indirect_base = base;
+                // PAL `PM4_PFP_SET_BASE` (gfx9_plus_merged_f32_pfp_pm4_packets.h): base_index in bits 3:0 of the first word (0
+                // display_list_patch_table_base, 1 patch_table_base, 4 load_reg_index_base, 5 indirect_data_base, 6
+                // execute_indirect_v2), the address in bits 31:3 of the second word and the third (the low 3 bits are reserved).
+                // PAL sets the base of an indirect draw and of an indirect dispatch with base_index 1, the packet header's shader
+                // type (bit 1: 0 graphics, 1 compute) telling which (`CmdDispatchIndirect`: ShaderGraphics or ShaderCompute).
+                // Any other index, or a reserved bit set, is a base this reader does not decode: both indirect bases are then
+                // unknown (`bases_unknown`) until a SET_BASE of index 1 sets one, and a command that stands on one refuses.
+                if p(0) == 1 && p(1) & 7 == 0 {
+                    let base = addr64(p(1), p(2));
+                    if h & 2 != 0 {
+                        self.dispatch_indirect_base = base;
+                        self.bases_unknown &= !2;
+                    } else {
+                        self.draw_indirect_base = base;
+                        self.bases_unknown &= !1;
+                    }
                 } else {
-                    self.draw_indirect_base = base;
+                    self.skips.note_detail(name::SET_BASE_UNKNOWN, p(0) & 0xF | (h >> 1 & 1) << 4);
+                    self.bases_unknown = 3;
                 }
             }
             op::SET_PREDICATION => {
@@ -628,6 +648,7 @@ impl Reader {
             index_count: self.index_count,
             draw_indirect_base: self.draw_indirect_base,
             dispatch_indirect_base: self.dispatch_indirect_base,
+            bases_unknown: self.bases_unknown,
             num_instances: self.num_instances,
             predicated: h & 1 != 0 && self.pred.is_some(),
         });
@@ -664,6 +685,8 @@ impl Reader {
             }
         } else if n >= 3 {
             Ok(DispatchPacket { groups: None, indirect: Some(GuestRange { base: addr64(p(0), p(1)), len: 12 }), initiator: p(2), predicated })
+        } else if n >= 2 && self.bases_unknown & 2 != 0 {
+            Err(refusal::SET_BASE_UNKNOWN)
         } else if n >= 2 {
             Ok(DispatchPacket { groups: None, indirect: Some(GuestRange { base: self.dispatch_indirect_base + p(0) as u64, len: 12 }), initiator: p(1), predicated })
         } else {

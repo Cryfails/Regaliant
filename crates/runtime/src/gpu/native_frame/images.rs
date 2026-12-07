@@ -1954,6 +1954,13 @@ impl NativeImages {
     /// Takes the surface at `base` out of the store (its handles stay known to the recorder until the store goes).
     fn retire(&mut self, base: u64) {
         if let Some(old) = self.surfaces.remove(&base) {
+            // The surface's views take their table slots (and keys) out: a slot is handed out again only after the
+            // fence of the last frame that used it (`bindless::Slots`).
+            if let Some(mut table) = super::bindless::existing() {
+                for v in old.views.values() {
+                    table.release_view(*v);
+                }
+            }
             self.graveyard.push(old);
         }
         self.stencil_of.retain(|_, d| *d != base);
@@ -2408,11 +2415,11 @@ impl NativeImages {
 
     fn view(&mut self, base: u64, key: ViewKey) -> Result<vk::ImageView, &'static str> {
         let e = self.surfaces.get_mut(&base).ok_or(name::IMAGE_CREATE)?;
-        Self::view_in(e, key)
+        Self::view_in(e, base, key)
     }
 
     /// The view `key` of an entry's image, made once.
-    fn view_in(e: &mut Entry, key: ViewKey) -> Result<vk::ImageView, &'static str> {
+    fn view_in(e: &mut Entry, base: u64, key: ViewKey) -> Result<vk::ImageView, &'static str> {
         if let Some(&v) = e.views.get(&key) {
             return Ok(v);
         }
@@ -2443,6 +2450,7 @@ impl NativeImages {
             name::IMAGE_CREATE
         })?;
         e.views.insert(key, v);
+        super::bindless::note_view(v, super::bindless::ViewInfo { image: e.image, base, levels: key.levels, layers: key.layers });
         Ok(v)
     }
 
@@ -3606,6 +3614,10 @@ impl ImageStore for NativeImages {
         self.meta = metaclear::Pending::default();
         self.fill_lines.clear();
         self.frame_no += 1;
+        // The frame that ended is finished (its final submit completed): the slots it was the last user of are free.
+        if let Some(mut table) = super::bindless::existing() {
+            table.frame_start(self.frame_no);
+        }
     }
 }
 

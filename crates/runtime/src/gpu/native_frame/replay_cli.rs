@@ -352,6 +352,8 @@ fn replay(a: &ReplayArgs) -> Result<(), String> {
         std::fs::write(&txt, format!("{}{}\n", run.text, native.summary)).map_err(|e| format!("{}: {e}", txt.display()))?;
         let holes_txt = a.out.join(format!("holes-{i}.txt"));
         std::fs::write(&holes_txt, &native.holes_txt).map_err(|e| format!("{}: {e}", holes_txt.display()))?;
+        let cost = super::resolve::take_stats();
+        println!("frame {i}: resolver cost per frame: {} commands with GPU-written words, {} jobs, {} dispatches, {} barriers, {} bytes sent", cost.commands, cost.jobs, cost.dispatches, cost.barriers, cost.bytes);
         if a.census {
             let c = super::census::run(&save, &host, i, a.a7.as_deref())?;
             let (rows, groups) = (a.out.join(format!("census-{i}.txt")), a.out.join(format!("census-{i}-groups.txt")));

@@ -3,6 +3,7 @@
 //! wrote that the CPU view has not been given, or one the save does not prove is not read: it is a named refusal.
 
 use super::compute::{GuestRange, Verdict, refusal};
+use super::resolve::{Chain, Op, Src};
 use super::issue::arena::RangeSet;
 use super::issue::seam::{Arena, BufRef, Recorder, Unrun, hole};
 use rdna::analysis::{Prov, Ptr};
@@ -37,12 +38,12 @@ impl Why {
     }
 }
 
-/// Guest words as the walk may use them: not written by an earlier dispatch of the frame (the CPU does not
-/// know those bytes), and proven by the save.
+/// Guest words as the walk may use them: proven by the save, and not written by a skipped command. A word a shader of
+/// the frame wrote is the device's, not the CPU's: `word` refuses it by name and reads nothing, and a descriptor or scalar
+/// load that stands on one is followed on the device (`chain`, `resolve.rs`).
 pub(super) struct Guest<'a> {
     pub(super) arena: &'a dyn Arena,
-    pub(super) written: &'a [GuestRange],
-    /// What dispatches wrote that the CPU view has not been given yet (read back by the walk when asked).
+    /// What dispatches wrote this frame (the CPU view has not been given it).
     pub(super) stale: &'a RangeSet,
     /// What the walk skipped: a word a skipped command may have written is not the save's.
     pub(super) unrun: Option<&'a Unrun>,
@@ -57,12 +58,32 @@ pub(super) struct Guest<'a> {
     pub(super) sub: Option<u32>,
     /// `--run-all`: a word a skipped command may have written, or the save does not prove, is read from the arena as it
     /// stands and noted here (address, the name it would have been refused by) instead of being refused. A word a
-    /// recorded dispatch wrote that the CPU view has not been given is still not read (`desc_block_gpu_written`).
+    /// shader of the frame wrote is still not read (`desc_gpu_written_load`): the device resolves it.
     pub(super) lax: Option<&'a std::cell::RefCell<Vec<(u64, &'static str)>>>,
-    /// `--run-all`, only with `lax` (after the asks to read device results back are used up): a word in a range device
-    /// work wrote reads as the CPU view holds it (the saved bytes), noted in `lax` as `desc_block_gpu_written`
-    /// (stand-in `desc_words_saved_bytes`).
-    pub(super) saved: bool,
+}
+
+/// A 32-bit value as the CPU knows it, or the chain of pointers the device follows to it from the first word a shader wrote.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum Val {
+    Known(u32),
+    Gpu(Chain),
+}
+
+/// A 64-bit address as the CPU knows it, or the chain the device follows to it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum Addr {
+    Known(u64),
+    Gpu(Chain),
+}
+
+impl Val {
+    /// The resolver's word of a value.
+    pub(super) fn src(&self) -> Src {
+        match self {
+            Val::Known(v) => Src::Known(*v),
+            Val::Gpu(c) => Src::Chain(c.clone()),
+        }
+    }
 }
 
 /// The save hole kind whose pages the save holds versions of (`cpuv-<i>.bin`).
@@ -141,15 +162,18 @@ pub(super) fn covered(written: &[GuestRange], r: GuestRange) -> bool {
 }
 
 impl Guest<'_> {
+    /// Whether a shader of the frame wrote any byte of `[addr, addr + len)`: the CPU view does not hold what the device holds.
+    pub(super) fn gpu_written(&self, addr: u64, len: u64) -> bool {
+        self.stale.overlaps(addr, addr.saturating_add(len)) || self.arena.gpu_written(GuestRange { base: addr, len })
+    }
+
     pub(super) fn word(&self, addr: u64) -> Result<u32, Why> {
         let r = GuestRange { base: addr, len: 4 };
+        // A word a shader of the frame wrote is the device's: nothing is read, whatever the save holds there.
+        if self.gpu_written(addr, 4) {
+            return Err(Why::at(refusal::DESC_GPU_WRITTEN_LOAD, addr));
+        }
         if self.log.is_none() {
-            if self.stale.overlaps(addr, addr + 4) {
-                match self.lax {
-                    Some(l) if self.saved => l.borrow_mut().push((addr, refusal::DESC_BLOCK_GPU_WRITTEN)),
-                    _ => return Err(Why::at(refusal::DESC_BLOCK_GPU_WRITTEN, addr)),
-                }
-            }
             // A word a skipped command may have written is not the save's.
             if self.unrun.is_some_and(|u| if self.blanket { u.covers(r) } else { u.covers_known(r) }) {
                 match self.lax {
@@ -158,57 +182,51 @@ impl Guest<'_> {
                 }
             }
         }
-        // A word a dispatch wrote and the walk read back is the device's, whatever the save says of the frame start.
-        if !covered(self.written, r) {
-            if let Some(kind) = self.arena.save_hole(r) {
-                // A page the CPU rewrote between reads: the save holds the version each submission sees. The word is
-                // that version's when no other hole names it (the kind is checked besides this one: any other one stays
-                // a refusal) and the save holds a version of the page for this submission.
-                if kind == REWROTE_KIND && self.arena.save_hole_besides(r, REWROTE_KIND).is_none() {
-                    if let Some(w) = self.sub.and_then(|s| self.arena.cpu_word(s, addr)) {
-                        self.note_read(addr);
-                        return Ok(w);
-                    }
-                }
+        let mut version = None;
+        if let Some(kind) = self.arena.save_hole(r) {
+            // A page the CPU rewrote between reads: the save holds the version each submission sees. The word is
+            // that version's when no other hole names it (the kind is checked besides this one: any other one stays
+            // a refusal) and the save holds a version of the page for this submission.
+            if kind == REWROTE_KIND && self.arena.save_hole_besides(r, REWROTE_KIND).is_none() {
+                version = self.sub.and_then(|s| self.arena.cpu_word(s, addr));
+            }
+            if version.is_none() {
                 match self.lax {
                     Some(l) => l.borrow_mut().push((addr, super::draw::save_kind_name(kind))),
                     None => return Err(Why::named(refusal::DESC_NOT_PROVEN, kind, addr)),
                 }
             }
         }
-        let mut b = [0u8; 4];
-        match self.lax {
-            // `--run-all` (stand-ins): a word device work wrote reads as the CPU view holds it; a word in no saved block
-            // (an arena gap: the save holds no byte there) reads as zero. Each is noted by the hole's name.
-            Some(l) => {
-                if self.saved && self.stale.overlaps(addr, addr + 4) {
-                    // (noted above)
-                } else if self.saved && self.arena.gpu_written(r) {
-                    l.borrow_mut().push((addr, refusal::DESC_BLOCK_GPU_WRITTEN));
-                }
-                let read = if self.saved { self.arena.read_stand_in(r, &mut b) } else { self.arena.read(r, &mut b) };
-                match read {
+        let value = match version {
+            Some(w) => w,
+            None => {
+                let mut b = [0u8; 4];
+                match self.arena.read(r, &mut b) {
                     Ok(()) => {}
-                    Err(hole::ARENA_GAP) => {
-                        l.borrow_mut().push((addr, hole::ARENA_GAP));
+                    // `--run-all` (stand-in): a word in no saved block (an arena gap: the save holds no byte there) reads as zero,
+                    // noted by the hole's name.
+                    Err(hole::ARENA_GAP) if self.lax.is_some() => {
+                        if let Some(l) = self.lax {
+                            l.borrow_mut().push((addr, hole::ARENA_GAP));
+                        }
                         b = [0u8; 4];
                     }
                     Err(n) => return Err(Why::at(n, addr)),
                 }
+                u32::from_le_bytes(b)
             }
-            None => self.arena.read(r, &mut b).map_err(|n| Why::at(n, addr))?,
-        }
-        self.note_read(addr);
-        Ok(u32::from_le_bytes(b))
+        };
+        self.note_read(GuestRange { base: addr, len: 4 });
+        Ok(value)
     }
 
-    /// The word at `addr` goes on the read log (a decode's reads are checked against what skipped commands wrote).
-    fn note_read(&self, addr: u64) {
+    /// A known range used by a stage goes on the read log, so the draw can check it against skipped writers.
+    pub(super) fn note_read(&self, range: GuestRange) {
         if let Some(log) = self.log {
             let mut log = log.borrow_mut();
             match log.last_mut() {
-                Some(last) if last.0 + last.1 == addr => last.1 += 4,
-                _ => log.push((addr, 4)),
+                Some(last) if last.0 + last.1 == range.base => last.1 += range.len,
+                _ => log.push((range.base, range.len)),
             }
         }
     }
@@ -235,6 +253,87 @@ impl Guest<'_> {
             Prov::PtrLo(ptr, b) => Ok((self.ptr(ptr, user, code_base)? + *b as u64) as u32),
             Prov::PtrHi(ptr, b) => Ok(((self.ptr(ptr, user, code_base)? + *b as u64) >> 32) as u32),
             Prov::Unknown | Prov::Table(..) => Err(Why::new(refusal::DESC_UNRESOLVED)),
+        }
+    }
+
+    /// `ptr`, or the chain the device follows to it when a pointer on the way is a word a shader of the frame wrote. The known
+    /// prefix is read through the arena as ever (`word`); from the first GPU-written pointer on nothing is read.
+    pub(super) fn chain_ptr(&self, p: &Ptr, user: &[u32], code_base: u64) -> Result<Addr, Why> {
+        match p {
+            Ptr::User(_) | Ptr::Pc(_) => self.ptr(p, user, code_base).map(Addr::Known),
+            Ptr::Mem(inner, off) => match self.chain_ptr(inner, user, code_base)? {
+                Addr::Known(a) => {
+                    let at = a + *off as u64;
+                    if self.gpu_written(at, 8) {
+                        return Ok(Addr::Gpu(Chain { base: a, ops: vec![Op::Deref64(*off)] }));
+                    }
+                    Ok(Addr::Known(self.word(at)? as u64 | (self.word(at + 4)? as u64) << 32))
+                }
+                Addr::Gpu(mut c) => {
+                    c.ops.push(Op::Deref64(*off));
+                    Ok(Addr::Gpu(c))
+                }
+            },
+        }
+    }
+
+    /// The dword at `addr`, or (a shader of the frame wrote it) the one-op chain the device follows to it: the words of an image
+    /// table's entries, read by the CPU where it holds them and by the device where it does not.
+    pub(super) fn word_src(&self, addr: u64) -> Result<Src, Why> {
+        if self.gpu_written(addr, 4) {
+            return Ok(Src::Chain(Chain { base: addr, ops: vec![Op::Deref32(0)] }));
+        }
+        self.word(addr).map(Src::Known)
+    }
+
+    /// The address a pointer made of two descriptor words holds (an image table's base, `Resource::dwords` of two words), as
+    /// the address (known, or the chain the device follows to the pointer) and the bias to add to it: the words are the
+    /// halves of `ptr + bias`, or the dword pair stored at `off` from `ptr`, or both known. Any other form is not resolved.
+    pub(super) fn pair_addr(&self, d: &[Prov], user: &[u32], code_base: u64) -> Result<(Addr, u32), Why> {
+        match d {
+            [Prov::PtrLo(p0, b0), Prov::PtrHi(p1, b1)] if p0 == p1 && b0 == b1 => Ok((self.chain_ptr(p0, user, code_base)?, *b0)),
+            [Prov::Mem(p0, o0), Prov::Mem(p1, o1)] if p0 == p1 && *o1 == o0.wrapping_add(4) => {
+                Ok((self.chain_ptr(&Ptr::Mem(Box::new(p0.clone()), *o0), user, code_base)?, 0))
+            }
+            [lo, hi] => match (self.chain_prov(lo, user, code_base)?, self.chain_prov(hi, user, code_base)?) {
+                (Val::Known(l), Val::Known(h)) => Ok((Addr::Known(u64::from(l) | u64::from(h) << 32), 0)),
+                _ => Err(Why::new(refusal::DESC_UNRESOLVED)),
+            },
+            _ => Err(Why::new(refusal::DESC_UNRESOLVED)),
+        }
+    }
+
+    /// `prov`, or the chain the device follows to the value (see `chain_ptr`).
+    pub(super) fn chain_prov(&self, p: &Prov, user: &[u32], code_base: u64) -> Result<Val, Why> {
+        match p {
+            Prov::User(_) | Prov::Const(_) | Prov::Unknown | Prov::Table(..) => self.prov(p, user, code_base).map(Val::Known),
+            Prov::Mem(ptr, off) => match self.chain_ptr(ptr, user, code_base)? {
+                Addr::Known(a) => {
+                    let at = a + *off as u64;
+                    if self.gpu_written(at, 4) {
+                        return Ok(Val::Gpu(Chain { base: a, ops: vec![Op::Deref32(*off)] }));
+                    }
+                    Ok(Val::Known(self.word(at)?))
+                }
+                Addr::Gpu(mut c) => {
+                    c.ops.push(Op::Deref32(*off));
+                    Ok(Val::Gpu(c))
+                }
+            },
+            Prov::PtrLo(ptr, b) => Ok(match self.chain_ptr(ptr, user, code_base)? {
+                Addr::Known(a) => Val::Known((a + *b as u64) as u32),
+                Addr::Gpu(mut c) => {
+                    c.ops.push(Op::Lo(*b));
+                    Val::Gpu(c)
+                }
+            }),
+            Prov::PtrHi(ptr, b) => Ok(match self.chain_ptr(ptr, user, code_base)? {
+                Addr::Known(a) => Val::Known(((a + *b as u64) >> 32) as u32),
+                Addr::Gpu(mut c) => {
+                    c.ops.push(Op::Hi(*b));
+                    Val::Gpu(c)
+                }
+            }),
         }
     }
 }

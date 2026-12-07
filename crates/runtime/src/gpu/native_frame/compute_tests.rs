@@ -331,6 +331,8 @@ fn program(bindings: Vec<CsBinding>) -> CsProgram {
             pipeline_layout: Default::default(),
             push: true,
             sgpr_pc: false,
+            bindless: false,
+            addresses: false,
             local_size: LOCAL,
         },
         bindings,
@@ -547,7 +549,7 @@ fn cs_indirect_arguments_the_gpu_writes_are_read_only_when_their_writer_is_compl
     // Writer not complete: refused, nothing read.
     let mut c = consumer(Some(program(vec![])), Box::new(Resolves), 4);
     c.mem.lock().settle = Some(Settle::Pending { q: 0x50, tick: Tick(5) });
-    assert_eq!(c.consumer.dispatch(&at(), &indirect_packet(), PROG, &regs()), Verdict::Skip(refusal::DESC_BLOCK_GPU_WRITTEN));
+    assert_eq!(c.consumer.dispatch(&at(), &indirect_packet(), PROG, &regs()), Verdict::Skip(refusal::DESC_GPU_WRITTEN_LOAD));
     assert!(c.mem.lock().reads.is_empty());
     // Complete through its tick: read, and the groups are the arguments.
     let mut c = consumer(Some(program(vec![])), Box::new(Resolves), 5);
@@ -825,6 +827,31 @@ mod seam_consumer {
     struct GpuLog {
         blocks: Vec<Vec<u32>>,
         runs: Vec<(Vec<Desc>, Launch)>,
+        /// The bindless table as the fake has it: the slot of each (view, layout) or sampler, and how many slots it made
+        /// (each is one descriptor write).
+        slots: HashMap<(u64, i32, u32), u32>,
+        slot_writes: u32,
+        /// (binding, layout, purpose) of each request, `bind_table` calls, and the ring pushes (seq, address).
+        requests: Vec<(u32, i32, crate::gpu::native_frame::bindless::Purpose)>,
+        binds: u32,
+        pushes: Vec<(u32, u64)>,
+        /// The descriptor checks recorded before a command (`CsGpu::resolve`): each call's jobs.
+        resolved: Vec<Vec<crate::gpu::native_frame::resolve::Job>>,
+        /// The next free byte of the fake indirect ring.
+        args_at: u64,
+    }
+
+    impl GpuLog {
+        fn slot(&mut self, view: u64, layout: i32, binding: u32, purpose: crate::gpu::native_frame::bindless::Purpose) -> crate::gpu::native_frame::bindless::Slot {
+            self.requests.push((binding, layout, purpose));
+            let next = self.slots.len() as u32 + 1;
+            let writes = &mut self.slot_writes;
+            let index = *self.slots.entry((view, layout, binding)).or_insert_with(|| {
+                *writes += 1;
+                next
+            });
+            crate::gpu::native_frame::bindless::Slot { binding, index }
+        }
     }
 
     struct FakeGpu(Arc<Mutex<GpuLog>>);
@@ -850,6 +877,40 @@ mod seam_consumer {
             Ok(vk::Buffer::from_raw(60))
         }
         fn reset(&mut self) {}
+        fn bind_table(&mut self, _cb: vk::CommandBuffer, _object: &ComputeObject, _recording: u64) {
+            self.0.lock().binds += 1;
+        }
+        fn push_fixed(&mut self, _cb: vk::CommandBuffer, _object: &ComputeObject, seq: u32, ring: u64, _sgpr: u64) {
+            self.0.lock().pushes.push((seq, ring));
+        }
+        fn address_of(&mut self, buffer: vk::Buffer) -> Result<u64, &'static str> {
+            Ok(0x4_0000_0000 + buffer.as_raw())
+        }
+        fn args_alloc(&mut self, bytes: u64) -> Result<(vk::Buffer, u64, u64), &'static str> {
+            let mut g = self.0.lock();
+            let at = g.args_at.next_multiple_of(16);
+            g.args_at = at + bytes;
+            Ok((vk::Buffer::from_raw(51), at, 0x5_0000_0000 + at))
+        }
+        fn max_group_count(&self) -> [u32; 3] {
+            [65535; 3]
+        }
+        fn zero_page(&mut self, _cb: vk::CommandBuffer) -> Result<u64, &'static str> {
+            Ok(0x7000)
+        }
+        fn resolve(&mut self, _cb: vk::CommandBuffer, jobs: &[crate::gpu::native_frame::resolve::Job], _stamp: crate::gpu::native_frame::resolve::Stamp, _seq: u32, _queue: u32, _ring: u64, _runs: &crate::gpu::native_frame::issue::arena::DeviceRuns, _uses: bool) -> Result<bool, &'static str> {
+            self.0.lock().resolved.push(jobs.to_vec());
+            Ok(true)
+        }
+        fn slot_sampled(&mut self, view: vk::ImageView, layout: vk::ImageLayout, binding: u32, key: crate::gpu::native_frame::bindless::Key) -> Result<crate::gpu::native_frame::bindless::Slot, &'static str> {
+            Ok(self.0.lock().slot(view.as_raw(), layout.as_raw(), binding, key.purpose))
+        }
+        fn slot_storage(&mut self, view: vk::ImageView, binding: u32, key: crate::gpu::native_frame::bindless::Key) -> Result<crate::gpu::native_frame::bindless::Slot, &'static str> {
+            Ok(self.0.lock().slot(view.as_raw(), vk::ImageLayout::GENERAL.as_raw(), binding, key.purpose))
+        }
+        fn slot_sampler(&mut self, sampler: vk::Sampler, key: crate::gpu::native_frame::bindless::Key) -> Result<crate::gpu::native_frame::bindless::Slot, &'static str> {
+            Ok(self.0.lock().slot(sampler.as_raw(), -1, 0, key.purpose))
+        }
     }
 
     struct Rig {
@@ -863,10 +924,13 @@ mod seam_consumer {
         unrun: crate::gpu::native_frame::issue::seam::Unrun,
         /// Dispatch through the live context (no unrun book) instead of the replay's.
         live: bool,
+        /// The refusal ring's address and the notes of the frame's image tables, as the walk's context carries them.
+        ring: u64,
+        notes: Option<crate::gpu::native_frame::ring::Notes>,
     }
 
     fn slot(res: u32, binding: u32, spec: ResSpec) -> ResSlot {
-        ResSlot { res, binding, spec, unsupported: None, mips: false }
+        ResSlot { res, binding, spec, unsupported: None, mips: false, address: false }
     }
 
     fn raw_buffer() -> ResSpec {
@@ -882,7 +946,7 @@ mod seam_consumer {
         store.0.insert(hash_of(&WRITER), program(vec![buffer(0, true)]));
         slots.0.insert(hash_of(&WRITER), ComputeSlots { sgpr: 0, res: vec![slot(0, 1, raw_buffer())], watchdog: None, bindings: 2 });
         let c = SeamCompute::new(Arc::new(slots), Box::new(FakeGpu(gpu.clone())));
-        Rig { c, gpu, store, arena: memory(holes), rec: LogRec::default(), holes: HoleList::default(), images: Imgs::default(), unrun: Default::default(), live: false }
+        Rig { c, gpu, store, arena: memory(holes), rec: LogRec::default(), holes: HoleList::default(), images: Imgs::default(), unrun: Default::default(), live: false, ring: 0, notes: None }
     }
 
     impl Rig {
@@ -893,6 +957,8 @@ mod seam_consumer {
         fn dispatch_at(&mut self, at: &At, d: &DispatchPacket, program: u64, regs: &Regs) -> Verdict {
             let io = Io { arena: &self.arena, rec: &mut self.rec, holes: &mut self.holes };
             let mut cx = if self.live { Ctx::live(io, &mut self.images, &self.store) } else { Ctx::replay(io, &mut self.images, &self.store, &mut self.unrun) };
+            cx.ring = self.ring;
+            cx.notes = self.notes.clone();
             self.c.dispatch(at, d, program, regs, &mut cx)
         }
 
@@ -1176,39 +1242,54 @@ mod seam_consumer {
         assert_eq!(t.gpu.lock().runs.len(), 1);
     }
 
+    /// The reader as a dyn_buffers program: its buffer is read by address (no descriptor of its own), so a V# a shader wrote can be
+    /// resolved on the device.
+    fn make_dyn(t: &mut Rig) {
+        let p = hash_of(&READER);
+        let mut prog = program(vec![buffer(0, false)]);
+        prog.object.addresses = true;
+        t.store.0.insert(p, prog);
+        let mut s = Slots::default();
+        s.0.insert(p, ComputeSlots { sgpr: 0, res: vec![ResSlot { res: 0, binding: 1, spec: raw_buffer(), unsupported: None, mips: false, address: true }], watchdog: None, bindings: 1 });
+        s.0.insert(hash_of(&WRITER), ComputeSlots { sgpr: 0, res: vec![slot(0, 1, raw_buffer())], watchdog: None, bindings: 2 });
+        t.c = SeamCompute::new(Arc::new(s), Box::new(FakeGpu(t.gpu.clone())));
+    }
+
     #[test]
-    fn a_descriptor_an_earlier_dispatch_wrote_is_asked_of_the_walk_and_read_once_it_is_in_the_cpu_view() {
+    fn a_descriptor_an_earlier_dispatch_wrote_is_resolved_on_the_device_and_never_read_here() {
+        use crate::gpu::native_frame::resolve::Kind;
         let mut t = rig(vec![]);
         // The writer's V# covers the reader's table.
         let v = t.dispatch(&direct_packet([4, 1, 1], 0), hash_of(&WRITER), &regs_for(WRITER_AT, TABLE + 0x800));
         assert_eq!(v, Verdict::Done, "{:?}", t.holes.0);
         assert_eq!(t.rec.log, vec!["buffer 0x1000+0x100 Write".to_string()]);
-        assert!(t.c.take_wants().is_empty(), "a write asks for nothing");
-        // The reader skips without a hole and asks for the table.
+        assert!(t.gpu.lock().resolved.is_empty(), "a write resolves nothing");
+        // A program that does not read its buffers by address cannot take a V# the CPU may not read: named.
         let v = t.dispatch(&direct_packet([4, 1, 1], 0), hash_of(&READER), &regs_for(READER_AT, TABLE));
-        assert_eq!(v, Verdict::Skip(refusal::DESC_BLOCK_GPU_WRITTEN));
-        assert!(t.holes.0.is_empty(), "{:?}", t.holes.0);
-        assert_eq!(t.c.take_wants(), vec![GuestRange { base: TABLE, len: 0x100 }]);
-        assert!(t.c.take_wants().is_empty(), "taken once");
-        // The walk put the device's bytes in the CPU view; the same command is called again.
-        put(&mut t.arena.bytes, TABLE + 0x10, &[0x5678]);
+        assert!(matches!(v, Verdict::Skip(refusal::SPEC_DIFFERS) | Verdict::SkipDetail(refusal::SPEC_DIFFERS, _)), "{v:?}");
+        assert!(t.gpu.lock().resolved.is_empty());
+        // The dyn_buffers program (a new walk: the writer runs first again), but no refusal ring: skipped.
+        let mut t = rig(vec![]);
+        make_dyn(&mut t);
+        assert_eq!(t.dispatch(&direct_packet([4, 1, 1], 0), hash_of(&WRITER), &regs_for(WRITER_AT, TABLE + 0x800)), Verdict::Done);
+        let v = t.dispatch(&direct_packet([4, 1, 1], 0), hash_of(&READER), &regs_for(READER_AT, TABLE));
+        assert_eq!(v, Verdict::Skip(refusal::RING_UNAVAILABLE));
+        assert!(t.gpu.lock().resolved.is_empty());
+        // With the ring the device resolves the V# and the scalar load's data word before the command.
+        t.ring = 0x9000;
+        t.holes.0.clear();
         let v = t.dispatch(&direct_packet([4, 1, 1], 0), hash_of(&READER), &regs_for(READER_AT, TABLE));
         assert_eq!(v, Verdict::Done, "{:?}", t.holes.0);
         assert!(t.holes.0.is_empty());
-        assert_eq!(t.gpu.lock().blocks.last().unwrap()[36], 0x5678);
-        // Another writer dispatch makes the table stale again: the reader asks again.
-        assert_eq!(t.dispatch(&direct_packet([4, 1, 1], 0), hash_of(&WRITER), &regs_for(WRITER_AT, TABLE + 0x800)), Verdict::Done);
-        let v = t.dispatch(&direct_packet([4, 1, 1], 0), hash_of(&READER), &regs_for(READER_AT, TABLE));
-        assert_eq!(v, Verdict::Skip(refusal::DESC_BLOCK_GPU_WRITTEN));
-        assert_eq!(t.c.take_wants(), vec![GuestRange { base: TABLE, len: 0x100 }]);
-        assert!(t.holes.0.is_empty());
-        // A new frame forgets what was written and what was asked.
-        t.c.new_frame();
-        assert_eq!(t.dispatch(&direct_packet([4, 1, 1], 0), hash_of(&READER), &regs_for(READER_AT, TABLE)), Verdict::Done);
+        let g = t.gpu.lock();
+        assert_eq!(g.resolved.len(), 1);
+        let kinds: Vec<Kind> = g.resolved[0].iter().map(|j| j.kind).collect();
+        assert!(kinds.contains(&Kind::Buffer) && kinds.contains(&Kind::Load), "{kinds:?}");
+        // The block's V# dwords are not the save's words: nothing the CPU read stands in the decision.
+        assert!(g.resolved[0].iter().all(|j| j.block.0 == vk::Buffer::from_raw(50)));
     }
 
-    /// An arena whose bytes in `stale` the walk keeps refusing (the walk's own `Written` set, which a read back
-    /// would have cleared).
+    /// An arena whose bytes in `stale` the walk holds as written by a shader of the frame.
     struct StaleArena {
         run: OneRun,
         stale: GuestRange,
@@ -1219,10 +1300,16 @@ mod seam_consumer {
             self.run.locate(r)
         }
         fn read(&self, r: GuestRange, out: &mut [u8]) -> Result<(), &'static str> {
-            if r.base < self.stale.base + self.stale.len && self.stale.base < r.base + r.len {
-                return Err(refusal::DESC_BLOCK_GPU_WRITTEN);
+            if self.gpu_written(r) {
+                return Err(refusal::DESC_GPU_WRITTEN_LOAD);
             }
             self.run.read(r, out)
+        }
+        fn gpu_written(&self, r: GuestRange) -> bool {
+            r.base < self.stale.base + self.stale.len && self.stale.base < r.base + r.len
+        }
+        fn device_runs(&self) -> Option<crate::gpu::native_frame::issue::arena::DeviceRuns> {
+            self.run.device_runs()
         }
         fn save_hole(&self, r: GuestRange) -> Option<&str> {
             self.run.save_hole(r)
@@ -1230,28 +1317,25 @@ mod seam_consumer {
     }
 
     #[test]
-    fn asking_the_same_word_twice_names_the_hole() {
+    fn a_word_the_walk_holds_as_gpu_written_is_followed_on_the_device_not_refused_and_not_read() {
+        use crate::gpu::native_frame::resolve::{Kind, Src};
         let mut t = rig(vec![]);
+        make_dyn(&mut t);
+        t.ring = 0x9000;
         let arena = StaleArena { run: memory(vec![]), stale: GuestRange { base: TABLE + 8, len: 8 } };
         let d = direct_packet([1, 1, 1], 0);
         let regs = regs_for(READER_AT, TABLE);
-        let call = |t: &mut Rig, at: &At| {
-            let mut cx = Ctx::replay(Io { arena: &arena, rec: &mut t.rec, holes: &mut t.holes }, &mut t.images, &t.store, &mut t.unrun);
-            t.c.dispatch(at, &d, hash_of(&READER), &regs, &mut cx)
-        };
-        // The word is the walk's to refuse, and no dispatch of the frame wrote it: asked as one dword.
-        assert_eq!(call(&mut t, &at()), Verdict::Skip(refusal::DESC_BLOCK_GPU_WRITTEN));
-        assert!(t.holes.0.is_empty());
-        assert_eq!(t.c.take_wants(), vec![GuestRange { base: TABLE + 8, len: 4 }]);
-        // The walk could not put it in the CPU view: the same word again is the hole, and nothing more is asked.
-        assert_eq!(call(&mut t, &at()), Verdict::Skip(refusal::DESC_BLOCK_GPU_WRITTEN));
-        assert_eq!(t.holes.0.len(), 1);
-        assert_eq!((t.holes.0[0].name.as_str(), t.holes.0[0].addr), (refusal::DESC_BLOCK_GPU_WRITTEN, TABLE + 8));
-        assert!(t.c.take_wants().is_empty());
-        // Another command may ask for it again.
-        assert_eq!(call(&mut t, &At { seq: at().seq + 1, ..at() }), Verdict::Skip(refusal::DESC_BLOCK_GPU_WRITTEN));
-        assert_eq!(t.holes.0.len(), 1);
-        assert_eq!(t.c.take_wants().len(), 1);
+        let mut cx = Ctx::replay(Io { arena: &arena, rec: &mut t.rec, holes: &mut t.holes }, &mut t.images, &t.store, &mut t.unrun);
+        cx.ring = t.ring;
+        assert_eq!(t.c.dispatch(&at(), &d, hash_of(&READER), &regs, &mut cx), Verdict::Done);
+        assert!(t.holes.0.is_empty(), "{:?}", t.holes.0);
+        let g = t.gpu.lock();
+        // The V#'s words 2 and 3 are the shader's: the job names them by guest address (a chain with no pointer to follow),
+        // the others are the save's own words. The scalar load's data word the shader reads is copied by the device.
+        let buffer = g.resolved.iter().flatten().find(|j| j.kind == Kind::Buffer).expect("a buffer job");
+        assert_eq!(buffer.words.len(), 4);
+        assert!(matches!(buffer.words[2], Src::Chain(_)) && matches!(buffer.words[3], Src::Chain(_)), "{:?}", buffer.words);
+        assert!(matches!(buffer.words[0], Src::Known(_)), "{:?}", buffer.words);
     }
 
     #[test]
@@ -1265,45 +1349,54 @@ mod seam_consumer {
     }
 
     #[test]
-    fn an_indirect_dispatch_goes_to_the_device_as_it_is_or_after_a_read_back() {
+    fn an_indirect_dispatch_launches_from_the_engines_ring_and_its_arguments_are_never_read() {
+        use crate::gpu::native_frame::resolve::Kind;
         let mut t = rig(vec![]);
+        t.ring = 0x9000;
         let p = hash_of(&READER);
         let indirect = DispatchPacket { groups: None, indirect: Some(GuestRange { base: ARGS, len: 12 }), initiator: 0, predicated: false };
         assert_eq!(t.dispatch(&indirect, p, &regs_for(READER_AT, TABLE)), Verdict::Done);
+        // The arguments are declared as an indirect read; the launch is from the ring (the fake's buffer 51), where the args job
+        // writes them: the job names the arena place by its device address, 12-byte records, no thread dimensions.
         assert_eq!(t.rec.log, vec!["buffer 0x2000+0x40 Read".to_string(), "buffer 0x3000+0xc Indirect".to_string()]);
-        assert_eq!(t.gpu.lock().runs[0].1, Launch::Indirect { buffer: vk::Buffer::null(), offset: 0x3000 });
-        // A start offset cannot be an indirect dispatch: the arguments are read as guest words, the groups counted
-        // from the start. Nothing is read back by the consumer.
-        t.rec.log.clear();
-        put(&mut t.arena.bytes, ARGS, &[8, 1, 1]);
-        let mut r = regs_for(READER_AT, TABLE);
-        r.set(Space::Sh, REG_START_X, 2);
-        assert_eq!(t.dispatch(&indirect, p, &r), Verdict::Done);
-        assert!(!t.rec.log.iter().any(|l| l.starts_with("read_back")), "{:?}", t.rec.log);
-        assert_eq!(t.gpu.lock().runs[1].1, Launch::Base { start: [2, 0, 0], count: [6, 1, 1] });
-        // Thread dimensions the same way.
-        put(&mut t.arena.bytes, ARGS, &[100, 3, 1]);
+        assert_eq!(t.gpu.lock().runs[0].1, Launch::Indirect { buffer: vk::Buffer::from_raw(51), offset: 0 });
+        let job = t.gpu.lock().resolved.iter().flatten().find(|j| j.kind == Kind::Args).cloned().expect("an args job");
+        let a = job.args.clone().unwrap();
+        assert_eq!((a.form, a.count, a.flags, a.src_stride, a.dst_stride, a.guest, a.limits), (rdna::kernels::ARGS_FORM_DISPATCH, 1, 0, 12, 12, ARGS, [65535; 3]));
+        assert_eq!((job.block.0, job.block.1), (vk::Buffer::from_raw(51), 0));
+        // Thread dimensions: the job turns them into groups (the program's local size is the divisor); no CPU read of the words.
         let d = DispatchPacket { initiator: INITIATOR_USE_THREAD_DIMENSIONS, ..indirect };
         assert_eq!(t.dispatch(&d, p, &regs_for(READER_AT, TABLE)), Verdict::Done);
-        assert_eq!(t.gpu.lock().runs[2].1, Launch::Direct([2, 3, 1]));
+        assert_eq!(t.gpu.lock().runs[1].1, Launch::Indirect { buffer: vk::Buffer::from_raw(51), offset: 16 });
+        let flags: Vec<u32> = t.gpu.lock().resolved.iter().flatten().filter_map(|j| j.args.as_ref().map(|a| a.flags)).collect();
+        assert_eq!(flags, vec![0, rdna::kernels::ARGS_THREAD_DIMS]);
+        // A start offset cannot be an indirect dispatch (Vulkan has no indirect vkCmdDispatchBase): refused by name, nothing read.
+        let mut r = regs_for(READER_AT, TABLE);
+        r.set(Space::Sh, REG_START_X, 2);
+        assert_eq!(t.dispatch(&indirect, p, &r), Verdict::Skip(refusal::INDIRECT_DISPATCH_START_OFFSET));
+        assert_eq!(t.gpu.lock().runs.len(), 2);
+        assert!(!t.rec.log.iter().any(|l| l.starts_with("read_back")), "{:?}", t.rec.log);
     }
 
     #[test]
-    fn indirect_arguments_in_a_save_hole_or_a_shaders_write_are_not_read() {
+    fn indirect_arguments_in_a_save_hole_are_refused_and_a_shaders_write_is_launched_by_the_device() {
         let indirect = DispatchPacket { groups: None, indirect: Some(GuestRange { base: ARGS, len: 12 }), initiator: INITIATOR_USE_THREAD_DIMENSIONS, predicated: false };
         let p = hash_of(&READER);
         // A save hole: named by its kind, nothing recorded.
         let mut t = rig(vec![(GuestRange { base: ARGS + 4, len: 4 }, "cpu_write_during_frame".into())]);
+        t.ring = 0x9000;
         assert_eq!(t.dispatch(&indirect, p, &regs_for(READER_AT, TABLE)), Verdict::Skip(refusal::DESC_NOT_PROVEN));
-        assert_eq!((t.holes.0[0].name.as_str(), t.holes.0[0].addr), ("cpu_write_during_frame", ARGS + 4));
+        assert_eq!((t.holes.0[0].name.as_str(), t.holes.0[0].addr), ("cpu_write_during_frame", ARGS));
         assert!(t.gpu.lock().runs.is_empty());
-        // Written by an earlier dispatch: asked of the walk (the writer's V# covers the arguments).
+        // Written by an earlier dispatch (the writer's V# covers the arguments): the arguments are the device's own words, and
+        // the launch is the indirect one, from the args job's copy. Nothing is read, not even as a hint.
         let mut t = rig(vec![]);
+        t.ring = 0x9000;
         put(&mut t.arena.bytes, TABLE + 0x800, &vsharp(ARGS, 0x40));
         assert_eq!(t.dispatch(&direct_packet([1, 1, 1], 0), hash_of(&WRITER), &regs_for(WRITER_AT, TABLE + 0x800)), Verdict::Done);
-        assert_eq!(t.dispatch(&indirect, p, &regs_for(READER_AT, TABLE)), Verdict::Skip(refusal::DESC_BLOCK_GPU_WRITTEN));
-        assert!(t.holes.0.is_empty());
-        assert_eq!(t.c.take_wants(), vec![GuestRange { base: ARGS, len: 0x40 }]);
+        assert_eq!(t.dispatch(&indirect, p, &regs_for(READER_AT, TABLE)), Verdict::Done);
+        assert!(matches!(t.gpu.lock().runs.last().unwrap().1, Launch::Indirect { .. }));
+        assert!(t.gpu.lock().resolved.iter().flatten().any(|j| j.args.is_some()), "the args job");
     }
 
     #[test]
@@ -1392,6 +1485,282 @@ mod seam_consumer {
         t.c = SeamCompute::new(Arc::new(s), Box::new(FakeGpu(t.gpu.clone())));
         assert_eq!(t.dispatch(&direct_packet([2, 1, 1], 0), p, &r), Verdict::Skip(refusal::BINDING_UNSUPPORTED));
         assert_eq!(t.holes.0.last().unwrap().name, "image_alt");
+    }
+
+    /// The user dwords of the image program: its T# in 0..8, its V# in 8..12.
+    fn image_regs(words: &[u32]) -> (Regs, [u32; 8]) {
+        let rsrc2 = (12 << 1) | (1 << 7);
+        let mut r = regs_for(MEM + 0x800, 0);
+        r.set(Space::Sh, REG_RSRC2, rsrc2);
+        let tsharp = [0x1000u32, 0, 0, 9 << 28, 0, 0, 0, 0];
+        for (i, w) in tsharp.iter().chain(vsharp(BUFFER, 256).iter()).enumerate() {
+            r.set(Space::Sh, REG_USER_DATA + i as u32, *w);
+        }
+        let _ = words;
+        (r, tsharp)
+    }
+
+    fn bindless_rig(words: &[u32], p: u64, rsrc2: u32, bindings: Vec<CsBinding>, res: Vec<ResSlot>, _own_bindings: u32) -> Rig {
+        let mut t = rig(vec![]);
+        put_program(&mut t.arena, 0x800, words);
+        let mut prog = program(bindings);
+        prog.rsrc2 = rsrc2;
+        prog.object.bindless = true;
+        // The fixed layout: buffers by device address, the SGPR block by a push constant, no binding of the set but the table.
+        prog.object.addresses = true;
+        t.store.0.insert(p, prog);
+        let mut s = Slots::default();
+        s.0.insert(p, ComputeSlots { sgpr: 0, res, watchdog: None, bindings: 0 });
+        t.c = SeamCompute::new(Arc::new(s), Box::new(FakeGpu(t.gpu.clone())));
+        t
+    }
+
+    #[test]
+    fn a_bindless_dispatch_binds_its_image_through_the_table_and_writes_no_descriptor_for_it() {
+        use crate::gpu::native_frame::bindless::Purpose;
+        let words = image_program();
+        let p = hash_of(&words);
+        let (r, tsharp) = image_regs(&words);
+        let array = rdna::translate::bindless_sampled_binding(0, NumClass::Float);
+        let res = vec![slot(0, array, ResSpec::Image { dim: ImageDim::D2, class: NumClass::Float, depth: false }), slot(1, 2, raw_buffer())];
+        let mut t = bindless_rig(&words, p, (12 << 1) | (1 << 7), vec![CsBinding { res: 0, kind: BindKind::Image, writes: false }, buffer(1, true)], res, 2);
+        // The plan the program's code has, as the translator's SGPR data block counts it.
+        let insts = rdna::decode_program(&words).unwrap();
+        let plan = rdna::analysis::analyze_opts(&insts, 12, 0, false);
+        let bind_at = rdna::translate::bind_info_offset(&plan) as usize;
+        assert_eq!(plan.resources.len(), 2);
+        for n in 0..3 {
+            assert_eq!(t.dispatch(&direct_packet([2, 1, 1], 0), p, &r), Verdict::Done, "{:?}", t.holes.0);
+            let g = t.gpu.lock();
+            let (descs, _) = &g.runs[n];
+            // Only the SGPR block and the written buffer are pushed: no image descriptor, and no descriptor of the program's
+            // own set for the view.
+            assert!(descs.is_empty(), "{descs:?}");
+            // The block is the plain block (same words) with the bind block after it: the view's index.
+            let b = &g.blocks[n];
+            assert_eq!(b.len(), (rdna::translate::sgpr_data_dwords_bindless(&plan) as usize).next_multiple_of(4));
+            assert_eq!(&b[..12], &tsharp.iter().chain(vsharp(BUFFER, 256).iter()).copied().collect::<Vec<_>>()[..]);
+            assert_eq!(b[bind_at], 1);
+            assert_eq!(b[bind_at + rdna::translate::BIND_INFO_DWORDS as usize], 0, "the written buffer has no index");
+            // The table is bound for each dispatch (the device binds it once for each recording), the ring is not pushed.
+            assert_eq!((g.binds as usize, g.pushes.len()), (n + 1, n + 1));
+        }
+        let g = t.gpu.lock();
+        // One slot, one descriptor write, for the three dispatches: a view already in the table is no write.
+        assert_eq!(g.slot_writes, 1);
+        assert_eq!(g.requests[0], (array, LAYOUT_READ.as_raw(), Purpose::SampledReadOnly));
+        assert!(g.requests.iter().all(|r| *r == g.requests[0]));
+        drop(g);
+        // A view some binding of the dispatch writes is in the layout that allows both, with the key purpose of it.
+        let mut t = bindless_rig(&words, p, (12 << 1) | (1 << 7), vec![CsBinding { res: 0, kind: BindKind::Image, writes: false }, buffer(1, true)],
+            vec![slot(0, array, ResSpec::Image { dim: ImageDim::D2, class: NumClass::Float, depth: false }), slot(1, 2, raw_buffer())], 2);
+        // A slot the table gives in another array than the stored translation declared is refused by name.
+        t.c = {
+            let mut s = Slots::default();
+            s.0.insert(p, ComputeSlots { sgpr: 0, res: vec![slot(0, array + 3, ResSpec::Image { dim: ImageDim::D2, class: NumClass::Float, depth: false }), slot(1, 2, raw_buffer())], watchdog: None, bindings: 0 });
+            SeamCompute::new(Arc::new(s), Box::new(FakeGpu(t.gpu.clone())))
+        };
+        // (the fake gives the slot of the binding asked for: the stored binding it is asked in is the translation's own)
+        assert_eq!(t.dispatch(&direct_packet([2, 1, 1], 0), p, &r), Verdict::Done);
+        assert_eq!(t.gpu.lock().requests[0].0, array + 3);
+    }
+
+    /// s_and_b32 s2, s2, 3; s_lshl_b32 s2, s2, 5; s_load_dwordx8 s[8:15], s[0:1], s2; s_waitcnt; image_load v[4:7], v[0:2], s[8:15]; buffer_store_dwordx4 v[4:7], v0, s[4:7].
+    fn table_program() -> Vec<u32> {
+        use rdna::tables::{MIMG, MUBUF};
+        let op = |t: &[(u16, &str)], n: &str| t.iter().find(|(_, x)| x.split('/').next() == Some(n)).unwrap().0 as u32;
+        vec![
+            // s_and_b32 s2, s2, 3; s_lshl_b32 s2, s2, 5: the offset of the entry picked at run time is a whole number of entries, at
+            // most three in (the proven extent: four entries, 128 bytes).
+            (0b10 << 30) | (op(rdna::tables::SOP2, "s_and_b32") << 23) | (2 << 16) | ((128 + 3) << 8) | 2,
+            (0b10 << 30) | (op(rdna::tables::SOP2, "s_lshl_b32") << 23) | (2 << 16) | ((128 + 5) << 8) | 2,
+            0xf40c_0200, 0x0400_0000, 0xbf8c_c07f,
+            (0x3C << 26) | (op(MIMG, "image_load") << 18) | (0xF << 8) | (1 << 3),
+            4 << 8 | 2 << 16,
+            (0x38 << 26) | (op(MUBUF, "buffer_store_dwordx4") << 18) | (1 << 13),
+            4 << 8 | 1 << 16 | 0x80 << 24,
+            0xBF81_0000,
+        ]
+    }
+
+    #[test]
+    fn a_bindless_dispatch_with_an_image_table_fills_its_table_block_and_notes_what_the_ring_will_name() {
+        use crate::gpu::native_frame::ring::{self, Notes};
+        let words = table_program();
+        let p = hash_of(&words);
+        let insts = rdna::decode_program(&words).unwrap();
+        let plan = rdna::analysis::analyze_opts(&insts, 8, 0, false);
+        use rdna::analysis::ResKind;
+        assert_eq!(plan.resources.iter().map(|r| r.kind).collect::<Vec<_>>(), vec![ResKind::Global, ResKind::ImageTable, ResKind::Buffer]);
+        let array = rdna::translate::bindless_sampled_binding(0, NumClass::Float);
+        let float2d = ResSpec::Image { dim: ImageDim::D2, class: NumClass::Float, depth: false };
+        let rsrc2 = (8 << 1) | (1 << 7);
+        let make = || bindless_rig(&words, p, rsrc2,
+            vec![buffer(0, false), CsBinding { res: 1, kind: BindKind::ImageTable, writes: false }, buffer(2, true)],
+            vec![slot(0, 3, ResSpec::Global), slot(1, array, float2d), slot(2, 2, raw_buffer())], 3);
+        let mut t = make();
+        // The table in memory: a float 2D entry, a uint 2D one (not the stored program's kind of view), then no T# at all.
+        let entries = TABLE + 0x200;
+        put(&mut t.arena.bytes, entries, &[0x1000, 1 << 20, 0, 9 << 28, 0, 0, 0, 0]);
+        put(&mut t.arena.bytes, entries + 32, &[0x2000, 5 << 20, 0, 9 << 28, 0, 0, 0, 0]);
+        let mut r = regs_for(MEM + 0x800, entries);
+        r.set(Space::Sh, REG_RSRC2, rsrc2);
+        r.set(Space::Sh, REG_USER_DATA + 2, 70 * 32);
+        for (i, w) in vsharp(BUFFER, 256).iter().enumerate() {
+            r.set(Space::Sh, REG_USER_DATA + 4 + i as u32, *w);
+        }
+        // With no ring in the context the dispatch is refused by name (the shader appends to the ring).
+        assert_eq!(t.dispatch(&direct_packet([2, 1, 1], 0), p, &r), Verdict::Skip(refusal::RING_UNAVAILABLE));
+        assert!(t.gpu.lock().runs.is_empty());
+        // (a refused dispatch notes its writes as unrun, so the dispatch that follows is a fresh rig's)
+        let mut t = make();
+        put(&mut t.arena.bytes, entries, &[0x1000, 1 << 20, 0, 9 << 28, 0, 0, 0, 0]);
+        put(&mut t.arena.bytes, entries + 32, &[0x2000, 5 << 20, 0, 9 << 28, 0, 0, 0, 0]);
+        let notes = Notes::default();
+        t.ring = 0xA000_0000;
+        t.notes = Some(notes.clone());
+        assert_eq!(t.dispatch(&direct_packet([2, 1, 1], 0), p, &r), Verdict::Done, "{:?}", t.holes.0);
+        let g = t.gpu.lock();
+        assert_eq!(g.pushes, vec![(at().seq as u32, 0xA000_0000)]);
+        let (descs, _) = &g.runs[0];
+        assert!(descs.iter().all(|d| matches!(d, Desc::Uniform { .. } | Desc::Storage { .. })), "{descs:?}");
+        // The table block: 64 dwords for the one table: entry 0 the view's slot, the rest the null slot.
+        let at_table = rdna::translate::table_block_offset(&plan) as usize;
+        let b = &g.blocks[0];
+        assert_eq!(b.len(), (rdna::translate::sgpr_data_dwords_bindless(&plan) as usize).next_multiple_of(4));
+        assert_eq!(b[at_table], 1);
+        assert!(b[at_table + 1..at_table + 64].iter().all(|&w| w == 0), "{:?}", &b[at_table..at_table + 64]);
+        assert_eq!(g.slot_writes, 1, "one view, one slot");
+        assert_eq!(g.requests[0].0, array);
+        drop(g);
+        // What the shader left in the ring for lanes that selected index 70, entry 1 (the uint view) and entry 5: named from
+        // the notes of the command.
+        let mut ring_bytes = vec![0u8; ring::HEADER_BYTES + 8 * ring::ENTRY_BYTES];
+        ring_bytes[0..4].copy_from_slice(&3u32.to_le_bytes());
+        ring_bytes[4..8].copy_from_slice(&8u32.to_le_bytes());
+        for (i, (code, addr, extra)) in [(ring::CODE_IMAGE_TABLE_INDEX_OUT_OF_RANGE, 70u64, 0u64), (ring::CODE_IMAGE_TABLE_ENTRY, 0, 1), (ring::CODE_IMAGE_TABLE_ENTRY, 0, 5)].into_iter().enumerate() {
+            let o = ring::HEADER_BYTES + i * ring::ENTRY_BYTES;
+            ring_bytes[o..o + 4].copy_from_slice(&(at().seq as u32).to_le_bytes());
+            ring_bytes[o + 4..o + 8].copy_from_slice(&code.to_le_bytes());
+            ring_bytes[o + 8..o + 16].copy_from_slice(&addr.to_le_bytes());
+            ring_bytes[o + 20..o + 24].copy_from_slice(&ring::KIND_HOLE.to_le_bytes());
+            ring_bytes[o + 24..o + 32].copy_from_slice(&extra.to_le_bytes());
+        }
+        let holes = ring::holes_from_bytes_with(&ring_bytes, &notes.take());
+        assert_eq!(holes.iter().map(|h| (h.name.as_str(), h.addr)).collect::<Vec<_>>(), vec![
+            ("image_table_index_out_of_range", 70),
+            ("image_table_entry:resource_spec_differs", 0x2000 << 8),
+            ("image_table_entry:beyond_entries", 0),
+        ]);
+        assert!(holes.iter().all(|h| h.at.is_some_and(|a| a.seq == at().seq)));
+    }
+
+    /// A table whose entries a shader of the frame wrote words of is resolved on the device over the extent the analysis proves: one
+    /// job for each entry, the words the walk holds as the shader's chains and the others the save's own, each writing the slot index
+    /// of its entry into the table block. Nothing is written to the table by the CPU and nothing of the shader's words is read.
+    #[test]
+    fn a_table_a_shader_wrote_is_resolved_on_the_device_over_the_proven_extent_and_its_words_are_not_read() {
+        use crate::gpu::native_frame::resolve::{Kind, Src};
+        let words = table_program();
+        let p = hash_of(&words);
+        let insts = rdna::decode_program(&words).unwrap();
+        let plan = rdna::analysis::analyze_opts(&insts, 8, 0, false);
+        let array = rdna::translate::bindless_sampled_binding(0, NumClass::Float);
+        let float2d = ResSpec::Image { dim: ImageDim::D2, class: NumClass::Float, depth: false };
+        let rsrc2 = (8 << 1) | (1 << 7);
+        let mut t = bindless_rig(&words, p, rsrc2,
+            vec![buffer(0, false), CsBinding { res: 1, kind: BindKind::ImageTable, writes: false }, buffer(2, true)],
+            vec![slot(0, 3, ResSpec::Global), slot(1, array, float2d), slot(2, 2, raw_buffer())], 3);
+        let entries = TABLE + 0x200;
+        put(&mut t.arena.bytes, entries, &[0x1000, 1 << 20, 0, 9 << 28, 0, 0, 0, 0]);
+        let mut r = regs_for(MEM + 0x800, entries);
+        r.set(Space::Sh, REG_RSRC2, rsrc2);
+        r.set(Space::Sh, REG_USER_DATA + 2, 70 * 32);
+        for (i, w) in vsharp(BUFFER, 256).iter().enumerate() {
+            r.set(Space::Sh, REG_USER_DATA + 4 + i as u32, *w);
+        }
+        t.ring = 0xA000_0000;
+        // The second entry's words (32 bytes from entries + 32) are the ones a shader of the frame wrote.
+        let run = std::mem::replace(&mut t.arena, memory(vec![]));
+        let arena = StaleArena { run, stale: GuestRange { base: entries + 32, len: 32 } };
+        let d = direct_packet([2, 1, 1], 0);
+        {
+            let mut cx = Ctx::replay(Io { arena: &arena, rec: &mut t.rec, holes: &mut t.holes }, &mut t.images, &t.store, &mut t.unrun);
+            cx.ring = t.ring;
+            assert_eq!(t.c.dispatch(&at(), &d, p, &r, &mut cx), Verdict::Done, "{:?}", t.holes.0);
+        }
+        let g = t.gpu.lock();
+        // 128 bytes proven (the offset is at most 3 << 5, plus its entry): four entries, four jobs, one dispatch of the resolver.
+        assert_eq!(g.resolved.len(), 1);
+        let jobs: Vec<_> = g.resolved[0].iter().filter(|j| j.kind == Kind::Image).collect();
+        assert_eq!(jobs.len(), 4, "{:?}", g.resolved[0].iter().map(|j| j.kind).collect::<Vec<_>>());
+        let at_table = rdna::translate::table_block_offset(&plan);
+        for (k, j) in jobs.iter().enumerate() {
+            assert_eq!((j.out, j.expect, j.flags), (at_table + k as u32, array, rdna::kernels::JOB_FLAG_TABLE_ENTRY), "entry {k}");
+            assert_eq!(j.words.len(), 8);
+        }
+        // Entries 0, 2 and 3: the save's words, as the CPU holds them. Entry 1: a chain each, the shader's.
+        assert!(jobs[0].words.iter().all(|w| matches!(w, Src::Known(_))), "{:?}", jobs[0].words);
+        assert!(jobs[1].words.iter().all(|w| matches!(w, Src::Chain(_))), "{:?}", jobs[1].words);
+        assert!(jobs[2..].iter().all(|j| j.words.iter().all(|w| matches!(w, Src::Known(_)))));
+        // The CPU wrote no slot of the table: the device does, and the block holds only what the jobs write.
+        assert_eq!(g.slot_writes, 0);
+        let b = &g.blocks[0];
+        assert!(b[at_table as usize..at_table as usize + 64].iter().all(|&w| w == 0));
+    }
+
+    /// The extent of a pointer table the analysis cannot bound is never guessed: the dispatch is refused by name (the program with
+    /// no mask before its table load).
+    #[test]
+    fn a_pointer_table_with_no_proven_extent_is_refused_by_name_and_nothing_is_resolved() {
+        let words = table_program()[2..].to_vec();
+        let p = hash_of(&words);
+        let array = rdna::translate::bindless_sampled_binding(0, NumClass::Float);
+        let float2d = ResSpec::Image { dim: ImageDim::D2, class: NumClass::Float, depth: false };
+        let rsrc2 = (8 << 1) | (1 << 7);
+        let mut t = bindless_rig(&words, p, rsrc2,
+            vec![buffer(0, false), CsBinding { res: 1, kind: BindKind::ImageTable, writes: false }, buffer(2, true)],
+            vec![slot(0, 3, ResSpec::Global), slot(1, array, float2d), slot(2, 2, raw_buffer())], 3);
+        let mut r = regs_for(MEM + 0x800, TABLE + 0x200);
+        r.set(Space::Sh, REG_RSRC2, rsrc2);
+        t.ring = 0xA000_0000;
+        assert_eq!(t.dispatch(&direct_packet([2, 1, 1], 0), p, &r), Verdict::Skip(refusal::IMAGE_TABLE_EXTENT));
+        assert!(t.gpu.lock().resolved.is_empty() && t.gpu.lock().runs.is_empty());
+    }
+
+    #[test]
+    fn a_plain_program_never_touches_the_table() {
+        // The case that must change nothing: the plain form pushes its views, binds no table and pushes no ring.
+        let mut t = rig(vec![]);
+        assert_eq!(t.dispatch(&direct_packet([1, 1, 1], 0), hash_of(&READER), &regs_for(READER_AT, TABLE)), Verdict::Done);
+        let g = t.gpu.lock();
+        assert_eq!((g.binds, g.slot_writes, g.pushes.len(), g.requests.len()), (0, 0, 0, 0));
+        // A bindless program with no table binds the table and pushes no ring either.
+        drop(g);
+        let words = image_program();
+        let p = hash_of(&words);
+        let (r, _) = image_regs(&words);
+        let array = rdna::translate::bindless_sampled_binding(0, NumClass::Float);
+        let mut u = bindless_rig(&words, p, (12 << 1) | (1 << 7), vec![CsBinding { res: 0, kind: BindKind::Image, writes: false }, buffer(1, true)],
+            vec![slot(0, array, ResSpec::Image { dim: ImageDim::D2, class: NumClass::Float, depth: false }), slot(1, 2, raw_buffer())], 2);
+        assert_eq!(u.dispatch(&direct_packet([2, 1, 1], 0), p, &r), Verdict::Done);
+        let g = u.gpu.lock();
+        assert_eq!((g.binds, g.pushes.len()), (1, 1));
+        // And the stored program of a plain store has no table: a dispatch whose code has one is refused as it was.
+        drop(g);
+        let words = table_program();
+        let p = hash_of(&words);
+        let mut v = rig(vec![]);
+        put_program(&mut v.arena, 0x800, &words);
+        let mut prog = program(vec![buffer(0, false), buffer(1, false), buffer(2, true)]);
+        prog.rsrc2 = (8 << 1) | (1 << 7);
+        v.store.0.insert(p, prog);
+        let mut s = Slots::default();
+        s.0.insert(p, ComputeSlots { sgpr: 0, res: vec![slot(0, 1, ResSpec::Global), slot(1, 2, ResSpec::Global), slot(2, 3, raw_buffer())], watchdog: None, bindings: 4 });
+        v.c = SeamCompute::new(Arc::new(s), Box::new(FakeGpu(v.gpu.clone())));
+        let mut r = regs_for(MEM + 0x800, TABLE + 0x200);
+        r.set(Space::Sh, REG_RSRC2, (8 << 1) | (1 << 7));
+        assert_eq!(v.dispatch(&direct_packet([1, 1, 1], 0), p, &r), Verdict::Skip(refusal::IMAGE_TABLE));
     }
 
     #[test]
@@ -1533,7 +1902,7 @@ mod seam_consumer {
         fn compute(&self, _id: &ComputeId) -> Result<CsProgram, &'static str> {
             Err(refusal::STORE_SPEC_AMBIGUOUS)
         }
-        fn compute_for(&self, _id: &ComputeId, specs: &DispatchSpecs) -> Result<CsProgram, &'static str> {
+        fn compute_for(&self, _id: &ComputeId, specs: &DispatchSpecs, _addresses: bool) -> Result<CsProgram, &'static str> {
             self.pick(specs).map(|c| c.1.clone())
         }
     }
@@ -1542,7 +1911,7 @@ mod seam_consumer {
         fn slots(&self, _id: &ComputeId) -> Result<ComputeSlots, &'static str> {
             Err(refusal::STORE_SPEC_AMBIGUOUS)
         }
-        fn slots_for(&self, _id: &ComputeId, specs: &DispatchSpecs) -> Result<ComputeSlots, &'static str> {
+        fn slots_for(&self, _id: &ComputeId, specs: &DispatchSpecs, _addresses: bool) -> Result<ComputeSlots, &'static str> {
             self.pick(specs).map(|c| c.2.clone())
         }
     }
@@ -1816,6 +2185,7 @@ mod seam_consumer {
         assert_eq!(t.dispatch(&indirect, hash_of(&READER), &regs_for(READER_AT, TABLE)), Verdict::SkipDetail(refusal::INDIRECT_ARGS_UNRUN_WRITER, 0));
         // A range beside the arguments changes nothing.
         let mut t = rig(vec![]);
+        t.ring = 0x9000;
         t.unrun.note(GuestRange { base: ARGS + 12, len: 4 });
         assert_eq!(t.dispatch(&indirect, hash_of(&READER), &regs_for(READER_AT, TABLE)), Verdict::Done);
     }

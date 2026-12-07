@@ -740,7 +740,7 @@ pub(super) fn relayout(canon: &mut super::Program, push_fits: super::fromsave::P
     let vt = translate(&canon.vs)?;
     let pt = canon.ps.as_ref().map(translate).transpose()?;
     let outs: Vec<&rdna::translate::Output> = std::iter::once(&vt.out).chain(pt.as_ref().map(|t| &t.out)).collect();
-    canon.push = push_fits(&outs);
+    canon.push = push_fits(&outs) || vt.spec.bindless;
     (canon.flags, canon.sgpr_pc, canon.bindings) = super::layout::layout(&vt, pt.as_ref(), canon.push);
     let finish = |stage: &mut StageRecord, t: &crate::gpu::shaders::Translated| {
         stage.spirv_hash = super::words_hash(&crate::gpu::spirv_code::module_code_for_objects(&t.out.spirv));

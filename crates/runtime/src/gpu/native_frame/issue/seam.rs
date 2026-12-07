@@ -258,6 +258,11 @@ pub trait Arena {
     fn read_stand_in(&self, r: GuestRange, out: &mut [u8]) -> Result<(), &'static str> {
         self.read(r, out)
     }
+    /// The device run table of the arena: where each piece of guest memory lies on the device, for the descriptor resolver
+    /// kernel (`resolve.rs`). None: an arena that has none (a test arena).
+    fn device_runs(&self) -> Option<super::arena::DeviceRuns> {
+        None
+    }
     /// The first save hole (meta.txt kind, e.g. `gpu_image_contents`, `cpu_write_during_frame`) that overlaps the
     /// range: its bytes are not the frame-start contents the game had. None: the save proves them.
     fn save_hole(&self, r: GuestRange) -> Option<&str>;
@@ -345,10 +350,21 @@ pub enum Use {
 /// `buffer_use` and `image_use` order a command after earlier uses in this recorder only; earlier recorders are
 /// joined at submit. A consumer never keeps `cmd()` across calls; no consumer state outlives
 /// `DrawConsumer::close` except Send+Sync caches. `read_back` belongs to the walk, ends a segment, and consumers do
-/// not call it: they ask the walk ([`DispatchConsumer::take_wants`]) or name a hole.
+/// not call it: a descriptor word a shader of the frame wrote is followed on the device (`resolve.rs`), or a hole is named.
 pub trait Recorder {
     /// The open command buffer; B and G record their commands into it. May change after a read back.
     fn cmd(&mut self) -> vk::CommandBuffer;
+    /// A number that is another one each time the command buffer is begun again (after a submit): what a command buffer's
+    /// bindings are valid for. Constant by default (a recorder that never submits).
+    fn recording(&self) -> u64 {
+        0
+    }
+    /// A number that grows with each write to a buffer the recorder was asked to order (every `buffer_use` that writes, so every
+    /// CP write, fill and copy and every command that writes a buffer): equal at two points of the stream when nothing recorded
+    /// between them wrote memory. Resolves of descriptor words are batched across commands only while it holds still.
+    fn write_epoch(&self) -> u64 {
+        0
+    }
     /// Declares the next command's use of a range: a barrier is recorded if an earlier command wrote it (or now
     /// writes what an earlier one read). Not inside a rendering instance.
     fn buffer_use(&mut self, b: BufRef, u: Use);
@@ -367,6 +383,9 @@ pub trait Recorder {
     /// Submits everything recorded, waits its fence, and copies `src` back to the CPU: the words shaders wrote
     /// (wait words, the display buffer). Costs one submit and one wait each call.
     fn read_back(&mut self, src: BufRef, out: &mut [u8]) -> Result<(), &'static str>;
+    /// The command just recorded reads memory that no range names (a buffer a resolver kernel found by an address): the next
+    /// write the recorder is asked for waits for it. Nothing by default.
+    fn read_unbounded(&mut self) {}
 }
 
 /// What the walk skipped that may have written guest memory: a command a consumer skipped (or could not record)
@@ -965,6 +984,17 @@ pub struct GraphicsProgram {
     pub set_layout: vk::DescriptorSetLayout,
     pub pipeline_layout: vk::PipelineLayout,
     pub bindings: Vec<(GfxStage, CsBinding)>,
+    /// The program's images and samplers are in the bindless table (its layout is `[table, own set]`).
+    pub bindless: bool,
+    /// With `bindless`: (stage, plan resource index, the array's binding in the table) of each image and sampler the
+    /// stored translation reads, and each storage image.
+    pub bindless_slots: Vec<(GfxStage, u32, u32)>,
+    /// A bindless program's buffer resources: (stage, resource, push set binding). Its translation numbers the push set
+    /// without the images and samplers the table holds, so the bindings of the stage preparation do not apply.
+    pub buffer_slots: Vec<(GfxStage, u32, u32)>,
+    /// The buffers and global bases the stored translation reads by device address (`Spec::addresses`, the dyn_buffers form):
+    /// (stage, plan resource index). They have no descriptor; the draw writes each one's address into the stage's SGPR data.
+    pub addressed: Vec<(GfxStage, u32)>,
     /// The descriptor binding of each stage's loop-watchdog scratch buffer (a stage with a loop has one: a PC safety
     /// record, not one of the game's inputs; the draw gives each draw its own zeroed slot and reads them back).
     #[cfg(feature = "loop-watchdog")]
@@ -1021,17 +1051,22 @@ pub struct Ctx<'a> {
     /// nothing). A consumer that skips a command it cannot prove writes nothing notes the ranges it would have
     /// written here (`note`, `note_image`), or `raise`s when it cannot know them.
     pub unrun: UnrunBook<'a>,
+    /// The device address of the GPU refusal ring (`ring.rs`), for the shaders that append to it; 0 where there is none.
+    pub ring: u64,
+    /// Where a lane leaves its notes on an image table's entries for the ring's holes (`ring::TableNote`); none where
+    /// there is no ring.
+    pub notes: Option<super::super::ring::Notes>,
 }
 
 impl<'a> Ctx<'a> {
     /// The replay's context: the walk keeps the unrun book.
     pub fn replay(io: Io<'a>, images: &'a mut dyn ImageStore, shaders: &'a dyn ShaderStore, unrun: &'a mut Unrun) -> Ctx<'a> {
-        Ctx { io, images, shaders, unrun: UnrunBook::replay(unrun) }
+        Ctx { io, images, shaders, unrun: UnrunBook::replay(unrun), ring: 0, notes: None }
     }
 
     /// A live engine's context: it runs every command, so there is no unrun book.
     pub fn live(io: Io<'a>, images: &'a mut dyn ImageStore, shaders: &'a dyn ShaderStore) -> Ctx<'a> {
-        Ctx { io, images, shaders, unrun: UnrunBook::live() }
+        Ctx { io, images, shaders, unrun: UnrunBook::live(), ring: 0, notes: None }
     }
 }
 
@@ -1047,12 +1082,6 @@ pub trait DrawConsumer {
     /// Called once after the last command and the final copy, before the final submit: what the draws left on the
     /// device that only the CPU can name (a hole per finding). Nothing by default.
     fn frame_end(&mut self, _cx: &mut Ctx<'_>) {}
-    /// `--run-all` only: ranges the draw just refused for asks to have read back into the CPU view (what recorded device
-    /// work wrote there), as [`DispatchConsumer::take_wants`]. The walk reads them and calls `draw` again for the same
-    /// command. Nothing by default (and always nothing without `--run-all`).
-    fn take_wants(&mut self) -> Vec<GuestRange> {
-        Vec::new()
-    }
 }
 
 /// Lane G: called by the walk at each dispatch, as `compute::DispatchSink` (`program`: the registered content
@@ -1070,13 +1099,6 @@ pub trait DispatchConsumer {
     fn frame_end(&mut self, _cx: &mut Ctx<'_>) {}
     /// The next frame of a session starts: per-frame state (ranges written, watchdog slots, the data ring) starts over.
     fn begin_frame(&mut self) {}
-
-    /// The guest ranges the last `dispatch` call asks the walk to read back into the CPU view before it is called
-    /// again for the same command (the walk calls this after each call). A consumer that asks names no hole for
-    /// that call.
-    fn take_wants(&mut self) -> Vec<GuestRange> {
-        vec![]
-    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1129,6 +1151,11 @@ pub(crate) mod fakes {
 
         fn save_hole(&self, r: GuestRange) -> Option<&str> {
             self.save_holes.iter().find(|(h, _)| h.base < r.base + r.len && r.base < h.base + h.len).map(|(_, n)| n.as_str())
+        }
+
+        /// A run table with no run (the fake has no device memory): a resolver job can be recorded, and finds nothing.
+        fn device_runs(&self) -> Option<crate::gpu::native_frame::issue::arena::DeviceRuns> {
+            Some(crate::gpu::native_frame::issue::arena::DeviceRuns { version: 1, runs: std::sync::Arc::new(Vec::new()) })
         }
     }
 
@@ -1233,11 +1260,6 @@ mod tests {
                 }
             }
         }
-    }
-
-    #[test]
-    fn a_consumer_that_does_not_ask_has_no_wants() {
-        assert!(Skipper.take_wants().is_empty());
     }
 
     #[test]

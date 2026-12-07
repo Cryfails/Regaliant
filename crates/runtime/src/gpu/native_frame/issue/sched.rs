@@ -22,6 +22,7 @@ use crate::gpu::native_frame::reader::{CommandCtx, CommandHook, Reader};
 use crate::gpu::native_frame::regs::Regs;
 use crate::gpu::native_frame::savefmt::RegSeed;
 use crate::hle::libs::agc_cmd::op;
+use ash::vk;
 use parking_lot::{Condvar, Mutex};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
@@ -220,6 +221,26 @@ pub struct Consumers {
 
 /// Everything the walk touches, behind one lock. Fields are declared in drop order: the consumers (which may hold
 /// device objects) go before the recorder and the arena.
+/// RESEARCH PROBE: the USE code of a key-miss descriptor's words (the literal in `rdna::kernels::desc_resolve`).
+const USE_KEYMISS_WORDS: u32 = 100;
+
+/// `--run-all` STAND-IN (test side only, `stand_in:gpu_written_descriptor_words`): see `World::preseed`.
+/// The rows of a `DS_PRESEED_OUT` file: `<purposes hex> <eight words hex>`, each descriptor once.
+fn parse_preseed(text: &str) -> Vec<([u32; 8], u32)> {
+    let mut list: Vec<([u32; 8], u32)> = Vec::new();
+    for line in text.lines() {
+        let mut it = line.split_whitespace();
+        let Some(purp) = it.next().and_then(|p| u32::from_str_radix(p.trim_start_matches("0x"), 16).ok()) else { continue };
+        let w: Vec<u32> = it.filter_map(|x| u32::from_str_radix(x, 16).ok()).collect();
+        if let Ok(w) = <[u32; 8]>::try_from(w) {
+            if !list.contains(&(w, purp)) {
+                list.push((w, purp));
+            }
+        }
+    }
+    list
+}
+
 pub struct World {
     pub images: Box<dyn ImageStore>,
     pub shaders: Box<dyn ShaderStore>,
@@ -249,7 +270,10 @@ impl World {
     pub fn with_ctx<R>(&mut self, f: impl FnOnce(&mut Ctx<'_>, &mut dyn DrawConsumer, &mut dyn DispatchConsumer) -> R) -> R {
         let World { images, shaders, draw, dispatch, rec, holes, arena, unrun, .. } = self;
         let (unknown, noted) = (unrun.unknown, unrun.log.len());
+        let (ring, notes) = (rec.ring().address(), rec.ring().notes());
         let mut cx = Ctx::replay(Io { arena: &*arena, rec: &mut *rec as &mut dyn Recorder, holes: &mut *holes as &mut dyn HoleSink }, &mut **images, &**shaders, unrun);
+        cx.ring = ring;
+        cx.notes = Some(notes);
         let result = f(&mut cx, &mut **draw, &mut **dispatch);
         if unrun.unknown != unknown {
             images.memory_write_unknown();
@@ -259,6 +283,75 @@ impl World {
             }
         }
         result
+    }
+
+    /// `--run-all` second pass: registers the descriptors of `PRESEED` (see there) in the bindless key table, each as the resolver
+    /// looks it up: an S# as a sampler (and a compare sampler), a T# as a sampled view in the layouts of the purposes it asked.
+    pub fn preseed(&mut self) {
+        let list = std::env::var_os("DS_PRESEED_IN").and_then(|p| std::fs::read_to_string(p).ok()).map(|t| parse_preseed(&t)).unwrap_or_default();
+        if list.is_empty() {
+            return;
+        }
+        let mut seeded = Vec::new();
+        let (mut ok, mut failed) = (0, 0);
+        self.with_ctx(|cx, _, _| {
+            for (w, purp) in &list {
+                let purposes: Vec<u32> = (0..3).map(|j| (purp >> (8 * j)) & 0xff).filter(|&p| p != 0).collect();
+                if matches!(purposes.first(), Some(4 | 5)) {
+                    let s4 = [w[0], w[1], w[2], w[3]];
+                    for (compare, smp) in [(false, cx.images.sampler(&s4)), (true, cx.images.sampler_compare_stand_in(&s4))] {
+                        match (smp, crate::gpu::native_frame::bindless::table()) {
+                            (Ok(smp), Ok(mut table)) => {
+                                let _ = table.sampler(smp, Some(crate::gpu::native_frame::bindless::Key::ssharp(&s4, compare)));
+                                ok += 1;
+                            }
+                            _ => failed += 1,
+                        }
+                    }
+                } else {
+                    let surf = match cx.images.texture(&mut cx.io, w, false) {
+                        Ok(s) => s,
+                        Err(e) => {
+                            eprintln!("nv_preseed T# {w:08x?}: {e}");
+                            failed += 1;
+                            continue;
+                        }
+                    };
+                    let t = crate::gpu::desc::Tsharp::decode(w);
+                    let view_type = match t.ty {
+                        10 => vk::ImageViewType::TYPE_3D,
+                        11 => vk::ImageViewType::CUBE,
+                        12 | 13 | 15 => vk::ImageViewType::TYPE_2D_ARRAY,
+                        _ => vk::ImageViewType::TYPE_2D,
+                    };
+                    let Some(binding) = crate::gpu::native_frame::bindless::binding_of_view(view_type, surf.format, false) else {
+                        failed += 1;
+                        continue;
+                    };
+                    let Ok(mut table) = crate::gpu::native_frame::bindless::table() else { continue };
+                    for p in purposes {
+                        let (purpose, layout) = match p {
+                            6 => (crate::gpu::native_frame::bindless::Purpose::SampledReadOnly, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL),
+                            1 => (crate::gpu::native_frame::bindless::Purpose::Sampled, vk::ImageLayout::GENERAL),
+                            3 if surf.image_aspect.intersects(vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL) => (crate::gpu::native_frame::bindless::Purpose::DepthRead, vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL),
+                            _ => continue,
+                        };
+                        match table.sampled(surf.view, layout, binding, Some(crate::gpu::native_frame::bindless::Key::tsharp(w, purpose))) {
+                            Ok(slot) => {
+                                table.force_layout_ok(slot);
+                                ok += 1;
+                            }
+                            Err(e) => {
+                                eprintln!("nv_preseed T# key {e}");
+                                failed += 1;
+                            }
+                        }
+                    }
+                }
+                seeded.push(*w);
+            }
+        });
+        eprintln!("nv_preseed: {} descriptors from the first pass, {ok} keys registered, {failed} failed", seeded.len());
     }
 
     /// Ends an open rendering instance (before anything the walk records itself).
@@ -293,44 +386,72 @@ impl World {
         Ok(())
     }
 
+    /// The holes the frame's shaders put in the refusal ring. Called once at frame close, after the final fence (replay
+    /// and test builds).
+    pub fn holes_after_fence(&mut self) {
+        let (found, uses) = self.rec.ring().after_fence();
+        self.holes.0.extend(found);
+        // RESEARCH PROBE: the descriptors that missed the key table (replay only).
+        {
+            let mut jobs: BTreeMap<(u32, u32, u64), ([u32; 8], u64, u64)> = BTreeMap::new();
+            for u in uses.iter().filter(|u| u.code == USE_KEYMISS_WORDS) {
+                let (job, pair) = (u.extra as u32 / 8, u.extra as u32 % 8);
+                let e = jobs.entry((u.seq, u.queue, u64::from(job))).or_insert(([0; 8], 0, u.extra >> 32));
+                if pair < 4 {
+                    e.0[2 * pair as usize] = u.addr as u32;
+                    e.0[2 * pair as usize + 1] = (u.addr >> 32) as u32;
+                } else {
+                    e.1 = u.addr;
+                }
+            }
+            let mut uniq: BTreeMap<[u32; 8], (u32, u32, u64, u64)> = BTreeMap::new();
+            for ((seq, queue, _), (w, fa, purp)) in &jobs {
+                uniq.entry(*w).or_insert((*seq, *queue, *fa, *purp));
+            }
+            let diag = std::env::var_os("DS_KEYMISS_DIAG").is_some();
+            let all = crate::gpu::native_frame::bindless::existing().map(|tb| tb.probe_keys()).unwrap_or_default();
+            // `DS_PRESEED_OUT=<file>` (run-all, test side): the first pass leaves the words for a second process (`DS_PRESEED_IN`).
+            if self.unrun.run_all {
+                if let Some(path) = std::env::var_os("DS_PRESEED_OUT") {
+                    use std::io::Write;
+                    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+                        for (w, (_, _, _, purp)) in &uniq {
+                            let _ = writeln!(f, "{:#x} {}", purp, w.iter().map(|x| format!("{x:08x}")).collect::<Vec<_>>().join(" "));
+                        }
+                    }
+                }
+            }
+            for (w, (seq, queue, fa, purp)) in &uniq {
+                let sampler = matches!(purp & 0xff, 4 | 5);
+                if sampler {
+                    // An S#: 4 words. The nearest sampler key by differing bits.
+                    let near = all.iter().filter(|(_, p)| matches!(p, 4 | 5)).min_by_key(|(k, _)| (0..4).map(|i| (k[i] ^ w[i]).count_ones()).sum::<u32>());
+                    if diag { eprintln!("nv_keymiss S# seq={seq} q={queue} at={fa:#x} purposes={purp:#x} words={:08x?} sampler_keys={}", &w[..4], all.iter().filter(|(_, p)| matches!(p, 4 | 5)).count()); }
+                    if let Some((k, p)) = near {
+                        if diag { eprintln!("nv_keymiss   nearest purpose={p} words={:08x?} xor={:08x?}", &k[..4], (0..4).map(|i| k[i] ^ w[i]).collect::<Vec<_>>()); }
+                    }
+                    continue;
+                }
+                let t = crate::gpu::desc::Tsharp::decode(w);
+                let surf = self.images.held(t.base).is_some();
+                let same: Vec<_> = all.iter().filter(|(k, p)| !matches!(p, 4 | 5) && crate::gpu::desc::Tsharp::decode(k).base == t.base).collect();
+                if diag { eprintln!("nv_keymiss T# seq={seq} q={queue} at={fa:#x} purposes={purp:#x} words={:08x?} base={:#x} fmt={} ty={} w={} h={} depth={} dst_sel={:#x} lvl={}..{} sw={} min_lod={} base_array={} max_mip={} surface_held={surf} keys_at_base_after_frame={}", w, t.base, t.format, t.ty, t.width, t.height, t.depth, t.dst_sel, t.base_level, t.last_level, t.sw_mode, t.min_lod, t.base_array, t.max_mip, same.len()); }
+                for (k, p) in same.iter().take(6) {
+                    let diff: Vec<String> = (0..8).filter(|&i| k[i] != w[i]).map(|i| format!("w{i}:{:08x}^{:08x}", k[i], w[i])).collect();
+                    if diag { eprintln!("nv_keymiss   key purpose={p} differs_in=[{}]", diff.join(" ")); }
+                }
+            }
+        }
+        // The replay's strict check of what GPU-resolved reads bound, against the books as they were at each command.
+        self.holes.0.extend(crate::gpu::native_frame::resolve::strict_check(&uses.iter().copied().filter(|u| u.code != USE_KEYMISS_WORDS).collect::<Vec<_>>(), &self.unrun));
+    }
+
     /// What a session keeps after a frame: the consumers, the recorder and the arena (the frame's holes and tallies are
     /// read before this).
     pub fn into_parts(self) -> (Consumers, VkRecorder, GpuArena) {
         let World { images, shaders, draw, dispatch, rec, arena, .. } = self;
         (Consumers { images, shaders, draw, dispatch }, rec, arena)
     }
-    /// Reads a range the recorded work wrote back into the CPU view, for a consumer that asked for it: the recorded
-    /// work is submitted and waited (a segment end), the bytes a shader or draw wrote (the stale pieces) come from
-    /// the device, the others stay the CPU's. Each stale piece is then the CPU view's. Costs one submit and one wait.
-    pub fn read_back_view(&mut self, host: &FileHost, r: GuestRange) -> Result<(), &'static str> {
-        if r.len == 0 {
-            return Ok(());
-        }
-        self.flush_pending();
-        self.close_draw();
-        let start = r.base & !3;
-        let end = r.base.checked_add(r.len).and_then(|e| e.checked_add(3)).ok_or(hole::ARENA_GAP)? & !3;
-        let b = self.arena.locate(GuestRange { base: start, len: end - start })?;
-        let mut dev = vec![0u8; (end - start) as usize];
-        self.rec.read_back(b, &mut dev)?;
-        let stale = self.arena.written.pieces(start, end);
-        if !stale.is_empty() {
-            let mut cpu = vec![0u8; dev.len()];
-            host.read_bytes(start, &mut cpu);
-            let bytes = splice(start, &dev, &cpu, &stale);
-            for (i, d) in bytes.chunks_exact(4).enumerate() {
-                let a = start + 4 * i as u64;
-                if stale.iter().any(|&(s, e)| s < a + 4 && a < e) {
-                    host.wr32(a, u32::from_le_bytes([d[0], d[1], d[2], d[3]]));
-                }
-            }
-            for &(s, e) in &stale {
-                self.arena.written.clear(s, e);
-            }
-        }
-        Ok(())
-    }
-
     /// Notes a CP write of `words` at `addr`; adjacent dwords join the run held back.
     fn cp_write(&mut self, addr: u64, words: &[u32]) {
         if let Some((a, w)) = &mut self.pending {
@@ -342,22 +463,6 @@ impl World {
         self.flush_pending();
         self.pending = Some((addr, words.to_vec()));
     }
-
-}
-
-/// The bytes of `base..base + dev.len()`: the device's where a stale piece (guest range) covers them, the CPU's
-/// elsewhere. `dev` and `cpu` are the same length and start at `base`.
-pub fn splice(base: u64, dev: &[u8], cpu: &[u8], stale: &[(u64, u64)]) -> Vec<u8> {
-    let mut out = cpu.to_vec();
-    for &(s, e) in stale {
-        let lo = s.max(base);
-        let hi = e.min(base + dev.len() as u64);
-        if lo < hi {
-            let (a, b) = ((lo - base) as usize, (hi - base) as usize);
-            out[a..b].copy_from_slice(&dev[a..b]);
-        }
-    }
-    out
 }
 
 /// `World` holds trait objects of the lanes that are not `Send`. The baton lets one thread at a time run, and every
@@ -585,22 +690,7 @@ impl CommandHook for Hook {
         w.flush_pending();
         w.unrun.cmd = at.seq;
         w.images.set_command(at.seq);
-        let mut v = w.with_ctx(|cx, draw, _| draw.draw(&at, c, cx));
-        // `--run-all`: a draw that asks for ranges is called again once they are in the CPU view (it bounds its own asks).
-        loop {
-            let wants = w.draw.take_wants();
-            if wants.is_empty() {
-                break;
-            }
-            for r in wants {
-                if let Err(n) = w.read_back_view(&self.sh.host, r) {
-                    let mut h = Hole::new(n, r.base);
-                    h.at = Some(at);
-                    w.holes.hole(h);
-                }
-            }
-            v = w.with_ctx(|cx, draw, _| draw.draw(&at, c, cx));
-        }
+        let v = w.with_ctx(|cx, draw, _| draw.draw(&at, c, cx));
         let tainted = w.unrun.taint.is_tainted(at.seq);
         if tainted && v == Verdict::Done {
             w.tainted_at.push((at, false));
@@ -626,29 +716,11 @@ impl DispatchSink for DispatchAdapter {
         w.flush_pending();
         w.unrun.cmd = at.seq;
         w.images.set_command(at.seq);
-        let mut v = w.with_ctx(|cx, draw, dispatch| {
+        let v = w.with_ctx(|cx, draw, dispatch| {
             draw.close(cx);
             // A skipped dispatch notes the ranges it would have written (the consumer's duty, see `Unrun`).
             dispatch.dispatch(at, d, program, regs, cx)
         });
-        // A consumer that asks for ranges is called again once they are in the CPU view (it bounds its own asks).
-        loop {
-            let wants = w.dispatch.take_wants();
-            if wants.is_empty() {
-                break;
-            }
-            for r in wants {
-                if let Err(n) = w.read_back_view(&self.sh.host, r) {
-                    let mut h = Hole::new(n, r.base);
-                    h.at = Some(*at);
-                    w.holes.hole(h);
-                }
-            }
-            v = w.with_ctx(|cx, draw, dispatch| {
-                draw.close(cx);
-                dispatch.dispatch(at, d, program, regs, cx)
-            });
-        }
         let tainted = w.unrun.taint.is_tainted(at.seq);
         if tainted && v == Verdict::Done {
             w.tainted_at.push((*at, true));
@@ -1012,20 +1084,6 @@ mod tests {
     }
 
     #[test]
-    fn splice_takes_device_bytes_only_where_a_stale_piece_lies() {
-        let dev = [0xD0u8; 16];
-        let cpu = [0xC0u8; 16];
-        let out = splice(0x100, &dev, &cpu, &[(0x102, 0x105), (0x10e, 0x120)]);
-        let mut want = [0xC0u8; 16];
-        want[2..5].fill(0xD0);
-        want[14..].fill(0xD0);
-        assert_eq!(out, want.to_vec(), "pieces are cut to the range, bytes inside one dword stay split");
-        assert_eq!(splice(0x100, &dev, &cpu, &[]), cpu.to_vec());
-        assert_eq!(splice(0x100, &dev, &cpu, &[(0x50, 0x100), (0x110, 0x120)]), cpu.to_vec(), "pieces outside the range change nothing");
-        assert_eq!(splice(0x100, &dev, &cpu, &[(0x0, 0x1000)]), dev.to_vec());
-    }
-
-    #[test]
     fn queues_are_planned_in_the_traces_order() {
         use crate::gpu::native_frame::trace::{KIND_INDIRECT_BUFFER, KIND_SUBMISSION_BUFFER, KIND_SUBMISSION_START, Record};
         let rec = |queue, kind, base, n: usize| Record { queue, kind, base, words: vec![0; n] };
@@ -1059,5 +1117,19 @@ mod tests {
         t.note(Verdict::SkipDetail("not_drawn_yet", 3));
         t.note(Verdict::Skip("store_miss"));
         assert_eq!((t.done, t.skipped["not_drawn_yet"], t.skipped["store_miss"], t.total()), (1, 2, 1, 4));
+    }
+
+    #[test]
+    fn a_preseed_file_gives_each_descriptor_once_and_skips_what_is_not_eight_words() {
+        let text = "0x30106 1008a500 cb100000 8007c007 9090022c 0 0 0 0
+0x30106 1008a500 cb100000 8007c007 9090022c 0 0 0 0
+0x504 8004092 fff000 5000000 40000000 0 0 0 0
+bad
+0x1 1 2 3
+";
+        let list = parse_preseed(text);
+        assert_eq!(list.len(), 2);
+        assert_eq!((list[0].1, list[0].0[0], list[0].0[3]), (0x30106, 0x1008a500, 0x9090022c));
+        assert_eq!(list[1].1, 0x504);
     }
 }

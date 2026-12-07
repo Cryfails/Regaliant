@@ -262,6 +262,9 @@ impl Session {
         let plan = plan_queues(&records);
         let mut world = World::new(arena, rec, consumers);
         world.unrun.run_all = self.run_all;
+        if self.run_all {
+            world.preseed();
+        }
         if seeds.is_none() {
             world.holes.0.push(Hole::new(HOLE_REGS_NOT_SAVED, 0));
         }
@@ -285,6 +288,7 @@ impl Session {
             w.with_ctx(|cx, _, dispatch| dispatch.frame_end(cx));
             // Everything recorded is on the card before the arena goes.
             w.rec.submit_wait().map_err(|e| format!("final submit: {e}"))?;
+            w.holes_after_fence();
         }
         let (holes, also, draws, dispatches, submits, barriers, carry, unrun, fills, tainted_at, refused_at) = {
             let w = sh.world();
@@ -333,6 +337,10 @@ impl Session {
             let _ = writeln!(txt, "# {f}");
         }
         let _ = writeln!(txt, "# draws {}: {}; dispatches {}: {}", draws.total(), tally_text(&draws), dispatches.total(), tally_text(&dispatches));
+        // A run with bindless programs (`m1-store/bindless-*`) says what its table holds; any other run has no such line.
+        if let Some(note) = super::bindless::note() {
+            let _ = writeln!(txt, "# {note}");
+        }
         if self.run_all {
             let _ = writeln!(txt, "# run-all: draws ran clean {}, ran tainted {}, refused {}; dispatches ran clean {}, ran tainted {}, refused {}", draws.done, draws.tainted, draws.refused(), dispatches.done, dispatches.tainted, dispatches.refused());
             let stood: Vec<String> = taint::stand_in_counts(&unrun.taint).iter().map(|(n, c)| format!("{n} {c}")).collect();

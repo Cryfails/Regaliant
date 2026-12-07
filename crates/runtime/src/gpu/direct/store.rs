@@ -292,6 +292,11 @@ impl Program {
         hash.finish()
     }
 
+    /// The program's images and samplers are in the bindless set (`Spec::bindless` of its stages).
+    pub(super) fn bindless(&self) -> bool {
+        self.vs.key_spec().is_ok_and(|s| s.bindless)
+    }
+
     fn validate(&self) -> Result<(), String> {
         self.vs.validate(Stage::Vertex)?;
         if let Some(ps) = &self.ps {

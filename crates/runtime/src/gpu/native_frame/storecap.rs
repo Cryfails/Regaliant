@@ -31,7 +31,8 @@ use super::trace;
 use crate::gpu::native_pass::direct::capture as a7_capture;
 use crate::gpu::native_pass::direct::store::compute::{ComputeCapture, ComputeRegs, ComputeShape, resource_specs};
 use crate::gpu::native_pass::direct::store::lax::{self, forms as lax_forms};
-use crate::gpu::native_pass::direct::store::fromsave::{Made, SavedCompute, SavedInput, Stage};
+use crate::gpu::native_pass::direct::store::fromsave::{Made, SavedCompute, SavedInput, Stage, StageView};
+use rdna::analysis::ResKind;
 use crate::gpu::shaders::{self, Prepared, RegRead};
 use crate::hle::libs::agc_cmd::op;
 use parking_lot::Mutex;
@@ -78,6 +79,9 @@ struct DispatchRow {
     /// (`lax_forms`); none for a program the strict capture takes.
     lax: Vec<&'static str>,
     outcome: Result<u64, String>,
+    /// The dyn_buffers form of the shape (the program reads its buffers by device address), made for every program that has a
+    /// buffer: a dispatch whose V# a shader of the frame wrote can only use it (`resolve.rs`).
+    variant: Option<u64>,
 }
 
 #[derive(Default)]
@@ -94,6 +98,51 @@ struct State {
     headers: Headers,
     compute: SavedCompute,
     dispatches: Vec<DispatchRow>,
+    /// The dyn_buffers form of each draw's pair (its stages' buffers read by device address): the draw (queue, index, packet
+    /// address) and the record id the form made, or why it made none. A draw whose stages have no buffer has no row.
+    variants: Vec<(String, u64, u64, Result<u64, String>)>,
+}
+
+/// A stage translated again with its buffers and global bases read by device address (`Spec::addresses`): the form a draw takes
+/// when a descriptor a shader of the frame wrote is a buffer's V# (the CPU cannot read it, so the program cannot be given a
+/// descriptor of it; `resolve.rs`). Only the spec's `addresses` differs from the stage's own, so the record is the stage's
+/// with the translation of that form.
+struct AddressForm<'a> {
+    base: &'a Prepared,
+    tr: crate::gpu::shaders::Translated,
+}
+
+impl StageView for AddressForm<'_> {
+    fn insts(&self) -> &[rdna::Inst] {
+        &self.base.insts
+    }
+    fn code_hash(&self) -> u64 {
+        self.base.code_hash
+    }
+    fn spec(&self) -> &rdna::translate::Spec {
+        &self.tr.spec
+    }
+    fn output(&self) -> &rdna::translate::Output {
+        &self.tr.out
+    }
+    fn plan(&self) -> &rdna::analysis::Plan {
+        &self.tr.plan
+    }
+    fn translation_key(&self) -> u64 {
+        self.tr.key
+    }
+}
+
+/// The stage in the address form, or None when it has no buffer or global base (its translation does not depend on the form).
+fn address_form(p: &Prepared) -> Result<Option<AddressForm<'_>>, String> {
+    if !p.tr.plan.resources.iter().any(|r| matches!(r.kind, ResKind::Buffer | ResKind::Global)) {
+        return Ok(None);
+    }
+    let words = a7_capture::code_words(&p.insts, p.code_hash).ok_or("code_words_unread")?;
+    let mut spec = p.tr.spec.clone();
+    spec.addresses = true;
+    let tr = shaders::translate_code_unkept(&words, p.code_hash, spec)?;
+    Ok(Some(AddressForm { base: p, tr }))
 }
 
 impl State {
@@ -123,7 +172,7 @@ impl State {
         let clean: CleanRegs = clean_copy(c.regs);
         let addr = (((clean.sh(0x20C) as u64) | ((clean.sh(0x20D) as u64 & 0xFF) << 32)) << 8) as u64;
         let (rsrc2, threads) = (clean.sh(0x213), [clean.sh(0x207), clean.sh(0x208), clean.sh(0x209)]);
-        let mut row = DispatchRow { queue: queue.to_string(), index, at: c.at, addr, code_hash: None, header: None, wave64, regs: "-", from_regs: None, modes: Vec::new(), lax: Vec::new(), outcome: Err(String::new()) };
+        let mut row = DispatchRow { queue: queue.to_string(), index, at: c.at, addr, code_hash: None, header: None, wave64, regs: "-", from_regs: None, modes: Vec::new(), lax: Vec::new(), outcome: Err(String::new()), variant: None };
         let lax_run = self.lax;
         row.outcome = (|| -> Result<u64, String> {
             if addr == 0 {
@@ -184,7 +233,12 @@ impl State {
                     row.lax.push(lax_forms::CROSS_LANE);
                 }
             }
-            let shape = ComputeShape { capture, wave64, resources };
+            let shape = ComputeShape { capture, wave64, resources, addresses: false };
+            // The program with every buffer read by address: the store builder lowers it only in a bindless store, and names the
+            // refusal when it cannot. (Not in a lax run: its programs are the test-only stand-ins.)
+            if !lax_run && shape.resources.iter().any(|r| matches!(r, rdna::translate::ResSpec::Buffer { .. })) {
+                row.variant = Some(self.compute.add(ComputeShape { addresses: true, ..shape.clone() }));
+            }
             let id = self.compute.add(shape);
             if lax_run {
                 self.lax_shapes.insert(id, row.lax.clone());
@@ -213,9 +267,41 @@ impl State {
                     self.compute.remove(id);
                     self.lax_shapes.remove(&id);
                 }
+                if let Some(id) = r.variant.take() {
+                    self.compute.remove(id);
+                }
                 r.outcome = Err("eboot_regs_vary".into());
             }
         }
+    }
+
+    /// The pair (`vs`, `ps`) in the vertex form `slot`, and the same pair with every stage's buffers read by device address: the
+    /// form a draw whose V# a shader of the frame wrote can use (`stagedecode::stages`). The second is made for every pair with a
+    /// buffer, as the compute shapes' dyn_buffers form is; a stage with none keeps its own translation.
+    #[allow(clippy::too_many_arguments)]
+    fn add_pair(&mut self, queue: &str, index: u64, c: &CommandCtx, prim: u32, vs: &Prepared, ps_prepared: Option<&Prepared>, eh: Option<u64>, ph: Option<u64>, slot: Option<u8>) -> Result<Made, String> {
+        let vs_stage = Stage { prepared: vs, header: eh };
+        let ps_stage = ps_prepared.map(|prepared| Stage { prepared, header: ph });
+        let ctx = |index: u32| c.regs.ctx.get(index as usize).copied().unwrap_or(0);
+        let made = self.input.add(c.at, prim, vs_stage, ps_stage, &ctx, slot).map_err(str::to_string)?;
+        let variant = (|| -> Result<Option<u64>, String> {
+            let vf = address_form(vs)?;
+            let pf = ps_prepared.map(address_form).transpose()?.flatten();
+            if vf.is_none() && pf.is_none() {
+                return Ok(None);
+            }
+            let vv: &dyn StageView = match &vf { Some(f) => f, None => vs };
+            let pv: Option<&dyn StageView> = match (&pf, ps_prepared) { (Some(f), _) => Some(f), (None, Some(p)) => Some(p), (None, None) => None };
+            let vst = Stage { prepared: vv, header: eh };
+            let pst = pv.map(|prepared| Stage { prepared, header: ph });
+            self.input.add_address_form(c.at, prim, vst, pst, &ctx, slot).map(|m| Some(m.id)).map_err(str::to_string)
+        })();
+        match variant {
+            Ok(Some(id)) => self.variants.push((queue.to_string(), index, c.at, Ok(id))),
+            Ok(None) => {}
+            Err(why) => self.variants.push((queue.to_string(), index, c.at, Err(why))),
+        }
+        Ok(made)
     }
 
     fn on_draw(&mut self, queue: &str, index: u64, c: &CommandCtx) {
@@ -270,10 +356,32 @@ impl State {
             if inert(c.regs, &stages.iter().collect::<Vec<_>>()) {
                 return Err("inert_draw".into());
             }
-            let vs_stage = Stage { prepared: &vs, header: eh.map(|(h, _)| h) };
-            let ps_stage = ps_prepared.as_ref().map(|prepared| Stage { prepared, header: ph.map(|(h, _)| h) });
-            let ctx = |index: u32| c.regs.ctx.get(index as usize).copied().unwrap_or(0);
-            self.input.add(c.at, prim, vs_stage, ps_stage, &ctx, slot).map_err(str::to_string)
+            let made = self.add_pair(queue, index, c, prim, &vs, ps_prepared.as_ref(), eh.map(|(h, _)| h), ph.map(|(h, _)| h), slot)?;
+            // The pair in the other vertex form too: a draw whose descriptors a shader of the frame wrote is looked up in its own
+            // form (an indirect draw in the base-instance form of the slot its vertex stage's header names, a direct one in the
+            // plain form), and the frames of a save may draw this pair only the other way. A direct draw has the base-instance
+            // form when the header names a slot; an indirect draw always has the plain one. A form the capture cannot make is
+            // named in the variant rows, never guessed.
+            let other = (|| -> Result<(), String> {
+                let other_slot = if slot.is_some() { None } else { indirect_slot(es, eh.map(|(h, _)| h))? };
+                if slot.is_none() && other_slot.is_none() {
+                    return Ok(());
+                }
+                let vs2: Prepared = match other_slot {
+                    Some(s) => shaders::with_base_instance(u16::from(s), || shaders::prepare_ngg(&clean)),
+                    None => shaders::prepare_ngg(&clean),
+                }.map_err(|e| format!("prepare_es: {e}"))?;
+                if let Some(s) = other_slot {
+                    if shaders::uses_user_word(&vs2, u16::from(s)) {
+                        return Err("instance_word_on_cpu".into());
+                    }
+                }
+                self.add_pair(queue, index, c, prim, &vs2, ps_prepared.as_ref(), eh.map(|(h, _)| h), ph.map(|(h, _)| h), other_slot).map(|_| ())
+            })();
+            if let Err(why) = other {
+                self.variants.push((queue.to_string(), index, c.at, Err(format!("other_form:{why}"))));
+            }
+            Ok(made)
         })();
         self.rows.push(Row { queue: queue.to_string(), index, at: c.at, es, ps, es_header, ps_header, prim, slot, outcome });
     }
@@ -493,6 +601,12 @@ pub fn run(save: &Arc<Save>, host: &Arc<FileHost>, frame: usize, dir: &Path, lax
     }
     let refused = state.rows.iter().filter(|r| r.outcome.is_err()).count();
     let _ = writeln!(text, "draws {} recorded {} refused {refused} pairs {}", state.rows.len(), state.rows.len() - refused, pairs.len());
+    for (queue, index, at, outcome) in &state.variants {
+        match outcome {
+            Ok(id) => { let _ = writeln!(text, "address_form {queue}#{index} at {at:#x} pair {id:016x}"); }
+            Err(why) => { let _ = writeln!(text, "address_form {queue}#{index} at {at:#x} refused {why}"); }
+        }
+    }
     for (id, (m, draws, es, ps)) in &pairs {
         let _ = writeln!(text, "pair {id:016x} draws {} es {es:#x} (code {:016x}, header {}) ps {} (code {}, header {}) push {} slot {} mode vs={} ps={} canonical {} controls_from_registers {} spec_differs {} built_id {}",
             draws.len(), m.vs_code_hash, if m.vs_header { "read" } else { "absent" },
@@ -544,10 +658,10 @@ mod tests {
 
     fn headerless(state: &mut State, addr: u64, rsrc2: u32, code: &[u32]) {
         let capture = ComputeCapture::from_dispatch_registers(code, rsrc2, [64, 1, 1]).unwrap();
-        let id = state.compute.add(ComputeShape { capture, wave64: true, resources: Vec::new() });
+        let id = state.compute.add(ComputeShape { capture, wave64: true, resources: Vec::new(), addresses: false });
         state.dispatches.push(DispatchRow {
             queue: "gfx".into(), index: state.dispatches.len() as u64, at: 0, addr, code_hash: None, header: None, wave64: true,
-            regs: "no_header", from_regs: Some((rsrc2, [64, 1, 1])), modes: Vec::new(), lax: Vec::new(), outcome: Ok(id),
+            regs: "no_header", from_regs: Some((rsrc2, [64, 1, 1])), modes: Vec::new(), lax: Vec::new(), outcome: Ok(id), variant: None,
         });
     }
 
@@ -558,7 +672,7 @@ mod tests {
         for (at, why) in [(0x11e0_0007_9cu64, "cross_lane_unproven:readfirstlane@exec_not_full"), (0x11e0_0010_78, "compute_image_table"), (0x11e0_0010_78, "prepare_cs: a b")] {
             state.dispatches.push(DispatchRow {
                 queue: "gfx".into(), index: 1, at, addr: 0x9000, code_hash: None, header: None, wave64: true, regs: "-",
-                from_regs: None, modes: Vec::new(), lax: Vec::new(), outcome: Err(why.to_string()),
+                from_regs: None, modes: Vec::new(), lax: Vec::new(), outcome: Err(why.to_string()), variant: None,
             });
         }
         let text = refusal_rows(&state);

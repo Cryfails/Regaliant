@@ -172,6 +172,7 @@ fn translate_one(shader_dir: &std::path::Path, addr: u64, u: &Use) -> Result<Out
         pt_linear: gpu_chains && std::env::var_os("RDNA_PT_LINEAR").is_some(),
         outlier: None,
         pkrtz_rtz: std::env::var("RDNA_PKRTZ_RTZ").ok().as_deref() != Some("0"),
+        bindless: false,
         clip_planes: false,
         out_semantics: Vec::new(),
         lane_identity: false,

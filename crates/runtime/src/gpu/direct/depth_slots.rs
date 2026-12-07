@@ -1169,11 +1169,10 @@ mod tests {
     }
 
     fn objects() -> PreparedObjects {
-        PreparedObjects {
-            shaders: GraphicsShaders { vertex: vk::ShaderEXT::from_raw(0x11), geometry: vk::ShaderEXT::null(), fragment: vk::ShaderEXT::null() },
-            set_layout: vk::DescriptorSetLayout::from_raw(100), pipeline_layout: vk::PipelineLayout::from_raw(101),
-            layout_generation: 1, push: true, sgpr_pc: true,
-        }
+        PreparedObjects::plain(
+            GraphicsShaders { vertex: vk::ShaderEXT::from_raw(0x11), geometry: vk::ShaderEXT::null(), fragment: vk::ShaderEXT::null() },
+            vk::DescriptorSetLayout::from_raw(100), vk::PipelineLayout::from_raw(101), 1, true, true,
+        )
     }
 
     struct Store {

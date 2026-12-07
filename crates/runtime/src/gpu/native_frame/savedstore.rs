@@ -90,8 +90,8 @@ fn kind_of(c: BindingClass) -> Option<BindKind> {
         BindingClass::Buffer => Some(BindKind::Buffer),
         BindingClass::Image => Some(BindKind::Image),
         BindingClass::Sampler => Some(BindKind::Sampler),
-        BindingClass::ImageTable => Some(BindKind::ImageTable),
-        BindingClass::CompareSampler | BindingClass::Watchdog | BindingClass::StorageImage | BindingClass::Other => None,
+        // The draw lane refuses these by their own names (`compare_sampler_unsupported`, `binding_kind_unsupported`).
+        BindingClass::CompareSampler | BindingClass::Watchdog | BindingClass::StorageImage | BindingClass::ImageTable | BindingClass::Address | BindingClass::Other => None,
     }
 }
 
@@ -121,7 +121,28 @@ fn program_of(e: GraphicsEntry) -> Result<GraphicsProgram, &'static str> {
         .flat_map(|(stage, list)| list.iter().filter(|b| b.kind == BindingClass::CompareSampler).map(move |b| (stage, b.res, b.slot)))
         .collect();
     let pixel = (o.shaders.fragment != ash::vk::ShaderEXT::null()).then_some(o.shaders.fragment);
-    Ok(GraphicsProgram { vertex: o.shaders.vertex, pixel, set_layout: o.set_layout, pipeline_layout: o.pipeline_layout, bindings, #[cfg(feature = "loop-watchdog")] watchdogs, storage_images, compare_samplers, ps_early_tests: e.ps_early_tests, push: o.push, mrt: e.mrt })
+    // A bindless program's images and samplers: their stored rows name the array of the table each is in.
+    let bindless_slots = if o.bindless {
+        [(GfxStage::Vertex, &e.vertex), (GfxStage::Pixel, &e.pixel)]
+            .into_iter()
+            .flat_map(|(stage, list)| list.iter().filter(|b| matches!(b.kind, BindingClass::Image | BindingClass::Sampler | BindingClass::StorageImage | BindingClass::ImageTable)).map(move |b| (stage, b.res, b.slot)))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let buffer_slots = if o.bindless {
+        [(GfxStage::Vertex, &e.vertex), (GfxStage::Pixel, &e.pixel)]
+            .into_iter()
+            .flat_map(|(stage, list)| list.iter().filter(|b| b.kind == BindingClass::Buffer).map(move |b| (stage, b.res, b.slot)))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let addressed = [(GfxStage::Vertex, &e.vertex), (GfxStage::Pixel, &e.pixel)]
+        .into_iter()
+        .flat_map(|(stage, list)| list.iter().filter(|b| b.kind == BindingClass::Address).map(move |b| (stage, b.res)))
+        .collect();
+    Ok(GraphicsProgram { vertex: o.shaders.vertex, pixel, set_layout: o.set_layout, pipeline_layout: o.pipeline_layout, bindings, bindless: o.bindless, bindless_slots, buffer_slots, addressed, #[cfg(feature = "loop-watchdog")] watchdogs, storage_images, compare_samplers, ps_early_tests: e.ps_early_tests, push: o.push, mrt: e.mrt })
 }
 
 /// The file `storecap` writes next to the capture input's manifest: one `<packet address> <refusal name>` row for each
@@ -172,6 +193,8 @@ impl SavedStore {
         // its draws are also keyed so (`stagedecode::set_whole_rt`). A per-save list is asked as before.
         super::stagedecode::set_whole_rt(name == crate::gpu::native_pass::direct::store::wholetool::SET_NAME);
         let c = crate::gpu::vk::ctx();
+        // A store of bindless programs (`m1-store/bindless-*`): the draws' keys are of the bindless form.
+        crate::gpu::native_pass::direct::store::tool::set_bindless_records(crate::gpu::native_pass::direct::store::shared::is_bindless_root(root));
         let (store, keys) = NativeStore::load_shared(c, root, name)?;
         let (compute, report) = startup::load_shared_compute(c, root, &keys)?;
         println!("shared store {name}: {} graphics keys, {} compute programs loaded, {} failed to load", keys.graphics.len(), report.loaded, report.failed.len());
@@ -206,8 +229,8 @@ impl ComputeStore for SavedStore {
         self.compute.compute(id).map_err(|n| self.named_miss(id, n))
     }
 
-    fn compute_for(&self, id: &ComputeId, specs: &DispatchSpecs) -> Result<CsProgram, &'static str> {
-        self.compute.compute_for(id, specs).map_err(|n| self.named_miss(id, n))
+    fn compute_for(&self, id: &ComputeId, specs: &DispatchSpecs, addresses: bool) -> Result<CsProgram, &'static str> {
+        self.compute.compute_for(id, specs, addresses).map_err(|n| self.named_miss(id, n))
     }
 }
 
@@ -216,8 +239,8 @@ impl ComputeSlotSource for SavedStore {
         self.compute.slots(id)
     }
 
-    fn slots_for(&self, id: &ComputeId, specs: &DispatchSpecs) -> Result<ComputeSlots, &'static str> {
-        self.compute.slots_for(id, specs)
+    fn slots_for(&self, id: &ComputeId, specs: &DispatchSpecs, addresses: bool) -> Result<ComputeSlots, &'static str> {
+        self.compute.slots_for(id, specs, addresses)
     }
 }
 
@@ -226,8 +249,8 @@ impl ComputeSlotSource for Arc<SavedStore> {
         (**self).slots(id)
     }
 
-    fn slots_for(&self, id: &ComputeId, specs: &DispatchSpecs) -> Result<ComputeSlots, &'static str> {
-        (**self).slots_for(id, specs)
+    fn slots_for(&self, id: &ComputeId, specs: &DispatchSpecs, addresses: bool) -> Result<ComputeSlots, &'static str> {
+        (**self).slots_for(id, specs, addresses)
     }
 }
 
@@ -236,8 +259,8 @@ impl ComputeStore for Arc<SavedStore> {
         (**self).compute(id)
     }
 
-    fn compute_for(&self, id: &ComputeId, specs: &DispatchSpecs) -> Result<CsProgram, &'static str> {
-        (**self).compute_for(id, specs)
+    fn compute_for(&self, id: &ComputeId, specs: &DispatchSpecs, addresses: bool) -> Result<CsProgram, &'static str> {
+        (**self).compute_for(id, specs, addresses)
     }
 }
 

@@ -288,8 +288,14 @@ pub struct StageIo {
     /// image, whatever form the program is in (a form with a concrete class never reads it).
     pub class_agnostic: std::sync::Arc<[usize]>,
     /// A vertex stage translated with `Spec::clip_planes`: the dword of `sgpr_data` that holds the clip control
-    /// (`rdna::translate::clip_info_offset`), which the draw writes from PA_CL_CLIP_CNTL (`drawstate::clip_plane_bits`).
+    /// (`rdna::translate::clip_info_offset`), which the draw writes from PA_CL_CLIP_CNTL (`drawstate::clip_plane_bits`). This
+    /// is the offset of the plain form (this stage's decode is made in it); the fixed layout holds it at `fixed_end`.
     pub clip_info: Option<usize>,
+    /// The dword after the stage's data, its bind block and its table block (`rdna::translate::sgpr_data_dwords_bindless`):
+    /// where the fixed layout's shader reads the clip control and the presence word (`clip_info_offset`,
+    /// `presence_info_offset` with `bindless`). The stage here is decoded in the plain form, so those two offsets of `StageIo`
+    /// are the plain form's; a draw of the fixed layout writes them at this one.
+    pub fixed_end: usize,
     /// A pixel stage: the dword of `sgpr_data` that holds the presence word (`rdna::translate::presence_info_offset`), which the
     /// draw writes from `StagePair::presence`.
     pub presence_at: Option<usize>,
@@ -346,6 +352,8 @@ impl StageIo {
             ring_global: false,
             class_agnostic: std::sync::Arc::from([]),
             clip_info: None,
+            fixed_end: tr::sgpr_data_dwords_bindless(plan) as usize,
+            presence_at: None,
             mrt_split: 0,
             mrt_classes: [0; 8],
             mrt_at: [0; 8],
@@ -403,6 +411,7 @@ impl StageIo {
             ring_global: tr.spec.bindless && tr.spec.addresses && tr.plan.resources.iter().any(rdna::translate::unproven_global),
             class_agnostic: tr.class_agnostic(insts),
             clip_info: tr.spec.clip_planes.then(|| tr::clip_info_offset(&tr.plan, tr.spec.bindless) as usize),
+            fixed_end: tr::sgpr_data_dwords_bindless(&tr.plan) as usize,
             presence_at: (tr.spec.stage == tr::Stage::Fragment).then(|| tr::presence_info_offset(&tr.plan, tr.spec.bindless) as usize),
             mrt_split: (0..8u8).filter(|&n| tr::mrt_multi(&tr.spec.mrt[n as usize]) && tr.out.mrt_mask >> n & 1 != 0).fold(0, |m, n| m | 1 << n),
             mrt_classes: std::array::from_fn(|n| tr::mrt_slot_classes(&tr.spec.mrt[n]).iter().fold(0, |m, &c| m | 1 << c)),
@@ -2886,6 +2895,7 @@ impl DrawLane {
             }
             // The clip control dword (`Spec::clip_planes`): after the SGPR data, and after a bindless stage's blocks.
             if let Some(at) = io.clip_info {
+                let at = if program.bindless { io.fixed_end } else { at };
                 if data.len() <= at {
                     data.resize(at + 1, 0);
                 }
@@ -2893,6 +2903,7 @@ impl DrawLane {
             }
             // The presence word of a pixel stage (`StagePair::presence`): in the same place, after the same blocks.
             if let Some(at) = io.presence_at {
+                let at = if program.bindless { io.fixed_end } else { at };
                 if data.len() <= at {
                     data.resize(at + 1, 0);
                 }

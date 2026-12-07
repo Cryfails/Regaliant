@@ -1264,10 +1264,9 @@ mod seam_consumer {
         assert_eq!(v, Verdict::Done, "{:?}", t.holes.0);
         assert_eq!(t.rec.log, vec!["buffer 0x1000+0x100 Write".to_string()]);
         assert!(t.gpu.lock().resolved.is_empty(), "a write resolves nothing");
-        // A program with no dyn_buffers variant cannot take a V# the CPU may not read: named, with a want row for the builder.
+        // A program that does not read its buffers by address cannot take a V# the CPU may not read: named.
         let v = t.dispatch(&direct_packet([4, 1, 1], 0), hash_of(&READER), &regs_for(READER_AT, TABLE));
-        assert!(matches!(v, Verdict::Skip(refusal::STORE_MISS_DYN) | Verdict::SkipDetail(refusal::STORE_MISS_DYN, _)), "{v:?}");
-        assert!(t.holes.0.last().is_some_and(|h| h.name.starts_with("store_miss_dyn:")), "{:?}", t.holes.0);
+        assert!(matches!(v, Verdict::Skip(refusal::SPEC_DIFFERS) | Verdict::SkipDetail(refusal::SPEC_DIFFERS, _)), "{v:?}");
         assert!(t.gpu.lock().resolved.is_empty());
         // The dyn_buffers program (a new walk: the writer runs first again), but no refusal ring: skipped.
         let mut t = rig(vec![]);

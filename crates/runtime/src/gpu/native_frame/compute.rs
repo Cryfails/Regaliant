@@ -85,7 +85,6 @@ pub mod refusal {
     /// translation for those specs.
     pub const STORE_SPEC_UNMATCHED: &str = "store_resource_spec_unmatched";
     /// A dispatch with a V# a shader of the frame wrote, and no dyn_buffers variant of its program in the store.
-    pub const STORE_MISS_DYN: &str = "store_miss_dyn";
     pub const INITIATOR_BITS_UNKNOWN: &str = "initiator_bits_unknown";
     pub const PARTIAL_GROUP: &str = "partial_group";
     pub const REGS_DIFFER_HEADER: &str = "cs_regs_differ_header";
@@ -699,13 +698,6 @@ pub trait ComputeStore: Send + Sync {
         self.compute(id)
     }
 
-    /// Whether the store holds a dyn_buffers variant of the program `id` (the form that reads its buffers by device address:
-    /// what a dispatch whose V# a shader of the frame wrote needs, even where a descriptor form of the id is the only one
-    /// `compute` finds).
-    fn has_dyn_variant(&self, id: &ComputeId) -> bool {
-        let _ = id;
-        false
-    }
 }
 
 /// The resource specs a dispatch's own descriptors give, by the plan's resource index: `Some` for a buffer and an
@@ -1361,15 +1353,6 @@ fn ring_name(code: u32) -> &'static str {
     super::ring::code_name(code).unwrap_or("ring_code_unknown")
 }
 
-/// The refusal of a dispatch with a V# a shader wrote, for a program that has no dyn_buffers variant: `store_miss_dyn` and the
-/// masked key (the program with every resource's spec masked out: its content hash and wave size), and a want row for the
-/// store builder (`resolve::note_want`).
-fn dyn_miss(id: &ComputeId, packet: u64) -> Why {
-    let masked = [id.cs.get() as u32, (id.cs.get() >> 32) as u32, u32::from(id.spec.wave64)].iter().fold(0xcbf2_9ce4_8422_2325u64, |h, w| (h ^ u64::from(*w)).wrapping_mul(0x100_0000_01b3));
-    super::resolve::note_want(id.cs.get(), id.spec.wave64);
-    Why::named(refusal::STORE_MISS_DYN, format!("{}:{masked:016x}", refusal::STORE_MISS_DYN), packet)
-}
-
 /// The program's plan, the one its dispatches share.
 type Facts = Result<Arc<Analysed>, &'static str>;
 
@@ -1611,30 +1594,13 @@ impl SeamCompute {
         // `--run-all`: a program the strict store lacks comes from the lax store, if there is one (`lax`: its forms and slots, the
         // refusal it covers); the dispatch is tainted `stand_in:lax_<form>` below. Never outside `--run-all`.
         let mut stand_in: Option<(LaxProgram, &'static str)> = None;
-        // A program that has a dyn_buffers variant and a V# a shader of the frame wrote: only the variant can serve the dispatch,
-        // whatever the descriptor form's lookup finds (`compute` answers the one plain program of the id). A pre-pass that fails
-        // is left to the checks below, which name it.
-        let dyn_pick = if cx.shaders.has_dyn_variant(&id) {
-            match self.dispatch_specs(cx.io.arena, cx.unrun.book(), at, regs, program) {
-                Ok((specs, true)) => Some(specs),
-                _ => None,
-            }
-        } else {
-            None
-        };
-        let (prog, specs) = if let Some(specs) = dyn_pick {
-            let prog = cx.shaders.compute_for(&id, &specs, true).map_err(|n| match n {
-                refusal::STORE_SPEC_AMBIGUOUS if specs.iter().any(Option::is_none) => Why::at(ring_name(rc::CODE_DESC_GPU_VARIANT_AMBIGUOUS), at.packet),
-                refusal::STORE_SPEC_UNMATCHED | refusal::STORE_MISS => dyn_miss(&id, at.packet),
-                n => missed(cx, n),
-            })?;
-            (prog, Some((specs, true)))
-        } else {
+        // One program of an id serves every dispatch of it (no variants): `compute` answers it; only the resource facts the program
+        // could not name alone (an image's dimension and class) choose among several, by the dispatch's own specs.
+        let (prog, specs) = {
             match cx.shaders.compute(&id) {
                 Ok(p) => (p, None),
                 Err(refusal::STORE_SPEC_AMBIGUOUS) => {
-                    // A descriptor a shader of the frame wrote has no spec here (`None`): the stored variant's is taken, and only
-                    // when one variant fits (the dyn_buffers ones, when a V# is written by a shader).
+                    // A descriptor a shader of the frame wrote has no spec here (`None`): it is checked on the device against the stored one.
                     let (specs, addresses) = self.dispatch_specs(cx.io.arena, cx.unrun.book(), at, regs, program)?;
                     match cx.shaders.compute_for(&id, &specs, addresses) {
                         Ok(p) => (p, Some((specs, addresses))),
@@ -1645,11 +1611,7 @@ impl SeamCompute {
                                 (l.program, Some((specs, addresses)))
                             }
                             None => {
-                                return Err(match n {
-                                    refusal::STORE_SPEC_AMBIGUOUS if specs.iter().any(Option::is_none) => Why::at(ring_name(rc::CODE_DESC_GPU_VARIANT_AMBIGUOUS), at.packet),
-                                    refusal::STORE_SPEC_UNMATCHED | refusal::STORE_MISS if addresses => dyn_miss(&id, at.packet),
-                                    n => missed(cx, n),
-                                })
+                                return Err(missed(cx, n))
                             }
                         },
                     }
@@ -1875,8 +1837,9 @@ impl SeamCompute {
                 }
                 match res.kind {
                     ResKind::Buffer => {
+                        // The fixed layout reads every buffer by address (`Spec::addresses`).
                         if !addressed {
-                            return Err(dyn_miss(&id, first));
+                            return Err(Why::at(refusal::SPEC_DIFFERS, first));
                         }
                         let ResSpec::Buffer { format, dst_sel } = slot.spec else { return Err(Why::at(refusal::SPEC_DIFFERS, first)) };
                         let info = ri + tr::RES_INFO_DWORDS as usize * i;

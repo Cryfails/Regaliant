@@ -677,34 +677,6 @@ impl NativeStore {
         }
     }
 
-    /// The resource specs of every loaded pair of these code hashes and vertex form (`slot`: the start-instance slot of an indirect
-    /// draw's base-instance form), each distinct set once: what a draw whose descriptors a shader wrote takes the specs of those
-    /// resources from (`seam::GfxVariant`), the pairs that read buffers by address (`Spec::addresses`) marked as such.
-    pub(in crate::gpu) fn graphics_variants(&self, vs: u64, ps: Option<u64>, slot: Option<u8>) -> Vec<crate::gpu::native_frame::issue::seam::GfxVariant> {
-        use crate::gpu::native_frame::issue::seam::GfxVariant;
-        let index = self.by_code.get_or_init(|| {
-            let mut m: BTreeMap<(u64, Option<u64>, Option<u16>), Vec<u64>> = BTreeMap::new();
-            for (&key, r) in &self.programs {
-                m.entry((r.vs_key.code_hash, r.ps_key.map(|k| k.code_hash), r.vs_spec.base_instance_sgpr)).or_default().push(key);
-            }
-            m
-        });
-        let form = slot.map(|s| 8 + u16::from(s));
-        let mut out: Vec<GfxVariant> = Vec::new();
-        for key in index.get(&(vs, ps, form)).into_iter().flatten() {
-            let r = &self.programs[key];
-            if self.conflicts.contains(key) {
-                continue;
-            }
-            let addresses = r.vs_spec.addresses || r.ps_spec.as_ref().is_some_and(|s| s.addresses);
-            let v = GfxVariant { vertex: r.vs_spec.resources.clone(), pixel: r.ps_spec.as_ref().map(|s| s.resources.clone()), addresses };
-            if !out.contains(&v) {
-                out.push(v);
-            }
-        }
-        out
-    }
-
     pub(super) fn note_conflicts(&mut self, keys: BTreeSet<u64>) {
         self.conflicts = keys;
     }

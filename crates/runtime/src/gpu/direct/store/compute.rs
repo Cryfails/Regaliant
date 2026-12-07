@@ -1043,11 +1043,6 @@ impl ComputeStore for ComputeIndex {
     fn compute_for(&self, id: &ComputeId, specs: &DispatchSpecs, addresses: bool) -> Result<CsProgram, &'static str> {
         self.program_of(self.facts_for(id, specs, addresses)?)
     }
-
-    fn has_dyn_variant(&self, _id: &ComputeId) -> bool {
-        // No variants: the one program of an id serves every dispatch of it.
-        false
-    }
 }
 
 impl ComputeSlotSource for ComputeIndex {

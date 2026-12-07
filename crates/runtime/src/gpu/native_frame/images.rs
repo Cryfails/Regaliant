@@ -68,6 +68,8 @@ pub mod name {
     pub const TEXTURE_MIN_LOD_RANGE: &str = "texture_min_lod_beyond_view";
     /// 1D, 1D array, MSAA or no type.
     pub const TEXTURE_TYPE: &str = "texture_type_unmapped";
+    /// A 2D T# two bindings of one draw read in two forms, a plain 2D image and a one-layer 2D array (`ImageUses`): one view cannot be both.
+    pub const IMAGE_VIEW_FORMS_DIFFER: &str = "image_view_forms_differ";
     /// A 3D volume the store does not model (kept as a name: the T# reads as a volume only in the 64 KiB S mode, one level).
     pub const TEXTURE_3D: &str = "texture_3d_unmodeled";
     /// A 3D T# whose swizzle mode is not the one the extent is sized for (64 KiB S, mode 9).
@@ -466,7 +468,7 @@ pub fn texture_spec_view(words: &[u32; 8], lax: bool, uses: ImageUses, storage: 
 
 /// [`texture_spec_with`]. `all_levels`: the mip range is not read; the resource is taken to hold every level its size
 /// allows (an upper bound of its memory, for the extent of a write whose T# names a range the decode does not map).
-fn texture_spec_levels(words: &[u32; 8], lax: bool, all_levels: bool, storage: bool, _uses: ImageUses) -> Result<TextureSpec, &'static str> {
+fn texture_spec_levels(words: &[u32; 8], lax: bool, all_levels: bool, storage: bool, uses: ImageUses) -> Result<TextureSpec, &'static str> {
     if !lax && unread_field(words).is_some() {
         return Err(name::TEXTURE_WORDS);
     }
@@ -482,6 +484,12 @@ fn texture_spec_levels(words: &[u32; 8], lax: bool, all_levels: bool, storage: b
         10 => Dim::D3,
         _ => return Err(name::TEXTURE_TYPE),
     };
+    // A 2D T# the stage's code reads as a 2D array of slice 0 (`stagedecode::dim_agrees`): the one-layer 2D-array view of its
+    // layer. A T# two bindings read in both forms is one view of one type, so it is refused.
+    let array_view = dim == Dim::D2 && uses.array_form && !storage;
+    if dim == Dim::D2 && uses.array_form && (uses.plain_form || storage) {
+        return Err(name::IMAGE_VIEW_FORMS_DIFFER);
+    }
     if dim == Dim::D3 {
         // The same refusals as `texture_3d_bytes`: the 64 KiB S mode (9) and one level. (The T#'s SRV or UAV bit, w5 bit 0,
         // is an unread bit here, so only a shader resource view reaches this point, where the ISA says "base_array ignored".)
@@ -518,6 +526,7 @@ fn texture_spec_levels(words: &[u32; 8], lax: bool, all_levels: bool, storage: b
         Dim::D2 | Dim::D3 => (0, 1),
         _ => (t.base_array, layers.saturating_sub(t.base_array).max(1)),
     };
+    let dim = if array_view { Dim::D2Array } else { dim };
     let depth = if dim == Dim::D3 { t.depth } else { 1 };
     let desc = SurfaceDesc { sw_mode: t.sw_mode, format: t.format, width: t.width, height: t.height, levels, slices: if dim == Dim::D3 { depth } else { layers }, linear_pitch: None };
     let layout = if dim == Dim::D3 { NativeLayout::for_game_3d(&desc) } else { NativeLayout::for_game(&desc) };

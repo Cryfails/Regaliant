@@ -171,6 +171,9 @@ pub struct MimgFacts {
     pub filtered: bool,
     /// A depth-comparison sample or gather (`_c_`).
     pub compared: bool,
+    /// Some 2D-array instruction (DIM 5) of the resource has a slice operand the code does not prove is 0 in every lane that runs
+    /// it (`analysis::Plan::slice_zero`).
+    pub slice_unproven: bool,
 }
 
 impl MimgFacts {
@@ -197,6 +200,9 @@ pub fn mimg_facts(insts: &[Inst], plan: &Plan) -> std::collections::BTreeMap<usi
         let Some(&(r, _)) = plan.inst_res.get(&inst.pc) else { continue };
         let Some(facts) = out.get_mut(&r) else { continue };
         facts.dims.insert(inst.mimg_dim() as u8);
+        if inst.mimg_dim() == 5 && !plan.slice_zero.get(&inst.pc).copied().unwrap_or(false) {
+            facts.slice_unproven = true;
+        }
         let name = inst.name().unwrap_or("");
         let compare = name.trim_start_matches("image_sample").trim_start_matches("image_gather4").split('_').any(|m| m == "c");
         if name.starts_with("image_sample") || name.starts_with("image_gather4") {
@@ -218,6 +224,15 @@ pub fn class_agnostic_images(insts: &[Inst], plan: &Plan) -> Vec<usize> {
         .filter(|(i, f)| plan.resources[*i].kind == ResKind::Image && !f.dims.is_empty() && f.class_agnostic())
         .map(|(i, _)| i)
         .collect()
+}
+
+/// Whether a 2D T# (TYPE 9) read by instructions that all name the 2D-array dimension (DIM 5) is read as the one-layer 2D array
+/// of its own layer: every slice operand the code proves is 0 (`analysis::Plan::slice_zero`), the first slice, which a 2D resource
+/// has (RDNA 2 ISA, Table 45 lists a last slice, `depth`, and a first slice, `base array`, for the array types only). Vulkan,
+/// textures.adoc, layer selection: a 2D-array view of layerCount 1 reads its layer 0 for slice 0. No source this engine has says
+/// what the hardware does with another slice of a 2D T#, so that case stays `image_type_not_dim`.
+pub fn array_view_of_2d(dim: ImageDim, f: &MimgFacts) -> bool {
+    dim == ImageDim::D2 && !f.dims.is_empty() && f.dims.iter().all(|&d| d == 5) && !f.slice_unproven
 }
 
 /// The image dimensions a MIMG DIM field allows (RDNA 2 ISA, MIMG DIM: "Set to bits [3:1] of the resource type field";
@@ -6489,6 +6504,45 @@ mod tests {
         let mut out: Vec<_> = inputs.iter().filter_map(|v| decs.get(v).and_then(|d| d.0.map(|l| (l, d.1, d.2)))).collect();
         out.sort();
         out
+    }
+
+    /// A 2D-array read of a 2D T# whose slice the code makes 0 (`array_view_of_2d`): the stage translates with the image as the
+    /// 2D-array dimension its instructions name, and the facts say the form is the array's only where the slice is proven.
+    #[test]
+    fn a_2d_array_form_of_a_proven_slice_translates_as_the_array_dimension() {
+        let mut words = crate::analysis::TEXT_PS_2DA.to_vec();
+        let at = words.iter().position(|&w| w == 0x7e224702).unwrap();
+        let facts_of = |words: &[u32]| {
+            let code = crate::decode_program(words).unwrap();
+            let plan = crate::analysis::analyze(&code, 2, 0);
+            let facts = mimg_facts(&code, &plan);
+            (code, plan, facts)
+        };
+        // As the game has it, the slice is an interpolated attribute: not proven.
+        let (_, _, facts) = facts_of(&words);
+        assert_eq!(facts[&0].dims.iter().copied().collect::<Vec<_>>(), vec![5]);
+        assert!(facts[&0].slice_unproven);
+        assert!(!array_view_of_2d(ImageDim::D2, &facts[&0]));
+        // v_mov_b32 v17, 0 for the v_rndne_f32.
+        words[at] = 0x7e220280;
+        let (code, plan, facts) = facts_of(&words);
+        assert!(!facts[&0].slice_unproven);
+        assert!(array_view_of_2d(ImageDim::D2, &facts[&0]));
+        // Not a 2D-array T#'s, a volume's or a plain 2D read's question.
+        assert!(!array_view_of_2d(ImageDim::D3, &facts[&0]));
+        assert!(!array_view_of_2d(ImageDim::D2Array, &facts[&0]));
+        let mut spec = ps_spec(&[(1, false), (0, false)]);
+        spec.user_sgprs = 2;
+        spec.resources = plan
+            .resources
+            .iter()
+            .map(|r| match r.kind {
+                ResKind::Image => ResSpec::Image { dim: ImageDim::D2Array, class: NumClass::Float, depth: false },
+                _ => ResSpec::Sampler,
+            })
+            .collect();
+        let out = translate(&code, &plan, &spec).unwrap();
+        assert!(out.bindings.iter().any(|b| matches!(b.kind, BindingKind::Image(_))));
     }
 
     /// Two attributes on one parameter, one read per vertex and one flat (ps

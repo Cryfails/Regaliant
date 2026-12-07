@@ -394,7 +394,7 @@ impl StageIo {
             },
             batched: tr.out.batched,
             sample_uses,
-            image_uses: super::images::image_uses(insts, &tr.plan),
+            image_uses: form_uses(super::images::image_uses(insts, &tr.plan), &tr.spec.resources, &tr.plan),
             compare_pairs,
             unbounded_store: rdna::analysis::unbounded_store(insts),
             ring_global: tr.spec.bindless && tr.spec.addresses && tr.plan.resources.iter().any(rdna::translate::unproven_global),
@@ -1498,6 +1498,21 @@ fn check_program(program: &GraphicsProgram, stage: GfxStage, items: &[Item]) -> 
 // ---------------------------------------------------------------------------------------------
 // The lane
 // ---------------------------------------------------------------------------------------------
+
+/// `uses` with the form each plain image resource's spec reads it in (`ImageUses::array_form`, `plain_form`): a 2D T# the code
+/// reads as a 2D array (`stagedecode::dim_agrees`) is viewed as the one-layer array. Once per stage, with the stage's `StageIo`.
+fn form_uses(mut uses: Vec<ImageUses>, specs: &[tr::ResSpec], plan: &rdna::analysis::Plan) -> Vec<ImageUses> {
+    for (i, u) in uses.iter_mut().enumerate() {
+        if plan.resources.get(i).is_some_and(|r| r.kind == rdna::analysis::ResKind::Image) {
+            match specs.get(i) {
+                Some(tr::ResSpec::Image { dim: tr::ImageDim::D2Array, .. }) => u.array_form = true,
+                Some(tr::ResSpec::Image { dim: tr::ImageDim::D2, .. }) => u.plain_form = true,
+                _ => {}
+            }
+        }
+    }
+    uses
+}
 
 /// What a draw uses that a barrier may be owed for; the group remembers what it declared.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

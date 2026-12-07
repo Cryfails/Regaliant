@@ -763,6 +763,11 @@ pub struct ImageUses {
     /// The exact instruction forms of the sample, gather, fetch and store uses (`images/envelope.rs` `F_*` bits; the bit
     /// `F_UNLISTED` for a plain form the probes did not run). Zero when there is no such use.
     pub forms: u16,
+    /// The stage's program reads the resource as a 2D-array image (its spec's dimension is `D2Array`) and `plain_form` as a plain
+    /// 2D one (`D2`): a 2D T# is then viewed as a one-layer 2D array (`stagedecode::dim_agrees`), or as a 2D image. Both set: a T#
+    /// two bindings of the draw read in the two forms, which one view cannot be (`image_view_forms_differ`).
+    pub array_form: bool,
+    pub plain_form: bool,
 }
 
 impl ImageUses {
@@ -774,6 +779,8 @@ impl ImageUses {
             store: self.store || o.store,
             other: self.other || o.other,
             forms: self.forms | o.forms,
+            array_form: self.array_form || o.array_form,
+            plain_form: self.plain_form || o.plain_form,
         }
     }
 }

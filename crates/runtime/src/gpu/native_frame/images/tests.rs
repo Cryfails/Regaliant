@@ -26,6 +26,29 @@ fn texture_spec_reads_the_games_words() {
     assert_eq!(s.layout.as_ref().unwrap().size(1), 64 * 1024);
 }
 
+/// A 2D T# the stage's code reads as a 2D array of slice 0 (`ImageUses::array_form`) is the one-layer 2D-array view of its layer,
+/// and one the code reads in both forms in a draw is refused. A 2D-array T# and a plain read of a 2D T# are as they were.
+#[test]
+fn a_2d_t_sharp_read_as_a_2d_array_is_a_one_layer_array() {
+    let array = ImageUses { sample: true, array_form: true, ..Default::default() };
+    let s = texture_spec_view(&good(), false, array, false).unwrap();
+    assert_eq!((s.dim, s.layers, s.base_layer, s.view_layers, s.levels), (Dim::D2Array, 1, 0, 1, 1));
+    let both = ImageUses { plain_form: true, ..array };
+    assert_eq!(texture_spec_view(&good(), false, both, false).unwrap_err(), name::IMAGE_VIEW_FORMS_DIFFER);
+    // A storage view of the array form is not made.
+    assert_eq!(texture_spec_view(&good(), false, array, true).unwrap_err(), name::IMAGE_VIEW_FORMS_DIFFER);
+    // The plain form, and the default uses, are the 2D view as before.
+    let plain = ImageUses { sample: true, plain_form: true, ..Default::default() };
+    assert_eq!(texture_spec_view(&good(), false, plain, false).unwrap().dim, Dim::D2);
+    assert_eq!(texture_spec(&good()).unwrap().dim, Dim::D2);
+    // A 2D-array T# is an array with or without the flag.
+    let mut a = good();
+    a[3] = (a[3] & 0x0fff_ffff) | (13 << 28);
+    a[4] = 3;
+    let s = texture_spec_view(&a, false, array, false).unwrap();
+    assert_eq!((s.dim, s.layers), (Dim::D2Array, 4));
+}
+
 #[test]
 fn texture_spec_names_what_it_cannot_map() {
     let n = |w: [u32; 8]| texture_spec(&w).unwrap_err();
@@ -259,10 +282,10 @@ fn with_level(mut w: [u32; 8], level: u32) -> [u32; 8] {
     w
 }
 
-const S: ImageUses = ImageUses { sample: true, gather: false, fetch: false, store: false, other: false, forms: 0 };
-const G: ImageUses = ImageUses { sample: false, gather: true, fetch: false, store: false, other: false, forms: 0 };
-const F: ImageUses = ImageUses { sample: false, gather: false, fetch: true, store: false, other: false, forms: 0 };
-const SGF: ImageUses = ImageUses { sample: true, gather: true, fetch: true, store: false, other: false, forms: 0 };
+const S: ImageUses = ImageUses { sample: true, gather: false, fetch: false, store: false, other: false, forms: 0, array_form: false, plain_form: false };
+const G: ImageUses = ImageUses { sample: false, gather: true, fetch: false, store: false, other: false, forms: 0, array_form: false, plain_form: false };
+const F: ImageUses = ImageUses { sample: false, gather: false, fetch: true, store: false, other: false, forms: 0, array_form: false, plain_form: false };
+const SGF: ImageUses = ImageUses { sample: true, gather: true, fetch: true, store: false, other: false, forms: 0, array_form: false, plain_form: false };
 
 /// A T# of type `ty` and format code `fmt`, `w` x `h`, views level `base`..=`last` of a chain of `max_mip + 1` levels
 /// (`max_mip` 0: the view's last level is the chain), DCC on or off, resource level `level`; identity selectors, 64 KiB S.

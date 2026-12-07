@@ -1641,7 +1641,7 @@ impl SeamCompute {
                     let s = [w[0], w[1], w[2], w[3]];
                     let sampler = if stand_binding == Some("compare_sampler") {
                         // The S# bound as a comparing sampler (Vulkan `compareEnable`), the form the shader declares for the slot.
-                        cx.images.sampler_compare(&s)
+                        cx.images.sampler_compare_stand_in(&s)
                     } else {
                         cx.images.sampler(&s)
                     }

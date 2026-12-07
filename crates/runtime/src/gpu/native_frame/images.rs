@@ -105,6 +105,9 @@ pub mod name {
     pub const TARGET_VIEW: &str = "target_view_unmodeled";
     /// The Vulkan device refused the image, its memory or its views.
     pub const IMAGE_CREATE: &str = "image_create_failed";
+    /// A cube T# (or a CUBE view of a square array) asks for an image the device does not support as cube compatible for the
+    /// format and usage (`vkGetPhysicalDeviceImageFormatProperties` with `CUBE_COMPATIBLE` fails or its limits are short).
+    pub const IMAGE_CUBE_UNSUPPORTED: &str = "image_cube_compatible_unsupported";
     /// The staging buffer for the upload could not be made.
     pub const IMAGE_UPLOAD: &str = "image_upload_failed";
     /// Frame-start colour contents are DCC compressed (native does not use DCC).
@@ -1232,6 +1235,8 @@ impl WriteLedger {
 }
 
 struct Entry {
+    /// The image was made with `CUBE_COMPATIBLE`: a CUBE or CUBE_ARRAY view of it can be made.
+    cube_ok: bool,
     image: vk::Image,
     memory: vk::DeviceMemory,
     format: vk::Format,
@@ -1347,6 +1352,8 @@ pub struct NativeImages {
     /// Metadata (DCC, HTILE) ranges a proven fill wrote that no target has bound yet (`metaclear.rs`). A clear still
     /// pending at a frame's end carries over to the next frame.
     meta: metaclear::Pending,
+    /// What the device allows of a cube-compatible 2D image by (format, usage): (largest side, array layers, mip levels), or none.
+    cube_limits: HashMap<(i32, u32), Option<(u32, u32, u32)>>,
     /// The surfaces whose guest memory overlaps another surface's at a different base (a transient resource pool puts
     /// several shapes over one block): each base to the bases it shares bytes with, made when an image is made.
     overlap: HashMap<u64, Vec<u64>>,
@@ -1762,7 +1769,7 @@ fn family_of_spec(s: &TextureSpec) -> Family {
 
 impl NativeImages {
     pub fn new() -> NativeImages {
-        NativeImages { lax_unread: false, last_sampler_field: "", surfaces: HashMap::new(), parked: HashMap::new(), grown: 0, ledger: WriteLedger::default(), samplers: HashMap::new(), compare_formats: HashMap::new(), staging: Vec::new(), frame_no: 0, graveyard: Vec::new(), stencil_of: HashMap::new(), touches: [0; 3], touches_native: [0; 3], fills: Vec::new(), fill_lines: Vec::new(), meta: metaclear::Pending::default(), overlap: HashMap::new(), alias_last: 0, stand: standin::State::default() }
+        NativeImages { lax_unread: false, last_sampler_field: "", surfaces: HashMap::new(), parked: HashMap::new(), grown: 0, ledger: WriteLedger::default(), samplers: HashMap::new(), compare_formats: HashMap::new(), staging: Vec::new(), frame_no: 0, graveyard: Vec::new(), stencil_of: HashMap::new(), touches: [0; 3], touches_native: [0; 3], fills: Vec::new(), fill_lines: Vec::new(), meta: metaclear::Pending::default(), overlap: HashMap::new(), alias_last: 0, stand: standin::State::default(), cube_limits: HashMap::new() }
     }
 
     /// Removes `lo..hi` from the proven fills (a write was recorded there).
@@ -2057,6 +2064,22 @@ impl NativeImages {
         Ok(sampler)
     }
 
+    /// Whether the device creates a 2D optimal-tiling image of `format` and `usage` with `CUBE_COMPATIBLE` at the plan's size and
+    /// layer count. Vulkan spec, `vkGetPhysicalDeviceImageFormatProperties`: it returns `VK_ERROR_FORMAT_NOT_SUPPORTED` "if the
+    /// combination of parameters is not supported by the implementation for use in vkCreateImage", and its `maxExtent` and
+    /// `maxArrayLayers` bound the image (VkImageCreateInfo valid usage: `extent.width` and `arrayLayers` must not exceed them
+    /// for the flags used). The answer is kept by format and usage: one driver call the first time a cube-compatible image of
+    /// the pair is made, none after.
+    fn cube_supported(&mut self, format: vk::Format, usage: vk::ImageUsageFlags, p: &Plan) -> bool {
+        let c = ctx();
+        let limits = *self.cube_limits.entry((format.as_raw(), usage.as_raw())).or_insert_with(|| {
+            unsafe { c.instance.get_physical_device_image_format_properties(c.pdev, format, vk::ImageType::TYPE_2D, vk::ImageTiling::OPTIMAL, usage, vk::ImageCreateFlags::CUBE_COMPATIBLE) }
+                .ok()
+                .map(|f| (f.max_extent.width.min(f.max_extent.height), f.max_array_layers, f.max_mip_levels))
+        });
+        limits.is_some_and(|(extent, layers, mips)| p.width <= extent && p.height <= extent && p.layers <= layers && p.levels <= mips)
+    }
+
     fn usage_of(format: vk::Format, depth: bool) -> vk::ImageUsageFlags {
         let c = ctx();
         let f = unsafe { c.instance.get_physical_device_format_properties(c.pdev, format) }.optimal_tiling_features;
@@ -2092,8 +2115,16 @@ impl NativeImages {
         let c = ctx();
         let depth = old::is_depth(p.format);
         let aspect = old::aspects(p.format);
+        let usage = if p.volume { Self::usage_of(p.format, depth) & !vk::ImageUsageFlags::COLOR_ATTACHMENT } else { Self::usage_of(p.format, depth) };
+        // `CUBE_COMPATIBLE` is asked for only where the device supports the format and usage with it. A cube T# that cannot have
+        // it is refused by name; a square array that only could be read as a cube is made without it, and a cube view of it is
+        // refused by the same name (`view_in`).
+        let cube_ok = cube_compatible(&p) && self.cube_supported(p.format, usage, &p);
+        if p.cube && !cube_ok {
+            return Err(name::IMAGE_CUBE_UNSUPPORTED);
+        }
         let ci = vk::ImageCreateInfo::default()
-            .flags(if cube_compatible(&p) { vk::ImageCreateFlags::CUBE_COMPATIBLE } else { vk::ImageCreateFlags::empty() })
+            .flags(if cube_ok { vk::ImageCreateFlags::CUBE_COMPATIBLE } else { vk::ImageCreateFlags::empty() })
             .image_type(if p.volume { vk::ImageType::TYPE_3D } else { vk::ImageType::TYPE_2D })
             .format(p.format)
             .extent(vk::Extent3D { width: p.width, height: p.height, depth: p.depth })
@@ -2101,7 +2132,7 @@ impl NativeImages {
             .array_layers(p.layers)
             .samples(vk::SampleCountFlags::TYPE_1)
             .tiling(vk::ImageTiling::OPTIMAL)
-            .usage(if p.volume { Self::usage_of(p.format, depth) & !vk::ImageUsageFlags::COLOR_ATTACHMENT } else { Self::usage_of(p.format, depth) })
+            .usage(usage)
             .initial_layout(vk::ImageLayout::UNDEFINED);
         let image = unsafe { c.device.create_image(&ci, None) }.map_err(|e| {
             crate::warn!("native images: vkCreateImage {:?} {}x{} lv{} x{}: {e}", p.format, p.width, p.height, p.levels, p.layers);
@@ -2217,6 +2248,7 @@ impl NativeImages {
                 metadata: p.start_hole.is_some(),
                 touched: self.frame_no,
                 native_made: false,
+                cube_ok,
                 created_holes,
                 prior_shape_wrote: false,
                 stale: false,
@@ -2383,6 +2415,11 @@ impl NativeImages {
     fn view_in(e: &mut Entry, key: ViewKey) -> Result<vk::ImageView, &'static str> {
         if let Some(&v) = e.views.get(&key) {
             return Ok(v);
+        }
+        // Vulkan spec, VkImageViewCreateInfo valid usage: a `CUBE` or `CUBE_ARRAY` view needs an image created with
+        // `VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT`.
+        if matches!(vk::ImageViewType::from_raw(key.ty), vk::ImageViewType::CUBE | vk::ImageViewType::CUBE_ARRAY) && !e.cube_ok {
+            return Err(name::IMAGE_CUBE_UNSUPPORTED);
         }
         let comps = vk::ComponentMapping { r: vk::ComponentSwizzle::from_raw(key.comps[0]), g: vk::ComponentSwizzle::from_raw(key.comps[1]), b: vk::ComponentSwizzle::from_raw(key.comps[2]), a: vk::ComponentSwizzle::from_raw(key.comps[3]) };
         let mut usage = vk::ImageViewUsageCreateInfo::default().usage(match key.purpose {
@@ -2977,7 +3014,7 @@ impl NativeImages {
         match metaclear::dcc_code(f.word) {
             Ok(metaclear::DccCode::C0000) => {
                 self.meta.take(lo, hi);
-                let value = metaclear::dcc_clear(metaclear::DccCode::C0000, s.format, 0, [0; 2]).ok()?;
+                let value = metaclear::dcc_clear(metaclear::DccCode::C0000, s.format, 0, None).ok()?;
                 self.fill_line(format!("{head} cleared to zero"));
                 Some(value)
             }
@@ -3207,7 +3244,7 @@ impl ImageStore for NativeImages {
         std::mem::take(&mut self.stand.notes)
     }
 
-    fn sampler_compare(&mut self, ssharp: &[u32; 4]) -> Result<vk::Sampler, &'static str> {
+    fn sampler_compare_stand_in(&mut self, ssharp: &[u32; 4]) -> Result<vk::Sampler, &'static str> {
         if !self.stand.on {
             return Err("sampler_unresolved");
         }
@@ -3544,17 +3581,21 @@ impl ImageStore for NativeImages {
             }
         }
         // The rows of an image parked this frame are of this frame too.
-        for p in self.parked.values_mut().flatten() {
-            if !p.rows.recorded.is_empty() {
-                p.e.native_made = true;
-                p.e.incomplete |= f.prev_incomplete;
-            }
-            p.rows = Rows::default();
-            // The next frame's save says what the memory holds at its start; the image's own first touch checks it against that.
-            p.shadowed = false;
-            match p.e.range {
-                Some((start, len)) => p.e.stale |= meets_block(&f.changed, start, len),
-                None => p.e.stale = true,
+        for (base, list) in self.parked.iter_mut() {
+            for p in list.iter_mut() {
+                if !p.rows.recorded.is_empty() {
+                    p.e.native_made = true;
+                    if carried_incomplete(&f.prev, *base, p.e.range, p.e.stencil, !p.rows.refused.is_empty()) {
+                        p.e.incomplete = true;
+                    }
+                }
+                p.rows = Rows::default();
+                // The next frame's save says what the memory holds at its start; the image's own first touch checks it against that.
+                p.shadowed = false;
+                match p.e.range {
+                    Some((start, len)) => p.e.stale |= meets_block(&f.changed, start, len),
+                    None => p.e.stale = true,
+                }
             }
         }
         // `written()` and the final copy mean the frame's own writes: the record starts empty.

@@ -760,7 +760,7 @@ pub trait ImageStore {
         Err("image_unresolved")
     }
     /// `--run-all`: the sampler of a compare binding (a depth-compare sample), from the S# words. The default refuses.
-    fn sampler_compare(&mut self, ssharp: &[u32; 4]) -> Result<vk::Sampler, &'static str> {
+    fn sampler_compare_stand_in(&mut self, ssharp: &[u32; 4]) -> Result<vk::Sampler, &'static str> {
         let _ = ssharp;
         Err("sampler_unresolved")
     }

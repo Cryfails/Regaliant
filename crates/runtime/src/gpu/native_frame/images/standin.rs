@@ -232,15 +232,18 @@ impl NativeImages {
                 height: t.height,
                 levels: s.levels,
                 layers: s.layers,
+                sw_mode: t.sw_mode,
                 cube: key.cube,
                 volume: key.volume,
                 depth: s.depth,
                 made: Made::Texture,
                 layout: s.layout.clone(),
+                slice_extent: slice_extent(&s.layout, &s.desc),
                 start_hole: None,
                 stencil_hole: false,
                 view: None,
                 dcc_saved: false,
+                dcc_clear: None,
             };
             let (entry, _, names) = self.build(io, &plan, false)?;
             for n in names {
@@ -278,6 +281,7 @@ impl NativeImages {
             comps: [s.swizzle.r.as_raw(), s.swizzle.g.as_raw(), s.swizzle.b.as_raw(), s.swizzle.a.as_raw()],
             levels: (s.base_level, s.view_levels),
             layers: (s.base_layer, s.view_layers),
+            min_lod: 0,
             purpose: Purpose::Sampled,
         };
         let view = Self::view_in(&mut sd.entry, vk_key)?;

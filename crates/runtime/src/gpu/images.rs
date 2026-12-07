@@ -9696,20 +9696,21 @@ impl Images {
     /// level-major then layer; a 3D image is one region of `depth` slices per level). `tb`: bytes a texel of that aspect.
     #[allow(clippy::too_many_arguments)]
     fn read_aspect_all(&mut self, image: vk::Image, aspect: vk::ImageAspectFlags, width: u32, height: u32, levels: u32, layers: u32, depth: u32, tb: u64) -> Result<Vec<u8>, String> {
-        use super::native_frame::savefmt::level_extent;
-        let size: u64 = (0..levels).map(|l| level_extent(width, height, l)).map(|(w, h)| w as u64 * h as u64 * tb * layers as u64 * depth as u64).sum();
+        use super::native_frame::savefmt::level_extent3 as level_extent;
+        // (A 3D image's slice count halves with each level, as its width and height do: Vulkan spec, "Image Miplevel Sizing".)
+        let size: u64 = (0..levels).map(|l| level_extent(width, height, l, depth)).map(|(w, h, d)| w as u64 * h as u64 * d as u64 * tb * layers as u64).sum();
         let mut regions = Vec::with_capacity(levels as usize * layers as usize);
         let mut at = 0u64;
         for level in 0..levels {
-            let (w, h) = level_extent(width, height, level);
+            let (w, h, d) = level_extent(width, height, level, depth);
             for layer in 0..layers {
                 regions.push(
                     vk::BufferImageCopy::default()
                         .buffer_offset(at)
                         .image_subresource(vk::ImageSubresourceLayers { aspect_mask: aspect, mip_level: level, base_array_layer: layer, layer_count: 1 })
-                        .image_extent(vk::Extent3D { width: w, height: h, depth }),
+                        .image_extent(vk::Extent3D { width: w, height: h, depth: d }),
                 );
-                at += w as u64 * h as u64 * depth as u64 * tb;
+                at += w as u64 * h as u64 * d as u64 * tb;
             }
         }
         let c = ctx();
@@ -9749,7 +9750,7 @@ impl Images {
             let Some(image) = self.map.get(&k).map(|i| i.image) else { continue };
             let (layers, depth) = if k.ty3d { (1, k.layers) } else { (k.layers, 1) };
             let tex = |base: u64, vkformat: i32, data: Vec<u8>| SavedTexels { base, vkformat, width: k.width, height: k.height, layers, depth, levels: k.levels, data };
-            let texels = |tb: u64| (0..k.levels).map(|l| super::native_frame::savefmt::level_extent(k.width, k.height, l)).map(|(w, h)| w as u64 * h as u64).sum::<u64>() * layers as u64 * depth as u64 * tb;
+            let texels = |tb: u64| (0..k.levels).map(|l| super::native_frame::savefmt::level_extent3(k.width, k.height, l, depth)).map(|(w, h, d)| w as u64 * h as u64 * d as u64).sum::<u64>() * layers as u64 * tb;
             if is_depth(k.format) {
                 let (plane_fmt, tb) = match k.format {
                     vk::Format::D32_SFLOAT | vk::Format::D32_SFLOAT_S8_UINT => (vk::Format::R32_SFLOAT, 4u64),
@@ -9789,10 +9790,7 @@ impl Images {
                 refused.push(("gpu_image_format_not_read_back", k.base, format!("{:?} is not read back", k.format)));
                 continue;
             }
-            if k.ty3d && k.levels != 1 {
-                refused.push(("texture_3d_mips_unmodeled", k.base, format!("a 3D image of {} levels is not read back", k.levels)));
-                continue;
-            }
+            // (A 3D image of several levels is read level by level, each level's slices halved; no cap: a save records the whole image.)
             let need = texels(tb);
             if need == 0 || need > room {
                 refused.push(("gpu_image_over_cap", k.base, format!("{need} bytes, {room} left")));

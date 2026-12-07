@@ -65,6 +65,12 @@ pub trait GuestMem: Send + Sync {
     fn span_end(&self, a: u64) -> Option<u64>;
     /// The end of the mapping holding `a`: the cap for pointers no descriptor sizes.
     fn vma_end(&self, a: u64) -> Option<u64>;
+    /// Whether every byte of [a, a + len) lies inside one partially-resident-texture aperture the title set
+    /// (`sceKernelSetPrtAperture`): unmapped pages there are non-resident, and a GPU read of one returns zero instead of
+    /// faulting (the call's contract). No aperture: false.
+    fn prt(&self, _a: u64, _len: u64) -> bool {
+        false
+    }
 }
 
 pub struct LiveMem;
@@ -87,6 +93,10 @@ impl GuestMem for LiveMem {
     }
     fn vma_end(&self, a: u64) -> Option<u64> {
         crate::mem::vma_bounds(a).map(|(_, e)| e)
+    }
+    fn prt(&self, a: u64, len: u64) -> bool {
+        let end = a.saturating_add(len);
+        crate::hle::kernel::ps5::PRT_APERTURES.lock().iter().any(|&(b, n)| n != 0 && b <= a && end <= b.saturating_add(n))
     }
 }
 
@@ -736,6 +746,8 @@ pub struct Touch {
     gpu_tex_seen: HashSet<crate::gpu::desc::Tsharp>,
     /// The image a target's metadata address (DCC, HTILE) belongs to: (metadata address, the image's base).
     pub meta_base: Vec<(u64, u64)>,
+    /// Spans of texture memory not mapped that lie inside a PRT aperture (`Collector::texture`): non-resident, read as zero.
+    pub nonresident: Vec<(u64, u64)>,
 }
 
 impl Touch {
@@ -772,6 +784,38 @@ impl Touch {
             }
         }
         None
+    }
+
+    /// Adds every mapped part of [start, start + len) and returns the unmapped spans (page granular: the memory map's own unit),
+    /// in address order. `range_open` stops at the first gap; a texture's gap is one span of its memory and what follows it is
+    /// the texture's too.
+    pub fn range_gaps(&mut self, mem: &dyn GuestMem, start: u64, len: u64, origin: u32) -> Vec<(u64, u64)> {
+        let mut gaps: Vec<(u64, u64)> = Vec::new();
+        if len == 0 || start == 0 {
+            return gaps;
+        }
+        let end = start.saturating_add(len);
+        let mut a = start;
+        while a < end {
+            match mem.span_end(a) {
+                Some(e) if e > a => {
+                    let to = e.min(end);
+                    self.ranges.push((a, to, origin));
+                    self.range_subs.push(self.cur_sub);
+                    a = to;
+                }
+                _ => {
+                    // Unmapped: on to the next page that is mapped (the map's unit is the page).
+                    let from = a;
+                    a = (a / PAGE + 1) * PAGE;
+                    while a < end && !mem.span_end(a).is_some_and(|e| e > a) {
+                        a += PAGE;
+                    }
+                    gaps.push((from, a.min(end)));
+                }
+            }
+        }
+        gaps
     }
 
     /// Joins the ranges added since entry `from` that touch the one before them (same origin and submission).
@@ -918,7 +962,8 @@ impl Collector {
             let n0 = t.ranges.len();
             let mut in_gap = false;
             for l in 0..layers as u64 {
-                match t.range_open(&*self.mem, tex.base + l * slice + lo, hi - lo, origin::TEXTURE) {
+                let gaps = t.range_gaps(&*self.mem, tex.base + l * slice + lo, hi - lo, origin::TEXTURE);
+                match self.unresolved(t, &gaps) {
                     Some(a) if !in_gap => {
                         in_gap = true;
                         t.hole("texture_unmapped", a);
@@ -931,9 +976,31 @@ impl Collector {
             return;
         }
         match crate::gpu::images::guest_size(tex).filter(|&n| n > 0) {
-            Some(n) => t.range(&*self.mem, tex.base, n, origin::TEXTURE, "texture_unmapped"),
+            Some(n) => {
+                let gaps = t.range_gaps(&*self.mem, tex.base, n, origin::TEXTURE);
+                if let Some(a) = self.unresolved(t, &gaps) {
+                    t.hole("texture_unmapped", a);
+                }
+            }
             None => t.hole("texture_size_unknown", tex.base),
         }
+    }
+
+    /// The unmapped spans of a texture: those inside a PRT aperture are non-resident pages, whose reads return zero (the
+    /// title's `sceKernelSetPrtAperture`; RDNA 2 ISA, sampler word `blend_zero_prt`: "For PRT fetches, zero out texel if not
+    /// resident"; the same as a Vulkan sparse image's non-resident reads, `residencyNonResidentStrict`). They are recorded as
+    /// such (`Touch::nonresident`) and are no hole. Returns the first byte of the first span outside every aperture: that is
+    /// `texture_unmapped` (what the GPU returns there is not known).
+    fn unresolved(&self, t: &mut Touch, gaps: &[(u64, u64)]) -> Option<u64> {
+        let mut first = None;
+        for &(lo, hi) in gaps {
+            if self.mem.prt(lo, hi - lo) {
+                t.nonresident.push((lo, hi));
+            } else if first.is_none() {
+                first = Some(lo);
+            }
+        }
+        first
     }
 
     /// A prepared stage: its code, the guest ranges its resolution read, its resources.
@@ -1138,6 +1205,8 @@ pub struct Analysis {
     pub gpu_textures: Vec<crate::gpu::desc::Tsharp>,
     /// The image base each target metadata address belongs to (`Touch::meta_base`).
     pub meta_bases: Vec<(u64, u64)>,
+    /// Texture memory that was not mapped and lies in a PRT aperture (`Touch::nonresident`): written as `nonres.<i>.<k>` lines.
+    pub nonresident: Vec<(u64, u64)>,
     start: Arc<StartView>,
 }
 
@@ -1304,7 +1373,7 @@ pub fn analyse(input: &FrameInput, mem: Arc<dyn GuestMem>, gpu_image: Arc<dyn Fn
         }
     }
     let bytes = std::mem::take(&mut *sink.0.lock());
-    Analysis { trace: bytes, blocks, holes, display, draws: t.draws, dispatches: t.dispatches, packets, start_regs: input.regs.clone(), end_regs, read_ranges, cpuv, gpu_textures: std::mem::take(&mut t.gpu_tex), meta_bases: std::mem::take(&mut t.meta_base), start }
+    Analysis { trace: bytes, blocks, holes, display, draws: t.draws, dispatches: t.dispatches, packets, start_regs: input.regs.clone(), end_regs, read_ranges, cpuv, gpu_textures: std::mem::take(&mut t.gpu_tex), meta_bases: std::mem::take(&mut t.meta_base), nonresident: std::mem::take(&mut t.nonresident), start }
 }
 
 /// What each page the CPU wrote is saved as: the content its first read saw (`CpuIndex`), and the holes that remain.
@@ -1574,7 +1643,7 @@ pub fn write_frame(dir: &Path, i: usize, store: &mut BlockStore, a: &Analysis, m
 pub fn frame_meta(a: &Analysis, flip: u64, extra_holes: &[(String, u64)]) -> FrameMeta {
     let mut holes = a.holes.clone();
     holes.extend_from_slice(extra_holes);
-    FrameMeta { flip, display: a.display.map(|d| (d.width, d.height, d.pixel_format, d.address)), holes, gpu: Vec::new(), cpuw: None, cpuv: (!a.cpuv.is_empty()).then_some(a.cpuv.len() as u64), gimg: None }
+    FrameMeta { flip, display: a.display.map(|d| (d.width, d.height, d.pixel_format, d.address)), holes, gpu: Vec::new(), cpuw: None, cpuv: (!a.cpuv.is_empty()).then_some(a.cpuv.len() as u64), nonres: a.nonresident.clone(), gimg: None }
 }
 
 /// The pages the CPU wrote during a frame (armed saves only), sorted and distinct: every page of every submission

@@ -1185,8 +1185,9 @@ struct FrameStart {
 /// The registered resources at a hold: (handle, owner, owner name, address, size, kind, name).
 type Registered = (u32, u32, String, u64, u64, u32, String);
 
-/// A save's cap on the texels it reads back from GPU images at one hold.
-const GIMG_CAP: u64 = 4 << 30;
+/// A save's cap on the texels it reads back from GPU images at one hold: none. A save records the whole image (an engine that
+/// holds a surface holds all of it); the cost is disk, and the device read of each image's bytes at the hold.
+const GIMG_CAP: u64 = u64::MAX;
 
 /// The GPU images read back at a hold, and the images refused with the hole name each carries: (name, base, why).
 #[derive(Default)]
@@ -1198,7 +1199,7 @@ struct GimgRead {
 /// Reads back every GPU-written image of the old core's cache (the title is held and the queues are idle): the device memory a
 /// native engine would hold at this hold, colour images, depth planes and stencil planes (`Images::read_back_cached`). Once a
 /// frame, at its hold; the frame's names (`plan_gimg`) say which of them its save keeps. Cost: one read of each image's
-/// bytes, up to `GIMG_CAP`, while the title is held; nothing in the frame path.
+/// bytes, while the title is held; nothing in the frame path.
 fn read_gpu_images() -> GimgRead {
     let t0 = Instant::now();
     let (images, refused) = crate::gpu::images::with(|im| im.read_back_cached(GIMG_CAP));
@@ -1492,6 +1493,14 @@ fn drive_save(mut target: Option<(std::path::PathBuf, super::native_frame::savef
     let mut first_read: Option<Vec<super::native_frame::savefmt::SavedTexels>> = None;
     let mut first_bases: Vec<(u64, i32)> = Vec::new();
     let mut named_bases: std::collections::BTreeSet<u64> = std::collections::BTreeSet::new();
+    // Where each image stored so far lies (`savefmt::gimg_identity`: base, format, size, levels and the bytes' fnv): the frame whose
+    // file holds it and the offset (`u64::MAX` for the first frame's file, written last). A frame stores an image only when no
+    // frame stored these bytes before it, so a save stays small: the frame's record then says where they are (`GimgRec::from`).
+    let mut stored: std::collections::HashMap<savefmt::GimgIdentity, (u32, u64)> = std::collections::HashMap::new();
+    // The identities of the first frame's images that a later frame refers to (its file must hold them), and the first frame's
+    // images' identities in read order.
+    let mut needed0: std::collections::HashSet<savefmt::GimgIdentity> = std::collections::HashSet::new();
+    let mut first_ids: Vec<savefmt::GimgIdentity> = Vec::new();
     // Step 0 is the lead frame; step k + 1 is saved frame k.
     for step in 0..=frames as usize {
         let lead = step == 0;
@@ -1561,14 +1570,41 @@ fn drive_save(mut target: Option<(std::path::PathBuf, super::native_frame::savef
                         Err(e) => crate::warn!("save: resources.txt not written: {e}"),
                     }
                 }
+                // (Frame 0's file is written at the end of the run, with the images every frame names: `first_read`. Its images are
+                // identified now, for the frames that find the same bytes at their own hold.)
+                if step == 1 {
+                    first_ids = gimg.images.iter().map(savefmt::gimg_identity).collect();
+                    for id in &first_ids {
+                        stored.entry(*id).or_insert((0, u64::MAX));
+                    }
+                }
                 let kept: Vec<_> = plan.keep.iter().map(|&k| gimg.images[k].clone()).collect();
-                // (Frame 0's file is written at the end of the run, with the images every frame names: `first_read`.)
                 let gimg_meta = if kept.is_empty() || step == 1 {
                     None
                 } else {
-                    match savefmt::write_gimg(dir, i, &kept) {
+                    let ids: Vec<savefmt::GimgIdentity> = plan.keep.iter().map(|&k| savefmt::gimg_identity(&gimg.images[k])).collect();
+                    let refs: Vec<Option<(u32, u64)>> = ids.iter().map(|id| stored.get(id).copied()).collect();
+                    for (id, r) in ids.iter().zip(&refs) {
+                        if matches!(r, Some((0, _))) {
+                            needed0.insert(*id);
+                        }
+                    }
+                    match savefmt::write_gimg_with(dir, i, &kept, &refs) {
                         Ok(m) => {
-                            crate::info!("save: frame {i}: {} of {} gpu images kept ({:.1} MiB), {} names covered, {} holes remain, {} refused", kept.len(), gimg.images.len(), m.bytes as f64 / (1 << 20) as f64, plan.gpu.len(), plan.holes.len(), plan.extra.len());
+                            for r in m.recs.iter().filter(|r| r.from.is_none()) {
+                                stored.insert(r.identity(), (i as u32, r.offset));
+                            }
+                            let shared = m.recs.iter().filter(|r| r.from.is_some()).count();
+                            crate::info!(
+                                "save: frame {i}: {} of {} gpu images kept ({} stored here, {:.1} MiB; {shared} the same bytes as an earlier frame's), {} names covered, {} holes remain, {} refused",
+                                kept.len(),
+                                gimg.images.len(),
+                                kept.len() - shared,
+                                m.bytes as f64 / (1 << 20) as f64,
+                                plan.gpu.len(),
+                                plan.holes.len(),
+                                plan.extra.len()
+                            );
                             Some(m)
                         }
                         Err(e) => {
@@ -1653,11 +1689,20 @@ fn drive_save(mut target: Option<(std::path::PathBuf, super::native_frame::savef
     // Frame 0's texels, now that every frame's names are known: the images the device held at the session's start that any frame
     // names (a base a later frame names that frame 0 did not is read by the replay from this file at the session's start).
     if let (Some(imgs), Some((dir, _))) = (first_read, &target) {
-        let keep: Vec<_> = imgs.into_iter().filter(|t| named_bases.contains(&t.base)).collect();
+        // (Also the images a later frame refers to: they are the same bytes, and the frame's name for them is the frame's own.)
+        let keep: Vec<_> = imgs.into_iter().zip(first_ids.iter()).filter(|(t, id)| named_bases.contains(&t.base) || needed0.contains(*id)).map(|(t, _)| t).collect();
         if !keep.is_empty() && !meta.frames.is_empty() {
             match savefmt::write_gimg(dir, 0, &keep) {
                 Ok(m) => {
                     crate::info!("save: gimg-0.bin: {} gpu images ({:.1} MiB) named by any frame", keep.len(), m.bytes as f64 / (1 << 20) as f64);
+                    // The later frames' references to this file get their offsets now.
+                    for (j, fm) in meta.frames.iter_mut().enumerate().skip(1) {
+                        if let Some(g) = fm.gimg.as_mut() {
+                            if let Err(e) = savefmt::resolve_refs(g, &m, 0) {
+                                crate::warn!("save: frame {j}: {e}");
+                            }
+                        }
+                    }
                     meta.frames[0].gimg = Some(m);
                     if let Err(e) = meta.write(dir) {
                         crate::warn!("save: meta.txt not written: {e}");

@@ -252,6 +252,12 @@ pub trait Arena {
     /// The range's bytes as the CPU walk sees them: the frame-start contents with the CP writes walked so far.
     /// Not what shaders wrote (that is [`Recorder::read_back`]). For descriptors, program words and detile input.
     fn read(&self, r: GuestRange, out: &mut [u8]) -> Result<(), &'static str>;
+    /// [`Arena::read`] for the bytes of a texture: the parts of `r` the save names non-resident (memory not mapped inside a
+    /// partially-resident-texture aperture, `nonres.<i>.<k>`: a GPU read of it returns zero) read as zero. The default is
+    /// `read` (an arena that has none).
+    fn read_texture(&self, r: GuestRange, out: &mut [u8]) -> Result<(), &'static str> {
+        self.read(r, out)
+    }
     /// `--run-all` only (a test-only stand-in, named in the taint record): [`Arena::read`] where a range device work wrote
     /// reads as the CPU view holds it (the frame-start bytes and the CP writes walked so far) instead of being refused
     /// (`desc_block_gpu_written`). The strict path and the live engine never call it.

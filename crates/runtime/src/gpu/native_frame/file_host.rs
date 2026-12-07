@@ -82,6 +82,9 @@ pub struct Meta {
     /// Per frame: the GPU image texels `gimg-<i>.bin` holds (`frame.<i>.gimg=...` and its `gimg.<i>.<k>` lines); `None`: the
     /// save has no such file for the frame.
     pub gimg: Vec<Option<super::savefmt::GimgMeta>>,
+    /// Per frame: the spans of texture memory that were not mapped and lie in a PRT aperture (`nonres.<i>.<k>=<start hex> <end hex>`):
+    /// non-resident pages, which a GPU read returns zero for.
+    pub nonres: Vec<Vec<(u64, u64)>>,
 }
 
 fn parse_num(s: &str) -> Option<u64> {
@@ -119,6 +122,7 @@ impl Meta {
         let mut holes = Vec::new();
         let mut cpuv = Vec::new();
         let mut gimg = Vec::new();
+        let mut nonres = Vec::new();
         for i in 0..frames {
             let f = get(&format!("frame.{i}.flip"))?;
             flip.push(parse_num(f).ok_or_else(|| format!("meta.txt: frame.{i}.flip={f:?} is not a number"))?);
@@ -173,8 +177,20 @@ impl Meta {
             }
             gimg.push(g);
             holes.push(hs);
+            let mut spans = Vec::new();
+            for k in 0.. {
+                let Some(v) = kv.get(format!("nonres.{i}.{k}").as_str()) else { break };
+                let bad = || format!("meta.txt: nonres.{i}.{k}={v:?} is not <start hex> <end hex>");
+                let (lo, hi) = v.split_once(' ').ok_or_else(bad)?;
+                let (lo, hi) = (parse_hex(lo).ok_or_else(bad)?, parse_hex(hi).ok_or_else(bad)?);
+                if lo >= hi {
+                    return Err(bad());
+                }
+                spans.push((lo, hi));
+            }
+            nonres.push(spans);
         }
-        Ok(Meta { format: format.to_string(), screen: get("screen")?.to_string(), exe: get("exe")?.to_string(), frames, flip, display, holes, cpuv, gimg })
+        Ok(Meta { format: format.to_string(), screen: get("screen")?.to_string(), exe: get("exe")?.to_string(), frames, flip, display, holes, cpuv, gimg, nonres })
     }
 }
 
@@ -960,7 +976,7 @@ gpu.0.1=target_dcc 7000
         let synth = Meta::parse(&with).unwrap();
         assert_eq!(synth.holes[0], vec![("gpu_image_contents".to_string(), 0x4_0010_0000)]);
         // The lines the save tool writes read back: `render` of a frame with covered names, `parse` of it.
-        let f = crate::gpu::native_frame::savefmt::FrameMeta { flip: 7, display: None, holes: vec![("cpu_rewrote_between_reads".into(), 0x2000)], gpu: vec![("target_depth".into(), 0x3000), ("target_dcc".into(), 0x4000)], cpuw: None, cpuv: None, gimg: None };
+        let f = crate::gpu::native_frame::savefmt::FrameMeta { flip: 7, display: None, holes: vec![("cpu_rewrote_between_reads".into(), 0x2000)], gpu: vec![("target_depth".into(), 0x3000), ("target_dcc".into(), 0x4000)], cpuw: None, cpuv: None, nonres: vec![], gimg: None };
         let text = crate::gpu::native_frame::savefmt::Meta { screen: "t".into(), exe: "x.exe".into(), frames: vec![f] }.render();
         let back = Meta::parse(&text).unwrap();
         assert_eq!(back.holes[0], vec![("cpu_rewrote_between_reads".to_string(), 0x2000), ("target_depth".to_string(), 0x3000), ("target_dcc".to_string(), 0x4000)]);

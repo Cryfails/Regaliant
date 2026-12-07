@@ -770,6 +770,8 @@ pub struct GpuArena {
     /// frame space and the frame's own load).
     vers: Arc<PageVersions>,
     save_holes: Vec<(String, u64)>,
+    /// The frame's non-resident texture memory (`Meta::nonres`), sorted: not mapped, inside a PRT aperture; read as zero.
+    nonres: Vec<(u64, u64)>,
     /// The current frame's page versions (`cpuv-<i>.bin`), empty when the save has none.
     cpu_vers: Arc<Vec<CpuVer>>,
     /// The version (`cpu_vers` index) each page holds on the device after a replay swap (`cpu_page`); a page absent holds the
@@ -861,6 +863,7 @@ impl GpuArena {
             host: host.clone(),
             vers: host.versions(),
             save_holes: Vec::new(),
+            nonres: Vec::new(),
             cpu_vers: Arc::new(Vec::new()),
             cpu_dev: Default::default(),
             gpu_images: HashMap::new(),
@@ -936,6 +939,8 @@ impl GpuArena {
         self.table = Arc::new(LiveTable::new(self.runs_table.clone(), live));
         self.prev_list = Some(list);
         self.save_holes = save.meta.holes[frame].clone();
+        self.nonres = save.meta.nonres.get(frame).cloned().unwrap_or_default();
+        self.nonres.sort_unstable();
         self.cpu_vers = Arc::new(save.cpu_versions(frame)?.unwrap_or_default());
         // What wrote guest memory since the session started, besides the commands the image store records (`GpuCarry::memory`):
         // the frame before's device writes (`dirty`, which holds a write of unknown extent as the whole arena), the blocks whose
@@ -1136,6 +1141,27 @@ impl Arena for GpuArena {
             return Err(refusal::DESC_GPU_WRITTEN_LOAD);
         }
         self.host.read_bytes(r.base, out);
+        Ok(())
+    }
+
+    fn read_texture(&self, r: GuestRange, out: &mut [u8]) -> Result<(), &'static str> {
+        if out.len() as u64 != r.len {
+            return Err("arena_read_length");
+        }
+        let end = r.base.saturating_add(r.len);
+        let first = self.nonres.partition_point(|s| s.1 <= r.base);
+        let mut at = r.base;
+        for &(lo, hi) in self.nonres[first..].iter().take_while(|s| s.0 < end) {
+            let (lo, hi) = (lo.max(r.base), hi.min(end));
+            if at < lo {
+                self.read(GuestRange { base: at, len: lo - at }, &mut out[(at - r.base) as usize..(lo - r.base) as usize])?;
+            }
+            out[(lo - r.base) as usize..(hi - r.base) as usize].fill(0);
+            at = hi;
+        }
+        if at < end {
+            self.read(GuestRange { base: at, len: end - at }, &mut out[(at - r.base) as usize..])?;
+        }
         Ok(())
     }
 

@@ -5939,6 +5939,26 @@ mod tests {
         assert!(class_agnostic_images(&code, &plan).is_empty());
         assert!(mimg_facts(&code, &plan)[&0].filtered);
         assert!(make("image_sample", NumClass::Any).is_err());
+        // In the bindless form the same image is one variable per class, each on the class's own array binding.
+        let (code, plan) = program("image_load");
+        let mut spec = cs_spec([64, 1, 1]);
+        spec.user_sgprs = 16;
+        spec.bindless = true;
+        spec.resources = plan
+            .resources
+            .iter()
+            .map(|r| match r.kind {
+                ResKind::Image => ResSpec::Image { dim: ImageDim::D2, class: NumClass::Any, depth: false },
+                ResKind::Sampler => ResSpec::Sampler,
+                _ => ResSpec::Buffer { format: 0, dst_sel: 0 },
+            })
+            .collect();
+        let bl = translate(&code, &plan, &spec).unwrap();
+        let mut want: Vec<u32> = [NumClass::Float, NumClass::Sint, NumClass::Uint].iter().map(|c| bindless_sampled_binding(bindless_dim(ImageDim::D2), *c)).collect();
+        let mut got: Vec<u32> = bl.bindings.iter().filter(|b| matches!(b.kind, BindingKind::Image(_))).map(|b| b.binding).collect();
+        want.sort();
+        got.sort();
+        assert_eq!(got, want);
         // Its spec survives the words form.
         let mut s = cs_spec([64, 1, 1]);
         s.resources = vec![ResSpec::Image { dim: ImageDim::Cube, class: NumClass::Any, depth: false }];

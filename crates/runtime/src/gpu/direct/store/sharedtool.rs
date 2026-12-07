@@ -207,12 +207,10 @@ fn graphics_keys(shared: &SharedRoot, input: &Path) -> Result<(Tally, BTreeMap<u
         };
         // The one form: the layout and the modules are those of the one-form specs, not of the spec the capture was made under.
         let mut canon = canon;
-        if crate::gpu::native_frame::stagedecode::one_form() {
-            if let Err(reason) = super::wholeset::relayout(&mut canon, crate::gpu::native_frame::stagedecode::push_fits) {
-                eprintln!("A7 PROGRAM_REFUSED prog={captured:016x} reason={reason}");
-                tally.refuse(reason);
-                continue;
-            }
+        if let Err(reason) = super::wholeset::relayout(&mut canon, crate::gpu::native_frame::stagedecode::push_fits) {
+            eprintln!("A7 PROGRAM_REFUSED prog={captured:016x} reason={reason}");
+            tally.refuse(reason);
+            continue;
         }
         let key = match SharedKey::of(&canon) {
             Ok(key) => key.0,
@@ -312,6 +310,29 @@ fn compute_entries(
         }
     }
     Ok(())
+}
+
+/// One lowered compute program published into the shared root under its own id (a content id): written into a stage folder,
+/// its driver binary made and proved, then committed like a graphics entry. `Already` when the root has it.
+pub(super) fn publish_compute(
+    c: &runtime_vk::Ctx, d: &Device, shared: &SharedRoot, k: u64, lowered: &super::compute::Lowered,
+) -> Result<Added, String> {
+    use super::computevk;
+    if shared.has_entry(k) {
+        return Ok(Added::Already);
+    }
+    let stage = shared.new_stage(k)?;
+    let folder = Folder { dir: stage.clone(), identity: shared.identity().to_owned() };
+    let built = lowered.program.encode()
+        .and_then(|record| atomic_write(&stage.join(format!("{k:016x}.a7cp")), &record).map_err(|e| e.to_string()))
+        .and_then(|()| computevk::make_binary(c, d, &folder, lowered).map(|_| ()).map_err(|r| format!("{} {}", r.name, r.detail)));
+    match built {
+        Ok(()) => shared::publish_entry(shared, k, &stage, Kind::Compute),
+        Err(why) => {
+            let _ = fs::remove_dir_all(&stage);
+            Err(why)
+        }
+    }
 }
 
 /// `--native-objects lax <lax-input> <new-lax-root> <save-name>` (test side only; `lax.rs`): the lax capture's compute shapes

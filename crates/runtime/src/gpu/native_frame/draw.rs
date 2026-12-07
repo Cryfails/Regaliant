@@ -147,6 +147,9 @@ pub mod refusal {
     pub const ATTACHMENT_LOCATIONS_UNAVAILABLE: &str = "attachment_locations_unavailable";
     /// The untyped colour outputs and the typed ones take more Locations than the device has fragment output attachments.
     pub const MRT_UNTYPED_OVER_LOCATIONS: &str = "mrt_untyped_over_locations";
+    /// An untyped colour output whose class the program's own code fixes (float, signed, unsigned, or signed and unsigned) bound to
+    /// a target of another class (the same name as the store's class check, `store_client::mrt::Refusal::ClassMismatch`).
+    pub const MRT_CLASS_MISMATCH: &str = "mrt_class_mismatch";
     /// A depth comparison sampler on an image whose format has no depth-comparison feature (a colour format).
     pub const COMPARE_ON_COLOR_FORMAT: &str = "compare_on_color_format";
     pub const MULTI_STRIDE: &str = "multi_stride";
@@ -271,10 +274,12 @@ pub struct StageIo {
     /// A vertex stage translated with `Spec::clip_planes`: the dword of `sgpr_data` that holds the clip control
     /// (`rdna::translate::clip_info_offset`), which the draw writes from PA_CL_CLIP_CNTL (`drawstate::clip_plane_bits`).
     pub clip_info: Option<usize>,
-    /// A pixel stage with colour slots that name no type (`MRT_SPLIT`, exported): the slots (bit each), the first output Location
-    /// of every slot (`rdna::translate::mrt_locations`) and how many Locations the stage's colour outputs take. The draw maps
-    /// each such slot's attachment to the Location of its target's class.
+    /// A pixel stage with colour slots that write more than one output class (`rdna::translate::mrt_multi`, exported): the slots
+    /// (bit each), the output classes each writes (a bit per class: 0 float, 1 sint, 2 uint; `mrt_slot_classes`), the first
+    /// output Location of every slot (`rdna::translate::mrt_locations`) and how many Locations the stage's colour outputs take.
+    /// The draw maps each such slot's attachment to the Location of its target's class, or refuses it (`mrt_class_mismatch`).
     pub mrt_split: u8,
+    pub mrt_classes: [u8; 8],
     pub mrt_at: [u32; 8],
     pub mrt_count: u32,
 }
@@ -323,7 +328,8 @@ impl StageIo {
             unbounded_store: rdna::analysis::unbounded_store(insts),
             class_agnostic: tr.class_agnostic(insts),
             clip_info: tr.spec.clip_planes.then(|| tr::clip_info_offset(&tr.plan) as usize),
-            mrt_split: (0..8u8).filter(|&n| tr.spec.mrt[n as usize].class == tr::MRT_SPLIT && tr.out.mrt_mask >> n & 1 != 0).fold(0, |m, n| m | 1 << n),
+            mrt_split: (0..8u8).filter(|&n| tr::mrt_multi(&tr.spec.mrt[n as usize]) && tr.out.mrt_mask >> n & 1 != 0).fold(0, |m, n| m | 1 << n),
+            mrt_classes: std::array::from_fn(|n| tr::mrt_slot_classes(&tr.spec.mrt[n]).iter().fold(0, |m, &c| m | 1 << c)),
             mrt_at: tr::mrt_locations(&tr.spec.mrt, tr.out.mrt_mask),
             mrt_count: tr::mrt_location_count(&tr.spec.mrt, tr.out.mrt_mask),
         }
@@ -419,27 +425,24 @@ pub(crate) fn compare_view_type(ty: u32) -> bool {
     matches!(ty, 9 | 11 | 13)
 }
 
-/// The first instance a direct draw passes: with the one form of the vertex stage (`stagedecode::one_form`) the stage reads its start
+/// The first instance a direct draw passes: the one form of the vertex stage (`stagedecode`): the stage reads its start
 /// instance from `gl_BaseInstance` (`Spec::base_instance_sgpr`), and the console's direct draw has it in the user word the
 /// stage's header names (the SGPR the stage would read), so that word is the first instance: the stage's SGPR then holds that
 /// word and its instance index (`InstanceIndex - BaseInstance`) counts from 0, as the plain form's did. Indirect draws take it
 /// from their records. Per draw: one read of a word of the stage's data.
 fn first_instance_of(issue: &Issue, pair: &StagePair) -> u32 {
     match (issue, pair.instance) {
-        (Issue::Auto(_) | Issue::Indexed { .. }, Instance::Slot(slot)) if super::stagedecode::one_form() => pair.vertex.sgpr_data.get(usize::from(slot)).copied().unwrap_or(0),
+        (Issue::Auto(_) | Issue::Indexed { .. }, Instance::Slot(slot)) => pair.vertex.sgpr_data.get(usize::from(slot)).copied().unwrap_or(0),
         _ => 0,
     }
 }
 
-/// Whether the depth comparison takes a colour view that has the format feature (the one form, `stagedecode::one_form`).
-fn one_form_compare() -> bool {
-    super::stagedecode::one_form()
-}
-
-/// The attachment-to-Location map of a pixel stage with split colour slots (`StageIo::mrt_split`): attachment `i` is read at the
-/// stage's Location for slot `i` (its target's class picks one of the split slot's three: float, sint, uint), or not at all
-/// (`u32::MAX`) for a slot with no target or one the program does not export. Vulkan (interfaces.adoc, Fragment Output Interface):
-/// a fragment output Location with no attachment mapped to it is discarded.
+/// The attachment-to-Location map of a pixel stage with multi-class colour slots (`StageIo::mrt_split`): attachment `i` is read at
+/// the stage's Location for slot `i` (its target's class picks the slot's output of that class among its float, sint and uint
+/// ones), or not at all (`u32::MAX`) for a slot with no target or one the program does not export. A target whose class the slot
+/// writes no output of is `mrt_class_mismatch`: Vulkan (interfaces.adoc, Fragment Output Interface) makes the values of an output
+/// whose type does not match its attachment's format poison, so it is never drawn. A fragment output Location with no attachment
+/// mapped to it is discarded. Per draw (when the stage or the targets change): one pass over at most 8 slots.
 fn attachment_locations(p: &StageIo, tgt: &Targets) -> Result<Vec<u32>, &'static str> {
     (0..tgt.color_count())
         .map(|slot| {
@@ -451,7 +454,11 @@ fn attachment_locations(p: &StageIo, tgt: &Targets) -> Result<Vec<u32>, &'static
                 return Ok(p.mrt_at[slot]);
             }
             let class = crate::gpu::native_pass::direct::store_client::split_class(target.format).map_err(|r| r.name())?;
-            Ok(p.mrt_at[slot] + class)
+            let classes = u32::from(p.mrt_classes[slot]);
+            if classes >> class & 1 == 0 {
+                return Err(refusal::MRT_CLASS_MISMATCH);
+            }
+            Ok(p.mrt_at[slot] + (classes & ((1 << class) - 1)).count_ones())
         })
         .collect()
 }
@@ -463,10 +470,10 @@ fn instance_slot_of(issue: &Issue, pair: &StagePair) -> Result<Option<u8>, &'sta
 /// [`instance_slot_of`] for a draw known to be indirect or not.
 fn instance_slot_for(indirect: bool, pair: &StagePair) -> Result<Option<u8>, &'static str> {
     if !indirect {
-        // The one form of the vertex stage (`stagedecode::one_form`) takes the start instance from its slot in every draw: a
+        // The one form of the vertex stage (`stagedecode`) takes the start instance from its slot in every draw: a
         // direct draw passes the slot's user word as its first instance (`first_instance_of`).
         return Ok(match pair.instance {
-            Instance::Slot(slot) if super::stagedecode::one_form() => Some(slot),
+            Instance::Slot(slot) => Some(slot),
             _ => None,
         });
     }
@@ -2868,12 +2875,8 @@ impl DrawLane {
                 if surface.aspect != vk::ImageAspectFlags::DEPTH {
                     // A colour view: Vulkan (textures.adoc, depth comparison) makes a Dref invalid only on a depth/stencil view without the
                     // depth aspect; a colour format that has SAMPLED_IMAGE_DEPTH_COMPARISON takes it, one that has not is the named hole.
-                    if one_form_compare() && cx.images.depth_compare_format(surface.format) {
-                        // taken
-                    } else if one_form_compare() {
+                    if !cx.images.depth_compare_format(surface.format) {
                         return Err(refusal::COMPARE_ON_COLOR_FORMAT);
-                    } else {
-                        return Err(refusal::COMPARE_SAMPLER_NOT_DEPTH);
                     }
                 } else if !cx.images.depth_compare_format(surface.format) {
                     return Err(refusal::COMPARE_SAMPLER_FORMAT);

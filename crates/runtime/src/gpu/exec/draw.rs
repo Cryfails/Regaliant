@@ -1919,11 +1919,11 @@ fn graphics_pipeline(key: &GfxKey, hkey: u64, vs: StageTr, ps: Option<StageTr>, 
         drop(g);
         super::super::vk::name_object(modules[0].1, &format!("vs {:#x}", vs.1));
         if let Some(mask) = key.rect_gs {
-            modules.push((vk::ShaderStageFlags::GEOMETRY, module(&rdna::translate::gs::rect_list_gs(vs.0.out.param_mask, mask))?));
+            modules.push((vk::ShaderStageFlags::GEOMETRY, module(&rdna::translate::gs::rect_list_gs(vs.0.out.param_mask, mask, false))?));
             super::super::vk::name_object(modules[modules.len() - 1].1, &format!("rect-list gs {mask:#x}"));
         } else if let Some((io, batch)) = bary_gs_of(key, vs, ps) {
             let p = ps.expect("a pixel stage");
-            modules.push((vk::ShaderStageFlags::GEOMETRY, module(&rdna::translate::gs::bary_gs(vs.0.out.param_mask, p.0.out.in_mask, io, batch))?));
+            modules.push((vk::ShaderStageFlags::GEOMETRY, module(&rdna::translate::gs::bary_gs(vs.0.out.param_mask, p.0.out.in_mask, io, batch, false))?));
             super::super::vk::name_object(modules[modules.len() - 1].1, &format!("barycentric gs for ps {:#x}", p.1));
         }
         if let Some(p) = ps {

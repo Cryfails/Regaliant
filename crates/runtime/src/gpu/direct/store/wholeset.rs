@@ -440,6 +440,10 @@ pub(super) struct Facts {
     pub formatted: BTreeSet<usize>,
     /// The slots (bit per MRT) the code exports a colour to.
     pub exports: u8,
+    /// The class of each exported colour slot from the code's own data flow (`rdna::translate::mrt_export_classes`).
+    pub classes: [Option<u8>; 8],
+    /// The slots the code leaves unknown (class `MRT_SPLIT`) and the opcode that made each so (the dry run's count).
+    pub causes: Vec<(usize, &'static str)>,
     pub plan_error: Option<String>,
 }
 
@@ -475,6 +479,9 @@ pub(super) fn facts_of(code: &[u32], user_sgprs: u16, user_base: u16) -> Facts {
             }
         }
     }
+    let mut causes = Vec::new();
+    f.classes = rdna::translate::mrt_export_classes_why(&insts, &mut |slot, name| causes.push((slot, name)));
+    f.causes = causes;
     f
 }
 
@@ -578,29 +585,25 @@ pub(super) fn mrt_unexported(export_formats: u32, exports: u8) -> Vec<usize> {
 /// a typed export format names its own class, the 32-bit ones (1, 2, 3, 9) take the choice, every other slot is 0.
 pub(super) type MrtClasses = [u8; 8];
 
-/// The classes of a pixel stage's render targets, as three uniform forms. The slots the code exports with a 32-bit format
-/// (1, 2, 3, 9) name no type: the type is the bound target's CB_COLORn_INFO.NUMBER_TYPE (`stagedecode::pixel_spec`, whose 4
-/// is uint and 5 sint), a value known at draw time only. Vulkan (chapters/interfaces.adoc, Fragment Output Interface):
-/// "If the type of an output does not match the type of the corresponding attachment's format, the resulting values are
-/// poison for those components", and an output with no attachment is discarded. The set holds each such stage in three
-/// forms, every untyped exported slot float (0), sint (1) or uint (2), instead of every combination of the slots (3 to the
-/// k); the draw picks the form its targets have, and targets of different classes are the named refusal
-/// `mrt_untyped_classes_mixed` (`stagedecode::uniform_class_stage`). Typed slots keep their own class and an untyped slot
-/// the code does not export is 0. A stage with no untyped exported slot has one form.
-pub(super) fn mrt_variants(export_formats: u32, exports: u8) -> Vec<MrtClasses> {
-    let _ = exports;
-    // One form: every untyped slot writes all three classes (`MRT_SPLIT`) and the draw maps its attachment to the Location of its
-    // target's class (`stagedecode::one_form_mrt_class`); a typed slot has the class its export format names.
-    vec![std::array::from_fn(|slot| crate::gpu::native_frame::stagedecode::one_form_mrt_class(((export_formats >> (4 * slot)) & 0xf) as u8))]
+/// The classes of a pixel stage's render targets in its one form. The slots the code exports with a 32-bit format (1, 2, 3, 9)
+/// name no type: the type is the bound target's CB_COLORn_INFO.NUMBER_TYPE, a value known at draw time only. Vulkan (chapters/
+/// interfaces.adoc, Fragment Output Interface): "If the type of an output does not match the type of the corresponding
+/// attachment's format, the resulting values are poison for those components", and an output with no attachment is discarded.
+/// The stage writes each such slot as the output types its own code gives it (`rdna::translate::mrt_export_classes`: one,
+/// two or three Locations) and the draw maps the attachment to the Location of its target's class, or refuses it as
+/// `mrt_class_mismatch`. A typed slot keeps its export format's class. One form per program.
+pub(super) fn mrt_variants(export_formats: u32, f: &Facts) -> Vec<MrtClasses> {
+    vec![std::array::from_fn(|slot| crate::gpu::native_frame::stagedecode::one_form_mrt_class(((export_formats >> (4 * slot)) & 0xf) as u8, f.classes[slot]))]
 }
 
 /// How many fragment output Locations a pixel stage's one form takes (`rdna::translate::mrt_location_count`): one per typed
-/// exported slot, three (float, sint, uint) per untyped one. More than the device's fragment outputs is the named refusal
-/// `mrt_untyped_over_locations` (the pair is not built; the draw names the same).
-pub(super) fn output_locations(export_formats: u32, exports: u8) -> u32 {
-    let class = mrt_variants(export_formats, exports)[0];
+/// exported slot and per float, signed or unsigned untyped one, two for a signed and unsigned one, three for one the code does
+/// not type. More than the device's fragment outputs is the named refusal `mrt_untyped_over_locations` (the pair is not built;
+/// the draw names the same).
+pub(super) fn output_locations(export_formats: u32, f: &Facts) -> u32 {
+    let class = mrt_variants(export_formats, f)[0];
     let mrt: [rdna::translate::MrtSpec; 8] = std::array::from_fn(|n| rdna::translate::MrtSpec { export_format: ((export_formats >> (4 * n)) & 0xf) as u8, class: class[n] });
-    rdna::translate::mrt_location_count(&mrt, u32::from(exports))
+    rdna::translate::mrt_location_count(&mrt, u32::from(f.exports))
 }
 
 /// The resource spec vectors of a stage: every combination of its images' choices; a typed buffer is read at run time
@@ -808,34 +811,49 @@ mod tests {
 
     #[test]
     fn a_pixel_stage_has_one_render_target_form_whatever_its_slots_and_targets_are() {
-        use rdna::translate::MRT_SPLIT;
-        // Slot 0 format 9 (32_ABGR) untyped: it writes all three classes. Slot 1 format 4 (16_ABGR): typed float.
-        let one = mrt_variants(9 | (4 << 4), 0b11);
+        use rdna::translate::{MRT_INTS, MRT_SPLIT};
+        let facts = |exports: u8, classes: [Option<u8>; 8]| Facts { exports, classes, ..Facts::default() };
+        let mut c = [None; 8];
+        // Slot 0 format 9 (32_ABGR) untyped whose code does not say: all three classes. Slot 1 format 4 (16_ABGR): typed float.
+        c[0] = Some(MRT_SPLIT);
+        let one = mrt_variants(9 | (4 << 4), &facts(0b11, c));
         assert_eq!(one.len(), 1);
         assert_eq!((one[0][0], one[0][1]), (MRT_SPLIT, 0));
-        // Untyped slots (1, 3) beside a typed uint one: still one form; the typed slot keeps its own class.
-        let mixed = mrt_variants(1 | (7 << 4) | (3 << 8), 0b111);
+        // Untyped slots (1, 3) beside a typed uint one: still one form; the typed slot keeps its own class; the untyped ones take
+        // the class their code gives them.
+        c[0] = Some(2);
+        c[2] = Some(MRT_INTS);
+        let mixed = mrt_variants(1 | (7 << 4) | (3 << 8), &facts(0b111, c));
         assert_eq!(mixed.len(), 1);
-        assert_eq!((mixed[0][0], mixed[0][1], mixed[0][2]), (MRT_SPLIT, MrtClass::Uint.spec_value(), MRT_SPLIT));
-        // An untyped slot the code does not export is the same form (no output is written for it).
-        assert_eq!(mrt_variants(9, 0), mrt_variants(9, 1));
+        assert_eq!((mixed[0][0], mixed[0][1], mixed[0][2]), (2, MrtClass::Uint.spec_value(), MRT_INTS));
+        // An untyped slot the code does not export is class 0 (no output is written for it).
+        assert_eq!(mrt_variants(9, &facts(0, [None; 8]))[0][0], 0);
         assert_eq!(mrt_slots(9, 0b1), vec![0]);
         assert_eq!(mrt_unexported(9, 0), vec![0]);
         // Typed uint and sint export formats carry their own class.
-        let classes = mrt_variants(7 | (8 << 4), 0b11);
+        let classes = mrt_variants(7 | (8 << 4), &facts(0b11, [None; 8]));
         assert_eq!(classes.len(), 1);
         assert_eq!((classes[0][0], classes[0][1]), (MrtClass::Uint.spec_value(), MrtClass::Sint.spec_value()));
-        // The Locations: three for a split slot, one for a typed one, in slot order; a stage with no split slot is slot n at n.
-        let mrt = |formats: u32, exported: u32| {
-            let class = mrt_variants(formats, exported as u8)[0];
+        // The Locations: as many as the slot's output classes, one for a typed or a float, signed or unsigned one, in slot order; a stage
+        // with no multi-class slot is slot n at n.
+        let mrt = |formats: u32, exported: u8, classes: [Option<u8>; 8]| {
+            let class = mrt_variants(formats, &facts(exported, classes))[0];
             let spec: [rdna::translate::MrtSpec; 8] = std::array::from_fn(|n| rdna::translate::MrtSpec { export_format: ((formats >> (4 * n)) & 0xf) as u8, class: class[n] });
-            (rdna::translate::mrt_locations(&spec, exported), rdna::translate::mrt_location_count(&spec, exported))
+            (rdna::translate::mrt_locations(&spec, u32::from(exported)), rdna::translate::mrt_location_count(&spec, u32::from(exported)))
         };
-        let (at, count) = mrt(9 | (4 << 4) | (9 << 8), 0b111);
-        assert_eq!((at[0], at[1], at[2], count), (0, 3, 4, 7));
-        let (at, count) = mrt(4 | (4 << 4), 0b11);
+        let mut c = [None; 8];
+        c[0] = Some(MRT_SPLIT);
+        c[2] = Some(MRT_INTS);
+        let (at, count) = mrt(9 | (4 << 4) | (9 << 8), 0b111, c);
+        assert_eq!((at[0], at[1], at[2], count), (0, 3, 4, 6));
+        c[0] = Some(1);
+        c[2] = Some(0);
+        let (at, count) = mrt(9 | (4 << 4) | (9 << 8), 0b111, c);
+        assert_eq!((at[0], at[1], at[2], count), (0, 1, 2, 3));
+        let (at, count) = mrt(4 | (4 << 4), 0b11, [None; 8]);
         assert_eq!((at[0], at[1], count), (0, 1, 2));
-        let (at, _) = mrt(9 | (9 << 4), 0b10);
+        c[1] = Some(MRT_SPLIT);
+        let (at, _) = mrt(9 | (9 << 4), 0b10, c);
         assert_eq!((at[0], at[1]), (u32::MAX, 0));
     }
 

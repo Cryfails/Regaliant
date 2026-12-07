@@ -3474,14 +3474,17 @@ pub fn export(tr: &mut T, ins: &Inst) -> R<()> {
                 }
                 c
             };
-            // A split slot (`MRT_SPLIT`: an untyped export format) writes its colour as float, sint and uint at three Locations; the
+            // A multi-class slot (`mrt_multi`: an untyped export format whose class the program's code does not fix to one) writes its
+            // colour once per output class it may be bound to (`mrt_slot_classes`: float, sint, uint) at consecutive Locations; the
             // draw's attachment-location remap picks the one of the bound target's class and the writes to the others are
             // discarded (Vulkan, interfaces.adoc, Fragment Output Interface: "must be discarded").
-            let classes: &[u8] = if mrt.class == super::MRT_SPLIT { &[0, 1, 2] } else { std::slice::from_ref(&mrt.class) };
+            let classes: &[u8] = super::mrt_slot_classes(&mrt);
+            let multi = super::mrt_multi(&mrt);
             let base = tr.mrt_at[tgt as usize];
             tr.mrt_mask |= 1 << tgt;
             for (k, &class) in classes.iter().enumerate() {
-                let found = if classes.len() == 3 { tr.out_mrt_split.get(&tgt).map(|a| a[k]) } else { tr.out_mrt.get(&tgt).copied() };
+                let found = if multi { tr.out_mrt_split.get(&tgt).map(|a| a[class as usize]) } else { tr.out_mrt.get(&tgt).copied() };
+                let found = found.filter(|&(_, var)| !(multi && var == 0));
                 let (ty, var) = match found {
                     Some(x) => x,
                     None => {
@@ -3491,9 +3494,9 @@ pub fn export(tr: &mut T, ins: &Inst) -> R<()> {
                             _ => tr.t.v4f,
                         };
                         let v = tr.output(ty, None, Some(base + k as u32));
-                        if classes.len() == 3 {
-                            let mut three = tr.out_mrt_split.get(&tgt).copied().unwrap_or([(ty, v); 3]);
-                            three[k] = (ty, v);
+                        if multi {
+                            let mut three = tr.out_mrt_split.get(&tgt).copied().unwrap_or([(ty, 0); 3]);
+                            three[class as usize] = (ty, v);
                             tr.out_mrt_split.insert(tgt, three);
                         } else {
                             tr.out_mrt.insert(tgt, (ty, v));
@@ -3652,10 +3655,16 @@ pub fn export(tr: &mut T, ins: &Inst) -> R<()> {
         13..=15 => tr.warn(format!("export to pos{} ignored", tgt - 12)),
         32..=63 => {
             let p = tgt - 32;
+            // The interface by semantic: a parameter is written at its semantic's Location, and one no semantic names is not.
+            let location = if tr.spec.out_semantics.is_empty() { Some(p) } else { super::semantic::out_location(&tr.spec.out_semantics, p) };
+            let Some(location) = location else {
+                tr.params = tr.params.max(p + 1);
+                return Ok(());
+            };
             let var = match tr.out_params.get(&p) {
                 Some(&v) => v,
                 None => {
-                    let v = tr.output(tr.t.v4f, None, Some(p));
+                    let v = tr.output(tr.t.v4f, None, Some(location));
                     tr.out_params.insert(p, v);
                     v
                 }

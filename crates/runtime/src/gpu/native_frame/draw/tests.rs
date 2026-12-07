@@ -456,6 +456,7 @@ fn io(code_hash: u64, bindings: Vec<tr::Binding>, resources: Vec<Resolved>) -> S
         class_agnostic: std::sync::Arc::from([]),
         clip_info: None,
         mrt_split: 0,
+        mrt_classes: [0; 8],
         mrt_at: [0; 8],
         mrt_count: 0,
     }
@@ -1782,11 +1783,12 @@ fn an_indirect_draw_asks_the_store_for_the_form_its_vertex_header_names_and_an_u
     r.instance.set(Instance::Unread);
     assert_eq!(r.indexed_indirect(&index_regs(1), 0x40), Verdict::Skip(refusal::INSTANCE_SLOT_UNREAD));
     assert!(asked().is_empty());
-    // The direct forms ask for the plain form whatever the header says (their start instance is the register file's 0).
+    // The direct forms ask for the same form: the one form is the base-instance form whenever the header names a slot, and the
+    // draw passes its first instance (the register file's 0 for these).
     r.instance.set(Instance::Slot(2));
     assert_eq!(r.offset2(&index_regs(1), 64, 0, 6), Verdict::Done);
     assert_eq!(r.auto(&regs_with(0x10d0980000)), Verdict::Done);
-    assert_eq!(asked(), vec![None, None]);
+    assert_eq!(asked(), vec![Some(2), Some(2)]);
     // The refusal carries the draw's screen area.
     assert!(r.holes.0.iter().any(|h| h.name == refusal::INSTANCE_SLOT_UNREAD && h.area.is_some()));
 }

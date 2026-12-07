@@ -65,9 +65,11 @@
 
 mod active;
 mod alu;
+pub mod export_class;
 pub mod gs;
 mod mem;
 pub mod native;
+pub mod semantic;
 
 use crate::analysis::{Plan, ResKind};
 use crate::{Enc, Inst};
@@ -245,12 +247,38 @@ pub struct MrtSpec {
     pub class: u8,
 }
 
-/// `MrtSpec::class` of an untyped export slot in the one-form pixel stage (see `MrtSpec`).
+/// `MrtSpec::class` of an untyped export slot whose class the program's own code does not name (`export_class`): float, signed
+/// and unsigned outputs at three Locations.
 pub const MRT_SPLIT: u8 = 3;
+/// `MrtSpec::class` of an untyped export slot the program's code makes both signed and unsigned: two Locations.
+pub const MRT_INTS: u8 = 4;
+/// `MrtSpec::class` of an untyped slot that is float or signed: two Locations.
+pub const MRT_FLOAT_SINT: u8 = 5;
+/// `MrtSpec::class` of an untyped slot that is float or unsigned: two Locations.
+pub const MRT_FLOAT_UINT: u8 = 6;
 
 /// The export formats (SPI_SHADER_COL_FORMAT) that name no number type: the 32-bit ones (1, 2, 3, 9).
 pub fn mrt_untyped(export_format: u8) -> bool {
     matches!(export_format, 1 | 2 | 3 | 9)
+}
+
+/// Whether a slot's class writes more than one output type (`MRT_SPLIT`, `MRT_INTS`); only an untyped export has one.
+pub fn mrt_multi(m: &MrtSpec) -> bool {
+    m.class >= MRT_SPLIT && mrt_untyped(m.export_format)
+}
+
+/// The output classes (0 float, 1 signed, 2 unsigned: the render target's) a colour slot writes, in Location order.
+pub fn mrt_slot_classes(m: &MrtSpec) -> &'static [u8] {
+    match m.class {
+        MRT_SPLIT if mrt_untyped(m.export_format) => &[0, 1, 2],
+        MRT_INTS if mrt_untyped(m.export_format) => &[1, 2],
+        MRT_FLOAT_SINT if mrt_untyped(m.export_format) => &[0, 1],
+        MRT_FLOAT_UINT if mrt_untyped(m.export_format) => &[0, 2],
+        0 => &[0],
+        1 => &[1],
+        2 => &[2],
+        _ => &[0],
+    }
 }
 
 /// The colour slots (bit each) a program exports (the export target field of EXP, RDNA 2 ISA section 13.8: 0 to 7).
@@ -258,12 +286,24 @@ pub fn mrt_exports(code: &[Inst]) -> u32 {
     code.iter().filter(|i| i.enc == crate::Enc::Exp && i.exp_target() < 8).fold(0u32, |m, i| m | 1 << i.exp_target())
 }
 
-/// The first output Location of each colour slot. A pixel stage with no split slot (`MRT_SPLIT`) writes slot n at
-/// Location n. With one, the exported slots take consecutive Locations in slot order, one for a typed slot and three
-/// (float, sint, uint) for a split one; a slot the program does not export has none (`u32::MAX`). The draw's location
-/// remap uses the same function over the same two inputs.
+/// The class of each untyped colour slot of the program, from its own data flow (`export_class`): the `MrtSpec::class` the slot
+/// takes in the one form of the stage. A typed slot (an export format that names its type) keeps `MrtSpec::class` as the
+/// caller has it, so this is for the slots whose `mrt_untyped(export_format)` holds.
+pub fn mrt_export_classes(code: &[Inst]) -> [Option<u8>; 8] {
+    export_class::slot_classes(code).map(|c| c.map(export_class::slot_mrt_class))
+}
+
+/// `mrt_export_classes`, and for each slot the code leaves unknown the opcode that made it so (the dry run counts them).
+pub fn mrt_export_classes_why(code: &[Inst], why: &mut dyn FnMut(usize, &'static str)) -> [Option<u8>; 8] {
+    export_class::slot_classes_causes(code, why).map(|c| c.map(export_class::slot_mrt_class))
+}
+
+/// The first output Location of each colour slot. A pixel stage with no multi-class slot (`mrt_multi`) writes slot n at
+/// Location n. With one, the exported slots take consecutive Locations in slot order, as many as the slot has output
+/// classes (`mrt_slot_classes`); a slot the program does not export has none (`u32::MAX`). The draw's location remap uses
+/// the same function over the same two inputs.
 pub fn mrt_locations(mrt: &[MrtSpec; 8], exported: u32) -> [u32; 8] {
-    if !mrt.iter().enumerate().any(|(n, m)| m.class == MRT_SPLIT && exported >> n & 1 != 0) {
+    if !mrt.iter().enumerate().any(|(n, m)| mrt_multi(m) && exported >> n & 1 != 0) {
         return std::array::from_fn(|n| n as u32);
     }
     let mut at = 0u32;
@@ -272,7 +312,7 @@ pub fn mrt_locations(mrt: &[MrtSpec; 8], exported: u32) -> [u32; 8] {
             return u32::MAX;
         }
         let first = at;
-        at += if mrt[n].class == MRT_SPLIT { 3 } else { 1 };
+        at += mrt_slot_classes(&mrt[n]).len() as u32;
         first
     })
 }
@@ -280,7 +320,7 @@ pub fn mrt_locations(mrt: &[MrtSpec; 8], exported: u32) -> [u32; 8] {
 /// How many Locations the stage's colour outputs take (`mrt_locations`): the highest used plus one.
 pub fn mrt_location_count(mrt: &[MrtSpec; 8], exported: u32) -> u32 {
     let at = mrt_locations(mrt, exported);
-    (0..8).filter(|&n| exported >> n & 1 != 0).map(|n| at[n] + if mrt[n].class == MRT_SPLIT { 3 } else { 1 }).max().unwrap_or(0)
+    (0..8).filter(|&n| exported >> n & 1 != 0).map(|n| at[n] + mrt_slot_classes(&mrt[n]).len() as u32).max().unwrap_or(0)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -633,6 +673,12 @@ pub struct Spec {
     /// stage serves every combination of PA_CL_CLIP_CNTL's two Z clip disables (a plane that does not clip writes 1.0,
     /// which no primitive is clipped by). Part of the spec's words and hash only when set.
     pub clip_planes: bool,
+    /// Vertex stage: the semantic of each parameter the stage exports, `(parameter, semantic)` (`semantic::out_semantics`).
+    /// When it is not empty a parameter is written at the Location of its semantic (`semantic::out_location`) and one with no
+    /// entry is not written: the interface by semantic, which does not depend on the pixel stage the stage is paired with.
+    /// Empty: a parameter is written at the Location of its number (the registers' interface). Part of the spec's words and
+    /// hash only when not empty.
+    pub out_semantics: Vec<(u8, u8)>,
 }
 
 /// The guest page table of GPU-resolved chains (`Spec::gpu_loads`,
@@ -796,6 +842,10 @@ impl std::hash::Hash for Spec {
         }
         if self.clip_planes {
             0x434C_4950u32.hash(state);
+        }
+        if !self.out_semantics.is_empty() {
+            0x4F53_454Du32.hash(state);
+            self.out_semantics.hash(state);
         }
         if let Some((t, tag)) = self.outlier {
             0x4F55_544Cu32.hash(state);
@@ -4768,6 +4818,7 @@ impl Spec {
             outlier,
             pkrtz_rtz,
             clip_planes,
+            out_semantics,
         } = self;
         let flags = [
             *wave64,
@@ -4870,6 +4921,9 @@ impl Spec {
                 .collect::<Vec<_>>()
                 .join(",")
         });
+        if !out_semantics.is_empty() {
+            w.push(format!("o{}", out_semantics.iter().map(|(p, s)| format!("{p}.{s}")).collect::<Vec<_>>().join(",")));
+        }
         w.join(" ")
     }
 
@@ -5010,7 +5064,19 @@ impl Spec {
                 })
                 .collect::<Option<Vec<_>>>()?
         };
-        if t.next().is_some() {
+        let mut out_semantics = Vec::new();
+        let mut rest = t.next();
+        if let Some(list) = rest.and_then(|w| w.strip_prefix('o')) {
+            out_semantics = list
+                .split(',')
+                .map(|w| {
+                    let (p, s) = w.split_once('.')?;
+                    Some((p.parse().ok()?, s.parse().ok()?))
+                })
+                .collect::<Option<Vec<(u8, u8)>>>()?;
+            rest = t.next();
+        }
+        if rest.is_some() {
             return None;
         }
         Some(Spec {
@@ -5067,6 +5133,7 @@ impl Spec {
             outlier,
             pkrtz_rtz: f(32),
             clip_planes: f(33),
+            out_semantics,
         })
     }
 }
@@ -5313,6 +5380,7 @@ mod tests {
             outlier: None,
             pkrtz_rtz: false,
             clip_planes: false,
+            out_semantics: Vec::new(),
         }
     }
 
@@ -5898,7 +5966,7 @@ mod tests {
         assert_eq!(input_locations(&out.spirv), vec![(0, false, false), flat(1), flat(2), flat(3), flat(4), flat(5), flat(6), (7, false, false), (8, false, false)]);
         assert!(!out.spirv.windows(2).any(|w| w[0] & 0xFFFF == 17 && w[1] == 5284), "no FragmentBarycentricKHR capability");
         // The geometry shader for it, with a vertex stage writing 0..=2.
-        let g = gs::bary_gs(0b111, out.in_mask, &io, false);
+        let g = gs::bary_gs(0b111, out.in_mask, &io, false, false);
         assert_eq!(rspirv::dr::load_words(&g).expect("parses").entry_points[0].operands.len() - 3, 2 + 3 + 1 + 6 + 2);
         // `RDNA_GS_DUMP=<dir>`: both stages written there for spirv-val.
         if let Some(dir) = std::env::var_os("RDNA_GS_DUMP") {

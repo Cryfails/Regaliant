@@ -899,9 +899,11 @@ fn stage_record<'a>(
     if let Some((spec, (_, facts))) = ps_spec.as_ref().zip(modules.fs) {
         for (slot, class) in mrt_classes.iter_mut().enumerate() {
             if facts.mrt_mask & (1 << slot) == 0 { continue; }
-            // A split slot (`MRT_SPLIT`) writes all three classes: no class to check the target against.
-            if spec.mrt[slot].class == rdna::translate::MRT_SPLIT && rdna::translate::mrt_untyped(spec.mrt[slot].export_format) { continue; }
-            let Some(emitted) = MrtClass::of_slot(spec.mrt[slot], program.classes_explicit()) else {
+            // A slot that writes more than one class (`mrt_multi`) has no one class to check the target against: the draw maps its
+            // attachment to the Location of its target's class, or refuses it (`mrt_class_mismatch`).
+            if rdna::translate::mrt_multi(&spec.mrt[slot]) { continue; }
+            // The one form: an untyped slot's class is the program's own (`rdna::translate::mrt_export_classes`).
+            let Some(emitted) = MrtClass::of_slot(spec.mrt[slot], true) else {
                 *missing += 1;
                 return Ok(Err(Poison::MrtExportClassUnknown));
             };
@@ -1420,7 +1422,7 @@ mod tests {
 
     #[test]
     fn p7_unbuilt_export_requires_a_class_only_at_emitted_locations() {
-        for (first, refused) in [(0xf800080f, true), (0xf8000890, false)] {
+        for (first, refused) in [(0xf800080f, false), (0xf8000890, false)] {
             let mut capture = p7_capture(9, &[first, 0, 0xbf810000]);
             capture.store_ids = super::super::native::decode(
                 "k2:000000000000000b:0000000000000016:0:-:0.00000000.00000009.0.0.0").unwrap();

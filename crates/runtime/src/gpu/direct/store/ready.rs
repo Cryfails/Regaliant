@@ -767,7 +767,8 @@ mod tests {
                 let row = PairRow {
                     id: program.id(), vs: program.vs.id(), ps: None, draws: 1, store_ids: program.store_ids.clone(),
                 };
-                ids.push(row.id);
+                // The record names the canonical program (the one form), whose id is not the raw sample's.
+                ids.push(super::super::tool::canonical_program(program.clone()).unwrap().id());
                 manifest.pairs.entry(family).or_default().push(row);
                 program.write(&input).unwrap();
             }

@@ -256,7 +256,10 @@ pub fn polygon_mode(mode: u32, rect: bool) -> Result<vk::PolygonMode, &'static s
 /// faces that rasterize disagree on the enable or on the words, Vulkan has no state for both: the front face's is taken (the
 /// project's host mapping, which the old core made the same way) and the third value is true, so that the draw is recorded
 /// with the named hole `depth_bias_faces_differ` (the exact form is one draw for each face, which changes the order of the
-/// pixels). The offset's unit is set by
+/// pixels). Vulkan's text (fragops, depth bias): the bias is added to a fragment's depth by `depthBiasConstantFactor`,
+/// `depthBiasSlopeFactor` and `depthBiasClamp` of the one pipeline state, with no per-face value, so no single pipeline
+/// state carries two different face states; the draw is therefore refused-as-approximated only when the faces that rasterize
+/// disagree (`visible_faces` keeps a culled face out of that test), and never otherwise. The offset's unit is set by
 /// PA_SU_POLY_OFFSET_DB_FMT_CNTL (NEG_NUM_DB_BITS bits 0..7, DB_IS_FLOAT_FMT bit 8): RADV writes -16 (not float) for a D16
 /// depth format and -23 (float) for a D32 float one, which is Vulkan's least representable value (`radv_emit_depth_bias_state`);
 /// any other word for the bound format is a unit this state does not express and is refused. A draw with no depth
@@ -339,6 +342,9 @@ pub fn viewport(vte: u32, console: [u32; 6]) -> Result<[u32; 6], &'static str> {
 ///   the hardware clamps to PA_SC_VPORT_ZMIN_0 and ZMAX_0 unless DB_RENDER_OVERRIDE.DISABLE_VIEWPORT_CLAMP (bit 16) is set
 ///   (RADV writes the ZMIN and ZMAX of the viewport range, `radv_emit_viewport`): the clamp must be on and its range the
 ///   viewport's (min and max of the two depth values), else the depth outside the range would be undefined in Vulkan;
+/// * Vulkan's text (primitive clipping): with depth clip enabled a primitive is clipped to 0 <= zc <= wc, and with depth
+///   clamp enabled (and no depthClipEnable state) the clip is off and the fragment depth is clamped to the viewport's range;
+///   there is one enable for both z planes, so a near-only disable has no exact state (below);
 /// * exactly one set (the game sends the near plane's disable alone): Vulkan has one depthClipEnable for both planes, so no
 ///   Vulkan state clips one plane and not the other. The mapping is the clamp's (both off, the one the project's host mapping
 ///   has always had): it draws what the console clips at the other plane unclipped, so [`clip_approximated`] is true for the

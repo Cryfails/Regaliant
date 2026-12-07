@@ -250,7 +250,7 @@ impl State {
             }
             if indirect {
                 slot = indirect_slot(es, eh.map(|(h, _)| h))?;
-            } else if super::stagedecode::one_form() {
+            } else {
                 // The one form: a direct draw's vertex stage is the base-instance form too, with the slot its header names (the
                 // draw asks for the same: `draw::instance_slot_for`).
                 slot = eh.and_then(|(h, _)| header_instance_slot(h).ok()).flatten();

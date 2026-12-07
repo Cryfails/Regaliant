@@ -711,6 +711,7 @@ pub(crate) fn common_spec_of(device: &DeviceFacts, stage: StageKind) -> Spec {
         pt_linear: false,
         outlier: None,
         clip_planes: false,
+        out_semantics: Vec::new(),
     }
 }
 
@@ -750,69 +751,28 @@ pub(crate) fn file_pixel_spec(
     spec
 }
 
-/// The render target classes of a pixel stage in the form the whole-game set holds (`NativeStages::uniform_class_stage`):
-/// the slots with an untyped export format (1, 2, 3, 9) that the code exports take one class, the class of the slots that
-/// have a target (`ColorSelect::mask`), 0 when none has; an untyped slot the code does not export is 0. Targets of different
-/// classes are `mrt_untyped_classes_mixed`. Slots of any other export format are left as they are.
-fn uniform_mrt(mrt: &[MrtSpec; 8], select: &targets::ColorSelect) -> Result<[MrtSpec; 8], &'static str> {
-    let untyped = |m: usize| matches!(mrt[m].export_format, 1 | 2 | 3 | 9);
-    let mut uniform: Option<u8> = None;
-    for m in (0..8).filter(|&m| untyped(m) && select.mask(m) != 0) {
-        match uniform {
-            None => uniform = Some(mrt[m].class),
-            Some(u) if u != mrt[m].class => return Err("mrt_untyped_classes_mixed"),
-            Some(_) => {}
-        }
-    }
-    let uniform = uniform.unwrap_or(0);
-    let mut out = *mrt;
-    for m in (0..8).filter(|&m| untyped(m)) {
-        out[m].class = if select.mrt_mask & (1 << m) != 0 { uniform } else { 0 };
-    }
-    Ok(out)
-}
-
 /// The run-time buffer form of the replay's keys (the whole-game store's): a stage whose typed buffers the draw's
 /// descriptors name by format is also keyed with each of them read at run time (`FORMAT_RT`), the form the whole set holds.
 static WHOLE_RT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// The one form of every program (shader store lane `nv`, no variants): a stage is translated in the form that does not
-/// depend on what a draw binds, so one translation serves every draw of the program.
+/// depend on what a draw binds, so one translation serves every draw of the program. There is no other form.
 ///
 /// * a vertex stage takes its start instance from `gl_BaseInstance` whenever its object names a slot, and the draw passes it as
 ///   the first instance (`draw::first_instance_of`);
 /// * a vertex stage writes the two Z clip planes as clip distances, the draw says which clip (`drawstate::clip_plane_bits`);
-/// * a pixel stage writes an untyped colour slot (export format 1, 2, 3, 9) as float, sint and uint at three Locations and the
-///   draw maps each attachment to the Location of its target's class (`rdna::translate::MRT_SPLIT`); a typed slot has the class
-///   its export format names;
+/// * a pixel stage writes an untyped colour slot (export format 1, 2, 3, 9) as the output types its own code gives it
+///   (`rdna::translate::mrt_export_classes`: one Location for a float, signed or unsigned slot, two for a slot that is both
+///   signed and unsigned, three for a slot whose code does not say) and the draw maps each attachment to the Location of its
+///   target's class, or refuses it as `mrt_class_mismatch`; a typed slot has the class its export format names;
 /// * a sampled image of cube dimension is a cube array (a single cube reads layer 0), a compared image is a depth-comparison
 ///   (Dref) sample and an unfiltered one has the class its T# names (`NumClass::Any`).
-///
-/// Off, the stages are as they were (stores made before it hold those forms). On when the process starts with `DS_ONE_FORM=1`
-/// (the replay, the store input capture and the store tools) or when a tool sets it (`set_one_form`: the whole-game dry run).
-/// 0 not read yet, 1 off, 2 on.
-static ONE_FORM: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
-
-pub fn set_one_form(on: bool) {
-    ONE_FORM.store(if on { 2 } else { 1 }, std::sync::atomic::Ordering::Relaxed);
-}
-
-pub(crate) fn one_form() -> bool {
-    match ONE_FORM.load(std::sync::atomic::Ordering::Relaxed) {
-        0 => {
-            let on = std::env::var("DS_ONE_FORM").ok().as_deref() == Some("1");
-            set_one_form(on);
-            on
-        }
-        v => v == 2,
-    }
-}
-
-/// The render target class of an exported colour slot in the one form: the 32-bit export formats (1, 2, 3, 9) name no type and
-/// are split (`MRT_SPLIT`); a typed one has its own (`store_id::MrtClass::of_slot`: 7 uint, 8 sint, the others float).
-pub(crate) fn one_form_mrt_class(export_format: u8) -> u8 {
+/// The render target class of a colour slot in the one form: an untyped export format (1, 2, 3, 9) names no type and takes the
+/// class the program's own code gives its slot (`exported`, from `translate::mrt_export_classes`; 0 for a slot the code does not
+/// export); a typed one has its own (`store_id::MrtClass::of_slot`: 7 uint, 8 sint, the others float).
+pub(crate) fn one_form_mrt_class(export_format: u8, exported: Option<u8>) -> u8 {
     if translate::mrt_untyped(export_format) {
-        translate::MRT_SPLIT
+        exported.unwrap_or(0)
     } else {
         match export_format {
             7 => 2,
@@ -822,7 +782,36 @@ pub(crate) fn one_form_mrt_class(export_format: u8) -> u8 {
     }
 }
 
-/// A stage's image resources in the one form (see `ONE_FORM`): an unfiltered image the class its T# names, a cube a cube array, a
+/// The one form's classes of every slot of a pixel stage's code, for the export formats the spec holds.
+pub(crate) fn one_form_mrt(mrt: &mut [MrtSpec; 8], code: &[rdna::Inst]) {
+    let classes = translate::mrt_export_classes(code);
+    for (m, c) in mrt.iter_mut().zip(classes) {
+        m.class = one_form_mrt_class(m.export_format, c);
+    }
+}
+
+/// The (T# TYPE, MIMG DIM) pairs `image_type_not_dim` refused, counted per run. The ISA defines the DIM field as the image's
+/// type (RDNA2 ISA, MIMG: "DIM ... must match the T# TYPE"), so a refused pair is a game-code fact the replay report prints.
+static TYPE_DIM: std::sync::Mutex<Vec<(String, u32)>> = std::sync::Mutex::new(Vec::new());
+
+fn note_type_dim(dim: ImageDim, mimg: &std::collections::BTreeSet<u8>) {
+    let key = format!("type={dim:?} dim={mimg:?}");
+    let mut t = TYPE_DIM.lock().unwrap_or_else(|e| e.into_inner());
+    match t.iter_mut().find(|(k, _)| *k == key) {
+        Some((_, n)) => *n += 1,
+        None => t.push((key, 1)),
+    }
+}
+
+/// Takes the `image_type_not_dim` pair counts, as `type=<T# TYPE> dim=<MIMG DIM values> n=<count>` lines.
+pub fn take_type_dim() -> Vec<String> {
+    let mut t = TYPE_DIM.lock().unwrap_or_else(|e| e.into_inner());
+    let mut v: Vec<_> = std::mem::take(&mut *t);
+    v.sort();
+    v.into_iter().map(|(k, n)| format!("{k} n={n}")).collect()
+}
+
+/// A stage's image resources in the one form (the one form): an unfiltered image the class its T# names, a cube a cube array, a
 /// compared image a depth-comparison one, and the other images as they are. An image whose T# TYPE is not the dimension the code
 /// names is `image_type_not_dim` (the MIMG DIM, `translate::dims_of_mimg`). `compared`: the images comparisons sample (a bit each).
 pub(crate) fn one_form_images(resources: &mut [ResSpec], facts: &[(usize, translate::MimgFacts)], compared: u64) -> Result<(), &'static str> {
@@ -832,6 +821,7 @@ pub(crate) fn one_form_images(resources: &mut [ResSpec], facts: &[(usize, transl
             continue;
         }
         if !f.dims.iter().any(|&d| translate::dims_of_mimg(d).contains(dim)) {
+            note_type_dim(*dim, &f.dims);
             return Err("image_type_not_dim");
         }
         if f.class_agnostic() {
@@ -1080,13 +1070,11 @@ impl NativeStages {
         spec.resources = facts.spec_resources.clone();
         let resources = facts.resources.clone();
         Self::depth_views(mem, &planned, &resources, &mut spec);
-        if one_form() {
-            match kind {
-                StageKind::Vertex => spec.clip_planes = true,
-                _ => spec.mrt.iter_mut().for_each(|m| m.class = one_form_mrt_class(m.export_format)),
-            }
-            one_form_images(&mut spec.resources, &planned.images, planned.compared).map_err(failed)?;
+        match kind {
+            StageKind::Vertex => spec.clip_planes = true,
+            _ => one_form_mrt(&mut spec.mrt, &code.insts),
         }
+        one_form_images(&mut spec.resources, &planned.images, planned.compared).map_err(failed)?;
         let tr = self.translation(&code, plan, spec)?;
         let mut sgpr_data = facts.sgpr.clone()?;
         if tr.spec.clip_planes {
@@ -1313,6 +1301,7 @@ impl NativeStages {
                     continue;
                 }
                 if !facts.dims.iter().any(|&d| translate::dims_of_mimg(d).contains(dim)) {
+                    note_type_dim(*dim, &facts.dims);
                     return Err("image_type_not_dim");
                 }
                 if facts.class_agnostic() && *class != NumClass::Any {
@@ -1329,37 +1318,8 @@ impl NativeStages {
         Ok(Some(tr))
     }
 
-    /// The pixel stage as the whole-game set holds it: every untyped exported colour slot (export format 1, 2, 3 or 9) in
-    /// one class, and every untyped slot the code does not export in class 0 (float).
-    ///
-    /// Those export formats pass the shader's 32-bit words through and name no type; the type is the bound target's
-    /// CB_COLORn_INFO.NUMBER_TYPE (`pixel_spec`: 4 uint, 5 sint, else float). Vulkan (chapters/interfaces.adoc, Fragment
-    /// Output Interface): "If the type of an output does not match the type of the corresponding attachment's format, the
-    /// resulting values are poison for those components", and an output with no attachment is discarded. So the class of
-    /// an exported slot that has a target (`ColorSelect::mask` not 0) is the one its target has, and the slots with no
-    /// target take whatever class the others have. The stage's untyped slots are all one class when the targets agree.
-    /// Targets of different classes would need an output type per slot: that draw is the named refusal
-    /// `mrt_untyped_classes_mixed`, never a mismatched output. None when the stage is already in that form.
-    ///
-    /// Per draw: one pass over 8 slots on fields already decoded; the translation of a changed form is memoized
-    /// (`translation`), at most three per stage.
-    fn uniform_class_stage(&mut self, regs: &Regs, stage: &KeyStage) -> Result<Option<KeyStage>, &'static str> {
-        let spec = &stage.tr.spec;
-        let select = targets::ColorSelect::of(regs, stage.tr.out.mrt_mask);
-        let mrt = uniform_mrt(&spec.mrt, &select)?;
-        if mrt == spec.mrt {
-            return Ok(None);
-        }
-        let mut next = spec.clone();
-        next.mrt = mrt;
-        let planned = self.plan(&stage.code, next.user_sgprs, next.user_base).map_err(|r| r.name)?;
-        let tr = self.translation(&stage.code, &planned.plan, next).map_err(|r| r.name)?;
-        Ok(Some(KeyStage { code: stage.code.clone(), tr }))
-    }
-
     /// The whole-game set's key of the pair (`Origin::GameFile`): each typed buffer of its stages read at run time (`FORMAT_RT`),
-    /// each unfiltered image of the class its T# names (`rt_stage`) and the pixel stage's untyped colour slots in one class
-    /// (`uniform_class_stage`), the form the set holds; a stage with none of these is keyed as it is.
+    /// each unfiltered image of the class its T# names (`rt_stage`); a stage with none of these is keyed as it is.
     #[allow(clippy::too_many_arguments)]
     fn rt_key(
         &mut self, push_fits: PushFits, regs: &Regs, vs: &NativeStage, ps: Option<&NativeStage>, vs_header: Option<(u64, u8)>,
@@ -1368,7 +1328,6 @@ impl NativeStages {
         let whole = |stage: &NativeStage| KeyStage { code: stage.code.clone(), tr: stage.tr.clone() };
         let vs_key = match self.rt_stage(vs) { Ok(s) => s.unwrap_or_else(|| whole(vs)), Err(name) => return Some(Err(name)) };
         let ps_key = match ps.map(|p| self.rt_stage(p).map(|s| s.unwrap_or_else(|| whole(p)))).transpose() { Ok(s) => s, Err(name) => return Some(Err(name)) };
-        let ps_key = match ps_key.map(|p| self.uniform_class_stage(regs, &p).map(|u| u.unwrap_or(p))).transpose() { Ok(s) => s, Err(name) => return Some(Err(name)) };
         Some(self.book.shared_key(push_fits, regs, &vs_key, ps_key.as_ref().map(|p| p as &dyn StageView), vs_header, ps_header, slot, true))
     }
 
@@ -1392,9 +1351,9 @@ impl NativeStages {
             this.last_addr = r.addr;
             r.name
         };
-        // The one form (`ONE_FORM`): a vertex stage whose object names a start-instance slot is always the base-instance form.
+        // A vertex stage whose object names a start-instance slot is always the base-instance form (the one form).
         let one_slot = match instance {
-            Instance::Slot(slot) if one_form() => Some(slot),
+            Instance::Slot(slot) => Some(slot),
             _ => None,
         };
         let vs = self.stage(StageKind::Vertex, regs, mem, vs_addr, one_slot.map(u16::from)).map_err(|r| fail(self, r))?;
@@ -1560,39 +1519,6 @@ mod tests {
         fn save_hole(&self, _: GuestRange) -> Option<&str> {
             None
         }
-    }
-
-    /// Where the rule matters: untyped exported slots take the class of the slots that have a target, the slots with no
-    /// target follow, an unexported untyped slot is float, a typed slot is untouched, and targets of two classes are refused.
-    /// Where it must change nothing: a stage with no untyped slot, or already in that form, comes back as it is.
-    #[test]
-    fn untyped_colour_slots_take_the_class_their_targets_share_and_mixed_targets_are_refused() {
-        let slot = |export_format, class| MrtSpec { export_format, class };
-        let mut mrt = [MrtSpec::default(); 8];
-        // Slots 0, 1, 3 untyped and exported, slot 2 untyped and not exported, slot 4 typed uint.
-        mrt[0] = slot(1, 2);
-        mrt[1] = slot(9, 2);
-        mrt[2] = slot(1, 1);
-        mrt[3] = slot(3, 0);
-        mrt[4] = slot(7, 2);
-        // Slots 0, 1 and 4 have targets (colour write masks 0xF); slot 3 has none.
-        let select = targets::ColorSelect { write_masks: 0x000F_00FF, col_format: 1 | 9 << 4 | 1 << 8 | 3 << 12 | 7 << 16, mrt_mask: 0b1_1011 };
-        assert_eq!((select.mask(0), select.mask(1), select.mask(3), select.mask(4)), (0xF, 0xF, 0, 0xF));
-        let out = uniform_mrt(&mrt, &select).unwrap();
-        assert_eq!((out[0].class, out[1].class), (2, 2));
-        // The slot with no target follows the others; the unexported untyped slot is float; the typed slot is as it was.
-        assert_eq!((out[3].class, out[2].class, out[4].class), (2, 0, 2));
-        assert_eq!(uniform_mrt(&out, &select), Ok(out));
-        // A target of another class is the named refusal.
-        let mut mixed = mrt;
-        mixed[1].class = 1;
-        assert_eq!(uniform_mrt(&mixed, &select), Err("mrt_untyped_classes_mixed"));
-        // Disagreement among slots that have no target is not a disagreement.
-        let none = targets::ColorSelect { write_masks: 0, ..select };
-        assert_eq!(uniform_mrt(&mixed, &none).unwrap()[1].class, 0);
-        // No untyped slot: nothing changes.
-        let typed = [slot(4, 0), slot(7, 2), slot(0, 1), slot(0, 0), slot(0, 0), slot(0, 0), slot(0, 0), slot(0, 0)];
-        assert_eq!(uniform_mrt(&typed, &select), Ok(typed));
     }
 
     const NOP: u32 = 0xBF80_0000;
@@ -1987,7 +1913,8 @@ mod tests {
         assert_eq!(s.sgpr_data[..2], [TABLE as u32, (TABLE >> 32) as u32]);
         let cb = translate::code_base_offset(&s.tr.plan) as usize;
         assert_eq!(s.sgpr_data[cb..cb + 2], [PROGRAM as u32, (PROGRAM >> 32) as u32]);
-        assert_eq!(s.sgpr_data.len(), translate::sgpr_data_dwords(&s.tr.plan) as usize);
+        // The vertex stage's one form has the clip control dword after its data (`Spec::clip_planes`).
+        assert_eq!(s.sgpr_data.len(), translate::clip_data_dwords(&s.tr.plan, s.tr.spec.clip_planes) as usize);
     }
 
     /// A refusal is kept with the ranges it tried, the refused read's included: the same answer without reading, and

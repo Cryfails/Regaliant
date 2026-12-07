@@ -2035,6 +2035,9 @@ struct Prebuild {
     /// The preparation's keys not yet taken (`take`), and those taken built.
     prep_keys: HashSet<PreKey>,
     prep_taken: u64,
+    /// The dispatches' general forms used while a variant was made (`general_on`), for the
+    /// pipelines' census.
+    general_keys: HashSet<PipeKey>,
     /// The background's jobs running below normal priority, by key: their worker's thread handle
     /// (`take` raises it back while the executor waits for one), and the raises so far.
     low: std::sync::Arc<parking_lot::Mutex<HashMap<PreKey, usize>>>,
@@ -2358,7 +2361,7 @@ impl Prebuild {
             });
         }
         crate::info!("native exec: compute{} pipelines built ahead of their first use on {n} workers, the background's on {bg_max} at most (DS_NATIVE_PREBUILD)", if prebuild_gfx_on() { " and graphics" } else { "" });
-        Prebuild { tx, tx_prep, done, claimed, inflight: HashSet::new(), front: HashSet::new(), back: HashSet::new(), prep_keys: HashSet::new(), prep_taken: 0, low, raised: 0, seen: HashSet::new(), seen_pairs: HashSet::new(), last_pair: (0, 0), seen_shapes: HashSet::new(), last_shape: 0, began: HashMap::new(), unbegun: None }
+        Prebuild { tx, tx_prep, done, claimed, inflight: HashSet::new(), front: HashSet::new(), back: HashSet::new(), prep_keys: HashSet::new(), prep_taken: 0, general_keys: HashSet::new(), low, raised: 0, seen: HashSet::new(), seen_pairs: HashSet::new(), last_pair: (0, 0), seen_shapes: HashSet::new(), last_shape: 0, began: HashMap::new(), unbegun: None }
     }
 
     /// Whether the look-ahead (`by` 0) or the queued work at a miss (1) should queue `key` for the
@@ -15129,7 +15132,12 @@ impl Run {
                         let h = l.handles();
                         let linked: Vec<u64> = self.gfx.values().flatten().filter(|g| g.shared).map(|g| g.pipeline.as_raw()).collect();
                         let whole: Vec<u64> = self.gfx.values().flatten().filter(|g| !g.shared).map(|g| g.pipeline.as_raw()).collect();
-                        let comp: Vec<u64> = self.pipes.values().flatten().map(|p| p.pipeline.as_raw()).collect();
+                        // (The dispatches' pipelines, their general forms apart.)
+                        let (mut comp, mut general) = (Vec::new(), Vec::new());
+                        for (k, p) in self.pipes.iter() {
+                            let Some(p) = p else { continue };
+                            if self.prebuild.as_ref().is_some_and(|pb| pb.general_keys.contains(k)) { general.push(p.pipeline.as_raw()) } else { comp.push(p.pipeline.as_raw()) }
+                        }
                         // (Built ahead and not taken yet: the look-ahead's and the preparation's,
                         // the dispatches' split by whether the look-ahead has met their program in
                         // this run, else whether the title made an object of it, and the programs
@@ -15153,10 +15161,10 @@ impl Run {
                         }
                         let m = |v: &[u64]| ::native::gpu::pipeline_mem(v).0;
                         let (vi, vs, ps, fo, lk, wh, cs) = (m(&h[0]), m(&h[1]), m(&h[2]), m(&h[3]), m(&linked), m(&whole), m(&comp));
-                        let (acs, amet, amade, agx) = (m(&ahead_cs), m(&ahead_met), m(&ahead_made), m(&ahead_gfx));
+                        let (acs, amet, amade, agx, gn) = (m(&ahead_cs), m(&ahead_met), m(&ahead_made), m(&ahead_gfx), m(&general));
                         let all = ::native::gpu::pipeline_mem(&[]).1;
                         let f = |x: (u64, u64), n: usize| format!("{:.1} MiB ({} of {n})", x.0 as f64 / (1u64 << 20) as f64, x.1);
-                        crate::info!("native exec: the pipelines' memory as the driver reports it: {:.1} MiB in {} pipelines; libraries: vertex stages {}, pixel stages {}, vertex inputs and fragment outputs {}; linked {}; whole {}; compute {}; built ahead and not taken: compute {} of programs the look-ahead met, {} of programs the title made and it has not met, {} of {} programs the title has not made, graphics {} ({prep_left} of them the preparation's)", all.0 as f64 / (1u64 << 20) as f64, all.1, f(vs, h[1].len()), f(ps, h[2].len()), f((vi.0 + fo.0, vi.1 + fo.1), h[0].len() + h[3].len()), f(lk, linked.len()), f(wh, whole.len()), f(cs, comp.len()), f(amet, ahead_met.len()), f(amade, ahead_made.len()), f(acs, ahead_cs.len()), unmet.len(), f(agx, ahead_gfx.len()));
+                        crate::info!("native exec: the pipelines' memory as the driver reports it: {:.1} MiB in {} pipelines; libraries: vertex stages {}, pixel stages {}, vertex inputs and fragment outputs {}; linked {}; whole {}; compute {} and their general forms {}; built ahead and not taken: compute {} of programs the look-ahead met, {} of programs the title made and it has not met, {} of {} programs the title has not made, graphics {} ({prep_left} of them the preparation's)", all.0 as f64 / (1u64 << 20) as f64, all.1, f(vs, h[1].len()), f(ps, h[2].len()), f((vi.0 + fo.0, vi.1 + fo.1), h[0].len() + h[3].len()), f(lk, linked.len()), f(wh, whole.len()), f(cs, comp.len()), f(gn, general.len()), f(amet, ahead_met.len()), f(amade, ahead_made.len()), f(acs, ahead_cs.len()), unmet.len(), f(agx, ahead_gfx.len()));
                     }
                 } else if continuous() && !WINDOWS.load(Ordering::Relaxed) && (self.flips % 600 == 0 || self.last_rep.as_ref().is_none_or(|r| r.at.elapsed() >= Duration::from_secs(10))) {
                     self.report_time();
@@ -16499,8 +16507,9 @@ impl Run {
                             let _ = pb.tx_prep.send((k, PreJob::Cs(d.prog, spec)));
                         }
                     }
-                    if self.prebuild.is_some() {
+                    if let Some(pb) = self.prebuild.as_mut() {
                         key = (pkey.0, pkey.1, pkey.2, pkey.3, class_key(&gclasses), batched);
+                        pb.general_keys.insert(key);
                         self.stats.dyn_uses[0] += gclasses.iter().any(|&(r, _)| r == DYN_FORM) as u64;
                         classes = gclasses;
                         self.stats.general_uses += 1;

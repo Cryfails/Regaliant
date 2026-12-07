@@ -339,6 +339,7 @@ impl StageIo {
             class_agnostic: std::sync::Arc::from([]),
             clip_info: None,
             mrt_split: 0,
+            mrt_classes: [0; 8],
             mrt_at: [0; 8],
             mrt_count: 0,
         }

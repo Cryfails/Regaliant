@@ -224,13 +224,14 @@ impl State {
             // functions the dispatch consumer checks them by), not the old core's prepared spec.
             let resources = resource_specs(&capture, &prepared.found.resources).map_err(|e| e.to_string())?;
             if lax_run {
+                // A cross-lane form the store's check refuses (`lanes::scan`) is taken as the translator emits it, and named.
+                let threads = u64::from(threads[0] & 0xFFFF) * u64::from(threads[1] & 0xFFFF) * u64::from(threads[2] & 0xFFFF);
+                let lds = u64::from(ComputeRegs::read(&capture.header).map_err(|e| e.to_string())?.lds_dwords()) * 4;
+                if lax::unproven_cross_lane(&prepared.insts, wave64, threads, lds).is_some() {
+                    row.lax.push(lax_forms::CROSS_LANE);
+                }
                 if row.lax.is_empty() {
                     return Err("not_lax".into());
-                }
-                // A cross-lane form no measurement proves (`lanes.rs`) is taken as the translator emits it, and named.
-                let threads = u64::from(threads[0] & 0xFFFF) * u64::from(threads[1] & 0xFFFF) * u64::from(threads[2] & 0xFFFF);
-                if lax::unproven_cross_lane(&prepared.insts, wave64, threads).is_some() {
-                    row.lax.push(lax_forms::CROSS_LANE);
                 }
             }
             let shape = ComputeShape { capture, wave64, resources, addresses: false };

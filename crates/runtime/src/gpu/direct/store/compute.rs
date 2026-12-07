@@ -1106,7 +1106,7 @@ pub(crate) fn load_programs_at(paths: Vec<PathBuf>) -> Result<(Vec<Lowered>, Cen
                 modifier: program.modifier, from_registers: program.from_registers,
             };
             let spec = program.cs.key_spec().map_err(Refusal::new)?;
-            let again = lower_with(&capture, spec.wave64, Some(&spec.resources), spec.bindless, spec.addresses)?;
+            let again = lower_with(&capture, spec.wave64, Some(&spec.resources), spec.bindless, spec.addresses, true)?;
             if again.program != program {
                 return Err(Refusal::new("compute_record_differs"));
             }
@@ -1206,7 +1206,7 @@ impl ComputeShape {
 
     /// The lowering of the shape.
     pub(crate) fn lower(&self) -> Result<Lowered, Refusal> {
-        lower_with(&self.capture, self.wave64, Some(&self.resources), super::tool::bindless_records(), self.addresses)
+        lower_with(&self.capture, self.wave64, Some(&self.resources), super::tool::bindless_records(), self.addresses, true)
     }
 }
 

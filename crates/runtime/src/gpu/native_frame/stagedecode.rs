@@ -849,6 +849,27 @@ pub(crate) fn one_form_images(resources: &mut [ResSpec], facts: &[(usize, transl
     Ok(())
 }
 
+/// The one form of a recorded stage's spec (the store tool's canonical program, `store::tool::canonical_program`): what `stage` gives a
+/// bound stage under the one form, made from the stage's code alone (the plan and the sampling instructions give the image facts,
+/// as `NativeStages::plan` does). The vertex stage writes its clip distances; the images are as `one_form_images` has them.
+pub(crate) fn one_form_recorded_spec(code: &[u32], spec: &mut Spec, vertex: bool) -> Result<(), String> {
+    let insts = rdna::decode_program(code).map_err(|e| format!("decode stored code: {}", e.0))?;
+    let plan = rdna::analysis::analyze_opts(&insts, spec.user_sgprs, spec.user_base, false);
+    if !plan.errors.is_empty() {
+        return Err("plan_errors".into());
+    }
+    let compared = compared_images(&insts, &plan);
+    let images: Vec<(usize, translate::MimgFacts)> = if plan.resources.iter().any(|r| r.kind == ResKind::Image) {
+        translate::mimg_facts(&insts, &plan).into_iter().filter(|(i, _)| plan.resources[*i].kind == ResKind::Image).collect()
+    } else {
+        Vec::new()
+    };
+    if vertex {
+        spec.clip_planes = true;
+    }
+    one_form_images(&mut spec.resources, &images, compared).map_err(str::to_string)
+}
+
 pub fn set_whole_rt(on: bool) {
     WHOLE_RT.store(on, std::sync::atomic::Ordering::Relaxed);
 }

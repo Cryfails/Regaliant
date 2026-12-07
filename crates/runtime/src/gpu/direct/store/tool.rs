@@ -387,6 +387,9 @@ pub(super) fn canonical_program(mut program: Program) -> Result<Program, String>
         let mut spec = program.vs.key_spec()?;
         spec.wave64 = inputs.wave64;
         spec.base_instance_sgpr = inputs.instance_location.map(|slot| 8 + u16::from(slot));
+        if crate::gpu::native_frame::stagedecode::one_form() {
+            crate::gpu::native_frame::stagedecode::one_form_recorded_spec(&program.vs.code, &mut spec, true)?;
+        }
         program.vs.spec = spec.to_words();
     }
     if let Some((stage, inputs)) = program.ps.as_mut().zip(pixel) {
@@ -398,6 +401,9 @@ pub(super) fn canonical_program(mut program: Program) -> Result<Program, String>
         if code.iter().any(|inst| inst.enc == rdna::Enc::Vintrp && inst.intrp_attr() as usize >= spec.ps_inputs.len()) {
             return Err(PIXEL_INPUT_CONTROL.into());
         }
+        if crate::gpu::native_frame::stagedecode::one_form() {
+            crate::gpu::native_frame::stagedecode::one_form_recorded_spec(&stage.code, &mut spec, false)?;
+        }
         spec.early_tests = inputs.early_tests;
         spec.early_ok = false;
         // Native recipes do not admit the LOD-statistics binding.
@@ -406,7 +412,7 @@ pub(super) fn canonical_program(mut program: Program) -> Result<Program, String>
         spec.mrt = std::array::from_fn(|slot| {
             let export_format = ((inputs.export_formats >> (4 * slot)) & 0xf) as u8;
             // A split slot (`MRT_SPLIT`, the one form) has no class: it writes all three.
-            let split = original[slot].class == rdna::translate::MRT_SPLIT && rdna::translate::mrt_untyped(export_format);
+            let split = (original[slot].class == rdna::translate::MRT_SPLIT || crate::gpu::native_frame::stagedecode::one_form()) && rdna::translate::mrt_untyped(export_format);
             let class = if split { rdna::translate::MRT_SPLIT } else { MrtClass::of_slot(MrtSpec { export_format, class: original[slot].class }, saved).map_or(0, MrtClass::spec_value) };
             MrtSpec { export_format, class }
         });

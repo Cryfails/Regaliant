@@ -2879,6 +2879,9 @@ fn image_with(tr: &mut T, ins: &Inst) -> R<()> {
                 let v = ad.take_int(tr, a16)?;
                 cs.push(tr.to_i(v)?);
             }
+            if let (ImageDim::D2Array, ImageDim::D2Array | ImageDim::D2, Some(&l)) = (idim, rdim, cs.get(2)) {
+                slice_guard(tr, ins, image, l, false, Layers::of(rdim, storage))?;
+            }
             let coord = int_coord(tr, idim, rdim, cs)?;
             let res = if storage {
                 // image_load_mip reads the level its operand selects.
@@ -3190,6 +3193,76 @@ fn ring_hole(tr: &mut T, code: u32, addr: Word, extra: Word) -> R<()> {
         }
         Ok(())
     })
+}
+
+/// Where the layer count a 2D-array instruction's slice is checked against comes from (`slice_guard`).
+#[derive(Clone, Copy)]
+enum Layers {
+    /// The view of a sampled image: its size query at level 0.
+    Sampled,
+    /// The view of a storage image: its size query.
+    Storage,
+    /// A 2D (not arrayed) resource: the one layer it is.
+    One,
+}
+
+impl Layers {
+    fn of(rdim: ImageDim, storage: bool) -> Layers {
+        match (rdim, storage) {
+            (ImageDim::D2, _) => Layers::One,
+            (_, true) => Layers::Storage,
+            _ => Layers::Sampled,
+        }
+    }
+}
+
+/// The slice operand of a 2D-array image instruction (DIM 5) is checked against the image's layers when the code does not prove it is
+/// 0 (`Plan::slice_zero`): a 2D T# the game reads with a 2D-array instruction is bound as a one-layer 2D array, so its slice 0 is the
+/// texel the console reads, and any other slice is a texel nothing here defines (RDNA 2 ISA, Table 45: only the 2D-array types
+/// hold a first and a last slice; Vulkan clamps a layer to the view, which is no definition of the console's). The lane checks that
+/// the rounded slice (a sample's float is rounded to nearest even, as the layer of a Vulkan array coordinate is; a load's is an
+/// integer) lies in `0..layers` of the bound view, `layers` read from the image at run time (`OpImageQuerySizeLod`), so one
+/// translation serves a 2D T# and a real 2D-array T#; a storage image (a load of a written resource) is queried without a level. A lane outside appends `CODE_IMAGE_SLICE_OUT_OF_RANGE` to the refusal ring
+/// (`addr` the slice's bits, `extra` the layers) and the draw is marked, never silently drawn as a guess. Cost: one size query, two
+/// compares and a branch per such instruction; nothing when the slice is proven 0 or there is no ring (the layout without one).
+fn slice_guard(tr: &mut T, ins: &Inst, image: Word, slice: Word, float: bool, view: Layers) -> R<()> {
+    if tr.ring_push.is_none() || tr.plan.slice_zero.get(&ins.pc).copied().unwrap_or(false) {
+        return Ok(());
+    }
+    let (f, bt) = (tr.t.f32, tr.t.bool_);
+    let z = tr.i(0);
+    let layers = match view {
+        // A storage image has no levels to query (`OpImageQuerySize`, as `image_get_resinfo` does for one); a sampled one its first.
+        Layers::Storage => {
+            let size = e(tr.b.image_query_size(tr.t.v3i, None, image))?;
+            e(tr.b.composite_extract(tr.t.i32, None, size, [2]))?
+        }
+        Layers::Sampled => {
+            let size = e(tr.b.image_query_size_lod(tr.t.v3i, None, image, z))?;
+            e(tr.b.composite_extract(tr.t.i32, None, size, [2]))?
+        }
+        // A 2D resource a 2D-array instruction reads (the code reads the T# in both forms): it is its one layer.
+        Layers::One => tr.i(1),
+    };
+    let in_range = if float {
+        let r = tr.glsl1(f, GLOp::RoundEven, slice)?;
+        let lf = e(tr.b.convert_s_to_f(f, None, layers))?;
+        let zero = tr.f(0.0);
+        let ge = e(tr.b.f_ord_greater_than_equal(bt, None, r, zero))?;
+        let lt = e(tr.b.f_ord_less_than(bt, None, r, lf))?;
+        e(tr.b.logical_and(bt, None, ge, lt))?
+    } else {
+        // A negative slice is a huge unsigned one.
+        let su = tr.to_u(slice)?;
+        let lu = tr.to_u(layers)?;
+        e(tr.b.u_less_than(bt, None, su, lu))?
+    };
+    let act = tr.active()?;
+    let out = e(tr.b.logical_not(bt, None, in_range))?;
+    let out = e(tr.b.logical_and(bt, None, out, act))?;
+    let bits = tr.to_u(slice)?;
+    let lu = tr.to_u(layers)?;
+    tr.guarded(out, &mut |tr| ring_hole(tr, super::ring::CODE_IMAGE_SLICE_OUT_OF_RANGE, bits, lu))
 }
 
 /// How a sampling instruction selects its level of detail (LOD statistics).
@@ -3510,6 +3583,9 @@ fn sample(tr: &mut T, ins: &Inst, name: &str, image: Word, img_ty: Word, si: Opt
         };
         let mut v: Vec<Word> = cs.iter().take(n_space).copied().collect();
         let layer = if is_array(idim) { cs.get(n_space).copied() } else { None };
+        if let (ImageDim::D2Array, ImageDim::D2Array | ImageDim::D2, Some(l)) = (idim, rdim, layer) {
+            slice_guard(tr, ins, image, l, true, Layers::of(rdim, false))?;
+        }
         if matches!(rdim, ImageDim::D1 | ImageDim::D1Array | ImageDim::D2 | ImageDim::D2Array) {
             if v.len() == 1 {
                 // Row centre of the height-1 host image.

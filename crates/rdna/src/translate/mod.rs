@@ -6010,6 +6010,27 @@ mod tests {
         assert_eq!(ors, 2);
     }
 
+    /// A vertex stage with `clip_planes` writes a two-element ClipDistance (near: z, far: w - z, each 1.0 when its bit of the clip
+    /// control dword is clear); without it the module has none.
+    #[test]
+    fn clip_planes_write_a_two_plane_clip_distance_only_when_asked() {
+        // exp pos0 v0, v1, v2, v3 done; s_endpgm
+        let words = [0xF800_0000 | (12 << 4) | 0xF | (1 << 11), 0x0302_0100, 0xBF81_0000];
+        let code = crate::decode_program(&words).unwrap();
+        let plan = crate::analysis::analyze(&code, 2, 0);
+        let count = |clip: bool| {
+            let mut spec = cs_spec([1, 1, 1]);
+            spec.stage = Stage::Vertex;
+            spec.clip_planes = clip;
+            let out = translate(&code, &plan, &spec).unwrap();
+            let mut loader = rspirv::dr::Loader::new();
+            rspirv::binary::parse_words(&out.spirv, &mut loader).unwrap();
+            loader.module().annotations.iter().filter(|i| i.class.opcode == spirv::Op::Decorate
+                && i.operands.iter().any(|o| matches!(o, rspirv::dr::Operand::BuiltIn(spirv::BuiltIn::ClipDistance)))).count()
+        };
+        assert_eq!((count(false), count(true)), (0, 1));
+    }
+
     /// The counting kernel (cs 0x10088aa500) sums the class masks with DPP
     /// and v_readlane; its lane 0 adds the wave's total: no election.
     #[test]

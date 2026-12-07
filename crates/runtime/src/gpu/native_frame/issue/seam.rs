@@ -743,6 +743,11 @@ pub struct FrameStart {
     /// What the frame that just ended may have written without the image store's record of it (a surface it wrote may be
     /// only partly right where one of these touched it).
     pub prev: PrevWrites,
+    /// The guest memory written since the session started by something that is not a command the image store records: what the
+    /// device wrote to buffers (shaders, command processor and DMA writes, fills, copy destinations, a write of unknown extent),
+    /// what the CPU wrote (the save's page lists, versions, changed blocks and holes) and what the replay mirrored, as of this
+    /// frame's start. The save's GPU texels (`Arena::gpu_image`) hold none of it.
+    pub memory: Arc<super::arena::RangeSet>,
 }
 
 /// What the frame that ended left that the image store cannot see in its own write record: the commands that were refused
@@ -1020,6 +1025,10 @@ pub trait ImageStore {
     /// Empty by default.
     fn written_bases(&self) -> BTreeSet<u64> {
         BTreeSet::new()
+    }
+    /// The guest memory of those surfaces ([`ImageStore::written_bases`]): another surface that shares it holds what they wrote.
+    fn written_ranges(&self) -> super::arena::RangeSet {
+        super::arena::RangeSet::default()
     }
 }
 

@@ -49,21 +49,54 @@ pub struct GpuCarry {
     surfaces: BTreeSet<u64>,
     /// The surfaces (guest base) a command of an earlier frame wrote or tried to write, all frames so far.
     pub written: BTreeSet<u64>,
+    /// The guest memory of every surface a command of an earlier frame wrote or tried to write: a surface that overlaps another
+    /// surface's memory holds what that command wrote there.
+    written_ranges: RangeSet,
+    /// Every other write between the session's start and now that the replay knows of: what the device wrote to guest memory
+    /// (shaders, command processor and DMA writes, fills, copy destinations, a write of unknown extent: everything), what the
+    /// CPU wrote (the save's `cpuw` pages, its `cpuv` page versions, the blocks whose bytes changed from one frame's list to the
+    /// next, the CPU save holes' blocks and pages, the pages the replay swapped), and what the walk mirrored into the process's
+    /// copy. Each frame's own are in from its start; the first frame's are kept for the second, because the session starts at the
+    /// hold before the first frame's commands.
+    memory: RangeSet,
+    /// The CPU may have written anywhere (a save that holds GPU texels and no `cpuw` list for a frame).
+    cpu_unknown: bool,
+    /// A frame after the first has started: the texels are looked at as an earlier session's.
+    active: bool,
 }
 
 impl GpuCarry {
     /// A frame ended: `prev` is what its refused and skipped commands may have written, `written` the image store's surfaces
-    /// written or tried so far.
-    pub fn frame(&mut self, prev: &super::seam::PrevWrites, written: BTreeSet<u64>) {
+    /// written or tried so far, `written_ranges` their guest memory.
+    pub fn frame(&mut self, prev: &super::seam::PrevWrites, written: BTreeSet<u64>, written_ranges: &RangeSet) {
+        self.active = true;
         self.unknown |= prev.unknown_writer;
         self.ranges.union_with(&prev.ranges);
         self.surfaces.extend(prev.surfaces.iter().copied());
         self.written = written;
+        self.written_ranges.union_with(written_ranges);
+    }
+
+    /// The memory the replay knows was written since the session started, by the device or by the CPU, as of the frame loaded last
+    /// (see `memory`): what a surface kept from the save's texels must not meet, whether it is made later or kept.
+    pub fn memory(&self) -> Arc<RangeSet> {
+        let mut all = self.memory.clone();
+        if self.cpu_unknown {
+            all.add(0, u64::MAX);
+        }
+        Arc::new(all)
     }
 
     /// Whether the texels of a surface over `r` may be older than the device's contents.
     pub fn dirty(&self, r: GuestRange) -> bool {
-        self.unknown || self.surfaces.contains(&r.base) || self.ranges.overlaps(r.base, r.base.saturating_add(r.len))
+        let end = r.base.saturating_add(r.len);
+        self.active
+            && (self.unknown
+                || self.cpu_unknown
+                || self.surfaces.contains(&r.base)
+                || self.ranges.overlaps(r.base, end)
+                || self.memory.overlaps(r.base, end)
+                || self.written_ranges.overlaps(r.base, end))
     }
 }
 
@@ -569,6 +602,14 @@ fn block_kind(name: &str) -> bool {
     matches!(name, "block_not_snapshotted" | "gpu_write_not_undone" | "cpu_write_during_frame" | "gpu_home_not_written_back")
 }
 
+/// The pages the CPU wrote during frame `frame` (`cpuw-<i>.pages`): None when the save has no such list for the frame.
+fn cpuw_pages(dir: &std::path::Path, frame: usize) -> Result<Option<Vec<u64>>, String> {
+    if !dir.join(format!("cpuw-{frame}.pages")).exists() {
+        return Ok(None);
+    }
+    super::super::savefmt::read_cpuw_pages(dir, frame).map(Some)
+}
+
 /// The page the CPU-write kinds name (`save.rs` `PAGE`; `resolve_cpu` and `post_holes` print the page's base address).
 const SAVE_PAGE: u64 = 4096;
 
@@ -850,7 +891,8 @@ impl GpuArena {
     fn load_frame(&mut self, frame: usize, dirty: &RangeSet) -> Result<BTreeSet<u64>, String> {
         let save = self.host.save().clone();
         // A page the replay swapped no longer holds what was uploaded: its block is sent again if this frame lists it.
-        for (page, _) in std::mem::take(&mut *self.cpu_dev.lock().unwrap()) {
+        let swapped = std::mem::take(&mut *self.cpu_dev.lock().unwrap());
+        for (page, _) in &swapped {
             self.uploaded.remove(&(page & !(BLOCK_BYTES - 1)));
         }
         let list = save.frame_blocks(frame)?;
@@ -895,6 +937,39 @@ impl GpuArena {
         self.prev_list = Some(list);
         self.save_holes = save.meta.holes[frame].clone();
         self.cpu_vers = Arc::new(save.cpu_versions(frame)?.unwrap_or_default());
+        // What wrote guest memory since the session started, besides the commands the image store records (`GpuCarry::memory`):
+        // the frame before's device writes (`dirty`, which holds a write of unknown extent as the whole arena), the blocks whose
+        // bytes changed, and the CPU's writes in this frame (every kind the save records).
+        self.carry.memory.union_with(dirty);
+        for a in &changed {
+            self.carry.memory.add(*a, *a + BLOCK_BYTES);
+        }
+        for v in self.cpu_vers.iter() {
+            self.carry.memory.add(v.page, v.page + SAVE_PAGE);
+        }
+        for (name, a) in &self.save_holes {
+            if block_kind(name) {
+                let b = *a & !(BLOCK_BYTES - 1);
+                self.carry.memory.add(b, b + BLOCK_BYTES);
+            } else if page_kind(name) {
+                let p = *a & !(SAVE_PAGE - 1);
+                self.carry.memory.add(p, p + SAVE_PAGE);
+            }
+        }
+        for (page, _) in &swapped {
+            self.carry.memory.add(*page & !(SAVE_PAGE - 1), (*page & !(SAVE_PAGE - 1)) + SAVE_PAGE);
+        }
+        match cpuw_pages(&save.dir, frame) {
+            Ok(Some(pages)) => {
+                for p in pages {
+                    self.carry.memory.add(p, p + SAVE_PAGE);
+                }
+            }
+            // The save lists no pages the CPU wrote in this frame: the CPU's writes are not known, and a surface made from GPU texels
+            // cannot be said to hold what the device does.
+            Ok(None) => self.carry.cpu_unknown = true,
+            Err(e) => return Err(e),
+        }
         // The images were read at the hold that starts saved frame 0: they are the contents of a session that starts there. The
         // device holds them from then on and they are loaded once (a frame after the first keeps the texels in memory, and
         // `gpu_image` hands one out only for a surface nothing wrote since: `carry_frame`).
@@ -915,8 +990,14 @@ impl GpuArena {
     /// started with (`gpu_images`). `prev` is the frame that ended (its refused and skipped writes), `written` the image store's
     /// surfaces a command wrote or tried to write (`ImageStore::written_bases`, all frames so far). Called once per frame after
     /// the first, before its commands.
-    pub fn carry_frame(&mut self, prev: &super::seam::PrevWrites, written: BTreeSet<u64>) {
-        self.carry.frame(prev, written);
+    pub fn carry_frame(&mut self, prev: &super::seam::PrevWrites, written: BTreeSet<u64>, written_ranges: &RangeSet) {
+        self.carry.frame(prev, written, written_ranges);
+    }
+
+    /// The memory written since the session started that the save and the replay know of (`GpuCarry::memory`), as of the frame
+    /// loaded last.
+    pub fn carry_memory(&self) -> Arc<RangeSet> {
+        self.carry.memory()
     }
 
     /// The current frame's submission numbering (`submission_map` of its trace's records).
@@ -1214,24 +1295,47 @@ mod tests {
     const B: u64 = BLOCK_BYTES;
 
     #[test]
-    fn the_sessions_gpu_texels_are_dirty_only_where_a_command_that_did_not_run_may_have_written() {
+    fn the_sessions_gpu_texels_are_dirty_only_where_something_may_have_written() {
         use super::super::seam::PrevWrites;
         let r = |base, len| GuestRange { base, len };
+        let none = RangeSet::default();
         // The first frame, and a frame after nothing skipped or written anything: the texels are the contents.
         let mut c = GpuCarry::default();
         assert!(!c.dirty(r(0x10_0000, 0x1000)));
-        c.frame(&PrevWrites::default(), BTreeSet::new());
+        c.frame(&PrevWrites::default(), BTreeSet::new(), &none);
         assert!(!c.dirty(r(0x10_0000, 0x1000)) && c.written.is_empty());
         // Memory a skipped command wrote meets one surface and not the next; the surface named by base is dirty.
         let mut ranges = RangeSet::default();
         ranges.add(0x10_0800, 0x10_0900);
-        c.frame(&PrevWrites { ranges: Arc::new(ranges), surfaces: Arc::new([0x30_0000u64].into_iter().collect()), ..PrevWrites::default() }, [0x40_0000u64].into_iter().collect());
+        c.frame(&PrevWrites { ranges: Arc::new(ranges), surfaces: Arc::new([0x30_0000u64].into_iter().collect()), ..PrevWrites::default() }, [0x40_0000u64].into_iter().collect(), &none);
         assert!(c.dirty(r(0x10_0000, 0x1000)) && !c.dirty(r(0x20_0000, 0x1000)) && c.dirty(r(0x30_0000, 0x10)));
         assert!(c.written.contains(&0x40_0000));
         // An unknown writer makes every surface dirty, for every later frame; a later frame's quiet does not clear it.
-        c.frame(&PrevWrites { unknown_writer: true, ..PrevWrites::default() }, BTreeSet::new());
-        c.frame(&PrevWrites::default(), BTreeSet::new());
+        c.frame(&PrevWrites { unknown_writer: true, ..PrevWrites::default() }, BTreeSet::new(), &none);
+        c.frame(&PrevWrites::default(), BTreeSet::new(), &none);
         assert!(c.dirty(r(0x20_0000, 0x1000)));
+    }
+
+    #[test]
+    fn the_sessions_gpu_texels_are_dirty_where_the_device_or_the_cpu_wrote_memory_or_another_surface_did() {
+        use super::super::seam::PrevWrites;
+        let r = |base, len| GuestRange { base, len };
+        let quiet = PrevWrites::default();
+        let mut c = GpuCarry::default();
+        // What the first frame's save says the CPU wrote and the device wrote is kept for the second, not held against the first.
+        c.memory.add(0x50_0000, 0x50_1000);
+        assert!(!c.dirty(r(0x50_0000, 0x1000)), "the first frame is the session's start");
+        c.frame(&quiet, BTreeSet::new(), &RangeSet::default());
+        assert!(c.dirty(r(0x50_0800, 0x10)) && c.dirty(r(0x4f_0000, 0x2_0000)) && !c.dirty(r(0x60_0000, 0x1000)));
+        assert!(c.memory().overlaps(0x50_0000, 0x50_0001) && !c.memory().overlaps(0x60_0000, 0x60_0001));
+        // Another surface's write over the same memory.
+        let mut wr = RangeSet::default();
+        wr.add(0x70_0000, 0x71_0000);
+        c.frame(&quiet, BTreeSet::new(), &wr);
+        assert!(c.dirty(r(0x70_8000, 0x100)) && !c.dirty(r(0x71_0000, 0x100)));
+        // A save with no page list of the CPU's writes: nothing is known to be clean.
+        c.cpu_unknown = true;
+        assert!(c.dirty(r(0x90_0000, 0x10)) && c.memory().overlaps(0x90_0000, 0x90_0001));
     }
 
     #[test]

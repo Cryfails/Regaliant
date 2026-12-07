@@ -40,6 +40,7 @@ use super::dccextent;
 use super::compute::GuestRange;
 use super::detile::{NativeLayout, Refusal, SurfaceDesc};
 use super::metaclear;
+use super::issue::arena::RangeSet;
 use super::issue::seam::{Arena, Area, DumpFacts, FrameStart, Hole, ImageStore, ImageUses, Io, PrevWrites, Surface, Unrun, Use, hole};
 use super::regs::Regs;
 use crate::gpu::desc::Tsharp;
@@ -1367,6 +1368,8 @@ pub struct NativeImages {
     /// The surfaces (guest base) a command of an earlier frame wrote, tried to write, or a refused or skipped one would have
     /// written: the save's GPU texels (`Arena::gpu_image`) are not their contents any more.
     session_written: BTreeSet<u64>,
+    /// The guest memory of those surfaces: another surface that shares it holds what they wrote.
+    session_written_ranges: RangeSet,
     /// Guest ranges (start, end, byte) a recorded dispatch proved filled with one byte this frame, with no later write
     /// recorded over them: a surface made from such memory is cleared, not uploaded.
     fills: Vec<(u64, u64, u8)>,
@@ -1815,7 +1818,7 @@ fn family_of_spec(s: &TextureSpec) -> Family {
 
 impl NativeImages {
     pub fn new() -> NativeImages {
-        NativeImages { lax_unread: false, last_sampler_field: "", surfaces: HashMap::new(), parked: HashMap::new(), grown: 0, ledger: WriteLedger::default(), samplers: HashMap::new(), sampler_states: HashMap::new(), compare_formats: HashMap::new(), staging: Vec::new(), frame_no: 0, graveyard: Vec::new(), stencil_of: HashMap::new(), touches: [0; 3], touches_native: [0; 3], session_written: BTreeSet::new(), fills: Vec::new(), fill_lines: Vec::new(), meta: metaclear::Pending::default(), overlap: HashMap::new(), alias_last: 0, stand: standin::State::default(), cube_limits: HashMap::new() }
+        NativeImages { lax_unread: false, last_sampler_field: "", surfaces: HashMap::new(), parked: HashMap::new(), grown: 0, ledger: WriteLedger::default(), samplers: HashMap::new(), sampler_states: HashMap::new(), compare_formats: HashMap::new(), staging: Vec::new(), frame_no: 0, graveyard: Vec::new(), stencil_of: HashMap::new(), touches: [0; 3], touches_native: [0; 3], session_written: BTreeSet::new(), session_written_ranges: RangeSet::default(), fills: Vec::new(), fill_lines: Vec::new(), meta: metaclear::Pending::default(), overlap: HashMap::new(), alias_last: 0, stand: standin::State::default(), cube_limits: HashMap::new() }
     }
 
     /// Removes `lo..hi` from the proven fills (a write was recorded there).
@@ -3860,6 +3863,10 @@ impl ImageStore for NativeImages {
         self.session_written.clone()
     }
 
+    fn written_ranges(&self) -> RangeSet {
+        self.session_written_ranges.clone()
+    }
+
     fn carry_note(&self) -> Option<String> {
         let (t, n) = (self.touches, self.touches_native);
         Some(format!("surfaces of earlier frames met: kept {} (native-made {}), kept named {} (native-made {}), replaced {} (native-made {})", t[0], n[0], t[1], n[1], t[2], n[2]))
@@ -3886,6 +3893,15 @@ impl ImageStore for NativeImages {
             if e.saved_gpu && !e.native_made && carried_incomplete(&f.prev, *base, e.range, e.stencil, any_layer(&self.ledger.refused, *base) || any_level(&self.ledger.attempted, *base)) {
                 e.incomplete = true;
             }
+            // Memory something other than a recorded image write changed since the session started (a shader, copy or DMA write to a
+            // buffer over it, a CPU write, a block whose bytes changed, another surface's write over the same memory): the save's
+            // texels are not what it holds.
+            if e.saved_gpu && !e.native_made && !e.incomplete {
+                let meets = |(start, len): (u64, u64)| f.memory.overlaps(start, start.saturating_add(len)) || self.session_written_ranges.overlaps(start, start.saturating_add(len));
+                if e.range.map_or(f.memory.len() > 0, meets) || e.stencil.is_some_and(meets) {
+                    e.incomplete = true;
+                }
+            }
             match e.range {
                 Some((start, len)) => e.stale |= meets_block(&f.changed, start, len),
                 None => e.stale = true,
@@ -3911,12 +3927,21 @@ impl ImageStore for NativeImages {
         }
         // The surfaces this frame's commands wrote or tried to write: the save's texels are no longer theirs.
         let l = &self.ledger;
-        self.session_written.extend(l.attempted.iter().map(|k| k.0).chain(l.recorded.iter().map(|k| k.0)).chain(l.refused.iter().map(|k| k.0)));
+        let mut now: BTreeSet<u64> = l.attempted.iter().map(|k| k.0).chain(l.recorded.iter().map(|k| k.0)).chain(l.refused.iter().map(|k| k.0)).collect();
         for (b, list) in &self.parked {
             if list.iter().any(|p| !p.rows.attempted.is_empty() || !p.rows.recorded.is_empty() || !p.rows.refused.is_empty()) {
-                self.session_written.insert(*b);
+                now.insert(*b);
             }
         }
+        for b in &now {
+            let shapes = self.surfaces.get(b).into_iter().map(|e| (e.range, e.stencil)).chain(self.parked.get(b).into_iter().flatten().map(|p| (p.e.range, p.e.stencil)));
+            for (range, plane) in shapes {
+                for (start, len) in range.into_iter().chain(plane) {
+                    self.session_written_ranges.add(start, start.saturating_add(len));
+                }
+            }
+        }
+        self.session_written.extend(now);
         // `written()` and the final copy mean the frame's own writes: the record starts empty.
         self.ledger = WriteLedger { log_on: self.ledger.log_on, cmd: Unrun::NO_CMD, ..WriteLedger::default() };
         self.fills.clear();

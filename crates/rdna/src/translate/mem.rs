@@ -1640,6 +1640,9 @@ pub fn buffer(tr: &mut T, ins: &Inst) -> R<()> {
         return Ok(()); // cache invalidations
     }
     let var = tr.buffers[&r];
+    if matches!(tr.spec.resources.get(r), Some(ResSpec::Buffer { format: super::FORMAT_NATIVE, .. })) && name.contains("_format_") {
+        return native_formatted(tr, ins, r);
+    }
     if gpu_resolved(tr, r) {
         let v = rt_vsharp(tr, r, ins.buf_srsrc() as u32)?;
         check_rt_base(tr, v)?;
@@ -1659,6 +1662,112 @@ pub fn buffer(tr: &mut T, ins: &Inst) -> R<()> {
     tr.rt_vsharp = None;
     tr.rt_word3 = None;
     res
+}
+
+/// A formatted access of a `FORMAT_NATIVE` resource (`fmtplan`): the card's own unit converts, the shader only moves the
+/// converted components between the unit and the registers.
+///
+/// * A vertex attribute load: the components of the input variable the draw's vertex input state feeds (Vulkan: "Fetching Vertex
+///   Input Attribute": a format with fewer components than the variable gives 0, 0, 0 and 1 for the missing ones, as a buffer
+///   format load does for the components its format lacks).
+fn native_formatted(tr: &mut T, ins: &Inst, r: usize) -> R<()> {
+    if let Some(ir) = tr.texel.get(&r).copied() {
+        return texel_access(tr, ins, r, ir);
+    }
+    if !tr.attr_vars.contains_key(&ins.pc) {
+        return Err(format!("{:#x}: formatted access of resource {r} has no vertex attribute", ins.pc));
+    }
+    let (var, vty) = tr.attr_vars[&ins.pc];
+    let n = tr.fmt_plan.as_ref().and_then(|p| p.attrs.iter().find(|a| a.pc == ins.pc)).map(|a| a.comps).ok_or("an attribute without its plan")? as usize;
+    let val = e(tr.b.load(vty, None, var, None, []))?;
+    let scalar = if vty == tr.t.v4f { tr.t.f32 } else if vty == tr.t.v4i { tr.t.i32 } else { tr.t.u32 };
+    let vd = ins.vdst() as u32;
+    for k in 0..n {
+        let c = e(tr.b.composite_extract(scalar, None, val, [k as u32]))?;
+        let c = tr.to_u(c)?;
+        tr.set_vreg(vd + k as u32, c)?;
+    }
+    Ok(())
+}
+
+/// A formatted access of a texel buffer resource: an `OpImageFetch` (or `OpImageRead` of a storage view) or `OpImageWrite` of
+/// the table's texel buffer view, whose format unit converts. The view is the V#'s range with the V#'s format and the V#'s
+/// stride is the element size (the draw checks both and refuses by name otherwise), so the texel index is the instruction's
+/// index plus its constant byte offset over the stride, and an index at or past the range's texel count reads zero in every
+/// component and writes nothing, as a buffer access past NUM_RECORDS does (RDNA 2 ISA, Table 35).
+fn texel_access(tr: &mut T, ins: &Inst, r: usize, ir: super::ImageRes) -> R<()> {
+    let acc = tr.fmt_plan.as_ref().and_then(|p| p.texels.iter().find(|a| a.pc == ins.pc)).copied().ok_or("a texel access without its plan")?;
+    let (u, b) = (tr.t.u32, tr.t.bool_);
+    let (res_ty, comp_ty) = match ir.class {
+        NumClass::Float => (tr.t.v4f, tr.t.f32),
+        NumClass::Sint => (tr.t.v4i, tr.t.i32),
+        NumClass::Uint => (tr.t.v4u, u),
+        NumClass::Any => return Err("a texel buffer with no class".into()),
+    };
+    let one = tr.u(1);
+    let stride = tr.res_info(r, 1)?;
+    let stride = tr.glsl2(u, GLOp::UMax, stride, one)?;
+    let len = tr.res_info(r, 2)?;
+    let count = e(tr.b.u_div(u, None, len, stride))?;
+    let idx = if acc.idxen { tr.vreg(ins.buf_vaddr() as u32)? } else { tr.u(0) };
+    let off = if acc.offset != 0 {
+        let k = tr.u(acc.offset);
+        e(tr.b.u_div(u, None, k, stride))?
+    } else {
+        tr.u(0)
+    };
+    // idx + off < count without wrapping.
+    let below = e(tr.b.u_less_than(b, None, idx, count))?;
+    let room = e(tr.b.i_sub(u, None, count, idx))?;
+    let fits = e(tr.b.u_greater_than(b, None, room, off))?;
+    let inr = e(tr.b.logical_and(b, None, below, fits))?;
+    let at = e(tr.b.i_add(u, None, idx, off))?;
+    let z = tr.u(0);
+    let coord = e(tr.b.select(u, None, inr, at, z))?;
+    let p = tr.bindless_element(ir.var, ir.img_ty, ir.bind.ok_or("a texel buffer without its index")?)?;
+    let image = e(tr.b.load(ir.img_ty, None, p, None, []))?;
+    let vd = ins.vdst() as u32;
+    if !acc.store {
+        let texel = if ir.storage {
+            tr.b.capability(Capability::StorageImageReadWithoutFormat);
+            e(tr.b.image_read(res_ty, None, image, coord, None, []))?
+        } else {
+            e(tr.b.image_fetch(res_ty, None, image, coord, None, []))?
+        };
+        let zero = match ir.class {
+            NumClass::Float => tr.f(0.0),
+            NumClass::Sint => tr.i(0),
+            _ => tr.u(0),
+        };
+        for k in 0..acc.comps as u32 {
+            let c = e(tr.b.composite_extract(comp_ty, None, texel, [k]))?;
+            let c = e(tr.b.select(comp_ty, None, inr, c, zero))?;
+            let c = tr.to_u(c)?;
+            tr.set_vreg(vd + k, c)?;
+        }
+        return Ok(());
+    }
+    if !ir.storage {
+        return Err("a texel store through a sampled view".into());
+    }
+    tr.b.capability(Capability::StorageImageWriteWithoutFormat);
+    let mut comps = Vec::new();
+    for k in 0..4u32 {
+        comps.push(if k < acc.comps as u32 {
+            let v = tr.store_vreg(vd + k)?;
+            e(tr.b.bitcast(comp_ty, None, v))?
+        } else {
+            match ir.class {
+                NumClass::Float => tr.f(0.0),
+                NumClass::Sint => tr.i(0),
+                _ => tr.u(0),
+            }
+        });
+    }
+    let texel = e(tr.b.composite_construct(res_ty, None, comps))?;
+    let act = tr.active()?;
+    let go = e(tr.b.logical_and(b, None, act, inr))?;
+    tr.guarded(go, &mut |tr| ok(tr.b.image_write(image, coord, texel, None, [])))
 }
 
 /// GLOBAL instructions with an SGPR base: the base is a bound resource.

@@ -559,6 +559,7 @@ fn io(code_hash: u64, bindings: Vec<tr::Binding>, resources: Vec<Resolved>) -> S
         mrt_classes: [0; 8],
         mrt_at: [0; 8],
         mrt_count: 0,
+        fmt: Default::default(),
     }
 }
 

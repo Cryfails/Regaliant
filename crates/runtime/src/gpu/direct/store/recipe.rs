@@ -255,6 +255,8 @@ pub(super) fn mode_clause(t: &Translated) -> Option<&'static str> {
         BindingKind::Address(_) if spec.addresses && spec.bindless => None,
         BindingKind::Address(_) => Some("binding_address"),
         BindingKind::Marks => Some("binding_marks"),
+        BindingKind::TexelBuffer(_) if spec.bindless => None,
+        BindingKind::TexelBuffer(_) => Some("binding_texel_buffer"),
         BindingKind::SgprData | BindingKind::SgprUniform => Some("binding_sgpr_twice"),
     })
 }

@@ -66,6 +66,7 @@
 mod active;
 mod alu;
 pub mod export_class;
+pub mod fmtplan;
 pub mod gs;
 mod mem;
 pub mod native;
@@ -338,6 +339,12 @@ pub struct PsInput {
 /// format the title binds there (the runtime's compute stages, buffers the
 /// program only loads formatted).
 pub const FORMAT_RT: u8 = 0xFF;
+
+/// `ResSpec::Buffer` format: a formatted access (`buffer_load_format_*`, `buffer_store_format_*`, `tbuffer_*`) is converted by the
+/// card's own units, not by the shader: the program's own code decides whether each resource's accesses are vertex input
+/// attributes or texel buffer elements (`fmtplan::format_plan`), and the draw gives the unit the V#'s format. One translation
+/// serves every format the title binds there; no shader decodes a format or a swizzle.
+pub const FORMAT_NATIVE: u8 = 0xFE;
 
 /// [`FORMAT_RT`]'s table entry of a unified format: the component widths
 /// (6 bits each from bit 0, component X first) and the number class (bits
@@ -911,7 +918,10 @@ pub const BINDLESS_SAMPLERS: u32 = 0;
 /// Elements of the sampler array. Vulkan's minimum for `maxSamplerAllocationCount` is 4000.
 pub const BINDLESS_SAMPLER_SLOTS: u32 = 2048;
 /// The image view kinds the table has an array for: the host view type a shader image dimension is bound with.
-pub const BINDLESS_DIMS: u32 = 7;
+pub const BINDLESS_DIMS: u32 = 8;
+/// The last array kind: texel buffers (`BindingKind::TexelBuffer`), a sampled array of uniform texel buffer views and a storage
+/// array of storage texel buffer views for each numeric class.
+pub const BINDLESS_DIM_TEXEL: u32 = 7;
 /// Elements of the array of 2D float sampled images (the common kind), and of every other image array.
 pub const BINDLESS_SLOTS_2D_FLOAT: u32 = 65536;
 pub const BINDLESS_SLOTS_OTHER: u32 = 4096;
@@ -1051,6 +1061,10 @@ pub enum BindingKind {
     Address(usize),
     /// u32 array: mirror mode's written-bit map (`Spec::write_marks`).
     Marks,
+    /// A formatted buffer resource read or written through a texel buffer view (`FORMAT_NATIVE`, `fmtplan::Form::Texel`): an
+    /// element of the bindless table's texel buffer arrays (`BINDLESS_DIM_TEXEL`; storage when its binding is a storage one),
+    /// at the index the bind block holds.
+    TexelBuffer(usize),
 }
 
 /// Size of the global data share.
@@ -1099,7 +1113,7 @@ impl Binding {
     /// Plan resource index of a resource binding.
     pub fn kind_resource(&self) -> Option<usize> {
         match self.kind {
-            BindingKind::Buffer(i) | BindingKind::Address(i) | BindingKind::Image(i) | BindingKind::ImageAlt(i) | BindingKind::StorageImage(i) | BindingKind::StorageImageMips(i) | BindingKind::ImageArray(i) | BindingKind::Sampler(i) | BindingKind::CompareSampler(i) => Some(i),
+            BindingKind::Buffer(i) | BindingKind::Address(i) | BindingKind::Image(i) | BindingKind::ImageAlt(i) | BindingKind::StorageImage(i) | BindingKind::StorageImageMips(i) | BindingKind::ImageArray(i) | BindingKind::Sampler(i) | BindingKind::CompareSampler(i) | BindingKind::TexelBuffer(i) => Some(i),
             _ => None,
         }
     }
@@ -1523,6 +1537,12 @@ pub(crate) struct T<'a> {
     /// of 128 entries, made when the spec has such a buffer), and the
     /// instruction's V# word 3 while a typed access is translated.
     pub fmt_table: Option<Word>,
+    /// `FORMAT_NATIVE`: the program's formatted accesses by unit (`fmtplan::format_plan`), and each vertex attribute load's
+    /// input variable and vector type.
+    pub fmt_plan: Option<fmtplan::FormatPlan>,
+    pub attr_vars: HashMap<u32, (Word, Word)>,
+    /// `FORMAT_NATIVE`: the texel buffer array each texel resource reads or writes through (`bind`: its index dword).
+    pub texel: HashMap<usize, ImageRes>,
     pub rt_word3: Option<Word>,
     /// Wave-mask mode: pcs of the mask writes that produce complete masks.
     pub complete: crate::HashSet<u32>,
@@ -3336,6 +3356,9 @@ pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
         uniformity: crate::uniform::analyze(code),
         lockstep: false,
         fmt_table: None,
+        fmt_plan: None,
+        attr_vars: HashMap::default(),
+        texel: HashMap::default(),
         rt_word3: None,
         vote: None,
         vote_ctr: None,
@@ -3741,6 +3764,46 @@ pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
         let inst = rspirv::dr::Instruction::new(spirv::Op::Variable, Some(pt), Some(id), vec![Operand::StorageClass(StorageClass::Private), Operand::IdRef(init)]);
         tr.b.module_mut().types_global_values.push(inst);
         tr.fmt_table = Some(id);
+    }
+    if tr.spec.resources.iter().any(|r| matches!(r, ResSpec::Buffer { format: FORMAT_NATIVE, .. })) {
+        let fp = fmtplan::format_plan(code, plan, tr.spec.stage == Stage::Vertex).map_err(str::to_string)?;
+        // Each vertex attribute is an input of the class the code uses its value as (Vulkan: the variable's numeric type must
+        // match the attribute format's).
+        for a in &fp.attrs {
+            let ty = match a.class {
+                NumClass::Float => tr.t.v4f,
+                NumClass::Sint => tr.t.v4i,
+                NumClass::Uint => tr.t.v4u,
+                NumClass::Any => return Err("an attribute with no class".into()),
+            };
+            let v = tr.input(ty, None, Some(a.location));
+            tr.attr_vars.insert(a.pc, (v, ty));
+        }
+        // Each texel buffer resource is an element of the bindless table's array of its class (sampled, or storage when the
+        // program stores through it).
+        for &(res, form) in &fp.forms {
+            if form != fmtplan::Form::Texel {
+                continue;
+            }
+            if !tr.spec.bindless {
+                return Err("texel buffers are elements of the bindless table".into());
+            }
+            let (class, storage) = fp.texel_of(res).ok_or("a texel resource without accesses")?;
+            let sampled_ty = match class {
+                NumClass::Float => tr.t.f32,
+                NumClass::Sint => tr.t.i32,
+                NumClass::Uint => tr.t.u32,
+                NumClass::Any => return Err("a texel buffer with no class".into()),
+            };
+            tr.b.capability(if storage { Capability::ImageBuffer } else { Capability::SampledBuffer });
+            let img_ty = tr.b.type_image(sampled_ty, spirv::Dim::DimBuffer, 0, 0, 0, if storage { 2 } else { 1 }, spirv::ImageFormat::Unknown, None);
+            let binding = if storage { bindless_storage_binding(BINDLESS_DIM_TEXEL, class) } else { bindless_sampled_binding(BINDLESS_DIM_TEXEL, class) };
+            let v = tr.bindless_array(img_ty, binding);
+            tr.bindings.push(Binding { binding, kind: BindingKind::TexelBuffer(res) });
+            let bind = Some(bind_info_offset(plan) + BIND_INFO_DWORDS * res as u32);
+            tr.texel.insert(res, ImageRes { var: v, img_ty, dim: ImageDim::D2, class, storage, depth: false, mips: false, bind });
+        }
+        tr.fmt_plan = Some(fp);
     }
     for ins in code {
         if let Some((true, vgpr, lane)) = ins.const_lane_op() {

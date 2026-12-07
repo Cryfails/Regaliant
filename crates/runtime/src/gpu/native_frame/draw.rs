@@ -101,6 +101,7 @@ pub mod refusal {
             K::LodStats => "binding_kind_unsupported:lod_stats",
             K::Address(_) => "binding_kind_unsupported:address",
             K::Marks => "binding_kind_unsupported:marks",
+            K::TexelBuffer(_) => "binding_kind_unsupported:texel_buffer",
             K::SgprData | K::SgprUniform | K::Buffer(_) | K::Image(_) | K::Sampler(_) | K::CompareSampler(_) | K::Watchdog => BINDING_KIND,
         }
     }
@@ -294,6 +295,9 @@ pub struct StageIo {
     pub mrt_classes: [u8; 8],
     pub mrt_at: [u32; 8],
     pub mrt_count: u32,
+    /// What the stage's formatted buffers are to the card's own units (`rdna::translate::fmtplan`): its vertex input attributes
+    /// and texel buffer accesses.
+    pub fmt: std::sync::Arc<rdna::translate::fmtplan::FormatPlan>,
 }
 
 /// A stage that reads its buffers by device address (`Spec::addresses`): the lane writes each resource's address entry into the
@@ -342,6 +346,7 @@ impl StageIo {
             mrt_classes: [0; 8],
             mrt_at: [0; 8],
             mrt_count: 0,
+            fmt: Default::default(),
         }
     }
 
@@ -398,6 +403,7 @@ impl StageIo {
             mrt_classes: std::array::from_fn(|n| tr::mrt_slot_classes(&tr.spec.mrt[n]).iter().fold(0, |m, &c| m | 1 << c)),
             mrt_at: tr::mrt_locations(&tr.spec.mrt, tr.out.mrt_mask),
             mrt_count: tr::mrt_location_count(&tr.spec.mrt, tr.out.mrt_mask),
+            fmt: tr.format_plan(insts),
         }
     }
 }
@@ -653,6 +659,18 @@ pub trait DrawDevice {
     /// The device address of `buffer` (a stage that reads its buffers by address, `Addressing`).
     fn address_of(&mut self, _buffer: vk::Buffer) -> Result<u64, &'static str> {
         Err(refusal::BUFFER_UNRESOLVED)
+    }
+    /// Sets the vertex input state and binds the vertex buffers of `input` (`vkCmdSetVertexInputEXT`, `vkCmdBindVertexBuffers2`).
+    fn set_vertex_input(&mut self, _cb: vk::CommandBuffer, _input: &super::vtxin::VertexInput) -> Result<(), &'static str> {
+        Err(super::fmtbuf::refusal::VERTEX_INPUT_UNAVAILABLE)
+    }
+    /// The device's limits for vertex attributes and texel buffers (`fmtbuf::Limits`).
+    fn fmt_limits(&self) -> super::fmtbuf::Limits {
+        super::fmtbuf::Limits::GUARANTEED
+    }
+    /// Whether the device gives a buffer of this format the features (`vkGetPhysicalDeviceFormatProperties`, buffer features).
+    fn buffer_format_supports(&self, _format: vk::Format, _features: vk::FormatFeatureFlags) -> bool {
+        true
     }
     /// The device address of the zero page (what a read outside a resource's range loads from; `tr::ADDR_HEADER_DWORDS`): made once.
     fn zero_page(&mut self) -> Result<u64, &'static str> {
@@ -963,6 +981,56 @@ impl DrawDevice for VkDraw {
         let c = crate::gpu::vk::ctx();
         let Some(direct) = c.direct.as_ref() else { return };
         unsafe { new.record_changes(old, direct.capabilities, cb, &c.device, direct.shaders.fp()) };
+    }
+
+    fn set_vertex_input(&mut self, cb: vk::CommandBuffer, input: &super::vtxin::VertexInput) -> Result<(), &'static str> {
+        let c = crate::gpu::vk::ctx();
+        let Some(direct) = c.direct.as_ref() else { return Err(super::fmtbuf::refusal::VERTEX_INPUT_UNAVAILABLE) };
+        let bindings: Vec<vk::VertexInputBindingDescription2EXT> = input.bindings.iter().map(|b| {
+            vk::VertexInputBindingDescription2EXT::default()
+                .binding(b.binding)
+                .stride(b.stride)
+                .input_rate(if b.instance { vk::VertexInputRate::INSTANCE } else { vk::VertexInputRate::VERTEX })
+                .divisor(1)
+        }).collect();
+        let attrs: Vec<vk::VertexInputAttributeDescription2EXT> = input.attrs.iter().map(|a| {
+            vk::VertexInputAttributeDescription2EXT::default().location(a.location).binding(a.binding).format(a.format).offset(a.offset)
+        }).collect();
+        unsafe { crate::gpu::vk::defer::vertex_input(cb, direct.shaders.fp(), &bindings, &attrs) };
+        if !input.buffers.is_empty() {
+            let (bufs, offs, sizes): (Vec<_>, Vec<_>, Vec<_>) = input.buffers.iter().map(|b| (b.0, b.1, b.2)).fold((Vec::new(), Vec::new(), Vec::new()), |mut acc, b| {
+                acc.0.push(b.0);
+                acc.1.push(b.1);
+                acc.2.push(b.2);
+                acc
+            });
+            // (Strides come from the vertex input state, not this command: no `pStrides`.)
+            unsafe { c.device.cmd_bind_vertex_buffers2(cb, 0, &bufs, &offs, Some(&sizes), None) };
+        }
+        Ok(())
+    }
+
+    fn fmt_limits(&self) -> super::fmtbuf::Limits {
+        let l = &crate::gpu::vk::ctx().limits;
+        // Without the texel buffer alignment feature the offset of a buffer view is a multiple of `minTexelBufferOffsetAlignment`
+        // (Vulkan, `VkBufferViewCreateInfo` valid usage).
+        super::fmtbuf::Limits {
+            max_texel_elements: l.max_texel_buffer_elements,
+            uniform_align: l.min_texel_buffer_offset_alignment,
+            uniform_single: false,
+            storage_align: l.min_texel_buffer_offset_alignment,
+            storage_single: false,
+            max_attr_offset: l.max_vertex_input_attribute_offset,
+            max_binding_stride: l.max_vertex_input_binding_stride,
+            max_attributes: l.max_vertex_input_attributes,
+            max_bindings: l.max_vertex_input_bindings,
+        }
+    }
+
+    fn buffer_format_supports(&self, format: vk::Format, features: vk::FormatFeatureFlags) -> bool {
+        let c = crate::gpu::vk::ctx();
+        let p = unsafe { c.instance.get_physical_device_format_properties(c.pdev, format) };
+        p.buffer_features.contains(features)
     }
 
     fn bind_shaders(&mut self, cb: vk::CommandBuffer, vertex: vk::ShaderEXT, pixel: Option<vk::ShaderEXT>) {
@@ -1291,7 +1359,7 @@ impl StageIo {
     }
 
     /// The buffer a resource names: guest range, stride and the structured-range limit of its info block.
-    fn buffer(&self, res: usize) -> Result<(GuestRange, u32, u32), &'static str> {
+    pub(super) fn buffer(&self, res: usize) -> Result<(GuestRange, u32, u32), &'static str> {
         let (base, size, stride, limit, unbounded) = match self.resources.get(res) {
             Some(Resolved::Buffer(v)) => (v.base, v.isa_bytes(), v.stride, v.index_limit(), refusal::BUFFER_UNBOUNDED),
             Some(Resolved::Global(base, n)) => (*base, *n, 0, u32::MAX, refusal::BUFFER_UNBOUNDED_GLOBAL),
@@ -1611,6 +1679,8 @@ pub struct DrawLane {
     wrote: reads::Wrote,
     /// The command buffer the bindless set was last bound in (a command buffer's bindings are undefined when it begins again).
     bindless_in: Option<vk::CommandBuffer>,
+    /// The vertex input the last draw set in its command buffer (`vtxin`).
+    vin: Option<(vk::CommandBuffer, super::vtxin::VertexInput)>,
     /// `--run-all`: the stand-ins this draw took (`instance_slot_from_packet`, `stage_stand_ins`); they taint it when it is recorded.
     stood: Vec<taint::StandIn>,
 }
@@ -2075,7 +2145,7 @@ fn indirect_slot(pair: &StagePair, start_loc: u32) -> Result<bool, &'static str>
 
 impl DrawLane {
     pub fn new(dev: Box<dyn DrawDevice>, stages: Box<dyn Stages>) -> DrawLane {
-        DrawLane { dev, stages, group: None, last: None, #[cfg(feature = "loop-watchdog")] wd: WatchdogBook::default(), stored: Vec::new(), named: BTreeSet::new(), wrote: reads::Wrote::default(), bindless_in: None, stood: Vec::new() }
+        DrawLane { dev, stages, group: None, last: None, #[cfg(feature = "loop-watchdog")] wd: WatchdogBook::default(), stored: Vec::new(), named: BTreeSet::new(), wrote: reads::Wrote::default(), bindless_in: None, vin: None, stood: Vec::new() }
     }
 
     /// The real lane: the process's Vulkan device and the native stage decode.
@@ -3094,9 +3164,34 @@ impl DrawLane {
         }
         // State, shaders, descriptors, the draw.
         let old = self.last.as_ref().filter(|(lcb, _)| *lcb == cb).map(|(_, s)| s);
+        let had_state = old.is_some();
         self.dev.set_state(cb, old, &state);
         self.last = Some((cb, state));
         self.dev.bind_shaders(cb, program.vertex, program.pixel);
+        // The vertex input: the vertex stage's attribute loads (`vtxin`), set when it or its buffers differ from what the command
+        // buffer holds (a command buffer's first draw has the empty input `set_state` gave it).
+        {
+            let first = first_instance_of(issue, pair);
+            let group = self.group.as_ref().expect("a group is open");
+            let limits = self.dev.fmt_limits();
+            let input = super::vtxin::of_stage(
+                &pair.vertex,
+                &limits,
+                first,
+                &|base, len| group.buffers.iter().find(|(k, _)| *k == (base, len)).map(|(_, b)| *b),
+                &|f| self.dev.buffer_format_supports(f, vk::FormatFeatureFlags::VERTEX_BUFFER),
+            )?;
+            let held = match (&self.vin, had_state) {
+                (Some((c, v)), true) if *c == cb => v.clone(),
+                _ => Default::default(),
+            };
+            if held != input {
+                if !input.is_empty() || !held.is_empty() {
+                    self.dev.set_vertex_input(cb, &input)?;
+                }
+                self.vin = Some((cb, input));
+            }
+        }
         if program.bindless {
             if self.bindless_in != Some(cb) {
                 self.dev.bind_bindless_set(cb, program.pipeline_layout);
@@ -3597,6 +3692,7 @@ impl DrawConsumer for DrawLane {
         // recorder begins the same handle after each submit: the emitted state of before the close proves nothing.
         self.last = None;
         self.bindless_in = None;
+        self.vin = None;
     }
 
     fn begin_frame(&mut self) {

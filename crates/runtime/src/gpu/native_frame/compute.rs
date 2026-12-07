@@ -95,6 +95,8 @@ pub mod refusal {
     /// A store, a Global pointer or a storage image reached through descriptor words a shader of the frame wrote: the CPU
     /// must know the written range when it records the command (barriers, the ledgers).
     pub const DESC_GPU_WRITTEN_STORE: &str = "desc_gpu_written_store";
+    /// A formatted buffer access through a V# a shader wrote: the unit that converts needs the format on the CPU (a vertex attribute or a texel buffer view is made from it), and the device-resolved V# has none.
+    pub const DESC_GPU_FORMATTED_BUFFER_WRITTEN: &str = "desc_gpu_formatted_buffer_written";
     pub const BUFFER_UNRESOLVED: &str = "buffer_unresolved";
     pub const IMAGE_UNRESOLVED: &str = "image_unresolved";
     pub const SAMPLER_UNRESOLVED: &str = "sampler_unresolved";
@@ -1096,18 +1098,14 @@ pub fn num_class(format: u16) -> NumClass {
 }
 
 /// The spec of a buffer resource: the one rule the store builds a program's resource facts by and this consumer
-/// checks a dispatch against. A raw buffer (the program does not read its format) gives (0, 0), a formatted one the
-/// V#'s format and swizzle.
-pub fn buffer_spec(formatted: bool, v: &Vsharp) -> ResSpec {
-    // One spec for every V# of a program (no variants): a formatted buffer takes its format and swizzle from its V# at run time
-    // (`FORMAT_RT`). A format with no run-time form (`rdna::translate::rt_format_entry` is 0) keeps its own format, which no
-    // stored program has: the dispatch is refused by the lookup's name.
-    if !formatted {
-        ResSpec::Buffer { format: 0, dst_sel: 0 }
-    } else if rdna::translate::rt_format_entry(v.format as u16) != 0 {
-        ResSpec::Buffer { format: rdna::translate::FORMAT_RT, dst_sel: 0 }
+/// checks a dispatch against. A raw buffer (the program does not read its format) gives (0, 0), a formatted one is converted by
+/// the card's own units (`FORMAT_NATIVE`, `rdna::translate::fmtplan`: a texel buffer view the dispatch gives the V#'s format).
+/// One spec for every V# of a program (no variants), and no shader decodes a format or a swizzle.
+pub fn buffer_spec(formatted: bool, _v: &Vsharp) -> ResSpec {
+    if formatted {
+        ResSpec::Buffer { format: rdna::translate::FORMAT_NATIVE, dst_sel: 0 }
     } else {
-        ResSpec::Buffer { format: v.format, dst_sel: v.dst_sel }
+        ResSpec::Buffer { format: 0, dst_sel: 0 }
     }
 }
 

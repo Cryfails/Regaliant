@@ -5457,6 +5457,8 @@ fn descriptor_type(k: BindingKind) -> vk::DescriptorType {
         BindingKind::Image(_) | BindingKind::ImageAlt(_) | BindingKind::ImageArray(_) => vk::DescriptorType::SAMPLED_IMAGE,
         BindingKind::StorageImage(_) | BindingKind::StorageImageMips(_) => vk::DescriptorType::STORAGE_IMAGE,
         BindingKind::Sampler(_) | BindingKind::CompareSampler(_) => vk::DescriptorType::SAMPLER,
+        // (A bindless table's: the old core translates no `FORMAT_NATIVE`.)
+        BindingKind::TexelBuffer(_) => vk::DescriptorType::UNIFORM_TEXEL_BUFFER,
     }
 }
 

@@ -425,6 +425,12 @@ pub trait Recorder {
     /// image a descriptor can name in the layout its descriptor names), outside a rendering instance. Called before the command
     /// declares its own uses. Nothing by default.
     fn sync_unbounded_images(&mut self, _storage: bool) {}
+    /// A live recorder that could not open its command buffer (the queue's ring stayed full, the device is lost): the name
+    /// of the last such failure since this was last asked (it is taken), asked once per dispatch after [`Recorder::cmd`].
+    /// Nothing was recorded then, and a consumer refuses by this name. A replay's recorder never fails that way.
+    fn failed(&self) -> Option<&'static str> {
+        None
+    }
 }
 
 /// What the walk skipped that may have written guest memory: a command a consumer skipped (or could not record)

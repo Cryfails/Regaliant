@@ -560,6 +560,26 @@ impl KeyList {
         }
     }
 
+    /// The union of every list in `<root>/saves/` (read only; empty when there is none).
+    pub(super) fn read_all(root: &Path) -> Result<Self, String> {
+        let dir = child(root, "saves")?;
+        let entries = match fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Self::default()),
+            Err(e) => return Err(e.to_string()),
+        };
+        let mut all = Self::default();
+        for entry in entries {
+            let entry = entry.map_err(|e| e.to_string())?;
+            let file = entry.file_name().to_string_lossy().into_owned();
+            let Some(name) = file.strip_suffix(".keys") else { continue };
+            let list = Self::read(root, name)?;
+            all.graphics.extend(list.graphics);
+            all.compute.extend(list.compute);
+        }
+        Ok(all)
+    }
+
     pub(super) fn write(&self, root: &Path, name: &str) -> Result<(), String> {
         let path = keys_path(root, name)?;
         fs::create_dir_all(path.parent().ok_or("no folder")?).map_err(|e| e.to_string())?;

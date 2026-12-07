@@ -2315,6 +2315,17 @@ impl DrawLane {
         self.stages.set_run_all(on);
     }
 
+    /// A draw the live engine does not run (M3 slice 1: draws are not recorded yet): nothing of it is recorded, what it would
+    /// have written goes on the book exactly as a skipped replay draw's does (its stages' stores, its targets), and the hole
+    /// `name` is named at the draw. The verdict for the rows.
+    pub fn not_run(&mut self, at: &At, c: &CommandCtx<'_>, cx: &mut Ctx<'_>, name: &'static str) -> Verdict {
+        self.note_skipped_writes(c, cx, None, name);
+        let mut h = Hole::new(name, c.at);
+        h.at = Some(*at);
+        cx.io.holes.hole(h);
+        Verdict::Skip(name)
+    }
+
     /// Whether a rendering instance is open (tests).
     pub fn is_open(&self) -> bool {
         self.group.is_some()

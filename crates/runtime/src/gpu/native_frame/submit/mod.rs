@@ -146,7 +146,10 @@ impl Default for Cfg {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Effect {
     /// WRITE_DATA words (address, value). `label`: the words are one label dword or a 64-bit pair (address, value, wide), for the history.
-    Words { words: Vec<(u64, u32)>, label: Option<(u64, u64, bool)> },
+    /// `gpu`: the words are written by the queue's own command stream, at their place in it (a live engine: the one writer
+    /// of those words, into the game's memory imported in place); the effect is then the book of them (the history, the
+    /// waits and the CPU reads that wait for their batch) and writes nothing when the batch is done.
+    Words { words: Vec<(u64, u32)>, label: Option<(u64, u64, bool)>, gpu: bool },
     /// RELEASE_MEM data_sel 1 or 2: a 32 or 64-bit label.
     Label { addr: u64, value: u64, wide: bool },
     /// RELEASE_MEM data_sel 3 or 4: the GPU clock, written at completion.
@@ -337,6 +340,8 @@ pub struct Spine {
     hist: Mutex<HashMap<u64, Hist>>,
     wseq: AtomicU64,
     fatal: OnceLock<&'static str>,
+    /// Live consumers record GPU work into the queues (`live::install`): a WRITE_DATA behind such work waits for it.
+    live: AtomicBool,
 }
 
 fn warn_rows(what: &str) {
@@ -362,7 +367,14 @@ impl Spine {
             hist: Mutex::new(HashMap::new()),
             wseq: AtomicU64::new(0),
             fatal: OnceLock::new(),
+            live: AtomicBool::new(false),
         })
+    }
+
+    /// Live consumers record GPU work into this spine's queues (`live::install`, once, before any reader records): the
+    /// effect rules that assumed no GPU work ahead of a WRITE_DATA take it into account.
+    pub fn set_live(&self) {
+        self.live.store(true, Ordering::Release);
     }
 
     pub fn cfg(&self) -> &Cfg {
@@ -587,25 +599,69 @@ impl Spine {
     // Effects
     // -------------------------------------------------------------------------------------------
 
+    /// Whether WRITE_DATA words of `slot` made now wait for the queue (pending effects, recorded GPU work of a live engine, a
+    /// wait): else they are written at once. A live engine records GPU work behind these words' queue: written at once they
+    /// would reach memory ahead of work recorded before them (a label before the work it follows), so they wait for that work too.
+    fn words_defer(&self, slot: usize, q: &Q) -> bool {
+        let has_wait = |b: &Batch| b.waits.iter().enumerate().any(|(w, &v)| v != 0 && self.done_a[w].load(Ordering::Acquire) < v);
+        let gpu_ahead = self.live.load(Ordering::Acquire) && (q.open.cmd.is_some() || q.last_value > self.done_a[slot].load(Ordering::Acquire));
+        q.pending != 0
+            || gpu_ahead
+            || has_wait(&q.open)
+            || q.closed.iter().chain(&q.inflight).chain(q.publishing.iter().flat_map(|bs| bs.iter())).any(has_wait)
+    }
+
+    /// Whether words written now would be deferred (a live engine then puts them in the queue's command stream).
+    pub fn would_defer_words(&self, slot: usize) -> bool {
+        let q = self.q(slot);
+        self.words_defer(slot, &q)
+    }
+
+    /// Whether a CPU effect of the queue that has not published yet (a label of a RELEASE_MEM, words the stream did not take)
+    /// writes one of `words`: the CPU's write reaches memory when its batch is done, so a stream write of a later word to
+    /// the same address could land before it and be undone. Such words keep the CPU effect (the stream does not write them).
+    pub fn cpu_effect_over(&self, slot: usize, words: &[(u64, u32)]) -> bool {
+        let q = self.q(slot);
+        let over = |b: &Batch| b.effects.iter().any(|e| !matches!(e, Effect::Words { gpu: true, .. }) && words.iter().any(|&(a, _)| e.writes(a, a + 4)));
+        over(&q.open) || q.closed.iter().chain(&q.inflight).chain(q.publishing.iter().flat_map(|bs| bs.iter())).any(over)
+    }
+
+    /// Books words that the queue's command stream has just recorded (the open batch holds that command buffer): the
+    /// stream is their only writer, so the effect writes nothing at completion. Returns the batch value they complete at.
+    pub fn book_stream_words(&self, slot: usize, words: Vec<(u64, u32)>, label: Option<(u64, u64, bool)>) -> Result<u64, Stop> {
+        let mut q = self.q(slot);
+        self.check(&q)?;
+        debug_assert!(q.open.cmd.is_some(), "stream words are booked behind the command that wrote them");
+        q.stats.data_deferred += 1;
+        q.pending += 1;
+        q.open.effects.push(Effect::Words { words, label, gpu: true });
+        let value = q.last_value + 1;
+        let own = BatchPoint { slot, value };
+        if !q.cpu_waits.contains(&own) {
+            q.cpu_waits.push(own);
+            self.cpu_read_pending.fetch_or(1 << slot, Ordering::Release);
+        }
+        Ok(value)
+    }
+
     /// WRITE_DATA words to memory. Written at once when no effect of the queue is pending ahead of them and no wait
     /// ahead of them is still open (a wait whose writer has published is already met); else they join an effect list in
     /// order: the open batch's, or (open batch empty) the newest closed or in-flight batch's. A deferred write is a CPU
     /// read wait of its own queue: `before_cpu_read` on its words holds until the batch has published.
-    pub fn write_words(&self, slot: usize, words: Vec<(u64, u32)>, label: Option<(u64, u64, bool)>) -> Result<(), Stop> {
+    ///
+    /// The value of the batch whose effect list took the words (None: written at once): the words reach memory when that
+    /// batch is done, and a live consumer reads them from its overlay until then (`live.rs`).
+    pub fn write_words(&self, slot: usize, words: Vec<(u64, u32)>, label: Option<(u64, u64, bool)>) -> Result<Option<u64>, Stop> {
         let mut q = self.q(slot);
         self.check(&q)?;
-        let e = Effect::Words { words, label };
-        let has_wait = |b: &Batch| b.waits.iter().enumerate().any(|(w, &v)| v != 0 && self.done_a[w].load(Ordering::Acquire) < v);
-        if q.pending == 0
-            && !has_wait(&q.open)
-            && !q.closed.iter().chain(&q.inflight).chain(q.publishing.iter().flat_map(|bs| bs.iter())).any(has_wait)
-        {
+        let e = Effect::Words { words, label, gpu: false };
+        if !self.words_defer(slot, &q) {
             q.stats.data_at_once += 1;
             drop(q);
             let mut acc = QStats::default();
             self.run_plain(slot, 0, &e, &mut acc);
             self.q(slot).stats.add(&acc);
-            return Ok(());
+            return Ok(None);
         }
         q.stats.data_deferred += 1;
         q.pending += 1;
@@ -627,7 +683,7 @@ impl Spine {
             q.cpu_waits.push(own);
             self.cpu_read_pending.fetch_or(1 << slot, Ordering::Release);
         }
-        Ok(())
+        Ok(Some(value))
     }
 
     /// RELEASE_MEM end-of-pipe effects (label, stamp, interrupt, in this order): attached to the open batch, which closes
@@ -659,9 +715,11 @@ impl Spine {
 
     /// An effect that needs no timeline check (WRITE_DATA words).
     fn run_plain(&self, slot: usize, batch: u64, e: &Effect, acc: &mut QStats) {
-        if let Effect::Words { words, label } = e {
+        if let Effect::Words { words, label, gpu } = e {
             for &(a, v) in words {
-                self.host.wr32(a, v);
+                if !*gpu {
+                    self.host.wr32(a, v);
+                }
                 if batch != 0 && label.is_none_or(|(base, _, _)| base != a) {
                     self.hist_note_batch(slot, batch, a, v.into(), false, acc);
                 }
@@ -755,6 +813,48 @@ impl Spine {
     }
 
     // -------------------------------------------------------------------------------------------
+    // Live consumers (M3): what the record-time consumers and the game's CPU hooks ask of the queue
+    // -------------------------------------------------------------------------------------------
+
+    /// The value the open batch of `slot` signals when it closes (what a command recorded now completes at).
+    pub fn open_value(&self, slot: usize) -> u64 {
+        self.q(slot).last_value + 1
+    }
+
+    /// The queue's newest batch whose work is done and whose effects have been published.
+    #[inline]
+    pub fn done_value(&self, slot: usize) -> u64 {
+        self.done_a[slot].load(Ordering::Acquire)
+    }
+
+    /// Whether the queue holds recorded GPU work that is not done: a command buffer in the open batch, or a closed or
+    /// submitted batch whose value is not done yet.
+    pub fn holds_work(&self, slot: usize) -> bool {
+        let q = self.q(slot);
+        q.open.cmd.is_some() || q.last_value > self.done_a[slot].load(Ordering::Acquire)
+    }
+
+    /// Asks the queue's reader to submit what it holds at its next packet boundary (as another queue's waiter does), and
+    /// wakes the completion thread. For a thread that is not the queue's reader.
+    pub fn request_flush(&self, slot: usize) {
+        self.request[slot].store(true, Ordering::Release);
+        self.wake_all();
+    }
+
+    /// Holds the calling thread (not the queue's reader) until batch `value` of `slot` is done and its effects are
+    /// published, at most `timeout`. True: done. Does not submit: ask for that first (`request_flush`).
+    pub fn wait_done(&self, slot: usize, value: u64, timeout: Duration) -> bool {
+        let start = Instant::now();
+        while self.done_a[slot].load(Ordering::Acquire) < value {
+            if self.fatal.get().is_some() || self.host.shutting_down() || start.elapsed() >= timeout {
+                return false;
+            }
+            self.wait_wake(Duration::from_micros(500));
+        }
+        true
+    }
+
+    // -------------------------------------------------------------------------------------------
     // Command pools
     // -------------------------------------------------------------------------------------------
 
@@ -762,13 +862,19 @@ impl Spine {
     /// call; with the ring full it submits what is closed and waits for a pool whose last batch is done, then
     /// refuses `ring_full_timeout` after `cfg.ring_full`.
     pub fn open_cmd(&self, slot: usize) -> Result<CmdId, Stop> {
+        self.open_cmd_new(slot).map(|(c, _)| c)
+    }
+
+    /// [`Spine::open_cmd`], and whether the command buffer was begun by this call (a batch's first call). A pool's
+    /// buffer handles come back after a reset, so a handle seen twice does not mean one batch.
+    pub fn open_cmd_new(&self, slot: usize) -> Result<(CmdId, bool), Stop> {
         let start = Instant::now();
         let mut flushed = false;
         loop {
             let mut q = self.q(slot);
             self.check(&q)?;
             if let Some(c) = q.open.cmd {
-                return Ok(c);
+                return Ok((c, false));
             }
             let done = q.done;
             if let Some(p) = (0..RING).find(|&p| !q.ring[p].held && q.ring[p].last_value <= done) {
@@ -779,7 +885,7 @@ impl Spine {
                 q.ring[p] = RingSlot { used: true, held: true, last_value: 0 };
                 q.open.cmd = Some(c);
                 q.open.pool = Some(p);
-                return Ok(c);
+                return Ok((c, true));
             }
             if !flushed {
                 // Closed batches hold pools until they are submitted and done: submit them first.
@@ -954,7 +1060,7 @@ impl Spine {
     /// The value an effect writes to `addr`, if it writes it.
     fn effect_value(e: &Effect, addr: u64) -> Option<(u64, bool)> {
         match e {
-            Effect::Words { words, label } => {
+            Effect::Words { words, label, .. } => {
                 if let Some((a, v, wide)) = *label {
                     if a == addr {
                         return Some((v, wide));

@@ -36,6 +36,7 @@ pub mod fillproof;
 mod guest;
 pub mod images;
 pub mod issue;
+pub mod live;
 pub mod metaclear;
 pub mod mipproof;
 pub(crate) mod offscreen;
@@ -232,6 +233,13 @@ impl Skips {
 
     pub fn note_detail(&mut self, name: &'static str, detail: u32) {
         *self.map.entry((name, detail)).or_insert(0) += 1;
+    }
+
+    /// `n` refusals of `name` at once (the live consumers' holes, counted by name between two submissions).
+    pub fn note_count(&mut self, name: &'static str, n: u64) {
+        if n > 0 {
+            *self.map.entry((name, NO_DETAIL)).or_insert(0) += n;
+        }
     }
 
     pub fn is_empty(&self) -> bool {
@@ -586,6 +594,9 @@ pub fn status_rows() -> Vec<String> {
         };
         render_rows(&end)
     };
+    if let Some(r) = live::row() {
+        rows.push(r);
+    }
     let seen = FLIPS_SEEN.load(Ordering::Relaxed);
     match PRESENT_TOTALS.read().as_ref() {
         Some(totals) => {
@@ -673,6 +684,12 @@ pub(super) fn worker(q: &'static super::Queue, name: &str) {
     let mut cs = compute::ComputeBook::live();
     cs.spine = reader.spine.clone();
     reader.cs = Some(cs);
+    // M3: with DS_NATIVE_STORE set, the readback compute runs live (a draw is named, not run); unset, nothing is installed.
+    match live::install(&mut reader) {
+        Ok(true) => crate::info!("native_frame[{name}]: live consumers installed"),
+        Ok(false) => {}
+        Err(e) => crate::error!("native_frame[{name}]: live consumers not installed: {e}"),
+    }
     loop {
         super::prio::apply();
         let batch = {
@@ -687,6 +704,9 @@ pub(super) fn worker(q: &'static super::Queue, name: &str) {
         if batch.ctl.is_none() {
             window_step(&mut reader, true);
             reader.run_submission(&batch.bufs);
+            if let Some(l) = reader.live.clone() {
+                l.end_submission(&mut reader.skips);
+            }
             window_step(&mut reader, false);
         }
         // (A replay control entry has nothing to do here: no GPU work to complete, no state to keep.)

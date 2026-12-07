@@ -570,20 +570,20 @@ impl ComputeBook {
         }
     }
 
-    /// Counts one dispatch under its program, and offers it to the consumer.
-    pub fn dispatch(&mut self, host: &dyn Host, at: &At, packet: Result<DispatchPacket, &'static str>, addr: u64, regs: &Regs, indirect: bool) {
+    /// Counts one dispatch under its program, and offers it to the consumer. The consumer's verdict (None: no consumer).
+    pub fn dispatch(&mut self, host: &dyn Host, at: &At, packet: Result<DispatchPacket, &'static str>, addr: u64, regs: &Regs, indirect: bool) -> Option<Verdict> {
         let id = self.identify(host, addr);
         self.pending.note(id, indirect);
-        if let Some(sink) = self.sink.as_mut() {
-            let verdict = match (id, packet) {
-                (Err(n), _) | (_, Err(n)) => {
-                    sink.skipped(at, addr, regs, n);
-                    Verdict::Skip(n)
-                }
-                (Ok(h), Ok(d)) => sink.dispatch(at, &d, h, regs),
-            };
-            self.pending.verdict(verdict);
-        }
+        let sink = self.sink.as_mut()?;
+        let verdict = match (id, packet) {
+            (Err(n), _) | (_, Err(n)) => {
+                sink.skipped(at, addr, regs, n);
+                Verdict::Skip(n)
+            }
+            (Ok(h), Ok(d)) => sink.dispatch(at, &d, h, regs),
+        };
+        self.pending.verdict(verdict);
+        Some(verdict)
     }
 }
 
@@ -1049,6 +1049,14 @@ pub trait CsGpu {
     fn storage_align(&self) -> u64;
     /// The largest storage-buffer range one binding may hold.
     fn max_range(&self) -> u64;
+    /// Called once per dispatch before anything of it is recorded (before the first command buffer use): a ring that must
+    /// wait for earlier work to be done before it reuses a region does that here, since a wait must not sit between a
+    /// command buffer being begun and used. `bytes` is the block's size. The default has nothing to do (a replay's ring
+    /// starts over at each frame).
+    fn reserve(&mut self, bytes: u64) -> Result<(), &'static str> {
+        let _ = bytes;
+        Ok(())
+    }
     /// Copies `words` into the frame's SGPR ring, ordered before the next dispatch; the block's buffer and offset.
     fn upload(&mut self, cb: vk::CommandBuffer, words: &[u32]) -> Result<(vk::Buffer, u64), &'static str>;
     /// Binds the object, pushes the descriptors (a program whose layout is not a push layout gets a set of its own,
@@ -1521,6 +1529,15 @@ pub struct SeamCompute {
     /// `--run-all`: the words the guest reads of this command took as the arena holds them (address, what they would have
     /// been refused by).
     lax: std::cell::RefCell<Vec<(u64, &'static str)>>,
+    /// Ranges asked of the walk by the last call, for `take_wants`.
+    wants: Vec<GuestRange>,
+    /// The command the asks below belong to.
+    asking: Option<At>,
+    /// The refused addresses already asked for in that command.
+    asked: Vec<u64>,
+    /// A live engine's consumer (`live.rs`): the arena is the guard of what a dispatch wrote (its pending-write table), so
+    /// the written and stale sets of a replay are not kept.
+    live: bool,
 }
 
 /// A refusal name as the `&'static str` the taint book names it by (the names are a small fixed set: interned once each).
@@ -1533,7 +1550,12 @@ pub(super) const CODE_READS: [u64; 5] = [512, 2048, 8192, 32768, 131072];
 
 impl SeamCompute {
     pub fn new(slots: Arc<dyn ComputeSlotSource>, gpu: Box<dyn CsGpu>) -> SeamCompute {
-        SeamCompute { slots, gpu, facts: HashMap::new(), written: Vec::new(), #[cfg(feature = "loop-watchdog")] watchdog: Vec::new(), stale: RangeSet::default(), lax: std::cell::RefCell::new(Vec::new()) }
+        SeamCompute { slots, gpu, facts: HashMap::new(), written: Vec::new(), #[cfg(feature = "loop-watchdog")] watchdog: Vec::new(), stale: RangeSet::default(), lax: std::cell::RefCell::new(Vec::new()), wants: Vec::new(), asking: None, asked: Vec::new(), live: false }
+    }
+
+    /// A live engine's consumer: as [`SeamCompute::new`], with the arena as the guard of dispatch writes.
+    pub fn new_live(slots: Arc<dyn ComputeSlotSource>, gpu: Box<dyn CsGpu>) -> SeamCompute {
+        SeamCompute { live: true, ..Self::new(slots, gpu) }
     }
 
     /// On the process's Vulkan device.
@@ -2293,6 +2315,8 @@ impl SeamCompute {
             None => None,
         };
 
+        // (A ring that must wait for earlier work does it here, before any use of the command buffer is declared.)
+        self.gpu.reserve(block.len() as u64 * 4).map_err(Why::new)?;
         if let Some(sub) = cx.io.arena.submission(at.queue, at.submit) {
             swaps.sort_unstable();
             swaps.dedup();
@@ -2459,6 +2483,9 @@ impl SeamCompute {
             Some(cx.io.arena.device_runs().ok_or(Why::at(super::resolve::refusal::NO_RING, jobs[0].first_addr()))?)
         };
         let cb = cx.io.rec.cmd();
+        if let Some(n) = cx.io.rec.failed() {
+            return Err(Why::new(n));
+        }
         let (ring, ring_at) = if jobs.is_empty() { self.gpu.upload(cb, &block) } else { self.gpu.upload_resolved(cb, &block) }.map_err(Why::new)?;
         for j in jobs.iter_mut().filter(|j| j.kind != super::resolve::Kind::Args) {
             j.block = (ring, ring_at);
@@ -2556,8 +2583,11 @@ impl SeamCompute {
         for b in &bound {
             if let Bound::Buffer { placed, written: true, .. } = b {
                 if placed.range.len > 0 {
-                    self.written.push(placed.range);
-                    self.stale.add(placed.range.base, placed.range.base + placed.range.len);
+                    // (A live engine keeps neither set: its arena's pending-write table is what guards a later read.)
+                    if !self.live {
+                        self.written.push(placed.range);
+                        self.stale.add(placed.range.base, placed.range.base + placed.range.len);
+                    }
                     // A fill proven earlier no longer holds where this dispatch wrote.
                     cx.images.memory_written(placed.range);
                 }
@@ -2806,6 +2836,11 @@ impl VkGpu {
     pub fn new() -> VkGpu {
         let c = crate::gpu::vk::ctx();
         VkGpu { shaders: ash::ext::shader_object::Device::new(&c.instance, &c.device), ring: None, at: 0, sets: Default::default(), #[cfg(feature = "loop-watchdog")] watchdog: None, table_in: None, resolver: super::resolve::Resolver::new(), host_ring: None, host_at: 0, zero: None }
+    }
+
+    /// Whether a block of `bytes` fits in what is left of the ring.
+    pub(super) fn fits(&self, bytes: u64) -> bool {
+        self.at.next_multiple_of(SGPR_ALIGN) + bytes <= SGPR_RING_BYTES
     }
 
     fn ring(&mut self) -> Result<vk::Buffer, &'static str> {

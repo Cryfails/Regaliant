@@ -456,6 +456,14 @@ impl Arena for Tried<'_> {
     fn gpu_written_pieces(&self, r: GuestRange) -> Vec<(u64, u64)> {
         self.inner.gpu_written_pieces(r)
     }
+    fn forward_source(&self, addr: u64) -> Option<u64> {
+        self.note(GuestRange { base: addr, len: 4 });
+        self.inner.forward_source(addr)
+    }
+    fn forwarded(&self, r: GuestRange) -> bool {
+        self.note(r);
+        self.inner.forwarded(r)
+    }
     fn save_hole(&self, r: GuestRange) -> Option<&str> {
         self.inner.save_hole(r)
     }

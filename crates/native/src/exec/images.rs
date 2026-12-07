@@ -502,13 +502,16 @@ impl PageArena {
 /// done (each a view made and written into the heap, or a view written), and a submission's wait
 /// for those sent before it (`wait`), as `host_writes` for the copies' bytes.
 pub mod views_ahead {
-    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::{Condvar, Mutex};
     use std::time::{Duration, Instant};
 
     static SENT: AtomicU64 = AtomicU64::new(0);
     static DONE: AtomicU64 = AtomicU64::new(0);
-    static WAITING: AtomicBool = AtomicBool::new(false);
+    /// The threads waiting, counted under `LOCK` before they look again, so a job done meanwhile
+    /// wakes them. (A flag hid one waiter from the notice once another's wait ended, leaving it to
+    /// its 20 ms timeout.)
+    static WAITING: AtomicU64 = AtomicU64::new(0);
     static LOCK: Mutex<()> = Mutex::new(());
     static CV: Condvar = Condvar::new();
     /// The waits that waited, their time and the longest (ns); the views made on the thread, their
@@ -533,8 +536,8 @@ pub mod views_ahead {
 
     /// Job `n` done (the jobs are done in order).
     pub(crate) fn finish(n: u64) {
-        DONE.store(n, Ordering::SeqCst);
-        if WAITING.load(Ordering::SeqCst) {
+        DONE.fetch_max(n, Ordering::SeqCst);
+        if WAITING.load(Ordering::SeqCst) != 0 {
             let _g = LOCK.lock().unwrap_or_else(|p| p.into_inner());
             CV.notify_all();
         }
@@ -547,16 +550,17 @@ pub mod views_ahead {
         }
         let t = Instant::now();
         let mut g = LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        WAITING.fetch_add(1, Ordering::SeqCst);
         let mut said = false;
         while DONE.load(Ordering::SeqCst) < mark {
-            WAITING.store(true, Ordering::SeqCst);
             g = CV.wait_timeout(g, Duration::from_millis(20)).unwrap_or_else(|p| p.into_inner()).0;
             if !said && t.elapsed() >= Duration::from_secs(5) {
                 said = true;
                 eprintln!("native exec: a submission waits {} s for the views made ahead (done to {} of {mark})", t.elapsed().as_secs(), DONE.load(Ordering::SeqCst));
             }
         }
-        WAITING.store(false, Ordering::SeqCst);
+        WAITING.fetch_sub(1, Ordering::SeqCst);
+        drop(g);
         let ns = t.elapsed().as_nanos() as u64;
         WAITS[0].fetch_add(1, Ordering::Relaxed);
         WAITS[1].fetch_add(ns, Ordering::Relaxed);

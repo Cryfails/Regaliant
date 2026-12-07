@@ -164,6 +164,58 @@ pub(super) fn save_made_cs(ids: &[u64]) {
     }
 }
 
+/// The draws' programs (vertex and pixel stages) the title made in the last run
+/// (`made-gfx.txt`, as `last_made_cs`): the kept graphics variants whose stages' programs are all
+/// among them start at the executor's start, the others once the title makes them.
+pub(super) fn last_made_gfx() -> &'static HashSet<u64> {
+    static LAST: OnceLock<HashSet<u64>> = OnceLock::new();
+    LAST.get_or_init(|| {
+        let Some(s) = STORE.get() else { return HashSet::new() };
+        std::fs::read_to_string(s.dir.join("made-gfx.txt")).unwrap_or_default().lines().filter_map(|l| u64::from_str_radix(l.trim(), 16).ok()).collect()
+    })
+}
+
+/// This run's made draws' programs saved for the next run (`last_made_gfx`).
+pub(super) fn save_made_gfx(ids: &[u64]) {
+    let Some(s) = STORE.get() else { return };
+    let _ = last_made_gfx();
+    let mut v = ids.to_vec();
+    v.sort_unstable();
+    let text: String = v.iter().map(|id| format!("{id:016x}\n")).collect();
+    let tmp = s.dir.join("made-gfx.txt.tmp");
+    if std::fs::write(&tmp, text).is_ok() {
+        let _ = std::fs::rename(&tmp, s.dir.join("made-gfx.txt"));
+    }
+}
+
+/// This run's made programs (`shadow::made_cs_ids`, `made_gfx_ids`) saved for the next run when
+/// they grew since the last save, on a thread of their own: at the walk's census and every 1,800
+/// of the executor's flips (`exec::Run`), so a player's runs, which have no census, keep them too.
+/// (Before 2026-12-07 evening only the census saved them: a player's next run had no record.)
+pub(super) fn save_made_later() {
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+    static SAVED: [AtomicUsize; 2] = [AtomicUsize::new(0), AtomicUsize::new(0)];
+    if STORE.get().is_none() {
+        return;
+    }
+    let (cs, g) = (super::shadow::made_cs_ids(), super::shadow::made_gfx_ids());
+    let grew = (cs.len() != SAVED[0].swap(cs.len(), Relaxed), g.len() != SAVED[1].swap(g.len(), Relaxed));
+    if grew == (false, false) {
+        return;
+    }
+    // (One save at a time: they share their files' temporary names.)
+    static WRITING: parking_lot::Mutex<()> = parking_lot::const_mutex(());
+    let _ = std::thread::Builder::new().name("native-prep-made".into()).spawn(move || {
+        let _g = WRITING.lock();
+        if grew.0 {
+            save_made_cs(&cs);
+        }
+        if grew.1 {
+            save_made_gfx(&g);
+        }
+    });
+}
+
 /// A variant the executor made, kept unless it already is.
 pub(super) fn note(v: &Variant) {
     let Some(s) = STORE.get() else { return };

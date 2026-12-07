@@ -1418,6 +1418,10 @@ pub(crate) static AHEAD_STATS: [std::sync::atomic::AtomicU64; 5] = [const { std:
 /// pipelines built for programs the run never made (`made_cs`).
 static MADE_CS: Mutex<Option<(std::collections::HashSet<u64>, Vec<u64>)>> = Mutex::new(None);
 pub(crate) static MADE_CS_ANY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// The same for the draws' programs (vertex and pixel stages): a kept graphics variant starts
+/// once the title has made both its stages' (`exec::Run::start_made`).
+static MADE_GFX: Mutex<Option<(std::collections::HashSet<u64>, Vec<u64>)>> = Mutex::new(None);
+pub(crate) static MADE_GFX_ANY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 fn note_made_cs(id: u64) {
     let mut g = MADE_CS.lock();
@@ -1426,6 +1430,40 @@ fn note_made_cs(id: u64) {
         new.push(id);
         MADE_CS_ANY.store(true, std::sync::atomic::Ordering::Release);
     }
+}
+
+fn note_made_gfx(id: u64) {
+    let mut g = MADE_GFX.lock();
+    let (all, new) = g.get_or_insert_with(Default::default);
+    if all.insert(id) && new.len() < 1 << 16 {
+        new.push(id);
+        MADE_GFX_ANY.store(true, std::sync::atomic::Ordering::Release);
+    }
+}
+
+/// A program the title made or the walk met noted by its kind (0 compute, the draws' stages else).
+fn note_made(kind: u8, id: u64) {
+    if kind == 0 {
+        note_made_cs(id);
+    } else {
+        note_made_gfx(id);
+    }
+}
+
+/// The draws' programs made since the last call (`MADE_GFX`).
+pub(crate) fn take_made_gfx() -> Vec<u64> {
+    MADE_GFX_ANY.store(false, std::sync::atomic::Ordering::Release);
+    MADE_GFX.lock().as_mut().map(|(_, new)| std::mem::take(new)).unwrap_or_default()
+}
+
+/// Whether the title has made an object of the draws' program `id` (or the walk met it).
+pub(crate) fn made_gfx(id: u64) -> bool {
+    MADE_GFX.lock().as_ref().is_some_and(|(a, _)| a.contains(&id))
+}
+
+/// The draws' programs made so far (`MADE_GFX`).
+pub(crate) fn made_gfx_ids() -> Vec<u64> {
+    MADE_GFX.lock().as_ref().map(|(a, _)| a.iter().copied().collect()).unwrap_or_default()
 }
 
 /// The compute programs made since the last call (`MADE_CS`).
@@ -1471,9 +1509,7 @@ pub(crate) fn created(addr: u64, kind: u8, rsrc2: u32) {
                     let t = Instant::now();
                     match read_and_make(key.1, key.0, key.2) {
                         Ok((mut p, end)) => {
-                            if key.1 == 0 {
-                                note_made_cs(p.id);
-                            }
+                            note_made(key.1, p.id);
                             p.insts = Vec::new();
                             AHEAD.lock().get_or_insert_with(HashMap::new).insert(key, (Box::new(p), end));
                             AHEAD_STATS[0].fetch_add(1, Relaxed);
@@ -1526,8 +1562,8 @@ fn program(st: &mut State, kind: u8, addr: u64, user_sgprs: u16) -> Option<(&'st
             super::prep::note_program(p.id, kind, user_sgprs, unsafe { std::slice::from_raw_parts(addr as *const u32, size / 4) });
         }
     }
-    if let (0, Ok((p, _))) = (kind, &made) {
-        note_made_cs(p.id);
+    if let Ok((p, _)) = &made {
+        note_made(kind, p.id);
     }
     let made = match made {
         Ok(x) => Some(x),

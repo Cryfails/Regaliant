@@ -2167,6 +2167,10 @@ struct Prebuild {
     /// The kept compute variants of programs the last run did not make, by program, held until
     /// the title makes the program (`Run::start_made`, `prep_last_on`).
     prep_cs: HashMap<u64, Vec<super::prep::Variant>>,
+    /// The kept graphics variants of a stage's program the last run did not make, by that
+    /// program, held until the title makes it (`Run::start_made`, `prep_last_gfx_on`); one whose
+    /// other stage's program is not made yet is held again by that one.
+    prep_gfx: HashMap<u64, Vec<super::prep::Variant>>,
     /// The dispatches' general forms used while a variant was made (`general_on`), for the
     /// pipelines' census.
     general_keys: HashSet<PipeKey>,
@@ -2334,6 +2338,15 @@ fn prebuild_on() -> bool {
 fn prep_last_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var("DS_NATIVE_PREP_LAST").ok().as_deref() != Some("0"))
+}
+
+/// The kept graphics variants held as the compute ones are (`prep_last_on`): a variant whose
+/// stages' programs the last run made (`prep::last_made_gfx`) starts at the executor's start, the
+/// others once the title has made both their programs. With no record every kept variant starts
+/// at the start. `DS_NATIVE_PREP_LAST_GFX=0`: every kept graphics variant at the start.
+fn prep_last_gfx_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| prep_last_on() && std::env::var("DS_NATIVE_PREP_LAST_GFX").ok().as_deref() != Some("0"))
 }
 
 
@@ -2504,7 +2517,7 @@ impl Prebuild {
             });
         }
         crate::info!("native exec: compute{} pipelines built ahead of their first use on {n} workers, the background's on {bg_max} at most (DS_NATIVE_PREBUILD)", if prebuild_gfx_on() { " and graphics" } else { "" });
-        Prebuild { tx, tx_prep, done, claimed, inflight: HashSet::new(), front: HashSet::new(), back: HashSet::new(), prep_keys: HashSet::new(), prep_taken: 0, prep_cs: HashMap::new(), general_keys: HashSet::new(), low, raised: 0, seen: HashSet::new(), seen_pairs: HashSet::new(), last_pair: (0, 0), seen_shapes: HashSet::new(), last_shape: 0, began: HashMap::new(), unbegun: None }
+        Prebuild { tx, tx_prep, done, claimed, inflight: HashSet::new(), front: HashSet::new(), back: HashSet::new(), prep_keys: HashSet::new(), prep_taken: 0, prep_cs: HashMap::new(), prep_gfx: HashMap::new(), general_keys: HashSet::new(), low, raised: 0, seen: HashSet::new(), seen_pairs: HashSet::new(), last_pair: (0, 0), seen_shapes: HashSet::new(), last_shape: 0, began: HashMap::new(), unbegun: None }
     }
 
     /// Whether the look-ahead (`by` 0) or the queued work at a miss (1) should queue `key` for the
@@ -10979,7 +10992,7 @@ impl Run {
             if CS_NEW_ANY.load(Ordering::Acquire) {
                 self.start_new_shapes();
             }
-            if super::shadow::MADE_CS_ANY.load(Ordering::Acquire) {
+            if super::shadow::MADE_CS_ANY.load(Ordering::Acquire) || super::shadow::MADE_GFX_ANY.load(Ordering::Acquire) {
                 self.start_made();
             }
             for o in &ops {
@@ -15400,7 +15413,7 @@ impl Run {
                     }
                     if let Some(pb) = self.prebuild.as_ref().filter(|_| self.stats.prep_started > 0) {
                         let ready = pb.done.0.lock().keys().filter(|k| pb.prep_keys.contains(k)).count();
-                        crate::info!("native prep: of {} kept variants started ({} compute ones once the title made their programs, {} held, their programs not made), {} taken built at their first use, {} built and not used yet, {} not met yet or made by the executor first; {} of the background's raised to normal priority while the executor waited for them", self.stats.prep_started, self.stats.prep_made, pb.prep_cs.values().map(Vec::len).sum::<usize>(), pb.prep_taken, ready, pb.prep_keys.len().saturating_sub(ready), pb.raised);
+                        crate::info!("native prep: of {} kept variants started ({} once the title made their programs; {} compute and {} graphics ones held, their programs not made), {} taken built at their first use, {} built and not used yet, {} not met yet or made by the executor first; {} of the background's raised to normal priority while the executor waited for them", self.stats.prep_started, self.stats.prep_made, pb.prep_cs.values().map(Vec::len).sum::<usize>(), pb.prep_gfx.values().map(Vec::len).sum::<usize>(), pb.prep_taken, ready, pb.prep_keys.len().saturating_sub(ready), pb.raised);
                     }
                     let is = &self.img.stats;
                     crate::info!("native exec: textures the title's streaming completed chunks of so far: {} noted, {} of the executor's at their bases, {} asked of main's cache at once beyond the flips' own", is.streamed_notes, is.streamed_known, is.streamed_asks);
@@ -15464,17 +15477,20 @@ impl Run {
                         // and those the last run did not make: the next form would build their
                         // variants at their making.)
                         let made = super::shadow::made_cs_ids();
-                        static SAVED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-                        if made.len() != SAVED.swap(made.len(), Ordering::Relaxed) {
-                            super::prep::save_made_cs(&made);
-                        }
+                        super::prep::save_made_later();
                         let last = super::prep::last_made_cs();
                         let made_new = made.iter().filter(|id| !last.contains(id)).count();
+                        let made_g = super::shadow::made_gfx_ids();
+                        let last_g = super::prep::last_made_gfx();
+                        let made_g_new = made_g.iter().filter(|id| !last_g.contains(id)).count();
                         let f = |x: (u64, u64), n: usize| format!("{:.1} MiB ({} of {n})", x.0 as f64 / (1u64 << 20) as f64, x.1);
-                        crate::info!("native exec: the pipelines' memory as the driver reports it: {:.1} MiB in {} pipelines; libraries: vertex stages {}, pixel stages {}, vertex inputs and fragment outputs {}; linked {}; whole {}; compute {} and their general forms {}; built ahead and not taken: compute {} of programs the look-ahead met, {} of programs the title made and it has not met, {} of {} programs the title has not made, graphics {} ({prep_left} of them the preparation's); compute programs the title made {} ({made_new} not made by the last run)", all.0 as f64 / (1u64 << 20) as f64, all.1, f(vs, h[1].len()), f(ps, h[2].len()), f((vi.0 + fo.0, vi.1 + fo.1), h[0].len() + h[3].len()), f(lk, linked.len()), f(wh, whole.len()), f(cs, comp.len()), f(gn, general.len()), f(amet, ahead_met.len()), f(amade, ahead_made.len()), f(acs, ahead_cs.len()), unmet.len(), f(agx, ahead_gfx.len()), made.len());
+                        crate::info!("native exec: the pipelines' memory as the driver reports it: {:.1} MiB in {} pipelines; libraries: vertex stages {}, pixel stages {}, vertex inputs and fragment outputs {}; linked {}; whole {}; compute {} and their general forms {}; built ahead and not taken: compute {} of programs the look-ahead met, {} of programs the title made and it has not met, {} of {} programs the title has not made, graphics {} ({prep_left} of them the preparation's); compute programs the title made {} ({made_new} not made by the last run), the draws' {} ({made_g_new})", all.0 as f64 / (1u64 << 20) as f64, all.1, f(vs, h[1].len()), f(ps, h[2].len()), f((vi.0 + fo.0, vi.1 + fo.1), h[0].len() + h[3].len()), f(lk, linked.len()), f(wh, whole.len()), f(cs, comp.len()), f(gn, general.len()), f(amet, ahead_met.len()), f(amade, ahead_made.len()), f(acs, ahead_cs.len()), unmet.len(), f(agx, ahead_gfx.len()), made.len(), made_g.len());
                     }
                 } else if continuous() && !WINDOWS.load(Ordering::Relaxed) && (self.flips % 600 == 0 || self.last_rep.as_ref().is_none_or(|r| r.at.elapsed() >= Duration::from_secs(10))) {
                     self.report_time();
+                }
+                if self.flips % 1800 == 0 {
+                    super::prep::save_made_later();
                 }
                 // (Every frame drawn: new images main's cache did not hold yet, tried again.)
                 if continuous() {
@@ -16041,14 +16057,22 @@ impl Run {
         });
         crate::info!("native prep: {lc} of the {lt} kept compute variants are of programs the last run made ({} programs)", last.len());
         let hold = prep_last_on() && !last.is_empty();
+        let last_gfx = super::prep::last_made_gfx();
+        let hold_gfx = prep_last_gfx_on() && !last_gfx.is_empty();
         let Some(pb) = self.prebuild.as_mut() else { return };
-        let (mut nc, mut ng, mut held) = (0u64, 0u64, 0u64);
+        let (mut nc, mut ng, mut held, mut held_gfx) = (0u64, 0u64, 0u64, 0u64);
         for v in vars {
             let key = match &v {
                 super::prep::Variant::Cs { prog, .. } if hold && !last.contains(prog) => {
                     let id = *prog;
                     pb.prep_cs.entry(id).or_default().push(v);
                     held += 1;
+                    continue;
+                }
+                super::prep::Variant::Gfx { vs, ps, .. } if hold_gfx && (!last_gfx.contains(vs) || ps.is_some_and(|p| !last_gfx.contains(&p))) => {
+                    let id = if last_gfx.contains(vs) { ps.unwrap_or(*vs) } else { *vs };
+                    pb.prep_gfx.entry(id).or_default().push(v);
+                    held_gfx += 1;
                     continue;
                 }
                 super::prep::Variant::Cs { prog, wave64, local, rsrc2, classes, batched } => {
@@ -16067,8 +16091,8 @@ impl Run {
             }
         }
         self.stats.prep_started = nc + ng;
-        crate::info!("native prep: {nc} compute and {ng} graphics pipelines kept from earlier runs started on the workers, {held} compute ones held until the title makes their programs (DS_NATIVE_PREP_LAST)");
-        if held > 0 {
+        crate::info!("native prep: {nc} compute and {ng} graphics pipelines kept from earlier runs started on the workers, {held} compute and {held_gfx} graphics ones held until the title makes their programs (DS_NATIVE_PREP_LAST, DS_NATIVE_PREP_LAST_GFX; the last run made {} of the draws' programs)", last_gfx.len());
+        if held + held_gfx > 0 {
             self.start_made();
         }
     }
@@ -16078,12 +16102,40 @@ impl Run {
     /// executor has made already passed over.
     fn start_made(&mut self) {
         let ids = super::shadow::take_made_cs();
+        let gids = super::shadow::take_made_gfx();
         let part = self.ex.gpu.partitioned;
         let Some(pb) = self.prebuild.as_mut() else { return };
+        let mut n = 0u64;
+        if !pb.prep_gfx.is_empty() {
+            let last = super::prep::last_made_gfx();
+            for id in gids {
+                let Some(vs) = pb.prep_gfx.remove(&id) else { continue };
+                for v in vs {
+                    let super::prep::Variant::Gfx { vs, ps, vclasses, pclasses, desc, ps_state, vs_wave64, base_instance } = &v else { continue };
+                    // (Its other stage's program not made, in this run or the last: held by it.)
+                    if let Some(o) = [*vs, ps.unwrap_or(*vs)].into_iter().find(|&p| p != id && !last.contains(&p) && !super::shadow::made_gfx(p)) {
+                        pb.prep_gfx.entry(o).or_default().push(v);
+                        continue;
+                    }
+                    let h = gfx_key_hash(&(class_key(vclasses), class_key(pclasses), *vs, *ps, *desc, ps_state.clone(), *vs_wave64, *base_instance));
+                    if self.gfx.contains_key(&h) {
+                        continue;
+                    }
+                    let key = PreKey::Gfx(h);
+                    if pb.inflight.insert(key) {
+                        pb.prep_keys.insert(key);
+                        pb.began.insert(key, (Instant::now(), 2));
+                        let _ = pb.tx_prep.send((key, PreJob::Prep(Box::new(v), part)));
+                        n += 1;
+                    }
+                }
+            }
+        }
         if pb.prep_cs.is_empty() {
+            self.stats.prep_started += n;
+            self.stats.prep_made += n;
             return;
         }
-        let mut n = 0u64;
         for id in ids {
             let Some(vs) = pb.prep_cs.remove(&id) else { continue };
             for v in vs {

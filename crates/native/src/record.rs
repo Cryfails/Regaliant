@@ -780,6 +780,10 @@ impl<'a> Writer<'a> {
         parts.res.clear();
         parts.loads.clear();
         parts.gpu.clear();
+        // (The lists every member fills made once at their length, the first's: grown push by push
+        // they were over half of a member's time on the records' thread, mimalloc's growths and
+        // their copies, run -120051.)
+        parts.words.reserve(1 + 2 * f_srcs.ranges.len() + f_srcs.loads.len());
         if k > 0 {
             parts.words.push((0, k as u32));
         }
@@ -791,7 +795,9 @@ impl<'a> Writer<'a> {
         srcs.formats.extend_from_slice(&f_srcs.formats);
         srcs.lod_counted = f_srcs.lod_counted;
         srcs.loads.clear();
+        srcs.loads.reserve(f_srcs.loads.len());
         srcs.gpu.clear();
+        srcs.gpu.reserve(f_srcs.gpu.len());
         // The resources whose descriptors come through a chain that differs, or from user words that
         // differ: read again where they are read-only buffers or global bases.
         let zp = reg.zero_page();

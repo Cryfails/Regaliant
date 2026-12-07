@@ -1292,10 +1292,59 @@ static ALONE_WALKED: parking_lot::Mutex<BTreeMap<u32, u64>> = parking_lot::Mutex
 /// ranges. (A block's latest writer stood for every byte of it until 2026-11-29: the title's read
 /// of its readback slot, 144 bytes the CP's copies fill, waited ~120 ms each frame for the
 /// submission it had just made, which wrote elsewhere in the block, run -192238.)
-static ALONE_WRITERS: parking_lot::Mutex<Option<HashMap<u64, Vec<(u64, u64, u32, u64)>>>> = parking_lot::Mutex::new(None);
+static ALONE_WRITERS: parking_lot::Mutex<Option<HashMap<u64, BlockWriters, std::hash::BuildHasherDefault<crate::gpu::fx::FxHasher>>>> = parking_lot::Mutex::new(None);
 /// The 64 KiB blocks the title's reads of GPU results have looked at: only their writers are noted
 /// (`note_writers`); a read of a block not looked at before waits for everything walked so far.
+/// A bit a block over the executor's span (`each_watched`, read without a lock for every written
+/// range: the set's lookup was a third of `note_writers`, run -133244), the set for those
+/// outside it.
 static ALONE_WATCHED: parking_lot::Mutex<std::collections::BTreeSet<u64>> = parking_lot::Mutex::new(std::collections::BTreeSet::new());
+const WATCHED_WORDS: usize = ((SPAN_END - SPAN_BASE) >> 16).div_ceil(64) as usize;
+static WATCHED_BITS: [AtomicU64; WATCHED_WORDS] = [const { AtomicU64::new(0) }; WATCHED_WORDS];
+
+/// The watched blocks (`ALONE_WATCHED`) from 64 KiB block `b0` to `b1` (addresses >> 16, both
+/// included), in order: the span's bits a word of 64 blocks at a time, the set's beyond it. (Block
+/// by block, the large ranges' blocks were over half of `note_writers`, run -133932.)
+fn each_watched(b0: u64, b1: u64, mut f: impl FnMut(u64)) {
+    let base = SPAN_BASE >> 16;
+    let top = base + 64 * WATCHED_WORDS as u64;
+    if b0 < base {
+        for &b in ALONE_WATCHED.lock().range(b0..=b1.min(base - 1)) {
+            f(b);
+        }
+    }
+    let (lo, hi) = (b0.max(base), b1.min(top - 1));
+    if lo <= hi {
+        let (k0, k1) = (lo - base, hi - base);
+        for wi in k0 / 64..=k1 / 64 {
+            let mut bits = WATCHED_BITS[wi as usize].load(Ordering::Acquire);
+            if wi == k0 / 64 {
+                bits &= !0u64 << (k0 % 64);
+            }
+            if wi == k1 / 64 {
+                bits &= !0u64 >> (63 - k1 % 64);
+            }
+            while bits != 0 {
+                f(base + 64 * wi + bits.trailing_zeros() as u64);
+                bits &= bits - 1;
+            }
+        }
+    }
+    if b1 >= top {
+        for &b in ALONE_WATCHED.lock().range(b0.max(top)..=b1) {
+            f(b);
+        }
+    }
+}
+
+/// Block `b` watched from now on (`ALONE_WATCHED`, the set held by the caller): whether it was not
+/// before.
+fn watch_block(b: u64, set: &mut std::collections::BTreeSet<u64>) -> bool {
+    match b.checked_sub(SPAN_BASE >> 16) {
+        Some(k) if (k as usize) < 64 * WATCHED_WORDS => WATCHED_BITS[k as usize / 64].fetch_or(1 << (k % 64), Ordering::AcqRel) & (1 << (k % 64)) == 0,
+        _ => set.insert(b),
+    }
+}
 static ALONE_ANY_WATCHED: AtomicBool = AtomicBool::new(false);
 static ALONE_DONE: parking_lot::Mutex<BTreeMap<u32, u64>> = parking_lot::Mutex::new(BTreeMap::new());
 /// Alone mode's reads that waited, their time (us) and those that reached the limit.
@@ -1350,9 +1399,39 @@ pub(super) fn wb_filter(wranges: &[(u64, u64)]) -> Vec<(u64, u64)> {
     out
 }
 
+/// A 64 KiB block's writers not yet done (`ALONE_WRITERS`): exact ranges, (start, end, queue, its
+/// submission's number), in no order a read needs. Pruned when the list reaches `prune_at`, which
+/// doubles with what a pruning leaves, so a write costs a look at the list's last entries. (Pruned
+/// at every write until 2026-12-07: a list of up to 256 entries looked through, with a copy of the
+/// done map, for each of the ~1,100 culls' writes a flip, ~20% of the walk's busy time, run
+/// -120051.)
+#[derive(Default)]
+struct BlockWriters {
+    v: Vec<(u64, u64, u32, u64)>,
+    prune_at: usize,
+}
+
+/// A block's writers pruned at the latest when their list is this long (`BlockWriters`), and the
+/// least length between prunings.
+const WRITERS_MAX: usize = 256;
+const WRITERS_PRUNE_MIN: usize = 16;
+
+/// Drops the writers of submissions done (`done`: each queue's last, a queue not in it none) and
+/// those a later entry of the same queue covers with the same range, or the range at hand
+/// (`cover`, being noted): what is left is all a read's wait takes from them (each queue's latest
+/// submission over the bytes it reads).
+fn writers_prune(v: &mut Vec<(u64, u64, u32, u64)>, done: &[(u32, u64)], cover: (u64, u64, u32)) {
+    let (lo, hi, cq) = cover;
+    v.retain(|&(s0, e0, q, i)| !(q == cq && lo <= s0 && e0 <= hi) && !done.iter().any(|&(dq, d)| dq == q && d >= i));
+    // (Equal ranges of a queue: its latest submission's kept.)
+    v.sort_unstable_by_key(|&(s0, e0, q, i)| (q, s0, e0, std::cmp::Reverse(i)));
+    v.dedup_by(|a, b| a.2 == b.2 && a.0 == b.0 && a.1 == b.1);
+}
+
 /// Alone mode: `ranges` written by the work of `queue`'s submission being walked, for the title's
 /// reads (`alone_wait_writes`): each block's entries of this queue the range covers replaced, those
-/// of submissions done dropped; past 256 entries a block keeps one a queue over all of it.
+/// of submissions done dropped (`BlockWriters`, at its prunings); past 256 entries a block keeps one
+/// a queue over all of it.
 fn note_writers(ranges: &[(u64, u64)], queue: u32) {
     super::shadow::prewalk_verify(ranges, queue);
     // (Only the blocks the title's reads have looked at: noted for every block of every written
@@ -1360,39 +1439,79 @@ fn note_writers(ranges: &[(u64, u64)], queue: u32) {
     if ranges.is_empty() || !ALONE_ANY_WATCHED.load(Ordering::Relaxed) {
         return;
     }
-    let mut parts: Vec<(u64, u64, u64)> = Vec::new();
+    // (A command writes one or two ranges: their blocks' parts in place, the rest in `more`.)
+    let mut parts = [(0u64, 0u64, 0u64); 8];
+    let mut np = 0;
+    let mut more: Vec<(u64, u64, u64)> = Vec::new();
     {
-        let w = ALONE_WATCHED.lock();
         for &(a, n) in ranges {
             if n == 0 {
                 continue;
             }
-            for &b in w.range((a >> 16)..=((a + n - 1) >> 16)) {
-                parts.push((b, a.max(b << 16), (a + n).min((b + 1) << 16)));
-            }
+            each_watched(a >> 16, (a + n - 1) >> 16, |b| {
+                let p = (b, a.max(b << 16), (a + n).min((b + 1) << 16));
+                if np < parts.len() {
+                    parts[np] = p;
+                    np += 1;
+                } else {
+                    more.push(p);
+                }
+            });
         }
     }
-    if parts.is_empty() {
+    if np == 0 {
         return;
     }
     let next = ALONE_WALKED.lock().get(&queue).copied().unwrap_or(0) + 1;
-    let done = ALONE_DONE.lock().clone();
+    // (The queues' last submissions done, for the prunings: a queue past these 16 counts as none
+    // done, its entries kept.)
+    let mut done = [(0u32, 0u64); 16];
+    let mut nd = 0;
+    for (&q, &d) in ALONE_DONE.lock().iter() {
+        if nd < done.len() {
+            done[nd] = (q, d);
+            nd += 1;
+        }
+    }
+    let done = &done[..nd];
     let mut g = ALONE_WRITERS.lock();
-    let m = g.get_or_insert_with(HashMap::new);
-    {
-        for (b, lo, hi) in parts {
-            let v = m.entry(b).or_default();
-            v.retain(|&(s0, e0, q, i)| !(q == queue && lo <= s0 && e0 <= hi) && done.get(&q).is_none_or(|&d| d < i));
-            v.push((lo, hi, queue, next));
-            if v.len() > 256 {
+    let m = g.get_or_insert_with(HashMap::default);
+    for &(b, lo, hi) in parts[..np].iter().chain(more.iter()) {
+        let w = m.entry(b).or_default();
+        // (The same range of this queue again, or one this submission's covers: the culls' run
+        // members write their argument list one after another. Its latest submission is all a read
+        // takes from an entry, so the entry is moved to it or left.)
+        let mut known = false;
+        for e in w.v.iter_mut().rev().take(8) {
+            if e.2 != queue {
+                continue;
+            }
+            if e.0 == lo && e.1 == hi {
+                e.3 = e.3.max(next);
+                known = true;
+                break;
+            }
+            if e.3 >= next && e.0 <= lo && hi <= e.1 {
+                known = true;
+                break;
+            }
+        }
+        if known {
+            continue;
+        }
+        if w.v.len() >= w.prune_at.max(WRITERS_PRUNE_MIN) {
+            writers_prune(&mut w.v, done, (lo, hi, queue));
+            if w.v.len() >= WRITERS_MAX {
                 let mut per: BTreeMap<u32, u64> = BTreeMap::new();
-                for &(_, _, q, i) in v.iter() {
+                for &(_, _, q, i) in w.v.iter() {
                     let e = per.entry(q).or_insert(0);
                     *e = (*e).max(i);
                 }
-                *v = per.into_iter().map(|(q, i)| (b << 16, (b + 1) << 16, q, i)).collect();
+                w.v = per.into_iter().map(|(q, i)| (b << 16, (b + 1) << 16, q, i)).collect();
             }
+            w.prune_at = (2 * w.v.len()).clamp(WRITERS_PRUNE_MIN, WRITERS_MAX);
         }
+        w.v.push((lo, hi, queue, next));
     }
 }
 
@@ -4047,7 +4166,7 @@ pub fn alone_wait_writes(ranges: &[(u64, u64)], limit: Duration) -> Option<bool>
                 continue;
             }
             for b in (a >> 16)..=((a + n - 1) >> 16) {
-                fresh |= w.insert(b);
+                fresh |= watch_block(b, &mut w);
             }
         }
         fresh
@@ -4077,7 +4196,7 @@ pub fn alone_wait_writes(ranges: &[(u64, u64)], limit: Duration) -> Option<bool>
                 continue;
             }
             for b in (a >> 16)..=((a + n - 1) >> 16) {
-                for &(s0, e0, q, i) in m.get(&b).map_or(&[][..], |v| &v[..]) {
+                for &(s0, e0, q, i) in m.get(&b).map_or(&[][..], |w| &w.v[..]) {
                     if s0 < a + n && a < e0 {
                         let e = need.entry(q).or_insert(0);
                         *e = (*e).max(i);
@@ -8450,7 +8569,6 @@ impl Front {
         self.upload(ups);
         self.stats.ns_upload += t_u.elapsed().as_nanos() as u64;
         let wranges: Vec<(u64, u64)> = ranges.iter().filter(|&&(r, _, _)| prog.plan.resources.get(r).is_some_and(|x| x.written)).map(|&(_, b, n)| (b, n)).collect();
-        let wranges_note = wranges.clone();
         let t_o = Tick::now();
         let own_loads = self.own_loads(srcs);
         self.stats.ns_own += t_o.elapsed().as_nanos() as u64;
@@ -8476,7 +8594,7 @@ impl Front {
             let after = matches!(self.ops.last(), Some(Op::Dispatch(d)) if d.prog.hash == prog.hash);
             prog_census_note(0, prog.hash, 0, after, matches!(groups, Groups::Indirect(_)), false);
         }
-        self.ops.push(Op::Dispatch(Box::new(Disp { prog, w, wave64: initiator & (1 << 15) == 0, local, rsrc2, rec: RecRef::new(pre), groups, cond: self.cond, own_loads, snap, loads_done: false, note: (self.exact && super::images::traced(prog.hash)).then(|| wranges_note.clone()), wb: if alone() { alone_wb(&wranges, self.queue) } else { Vec::new() }, h: self.load_h, gpu })));
+        self.ops.push(Op::Dispatch(Box::new(Disp { prog, w, wave64: initiator & (1 << 15) == 0, local, rsrc2, rec: RecRef::new(pre), groups, cond: self.cond, own_loads, snap, loads_done: false, note: (self.exact && super::images::traced(prog.hash)).then(|| wranges.clone()), wb: if alone() { alone_wb(&wranges, self.queue) } else { Vec::new() }, h: self.load_h, gpu })));
         self.stats.dispatches += 1;
         let t_f = Tick::now();
         for (b, n) in wranges {

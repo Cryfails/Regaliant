@@ -2337,6 +2337,10 @@ impl NativeImages {
                 return Err(e);
             }
         };
+        if !names.is_empty() {
+            let sv = io.arena.gpu_image(p.base);
+            crate::info!("DBG made {:?} {:#x} {:?} {}x{} lv{} layers{} depth{} view {:?} layout_ok {} start_hole {:?} names {:?} hole {:?} saved {:?}", p.made, p.base, p.format, p.width, p.height, p.levels, p.layers, p.depth, p.view.as_ref().map(|v| (v.base_level, v.last_level)), p.layout.is_ok(), p.start_hole, names, io.arena.save_hole_at(p.base), sv.map(|x| (x.vkformat, x.width, x.height, x.layers, x.levels, x.depth)));
+        }
         // The stencil plane came from the save's texels (`saved_stencil`): it is no hole.
         let stencil_taken = depth && p.stencil_hole && !names.iter().any(|n| n == name::TARGET_STENCIL);
         // A surface a recorded fill made by a clear is whole; else the upload's interval (the ledger proves the rest).
@@ -3551,6 +3555,10 @@ impl NativeImages {
             // some levels of a longer chain is no reason to refuse an image whose texels cover those. A later view of a level the
             // image was not filled for is refused by the ledger, `texture_view_unfilled`.)
             let view_levels = view_fill(&s).map_or(s.levels, |v| v.last_level + 1);
+            if s.dcc {
+                let sv = io.arena.gpu_image(t.base);
+                crate::info!("DBG dcc texture {:#x} fmt {:?} {}x{} lv{} layers{} depth{} view {:?} layout_ok {} fill {:?} hole {:?} saved {:?} fit_view {}", t.base, s.format, t.width, t.height, s.levels, s.layers, s.depth, view_fill(&s).map(|v| (v.base_level, v.last_level)), s.layout.is_ok(), s.layout.as_ref().ok().map(|l| self.fill_over(t.base, t.base + l.slice_size * s.layers as u64).is_some()), io.arena.save_hole_at(t.base), sv.map(|x| (x.vkformat, x.width, x.height, x.layers, x.levels, x.depth)), saved_whole(io.arena, Made::Texture, false, t.base, s.format, t.width, t.height, s.layers, s.depth, s.levels).is_some());
+            }
             let dcc_saved = s.dcc && s.layout.as_ref().is_ok_and(|l| self.fill_over(t.base, t.base + l.slice_size * s.layers as u64).is_none()) && saved_whole(io.arena, Made::Texture, false, t.base, s.format, t.width, t.height, s.layers, s.depth, view_levels).is_some();
             // A DCC texture the frame's own fill of its metadata cleared whole is that clear (and has no start hole).
             let dcc_clear = if s.dcc && !dcc_saved && s.layout.as_ref().is_ok_and(|l| self.fill_over(t.base, t.base + l.slice_size * s.layers as u64).is_none()) { self.texture_dcc_clear(&s) } else { None };

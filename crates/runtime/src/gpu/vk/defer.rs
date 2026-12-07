@@ -69,6 +69,8 @@ enum Op {
     BindSets(vk::PipelineBindPoint, vk::PipelineLayout, u32, Span, Span),
     BindIndexBuffer(vk::Buffer, vk::DeviceSize, vk::IndexType),
     BindVertexBuffers(u32, Span, Span),
+    /// `vkCmdBindVertexBuffers2` with sizes and without strides (the vertex input state gives the strides).
+    BindVertexBuffers2(u32, Span, Span, Span),
     Draw(u32, u32, u32, u32),
     DrawIndexed(u32, u32, u32, i32, u32),
     DrawIndirect(vk::Buffer, vk::DeviceSize, u32, u32),
@@ -799,6 +801,7 @@ fn shim_table(f0: &mut ash::DeviceFnV1_0, f1: &mut ash::DeviceFnV1_1, f2: &mut a
     f0.cmd_bind_descriptor_sets = bind_descriptor_sets;
     f0.cmd_bind_index_buffer = bind_index_buffer;
     f0.cmd_bind_vertex_buffers = bind_vertex_buffers;
+    f3.cmd_bind_vertex_buffers2 = bind_vertex_buffers2;
     f0.cmd_draw = draw;
     f0.cmd_draw_indexed = draw_indexed;
     f0.cmd_draw_indirect = draw_indirect;
@@ -1186,6 +1189,7 @@ unsafe fn play_list_cut(cb: vk::CommandBuffer, l: &mut List, skip: u8, cuts: &[(
                 Op::BindSets(bp, layout, first, s, o) => (f0.cmd_bind_descriptor_sets)(cb, bp, layout, first, s.n, at(s).cast(), o.n, at(o).cast()),
                 Op::BindIndexBuffer(b, o, t) => (f0.cmd_bind_index_buffer)(cb, b, o, t),
                 Op::BindVertexBuffers(first, b, o) => (f0.cmd_bind_vertex_buffers)(cb, first, b.n, at(b).cast(), at(o).cast()),
+                Op::BindVertexBuffers2(first, b, o, s) => (f3.cmd_bind_vertex_buffers2)(cb, first, b.n, at(b).cast(), at(o).cast(), at(s).cast(), std::ptr::null()),
                 Op::Draw(a, b, x, y) => (f0.cmd_draw)(cb, a, b, x, y),
                 Op::DrawIndexed(a, b, x, y, z) => (f0.cmd_draw_indexed)(cb, a, b, x, y, z),
                 Op::DrawIndirect(b, o, n, s) => (f0.cmd_draw_indirect)(cb, b, o, n, s),
@@ -1541,6 +1545,19 @@ unsafe extern "system" fn bind_vertex_buffers(cb: vk::CommandBuffer, first: u32,
     }) {
         direct(cb);
         unsafe { (real().fp_v1_0().cmd_bind_vertex_buffers)(cb, first, n, bufs, offsets) }
+    }
+}
+
+unsafe extern "system" fn bind_vertex_buffers2(cb: vk::CommandBuffer, first: u32, n: u32, bufs: *const vk::Buffer, offsets: *const vk::DeviceSize, sizes: *const vk::DeviceSize, strides: *const vk::DeviceSize) {
+    // Recorded with sizes and no strides (what the native draw lane binds); any other form goes straight through, in order.
+    if sizes.is_null() || !strides.is_null() || !record(cb, |l| {
+        let b = l.put(bufs, n);
+        let o = l.put(offsets, n);
+        let s = l.put(sizes, n);
+        l.ops.push(Op::BindVertexBuffers2(first, b, o, s));
+    }) {
+        direct(cb);
+        unsafe { (real().fp_v1_3().cmd_bind_vertex_buffers2)(cb, first, n, bufs, offsets, sizes, strides) }
     }
 }
 

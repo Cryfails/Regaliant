@@ -312,13 +312,15 @@ pub static PRESENT_WAIT: std::sync::atomic::AtomicBool = std::sync::atomic::Atom
 /// The descriptor-indexing features the bindless table needs that the device lacks (`bindless_unavailable`): a bit
 /// per `BINDLESS_FEATURES` name, all zero when it can be made.
 static BINDLESS_MISSING: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(u32::MAX);
-const BINDLESS_FEATURES: [&str; 6] = [
+const BINDLESS_FEATURES: [&str; 8] = [
     "runtimeDescriptorArray",
     "descriptorBindingSampledImageUpdateAfterBind",
     "descriptorBindingStorageImageUpdateAfterBind",
     "descriptorBindingPartiallyBound",
     "descriptorBindingUpdateUnusedWhilePending",
     "nullDescriptor",
+    "descriptorBindingUniformTexelBufferUpdateAfterBind",
+    "descriptorBindingStorageTexelBufferUpdateAfterBind",
 ];
 
 /// None when the device has what the bindless table needs (enabled at device creation); else the stop's detail, the
@@ -1071,6 +1073,9 @@ fn init_inner() -> Result<(), String> {
             f12_supported.descriptor_binding_partially_bound != 0,
             f12_supported.descriptor_binding_update_unused_while_pending != 0,
             r2_supported.null_descriptor != 0,
+            // The formatted buffers' texel buffer arrays (`rdna::translate::fmtplan::Form::Texel`).
+            f12_supported.descriptor_binding_uniform_texel_buffer_update_after_bind != 0,
+            f12_supported.descriptor_binding_storage_texel_buffer_update_after_bind != 0,
         ];
         let bindless_ok = bindless_have.iter().all(|h| *h);
         BINDLESS_MISSING.store(bindless_have.iter().enumerate().fold(0u32, |m, (i, h)| m | (!*h as u32) << i), std::sync::atomic::Ordering::Relaxed);
@@ -1092,6 +1097,10 @@ fn init_inner() -> Result<(), String> {
             .runtime_descriptor_array(bindless_ok)
             .descriptor_binding_sampled_image_update_after_bind(bindless_ok)
             .descriptor_binding_storage_image_update_after_bind(bindless_ok)
+            .descriptor_binding_uniform_texel_buffer_update_after_bind(bindless_ok)
+            .descriptor_binding_storage_texel_buffer_update_after_bind(bindless_ok)
+            .shader_uniform_texel_buffer_array_non_uniform_indexing(f12_supported.shader_uniform_texel_buffer_array_non_uniform_indexing != 0)
+            .shader_storage_texel_buffer_array_non_uniform_indexing(f12_supported.shader_storage_texel_buffer_array_non_uniform_indexing != 0)
             .descriptor_binding_partially_bound(bindless_ok)
             .descriptor_binding_update_unused_while_pending(bindless_ok)
             .timeline_semaphore(true)

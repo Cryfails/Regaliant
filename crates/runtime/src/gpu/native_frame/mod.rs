@@ -24,6 +24,8 @@ pub(crate) mod dccextent;
 pub mod bindless;
 pub mod census;
 pub mod draw;
+pub mod fmtbuf;
+pub mod vtxin;
 pub mod drawstate;
 pub mod dump;
 pub mod compute;

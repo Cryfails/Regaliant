@@ -28,6 +28,12 @@
 use crate::uniform::Cfg;
 use crate::{bits, Enc, Ext, Inst, OP_EXEC_LO, OP_LITERAL};
 
+/// What a VGPR holds of the vertex stage's hardware ids (`St::ix`): neither, the vertex id (VGPR 5 at the start, RDNA 2 NGG
+/// vertex stage as `mem::stage_inputs` gives it), or the instance id (VGPR 8). Two paths that disagree are `IX_OTHER`.
+pub const IX_OTHER: u8 = 0;
+pub const IX_VERTEX: u8 = 1;
+pub const IX_INSTANCE: u8 = 2;
+
 /// Render target classes a value is valid for, a bit each.
 pub const F: u8 = 1;
 pub const S: u8 = 2;
@@ -96,6 +102,12 @@ struct St {
     /// For each VGPR the class its last write gave it and the lanes that write ran on: on those lanes the register has that class
     /// whatever it held before (`v` also meets the old value, for the lanes the write did not run on).
     fresh: [Option<(u8, Lanes)>; 256],
+    /// The formatted loads (a bit each, in program order) whose result each VGPR may hold unchanged (see [`fetch_accesses`]).
+    fx: [u64; 256],
+    /// What each VGPR holds when it is a hardware id the vertex stage starts with (`IX_*`).
+    ix: [u8; 256],
+    /// The value of each SGPR where the program's own scalar code makes it a constant of the stage's start state (`sk_step`).
+    sk: [Option<u32>; 128],
 }
 
 impl St {
@@ -120,6 +132,22 @@ impl St {
             }
         }
         let exec = if self.cur_exec() == o.cur_exec() { self.cur_exec() } else { Lanes::Top };
+        for (a, b) in self.fx.iter_mut().zip(&o.fx) {
+            changed |= *b & !*a != 0;
+            *a |= *b;
+        }
+        for (a, b) in self.ix.iter_mut().zip(&o.ix) {
+            if *a != *b && *a != IX_OTHER {
+                *a = IX_OTHER;
+                changed = true;
+            }
+        }
+        for (a, b) in self.sk.iter_mut().zip(&o.sk) {
+            if *a != *b && a.is_some() {
+                *a = None;
+                changed = true;
+            }
+        }
         let full = self.full && o.full;
         let masks = self.masks & o.masks;
         changed |= full != self.full || masks != self.masks || (!full && exec != self.exec);
@@ -186,6 +214,11 @@ impl St {
             let k = k as usize;
             self.fresh[k] = (ran != Lanes::Top).then_some((c, ran));
             self.v[k] = if self.full { c } else { meet(self.v[k], c) };
+            // A new value is no formatted load's result and no hardware id; lanes that did not run keep what they had.
+            self.ix[k] = IX_OTHER;
+            if self.full {
+                self.fx[k] = 0;
+            }
             if self.v[k] == ALL {
                 self.why[k] = if c == ALL { why } else { "partial_exec_disagree" };
             }
@@ -300,8 +333,93 @@ fn exec_after(st: &mut St, name: &str, a: u16, b: u16, d: u16, pc: u32) {
     st.exec = lanes;
 }
 
-fn step(st: &mut St, ins: &Inst) {
+/// The hardware id a `v_add_u32` (VOP2, no extension) of an id register and a scalar that is the constant 0 leaves in its destination.
+fn zero_add_of_id(st: &St, ins: &Inst, name: &str) -> Option<u8> {
+    if ins.enc != Enc::Vop2 || !matches!(name, "v_add_u32" | "v_add_nc_u32") || !matches!(ins.ext, Ext::None) {
+        return None;
+    }
+    let (a, b) = (ins.src(0), ins.src(1));
+    if !(256..512).contains(&b) || a >= 256 || a == OP_LITERAL && ins.lit != Some(0) {
+        return None;
+    }
+    let ix = st.ix[(b - 256) as usize & 255];
+    (ix != IX_OTHER && sk_value(&st.sk, ins, a) == Some(0)).then_some(ix)
+}
+
+/// The value of a scalar source operand where it is a constant: an SGPR the stage's own start state and scalar code made one, an inline
+/// integer (RDNA 2 ISA, scalar operand table: 128 is 0, 129 to 192 are 1 to 64, 193 to 208 are -1 to -16) or the literal.
+fn sk_value(sk: &[Option<u32>; 128], ins: &Inst, op: u16) -> Option<u32> {
+    match op {
+        0..=127 => sk[op as usize],
+        128 => Some(0),
+        129..=192 => Some(u32::from(op - 128)),
+        193..=208 => Some((192 - i32::from(op)) as u32),
+        OP_LITERAL => ins.lit,
+        _ => None,
+    }
+}
+
+/// The scalar constants after an instruction: every SGPR it may write is unknown, then the ones its modelled scalar ALU form
+/// computes from constants are known (RDNA 2 ISA, SOP1, SOP2 and SOPK: `s_mov_b32`, `s_movk_i32`, add, subtract, multiply, shifts,
+/// the bit operations and `s_bfe_u32`, whose second operand has the offset in bits 4:0 and the width in bits 22:16).
+fn sk_step(sk: &mut [Option<u32>; 128], ins: &Inst) {
+    if sk.iter().all(Option::is_none) {
+        return;
+    }
     let name = ins.base_name().unwrap_or("");
+    let made: Option<(u16, u32)> = match ins.enc {
+        Enc::Sop1 if name == "s_mov_b32" => sk_value(sk, ins, ins.ssrc0()).map(|v| (ins.sdst(), v)),
+        Enc::Sopk if name == "s_movk_i32" => Some((ins.sdst(), i32::from(ins.simm16() as i16) as u32)),
+        Enc::Sop2 => {
+            let (a, b) = (sk_value(sk, ins, ins.ssrc0()), sk_value(sk, ins, ins.ssrc1()));
+            // A product or an AND with a constant 0 is 0 whatever the other operand is.
+            let zero = matches!(name, "s_mul_i32" | "s_and_b32") && (a == Some(0) || b == Some(0));
+            // (0 and 0 give 0 under either operation.)
+            if zero { Some((0, 0)) } else { a.zip(b) }.and_then(|(a, b)| {
+                Some(match name {
+                    "s_add_u32" | "s_add_i32" => a.wrapping_add(b),
+                    "s_sub_u32" | "s_sub_i32" => a.wrapping_sub(b),
+                    "s_mul_i32" => a.wrapping_mul(b),
+                    "s_and_b32" => a & b,
+                    "s_or_b32" => a | b,
+                    "s_xor_b32" => a ^ b,
+                    "s_lshl_b32" => a << (b & 31),
+                    "s_lshr_b32" => a >> (b & 31),
+                    "s_ashr_i32" => ((a as i32) >> (b & 31)) as u32,
+                    "s_bfe_u32" => {
+                        let (off, width) = (b & 31, (b >> 16) & 0x7f);
+                        let shifted = a >> off;
+                        if width >= 32 { shifted } else { shifted & ((1u32 << width) - 1) }
+                    }
+                    _ => return None,
+                })
+            }).map(|v| (ins.sdst(), v))
+        }
+        _ => None,
+    };
+    // (A scalar load writes as many registers as it loads, not `writes_sgpr`'s sixteen.)
+    let loaded = (ins.enc == Enc::Smem && (name.starts_with("s_load") || name.starts_with("s_buffer_load"))).then(|| (ins.sdst(), ins.sdst() + load_width(name)));
+    for s in 0..128u16 {
+        let hit = match loaded {
+            Some((lo, hi)) => (lo..hi).contains(&s),
+            None => super::writes_sgpr(ins, s),
+        };
+        if hit {
+            sk[s as usize] = None;
+        }
+    }
+    if let Some((d, v)) = made {
+        if d < 128 && !is_exec(d) {
+            sk[d as usize] = Some(v);
+        }
+    }
+}
+
+fn step(st: &mut St, ins: &Inst, ids: &[u32]) {
+    let name = ins.base_name().unwrap_or("");
+    // (The scalar constants before the instruction decide the vector add of a hardware id below.)
+    let zero_add = zero_add_of_id(st, ins, name);
+    sk_step(&mut st.sk, ins);
     match ins.enc {
         Enc::Sop2 => {
             let (d, a, b) = (ins.sdst(), ins.ssrc0(), ins.ssrc1());
@@ -384,7 +502,16 @@ fn step(st: &mut St, ins: &Inst) {
                 st.exec = Lanes::Top;
             }
         }
-        Enc::Vop1 | Enc::Vop2 | Enc::Vop3 | Enc::Vop3p => valu(st, ins, name),
+        Enc::Vop1 | Enc::Vop2 | Enc::Vop3 | Enc::Vop3p => {
+            let was_full = st.full;
+            let d = ins.vdst() as usize & 255;
+            let old_ix = st.ix[d];
+            valu(st, ins, name);
+            // `v_add_u32 vD, 0, vS` (the zero a constant scalar): vD is what vS was, an id still.
+            if let Some(i) = zero_add {
+                st.ix[d] = if was_full || old_ix == i { i } else { IX_OTHER };
+            }
+        }
         Enc::Ds => {
             let reads = name.contains("read") || name.contains("rtn") || name.contains("swizzle") || name.contains("permute") || name.contains("append") || name.contains("consume");
             if reads {
@@ -393,7 +520,14 @@ fn step(st: &mut St, ins: &Inst) {
         }
         Enc::Mubuf | Enc::Mtbuf | Enc::Flat | Enc::Global | Enc::Scratch => {
             if !name.contains("store") || name.contains("atomic") {
-                st.put_v(ins.vdst(), load_width(name), ALL, "memory");
+                let w = load_width(name);
+                st.put_v(ins.vdst(), w, ALL, "memory");
+                // A formatted load's result: the registers hold that load's value (until another write replaces it).
+                if let Some(f) = ids.binary_search(&ins.pc).ok().filter(|&f| f < 64) {
+                    for k in 0..w {
+                        st.fx[(ins.vdst() + k) as usize & 255] |= 1 << f;
+                    }
+                }
             }
         }
         Enc::Mimg => {
@@ -485,7 +619,23 @@ fn valu(st: &mut St, ins: &Inst, name: &'static str) {
             };
             // A DPP result of a lane its masks or an invalid source disable keeps the old value.
             let c = if dpp { meet(c, old) } else { c };
+            let d = ins.vdst() as usize & 255;
+            let (old_ix, was_full) = (st.ix[d], st.full);
+            let from = |st: &St, op: u16| if (256..512).contains(&op) { (st.fx[(op - 256) as usize], st.ix[(op - 256) as usize]) } else { (0, IX_OTHER) };
+            let (mut f, mut i) = if odd || dpp { (0, IX_OTHER) } else { from(st, src0_of(ins)) };
+            if name == "v_cndmask_b32" && !odd && !dpp {
+                let (f1, i1) = from(st, ins.src(1));
+                f |= f1;
+                if i1 != i {
+                    i = IX_OTHER;
+                }
+            }
             st.put_v(ins.vdst(), 1, c, why);
+            // The copy of an id or of a load's result is that id or that result.
+            st.fx[d] |= f;
+            if name == "v_mov_b32" {
+                st.ix[d] = if was_full || old_ix == i { i } else { IX_OTHER };
+            }
         }
         _ => {
             let (ty, w) = dest_type(name);
@@ -521,14 +671,14 @@ pub fn slot_classes_causes(code: &[Inst], cause: &mut dyn FnMut(usize, &'static 
     }
     let cfg = Cfg::new(code);
     let nb = cfg.starts.len();
-    let start = St { v: [ALL; 256], s: [ALL; 128], why: [""; 256], full: true, masks: 0, exec: Lanes::Full, sym: [Lanes::Top; 108], fresh: [None; 256] };
+    let start = St { v: [ALL; 256], s: [ALL; 128], why: [""; 256], full: true, masks: 0, exec: Lanes::Full, sym: [Lanes::Top; 108], fresh: [None; 256], fx: [0; 256], ix: [IX_OTHER; 256], sk: [None; 128] };
     let mut entry: Vec<Option<St>> = vec![None; nb];
     entry[0] = Some(start);
     let mut work: std::collections::VecDeque<usize> = std::collections::VecDeque::from([0]);
     while let Some(b) = work.pop_front() {
         let Some(mut st) = entry[b].clone() else { continue };
         for ins in &code[cfg.starts[b]..cfg.end(b)] {
-            step(&mut st, ins);
+            step(&mut st, ins, &[]);
         }
         for &s in &cfg.succ[b] {
             if s >= nb {
@@ -569,7 +719,7 @@ pub fn slot_classes_causes(code: &[Inst], cause: &mut dyn FnMut(usize, &'static 
                 }
                 out[t] = Some(c);
             }
-            step(&mut st, ins);
+            step(&mut st, ins, &[]);
         }
     }
     for t in 0..8 {
@@ -592,6 +742,217 @@ pub fn slot_mrt_class(c: u8) -> u8 {
         x if x == F | U => super::MRT_FLOAT_UINT,
         _ => super::MRT_SPLIT,
     }
+}
+
+
+// ---------------------------------------------------------------------------------------------
+// Formatted buffer accesses: the class each is used as and what its index is
+// ---------------------------------------------------------------------------------------------
+
+/// One formatted buffer instruction (`buffer_load_format_*`, `buffer_store_format_*`, `tbuffer_*`) of a program, with what the
+/// program's own code says about it. The vertex stage's attribute fetches and the texel buffer accesses are built from these
+/// (`Spec` resource forms `FORMAT_ATTR` and `FORMAT_TEXEL`), so what a native shader declares for a fetched value comes from
+/// the game's code, never from the words of the descriptor a draw binds.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Access {
+    pub pc: u32,
+    pub store: bool,
+    /// MTBUF: the instruction's own unified format (RDNA 2 ISA, MTBUF encoding, FORMAT field bits 25:19); MUBUF takes the V#'s.
+    pub own_format: Option<u16>,
+    pub d16: bool,
+    /// Components the instruction moves (`x` 1 to `xyzw` 4).
+    pub comps: u8,
+    pub idxen: bool,
+    pub offen: bool,
+    /// The instruction's byte offset field (12 bits).
+    pub offset: u32,
+    /// The SOFFSET operand (128: the inline constant 0).
+    pub soffset: u16,
+    /// MUBUF: LDS bit, either encoding: TFE bit.
+    pub lds: bool,
+    pub tfe: bool,
+    /// The scalar register of the V# (first of four).
+    pub srsrc: u16,
+    /// `IX_VERTEX` or `IX_INSTANCE` when the index register (`idxen`) holds that hardware id unchanged on every path, else
+    /// `IX_OTHER`.
+    pub index: u8,
+    /// The class the data is used as (a load: its consumers; a store: its producers): `F`, `S` or `U`; `ALL` or `I` when the
+    /// code does not say or says two.
+    pub class: u8,
+}
+
+/// The source operands a consumer instruction reads as one class (`F`, `S`, `U`): ISA opcode names carry the type of their
+/// sources (RDNA 2 ISA, instruction tables: `_F32`, `_I32`/`_I24`, `_U32`/`_U24`; a conversion's name is destination then
+/// source, `V_CVT_F32_U32` reads an unsigned source). `None` for an instruction whose sources say nothing (raw bit operations,
+/// 16-bit and 64-bit data, packed and mixed forms, sub-dword selects).
+fn source_class(ins: &Inst, name: &str) -> Option<(u8, usize)> {
+    if sub_dword(ins) || matches!(ins.ext, Ext::Dpp16(_) | Ext::Dpp8(..)) {
+        return None;
+    }
+    if name.contains("mix") || name.starts_with("v_pk_") || name.starts_with("v_pack_") || name == "v_cvt_pk_u8_f32" || name == "v_cndmask_b32" || name == "v_mov_b32" {
+        return None;
+    }
+    let types: Vec<&str> = name.split('_').skip(1).filter(|t| matches!(*t, "f32" | "i32" | "u32" | "i24" | "u24" | "f16" | "i16" | "u16" | "b16" | "b32" | "f64" | "i64" | "u64" | "b64" | "u8" | "i8" | "ubyte0" | "ubyte1" | "ubyte2" | "ubyte3")).collect();
+    if types.iter().any(|t| matches!(*t, "f64" | "i64" | "u64" | "b64" | "f16" | "i16" | "u16" | "b16" | "u8" | "i8")) {
+        return None;
+    }
+    let t = *types.last()?;
+    let class = match t {
+        "f32" => F,
+        "i32" | "i24" => S,
+        "u32" | "u24" | "ubyte0" | "ubyte1" | "ubyte2" | "ubyte3" => U,
+        _ => return None,
+    };
+    // How many leading sources have that class: V_LDEXP_F32's second source and V_CMP_CLASS_F32's are integer masks and
+    // exponents, V_CVT_PKRTZ's both are float.
+    let n = if name.starts_with("v_ldexp") || name.starts_with("v_cmp_class") || name.starts_with("v_cmpx_class") { 1 } else { 3 };
+    Some((class, n))
+}
+
+/// The 32-bit VGPR sources of `ins` that `source_class` types, with that class.
+fn typed_sources(ins: &Inst) -> Vec<(u16, u8)> {
+    let name = ins.base_name().unwrap_or("");
+    let Some((class, n)) = source_class(ins, name) else { return Vec::new() };
+    let srcs: Vec<u16> = match ins.enc {
+        Enc::Vop1 => vec![src0_of(ins)],
+        Enc::Vop2 | Enc::Vopc => vec![src0_of(ins), ins.src(1)],
+        Enc::Vop3 => vec![ins.src(0), ins.src(1), ins.src(2)],
+        _ => return Vec::new(),
+    };
+    srcs.into_iter().take(n).filter(|op| (256..512).contains(op)).map(|op| (op, class)).collect()
+}
+
+/// The program's formatted buffer accesses in program order, with the class the data is used as and the kind of hardware id the
+/// index is. `vertex`: the program is the vertex stage (VGPR 5 starts as the vertex id and VGPR 8 as the instance id).
+///
+/// A load's class is the meet over the typed instructions that read a register still holding its result (`typed_sources`; a
+/// copy passes the result on, any other write replaces it); a store's is the meet of the classes the stored registers were
+/// made as (the forward typing the exports use). An instruction that only moves the bits on (an export, a store, a raw bit
+/// operation) says nothing. Cost: compile time only, linear in the program size times the block-entry changes.
+pub fn fetch_accesses(code: &[Inst], vertex: bool) -> Vec<Access> {
+    let mut accesses: Vec<Access> = Vec::new();
+    let is_fmt = |n: &str| {
+        let n = n.strip_prefix('t').unwrap_or(n);
+        n.starts_with("buffer_load_format_") || n.starts_with("buffer_store_format_")
+    };
+    let mut ids: Vec<u32> = Vec::new();
+    for ins in code {
+        if !matches!(ins.enc, Enc::Mubuf | Enc::Mtbuf) {
+            continue;
+        }
+        let Some(name) = ins.name().filter(|n| is_fmt(n)) else { continue };
+        let store = name.contains("store");
+        let n = name.trim_start_matches('t');
+        let comps = match n.rsplit('_').next() {
+            Some("x") => 1,
+            Some("xy") => 2,
+            Some("xyz") => 3,
+            _ => 4,
+        };
+        if !store {
+            ids.push(ins.pc);
+        }
+        accesses.push(Access {
+            pc: ins.pc,
+            store,
+            own_format: (ins.enc == Enc::Mtbuf).then(|| ins.mtbuf_format() as u16),
+            d16: name.contains("d16"),
+            comps,
+            idxen: ins.buf_idxen(),
+            offen: ins.buf_offen(),
+            offset: ins.buf_offset(),
+            soffset: ins.buf_soffset(),
+            lds: ins.enc == Enc::Mubuf && bits(ins.w0, 16, 1) != 0,
+            tfe: bits(ins.w1, 23, 1) != 0,
+            srsrc: ins.buf_srsrc(),
+            index: IX_OTHER,
+            class: ALL,
+        });
+    }
+    if accesses.is_empty() {
+        return accesses;
+    }
+    let cfg = Cfg::new(code);
+    let nb = cfg.starts.len();
+    let mut ix = [IX_OTHER; 256];
+    if vertex {
+        ix[5] = IX_VERTEX;
+        ix[8] = IX_INSTANCE;
+    }
+    let mut sk = [None; 128];
+    if vertex {
+        // The merged wave info of the stage's one wave (`mem::stage_inputs`).
+        sk[3] = Some(super::mem::NGG_WAVE_INFO);
+    }
+    let start = St { v: [ALL; 256], s: [ALL; 128], why: [""; 256], full: true, masks: 0, exec: Lanes::Full, sym: [Lanes::Top; 108], fresh: [None; 256], fx: [0; 256], ix, sk };
+    let mut entry: Vec<Option<St>> = vec![None; nb];
+    entry[0] = Some(start);
+    let mut work: std::collections::VecDeque<usize> = std::collections::VecDeque::from([0]);
+    while let Some(b) = work.pop_front() {
+        let Some(mut st) = entry[b].clone() else { continue };
+        for ins in &code[cfg.starts[b]..cfg.end(b)] {
+            step(&mut st, ins, &ids);
+        }
+        for &s in &cfg.succ[b] {
+            if s >= nb {
+                continue;
+            }
+            let changed = match &mut entry[s] {
+                Some(e) => e.join(&st),
+                slot @ None => {
+                    *slot = Some(st.clone());
+                    true
+                }
+            };
+            if changed && !work.contains(&s) {
+                work.push_back(s);
+            }
+        }
+    }
+    // The fixed point's states, replayed once: each read of a load's result by a typed instruction, each store's data classes,
+    // each index register.
+    let mut load_use: Vec<u8> = vec![ALL; ids.len()];
+    let mut seen = vec![false; accesses.len()];
+    for b in 0..nb {
+        let Some(mut st) = entry[b].clone() else { continue };
+        for ins in &code[cfg.starts[b]..cfg.end(b)] {
+            for (op, c) in typed_sources(ins) {
+                let mut f = st.fx[(op - 256) as usize];
+                while f != 0 {
+                    let k = f.trailing_zeros() as usize;
+                    f &= f - 1;
+                    load_use[k] = meet(load_use[k], c);
+                }
+            }
+            if let Some(a) = accesses.iter().position(|a| a.pc == ins.pc) {
+                seen[a] = true;
+                let regs = if accesses[a].store { accesses[a].comps as u16 } else { 0 };
+                if accesses[a].store {
+                    let mut c = ALL;
+                    for r in 0..regs {
+                        c = meet(c, st.v[((ins.vdst() + r) & 255) as usize]);
+                    }
+                    accesses[a].class = c;
+                }
+                if accesses[a].idxen {
+                    accesses[a].index = st.ix[ins.buf_vaddr() as usize & 255];
+                }
+            }
+            step(&mut st, ins, &ids);
+        }
+    }
+    for (a, acc) in accesses.iter_mut().enumerate() {
+        if !seen[a] {
+            // Never reached by the flow (dead code): it says nothing.
+            continue;
+        }
+        if !acc.store {
+            let k = ids.binary_search(&acc.pc).unwrap();
+            // More loads than the flow has bits for: the class stays unknown.
+            acc.class = if k < 64 { load_use[k] } else { ALL };
+        }
+    }
+    accesses
 }
 
 #[cfg(test)]
@@ -732,5 +1093,114 @@ mod tests {
         let after = program(&[&[float], &[save], &[restore], &[cvt_u], &a, &[END]]);
         // The same conversion with EXEC the full mask again replaces the value.
         assert_eq!(slot_classes(&after)[0], Some(U));
+    }
+
+    fn mubuf(op: u32, offen: bool, idxen: bool, offset: u32, vaddr: u32, vdata: u32, srsrc: u32, soffset: u32) -> [u32; 2] {
+        [0xE000_0000 | op << 18 | (offen as u32) << 12 | (idxen as u32) << 13 | offset, vaddr | vdata << 8 | (srsrc / 4) << 16 | soffset << 24]
+    }
+
+    fn vop1(op: u16, vdst: u32, src0: u32) -> u32 {
+        0x7E00_0000 | vdst << 17 | (op as u32) << 9 | src0
+    }
+
+    /// The class a fetched value is used as comes from its consumers, and its index from the hardware id it started as.
+    #[test]
+    fn a_fetch_is_typed_by_its_consumers_and_its_index_by_the_id_it_started_as() {
+        let load = name_of("buffer_load_format_xyzw", Enc::Mubuf) as u32;
+        let mul = name_of("v_mul_f32", Enc::Vop2);
+        let cvt = name_of("v_cvt_f32_u32", Enc::Vop1);
+        let f = mubuf(load, false, true, 16, 5, 0, 0, 128);
+        let float = vop2(mul, 10, 256, 1);
+        let from_uint = vop1(cvt, 11, 258);
+        let code = program(&[&f, &[float], &[END]]);
+        let a = fetch_accesses(&code, true);
+        assert_eq!(a.len(), 1);
+        assert_eq!((a[0].class, a[0].index, a[0].comps, a[0].offset), (F, IX_VERTEX, 4, 16));
+        assert_eq!(fetch_accesses(&code, false)[0].index, IX_OTHER, "VGPR 5 is the vertex id in the vertex stage only");
+        // The same registers read as a float and as an unsigned integer say two things.
+        let code = program(&[&f, &[float], &[from_uint], &[END]]);
+        assert_eq!(fetch_accesses(&code, true)[0].class, ALL);
+        // An unsigned integer use alone.
+        let code = program(&[&f, &[from_uint], &[END]]);
+        assert_eq!(fetch_accesses(&code, true)[0].class, U);
+        // A value only exported says nothing.
+        let ex = exp(32, 0b0001, [0, 0, 0, 0]);
+        let code = program(&[&f, &ex, &[END]]);
+        assert_eq!(fetch_accesses(&code, true)[0].class, ALL);
+    }
+
+    #[test]
+    fn a_copy_of_the_vertex_id_is_the_vertex_id_and_any_other_write_is_not() {
+        let load = name_of("buffer_load_format_xyz", Enc::Mubuf) as u32;
+        let mov = name_of("v_mov_b32", Enc::Vop1);
+        let add = name_of("v_add_u32", Enc::Vop2);
+        let copy = vop1(mov, 20, 256 + 5);
+        let inst = vop1(mov, 21, 256 + 8);
+        let bumped = vop2(add, 22, 256 + 5, 5);
+        let a = mubuf(load, false, true, 0, 20, 0, 0, 128);
+        let b = mubuf(load, false, true, 0, 21, 4, 0, 128);
+        let c = mubuf(load, false, true, 0, 22, 8, 0, 128);
+        let code = program(&[&[copy], &[inst], &[bumped], &a, &b, &c, &[END]]);
+        let acc = fetch_accesses(&code, true);
+        assert_eq!(acc.iter().map(|x| x.index).collect::<Vec<_>>(), vec![IX_VERTEX, IX_INSTANCE, IX_OTHER]);
+        assert!(acc.iter().all(|x| x.comps == 3));
+    }
+
+    fn sop2(op: u16, sdst: u32, ssrc0: u32, ssrc1: u32) -> u32 {
+        0x8000_0000 | (op as u32) << 23 | sdst << 16 | ssrc1 << 8 | ssrc0
+    }
+
+    /// The vertex stage's own scalar code that makes a wave id of the merged wave info (0: a stage is one wave) a constant zero adds
+    /// zero to the vertex id: the index is still the vertex id. A scalar that is not a proven constant, or not zero, does not.
+    #[test]
+    fn a_vertex_id_plus_a_scalar_the_stage_proves_zero_is_the_vertex_id() {
+        let load = name_of("buffer_load_format_x", Enc::Mubuf) as u32;
+        let add = name_of("v_add_u32", Enc::Vop2);
+        let bfe = name_of("s_bfe_u32", Enc::Sop2);
+        let shl = name_of("s_lshl_b32", Enc::Sop2);
+        let mul = name_of("s_mul_i32", Enc::Sop2);
+        let or = name_of("s_or_b32", Enc::Sop2);
+        // s107 = bfe(s3, offset 24 width 4) (the wave id in the group), s106 = s107 << 12, s106 = s106 * s107.
+        let wave = [sop2(bfe, 107, 3, 255), 24 | 4 << 16];
+        let shifted = sop2(shl, 106, 107, 140);
+        let scaled = sop2(mul, 106, 106, 107);
+        let sum = vop2(add, 0, 106, 5);
+        let ld = mubuf(load, false, true, 0, 0, 4, 0, 128);
+        let zero = program(&[&wave, &[shifted], &[scaled], &[sum], &ld, &[END]]);
+        assert_eq!(fetch_accesses(&zero, true)[0].index, IX_VERTEX);
+        // Not the vertex stage: s3 says nothing.
+        assert_eq!(fetch_accesses(&zero, false)[0].index, IX_OTHER);
+        // A scalar load into s106 leaves it unknown.
+        let sload = name_of("s_load_dword", Enc::Smem);
+        let load_s106 = [0xF400_0000 | (sload as u32) << 18 | 106 << 6 | 4, 0];
+        let unknown = program(&[&wave, &[shifted], &load_s106, &[sum], &ld, &[END]]);
+        assert_eq!(fetch_accesses(&unknown, true)[0].index, IX_OTHER);
+        // The product of a loaded (unknown) s106 and the proven zero s107 is zero.
+        let loaded_times_zero = program(&[&wave, &load_s106, &[scaled], &[sum], &ld, &[END]]);
+        assert_eq!(fetch_accesses(&loaded_times_zero, true)[0].index, IX_VERTEX);
+        // A constant that is not zero: wave id bits of another field (offset 0, width 4 of 0x4040 is 0; offset 6 width 4 is 1).
+        let one = [sop2(bfe, 106, 3, 255), 6 | 1 << 16];
+        let nonzero = program(&[&one, &[sum], &ld, &[END]]);
+        assert_eq!(fetch_accesses(&nonzero, true)[0].index, IX_OTHER);
+        // Zero from the OR of two zero constants, through a join of two paths that agree.
+        let or0 = sop2(or, 106, 107, 107);
+        let ored = program(&[&wave, &[or0], &[sum], &ld, &[END]]);
+        assert_eq!(fetch_accesses(&ored, true)[0].index, IX_VERTEX);
+    }
+
+    /// A branch that rewrites the id on one path leaves the index unknown after the join.
+    #[test]
+    fn a_path_that_rewrites_the_id_leaves_the_index_unknown() {
+        let load = name_of("buffer_load_format_xyzw", Enc::Mubuf) as u32;
+        let mov = name_of("v_mov_b32", Enc::Vop1);
+        let cbranch = name_of("s_cbranch_scc0", Enc::Sopp) as u32;
+        let zero = vop1(mov, 5, 128);
+        let a = mubuf(load, false, true, 0, 5, 0, 0, 128);
+        // s_cbranch_scc0 over the rewrite (one instruction ahead).
+        let br = 0xBF80_0000 | cbranch << 16 | 1;
+        let code = program(&[&[br], &[zero], &a, &[END]]);
+        assert_eq!(fetch_accesses(&code, true)[0].index, IX_OTHER);
+        let code = program(&[&a, &[END]]);
+        assert_eq!(fetch_accesses(&code, true)[0].index, IX_VERTEX);
     }
 }

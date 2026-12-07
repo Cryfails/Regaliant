@@ -117,6 +117,9 @@ const IMAGE_TABLE_BINDING: u16 = 8;
 /// A buffer resource of an address-mode stage (`Spec::addresses`, the bindless form only): read through its device address, so
 /// it is no descriptor. The Binding row's `a` is the translator's own index of it (no slot of any layout), `b` its resource.
 const ADDRESS_BINDING: u16 = 9;
+/// A formatted buffer resource read or written through a texel buffer view (`fmtplan::Form::Texel`, the bindless form only): an
+/// element of the bindless set's texel buffer array. The Binding row's `a` is the array's binding there, `b` its resource.
+const TEXEL_BINDING: u16 = 10;
 
 fn stage_flag(stage: Stage) -> Result<u32, &'static str> {
     match stage {
@@ -159,6 +162,8 @@ fn binding_type(flags: u16, resource: u16) -> Option<(vk::DescriptorType, u32)> 
         (IMAGE_TABLE_BINDING, IMAGE_TABLE_KIND) => (Vk::SAMPLED_IMAGE, 1),
         // No descriptor: the type is only the row's shape (`validate` skips the layout for it).
         (ADDRESS_BINDING, BUFFER | GLOBAL) => (Vk::STORAGE_BUFFER, 1),
+        // (The array is a uniform or a storage texel buffer one by the program's code: `validate` checks it by its binding.)
+        (TEXEL_BINDING, BUFFER) => (Vk::UNIFORM_TEXEL_BUFFER, 1),
         _ => return None,
     })
 }
@@ -255,6 +260,8 @@ pub(super) fn mode_clause(t: &Translated) -> Option<&'static str> {
         BindingKind::Address(_) if spec.addresses && spec.bindless => None,
         BindingKind::Address(_) => Some("binding_address"),
         BindingKind::Marks => Some("binding_marks"),
+        BindingKind::TexelBuffer(_) if spec.bindless => None,
+        BindingKind::TexelBuffer(_) => Some("binding_texel_buffer"),
         BindingKind::SgprData | BindingKind::SgprUniform => Some("binding_sgpr_twice"),
     })
 }
@@ -275,6 +282,8 @@ pub(in crate::gpu) enum BindingClass {
     ImageTable,
     /// A buffer read through its device address (a `dyn_buffers` stage): no descriptor slot.
     Address,
+    /// A formatted buffer's texel buffer view: `res` its plan resource index, `slot` the binding of the bindless array.
+    Texel,
     Other,
 }
 
@@ -289,6 +298,7 @@ pub(super) fn binding_rows(rows: &[RecipeRow]) -> Vec<(u32, u32, BindingClass)> 
         STORAGE_IMAGE => BindingClass::StorageImage,
         IMAGE_TABLE_BINDING => BindingClass::ImageTable,
         ADDRESS_BINDING => BindingClass::Address,
+        TEXEL_BINDING => BindingClass::Texel,
         _ => BindingClass::Other,
     })).collect()
 }
@@ -299,7 +309,7 @@ pub(super) fn binding_rows(rows: &[RecipeRow]) -> Vec<(u32, u32, BindingClass)> 
 pub(super) fn dispatch_slots(rows: &[RecipeRow]) -> Option<(u32, Vec<(u32, u32, Option<&'static str>, bool, bool)>)> {
     let sgpr = rows.iter().find(|row| row.op == RecipeOp::Sgpr)?.a;
     let list = rows.iter().filter(|row| row.op == RecipeOp::Binding).map(|row| (row.a, row.b, match row.flags {
-        STORAGE_BUFFER | SAMPLED_IMAGE | STORAGE_IMAGE | SAMPLE | IMAGE_MIPS | IMAGE_TABLE_BINDING | ADDRESS_BINDING => None,
+        STORAGE_BUFFER | SAMPLED_IMAGE | STORAGE_IMAGE | SAMPLE | IMAGE_MIPS | IMAGE_TABLE_BINDING | ADDRESS_BINDING | TEXEL_BINDING => None,
         IMAGE_ALT => Some("image_alt"),
         COMPARE_SAMPLE => Some("compare_sampler"),
         _ => Some("binding_unknown"),
@@ -379,6 +389,7 @@ pub(super) fn project(t: &Translated, record: &StageRecord, layout: &[Binding]) 
             BindingKind::CompareSampler(i) => (COMPARE_SAMPLE, i, 1),
             BindingKind::ImageArray(i) if table_form(spec) => (IMAGE_TABLE_BINDING, i, 1),
             BindingKind::Address(i) if spec.addresses && spec.bindless => (ADDRESS_BINDING, i, 1),
+            BindingKind::TexelBuffer(i) if spec.bindless => (TEXEL_BINDING, i, 1),
             _ => return Err(MODE),
         };
         if index >= plan.resources.len() { return Err(INVALID); }
@@ -490,7 +501,12 @@ pub(super) fn validate(rows: &[RecipeRow], spec: &Spec, record: &StageRecord, la
                 let (ty, count) = binding_type(flags, kind).ok_or(MODE)?;
                 if c != count { return Err(LAYOUT); }
                 if flags == IMAGE_TABLE_BINDING && !table_form(spec) { return Err(MODE); }
-                if flags == ADDRESS_BINDING {
+                if flags == TEXEL_BINDING {
+                    // An element of a bindless texel buffer array (a sampled or a storage one).
+                    let images = tr::BINDLESS_DIMS * 3;
+                    let texel_array = a >= 1 && a <= 2 * images && ((a - 1) % images) / 3 == tr::BINDLESS_DIM_TEXEL;
+                    if !spec.bindless || !texel_array { return Err(LAYOUT); }
+                } else if flags == ADDRESS_BINDING {
                     // No descriptor: the layout has no row for it, and it exists only where the stage reads buffers by address.
                     if !(spec.addresses && spec.bindless) { return Err(MODE); }
                 } else if spec.bindless && flags != STORAGE_BUFFER && flags != IMAGE_MIPS {

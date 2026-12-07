@@ -2459,9 +2459,9 @@ const DUMMY_BYTES: u64 = 64 << 10;
 const ZERO_PAGE_BYTES: u64 = 4 << 10;
 
 /// The bindings of a translation that are descriptors (address-mode buffers,
-/// `BindingKind::Address`, are not).
+/// `BindingKind::Address`, and the bindless table's texel buffers, `BindingKind::TexelBuffer`, are not).
 pub(super) fn descriptor_bindings(out: &rdna::translate::Output) -> impl Iterator<Item = &rdna::translate::Binding> {
-    out.bindings.iter().filter(|b| !matches!(b.kind, BindingKind::Address(_)))
+    out.bindings.iter().filter(|b| !matches!(b.kind, BindingKind::Address(_) | BindingKind::TexelBuffer(_)))
 }
 
 fn fixed() -> &'static Fixed {
@@ -5457,6 +5457,8 @@ fn descriptor_type(k: BindingKind) -> vk::DescriptorType {
         BindingKind::Image(_) | BindingKind::ImageAlt(_) | BindingKind::ImageArray(_) => vk::DescriptorType::SAMPLED_IMAGE,
         BindingKind::StorageImage(_) | BindingKind::StorageImageMips(_) => vk::DescriptorType::STORAGE_IMAGE,
         BindingKind::Sampler(_) | BindingKind::CompareSampler(_) => vk::DescriptorType::SAMPLER,
+        // (A bindless table's: the old core translates no `FORMAT_NATIVE`.)
+        BindingKind::TexelBuffer(_) => vk::DescriptorType::UNIFORM_TEXEL_BUFFER,
     }
 }
 

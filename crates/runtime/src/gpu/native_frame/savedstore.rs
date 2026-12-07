@@ -91,7 +91,7 @@ fn kind_of(c: BindingClass) -> Option<BindKind> {
         BindingClass::Image => Some(BindKind::Image),
         BindingClass::Sampler => Some(BindKind::Sampler),
         // The draw lane refuses these by their own names (`compare_sampler_unsupported`, `binding_kind_unsupported`).
-        BindingClass::CompareSampler | BindingClass::Watchdog | BindingClass::StorageImage | BindingClass::ImageTable | BindingClass::Address | BindingClass::Other => None,
+        BindingClass::CompareSampler | BindingClass::Watchdog | BindingClass::StorageImage | BindingClass::ImageTable | BindingClass::Address | BindingClass::Texel | BindingClass::Other => None,
     }
 }
 
@@ -125,7 +125,7 @@ fn program_of(e: GraphicsEntry) -> Result<GraphicsProgram, &'static str> {
     let bindless_slots = if o.bindless {
         [(GfxStage::Vertex, &e.vertex), (GfxStage::Pixel, &e.pixel)]
             .into_iter()
-            .flat_map(|(stage, list)| list.iter().filter(|b| matches!(b.kind, BindingClass::Image | BindingClass::Sampler | BindingClass::StorageImage | BindingClass::ImageTable)).map(move |b| (stage, b.res, b.slot)))
+            .flat_map(|(stage, list)| list.iter().filter(|b| matches!(b.kind, BindingClass::Image | BindingClass::Sampler | BindingClass::StorageImage | BindingClass::ImageTable | BindingClass::Texel)).map(move |b| (stage, b.res, b.slot)))
             .collect()
     } else {
         Vec::new()
@@ -303,7 +303,7 @@ impl ShaderStore for SavedStore {
         let entry = match (self.shared, key.key) {
             (true, Some(shared)) => {
                 let plain = self.store.graphics_by_key(shared, key.vertex, key.pixel, key.instance_slot);
-                // The whole-game set holds typed buffers at run time (`FORMAT_RT`): its key is asked when the plain one has no entry.
+                // The whole-game set holds formatted buffers converted by the card's own units (`FORMAT_NATIVE`): its key is asked when the plain one has no entry.
                 match (&plain, key.rt) {
                     (Err(miss), Some(Ok(rt))) if *miss == "store_miss" => self.store.graphics_by_key(rt, key.vertex, key.pixel, key.instance_slot),
                     (Err(miss), Some(Err(name))) if *miss == "store_miss" => Err(name),

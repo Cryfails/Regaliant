@@ -186,9 +186,21 @@ pub(super) fn run_dry(game: &Path, existing: Option<&Path>, device: DeviceFacts)
         !wholeset::mrt_slots(px.export_formats, e.facts.exports).is_empty()
     }).count();
     println!("A7 WHOLE_AXIS pixel_untyped_export_slots: stages_with_exported_slot={untyped_exported} stages_with_unexported_32bit_format_slot={untyped_unexported}");
+    // The vertex attribute fetches of the refused stages, by what leaves their class unknown (the stages are not in `vs`).
+    let mut unknown: BTreeMap<&'static str, u32> = BTreeMap::new();
+    let mut unknown_stages = 0u32;
+    let typed_vs_all = all.iter().filter(|e| e.stage.kind == wholeset::BUNDLE_VERTEX && !e.facts.formatted.is_empty()).count();
+    for e in all.iter().filter(|e| e.stage.kind == wholeset::BUNDLE_VERTEX && !e.facts.fmt_unknown.is_empty()) {
+        unknown_stages += 1;
+        for why in &e.facts.fmt_unknown {
+            *unknown.entry(why).or_default() += 1;
+        }
+    }
+    println!("A7 WHOLE_AXIS vertex_attr_class_unknown (float input, integer V# refused at the draw): stages={unknown_stages} of {typed_vs_all} fetches_without_a_class_by_cause=[{}]", unknown.iter().map(|(k, n)| format!("{k}={n}")).collect::<Vec<_>>().join(","));
     let typed_vs = vs.iter().filter(|e| !e.facts.formatted.is_empty()).count();
     let typed_ps = ps.iter().filter(|e| !e.facts.formatted.is_empty()).count();
     println!("A7 WHOLE_AXIS typed_buffers (read at run time): vertex_stages={typed_vs} pixel_stages={typed_ps}");
+    println!("A7 WHOLE_AXIS vertex_fetch_index_not_attribute: vertex_stages_with_a_formatted_access_that_is_not_an_attribute={} of {typed_vs} (a texel buffer element when its V#'s stride is its element's, else texel_stride_not_element at the draw)", vs.iter().filter(|e| e.facts.fmt_index_other).count());
     // The compute programs: one record each (the wave size from the object's own dispatch modifier, the resources by the same one
     // form as the graphics stages).
     {
@@ -466,8 +478,8 @@ fn spec_field_differences(a: &rdna::translate::Spec, b: &rdna::translate::Spec) 
     out
 }
 
-/// The record as a draw's keys name it in the whole-game set: each typed buffer read at run time (`FORMAT_RT`), as
-/// `stagedecode::rt_stage` makes it. The count of buffers changed, and Err for a format with no run-time form.
+/// The record as a draw's keys name it in the whole-game set: each formatted buffer converted by the card's own units
+/// (`FORMAT_NATIVE`), as `stagedecode::rt_stage` makes it. The count of buffers changed.
 fn rt_form(rec: &Program) -> Result<(Program, usize), &'static str> {
     let mut out = rec.clone();
     let mut changed = 0;
@@ -475,11 +487,8 @@ fn rt_form(rec: &Program) -> Result<(Program, usize), &'static str> {
         let mut spec = stage.key_spec().map_err(|_| "spec_not_canonical")?;
         for r in spec.resources.iter_mut() {
             if let ResSpec::Buffer { format, .. } = *r {
-                if format != 0 && format != rdna::translate::FORMAT_RT {
-                    if rdna::translate::rt_format_entry(u16::from(format)) == 0 {
-                        return Err("buffer_format_no_run_time_form");
-                    }
-                    *r = ResSpec::Buffer { format: rdna::translate::FORMAT_RT, dst_sel: 0 };
+                if format != 0 && format != rdna::translate::FORMAT_NATIVE {
+                    *r = ResSpec::Buffer { format: rdna::translate::FORMAT_NATIVE, dst_sel: 0 };
                     changed += 1;
                 }
             }

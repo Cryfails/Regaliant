@@ -61,6 +61,8 @@ fn descriptor(kind: BindingKind, bindless: bool) -> Option<(vk::DescriptorType, 
         BindingKind::StorageImage(_) => Some((T::STORAGE_IMAGE, 1)),
         BindingKind::StorageImageMips(_) => Some((T::STORAGE_IMAGE, tr::MIP_VIEWS)),
         BindingKind::Sampler(_) | BindingKind::CompareSampler(_) => Some((T::SAMPLER, 1)),
+        // Only the bindless table holds texel buffers (the fixed layout returned above).
+        BindingKind::TexelBuffer(_) => None,
     }
 }
 
@@ -122,12 +124,12 @@ mod tests {
     use super::*;
     use crate::gpu::exec;
 
-    const VARIANTS: usize = 16;
+    const VARIANTS: usize = 17;
     const KINDS: [BindingKind; VARIANTS] = [
         BindingKind::SgprData, BindingKind::SgprUniform, BindingKind::Buffer(1), BindingKind::Image(2),
         BindingKind::ImageAlt(3), BindingKind::StorageImage(4), BindingKind::StorageImageMips(5),
         BindingKind::ImageArray(6), BindingKind::Sampler(7), BindingKind::CompareSampler(8), BindingKind::Gds,
-        BindingKind::Debug, BindingKind::Watchdog, BindingKind::LodStats, BindingKind::Address(9), BindingKind::Marks,
+        BindingKind::Debug, BindingKind::Watchdog, BindingKind::LodStats, BindingKind::Address(9), BindingKind::Marks, BindingKind::TexelBuffer(10),
     ];
 
     /// A distinct number for each variant. No wildcard arm: a new `BindingKind` breaks this build
@@ -150,6 +152,7 @@ mod tests {
             BindingKind::LodStats => 13,
             BindingKind::Address(_) => 14,
             BindingKind::Marks => 15,
+            BindingKind::TexelBuffer(_) => 16,
         }
     }
 

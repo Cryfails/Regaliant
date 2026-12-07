@@ -87,6 +87,11 @@ pub fn array_kind(binding: u32) -> Option<ArrayKind> {
     })
 }
 
+/// Whether an array of the table holds texel buffer views (`rdna::translate::BINDLESS_DIM_TEXEL`), not images.
+pub fn is_texel_array(binding: u32) -> bool {
+    array_dim_class(binding).is_some_and(|(dim, _)| dim == tr::BINDLESS_DIM_TEXEL)
+}
+
 /// The (view dimension index, numeric class index) an image array holds.
 pub fn array_dim_class(binding: u32) -> Option<(u32, u32)> {
     let images = tr::BINDLESS_DIMS * 3;
@@ -400,6 +405,8 @@ pub struct Table {
     slots: Vec<Slots>,
     null_sampler: vk::Sampler,
     views: HashMap<(vk::ImageView, vk::ImageLayout), Slot>,
+    /// The texel buffer views made (`texel`): by (buffer, offset, range, format, array binding) to the view and its slot.
+    texels: HashMap<(vk::Buffer, u64, u64, vk::Format, u32), (vk::BufferView, Slot)>,
     samplers: HashMap<vk::Sampler, Slot>,
     /// The frame being recorded (the number `frame_start` was given).
     frame: u64,
@@ -568,6 +575,9 @@ impl Table {
             unsafe { c.instance.get_physical_device_properties2(c.pdev, &mut all) };
         }
         let (mut sampled, mut storage) = (0u64, 0u64);
+        // The texel buffer arrays count toward the sampled and storage image limits (Vulkan: maxPerStageDescriptorSampledImages
+        // counts uniform texel buffers, ...StorageImages the storage ones) and are pool sizes of their own types.
+        let (mut texel_uniform, mut texel_storage) = (0u64, 0u64);
         let mut slots = Vec::new();
         for b in 0..tr::BINDLESS_BINDINGS {
             let (n, kind) = tr::bindless_binding_shape(b).ok_or("bindless binding shape")?;
@@ -575,6 +585,12 @@ impl Table {
                 1 => sampled += u64::from(n),
                 2 => storage += u64::from(n),
                 _ => {}
+            }
+            if is_texel_array(b) {
+                match kind {
+                    1 => texel_uniform += u64::from(n),
+                    _ => texel_storage += u64::from(n),
+                }
             }
             slots.push(Slots::new(n));
         }
@@ -598,9 +614,11 @@ impl Table {
             let mut bindings = Vec::new();
             for b in 0..tr::BINDLESS_BINDINGS {
                 let (n, _) = tr::bindless_binding_shape(b).unwrap_or_default();
-                let ty = match array_kind(b) {
-                    Some(ArrayKind::Sampler) => vk::DescriptorType::SAMPLER,
-                    Some(ArrayKind::Sampled) => vk::DescriptorType::SAMPLED_IMAGE,
+                let ty = match (array_kind(b), is_texel_array(b)) {
+                    (Some(ArrayKind::Sampler), _) => vk::DescriptorType::SAMPLER,
+                    (Some(ArrayKind::Sampled), true) => vk::DescriptorType::UNIFORM_TEXEL_BUFFER,
+                    (Some(ArrayKind::Sampled), false) => vk::DescriptorType::SAMPLED_IMAGE,
+                    (_, true) => vk::DescriptorType::STORAGE_TEXEL_BUFFER,
                     _ => vk::DescriptorType::STORAGE_IMAGE,
                 };
                 bindings.push(vk::DescriptorSetLayoutBinding::default().binding(b).descriptor_type(ty).descriptor_count(n).stage_flags(STAGES));
@@ -616,8 +634,10 @@ impl Table {
                 .map_err(|e| format!("{UNAVAILABLE}: vkCreateDescriptorSetLayout: {e}"))?;
             let sizes = [
                 vk::DescriptorPoolSize { ty: vk::DescriptorType::SAMPLER, descriptor_count: samplers as u32 },
-                vk::DescriptorPoolSize { ty: vk::DescriptorType::SAMPLED_IMAGE, descriptor_count: sampled as u32 },
-                vk::DescriptorPoolSize { ty: vk::DescriptorType::STORAGE_IMAGE, descriptor_count: storage as u32 },
+                vk::DescriptorPoolSize { ty: vk::DescriptorType::SAMPLED_IMAGE, descriptor_count: (sampled - texel_uniform) as u32 },
+                vk::DescriptorPoolSize { ty: vk::DescriptorType::STORAGE_IMAGE, descriptor_count: (storage - texel_storage) as u32 },
+                vk::DescriptorPoolSize { ty: vk::DescriptorType::UNIFORM_TEXEL_BUFFER, descriptor_count: texel_uniform as u32 },
+                vk::DescriptorPoolSize { ty: vk::DescriptorType::STORAGE_TEXEL_BUFFER, descriptor_count: texel_storage as u32 },
             ];
             let pool = c
                 .device
@@ -651,6 +671,7 @@ impl Table {
                 slots,
                 null_sampler,
                 views: HashMap::new(),
+                texels: HashMap::new(),
                 samplers: HashMap::new(),
                 frame: 0,
                 key_buffer,
@@ -675,9 +696,14 @@ impl Table {
         let c = ctx();
         let null_image = [vk::DescriptorImageInfo { sampler: vk::Sampler::null(), image_view: vk::ImageView::null(), image_layout: vk::ImageLayout::GENERAL }];
         let null_sampler = [vk::DescriptorImageInfo { sampler: self.null_sampler, image_view: vk::ImageView::null(), image_layout: vk::ImageLayout::UNDEFINED }];
+        let null_texel = [vk::BufferView::null()];
         let writes: Vec<vk::WriteDescriptorSet> = (0..tr::BINDLESS_BINDINGS)
             .map(|b| {
                 let w = vk::WriteDescriptorSet::default().dst_set(self.set).dst_binding(b).dst_array_element(0);
+                if is_texel_array(b) {
+                    let ty = if array_kind(b) == Some(ArrayKind::Sampled) { vk::DescriptorType::UNIFORM_TEXEL_BUFFER } else { vk::DescriptorType::STORAGE_TEXEL_BUFFER };
+                    return w.descriptor_type(ty).texel_buffer_view(&null_texel);
+                }
                 match array_kind(b) {
                     Some(ArrayKind::Sampler) => w.descriptor_type(vk::DescriptorType::SAMPLER).image_info(&null_sampler),
                     Some(ArrayKind::Sampled) => w.descriptor_type(vk::DescriptorType::SAMPLED_IMAGE).image_info(&null_image),
@@ -841,6 +867,47 @@ impl Table {
             self.key(slot, key)?;
         }
         Ok(slot)
+    }
+
+    /// The slot of a texel buffer view of `range` bytes at `offset` of `buffer` in `format`, made at the first request (the view is
+    /// created and its descriptor written, update after bind); a request for a view already made is a hash lookup. `binding`: the
+    /// texel array of the view's class (`BINDLESS_DIM_TEXEL`), sampled or storage. The buffer needs the matching texel buffer usage
+    /// (the arena's buffers have both). The views live as long as the arena's buffers (`drop_texel_views`).
+    pub fn texel(&mut self, buffer: vk::Buffer, offset: u64, range: u64, format: vk::Format, binding: u32) -> Result<Slot, &'static str> {
+        if !is_texel_array(binding) {
+            return Err(KIND_UNSUPPORTED);
+        }
+        let frame = self.frame;
+        if let Some((_, s)) = self.texels.get(&(buffer, offset, range, format, binding)).copied() {
+            self.slots[s.binding as usize].used(s.index, frame);
+            return Ok(s);
+        }
+        let c = ctx();
+        let view = unsafe { c.device.create_buffer_view(&vk::BufferViewCreateInfo::default().buffer(buffer).format(format).offset(offset).range(range), None) }.map_err(|_| WRITE_FAILED)?;
+        let index = match self.slots[binding as usize].alloc(frame) {
+            Some(i) => i,
+            None => {
+                unsafe { c.device.destroy_buffer_view(view, None) };
+                return Err(ARRAY_FULL);
+            }
+        };
+        let s = Slot { binding, index };
+        let ty = if array_kind(binding) == Some(ArrayKind::Sampled) { vk::DescriptorType::UNIFORM_TEXEL_BUFFER } else { vk::DescriptorType::STORAGE_TEXEL_BUFFER };
+        let views = [view];
+        let w = [vk::WriteDescriptorSet::default().dst_set(self.set).dst_binding(binding).dst_array_element(index).descriptor_type(ty).texel_buffer_view(&views)];
+        unsafe { c.device.update_descriptor_sets(&w, &[]) };
+        self.texels.insert((buffer, offset, range, format, binding), (view, s));
+        Ok(s)
+    }
+
+    /// Every texel buffer view is gone: the arena's buffers were freed (the caller has waited for the device). Slots return to
+    /// their arrays, the views are destroyed.
+    pub fn drop_texel_views(&mut self) {
+        let c = ctx();
+        for (_, (view, slot)) in self.texels.drain() {
+            self.slots[slot.binding as usize].release(slot.index);
+            unsafe { c.device.destroy_buffer_view(view, None) };
+        }
     }
 
     /// The slot of a sampler.

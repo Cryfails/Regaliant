@@ -95,6 +95,8 @@ pub mod refusal {
     /// A store, a Global pointer or a storage image reached through descriptor words a shader of the frame wrote: the CPU
     /// must know the written range when it records the command (barriers, the ledgers).
     pub const DESC_GPU_WRITTEN_STORE: &str = "desc_gpu_written_store";
+    /// A formatted buffer access through a V# a shader wrote: the unit that converts needs the format on the CPU (a vertex attribute or a texel buffer view is made from it), and the device-resolved V# has none.
+    pub const DESC_GPU_FORMATTED_BUFFER_WRITTEN: &str = "desc_gpu_formatted_buffer_written";
     /// A Global pointer a shader of the frame wrote the words of: the resolver has no pointer job (a V# or a T# only).
     pub const DESC_GPU_GLOBAL_POINTER: &str = "desc_gpu_global_pointer";
     /// A store through an image table (or an entry of one) a shader of the frame wrote: its entries are resolved for sampling only.
@@ -1106,6 +1108,19 @@ pub trait CsGpu {
         let _ = (sampler, key);
         Err(super::bindless::UNAVAILABLE)
     }
+    /// The slot of a texel buffer view of `range` bytes at `offset` of `buffer` in `format` in the table's array `binding`.
+    fn slot_texel(&mut self, buffer: vk::Buffer, offset: u64, range: u64, format: vk::Format, binding: u32) -> Result<super::bindless::Slot, &'static str> {
+        let _ = (buffer, offset, range, format, binding);
+        Err(super::bindless::UNAVAILABLE)
+    }
+    /// The device limits the texel buffer view checks read (`fmtbuf`), and the buffer features of a format.
+    fn fmt_limits(&self) -> super::fmtbuf::Limits {
+        super::fmtbuf::Limits::GUARANTEED
+    }
+    fn buffer_format_supports(&self, format: vk::Format, features: vk::FormatFeatureFlags) -> bool {
+        let _ = (format, features);
+        false
+    }
     /// A place for `bytes` of indirect arguments in the frame's ring (`Resolver::args_alloc`): (buffer, offset, device address).
     fn args_alloc(&mut self, _bytes: u64) -> Result<(vk::Buffer, u64, u64), &'static str> {
         Err(super::resolve::refusal::RESOLVER_UNAVAILABLE)
@@ -1127,18 +1142,14 @@ pub fn num_class(format: u16) -> NumClass {
 }
 
 /// The spec of a buffer resource: the one rule the store builds a program's resource facts by and this consumer
-/// checks a dispatch against. A raw buffer (the program does not read its format) gives (0, 0), a formatted one the
-/// V#'s format and swizzle.
-pub fn buffer_spec(formatted: bool, v: &Vsharp) -> ResSpec {
-    // One spec for every V# of a program (no variants): a formatted buffer takes its format and swizzle from its V# at run time
-    // (`FORMAT_RT`). A format with no run-time form (`rdna::translate::rt_format_entry` is 0) keeps its own format, which no
-    // stored program has: the dispatch is refused by the lookup's name.
-    if !formatted {
-        ResSpec::Buffer { format: 0, dst_sel: 0 }
-    } else if rdna::translate::rt_format_entry(v.format as u16) != 0 {
-        ResSpec::Buffer { format: rdna::translate::FORMAT_RT, dst_sel: 0 }
+/// checks a dispatch against. A raw buffer (the program does not read its format) gives (0, 0), a formatted one is converted by
+/// the card's own units (`FORMAT_NATIVE`, `rdna::translate::fmtplan`: a texel buffer view the dispatch gives the V#'s format).
+/// One spec for every V# of a program (no variants), and no shader decodes a format or a swizzle.
+pub fn buffer_spec(formatted: bool, _v: &Vsharp) -> ResSpec {
+    if formatted {
+        ResSpec::Buffer { format: rdna::translate::FORMAT_NATIVE, dst_sel: 0 }
     } else {
-        ResSpec::Buffer { format: v.format, dst_sel: v.dst_sel }
+        ResSpec::Buffer { format: 0, dst_sel: 0 }
     }
 }
 
@@ -1170,7 +1181,9 @@ pub(super) struct Placed {
 }
 
 enum Bound {
-    Buffer { res: usize, binding: u32, placed: Placed, stride: u32, limit: u32, written: bool },
+    /// `texel`: a formatted buffer read or written through a texel buffer view of the bindless table (its Vulkan format and the
+    /// view's range in bytes); it has no descriptor and no address entry.
+    Buffer { res: usize, binding: u32, placed: Placed, stride: u32, limit: u32, written: bool, texel: Option<(vk::Format, u64, Option<u32>)> },
     Image { res: usize, binding: u32, surface: Surface, written: bool, words: [u32; 8] },
     /// A storage image bound one view per level from the T#'s base: the view of each level (the last repeats past the T#'s
     /// last level) and the levels, counted from the base, the program's stores are proven to write.
@@ -1412,6 +1425,8 @@ pub struct Analysed {
     /// For each image resource the program writes: the levels its stores write, counted from the T#'s base level
     /// (`mipproof.rs`), or why they are not proven.
     pub store_levels: Vec<Result<Vec<u32>, &'static str>>,
+    /// How the program's formatted buffers reach the card's own units (`rdna::translate::fmtplan`), or the name of why they cannot.
+    pub fmt: Result<rdna::translate::fmtplan::FormatPlan, &'static str>,
 }
 
 /// The most jobs of one command (one for each of its resources and loads).
@@ -1512,7 +1527,8 @@ impl SeamCompute {
             let store_levels = plan.resources.iter().enumerate().map(|(i, r)| {
                 if r.kind == ResKind::Image && r.written { super::mipproof::written_levels(&insts, &plan, i) } else { Ok(Vec::new()) }
             }).collect();
-            return Ok(Arc::new(Analysed { plan, image_uses, order_matters, fill, copy, unbounded_store, store_levels }));
+            let fmt = rdna::translate::fmtplan::format_plan(&insts, &plan, false);
+            return Ok(Arc::new(Analysed { plan, image_uses, order_matters, fill, copy, unbounded_store, store_levels, fmt }));
         }
         Err(if read_any { refusal::PGM_HASH_DIFFERS } else { refusal::PGM_UNREADABLE })
     }
@@ -1883,6 +1899,10 @@ impl SeamCompute {
                 if res.kind == ResKind::Global {
                     return Err(Why::at(refusal::DESC_GPU_GLOBAL_POINTER, first));
                 }
+                // A formatted access through it: the card's unit needs the format on the CPU, and the device-resolved V# has none.
+                if res.formatted {
+                    return Err(Why::at(refusal::DESC_GPU_FORMATTED_BUFFER_WRITTEN, first));
+                }
                 if res.written && res.kind == ResKind::ImageTable {
                     return Err(Why::at(refusal::DESC_GPU_WRITTEN_TABLE_STORE, first));
                 }
@@ -1926,8 +1946,10 @@ impl SeamCompute {
             }
             match res.kind {
                 ResKind::Buffer | ResKind::Global => {
+                    let mut vsharp = None;
                     let (base, size, stride, limit) = if res.kind == ResKind::Buffer {
                         let v = Vsharp::decode(&w);
+                        vsharp = Some(v);
                         if buffer_spec(res.formatted, &v) != slot.spec {
                             return Err(Why::at(refusal::SPEC_DIFFERS, v.base));
                         }
@@ -1988,7 +2010,39 @@ impl SeamCompute {
                         block[ai + 2] = len as u32;
                         block[ai + 3] = u32::MAX;
                     }
-                    bound.push(Bound::Buffer { res: i, binding: slot.binding, placed, stride, limit, written: res.written });
+                    // A formatted buffer is a texel buffer view (`fmtplan::Form::Texel`; a dispatch has no vertex input): the V#'s range in
+                    // the V#'s format, checked by name before any view is made.
+                    // (An MTBUF load with a standard unpack reads the range by address: the V#'s layout and swizzle are checked.)
+                    if let (Ok(f), Some(v), true) = (&analysed.fmt, vsharp.as_ref(), res.formatted) {
+                        if f.has_form(i, rdna::translate::fmtplan::Form::Unpacked) {
+                            let mine: Vec<_> = f.unpacked.iter().filter(|u| u.res == i).collect();
+                            super::fmtbuf::unpacked_ok(v, &mine).map_err(|n| Why::at(n, base))?;
+                        }
+                    }
+                    let mut texel_binding = None;
+                    let mut texel_words = None;
+                    let texel = match (&analysed.fmt, vsharp, res.formatted) {
+                        (_, _, false) => None,
+                        (Err(n), _, true) => return Err(Why::at(n, base)),
+                        (Ok(f), Some(v), true) if f.has_form(i, rdna::translate::fmtplan::Form::Texel) => {
+                            let (class, _) = f.texel_of(i).ok_or(Why::at(refusal::SPEC_DIFFERS, base))?;
+                            let storage = super::bindless::array_kind(slot.binding) == Some(super::bindless::ArrayKind::Storage);
+                            let buf = placed.buf.ok_or(Why::at(super::fmtbuf::refusal::TEXEL_RANGE_EMPTY, base))?;
+                            let mine: Vec<_> = f.texels.iter().filter(|t| t.res == i).collect();
+                            let limits = self.gpu.fmt_limits();
+                            let gpu = &*self.gpu;
+                            let (format, range, view_class, info) = super::fmtbuf::texel_view(&limits, &|fm, ft| gpu.buffer_format_supports(fm, ft), &v, &mine, class, storage, stride, placed.range.len, buf.offset).map_err(|n| Why::at(n, base))?;
+                            // (The info block's stride and index limit words, as the shader's texel access reads them.)
+                            texel_words = Some((info.stride, info.index_scale));
+                            // The array of the view's class (a class the code says is the stored translation's only one); a class the code does
+                            // not say is picked in the shader by the word the dispatch writes in the resource's bind block.
+                            texel_binding = slots.res.iter().filter(|s| s.res as usize == i).map(|s| s.binding).find(|&b| super::bindless::array_dim_class(b).is_some_and(|(_, k)| k == view_class.code()));
+                            Some((format, range, (class == NumClass::Any).then(|| view_class.code())))
+                        }
+                        (Ok(_), _, true) => None,
+                    };
+                    let (stride, limit) = texel_words.unwrap_or((stride, limit));
+                    bound.push(Bound::Buffer { res: i, binding: texel_binding.unwrap_or(slot.binding), placed, stride, limit, written: res.written, texel });
                 }
                 ResKind::Image => {
                     let t = Tsharp::decode(&w);
@@ -2085,7 +2139,7 @@ impl SeamCompute {
         // The set pushed is the whole layout: a binding the shader uses is never left unwritten. A bindless program's
         // images and samplers are elements of the bindless table, not bindings of its own set.
         // A program that reads its buffers by address has no descriptor for them either.
-        let pushed = bound.iter().filter(|b| match b { Bound::Buffer { .. } => !addressed, Bound::Mips { .. } => true, _ => !bindless }).count();
+        let pushed = bound.iter().filter(|b| match b { Bound::Buffer { texel, .. } => !addressed && texel.is_none(), Bound::Mips { .. } => true, _ => !bindless }).count();
         // The fixed layout has no descriptor for the SGPR block either (its device address is a push constant).
         if usize::from(!bindless) + pushed + usize::from(slots.watchdog.is_some()) != slots.bindings as usize {
             return Err(Why::at(refusal::BINDING_UNFILLED, at.packet));
@@ -2219,6 +2273,18 @@ impl SeamCompute {
                             }
                         }
                     }
+                    Bound::Buffer { res, binding, placed, texel: Some((format, range, class_word)), .. } => {
+                        // A texel buffer view: the view of the V#'s range in the table (a request of a view already made is no descriptor write).
+                        let buf = placed.buf.ok_or(Why::new(super::bindless::BINDING_DIFFERS))?;
+                        let slot = self.gpu.slot_texel(buf.buffer, buf.offset, *range, *format, *binding).map_err(Why::new)?;
+                        if slot.binding != *binding {
+                            return Err(Why::new(super::bindless::BINDING_DIFFERS));
+                        }
+                        block[bind_at + tr::BIND_INFO_DWORDS as usize * res] = slot.index;
+                        if let Some(c) = class_word {
+                            block[bind_at + tr::BIND_INFO_DWORDS as usize * res + 1] = *c;
+                        }
+                    }
                     Bound::Buffer { .. } | Bound::Mips { .. } => {}
                 }
             }
@@ -2293,6 +2359,8 @@ impl SeamCompute {
             descs.push(match b {
                 // Read by address: no descriptor.
                 Bound::Buffer { .. } if addressed => continue,
+                // A texel buffer view is an element of the bindless table.
+                Bound::Buffer { texel: Some(_), .. } => continue,
                 Bound::Buffer { binding, placed, .. } => Desc::Storage {
                     binding: *binding,
                     buffer: placed.buf.map_or(vk::Buffer::null(), |b| b.buffer),
@@ -2885,6 +2953,20 @@ impl CsGpu for VkGpu {
 
     fn slot_sampler(&mut self, sampler: vk::Sampler, key: Key) -> Result<super::bindless::Slot, &'static str> {
         super::bindless::table().map_err(|_| super::bindless::UNAVAILABLE)?.sampler(sampler, Some(key))
+    }
+
+    fn slot_texel(&mut self, buffer: vk::Buffer, offset: u64, range: u64, format: vk::Format, binding: u32) -> Result<super::bindless::Slot, &'static str> {
+        super::bindless::table().map_err(|_| super::bindless::UNAVAILABLE)?.texel(buffer, offset, range, format, binding)
+    }
+
+    fn fmt_limits(&self) -> super::fmtbuf::Limits {
+        super::fmtbuf::device_limits()
+    }
+
+    fn buffer_format_supports(&self, format: vk::Format, features: vk::FormatFeatureFlags) -> bool {
+        let c = crate::gpu::vk::ctx();
+        let p = unsafe { c.instance.get_physical_device_format_properties(c.pdev, format) };
+        p.buffer_features.contains(features)
     }
 }
 

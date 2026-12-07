@@ -129,21 +129,28 @@ fn closed_prefix(insts: &[rdna::Inst]) -> bool {
 /// engine, never from the words of a descriptor a draw binds.
 ///
 /// * Buffers and globals are read by device address (`Spec::addresses`): the fixed layout has no storage buffer descriptor.
-/// * A buffer the program reads or writes by format takes its format and swizzle from its V# at run time (`FORMAT_RT`).
-///   A format with no run-time form (`translate::rt_format_entry`) is the named refusal `buffer_format_no_run_time_form`.
+/// * A buffer the program reads or writes by format is converted by the card's own units (`FORMAT_NATIVE`): a vertex input
+///   attribute or a texel buffer view, by what the code does with it (`translate::fmtplan`); the draw gives the unit the V#'s
+///   format. A formatted access through a V# a shader wrote has no CPU words to give the unit: `desc_gpu_formatted_buffer_written`.
+///   A program whose formatted accesses no unit takes is the named refusal `fmtplan` gives (`vertex_attr_class_unknown`, ...).
 /// * An image whose T# a shader of the frame wrote has the dimension its MIMG instructions name (RDNA 2 ISA, MIMG DIM) and the
 ///   class its use gives (`one_form_images`: unfiltered `NumClass::Any`, a filtered sample or a comparison float). A dimension
 ///   that is not one, or a table whose class no T# the CPU read gives, is a named refusal.
 fn native_specs(planned: &Planned, facts: &Facts, spec: &mut Spec) -> Result<(), &'static str> {
-    for (i, r) in spec.resources.iter_mut().enumerate() {
-        if let ResSpec::Buffer { format, dst_sel } = r {
-            if planned.formats & (1 << i.min(63)) != 0 {
-                if let Some(Resolved::Buffer(v)) = facts.resources.get(i) {
-                    if !facts.gpu.iter().any(|g| g.res == i) && translate::rt_format_entry(v.format as u16) == 0 {
-                        return Err("buffer_format_no_run_time_form");
-                    }
+    if planned.formats != 0 {
+        if let Err(name) = &planned.fmt {
+            return Err(name);
+        }
+        for g in &facts.gpu {
+            if g.kind == Kind::Buffer && planned.formats & (1 << g.res.min(63)) != 0 {
+                return Err(cs_refusal::DESC_GPU_FORMATTED_BUFFER_WRITTEN);
+            }
+        }
+        for (i, r) in spec.resources.iter_mut().enumerate() {
+            if let ResSpec::Buffer { format, dst_sel } = r {
+                if planned.formats & (1 << i.min(63)) != 0 {
+                    (*format, *dst_sel) = (translate::FORMAT_NATIVE, 0);
                 }
-                (*format, *dst_sel) = (translate::FORMAT_RT, 0);
             }
         }
     }
@@ -155,7 +162,6 @@ fn native_specs(planned: &Planned, facts: &Facts, spec: &mut Spec) -> Result<(),
                 let [d] = f.dims.iter().copied().collect::<Vec<_>>()[..] else { return Err(if f.dims.is_empty() { "image_dim_unknown" } else { "image_dim_not_single" }) };
                 spec.resources[g.res] = ResSpec::Image { dim: translate::dims_of_mimg(d)[0], class: if f.class_agnostic() { NumClass::Any } else { NumClass::Float }, depth: false };
             }
-            Kind::Buffer if planned.formats & (1 << g.res.min(63)) != 0 => spec.resources[g.res] = ResSpec::Buffer { format: translate::FORMAT_RT, dst_sel: 0 },
             _ => {}
         }
     }
@@ -271,6 +277,9 @@ struct Planned {
     plan: Arc<Plan>,
     /// `format_resources`: the buffers whose V# format and swizzle the translation reads.
     formats: u64,
+    /// What the program's formatted buffers are to the card's own units (`translate::fmtplan::format_plan`): a function of the
+    /// code alone, or the refusal that names why a program has none.
+    fmt: Result<Arc<translate::fmtplan::FormatPlan>, &'static str>,
     /// The image resources depth-comparison sampling instructions use.
     compared: u64,
     /// The instruction-side facts of the plan's plain image resources (`rdna::translate::mimg_facts`), by resource index:
@@ -446,7 +455,7 @@ fn translated(insts: &[rdna::Inst], out: Output, plan: &Arc<Plan>, plan_key: u64
         .collect();
     atomic_res.sort_unstable();
     atomic_res.dedup();
-    Translated { out, plan: Arc::clone(plan), key: plan_key ^ spec_hash.rotate_left(1), atomic_res, spec, derived: std::sync::OnceLock::new(), agnostic: std::sync::OnceLock::new() }
+    Translated { out, plan: Arc::clone(plan), key: plan_key ^ spec_hash.rotate_left(1), atomic_res, spec, derived: std::sync::OnceLock::new(), agnostic: std::sync::OnceLock::new(), fmt: std::sync::OnceLock::new() }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -826,8 +835,8 @@ pub(crate) fn file_pixel_spec(
     spec
 }
 
-/// The run-time buffer form of the replay's keys (the whole-game store's): a stage whose typed buffers the draw's
-/// descriptors name by format is also keyed with each of them read at run time (`FORMAT_RT`), the form the whole set holds.
+/// The whole-game form of the replay's keys (the whole-game store's): a stage whose formatted buffers the draw's descriptors name by
+/// format is also keyed with each of them converted by the card's own units (`FORMAT_NATIVE`), the form the whole set holds.
 static WHOLE_RT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// The one form of every program (shader store lane `nv`, no variants): a stage is translated in the form that does not
@@ -955,14 +964,15 @@ pub(crate) fn one_form_recorded_spec(code: &[u32], spec: &mut Spec, vertex: bool
     if vertex {
         spec.clip_planes = true;
     }
-    // The rules `native_specs` gives a draw's stage: a typed buffer takes its format at run time, buffers are read by address.
-    for r in spec.resources.iter_mut() {
+    // The rules `native_specs` gives a draw's stage: a formatted buffer is converted by the card's own units, buffers are read by address.
+    let formats = crate::gpu::desc::format_resources(&insts, &plan);
+    if formats != 0 {
+        translate::fmtplan::format_plan(&insts, &plan, vertex).map_err(str::to_string)?;
+    }
+    for (i, r) in spec.resources.iter_mut().enumerate() {
         if let ResSpec::Buffer { format, dst_sel } = r {
-            if *format != 0 && *format != translate::FORMAT_RT && translate::rt_format_entry(u16::from(*format)) == 0 {
-                return Err("buffer_format_no_run_time_form".into());
-            }
-            if *format != 0 {
-                (*format, *dst_sel) = (translate::FORMAT_RT, 0);
+            if formats & (1 << i.min(63)) != 0 {
+                (*format, *dst_sel) = (translate::FORMAT_NATIVE, 0);
             }
         }
     }
@@ -1102,7 +1112,8 @@ impl NativeStages {
             } else {
                 Vec::new()
             };
-            Ok(Arc::new(Planned { plan: Arc::new(plan), formats, compared, images }))
+            let fmt = if formats != 0 { translate::fmtplan::format_plan(&code.insts, &plan, user_base == NGG_USER_BASE).map(Arc::new) } else { Ok(Arc::new(translate::fmtplan::FormatPlan::default())) };
+            Ok(Arc::new(Planned { plan: Arc::new(plan), formats, fmt, compared, images }))
         } else {
             Err("plan_errors")
         };
@@ -1379,7 +1390,22 @@ impl NativeStages {
         if let Some(found) = self.translations.get(&(code.hash, spec_hash)).and_then(|v| v.iter().find(|t| t.spec == spec)) {
             return Ok(found.clone());
         }
-        let out = translate::translate(&code.insts, plan, &spec).map_err(|_| failed("translate_failed"))?;
+        let out = translate::translate(&code.insts, plan, &spec).map_err(|e| {
+            // A refusal of the formatted-buffer plan keeps its own name (`rdna::translate::fmtplan::refusal`); any other translator
+            // error is `translate_failed`, its text noted once for each.
+            use translate::fmtplan::refusal as fr;
+            if let Some(name) = [fr::LDS_TFE, fr::D16, fr::ATTR_CLASS_UNKNOWN, fr::TEXEL_OFFSET_NOT_ELEMENT].into_iter().find(|n| *n == e) {
+                return failed(name);
+            }
+            static SEEN: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+            if let Ok(mut seen) = SEEN.lock() {
+                if !seen.contains(&e) && seen.len() < 64 {
+                    crate::info!("stage translation failed: {e}");
+                    seen.push(e);
+                }
+            }
+            failed("translate_failed")
+        })?;
         let plan_key = code.hash ^ u64::from(spec.user_sgprs) << 48 ^ u64::from(spec.user_base) << 56;
         let made = Arc::new(translated(&code.insts, out, plan, plan_key, spec_hash, spec));
         self.translations.entry((code.hash, spec_hash)).or_default().push(made.clone());
@@ -1444,11 +1470,9 @@ impl NativeStages {
         Ok(SgprBlock { words: data, loads })
     }
 
-    /// The stage as the whole-game set holds it: each typed buffer read at run time (`FORMAT_RT`) and each unfiltered image
-    /// of the class its bound T# names (`NumClass::Any`). None when the stage is already in that form. Err: a buffer whose
-    /// format has no run-time form (`translate::rt_format_entry` is 0) stays keyed by its own format and is refused by that
-    /// name, and an image whose T# TYPE is not the dimension the code names (the MIMG DIM, `translate::dims_of_mimg`) is
-    /// `image_type_not_dim`.
+    /// The stage as the whole-game set holds it: each formatted buffer converted by the card's own units (`FORMAT_NATIVE`) and each
+    /// unfiltered image of the class its bound T# names (`NumClass::Any`). None when the stage is already in that form. Err: an
+    /// image whose T# TYPE is not the dimension the code names (the MIMG DIM, `translate::dims_of_mimg`) is `image_type_not_dim`.
     ///
     /// Per draw: one lookup by the stage's translation key; the form is made, translated and kept once per distinct spec.
     fn rt_stage(&mut self, stage: &NativeStage) -> Result<Option<KeyStage>, &'static str> {
@@ -1468,11 +1492,9 @@ impl NativeStages {
         let mut changed = false;
         for r in spec.resources.iter_mut() {
             if let ResSpec::Buffer { format, .. } = *r {
-                if format != 0 && format != translate::FORMAT_RT {
-                    if translate::rt_format_entry(u16::from(format)) == 0 {
-                        return Err("buffer_format_no_run_time_form");
-                    }
-                    *r = ResSpec::Buffer { format: translate::FORMAT_RT, dst_sel: 0 };
+                // (A native spec's formatted buffers are the card's own units already, `FORMAT_NATIVE`.)
+                if format != 0 && format != translate::FORMAT_NATIVE {
+                    *r = ResSpec::Buffer { format: translate::FORMAT_NATIVE, dst_sel: 0 };
                     changed = true;
                 }
             }
@@ -1504,7 +1526,7 @@ impl NativeStages {
         Ok(Some(tr))
     }
 
-    /// The whole-game set's key of the pair (`Origin::GameFile`): each typed buffer of its stages read at run time (`FORMAT_RT`),
+    /// The whole-game set's key of the pair (`Origin::GameFile`): each formatted buffer of its stages converted by the card's own units (`FORMAT_NATIVE`),
     /// each unfiltered image of the class its T# names (`rt_stage`); a stage with none of these is keyed as it is.
     #[allow(clippy::too_many_arguments)]
     fn rt_key(

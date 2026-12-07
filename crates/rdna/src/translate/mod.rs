@@ -1877,6 +1877,13 @@ impl<'a> T<'a> {
     /// combines the two 32-lane halves through workgroup memory; elsewhere a
     /// wave64 read stays within the 32-lane subgroup (reported).
     pub fn wave_read_first(&mut self, ins: &Inst, v: Word) -> R<Word> {
+        // A group of one thread (`Spec::lane_identity`): its wave has the one lane, lane 0, which is this invocation whatever
+        // its EXEC bit is ("lane 0 if EXEC is 0", guide 12.8), so the value is its own. No subgroup operation: Vulkan does not
+        // say which SubgroupLocalInvocationId a lone invocation has.
+        if self.spec.lane_identity && self.spec.stage == Stage::Compute && !self.sg_waves && self.spec.cs_local_size.iter().all(|&x| x.max(1) == 1) {
+            self.first_lane.push((ins.pc, FirstLane::OneSubgroup));
+            return Ok(v);
+        }
         let u = self.t.u32;
         let bt = self.t.bool_;
         self.b.capability(Capability::GroupNonUniformBallot);

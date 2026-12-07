@@ -16,10 +16,14 @@
 //!   `compute::lower`), and reads zero from a lane that is not executing. (Vulkan spec, "Shader Execution" and the group
 //!   operations: the value read from an invocation that is not active in the shuffle is undefined, which is why the
 //!   translator reads it through a ballot.) The guide gives an EXEC-off source lane FI = 0: zero, FI = 1: the VGPR's value.
-//! - Lane numbers: the translator takes the hardware lane as `LocalInvocationIndex % wave size` for masks and
-//!   `SubgroupLocalInvocationId` for shuffles. Vulkan does not define a relation between the two; the engine requires a
-//!   subgroup size of 32 for compute pipelines and checks the relation on the cards it runs on (the lane probe, `gpu::lane_probe`,
-//!   test only: AMD 1002:164E and NVIDIA 10de:2684). This is the one claim here that rests on measured driver behaviour.
+//! - Lane numbers (`Spec::lane_identity`, `rdna::translate::T::identity`): the guest's thread index in its group is
+//!   `SubgroupId * 32 + SubgroupLocalInvocationId`, its lane in its wave is that index mod the wave size, and its thread
+//!   ids are cut from it; the pipeline has 32-lane full subgroups and one row of threads as its local size (Vulkan spec,
+//!   REQUIRE_FULL_SUBGROUPS, required subgroup size, SubgroupId, SubgroupLocalInvocationId; quoted in the translator). No
+//!   relation between `LocalInvocationIndex` and `SubgroupLocalInvocationId` is used, so nothing here rests on a card's
+//!   behaviour; a card that cannot create such a pipeline refuses the program by name (`lane_identity_device`). A group
+//!   that is not a whole number of 32-lane subgroups has no such numbering: the translation warns of any subgroup
+//!   operation in it, which is a refusal.
 //!
 //! The rules, by form (guide sections in brackets; RDNA2 ISA reference guide, AMD, 30 November 2020):
 //! - DPP16 on a VOP1 or VOP2 op, any op (6.9; 13.3.9, Table 90 and 91): control `quad_perm` (0x000-0x0FF), `row_shl`
@@ -51,8 +55,12 @@
 //! - `ds_write_addtid_b32` and `ds_read_addtid_b32` (12.13): LDS address M0[15:0] + {OFFSET1, OFFSET0} + TID * 4. Any
 //!   offset; M0 a constant the scan follows (`m0_after`) of at most 0xFFFF (the translation adds all of M0); the address
 //!   4-aligned; every existing lane's word inside the program's LDS. Every EXEC.
-//! - `ds_swizzle_b32`, `ds_permute_b32`, `ds_bpermute_b32`: refused by name (the translation reads 32 lanes only, and
-//!   approximates `ds_permute_b32`).
+//! - `ds_swizzle_b32` (12.13.1), `ds_permute_b32` and `ds_bpermute_b32` (10.4.4, 12.13): every lane read stays inside the
+//!   32 lanes the lane is in (a wave64's halves are independent, 10.4.4), which is one Vulkan subgroup. The swizzle takes
+//!   every offset mode the guide defines: FFT, rotate, quad and the and/or/xor mask (`@rotate_mask_not_defined`: the
+//!   guide's rotate examples with a nonzero mask differ from its pseudocode). The permutes take any index, offset1 zero
+//!   (`@offset1_not_defined`). A group that is not a whole number of subgroups is `@partial_subgroup`. Every EXEC: an
+//!   off source lane reads 0 and an off lane is not written (the translation, `permute_exact`, `swizzle_exact`).
 //!
 //! The scan keeps three facts: whether EXEC is known all ones (the work-items of every wave exist and are on), which SGPR pair
 //! EXEC is known equal to, and M0. Full holds at the program start of a program whose group is a whole number of waves (guide
@@ -243,7 +251,25 @@ pub(crate) fn judge(i: &Inst, g: &Group) -> Option<(String, Verdict)> {
             })();
             Some((key, verdict))
         }
-        "ds_swizzle_b32" | "ds_permute_b32" | "ds_bpermute_b32" => Some((name.to_string(), Err(name.to_string()))),
+        "ds_swizzle_b32" | "ds_permute_b32" | "ds_bpermute_b32" => {
+            let off = i.ds_offset0() | (i.ds_offset1() << 8);
+            let key = if name == "ds_swizzle_b32" { format!("{name}:{off:#x}") } else { name.to_string() };
+            let why = |r: &str| Err(format!("{key}@{r}"));
+            // Every lane read is inside the group of 32 lanes the lane belongs to, which is one Vulkan subgroup (header,
+            // "Lane numbers"); the groups the translation can number that way have a whole number of subgroups.
+            let verdict = if g.threads % 32 != 0 {
+                why("partial_subgroup")
+            } else if name == "ds_swizzle_b32" {
+                // Guide 12.13.1: every offset has a definition, except rotate with a mask (its examples and pseudocode differ).
+                if (0xC000..0xE000).contains(&off) && off & 0x1F != 0 { why("rotate_mask_not_defined") } else { Ok(Need::Any) }
+            } else if i.ds_offset1() != 0 {
+                // Guide 10.4.4 adds offset0 to the index; 12.13 adds one OFFSET.
+                why("offset1_not_defined")
+            } else {
+                Ok(Need::Any)
+            };
+            Some((key, verdict))
+        }
         "ds_write_addtid_b32" | "ds_read_addtid_b32" => Some((format!("addtid:{name}:off0={}:off1={}", i.ds_offset0(), i.ds_offset1()), Ok(Need::Any))),
         _ => None,
     }
@@ -860,10 +886,20 @@ mod tests {
     }
 
     #[test]
-    fn the_lds_lane_forms_by_address_are_refused_by_name() {
-        for name in ["ds_swizzle_b32", "ds_permute_b32", "ds_bpermute_b32"] {
-            assert_eq!(refused(&with(vec![], asm::ds(name, 0, 0, 1, 0, 0)), true, 64).as_deref(), Some(name));
+    fn the_lds_lane_forms_by_address_follow_the_guide() {
+        let one = |name: &str, off: u32, threads: u64| refused(&with(vec![], asm::ds(name, 0, 0, 1, off & 0xFF, off >> 8)), true, threads);
+        // Every swizzle mode the guide defines: and/or/xor, quad, FFT, rotate without a mask.
+        for off in [0x041F, 0x401F, 0x8000 | 0x1B, 0xE000 | 0x10, 0xC000 | 5 << 5, 0xC000 | 0x400 | 3 << 5] {
+            assert_eq!(one("ds_swizzle_b32", off, 64), None, "{off:#x}");
         }
+        // Rotate with a mask: the guide's examples and pseudocode differ.
+        assert_eq!(one("ds_swizzle_b32", 0xC000 | 1 << 5 | 1, 64).as_deref(), Some("ds_swizzle_b32:0xc021@rotate_mask_not_defined"));
+        // The permutes take any index (a VGPR), offset0 any, offset1 zero.
+        assert_eq!(one("ds_bpermute_b32", 0x40, 64), None);
+        assert_eq!(one("ds_permute_b32", 0, 32), None);
+        assert_eq!(one("ds_permute_b32", 0x100, 64).as_deref(), Some("ds_permute_b32@offset1_not_defined"));
+        // A group that is not a whole number of 32-lane subgroups has no subgroup numbering.
+        assert_eq!(one("ds_bpermute_b32", 0, 8).as_deref(), Some("ds_bpermute_b32@partial_subgroup"));
         // No cross-lane form: nothing to refuse.
         assert_eq!(refused(&with(vec![], asm::vop2("v_or_b32", 1, v(1), 1)), true, 8), None);
     }

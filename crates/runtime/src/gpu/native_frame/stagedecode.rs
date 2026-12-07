@@ -800,6 +800,7 @@ impl NativeStages {
             marks_untouched: self.device.marks_untouched,
             touch_test: self.device.touch_test,
             pkrtz_rtz: o.pkrtz_rtz,
+            lane_identity: false,
             mark_twice: false,
             touch_twice: false,
             part_twice: false,

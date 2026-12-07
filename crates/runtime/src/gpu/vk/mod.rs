@@ -67,6 +67,10 @@ pub struct Ctx {
     /// Stages given 32-lane subgroups (`VkPipelineShaderStageRequiredSubgroupSizeCreateInfo`):
     /// the translation's cross-lane code is written for subgroups of 32 (`subgroup32`).
     pub subgroup32: vk::ShaderStageFlags,
+    /// Compute pipelines can be created with 32-lane full subgroups (subgroupSizeControl, computeFullSubgroups, 32 inside
+    /// [minSubgroupSize, maxSubgroupSize], compute among `requiredSubgroupSizeStages`): what the translation's lane
+    /// identity needs (`Spec::lane_identity`). Without it the native store refuses those programs, `lane_identity_device`.
+    pub compute_full32: bool,
     /// VK_EXT_calibrated_timestamps with the device and performance-counter
     /// time domains (`gpu::timeline`: GPU timestamps on the CPU clock).
     pub calibrated: Option<ash::ext::calibrated_timestamps::Device>,
@@ -787,7 +791,7 @@ fn init_inner() -> Result<(), String> {
         // differs (AMD 64, Intel 8 to 32), the stages it lets a pipeline give a size get 32
         // (subgroupSizeControl, Vulkan 1.3); `DS_SUBGROUP32=1` does so on any device (a test
         // of the path), `=0` never.
-        let (subgroup_size, subgroup32, sg_note) = {
+        let (subgroup_size, subgroup32, compute_full32, sg_note) = {
             let mut p11 = vk::PhysicalDeviceVulkan11Properties::default();
             let mut p13 = vk::PhysicalDeviceVulkan13Properties::default();
             let mut p2 = vk::PhysicalDeviceProperties2::default().push_next(&mut p11).push_next(&mut p13);
@@ -804,16 +808,18 @@ fn init_inner() -> Result<(), String> {
             // AMD RDNA2 and Intel let compute alone be given a size (RDNA3 and 4 fragment too).
             let allowed = if gpu_compat().is_some() { p13.required_subgroup_size_stages & vk::ShaderStageFlags::COMPUTE } else { p13.required_subgroup_size_stages };
             let stages = if wanted && control { allowed } else { vk::ShaderStageFlags::empty() };
+            let compute_full32 = control && f13s.compute_full_subgroups != 0 && p13.required_subgroup_size_stages.contains(vk::ShaderStageFlags::COMPUTE);
             let note = format!(
-                "Vulkan subgroups: default {} lanes (sizes {}-{}; a size can be required for {:?}{}); 32 required for {:?}",
+                "Vulkan subgroups: default {} lanes (sizes {}-{}; a size can be required for {:?}{}); 32 required for {:?}; compute with 32-lane full subgroups {}",
                 p11.subgroup_size,
                 p13.min_subgroup_size,
                 p13.max_subgroup_size,
                 p13.required_subgroup_size_stages,
                 if f13s.subgroup_size_control != 0 { "" } else { ", subgroupSizeControl unsupported" },
-                stages
+                stages,
+                if compute_full32 { "available" } else { "unavailable (lane identity programs are refused)" }
             );
-            (p11.subgroup_size, stages, note)
+            (p11.subgroup_size, stages, compute_full32, note)
         };
         crate::info!("{sg_note}");
         // (What the driver lets a module declare about denormals, signed zeros, infinities, NaNs and
@@ -988,7 +994,7 @@ fn init_inner() -> Result<(), String> {
         };
         // (pipelineCreationCacheControl, required in 1.3: `pcache::pb_check` asks the driver to
         // serve a pipeline from cache data or fail.)
-        let mut f13 = vk::PhysicalDeviceVulkan13Features::default().dynamic_rendering(true).synchronization2(true).maintenance4(true).subgroup_size_control(!subgroup32.is_empty()).private_data(private_data).pipeline_creation_cache_control(true);
+        let mut f13 = vk::PhysicalDeviceVulkan13Features::default().dynamic_rendering(true).synchronization2(true).maintenance4(true).subgroup_size_control(!subgroup32.is_empty() || compute_full32).compute_full_subgroups(compute_full32).private_data(private_data).pipeline_creation_cache_control(true);
         // Pipeline binaries (`pipeline_binaries`): VK_KHR_maintenance5 (for
         // the capture flag) and VK_KHR_pipeline_binary with its feature.
         let has_m5 = instance.enumerate_device_extension_properties(pdev).unwrap_or_default().iter().any(|e| CStr::from_ptr(e.extension_name.as_ptr()) == ash::khr::maintenance5::NAME);
@@ -1198,6 +1204,7 @@ fn init_inner() -> Result<(), String> {
             memory_budget,
             subgroup_size,
             subgroup32,
+            compute_full32,
         };
         crate::info!("Vulkan device: {} (queue family {qf}, validation {}; {driver_desc})", ctx.device_name, validation);
         if let Some(v) = gpu_compat() {

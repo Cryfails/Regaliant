@@ -332,6 +332,7 @@ pub(crate) fn native_spec(regs: &ComputeRegs, wave64: bool, resources: Vec<ResSp
         marks_untouched: false,
         touch_test: false,
         pkrtz_rtz: true,
+        lane_identity: true,
         mark_twice: false,
         touch_twice: false,
         part_twice: false,

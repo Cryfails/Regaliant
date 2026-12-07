@@ -419,6 +419,10 @@ unsafe fn run(ctx: &Ctx, g: &Guest, subgroup: Option<u32>) -> R<(Vec<Vec<u32>>, 
     if subgroup.is_some() {
         stage = stage.push_next(&mut req);
     }
+    if subgroup == Some(32) {
+        // The lane identity of the translation (`Spec::lane_identity`) needs 32-lane full subgroups.
+        stage = stage.flags(vk::PipelineShaderStageCreateFlags::REQUIRE_FULL_SUBGROUPS);
+    }
     let ci = vk::ComputePipelineCreateInfo::default().stage(stage).layout(pl);
     let pipe = ctx.dev.create_compute_pipelines(vk::PipelineCache::null(), &[ci], None).map_err(|(_, e)| format!("create_compute_pipelines: {e:?}"))?[0];
 
@@ -738,6 +742,66 @@ fn addtid_case(m0: u32, off: u32) -> Case {
 }
 
 
+/// The source lane (inside the 32 lanes of lane `n`'s half) `ds_swizzle_b32` with `off` reads (guide 12.13.1 pseudocode).
+fn swizzle_src(off: u32, n: usize) -> usize {
+    let i = n & 31;
+    let j = if off >= 0xE000 {
+        let mask = off & 0x1F;
+        let rev = (0..5).fold(0usize, |a, b| a | ((i >> b) & 1) << (4 - b));
+        (rev >> mask.count_ones()) | (i & mask as usize)
+    } else if off >= 0xC000 {
+        let rot = ((off >> 5) & 0x1F) as usize;
+        let rot = if off & 0x400 != 0 { (32 - rot) & 31 } else { rot };
+        (i + rot) & 31
+    } else if off & 0x8000 != 0 {
+        (i & !3) | ((off >> (2 * (i & 3))) & 3) as usize
+    } else {
+        ((((i as u32) & (off & 0x1F)) | ((off >> 5) & 0x1F)) ^ ((off >> 10) & 0x1F)) as usize
+    };
+    (n & 32) | j
+}
+
+/// ds_swizzle_b32 v3, v1 offset:`off` (guide 12.13.1): EXEC lanes read the source lane's v1, 0 where that lane is not in EXEC.
+fn swizzle_case(off: u32) -> Case {
+    let mut body = asm::ds("ds_swizzle_b32", 0, 1, 3, off & 255, off >> 8);
+    body.push(0xBF8C_C07F);
+    Case {
+        name: format!("ds_swizzle_b32 offset {off:#x}"), form: format!("ds_swizzle_b32:{off:#x}"),
+        code: program(1, body, &[Out::V(3)], true), lds_units: 0, user: vec![], float: false,
+        model: Box::new(move |i| vec![(0..64).map(|n| {
+            if !on(i.exec, n) { return Some(i.b[n]); }
+            let j = swizzle_src(off, n);
+            Some(if on(i.exec, j) { i.a[j] } else { 0 })
+        }).collect()]),
+    }
+}
+
+/// ds_bpermute_b32 / ds_permute_b32 v3, v5 (index), v1 (data) offset:`off0` (guide 10.4.4, 12.13): index (v5 + offset0) / 4 mod 32
+/// inside the lane's half-wave. Backward: dst[n] = EXEC[src] ? a[src] : 0. Forward: the highest EXEC source lane naming the
+/// lane writes it, 0 where none does.
+fn permute_case(forward: bool, off0: u32) -> Case {
+    let name = if forward { "ds_permute_b32" } else { "ds_bpermute_b32" };
+    let mut body = asm::ds(name, 5, 1, 3, off0, 0);
+    body.push(0xBF8C_C07F);
+    Case {
+        name: format!("{name} offset {off0}"), form: name.into(),
+        code: program(1, body, &[Out::V(3)], true), lds_units: 0, user: vec![], float: false,
+        model: Box::new(move |i| {
+            let idx = |n: usize| (n & 32) | ((i.c[n].wrapping_add(off0) >> 2) & 31) as usize;
+            let mut tmp = [0u32; 64];
+            if forward {
+                for n in 0..64 {
+                    if on(i.exec, n) { tmp[idx(n)] = i.a[n]; }
+                }
+            }
+            vec![(0..64).map(|n| {
+                if !on(i.exec, n) { return Some(i.b[n]); }
+                Some(if forward { tmp[n] } else { let s = idx(n); if on(i.exec, s) { i.a[s] } else { 0 } })
+            }).collect()]
+        }),
+    }
+}
+
 /// The game's reduction block (0x10088ab600 at 0xc38..0xc88, the fog's at 0x5b0): EXEC set to all lanes (saving it in
 /// VCC), `v_cndmask` of the lane's value, the four DPP row_shr OR steps, `v_permlanex16_b32 v0, v1, -1, -1`, the OR,
 /// EXEC restored, the two `v_readlane_b32` of lanes 31 and 63, their OR, and the `s_ff1` of it. Guide: S_ORN2_SAVEEXEC_B64
@@ -872,6 +936,14 @@ fn cases() -> Vec<Case> {
         v.push(readlane_case(l));
     }
     v.push(readfirstlane_case());
+    // Every swizzle mode (and/or/xor, quad, FFT, rotate without a mask), both permutes.
+    for off in [0x041F, 0x401F, 0x7C10, 0x0400 | 0x1F, 0x8000 | 0x1B, 0x8000 | 0xE4, 0xE000 | 0x10, 0xE000, 0xE000 | 0x1F, 0xC000 | 5 << 5, 0xC000 | 0x400 | 3 << 5, 0xC000 | 1 << 5] {
+        v.push(swizzle_case(off));
+    }
+    for off0 in [0, 4, 100] {
+        v.push(permute_case(false, off0));
+        v.push(permute_case(true, off0));
+    }
     // (M0, offset1 << 8 | offset0): the first four as before, then the offset1 forms the title's and the 4-2's programs use (M0 0).
     for (m0, off) in [(0, 0), (128, 0), (0, 64), (256, 4), (0, 1 << 8), (0, 2 << 8), (0, 5 << 8), (0, 6 << 8), (0, 10 << 8)] {
         v.push(addtid_case(m0, off));

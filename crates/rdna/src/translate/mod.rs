@@ -486,6 +486,12 @@ pub struct Spec {
     /// packs as 65504) instead of GLSL's nearest (an infinity from 65520 up); `tune pkrtz_rtz`.
     /// Part of the spec's words and hash, so translations made either way never mix.
     pub pkrtz_rtz: bool,
+    /// Compute: the guest's thread numbering is built from the subgroup built-ins, not from `LocalInvocationId` and
+    /// `LocalInvocationIndex` (see `T::lane_identity`): the guest's thread index in its group is
+    /// `SubgroupId * 32 + SubgroupLocalInvocationId`, its 3D thread ids are cut from that index, the workgroup is declared
+    /// as one row of the group's threads, and the pipeline must give 32-lane full subgroups. A group that is not a whole
+    /// number of 32-lane subgroups keeps the old numbering and any cross-lane operation in it is a warning (a refusal).
+    pub lane_identity: bool,
 }
 
 /// The guest page table of GPU-resolved chains (`Spec::gpu_loads`,
@@ -646,6 +652,9 @@ impl std::hash::Hash for Spec {
         }
         if self.pkrtz_rtz {
             0x504B_5254u32.hash(state);
+        }
+        if self.lane_identity {
+            0x4C41_4944u32.hash(state);
         }
         if let Some((t, tag)) = self.outlier {
             0x4F55_544Cu32.hash(state);
@@ -1113,6 +1122,22 @@ pub(crate) struct T<'a> {
     pub wave_masks: bool,
     /// Subgroup waves (`Spec::sg_waves`).
     pub sg_waves: bool,
+    /// Lane identity by construction (`Spec::lane_identity`, compute, a group of a whole number of 32-lane subgroups, not
+    /// subgroup waves). The guest's thread index in the group, and so its lane in its wave and its thread ids, are made
+    /// from `SubgroupId` and `SubgroupLocalInvocationId` only, the workgroup is declared as one row (`LocalSize`
+    /// [threads, 1, 1]) and the runtime creates the pipeline with 32-lane full subgroups. Vulkan spec, built-in
+    /// variables: SubgroupId is the "index of the subgroup within the local workgroup", in [0, NumSubgroups-1];
+    /// SubgroupLocalInvocationId is the "index of an invocation within a subgroup", in [0, SubgroupSize-1]. Vulkan spec,
+    /// VkPipelineShaderStageCreateFlagBits, REQUIRE_FULL_SUBGROUPS: "the subgroups must be launched with all invocations
+    /// active", valid when the local size in X is a multiple of requiredSubgroupSize (VkPipelineShaderStageRequired
+    /// SubgroupSizeCreateInfo, here 32). So subgroup `s` holds exactly the invocations the guest numbers 32 s to 32 s +
+    /// 31, every Vulkan subgroup operation (ballot, shuffle) acts on one guest half-wave or wave32, and no relation
+    /// between LocalInvocationIndex and SubgroupLocalInvocationId is assumed.
+    pub identity: bool,
+    /// `Spec::lane_identity` with a group that is not a whole number of 32-lane subgroups: Vulkan does not say which
+    /// invocations such a group's partial subgroup holds, so any subgroup operation in the translation is a warning
+    /// (a refusal in the native store).
+    pub identity_unproven: bool,
     /// [`FORMAT_RT`] buffers: [`rt_format_entry`]'s table (a private array
     /// of 128 entries, made when the spec has such a buffer), and the
     /// instruction's V# word 3 while a typed access is translated.
@@ -1738,6 +1763,12 @@ impl<'a> T<'a> {
             }
         };
         e(self.b.load(self.t.u32, None, var, None, []))
+    }
+
+    /// Whether the module so far uses any subgroup operation or the subgroup built-ins (capability GroupNonUniform and
+    /// its group operation families).
+    fn uses_subgroup_ops(&self) -> bool {
+        self.b.module_ref().capabilities.iter().any(|c| matches!(c.operands.first(), Some(Operand::Capability(cap)) if format!("{cap:?}").starts_with("GroupNonUniform")))
     }
 
     /// Hardware lane index of this invocation within its wave.
@@ -2857,6 +2888,8 @@ pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
         in_locs: 0,
         wave_masks,
         sg_waves,
+        identity: spec.lane_identity && spec.stage == Stage::Compute && !sg_waves && spec.cs_local_size.iter().map(|&x| u64::from(x.max(1))).product::<u64>() % 32 == 0,
+        identity_unproven: spec.lane_identity && spec.stage == Stage::Compute && !sg_waves && spec.cs_local_size.iter().map(|&x| u64::from(x.max(1))).product::<u64>() % 32 != 0,
         complete: if wave_masks { crate::wavemask::complete_masks(code, spec.wave64) } else { Default::default() },
         own_bit: None,
         warnings: Vec::new(),
@@ -3405,9 +3438,16 @@ pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
         }
         Stage::Compute => {
             let l = spec.cs_local_size;
-            tr.b.execution_mode(func, ExecutionMode::LocalSize, [l[0].max(1), l[1].max(1), l[2].max(1)]);
+            let size = if tr.identity { [l.iter().map(|&x| x.max(1)).product::<u32>(), 1, 1] } else { [l[0].max(1), l[1].max(1), l[2].max(1)] };
+            tr.b.execution_mode(func, ExecutionMode::LocalSize, size);
         }
         Stage::Vertex => {}
+    }
+    if tr.identity_unproven && tr.uses_subgroup_ops() {
+        tr.warn(format!(
+            "lane identity: a group of {} threads is not a whole number of 32-lane subgroups, and Vulkan does not say which invocations its partial subgroup holds: subgroup operations here are not proven",
+            spec.cs_local_size.iter().map(|&x| u64::from(x.max(1))).product::<u64>()
+        ));
     }
     let spirv = tr.b.module().assemble();
     let param_mask = tr.out_params.keys().filter(|&&p| p < 32).fold(0u32, |m, &p| m | 1 << p);
@@ -4604,6 +4644,7 @@ impl Spec {
             pt_linear,
             outlier,
             pkrtz_rtz,
+            lane_identity,
         } = self;
         let flags = [
             *wave64,
@@ -4639,6 +4680,7 @@ impl Spec {
             *marks_held,
             *pt_linear,
             *pkrtz_rtz,
+            *lane_identity,
         ];
         let mask: u64 = flags.iter().enumerate().fold(0, |m, (i, &f)| m | (f as u64) << i);
         let opt = |o: Option<String>| o.unwrap_or_else(|| "-".into());
@@ -4899,6 +4941,7 @@ impl Spec {
             pt_linear: f(31),
             outlier,
             pkrtz_rtz: f(32),
+            lane_identity: f(33),
         })
     }
 }
@@ -4974,6 +5017,7 @@ mod tests {
         s.pt_linear = b();
         s.outlier = Some((11, 0xabc));
         s.pkrtz_rtz = true;
+        s.lane_identity = b();
         let w = s.to_words();
         assert_eq!(Spec::from_words(&w).as_ref(), Some(&s), "{w}");
         // The defaults too, and every flag on in turn (the mask's bits stay apart).
@@ -5128,6 +5172,7 @@ mod tests {
             pt_linear: false,
             outlier: None,
             pkrtz_rtz: false,
+            lane_identity: false,
         }
     }
 

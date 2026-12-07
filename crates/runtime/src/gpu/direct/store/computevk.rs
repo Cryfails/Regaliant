@@ -31,6 +31,8 @@ pub(crate) mod refusal {
     pub const SGPR_PUSH: &str = "compute_sgpr_push";
     pub const LAYOUT: &str = "compute_layout_refused";
     pub const CREATE: &str = "compute_create_failed";
+    /// The device cannot give compute pipelines 32-lane full subgroups, which the lane identity of a whole-subgroup group needs.
+    pub const LANE_IDENTITY_DEVICE: &str = "lane_identity_device";
     pub const BINARY: &str = "compute_binary_failed";
     pub const BINARY_UNREADABLE: &str = "compute_binary_unreadable";
     pub const RECIPE_DIFFERS: &str = "compute_recipe_differs";
@@ -64,13 +66,24 @@ impl BuildRow {
     }
 }
 
+/// Whether the program's group is a whole number of 32-lane subgroups, which its lane identity (`Spec::lane_identity`) is built on:
+/// the object is then made with a required subgroup size of 32 and full subgroups (Vulkan spec, VkPipelineShaderStageCreateFlagBits
+/// REQUIRE_FULL_SUBGROUPS, VkPipelineShaderStageRequiredSubgroupSizeCreateInfo; the local size in X, one row of all the threads
+/// (`T::identity`), a multiple of 32).
+fn whole_subgroups(program: &ComputeProgram) -> bool {
+    program.regs().map_or(false, |regs| {
+        let threads: u64 = regs.num_thread.iter().map(|&x| u64::from((x & 0xFFFF).max(1))).product();
+        threads % 32 == 0
+    })
+}
+
 fn header(c: &runtime_vk::Ctx, program: &ComputeProgram) -> BinaryHeader {
     BinaryHeader {
         stage: vk::ShaderStageFlags::COMPUTE.as_raw(),
         next_stage: 0,
         spirv_hash: program.cs.spirv_hash,
         bindings_hash: bindings_hash(program.flags, &program.bindings),
-        subgroup_size: if c.wants_subgroup32(vk::ShaderStageFlags::COMPUTE) { 32 } else { 0 },
+        subgroup_size: if c.wants_subgroup32(vk::ShaderStageFlags::COMPUTE) || (c.compute_full32 && whole_subgroups(program)) { 32 } else { 0 },
         ps_facts: PsFacts::default(),
     }
 }
@@ -119,8 +132,14 @@ fn create(c: &runtime_vk::Ctx, d: &Device, program: &ComputeProgram, code_type: 
     let (set_layout, pipeline_layout) = layouts(c, program)?;
     let set_layouts = [set_layout];
     let interface = Interface { set_layouts: &set_layouts, push_ranges: &[], layout_generation: 0 };
-    let subgroup = c.wants_subgroup32(vk::ShaderStageFlags::COMPUTE).then_some(32);
-    match unsafe { d.create_stage(&interface, vk::ShaderStageFlags::COMPUTE, vk::ShaderStageFlags::empty(), code_type, bytes, subgroup) } {
+    let whole = whole_subgroups(program);
+    if whole && !c.compute_full32 {
+        destroy_layouts(c, set_layout, pipeline_layout);
+        return Err(Refusal::new(refusal::LANE_IDENTITY_DEVICE));
+    }
+    let full = whole && c.compute_full32;
+    let subgroup = (full || c.wants_subgroup32(vk::ShaderStageFlags::COMPUTE)).then_some(32);
+    match unsafe { d.create_stage_full(&interface, vk::ShaderStageFlags::COMPUTE, vk::ShaderStageFlags::empty(), code_type, bytes, subgroup, full) } {
         Ok(shader) => Ok(ComputeObject {
             shader, set_layout, pipeline_layout, push: program.push, sgpr_pc: program.sgpr_pc,
             local_size: [regs.num_thread[0] & 0xFFFF, regs.num_thread[1] & 0xFFFF, regs.num_thread[2] & 0xFFFF],

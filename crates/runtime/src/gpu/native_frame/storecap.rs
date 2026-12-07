@@ -70,7 +70,8 @@ struct DispatchRow {
     regs: &'static str,
     /// No header next to the code: (rsrc2, thread counts) the dispatch ran with.
     from_regs: Option<(u32, [u32; 3])>,
-    /// The lane modes the old core's preparation used for the program (its per-program lists), by name.
+    /// The lane modes the old core's preparation used for the program (its per-program lists), by name. A hint in the input's
+    /// rows only: it decides nothing (the store's cross-lane proof does).
     /// The native spec has none of them (`compute::native_spec`).
     modes: Vec<&'static str>,
     /// `--lax-input`: the forms of this dispatch's program the strict capture refuses and the lax one takes one stated way
@@ -142,17 +143,6 @@ impl State {
                 if on {
                     row.modes.push(name);
                 }
-            }
-            // The old core runs a program per lane (or with lane votes) where its default lane model gives wrong
-            // results for it; the native spec has no such mode, so nothing proves the portable model right for it.
-            let lane: Vec<&str> = row.modes.iter().copied().filter(|m| matches!(*m, "per_lane" | "lane_votes")).collect();
-            if !lane.is_empty() {
-                // The lax capture takes the portable lane model (`compute::native_spec`) for the program, the one form the
-                // native translation has: the old core's per-program lane lists are not applied (`lax_forms::WAVE_MODE`).
-                if !lax_run {
-                    return Err(format!("wave_mode_unproven:{}", lane.join(",")));
-                }
-                row.lax.push(lax_forms::WAVE_MODE);
             }
             let words = a7_capture::code_words(&prepared.insts, prepared.code_hash).ok_or("code_words_unread")?;
             let capture = match found {
@@ -565,14 +555,14 @@ mod tests {
     fn the_refused_dispatches_are_written_by_packet_address_and_read_back_by_the_replay() {
         let mut state = State::default();
         headerless(&mut state, 0x8000, 0x90, &[END]);
-        for (at, why) in [(0x11e0_0007_9cu64, "wave_mode_unproven:per_lane,lane_votes"), (0x11e0_0010_78, "compute_image_table"), (0x11e0_0010_78, "prepare_cs: a b")] {
+        for (at, why) in [(0x11e0_0007_9cu64, "cross_lane_unproven:readfirstlane@exec_not_full"), (0x11e0_0010_78, "compute_image_table"), (0x11e0_0010_78, "prepare_cs: a b")] {
             state.dispatches.push(DispatchRow {
                 queue: "gfx".into(), index: 1, at, addr: 0x9000, code_hash: None, header: None, wave64: true, regs: "-",
                 from_regs: None, modes: Vec::new(), lax: Vec::new(), outcome: Err(why.to_string()),
             });
         }
         let text = refusal_rows(&state);
-        assert_eq!(text, "0x11e000079c wave_mode_unproven:per_lane,lane_votes
+        assert_eq!(text, "0x11e000079c cross_lane_unproven:readfirstlane@exec_not_full
 0x11e0001078 compute_image_table
 0x11e0001078 prepare_cs:_a_b
 ");
@@ -582,7 +572,7 @@ mod tests {
         let read = super::super::savedstore::read_refusals_for_test(&dir);
         std::fs::remove_dir_all(&dir).unwrap();
         // The packet two refusals name differently is left out; the other keeps its name.
-        assert_eq!(read.into_iter().collect::<Vec<_>>(), vec![(0x11e0_0007_9c, "wave_mode_unproven:per_lane,lane_votes")]);
+        assert_eq!(read.into_iter().collect::<Vec<_>>(), vec![(0x11e0_0007_9c, "cross_lane_unproven:readfirstlane@exec_not_full")]);
     }
 
     #[test]

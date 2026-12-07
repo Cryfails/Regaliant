@@ -103,6 +103,8 @@ pub(crate) mod refusal {
     pub const TRANSLATOR_WARNING: &str = "translator_warning";
     pub const BINDING_UNSUPPORTED: &str = "compute_binding_unsupported";
     pub const SGPR_BLOCK_NOT_UNIFORM: &str = "sgpr_block_not_uniform";
+    /// A cross-lane form (DPP, permlane, lane read, LDS lane exchange) no measurement has proven where it stands (`lanes`).
+    pub const CROSS_LANE_UNPROVEN: &str = "cross_lane_unproven";
     /// The dispatch's resources are not the ones the program's own analysis lists (their kinds or count differ).
     pub const RESOURCE_PLAN_DIFFERS: &str = "resource_plan_differs";
 }
@@ -331,6 +333,7 @@ pub(crate) fn native_spec(regs: &ComputeRegs, wave64: bool, resources: Vec<ResSp
         pkrtz_rtz: true,
         clip_planes: false,
         out_semantics: Vec::new(),
+        lane_identity: true,
         mark_twice: false,
         touch_twice: false,
         part_twice: false,
@@ -464,6 +467,17 @@ pub(crate) fn resource_specs(capture: &ComputeCapture, resolved: &[Resolved]) ->
 /// None where no dispatch has been seen: plain buffers and global bases take their defaults and any
 /// other resource refuses `resource_spec_unknown`.
 pub(crate) fn lower(capture: &ComputeCapture, wave64: bool, resources: Option<&[ResSpec]>) -> Result<Lowered, Refusal> {
+    lower_with(capture, wave64, resources, true)
+}
+
+/// `lower` without the cross-lane check: the lane probe (`gpu::lane_probe`, test only) builds the forms the check has not
+/// proven yet, to measure them.
+#[cfg(test)]
+pub(crate) fn lower_unchecked_lanes(capture: &ComputeCapture, wave64: bool, resources: Option<&[ResSpec]>) -> Result<Lowered, Refusal> {
+    lower_with(capture, wave64, resources, false)
+}
+
+fn lower_with(capture: &ComputeCapture, wave64: bool, resources: Option<&[ResSpec]>, check_lanes: bool) -> Result<Lowered, Refusal> {
     let regs = ComputeRegs::read(&capture.header)?;
     if regs.num_thread.iter().any(|&w| w >> 16 != 0) {
         return Err(Refusal::new(refusal::PARTIAL_GROUP));
@@ -482,8 +496,12 @@ pub(crate) fn lower(capture: &ComputeCapture, wave64: bool, resources: Option<&[
     if regs.lds_dwords() > MAX_LDS_DWORDS {
         return Err(Refusal::with(refusal::LDS_OVER_LIMIT, regs.lds_dwords().to_string()));
     }
-    // The resource list: the plan's order, each from the dispatch's spec or its default.
     let insts = rdna::decode_program(&capture.code).map_err(|e| Refusal::with(refusal::CODE_UNDECODABLE, e.0))?;
+    let lanes = if check_lanes { super::lanes::scan(&insts, wave64, threads, u64::from(regs.lds_dwords()) * 4) } else { Default::default() };
+    if let Some(form) = lanes.refused {
+        return Err(Refusal::with(refusal::CROSS_LANE_UNPROVEN, form));
+    }
+    // The resource list: the plan's order, each from the dispatch's spec or its default.
     let user_sgprs = regs.user_sgprs() as u16;
     let plan = rdna::analysis::analyze_opts(&insts, user_sgprs, 0, false);
     if !plan.errors.is_empty() {
@@ -504,6 +522,10 @@ pub(crate) fn lower(capture: &ComputeCapture, wave64: bool, resources: Option<&[
     let spec_words = spec.to_words();
     let translated = shaders::translate_code_unkept(&capture.code, capture.code_hash, spec.clone())
         .map_err(|e| Refusal::with(refusal::TRANSLATE_REFUSED, normalized(&e)))?;
+    // The first-lane reads the scan left to the translation: each must have been translated by the path that is proven.
+    if let Some(form) = super::lanes::first_lane_unproven(&lanes.first_lane, &lanes.first_lane_uniform, &translated.out.first_lane) {
+        return Err(Refusal::with(refusal::CROSS_LANE_UNPROVEN, form));
+    }
     if let Some(warning) = translated.out.warnings.first() {
         return Err(Refusal::with(refusal::TRANSLATOR_WARNING, normalized(warning)));
     }

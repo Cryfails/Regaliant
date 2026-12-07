@@ -4,7 +4,7 @@ use super::{e, ok, ImageDim, NumClass, ResSpec, Stage, R, T};
 use crate::format::{self, Num};
 use crate::{bits, Enc, Inst};
 use rspirv::dr::Operand;
-use rspirv::spirv::{self, BuiltIn, Decoration, GlslStd450Op as GLOp, ImageOperands, StorageClass, Word};
+use rspirv::spirv::{self, BuiltIn, Capability, Decoration, GlslStd450Op as GLOp, ImageOperands, StorageClass, Word};
 
 // ---------------------------------------------------------------------------
 // Stage inputs
@@ -122,17 +122,65 @@ pub fn stage_inputs(tr: &mut T) -> R<()> {
             }
         }
         Stage::Compute => {
-            let lid = tr.input(tr.t.v3u, Some(BuiltIn::LocalInvocationId), None);
+            let identity = tr.identity;
+            let lid = if identity { None } else { Some(tr.input(tr.t.v3u, Some(BuiltIn::LocalInvocationId), None)) };
             // Batched dispatches loaded WorkgroupId in the entry block (one
             // variable per built-in).
             let wid = if tr.batch_wg.is_none() { Some(tr.input(tr.t.v3u, Some(BuiltIn::WorkgroupId), None)) } else { None };
-            let lidx = tr.input(tr.t.u32, Some(BuiltIn::LocalInvocationIndex), None);
-            let l = e(tr.b.load(tr.t.v3u, None, lid, None, []))?;
             let tid_cnt = (tr.spec.cs_rsrc2 >> 11) & 3;
-            for k in 0..=tid_cnt.min(2) {
-                let c = e(tr.b.composite_extract(tr.t.u32, None, l, [k]))?;
-                tr.set_vreg_raw(k, c)?;
-            }
+            // The guest's thread index in its group and its lane in its wave. With `Spec::lane_identity` (a group of a
+            // whole number of 32-lane subgroups) they are made from the subgroup built-ins alone (see `T::identity`):
+            // the thread index is SubgroupId * 32 + SubgroupLocalInvocationId, the thread ids are cut from it, and
+            // LocalInvocationId and LocalInvocationIndex are not read, so no claim about how Vulkan numbers invocations
+            // inside a workgroup is made. Otherwise the thread ids are LocalInvocationId and the index is
+            // LocalInvocationIndex (cross-lane operations are then refused, `T::identity_unproven`).
+            let idx = if identity {
+                let sgid = tr.input(tr.t.u32, Some(BuiltIn::SubgroupId), None);
+                tr.b.capability(Capability::GroupNonUniform);
+                let sg = e(tr.b.load(tr.t.u32, None, sgid, None, []))?;
+                let in_sg = tr.subgroup_lane()?;
+                let k32 = tr.u(32);
+                let base = e(tr.b.i_mul(tr.t.u32, None, sg, k32))?;
+                let idx = e(tr.b.i_add(tr.t.u32, None, base, in_sg))?;
+                let [sx, sy, sz] = tr.spec.cs_local_size.map(|x| x.max(1));
+                for k in 0..=tid_cnt.min(2) {
+                    // x-fastest, as the hardware packs a group's threads into waves (the translation's numbering since
+                    // `LocalInvocationIndex` was used for it).
+                    let c = match k {
+                        0 if sy * sz == 1 => idx,
+                        0 => {
+                            let kx = tr.u(sx);
+                            e(tr.b.u_mod(tr.t.u32, None, idx, kx))?
+                        }
+                        1 if sy == 1 => tr.u(0),
+                        1 => {
+                            let kx = tr.u(sx);
+                            let q = if sx == 1 { idx } else { e(tr.b.u_div(tr.t.u32, None, idx, kx))? };
+                            if sz == 1 {
+                                q
+                            } else {
+                                let ky = tr.u(sy);
+                                e(tr.b.u_mod(tr.t.u32, None, q, ky))?
+                            }
+                        }
+                        _ if sz == 1 => tr.u(0),
+                        _ => {
+                            let kxy = tr.u(sx * sy);
+                            e(tr.b.u_div(tr.t.u32, None, idx, kxy))?
+                        }
+                    };
+                    tr.set_vreg_raw(k, c)?;
+                }
+                idx
+            } else {
+                let lidx = tr.input(tr.t.u32, Some(BuiltIn::LocalInvocationIndex), None);
+                let l = e(tr.b.load(tr.t.v3u, None, lid.unwrap(), None, []))?;
+                for k in 0..=tid_cnt.min(2) {
+                    let c = e(tr.b.composite_extract(tr.t.u32, None, l, [k]))?;
+                    tr.set_vreg_raw(k, c)?;
+                }
+                e(tr.b.load(tr.t.u32, None, lidx, None, []))?
+            };
             // Batched dispatches: x within the workgroup's own command.
             let w = match (tr.batch_wg, wid) {
                 (Some((local, w0)), _) => e(tr.b.composite_insert(tr.t.v3u, None, local, w0, [0]))?,
@@ -154,7 +202,6 @@ pub fn stage_inputs(tr: &mut T) -> R<()> {
                 let v = tr.u(1 << 6);
                 tr.set_sreg(s, v)?;
             }
-            let idx = e(tr.b.load(tr.t.u32, None, lidx, None, []))?;
             tr.local_index = Some(idx);
             // (Subgroup waves: lanes numbered within the subgroup, `T::lane`.)
             if !tr.sg_waves {
@@ -3819,13 +3866,166 @@ fn swizzle(tr: &mut T, ins: &Inst) -> R<()> {
     tr.set_vreg(ins.vdst() as u32, r)
 }
 
+/// The subgroup lane (0 to 31) `ds_swizzle_b32` with the immediate `off` reads, for lane `l` (RDNA2 ISA 12.13.1, pseudocode
+/// "offset = offset1:offset0"; the swizzle works inside groups of 32 lanes, `j |= i & 0x20`, which is one Vulkan subgroup
+/// under `Spec::lane_identity`): FFT (offset >= 0xe000): `j = reverse_bits(i & 0x1f) >> count_ones(mask) | (i & mask)`;
+/// rotate (0xc000 to 0xdfff): `j = (i & mask) | ((i + rotate) & ~mask)`, offset[9:5] the rotation, negated when offset[10]
+/// is set; quad (offset[15]): lane i of each four reads lane offset[2 (i % 4) + 1 : 2 (i % 4)] of its four; else
+/// `j = (((i & 0x1f) & and_mask) | or_mask) ^ xor_mask` (and [4:0], or [9:5], xor [14:10]). The guide's rotate examples with
+/// a mask other than 0 do not follow its pseudocode (rotate left by 1, mask 1: the example gives lane 0 the value of lane 1,
+/// the pseudocode lane 0's own), so that one case is None (a named refusal), as the guide does not say which holds.
+fn swizzle_source(tr: &mut T, off: u32, l: Word) -> R<Option<Word>> {
+    let u = tr.t.u32;
+    let k = |tr: &mut T, v: u32| tr.u(v);
+    let and = |tr: &mut T, a: Word, v: u32| -> R<Word> {
+        let c = tr.u(v);
+        e(tr.b.bitwise_and(tr.t.u32, None, a, c))
+    };
+    if off >= 0xE000 {
+        let mask = off & 0x1F;
+        // reverse_bits of the 5-bit lane number
+        let mut rev = tr.u(0);
+        for bit in 0..5u32 {
+            let b = and(tr, l, 1 << bit)?;
+            let sh = 4 - 2 * bit as i32;
+            let b = if sh > 0 {
+                let c = k(tr, sh as u32);
+                e(tr.b.shift_left_logical(u, None, b, c))?
+            } else if sh < 0 {
+                let c = k(tr, (-sh) as u32);
+                e(tr.b.shift_right_logical(u, None, b, c))?
+            } else {
+                b
+            };
+            rev = e(tr.b.bitwise_or(u, None, rev, b))?;
+        }
+        let c = k(tr, mask.count_ones());
+        let rev = e(tr.b.shift_right_logical(u, None, rev, c))?;
+        let own = and(tr, l, mask)?;
+        return Ok(Some(e(tr.b.bitwise_or(u, None, rev, own))?));
+    }
+    if off >= 0xC000 {
+        let mask = off & 0x1F;
+        if mask != 0 {
+            return Ok(None);
+        }
+        let r = (off >> 5) & 0x1F;
+        let rot = if off & 0x400 != 0 { (32 - r) & 31 } else { r };
+        let c = k(tr, rot);
+        let t = e(tr.b.i_add(u, None, l, c))?;
+        return Ok(Some(and(tr, t, 31)?));
+    }
+    if off & 0x8000 != 0 {
+        let three = k(tr, 3);
+        let q = e(tr.b.bitwise_and(u, None, l, three))?;
+        let base = e(tr.b.i_sub(u, None, l, q))?;
+        let two = k(tr, 2);
+        let sh = e(tr.b.i_mul(u, None, q, two))?;
+        let c = k(tr, off & 0xFF);
+        let sel = e(tr.b.shift_right_logical(u, None, c, sh))?;
+        let sel = e(tr.b.bitwise_and(u, None, sel, three))?;
+        return Ok(Some(e(tr.b.bitwise_or(u, None, base, sel))?));
+    }
+    let (and_m, or_m, xor_m) = (off & 0x1F, (off >> 5) & 0x1F, (off >> 10) & 0x1F);
+    let s = and(tr, l, and_m)?;
+    let co = k(tr, or_m);
+    let s = e(tr.b.bitwise_or(u, None, s, co))?;
+    let cx = k(tr, xor_m);
+    Ok(Some(e(tr.b.bitwise_xor(u, None, s, cx))?))
+}
+
+/// `ds_swizzle_b32` for `Spec::lane_identity` (every offset mode the guide defines, `swizzle_source`): a read of the
+/// source lane's VGPR, 0 where that lane is not in EXEC (guide: "reading from an invalid thread results in 0x0"). One
+/// ballot, one shuffle and the lane's EXEC bit through a second shuffle, per instruction and invocation.
+fn swizzle_exact(tr: &mut T, ins: &Inst) -> R<()> {
+    tr.exchange_site(ins, "ds_swizzle_b32");
+    let off = ins.ds_offset0() | (ins.ds_offset1() << 8);
+    let v = tr.vreg(ins.ds_data0() as u32)?;
+    let l = tr.subgroup_lane()?;
+    let Some(src) = swizzle_source(tr, off, l)? else {
+        tr.warn(format!("{:#x}: ds_swizzle_b32 rotate with mask {:#x}: the guide's pseudocode and its examples disagree", ins.pc, off & 0x1F));
+        return Ok(());
+    };
+    let (r, _) = tr.lane_fetch_active(v, src)?;
+    tr.set_vreg(ins.vdst() as u32, r)
+}
+
+/// `ds_bpermute_b32` and `ds_permute_b32` for `Spec::lane_identity` (RDNA2 ISA 10.4.4 and 12.13): index = (VGPR[ADDR] +
+/// OFFSET) / 4; "only index bits [6:2] are used", so the lane is that mod 32, and in a wave64 each half is its own wave32
+/// (a subgroup here). The guide's pseudocode says `mod 64` over a wave64; its text for 10.4.4 says half-waves and 5 bits.
+/// This follows the text for every index below 128 (where both agree) and for the rest (the text defines the wrap, the
+/// pseudocode would address an absent lane). The text adds `offset0` only, the pseudocode a single OFFSET: a nonzero
+/// offset1 is a warning. Backward (`ds_bpermute_b32`): dst[i] = EXEC[src] ? src_data[src] : 0 for EXEC lanes. Forward
+/// (`ds_permute_b32`): every EXEC lane i writes lane idx(i); a lane nobody writes gets 0; with several writers the
+/// pseudocode says the highest-numbered source lane wins (the prose says "not predictable but will be the value from one of the writers", which
+/// that satisfies): the sources of lane d are those whose index equals d, found by five ballots (one per index bit) and an
+/// AND, the winner by a find-highest-bit, the value by one shuffle.
+fn permute_exact(tr: &mut T, ins: &Inst, name: &str) -> R<()> {
+    let u = tr.t.u32;
+    let bt = tr.t.bool_;
+    tr.exchange_site(ins, name);
+    if ins.ds_offset1() != 0 {
+        tr.warn(format!("{:#x}: {name} with offset1 {:#x}: the guide's text adds offset0 only", ins.pc, ins.ds_offset1()));
+        return Ok(());
+    }
+    let a = tr.vreg(ins.ds_addr() as u32)?;
+    let k = tr.u(ins.ds_offset0());
+    let a = e(tr.b.i_add(u, None, a, k))?;
+    let two = tr.u(2);
+    let idx = e(tr.b.shift_right_logical(u, None, a, two))?;
+    let k31 = tr.u(31);
+    let idx = e(tr.b.bitwise_and(u, None, idx, k31))?;
+    let v = tr.vreg(ins.ds_data0() as u32)?;
+    let vd = ins.vdst() as u32;
+    if name == "ds_bpermute_b32" {
+        let (r, _) = tr.lane_fetch_active(v, idx)?;
+        return tr.set_vreg(vd, r);
+    }
+    tr.b.capability(Capability::GroupNonUniformBallot);
+    let sg = tr.u(spirv::Scope::Subgroup as u32);
+    let act = tr.active()?;
+    let lane = tr.subgroup_lane()?;
+    let mut sources = {
+        let b = e(tr.b.group_non_uniform_ballot(tr.t.v4u, None, sg, act))?;
+        e(tr.b.composite_extract(u, None, b, [0]))?
+    };
+    for bit in 0..5u32 {
+        let kb = tr.u(bit);
+        let one = tr.u(1);
+        let ib = e(tr.b.shift_right_logical(u, None, idx, kb))?;
+        let ib = e(tr.b.bitwise_and(u, None, ib, one))?;
+        let z = tr.u(0);
+        let set = e(tr.b.i_not_equal(bt, None, ib, z))?;
+        let c = e(tr.b.logical_and(bt, None, act, set))?;
+        let b = e(tr.b.group_non_uniform_ballot(tr.t.v4u, None, sg, c))?;
+        let m = e(tr.b.composite_extract(u, None, b, [0]))?;
+        let nm = e(tr.b.not(u, None, m))?;
+        let lb = e(tr.b.shift_right_logical(u, None, lane, kb))?;
+        let lb = e(tr.b.bitwise_and(u, None, lb, one))?;
+        let mine = e(tr.b.i_not_equal(bt, None, lb, z))?;
+        let pick = e(tr.b.select(u, None, mine, m, nm))?;
+        sources = e(tr.b.bitwise_and(u, None, sources, pick))?;
+    }
+    let z = tr.u(0);
+    let any = e(tr.b.i_not_equal(bt, None, sources, z))?;
+    let msb = tr.glsl1(tr.t.i32, spirv::GlslStd450Op::FindUMsb, sources)?;
+    let msb = tr.to_u(msb)?;
+    let src = e(tr.b.select(u, None, any, msb, z))?;
+    let (x, _) = tr.lane_fetch(v, src)?;
+    let r = e(tr.b.select(u, None, any, x, z))?;
+    tr.set_vreg(vd, r)
+}
+
 pub fn ds(tr: &mut T, ins: &Inst) -> R<()> {
     let name = ins.name().unwrap_or("");
     if ins.ds_gds() {
         return gds(tr, ins, name);
     }
     if name == "ds_swizzle_b32" {
-        return swizzle(tr, ins);
+        return if tr.spec.lane_identity { swizzle_exact(tr, ins) } else { swizzle(tr, ins) };
+    }
+    if tr.spec.lane_identity && (name == "ds_bpermute_b32" || name == "ds_permute_b32") {
+        return permute_exact(tr, ins, name);
     }
     let u = tr.t.u32;
     let off16 = ins.ds_offset0() | (ins.ds_offset1() << 8);

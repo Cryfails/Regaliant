@@ -99,6 +99,21 @@ impl Device {
         bytes: &[u8],
         required_subgroup_size: Option<u32>,
     ) -> Result<vk::ShaderEXT, vk::Result> {
+        unsafe { self.create_stage_full(interface, stage, next_stage, code_type, bytes, required_subgroup_size, false) }
+    }
+
+    /// `create_stage` with `full`: every subgroup of the stage is launched full (REQUIRE_FULL_SUBGROUPS, needs a required
+    /// subgroup size and a local size in X that is a multiple of it).
+    pub(super) unsafe fn create_stage_full(
+        &self,
+        interface: &Interface<'_>,
+        stage: vk::ShaderStageFlags,
+        next_stage: vk::ShaderStageFlags,
+        code_type: vk::ShaderCodeTypeEXT,
+        bytes: &[u8],
+        required_subgroup_size: Option<u32>,
+        full: bool,
+    ) -> Result<vk::ShaderEXT, vk::Result> {
         let mut info = vk::ShaderCreateInfoEXT::default()
             .stage(stage)
             .next_stage(next_stage)
@@ -107,6 +122,9 @@ impl Device {
             .name(c"main")
             .set_layouts(interface.set_layouts)
             .push_constant_ranges(interface.push_ranges);
+        if full {
+            info = info.flags(vk::ShaderCreateFlagsEXT::REQUIRE_FULL_SUBGROUPS);
+        }
         let mut subgroup = vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo::default();
         if let Some(size) = required_subgroup_size {
             subgroup.required_subgroup_size = size;

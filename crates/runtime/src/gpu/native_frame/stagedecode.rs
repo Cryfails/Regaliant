@@ -712,6 +712,7 @@ pub(crate) fn common_spec_of(device: &DeviceFacts, stage: StageKind) -> Spec {
         outlier: None,
         clip_planes: false,
         out_semantics: Vec::new(),
+        lane_identity: false,
     }
 }
 

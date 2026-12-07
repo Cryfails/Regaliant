@@ -174,6 +174,7 @@ fn translate_one(shader_dir: &std::path::Path, addr: u64, u: &Use) -> Result<Out
         pkrtz_rtz: std::env::var("RDNA_PKRTZ_RTZ").ok().as_deref() != Some("0"),
         clip_planes: false,
         out_semantics: Vec::new(),
+        lane_identity: false,
         stage: u.stage,
         user_sgprs: users,
         user_base,

@@ -679,6 +679,12 @@ pub struct Spec {
     /// Empty: a parameter is written at the Location of its number (the registers' interface). Part of the spec's words and
     /// hash only when not empty.
     pub out_semantics: Vec<(u8, u8)>,
+    /// Compute: the guest's thread numbering is built from the subgroup built-ins, not from `LocalInvocationId` and
+    /// `LocalInvocationIndex` (see `T::lane_identity`): the guest's thread index in its group is
+    /// `SubgroupId * 32 + SubgroupLocalInvocationId`, its 3D thread ids are cut from that index, the workgroup is declared
+    /// as one row of the group's threads, and the pipeline must give 32-lane full subgroups. A group that is not a whole
+    /// number of 32-lane subgroups keeps the old numbering and any cross-lane operation in it is a warning (a refusal).
+    pub lane_identity: bool,
 }
 
 /// The guest page table of GPU-resolved chains (`Spec::gpu_loads`,
@@ -846,6 +852,9 @@ impl std::hash::Hash for Spec {
         if !self.out_semantics.is_empty() {
             0x4F53_454Du32.hash(state);
             self.out_semantics.hash(state);
+        }
+        if self.lane_identity {
+            0x4C41_4944u32.hash(state);
         }
         if let Some((t, tag)) = self.outlier {
             0x4F55_544Cu32.hash(state);
@@ -1049,6 +1058,29 @@ pub struct Output {
     /// A pixel stage translated with `Spec::bary_gs` that reads per vertex:
     /// the locations its geometry shader writes (`gs::bary_gs`).
     pub bary_gs: Option<gs::BaryIo>,
+    /// How each `v_readfirstlane_b32` was translated, by pc (see [`FirstLane`]). Filled by a fresh translation; a
+    /// translation read back from the translation cache (`trcache`) does not carry it, so it is empty there.
+    pub first_lane: Vec<(u32, FirstLane)>,
+}
+
+/// How the translation of a `v_readfirstlane_b32` reads the wave's first active lane.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FirstLane {
+    /// A wave64 compute program in a uniform block (every invocation of the group runs it together), more than 32 threads
+    /// in the group: each 32-lane subgroup finds its first active lane with a ballot and the two halves of the wave
+    /// combine their candidates through workgroup memory (`T::wave_read_first`). Written for 32-lane subgroups.
+    Exchange,
+    /// A compute group of at most 32 threads, or a wave32 program: the subgroup's first active lane.
+    OneSubgroup,
+    /// Wave-mask mode per subgroup (`Spec::sg_waves`): the subgroup's first active lane.
+    SubgroupWaves,
+    /// Outside a uniform block (or not compute): the first active lane of the invocation's own 32-lane subgroup, reported as
+    /// a warning.
+    SubgroupOnly,
+    /// The result of an append done per subgroup ([`Appends`]): its leader's value.
+    Leader,
+    /// The invocation's own value: outside a uniform block, or the result of an atomic ([`atomic_result_reads`]).
+    Own,
 }
 
 /// Dwords of user data at the start of the SGPR data buffer.
@@ -1288,6 +1320,8 @@ pub(crate) struct T<'a> {
     /// Lane reads that take the invocation's own value (see
     /// [`atomic_result_reads`]).
     pub own_lane_reads: BTreeSet<u32>,
+    /// How each `v_readfirstlane_b32` was translated (`Output::first_lane`).
+    pub first_lane: Vec<(u32, FirstLane)>,
     /// Lane-0 elections: compare pc -> source operand (0/1) holding the lane
     /// index, compared as lane 0 (see [`lane0_elections`]).
     pub elections: HashMap<u32, usize>,
@@ -1309,6 +1343,22 @@ pub(crate) struct T<'a> {
     pub wave_masks: bool,
     /// Subgroup waves (`Spec::sg_waves`).
     pub sg_waves: bool,
+    /// Lane identity by construction (`Spec::lane_identity`, compute, a group of a whole number of 32-lane subgroups, not
+    /// subgroup waves). The guest's thread index in the group, and so its lane in its wave and its thread ids, are made
+    /// from `SubgroupId` and `SubgroupLocalInvocationId` only, the workgroup is declared as one row (`LocalSize`
+    /// [threads, 1, 1]) and the runtime creates the pipeline with 32-lane full subgroups. Vulkan spec, built-in
+    /// variables: SubgroupId is the "index of the subgroup within the local workgroup", in [0, NumSubgroups-1];
+    /// SubgroupLocalInvocationId is the "index of the invocation within the subgroup", in [0, SubgroupSize-1]. Vulkan spec,
+    /// VkPipelineShaderStageCreateFlagBits, REQUIRE_FULL_SUBGROUPS: "subgroup sizes must be launched with all invocations
+    /// active", valid when the local size in X is a multiple of requiredSubgroupSize (VkPipelineShaderStageRequired
+    /// SubgroupSizeCreateInfo, here 32). So subgroup `s` holds exactly the invocations the guest numbers 32 s to 32 s +
+    /// 31, every Vulkan subgroup operation (ballot, shuffle) acts on one guest half-wave or wave32, and no relation
+    /// between LocalInvocationIndex and SubgroupLocalInvocationId is assumed.
+    pub identity: bool,
+    /// `Spec::lane_identity` with a group that is not a whole number of 32-lane subgroups: Vulkan does not say which
+    /// invocations such a group's partial subgroup holds, so any subgroup operation in the translation is a warning
+    /// (a refusal in the native store).
+    pub identity_unproven: bool,
     /// [`FORMAT_RT`] buffers: [`rt_format_entry`]'s table (a private array
     /// of 128 entries, made when the spec has such a buffer), and the
     /// instruction's V# word 3 while a typed access is translated.
@@ -1936,11 +1986,27 @@ impl<'a> T<'a> {
         e(self.b.load(self.t.u32, None, var, None, []))
     }
 
+    /// Whether the module so far uses any subgroup operation or the subgroup built-ins (capability GroupNonUniform and
+    /// its group operation families).
+    fn uses_subgroup_ops(&self) -> bool {
+        self.b.module_ref().capabilities.iter().any(|c| matches!(c.operands.first(), Some(Operand::Capability(cap)) if format!("{cap:?}").starts_with("GroupNonUniform")))
+    }
+
     /// Hardware lane index of this invocation within its wave.
     pub fn lane(&mut self) -> R<Word> {
         match self.lane_id {
             Some(l) => Ok(l),
             None => self.subgroup_lane(),
+        }
+    }
+
+    /// A lane exchange by subgroup shuffle (DPP, permlane) at `ins`. It reads the values of the other invocations of the
+    /// subgroup, which are the wave's other lanes only where every invocation executes it together (a block
+    /// [`crate::uniform`] calls uniform): in a block some invocations skipped, their lanes read 0 where the hardware reads
+    /// their registers. Reported for compute (a warning is a refusal in the native store).
+    pub fn exchange_site(&mut self, ins: &Inst, what: &str) {
+        if self.spec.stage == Stage::Compute && !self.uniformity.is_uniform(ins.pc) {
+            self.warn(format!("{:#x}: {what} in divergent code reads lanes that may not be executing it", ins.pc));
         }
     }
 
@@ -2032,6 +2098,13 @@ impl<'a> T<'a> {
     /// combines the two 32-lane halves through workgroup memory; elsewhere a
     /// wave64 read stays within the 32-lane subgroup (reported).
     pub fn wave_read_first(&mut self, ins: &Inst, v: Word) -> R<Word> {
+        // A group of one thread (`Spec::lane_identity`): its wave has the one lane, lane 0, which is this invocation whatever
+        // its EXEC bit is ("Lane# = 0 if exec is zero", guide 12.8), so the value is its own. No subgroup operation: Vulkan does not
+        // say which SubgroupLocalInvocationId a lone invocation has.
+        if self.spec.lane_identity && self.spec.stage == Stage::Compute && !self.sg_waves && self.spec.cs_local_size.iter().all(|&x| x.max(1) == 1) {
+            self.first_lane.push((ins.pc, FirstLane::OneSubgroup));
+            return Ok(v);
+        }
         let u = self.t.u32;
         let bt = self.t.bool_;
         self.b.capability(Capability::GroupNonUniformBallot);
@@ -2046,6 +2119,7 @@ impl<'a> T<'a> {
             let any = e(self.b.group_non_uniform_any(bt, None, sg, act))?;
             let lsb = e(self.b.group_non_uniform_ballot_find_lsb(u, None, sg, ballot))?;
             let first = e(self.b.select(u, None, any, lsb, z))?;
+            self.first_lane.push((ins.pc, FirstLane::SubgroupWaves));
             return Ok(self.lane_fetch(v, first)?.0);
         }
         let bits = e(self.b.composite_extract(u, None, ballot, [0]))?;
@@ -2057,12 +2131,15 @@ impl<'a> T<'a> {
         let threads: u32 = self.spec.cs_local_size.iter().map(|&x| x.max(1)).product();
         let compute = self.spec.stage == Stage::Compute;
         if !self.spec.wave64 || (compute && threads <= 32) {
+            self.first_lane.push((ins.pc, FirstLane::OneSubgroup));
             return Ok(val);
         }
         if !(compute && self.uniformity.is_uniform(ins.pc) && self.local_index.is_some()) {
             self.warn(format!("{:#x}: wave64 first-lane read within the 32-lane subgroup", ins.pc));
+            self.first_lane.push((ins.pc, FirstLane::SubgroupOnly));
             return Ok(val);
         }
+        self.first_lane.push((ins.pc, FirstLane::Exchange));
         // Each lane publishes its half's candidate and whether that half has
         // an active lane; the wave takes the lower half's unless it has none.
         self.lds_state = 0;
@@ -3031,6 +3108,7 @@ pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
         image_tables: HashMap::default(),
         table_offsets: HashMap::default(),
         // In wave-mask mode lane reads and elections are exact.
+        first_lane: Vec::new(),
         own_lane_reads: if wave_masks { BTreeSet::new() } else { atomic_result_reads(code).into_iter().filter(|pc| !sg.results.contains(pc)).collect() },
         elections: if wave_masks { HashMap::default() } else { lane0_elections(code, spec).into_iter().filter(|(pc, _)| !sg.lane0_compares.contains(pc)).collect() },
         sg,
@@ -3042,6 +3120,8 @@ pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
         in_locs: 0,
         wave_masks,
         sg_waves,
+        identity: spec.lane_identity && spec.stage == Stage::Compute && !sg_waves && spec.cs_local_size.iter().map(|&x| u64::from(x.max(1))).product::<u64>() % 32 == 0,
+        identity_unproven: spec.lane_identity && spec.stage == Stage::Compute && !sg_waves && spec.cs_local_size.iter().map(|&x| u64::from(x.max(1))).product::<u64>() % 32 != 0,
         complete: if wave_masks { crate::wavemask::complete_masks(code, spec.wave64) } else { Default::default() },
         own_bit: None,
         warnings: Vec::new(),
@@ -3618,9 +3698,16 @@ pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
         }
         Stage::Compute => {
             let l = spec.cs_local_size;
-            tr.b.execution_mode(func, ExecutionMode::LocalSize, [l[0].max(1), l[1].max(1), l[2].max(1)]);
+            let size = if tr.identity { [l.iter().map(|&x| x.max(1)).product::<u32>(), 1, 1] } else { [l[0].max(1), l[1].max(1), l[2].max(1)] };
+            tr.b.execution_mode(func, ExecutionMode::LocalSize, size);
         }
         Stage::Vertex => {}
+    }
+    if tr.identity_unproven && tr.uses_subgroup_ops() {
+        tr.warn(format!(
+            "lane identity: a group of {} threads is not a whole number of 32-lane subgroups, and Vulkan does not say which invocations its partial subgroup holds: subgroup operations here are not proven",
+            spec.cs_local_size.iter().map(|&x| u64::from(x.max(1))).product::<u64>()
+        ));
     }
     let spirv = tr.b.module().assemble();
     let param_mask = tr.out_params.keys().filter(|&&p| p < 32).fold(0u32, |m, &p| m | 1 << p);
@@ -3628,7 +3715,7 @@ pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
     // offsets come from a table): the runtime takes that from `sgpr_pc`.
     let batched = spec.batched;
     let sgpr_pc = if batched { Some(sgpr_pc_offset(spec.stage)) } else { spec.sgpr_pc };
-    Ok(Output { spirv, bindings: tr.bindings, params: tr.params, mrt_mask: tr.mrt_mask, param_mask, writes_depth: tr.out_depth.is_some(), warnings: tr.warnings, sgpr_pc, batched, masked_skips: tr.masked_skips, lockstep: tr.lockstep, wave_masks: tr.wave_masks, sg_waves: tr.sg_waves, sg_appends: tr.sg.leaders.len() as u32, known_active: tr.known_active.len() as u32, unchecked_res: tr.unchecked_res, in_mask: tr.in_locs, bary_gs: tr.bary_io })
+    Ok(Output { spirv, bindings: tr.bindings, params: tr.params, mrt_mask: tr.mrt_mask, param_mask, writes_depth: tr.out_depth.is_some(), warnings: tr.warnings, sgpr_pc, batched, masked_skips: tr.masked_skips, lockstep: tr.lockstep, wave_masks: tr.wave_masks, sg_waves: tr.sg_waves, sg_appends: tr.sg.leaders.len() as u32, known_active: tr.known_active.len() as u32, unchecked_res: tr.unchecked_res, in_mask: tr.in_locs, bary_gs: tr.bary_io, first_lane: tr.first_lane })
 }
 
 /// Wave-mask mode for the shader at `addr` (diagnosis: `DS_WAVEMASK=0`
@@ -4819,6 +4906,7 @@ impl Spec {
             pkrtz_rtz,
             clip_planes,
             out_semantics,
+            lane_identity,
         } = self;
         let flags = [
             *wave64,
@@ -4855,6 +4943,7 @@ impl Spec {
             *pt_linear,
             *pkrtz_rtz,
             *clip_planes,
+            *lane_identity,
         ];
         let mask: u64 = flags.iter().enumerate().fold(0, |m, (i, &f)| m | (f as u64) << i);
         let opt = |o: Option<String>| o.unwrap_or_else(|| "-".into());
@@ -5134,6 +5223,7 @@ impl Spec {
             pkrtz_rtz: f(32),
             clip_planes: f(33),
             out_semantics,
+            lane_identity: f(34),
         })
     }
 }
@@ -5225,6 +5315,7 @@ mod tests {
         s.pt_linear = b();
         s.outlier = Some((11, 0xabc));
         s.pkrtz_rtz = true;
+        s.lane_identity = b();
         let w = s.to_words();
         assert_eq!(Spec::from_words(&w).as_ref(), Some(&s), "{w}");
         // The defaults too, and every flag on in turn (the mask's bits stay apart).
@@ -5381,6 +5472,7 @@ mod tests {
             pkrtz_rtz: false,
             clip_planes: false,
             out_semantics: Vec::new(),
+            lane_identity: false,
         }
     }
 

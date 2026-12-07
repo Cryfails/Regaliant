@@ -994,6 +994,10 @@ struct MemReport {
     peak: std::collections::HashMap<u32, u64>,
     now: std::collections::HashMap<u32, u64>,
     failed: u64,
+    /// The pipelines' allocations: each one's pipeline, and each pipeline's live bytes
+    /// (`pipeline_mem`).
+    pipe_of: std::collections::HashMap<u64, u64>,
+    by_pipe: std::collections::HashMap<u64, u64>,
 }
 
 static MEM_REPORT: std::sync::Mutex<Option<MemReport>> = std::sync::Mutex::new(None);
@@ -1010,6 +1014,10 @@ unsafe extern "system" fn mem_report_cb(d: *const vk::DeviceMemoryReportCallback
         E::ALLOCATE | E::IMPORT => {
             let heap = d.heap_index | if d.ty == E::IMPORT { 1 << 31 } else { 0 };
             r.live.insert(d.memory_object_id, (d.object_type.as_raw(), heap, d.size));
+            if d.object_type == vk::ObjectType::PIPELINE {
+                r.pipe_of.insert(d.memory_object_id, d.object_handle);
+                *r.by_pipe.entry(d.object_handle).or_default() += d.size;
+            }
             let e = r.by.entry((d.object_type.as_raw(), heap)).or_default();
             e.0 += d.size;
             e.1 += 1;
@@ -1023,6 +1031,15 @@ unsafe extern "system" fn mem_report_cb(d: *const vk::DeviceMemoryReportCallback
         }
         E::FREE | E::UNIMPORT => {
             if let Some((t, heap, size)) = r.live.remove(&d.memory_object_id) {
+                if let Some(h) = r.pipe_of.remove(&d.memory_object_id) {
+                    let gone = r.by_pipe.get_mut(&h).is_some_and(|b| {
+                        *b = b.saturating_sub(size);
+                        *b == 0
+                    });
+                    if gone {
+                        r.by_pipe.remove(&h);
+                    }
+                }
                 if let Some(e) = r.by.get_mut(&(t, heap)) {
                     e.0 = e.0.saturating_sub(size);
                     e.1 = e.1.saturating_sub(1);
@@ -1037,6 +1054,22 @@ unsafe extern "system" fn mem_report_cb(d: *const vk::DeviceMemoryReportCallback
         E::ALLOCATION_FAILED => r.failed += 1,
         _ => {}
     }
+}
+
+/// Diagnosis: the driver's live bytes of the pipelines `handles` and how many of them hold any,
+/// and of every pipeline ((bytes, pipelines), (all bytes, all pipelines)), as its report names
+/// them (`MemReport`).
+pub fn pipeline_mem(handles: &[u64]) -> ((u64, u64), (u64, u64)) {
+    let g = MEM_REPORT.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(r) = g.as_ref() else { return ((0, 0), (0, 0)) };
+    let (mut b, mut n) = (0, 0);
+    for h in handles {
+        if let Some(x) = r.by_pipe.get(h) {
+            b += x;
+            n += 1;
+        }
+    }
+    ((b, n), (r.by_pipe.values().sum(), r.by_pipe.len() as u64))
 }
 
 /// The device-local heaps' live bytes and the highest they have been, as the driver reports them

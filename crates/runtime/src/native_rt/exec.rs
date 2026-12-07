@@ -15122,7 +15122,19 @@ impl Run {
                         for n in l.take_notes() {
                             crate::info!("native exec: {n}");
                         }
-                        crate::info!("native exec: {}", l.status());
+                        crate::info!("native exec: {}; their sets {}", l.status(), if ::native::exec::shared_sets_on() { format!("{} shared", self.ex.shared_sets()) } else { "one a pipeline".to_string() });
+                        // (The driver's pipeline memory by whose pipelines hold it: the libraries,
+                        // the draws' linked and whole pipelines, the dispatches'.)
+                        use ash::vk::Handle;
+                        let h = l.handles();
+                        let linked: Vec<u64> = self.gfx.values().flatten().filter(|g| g.shared).map(|g| g.pipeline.as_raw()).collect();
+                        let whole: Vec<u64> = self.gfx.values().flatten().filter(|g| !g.shared).map(|g| g.pipeline.as_raw()).collect();
+                        let comp: Vec<u64> = self.pipes.values().flatten().map(|p| p.pipeline.as_raw()).collect();
+                        let m = |v: &[u64]| ::native::gpu::pipeline_mem(v).0;
+                        let (vi, vs, ps, fo, lk, wh, cs) = (m(&h[0]), m(&h[1]), m(&h[2]), m(&h[3]), m(&linked), m(&whole), m(&comp));
+                        let all = ::native::gpu::pipeline_mem(&[]).1;
+                        let f = |x: (u64, u64), n: usize| format!("{:.1} MiB ({} of {n})", x.0 as f64 / (1u64 << 20) as f64, x.1);
+                        crate::info!("native exec: the pipelines' memory as the driver reports it: {:.1} MiB in {} pipelines; libraries: vertex stages {}, pixel stages {}, vertex inputs and fragment outputs {}; linked {}; whole {}; compute {}", all.0 as f64 / (1u64 << 20) as f64, all.1, f(vs, h[1].len()), f(ps, h[2].len()), f((vi.0 + fo.0, vi.1 + fo.1), h[0].len() + h[3].len()), f(lk, linked.len()), f(wh, whole.len()), f(cs, comp.len()));
                     }
                 } else if continuous() && !WINDOWS.load(Ordering::Relaxed) && (self.flips % 600 == 0 || self.last_rep.as_ref().is_none_or(|r| r.at.elapsed() >= Duration::from_secs(10))) {
                     self.report_time();

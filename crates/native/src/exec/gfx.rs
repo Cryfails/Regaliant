@@ -30,8 +30,8 @@ pub struct GfxPipe {
     pub pipeline: vk::Pipeline,
     pub layout: vk::PipelineLayout,
     set_layout: vk::DescriptorSetLayout,
-    /// Its layouts are the libraries' shared ones (`GfxLibs`), not its own.
-    shared: bool,
+    /// Its layouts are the libraries' shared ones (`GfxLibs`), not its own: linked from them.
+    pub shared: bool,
     pool: vk::DescriptorPool,
     set: vk::DescriptorSet,
     /// The translations' and the driver's time to make it, and the translations' alone.
@@ -200,6 +200,13 @@ fn span_union(a: Option<(u64, u64)>, b: Option<(u64, u64)>) -> Option<(u64, u64)
         (Some((a0, a1)), Some((b0, b1))) => Some((a0.min(b0), a1.max(b1))),
         (x, None) | (None, x) => x,
     }
+}
+
+/// `DS_NATIVE_SHARED_SETS=0`: each linked graphics pipeline with a descriptor pool and set of its
+/// own, as before 2026-12-07 (`Exec::shared_set`).
+pub fn shared_sets_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_NATIVE_SHARED_SETS").ok().as_deref() != Some("0"))
 }
 
 /// The state every graphics pipeline takes from the draw (`DynState`, set per draw).
@@ -542,6 +549,20 @@ impl GfxLibs {
         r
     }
 
+    /// Diagnosis: the libraries made so far by kind (vertex inputs, vertex stages, pixel stages,
+    /// fragment outputs), their pipelines' handles (`gpu::pipeline_mem`).
+    pub fn handles(&self) -> [Vec<u64>; 4] {
+        use ash::vk::Handle;
+        let mut v: [Vec<u64>; 4] = Default::default();
+        let m = self.libs.lock().unwrap_or_else(|e| e.into_inner());
+        for ((k, _), c) in m.iter() {
+            if let Some(Ok(p)) = c.get() {
+                v[lib_index(*k)].push(p.as_raw());
+            }
+        }
+        v
+    }
+
     /// Every library destroyed, and the layouts (the device's end).
     pub fn destroy(&self, d: &ash::Device) {
         let m = std::mem::take(&mut *self.libs.lock().unwrap_or_else(|e| e.into_inner()));
@@ -829,7 +850,10 @@ impl Exec {
                 }
             }
         }
-        let (pool, set) = match self.gpu.buffer_set(set_layout, &binds) {
+        // (A linked pipeline's set shared with every other of the same bindings: all of them take
+        // the libraries' one layout and bind the executor's few buffers, `shared_set`.)
+        let made = if shared && shared_sets_on() { self.shared_set(set_layout, &binds).map(|s| (vk::DescriptorPool::null(), s)) } else { self.gpu.buffer_set(set_layout, &binds) };
+        let (pool, set) = match made {
             Ok(x) => x,
             Err(e) => {
                 destroy(&self.gpu);
@@ -837,6 +861,28 @@ impl Exec {
             }
         };
         Ok(GfxPipe { pipeline, layout, set_layout, shared, pool, set, made_in, translated_in, marked, heavy })
+    }
+
+    /// Set 0 of a linked graphics pipeline: one for each distinct set of bindings, made at its
+    /// first use and kept as long as the executor (its pool destroyed with it). Each pipeline had
+    /// a pool and set of its own, ~5,000 a walk.
+    fn shared_set(&self, layout: vk::DescriptorSetLayout, binds: &[(u32, vk::DescriptorType, vk::Buffer, u64)]) -> Result<vk::DescriptorSet, String> {
+        use ash::vk::Handle;
+        let mut key: Vec<(u32, i32, u64, u64)> = binds.iter().map(|&(b, t, buf, n)| (b, t.as_raw(), buf.as_raw(), n)).collect();
+        key.sort_unstable();
+        let key = (layout.as_raw(), key);
+        let mut m = self.shared_sets.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(&(_, set)) = m.get(&key) {
+            return Ok(set);
+        }
+        let made = self.gpu.buffer_set(layout, binds)?;
+        m.insert(key, made);
+        Ok(made.1)
+    }
+
+    /// The linked graphics pipelines' distinct sets so far (`shared_set`).
+    pub fn shared_sets(&self) -> usize {
+        self.shared_sets.lock().map_or(0, |m| m.len())
     }
 
     /// A pipeline built by `build_gfx` and never used, destroyed.

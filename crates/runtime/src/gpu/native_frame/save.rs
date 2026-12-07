@@ -2452,6 +2452,15 @@ mod tests {
     }
 
     #[test]
+    fn the_command_processors_names_are_the_walks_queue_numbers_and_no_save_means_no_release() {
+        use crate::gpu::replay::{queue_of, wait_reached};
+        assert_eq!((queue_of("gpu-gfx"), queue_of("gpu-acb0x28"), queue_of("gpu-acb0x40")), (Some(crate::gpu::GFX), Some(0x28), Some(0x40)));
+        assert_eq!((queue_of("gpu-acb0x"), queue_of("gpu-acbz"), queue_of("other")), (None, None, None));
+        // No frame is being recorded: a command processor reaching a wait is not counted.
+        assert_eq!(wait_reached("gpu-gfx", 1, 0x1000), None);
+    }
+
+    #[test]
     fn only_a_read_made_after_the_wait_is_a_read_after_it() {
         let m = mem();
         let (mut input, index) = frame_of(&m, &[true], 0x0A0A);

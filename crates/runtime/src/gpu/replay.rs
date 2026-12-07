@@ -156,6 +156,8 @@ struct CpuAcc {
     seq: u32,
     /// How many times each (queue, packet) of the frame's submissions was reached by its command processor (`wait_reached`).
     reached: Option<std::collections::HashMap<(u32, u64), u32>>,
+    /// The time spent in takes made at wait releases (`wait_released`).
+    rel_ns: u64,
 }
 
 impl CpuAcc {
@@ -166,6 +168,7 @@ impl CpuAcc {
             ns: 0,
             seq: 0,
             reached: None,
+            rel_ns: 0,
         }
     }
 }
@@ -600,6 +603,9 @@ fn cpu_take(interval: u32, tail: bool) -> u32 {
 
 /// The most releases of waits one frame keeps a take for.
 const WAIT_REL_MAX: usize = 1024;
+/// The most time the takes at wait releases may take in one frame: the frame must end within the recorder's limit, and a wait
+/// past the budget keeps no release (the read after it stays named `read_after_cpu_wait`).
+const WAIT_REL_MAX_NS: u64 = 4_000_000_000;
 
 /// (Saved-frame tool.) A command processor reached a WAIT_REG_MEM on a label at the packet `at` while the frame is recorded:
 /// the number of times its queue reached that packet before, in this frame's submissions, or `None` (no save is taking, or the
@@ -630,16 +636,23 @@ pub fn wait_released(queue: &str, at: u64, nth: u32, label: u64, reference: u64)
         return;
     }
     let interval = g.frame.len() as u32;
-    if CPU_V.lock().takes.rel.len() >= WAIT_REL_MAX {
-        return;
+    {
+        let acc = CPU_V.lock();
+        if acc.takes.rel.len() >= WAIT_REL_MAX || acc.rel_ns >= WAIT_REL_MAX_NS {
+            return;
+        }
     }
+    let t0 = Instant::now();
     let seq = cpu_take(interval, false);
-    CPU_V.lock().takes.rel.push(super::native_frame::save::WaitRel { queue: q, at, nth, label, reference, interval, seq });
+    let mut acc = CPU_V.lock();
+    acc.rel_ns += t0.elapsed().as_nanos() as u64;
+    acc.takes.rel.push(super::native_frame::save::WaitRel { queue: q, at, nth, label, reference, interval, seq });
+    drop(acc);
     drop(g);
 }
 
 /// The queue number of a command processor's name (`gpu-gfx`, `gpu-acb0x28`).
-fn queue_of(name: &str) -> Option<u32> {
+pub(super) fn queue_of(name: &str) -> Option<u32> {
     if name == "gpu-gfx" {
         return Some(super::GFX);
     }
@@ -1597,7 +1610,7 @@ fn drive_save(mut target: Option<(std::path::PathBuf, super::native_frame::savef
             let mut g = CPU_V.lock();
             (std::mem::take(&mut g.takes), g.bytes as f64 / (1 << 20) as f64, g.ns as f64 / 1e6)
         };
-        let cpu_note = format!("{} page runs ({:.1} MiB) kept over {} takes, {} pages tail, {:.1} ms in takes", cpu.dirty.len(), cpu_mib, subs.len() + 1, cpu.tail.len(), cpu_take_ms);
+        let cpu_note = format!("{} page runs ({:.1} MiB) kept over {} takes and {} wait releases, {} pages tail, {:.1} ms in takes", cpu.dirty.len(), cpu_mib, subs.len() + 1, cpu.rel.len(), cpu.tail.len(), cpu_take_ms);
         let (mut gimg, resources) = (start.gimg, start.resources);
         let input = save::FrameInput { subs, fetched, before, unrestored, refetched_changed, regs: start.regs, start_copy: Some(start.copy), gpu_writes, gpu_before, cp_known, cpu: Some(Arc::new(cpu)) };
         let t0 = Instant::now();

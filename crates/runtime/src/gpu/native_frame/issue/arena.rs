@@ -855,8 +855,22 @@ impl Arena for GpuArena {
         Ok(())
     }
 
+    fn read_stand_in(&self, r: GuestRange, out: &mut [u8]) -> Result<(), &'static str> {
+        if out.len() as u64 != r.len {
+            return Err("arena_read_length");
+        }
+        self.space.place_read(&*self.table, r)?;
+        // Not the `written` check: the CPU view's bytes as they stand (the frame start's, the CP writes walked so far).
+        self.host.read_bytes(r.base, out);
+        Ok(())
+    }
+
     fn gpu_written(&self, r: GuestRange) -> bool {
         self.written.overlaps(r.base, r.base.saturating_add(r.len))
+    }
+
+    fn gpu_written_pieces(&self, r: GuestRange) -> Vec<(u64, u64)> {
+        self.written.pieces(r.base, r.base.saturating_add(r.len))
     }
 
     fn save_hole(&self, r: GuestRange) -> Option<&str> {

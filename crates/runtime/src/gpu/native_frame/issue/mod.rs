@@ -194,8 +194,8 @@ pub struct Session {
     done: usize,
     /// Guest ranges the last frame's recorded work wrote.
     dirty: arena::RangeSet,
-    /// The last frame had any hole.
-    incomplete: bool,
+    /// What the last frame may have written that the image store did not record (see [`seam::PrevWrites`]).
+    prev: seam::PrevWrites,
     /// `--run-all`: every command that can run does, and input data nothing proved taints it instead of refusing it.
     run_all: bool,
     /// `--dump-image` (the replay's test side): the images dumped after each frame's final submit.
@@ -208,7 +208,7 @@ impl Session {
     pub fn new(host: &Arc<FileHost>, frames: &[usize], consumers: Consumers) -> Result<Session, String> {
         let arena = GpuArena::build_run(host, frames)?;
         let rec = VkRecorder::new(arena.buffers(), arena.written.clone())?;
-        Ok(Session { parts: Some(Parts { consumers, rec, arena }), frames: frames.to_vec(), done: 0, dirty: arena::RangeSet::default(), incomplete: false, run_all: false, dump: None })
+        Ok(Session { parts: Some(Parts { consumers, rec, arena }), frames: frames.to_vec(), done: 0, dirty: arena::RangeSet::default(), prev: seam::PrevWrites::default(), run_all: false, dump: None })
     }
 
     /// `--run-all` (the replay's test side): see `taint.rs`. Set before the first frame.
@@ -234,6 +234,10 @@ impl Session {
         let first = self.done == 0;
         let Parts { mut consumers, mut rec, mut arena } = self.parts.take().ok_or("session: an earlier frame failed")?;
         let submits_before = rec.submits;
+        // `--run-all` (replay test side only): the image store makes its stand-ins (`images/standin.rs`).
+        if self.run_all {
+            consumers.images.set_run_all(true);
+        }
         let t0 = std::time::Instant::now();
         let save = host.save().clone();
         let trace_path = save.trace_path(frame);
@@ -242,7 +246,7 @@ impl Session {
         if !first {
             let changed = arena.begin_frame(frame, &self.dirty)?;
             rec.begin_frame(arena.written.clone());
-            consumers.images.begin_frame(&FrameStart { frame, changed: Arc::new(changed), prev_incomplete: self.incomplete });
+            consumers.images.begin_frame(&FrameStart { frame, changed: Arc::new(changed), prev: self.prev.clone() });
             consumers.draw.begin_frame();
             consumers.dispatch.begin_frame();
         }
@@ -282,9 +286,9 @@ impl Session {
             // Everything recorded is on the card before the arena goes.
             w.rec.submit_wait().map_err(|e| format!("final submit: {e}"))?;
         }
-        let (holes, also, draws, dispatches, submits, barriers, carry, unrun, fills, tainted_at) = {
+        let (holes, also, draws, dispatches, submits, barriers, carry, unrun, fills, tainted_at, refused_at) = {
             let w = sh.world();
-            (w.holes.0.clone(), w.holes.1.clone(), w.draws.clone(), w.dispatches.clone(), w.rec.submits, w.rec.buffer_barriers(), w.images.carry_note(), w.unrun.clone(), w.images.fill_notes(), w.tainted_at.clone())
+            (w.holes.0.clone(), w.holes.1.clone(), w.draws.clone(), w.dispatches.clone(), w.rec.submits, w.rec.buffer_barriers(), w.images.carry_note(), w.unrun.clone(), w.images.fill_notes(), w.tainted_at.clone(), w.refused_at.clone())
         };
         let ms = t0.elapsed().as_secs_f64() * 1e3;
         // The frame's work is complete on the card (the final submit waited on its fence): the replay's image dump.
@@ -301,7 +305,10 @@ impl Session {
         // What the device work wrote, and what the walk mirrored into the process's mapped copy.
         self.dirty = rec.take_dirty();
         self.dirty.union_with(&host.take_mirrored());
-        self.incomplete = !holes.is_empty();
+        // The writes the frame's refused and skipped commands may have made, for each surface's carry (`images.rs` `begin_frame`).
+        let mut ranges = unrun.ranges.clone();
+        ranges.union_with(&unrun.images);
+        self.prev = seam::PrevWrites { unknown_writer: unrun.unknown > 0, ranges: Arc::new(ranges), surfaces: Arc::new(unrun.taint.images.keys().copied().collect()) };
         self.parts = Some(Parts { consumers, rec, arena });
         self.done += 1;
         let counts = hole_counts(&holes);
@@ -328,6 +335,8 @@ impl Session {
         let _ = writeln!(txt, "# draws {}: {}; dispatches {}: {}", draws.total(), tally_text(&draws), dispatches.total(), tally_text(&dispatches));
         if self.run_all {
             let _ = writeln!(txt, "# run-all: draws ran clean {}, ran tainted {}, refused {}; dispatches ran clean {}, ran tainted {}, refused {}", draws.done, draws.tainted, draws.refused(), dispatches.done, dispatches.tainted, dispatches.refused());
+            let stood: Vec<String> = taint::stand_in_counts(&unrun.taint).iter().map(|(n, c)| format!("{n} {c}")).collect();
+            let _ = writeln!(txt, "# run-all stand-ins (commands that used each): {}", if stood.is_empty() { "none".to_string() } else { stood.join(", ") });
         }
         let why: Vec<String> = unrun.why.iter().map(|(n, c)| format!("{n} {c}")).collect();
         let _ = writeln!(txt, "# unrun: {} commands with unknown ranges ({}; the first: {}); noted buffer ranges {}, image ranges {}", unrun.unknown, why.join(", "), unrun.first.unwrap_or("-"), unrun.ranges.len(), unrun.images.len());
@@ -354,6 +363,11 @@ impl Session {
                 let _ = writeln!(txt, "taint {} {:#x} q{} #{} {}", if *dispatch { "dispatch" } else { "draw" }, at.packet, at.queue, at.seq, reasons.join("; "));
             }
             txt.push_str(&taint::tables(&unrun.taint));
+            // Every command still refused under `--run-all`, with the verdict and the hole it named.
+            let _ = writeln!(txt, "refused_commands {}", refused_at.len());
+            for (at, dispatch, verdict, hole) in &refused_at {
+                let _ = writeln!(txt, "refused {} {:#x} q{} #{} {} {}", if *dispatch { "dispatch" } else { "draw" }, at.packet, at.queue, at.seq, verdict, hole);
+            }
         }
         let areas: Vec<Area> = holes.iter().filter_map(|h| h.area).collect();
         let holes_png = display.map(|d| crate::gpu::png::encode(d.width, d.height, &offscreen::holes_picture(d.width, d.height, d.address, &areas)));

@@ -39,7 +39,7 @@
 // The lanes that use the contract land after it.
 #![allow(dead_code)]
 
-use super::super::compute::{At, ComputeStore, CsBinding, DispatchPacket, GuestRange, Verdict};
+use super::super::compute::{At, ComputeId, ComputeStore, CsBinding, DispatchPacket, DispatchSpecs, GuestRange, LaxProgram, Verdict};
 use super::super::reader::CommandCtx;
 use super::super::regs::Regs;
 use super::super::savefmt::SavedTexels;
@@ -252,6 +252,12 @@ pub trait Arena {
     /// The range's bytes as the CPU walk sees them: the frame-start contents with the CP writes walked so far.
     /// Not what shaders wrote (that is [`Recorder::read_back`]). For descriptors, program words and detile input.
     fn read(&self, r: GuestRange, out: &mut [u8]) -> Result<(), &'static str>;
+    /// `--run-all` only (a test-only stand-in, named in the taint record): [`Arena::read`] where a range device work wrote
+    /// reads as the CPU view holds it (the frame-start bytes and the CP writes walked so far) instead of being refused
+    /// (`desc_block_gpu_written`). The strict path and the live engine never call it.
+    fn read_stand_in(&self, r: GuestRange, out: &mut [u8]) -> Result<(), &'static str> {
+        self.read(r, out)
+    }
     /// The first save hole (meta.txt kind, e.g. `gpu_image_contents`, `cpu_write_during_frame`) that overlaps the
     /// range: its bytes are not the frame-start contents the game had. None: the save proves them.
     fn save_hole(&self, r: GuestRange) -> Option<&str>;
@@ -298,6 +304,11 @@ pub trait Arena {
     /// (an arena that keeps no such record).
     fn gpu_written(&self, _r: GuestRange) -> bool {
         false
+    }
+    /// The parts of `r` recorded device work wrote (each cut to `r`): what a read back of `r` into the CPU view replaces.
+    /// `--run-all` names the draws that read them. Empty by default.
+    fn gpu_written_pieces(&self, _r: GuestRange) -> Vec<(u64, u64)> {
+        Vec::new()
     }
     /// A stamp that grows with every change to what [`Arena::read`], [`Arena::save_hole`] and the other reads of this
     /// arena return, taken before a reader reads (see `arena::PageVersions`). None: this arena keeps none, and nothing is
@@ -552,6 +563,12 @@ impl<'a> UnrunBook<'a> {
         }
     }
 
+    /// `--run-all`: the command being decided used a stand-in: the hole it covers and `stand_in:<name>` are both reasons.
+    pub fn taint_stand_in(&mut self, s: super::taint::StandIn) {
+        self.taint_note(s.hole, s.addr, &[]);
+        self.taint_note(&format!("{}{}", super::taint::STAND_IN, s.name), s.addr, &[]);
+    }
+
     pub fn taint_begin(&mut self) {
         if let Some(u) = self.0.as_deref_mut() {
             u.taint.begin();
@@ -639,8 +656,21 @@ pub struct FrameStart {
     /// 64 KiB guest blocks whose bytes in this frame's list differ from the previous frame's: new, another hash, or
     /// no longer listed. A surface kept from an earlier frame whose range meets one is stale.
     pub changed: Arc<BTreeSet<u64>>,
-    /// The frame that just ended had any hole (a surface it wrote may be only partly right).
-    pub prev_incomplete: bool,
+    /// What the frame that just ended may have written without the image store's record of it (a surface it wrote may be
+    /// only partly right where one of these touched it).
+    pub prev: PrevWrites,
+}
+
+/// What the frame that ended left that the image store cannot see in its own write record: the commands that were refused
+/// or skipped (their writes are the unrun book's) and, in a `--run-all` replay, the commands that ran on unproven data.
+#[derive(Clone, Debug, Default)]
+pub struct PrevWrites {
+    /// A skipped command may have written anywhere (its written ranges are not known): no surface is known whole.
+    pub unknown_writer: bool,
+    /// Guest memory the refused or skipped commands are known to have written: buffer ranges and image memory.
+    pub ranges: Arc<super::arena::RangeSet>,
+    /// Surfaces (guest base) a refused, skipped or tainted command wrote or should have written (the replay's taint book).
+    pub surfaces: Arc<BTreeSet<u64>>,
 }
 
 /// The image operations a program applies to one image resource, by kind. All false: nothing is proven (a resource no
@@ -710,6 +740,30 @@ pub trait ImageStore {
         let _ = uses;
         self.texture(io, tsharp, write)
     }
+    /// `--run-all` (the replay's test side, set once before the first frame by `Session::set_run_all`; never set by a live
+    /// engine or a plain replay): where a strict fetch would refuse a surface for what it was made as (another format, size or
+    /// tiling), for a T# word it does not prove, or for a binding kind it does not bind, the store makes a TEST-ONLY STAND-IN
+    /// and notes it (`take_stand_ins`). Off by default: nothing here changes without it.
+    fn set_run_all(&mut self, on: bool) {
+        let _ = on;
+    }
+    /// The stand-ins made since the last call, drained: (the name `stand_in:<name>`, the address it is about) and, after each,
+    /// the hole it covers as (the hole's name, the same address). The consumer notes each as a taint reason of its command.
+    fn take_stand_ins(&mut self) -> Vec<(String, u64)> {
+        Vec::new()
+    }
+    /// `--run-all`: a texture read of a surface the same command renders into (a colour target, or the depth target it writes):
+    /// an image of the reader's own description filled from the target's plane by Vulkan copies, which the draw samples
+    /// (Vulkan forbids sampling the image being rendered to). The default refuses.
+    fn texture_copy(&mut self, io: &mut Io<'_>, tsharp: &[u32; 8], uses: ImageUses) -> Result<Surface, &'static str> {
+        let _ = (io, tsharp, uses);
+        Err("image_unresolved")
+    }
+    /// `--run-all`: the sampler of a compare binding (a depth-compare sample), from the S# words. The default refuses.
+    fn sampler_compare_stand_in(&mut self, ssharp: &[u32; 4]) -> Result<vk::Sampler, &'static str> {
+        let _ = ssharp;
+        Err("sampler_unresolved")
+    }
     /// Colour target `slot` (0 to 7) from the CB registers.
     fn color_target(&mut self, io: &mut Io<'_>, regs: &Regs, slot: u32) -> Result<Surface, &'static str>;
     /// The depth (and stencil) target from the DB registers.
@@ -720,6 +774,18 @@ pub trait ImageStore {
     fn sampler_used(&mut self, ssharp: &[u32; 4], uses: crate::gpu::native_pass::rres_sampler::SampleUses) -> Result<vk::Sampler, &'static str> {
         let _ = uses;
         self.sampler(ssharp)
+    }
+    /// A sampler for a draw that proved how every instruction uses it, with depth comparison on when `compare` (the S#
+    /// DEPTH_COMPARE_FUNC becomes the Vulkan compare op). A store that has no compare sampler refuses by name.
+    fn sampler_compare(&mut self, ssharp: &[u32; 4], compare: bool, uses: crate::gpu::native_pass::rres_sampler::SampleUses) -> Result<vk::Sampler, &'static str> {
+        if compare {
+            return Err("compare_sampler_unsupported");
+        }
+        self.sampler_used(ssharp, uses)
+    }
+    /// Whether this optimal-tiling view format supports depth comparison on the device.
+    fn depth_compare_format(&mut self, _format: vk::Format) -> bool {
+        false
     }
     /// The surface at `base` if a command of this frame wrote it (the final copy reads the display buffer here).
     /// Only work that was actually recorded counts (see [`ImageStore::mark_written`]).
@@ -746,6 +812,8 @@ pub trait ImageStore {
     fn memory_written(&mut self, r: GuestRange) {
         let _ = r;
     }
+    /// A command with no bounded write set can invalidate any pending fill.
+    fn memory_write_unknown(&mut self) {}
     /// A recorded dispatch is proven to have stored `byte` in every byte of the guest range `r`
     /// (`native_frame/fillproof.rs`). A surface this frame has used whose whole extent lies in `r` is cleared to what
     /// the byte means in its format and counts as written; a surface made later in the frame from memory still so
@@ -813,6 +881,10 @@ pub trait ImageStore {
     fn survey_sampler(&self, ssharp: &[u32; 4], uses: crate::gpu::native_pass::rres_sampler::SampleUses) -> Option<&'static str> {
         let _ = (ssharp, uses);
         None
+    }
+    /// [`ImageStore::survey_sampler`] for the depth-compare variant when `compare`.
+    fn survey_sampler_compare(&self, ssharp: &[u32; 4], compare: bool, uses: crate::gpu::native_pass::rres_sampler::SampleUses) -> Option<&'static str> {
+        if compare { Some("compare_sampler_unsupported") } else { self.survey_sampler(ssharp, uses) }
     }
     /// [`ImageStore::unproven_contents`] with whether the first unproven level is so because a writer of it was refused or
     /// skipped (a cascade: it goes away when that command runs) and not because of the save. Report only.
@@ -899,8 +971,13 @@ pub struct GraphicsProgram {
     pub watchdogs: Vec<(GfxStage, u32)>,
     /// Each stage's storage images: (stage, plan resource index, descriptor binding).
     pub storage_images: Vec<(GfxStage, u32, u32)>,
+    /// Each stage's depth comparison samplers: (stage, plan resource index, descriptor binding).
+    pub compare_samplers: Vec<(GfxStage, u32, u32)>,
     /// The pixel stage was built with the early depth and stencil tests (the game's own DEPTH_BEFORE_SHADER bit).
     pub ps_early_tests: bool,
+    /// The set layout is a push layout (its descriptors fit the least `maxPushDescriptors`): the draw pushes them. Else
+    /// an ordinary set is allocated for the draw and bound.
+    pub push: bool,
     /// The class of each colour slot the pixel stage exports (None: not exported), as the store built it. The draw
     /// refuses a target of another class (`mrt_class_mismatch`).
     pub mrt: MrtClasses,
@@ -921,6 +998,12 @@ pub trait ShaderStore: ComputeStore {
     /// store has no program for it: a miss then names what is missing instead of `store_miss`. None: not known.
     fn compute_refusal(&self, packet: u64) -> Option<&'static str> {
         let _ = packet;
+        None
+    }
+    /// The lax store's program for `id` (`--run-all` only: the caller asks after `compute`/`compute_for` refused it, and only
+    /// when the replay runs every command), with its slots and the forms it was taken in. None: no lax store, or no program.
+    fn lax_compute(&self, id: &ComputeId, specs: Option<&DispatchSpecs>) -> Option<LaxProgram> {
+        let _ = (id, specs);
         None
     }
 }
@@ -964,6 +1047,12 @@ pub trait DrawConsumer {
     /// Called once after the last command and the final copy, before the final submit: what the draws left on the
     /// device that only the CPU can name (a hole per finding). Nothing by default.
     fn frame_end(&mut self, _cx: &mut Ctx<'_>) {}
+    /// `--run-all` only: ranges the draw just refused for asks to have read back into the CPU view (what recorded device
+    /// work wrote there), as [`DispatchConsumer::take_wants`]. The walk reads them and calls `draw` again for the same
+    /// command. Nothing by default (and always nothing without `--run-all`).
+    fn take_wants(&mut self) -> Vec<GuestRange> {
+        Vec::new()
+    }
 }
 
 /// Lane G: called by the walk at each dispatch, as `compute::DispatchSink` (`program`: the registered content

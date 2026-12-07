@@ -55,6 +55,12 @@ pub trait GuestMem: Send + Sync {
     fn mapped(&self, a: u64, len: u64) -> bool;
     /// Reads `out.len()` bytes at `a` (the caller checked `mapped`).
     fn read(&self, a: u64, out: &mut [u8]);
+    /// Reads `out.len()` bytes at `a` only if every byte can be read without ever waiting on another thread (a page the host
+    /// holds is not read); false, and `out` unspecified, otherwise. For memory the tool copies that no command named.
+    fn read_unheld(&self, a: u64, out: &mut [u8]) -> bool {
+        self.read(a, out);
+        true
+    }
     /// The end of the run of adjacent accessible mappings holding `a`.
     fn span_end(&self, a: u64) -> Option<u64>;
     /// The end of the mapping holding `a`: the cap for pointers no descriptor sizes.
@@ -72,6 +78,9 @@ impl GuestMem for LiveMem {
     }
     fn read(&self, a: u64, out: &mut [u8]) {
         unsafe { std::ptr::copy_nonoverlapping(a as *const u8, out.as_mut_ptr(), out.len()) }
+    }
+    fn read_unheld(&self, a: u64, out: &mut [u8]) -> bool {
+        crate::gpu::replay::read_whole_unheld(a, out)
     }
     fn span_end(&self, a: u64) -> Option<u64> {
         crate::mem::readable_span(a).map(|(_, e)| e)
@@ -173,6 +182,63 @@ pub fn copy_blocks(cand: &BTreeMap<u64, u32>, mem: &dyn GuestMem, cap: u64, stal
     c
 }
 
+/// What `fill_blocks` did.
+#[derive(Default, Debug, PartialEq, Eq)]
+pub struct FillStats {
+    /// Blocks added to the copy, and their bytes.
+    pub added: u64,
+    pub bytes: u64,
+    /// Blocks left out because the guest cannot be read there now (a page the host holds, an unreadable page).
+    pub skipped: u64,
+    /// The copy reached its cap: the blocks after the one that did not fit are not in it.
+    pub capped: bool,
+}
+
+/// Adds to `copy` every block of `runs` (sorted, disjoint [start, end) guest ranges: the memory the CPU's writes are
+/// watched in) that it does not hold, up to `cap` bytes in all. A saved frame reads memory no earlier frame touched, and
+/// the CPU may write a page of it after the read: the page's bytes at the hold are then the only source of what the read
+/// saw, and a block that is not in the copy names the page `cpu_start_not_saved`. Copying every block of the watched memory
+/// covers every page the CPU can be seen to write, whatever the frame reads. A block is left out where a page of it is
+/// held by the host or cannot be read (the blocks the frame touches there stay named by the analysis), and from the first
+/// block that does not fit the cap. A block starts at a 64 KiB multiple inside its run and is as long as `span_end` says
+/// (at most `BLOCK`), the length the analysis uses.
+pub fn fill_blocks(copy: &mut StartCopy, runs: &[(u64, u64)], mem: &dyn GuestMem, cap: u64, stale: &dyn Fn(u64, u64) -> bool) -> FillStats {
+    let mut st = FillStats::default();
+    let mut total: u64 = copy.blocks.values().map(|b| b.len() as u64).sum();
+    for &(s, e) in runs {
+        let mut key = s.div_ceil(BLOCK) * BLOCK;
+        while key < e {
+            let at = key;
+            key += BLOCK;
+            if copy.blocks.contains_key(&at) || !mem.mapped(at, 1) {
+                continue;
+            }
+            let len = (mem.span_end(at).unwrap_or(at + 1) - at).min(BLOCK);
+            if total + len > cap {
+                st.capped = true;
+                return st;
+            }
+            if !mem.mapped(at, len) {
+                st.skipped += 1;
+                continue;
+            }
+            let mut v = vec![0u8; len as usize];
+            if !mem.read_unheld(at, &mut v) {
+                st.skipped += 1;
+                continue;
+            }
+            total += len;
+            st.added += 1;
+            st.bytes += len;
+            if stale(at, len) {
+                copy.home_stale.insert(at);
+            }
+            copy.blocks.insert(at, v);
+        }
+    }
+    st
+}
+
 /// Sorts and merges ranges [start, end).
 fn merged(mut r: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
     r.retain(|x| x.1 > x.0);
@@ -185,6 +251,31 @@ fn merged(mut r: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
         }
     }
     out
+}
+
+/// Lays the guest bytes kept at the GPU's first write over them (`FrameInput::gpu_before`) into `before`, except over the
+/// pages the CPU wrote in the frame. Returns the merged ranges laid: the bytes the save knows the start of.
+fn lay_gpu_before(before: &mut ByteOverlay, kept: &[(u64, Vec<u8>)], cpu: Option<&CpuIndex>) -> Vec<(u64, u64)> {
+    let mut laid: Vec<(u64, u64)> = Vec::new();
+    for (a, bytes) in kept {
+        let end = a + bytes.len() as u64;
+        // The parts of [a, end) that lie on no page the CPU wrote.
+        let mut at = *a;
+        while at < end {
+            let page = at & !(PAGE - 1);
+            let next = (page + PAGE).min(end);
+            let cpu_wrote = cpu.is_some_and(|c| c.pages.binary_search_by_key(&page, |p| p.0).is_ok());
+            if !cpu_wrote {
+                before.write(at, &bytes[(at - a) as usize..(next - a) as usize]);
+                match laid.last_mut() {
+                    Some(l) if l.1 == at => l.1 = next,
+                    _ => laid.push((at, next)),
+                }
+            }
+            at = next;
+        }
+    }
+    merged(laid)
 }
 
 /// What the CPU wrote while a frame was recorded (`replay`), by interval: interval `i` is the time between take `i - 1` and
@@ -201,6 +292,10 @@ pub struct CpuTakes {
     /// Takes that failed: their intervals (what the CPU wrote then is unknown).
     pub failed: Vec<u32>,
 }
+
+/// Set in the submission number of a read that the walk made after a wait of its queue that could not pass (the CPU or a
+/// shader releases the label): the read happened after that release, so the CPU's writes up to then may be what it saw.
+const POST_WAIT: u32 = 1 << 31;
 
 /// Where a run is not kept.
 const NO_RUN: u32 = u32::MAX;
@@ -422,9 +517,9 @@ struct Inner {
     eops: u64,
     /// The guest ranges read (merged while adjacent in one submission) and the submission that read them.
     reads: Vec<(u64, u64, u32)>,
-    /// Per queue, the first submission where a wait could not pass (it waits on something the walk cannot answer: a
-    /// label the CPU or a shader writes).
-    wait_from: HashMap<u32, u32>,
+    /// The queues where a wait could not pass (it waits on something the walk cannot answer: a label the CPU or a shader
+    /// writes): what a queue reads after such a wait is read after the CPU released it (`POST_WAIT`).
+    waited: HashSet<u32>,
 }
 
 impl Inner {
@@ -481,6 +576,11 @@ impl RecHost {
         }
     }
 
+    /// Whether a wait of `queue` could not pass so far in the walk.
+    fn queue_waited(&self, queue: u32) -> bool {
+        self.inner.lock().waited.contains(&queue)
+    }
+
     /// Submission `sub` of `queue` runs next: its reads see the CPU's writes as of its queueing.
     fn begin_submission(&self, sub: u32, queue: u32) {
         self.cur_sub.store(sub, std::sync::atomic::Ordering::Relaxed);
@@ -501,7 +601,8 @@ impl RecHost {
         let covered = g.overlay.apply(a, out);
         if covered < out.len() {
             g.touch(a, len);
-            g.note_read(a, len, sub);
+            let post = if g.waited.contains(&self.cur_queue.load(std::sync::atomic::Ordering::Relaxed)) { POST_WAIT } else { 0 };
+            g.note_read(a, len, sub | post);
         }
     }
 
@@ -589,8 +690,8 @@ impl Host for RecHost {
     fn pause(&self, _spins: u32) {}
     fn wait_budget(&self) -> Duration {
         // (Asked only where a wait did not pass: the walk has zero budget.)
-        let (sub, queue) = (self.cur_sub.load(std::sync::atomic::Ordering::Relaxed), self.cur_queue.load(std::sync::atomic::Ordering::Relaxed));
-        self.inner.lock().wait_from.entry(queue).or_insert(sub);
+        let queue = self.cur_queue.load(std::sync::atomic::Ordering::Relaxed);
+        self.inner.lock().waited.insert(queue);
         Duration::ZERO
     }
 }
@@ -706,6 +807,9 @@ pub struct Collector {
     mem: Arc<dyn GuestMem>,
     /// Whether GPU work wrote an image at a base (its guest bytes are not its contents).
     gpu_image: Arc<dyn Fn(u64) -> bool + Send + Sync>,
+    /// The walk's host and the queue this collector sees: what a command reads after a wait of its queue that could not
+    /// pass is marked `POST_WAIT`.
+    waits: Option<(Arc<RecHost>, u32)>,
 }
 
 fn addr64(lo: u32, hi: u32) -> u64 {
@@ -714,7 +818,13 @@ fn addr64(lo: u32, hi: u32) -> u64 {
 
 impl Collector {
     pub fn new(touch: Arc<Mutex<Touch>>, mem: Arc<dyn GuestMem>, gpu_image: Arc<dyn Fn(u64) -> bool + Send + Sync>) -> Collector {
-        Collector { touch, mem, gpu_image }
+        Collector { touch, mem, gpu_image, waits: None }
+    }
+
+    /// This collector sees `queue`'s commands, walked on `host`.
+    pub fn waiting_on(mut self, host: Arc<RecHost>, queue: u32) -> Collector {
+        self.waits = Some((host, queue));
+        self
     }
 
     fn code(&self, t: &mut Touch, addr: u64) {
@@ -914,6 +1024,8 @@ impl CommandHook for Collector {
     fn command(&mut self, c: &CommandCtx) {
         let touch = self.touch.clone();
         let mut t = touch.lock();
+        let post = self.waits.as_ref().is_some_and(|(h, q)| h.queue_waited(*q));
+        t.cur_sub = (t.cur_sub & !POST_WAIT) | if post { POST_WAIT } else { 0 };
         match c.opcode {
             op::DISPATCH_DIRECT | op::DISPATCH_INDIRECT => self.dispatch(&mut t, c),
             _ => self.draw(&mut t, c),
@@ -945,6 +1057,15 @@ pub struct FrameInput {
     pub start_copy: Option<Arc<StartCopy>>,
     /// What GPU work declared it wrote into guest memory during the frame: (address, bytes).
     pub gpu_writes: Vec<(u64, u64)>,
+    /// The guest bytes at the moment GPU work first declared a write over them, for the parts of the frame's GPU writes
+    /// that lie outside the hold's copy (`replay::note_gpu_before`): (address, bytes). Guest memory holds the frame's start
+    /// there until a write-back (the GPU's results reach it later), so these are the contents before. Kept only where
+    /// nothing else changed the bytes first: the CPU's writes (a page the CPU wrote in the frame, which the CPU layer
+    /// answers for) and the CP's own writes (`cp_known`, `before`) leave the block named.
+    pub gpu_before: Vec<(u64, Vec<u8>)>,
+    /// Merged ranges whose first write in the frame was a CP write the `before` list keeps the contents before of: the start
+    /// is `before`'s there, whatever GPU work wrote over them after (`replay::Before::Cp`).
+    pub cp_known: Vec<(u64, u64)>,
     /// What the CPU wrote while the frame was recorded, by interval (None: not recorded, tests only: live bytes stand).
     pub cpu: Option<Arc<CpuTakes>>,
 }
@@ -998,10 +1119,17 @@ fn queue_name(id: u32) -> String {
 /// The dry run over one frame's commands (see the module documentation).
 pub fn analyse(input: &FrameInput, mem: Arc<dyn GuestMem>, gpu_image: Arc<dyn Fn(u64) -> bool + Send + Sync>, display: DisplayFn) -> Analysis {
     let mut before = ByteOverlay::default();
+    let cpu = input.cpu.clone().map(CpuIndex::build);
     // The earlier first-written lands last: its contents stand where targets overlap.
     for (a, bytes) in input.before.iter().rev() {
         before.write(*a, bytes);
     }
+    // The guest bytes at the first GPU write over them, over the CP's list: a CP write noted after a GPU write of the same
+    // bytes read them as the GPU left them, the first note read the frame's start. (Not over a page the CPU wrote in the
+    // frame: the CPU layer says what that page is saved as, and these bytes were taken at some point inside the frame.)
+    let mut known = lay_gpu_before(&mut before, &input.gpu_before, cpu.as_ref());
+    known.extend(input.cp_known.iter().copied());
+    let known = merged(known);
     let mut fetched = ByteOverlay::default();
     let mut fetched_ranges = Vec::new();
     // The command words as the CP fetched them stand over everything.
@@ -1021,7 +1149,6 @@ pub fn analyse(input: &FrameInput, mem: Arc<dyn GuestMem>, gpu_image: Arc<dyn Fn
             .chain(gpu_ranges.iter().copied())
             .collect(),
     );
-    let cpu = input.cpu.clone().map(CpuIndex::build);
     let start = Arc::new(StartView { before, snap: input.start_copy.clone(), effects, fetched, fetched_ranges: merged(fetched_ranges), cpu, sel: Default::default() });
     let host = Arc::new(RecHost::new(mem.clone(), start.clone(), display));
     let book = Arc::new(LabelBook::default());
@@ -1037,7 +1164,7 @@ pub fn analyse(input: &FrameInput, mem: Arc<dyn GuestMem>, gpu_image: Arc<dyn Fn
                 let mut r = Reader::new(&queue_name(*queue), *queue, *queue != crate::gpu::GFX, host.clone(), book.clone());
                 r.trace = Some(trace.clone());
                 r.sink = Some(Arc::new(NullSink));
-                r.hook = Some(Box::new(Collector::new(touch.clone(), mem.clone(), gpu_image.clone())));
+                r.hook = Some(Box::new(Collector::new(touch.clone(), mem.clone(), gpu_image.clone()).waiting_on(host.clone(), *queue)));
                 // (A queue with no entry was created during the frame: the old core started it at zero too.)
                 if let Some((_, seed)) = input.regs.iter().find(|(q, _)| q == queue) {
                     r.seed(seed);
@@ -1058,9 +1185,9 @@ pub fn analyse(input: &FrameInput, mem: Arc<dyn GuestMem>, gpu_image: Arc<dyn Fn
     let end_regs: Vec<(u32, RegSeed)> = readers.iter().map(|r| (r.queue, r.state())).collect();
     drop(readers);
 
-    let (cp_blocks, mut holes, display, rec_reads, wait_from) = {
+    let (cp_blocks, mut holes, display, rec_reads) = {
         let mut g = host.inner.lock();
-        (g.touched.clone(), g.holes.clone(), g.flips.last().copied(), std::mem::take(&mut g.reads), std::mem::take(&mut g.wait_from))
+        (g.touched.clone(), g.holes.clone(), g.flips.last().copied(), std::mem::take(&mut g.reads))
     };
     let mut t = std::mem::take(&mut *touch.lock());
     holes.extend(std::mem::take(&mut t.holes));
@@ -1068,7 +1195,7 @@ pub fn analyse(input: &FrameInput, mem: Arc<dyn GuestMem>, gpu_image: Arc<dyn Fn
     let mut cpuv = Vec::new();
     if let Some(ci) = &start.cpu {
         let reads: Vec<(u64, u64, u32)> = rec_reads.iter().copied().chain(t.ranges.iter().zip(&t.range_subs).map(|(r, &sub)| (r.0, r.1, sub))).collect();
-        let (sel, named) = resolve_cpu(ci, &start, &*mem, &reads, &input.subs, &wait_from);
+        let (sel, named) = resolve_cpu(ci, &start, &*mem, &reads);
         let _ = start.sel.set(sel);
         holes.extend(named);
         holes.extend(ci.takes.failed.iter().map(|&i| ("cpu_take_failed".to_string(), i as u64)));
@@ -1116,9 +1243,16 @@ pub fn analyse(input: &FrameInput, mem: Arc<dyn GuestMem>, gpu_image: Arc<dyn Fn
                 }
             }
             None => {
-                let at = gpu_ranges.partition_point(|r| r.1 <= addr);
-                if gpu_ranges.get(at).is_some_and(|r| r.0 < addr + len as u64) {
-                    holes.push(("gpu_write_not_undone".to_string(), addr));
+                // A block outside the copy: the live bytes, so the GPU's writes in it are undone only where the bytes before
+                // were kept (`lay_gpu_before`, `FrameInput::cp_known`). A GPU range with a byte not known names the block.
+                let end = addr + len as u64;
+                let mut at = gpu_ranges.partition_point(|r| r.1 <= addr);
+                while let Some(r) = gpu_ranges.get(at).filter(|r| r.0 < end) {
+                    if !covered_by(&known, r.0.max(addr), r.1.min(end)) {
+                        holes.push(("gpu_write_not_undone".to_string(), addr));
+                        break;
+                    }
+                    at += 1;
                 }
             }
         }
@@ -1128,16 +1262,22 @@ pub fn analyse(input: &FrameInput, mem: Arc<dyn GuestMem>, gpu_image: Arc<dyn Fn
 }
 
 /// What each page the CPU wrote is saved as: the content its first read saw (`CpuIndex`), and the holes that remain.
-/// `reads`: the guest ranges read and the submission that read each. `waits`: per queue, the first submission with a wait
-/// that did not pass.
-fn resolve_cpu(ci: &CpuIndex, start: &StartView, mem: &dyn GuestMem, reads: &[(u64, u64, u32)], subs: &[(u32, Vec<(u64, u32)>)], waits: &HashMap<u32, u32>) -> (Vec<Sel>, Vec<(String, u64)>) {
+/// `reads`: the guest ranges read and the submission that read each (`POST_WAIT` set: read after a wait of its queue that
+/// could not pass).
+fn resolve_cpu(ci: &CpuIndex, start: &StartView, mem: &dyn GuestMem, reads: &[(u64, u64, u32)]) -> (Vec<Sel>, Vec<(String, u64)>) {
     let mut by_page: Vec<Vec<u32>> = vec![Vec::new(); ci.pages.len()];
-    for &(s, e, sub) in reads {
+    // The submissions that read each page after such a wait.
+    let mut post_page: Vec<Vec<u32>> = vec![Vec::new(); ci.pages.len()];
+    for &(s, e, tag) in reads {
+        let sub = tag & !POST_WAIT;
         let mut i = ci.pages.partition_point(|p| p.0 + PAGE <= s);
         while let Some(&(page, ..)) = ci.pages.get(i).filter(|p| p.0 < e) {
             let v = &mut by_page[i];
             if v.last() != Some(&sub) {
                 v.push(sub);
+            }
+            if tag & POST_WAIT != 0 {
+                post_page[i].push(sub);
             }
             i += 1;
         }
@@ -1183,7 +1323,9 @@ fn resolve_cpu(ci: &CpuIndex, start: &StartView, mem: &dyn GuestMem, reads: &[(u
                 }
             }
         }
-        if subs_read.iter().any(|&r| subs.get(r as usize).and_then(|s| waits.get(&s.0)).is_some_and(|&w| w <= r) && ci.written_after(i, r)) {
+        // A read after a wait the CPU releases may see what the CPU wrote up to the release, later than the submission's
+        // queueing: a page written after the read's submission is not proven to be the version the read saw.
+        if post_page[i].iter().any(|&r| ci.written_after(i, r)) {
             holes.push(("read_after_cpu_wait".to_string(), page));
         }
     }
@@ -1432,11 +1574,13 @@ mod tests {
     struct FakeMem {
         pages: Mutex<HashMap<u64, Vec<u8>>>,
         runs: Vec<(u64, u64)>,
+        /// Pages (4 KiB) a `read_unheld` refuses.
+        held: Mutex<Vec<u64>>,
     }
 
     impl FakeMem {
         fn new(runs: &[(u64, u64)]) -> Arc<FakeMem> {
-            Arc::new(FakeMem { pages: Mutex::new(HashMap::new()), runs: runs.to_vec() })
+            Arc::new(FakeMem { pages: Mutex::new(HashMap::new()), runs: runs.to_vec(), held: Mutex::new(Vec::new()) })
         }
         fn put(&self, a: u64, bytes: &[u8]) {
             let mut g = self.pages.lock();
@@ -1465,6 +1609,14 @@ mod tests {
             for (i, o) in out.iter_mut().enumerate() {
                 *o = g.get(&((a + i as u64) / 4096)).map_or(0, |p| p[((a + i as u64) % 4096) as usize]);
             }
+        }
+        fn read_unheld(&self, a: u64, out: &mut [u8]) -> bool {
+            let held = self.held.lock().clone();
+            if (a / 4096..=(a + out.len() as u64 - 1) / 4096).any(|p| held.contains(&(p * 4096))) {
+                return false;
+            }
+            self.read(a, out);
+            true
         }
         fn span_end(&self, a: u64) -> Option<u64> {
             self.run(a).map(|r| r.1)
@@ -1729,6 +1881,12 @@ mod tests {
         input.gpu_writes.clear();
         let c2 = analyse(&input, m.clone(), no_gpu_image(), no_display());
         assert!(c2.holes.is_empty(), "a block outside the copy that nothing wrote is the live bytes: {:?}", c2.holes);
+        // A CP write kept in `before` with no GPU range (the save does not take the CP's own writes as the GPU's): the block it
+        // sits in stays unnamed, though outside the copy.
+        input.before = vec![(args, 0x1u32.to_le_bytes().to_vec())];
+        let c3 = analyse(&input, m.clone(), no_gpu_image(), no_display());
+        assert!(!c3.holes.iter().any(|h| h.0 == "gpu_write_not_undone"), "{:?}", c3.holes);
+        input.before.clear();
         // (4) The copy says a home held GPU results at the hold: named.
         let mut homed = StartCopy::default();
         for (a, v) in &snap.blocks {
@@ -1837,6 +1995,62 @@ mod tests {
         input.start_copy = None;
         let d = analyse(&input, m.clone(), no_gpu_image(), no_display());
         assert_eq!(cpu_holes(&d), vec![("cpu_start_not_saved".to_string(), page)]);
+    }
+
+    /// A page a frame reads in a block no earlier frame touched, and the CPU writes after the read: the copy of the earlier
+    /// frames' blocks lacks it (`cpu_start_not_saved`); the copy of every block of the watched memory has its start bytes.
+    #[test]
+    fn a_page_in_a_block_no_earlier_frame_touched_is_saved_from_the_copy_of_all_the_watched_memory() {
+        let m = mem();
+        let (mut input, index) = frame_of(&m, &[false, true, false], 0x0B0B);
+        let page = index & !4095;
+        input.cpu = Some(Arc::new(CpuTakes { dirty: vec![(2, page, page_with(0x2222_2222))], ..Default::default() }));
+        let runs = [(BASE, BASE + 0x50_0000)];
+        let stale = |_: u64, _: u64| false;
+        // The earlier frames touched nothing here: the copy of their blocks is empty, and the page is named.
+        let mut early = copy_blocks(&BTreeMap::new(), &*m, u64::MAX, &stale);
+        assert!(early.blocks.is_empty());
+        input.start_copy = Some(Arc::new(StartCopy::default()));
+        let before = analyse(&input, m.clone(), no_gpu_image(), no_display());
+        assert_eq!(cpu_holes(&before), vec![("cpu_start_not_saved".to_string(), page)], "{:?}", before.holes);
+        // Every block of the watched runs is copied at the hold, then the CPU writes the page.
+        let st = fill_blocks(&mut early, &runs, &*m, u64::MAX, &stale);
+        assert_eq!((st.added, st.skipped, st.capped), (0x50_0000 / BLOCK, 0, false), "{st:?}");
+        m.put_words(index, &[0x2222_2222]);
+        input.start_copy = Some(Arc::new(early));
+        let after = analyse(&input, m.clone(), no_gpu_image(), no_display());
+        assert!(cpu_holes(&after).is_empty(), "{:?}", after.holes);
+        assert_eq!(saved_word(&after, &m, "fillcopy", index), 0x0B0B, "the word at the hold, not the CPU's later write");
+    }
+
+    #[test]
+    fn the_fill_keeps_what_the_copy_has_skips_held_and_unmapped_blocks_and_stops_at_its_cap() {
+        let m = FakeMem::new(&[(BASE, BASE + 3 * BLOCK), (BASE + 5 * BLOCK, BASE + 6 * BLOCK + 0x1000)]);
+        m.put_words(BASE, &[1]);
+        m.put_words(BASE + BLOCK, &[2]);
+        m.put_words(BASE + 2 * BLOCK, &[3]);
+        let none = |_: u64, _: u64| false;
+        // A block the copy holds is kept as it is; a held block is left out and counted; the unmapped gap holds none.
+        let mut c = StartCopy::default();
+        c.blocks.insert(BASE, vec![9u8; BLOCK as usize]);
+        c.home_stale.insert(BASE);
+        m.held.lock().push(BASE + BLOCK + 0x3000);
+        let runs = [(BASE, BASE + 3 * BLOCK), (BASE + 5 * BLOCK, BASE + 6 * BLOCK + 0x1000)];
+        let st = fill_blocks(&mut c, &runs, &*m, u64::MAX, &|a, _| a == BASE + 2 * BLOCK);
+        assert_eq!((st.added, st.skipped, st.capped), (3, 1, false), "{st:?}");
+        let mut keys: Vec<u64> = c.blocks.keys().copied().collect();
+        keys.sort_unstable();
+        assert_eq!(keys, vec![BASE, BASE + 2 * BLOCK, BASE + 5 * BLOCK, BASE + 6 * BLOCK], "the held block is not in it");
+        assert_eq!(c.blocks[&(BASE + 6 * BLOCK)].len(), 0x1000, "the last block is as long as its run");
+        assert_eq!(c.blocks[&BASE][0], 9, "an earlier frame's block is not copied again");
+        assert_eq!(c.blocks[&(BASE + 2 * BLOCK)][..4], 3u32.to_le_bytes());
+        assert_eq!(c.blocks[&(BASE + 5 * BLOCK)].len(), BLOCK as usize);
+        assert!(c.home_stale.contains(&(BASE + 2 * BLOCK)) && c.home_stale.contains(&BASE), "the stale mark is made per block copied");
+        // The cap: the blocks after the first that does not fit are not copied, and it says so.
+        let mut d = StartCopy::default();
+        m.held.lock().clear();
+        let st = fill_blocks(&mut d, &runs, &*m, 2 * BLOCK, &none);
+        assert_eq!((st.added, st.capped), (2, true), "{st:?}");
     }
 
     #[test]
@@ -1957,6 +2171,36 @@ mod tests {
         m.put_words(BASE + 0x800, &pkt(op::NOP, &[0]));
         let b = analyse(&input, m.clone(), no_gpu_image(), no_display());
         assert!(cpu_holes(&b).is_empty(), "{:?}", b.holes);
+    }
+
+    #[test]
+    fn only_a_read_made_after_the_wait_is_a_read_after_it() {
+        let m = mem();
+        let (mut input, index) = frame_of(&m, &[true], 0x0A0A);
+        let page = index & !4095;
+        let label = BASE + 0x20_0000;
+        let wait = pkt(op::WAIT_REG_MEM, &[(1 << 4) | 3, lo(label), hi(label), 1, 0xFFFF_FFFF, 10]);
+        let draw = cat(&[
+            pkt(op::INDEX_BASE, &[lo(index), hi(index)]),
+            pkt(op::INDEX_BUFFER_SIZE, &[100]),
+            pkt(op::INDEX_TYPE, &[0]),
+            pkt(op::DRAW_INDEX_2, &[100, lo(index), hi(index), 50, 0]),
+        ]);
+        // One submission whose page the CPU writes again after it was queued.
+        input.cpu = Some(Arc::new(CpuTakes { dirty: vec![(0, page, page_with(0x0A0A)), (1, page, page_with(0x2222))], ..Default::default() }));
+        let named = |a: &Analysis| a.holes.iter().any(|h| h.0 == "read_after_cpu_wait");
+        // The wait first, then the read: after it.
+        let after = cat(&[wait.clone(), draw.clone()]);
+        m.put_words(BASE, &after);
+        input.subs[0].1 = vec![(BASE, after.len() as u32)];
+        let a = analyse(&input, m.clone(), no_gpu_image(), no_display());
+        assert!(named(&a), "{:?}", a.holes);
+        // The read first, then the wait: the read happened before the release.
+        let before = cat(&[draw, wait]);
+        m.put_words(BASE, &before);
+        input.subs[0].1 = vec![(BASE, before.len() as u32)];
+        let b = analyse(&input, m.clone(), no_gpu_image(), no_display());
+        assert!(!named(&b), "{:?}", b.holes);
     }
 
     #[test]
@@ -2273,6 +2517,164 @@ mod tests {
     fn a_3d_texture_has_no_view_extent() {
         // 3D keeps the whole-range path (`guest_size`): the view's levels are not slices of one chain.
         assert!(crate::gpu::images::guest_view_extent(&bc1(BASE + 0x4F_0000, 64, 1, 0, 0, 10, 64)).is_none());
+    }
+
+    #[test]
+    fn a_gpu_write_outside_the_copy_is_undone_by_the_bytes_kept_at_its_first_note() {
+        let (m, mut input, snap, _index, args) = cpu_write_setup();
+        let block = args / BLOCK * BLOCK;
+        // The copy lacks the block of the indirect arguments: the block is the live bytes, and the GPU wrote over it.
+        let mut part = StartCopy::default();
+        for (a, v) in &snap.blocks {
+            if *a != block {
+                part.blocks.insert(*a, v.clone());
+            }
+        }
+        input.start_copy = Some(Arc::new(part));
+        let start = {
+            let mut w = [0u8; 4];
+            m.read(args, &mut w);
+            w
+        };
+        let start_word = u32::from_le_bytes(start);
+        m.put_words(args, &[0xDEAD_BEEF]);
+        input.gpu_writes = vec![(args, 4)];
+        let named = |a: &Analysis| a.holes.iter().any(|h| h.0 == "gpu_write_not_undone" && h.1 == block);
+        // Nothing kept: named, and the block holds what the GPU left.
+        let a = analyse(&input, m.clone(), no_gpu_image(), no_display());
+        assert!(named(&a), "{:?}", a.holes);
+        // The bytes at the first note kept: no hole, and the block holds the frame's start word.
+        input.gpu_before = vec![(args, start.to_vec())];
+        let b = analyse(&input, m.clone(), no_gpu_image(), no_display());
+        assert!(!named(&b), "{:?}", b.holes);
+        assert_eq!(saved_word(&b, &m, "gb1", args), start_word, "the exact frame-start word");
+        // A range with a byte not kept stays named (the kept bytes cover only the first word).
+        input.gpu_writes = vec![(args, 8)];
+        let c = analyse(&input, m.clone(), no_gpu_image(), no_display());
+        assert!(named(&c), "{:?}", c.holes);
+        // A page the CPU wrote in the frame is the CPU layer's: the kept bytes are not laid over it, the block stays named.
+        input.gpu_writes = vec![(args, 4)];
+        input.cpu = Some(Arc::new(CpuTakes { dirty: vec![(0, args & !4095, page_with(0x1111))], ..Default::default() }));
+        let d = analyse(&input, m.clone(), no_gpu_image(), no_display());
+        assert!(named(&d), "{:?}", d.holes);
+        input.cpu = None;
+        // The GPU's write came first and a CP write over the same word kept the bytes as the GPU left them: the bytes kept
+        // at the GPU's note stand over the CP list.
+        input.before = vec![(args, 0xDEAD_BEEFu32.to_le_bytes().to_vec())];
+        let e = analyse(&input, m.clone(), no_gpu_image(), no_display());
+        assert!(!named(&e), "{:?}", e.holes);
+        assert_eq!(saved_word(&e, &m, "gb2", args), start_word);
+        // A CP write came first (its list holds the start) and the GPU wrote over it later: nothing was kept at the GPU's
+        // note, and the range the CP list is the start of is known.
+        input.gpu_before.clear();
+        input.before = vec![(args, start.to_vec())];
+        let f = analyse(&input, m.clone(), no_gpu_image(), no_display());
+        assert!(named(&f), "{:?}", f.holes);
+        input.cp_known = vec![(args, args + 4)];
+        let g = analyse(&input, m.clone(), no_gpu_image(), no_display());
+        assert!(!named(&g), "{:?}", g.holes);
+        assert_eq!(saved_word(&g, &m, "gb3", args), start_word);
+    }
+
+    #[test]
+    fn the_first_note_over_a_range_decides_what_the_frame_keeps() {
+        use crate::gpu::replay::{Before, gpu_before_begin, gpu_before_take, note_gpu_before, set_gpu_noting};
+        let _state = crate::mem::SAVE_STATE_TEST.lock();
+        let mut copy = StartCopy::default();
+        copy.blocks.insert(0x4_0000_0000, vec![0u8; BLOCK as usize]);
+        gpu_before_begin(Some(Arc::new(copy)));
+        set_gpu_noting(true);
+        // Not noting: nothing is looked at.
+        set_gpu_noting(false);
+        note_gpu_before(0x5_0000_0000, 16, Before::Cp);
+        set_gpu_noting(true);
+        // A CP write the list keeps, first: the start is the list's, then a later GPU write over it adds nothing.
+        note_gpu_before(0x5_0000_0000, 16, Before::Cp);
+        note_gpu_before(0x5_0000_0008, 16, Before::Capture);
+        // A write-back first, then a CP write over it: the CP list read what the GPU left, so it is not known.
+        note_gpu_before(0x5_0001_0000, 16, Before::Mark);
+        note_gpu_before(0x5_0001_0000, 32, Before::Cp);
+        // A write-back or a store of fe2 marks its range: a CP write over it later is not the start's list.
+        crate::gpu::replay::note_gpu_write_range(0x5_0002_0000, 16);
+        note_gpu_before(0x5_0002_0000, 16, Before::Cp);
+        // Inside the copy a capture keeps nothing; outside it and not mapped (not a guest address) keeps nothing either.
+        note_gpu_before(0x4_0000_1000, 64, Before::Capture);
+        note_gpu_before(0x6_0000_0000, 64, Before::Capture);
+        set_gpu_noting(false);
+        let (kept, cp) = gpu_before_take();
+        assert!(kept.is_empty(), "{:?}", kept.iter().map(|k| (k.0, k.1.len())).collect::<Vec<_>>());
+        // (The CP write's whole range, the unseen tail of the second CP range, nothing of the marked part.)
+        assert_eq!(cp, vec![(0x5_0000_0000, 0x5_0000_0010), (0x5_0001_0010, 0x5_0001_0020)], "{cp:x?}");
+        // The next frame starts empty.
+        let (kept, cp) = gpu_before_take();
+        assert!(kept.is_empty() && cp.is_empty());
+    }
+
+    /// The save's capture must never touch a page the host holds (no-access while the GPU's newer words are elsewhere): the
+    /// host suspends a thread that reads one until front end 4's release thread serves it, and that thread held the
+    /// capture's lock while the release thread's own note of the pages it released waited for it (both 449eee9a save boots
+    /// ended with one held-page request never answered). Pages: 0 plain, 1 held (and truly no-access: a plain read of it
+    /// would abort this test), 2 plain, 3 no-access that no one marked held (a hold that raced the check: a read that cannot
+    /// fault fails and keeps what came before it).
+    #[test]
+    fn a_capture_never_reads_a_held_page() {
+        use crate::gpu::replay::{read_unheld_for_test, set_held_for_test};
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, PAGE_READWRITE, VirtualAlloc, VirtualFree, VirtualProtect};
+        let _state = crate::mem::SAVE_STATE_TEST.lock();
+        let (base, size) = (0x6400_0000_0000u64, 5 * PAGE);
+        let p = unsafe { VirtualAlloc(base as _, size as usize, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
+        assert!(!p.is_null(), "private test memory: {}", std::io::Error::last_os_error());
+        for page in 0..5u64 {
+            unsafe { std::ptr::write_bytes((base + page * PAGE) as *mut u8, 0x10 + page as u8, PAGE as usize) };
+        }
+        let mut old = 0;
+        for page in [1u64, 3] {
+            assert_ne!(unsafe { VirtualProtect((base + page * PAGE) as _, PAGE as usize, PAGE_NOACCESS, &mut old) }, 0);
+        }
+        set_held_for_test(&[base + PAGE]);
+        // From the middle of page 0 to the middle of page 4.
+        let got = read_unheld_for_test(base + 0x800, size - 0x1000);
+        // Without a hold of page 3's, the read goes on past it to page 4 (its own run).
+        let held_only = got.iter().map(|g| (g.0 - base, g.1.len(), g.1[0], *g.1.last().unwrap())).collect::<Vec<_>>();
+        set_held_for_test(&[]);
+        // Nothing marked held: pages 1 and 3 are unreadable and fail without a fault, what came before them is kept.
+        let none = read_unheld_for_test(base, size).iter().map(|g| (g.0 - base, g.1.len(), g.1[0])).collect::<Vec<_>>();
+        unsafe { VirtualFree(base as _, 0, MEM_RELEASE) };
+        let page = PAGE as usize;
+        assert_eq!(held_only, vec![(0x800, page - 0x800, 0x10, 0x10), (2 * PAGE, page, 0x12, 0x12), (4 * PAGE, page - 0x800, 0x14, 0x14)], "the held page and the one that failed keep nothing");
+        assert_eq!(none, vec![(0, page, 0x10), (2 * PAGE, page, 0x12), (4 * PAGE, page, 0x14)]);
+    }
+
+    /// The hold copy's read of memory no command named (`GuestMem::read_unheld`): all of it or none, never a fault. Page 1 is
+    /// held (and truly no-access), page 3 is no-access with no hold marked (a race with the check).
+    #[test]
+    fn a_hold_copy_read_is_all_of_a_range_or_none() {
+        use crate::gpu::replay::set_held_for_test;
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, PAGE_READWRITE, VirtualAlloc, VirtualFree, VirtualProtect};
+        let _state = crate::mem::SAVE_STATE_TEST.lock();
+        let (base, size) = (0x6500_0000_0000u64, 5 * PAGE);
+        assert!(!unsafe { VirtualAlloc(base as _, size as usize, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) }.is_null());
+        for page in 0..5u64 {
+            unsafe { std::ptr::write_bytes((base + page * PAGE) as *mut u8, 0x20 + page as u8, PAGE as usize) };
+        }
+        let mut old = 0;
+        for page in [1u64, 3] {
+            assert_ne!(unsafe { VirtualProtect((base + page * PAGE) as _, PAGE as usize, PAGE_NOACCESS, &mut old) }, 0);
+        }
+        set_held_for_test(&[base + PAGE]);
+        let read = |from: u64, n: u64| {
+            let mut out = vec![0u8; n as usize];
+            LiveMem.read_unheld(base + from, &mut out).then_some((out[0], *out.last().unwrap()))
+        };
+        let results = (read(0, PAGE), read(0, 2 * PAGE), read(2 * PAGE, 2 * PAGE), read(4 * PAGE - 0x10, 0x20), read(2 * PAGE, PAGE), read(4 * PAGE, PAGE));
+        set_held_for_test(&[]);
+        unsafe { VirtualFree(base as _, 0, MEM_RELEASE) };
+        assert_eq!(results.0, Some((0x20, 0x20)));
+        assert_eq!(results.1, None, "a held page in the range: none of it");
+        assert_eq!(results.2, None, "a page that cannot be read (no hold marked): none of it, and no fault");
+        assert_eq!(results.3, None, "the range's first page is the unreadable one");
+        assert_eq!(results.4, Some((0x22, 0x22)));
+        assert_eq!(results.5, Some((0x24, 0x24)));
     }
 
     #[test]

@@ -33,15 +33,22 @@ impl SeamCompute {
 
         // The store's answer.
         let mut specs: Option<Vec<Option<ResSpec>>> = None;
+        // `--run-all`: the lax store's program stands in for a strict miss, as `run` takes it (its slots are used below).
+        let mut lax_slots: Option<ComputeSlots> = None;
         let prog = match cx.shaders.compute(&id) {
             Ok(p) => Some(p),
             Err(refusal::STORE_SPEC_AMBIGUOUS) => match self.dispatch_specs(cx.io.arena, cx.unrun.book(), at, regs, program) {
                 Ok(s) => {
                     let r = cx.shaders.compute_for(&id, &s[..]);
+                    let lax = if r.is_err() && run_all { cx.shaders.lax_compute(&id, Some(&s[..])) } else { None };
                     specs = Some(s);
-                    match r {
-                        Ok(p) => Some(p),
-                        Err(n) => {
+                    match (r, lax) {
+                        (Ok(p), _) => Some(p),
+                        (Err(_), Some(l)) => {
+                            lax_slots = Some(l.slots);
+                            Some(l.program)
+                        }
+                        (Err(n), None) => {
                             out.push(Reason::own(if n == refusal::STORE_MISS { cx.shaders.compute_refusal(at.packet).unwrap_or(n) } else { n }));
                             None
                         }
@@ -53,10 +60,16 @@ impl SeamCompute {
                     None
                 }
             },
-            Err(n) => {
-                out.push(Reason::own(if n == refusal::STORE_MISS { cx.shaders.compute_refusal(at.packet).unwrap_or(n) } else { n }));
-                None
-            }
+            Err(n) => match run_all.then(|| cx.shaders.lax_compute(&id, None)).flatten() {
+                Some(l) => {
+                    lax_slots = Some(l.slots);
+                    Some(l.program)
+                }
+                None => {
+                    out.push(Reason::own(if n == refusal::STORE_MISS { cx.shaders.compute_refusal(at.packet).unwrap_or(n) } else { n }));
+                    None
+                }
+            },
         };
         // The packet's own words.
         let unknown_bits = d.initiator & !INITIATOR_KNOWN;
@@ -75,9 +88,6 @@ impl SeamCompute {
             Some(p) => {
                 if local != p.object.local_size || regs.get(Space::Sh, REG_RSRC2) != p.rsrc2 {
                     out.push(Reason::own(refusal::REGS_DIFFER_HEADER));
-                }
-                if !p.object.push {
-                    out.push(Reason::own("set_not_push"));
                 }
             }
             None => out.push(Reason::unknown("store_program")),
@@ -120,9 +130,6 @@ impl SeamCompute {
         if at.queue == crate::gpu::GFX && analysed.order_matters {
             out.push(Reason::own(refusal::GFX_DISPATCH_ORDER_UNPROVEN));
         }
-        if plan.resources.iter().any(|r| r.kind == ResKind::ImageTable) {
-            out.push(Reason::own(refusal::IMAGE_TABLE));
-        }
         let Some(prog) = prog else {
             out.push(Reason::unknown("store_slots"));
             self.survey_resources(at, regs, cx, plan, &analysed.image_uses, None, user_sgprs, code_base, out);
@@ -134,16 +141,17 @@ impl SeamCompute {
                     ResKind::Buffer | ResKind::Global => BindKind::Buffer,
                     ResKind::Image => BindKind::Image,
                     ResKind::Sampler => BindKind::Sampler,
-                    ResKind::ImageTable => return false,
+                    ResKind::ImageTable => BindKind::ImageTable,
                 };
                 b.res as usize == i && b.kind == kind && b.writes == r.written
             });
-        if !same && !plan.resources.iter().any(|r| r.kind == ResKind::ImageTable) {
+        if !same {
             out.push(Reason::own(refusal::PLAN_DIFFERS_STORE));
         }
-        let slots = match &specs {
-            Some(s) => self.slots.slots_for(&id, &s[..]),
-            None => self.slots.slots(&id),
+        let slots = match (&lax_slots, &specs) {
+            (Some(l), _) => Ok(l.clone()),
+            (None, Some(s)) => self.slots.slots_for(&id, &s[..]),
+            (None, None) => self.slots.slots(&id),
         };
         let slots = match slots {
             Ok(s) => Some(s),
@@ -164,7 +172,6 @@ impl SeamCompute {
         } else {
             out.push(Reason::unknown("store_slots"));
         }
-        let _ = run_all;
         self.survey_resources(at, regs, cx, plan, &analysed.image_uses, slots.as_ref(), user_sgprs, code_base, out);
     }
 
@@ -179,7 +186,7 @@ impl SeamCompute {
         let replay = cx.unrun.is_replay();
         let run_all = cx.unrun.run_all();
         let user: Vec<u32> = (0..user_sgprs).map(|i| regs.get(Space::Sh, REG_USER_DATA + i)).collect();
-        let guest = Guest { arena: cx.io.arena, written: &self.written, stale: &self.stale, unrun: cx.unrun.book(), blanket: true, log: None, sub: cx.io.arena.submission(at.queue, at.submit), lax: None };
+        let guest = Guest { arena: cx.io.arena, written: &self.written, stale: &self.stale, unrun: cx.unrun.book(), blanket: true, log: None, sub: cx.io.arena.submission(at.queue, at.submit), lax: None, saved: false };
         // Scalar loads: the words the SGPR block holds.
         for (l, _) in plan.loads.iter().zip(tr::load_offsets(plan)) {
             match guest.ptr(&l.ptr, &user, code_base) {
@@ -244,36 +251,16 @@ impl SeamCompute {
                     }
                 }
                 ResKind::Image => {
-                    let t = Tsharp::decode(&w);
-                    match image_spec(&t) {
-                        Err(n) => out.push(Reason::own(n)),
-                        Ok(want) => {
-                            if let Some(slot) = slot {
-                                if want != slot.spec {
-                                    out.push(Reason::own(refusal::SPEC_DIFFERS));
-                                }
-                            }
-                        }
-                    }
                     let uses = image_uses.get(i).copied().unwrap_or_default();
-                    for n in cx.images.survey_texture(&w, res.written, uses) {
-                        out.push(Reason::own(n));
-                    }
-                    if replay {
-                        let bytes = crate::gpu::native_frame::images::texture_bytes(&w).ok();
-                        if bytes.is_some_and(|r| cx.unrun.covers_memory(r)) {
-                            out.push(Reason::with(hole::READ_BEFORE_WRITE, true, crate::gpu::native_frame::draw::image_roots(cx, t.base, bytes)));
-                        }
-                        let (lo, hi) = if res.written { (t.base_level, t.base_level) } else { (t.base_level, t.last_level) };
+                    survey_image(cx, &w, res.written, res.read, uses, slot.map(|s| s.spec), out);
+                    // A mip-selecting storage image: what its stores write must be proven (`mipproof.rs`).
+                    if slot.is_some_and(|s| s.mips) {
+                        let t = Tsharp::decode(&w);
                         if res.read {
-                            if let Some((name, _, refused)) = cx.images.unproven_contents_why(t.base, lo, hi, crate::gpu::native_frame::images::texture_layers(&w)) {
-                                out.push(Reason::with(name, refused, if refused { crate::gpu::native_frame::draw::image_roots(cx, t.base, bytes) } else { Vec::new() }));
-                            }
-                            if run_all {
-                                if let Some(roots) = cx.unrun.image_taint_roots(t.base) {
-                                    out.push(Reason::with(hole::READ_BEFORE_WRITE, true, roots));
-                                }
-                            }
+                            out.push(Reason::own("storage_mips_read"));
+                        }
+                        if t.last_level < t.base_level || t.last_level - t.base_level >= tr::MIP_VIEWS {
+                            out.push(Reason::own("storage_mips_views"));
                         }
                     }
                 }
@@ -282,7 +269,41 @@ impl SeamCompute {
                         out.push(Reason::own(n));
                     }
                 }
-                ResKind::ImageTable => {}
+                ResKind::ImageTable => {
+                    // The entries as the dispatch reads them: T#s from the table's base, each against the store's spec.
+                    let (tbase, bytes) = if res.dwords.len() == 2 {
+                        (u64::from(w[0]) | (u64::from(w[1]) << 32), res.proven_extent.map(u64::from))
+                    } else {
+                        let v = Vsharp::decode(&w);
+                        (v.base, v.byte_size())
+                    };
+                    match super::table_entries(res.dwords.len() == 2, res.written, bytes) {
+                        Err(n) => out.push(Reason::own(n)),
+                        Ok(n) => {
+                            let uses = image_uses.get(i).copied().unwrap_or_default();
+                            for k in 0..n {
+                                let mut tw = [0u32; 8];
+                                let mut readable = true;
+                                for (j, dw) in tw.iter_mut().enumerate() {
+                                    match guest.word(tbase + 32 * k + 4 * j as u64) {
+                                        Ok(v) => *dw = v,
+                                        Err(e) => {
+                                            out.push(word_reason(&e, cx));
+                                            readable = false;
+                                            break;
+                                        }
+                                    }
+                                }
+                                if readable {
+                                    survey_image(cx, &tw, false, true, uses, slot.map(|s| s.spec), out);
+                                } else {
+                                    any_unread = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
         if any_unread {
@@ -312,4 +333,42 @@ fn word_reason(w: &Why, cx: &Ctx<'_>) -> Reason {
 
 fn hole_name(w: &Why) -> Reason {
     Reason::own(w.hole.clone())
+}
+
+/// The reasons one image bound by a dispatch (a T# of a descriptor or a table entry) fails for on its own: its spec against the
+/// store's, what the image store refuses it by, and the contents it reads that nothing that ran proved.
+fn survey_image(cx: &Ctx<'_>, w: &[u32; 8], written: bool, read: bool, uses: crate::gpu::native_frame::issue::seam::ImageUses, spec: Option<ResSpec>, out: &mut Vec<Reason>) {
+    let replay = cx.unrun.is_replay();
+    let run_all = cx.unrun.run_all();
+    let t = Tsharp::decode(w);
+    match image_spec(&t) {
+        Err(n) => out.push(Reason::own(n)),
+        Ok(want) => {
+            if let Some(spec) = spec {
+                if want != spec {
+                    out.push(Reason::own(refusal::SPEC_DIFFERS));
+                }
+            }
+        }
+    }
+    for n in cx.images.survey_texture(w, written, uses) {
+        out.push(Reason::own(n));
+    }
+    if replay {
+        let bytes = crate::gpu::native_frame::images::texture_bytes(w).ok();
+        if bytes.is_some_and(|r| cx.unrun.covers_memory(r)) {
+            out.push(Reason::with(hole::READ_BEFORE_WRITE, true, crate::gpu::native_frame::draw::image_roots(cx, t.base, bytes)));
+        }
+        let (lo, hi) = if written { (t.base_level, t.base_level) } else { (t.base_level, t.last_level) };
+        if read {
+            if let Some((name, _, refused)) = cx.images.unproven_contents_why(t.base, lo, hi, crate::gpu::native_frame::images::texture_layers(w)) {
+                out.push(Reason::with(name, refused, if refused { crate::gpu::native_frame::draw::image_roots(cx, t.base, bytes) } else { Vec::new() }));
+            }
+            if run_all {
+                if let Some(roots) = cx.unrun.image_taint_roots(t.base) {
+                    out.push(Reason::with(hole::READ_BEFORE_WRITE, true, roots));
+                }
+            }
+        }
+    }
 }

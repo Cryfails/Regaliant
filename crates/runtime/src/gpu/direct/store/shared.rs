@@ -542,7 +542,7 @@ impl KeyList {
     }
 
     /// The list stored for the save, or empty if there is none yet.
-    pub(super) fn read(root: &Path, name: &str) -> Result<Self, String> {
+    pub(crate) fn read(root: &Path, name: &str) -> Result<Self, String> {
         match read_limited(&keys_path(root, name)?, 64 * 1024 * 1024) {
             Ok(bytes) => Self::parse(std::str::from_utf8(&bytes).map_err(|_| "invalid key list")?),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Self::default()),

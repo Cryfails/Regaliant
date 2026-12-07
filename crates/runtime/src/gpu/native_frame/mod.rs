@@ -20,8 +20,10 @@
 //! them): see `render_rows`.
 
 pub(crate) mod detile;
+pub(crate) mod dccextent;
 pub mod census;
 pub mod draw;
+pub mod drawstate;
 pub mod dump;
 pub mod compute;
 pub mod effects;
@@ -31,6 +33,7 @@ mod guest;
 pub mod images;
 pub mod issue;
 pub mod metaclear;
+pub mod mipproof;
 pub(crate) mod offscreen;
 pub mod reader;
 pub mod regs;
@@ -40,6 +43,7 @@ pub(crate) mod present;
 pub mod save;
 pub mod stagedecode;
 pub mod savedstore;
+pub mod setpool;
 pub mod savefmt;
 pub mod storecap;
 pub mod submit;

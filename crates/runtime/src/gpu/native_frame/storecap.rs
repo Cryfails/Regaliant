@@ -30,6 +30,7 @@ use super::reader::{CommandCtx, CommandHook, Reader};
 use super::trace;
 use crate::gpu::native_pass::direct::capture as a7_capture;
 use crate::gpu::native_pass::direct::store::compute::{ComputeCapture, ComputeRegs, ComputeShape, resource_specs};
+use crate::gpu::native_pass::direct::store::lax::{self, forms as lax_forms};
 use crate::gpu::native_pass::direct::store::fromsave::{Made, SavedCompute, SavedInput, Stage};
 use crate::gpu::shaders::{self, Prepared, RegRead};
 use crate::hle::libs::agc_cmd::op;
@@ -72,11 +73,21 @@ struct DispatchRow {
     /// The lane modes the old core's preparation used for the program (its per-program lists), by name.
     /// The native spec has none of them (`compute::native_spec`).
     modes: Vec<&'static str>,
+    /// `--lax-input`: the forms of this dispatch's program the strict capture refuses and the lax one takes one stated way
+    /// (`lax_forms`); none for a program the strict capture takes.
+    lax: Vec<&'static str>,
     outcome: Result<u64, String>,
 }
 
 #[derive(Default)]
 struct State {
+    /// The frame's save holes (kind, address): what a descriptor chain the old preparation could not read is named by.
+    holes: Vec<(String, u64)>,
+    /// `--lax-input` (test side only): record, besides what the strict capture does, the dispatches it refuses for a form
+    /// a lax store takes one stated way (`lax_forms`), and only those; no draw is recorded.
+    lax: bool,
+    /// The lax forms of each recorded shape, by shape id (`lax-forms.txt`).
+    lax_shapes: BTreeMap<u64, Vec<&'static str>>,
     input: SavedInput,
     rows: Vec<Row>,
     headers: Headers,
@@ -85,6 +96,18 @@ struct State {
 }
 
 impl State {
+    /// A preparation's error with the range its descriptor chain could not read (`[unread <addr>]`, from
+    /// `shaders::prepare`) replaced by what the save says of it: the kind of save hole there (the memory holds no bytes the
+    /// save proves: a GPU-written table, a surface), or `unmapped` (no hole is named and no block maps it: a pointer the
+    /// frame-start memory holds as null or stale, a table a command of the frame fills). A descriptor word the chain does
+    /// read but that a hole covers is not this: the replay names it by its own rules.
+    fn unread_named(&self, e: String) -> String {
+        let Some(at) = e.find(" [unread ") else { return e };
+        let Some(addr) = e[at + 9..].split(']').next().and_then(|a| u64::from_str_radix(a.trim_start_matches("0x"), 16).ok()) else { return e };
+        let cause = save_hole_of(&self.holes, GuestRange { base: addr, len: 4 }).map_or("unmapped".to_string(), |kind| format!("save_hole_{kind}"));
+        format!("{} @{cause}", &e[..at])
+    }
+
     /// The shader object next to `code`, registered as the game's own registration did (its size is known).
     fn header(&mut self, code: u64) -> Option<(u64, u8)> {
         *self.headers.entry(code).or_insert_with(|| locate_header(code).map(|(h, kind, _)| (h, kind)))
@@ -99,7 +122,8 @@ impl State {
         let clean: CleanRegs = clean_copy(c.regs);
         let addr = (((clean.sh(0x20C) as u64) | ((clean.sh(0x20D) as u64 & 0xFF) << 32)) << 8) as u64;
         let (rsrc2, threads) = (clean.sh(0x213), [clean.sh(0x207), clean.sh(0x208), clean.sh(0x209)]);
-        let mut row = DispatchRow { queue: queue.to_string(), index, at: c.at, addr, code_hash: None, header: None, wave64, regs: "-", from_regs: None, modes: Vec::new(), outcome: Err(String::new()) };
+        let mut row = DispatchRow { queue: queue.to_string(), index, at: c.at, addr, code_hash: None, header: None, wave64, regs: "-", from_regs: None, modes: Vec::new(), lax: Vec::new(), outcome: Err(String::new()) };
+        let lax_run = self.lax;
         row.outcome = (|| -> Result<u64, String> {
             if addr == 0 {
                 return Err("cs_pgm_unset".into());
@@ -109,7 +133,7 @@ impl State {
             if found.is_some_and(|(_, kind)| kind != 0) {
                 return Err("cs_header_kind".into());
             }
-            let prepared: Prepared = shaders::prepare_compute(&clean, wave64).map_err(|e| format!("prepare_cs: {e}"))?;
+            let prepared: Prepared = shaders::prepare_compute(&clean, wave64).map_err(|e| format!("prepare_cs: {}", self.unread_named(e)))?;
             row.code_hash = Some(prepared.code_hash);
             let old = &prepared.tr.spec;
             for (on, name) in [(old.per_lane, "per_lane"), (old.lane_votes, "lane_votes"), (old.lockstep_off, "lockstep_off"),
@@ -123,7 +147,12 @@ impl State {
             // results for it; the native spec has no such mode, so nothing proves the portable model right for it.
             let lane: Vec<&str> = row.modes.iter().copied().filter(|m| matches!(*m, "per_lane" | "lane_votes")).collect();
             if !lane.is_empty() {
-                return Err(format!("wave_mode_unproven:{}", lane.join(",")));
+                // The lax capture takes the portable lane model (`compute::native_spec`) for the program, the one form the
+                // native translation has: the old core's per-program lane lists are not applied (`lax_forms::WAVE_MODE`).
+                if !lax_run {
+                    return Err(format!("wave_mode_unproven:{}", lane.join(",")));
+                }
+                row.lax.push(lax_forms::WAVE_MODE);
             }
             let words = a7_capture::code_words(&prepared.insts, prepared.code_hash).ok_or("code_words_unread")?;
             let capture = match found {
@@ -155,8 +184,22 @@ impl State {
             // The resource facts are the store's own rule over the descriptors the dispatch resolved (the same
             // functions the dispatch consumer checks them by), not the old core's prepared spec.
             let resources = resource_specs(&capture, &prepared.found.resources).map_err(|e| e.to_string())?;
+            if lax_run {
+                if row.lax.is_empty() {
+                    return Err("not_lax".into());
+                }
+                // A cross-lane form no measurement proves (`lanes.rs`) is taken as the translator emits it, and named.
+                let threads = u64::from(threads[0] & 0xFFFF) * u64::from(threads[1] & 0xFFFF) * u64::from(threads[2] & 0xFFFF);
+                if lax::unproven_cross_lane(&prepared.insts, wave64, threads).is_some() {
+                    row.lax.push(lax_forms::CROSS_LANE);
+                }
+            }
             let shape = ComputeShape { capture, wave64, resources };
-            Ok(self.compute.add(shape))
+            let id = self.compute.add(shape);
+            if lax_run {
+                self.lax_shapes.insert(id, row.lax.clone());
+            }
+            Ok(id)
         })();
         self.dispatches.push(row);
     }
@@ -178,6 +221,7 @@ impl State {
             if r.from_regs.is_some() && seen[&r.addr].len() > 1 {
                 if let Ok(id) = r.outcome {
                     self.compute.remove(id);
+                    self.lax_shapes.remove(&id);
                 }
                 r.outcome = Err("eboot_regs_vary".into());
             }
@@ -185,6 +229,9 @@ impl State {
     }
 
     fn on_draw(&mut self, queue: &str, index: u64, c: &CommandCtx) {
+        if self.lax {
+            return;
+        }
         let clean: CleanRegs = clean_copy(c.regs);
         let prim = c.regs.uc.get(0x242).copied().unwrap_or(0);
         let (es, ps) = (shaders::ngg_addr_of(&clean), shaders::ps_addr_of(&clean));
@@ -207,7 +254,7 @@ impl State {
             let vs: Prepared = match slot {
                 Some(slot) => shaders::with_base_instance(u16::from(slot), || shaders::prepare_ngg(&clean)),
                 None => shaders::prepare_ngg(&clean),
-            }.map_err(|e| format!("prepare_es: {e}"))?;
+            }.map_err(|e| format!("prepare_es: {}", self.unread_named(e)))?;
             if let Some(slot) = slot {
                 if shaders::uses_user_word(&vs, u16::from(slot)) {
                     return Err("instance_word_on_cpu".into());
@@ -221,7 +268,7 @@ impl State {
                 if ph.is_some_and(|(_, kind)| kind != 1) {
                     return Err("ps_header_kind".into());
                 }
-                (Some(shaders::prepare_ps(&clean).map_err(|e| format!("prepare_ps: {e}"))?), ph)
+                (Some(shaders::prepare_ps(&clean).map_err(|e| format!("prepare_ps: {}", self.unread_named(e)))?), ph)
             };
             // A draw that writes nothing the native frame holds (HTILE decompress, resummarize) gets no record, as the
             // replay draws nothing for it.
@@ -409,10 +456,10 @@ fn refusal_rows(state: &State) -> String {
 }
 
 /// Makes the capture input of frame `frame` in `dir`. Returns the text of `store-input-<frame>.txt`.
-pub fn run(save: &Arc<Save>, host: &Arc<FileHost>, frame: usize, dir: &Path) -> Result<String, String> {
+pub fn run(save: &Arc<Save>, host: &Arc<FileHost>, frame: usize, dir: &Path, lax: bool) -> Result<String, String> {
     let seeds = save.regs(frame)?.ok_or("the save holds no registers for this frame (NFSAVE1): a store input needs regs-<i>.bin")?;
     let (blocks, bytes, problems) = map_frame(save, frame)?;
-    let shared = Arc::new(Mutex::new(State::default()));
+    let shared = Arc::new(Mutex::new(State { holes: save.meta.holes[frame].clone(), lax, ..State::default() }));
     let records = trace::parse(&std::fs::read(save.trace_path(frame)).map_err(|e| format!("trace: {e}"))?)?;
     host.reset(frame)?;
     let mirror = Arc::new(MirrorHost { inner: host.clone() });
@@ -470,7 +517,8 @@ pub fn run(save: &Arc<Save>, host: &Arc<FileHost>, frame: usize, dir: &Path) -> 
     } else {
         let _ = writeln!(text, "no pair recorded; nothing written to {}", dir.display());
     }
-    let refusals = refusal_rows(&state);
+    // A lax capture holds only the shapes of the forms the lax store takes: the strict input's refusal names are not its own.
+    let refusals = if state.lax { String::new() } else { refusal_rows(&state) };
     if !refusals.is_empty() {
         std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
         std::fs::write(dir.join(super::savedstore::DISPATCH_REFUSALS), &refusals).map_err(|e| format!("{}: {e}", dir.display()))?;
@@ -479,6 +527,17 @@ pub fn run(save: &Arc<Save>, host: &Arc<FileHost>, frame: usize, dir: &Path) -> 
     if state.compute.len() > 0 {
         state.compute.write(dir)?;
         let _ = writeln!(text, "wrote {} compute shapes to {}", state.compute.len(), dir.join("compute").display());
+    }
+    if state.lax {
+        std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        std::fs::write(dir.join(lax::INPUT_FILE), lax::render_input(&state.lax_shapes)).map_err(|e| format!("{}: {e}", dir.display()))?;
+        let mut by_form: BTreeMap<&str, usize> = BTreeMap::new();
+        for forms in state.lax_shapes.values() {
+            for f in forms {
+                *by_form.entry(f).or_default() += 1;
+            }
+        }
+        let _ = writeln!(text, "lax capture: {} shapes in {} ({})", state.lax_shapes.len(), dir.display(), by_form.iter().map(|(f, n)| format!("{f} {n}")).collect::<Vec<_>>().join(", "));
     }
     Ok(text)
 }
@@ -494,7 +553,7 @@ mod tests {
         let id = state.compute.add(ComputeShape { capture, wave64: true, resources: Vec::new() });
         state.dispatches.push(DispatchRow {
             queue: "gfx".into(), index: state.dispatches.len() as u64, at: 0, addr, code_hash: None, header: None, wave64: true,
-            regs: "no_header", from_regs: Some((rsrc2, [64, 1, 1])), modes: Vec::new(), outcome: Ok(id),
+            regs: "no_header", from_regs: Some((rsrc2, [64, 1, 1])), modes: Vec::new(), lax: Vec::new(), outcome: Ok(id),
         });
     }
 
@@ -505,7 +564,7 @@ mod tests {
         for (at, why) in [(0x11e0_0007_9cu64, "wave_mode_unproven:per_lane,lane_votes"), (0x11e0_0010_78, "compute_image_table"), (0x11e0_0010_78, "prepare_cs: a b")] {
             state.dispatches.push(DispatchRow {
                 queue: "gfx".into(), index: 1, at, addr: 0x9000, code_hash: None, header: None, wave64: true, regs: "-",
-                from_regs: None, modes: Vec::new(), outcome: Err(why.to_string()),
+                from_regs: None, modes: Vec::new(), lax: Vec::new(), outcome: Err(why.to_string()),
             });
         }
         let text = refusal_rows(&state);

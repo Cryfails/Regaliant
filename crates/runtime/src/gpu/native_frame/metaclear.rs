@@ -63,9 +63,12 @@ const SW_64KB_R_X: u32 = 27;
 /// `ADDR_RSRC_TEX_2D`.
 const RSRC_2D: u32 = 1;
 
-/// `GetMetaBlkSize` for a 2D thin surface that is not a standard or display swizzle (no RB+, one sample, pipe aligned):
-/// the block's size log2 and its width and height in elements. `color`: the data is colour (else depth).
-fn meta_block(color: bool, elem_log2: u32) -> (u32, u32, u32) {
+/// `GetMetaBlkSize` for a 2D thin surface that is not a standard or display swizzle (no RB+, one sample): the block's size
+/// log2 and its width and height in elements. `color`: the data is colour (else depth). `pipe_aligned`: a metadata block
+/// that is not pipe aligned is `Min(data block size log2, 12)` bytes (the 64 KiB swizzle modes: 4 KiB), addrlib's
+/// `pipeAlign == FALSE` branch; the pipe aligned size is never below `pipe interleave + pipes` = 12 here, so the two meet
+/// for every element size.
+fn meta_block(color: bool, elem_log2: u32, pipe_aligned: bool) -> (u32, u32, u32) {
     // GetMetaElementSizeLog2 / GetMetaCacheSizeLog2: colour 0 and 6, depth 2 and 8.
     let (meta_elem, cache) = if color { (0i32, 6i32) } else { (2, 8) };
     // GetCompressedBlockSizeLog2 / GetBlk256SizeLog2 for the overlap: colour uses the 256 byte micro block, depth 3+3.
@@ -82,6 +85,10 @@ fn meta_block(color: bool, elem_log2: u32) -> (u32, u32, u32) {
         // "For htile surfaces, pad meta block size to 2K * num_pipes".
         size_log2 = size_log2.max(11 + PIPES_LOG2 as i32);
     }
+    if !pipe_aligned {
+        // addrlib: `metablkSizeLog2 = Min(dataBlkSizeLog2, 12)`; GetBlockSizeLog2 of the 64 KiB modes is 16.
+        size_log2 = 12;
+    }
     let comp_blk_size_log2 = if color { 8 } else { 6 };
     let bits = size_log2 + comp_blk_size_log2 - elem_log2 as i32 - meta_elem;
     (size_log2 as u32, 1 << ((bits >> 1) + (bits & 1)), 1 << (bits >> 1))
@@ -92,14 +99,35 @@ fn align_pow2(v: u32, a: u32) -> u64 {
 }
 
 /// The bytes of a colour target's DCC (`HwlComputeDccInfo`, one mip level): `bytes` per texel, `layers` array slices.
-/// Only the 64KB_R_X swizzle, pipe aligned, 2D resources are shown (the sizes the game's own oracle covers).
+/// Only the 64KB_R_X swizzle and 2D resources are shown (the sizes the game's own oracle covers).
 pub fn dcc_size(width: u32, height: u32, layers: u32, bytes: u32, sw_mode: u32, pipe_aligned: bool, resource_type: u32, meta_linear: bool) -> Result<u64, &'static str> {
-    if sw_mode != SW_64KB_R_X || !pipe_aligned || resource_type != RSRC_2D || meta_linear || !bytes.is_power_of_two() || bytes > 16 || width == 0 || height == 0 {
+    dcc_size_chain(width, height, layers, bytes, sw_mode, pipe_aligned, resource_type, meta_linear, 1, 1)
+}
+
+/// [`dcc_size`] for a chain of `levels` mip levels (`HwlComputeDccInfo` with `numMipLevels` above 1): the mips that are
+/// not in the mip tail (`first_mip_in_tail` is the first level in the tail, `levels` when there is none) each take their
+/// own blocks, the smallest first at the lowest offset, and the tail takes one block in front of them; every array slice
+/// repeats that. The chain is the T#'s own (`BASE_LEVEL` 0 to `LAST_LEVEL`), the one the texel layout (`detile.rs`)
+/// uses.
+#[allow(clippy::too_many_arguments)]
+pub fn dcc_size_chain(width: u32, height: u32, layers: u32, bytes: u32, sw_mode: u32, pipe_aligned: bool, resource_type: u32, meta_linear: bool, levels: u32, first_mip_in_tail: u32) -> Result<u64, &'static str> {
+    if sw_mode != SW_64KB_R_X || resource_type != RSRC_2D || meta_linear || !bytes.is_power_of_two() || bytes > 16 || width == 0 || height == 0 || levels == 0 || levels > 16 || first_mip_in_tail > levels {
         return Err(name::EXTENT_UNPROVEN);
     }
-    let (size_log2, w, h) = meta_block(true, bytes.trailing_zeros());
-    let blocks = (align_pow2(width, w) / w as u64) * (align_pow2(height, h) / h as u64);
-    Ok(blocks * (1u64 << size_log2) * layers.max(1) as u64)
+    let (size_log2, w, h) = meta_block(true, bytes.trailing_zeros(), pipe_aligned);
+    let block = 1u64 << size_log2;
+    let blocks = |mw: u32, mh: u32| (align_pow2(mw, w) / w as u64) * (align_pow2(mh, h) / h as u64);
+    let slice = if levels == 1 {
+        blocks(width, height) * block
+    } else {
+        // `offset` starts at one block for the tail; mips are laid from the first one before the tail down to level 0.
+        let mut offset = if first_mip_in_tail == levels { 0 } else { block };
+        for i in (0..first_mip_in_tail).rev() {
+            offset += blocks((width >> i).max(1), (height >> i).max(1)) * block;
+        }
+        offset
+    };
+    Ok(slice * layers.max(1) as u64)
 }
 
 /// The bytes of a depth target's HTILE (`HwlComputeHtileInfo`, one mip level). Only the 64KB_Z_X swizzle, pipe aligned.
@@ -107,7 +135,7 @@ pub fn htile_size(width: u32, height: u32, layers: u32, sw_mode: u32, pipe_align
     if sw_mode != SW_64KB_Z_X || !pipe_aligned || width == 0 || height == 0 {
         return Err(name::EXTENT_UNPROVEN);
     }
-    let (size_log2, w, h) = meta_block(false, 0);
+    let (size_log2, w, h) = meta_block(false, 0, true);
     let blocks = (align_pow2(width, w) / w as u64) * (align_pow2(height, h) / h as u64);
     Ok(blocks * (1u64 << size_log2) * layers.max(1) as u64)
 }
@@ -266,14 +294,14 @@ fn register_value(num: Num, width: u32, words: [u32; 2]) -> Result<vk::ClearColo
 
 /// The clear a DCC code asks for, on a colour target of `format`. `comp_swap`: CB_COLORn_INFO.COMP_SWAP; `words`:
 /// CB_COLORn_CLEAR_WORD0/1 (used by the register code only).
-pub fn dcc_clear(code: DccCode, format: vk::Format, comp_swap: u32, words: [u32; 2]) -> Result<vk::ClearColorValue, &'static str> {
+pub fn dcc_clear(code: DccCode, format: vk::Format, comp_swap: u32, words: Option<[u32; 2]>) -> Result<vk::ClearColorValue, &'static str> {
     match code {
         // Every bit 0 is zero in every colour format.
         DccCode::C0000 => Ok(if is_int(format) { vk::ClearColorValue { uint32: [0; 4] } } else { vk::ClearColorValue { float32: [0.0; 4] } }),
         DccCode::C0001 | DccCode::C1110 | DccCode::C1111 => {
-            // Alpha is channel 3 only for four components of the standard swap.
+            // Mixed codes need channel 3 to be alpha. All-one is independent of component order.
             let (num, width) = match rgba(format) {
-                Some(f) if comp_swap == 0 => f,
+                Some(f) if comp_swap == 0 || code == DccCode::C1111 => f,
                 _ => return Err(name::DCC_ALPHA_UNPROVEN),
             };
             let v = match code {
@@ -283,8 +311,8 @@ pub fn dcc_clear(code: DccCode, format: vk::Format, comp_swap: u32, words: [u32;
             };
             Ok(one_or_zero(num, width, v))
         }
-        DccCode::Register => match rgba(format) {
-            Some((num, width)) if comp_swap == 0 => register_value(num, width, words),
+        DccCode::Register => match (rgba(format), words) {
+            (Some((num, width)), Some(words)) if comp_swap == 0 => register_value(num, width, words),
             _ => Err(name::CLEAR_WORD_UNPROVEN),
         },
     }
@@ -363,11 +391,11 @@ pub struct MetaFill {
 /// What a target's metadata range finds among the pending fills.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Found {
-    /// No fill touches the range's first byte.
+    /// No fill touches the range.
     None,
     /// A fill holds the whole range.
     Whole(MetaFill),
-    /// A fill holds the first byte but not the whole range.
+    /// A fill touches the range without proving the whole range.
     Partial(MetaFill),
 }
 
@@ -404,19 +432,34 @@ impl Pending {
     /// A proven fill of `lo..hi` with `word` (the second fill replaces the first where they overlap).
     pub fn add(&mut self, lo: u64, hi: u64, word: u32) {
         self.subtract(lo, hi);
-        if lo < hi {
-            self.fills.push(MetaFill { lo, hi, word, index: self.seen });
+        // A metadata word must have the same byte phase throughout the range. The compute proof emits aligned stores.
+        if lo < hi && (lo | hi) & 3 == 0 {
+            let at = self.fills.partition_point(|f| f.lo < lo);
+            self.fills.insert(at, MetaFill { lo, hi, word, index: self.seen });
         }
         self.seen += 1;
     }
 
-    /// The fill that holds the metadata `lo..hi`.
+    /// The fill that holds the metadata `lo..hi`. A game clears one metadata block with several fills (a memset in pieces):
+    /// fills that follow each other with no gap and carry one word hold the range together, as one fill (the first piece's
+    /// number). A gap, or a piece with another word, leaves the range partial: its clear value is not one value.
     pub fn find(&self, lo: u64, hi: u64) -> Found {
-        match self.fills.iter().find(|f| f.lo <= lo && lo < f.hi) {
-            Some(&f) if hi <= f.hi => Found::Whole(f),
-            Some(&f) => Found::Partial(f),
-            None => Found::None,
+        if lo >= hi {
+            return Found::None;
         }
+        let at = self.fills.partition_point(|f| f.hi <= lo);
+        let Some(&first) = self.fills.get(at).filter(|f| f.lo < hi) else { return Found::None };
+        if first.lo > lo {
+            return Found::Partial(first);
+        }
+        let mut end = first.hi;
+        for next in &self.fills[at + 1..] {
+            if end >= hi || next.lo != end || next.word != first.word {
+                break;
+            }
+            end = next.hi;
+        }
+        if end >= hi { Found::Whole(MetaFill { hi: end, ..first }) } else { Found::Partial(first) }
     }
 
     /// A target took the metadata `lo..hi`: no later target takes it again.
@@ -450,12 +493,28 @@ mod tests {
             htile_size(1024, 512, 1, 25, true),
             htile_size(1024, 512, 1, 24, false),
             dcc_size(3840, 2160, 1, 8, 25, true, 1, false),
-            dcc_size(3840, 2160, 1, 8, 27, false, 1, false),
             dcc_size(3840, 2160, 1, 8, 27, true, 2, false),
             dcc_size(3840, 2160, 1, 8, 27, true, 1, true),
         ] {
             assert_eq!(r, Err(name::EXTENT_UNPROVEN));
         }
+    }
+
+    #[test]
+    fn a_dcc_mip_chain_is_sized_by_its_blocks_and_tail() {
+        // The game's own fill: a 1920x1080 RGBA16F texture of 4 levels (no mip in the tail) has 0x1d000 bytes of DCC:
+        // 512x256 blocks of 4 KiB: 4x5 + 2x3 + 1x2 + 1x1 blocks.
+        assert_eq!(dcc_size_chain(1920, 1080, 1, 8, 27, true, 1, false, 4, 4), Ok(0x1d000));
+        // The pipe alignment does not change a 64 KiB mode's block here (addrlib: `Min(16, 12)` against 12).
+        assert_eq!(dcc_size_chain(1920, 1080, 1, 8, 27, false, 1, false, 4, 4), Ok(0x1d000));
+        assert_eq!(dcc_size(3840, 2160, 1, 8, 27, false, 1, false), Ok(0x48000));
+        // A tail adds one block in front of the mips before it; slices repeat the chain.
+        // 256x256 at 4 bytes: 512x512 blocks hold each mip in one block: four mips and the tail are five blocks.
+        assert_eq!(dcc_size_chain(256, 256, 1, 4, 27, true, 1, false, 9, 4), Ok(0x5000));
+        assert_eq!(dcc_size_chain(1920, 1080, 3, 8, 27, true, 1, false, 4, 4), Ok(3 * 0x1d000));
+        // A chain whose tail starts past its length is unproven; so is a mode other than 64KB_R_X.
+        assert_eq!(dcc_size_chain(1920, 1080, 1, 8, 27, true, 1, false, 4, 5), Err(name::EXTENT_UNPROVEN));
+        assert_eq!(dcc_size_chain(1920, 1080, 1, 8, 25, true, 1, false, 4, 4), Err(name::EXTENT_UNPROVEN));
     }
 
     #[test]
@@ -478,41 +537,43 @@ mod tests {
         use vk::Format as F;
         // 0x00 is exact in every colour format.
         unsafe {
-            assert_eq!(dcc_clear(DccCode::C0000, F::R16G16B16A16_SFLOAT, 0, [0; 2]).unwrap().float32, [0.0; 4]);
-            assert_eq!(dcc_clear(DccCode::C0000, F::R8_UINT, 0, [0; 2]).unwrap().uint32, [0; 4]);
+            assert_eq!(dcc_clear(DccCode::C0000, F::R16G16B16A16_SFLOAT, 0, None).unwrap().float32, [0.0; 4]);
+            assert_eq!(dcc_clear(DccCode::C0000, F::R8_UINT, 0, None).unwrap().uint32, [0; 4]);
             // 0xC0 and 0x40 and 0x80: 1.0, the unsigned maximum, the signed maximum.
-            assert_eq!(dcc_clear(DccCode::C1111, F::R8G8B8A8_UNORM, 0, [0; 2]).unwrap().float32, [1.0; 4]);
-            assert_eq!(dcc_clear(DccCode::C0001, F::R16G16B16A16_SFLOAT, 0, [0; 2]).unwrap().float32, [0.0, 0.0, 0.0, 1.0]);
-            assert_eq!(dcc_clear(DccCode::C1110, F::R8G8B8A8_UINT, 0, [0; 2]).unwrap().uint32, [255, 255, 255, 0]);
-            assert_eq!(dcc_clear(DccCode::C1111, F::R16G16B16A16_SINT, 0, [0; 2]).unwrap().int32, [32767; 4]);
-            assert_eq!(dcc_clear(DccCode::C1111, F::R32G32B32A32_UINT, 0, [0; 2]).unwrap().uint32, [u32::MAX; 4]);
+            assert_eq!(dcc_clear(DccCode::C1111, F::R8G8B8A8_UNORM, 0, None).unwrap().float32, [1.0; 4]);
+            assert_eq!(dcc_clear(DccCode::C1111, F::R8G8B8A8_UNORM, 1, None).unwrap().float32, [1.0; 4]);
+            assert_eq!(dcc_clear(DccCode::C0001, F::R16G16B16A16_SFLOAT, 0, None).unwrap().float32, [0.0, 0.0, 0.0, 1.0]);
+            assert_eq!(dcc_clear(DccCode::C1110, F::R8G8B8A8_UINT, 0, None).unwrap().uint32, [255, 255, 255, 0]);
+            assert_eq!(dcc_clear(DccCode::C1111, F::R16G16B16A16_SINT, 0, None).unwrap().int32, [32767; 4]);
+            assert_eq!(dcc_clear(DccCode::C1111, F::R32G32B32A32_UINT, 0, None).unwrap().uint32, [u32::MAX; 4]);
         }
         // Alpha is not proven for another swap, a format of fewer channels or a packed one.
-        assert_eq!(dcc_clear(DccCode::C1111, F::R8G8B8A8_UNORM, 1, [0; 2]).err().unwrap(), name::DCC_ALPHA_UNPROVEN);
-        assert_eq!(dcc_clear(DccCode::C0001, F::R8G8_UNORM, 0, [0; 2]).err().unwrap(), name::DCC_ALPHA_UNPROVEN);
-        assert_eq!(dcc_clear(DccCode::C1110, F::A2B10G10R10_UNORM_PACK32, 0, [0; 2]).err().unwrap(), name::DCC_ALPHA_UNPROVEN);
+        assert_eq!(dcc_clear(DccCode::C1110, F::R8G8B8A8_UNORM, 1, None).err().unwrap(), name::DCC_ALPHA_UNPROVEN);
+        assert_eq!(dcc_clear(DccCode::C0001, F::R8G8_UNORM, 0, None).err().unwrap(), name::DCC_ALPHA_UNPROVEN);
+        assert_eq!(dcc_clear(DccCode::C1110, F::A2B10G10R10_UNORM_PACK32, 0, None).err().unwrap(), name::DCC_ALPHA_UNPROVEN);
     }
 
     #[test]
     fn a_register_clear_is_taken_only_when_the_bits_come_back() {
         use vk::Format as F;
         // 8888 unorm: R = 0x10, G = 0x20, B = 0x30, A = 0xFF.
-        let v = dcc_clear(DccCode::Register, F::R8G8B8A8_UNORM, 0, [0xFF30_2010, 0]).unwrap();
+        let v = dcc_clear(DccCode::Register, F::R8G8B8A8_UNORM, 0, Some([0xFF30_2010, 0])).unwrap();
         let f = unsafe { v.float32 };
         assert_eq!(f.map(|x| (x * 255.0).round() as u32), [0x10, 0x20, 0x30, 0xFF]);
         // 16 bit float: 1.0 (0x3C00), 0.5 (0x3800), -2.0 (0xC000), 0.
-        let v = dcc_clear(DccCode::Register, F::R16G16B16A16_SFLOAT, 0, [0x3800_3C00, 0x0000_C000]).unwrap();
+        let v = dcc_clear(DccCode::Register, F::R16G16B16A16_SFLOAT, 0, Some([0x3800_3C00, 0x0000_C000])).unwrap();
         assert_eq!(unsafe { v.float32 }, [1.0, 0.5, -2.0, 0.0]);
         // A NaN (0x7E00) is refused; the most negative snorm code has no bit-exact value.
-        assert_eq!(dcc_clear(DccCode::Register, F::R16G16B16A16_SFLOAT, 0, [0x0000_7E00, 0]).err().unwrap(), name::CLEAR_INEXACT);
-        assert_eq!(dcc_clear(DccCode::Register, F::R8G8B8A8_SNORM, 0, [0x0000_0080, 0]).err().unwrap(), name::CLEAR_INEXACT);
+        assert_eq!(dcc_clear(DccCode::Register, F::R16G16B16A16_SFLOAT, 0, Some([0x0000_7E00, 0])).err().unwrap(), name::CLEAR_INEXACT);
+        assert_eq!(dcc_clear(DccCode::Register, F::R8G8B8A8_SNORM, 0, Some([0x0000_0080, 0])).err().unwrap(), name::CLEAR_INEXACT);
         // Integers are exact; a signed value is sign extended.
-        let v = dcc_clear(DccCode::Register, F::R8G8B8A8_SINT, 0, [0x0000_00FF, 0]).unwrap();
+        let v = dcc_clear(DccCode::Register, F::R8G8B8A8_SINT, 0, Some([0x0000_00FF, 0])).unwrap();
         assert_eq!(unsafe { v.int32 }, [-1, 0, 0, 0]);
         // 32 bit components do not fit the two words; sRGB and another swap are unproven.
-        assert_eq!(dcc_clear(DccCode::Register, F::R32G32B32A32_UINT, 0, [0; 2]).err().unwrap(), name::CLEAR_WORD_UNPROVEN);
-        assert_eq!(dcc_clear(DccCode::Register, F::R8G8B8A8_SRGB, 0, [0; 2]).err().unwrap(), name::CLEAR_WORD_UNPROVEN);
-        assert_eq!(dcc_clear(DccCode::Register, F::R8G8B8A8_UNORM, 1, [0; 2]).err().unwrap(), name::CLEAR_WORD_UNPROVEN);
+        assert_eq!(dcc_clear(DccCode::Register, F::R32G32B32A32_UINT, 0, Some([0; 2])).err().unwrap(), name::CLEAR_WORD_UNPROVEN);
+        assert_eq!(dcc_clear(DccCode::Register, F::R8G8B8A8_SRGB, 0, Some([0; 2])).err().unwrap(), name::CLEAR_WORD_UNPROVEN);
+        assert_eq!(dcc_clear(DccCode::Register, F::R8G8B8A8_UNORM, 1, Some([0; 2])).err().unwrap(), name::CLEAR_WORD_UNPROVEN);
+        assert_eq!(dcc_clear(DccCode::Register, F::R8G8B8A8_UNORM, 0, None).err().unwrap(), name::CLEAR_WORD_UNPROVEN);
     }
 
     #[test]
@@ -574,6 +635,20 @@ mod tests {
         assert_eq!(f.index, 2);
         p.take(0x1000, 0x1000 + 0x48000);
         assert!(p.is_empty());
+        // A memset in pieces: fills that follow each other with one word hold the range together; a gap or another word does not.
+        let mut q = Pending::default();
+        for i in 0..8u64 {
+            q.add(0x10_0000 + i * 0x10000, 0x10_0000 + (i + 1) * 0x10000, 0);
+        }
+        assert!(matches!(q.find(0x10_0000, 0x10_0000 + 0x80000), Found::Whole(f) if f.lo == 0x10_0000 && f.hi == 0x18_0000 && f.word == 0));
+        assert!(matches!(q.find(0x10_0000, 0x10_0000 + 0x90000), Found::Partial(_)));
+        q.add(0x13_0000, 0x14_0000, 7);
+        assert!(matches!(q.find(0x10_0000, 0x10_0000 + 0x80000), Found::Partial(_)));
+        q.take(0x10_0000, 0x11_0000);
+        assert!(matches!(q.find(0x10_0000, 0x12_0000), Found::Partial(_)));
+        q.take(0x10_0000, 0x12_0000);
+        q.add(0x10_0000, 0x11_0000, 0);
+        assert!(matches!(q.find(0x10_0000, 0x12_0000), Found::Partial(_)));
         // A write over a fill removes it.
         p.add(0, 0x100, 0x40404040);
         p.subtract(0x40, 0x80);

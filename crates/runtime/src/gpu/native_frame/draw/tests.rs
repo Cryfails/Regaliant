@@ -7,6 +7,7 @@ use crate::gpu::native_frame::compute::{ComputeId, ComputeStore, CsBinding, CsPr
 use crate::gpu::native_frame::issue::seam::fakes::{HoleList, OneRun};
 use crate::gpu::native_frame::issue::seam::{self, HoleSink, Io, Recorder, ShaderStore, Unrun, hole};
 use crate::gpu::native_frame::regs::Space;
+use crate::gpu::native_frame::drawstate as ds;
 use ash::vk::Handle;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -59,17 +60,23 @@ impl DrawDevice for FakeDev {
     fn push_descriptors(&mut self, _cb: vk::CommandBuffer, _layout: vk::PipelineLayout, writes: &[DescWrite]) {
         self.log.borrow_mut().push(format!("desc {writes:?}"));
     }
+    fn bind_set(&mut self, _cb: vk::CommandBuffer, _layout: vk::PipelineLayout, set_layout: vk::DescriptorSetLayout, writes: &[DescWrite]) -> Result<(), &'static str> {
+        self.log.borrow_mut().push(format!("set {} {writes:?}", set_layout.as_raw()));
+        Ok(())
+    }
     fn push_sgpr_bases(&mut self, _cb: vk::CommandBuffer, _layout: vk::PipelineLayout, bases: [u32; 2]) {
         self.log.borrow_mut().push(format!("sgpr_pc {bases:?}"));
     }
-    fn draw(&mut self, cb: vk::CommandBuffer, vertices: u32) {
-        self.log.borrow_mut().push(format!("draw cb{} {vertices}", cb.as_raw()));
+    fn draw(&mut self, cb: vk::CommandBuffer, vertices: u32, instances: u32) {
+        let x = if instances == 1 { String::new() } else { format!(" x{instances}") };
+        self.log.borrow_mut().push(format!("draw cb{} {vertices}{x}", cb.as_raw()));
     }
     fn bind_index(&mut self, cb: vk::CommandBuffer, buffer: vk::Buffer, offset: u64, ty: vk::IndexType) {
         self.log.borrow_mut().push(format!("bind_index cb{} {} {offset:#x} {ty:?}", cb.as_raw(), buffer.as_raw()));
     }
-    fn draw_indexed(&mut self, cb: vk::CommandBuffer, count: u32) {
-        self.log.borrow_mut().push(format!("draw_indexed cb{} {count}", cb.as_raw()));
+    fn draw_indexed(&mut self, cb: vk::CommandBuffer, count: u32, instances: u32) {
+        let x = if instances == 1 { String::new() } else { format!(" x{instances}") };
+        self.log.borrow_mut().push(format!("draw_indexed cb{} {count}{x}", cb.as_raw()));
     }
     fn draw_indexed_indirect(&mut self, cb: vk::CommandBuffer, buffer: vk::Buffer, offset: u64, count: u32, stride: u32) {
         self.log.borrow_mut().push(format!("draw_indexed_indirect cb{} {} {offset:#x} {count} {stride}", cb.as_raw(), buffer.as_raw()));
@@ -160,6 +167,10 @@ impl seam::Arena for Spy {
         if self.gpu_written.iter().any(|w| w.base < r.base + r.len && r.base < w.base + w.len) {
             return Err(cs_refusal::DESC_BLOCK_GPU_WRITTEN);
         }
+        self.inner.read(r, out)
+    }
+    fn read_stand_in(&self, r: GuestRange, out: &mut [u8]) -> Result<(), &'static str> {
+        self.reads.borrow_mut().push(r);
         self.inner.read(r, out)
     }
     fn save_hole(&self, r: GuestRange) -> Option<&str> {
@@ -270,7 +281,9 @@ fn program(bindings: Vec<(GfxStage, CsBinding)>, pixel: bool) -> Arc<GraphicsPro
         #[cfg(feature = "loop-watchdog")]
         watchdogs: Vec::new(),
         storage_images: Vec::new(),
+        compare_samplers: Vec::new(),
         ps_early_tests: false,
+        push: true,
         mrt: [None; 8],
     })
 }
@@ -392,6 +405,10 @@ fn regs_with(base: u64) -> Regs {
     set(&mut r, 0x28C38, !0);
     set(&mut r, 0x28C3C, !0);
     set(&mut r, 0x28808, 0x00CC0010);
+    // PA_CL_CLIP_CNTL: DX_CLIP_SPACE_DEF (bit 19), the z clip on.
+    set(&mut r, 0x28810, 1 << 19);
+    // PA_SC_CLIPRECT_RULE: every clip rectangle combination passes.
+    set(&mut r, 0x2820C, 0xFFFF);
     set(&mut r, 0x28238, 0xF);
     set(&mut r, 0x2823C, 0xF);
     set(&mut r, 0x28714, 0x4);
@@ -434,6 +451,7 @@ fn io(code_hash: u64, bindings: Vec<tr::Binding>, resources: Vec<Resolved>) -> S
         batched: false,
         sample_uses: Vec::new(),
         image_uses: Vec::new(),
+        compare_pairs: Vec::new(),
         unbounded_store: None,
         class_agnostic: std::sync::Arc::from([]),
     }
@@ -465,6 +483,55 @@ fn count(log: &[String], prefix: &str) -> usize {
 // ---------------------------------------------------------------------------------------------
 // The draw
 // ---------------------------------------------------------------------------------------------
+
+/// A pixel stage that samples a table of two T#s, in a program whose layout is not a push layout.
+fn script_table(r: &mut Rig, entries: Vec<Option<Tsharp>>) {
+    let vs = io(0xaa, vec![bind(0, BindingKind::SgprData)], vec![]);
+    let ps = io(0xbb, vec![bind(2, BindingKind::SgprData), bind(3, BindingKind::ImageArray(0))], vec![Resolved::ImageTable(entries)]);
+    *r.script.borrow_mut() = Some(Ok((vs, Some(ps))));
+    let mut p = Arc::try_unwrap(program(vec![named(GfxStage::Pixel, 0, BindKind::ImageTable)], true)).unwrap();
+    p.push = false;
+    p.set_layout = vk::DescriptorSetLayout::from_raw(77);
+    r.store = Store(Ok(Arc::new(p)));
+}
+
+fn table_entry(word0: u32) -> Option<Tsharp> {
+    Some(Tsharp::decode(&[word0, 0, 0, 9 << 28, 0, 0, 0, 0]))
+}
+
+#[test]
+fn an_image_table_binds_every_entry_in_one_array_write_through_an_ordinary_set() {
+    let mut r = rig();
+    script_table(&mut r, vec![table_entry(0x1000), table_entry(0x2000)]);
+    assert_eq!(r.auto(&regs_with(0x10d0980000)), Verdict::Done);
+    r.close();
+    let log = r.take();
+    // Both textures are resolved, and the draw's descriptors are one write of two views into the program's own set.
+    assert_eq!(count(&log, "texture"), 2, "{log:#?}");
+    assert_eq!(count(&log, "desc "), 0, "a program over the push limit pushes nothing: {log:#?}");
+    let sets: Vec<&String> = log.iter().filter(|l| l.starts_with("set 77 ")).collect();
+    assert_eq!(sets.len(), 1, "{log:#?}");
+    assert_eq!(sets[0].matches("ImageTable").count(), 1, "{sets:?}");
+    assert_eq!(count(&log, "draw "), 1, "{log:#?}");
+}
+
+#[test]
+fn an_image_table_with_an_unusable_entry_is_refused_by_name_and_binds_nothing() {
+    let mut r = rig();
+    script_table(&mut r, vec![table_entry(0x1000), None]);
+    assert_eq!(r.auto(&regs_with(0x10d0980000)), Verdict::Skip(refusal::IMAGE_TABLE_ENTRY));
+    assert_eq!(count(&r.take(), "draw "), 0);
+}
+
+#[test]
+fn a_program_with_a_push_layout_still_pushes_its_descriptors() {
+    let mut r = rig();
+    script_textured(&mut r, 0x1000, 0x10_0100);
+    assert_eq!(r.auto(&regs_with(0x10d0980000)), Verdict::Done);
+    r.close();
+    let log = r.take();
+    assert_eq!((count(&log, "desc "), count(&log, "set ")), (1, 0), "{log:#?}");
+}
 
 #[test]
 fn a_store_miss_skips_the_draw_and_names_its_hole_with_the_screen_area() {
@@ -688,15 +755,18 @@ fn only_draw_index_auto_with_one_instance_and_no_predicate_is_drawn() {
     let regs = regs_with(0x10d0980000);
     assert_eq!(r.draw(&regs, op::DRAW_INDEX_2, &[3, 0], 1, false), Verdict::SkipDetail(refusal::DRAW_OPCODE_UNSUPPORTED, op::DRAW_INDEX_2));
     assert_eq!(r.draw(&regs, op::DRAW_INDEX_AUTO, &[3, 2], 1, true), Verdict::Skip(refusal::DRAW_PREDICATED));
-    assert_eq!(r.draw(&regs, op::DRAW_INDEX_AUTO, &[3, 2], 2, false), Verdict::SkipDetail(refusal::DRAW_INSTANCES, 2));
+    // Two instances are vkCmdDraw's instance count: NUM_INSTANCES is RADV's instanceCount.
+    assert_eq!(r.draw(&regs, op::DRAW_INDEX_AUTO, &[3, 2], 2, false), Verdict::Done);
+    r.close();
+    assert!(r.take().iter().any(|l| l.starts_with("draw cb") && l.ends_with(" 3 x2")));
     // The other forms refuse by name, with the opcode.
     for opcode in [op::DRAW_INDEX_MULTI_AUTO, op::DRAW_INDIRECT_MULTI] {
         assert_eq!(r.draw(&regs, opcode, &[3, 2], 1, false), Verdict::SkipDetail(refusal::DRAW_OPCODE_UNSUPPORTED, opcode));
     }
-    assert_eq!(r.holes.0.len(), 5);
+    assert_eq!(r.holes.0.len(), 4);
     // A draw of no vertices records nothing and is no hole.
     assert_eq!(r.draw(&regs, op::DRAW_INDEX_AUTO, &[0, 2], 1, false), Verdict::Done);
-    assert_eq!(r.holes.0.len(), 5);
+    assert_eq!(r.holes.0.len(), 4);
     assert!(r.take().is_empty());
 }
 
@@ -712,7 +782,6 @@ fn bindings_this_lane_does_not_bind_refuse_by_name() {
     for (kind, name) in [
         (BindingKind::Gds, "binding_kind_unsupported:gds"),
         (BindingKind::CompareSampler(0), refusal::COMPARE_SAMPLER),
-        (BindingKind::ImageArray(0), "binding_kind_unsupported:image_array"),
         (BindingKind::StorageImageMips(0), "binding_kind_unsupported:storage_image_mips"),
         (BindingKind::ImageAlt(0), "binding_kind_unsupported:image_alt"),
     ] {
@@ -726,6 +795,20 @@ fn bindings_this_lane_does_not_bind_refuse_by_name() {
     vs.address_mode = true;
     *r.script.borrow_mut() = Some(Ok((vs, Some(io(0xbb, vec![], vec![])))));
     assert_eq!(r.auto(&regs_with(0x10d0980000)), Verdict::Skip(refusal::ADDRESS_MODE));
+}
+
+#[test]
+fn compare_sampler_requires_a_pair_and_the_exact_store_slot() {
+    let mut stage = io(0, vec![bind(3, BindingKind::CompareSampler(0))], vec![]);
+    assert_eq!(stage.items().unwrap_err(), refusal::COMPARE_SAMPLER);
+    stage.compare_pairs.push((1, 0));
+    let items = stage.items().unwrap();
+    assert!(matches!(items.as_slice(), [Item::CompareSampler { binding: 3, res: 0 }]));
+
+    let mut program = program(vec![named(GfxStage::Pixel, 0, BindKind::Sampler)], true);
+    assert_eq!(check_program(&program, GfxStage::Pixel, &items), Err(refusal::STORE_BINDINGS_DIFFER));
+    Arc::get_mut(&mut program).unwrap().compare_samplers.push((GfxStage::Pixel, 0, 3));
+    assert_eq!(check_program(&program, GfxStage::Pixel, &items), Ok(()));
 }
 
 /// A pixel stage with a loop: its SGPR block and the translation's watchdog binding.
@@ -1135,27 +1218,50 @@ fn what_the_registers_cannot_prove_refuses_by_name() {
     };
     expect(&|r| { r.set(Space::Uc, 0x242, 7); }, refusal::RECT_LIST);
     expect(&|r| { r.set(Space::Uc, 0x242, 0x11); }, refusal::RECT_LIST);
-    expect(&|r| { r.set(Space::Uc, 0x242, 20); }, refusal::PRIMITIVE_UNSUPPORTED);
+    expect(&|r| { r.set(Space::Uc, 0x242, 20); }, ds::refusal::PRIMITIVE_QUAD);
     // The transform is off: the old core falls back to the render area; native names it.
-    expect(&|r| set(r, 0x28818, 0), refusal::VIEWPORT_TRANSFORM_OFF);
-    expect(&|r| set(r, 0x28814, 1 << 3), refusal::POLYGON_MODE);
-    // The dual mode with a back type of lines is not the fill the pipeline draws.
-    expect(&|r| set(r, 0x28814, (1 << 3) | (2 << 5) | (1 << 8)), refusal::POLYGON_MODE);
+    expect(&|r| set(r, 0x28818, 0), ds::refusal::VIEWPORT_TRANSFORM);
+    // The dual mode with both types points: the point size is the shader's, and the translated stages write none.
+    expect(&|r| set(r, 0x28814, 1 << 3), ds::refusal::POINT_SIZE);
+    // The dual mode with another type for each face is not one Vulkan polygon mode.
+    expect(&|r| set(r, 0x28814, (1 << 3) | (2 << 5) | (1 << 8)), ds::refusal::POLYGON_FACES);
     // The dual mode with triangles for both faces (the title frame's 0x1000248) is the fill.
     let mut dual = base.clone();
     set(&mut dual, 0x28814, (1 << 3) | (2 << 5) | (2 << 8));
     assert!(state(&dual, 1).is_ok());
-    expect(&|r| set(r, 0x28C38, 0xFFFF), refusal::SAMPLE_MASK);
-    // A raster op other than COPY (0xCC).
-    expect(&|r| set(r, 0x28808, 0x00880010), refusal::LOGIC_OP);
+    expect(&|r| set(r, 0x28C38, 0xFFFF), ds::refusal::SAMPLE_MASK_PIXELS);
+    // A raster op the register database does not name.
+    expect(&|r| set(r, 0x28808, 0x00050010), ds::refusal::LOGIC_OP_UNNAMED);
+    // The clip volume: the -1..1 clip space, a user clip plane, one Z clip disabled with the clamp off.
+    expect(&|r| set(r, 0x28810, 0), ds::refusal::CLIP_SPACE);
+    expect(&|r| set(r, 0x28810, (1 << 19) | 1), ds::refusal::CLIP_PLANES);
+    // Stream output.
+    expect(&|r| set(r, 0x28B94, 1), ds::refusal::STREAMOUT);
+    // A render target index output.
+    expect(&|r| set(r, 0x2881C, 1 << 18), ds::refusal::VS_OUT_LAYER);
+}
+
+#[test]
+fn a_logic_op_is_vulkans_on_a_target_that_takes_one_and_a_named_refusal_elsewhere() {
+    let mut regs = regs_with(0x10d0980000);
+    // ROP3 AND (0x88) on the unorm target of the rig: Vulkan's AND for the draw.
+    set(&mut regs, 0x28808, 0x00880010);
+    let s = state(&regs, 1);
+    match s {
+        Ok(s) => assert!(s.logic_enable && s.logic_op == Some(vk::LogicOp::AND)),
+        Err(e) => assert_eq!(e, ds::refusal::LOGIC_OP_FLOAT, "the rig's target is a float one"),
+    }
+    // With a blend enabled on the slot the logic op replaces it: refused.
+    set(&mut regs, 0x28780, (1 << 30) | 1 | (1 << 8));
+    assert!(matches!(state(&regs, 1), Err(e) if e == ds::refusal::LOGIC_OP_BLEND || e == ds::refusal::LOGIC_OP_FLOAT));
 }
 
 #[test]
 fn raster_kill_discards_and_depth_tests_follow_the_registers() {
     let mut regs = regs_with(0x10d0980000);
-    set(&mut regs, 0x28810, 1 << 22);
+    set(&mut regs, 0x28810, (1 << 19) | (1 << 22));
     assert!(state(&regs, 1).unwrap().rasterizer_discard);
-    set(&mut regs, 0x28810, 0);
+    set(&mut regs, 0x28810, 1 << 19);
     // Depth: D16, test + write, GREATER_OR_EQUAL (6), reversed Z.
     set(&mut regs, 0x28040, 1);
     set(&mut regs, 0x2801C, (2159 << 16) | 3839);
@@ -1219,6 +1325,29 @@ fn a_draw_that_writes_nothing_is_inert_and_draws_no_pixel_and_asks_no_store() {
         assert!(inert(&regs, &[&vs, ps.as_ref().unwrap()]));
         assert!(inert(&regs, &[&vs]));
     }
+}
+
+#[test]
+fn a_metadata_draw_whose_stages_did_not_prepare_is_inert_when_its_code_stores_nothing() {
+    // The stages' descriptors cannot be read (a block the GPU wrote this frame): the registers write nothing and the code
+    // stores nothing, so the draw is as inert as the one whose stages prepared.
+    CODE_ONLY.with(|c| *c.borrow_mut() = Some(Ok(vec![])));
+    let mut r = rig();
+    *r.script.borrow_mut() = Some(Err(refusal::STAGE_PREPARE_FAILED));
+    assert_eq!(r.auto(&decompress_regs()), Verdict::Done);
+    assert!(r.take().is_empty() && r.holes.0.is_empty());
+    // Must change nothing: an ordinary draw (a colour slot written) that does not prepare is still refused,
+    let mut r = rig();
+    *r.script.borrow_mut() = Some(Err(refusal::STAGE_PREPARE_FAILED));
+    assert_eq!(r.auto(&regs_with(0x10d0980000)), Verdict::Skip(refusal::STAGE_PREPARE_FAILED));
+    // and so is a draw with no effect in its registers whose code stores, or whose code is not known.
+    for code in [Ok(vec![code_buffer_store()]), Err("store_flat"), Err("draw_stages_unprepared")] {
+        CODE_ONLY.with(|c| *c.borrow_mut() = Some(code));
+        let mut r = rig();
+        *r.script.borrow_mut() = Some(Err(refusal::STAGE_PREPARE_FAILED));
+        assert_eq!(r.auto(&decompress_regs()), Verdict::Skip(refusal::STAGE_PREPARE_FAILED));
+    }
+    CODE_ONLY.with(|c| *c.borrow_mut() = None);
 }
 
 #[test]
@@ -1483,8 +1612,24 @@ fn offset_2_refuses_what_it_cannot_prove_by_name() {
     r.index_base = INDEX_AT;
     assert_eq!(r.draw(&index_regs(0), op::DRAW_INDEX_OFFSET_2, &[64, 0, 6, 2], 1, false), Verdict::Skip(refusal::DRAW_INITIATOR));
     // One instance and no predicate, as for DRAW_INDEX_AUTO.
-    assert_eq!(r.draw(&index_regs(0), op::DRAW_INDEX_OFFSET_2, &[64, 0, 6, 0], 2, false), Verdict::SkipDetail(refusal::DRAW_INSTANCES, 2));
+    assert_eq!(r.draw(&index_regs(0), op::DRAW_INDEX_OFFSET_2, &[64, 0, 6, 0], 2, false), Verdict::Done);
     assert_eq!(r.draw(&index_regs(0), op::DRAW_INDEX_OFFSET_2, &[64, 0, 6, 0], 1, true), Verdict::Skip(refusal::DRAW_PREDICATED));
+}
+
+#[test]
+fn draw_index_2_is_the_offset_draw_over_the_index_base_it_carries() {
+    let mut r = indexed_rig();
+    let regs = index_regs(0);
+    let (lo, hi) = (INDEX_AT as u32, (INDEX_AT >> 32) as u32);
+    assert_eq!(r.draw(&regs, op::DRAW_INDEX_2, &[64, lo, hi, 6, 0], 1, false), Verdict::Done);
+    r.close();
+    assert_eq!(count(&r.take(), "draw_indexed"), 1);
+    // A count past the max size, a base that is not a multiple of the index width, and a draw initiator that is not the plain one.
+    assert_eq!(r.draw(&regs, op::DRAW_INDEX_2, &[4, lo, hi, 6, 0], 1, false), Verdict::Skip(refusal::INDEX_PAST_MAX_SIZE));
+    assert_eq!(r.draw(&regs, op::DRAW_INDEX_2, &[64, lo + 1, hi, 6, 0], 1, false), Verdict::Skip(refusal::INDEX_BASE_MISALIGNED));
+    assert_eq!(r.draw(&regs, op::DRAW_INDEX_2, &[64, lo, hi, 6, 2], 1, false), Verdict::Skip(refusal::DRAW_INITIATOR));
+    // No indices: nothing to draw, nothing refused.
+    assert_eq!(r.draw(&regs, op::DRAW_INDEX_2, &[64, lo, hi, 0, 0], 1, false), Verdict::Done);
 }
 
 #[test]
@@ -1495,10 +1640,14 @@ fn a_restart_with_the_reset_index_of_the_width_is_the_vulkan_restart() {
     set(&mut regs, 0x28A94, 1);
     set(&mut regs, 0x2840C, 0xFFFF);
     assert_eq!(r.offset2(&regs, 64, 0, 6), Verdict::Done);
-    // A list with the restart bit on is no strip: nothing to prove.
+    // A list with the restart bit on: Vulkan's restart is defined for strips and fans (a list needs a feature the device is
+    // not brought up with), and no source says where the hardware restarts a list: named.
     let mut regs = index_regs(0);
     set(&mut regs, 0x28A94, 1);
     set(&mut regs, 0x2840C, 0x1234);
+    assert_eq!(r.offset2(&regs, 64, 0, 6), Verdict::Skip(ds::refusal::RESTART_LIST));
+    // The restart bit off on a list: nothing to prove.
+    set(&mut regs, 0x28A94, 0);
     assert_eq!(r.offset2(&regs, 64, 0, 6), Verdict::Done);
 }
 
@@ -1995,6 +2144,39 @@ fn a_nonzero_base_vertex_or_start_instance_refuses_and_gpu_written_words_are_nam
 }
 
 #[test]
+fn run_all_asks_for_device_written_indirect_args_to_be_read_back_then_reads_them_as_the_cpu_view_holds_them() {
+    let regs = index_regs(1);
+    // The walk is asked for the range, and the draw is called again once it is in the CPU view: it is recorded, tainted by the
+    // stand-in that names it.
+    let mut r = indexed_rig();
+    r.unrun.run_all = true;
+    r.arena.gpu_written.push(GuestRange { base: ARGS_AT, len: 0x1000 });
+    assert_eq!(r.indexed_indirect(&regs, 0x40), Verdict::Skip(refusal::READ_BACK_ASKED));
+    let wants = r.lane.take_wants();
+    assert_eq!(wants.len(), 1);
+    assert!(wants[0].base <= ARGS_AT + 0x40 && ARGS_AT + 0x40 < wants[0].base + wants[0].len, "{wants:?}");
+    assert!(r.holes.0.is_empty() && r.unrun.taint.cmds.is_empty(), "asking names no hole and taints nothing");
+    r.arena.gpu_written.clear();
+    assert_eq!(r.indexed_indirect(&regs, 0x40), Verdict::Done);
+    let kinds: Vec<&str> = r.unrun.taint.cmds[&3].iter().map(|t| t.kind.as_str()).collect();
+    assert!(kinds.contains(&"stand_in:indirect_args_read_back"), "{kinds:?}");
+    // The same word is asked once: when it is still device-written the next call reads it as the CPU view holds it.
+    let mut r = indexed_rig();
+    r.unrun.run_all = true;
+    r.arena.gpu_written.push(GuestRange { base: ARGS_AT, len: 0x1000 });
+    assert_eq!(r.indexed_indirect(&regs, 0x40), Verdict::Skip(refusal::READ_BACK_ASKED));
+    let _ = r.lane.take_wants();
+    assert_eq!(r.indexed_indirect(&regs, 0x40), Verdict::Done);
+    let kinds: Vec<&str> = r.unrun.taint.cmds[&3].iter().map(|t| t.kind.as_str()).collect();
+    assert!(kinds.contains(&"stand_in:indirect_args_saved_bytes"), "{kinds:?}");
+    // Where it must change nothing: without run-all nothing is asked and the draw is as it was (drawn, the words named after it).
+    let mut r = indexed_rig();
+    r.arena.gpu_written.push(GuestRange { base: ARGS_AT, len: 0x1000 });
+    assert_eq!(r.indexed_indirect(&regs, 0x40), Verdict::Done);
+    assert!(r.lane.take_wants().is_empty() && r.unrun.taint.cmds.is_empty());
+}
+
+#[test]
 fn indirect_draws_whose_ranges_need_no_barrier_share_one_rendering_instance() {
     let regs = index_regs(1);
     for (barrier, begins) in [(false, 1), (true, 2)] {
@@ -2028,7 +2210,7 @@ fn viewport_reads_the_transform_register_not_the_restart_index() {
     assert!(state(&regs, 1).is_ok());
     set(&mut regs, 0x28818, 0);
     set(&mut regs, 0x2840C, 0x3F);
-    assert_eq!(state(&regs, 1).err(), Some(refusal::VIEWPORT_TRANSFORM_OFF));
+    assert_eq!(state(&regs, 1).err(), Some(ds::refusal::VIEWPORT_TRANSFORM));
 }
 
 #[test]
@@ -2497,4 +2679,15 @@ fn a_class_agnostic_image_gets_the_class_of_its_t_sharp_in_its_info_block_and_no
     let mut other = vec![7u32; 64];
     put_image_class(&s, 0, &s.texture(0).unwrap(), &mut other).unwrap();
     assert!(other.iter().all(|&w| w == 7));
+}
+
+#[test]
+fn a_depth_comparison_takes_2d_cube_and_array_views_and_nothing_else() {
+    // 2D, cube (and cube array), 2D array: taken. 3D, multisampled, buffer and the 1D kinds: not.
+    for ty in [9, 11, 13] {
+        assert!(compare_view_type(ty), "TYPE {ty}");
+    }
+    for ty in [0, 8, 10, 12, 14, 15] {
+        assert!(!compare_view_type(ty), "TYPE {ty}");
+    }
 }

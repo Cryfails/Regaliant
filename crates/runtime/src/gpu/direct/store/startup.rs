@@ -78,6 +78,25 @@ pub(in crate::gpu) fn load_shared_compute(
     super::computevk::load_shared(c, d, &root, &keys.compute)
 }
 
+/// The lax store's compute programs for the keys of a save, and the forms each entry records (`lax.txt`; test side only,
+/// `store/lax.rs`): `load_shared_compute`, and each entry's own file read.
+pub(in crate::gpu) fn load_lax_compute(
+    c: &runtime_vk::Ctx, lax_root: &Path, keys: &super::shared::KeyList,
+) -> Result<(super::compute::ComputeIndex, super::computevk::LoadReport, std::collections::BTreeMap<u64, Vec<&'static str>>), String> {
+    let d = c.direct.as_ref().ok_or("VK_EXT_shader_object is unavailable")?;
+    let root = super::shared::SharedRoot::open(lax_root, &Identity::query(c), false)?;
+    let (index, report) = super::computevk::load_shared(c, d, &root, &keys.compute)?;
+    let mut forms = std::collections::BTreeMap::new();
+    for &k in &keys.compute {
+        if root.has_entry(k) {
+            let file = super::child(&root.entry_dir(k)?, super::lax::ENTRY_FILE)?;
+            let text = std::fs::read_to_string(&file).map_err(|e| format!("{}: {e}", file.display()))?;
+            forms.insert(k, super::lax::parse_entry(&text));
+        }
+    }
+    Ok((index, report, forms))
+}
+
 /// The saved-frame replay's store (`native_frame::savedstore`): the store root and the capture folder it was built
 /// from, both chosen by the caller (no game, no protected store to compare with). The two must not overlap.
 pub(in crate::gpu) fn configure_saved(store: &Path, input: &Path) -> Result<(), String> {

@@ -278,10 +278,10 @@ impl DrawLane {
                             }
                         }
                     },
-                    Item::Sampler { res, .. } => match io.sampler(res) {
+                    Item::Sampler { res, .. } | Item::CompareSampler { res, .. } => match io.sampler(res) {
                         Err(n) => out.push(Reason::own(n)),
                         Ok(s) => {
-                            if let Some(n) = cx.images.survey_sampler(&s, io.uses_of(res)) {
+                            if let Some(n) = cx.images.survey_sampler_compare(&s, matches!(*item, Item::CompareSampler { .. }), io.uses_of(res)) {
                                 out.push(Reason::own(n));
                             }
                         }

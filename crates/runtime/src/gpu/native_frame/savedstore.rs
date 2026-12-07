@@ -58,7 +58,6 @@ fn kind_of(c: BindingClass) -> Option<BindKind> {
         BindingClass::Buffer => Some(BindKind::Buffer),
         BindingClass::Image => Some(BindKind::Image),
         BindingClass::Sampler => Some(BindKind::Sampler),
-        // The draw lane refuses these by their own names (`compare_sampler_unsupported`, `binding_kind_unsupported`).
         BindingClass::CompareSampler | BindingClass::Watchdog | BindingClass::StorageImage | BindingClass::Other => None,
     }
 }
@@ -79,8 +78,12 @@ fn program_of(e: GraphicsEntry) -> Result<GraphicsProgram, &'static str> {
         .into_iter()
         .flat_map(|(stage, list)| list.iter().filter(|b| b.kind == BindingClass::StorageImage).map(move |b| (stage, b.res, b.slot)))
         .collect();
+    let compare_samplers = [(GfxStage::Vertex, &e.vertex), (GfxStage::Pixel, &e.pixel)]
+        .into_iter()
+        .flat_map(|(stage, list)| list.iter().filter(|b| b.kind == BindingClass::CompareSampler).map(move |b| (stage, b.res, b.slot)))
+        .collect();
     let pixel = (o.shaders.fragment != ash::vk::ShaderEXT::null()).then_some(o.shaders.fragment);
-    Ok(GraphicsProgram { vertex: o.shaders.vertex, pixel, set_layout: o.set_layout, pipeline_layout: o.pipeline_layout, bindings, #[cfg(feature = "loop-watchdog")] watchdogs, storage_images, ps_early_tests: e.ps_early_tests, mrt: e.mrt })
+    Ok(GraphicsProgram { vertex: o.shaders.vertex, pixel, set_layout: o.set_layout, pipeline_layout: o.pipeline_layout, bindings, #[cfg(feature = "loop-watchdog")] watchdogs, storage_images, compare_samplers, ps_early_tests: e.ps_early_tests, mrt: e.mrt })
 }
 
 /// The file `storecap` writes next to the capture input's manifest: one `<packet address> <refusal name>` row for each

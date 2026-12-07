@@ -945,7 +945,7 @@ mod tests {
 
     fn store_of(keys: &[([u32; 4], bool)]) -> super::SamplerStore {
         use super::super::rres_sampler::{SamplerCaps, SamplerStore};
-        let caps = SamplerCaps { mirror_once: true, max_lod_bias: 15.0, max_anisotropy: 16.0, anisotropy: true };
+        let caps = SamplerCaps { mirror_once: true, max_lod_bias: 15.0, max_anisotropy: 16.0, anisotropy: true, non_seamless: false };
         let mut made = 100u64;
         SamplerStore::build(keys.iter().copied(), caps, 8, &mut |_| { made += 1; Ok(vk::Sampler::from_raw(made)) }).unwrap().0
     }

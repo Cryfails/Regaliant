@@ -103,6 +103,9 @@ pub mod refusal {
         }
     }
     pub const COMPARE_SAMPLER: &str = "compare_sampler_unsupported";
+    pub const COMPARE_SAMPLER_NOT_DEPTH: &str = "compare_sampler_not_depth";
+    pub const COMPARE_SAMPLER_FORMAT: &str = "compare_sampler_depth_format_unsupported";
+    pub const COMPARE_SAMPLER_SWIZZLE: &str = "compare_sampler_swizzle_unsupported";
     pub const ADDRESS_MODE: &str = "address_mode_unsupported";
     pub const BATCHED: &str = "batched_stage_unsupported";
     /// A V# whose OOB_SELECT says no range check (`Vsharp::byte_size`): nothing proves how far the shader reaches.
@@ -245,6 +248,8 @@ pub struct StageIo {
     pub sample_uses: Vec<(usize, usize, bool, u32)>,
     /// Per plan resource: the image operations the stage applies to it (`images::image_uses`).
     pub image_uses: Vec<ImageUses>,
+    /// Distinct depth-comparison sampling pairs: (image res, sampler res).
+    pub compare_pairs: Vec<(usize, usize)>,
     /// A write of the stage's code that no descriptor bounds (`rdna::analysis::unbounded_store`), by name.
     pub unbounded_store: Option<&'static str>,
 }
@@ -259,6 +264,19 @@ impl StageIo {
             (Resolved::Global(base, None), Some(res)) if res.kind == rdna::analysis::ResKind::Global => Resolved::Global(base, res.proven_extent.map(u64::from)),
             (r, _) => r,
         }).collect();
+        let mut compare_pairs = Vec::new();
+        let mut sample_uses: Vec<_> = tr.plan.inst_res.iter().filter_map(|(pc, &(img, smp))| {
+            let smp = smp?;
+            let ins = insts.binary_search_by_key(pc, |i| i.pc).ok().map(|k| &insts[k]);
+            let name = ins.and_then(|i| i.name());
+            if name.is_some_and(super::images::is_compare_sample) {
+                compare_pairs.push((img, smp));
+            }
+            Some((img, smp, name.is_some_and(is_plain_sample), ins.map_or(u32::MAX, |i| i.mimg_dim())))
+        }).collect();
+        sample_uses.sort_unstable();
+        compare_pairs.sort_unstable();
+        compare_pairs.dedup();
         StageIo {
             code_hash,
             bindings: tr.out.bindings.clone(),
@@ -274,17 +292,9 @@ impl StageIo {
             mrt_mask: tr.out.mrt_mask,
             address_mode: d.zero_page || d.has_marks || d.gpu_res != 0 || d.gpu_loads != 0,
             batched: tr.out.batched,
-            sample_uses: {
-                let mut v: Vec<(usize, usize, bool, u32)> = tr.plan.inst_res.iter().filter_map(|(pc, &(img, smp))| {
-                    let smp = smp?;
-                    let ins = insts.binary_search_by_key(pc, |i| i.pc).ok().map(|k| &insts[k]);
-                    let plain = ins.and_then(|i| i.name()).is_some_and(is_plain_sample);
-                    Some((img, smp, plain, ins.map_or(u32::MAX, |i| i.mimg_dim())))
-                }).collect();
-                v.sort_unstable();
-                v
-            },
+            sample_uses,
             image_uses: super::images::image_uses(insts, &tr.plan),
+            compare_pairs,
             unbounded_store: rdna::analysis::unbounded_store(insts),
         }
     }
@@ -366,6 +376,14 @@ pub(super) fn instance_of_header(h: u64, kind: u8, rd32: &dyn Fn(u64) -> Option<
 /// form when it names none. The header is read twice (the draw's own decode, `pair.instance`, and the census's); a pair
 /// whose two reads differ is refused, never looked up. A pair with no header address (stages from no guest memory) has
 /// only the first read.
+/// Whether a T# TYPE (RDNA2 ISA Table 45: 9 2D, 11 cube or cube array, 13 2D array) can be the image of a depth comparison.
+/// Vulkan: "OpImage*Dref* instructions must not consume an image whose Dim is 3D" (VUID-StandaloneSpirv-OpImage-04777);
+/// SPIR-V `OpImageSampleDref*Lod`: "The MS operand of the underlying OpTypeImage must be 0" (a multisampled image, T# TYPE
+/// 14 and 15, is not one) and the Dim is anything but Buffer. 1D and 1D array T#s (8, 12) are not built as images.
+pub(crate) fn compare_view_type(ty: u32) -> bool {
+    matches!(ty, 9 | 11 | 13)
+}
+
 fn instance_slot_of(issue: &Issue, pair: &StagePair) -> Result<Option<u8>, &'static str> {
     instance_slot_for(matches!(issue, Issue::Indirect { .. }), pair)
 }
@@ -770,6 +788,8 @@ pub enum Item {
     Buffer { binding: u32, res: usize },
     Image { binding: u32, res: usize },
     Sampler { binding: u32, res: usize },
+    /// The same S# with depth comparison on (`BindingKind::CompareSampler`): the sampler of its depth-compare instructions.
+    CompareSampler { binding: u32, res: usize },
     /// The stage's loop-watchdog scratch buffer: a slot of the draw lane's own zeroed buffer.
     #[cfg(feature = "loop-watchdog")]
     Watchdog { binding: u32 },
@@ -794,6 +814,8 @@ impl StageIo {
                 BindingKind::Buffer(res) => Item::Buffer { binding: b.binding, res },
                 BindingKind::Image(res) => Item::Image { binding: b.binding, res },
                 BindingKind::Sampler(res) => Item::Sampler { binding: b.binding, res },
+                BindingKind::CompareSampler(res) if self.compare_pairs.iter().any(|&(_, smp)| smp == res) =>
+                    Item::CompareSampler { binding: b.binding, res },
                 BindingKind::CompareSampler(_) => return Err(refusal::COMPARE_SAMPLER),
                 #[cfg(feature = "loop-watchdog")]
                 BindingKind::Watchdog => Item::Watchdog { binding: b.binding },
@@ -924,6 +946,7 @@ fn check_program(program: &GraphicsProgram, stage: GfxStage, items: &[Item]) -> 
             Item::Buffer { res, .. } => named(res, BindKind::Buffer),
             Item::Image { res, .. } => named(res, BindKind::Image),
             Item::Sampler { res, .. } => named(res, BindKind::Sampler),
+            Item::CompareSampler { binding, res } => program.compare_samplers.contains(&(stage, res as u32, binding)),
             #[cfg(feature = "loop-watchdog")]
             Item::Watchdog { binding } => program.watchdogs.contains(&(stage, binding)),
             Item::StorageImage { binding, res } => program.storage_images.contains(&(stage, res as u32, binding)),
@@ -966,7 +989,8 @@ struct Group {
     depth_read: Vec<[u32; 8]>,
     /// The T#s the pixel stage stores to, resolved for writing.
     storage: Vec<([u32; 8], Surface)>,
-    samplers: Vec<(([u32; 4], crate::gpu::native_pass::rres_sampler::SampleUses), vk::Sampler)>,
+    /// By the S# words, what the stage's instructions do with it, and whether it is the depth-compare variant.
+    samplers: Vec<((([u32; 4], crate::gpu::native_pass::rres_sampler::SampleUses), bool), vk::Sampler)>,
     buffers: Vec<((u64, u64), BufRef)>,
     declared: Vec<UseKey>,
     /// The index buffer bound inside this instance: (buffer, offset, type).
@@ -1931,7 +1955,7 @@ impl DrawLane {
                         needs.push(UseKey::Buffer { base: r.base, len: r.len, write: io.is_written(res) });
                     }
                     Item::Image { res, .. } => needs.push(UseKey::Texture(io.texture(res)?)),
-                    Item::Sampler { res, .. } => {
+                    Item::Sampler { res, .. } | Item::CompareSampler { res, .. } => {
                         io.sampler(res)?;
                     }
                     Item::StorageImage { res, .. } => needs.push(UseKey::StorageTexture(io.storage_texture(res)?)),
@@ -2057,7 +2081,12 @@ impl DrawLane {
                     }
                     Item::Sampler { binding, res } => {
                         let s = (io.sampler(res)?, io.uses_of(res));
-                        let (_, smp) = group.samplers.iter().find(|(k, _)| *k == s).ok_or(refusal::BINDING_MISMATCH)?;
+                        let (_, smp) = group.samplers.iter().find(|(k, _)| *k == (s, false)).ok_or(refusal::BINDING_MISMATCH)?;
+                        stage_writes.push(DescWrite::Sampler { binding, sampler: *smp });
+                    }
+                    Item::CompareSampler { binding, res } => {
+                        let s = (io.sampler(res)?, io.uses_of(res));
+                        let (_, smp) = group.samplers.iter().find(|(k, _)| *k == (s, true)).ok_or(refusal::BINDING_MISMATCH)?;
                         stage_writes.push(DescWrite::Sampler { binding, sampler: *smp });
                     }
                     Item::StorageImage { binding, res } => {
@@ -2319,17 +2348,42 @@ impl DrawLane {
                         }
                         g.textures.push((t, s));
                     }
-                    Item::Sampler { res, .. } => {
+                    Item::Sampler { res, .. } | Item::CompareSampler { res, .. } => {
+                        let compare = matches!(*item, Item::CompareSampler { .. });
                         let s = (io.sampler(res)?, io.uses_of(res));
-                        if g.samplers.iter().any(|(k, _)| *k == s) {
+                        if g.samplers.iter().any(|(k, _)| *k == (s, compare)) {
                             continue;
                         }
-                        let smp = cx.images.sampler_used(&s.0, s.1)?;
-                        g.samplers.push((s, smp));
+                        let smp = cx.images.sampler_compare(&s.0, compare, s.1)?;
+                        g.samplers.push(((s, compare), smp));
                     }
                     Item::Sgpr { .. } | Item::StorageImage { .. } => {}
                     #[cfg(feature = "loop-watchdog")]
                     Item::Watchdog { .. } => {}
+                }
+            }
+        }
+        // Vulkan Sampling: a Dref instruction on a depth/stencil format needs "VK_IMAGE_ASPECT_DEPTH_BIT".
+        // VUID-vkCmdDraw-None-06479: "the image view's format features must contain
+        // VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_DEPTH_COMPARISON_BIT".
+        for io in [Some(&pair.vertex), pair.pixel.as_ref()].into_iter().flatten() {
+            for &(img, smp) in &io.compare_pairs {
+                if !io.bindings.iter().any(|b| b.kind == BindingKind::CompareSampler(smp)) {
+                    continue;
+                }
+                let t = io.texture(img)?;
+                let (_, surface) = g.textures.iter().find(|(k, _)| *k == t).ok_or(refusal::COMPARE_SAMPLER)?;
+                if surface.aspect != vk::ImageAspectFlags::DEPTH || !compare_view_type(t[3] >> 28) {
+                    return Err(refusal::COMPARE_SAMPLER_NOT_DEPTH);
+                }
+                if !cx.images.depth_compare_format(surface.format) {
+                    return Err(refusal::COMPARE_SAMPLER_FORMAT);
+                }
+                // Vulkan Sampling: opaque black with a non-identity component mapping produces poison.
+                // RDNA2 ISA Tables 45/46: DST_SEL identity is XYZW, S# border type 1 is opaque black.
+                let sampler = io.sampler(smp)?;
+                if (t[3] & 7) != 4 || (sampler[3] >> 30 == 1 && t[3] & 0xfff != 0xfac) {
+                    return Err(refusal::COMPARE_SAMPLER_SWIZZLE);
                 }
             }
         }

@@ -721,6 +721,18 @@ pub trait ImageStore {
         let _ = uses;
         self.sampler(ssharp)
     }
+    /// A sampler for a draw that proved how every instruction uses it, with depth comparison on when `compare` (the S#
+    /// DEPTH_COMPARE_FUNC becomes the Vulkan compare op). A store that has no compare sampler refuses by name.
+    fn sampler_compare(&mut self, ssharp: &[u32; 4], compare: bool, uses: crate::gpu::native_pass::rres_sampler::SampleUses) -> Result<vk::Sampler, &'static str> {
+        if compare {
+            return Err("compare_sampler_unsupported");
+        }
+        self.sampler_used(ssharp, uses)
+    }
+    /// Whether this optimal-tiling view format supports depth comparison on the device.
+    fn depth_compare_format(&mut self, _format: vk::Format) -> bool {
+        false
+    }
     /// The surface at `base` if a command of this frame wrote it (the final copy reads the display buffer here).
     /// Only work that was actually recorded counts (see [`ImageStore::mark_written`]).
     fn written(&self, base: u64) -> Option<Surface>;
@@ -814,6 +826,10 @@ pub trait ImageStore {
         let _ = (ssharp, uses);
         None
     }
+    /// [`ImageStore::survey_sampler`] for the depth-compare variant when `compare`.
+    fn survey_sampler_compare(&self, ssharp: &[u32; 4], compare: bool, uses: crate::gpu::native_pass::rres_sampler::SampleUses) -> Option<&'static str> {
+        if compare { Some("compare_sampler_unsupported") } else { self.survey_sampler(ssharp, uses) }
+    }
     /// [`ImageStore::unproven_contents`] with whether the first unproven level is so because a writer of it was refused or
     /// skipped (a cascade: it goes away when that command runs) and not because of the save. Report only.
     fn unproven_contents_why(&self, base: u64, lo: u32, hi: u32, layers: (u32, u32)) -> Option<(&'static str, u32, bool)> {
@@ -896,6 +912,8 @@ pub struct GraphicsProgram {
     pub watchdogs: Vec<(GfxStage, u32)>,
     /// Each stage's storage images: (stage, plan resource index, descriptor binding).
     pub storage_images: Vec<(GfxStage, u32, u32)>,
+    /// Each stage's depth comparison samplers: (stage, plan resource index, descriptor binding).
+    pub compare_samplers: Vec<(GfxStage, u32, u32)>,
     /// The pixel stage was built with the early depth and stencil tests (the game's own DEPTH_BEFORE_SHADER bit).
     pub ps_early_tests: bool,
     /// The class of each colour slot the pixel stage exports (None: not exported), as the store built it. The draw

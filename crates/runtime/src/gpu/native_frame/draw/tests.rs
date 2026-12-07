@@ -104,7 +104,7 @@ impl Stages for FakeStages {
     }
     fn prepare(&mut self, _regs: &Regs, _mem: &StageMem<'_>) -> Result<StagePair, &'static str> {
         match self.0.borrow().clone().expect("a stage script") {
-            Ok((vertex, pixel)) => Ok(StagePair { vertex, pixel, instance: self.1.get(), header: None, key: None, key_indirect: None, key_rt: None, key_rt_indirect: None }),
+            Ok((vertex, pixel)) => Ok(StagePair { vertex, pixel, instance: self.1.get(), header: None, key: None, key_indirect: None, key_rt: None, key_rt_indirect: None, presence: u32::MAX }),
             Err(e) => Err(e),
         }
     }
@@ -455,6 +455,7 @@ fn io(code_hash: u64, bindings: Vec<tr::Binding>, resources: Vec<Resolved>) -> S
         unbounded_store: None,
         class_agnostic: std::sync::Arc::from([]),
         clip_info: None,
+        presence_at: None,
         mrt_split: 0,
         mrt_classes: [0; 8],
         mrt_at: [0; 8],

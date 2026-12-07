@@ -713,7 +713,6 @@ pub(super) fn build_program(
     let mut canon = super::tool::canonical_program(program).map_err(|reason| {
         match reason.as_str() {
             super::tool::PIXEL_INPUT_CONTROL => super::tool::PIXEL_INPUT_CONTROL,
-            rdna::translate::semantic::ABSENT => rdna::translate::semantic::ABSENT,
             rdna::translate::semantic::OVER_LOCATIONS => rdna::translate::semantic::OVER_LOCATIONS,
             _ => "annotation_differs",
         }

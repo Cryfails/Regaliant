@@ -3,26 +3,38 @@
 //! A shader object lists, for the vertex stage, one output word for each exported parameter, and for the pixel stage one input
 //! word for each interpolant (the game's registration, `agc::input_control`). In both the low byte (bits 7:0) is the
 //! semantic; in a vertex output word bits 12:8 are the parameter the stage exports it as (the game copies them into
-//! SPI_PS_INPUT_CNTL.OFFSET); in a pixel input word bit 22 is flat and bit 24 custom (the game makes both flat), and bits
-//! 21:20 are the FP16 halves (not carried). The game's rule is that the first vertex output word with a pixel input's
-//! semantic feeds it.
+//! SPI_PS_INPUT_CNTL.OFFSET); in a pixel input word bit 22 is flat and bit 24 custom (the game makes both flat), bits
+//! 21:20 are the FP16 halves (not carried) and bits 29:28 are DEFAULT_VAL, the constant the input takes when no vertex output
+//! word has its semantic (`agc::ps_input_cntl` puts it in SPI_PS_INPUT_CNTL with OFFSET bit 5). The game's rule is that the
+//! first vertex output word with a pixel input's semantic feeds it.
 //!
 //! The one form: the vertex stage writes each semantic at Location `L(semantic)` and the pixel stage reads it there, so neither
 //! depends on the other stage it is paired with, and a pair needs no key of its own. `L(s) = s` while `s` is below
 //! [`SEMANTIC_LOCATIONS`] (a Vulkan stage interface has `maxVertexOutputComponents` and `maxFragmentInputComponents` of
 //! components, 4 to a Location, shared with the built-in variables the stage declares; the limit the batched varying already
-//! keeps, `BATCH_VARYING`); a pixel input above it is the named refusal `semantic_over_locations`. A pixel input whose
-//! semantic no vertex output word has is the named refusal `ps_input_semantic_absent` (the console's register default,
-//! DEFAULT_VAL, is a value the pair would bake into the pixel stage). Cost: none at run time (the Locations are in the
-//! SPIR-V); the draw's check is a set test, once per pair, when the stage or the targets change.
+//! keeps, `BATCH_VARYING`); a pixel input above it is the named refusal `semantic_over_locations`.
+//!
+//! A pixel input whose semantic the draw's vertex stage does not write takes its DEFAULT_VAL, as the game's own mapping gives
+//! it. Vulkan (interfaces.adoc, Interface Matching): "All input variables and blocks must have an interface match in the
+//! preceding shader stage, except for built-in variables in fragment shaders", and "The value of an input variable is poison
+//! if the preceding stage does not write to a matching output variable". So the pixel stage may not declare an input no
+//! output matches, and the vertex stage, which does not know its pixel stage, declares and writes every Location a semantic
+//! can have: those its own words export, and zero (`ZERO_PARAM`) at the others. The pixel stage reads each input at its
+//! Location and picks the input or its DEFAULT_VAL by one bit of a word the draw passes (`PsInput::by_presence`, the pixel
+//! stage's presence dword, `presence_info_offset`): bit `i` is set when the vertex stage's words have input `i`'s semantic
+//! (`presence`). Cost: per draw a pass over at most 32 inputs, cached with the pair; on the device `SEMANTIC_LOCATIONS` vec4
+//! exports in every vertex stage (a vertex stage exports about 6 of them itself) and in a pixel stage one uniform dword load,
+//! one bit test and one select for each interpolation.
 
 use super::PsInput;
 
 /// The Locations a semantic can name: the semantics `0..SEMANTIC_LOCATIONS` are their own Locations.
 pub const SEMANTIC_LOCATIONS: u32 = 28;
 
+/// The parameter of an `out_semantics` entry that is not exported: the vertex stage writes zero at the semantic's Location.
+pub const ZERO_PARAM: u8 = 32;
+
 pub const OVER_LOCATIONS: &str = "semantic_over_locations";
-pub const ABSENT: &str = "ps_input_semantic_absent";
 pub const INPUT_CONTROL: &str = "pixel_input_control";
 
 /// The Location of a semantic, `None` above the limit.
@@ -30,8 +42,9 @@ pub fn semantic_location(s: u8) -> Option<u32> {
     (u32::from(s) < SEMANTIC_LOCATIONS).then_some(u32::from(s))
 }
 
-/// A vertex stage's exported parameters by semantic: `(parameter, semantic)` of the first output word of each semantic that has a
-/// Location (the game's rule takes the first word of a semantic).
+/// A vertex stage's parameters by semantic: `(parameter, semantic)` of the first output word of each semantic that has a
+/// Location (the game's rule takes the first word of a semantic), then `(ZERO_PARAM, semantic)` for each semantic with a
+/// Location that no output word has.
 pub fn out_semantics(outputs: &[u32]) -> Vec<(u8, u8)> {
     let mut seen = [false; 256];
     let mut out = Vec::new();
@@ -44,15 +57,17 @@ pub fn out_semantics(outputs: &[u32]) -> Vec<(u8, u8)> {
             }
         }
     }
+    out.extend((0..SEMANTIC_LOCATIONS as u8).filter(|&s| !seen[s as usize]).map(|s| (ZERO_PARAM, s)));
     out
 }
 
 /// The Location the vertex stage writes parameter `param` at: `None` when no semantic of the stage's list is exported as it.
 pub fn out_location(list: &[(u8, u8)], param: u32) -> Option<u32> {
-    list.iter().find(|&&(p, _)| u32::from(p) == param).and_then(|&(_, s)| semantic_location(s))
+    list.iter().find(|&&(p, _)| p != ZERO_PARAM && u32::from(p) == param).and_then(|&(_, s)| semantic_location(s))
 }
 
-/// A pixel stage's inputs from its own semantic words: the Location of each (`PsInput::param`) and whether it is flat.
+/// A pixel stage's inputs from its own semantic words: the Location of each (`PsInput::param`), whether it is flat, and
+/// DEFAULT_VAL taken when the vertex stage lacks the semantic.
 pub fn ps_inputs(inputs: &[u32]) -> Result<Vec<PsInput>, &'static str> {
     inputs
         .iter()
@@ -61,18 +76,19 @@ pub fn ps_inputs(inputs: &[u32]) -> Result<Vec<PsInput>, &'static str> {
                 return Err(INPUT_CONTROL);
             }
             let location = semantic_location((w & 0xFF) as u8).ok_or(OVER_LOCATIONS)?;
-            Ok(PsInput { param: location as u8, flat: (w >> 22) & 1 != 0 || (w >> 24) & 1 != 0, default: None })
+            Ok(PsInput::selected(location as u8, (w >> 22) & 1 != 0 || (w >> 24) & 1 != 0, ((w >> 28) & 3) as u8))
         })
         .collect()
 }
 
-/// Every pixel input has a vertex output word of its semantic.
-pub fn check(outputs: &[u32], inputs: &[u32]) -> Result<(), &'static str> {
+/// The presence word of a draw (`presence_info_offset`): bit `i` is set when a vertex output word has the semantic of pixel
+/// input `i`. A pixel stage has at most 32 inputs.
+pub fn presence(outputs: &[u32], inputs: &[u32]) -> u32 {
     let mut have = [false; 256];
     for &w in outputs {
         have[(w & 0xFF) as usize] = true;
     }
-    if inputs.iter().all(|&w| have[(w & 0xFF) as usize]) { Ok(()) } else { Err(ABSENT) }
+    inputs.iter().take(32).enumerate().fold(0, |m, (i, &w)| m | u32::from(have[(w & 0xFF) as usize]) << i)
 }
 
 #[cfg(test)]
@@ -88,31 +104,40 @@ mod tests {
     }
 
     #[test]
-    fn the_vertex_stage_writes_each_semantic_once_by_its_first_word() {
+    fn the_vertex_stage_writes_each_semantic_once_by_its_first_word_and_zero_at_the_other_locations() {
         // Parameters 0, 1, 2 for semantics 5, 9, 5 (the second 5 is not the one the game feeds), and 90 (over the limit).
         let words = [0x005, 0x109, 0x205, 0x35A];
-        assert_eq!(out_semantics(&words), vec![(0, 5), (1, 9)]);
-        assert_eq!(out_location(&out_semantics(&words), 1), Some(9));
-        assert_eq!(out_location(&out_semantics(&words), 2), None);
+        let list = out_semantics(&words);
+        assert_eq!(&list[..2], &[(0, 5), (1, 9)]);
+        let zeros: Vec<u8> = list[2..].iter().map(|&(p, s)| { assert_eq!(p, ZERO_PARAM); s }).collect();
+        assert_eq!(zeros, (0..28u8).filter(|s| *s != 5 && *s != 9).collect::<Vec<_>>());
+        assert_eq!(out_location(&list, 1), Some(9));
+        assert_eq!(out_location(&list, 2), None);
+        // A zero entry is never a parameter.
+        assert_eq!(out_location(&list, u32::from(ZERO_PARAM)), None);
     }
 
     #[test]
-    fn a_pixel_input_is_its_semantics_location_flat_by_its_own_bits() {
+    fn a_pixel_input_is_its_semantics_location_flat_by_its_own_bits_and_takes_its_own_default() {
         let flat = 1 << 22;
         let custom = 1 << 24;
-        assert_eq!(ps_inputs(&[3, 9 | flat, 4 | custom]).unwrap(), vec![
-            PsInput { param: 3, flat: false, default: None },
-            PsInput { param: 9, flat: true, default: None },
-            PsInput { param: 4, flat: true, default: None },
+        assert_eq!(ps_inputs(&[3, 9 | flat | 2 << 28, 4 | custom]).unwrap(), vec![
+            PsInput::selected(3, false, 0),
+            PsInput::selected(9, true, 2),
+            PsInput::selected(4, true, 0),
         ]);
+        assert_eq!(PsInput::selected(9, true, 2).by_presence(), Some(2));
+        assert_eq!(PsInput::selected(9, true, 2).constant(), None);
+        assert_eq!(PsInput { param: 9, flat: true, default: Some(2) }.constant(), Some(2));
+        assert_eq!(PsInput { param: 9, flat: true, default: Some(2) }.by_presence(), None);
         assert_eq!(ps_inputs(&[3 | 1 << 20]), Err(INPUT_CONTROL));
         assert_eq!(ps_inputs(&[40]), Err(OVER_LOCATIONS));
     }
 
     #[test]
-    fn a_pixel_input_the_vertex_stage_does_not_write_is_refused() {
-        assert_eq!(check(&[0x005, 0x109], &[9, 5]), Ok(()));
-        assert_eq!(check(&[0x005], &[9, 5]), Err(ABSENT));
-        assert_eq!(check(&[], &[]), Ok(()));
+    fn the_presence_word_has_a_bit_for_each_pixel_input_the_vertex_stage_has() {
+        assert_eq!(presence(&[0x005, 0x109], &[9, 5]), 0b11);
+        assert_eq!(presence(&[0x005], &[9, 5]), 0b10);
+        assert_eq!(presence(&[], &[]), 0);
     }
 }

@@ -208,6 +208,7 @@ fn graphics_keys(shared: &SharedRoot, input: &Path) -> Result<(Tally, BTreeMap<u
             continue;
         }
         let row = rows[0].clone();
+        let dbg_raw = std::env::var_os("DS_DBG_TR").is_some().then(|| raw.clone());
         let canon = match tool::canonical_program(raw) {
             Ok(canon) => canon,
             Err(reason) => {

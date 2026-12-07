@@ -72,8 +72,18 @@ pub(super) fn layout(vs: &Translated, ps: Option<&Translated>, push: bool) -> (u
     layout_out((&vs.out, vs.spec.bindless), ps.map(|p| (&p.out, p.spec.bindless)), push)
 }
 
+/// The one layout every bindless program has (the fixed layout): the bindless set 0 and the one push range
+/// (`native_frame::bindless::PUSH_RANGE`), no set of the program's own. Its record fields: no set layout flags, a push range
+/// the stages read their SGPR data offset from, no descriptor bindings.
+pub(crate) fn native_layout() -> (u32, bool, Vec<Binding>) {
+    (0, true, Vec::new())
+}
+
 /// `layout` over the translations' outputs alone (what the layout is made of), each with its `Spec::bindless`.
 pub(crate) fn layout_out(vs: (&tr::Output, bool), ps: Option<(&tr::Output, bool)>, push: bool) -> (u32, bool, Vec<Binding>) {
+    if vs.1 && ps.is_none_or(|p| p.1) {
+        return native_layout();
+    }
     let mut bindings = Vec::new();
     for (stage, flags) in [(Some(vs), vk::ShaderStageFlags::VERTEX), (ps, vk::ShaderStageFlags::FRAGMENT)] {
         for b in stage.into_iter().flat_map(|(t, _)| &t.bindings) {

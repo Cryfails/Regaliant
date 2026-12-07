@@ -2478,6 +2478,41 @@ mod tests {
         assert!(kept.is_empty() && cp.is_empty());
     }
 
+    /// The save's capture must never touch a page the host holds (no-access while the GPU's newer words are elsewhere): the
+    /// host suspends a thread that reads one until front end 4's release thread serves it, and that thread held the
+    /// capture's lock while the release thread's own note of the pages it released waited for it (both 449eee9a save boots
+    /// ended with one held-page request never answered). Pages: 0 plain, 1 held (and truly no-access: a plain read of it
+    /// would abort this test), 2 plain, 3 no-access that no one marked held (a hold that raced the check: a read that cannot
+    /// fault fails and keeps what came before it).
+    #[test]
+    fn a_capture_never_reads_a_held_page() {
+        use crate::gpu::replay::{read_unheld_for_test, set_held_for_test};
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, PAGE_READWRITE, VirtualAlloc, VirtualFree, VirtualProtect};
+        let _state = crate::mem::SAVE_STATE_TEST.lock();
+        let (base, size) = (0x6400_0000_0000u64, 5 * PAGE);
+        let p = unsafe { VirtualAlloc(base as _, size as usize, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
+        assert!(!p.is_null(), "private test memory: {}", std::io::Error::last_os_error());
+        for page in 0..5u64 {
+            unsafe { std::ptr::write_bytes((base + page * PAGE) as *mut u8, 0x10 + page as u8, PAGE as usize) };
+        }
+        let mut old = 0;
+        for page in [1u64, 3] {
+            assert_ne!(unsafe { VirtualProtect((base + page * PAGE) as _, PAGE as usize, PAGE_NOACCESS, &mut old) }, 0);
+        }
+        set_held_for_test(&[base + PAGE]);
+        // From the middle of page 0 to the middle of page 4.
+        let got = read_unheld_for_test(base + 0x800, size - 0x1000);
+        // Without a hold of page 3's, the read goes on past it to page 4 (its own run).
+        let held_only = got.iter().map(|g| (g.0 - base, g.1.len(), g.1[0], *g.1.last().unwrap())).collect::<Vec<_>>();
+        set_held_for_test(&[]);
+        // Nothing marked held: pages 1 and 3 are unreadable and fail without a fault, what came before them is kept.
+        let none = read_unheld_for_test(base, size).iter().map(|g| (g.0 - base, g.1.len(), g.1[0])).collect::<Vec<_>>();
+        unsafe { VirtualFree(base as _, 0, MEM_RELEASE) };
+        let page = PAGE as usize;
+        assert_eq!(held_only, vec![(0x800, page - 0x800, 0x10, 0x10), (2 * PAGE, page, 0x12, 0x12), (4 * PAGE, page - 0x800, 0x14, 0x14)], "the held page and the one that failed keep nothing");
+        assert_eq!(none, vec![(0, page, 0x10), (2 * PAGE, page, 0x12), (4 * PAGE, page, 0x14)]);
+    }
+
     #[test]
     fn large_cp_writes_over_touched_blocks_are_named() {
         let m = mem();

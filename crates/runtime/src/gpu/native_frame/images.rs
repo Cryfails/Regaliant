@@ -2777,16 +2777,14 @@ impl NativeImages {
             return Err(why);
         }
         if let Some(new) = self.surfaces.get_mut(&base) {
-            new.created_holes |= old_entry.created_holes;
+            // The copy overwrote every texel of the plane: what the colour image holds, and what is unproven of it, is what the
+            // depth image held (the holes its own creation from the save named do not apply).
+            new.created_holes = old_entry.created_holes;
             new.native_made |= old_entry.native_made;
             new.prior_shape_wrote |= old_entry.prior_shape_wrote;
-            new.stale |= old_entry.stale;
+            new.stale = old_entry.stale;
             new.incomplete |= old_entry.incomplete;
-            for n in &old_entry.pending {
-                if !new.pending.contains(n) {
-                    new.pending.push(n.clone());
-                }
-            }
+            new.pending = old_entry.pending.clone();
             new.touched = self.frame_no;
         }
         self.graveyard.push(old_entry);

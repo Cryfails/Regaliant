@@ -424,7 +424,10 @@ pub(super) fn validate(rows: &[RecipeRow], spec: &Spec, record: &StageRecord, la
         (expected.next() == Some(&super::Binding { slot, kind: ty.as_raw() as u32, count, stages: stage }))
             .then_some(()).ok_or(LAYOUT)
     };
-    bind(sgpr.a, ty, 1)?;
+    // The fixed layout (`Spec::bindless`) has no descriptor for the SGPR data: it is read by the address in the push constants.
+    if !spec.bindless {
+        bind(sgpr.a, ty, 1)?;
+    }
     let writes = record.write_bits.as_deref().ok_or("recipe_write_bits_absent")?;
     let mut resources = Vec::new();
     let mut tables = 0u32;

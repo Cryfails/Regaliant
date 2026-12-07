@@ -1774,7 +1774,8 @@ impl SeamCompute {
         // A bindless program's block also has the bind block (the bindless index of each image and sampler) and the table
         // block (the index of each entry of each image table): after the block the plain form ends with.
         let block_dwords = if bindless { tr::sgpr_data_dwords_bindless(&plan) } else { tr::sgpr_data_dwords(&plan) };
-        if block_dwords > SGPR_BLOCK_MAX {
+        // The fixed layout reads the block by its device address: no uniform buffer limit.
+        if !bindless && block_dwords > SGPR_BLOCK_MAX {
             return Err(Why::new(refusal::SGPR_BLOCK_TOO_LARGE));
         }
         let user: Vec<u32> = (0..user_sgprs).map(|i| regs.get(Space::Sh, REG_USER_DATA + i)).collect();

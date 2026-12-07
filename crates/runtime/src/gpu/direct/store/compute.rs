@@ -542,6 +542,8 @@ pub(crate) fn lower_with(capture: &ComputeCapture, wave64: bool, resources: Opti
     }
     match translated.out.bindings.first().map(|b| b.kind) {
         Some(BindingKind::SgprUniform) => {}
+        // The fixed layout: the block is read by its device address (push constants), no uniform buffer.
+        Some(BindingKind::SgprData) if spec.bindless => {}
         _ => return Err(Refusal::new(refusal::SGPR_BLOCK_NOT_UNIFORM)),
     }
     // Push descriptors while every descriptor of the set (array elements counted) fits the least `maxPushDescriptors` a

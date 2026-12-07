@@ -3803,6 +3803,7 @@ impl ImageStore for NativeImages {
             volume_depth: if e.volume { e.depth } else { 0 },
             writers: writers.into_iter().collect(),
             refused_writer: any_layer(&self.ledger.refused, base),
+            guest_range: e.range,
         })
     }
 

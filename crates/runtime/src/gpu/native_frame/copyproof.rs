@@ -1019,6 +1019,15 @@ impl<'a> Env<'a> {
                         return Err(why::CONSTANT_BUFFER);
                     }
                 }
+                if let Req::Buf { vs, off, inner, dwords, idx, typed } = self.shape.reqs[r as usize] {
+                    // A vector load every lane makes at one address: the same range rule as any lane's.
+                    let v = self.user_v(vs)?;
+                    buffer_flags(&v, typed, dwords)?;
+                    let (off, inner) = (self.uni(off)?, self.uni(inner)?);
+                    if u128::from(off) + 4 * u128::from(dwords) > u128::from(v.extent()) || (v.stride != 0 && (idx || v.oob_select == 0) && u128::from(inner) + 4 * u128::from(dwords) > u128::from(v.stride)) {
+                        return Err(why::SOURCE_RANGE);
+                    }
+                }
                 u64::from((self.word)(at).map_err(|_| why::CONSTANT_UNREAD)?)
             }
             Nd::Tid(_) | Nd::Sys(_) => return Err(why::NOT_UNIFORM),
@@ -1317,7 +1326,10 @@ pub fn dispatch_copy(shape: &CopyShape, user: &[u32], rsrc2: u32, groups: [u32; 
     }
     // The rank of a lane in that layout: an expression equal to it (a guard, a buffer index) is the lane's place.
     let rank_terms: Vec<i128> = (0..6).map(|k| digits.iter().find(|d| d.leaf as usize == k).map_or(0, |d| i128::from(d.coeff / elem))).collect();
-    let is_rank = |nodes: &[Fnd], id: u32| affine(nodes, id).is_some_and(|(t, c)| c == 0 && t.iter().zip(&rank_terms).all(|(a, b)| a == b));
+    // An expression is the lane's rank when it is that linear form and its 32-bit operations cannot wrap.
+    let is_rank = |nodes: &[Fnd], id: u32| {
+        affine(nodes, id).is_some_and(|(t, c)| c == 0 && t.iter().zip(&rank_terms).all(|(a, b)| a == b)) && Spans { nodes, ext, clip: Vec::new(), memo: HashMap::new() }.iv(id).is_ok()
+    };
 
     // The lanes that store: every guard keeps a prefix (`rank < n`), and a buffer store drops what is out of its descriptor's range.
     let mut elements = lanes;

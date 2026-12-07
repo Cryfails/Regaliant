@@ -292,6 +292,12 @@ fn sop1_value(name: &str, st: &State, ins: &Inst) -> Iv {
             Some(c) => Iv::constant(!c),
             None => Iv::TOP,
         },
+        // The position of the first one bit from the LSB, -1 when there is none (RDNA 2 ISA, SOP1: S_FF1_I32_B32:
+        // `D.i = -1; for i in 0 ... 31: if S0[i] == 1 then D.i = i; break`). A source known not to be zero never gives -1; the
+        // position is at least the trailing zero bits every value of the range has, and at most the position of the highest
+        // bit the range's top has (a value with a one below it cannot have its first one above). A source that may be zero
+        // keeps the whole range (-1 is 0xFFFFFFFF).
+        "s_ff1_i32_b32" if a.lo >= 1 => Iv::range(u64::from(a.tz.min(31)), u64::from(31 - a.hi.leading_zeros()), 0),
         _ => Iv::TOP,
     }
 }
@@ -369,7 +375,16 @@ fn narrow(a: Iv, rel: Rel, b: Iv) -> Iv {
             lo = lo.max(b.lo);
             hi = hi.min(b.hi);
         }
-        Rel::Ne => {}
+        // `a != b` against a single value trims an end of the range that is that value (the only exact narrowing a range allows).
+        Rel::Ne => {
+            if b.lo == b.hi {
+                if lo == b.lo && lo < hi {
+                    lo += 1;
+                } else if hi == b.lo && hi > lo {
+                    hi -= 1;
+                }
+            }
+        }
     }
     if lo > hi {
         // This edge cannot be taken: leave the range as it was.
@@ -460,8 +475,11 @@ fn step(st: &mut State, ins: &Inst) {
         }
         Enc::Vop1 | Enc::Vop2 | Enc::Vop3 | Enc::Vop3p | Enc::Vopc => {
             // The scalar results of vector instructions: a lane read (into the destination field), a carry or a compare
-            // mask (VCC, or the SDST of the VOP3B forms).
-            st.kill(crate::OP_VCC_LO, 2);
+            // mask (VCC, or the SDST of the VOP3B forms). A VOPC `v_cmpx` (no SDWA or DPP word) writes EXEC and not VCC
+            // (RDNA 2 ISA, 6.3, Table 23 "VALU Compare Instruction Set": V_CMP "Write VCC", V_CMPX "Write exec").
+            if !(ins.enc == Enc::Vopc && ins.ext == crate::Ext::None && name.starts_with("v_cmpx_")) {
+                st.kill(crate::OP_VCC_LO, 2);
+            }
             if matches!(name, "v_readfirstlane_b32" | "v_readlane_b32") {
                 st.kill(ins.vdst(), 1);
             }
@@ -610,6 +628,12 @@ mod tests {
     fn enc_sop2(op: u32, sdst: u32, s0: u32, s1: u32) -> u32 {
         (0b10 << 30) | (op << 23) | (sdst << 16) | (s1 << 8) | s0
     }
+    fn enc_sop1(op: u32, sdst: u32, s0: u32) -> u32 {
+        (0x17D << 23) | (sdst << 16) | (op << 8) | s0
+    }
+    fn enc_vopc(op: u32, src0: u32, vsrc1: u32) -> u32 {
+        (0x3E << 25) | (op << 17) | (vsrc1 << 9) | src0
+    }
     fn enc_sopk(op: u32, sdst: u32, imm: u32) -> u32 {
         (0b1011 << 28) | (op << 23) | (sdst << 16) | (imm & 0xFFFF)
     }
@@ -629,6 +653,9 @@ mod tests {
     }
     fn sop2(name: &str, d: u32, a: u32, b: u32) -> u32 {
         enc_sop2(op_of(crate::tables::SOP2, name), d, a, b)
+    }
+    fn sop1(name: &str, d: u32, a: u32) -> u32 {
+        enc_sop1(op_of(crate::tables::SOP1, name), d, a)
     }
     fn sopk(name: &str, d: u32, imm: u32) -> u32 {
         enc_sopk(op_of(crate::tables::SOPK, name), d, imm)
@@ -743,5 +770,71 @@ mod tests {
         w.extend(table_load(1));
         w.push(ENDPGM);
         assert_eq!(table(&w), None);
+    }
+
+    /// The waterfall loop the game's compiler makes for a lane-divergent table index: the lanes' index bits are OR-ed into a
+    /// scalar mask (a lane read, unknown), and each pass takes the first set bit (`s_ff1_i32_b32`), loads that entry
+    /// (`index << 5`) and clears the bit, until the mask is zero. The first-one position of a mask known not to be zero is
+    /// 0 to 31 (RDNA 2 ISA, SOP1: S_FF1_I32_B32), so the table has 32 entries at most.
+    fn waterfall(with_exit_test: bool, offset_reg: u32, between: &[u32]) -> Vec<u32> {
+        // s2: the mask (unknown). loop: [s_cmp_lg_u32 0, s2; s_cbranch_scc0 done]; s3 = ff1(s2); s4 = s3 << 5; load [s4];
+        // s2 &= ~(1 << s3) (the clearing: an unknown result); branch loop.
+        let mut w = vec![sop2("s_or_b32", 2, 0, 1)];
+        let head = w.len();
+        let exit_at = w.len() + 1;
+        if with_exit_test {
+            w.push(sopc("s_cmp_lg_u32", 128, 2));
+            w.push(0);
+        }
+        w.push(sop1("s_ff1_i32_b32", 3, 2));
+        w.extend_from_slice(between);
+        w.push(sop2("s_lshl_b32", 4, 3, 128 + 5));
+        w.extend(table_load(offset_reg));
+        w.push(sop1("s_bitset0_b32", 2, 3));
+        let back = head as i32 - (w.len() as i32 + 1);
+        w.push(sopp("s_branch", back as i16));
+        let done = w.len();
+        w.push(ENDPGM);
+        if with_exit_test {
+            w[exit_at] = sopp("s_cbranch_scc0", (done as i32 - (exit_at as i32 + 1)) as i16);
+        }
+        w
+    }
+
+    #[test]
+    fn a_waterfall_loops_first_set_bit_is_below_32_entries_only_when_the_mask_is_not_zero() {
+        // Behind the `mask != 0` exit test: positions 0..=31, offsets up to 31 << 5.
+        assert_eq!(bound(&waterfall(true, 4, &[])), Some((31 << 5, 5)));
+        // The same loop with no exit test: the mask may be zero, and the position is then -1.
+        assert_eq!(bound(&waterfall(false, 4, &[])), None);
+    }
+
+    #[test]
+    fn a_compare_of_the_lanes_with_cmpx_writes_exec_and_leaves_the_offset_in_vcc() {
+        // s_ff1 into vcc_hi (107), then `v_cmpx_eq_u32 vcc_hi, v9` (EXEC only), then vcc_lo = vcc_hi << 5 as the compiler emits.
+        let cmpx = enc_vopc(op_of(crate::tables::VOPC, "v_cmpx_eq_u32"), 107, 9);
+        let build = |between: u32| {
+            let mut w = vec![sop2("s_or_b32", 2, 0, 1), sopc("s_cmp_lg_u32", 128, 2), 0, sop1("s_ff1_i32_b32", 107, 2), between];
+            w.push(sop2("s_lshl_b32", 106, 107, 128 + 5));
+            w.extend(table_load(106));
+            let done = w.len() as i32;
+            w[2] = sopp("s_cbranch_scc0", (done - 3) as i16);
+            w.push(ENDPGM);
+            w
+        };
+        assert_eq!(bound(&build(cmpx)), Some((31 << 5, 5)));
+        // A compare that writes VCC (the non-X form) leaves nothing known of vcc_hi.
+        let cmp = enc_vopc(op_of(crate::tables::VOPC, "v_cmp_eq_u32"), 107, 9);
+        assert_eq!(bound(&build(cmp)), None);
+    }
+
+    #[test]
+    fn s_ff1_of_a_range_is_bounded_by_its_top_bit_and_a_not_equal_test_trims_the_range() {
+        // s2 = s0 & 0x30 (1 to 48 behind the `!= 0` test, no bit below bit 4): the first one is at 4 or 5.
+        let mut w = vec![sop2("s_and_b32", 2, 0, 128 + 48), sopc("s_cmp_lg_u32", 128, 2), 0, sop1("s_ff1_i32_b32", 3, 2), sop2("s_lshl_b32", 4, 3, 128 + 5)];
+        w.extend(table_load(4));
+        w[2] = sopp("s_cbranch_scc0", (w.len() as i32 - 3) as i16);
+        w.push(ENDPGM);
+        assert_eq!(bound(&w), Some((5 << 5, 5)));
     }
 }

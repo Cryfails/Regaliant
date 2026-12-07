@@ -1803,6 +1803,9 @@ fn native_formatted(tr: &mut T, ins: &Inst, r: usize) -> R<()> {
             // (The plain form has no bind block; its class word is the resource's own info block's, never run.)
             let at = ir.bind.map_or(tr.res_info + super::RES_INFO_DWORDS * r as u32 + super::IMAGE_CLASS_INFO, |b| b + 1);
             let class = tr.sgpr_data(at)?;
+            // (Bits 0 to 3: the class code; the word's upper bits are the V#'s swizzle, `FMT_SWIZZLE_SHIFT`.)
+            let mask = tr.u(0xF);
+            let class = e(tr.b.bitwise_and(tr.t.u32, None, class, mask))?;
             let (merge, b_float, b_sint, b_uint) = (tr.b.id(), tr.b.id(), tr.b.id(), tr.b.id());
             ok(tr.b.selection_merge(merge, spirv::SelectionControl::NONE))?;
             ok(tr.b.switch(class, b_float, [(Operand::LiteralBit32(1), b_sint), (Operand::LiteralBit32(2), b_uint)]))?;
@@ -1820,15 +1823,106 @@ fn native_formatted(tr: &mut T, ins: &Inst, r: usize) -> R<()> {
         return Err(format!("{:#x}: formatted access of resource {r} has no vertex attribute", ins.pc));
     }
     let (var, vty) = tr.attr_vars[&ins.pc];
-    let n = tr.fmt_plan.as_ref().and_then(|p| p.attrs.iter().find(|a| a.pc == ins.pc)).map(|a| a.comps).ok_or("an attribute without its plan")? as usize;
+    let acc = tr.fmt_plan.as_ref().and_then(|p| p.attrs.iter().find(|a| a.pc == ins.pc)).copied().ok_or("an attribute without its plan")?;
+    // A class the code does not say: the float, sint or uint input by the class word of the resource's bind block (0, 1, 2; another
+    // value takes the float one), as a texel buffer's variable is. One uniform switch; each path is the load of that class's input.
+    if let Some([sint, uint]) = tr.attr_alts.get(&ins.pc).copied() {
+        let at = super::bind_info_offset(tr.plan) + super::BIND_INFO_DWORDS * r as u32 + 1;
+        let class = tr.sgpr_data(at)?;
+        let mask = tr.u(0xF);
+        let class = e(tr.b.bitwise_and(tr.t.u32, None, class, mask))?;
+        let (merge, b_float, b_sint, b_uint) = (tr.b.id(), tr.b.id(), tr.b.id(), tr.b.id());
+        ok(tr.b.selection_merge(merge, spirv::SelectionControl::NONE))?;
+        ok(tr.b.switch(class, b_float, [(Operand::LiteralBit32(1), b_sint), (Operand::LiteralBit32(2), b_uint)]))?;
+        for (block, (var, vty)) in [(b_float, (var, vty)), (b_sint, sint), (b_uint, uint)] {
+            e(tr.b.begin_block(Some(block)))?;
+            attribute_load(tr, ins, r, &acc, var, vty)?;
+            ok(tr.b.branch(merge))?;
+        }
+        e(tr.b.begin_block(Some(merge)))?;
+        return Ok(());
+    }
+    attribute_load(tr, ins, r, &acc, var, vty)
+}
+
+/// The load of one vertex attribute from its input variable `var` of type `vty`.
+fn attribute_load(tr: &mut T, ins: &Inst, r: usize, acc: &super::fmtplan::AttrFetch, var: Word, vty: Word) -> R<()> {
+    let n = acc.comps as usize;
     let val = e(tr.b.load(vty, None, var, None, []))?;
     let scalar = if vty == tr.t.v4f { tr.t.f32 } else if vty == tr.t.v4i { tr.t.i32 } else { tr.t.u32 };
-    let vd = ins.vdst() as u32;
-    for k in 0..n {
+    let mut bits = [tr.u(0); 4];
+    for (k, slot) in bits.iter_mut().enumerate() {
         let c = e(tr.b.composite_extract(scalar, None, val, [k as u32]))?;
-        let c = tr.to_u(c)?;
+        *slot = tr.to_u(c)?;
+    }
+    let one = if vty == tr.t.v4f { tr.u(1.0f32.to_bits()) } else { tr.u(1) };
+    // The V#'s DST_SEL, where the draw gave one (MTBUF: the identity, RDNA 2 ISA Table 31).
+    let swz = if acc.own_format.is_some() { None } else { fmt_swizzle_word(tr, r)? };
+    set_components(tr, ins.vdst() as u32, &bits, n, swz, one, None)
+}
+
+/// The V# swizzle word of formatted resource `r` (`FMT_SWIZZLE_SHIFT`, the bind block's dword 1), when the program has a bind block.
+fn fmt_swizzle_word(tr: &mut T, r: usize) -> R<Option<Word>> {
+    if !tr.spec.bindless {
+        return Ok(None);
+    }
+    let at = super::bind_info_offset(tr.plan) + super::BIND_INFO_DWORDS * r as u32 + 1;
+    let w = tr.sgpr_data(at)?;
+    Ok(Some(swizzle_of_word(tr, w)?))
+}
+
+/// The swizzle field (`FMT_SWIZZLE_SHIFT`, `FMT_SWIZZLE_MASK`) of a bind block word.
+fn swizzle_of_word(tr: &mut T, w: Word) -> R<Word> {
+    let (sh, mask) = (tr.u(super::FMT_SWIZZLE_SHIFT), tr.u(super::FMT_SWIZZLE_MASK));
+    let x = e(tr.b.shift_right_logical(tr.t.u32, None, w, sh))?;
+    e(tr.b.bitwise_and(tr.t.u32, None, x, mask))
+}
+
+/// The `n` components a formatted load takes, from the unit's four (`bits`: raw 32-bit words), into the registers from `vd`: as they
+/// are, or (`swz`: the V#'s DST_SEL xor the identity, not 0) selected by DST_SEL (RDNA 2 ISA, Table 37: 0 the constant 0, 1 the constant
+/// `one`, 4 to 7 the unit's R, G, B, A; `valid`: false reads 0 in every component). One uniform branch on the word; the plain side is the load as it was.
+fn set_components(tr: &mut T, vd: u32, bits: &[Word; 4], n: usize, swz: Option<Word>, one: Word, valid: Option<Word>) -> R<()> {
+    let Some(swz) = swz else {
+        for k in 0..n {
+            tr.set_vreg(vd + k as u32, bits[k])?;
+        }
+        return Ok(());
+    };
+    let (u, b) = (tr.t.u32, tr.t.bool_);
+    let zero = tr.u(0);
+    let plain = e(tr.b.i_equal(b, None, swz, zero))?;
+    let (merge, b_plain, b_swz) = (tr.b.id(), tr.b.id(), tr.b.id());
+    ok(tr.b.selection_merge(merge, spirv::SelectionControl::NONE))?;
+    ok(tr.b.branch_conditional(plain, b_plain, b_swz, []))?;
+    e(tr.b.begin_block(Some(b_plain)))?;
+    for k in 0..n {
+        tr.set_vreg(vd + k as u32, bits[k])?;
+    }
+    ok(tr.b.branch(merge))?;
+    e(tr.b.begin_block(Some(b_swz)))?;
+    let ident = tr.u(super::FMT_IDENTITY_SEL);
+    let sel = e(tr.b.bitwise_xor(u, None, swz, ident))?;
+    let v4 = e(tr.b.composite_construct(tr.t.v4u, None, *bits))?;
+    let (one_i, four, three, seven) = (tr.u(1), tr.u(4), tr.u(3), tr.u(7));
+    for k in 0..n {
+        let sh = tr.u(3 * k as u32);
+        let s = e(tr.b.shift_right_logical(u, None, sel, sh))?;
+        let s = e(tr.b.bitwise_and(u, None, s, seven))?;
+        let constant = e(tr.b.u_less_than(b, None, s, four))?;
+        let is_one = e(tr.b.i_equal(b, None, s, one_i))?;
+        let cv = e(tr.b.select(u, None, is_one, one, zero))?;
+        let at = e(tr.b.bitwise_and(u, None, s, three))?;
+        let dynv = e(tr.b.vector_extract_dynamic(u, None, v4, at))?;
+        // (An access past the range reads 0, "except for components with V#.dst_sel = SEL_1 that return 1": RDNA 2 ISA, Table 35, note 1.)
+        let dynv = match valid {
+            Some(v) => e(tr.b.select(u, None, v, dynv, zero))?,
+            None => dynv,
+        };
+        let c = e(tr.b.select(u, None, constant, cv, dynv))?;
         tr.set_vreg(vd + k as u32, c)?;
     }
+    ok(tr.b.branch(merge))?;
+    e(tr.b.begin_block(Some(merge)))?;
     Ok(())
 }
 
@@ -1847,10 +1941,15 @@ fn texel_access(tr: &mut T, ins: &Inst, r: usize, ir: super::ImageRes) -> R<()> 
         NumClass::Any => return Err("a texel buffer with no class".into()),
     };
     let one = tr.u(1);
+    // The info block: the element's size, the count of elements an access can reach and the index scale (`fmtbuf::TexelInfo`).
     let stride = tr.res_info(r, 1)?;
     let stride = tr.glsl2(u, GLOp::UMax, stride, one)?;
-    let len = tr.res_info(r, 2)?;
-    let count = e(tr.b.u_div(u, None, len, stride))?;
+    let count = tr.res_info(r, 2)?;
+    // The bind block's word: the swizzle, and the elements the view starts before the V#'s range (`FMT_LEAD_SHIFT`).
+    let bind_word = match ir.bind {
+        Some(bind) => Some(tr.sgpr_data(bind + 1)?),
+        None => None,
+    };
     // The index scale (the info block's fourth word: 1, or 0 for a V# of stride 0, whose address has no index term).
     let idx = if acc.idxen {
         let idx = tr.vreg(ins.buf_vaddr() as u32)?;
@@ -1871,6 +1970,14 @@ fn texel_access(tr: &mut T, ins: &Inst, r: usize, ir: super::ImageRes) -> R<()> 
     let fits = e(tr.b.u_greater_than(b, None, room, off))?;
     let inr = e(tr.b.logical_and(b, None, below, fits))?;
     let at = e(tr.b.i_add(u, None, idx, off))?;
+    let at = match bind_word {
+        Some(w) => {
+            let sh = tr.u(super::FMT_LEAD_SHIFT);
+            let lead = e(tr.b.shift_right_logical(u, None, w, sh))?;
+            e(tr.b.i_add(u, None, at, lead))?
+        }
+        None => at,
+    };
     let z = tr.u(0);
     let coord = e(tr.b.select(u, None, inr, at, z))?;
     let p = match ir.bind {
@@ -1894,13 +2001,20 @@ fn texel_access(tr: &mut T, ins: &Inst, r: usize, ir: super::ImageRes) -> R<()> 
             NumClass::Sint => tr.i(0),
             _ => tr.u(0),
         };
-        for k in 0..acc.comps as u32 {
-            let c = e(tr.b.composite_extract(comp_ty, None, texel, [k]))?;
+        // (Every component of the texel, out of range 0; the load takes the first `comps`, selected by the V#'s DST_SEL when it has one.)
+        let zero_u = tr.u(0);
+        let mut bits = [zero_u; 4];
+        for (k, slot) in bits.iter_mut().enumerate() {
+            let c = e(tr.b.composite_extract(comp_ty, None, texel, [k as u32]))?;
             let c = e(tr.b.select(comp_ty, None, inr, c, zero))?;
-            let c = tr.to_u(c)?;
-            tr.set_vreg(vd + k, c)?;
+            *slot = tr.to_u(c)?;
         }
-        return Ok(());
+        let one = if ir.class == NumClass::Float { tr.u(1.0f32.to_bits()) } else { tr.u(1) };
+        let swz = match (ir.bind, acc.own_format) {
+            (Some(_), None) => Some(swizzle_of_word(tr, bind_word.unwrap())?),
+            _ => None,
+        };
+        return set_components(tr, vd, &bits, acc.comps as usize, swz, one, Some(inr));
     }
     if !ir.storage {
         return Err("a texel store through a sampled view".into());
@@ -2768,7 +2882,16 @@ pub fn image(tr: &mut T, ins: &Inst) -> R<()> {
     if let Some(&(ri, _)) = tr.plan.inst_res.get(&ins.pc) {
         if let Some([sint, uint]) = tr.image_class_alts.get(&ri).copied() {
             let main = tr.images[&ri];
-            let class = tr.res_info(ri, super::IMAGE_CLASS_INFO)?;
+            // A table: the class is the entry's own (the bits of the table block entry the lane selects, `TABLE_CLASS_SHIFT`), so the
+            // switch is per lane; the slot is read once for the three variants. A plain image: the class dword of its bind block.
+            let class = match tr.image_tables.get(&ri).copied() {
+                Some(pc) => {
+                    let (slot, class) = table_slot_class(tr, ins, pc, ri)?;
+                    tr.table_slot_pending = Some(slot);
+                    class
+                }
+                None => tr.res_info(ri, super::IMAGE_CLASS_INFO)?,
+            };
             let (merge, b_float, b_sint, b_uint) = (tr.b.id(), tr.b.id(), tr.b.id(), tr.b.id());
             ok(tr.b.selection_merge(merge, spirv::SelectionControl::NONE))?;
             ok(tr.b.switch(class, b_float, [(Operand::LiteralBit32(1), b_sint), (Operand::LiteralBit32(2), b_uint)]))?;
@@ -2781,6 +2904,7 @@ pub fn image(tr: &mut T, ins: &Inst) -> R<()> {
                 ok(tr.b.branch(merge))?;
             }
             e(tr.b.begin_block(Some(merge)))?;
+            tr.table_slot_pending = None;
             return Ok(());
         }
     }
@@ -2851,7 +2975,11 @@ fn image_with(tr: &mut T, ins: &Inst) -> R<()> {
         Some(pc) => {
             // The T# came from a table at a run-time offset: index the array
             // of its entries (32 bytes each), per invocation.
-            let idx = if tr.spec.bindless { table_slot(tr, ins, pc, ri)? } else { table_index(tr, ins, pc)? };
+            let idx = match tr.table_slot_pending {
+                Some(slot) => slot,
+                None if tr.spec.bindless => table_slot(tr, ins, pc, ri)?,
+                None => table_index(tr, ins, pc)?,
+            };
             let pt = tr.b.type_pointer(None, StorageClass::UniformConstant, img_ty);
             let p = e(tr.b.access_chain(pt, None, var, [idx]))?;
             tr.b.decorate(p, Decoration::NonUniform, []);
@@ -2862,10 +2990,15 @@ fn image_with(tr: &mut T, ins: &Inst) -> R<()> {
         // A storage image bound per mip level: the first view (the T#'s
         // base level); image_store_mip and image_load_mip select their own.
         None if mips => {
-            let z = tr.u(0);
-            let pt = tr.b.type_pointer(None, StorageClass::UniformConstant, img_ty);
-            let p = e(tr.b.access_chain(pt, None, var, [z]))?;
-            e(tr.b.load(img_ty, None, p, None, []))?
+            if bind.is_some() {
+                let z = tr.u(0);
+                mip_view(tr, var, img_ty, z, bind)?
+            } else {
+                let z = tr.u(0);
+                let pt = tr.b.type_pointer(None, StorageClass::UniformConstant, img_ty);
+                let p = e(tr.b.access_chain(pt, None, var, [z]))?;
+                e(tr.b.load(img_ty, None, p, None, []))?
+            }
         }
         None if bind.is_some() => {
             // An element of the bindless table, at the index the SGPR data's bind block holds.
@@ -2897,12 +3030,15 @@ fn image_with(tr: &mut T, ins: &Inst) -> R<()> {
                 let v = ad.take_int(tr, a16)?;
                 cs.push(tr.to_i(v)?);
             }
+            if let (ImageDim::D2Array, ImageDim::D2Array | ImageDim::D2, Some(&l)) = (idim, rdim, cs.get(2)) {
+                slice_guard(tr, ins, image, l, false, Layers::of(rdim, storage))?;
+            }
             let coord = int_coord(tr, idim, rdim, cs)?;
             let res = if storage {
                 // image_load_mip reads the level its operand selects.
                 let img = if mips && name == "image_load_mip" {
                     let lod = ad.take_int(tr, a16)?;
-                    mip_view(tr, var, img_ty, lod)?
+                    mip_view(tr, var, img_ty, lod, bind)?
                 } else {
                     image
                 };
@@ -2968,7 +3104,7 @@ fn image_with(tr: &mut T, ins: &Inst) -> R<()> {
             if name == "image_store_mip" {
                 let lod = ad.take_int(tr, a16)?;
                 if mips {
-                    target = mip_view(tr, var, img_ty, lod)?;
+                    target = mip_view(tr, var, img_ty, lod, bind)?;
                     in_range = Some(mip_in_range(tr, ins, lod)?);
                 } else {
                     tr.warn(format!("{:#x}: image_store_mip writes the bound mip level", ins.pc));
@@ -3059,10 +3195,28 @@ fn image_with(tr: &mut T, ins: &Inst) -> R<()> {
 
 /// View `lod` (clamped to the views bound) of a storage image bound as one
 /// view per mip level (`BindingKind::StorageImageMips`), per invocation.
-fn mip_view(tr: &mut T, var: Word, img_ty: Word, lod: Word) -> R<Word> {
+///
+/// The fixed layout (`bind` = the dword of the SGPR data's mip block, `super::mip_block_offset`): `var` is the bindless storage
+/// array of the image's kind and the dword `bind + level` holds the index of that level's view (0, the null slot, for a level the
+/// command bound no view of). The index is per lane: a non-uniform descriptor index (Vulkan, "Descriptor Indexing":
+/// `shaderStorageImageArrayNonUniformIndexing`, the capability the translation declares).
+fn mip_view(tr: &mut T, var: Word, img_ty: Word, lod: Word, bind: Option<u32>) -> R<Word> {
     let u = tr.t.u32;
     let max = tr.u(super::MIP_VIEWS - 1);
     let idx = tr.glsl2(u, GLOp::UMin, lod, max)?;
+    if let Some(base) = bind {
+        let b = tr.u(base);
+        let at = e(tr.b.i_add(u, None, b, idx))?;
+        let at = tr.sgpr_index(at)?;
+        let slot = tr.sgpr_raw(at)?;
+        tr.b.decorate(slot, Decoration::NonUniform, []);
+        let pt = tr.b.type_pointer(None, StorageClass::UniformConstant, img_ty);
+        let p = e(tr.b.access_chain(pt, None, var, [slot]))?;
+        tr.b.decorate(p, Decoration::NonUniform, []);
+        let img = e(tr.b.load(img_ty, None, p, None, []))?;
+        tr.b.decorate(img, Decoration::NonUniform, []);
+        return Ok(img);
+    }
     tr.b.decorate(idx, Decoration::NonUniform, []);
     let pt = tr.b.type_pointer(None, StorageClass::UniformConstant, img_ty);
     let p = e(tr.b.access_chain(pt, None, var, [idx]))?;
@@ -3108,18 +3262,34 @@ fn table_index(tr: &mut T, ins: &Inst, pc: u32) -> R<Word> {
 /// nullDescriptor only covers a null descriptor, not an out of range index, so no lane indexes past slot 0 or a
 /// CPU-written index.
 fn table_slot(tr: &mut T, ins: &Inst, pc: u32, r: usize) -> R<Word> {
+    let entry = table_entry(tr, ins, pc, r)?;
+    tr.b.decorate(entry, Decoration::NonUniform, []);
+    Ok(entry)
+}
+
+/// The entry the lane selects, as the table block holds it, or 0 (the null slot) when the index is out of range or the entry is
+/// empty (each appends its HOLE to the ring, as `table_slot` says).
+fn table_entry(tr: &mut T, ins: &Inst, pc: u32, r: usize) -> R<Word> {
     let u = tr.t.u32;
     let bt = tr.t.bool_;
     let ov = *tr.table_offsets.get(&pc).ok_or_else(|| format!("{:#x}: image table load {pc:#x} not translated", ins.pc))?;
     let off = e(tr.b.load(u, None, ov, None, []))?;
     let k5 = tr.u(5);
     let raw = e(tr.b.shift_right_logical(u, None, off, k5))?;
-    let len = tr.u(super::IMAGE_TABLE_LEN);
+    // The table's own count and, past the block's `IMAGE_TABLE_LEN` entries, where the rest are (the table's row of the bind block).
+    let row = super::bind_info_offset(tr.plan) + super::BIND_INFO_DWORDS * r as u32;
+    let len = tr.sgpr_data(row + super::TABLE_ROW_LEN)?;
+    let over = tr.sgpr_data(row + super::TABLE_ROW_OVERFLOW)?;
     let inr = e(tr.b.u_less_than(bt, None, raw, len))?;
     let z = tr.u(0);
     let safe = e(tr.b.select(u, None, inr, raw, z))?;
+    let fixed = tr.u(super::IMAGE_TABLE_LEN);
+    let in_fixed = e(tr.b.u_less_than(bt, None, safe, fixed))?;
     let base = tr.u(super::table_block_offset(tr.plan) + super::IMAGE_TABLE_LEN * super::table_slot(tr.plan, r));
-    let at = e(tr.b.i_add(u, None, base, safe))?;
+    let near = e(tr.b.i_add(u, None, base, safe))?;
+    let past = e(tr.b.i_sub(u, None, safe, fixed))?;
+    let far_at = e(tr.b.i_add(u, None, over, past))?;
+    let at = e(tr.b.select(u, None, in_fixed, near, far_at))?;
     let at = tr.sgpr_index(at)?;
     let entry = tr.sgpr_raw(at)?;
     let set = e(tr.b.i_not_equal(bt, None, entry, z))?;
@@ -3133,8 +3303,21 @@ fn table_slot(tr: &mut T, ins: &Inst, pc: u32, r: usize) -> R<Word> {
     let empty = e(tr.b.logical_and(bt, None, inr, empty))?;
     let empty = e(tr.b.logical_and(bt, None, empty, act))?;
     tr.guarded(empty, &mut |tr| ring_hole(tr, super::ring::CODE_IMAGE_TABLE_ENTRY, z, raw))?;
-    tr.b.decorate(slot, Decoration::NonUniform, []);
     Ok(slot)
+}
+
+/// The slot and the class of the entry a lane selects in a table of no one class (`NumClass::Any`): the entry holds the index in
+/// its low [`super::TABLE_CLASS_SHIFT`] bits and the class (0 float, 1 sint, 2 uint) above them. Both are per lane (the lanes of a
+/// subgroup select their own entries): the index is non-uniform, and the class switch (`image`) runs each lane's own variant.
+fn table_slot_class(tr: &mut T, ins: &Inst, pc: u32, r: usize) -> R<(Word, Word)> {
+    let u = tr.t.u32;
+    let entry = table_entry(tr, ins, pc, r)?;
+    let shift = tr.u(super::TABLE_CLASS_SHIFT);
+    let class = e(tr.b.shift_right_logical(u, None, entry, shift))?;
+    let mask = tr.u((1 << super::TABLE_CLASS_SHIFT) - 1);
+    let slot = e(tr.b.bitwise_and(u, None, entry, mask))?;
+    tr.b.decorate(slot, Decoration::NonUniform, []);
+    Ok((slot, class))
 }
 
 /// Appends a HOLE entry to the GPU refusal ring (`super::ring`): one atomic add on the header's count takes a slot; a
@@ -3208,6 +3391,76 @@ fn ring_hole(tr: &mut T, code: u32, addr: Word, extra: Word) -> R<()> {
         }
         Ok(())
     })
+}
+
+/// Where the layer count a 2D-array instruction's slice is checked against comes from (`slice_guard`).
+#[derive(Clone, Copy)]
+enum Layers {
+    /// The view of a sampled image: its size query at level 0.
+    Sampled,
+    /// The view of a storage image: its size query.
+    Storage,
+    /// A 2D (not arrayed) resource: the one layer it is.
+    One,
+}
+
+impl Layers {
+    fn of(rdim: ImageDim, storage: bool) -> Layers {
+        match (rdim, storage) {
+            (ImageDim::D2, _) => Layers::One,
+            (_, true) => Layers::Storage,
+            _ => Layers::Sampled,
+        }
+    }
+}
+
+/// The slice operand of a 2D-array image instruction (DIM 5) is checked against the image's layers when the code does not prove it is
+/// 0 (`Plan::slice_zero`): a 2D T# the game reads with a 2D-array instruction is bound as a one-layer 2D array, so its slice 0 is the
+/// texel the console reads, and any other slice is a texel nothing here defines (RDNA 2 ISA, Table 45: only the 2D-array types
+/// hold a first and a last slice; Vulkan clamps a layer to the view, which is no definition of the console's). The lane checks that
+/// the rounded slice (a sample's float is rounded to nearest even, as the layer of a Vulkan array coordinate is; a load's is an
+/// integer) lies in `0..layers` of the bound view, `layers` read from the image at run time (`OpImageQuerySizeLod`), so one
+/// translation serves a 2D T# and a real 2D-array T#; a storage image (a load of a written resource) is queried without a level. A lane outside appends `CODE_IMAGE_SLICE_OUT_OF_RANGE` to the refusal ring
+/// (`addr` the slice's bits, `extra` the layers) and the draw is marked, never silently drawn as a guess. Cost: one size query, two
+/// compares and a branch per such instruction; nothing when the slice is proven 0 or there is no ring (the layout without one).
+fn slice_guard(tr: &mut T, ins: &Inst, image: Word, slice: Word, float: bool, view: Layers) -> R<()> {
+    if tr.ring_push.is_none() || tr.plan.slice_zero.get(&ins.pc).copied().unwrap_or(false) {
+        return Ok(());
+    }
+    let (f, bt) = (tr.t.f32, tr.t.bool_);
+    let z = tr.i(0);
+    let layers = match view {
+        // A storage image has no levels to query (`OpImageQuerySize`, as `image_get_resinfo` does for one); a sampled one its first.
+        Layers::Storage => {
+            let size = e(tr.b.image_query_size(tr.t.v3i, None, image))?;
+            e(tr.b.composite_extract(tr.t.i32, None, size, [2]))?
+        }
+        Layers::Sampled => {
+            let size = e(tr.b.image_query_size_lod(tr.t.v3i, None, image, z))?;
+            e(tr.b.composite_extract(tr.t.i32, None, size, [2]))?
+        }
+        // A 2D resource a 2D-array instruction reads (the code reads the T# in both forms): it is its one layer.
+        Layers::One => tr.i(1),
+    };
+    let in_range = if float {
+        let r = tr.glsl1(f, GLOp::RoundEven, slice)?;
+        let lf = e(tr.b.convert_s_to_f(f, None, layers))?;
+        let zero = tr.f(0.0);
+        let ge = e(tr.b.f_ord_greater_than_equal(bt, None, r, zero))?;
+        let lt = e(tr.b.f_ord_less_than(bt, None, r, lf))?;
+        e(tr.b.logical_and(bt, None, ge, lt))?
+    } else {
+        // A negative slice is a huge unsigned one.
+        let su = tr.to_u(slice)?;
+        let lu = tr.to_u(layers)?;
+        e(tr.b.u_less_than(bt, None, su, lu))?
+    };
+    let act = tr.active()?;
+    let out = e(tr.b.logical_not(bt, None, in_range))?;
+    let out = e(tr.b.logical_and(bt, None, out, act))?;
+    let bits = tr.to_u(slice)?;
+    let lu = tr.to_u(layers)?;
+    tr.guarded(out, &mut |tr| ring_hole(tr, super::ring::CODE_IMAGE_SLICE_OUT_OF_RANGE, bits, lu))
 }
 
 /// How a sampling instruction selects its level of detail (LOD statistics).
@@ -3528,6 +3781,9 @@ fn sample(tr: &mut T, ins: &Inst, name: &str, image: Word, img_ty: Word, si: Opt
         };
         let mut v: Vec<Word> = cs.iter().take(n_space).copied().collect();
         let layer = if is_array(idim) { cs.get(n_space).copied() } else { None };
+        if let (ImageDim::D2Array, ImageDim::D2Array | ImageDim::D2, Some(l)) = (idim, rdim, layer) {
+            slice_guard(tr, ins, image, l, true, Layers::of(rdim, false))?;
+        }
         if matches!(rdim, ImageDim::D1 | ImageDim::D1Array | ImageDim::D2 | ImageDim::D2Array) {
             if v.len() == 1 {
                 // Row centre of the height-1 host image.
@@ -3855,6 +4111,107 @@ fn clip_distances(tr: &mut T, z: Word, w: Word) -> R<()> {
     ok(tr.b.store(var, v, None, []))
 }
 
+/// An export to the Z target (MRTZ, target 8): the pixel's depth, stencil reference and coverage mask.
+///
+/// The ISA guide defines the target ("8: Z") and the EN bits, and says nothing of what each channel carries. The channels are
+/// those of AMD's own compiler code, Mesa `src/amd/common/ac_shader_util.c`, `ac_export_mrt_z` (read from the Fuchsia mirror of that
+/// file): "All other formats" (32-bit data, COMPR 0): depth in `out[0]` (enabled-channels bit 0x1), stencil in `out[1]` (0x2),
+/// sample mask in `out[2]` (0x4); the `V_028710_SPI_SHADER_UINT16_ABGR` format (COMPR 1, stencil and sample mask only): stencil in
+/// X[23:16] ("Stencil should be in X[23:16]", `out[0]`, enabled channels 0x3) and the sample mask in Y[15:0] ("SampleMask should be
+/// in Y[15:0]", `out[1]`, 0xc), X and Y being the two dwords (VSRC0 and VSRC1) of a compressed export. The alpha channel (0x8) is
+/// Mesa's GFX11 alpha-to-coverage route only; no source here defines it for this hardware: it stays a warning (a refusal).
+///
+/// The stencil is Vulkan's `FragStencilRefEXT` (VK_EXT_shader_stencil_export, `StencilExportEXT`, SPV_EXT_shader_stencil_export)
+/// and the mask its `SampleMask` output, each a value for all samples of the fragment: Vulkan (chapters/builtins, FragStencilRefEXT):
+/// "will make that variable contain the new stencil reference value for all samples covered by the fragment. This value will be used
+/// as the stencil reference value used in stencil testing." and "Only the least significant s bits of the integer value of the
+/// variable decorated with FragStencilRefEXT are considered for stencil testing, where s is the number of bits in the stencil
+/// framebuffer attachment, and higher order bits are discarded." The value the guest exports is the stencil value and the mask as
+/// the compiler above emits them, so the same bits go to the same built-ins. Which channels the hardware reads is the stage's
+/// SPI_SHADER_Z_FORMAT (`Spec` does not carry it: the store build checks each MRTZ export against the format its pixel shader's
+/// header records, `wholeset::relayout`).
+fn mrtz(tr: &mut T, ins: &Inst, vals: &[Word], act: Word) -> R<()> {
+    let en = ins.exp_en();
+    let (u, f) = (tr.t.u32, tr.t.f32);
+    let (mut depth, mut stencil, mut mask): (Option<Word>, Option<Word>, Option<Word>) = (None, None, None);
+    if ins.exp_compr() {
+        // Valid EN for a compressed export: 0x0, 0x3, 0xC, 0xF (guide, Table 56): [0] enables VSRC0, [2] enables VSRC1.
+        if en & !0xF != 0 || (en & 3 != 0 && en & 3 != 3) || (en & 0xC != 0 && en & 0xC != 0xC) {
+            tr.warn(format!("{:#x}: mrtz compressed export with EN {en:#x}", ins.pc));
+            return Ok(());
+        }
+        if en & 3 != 0 {
+            let x = tr.to_u(vals[0])?;
+            let k16 = tr.u(16);
+            let k8 = tr.u(8);
+            stencil = Some(e(tr.b.bit_field_u_extract(u, None, x, k16, k8))?);
+        }
+        if en & 0xC != 0 {
+            let y = tr.to_u(vals[1])?;
+            let z = tr.u(0);
+            let k16 = tr.u(16);
+            mask = Some(e(tr.b.bit_field_u_extract(u, None, y, z, k16))?);
+        }
+    } else {
+        if en & 1 != 0 {
+            depth = Some(tr.to_f(vals[0])?);
+        }
+        if en & 2 != 0 {
+            stencil = Some(tr.to_u(vals[1])?);
+        }
+        if en & 4 != 0 {
+            mask = Some(tr.to_u(vals[2])?);
+        }
+        if en & 8 != 0 {
+            tr.warn(format!("{:#x}: mrtz alpha export (no source for this hardware)", ins.pc));
+        }
+    }
+    if let Some(d) = depth {
+        let var = match tr.out_depth {
+            Some(v) => v,
+            None => {
+                let v = tr.output(f, Some(BuiltIn::FragDepth), None);
+                tr.out_depth = Some(v);
+                v
+            }
+        };
+        tr.guarded(act, &mut |tr| ok(tr.b.store(var, d, None, [])))?;
+    }
+    if let Some(sv) = stencil {
+        let var = match tr.out_stencil {
+            Some(v) => v,
+            None => {
+                tr.b.capability(spirv::Capability::StencilExportEXT);
+                tr.b.extension("SPV_EXT_shader_stencil_export");
+                let v = tr.output(tr.t.i32, Some(BuiltIn::FragStencilRefEXT), None);
+                tr.out_stencil = Some(v);
+                v
+            }
+        };
+        let si = tr.to_i(sv)?;
+        tr.guarded(act, &mut |tr| ok(tr.b.store(var, si, None, [])))?;
+    }
+    if let Some(mv) = mask {
+        let var = match tr.out_smask {
+            Some(v) => v,
+            None => {
+                let one = tr.u(1);
+                let arr = tr.b.type_array(u, one);
+                let v = tr.output(arr, Some(BuiltIn::SampleMask), None);
+                tr.out_smask = Some(v);
+                v
+            }
+        };
+        let p = tr.b.type_pointer(None, StorageClass::Output, u);
+        let z = tr.u(0);
+        tr.guarded(act, &mut |tr| {
+            let elem = e(tr.b.access_chain(p, None, var, [z]))?;
+            ok(tr.b.store(elem, mv, None, []))
+        })?;
+    }
+    Ok(())
+}
+
 pub fn export(tr: &mut T, ins: &Inst) -> R<()> {
     let tgt = ins.exp_target();
     let en = ins.exp_en();
@@ -3971,23 +4328,7 @@ pub fn export(tr: &mut T, ins: &Inst) -> R<()> {
                 tr.guarded(act, &mut |tr| ok(tr.b.store(var, v, None, [])))?;
             }
         }
-        8 => {
-            if en & 1 != 0 {
-                let var = match tr.out_depth {
-                    Some(v) => v,
-                    None => {
-                        let v = tr.output(f, Some(BuiltIn::FragDepth), None);
-                        tr.out_depth = Some(v);
-                        v
-                    }
-                };
-                let d = tr.to_f(vals[0])?;
-                tr.guarded(act, &mut |tr| ok(tr.b.store(var, d, None, [])))?;
-            }
-            if en & 0xE != 0 {
-                tr.warn("mrtz stencil/sample-mask export ignored".into());
-            }
-        }
+        8 => mrtz(tr, ins, &vals, act)?,
         9 | 20 => {} // null; NGG primitive export
         12 => {
             let var = match tr.out_pos {

@@ -451,6 +451,8 @@ pub(super) struct Facts {
     /// the vertex or instance id as it started, or it stores): a texel buffer element, which the draw takes only for a V# whose stride
     /// is its element's.
     pub fmt_index_other: bool,
+    /// The vertex input Locations of the stage's attributes (`fmtplan::AttrFetch::span`: three for a fetch of no class the code says).
+    pub fmt_locations: u32,
     /// For the dry run: what leaves each vertex attribute fetch of the stage without a class (`fmtplan::unknown_why`), one name per fetch.
     pub fmt_unknown: Vec<&'static str>,
 }
@@ -468,7 +470,10 @@ pub(super) fn facts_of(code: &[u32], user_sgprs: u16, user_base: u16) -> Facts {
     if formats != 0 {
         match rdna::translate::fmtplan::format_plan(&insts, &plan, user_base == 8) {
             Err(why) => f.fmt_refusal = Some(why),
-            Ok(p) => f.fmt_index_other = user_base == 8 && !p.texels.is_empty(),
+            Ok(p) => {
+                f.fmt_index_other = user_base == 8 && !p.texels.is_empty();
+                f.fmt_locations = p.attrs.iter().map(rdna::translate::fmtplan::AttrFetch::span).sum();
+            }
         }
         if user_base == 8 {
             use rdna::translate::export_class as ec;
@@ -540,7 +545,7 @@ pub(super) fn image_dims(u: &ImageUse) -> Vec<ImageDim> {
 }
 
 /// The `ResSpec` choices of one image resource, in a fixed order: one for a plain image, whatever its T# is (the one form,
-/// `stagedecode::one_form_images`), a table keeps its three classes (it is the resource tables' part).
+/// `stagedecode::one_form_images`), a table too (an unfiltered one is of no one class: each entry names its own).
 ///
 /// * the dimension is the instruction's DIM, and a cube is always a cube array (a single cube reads layer 0: Vulkan,
 ///   textures.adoc, the layer is `clamp(RNE(a), 0, layerCount - 1)`; the draw makes a CUBE_ARRAY view of every cube T#);
@@ -553,8 +558,12 @@ pub(super) fn image_choices(u: &ImageUse, table: bool) -> Vec<ResSpec> {
     let mut out: Vec<ResSpec> = Vec::new();
     for dim in image_dims(u) {
         if table {
-            for &class in image_classes(u) {
-                out.push(ResSpec::Image { dim, class, depth: false });
+            // One form for a table too: an unfiltered table is of no one class (`NumClass::Any`, each entry names its own,
+            // `rdna::translate::TABLE_CLASS_SHIFT`), a filtered one is float, and a cube is a cube array (as for a plain image).
+            let dim = if dim == ImageDim::Cube { ImageDim::CubeArray } else { dim };
+            let one = ResSpec::Image { dim, class: if u.class_agnostic() { NumClass::Any } else { NumClass::Float }, depth: false };
+            if !out.contains(&one) {
+                out.push(one);
             }
             continue;
         }
@@ -708,11 +717,11 @@ impl Entry {
 
 /// The canonical record of one variant of a pair: the stages' specs of the game files, made canonical as a draw's are
 /// (`tool::canonical_program`), then translated for the hashes, write bits and layout the record carries. `Err`: the
-/// refusal's name.
+/// refusal's name; `Ok((record, Some(name)))` is a record the translation refuses by name (`relayout`).
 pub(super) fn build_program(
     device: &crate::gpu::native_frame::stagedecode::DeviceFacts, push_fits: super::fromsave::PushFits, vs: &Entry, form: Option<u8>,
     vs_resources: &[ResSpec], ps: Option<(&Entry, &MrtClasses, &[ResSpec])>,
-) -> Result<super::Program, &'static str> {
+) -> Result<(super::Program, Option<&'static str>), &'static str> {
     use crate::gpu::native_frame::stagedecode::{file_pixel_spec, file_vertex_spec};
     use super::super::bindings::ResourceWriteBits;
     use super::super::store_id::Unformed;
@@ -746,15 +755,37 @@ pub(super) fn build_program(
             _ => "annotation_differs",
         }
     })?;
-    relayout(&mut canon, push_fits)?;
-    Ok(canon)
+    let named = relayout(&mut canon, push_fits)?;
+    Ok((canon, named))
+}
+
+/// Whether an export to the Z target (`en` the instruction's EN bits) reads only channels the pixel shader's SPI_SHADER_Z_FORMAT
+/// (`SPI_SHADER_EX_FORMAT`, AMD's register description: ZERO 0, 32_R 1, 32_GR 2, 32_AR 3, FP16_ABGR 4, UNORM16_ABGR 5,
+/// SNORM16_ABGR 6, UINT16_ABGR 7, SINT16_ABGR 8, 32_ABGR 9) carries: 32-bit formats are written with COMPR 0, the channels the name
+/// lists (R, GR, AR, ABGR); the compressed stencil and sample mask of `translate::mem::mrtz` are the UINT16_ABGR format (Mesa
+/// `ac_export_mrt_z`). Any other pairing is not one the translation defines.
+pub(super) fn z_format_admits(format: u8, compr: bool, en: u32) -> bool {
+    match (compr, format) {
+        (false, 1) => en & !0x1 == 0,
+        (false, 2) => en & !0x3 == 0,
+        (false, 3) => en & !0x9 == 0,
+        (false, 9) => en & !0xF == 0,
+        (true, 7) => true,
+        _ => en == 0,
+    }
 }
 
 /// A canonical program's translation, layout and module made again from its own specs: the push layout, the flags and bindings the
 /// translations give, each stage's module hash, write bits and original module. The whole-game set builds its programs from files and
 /// has no earlier layout; a program recorded from a saved frame has the layout of the spec the capture made it under, and the one
 /// form's spec (clip planes, split colour slots, cube array and depth-comparison images) is another.
-pub(super) fn relayout(canon: &mut super::Program, push_fits: super::fromsave::PushFits) -> Result<(), &'static str> {
+///
+/// `Ok(Some(name))`: the record is made, and the translation of a stage refuses it by name: a warning of the translator is an
+/// instruction or a form it does not carry out as the guest does (the same rule as the compute lowering, `compute::lower_with`:
+/// "translator_warning"), so the program is not run; the key still has its layout (the fixed one), and the build stores the
+/// refusal under it for the draw to name. A translation that does not finish is the `Err` with the translator's own words
+/// (`translate_failed:<error without its numbers>`).
+pub(super) fn relayout(canon: &mut super::Program, push_fits: super::fromsave::PushFits) -> Result<Option<&'static str>, &'static str> {
     use super::super::bindings::ResourceWriteBits;
     use super::StageRecord;
     canon.vs.original_modules.clear();
@@ -763,10 +794,35 @@ pub(super) fn relayout(canon: &mut super::Program, push_fits: super::fromsave::P
     }
     let translate = |stage: &StageRecord| -> Result<crate::gpu::shaders::Translated, &'static str> {
         crate::gpu::shaders::translate_code_unkept(&stage.code, stage.code_hash, stage.key_spec().map_err(|_| "spec_not_canonical")?)
-            .map_err(|_| "translate_failed")
+            .map_err(|e| super::shared::intern(&format!("translate_failed:{}", super::compute::normalized(&e))))
     };
-    let vt = translate(&canon.vs)?;
-    let pt = canon.ps.as_ref().map(translate).transpose()?;
+    let (vt, pt) = match translate(&canon.vs).and_then(|vt| Ok((vt, canon.ps.as_ref().map(translate).transpose()?))) {
+        Ok(both) => both,
+        // The one fixed layout does not come from the translation: a stage that does not translate has its key all the same, and
+        // the refusal is stored under it (a draw names it, not `store_miss`).
+        Err(name) if canon.vs.key_spec().is_ok_and(|s| s.bindless) => {
+            (canon.flags, canon.sgpr_pc, canon.bindings) = super::layout::native_layout();
+            canon.push = true;
+            return Ok(Some(name));
+        }
+        Err(name) => return Err(name),
+    };
+    // An export to the Z target reads the channels the pixel shader's SPI_SHADER_Z_FORMAT (the header's own record) enables.
+    let mut z_format_differs = false;
+    if let Some(ps) = canon.ps.as_ref() {
+        if let (Some(inputs), Ok(insts)) = (recorded_pixel_inputs(&ps.header), rdna::decode_program(&ps.code)) {
+            z_format_differs = insts.iter().any(|i| i.enc == rdna::Enc::Exp && i.exp_target() == 8 && !z_format_admits(inputs.depth_export_format, i.exp_compr(), i.exp_en()));
+        }
+    }
+    // Every distinct warning of the two stages is in the name (as many as three, each without its numbers).
+    let mut said: Vec<String> = Vec::new();
+    for w in vt.out.warnings.iter().chain(pt.iter().flat_map(|t| t.out.warnings.iter())) {
+        let w = super::compute::normalized(w);
+        if said.len() < 3 && !said.contains(&w) {
+            said.push(w);
+        }
+    }
+    let warned = (!said.is_empty()).then(|| super::shared::intern(&format!("translator_warning:{}", said.join(" | "))));
     let outs: Vec<&rdna::translate::Output> = std::iter::once(&vt.out).chain(pt.as_ref().map(|t| &t.out)).collect();
     canon.push = push_fits(&outs) || vt.spec.bindless;
     (canon.flags, canon.sgpr_pc, canon.bindings) = super::layout::layout(&vt, pt.as_ref(), canon.push);
@@ -787,12 +843,23 @@ pub(super) fn relayout(canon: &mut super::Program, push_fits: super::fromsave::P
         finish(stage, t);
     }
     canon.encode().map_err(|_| "program_record_invalid")?;
-    Ok(())
+    Ok(if z_format_differs { Some("mrtz_format_differs") } else { warned })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The Z format a pixel shader's header records against the channels its MRTZ export enables.
+    #[test]
+    fn z_format_admits_the_channels_it_carries() {
+        assert!(z_format_admits(1, false, 0x1) && !z_format_admits(1, false, 0x2));
+        assert!(z_format_admits(2, false, 0x3) && !z_format_admits(2, false, 0x4));
+        assert!(z_format_admits(3, false, 0x9) && !z_format_admits(3, false, 0x2));
+        assert!(z_format_admits(9, false, 0xF));
+        assert!(z_format_admits(7, true, 0xF) && !z_format_admits(7, false, 0x3));
+        assert!(z_format_admits(0, false, 0) && !z_format_admits(0, false, 0x1));
+    }
 
     fn bundle(entries: &[(u32, &[u8], &[u8])]) -> Vec<u8> {
         let mut out = vec![0u8; 8 + 20 * entries.len()];
@@ -908,16 +975,20 @@ mod tests {
     }
 
     #[test]
-    fn a_plain_image_is_one_class_agnostic_form_and_a_table_keeps_its_classes() {
+    fn a_plain_image_and_a_table_are_one_class_agnostic_form() {
         // A load names no number type: one form whatever the T#'s format, and a cube is a cube array.
         let load = ImageUse { dims: [1u8].into(), ..ImageUse::default() };
         assert_eq!(image_choices(&load, false), vec![ResSpec::Image { dim: ImageDim::D2, class: NumClass::Any, depth: false }]);
         let cube_store = ImageUse { dims: [3u8].into(), written: true, ..ImageUse::default() };
         assert_eq!(image_choices(&cube_store, false), vec![ResSpec::Image { dim: ImageDim::CubeArray, class: NumClass::Any, depth: false }]);
-        // A filtered or compared image stays float; a table of plain images keeps three classes.
+        // A filtered or compared image stays float; a table of plain images is one form of no one class too.
         let filtered = ImageUse { dims: [1u8].into(), filtered: true, ..ImageUse::default() };
         assert_eq!(image_choices(&filtered, false), vec![ResSpec::Image { dim: ImageDim::D2, class: NumClass::Float, depth: false }]);
-        assert_eq!(image_choices(&load, true).len(), 3);
+        assert_eq!(image_choices(&load, true), vec![ResSpec::Image { dim: ImageDim::D2, class: NumClass::Any, depth: false }]);
+        assert_eq!(image_choices(&filtered, true), vec![ResSpec::Image { dim: ImageDim::D2, class: NumClass::Float, depth: false }]);
+        // A table read as cubes is one form, a cube array, as a plain cube image is.
+        let cubes = ImageUse { dims: [3u8].into(), ..ImageUse::default() };
+        assert_eq!(image_choices(&cubes, true), vec![ResSpec::Image { dim: ImageDim::CubeArray, class: NumClass::Any, depth: false }]);
     }
 
     #[test]

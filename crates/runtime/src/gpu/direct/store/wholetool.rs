@@ -3,7 +3,7 @@
 //!
 //! The dry run reads the game's bundles (`wholeset::scan`), finds each distinct stage's facts (its images, typed buffers
 //! and exports) and prints, per axis, how many variants the enumerator lists and which stages it refuses by name. Nothing is
-//! translated, compiled or written. With an existing shared root it also checks, for every graphics record in it, that the
+//! translated, compiled or written (but the compute programs and every listed pair, which are translated in their one form for the refusals by name). With an existing shared root it also checks, for every graphics record in it, that the
 //! record is one of the variants the enumerator lists for the pair of the game's files that has the same code (the
 //! coverage of the rule against what real draws asked for), and names the field where it is not.
 
@@ -149,6 +149,8 @@ fn histogram(values: impl Iterator<Item = u64>, cuts: &[u64]) -> String {
 }
 
 pub(super) fn run_dry(game: &Path, existing: Option<&Path>, device: DeviceFacts) -> Result<(), String> {
+    // The one form is the bindless one (`Spec::bindless`): the translations below are made as a native store's are.
+    super::tool::set_bindless_records(true);
     let set = load_set(game)?;
     let all = entries(&set);
     let mut refused: BTreeMap<&'static str, u32> = BTreeMap::new();
@@ -196,11 +198,15 @@ pub(super) fn run_dry(game: &Path, existing: Option<&Path>, device: DeviceFacts)
             *unknown.entry(why).or_default() += 1;
         }
     }
-    println!("A7 WHOLE_AXIS vertex_attr_class_unknown (float input, integer V# refused at the draw): stages={unknown_stages} of {typed_vs_all} fetches_without_a_class_by_cause=[{}]", unknown.iter().map(|(k, n)| format!("{k}={n}")).collect::<Vec<_>>().join(","));
+    println!("A7 WHOLE_AXIS vertex_attr_class_unknown (an input of each class on three Locations, no refusal): stages={unknown_stages} of {typed_vs_all} fetches_without_a_class_by_cause=[{}]", unknown.iter().map(|(k, n)| format!("{k}={n}")).collect::<Vec<_>>().join(","));
+    {
+        let most = vs.iter().map(|e| e.facts.fmt_locations).max().unwrap_or(0);
+        println!("A7 WHOLE_AXIS vertex_input_locations: max={most} over16={} over32={} (the device's maxVertexInputAttributes; an input of each class on three Locations for a fetch the code gives no class)", vs.iter().filter(|e| e.facts.fmt_locations > 16).count(), vs.iter().filter(|e| e.facts.fmt_locations > 32).count());
+    }
     let typed_vs = vs.iter().filter(|e| !e.facts.formatted.is_empty()).count();
     let typed_ps = ps.iter().filter(|e| !e.facts.formatted.is_empty()).count();
     println!("A7 WHOLE_AXIS typed_buffers (read at run time): vertex_stages={typed_vs} pixel_stages={typed_ps}");
-    println!("A7 WHOLE_AXIS vertex_fetch_index_not_attribute: vertex_stages_with_a_formatted_access_that_is_not_an_attribute={} of {typed_vs} (a texel buffer element when its V#'s stride is its element's, else texel_stride_not_element at the draw)", vs.iter().filter(|e| e.facts.fmt_index_other).count());
+    println!("A7 WHOLE_AXIS vertex_fetch_index_not_attribute: vertex_stages_with_a_formatted_access_that_is_not_an_attribute={} of {typed_vs} (no refusal: the program computes the index, vertex pulling, so the access is a texel buffer element; an id or instance id plus a user word is an attribute with a start; the draw names a stride or offset no texel buffer takes)", vs.iter().filter(|e| e.facts.fmt_index_other).count());
     // The compute programs: one record each (the wave size from the object's own dispatch modifier, the resources by the same one
     // form as the graphics stages).
     {
@@ -209,6 +215,34 @@ pub(super) fn run_dry(game: &Path, existing: Option<&Path>, device: DeviceFacts)
         println!("A7 WHOLE_COMPUTE_SET programs={} distinct_records={} one_form_each=true wave64={} wave32={} programs_with_typed_buffers={} programs_with_images={} refused=[{}] seconds={:.1}",
             compute.programs, compute.records.len(), compute.wave64, compute.records.len() as u32 - compute.wave64, compute.buffers_rt, compute.image_programs,
             compute.refused.iter().map(|(k, n)| format!("{k}={n}")).collect::<Vec<_>>().join(","), start.elapsed().as_secs_f64());
+        // Each distinct program lowered in its one form, as the build does (translation, warnings, layout, recipe): the refusals by name.
+        let start = Instant::now();
+        let records: Vec<&ComputeRecord> = compute.records.iter().collect();
+        let lowered = parallel(&records, threads(), |r| super::compute::lower(&r.capture, r.wave64, Some(&r.specs)));
+        let mut census = super::compute::Census::default();
+        for l in &lowered {
+            census.note(l);
+        }
+        // `DS_FORM_DUMP=<n>`: the code of that many programs of each refusal.
+        let dump = std::env::var("DS_FORM_DUMP").ok().and_then(|v| v.parse::<u32>().ok()).unwrap_or(0);
+        let mut shown: BTreeMap<String, u32> = BTreeMap::new();
+        for (r, l) in records.iter().zip(&lowered) {
+            let Err(refusal) = l else { continue };
+            let key = format!("{}:{}", refusal.name, refusal.detail);
+            let n = shown.entry(key.clone()).or_default();
+            if *n < dump {
+                *n += 1;
+                println!("A7 FORM_DUMP compute {key} code={:016x}", r.capture.code_hash);
+                if let Ok(insts) = rdna::decode_program(&r.capture.code) {
+                    for i in &insts {
+                        println!("  {:4x}: {}", i.pc, rdna::disasm(i));
+                    }
+                }
+            }
+        }
+        for row in census.rows("whole_dry") {
+            println!("A7 {row} seconds={:.1}", start.elapsed().as_secs_f64());
+        }
     }
     // The one-form axes: how many programs each rule covers, and the limits the draw side names a hole for.
     {
@@ -287,7 +321,7 @@ pub(super) fn run_dry(game: &Path, existing: Option<&Path>, device: DeviceFacts)
                 agnostic += u32::from(u.class_agnostic());
             }
         }
-        println!("A7 WHOLE_AXIS image_forms: images={images} one_form_each=true cube_dim_images(always cube array)={cube} compared_images(always Dref)={compared} class_agnostic_images={agnostic} image_tables(three classes each, m2nw1)={tables}");
+        println!("A7 WHOLE_AXIS image_forms: images={images} one_form_each=true cube_dim_images(always cube array)={cube} compared_images(always Dref)={compared} class_agnostic_images={agnostic} image_tables(one form each)={tables}");
     }
     let image_ps = ps.iter().filter(|e| !e.facts.images.is_empty()).count();
     let image_vs = vs.iter().filter(|e| !e.facts.images.is_empty()).count();
@@ -419,6 +453,75 @@ pub(super) fn run_dry(game: &Path, existing: Option<&Path>, device: DeviceFacts)
     println!("A7 WHOLE_VERTEX_ONLY vertex_only_in_files={} records={vo}", set.vertex_only.len());
     let every_vs: u64 = vs.iter().map(|e| e.forms.len() as u64 * e.resources.as_ref().map_or(0, |r| r.len() as u64)).sum();
     println!("A7 WHOLE_VERTEX_ONLY_ALL_VS vertex_stages={} records_if_every_vertex_stage_also_has_no_pixel_stage={every_vs}", vs.len());
+    // Every listed pair translated in its one form, as the build does (`make_programs`): the pairs whose translation refuses them by
+    // name (a warning of the translator, an error) and the pairs made.
+    {
+        let start = Instant::now();
+        let mut plans: Vec<PairPlan<'_>> = Vec::new();
+        for (v, p) in set.all_pairs() {
+            let (ve, pe) = (&all[v], &all[p]);
+            let Some(px) = pe.stage.view.pixel() else { continue };
+            if ve.refusal().is_some() || pe.refusal().is_some() || wholeset::output_locations(px.export_formats, &pe.facts) > crate::gpu::vk::ctx().limits.max_fragment_output_attachments {
+                continue;
+            }
+            let plan = PairPlan { vs: ve, ps: Some(pe), mrt: wholeset::mrt_variants(px.export_formats, &pe.facts) };
+            if plan.count() <= pair_cap() {
+                plans.push(plan);
+            }
+        }
+        for &v in &set.vertex_only {
+            let plan = PairPlan { vs: &all[v], ps: None, mrt: Vec::new() };
+            if all[v].refusal().is_none() && plan.count() <= pair_cap() {
+                plans.push(plan);
+            }
+        }
+        let made = parallel(&plans, threads(), |plan| make_programs(plan, device));
+        let (mut ok, mut named_n) = (0u64, 0u64);
+        let mut by_name: BTreeMap<&'static str, u32> = BTreeMap::new();
+        for m in made {
+            ok += m.programs.len() as u64;
+            named_n += m.named.len() as u64;
+            for (name, n) in m.refused {
+                *by_name.entry(name).or_default() += n;
+            }
+            for (_, name) in m.named {
+                *by_name.entry(name).or_default() += 1;
+            }
+        }
+        println!("A7 WHOLE_TRANSLATE_GRAPHICS pairs_translated={} programs_made={ok} refused_by_translation={named_n} refused=[{}] seconds={:.1}",
+            plans.len(), by_name.iter().map(|(k, n)| format!("{k}={n}")).collect::<Vec<_>>().join(","), start.elapsed().as_secs_f64());
+    }
+    // The forms of the graphics stages that the translation holds back (a warning of the translator): how many distinct stages hold
+    // each, by what the code does. `DS_FORM_DUMP=<n>` prints the code of that many stages of each kind.
+    {
+        let dump = std::env::var("DS_FORM_DUMP").ok().and_then(|v| v.parse::<u32>().ok()).unwrap_or(0);
+        let mut by_form: BTreeMap<String, (u32, u32)> = BTreeMap::new();
+        for e in all.iter().filter(|e| e.refusal().is_none()) {
+            let Ok(insts) = rdna::decode_program(&e.stage.code) else { continue };
+            let kind = if e.stage.kind == wholeset::BUNDLE_VERTEX { "vs" } else { "ps" };
+            let mut forms: BTreeSet<String> = BTreeSet::new();
+            for i in &insts {
+                if i.enc == rdna::Enc::Exp && i.exp_target() == 8 && i.exp_en() & 0xE != 0 {
+                    forms.insert(format!("{kind} mrtz en={:#x} compr={}", i.exp_en(), i.exp_compr()));
+                }
+                if matches!(i.base_name(), Some("v_readlane_b32" | "v_readfirstlane_b32" | "v_writelane_b32")) {
+                    forms.insert(format!("{kind} {}", i.base_name().unwrap_or("")));
+                }
+            }
+            for form in forms {
+                let slot = by_form.entry(form.clone()).or_default();
+                slot.0 += 1;
+                if slot.1 < dump {
+                    slot.1 += 1;
+                    println!("A7 FORM_DUMP {form} code={:016x}", e.stage.code_hash);
+                    for i in &insts {
+                        println!("  {:4x}: {}", i.pc, rdna::disasm(i));
+                    }
+                }
+            }
+        }
+        println!("A7 WHOLE_AXIS held_forms (distinct stages): {}", by_form.iter().map(|(k, v)| format!("{k}={}", v.0)).collect::<Vec<_>>().join(", "));
+    }
     if let Some(root) = existing {
         check_existing(root, &set, &all, device, push_fits)?;
     }
@@ -533,7 +636,7 @@ fn cover(rec: &Program, set: &GameSet, all: &[Entry], by_hash: &BTreeMap<u64, Ve
                     for classes in &mrt {
                         for pr in pres {
                             let made = wholeset::build_program(&device, fits, ve, form, vr, pe.map(|p| (p, classes, &pr[..])));
-                            let Ok(made) = made else { note(format!("build_refused:{}", made.err().unwrap())); continue };
+                            let Ok((made, _)) = made else { note(format!("build_refused:{}", made.err().unwrap())); continue };
                             let same_stage = |a: &StageRecord, b: &StageRecord| a.spec == b.spec;
                             let layout_same = (made.push, made.sgpr_pc, made.flags, &made.bindings) == (rec.push, rec.sgpr_pc, rec.flags, &rec.bindings);
                             if same_stage(&made.vs, &rec.vs) && made.ps.as_ref().zip(rec.ps.as_ref()).is_none_or(|(a, b)| same_stage(a, b)) && made.ps.is_some() == rec.ps.is_some() {
@@ -651,8 +754,8 @@ pub(super) fn compute_set(game: &Path) -> Result<ComputeSet, String> {
         }
         let mut variants = wholeset::resource_variants(&facts).ok_or("variant_product_not_listed")?;
         if variants.len() != 1 {
-            // An image table keeps its three classes (the resource tables' part: m2tbl / m2nw1).
-            return Err("image_table_classes");
+            // (An image table is one form too: `wholeset::image_choices`. More than one is more than one dimension the code names.)
+            return Err("image_forms_differ");
         }
         Ok((variants.remove(0), facts.formatted.len() as u32, !facts.images.is_empty()))
     });
@@ -765,15 +868,17 @@ pub(crate) const SET_NAME: &str = "whole";
 const SET_RECORD: &str = "complete-set.txt";
 const SET_MAGIC: &str = "DSA7S001";
 
-/// One pair's programs: (key, record), and the variants it refused by name.
+/// One pair's programs: (key, record), the keys whose translation refuses them by name (`wholeset::relayout`), and the variants it
+/// refused by name.
 struct Made {
     programs: Vec<(u64, Program)>,
+    named: Vec<(u64, &'static str)>,
     refused: BTreeMap<&'static str, u32>,
 }
 
 fn make_programs(plan: &PairPlan<'_>, device: DeviceFacts) -> Made {
-    use super::shared::{Origin, SharedKey};
-    let mut made = Made { programs: Vec::new(), refused: BTreeMap::new() };
+    use super::shared::SharedKey;
+    let mut made = Made { programs: Vec::new(), named: Vec::new(), refused: BTreeMap::new() };
     let none: Vec<Vec<ResSpec>> = vec![Vec::new()];
     let zero: Vec<MrtClasses> = vec![[0u8; 8]];
     let (mrt, pres) = match plan.ps {
@@ -787,13 +892,15 @@ fn make_programs(plan: &PairPlan<'_>, device: DeviceFacts) -> Made {
                 for pr in pres {
                     let ps = plan.ps.map(|p| (p, classes, &pr[..]));
                     match wholeset::build_program(&device, push_fits, plan.vs, form, vr, ps) {
-                        Ok(program) => match SharedKey::of_origin(&program, super::shared::Origin::GameFile) {
-                            Ok(key) => made.programs.push((key.0, program)),
+                        Ok((program, named)) => match SharedKey::of_origin(&program, super::shared::Origin::GameFile) {
+                            Ok(key) => match named {
+                                Some(name) => made.named.push((key.0, name)),
+                                None => made.programs.push((key.0, program)),
+                            },
                             Err(_) => *made.refused.entry("shader_control_differs").or_default() += 1,
                         },
                         Err(name) => *made.refused.entry(name).or_default() += 1,
                     }
-                    let _: Option<Origin> = None;
                 }
             }
         }
@@ -934,10 +1041,15 @@ fn run_build(game: &Path, root: &Path, device: DeviceFacts) -> Result<(), String
     let made = parallel(&plans, threads(), |plan| make_programs(plan, device));
     let mut keyed: BTreeMap<u64, Program> = BTreeMap::new();
     let mut variant_refused: BTreeMap<&'static str, u32> = BTreeMap::new();
+    let mut named_keys: BTreeMap<u64, &'static str> = BTreeMap::new();
     let mut variants = 0u64;
     for m in made {
         for (name, n) in m.refused {
             *variant_refused.entry(name).or_default() += n;
+        }
+        for (key, name) in m.named {
+            *variant_refused.entry(name).or_default() += 1;
+            named_keys.insert(key, name);
         }
         for (key, program) in m.programs {
             variants += 1;
@@ -993,6 +1105,16 @@ fn run_build(game: &Path, root: &Path, device: DeviceFacts) -> Result<(), String
     let mut refused_by: BTreeMap<&'static str, u32> = BTreeMap::new();
     let mut first_errors: Vec<String> = Vec::new();
     let mut listed = KeyList::default();
+    // The keys whose translation refuses them: the refusal is stored under the key, which a draw names.
+    for (&k, &reason) in &named_keys {
+        if shared.has_entry(k) || shared.has_refusal(k) {
+            continue;
+        }
+        match shared::publish_refusal(&shared, k, reason) {
+            Ok(_) => { *refused_by.entry(reason).or_default() += 1; listed.graphics.insert(k); }
+            Err(e) => { errors += 1; if first_errors.len() < 5 { first_errors.push(format!("{k:016x} {e}")); } }
+        }
+    }
     for (&(&k, _), r) in todo.iter().zip(&results) {
         added += u32::from(r.added);
         have += u32::from(r.have);

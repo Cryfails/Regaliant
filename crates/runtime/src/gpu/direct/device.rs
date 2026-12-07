@@ -46,6 +46,9 @@ pub(in crate::gpu) struct Enable {
     vertex: vk::PhysicalDeviceVertexInputDynamicStateFeaturesEXT<'static>,
     clip: vk::PhysicalDeviceDepthClipEnableFeaturesEXT<'static>,
     has_eds3: bool,
+    /// VK_EXT_shader_stencil_export (no feature structure): a pixel shader's export to the Z target writes the stencil reference
+    /// (`FragStencilRefEXT`, `rdna::translate::mem::mrtz`).
+    stencil_export: bool,
     capabilities: Capabilities,
 }
 
@@ -125,6 +128,7 @@ impl Enable {
             clip: vk::PhysicalDeviceDepthClipEnableFeaturesEXT::default().depth_clip_enable(capabilities.depth_clip),
             capabilities,
             has_eds3,
+            stencil_export: has(c"VK_EXT_shader_stencil_export"),
         })
     }
 
@@ -136,6 +140,7 @@ impl Enable {
             (self.has_eds3, ext::extended_dynamic_state3::NAME),
             (self.vertex.vertex_input_dynamic_state != vk::FALSE, ext::vertex_input_dynamic_state::NAME),
             (self.capabilities.depth_clip, ext::depth_clip_enable::NAME),
+            (self.stencil_export, c"VK_EXT_shader_stencil_export"),
         ]
         .into_iter()
         .filter_map(|(on, name)| on.then_some(name))

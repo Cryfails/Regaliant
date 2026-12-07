@@ -400,6 +400,37 @@ pub fn any_reachable(images: impl Iterator<Item = vk::Image>) -> bool {
     existing().is_some_and(|t| images.into_iter().any(|i| t.by_image.get(&i).is_some_and(|v| !v.is_empty())))
 }
 
+/// What a slot of an image's views needs its image to be in (the layout its descriptor names), by the kind of its array: a
+/// storage view needs `GENERAL`, a sampled view the layout it was written with.
+fn slot_layout_is(t: &Table, slot: &Slot, want: impl Fn(Option<ArrayKind>, vk::ImageLayout) -> bool) -> bool {
+    t.slot_meta.get(slot).is_some_and(|m| want(array_kind(slot.binding), m.1))
+}
+
+/// The images among `images` that have a storage view in the table: a descriptor a shader wrote can name them as a storage image.
+/// Vulkan, "Storage Image": "The image subresources for a storage image must be in the VK_IMAGE_LAYOUT_SHARED_PRESENT_KHR or
+/// VK_IMAGE_LAYOUT_TENSOR_ALIASING_ARM or VK_IMAGE_LAYOUT_GENERAL layout in order to access its data in a shader."
+pub fn reachable_storage_among(images: impl Iterator<Item = vk::Image>) -> Vec<vk::Image> {
+    match existing() {
+        Some(t) => images
+            .filter(|i| t.by_image.get(i).is_some_and(|v| v.iter().any(|s| slot_layout_is(&t, s, |k, _| k == Some(ArrayKind::Storage)))))
+            .collect(),
+        None => Vec::new(),
+    }
+}
+
+/// The images among `images` that have a depth read slot in the table (a sampled view in `DEPTH_STENCIL_READ_ONLY_OPTIMAL`).
+/// Vulkan, "Image Layouts": `DEPTH_STENCIL_READ_ONLY_OPTIMAL` "specifies a layout for both the depth and stencil aspects of a
+/// depth/stencil format image allowing read only access as a depth/stencil attachment or in shaders as a sampled image"; the
+/// attachment layout (`DEPTH_STENCIL_ATTACHMENT_OPTIMAL`) allows access "as a depth/stencil attachment" only.
+pub fn reachable_depth_among(images: impl Iterator<Item = vk::Image>) -> Vec<vk::Image> {
+    match existing() {
+        Some(t) => images
+            .filter(|i| t.by_image.get(i).is_some_and(|v| v.iter().any(|s| slot_layout_is(&t, s, |k, l| k == Some(ArrayKind::Sampled) && l == vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL))))
+            .collect(),
+        None => Vec::new(),
+    }
+}
+
 fn layout_of(image: vk::Image) -> vk::ImageLayout {
     LAYOUTS.get_or_init(Default::default).lock().get(&image).copied().unwrap_or(vk::ImageLayout::UNDEFINED)
 }
@@ -471,7 +502,8 @@ pub struct TableEntry {
 }
 
 /// The table block of an image table the CPU knows the entries of: the slot index of each entry, in the sampled array `binding`
-/// (the stored translation's own array for the table), `rdna::translate::IMAGE_TABLE_LEN` dwords long. An entry that has no
+/// (the stored translation's own array for the table), `rdna::translate::IMAGE_TABLE_LEN` dwords long, or as long as the entries
+/// past it need (up to `rdna::translate::IMAGE_TABLE_MAX`: the command's block holds the rest after its fixed part). An entry that has no
 /// view, or whose slot cannot be had or is in another array than the translation declared, holds 0 (the null slot) and is
 /// returned in the second part with its reason (index, name, T# base): the shader's own refusal names it only when a lane
 /// selects it. Err: the table itself is unavailable. Cost: one lock of the table, and for each entry one hash lookup of its
@@ -491,12 +523,48 @@ pub fn table_block_with(
     let mut block = vec![0u32; tr::IMAGE_TABLE_LEN as usize];
     let mut failed = Vec::new();
     for e in entries {
-        if e.index >= tr::IMAGE_TABLE_LEN {
+        if e.index >= tr::IMAGE_TABLE_MAX {
             failed.push((e.index, TABLE_INDEX_OVER.to_string(), e.base));
             continue;
         }
+        if e.index as usize >= block.len() {
+            block.resize(e.index as usize + 1, 0);
+        }
         match slot_of(e.view, e.layout, binding, Key::tsharp(&e.words, e.purpose)) {
             Ok(slot) if slot.binding == binding => block[e.index as usize] = slot.index,
+            Ok(_) => failed.push((e.index, BINDING_DIFFERS.to_string(), e.base)),
+            Err(name) => failed.push((e.index, name.to_string(), e.base)),
+        }
+    }
+    (block, failed)
+}
+
+/// `table_block_with` for a table of no one class (`NumClass::Any`): each entry's view is in the array of its own class
+/// (`by_class`, the stored translation's binding of each class, indexed by `NumClass::code`), and its table block word holds the
+/// view's index with the class above `rdna::translate::TABLE_CLASS_SHIFT`, which is what the shader reads the class from.
+pub fn table_block_classed(
+    by_class: &[u32; 3],
+    entries: &[TableEntry],
+    slot_of: &mut dyn FnMut(vk::ImageView, vk::ImageLayout, u32, Key) -> Result<Slot, &'static str>,
+) -> (Vec<u32>, Vec<(u32, String, u64)>) {
+    let mut block = vec![0u32; tr::IMAGE_TABLE_LEN as usize];
+    let mut failed = Vec::new();
+    for e in entries {
+        if e.index >= tr::IMAGE_TABLE_MAX {
+            failed.push((e.index, TABLE_INDEX_OVER.to_string(), e.base));
+            continue;
+        }
+        if e.index as usize >= block.len() {
+            block.resize(e.index as usize + 1, 0);
+        }
+        let class = super::compute::num_class(crate::gpu::desc::Tsharp::decode(&e.words).format).code();
+        let binding = by_class[class as usize];
+        if binding == 0 {
+            failed.push((e.index, BINDING_DIFFERS.to_string(), e.base));
+            continue;
+        }
+        match slot_of(e.view, e.layout, binding, Key::tsharp(&e.words, e.purpose)) {
+            Ok(slot) if slot.binding == binding && slot.index < 1 << tr::TABLE_CLASS_SHIFT => block[e.index as usize] = slot.index | class << tr::TABLE_CLASS_SHIFT,
             Ok(_) => failed.push((e.index, BINDING_DIFFERS.to_string(), e.base)),
             Err(name) => failed.push((e.index, name.to_string(), e.base)),
         }
@@ -1216,6 +1284,38 @@ mod tests {
         TableEntry { index, words: [index; 8], view: vk::ImageView::null(), layout: vk::ImageLayout::GENERAL, purpose: Purpose::Sampled, base: 0x1000 + u64::from(index) }
     }
 
+    /// The block of a table of no one class: each entry is in the array of its own T#'s class, and its word is the index with the
+    /// class above `TABLE_CLASS_SHIFT` (what the shader reads the class from); a class the stored translation has no array for, an index
+    /// that does not fit under the class bits and a slot in another array are the null slot with the name of why.
+    #[test]
+    fn a_classed_table_block_holds_each_entrys_slot_with_its_class() {
+        use rdna::translate::NumClass;
+        let format_of = |want: NumClass| (0u16..512).find(|&f| super::super::compute::num_class(f) == want && rdna::format::gfx10(f).is_some()).expect("a format of the class");
+        let words = |class: NumClass, n: u32| { let mut w = [n; 8]; w[1] = u32::from(format_of(class)) << 20; w };
+        let by_class = [10u32, 11, 12];
+        let mut asked = Vec::new();
+        let mut give = |_: vk::ImageView, _: vk::ImageLayout, binding: u32, key: Key| {
+            asked.push((binding, key.words[0]));
+            Ok(Slot { binding, index: 100 + key.words[0] })
+        };
+        let mk = |index: u32, class: NumClass| TableEntry { index, words: words(class, index), ..entry(index) };
+        let entries = [mk(0, NumClass::Float), mk(1, NumClass::Sint), mk(2, NumClass::Uint)];
+        let (block, failed) = table_block_classed(&by_class, &entries, &mut give);
+        assert!(failed.is_empty(), "{failed:?}");
+        assert_eq!(&block[..3], &[100, 101 | 1 << tr::TABLE_CLASS_SHIFT, 102 | 2 << tr::TABLE_CLASS_SHIFT]);
+        assert!(block[3..].iter().all(|&w| w == 0));
+        // Each entry asked the array of its class.
+        assert_eq!(asked, vec![(10, 0), (11, 1), (12, 2)]);
+        // No array of the class, an index past the block, a slot in another array, a slot index that does not fit under the class bits.
+        let (_, failed) = table_block_classed(&[10, 0, 12], &entries[..2], &mut |_, _, b, k| Ok(Slot { binding: b, index: k.words[0] }));
+        assert_eq!(failed, vec![(1, BINDING_DIFFERS.to_string(), 0x1001)]);
+        let (block, failed) = table_block_classed(&by_class, &[mk(tr::IMAGE_TABLE_MAX, NumClass::Float), mk(2, NumClass::Uint)], &mut |_, _, b, _| Ok(Slot { binding: b + 1, index: 5 }));
+        assert!(block.iter().all(|&w| w == 0));
+        assert_eq!(failed.iter().map(|f| f.1.as_str()).collect::<Vec<_>>(), vec![TABLE_INDEX_OVER, BINDING_DIFFERS]);
+        let (block, failed) = table_block_classed(&by_class, &entries[..1], &mut |_, _, b, _| Ok(Slot { binding: b, index: 1 << tr::TABLE_CLASS_SHIFT }));
+        assert_eq!((block[0], failed.len()), (0, 1));
+    }
+
     /// The table block over the whole range of entry indices: a slot in the translation's own array goes in its entry; an index past
     /// the block, a slot in another array and a slot the table cannot give are the null slot with the name of why, and nothing else
     /// in the block moves.
@@ -1232,22 +1332,37 @@ mod tests {
                 n => Ok(Slot { binding, index: 100 + n as u32 }),
             }
         };
-        let entries: Vec<TableEntry> = [0, 1, 63, 2, 3, 64, u32::MAX].iter().map(|&i| entry(i)).collect();
+        let entries: Vec<TableEntry> = [0, 1, 63, 2, 3, tr::IMAGE_TABLE_MAX, u32::MAX].iter().map(|&i| entry(i)).collect();
         let (block, failed) = table_block_with(array, &entries, &mut give);
         assert_eq!(block.len(), tr::IMAGE_TABLE_LEN as usize);
-        // Entries 0, 1, 63 got slots 101, 102, 103; entry 2 had none; entry 3 was in another array; 64 and the last are past the block.
+        // Entries 0, 1, 63 got slots 101, 102, 103; entry 2 had none; entry 3 was in another array; the last two are past the most a table has.
         assert_eq!((block[0], block[1], block[63]), (101, 102, 103));
         assert!(block.iter().enumerate().all(|(i, &w)| matches!(i, 0 | 1 | 63) || w == 0));
         assert_eq!(failed, vec![
             (2, "slot_pool_full".to_string(), 0x1002),
             (3, BINDING_DIFFERS.to_string(), 0x1003),
-            (64, TABLE_INDEX_OVER.to_string(), 0x1040),
+            (tr::IMAGE_TABLE_MAX, TABLE_INDEX_OVER.to_string(), 0x1000 + u64::from(tr::IMAGE_TABLE_MAX)),
             (u32::MAX, TABLE_INDEX_OVER.to_string(), 0x1000 + u64::from(u32::MAX)),
         ]);
         // The slot was asked once for each entry that is in the block, by the T# words as the key (the same words, the same key).
         assert_eq!(asked.borrow().len(), 5);
         assert_eq!(asked.borrow()[0], Key::tsharp(&[0; 8], Purpose::Sampled));
         assert_eq!(table_block_with(array, &[], &mut give).0, vec![0u32; tr::IMAGE_TABLE_LEN as usize]);
+    }
+
+    /// A table of more than `IMAGE_TABLE_LEN` entries has a block as long as its last entry needs; the entries before it stay put.
+    #[test]
+    fn a_table_of_more_than_the_fixed_length_has_a_block_as_long_as_its_entries_need() {
+        let array = tr::bindless_sampled_binding(0, rdna::translate::NumClass::Float);
+        let mut give = |_: vk::ImageView, _: vk::ImageLayout, binding: u32, key: Key| Ok(Slot { binding, index: 1 + key.words[0] });
+        let at = |i: u32| TableEntry { words: [i; 8], ..entry(i) };
+        let (block, failed) = table_block_with(array, &[at(0), at(64), at(300)], &mut give);
+        assert!(failed.is_empty(), "{failed:?}");
+        assert_eq!(block.len(), 301);
+        assert_eq!((block[0], block[64], block[300]), (1, 65, 301));
+        assert_eq!(block.iter().filter(|&&w| w != 0).count(), 3);
+        let (block, _) = table_block_with(array, &[at(63)], &mut give);
+        assert_eq!(block.len(), tr::IMAGE_TABLE_LEN as usize);
     }
 
     fn facts(nonuniform: bool, uab: bool, max_sampled: u32, max_samplers: u32) -> TableFacts {

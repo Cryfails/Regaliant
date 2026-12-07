@@ -535,6 +535,17 @@ pub(crate) fn compare_view_type(ty: u32) -> bool {
 /// stage's header names (the SGPR the stage would read), so that word is the first instance: the stage's SGPR then holds that
 /// word and its instance index (`InstanceIndex - BaseInstance`) counts from 0, as the plain form's did. Indirect draws take it
 /// from their records. Per draw: one read of a word of the stage's data.
+/// The first instance the draw passes where the CPU knows it: a direct draw's (`first_instance_of`), 0 for an indirect draw of a stage that
+/// reads no start instance (its records' start instance is 0 or the draw is refused), None for an indirect draw of a stage that does read
+/// one (the records, which a shader may have written, name it: Vulkan's instance-rate vertex fetch starts at it).
+fn first_instance_known(issue: &Issue, pair: &StagePair) -> Option<u32> {
+    match (issue, pair.instance) {
+        (Issue::Indirect { .. }, Instance::NoSlot) => Some(0),
+        (Issue::Indirect { .. }, _) => None,
+        _ => Some(first_instance_of(issue, pair)),
+    }
+}
+
 fn first_instance_of(issue: &Issue, pair: &StagePair) -> u32 {
     match (issue, pair.instance) {
         (Issue::Auto(_) | Issue::Indexed { .. }, Instance::Slot(slot)) => pair.vertex.sgpr_data.get(usize::from(slot)).copied().unwrap_or(0),
@@ -1206,6 +1217,22 @@ impl DrawDevice for VkDraw {
 /// seven fields a register file proves. A value Vulkan cannot express, or that no cited source defines, is a named refusal.
 /// Pure: a few dozen bit operations a draw, no allocation (the one string of a format name is made only for a logic op).
 pub(in crate::gpu) fn state_of(regs: &Regs, t: &Targets, facts: &DsFacts, sel: ColorSelect, indexed: bool) -> Result<EmitState, &'static str> {
+    state_of_faces(regs, t, facts, sel, indexed, None)
+}
+
+/// `state_of` for a reader that wants only the draw's scissor and the like (the survey of a skipped draw, a hole's area): a
+/// draw whose two faces have another polygon type each (`polygon_mode_faces_differ`) takes the front face's state.
+pub(in crate::gpu) fn state_of_any(regs: &Regs, t: &Targets, facts: &DsFacts, sel: ColorSelect, indexed: bool) -> Result<EmitState, &'static str> {
+    match state_of_faces(regs, t, facts, sel, indexed, None) {
+        Err(super::drawstate::refusal::POLYGON_FACES) => state_of_faces(regs, t, facts, sel, indexed, Some(super::drawstate::FRONT_FACES_ONLY)),
+        r => r,
+    }
+}
+
+/// `state_of` for one face of a draw whose two faces have different state (`drawstate::faces_differ`): `faces` is the
+/// culling the face's draw has (`drawstate::FRONT_FACES_ONLY` or `BACK_FACES_ONLY`, which replace the draw's two cull bits), so
+/// the cull mode, the depth bias and the polygon mode are the one face's. `None`: the draw's own.
+pub(in crate::gpu) fn state_of_faces(regs: &Regs, t: &Targets, facts: &DsFacts, sel: ColorSelect, indexed: bool, faces: Option<u32>) -> Result<EmitState, &'static str> {
     use super::drawstate as ds;
     use targets::ctx;
     let area = t.area().ok_or(targets::refusal::NO_TARGET)?;
@@ -1229,7 +1256,10 @@ pub(in crate::gpu) fn state_of(regs: &Regs, t: &Targets, facts: &DsFacts, sel: C
         offset: vk::Offset2D { x: s.0, y: s.1 },
         extent: vk::Extent2D { width: (s.2 - s.0).max(0) as u32, height: (s.3 - s.1).max(0) as u32 },
     };
-    let mode = ctx(regs, 0x28814);
+    let mode = match faces {
+        Some(only) => (ctx(regs, 0x28814) & !3) | only,
+        None => ctx(regs, 0x28814),
+    };
     let polygon = ds::polygon_mode(mode, false)?;
     let lines = matches!(topology, vk::PrimitiveTopology::LINE_LIST | vk::PrimitiveTopology::LINE_STRIP) || polygon == vk::PolygonMode::LINE;
     ds::points(topology, polygon)?;
@@ -1461,6 +1491,13 @@ impl StageIo {
         self.written.get(res).copied().unwrap_or(false)
     }
 
+    /// The stage's code writes no memory: no store, atomic or storage-image write to a resource (`written`), none through a
+    /// descriptor a shader of the frame wrote (`gpu_res`), none no descriptor bounds (`unbounded_store`). Such a stage can run
+    /// twice, or in another primitive order, and leave the same (`drawstate::faces_commute`).
+    fn is_inert(&self) -> bool {
+        self.unbounded_store.is_none() && !self.written.iter().any(|w| *w) && !self.gpu_res.iter().any(|g| g.written)
+    }
+
     /// Whether the stage's code reads the resource (true when the stage does not say).
     fn is_read(&self, res: usize) -> bool {
         self.read.get(res).copied().unwrap_or(true)
@@ -1601,7 +1638,8 @@ fn texel_index(
     // The array of the view's class (a class the code says is the stored translation's only one).
     let binding = bindless_binding_of(&program.bindless_slots, stage, res, Some(view_class.code())).ok_or(refusal::STORE_BINDINGS_DIFFER)?;
     let mut table = super::bindless::table().map_err(|_| super::bindless::UNAVAILABLE)?;
-    let slot = table.texel(placed.buffer, placed.offset, range, format, binding)?;
+    // (The view starts `info.back` bytes before the V#'s range when its offset is not one a view may have: `fmtbuf::view_lead`.)
+    let slot = table.texel(placed.buffer, placed.offset - info.back, range, format, binding)?;
     // (A class the code does not say: the translation picks its variable by this word of the bind block.)
     Ok((slot.index, (class == tr::NumClass::Any).then(|| view_class.code()), info))
 }
@@ -1624,6 +1662,9 @@ fn check_program(program: &GraphicsProgram, stage: GfxStage, items: &[Item]) -> 
             Item::Formatted { .. } => true,
             Item::Image { res, .. } => named(res, BindKind::Image),
             Item::Sampler { res, .. } => named(res, BindKind::Sampler),
+            // A bindless program's comparing sampler is an element of the table's sampler array, as a plain sampler is: the
+            // stored row names the array (the stage's own binding number is the push-set form's).
+            Item::CompareSampler { res, .. } if program.bindless => program.bindless_slots.iter().any(|(s, r, _)| *s == stage && *r as usize == res),
             Item::CompareSampler { binding, res } => program.compare_samplers.contains(&(stage, res as u32, binding)),
             #[cfg(feature = "loop-watchdog")]
             Item::Watchdog { binding } => program.watchdogs.contains(&(stage, binding)),
@@ -1834,6 +1875,16 @@ struct Place {
     buf: BufRef,
 }
 
+/// What `draw_checked` recorded for a draw.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Recorded {
+    /// Nothing of the draw is inside the scissor.
+    Nothing,
+    Drawn,
+    /// One draw call for each face (`drawstate::faces_differ`).
+    Split,
+}
+
 /// What one draw issues, with its ranges already placed.
 enum Issue {
     /// DRAW_INDEX_AUTO: this many vertices.
@@ -1932,7 +1983,7 @@ fn index_state_ok(regs: &Regs, width: u64) -> Result<(), &'static str> {
 fn area_of(regs: &Regs, tgt: &Targets, facts: &DsFacts, sel: ColorSelect, indexed: bool) -> Option<Area> {
     let mut a = tgt.first_base().zip(tgt.area()).map(|(surface, (w, h))| Area { surface, x: 0, y: 0, w, h })?;
     // The scissor of the draw is the area it would have touched.
-    if let Ok(s) = state_of(regs, tgt, facts, sel, indexed) {
+    if let Ok(s) = state_of_any(regs, tgt, facts, sel, indexed) {
         (a.x, a.y, a.w, a.h) = (s.scissor.offset.x.max(0) as u32, s.scissor.offset.y.max(0) as u32, s.scissor.extent.width, s.scissor.extent.height);
     }
     Some(a)
@@ -2764,7 +2815,7 @@ impl DrawLane {
         let (tgt, facts) = targets::decode(regs, sel)?;
         match self.draw_checked(at, c, cx, pair, &program, &tgt, &facts, sel, &issue) {
             Err(e) => Err(Skip { area: area_of(regs, &tgt, &facts, sel, indexed), ..Skip::of(e) }),
-            Ok(false) => {
+            Ok(Recorded::Nothing) => {
                 // Nothing is drawn, but the vertex stage runs whatever the scissor says: its stores are not recorded.
                 let mut unknown = None;
                 note_stage_writes(&pair.vertex, cx, &mut unknown);
@@ -2773,13 +2824,14 @@ impl DrawLane {
                 }
                 Ok(Drawn::default())
             }
-            Ok(true) => {
+            Ok(recorded) => {
                 // The clip volume Vulkan holds only approximately (`drawstate::clip_volume`): drawn, with the named hole.
                 if pair.vertex.clip_info.is_none() && super::drawstate::clip_approximated(targets::ctx(regs, 0x28810)) {
                     notes.push(super::drawstate::refusal::CLIP_PLANES_DIFFER);
                 }
-                // The depth bias of the two faces, when Vulkan's one state is the front face's (`drawstate::depth_bias`).
-                if super::drawstate::depth_bias(regs, targets::ctx(regs, 0x28814), false, tgt.depth.map(|d| d.format)).is_ok_and(|b| b.2) {
+                // The depth bias of the two faces, when Vulkan's one state is the front face's (`drawstate::depth_bias`): not a hole
+                // when the draw was made once for each face (`Recorded::Split`).
+                if recorded != Recorded::Split && super::drawstate::depth_bias(regs, targets::ctx(regs, 0x28814), false, tgt.depth.map(|d| d.format)).is_ok_and(|b| b.2) {
                     notes.push(super::drawstate::refusal::DEPTH_BIAS_FACES);
                 }
                 Ok(Drawn { area: if notes.is_empty() { None } else { area_of(regs, &tgt, &facts, sel, indexed) }, notes })
@@ -2787,22 +2839,37 @@ impl DrawLane {
         }
     }
 
-    /// Records the draw. Ok(true): drawn; Ok(false): nothing of it is inside the scissor.
+    /// Records the draw: what was recorded for it (`Recorded::Nothing`: nothing of it is inside the scissor).
     #[allow(clippy::too_many_arguments)]
     #[cfg_attr(not(feature = "loop-watchdog"), allow(unused_variables))]
     fn draw_checked(
         &mut self, at: &At, c: &CommandCtx<'_>, cx: &mut Ctx<'_>, pair: &StagePair, program: &GraphicsProgram, tgt: &Targets, facts: &DsFacts,
         sel: ColorSelect, issue: &Issue,
-    ) -> Result<bool, &'static str> {
+    ) -> Result<Recorded, &'static str> {
         // The recorder's write epoch before this command declares anything: a batch of resolves is joined only if nothing wrote
         // memory since its last command (`resolve::Resolver::joins`).
         let epoch0 = cx.io.rec.write_epoch();
         let regs = c.regs;
         let caps = self.dev.caps();
-        let state = state_of(regs, tgt, facts, sel, issue.indexed())?;
+        // A draw whose two faces have different state (`drawstate::faces_differ`) is two draws of the same command, one for each
+        // face, when no order of their fragments can show (`drawstate::faces_commute`, and stages that write nothing); else the
+        // one draw with the front face's state and its named hole (the polygon types: the refusal).
+        let mode = targets::ctx(regs, 0x28814);
+        let (state, back) = if super::drawstate::faces_differ(regs, mode, tgt.depth.map(|d| d.format)) {
+            let float = tgt.depth.is_some_and(|d| matches!(d.format, vk::Format::D32_SFLOAT | vk::Format::D32_SFLOAT_S8_UINT));
+            let front = state_of_faces(regs, tgt, facts, sel, issue.indexed(), Some(super::drawstate::FRONT_FACES_ONLY))?;
+            let back = state_of_faces(regs, tgt, facts, sel, issue.indexed(), Some(super::drawstate::BACK_FACES_ONLY))?;
+            if [Some(&pair.vertex), pair.pixel.as_ref()].into_iter().flatten().all(|io| io.is_inert()) && super::drawstate::faces_commute(&front, float) {
+                (front, Some(back))
+            } else {
+                (state_of(regs, tgt, facts, sel, issue.indexed())?, None)
+            }
+        } else {
+            (state_of(regs, tgt, facts, sel, issue.indexed())?, None)
+        };
         if state.scissor.extent.width == 0 || state.scissor.extent.height == 0 {
             // Nothing of the draw is inside the scissor: it draws no pixel.
-            return Ok(false);
+            return Ok(Recorded::Nothing);
         }
         // The class of each exported slot against the bound target's (a store record made from a saved frame knows it).
         let bound: [Option<vk::Format>; 8] = std::array::from_fn(|i| tgt.colors[i].map(|c| c.format));
@@ -2815,7 +2882,11 @@ impl DrawLane {
             }
             _ => None,
         };
-        state.validate(caps, GraphicsShaders { vertex: program.vertex, geometry: vk::ShaderEXT::null(), fragment: program.pixel.unwrap_or_default() })?;
+        let shaders = GraphicsShaders { vertex: program.vertex, geometry: vk::ShaderEXT::null(), fragment: program.pixel.unwrap_or_default() };
+        state.validate(caps, shaders)?;
+        if let Some(back) = &back {
+            back.validate(caps, shaders)?;
+        }
         if program.pixel.is_some() != pair.pixel.is_some() {
             return Err(refusal::STORE_BINDINGS_DIFFER);
         }
@@ -2956,6 +3027,7 @@ impl DrawLane {
         // An image whose descriptor a shader wrote is sampled with no use declared: the images written before it must be visible
         // (one global barrier, outside the rendering instance), so such a draw does not stay in an instance that began before.
         let image_jobs = [Some(&pair.vertex), pair.pixel.as_ref()].into_iter().flatten().any(|io| io.gpu_res.iter().any(|g| g.table || g.kind == resolve::Kind::Image));
+        let storage_jobs = [Some(&pair.vertex), pair.pixel.as_ref()].into_iter().flatten().any(|io| io.gpu_res.iter().any(|g| g.kind == resolve::Kind::Image && g.written));
         let join_runs = if job_count != 0 { cx.io.arena.device_runs() } else { None };
         let joinable = join_runs.as_ref().is_some_and(|runs| {
             let stamp = resolve::Stamp { recording: cx.io.rec.recording(), start: epoch0, now: cx.io.rec.write_epoch() };
@@ -2963,7 +3035,7 @@ impl DrawLane {
         });
         let same = self.group.as_ref().is_some_and(|g| {
             (job_count == 0 || joinable) && g.rendering && g.cb == cb
-                && !(image_jobs && cx.io.rec.would_sync_unbounded_images())
+                && !(image_jobs && cx.io.rec.would_sync_unbounded_images(storage_jobs))
                 && g.targets == *tgt
                 // A group that samples its own depth target keeps the depth attachment read-only: a draw that writes
                 // depth or stencil opens its own.
@@ -2983,7 +3055,7 @@ impl DrawLane {
         } else {
             self.end_group();
             if image_jobs {
-                cx.io.rec.sync_unbounded_images();
+                cx.io.rec.sync_unbounded_images(storage_jobs);
             }
             self.begin_group(cx, regs, tgt, facts, &needs, &uses, cb, pair, &v_items, &p_items, job_count == 0 || joinable)?;
         }
@@ -3080,13 +3152,41 @@ impl DrawLane {
                             let limits = self.dev.fmt_limits();
                             let (index, class_word, info) = texel_index(program, stage, io, res, r.len, stride, *placed, &limits, &|f, features| self.dev.buffer_format_supports(f, features))?;
                             let ri = io.res_info + tr::RES_INFO_DWORDS as usize * res;
-                            let len = r.len.min(u64::from(u32::MAX)) as u32;
-                            // (A texel buffer's info block: the element size as the stride, the index scale where the index limit is.)
-                            let _ = limit;
-                            data.get_mut(ri..ri + 4).ok_or(refusal::BINDING_MISMATCH)?.copy_from_slice(&[0, info.stride, len, info.index_scale]);
+                            // (A texel buffer's info block: the element size, the count of elements, the index scale: `fmtbuf::TexelInfo`.)
+                            let _ = (limit, r);
+                            data.get_mut(ri..ri + 4).ok_or(refusal::BINDING_MISMATCH)?.copy_from_slice(&[0, info.stride, info.count, info.index_scale]);
                             *data.get_mut(bind_at + tr::BIND_INFO_DWORDS as usize * res).ok_or(refusal::BINDING_MISMATCH)? = index;
-                            if let Some(c) = class_word {
-                                *data.get_mut(bind_at + tr::BIND_INFO_DWORDS as usize * res + 1).ok_or(refusal::BINDING_MISMATCH)? = c;
+                            // A V# with vertex fetches and texel accesses has one swizzle word: the two must agree (one word, not two).
+                            let mut class_word = class_word;
+                            if io.fmt.has_form(res, Form::Attribute) {
+                                let Some(Resolved::Buffer(v)) = io.resources.get(res) else { return Err(refusal::BINDING_MISMATCH) };
+                                let attrs: Vec<_> = io.fmt.attrs.iter().filter(|a| a.res == res).collect();
+                                let (swizzle, _, attr_class) = super::fmtbuf::attribute_swizzle(v, &attrs)?;
+                                if swizzle != info.swizzle {
+                                    return Err(super::fmtbuf::refusal::SWIZZLE_UNSUPPORTED);
+                                }
+                                // (Both read the class of the V#'s own format from the one word.)
+                                class_word = class_word.or(attr_class);
+                            }
+                            // (The class of a view the code gave none, and the swizzle word the loads apply: `fmtbuf::bind_word`.)
+                            *data.get_mut(bind_at + tr::BIND_INFO_DWORDS as usize * res + 1).ok_or(refusal::BINDING_MISMATCH)? = super::fmtbuf::bind_word(class_word, info.swizzle, info.lead);
+                        } else if io.fmt.has_form(res, Form::Attribute) {
+                            // A vertex attribute: the V#'s DST_SEL, for the loads that take it, in the bind block (a program with no bind
+                            // block has no word for it: a swizzle is the named refusal there).
+                            let Some(Resolved::Buffer(v)) = io.resources.get(res) else { return Err(refusal::BINDING_MISMATCH) };
+                            let mine: Vec<_> = io.fmt.attrs.iter().filter(|a| a.res == res).collect();
+                            let (swizzle, _, class_word) = super::fmtbuf::attribute_swizzle(v, &mine)?;
+                            if swizzle != 0 || class_word.is_some() {
+                                if !program.bindless {
+                                    // (No word to choose by: the float input only, an integer V# is the named mismatch.)
+                                    if swizzle != 0 {
+                                        return Err(super::fmtbuf::refusal::SWIZZLE_UNSUPPORTED);
+                                    }
+                                    if class_word != Some(0) {
+                                        return Err(super::fmtbuf::refusal::VERTEX_ATTR_CLASS_MISMATCH);
+                                    }
+                                }
+                                *data.get_mut(bind_at + tr::BIND_INFO_DWORDS as usize * res + 1).ok_or(refusal::BINDING_MISMATCH)? = super::fmtbuf::bind_word(class_word, swizzle, 0);
                             }
                         }
                     }
@@ -3146,10 +3246,18 @@ impl DrawLane {
                         // is not the stored translation's kind of view, holds 0 (the null slot) and its reason: the
                         // shader's own refusal names it only when a lane selects it.
                         // A table a shader wrote is filled by its jobs (below), over the count its words prove.
-                        if io.gpu_res.iter().any(|g| g.table && g.res == res) {
+                        // The table's row of the bind block: its entry count (a draw's table is the fixed part of the block alone).
+                        let row = bind_at + tr::BIND_INFO_DWORDS as usize * res;
+                        if let Some(g) = io.gpu_res.iter().find(|g| g.table && g.res == res) {
+                            if program.bindless {
+                                data[row + tr::TABLE_ROW_LEN as usize] = (g.words.len() / 8).min(tr::IMAGE_TABLE_LEN as usize) as u32;
+                            }
                             continue;
                         }
                         let entries = io.table(res)?;
+                        if program.bindless {
+                            data[row + tr::TABLE_ROW_LEN as usize] = entries.len().min(tr::IMAGE_TABLE_LEN as usize) as u32;
+                        }
                         super::bindless::table_gate(entries.len().min(tr::IMAGE_TABLE_LEN as usize) as u64)?;
                         let at_table = table_at + tr::IMAGE_TABLE_LEN as usize * io.resources[..res].iter().filter(|r| matches!(r, Resolved::ImageTable(_))).count();
                         let binding = program.bindless_slots.iter().find(|(s, r, _)| *s == stage && *r as usize == res).map(|b| b.2).ok_or(refusal::STORE_BINDINGS_DIFFER)?;
@@ -3330,11 +3438,12 @@ impl DrawLane {
         let had_state = old.is_some();
         self.dev.set_state(cb, old, &state);
         self.last = Some((cb, state));
+        let split = back.is_some();
         self.dev.bind_shaders(cb, program.vertex, program.pixel);
         // The vertex input: the vertex stage's attribute loads (`vtxin`), set when it or its buffers differ from what the command
         // buffer holds (a command buffer's first draw has the empty input `set_state` gave it).
         {
-            let first = first_instance_of(issue, pair);
+            let first = first_instance_known(issue, pair);
             let group = self.group.as_ref().expect("a group is open");
             let limits = self.dev.fmt_limits();
             let input = super::vtxin::of_stage(
@@ -3395,23 +3504,15 @@ impl DrawLane {
             }
         }
         let first = first_instance_of(issue, pair);
-        match issue {
-            Issue::Auto(vertices) if first != 0 => self.dev.draw_first(cb, *vertices, c.num_instances, first),
-            Issue::Indexed { count, .. } if first != 0 => self.dev.draw_indexed_first(cb, *count, c.num_instances, first),
-            Issue::Auto(vertices) => self.dev.draw(cb, *vertices, c.num_instances),
-            Issue::Indexed { count, .. } => self.dev.draw_indexed(cb, *count, c.num_instances),
-            // Vulkan: vkCmdDraw(Indexed)Indirect(Count) from the engine's ring (the args job's copy), the records `record` bytes apart;
-            // with a count word, the job wrote min(word, count) there and `count` is the most the draw may run.
-            Issue::Indirect { indexed, count, count_word, .. } => {
-                let (buffer, offset, _) = indirect_at.expect("the args job was made above");
-                let record = record_bytes(*indexed) as u32;
-                match (indexed, count_word) {
-                    (true, None) => self.dev.draw_indexed_indirect(cb, buffer, offset + 16, *count, record),
-                    (false, None) => self.dev.draw_indirect(cb, buffer, offset + 16, *count, record),
-                    (true, Some(_)) => self.dev.draw_indexed_indirect_count(cb, buffer, offset + 16, buffer, offset, *count, record),
-                    (false, Some(_)) => self.dev.draw_indirect_count(cb, buffer, offset + 16, buffer, offset, *count, record),
-                }
-            }
+        self.record_draw(cb, c, issue, first, indirect_at);
+        // The other face of a draw whose faces have different state (`drawstate::faces_differ`): the same command again with
+        // that face's state (the cull mode, and the bias or polygon mode that differ); the bindings stay as they are. One more
+        // draw call, up to three more state commands, and the vertex stage's work again for the draw.
+        if let Some(back) = back {
+            let (_, front) = self.last.take().expect("the front face's state was just set");
+            self.dev.set_state(cb, Some(&front), &back);
+            self.last = Some((cb, back));
+            self.record_draw(cb, c, issue, first, indirect_at);
         }
         // A store through a descriptor the device decoded: the draw may have written any byte of the arena. The next use of anything
         // waits for it (one global barrier, `Recorder::write_unbounded`), so the instance ends here; the CPU view of the arena is
@@ -3461,7 +3562,29 @@ impl DrawLane {
                 }
             }
         }
-        Ok(true)
+        Ok(if split { Recorded::Split } else { Recorded::Drawn })
+    }
+
+    /// The draw call of a prepared draw (the state, shaders, bindings and index buffer are set).
+    fn record_draw(&mut self, cb: vk::CommandBuffer, c: &CommandCtx<'_>, issue: &Issue, first: u32, indirect_at: Option<(vk::Buffer, u64, u64)>) {
+        match issue {
+            Issue::Auto(vertices) if first != 0 => self.dev.draw_first(cb, *vertices, c.num_instances, first),
+            Issue::Indexed { count, .. } if first != 0 => self.dev.draw_indexed_first(cb, *count, c.num_instances, first),
+            Issue::Auto(vertices) => self.dev.draw(cb, *vertices, c.num_instances),
+            Issue::Indexed { count, .. } => self.dev.draw_indexed(cb, *count, c.num_instances),
+            // Vulkan: vkCmdDraw(Indexed)Indirect(Count) from the engine's ring (the args job's copy), the records `record` bytes apart;
+            // with a count word, the job wrote min(word, count) there and `count` is the most the draw may run.
+            Issue::Indirect { indexed, count, count_word, .. } => {
+                let (buffer, offset, _) = indirect_at.expect("the args job was made above");
+                let record = record_bytes(*indexed) as u32;
+                match (indexed, count_word) {
+                    (true, None) => self.dev.draw_indexed_indirect(cb, buffer, offset + 16, *count, record),
+                    (false, None) => self.dev.draw_indirect(cb, buffer, offset + 16, *count, record),
+                    (true, Some(_)) => self.dev.draw_indexed_indirect_count(cb, buffer, offset + 16, buffer, offset, *count, record),
+                    (false, Some(_)) => self.dev.draw_indirect_count(cb, buffer, offset + 16, buffer, offset, *count, record),
+                }
+            }
+        }
     }
 
     /// A draw that reads the old contents of a target (see `reads`) whose frame-start contents the save does not prove

@@ -1238,7 +1238,9 @@ pub(in crate::gpu) fn state_of_faces(regs: &Regs, t: &Targets, facts: &DsFacts, 
     };
     let console = [0x2843C, 0x28440, 0x28444, 0x28448, 0x2844C, 0x28450].map(|a| ctx(regs, a));
     // PA_CL_VTE_CNTL (0x28818); 0x2840C is the primitive restart index.
-    let viewport = ds::viewport(ctx(regs, 0x28818), console)?;
+    // The depth range outside [0, 1] needs a depth attachment that is not fixed-point (`drawstate::viewport`).
+    let range_free = t.depth.is_none_or(|d| matches!(d.format, vk::Format::D32_SFLOAT | vk::Format::D32_SFLOAT_S8_UINT));
+    let viewport = ds::viewport(ctx(regs, 0x28818), console, range_free)?;
     let rect_of = |tl: u32, br: u32| (ctx(regs, tl), ctx(regs, br));
     let vport = ctx(regs, 0x28A48) & 2 != 0;
     let s = scissor_of(
@@ -1314,15 +1316,20 @@ pub(in crate::gpu) fn state_of_faces(regs: &Regs, t: &Targets, facts: &DsFacts, 
         blend.write_mask = vk::ColorComponentFlags::from_raw(u32::from(sel.mask(i)));
         if enable {
             let e = tables::blend_equation(control).map_err(|_| refusal::BLEND_UNSUPPORTED)?;
-            if ds::is_integer(slot.format) {
-                return Err(ds::refusal::BLEND_INTEGER);
-            }
             if [e.src_color, e.dst_color, e.src_alpha, e.dst_alpha].into_iter().any(ds::dual_source) {
                 return Err(ds::refusal::BLEND_DUAL_SOURCE);
             }
-            blend.enable = true;
-            blend.color = (e.src_color, e.dst_color, e.color_op);
-            blend.alpha = (e.src_alpha, e.dst_alpha, e.alpha_op);
+            if ds::is_integer(slot.format) {
+                // Blending is not defined for an integer attachment (`drawstate::integer_blend`): a slot that is not written, or
+                // whose equation passes the source through, is a slot without blending; any other equation is refused.
+                if !ds::integer_blend(sel.mask(i) != 0, (e.src_color, e.dst_color, e.color_op), (e.src_alpha, e.dst_alpha, e.alpha_op)) {
+                    return Err(ds::refusal::BLEND_INTEGER);
+                }
+            } else {
+                blend.enable = true;
+                blend.color = (e.src_color, e.dst_color, e.color_op);
+                blend.alpha = (e.src_alpha, e.dst_alpha, e.alpha_op);
+            }
         }
         if logic.is_some() && sel.mask(i) != 0 {
             if control & (1 << 31) == 0 {
@@ -2850,10 +2857,9 @@ impl DrawLane {
         // one draw with the front face's state and its named hole (the polygon types: the refusal).
         let mode = targets::ctx(regs, 0x28814);
         let (state, back) = if super::drawstate::faces_differ(regs, mode, tgt.depth.map(|d| d.format)) {
-            let float = tgt.depth.is_some_and(|d| matches!(d.format, vk::Format::D32_SFLOAT | vk::Format::D32_SFLOAT_S8_UINT));
             let front = state_of_faces(regs, tgt, facts, sel, issue.indexed(), Some(super::drawstate::FRONT_FACES_ONLY))?;
             let back = state_of_faces(regs, tgt, facts, sel, issue.indexed(), Some(super::drawstate::BACK_FACES_ONLY))?;
-            if [Some(&pair.vertex), pair.pixel.as_ref()].into_iter().flatten().all(|io| io.is_inert()) && super::drawstate::faces_commute(&front, float) {
+            if [Some(&pair.vertex), pair.pixel.as_ref()].into_iter().flatten().all(|io| io.is_inert()) && super::drawstate::faces_commute(&front) {
                 (front, Some(back))
             } else {
                 (state_of(regs, tgt, facts, sel, issue.indexed())?, None)

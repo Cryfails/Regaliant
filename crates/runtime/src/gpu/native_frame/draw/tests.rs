@@ -2953,7 +2953,7 @@ fn a_draw_whose_faces_have_other_state_is_two_draws_when_no_order_of_their_fragm
     // The slope factor is the scale / 16 of each face; the constant factor is the offset word.
     assert_eq!(front.depth_bias.map(f32::from_bits), [-1.1, 0.0, -2.0]);
     assert_eq!(back.depth_bias.map(f32::from_bits), [-1.1, 0.0, -1.1]);
-    assert!(ds::faces_commute(&front, true) && ds::faces_commute(&back, true));
+    assert!(ds::faces_commute(&front) && ds::faces_commute(&back));
     // The one-state forms still refuse or approximate: the draw's own state is the front face's bias, and the dual types differ.
     assert_eq!(state(&regs, 0).map(|s| s.cull), Ok(vk::CullModeFlags::NONE));
     let mut lines = regs.clone();
@@ -2977,21 +2977,28 @@ fn a_draw_whose_faces_have_other_state_is_two_draws_when_no_order_of_their_fragm
 
 #[test]
 fn the_faces_of_a_draw_commute_only_when_the_state_cannot_show_their_order() {
-    let commute = |regs: &Regs, float: bool| {
+    let commute = |regs: &Regs| {
         let sel = ColorSelect::of(regs, 0);
         let (t, facts) = targets::decode(regs, sel).unwrap();
-        ds::faces_commute(&state_of_faces(regs, &t, &facts, sel, false, Some(ds::FRONT_FACES_ONLY)).unwrap(), float)
+        ds::faces_commute(&state_of_faces(regs, &t, &facts, sel, false, Some(ds::FRONT_FACES_ONLY)).unwrap())
     };
     // The depth compare: the four ordered ones, EQUAL and NEVER leave the same depth whatever the order; ALWAYS and NOT_EQUAL do not.
     for (zfunc, ok) in [(0, true), (1, true), (2, true), (3, true), (4, true), (5, false), (6, true), (7, false)] {
-        assert_eq!(commute(&two_face_regs(zfunc), true), ok, "zfunc {zfunc}");
+        assert_eq!(commute(&two_face_regs(zfunc)), ok, "zfunc {zfunc}");
     }
-    // A fixed-point depth format rounds: not proven.
-    assert!(!commute(&two_face_regs(6), false));
+    // A fixed-point depth format (D16): the stored value is the format's conversion of the fragment's, which is non-decreasing and
+    // leaves the format's own values alone, so the same compares leave the same value whatever the order.
+    for (zfunc, ok) in [(0, true), (1, true), (2, true), (3, true), (4, true), (5, false), (6, true), (7, false)] {
+        let mut d16 = two_face_regs(zfunc);
+        set(&mut d16, 0x28040, 1);
+        set(&mut d16, 0x28B78, 0xF0);
+        assert!(ds::faces_differ(&d16, targets::ctx(&d16, 0x28814), Some(vk::Format::D16_UNORM)));
+        assert_eq!(commute(&d16), ok, "D16 zfunc {zfunc}");
+    }
     // A depth that is tested and not written changes nothing at all.
     let mut no_write = two_face_regs(7);
     set(&mut no_write, 0x28800, 2 | (7 << 4));
-    assert!(commute(&no_write, true));
+    assert!(commute(&no_write));
     // A colour written: the last fragment's, or a blend in order.
     let mut colour = two_face_regs(6);
     set(&mut colour, 0x28238, 0xF);
@@ -2999,21 +3006,44 @@ fn the_faces_of_a_draw_commute_only_when_the_state_cannot_show_their_order() {
     set(&mut colour, 0x28714, 0x4);
     let sel = ColorSelect::of(&colour, 1);
     let (t, facts) = targets::decode(&colour, sel).unwrap();
-    assert!(!ds::faces_commute(&state_of_faces(&colour, &t, &facts, sel, false, Some(ds::FRONT_FACES_ONLY)).unwrap(), true));
+    assert!(!ds::faces_commute(&state_of_faces(&colour, &t, &facts, sel, false, Some(ds::FRONT_FACES_ONLY)).unwrap()));
     // The depth bounds test reads the depth the draw changes.
     let mut bounds = two_face_regs(6);
     set(&mut bounds, 0x28800, 2 | 4 | (6 << 4) | (1 << 3));
     set(&mut bounds, 0x28020, 0f32.to_bits());
     set(&mut bounds, 0x28024, 1f32.to_bits());
-    assert!(!commute(&bounds, true));
+    assert!(!commute(&bounds));
     // The stencil: a draw that changes it does not commute (the rig's stencil operations are not KEEP), one that cannot does.
     let mut stencil = regs_with_depth(0x10d0980000, 1 | 2 | 4 | (6 << 4), true);
     for (a, v) in [(0x28238, 0), (0x28814, (1 << 3) | (2 << 5) | (2 << 8) | (3 << 11)), (0x28B78, 0xE9 | (1 << 8)), (0x28B80, 32f32.to_bits()), (0x28B88, 16f32.to_bits())] {
         set(&mut stencil, a, v);
     }
-    assert!(!commute(&stencil, true));
+    assert!(!commute(&stencil));
     set(&mut stencil, 0x2842C, 0);
-    assert!(commute(&stencil, true), "all KEEP");
+    assert!(commute(&stencil), "all KEEP");
+    // A stencil that changes commutes only when the depth is not written, the compares read no stencil, and the operations are
+    // of one commuting class: wrapping increments and decrements, inverts, or sets of one value.
+    let ops = |front: u32, back: u32, dctl: u32, refm: u32| {
+        let mut r = stencil.clone();
+        set(&mut r, 0x28800, dctl);
+        set(&mut r, 0x2842C, front | (back << 12));
+        set(&mut r, 0x28430, refm);
+        set(&mut r, 0x28434, refm);
+        commute(&r)
+    };
+    // STENCIL_ENABLE, Z_ENABLE with ZFUNC GREATER_OR_EQUAL, no depth write, back face enabled, both compares ALWAYS.
+    let always = 1 | 2 | (6 << 4) | (1 << 7) | (7 << 8) | (7 << 20);
+    let (keep, inc_wrap, dec_wrap, inc_clamp, invert, zero, replace) = (0x000, 0x080, 0x090, 0x050, 0x070, 0x010, 0x030);
+    assert!(ops(inc_wrap, dec_wrap, always, 0x00FF_00FF), "wrapping add commutes");
+    assert!(ops(inc_wrap, keep, always, 0x00FF_00FF));
+    assert!(!ops(inc_clamp, dec_wrap, always, 0x00FF_00FF), "a clamp saturates");
+    assert!(!ops(inc_wrap, dec_wrap, always, 0x000F_00FF), "a partial write mask: the add carries through bits the mask leaves alone");
+    assert!(ops(invert, invert, always, 0x00FF_00FF));
+    assert!(!ops(invert, inc_wrap, always, 0x00FF_00FF));
+    assert!(!ops(inc_wrap, dec_wrap, always | (1 << 2), 0x00FF_00FF), "the depth is written: which fragments pass depends on the order");
+    assert!(!ops(inc_wrap, dec_wrap, (always & !(7 << 8)) | (1 << 8), 0x00FF_00FF), "a LESS compare reads the stencil the draw changes");
+    assert!(ops(zero, replace, always, 0x00FF_0000), "ZERO and REPLACE of 0 write the same value");
+    assert!(!ops(zero, replace, always, 0x00FF_00FF), "ZERO and REPLACE of 0xFF write different values");
 }
 
 #[test]

@@ -28,6 +28,8 @@ pub(crate) struct Capabilities {
     pub depth_bias_clamp: bool,
     pub fill_mode_non_solid: bool,
     pub wide_lines: bool,
+    /// VK_EXT_depth_range_unrestricted is enabled: a viewport depth range and a depth bounds range outside [0, 1] are valid.
+    pub depth_range_unrestricted: bool,
 }
 
 pub(crate) struct Device {
@@ -103,6 +105,7 @@ impl Enable {
             depth_bias_clamp: core.depth_bias_clamp != vk::FALSE,
             fill_mode_non_solid: core.fill_mode_non_solid != vk::FALSE,
             wide_lines: core.wide_lines != vk::FALSE,
+            depth_range_unrestricted: has(c"VK_EXT_depth_range_unrestricted"),
             max_indirect_count: if core.multi_draw_indirect != vk::FALSE { limits.max_draw_indirect_count } else { 1 },
         };
         // Rebuild the feature structs to drop query links and any bits the emitter does not use.
@@ -141,6 +144,7 @@ impl Enable {
             (self.vertex.vertex_input_dynamic_state != vk::FALSE, ext::vertex_input_dynamic_state::NAME),
             (self.capabilities.depth_clip, ext::depth_clip_enable::NAME),
             (self.stencil_export, c"VK_EXT_shader_stencil_export"),
+            (self.capabilities.depth_range_unrestricted, c"VK_EXT_depth_range_unrestricted"),
         ]
         .into_iter()
         .filter_map(|(on, name)| on.then_some(name))

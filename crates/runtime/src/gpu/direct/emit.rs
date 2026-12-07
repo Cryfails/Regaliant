@@ -185,9 +185,19 @@ impl State {
     pub(in crate::gpu) fn validate(&self, caps: Capabilities, shader: GraphicsShaders) -> Result<(), &'static str> {
         let vp = self.viewport.0.map(f32::from_bits);
         if !vp.iter().all(|v| v.is_finite()) || vp[2] <= 0.0 || vp[3] == 0.0
-            || !(0.0..=1.0).contains(&vp[4]) || !(0.0..=1.0).contains(&vp[5])
         {
             return Err("dynamic.state.viewport");
+        }
+        // Valid usage of vkCmdSetViewport and vkCmdSetDepthBounds: the depth ranges are within [0, 1] unless
+        // VK_EXT_depth_range_unrestricted is enabled.
+        let unit = |v: f32| (0.0..=1.0).contains(&v);
+        if !caps.depth_range_unrestricted {
+            if !unit(vp[4]) || !unit(vp[5]) {
+                return Err("dynamic.state.viewport");
+            }
+            if self.depth_bounds_test && !self.depth_bounds.iter().all(|&b| unit(f32::from_bits(b))) {
+                return Err("dynamic.state.depth_bounds");
+            }
         }
         let fits = |offset: i32, size: u32| offset >= 0 && i64::from(offset) + i64::from(size) <= i64::from(i32::MAX);
         if !fits(self.scissor.offset.x, self.scissor.extent.width) || !fits(self.scissor.offset.y, self.scissor.extent.height) {

@@ -387,9 +387,12 @@ pub(super) fn canonical_program(mut program: Program) -> Result<Program, String>
         let mut spec = program.vs.key_spec()?;
         spec.wave64 = inputs.wave64;
         spec.base_instance_sgpr = inputs.instance_location.map(|slot| 8 + u16::from(slot));
-        if crate::gpu::native_frame::stagedecode::one_form() {
-            crate::gpu::native_frame::stagedecode::one_form_recorded_spec(&program.vs.code, &mut spec, true)?;
-        }
+        program.vs.spec = spec.to_words();
+    }
+    // The one form of the vertex stage, whether or not its record names the stage's inputs (`stagedecode::one_form`).
+    if crate::gpu::native_frame::stagedecode::one_form() {
+        let mut spec = program.vs.key_spec()?;
+        crate::gpu::native_frame::stagedecode::one_form_recorded_spec(&program.vs.code, &mut spec, true)?;
         program.vs.spec = spec.to_words();
     }
     if let Some((stage, inputs)) = program.ps.as_mut().zip(pixel) {

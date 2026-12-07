@@ -710,6 +710,17 @@ pub(super) fn build_program(
     let mut canon = super::tool::canonical_program(program).map_err(|reason| {
         if reason == super::tool::PIXEL_INPUT_CONTROL { super::tool::PIXEL_INPUT_CONTROL } else { "annotation_differs" }
     })?;
+    relayout(&mut canon, push_fits)?;
+    Ok(canon)
+}
+
+/// A canonical program's translation, layout and module made again from its own specs: the push layout, the flags and bindings the
+/// translations give, each stage's module hash, write bits and original module. The whole-game set builds its programs from files and
+/// has no earlier layout; a program recorded from a saved frame has the layout of the spec the capture made it under, and the one
+/// form's spec (clip planes, split colour slots, cube array and depth-comparison images) is another.
+pub(super) fn relayout(canon: &mut super::Program, push_fits: super::fromsave::PushFits) -> Result<(), &'static str> {
+    use super::super::bindings::ResourceWriteBits;
+    use super::StageRecord;
     canon.vs.original_modules.clear();
     if let Some(ps) = &mut canon.ps {
         ps.original_modules.clear();
@@ -740,7 +751,7 @@ pub(super) fn build_program(
         finish(stage, t);
     }
     canon.encode().map_err(|_| "program_record_invalid")?;
-    Ok(canon)
+    Ok(())
 }
 
 #[cfg(test)]

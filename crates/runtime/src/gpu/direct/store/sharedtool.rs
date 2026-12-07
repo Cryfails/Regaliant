@@ -196,10 +196,24 @@ fn graphics_keys(shared: &SharedRoot, input: &Path) -> Result<(Tally, BTreeMap<u
             Ok(canon) => canon,
             Err(reason) => {
                 eprintln!("A7 PROGRAM_REFUSED prog={captured:016x} reason={reason}");
-                tally.refuse(if reason == tool::PIXEL_INPUT_CONTROL { tool::PIXEL_INPUT_CONTROL } else { "annotation_differs" });
+                // The names a canonical program has of its own: the pixel input control and the one form's image dimension.
+                tally.refuse(match reason.as_str() {
+                    r if r == tool::PIXEL_INPUT_CONTROL => tool::PIXEL_INPUT_CONTROL,
+                    "image_type_not_dim" => "image_type_not_dim",
+                    _ => "annotation_differs",
+                });
                 continue;
             }
         };
+        // The one form: the layout and the modules are those of the one-form specs, not of the spec the capture was made under.
+        let mut canon = canon;
+        if crate::gpu::native_frame::stagedecode::one_form() {
+            if let Err(reason) = super::wholeset::relayout(&mut canon, crate::gpu::native_frame::stagedecode::push_fits) {
+                eprintln!("A7 PROGRAM_REFUSED prog={captured:016x} reason={reason}");
+                tally.refuse(reason);
+                continue;
+            }
+        }
         let key = match SharedKey::of(&canon) {
             Ok(key) => key.0,
             Err(reason) => {

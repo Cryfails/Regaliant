@@ -3950,6 +3950,15 @@ static LOAD_CLEAN_WHY: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 /// The page ranges `Run::loads_clean` gathers a record's loads into at most.
 const LOAD_RANGES: usize = 3;
 
+/// `DS_NATIVE_OWN_BYTES=1` (diagnosis): the bytes GPU work wrote (its written ranges as they are,
+/// not rounded to pages) kept since the last gather and per gather not yet done, beside
+/// `Run::dirty_gather` and `Run::gather_pending`, and the loads `Run::mirror_split` reads from the
+/// mirror counted by whether their own bytes were written: what byte-exact sets would leave.
+fn own_bytes_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_NATIVE_OWN_BYTES").ok().as_deref() == Some("1"))
+}
+
 /// `DS_NATIVE_LANDED_EXACT=0` (A/B; core system 2): the write-backs' landings stamped from the
 /// pages of the ranges the work wrote, a 64 KiB block at a time (`Run::stamp_landed`), as before
 /// 2026-12-04. Otherwise from what landed in guest memory: the pages the gathers wrote dwords into,
@@ -10620,6 +10629,14 @@ struct XStats {
     loads_skipped: u64,
     /// Records whose loads needed nothing at their command, their pages checked by range (`loads_foot`).
     loads_clean: u64,
+    /// The records whose loads `mirror_split` read from the mirror, their pieces and words, and
+    /// with `own_bytes_on` the records with none of their pieces on bytes GPU work wrote and such
+    /// pieces.
+    own_recs: u64,
+    own_pieces: u64,
+    own_words: u64,
+    own_recs_clean: u64,
+    own_pieces_clean: u64,
     /// Pages stamped as landed (`Run::stamp_landed`): [from the gathers' records (`landed_exact`),
     /// by range].
     landed_pages: [u64; 2],
@@ -10777,6 +10794,11 @@ struct Run {
     /// reach guest memory by the range write-backs (the guest thread), not the gather: uploads
     /// over them take the drained way.
     dma_dirty: Pages,
+    /// `own_bytes_on`: the bytes GPU work wrote since the last gather, those of each gather not yet
+    /// done (in step with `gather_pending`) and their union.
+    wb_bytes: Pages,
+    wb_bytes_pending: VecDeque<Pages>,
+    wb_bytes_union: Pages,
     /// Alone mode's guest memory imported into the executor's device (`DS_NATIVE_ALONE_IMPORTS=1`
     /// with exact write-backs): the gather stores into it, the uploads copy from it.
     imports: Option<super::imports::Imports>,
@@ -12588,9 +12610,11 @@ impl Run {
         let gathered = exact_wb() && std::mem::take(&mut self.gather_due);
         let mut written: Vec<(u64, u64)> = Vec::new();
         let mut gathered_pages: Option<Pages> = None;
+        let mut gathered_bytes: Option<Pages> = None;
         let mut gath_by_lane: Option<[Pages; 2]> = None;
         if gathered {
             let d = std::mem::take(&mut self.dirty_gather);
+            gathered_bytes = Some(std::mem::take(&mut self.wb_bytes));
             if self.ex.lanes_active() {
                 gath_by_lane = Some(std::mem::take(&mut self.dirty_by_lane));
             }
@@ -12645,6 +12669,13 @@ impl Run {
                 self.pending_union.add(a, b);
             }
             self.gather_pending.push_back((v, p));
+            if own_bytes_on() {
+                let db = gathered_bytes.take().unwrap_or_default();
+                for (&a, &b) in &db.0 {
+                    self.wb_bytes_union.add(a, b);
+                }
+                self.wb_bytes_pending.push_back(db);
+            }
         }
         if !wb_pages.is_empty() {
             self.ranges_pending.push_back((v, wb_pages));
@@ -14197,6 +14228,9 @@ impl Run {
             let lost = LANDED_LOST.load(Ordering::Acquire);
             while self.gather_pending.front().is_some_and(|&(v, _)| v <= done) {
                 if let Some((v, p)) = self.gather_pending.pop_front() {
+                    if own_bytes_on() {
+                        self.wb_bytes_pending.pop_front();
+                    }
                     // (A gather whose landed list ran over: its written ranges' pages, as before.)
                     if !exact || v <= lost {
                         self.stamp_landed(&p);
@@ -14210,6 +14244,15 @@ impl Run {
                 }
             }
             self.pending_union = u;
+            if own_bytes_on() {
+                let mut ub = Pages::default();
+                for p in &self.wb_bytes_pending {
+                    for (&a, &b) in &p.0 {
+                        ub.add(a, b);
+                    }
+                }
+                self.wb_bytes_union = ub;
+            }
         }
     }
 
@@ -14334,6 +14377,29 @@ impl Run {
                 } else {
                     self.stats.mirror_words += piece.2 as u64;
                     gpu.push(piece);
+                }
+            }
+        }
+        if !gpu.is_empty() {
+            self.stats.own_recs += 1;
+            self.stats.own_pieces += gpu.len() as u64;
+            self.stats.own_words += gpu.iter().map(|g| g.2 as u64).sum::<u64>();
+            if own_bytes_on() {
+                let hit = |s: &Self, a: u64, n: u32| {
+                    let e = a + 4 * n as u64;
+                    s.wb_bytes.overlaps(a, e) || s.wb_bytes_union.overlaps(a, e) || s.dma_dirty.overlaps(a >> 12, (e + PAGE - 1) >> 12)
+                };
+                let clean = gpu.iter().filter(|g| !hit(self, g.1, g.2)).count() as u64;
+                self.stats.own_pieces_clean += clean;
+                if clean == gpu.len() as u64 {
+                    self.stats.own_recs_clean += 1;
+                    static SEEN: AtomicU64 = AtomicU64::new(0);
+                    if SEEN.fetch_add(1, Ordering::Relaxed) < 16 {
+                        let a = gpu[0].1;
+                        let (p0, p1) = (a & !(PAGE - 1), (a & !(PAGE - 1)) + PAGE);
+                        let near: Vec<String> = self.wb_bytes.0.range(..p1).rev().take_while(|e| *e.1 > p0).chain(self.wb_bytes_union.0.range(..p1).rev().take_while(|e| *e.1 > p0)).take(6).map(|(&x, &y)| format!("[{:#x}, {:#x})", x, y)).collect();
+                        crate::info!("native exec: own bytes: a record's loads read from the mirror at flip {} with none on bytes GPU work wrote: {} pieces, the first {a:#x}+{} dwords; written on its page: {}", self.flips, gpu.len(), gpu[0].2, near.join(" "));
+                    }
                 }
             }
         }
@@ -14721,6 +14787,9 @@ impl Run {
                 // (`load_filter`: the CP write's page joins the gathered set, stamped as it lands.)
                 if load_filter() && alone() && SYNC_UPS.load(Ordering::Relaxed) && !data.is_empty() {
                     self.dirty_gather.add(addr >> 12, (addr + 4 * data.len() as u64 + PAGE - 1) >> 12);
+                    if own_bytes_on() {
+                        self.wb_bytes.add(addr, addr + 4 * data.len() as u64);
+                    }
                     if self.ex.lanes_active() {
                         self.dirty_by_lane[self.ex.cur_lane()].add(addr >> 12, (addr + 4 * data.len() as u64 + PAGE - 1) >> 12);
                     }
@@ -15052,6 +15121,14 @@ impl Run {
                     self.stats.loads_clean = 0;
                     self.stats.loads_kept = 0;
                     self.stats.loads_skipped = 0;
+                    if self.stats.own_recs > 0 {
+                        crate::info!("native exec: records' loads read from the mirror over the last 600 flips: {:.0} records a flip ({:.0} pieces, {:.0} words){}", self.stats.own_recs as f64 / 600.0, self.stats.own_pieces as f64 / 600.0, self.stats.own_words as f64 / 600.0, if own_bytes_on() { format!("; {:.0} records a flip with none of their pieces on bytes GPU work wrote ({:.0} pieces a flip so)", self.stats.own_recs_clean as f64 / 600.0, self.stats.own_pieces_clean as f64 / 600.0) } else { String::new() });
+                        self.stats.own_recs = 0;
+                        self.stats.own_pieces = 0;
+                        self.stats.own_words = 0;
+                        self.stats.own_recs_clean = 0;
+                        self.stats.own_pieces_clean = 0;
+                    }
                     if loads_why_on() {
                         let w: Vec<u64> = LOAD_CLEAN_WHY.iter().map(|c| c.swap(0, Ordering::Relaxed)).collect();
                         crate::info!("native exec: records' loads checked by range over the last 600 flips (DS_NATIVE_LOADS_WHY): {} clean, {} outside the window or past the ranges, {} on GPU writes not yet landed, {} on landings stamped after their hand-over", w[0], w[1], w[2], w[3]);
@@ -16775,6 +16852,9 @@ impl Run {
                 for &(a, n) in &d.wb {
                     self.gpu_dirty.add(a >> 12, (a + n + PAGE - 1) >> 12);
                     self.dirty_gather.add(a >> 12, (a + n + PAGE - 1) >> 12);
+                    if own_bytes_on() {
+                        self.wb_bytes.add(a, a + n);
+                    }
                     if self.ex.lanes_active() {
                         self.dirty_by_lane[self.ex.cur_lane()].add(a >> 12, (a + n + PAGE - 1) >> 12);
                     }
@@ -17083,6 +17163,9 @@ impl Run {
                 for &(a, n) in &d.wb {
                     self.gpu_dirty.add(a >> 12, (a + n + PAGE - 1) >> 12);
                     self.dirty_gather.add(a >> 12, (a + n + PAGE - 1) >> 12);
+                    if own_bytes_on() {
+                        self.wb_bytes.add(a, a + n);
+                    }
                     if self.ex.lanes_active() {
                         self.dirty_by_lane[self.ex.cur_lane()].add(a >> 12, (a + n + PAGE - 1) >> 12);
                     }
@@ -17418,6 +17501,9 @@ impl Run {
                 for &(a, n) in &d.wb {
                     self.gpu_dirty.add(a >> 12, (a + n + PAGE - 1) >> 12);
                     self.dirty_gather.add(a >> 12, (a + n + PAGE - 1) >> 12);
+                    if own_bytes_on() {
+                        self.wb_bytes.add(a, a + n);
+                    }
                     if self.ex.lanes_active() {
                         self.dirty_by_lane[self.ex.cur_lane()].add(a >> 12, (a + n + PAGE - 1) >> 12);
                     }
@@ -18360,7 +18446,7 @@ fn run(rx: Receiver<Msg>) {
             Err(e) => crate::warn!("native exec: alone mode: no written-bit map ({e}): ranges written back as before"),
         }
     }
-    let mut r = Run { miss_scanned: BTreeMap::new(), wb_pending: Vec::new(), alone_ends: HashMap::new(), gather_due: false, held: Vec::new(), gpu_dirty: Pages::default(), dirty_gather: Pages::default(), gather_pending: VecDeque::new(), pending_union: Pages::default(), dirty_by_lane: Default::default(), gath_lanes: VecDeque::new(), dma_dirty: Pages::default(), imports: None, known: Vec::new(), look_floor: 0, label_due: Default::default(), pending_labels: BTreeMap::new(), label_rel: Default::default(), win_copy: Default::default(), gath_flip: Pages::default(), copied_at: Vec::new(), landed_at: Vec::new(), landed_pg: Vec::new(), ranges_pending: VecDeque::new(), ab_phase: (0, 0, 0, Duration::ZERO), chunk_t: None, batchable: Default::default(), streak: ((0, false, [0; 3], 0, 0), 0), prebuild: None, code_progs: HashMap::new(), cond_seen: HashMap::new(), probed: false, depth_draws: 0, bisect: [0, 0, u64::MAX, 0], seqs: BTreeMap::new(), next_seq: 0, order: Vec::new(), seq: 0, cur_queue: 0, ex, queues: BTreeMap::new(), labels: Default::default(), writers: HashMap::new(), guest_too: HashSet::new(), pipes: Default::default(), img: super::images::Reg::default(), gfx: Default::default(), null_checked: Default::default(), last_gfx_key: None, last_tgt: None, prev_draw: false, rec_bufs: Default::default(), op_n: 0, member_tpl: None, grave: Vec::new(), grave_tx: None, blocked: HashMap::new(), flips: 0, flips_in: 0, cpu_labels: HashSet::new(), lost: None, timed_out: false, watch_last: None, watch_lines: 0, fresh: Default::default(), last_wait: HashMap::new(), pending_writes: Default::default(), stats: XStats::default(), drain_note: None, share_form: 0, share_n: 0, share_slots: [0; ::native::exec::SHARE_SLOTS], share_skipped: 0, sample_after: 0, cur_snap: HashMap::new(), holds: 0, last_rep: None, fill_decisions: HashMap::new(), clear_decisions: HashMap::new(), probe_checks: Vec::new(), frame_values: VecDeque::new(), win_level: Vec::new(), arm_faults_seen: 0, arm_pause_until: 0, disarm_q: Vec::new(), arm_targets: [false; 256], arm_rounds: 0, arm_was_on: false, arm_cpu_was: false, private_ids: [false; 256], private_ids_at: 0, private_mibs: Vec::new(), private_armed: Vec::new(), clear_ranges: HashMap::new(), clear_gpu_ids: [false; 256], clear_reads_seen: 0, clear_draws_at: 0, clear_play: 0, clear_light: 0, clear_open: false };
+    let mut r = Run { miss_scanned: BTreeMap::new(), wb_pending: Vec::new(), alone_ends: HashMap::new(), gather_due: false, held: Vec::new(), gpu_dirty: Pages::default(), dirty_gather: Pages::default(), gather_pending: VecDeque::new(), pending_union: Pages::default(), dirty_by_lane: Default::default(), gath_lanes: VecDeque::new(), dma_dirty: Pages::default(), wb_bytes: Pages::default(), wb_bytes_pending: VecDeque::new(), wb_bytes_union: Pages::default(), imports: None, known: Vec::new(), look_floor: 0, label_due: Default::default(), pending_labels: BTreeMap::new(), label_rel: Default::default(), win_copy: Default::default(), gath_flip: Pages::default(), copied_at: Vec::new(), landed_at: Vec::new(), landed_pg: Vec::new(), ranges_pending: VecDeque::new(), ab_phase: (0, 0, 0, Duration::ZERO), chunk_t: None, batchable: Default::default(), streak: ((0, false, [0; 3], 0, 0), 0), prebuild: None, code_progs: HashMap::new(), cond_seen: HashMap::new(), probed: false, depth_draws: 0, bisect: [0, 0, u64::MAX, 0], seqs: BTreeMap::new(), next_seq: 0, order: Vec::new(), seq: 0, cur_queue: 0, ex, queues: BTreeMap::new(), labels: Default::default(), writers: HashMap::new(), guest_too: HashSet::new(), pipes: Default::default(), img: super::images::Reg::default(), gfx: Default::default(), null_checked: Default::default(), last_gfx_key: None, last_tgt: None, prev_draw: false, rec_bufs: Default::default(), op_n: 0, member_tpl: None, grave: Vec::new(), grave_tx: None, blocked: HashMap::new(), flips: 0, flips_in: 0, cpu_labels: HashSet::new(), lost: None, timed_out: false, watch_last: None, watch_lines: 0, fresh: Default::default(), last_wait: HashMap::new(), pending_writes: Default::default(), stats: XStats::default(), drain_note: None, share_form: 0, share_n: 0, share_slots: [0; ::native::exec::SHARE_SLOTS], share_skipped: 0, sample_after: 0, cur_snap: HashMap::new(), holds: 0, last_rep: None, fill_decisions: HashMap::new(), clear_decisions: HashMap::new(), probe_checks: Vec::new(), frame_values: VecDeque::new(), win_level: Vec::new(), arm_faults_seen: 0, arm_pause_until: 0, disarm_q: Vec::new(), arm_targets: [false; 256], arm_rounds: 0, arm_was_on: false, arm_cpu_was: false, private_ids: [false; 256], private_ids_at: 0, private_mibs: Vec::new(), private_armed: Vec::new(), clear_ranges: HashMap::new(), clear_gpu_ids: [false; 256], clear_reads_seen: 0, clear_draws_at: 0, clear_play: 0, clear_light: 0, clear_open: false };
     // (The pipelines kept from earlier runs started on the prebuild workers, NATIVE-DESIGN.md 8.1;
     // not with the translator's probe, whose spec they lack.)
     if alone() && prebuild_on() && super::prep::on() && probe_spec().is_none() {

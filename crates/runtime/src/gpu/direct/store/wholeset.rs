@@ -93,6 +93,8 @@ pub(super) struct ObjectView {
     pub registered: RegisteredStage,
     /// The stage's user data dword count (its RSRC2 pair's USER_SGPR and USER_SGPR_MSB fields, `stagedecode::user_count`).
     pub user_sgprs: u16,
+    /// The RSRC2 pair's TRAP_PRESENT bit (`rdna::translate::RSRC2_TRAP_PRESENT`), the rest of the word cleared.
+    pub trap_present: u32,
 }
 
 /// `SPI_SHADER_PGM_RSRC2_{GS,PS}__USER_SGPR_MASK` 0x3E (bits 5:1) and `__USER_SGPR_MSB_MASK` 0x08000000 (bit 27), as
@@ -152,7 +154,7 @@ impl ObjectView {
             (Some(v), None) => v,
             _ => return Err(if pair == "vs_rsrc2" { "vs_rsrc2_pair" } else { "ps_rsrc2_pair" }),
         };
-        Ok(Self { header, registered, user_sgprs: user_count(value) })
+        Ok(Self { header, registered, user_sgprs: user_count(value), trap_present: value & rdna::translate::RSRC2_TRAP_PRESENT })
     }
 
     pub(super) fn vertex(&self) -> Option<VertexInputs> {
@@ -727,7 +729,7 @@ pub(super) fn build_program(
     use super::super::store_id::Unformed;
     use super::{NativeTag, NativeTags, Program, StageRecord};
     let vertex = vs.stage.view.vertex().ok_or("object_stage_kind")?;
-    let mut vspec = file_vertex_spec(device, vs.stage.view.user_sgprs, vertex.wave64, form);
+    let mut vspec = file_vertex_spec(device, vs.stage.view.user_sgprs, vs.stage.view.trap_present, vertex.wave64, form);
     vspec.clip_planes = true;
     vspec.resources = vs_resources.to_vec();
     let record = |stage: &Stage, spec: &rdna::translate::Spec| StageRecord {
@@ -737,7 +739,7 @@ pub(super) fn build_program(
     let ps_record = match ps {
         Some((entry, classes, resources)) => {
             let px = entry.stage.view.pixel().ok_or("object_stage_kind")?;
-            let mut spec = file_pixel_spec(device, entry.stage.view.user_sgprs, px.wave64, px.input_addr, px.early_tests, px.export_formats, *classes, Vec::new());
+            let mut spec = file_pixel_spec(device, entry.stage.view.user_sgprs, entry.stage.view.trap_present, px.wave64, px.input_addr, px.early_tests, px.export_formats, *classes, Vec::new());
             spec.resources = resources.to_vec();
             Some((record(&entry.stage, &spec), entry.stage.clone()))
         }

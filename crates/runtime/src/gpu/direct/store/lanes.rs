@@ -1060,9 +1060,22 @@ mod tests {
         // An SGPR that a compare wrote is a lane mask, not one value; an EXEC write between clears the proof.
         assert!(!read([asm::vopc("v_cmp_lt_u32", ZERO, v(0)), asm::vop1("v_mov_b32", 3, VCC)].concat()));
         assert!(!read([asm::vop1("v_mov_b32", 3, k(5)), asm::sop1("s_mov_b64", EXEC, VCC)].concat()));
-        // A branch target starts a new block: what was built before it does not count.
+        // A branch target keeps what was built before it when no EXEC write can have run on a path in (the branch leaves EXEC
+        // as it is, so the lanes that read are among the lanes that wrote), and loses it when one can have.
         let p = with(vec![], [asm::vop1("v_mov_b32", 3, k(5)), asm::sopp("s_cbranch_execz", 0), asm::vop1("v_readfirstlane_b32", 7, v(3))].concat());
+        assert_eq!(scan(&decode(&p), true, 64, 0).first_lane_uniform.len(), 1);
+        let p = with(vec![], [asm::vop1("v_mov_b32", 3, k(5)), asm::sop1("s_mov_b64", EXEC, VCC), asm::sopp("s_cbranch_execz", 0), asm::vop1("v_readfirstlane_b32", 7, v(3))].concat());
         assert!(scan(&decode(&p), true, 64, 0).first_lane_uniform.is_empty());
+        // A v_cmpx only narrows EXEC: the lanes left ran the write. A move into EXEC may turn lanes on: not.
+        let p = with(vec![], [asm::vop1("v_mov_b32", 3, k(5)), asm::vopc("v_cmpx_lt_u32", ZERO, v(0)), asm::sopp("s_cbranch_execz", 0), asm::vop1("v_readfirstlane_b32", 7, v(3))].concat());
+        assert_eq!(scan(&decode(&p), true, 64, 0).first_lane_uniform.len(), 1);
+        let p = with(vec![], [asm::vopc("v_cmpx_lt_u32", ZERO, v(0)), asm::vop1("v_mov_b32", 3, k(5)), asm::vop1("v_readfirstlane_b32", 7, v(3))].concat());
+        assert_eq!(scan(&decode(&p), true, 64, 0).first_lane_uniform.len(), 1);
+        let p = with(vec![], [asm::vopc("v_cmpx_lt_u32", ZERO, v(0)), asm::vop1("v_mov_b32", 3, k(5)), asm::sop1("s_mov_b64", EXEC, VCC), asm::vop1("v_readfirstlane_b32", 7, v(3))].concat());
+        assert!(scan(&decode(&p), true, 64, 0).first_lane_uniform.is_empty());
+        // A compare of uniform values is one mask: a v_cndmask by it is one value.
+        let p = with(vec![], [asm::vopc("v_cmp_lt_u32", k(3), v(5)), asm::vop1("v_mov_b32", 5, k(9)), asm::vopc("v_cmp_lt_u32", k(3), v(5)), asm::vop2("v_cndmask_b32", 3, k(1), v(5)), asm::vop1("v_readfirstlane_b32", 7, v(3))].concat());
+        assert_eq!(scan(&decode(&p), true, 64, 0).first_lane_uniform.len(), 1);
         // The own-lane path is accepted only where the source is proven.
         let p = with(guard(), [asm::vop1("v_mov_b32", 3, k(5)), asm::vop1("v_readfirstlane_b32", 7, v(3))].concat());
         let found = scan(&decode(&p), true, 64, 0);

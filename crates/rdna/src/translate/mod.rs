@@ -71,6 +71,7 @@ pub mod gs;
 mod mem;
 pub mod native;
 pub mod semantic;
+mod waveor;
 
 use crate::analysis::{Plan, ResKind};
 use crate::{Enc, Inst};
@@ -482,6 +483,9 @@ pub enum ResSpec {
     Global,
 }
 
+/// Bit 6 of COMPUTE_PGM_RSRC2 and of SPI_SHADER_PGM_RSRC2_{PS,VS,GS} (TRAP_PRESENT): a trap handler is enabled.
+pub const RSRC2_TRAP_PRESENT: u32 = 1 << 6;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Spec {
     pub stage: Stage,
@@ -507,7 +511,8 @@ pub struct Spec {
     pub bary_gs: bool,
     pub mrt: [MrtSpec; 8],
     pub cs_local_size: [u32; 3],
-    /// COMPUTE_PGM_RSRC2 (TGID enables, TG size, TIDIG count, LDS size).
+    /// COMPUTE_PGM_RSRC2 (TGID enables, TG size, TIDIG count, LDS size). A graphics stage carries only
+    /// [`RSRC2_TRAP_PRESENT`] of its SPI_SHADER_PGM_RSRC2 here (the other bits are not the translation's).
     pub cs_rsrc2: u32,
     pub resources: Vec<ResSpec>,
     /// Binding index of the first binding (stages share one descriptor set).
@@ -1657,6 +1662,8 @@ pub(crate) struct T<'a> {
     /// Pcs at whose start this invocation's EXEC bit is known set
     /// (`Spec::known_active`), and the instruction being translated.
     pub known_active: crate::HashSet<u32>,
+    /// The lane reads of a wave64 pixel shader that are the halves of a proven wave OR reduction ([`waveor`]).
+    pub or_reads: HashMap<u32, waveor::OrRead>,
     pub cur_pc: u32,
     /// Buffers only scalar loads read (`Spec::hw_bounds`), and those whose
     /// loads went unchecked (`Output::unchecked_res`).
@@ -1996,6 +2003,14 @@ impl<'a> T<'a> {
         let lo = e(self.b.group_non_uniform_bitwise_or(u, None, sg, spirv::GroupOperation::Reduce, lo_part, None))?;
         let hi = e(self.b.group_non_uniform_bitwise_or(u, None, sg, spirv::GroupOperation::Reduce, hi_part, None))?;
         Ok((lo, hi))
+    }
+
+    /// The OR of `x` over the subgroup's invocations that run this instruction.
+    pub fn subgroup_or(&mut self, x: Word) -> R<Word> {
+        self.b.capability(Capability::GroupNonUniform);
+        self.b.capability(Capability::GroupNonUniformArithmetic);
+        let sg = self.u(spirv::Scope::Subgroup as u32);
+        e(self.b.group_non_uniform_bitwise_or(self.t.u32, None, sg, spirv::GroupOperation::Reduce, x, None))
     }
 
     /// Whether this invocation is the first of its subgroup with its lane
@@ -3547,6 +3562,8 @@ pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
         sg,
         leader: None,
         known_active: crate::HashSet::default(),
+        // (A wave64 pixel shader runs each subgroup as a wave of its own: [`waveor`].)
+        or_reads: if spec.stage == Stage::Fragment && spec.wave64 && !sg_waves && !wave_masks { waveor::or_reads(code) } else { HashMap::default() },
         scalar_only: 0,
         unchecked_res: 0,
         cur_pc: 0,
@@ -6184,8 +6201,15 @@ mod tests {
         assert_eq!(a.spirv, nop.spirv);
         let b = tr(trap, 0x44, Stage::Compute);
         assert!(b.warnings.iter().any(|w| w.contains("unsupported s_trap")), "{:?}", b.warnings);
-        let c = tr(trap, 0x4, Stage::Fragment);
-        assert!(c.warnings.iter().any(|w| w.contains("unsupported s_trap")), "{:?}", c.warnings);
+        // A graphics stage carries only TRAP_PRESENT of its SPI_SHADER_PGM_RSRC2: absent, the same nop; present, refused.
+        let c = tr(trap, 0, Stage::Fragment);
+        let c_nop = tr(0xBF800000, 0, Stage::Fragment);
+        assert!(c.warnings.iter().all(|w| !w.contains("s_trap")), "{:?}", c.warnings);
+        assert_eq!(c.spirv, c_nop.spirv);
+        let d = tr(trap, RSRC2_TRAP_PRESENT, Stage::Fragment);
+        assert!(d.warnings.iter().any(|w| w.contains("unsupported s_trap")), "{:?}", d.warnings);
+        let e = tr(trap, RSRC2_TRAP_PRESENT, Stage::Vertex);
+        assert!(e.warnings.iter().any(|w| w.contains("unsupported s_trap")), "{:?}", e.warnings);
     }
 
     fn cs_spec(local: [u32; 3]) -> Spec {

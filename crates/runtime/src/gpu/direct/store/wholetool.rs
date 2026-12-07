@@ -514,6 +514,10 @@ pub(super) fn run_dry(game: &Path, existing: Option<&Path>, device: DeviceFacts)
                 if slot.1 < dump {
                     slot.1 += 1;
                     println!("A7 FORM_DUMP {form} code={:016x}", e.stage.code_hash);
+                    // `DS_FORM_HEX=1`: the code's words too (a test of the translation takes a program as words).
+                    if std::env::var("DS_FORM_HEX").is_ok() {
+                        println!("A7 FORM_HEX code={:016x} {}", e.stage.code_hash, e.stage.code.iter().map(|w| format!("{w:08x}")).collect::<Vec<_>>().join(" "));
+                    }
                     for i in &insts {
                         println!("  {:4x}: {}", i.pc, rdna::disasm(i));
                     }

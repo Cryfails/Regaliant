@@ -16698,6 +16698,14 @@ pub struct Exec {
     /// Guest ranges written by the batch being recorded, and in write order
     /// for the self-checks (`verify`, only when enabled).
     pending: super::ranges::Ranges,
+    /// What the saved-frame tool takes as the GPU's writes of the batch: `pending` less the CP writes whose
+    /// contents before are kept (`replay::note_cp_write`), which the save undoes itself. Filled only while a frame is saved.
+    save_w: super::ranges::Ranges,
+    /// Set while `gpu_cp_write` notes its target.
+    noting_cp: bool,
+    /// Set while a note is not a GPU result written over memory the tool could still copy (a CP write, a write-back of
+    /// results into guest memory): the saved-frame tool keeps nothing of guest memory there (`replay::note_gpu_before`).
+    save_nocap: bool,
     pending_log: Vec<(u64, u64)>,
     /// `tune title_waits`: the batch's writes as `TW_ALT` takes them (`tw_alt_for`), and the noted
     /// range of each narrowed binding with its other version (`tw_narrow`).
@@ -18400,6 +18408,8 @@ struct Closed {
     /// `ops_line` of the batch.
     ops: [u64; OPS],
     writes: super::ranges::Ranges,
+    /// `Exec::save_w` of the batch.
+    save_w: super::ranges::Ranges,
     /// `Exec::pending_alt` of the batch (`tune title_waits`: empty while it is 0): what `TW_ALT` notes.
     tw_alt: super::ranges::Ranges,
     /// `Exec::rd_claims` of the batch (`tune rd_name`).
@@ -18717,7 +18727,7 @@ pub(super) fn push_packed(p: Packed) -> (Option<u64>, Option<u64>) {
         journal_note(&b.writes, &p.name);
         crate::hostcensus::gpu_wrote(seq, &b.writes);
         // (The saved-frame tool: one flag test.)
-        super::replay::note_gpu_write(&b.writes);
+        super::replay::note_gpu_write(&b.save_w);
         if !super::resident::mirror_mode() {
             super::resident::gpu_wrote(&b.writes);
         }
@@ -19219,6 +19229,9 @@ impl Exec {
                 sub_on: false,
                 sub_cyc: [0; 4],
                 pending: Default::default(),
+                save_w: Default::default(),
+                noting_cp: false,
+                save_nocap: false,
                 pending_log: Vec::new(),
                 pending_alt: Default::default(),
                 tw_map: Default::default(),
@@ -20488,7 +20501,7 @@ impl Exec {
             self.x3s_log.clear();
             let observed = self.observe_batch.take();
             obs::execution::BatchEvidence::note(observed, obs::U, obs::code::disposition::KEPT, obs::U);
-            self.closed.push(Closed { observe: observed, native: self.native_batch.take(), slot: i, fallback: self.fallback.take(), pre, shared: std::mem::take(&mut self.shared_pending), copy_wait, cpu_wait: std::mem::take(&mut self.cpu_wait), kept: std::mem::take(&mut self.shared_kept), ops: self.ops, writes: std::mem::take(&mut self.pending), tw_alt: std::mem::take(&mut self.pending_alt), rd: std::mem::take(&mut self.rd_claims), checks, shaders: std::mem::take(&mut self.batch_shaders), watch_tags: std::mem::take(&mut self.watch_tags), races: std::mem::take(&mut self.race_pending), dt: std::mem::take(&mut self.dt_pending), forward_ids: std::mem::take(&mut self.forward_ids), copy_pos: std::mem::take(&mut self.copy_pos), cplan_pkts: std::mem::take(&mut self.cplan_pkts), cplan_log: std::mem::take(&mut self.cplan_log), segs: std::mem::take(&mut self.segs), res_pages: std::mem::take(&mut self.res_pages), eager_action: self.eager_action.take(), mm_own: self.mm_own.take(), promises, fe2_up: Vec::new(), fe2_reads: Vec::new(), fw_snap: Vec::new(), fw_bytes: Vec::new(), fe2_spans: Vec::new(), lists, xq: (self.xq_dep, self.xq_why, self.xq_img), bind: std::mem::take(&mut self.batch_bind), on_c: self.batch_c, pre_on_c });
+            self.closed.push(Closed { observe: observed, native: self.native_batch.take(), slot: i, fallback: self.fallback.take(), pre, shared: std::mem::take(&mut self.shared_pending), copy_wait, cpu_wait: std::mem::take(&mut self.cpu_wait), kept: std::mem::take(&mut self.shared_kept), ops: self.ops, writes: std::mem::take(&mut self.pending), save_w: std::mem::take(&mut self.save_w), tw_alt: std::mem::take(&mut self.pending_alt), rd: std::mem::take(&mut self.rd_claims), checks, shaders: std::mem::take(&mut self.batch_shaders), watch_tags: std::mem::take(&mut self.watch_tags), races: std::mem::take(&mut self.race_pending), dt: std::mem::take(&mut self.dt_pending), forward_ids: std::mem::take(&mut self.forward_ids), copy_pos: std::mem::take(&mut self.copy_pos), cplan_pkts: std::mem::take(&mut self.cplan_pkts), cplan_log: std::mem::take(&mut self.cplan_log), segs: std::mem::take(&mut self.segs), res_pages: std::mem::take(&mut self.res_pages), eager_action: self.eager_action.take(), mm_own: self.mm_own.take(), promises, fe2_up: Vec::new(), fe2_reads: Vec::new(), fw_snap: Vec::new(), fw_bytes: Vec::new(), fe2_spans: Vec::new(), lists, xq: (self.xq_dep, self.xq_why, self.xq_img), bind: std::mem::take(&mut self.batch_bind), on_c: self.batch_c, pre_on_c });
             (self.xq_dep, self.xq_why, self.xq_img) = (0, 0, false);
             self.tw_map.clear();
             self.res_mine.clear();
@@ -20684,6 +20697,7 @@ impl Exec {
         // queue that passes a wait on one sees them (its copies of those
         // ranges stay on the main queue, after this batch).
         let writes = std::mem::take(&mut self.pending);
+        let save_writes = std::mem::take(&mut self.save_w);
         self.pending_log.clear();
         if !self.x3s_log.is_empty() {
             self.x3s_publish(seq);
@@ -20704,7 +20718,7 @@ impl Exec {
         drop(note_gate);
         journal_note(&writes, &self.name);
         crate::hostcensus::gpu_wrote(seq, &writes);
-        super::replay::note_gpu_write(&writes);
+        super::replay::note_gpu_write(&save_writes);
         if !super::resident::mirror_mode() {
             super::resident::gpu_wrote(&writes);
         }
@@ -20789,6 +20803,7 @@ impl Exec {
             self.clear_open_writes(None);
         }
         self.pending.clear();
+        self.save_w.clear();
         self.pending_log.clear();
         self.x3s_log.clear();
         self.pending_alt.clear();
@@ -21107,7 +21122,10 @@ impl Exec {
         for (a, n) in written {
             self.rd_kind = "copy";
             super::flipw::set_tag(super::flipw::SITE_HOME, 0);
+            // (Results of earlier GPU work moving into guest memory: guest memory is not the frame's start there.)
+            self.save_nocap = true;
             self.note_write(a, n);
+            self.save_nocap = false;
             super::flipw::set_tag(0, 0);
         }
     }
@@ -26972,6 +26990,16 @@ impl Exec {
             self.note_open_write(a, n);
         }
         self.pending.insert(a, n);
+        if super::replay::gpu_noting() {
+            // (A CP write whose contents before the save keeps is not a GPU write of the frame: the save undoes it itself.)
+            let how = if self.noting_cp {
+                super::replay::Before::Cp
+            } else {
+                self.save_w.insert(a, n);
+                if self.save_nocap { super::replay::Before::Mark } else { super::replay::Before::Capture }
+            };
+            super::replay::note_gpu_before(a, n, how);
+        }
         if !self.x3s_log.is_empty() {
             // (Core2 X3S: a later write of the batch over an immediate write ends it.)
             for r in self.x3s_log.iter_mut() {
@@ -27302,7 +27330,12 @@ impl Exec {
         }
         self.rd_kind = "cp_write";
         super::flipw::set_tag(super::flipw::SITE_CPW, 0);
+        // (A write whose contents before the saved frame keeps is undone by the save: not a GPU write there.)
+        self.noting_cp = super::replay::cp_kept(a, bytes);
+        self.save_nocap = true;
         self.note_write(a, bytes);
+        self.save_nocap = false;
+        self.noting_cp = false;
         super::flipw::set_tag(0, 0);
         // (Core2 X3S: on the committer's executor only, after its own note so that it stays live.)
         if bytes <= X3S_MAX_BYTES && x3s_on() && !self.rec2 && !self.deferred && super::core2::recording_ahead() && hist_is_committer() {
@@ -29461,7 +29494,7 @@ impl Exec {
             drop(note_gate);
             journal_note(&b.writes, &self.name);
             crate::hostcensus::gpu_wrote(seq, &b.writes);
-            super::replay::note_gpu_write(&b.writes);
+            super::replay::note_gpu_write(&b.save_w);
             if !super::resident::mirror_mode() {
                 super::resident::gpu_wrote(&b.writes);
             }
@@ -31495,6 +31528,10 @@ impl Exec {
                     self.cplan_log.push((super::core2::cplan::packet(), b, n));
                 }
                 self.pending.insert(b, n);
+                if super::replay::gpu_noting() {
+                    self.save_w.insert(b, n);
+                    super::replay::note_gpu_before(b, n, super::replay::Before::Capture);
+                }
                 if super::flipw::on() {
                     super::flipw::set_tag(super::flipw::SITE_REPEAT, Self::flipw_prog(addr));
                     super::flipw::wrote(b, n, super::flipw::qid(&self.name));
@@ -32317,7 +32354,12 @@ impl Exec {
                     }
                     self.rd_kind = "fill";
                     super::flipw::set_tag(super::flipw::SITE_FILL, 0);
+                    // (A fill is the CP's own write: undone by the save when its contents before are kept, as a label write.)
+                    self.noting_cp = super::replay::cp_kept(base, len);
+                    self.save_nocap = true;
                     self.note_write(base, len);
+                    self.save_nocap = false;
+                    self.noting_cp = false;
                     super::flipw::set_tag(0, 0);
                     if lazy_barriers() {
                         self.dispatched = true;
@@ -33074,6 +33116,10 @@ impl Exec {
                     self.note_open_write(b, n);
                 }
                 self.pending.insert(b, n);
+                if super::replay::gpu_noting() {
+                    self.save_w.insert(b, n);
+                    super::replay::note_gpu_before(b, n, super::replay::Before::Capture);
+                }
                 if super::flipw::on() {
                     super::flipw::set_tag(super::flipw::SITE_REPEAT, Self::flipw_prog(p.addr));
                     super::flipw::wrote(b, n, super::flipw::qid(&self.name));

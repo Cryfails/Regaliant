@@ -4997,12 +4997,13 @@ impl Cp {
                 self.fence_pending = false;
                 return Some(true);
             }
+            // (Noted before the exec records it: the saved frame keeps the write's contents before and does not take it as a GPU write.)
+            super::replay::note_cp_write(a, 4 * vals.len() as u64);
             if !e.gpu_cp_write(a, &vals, Some(label), true) {
                 return Some(false);
             }
             RC_LBL[0].fetch_add(1, Ordering::Relaxed);
             RC_LBL[1].fetch_add(1, Ordering::Relaxed);
-            super::replay::note_cp_write(a, 4 * vals.len() as u64);
             let queue = self.name.rsplit_once("-par").map_or(self.name.as_str(), |x| x.0).to_string();
             let mut g = LAST_WRITE.lock();
             let m = g.get_or_insert_with(Default::default);
@@ -5209,6 +5210,8 @@ impl Cp {
             return true;
         }
         let Some(e) = self.exec.as_mut() else { return false };
+        // (Noted before the exec records it, as above.)
+        super::replay::note_cp_write(a, 4 * gpu_vals.len() as u64);
         if !e.gpu_cp_write(a, &gpu_vals, label, false) {
             return false;
         }
@@ -5216,7 +5219,6 @@ impl Cp {
             RC_LBL[0].fetch_add(1, Ordering::Relaxed);
             RC_LBL[1].fetch_add(1, Ordering::Relaxed);
         }
-        super::replay::note_cp_write(a, 4 * gpu_vals.len() as u64);
         self.fence_pending = false;
         // (Its queue's write, as `gpu_cp_write` notes the main command
         // processor's.)

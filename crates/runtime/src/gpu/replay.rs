@@ -136,9 +136,15 @@ static SEEDING: AtomicBool = AtomicBool::new(false);
 static SEEDS: Mutex<Vec<(u32, super::native_frame::savefmt::RegSeed)>> = Mutex::new(Vec::new());
 /// The GPU's declared writes into guest memory are noted (`note_gpu_write`): while a saved frame is recorded.
 static GPU_NOTING: AtomicBool = AtomicBool::new(false);
+/// The CP writes `note_cp_write` kept the contents before of in this frame: (address, length).
+static KEPT: Mutex<Option<std::collections::HashSet<(u64, u64)>>> = Mutex::new(None);
 /// What GPU work declared it wrote into guest memory during the saved frame (the old core's batches, home
 /// write-backs and fe2's stores).
 static GPU_W: Mutex<super::ranges::Ranges> = Mutex::new(super::ranges::Ranges::new());
+/// What a saved frame keeps of the guest memory GPU work is about to write (`note_gpu_before`).
+static GPU_BEFORE: Mutex<GpuBefore> = Mutex::new(GpuBefore { copy: None, seen: super::ranges::Ranges::new(), cp: super::ranges::Ranges::new(), kept: Vec::new(), bytes: 0 });
+/// The most bytes a saved frame keeps this way (a range past it is not kept, and its block stays named).
+const GPU_BEFORE_MAX_BYTES: u64 = 1 << 30;
 /// What the CPU wrote while the saved frame was recorded (`cpu_take`), and the bytes and ns of the takes (the save's log line).
 struct CpuAcc {
     takes: super::native_frame::save::CpuTakes,
@@ -178,13 +184,153 @@ pub fn note_gpu_write(writes: &super::ranges::Ranges) {
     GPU_W.lock().extend(writes);
 }
 
-/// The same for one range (home write-backs, fe2's stores).
+/// Whether a saved frame is recorded (the batches' writes are noted).
+#[inline]
+pub fn gpu_noting() -> bool {
+    GPU_NOTING.load(Ordering::Relaxed)
+}
+
+/// Whether the CP write of `len` bytes at `a` has its contents before kept for this frame (`note_cp_write`): the save
+/// undoes it, so it is not a GPU write for the save. Only while a frame is saved.
+pub fn cp_kept(a: u64, len: u64) -> bool {
+    GPU_NOTING.load(Ordering::Relaxed) && KEPT.lock().as_ref().is_some_and(|k| k.contains(&(a, len)))
+}
+
+/// The same for one range (home write-backs, fe2's stores): results of GPU work reach guest memory there, so guest memory is
+/// not the frame's start over it from here on (the range is marked: a later write over it keeps nothing).
 #[inline]
 pub fn note_gpu_write_range(a: u64, n: u64) {
     if !GPU_NOTING.load(Ordering::Relaxed) {
         return;
     }
     GPU_W.lock().insert(a, n);
+    note_gpu_before(a, n, Before::Mark);
+}
+
+/// The memory GPU work wrote in a saved frame and what the tool keeps of it.
+struct GpuBefore {
+    /// The hold's copy of the frame's start: its blocks need nothing kept.
+    copy: Option<Arc<super::native_frame::save::StartCopy>>,
+    /// Every range a write was noted over, kept or not: a byte is looked at once, at the first note.
+    seen: super::ranges::Ranges,
+    /// The parts of those ranges whose first note was a CP write the save keeps the contents before of (`Before::Cp`): the
+    /// frame's start is known there from the CP's own list, whatever GPU work wrote over them later.
+    cp: super::ranges::Ranges,
+    /// The guest bytes at that first note, for the parts of those ranges outside the copy.
+    kept: Vec<(u64, Vec<u8>)>,
+    bytes: u64,
+}
+
+/// What a write noted over guest memory is, for `note_gpu_before`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Before {
+    /// GPU work will write the range through a binding: guest memory is the frame's start there until a write-back, so its
+    /// bytes are kept (outside the copy).
+    Capture,
+    /// A write after which guest memory is not the frame's start (a write-back of results into guest memory, a CP write the
+    /// save cannot undo): the range is only marked, nothing is kept.
+    Mark,
+    /// A CP write whose contents before the save keeps (`note_cp_write`): the save undoes it with that list.
+    Cp,
+}
+
+/// A saved frame begins: nothing kept yet, `copy` is the hold's copy.
+pub(super) fn gpu_before_begin(copy: Option<Arc<super::native_frame::save::StartCopy>>) {
+    *GPU_BEFORE.lock() = GpuBefore { copy, seen: super::ranges::Ranges::new(), cp: super::ranges::Ranges::new(), kept: Vec::new(), bytes: 0 };
+}
+
+/// What was kept for the frame that ended (the next frame starts empty): the guest bytes at the first GPU write over them,
+/// and the merged ranges the CP's own list gives the start of.
+pub(super) fn gpu_before_take() -> (Vec<(u64, Vec<u8>)>, Vec<(u64, u64)>) {
+    let mut g = GPU_BEFORE.lock();
+    g.seen.clear();
+    g.copy = None;
+    g.bytes = 0;
+    let cp = std::mem::replace(&mut g.cp, super::ranges::Ranges::new());
+    (std::mem::take(&mut g.kept), cp.iter().map(|(a, n)| (a, a + n)).collect())
+}
+
+/// A write is about to be noted over `n` bytes at `a` (declared by the batch that records it: the guest bytes are still the
+/// frame's start there, since the GPU's results reach guest memory only in a later write-back, and every note is made
+/// before the batch runs). While a saved frame is recorded, the parts of the range no earlier note looked at are looked at
+/// once: with `Before::Capture` those outside the hold's copy are copied from guest memory (`FrameInput::gpu_before`: the
+/// save undoes the write with them); with `Before::Cp` they are the CP list's (`FrameInput::cp_known`); with
+/// `Before::Mark` they are only marked. A part that is not kept (a home holds GPU results guest memory lacks, the memory is
+/// unreadable, the cap) stays unnamed here: the save then names its block. One lock, held across the copy so that no later
+/// note's batch can write a byte before it is read; one memcpy of the bytes outside the copy per first write; a flag test
+/// with no save.
+#[inline]
+pub fn note_gpu_before(a: u64, n: u64, how: Before) {
+    if !GPU_NOTING.load(Ordering::Relaxed) || n == 0 {
+        return;
+    }
+    let mut g = GPU_BEFORE.lock();
+    let end = a.saturating_add(n);
+    let mut gaps: Vec<(u64, u64)> = Vec::new();
+    let mut at = a;
+    for (s, len) in g.seen.intersect(a, n) {
+        if s > at {
+            gaps.push((at, s));
+        }
+        at = s + len;
+    }
+    if at < end {
+        gaps.push((at, end));
+    }
+    g.seen.insert(a, n);
+    match how {
+        Before::Mark => {}
+        Before::Cp => {
+            for (lo, hi) in gaps {
+                g.cp.insert(lo, hi - lo);
+            }
+        }
+        Before::Capture => {
+            for (lo, hi) in gaps {
+                for (s, e) in outside_copy(g.copy.as_deref(), lo, hi) {
+                    let len = e - s;
+                    // (Results of earlier GPU work a home holds and guest memory does not: guest memory is not the frame's
+                    // start there.)
+                    if g.bytes + len > GPU_BEFORE_MAX_BYTES || !super::cp::guest_readable(s, len) || !super::homes::stale_parts(s, len, false).is_empty() {
+                        continue;
+                    }
+                    let bytes = read(s, len as usize);
+                    g.bytes += len;
+                    g.kept.push((s, bytes));
+                }
+            }
+        }
+    }
+}
+
+/// The parts of [lo, hi) outside the hold's copy, as merged ranges: a block the copy holds covers [block, block + its length).
+fn outside_copy(copy: Option<&super::native_frame::save::StartCopy>, lo: u64, hi: u64) -> Vec<(u64, u64)> {
+    use super::native_frame::savefmt::BLOCK;
+    let mut outside: Vec<(u64, u64)> = Vec::new();
+    let mut x = lo;
+    while x < hi {
+        let key = x & !(BLOCK - 1);
+        let next = (key + BLOCK).min(hi);
+        let held = copy.and_then(|c| c.blocks.get(&key)).map_or(key, |b| key + b.len() as u64);
+        let from = x.max(held.min(next));
+        if from < next {
+            match outside.last_mut() {
+                Some(l) if l.1 == from => l.1 = next,
+                _ => outside.push((from, next)),
+            }
+        }
+        x = next;
+    }
+    outside
+}
+
+/// (Tests.) Whether the frame's GPU writes are noted; turning it off drops the writes noted.
+#[cfg(test)]
+pub(super) fn set_gpu_noting(on: bool) {
+    GPU_NOTING.store(on, Ordering::SeqCst);
+    if !on {
+        GPU_W.lock().clear();
+    }
 }
 
 #[cfg(test)]
@@ -381,6 +527,10 @@ pub fn note_cp_write(a: u64, len: u64) {
         return;
     }
     list.push((a, read(a, len as usize)));
+    drop(g);
+    if GPU_NOTING.load(Ordering::Relaxed) {
+        KEPT.lock().get_or_insert_with(Default::default).insert((a, len));
+    }
 }
 
 /// A wait at packet `at` on `label` about to block in an iteration: passes
@@ -611,6 +761,7 @@ fn record() -> bool {
             let mut g = BEFORE.lock();
             g.0.clear();
             g.1 = None;
+            *KEPT.lock() = None;
         }
         UNRESTORED.store(0, Ordering::Relaxed);
         ST.lock().frame.clear();
@@ -858,6 +1009,7 @@ pub fn start_save(dir: Option<std::path::PathBuf>, frames: u32, screen: String) 
             SEEDING.store(false, Ordering::SeqCst);
             GPU_NOTING.store(false, Ordering::SeqCst);
             GPU_W.lock().clear();
+            gpu_before_begin(None);
             // (The pages the tool's takes reset stay owed to the other callers: `mem` keeps that debt.)
             crate::mem::save_ww_arm(false);
             ST.lock().taking = false;
@@ -892,7 +1044,7 @@ fn take_seed() -> Option<Vec<(u32, super::native_frame::savefmt::RegSeed)>> {
 /// blocks' bytes.
 struct FrameStart {
     regs: Vec<(u32, super::native_frame::savefmt::RegSeed)>,
-    copy: super::native_frame::save::StartCopy,
+    copy: Arc<super::native_frame::save::StartCopy>,
     /// The GPU images read back at this hold (the first saved frame of a save only).
     gimg: GimgRead,
     /// The registered resources at this hold (the first saved frame of a save only).
@@ -990,12 +1142,14 @@ fn record_save_frame(first: bool, shot: Option<&std::path::Path>, cand: &std::co
             let mut g = BEFORE.lock();
             g.0.clear();
             g.1 = None;
+            *KEPT.lock() = None;
         }
         UNRESTORED.store(0, Ordering::Relaxed);
         BIG_WRITES.lock().clear();
         FETCHED.lock().clear();
         REFETCHED_CHANGED.lock().clear();
         GPU_W.lock().clear();
+        gpu_before_begin(None);
         *CPU_V.lock() = CpuAcc::new();
         {
             let mut g = ST.lock();
@@ -1023,7 +1177,7 @@ fn record_save_frame(first: bool, shot: Option<&std::path::Path>, cand: &std::co
         // The frame's start, exact here: the queues are idle and the title is held.
         let start = take_seed().map(|regs| {
             let live = save::LiveMem;
-            let copy = save::copy_blocks(cand, &live, SNAPSHOT_MAX_BYTES, &|a, n| !super::homes::stale_parts(a, n, false).is_empty());
+            let copy = Arc::new(save::copy_blocks(cand, &live, SNAPSHOT_MAX_BYTES, &|a, n| !super::homes::stale_parts(a, n, false).is_empty()));
             // (Beside the blocks: the queues are idle and the title is held, so the images hold the frame's start.)
             let gimg = gpu_tex.map(read_gpu_images).unwrap_or_default();
             let resources = if gpu_tex.is_some() { crate::hle::libs::agcdriver::resources_snapshot() } else { Vec::new() };
@@ -1039,6 +1193,7 @@ fn record_save_frame(first: bool, shot: Option<&std::path::Path>, cand: &std::co
         if let Some(p) = shot {
             *crate::hle::libs::videoout::SHOT_PATH.lock() = Some(p.to_path_buf());
         }
+        gpu_before_begin(Some(start.copy.clone()));
         GPU_NOTING.store(true, Ordering::SeqCst);
         let late = {
             let mut g = ST.lock();
@@ -1158,13 +1313,14 @@ fn drive_save(mut target: Option<(std::path::PathBuf, super::native_frame::savef
         let unrestored = std::mem::take(&mut *BIG_WRITES.lock());
         let refetched_changed = std::mem::take(&mut *REFETCHED_CHANGED.lock());
         let gpu_writes: Vec<(u64, u64)> = std::mem::take(&mut *GPU_W.lock()).iter().collect();
+        let (gpu_before, cp_known) = gpu_before_take();
         let (cpu, cpu_mib, cpu_take_ms) = {
             let mut g = CPU_V.lock();
             (std::mem::take(&mut g.takes), g.bytes as f64 / (1 << 20) as f64, g.ns as f64 / 1e6)
         };
         let cpu_note = format!("{} page runs ({:.1} MiB) kept over {} takes, {} pages tail, {:.1} ms in takes", cpu.dirty.len(), cpu_mib, subs.len() + 1, cpu.tail.len(), cpu_take_ms);
         let (gimg, resources) = (start.gimg, start.resources);
-        let input = save::FrameInput { subs, fetched, before, unrestored, refetched_changed, regs: start.regs, start_copy: Some(Arc::new(start.copy)), gpu_writes, cpu: Some(Arc::new(cpu)) };
+        let input = save::FrameInput { subs, fetched, before, unrestored, refetched_changed, regs: start.regs, start_copy: Some(start.copy), gpu_writes, gpu_before, cp_known, cpu: Some(Arc::new(cpu)) };
         let t0 = Instant::now();
         let mut a = save::analyse(&input, Arc::new(save::LiveMem), save::live_gpu_image(), save::live_display());
         let took = t0.elapsed();

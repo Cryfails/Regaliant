@@ -261,7 +261,7 @@ impl DrawLane {
             let (Some(io), Ok(items)) = (io, items) else { continue };
             for item in items {
                 match *item {
-                    Item::Buffer { res, .. } => match io.buffer(res) {
+                    Item::Buffer { res, .. } | Item::Address { res } => match io.buffer(res) {
                         Err(n) => out.push(Reason::own(n)),
                         Ok((r, ..)) if r.len == 0 => out.push(Reason::own(refusal::BUFFER_EMPTY)),
                         Ok((r, ..)) => {

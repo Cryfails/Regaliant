@@ -721,9 +721,21 @@ pub fn note_want(code_hash: u64, wave64: bool) {
     WANTS.lock().insert((code_hash, wave64));
 }
 
-/// The want rows of the process so far, one `<hash:016x> <wave64 0|1>` row each, in order.
+/// The pairs of stages a draw whose descriptors a shader wrote needed a stored pair of and the store held none: (vertex code hash,
+/// pixel code hash, the form of the vertex stage (its start-instance slot), whether the pair had to read its buffers by address).
+static GFX_WANTS: Mutex<BTreeSet<(u64, Option<u64>, Option<u8>, bool)>> = Mutex::new(BTreeSet::new());
+
+/// A draw wanted the stored pair of (`vertex`, `pixel`) in the vertex form `slot`, in the dyn_buffers form when `addressed`.
+pub fn note_gfx_want(vertex: u64, pixel: Option<u64>, slot: Option<u8>, addressed: bool) {
+    GFX_WANTS.lock().insert((vertex, pixel, slot, addressed));
+}
+
+/// The want rows of the process so far: one `<hash:016x> <wave64 0|1>` row for each compute program, then one
+/// `g <vertex:016x> <pixel:016x|-> <slot|-> <address 0|1>` row for each graphics pair, in order.
 pub fn want_rows() -> String {
-    WANTS.lock().iter().map(|(h, w)| format!("{h:016x} {}\n", u8::from(*w))).collect()
+    let compute: String = WANTS.lock().iter().map(|(h, w)| format!("{h:016x} {}\n", u8::from(*w))).collect();
+    let graphics: String = GFX_WANTS.lock().iter().map(|(v, p, slot, a)| format!("g {v:016x} {} {} {}\n", p.map_or("-".to_string(), |p| format!("{p:016x}")), slot.map_or("-".to_string(), |s| s.to_string()), u8::from(*a))).collect();
+    compute + &graphics
 }
 
 /// What the CPU's own books held at one resolve (a command that records jobs in a replay): the strict check after the fence
@@ -835,6 +847,15 @@ mod tests {
         assert_eq!(find_run(&r, 0x3000, 4), None, "a gap");
         assert_eq!(find_run(&r, 0x0ff0, 4), None, "before the first run");
         assert_eq!(find_run(&r, u64::MAX - 2, 8), None, "wraps");
+    }
+
+    #[test]
+    fn a_graphics_pair_without_a_stored_variant_is_a_want_row_naming_its_form() {
+        note_gfx_want(0xAB, Some(0xCD), None, true);
+        note_gfx_want(0xAB, None, Some(3), false);
+        let rows = want_rows();
+        assert!(rows.lines().any(|l| l == "g 00000000000000ab 00000000000000cd - 1"), "{rows}");
+        assert!(rows.lines().any(|l| l == "g 00000000000000ab - 3 0"), "{rows}");
     }
 
     #[test]

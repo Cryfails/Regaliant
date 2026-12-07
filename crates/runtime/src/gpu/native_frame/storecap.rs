@@ -30,7 +30,8 @@ use super::reader::{CommandCtx, CommandHook, Reader};
 use super::trace;
 use crate::gpu::native_pass::direct::capture as a7_capture;
 use crate::gpu::native_pass::direct::store::compute::{ComputeCapture, ComputeRegs, ComputeShape, resource_specs};
-use crate::gpu::native_pass::direct::store::fromsave::{Made, SavedCompute, SavedInput, Stage};
+use crate::gpu::native_pass::direct::store::fromsave::{Made, SavedCompute, SavedInput, Stage, StageView};
+use rdna::analysis::ResKind;
 use crate::gpu::shaders::{self, Prepared, RegRead};
 use crate::hle::libs::agc_cmd::op;
 use parking_lot::Mutex;
@@ -85,6 +86,51 @@ struct State {
     headers: Headers,
     compute: SavedCompute,
     dispatches: Vec<DispatchRow>,
+    /// The dyn_buffers form of each draw's pair (its stages' buffers read by device address): the draw (queue, index, packet
+    /// address) and the record id the form made, or why it made none. A draw whose stages have no buffer has no row.
+    variants: Vec<(String, u64, u64, Result<u64, String>)>,
+}
+
+/// A stage translated again with its buffers and global bases read by device address (`Spec::addresses`): the form a draw takes
+/// when a descriptor a shader of the frame wrote is a buffer's V# (the CPU cannot read it, so the program cannot be given a
+/// descriptor of it; `resolve.rs`). Only the spec's `addresses` differs from the stage's own, so the record is the stage's
+/// with the translation of that form.
+struct AddressForm<'a> {
+    base: &'a Prepared,
+    tr: crate::gpu::shaders::Translated,
+}
+
+impl StageView for AddressForm<'_> {
+    fn insts(&self) -> &[rdna::Inst] {
+        &self.base.insts
+    }
+    fn code_hash(&self) -> u64 {
+        self.base.code_hash
+    }
+    fn spec(&self) -> &rdna::translate::Spec {
+        &self.tr.spec
+    }
+    fn output(&self) -> &rdna::translate::Output {
+        &self.tr.out
+    }
+    fn plan(&self) -> &rdna::analysis::Plan {
+        &self.tr.plan
+    }
+    fn translation_key(&self) -> u64 {
+        self.tr.key
+    }
+}
+
+/// The stage in the address form, or None when it has no buffer or global base (its translation does not depend on the form).
+fn address_form(p: &Prepared) -> Result<Option<AddressForm<'_>>, String> {
+    if !p.tr.plan.resources.iter().any(|r| matches!(r.kind, ResKind::Buffer | ResKind::Global)) {
+        return Ok(None);
+    }
+    let words = a7_capture::code_words(&p.insts, p.code_hash).ok_or("code_words_unread")?;
+    let mut spec = p.tr.spec.clone();
+    spec.addresses = true;
+    let tr = shaders::translate_code_unkept(&words, p.code_hash, spec)?;
+    Ok(Some(AddressForm { base: p, tr }))
 }
 
 impl State {
@@ -243,7 +289,28 @@ impl State {
             let vs_stage = Stage { prepared: &vs, header: eh.map(|(h, _)| h) };
             let ps_stage = ps_prepared.as_ref().map(|prepared| Stage { prepared, header: ph.map(|(h, _)| h) });
             let ctx = |index: u32| c.regs.ctx.get(index as usize).copied().unwrap_or(0);
-            self.input.add(c.at, prim, vs_stage, ps_stage, &ctx, slot).map_err(str::to_string)
+            let made = self.input.add(c.at, prim, vs_stage, ps_stage, &ctx, slot).map_err(str::to_string)?;
+            // The same pair with the buffers of every stage that has one read by device address: the form a draw whose V#
+            // a shader of the frame wrote can use (`stagedecode::stages`). Made for every pair with a buffer, as the compute
+            // shapes' dyn_buffers form is; a stage with none keeps its own translation.
+            let variant = (|| -> Result<Option<u64>, String> {
+                let vf = address_form(&vs)?;
+                let pf = ps_prepared.as_ref().map(address_form).transpose()?.flatten();
+                if vf.is_none() && pf.is_none() {
+                    return Ok(None);
+                }
+                let vv: &dyn StageView = match &vf { Some(f) => f, None => &vs };
+                let pv: Option<&dyn StageView> = match (&pf, &ps_prepared) { (Some(f), _) => Some(f), (None, Some(p)) => Some(p), (None, None) => None };
+                let vst = Stage { prepared: vv, header: eh.map(|(h, _)| h) };
+                let pst = pv.map(|prepared| Stage { prepared, header: ph.map(|(h, _)| h) });
+                self.input.add_address_form(c.at, prim, vst, pst, &ctx, slot).map(|m| Some(m.id)).map_err(str::to_string)
+            })();
+            match variant {
+                Ok(Some(id)) => self.variants.push((queue.to_string(), index, c.at, Ok(id))),
+                Ok(None) => {}
+                Err(why) => self.variants.push((queue.to_string(), index, c.at, Err(why))),
+            }
+            Ok(made)
         })();
         self.rows.push(Row { queue: queue.to_string(), index, at: c.at, es, ps, es_header, ps_header, prim, slot, outcome });
     }
@@ -463,6 +530,12 @@ pub fn run(save: &Arc<Save>, host: &Arc<FileHost>, frame: usize, dir: &Path) -> 
     }
     let refused = state.rows.iter().filter(|r| r.outcome.is_err()).count();
     let _ = writeln!(text, "draws {} recorded {} refused {refused} pairs {}", state.rows.len(), state.rows.len() - refused, pairs.len());
+    for (queue, index, at, outcome) in &state.variants {
+        match outcome {
+            Ok(id) => { let _ = writeln!(text, "address_form {queue}#{index} at {at:#x} pair {id:016x}"); }
+            Err(why) => { let _ = writeln!(text, "address_form {queue}#{index} at {at:#x} refused {why}"); }
+        }
+    }
     for (id, (m, draws, es, ps)) in &pairs {
         let _ = writeln!(text, "pair {id:016x} draws {} es {es:#x} (code {:016x}, header {}) ps {} (code {}, header {}) push {} slot {} mode vs={} ps={} canonical {} controls_from_registers {} spec_differs {} built_id {}",
             draws.len(), m.vs_code_hash, if m.vs_header { "read" } else { "absent" },

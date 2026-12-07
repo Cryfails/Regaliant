@@ -97,7 +97,11 @@ fn program_of(e: GraphicsEntry) -> Result<GraphicsProgram, &'static str> {
     } else {
         Vec::new()
     };
-    Ok(GraphicsProgram { vertex: o.shaders.vertex, pixel, set_layout: o.set_layout, pipeline_layout: o.pipeline_layout, bindings, bindless: o.bindless, bindless_slots, buffer_slots, #[cfg(feature = "loop-watchdog")] watchdogs, storage_images, ps_early_tests: e.ps_early_tests, mrt: e.mrt })
+    let addressed = [(GfxStage::Vertex, &e.vertex), (GfxStage::Pixel, &e.pixel)]
+        .into_iter()
+        .flat_map(|(stage, list)| list.iter().filter(|b| b.kind == BindingClass::Address).map(move |b| (stage, b.res)))
+        .collect();
+    Ok(GraphicsProgram { vertex: o.shaders.vertex, pixel, set_layout: o.set_layout, pipeline_layout: o.pipeline_layout, bindings, bindless: o.bindless, bindless_slots, buffer_slots, addressed, #[cfg(feature = "loop-watchdog")] watchdogs, storage_images, ps_early_tests: e.ps_early_tests, mrt: e.mrt })
 }
 
 /// The file `storecap` writes next to the capture input's manifest: one `<packet address> <refusal name>` row for each

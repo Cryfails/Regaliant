@@ -118,7 +118,7 @@ impl Stages for FakeStages {
     }
     fn prepare(&mut self, _regs: &Regs, _mem: &StageMem<'_>) -> Result<StagePair, &'static str> {
         match self.0.borrow().clone().expect("a stage script") {
-            Ok((vertex, pixel)) => Ok(StagePair { vertex, pixel, instance: self.1.get(), header: None, key: None, key_indirect: None }),
+            Ok((vertex, pixel)) => Ok(StagePair { vertex, pixel, instance: self.1.get(), header: None, key: None, key_indirect: None, deferred: None }),
             Err(e) => Err(e),
         }
     }
@@ -305,6 +305,7 @@ fn program(bindings: Vec<(GfxStage, CsBinding)>, pixel: bool) -> Arc<GraphicsPro
         bindless: false,
         bindless_slots: Vec::new(),
         buffer_slots: Vec::new(),
+        addressed: Vec::new(),
         #[cfg(feature = "loop-watchdog")]
         watchdogs: Vec::new(),
         storage_images: Vec::new(),
@@ -486,6 +487,7 @@ fn io(code_hash: u64, bindings: Vec<tr::Binding>, resources: Vec<Resolved>) -> S
         unchecked_res: 0,
         mrt_mask: 1,
         address_mode: false,
+        addressing: Default::default(),
         batched: false,
         sample_uses: Vec::new(),
         image_uses: Vec::new(),

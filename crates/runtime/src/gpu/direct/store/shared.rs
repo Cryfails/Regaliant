@@ -448,6 +448,11 @@ pub(super) fn note_record_conflict(root: &SharedRoot, k: u64, field: &str) -> Re
 
 // ---------------------------------------------------------------- the save's key list
 
+/// The name of the key list of the store's dyn_buffers pairs (the pairs whose stages read their buffers by device address,
+/// `Spec::addresses`): every build adds the keys of its input's such pairs, and every save's load reads the list, so a draw whose V# a
+/// shader of the frame wrote finds the pair another save's capture made (`savedstore::open_shared`).
+pub(crate) const GPU_VARIANTS: &str = "gpu-variants";
+
 /// `<root>/saves/<name>.keys`; the name is one plain file name.
 pub(crate) fn keys_path(root: &Path, name: &str) -> Result<PathBuf, String> {
     if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')) || name.starts_with('.') {

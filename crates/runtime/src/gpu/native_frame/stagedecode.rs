@@ -124,6 +124,11 @@ fn closed_prefix(insts: &[rdna::Inst]) -> bool {
     })
 }
 
+/// Whether a stage has a buffer or a global base: the resources the dyn_buffers form reads by device address.
+fn addressable(plan: &Plan) -> bool {
+    plan.resources.iter().any(|r| matches!(r.kind, ResKind::Buffer | ResKind::Global))
+}
+
 /// The binding number the pixel stage's bindings start at (the translator's contract: the stages share one set).
 const PS_BINDING_BASE: u32 = 32;
 
@@ -863,38 +868,47 @@ impl NativeStages {
 
     /// The stage's translation and SGPR data block, with the specs (`gpu_specs`, by plan resource) of the images a shader of
     /// the frame wrote the descriptors of.
-    fn stage_post(&mut self, pre: Pre, gpu_specs: &[(usize, ResSpec)]) -> Result<NativeStage, Refuse> {
+    fn stage_post(&mut self, pre: Pre, gpu_specs: &[(usize, ResSpec)], addressed: bool) -> Result<NativeStage, Refuse> {
         let Pre { code, planned, mut spec, facts } = pre;
         for &(res, s) in gpu_specs {
             spec.resources[res] = s;
         }
+        // The dyn_buffers form: a stage with a buffer or a global base reads them by device address (the draw whose V# a
+        // shader of the frame wrote has no descriptor to give the program), a stage with none is the same in both forms.
+        spec.addresses = addressed && addressable(&planned.plan);
         let tr = self.translation(&code, &planned.plan, spec)?;
         let SgprBlock { words: sgpr_data, loads } = facts.sgpr.clone()?;
         Ok(NativeStage { code, tr, resources: facts.resources.clone(), reads: facts.reads.clone(), sgpr_data, loads, gpu: facts.gpu.clone() })
     }
 
-    /// The draw's two stages in one vertex form (`slot`: an indirect draw's start-instance slot). The specs of images a shader of
-    /// the frame wrote the descriptors of are the stored pair's: of the pairs of these two programs and this form, the one whose
-    /// specs of every other resource are the draw's (`seam::GfxVariant`). None: `desc_gpu_variant_missing`; two that differ in
-    /// what they give those images: `desc_gpu_variant_ambiguous`. A pair that differs in anything else is no pair of the key.
+    /// The draw's two stages in one vertex form (`slot`: an indirect draw's start-instance slot). The specs of the images and buffers a
+    /// shader of the frame wrote the descriptors of are the stored pair's: of the pairs of these two programs and this form, the one
+    /// whose specs of every other resource are the draw's (`seam::GfxVariant`). A draw with a buffer a shader wrote the V# of takes
+    /// a pair in the dyn_buffers form (`Spec::addresses`: the stages read their buffers by device address), any other draw one in
+    /// the plain form. None: `desc_gpu_variant_missing`; two that differ in what they give those resources:
+    /// `desc_gpu_variant_ambiguous`. A pair that differs in anything else is no pair of the key.
     /// `forms`: the vertex forms the stored pair may be in (the plain draw's stage is also the indirect one's: a pair of the
     /// base-instance form gives the same specs).
     fn stages(&mut self, regs: &Regs, mem: &StageMem<'_>, vs_addr: u64, ps_addr: u64, slot: Option<u8>, forms: &[Option<u8>]) -> Result<(NativeStage, Option<NativeStage>), Refuse> {
         let vs = self.stage_pre(StageKind::Vertex, regs, mem, vs_addr, slot.map(u16::from))?;
         let ps = if ps_addr != 0 { Some(self.stage_pre(StageKind::Fragment, regs, mem, ps_addr, None)?) } else { None };
-        let wild = |p: &Pre| -> Vec<usize> { p.facts.gpu.iter().filter(|g| g.kind == Kind::Image).map(|g| g.res).collect() };
-        let (vw, pw) = (wild(&vs), ps.as_ref().map(wild).unwrap_or_default());
+        let wild = |p: &Pre, kind: Kind| -> Vec<usize> { p.facts.gpu.iter().filter(|g| g.kind == kind).map(|g| g.res).collect() };
+        let (vwi, pwi) = (wild(&vs, Kind::Image), ps.as_ref().map(|p| wild(p, Kind::Image)).unwrap_or_default());
+        let (vwb, pwb) = (wild(&vs, Kind::Buffer), ps.as_ref().map(|p| wild(p, Kind::Buffer)).unwrap_or_default());
+        let addressed = !vwb.is_empty() || !pwb.is_empty();
         let (mut vgpu, mut pgpu): (Vec<(usize, ResSpec)>, Vec<(usize, ResSpec)>) = (Vec::new(), Vec::new());
-        if !vw.is_empty() || !pw.is_empty() {
+        if !vwi.is_empty() || !pwi.is_empty() || addressed {
             let store = mem.shaders.ok_or(failed(super::resolve::refusal::VARIANT_MISSING))?;
+            let (vw, pw): (Vec<usize>, Vec<usize>) = ([&vwi[..], &vwb[..]].concat(), [&pwi[..], &pwb[..]].concat());
             let same = |spec: &[ResSpec], cand: &[ResSpec], wild: &[usize]| cand.len() == spec.len() && (0..spec.len()).all(|i| wild.contains(&i) || cand[i] == spec[i]);
-            let image = |s: &ResSpec| matches!(s, ResSpec::Image { .. });
+            // A resource the device resolves has the kind of spec its plan resource has in the stored pair.
+            let kinds = |cand: &[ResSpec], images: &[usize], buffers: &[usize]| images.iter().all(|&i| matches!(cand[i], ResSpec::Image { .. })) && buffers.iter().all(|&i| matches!(cand[i], ResSpec::Buffer { .. }));
             let mut found: Vec<(Vec<(usize, ResSpec)>, Vec<(usize, ResSpec)>)> = Vec::new();
-            let cands: Vec<_> = forms.iter().flat_map(|&f| store.graphics_variants(vs.code.hash, ps.as_ref().map(|p| p.code.hash), f)).collect();
+            let cands: Vec<_> = forms.iter().flat_map(|&f| store.graphics_variants(vs.code.hash, ps.as_ref().map(|p| p.code.hash), f)).filter(|v| v.addresses == addressed).collect();
             for v in cands {
-                let ok_v = same(&vs.spec.resources, &v.vertex, &vw) && vw.iter().all(|&i| image(&v.vertex[i]));
+                let ok_v = same(&vs.spec.resources, &v.vertex, &vw) && kinds(&v.vertex, &vwi, &vwb);
                 let ok_p = match (&ps, &v.pixel) {
-                    (Some(p), Some(c)) => same(&p.spec.resources, c, &pw) && pw.iter().all(|&i| image(&c[i])),
+                    (Some(p), Some(c)) => same(&p.spec.resources, c, &pw) && kinds(c, &pwi, &pwb),
                     (None, None) => true,
                     _ => false,
                 };
@@ -906,14 +920,18 @@ impl NativeStages {
                 }
             }
             match found.len() {
-                0 => return Err(failed(super::resolve::refusal::VARIANT_MISSING)),
+                0 => {
+                    // The store builder's row: this pair, in this form (`resolve::want_rows`).
+                    super::resolve::note_gfx_want(vs.code.hash, ps.as_ref().map(|p| p.code.hash), slot, addressed);
+                    return Err(failed(super::resolve::refusal::VARIANT_MISSING));
+                }
                 1 => (vgpu, pgpu) = found.remove(0),
                 _ => return Err(failed(super::resolve::refusal::VARIANT_AMBIGUOUS)),
             }
         }
-        let vs = self.stage_post(vs, &vgpu)?;
+        let vs = self.stage_post(vs, &vgpu, addressed)?;
         let ps = match ps {
-            Some(p) => Some(self.stage_post(p, &pgpu)?),
+            Some(p) => Some(self.stage_post(p, &pgpu, addressed)?),
             None => None,
         };
         Ok((vs, ps))
@@ -999,8 +1017,13 @@ impl NativeStages {
                         resources.push(Resolved::Sampler([0; 4]));
                         gpu.push(GpuRes { res: i, kind: Kind::Sampler, words });
                     }
-                    // A buffer a shader wrote the V# of is read by its device address: a store form the draw does not have.
-                    ResKind::Buffer => return Err(failed(super::resolve::refusal::NOT_ADDRESSED)),
+                    // A buffer a shader wrote the V# of is read by its device address (the dyn_buffers form of the pair): the
+                    // device resolves it before the draw, and its spec is the stored pair's (`stages`).
+                    ResKind::Buffer => {
+                        specs.push(ResSpec::Buffer { format: 0, dst_sel: 0 });
+                        resources.push(Resolved::Buffer(Vsharp::decode(&[0; 4])));
+                        gpu.push(GpuRes { res: i, kind: Kind::Buffer, words });
+                    }
                     // The entries of an image table are found by the CPU reading the table: not through words it cannot read.
                     ResKind::ImageTable => return Err(failed(super::resolve::refusal::REFUSED)),
                     ResKind::Global => unreachable!("refused above"),
@@ -1180,7 +1203,24 @@ impl NativeStages {
             Instance::Slot(slot) => &[None, Some(slot)],
             Instance::NoSlot | Instance::Unread => &[None],
         };
-        let (vs, ps) = self.stages(regs, mem, vs_addr, ps_addr, None, forms).map_err(|r| fail(self, r))?;
+        let (vs, ps) = match self.stages(regs, mem, vs_addr, ps_addr, None, forms) {
+            Ok(stages) => stages,
+            // The store has no translation for the resources a shader of the frame wrote the descriptors of: what the draw writes
+            // still decides whether it needs one (`StagePair::deferred`).
+            Err(r) if r.detail == super::resolve::refusal::VARIANT_MISSING || r.detail == super::resolve::refusal::VARIANT_AMBIGUOUS => {
+                let marks = self.device.marks;
+                let vs_pre = self.stage_pre(StageKind::Vertex, regs, mem, vs_addr, None).map_err(|r| fail(self, r))?;
+                let ps_pre = if ps_addr != 0 { Some(self.stage_pre(StageKind::Fragment, regs, mem, ps_addr, None).map_err(|r| fail(self, r))?) } else { None };
+                self.last_error = Some(r.detail);
+                let pair = StagePair {
+                    vertex: StageIo::of_plan(vs_pre.code.hash, &vs_pre.planned.plan, marks),
+                    pixel: ps_pre.as_ref().map(|p| StageIo::of_plan(p.code.hash, &p.planned.plan, marks)),
+                    instance, header: vs_header.map(|h| h.0), key: None, key_indirect: None, deferred: Some(r.detail),
+                };
+                return Ok((pair, None, None));
+            }
+            Err(r) => return Err(fail(self, r)),
+        };
         self.book.note_code(vs_addr, vs.code.hash)?;
         if let Some(p) = &ps {
             self.book.note_code(ps_addr, p.code.hash)?;
@@ -1203,7 +1243,7 @@ impl NativeStages {
         } else {
             (None, None)
         };
-        let pair = StagePair { vertex: vs.io(), pixel: ps.as_ref().map(NativeStage::io), instance, header: vs_header.map(|h| h.0), key, key_indirect };
+        let pair = StagePair { vertex: vs.io(), pixel: ps.as_ref().map(NativeStage::io), instance, header: vs_header.map(|h| h.0), key, key_indirect, deferred: None };
         Ok((pair, Some(vs), ps))
     }
 }

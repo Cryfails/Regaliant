@@ -917,6 +917,9 @@ pub struct GraphicsProgram {
     /// A bindless program's buffer resources: (stage, resource, push set binding). Its translation numbers the push set
     /// without the images and samplers the table holds, so the bindings of the stage preparation do not apply.
     pub buffer_slots: Vec<(GfxStage, u32, u32)>,
+    /// The buffers and global bases the stored translation reads by device address (`Spec::addresses`, the dyn_buffers form):
+    /// (stage, plan resource index). They have no descriptor; the draw writes each one's address into the stage's SGPR data.
+    pub addressed: Vec<(GfxStage, u32)>,
     /// The descriptor binding of each stage's loop-watchdog scratch buffer (a stage with a loop has one: a PC safety
     /// record, not one of the game's inputs; the draw gives each draw its own zeroed slot and reads them back).
     #[cfg(feature = "loop-watchdog")]
@@ -938,6 +941,9 @@ pub struct GraphicsProgram {
 pub struct GfxVariant {
     pub vertex: Vec<rdna::translate::ResSpec>,
     pub pixel: Option<Vec<rdna::translate::ResSpec>>,
+    /// The pair's stages read their buffers by device address (`Spec::addresses`): the form a draw whose V# a shader of the frame
+    /// wrote can use. A pair in this form and one in the plain form are never the same variant.
+    pub addresses: bool,
 }
 
 /// Lane F: the native store built from this save (only under `temp/perf-runs/m1-store/`). Lookup only, nothing

@@ -656,7 +656,7 @@ impl NativeStore {
 
     /// The resource specs of every loaded pair of these code hashes and vertex form (`slot`: the start-instance slot of an indirect
     /// draw's base-instance form), each distinct set once: what a draw whose descriptors a shader wrote takes the specs of those
-    /// resources from (`seam::GfxVariant`). The form that reads buffers by address has no pair here.
+    /// resources from (`seam::GfxVariant`), the pairs that read buffers by address (`Spec::addresses`) marked as such.
     pub(in crate::gpu) fn graphics_variants(&self, vs: u64, ps: Option<u64>, slot: Option<u8>) -> Vec<crate::gpu::native_frame::issue::seam::GfxVariant> {
         use crate::gpu::native_frame::issue::seam::GfxVariant;
         let index = self.by_code.get_or_init(|| {
@@ -670,10 +670,11 @@ impl NativeStore {
         let mut out: Vec<GfxVariant> = Vec::new();
         for key in index.get(&(vs, ps, form)).into_iter().flatten() {
             let r = &self.programs[key];
-            if self.conflicts.contains(key) || r.vs_spec.addresses || r.ps_spec.as_ref().is_some_and(|s| s.addresses) {
+            if self.conflicts.contains(key) {
                 continue;
             }
-            let v = GfxVariant { vertex: r.vs_spec.resources.clone(), pixel: r.ps_spec.as_ref().map(|s| s.resources.clone()) };
+            let addresses = r.vs_spec.addresses || r.ps_spec.as_ref().is_some_and(|s| s.addresses);
+            let v = GfxVariant { vertex: r.vs_spec.resources.clone(), pixel: r.ps_spec.as_ref().map(|s| s.resources.clone()), addresses };
             if !out.contains(&v) {
                 out.push(v);
             }
@@ -708,7 +709,12 @@ impl NativeStore {
         let d = c.direct.as_ref().ok_or("VK_EXT_shader_object is unavailable")?;
         let start = Instant::now();
         let root = SharedRoot::open(shared_root, &Identity::query(c), false)?;
-        let keys = KeyList::read(shared_root, name)?;
+        let mut keys = KeyList::read(shared_root, name)?;
+        // The store's dyn_buffers pairs of every save's capture (`shared::GPU_VARIANTS`): a draw whose V# a shader wrote may need one
+        // that only another save's frames made.
+        if name != super::shared::GPU_VARIANTS {
+            keys.graphics.extend(KeyList::read(shared_root, super::shared::GPU_VARIANTS)?.graphics);
+        }
         if keys.graphics.is_empty() && keys.compute.is_empty() {
             return Err(format!("the shared store has no key list for {name}"));
         }

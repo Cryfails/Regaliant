@@ -111,6 +111,8 @@ pub mod refusal {
     /// A global (pointer) resource whose extent the program's own code does not give (`Resolved::Global`'s size).
     pub const BUFFER_UNBOUNDED_GLOBAL: &str = "buffer_unbounded:global_extent_unknown";
     pub const BUFFER_EMPTY: &str = "buffer_empty";
+    /// A stage reads its buffers by device address and the device gives none for the buffer (or no zero page).
+    pub const BUFFER_UNRESOLVED: &str = "buffer_unresolved";
     pub const BINDING_MISMATCH: &str = "binding_resource_mismatch";
     pub const IMAGE_TABLE: &str = "image_table_unsupported";
     pub const TEXTURE_IS_TARGET: &str = "texture_is_target";
@@ -246,8 +248,11 @@ pub struct StageIo {
     pub unchecked_res: u64,
     /// `Output::mrt_mask` (the pixel stage's exports).
     pub mrt_mask: u32,
-    /// Address mode, GPU-resolved loads or written-bit marks: the stage reads through the page table.
+    /// Address mode the lane has no form for (GPU-resolved loads or written-bit marks: the stage reads through the page table,
+    /// or an address block the lane does not write). The dyn_buffers form (`Spec::addresses`) is [`Addressing`].
     pub address_mode: bool,
+    /// The stage reads its buffers and global bases by device address (`Spec::addresses`).
+    pub addressing: Addressing,
     pub batched: bool,
     /// Every sampling instruction: (image res, sampler res, plain image_sample*, MIMG dim).
     pub sample_uses: Vec<(usize, usize, bool, u32)>,
@@ -257,7 +262,48 @@ pub struct StageIo {
     pub unbounded_store: Option<&'static str>,
 }
 
+/// A stage that reads its buffers by device address (`Spec::addresses`): the lane writes each resource's address entry into the
+/// stage's SGPR data (`addr_info`, `tr::ADDR_HEADER_DWORDS` of header, then `tr::ADDR_INFO_DWORDS` a resource) and the resource
+/// info block, and the zero page's address into the header.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Addressing {
+    pub on: bool,
+    /// Dword offset of the address block in the SGPR data (`TrDerived::addr_info`).
+    pub addr_info: usize,
+    /// The spec of each plan resource the stage was translated under (what a resource the device resolves is checked against).
+    pub specs: Vec<rdna::translate::ResSpec>,
+    /// Per plan resource: the program reads the V#'s format (`Resource::formatted`).
+    pub formatted: Vec<bool>,
+}
+
 impl StageIo {
+    /// A stage known only by its analysis (`StagePair::deferred`): what it writes and whether the engine's own marks mode applies.
+    /// Nothing of it can be bound.
+    pub fn of_plan(code_hash: u64, plan: &rdna::analysis::Plan, marks: bool) -> StageIo {
+        StageIo {
+            code_hash,
+            bindings: Vec::new(),
+            resources: Vec::new(),
+            written: plan.resources.iter().map(|r| r.written).collect(),
+            read: plan.resources.iter().map(|r| r.read).collect(),
+            reads: Vec::new(),
+            sgpr_data: Vec::new(),
+            gpu_loads: Vec::new(),
+            gpu_res: Vec::new(),
+            res_info: 0,
+            sgpr_pc: None,
+            hw_bounds: false,
+            unchecked_res: 0,
+            mrt_mask: 0,
+            address_mode: marks,
+            addressing: Addressing::default(),
+            batched: false,
+            sample_uses: Vec::new(),
+            image_uses: Vec::new(),
+            unbounded_store: None,
+        }
+    }
+
     /// A prepared stage as the lane takes it: the program, its translation, the descriptors it read and the SGPR data.
     pub fn build(insts: &[rdna::Inst], tr: &Translated, code_hash: u64, resources: Vec<Resolved>, reads: Vec<(u64, u64)>, sgpr_data: Vec<u32>) -> StageIo {
         let d = tr.derived();
@@ -282,7 +328,12 @@ impl StageIo {
             hw_bounds: tr.spec.hw_bounds,
             unchecked_res: tr.out.unchecked_res,
             mrt_mask: tr.out.mrt_mask,
-            address_mode: d.zero_page || d.has_marks || d.gpu_res != 0 || d.gpu_loads != 0,
+            address_mode: (d.zero_page && !tr.spec.addresses) || d.has_marks || d.gpu_res != 0 || d.gpu_loads != 0,
+            addressing: if tr.spec.addresses {
+                Addressing { on: true, addr_info: d.addr_info as usize, specs: tr.spec.resources.clone(), formatted: tr.plan.resources.iter().map(|r| r.formatted).collect() }
+            } else {
+                Addressing::default()
+            },
             batched: tr.out.batched,
             sample_uses: {
                 let mut v: Vec<(usize, usize, bool, u32)> = tr.plan.inst_res.iter().filter_map(|(pc, &(img, smp))| {
@@ -333,6 +384,10 @@ pub struct StagePair {
     /// The same key of the base-instance form of the vertex stage, with the slot `instance` names: what an indirect
     /// draw is looked up by. None when the replay does not use the shared store or `instance` names no slot.
     pub key_indirect: Option<Result<u64, &'static str>>,
+    /// The stages were prepared only as far as what they write (`StageIo::of_plan`): the store holds no translation of them for the
+    /// resources a shader of the frame wrote the descriptors of, the cause being the name. Such a draw is decided by what it writes:
+    /// one that writes nothing the native frame holds (`inert`) is done, any other is refused as `stage_prepare_failed` with this cause.
+    pub deferred: Option<&'static str>,
 }
 
 impl StagePair {
@@ -482,6 +537,14 @@ pub trait DrawDevice {
     fn resolve_loads(&mut self, _cb: vk::CommandBuffer, _jobs: &[Job], _stamp: resolve::Stamp, _at: &At, _ring: u64, _runs: &super::issue::arena::DeviceRuns, _uses: bool) -> Result<bool, &'static str> {
         Err(resolve::refusal::RESOLVER_UNAVAILABLE)
     }
+    /// The device address of `buffer` (a stage that reads its buffers by address, `Addressing`).
+    fn address_of(&mut self, _buffer: vk::Buffer) -> Result<u64, &'static str> {
+        Err(refusal::BUFFER_UNRESOLVED)
+    }
+    /// The device address of the zero page (what a read outside a resource's range loads from; `tr::ADDR_HEADER_DWORDS`): made once.
+    fn zero_page(&mut self) -> Result<u64, &'static str> {
+        Err(refusal::BUFFER_UNRESOLVED)
+    }
     fn begin_rendering(&mut self, cb: vk::CommandBuffer, views: &PassViews);
     fn end_rendering(&mut self, cb: vk::CommandBuffer);
     /// The state commands from `old` to `new`.
@@ -547,7 +610,12 @@ pub struct VkDraw {
     /// The loop watchdog's buffer (`WATCHDOG_SLOTS` slots), made at the first draw that has a loop.
     #[cfg(feature = "loop-watchdog")]
     watchdog: Option<vk::Buffer>,
+    /// The zero page (`ZERO_PAGE_BYTES` of zeros in host-visible, addressable memory), made at the first stage that reads by address.
+    zero: Option<(vk::Buffer, u64)>,
 }
+
+/// Bytes of the zero page: a stage's reads outside a resource's range land in it (`rdna::translate::ADDR_HEADER_DWORDS`).
+const ZERO_PAGE_BYTES: u64 = 4096;
 
 impl VkDraw {
     pub fn new() -> Result<VkDraw, String> {
@@ -556,7 +624,7 @@ impl VkDraw {
             return Err("the shader-object device is not up (direct::device::enable_tool before vk::init)".into());
         }
         let (ring, _mem, mapped) = c.host_buffer(RING_BYTES, vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::UNIFORM_BUFFER)?;
-        Ok(VkDraw { ring, mapped, used: 0, resolver: resolve::Resolver::new(), #[cfg(feature = "loop-watchdog")] watchdog: None })
+        Ok(VkDraw { ring, mapped, used: 0, resolver: resolve::Resolver::new(), #[cfg(feature = "loop-watchdog")] watchdog: None, zero: None })
     }
 }
 
@@ -646,6 +714,29 @@ impl DrawDevice for VkDraw {
     fn begin_frame(&mut self) {
         self.used = 0;
         self.resolver.reset();
+    }
+
+    fn address_of(&mut self, buffer: vk::Buffer) -> Result<u64, &'static str> {
+        let a = crate::gpu::vk::ctx().buffer_address(buffer);
+        if a == 0 { Err(refusal::BUFFER_UNRESOLVED) } else { Ok(a) }
+    }
+
+    /// Host-visible memory zeroed by the CPU once: nothing is recorded into the command stream, so a draw inside an open rendering
+    /// instance can use it (a fill cannot be recorded there). Reads of it are the out-of-range ones only.
+    fn zero_page(&mut self) -> Result<u64, &'static str> {
+        if let Some((_, a)) = self.zero {
+            return Ok(a);
+        }
+        let c = crate::gpu::vk::ctx();
+        let (b, _mem, mapped) = c.host_buffer(ZERO_PAGE_BYTES, vk::BufferUsageFlags::STORAGE_BUFFER).map_err(|_| refusal::BUFFER_UNRESOLVED)?;
+        let a = c.buffer_address(b);
+        if a == 0 {
+            return Err(refusal::BUFFER_UNRESOLVED);
+        }
+        // SAFETY: `mapped` is the start of a host-visible mapping of ZERO_PAGE_BYTES bytes.
+        unsafe { std::ptr::write_bytes(mapped, 0, ZERO_PAGE_BYTES as usize) };
+        self.zero = Some((b, a));
+        Ok(a)
     }
 
     fn begin_rendering(&mut self, cb: vk::CommandBuffer, views: &PassViews) {
@@ -870,6 +961,9 @@ pub(in crate::gpu) fn state_of(regs: &Regs, t: &Targets, facts: &DsFacts, sel: C
 pub enum Item {
     Sgpr { binding: u32, uniform: bool },
     Buffer { binding: u32, res: usize },
+    /// A buffer or global base the stage reads by device address (`Spec::addresses`): no descriptor, an address entry in the
+    /// stage's SGPR data.
+    Address { res: usize },
     Image { binding: u32, res: usize },
     Sampler { binding: u32, res: usize },
     /// The stage's loop-watchdog scratch buffer: a slot of the draw lane's own zeroed buffer.
@@ -896,6 +990,7 @@ impl StageIo {
                 BindingKind::SgprData => Item::Sgpr { binding: b.binding, uniform: false },
                 BindingKind::SgprUniform => Item::Sgpr { binding: b.binding, uniform: true },
                 BindingKind::Buffer(res) => Item::Buffer { binding: b.binding, res },
+                BindingKind::Address(res) if self.addressing.on => Item::Address { res },
                 BindingKind::Image(res) => Item::Image { binding: b.binding, res },
                 BindingKind::Sampler(res) => Item::Sampler { binding: b.binding, res },
                 BindingKind::CompareSampler(_) => return Err(refusal::COMPARE_SAMPLER),
@@ -915,7 +1010,7 @@ impl StageIo {
     /// `items` without the images and samplers the device resolves (`gpu_res`): the CPU has no resource to bind for them.
     pub fn cpu_items(&self, mut items: Vec<Item>) -> Vec<Item> {
         if !self.gpu_res.is_empty() {
-            items.retain(|i| !matches!(*i, Item::Image { res, .. } | Item::Sampler { res, .. } if self.gpu_res.iter().any(|g| g.res == res)));
+            items.retain(|i| !matches!(*i, Item::Image { res, .. } | Item::Sampler { res, .. } | Item::Address { res } if self.gpu_res.iter().any(|g| g.res == res)));
         }
         items
     }
@@ -1086,6 +1181,7 @@ fn check_program(program: &GraphicsProgram, stage: GfxStage, items: &[Item]) -> 
         let ok = match *item {
             Item::Sgpr { .. } => true,
             Item::Buffer { res, .. } => named(res, BindKind::Buffer),
+            Item::Address { res } => program.addressed.contains(&(stage, res as u32)),
             Item::Image { res, .. } => named(res, BindKind::Image),
             Item::Sampler { res, .. } => named(res, BindKind::Sampler),
             #[cfg(feature = "loop-watchdog")]
@@ -1406,7 +1502,7 @@ fn unrun_findings(cx: &Ctx<'_>, pair: &StagePair, items: [&[Item]; 2], issue: &I
         }
         for item in items {
             match *item {
-                Item::Buffer { res, .. } if io.is_read(res) => {
+                Item::Buffer { res, .. } | Item::Address { res } if io.is_read(res) => {
                     let r = match io.buffer(res) {
                         Ok((r, ..)) => r,
                         Err(e) => return (out, Some(e)),
@@ -2004,6 +2100,11 @@ impl DrawLane {
             }
             return Ok(Drawn::default());
         }
+        // A draw that is not inert needs the stored translation its stages were refused (`StagePair::deferred`).
+        if pair.deferred.is_some() {
+            *prepared = None;
+            return Err(Skip::of(refusal::STAGE_PREPARE_FAILED));
+        }
         self.issue(at, c, cx, pair, issue)
     }
 
@@ -2125,7 +2226,7 @@ impl DrawLane {
             let Some(io) = io else { continue };
             for item in items {
                 match *item {
-                    Item::Buffer { res, .. } => {
+                    Item::Buffer { res, .. } | Item::Address { res } => {
                         let (r, ..) = io.buffer(res)?;
                         needs.push(UseKey::Buffer { base: r.base, len: r.len, write: io.is_written(res) });
                     }
@@ -2174,7 +2275,7 @@ impl DrawLane {
             for (io, items) in [(Some(&pair.vertex), &v_items), (pair.pixel.as_ref(), &p_items)] {
                 let Some(io) = io else { continue };
                 for item in items {
-                    if let Item::Buffer { res, .. } = *item {
+                    if let Item::Buffer { res, .. } | Item::Address { res } = *item {
                         if !io.is_written(res) {
                             ranges.push(io.buffer(res)?.0);
                         }
@@ -2255,9 +2356,25 @@ impl DrawLane {
                 let tables = io.resources.iter().filter(|r| matches!(r, Resolved::ImageTable(_))).count();
                 data.resize(table_at + tr::IMAGE_TABLE_LEN as usize * tables, 0);
             }
+            // A stage that reads its buffers by address has the zero page's address in the address block's header.
+            if io.addressing.on {
+                let z = self.dev.zero_page()?;
+                data.get_mut(io.addressing.addr_info..io.addressing.addr_info + 2).ok_or(refusal::BINDING_MISMATCH)?.copy_from_slice(&[z as u32, (z >> 32) as u32]);
+            }
             for item in items {
                 match *item {
                     Item::Sgpr { binding, uniform } => sgpr_item = Some((binding, uniform)),
+                    Item::Address { res } => {
+                        // The range starts at the address itself (no bias): `{bias 0, stride, bytes, limit}` and `{address, bytes, marks}`.
+                        let (r, stride, limit) = io.buffer(res)?;
+                        let (_, placed) = group.buffers.iter().find(|(k, _)| *k == (r.base, r.len)).ok_or(refusal::BINDING_MISMATCH)?;
+                        let va = self.dev.address_of(placed.buffer)? + placed.offset;
+                        let len = r.len.min(u64::from(u32::MAX)) as u32;
+                        let ri = io.res_info + tr::RES_INFO_DWORDS as usize * res;
+                        let ai = io.addressing.addr_info + (tr::ADDR_HEADER_DWORDS + tr::ADDR_INFO_DWORDS * res as u32) as usize;
+                        data.get_mut(ri..ri + 4).ok_or(refusal::BINDING_MISMATCH)?.copy_from_slice(&[0, stride, len, limit]);
+                        data.get_mut(ai..ai + 4).ok_or(refusal::BINDING_MISMATCH)?.copy_from_slice(&[va as u32, (va >> 32) as u32, len, u32::MAX]);
+                    }
                     Item::Buffer { binding, res } => {
                         // A bindless translation numbers its push set bindings without the table's images: the stored row's slot.
                         let binding = if program.bindless { stored_buffer_slot(program, stage, res)? } else { binding };
@@ -2337,18 +2454,30 @@ impl DrawLane {
                     }
                 }
             }
-            // The images and samplers whose descriptors a shader wrote: the device writes their bindless indices into the bind block.
+            // The images, samplers and buffers whose descriptors a shader wrote: the device writes the bindless indices of the first
+            // two into the bind block, and a buffer's resource info block and address entry (the V# decoded as the CPU does).
             let mut stage_jobs: Vec<Job> = Vec::with_capacity(io.gpu_res.len());
             for g in &io.gpu_res {
                 if !program.bindless {
                     return Err(resolve::refusal::NOT_BINDLESS);
                 }
-                let expect = program.bindless_slots.iter().find(|(s, r, _)| *s == stage && *r as usize == g.res).map(|b| b.2).ok_or(refusal::STORE_BINDINGS_DIFFER)?;
                 let out = (bind_at + tr::BIND_INFO_DWORDS as usize * g.res) as u32;
                 stage_jobs.push(match g.kind {
-                    resolve::Kind::Image => Job::image(g.words.clone(), out, expect),
-                    resolve::Kind::Sampler => Job::sampler(g.words.clone(), out, expect),
-                    _ => return Err(resolve::refusal::NOT_ADDRESSED),
+                    resolve::Kind::Buffer => {
+                        // Only the address form of the program reads a buffer whose V# the CPU cannot read.
+                        if !io.addressing.on || !program.addressed.contains(&(stage, g.res as u32)) {
+                            return Err(resolve::refusal::NOT_ADDRESSED);
+                        }
+                        let Some(&rdna::translate::ResSpec::Buffer { format, dst_sel }) = io.addressing.specs.get(g.res) else { return Err(refusal::STORE_BINDINGS_DIFFER) };
+                        let info = (io.res_info + tr::RES_INFO_DWORDS as usize * g.res) as u32;
+                        let entry = (io.addressing.addr_info + (tr::ADDR_HEADER_DWORDS + tr::ADDR_INFO_DWORDS * g.res as u32) as usize) as u32;
+                        Job::buffer(g.words.clone(), info, entry, (format, dst_sel), io.addressing.formatted.get(g.res).copied().unwrap_or(false))
+                    }
+                    resolve::Kind::Image | resolve::Kind::Sampler => {
+                        let expect = program.bindless_slots.iter().find(|(s, r, _)| *s == stage && *r as usize == g.res).map(|b| b.2).ok_or(refusal::STORE_BINDINGS_DIFFER)?;
+                        if g.kind == resolve::Kind::Image { Job::image(g.words.clone(), out, expect) } else { Job::sampler(g.words.clone(), out, expect) }
+                    }
+                    resolve::Kind::Load => return Err(resolve::refusal::NOT_ADDRESSED),
                 });
             }
             if let Some((binding, uniform)) = sgpr_item {
@@ -2603,7 +2732,7 @@ impl DrawLane {
             let Some(io) = io else { continue };
             for item in items {
                 match *item {
-                    Item::Buffer { res, .. } => {
+                    Item::Buffer { res, .. } | Item::Address { res } => {
                         let (r, ..) = io.buffer(res)?;
                         if g.buffers.iter().any(|(k, _)| *k == (r.base, r.len)) {
                             continue;

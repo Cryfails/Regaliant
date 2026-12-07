@@ -58,9 +58,17 @@ pub(super) fn run(c: &runtime_vk::Ctx, d: &Device, identity: &Identity, input: &
     let start = Instant::now();
     let shared = SharedRoot::open(&root, identity, true)?;
     let mut list = KeyList::read(&root, name)?;
+    // The store's list of dyn_buffers pairs (`shared::GPU_VARIANTS`): the keys of this input's pairs that read their buffers by address.
+    let mut variants = KeyList::read(&root, shared::GPU_VARIANTS)?;
     let (graphics, keyed) = graphics_keys(&shared, input)?;
     let mut tally = graphics;
     list.graphics.extend(keyed.keys().copied());
+    for (&k, (_, canon)) in &keyed {
+        let addressed = |stage: &super::StageRecord| stage.key_spec().is_ok_and(|spec| spec.addresses);
+        if addressed(&canon.vs) || canon.ps.as_ref().is_some_and(addressed) {
+            variants.graphics.insert(k);
+        }
+    }
     let mut compiled = 0u32;
     let mut compile_us = 0u128;
     for (&k, (row, canon)) in &keyed {
@@ -123,6 +131,7 @@ pub(super) fn run(c: &runtime_vk::Ctx, d: &Device, identity: &Identity, input: &
                     eprintln!("A7 SHARED_ERROR key={k:016x} {why}");
                     tally.errors += 1;
                     list.graphics.remove(&k);
+                    variants.graphics.remove(&k);
                 }
             }
         }
@@ -136,6 +145,9 @@ pub(super) fn run(c: &runtime_vk::Ctx, d: &Device, identity: &Identity, input: &
     println!("{}", cs.row("SHARED_COMPUTE"));
 
     list.write(&root, name)?;
+    if !variants.graphics.is_empty() {
+        variants.write(&root, shared::GPU_VARIANTS)?;
+    }
     let (entries, refusals) = shared.counts();
     println!("A7 SHARED_STORE entries={entries} refused={refusals} conflict_keys={} tmp_left={} keys_graphics={} keys_compute={} seconds={:.3}",
         shared.conflict_keys()?.len(), shared.stage_leftovers(), list.graphics.len(), list.compute.len(), start.elapsed().as_secs_f64());

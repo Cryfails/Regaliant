@@ -419,8 +419,19 @@ pub struct TexelInfo {
 /// Dword 1 of a formatted buffer resource's bind block: the number class of a view the code gave no class (bits 0 to 3, the class
 /// code `texel_access` switches on), the swizzle word the load applies (`rdna::translate::FMT_SWIZZLE_SHIFT`, 12 bits) and the
 /// elements the view starts before the range (`FMT_LEAD_SHIFT` and up). 0 is class float, no swizzle, no lead.
-pub fn bind_word(class_word: Option<u32>, swizzle: u16, lead: u32) -> u32 {
-    class_word.unwrap_or(0) | u32::from(swizzle) << rdna::translate::FMT_SWIZZLE_SHIFT | lead << rdna::translate::FMT_LEAD_SHIFT
+pub fn bind_word(class_word: Option<u32>, swizzle: u16, lead: u32, unchecked: bool) -> u32 {
+    class_word.unwrap_or(0) | u32::from(swizzle) << rdna::translate::FMT_SWIZZLE_SHIFT | (lead & rdna::translate::FMT_LEAD_MASK) << rdna::translate::FMT_LEAD_SHIFT
+        | if unchecked { rdna::translate::FMT_UNCHECKED } else { 0 }
+}
+
+/// The bytes of the element a vertex attribute of V# `v` reads (the info block's dword 3 for a V# that does not check the byte offset):
+/// the most of the V#'s own format's mapping over the loads that take it (`attribute_swizzle`'s `used` components); an MTBUF load's element
+/// is its own format's and is known to the translation.
+pub fn attribute_bytes(v: &crate::gpu::desc::Vsharp, mine: &[&rdna::translate::fmtplan::AttrFetch], used: u8) -> Result<u32, &'static str> {
+    if mine.iter().all(|a| a.own_format.is_some()) {
+        return Ok(0);
+    }
+    Ok(map_used(u16::from(v.format), v.dst_sel, used)?.bytes)
 }
 
 /// The swizzle word of a vertex stage's V# whose accesses are the attributes `mine` (`fmtplan::AttrFetch`), the number of
@@ -691,5 +702,41 @@ mod tests {
         assert_eq!(map_used(20, dst, 1).unwrap().format, map(20, IDENTITY).unwrap().format);
         // The component that is taken still has to select itself, or the load applies the word.
         assert_ne!(map_used(20, sel(1), 1).unwrap().swizzle, 0);
+    }
+}
+
+#[cfg(test)]
+mod unchecked_tests {
+    use super::*;
+
+    /// The bind word's bit 31 flags a V# that does not check the byte offset and never reaches the lead field below it.
+    #[test]
+    fn the_unchecked_flag_is_bit_31_and_leaves_class_swizzle_and_lead_alone() {
+        use rdna::translate::{FMT_LEAD_MASK, FMT_LEAD_SHIFT, FMT_SWIZZLE_MASK, FMT_SWIZZLE_SHIFT, FMT_UNCHECKED};
+        let plain = bind_word(Some(2), 0x123, 5, false);
+        let flagged = bind_word(Some(2), 0x123, 5, true);
+        assert_eq!(plain & FMT_UNCHECKED, 0);
+        assert_eq!(flagged, plain | FMT_UNCHECKED);
+        for w in [plain, flagged] {
+            assert_eq!(w & 0xF, 2);
+            assert_eq!((w >> FMT_SWIZZLE_SHIFT) & FMT_SWIZZLE_MASK, 0x123);
+            assert_eq!((w >> FMT_LEAD_SHIFT) & FMT_LEAD_MASK, 5);
+        }
+        // A lead past the field is cut, not let into the flag.
+        assert_eq!(bind_word(None, 0, u32::MAX, false) & FMT_UNCHECKED, 0);
+    }
+
+    /// The bytes of an attribute's element: the V#'s format's, 0 when every load names its own format (the translation knows those).
+    #[test]
+    fn an_attribute_elements_bytes_are_the_v_sharps_formats_unless_every_load_names_its_own() {
+        use rdna::translate::fmtplan::AttrFetch;
+        use rdna::translate::NumClass;
+        let mut v = crate::gpu::desc::Vsharp::decode(&[0, 0, 0, 0]);
+        v.format = 77;
+        v.dst_sel = IDENTITY;
+        let a = |own: Option<u16>| AttrFetch { pc: 0, res: 0, location: 0, class: NumClass::Float, comps: 4, instance: false, base: None, offset: 0, own_format: own };
+        assert_eq!(attribute_bytes(&v, &[&a(None)], 4), Ok(16));
+        assert_eq!(attribute_bytes(&v, &[&a(Some(22))], 4), Ok(0));
+        assert_eq!(attribute_bytes(&v, &[&a(Some(22)), &a(None)], 4), Ok(16));
     }
 }

@@ -3047,3 +3047,33 @@ fn a_draw_with_two_face_states_is_recorded_once_for_each_face_or_once_with_a_nam
     let (log, holes) = run(&same);
     assert_eq!((count(&log, "draw"), holes.len()), (1, 0), "{log:#?}");
 }
+
+/// A V# that does not check the byte offset (RDNA2 ISA 8.1, Table 35, OOB_SELECT 1 and 2) is bound by the bytes it states in every access
+/// form (a vector or scalar access by address, a texel view, a vertex attribute) when the stage names a lane that leaves them
+/// (`ring_buffers` with address mode). Without the ring or address mode it keeps its refusal, and one V# with both a texel view and
+/// vertex attributes does too (the two forms read the info block's dwords for different things).
+#[test]
+fn an_unchecked_v_sharp_is_bound_by_its_stated_bytes_in_every_access_form_that_names_its_lanes() {
+    use rdna::translate::fmtplan::Form;
+    let unchecked = |oob: u8| Resolved::Buffer(Vsharp { base: 0x1000, stride: 16, num_records: 8, dst_sel: 0, format: 0, add_tid: false, oob_select: oob, raw: [0; 4] });
+    let stage = |oob: u8, forms: Vec<(usize, Form)>, ring: bool, on: bool| {
+        let mut s = io(1, Vec::new(), vec![unchecked(oob)]);
+        s.fmt.forms = forms;
+        s.ring_buffers = ring;
+        s.addressing.on = on;
+        s
+    };
+    let bound = |s: &StageIo| s.buffer(0).map(|(r, stride, _)| (r.base, r.len, stride));
+    for oob in [1u8, 2] {
+        // OOB_SELECT 1 counts records of the stride, 2 counts bytes (the stride 16 here, not swizzled: Table 33).
+        let bytes = if oob == 1 { 128 } else { 8 };
+        for forms in [vec![], vec![(0, Form::Texel)], vec![(0, Form::Attribute)], vec![(0, Form::Unpacked)]] {
+            assert_eq!(bound(&stage(oob, forms.clone(), true, true)), Ok((0x1000, bytes, 16)), "oob {oob} {forms:?}");
+            assert_eq!(bound(&stage(oob, forms.clone(), false, true)), Err(refusal::BUFFER_UNBOUNDED), "no ring: oob {oob} {forms:?}");
+            assert_eq!(bound(&stage(oob, forms.clone(), true, false)), Err(refusal::BUFFER_UNBOUNDED), "no address mode: oob {oob} {forms:?}");
+        }
+        assert_eq!(bound(&stage(oob, vec![(0, Form::Texel), (0, Form::Attribute)], true, true)), Err(refusal::BUFFER_UNBOUNDED), "both forms: oob {oob}");
+    }
+    // A checked V# is bound as it was, whatever the stage names.
+    assert_eq!(bound(&stage(3, vec![(0, Form::Texel)], false, false)), Ok((0x1000, 8, 16)));
+}

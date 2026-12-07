@@ -2043,9 +2043,8 @@ impl SeamCompute {
                         // A V# that does not check the byte offset (`Vsharp::unchecked`) is bound by the bytes it states when the program reads
                         // by address with the refusal ring: a lane outside them names itself (`ADDR_RANGE_UNCHECKED`) and is never given a
                         // guessed byte. Without the ring there is no way to name the lane, and the V# stays refused.
-                        // (A texel buffer view or a vertex attribute reads through the card's own bounds, which name no lane: those stay refused.)
-                        let viewed = res.formatted && !matches!(&analysed.fmt, Ok(f) if !f.has_form(i, rdna::translate::fmtplan::Form::Texel) && !f.has_form(i, rdna::translate::fmtplan::Form::Attribute));
-                        let by_extent = v.unchecked() && bindless && addressed && cx.ring != 0 && !viewed;
+                        // (A texel buffer view's lane is named by the translated load too: the bind word's `FMT_UNCHECKED`.)
+                        let by_extent = v.unchecked() && bindless && addressed && cx.ring != 0;
                         (v.base, if by_extent { Some(v.extent()) } else { v.isa_bytes() }, v.stride, v.index_limit())
                     } else {
                         (w[0] as u64 | (w[1] as u64) << 32, global_extent(res), 0, u32::MAX)
@@ -2133,7 +2132,7 @@ impl SeamCompute {
                             // The array of the view's class (a class the code says is the stored translation's only one); a class the code does
                             // not say is picked in the shader by the word the dispatch writes in the resource's bind block.
                             texel_binding = slots.res.iter().filter(|s| s.res as usize == i).map(|s| s.binding).find(|&b| super::bindless::array_dim_class(b).is_some_and(|(_, k)| k == view_class.code()));
-                            Some((format, range, super::fmtbuf::bind_word((class == NumClass::Any).then(|| view_class.code()), info.swizzle, info.lead)))
+                            Some((format, range, super::fmtbuf::bind_word((class == NumClass::Any).then(|| view_class.code()), info.swizzle, info.lead, v.unchecked())))
                         }
                         (Ok(_), _, true) => None,
                     };

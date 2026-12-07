@@ -1431,10 +1431,19 @@ impl StageIo {
         items
     }
 
+    /// Whether a lane of this stage that leaves the bytes of resource `res`'s V# names itself to the refusal ring, so that a V# that does not
+    /// check the byte offset (`Vsharp::unchecked`) is bound by the bytes it states: a stage that reads buffers by address with the ring
+    /// (`ring_buffers`, `addressing`) names the lane of every access form (a vector or scalar access by address, a texel view's element, a
+    /// vertex attribute's element). One V# with both a texel view and vertex attributes is the exception: the two forms read the info
+    /// block's dwords for different things, so that V# keeps its refusal.
+    pub(super) fn names_unchecked(&self, res: usize) -> bool {
+        self.ring_buffers && self.addressing.on && !(self.fmt.has_form(res, Form::Texel) && self.fmt.has_form(res, Form::Attribute))
+    }
+
     /// The buffer a resource names: guest range, stride and the structured-range limit of its info block.
     pub(super) fn buffer(&self, res: usize) -> Result<(GuestRange, u32, u32), &'static str> {
         let (base, size, stride, limit, unbounded) = match self.resources.get(res) {
-            Some(Resolved::Buffer(v)) => (v.base, if v.unchecked() && self.ring_buffers && self.addressing.on && !self.fmt.has_form(res, Form::Texel) && !self.fmt.has_form(res, Form::Attribute) { Some(v.extent()) } else { v.isa_bytes() }, v.stride, v.index_limit(), refusal::BUFFER_UNBOUNDED),
+            Some(Resolved::Buffer(v)) => (v.base, if v.unchecked() && self.names_unchecked(res) { Some(v.extent()) } else { v.isa_bytes() }, v.stride, v.index_limit(), refusal::BUFFER_UNBOUNDED),
             Some(Resolved::Global(base, n)) => (*base, *n, 0, u32::MAX, refusal::BUFFER_UNBOUNDED_GLOBAL),
             _ => return Err(refusal::BINDING_MISMATCH),
         };
@@ -3169,14 +3178,24 @@ impl DrawLane {
                                 class_word = class_word.or(attr_class);
                             }
                             // (The class of a view the code gave none, and the swizzle word the loads apply: `fmtbuf::bind_word`.)
-                            *data.get_mut(bind_at + tr::BIND_INFO_DWORDS as usize * res + 1).ok_or(refusal::BINDING_MISMATCH)? = super::fmtbuf::bind_word(class_word, info.swizzle, info.lead);
+                            let unchecked = matches!(io.resources.get(res), Some(Resolved::Buffer(v)) if v.unchecked());
+                            *data.get_mut(bind_at + tr::BIND_INFO_DWORDS as usize * res + 1).ok_or(refusal::BINDING_MISMATCH)? = super::fmtbuf::bind_word(class_word, info.swizzle, info.lead, unchecked);
                         } else if io.fmt.has_form(res, Form::Attribute) {
                             // A vertex attribute: the V#'s DST_SEL, for the loads that take it, in the bind block (a program with no bind
                             // block has no word for it: a swizzle is the named refusal there).
                             let Some(Resolved::Buffer(v)) = io.resources.get(res) else { return Err(refusal::BINDING_MISMATCH) };
                             let mine: Vec<_> = io.fmt.attrs.iter().filter(|a| a.res == res).collect();
-                            let (swizzle, _, class_word) = super::fmtbuf::attribute_swizzle(v, &mine)?;
-                            if swizzle != 0 || class_word.is_some() {
+                            let (swizzle, used, class_word) = super::fmtbuf::attribute_swizzle(v, &mine)?;
+                            // A V# that does not check the byte offset: the bind word flags it, and the info block gives the shader what it tests
+                            // each attribute's element against (the stride, the bytes the V# states, the bytes of the element of its format).
+                            let unchecked = v.unchecked();
+                            if unchecked {
+                                let (r, stride, _) = io.buffer(res)?;
+                                let bytes = super::fmtbuf::attribute_bytes(v, &mine, used)?;
+                                let ri = io.res_info + tr::RES_INFO_DWORDS as usize * res;
+                                data.get_mut(ri..ri + 4).ok_or(refusal::BINDING_MISMATCH)?.copy_from_slice(&[0, stride, r.len.min(u64::from(u32::MAX)) as u32, bytes]);
+                            }
+                            if swizzle != 0 || class_word.is_some() || unchecked {
                                 if !program.bindless {
                                     // (No word to choose by: the float input only, an integer V# is the named mismatch.)
                                     if swizzle != 0 {
@@ -3186,7 +3205,7 @@ impl DrawLane {
                                         return Err(super::fmtbuf::refusal::VERTEX_ATTR_CLASS_MISMATCH);
                                     }
                                 }
-                                *data.get_mut(bind_at + tr::BIND_INFO_DWORDS as usize * res + 1).ok_or(refusal::BINDING_MISMATCH)? = super::fmtbuf::bind_word(class_word, swizzle, 0);
+                                *data.get_mut(bind_at + tr::BIND_INFO_DWORDS as usize * res + 1).ok_or(refusal::BINDING_MISMATCH)? = super::fmtbuf::bind_word(class_word, swizzle, 0, unchecked);
                             }
                         }
                     }

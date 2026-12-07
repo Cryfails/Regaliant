@@ -164,6 +164,14 @@ pub const FMT_SWIZZLE_SHIFT: u32 = 4;
 /// up: the alignment Vulkan wants of a view's offset, `fmtbuf::view_lead`; the load adds them to its texel index).
 pub const FMT_SWIZZLE_MASK: u32 = 0xFFF;
 pub const FMT_LEAD_SHIFT: u32 = 16;
+/// The bits of the lead field (bits `FMT_LEAD_SHIFT` to 30).
+pub const FMT_LEAD_MASK: u32 = 0x7FFF;
+/// Bit 31 of the bind word: the resource's V# does not check the byte offset (RDNA2 ISA 8.1, Table 35, OOB_SELECT 1 and 2, `Vsharp::unchecked`).
+/// The engine binds the bytes the V# states (the view's range, or the vertex binding's size); an access past them reads 0 on the card's own
+/// bounds, which is not what the console does there (it reads memory), so a lane that leaves the bytes names itself to the refusal ring
+/// (`ring::CODE_BUFFER_UNCHECKED_OUT_OF_EXTENT`). A vertex attribute's lane is tested by the element it fetches: the stride, the stated bytes
+/// and the element's bytes are dwords 1, 2 and 3 of the resource's info block (written by the draw for such a V#).
+pub const FMT_UNCHECKED: u32 = 1 << 31;
 /// The DST_SEL that selects R, G, B, A (4, 5, 6, 7 in 3-bit fields).
 pub const FMT_IDENTITY_SEL: u32 = 0xFAC;
 
@@ -1562,9 +1570,6 @@ pub(crate) struct T<'a> {
     /// `ring_writes`: the push constant block variable holding the command's sequence number and the refusal ring's
     /// address (`ring::PUSH_SEQ`, `ring::PUSH_ADDR`), and the members of the two in it.
     pub ring_push: Option<(Word, u32, u32)>,
-    /// The instruction being translated is a scalar memory read: it uses only a V#'s base, stride and record count, so a lane out of
-    /// the bound range is not named for an unchecked V# (`ring::CODE_BUFFER_UNCHECKED_OUT_OF_EXTENT`).
-    pub scalar_access: bool,
     /// The member of the push constant block holding the command's queue (the fixed layout's pad word), written to a HOLE's `detail`.
     pub ring_queue: Option<u32>,
     pub table_offsets: HashMap<u32, Word>,
@@ -3553,7 +3558,6 @@ pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
         lane_slots: HashMap::default(),
         image_tables: HashMap::default(),
         ring_push: None,
-        scalar_access: false,
         ring_queue: None,
         table_offsets: HashMap::default(),
         // In wave-mask mode lane reads and elections are exact.

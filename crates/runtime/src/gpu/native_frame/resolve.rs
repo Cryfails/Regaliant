@@ -161,8 +161,10 @@ pub struct GpuRes {
     pub res: usize,
     /// Image or Sampler (a buffer through GPU-written words needs the by-address form: `desc_gpu_not_addressed`).
     pub kind: Kind,
-    /// The words: 8 for a T#, 4 for an S#.
+    /// The words: 8 for a T#, 4 for an S#; for a table, the eight words of each entry in order.
     pub words: Vec<Src>,
+    /// The resource is an image table (`kind` Image): its entries are resolved into the table block (`Job::table_entry`).
+    pub table: bool,
 }
 
 /// One resource (or scalar load) of a command whose words a shader of the frame wrote, and where its outcome goes.
@@ -234,6 +236,13 @@ impl Job {
     /// A T# (8 words); the slot goes to dword `out` of the block; `binding` is the bindless array of the stored program's view.
     pub fn image(words: Vec<Src>, out: u32, binding: u32) -> Job {
         Job { out, expect: binding, purposes: IMAGE_PURPOSES, ..Job::with(Kind::Image, words) }
+    }
+
+    /// A T# (8 words) that is one entry of an image table: as `image`, and a T# the device cannot have (no key, or not the stored
+    /// program's kind of view) is the null slot with no ring entry. The table has entries no lane picks; the shader's own refusal
+    /// names the entry when a lane selects it. The slot index goes to `out`, an entry of the command's table block.
+    pub fn table_entry(words: Vec<Src>, out: u32, binding: u32) -> Job {
+        Job { flags: rdna::kernels::JOB_FLAG_TABLE_ENTRY, ..Job::image(words, out, binding) }
     }
 
     /// An S# (4 words).
@@ -1125,6 +1134,11 @@ mod tests {
             job(Kind::Image, (0..8).map(|k| word(0x100, k)).collect(), 24, 0, 1, IMAGE_PURPOSES),
             job(Kind::Sampler, (0..4).map(|k| word(0x80, k)).collect(), 25, 0, 0, SAMPLER_PURPOSES),
             Job { kind: Kind::Load, words: vec![Src::Chain(ptr.clone())], out: 30, out2: 3, expect: 0, purposes: [0; 3], flags: 0, load_off: 0x2C0, block: (block, 0), args: None },
+            // The entries of an image table (`Job::table_entry`): a hit takes its slot; a key no entry holds and an unmapped chain are the
+            // null slot with no hole (the table has entries no lane picks).
+            Job { flags: rdna::kernels::JOB_FLAG_TABLE_ENTRY, ..job(Kind::Image, (0..8).map(|k| word(0x40, k)).collect(), 26, 0, 1, IMAGE_PURPOSES) },
+            Job { flags: rdna::kernels::JOB_FLAG_TABLE_ENTRY, ..job(Kind::Image, (0..8).map(|k| word(0xC0, k)).collect(), 27, 0, 1, IMAGE_PURPOSES) },
+            Job { flags: rdna::kernels::JOB_FLAG_TABLE_ENTRY, ..job(Kind::Image, (0..8).map(|k| Src::Chain(Chain { base: ga + 0x5000, ops: vec![Op::Deref32(4 * k)] })).collect(), 28, 0, 1, IMAGE_PURPOSES) },
         ];
         let cb = rec.cmd();
         let mut resolver = Resolver::new();
@@ -1146,6 +1160,7 @@ mod tests {
         // S# hit takes its slot.
         assert_eq!((d[20], d[21], d[22], d[23], d[24], d[25]), (7, 0, 0, 0, 0, 4));
         assert_eq!(&d[30..33], &[0x11, 0x22, 0x33], "the load's words are copied from B+0x300");
+        assert_eq!((d[26], d[27], d[28]), (7, 0, 0), "a table entry: a hit takes its slot, a miss and an unmapped chain the null slot");
         let mut h: Vec<String> = rec.ring().holes_after_fence().iter().map(|h| h.name.clone()).collect();
         h.sort();
         assert_eq!(h, ["desc_gpu_key_miss", "desc_gpu_layout", "desc_gpu_spec_differs", "desc_gpu_unmapped"]);

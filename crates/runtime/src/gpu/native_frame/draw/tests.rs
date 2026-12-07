@@ -595,27 +595,13 @@ fn table_entry(word0: u32) -> Option<Tsharp> {
     Some(Tsharp::decode(&[word0, 0, 0, 9 << 28, 0, 0, 0, 0]))
 }
 
+/// An image table is one bindless array (set 0): a program of the plain form has no binding for it, so the draw is refused by the
+/// binding's name and nothing is bound (nw1's per-draw array write through an ordinary set is gone with the plain form of tables).
 #[test]
-fn an_image_table_binds_every_entry_in_one_array_write_through_an_ordinary_set() {
+fn an_image_table_in_a_program_that_is_not_bindless_is_refused_by_name_and_binds_nothing() {
     let mut r = rig();
     script_table(&mut r, vec![table_entry(0x1000), table_entry(0x2000)]);
-    assert_eq!(r.auto(&regs_with(0x10d0980000)), Verdict::Done);
-    r.close();
-    let log = r.take();
-    // Both textures are resolved, and the draw's descriptors are one write of two views into the program's own set.
-    assert_eq!(count(&log, "texture"), 2, "{log:#?}");
-    assert_eq!(count(&log, "desc "), 0, "a program over the push limit pushes nothing: {log:#?}");
-    let sets: Vec<&String> = log.iter().filter(|l| l.starts_with("set 77 ")).collect();
-    assert_eq!(sets.len(), 1, "{log:#?}");
-    assert_eq!(sets[0].matches("ImageTable").count(), 1, "{sets:?}");
-    assert_eq!(count(&log, "draw "), 1, "{log:#?}");
-}
-
-#[test]
-fn an_image_table_with_an_unusable_entry_is_refused_by_name_and_binds_nothing() {
-    let mut r = rig();
-    script_table(&mut r, vec![table_entry(0x1000), None]);
-    assert_eq!(r.auto(&regs_with(0x10d0980000)), Verdict::Skip(refusal::IMAGE_TABLE_ENTRY));
+    assert_eq!(r.auto(&regs_with(0x10d0980000)), Verdict::Skip(refusal::binding_kind(BindingKind::ImageArray(0))));
     assert_eq!(count(&r.take(), "draw "), 0);
 }
 
@@ -720,7 +706,7 @@ fn an_image_and_a_sampler_a_shader_wrote_are_resolved_on_the_device_into_the_bin
     let (vs, ps, named) = textured(0x1000, 0x10_0100);
     let mut ps = ps.unwrap();
     let words = |n: u32| (0..n).map(|k| Src::Chain(Chain { base: 0x10_0000, ops: vec![Op::Deref32(4 * k)] })).collect::<Vec<_>>();
-    ps.gpu_res = vec![GpuRes { res: 0, kind: Kind::Image, words: words(8) }, GpuRes { res: 1, kind: Kind::Sampler, words: words(4) }];
+    ps.gpu_res = vec![GpuRes { res: 0, kind: Kind::Image, words: words(8), table: false }, GpuRes { res: 1, kind: Kind::Sampler, words: words(4), table: false }];
     *r.script.borrow_mut() = Some(Ok((vs, Some(ps))));
     r.store = Store(Ok(bindless_program(named, vec![(GfxStage::Pixel, 0, 7), (GfxStage::Pixel, 1, 8)], vec![(GfxStage::Vertex, 0, 1)])));
     assert_eq!(r.auto(&regs), Verdict::Done);
@@ -748,7 +734,7 @@ fn a_gpu_written_image_in_a_program_that_is_not_bindless_is_refused_by_name() {
     let regs = regs_with(0x10d0980000);
     script_textured(&mut r, 0x1000, 0x10_0100);
     if let Some(Ok((_, Some(ps)))) = r.script.borrow_mut().as_mut() {
-        ps.gpu_res.push(GpuRes { res: 0, kind: Kind::Image, words: (0..8).map(|k| Src::Chain(Chain { base: 0x10_0000, ops: vec![Op::Deref32(4 * k)] })).collect() });
+        ps.gpu_res.push(GpuRes { res: 0, kind: Kind::Image, words: (0..8).map(|k| Src::Chain(Chain { base: 0x10_0000, ops: vec![Op::Deref32(4 * k)] })).collect(), table: false });
     }
     assert_eq!(r.auto(&regs), Verdict::Skip(resolve::refusal::NOT_BINDLESS));
     let log = r.take();

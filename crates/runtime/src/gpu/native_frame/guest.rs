@@ -277,6 +277,32 @@ impl Guest<'_> {
         }
     }
 
+    /// The dword at `addr`, or (a shader of the frame wrote it) the one-op chain the device follows to it: the words of an image
+    /// table's entries, read by the CPU where it holds them and by the device where it does not.
+    pub(super) fn word_src(&self, addr: u64) -> Result<Src, Why> {
+        if self.gpu_written(addr, 4) {
+            return Ok(Src::Chain(Chain { base: addr, ops: vec![Op::Deref32(0)] }));
+        }
+        self.word(addr).map(Src::Known)
+    }
+
+    /// The address a pointer made of two descriptor words holds (an image table's base, `Resource::dwords` of two words), as
+    /// the address (known, or the chain the device follows to the pointer) and the bias to add to it: the words are the
+    /// halves of `ptr + bias`, or the dword pair stored at `off` from `ptr`, or both known. Any other form is not resolved.
+    pub(super) fn pair_addr(&self, d: &[Prov], user: &[u32], code_base: u64) -> Result<(Addr, u32), Why> {
+        match d {
+            [Prov::PtrLo(p0, b0), Prov::PtrHi(p1, b1)] if p0 == p1 && b0 == b1 => Ok((self.chain_ptr(p0, user, code_base)?, *b0)),
+            [Prov::Mem(p0, o0), Prov::Mem(p1, o1)] if p0 == p1 && *o1 == o0.wrapping_add(4) => {
+                Ok((self.chain_ptr(&Ptr::Mem(Box::new(p0.clone()), *o0), user, code_base)?, 0))
+            }
+            [lo, hi] => match (self.chain_prov(lo, user, code_base)?, self.chain_prov(hi, user, code_base)?) {
+                (Val::Known(l), Val::Known(h)) => Ok((Addr::Known(u64::from(l) | u64::from(h) << 32), 0)),
+                _ => Err(Why::new(refusal::DESC_UNRESOLVED)),
+            },
+            _ => Err(Why::new(refusal::DESC_UNRESOLVED)),
+        }
+    }
+
     /// `prov`, or the chain the device follows to the value (see `chain_ptr`).
     pub(super) fn chain_prov(&self, p: &Prov, user: &[u32], code_base: u64) -> Result<Val, Why> {
         match p {

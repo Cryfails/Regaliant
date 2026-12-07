@@ -1020,6 +1020,27 @@ impl NativeStages {
         let mut specs: Vec<ResSpec> = Vec::with_capacity(plan.resources.len());
         let mut gpu: Vec<GpuRes> = Vec::new();
         for (i, res) in plan.resources.iter().enumerate() {
+            if res.kind == ResKind::ImageTable {
+                // The entries of an image table: 32 bytes each from the table's base, as many as `table_entries` proves (a V#'s
+                // range, or the length the analysis proved for a pointer; None, or more than the `IMAGE_TABLE_LEN` entries the
+                // translation indexes, is refused by name, never cut: an index past the cut would read an entry the shader never
+                // had). A table (or an entry) a shader of the frame wrote is resolved on the device over the same count, and
+                // its spec is the stored pair's, as for an image.
+                match compute::read_table(guest, res, user, addr, true).map_err(refused)? {
+                    compute::TableRead::Cpu(entries, _) => {
+                        let first = entries.iter().flatten().next().ok_or(failed("image_table_unusable"))?;
+                        let dim = ImageDim::from_type(first.ty, first.depth).ok_or(failed("image_table_unusable"))?;
+                        specs.push(ResSpec::Image { dim, class: compute::num_class(first.format), depth: false });
+                        resources.push(Resolved::ImageTable(entries));
+                    }
+                    compute::TableRead::Device(entries) => {
+                        specs.push(ResSpec::Sampler);
+                        resources.push(Resolved::ImageTable(Vec::new()));
+                        gpu.push(GpuRes { res: i, kind: Kind::Image, words: entries.into_iter().flatten().collect(), table: true });
+                    }
+                }
+                continue;
+            }
             let mut w = [0u32; 8];
             let mut words: Vec<Src> = Vec::with_capacity(res.dwords.len().min(8));
             let mut any_gpu = false;
@@ -1042,22 +1063,21 @@ impl NativeStages {
                     ResKind::Image => {
                         specs.push(ResSpec::Sampler);
                         resources.push(Resolved::Image(Tsharp::decode(&[0; 8])));
-                        gpu.push(GpuRes { res: i, kind: Kind::Image, words });
+                        gpu.push(GpuRes { res: i, kind: Kind::Image, words, table: false });
                     }
                     ResKind::Sampler => {
                         specs.push(ResSpec::Sampler);
                         resources.push(Resolved::Sampler([0; 4]));
-                        gpu.push(GpuRes { res: i, kind: Kind::Sampler, words });
+                        gpu.push(GpuRes { res: i, kind: Kind::Sampler, words, table: false });
                     }
                     // A buffer a shader wrote the V# of is read by its device address (the dyn_buffers form of the pair): the
                     // device resolves it before the draw, and its spec is the stored pair's (`stages`).
                     ResKind::Buffer => {
                         specs.push(ResSpec::Buffer { format: 0, dst_sel: 0 });
                         resources.push(Resolved::Buffer(Vsharp::decode(&[0; 4])));
-                        gpu.push(GpuRes { res: i, kind: Kind::Buffer, words });
+                        gpu.push(GpuRes { res: i, kind: Kind::Buffer, words, table: false });
                     }
-                    // The entries of an image table are found by the CPU reading the table: not through words it cannot read.
-                    ResKind::ImageTable => return Err(failed(super::resolve::refusal::REFUSED)),
+                    ResKind::ImageTable => unreachable!("an image table is read above"),
                     ResKind::Global => unreachable!("refused above"),
                 }
                 continue;
@@ -1093,40 +1113,7 @@ impl NativeStages {
                     specs.push(ResSpec::Sampler);
                     resources.push(Resolved::Sampler([w[0], w[1], w[2], w[3]]));
                 }
-                ResKind::ImageTable => {
-                    // Entries of 32 bytes (T#s) from the table's base: a V#'s range, or, from a pointer (a T#-sized s_load
-                    // at a run-time offset), as many as the offset register is proven to reach (`Resource::proven_extent`,
-                    // `rdna::tableidx`). A pointer table whose offset is not proven bounded has no length: refused by name.
-                    let (tbase, bytes) = if res.dwords.len() == 2 {
-                        (u64::from(w[0]) | (u64::from(w[1]) << 32), res.proven_extent.map(u64::from))
-                    } else {
-                        let v = Vsharp::decode(&w);
-                        (v.base, v.byte_size())
-                    };
-                    // None, or more than the `IMAGE_TABLE_LEN` entries the translation indexes, is refused by name, never cut
-                    // (an index past the cut would read an entry the shader never had).
-                    let n = compute::table_entries(res.dwords.len() == 2, res.written, bytes).map_err(failed)?;
-                    let mut entries = Vec::with_capacity(n as usize);
-                    let mut first: Option<(ImageDim, u16)> = None;
-                    for k in 0..n {
-                        let a = tbase + 32 * k;
-                        let mut d = [0u32; 8];
-                        for (j, dw) in d.iter_mut().enumerate() {
-                            // Every word error (not proven, a gap, written by the GPU) is a named refusal.
-                            *dw = guest.word(a + 4 * j as u64).map_err(refused)?;
-                        }
-                        let t = Tsharp::decode(&d);
-                        let dim = ImageDim::from_type(t.ty, t.depth);
-                        let usable = t.base != 0 && crate::gpu::images::vk_format(t.format).is_some() && dim.is_some() && first.is_none_or(|(fd, _)| Some(fd) == dim);
-                        if usable && first.is_none() {
-                            first = Some((dim.unwrap(), t.format));
-                        }
-                        entries.push(usable.then_some(t));
-                    }
-                    let (dim, format) = first.ok_or(failed("image_table_unusable"))?;
-                    specs.push(ResSpec::Image { dim, class: compute::num_class(format), depth: false });
-                    resources.push(Resolved::ImageTable(entries));
-                }
+                ResKind::ImageTable => unreachable!("an image table is read above"),
             }
         }
         Ok((specs, resources, gpu))

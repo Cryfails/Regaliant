@@ -1140,23 +1140,74 @@ enum Bound {
     Table { res: usize, binding: u32, spec: ResSpec, entries: Vec<(u32, [u32; 8], Surface)>, failed: Vec<(u32, String, u64)>, len: u32 },
 }
 
-/// The entries of the image table resource `res` (its descriptor words `w`: a pointer, or a V#): T#s of 32 bytes from
-/// the table's base: as many as `table_entries` proves (a V#'s range check, or the length the analysis proved for a pointer;
-/// at most `tr::IMAGE_TABLE_LEN`, the length of the table block; a table whose length is not proven is refused by the
-/// name `table_entries` gives, never cut at a guess). An entry is usable when its words read, it has a base
-/// and a format the device has, a dimension, and the dimension of the first usable entry. A word the save does not prove
-/// or one a dispatch wrote refuses the dispatch (as every descriptor word does); any other unreadable word is an
-/// unusable entry, with its own name in the second part.
-fn read_table(guest: &Guest<'_>, res: &rdna::analysis::Resource, w: &[u32; 8]) -> Result<(Vec<Option<Tsharp>>, Vec<(u32, &'static str)>), Why> {
-    let (tbase, bytes) = if res.dwords.len() == 2 {
-        (u64::from(w[0]) | (u64::from(w[1]) << 32), res.proven_extent.map(u64::from))
+/// How an image table's entries are had: read by the CPU (every word of them in the save, or written by a command the CPU has the
+/// result of), or resolved on the device before the command (a word of an entry, or the table's own address, is one a shader of
+/// the frame wrote: each entry is a job of the resolver, `Job::table_entry`).
+pub(super) enum TableRead {
+    /// The entries (None: no usable T#) and the entries whose words could not be read, with the name of why.
+    Cpu(Vec<Option<Tsharp>>, Vec<(u32, &'static str)>),
+    /// The eight words of each entry: known, or the chain the device follows to them.
+    Device(Vec<[Src; 8]>),
+}
+
+/// The entries of the image table resource `res`: T#s of 32 bytes from the table's base, as many as `table_entries` proves (a
+/// V#'s range check, or the length the analysis proved for a pointer; at most `tr::IMAGE_TABLE_LEN`, the length of the table
+/// block; a table whose length is not proven is refused by the name `table_entries` gives, never cut at a guess). The count
+/// does not depend on the contents, so a table a shader wrote is resolved over the same count. An entry is usable when its
+/// words read, it has a base and a format the device has, a dimension, and the dimension of the first usable entry. A word the
+/// save does not prove refuses the dispatch (as every descriptor word does); any other unreadable word is an unusable entry,
+/// with its own name in the second part (`strict`: every word error refuses, as a draw's stage decode does). A V# a shader wrote has no range the CPU can check: `image_table_unchecked`.
+pub(super) fn read_table(guest: &Guest<'_>, res: &rdna::analysis::Resource, user: &[u32], code_base: u64, strict: bool) -> Result<TableRead, Why> {
+    let ptr_form = res.dwords.len() == 2;
+    let (addr, bias, bytes) = if ptr_form {
+        let (addr, bias) = guest.pair_addr(&res.dwords, user, code_base)?;
+        (addr, u64::from(bias), res.proven_extent.map(u64::from))
     } else {
-        let v = Vsharp::decode(w);
-        (v.base, v.byte_size())
+        let mut w = [0u32; 8];
+        for (k, p) in res.dwords.iter().take(8).enumerate() {
+            match guest.chain_prov(p, user, code_base)? {
+                Val::Known(v) => w[k] = v,
+                Val::Gpu(c) => return Err(Why::at(refusal::IMAGE_TABLE_UNCHECKED, c.base)),
+            }
+        }
+        let v = Vsharp::decode(&w);
+        (Addr::Known(v.base), 0, v.byte_size())
     };
-    let n = table_entries(res.dwords.len() == 2, res.written, bytes).map_err(|name| Why::at(name, tbase))?;
+    let first_addr = match &addr {
+        Addr::Known(a) => *a + bias,
+        Addr::Gpu(c) => c.base,
+    };
+    let n = table_entries(ptr_form, res.written, bytes).map_err(|name| Why::at(name, first_addr))?;
     // The device's own limits for a table of this many entries (`nonuniform_indexing_missing`, `table_over_update_after_bind_limit`).
-    super::bindless::table_gate(n).map_err(|name| Why::at(name, tbase))?;
+    super::bindless::table_gate(n).map_err(|name| Why::at(name, first_addr))?;
+    let on_device = match &addr {
+        Addr::Gpu(_) => true,
+        Addr::Known(a) => guest.gpu_written(*a + bias, 32 * n),
+    };
+    if on_device {
+        let mut entries = Vec::with_capacity(n as usize);
+        for k in 0..n {
+            let mut words: Vec<Src> = Vec::with_capacity(8);
+            for j in 0..8u64 {
+                let off = bias + 32 * k + 4 * j;
+                words.push(match &addr {
+                    Addr::Known(a) => guest.word_src(*a + off)?,
+                    Addr::Gpu(c) => {
+                        if c.ops.len() >= rdna::kernels::RESOLVE_MAX_OPS {
+                            return Err(Why::at(super::resolve::refusal::REFUSED, c.base));
+                        }
+                        let mut c = c.clone();
+                        c.ops.push(super::resolve::Op::Deref32(u32::try_from(off).map_err(|_| Why::at(super::resolve::refusal::REFUSED, c.base))?));
+                        Src::Chain(c)
+                    }
+                });
+            }
+            entries.push(<[Src; 8]>::try_from(words).expect("eight words"));
+        }
+        return Ok(TableRead::Device(entries));
+    }
+    let Addr::Known(tbase) = addr else { unreachable!("a chain is on the device") };
+    let tbase = tbase + bias;
     let mut entries = Vec::with_capacity(n as usize);
     let mut unread = Vec::new();
     let mut first: Option<ImageDim> = None;
@@ -1167,7 +1218,7 @@ fn read_table(guest: &Guest<'_>, res: &rdna::analysis::Resource, w: &[u32; 8]) -
         for (j, dw) in d.iter_mut().enumerate() {
             match guest.word(a + 4 * j as u64) {
                 Ok(v) => *dw = v,
-                Err(e) if e.verdict == refusal::DESC_NOT_PROVEN || e.verdict == refusal::DESC_GPU_WRITTEN_LOAD => return Err(e),
+                Err(e) if strict || e.verdict == refusal::DESC_NOT_PROVEN => return Err(e),
                 Err(e) => {
                     why = Some(e.verdict);
                     break;
@@ -1185,7 +1236,15 @@ fn read_table(guest: &Guest<'_>, res: &rdna::analysis::Resource, w: &[u32; 8]) -
         }
         entries.push(usable.then_some(t));
     }
-    Ok((entries, unread))
+    Ok(TableRead::Cpu(entries, unread))
+}
+
+/// The jobs of a device-resolved image table: one per entry, each writing the bindless index of its T# into its entry of the
+/// command's table block (`bindless::table_block` writes the entries the CPU knows). An entry the device cannot have is the null
+/// slot and no hole (`Job::table_entry`): the shader's own refusal names the entry when a lane selects it.
+fn table_jobs(plan: &Plan, res: usize, binding: u32, entries: Vec<[Src; 8]>) -> Vec<Job> {
+    let at = tr::table_block_offset(plan) + tr::IMAGE_TABLE_LEN * tr::table_slot(plan, res);
+    entries.into_iter().enumerate().map(|(k, w)| Job::table_entry(w.to_vec(), at + k as u32, binding)).collect()
 }
 
 impl Bound {
@@ -1504,8 +1563,11 @@ impl SeamCompute {
                 return Ok(None);
             }
             if res.kind == ResKind::ImageTable {
-                // The view kind of the table's first usable entry, as the store records it.
-                return Ok(table_spec(&read_table(&guest, res, &w)?.0));
+                // The view kind of the table's first usable entry, as the store records it (a table a shader wrote: the stored variant's).
+                return Ok(match read_table(&guest, res, &user, code_base, false)? {
+                    TableRead::Cpu(entries, _) => table_spec(&entries),
+                    TableRead::Device(_) => None,
+                });
             }
             if res.kind == ResKind::Buffer {
                 return Ok(Some(buffer_spec(res.formatted, &Vsharp::decode(&w))));
@@ -1818,8 +1880,17 @@ impl SeamCompute {
                         let out = (tr::bind_info_offset(plan) as usize + tr::BIND_INFO_DWORDS as usize * i) as u32;
                         jobs.push(if res.kind == ResKind::Image { Job::image(gpu_words, out, slot.binding) } else { Job::sampler(gpu_words, out, slot.binding) });
                     }
-                    // The entries of an image table are found by the CPU reading the table: not through words it cannot read.
-                    ResKind::ImageTable => return Err(Why::at(super::resolve::refusal::REFUSED, first)),
+                    // A table whose own address or length words a shader wrote: its entries are resolved over the count the
+                    // analysis proves (`read_table`: a V# a shader wrote has no length the CPU can check).
+                    ResKind::ImageTable => {
+                        if !bindless {
+                            return Err(Why::at(super::resolve::refusal::NOT_BINDLESS, first));
+                        }
+                        match read_table(&guest, res, &user, code_base, false)? {
+                            TableRead::Device(entries) => jobs.extend(table_jobs(plan, i, slot.binding, entries)),
+                            TableRead::Cpu(..) => return Err(Why::at(super::resolve::refusal::REFUSED, first)),
+                        }
+                    }
                     ResKind::Global => unreachable!("refused above"),
                 }
                 continue;
@@ -1928,7 +1999,17 @@ impl SeamCompute {
                 ResKind::ImageTable => {
                     // The entries of the table, each a view of the table's one kind (the stored program's spec) or the null
                     // slot with its reason: the shader's own refusal names an entry only when a lane selects it.
-                    let (read, unread) = read_table(&guest, res, &w)?;
+                    let (read, unread) = match read_table(&guest, res, &user, code_base, false)? {
+                        TableRead::Cpu(read, unread) => (read, unread),
+                        // A table a shader of the frame wrote words of: each entry is resolved on the device.
+                        TableRead::Device(entries) => {
+                            if !bindless {
+                                return Err(Why::at(super::resolve::refusal::NOT_BINDLESS, at.packet));
+                            }
+                            jobs.extend(table_jobs(plan, i, slot.binding, entries));
+                            continue;
+                        }
+                    };
                     let uses = analysed.image_uses.get(i).copied().unwrap_or_default();
                     let mut entries = Vec::new();
                     let mut failed: Vec<(u32, String, u64)> = Vec::new();
@@ -2090,7 +2171,7 @@ impl SeamCompute {
                                 super::bindless::TableEntry { index: *k, words: *words, view: surface.view, layout, purpose, base: surface.base }
                             })
                             .collect();
-                        let (indices, slot_failed) = super::bindless::table_block(*binding, &known).map_err(Why::new)?;
+                        let (indices, slot_failed) = super::bindless::table_block_with(*binding, &known, &mut |view, layout, binding, key| self.gpu.slot_sampled(view, layout, binding, key));
                         block[at_table..at_table + indices.len()].copy_from_slice(&indices);
                         failed.extend(slot_failed);
                         if !failed.is_empty() || *len < tr::IMAGE_TABLE_LEN {

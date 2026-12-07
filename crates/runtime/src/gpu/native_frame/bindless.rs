@@ -444,21 +444,30 @@ pub struct TableEntry {
 /// view and, for a view the table has not seen, one descriptor write (update after bind); nothing is written per draw for a
 /// view already in the table. Draw and dispatch lanes both build their table blocks here.
 pub fn table_block(binding: u32, entries: &[TableEntry]) -> Result<(Vec<u32>, Vec<(u32, String, u64)>), &'static str> {
+    let mut table = table().map_err(|_| UNAVAILABLE)?;
+    Ok(table_block_with(binding, entries, &mut |view, layout, binding, key| table.sampled(view, layout, binding, Some(key))))
+}
+
+/// `table_block` with the table's slot call given (the compute lane asks its own device interface, which a test replaces).
+pub fn table_block_with(
+    binding: u32,
+    entries: &[TableEntry],
+    slot_of: &mut dyn FnMut(vk::ImageView, vk::ImageLayout, u32, Key) -> Result<Slot, &'static str>,
+) -> (Vec<u32>, Vec<(u32, String, u64)>) {
     let mut block = vec![0u32; tr::IMAGE_TABLE_LEN as usize];
     let mut failed = Vec::new();
-    let mut table = table().map_err(|_| UNAVAILABLE)?;
     for e in entries {
         if e.index >= tr::IMAGE_TABLE_LEN {
             failed.push((e.index, TABLE_INDEX_OVER.to_string(), e.base));
             continue;
         }
-        match table.sampled(e.view, e.layout, binding, Some(Key::tsharp(&e.words, e.purpose))) {
+        match slot_of(e.view, e.layout, binding, Key::tsharp(&e.words, e.purpose)) {
             Ok(slot) if slot.binding == binding => block[e.index as usize] = slot.index,
             Ok(_) => failed.push((e.index, BINDING_DIFFERS.to_string(), e.base)),
             Err(name) => failed.push((e.index, name.to_string(), e.base)),
         }
     }
-    Ok((block, failed))
+    (block, failed)
 }
 
 /// The device has no non-uniform indexing of sampled image arrays (`shaderSampledImageArrayNonUniformIndexing`) or no update after
@@ -498,6 +507,11 @@ pub fn table_gate_of(f: &TableFacts, images: u64, samplers: u64) -> Result<(), &
 
 /// The device's facts for `table_gate_of`, read once.
 fn table_facts() -> TableFacts {
+    // A unit test with no device (the gate itself is tested over every value by `table_gate_of`).
+    #[cfg(test)]
+    if crate::gpu::vk::try_ctx().is_none() {
+        return TableFacts { nonuniform_sampled: true, update_after_bind_sampled: true, max_sampled: u32::MAX, max_samplers: u32::MAX };
+    }
     static FACTS: OnceLock<TableFacts> = OnceLock::new();
     *FACTS.get_or_init(|| {
         let c = ctx();
@@ -1085,6 +1099,44 @@ mod tests {
         assert_eq!(PUSH_BYTES, 4 + 4 + 4 + 4 + 8);
         assert_eq!(tr::sgpr_pc_offset(tr::Stage::Fragment) + 4, 8);
     }
+    fn entry(index: u32) -> TableEntry {
+        TableEntry { index, words: [index; 8], view: vk::ImageView::null(), layout: vk::ImageLayout::GENERAL, purpose: Purpose::Sampled, base: 0x1000 + u64::from(index) }
+    }
+
+    /// The table block over the whole range of entry indices: a slot in the translation's own array goes in its entry; an index past
+    /// the block, a slot in another array and a slot the table cannot give are the null slot with the name of why, and nothing else
+    /// in the block moves.
+    #[test]
+    fn a_table_block_holds_each_entrys_slot_and_names_every_entry_it_cannot_have() {
+        let array = 7;
+        let asked = std::cell::RefCell::new(Vec::new());
+        let mut give = |_: vk::ImageView, _: vk::ImageLayout, binding: u32, key: Key| {
+            asked.borrow_mut().push(key);
+            let n = asked.borrow().len();
+            match n {
+                4 => Err("slot_pool_full"),
+                5 => Ok(Slot { binding: binding + 1, index: 99 }),
+                n => Ok(Slot { binding, index: 100 + n as u32 }),
+            }
+        };
+        let entries: Vec<TableEntry> = [0, 1, 63, 2, 3, 64, u32::MAX].iter().map(|&i| entry(i)).collect();
+        let (block, failed) = table_block_with(array, &entries, &mut give);
+        assert_eq!(block.len(), tr::IMAGE_TABLE_LEN as usize);
+        // Entries 0, 1, 63 got slots 101, 102, 103; entry 2 had none; entry 3 was in another array; 64 and the last are past the block.
+        assert_eq!((block[0], block[1], block[63]), (101, 102, 103));
+        assert!(block.iter().enumerate().all(|(i, &w)| matches!(i, 0 | 1 | 63) || w == 0));
+        assert_eq!(failed, vec![
+            (2, "slot_pool_full".to_string(), 0x1002),
+            (3, BINDING_DIFFERS.to_string(), 0x1003),
+            (64, TABLE_INDEX_OVER.to_string(), 0x1040),
+            (u32::MAX, TABLE_INDEX_OVER.to_string(), 0x1000 + u64::from(u32::MAX)),
+        ]);
+        // The slot was asked once for each entry that is in the block, by the T# words as the key (the same words, the same key).
+        assert_eq!(asked.borrow().len(), 5);
+        assert_eq!(asked.borrow()[0], Key::tsharp(&[0; 8], Purpose::Sampled));
+        assert_eq!(table_block_with(array, &[], &mut give).0, vec![0u32; tr::IMAGE_TABLE_LEN as usize]);
+    }
+
     fn facts(nonuniform: bool, uab: bool, max_sampled: u32, max_samplers: u32) -> TableFacts {
         TableFacts { nonuniform_sampled: nonuniform, update_after_bind_sampled: uab, max_sampled, max_samplers }
     }

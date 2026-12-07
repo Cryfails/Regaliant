@@ -1148,7 +1148,6 @@ impl StageIo {
                 #[cfg(not(feature = "loop-watchdog"))]
                 BindingKind::Watchdog => return Err(cs_refusal::LOOP_WATCHDOG_NOT_BUILT),
                 BindingKind::StorageImage(res) => Item::StorageImage { binding: b.binding, res },
-                BindingKind::ImageArray(res) => Item::ImageTable { binding: b.binding, res },
                 other => return Err(refusal::binding_kind(other)),
             });
         }
@@ -1333,7 +1332,6 @@ fn check_program(program: &GraphicsProgram, stage: GfxStage, items: &[Item]) -> 
             Item::Buffer { res, .. } => named(res, BindKind::Buffer),
             Item::Address { res } => program.addressed.contains(&(stage, res as u32)),
             Item::Image { res, .. } => named(res, BindKind::Image),
-            Item::ImageTable { res, .. } => named(res, BindKind::ImageTable),
             Item::Sampler { res, .. } => named(res, BindKind::Sampler),
             Item::CompareSampler { binding, res } => program.compare_samplers.contains(&(stage, res as u32, binding)),
             #[cfg(feature = "loop-watchdog")]
@@ -2735,6 +2733,10 @@ impl DrawLane {
                         // The table block: the bindless index of each of the 64 entries. An entry with no view, or one that
                         // is not the stored translation's kind of view, holds 0 (the null slot) and its reason: the
                         // shader's own refusal names it only when a lane selects it.
+                        // A table a shader wrote is filled by its jobs (below), over the count its words prove.
+                        if io.gpu_res.iter().any(|g| g.table && g.res == res) {
+                            continue;
+                        }
                         let entries = io.table(res)?;
                         super::bindless::table_gate(entries.len().min(tr::IMAGE_TABLE_LEN as usize) as u64)?;
                         let at_table = table_at + tr::IMAGE_TABLE_LEN as usize * io.resources[..res].iter().filter(|r| matches!(r, Resolved::ImageTable(_))).count();
@@ -2778,6 +2780,16 @@ impl DrawLane {
             for g in &io.gpu_res {
                 if !program.bindless {
                     return Err(resolve::refusal::NOT_BINDLESS);
+                }
+                if g.table {
+                    // An image table a shader wrote (the table or its entries): one job per entry, each writing its bindless index
+                    // to its entry of the table block; an entry the device cannot have is the null slot (`Job::table_entry`).
+                    let expect = program.bindless_slots.iter().find(|(s, r, _)| *s == stage && *r as usize == g.res).map(|b| b.2).ok_or(refusal::STORE_BINDINGS_DIFFER)?;
+                    let at_table = (table_at + tr::IMAGE_TABLE_LEN as usize * io.resources[..g.res].iter().filter(|r| matches!(r, Resolved::ImageTable(_))).count()) as u32;
+                    for (k, w) in g.words.chunks(8).enumerate() {
+                        stage_jobs.push(Job::table_entry(w.to_vec(), at_table + k as u32, expect));
+                    }
+                    continue;
                 }
                 let out = (bind_at + tr::BIND_INFO_DWORDS as usize * g.res) as u32;
                 stage_jobs.push(match g.kind {

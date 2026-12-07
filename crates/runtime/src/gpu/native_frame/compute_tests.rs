@@ -1565,11 +1565,15 @@ mod seam_consumer {
         assert_eq!(t.gpu.lock().requests[0].0, array + 3);
     }
 
-    /// s_load_dwordx8 s[8:15], s[0:1], s2; s_waitcnt; image_load v[4:7], v[0:2], s[8:15]; buffer_store_dwordx4 v[4:7], v0, s[4:7].
+    /// s_and_b32 s2, s2, 3; s_lshl_b32 s2, s2, 5; s_load_dwordx8 s[8:15], s[0:1], s2; s_waitcnt; image_load v[4:7], v[0:2], s[8:15]; buffer_store_dwordx4 v[4:7], v0, s[4:7].
     fn table_program() -> Vec<u32> {
         use rdna::tables::{MIMG, MUBUF};
         let op = |t: &[(u16, &str)], n: &str| t.iter().find(|(_, x)| x.split('/').next() == Some(n)).unwrap().0 as u32;
         vec![
+            // s_and_b32 s2, s2, 3; s_lshl_b32 s2, s2, 5: the offset of the entry picked at run time is a whole number of entries, at
+            // most three in (the proven extent: four entries, 128 bytes).
+            (0b10 << 30) | (op(rdna::tables::SOP2, "s_and_b32") << 23) | (2 << 16) | ((128 + 3) << 8) | 2,
+            (0b10 << 30) | (op(rdna::tables::SOP2, "s_lshl_b32") << 23) | (2 << 16) | ((128 + 5) << 8) | 2,
             0xf40c_0200, 0x0400_0000, 0xbf8c_c07f,
             (0x3C << 26) | (op(MIMG, "image_load") << 18) | (0xF << 8) | (1 << 3),
             4 << 8 | 2 << 16,
@@ -1649,6 +1653,79 @@ mod seam_consumer {
             ("image_table_entry:beyond_entries", 0),
         ]);
         assert!(holes.iter().all(|h| h.at.is_some_and(|a| a.seq == at().seq)));
+    }
+
+    /// A table whose entries a shader of the frame wrote words of is resolved on the device over the extent the analysis proves: one
+    /// job for each entry, the words the walk holds as the shader's chains and the others the save's own, each writing the slot index
+    /// of its entry into the table block. Nothing is written to the table by the CPU and nothing of the shader's words is read.
+    #[test]
+    fn a_table_a_shader_wrote_is_resolved_on_the_device_over_the_proven_extent_and_its_words_are_not_read() {
+        use crate::gpu::native_frame::resolve::{Kind, Src};
+        let words = table_program();
+        let p = hash_of(&words);
+        let insts = rdna::decode_program(&words).unwrap();
+        let plan = rdna::analysis::analyze_opts(&insts, 8, 0, false);
+        let array = rdna::translate::bindless_sampled_binding(0, NumClass::Float);
+        let float2d = ResSpec::Image { dim: ImageDim::D2, class: NumClass::Float, depth: false };
+        let rsrc2 = (8 << 1) | (1 << 7);
+        let mut t = bindless_rig(&words, p, rsrc2,
+            vec![buffer(0, false), CsBinding { res: 1, kind: BindKind::ImageTable, writes: false }, buffer(2, true)],
+            vec![slot(0, 3, ResSpec::Global), slot(1, array, float2d), slot(2, 2, raw_buffer())], 3);
+        let entries = TABLE + 0x200;
+        put(&mut t.arena.bytes, entries, &[0x1000, 1 << 20, 0, 9 << 28, 0, 0, 0, 0]);
+        let mut r = regs_for(MEM + 0x800, entries);
+        r.set(Space::Sh, REG_RSRC2, rsrc2);
+        r.set(Space::Sh, REG_USER_DATA + 2, 70 * 32);
+        for (i, w) in vsharp(BUFFER, 256).iter().enumerate() {
+            r.set(Space::Sh, REG_USER_DATA + 4 + i as u32, *w);
+        }
+        t.ring = 0xA000_0000;
+        // The second entry's words (32 bytes from entries + 32) are the ones a shader of the frame wrote.
+        let run = std::mem::replace(&mut t.arena, memory(vec![]));
+        let arena = StaleArena { run, stale: GuestRange { base: entries + 32, len: 32 } };
+        let d = direct_packet([2, 1, 1], 0);
+        {
+            let mut cx = Ctx::replay(Io { arena: &arena, rec: &mut t.rec, holes: &mut t.holes }, &mut t.images, &t.store, &mut t.unrun);
+            cx.ring = t.ring;
+            assert_eq!(t.c.dispatch(&at(), &d, p, &r, &mut cx), Verdict::Done, "{:?}", t.holes.0);
+        }
+        let g = t.gpu.lock();
+        // 128 bytes proven (the offset is at most 3 << 5, plus its entry): four entries, four jobs, one dispatch of the resolver.
+        assert_eq!(g.resolved.len(), 1);
+        let jobs: Vec<_> = g.resolved[0].iter().filter(|j| j.kind == Kind::Image).collect();
+        assert_eq!(jobs.len(), 4, "{:?}", g.resolved[0].iter().map(|j| j.kind).collect::<Vec<_>>());
+        let at_table = rdna::translate::table_block_offset(&plan);
+        for (k, j) in jobs.iter().enumerate() {
+            assert_eq!((j.out, j.expect, j.flags), (at_table + k as u32, array, rdna::kernels::JOB_FLAG_TABLE_ENTRY), "entry {k}");
+            assert_eq!(j.words.len(), 8);
+        }
+        // Entries 0, 2 and 3: the save's words, as the CPU holds them. Entry 1: a chain each, the shader's.
+        assert!(jobs[0].words.iter().all(|w| matches!(w, Src::Known(_))), "{:?}", jobs[0].words);
+        assert!(jobs[1].words.iter().all(|w| matches!(w, Src::Chain(_))), "{:?}", jobs[1].words);
+        assert!(jobs[2..].iter().all(|j| j.words.iter().all(|w| matches!(w, Src::Known(_)))));
+        // The CPU wrote no slot of the table: the device does, and the block holds only what the jobs write.
+        assert_eq!(g.slot_writes, 0);
+        let b = &g.blocks[0];
+        assert!(b[at_table as usize..at_table as usize + 64].iter().all(|&w| w == 0));
+    }
+
+    /// The extent of a pointer table the analysis cannot bound is never guessed: the dispatch is refused by name (the program with
+    /// no mask before its table load).
+    #[test]
+    fn a_pointer_table_with_no_proven_extent_is_refused_by_name_and_nothing_is_resolved() {
+        let words = table_program()[2..].to_vec();
+        let p = hash_of(&words);
+        let array = rdna::translate::bindless_sampled_binding(0, NumClass::Float);
+        let float2d = ResSpec::Image { dim: ImageDim::D2, class: NumClass::Float, depth: false };
+        let rsrc2 = (8 << 1) | (1 << 7);
+        let mut t = bindless_rig(&words, p, rsrc2,
+            vec![buffer(0, false), CsBinding { res: 1, kind: BindKind::ImageTable, writes: false }, buffer(2, true)],
+            vec![slot(0, 3, ResSpec::Global), slot(1, array, float2d), slot(2, 2, raw_buffer())], 3);
+        let mut r = regs_for(MEM + 0x800, TABLE + 0x200);
+        r.set(Space::Sh, REG_RSRC2, rsrc2);
+        t.ring = 0xA000_0000;
+        assert_eq!(t.dispatch(&direct_packet([2, 1, 1], 0), p, &r), Verdict::Skip(refusal::IMAGE_TABLE_EXTENT));
+        assert!(t.gpu.lock().resolved.is_empty() && t.gpu.lock().runs.is_empty());
     }
 
     #[test]

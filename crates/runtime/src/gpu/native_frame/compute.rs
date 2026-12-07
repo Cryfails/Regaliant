@@ -19,7 +19,11 @@
 //! `Host`.
 
 use super::effects::Host;
-use super::guest::{Guest, Why, covered};
+use super::bindless::{Key, Purpose};
+use super::guest::{Addr, Guest, Val, Why, covered};
+use super::issue::arena::DeviceRuns;
+use super::resolve::{Chain, Job, Src};
+use rdna::translate::ring as rc;
 use super::regs::{Regs, Space};
 use ash::vk;
 use std::collections::{BTreeMap, HashMap};
@@ -80,11 +84,21 @@ pub mod refusal {
     /// The id has stored programs but the dispatch's own resource specs match none of them: the store holds no
     /// translation for those specs.
     pub const STORE_SPEC_UNMATCHED: &str = "store_resource_spec_unmatched";
+    /// A dispatch with a V# a shader of the frame wrote, and no dyn_buffers variant of its program in the store.
     pub const INITIATOR_BITS_UNKNOWN: &str = "initiator_bits_unknown";
     pub const PARTIAL_GROUP: &str = "partial_group";
     pub const REGS_DIFFER_HEADER: &str = "cs_regs_differ_header";
     pub const USER_SGPR_OVER_16: &str = "user_sgpr_over_16";
-    pub const DESC_BLOCK_GPU_WRITTEN: &str = "desc_block_gpu_written";
+    /// A word a shader of the frame wrote that the command reads where it takes no hint (a launch argument, what a skipped
+    /// command would have written): refused by name.
+    pub const DESC_GPU_WRITTEN_LOAD: &str = "desc_gpu_written_load";
+    /// A store, a Global pointer or a storage image reached through descriptor words a shader of the frame wrote: the CPU
+    /// must know the written range when it records the command (barriers, the ledgers).
+    pub const DESC_GPU_WRITTEN_STORE: &str = "desc_gpu_written_store";
+    /// A Global pointer a shader of the frame wrote the words of: the resolver has no pointer job (a V# or a T# only).
+    pub const DESC_GPU_GLOBAL_POINTER: &str = "desc_gpu_global_pointer";
+    /// A store through an image table (or an entry of one) a shader of the frame wrote: its entries are resolved for sampling only.
+    pub const DESC_GPU_WRITTEN_TABLE_STORE: &str = "desc_gpu_written_table_store";
     pub const BUFFER_UNRESOLVED: &str = "buffer_unresolved";
     pub const IMAGE_UNRESOLVED: &str = "image_unresolved";
     pub const SAMPLER_UNRESOLVED: &str = "sampler_unresolved";
@@ -118,6 +132,9 @@ pub mod refusal {
     /// A storage image with per-mip views that the dispatch cannot bind: a read of it, a view range over `MIP_VIEWS`, or
     /// levels the program's stores do not prove (`mipproof.rs`).
     pub const STORAGE_MIPS: &str = "storage_mips_unbindable";
+    pub const IMAGE_TABLE: &str = "image_table_unsupported";
+    /// A dispatch with an image table needs the GPU refusal ring's address (the shader appends to it); the context has none.
+    pub const RING_UNAVAILABLE: &str = "ring_unavailable";
     /// The store lowered a binding the dispatch cannot bind (a second image view, a comparing sampler, per-mip views).
     pub const BINDING_UNSUPPORTED: &str = "compute_binding_unsupported";
     pub const SGPR_BLOCK_TOO_LARGE: &str = "sgpr_block_too_large";
@@ -146,9 +163,19 @@ pub mod refusal {
     pub const UNRUN_WRITER_READ: &str = "unrun_writer_read";
     /// A skipped command may have written the indirect arguments the dispatch launches by.
     pub const INDIRECT_ARGS_UNRUN_WRITER: &str = "indirect_args_unrun_writer";
-    /// `--run-all`: the arguments a command that did not run may have written name a group count beyond the device's
-    /// `maxComputeWorkGroupCount` (Vulkan's rule for a dispatch): refused, never clamped.
+    /// An indirect dispatch whose argument words a shader of the frame wrote, and the dispatch needs them on the CPU (thread
+    /// dimensions, a start offset, or the replay's count check): the CPU reads no word a shader wrote. A native engine passes
+    /// the buffer to `vkCmdDispatchIndirect`, which reads the counts when it executes; the arguments that need arithmetic
+    /// (thread dimensions, a start) are the compute dispatch part's (the group counts are computed on the device).
+    pub const INDIRECT_ARGS_GPU_WRITTEN: &str = "indirect_args_gpu_written";
+    /// An indirect launch names a group count beyond the device's `maxComputeWorkGroupCount` (Vulkan's valid usage for
+    /// vkCmdDispatchIndirect): the args job (`resolve.rs`) launches nothing and the device names it after the fence, never clamped.
     pub const INDIRECT_GROUPS_OVER_LIMIT: &str = "indirect_groups_over_limit";
+    /// An indirect dispatch with a start offset (COMPUTE_START_X/Y/Z not 0): Vulkan has no indirect form of vkCmdDispatchBase, so
+    /// the launch cannot be made without reading the arguments (a translator workgroup-base contract is the part that clears it).
+    pub const INDIRECT_DISPATCH_START_OFFSET: &str = "indirect_dispatch_start_offset";
+    /// A SET_BASE the reader does not decode came since the last one that set the base this dispatch reads (`reader.rs`).
+    pub const SET_BASE_UNKNOWN: &str = "set_base_unknown";
 }
 
 /// How many entries an image table has, from its base's bytes (a V#'s range check, or the length the analysis proved for a
@@ -405,6 +432,33 @@ pub struct At {
     pub seq: u64,
 }
 
+/// The bits of a command key (`At::cmd`) that hold the queue's packet number.
+pub const CMD_SEQ_BITS: u32 = 40;
+
+impl At {
+    /// The command's key in the books (the unrun book's log, the taint book, the image store's ledger, the roots of a refusal):
+    /// the packet number is the queue's own, so two queues number their commands alike and the number alone names none.
+    pub fn cmd(&self) -> u64 {
+        (u64::from(self.queue & 0xFFFF) << CMD_SEQ_BITS) | (self.seq & ((1 << CMD_SEQ_BITS) - 1))
+    }
+}
+
+/// The packet number a command key (`At::cmd`) holds.
+pub fn cmd_seq(key: u64) -> u64 {
+    key & ((1 << CMD_SEQ_BITS) - 1)
+}
+
+/// A command key as the reports print it: `q<queue>#<packet number>` (`gfx` for the graphics queue), `cp` for none (`Unrun::NO_CMD`).
+pub fn cmd_name(key: u64) -> String {
+    if key == u64::MAX {
+        return "cp".to_string();
+    }
+    match key >> CMD_SEQ_BITS {
+        0xFFFF => format!("gfx#{}", cmd_seq(key)),
+        q => format!("q{q}#{}", cmd_seq(key)),
+    }
+}
+
 /// A range of guest memory.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct GuestRange {
@@ -614,6 +668,11 @@ pub struct ComputeObject {
     pub pipeline_layout: vk::PipelineLayout,
     pub push: bool,
     pub sgpr_pc: bool,
+    /// Images and samplers are in the bindless set (set 0, the program's own set is 1; `bindless.rs`).
+    pub bindless: bool,
+    /// The dyn_buffers variant (`Spec::addresses`, with `bindless`): the program reads its buffers through device addresses the
+    /// SGPR block holds (the address block), so none is a descriptor of its own set.
+    pub addresses: bool,
     pub local_size: [u32; 3],
 }
 
@@ -622,7 +681,7 @@ pub enum BindKind {
     Buffer,
     Image,
     Sampler,
-    /// A table of T#s read by index (`ResKind::ImageTable`): one binding of `IMAGE_TABLE_LEN` sampled images.
+    /// An image table (a bindless program's only: its entries' indices are in the SGPR block's table block).
     ImageTable,
 }
 
@@ -662,16 +721,20 @@ pub trait ComputeStore: Send + Sync {
 
     /// `compute`, choosing among several stored programs of one id by the dispatch's own resource specs. The default
     /// ignores them. A store that holds one id under several resource specs overrides it: exactly one match, else a
-    /// named refusal (`STORE_SPEC_UNMATCHED`, `STORE_SPEC_AMBIGUOUS`).
-    fn compute_for(&self, id: &ComputeId, specs: &DispatchSpecs) -> Result<CsProgram, &'static str> {
-        let _ = specs;
+    /// named refusal (`STORE_SPEC_UNMATCHED`, `STORE_SPEC_AMBIGUOUS`). `addresses`: a buffer's V# is written by a shader of
+    /// the frame, so only the dyn_buffers variants (`ComputeObject::addresses`) can serve the dispatch; otherwise only the
+    /// others can.
+    fn compute_for(&self, id: &ComputeId, specs: &DispatchSpecs, addresses: bool) -> Result<CsProgram, &'static str> {
+        let _ = (specs, addresses);
         self.compute(id)
     }
+
 }
 
 /// The resource specs a dispatch's own descriptors give, by the plan's resource index: `Some` for a buffer and an
 /// image (by `buffer_spec` and `image_spec`, the rule the store builds its programs' resource facts by), `None` for
-/// a global and a sampler.
+/// a global and a sampler, and for a resource whose descriptor words a shader of the frame wrote (the CPU cannot give
+/// its spec: the stored variant's is taken, and the device checks the descriptor against it).
 pub type DispatchSpecs = [Option<ResSpec>];
 
 /// The native store has no compute form yet (lane F, after g181 merges): every lookup misses.
@@ -710,7 +773,7 @@ impl ResourceResolver for Unresolved {
             BindKind::Buffer => refusal::BUFFER_UNRESOLVED,
             BindKind::Image => refusal::IMAGE_UNRESOLVED,
             BindKind::Sampler => refusal::SAMPLER_UNRESOLVED,
-            BindKind::ImageTable => refusal::IMAGE_UNRESOLVED,
+            BindKind::ImageTable => refusal::IMAGE_TABLE,
         })
     }
 }
@@ -758,7 +821,7 @@ impl ComputeConsumer {
                     Settle::Proven(_) => {}
                     Settle::Pending { q, tick } => {
                         if self.completion.complete_through(q) < tick.0 {
-                            return Err(Verdict::Skip(refusal::DESC_BLOCK_GPU_WRITTEN));
+                            return Err(Verdict::Skip(refusal::DESC_GPU_WRITTEN_LOAD));
                         }
                     }
                     Settle::Unknown(n) => return Err(Verdict::Skip(n)),
@@ -927,6 +990,8 @@ pub struct ResSlot {
     pub unsupported: Option<&'static str>,
     /// The binding is the per-mip array of a storage image (`BindingKind::StorageImageMips`): `MIP_VIEWS` storage views.
     pub mips: bool,
+    /// A buffer read through its device address (the dyn_buffers variant): no descriptor, `binding` means nothing.
+    pub address: bool,
 }
 
 /// What the lowering knows of a stored program's descriptor set, beyond `CsProgram`.
@@ -947,8 +1012,8 @@ pub trait ComputeSlotSource: Send + Sync {
     fn slots(&self, id: &ComputeId) -> Result<ComputeSlots, &'static str>;
 
     /// `slots` of the program `ComputeStore::compute_for` returned for `id` and `specs`. The default ignores them.
-    fn slots_for(&self, id: &ComputeId, specs: &DispatchSpecs) -> Result<ComputeSlots, &'static str> {
-        let _ = specs;
+    fn slots_for(&self, id: &ComputeId, specs: &DispatchSpecs, addresses: bool) -> Result<ComputeSlots, &'static str> {
+        let _ = (specs, addresses);
         self.slots(id)
     }
 }
@@ -991,6 +1056,60 @@ pub trait CsGpu {
     fn watchdog(&mut self) -> Result<vk::Buffer, &'static str>;
     /// A new frame: the ring starts over (the earlier frame is complete).
     fn reset(&mut self);
+    /// Records the check of the descriptor words a command stands on that a shader of the frame wrote (`resolve.rs`), after
+    /// `upload` copied the command's block (each job's `block`) and before the dispatch. Nothing by default.
+    /// Ok(true): it recorded the batch's dispatch; Ok(false): it joined the open batch (or had no job), nothing recorded.
+    #[allow(clippy::too_many_arguments)]
+    fn resolve(&mut self, cb: vk::CommandBuffer, jobs: &[Job], stamp: super::resolve::Stamp, seq: u32, queue: u32, ring: u64, runs: &DeviceRuns, uses: bool) -> Result<bool, &'static str> {
+        let _ = (cb, jobs, stamp, seq, queue, ring, runs, uses);
+        Ok(false)
+    }
+    /// Like `upload`, for a block the resolver kernel completes: in host-visible memory, written by the CPU before the submit and
+    /// by the kernel when its batch's dispatch executes (possibly before this command's place in the stream: an update recorded
+    /// in the stream would overwrite what the kernel wrote).
+    fn upload_resolved(&mut self, cb: vk::CommandBuffer, words: &[u32]) -> Result<(vk::Buffer, u64), &'static str> {
+        self.upload(cb, words)
+    }
+    /// The device address of `buffer` (a program that reads its buffers by address, `ComputeObject::addresses`).
+    fn address_of(&mut self, buffer: vk::Buffer) -> Result<u64, &'static str> {
+        let _ = buffer;
+        Err(refusal::BUFFER_UNRESOLVED)
+    }
+    /// The device address of the zero page (4 KiB of zeros: what an access outside a range reads), made and zeroed in `cb` at
+    /// the first call.
+    fn zero_page(&mut self, cb: vk::CommandBuffer) -> Result<u64, &'static str> {
+        let _ = cb;
+        Err(refusal::BUFFER_UNRESOLVED)
+    }
+    /// A bindless program (`ComputeObject::bindless`): binds the bindless table as set 0 of `cb`, once for each recording of it
+    /// (`recording` is another number when the command buffer is begun again after a submit). Nothing by default.
+    fn bind_table(&mut self, cb: vk::CommandBuffer, object: &ComputeObject, recording: u64) {
+        let _ = (cb, object, recording);
+    }
+    /// A bindless program: the fixed push range's sequence number, the refusal ring's address and the device address of the
+    /// dispatch's SGPR block (`bindless::PUSH_RANGE`, the two stage bases stay 0). Nothing by default.
+    fn push_fixed(&mut self, cb: vk::CommandBuffer, object: &ComputeObject, seq: u32, queue: u32, ring: u64, sgpr: u64) {
+        let _ = (cb, object, seq, queue, ring, sgpr);
+    }
+    /// The slot of a sampled view in `layout` in the bindless table's array `binding` (made at the first request; a later
+    /// request of the view is no descriptor write), and of a storage view and a sampler; `key` is the C4 entry of the
+    /// CPU's decode of the descriptor words.
+    fn slot_sampled(&mut self, view: vk::ImageView, layout: vk::ImageLayout, binding: u32, key: super::bindless::Key) -> Result<super::bindless::Slot, &'static str> {
+        let _ = (view, layout, binding, key);
+        Err(super::bindless::UNAVAILABLE)
+    }
+    fn slot_storage(&mut self, view: vk::ImageView, binding: u32, key: super::bindless::Key) -> Result<super::bindless::Slot, &'static str> {
+        let _ = (view, binding, key);
+        Err(super::bindless::UNAVAILABLE)
+    }
+    fn slot_sampler(&mut self, sampler: vk::Sampler, key: super::bindless::Key) -> Result<super::bindless::Slot, &'static str> {
+        let _ = (sampler, key);
+        Err(super::bindless::UNAVAILABLE)
+    }
+    /// A place for `bytes` of indirect arguments in the frame's ring (`Resolver::args_alloc`): (buffer, offset, device address).
+    fn args_alloc(&mut self, _bytes: u64) -> Result<(vk::Buffer, u64, u64), &'static str> {
+        Err(super::resolve::refusal::RESOLVER_UNAVAILABLE)
+    }
     /// `maxComputeWorkGroupCount`: the most groups one dispatch may launch in each dimension. A stand-in device without a
     /// limit says so (no limit).
     fn max_group_count(&self) -> [u32; 3] {
@@ -1011,7 +1130,16 @@ pub fn num_class(format: u16) -> NumClass {
 /// checks a dispatch against. A raw buffer (the program does not read its format) gives (0, 0), a formatted one the
 /// V#'s format and swizzle.
 pub fn buffer_spec(formatted: bool, v: &Vsharp) -> ResSpec {
-    if formatted { ResSpec::Buffer { format: v.format, dst_sel: v.dst_sel } } else { ResSpec::Buffer { format: 0, dst_sel: 0 } }
+    // One spec for every V# of a program (no variants): a formatted buffer takes its format and swizzle from its V# at run time
+    // (`FORMAT_RT`). A format with no run-time form (`rdna::translate::rt_format_entry` is 0) keeps its own format, which no
+    // stored program has: the dispatch is refused by the lookup's name.
+    if !formatted {
+        ResSpec::Buffer { format: 0, dst_sel: 0 }
+    } else if rdna::translate::rt_format_entry(v.format as u16) != 0 {
+        ResSpec::Buffer { format: rdna::translate::FORMAT_RT, dst_sel: 0 }
+    } else {
+        ResSpec::Buffer { format: v.format, dst_sel: v.dst_sel }
+    }
 }
 
 /// The spec of an image resource, by the same single rule: the dimension of the T#'s TYPE (`ImageDim::from_type`,
@@ -1020,6 +1148,14 @@ pub fn buffer_spec(formatted: bool, v: &Vsharp) -> ResSpec {
 pub fn image_spec(t: &Tsharp) -> Result<ResSpec, &'static str> {
     let dim = ImageDim::from_type(t.ty, t.depth).ok_or(refusal::IMAGE_TYPE_UNKNOWN)?;
     Ok(ResSpec::Image { dim, class: num_class(t.format), depth: false })
+}
+
+/// The spec of an image table resource: the dimension and number class of its first usable entry (the rule the store
+/// builds a table's one view kind by, and this consumer checks every entry's T# against: `image_spec` of the entry).
+/// None when no entry is usable.
+pub fn table_spec(entries: &[Option<Tsharp>]) -> Option<ResSpec> {
+    let t = entries.iter().flatten().next()?;
+    Some(ResSpec::Image { dim: ImageDim::from_type(t.ty, t.depth)?, class: num_class(t.format), depth: false })
 }
 
 /// A buffer resource placed on the device.
@@ -1034,21 +1170,130 @@ pub(super) struct Placed {
 }
 
 enum Bound {
-    Buffer { binding: u32, placed: Placed, stride: u32, limit: u32, written: bool },
-    Image { binding: u32, surface: Surface, written: bool, words: [u32; 8] },
+    Buffer { res: usize, binding: u32, placed: Placed, stride: u32, limit: u32, written: bool },
+    Image { res: usize, binding: u32, surface: Surface, written: bool, words: [u32; 8] },
     /// A storage image bound one view per level from the T#'s base: the view of each level (the last repeats past the T#'s
     /// last level) and the levels, counted from the base, the program's stores are proven to write.
-    Mips { binding: u32, surfaces: Vec<Surface>, levels: Vec<u32>, words: [u32; 8] },
-    /// The entries of an image table, read through its array binding.
-    Table { binding: u32, surfaces: Vec<Surface> },
-    Sampler { binding: u32, sampler: vk::Sampler },
+    Mips { res: usize, binding: u32, surfaces: Vec<Surface>, levels: Vec<u32>, words: [u32; 8] },
+    Sampler { res: usize, binding: u32, sampler: vk::Sampler, words: [u32; 4] },
+    /// An image table of a bindless program: `binding` is the array its entries are elements of; each usable entry has
+    /// its surface, the others their reason (index, why, T# base) for the refusal ring's notes.
+    Table { res: usize, binding: u32, spec: ResSpec, entries: Vec<(u32, [u32; 8], Surface)>, failed: Vec<(u32, String, u64)>, len: u32 },
+}
+
+/// How an image table's entries are had: read by the CPU (every word of them in the save, or written by a command the CPU has the
+/// result of), or resolved on the device before the command (a word of an entry, or the table's own address, is one a shader of
+/// the frame wrote: each entry is a job of the resolver, `Job::table_entry`).
+pub(super) enum TableRead {
+    /// The entries (None: no usable T#) and the entries whose words could not be read, with the name of why.
+    Cpu(Vec<Option<Tsharp>>, Vec<(u32, &'static str)>),
+    /// The eight words of each entry: known, or the chain the device follows to them.
+    Device(Vec<[Src; 8]>),
+}
+
+/// The entries of the image table resource `res`: T#s of 32 bytes from the table's base, as many as `table_entries` proves (a
+/// V#'s range check, or the length the analysis proved for a pointer; at most `tr::IMAGE_TABLE_LEN`, the length of the table
+/// block; a table whose length is not proven is refused by the name `table_entries` gives, never cut at a guess). The count
+/// does not depend on the contents, so a table a shader wrote is resolved over the same count. An entry is usable when its
+/// words read, it has a base and a format the device has, a dimension, and the dimension of the first usable entry. A word the
+/// save does not prove refuses the dispatch (as every descriptor word does); any other unreadable word is an unusable entry,
+/// with its own name in the second part (`strict`: every word error refuses, as a draw's stage decode does). A V# a shader wrote has no range the CPU can check: `image_table_unchecked`.
+pub(super) fn read_table(guest: &Guest<'_>, res: &rdna::analysis::Resource, user: &[u32], code_base: u64, strict: bool) -> Result<TableRead, Why> {
+    let ptr_form = res.dwords.len() == 2;
+    let (addr, bias, bytes) = if ptr_form {
+        let (addr, bias) = guest.pair_addr(&res.dwords, user, code_base)?;
+        (addr, u64::from(bias), res.proven_extent.map(u64::from))
+    } else {
+        let mut w = [0u32; 8];
+        for (k, p) in res.dwords.iter().take(8).enumerate() {
+            match guest.chain_prov(p, user, code_base)? {
+                Val::Known(v) => w[k] = v,
+                Val::Gpu(c) => return Err(Why::at(refusal::IMAGE_TABLE_UNCHECKED, c.base)),
+            }
+        }
+        let v = Vsharp::decode(&w);
+        (Addr::Known(v.base), 0, v.byte_size())
+    };
+    let first_addr = match &addr {
+        Addr::Known(a) => *a + bias,
+        Addr::Gpu(c) => c.base,
+    };
+    let n = table_entries(ptr_form, res.written, bytes).map_err(|name| Why::at(name, first_addr))?;
+    // The device's own limits for a table of this many entries (`nonuniform_indexing_missing`, `table_over_update_after_bind_limit`).
+    super::bindless::table_gate(n).map_err(|name| Why::at(name, first_addr))?;
+    let on_device = match &addr {
+        Addr::Gpu(_) => true,
+        Addr::Known(a) => guest.gpu_written(*a + bias, 32 * n),
+    };
+    if on_device {
+        let mut entries = Vec::with_capacity(n as usize);
+        for k in 0..n {
+            let mut words: Vec<Src> = Vec::with_capacity(8);
+            for j in 0..8u64 {
+                let off = bias + 32 * k + 4 * j;
+                words.push(match &addr {
+                    Addr::Known(a) => guest.word_src(*a + off)?,
+                    Addr::Gpu(c) => {
+                        if c.ops.len() >= rdna::kernels::RESOLVE_MAX_OPS {
+                            return Err(Why::at(super::resolve::refusal::REFUSED, c.base));
+                        }
+                        let mut c = c.clone();
+                        c.ops.push(super::resolve::Op::Deref32(u32::try_from(off).map_err(|_| Why::at(super::resolve::refusal::REFUSED, c.base))?));
+                        Src::Chain(c)
+                    }
+                });
+            }
+            entries.push(<[Src; 8]>::try_from(words).expect("eight words"));
+        }
+        return Ok(TableRead::Device(entries));
+    }
+    let Addr::Known(tbase) = addr else { unreachable!("a chain is on the device") };
+    let tbase = tbase + bias;
+    let mut entries = Vec::with_capacity(n as usize);
+    let mut unread = Vec::new();
+    let mut first: Option<ImageDim> = None;
+    for k in 0..n {
+        let a = tbase + 32 * k;
+        let mut d = [0u32; 8];
+        let mut why: Option<&'static str> = None;
+        for (j, dw) in d.iter_mut().enumerate() {
+            match guest.word(a + 4 * j as u64) {
+                Ok(v) => *dw = v,
+                Err(e) if strict || e.verdict == refusal::DESC_NOT_PROVEN => return Err(e),
+                Err(e) => {
+                    why = Some(e.verdict);
+                    break;
+                }
+            }
+        }
+        let t = Tsharp::decode(&d);
+        let dim = ImageDim::from_type(t.ty, t.depth);
+        let usable = why.is_none() && t.base != 0 && crate::gpu::images::vk_format(t.format).is_some() && dim.is_some() && first.is_none_or(|f| Some(f) == dim);
+        if usable && first.is_none() {
+            first = dim;
+        }
+        if let Some(why) = why {
+            unread.push((k as u32, why));
+        }
+        entries.push(usable.then_some(t));
+    }
+    Ok(TableRead::Cpu(entries, unread))
+}
+
+/// The jobs of a device-resolved image table: one per entry, each writing the bindless index of its T# into its entry of the
+/// command's table block (`bindless::table_block` writes the entries the CPU knows). An entry the device cannot have is the null
+/// slot and no hole (`Job::table_entry`): the shader's own refusal names the entry when a lane selects it.
+fn table_jobs(plan: &Plan, res: usize, binding: u32, entries: Vec<[Src; 8]>) -> Vec<Job> {
+    let at = tr::table_block_offset(plan) + tr::IMAGE_TABLE_LEN * tr::table_slot(plan, res);
+    entries.into_iter().enumerate().map(|(k, w)| Job::table_entry(w.to_vec(), at + k as u32, binding)).collect()
 }
 
 impl Bound {
     fn holds_image_base(&self, base: u64) -> bool {
         match self {
             Self::Image { surface, .. } => surface.base == base,
-            Self::Mips { surfaces, .. } | Self::Table { surfaces, .. } => surfaces.iter().any(|surface| surface.base == base),
+            Self::Mips { surfaces, .. } => surfaces.iter().any(|surface| surface.base == base),
+            Self::Table { entries, .. } => entries.iter().any(|(_, _, surface)| surface.base == base),
             _ => false,
         }
     }
@@ -1059,8 +1304,8 @@ impl Bound {
     fn surfaces(&self) -> &[Surface] {
         match self {
             Bound::Image { surface, .. } => std::slice::from_ref(surface),
-            Bound::Mips { surfaces, .. } | Bound::Table { surfaces, .. } => surfaces,
-            Bound::Buffer { .. } | Bound::Sampler { .. } => &[],
+            Bound::Mips { surfaces, .. } => surfaces,
+            Bound::Buffer { .. } | Bound::Sampler { .. } | Bound::Table { .. } => &[],
         }
     }
 }
@@ -1143,6 +1388,11 @@ pub fn wave_order_can_matter(insts: &[rdna::Inst]) -> bool {
     false
 }
 
+/// The name of a resolver ring code (`ring::code_name`).
+fn ring_name(code: u32) -> &'static str {
+    super::ring::code_name(code).unwrap_or("ring_code_unknown")
+}
+
 /// The program's plan, the one its dispatches share.
 type Facts = Result<Arc<Analysed>, &'static str>;
 
@@ -1154,12 +1404,18 @@ pub struct Analysed {
     pub order_matters: bool,
     /// What the program stores when it fills memory with its user data (`fillproof.rs`), or why it is not proven to.
     pub fill: Result<super::fillproof::FillShape, &'static str>,
+    /// What the program stores when it copies dwords from one buffer to another by a rule of its user data (`copyproof.rs`), or
+    /// why it is not proven to.
+    pub copy: Result<super::copyproof::CopyShape, &'static str>,
     /// A write of the code that no descriptor bounds (`rdna::analysis::unbounded_store`), by name.
     pub unbounded_store: Option<&'static str>,
     /// For each image resource the program writes: the levels its stores write, counted from the T#'s base level
     /// (`mipproof.rs`), or why they are not proven.
     pub store_levels: Vec<Result<Vec<u32>, &'static str>>,
 }
+
+/// The most jobs of one command (one for each of its resources and loads).
+const MAX_JOBS: usize = super::resolve::MAX_JOBS;
 
 /// The consumer lane G adds to the M1 walk: one per frame replay, on the walk's thread.
 pub struct SeamCompute {
@@ -1171,20 +1427,12 @@ pub struct SeamCompute {
     /// The dispatch that holds each watchdog slot of the frame in use, by slot (the frame's first one filled them all with 0).
     #[cfg(feature = "loop-watchdog")]
     watchdog: Vec<At>,
-    /// The part of `written` the CPU view does not hold yet (its bytes are not the CPU's to read until asked for).
+    /// The part of `written` the CPU view does not hold (its bytes are the device's: a descriptor read from it is a hint the
+    /// device checks, `resolve.rs`).
     stale: RangeSet,
-    /// Ranges asked of the walk by the last call, for `take_wants`.
-    wants: Vec<GuestRange>,
-    /// The command the asks below belong to.
-    asking: Option<At>,
-    /// The refused addresses already asked for in that command.
-    asked: Vec<u64>,
     /// `--run-all`: the words the guest reads of this command took as the arena holds them (address, what they would have
     /// been refused by).
     lax: std::cell::RefCell<Vec<(u64, &'static str)>>,
-    /// `--run-all`: the asks to read device results back are used up for this command: a word device work wrote reads as
-    /// the CPU view holds it (stand-in `desc_words_saved_bytes`). Set only while the command is run once more for it.
-    saved_bytes: bool,
 }
 
 /// A refusal name as the `&'static str` the taint book names it by (the names are a small fixed set: interned once each).
@@ -1197,7 +1445,7 @@ pub(super) const CODE_READS: [u64; 5] = [512, 2048, 8192, 32768, 131072];
 
 impl SeamCompute {
     pub fn new(slots: Arc<dyn ComputeSlotSource>, gpu: Box<dyn CsGpu>) -> SeamCompute {
-        SeamCompute { slots, gpu, facts: HashMap::new(), written: Vec::new(), #[cfg(feature = "loop-watchdog")] watchdog: Vec::new(), stale: RangeSet::default(), wants: Vec::new(), asking: None, asked: Vec::new(), lax: std::cell::RefCell::new(Vec::new()), saved_bytes: false }
+        SeamCompute { slots, gpu, facts: HashMap::new(), written: Vec::new(), #[cfg(feature = "loop-watchdog")] watchdog: Vec::new(), stale: RangeSet::default(), lax: std::cell::RefCell::new(Vec::new()) }
     }
 
     /// On the process's Vulkan device.
@@ -1211,9 +1459,6 @@ impl SeamCompute {
         #[cfg(feature = "loop-watchdog")]
         self.watchdog.clear();
         self.stale = RangeSet::default();
-        self.wants.clear();
-        self.asking = None;
-        self.asked.clear();
         self.gpu.reset();
         // An analysis that failed was judged on the memory of its frame: the next frame judges its own. (One that
         // succeeded is of code that hashed to its key: it holds for any frame.)
@@ -1262,11 +1507,12 @@ impl SeamCompute {
             let order_matters = wave_order_can_matter(&insts);
             let image_uses = super::images::image_uses(&insts, &plan);
             let fill = super::fillproof::prove(&insts, user_sgprs as u16);
+            let copy = super::copyproof::prove(&insts, user_sgprs as u16);
             let unbounded_store = rdna::analysis::unbounded_store(&insts);
             let store_levels = plan.resources.iter().enumerate().map(|(i, r)| {
                 if r.kind == ResKind::Image && r.written { super::mipproof::written_levels(&insts, &plan, i) } else { Ok(Vec::new()) }
             }).collect();
-            return Ok(Arc::new(Analysed { plan, image_uses, order_matters, fill, unbounded_store, store_levels }));
+            return Ok(Arc::new(Analysed { plan, image_uses, order_matters, fill, copy, unbounded_store, store_levels }));
         }
         Err(if read_any { refusal::PGM_HASH_DIFFERS } else { refusal::PGM_UNREADABLE })
     }
@@ -1323,7 +1569,7 @@ impl SeamCompute {
     /// The resource specs the dispatch's own descriptors give, by the plan's resource index (`DispatchSpecs`): the rule
     /// the loop in `run` checks each Buffer and Image against the stored program's. Reads descriptor words only; records
     /// nothing. The user data is the dispatch's own, its user-SGPR count from the dispatch's own RSRC2.
-    fn dispatch_specs(&mut self, arena: &dyn Arena, unrun: Option<&Unrun>, at: &At, regs: &Regs, program: u64) -> Result<Vec<Option<ResSpec>>, Why> {
+    fn dispatch_specs(&mut self, arena: &dyn Arena, unrun: Option<&Unrun>, at: &At, regs: &Regs, program: u64) -> Result<(Vec<Option<ResSpec>>, bool), Why> {
         let user_sgprs = (regs.get(Space::Sh, REG_RSRC2) >> 1) & 0x1F;
         if user_sgprs > MAX_USER_SGPRS {
             return Err(Why::new(refusal::USER_SGPR_OVER_16));
@@ -1333,24 +1579,44 @@ impl SeamCompute {
         let plan = &analysed.plan;
         let user: Vec<u32> = (0..user_sgprs).map(|i| regs.get(Space::Sh, REG_USER_DATA + i)).collect();
         let lax = unrun.is_some_and(|u| u.run_all).then_some(&self.lax);
-        let guest = Guest { arena, written: &self.written, stale: &self.stale, unrun, blanket: true, log: None, sub: arena.submission(at.queue, at.submit), lax, saved: self.saved_bytes };
-        plan.resources.iter().map(|res| {
-            if !matches!(res.kind, ResKind::Buffer | ResKind::Image) {
+        let guest = Guest { arena, stale: &self.stale, unrun, blanket: true, log: None, sub: arena.submission(at.queue, at.submit), lax };
+        let mut addresses = false;
+        let specs = plan.resources.iter().map(|res| {
+            if !matches!(res.kind, ResKind::Buffer | ResKind::Image | ResKind::ImageTable) {
                 return Ok(None);
             }
             let mut w = [0u32; 8];
+            let mut gpu = false;
             for (k, p) in res.dwords.iter().take(8).enumerate() {
-                w[k] = guest.prov(p, &user, code_base)?;
+                match guest.chain_prov(p, &user, code_base)? {
+                    Val::Known(v) => w[k] = v,
+                    Val::Gpu(_) => gpu = true,
+                }
+            }
+            if gpu {
+                // A descriptor a shader of the frame wrote: its spec is the stored variant's, never decoded here.
+                addresses |= res.kind == ResKind::Buffer;
+                return Ok(None);
+            }
+            if res.kind == ResKind::ImageTable {
+                // The view kind of the table's first usable entry, as the store records it (a table a shader wrote: the stored variant's).
+                return Ok(match read_table(&guest, res, &user, code_base, false)? {
+                    TableRead::Cpu(entries, _) => table_spec(&entries),
+                    TableRead::Device(_) => None,
+                });
             }
             if res.kind == ResKind::Buffer {
                 return Ok(Some(buffer_spec(res.formatted, &Vsharp::decode(&w))));
             }
             let t = Tsharp::decode(&w);
             image_spec(&t).map(Some).map_err(|n| Why::named(refusal::SPEC_DIFFERS, n, t.base))
-        }).collect()
+        }).collect::<Result<Vec<_>, Why>>()?;
+        Ok((specs, addresses))
     }
 
     fn run(&mut self, at: &At, d: &DispatchPacket, program: u64, regs: &Regs, cx: &mut Ctx<'_>, notes: &mut Vec<Hole>) -> Result<(), Why> {
+        // The recorder's write epoch before this command declares anything (`resolve::Stamp`).
+        let epoch0 = cx.io.rec.write_epoch();
         let run_all = cx.unrun.run_all();
         self.lax.borrow_mut().clear();
         if run_all {
@@ -1372,30 +1638,37 @@ impl SeamCompute {
         // `--run-all`: a program the strict store lacks comes from the lax store, if there is one (`lax`: its forms and slots, the
         // refusal it covers); the dispatch is tainted `stand_in:lax_<form>` below. Never outside `--run-all`.
         let mut stand_in: Option<(LaxProgram, &'static str)> = None;
-        let (prog, specs) = match cx.shaders.compute(&id) {
-            Ok(p) => (p, None),
-            Err(refusal::STORE_SPEC_AMBIGUOUS) => {
-                let specs = self.dispatch_specs(cx.io.arena, cx.unrun.book(), at, regs, program)?;
-                match cx.shaders.compute_for(&id, &specs) {
-                    Ok(p) => (p, Some(specs)),
-                    Err(n) => match run_all.then(|| cx.shaders.lax_compute(&id, Some(&specs[..]))).flatten() {
-                        Some(l) => {
-                            let covers = missed(cx, n).hole;
-                            stand_in = Some((l.clone(), intern_name(&covers)));
-                            (l.program, Some(specs))
-                        }
-                        None => return Err(missed(cx, n)),
-                    },
+        // One program of an id serves every dispatch of it (no variants): `compute` answers it; only the resource facts the program
+        // could not name alone (an image's dimension and class) choose among several, by the dispatch's own specs.
+        let (prog, specs) = {
+            match cx.shaders.compute(&id) {
+                Ok(p) => (p, None),
+                Err(refusal::STORE_SPEC_AMBIGUOUS) => {
+                    // A descriptor a shader of the frame wrote has no spec here (`None`): it is checked on the device against the stored one.
+                    let (specs, addresses) = self.dispatch_specs(cx.io.arena, cx.unrun.book(), at, regs, program)?;
+                    match cx.shaders.compute_for(&id, &specs, addresses) {
+                        Ok(p) => (p, Some((specs, addresses))),
+                        Err(n) => match run_all.then(|| cx.shaders.lax_compute(&id, Some(&specs[..]))).flatten() {
+                            Some(l) => {
+                                let covers = missed(cx, n).hole;
+                                stand_in = Some((l.clone(), intern_name(&covers)));
+                                (l.program, Some((specs, addresses)))
+                            }
+                            None => {
+                                return Err(missed(cx, n))
+                            }
+                        },
+                    }
                 }
+                Err(n) => match run_all.then(|| cx.shaders.lax_compute(&id, None)).flatten() {
+                    Some(l) => {
+                        let covers = missed(cx, n).hole;
+                        stand_in = Some((l.clone(), intern_name(&covers)));
+                        (l.program, None)
+                    }
+                    None => return Err(missed(cx, n)),
+                },
             }
-            Err(n) => match run_all.then(|| cx.shaders.lax_compute(&id, None)).flatten() {
-                Some(l) => {
-                    let covers = missed(cx, n).hole;
-                    stand_in = Some((l.clone(), intern_name(&covers)));
-                    (l.program, None)
-                }
-                None => return Err(missed(cx, n)),
-            },
         };
         let unknown = d.initiator & !INITIATOR_KNOWN;
         if unknown != 0 {
@@ -1423,45 +1696,40 @@ impl SeamCompute {
         let start = [regs.get(Space::Sh, REG_START_X), regs.get(Space::Sh, REG_START_X + 1), regs.get(Space::Sh, REG_START_X + 2)];
         let thread_dims = d.initiator & INITIATOR_USE_THREAD_DIMENSIONS != 0;
         let mut args: Option<BufRef> = None;
+        // Pages of the arguments the CPU rewrote between reads: this submission's version goes on the device before the launch.
+        let mut args_pages: Vec<(u64, u32)> = Vec::new();
         let mut whole_threads = true;
         let mut groups = match (d.groups, d.indirect) {
             (Some(g), None) => g,
             (None, Some(r)) => {
                 let buf = cx.io.arena.locate(r).map_err(|n| Why::named(refusal::BUFFER_UNRESOLVED, n, r.base))?;
                 // The arguments a skipped command may have written are not what the device holds.
-                let args_unproven = cx.unrun.covers(r);
-                if args_unproven {
+                if cx.unrun.covers(r) {
                     if !run_all {
                         return Err(Why { detail: Some(cx.unrun.unknown().min(u64::from(u32::MAX)) as u32), ..Why::at(refusal::INDIRECT_ARGS_UNRUN_WRITER, r.base) });
                     }
-                    // `--run-all`: the device reads them as they stand, so they are read here as well, and a count the device
-                    // may not launch is refused (below).
+                    // `--run-all`: the device reads them as they stand, and the args job checks the counts it launches by.
                     let roots = cx.unrun.roots_or_unknown(r);
                     cx.unrun.taint_note(refusal::INDIRECT_ARGS_UNRUN_WRITER, r.base, &roots);
                 }
-                if thread_dims || start != [0, 0, 0] || args_unproven {
-                    let lax = run_all.then_some(&self.lax);
-                    let g = Guest { arena: cx.io.arena, written: &self.written, stale: &self.stale, unrun: cx.unrun.book(), blanket: true, log: None, sub: cx.io.arena.submission(at.queue, at.submit), lax, saved: self.saved_bytes };
-                    let words = [g.word(r.base)?, g.word(r.base + 4)?, g.word(r.base + 8)?];
-                    if thread_dims || start != [0, 0, 0] {
-                        words
-                    } else {
-                        // `--run-all`: a count over what the device may launch is clamped to it (the launch is then direct), and named.
-                        match args_unproven.then(|| self.clamp_group_counts(words)).flatten() {
-                            Some(clamped) => {
-                                cx.unrun.taint_stand_in(super::issue::taint::StandIn { name: "count_clamped", hole: refusal::INDIRECT_GROUPS_OVER_LIMIT, addr: r.base });
-                                clamped
-                            }
-                            None => {
-                                args = Some(BufRef { len: 12, ..buf });
-                                [0; 3]
-                            }
-                        }
+                // Bytes the save does not hold (a hole under the arguments) are not what the device should launch by: refused by the
+                // hole's kind (`--run-all`: tainted, as any read of what the save does not prove), unless the hole is a page the CPU
+                // rewrote between reads and the save holds this submission's version of it (swapped in below).
+                if let Some(kind) = cx.io.arena.save_hole(r) {
+                    match super::guest::rewrote_pages(cx.io.arena, &self.written, cx.io.arena.submission(at.queue, at.submit), r) {
+                        Some(pages) => args_pages.extend(pages),
+                        None if run_all => cx.unrun.taint_note(super::draw::save_kind_name(kind), r.base, &[]),
+                        None => return Err(Why::named(refusal::DESC_NOT_PROVEN, kind, r.base)),
                     }
-                } else {
-                    args = Some(BufRef { len: 12, ..buf });
-                    [0; 3]
                 }
+                // Vulkan has no indirect form of vkCmdDispatchBase: a start offset cannot be launched by the arguments.
+                if start != [0, 0, 0] {
+                    return Err(Why::at(refusal::INDIRECT_DISPATCH_START_OFFSET, r.base));
+                }
+                // No word of the arguments is read here: the args job copies them to the engine's ring (thread dimensions turned
+                // into groups, counts checked against `maxComputeWorkGroupCount`) and the launch reads them from there.
+                args = Some(BufRef { len: 12, ..buf });
+                [0; 3]
             }
             _ => return Err(Why::new(refusal::PACKET_SHORT)),
         };
@@ -1470,14 +1738,6 @@ impl SeamCompute {
                 for k in 0..3 {
                     whole_threads &= groups[k] % local[k].max(1) == 0;
                     groups[k] = groups[k].div_ceil(local[k].max(1));
-                }
-            }
-            if let (true, Some(r)) = (cx.unrun.is_replay() && run_all, d.indirect) {
-                if cx.unrun.covers(r) {
-                    if let Some(clamped) = self.clamp_group_counts(groups) {
-                        cx.unrun.taint_stand_in(super::issue::taint::StandIn { name: "count_clamped", hole: refusal::INDIRECT_GROUPS_OVER_LIMIT, addr: r.base });
-                        groups = clamped;
-                    }
                 }
             }
             if groups.contains(&0) {
@@ -1509,26 +1769,66 @@ impl SeamCompute {
                 b.res as usize == i && b.kind == kind && b.writes == r.written
             });
         if !same {
+            // A table is stored only in the bindless form: a plain program of the id has none.
+            if !prog.object.bindless && plan.resources.iter().any(|r| r.kind == ResKind::ImageTable) {
+                return Err(Why::new(refusal::IMAGE_TABLE));
+            }
             return Err(Why::new(refusal::PLAN_DIFFERS_STORE));
+        }
+        let bindless = prog.object.bindless;
+        let has_table = plan.resources.iter().any(|r| r.kind == ResKind::ImageTable);
+        if has_table && (!bindless || cx.ring == 0) {
+            return Err(Why::new(if bindless { refusal::RING_UNAVAILABLE } else { refusal::IMAGE_TABLE }));
         }
         let slots = match (&stand_in, &specs) {
             (Some((l, _)), _) => Ok(l.slots.clone()),
-            (None, Some(s)) => self.slots.slots_for(&id, s),
+            (None, Some((s, addresses))) => self.slots.slots_for(&id, s, *addresses),
             (None, None) => self.slots.slots(&id),
         }.map_err(Why::new)?;
-        let block_dwords = tr::sgpr_data_dwords(&plan);
-        if block_dwords > SGPR_BLOCK_MAX {
+        let addressed = prog.object.addresses;
+        // A bindless program's block also has the bind block (the bindless index of each image and sampler) and the table
+        // block (the index of each entry of each image table): after the block the plain form ends with.
+        let block_dwords = if bindless { tr::sgpr_data_dwords_bindless(&plan) } else { tr::sgpr_data_dwords(&plan) };
+        // The fixed layout reads the block by its device address: no uniform buffer limit.
+        if !bindless && block_dwords > SGPR_BLOCK_MAX {
             return Err(Why::new(refusal::SGPR_BLOCK_TOO_LARGE));
         }
         let user: Vec<u32> = (0..user_sgprs).map(|i| regs.get(Space::Sh, REG_USER_DATA + i)).collect();
         let lax = run_all.then_some(&self.lax);
-        let guest = Guest { arena: cx.io.arena, written: &self.written, stale: &self.stale, unrun: cx.unrun.book(), blanket: true, log: None, sub: cx.io.arena.submission(at.queue, at.submit), lax, saved: self.saved_bytes };
+        let guest = Guest { arena: cx.io.arena, stale: &self.stale, unrun: cx.unrun.book(), blanket: true, log: None, sub: cx.io.arena.submission(at.queue, at.submit), lax };
 
         // The SGPR block: user data, scalar loads the CPU resolves, resource info, the program's address.
         let mut block = vec![0u32; (block_dwords as usize).next_multiple_of(4).max(tr::SGPR_DATA_USER as usize)];
         block[..user.len()].copy_from_slice(&user);
+        // A program that reads its buffers by address has the zero page's address in the address block's header (an engine
+        // buffer: reads outside a range land there).
+        let zero_page = if addressed {
+            let cb = cx.io.rec.cmd();
+            let z = self.gpu.zero_page(cb).map_err(Why::new)?;
+            let at = tr::addr_info_offset(plan) as usize;
+            block[at] = z as u32;
+            block[at + 1] = (z >> 32) as u32;
+            z
+        } else {
+            0
+        };
+        // What the command stands on that a shader of the frame wrote is never read here: the resolver kernel follows the chain
+        // of pointers on the device and writes the block's words (`resolve.rs`). One job for each resource or load.
+        let mut jobs: Vec<Job> = Vec::new();
         for (l, off) in plan.loads.iter().zip(tr::load_offsets(&plan)) {
-            let base = guest.ptr(&l.ptr, &user, code_base)? + l.offset as u64;
+            let ptr = guest.chain_ptr(&l.ptr, &user, code_base)?;
+            let chain = match &ptr {
+                Addr::Gpu(c) => Some(c.clone()),
+                // A known pointer to data a shader wrote: the device copies the words.
+                Addr::Known(base) if guest.gpu_written(*base + l.offset as u64, 4 * u64::from(l.dwords)) => Some(Chain { base: *base, ops: Vec::new() }),
+                Addr::Known(_) => None,
+            };
+            if let Some(c) = chain {
+                jobs.push(Job::load(Src::Chain(c), l.offset, off, l.dwords));
+                continue;
+            }
+            let Addr::Known(base) = ptr else { unreachable!("the other arms are above") };
+            let base = base + l.offset as u64;
             for k in 0..l.dwords as u64 {
                 block[off as usize + k as usize] = guest.word(base + 4 * k)?;
             }
@@ -1543,11 +1843,13 @@ impl SeamCompute {
 
         let mut bound: Vec<Bound> = Vec::with_capacity(plan.resources.len());
         // The pages of this submission's version to put on the device before the dispatch reads them (`swap_pages`).
-        let mut swaps: Vec<(u64, u32)> = Vec::new();
+        let mut swaps: Vec<(u64, u32)> = std::mem::take(&mut args_pages);
         let mut grown = cx.images.grown();
         // The first read of memory a skipped command may have written (named after the loop, so that the refusals
         // the resources have of their own keep their names).
         let mut unrun_read: Option<(&'static str, u64, Option<u32>)> = None;
+        // A store through a descriptor a shader of the frame wrote: where it writes is on the device only.
+        let mut device_ranged = false;
         // `--run-all`: every such read, with the commands it comes from (the dispatch runs and is tainted by each).
         let mut taints: Vec<(&'static str, u64, Vec<u64>)> = Vec::new();
         for (i, res) in plan.resources.iter().enumerate() {
@@ -1562,8 +1864,65 @@ impl SeamCompute {
                 stand_binding = Some(n);
             }
             let mut w = [0u32; 8];
+            let mut gpu_words: Vec<Src> = Vec::new();
+            let mut any_gpu = false;
             for (k, p) in res.dwords.iter().take(8).enumerate() {
-                w[k] = guest.prov(p, &user, code_base)?;
+                let v = guest.chain_prov(p, &user, code_base)?;
+                if let Val::Known(x) = v {
+                    w[k] = x;
+                }
+                any_gpu |= matches!(v, Val::Gpu(_));
+                gpu_words.push(v.src());
+            }
+            if any_gpu {
+                // A descriptor a shader of the frame wrote: the device resolves it before the dispatch, and the CPU knows no more
+                // of it than the chain. A store through it runs: the device writes where the descriptor says (a buffer by its
+                // address, an image through its storage view), the CPU cannot bound it, and the dispatch is booked as a device-ranged
+                // writer below (`Recorder::write_unbounded`). A Global pointer has no resolver job (it is no V# or T#).
+                let first = gpu_words.iter().find_map(|s| if let Src::Chain(c) = s { Some(c.base) } else { None }).unwrap_or(0);
+                if res.kind == ResKind::Global {
+                    return Err(Why::at(refusal::DESC_GPU_GLOBAL_POINTER, first));
+                }
+                if res.written && res.kind == ResKind::ImageTable {
+                    return Err(Why::at(refusal::DESC_GPU_WRITTEN_TABLE_STORE, first));
+                }
+                device_ranged |= res.written;
+                match res.kind {
+                    ResKind::Buffer => {
+                        // The fixed layout reads every buffer by address (`Spec::addresses`).
+                        if !addressed {
+                            return Err(Why::at(refusal::SPEC_DIFFERS, first));
+                        }
+                        let ResSpec::Buffer { format, dst_sel } = slot.spec else { return Err(Why::at(refusal::SPEC_DIFFERS, first)) };
+                        let info = ri + tr::RES_INFO_DWORDS as usize * i;
+                        let entry = (tr::addr_info_offset(plan) + tr::ADDR_HEADER_DWORDS + tr::ADDR_INFO_DWORDS * i as u32) as u32;
+                        jobs.push(Job::buffer(gpu_words, info as u32, entry, (format, dst_sel), res.formatted));
+                    }
+                    ResKind::Image | ResKind::Sampler => {
+                        if !bindless {
+                            return Err(Why::at(super::resolve::refusal::NOT_BINDLESS, first));
+                        }
+                        let out = (tr::bind_info_offset(plan) as usize + tr::BIND_INFO_DWORDS as usize * i) as u32;
+                        jobs.push(match (res.kind, res.written) {
+                            (ResKind::Image, true) => Job::storage_image(gpu_words, out, slot.binding),
+                            (ResKind::Image, false) => Job::image(gpu_words, out, slot.binding),
+                            _ => Job::sampler(gpu_words, out, slot.binding),
+                        });
+                    }
+                    // A table whose own address or length words a shader wrote: its entries are resolved over the count the
+                    // analysis proves (`read_table`: a V# a shader wrote has no length the CPU can check).
+                    ResKind::ImageTable => {
+                        if !bindless {
+                            return Err(Why::at(super::resolve::refusal::NOT_BINDLESS, first));
+                        }
+                        match read_table(&guest, res, &user, code_base, false)? {
+                            TableRead::Device(entries) => jobs.extend(table_jobs(plan, i, slot.binding, entries)),
+                            TableRead::Cpu(..) => return Err(Why::at(super::resolve::refusal::REFUSED, first)),
+                        }
+                    }
+                    ResKind::Global => unreachable!("refused above"),
+                }
+                continue;
             }
             match res.kind {
                 ResKind::Buffer | ResKind::Global => {
@@ -1572,23 +1931,29 @@ impl SeamCompute {
                         if buffer_spec(res.formatted, &v) != slot.spec {
                             return Err(Why::at(refusal::SPEC_DIFFERS, v.base));
                         }
-                        (v.base, v.byte_size(), v.stride, v.index_limit())
+                        (v.base, v.isa_bytes(), v.stride, v.index_limit())
                     } else {
                         (w[0] as u64 | (w[1] as u64) << 32, global_extent(res), 0, u32::MAX)
                     };
-                    if size.is_none() && !run_all {
+                    // A global pointer the analysis does not bound is read and written by address (`Spec::addresses`): the program is
+                    // translated to append `global_out_of_extent` to the refusal ring for a lane whose offset leaves the arena run bound
+                    // here (`translate::unproven_global`), so the run decides what the CPU holds instead of a guess of the span. The
+                    // fixed layout has no ring: it keeps the refusal.
+                    let by_address = res.kind == ResKind::Global && size.is_none() && bindless && addressed && cx.ring != 0;
+                    if size.is_none() && !run_all && !by_address {
                         let name = if res.kind == ResKind::Global { super::draw::refusal::BUFFER_UNBOUNDED_GLOBAL } else { super::draw::refusal::BUFFER_UNBOUNDED };
                         return Err(Why::at(name, base));
                     }
                     let placed = self.place(cx.io.arena, base, size)?;
                     let info = ri + tr::RES_INFO_DWORDS as usize * i;
-                    block[info] = placed.bias as u32;
+                    // Read by address, the range starts at the address itself: no bias.
+                    block[info] = if addressed { 0 } else { placed.bias as u32 };
                     block[info + 1] = stride;
                     block[info + 2] = placed.range.len.min(u32::MAX as u64) as u32;
                     block[info + 3] = limit;
                     if res.read && placed.range.len > 0 && cx.unrun.covers(placed.range) {
                         // The detail is the first command that noted a write of the range (none: an unknown writer).
-                        unrun_read.get_or_insert((refusal::UNRUN_WRITER_READ, base, cx.unrun.writer(placed.range).map(|c| c.min(u64::from(u32::MAX - 1)) as u32)));
+                        unrun_read.get_or_insert((refusal::UNRUN_WRITER_READ, base, cx.unrun.writer(placed.range).map(|c| cmd_seq(c).min(u64::from(u32::MAX - 1)) as u32)));
                         if run_all {
                             taints.push((refusal::UNRUN_WRITER_READ, base, cx.unrun.roots_or_unknown(placed.range)));
                         }
@@ -1611,7 +1976,19 @@ impl SeamCompute {
                             }
                         }
                     }
-                    bound.push(Bound::Buffer { binding: slot.binding, placed, stride, limit, written: res.written });
+                    if addressed {
+                        // The range as an address and a size (an empty one: the zero page, nothing in range).
+                        let ai = (tr::addr_info_offset(plan) + tr::ADDR_HEADER_DWORDS + tr::ADDR_INFO_DWORDS * i as u32) as usize;
+                        let (va, len) = match placed.buf {
+                            Some(b) => (self.gpu.address_of(b.buffer).map_err(Why::new)? + b.offset, placed.range.len.min(u64::from(u32::MAX))),
+                            None => (zero_page, 0),
+                        };
+                        block[ai] = va as u32;
+                        block[ai + 1] = (va >> 32) as u32;
+                        block[ai + 2] = len as u32;
+                        block[ai + 3] = u32::MAX;
+                    }
+                    bound.push(Bound::Buffer { res: i, binding: slot.binding, placed, stride, limit, written: res.written });
                 }
                 ResKind::Image => {
                     let t = Tsharp::decode(&w);
@@ -1640,10 +2017,10 @@ impl SeamCompute {
                             wk[3] = (wk[3] & !(0xf << 12)) | (level << 12);
                             surfaces.push(take_image(&mut *cx.images, &mut cx.io, &cx.unrun, &wk, true, false, uses, run_all, &mut grown, &bound, &mut unrun_read, &mut taints)?);
                         }
-                        bound.push(Bound::Mips { binding: slot.binding, surfaces, levels, words: w });
+                        bound.push(Bound::Mips { res: i, binding: slot.binding, surfaces, levels, words: w });
                     } else {
                         let surface = take_image(&mut *cx.images, &mut cx.io, &cx.unrun, &w, res.written, res.read, uses, run_all, &mut grown, &bound, &mut unrun_read, &mut taints)?;
-                        bound.push(Bound::Image { binding: slot.binding, surface, written: res.written, words: w });
+                        bound.push(Bound::Image { res: i, binding: slot.binding, surface, written: res.written, words: w });
                     }
                 }
                 ResKind::Sampler => {
@@ -1655,35 +2032,47 @@ impl SeamCompute {
                         cx.images.sampler(&s)
                     }
                     .map_err(|n| Why::named(refusal::SAMPLER_UNRESOLVED, n, at.packet))?;
-                    bound.push(Bound::Sampler { binding: slot.binding, sampler });
+                    bound.push(Bound::Sampler { res: i, binding: slot.binding, sampler, words: s });
                 }
                 ResKind::ImageTable => {
-                    // The table: T#s of 32 bytes from the table's base, its length the V#'s range, or from a pointer the
-                    // bytes the analysis saw loaded at constant offsets (`Resource::extent`). The shader indexes it by a
-                    // run-time offset, so every entry is bound, and every entry is a T# of the stored program's spec whose
-                    // image this dispatch may read, as any texture is.
-                    let (tbase, bytes) = if res.dwords.len() == 2 {
-                        (u64::from(w[0]) | (u64::from(w[1]) << 32), res.proven_extent.map(u64::from))
-                    } else {
-                        let v = Vsharp::decode(&w);
-                        (v.base, v.byte_size())
+                    // The entries of the table, each a view of the table's one kind (the stored program's spec) or the null
+                    // slot with its reason: the shader's own refusal names an entry only when a lane selects it.
+                    let (read, unread) = match read_table(&guest, res, &user, code_base, false)? {
+                        TableRead::Cpu(read, unread) => (read, unread),
+                        // A table a shader of the frame wrote words of: each entry is resolved on the device.
+                        TableRead::Device(entries) => {
+                            if !bindless {
+                                return Err(Why::at(super::resolve::refusal::NOT_BINDLESS, at.packet));
+                            }
+                            jobs.extend(table_jobs(plan, i, slot.binding, entries));
+                            continue;
+                        }
                     };
-                    let entries = table_entries(res.dwords.len() == 2, res.written, bytes).map_err(|n| Why::at(n, tbase))?;
                     let uses = analysed.image_uses.get(i).copied().unwrap_or_default();
-                    let mut surfaces = Vec::with_capacity(entries as usize);
-                    for k in 0..entries {
-                        let mut tw = [0u32; 8];
-                        for (j, dw) in tw.iter_mut().enumerate() {
-                            *dw = guest.word(tbase + 32 * k + 4 * j as u64)?;
+                    let mut entries = Vec::new();
+                    let mut failed: Vec<(u32, String, u64)> = Vec::new();
+                    for (k, entry) in read.iter().enumerate() {
+                        let k = k as u32;
+                        let Some(t) = entry else {
+                            let why = unread.iter().find(|u| u.0 == k).map_or("unusable_in_prepare", |u| u.1);
+                            failed.push((k, why.to_string(), 0));
+                            continue;
+                        };
+                        // An entry that is not the stored program's kind of view is never bound as another kind.
+                        let bound_as = match image_spec(t) {
+                            Ok(spec) if spec == slot.spec => match super::draw::table_entry_unproven(&cx.unrun, &*cx.images, &t.raw) {
+                                Some(name) => Err(name),
+                                None => cx.images.texture_used(&mut cx.io, &t.raw, false, uses),
+                            },
+                            Ok(_) => Err(refusal::SPEC_DIFFERS),
+                            Err(name) => Err(name),
+                        };
+                        match bound_as {
+                            Ok(surface) => entries.push((k, t.raw, surface)),
+                            Err(name) => failed.push((k, name.to_string(), t.base)),
                         }
-                        let t = Tsharp::decode(&tw);
-                        let want = image_spec(&t).map_err(|n| Why::named(refusal::SPEC_DIFFERS, n, t.base))?;
-                        if want != slot.spec {
-                            return Err(Why::at(refusal::SPEC_DIFFERS, t.base));
-                        }
-                        surfaces.push(take_image(&mut *cx.images, &mut cx.io, &cx.unrun, &tw, false, true, uses, run_all, &mut grown, &bound, &mut unrun_read, &mut taints)?);
                     }
-                    bound.push(Bound::Table { binding: slot.binding, surfaces });
+                    bound.push(Bound::Table { res: i, binding: slot.binding, spec: slot.spec, entries, failed, len: read.len() as u32 });
                 }
             }
         }
@@ -1693,8 +2082,12 @@ impl SeamCompute {
         if slots.watchdog.is_some() {
             return Err(Why::new(refusal::LOOP_WATCHDOG_NOT_BUILT));
         }
-        // The set pushed is the whole layout: a binding the shader uses is never left unwritten.
-        if 1 + bound.len() + usize::from(slots.watchdog.is_some()) != slots.bindings as usize {
+        // The set pushed is the whole layout: a binding the shader uses is never left unwritten. A bindless program's
+        // images and samplers are elements of the bindless table, not bindings of its own set.
+        // A program that reads its buffers by address has no descriptor for them either.
+        let pushed = bound.iter().filter(|b| match b { Bound::Buffer { .. } => !addressed, Bound::Mips { .. } => true, _ => !bindless }).count();
+        // The fixed layout has no descriptor for the SGPR block either (its device address is a push constant).
+        if usize::from(!bindless) + pushed + usize::from(slots.watchdog.is_some()) != slots.bindings as usize {
             return Err(Why::at(refusal::BINDING_UNFILLED, at.packet));
         }
         if run_all {
@@ -1760,16 +2153,74 @@ impl SeamCompute {
                     Some(e) => e.1 |= *written,
                     None => images.push((*surface, *written)),
                 },
-                Bound::Mips { surfaces, .. } | Bound::Table { surfaces, .. } => {
-                    let written = matches!(b, Bound::Mips { .. });
+                // A storage image's per-level views are written.
+                Bound::Mips { surfaces, .. } => {
                     for surface in surfaces {
                         match images.iter_mut().find(|(s, _)| s.image == surface.image) {
-                            Some(e) => e.1 |= written,
-                            None => images.push((*surface, written)),
+                            Some(e) => e.1 = true,
+                            None => images.push((*surface, true)),
+                        }
+                    }
+                }
+                // A table's entries are read; an entry's image that another binding writes is declared as a write.
+                Bound::Table { entries, .. } => {
+                    for (_, _, surface) in entries {
+                        if !images.iter().any(|(s, _)| s.image == surface.image) {
+                            images.push((*surface, false));
                         }
                     }
                 }
                 Bound::Sampler { .. } => {}
+            }
+        }
+        // A bindless program: the index of each view and sampler goes in the SGPR block's bind block (and each table entry's in
+        // its table block); no descriptor of the program's own set is written for them. A view already in the table is no
+        // descriptor write at all. A resource that cannot have its slot refuses the dispatch by the table's name; an entry of
+        // a table is the null slot with that name (the shader's refusal ring names it when a lane selects the entry).
+        if bindless {
+            let bind_at = tr::bind_info_offset(plan) as usize;
+            let write_of = |image: vk::Image| images.iter().any(|(s, w)| s.image == image && *w);
+            let sampled = |gpu: &mut dyn CsGpu, surface: &Surface, binding: u32, words: &[u32; 8]| {
+                let (layout, purpose) = if write_of(surface.image) { (LAYOUT_WRITE, Purpose::Sampled) } else { (LAYOUT_READ, Purpose::SampledReadOnly) };
+                gpu.slot_sampled(surface.view, layout, binding, Key::tsharp(words, purpose))
+            };
+            for b in &bound {
+                match b {
+                    Bound::Image { res, binding, surface, written, words } => {
+                        let slot = if *written { self.gpu.slot_storage(surface.view, *binding, Key::tsharp(words, Purpose::Storage)) } else { sampled(&mut *self.gpu, surface, *binding, words) }.map_err(Why::new)?;
+                        if slot.binding != *binding {
+                            return Err(Why::new(super::bindless::BINDING_DIFFERS));
+                        }
+                        block[bind_at + tr::BIND_INFO_DWORDS as usize * res] = slot.index;
+                    }
+                    Bound::Sampler { res, binding, sampler, words } => {
+                        let slot = self.gpu.slot_sampler(*sampler, Key::ssharp(words, false)).map_err(Why::new)?;
+                        if slot.binding != *binding {
+                            return Err(Why::new(super::bindless::BINDING_DIFFERS));
+                        }
+                        block[bind_at + tr::BIND_INFO_DWORDS as usize * res] = slot.index;
+                    }
+                    Bound::Table { res, binding, entries, failed, len, .. } => {
+                        let at_table = tr::table_block_offset(plan) as usize + tr::IMAGE_TABLE_LEN as usize * tr::table_slot(plan, *res) as usize;
+                        let mut failed = failed.clone();
+                        let known: Vec<super::bindless::TableEntry> = entries
+                            .iter()
+                            .map(|(k, words, surface)| {
+                                let (layout, purpose) = if write_of(surface.image) { (LAYOUT_WRITE, Purpose::Sampled) } else { (LAYOUT_READ, Purpose::SampledReadOnly) };
+                                super::bindless::TableEntry { index: *k, words: *words, view: surface.view, layout, purpose, base: surface.base }
+                            })
+                            .collect();
+                        let (indices, slot_failed) = super::bindless::table_block_with(*binding, &known, &mut |view, layout, binding, key| self.gpu.slot_sampled(view, layout, binding, key));
+                        block[at_table..at_table + indices.len()].copy_from_slice(&indices);
+                        failed.extend(slot_failed);
+                        if !failed.is_empty() || *len < tr::IMAGE_TABLE_LEN {
+                            if let Some(notes) = &cx.notes {
+                                notes.add(super::ring::TableNote { at: *at, entries: *len, failed });
+                            }
+                        }
+                    }
+                    Bound::Buffer { .. } | Bound::Mips { .. } => {}
+                }
             }
         }
         for (surface, write) in &images {
@@ -1779,20 +2230,78 @@ impl SeamCompute {
         if let Some((_, slot)) = watchdog {
             cx.io.rec.buffer_use(slot, Use::Write);
         }
+        let mut launch_args: Option<(vk::Buffer, u64)> = None;
         if let Some(a) = args {
             cx.io.rec.buffer_use(a, Use::Indirect);
+            // The arguments are copied to the engine's indirect ring by the resolver kernel, just before this dispatch.
+            let guest = d.indirect.map_or(0, |r| r.base);
+            let (rb, ro, _) = self.gpu.args_alloc(12).map_err(|n| Why::at(n, guest))?;
+            let src = self.gpu.address_of(a.buffer).map_err(|n| Why::at(n, guest))? + a.offset;
+            let job = super::resolve::ArgsJob {
+                src,
+                guest,
+                form: rdna::kernels::ARGS_FORM_DISPATCH,
+                count: 1,
+                flags: if thread_dims { rdna::kernels::ARGS_THREAD_DIMS } else { 0 },
+                src_stride: 12,
+                dst_stride: 12,
+                index_elems: 0,
+                count_src: 0,
+                count_dst: 0,
+                limits: self.gpu.max_group_count(),
+                local,
+            };
+            jobs.push(Job::args(job, (rb, ro)));
+            launch_args = Some((rb, ro));
         }
+        // What the command stands on that a shader of the frame wrote is resolved on the device just before it (`resolve.rs`):
+        // the kernel writes the block's words, so the block is given its place first.
+        let runs = if jobs.is_empty() {
+            None
+        } else {
+            if cx.ring == 0 {
+                return Err(Why::at(refusal::RING_UNAVAILABLE, jobs[0].first_addr()));
+            }
+            if jobs.len() > MAX_JOBS {
+                return Err(Why::at(super::resolve::refusal::TOO_MANY, jobs[0].first_addr()));
+            }
+            Some(cx.io.arena.device_runs().ok_or(Why::at(super::resolve::refusal::NO_RING, jobs[0].first_addr()))?)
+        };
         let cb = cx.io.rec.cmd();
-        let (ring, ring_at) = self.gpu.upload(cb, &block).map_err(Why::new)?;
-        let mut descs = vec![Desc::Uniform { binding: slots.sgpr, buffer: ring, offset: ring_at, range: block.len() as u64 * 4 }];
+        let (ring, ring_at) = if jobs.is_empty() { self.gpu.upload(cb, &block) } else { self.gpu.upload_resolved(cb, &block) }.map_err(Why::new)?;
+        for j in jobs.iter_mut().filter(|j| j.kind != super::resolve::Kind::Args) {
+            j.block = (ring, ring_at);
+        }
+        if let Some(runs) = &runs {
+            let uses = cx.unrun.is_replay();
+            let stamp = super::resolve::Stamp { recording: cx.io.rec.recording(), start: epoch0, now: cx.io.rec.write_epoch() };
+            // An image whose descriptor a shader wrote is read with no use declared: the images written before are made visible.
+            if jobs.iter().any(|j| j.kind == super::resolve::Kind::Image) {
+                cx.io.rec.sync_unbounded_images();
+            }
+            self.gpu.resolve(cb, &jobs, stamp, at.seq as u32, at.queue, cx.ring, runs, uses).map_err(Why::new)?;
+            // Memory no range names was read by address: a later write waits for it.
+            cx.io.rec.read_unbounded();
+            if uses {
+                super::resolve::note_proofs(cx, at, &jobs);
+            }
+        }
+        // The fixed layout (`bindless`) has no descriptor of the program's own: the SGPR block is read by its device address (push
+        // constants, below) and every other resource is a bindless element or read by address.
+        let mut descs = if bindless { Vec::new() } else { vec![Desc::Uniform { binding: slots.sgpr, buffer: ring, offset: ring_at, range: block.len() as u64 * 4 }] };
         for b in &bound {
             descs.push(match b {
+                // Read by address: no descriptor.
+                Bound::Buffer { .. } if addressed => continue,
                 Bound::Buffer { binding, placed, .. } => Desc::Storage {
                     binding: *binding,
                     buffer: placed.buf.map_or(vk::Buffer::null(), |b| b.buffer),
                     offset: placed.offset,
                     range: if placed.buf.is_some() { placed.vk_range } else { vk::WHOLE_SIZE },
                 },
+                // Their indices are in the SGPR block.
+                Bound::Image { .. } | Bound::Sampler { .. } | Bound::Table { .. } if bindless => continue,
+                Bound::Table { .. } => continue,
                 Bound::Image { binding, surface, written, .. } => {
                     let write = images.iter().any(|(s, w)| s.image == surface.image && *w);
                     if *written {
@@ -1809,29 +2318,35 @@ impl SeamCompute {
                     }
                     Desc::StorageMips { binding: *binding, views }
                 }
-                Bound::Table { binding, surfaces } => {
-                    let mut views = [vk::ImageView::null(); tr::IMAGE_TABLE_LEN as usize];
-                    let mut layouts = [LAYOUT_READ; tr::IMAGE_TABLE_LEN as usize];
-                    for (k, surface) in surfaces.iter().enumerate() {
-                        let write = images.iter().any(|(s, w)| s.image == surface.image && *w);
-                        views[k] = surface.view;
-                        layouts[k] = if write { LAYOUT_WRITE } else if surface.image_aspect.intersects(vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL) { LAYOUT_DEPTH_READ } else { LAYOUT_READ };
-                    }
-                    Desc::SampledTable { binding: *binding, views, layouts }
-                }
-                Bound::Sampler { binding, sampler } => Desc::Sampler { binding: *binding, sampler: *sampler },
+                Bound::Sampler { binding, sampler, .. } => Desc::Sampler { binding: *binding, sampler: *sampler },
             });
         }
         #[cfg(feature = "loop-watchdog")]
         if let Some((binding, slot)) = watchdog {
             descs.push(Desc::Storage { binding, buffer: slot.buffer, offset: slot.offset, range: slot.len });
         }
-        let launch = match args {
-            Some(a) => Launch::Indirect { buffer: a.buffer, offset: a.offset },
+        let launch = match launch_args {
+            Some((buffer, offset)) => Launch::Indirect { buffer, offset },
             None if start != [0, 0, 0] => Launch::Base { start, count: [groups[0].saturating_sub(start[0]), groups[1].saturating_sub(start[1]), groups[2].saturating_sub(start[2])] },
             None => Launch::Direct(groups),
         };
+        if bindless {
+            if !descs.is_empty() {
+                return Err(Why::new("layout_fixed_descriptor"));
+            }
+            let recording = cx.io.rec.recording();
+            self.gpu.bind_table(cb, &prog.object, recording);
+            let block_at = self.gpu.address_of(ring).map_err(Why::new)? + ring_at;
+            self.gpu.push_fixed(cb, &prog.object, at.seq as u32, at.queue, cx.ring, block_at);
+        }
         self.gpu.dispatch(cb, &prog.object, &descs, launch).map_err(Why::new)?;
+        // A store through a descriptor the device decoded: the dispatch may have written any byte of the arena. The next use of
+        // anything waits for it (one global barrier), the CPU view of the arena is stale everywhere (`--run-all`: an unknown
+        // writer, as before), and no fill proof holds.
+        if device_ranged {
+            cx.io.rec.write_unbounded(!run_all);
+            cx.unrun.device_ranged(refusal::DESC_GPU_WRITTEN_STORE);
+        }
         // Recorded: only now do the images it writes count as written, level by level (the storage view's level). Every
         // image it read had its contents proven above, so what it wrote rests on proven contents all the way down.
         for b in &bound {
@@ -1857,6 +2372,28 @@ impl SeamCompute {
                 }
             }
         }
+        // A dispatch the dataflow proves copies dwords of memory the walk holds (a descriptor table built from a staging table): its
+        // destination is, from here on, the words of its source (`Arena::forward_source`), so a descriptor read from it is a
+        // descriptor the CPU holds. Only words the walk proves are used: a constant buffer or a source it does not hold keeps
+        // the destination GPU-written.
+        if let Ok(shape) = &analysed.copy {
+            let guest = Guest { arena: cx.io.arena, stale: &self.stale, unrun: cx.unrun.book(), blanket: true, log: None, sub: cx.io.arena.submission(at.queue, at.submit), lax: None };
+            // The first word the walk would not hold, with why: a refusal names it.
+            let unread: std::cell::RefCell<Option<(u64, String)>> = std::cell::RefCell::new(None);
+            let word = |a: u64| {
+                guest.word(a).map_err(|e| {
+                    unread.borrow_mut().get_or_insert((e.addr.unwrap_or(a), e.hole.clone()));
+                    e.verdict
+                })
+            };
+            match super::copyproof::dispatch_copy(shape, &user, prog.rsrc2, groups, local, whole_groups, &word) {
+                Ok(c) => {
+                    cx.io.arena.set_forward(&c);
+                    cx.images.note_fill(format!("copy {:#x}+{:#x} from {:#x}+{:#x}: forwarded", c.dst.base, c.dst.len, c.src.base, c.src.len));
+                }
+                Err(why) => cx.images.note_fill(format!("copy proof refused for cs {code_base:#x} #{}: {why}{}", at.seq, unread.borrow().as_ref().map_or(String::new(), |(a, v)| format!(" (word {a:#x}: {v})")))),
+            }
+        }
         // A dispatch the dataflow proves fills memory with one word of its user data: the surfaces that memory holds are
         // that value (a clear), when the word is one repeated byte.
         match &analysed.fill {
@@ -1880,40 +2417,6 @@ impl SeamCompute {
 }
 
 impl SeamCompute {
-    /// `--run-all`: the group counts of arguments a command that did not run may have written, against what the device may
-    /// launch (`maxComputeWorkGroupCount`).
-    ///
-    /// Test-only stand-in (`--run-all`, named `count_clamped`): the counts are cut to the limit, each dimension on its own
-    /// (Vulkan's `vkCmdDispatch` rule is `groupCount* <= maxComputeWorkGroupCount[*]`), and the dispatch runs with them
-    /// directly. None: no count is over the limit.
-    fn clamp_group_counts(&self, groups: [u32; 3]) -> Option<[u32; 3]> {
-        let max = self.gpu.max_group_count();
-        (0..3).any(|k| groups[k] > max[k]).then(|| std::array::from_fn(|k| groups[k].min(max[k])))
-    }
-
-    /// A descriptor or argument word a dispatch (or a draw) wrote: the range to ask the walk to read back, if this
-    /// word was not asked for in this command yet and the command has asks left. The asked part is then no longer
-    /// stale here (the walk puts the device's bytes in the CPU view, or the dispatch is refused again by name).
-    fn ask_for(&mut self, why: &Why) -> Option<GuestRange> {
-        if why.verdict != refusal::DESC_BLOCK_GPU_WRITTEN || self.asked.len() >= MAX_ASKS {
-            return None;
-        }
-        let a = why.addr?;
-        if self.asked.contains(&a) {
-            return None;
-        }
-        let window = a & !(READ_BACK_MAX - 1);
-        let (lo, hi) = match self.stale.span_at(a) {
-            Some((s, e)) => (s.max(window), e.min(window + READ_BACK_MAX)),
-            None => (a, a + 4),
-        };
-        self.stale.remove(lo, hi);
-        self.asked.push(a);
-        let ask = GuestRange { base: lo, len: hi - lo };
-        self.wants.push(ask);
-        Some(ask)
-    }
-
     /// What a dispatch that was not recorded would have written, from its program's code and the registers (the
     /// plan names each resource and whether the code stores to it; the descriptor words are read as a dispatch reads
     /// them; nothing runs). `program` is the registered hash, 0 for a program no registration names (the code at
@@ -1938,7 +2441,7 @@ impl SeamCompute {
         }
         let mut stores: Vec<Store> = Vec::new();
         {
-            let guest = Guest { arena: cx.io.arena, written: &self.written, stale: &self.stale, unrun: cx.unrun.book(), blanket: false, log: None, sub: cx.io.arena.submission(at.queue, at.submit), lax: None, saved: false };
+            let guest = Guest { arena: cx.io.arena, stale: &self.stale, unrun: cx.unrun.book(), blanket: false, log: None, sub: cx.io.arena.submission(at.queue, at.submit), lax: None };
             for res in plan.resources.iter().filter(|r| r.written) {
                 let mut w = [0u32; 8];
                 let mut unread: Option<&'static str> = None;
@@ -1948,7 +2451,14 @@ impl SeamCompute {
                         Err(e) => {
                             // The cause by its own name (the descriptor words the program names are not readable).
                             // A word the save does not prove is named by the save's own kind of hole.
-                            unread.get_or_insert(if e.verdict == refusal::DESC_NOT_PROVEN { super::draw::save_kind_name(&e.hole) } else { e.verdict });
+                            // A store's descriptor word a shader of the frame wrote: the write goes where the device resolves, which the CPU cannot bound.
+                            unread.get_or_insert(if e.verdict == refusal::DESC_NOT_PROVEN {
+                                super::draw::save_kind_name(&e.hole)
+                            } else if e.verdict == refusal::DESC_GPU_WRITTEN_LOAD {
+                                refusal::DESC_GPU_WRITTEN_STORE
+                            } else {
+                                e.verdict
+                            });
                         }
                     }
                 }
@@ -1957,7 +2467,7 @@ impl SeamCompute {
                     continue;
                 }
                 stores.push(match res.kind {
-                    ResKind::Buffer => match Vsharp::decode(&w).byte_size() {
+                    ResKind::Buffer => match Vsharp::decode(&w).isa_bytes() {
                         Some(0) => continue,
                         Some(n) => Store::Buffer(GuestRange { base: Vsharp::decode(&w).base, len: n }),
                         None => Store::Unknown("dispatch_store_buffer_unbounded"),
@@ -2009,19 +2519,14 @@ impl DispatchConsumer for SeamCompute {
     }
 
     fn dispatch(&mut self, at: &At, d: &DispatchPacket, program: u64, regs: &Regs, cx: &mut Ctx<'_>) -> Verdict {
-        if self.asking != Some(*at) {
-            self.asking = Some(*at);
-            self.asked.clear();
-        }
         let mut notes = Vec::new();
         cx.unrun.taint_begin();
         match self.run(at, d, program, regs, cx, &mut notes) {
             Ok(()) => {
-                self.asked.clear();
                 // `--run-all`: it ran; with a reason found it is tainted, and what it wrote is tainted for later readers (as the
                 // book keeps what a skipped dispatch would have written).
                 if cx.unrun.tainted_now() {
-                    cx.unrun.taint_finish(at.seq);
+                    cx.unrun.taint_finish(at.cmd());
                     self.note_writes(at, program_address(regs), program, regs, cx);
                 }
                 for h in notes {
@@ -2032,18 +2537,6 @@ impl DispatchConsumer for SeamCompute {
             Err(why) => {
                 // What was found for it as tainted is dropped: it does not run (the survey names its reasons).
                 cx.unrun.taint_discard();
-                // Asking names no hole for this call: the walk calls again once the range is in the CPU view.
-                if self.ask_for(&why).is_some() {
-                    return why.verdict();
-                }
-                // `--run-all` (stand-in `desc_words_saved_bytes`): the asks are used up; the dispatch runs once more with the word
-                // read as the CPU view holds it (named in the taint record).
-                if why.verdict == refusal::DESC_BLOCK_GPU_WRITTEN && cx.unrun.run_all() && !self.saved_bytes {
-                    self.saved_bytes = true;
-                    let v = self.dispatch(at, d, program, regs, cx);
-                    self.saved_bytes = false;
-                    return v;
-                }
                 // Report only, before its own unknown writes are booked: every other reason it fails for.
                 let reasons = cx.unrun.is_replay().then(|| self.survey(at, d, program, regs, cx, &why));
                 cx.io.holes.hole(Hole { name: why.hole.clone(), addr: why.addr.unwrap_or(at.packet), at: Some(*at), area: None, detail: why.detail });
@@ -2055,10 +2548,6 @@ impl DispatchConsumer for SeamCompute {
                 why.verdict()
             }
         }
-    }
-
-    fn take_wants(&mut self) -> Vec<GuestRange> {
-        std::mem::take(&mut self.wants)
     }
 
     fn skipped_before(&mut self, at: &At, addr: u64, regs: &Regs, _why: &'static str, cx: &mut Ctx<'_>) {
@@ -2103,37 +2592,42 @@ pub struct VkGpu {
     /// The loop watchdog's buffer (`WATCHDOG_SLOTS` slots), made once.
     #[cfg(feature = "loop-watchdog")]
     watchdog: Option<(vk::Buffer, vk::DeviceMemory)>,
+    /// The command buffer and recording the bindless table is bound as set 0 of, for the compute bind point.
+    table_in: Option<(vk::CommandBuffer, u64)>,
+    /// The descriptor resolver of the dispatches' GPU-written descriptor words.
+    resolver: super::resolve::Resolver,
+    /// The host-visible ring of the blocks the resolver completes (made at the first use), its mapping and fill.
+    host_ring: Option<(vk::Buffer, vk::DeviceMemory, HostMap)>,
+    host_at: u64,
+    /// The zero page of the programs that read their buffers by address (made at the first use, zeroed in the stream).
+    zero: Option<(vk::Buffer, vk::DeviceMemory, u64)>,
 }
+
+/// A pointer to a mapping the lane owns (written by the one thread that records).
+struct HostMap(*mut u8);
+// SAFETY: the mapping belongs to the lane's ring; only the recording thread writes through it.
+unsafe impl Send for HostMap {}
+
+/// Bytes of the zero page: covers the widest access (16 bytes) and then some.
+const ZERO_PAGE_BYTES: u64 = 4096;
 
 impl VkGpu {
     pub fn new() -> VkGpu {
         let c = crate::gpu::vk::ctx();
-        VkGpu { shaders: ash::ext::shader_object::Device::new(&c.instance, &c.device), ring: None, at: 0, sets: Default::default(), #[cfg(feature = "loop-watchdog")] watchdog: None }
+        VkGpu { shaders: ash::ext::shader_object::Device::new(&c.instance, &c.device), ring: None, at: 0, sets: Default::default(), #[cfg(feature = "loop-watchdog")] watchdog: None, table_in: None, resolver: super::resolve::Resolver::new(), host_ring: None, host_at: 0, zero: None }
     }
 
     fn ring(&mut self) -> Result<vk::Buffer, &'static str> {
         if let Some((b, _)) = self.ring {
             return Ok(b);
         }
+        // Addressable and a storage buffer: the descriptor check (`resolve.rs`) zeroes words of a block through its address.
         let c = crate::gpu::vk::ctx();
-        unsafe {
-            let info = vk::BufferCreateInfo::default().size(SGPR_RING_BYTES).usage(vk::BufferUsageFlags::UNIFORM_BUFFER | vk::BufferUsageFlags::TRANSFER_DST);
-            let buffer = c.device.create_buffer(&info, None).map_err(|_| refusal::SGPR_RING_FULL)?;
-            let memory = match c.alloc_buffer_mem(c.device.get_buffer_memory_requirements(buffer), vk::MemoryPropertyFlags::DEVICE_LOCAL) {
-                Ok(m) => m,
-                Err(_) => {
-                    c.device.destroy_buffer(buffer, None);
-                    return Err(refusal::SGPR_RING_FULL);
-                }
-            };
-            if c.device.bind_buffer_memory(buffer, memory, 0).is_err() {
-                c.device.destroy_buffer(buffer, None);
-                c.device.free_memory(memory, None);
-                return Err(refusal::SGPR_RING_FULL);
-            }
-            self.ring = Some((buffer, memory));
-            Ok(buffer)
-        }
+        let (buffer, memory, _) = c
+            .device_buffer_addressed(SGPR_RING_BYTES, vk::BufferUsageFlags::UNIFORM_BUFFER | vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST)
+            .map_err(|_| refusal::SGPR_RING_FULL)?;
+        self.ring = Some((buffer, memory));
+        Ok(buffer)
     }
 }
 
@@ -2146,9 +2640,9 @@ impl Default for VkGpu {
 impl Drop for VkGpu {
     fn drop(&mut self) {
         #[cfg(feature = "loop-watchdog")]
-        let held = [self.ring.take(), self.watchdog.take()];
+        let held = [self.ring.take(), self.watchdog.take(), self.host_ring.take().map(|(b, m, _)| (b, m)), self.zero.take().map(|(b, m, _)| (b, m))];
         #[cfg(not(feature = "loop-watchdog"))]
-        let held = [self.ring.take()];
+        let held = [self.ring.take(), self.host_ring.take().map(|(b, m, _)| (b, m)), self.zero.take().map(|(b, m, _)| (b, m))];
         for (b, m) in held.into_iter().flatten() {
             let c = crate::gpu::vk::ctx();
             unsafe {
@@ -2230,15 +2724,23 @@ impl CsGpu for VkGpu {
             .collect();
         // A push layout takes the writes as they are; any other is written into a set allocated for this dispatch (a table's
         // 64 sampled images and a storage image's 16 views do not fit the push limit).
-        let set = if object.push { None } else { Some(self.sets.set_for(object.set_layout)?) };
+        let set = if object.push || object.bindless { None } else { Some(self.sets.set_for(object.set_layout)?) };
         unsafe {
             crate::gpu::vk::defer::bind_shaders(cb, self.shaders.fp(), &[vk::ShaderStageFlags::COMPUTE], &[object.shader]);
+            // A bindless program's own set is set 1 (set 0 is the table). A plain program's push set 0 is no table: the set
+            // bound there before is disturbed (Vulkan, "Pipeline Layout Compatibility").
+            let at_set = if object.bindless { tr::PUSH_SET } else { 0 };
+            if !object.bindless {
+                self.table_in = None;
+            }
             match set {
-                None => c.push_descriptors(cb, vk::PipelineBindPoint::COMPUTE, object.pipeline_layout, 0, &writes),
+                // The fixed layout has no set 1: nothing to push.
+                None if object.bindless => {}
+                None => c.push_descriptors(cb, vk::PipelineBindPoint::COMPUTE, object.pipeline_layout, at_set, &writes),
                 Some(set) => {
                     let writes: Vec<vk::WriteDescriptorSet> = writes.into_iter().map(|w| w.dst_set(set)).collect();
                     c.device.update_descriptor_sets(&writes, &[]);
-                    c.device.cmd_bind_descriptor_sets(cb, vk::PipelineBindPoint::COMPUTE, object.pipeline_layout, 0, &[set], &[]);
+                    c.device.cmd_bind_descriptor_sets(cb, vk::PipelineBindPoint::COMPUTE, object.pipeline_layout, at_set, &[set], &[]);
                 }
             }
             match launch {
@@ -2285,6 +2787,104 @@ impl CsGpu for VkGpu {
         self.at = 0;
         // The earlier frame is complete: every ordinary set it used is free again, all at once.
         self.sets.reset();
+        self.host_at = 0;
+        self.resolver.reset();
+    }
+
+    fn resolve(&mut self, cb: vk::CommandBuffer, jobs: &[Job], stamp: super::resolve::Stamp, seq: u32, queue: u32, ring: u64, runs: &DeviceRuns, uses: bool) -> Result<bool, &'static str> {
+        let recorded = self.resolver.record(cb, jobs, stamp, seq, queue, ring, runs, uses)?;
+        if recorded {
+            // The pipeline bound here has no set 0: the next bindless dispatch binds the table again.
+            self.table_in = None;
+        }
+        Ok(recorded)
+    }
+
+    fn upload_resolved(&mut self, _cb: vk::CommandBuffer, words: &[u32]) -> Result<(vk::Buffer, u64), &'static str> {
+        let c = crate::gpu::vk::ctx();
+        if self.host_ring.is_none() {
+            // Addressable (the kernel writes the block through its address), uniform and storage like the device ring.
+            let (b, m, p) = c.host_buffer(SGPR_RING_BYTES, vk::BufferUsageFlags::UNIFORM_BUFFER | vk::BufferUsageFlags::STORAGE_BUFFER).map_err(|_| refusal::SGPR_RING_FULL)?;
+            self.host_ring = Some((b, m, HostMap(p)));
+        }
+        let (buffer, _, map) = self.host_ring.as_ref().expect("made above");
+        let bytes = words.len() as u64 * 4;
+        let at = self.host_at.next_multiple_of(SGPR_ALIGN);
+        if at + bytes > SGPR_RING_BYTES {
+            return Err(refusal::SGPR_RING_FULL);
+        }
+        // SAFETY: `[at, at + bytes)` is inside the mapping (checked above) and no earlier block of the frame overlaps it.
+        unsafe { std::ptr::copy_nonoverlapping(words.as_ptr().cast::<u8>(), map.0.add(at as usize), bytes as usize) };
+        self.host_at = at + bytes;
+        Ok((*buffer, at))
+    }
+
+    fn args_alloc(&mut self, bytes: u64) -> Result<(vk::Buffer, u64, u64), &'static str> {
+        self.resolver.args_alloc(bytes)
+    }
+
+    fn address_of(&mut self, buffer: vk::Buffer) -> Result<u64, &'static str> {
+        let a = crate::gpu::vk::ctx().buffer_address(buffer);
+        if a == 0 { Err(refusal::BUFFER_UNRESOLVED) } else { Ok(a) }
+    }
+
+    fn zero_page(&mut self, cb: vk::CommandBuffer) -> Result<u64, &'static str> {
+        if let Some((_, _, a)) = self.zero {
+            return Ok(a);
+        }
+        let c = crate::gpu::vk::ctx();
+        let (b, m, a) = c.device_buffer_addressed(ZERO_PAGE_BYTES, vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST).map_err(|_| refusal::BUFFER_UNRESOLVED)?;
+        if a == 0 {
+            unsafe {
+                c.device.destroy_buffer(b, None);
+                c.device.free_memory(m, None);
+            }
+            return Err(refusal::BUFFER_UNRESOLVED);
+        }
+        // Zeroed in the stream, visible to every later read (the dispatch reads it through its address).
+        let mb = [vk::MemoryBarrier2::default()
+            .src_stage_mask(vk::PipelineStageFlags2::ALL_TRANSFER)
+            .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+            .dst_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+            .dst_access_mask(vk::AccessFlags2::MEMORY_READ)];
+        unsafe {
+            c.device.cmd_fill_buffer(cb, b, 0, ZERO_PAGE_BYTES, 0);
+            c.device.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(&mb));
+        }
+        self.zero = Some((b, m, a));
+        Ok(a)
+    }
+
+    fn bind_table(&mut self, cb: vk::CommandBuffer, object: &ComputeObject, recording: u64) {
+        if self.table_in == Some((cb, recording)) {
+            return;
+        }
+        if let Ok(t) = super::bindless::table() {
+            unsafe { crate::gpu::vk::ctx().device.cmd_bind_descriptor_sets(cb, vk::PipelineBindPoint::COMPUTE, object.pipeline_layout, tr::BINDLESS_SET, &[t.set], &[]) };
+            self.table_in = Some((cb, recording));
+        }
+    }
+
+    fn push_fixed(&mut self, cb: vk::CommandBuffer, object: &ComputeObject, seq: u32, queue: u32, ring: u64, sgpr: u64) {
+        let mut bytes = [0u8; super::bindless::PUSH_BYTES as usize];
+        bytes[8..12].copy_from_slice(&seq.to_le_bytes());
+        bytes[12..16].copy_from_slice(&queue.to_le_bytes());
+        bytes[16..24].copy_from_slice(&ring.to_le_bytes());
+        bytes[24..32].copy_from_slice(&sgpr.to_le_bytes());
+        // Every stage of the range (Vulkan, vkCmdPushConstants: stageFlags names all stages of each range the bytes meet).
+        unsafe { crate::gpu::vk::ctx().device.cmd_push_constants(cb, object.pipeline_layout, super::bindless::PUSH_RANGE[0].stage_flags, 0, &bytes) };
+    }
+
+    fn slot_sampled(&mut self, view: vk::ImageView, layout: vk::ImageLayout, binding: u32, key: Key) -> Result<super::bindless::Slot, &'static str> {
+        super::bindless::table().map_err(|_| super::bindless::UNAVAILABLE)?.sampled(view, layout, binding, Some(key))
+    }
+
+    fn slot_storage(&mut self, view: vk::ImageView, binding: u32, key: Key) -> Result<super::bindless::Slot, &'static str> {
+        super::bindless::table().map_err(|_| super::bindless::UNAVAILABLE)?.storage(view, binding, Some(key))
+    }
+
+    fn slot_sampler(&mut self, sampler: vk::Sampler, key: Key) -> Result<super::bindless::Slot, &'static str> {
+        super::bindless::table().map_err(|_| super::bindless::UNAVAILABLE)?.sampler(sampler, Some(key))
     }
 }
 

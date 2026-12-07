@@ -17,10 +17,11 @@
 //!
 //! Strict: a draw this lane cannot prove is skipped and named (`Verdict::Skip(name)` and a hole with the draw's
 //! address and screen area), never drawn with a guessed value. Drawn forms: DRAW_INDEX_AUTO, DRAW_INDEX_OFFSET_2 and
-//! DRAW_INDEX_2 (16 and 32-bit indices from the arena; one instance count, NUM_INSTANCES, for every direct draw), DRAW_INDEX_INDIRECT, DRAW_INDEX_INDIRECT_MULTI and DRAW_INDIRECT (straight
-//! from the arena with `vkCmdDrawIndexedIndirect` and `vkCmdDrawIndirect`: the argument records are never read on the
-//! CPU, except the base vertex and start instance words while no recorded command wrote them). The other forms
-//! (DRAW_INDEX_MULTI_AUTO, DRAW_INDIRECT_MULTI) refuse by name.
+//! DRAW_INDEX_2 (16 and 32-bit indices from the arena; one instance count, NUM_INSTANCES, for every direct draw),
+//! DRAW_INDEX_INDIRECT, DRAW_INDEX_INDIRECT_MULTI, DRAW_INDIRECT and DRAW_INDIRECT_MULTI,
+//! with a count word or without (`vkCmdDraw(Indexed)Indirect` and `vkCmdDraw(Indexed)IndirectCount`, from the engine's indirect
+//! ring: an args job of the resolver kernel copies the argument records there and checks Vulkan's rules on the device, so no
+//! record word is ever read on the CPU). The other form (DRAW_INDEX_MULTI_AUTO) refuses by name.
 //!
 //! An indirect draw reads memory the walk's skipped commands may have written (the culls and copies write the argument
 //! records and the culled index buffers): the walk's [`Unrun`](super::issue::seam::Unrun) book says whether any
@@ -50,6 +51,7 @@ use super::issue::taint;
 use super::issue::seam::{Area, BufRef, Ctx, DrawConsumer, GfxStage, GraphicsKey, GraphicsProgram, Hole, ImageUses, Surface, Use, hole};
 use super::reader::CommandCtx;
 use super::regs::{Regs, Space};
+use super::resolve::{self, GpuRes, Job};
 use super::targets::{self, ColorSelect, PassViews, Targets};
 use std::collections::BTreeSet;
 use crate::gpu::native_pass::direct::device::Capabilities;
@@ -72,9 +74,6 @@ pub mod refusal {
     pub const DRAW_PREDICATED: &str = "draw_predicated_unproven";
     pub const DRAW_INSTANCES: &str = "draw_instances_unsupported";
     pub const STAGE_PREPARE_FAILED: &str = "stage_prepare_failed";
-    /// Not a refusal: `--run-all` asked the walk to read a range device work wrote back into the CPU view, and the draw is called
-    /// again for the same command afterwards (no hole, no book).
-    pub const READ_BACK_ASKED: &str = "read_back_asked";
     /// A stage address whose code hashed to another value in an earlier frame of the session: the registration the
     /// store's pair was built with is no longer proven for it.
     pub const STAGE_CODE_CHANGED: &str = "stage_code_changed";
@@ -116,6 +115,8 @@ pub mod refusal {
     /// A global (pointer) resource whose extent the program's own code does not give (`Resolved::Global`'s size).
     pub const BUFFER_UNBOUNDED_GLOBAL: &str = "buffer_unbounded:global_extent_unknown";
     pub const BUFFER_EMPTY: &str = "buffer_empty";
+    /// A stage reads its buffers by device address and the device gives none for the buffer (or no zero page).
+    pub const BUFFER_UNRESOLVED: &str = "buffer_unresolved";
     pub const BINDING_MISMATCH: &str = "binding_resource_mismatch";
     pub const IMAGE_TABLE: &str = "image_table_unsupported";
     /// An entry of an image table that is no usable T# (a null base, a format or type no image has, or another dimension
@@ -126,6 +127,9 @@ pub mod refusal {
     /// fixed value, so it stays refused (the read-only depth form needs a draw that writes neither).
     pub const TEXTURE_IS_TARGET_DEPTH_WRITTEN: &str = "texture_is_target:depth_written";
     pub const SGPR_RING_FULL: &str = "sgpr_ring_full";
+    /// A bindless program's SGPR block, with its bind block, is past what a uniform block holds, and the block the stage
+    /// was prepared with is one: the stored translation reads it as a storage buffer.
+    pub const BINDLESS_SGPR_FORM: &str = "bindless_sgpr_form_differs";
     /// The draw initiator is not the plain form measured on the saved frames (0 indexed, 2 auto index).
     pub const DRAW_INITIATOR: &str = "draw_initiator_unsupported";
     /// VGT_INDEX_TYPE is not 16 or 32 bits.
@@ -139,7 +143,14 @@ pub mod refusal {
     pub const RESTART_INDEX_UNSUPPORTED: &str = "restart_index_unsupported";
     /// An indirect packet names an SGPR for the base vertex, start index or start instance.
     pub const INDIRECT_SGPR_LOCS: &str = "indirect_sgpr_locs";
-    pub const MULTI_COUNT_INDIRECT: &str = "multi_count_indirect";
+    /// A count-word draw (COUNT_INDIRECT_ENABLE) on a device without `drawIndirectCount` (core 1.2).
+    pub const DRAW_INDIRECT_COUNT_UNAVAILABLE: &str = "draw_indirect_count_unavailable";
+    /// A multi-draw packet field no source defines (bit 28 of a non-indexed multi packet).
+    pub const MULTI_RESERVED_BITS: &str = "multi_reserved_bits";
+    /// The args job's source is in no memory the device holds, or the draw's indirect ring has no place left.
+    pub const INDIRECT_ARGS_UNMAPPED: &str = "indirect_args_unmapped";
+    /// SET_BASE named a base the reader does not decode (`reader::SET_BASE_UNKNOWN`) since the last SET_BASE that set this one.
+    pub const SET_BASE_UNKNOWN: &str = "set_base_unknown";
     pub const MULTI_DRAW_INDEX: &str = "multi_draw_index";
     pub const MULTI_USE_VGPRS: &str = "multi_use_vgprs";
     pub const MULTI_DRAW_INDIRECT_UNAVAILABLE: &str = "multi_draw_indirect_unavailable";
@@ -169,20 +180,14 @@ pub mod refusal {
     /// `--run-all`: a readable argument record of a draw whose arguments a command that did not run wrote names indices
     /// past the index buffer the draw binds (Vulkan's index range rule for an indexed draw).
     pub const INDIRECT_ARGS_PAST_INDEX_BUFFER: &str = "indirect_args_past_index_buffer";
-    /// `--run-all`: an argument record a command that did not run (or ran tainted) may have written that a recorded command
-    /// also wrote, so the CPU cannot read it: it cannot be checked against Vulkan's rules, so the draw is refused.
-    pub const INDIRECT_ARGS_TAINTED_UNREAD: &str = "indirect_args_tainted_unread";
-    /// A readable argument record has a nonzero base vertex (indexed) or start vertex.
+    /// An argument record (the device names it after the fence, `ring::code_name`) has a nonzero base vertex (indexed) or start
+    /// vertex, where the packet's location for it is 0.
     pub const INDIRECT_BASE_VERTEX: &str = "indirect_base_vertex";
-    /// A readable argument record has a start instance and the vertex stage has no slot for it.
+    /// An argument record (named after the fence) has a start instance and the vertex stage has no slot for it.
     pub const INDIRECT_START_INSTANCE: &str = "indirect_start_instance";
     /// An indirect packet's start-instance location is neither 0 nor the user-data register of the slot the vertex
     /// stage's header names (or the header names no slot): not the request the game made, so not issued.
     pub const INDIRECT_START_INSTANCE_LOC_MISMATCH: &str = "indirect_start_instance_loc_mismatch";
-    /// Drawn, but the base vertex words are GPU-written: not proven zero (a hole named with the draw).
-    pub const INDIRECT_BASE_VERTEX_UNREAD: &str = "indirect_base_vertex_unread";
-    /// Drawn, but the start instance words are GPU-written: not proven zero (a hole named with the draw).
-    pub const INDIRECT_START_INSTANCE_UNREAD: &str = "indirect_start_instance_unread";
     /// A pixel stage that stores to an image, whose depth and stencil tests may reject a fragment, built without the
     /// early tests: where the hardware ran the shader for a rejected fragment is not proven.
     pub const PS_STORE_TEST_ORDER: &str = "ps_image_store_test_order_unproven";
@@ -247,6 +252,10 @@ pub struct StageIo {
     pub reads: Vec<(u64, u64)>,
     /// The SGPR data block (user data, resolved loads, resource info blocks) as prepared.
     pub sgpr_data: Vec<u32>,
+    /// Device copies into this stage's SGPR block for scalar words that the CPU cannot read.
+    pub gpu_loads: Vec<Job>,
+    /// The resources whose descriptor words a shader of the frame wrote: the device resolves them into the stage's bind block.
+    pub gpu_res: Vec<GpuRes>,
     /// Dword offset of the resource info blocks in `sgpr_data`.
     pub res_info: usize,
     /// The stage reads its SGPR data offset from the push constants at this byte offset.
@@ -256,8 +265,11 @@ pub struct StageIo {
     pub unchecked_res: u64,
     /// `Output::mrt_mask` (the pixel stage's exports).
     pub mrt_mask: u32,
-    /// Address mode, GPU-resolved loads or written-bit marks: the stage reads through the page table.
+    /// Address mode the lane has no form for (GPU-resolved loads or written-bit marks: the stage reads through the page table,
+    /// or an address block the lane does not write). The dyn_buffers form (`Spec::addresses`) is [`Addressing`].
     pub address_mode: bool,
+    /// The stage reads its buffers and global bases by device address (`Spec::addresses`).
+    pub addressing: Addressing,
     pub batched: bool,
     /// Every sampling instruction: (image res, sampler res, plain image_sample*, MIMG dim).
     pub sample_uses: Vec<(usize, usize, bool, u32)>,
@@ -267,6 +279,10 @@ pub struct StageIo {
     pub compare_pairs: Vec<(usize, usize)>,
     /// A write of the stage's code that no descriptor bounds (`rdna::analysis::unbounded_store`), by name.
     pub unbounded_store: Option<&'static str>,
+    /// A global pointer of the stage has no extent the analysis proves, and the translation reads and writes it by address with
+    /// the refusal ring told of every lane outside the extent the CPU binds (`rdna::translate::unproven_global`): the span need
+    /// not be guessed, the run reports what the arena did not hold.
+    pub ring_global: bool,
     /// The image resources whose class the shader of a class-agnostic form reads from their info block's dword
     /// `tr::IMAGE_CLASS_INFO` (`rdna::translate::class_agnostic_images`), ascending. Written for every draw that binds the
     /// image, whatever form the program is in (a form with a concrete class never reads it).
@@ -287,7 +303,56 @@ pub struct StageIo {
     pub mrt_count: u32,
 }
 
+/// A stage that reads its buffers by device address (`Spec::addresses`): the lane writes each resource's address entry into the
+/// stage's SGPR data (`addr_info`, `tr::ADDR_HEADER_DWORDS` of header, then `tr::ADDR_INFO_DWORDS` a resource) and the resource
+/// info block, and the zero page's address into the header.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Addressing {
+    pub on: bool,
+    /// Dword offset of the address block in the SGPR data (`TrDerived::addr_info`).
+    pub addr_info: usize,
+    /// The spec of each plan resource the stage was translated under (what a resource the device resolves is checked against).
+    pub specs: Vec<rdna::translate::ResSpec>,
+    /// Per plan resource: the program reads the V#'s format (`Resource::formatted`).
+    pub formatted: Vec<bool>,
+}
+
 impl StageIo {
+    /// A stage known only by its analysis (`StagePair::deferred`): what it writes and whether the engine's own marks mode applies.
+    /// Nothing of it can be bound.
+    pub fn of_plan(code_hash: u64, plan: &rdna::analysis::Plan, marks: bool) -> StageIo {
+        StageIo {
+            code_hash,
+            bindings: Vec::new(),
+            resources: Vec::new(),
+            written: plan.resources.iter().map(|r| r.written).collect(),
+            read: plan.resources.iter().map(|r| r.read).collect(),
+            reads: Vec::new(),
+            sgpr_data: Vec::new(),
+            gpu_loads: Vec::new(),
+            gpu_res: Vec::new(),
+            res_info: 0,
+            sgpr_pc: None,
+            hw_bounds: false,
+            unchecked_res: 0,
+            mrt_mask: 0,
+            address_mode: marks,
+            addressing: Addressing::default(),
+            batched: false,
+            sample_uses: Vec::new(),
+            image_uses: Vec::new(),
+            compare_pairs: Vec::new(),
+            unbounded_store: None,
+            ring_global: false,
+            class_agnostic: std::sync::Arc::from([]),
+            clip_info: None,
+            mrt_split: 0,
+            mrt_classes: [0; 8],
+            mrt_at: [0; 8],
+            mrt_count: 0,
+        }
+    }
+
     /// A prepared stage as the lane takes it: the program, its translation, the descriptors it read and the SGPR data.
     pub fn build(insts: &[rdna::Inst], tr: &Translated, code_hash: u64, resources: Vec<Resolved>, reads: Vec<(u64, u64)>, sgpr_data: Vec<u32>) -> StageIo {
         let d = tr.derived();
@@ -317,20 +382,28 @@ impl StageIo {
             read: tr.plan.resources.iter().map(|r| r.read).collect(),
             reads,
             sgpr_data,
+            gpu_loads: Vec::new(),
+            gpu_res: Vec::new(),
             res_info: d.res_info as usize,
             sgpr_pc: tr.out.sgpr_pc,
             hw_bounds: tr.spec.hw_bounds,
             unchecked_res: tr.out.unchecked_res,
             mrt_mask: tr.out.mrt_mask,
-            address_mode: d.zero_page || d.has_marks || d.gpu_res != 0 || d.gpu_loads != 0,
+            address_mode: (d.zero_page && !tr.spec.addresses) || d.has_marks || d.gpu_res != 0 || d.gpu_loads != 0,
+            addressing: if tr.spec.addresses {
+                Addressing { on: true, addr_info: d.addr_info as usize, specs: tr.spec.resources.clone(), formatted: tr.plan.resources.iter().map(|r| r.formatted).collect() }
+            } else {
+                Addressing::default()
+            },
             batched: tr.out.batched,
             sample_uses,
-            image_uses: super::images::image_uses(insts, &tr.plan),
+            image_uses: form_uses(super::images::image_uses(insts, &tr.plan), &tr.spec.resources, &tr.plan),
             compare_pairs,
             unbounded_store: rdna::analysis::unbounded_store(insts),
+            ring_global: tr.spec.bindless && tr.spec.addresses && tr.plan.resources.iter().any(rdna::translate::unproven_global),
             class_agnostic: tr.class_agnostic(insts),
-            clip_info: tr.spec.clip_planes.then(|| tr::clip_info_offset(&tr.plan) as usize),
-            presence_at: (tr.spec.stage == tr::Stage::Fragment).then(|| tr::presence_info_offset(&tr.plan) as usize),
+            clip_info: tr.spec.clip_planes.then(|| tr::clip_info_offset(&tr.plan, tr.spec.bindless) as usize),
+            presence_at: (tr.spec.stage == tr::Stage::Fragment).then(|| tr::presence_info_offset(&tr.plan, tr.spec.bindless) as usize),
             mrt_split: (0..8u8).filter(|&n| tr::mrt_multi(&tr.spec.mrt[n as usize]) && tr.out.mrt_mask >> n & 1 != 0).fold(0, |m, n| m | 1 << n),
             mrt_classes: std::array::from_fn(|n| tr::mrt_slot_classes(&tr.spec.mrt[n]).iter().fold(0, |m, &c| m | 1 << c)),
             mrt_at: tr::mrt_locations(&tr.spec.mrt, tr.out.mrt_mask),
@@ -372,6 +445,10 @@ pub struct StagePair {
     /// The same key of the base-instance form of the vertex stage, with the slot `instance` names: what an indirect
     /// draw is looked up by. None when the replay does not use the shared store or `instance` names no slot.
     pub key_indirect: Option<Result<u64, &'static str>>,
+    /// The stages were prepared only as far as what they write (`StageIo::of_plan`): the store holds no translation of them for the
+    /// resources a shader of the frame wrote the descriptors of, the cause being the name. Such a draw is decided by what it writes:
+    /// one that writes nothing the native frame holds (`inert`) is done, any other is refused as `stage_prepare_failed` with this cause.
+    pub deferred: Option<&'static str>,
     /// The same keys with each typed buffer read at run time (`FORMAT_RT`), the form the whole-game set holds
     /// (`key_rt` for the plain form, `key_rt_indirect` for the base-instance one). None: the replay does not use the
     /// whole-game set, or no stage of the pair has a typed buffer. Err: the name of the buffer the form has none for.
@@ -503,6 +580,8 @@ pub struct StageMem<'a> {
     pub images: &'a dyn super::issue::seam::ImageStore,
     /// The frame's number of the submission the draw is in (`Arena::submission`): the page versions it sees. None: no numbering.
     pub sub: Option<u32>,
+    /// The shader store: the pairs a stage whose image descriptors a shader of the frame wrote takes its specs from (None: none).
+    pub shaders: Option<&'a dyn super::issue::seam::ShaderStore>,
 }
 
 /// One resource a stage's code stores to, as its plan names it: the descriptor words are still to be read (by the
@@ -535,14 +614,6 @@ pub trait Stages {
     /// `--run-all` (a replay only): a word the save does not prove is read as the arena holds it, and the lane names the
     /// taint from the ranges the stage's `reads` lists. Off by default.
     fn set_run_all(&mut self, _on: bool) {}
-    /// The guest address of the word the last refusal is about when it is `desc_block_gpu_written` (a range device work
-    /// wrote): `--run-all` asks the walk to read it back. None otherwise.
-    fn last_gpu_written(&self) -> Option<u64> {
-        None
-    }
-    /// `--run-all` (stand-in `desc_words_saved_bytes`): the asks to read device results back are used up; the next `prepare` reads
-    /// a stage's words in a range device work wrote as the CPU view holds them. The lane sets it for one retry.
-    fn set_saved_bytes(&mut self, _on: bool) {}
     /// `--run-all`: the stand-ins the stages of the last `prepare` took (device-written words read as the CPU view holds them,
     /// words in an arena gap read as zero, an unbounded pointer bound as far as the arena holds bytes).
     fn stand_ins(&self) -> Vec<super::issue::taint::StandIn> {
@@ -569,9 +640,6 @@ pub enum DescWrite {
     /// A sampled view of the draw's own depth target, written with layout DEPTH_STENCIL_READ_ONLY_OPTIMAL (the layout
     /// the draw's `Use::Depth { write: false }` leaves the image in).
     DepthRead { binding: u32, view: vk::ImageView },
-    /// An image table: the array's `IMAGE_TABLE_LEN` sampled views in order (null past the table's own entries), each with
-    /// whether its image is read as a depth plane (DEPTH_STENCIL_READ_ONLY_OPTIMAL, else GENERAL).
-    ImageTable { binding: u32, views: Vec<(vk::ImageView, bool)> },
 }
 
 /// The Vulkan side of the lane: every call records into the command buffer `cb` the recorder hands out.
@@ -581,6 +649,28 @@ pub trait DrawDevice {
     fn min_uniform_alignment(&self) -> u64;
     /// A host-written block of dwords the draw reads (SGPR data). Never reused within the frame.
     fn upload(&mut self, words: &[u32], align: u64) -> Result<BufRef, &'static str>;
+    fn upload_resolved(&mut self, _cb: vk::CommandBuffer, _words: &[u32], _align: u64) -> Result<BufRef, &'static str> {
+        Err(resolve::refusal::RESOLVER_UNAVAILABLE)
+    }
+    /// Whether `resolve_loads` of `jobs` jobs, now, would join the open batch of resolves (record no dispatch, so it may be
+    /// recorded inside a rendering instance: `Resolver::joins`).
+    fn resolve_joins(&self, _cb: vk::CommandBuffer, _stamp: resolve::Stamp, _jobs: usize, _ring: u64, _runs: &super::issue::arena::DeviceRuns, _uses: bool) -> bool {
+        false
+    }
+    /// Records the resolve of the jobs of a draw as part of a batch: Ok(true) when it recorded the batch's dispatch (outside a
+    /// rendering instance), Ok(false) when it joined the open batch (nothing recorded).
+    #[allow(clippy::too_many_arguments)]
+    fn resolve_loads(&mut self, _cb: vk::CommandBuffer, _jobs: &[Job], _stamp: resolve::Stamp, _at: &At, _ring: u64, _runs: &super::issue::arena::DeviceRuns, _uses: bool) -> Result<bool, &'static str> {
+        Err(resolve::refusal::RESOLVER_UNAVAILABLE)
+    }
+    /// The device address of `buffer` (a stage that reads its buffers by address, `Addressing`).
+    fn address_of(&mut self, _buffer: vk::Buffer) -> Result<u64, &'static str> {
+        Err(refusal::BUFFER_UNRESOLVED)
+    }
+    /// The device address of the zero page (what a read outside a resource's range loads from; `tr::ADDR_HEADER_DWORDS`): made once.
+    fn zero_page(&mut self) -> Result<u64, &'static str> {
+        Err(refusal::BUFFER_UNRESOLVED)
+    }
     fn begin_rendering(&mut self, cb: vk::CommandBuffer, views: &PassViews);
     fn end_rendering(&mut self, cb: vk::CommandBuffer);
     /// The state commands from `old` to `new`.
@@ -590,11 +680,25 @@ pub trait DrawDevice {
     /// The same writes for a program whose set layout is not a push layout (more descriptors than `maxPushDescriptors`
     /// guarantees, an image table's 64 images): written into a set allocated for the draw and bound. Refused by name when no
     /// set can be had.
-    fn bind_set(&mut self, _cb: vk::CommandBuffer, _layout: vk::PipelineLayout, _set_layout: vk::DescriptorSetLayout, _writes: &[DescWrite]) -> Result<(), &'static str> {
+    fn bind_set(&mut self, _cb: vk::CommandBuffer, _layout: vk::PipelineLayout, _set_layout: vk::DescriptorSetLayout, _at: u32, _writes: &[DescWrite]) -> Result<(), &'static str> {
         Err(cs_refusal::DESCRIPTOR_SET_UNAVAILABLE)
     }
     /// The 8-byte SGPR push range: the dword offsets of the vertex and the pixel stage's data.
     fn push_sgpr_bases(&mut self, cb: vk::CommandBuffer, layout: vk::PipelineLayout, bases: [u32; 2]);
+    /// A bindless program (`GraphicsProgram::bindless`): binds the bindless table as set 0, once for a command buffer.
+    fn bind_bindless_set(&mut self, cb: vk::CommandBuffer, layout: vk::PipelineLayout) {
+        let _ = (cb, layout);
+    }
+    /// A bindless program's push set (set 1); the default is `push_descriptors`.
+    fn push_descriptors_bindless(&mut self, cb: vk::CommandBuffer, layout: vk::PipelineLayout, writes: &[DescWrite]) {
+        self.push_descriptors(cb, layout, writes);
+    }
+    /// A bindless program's fixed push range (`bindless::PUSH_RANGE`): the two stages' SGPR bases, the draw's sequence number
+    /// and the GPU refusal ring's address. The default is `push_sgpr_bases`.
+    fn push_bindless_constants(&mut self, cb: vk::CommandBuffer, layout: vk::PipelineLayout, bases: [u32; 2], seq: u32, queue: u32, ring: u64, sgpr: [u64; 2]) {
+        let _ = (seq, queue, ring, sgpr);
+        self.push_sgpr_bases(cb, layout, bases);
+    }
     fn draw(&mut self, cb: vk::CommandBuffer, vertices: u32, instances: u32);
     /// `draw` with a first instance (`gl_BaseInstance`): a direct draw of a vertex stage that takes the start instance from a user
     /// word (`Spec::base_instance_sgpr`) passes that word. A device that cannot record it draws from instance 0.
@@ -621,8 +725,36 @@ pub trait DrawDevice {
     fn draw_indexed_indirect(&mut self, cb: vk::CommandBuffer, buffer: vk::Buffer, offset: u64, count: u32, stride: u32);
     /// `count` records of 16 bytes `stride` apart from `buffer` at `offset`.
     fn draw_indirect(&mut self, cb: vk::CommandBuffer, buffer: vk::Buffer, offset: u64, count: u32, stride: u32);
+    /// As `draw_indexed_indirect`, with the count `min(the word at count_buffer + count_offset, max)`.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_indexed_indirect_count(&mut self, cb: vk::CommandBuffer, buffer: vk::Buffer, offset: u64, count_buffer: vk::Buffer, count_offset: u64, max: u32, stride: u32);
+    /// As `draw_indirect`, with the count `min(the word at count_buffer + count_offset, max)`.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_indirect_count(&mut self, cb: vk::CommandBuffer, buffer: vk::Buffer, offset: u64, count_buffer: vk::Buffer, count_offset: u64, max: u32, stride: u32);
+    /// Whether the device was brought up with `drawIndirectCount` (core 1.2).
+    fn has_draw_indirect_count(&self) -> bool {
+        false
+    }
+    /// A place for `bytes` of indirect arguments in the frame's ring (`Resolver::args_alloc`): (buffer, offset, device address).
+    fn args_alloc(&mut self, _bytes: u64) -> Result<(vk::Buffer, u64, u64), &'static str> {
+        Err(resolve::refusal::RESOLVER_UNAVAILABLE)
+    }
+    /// The device address of a buffer (0: none).
+    fn buffer_address(&self, _buffer: vk::Buffer) -> u64 {
+        0
+    }
     /// The next frame of a session starts (the last was submitted and waited for): data given out by `upload` may be reused.
     fn begin_frame(&mut self) {}
+    /// Gives a block of `dwords` its place in the data ring (as `upload` would) without writing it: the descriptor check
+    /// patches the block through its address before the draw, and `fill` writes the rest when the draw's data is built.
+    fn reserve(&mut self, dwords: usize, align: u64) -> Result<BufRef, &'static str> {
+        let _ = (dwords, align);
+        Err(refusal::SGPR_RING_FULL)
+    }
+    /// Writes the words of a block reserved with `reserve`.
+    fn fill(&mut self, at: BufRef, words: &[u32]) {
+        let _ = (at, words);
+    }
     /// The loop watchdog's buffer, `WATCHDOG_SLOTS` slots of `WATCHDOG_SLOT_BYTES` (made at the first call).
     #[cfg(feature = "loop-watchdog")]
     fn watchdog(&mut self) -> Result<vk::Buffer, &'static str> {
@@ -654,21 +786,6 @@ fn with_descriptor_writes<R>(writes: &[DescWrite], f: impl FnOnce(&[vk::WriteDes
             _ => [vk::DescriptorImageInfo::default()],
         })
         .collect();
-    // An image table's entries: one info each, in the array's order (an empty list, no allocation, for every other write).
-    let tables: Vec<Vec<vk::DescriptorImageInfo>> = writes
-        .iter()
-        .map(|w| match w {
-            DescWrite::ImageTable { views, .. } => views
-                .iter()
-                .map(|&(view, depth)| vk::DescriptorImageInfo {
-                    sampler: vk::Sampler::null(),
-                    image_view: view,
-                    image_layout: if depth { vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL } else { vk::ImageLayout::GENERAL },
-                })
-                .collect(),
-            _ => Vec::new(),
-        })
-        .collect();
     let sets: Vec<vk::WriteDescriptorSet> = writes
         .iter()
         .enumerate()
@@ -680,7 +797,6 @@ fn with_descriptor_writes<R>(writes: &[DescWrite], f: impl FnOnce(&[vk::WriteDes
             DescWrite::Image { binding, .. } | DescWrite::DepthRead { binding, .. } => vk::WriteDescriptorSet::default().dst_binding(*binding).descriptor_type(vk::DescriptorType::SAMPLED_IMAGE).image_info(&images[i]),
             DescWrite::StorageImage { binding, .. } => vk::WriteDescriptorSet::default().dst_binding(*binding).descriptor_type(vk::DescriptorType::STORAGE_IMAGE).image_info(&images[i]),
             DescWrite::Sampler { binding, .. } => vk::WriteDescriptorSet::default().dst_binding(*binding).descriptor_type(vk::DescriptorType::SAMPLER).image_info(&images[i]),
-            DescWrite::ImageTable { binding, .. } => vk::WriteDescriptorSet::default().dst_binding(*binding).descriptor_type(vk::DescriptorType::SAMPLED_IMAGE).image_info(&tables[i]),
         })
         .collect();
     f(&sets)
@@ -691,12 +807,18 @@ pub struct VkDraw {
     ring: vk::Buffer,
     mapped: *mut u8,
     used: u64,
-    /// The frame's ordinary (non-push) descriptor sets (`setpool`).
+    /// The frame's ordinary (non-push) descriptor sets (`setpool`): a plain program with more descriptors than a push set holds.
     sets: super::setpool::SetPool,
+    resolver: resolve::Resolver,
     /// The loop watchdog's buffer (`WATCHDOG_SLOTS` slots), made at the first draw that has a loop.
     #[cfg(feature = "loop-watchdog")]
     watchdog: Option<vk::Buffer>,
+    /// The zero page (`ZERO_PAGE_BYTES` of zeros in host-visible, addressable memory), made at the first stage that reads by address.
+    zero: Option<(vk::Buffer, u64)>,
 }
+
+/// Bytes of the zero page: a stage's reads outside a resource's range land in it (`rdna::translate::ADDR_HEADER_DWORDS`).
+const ZERO_PAGE_BYTES: u64 = 4096;
 
 impl VkDraw {
     pub fn new() -> Result<VkDraw, String> {
@@ -705,8 +827,42 @@ impl VkDraw {
             return Err("the shader-object device is not up (direct::device::enable_tool before vk::init)".into());
         }
         let (ring, _mem, mapped) = c.host_buffer(RING_BYTES, vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::UNIFORM_BUFFER)?;
-        Ok(VkDraw { ring, mapped, used: 0, sets: Default::default(), #[cfg(feature = "loop-watchdog")] watchdog: None })
+        Ok(VkDraw { ring, mapped, used: 0, sets: Default::default(), resolver: resolve::Resolver::new(), #[cfg(feature = "loop-watchdog")] watchdog: None, zero: None })
     }
+}
+
+/// The writes of a push set, as set `set` of the pipeline layout.
+fn push_set(cb: vk::CommandBuffer, layout: vk::PipelineLayout, set: u32, writes: &[DescWrite]) {
+        let buffers: Vec<[vk::DescriptorBufferInfo; 1]> = writes
+            .iter()
+            .map(|w| match *w {
+                DescWrite::Buffer { buffer, offset, range, .. } => [vk::DescriptorBufferInfo { buffer, offset, range }],
+                _ => [vk::DescriptorBufferInfo::default()],
+            })
+            .collect();
+        let images: Vec<[vk::DescriptorImageInfo; 1]> = writes
+            .iter()
+            .map(|w| match *w {
+                DescWrite::Image { view, .. } | DescWrite::StorageImage { view, .. } => [vk::DescriptorImageInfo { sampler: vk::Sampler::null(), image_view: view, image_layout: vk::ImageLayout::GENERAL }],
+                DescWrite::DepthRead { view, .. } => [vk::DescriptorImageInfo { sampler: vk::Sampler::null(), image_view: view, image_layout: vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL }],
+                DescWrite::Sampler { sampler, .. } => [vk::DescriptorImageInfo { sampler, image_view: vk::ImageView::null(), image_layout: vk::ImageLayout::UNDEFINED }],
+                _ => [vk::DescriptorImageInfo::default()],
+            })
+            .collect();
+        let sets: Vec<vk::WriteDescriptorSet> = writes
+            .iter()
+            .enumerate()
+            .map(|(i, w)| match *w {
+                DescWrite::Buffer { binding, uniform, .. } => vk::WriteDescriptorSet::default()
+                    .dst_binding(binding)
+                    .descriptor_type(if uniform { vk::DescriptorType::UNIFORM_BUFFER } else { vk::DescriptorType::STORAGE_BUFFER })
+                    .buffer_info(&buffers[i]),
+                DescWrite::Image { binding, .. } | DescWrite::DepthRead { binding, .. } => vk::WriteDescriptorSet::default().dst_binding(binding).descriptor_type(vk::DescriptorType::SAMPLED_IMAGE).image_info(&images[i]),
+                DescWrite::StorageImage { binding, .. } => vk::WriteDescriptorSet::default().dst_binding(binding).descriptor_type(vk::DescriptorType::STORAGE_IMAGE).image_info(&images[i]),
+                DescWrite::Sampler { binding, .. } => vk::WriteDescriptorSet::default().dst_binding(binding).descriptor_type(vk::DescriptorType::SAMPLER).image_info(&images[i]),
+            })
+            .collect();
+        unsafe { crate::gpu::vk::ctx().push_descriptors(cb, vk::PipelineBindPoint::GRAPHICS, layout, set, &sets) };
 }
 
 impl DrawDevice for VkDraw {
@@ -723,20 +879,69 @@ impl DrawDevice for VkDraw {
     }
 
     fn upload(&mut self, words: &[u32], align: u64) -> Result<BufRef, &'static str> {
+        let at = self.reserve(words.len(), align)?;
+        self.fill(at, words);
+        Ok(at)
+    }
+
+    /// A block the resolver kernel completes lives in the ordinary host-visible ring: the CPU wrote its words before the submit,
+    /// the kernel writes the resolved ones when the batch's dispatch executes (which may be before this draw's own place in the
+    /// stream), so neither overwrites the other, and nothing here is recorded inside a rendering instance.
+    fn upload_resolved(&mut self, _cb: vk::CommandBuffer, words: &[u32], align: u64) -> Result<BufRef, &'static str> {
+        self.upload(words, align)
+    }
+
+    fn resolve_joins(&self, cb: vk::CommandBuffer, stamp: resolve::Stamp, jobs: usize, ring: u64, runs: &super::issue::arena::DeviceRuns, uses: bool) -> bool {
+        self.resolver.joins(cb, stamp, jobs, ring, runs, uses)
+    }
+
+    fn resolve_loads(&mut self, cb: vk::CommandBuffer, jobs: &[Job], stamp: resolve::Stamp, at: &At, ring: u64, runs: &super::issue::arena::DeviceRuns, uses: bool) -> Result<bool, &'static str> {
+        self.resolver.record(cb, jobs, stamp, at.seq as u32, at.queue, ring, runs, uses)
+    }
+
+    fn reserve(&mut self, dwords: usize, align: u64) -> Result<BufRef, &'static str> {
         let at = self.used.next_multiple_of(align.max(16));
-        let bytes = 4 * words.len() as u64;
+        let bytes = 4 * dwords as u64;
         if at + bytes > RING_BYTES {
             return Err(refusal::SGPR_RING_FULL);
         }
-        unsafe { std::ptr::copy_nonoverlapping(words.as_ptr().cast::<u8>(), self.mapped.add(at as usize), bytes as usize) };
         self.used = at + bytes;
         Ok(BufRef { buffer: self.ring, offset: at, len: bytes })
+    }
+
+    fn fill(&mut self, at: BufRef, words: &[u32]) {
+        debug_assert_eq!(at.len, 4 * words.len() as u64);
+        unsafe { std::ptr::copy_nonoverlapping(words.as_ptr().cast::<u8>(), self.mapped.add(at.offset as usize), 4 * words.len()) };
     }
 
     fn begin_frame(&mut self) {
         self.used = 0;
         // The earlier frame is complete: every ordinary set it used is free again, all at once.
         self.sets.reset();
+        self.resolver.reset();
+    }
+
+    fn address_of(&mut self, buffer: vk::Buffer) -> Result<u64, &'static str> {
+        let a = crate::gpu::vk::ctx().buffer_address(buffer);
+        if a == 0 { Err(refusal::BUFFER_UNRESOLVED) } else { Ok(a) }
+    }
+
+    /// Host-visible memory zeroed by the CPU once: nothing is recorded into the command stream, so a draw inside an open rendering
+    /// instance can use it (a fill cannot be recorded there). Reads of it are the out-of-range ones only.
+    fn zero_page(&mut self) -> Result<u64, &'static str> {
+        if let Some((_, a)) = self.zero {
+            return Ok(a);
+        }
+        let c = crate::gpu::vk::ctx();
+        let (b, _mem, mapped) = c.host_buffer(ZERO_PAGE_BYTES, vk::BufferUsageFlags::STORAGE_BUFFER).map_err(|_| refusal::BUFFER_UNRESOLVED)?;
+        let a = c.buffer_address(b);
+        if a == 0 {
+            return Err(refusal::BUFFER_UNRESOLVED);
+        }
+        // SAFETY: `mapped` is the start of a host-visible mapping of ZERO_PAGE_BYTES bytes.
+        unsafe { std::ptr::write_bytes(mapped, 0, ZERO_PAGE_BYTES as usize) };
+        self.zero = Some((b, a));
+        Ok(a)
     }
 
     fn begin_rendering(&mut self, cb: vk::CommandBuffer, views: &PassViews) {
@@ -781,18 +986,41 @@ impl DrawDevice for VkDraw {
     }
 
     fn push_descriptors(&mut self, cb: vk::CommandBuffer, layout: vk::PipelineLayout, writes: &[DescWrite]) {
-        with_descriptor_writes(writes, |sets| unsafe { crate::gpu::vk::ctx().push_descriptors(cb, vk::PipelineBindPoint::GRAPHICS, layout, 0, sets) });
+        push_set(cb, layout, 0, writes);
     }
 
-    fn bind_set(&mut self, cb: vk::CommandBuffer, layout: vk::PipelineLayout, set_layout: vk::DescriptorSetLayout, writes: &[DescWrite]) -> Result<(), &'static str> {
+    fn bind_set(&mut self, cb: vk::CommandBuffer, layout: vk::PipelineLayout, set_layout: vk::DescriptorSetLayout, at: u32, writes: &[DescWrite]) -> Result<(), &'static str> {
         let set = self.sets.set_for(set_layout)?;
         let c = crate::gpu::vk::ctx();
         with_descriptor_writes(writes, |sets| unsafe {
             let sets: Vec<vk::WriteDescriptorSet> = sets.iter().map(|w| w.dst_set(set)).collect();
             c.device.update_descriptor_sets(&sets, &[]);
-            c.device.cmd_bind_descriptor_sets(cb, vk::PipelineBindPoint::GRAPHICS, layout, 0, &[set], &[]);
+            c.device.cmd_bind_descriptor_sets(cb, vk::PipelineBindPoint::GRAPHICS, layout, at, &[set], &[]);
         });
         Ok(())
+    }
+
+    fn bind_bindless_set(&mut self, cb: vk::CommandBuffer, layout: vk::PipelineLayout) {
+        if let Ok(t) = super::bindless::table() {
+            unsafe { crate::gpu::vk::ctx().device.cmd_bind_descriptor_sets(cb, vk::PipelineBindPoint::GRAPHICS, layout, 0, &[t.set], &[]) };
+        }
+    }
+
+    fn push_descriptors_bindless(&mut self, cb: vk::CommandBuffer, layout: vk::PipelineLayout, writes: &[DescWrite]) {
+        push_set(cb, layout, tr::PUSH_SET, writes);
+    }
+
+    fn push_bindless_constants(&mut self, cb: vk::CommandBuffer, layout: vk::PipelineLayout, bases: [u32; 2], seq: u32, queue: u32, ring: u64, sgpr: [u64; 2]) {
+        let mut bytes = [0u8; super::bindless::PUSH_BYTES as usize];
+        bytes[..4].copy_from_slice(&bases[0].to_le_bytes());
+        bytes[4..8].copy_from_slice(&bases[1].to_le_bytes());
+        bytes[8..12].copy_from_slice(&seq.to_le_bytes());
+        bytes[12..16].copy_from_slice(&queue.to_le_bytes());
+        bytes[16..24].copy_from_slice(&ring.to_le_bytes());
+        bytes[24..32].copy_from_slice(&sgpr[0].to_le_bytes());
+        bytes[32..40].copy_from_slice(&sgpr[1].to_le_bytes());
+        // Every stage of the range (Vulkan, vkCmdPushConstants: stageFlags names all stages of each range the bytes meet).
+        unsafe { crate::gpu::vk::ctx().device.cmd_push_constants(cb, layout, super::bindless::PUSH_RANGE[0].stage_flags, 0, &bytes) };
     }
 
     fn push_sgpr_bases(&mut self, cb: vk::CommandBuffer, layout: vk::PipelineLayout, bases: [u32; 2]) {
@@ -845,6 +1073,26 @@ impl DrawDevice for VkDraw {
 
     fn draw_indirect(&mut self, cb: vk::CommandBuffer, buffer: vk::Buffer, offset: u64, count: u32, stride: u32) {
         unsafe { crate::gpu::vk::ctx().device.cmd_draw_indirect(cb, buffer, offset, count, stride) };
+    }
+
+    fn draw_indexed_indirect_count(&mut self, cb: vk::CommandBuffer, buffer: vk::Buffer, offset: u64, count_buffer: vk::Buffer, count_offset: u64, max: u32, stride: u32) {
+        unsafe { crate::gpu::vk::ctx().device.cmd_draw_indexed_indirect_count(cb, buffer, offset, count_buffer, count_offset, max, stride) };
+    }
+
+    fn draw_indirect_count(&mut self, cb: vk::CommandBuffer, buffer: vk::Buffer, offset: u64, count_buffer: vk::Buffer, count_offset: u64, max: u32, stride: u32) {
+        unsafe { crate::gpu::vk::ctx().device.cmd_draw_indirect_count(cb, buffer, offset, count_buffer, count_offset, max, stride) };
+    }
+
+    fn has_draw_indirect_count(&self) -> bool {
+        crate::gpu::vk::ctx().draw_indirect_count
+    }
+
+    fn args_alloc(&mut self, bytes: u64) -> Result<(vk::Buffer, u64, u64), &'static str> {
+        self.resolver.args_alloc(bytes)
+    }
+
+    fn buffer_address(&self, buffer: vk::Buffer) -> u64 {
+        crate::gpu::vk::ctx().buffer_address(buffer)
     }
     #[cfg(feature = "loop-watchdog")]
     fn watchdog(&mut self) -> Result<vk::Buffer, &'static str> {
@@ -998,10 +1246,10 @@ pub(in crate::gpu) fn state_of(regs: &Regs, t: &Targets, facts: &DsFacts, sel: C
 pub enum Item {
     Sgpr { binding: u32, uniform: bool },
     Buffer { binding: u32, res: usize },
+    /// A buffer or global base the stage reads by device address (`Spec::addresses`): no descriptor, an address entry in the
+    /// stage's SGPR data.
+    Address { res: usize },
     Image { binding: u32, res: usize },
-    /// A table of T#s the stage indexes at run time (`ResKind::ImageTable`): one binding of `IMAGE_TABLE_LEN` sampled
-    /// images, an array every entry of which is bound.
-    ImageTable { binding: u32, res: usize },
     Sampler { binding: u32, res: usize },
     /// The same S# with depth comparison on (`BindingKind::CompareSampler`): the sampler of its depth-compare instructions.
     CompareSampler { binding: u32, res: usize },
@@ -1010,6 +1258,8 @@ pub enum Item {
     Watchdog { binding: u32 },
     /// A T# the stage stores to (a storage image view in GENERAL).
     StorageImage { binding: u32, res: usize },
+    /// An image table (`ResKind::ImageTable`): a bindless program's table block holds the bindless index of each entry.
+    ImageTable { binding: u32, res: usize },
 }
 
 impl StageIo {
@@ -1027,6 +1277,7 @@ impl StageIo {
                 BindingKind::SgprData => Item::Sgpr { binding: b.binding, uniform: false },
                 BindingKind::SgprUniform => Item::Sgpr { binding: b.binding, uniform: true },
                 BindingKind::Buffer(res) => Item::Buffer { binding: b.binding, res },
+                BindingKind::Address(res) if self.addressing.on => Item::Address { res },
                 BindingKind::Image(res) => Item::Image { binding: b.binding, res },
                 BindingKind::ImageArray(res) => Item::ImageTable { binding: b.binding, res },
                 BindingKind::Sampler(res) => Item::Sampler { binding: b.binding, res },
@@ -1045,10 +1296,18 @@ impl StageIo {
         Ok(out)
     }
 
+    /// `items` without the images (sampled or stored) and samplers the device resolves (`gpu_res`): the CPU has no resource to bind for them.
+    pub fn cpu_items(&self, mut items: Vec<Item>) -> Vec<Item> {
+        if !self.gpu_res.is_empty() {
+            items.retain(|i| !matches!(*i, Item::Image { res, .. } | Item::StorageImage { res, .. } | Item::Sampler { res, .. } | Item::Address { res } if self.gpu_res.iter().any(|g| g.res == res)));
+        }
+        items
+    }
+
     /// The buffer a resource names: guest range, stride and the structured-range limit of its info block.
     fn buffer(&self, res: usize) -> Result<(GuestRange, u32, u32), &'static str> {
         let (base, size, stride, limit, unbounded) = match self.resources.get(res) {
-            Some(Resolved::Buffer(v)) => (v.base, v.byte_size(), v.stride, v.index_limit(), refusal::BUFFER_UNBOUNDED),
+            Some(Resolved::Buffer(v)) => (v.base, v.isa_bytes(), v.stride, v.index_limit(), refusal::BUFFER_UNBOUNDED),
             Some(Resolved::Global(base, n)) => (*base, *n, 0, u32::MAX, refusal::BUFFER_UNBOUNDED_GLOBAL),
             _ => return Err(refusal::BINDING_MISMATCH),
         };
@@ -1064,11 +1323,10 @@ impl StageIo {
         }
     }
 
-    /// The T#s of the table a resource names, every entry a usable T# (`stagedecode`'s resolution kept the ones it could not
-    /// use as holes in the list: an array the shader may index at any entry binds none of them unproven).
-    fn table(&self, res: usize) -> Result<Vec<[u32; 8]>, &'static str> {
+    /// The entries of an image table resource (None: no usable T#).
+    fn table(&self, res: usize) -> Result<&[Option<Tsharp>], &'static str> {
         match self.resources.get(res) {
-            Some(Resolved::ImageTable(entries)) => entries.iter().map(|e| e.map(|t| t.raw).ok_or(refusal::IMAGE_TABLE_ENTRY)).collect(),
+            Some(Resolved::ImageTable(e)) => Ok(e),
             _ => Err(refusal::BINDING_MISMATCH),
         }
     }
@@ -1164,6 +1422,58 @@ pub(in crate::gpu) fn inert_regs(regs: &Regs) -> bool {
     !(f.z_write || f.s_write || f.clear_z || f.clear_s)
 }
 
+/// Whether a table entry's T# reads what a skipped command may have written (a replay only: the draw's own check for an
+/// `Image` item, `check_unrun_reads`, but a table entry that fails it is the null slot, not a refusal of the draw). A
+/// dispatch's table entries ask the same.
+pub(super) fn table_entry_unproven(unrun: &super::issue::seam::UnrunBook<'_>, images: &dyn super::issue::seam::ImageStore, t: &[u32; 8]) -> Option<&'static str> {
+    if !unrun.is_replay() {
+        return None;
+    }
+    if super::images::texture_bytes(t).is_ok_and(|r| unrun.covers_memory(r)) {
+        return Some(hole::READ_BEFORE_WRITE);
+    }
+    // Level by level over the view, as `check_unrun_reads` asks for an `Image` item.
+    let d = Tsharp::decode(t);
+    images.unproven_contents(d.base, d.base_level, d.last_level, super::images::texture_layers(t)).map(|(name, _level)| name)
+}
+
+/// What a bindless resource is bound as.
+enum Bound {
+    Sampled(vk::ImageView, vk::ImageLayout, super::bindless::Key),
+    Storage(vk::ImageView, super::bindless::Key),
+    Sampler(vk::Sampler, super::bindless::Key),
+}
+
+/// The table index of resource `res` of `stage`: the slot of its view or sampler, which must be in the array the stored
+/// translation declared for the resource (an exact compare: any difference is a named refusal, never another array's slot).
+/// The array of the stored translation a resource's table index is in: one entry for a plain resource; for a class-agnostic one
+/// (`NumClass::Any`) one array per class, and the one of the bound T#'s class (`compute::num_class`: 0 float, 1 sint, 2 uint) is
+/// taken. No array of that class is the first entry (a view of another class is then `bindless_binding_differs`).
+fn bindless_binding_of(slots: &[(GfxStage, u32, u32)], stage: GfxStage, res: usize, class: Option<u32>) -> Option<u32> {
+    let mut named = slots.iter().filter(|(s, r, _)| *s == stage && *r as usize == res).map(|b| b.2);
+    let first = named.clone().next();
+    class.and_then(|c| named.find(|&b| super::bindless::array_dim_class(b).is_some_and(|(_, k)| k == c))).or(first)
+}
+
+fn bindless_index(program: &GraphicsProgram, stage: GfxStage, res: usize, what: Bound, class: Option<u32>) -> Result<u32, &'static str> {
+    let binding = bindless_binding_of(&program.bindless_slots, stage, res, class).ok_or(refusal::STORE_BINDINGS_DIFFER)?;
+    let mut table = super::bindless::table().map_err(|_| super::bindless::UNAVAILABLE)?;
+    let slot = match what {
+        Bound::Sampled(view, layout, key) => table.sampled(view, layout, binding, Some(key))?,
+        Bound::Storage(view, key) => table.storage(view, binding, Some(key))?,
+        Bound::Sampler(sampler, key) => table.sampler(sampler, Some(key))?,
+    };
+    if slot.binding != binding {
+        return Err(super::bindless::BINDING_DIFFERS);
+    }
+    Ok(slot.index)
+}
+
+/// The push set binding of a buffer resource in a bindless program's stored translation.
+fn stored_buffer_slot(program: &GraphicsProgram, stage: GfxStage, res: usize) -> Result<u32, &'static str> {
+    program.buffer_slots.iter().find(|(s, r, _)| *s == stage && *r as usize == res).map(|b| b.2).ok_or(refusal::STORE_BINDINGS_DIFFER)
+}
+
 /// The store names every resource the translation binds (`store_bindings_differ` otherwise).
 fn check_program(program: &GraphicsProgram, stage: GfxStage, items: &[Item]) -> Result<(), &'static str> {
     let named = |res: usize, kind: BindKind| program.bindings.iter().any(|(s, b)| *s == stage && b.res as usize == res && b.kind == kind);
@@ -1171,13 +1481,19 @@ fn check_program(program: &GraphicsProgram, stage: GfxStage, items: &[Item]) -> 
         let ok = match *item {
             Item::Sgpr { .. } => true,
             Item::Buffer { res, .. } => named(res, BindKind::Buffer),
+            Item::Address { res } => program.addressed.contains(&(stage, res as u32)),
             Item::Image { res, .. } => named(res, BindKind::Image),
-            Item::ImageTable { res, .. } => named(res, BindKind::ImageTable),
             Item::Sampler { res, .. } => named(res, BindKind::Sampler),
             Item::CompareSampler { binding, res } => program.compare_samplers.contains(&(stage, res as u32, binding)),
             #[cfg(feature = "loop-watchdog")]
             Item::Watchdog { binding } => program.watchdogs.contains(&(stage, binding)),
+            // A bindless program's storage image is an element of the table: the stored row names its array, the
+            // translation the old core made names a push set binding that does not exist there.
+            Item::StorageImage { res, .. } if program.bindless => program.bindless_slots.iter().any(|(s, r, _)| *s == stage && *r as usize == res),
             Item::StorageImage { binding, res } => program.storage_images.contains(&(stage, res as u32, binding)),
+            // Only a bindless program has a form for a table; any other keeps the refusal it always had.
+            Item::ImageTable { res, .. } if program.bindless => program.bindless_slots.iter().any(|(s, r, _)| *s == stage && *r as usize == res),
+            Item::ImageTable { .. } => return Err(refusal::binding_kind(BindingKind::ImageArray(0))),
         };
         if !ok {
             return Err(refusal::STORE_BINDINGS_DIFFER);
@@ -1189,6 +1505,21 @@ fn check_program(program: &GraphicsProgram, stage: GfxStage, items: &[Item]) -> 
 // ---------------------------------------------------------------------------------------------
 // The lane
 // ---------------------------------------------------------------------------------------------
+
+/// `uses` with the form each plain image resource's spec reads it in (`ImageUses::array_form`, `plain_form`): a 2D T# the code
+/// reads as a 2D array (`stagedecode::dim_agrees`) is viewed as the one-layer array. Once per stage, with the stage's `StageIo`.
+fn form_uses(mut uses: Vec<ImageUses>, specs: &[tr::ResSpec], plan: &rdna::analysis::Plan) -> Vec<ImageUses> {
+    for (i, u) in uses.iter_mut().enumerate() {
+        if plan.resources.get(i).is_some_and(|r| r.kind == rdna::analysis::ResKind::Image) {
+            match specs.get(i) {
+                Some(tr::ResSpec::Image { dim: tr::ImageDim::D2Array, .. }) => u.array_form = true,
+                Some(tr::ResSpec::Image { dim: tr::ImageDim::D2, .. }) => u.plain_form = true,
+                _ => {}
+            }
+        }
+    }
+    uses
+}
 
 /// What a draw uses that a barrier may be owed for; the group remembers what it declared.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1224,7 +1555,7 @@ fn bind_texture(
         for it in its {
             match *it {
                 Item::Image { res, .. } if o.texture(res).is_ok_and(|w| w == t) => uses = uses.merge(o.image_uses_of(res)),
-                Item::ImageTable { res, .. } if o.table(res).is_ok_and(|e| e.contains(&t)) => uses = uses.merge(o.image_uses_of(res)),
+                Item::ImageTable { res, .. } if o.table(res).is_ok_and(|e| e.iter().flatten().any(|x| x.raw == t)) => uses = uses.merge(o.image_uses_of(res)),
                 _ => {}
             }
         }
@@ -1270,6 +1601,7 @@ fn bind_texture(
 /// One open rendering instance and what its draws have declared and resolved.
 struct Group {
     cb: vk::CommandBuffer,
+    rendering: bool,
     targets: Targets,
     colors: Vec<Option<Surface>>,
     depth: Option<Surface>,
@@ -1282,6 +1614,8 @@ struct Group {
     samplers: Vec<((([u32; 4], crate::gpu::native_pass::rres_sampler::SampleUses), bool), vk::Sampler)>,
     buffers: Vec<((u64, u64), BufRef)>,
     declared: Vec<UseKey>,
+    /// The T#s of image table entries that could not be bound, and why: their entries hold the null slot.
+    table_failed: Vec<([u32; 8], &'static str)>,
     /// The index buffer bound inside this instance: (buffer, offset, type).
     index: Option<(vk::Buffer, u64, vk::IndexType)>,
     /// The attachment-to-Location map last recorded in this instance (None: the identity one a rendering begins with).
@@ -1304,21 +1638,11 @@ pub struct DrawLane {
     named: BTreeSet<(u64, String)>,
     /// What this frame's recorded draws wrote without reading (see `reads::Wrote`).
     wrote: reads::Wrote,
-    /// `--run-all`: ranges the draw asked the walk to read back (what recorded device work wrote there), for `take_wants`.
-    wants: Vec<GuestRange>,
-    /// The command the asks below belong to, the words already asked for in it, and the stand-ins it has taken so far (a
-    /// command is called again after each ask; the stand-ins taint it when it is recorded).
-    asking: Option<At>,
-    asked: Vec<u64>,
+    /// The command buffer the bindless set was last bound in (a command buffer's bindings are undefined when it begins again).
+    bindless_in: Option<vk::CommandBuffer>,
+    /// `--run-all`: the stand-ins this draw took (`instance_slot_from_packet`, `stage_stand_ins`); they taint it when it is recorded.
     stood: Vec<taint::StandIn>,
-    /// `--run-all`: the parts of guest memory this frame's asks replaced in the CPU view with what recorded device work wrote
-    /// there (read back). A draw that reads any of it took the stand-in, whichever draw asked.
-    read_back: super::issue::arena::RangeSet,
 }
-
-/// The most ranges `--run-all` asks the walk to read back for one draw; after them a word in a range device work wrote
-/// reads as the CPU view holds it (stand-in `desc_words_saved_bytes`, `indirect_args_saved_bytes`).
-const MAX_ASKS: usize = 32;
 
 /// The loop watchdog's slots of the frame: the buffer is zeroed once, at the first draw that needs one, and each
 /// stage of a draw with a loop takes the next slot (the translation's record is `WATCHDOG_DWORDS` dwords at the
@@ -1375,7 +1699,8 @@ enum Issue {
     /// DRAW_INDEX_OFFSET_2: `count` indices starting at the placed index range.
     Indexed { ty: vk::IndexType, index: Place, count: u32 },
     /// The indirect forms: `count` argument records `stride` bytes apart; an indexed one also fetches its indices.
-    Indirect { indexed: bool, args: Place, count: u32, stride: u32, index: Option<(vk::IndexType, Place)>, start_loc: u32 },
+    /// `count_word`: the count the packet reads from memory (COUNT_INDIRECT_ENABLE; `count` is then the most it may be).
+    Indirect { indexed: bool, args: Place, count: u32, stride: u32, index: Option<(vk::IndexType, Place)>, start_loc: u32, count_word: Option<Place> },
 }
 
 impl Issue {
@@ -1393,8 +1718,11 @@ impl Issue {
         match self {
             Issue::Auto(_) => Vec::new(),
             Issue::Indexed { index, .. } => vec![index_use(index)],
-            Issue::Indirect { args, index, .. } => {
+            Issue::Indirect { args, index, count_word, .. } => {
                 let mut v = vec![(UseKey::Args { base: args.range.base, len: args.range.len }, args.buf, Use::Indirect)];
+                if let Some(p) = count_word {
+                    v.push((UseKey::Args { base: p.range.base, len: p.range.len }, p.buf, Use::Indirect));
+                }
                 if let Some((_, p)) = index {
                     v.push(index_use(p));
                 }
@@ -1560,7 +1888,7 @@ fn unrun_findings(cx: &Ctx<'_>, pair: &StagePair, items: [&[Item]; 2], issue: &I
         }
         for item in items {
             match *item {
-                Item::Buffer { res, .. } if io.is_read(res) => {
+                Item::Buffer { res, .. } | Item::Address { res } if io.is_read(res) => {
                     let r = match io.buffer(res) {
                         Ok((r, ..)) => r,
                         Err(e) => return (out, Some(e)),
@@ -1571,9 +1899,9 @@ fn unrun_findings(cx: &Ctx<'_>, pair: &StagePair, items: [&[Item]; 2], issue: &I
                 }
                 Item::Image { .. } | Item::ImageTable { .. } => {
                     // A table's every entry is read as a plain texture is: the shader may index any of them.
-                    let textures = match *item {
+                    let textures: Result<Vec<[u32; 8]>, &'static str> = match *item {
                         Item::Image { res, .. } => io.texture(res).map(|t| vec![t]),
-                        Item::ImageTable { res, .. } => io.table(res),
+                        Item::ImageTable { res, .. } => io.table(res).map(|e| e.iter().flatten().map(|t| t.raw).collect()),
                         _ => unreachable!(),
                     };
                     let textures = match textures {
@@ -1666,8 +1994,13 @@ fn note_stage_writes(io: &StageIo, cx: &mut Ctx<'_>, unknown: &mut Option<&'stat
         if !*w {
             continue;
         }
+        // A resource the device resolves (`gpu_res`) was written where only the device knows: the draw is a device-ranged writer.
+        if io.gpu_res.iter().any(|g| g.res == res) {
+            unknown.get_or_insert(super::compute::refusal::DESC_GPU_WRITTEN_STORE);
+            continue;
+        }
         match io.resources.get(res) {
-            Some(Resolved::Buffer(v)) => match v.byte_size() {
+            Some(Resolved::Buffer(v)) => match v.isa_bytes() {
                 Some(0) => {}
                 Some(n) => cx.unrun.note(GuestRange { base: v.base, len: n }),
                 None => { unknown.get_or_insert("stage_store_buffer_unbounded"); },
@@ -1776,7 +2109,7 @@ fn indirect_slot(pair: &StagePair, start_loc: u32) -> Result<bool, &'static str>
 
 impl DrawLane {
     pub fn new(dev: Box<dyn DrawDevice>, stages: Box<dyn Stages>) -> DrawLane {
-        DrawLane { dev, stages, group: None, last: None, #[cfg(feature = "loop-watchdog")] wd: WatchdogBook::default(), stored: Vec::new(), named: BTreeSet::new(), wrote: reads::Wrote::default(), wants: Vec::new(), asking: None, asked: Vec::new(), stood: Vec::new(), read_back: Default::default() }
+        DrawLane { dev, stages, group: None, last: None, #[cfg(feature = "loop-watchdog")] wd: WatchdogBook::default(), stored: Vec::new(), named: BTreeSet::new(), wrote: reads::Wrote::default(), bindless_in: None, stood: Vec::new() }
     }
 
     /// The real lane: the process's Vulkan device and the native stage decode.
@@ -1800,9 +2133,20 @@ impl DrawLane {
         self.group.is_some()
     }
 
+    /// Ends the rendering instance of the open group and keeps the group (its targets and declared uses): `open_group` begins
+    /// the instance again.
+    fn pause_group(&mut self) {
+        if let Some(g) = self.group.as_mut().filter(|g| g.rendering) {
+            self.dev.end_rendering(g.cb);
+            g.rendering = false;
+        }
+    }
+
     fn end_group(&mut self) {
         if let Some(g) = self.group.take() {
-            self.dev.end_rendering(g.cb);
+            if g.rendering {
+                self.dev.end_rendering(g.cb);
+            }
         }
     }
 
@@ -1818,7 +2162,7 @@ impl DrawLane {
         let pair = match prepared {
             Some(p) => Some(p),
             None if refusal_name == refusal::STAGE_PREPARE_FAILED => None,
-            None => match self.stages.prepare(c.regs, &StageMem { arena: cx.io.arena, images: &*cx.images, sub: cx.io.arena.submission(at.queue, at.submit) }) {
+            None => match self.stages.prepare(c.regs, &StageMem { arena: cx.io.arena, images: &*cx.images, sub: cx.io.arena.submission(at.queue, at.submit), shaders: Some(cx.shaders) }) {
                 Ok(p) => {
                     fresh = p;
                     Some(&fresh)
@@ -1853,7 +2197,7 @@ impl DrawLane {
             *unknown = Some("draw_stages_unprepared");
             return;
         }
-        let stores = match self.stages.code_only(c.regs, &StageMem { arena: cx.io.arena, images: &*cx.images, sub: cx.io.arena.submission(at.queue, at.submit) }) {
+        let stores = match self.stages.code_only(c.regs, &StageMem { arena: cx.io.arena, images: &*cx.images, sub: cx.io.arena.submission(at.queue, at.submit), shaders: Some(cx.shaders) }) {
             Ok(s) => s,
             Err(why) => {
                 *unknown = Some(why);
@@ -1869,7 +2213,7 @@ impl DrawLane {
             // Not `blanket`: an unknown writer would block every word, and the cause named here is the draw's own (the
             // unknown only grows within a frame, so every reader is gated while it is above zero anyway). Words a
             // skipped command may have written, or the GPU wrote, are refused by name.
-            let guest = super::guest::Guest { arena: cx.io.arena, written: &[], stale: &Default::default(), unrun: cx.unrun.book(), blanket: false, log: None, sub: cx.io.arena.submission(at.queue, at.submit), lax: None, saved: false };
+            let guest = super::guest::Guest { arena: cx.io.arena, stale: &Default::default(), unrun: cx.unrun.book(), blanket: false, log: None, sub: cx.io.arena.submission(at.queue, at.submit), lax: None };
             for s in &stores {
                 let mut w = [0u32; 8];
                 let mut unread: Option<&'static str> = None;
@@ -1877,7 +2221,14 @@ impl DrawLane {
                     match guest.prov(p, &s.user, s.code_base) {
                         Ok(v) => w[k] = v,
                         Err(e) => {
-                            unread.get_or_insert(if e.verdict == super::compute::refusal::DESC_NOT_PROVEN { save_kind_name(&e.hole) } else { e.verdict });
+                            // A store's descriptor word a shader of the frame wrote: the write goes where the device resolves, which the CPU cannot bound.
+                            unread.get_or_insert(if e.verdict == super::compute::refusal::DESC_NOT_PROVEN {
+                                save_kind_name(&e.hole)
+                            } else if e.verdict == super::compute::refusal::DESC_GPU_WRITTEN_LOAD {
+                                super::compute::refusal::DESC_GPU_WRITTEN_STORE
+                            } else {
+                                e.verdict
+                            });
                         }
                     }
                 }
@@ -1888,7 +2239,7 @@ impl DrawLane {
                 match s.kind {
                     rdna::analysis::ResKind::Buffer => {
                         let v = crate::gpu::desc::Vsharp::decode(&w);
-                        match v.byte_size() {
+                        match v.isa_bytes() {
                             Some(0) => {}
                             Some(n) => found.push(Store::Buffer(GuestRange { base: v.base, len: n })),
                             None => { unknown.get_or_insert("stage_store_buffer_unbounded"); }
@@ -1972,39 +2323,47 @@ impl DrawLane {
         Ok(Some(Issue::Indexed { ty, index, count }))
     }
 
-    /// DRAW_INDEX_INDIRECT, DRAW_INDEX_INDIRECT_MULTI and DRAW_INDIRECT: the checks before the stages are prepared.
-    /// Payloads: [data offset, base vertex loc | start index loc << 16, start instance loc, initiator] and, multi,
-    /// [data offset, locs, start instance loc, flags, count, count address lo, hi, stride, initiator] (AMD's packet
-    /// layouts). None: nothing to draw.
+    /// DRAW_INDEX_INDIRECT, DRAW_INDEX_INDIRECT_MULTI, DRAW_INDIRECT and DRAW_INDIRECT_MULTI: the checks before the stages are
+    /// prepared. Payloads, after PAL's packet structs (`PM4_PFP_DRAW_INDEX_INDIRECT`, `_MULTI`, `PM4_PFP_DRAW_INDIRECT`,
+    /// `_MULTI`, gfx9_plus_merged_f32_pfp_pm4_packets.h): [data offset, base vertex loc (15:0) | start index loc (31:16),
+    /// start instance loc (15:0) | start index enable (28, non-multi indexed), initiator]; a multi packet has instead of the
+    /// initiator [flags, count, count address (31:2) low, high, stride, initiator], the flags word being draw_index_loc (15:0),
+    /// use_vgprs (27), start_indx_enable (28, indexed only), thread_trace_marker_enable (29), count_indirect_enable (30) and
+    /// draw_index_enable (31). The data offset is from the SET_BASE base. None: nothing to draw.
     fn plan_indirect(&mut self, c: &CommandCtx<'_>, cx: &mut Ctx<'_>) -> Result<Option<Issue>, Skip> {
         let regs = c.regs;
-        let indexed = c.opcode != op::DRAW_INDIRECT;
-        let multi = c.opcode == op::DRAW_INDEX_INDIRECT_MULTI;
+        let indexed = matches!(c.opcode, op::DRAW_INDEX_INDIRECT | op::DRAW_INDEX_INDIRECT_MULTI);
+        let multi = matches!(c.opcode, op::DRAW_INDEX_INDIRECT_MULTI | op::DRAW_INDIRECT_MULTI);
         let words = if multi { 9 } else { 4 };
         if c.payload.len() < words {
             return Err(Skip { detail: Some(c.opcode), ..Skip::of(refusal::DRAW_OPCODE_UNSUPPORTED) });
         }
         let p = |i: usize| c.payload[i];
-        // The initiator the saved frames carry: DMA source for the indexed forms, auto index for DRAW_INDIRECT.
+        // The initiator the saved frames carry: DMA source for the indexed forms, auto index for the others.
         let initiator = if multi { p(8) } else { p(3) };
         if initiator != if indexed { 0 } else { 2 } {
             return Err(Skip::of(refusal::DRAW_INITIATOR));
         }
-        // The base vertex location is 0. The start instance location is 0 or one of the 32 GS user-data registers (the
-        // vertex stage's header says which one it is: `check_indirect`).
+        // The base vertex location is 0 (the record's word then reaches no shader: the args job refuses a nonzero one). The
+        // start instance location is 0 or one of the 32 GS user-data registers (the vertex stage's header says which one it
+        // is: `check_indirect`).
         if p(1) != 0 || (p(2) != 0 && !(GS_USER_DATA..GS_USER_DATA + 32).contains(&p(2))) {
             return Err(Skip::of(refusal::INDIRECT_SGPR_LOCS));
         }
+        if c.bases_unknown & 1 != 0 {
+            return Err(Skip::of(refusal::SET_BASE_UNKNOWN));
+        }
         let record = record_bytes(indexed);
         let caps = self.dev.caps();
+        let mut count_addr = None;
         let (count, stride) = if multi {
             let flags = p(3);
             // Bits 15:0 draw index loc, 28 start index enable (both name an SGPR the CP would write).
-            if flags & 0xFFFF != 0 || flags & (1 << 28) != 0 {
+            if flags & 0xFFFF != 0 || (indexed && flags & (1 << 28) != 0) {
                 return Err(Skip::of(refusal::INDIRECT_SGPR_LOCS));
             }
-            if flags & (1 << 30) != 0 {
-                return Err(Skip::of(refusal::MULTI_COUNT_INDIRECT));
+            if !indexed && flags & (1 << 28) != 0 {
+                return Err(Skip::of(refusal::MULTI_RESERVED_BITS));
             }
             if flags & (1 << 31) != 0 {
                 return Err(Skip::of(refusal::MULTI_DRAW_INDEX));
@@ -2013,6 +2372,16 @@ impl DrawLane {
                 return Err(Skip::of(refusal::MULTI_USE_VGPRS));
             }
             let (mut count, stride) = (p(4), p(7));
+            if flags & (1 << 30) != 0 {
+                // The count is read from memory when the draw executes: min(the word, `count`) records.
+                if !self.dev.has_draw_indirect_count() {
+                    return Err(Skip::of(refusal::DRAW_INDIRECT_COUNT_UNAVAILABLE));
+                }
+                if p(5) & 3 != 0 {
+                    return Err(Skip::of(refusal::INDIRECT_ARGS_MISALIGNED));
+                }
+                count_addr = Some(u64::from(p(5)) | u64::from(p(6)) << 32);
+            }
             if count == 0 {
                 return Ok(None);
             }
@@ -2044,32 +2413,53 @@ impl DrawLane {
             }
             index_state_ok(regs, width)?;
         }
+        let sub = cx.io.arena.submission(c.queue, c.submit);
         let args_base = c.draw_indirect_base.checked_add(u64::from(p(0))).ok_or(hole::ARENA_GAP)?;
         let args_len = u64::from(count - 1) * u64::from(stride) + record;
-        let args = place(cx, GuestRange { base: args_base, len: args_len }, 4, refusal::INDIRECT_ARGS_MISALIGNED, cx.io.arena.submission(c.queue, c.submit))?;
+        let args = place(cx, GuestRange { base: args_base, len: args_len }, 4, refusal::INDIRECT_ARGS_MISALIGNED, sub)?;
+        let count_word = match count_addr {
+            Some(a) => Some(place(cx, GuestRange { base: a, len: 4 }, 4, refusal::INDIRECT_ARGS_MISALIGNED, sub)?),
+            None => None,
+        };
         let index = if indexed {
             if c.index_count == 0 {
                 return Err(Skip::of(refusal::BUFFER_EMPTY));
             }
             let range = GuestRange { base: c.index_base, len: u64::from(c.index_count) * width };
-            Some((ty, place(cx, range, width, refusal::INDEX_BASE_MISALIGNED, cx.io.arena.submission(c.queue, c.submit))?))
+            Some((ty, place(cx, range, width, refusal::INDEX_BASE_MISALIGNED, sub)?))
         } else {
             None
         };
-        Ok(Some(Issue::Indirect { indexed, args, count, stride, index, start_loc: p(2) }))
+        Ok(Some(Issue::Indirect { indexed, args, count, stride, index, start_loc: p(2), count_word }))
     }
 
-    /// What an indirect draw needs once its stages are prepared: a start-instance slot decision that is read and a
-    /// packet whose start-instance location is the one that decision allows, and in a replay no skipped command that may
-    /// have written its arguments or indices, and base vertex words that are zero (read from the arena while no
-    /// recorded command wrote them; else named after the draw). The live engine reads no record. Returns the holes to
-    /// name with a draw that goes through.
+    /// What an indirect draw needs once its stages are prepared: a start-instance slot decision that is read and a packet whose
+    /// start-instance location is the one that decision allows, and in a replay no skipped command that may have written its
+    /// arguments, count word or indices (`--run-all`: noted as taint and drawn from what the arena holds). No record word is read
+    /// here or anywhere on the CPU: the args job copies the records and the device refuses the ones Vulkan or the packet does
+    /// not allow (`ring::code_name`: `indirect_base_vertex`, `indirect_start_instance`, `indirect_args_past_index_buffer`).
     ///
     /// The game's draw modifier names the user word the start instance goes to (`pair.instance`); the packet's
     /// location field is 0 or that word's register. The command processor writes a record's start instance to the
     /// register a location names; the translation reads it back as `gl_BaseInstance` (the base-instance form), which is
     /// the record's start instance. So with a slot any record start instance is what the game asked for; with none, a
-    /// nonzero one has nowhere to go.
+    /// nonzero one has nowhere to go (the args job refuses it).
+    ///
+    /// `--run-all` (stand-in `instance_slot_from_packet`): the header's start-instance slot was not read; the packet's own
+    /// start-instance location names the user word the CP writes the start instance to (0: none), which is what the draw's slot is.
+    fn slotted(&mut self, cx: &Ctx<'_>, pair: &StagePair, start_loc: u32, args_base: u64) -> Result<bool, &'static str> {
+        match indirect_slot(pair, start_loc) {
+            Err(refusal::INSTANCE_SLOT_UNREAD) if cx.unrun.run_all() => {
+                let s = taint::StandIn { name: "instance_slot_from_packet", hole: refusal::INSTANCE_SLOT_UNREAD, addr: args_base };
+                if !self.stood.contains(&s) {
+                    self.stood.push(s);
+                }
+                Ok(start_loc != 0)
+            }
+            r => r,
+        }
+    }
+
     /// [`instance_slot_of`]; under `--run-all` (stand-in `instance_slot_from_packet`) a slot the header did not give (or two reads of
     /// the header that differ) is the packet's own start-instance location: a user word of the vertex stage, or none.
     fn instance_slot_run(&mut self, cx: &Ctx<'_>, issue: &Issue, pair: &StagePair) -> Result<Option<u8>, &'static str> {
@@ -2086,133 +2476,31 @@ impl DrawLane {
         }
     }
 
-    fn check_indirect(&mut self, at: &At, cx: &mut Ctx<'_>, pair: &StagePair, issue: &Issue) -> Result<Vec<&'static str>, Skip> {
-        let _ = at;
-        let Issue::Indirect { indexed, args, count, stride, index, start_loc } = issue else { return Ok(Vec::new()) };
-        let slotted = match indirect_slot(pair, *start_loc) {
-            // `--run-all` (stand-in `instance_slot_from_packet`): the header's start-instance slot was not read; the packet's own
-            // start-instance location names the user word the CP writes the start instance to (0: none), which is what the
-            // draw's slot is (the packet checks above name the location a register of the vertex stage's user data).
-            Err(refusal::INSTANCE_SLOT_UNREAD) if cx.unrun.run_all() => {
-                let s = taint::StandIn { name: "instance_slot_from_packet", hole: refusal::INSTANCE_SLOT_UNREAD, addr: args.range.base };
-                if !self.stood.contains(&s) {
-                    self.stood.push(s);
-                }
-                *start_loc != 0
-            }
-            r => r.map_err(Skip::of)?,
-        };
-        // The record words are read only in a replay (the save holds the arena); a live engine reads no record.
+    fn check_indirect(&mut self, cx: &mut Ctx<'_>, pair: &StagePair, issue: &Issue) -> Result<Vec<&'static str>, Skip> {
+        let Issue::Indirect { args, index, start_loc, count_word, .. } = issue else { return Ok(Vec::new()) };
+        self.slotted(cx, pair, *start_loc, args.range.base).map_err(Skip::of)?;
         if !cx.unrun.is_replay() {
             return Ok(Vec::new());
         }
         let run_all = cx.unrun.run_all();
         let detail = cx.unrun.unknown().min(u64::from(u32::MAX)) as u32;
-        // Whether the arguments are what a command that did not run may have left (`--run-all`): their records are then
-        // checked against what Vulkan allows, since the device reads them as they stand.
-        let mut guessed = false;
-        let mut args_tainted = false;
-        // The arguments and indices a command that did not run may have written: refused, or (`--run-all`) read as the
-        // arena holds them, and the draw is tainted.
-        if cx.unrun.covers(args.range) {
+        // The arguments, count word and indices a command that did not run may have written: refused, or (`--run-all`) read by
+        // the device as the arena holds them, and the draw is tainted.
+        for (p, name) in [(Some(args), refusal::INDIRECT_ARGS_UNRUN_WRITER), (count_word.as_ref(), refusal::INDIRECT_ARGS_UNRUN_WRITER), (index.as_ref().map(|(_, p)| p), refusal::INDEX_UNRUN_WRITER)] {
+            let Some(p) = p.filter(|p| cx.unrun.covers(p.range)) else { continue };
             if !run_all {
-                return Err(Skip { detail: Some(detail), ..Skip::of(refusal::INDIRECT_ARGS_UNRUN_WRITER) });
-            }
-            let roots = cx.unrun.roots_or_unknown(args.range);
-            cx.unrun.taint_note(refusal::INDIRECT_ARGS_UNRUN_WRITER, args.range.base, &roots);
-            guessed = true;
-            args_tainted = true;
-        }
-        if let Some((_, p)) = index.as_ref().filter(|(_, p)| cx.unrun.covers(p.range)) {
-            if !run_all {
-                return Err(Skip { detail: Some(detail), ..Skip::of(refusal::INDEX_UNRUN_WRITER) });
+                return Err(Skip { detail: Some(detail), ..Skip::of(name) });
             }
             let roots = cx.unrun.roots_or_unknown(p.range);
-            cx.unrun.taint_note(refusal::INDEX_UNRUN_WRITER, p.range.base, &roots);
-            guessed = true;
+            cx.unrun.taint_note(name, p.range.base, &roots);
         }
-        // Words per record: (base vertex or start vertex, start instance).
-        let (vertex_word, instance_word) = if *indexed { (3, 4) } else { (2, 3) };
-        let record = record_bytes(*indexed) as usize;
-        let (mut vertex_unread, mut instance_unread) = (false, false);
-        for i in 0..u64::from(*count) {
-            let at = GuestRange { base: args.range.base + i * u64::from(*stride), len: record as u64 };
-            let mut bytes = [0u8; 20];
-            let mut read = cx.io.arena.read(at, &mut bytes[..record]);
-            // `--run-all`: a record in a range recorded device work wrote is read back (the walk reads it and calls again, stand-in
-            // `indirect_args_read_back`); when the asks are used up it reads as the CPU view holds it (`indirect_args_saved_bytes`).
-            if read == Err(super::compute::refusal::DESC_BLOCK_GPU_WRITTEN) && run_all {
-                let hole = if args_tainted { refusal::INDIRECT_ARGS_TAINTED_UNREAD } else { cs_refusal::DESC_BLOCK_GPU_WRITTEN };
-                if let Some(ask) = self.ask_read_back(cx, at.base, "indirect_args_read_back", hole) {
-                    return Err(ask);
-                }
-                self.stood.push(taint::StandIn { name: "indirect_args_saved_bytes", hole, addr: at.base });
-                read = cx.io.arena.read_stand_in(at, &mut bytes[..record]);
-            }
-            if read.is_ok() && self.read_back.overlaps(at.base, at.base + at.len) && !self.stood.iter().any(|t| t.name == "indirect_args_read_back") {
-                self.stood.push(taint::StandIn { name: "indirect_args_read_back", hole: if args_tainted { refusal::INDIRECT_ARGS_TAINTED_UNREAD } else { cs_refusal::DESC_BLOCK_GPU_WRITTEN }, addr: at.base });
-            }
-            match read {
-                Ok(()) => {
-                    let word = |k: usize| u32::from_le_bytes([bytes[4 * k], bytes[4 * k + 1], bytes[4 * k + 2], bytes[4 * k + 3]]);
-                    if word(vertex_word) != 0 {
-                        return Err(Skip::of(refusal::INDIRECT_BASE_VERTEX));
-                    }
-                    if !slotted && word(instance_word) != 0 {
-                        return Err(Skip::of(refusal::INDIRECT_START_INSTANCE));
-                    }
-                    // (indexCount, instanceCount, firstIndex, ..): the indices the record fetches lie inside the index buffer
-                    // the draw binds. Only for arguments a command that did not run may have written.
-                    if guessed && *indexed {
-                        let width = index.as_ref().map_or(2, |(ty, _)| if *ty == vk::IndexType::UINT32 { 4 } else { 2 });
-                        let have = index.as_ref().map_or(0, |(_, p)| p.range.len / width);
-                        if u64::from(word(0)) != 0 && u64::from(word(2)) + u64::from(word(0)) > have {
-                            return Err(Skip::of(refusal::INDIRECT_ARGS_PAST_INDEX_BUFFER));
-                        }
-                    }
-                }
-                // Tainted arguments the CPU cannot read cannot be checked: never run unchecked.
-                Err(super::compute::refusal::DESC_BLOCK_GPU_WRITTEN) if args_tainted => return Err(Skip::of(refusal::INDIRECT_ARGS_TAINTED_UNREAD)),
-                Err(super::compute::refusal::DESC_BLOCK_GPU_WRITTEN) => {
-                    vertex_unread = true;
-                    instance_unread = !slotted;
-                }
-                Err(e) => return Err(Skip::of(e)),
-            }
-        }
-        let mut notes = Vec::new();
-        if vertex_unread {
-            notes.push(refusal::INDIRECT_BASE_VERTEX_UNREAD);
-        }
-        if instance_unread {
-            notes.push(refusal::INDIRECT_START_INSTANCE_UNREAD);
-        }
-        Ok(notes)
-    }
-
-    /// `--run-all` (stand-in `name`, covering `desc_block_gpu_written`): the word at `addr` lies in a range recorded device work
-    /// wrote, so the CPU view holds the frame start's bytes there. The walk is asked to read the range back (the window the
-    /// dispatch lane asks for, narrowed where the arena does not place it whole) and to call the draw again; the stand-in is
-    /// named for the command. Some(the skip that returns for the call); None: this word was asked for already, or the command
-    /// has used its asks.
-    fn ask_read_back(&mut self, cx: &Ctx<'_>, addr: u64, name: &'static str, hole: &'static str) -> Option<Skip> {
-        if self.asked.len() >= MAX_ASKS || self.asked.contains(&addr) {
-            return None;
-        }
-        let want = [1u64 << 20, 1 << 16, 1 << 12].into_iter().map(|w| GuestRange { base: addr & !(w - 1), len: w }).find(|r| cx.io.arena.locate(*r).is_ok()).unwrap_or(GuestRange { base: addr & !3, len: 4 });
-        for (s, e) in cx.io.arena.gpu_written_pieces(want) {
-            self.read_back.add(s, e);
-        }
-        self.asked.push(addr);
-        self.wants.push(want);
-        self.stood.push(taint::StandIn { name, hole, addr });
-        Some(Skip::of(refusal::READ_BACK_ASKED))
+        Ok(Vec::new())
     }
 
     fn run(&mut self, at: &At, c: &CommandCtx<'_>, cx: &mut Ctx<'_>, prepared: &mut Option<StagePair>) -> Result<Drawn, Skip> {
         let _ = at;
         let direct = matches!(c.opcode, op::DRAW_INDEX_AUTO | op::DRAW_INDEX_OFFSET_2 | op::DRAW_INDEX_2);
-        let indirect = matches!(c.opcode, op::DRAW_INDEX_INDIRECT | op::DRAW_INDEX_INDIRECT_MULTI | op::DRAW_INDIRECT);
+        let indirect = matches!(c.opcode, op::DRAW_INDEX_INDIRECT | op::DRAW_INDEX_INDIRECT_MULTI | op::DRAW_INDIRECT | op::DRAW_INDIRECT_MULTI);
         if !direct && !indirect {
             return Err(Skip { detail: Some(c.opcode), ..Skip::of(refusal::DRAW_OPCODE_UNSUPPORTED) });
         }
@@ -2232,63 +2520,35 @@ impl DrawLane {
         let regs = c.regs;
         self.stored.clear();
         let run_all = cx.unrun.run_all();
-        let mut saved = false;
-        let made = loop {
-            match self.stages.prepare(regs, &StageMem { arena: cx.io.arena, images: &*cx.images, sub: cx.io.arena.submission(at.queue, at.submit) }) {
-                Ok(p) => break Ok(p),
-                Err(e) => {
-                    // `--run-all`: a stage word in a range device work wrote. The walk reads the range back (what the recorded work
-                    // wrote there) and calls again; when the asks are used up the word reads as the CPU view holds it.
-                    let gpu_written = if run_all && e == refusal::STAGE_PREPARE_FAILED { self.stages.last_gpu_written() } else { None };
-                    match gpu_written {
-                        Some(addr) if !saved => match self.ask_read_back(cx, addr, "desc_words_read_back", cs_refusal::DESC_BLOCK_GPU_WRITTEN) {
-                            Some(ask) => break Err(ask),
-                            None => {
-                                saved = true;
-                                self.stages.set_saved_bytes(true);
-                            }
-                        },
-                        _ => {
-                            // A draw whose registers write nothing and whose stages' code stores nothing is a metadata draw whatever the
-                            // descriptors its stages read are (a block the GPU wrote this frame cannot be read, and no pixel of this
-                            // draw depends on it): the same inert draw as below, decided from the code alone.
-                            let mem = StageMem { arena: cx.io.arena, images: &*cx.images, sub: cx.io.arena.submission(at.queue, at.submit) };
-                            if inert_regs(regs) && matches!(self.stages.code_only(regs, &mem), Ok(stores) if stores.is_empty()) {
-                                if saved {
-                                    self.stages.set_saved_bytes(false);
-                                }
-                                self.plan_inert_depth(regs, cx);
-                                return Ok(Drawn::default());
-                            }
-                            break Err(Skip::of(e));
-                        }
-                    }
+        let mem = StageMem { arena: cx.io.arena, images: &*cx.images, sub: cx.io.arena.submission(at.queue, at.submit), shaders: Some(cx.shaders) };
+        let made = match self.stages.prepare(regs, &mem) {
+            Ok(p) => Ok(p),
+            Err(e) => {
+                // A draw whose registers write nothing and whose stages' code stores nothing is a metadata draw whatever the
+                // descriptors its stages read are (a block the GPU wrote this frame cannot be read, and no pixel of this
+                // draw depends on it): the same inert draw as below, decided from the code alone.
+                if inert_regs(regs) && matches!(self.stages.code_only(regs, &mem), Ok(stores) if stores.is_empty()) {
+                    self.plan_inert_depth(regs, cx);
+                    return Ok(Drawn::default());
                 }
+                Err(Skip::of(e))
             }
         };
-        if saved {
-            self.stages.set_saved_bytes(false);
-        }
         self.stood.extend(self.stages.stand_ins());
         let mut made = made?;
         if run_all {
             // Test-only stand-in: bind an unknown extent to the end of its arena run.
             let _ = cx.images.take_stand_ins();
-            global_extent_stand_in(&mut made, cx);
         }
+        global_extent_stand_in(&mut made, cx, run_all);
         let pair: &StagePair = prepared.insert(made);
-        // Words that were read back in this frame (by this draw's asks or an earlier draw's) are device results read into the CPU view.
-        for io in [Some(&pair.vertex), pair.pixel.as_ref()].into_iter().flatten() {
-            if let Some(&(base, _)) = io.reads.iter().find(|&&(b, l)| self.read_back.overlaps(b, b + l)) {
-                let s = taint::StandIn { name: "desc_words_read_back", hole: cs_refusal::DESC_BLOCK_GPU_WRITTEN, addr: base };
-                if !self.stood.iter().any(|t| t.name == s.name) {
-                    self.stood.push(s);
-                }
-            }
-        }
         for io in [Some(&pair.vertex), pair.pixel.as_ref()].into_iter().flatten() {
             for b in &io.bindings {
                 if let BindingKind::StorageImage(res) = b.kind {
+                    // (A storage image a shader wrote is the device's: its T# words here are not the draw's.)
+                    if io.gpu_res.iter().any(|g| g.res == res) {
+                        continue;
+                    }
                     if let Ok(t) = io.storage_texture(res) {
                         self.stored.push(Tsharp::decode(&t).base);
                     }
@@ -2304,6 +2564,11 @@ impl DrawLane {
             // ends first, and only when an image has to be made.
             self.plan_inert_depth(regs, cx);
             return Ok(Drawn::default());
+        }
+        // A draw that is not inert needs the stored translation its stages were refused (`StagePair::deferred`).
+        if pair.deferred.is_some() {
+            *prepared = None;
+            return Err(Skip::of(refusal::STAGE_PREPARE_FAILED));
         }
         self.issue(at, c, cx, pair, issue)
     }
@@ -2323,7 +2588,7 @@ impl DrawLane {
         let regs = c.regs;
         let indexed = issue.indexed();
         let sel = ColorSelect::of(regs, pair.pixel.as_ref().map_or(0, |p| p.mrt_mask));
-        let mut notes = match self.check_indirect(at, cx, pair, &issue) {
+        let mut notes = match self.check_indirect(cx, pair, &issue) {
             Ok(n) => n,
             Err(mut s) => {
                 // Best effort: where on screen the draw would have been.
@@ -2387,6 +2652,9 @@ impl DrawLane {
         &mut self, at: &At, c: &CommandCtx<'_>, cx: &mut Ctx<'_>, pair: &StagePair, program: &GraphicsProgram, tgt: &Targets, facts: &DsFacts,
         sel: ColorSelect, issue: &Issue,
     ) -> Result<bool, &'static str> {
+        // The recorder's write epoch before this command declares anything: a batch of resolves is joined only if nothing wrote
+        // memory since its last command (`resolve::Resolver::joins`).
+        let epoch0 = cx.io.rec.write_epoch();
         let regs = c.regs;
         let caps = self.dev.caps();
         let state = state_of(regs, tgt, facts, sel, issue.indexed())?;
@@ -2409,13 +2677,25 @@ impl DrawLane {
         if program.pixel.is_some() != pair.pixel.is_some() {
             return Err(refusal::STORE_BINDINGS_DIFFER);
         }
+        // One more job for an indirect draw: the args job that copies its records into the engine's indirect ring.
+        let job_count = [Some(&pair.vertex), pair.pixel.as_ref()].into_iter().flatten().map(|io| io.gpu_loads.len() + io.gpu_res.len()).sum::<usize>()
+            + usize::from(matches!(issue, Issue::Indirect { .. }));
+        if job_count > resolve::MAX_JOBS {
+            return Err(resolve::refusal::TOO_MANY);
+        }
+        if job_count != 0 && cx.ring == 0 {
+            return Err(resolve::refusal::NO_RING);
+        }
+        // The stored program names every resource the translation binds, those the device resolves too; the lane binds the
+        // others (`StageIo::cpu_items`).
         let v_items = pair.vertex.items()?;
         check_program(program, GfxStage::Vertex, &v_items)?;
+        let v_items = pair.vertex.cpu_items(v_items);
         let p_items = match &pair.pixel {
             Some(p) => {
                 let items = p.items()?;
                 check_program(program, GfxStage::Pixel, &items)?;
-                items
+                p.cpu_items(items)
             }
             None => Vec::new(),
         };
@@ -2424,7 +2704,9 @@ impl DrawLane {
         // bit 12) asked; the draw's own bit must be that. Without the early tests the order is proven only when the
         // tests cannot reject a fragment (DB_DEPTH_CONTROL bit 0 stencil, bit 1 depth test, bit 3 depth bounds, bits 4 to
         // 6 ZFUNC where 7 is always).
-        if p_items.iter().any(|i| matches!(i, Item::StorageImage { .. })) {
+        // A storage image whose T# a shader wrote is no item here (the device resolves it): it is the same store.
+        let stores_gpu_image = |io: &StageIo| io.gpu_res.iter().any(|g| g.written && g.kind == resolve::Kind::Image && !g.table);
+        if p_items.iter().any(|i| matches!(i, Item::StorageImage { .. })) || pair.pixel.as_ref().is_some_and(stores_gpu_image) {
             let early = targets::ctx(regs, 0x2880C) & (1 << 12) != 0;
             if early != program.ps_early_tests {
                 return Err(refusal::PS_EARLY_TESTS_DIFFER);
@@ -2438,7 +2720,7 @@ impl DrawLane {
                 return Err(refusal::PS_STORE_TEST_ORDER);
             }
         }
-        if v_items.iter().any(|i| matches!(i, Item::StorageImage { .. })) {
+        if v_items.iter().any(|i| matches!(i, Item::StorageImage { .. })) || stores_gpu_image(&pair.vertex) {
             return Err(refusal::STORAGE_IMAGE_VERTEX);
         }
         // What the draw reads and writes, resolved to keys now (nothing recorded yet).
@@ -2447,23 +2729,22 @@ impl DrawLane {
             let Some(io) = io else { continue };
             for item in items {
                 match *item {
-                    Item::Buffer { res, .. } => {
+                    Item::Buffer { res, .. } | Item::Address { res } => {
                         let (r, ..) = io.buffer(res)?;
                         needs.push(UseKey::Buffer { base: r.base, len: r.len, write: io.is_written(res) });
                     }
                     Item::Image { res, .. } => needs.push(UseKey::Texture(io.texture(res)?)),
-                    Item::ImageTable { res, .. } => {
-                        for t in io.table(res)? {
-                            let key = UseKey::Texture(t);
-                            if !needs.contains(&key) {
-                                needs.push(key);
-                            }
-                        }
-                    }
                     Item::Sampler { res, .. } | Item::CompareSampler { res, .. } => {
                         io.sampler(res)?;
                     }
                     Item::StorageImage { res, .. } => needs.push(UseKey::StorageTexture(io.storage_texture(res)?)),
+                    Item::ImageTable { res, .. } => {
+                        for t in io.table(res)?.iter().flatten() {
+                            if !needs.contains(&UseKey::Texture(t.raw)) {
+                                needs.push(UseKey::Texture(t.raw));
+                            }
+                        }
+                    }
                     Item::Sgpr { .. } => {}
                     #[cfg(feature = "loop-watchdog")]
                     Item::Watchdog { .. } => {}
@@ -2497,7 +2778,7 @@ impl DrawLane {
             for (io, items) in [(Some(&pair.vertex), &v_items), (pair.pixel.as_ref(), &p_items)] {
                 let Some(io) = io else { continue };
                 for item in items {
-                    if let Item::Buffer { res, .. } = *item {
+                    if let Item::Buffer { res, .. } | Item::Address { res } = *item {
                         if !io.is_written(res) {
                             ranges.push(io.buffer(res)?.0);
                         }
@@ -2507,8 +2788,9 @@ impl DrawLane {
             match issue {
                 Issue::Auto(_) => {}
                 Issue::Indexed { index, .. } => ranges.push(index.range),
-                Issue::Indirect { args, index, .. } => {
+                Issue::Indirect { args, index, count_word, .. } => {
                     ranges.push(args.range);
+                    ranges.extend(count_word.iter().map(|p| p.range));
                     ranges.extend(index.iter().map(|(_, p)| p.range));
                 }
             }
@@ -2527,8 +2809,19 @@ impl DrawLane {
         // (a barrier or an upload cannot be recorded inside it). An index range or argument records not yet declared
         // may be declared inside it when the recorder says no barrier is owed for them.
         let cb = cx.io.rec.cmd();
+        // A draw whose descriptors the device resolves stays in the open instance when its resolve joins the open batch (no
+        // dispatch to record); it ends the instance (here or below, if the batch turns out closed) when it must dispatch.
+        // An image whose descriptor a shader wrote is sampled with no use declared: the images written before it must be visible
+        // (one global barrier, outside the rendering instance), so such a draw does not stay in an instance that began before.
+        let image_jobs = [Some(&pair.vertex), pair.pixel.as_ref()].into_iter().flatten().any(|io| io.gpu_res.iter().any(|g| g.table || g.kind == resolve::Kind::Image));
+        let join_runs = if job_count != 0 { cx.io.arena.device_runs() } else { None };
+        let joinable = join_runs.as_ref().is_some_and(|runs| {
+            let stamp = resolve::Stamp { recording: cx.io.rec.recording(), start: epoch0, now: cx.io.rec.write_epoch() };
+            self.dev.resolve_joins(cb, stamp, job_count, cx.ring, runs, cx.unrun.is_replay())
+        });
         let same = self.group.as_ref().is_some_and(|g| {
-            g.cb == cb
+            (job_count == 0 || joinable) && g.rendering && g.cb == cb
+                && !(image_jobs && cx.io.rec.would_sync_unbounded_images())
                 && g.targets == *tgt
                 // A group that samples its own depth target keeps the depth attachment read-only: a draw that writes
                 // depth or stencil opens its own.
@@ -2547,7 +2840,10 @@ impl DrawLane {
             }
         } else {
             self.end_group();
-            self.begin_group(cx, regs, tgt, facts, &needs, &uses, cb, pair, &v_items, &p_items)?;
+            if image_jobs {
+                cx.io.rec.sync_unbounded_images();
+            }
+            self.begin_group(cx, regs, tgt, facts, &needs, &uses, cb, pair, &v_items, &p_items, job_count == 0 || joinable)?;
         }
         let reads = reads::reads_of(&state, tgt, sel);
         let (over, rect) = (reads::overwrites_of(&state, tgt, sel, &reads), reads::rect_of(&state));
@@ -2570,28 +2866,60 @@ impl DrawLane {
             }
         }
         let group = self.group.as_ref().expect("a group is open");
-        // State, shaders, descriptors, the draw.
-        let old = self.last.as_ref().filter(|(lcb, _)| *lcb == cb).map(|(_, s)| s);
-        self.dev.set_state(cb, old, &state);
-        self.last = Some((cb, state));
-        self.dev.bind_shaders(cb, program.vertex, program.pixel);
+        let mut jobs = Vec::with_capacity(job_count);
         let mut writes: Vec<DescWrite> = Vec::new();
         let mut sgpr_pc_used = false;
-        for (io, items) in [(Some(&pair.vertex), &v_items), (pair.pixel.as_ref(), &p_items)] {
+        // The fixed layout: each stage's SGPR data is read by its device address, which the push constants hold.
+        let mut sgpr_addrs = [0u64; 2];
+        for (si, (io, items, stage)) in [(Some(&pair.vertex), &v_items, GfxStage::Vertex), (pair.pixel.as_ref(), &p_items, GfxStage::Pixel)].into_iter().enumerate() {
             let Some(io) = io else { continue };
             let mut data = io.sgpr_data.clone();
-            if let Some(at) = io.clip_info {
-                *data.get_mut(at).ok_or(refusal::BINDING_MISMATCH)? = super::drawstate::clip_plane_bits(targets::ctx(regs, 0x28810));
-            }
-            if let Some(at) = io.presence_at {
-                *data.get_mut(at).ok_or(refusal::BINDING_MISMATCH)? = pair.presence;
-            }
             let mut sgpr_item = None;
             let mut stage_writes: Vec<DescWrite> = Vec::new();
+            // A bindless program's bind block: the table index of each image and sampler resource, after the SGPR data
+            // the stage was prepared with (`tr::bind_info_offset`); 0 is the null slot.
+            let bind_at = data.len();
+            let table_at = bind_at + (tr::BIND_INFO_DWORDS as usize) * io.resources.len();
+            if program.bindless {
+                let tables = io.resources.iter().filter(|r| matches!(r, Resolved::ImageTable(_))).count();
+                data.resize(table_at + tr::IMAGE_TABLE_LEN as usize * tables, 0);
+            }
+            // The clip control dword (`Spec::clip_planes`): after the SGPR data, and after a bindless stage's blocks.
+            if let Some(at) = io.clip_info {
+                if data.len() <= at {
+                    data.resize(at + 1, 0);
+                }
+                data[at] = super::drawstate::clip_plane_bits(targets::ctx(regs, 0x28810));
+            }
+            // The presence word of a pixel stage (`StagePair::presence`): in the same place, after the same blocks.
+            if let Some(at) = io.presence_at {
+                if data.len() <= at {
+                    data.resize(at + 1, 0);
+                }
+                data[at] = pair.presence;
+            }
+            // A stage that reads its buffers by address has the zero page's address in the address block's header.
+            if io.addressing.on {
+                let z = self.dev.zero_page()?;
+                data.get_mut(io.addressing.addr_info..io.addressing.addr_info + 2).ok_or(refusal::BINDING_MISMATCH)?.copy_from_slice(&[z as u32, (z >> 32) as u32]);
+            }
             for item in items {
                 match *item {
                     Item::Sgpr { binding, uniform } => sgpr_item = Some((binding, uniform)),
+                    Item::Address { res } => {
+                        // The range starts at the address itself (no bias): `{bias 0, stride, bytes, limit}` and `{address, bytes, marks}`.
+                        let (r, stride, limit) = io.buffer(res)?;
+                        let (_, placed) = group.buffers.iter().find(|(k, _)| *k == (r.base, r.len)).ok_or(refusal::BINDING_MISMATCH)?;
+                        let va = self.dev.address_of(placed.buffer)? + placed.offset;
+                        let len = r.len.min(u64::from(u32::MAX)) as u32;
+                        let ri = io.res_info + tr::RES_INFO_DWORDS as usize * res;
+                        let ai = io.addressing.addr_info + (tr::ADDR_HEADER_DWORDS + tr::ADDR_INFO_DWORDS * res as u32) as usize;
+                        data.get_mut(ri..ri + 4).ok_or(refusal::BINDING_MISMATCH)?.copy_from_slice(&[0, stride, len, limit]);
+                        data.get_mut(ai..ai + 4).ok_or(refusal::BINDING_MISMATCH)?.copy_from_slice(&[va as u32, (va >> 32) as u32, len, u32::MAX]);
+                    }
                     Item::Buffer { binding, res } => {
+                        // A bindless translation numbers its push set bindings without the table's images: the stored row's slot.
+                        let binding = if program.bindless { stored_buffer_slot(program, stage, res)? } else { binding };
                         let (r, stride, limit) = io.buffer(res)?;
                         let (_, placed) = group.buffers.iter().find(|(k, _)| *k == (r.base, r.len)).ok_or(refusal::BINDING_MISMATCH)?;
                         let (buffer, offset, range) = place_buffer(io, res, r.len, *placed, self.dev.min_storage_alignment(), stride, limit, &mut data)?;
@@ -2604,36 +2932,77 @@ impl DrawLane {
                         // A plane of a depth or stencil image is in DEPTH_STENCIL_READ_ONLY_OPTIMAL when read (`barrier.rs`
                         // `layout_of`), as the draw's own read-only depth target is: the descriptor names that layout.
                         let depth_image = s.image_aspect.intersects(vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL);
-                        stage_writes.push(if group.depth_read.contains(&t) || depth_image { DescWrite::DepthRead { binding, view: s.view } } else { DescWrite::Image { binding, view: s.view } });
-                    }
-                    Item::ImageTable { binding, res } => {
-                        // Every entry, its view and the layout the entry's image is read in.
-                        let mut views = Vec::new();
-                        for t in io.table(res)? {
-                            let (_, s) = group.textures.iter().find(|(k, _)| *k == t).ok_or(refusal::BINDING_MISMATCH)?;
-                            let depth_image = s.image_aspect.intersects(vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL);
-                            views.push((s.view, group.depth_read.contains(&t) || depth_image));
+                        let depth = group.depth_read.contains(&t) || depth_image;
+                        if program.bindless {
+                            let layout = if depth { vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL } else { vk::ImageLayout::GENERAL };
+                            data[bind_at + tr::BIND_INFO_DWORDS as usize * res] = bindless_index(program, stage, res, Bound::Sampled(s.view, layout, super::bindless::Key::tsharp(&t, if depth { super::bindless::Purpose::DepthRead } else { super::bindless::Purpose::Sampled })), Some(super::compute::num_class(Tsharp::decode(&t).format).code()))?;
+                        } else {
+                            stage_writes.push(if depth { DescWrite::DepthRead { binding, view: s.view } } else { DescWrite::Image { binding, view: s.view } });
                         }
-                        // The array is `IMAGE_TABLE_LEN` descriptors wide and every one is statically used: the entries past the
-                        // table's own are null descriptors (the device enables `nullDescriptor`), never read by the shader.
-                        views.resize(tr::IMAGE_TABLE_LEN as usize, (vk::ImageView::null(), false));
-                        stage_writes.push(DescWrite::ImageTable { binding, views });
                     }
                     Item::Sampler { binding, res } => {
                         let s = (io.sampler(res)?, io.uses_of(res));
                         let (_, smp) = group.samplers.iter().find(|(k, _)| *k == (s, false)).ok_or(refusal::BINDING_MISMATCH)?;
-                        stage_writes.push(DescWrite::Sampler { binding, sampler: *smp });
+                        if program.bindless {
+                            data[bind_at + tr::BIND_INFO_DWORDS as usize * res] = bindless_index(program, stage, res, Bound::Sampler(*smp, super::bindless::Key::ssharp(&s.0, false)), None)?;
+                        } else {
+                            stage_writes.push(DescWrite::Sampler { binding, sampler: *smp });
+                        }
                     }
                     Item::CompareSampler { binding, res } => {
                         let s = (io.sampler(res)?, io.uses_of(res));
                         let (_, smp) = group.samplers.iter().find(|(k, _)| *k == (s, true)).ok_or(refusal::BINDING_MISMATCH)?;
-                        stage_writes.push(DescWrite::Sampler { binding, sampler: *smp });
+                        if program.bindless {
+                            data[bind_at + tr::BIND_INFO_DWORDS as usize * res] = bindless_index(program, stage, res, Bound::Sampler(*smp, super::bindless::Key::ssharp(&s.0, true)), None)?;
+                        } else {
+                            stage_writes.push(DescWrite::Sampler { binding, sampler: *smp });
+                        }
                     }
                     Item::StorageImage { binding, res } => {
                         let t = io.storage_texture(res)?;
                         put_image_class(io, res, &t, &mut data)?;
                         let (_, s) = group.storage.iter().find(|(k, _)| *k == t).ok_or(refusal::BINDING_MISMATCH)?;
-                        stage_writes.push(DescWrite::StorageImage { binding, view: s.view });
+                        if program.bindless {
+                            data[bind_at + tr::BIND_INFO_DWORDS as usize * res] = bindless_index(program, stage, res, Bound::Storage(s.view, super::bindless::Key::tsharp(&t, super::bindless::Purpose::Storage)), Some(super::compute::num_class(Tsharp::decode(&t).format).code()))?;
+                        } else {
+                            stage_writes.push(DescWrite::StorageImage { binding, view: s.view });
+                        }
+                    }
+                    Item::ImageTable { res, .. } => {
+                        // The table block: the bindless index of each of the 64 entries. An entry with no view, or one that
+                        // is not the stored translation's kind of view, holds 0 (the null slot) and its reason: the
+                        // shader's own refusal names it only when a lane selects it.
+                        // A table a shader wrote is filled by its jobs (below), over the count its words prove.
+                        if io.gpu_res.iter().any(|g| g.table && g.res == res) {
+                            continue;
+                        }
+                        let entries = io.table(res)?;
+                        super::bindless::table_gate(entries.len().min(tr::IMAGE_TABLE_LEN as usize) as u64)?;
+                        let at_table = table_at + tr::IMAGE_TABLE_LEN as usize * io.resources[..res].iter().filter(|r| matches!(r, Resolved::ImageTable(_))).count();
+                        let binding = program.bindless_slots.iter().find(|(s, r, _)| *s == stage && *r as usize == res).map(|b| b.2).ok_or(refusal::STORE_BINDINGS_DIFFER)?;
+                        let mut failed: Vec<(u32, String, u64)> = Vec::new();
+                        let mut known = Vec::new();
+                        for (k, entry) in entries.iter().enumerate().take(tr::IMAGE_TABLE_LEN as usize) {
+                            let Some(t) = entry else {
+                                failed.push((k as u32, "unusable_in_prepare".to_string(), 0));
+                                continue;
+                            };
+                            if let Some(name) = table_entry_unproven(&cx.unrun, &*cx.images, &t.raw) {
+                                failed.push((k as u32, name.to_string(), t.base));
+                            } else if let Some((_, s)) = group.textures.iter().find(|(k, _)| *k == t.raw) {
+                                known.push(super::bindless::TableEntry { index: k as u32, words: t.raw, view: s.view, layout: vk::ImageLayout::GENERAL, purpose: super::bindless::Purpose::Sampled, base: t.base });
+                            } else {
+                                failed.push((k as u32, group.table_failed.iter().find(|(k, _)| *k == t.raw).map_or("texture_unresolved", |f| f.1).to_string(), t.base));
+                            }
+                        }
+                        let (indices, slot_failed) = super::bindless::table_block(binding, &known)?;
+                        data[at_table..at_table + indices.len()].copy_from_slice(&indices);
+                        failed.extend(slot_failed);
+                        if !failed.is_empty() || entries.len() < tr::IMAGE_TABLE_LEN as usize {
+                            if let Some(notes) = &cx.notes {
+                                notes.add(super::ring::TableNote { at: *at, entries: entries.len() as u32, failed });
+                            }
+                        }
                     }
                     #[cfg(feature = "loop-watchdog")]
                     Item::Watchdog { binding } => {
@@ -2644,25 +3013,172 @@ impl DrawLane {
                     }
                 }
             }
+            // The images, samplers and buffers whose descriptors a shader wrote: the device writes the bindless indices of the first
+            // two into the bind block, and a buffer's resource info block and address entry (the V# decoded as the CPU does).
+            let mut stage_jobs: Vec<Job> = Vec::with_capacity(io.gpu_res.len());
+            for g in &io.gpu_res {
+                if !program.bindless {
+                    return Err(resolve::refusal::NOT_BINDLESS);
+                }
+                if g.table {
+                    // An image table a shader wrote (the table or its entries): one job per entry, each writing its bindless index
+                    // to its entry of the table block; an entry the device cannot have is the null slot (`Job::table_entry`).
+                    let expect = program.bindless_slots.iter().find(|(s, r, _)| *s == stage && *r as usize == g.res).map(|b| b.2).ok_or(refusal::STORE_BINDINGS_DIFFER)?;
+                    let at_table = (table_at + tr::IMAGE_TABLE_LEN as usize * io.resources[..g.res].iter().filter(|r| matches!(r, Resolved::ImageTable(_))).count()) as u32;
+                    for (k, w) in g.words.chunks(8).enumerate() {
+                        stage_jobs.push(Job::table_entry(w.to_vec(), at_table + k as u32, expect));
+                    }
+                    continue;
+                }
+                let out = (bind_at + tr::BIND_INFO_DWORDS as usize * g.res) as u32;
+                stage_jobs.push(match g.kind {
+                    resolve::Kind::Buffer => {
+                        // Only the address form of the program reads a buffer whose V# the CPU cannot read.
+                        if !io.addressing.on || !program.addressed.contains(&(stage, g.res as u32)) {
+                            return Err(resolve::refusal::NOT_ADDRESSED);
+                        }
+                        let Some(&rdna::translate::ResSpec::Buffer { format, dst_sel }) = io.addressing.specs.get(g.res) else { return Err(refusal::STORE_BINDINGS_DIFFER) };
+                        let info = (io.res_info + tr::RES_INFO_DWORDS as usize * g.res) as u32;
+                        let entry = (io.addressing.addr_info + (tr::ADDR_HEADER_DWORDS + tr::ADDR_INFO_DWORDS * g.res as u32) as usize) as u32;
+                        Job::buffer(g.words.clone(), info, entry, (format, dst_sel), io.addressing.formatted.get(g.res).copied().unwrap_or(false))
+                    }
+                    resolve::Kind::Image | resolve::Kind::Sampler => {
+                        let expect = program.bindless_slots.iter().find(|(s, r, _)| *s == stage && *r as usize == g.res).map(|b| b.2).ok_or(refusal::STORE_BINDINGS_DIFFER)?;
+                        match (g.kind, g.written) {
+                            (resolve::Kind::Image, true) => Job::storage_image(g.words.clone(), out, expect),
+                            (resolve::Kind::Image, false) => Job::image(g.words.clone(), out, expect),
+                            _ => Job::sampler(g.words.clone(), out, expect),
+                        }
+                    }
+                    resolve::Kind::Load | resolve::Kind::Args => return Err(resolve::refusal::NOT_ADDRESSED),
+                });
+            }
             if let Some((binding, uniform)) = sgpr_item {
+                // The stored translation declared a uniform block only where the block with its bind block fit one.
+                if program.bindless && uniform && data.len() as u32 > tr::SGPR_UBO_MAX_DWORDS {
+                    return Err(refusal::BINDLESS_SGPR_FORM);
+                }
                 let align = if uniform { self.dev.min_uniform_alignment() } else { self.dev.min_storage_alignment() };
-                let up = self.dev.upload(&data, align)?;
-                let range = if uniform { up.len.next_multiple_of(16) } else { up.len };
-                writes.push(DescWrite::Buffer { binding, uniform, buffer: up.buffer, offset: up.offset, range });
+                let up = if io.gpu_loads.is_empty() && stage_jobs.is_empty() {
+                    self.dev.upload(&data, align)?
+                } else {
+                    if uniform {
+                        data.resize(data.len().next_multiple_of(4), 0);
+                    }
+                    let up = self.dev.upload_resolved(cb, &data, align)?;
+                    jobs.extend(io.gpu_loads.iter().cloned().chain(stage_jobs.drain(..)).map(|mut j| {
+                        j.block = (up.buffer, up.offset);
+                        j
+                    }));
+                    up
+                };
+                if program.bindless {
+                    sgpr_addrs[si] = self.dev.address_of(up.buffer)? + up.offset;
+                } else {
+                    let range = if uniform { up.len.next_multiple_of(16) } else { up.len };
+                    writes.push(DescWrite::Buffer { binding, uniform, buffer: up.buffer, offset: up.offset, range });
+                }
             }
             sgpr_pc_used |= io.sgpr_pc.is_some();
             writes.extend(stage_writes);
         }
-        // A program with more descriptors than a push set holds (an image table is 64) has an ordinary set layout: its set is
-        // allocated for the draw, written and bound; the sets of a frame are all freed when the next frame starts.
-        if program.push {
-            self.dev.push_descriptors(cb, program.pipeline_layout, &writes);
-        } else {
-            self.dev.bind_set(cb, program.pipeline_layout, program.set_layout, &writes)?;
+        // The records of an indirect draw: copied into the engine's ring, where the draw reads them (below).
+        let mut indirect_at: Option<(vk::Buffer, u64, u64)> = None;
+        if let Issue::Indirect { indexed, args, count, stride, index, start_loc, count_word } = issue {
+            let slotted = indirect_slot(pair, *start_loc)?;
+            let record = record_bytes(*indexed);
+            // The ring holds, 16 bytes apart: the count word, then the records packed `record` apart (the stride Vulkan is
+            // given is the record's own, so the game's stride is only the source's).
+            let (buffer, offset, addr) = self.dev.args_alloc(16 + u64::from(*count) * record)?;
+            let src = |p: &Place| {
+                let a = self.dev.buffer_address(p.buf.buffer);
+                if a == 0 { Err(refusal::INDIRECT_ARGS_UNMAPPED) } else { Ok(a + p.buf.offset) }
+            };
+            let index_elems = match index {
+                Some((ty, p)) => (p.range.len / if *ty == vk::IndexType::UINT32 { 4 } else { 2 }).min(u64::from(u32::MAX)) as u32,
+                None => 0,
+            };
+            let a = resolve::ArgsJob {
+                src: src(args)?,
+                guest: args.range.base,
+                form: if *indexed { rdna::kernels::ARGS_FORM_INDEXED } else { rdna::kernels::ARGS_FORM_DRAW },
+                count: *count,
+                // The record's vertex word reaches no shader (the packet's location for it is 0); its first instance word only
+                // where the vertex stage has a slot for it.
+                flags: rdna::kernels::ARGS_ZERO_VERTEX | if slotted { 0 } else { rdna::kernels::ARGS_ZERO_INSTANCE } | if count_word.is_some() { rdna::kernels::ARGS_COUNT_WORD } else { 0 },
+                src_stride: *stride,
+                dst_stride: record as u32,
+                index_elems,
+                count_src: match count_word {
+                    Some(p) => src(p)?,
+                    None => 0,
+                },
+                count_dst: addr,
+                limits: [0; 3],
+                local: [1; 3],
+            };
+            jobs.push(Job::args(a, (buffer, offset + 16)));
+            indirect_at = Some((buffer, offset, 16));
         }
-        if sgpr_pc_used {
-            // Each stage's data block starts at its binding's offset: the dword offset the shader adds is 0.
-            self.dev.push_sgpr_bases(cb, program.pipeline_layout, [0, 0]);
+        if job_count != 0 {
+            if jobs.len() != job_count {
+                return Err(refusal::STORE_BINDINGS_DIFFER);
+            }
+            let runs = cx.io.arena.device_runs().ok_or(resolve::refusal::NO_RING)?;
+            // A load of known data must be at a mapped, aligned address (its first chain is the data itself); the other jobs follow
+            // chains the kernel checks on the device.
+            for job in jobs.iter().filter(|j| j.kind == resolve::Kind::Load && matches!(&j.words[0], resolve::Src::Chain(c) if c.ops.is_empty())) {
+                let base = job.first_addr();
+                let (address, _) = resolve::find_run(&runs.runs, base, 4 * u64::from(job.out2)).ok_or(resolve::refusal::LOAD_ADDRESS_UNPROVEN)?;
+                if base % 4 != 0 || address == 0 || address % 4 != 0 {
+                    return Err(resolve::refusal::LOAD_ADDRESS_UNPROVEN);
+                }
+            }
+            let uses = cx.unrun.is_replay();
+            let stamp = resolve::Stamp { recording: cx.io.rec.recording(), start: epoch0, now: cx.io.rec.write_epoch() };
+            // A dispatch cannot be recorded inside a rendering instance (Vulkan, vkCmdDispatch): if this resolve cannot join the
+            // open batch (a key or layout changed while the draw was prepared, say) the instance pauses and goes on after it.
+            if !self.dev.resolve_joins(cb, stamp, jobs.len(), cx.ring, &runs, uses) {
+                self.pause_group();
+            }
+            self.dev.resolve_loads(cb, &jobs, stamp, at, cx.ring, &runs, uses)?;
+            cx.io.rec.read_unbounded();
+            if uses {
+                resolve::note_proofs(cx, at, &jobs);
+            }
+            if self.group.as_ref().is_some_and(|g| !g.rendering) {
+                self.open_group()?;
+            }
+        }
+        // State, shaders, descriptors, the draw.
+        let old = self.last.as_ref().filter(|(lcb, _)| *lcb == cb).map(|(_, s)| s);
+        self.dev.set_state(cb, old, &state);
+        self.last = Some((cb, state));
+        self.dev.bind_shaders(cb, program.vertex, program.pixel);
+        if program.bindless {
+            if self.bindless_in != Some(cb) {
+                self.dev.bind_bindless_set(cb, program.pipeline_layout);
+                self.bindless_in = Some(cb);
+            }
+            // The fixed layout has no set of the program's own (no push descriptor, no set to allocate): every stage reads its data
+            // by the address in the push constants, so the draw makes no descriptor call. Each stage's data block starts at its
+            // address: the dword offset the shader adds is 0.
+            if !writes.is_empty() {
+                return Err(refusal::BINDING_MISMATCH);
+            }
+            self.dev.push_bindless_constants(cb, program.pipeline_layout, [0, 0], at.seq as u32, at.queue, cx.ring, sgpr_addrs);
+        } else {
+            // A plain program with more descriptors than a push set holds (an image table is no part of this form) has an
+            // ordinary set layout: its set is allocated for the draw, written and bound.
+            if program.push {
+                self.dev.push_descriptors(cb, program.pipeline_layout, &writes);
+            } else {
+                self.dev.bind_set(cb, program.pipeline_layout, program.set_layout, 0, &writes)?;
+            }
+            if sgpr_pc_used {
+                // Each stage's data block starts at its binding's offset: the dword offset the shader adds is 0.
+                self.dev.push_sgpr_bases(cb, program.pipeline_layout, [0, 0]);
+            }
         }
         // The index buffer, bound again only when it changes inside the instance.
         let index = match issue {
@@ -2684,9 +3200,23 @@ impl DrawLane {
             Issue::Indexed { count, .. } if first != 0 => self.dev.draw_indexed_first(cb, *count, c.num_instances, first),
             Issue::Auto(vertices) => self.dev.draw(cb, *vertices, c.num_instances),
             Issue::Indexed { count, .. } => self.dev.draw_indexed(cb, *count, c.num_instances),
-            Issue::Indirect { indexed: true, args, count, stride, .. } => self.dev.draw_indexed_indirect(cb, args.buf.buffer, args.buf.offset, *count, *stride),
-            Issue::Indirect { indexed: false, args, count, stride, .. } => self.dev.draw_indirect(cb, args.buf.buffer, args.buf.offset, *count, *stride),
+            // Vulkan: vkCmdDraw(Indexed)Indirect(Count) from the engine's ring (the args job's copy), the records `record` bytes apart;
+            // with a count word, the job wrote min(word, count) there and `count` is the most the draw may run.
+            Issue::Indirect { indexed, count, count_word, .. } => {
+                let (buffer, offset, _) = indirect_at.expect("the args job was made above");
+                let record = record_bytes(*indexed) as u32;
+                match (indexed, count_word) {
+                    (true, None) => self.dev.draw_indexed_indirect(cb, buffer, offset + 16, *count, record),
+                    (false, None) => self.dev.draw_indirect(cb, buffer, offset + 16, *count, record),
+                    (true, Some(_)) => self.dev.draw_indexed_indirect_count(cb, buffer, offset + 16, buffer, offset, *count, record),
+                    (false, Some(_)) => self.dev.draw_indirect_count(cb, buffer, offset + 16, buffer, offset, *count, record),
+                }
+            }
         }
+        // A store through a descriptor the device decoded: the draw may have written any byte of the arena. The next use of anything
+        // waits for it (one global barrier, `Recorder::write_unbounded`), so the instance ends here; the CPU view of the arena is
+        // stale everywhere (`--run-all`: an unknown writer, as before).
+        let ranged = [Some(&pair.vertex), pair.pixel.as_ref()].into_iter().flatten().any(|io| io.gpu_res.iter().any(|g| g.written && !g.table));
         // The draw is recorded: only now do its targets count as written (a draw refused above wrote nothing).
         let group = self.group.as_ref().expect("a group is open");
         for (i, color) in group.colors.iter().enumerate() {
@@ -2708,6 +3238,11 @@ impl DrawLane {
                     }
                 }
             }
+        }
+        if ranged {
+            cx.io.rec.write_unbounded(!cx.unrun.run_all());
+            cx.unrun.device_ranged(super::compute::refusal::DESC_GPU_WRITTEN_STORE);
+            self.end_group();
         }
         // Only `refuse_old_reads` reads what this notes: a replay's.
         if cx.unrun.is_replay() {
@@ -2808,7 +3343,7 @@ impl DrawLane {
     #[allow(clippy::too_many_arguments)]
     fn begin_group(
         &mut self, cx: &mut Ctx<'_>, regs: &Regs, tgt: &Targets, facts: &DsFacts, needs: &[UseKey], uses: &[(UseKey, BufRef, Use)], cb: vk::CommandBuffer,
-        pair: &StagePair, v_items: &[Item], p_items: &[Item],
+        pair: &StagePair, v_items: &[Item], p_items: &[Item], open: bool,
     ) -> Result<(), &'static str> {
         let mut colors: Vec<Option<Surface>> = Vec::new();
         for slot in 0..tgt.color_count() {
@@ -2822,7 +3357,7 @@ impl DrawLane {
             None => None,
         };
         let mut grown = cx.images.grown();
-        let mut g = Group { cb, targets: *tgt, colors, depth, textures: Vec::new(), depth_read: Vec::new(), storage: Vec::new(), samplers: Vec::new(), buffers: Vec::new(), declared: Vec::new(), index: None, locations: None };
+        let mut g = Group { cb, rendering: false, targets: *tgt, colors, depth, textures: Vec::new(), depth_read: Vec::new(), storage: Vec::new(), samplers: Vec::new(), buffers: Vec::new(), declared: Vec::new(), table_failed: Vec::new(), index: None, locations: None };
         // The images a stage stores to first: they are made for writing, and may be no target and no sampled texture.
         for (io, items) in [(Some(&pair.vertex), v_items), (pair.pixel.as_ref(), p_items)] {
             let Some(io) = io else { continue };
@@ -2844,7 +3379,7 @@ impl DrawLane {
             let Some(io) = io else { continue };
             for item in items {
                 match *item {
-                    Item::Buffer { res, .. } => {
+                    Item::Buffer { res, .. } | Item::Address { res } => {
                         let (r, ..) = io.buffer(res)?;
                         if g.buffers.iter().any(|(k, _)| *k == (r.base, r.len)) {
                             continue;
@@ -2856,14 +3391,6 @@ impl DrawLane {
                         let t = io.texture(res)?;
                         bind_texture(cx, &mut g, &mut grown, facts, pair, v_items, p_items, t, ImageUses::default())?;
                     }
-                    Item::ImageTable { res, .. } => {
-                        // Every entry of the array, each as a plain texture of the draw, with what the table's own
-                        // instructions do with an entry added to what the stages do with the same T#.
-                        let uses = io.image_uses_of(res);
-                        for t in io.table(res)? {
-                            bind_texture(cx, &mut g, &mut grown, facts, pair, v_items, p_items, t, uses)?;
-                        }
-                    }
                     Item::Sampler { res, .. } | Item::CompareSampler { res, .. } => {
                         let compare = matches!(*item, Item::CompareSampler { .. });
                         let s = (io.sampler(res)?, io.uses_of(res));
@@ -2872,6 +3399,22 @@ impl DrawLane {
                         }
                         let smp = cx.images.sampler_compare(&s.0, compare, s.1)?;
                         g.samplers.push(((s, compare), smp));
+                    }
+                    Item::ImageTable { res, .. } => {
+                        // An entry that cannot be bound is the null slot with its reason (`table_failed`), not a refusal of the draw.
+                        for t in io.table(res)?.iter().flatten().map(|t| t.raw) {
+                            if g.textures.iter().any(|(k, _)| *k == t) || g.table_failed.iter().any(|(k, _)| *k == t) {
+                                continue;
+                            }
+                            let resolved = cx.images.texture_used(&mut cx.io, &t, false, io.image_uses_of(res)).and_then(|s| {
+                                let aliased = g.colors.iter().flatten().chain(g.depth.iter()).chain(g.storage.iter().map(|(_, w)| w)).any(|a| a.image == s.image);
+                                if aliased { Err(refusal::TEXTURE_IS_TARGET) } else { Ok(s) }
+                            });
+                            match resolved {
+                                Ok(s) => g.textures.push((t, s)),
+                                Err(name) => g.table_failed.push((t, name)),
+                            }
+                        }
                     }
                     Item::Sgpr { .. } | Item::StorageImage { .. } => {}
                     #[cfg(feature = "loop-watchdog")]
@@ -2953,6 +3496,16 @@ impl DrawLane {
         if let Some(d) = &g.depth {
             cx.io.rec.image_use(d.image, d.image_aspect, Use::Depth { write: facts.z_write || facts.s_write });
         }
+        self.group = Some(g);
+        if open {
+            self.open_group()?;
+        }
+        Ok(())
+    }
+
+    fn open_group(&mut self) -> Result<(), &'static str> {
+        let g = self.group.as_mut().expect("a group is prepared");
+        let tgt = &g.targets;
         let views = PassViews {
             area: tgt.area().ok_or(targets::refusal::NO_TARGET)?,
             colors: g.colors.iter().map(|s| s.map(|s| s.view)).collect(),
@@ -2962,32 +3515,29 @@ impl DrawLane {
             },
             depth_read_only: !g.depth_read.is_empty(),
         };
-        self.dev.begin_rendering(cb, &views);
-        self.group = Some(g);
+        self.dev.begin_rendering(g.cb, &views);
+        g.rendering = true;
         Ok(())
     }
-}
-
-/// The class of a bound T# for a class-agnostic image: its format's number class (`compute::num_class`), as the info block
-/// word the shader's switch reads (0 float, 1 sint, 2 uint). Per draw: one dword written per class-agnostic image.
-fn put_image_class(io: &StageIo, res: usize, raw: &[u32; 8], data: &mut [u32]) -> Result<(), &'static str> {
-    if io.class_agnostic.binary_search(&res).is_ok() {
-        let at = io.res_info + tr::RES_INFO_DWORDS as usize * res + tr::IMAGE_CLASS_INFO as usize;
-        *data.get_mut(at).ok_or(refusal::BINDING_MISMATCH)? = super::compute::num_class(Tsharp::decode(raw).format).code();
-    }
-    Ok(())
 }
 
 /// The most a stand-in extent covers: what a storage buffer binding may hold at least (Vulkan `maxStorageBufferRange` is
 /// at least 2^27).
 const STAND_IN_EXTENT_MAX: u64 = 1 << 27;
 
-/// `--run-all` stand-in `global_extent_to_run_end`: a buffer whose extent the code does not bound (`Resolved::Global` with no
-/// extent) is bound from its base to the end of the arena run that holds it (at most `STAND_IN_EXTENT_MAX`), where the strict
-/// path refuses `buffer_unbounded:global_extent_unknown`. The draw is tainted by the stand-in and the refusal's name.
-fn global_extent_stand_in(pair: &mut StagePair, cx: &mut Ctx<'_>) {
+/// A buffer whose extent the code does not bound (`Resolved::Global` with no extent) is bound from its base to the end of the arena
+/// run that holds it (at most `STAND_IN_EXTENT_MAX`). A stage translated to read and write by address with the refusal ring
+/// (`StageIo::ring_global`) takes that run as its extent in strict and in `--run-all` alike: a lane past the run appends
+/// `global_out_of_extent` to the ring, so the bound is a fact the device checks and not a guess. Any other stage keeps the
+/// strict path's `buffer_unbounded:global_extent_unknown`, and in `--run-all` the stand-in `global_extent_to_run_end` taints
+/// the draw by it.
+fn global_extent_stand_in(pair: &mut StagePair, cx: &mut Ctx<'_>, run_all: bool) {
     let mut found: Vec<u64> = Vec::new();
     for io in std::iter::once(&mut pair.vertex).chain(pair.pixel.as_mut()) {
+        let by_address = io.ring_global && cx.ring != 0;
+        if !run_all && !by_address {
+            continue;
+        }
         for r in io.resources.iter_mut() {
             let Resolved::Global(base, extent @ None) = r else { continue };
             // The longest range from the base the arena places in one buffer (a range grows by dwords; the run is contiguous).
@@ -3002,7 +3552,9 @@ fn global_extent_stand_in(pair: &mut StagePair, cx: &mut Ctx<'_>) {
             }
             if lo > 0 {
                 *extent = Some(lo * 4);
-                found.push(*base);
+                if !by_address {
+                    found.push(*base);
+                }
             }
         }
     }
@@ -3010,6 +3562,16 @@ fn global_extent_stand_in(pair: &mut StagePair, cx: &mut Ctx<'_>) {
         cx.unrun.taint_note("stand_in:global_extent_to_run_end", base, &[]);
         cx.unrun.taint_note(refusal::BUFFER_UNBOUNDED_GLOBAL, base, &[]);
     }
+}
+
+/// The class of a bound T# for a class-agnostic image: its format's number class (`compute::num_class`), as the info block
+/// word the shader's switch reads (0 float, 1 sint, 2 uint). Per draw: one dword written per class-agnostic image.
+fn put_image_class(io: &StageIo, res: usize, raw: &[u32; 8], data: &mut [u32]) -> Result<(), &'static str> {
+    if io.class_agnostic.binary_search(&res).is_ok() {
+        let at = io.res_info + tr::RES_INFO_DWORDS as usize * res + tr::IMAGE_CLASS_INFO as usize;
+        *data.get_mut(at).ok_or(refusal::BINDING_MISMATCH)? = super::compute::num_class(Tsharp::decode(raw).format).code();
+    }
+    Ok(())
 }
 
 /// Places a buffer resource for the descriptor: the arena offset aligned down to the device's storage alignment,
@@ -3036,19 +3598,13 @@ fn place_buffer(
 
 impl DrawConsumer for DrawLane {
     fn draw(&mut self, at: &At, c: &CommandCtx<'_>, cx: &mut Ctx<'_>) -> Verdict {
-        // A command asked for ranges is called again: what it asked and took stays with it.
-        if self.asking != Some(*at) {
-            self.asking = Some(*at);
-            self.asked.clear();
-            self.stood.clear();
-            self.wants.clear();
-        }
+        self.stood.clear();
         let mut prepared = None;
         cx.unrun.taint_begin();
         match self.run(at, c, cx, &mut prepared) {
             Ok(d) => {
                 // (`--run-all`: it ran; with a reason found it is tainted.)
-                cx.unrun.taint_finish(at.seq);
+                cx.unrun.taint_finish(at.cmd());
                 // Drawn, with holes for what was not proven (GPU-written argument words).
                 for name in d.notes {
                     let mut h = Hole::new(name, c.at);
@@ -3059,12 +3615,11 @@ impl DrawConsumer for DrawLane {
                 Verdict::Done
             }
             Err(s) => {
+                if self.group.as_ref().is_some_and(|g| !g.rendering) {
+                    self.end_group();
+                }
                 // What was found for it as tainted is dropped: it does not run (the survey names its reasons).
                 cx.unrun.taint_discard();
-                // Asking names no hole for this call: the walk calls again once the range is in the CPU view.
-                if s.name == refusal::READ_BACK_ASKED {
-                    return Verdict::Skip(s.name);
-                }
                 // The stages the refusal's notes and the replay report need (prepared here once, as the notes did).
                 let fresh;
                 // (The stages' own refusal, when they did not prepare: a reason of its own for the report.)
@@ -3075,7 +3630,7 @@ impl DrawConsumer for DrawLane {
                         prepare_err = Some(s.name);
                         None
                     }
-                    None => match self.stages.prepare(c.regs, &StageMem { arena: cx.io.arena, images: &*cx.images, sub: cx.io.arena.submission(at.queue, at.submit) }) {
+                    None => match self.stages.prepare(c.regs, &StageMem { arena: cx.io.arena, images: &*cx.images, sub: cx.io.arena.submission(at.queue, at.submit), shaders: Some(cx.shaders) }) {
                         Ok(p) => {
                             fresh = p;
                             Some(&fresh)
@@ -3112,21 +3667,18 @@ impl DrawConsumer for DrawLane {
         }
     }
 
-    fn take_wants(&mut self) -> Vec<GuestRange> {
-        std::mem::take(&mut self.wants)
-    }
-
     fn close(&mut self, _cx: &mut Ctx<'_>) {
         self.end_group();
         // Command buffer state is undefined when recording begins again (Vulkan spec, vkBeginCommandBuffer), and the
         // recorder begins the same handle after each submit: the emitted state of before the close proves nothing.
         self.last = None;
+        self.bindless_in = None;
     }
 
     fn begin_frame(&mut self) {
         self.end_group();
         self.last = None;
-        self.read_back = Default::default();
+        self.bindless_in = None;
         self.named.clear();
         self.wrote.clear();
         self.dev.begin_frame();

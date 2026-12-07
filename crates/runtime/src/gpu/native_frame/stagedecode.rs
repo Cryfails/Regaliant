@@ -10,10 +10,11 @@
 
 use super::compute::{self, AgcRegistry, GuestRange, Lookup, ProgramRegistry, content_hash, program_extent, refusal as cs_refusal};
 use super::draw::{CodeStore, Instance, StageIo, StageMem, StagePair, Stages, code_changed, instance_of_header, refusal};
-use super::guest::{Guest, Why};
+use super::guest::{Addr, Guest, Val, Why};
 use super::issue::seam::{Arena, BufRef, Unrun};
 use super::issue::taint::{StandIn, stand_in_of_lax};
 use super::regs::Regs;
+use super::resolve::{Chain, GpuRes, Job, Kind, Src};
 use super::targets;
 use crate::gpu::desc::{Resolved, Tsharp, Vsharp};
 use crate::gpu::native_pass::direct::store::fromsave::{self, PushFits, Stage, StageView};
@@ -122,6 +123,49 @@ fn closed_prefix(insts: &[rdna::Inst]) -> bool {
         let lands = i.branch_target().is_none_or(|t| t < end && insts.iter().any(|j| j.pc == t));
         !indirect && lands
     })
+}
+
+/// The one spec every draw of a program has (no variants): what a stage's `ResSpec`s say comes from its instructions and the
+/// engine, never from the words of a descriptor a draw binds.
+///
+/// * Buffers and globals are read by device address (`Spec::addresses`): the fixed layout has no storage buffer descriptor.
+/// * A buffer the program reads or writes by format takes its format and swizzle from its V# at run time (`FORMAT_RT`).
+///   A format with no run-time form (`translate::rt_format_entry`) is the named refusal `buffer_format_no_run_time_form`.
+/// * An image whose T# a shader of the frame wrote has the dimension its MIMG instructions name (RDNA 2 ISA, MIMG DIM) and the
+///   class its use gives (`one_form_images`: unfiltered `NumClass::Any`, a filtered sample or a comparison float). A dimension
+///   that is not one, or a table whose class no T# the CPU read gives, is a named refusal.
+fn native_specs(planned: &Planned, facts: &Facts, spec: &mut Spec) -> Result<(), &'static str> {
+    for (i, r) in spec.resources.iter_mut().enumerate() {
+        if let ResSpec::Buffer { format, dst_sel } = r {
+            if planned.formats & (1 << i.min(63)) != 0 {
+                if let Some(Resolved::Buffer(v)) = facts.resources.get(i) {
+                    if !facts.gpu.iter().any(|g| g.res == i) && translate::rt_format_entry(v.format as u16) == 0 {
+                        return Err("buffer_format_no_run_time_form");
+                    }
+                }
+                (*format, *dst_sel) = (translate::FORMAT_RT, 0);
+            }
+        }
+    }
+    for g in &facts.gpu {
+        match g.kind {
+            Kind::Image if g.table => return Err("desc_gpu_table_class_unproven"),
+            Kind::Image => {
+                let f = planned.images.iter().find(|(i, _)| *i == g.res).map(|(_, f)| f).ok_or("image_dim_unknown")?;
+                let [d] = f.dims.iter().copied().collect::<Vec<_>>()[..] else { return Err(if f.dims.is_empty() { "image_dim_unknown" } else { "image_dim_not_single" }) };
+                spec.resources[g.res] = ResSpec::Image { dim: translate::dims_of_mimg(d)[0], class: if f.class_agnostic() { NumClass::Any } else { NumClass::Float }, depth: false };
+            }
+            Kind::Buffer if planned.formats & (1 << g.res.min(63)) != 0 => spec.resources[g.res] = ResSpec::Buffer { format: translate::FORMAT_RT, dst_sel: 0 },
+            _ => {}
+        }
+    }
+    spec.addresses = addressable(&planned.plan);
+    Ok(())
+}
+
+/// Whether a stage has a buffer or a global base: the resources the dyn_buffers form reads by device address.
+fn addressable(plan: &Plan) -> bool {
+    plan.resources.iter().any(|r| matches!(r.kind, ResKind::Buffer | ResKind::Global))
 }
 
 /// The binding number the pixel stage's bindings start at (the translator's contract: the stages share one set).
@@ -289,6 +333,14 @@ fn refused(w: Why) -> Refuse {
     }
 }
 
+/// A stage prepared as far as its spec: everything but the translation.
+struct Pre {
+    code: Arc<Code>,
+    planned: Arc<Planned>,
+    spec: Spec,
+    facts: Arc<Facts>,
+}
+
 /// One prepared stage.
 pub struct NativeStage {
     pub code: Arc<Code>,
@@ -296,6 +348,9 @@ pub struct NativeStage {
     pub resources: Vec<Resolved>,
     pub reads: Vec<(u64, u64)>,
     pub sgpr_data: Vec<u32>,
+    loads: Vec<Job>,
+    /// The resources whose descriptor words a shader of the frame wrote (the device resolves them before the draw).
+    gpu: Vec<GpuRes>,
 }
 
 impl StageView for NativeStage {
@@ -349,14 +404,17 @@ impl StageView for KeyStage {
 
 impl NativeStage {
     pub fn io(&self) -> StageIo {
-        StageIo::build(&self.code.insts, &self.tr, self.code.hash, self.resources.clone(), self.reads.clone(), self.sgpr_data.clone())
+        let mut io = StageIo::build(&self.code.insts, &self.tr, self.code.hash, self.resources.clone(), self.reads.clone(), self.sgpr_data.clone());
+        io.gpu_loads.clone_from(&self.loads);
+        io.gpu_res.clone_from(&self.gpu);
+        io
     }
 }
 
 /// Whether the descriptors of these stages fit a push layout: the engine's switch and the device's limit
 /// (`maxPushDescriptors`, VkPhysicalDevicePushDescriptorPropertiesKHR).
 pub fn push_fits(outs: &[&Output]) -> bool {
-    OPTIONS.push_descriptors && outs.iter().map(|o| layout::descriptor_total(o)).sum::<u32>() <= DeviceFacts::of_device().max_push
+    OPTIONS.push_descriptors && outs.iter().map(|o| layout::descriptor_total(o, false)).sum::<u32>() <= DeviceFacts::of_device().max_push
 }
 
 /// The image resources (a bit each) that depth-comparison sampling instructions use: only for them does the
@@ -401,15 +459,11 @@ fn translated(insts: &[rdna::Inst], out: Output, plan: &Arc<Plan>, plan_key: u64
 struct Tried<'a> {
     inner: &'a dyn Arena,
     ranges: RefCell<Vec<(u64, u64)>>,
-    /// `--run-all` (stand-in `desc_words_saved_bytes`): a range device work wrote reads as the CPU view holds it.
-    saved: bool,
-    /// The reads that took it (address, length).
-    stood: RefCell<Vec<(u64, u64)>>,
 }
 
 impl<'a> Tried<'a> {
-    fn new(inner: &'a dyn Arena, saved: bool) -> Tried<'a> {
-        Tried { inner, ranges: RefCell::new(Vec::new()), saved, stood: RefCell::new(Vec::new()) }
+    fn new(inner: &'a dyn Arena) -> Tried<'a> {
+        Tried { inner, ranges: RefCell::new(Vec::new()) }
     }
 
     fn note(&self, r: GuestRange) {
@@ -428,19 +482,25 @@ impl Arena for Tried<'_> {
     }
     fn read(&self, r: GuestRange, out: &mut [u8]) -> Result<(), &'static str> {
         self.note(r);
-        if self.saved {
-            if self.inner.gpu_written(r) && self.inner.locate(r).is_ok() {
-                self.stood.borrow_mut().push((r.base, r.len));
-            }
-            return self.inner.read_stand_in(r, out);
-        }
         self.inner.read(r, out)
     }
     fn gpu_written(&self, r: GuestRange) -> bool {
-        self.inner.gpu_written(r)
+        let written = self.inner.gpu_written(r);
+        if written {
+            self.note(r);
+        }
+        written
     }
     fn gpu_written_pieces(&self, r: GuestRange) -> Vec<(u64, u64)> {
         self.inner.gpu_written_pieces(r)
+    }
+    fn forward_source(&self, addr: u64) -> Option<u64> {
+        self.note(GuestRange { base: addr, len: 4 });
+        self.inner.forward_source(addr)
+    }
+    fn forwarded(&self, r: GuestRange) -> bool {
+        self.note(r);
+        self.inner.forwarded(r)
     }
     fn save_hole(&self, r: GuestRange) -> Option<&str> {
         self.inner.save_hole(r)
@@ -481,10 +541,19 @@ struct ProgramRead {
 struct Facts {
     spec_resources: Vec<ResSpec>,
     resources: Vec<Resolved>,
-    sgpr: Result<Vec<u32>, Refuse>,
+    /// The resources a shader of the frame wrote the descriptors of: their entries of `spec_resources` and `resources` are
+    /// placeholders (a sampler's spec is known, an image's comes from the stored pair, `stages`).
+    gpu: Vec<GpuRes>,
+    sgpr: Result<SgprBlock, Refuse>,
     reads: Vec<(u64, u64)>,
     /// `--run-all`: the stand-ins the reads took (none otherwise).
     stood: Vec<StandIn>,
+}
+
+#[derive(Clone)]
+struct SgprBlock {
+    words: Vec<u32>,
+    loads: Vec<Job>,
 }
 
 /// Everything the arena-reading part of a stage's decode is a function of: the program (by content hash, with the plan's
@@ -499,8 +568,6 @@ struct MemoKey {
     user: [u32; 32],
     /// The submission the draw is in: a page the CPU rewrote reads as that submission's version (a replay; None live).
     sub: Option<u32>,
-    /// `--run-all`: the decode is the one made with the stand-in that reads device-written ranges as the CPU view holds them.
-    saved: bool,
 }
 
 /// The answer for a key, with the arena stamp it was made at and every range it tried. It stands while no page of
@@ -651,9 +718,6 @@ pub struct NativeStages {
     /// `reads` lists, `Guest::lax`); the scratch is where the guest notes them.
     run_all: bool,
     lax_scratch: RefCell<Vec<(u64, &'static str)>>,
-    /// `--run-all`: the asks to read device results back are used up: a stage's words in device-written ranges read as the CPU
-    /// view holds them (stand-in `desc_words_saved_bytes`), set by the draw lane for one retry.
-    saved_bytes: bool,
     /// The guest address of the word the last refusal is about, when it is a range device work wrote (`Refuse::addr`).
     last_addr: Option<u64>,
     /// The stand-ins the stages of the last `prepare` took (`--run-all`).
@@ -708,6 +772,7 @@ pub(crate) fn common_spec_of(device: &DeviceFacts, stage: StageKind) -> Spec {
         marks_untouched: device.marks_untouched,
         touch_test: device.touch_test,
         pkrtz_rtz: o.pkrtz_rtz,
+        bindless: false,
         mark_twice: false,
         touch_twice: false,
         part_twice: false,
@@ -721,6 +786,7 @@ pub(crate) fn common_spec_of(device: &DeviceFacts, stage: StageKind) -> Spec {
         outlier: None,
         clip_planes: false,
         out_semantics: Vec::new(),
+        lane_identity: false,
     }
 }
 
@@ -806,8 +872,10 @@ pub(crate) fn one_form_mrt(mrt: &mut [MrtSpec; 8], code: &[rdna::Inst]) {
 /// resource, and `type` 9 (2d) is among the 128-bit resources ("1D-tex, 2d-tex, 2d-msaa"). No text of the ISA says what an image
 /// instruction of DIM 2D-array does with a T# of type 2D (whether the slice is clamped to the view's layers, or what a 128-bit
 /// resource holds as its layers); Mesa's resource builder (`si_state.c`, `si_make_texture_descriptor`) fills `depth` with the last
-/// layer for 2D types too but says nothing of the instruction side. Nothing proves the slice is clamped to the T#'s layer range, so
-/// a 2D-array view of the T#'s layers is not built and the pair stays the named refusal.
+/// layer for 2D types too but says nothing of the instruction side. Nothing proves what the hardware does with a slice other than 0 of a 2D T#, so a 2D T# read with DIM 2D-array
+/// is the one-layer 2D-array view only where the code proves every slice operand is 0 (`translate::array_view_of_2d`,
+/// `analysis::Plan::slice_zero`: a constant move, `dim_agrees`); the other slices (an interpolated attribute, a loaded value)
+/// and every other pair stay the named refusal, counted here.
 static TYPE_DIM: std::sync::Mutex<Vec<(String, u32)>> = std::sync::Mutex::new(Vec::new());
 
 fn note_type_dim(dim: ImageDim, mimg: &std::collections::BTreeSet<u8>) {
@@ -827,6 +895,20 @@ pub fn take_type_dim() -> Vec<String> {
     v.into_iter().map(|(k, n)| format!("{k} n={n}")).collect()
 }
 
+/// Whether the instructions' DIM and the T#'s dimension `dim` agree, making the image's dimension the code's where the code proves
+/// a 2D T# is read as the one-layer array of its layer (`translate::array_view_of_2d`): the shader then declares a 2D array image
+/// and the draw views the T# as a 2D array of layerCount 1 (`ImageUses::array_form`). Any other pair is `image_type_not_dim`.
+fn dim_agrees(dim: &mut ImageDim, f: &translate::MimgFacts) -> bool {
+    if f.dims.iter().any(|&d| translate::dims_of_mimg(d).contains(dim)) {
+        return true;
+    }
+    if translate::array_view_of_2d(*dim, f) {
+        *dim = ImageDim::D2Array;
+        return true;
+    }
+    false
+}
+
 /// A stage's image resources in the one form (the one form): an unfiltered image the class its T# names, a cube a cube array, a
 /// compared image a depth-comparison one, and the other images as they are. An image whose T# TYPE is not the dimension the code
 /// names is `image_type_not_dim` (the MIMG DIM, `translate::dims_of_mimg`). `compared`: the images comparisons sample (a bit each).
@@ -836,7 +918,7 @@ pub(crate) fn one_form_images(resources: &mut [ResSpec], facts: &[(usize, transl
         if f.dims.is_empty() {
             continue;
         }
-        if !f.dims.iter().any(|&d| translate::dims_of_mimg(d).contains(dim)) {
+        if !dim_agrees(dim, f) {
             note_type_dim(*dim, &f.dims);
             return Err("image_type_not_dim");
         }
@@ -873,6 +955,18 @@ pub(crate) fn one_form_recorded_spec(code: &[u32], spec: &mut Spec, vertex: bool
     if vertex {
         spec.clip_planes = true;
     }
+    // The rules `native_specs` gives a draw's stage: a typed buffer takes its format at run time, buffers are read by address.
+    for r in spec.resources.iter_mut() {
+        if let ResSpec::Buffer { format, dst_sel } = r {
+            if *format != 0 && *format != translate::FORMAT_RT && translate::rt_format_entry(u16::from(*format)) == 0 {
+                return Err("buffer_format_no_run_time_form".into());
+            }
+            if *format != 0 {
+                (*format, *dst_sel) = (translate::FORMAT_RT, 0);
+            }
+        }
+    }
+    spec.addresses = addressable(&plan);
     one_form_images(&mut spec.resources, &images, compared).map_err(str::to_string)
 }
 
@@ -911,7 +1005,6 @@ impl NativeStages {
             none: Unrun::default(),
             run_all: false,
             lax_scratch: RefCell::new(Vec::new()),
-            saved_bytes: false,
             last_addr: None,
             stand_now: Vec::new(),
             last_error: None,
@@ -932,7 +1025,7 @@ impl NativeStages {
         }
         let stamp = mem.arena.content_stamp();
         let lookup = self.registry.lookup(addr);
-        let tried = Tried::new(mem.arena, false);
+        let tried = Tried::new(mem.arena);
         let made = self.read_program(&tried, addr, lookup);
         let seen = stamp.map(|s| (s, tried.ranges.take()));
         self.code.insert(addr, ProgramRead { result: made.clone(), lookup, seen });
@@ -1071,8 +1164,8 @@ impl NativeStages {
         common_spec_of(&self.device, stage)
     }
 
-    /// One stage: its program, plan, resources, translation and SGPR data block.
-    fn stage(&mut self, kind: StageKind, regs: &Regs, mem: &StageMem<'_>, addr: u64, base_instance: Option<u16>) -> Result<NativeStage, Refuse> {
+    /// One stage up to its spec: its program, plan, the descriptors the CPU can read and their specs.
+    fn stage_pre(&mut self, kind: StageKind, regs: &Regs, mem: &StageMem<'_>, addr: u64, base_instance: Option<u16>) -> Result<Pre, Refuse> {
         let (mut spec, user_data) = match kind {
             StageKind::Vertex => (self.vertex_spec(regs, base_instance), GS_USER_DATA),
             _ => (self.pixel_spec(regs)?, PS_USER_DATA),
@@ -1080,35 +1173,45 @@ impl NativeStages {
         let user: [u32; 32] = std::array::from_fn(|i| sh(regs, user_data + i as u32));
         let code = self.program(mem, addr)?;
         let planned = self.plan(&code, spec.user_sgprs, spec.user_base)?;
-        let plan = &planned.plan;
         let facts = self.facts(mem, &code, &planned, &user, addr, (spec.user_sgprs, spec.user_base))?;
         self.stand_now.extend(facts.stood.iter().copied());
         spec.resources = facts.spec_resources.clone();
-        let resources = facts.resources.clone();
-        Self::depth_views(mem, &planned, &resources, &mut spec);
+        Self::depth_views(mem, &planned, &facts.resources, &mut spec);
+        native_specs(&planned, &facts, &mut spec).map_err(failed)?;
         match kind {
             StageKind::Vertex => spec.clip_planes = true,
             _ => one_form_mrt(&mut spec.mrt, &code.insts),
         }
         one_form_images(&mut spec.resources, &planned.images, planned.compared).map_err(failed)?;
-        let tr = self.translation(&code, plan, spec)?;
-        let mut sgpr_data = facts.sgpr.clone()?;
-        if tr.spec.clip_planes {
-            sgpr_data.resize(translate::clip_data_dwords(plan, true) as usize, 0);
-        }
-        // A pixel stage's data has the presence word after it (`translate::presence_info_offset`), whatever its inputs are.
-        if tr.spec.stage == StageKind::Fragment {
-            sgpr_data.resize(translate::ps_data_dwords(plan) as usize, 0);
-        }
-        Ok(NativeStage { code, tr, resources, reads: facts.reads.clone(), sgpr_data })
+        Ok(Pre { code, planned, spec, facts })
+    }
+
+    /// The stage's translation and SGPR data block. One form for every draw of the program: its spec does not depend on what a
+    /// draw binds, so no pair of stages is searched for (no variants).
+    fn stage_post(&mut self, pre: Pre) -> Result<NativeStage, Refuse> {
+        let Pre { code, planned, spec, facts } = pre;
+        let tr = self.translation(&code, &planned.plan, spec)?;
+        let SgprBlock { words: sgpr_data, loads } = facts.sgpr.clone()?;
+        Ok(NativeStage { code, tr, resources: facts.resources.clone(), reads: facts.reads.clone(), sgpr_data, loads, gpu: facts.gpu.clone() })
+    }
+
+    /// The draw's two stages (`slot`: a draw whose vertex object names a start-instance slot).
+    fn stages(&mut self, regs: &Regs, mem: &StageMem<'_>, vs_addr: u64, ps_addr: u64, slot: Option<u8>) -> Result<(NativeStage, Option<NativeStage>), Refuse> {
+        let vs = self.stage_pre(StageKind::Vertex, regs, mem, vs_addr, slot.map(u16::from))?;
+        let ps = if ps_addr != 0 { Some(self.stage_pre(StageKind::Fragment, regs, mem, ps_addr, None)?) } else { None };
+        let vs = self.stage_post(vs)?;
+        let ps = match ps {
+            Some(p) => Some(self.stage_post(p)?),
+            None => None,
+        };
+        Ok((vs, ps))
     }
 
     /// The descriptors, the scalar loads and the ranges read for a stage of this program and user data: found by
     /// everything they are a function of ([`MemoKey`]) while no page of the ranges the earlier decode tried changed since
     /// (the arena's own stamps; an arena with none is read every time). The reads go through [`Guest`] as before, logged.
     fn facts(&mut self, mem: &StageMem<'_>, code: &Code, planned: &Planned, user: &[u32; 32], addr: u64, counts: (u16, u16)) -> Result<Arc<Facts>, Refuse> {
-        let saved = self.run_all && self.saved_bytes;
-        let key = MemoKey { code: code.hash, user_sgprs: counts.0, user_base: counts.1, addr, user: *user, sub: mem.sub, saved };
+        let key = MemoKey { code: code.hash, user_sgprs: counts.0, user_base: counts.1, addr, user: *user, sub: mem.sub };
         if let Some(m) = self.memo.get(&key) {
             if mem.arena.unchanged_since(&m.tried, m.stamp) {
                 return m.out.clone();
@@ -1116,21 +1219,21 @@ impl NativeStages {
         }
         // The stamp is taken before the first read: a change after it makes the answer stale, never fresh.
         let stamp = mem.arena.content_stamp();
-        let tried = Tried::new(mem.arena, saved);
+        let tried = Tried::new(mem.arena);
         self.log.borrow_mut().clear();
         self.lax_scratch.borrow_mut().clear();
         let stood_extent: RefCell<Vec<StandIn>> = RefCell::new(Vec::new());
         let out = (|| -> Result<Arc<Facts>, Refuse> {
-            let guest = Guest { arena: &tried, written: &[], stale: &Default::default(), unrun: Some(&self.none), blanket: false, log: Some(&self.log), sub: mem.sub, lax: self.run_all.then_some(&self.lax_scratch), saved: false };
-            let (spec_resources, resources) = self.resolve(&guest, planned, user, addr, &stood_extent)?;
+            let guest = Guest { arena: &tried, stale: &Default::default(), unrun: Some(&self.none), blanket: false, log: Some(&self.log), sub: mem.sub, lax: self.run_all.then_some(&self.lax_scratch) };
+            let (spec_resources, resources, gpu) = self.resolve(&guest, planned, user, addr, &stood_extent)?;
             let sgpr = Self::sgpr_block(&guest, &planned.plan, user, addr);
             let reads = std::mem::take(&mut *self.log.borrow_mut());
-            // `--run-all`: what the reads took in place of a refusal (device-written words read as the CPU view holds them,
-            // words in an arena gap read as zero, an unbounded pointer given an extent).
-            let mut stood: Vec<StandIn> = tried.stood.borrow().iter().map(|&(a, _)| StandIn { addr: a, ..stand_in_of_lax("desc_block_gpu_written").unwrap() }).collect();
+            // `--run-all`: what the reads took in place of a refusal (words in an arena gap read as zero, an unbounded pointer
+            // given an extent).
+            let mut stood: Vec<StandIn> = Vec::new();
             stood.extend(self.lax_scratch.borrow().iter().filter(|(_, k)| *k == "arena_gap").map(|&(a, k)| StandIn { addr: a, ..stand_in_of_lax(k).unwrap() }));
             stood.extend(stood_extent.borrow().iter().copied());
-            Ok(Arc::new(Facts { spec_resources, resources, sgpr, reads, stood }))
+            Ok(Arc::new(Facts { spec_resources, resources, gpu, sgpr, reads, stood }))
         })();
         if let Some(stamp) = stamp {
             self.memo.insert(key, Memo { stamp, tried: tried.ranges.take(), out: out.clone() });
@@ -1156,14 +1259,77 @@ impl NativeStages {
     }
 
     /// The descriptors of the plan's resources, read through the arena, and their specs.
-    fn resolve(&self, guest: &Guest<'_>, planned: &Planned, user: &[u32; 32], addr: u64, stood: &RefCell<Vec<StandIn>>) -> Result<(Vec<ResSpec>, Vec<Resolved>), Refuse> {
+    fn resolve(&self, guest: &Guest<'_>, planned: &Planned, user: &[u32; 32], addr: u64, stood: &RefCell<Vec<StandIn>>) -> Result<(Vec<ResSpec>, Vec<Resolved>, Vec<GpuRes>), Refuse> {
         let plan = &planned.plan;
         let mut resources = Vec::with_capacity(plan.resources.len());
         let mut specs: Vec<ResSpec> = Vec::with_capacity(plan.resources.len());
+        let mut gpu: Vec<GpuRes> = Vec::new();
         for (i, res) in plan.resources.iter().enumerate() {
+            if res.kind == ResKind::ImageTable {
+                // The entries of an image table: 32 bytes each from the table's base, as many as `table_entries` proves (a V#'s
+                // range, or the length the analysis proved for a pointer; None, or more than the `IMAGE_TABLE_LEN` entries the
+                // translation indexes, is refused by name, never cut: an index past the cut would read an entry the shader never
+                // had). A table (or an entry) a shader of the frame wrote is resolved on the device over the same count, and
+                // its spec is the stored pair's, as for an image.
+                match compute::read_table(guest, res, user, addr, true).map_err(refused)? {
+                    compute::TableRead::Cpu(entries, _) => {
+                        let first = entries.iter().flatten().next().ok_or(failed("image_table_unusable"))?;
+                        let dim = ImageDim::from_type(first.ty, first.depth).ok_or(failed("image_table_unusable"))?;
+                        specs.push(ResSpec::Image { dim, class: compute::num_class(first.format), depth: false });
+                        resources.push(Resolved::ImageTable(entries));
+                    }
+                    compute::TableRead::Device(entries) => {
+                        specs.push(ResSpec::Sampler);
+                        resources.push(Resolved::ImageTable(Vec::new()));
+                        gpu.push(GpuRes { res: i, kind: Kind::Image, words: entries.into_iter().flatten().collect(), table: true, written: res.written });
+                    }
+                }
+                continue;
+            }
             let mut w = [0u32; 8];
+            let mut words: Vec<Src> = Vec::with_capacity(res.dwords.len().min(8));
+            let mut any_gpu = false;
             for (k, p) in res.dwords.iter().take(8).enumerate() {
-                w[k] = guest.prov(p, user, addr).map_err(refused)?;
+                let v = guest.chain_prov(p, user, addr).map_err(refused)?;
+                match &v {
+                    Val::Known(word) => w[k] = *word,
+                    Val::Gpu(_) => any_gpu = true,
+                }
+                words.push(v.src());
+            }
+            if any_gpu {
+                // A descriptor a shader of the frame wrote is never decoded here: the device resolves it before the draw
+                // (`resolve.rs`), and what the CPU needs of it (its spec) comes from the stored pair (`stages`). A store through
+                // it runs: the device writes where the descriptor says, the CPU cannot bound it, and the draw is booked as a
+                // device-ranged writer (`Recorder::write_unbounded`). A Global pointer has no resolver job (it is no V# or T#).
+                if res.kind == ResKind::Global {
+                    return Err(failed(cs_refusal::DESC_GPU_GLOBAL_POINTER));
+                }
+                if res.written && res.kind == ResKind::ImageTable {
+                    return Err(failed(cs_refusal::DESC_GPU_WRITTEN_TABLE_STORE));
+                }
+                match res.kind {
+                    ResKind::Image => {
+                        specs.push(ResSpec::Sampler);
+                        resources.push(Resolved::Image(Tsharp::decode(&[0; 8])));
+                        gpu.push(GpuRes { res: i, kind: Kind::Image, words, table: false, written: res.written });
+                    }
+                    ResKind::Sampler => {
+                        specs.push(ResSpec::Sampler);
+                        resources.push(Resolved::Sampler([0; 4]));
+                        gpu.push(GpuRes { res: i, kind: Kind::Sampler, words, table: false, written: false });
+                    }
+                    // A buffer a shader wrote the V# of is read by its device address (the dyn_buffers form of the pair): the
+                    // device resolves it before the draw, and its spec is the stored pair's (`stages`).
+                    ResKind::Buffer => {
+                        specs.push(ResSpec::Buffer { format: 0, dst_sel: 0 });
+                        resources.push(Resolved::Buffer(Vsharp::decode(&[0; 4])));
+                        gpu.push(GpuRes { res: i, kind: Kind::Buffer, words, table: false, written: res.written });
+                    }
+                    ResKind::ImageTable => unreachable!("an image table is read above"),
+                    ResKind::Global => unreachable!("refused above"),
+                }
+                continue;
             }
             match res.kind {
                 ResKind::Buffer => {
@@ -1196,43 +1362,10 @@ impl NativeStages {
                     specs.push(ResSpec::Sampler);
                     resources.push(Resolved::Sampler([w[0], w[1], w[2], w[3]]));
                 }
-                ResKind::ImageTable => {
-                    // Entries of 32 bytes (T#s) from the table's base: a V#'s range, or, from a pointer (a T#-sized s_load
-                    // at a run-time offset), as many as the offset register is proven to reach (`Resource::proven_extent`,
-                    // `rdna::tableidx`). A pointer table whose offset is not proven bounded has no length: refused by name.
-                    let (tbase, bytes) = if res.dwords.len() == 2 {
-                        (u64::from(w[0]) | (u64::from(w[1]) << 32), res.proven_extent.map(u64::from))
-                    } else {
-                        let v = Vsharp::decode(&w);
-                        (v.base, v.byte_size())
-                    };
-                    // None, or more than the `IMAGE_TABLE_LEN` entries the translation indexes, is refused by name, never cut
-                    // (an index past the cut would read an entry the shader never had).
-                    let n = compute::table_entries(res.dwords.len() == 2, res.written, bytes).map_err(failed)?;
-                    let mut entries = Vec::with_capacity(n as usize);
-                    let mut first: Option<(ImageDim, u16)> = None;
-                    for k in 0..n {
-                        let a = tbase + 32 * k;
-                        let mut d = [0u32; 8];
-                        for (j, dw) in d.iter_mut().enumerate() {
-                            // Every word error (not proven, a gap, written by the GPU) is a named refusal.
-                            *dw = guest.word(a + 4 * j as u64).map_err(refused)?;
-                        }
-                        let t = Tsharp::decode(&d);
-                        let dim = ImageDim::from_type(t.ty, t.depth);
-                        let usable = t.base != 0 && crate::gpu::images::vk_format(t.format).is_some() && dim.is_some() && first.is_none_or(|(fd, _)| Some(fd) == dim);
-                        if usable && first.is_none() {
-                            first = Some((dim.unwrap(), t.format));
-                        }
-                        entries.push(usable.then_some(t));
-                    }
-                    let (dim, format) = first.ok_or(failed("image_table_unusable"))?;
-                    specs.push(ResSpec::Image { dim, class: compute::num_class(format), depth: false });
-                    resources.push(Resolved::ImageTable(entries));
-                }
+                ResKind::ImageTable => unreachable!("an image table is read above"),
             }
         }
-        Ok((specs, resources))
+        Ok((specs, resources, gpu))
     }
 
     /// The translation of `code` under `spec`, made once per (program, spec): found by the spec's hash, then by full
@@ -1255,21 +1388,52 @@ impl NativeStages {
 
     /// The stage's SGPR data block: the user data, the scalar loads as read, the resource info blocks (their index
     /// range unchecked until the draw places them), the program's address.
-    fn sgpr_block(guest: &Guest<'_>, plan: &Plan, user: &[u32; 32], addr: u64) -> Result<Vec<u32>, Refuse> {
+    fn sgpr_block(guest: &Guest<'_>, plan: &Plan, user: &[u32; 32], addr: u64) -> Result<SgprBlock, Refuse> {
         let mut data = Vec::with_capacity((translate::sgpr_data_dwords(plan) as usize).max(translate::SGPR_DATA_USER as usize));
+        let mut loads = Vec::new();
         data.extend_from_slice(user);
         data.resize(translate::SGPR_DATA_USER as usize, 0);
-        for l in &plan.loads {
-            let start = data.len();
-            data.resize(start + l.dwords as usize, 0);
-            // A load whose pointer chain does not resolve, or a word the arena does not give (not proven, a gap, written
-            // by the GPU), is a named refusal: data the game never wrote is never used as if it did.
-            let base = guest.ptr(&l.ptr, user, addr).map_err(refused)?;
-            for k in 0..l.dwords as usize {
-                data[start + k] = guest.word(base + u64::from(l.offset) + 4 * k as u64).map_err(refused)?;
+        data.resize(translate::sgpr_data_dwords(plan) as usize, 0);
+        for (load, out) in plan.loads.iter().zip(translate::load_offsets(plan)) {
+            let base = match guest.chain_ptr(&load.ptr, user, addr).map_err(refused)? {
+                Addr::Known(base) => base,
+                // The pointer itself is a word a shader wrote: the device follows the chain and copies the data (as a dispatch's
+                // load does). An address it cannot map is the kernel's `desc_gpu_unmapped`, a hole after the fence, with the
+                // data words zero.
+                Addr::Gpu(chain) => {
+                    loads.push(Job::load(Src::Chain(chain), load.offset, out, load.dwords));
+                    continue;
+                }
+            };
+            let base = base.checked_add(u64::from(load.offset)).ok_or(failed(super::resolve::refusal::LOAD_ADDRESS_UNPROVEN))?;
+            let limit = base.checked_add(4 * u64::from(load.dwords)).ok_or(failed(super::resolve::refusal::LOAD_ADDRESS_UNPROVEN))?;
+            let mut at = base;
+            while at < limit {
+                let start = at;
+                let dword = out + ((start - base) / 4) as u32;
+                match guest.word(at) {
+                    Ok(word) => {
+                        data[dword as usize] = word;
+                        at += 4;
+                    }
+                    Err(why) if why.verdict == cs_refusal::DESC_GPU_WRITTEN_LOAD && guest.gpu_written(at, 4) => {
+                        at += 4;
+                        while at < limit && guest.gpu_written(at, 4) {
+                            at += 4;
+                        }
+                        let range = GuestRange { base: start, len: at - start };
+                        // The draw checks this range's device address and skipped writers before issuing the copy.
+                        guest.arena.locate(range).map_err(failed)?;
+                        if let Some(kind) = guest.arena.save_hole(range) {
+                            return Err(failed(not_proven_detail(kind)));
+                        }
+                        guest.note_read(range);
+                        loads.push(Job::load(Src::Chain(Chain { base: start, ops: Vec::new() }), 0, dword, (range.len / 4) as u32));
+                    }
+                    Err(why) => return Err(refused(why)),
+                }
             }
         }
-        data.resize(translate::sgpr_data_dwords(plan) as usize, 0);
         let cb = translate::code_base_offset(plan) as usize;
         data[cb] = addr as u32;
         data[cb + 1] = (addr >> 32) as u32;
@@ -1277,7 +1441,7 @@ impl NativeStages {
         for k in 0..plan.resources.len() {
             data[ri + translate::RES_INFO_DWORDS as usize * k + 3] = u32::MAX;
         }
-        Ok(data)
+        Ok(SgprBlock { words: data, loads })
     }
 
     /// The stage as the whole-game set holds it: each typed buffer read at run time (`FORMAT_RT`) and each unfiltered image
@@ -1320,10 +1484,12 @@ impl NativeStages {
                 if facts.dims.is_empty() {
                     continue;
                 }
-                if !facts.dims.iter().any(|&d| translate::dims_of_mimg(d).contains(dim)) {
+                let before = *dim;
+                if !dim_agrees(dim, facts) {
                     note_type_dim(*dim, &facts.dims);
                     return Err("image_type_not_dim");
                 }
+                changed |= *dim != before;
                 if facts.class_agnostic() && *class != NumClass::Any {
                     *class = NumClass::Any;
                     changed = true;
@@ -1354,7 +1520,8 @@ impl NativeStages {
     /// The start-instance form of the vertex stage (an indirect draw's): the same stage with user SGPR `slot` taking
     /// the start instance.
     fn indirect_vertex(&mut self, regs: &Regs, mem: &StageMem<'_>, addr: u64, slot: u8) -> Result<NativeStage, Refuse> {
-        self.stage(StageKind::Vertex, regs, mem, addr, Some(u16::from(slot)))
+        let ps_addr = program_addr(sh(regs, PS_PGM_LO), sh(regs, PS_PGM_HI));
+        self.stages(regs, mem, addr, ps_addr, Some(slot)).map(|(vs, _)| vs)
     }
 
     /// Prepares the draw's stages (`Stages::prepare`), with the cause of a refusal in `last_error`.
@@ -1376,8 +1543,7 @@ impl NativeStages {
             Instance::Slot(slot) => Some(slot),
             _ => None,
         };
-        let vs = self.stage(StageKind::Vertex, regs, mem, vs_addr, one_slot.map(u16::from)).map_err(|r| fail(self, r))?;
-        let ps = if ps_addr != 0 { Some(self.stage(StageKind::Fragment, regs, mem, ps_addr, None).map_err(|r| fail(self, r))?) } else { None };
+        let (vs, ps) = self.stages(regs, mem, vs_addr, ps_addr, one_slot).map_err(|r| fail(self, r))?;
         self.book.note_code(vs_addr, vs.code.hash)?;
         if let Some(p) = &ps {
             self.book.note_code(ps_addr, p.code.hash)?;
@@ -1412,7 +1578,7 @@ impl NativeStages {
             (None, None)
         };
         let presence = if ps.is_some() { self.book.presence(vs_header, ps_header) } else { u32::MAX };
-        let pair = StagePair { vertex: vs.io(), pixel: ps.as_ref().map(NativeStage::io), instance, header: vs_header.map(|h| h.0), key, key_indirect, key_rt, key_rt_indirect, presence };
+        let pair = StagePair { vertex: vs.io(), pixel: ps.as_ref().map(NativeStage::io), instance, header: vs_header.map(|h| h.0), key, key_indirect, key_rt, key_rt_indirect, deferred: None, presence };
         Ok((pair, Some(vs), ps))
     }
 }
@@ -1428,14 +1594,6 @@ impl Stages for NativeStages {
 
     fn set_run_all(&mut self, on: bool) {
         self.run_all = on;
-    }
-
-    fn last_gpu_written(&self) -> Option<u64> {
-        self.last_addr.filter(|_| self.last_error == Some(cs_refusal::DESC_BLOCK_GPU_WRITTEN))
-    }
-
-    fn set_saved_bytes(&mut self, on: bool) {
-        self.saved_bytes = on;
     }
 
     fn stand_ins(&self) -> Vec<StandIn> {
@@ -1542,6 +1700,30 @@ mod tests {
         }
     }
 
+    /// A 2D T# read by 2D-array instructions is the code's dimension (2D array) only where every slice is proven 0; a slice not
+    /// proven, a mixed DIM and any other pair keep `image_type_not_dim`.
+    #[test]
+    fn a_2d_t_sharp_read_with_the_2d_array_dim_agrees_only_with_a_proven_slice() {
+        let facts = |dims: &[u8], unproven: bool| translate::MimgFacts { dims: dims.iter().copied().collect(), filtered: true, compared: false, slice_unproven: unproven };
+        let spec = |dim| vec![ResSpec::Image { dim, class: NumClass::Float, depth: false }];
+        let run = |dim, f| {
+            let mut r = spec(dim);
+            let out = one_form_images(&mut r, &[(0, f)], 0);
+            (out, r)
+        };
+        let (out, r) = run(ImageDim::D2, facts(&[5], false));
+        assert_eq!(out, Ok(()));
+        assert!(matches!(r[0], ResSpec::Image { dim: ImageDim::D2Array, .. }));
+        assert_eq!(run(ImageDim::D2, facts(&[5], true)).0, Err("image_type_not_dim"));
+        // Another type with the 2D-array DIM, and a 2D T# read by DIM 1 as always.
+        assert_eq!(run(ImageDim::D3, facts(&[5], false)).0, Err("image_type_not_dim"));
+        let (out, r) = run(ImageDim::D2, facts(&[1], false));
+        assert_eq!(out, Ok(()));
+        assert!(matches!(r[0], ResSpec::Image { dim: ImageDim::D2, .. }));
+        // A 2D-array T# is as before.
+        assert_eq!(run(ImageDim::D2Array, facts(&[5], true)).0, Ok(()));
+    }
+
     const NOP: u32 = 0xBF80_0000;
     const BRANCH_PLUS_1: u32 = 0xBF82_0001;
 
@@ -1644,7 +1826,7 @@ mod tests {
                 return Err("arena_gap");
             }
             if self.refused.get().is_some_and(|(a, l)| a < r.base + r.len && r.base < a + l) {
-                return Err("desc_block_gpu_written");
+                return Err("desc_gpu_written_load");
             }
             out.copy_from_slice(&self.bytes.borrow()[off..off + r.len as usize]);
             Ok(())
@@ -1703,7 +1885,7 @@ mod tests {
     }
 
     fn decode(lane: &mut NativeStages, mem: &Mem, regs: &Regs) -> Result<NativeStage, &'static str> {
-        match lane.prepare_stages(regs, &StageMem { arena: mem, images: &NoImages, sub: None }) {
+        match lane.prepare_stages(regs, &StageMem { arena: mem, images: &NoImages, sub: None, shaders: None }) {
             Ok((_, vs, _)) => Ok(vs.expect("a vertex stage")),
             Err(n) => Err(lane.last_error.unwrap_or(n)),
         }
@@ -1731,7 +1913,7 @@ mod tests {
         assert_eq!(facts_of(&first), facts_of(&fresh));
         // (The start-instance form of the same stage shares the memo.)
         let reads = mem.reads.get();
-        warm.indirect_vertex(&regs, &StageMem { arena: &mem, images: &NoImages, sub: None }, PROGRAM, 3).unwrap();
+        warm.indirect_vertex(&regs, &StageMem { arena: &mem, images: &NoImages, sub: None, shaders: None }, PROGRAM, 3).unwrap();
         assert_eq!(mem.reads.get(), reads);
     }
 
@@ -1785,7 +1967,7 @@ mod tests {
         let rewrote = "cpu_rewrote_between_reads".to_string();
         let mut arena = Rewrote { mem: &mem, holes: vec![(rewrote.clone(), TABLE)], vers: vec![table_version(2, 4, BUFFER + 0x400, 0xAAAA), table_version(5, 6, BUFFER + 0x800, 0xBBBB)] };
         let regs = draw_regs(TABLE);
-        let at = |arena: &Rewrote, lane: &mut NativeStages, sub: Option<u32>| match lane.prepare_stages(&regs, &StageMem { arena, images: &NoImages, sub }) {
+        let at = |arena: &Rewrote, lane: &mut NativeStages, sub: Option<u32>| match lane.prepare_stages(&regs, &StageMem { arena, images: &NoImages, sub, shaders: None }) {
             Ok((_, vs, _)) => Ok(vs.expect("a vertex stage")),
             Err(n) => Err(lane.last_error.unwrap_or(n)),
         };
@@ -1838,7 +2020,7 @@ mod tests {
     }
 
     fn decode_sub(lane: &mut NativeStages, mem: &Mem, regs: &Regs, sub: Option<u32>) -> Result<NativeStage, &'static str> {
-        match lane.prepare_stages(regs, &StageMem { arena: mem, images: &NoImages, sub }) {
+        match lane.prepare_stages(regs, &StageMem { arena: mem, images: &NoImages, sub, shaders: None }) {
             Ok((_, vs, _)) => Ok(vs.expect("a vertex stage")),
             Err(n) => Err(lane.last_error.unwrap_or(n)),
         }
@@ -1904,22 +2086,49 @@ mod tests {
         (at[four] as usize, at[one] as usize)
     }
 
-    /// Where the change matters: a scalar load word the arena gives as a gap or as written by the GPU is a named
-    /// refusal of the stage (and the draw), never a zero in the block; every refusal leaves nothing recorded.
+    /// A gap still refuses the scalar load; a readable word uses the ordinary SGPR data block.
     #[test]
-    fn a_scalar_load_word_that_is_a_gap_or_gpu_written_is_refused_by_name() {
+    fn a_scalar_load_word_that_is_a_gap_is_refused_by_name() {
         let registry = Arc::new(registered());
-        for (name, set) in [("arena_gap", 0), ("desc_block_gpu_written", 1)] {
-            let mem = Mem::new(true);
-            // (The descriptor words, TABLE..TABLE+0x10, stay readable: only the loaded word is the hole.)
-            if set == 0 { mem.gap.set(Some((TABLE + 0x10, 4))); mem.vers.changed(TABLE + 0x10, TABLE + 0x14) } else { mem.refuse(Some((TABLE + 0x10, 4))) }
-            let mut lane = lane(&registry);
-            assert_eq!(decode(&mut lane, &mem, &draw_regs(TABLE)).err(), Some(name), "{name}");
-            assert_eq!(lane.last_error, Some(name), "{name}");
-            // The same draw with the word readable again prepares.
-            if set == 0 { mem.gap.set(None); mem.vers.changed(TABLE + 0x10, TABLE + 0x14) } else { mem.refuse(None) }
-            assert!(decode(&mut lane, &mem, &draw_regs(TABLE)).is_ok(), "{name} readable");
+        let mem = Mem::new(true);
+        mem.gap.set(Some((TABLE + 0x10, 4)));
+        mem.vers.changed(TABLE + 0x10, TABLE + 0x14);
+        let mut lane = lane(&registry);
+        assert_eq!(decode(&mut lane, &mem, &draw_regs(TABLE)).err(), Some("arena_gap"));
+        assert_eq!(lane.last_error, Some("arena_gap"));
+        mem.gap.set(None);
+        mem.vers.changed(TABLE + 0x10, TABLE + 0x14);
+        assert!(decode(&mut lane, &mem, &draw_regs(TABLE)).unwrap().loads.is_empty());
+    }
+
+    /// The draw's scalar load is patched from the device. Its other scalar words keep their ordinary CPU data.
+    #[test]
+    fn a_scalar_load_word_a_shader_wrote_is_resolved_on_the_device() {
+        struct Written<'a>(&'a Mem);
+        impl Arena for Written<'_> {
+            fn locate(&self, r: GuestRange) -> Result<crate::gpu::native_frame::issue::seam::BufRef, &'static str> {
+                // (The arena holds the words the shader wrote, at a device address of its own.)
+                Ok(crate::gpu::native_frame::issue::seam::BufRef { buffer: ash::vk::Buffer::null(), offset: 0, len: r.len })
+            }
+            fn read(&self, r: GuestRange, out: &mut [u8]) -> Result<(), &'static str> {
+                assert!(!self.gpu_written(r), "GPU-written word was read by the CPU");
+                self.0.read(r, out)
+            }
+            fn save_hole(&self, r: GuestRange) -> Option<&str> {
+                self.0.save_hole(r)
+            }
+            fn gpu_written(&self, r: GuestRange) -> bool {
+                r.base < TABLE + 0x14 && TABLE + 0x10 < r.base + r.len
+            }
         }
+        let (mem, registry) = (Mem::new(true), Arc::new(registered()));
+        let arena = Written(&mem);
+        let mut lane = lane(&registry);
+        let made = lane.prepare_stages(&draw_regs(TABLE), &StageMem { arena: &arena, images: &NoImages, sub: None, shaders: None });
+        let (pair, vertex, _) = made.unwrap_or_else(|e| panic!("{e}: {:?}", lane.last_error));
+        let (four, one) = load_at(&vertex.unwrap());
+        assert_eq!(pair.vertex.gpu_loads, [Job::load(Src::Chain(Chain { base: TABLE + 0x10, ops: Vec::new() }), 0, one as u32, 1)]);
+        assert_eq!(pair.vertex.sgpr_data[four..four + 4], vsharp(BUFFER, 64));
     }
 
     /// Where it must change nothing: a block made of proven words only holds the user data, the loaded word and the
@@ -1934,8 +2143,9 @@ mod tests {
         assert_eq!(s.sgpr_data[..2], [TABLE as u32, (TABLE >> 32) as u32]);
         let cb = translate::code_base_offset(&s.tr.plan) as usize;
         assert_eq!(s.sgpr_data[cb..cb + 2], [PROGRAM as u32, (PROGRAM >> 32) as u32]);
-        // The vertex stage's one form has the clip control dword after its data (`Spec::clip_planes`).
-        assert_eq!(s.sgpr_data.len(), translate::clip_data_dwords(&s.tr.plan, s.tr.spec.clip_planes) as usize);
+        // The vertex stage's one form has the clip control dword after its blocks (`Spec::clip_planes`); the draw adds the bind
+        // block, the table block and that dword (`draw.rs`), so the stage's own data is the SGPR data only.
+        assert_eq!(s.sgpr_data.len(), translate::sgpr_data_dwords(&s.tr.plan) as usize);
     }
 
     /// A refusal is kept with the ranges it tried, the refused read's included: the same answer without reading, and

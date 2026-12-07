@@ -40,7 +40,6 @@ pub struct StandIn {
 /// read as zero.
 pub fn stand_in_of_lax(kind: &str) -> Option<StandIn> {
     match kind {
-        "desc_block_gpu_written" => Some(StandIn { name: "desc_words_saved_bytes", hole: "desc_block_gpu_written", addr: 0 }),
         "arena_gap" => Some(StandIn { name: "arena_gap_zero_word", hole: "arena_gap", addr: 0 }),
         _ => None,
     }
@@ -79,7 +78,7 @@ impl TaintReason {
         if self.roots.is_empty() {
             s.push_str(" root save");
         } else {
-            let list: Vec<String> = self.roots.iter().map(|r| if *r == u64::MAX { "cp".to_string() } else { format!("#{r}") }).collect();
+            let list: Vec<String> = self.roots.iter().map(|r| super::super::compute::cmd_name(*r)).collect();
             s.push_str(&format!(" root {}", list.join(",")));
             if self.more > 0 {
                 s.push_str(&format!(" +{}", self.more));

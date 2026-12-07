@@ -30,6 +30,8 @@ pub(super) const MAX_PROGRAMS: usize = u16::MAX as usize + 1;
 /// The recipe arena is addressed by u32 (`RecipeRange`): what its rows may total (checked as each program is added).
 const MAX_ARENA_ROWS: usize = u32::MAX as usize;
 const _: () = assert!(MAX_PROGRAMS <= u16::MAX as usize + 1);
+/// The pairs a shared store loaded by the saved-frame replay admits (handles are u16): every pair of every save's list.
+const SHARED_MAX_PROGRAMS: usize = 16384;
 
 struct Paths {
     store: PathBuf,
@@ -360,6 +362,10 @@ pub(in crate::gpu) struct NativeStore {
     key_refused: BTreeMap<u64, &'static str>,
     /// The keys two builds of the shared store disagreed on (`store_key_conflict`).
     conflicts: BTreeSet<u64>,
+    /// How many pairs this store admits: None the game's startup bound (`MAX_PROGRAMS`), Some a shared store the replay loads (a save's
+    /// list holds a pair in each vertex form and in the dyn_buffers form, and every pair costs its shader objects, at most
+    /// `SHARED_MAX_PROGRAMS` for the u16 handles).
+    cap: Option<usize>,
 }
 
 /// What the saved-frame replay needs of a loaded pair: the objects, and the resources each stage binds.
@@ -555,7 +561,7 @@ impl NativeStore {
         &mut self, c: &runtime_vk::Ctx, d: &Device, folder: &Folder, captured: u64, id: u64,
         program: &super::Program, modules: Modules, incompatible: &mut u64, missing: &mut u64,
     ) -> Result<Result<u64, Poison>, String> {
-        if self.programs.len() >= MAX_PROGRAMS {
+        if self.programs.len() >= self.cap.unwrap_or(MAX_PROGRAMS) {
             *missing += 1;
             return Ok(Err(Poison::Unavailable));
         }
@@ -700,6 +706,7 @@ impl NativeStore {
             return Err(format!("the shared store has no key list for {name}"));
         }
         let mut store = Self::default();
+        store.cap = Some(SHARED_MAX_PROGRAMS);
         store.note_conflicts(root.conflict_keys()?);
         let (mut incompatible, mut missing) = (0, 0);
         // The first half of each key's load (its files read, its objects made) runs on threads, a batch of keys at a
@@ -1244,11 +1251,10 @@ mod tests {
                     vs_spec: spec.clone(), ps_spec: None, bindings: Vec::new(),
                     vs_write_bits: Some(Vec::new()), ps_write_bits: None,
                     vs_recipe, ps_recipe: None, ps_shader_control,
-                    prepared: PreparedObjects {
-                        shaders: GraphicsShaders { vertex: vk::ShaderEXT::null(), geometry: vk::ShaderEXT::null(), fragment: vk::ShaderEXT::null() },
-                        set_layout: vk::DescriptorSetLayout::null(), pipeline_layout: vk::PipelineLayout::null(),
-                        layout_generation: 0, push: false, sgpr_pc: false,
-                    },
+                    prepared: PreparedObjects::plain(
+                        GraphicsShaders { vertex: vk::ShaderEXT::null(), geometry: vk::ShaderEXT::null(), fragment: vk::ShaderEXT::null() },
+                        vk::DescriptorSetLayout::null(), vk::PipelineLayout::null(), 0, false, false,
+                    ),
                 };
                 let binding = |value| match op {
                     RecipeOp::Binding => RecipeRow { op, flags: value as u16, a: 5, b: 1, c: 1 },
@@ -1301,11 +1307,10 @@ mod tests {
             vs_spec: spec, ps_spec: None, bindings: Vec::new(),
             vs_write_bits: Some(Vec::new()), ps_write_bits: None,
             vs_recipe: RecipeRange { start: 0, count: 0 }, ps_recipe: None, ps_shader_control: None,
-            prepared: PreparedObjects {
-                shaders: GraphicsShaders { vertex: vk::ShaderEXT::null(), geometry: vk::ShaderEXT::null(), fragment: vk::ShaderEXT::null() },
-                set_layout: vk::DescriptorSetLayout::null(), pipeline_layout: vk::PipelineLayout::null(),
-                layout_generation: generation, push: false, sgpr_pc: false,
-            },
+            prepared: PreparedObjects::plain(
+                GraphicsShaders { vertex: vk::ShaderEXT::null(), geometry: vk::ShaderEXT::null(), fragment: vk::ShaderEXT::null() },
+                vk::DescriptorSetLayout::null(), vk::PipelineLayout::null(), generation, false, false,
+            ),
         });
     }
 

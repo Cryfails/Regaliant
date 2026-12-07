@@ -1,0 +1,438 @@
+//! The GPU refusal ring (GPU-data plan, step 5, contract C1): one engine buffer a shader appends to when it refuses
+//! to resolve something, read by the host after the frame's last fence and turned into named holes.
+//!
+//! Layout (little endian). Header, 16 bytes: `{count, cap, overflow, frame}`. Then `cap` entries of 32 bytes each:
+//! `{seq u32, code u32, addr u64, detail u32, kind u32, extra u64}`. A shader takes a slot with one atomic add on
+//! `count`; a slot at or past `cap` is not written and sets `overflow` instead.
+//!
+//! * `seq` is the command's sequence number (the walk's `At::seq`) and `detail` is its queue (`At::queue`).
+//! * `kind` is [`KIND_HOLE`] or [`KIND_USE`]. A HOLE entry is a refusal and becomes a named hole. A USE entry records
+//!   what a GPU-resolved read bound; it is written only by a replay or test translator option and is never a hole
+//!   here (a shipping shader never writes one).
+//! * `code` names the refusal through the one fixed table below ([`code_name`]).
+//!
+//! The ring is reset at frame start (one `vkCmdUpdateBuffer` of the 16-byte header, which sets `cap` and `frame`) and
+//! read only after the frame's final fence ([`Ring::holes_after_fence`]); nothing is read inside the frame. Its
+//! device address is carried in `seam::Ctx::ring` for the shaders that append to it.
+//!
+//! Vulkan rules this relies on, from the Vulkan specification: `vkCmdUpdateBuffer` needs `TRANSFER_DST` usage, a
+//! 4-byte aligned offset and size, and a size of at most 65536 bytes; a shader write becomes visible to a host read
+//! only through a memory dependency whose destination is `PIPELINE_STAGE_2_HOST` and access `ACCESS_2_HOST_READ`,
+//! recorded before the submit whose fence the host then waits on.
+
+use super::issue::seam::Hole;
+use super::compute::At;
+use crate::gpu::vk::ctx;
+use ash::vk;
+
+pub const HEADER_BYTES: usize = rdna::translate::ring::HEADER_BYTES as usize;
+pub const ENTRY_BYTES: usize = rdna::translate::ring::ENTRY_BYTES as usize;
+/// Entries the ring holds (a clean frame has none).
+pub const CAP: u32 = 4096;
+pub const KIND_HOLE: u32 = 0;
+pub const KIND_USE: u32 = 1;
+
+/// The hole for a count or overflow bit past the ring's capacity: some refusals were not recorded.
+pub const RING_OVERFLOW: &str = "ring_overflow";
+/// An entry whose code is not in the table, or whose kind is neither HOLE nor USE.
+pub const RING_CODE_UNKNOWN: &str = "ring_code_unknown";
+
+/// A destination-select component of an image descriptor was SEL_1 (RDNA2 ISA, the image resource's dst_sel fields);
+/// refused, never mapped to 0.
+pub const CODE_DESC_GPU_DST_SEL_ONE: u32 = rdna::translate::ring::CODE_DESC_GPU_DST_SEL_ONE;
+/// An image table index of 64 or more (the shader's own refusal; it holds the null slot instead).
+pub const CODE_IMAGE_TABLE_INDEX_OUT_OF_RANGE: u32 = rdna::translate::ring::CODE_IMAGE_TABLE_INDEX_OUT_OF_RANGE;
+/// An image table entry the CPU left at the null slot; the entry's index is the entry's `extra`.
+pub const CODE_IMAGE_TABLE_ENTRY: u32 = rdna::translate::ring::CODE_IMAGE_TABLE_ENTRY;
+/// The hole name of [`CODE_IMAGE_TABLE_INDEX_OUT_OF_RANGE`].
+pub const IMAGE_TABLE_INDEX_OUT_OF_RANGE: &str = "image_table_index_out_of_range";
+
+/// The descriptor resolver's refusals (`resolve.rs`, GPU-data plan step 7; the kernel is `rdna::kernels::desc_resolve`). `addr` is
+/// the guest address the job's first word chain starts at. The resource gets the null outcome (bindless slot 0, size 0).
+pub const CODE_DESC_GPU_UNMAPPED: u32 = rdna::translate::ring::CODE_DESC_GPU_UNMAPPED;
+pub const CODE_DESC_GPU_IMAGE_UNREGISTERED: u32 = rdna::translate::ring::CODE_DESC_GPU_IMAGE_UNREGISTERED;
+pub const CODE_DESC_GPU_SAMPLER_UNREGISTERED: u32 = rdna::translate::ring::CODE_DESC_GPU_SAMPLER_UNREGISTERED;
+pub const CODE_DESC_GPU_SPEC_DIFFERS: u32 = rdna::translate::ring::CODE_DESC_GPU_SPEC_DIFFERS;
+pub const CODE_DESC_GPU_LAYOUT: u32 = rdna::translate::ring::CODE_DESC_GPU_LAYOUT;
+pub const CODE_DESC_GPU_REFUSED: u32 = rdna::translate::ring::CODE_DESC_GPU_REFUSED;
+/// A lane of a program read or wrote through a global pointer whose extent the analysis does not prove, at an offset the arena run
+/// the CPU bound for it does not hold (`addr` is the byte offset from the pointer). The access read 0 or was dropped (the
+/// address form's rule); the hole names that the data was not there.
+pub const CODE_GLOBAL_OUT_OF_EXTENT: u32 = rdna::translate::ring::CODE_GLOBAL_OUT_OF_EXTENT;
+/// The hole that follows the first USE entry the replay's strict check after the fence fails: every picture from that command
+/// on rests on a read the CPU's own books do not prove (the replay counts it as not proven).
+pub const RING_TAINTS_AFTER: &str = "ring_taints_after";
+
+/// The fixed table from a ring code to its hole name. Code 0 is not a code (a zeroed entry). An image table entry's
+/// name ([`CODE_IMAGE_TABLE_ENTRY`]) is `image_table_entry:<why>`, the why the CPU noted for that entry ([`TableNote`]).
+pub fn code_name(code: u32) -> Option<&'static str> {
+    match code {
+        CODE_DESC_GPU_DST_SEL_ONE => Some("desc_gpu_dst_sel_one"),
+        CODE_IMAGE_TABLE_INDEX_OUT_OF_RANGE => Some(IMAGE_TABLE_INDEX_OUT_OF_RANGE),
+        CODE_IMAGE_TABLE_ENTRY => Some("image_table_entry"),
+        CODE_DESC_GPU_UNMAPPED => Some("desc_gpu_unmapped"),
+        CODE_DESC_GPU_IMAGE_UNREGISTERED => Some("desc_gpu_image_unregistered"),
+        CODE_DESC_GPU_SAMPLER_UNREGISTERED => Some("desc_gpu_sampler_unregistered"),
+        CODE_DESC_GPU_SPEC_DIFFERS => Some("desc_gpu_spec_differs"),
+        CODE_DESC_GPU_LAYOUT => Some("desc_gpu_layout"),
+        CODE_DESC_GPU_REFUSED => Some("desc_gpu_refused"),
+        CODE_GLOBAL_OUT_OF_EXTENT => Some("global_out_of_extent"),
+        // The args job's refusals (`resolve.rs`, `rdna::kernels::JOB_ARGS`; statics, so guards and not patterns).
+        c if c == rdna::kernels::CODE_ARGS_VERTEX_WORD => Some("indirect_base_vertex"),
+        c if c == rdna::kernels::CODE_ARGS_INSTANCE_WORD => Some("indirect_start_instance"),
+        c if c == rdna::kernels::CODE_ARGS_PAST_INDEX => Some("indirect_args_past_index_buffer"),
+        c if c == rdna::kernels::CODE_ARGS_GROUPS_OVER_LIMIT => Some("indirect_groups_over_limit"),
+        _ => None,
+    }
+}
+
+/// What the CPU knows of one command's image table: why each entry it left at the null slot has no view. The shader
+/// names the entry by its index (`extra`); the reason is the CPU's, so it is kept beside the ring for the frame.
+#[derive(Clone, Debug)]
+pub struct TableNote {
+    pub at: At,
+    /// Entries the table holds (an index at or past it is `beyond_entries`).
+    pub entries: u32,
+    /// (entry index, why it holds the null slot, the T# base address when it has one).
+    pub failed: Vec<(u32, String, u64)>,
+}
+
+/// The notes of a frame, shared by the ring and the lanes that fill tables.
+#[derive(Clone, Default)]
+pub struct Notes(std::sync::Arc<std::sync::Mutex<Vec<TableNote>>>);
+
+impl Notes {
+    pub fn add(&self, n: TableNote) {
+        self.0.lock().unwrap().push(n);
+    }
+
+    pub(super) fn take(&self) -> Vec<TableNote> {
+        std::mem::take(&mut *self.0.lock().unwrap())
+    }
+}
+
+fn u32_at(b: &[u8], o: usize) -> u32 {
+    u32::from_le_bytes(b[o..o + 4].try_into().unwrap())
+}
+
+fn u64_at(b: &[u8], o: usize) -> u64 {
+    u64::from_le_bytes(b[o..o + 8].try_into().unwrap())
+}
+
+/// The holes a ring's bytes name, in slot order; `ring_overflow` (address 0) last when `overflow` is set or `count`
+/// is past what the ring holds.
+pub fn holes_from_bytes(b: &[u8]) -> Vec<Hole> {
+    holes_from_bytes_with(b, &[])
+}
+
+/// As [`holes_from_bytes`], with the CPU's notes on the frame's image tables: an image table hole is named from the
+/// note of its command (`seq`), once for each distinct (command, entry or index).
+pub fn holes_from_bytes_with(b: &[u8], notes: &[TableNote]) -> Vec<Hole> {
+    let mut out = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    if b.len() < HEADER_BYTES {
+        return out;
+    }
+    let (count, cap, overflow) = (u32_at(b, 0), u32_at(b, 4), u32_at(b, 8));
+    let fits = ((b.len() - HEADER_BYTES) / ENTRY_BYTES) as u32;
+    let room = cap.min(fits);
+    for i in 0..count.min(room) as usize {
+        let o = HEADER_BYTES + i * ENTRY_BYTES;
+        let (seq, code, addr, detail, kind) = (u32_at(b, o), u32_at(b, o + 4), u64_at(b, o + 8), u32_at(b, o + 16), u32_at(b, o + 20));
+        let note = notes.iter().find(|n| n.at.seq == u64::from(seq));
+        match (kind, code_name(code)) {
+            (KIND_USE, _) => {}
+            (KIND_HOLE, Some(IMAGE_TABLE_INDEX_OUT_OF_RANGE)) => {
+                if seen.insert((seq, code, addr)) {
+                    let mut h = Hole::new(IMAGE_TABLE_INDEX_OUT_OF_RANGE, addr);
+                    h.at = Some(note.map_or(At { queue: detail, submit: 0, packet: 0, seq: u64::from(seq) }, |n| n.at));
+                    out.push(h);
+                }
+            }
+            (KIND_HOLE, Some(_)) if code == CODE_IMAGE_TABLE_ENTRY => {
+                let entry = u64_at(b, o + 24) as u32;
+                if seen.insert((seq, code, u64::from(entry))) {
+                    let (why, base) = note
+                        .map(|n| match n.failed.iter().find(|f| f.0 == entry) {
+                            Some(f) => (f.1.clone(), f.2),
+                            None if entry >= n.entries => ("beyond_entries".to_string(), 0),
+                            None => ("unnoted".to_string(), 0),
+                        })
+                        .unwrap_or(("unnoted".to_string(), 0));
+                    let mut h = Hole::new(format!("image_table_entry:{why}"), base);
+                    h.at = Some(note.map_or(At { queue: detail, submit: 0, packet: 0, seq: u64::from(seq) }, |n| n.at));
+                    out.push(h);
+                }
+            }
+            (KIND_HOLE, Some(name)) => {
+                let mut h = Hole::new(name, addr);
+                h.at = Some(At { queue: detail, submit: 0, packet: addr, seq: u64::from(seq) });
+                out.push(h);
+            }
+            _ => out.push(Hole::new(RING_CODE_UNKNOWN, addr)),
+        }
+    }
+    if overflow != 0 || count > room {
+        out.push(Hole::new(RING_OVERFLOW, 0));
+    }
+    out
+}
+
+/// One USE entry of the ring: what a GPU-resolved read bound (replay and test builds).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UseEntry {
+    pub seq: u32,
+    pub queue: u32,
+    /// `rdna::translate::ring::USE_BUFFER`, `USE_IMAGE` or `USE_LOAD`.
+    pub code: u32,
+    /// Buffer and load: the guest address. Image: the bindless array (binding).
+    pub addr: u64,
+    /// Buffer and load: the bytes. Image: the index in the array.
+    pub extra: u64,
+}
+
+/// The USE entries a ring's bytes hold, in slot order.
+pub fn uses_from_bytes(b: &[u8]) -> Vec<UseEntry> {
+    let mut out = Vec::new();
+    if b.len() < HEADER_BYTES {
+        return out;
+    }
+    let (count, cap) = (u32_at(b, 0), u32_at(b, 4));
+    let fits = ((b.len() - HEADER_BYTES) / ENTRY_BYTES) as u32;
+    for i in 0..count.min(cap.min(fits)) as usize {
+        let o = HEADER_BYTES + i * ENTRY_BYTES;
+        if u32_at(b, o + 20) == KIND_USE {
+            out.push(UseEntry { seq: u32_at(b, o), queue: u32_at(b, o + 16), code: u32_at(b, o + 4), addr: u64_at(b, o + 8), extra: u64_at(b, o + 24) });
+        }
+    }
+    out
+}
+
+pub struct Ring {
+    buffer: vk::Buffer,
+    memory: vk::DeviceMemory,
+    ptr: *mut u8,
+    addr: u64,
+    /// Frames this ring was reset for (the header's `frame`).
+    frame: u32,
+    notes: Notes,
+}
+
+// SAFETY: the mapped pointer is the ring's own memory; the walk is the only user.
+unsafe impl Send for Ring {}
+
+impl Ring {
+    const BYTES: u64 = (HEADER_BYTES + CAP as usize * ENTRY_BYTES) as u64;
+
+    /// A storage buffer with a device address, in host-visible coherent memory, mapped for good.
+    pub fn create() -> Result<Ring, String> {
+        let c = ctx();
+        let (buffer, memory, ptr) = c.host_buffer(Self::BYTES, vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST)?;
+        let addr = c.buffer_address(buffer);
+        unsafe { std::ptr::write_bytes(ptr, 0, HEADER_BYTES) };
+        Ok(Ring { buffer, memory, ptr, addr, frame: 0, notes: Notes::default() })
+    }
+
+    /// The notes the lanes leave for this frame's image tables.
+    pub fn notes(&self) -> Notes {
+        self.notes.clone()
+    }
+
+    /// The buffer's device address (0 when the device has none).
+    pub fn address(&self) -> u64 {
+        self.addr
+    }
+
+    /// Records the frame-start reset: the 16-byte header becomes `{0, CAP, 0, frame}`, and the write is made visible
+    /// to every later command.
+    pub fn reset(&mut self, cb: vk::CommandBuffer) {
+        let c = ctx();
+        let mut h = [0u8; HEADER_BYTES];
+        h[4..8].copy_from_slice(&CAP.to_le_bytes());
+        h[12..16].copy_from_slice(&self.frame.to_le_bytes());
+        self.frame = self.frame.wrapping_add(1);
+        let mb = [vk::MemoryBarrier2::default()
+            .src_stage_mask(vk::PipelineStageFlags2::ALL_TRANSFER)
+            .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+            .dst_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+            .dst_access_mask(vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE)];
+        unsafe {
+            c.device.cmd_update_buffer(cb, self.buffer, 0, &h);
+            c.device.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(&mb));
+        }
+    }
+
+    /// Records the dependency that makes the ring's shader writes visible to the host; goes before a submit whose
+    /// fence the host waits on.
+    pub fn to_host(&self, cb: vk::CommandBuffer) {
+        let c = ctx();
+        let mb = [vk::MemoryBarrier2::default()
+            .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+            .src_access_mask(vk::AccessFlags2::SHADER_WRITE | vk::AccessFlags2::TRANSFER_WRITE)
+            .dst_stage_mask(vk::PipelineStageFlags2::HOST)
+            .dst_access_mask(vk::AccessFlags2::HOST_READ)];
+        unsafe { c.device.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(&mb)) };
+    }
+
+    /// The bytes the host sees. Only after the fence of the submit that ended with [`Ring::to_host`].
+    pub fn bytes(&self) -> Vec<u8> {
+        let mut v = vec![0u8; Self::BYTES as usize];
+        unsafe { std::ptr::copy_nonoverlapping(self.ptr, v.as_mut_ptr(), v.len()) };
+        v
+    }
+
+    /// The holes the frame's shaders named. Read after the frame's final fence (replay and test builds; a live
+    /// frame reads it late, for the log only).
+    pub fn holes_after_fence(&self) -> Vec<Hole> {
+        holes_from_bytes_with(&self.bytes(), &self.notes.take())
+    }
+
+    /// The holes and the USE entries of the frame's shaders, from one read of the ring after the final fence.
+    pub fn after_fence(&self) -> (Vec<Hole>, Vec<UseEntry>) {
+        let b = self.bytes();
+        (holes_from_bytes_with(&b, &self.notes.take()), uses_from_bytes(&b))
+    }
+
+    /// Test seed: bytes written into the mapped ring as a shader would have left them.
+    #[cfg(test)]
+    pub fn seed(&self, b: &[u8]) {
+        assert!(b.len() as u64 <= Self::BYTES);
+        unsafe { std::ptr::copy_nonoverlapping(b.as_ptr(), self.ptr, b.len()) };
+    }
+}
+
+impl Drop for Ring {
+    fn drop(&mut self) {
+        let c = ctx();
+        unsafe {
+            c.device.destroy_buffer(self.buffer, None);
+            c.device.free_memory(self.memory, None);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ring_bytes(count: u32, cap: u32, overflow: u32, entries: &[(u32, u32, u64, u32, u32)]) -> Vec<u8> {
+        let mut b = vec![0u8; HEADER_BYTES + cap as usize * ENTRY_BYTES];
+        b[0..4].copy_from_slice(&count.to_le_bytes());
+        b[4..8].copy_from_slice(&cap.to_le_bytes());
+        b[8..12].copy_from_slice(&overflow.to_le_bytes());
+        for (i, (seq, code, addr, detail, kind)) in entries.iter().enumerate() {
+            let o = HEADER_BYTES + i * ENTRY_BYTES;
+            b[o..o + 4].copy_from_slice(&seq.to_le_bytes());
+            b[o + 4..o + 8].copy_from_slice(&code.to_le_bytes());
+            b[o + 8..o + 16].copy_from_slice(&addr.to_le_bytes());
+            b[o + 16..o + 20].copy_from_slice(&detail.to_le_bytes());
+            b[o + 20..o + 24].copy_from_slice(&kind.to_le_bytes());
+        }
+        b
+    }
+
+    #[test]
+    fn a_seeded_entry_is_one_hole_with_its_seq_and_address() {
+        let b = ring_bytes(1, 8, 0, &[(77, CODE_DESC_GPU_DST_SEL_ONE, 0xdead_0000, 2, KIND_HOLE)]);
+        let h = holes_from_bytes(&b);
+        assert_eq!(h.len(), 1);
+        assert_eq!(h[0].name, "desc_gpu_dst_sel_one");
+        assert_eq!(h[0].addr, 0xdead_0000);
+        assert_eq!(h[0].at.map(|a| (a.queue, a.seq)), Some((2, 77)));
+        assert_eq!(h[0].to_string(), "hole desc_gpu_dst_sel_one 0xdead0000 q2 #77");
+    }
+
+    #[test]
+    fn resolver_refusals_are_named_and_use_entries_are_parsed_not_named() {
+        let b = ring_bytes(
+            4,
+            8,
+            0,
+            &[(90, CODE_DESC_GPU_UNMAPPED, 0x4_0000_1000, 1, KIND_HOLE), (70, CODE_DESC_GPU_IMAGE_UNREGISTERED, 0x4_0000_2000, 0, KIND_HOLE), (71, 2, 5, 0, KIND_USE), (72, 1, 0x10, 3, KIND_USE)],
+        );
+        let h = holes_from_bytes(&b);
+        assert_eq!(h.iter().map(|h| (h.name.as_str(), h.addr)).collect::<Vec<_>>(), [("desc_gpu_unmapped", 0x4_0000_1000), ("desc_gpu_image_unregistered", 0x4_0000_2000)]);
+        assert_eq!(h[0].at.map(|a| (a.queue, a.seq)), Some((1, 90)));
+        // A hole alone taints nothing: only the strict check after the fence names `ring_taints_after`.
+        assert!(h.iter().all(|h| !h.name.starts_with(RING_TAINTS_AFTER)));
+        let u = uses_from_bytes(&b);
+        assert_eq!(u, [UseEntry { seq: 71, queue: 0, code: 2, addr: 5, extra: 0 }, UseEntry { seq: 72, queue: 3, code: 1, addr: 0x10, extra: 0 }]);
+    }
+
+    #[test]
+    fn an_empty_ring_and_a_use_entry_name_nothing() {
+        assert!(holes_from_bytes(&ring_bytes(0, 8, 0, &[])).is_empty());
+        assert!(holes_from_bytes(&ring_bytes(1, 8, 0, &[(1, 5, 0x10, 0, KIND_USE)])).is_empty());
+    }
+
+    #[test]
+    fn overflow_is_ring_overflow_after_the_recorded_entries() {
+        let e = (3, CODE_DESC_GPU_DST_SEL_ONE, 0x40, 0, KIND_HOLE);
+        let h = holes_from_bytes(&ring_bytes(2, 2, 1, &[e, e]));
+        assert_eq!(h.iter().map(|h| h.name.as_str()).collect::<Vec<_>>(), ["desc_gpu_dst_sel_one", "desc_gpu_dst_sel_one", "ring_overflow"]);
+        // A count past the capacity without the bit is the same overflow; entries past the ring are never read.
+        let h = holes_from_bytes(&ring_bytes(5, 2, 0, &[e, e]));
+        assert_eq!(h.len(), 3);
+        assert_eq!(h[2].name, RING_OVERFLOW);
+    }
+
+    #[test]
+    fn an_unknown_code_or_kind_is_named_not_dropped() {
+        let h = holes_from_bytes(&ring_bytes(2, 4, 0, &[(1, 99, 0x20, 0, KIND_HOLE), (1, 1, 0x30, 0, 7)]));
+        assert_eq!(h.iter().map(|h| (h.name.as_str(), h.addr)).collect::<Vec<_>>(), [(RING_CODE_UNKNOWN, 0x20), (RING_CODE_UNKNOWN, 0x30)]);
+    }
+
+    /// The image table's shader refusals: an index of 70 is one hole with the index, an entry the CPU left at the null
+    /// slot is named by the CPU's reason for it, and a lane that repeats a refusal does not repeat the hole.
+    #[test]
+    fn image_table_refusals_name_the_index_and_the_cpus_reason() {
+        let at = At { queue: 4_294_967_295, submit: 0, packet: 0x1000, seq: 9 };
+        let notes = [TableNote { at, entries: 3, failed: vec![(1, "texture_unmapped".to_string(), 0xa000)] }];
+        let mut b = ring_bytes(
+            5,
+            16,
+            0,
+            &[
+                (9, CODE_IMAGE_TABLE_INDEX_OUT_OF_RANGE, 70, 0, KIND_HOLE),
+                (9, CODE_IMAGE_TABLE_INDEX_OUT_OF_RANGE, 70, 0, KIND_HOLE),
+                (9, CODE_IMAGE_TABLE_ENTRY, 0, 0, KIND_HOLE),
+                (9, CODE_IMAGE_TABLE_ENTRY, 0, 0, KIND_HOLE),
+                (9, CODE_IMAGE_TABLE_ENTRY, 0, 0, KIND_HOLE),
+            ],
+        );
+        for (i, entry) in [0u64, 1, 7].into_iter().enumerate() {
+            let o = HEADER_BYTES + (2 + i) * ENTRY_BYTES + 24;
+            b[o..o + 8].copy_from_slice(&entry.to_le_bytes());
+        }
+        let h = holes_from_bytes_with(&b, &notes);
+        let names: Vec<(&str, u64)> = h.iter().map(|h| (h.name.as_str(), h.addr)).collect();
+        assert_eq!(
+            names,
+            [
+                ("image_table_index_out_of_range", 70),
+                ("image_table_entry:unnoted", 0),
+                ("image_table_entry:texture_unmapped", 0xa000),
+                ("image_table_entry:beyond_entries", 0)
+            ]
+        );
+        assert_eq!(h[0].at, Some(at));
+    }
+
+    /// Needs a device: `cargo test ... ring_on_the_device -- --ignored`. A reset writes the header; seeded entries
+    /// come back through the host after a fence.
+    #[test]
+    #[ignore]
+    fn ring_on_the_device() {
+        crate::gpu::vk::init().unwrap();
+        let written = std::sync::Arc::new(super::super::issue::arena::Written::default());
+        let mut r = super::super::issue::barrier::VkRecorder::new(vec![], written).unwrap();
+        r.submit_wait().unwrap();
+        let ring = r.ring();
+        let b = ring.bytes();
+        assert_eq!((u32_at(&b, 0), u32_at(&b, 4), u32_at(&b, 8)), (0, CAP, 0), "reset by the recorder");
+        assert!(ring.holes_after_fence().is_empty());
+        ring.seed(&ring_bytes(1, CAP, 0, &[(9, CODE_DESC_GPU_DST_SEL_ONE, 0x1234, 1, KIND_HOLE)]));
+        let h = ring.holes_after_fence();
+        assert_eq!((h.len(), h[0].addr), (1, 0x1234));
+    }
+}

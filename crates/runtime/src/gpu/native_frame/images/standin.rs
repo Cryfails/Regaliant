@@ -284,7 +284,7 @@ impl NativeImages {
             min_lod: 0,
             purpose: Purpose::Sampled,
         };
-        let view = Self::view_in(&mut sd.entry, vk_key)?;
+        let view = Self::view_in(&mut sd.entry, t.base, vk_key)?;
         let image = sd.entry.image;
         let extent = vk::Extent3D { width: (t.width >> s.base_level).max(1), height: (t.height >> s.base_level).max(1), depth: s.depth };
         Ok(Surface { base: t.base, image, view, format: s.format, extent, aspect, image_aspect: aspect })

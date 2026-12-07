@@ -31,6 +31,8 @@ pub(crate) mod refusal {
     pub const SGPR_PUSH: &str = "compute_sgpr_push";
     pub const LAYOUT: &str = "compute_layout_refused";
     pub const CREATE: &str = "compute_create_failed";
+    /// The device cannot give compute pipelines 32-lane full subgroups, which the lane identity of a whole-subgroup group needs.
+    pub const LANE_IDENTITY_DEVICE: &str = "lane_identity_device";
     pub const BINARY: &str = "compute_binary_failed";
     pub const BINARY_UNREADABLE: &str = "compute_binary_unreadable";
     pub const RECIPE_DIFFERS: &str = "compute_recipe_differs";
@@ -64,17 +66,30 @@ impl BuildRow {
     }
 }
 
+/// Whether the program's group is a whole number of 32-lane subgroups, which its lane identity (`Spec::lane_identity`) is built on:
+/// the object is then made with a required subgroup size of 32 and full subgroups (Vulkan spec, VkPipelineShaderStageCreateFlagBits
+/// REQUIRE_FULL_SUBGROUPS, VkPipelineShaderStageRequiredSubgroupSizeCreateInfo; the local size in X, one row of all the threads
+/// (`T::identity`), a multiple of 32).
+fn whole_subgroups(program: &ComputeProgram) -> bool {
+    program.regs().map_or(false, |regs| {
+        let threads: u64 = regs.num_thread.iter().map(|&x| u64::from((x & 0xFFFF).max(1))).product();
+        threads % 32 == 0
+    })
+}
+
 fn header(c: &runtime_vk::Ctx, program: &ComputeProgram) -> BinaryHeader {
     BinaryHeader {
         stage: vk::ShaderStageFlags::COMPUTE.as_raw(),
         next_stage: 0,
         spirv_hash: program.cs.spirv_hash,
         bindings_hash: bindings_hash(program.flags, &program.bindings),
-        subgroup_size: if c.wants_subgroup32(vk::ShaderStageFlags::COMPUTE) { 32 } else { 0 },
+        subgroup_size: if c.wants_subgroup32(vk::ShaderStageFlags::COMPUTE) || (c.compute_full32 && whole_subgroups(program)) { 32 } else { 0 },
         ps_facts: PsFacts::default(),
     }
 }
 
+/// The program's own set layout and the pipeline layout; a bindless program's pipeline layout is `[the bindless set, its own
+/// set]` and the fixed push range (`native_frame::bindless`, contract C2).
 fn layouts(c: &runtime_vk::Ctx, program: &ComputeProgram) -> Result<(vk::DescriptorSetLayout, vk::PipelineLayout), Refusal> {
     let bad = |why: &str| Refusal::with(refusal::LAYOUT, why);
     let mut slots = BTreeSet::new();
@@ -96,11 +111,31 @@ fn layouts(c: &runtime_vk::Ctx, program: &ComputeProgram) -> Result<(vk::Descrip
         return Err(bad("push_descriptors_over_limit"));
     }
     let flags = vk::DescriptorSetLayoutCreateFlags::from_raw(program.flags);
-    let set_layout = unsafe { c.device.create_descriptor_set_layout(
-        &vk::DescriptorSetLayoutCreateInfo::default().flags(flags).bindings(&bindings), None,
-    ) }.map_err(|e| Refusal::with(refusal::LAYOUT, format!("{e:?}")))?;
-    let set_layouts = [set_layout];
-    let info = vk::PipelineLayoutCreateInfo::default().set_layouts(&set_layouts);
+    let bindless = program.cs.key_spec().is_ok_and(|s| s.bindless);
+    // The fixed layout is the bindless set and the one push range: no set of the program's own.
+    let set_layout = if bindless {
+        vk::DescriptorSetLayout::null()
+    } else {
+        unsafe { c.device.create_descriptor_set_layout(
+            &vk::DescriptorSetLayoutCreateInfo::default().flags(flags).bindings(&bindings), None,
+        ) }.map_err(|e| Refusal::with(refusal::LAYOUT, format!("{e:?}")))?
+    };
+    let table = if bindless {
+        match crate::gpu::native_frame::bindless::set_layout() {
+            Ok(l) => l,
+            Err(e) => {
+                unsafe { c.device.destroy_descriptor_set_layout(set_layout, None) };
+                return Err(Refusal::with(refusal::LAYOUT, e));
+            }
+        }
+    } else {
+        vk::DescriptorSetLayout::null()
+    };
+    let both = [table, set_layout];
+    let own = [set_layout];
+    let info = vk::PipelineLayoutCreateInfo::default()
+        .set_layouts(if bindless { &both[..1] } else { &own })
+        .push_constant_ranges(if bindless { &crate::gpu::native_frame::bindless::PUSH_RANGE } else { &[] });
     match unsafe { c.device.create_pipeline_layout(&info, None) } {
         Ok(layout) => Ok((set_layout, layout)),
         Err(e) => {
@@ -117,12 +152,24 @@ fn create(c: &runtime_vk::Ctx, d: &Device, program: &ComputeProgram, code_type: 
     }
     let regs = program.regs()?;
     let (set_layout, pipeline_layout) = layouts(c, program)?;
-    let set_layouts = [set_layout];
-    let interface = Interface { set_layouts: &set_layouts, push_ranges: &[], layout_generation: 0 };
-    let subgroup = c.wants_subgroup32(vk::ShaderStageFlags::COMPUTE).then_some(32);
-    match unsafe { d.create_stage(&interface, vk::ShaderStageFlags::COMPUTE, vk::ShaderStageFlags::empty(), code_type, bytes, subgroup) } {
+    let (bindless, addresses) = program.cs.key_spec().map_or((false, false), |s| (s.bindless, s.addresses));
+    let table = if bindless { crate::gpu::native_frame::bindless::set_layout().unwrap_or_default() } else { vk::DescriptorSetLayout::null() };
+    let both = [table, set_layout];
+    let interface = Interface {
+        set_layouts: if bindless { &both[..1] } else { &both[1..] },
+        push_ranges: if bindless { &crate::gpu::native_frame::bindless::PUSH_RANGE } else { &[] },
+        layout_generation: 0,
+    };
+    let whole = whole_subgroups(program);
+    if whole && !c.compute_full32 {
+        destroy_layouts(c, set_layout, pipeline_layout);
+        return Err(Refusal::new(refusal::LANE_IDENTITY_DEVICE));
+    }
+    let full = whole && c.compute_full32;
+    let subgroup = (full || c.wants_subgroup32(vk::ShaderStageFlags::COMPUTE)).then_some(32);
+    match unsafe { d.create_stage_full(&interface, vk::ShaderStageFlags::COMPUTE, vk::ShaderStageFlags::empty(), code_type, bytes, subgroup, full) } {
         Ok(shader) => Ok(ComputeObject {
-            shader, set_layout, pipeline_layout, push: program.push, sgpr_pc: program.sgpr_pc,
+            shader, set_layout, pipeline_layout, push: program.push, sgpr_pc: program.sgpr_pc, bindless, addresses,
             local_size: [regs.num_thread[0] & 0xFFFF, regs.num_thread[1] & 0xFFFF, regs.num_thread[2] & 0xFFFF],
         }),
         Err(e) => {

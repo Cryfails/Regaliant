@@ -364,7 +364,46 @@ fn pixel_input_controls(vs: &[u8], ps: &[u8]) -> Result<Vec<rdna::translate::PsI
     }
 }
 
-pub(super) fn canonical_program(mut program: Program) -> Result<Program, String> {
+static BINDLESS_RECORDS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The store this process builds or reads holds bindless programs (`Spec::bindless`: images and samplers are elements of
+/// the bindless set, `native_frame::bindless`): every canonical record is of that form. Set once, from the name of the
+/// store's root folder (`bindless-*`, see `shared::bindless_root`), before any record is made canonical.
+pub(crate) fn set_bindless_records(on: bool) {
+    BINDLESS_RECORDS.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether this process builds or reads a store of bindless programs (`set_bindless_records`).
+pub(crate) fn bindless_records() -> bool {
+    BINDLESS_RECORDS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Makes a canonical record's layout the one its bindless translation has: the program's own set holds no image or
+/// sampler descriptor (`layout::layout`), and the stored translation check compares the same.
+pub(super) fn bindless_layout(program: &mut Program) -> Result<(), String> {
+    if !program.vs.key_spec()?.bindless {
+        return Ok(());
+    }
+    let translate = |p: &super::StageRecord| crate::gpu::shaders::translate_code_unkept(&p.code, p.code_hash, p.key_spec()?);
+    let vs = translate(&program.vs)?;
+    let ps = program.ps.as_ref().map(translate).transpose()?;
+    (program.flags, program.sgpr_pc, program.bindings) = super::layout::layout(&vs, ps.as_ref(), program.push);
+    Ok(())
+}
+
+pub(super) fn canonical_program(program: Program) -> Result<Program, String> {
+    let mut program = canonical_plain(program)?;
+    if BINDLESS_RECORDS.load(std::sync::atomic::Ordering::Relaxed) {
+        for stage in std::iter::once(&mut program.vs).chain(program.ps.as_mut()) {
+            let mut spec = stage.key_spec()?;
+            spec.bindless = true;
+            stage.spec = spec.to_words();
+        }
+    }
+    Ok(program)
+}
+
+fn canonical_plain(mut program: Program) -> Result<Program, String> {
     program.vs.original_modules.push((program.vs.spec.clone(), program.vs.spirv_hash));
     if let Some(ps) = &mut program.ps {
         ps.original_modules.push((ps.spec.clone(), ps.spirv_hash));

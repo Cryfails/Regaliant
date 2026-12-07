@@ -283,9 +283,19 @@ impl SavedInput {
 
     /// `add`, with whether the stages' descriptors fit a push layout asked of `push_fits` (the device's limit).
     fn add_with(&mut self, push_fits: PushFits, at: u64, prim: u32, vs: Stage, ps: Option<Stage>, ctx: &dyn Fn(u32) -> u32, instance_slot: Option<u8>) -> Result<Made, &'static str> {
+        self.add_family(push_fits, Family(at, 0), prim, vs, ps, ctx, instance_slot)
+    }
+
+    /// `add` for the dyn_buffers form of the same draw's pair (the stages' buffers read by device address, `Spec::addresses`): a
+    /// family of its own, so the plain form's row and counts stay. The stages must have been translated in that form.
+    pub(crate) fn add_address_form(&mut self, at: u64, prim: u32, vs: Stage, ps: Option<Stage>, ctx: &dyn Fn(u32) -> u32, instance_slot: Option<u8>) -> Result<Made, &'static str> {
+        self.add_family(crate::gpu::exec::push_fits_out, Family(at, 1), prim, vs, ps, ctx, instance_slot)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn add_family(&mut self, push_fits: PushFits, family: Family, prim: u32, vs: Stage, ps: Option<Stage>, ctx: &dyn Fn(u32) -> u32, instance_slot: Option<u8>) -> Result<Made, &'static str> {
         let (program, vs_header, ps_header, controls, push) = record_of(push_fits, prim, &vs, ps.as_ref(), ctx, instance_slot)?;
         let id = program.id();
-        let family = Family(at, 0);
         let row = PairRow {
             id, vs: program.vs.id(), ps: program.ps.as_ref().map(StageRecord::id), draws: 1, store_ids: program.store_ids.clone(),
         };
@@ -387,7 +397,7 @@ fn record_of(
         controls = controls_from_registers(record, ctx)?;
     }
     let push = push_fits(&[vs.prepared.output()].into_iter().chain(ps.map(|ps| ps.prepared.output())).collect::<Vec<_>>());
-    let (flags, sgpr_pc, bindings) = super::layout::layout_out(vs.prepared.output(), ps.map(|ps| ps.prepared.output()), push);
+    let (flags, sgpr_pc, bindings) = super::layout::layout_out((vs.prepared.output(), vs.prepared.spec().bindless), ps.map(|ps| (ps.prepared.output(), ps.prepared.spec().bindless)), push);
     let program = Program {
         vs: vs_record, ps: ps_record, push, sgpr_pc, flags, bindings,
         store_ids: NativeTags::from([NativeTag::Unformed(Unformed::SavedFrame)]),
@@ -439,6 +449,12 @@ pub(crate) fn shared_key_origin(
         }
     })?;
     let origin = if game_file { super::shared::Origin::GameFile } else { super::shared::Origin::of(&canon) };
+    // A bindless program's layout is the one fixed layout (`layout::native_layout`), whatever the stages the draw prepared hold.
+    let mut canon = canon;
+    if canon.vs.key_spec().is_ok_and(|s| s.bindless) {
+        (canon.flags, canon.sgpr_pc, canon.bindings) = super::layout::native_layout();
+        canon.push = true;
+    }
     super::shared::SharedKey::of_origin(&canon, origin).map(|key| key.0).map_err(|_| "shader_control_differs")
 }
 

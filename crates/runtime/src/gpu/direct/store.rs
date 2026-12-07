@@ -15,9 +15,6 @@ pub(crate) mod compute;
 pub(crate) mod computevk;
 pub(crate) mod fromsave;
 pub(in crate::gpu::native_pass) mod kinds;
-// Not called by `compute::lower` yet: calling it there refuses 38 of the 103 title shapes that are built today (their DPP, lane-read
-// and addtid forms are not all measured), which the milestone's byte-identical rule does not allow. The lead decides (see lanes.rs).
-#[allow(dead_code)]
 mod lanes;
 pub(crate) mod lax;
 pub(crate) mod layout;
@@ -293,6 +290,11 @@ impl Program {
             }
         }
         hash.finish()
+    }
+
+    /// The program's images and samplers are in the bindless set (`Spec::bindless` of its stages).
+    pub(super) fn bindless(&self) -> bool {
+        self.vs.key_spec().is_ok_and(|s| s.bindless)
     }
 
     fn validate(&self) -> Result<(), String> {

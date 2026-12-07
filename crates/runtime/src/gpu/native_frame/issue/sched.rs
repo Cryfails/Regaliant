@@ -220,6 +220,9 @@ pub struct Consumers {
 
 /// Everything the walk touches, behind one lock. Fields are declared in drop order: the consumers (which may hold
 /// device objects) go before the recorder and the arena.
+/// RESEARCH PROBE: the USE code of a key-miss descriptor's words (the literal in `rdna::kernels::desc_resolve`).
+const USE_KEYMISS_WORDS: u32 = 100;
+
 pub struct World {
     pub images: Box<dyn ImageStore>,
     pub shaders: Box<dyn ShaderStore>,
@@ -248,10 +251,15 @@ impl World {
     /// Runs `f` with the seam's context and the two consumers.
     pub fn with_ctx<R>(&mut self, f: impl FnOnce(&mut Ctx<'_>, &mut dyn DrawConsumer, &mut dyn DispatchConsumer) -> R) -> R {
         let World { images, shaders, draw, dispatch, rec, holes, arena, unrun, .. } = self;
-        let (unknown, noted) = (unrun.unknown, unrun.log.len());
+        let (unknown, ranged, noted) = (unrun.unknown, unrun.ranged, unrun.log.len());
+        let (ring, notes) = (rec.ring().address(), rec.ring().notes());
         let mut cx = Ctx::replay(Io { arena: &*arena, rec: &mut *rec as &mut dyn Recorder, holes: &mut *holes as &mut dyn HoleSink }, &mut **images, &**shaders, unrun);
+        cx.ring = ring;
+        cx.notes = Some(notes);
         let result = f(&mut cx, &mut **draw, &mut **dispatch);
-        if unrun.unknown != unknown {
+        // A command that ran and wrote where only the device knows (`Unrun::device_ranged`) leaves every fill proof void as an
+        // unknown writer does.
+        if unrun.unknown != unknown || unrun.ranged != ranged {
             images.memory_write_unknown();
         } else {
             for &(base, end, _) in &unrun.log[noted..] {
@@ -293,44 +301,21 @@ impl World {
         Ok(())
     }
 
+    /// The holes the frame's shaders put in the refusal ring. Called once at frame close, after the final fence (replay
+    /// and test builds).
+    pub fn holes_after_fence(&mut self) {
+        let (found, uses) = self.rec.ring().after_fence();
+        self.holes.0.extend(found);
+        // The replay's strict check of what GPU-resolved reads bound, against the books as they were at each command.
+        self.holes.0.extend(crate::gpu::native_frame::resolve::strict_check(&uses.iter().copied().filter(|u| u.code != USE_KEYMISS_WORDS).collect::<Vec<_>>(), &self.unrun));
+    }
+
     /// What a session keeps after a frame: the consumers, the recorder and the arena (the frame's holes and tallies are
     /// read before this).
     pub fn into_parts(self) -> (Consumers, VkRecorder, GpuArena) {
         let World { images, shaders, draw, dispatch, rec, arena, .. } = self;
         (Consumers { images, shaders, draw, dispatch }, rec, arena)
     }
-    /// Reads a range the recorded work wrote back into the CPU view, for a consumer that asked for it: the recorded
-    /// work is submitted and waited (a segment end), the bytes a shader or draw wrote (the stale pieces) come from
-    /// the device, the others stay the CPU's. Each stale piece is then the CPU view's. Costs one submit and one wait.
-    pub fn read_back_view(&mut self, host: &FileHost, r: GuestRange) -> Result<(), &'static str> {
-        if r.len == 0 {
-            return Ok(());
-        }
-        self.flush_pending();
-        self.close_draw();
-        let start = r.base & !3;
-        let end = r.base.checked_add(r.len).and_then(|e| e.checked_add(3)).ok_or(hole::ARENA_GAP)? & !3;
-        let b = self.arena.locate(GuestRange { base: start, len: end - start })?;
-        let mut dev = vec![0u8; (end - start) as usize];
-        self.rec.read_back(b, &mut dev)?;
-        let stale = self.arena.written.pieces(start, end);
-        if !stale.is_empty() {
-            let mut cpu = vec![0u8; dev.len()];
-            host.read_bytes(start, &mut cpu);
-            let bytes = splice(start, &dev, &cpu, &stale);
-            for (i, d) in bytes.chunks_exact(4).enumerate() {
-                let a = start + 4 * i as u64;
-                if stale.iter().any(|&(s, e)| s < a + 4 && a < e) {
-                    host.wr32(a, u32::from_le_bytes([d[0], d[1], d[2], d[3]]));
-                }
-            }
-            for &(s, e) in &stale {
-                self.arena.written.clear(s, e);
-            }
-        }
-        Ok(())
-    }
-
     /// Notes a CP write of `words` at `addr`; adjacent dwords join the run held back.
     fn cp_write(&mut self, addr: u64, words: &[u32]) {
         if let Some((a, w)) = &mut self.pending {
@@ -342,22 +327,6 @@ impl World {
         self.flush_pending();
         self.pending = Some((addr, words.to_vec()));
     }
-
-}
-
-/// The bytes of `base..base + dev.len()`: the device's where a stale piece (guest range) covers them, the CPU's
-/// elsewhere. `dev` and `cpu` are the same length and start at `base`.
-pub fn splice(base: u64, dev: &[u8], cpu: &[u8], stale: &[(u64, u64)]) -> Vec<u8> {
-    let mut out = cpu.to_vec();
-    for &(s, e) in stale {
-        let lo = s.max(base);
-        let hi = e.min(base + dev.len() as u64);
-        if lo < hi {
-            let (a, b) = ((lo - base) as usize, (hi - base) as usize);
-            out[a..b].copy_from_slice(&dev[a..b]);
-        }
-    }
-    out
 }
 
 /// `World` holds trait objects of the lanes that are not `Send`. The baton lets one thread at a time run, and every
@@ -583,30 +552,15 @@ impl CommandHook for Hook {
         }
         let mut w = self.sh.world();
         w.flush_pending();
-        w.unrun.cmd = at.seq;
-        w.images.set_command(at.seq);
-        let mut v = w.with_ctx(|cx, draw, _| draw.draw(&at, c, cx));
-        // `--run-all`: a draw that asks for ranges is called again once they are in the CPU view (it bounds its own asks).
-        loop {
-            let wants = w.draw.take_wants();
-            if wants.is_empty() {
-                break;
-            }
-            for r in wants {
-                if let Err(n) = w.read_back_view(&self.sh.host, r) {
-                    let mut h = Hole::new(n, r.base);
-                    h.at = Some(at);
-                    w.holes.hole(h);
-                }
-            }
-            v = w.with_ctx(|cx, draw, _| draw.draw(&at, c, cx));
-        }
-        let tainted = w.unrun.taint.is_tainted(at.seq);
+        w.unrun.cmd = at.cmd();
+        w.images.set_command(at.cmd());
+        let v = w.with_ctx(|cx, draw, _| draw.draw(&at, c, cx));
+        let tainted = w.unrun.taint.is_tainted(at.cmd());
         if tainted && v == Verdict::Done {
             w.tainted_at.push((at, false));
         }
         if w.unrun.run_all && let Verdict::Skip(n) | Verdict::SkipDetail(n, _) = v {
-            let hole = w.holes.0.iter().rev().take(4).find(|h| h.at.is_some_and(|a| a.seq == at.seq)).map_or_else(|| n.to_string(), |h| h.name.clone());
+            let hole = w.holes.0.iter().rev().take(4).find(|h| h.at.is_some_and(|a| a.seq == at.seq && a.queue == at.queue)).map_or_else(|| n.to_string(), |h| h.name.clone());
             w.refused_at.push((at, false, n, hole));
         }
         w.draws.note_taint(v, tainted);
@@ -624,37 +578,19 @@ impl DispatchSink for DispatchAdapter {
         self.sh.baton.progress();
         let mut w = self.sh.world();
         w.flush_pending();
-        w.unrun.cmd = at.seq;
-        w.images.set_command(at.seq);
-        let mut v = w.with_ctx(|cx, draw, dispatch| {
+        w.unrun.cmd = at.cmd();
+        w.images.set_command(at.cmd());
+        let v = w.with_ctx(|cx, draw, dispatch| {
             draw.close(cx);
             // A skipped dispatch notes the ranges it would have written (the consumer's duty, see `Unrun`).
             dispatch.dispatch(at, d, program, regs, cx)
         });
-        // A consumer that asks for ranges is called again once they are in the CPU view (it bounds its own asks).
-        loop {
-            let wants = w.dispatch.take_wants();
-            if wants.is_empty() {
-                break;
-            }
-            for r in wants {
-                if let Err(n) = w.read_back_view(&self.sh.host, r) {
-                    let mut h = Hole::new(n, r.base);
-                    h.at = Some(*at);
-                    w.holes.hole(h);
-                }
-            }
-            v = w.with_ctx(|cx, draw, dispatch| {
-                draw.close(cx);
-                dispatch.dispatch(at, d, program, regs, cx)
-            });
-        }
-        let tainted = w.unrun.taint.is_tainted(at.seq);
+        let tainted = w.unrun.taint.is_tainted(at.cmd());
         if tainted && v == Verdict::Done {
             w.tainted_at.push((*at, true));
         }
         if w.unrun.run_all && let Verdict::Skip(n) | Verdict::SkipDetail(n, _) = v {
-            let hole = w.holes.0.iter().rev().take(4).find(|h| h.at.is_some_and(|a| a.seq == at.seq)).map_or_else(|| n.to_string(), |h| h.name.clone());
+            let hole = w.holes.0.iter().rev().take(4).find(|h| h.at.is_some_and(|a| a.seq == at.seq && a.queue == at.queue)).map_or_else(|| n.to_string(), |h| h.name.clone());
             w.refused_at.push((*at, true, n, hole));
         }
         w.dispatches.note_taint(v, tainted);
@@ -663,7 +599,7 @@ impl DispatchSink for DispatchAdapter {
 
     fn skipped(&mut self, at: &At, addr: u64, regs: &Regs, why: &'static str) {
         let mut w = self.sh.world();
-        w.unrun.cmd = at.seq;
+        w.unrun.cmd = at.cmd();
         w.with_ctx(|cx, _, dispatch| dispatch.skipped_before(at, addr, regs, why, cx));
     }
 }
@@ -1009,20 +945,6 @@ mod tests {
             3,
         );
         assert_eq!(log, vec!["2 gave 1", "1 gave 2", "0 met"]);
-    }
-
-    #[test]
-    fn splice_takes_device_bytes_only_where_a_stale_piece_lies() {
-        let dev = [0xD0u8; 16];
-        let cpu = [0xC0u8; 16];
-        let out = splice(0x100, &dev, &cpu, &[(0x102, 0x105), (0x10e, 0x120)]);
-        let mut want = [0xC0u8; 16];
-        want[2..5].fill(0xD0);
-        want[14..].fill(0xD0);
-        assert_eq!(out, want.to_vec(), "pieces are cut to the range, bytes inside one dword stay split");
-        assert_eq!(splice(0x100, &dev, &cpu, &[]), cpu.to_vec());
-        assert_eq!(splice(0x100, &dev, &cpu, &[(0x50, 0x100), (0x110, 0x120)]), cpu.to_vec(), "pieces outside the range change nothing");
-        assert_eq!(splice(0x100, &dev, &cpu, &[(0x0, 0x1000)]), dev.to_vec());
     }
 
     #[test]

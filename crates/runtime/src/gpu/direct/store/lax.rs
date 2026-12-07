@@ -75,9 +75,9 @@ pub(crate) fn parse_entry(text: &str) -> Vec<&'static str> {
     text.lines().filter_map(|l| known(l.split_whitespace().next()?)).collect()
 }
 
-/// The first cross-lane form of a program no measurement proves (`lanes::unproven_cross_lane`), by its key.
-pub(crate) fn unproven_cross_lane(insts: &[rdna::Inst], wave64: bool, group_threads: u64) -> Option<String> {
-    super::lanes::unproven_cross_lane(insts, wave64, group_threads)
+/// The first cross-lane form of a program the store's cross-lane check refuses (`lanes::scan`), by its key.
+pub(crate) fn unproven_cross_lane(insts: &[rdna::Inst], wave64: bool, group_threads: u64, lds_bytes: u64) -> Option<String> {
+    super::lanes::scan(insts, wave64, group_threads, lds_bytes).refused
 }
 
 #[cfg(test)]

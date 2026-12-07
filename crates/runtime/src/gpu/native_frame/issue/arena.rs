@@ -14,7 +14,8 @@
 //! * the CPU view (`FileHost`: the frame's blocks with the CP writes walked so far), which descriptors, program
 //!   words and detile input are read from ([`Arena::read`]).
 //! A range a shader wrote ([`Written`]) is not in the CPU view: reading it through `read` is refused by name
-//! (`desc_block_gpu_written`), and the walk reads a word of it back from the device when a wait, a CP read or a consumer asks.
+//! (`desc_gpu_written_load`). A native command that stands on such a word never reads it on the CPU: the descriptor resolver
+//! kernel follows the chain on the device, through the device run table (`GpuArena::device_runs`, `resolve.rs`).
 
 use super::super::compute::{GuestRange, refusal};
 use super::super::file_host::{BLOCK_BYTES, FileHost};
@@ -146,6 +147,10 @@ pub struct PageVersions {
     /// The stamp of the last change noted for everything (a new frame, a bulk change).
     floor: std::sync::atomic::AtomicU64,
     pages: Mutex<HashMap<u64, u64>>,
+    /// Ranges whose first change matters to one reader (a proven copy's source): id to range. A change that touches one ends
+    /// the watch, a bulk change elsewhere does not (the floor above would end every copy's claim at once).
+    watched: Mutex<BTreeMap<u64, (u64, u64)>>,
+    next_watch: std::sync::atomic::AtomicU64,
 }
 
 impl PageVersions {
@@ -155,14 +160,36 @@ impl PageVersions {
         self.now.load(Ordering::Acquire)
     }
 
+    /// Starts watching `start..end`: the id is live until a change touches the range (or everything changes).
+    pub fn watch(&self, start: u64, end: u64) -> u64 {
+        let id = self.next_watch.fetch_add(1, Ordering::AcqRel) + 1;
+        self.watched.lock().insert(id, (start, end));
+        id
+    }
+
+    /// Whether nothing changed in the range of watch `id` since it began.
+    pub fn watching(&self, id: u64) -> bool {
+        self.watched.lock().contains_key(&id)
+    }
+
+    pub fn unwatch(&self, id: u64) {
+        self.watched.lock().remove(&id);
+    }
+
     /// The bytes of `start..end` changed (call after they did).
     pub fn changed(&self, start: u64, end: u64) {
         if start >= end {
             return;
         }
+        {
+            let mut w = self.watched.lock();
+            if !w.is_empty() {
+                w.retain(|_, &mut (s, e)| !(s < end && start < e));
+            }
+        }
         let (first, last) = (start / VERSION_PAGE, (end - 1) / VERSION_PAGE);
         if last - first >= VERSION_PAGES_MAX {
-            self.changed_all();
+            self.changed_all_pages();
             return;
         }
         let mut pages = self.pages.lock();
@@ -174,6 +201,11 @@ impl PageVersions {
 
     /// Everything may have changed (another frame, another list of blocks).
     pub fn changed_all(&self) {
+        self.watched.lock().clear();
+        self.changed_all_pages();
+    }
+
+    fn changed_all_pages(&self) {
         let mut pages = self.pages.lock();
         let v = self.now.fetch_add(1, Ordering::AcqRel) + 1;
         self.floor.store(v, Ordering::Release);
@@ -205,6 +237,9 @@ impl PageVersions {
 pub struct Written {
     any: AtomicBool,
     set: Mutex<RangeSet>,
+    /// The parts of `set` a proven copy made from other memory (`copyproof.rs`): by destination start, with the watch (`PageVersions::watch`)
+    /// of its source. A later write over a destination drops it; a change to its source ends the watch and voids it.
+    fwd: Mutex<BTreeMap<u64, (super::super::copyproof::Copied, u64)>>, // by destination start: the copy and the watch id of its source
     /// Where a change of the set is noted (reads of a range turn refused when it is written, and readable again when it
     /// is cleared).
     versions: Option<Arc<PageVersions>>,
@@ -217,11 +252,67 @@ impl Written {
     }
 
     pub fn add(&self, start: u64, end: u64) {
+        self.drop_forwards(start, end);
         self.set.lock().add(start, end);
         self.any.store(true, Ordering::Release);
         if let Some(v) = &self.versions {
             v.changed(start, end);
         }
+    }
+
+    /// A write over `start..end`: no copy forwarded there holds any more.
+    fn drop_forwards(&self, start: u64, end: u64) {
+        let mut f = self.fwd.lock();
+        if f.is_empty() {
+            return;
+        }
+        let hit: Vec<u64> = f.iter().filter(|(_, (c, _))| (c.dst.base < end && start < c.dst.base + c.dst.len) || (c.src.base < end && start < c.src.base + c.src.len)).map(|(k, _)| *k).collect();
+        for k in hit {
+            if let (Some((_, id)), Some(v)) = (f.remove(&k), &self.versions) {
+                v.unwatch(id);
+            }
+        }
+    }
+
+    /// The dispatch recorded just now copied `c` (call after its write was noted). Nothing is forwarded without a version clock.
+    pub fn set_forward(&self, c: &super::super::copyproof::Copied) {
+        let Some(v) = &self.versions else { return };
+        self.drop_forwards(c.dst.base, c.dst.base + c.dst.len);
+        let id = v.watch(c.src.base, c.src.base + c.src.len);
+        self.fwd.lock().insert(c.dst.base, (c.clone(), id));
+    }
+
+    /// The address of the dword a forwarded copy made the dword at `addr` from, while its source and destination are unchanged.
+    pub fn forward_source(&self, addr: u64) -> Option<u64> {
+        let v = self.versions.as_ref()?;
+        let f = self.fwd.lock();
+        let (_, (c, id)) = f.range(..=addr).next_back()?;
+        if addr >= c.dst.base + c.dst.len || !v.watching(*id) {
+            return None;
+        }
+        Some(c.source_of(addr))
+    }
+
+    /// Whether `start..end` is written and every written part of it is forwarded.
+    pub fn forwarded(&self, start: u64, end: u64) -> bool {
+        let Some(v) = &self.versions else { return false };
+        let pieces = self.pieces(start, end);
+        if pieces.is_empty() {
+            return false;
+        }
+        let f = self.fwd.lock();
+        pieces.into_iter().all(|(a, b)| {
+            let mut at = a;
+            while at < b {
+                let Some((_, (c, id))) = f.range(..=at).next_back() else { return false };
+                let end = c.dst.base + c.dst.len;
+                if at >= end || !v.watching(*id) {
+                    return false;
+                }
+                at = end;
+            }
+            true
+        })
     }
 
     /// One relaxed load while nothing was written yet.
@@ -240,6 +331,7 @@ impl Written {
 
     /// `start..end` is no longer written as far as the CPU view goes (it was read back into it).
     pub fn clear(&self, start: u64, end: u64) {
+        self.drop_forwards(start, end);
         self.set.lock().remove(start, end);
         if let Some(v) = &self.versions {
             v.changed(start, end);
@@ -619,6 +711,27 @@ pub struct GpuArena {
     subs: HashMap<(u32, u64), u32>,
     pub written: Arc<Written>,
     pub stats: ArenaStats,
+    /// A number that grows with every change to where guest memory lies on the device (a frame load, a frame-space block, a
+    /// range the frame space holds): the run table the resolver kernel reads is sent again when it differs.
+    devver: u64,
+    /// The device run table of `devver`.
+    dev_cache: std::sync::Mutex<Option<(u64, Arc<Vec<DevRun>>)>>,
+}
+
+/// One run of the device run table (`GpuArena::device_runs`): a guest range that lies in one device buffer, with the buffer's
+/// device address at its start.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DevRun {
+    pub start: u64,
+    pub end: u64,
+    pub dev: u64,
+}
+
+/// The device run table: sorted and disjoint, with a version number that changes when it does.
+#[derive(Clone, Debug)]
+pub struct DeviceRuns {
+    pub version: u64,
+    pub runs: Arc<Vec<DevRun>>,
 }
 
 impl GpuArena {
@@ -678,6 +791,8 @@ impl GpuArena {
             subs: HashMap::new(),
             written: Arc::new(Written::tracked(host.versions())),
             stats: ArenaStats::default(),
+            devver: 1,
+            dev_cache: std::sync::Mutex::new(None),
         };
         // (On an error the arena's drop frees the runs.)
         arena.load_frame(first, &RangeSet::default())?;
@@ -752,6 +867,7 @@ impl GpuArena {
         self.subs.clear();
         self.written = Arc::new(Written::tracked(self.vers.clone()));
         self.space = FrameSpace::default();
+        self.devver += 1;
         self.stats = stats;
         // (After the frame's holes, list and written set are in: a read made before them is stale.)
         self.vers.changed_all();
@@ -766,6 +882,37 @@ impl GpuArena {
     /// The runs seen through the current frame's blocks.
     pub fn table(&self) -> Arc<LiveTable> {
         self.table.clone()
+    }
+
+    /// The runs the device holds guest memory in, as a sorted table of the pieces `locate` finds: each live part of an arena
+    /// run (the blocks the frame lists, merged where they touch inside one run) and each part of a frame-space block the frame
+    /// wrote. A range lies in exactly one piece when `locate` places it (the twin of `RunTable::find`); the resolver kernel
+    /// searches the same table on the device. The table is made again only when `devver` changed.
+    pub fn device_runs(&self) -> DeviceRuns {
+        let mut cache = self.dev_cache.lock().unwrap();
+        if let Some((v, runs)) = cache.as_ref() {
+            if *v == self.devver {
+                return DeviceRuns { version: *v, runs: runs.clone() };
+            }
+        }
+        let c = ctx();
+        let mut out: Vec<DevRun> = Vec::new();
+        for r in &self.runs {
+            let addr = c.buffer_address(r.buffer);
+            for (s, e) in self.table.live.pieces(r.base, r.base + r.len) {
+                out.push(DevRun { start: s, end: e, dev: addr + (s - r.base) });
+            }
+        }
+        for (&block, (buffer, _)) in &self.space_bufs {
+            let addr = c.buffer_address(*buffer);
+            for (s, e) in self.space.written.pieces(block, block + BLOCK_BYTES) {
+                out.push(DevRun { start: s, end: e, dev: addr + (s - block) });
+            }
+        }
+        out.sort_unstable_by_key(|r| r.start);
+        let runs = Arc::new(out);
+        *cache = Some((self.devver, runs.clone()));
+        DeviceRuns { version: self.devver, runs }
     }
 
     /// (buffer, guest base, length) of each run: the recorder maps a buffer range back to guest memory with it.
@@ -785,6 +932,7 @@ impl GpuArena {
                 if new && !self.space_bufs.contains_key(&block) {
                     let (buffer, memory) = ctx().device_buffer(BLOCK_BYTES, arena_usage()).map_err(|_| ARENA_FRAME_SPACE_ALLOC)?;
                     self.space_bufs.insert(block, (buffer, memory));
+                    self.devver += 1;
                     added = Some((buffer, block, BLOCK_BYTES));
                 }
                 let buffer = self.space_bufs[&block].0;
@@ -801,6 +949,7 @@ impl GpuArena {
         let block = r.base & !(BLOCK_BYTES - 1);
         if self.space_bufs.contains_key(&block) {
             self.space.note_written(block, r);
+            self.devver += 1;
             // A range the frame space now holds is readable.
             self.vers.changed(r.base, r.base + r.len);
         }
@@ -849,7 +998,7 @@ impl Arena for GpuArena {
         }
         self.space.place_read(&*self.table, r)?;
         if self.written.overlaps(r.base, r.base + r.len) {
-            return Err(refusal::DESC_BLOCK_GPU_WRITTEN);
+            return Err(refusal::DESC_GPU_WRITTEN_LOAD);
         }
         self.host.read_bytes(r.base, out);
         Ok(())
@@ -871,6 +1020,22 @@ impl Arena for GpuArena {
 
     fn gpu_written_pieces(&self, r: GuestRange) -> Vec<(u64, u64)> {
         self.written.pieces(r.base, r.base.saturating_add(r.len))
+    }
+
+    fn forward_source(&self, addr: u64) -> Option<u64> {
+        self.written.forward_source(addr)
+    }
+
+    fn forwarded(&self, r: GuestRange) -> bool {
+        self.written.forwarded(r.base, r.base.saturating_add(r.len))
+    }
+
+    fn set_forward(&self, c: &super::super::copyproof::Copied) {
+        self.written.set_forward(c);
+    }
+
+    fn device_runs(&self) -> Option<DeviceRuns> {
+        Some(GpuArena::device_runs(self))
     }
 
     fn save_hole(&self, r: GuestRange) -> Option<&str> {
@@ -990,6 +1155,33 @@ mod tests {
     use super::*;
 
     const B: u64 = BLOCK_BYTES;
+
+    #[test]
+    fn a_proven_copy_makes_its_destination_the_words_of_its_source_until_either_changes() {
+        use super::super::super::copyproof::Copied;
+        let versions = Arc::new(PageVersions::default());
+        let w = Written::tracked(versions.clone());
+        // 72 elements of 4 bytes copied to 0x10000 from 0x20000 by `e mod 8`.
+        let c = Copied::plain(0x10000, 0x20000, 288, Some(8));
+        w.add(0x10000, 0x10400);
+        assert!(!w.forwarded(0x10000, 0x10020));
+        assert_eq!(w.forward_source(0x10000), None);
+        w.set_forward(&c);
+        assert_eq!(w.forward_source(0x10000 + 4 * 9), Some(0x20000 + 4));
+        assert_eq!(w.forward_source(0x10000 + 288), None);
+        // Every written part of the range is a copy: the range is forwarded; one that reaches written bytes no copy covers is not.
+        assert!(w.forwarded(0x10000, 0x10000 + 288));
+        assert!(!w.forwarded(0x10000, 0x10400));
+        // A change to the source voids the copy.
+        versions.changed(0x20000, 0x20004);
+        assert_eq!(w.forward_source(0x10000), None);
+        assert!(!w.forwarded(0x10000, 0x10020));
+        // A later shader write over the destination drops it.
+        w.set_forward(&c);
+        assert!(w.forwarded(0x10000, 0x10020));
+        w.add(0x10040, 0x10044);
+        assert_eq!(w.forward_source(0x10000), None);
+    }
 
     #[test]
     fn range_set_merges_and_finds_overlaps() {

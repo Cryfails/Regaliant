@@ -45,7 +45,7 @@ impl Request {
             let store: PathBuf = match (verb, args.next().filter(|p| !p.is_empty() && !p.starts_with("--"))) {
                 (_, Some(p)) => p.into(),
                 (super::wholetool::Verb::Dry, None) => PathBuf::new(),
-                (super::wholetool::Verb::Build, None) => return Err(usage.into()),
+                (super::wholetool::Verb::Build | super::wholetool::Verb::Compute, None) => return Err(usage.into()),
             };
             return Ok(Self { build: false, prepare: false, compute: false, shared: None, whole: Some(verb), input, store, family: Family(0, 0) });
         }

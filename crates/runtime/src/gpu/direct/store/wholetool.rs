@@ -33,12 +33,17 @@ impl PairPlan<'_> {
     }
 }
 
-/// The most records one pair may make. A pair over it is refused whole (`variant_product_over_cap`): the product of its
-/// stages' variants is never taken past what the build would hold.
-pub(super) const PAIR_CAP: u64 = 4096;
+/// No pair cap: the per-pair limit was a build budget, not a rule of the game. `DS_WHOLE_PAIR_CAP` can still set one to
+/// try a smaller build (a pair over it is the named refusal `variant_product_over_cap`); the set id holds it.
+pub(super) const PAIR_CAP: u64 = u64::MAX;
+
+/// What a record took in the earlier whole-game build (190 GB over 603,617 records), and the size past which a build is not
+/// started (the owner's limit for the store).
+const BYTES_PER_RECORD: u64 = 315_000;
+const STOP_BYTES: u64 = 60_000_000_000;
 
 /// The enumerator's version: part of the set id, so a change of the rule makes every record stale.
-const ENUMERATOR_VERSION: u32 = 1;
+const ENUMERATOR_VERSION: u32 = 2;
 
 /// The cap a build uses: `DS_WHOLE_PAIR_CAP` (records one pair may make), else `PAIR_CAP`.
 fn pair_cap() -> u64 {
@@ -179,7 +184,7 @@ pub(super) fn run_dry(game: &Path, existing: Option<&Path>, device: DeviceFacts)
         let px = pe.stage.view.pixel().unwrap();
         let plan = PairPlan { vs: ve, ps: Some(pe), mrt: wholeset::mrt_variants(px.export_formats, pe.facts.exports) };
         let n = plan.count();
-        if n > PAIR_CAP {
+        if n > pair_cap() {
             over += 1;
             *pair_refused.entry("variant_product_over_cap").or_default() += 1;
             continue;
@@ -222,6 +227,9 @@ pub(super) fn run_dry(game: &Path, existing: Option<&Path>, device: DeviceFacts)
     }
     println!("A7 WHOLE_OVER16 pairs={big_pairs} records={big_records} largest_factor: mrt_classes={mrt_dom} pixel_images={res_dom} vertex_forms_images={form_dom}");
     println!("A7 WHOLE_STAGE_VARIANTS vertex_stage_variants={vs_variants} pixel_stage_variants={ps_variants} pair_records_total={total}");
+    // The store's size before anything is built: records times the bytes a record took in the earlier build (190 GB for
+    // 603,617 records). A build over STOP_BYTES is not started.
+    println!("A7 WHOLE_ESTIMATE records={total} bytes_est={} stop_bytes={STOP_BYTES} within_stop={}", total.saturating_mul(BYTES_PER_RECORD), total.saturating_mul(BYTES_PER_RECORD) <= STOP_BYTES);
     let vo: u64 = set.vertex_only.iter().filter(|&&v| all[v].refusal().is_none())
         .map(|&v| all[v].forms.len() as u64 * all[v].resources.as_ref().map_or(0, |r| r.len() as u64)).sum();
     println!("A7 WHOLE_VERTEX_ONLY vertex_only_in_files={} records={vo}", set.vertex_only.len());
@@ -387,6 +395,9 @@ pub(super) fn all_distinct(set: &GameSet) -> BTreeSet<u64> {
 pub(crate) enum Verb {
     Dry,
     Build,
+    /// `whole-compute <game-folder> <capture-input-folder>`: the proof that a compute program made from the game's file is
+    /// the program a capture of the game's own registration holds (read only, nothing built).
+    Compute,
 }
 
 impl Verb {
@@ -394,9 +405,69 @@ impl Verb {
         match word {
             "whole-dry" => Some(Self::Dry),
             "whole" => Some(Self::Build),
+            "whole-compute" => Some(Self::Compute),
             _ => None,
         }
     }
+}
+
+/// The compute programs of the game's files against the shapes of capture inputs (`input` is one input folder or a folder of
+/// them): for each captured program, whether the file has it and whether the capture made from the file's object is the
+/// same record (`ComputeCapture::id`: header, code, modifier), or which field differs. Nothing is built or written.
+fn run_compute_proof(game: &Path, input: &Path) -> Result<(), String> {
+    use super::compute::{ComputeCapture, read_shapes};
+    let start = Instant::now();
+    let mut by_code: BTreeMap<u64, Vec<ComputeCapture>> = BTreeMap::new();
+    let (mut programs, mut refused) = (0u32, BTreeMap::<&'static str, u32>::new());
+    let files = wholeset::scan_raw(game, |raw| {
+        if raw.kind != wholeset::BUNDLE_COMPUTE { return; }
+        programs += 1;
+        match wholeset::compute_capture(raw) {
+            Ok(cap) => {
+                let list = by_code.entry(cap.code_hash).or_default();
+                if !list.iter().any(|c| c.id() == cap.id()) { list.push(cap); }
+            }
+            Err(name) => *refused.entry(name).or_default() += 1,
+        }
+    })?;
+    println!("A7 WHOLE_COMPUTE files={files} programs={programs} distinct_codes={} distinct_captures={} refused=[{}] seconds={:.1}",
+        by_code.len(), by_code.values().map(Vec::len).sum::<usize>(),
+        refused.iter().map(|(k, n)| format!("{k}={n}")).collect::<Vec<_>>().join(","), start.elapsed().as_secs_f64());
+    let mut dirs: Vec<std::path::PathBuf> = Vec::new();
+    if input.join("compute").is_dir() { dirs.push(input.to_owned()); } else if let Ok(rd) = std::fs::read_dir(input) {
+        dirs.extend(rd.flatten().map(|e| e.path()).filter(|p| p.join("compute").is_dir()));
+    }
+    dirs.sort();
+    let mut seen: BTreeSet<u64> = BTreeSet::new();
+    let mut tally: BTreeMap<String, u32> = BTreeMap::new();
+    for dir in &dirs {
+        for shape in read_shapes(dir)? {
+            let cap = &shape.capture;
+            if !seen.insert(cap.id()) { continue; }
+            let result = match by_code.get(&cap.code_hash) {
+                None => "code_not_in_files".to_string(),
+                Some(list) if list.iter().any(|c| c.id() == cap.id()) => "same_record".to_string(),
+                Some(list) => {
+                    let near = &list[0];
+                    let mut fields = Vec::new();
+                    if near.header != cap.header { fields.push("header"); }
+                    if near.modifier != cap.modifier { fields.push("modifier"); }
+                    if near.from_registers != cap.from_registers { fields.push("from_registers"); }
+                    if near.code != cap.code { fields.push("code"); }
+                    format!("differs:{}", fields.join("+"))
+                }
+            };
+            if result.starts_with("differs") && tally.get(&result).is_none() {
+                let near = &by_code[&cap.code_hash][0];
+                println!("A7 WHOLE_COMPUTE_EXAMPLE {result} header_file={} header_capture={} modifier_file={:#x} modifier_capture={:#x}",
+                    near.header.iter().map(|b| format!("{b:02x}")).collect::<String>(), cap.header.iter().map(|b| format!("{b:02x}")).collect::<String>(), near.modifier, cap.modifier);
+            }
+            *tally.entry(result).or_default() += 1;
+        }
+    }
+    println!("A7 WHOLE_COMPUTE_PROOF input_dirs={} captured_programs={} by_result=[{}]", dirs.len(), seen.len(),
+        tally.iter().map(|(k, n)| format!("{k}={n}")).collect::<Vec<_>>().join(","));
+    Ok(())
 }
 
 /// The device the keys are made for: the process's own, with the write-back marks off as the replay has them.
@@ -414,6 +485,7 @@ pub(crate) fn run_verb(verb: Verb, game: &Path, root: &Path) -> Result<(), Strin
     match verb {
         Verb::Dry => run_dry(game, (!root.as_os_str().is_empty()).then_some(root), device),
         Verb::Build => run_build(game, root, device),
+        Verb::Compute => run_compute_proof(game, root),
     }
 }
 

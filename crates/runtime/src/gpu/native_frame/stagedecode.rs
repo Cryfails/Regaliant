@@ -676,6 +676,28 @@ pub(crate) fn file_pixel_spec(
     spec
 }
 
+/// The render target classes of a pixel stage in the form the whole-game set holds (`NativeStages::uniform_class_stage`):
+/// the slots with an untyped export format (1, 2, 3, 9) that the code exports take one class, the class of the slots that
+/// have a target (`ColorSelect::mask`), 0 when none has; an untyped slot the code does not export is 0. Targets of different
+/// classes are `mrt_untyped_classes_mixed`. Slots of any other export format are left as they are.
+fn uniform_mrt(mrt: &[MrtSpec; 8], select: &targets::ColorSelect) -> Result<[MrtSpec; 8], &'static str> {
+    let untyped = |m: usize| matches!(mrt[m].export_format, 1 | 2 | 3 | 9);
+    let mut uniform: Option<u8> = None;
+    for m in (0..8).filter(|&m| untyped(m) && select.mask(m) != 0) {
+        match uniform {
+            None => uniform = Some(mrt[m].class),
+            Some(u) if u != mrt[m].class => return Err("mrt_untyped_classes_mixed"),
+            Some(_) => {}
+        }
+    }
+    let uniform = uniform.unwrap_or(0);
+    let mut out = *mrt;
+    for m in (0..8).filter(|&m| untyped(m)) {
+        out[m].class = if select.mrt_mask & (1 << m) != 0 { uniform } else { 0 };
+    }
+    Ok(out)
+}
+
 /// The run-time buffer form of the replay's keys (the whole-game store's): a stage whose typed buffers the draw's
 /// descriptors name by format is also keyed with each of them read at run time (`FORMAT_RT`), the form the whole set holds.
 static WHOLE_RT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -1084,8 +1106,37 @@ impl NativeStages {
         Ok(Some(NativeStage { code: stage.code.clone(), tr, resources: stage.resources.clone(), reads: stage.reads.clone(), sgpr_data: stage.sgpr_data.clone() }))
     }
 
-    /// The whole-game set's key of the pair (`Origin::GameFile`): each typed buffer of its stages read at run time (`FORMAT_RT`),
-    /// the form the set holds; a stage with none is keyed as it is.
+    /// The pixel stage as the whole-game set holds it: every untyped exported colour slot (export format 1, 2, 3 or 9) in
+    /// one class, and every untyped slot the code does not export in class 0 (float).
+    ///
+    /// Those export formats pass the shader's 32-bit words through and name no type; the type is the bound target's
+    /// CB_COLORn_INFO.NUMBER_TYPE (`pixel_spec`: 4 uint, 5 sint, else float). Vulkan (chapters/interfaces.adoc, Fragment
+    /// Output Interface): "If the type of an output does not match the type of the corresponding attachment's format, the
+    /// resulting values are poison for those components", and an output with no attachment is discarded. So the class of
+    /// an exported slot that has a target (`ColorSelect::mask` not 0) is the one its target has, and the slots with no
+    /// target take whatever class the others have. The stage's untyped slots are all one class when the targets agree.
+    /// Targets of different classes would need an output type per slot: that draw is the named refusal
+    /// `mrt_untyped_classes_mixed`, never a mismatched output. None when the stage is already in that form.
+    ///
+    /// Per draw: one pass over 8 slots on fields already decoded; the translation of a changed form is memoized
+    /// (`translation`), at most three per stage.
+    fn uniform_class_stage(&mut self, regs: &Regs, stage: &NativeStage) -> Result<Option<NativeStage>, &'static str> {
+        let spec = &stage.tr.spec;
+        let select = targets::ColorSelect::of(regs, stage.tr.out.mrt_mask);
+        let mrt = uniform_mrt(&spec.mrt, &select)?;
+        if mrt == spec.mrt {
+            return Ok(None);
+        }
+        let mut next = spec.clone();
+        next.mrt = mrt;
+        let planned = self.plan(&stage.code, next.user_sgprs, next.user_base).map_err(|r| r.name)?;
+        let tr = self.translation(&stage.code, &planned.plan, next).map_err(|r| r.name)?;
+        Ok(Some(NativeStage { code: stage.code.clone(), tr, resources: stage.resources.clone(), reads: stage.reads.clone(), sgpr_data: stage.sgpr_data.clone() }))
+    }
+
+    /// The whole-game set's key of the pair (`Origin::GameFile`): each typed buffer of its stages read at run time (`FORMAT_RT`)
+    /// and the pixel stage's untyped colour slots in one class (`uniform_class_stage`), the form the set holds; a stage
+    /// with neither is keyed as it is.
     #[allow(clippy::too_many_arguments)]
     fn rt_key(
         &mut self, push_fits: PushFits, regs: &Regs, vs: &NativeStage, ps: Option<&NativeStage>, vs_header: Option<(u64, u8)>,
@@ -1093,11 +1144,16 @@ impl NativeStages {
     ) -> Option<Result<u64, &'static str>> {
         let vs_rt = match self.rt_stage(vs) { Ok(s) => s, Err(name) => return Some(Err(name)) };
         let ps_rt = match ps.map(|p| self.rt_stage(p)).transpose() { Ok(s) => s.flatten(), Err(name) => return Some(Err(name)) };
+        let ps_uniform = match ps_rt.as_ref().or(ps).map(|p| self.uniform_class_stage(regs, p)).transpose() {
+            Ok(s) => s.flatten(),
+            Err(name) => return Some(Err(name)),
+        };
         let v: &dyn StageView = vs_rt.as_ref().map_or(vs as &dyn StageView, |s| s as &dyn StageView);
-        let p: Option<&dyn StageView> = match (&ps_rt, ps) {
-            (Some(s), _) => Some(s as &dyn StageView),
-            (None, Some(s)) => Some(s as &dyn StageView),
-            (None, None) => None,
+        let p: Option<&dyn StageView> = match (&ps_uniform, &ps_rt, ps) {
+            (Some(s), _, _) => Some(s as &dyn StageView),
+            (None, Some(s), _) => Some(s as &dyn StageView),
+            (None, None, Some(s)) => Some(s as &dyn StageView),
+            (None, None, None) => None,
         };
         Some(self.book.shared_key(push_fits, regs, v, p, vs_header, ps_header, slot, true))
     }
@@ -1255,6 +1311,39 @@ mod tests {
         fn save_hole(&self, _: GuestRange) -> Option<&str> {
             None
         }
+    }
+
+    /// Where the rule matters: untyped exported slots take the class of the slots that have a target, the slots with no
+    /// target follow, an unexported untyped slot is float, a typed slot is untouched, and targets of two classes are refused.
+    /// Where it must change nothing: a stage with no untyped slot, or already in that form, comes back as it is.
+    #[test]
+    fn untyped_colour_slots_take_the_class_their_targets_share_and_mixed_targets_are_refused() {
+        let slot = |export_format, class| MrtSpec { export_format, class };
+        let mut mrt = [MrtSpec::default(); 8];
+        // Slots 0, 1, 3 untyped and exported, slot 2 untyped and not exported, slot 4 typed uint.
+        mrt[0] = slot(1, 2);
+        mrt[1] = slot(9, 2);
+        mrt[2] = slot(1, 1);
+        mrt[3] = slot(3, 0);
+        mrt[4] = slot(7, 2);
+        // Slots 0, 1 and 4 have targets (colour write masks 0xF); slot 3 has none.
+        let select = targets::ColorSelect { write_masks: 0x000F_00FF, col_format: 1 | 9 << 4 | 1 << 8 | 3 << 12 | 7 << 16, mrt_mask: 0b1_1011 };
+        assert_eq!((select.mask(0), select.mask(1), select.mask(3), select.mask(4)), (0xF, 0xF, 0, 0xF));
+        let out = uniform_mrt(&mrt, &select).unwrap();
+        assert_eq!((out[0].class, out[1].class), (2, 2));
+        // The slot with no target follows the others; the unexported untyped slot is float; the typed slot is as it was.
+        assert_eq!((out[3].class, out[2].class, out[4].class), (2, 0, 2));
+        assert_eq!(uniform_mrt(&out, &select), Ok(out));
+        // A target of another class is the named refusal.
+        let mut mixed = mrt;
+        mixed[1].class = 1;
+        assert_eq!(uniform_mrt(&mixed, &select), Err("mrt_untyped_classes_mixed"));
+        // Disagreement among slots that have no target is not a disagreement.
+        let none = targets::ColorSelect { write_masks: 0, ..select };
+        assert_eq!(uniform_mrt(&mixed, &none).unwrap()[1].class, 0);
+        // No untyped slot: nothing changes.
+        let typed = [slot(4, 0), slot(7, 2), slot(0, 1), slot(0, 0), slot(0, 0), slot(0, 0), slot(0, 0), slot(0, 0)];
+        assert_eq!(uniform_mrt(&typed, &select), Ok(typed));
     }
 
     const NOP: u32 = 0xBF80_0000;

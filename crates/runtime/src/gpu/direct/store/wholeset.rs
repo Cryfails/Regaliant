@@ -193,6 +193,37 @@ pub(super) fn file_header(object: &[u8], program_lo: u32) -> Result<Vec<u8>, &'s
     Ok(bytes)
 }
 
+/// The compute capture a game file's compute program makes (stage 0): what `sceAgcCreateShader` registers and the capture reads
+/// from it (`capture::read_compute_registration`): the header bytes (`file_header`, the program address pair cleared), the
+/// code words, and the specials block's DISPATCH_MODIFIER (the u32 at +0x10 of the block the object's pointer at 0x28 names;
+/// a null pointer is 0, as the capture reads it). Every offset is bounds checked and a failure is named.
+pub(super) fn compute_capture(raw: &RawStage) -> Result<super::compute::ComputeCapture, &'static str> {
+    if raw.kind != BUNDLE_COMPUTE || raw.object.len() < 0x60 || raw.object[0x5a] != 0 {
+        return Err("object_stage_kind");
+    }
+    if rd32(&raw.object, 0x40) != Some(raw.object.len() as u32) || rd32(&raw.object, 0x44) != Some(raw.code.len() as u32) {
+        return Err("object_sizes");
+    }
+    if raw.code.len() % 4 != 0 {
+        return Err("code_size");
+    }
+    let header = file_header(&raw.object, super::compute::REG_PGM_LO)?;
+    let modifier = match rd64(&raw.object, 0x28) {
+        Some(0) => 0,
+        Some(_) => {
+            let at = section(&raw.object, 0x28, 0x14)?;
+            rd32(&raw.object, at.start + 0x10).ok_or("object_pointer_range")?
+        }
+        None => return Err("object_pointer"),
+    };
+    let words: Vec<u32> = raw.code.chunks_exact(4).map(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]])).collect();
+    super::compute::ComputeCapture::new(header, &words, modifier).map_err(|r| match r.name.as_str() {
+        super::compute::refusal::CODE_UNDECODABLE => "code_undecodable",
+        super::compute::refusal::CODE_TOO_LARGE => "compute_code_too_large",
+        _ => "compute_header_unreadable",
+    })
+}
+
 /// A distinct program of the game's files: the stage's code, the object and what they say.
 pub(super) struct Stage {
     pub kind: u32,
@@ -347,6 +378,15 @@ pub(super) fn scan(root: &Path, mut each: impl FnMut(&str, &[u8])) -> Result<u32
     Ok(files)
 }
 
+/// `scan`, over each program of each bundle (a bundle that does not read is skipped: `GameSet` names it).
+pub(super) fn scan_raw(root: &Path, mut each: impl FnMut(&RawStage)) -> Result<u32, String> {
+    scan(root, |_, bytes| {
+        if let Ok(stages) = read_bundle(bytes) {
+            stages.iter().for_each(&mut each);
+        }
+    })
+}
+
 // ---------------------------------------------------------------------------------------------------------------
 // Variants
 // ---------------------------------------------------------------------------------------------------------------
@@ -481,8 +521,10 @@ pub(super) fn image_choices(u: &ImageUse, table: bool) -> Vec<ResSpec> {
     out
 }
 
-/// The product of the choices of every image of a stage, the cap, and the named refusal when it is over.
-pub(super) const VARIANT_CAP: u64 = 256;
+/// The most variants of one stage the enumerator writes out as a list. This is not a game rule and not a budget: it is
+/// what fits in memory as a list of `ResSpec` vectors; a stage over it is the named refusal `variant_product_not_listed`,
+/// counted in the dry run, so a product that is too large is seen and never silently cut.
+pub(super) const VARIANT_LIST_LIMIT: u64 = 1 << 20;
 
 pub(super) fn count(f: &Facts) -> Count {
     if let Some(error) = &f.plan_error {
@@ -497,7 +539,7 @@ pub(super) fn count(f: &Facts) -> Count {
         let table = f.kinds[i] == rdna::analysis::ResKind::ImageTable;
         total = total.saturating_mul(image_choices(u, table).len() as u64);
     }
-    let refused = (total > VARIANT_CAP).then_some("variant_product_over_cap");
+    let refused = (total > VARIANT_LIST_LIMIT).then_some("variant_product_not_listed");
     Count { images: total, buffers_rt: f.formatted.len() as u32, refused }
 }
 
@@ -521,9 +563,15 @@ pub(super) fn mrt_unexported(export_formats: u32, exports: u8) -> Vec<usize> {
 /// a typed export format names its own class, the 32-bit ones (1, 2, 3, 9) take the choice, every other slot is 0.
 pub(super) type MrtClasses = [u8; 8];
 
-/// The class combinations of a pixel stage. The slots the code exports with a 32-bit format take every class (float 0,
-/// sint 1, uint 2: the render target's CB_COLORn_INFO NUMBER_TYPE, `stagedecode::pixel_spec`, whose 4 is uint and 5 sint);
-/// the slots the format leaves untyped that the code does not export are 0.
+/// The classes of a pixel stage's render targets, as three uniform forms. The slots the code exports with a 32-bit format
+/// (1, 2, 3, 9) name no type: the type is the bound target's CB_COLORn_INFO.NUMBER_TYPE (`stagedecode::pixel_spec`, whose 4
+/// is uint and 5 sint), a value known at draw time only. Vulkan (chapters/interfaces.adoc, Fragment Output Interface):
+/// "If the type of an output does not match the type of the corresponding attachment's format, the resulting values are
+/// poison for those components", and an output with no attachment is discarded. The set holds each such stage in three
+/// forms, every untyped exported slot float (0), sint (1) or uint (2), instead of every combination of the slots (3 to the
+/// k); the draw picks the form its targets have, and targets of different classes are the named refusal
+/// `mrt_untyped_classes_mixed` (`stagedecode::uniform_class_stage`). Typed slots keep their own class and an untyped slot
+/// the code does not export is 0. A stage with no untyped exported slot has one form.
 pub(super) fn mrt_variants(export_formats: u32, exports: u8) -> Vec<MrtClasses> {
     let slots = mrt_slots(export_formats, exports);
     let mut base = [0u8; 8];
@@ -534,11 +582,10 @@ pub(super) fn mrt_variants(export_formats: u32, exports: u8) -> Vec<MrtClasses> 
             _ => 0,
         };
     }
-    let mut out = vec![base];
-    for slot in slots {
-        out = out.into_iter().flat_map(|c| (0..3u8).map(move |class| { let mut c = c; c[slot] = class; c })).collect();
+    if slots.is_empty() {
+        return vec![base];
     }
-    out
+    (0..3u8).map(|class| { let mut c = base; for &slot in &slots { c[slot] = class; } c }).collect()
 }
 
 /// The resource spec vectors of a stage: every combination of its images' choices; a typed buffer is read at run time
@@ -558,7 +605,7 @@ pub(super) fn resource_variants(f: &Facts) -> Option<Vec<Vec<ResSpec>>> {
     let mut total = 1u64;
     for axis in &axes {
         total = total.saturating_mul(axis.len() as u64);
-        if axis.is_empty() || total > VARIANT_CAP {
+        if axis.is_empty() || total > VARIANT_LIST_LIMIT {
             return None;
         }
     }
@@ -610,7 +657,7 @@ impl Entry {
         if self.facts.images.values().any(|u| u.dims.is_empty()) {
             return Some("image_dim_not_named");
         }
-        self.resources.is_none().then_some("variant_product_over_cap")
+        self.resources.is_none().then_some("variant_product_not_listed")
     }
 }
 
@@ -734,12 +781,17 @@ mod tests {
     }
 
     #[test]
-    fn the_render_target_classes_are_three_for_each_exported_untyped_slot_and_one_otherwise() {
+    fn the_render_target_classes_are_three_uniform_forms_when_a_slot_is_untyped_and_exported_and_one_otherwise() {
         // Slot 0 format 9 (32_ABGR) exported: float, sint, uint. Slot 1 format 4 (16_ABGR): typed, one class.
         let formats = 9 | (4 << 4);
         assert_eq!(mrt_variants(formats, 0b11).len(), 3);
-        // Slots 0 and 2 untyped (1, 3) and exported: nine.
-        assert_eq!(mrt_variants(1 | (3 << 8), 0b101).len(), 9);
+        // Slots 0 and 2 untyped (1, 3) and exported: still three forms, both slots in the same class.
+        let forms = mrt_variants(1 | (3 << 8), 0b101);
+        assert_eq!(forms.len(), 3);
+        assert_eq!(forms.iter().map(|c| (c[0], c[2])).collect::<Vec<_>>(), vec![(0, 0), (1, 1), (2, 2)]);
+        // A typed uint slot keeps its class beside the untyped ones.
+        let mixed = mrt_variants(1 | (7 << 4) | (3 << 8), 0b111);
+        assert_eq!(mixed.iter().map(|c| (c[0], c[1], c[2])).collect::<Vec<_>>(), vec![(0, 2, 0), (1, 2, 1), (2, 2, 2)]);
         // An untyped slot the code does not export has no class to choose.
         assert_eq!(mrt_variants(9, 0).len(), 1);
         assert_eq!(mrt_slots(9, 0b1), vec![0]);

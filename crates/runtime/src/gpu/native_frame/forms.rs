@@ -46,6 +46,8 @@ pub mod refusal {
     pub const LAYOUT_DIFFERS: &str = "second_form_layout_differs";
     /// The device refused the fragment object.
     pub const CREATE: &str = "second_form_create_failed";
+    /// The form's builder panicked.
+    pub const PANICKED: &str = "second_form_builder_panicked";
     /// The stored program holds no objects to create the form against, or the stage keeps no source to translate again.
     pub const NO_SOURCE: &str = "second_form_no_source";
 }
@@ -180,7 +182,8 @@ impl FormService {
             .name("form-worker".into())
             .spawn(move || {
                 while let Ok(job) = rx.recv() {
-                    let made = builder(&job.key, &job.src, &job.base);
+                    // A builder that panics refuses its form by name; a replay waiting on it must not wait for ever.
+                    let made = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| builder(&job.key, &job.src, &job.base))).unwrap_or(Err(refusal::PANICKED));
                     let state = match made {
                         Ok(p) => {
                             s.built.fetch_add(1, Ordering::Relaxed);
@@ -221,8 +224,10 @@ impl FormService {
             }
             forms.insert(req.key, State::Pending);
             let job = Job { key: req.key, src: req.src.clone(), base: Arc::clone(req.base) };
-            if let Some(tx) = self.tx.lock().as_ref() {
-                let _ = tx.send(job);
+            let sent = self.tx.lock().as_ref().is_some_and(|tx| tx.send(job).is_ok());
+            if !sent {
+                // The worker is gone (the service is shutting down): nothing will build it.
+                forms.insert(req.key, State::Refused(refusal::CREATE));
             }
         }
         loop {

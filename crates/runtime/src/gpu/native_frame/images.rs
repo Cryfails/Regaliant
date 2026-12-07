@@ -3091,6 +3091,16 @@ impl NativeImages {
         if depth_read && !write && self.surfaces.get(&t.base).is_some_and(|e| e.made == Made::Depth && e.levels >= s.levels && e.layers < s.layers) {
             self.grow(io, t.base, s.layers)?;
         }
+        // A T# of the held colour image's own shape (format, size, levels, tiling) naming more array layers than the image has: the
+        // memory is the same bytes, the T# only reaches further along the slices (every slice has the same size, `slice_size`), so
+        // the image grows by the layers (`grow`, vkCmdCopyImage of the old ones) as a depth target's does. Cost: once per image
+        // and growth, never in a frame that asks the layers it has.
+        if !depth_read
+            && matches!(s.dim, Dim::D2 | Dim::D2Array)
+            && self.surfaces.get(&t.base).is_some_and(|e| e.aspect == vk::ImageAspectFlags::COLOR && !e.volume && e.stencil.is_none() && family_of(e) == family && e.layers < s.layers)
+        {
+            self.grow(io, t.base, s.layers)?;
+        }
         // A DCC texture's metadata fills (one rule, `texture_dcc_clear`, with addrlib's extent `texture_dcc_meta`): a shader write
         // through the T# can change the DCC state, so a later sample cannot use a fill from before it (the fill is dropped); an
         // image already made with this T#'s shape is cleared by the whole fill that followed it. Cost: only when a fill is held.

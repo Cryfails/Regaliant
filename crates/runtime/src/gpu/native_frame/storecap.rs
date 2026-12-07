@@ -241,6 +241,35 @@ impl State {
         }
     }
 
+    /// The pair (`vs`, `ps`) in the vertex form `slot`, and the same pair with every stage's buffers read by device address: the
+    /// form a draw whose V# a shader of the frame wrote can use (`stagedecode::stages`). The second is made for every pair with a
+    /// buffer, as the compute shapes' dyn_buffers form is; a stage with none keeps its own translation.
+    #[allow(clippy::too_many_arguments)]
+    fn add_pair(&mut self, queue: &str, index: u64, c: &CommandCtx, prim: u32, vs: &Prepared, ps_prepared: Option<&Prepared>, eh: Option<u64>, ph: Option<u64>, slot: Option<u8>) -> Result<Made, String> {
+        let vs_stage = Stage { prepared: vs, header: eh };
+        let ps_stage = ps_prepared.map(|prepared| Stage { prepared, header: ph });
+        let ctx = |index: u32| c.regs.ctx.get(index as usize).copied().unwrap_or(0);
+        let made = self.input.add(c.at, prim, vs_stage, ps_stage, &ctx, slot).map_err(str::to_string)?;
+        let variant = (|| -> Result<Option<u64>, String> {
+            let vf = address_form(vs)?;
+            let pf = ps_prepared.map(address_form).transpose()?.flatten();
+            if vf.is_none() && pf.is_none() {
+                return Ok(None);
+            }
+            let vv: &dyn StageView = match &vf { Some(f) => f, None => vs };
+            let pv: Option<&dyn StageView> = match (&pf, ps_prepared) { (Some(f), _) => Some(f), (None, Some(p)) => Some(p), (None, None) => None };
+            let vst = Stage { prepared: vv, header: eh };
+            let pst = pv.map(|prepared| Stage { prepared, header: ph });
+            self.input.add_address_form(c.at, prim, vst, pst, &ctx, slot).map(|m| Some(m.id)).map_err(str::to_string)
+        })();
+        match variant {
+            Ok(Some(id)) => self.variants.push((queue.to_string(), index, c.at, Ok(id))),
+            Ok(None) => {}
+            Err(why) => self.variants.push((queue.to_string(), index, c.at, Err(why))),
+        }
+        Ok(made)
+    }
+
     fn on_draw(&mut self, queue: &str, index: u64, c: &CommandCtx) {
         let clean: CleanRegs = clean_copy(c.regs);
         let prim = c.regs.uc.get(0x242).copied().unwrap_or(0);
@@ -286,29 +315,30 @@ impl State {
             if inert(c.regs, &stages.iter().collect::<Vec<_>>()) {
                 return Err("inert_draw".into());
             }
-            let vs_stage = Stage { prepared: &vs, header: eh.map(|(h, _)| h) };
-            let ps_stage = ps_prepared.as_ref().map(|prepared| Stage { prepared, header: ph.map(|(h, _)| h) });
-            let ctx = |index: u32| c.regs.ctx.get(index as usize).copied().unwrap_or(0);
-            let made = self.input.add(c.at, prim, vs_stage, ps_stage, &ctx, slot).map_err(str::to_string)?;
-            // The same pair with the buffers of every stage that has one read by device address: the form a draw whose V#
-            // a shader of the frame wrote can use (`stagedecode::stages`). Made for every pair with a buffer, as the compute
-            // shapes' dyn_buffers form is; a stage with none keeps its own translation.
-            let variant = (|| -> Result<Option<u64>, String> {
-                let vf = address_form(&vs)?;
-                let pf = ps_prepared.as_ref().map(address_form).transpose()?.flatten();
-                if vf.is_none() && pf.is_none() {
-                    return Ok(None);
+            let made = self.add_pair(queue, index, c, prim, &vs, ps_prepared.as_ref(), eh.map(|(h, _)| h), ph.map(|(h, _)| h), slot)?;
+            // The pair in the other vertex form too: a draw whose descriptors a shader of the frame wrote is looked up in its own
+            // form (an indirect draw in the base-instance form of the slot its vertex stage's header names, a direct one in the
+            // plain form), and the frames of a save may draw this pair only the other way. A direct draw has the base-instance
+            // form when the header names a slot; an indirect draw always has the plain one. A form the capture cannot make is
+            // named in the variant rows, never guessed.
+            let other = (|| -> Result<(), String> {
+                let other_slot = if slot.is_some() { None } else { indirect_slot(es, eh.map(|(h, _)| h))? };
+                if slot.is_none() && other_slot.is_none() {
+                    return Ok(());
                 }
-                let vv: &dyn StageView = match &vf { Some(f) => f, None => &vs };
-                let pv: Option<&dyn StageView> = match (&pf, &ps_prepared) { (Some(f), _) => Some(f), (None, Some(p)) => Some(p), (None, None) => None };
-                let vst = Stage { prepared: vv, header: eh.map(|(h, _)| h) };
-                let pst = pv.map(|prepared| Stage { prepared, header: ph.map(|(h, _)| h) });
-                self.input.add_address_form(c.at, prim, vst, pst, &ctx, slot).map(|m| Some(m.id)).map_err(str::to_string)
+                let vs2: Prepared = match other_slot {
+                    Some(s) => shaders::with_base_instance(u16::from(s), || shaders::prepare_ngg(&clean)),
+                    None => shaders::prepare_ngg(&clean),
+                }.map_err(|e| format!("prepare_es: {e}"))?;
+                if let Some(s) = other_slot {
+                    if shaders::uses_user_word(&vs2, u16::from(s)) {
+                        return Err("instance_word_on_cpu".into());
+                    }
+                }
+                self.add_pair(queue, index, c, prim, &vs2, ps_prepared.as_ref(), eh.map(|(h, _)| h), ph.map(|(h, _)| h), other_slot).map(|_| ())
             })();
-            match variant {
-                Ok(Some(id)) => self.variants.push((queue.to_string(), index, c.at, Ok(id))),
-                Ok(None) => {}
-                Err(why) => self.variants.push((queue.to_string(), index, c.at, Err(why))),
+            if let Err(why) = other {
+                self.variants.push((queue.to_string(), index, c.at, Err(format!("other_form:{why}"))));
             }
             Ok(made)
         })();

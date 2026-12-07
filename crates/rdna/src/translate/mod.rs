@@ -174,8 +174,9 @@ pub struct MimgFacts {
     /// Some 2D-array instruction (DIM 5) of the resource has a slice operand the code does not prove is 0 in every lane that runs
     /// it (`analysis::Plan::slice_zero`).
     pub slice_unproven: bool,
-    /// Some 2D-array instruction (DIM 5) of the resource is not a form the translation checks the slice of (`mem::slice_guard`:
-    /// the loads, samples and gathers of a sampled image).
+    /// Some 2D-array instruction (DIM 5) of the resource has a slice operand the code does not prove is 0 and is not a form the
+    /// translation checks the slice of (`mem::slice_guard`: the loads, samples and gathers of a sampled image, never a store, an
+    /// atomic or any access of a written (storage) image).
     pub slice_unguarded: bool,
 }
 
@@ -204,11 +205,12 @@ pub fn mimg_facts(insts: &[Inst], plan: &Plan) -> std::collections::BTreeMap<usi
         let Some(facts) = out.get_mut(&r) else { continue };
         facts.dims.insert(inst.mimg_dim() as u8);
         let name = inst.name().unwrap_or("");
-        if inst.mimg_dim() == 5 {
-            if !plan.slice_zero.get(&inst.pc).copied().unwrap_or(false) {
-                facts.slice_unproven = true;
-            }
-            if !(matches!(name, "image_load" | "image_load_mip") || name.starts_with("image_sample") || name.starts_with("image_gather4")) {
+        if inst.mimg_dim() == 5 && !plan.slice_zero.get(&inst.pc).copied().unwrap_or(false) {
+            facts.slice_unproven = true;
+            // The guard (`mem::slice_guard`) is made for the loads, samples and gathers of a sampled image; a written resource is a
+            // storage image, whose slice the translation of a 2D T# read as an array does not check.
+            let form = matches!(name, "image_load" | "image_load_mip") || name.starts_with("image_sample") || name.starts_with("image_gather4");
+            if !form || plan.resources[r].written {
                 facts.slice_unguarded = true;
             }
         }
@@ -238,10 +240,25 @@ pub fn class_agnostic_images(insts: &[Inst], plan: &Plan) -> Vec<usize> {
 /// its own layer: RDNA 2 ISA, Table 45 lists a last slice, `depth`, and a first slice, `base array`, for the array types only, and
 /// Vulkan, textures.adoc, layer selection: a 2D-array view of layerCount 1 reads its layer 0 for slice 0. What the console does with
 /// another slice of a 2D T# no source this engine has says, so the translation checks every slice it does not prove is 0 against the
-/// view's layers at run time and names the lane outside (`mem::slice_guard`, `ring::CODE_IMAGE_SLICE_OUT_OF_RANGE`). That needs
-/// every instruction to be one the translation checks (`MimgFacts::slice_unguarded`).
-pub fn array_view_of_2d(dim: ImageDim, f: &MimgFacts) -> bool {
-    dim == ImageDim::D2 && !f.dims.is_empty() && f.dims.iter().all(|&d| d == 5) && !f.slice_unguarded
+/// view's layers at run time and names the lane outside (`mem::slice_guard`, `ring::CODE_IMAGE_SLICE_OUT_OF_RANGE`). That holds
+/// only where the check runs: every instruction whose slice is not proven 0 is a form the translation checks
+/// (`MimgFacts::slice_unguarded`) and the translation has the refusal ring (`slice_ring`). A slice the code proves is 0 needs no check,
+/// so a stage whose every slice is proven is the view in any layout. Any other case stays `image_type_not_dim`.
+pub fn array_view_of_2d(dim: ImageDim, f: &MimgFacts, ring: bool) -> bool {
+    dim == ImageDim::D2 && !f.dims.is_empty() && f.dims.iter().all(|&d| d == 5) && slice_checked(f, ring)
+}
+
+/// Whether every slice of the resource's 2D-array instructions (DIM 5) is one the translation checks or the code proves is 0: no
+/// unproven slice of a form nothing checks, and where one is unproven, the ring to name a lane outside (`array_view_of_2d`).
+pub fn slice_checked(f: &MimgFacts, ring: bool) -> bool {
+    !f.slice_unguarded && (ring || !f.slice_unproven)
+}
+
+/// Whether the translation of a stage of this spec has the GPU refusal ring (`ring::PUSH_ADDR`): the fixed layout's one fixed push
+/// range, and not a batched translation, whose commands share one dispatch and so one sequence number. The refusals the translated
+/// shader names at run time (`mem::slice_guard`, an image table, a global pointer without a proven extent) go there and nowhere else.
+pub fn slice_ring(spec: &Spec) -> bool {
+    spec.bindless && !spec.batched
 }
 
 /// The image dimensions a MIMG DIM field allows (RDNA 2 ISA, MIMG DIM: "Set to bits [3:1] of the resource type field";
@@ -1306,8 +1323,10 @@ pub mod ring {
     /// is dropped, and the lane appends this HOLE. `addr` is the byte offset from the pointer, `extra` the plan's resource index.
     pub const CODE_GLOBAL_OUT_OF_EXTENT: u32 = 27;
     /// The rounded slice a lane gave a 2D-array image instruction (DIM 5) is outside the layers of the view bound to the image, where
-    /// the code does not prove it is 0 (`mem::slice_guard`): `addr` is the slice's bits, `extra` the view's layer count.
-    pub const CODE_IMAGE_SLICE_OUT_OF_RANGE: u32 = 28;
+    /// the code does not prove it is 0 (`mem::slice_guard`): `addr` is the slice's bits, `extra` the view's layer count. The codes the
+    /// ring holds are 1 to 3 and 16 to 27 here and 22 to 25 of `kernels` (the argument checks); 40 is no other code's, and leaves
+    /// 28 to 39 to the refusals other parts add beside this one.
+    pub const CODE_IMAGE_SLICE_OUT_OF_RANGE: u32 = 40;
     /// Several stored variants fit the program (named by the CPU, never written by a shader).
     /// `kind` of an entry that records what a GPU-resolved read bound (replay and test builds only).
     pub const KIND_USE: u32 = 1;
@@ -3231,7 +3250,7 @@ pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
     // A global pointer with no proven extent is bound as far as the arena holds memory behind it, and an access past that appends a
     // HOLE to the ring (`ring::CODE_GLOBAL_OUT_OF_EXTENT`) instead of reading 0 unseen (fixed layout with addresses only).
     // A 2D-array image instruction whose slice the code does not prove is 0 checks it against the view's layers (`mem::slice_guard`).
-    let ring_writes = spec.bindless && (plan.resources.iter().any(|x| x.kind == ResKind::ImageTable || (spec.addresses && unproven_global(x))) || (!spec.batched && plan.slice_zero.values().any(|z| !z)));
+    let ring_writes = spec.bindless && (plan.resources.iter().any(|x| x.kind == ResKind::ImageTable || (spec.addresses && unproven_global(x))) || (slice_ring(spec) && plan.slice_zero.values().any(|z| !z)));
     // A batched translation's commands share one dispatch: its push constants cannot name one command's sequence number.
     if ring_writes && spec.batched {
         return Err("a bindless image table is not a batched translation's (the refusal ring's push constants name one command)".into());
@@ -6541,7 +6560,7 @@ mod tests {
             }
             n
         };
-        let translated = |code: &[Inst], plan: &Plan, bindless: bool| {
+        let translated_as = |code: &[Inst], plan: &Plan, bindless: bool, dim: ImageDim| {
             let mut spec = ps_spec(&[(1, false), (0, false)]);
             spec.user_sgprs = 2;
             spec.bindless = bindless;
@@ -6549,31 +6568,49 @@ mod tests {
                 .resources
                 .iter()
                 .map(|r| match r.kind {
-                    ResKind::Image => ResSpec::Image { dim: ImageDim::D2Array, class: NumClass::Float, depth: false },
+                    ResKind::Image => ResSpec::Image { dim, class: NumClass::Float, depth: false },
                     _ => ResSpec::Sampler,
                 })
                 .collect();
             translate(code, plan, &spec).unwrap()
         };
+        let translated = |code: &[Inst], plan: &Plan, bindless: bool| translated_as(code, plan, bindless, ImageDim::D2Array);
         const IMAGE_QUERY_SIZE_LOD: u32 = 103;
+        const ATOMIC_I_ADD: u32 = 234;
         // As the game has it, the slice is an interpolated attribute: not proven, and a form the translation checks.
         let (code, plan, facts) = facts_of(&words);
         assert_eq!(facts[&0].dims.iter().copied().collect::<Vec<_>>(), vec![5]);
         assert!(facts[&0].slice_unproven && !facts[&0].slice_unguarded);
-        assert!(array_view_of_2d(ImageDim::D2, &facts[&0]));
+        assert!(array_view_of_2d(ImageDim::D2, &facts[&0], true));
+        // Only where the check runs: a translation without the refusal ring (not the fixed layout, or batched) keeps the refusal.
+        assert!(!array_view_of_2d(ImageDim::D2, &facts[&0], false));
+        let mut spec = ps_spec(&[]);
+        assert!(!slice_ring(&spec));
+        spec.bindless = true;
+        assert!(slice_ring(&spec));
+        spec.batched = true;
+        assert!(!slice_ring(&spec));
         // Not a 2D-array T#'s, a volume's or a plain 2D read's question.
-        assert!(!array_view_of_2d(ImageDim::D3, &facts[&0]));
-        assert!(!array_view_of_2d(ImageDim::D2Array, &facts[&0]));
+        assert!(!array_view_of_2d(ImageDim::D3, &facts[&0], true));
+        assert!(!array_view_of_2d(ImageDim::D2Array, &facts[&0], true));
         let guarded = translated(&code, &plan, true);
         assert!(guarded.bindings.iter().any(|b| matches!(b.kind, BindingKind::Image(_))));
         assert_eq!(ops(&guarded.spirv, IMAGE_QUERY_SIZE_LOD), 2, "one size query per sample of the unproven slice");
         assert_eq!(ops(&translated(&code, &plan, false).spirv, IMAGE_QUERY_SIZE_LOD), 0, "no ring, no check");
+        assert_eq!(ops(&guarded.spirv, ATOMIC_I_ADD), 2, "each sample appends its own hole");
+        // A 2D resource the code also reads with the 2D-array DIM is its one layer: no size query, the slice checked against 1.
+        let one = translated_as(&code, &plan, true, ImageDim::D2);
+        assert_eq!(ops(&one.spirv, IMAGE_QUERY_SIZE_LOD), 0);
+        assert_eq!(ops(&one.spirv, ATOMIC_I_ADD), 2);
+        assert_eq!(ops(&translated_as(&code, &plan, false, ImageDim::D2).spirv, ATOMIC_I_ADD), 0);
         // v_mov_b32 v17, 0 for the v_rndne_f32: proven, so nothing to check.
         words[at] = 0x7e220280;
         let (code, plan, facts) = facts_of(&words);
         assert!(!facts[&0].slice_unproven);
-        assert!(array_view_of_2d(ImageDim::D2, &facts[&0]));
+        // A slice the code proves needs no ring.
+        assert!(array_view_of_2d(ImageDim::D2, &facts[&0], false));
         assert_eq!(ops(&translated(&code, &plan, true).spirv, IMAGE_QUERY_SIZE_LOD), 0);
+        assert_eq!(ops(&translated_as(&code, &plan, true, ImageDim::D2).spirv, ATOMIC_I_ADD), 0);
     }
 
     /// Two attributes on one parameter, one read per vertex and one flat (ps

@@ -1315,12 +1315,17 @@ enum Bound {
 
 /// The table index of resource `res` of `stage`: the slot of its view or sampler, which must be in the array the stored
 /// translation declared for the resource (an exact compare: any difference is a named refusal, never another array's slot).
-fn bindless_index(program: &GraphicsProgram, stage: GfxStage, res: usize, what: Bound, class: Option<u32>) -> Result<u32, &'static str> {
-    // A class-agnostic image declares one array per class: the one of the bound T#'s class (`compute::num_class`: 0 float, 1 sint,
-    // 2 uint). Any other resource has one array, and a view of another class is `bindless_binding_differs` below.
-    let mut named = program.bindless_slots.iter().filter(|(s, r, _)| *s == stage && *r as usize == res).map(|b| b.2);
+/// The array of the stored translation a resource's table index is in: one entry for a plain resource; for a class-agnostic one
+/// (`NumClass::Any`) one array per class, and the one of the bound T#'s class (`compute::num_class`: 0 float, 1 sint, 2 uint) is
+/// taken. No array of that class is the first entry (a view of another class is then `bindless_binding_differs`).
+fn bindless_binding_of(slots: &[(GfxStage, u32, u32)], stage: GfxStage, res: usize, class: Option<u32>) -> Option<u32> {
+    let mut named = slots.iter().filter(|(s, r, _)| *s == stage && *r as usize == res).map(|b| b.2);
     let first = named.clone().next();
-    let binding = class.and_then(|c| named.find(|&b| super::bindless::array_dim_class(b).is_some_and(|(_, k)| k == c))).or(first).ok_or(refusal::STORE_BINDINGS_DIFFER)?;
+    class.and_then(|c| named.find(|&b| super::bindless::array_dim_class(b).is_some_and(|(_, k)| k == c))).or(first)
+}
+
+fn bindless_index(program: &GraphicsProgram, stage: GfxStage, res: usize, what: Bound, class: Option<u32>) -> Result<u32, &'static str> {
+    let binding = bindless_binding_of(&program.bindless_slots, stage, res, class).ok_or(refusal::STORE_BINDINGS_DIFFER)?;
     let mut table = super::bindless::table().map_err(|_| super::bindless::UNAVAILABLE)?;
     let slot = match what {
         Bound::Sampled(view, layout, key) => table.sampled(view, layout, binding, Some(key))?,

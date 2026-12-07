@@ -36,7 +36,7 @@ use crate::gpu::vk::ctx;
 use ash::vk;
 use parking_lot::{Mutex, MutexGuard};
 use rdna::translate::{self as tr};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::OnceLock;
 
 /// The engine stops by this name when the device lacks what the table needs.
@@ -415,6 +415,8 @@ pub struct Table {
     key_live: u32,
     /// Keys written for a slot, so that releasing it takes them out.
     keys_of: HashMap<Slot, Vec<Key>>,
+    /// `--run-all` STAND-IN (`force_layout_ok`): slots whose entries are `layout_ok` whatever layout the image is in.
+    forced_layout: HashSet<Slot>,
     /// The view and descriptor layout of each image slot.
     slot_meta: HashMap<Slot, (ViewInfo, vk::ImageLayout)>,
     by_image: HashMap<vk::Image, Vec<Slot>>,
@@ -660,6 +662,7 @@ impl Table {
                 key_cleared: false,
                 key_live: 0,
                 keys_of: HashMap::new(),
+                forced_layout: HashSet::new(),
                 slot_meta: HashMap::new(),
                 by_image: HashMap::new(),
             };
@@ -776,7 +779,15 @@ impl Table {
         }
     }
 
+    /// `--run-all` STAND-IN (test side only): the entries of `slot` stay `layout_ok` whatever layout the image has, so a descriptor
+    /// a first pass made from words a shader wrote is read, tainted, without the barrier the CPU never planned for it.
+    pub fn force_layout_ok(&mut self, slot: Slot) {
+        self.forced_layout.insert(slot);
+        self.set_layout_ok(slot, 1);
+    }
+
     fn set_layout_ok(&mut self, slot: Slot, ok: u32) {
+        let ok = if self.forced_layout.contains(&slot) { 1 } else { ok };
         for key in self.keys_of.get(&slot).cloned().unwrap_or_default() {
             let Some(pos) = self.keys_mut().find(&key) else { continue };
             let o = pos as usize * KEY_ENTRY_DWORDS + 13;
@@ -942,6 +953,11 @@ impl Table {
     /// The CPU's lookup of a key, as the resolver kernel does it: the shadow (what the device holds once flushed).
     pub fn shadow_find(&mut self, key: &Key) -> Option<u32> {
         self.keys_mut().find(key)
+    }
+
+    /// RESEARCH PROBE (replay only): every live key of the shadow: (the eight words, the purpose).
+    pub fn probe_keys(&self) -> Vec<([u32; 8], u32)> {
+        self.shadow.chunks_exact(KEY_ENTRY_DWORDS).filter(|e| e[TAG] & TAG_LIVE != 0).map(|e| (e[..8].try_into().unwrap(), e[TAG] & !TAG_LIVE)).collect()
     }
 
     pub fn key_count(&self) -> u32 {

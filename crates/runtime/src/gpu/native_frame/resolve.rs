@@ -7,7 +7,7 @@
 //! * a V# is decoded as `desc.rs` `Vsharp::decode` does, the range by ISA Table 35 per OOB_SELECT ([`buffer_record`] is the same
 //!   rule on the CPU), and written to the command's resource info block and address entry;
 //! * a T# or S# is looked up in the key table (C4, `bindless.rs`) by its exact words and purpose; the slot is taken only if the
-//!   entry's binding is the stored program's (`desc_gpu_spec_differs` otherwise), a miss is `desc_gpu_key_miss`, and an entry
+//!   entry's binding is the stored program's (`desc_gpu_spec_differs` otherwise), a miss is `desc_gpu_image_unregistered` (a T#) or `desc_gpu_sampler_unregistered` (an S#), and an entry
 //!   whose image is out of its descriptor's layout is `desc_gpu_layout`;
 //! * a scalar load's data words are copied on the device into the command's SGPR block.
 //! One dispatch resolves a batch: the jobs of every command whose descriptors no command recorded since the batch began can have
@@ -1163,7 +1163,7 @@ mod tests {
         assert_eq!((d[26], d[27], d[28]), (7, 0, 0), "a table entry: a hit takes its slot, a miss and an unmapped chain the null slot");
         let mut h: Vec<String> = rec.ring().holes_after_fence().iter().map(|h| h.name.clone()).collect();
         h.sort();
-        assert_eq!(h, ["desc_gpu_key_miss", "desc_gpu_layout", "desc_gpu_spec_differs", "desc_gpu_unmapped"]);
+        assert_eq!(h, ["desc_gpu_image_unregistered", "desc_gpu_layout", "desc_gpu_spec_differs", "desc_gpu_unmapped"]);
         assert!(!rec.ring().after_fence().1.is_empty(), "successes leave USE entries");
         sweep_against_the_cpu_rule();
     }
@@ -1355,11 +1355,11 @@ mod tests {
                 (1, true) => (100 + n, None),
                 (2, true) => (0, Some("desc_gpu_spec_differs")),
                 (3, true) => (0, Some("desc_gpu_layout")),
-                (0, true) => (0, Some("desc_gpu_key_miss")),
+                (0, true) => (0, Some("desc_gpu_image_unregistered")),
                 (1, false) => (200 + n, None),
                 (2, false) => (0, Some("desc_gpu_spec_differs")),
                 (3, false) => (0, Some("desc_gpu_layout")),
-                _ => (0, Some("desc_gpu_key_miss")),
+                _ => (0, Some("desc_gpu_sampler_unregistered")),
             };
             assert_eq!((d[k], name), (want_slot, want), "descriptor {k}");
         }, &|k| if k < 32 { gb + 0x4000 + 32 * k as u64 } else { gb + 0x5400 + 16 * (k as u64 - 32) });

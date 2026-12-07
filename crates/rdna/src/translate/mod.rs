@@ -1128,8 +1128,11 @@ pub mod ring {
     pub const CODE_IMAGE_TABLE_ENTRY: u32 = 3;
     /// A GPU-resolved chain reached memory no run of the arena's run table holds (a gap, or a range that straddles two runs).
     pub const CODE_DESC_GPU_UNMAPPED: u32 = 16;
-    /// A T# or S# whose exact words the key table (C4) does not hold.
-    pub const CODE_DESC_GPU_KEY_MISS: u32 = 17;
+    /// A T# a shader wrote that the key table (C4) holds no view of (`desc_gpu_image_unregistered`): the engine made no view of those
+    /// words, because no command the CPU decoded named them. Vulkan has no device-made image descriptor.
+    pub const CODE_DESC_GPU_IMAGE_UNREGISTERED: u32 = 17;
+    /// An S# a shader wrote that the key table holds no sampler of (`desc_gpu_sampler_unregistered`): as for a T#, a sampler is made on the CPU.
+    pub const CODE_DESC_GPU_SAMPLER_UNREGISTERED: u32 = 26;
     /// The descriptor the device found is not of the kind (dimension, class, binding or buffer format) the stored program was made for.
     pub const CODE_DESC_GPU_SPEC_DIFFERS: u32 = 18;
     /// The view the key names is not in the layout its slot says (its image is out of that layout).

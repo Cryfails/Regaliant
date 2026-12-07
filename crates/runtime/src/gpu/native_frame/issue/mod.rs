@@ -262,6 +262,9 @@ impl Session {
         let plan = plan_queues(&records);
         let mut world = World::new(arena, rec, consumers);
         world.unrun.run_all = self.run_all;
+        if self.run_all {
+            world.preseed();
+        }
         if seeds.is_none() {
             world.holes.0.push(Hole::new(HOLE_REGS_NOT_SAVED, 0));
         }

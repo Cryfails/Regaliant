@@ -22,6 +22,7 @@ use crate::gpu::native_frame::reader::{CommandCtx, CommandHook, Reader};
 use crate::gpu::native_frame::regs::Regs;
 use crate::gpu::native_frame::savefmt::RegSeed;
 use crate::hle::libs::agc_cmd::op;
+use ash::vk;
 use parking_lot::{Condvar, Mutex};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
@@ -220,6 +221,26 @@ pub struct Consumers {
 
 /// Everything the walk touches, behind one lock. Fields are declared in drop order: the consumers (which may hold
 /// device objects) go before the recorder and the arena.
+/// RESEARCH PROBE: the USE code of a key-miss descriptor's words (the literal in `rdna::kernels::desc_resolve`).
+const USE_KEYMISS_WORDS: u32 = 100;
+
+/// `--run-all` STAND-IN (test side only, `stand_in:gpu_written_descriptor_words`): see `World::preseed`.
+/// The rows of a `DS_PRESEED_OUT` file: `<purposes hex> <eight words hex>`, each descriptor once.
+fn parse_preseed(text: &str) -> Vec<([u32; 8], u32)> {
+    let mut list: Vec<([u32; 8], u32)> = Vec::new();
+    for line in text.lines() {
+        let mut it = line.split_whitespace();
+        let Some(purp) = it.next().and_then(|p| u32::from_str_radix(p.trim_start_matches("0x"), 16).ok()) else { continue };
+        let w: Vec<u32> = it.filter_map(|x| u32::from_str_radix(x, 16).ok()).collect();
+        if let Ok(w) = <[u32; 8]>::try_from(w) {
+            if !list.contains(&(w, purp)) {
+                list.push((w, purp));
+            }
+        }
+    }
+    list
+}
+
 pub struct World {
     pub images: Box<dyn ImageStore>,
     pub shaders: Box<dyn ShaderStore>,
@@ -264,6 +285,75 @@ impl World {
         result
     }
 
+    /// `--run-all` second pass: registers the descriptors of `PRESEED` (see there) in the bindless key table, each as the resolver
+    /// looks it up: an S# as a sampler (and a compare sampler), a T# as a sampled view in the layouts of the purposes it asked.
+    pub fn preseed(&mut self) {
+        let list = std::env::var_os("DS_PRESEED_IN").and_then(|p| std::fs::read_to_string(p).ok()).map(|t| parse_preseed(&t)).unwrap_or_default();
+        if list.is_empty() {
+            return;
+        }
+        let mut seeded = Vec::new();
+        let (mut ok, mut failed) = (0, 0);
+        self.with_ctx(|cx, _, _| {
+            for (w, purp) in &list {
+                let purposes: Vec<u32> = (0..3).map(|j| (purp >> (8 * j)) & 0xff).filter(|&p| p != 0).collect();
+                if matches!(purposes.first(), Some(4 | 5)) {
+                    let s4 = [w[0], w[1], w[2], w[3]];
+                    for (compare, smp) in [(false, cx.images.sampler(&s4)), (true, cx.images.sampler_compare_stand_in(&s4))] {
+                        match (smp, crate::gpu::native_frame::bindless::table()) {
+                            (Ok(smp), Ok(mut table)) => {
+                                let _ = table.sampler(smp, Some(crate::gpu::native_frame::bindless::Key::ssharp(&s4, compare)));
+                                ok += 1;
+                            }
+                            _ => failed += 1,
+                        }
+                    }
+                } else {
+                    let surf = match cx.images.texture(&mut cx.io, w, false) {
+                        Ok(s) => s,
+                        Err(e) => {
+                            eprintln!("nv_preseed T# {w:08x?}: {e}");
+                            failed += 1;
+                            continue;
+                        }
+                    };
+                    let t = crate::gpu::desc::Tsharp::decode(w);
+                    let view_type = match t.ty {
+                        10 => vk::ImageViewType::TYPE_3D,
+                        11 => vk::ImageViewType::CUBE,
+                        12 | 13 | 15 => vk::ImageViewType::TYPE_2D_ARRAY,
+                        _ => vk::ImageViewType::TYPE_2D,
+                    };
+                    let Some(binding) = crate::gpu::native_frame::bindless::binding_of_view(view_type, surf.format, false) else {
+                        failed += 1;
+                        continue;
+                    };
+                    let Ok(mut table) = crate::gpu::native_frame::bindless::table() else { continue };
+                    for p in purposes {
+                        let (purpose, layout) = match p {
+                            6 => (crate::gpu::native_frame::bindless::Purpose::SampledReadOnly, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL),
+                            1 => (crate::gpu::native_frame::bindless::Purpose::Sampled, vk::ImageLayout::GENERAL),
+                            3 if surf.image_aspect.intersects(vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL) => (crate::gpu::native_frame::bindless::Purpose::DepthRead, vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL),
+                            _ => continue,
+                        };
+                        match table.sampled(surf.view, layout, binding, Some(crate::gpu::native_frame::bindless::Key::tsharp(w, purpose))) {
+                            Ok(slot) => {
+                                table.force_layout_ok(slot);
+                                ok += 1;
+                            }
+                            Err(e) => {
+                                eprintln!("nv_preseed T# key {e}");
+                                failed += 1;
+                            }
+                        }
+                    }
+                }
+                seeded.push(*w);
+            }
+        });
+        eprintln!("nv_preseed: {} descriptors from the first pass, {ok} keys registered, {failed} failed", seeded.len());
+    }
+
     /// Ends an open rendering instance (before anything the walk records itself).
     pub fn close_draw(&mut self) {
         self.with_ctx(|cx, draw, _| draw.close(cx));
@@ -301,8 +391,59 @@ impl World {
     pub fn holes_after_fence(&mut self) {
         let (found, uses) = self.rec.ring().after_fence();
         self.holes.0.extend(found);
+        // RESEARCH PROBE: the descriptors that missed the key table (replay only).
+        {
+            let mut jobs: BTreeMap<(u32, u32, u64), ([u32; 8], u64, u64)> = BTreeMap::new();
+            for u in uses.iter().filter(|u| u.code == USE_KEYMISS_WORDS) {
+                let (job, pair) = (u.extra as u32 / 8, u.extra as u32 % 8);
+                let e = jobs.entry((u.seq, u.queue, u64::from(job))).or_insert(([0; 8], 0, u.extra >> 32));
+                if pair < 4 {
+                    e.0[2 * pair as usize] = u.addr as u32;
+                    e.0[2 * pair as usize + 1] = (u.addr >> 32) as u32;
+                } else {
+                    e.1 = u.addr;
+                }
+            }
+            let mut uniq: BTreeMap<[u32; 8], (u32, u32, u64, u64)> = BTreeMap::new();
+            for ((seq, queue, _), (w, fa, purp)) in &jobs {
+                uniq.entry(*w).or_insert((*seq, *queue, *fa, *purp));
+            }
+            let diag = std::env::var_os("DS_KEYMISS_DIAG").is_some();
+            let all = crate::gpu::native_frame::bindless::existing().map(|tb| tb.probe_keys()).unwrap_or_default();
+            // `DS_PRESEED_OUT=<file>` (run-all, test side): the first pass leaves the words for a second process (`DS_PRESEED_IN`).
+            if self.unrun.run_all {
+                if let Some(path) = std::env::var_os("DS_PRESEED_OUT") {
+                    use std::io::Write;
+                    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+                        for (w, (_, _, _, purp)) in &uniq {
+                            let _ = writeln!(f, "{:#x} {}", purp, w.iter().map(|x| format!("{x:08x}")).collect::<Vec<_>>().join(" "));
+                        }
+                    }
+                }
+            }
+            for (w, (seq, queue, fa, purp)) in &uniq {
+                let sampler = matches!(purp & 0xff, 4 | 5);
+                if sampler {
+                    // An S#: 4 words. The nearest sampler key by differing bits.
+                    let near = all.iter().filter(|(_, p)| matches!(p, 4 | 5)).min_by_key(|(k, _)| (0..4).map(|i| (k[i] ^ w[i]).count_ones()).sum::<u32>());
+                    if diag { eprintln!("nv_keymiss S# seq={seq} q={queue} at={fa:#x} purposes={purp:#x} words={:08x?} sampler_keys={}", &w[..4], all.iter().filter(|(_, p)| matches!(p, 4 | 5)).count()); }
+                    if let Some((k, p)) = near {
+                        if diag { eprintln!("nv_keymiss   nearest purpose={p} words={:08x?} xor={:08x?}", &k[..4], (0..4).map(|i| k[i] ^ w[i]).collect::<Vec<_>>()); }
+                    }
+                    continue;
+                }
+                let t = crate::gpu::desc::Tsharp::decode(w);
+                let surf = self.images.held(t.base).is_some();
+                let same: Vec<_> = all.iter().filter(|(k, p)| !matches!(p, 4 | 5) && crate::gpu::desc::Tsharp::decode(k).base == t.base).collect();
+                if diag { eprintln!("nv_keymiss T# seq={seq} q={queue} at={fa:#x} purposes={purp:#x} words={:08x?} base={:#x} fmt={} ty={} w={} h={} depth={} dst_sel={:#x} lvl={}..{} sw={} min_lod={} base_array={} max_mip={} surface_held={surf} keys_at_base_after_frame={}", w, t.base, t.format, t.ty, t.width, t.height, t.depth, t.dst_sel, t.base_level, t.last_level, t.sw_mode, t.min_lod, t.base_array, t.max_mip, same.len()); }
+                for (k, p) in same.iter().take(6) {
+                    let diff: Vec<String> = (0..8).filter(|&i| k[i] != w[i]).map(|i| format!("w{i}:{:08x}^{:08x}", k[i], w[i])).collect();
+                    if diag { eprintln!("nv_keymiss   key purpose={p} differs_in=[{}]", diff.join(" ")); }
+                }
+            }
+        }
         // The replay's strict check of what GPU-resolved reads bound, against the books as they were at each command.
-        self.holes.0.extend(crate::gpu::native_frame::resolve::strict_check(&uses, &self.unrun));
+        self.holes.0.extend(crate::gpu::native_frame::resolve::strict_check(&uses.iter().copied().filter(|u| u.code != USE_KEYMISS_WORDS).collect::<Vec<_>>(), &self.unrun));
     }
 
     /// What a session keeps after a frame: the consumers, the recorder and the arena (the frame's holes and tallies are
@@ -976,5 +1117,19 @@ mod tests {
         t.note(Verdict::SkipDetail("not_drawn_yet", 3));
         t.note(Verdict::Skip("store_miss"));
         assert_eq!((t.done, t.skipped["not_drawn_yet"], t.skipped["store_miss"], t.total()), (1, 2, 1, 4));
+    }
+
+    #[test]
+    fn a_preseed_file_gives_each_descriptor_once_and_skips_what_is_not_eight_words() {
+        let text = "0x30106 1008a500 cb100000 8007c007 9090022c 0 0 0 0
+0x30106 1008a500 cb100000 8007c007 9090022c 0 0 0 0
+0x504 8004092 fff000 5000000 40000000 0 0 0 0
+bad
+0x1 1 2 3
+";
+        let list = parse_preseed(text);
+        assert_eq!(list.len(), 2);
+        assert_eq!((list[0].1, list[0].0[0], list[0].0[3]), (0x30106, 0x1008a500, 0x9090022c));
+        assert_eq!(list[1].1, 0x504);
     }
 }

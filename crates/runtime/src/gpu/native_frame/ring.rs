@@ -50,7 +50,8 @@ pub const IMAGE_TABLE_INDEX_OUT_OF_RANGE: &str = "image_table_index_out_of_range
 /// The descriptor resolver's refusals (`resolve.rs`, GPU-data plan step 7; the kernel is `rdna::kernels::desc_resolve`). `addr` is
 /// the guest address the job's first word chain starts at. The resource gets the null outcome (bindless slot 0, size 0).
 pub const CODE_DESC_GPU_UNMAPPED: u32 = rdna::translate::ring::CODE_DESC_GPU_UNMAPPED;
-pub const CODE_DESC_GPU_KEY_MISS: u32 = rdna::translate::ring::CODE_DESC_GPU_KEY_MISS;
+pub const CODE_DESC_GPU_IMAGE_UNREGISTERED: u32 = rdna::translate::ring::CODE_DESC_GPU_IMAGE_UNREGISTERED;
+pub const CODE_DESC_GPU_SAMPLER_UNREGISTERED: u32 = rdna::translate::ring::CODE_DESC_GPU_SAMPLER_UNREGISTERED;
 pub const CODE_DESC_GPU_SPEC_DIFFERS: u32 = rdna::translate::ring::CODE_DESC_GPU_SPEC_DIFFERS;
 pub const CODE_DESC_GPU_LAYOUT: u32 = rdna::translate::ring::CODE_DESC_GPU_LAYOUT;
 pub const CODE_DESC_GPU_REFUSED: u32 = rdna::translate::ring::CODE_DESC_GPU_REFUSED;
@@ -67,7 +68,8 @@ pub fn code_name(code: u32) -> Option<&'static str> {
         CODE_IMAGE_TABLE_INDEX_OUT_OF_RANGE => Some(IMAGE_TABLE_INDEX_OUT_OF_RANGE),
         CODE_IMAGE_TABLE_ENTRY => Some("image_table_entry"),
         CODE_DESC_GPU_UNMAPPED => Some("desc_gpu_unmapped"),
-        CODE_DESC_GPU_KEY_MISS => Some("desc_gpu_key_miss"),
+        CODE_DESC_GPU_IMAGE_UNREGISTERED => Some("desc_gpu_image_unregistered"),
+        CODE_DESC_GPU_SAMPLER_UNREGISTERED => Some("desc_gpu_sampler_unregistered"),
         CODE_DESC_GPU_SPEC_DIFFERS => Some("desc_gpu_spec_differs"),
         CODE_DESC_GPU_LAYOUT => Some("desc_gpu_layout"),
         CODE_DESC_GPU_REFUSED => Some("desc_gpu_refused"),
@@ -343,10 +345,10 @@ mod tests {
             4,
             8,
             0,
-            &[(90, CODE_DESC_GPU_UNMAPPED, 0x4_0000_1000, 1, KIND_HOLE), (70, CODE_DESC_GPU_KEY_MISS, 0x4_0000_2000, 0, KIND_HOLE), (71, 2, 5, 0, KIND_USE), (72, 1, 0x10, 3, KIND_USE)],
+            &[(90, CODE_DESC_GPU_UNMAPPED, 0x4_0000_1000, 1, KIND_HOLE), (70, CODE_DESC_GPU_IMAGE_UNREGISTERED, 0x4_0000_2000, 0, KIND_HOLE), (71, 2, 5, 0, KIND_USE), (72, 1, 0x10, 3, KIND_USE)],
         );
         let h = holes_from_bytes(&b);
-        assert_eq!(h.iter().map(|h| (h.name.as_str(), h.addr)).collect::<Vec<_>>(), [("desc_gpu_unmapped", 0x4_0000_1000), ("desc_gpu_key_miss", 0x4_0000_2000)]);
+        assert_eq!(h.iter().map(|h| (h.name.as_str(), h.addr)).collect::<Vec<_>>(), [("desc_gpu_unmapped", 0x4_0000_1000), ("desc_gpu_image_unregistered", 0x4_0000_2000)]);
         assert_eq!(h[0].at.map(|a| (a.queue, a.seq)), Some((1, 90)));
         // A hole alone taints nothing: only the strict check after the fence names `ring_taints_after`.
         assert!(h.iter().all(|h| !h.name.starts_with(RING_TAINTS_AFTER)));

@@ -3222,7 +3222,7 @@ fn args_body(k: &mut K, job: Word, blk: Word, ai_v: Word, an_v: Word, w4v: Word)
 }
 
 fn build_desc_resolve() -> Rr<Vec<u32>> {
-    use crate::translate::ring::{CODE_DESC_GPU_DST_SEL_ONE, CODE_DESC_GPU_KEY_MISS, CODE_DESC_GPU_LAYOUT, CODE_DESC_GPU_REFUSED, CODE_DESC_GPU_SPEC_DIFFERS, CODE_DESC_GPU_UNMAPPED};
+    use crate::translate::ring::{CODE_DESC_GPU_DST_SEL_ONE, CODE_DESC_GPU_IMAGE_UNREGISTERED, CODE_DESC_GPU_LAYOUT, CODE_DESC_GPU_REFUSED, CODE_DESC_GPU_SAMPLER_UNREGISTERED, CODE_DESC_GPU_SPEC_DIFFERS, CODE_DESC_GPU_UNMAPPED};
     let mut b = Builder::new();
     b.set_version(1, 3);
     b.capability(Capability::Shader);
@@ -3850,7 +3850,28 @@ fn build_desc_resolve() -> Rr<Vec<u32>> {
             let miss = k.eq(e, z64)?;
             k.if_else(
                 miss,
-                |k| k.set_fail_first(CODE_DESC_GPU_KEY_MISS),
+                |k| {
+                    // RESEARCH PROBE (replay only, `use_flag`): the eight words of the descriptor that missed, one entry per two
+                    // words (`USE_KEYMISS_WORDS`: extra = job * 8 + pair, purposes) and one with the job's own address (pair 7).
+                    k.if_(use_flag, |k| {
+                        let kd = k.c(crate::translate::ring::KIND_USE);
+                        let cd = k.c(100); // the runtime's `USE_KEYMISS_WORDS` probe code (a literal: a constant here would change the translator's source hash)
+                        let eight = k.c(8);
+                        let job8 = k.b.i_mul(k.u32t, None, gx, eight)?;
+                        for j in 0..4u32 {
+                            let (c0, c1) = (k.c(2 * j), k.c(2 * j + 1));
+                            let (w0, w1) = (k.w(c0)?, k.w(c1)?);
+                            let jc = k.c(j);
+                            let ex = k.add(job8, jc)?;
+                            k.b.function_call(k.void, None, k.f_put, [kd, cd, w0, w1, ex, purp])?;
+                        }
+                        let seven = k.c(7);
+                        let ex = k.add(job8, seven)?;
+                        k.b.function_call(k.void, None, k.f_put, [kd, cd, fa_lo, fa_hi, ex, purp])?;
+                        Ok(())
+                    })?;
+                    k.if_else(is_smp, |k| k.set_fail_first(CODE_DESC_GPU_SAMPLER_UNREGISTERED), |k| k.set_fail_first(CODE_DESC_GPU_IMAGE_UNREGISTERED))
+                },
                 |k| {
                     let binding = k.ld_at(e, 48)?;
                     let layout_ok = k.ld_at(e, 52)?;

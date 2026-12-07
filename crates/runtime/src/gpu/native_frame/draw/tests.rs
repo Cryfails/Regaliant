@@ -2851,3 +2851,17 @@ fn a_class_agnostic_image_gets_the_class_of_its_t_sharp_in_its_info_block_and_no
     put_image_class(&s, 0, &s.texture(0).unwrap(), &mut other).unwrap();
     assert!(other.iter().all(|&w| w == 7));
 }
+
+#[test]
+fn a_class_agnostic_image_takes_the_array_of_its_t_sharps_class_and_a_plain_one_its_only_array() {
+    use rdna::translate::NumClass::{Float, Sint, Uint};
+    let [f, i, u] = [Float, Sint, Uint].map(|c| tr::bindless_sampled_binding(0, c));
+    let slots = vec![(GfxStage::Vertex, 0, f), (GfxStage::Vertex, 0, i), (GfxStage::Vertex, 0, u), (GfxStage::Vertex, 1, f), (GfxStage::Pixel, 0, u)];
+    assert_eq!(bindless_binding_of(&slots, GfxStage::Vertex, 0, Some(0)), Some(f));
+    assert_eq!(bindless_binding_of(&slots, GfxStage::Vertex, 0, Some(1)), Some(i));
+    assert_eq!(bindless_binding_of(&slots, GfxStage::Vertex, 0, Some(2)), Some(u));
+    // A plain resource has one array: a T# of another class still names it (the table's own check refuses the view).
+    assert_eq!(bindless_binding_of(&slots, GfxStage::Vertex, 1, Some(2)), Some(f));
+    assert_eq!(bindless_binding_of(&slots, GfxStage::Pixel, 0, None), Some(u));
+    assert_eq!(bindless_binding_of(&slots, GfxStage::Pixel, 1, Some(0)), None);
+}

@@ -1094,9 +1094,6 @@ pub struct Stats {
     pub binds_after_work: u64,
     pub mirror_moved_pages: u64,
     pub mirror_blocks_freed: u64,
-    /// Resources read in place (`place_with`) and their ranges' bytes.
-    pub in_place: u64,
-    pub in_place_bytes: u64,
     /// Dispatches and draws recorded under a COND_EXEC's condition.
     pub conditional: u64,
     /// Record words copied from the mirror before their command (`rec_loads`).
@@ -1949,13 +1946,6 @@ impl Exec {
     /// The record writer must have had a registry that returns guest
     /// addresses (`address(a) = a`) and zero for the zero page.
     pub fn place(&mut self, w: &Writer, plan: &rdna::analysis::Plan, rec: &mut [u32]) -> Result<(), String> {
-        self.place_with(w, plan, rec, &|_, _| None)
-    }
-
-    /// `place` with `in_place`: for a resource the program only reads, the device address to read
-    /// its guest range at in place (an import of guest memory the GPU never wrote), None for the
-    /// mirror's (NATIVE-DESIGN.md 11, memory only the CPU writes read in place).
-    pub fn place_with(&mut self, w: &Writer, plan: &rdna::analysis::Plan, rec: &mut [u32], in_place: &dyn Fn(u64, u64) -> Option<u64>) -> Result<(), String> {
         let zero = self.zero.address;
         let at = w.address_entry(0) - rdna::translate::ADDR_HEADER_DWORDS as usize;
         if at + 1 < rec.len() {
@@ -1970,7 +1960,7 @@ impl Exec {
             rec[at + 3] = (m >> 32) as u32;
         }
         for (r, res) in plan.resources.iter().enumerate() {
-            self.place_one(w, res, r, rec, in_place)?;
+            self.place_one(w, res, r, rec)?;
         }
         Ok(())
     }
@@ -1978,14 +1968,9 @@ impl Exec {
     /// `place` for these resources alone: a run's member's own buffers (`record::MemberParts`),
     /// over its run's first record as `place` placed it.
     pub fn place_res(&mut self, w: &Writer, plan: &rdna::analysis::Plan, rec: &mut [u32], which: &[u32]) -> Result<(), String> {
-        self.place_res_with(w, plan, rec, which, &|_, _| None)
-    }
-
-    /// `place_res` with `place_with`'s `in_place`.
-    pub fn place_res_with(&mut self, w: &Writer, plan: &rdna::analysis::Plan, rec: &mut [u32], which: &[u32], in_place: &dyn Fn(u64, u64) -> Option<u64>) -> Result<(), String> {
         for &r in which {
             if let Some(res) = plan.resources.get(r as usize) {
-                self.place_one(w, res, r as usize, rec, in_place)?;
+                self.place_one(w, res, r as usize, rec)?;
             }
         }
         Ok(())
@@ -1993,7 +1978,7 @@ impl Exec {
 
     /// Resource `r`'s address entry (`place`): a buffer's or global base's guest address made the
     /// mirror's device address, its pages claimed.
-    fn place_one(&mut self, w: &Writer, res: &rdna::analysis::Resource, r: usize, rec: &mut [u32], in_place: &dyn Fn(u64, u64) -> Option<u64>) -> Result<(), String> {
+    fn place_one(&mut self, w: &Writer, res: &rdna::analysis::Resource, r: usize, rec: &mut [u32]) -> Result<(), String> {
         use rdna::analysis::ResKind;
         if !matches!(res.kind, ResKind::Buffer | ResKind::Global) {
             return Ok(());
@@ -2005,16 +1990,6 @@ impl Exec {
         let zero = self.zero.address;
         let va = rec[e] as u64 | (rec[e + 1] as u64) << 32;
         let range = rec[e + 2] as u64;
-        // (Read in place: a resource the program only reads, over guest memory the GPU never wrote.)
-        if va != 0 && !res.written && (matches!(res.kind, ResKind::Buffer) || res.extent.is_some()) {
-            if let Some(dev) = in_place(va, range.max(4)) {
-                self.stats.in_place += 1;
-                self.stats.in_place_bytes += range;
-                rec[e] = dev as u32;
-                rec[e + 1] = (dev >> 32) as u32;
-                return Ok(());
-            }
-        }
         let dev = if va != 0 && self.mirror.contains(va, range.max(4)) {
             let before = self.mirror.pages;
             let capped = self.gpu.sparse_strict && global_claim_cap();

@@ -362,9 +362,6 @@ pub(in crate::gpu) struct NativeStore {
     key_refused: BTreeMap<u64, &'static str>,
     /// The keys two builds of the shared store disagreed on (`store_key_conflict`).
     conflicts: BTreeSet<u64>,
-    /// The loaded pairs by the code hashes of their stages and the form of the vertex stage (`Spec::base_instance_sgpr`), made at the
-    /// first `graphics_variants` and never changed after (the pairs are loaded before the first lookup).
-    by_code: OnceLock<BTreeMap<(u64, Option<u64>, Option<u16>), Vec<u64>>>,
     /// How many pairs this store admits: None the game's startup bound (`MAX_PROGRAMS`), Some a shared store the replay loads (a save's
     /// list holds a pair in each vertex form and in the dyn_buffers form, and every pair costs its shader objects, at most
     /// `SHARED_MAX_PROGRAMS` for the u16 handles).
@@ -704,11 +701,7 @@ impl NativeStore {
         let d = c.direct.as_ref().ok_or("VK_EXT_shader_object is unavailable")?;
         let start = Instant::now();
         let root = SharedRoot::open(shared_root, &Identity::query(c), false)?;
-        let mut keys = KeyList::read(shared_root, name)?;
-        // The store's pairs of every save's capture: a draw whose descriptors a shader wrote takes its resources' specs from a stored pair
-        // of the same programs (a dyn_buffers one when a V# is such a descriptor), which only another save's frames may have made, and
-        // the frame's draws are not known before it is replayed. The replay's store admits as many pairs as the lists hold (`cap`).
-        keys.graphics.extend(super::shared::all_graphics_keys(shared_root)?);
+        let keys = KeyList::read(shared_root, name)?;
         if keys.graphics.is_empty() && keys.compute.is_empty() {
             return Err(format!("the shared store has no key list for {name}"));
         }
@@ -1432,7 +1425,8 @@ mod tests {
 
     #[test]
     fn p7_unbuilt_export_requires_a_class_only_at_emitted_locations() {
-        for (first, refused) in [(0xf800080f, true), (0xf8000890, false)] {
+        // The one form: a 32-bit export names no class (the stage splits it at run time), so no export is refused for its class.
+        for (first, refused) in [(0xf800080f, false), (0xf8000890, false)] {
             let mut capture = p7_capture(9, &[first, 0, 0xbf810000]);
             capture.store_ids = super::super::native::decode(
                 "k2:000000000000000b:0000000000000016:0:-:0.00000000.00000009.0.0.0").unwrap();

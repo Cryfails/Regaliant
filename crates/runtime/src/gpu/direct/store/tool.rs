@@ -1595,19 +1595,19 @@ mod tests {
         let (_, saved) = import_fixture(&root.0, captured_ps(code(), 0, 1, true, 2), "unformed:saved_frame");
         assert!(saved.from_saved_frame());
         let spec = saved.ps.as_ref().unwrap().key_spec().unwrap();
-        assert_eq!(spec.mrt[0], MrtSpec { export_format: 1, class: 2 });
+        // The one form: the 32-bit export is split at run time, whatever the register file's class.
+        assert_eq!(spec.mrt[0], MrtSpec { export_format: 1, class: rdna::translate::MRT_SPLIT });
         let facts = Sources::check(&saved).unwrap().sources.unwrap().ps_facts.unwrap();
         assert_eq!(facts.mrt_mask, 1);
-        // A float class stays float, a sint class sint.
+        // Whatever the class, the one form splits it.
         for class in [0u8, 1] {
             let (_, other) = import_fixture(&root.0, captured_ps(code(), 0, 1, true, class), "unformed:saved_frame");
-            assert_eq!(other.ps.as_ref().unwrap().key_spec().unwrap().mrt[0].class, class);
+            assert_eq!(other.ps.as_ref().unwrap().key_spec().unwrap().mrt[0].class, rdna::translate::MRT_SPLIT);
         }
-        // The same record under a formed or legacy tag has no proven class: class 0 and the old refusal.
+        // The same record under a formed or legacy tag: the one form splits it too, so no class is asked of it.
         let (_, live) = import_fixture(&root.0, captured_ps(code(), 0, 1, true, 2), "unformed:registered_bytes");
         assert!(!live.from_saved_frame());
-        assert_eq!(live.ps.as_ref().unwrap().key_spec().unwrap().mrt[0], MrtSpec { export_format: 1, class: 0 });
-        assert!(matches!(Sources::check(&live), Err(reason) if reason == "mrt_export_class_unknown slot=0 format=1"));
+        assert_eq!(live.ps.as_ref().unwrap().key_spec().unwrap().mrt[0], MrtSpec { export_format: 1, class: rdna::translate::MRT_SPLIT });
         // Formats that name their type ignore the record's class in both.
         let (_, typed) = import_fixture(&root.0, captured_ps(vec![0xf8000c0f, 0, 0xbf810000], 0, 7, true, 0), "unformed:saved_frame");
         assert_eq!(typed.ps.as_ref().unwrap().key_spec().unwrap().mrt[0], MrtSpec { export_format: 7, class: 2 });
@@ -1657,7 +1657,8 @@ mod tests {
         assert!(!modes.contains(&ExecutionMode::EarlyFragmentTests));
 
         let (_, raw) = import_fixture(&root.0, captured_ps(vec![0xf800080f, 0, 0xbf810000], 0, 9, true, 0), "unformed:registered_bytes");
-        assert!(matches!(Sources::check(&raw), Err(reason) if reason == "mrt_export_class_unknown slot=0 format=9"));
+        // The one form: a 32-bit export names no class, so none is unknown.
+        assert!(Sources::check(&raw).is_ok());
         let (_, null) = import_fixture(&root.0, captured_ps(vec![0xf8000890, 0, 0xbf810000], 0, 9, true, 0), "unformed:registered_bytes");
         let source = Sources::check(&null).unwrap().sources.unwrap();
         assert_eq!(source.ps_facts, Some(PsFacts::default()));

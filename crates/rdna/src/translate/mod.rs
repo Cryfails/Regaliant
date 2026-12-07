@@ -1196,7 +1196,6 @@ pub mod ring {
     /// A descriptor field the engine does not decode (add_tid, swizzle bits, a swizzled raw buffer, a range past 32 bits).
     pub const CODE_DESC_GPU_REFUSED: u32 = 20;
     /// Several stored variants fit the program (named by the CPU, never written by a shader).
-    pub const CODE_DESC_GPU_VARIANT_AMBIGUOUS: u32 = 21;
     /// `kind` of an entry that records what a GPU-resolved read bound (replay and test builds only).
     pub const KIND_USE: u32 = 1;
     /// A USE entry's `code`: a buffer (`addr` its guest base, `extra` its size in bytes), an image (`addr` its binding, `extra` its
@@ -5637,6 +5636,41 @@ mod tests {
         assert_ne!(h(&a), h(&b));
     }
 
+    /// The fixed layout (`Spec::bindless`): the SGPR data is no binding of a set (its row has no binding number), it is read through
+    /// the device address in the push constants (a PhysicalStorageBuffer pointer); the plain form still has its set-1 binding.
+    /// A buffer read through a descriptor of the old per-program set has no place in the fixed layout: refused by name.
+    #[test]
+    fn the_fixed_layout_reads_the_sgpr_data_by_address_and_refuses_a_descriptor_buffer() {
+        let code = crate::decode_program(&[0xBF81_0000]).unwrap();
+        let plan = crate::analysis::analyze(&code, 4, 0);
+        let mut fixed = cs_spec([64, 1, 1]);
+        fixed.bindless = true;
+        let out = translate(&code, &plan, &fixed).unwrap();
+        let sgpr = out.bindings.iter().find(|b| b.kind == BindingKind::SgprData).expect("the SGPR data row");
+        assert_eq!(sgpr.binding, u32::MAX);
+        assert!(out.bindings.iter().all(|b| b.binding == u32::MAX || bindless_binding_shape(b.binding).is_some() || !matches!(b.kind, BindingKind::SgprData)));
+        let has_pointer = |spirv: &[u32]| {
+            let mut i = 5;
+            while i < spirv.len() {
+                // OpTypePointer (32) of the storage class PhysicalStorageBuffer (5349).
+                if spirv[i] & 0xFFFF == 32 && spirv[i + 2] == 5349 {
+                    return true;
+                }
+                i += ((spirv[i] >> 16) as usize).max(1);
+            }
+            false
+        };
+        assert!(has_pointer(&out.spirv));
+        let plain = translate(&code, &plan, &cs_spec([64, 1, 1])).unwrap();
+        assert!(!has_pointer(&plain.spirv));
+        assert_ne!(plain.bindings.iter().find(|b| b.kind == BindingKind::SgprData).unwrap().binding, u32::MAX);
+        // A buffer with no device address form (`Spec::addresses` off) is a descriptor of the program's own set.
+        let mut with_buffer = plan.clone();
+        with_buffer.resources.push(crate::analysis::Resource { kind: ResKind::Buffer, dwords: Vec::new(), written: false, read: true, formatted: false, atomic: false, table: None, extent: None, proven_extent: None });
+        let refused = translate(&code, &with_buffer, &fixed).err().expect("refused");
+        assert_eq!(refused, "layout_fixed_unsupported:buffer_descriptor");
+    }
+
     /// s_trap with no trap handler (compute RSRC2 TRAP_PRESENT = 0) is a nop.
     #[test]
     fn s_trap_without_handler_is_nop() {
@@ -6123,6 +6157,8 @@ mod tests {
         let mut spec = cs_spec([64, 1, 1]);
         spec.user_sgprs = 16;
         spec.bindless = true;
+        // The fixed layout reads buffers by address.
+        spec.addresses = true;
         spec.resources = plan
             .resources
             .iter()

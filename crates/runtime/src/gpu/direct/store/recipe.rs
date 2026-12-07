@@ -648,6 +648,9 @@ mod tests {
         let (rows, mut spec, mut record, bindings) = fixture();
         record.write_bits = Some(vec![super::super::super::bindings::ResourceWriteBits { written: false, global: None }]);
         spec.bindless = true;
+        // The fixed layout has no set binding for the SGPR data.
+        let mut bindings = bindings;
+        bindings.remove(0);
         let dst = tr::SGPR_DATA_USER;
         let end = dst + tr::RES_INFO_DWORDS;
         let mut head = rows[0];

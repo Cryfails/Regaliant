@@ -1346,7 +1346,7 @@ impl NativeStages {
         if let Some(found) = self.translations.get(&(code.hash, spec_hash)).and_then(|v| v.iter().find(|t| t.spec == spec)) {
             return Ok(found.clone());
         }
-        let out = translate::translate(&code.insts, plan, &spec).map_err(|e| { if std::env::var_os("DS_DBG_TR").is_some() { eprintln!("DBG translate_failed: {e}"); } failed("translate_failed") })?;
+        let out = translate::translate(&code.insts, plan, &spec).map_err(|_| failed("translate_failed"))?;
         let plan_key = code.hash ^ u64::from(spec.user_sgprs) << 48 ^ u64::from(spec.user_base) << 56;
         let made = Arc::new(translated(&code.insts, out, plan, plan_key, spec_hash, spec));
         self.translations.entry((code.hash, spec_hash)).or_default().push(made.clone());
@@ -1547,7 +1547,6 @@ impl NativeStages {
         let (key, key_indirect) = if self.shared_keys {
             let ps_view = ps.as_ref().map(|p| p as &dyn StageView);
             let plain = self.book.shared_key(push_fits, regs, &vs, ps_view, vs_header, ps_header, one_slot, false);
-            if std::env::var_os("DS_DBG_TR").is_some() { eprintln!("DBG draw key {:?} vs={:016x} ps={:016x?} vspec={}", plain, vs.code.hash, ps.as_ref().map(|p| p.code.hash), vs.tr.spec.to_words()); }
             // An indirect draw asks for the base-instance form of the vertex stage (the slot its header names).
             let indirect = match instance {
                 Instance::Slot(_) if one_slot.is_some() => Some(plain.clone()),

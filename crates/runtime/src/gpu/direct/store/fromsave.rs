@@ -437,7 +437,6 @@ pub(crate) fn shared_key_origin(
         (canon.flags, canon.sgpr_pc, canon.bindings) = super::layout::native_layout();
         canon.push = true;
     }
-    if std::env::var_os("DS_DBG_TR").is_some() { eprintln!("DBG canon draw vs={:016x} spec={} ps={}", canon.vs.code_hash, canon.vs.spec, canon.ps.as_ref().map_or(String::new(), |p| format!("{:016x} {}", p.code_hash, p.spec))); }
     super::shared::SharedKey::of_origin(&canon, origin).map(|key| key.0).map_err(|_| "shader_control_differs")
 }
 

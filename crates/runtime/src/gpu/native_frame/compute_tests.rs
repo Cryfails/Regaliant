@@ -1500,15 +1500,17 @@ mod seam_consumer {
         (r, tsharp)
     }
 
-    fn bindless_rig(words: &[u32], p: u64, rsrc2: u32, bindings: Vec<CsBinding>, res: Vec<ResSlot>, own_bindings: u32) -> Rig {
+    fn bindless_rig(words: &[u32], p: u64, rsrc2: u32, bindings: Vec<CsBinding>, res: Vec<ResSlot>, _own_bindings: u32) -> Rig {
         let mut t = rig(vec![]);
         put_program(&mut t.arena, 0x800, words);
         let mut prog = program(bindings);
         prog.rsrc2 = rsrc2;
         prog.object.bindless = true;
+        // The fixed layout: buffers by device address, the SGPR block by a push constant, no binding of the set but the table.
+        prog.object.addresses = true;
         t.store.0.insert(p, prog);
         let mut s = Slots::default();
-        s.0.insert(p, ComputeSlots { sgpr: 0, res, watchdog: None, bindings: own_bindings });
+        s.0.insert(p, ComputeSlots { sgpr: 0, res, watchdog: None, bindings: 0 });
         t.c = SeamCompute::new(Arc::new(s), Box::new(FakeGpu(t.gpu.clone())));
         t
     }
@@ -1533,8 +1535,7 @@ mod seam_consumer {
             let (descs, _) = &g.runs[n];
             // Only the SGPR block and the written buffer are pushed: no image descriptor, and no descriptor of the program's
             // own set for the view.
-            assert_eq!(descs.len(), 2, "{descs:?}");
-            assert!(matches!(descs[0], Desc::Uniform { .. }) && matches!(descs[1], Desc::Storage { binding: 2, .. }));
+            assert!(descs.is_empty(), "{descs:?}");
             // The block is the plain block (same words) with the bind block after it: the view's index.
             let b = &g.blocks[n];
             assert_eq!(b.len(), (rdna::translate::sgpr_data_dwords_bindless(&plan) as usize).next_multiple_of(4));
@@ -1542,7 +1543,7 @@ mod seam_consumer {
             assert_eq!(b[bind_at], 1);
             assert_eq!(b[bind_at + rdna::translate::BIND_INFO_DWORDS as usize], 0, "the written buffer has no index");
             // The table is bound for each dispatch (the device binds it once for each recording), the ring is not pushed.
-            assert_eq!((g.binds as usize, g.pushes.len()), (n + 1, 0));
+            assert_eq!((g.binds as usize, g.pushes.len()), (n + 1, n + 1));
         }
         let g = t.gpu.lock();
         // One slot, one descriptor write, for the three dispatches: a view already in the table is no write.
@@ -1556,7 +1557,7 @@ mod seam_consumer {
         // A slot the table gives in another array than the stored translation declared is refused by name.
         t.c = {
             let mut s = Slots::default();
-            s.0.insert(p, ComputeSlots { sgpr: 0, res: vec![slot(0, array + 3, ResSpec::Image { dim: ImageDim::D2, class: NumClass::Float, depth: false }), slot(1, 2, raw_buffer())], watchdog: None, bindings: 2 });
+            s.0.insert(p, ComputeSlots { sgpr: 0, res: vec![slot(0, array + 3, ResSpec::Image { dim: ImageDim::D2, class: NumClass::Float, depth: false }), slot(1, 2, raw_buffer())], watchdog: None, bindings: 0 });
             SeamCompute::new(Arc::new(s), Box::new(FakeGpu(t.gpu.clone())))
         };
         // (the fake gives the slot of the binding asked for: the stored binding it is asked in is the translation's own)
@@ -1744,7 +1745,7 @@ mod seam_consumer {
             vec![slot(0, array, ResSpec::Image { dim: ImageDim::D2, class: NumClass::Float, depth: false }), slot(1, 2, raw_buffer())], 2);
         assert_eq!(u.dispatch(&direct_packet([2, 1, 1], 0), p, &r), Verdict::Done);
         let g = u.gpu.lock();
-        assert_eq!((g.binds, g.pushes.len()), (1, 0));
+        assert_eq!((g.binds, g.pushes.len()), (1, 1));
         // And the stored program of a plain store has no table: a dispatch whose code has one is refused as it was.
         drop(g);
         let words = table_program();

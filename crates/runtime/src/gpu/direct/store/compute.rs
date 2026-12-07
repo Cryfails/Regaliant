@@ -532,7 +532,7 @@ pub(crate) fn lower_with(capture: &ComputeCapture, wave64: bool, resources: Opti
     spec.addresses = addresses || (bindless && plan.resources.iter().any(|r| matches!(r.kind, ResKind::Buffer | ResKind::Global)));
     let spec_words = spec.to_words();
     let translated = shaders::translate_code_unkept(&capture.code, capture.code_hash, spec.clone())
-        .map_err(|e| { if std::env::var_os("DS_DBG_TR").is_some() { eprintln!("DBG compute translate_refused: {e}"); } Refusal::with(refusal::TRANSLATE_REFUSED, normalized(&e)) })?;
+        .map_err(|e| Refusal::with(refusal::TRANSLATE_REFUSED, normalized(&e)))?;
     if let Some(warning) = translated.out.warnings.first() {
         return Err(Refusal::with(refusal::TRANSLATOR_WARNING, normalized(warning)));
     }
@@ -1900,7 +1900,8 @@ mod tests {
         let v = Vsharp::decode(&[0xf667_0000, 0x0010_0010, 0x0000_0800, 0x0004_bfac]);
         assert_eq!((v.format, v.dst_sel), (75, 0xFAC));
         assert_eq!(buffer_spec(false, &v), buffer(0, 0));
-        assert_eq!(buffer_spec(true, &v), buffer(75, 0xFAC));
+        // One spec for every V# of the program: the format and swizzle are read from the V# at run time.
+        assert_eq!(buffer_spec(true, &v), buffer(rdna::translate::FORMAT_RT, 0));
         assert_eq!(default_resource(&rdna::analysis::Resource { kind: ResKind::Buffer, dwords: Vec::new(), written: false, read: true, formatted: false, atomic: false, table: None, extent: None, proven_extent: None }), Some(buffer(0, 0)));
     }
 
@@ -1994,7 +1995,8 @@ mod tests {
         let rows = recipe::binding_rows(&l.recipe);
         let array = tr::bindless_sampled_binding(0, tr::NumClass::Float);
         assert!(rows.contains(&(array, 1, recipe::BindingClass::ImageTable)), "{rows:?}");
-        assert_eq!(l.program.bindings.len(), 3);
+        // The fixed layout: the buffers are read by address, the SGPR block by a push constant: no binding of the program's own.
+        assert_eq!(l.program.bindings.len(), 0);
         let spec = l.program.cs.key_spec().unwrap();
         assert!(spec.bindless);
         recipe::validate(&l.recipe, &spec, &l.program.cs, &l.program.recipe_bindings()).unwrap();

@@ -4856,6 +4856,31 @@ fn touch_map() -> &'static [std::sync::atomic::AtomicU32] {
 }
 
 /// Guest bytes [a, b) touched by the walk at its flip now (`TOUCH`).
+/// The executor's flip (plus one) at the last use of each 64 KiB block of the span through an
+/// import: a copy from it into the mirror (the takes', the uploads', a snapshot's) or the GPU's
+/// results landing in it (`Run::stamp_landed`), for the imports' release (`Imports::idle`).
+static IMPORT_USE: OnceLock<Vec<std::sync::atomic::AtomicU32>> = OnceLock::new();
+
+fn import_use_map() -> &'static [std::sync::atomic::AtomicU32] {
+    IMPORT_USE.get_or_init(|| (0..((SPAN_END - SPAN_BASE) >> TOUCH_SHIFT)).map(|_| std::sync::atomic::AtomicU32::new(0)).collect())
+}
+
+/// Guest bytes [a, b) used through their import at the executor's flip `flip` (`IMPORT_USE`).
+fn mark_import_use(a: u64, b: u64, flip: u64) {
+    let (a, b) = (a.max(SPAN_BASE), b.min(SPAN_END));
+    if b <= a {
+        return;
+    }
+    let t = import_use_map();
+    let f = (flip + 1) as u32;
+    for g in ((a - SPAN_BASE) >> TOUCH_SHIFT)..=((b - 1 - SPAN_BASE) >> TOUCH_SHIFT) {
+        let e = &t[g as usize];
+        if e.load(Ordering::Relaxed) != f {
+            e.store(f, Ordering::Relaxed);
+        }
+    }
+}
+
 fn mark_touch(a: u64, b: u64) {
     if !mirror_trim_on() {
         return;
@@ -4895,8 +4920,11 @@ fn mirror_trim_on() -> bool {
     *ON.get_or_init(|| continuous() && std::env::var("DS_NATIVE_EXEC_MIRROR_TRIM").ok().as_deref() != Some("0"))
 }
 
-/// Imports the walk has not used for long given back (`Imports::idle`; `DS_NATIVE_IMPORT_IDLE=0`:
-/// kept).
+/// Imports given back once nothing was copied from them or landed in them for 300 of the
+/// executor's flips (`IMPORT_USE`, `Imports::idle`; `DS_NATIVE_IMPORT_IDLE=0` kept): an import
+/// pins its window's pages only for the GPU's copies and landings. By the walk's listing of their
+/// pages instead (`mark_touch`, 1,800 flips), 3.6-3.8 GB stayed pinned at a walk's end; by use
+/// 1.5-2.5 GB (NATIVE-FINDINGS.md 2026-12-07).
 fn import_idle_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var("DS_NATIVE_IMPORT_IDLE").ok().as_deref() != Some("0"))
@@ -6283,7 +6311,8 @@ struct Rule {
     /// name the same large ranges).
     checked: Pages,
     /// Pages written since the last sync, and the writes in walk order:
-    /// (first page, end page, writer: a program's hash, 0 the CP).
+    /// (first page, end page, writer: a program's hash, 0 the CP). Alone not kept
+    /// (`note_write`).
     written: Pages,
     /// The bytes the frame's writes cover (guest addresses, `rewrite_held`).
     written_bytes: Pages,
@@ -6378,6 +6407,24 @@ impl std::hash::BuildHasher for PageMapHasher {
 type PageMap<V> = HashMap<u64, V, PageMapHasher>;
 
 impl Rule {
+    /// A write the walk met (pages `first..end`, bytes `b0..b1`, its writer): noted in the
+    /// written sets and the log for the checks and the held frame's rewrite, which never run
+    /// alone. Alone only `guard_read` reads the log, its last 4,096 entries: it is kept only
+    /// then, and at most 65,536 entries long (alone both grew for the whole session, the log
+    /// 384 MiB by one walk's end, run -022750).
+    fn note_write(&mut self, first: u64, end: u64, b0: u64, b1: u64, writer: u64) {
+        if !alone() {
+            self.written.add(first, end);
+            self.written_bytes.add(b0, b1);
+            self.log.push((first, end, writer));
+        } else if guard_read() {
+            if self.log.len() >= 1 << 16 {
+                self.log.drain(..self.log.len() - 4096);
+            }
+            self.log.push((first, end, writer));
+        }
+    }
+
     /// A page that was neither hashed nor owned now is one of them.
     fn note_known(&mut self, p: u64) {
         let b = self.known.entry(p >> 8).or_insert([0; 4]);
@@ -7507,9 +7554,7 @@ impl Front {
             let size = size.min(RANGE_CAP);
             let (first, end) = (base >> 12, ((base + size - 1) >> 12) + 1);
             if write {
-                self.rule.written.add(first, end);
-                self.rule.written_bytes.add(base, base + size);
-                self.rule.log.push((first, end, writer));
+                self.rule.note_write(first, end, base, base + size, writer);
             }
             // (`take_dedupe`: a range met already in this stretch is listed there, and its pages
             // stamped touched there: stamped at every meeting, ~66,000 ranges a flip, 91% of them
@@ -7563,9 +7608,7 @@ impl Front {
         let mut unreadable = 0u64;
         if write {
             // Written: the pages its own from here (each new one made current first).
-            self.rule.written.add(first, end);
-            self.rule.written_bytes.add(base.max(SPAN_BASE), (base + size).min(SPAN_END));
-            self.rule.log.push((first, end, writer));
+            self.rule.note_write(first, end, base.max(SPAN_BASE), (base + size).min(SPAN_END), writer);
             if own_ww() {
                 // (Pages already the executor's own from an earlier frame that the CPU wrote
                 // since: taken by the submission's start snapshot before its work writes them
@@ -11400,6 +11443,9 @@ impl Run {
                                 }
                             }
                             if !copies.is_empty() {
+                                for &(_, _, a, n) in &copies {
+                                    mark_import_use(a, a + n, self.flips);
+                                }
                                 self.copies_after_gathers(&copies);
                                 let _ = self.ex.copy_imports(&copies);
                                 self.stats.snap_import_pages += copies.len() as u64;
@@ -12124,22 +12170,20 @@ impl Run {
                 }
             }
         }
-        // (Every 120 flips: the imports the walk has not used for 1,800 of its flips given back,
-        // 300 under memory pressure, made 1,800 or more of the executor's flips before, so
-        // their pages are not pinned (`Imports::idle`; `DS_NATIVE_IMPORT_IDLE=0` kept). Used
-        // by the walk's touches, `mark_touch`, kept with the mirror's trim.)
+        // (Every 120 flips: the imports nothing was copied from or landed in for 300 of the
+        // executor's flips, made 300 or more of its flips before, given back, so their pages are
+        // not pinned (`Imports::idle`, `import_idle_on`). A new import is used at its first copy.)
         if self.imports.is_some() && import_idle_on() && mirror_trim_on() && self.flips >= self.stats.last_import_idle + 120 {
             self.stats.last_import_idle = self.flips;
-            let now = WALK_FLIP.load(Ordering::Relaxed) + 1;
-            let keep = if MEM_PRESSURE.load(Ordering::Relaxed) { 300 } else { 1800 };
-            if now > keep && self.flips > 1800 {
-                let t = touch_map();
-                let cut = (now - keep) as u32;
+            let keep = 300;
+            if self.flips > keep {
+                let u = import_use_map();
+                let cut = (self.flips + 1 - keep) as u32;
                 let idle = |s: u64, e: u64| {
                     let (a, b) = (s.max(SPAN_BASE), e.min(SPAN_END));
-                    b > a && (((a - SPAN_BASE) >> TOUCH_SHIFT)..=((b - 1 - SPAN_BASE) >> TOUCH_SHIFT)).all(|g| t.get(g as usize).is_some_and(|x| x.load(Ordering::Relaxed) < cut))
+                    b > a && (((a - SPAN_BASE) >> TOUCH_SHIFT)..=((b - 1 - SPAN_BASE) >> TOUCH_SHIFT)).all(|g| u.get(g as usize).is_some_and(|x| x.load(Ordering::Relaxed) < cut))
                 };
-                let starts = self.imports.as_ref().map(|im| im.idle(self.flips - 1800, idle)).unwrap_or_default();
+                let starts = self.imports.as_ref().map(|im| im.idle(self.flips - keep, idle)).unwrap_or_default();
                 if !starts.is_empty() {
                     let _ = self.ex.flush();
                     let (_, _, v) = self.ex.timeline_info();
@@ -12148,7 +12192,7 @@ impl Run {
                         let b = im.release(&starts, v, flips);
                         self.stats.import_idle_rounds += 1;
                         if self.stats.import_idle_rounds <= 3 || self.stats.import_idle_rounds % 20 == 0 {
-                            crate::info!("native exec: alone mode: {} imports the walk had not used for {keep} of its flips given back at flip {flips} ({} MiB; {} so far, {} MiB; {} live now)", starts.len(), b >> 20, im.idle_released, im.idle_bytes >> 20, im.live());
+                            crate::info!("native exec: alone mode: {} imports nothing used for {keep} flips given back at flip {flips} ({} MiB; {} so far, {} MiB; {} live now, {} MiB)", starts.len(), b >> 20, im.idle_released, im.idle_bytes >> 20, im.live(), super::imports::LIVE_BYTES.load(Ordering::Relaxed) >> 20);
                         }
                     }
                 }
@@ -12670,6 +12714,9 @@ impl Run {
                 self.stats.import_gathers += 1;
             }
             self.stats.take_gpu_pages += gpu_pages;
+            for &(_, _, a, n) in &copies {
+                mark_import_use(a, a + n, self.flips);
+            }
             self.copies_after_gathers(&copies);
             self.ex.copy_imports(&copies)?;
             if label_overlay() && !self.pending_labels.is_empty() {
@@ -13090,9 +13137,11 @@ impl Run {
     /// in guest memory, stamped on the takes' copy clock (`loads_changed`): the write watch does
     /// not see them, and a record's words read before they landed are stale.
     fn stamp_landed(&mut self, p: &Pages) {
-        // (Pages the GPU's results landed in are no longer zeros since their commit.)
+        // (Pages the GPU's results landed in are no longer zeros since their commit, and their
+        // imports used.)
         for (&a, &b) in &p.0 {
             super::ww::zero_clear(a << 12, b.saturating_sub(a) << 12, super::ww::ZC_STAMP);
+            mark_import_use(a << 12, b << 12, self.flips);
         }
         if p.is_empty() || !(load_filter() || late_words_on() || landed_on()) {
             return;
@@ -13122,6 +13171,9 @@ impl Run {
     /// stamped as landed, each with its block.
     fn stamp_landed_pages(&mut self, pages: &[u64]) {
         super::ww::zero_clear_pages(pages.iter().copied(), super::ww::ZC_STAMP);
+        for &p in pages {
+            mark_import_use(p << 12, (p + 1) << 12, self.flips);
+        }
         if pages.is_empty() || !(load_filter() || late_words_on() || landed_on()) {
             return;
         }
@@ -14154,6 +14206,9 @@ impl Run {
                             self.stats.import_gathers += 1;
                         }
                         let bytes: u64 = copies.iter().map(|c| c.3).sum();
+                        for &(_, _, a, n) in &copies {
+                            mark_import_use(a, a + n, self.flips);
+                        }
                         self.copies_after_gathers(&copies);
                         gpu_r = self.ex.copy_imports(&copies);
                         QUEUED_BYTES.fetch_sub(bytes.min(QUEUED_BYTES.load(Ordering::Relaxed)), Ordering::Relaxed);

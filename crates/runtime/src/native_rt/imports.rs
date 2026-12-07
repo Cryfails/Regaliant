@@ -402,9 +402,9 @@ impl Imports {
     }
 
     /// The live imports installed at or before executor flip `made_by` whose guest range `idle`
-    /// says the walk has not used for long (NATIVE-DESIGN.md 11): each import pins its window's
-    /// pages, and they were 4.0-4.5 GB in 1,500-1,700 imports by a walk's end (run -002216), all
-    /// counted in system memory's heap. Their starts, for `release`.
+    /// says nothing has used for long (NATIVE-DESIGN.md 11): each import pins its window's pages,
+    /// and they were 4.0-4.5 GB in 1,500-1,700 imports by a walk's end (run -002216), all counted
+    /// in system memory's heap. Their starts, for `release`.
     pub fn idle(&self, made_by: u64, idle: impl Fn(u64, u64) -> bool) -> Vec<u64> {
         self.live.iter().filter(|(s, (e, _))| self.made_at.get(s).is_some_and(|m| m.0 <= made_by) && idle(**s, *e)).map(|(&s, _)| s).collect()
     }

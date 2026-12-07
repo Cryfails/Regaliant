@@ -22,12 +22,15 @@ pub mod refusal {
     /// A face whose test reference and replace reference (DB_STENCILREFMASK TESTVAL and OPVAL) both matter and differ:
     /// Vulkan has one reference per face.
     pub const STENCIL_REFERENCE_DIFFERS: &str = "stencil_reference_differs";
-    /// Depth bias on one rasterized face and not the other, or with other scale and offset words: Vulkan has one depth
-    /// bias state for both faces (the draw is recorded with the front face's, and this named hole).
+    /// Depth bias on one rasterized face and not the other, or with other scale and offset words, in a draw whose result
+    /// does depend on the order its two faces' fragments arrive in (`faces_commute` does not hold): Vulkan has one depth bias
+    /// state for both faces, and the one-draw-for-each-face form (`faces_differ`) is exact only when the order cannot matter
+    /// (the draw is then recorded with the front face's state, and this named hole).
     pub const DEPTH_BIAS_FACES: &str = "depth_bias_faces_differ";
     /// Depth bias with a PA_SU_POLY_OFFSET_DB_FMT_CNTL that is not the one RADV writes for the bound depth format.
     pub const DEPTH_BIAS_FORMAT: &str = "depth_bias_format_unproven";
-    /// The dual polygon mode with another type for each rasterized face: Vulkan has one polygon mode.
+    /// The dual polygon mode with another type for each rasterized face, in a draw whose result depends on the order of its
+    /// two faces' fragments (`faces_commute` does not hold): Vulkan has one polygon mode for a draw.
     pub const POLYGON_FACES: &str = "polygon_mode_faces_differ";
     /// A polygon type (PA_SU_SC_MODE_CNTL.POLYMODE_*_PTYPE) the register database does not define.
     pub const POLYGON_PTYPE: &str = "polygon_mode_type_undefined";
@@ -274,6 +277,10 @@ pub fn polygon_mode(mode: u32, rect: bool) -> Result<vk::PolygonMode, &'static s
 /// any other word for the bound format is a unit this state does not express and is refused. A draw with no depth
 /// attachment has nothing to bias.
 pub fn depth_bias(regs: &Regs, mode: u32, rect: bool, depth: Option<vk::Format>) -> Result<(bool, Option<[u32; 3]>, bool), &'static str> {
+    // A draw with no depth attachment has nothing to bias (whatever the faces say).
+    if depth.is_none() {
+        return Ok((false, None, false));
+    }
     let (front, back) = visible_faces(mode, rect);
     let en = |bit: u32| mode & (1 << bit) != 0;
     let [clamp, front_scale, front_offset, back_scale, back_offset] = [0x28B7C, 0x28B80, 0x28B84, 0x28B88, 0x28B8C].map(|a| ctx(regs, a));
@@ -302,6 +309,59 @@ pub fn depth_bias(regs: &Regs, mode: u32, rect: bool, depth: Option<vk::Format>)
         return Err(refusal::DEPTH_BIAS_FORMAT);
     }
     Ok((true, Some([offset, clamp, (f32::from_bits(scale) / 16.0).to_bits()]), approx))
+}
+
+// ---------------------------------------------------------------------------------------------
+// The two faces of one draw as two draws
+// ---------------------------------------------------------------------------------------------
+
+/// PA_SU_SC_MODE_CNTL with CULL_BACK set and CULL_FRONT clear: only the front faces rasterize (CULL_FRONT is bit 0, CULL_BACK
+/// bit 1, as `visible_faces` reads them).
+pub const FRONT_FACES_ONLY: u32 = 2;
+/// PA_SU_SC_MODE_CNTL with CULL_FRONT set and CULL_BACK clear: only the back faces rasterize.
+pub const BACK_FACES_ONLY: u32 = 1;
+
+/// Whether the draw rasterizes both faces and the two have different per-draw Vulkan state: a depth bias on one and not the
+/// other, other scale or offset words (`depth_bias`'s third value), or another polygon type for each face (`polygon_mode`'s
+/// `polygon_mode_faces_differ`). Vulkan has one depth bias and one polygon mode for a draw. The exact form is the draw made twice
+/// with the same vertices, once for each face: cull mode back with the front face's state, and cull mode front with the back
+/// face's (`mode & !3 | FRONT_FACES_ONLY` and `BACK_FACES_ONLY`, which `depth_bias` and `polygon_mode` then read for the one
+/// face that rasterizes). The Vulkan specification (rasterization, Basic Polygon Rasterization) makes a primitive's face the sign
+/// of its area with the front face state, and culls a face by that: the two draws rasterize exactly the primitives the one
+/// draw does, each with its own face's state. The pure function costs a few bit operations a draw.
+pub fn faces_differ(regs: &Regs, mode: u32, depth: Option<vk::Format>) -> bool {
+    visible_faces(mode, false) == (true, true)
+        && (matches!(polygon_mode(mode, false), Err(refusal::POLYGON_FACES)) || depth_bias(regs, mode, false, depth).is_ok_and(|b| b.2))
+}
+
+/// Whether the two face draws of a draw (`faces_differ`) leave exactly what the one draw leaves, whichever of the two faces'
+/// fragments of a pixel come first: the draw's state cannot make a pixel's final value depend on the order of its fragments.
+/// The one draw takes the fragments in primitive order; the two take all front-face ones and then all back-face ones. The final
+/// colour, depth and stencil of a pixel are the same, for any order, when:
+/// * no colour attachment is written (every written slot has an empty write mask): a colour is the last fragment's, or a blend
+///   of them in order;
+/// * the depth bounds test is off: it tests the stored depth, which the draw's own earlier fragments change;
+/// * the stencil buffer is not changed (the test is off, or every write mask is zero, or every operation of both faces is KEEP):
+///   the test is then a function of the fragment and the unchanging stored stencil, the same in any order;
+/// * and the depth buffer is not written (nothing is left that the draw writes), or it is written under a compare that is
+///   order-free: LESS, LESS_OR_EQUAL, GREATER and GREATER_OR_EQUAL leave the least (or greatest) of the stored value and every
+///   fragment value that passes the other tests, whatever the order (a tie writes the same value), and EQUAL (a fragment passes
+///   only when its depth equals the stored one and writes that same value) and NEVER change nothing. ALWAYS and NOT_EQUAL leave
+///   the last (or an order-dependent) value. The least of the values is exact in a floating-point depth format; a fixed-point one
+///   rounds and is not covered (`depth_float`).
+/// The stages' stores (a shader that writes memory would run twice, or in another order) are the caller's: see
+/// `StageIo::is_inert`. Pure: a few comparisons a draw.
+pub fn faces_commute(state: &crate::gpu::native_pass::direct::part::EmitState, depth_float: bool) -> bool {
+    use vk::CompareOp as C;
+    let colour_written = state.colors.iter().take(state.color_count.into()).any(|c| !c.write_mask.is_empty());
+    if colour_written || state.depth_bounds_test {
+        return false;
+    }
+    let keep = |ops: (vk::StencilOp, vk::StencilOp, vk::StencilOp, vk::CompareOp)| ops.0 == vk::StencilOp::KEEP && ops.1 == vk::StencilOp::KEEP && ops.2 == vk::StencilOp::KEEP;
+    if state.stencil_test && state.stencil_values().iter().any(|&(ops, _, write_mask, _)| write_mask & 0xFF != 0 && !keep(ops)) {
+        return false;
+    }
+    !state.depth_write || (depth_float && matches!(state.depth_compare, C::LESS | C::LESS_OR_EQUAL | C::GREATER | C::GREATER_OR_EQUAL | C::EQUAL | C::NEVER))
 }
 
 // ---------------------------------------------------------------------------------------------

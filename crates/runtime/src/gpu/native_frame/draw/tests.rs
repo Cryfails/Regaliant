@@ -104,7 +104,8 @@ impl DrawDevice for FakeDev {
         self.log.borrow_mut().push(format!("end cb{}", cb.as_raw()));
     }
     fn set_state(&mut self, cb: vk::CommandBuffer, old: Option<&EmitState>, new: &EmitState) {
-        self.log.borrow_mut().push(format!("state cb{} old {} colors {}", cb.as_raw(), old.is_some(), new.color_count));
+        let bias = new.depth_bias.map(f32::from_bits);
+        self.log.borrow_mut().push(format!("state cb{} old {} colors {} cull {:?} bias {} {:?} polygon {:?}", cb.as_raw(), old.is_some(), new.color_count, new.cull, new.depth_bias_enable, bias, new.polygon_mode));
     }
     fn bind_shaders(&mut self, _cb: vk::CommandBuffer, vertex: vk::ShaderEXT, pixel: Option<vk::ShaderEXT>) {
         self.log.borrow_mut().push(format!("shaders {} {:?}", vertex.as_raw(), pixel.map(|p| p.as_raw())));
@@ -981,6 +982,22 @@ fn compare_sampler_requires_a_pair_and_the_exact_store_slot() {
     assert_eq!(check_program(&program, GfxStage::Pixel, &items), Err(refusal::STORE_BINDINGS_DIFFER));
     Arc::get_mut(&mut program).unwrap().compare_samplers.push((GfxStage::Pixel, 0, 3));
     assert_eq!(check_program(&program, GfxStage::Pixel, &items), Ok(()));
+}
+
+/// A bindless program's comparing sampler is an element of the table's sampler array, as a plain sampler is: the stage's own
+/// binding number (the push-set form's) names nothing of it, the stored row of the array does.
+#[test]
+fn a_bindless_comparing_sampler_is_named_by_its_stored_array_row() {
+    let mut stage = io(0, vec![bind(55, BindingKind::CompareSampler(13))], vec![]);
+    stage.compare_pairs.push((1, 13));
+    let items = stage.items().unwrap();
+    assert!(matches!(items.as_slice(), [Item::CompareSampler { binding: 55, res: 13 }]));
+    // The array's row for resource 13 (binding 0, not the stage's 55): named.
+    let program = bindless_program(Vec::new(), vec![(GfxStage::Pixel, 13, 0)], Vec::new());
+    assert_eq!(check_program(&program, GfxStage::Pixel, &items), Ok(()));
+    // A row of another resource, or of the other stage: the store does not name this one.
+    let other = bindless_program(Vec::new(), vec![(GfxStage::Pixel, 12, 0), (GfxStage::Vertex, 13, 0)], Vec::new());
+    assert_eq!(check_program(&other, GfxStage::Pixel, &items), Err(refusal::STORE_BINDINGS_DIFFER));
 }
 
 /// A pixel stage with a loop: its SGPR block and the translation's watchdog binding.
@@ -2899,4 +2916,133 @@ fn the_clip_and_presence_words_of_the_fixed_layout_are_after_every_block() {
     assert_eq!(tr::presence_info_offset(&plan, false), tr::sgpr_data_dwords(&plan));
     assert_eq!(tr::ps_data_dwords(&plan, true), io.fixed_end as u32 + 1);
     assert!(io.fixed_end as u32 >= tr::sgpr_data_dwords(&plan) + tr::BIND_INFO_DWORDS * plan.resources.len() as u32);
+}
+
+// ---------------------------------------------------------------------------------------------
+// The two faces of one draw (`drawstate::faces_differ`, `faces_commute`)
+// ---------------------------------------------------------------------------------------------
+
+/// A shadow-style depth-only draw: depth tested and written under `zfunc`, no colour written, polygon offset on both faces with
+/// another slope scale for the back face, no culling, D32 float depth (the registers of the saves' 4-2 frame, whose DB_DEPTH_CONTROL
+/// is 0x7007e7 and PA_SU_SC_MODE_CNTL 0x1001a48).
+fn two_face_regs(zfunc: u32) -> Regs {
+    let mut r = regs_with_depth(0x10d0980000, 2 | 4 | (zfunc << 4), false);
+    set(&mut r, 0x28238, 0);
+    // Dual polygon mode with triangles for both faces, the polygon offset of both faces, no culling.
+    set(&mut r, 0x28814, (1 << 3) | (2 << 5) | (2 << 8) | (3 << 11));
+    set(&mut r, 0x28B78, 0xE9 | (1 << 8));
+    set(&mut r, 0x28B7C, 0);
+    set(&mut r, 0x28B80, (-32f32).to_bits());
+    set(&mut r, 0x28B84, (-1.1f32).to_bits());
+    set(&mut r, 0x28B88, (-17.6f32).to_bits());
+    set(&mut r, 0x28B8C, (-1.1f32).to_bits());
+    r
+}
+
+#[test]
+fn a_draw_whose_faces_have_other_state_is_two_draws_when_no_order_of_their_fragments_can_show() {
+    // The rule: no colour written, the depth under an order-free compare (GREATER_OR_EQUAL is ZFUNC 6), the stencil unchanged.
+    let regs = two_face_regs(6);
+    assert!(ds::faces_differ(&regs, targets::ctx(&regs, 0x28814), Some(vk::Format::D32_SFLOAT)));
+    let sel = ColorSelect::of(&regs, 0);
+    let (t, facts) = targets::decode(&regs, sel).unwrap();
+    let front = state_of_faces(&regs, &t, &facts, sel, false, Some(ds::FRONT_FACES_ONLY)).unwrap();
+    let back = state_of_faces(&regs, &t, &facts, sel, false, Some(ds::BACK_FACES_ONLY)).unwrap();
+    assert_eq!((front.cull, back.cull), (vk::CullModeFlags::BACK, vk::CullModeFlags::FRONT));
+    assert_eq!((front.depth_bias_enable, back.depth_bias_enable), (true, true));
+    // The slope factor is the scale / 16 of each face; the constant factor is the offset word.
+    assert_eq!(front.depth_bias.map(f32::from_bits), [-1.1, 0.0, -2.0]);
+    assert_eq!(back.depth_bias.map(f32::from_bits), [-1.1, 0.0, -1.1]);
+    assert!(ds::faces_commute(&front, true) && ds::faces_commute(&back, true));
+    // The one-state forms still refuse or approximate: the draw's own state is the front face's bias, and the dual types differ.
+    assert_eq!(state(&regs, 0).map(|s| s.cull), Ok(vk::CullModeFlags::NONE));
+    let mut lines = regs.clone();
+    set(&mut lines, 0x28814, (1 << 3) | (2 << 5) | (1 << 8));
+    // PA_SU_LINE_CNTL: a line width of one pixel (8 eighths).
+    set(&mut lines, 0x28A08, 8);
+    assert!(ds::faces_differ(&lines, targets::ctx(&lines, 0x28814), Some(vk::Format::D32_SFLOAT)));
+    assert_eq!(state(&lines, 0).err(), Some(ds::refusal::POLYGON_FACES));
+    let lines_back = state_of_faces(&lines, &t, &facts, sel, false, Some(ds::BACK_FACES_ONLY)).unwrap();
+    assert_eq!(lines_back.polygon_mode, vk::PolygonMode::LINE);
+    // Only one face rasterizing, or the same state for both: one draw.
+    let mut culled = regs.clone();
+    set(&mut culled, 0x28814, targets::ctx(&regs, 0x28814) | 1);
+    assert!(!ds::faces_differ(&culled, targets::ctx(&culled, 0x28814), Some(vk::Format::D32_SFLOAT)));
+    let mut same = regs.clone();
+    set(&mut same, 0x28B88, (-32f32).to_bits());
+    assert!(!ds::faces_differ(&same, targets::ctx(&same, 0x28814), Some(vk::Format::D32_SFLOAT)));
+    // No depth attachment: nothing to bias.
+    assert!(!ds::faces_differ(&regs, targets::ctx(&regs, 0x28814), None));
+}
+
+#[test]
+fn the_faces_of_a_draw_commute_only_when_the_state_cannot_show_their_order() {
+    let commute = |regs: &Regs, float: bool| {
+        let sel = ColorSelect::of(regs, 0);
+        let (t, facts) = targets::decode(regs, sel).unwrap();
+        ds::faces_commute(&state_of_faces(regs, &t, &facts, sel, false, Some(ds::FRONT_FACES_ONLY)).unwrap(), float)
+    };
+    // The depth compare: the four ordered ones, EQUAL and NEVER leave the same depth whatever the order; ALWAYS and NOT_EQUAL do not.
+    for (zfunc, ok) in [(0, true), (1, true), (2, true), (3, true), (4, true), (5, false), (6, true), (7, false)] {
+        assert_eq!(commute(&two_face_regs(zfunc), true), ok, "zfunc {zfunc}");
+    }
+    // A fixed-point depth format rounds: not proven.
+    assert!(!commute(&two_face_regs(6), false));
+    // A depth that is tested and not written changes nothing at all.
+    let mut no_write = two_face_regs(7);
+    set(&mut no_write, 0x28800, 2 | (7 << 4));
+    assert!(commute(&no_write, true));
+    // A colour written: the last fragment's, or a blend in order.
+    let mut colour = two_face_regs(6);
+    set(&mut colour, 0x28238, 0xF);
+    set(&mut colour, 0x2823C, 0xF);
+    set(&mut colour, 0x28714, 0x4);
+    let sel = ColorSelect::of(&colour, 1);
+    let (t, facts) = targets::decode(&colour, sel).unwrap();
+    assert!(!ds::faces_commute(&state_of_faces(&colour, &t, &facts, sel, false, Some(ds::FRONT_FACES_ONLY)).unwrap(), true));
+    // The depth bounds test reads the depth the draw changes.
+    let mut bounds = two_face_regs(6);
+    set(&mut bounds, 0x28800, 2 | 4 | (6 << 4) | (1 << 3));
+    set(&mut bounds, 0x28020, 0f32.to_bits());
+    set(&mut bounds, 0x28024, 1f32.to_bits());
+    assert!(!commute(&bounds, true));
+    // The stencil: a draw that changes it does not commute (the rig's stencil operations are not KEEP), one that cannot does.
+    let mut stencil = regs_with_depth(0x10d0980000, 1 | 2 | 4 | (6 << 4), true);
+    for (a, v) in [(0x28238, 0), (0x28814, (1 << 3) | (2 << 5) | (2 << 8) | (3 << 11)), (0x28B78, 0xE9 | (1 << 8)), (0x28B80, 32f32.to_bits()), (0x28B88, 16f32.to_bits())] {
+        set(&mut stencil, a, v);
+    }
+    assert!(!commute(&stencil, true));
+    set(&mut stencil, 0x2842C, 0);
+    assert!(commute(&stencil, true), "all KEEP");
+}
+
+#[test]
+fn a_draw_with_two_face_states_is_recorded_once_for_each_face_or_once_with_a_named_hole() {
+    let run = |regs: &Regs| {
+        let mut r = rig();
+        script_textured(&mut r, 0x1000, 0x10_0100);
+        assert_eq!(r.auto(regs), Verdict::Done);
+        r.close();
+        (r.take(), r.holes.0.iter().map(|h| h.name.to_string()).collect::<Vec<_>>())
+    };
+    // Depth only, GREATER_OR_EQUAL: the draw call twice, with the state of each face in between and none after.
+    let (log, holes) = run(&two_face_regs(6));
+    assert!(holes.is_empty(), "{holes:?}");
+    let at = |what: &str| log.iter().position(|l| l.starts_with(what)).unwrap_or(usize::MAX);
+    assert_eq!(count(&log, "draw"), 2, "{log:#?}");
+    assert_eq!(count(&log, "state cb1 old false"), 1);
+    assert_eq!(count(&log, "state cb1 old true"), 1);
+    assert!(log.iter().any(|l| l.starts_with("state cb1 old false") && l.contains("cull BACK") && l.contains("-2.0")), "{log:#?}");
+    assert!(log.iter().any(|l| l.starts_with("state cb1 old true") && l.contains("cull FRONT") && l.contains("-1.1")), "{log:#?}");
+    assert!(at("state cb1 old false") < at("draw") && at("draw") < at("state cb1 old true"), "{log:#?}");
+    assert_eq!(count(&log, "shaders"), 1, "the stages, the bindings and the index are set once");
+    // ALWAYS with depth write is order-dependent: one draw (the front face's state) and the named hole.
+    let (log, holes) = run(&two_face_regs(7));
+    assert_eq!(count(&log, "draw"), 1, "{log:#?}");
+    assert_eq!(holes, vec![ds::refusal::DEPTH_BIAS_FACES.to_string()]);
+    // A single bias for both faces is one draw and no hole.
+    let mut same = two_face_regs(6);
+    set(&mut same, 0x28B88, (-32f32).to_bits());
+    let (log, holes) = run(&same);
+    assert_eq!((count(&log, "draw"), holes.len()), (1, 0), "{log:#?}");
 }

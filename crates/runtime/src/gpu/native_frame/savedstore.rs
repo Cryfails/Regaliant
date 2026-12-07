@@ -121,11 +121,11 @@ fn program_of(e: GraphicsEntry) -> Result<GraphicsProgram, &'static str> {
         .flat_map(|(stage, list)| list.iter().filter(|b| b.kind == BindingClass::CompareSampler).map(move |b| (stage, b.res, b.slot)))
         .collect();
     let pixel = (o.shaders.fragment != ash::vk::ShaderEXT::null()).then_some(o.shaders.fragment);
-    // A bindless program's images and samplers: their stored rows name the array of the table each is in.
+    // A bindless program's images and samplers (a comparing sampler too: the same array of the table): their stored rows name the array of the table each is in.
     let bindless_slots = if o.bindless {
         [(GfxStage::Vertex, &e.vertex), (GfxStage::Pixel, &e.pixel)]
             .into_iter()
-            .flat_map(|(stage, list)| list.iter().filter(|b| matches!(b.kind, BindingClass::Image | BindingClass::Sampler | BindingClass::StorageImage | BindingClass::ImageTable | BindingClass::Texel)).map(move |b| (stage, b.res, b.slot)))
+            .flat_map(|(stage, list)| list.iter().filter(|b| matches!(b.kind, BindingClass::Image | BindingClass::Sampler | BindingClass::CompareSampler | BindingClass::StorageImage | BindingClass::ImageTable | BindingClass::Texel)).map(move |b| (stage, b.res, b.slot)))
             .collect()
     } else {
         Vec::new()

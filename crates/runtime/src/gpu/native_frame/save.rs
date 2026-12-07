@@ -701,6 +701,10 @@ impl Host for RecHost {
 // ---------------------------------------------------------------------------------------------
 
 /// Why a range is in the saved set (bits; a block may have several).
+/// The most bytes a shader object's header declares (`Collector::header`): the capture's own limit for a stage's header record
+/// is smaller (`MAX_HEADER_BYTES`); a header beyond this is not one.
+const MAX_HEADER_EXTENT: u32 = 0x10000;
+
 pub mod origin {
     /// Read by the walk of the commands (register tables, labels, command buffers).
     pub const CP: u32 = 1;
@@ -832,8 +836,37 @@ impl Collector {
             return;
         }
         match crate::hle::libs::agc::shader_code_size(addr) {
-            Some(n) => t.range(&*self.mem, addr, n as u64, origin::CODE, "code_unmapped"),
+            Some(n) => {
+                t.range(&*self.mem, addr, n as u64, origin::CODE, "code_unmapped");
+                // The shader object's header lies after the code; a replay's record of the stage reads all of it.
+                self.header(t, addr, n as u64);
+            }
             None => t.hole("shader_code_size_unknown", addr),
+        }
+    }
+
+    /// The header of the shader object whose code is `code_size` bytes at `code`: the game lays it out at the next 256-byte
+    /// boundary after the code (`census::locate_header`: its magic, version and code size), and its declared extent (the u32
+    /// at +0x40) holds the register pairs and the semantic arrays the stage's record is made from. The whole extent is saved
+    /// with the code: a header that crosses into a block no command touched is otherwise a stage whose record cannot be read
+    /// in the replay (`header_unreadable`, a block the save does not hold). No header laid out so, or none readable: nothing
+    /// is added (the stage has none, as an eboot's has not), and an extent the object's own limit (`MAX_HEADER_EXTENT`)
+    /// does not allow is the named hole `header_extent_unproven`.
+    fn header(&self, t: &mut Touch, code: u64, code_size: u64) {
+        let h = code + ((code_size + 255) & !255);
+        let rd = |a: u64| -> Option<u32> {
+            self.mem.mapped(a, 4).then(|| {
+                let mut b = [0u8; 4];
+                self.mem.read(a, &mut b);
+                u32::from_le_bytes(b)
+            })
+        };
+        if rd(h) != Some(super::census::MAGIC) || rd(h + 4) != Some(0x18) || u64::from(rd(h + 0x44).unwrap_or(u32::MAX)) != code_size {
+            return;
+        }
+        match rd(h + 0x40) {
+            Some(extent) if (0x5C..=MAX_HEADER_EXTENT).contains(&extent) => t.range(&*self.mem, h, u64::from(extent), origin::CODE, "header_unmapped"),
+            _ => t.hole("header_extent_unproven", h),
         }
     }
 
@@ -2738,5 +2771,36 @@ mod tests {
         assert_eq!(o.apply(4093, &mut out), 4);
         assert_eq!(out, [9, 1, 2, 3, 4, 9]);
         assert_eq!(ByteOverlay::default().apply(0, &mut out), 0);
+    }
+
+    /// A shader object's header that crosses into the next 64 KiB block is saved whole (the replay's record of the stage reads
+    /// it all); an object with no header after its code, or one that declares an extent beyond the limit, adds nothing of it.
+    #[test]
+    fn a_shader_objects_header_is_saved_to_its_declared_extent() {
+        let mem = FakeMem::new(&[(BASE, BASE + 0x20_0000)]);
+        // Code of 0x500 bytes at the end of a block less 0x200: the header is at the next 256 byte boundary, 0x68 of its 0x168
+        // bytes lie in the block after.
+        let code = BASE + 0x1_0000 - 0x500 - 0x100;
+        let h = code + 0x500u64.next_multiple_of(256);
+        assert_eq!(h, BASE + 0x1_0000 - 0x100);
+        mem.put_words(h, &[super::super::census::MAGIC, 0x18]);
+        mem.put_words(h + 0x40, &[0x168, 0x500]);
+        let touch = Arc::new(Mutex::new(Touch::default()));
+        let c = Collector::new(touch.clone(), mem.clone(), Arc::new(|_| false));
+        c.header(&mut touch.lock(), code, 0x500);
+        assert_eq!(touch.lock().ranges, vec![(h, h + 0x168, origin::CODE)]);
+        assert!(touch.lock().holes.is_empty());
+        // No magic at the boundary: nothing is added.
+        let other = Arc::new(Mutex::new(Touch::default()));
+        let c = Collector::new(other.clone(), mem.clone(), Arc::new(|_| false));
+        c.header(&mut other.lock(), code + 0x1000, 0x500);
+        assert!(other.lock().ranges.is_empty() && other.lock().holes.is_empty());
+        // An extent no header has: the named hole, no range.
+        mem.put_words(h + 0x40, &[0x20_0000, 0x500]);
+        let big = Arc::new(Mutex::new(Touch::default()));
+        let c = Collector::new(big.clone(), mem.clone(), Arc::new(|_| false));
+        c.header(&mut big.lock(), code, 0x500);
+        assert!(big.lock().ranges.is_empty());
+        assert_eq!(big.lock().holes, vec![("header_extent_unproven".to_string(), h)]);
     }
 }

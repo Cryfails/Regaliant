@@ -509,7 +509,7 @@ pub(super) fn validate(rows: &[RecipeRow], spec: &Spec, record: &StageRecord, la
                 } else if flags == ADDRESS_BINDING {
                     // No descriptor: the layout has no row for it, and it exists only where the stage reads buffers by address.
                     if !(spec.addresses && spec.bindless) { return Err(MODE); }
-                } else if spec.bindless && flags != STORAGE_BUFFER && flags != IMAGE_MIPS {
+                } else if spec.bindless && flags != STORAGE_BUFFER {
                     // An element of the bindless set: `a` is its array's binding there, of the descriptor type the kind
                     // names, and the program's own layout has no row for it.
                     let want = match ty { vk::DescriptorType::SAMPLER => 0, vk::DescriptorType::SAMPLED_IMAGE => 1, _ => 2 };

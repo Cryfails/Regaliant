@@ -142,14 +142,30 @@ pub enum NumClass {
     /// Shader Interface Matching): "If multiple shader variables are declared with the same set and binding values, and
     /// with the same underlying descriptor type, they can all be statically used within the same shader"; the format
     /// against the Sampled Type is checked per access (VUID-vkCmdDraw-viewType-07752 / 07753 family), and only the
-    /// variable of the bound view's class is executed. Only the spec of a graphics image resource names it (never a
-    /// table, never a compute resource, never an image the code samples with a filter or a comparison).
+    /// variable of the bound view's class is executed. Never an image the code samples with a filter or a comparison. An image
+    /// table (bindless form) of this class has each entry name its own class ([`TABLE_CLASS_SHIFT`]).
     Any,
 }
+
+/// An entry of the table block of an image table of no one class ([`NumClass::Any`], bindless form) holds the bindless index of the
+/// entry's view in its low bits and the class of the view (0 float, 1 sint, 2 uint, [`NumClass::code`]) from this bit up: the shader
+/// reads the entry's class from the entry itself, so one translation serves a table whose entries are of any classes.
+pub const TABLE_CLASS_SHIFT: u32 = 30;
 
 /// Which dword of an image resource's info block holds the class of a [`NumClass::Any`] resource (the block's dword 1 is
 /// a buffer's stride and is not read for an image).
 pub const IMAGE_CLASS_INFO: u32 = 1;
+
+/// Dword 1 of a formatted buffer resource's bind block (`Spec::bindless`): bits 0 to 3 the class code of a texel buffer the code gave
+/// no class (`NumClass::Any`: 0 float, 1 sint, 2 uint), bits `FMT_SWIZZLE_SHIFT` and up the V#'s DST_SEL xor [`FMT_IDENTITY_SEL`] (RDNA 2
+/// ISA, Table 37: 0 the constant 0, 1 the constant 1, 4 to 7 the components R, G, B, A), which the load applies when it is not 0.
+pub const FMT_SWIZZLE_SHIFT: u32 = 4;
+/// The 12 bits of the swizzle word, and where the elements a texel view starts before the V#'s range begin (bits `FMT_LEAD_SHIFT` and
+/// up: the alignment Vulkan wants of a view's offset, `fmtbuf::view_lead`; the load adds them to its texel index).
+pub const FMT_SWIZZLE_MASK: u32 = 0xFFF;
+pub const FMT_LEAD_SHIFT: u32 = 16;
+/// The DST_SEL that selects R, G, B, A (4, 5, 6, 7 in 3-bit fields).
+pub const FMT_IDENTITY_SEL: u32 = 0xFAC;
 
 impl NumClass {
     /// The class the draw writes for a bound T#: 0 float, 1 sint, 2 uint.
@@ -175,6 +191,10 @@ pub struct MimgFacts {
     /// Some 2D-array instruction (DIM 5) of the resource has a slice operand the code does not prove is 0 in every lane that runs
     /// it (`analysis::Plan::slice_zero`).
     pub slice_unproven: bool,
+    /// Some 2D-array instruction (DIM 5) of the resource has a slice operand the code does not prove is 0 and is not a form the
+    /// translation checks the slice of (`mem::slice_guard`: the loads, samples and gathers of a sampled image, never a store, an
+    /// atomic or any access of a written (storage) image).
+    pub slice_unguarded: bool,
 }
 
 impl MimgFacts {
@@ -201,10 +221,16 @@ pub fn mimg_facts(insts: &[Inst], plan: &Plan) -> std::collections::BTreeMap<usi
         let Some(&(r, _)) = plan.inst_res.get(&inst.pc) else { continue };
         let Some(facts) = out.get_mut(&r) else { continue };
         facts.dims.insert(inst.mimg_dim() as u8);
+        let name = inst.name().unwrap_or("");
         if inst.mimg_dim() == 5 && !plan.slice_zero.get(&inst.pc).copied().unwrap_or(false) {
             facts.slice_unproven = true;
+            // The guard (`mem::slice_guard`) is made for the loads, samples and gathers of a sampled image; a written resource is a
+            // storage image, whose slice the translation of a 2D T# read as an array does not check.
+            let form = matches!(name, "image_load" | "image_load_mip") || name.starts_with("image_sample") || name.starts_with("image_gather4");
+            if !form || plan.resources[r].written {
+                facts.slice_unguarded = true;
+            }
         }
-        let name = inst.name().unwrap_or("");
         let compare = name.trim_start_matches("image_sample").trim_start_matches("image_gather4").split('_').any(|m| m == "c");
         if name.starts_with("image_sample") || name.starts_with("image_gather4") {
             if compare {
@@ -227,13 +253,29 @@ pub fn class_agnostic_images(insts: &[Inst], plan: &Plan) -> Vec<usize> {
         .collect()
 }
 
-/// Whether a 2D T# (TYPE 9) read by instructions that all name the 2D-array dimension (DIM 5) is read as the one-layer 2D array
-/// of its own layer: every slice operand the code proves is 0 (`analysis::Plan::slice_zero`), the first slice, which a 2D resource
-/// has (RDNA 2 ISA, Table 45 lists a last slice, `depth`, and a first slice, `base array`, for the array types only). Vulkan,
-/// textures.adoc, layer selection: a 2D-array view of layerCount 1 reads its layer 0 for slice 0. No source this engine has says
-/// what the hardware does with another slice of a 2D T#, so that case stays `image_type_not_dim`.
-pub fn array_view_of_2d(dim: ImageDim, f: &MimgFacts) -> bool {
-    dim == ImageDim::D2 && !f.dims.is_empty() && f.dims.iter().all(|&d| d == 5) && !f.slice_unproven
+/// Whether a 2D T# (TYPE 9) read by instructions that all name the 2D-array dimension (DIM 5) is read as the one-layer 2D array of
+/// its own layer: RDNA 2 ISA, Table 45 lists a last slice, `depth`, and a first slice, `base array`, for the array types only, and
+/// Vulkan, textures.adoc, layer selection: a 2D-array view of layerCount 1 reads its layer 0 for slice 0. What the console does with
+/// another slice of a 2D T# no source this engine has says, so the translation checks every slice it does not prove is 0 against the
+/// view's layers at run time and names the lane outside (`mem::slice_guard`, `ring::CODE_IMAGE_SLICE_OUT_OF_RANGE`). That holds
+/// only where the check runs: every instruction whose slice is not proven 0 is a form the translation checks
+/// (`MimgFacts::slice_unguarded`) and the translation has the refusal ring (`slice_ring`). A slice the code proves is 0 needs no check,
+/// so a stage whose every slice is proven is the view in any layout. Any other case stays `image_type_not_dim`.
+pub fn array_view_of_2d(dim: ImageDim, f: &MimgFacts, ring: bool) -> bool {
+    dim == ImageDim::D2 && !f.dims.is_empty() && f.dims.iter().all(|&d| d == 5) && slice_checked(f, ring)
+}
+
+/// Whether every slice of the resource's 2D-array instructions (DIM 5) is one the translation checks or the code proves is 0: no
+/// unproven slice of a form nothing checks, and where one is unproven, the ring to name a lane outside (`array_view_of_2d`).
+pub fn slice_checked(f: &MimgFacts, ring: bool) -> bool {
+    !f.slice_unguarded && (ring || !f.slice_unproven)
+}
+
+/// Whether the translation of a stage of this spec has the GPU refusal ring (`ring::PUSH_ADDR`): the fixed layout's one fixed push
+/// range, and not a batched translation, whose commands share one dispatch and so one sequence number. The refusals the translated
+/// shader names at run time (`mem::slice_guard`, an image table, a global pointer without a proven extent) go there and nowhere else.
+pub fn slice_ring(spec: &Spec) -> bool {
+    spec.bindless && !spec.batched
 }
 
 /// The image dimensions a MIMG DIM field allows (RDNA 2 ISA, MIMG DIM: "Set to bits [3:1] of the resource type field";
@@ -960,6 +1002,10 @@ pub const SPILL_SLOTS: u32 = 64;
 /// Entries of an image table bound as one array of sampled images
 /// (`ResKind::ImageTable`); later entries are not reachable.
 pub const IMAGE_TABLE_LEN: u32 = 64;
+/// The most entries one image table has in a bindless command's block (one dword each, after the block's fixed part: 64 KiB at the
+/// most for a table). A table of more is refused by name; the count is the table's own (a V#'s range check or the length the
+/// analysis proved), never cut.
+pub const IMAGE_TABLE_MAX: u32 = 16384;
 
 /// Views bound for a storage image whose program selects mip levels
 /// (`BindingKind::StorageImageMips`).
@@ -1001,6 +1047,12 @@ pub const BINDLESS_BINDINGS: u32 = 1 + 2 * BINDLESS_DIMS * 3;
 /// Dwords per resource in the SGPR data's bind block: the table index of the resource (0: the null slot), and, for a
 /// sampler resource, of its depth-comparing form, or, for a `D3OrD2` image, of its 2D variable.
 pub const BIND_INFO_DWORDS: u32 = 2;
+/// An image table's row of the bind block (an `ImageTable` resource has no view index of its own): dword 0 is where the entries
+/// from [`IMAGE_TABLE_LEN`] on are in the block (entry `k` at `row[0] + k - IMAGE_TABLE_LEN`; unused while the table has no more
+/// than `IMAGE_TABLE_LEN` entries), dword 1 the count of entries the table has (an index at or past it is out of range).
+pub const TABLE_ROW_OVERFLOW: u32 = 0;
+/// See [`TABLE_ROW_OVERFLOW`].
+pub const TABLE_ROW_LEN: u32 = 1;
 
 /// The index (0..[`BINDLESS_DIMS`]) of the array a shader image dimension is bound from: 1D and 2D images are 2D views.
 /// `D3OrD2` is the 3D kind (its 2D variable is `D2`).
@@ -1328,10 +1380,32 @@ pub fn table_block_offset(plan: &Plan) -> u32 {
     bind_info_offset(plan) + BIND_INFO_DWORDS * plan.resources.len() as u32
 }
 
-/// Total dwords of the SGPR data buffer of a bindless translation: the block `sgpr_data_dwords` counts, the bind block
-/// and the table block.
+/// Total dwords of the fixed part of the SGPR data buffer of a bindless translation: the block `sgpr_data_dwords` counts, the bind
+/// block, the table block and the mip block. A table of more than [`IMAGE_TABLE_LEN`] entries has the rest of its entries after
+/// these dwords (the command's block is as long as its tables need; [`TABLE_ROW_OVERFLOW`]).
 pub fn sgpr_data_dwords_bindless(plan: &Plan) -> u32 {
+    mip_block_offset(plan) + mip_block_dwords(plan)
+}
+
+/// Position of the storage image resource `r` among the plan's written image resources (the mip block's rows).
+pub fn mip_slot(plan: &Plan, r: usize) -> u32 {
+    plan.resources[..r].iter().filter(|x| x.kind == ResKind::Image && x.written).count() as u32
+}
+
+/// Dword offset of the mip block of a bindless translation, after the table block: [`MIP_VIEWS`] dwords for each written image
+/// resource of the plan, in plan order, the bindless index of the storage view of each mip level of the T#'s image (level 0 is the
+/// T#'s base level; 0 is the null slot). A storage image whose code selects the mip level of a store or load (`image_store_mip`,
+/// `image_load_mip`) reads its view's index here by the level (Vulkan, "Descriptor Set and Binding": a storage image descriptor
+/// views one mip level range, so one view per level is the way a program names a level chosen at run time). Only a compute
+/// dispatch fills it (a draw refuses a stage that has such a binding, `binding_kind_unsupported:storage_image_mips`); its dwords
+/// are in every bindless block so a stage's blocks (clip, presence) sit after one layout.
+pub fn mip_block_offset(plan: &Plan) -> u32 {
     table_block_offset(plan) + IMAGE_TABLE_LEN * plan.resources.iter().filter(|x| x.kind == ResKind::ImageTable).count() as u32
+}
+
+/// Dwords of the mip block ([`mip_block_offset`]).
+pub fn mip_block_dwords(plan: &Plan) -> u32 {
+    MIP_VIEWS * plan.resources.iter().filter(|x| x.kind == ResKind::Image && x.written).count() as u32
 }
 
 /// The GPU refusal ring a shader appends to (`native_frame::ring`, GPU-data plan contract C1): the layout of its header
@@ -1366,6 +1440,11 @@ pub mod ring {
     /// range the engine bound (from the pointer to the end of the memory the arena holds behind it): the load reads 0 and the store
     /// is dropped, and the lane appends this HOLE. `addr` is the byte offset from the pointer, `extra` the plan's resource index.
     pub const CODE_GLOBAL_OUT_OF_EXTENT: u32 = 27;
+    /// The rounded slice a lane gave a 2D-array image instruction (DIM 5) is outside the layers of the view bound to the image, where
+    /// the code does not prove it is 0 (`mem::slice_guard`): `addr` is the slice's bits, `extra` the view's layer count. The codes the
+    /// ring holds are 1 to 3 and 16 to 27 here and 22 to 25 of `kernels` (the argument checks); 40 is no other code's, and leaves
+    /// 28 to 39 to the refusals other parts add beside this one.
+    pub const CODE_IMAGE_SLICE_OUT_OF_RANGE: u32 = 40;
     /// Several stored variants fit the program (named by the CPU, never written by a shader).
     /// `kind` of an entry that records what a GPU-resolved read bound (replay and test builds only).
     pub const KIND_USE: u32 = 1;
@@ -1495,6 +1574,9 @@ pub(crate) struct T<'a> {
     /// `NumClass::Any` resources' sint and uint variables (`images` holds the float one): the same binding, picked by the
     /// class dword of the resource's info block (`mem::image`).
     pub image_class_alts: HashMap<usize, [ImageRes; 2]>,
+    /// The table slot of the image instruction being translated, taken before its class switch (a table of `NumClass::Any`: the
+    /// entry's class picks the variable, `mem::image`); `mem::image_with` takes it in place of reading the entry again.
+    pub table_slot_pending: Option<Word>,
     /// Image tables: resource -> pc of the load that reads its T#, and the
     /// byte offset each such load used (Function variables).
     pub image_tables: HashMap<usize, u32>,
@@ -1525,6 +1607,9 @@ pub(crate) struct T<'a> {
     /// The stage's ClipDistance output (`Spec::clip_planes`).
     pub clip_var: Option<Word>,
     pub out_depth: Option<Word>,
+    /// The fragment's stencil reference (`FragStencilRefEXT`) and sample mask (`SampleMask`) outputs: an export to the Z target.
+    pub out_stencil: Option<Word>,
+    pub out_smask: Option<Word>,
     /// Fragment inputs by location (vertex parameter): one variable per
     /// location, shared by the attributes that read it.
     pub in_attrs: HashMap<u32, Word>,
@@ -1638,6 +1723,8 @@ pub(crate) struct T<'a> {
     /// input variable and vector type.
     pub fmt_plan: Option<fmtplan::FormatPlan>,
     pub attr_vars: HashMap<u32, (Word, Word)>,
+    /// A vertex attribute of `NumClass::Any`: its sint and uint inputs (`attr_vars` holds the float one).
+    pub attr_alts: HashMap<u32, [(Word, Word); 2]>,
     /// `FORMAT_NATIVE`: the texel buffer array each texel resource reads or writes through (`bind`: its index dword).
     pub texel: HashMap<usize, ImageRes>,
     /// A texel buffer resource of `NumClass::Any` (the code does not say one class): its sint and uint variables (`texel` holds
@@ -3310,7 +3397,8 @@ pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
     // A bindless image table's refusals are appended to the GPU refusal ring through its device address.
     // A global pointer with no proven extent is bound as far as the arena holds memory behind it, and an access past that appends a
     // HOLE to the ring (`ring::CODE_GLOBAL_OUT_OF_EXTENT`) instead of reading 0 unseen (fixed layout with addresses only).
-    let ring_writes = spec.bindless && plan.resources.iter().any(|x| x.kind == ResKind::ImageTable || (spec.addresses && unproven_global(x)));
+    // A 2D-array image instruction whose slice the code does not prove is 0 checks it against the view's layers (`mem::slice_guard`).
+    let ring_writes = spec.bindless && (plan.resources.iter().any(|x| x.kind == ResKind::ImageTable || (spec.addresses && unproven_global(x))) || (slice_ring(spec) && plan.slice_zero.values().any(|z| !z)));
     // A batched translation's commands share one dispatch: its push constants cannot name one command's sequence number.
     if ring_writes && spec.batched {
         return Err("a bindless image table is not a batched translation's (the refusal ring's push constants name one command)".into());
@@ -3426,6 +3514,7 @@ pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
         images: HashMap::default(),
         image_alts: HashMap::default(),
         image_class_alts: HashMap::default(),
+        table_slot_pending: None,
         sampler_res: BTreeSet::new(),
         samplers: HashMap::default(),
         compare_sampler_vars: HashMap::default(),
@@ -3440,6 +3529,8 @@ pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
         mrt_at: mrt_locations(&spec.mrt, mrt_exports(code)),
         clip_var: None,
         out_depth: None,
+        out_stencil: None,
+        out_smask: None,
         in_attrs: HashMap::default(),
         per_vertex_locs: pv_locs,
         per_vertex_in: HashMap::default(),
@@ -3460,6 +3551,7 @@ pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
         fmt_table: None,
         fmt_plan: None,
         attr_vars: HashMap::default(),
+        attr_alts: HashMap::default(),
         texel: HashMap::default(),
         texel_alts: HashMap::default(),
         rt_word3: None,
@@ -3722,12 +3814,21 @@ pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
                     } else {
                         BindingKind::Image(i)
                     };
-                    let (v, bind) = if tr.spec.bindless && !mips {
+                    let (v, bind) = if tr.spec.bindless {
                         let d = bindless_dim(dim);
                         let binding = if storage { bindless_storage_binding(d, class) } else { bindless_sampled_binding(d, class) };
                         let v = tr.bindless_array(img_ty, binding);
                         tr.bindings.push(Binding { binding, kind });
-                        (v, Some(bind_info_offset(plan) + BIND_INFO_DWORDS * i as u32))
+                        if mips {
+                            // One storage view per mip level, each an element of the table's storage array: the mip block holds
+                            // their indices, the level selects the dword (`mem::mip_view`).
+                            tr.b.extension("SPV_EXT_descriptor_indexing");
+                            tr.b.capability(Capability::ShaderNonUniform);
+                            tr.b.capability(Capability::StorageImageArrayNonUniformIndexing);
+                            (v, Some(mip_block_offset(plan) + MIP_VIEWS * mip_slot(plan, i)))
+                        } else {
+                            (v, Some(bind_info_offset(plan) + BIND_INFO_DWORDS * i as u32))
+                        }
                     } else {
                         let pt = tr.b.type_pointer(None, StorageClass::UniformConstant, var_ty);
                         let v = tr.global_var(pt, StorageClass::UniformConstant);
@@ -3758,7 +3859,9 @@ pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
                     NumClass::Float => tr.t.f32,
                     NumClass::Sint => tr.t.i32,
                     NumClass::Uint => tr.t.u32,
-                    NumClass::Any => return Err(format!("image table {i}: a class-agnostic spec on a table")),
+                    // The bindless form's one table: the entry names its class (below).
+                    NumClass::Any if tr.spec.bindless => tr.t.f32,
+                    NumClass::Any => return Err(format!("image table {i}: a class-agnostic spec on a table (not in the bindless form)")),
                 };
                 let (sd, arrayed) = match dim {
                     ImageDim::D1 | ImageDim::D2 | ImageDim::D2Msaa => (spirv::Dim::Dim2D, 0),
@@ -3777,11 +3880,26 @@ pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
                         return Err(format!("image table {i} is a 3D-or-2D view (not in the bindless form)"));
                     }
                     let ms = u32::from(matches!(dim, ImageDim::D2Msaa | ImageDim::D2MsaaArray));
-                    let img_ty = tr.b.type_image(sampled_ty, sd, 0, arrayed, ms, 1, spirv::ImageFormat::Unknown, None);
-                    let binding = bindless_sampled_binding(bindless_dim(dim), class);
-                    let v = tr.bindless_array(img_ty, binding);
-                    tr.bindings.push(Binding { binding, kind: BindingKind::ImageArray(i) });
-                    tr.images.insert(i, ImageRes { var: v, img_ty, dim, class, storage: false, depth: false, mips: false, bind: None });
+                    // A table of no one class (`NumClass::Any`): one array of each class, and each entry of the table block names the
+                    // array its view is in (`TABLE_CLASS_SHIFT`), so one translation serves a table of any classes; else the one array.
+                    let classes: &[NumClass] = if class == NumClass::Any { &[NumClass::Float, NumClass::Sint, NumClass::Uint] } else { std::slice::from_ref(&class) };
+                    let mut made: Vec<ImageRes> = Vec::with_capacity(3);
+                    for &class in classes {
+                        let sampled_ty = match class {
+                            NumClass::Sint => tr.t.i32,
+                            NumClass::Uint => tr.t.u32,
+                            _ => tr.t.f32,
+                        };
+                        let img_ty = tr.b.type_image(sampled_ty, sd, 0, arrayed, ms, 1, spirv::ImageFormat::Unknown, None);
+                        let binding = bindless_sampled_binding(bindless_dim(dim), class);
+                        let v = tr.bindless_array(img_ty, binding);
+                        tr.bindings.push(Binding { binding, kind: BindingKind::ImageArray(i) });
+                        made.push(ImageRes { var: v, img_ty, dim, class, storage: false, depth: false, mips: false, bind: None });
+                    }
+                    tr.images.insert(i, made[0]);
+                    if made.len() == 3 {
+                        tr.image_class_alts.insert(i, [made[1], made[2]]);
+                    }
                     tr.image_tables.insert(i, r.table.ok_or("image table without its load")?);
                     continue;
                 }
@@ -3875,14 +3993,27 @@ pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
         // Each vertex attribute is an input of the class the code uses its value as (Vulkan: the variable's numeric type must
         // match the attribute format's).
         for a in &fp.attrs {
-            let ty = match a.class {
-                NumClass::Float => tr.t.v4f,
+            let ty_of = |class: NumClass, tr: &T| match class {
+                NumClass::Float | NumClass::Any => tr.t.v4f,
                 NumClass::Sint => tr.t.v4i,
                 NumClass::Uint => tr.t.v4u,
-                NumClass::Any => return Err("an attribute with no class".into()),
             };
-            let v = tr.input(ty, None, Some(a.location));
-            tr.attr_vars.insert(a.pc, (v, ty));
+            if a.class == NumClass::Any && tr.spec.bindless {
+                // A class the code does not say: one input of each class on three Locations (`AttrFetch::span`), the one the load reads
+                // chosen by the class word of the resource's bind block.
+                let mut vars = Vec::with_capacity(3);
+                for (k, class) in [NumClass::Float, NumClass::Sint, NumClass::Uint].into_iter().enumerate() {
+                    let ty = ty_of(class, &tr);
+                    vars.push((tr.input(ty, None, Some(a.location + k as u32)), ty));
+                }
+                tr.attr_vars.insert(a.pc, vars[0]);
+                tr.attr_alts.insert(a.pc, [vars[1], vars[2]]);
+            } else {
+                // (A program with no bind block has no word to choose by: the float input, and the draw names an integer V#.)
+                let ty = ty_of(a.class, &tr);
+                let v = tr.input(ty, None, Some(a.location));
+                tr.attr_vars.insert(a.pc, (v, ty));
+            }
         }
         // Each texel buffer resource is an element of the bindless table's array of its class (sampled, or storage when the
         // program stores through it).
@@ -4234,9 +4365,12 @@ pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
     match spec.stage {
         Stage::Fragment => {
             tr.b.execution_mode(func, ExecutionMode::OriginUpperLeft, []);
+            if tr.out_stencil.is_some() {
+                tr.b.execution_mode(func, ExecutionMode::StencilRefReplacingEXT, []);
+            }
             if tr.out_depth.is_some() {
                 tr.b.execution_mode(func, ExecutionMode::DepthReplacing, []);
-            } else if spec.early_tests || (spec.early_ok && !writes_memory(code)) {
+            } else if tr.out_stencil.is_none() && (spec.early_tests || (spec.early_ok && !writes_memory(code))) {
                 tr.b.execution_mode(func, ExecutionMode::EarlyFragmentTests, []);
             }
         }
@@ -4262,7 +4396,7 @@ pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
     if spec.bindless {
         // The fixed layout has set 0 and the push constants only: a binding of the old per-program set (a storage buffer or a
         // storage image's per-mip array) is refused by name.
-        if let Some(b) = tr.bindings.iter().find(|b| matches!(b.kind, BindingKind::SgprUniform | BindingKind::Buffer(_) | BindingKind::Gds | BindingKind::Debug | BindingKind::Watchdog | BindingKind::LodStats | BindingKind::Marks | BindingKind::StorageImageMips(_))) {
+        if let Some(b) = tr.bindings.iter().find(|b| matches!(b.kind, BindingKind::SgprUniform | BindingKind::Buffer(_) | BindingKind::Gds | BindingKind::Debug | BindingKind::Watchdog | BindingKind::LodStats | BindingKind::Marks)) {
             return Err(format!("layout_fixed_unsupported:{:?}", b.kind));
         }
     }
@@ -6070,6 +6204,42 @@ mod tests {
         assert_eq!(refused, "layout_fixed_unsupported:buffer_descriptor");
     }
 
+    /// A storage image whose code selects the mip level of its stores (`image_store_mip`) in the fixed layout (`Spec::bindless`): no
+    /// binding of the program's own set, the views are elements of the table's storage array and the mip block of the SGPR data
+    /// (after the table block, `MIP_VIEWS` dwords for each written image) holds their indices. The block ends with it, so a stage's
+    /// clip or presence word sits after one layout.
+    #[test]
+    fn a_mip_selecting_storage_image_in_the_fixed_layout_reads_its_levels_from_the_mip_block() {
+        use crate::tables::MIMG;
+        let op = |n: &str| MIMG.iter().find(|(_, x)| x.split('/').next() == Some(n)).unwrap().0 as u32;
+        // image_store_mip v[4:7], v[0:2], s[0:7] dmask 0xf dim 2D; s_endpgm.
+        let words = [(0x3C << 26) | (op("image_store_mip") << 18) | (0xF << 8) | (1 << 3), 4 << 8, 0xBF81_0000];
+        let code = crate::decode_program(&words).unwrap();
+        let plan = crate::analysis::analyze(&code, 8, 0);
+        assert!(plan.errors.is_empty(), "{:?}", plan.errors);
+        let written: Vec<usize> = plan.resources.iter().enumerate().filter(|(_, r)| r.kind == ResKind::Image && r.written).map(|(i, _)| i).collect();
+        assert_eq!(written.len(), 1, "{:?}", plan.resources);
+        let mut spec = cs_spec([64, 1, 1]);
+        spec.user_sgprs = 8;
+        spec.mip_views = true;
+        spec.bindless = true;
+        spec.resources = plan.resources.iter().map(|r| if r.kind == ResKind::Image { ResSpec::Image { dim: ImageDim::D2, class: NumClass::Float, depth: false } } else { ResSpec::Global }).collect();
+        let out = translate(&code, &plan, &spec).expect("the fixed layout takes a mip-selecting storage image");
+        let mips = out.bindings.iter().find(|b| matches!(b.kind, BindingKind::StorageImageMips(_))).expect("the per-level storage binding");
+        assert_eq!(mips.binding, bindless_storage_binding(bindless_dim(ImageDim::D2), NumClass::Float));
+        // The mip block follows the table block and ends the block: one row of MIP_VIEWS dwords for the one written image.
+        assert_eq!(mip_block_offset(&plan), table_block_offset(&plan) + IMAGE_TABLE_LEN * 0);
+        assert_eq!(mip_block_dwords(&plan), MIP_VIEWS);
+        assert_eq!(sgpr_data_dwords_bindless(&plan), mip_block_offset(&plan) + MIP_VIEWS);
+        assert_eq!(mip_slot(&plan, written[0]), 0);
+        assert_eq!(presence_info_offset(&plan, true), sgpr_data_dwords_bindless(&plan));
+        // The plain form keeps the per-program set's array of views.
+        let mut plain = spec.clone();
+        plain.bindless = false;
+        let out = translate(&code, &plan, &plain).unwrap();
+        assert!(out.bindings.iter().any(|b| matches!(b.kind, BindingKind::StorageImageMips(_))));
+    }
+
     /// s_trap with no trap handler (compute RSRC2 TRAP_PRESENT = 0) is a nop.
     #[test]
     fn s_trap_without_handler_is_nop() {
@@ -6791,10 +6961,12 @@ mod tests {
         assert!(has_builtin(&translate(&code, &plan, &spec).unwrap().spirv, 4425));
     }
 
-    /// A 2D-array read of a 2D T# whose slice the code makes 0 (`array_view_of_2d`): the stage translates with the image as the
-    /// 2D-array dimension its instructions name, and the facts say the form is the array's only where the slice is proven.
+    /// A 2D-array read of a 2D T# (`array_view_of_2d`): the stage translates with the image as the 2D-array dimension its instructions
+    /// name; where the code does not prove the slice 0 the fixed layout's translation checks it against the view's layers (one
+    /// `OpImageQuerySizeLod` per sample, the hole to the refusal ring), where it proves it 0 there is no check, and a layout without
+    /// a refusal ring has none either.
     #[test]
-    fn a_2d_array_form_of_a_proven_slice_translates_as_the_array_dimension() {
+    fn a_2d_array_form_of_a_2d_t_sharp_checks_the_slice_it_does_not_prove() {
         let mut words = crate::analysis::TEXT_PS_2DA.to_vec();
         let at = words.iter().position(|&w| w == 0x7e224702).unwrap();
         let facts_of = |words: &[u32]| {
@@ -6803,31 +6975,65 @@ mod tests {
             let facts = mimg_facts(&code, &plan);
             (code, plan, facts)
         };
-        // As the game has it, the slice is an interpolated attribute: not proven.
-        let (_, _, facts) = facts_of(&words);
+        let ops = |spirv: &[u32], op: u32| {
+            let (mut i, mut n) = (5, 0);
+            while i < spirv.len() {
+                n += usize::from(spirv[i] & 0xFFFF == op);
+                i += ((spirv[i] >> 16) as usize).max(1);
+            }
+            n
+        };
+        let translated_as = |code: &[Inst], plan: &Plan, bindless: bool, dim: ImageDim| {
+            let mut spec = ps_spec(&[(1, false), (0, false)]);
+            spec.user_sgprs = 2;
+            spec.bindless = bindless;
+            spec.resources = plan
+                .resources
+                .iter()
+                .map(|r| match r.kind {
+                    ResKind::Image => ResSpec::Image { dim, class: NumClass::Float, depth: false },
+                    _ => ResSpec::Sampler,
+                })
+                .collect();
+            translate(code, plan, &spec).unwrap()
+        };
+        let translated = |code: &[Inst], plan: &Plan, bindless: bool| translated_as(code, plan, bindless, ImageDim::D2Array);
+        const IMAGE_QUERY_SIZE_LOD: u32 = 103;
+        const ATOMIC_I_ADD: u32 = 234;
+        // As the game has it, the slice is an interpolated attribute: not proven, and a form the translation checks.
+        let (code, plan, facts) = facts_of(&words);
         assert_eq!(facts[&0].dims.iter().copied().collect::<Vec<_>>(), vec![5]);
-        assert!(facts[&0].slice_unproven);
-        assert!(!array_view_of_2d(ImageDim::D2, &facts[&0]));
-        // v_mov_b32 v17, 0 for the v_rndne_f32.
+        assert!(facts[&0].slice_unproven && !facts[&0].slice_unguarded);
+        assert!(array_view_of_2d(ImageDim::D2, &facts[&0], true));
+        // Only where the check runs: a translation without the refusal ring (not the fixed layout, or batched) keeps the refusal.
+        assert!(!array_view_of_2d(ImageDim::D2, &facts[&0], false));
+        let mut spec = ps_spec(&[]);
+        assert!(!slice_ring(&spec));
+        spec.bindless = true;
+        assert!(slice_ring(&spec));
+        spec.batched = true;
+        assert!(!slice_ring(&spec));
+        // Not a 2D-array T#'s, a volume's or a plain 2D read's question.
+        assert!(!array_view_of_2d(ImageDim::D3, &facts[&0], true));
+        assert!(!array_view_of_2d(ImageDim::D2Array, &facts[&0], true));
+        let guarded = translated(&code, &plan, true);
+        assert!(guarded.bindings.iter().any(|b| matches!(b.kind, BindingKind::Image(_))));
+        assert_eq!(ops(&guarded.spirv, IMAGE_QUERY_SIZE_LOD), 2, "one size query per sample of the unproven slice");
+        assert_eq!(ops(&translated(&code, &plan, false).spirv, IMAGE_QUERY_SIZE_LOD), 0, "no ring, no check");
+        assert_eq!(ops(&guarded.spirv, ATOMIC_I_ADD), 2, "each sample appends its own hole");
+        // A 2D resource the code also reads with the 2D-array DIM is its one layer: no size query, the slice checked against 1.
+        let one = translated_as(&code, &plan, true, ImageDim::D2);
+        assert_eq!(ops(&one.spirv, IMAGE_QUERY_SIZE_LOD), 0);
+        assert_eq!(ops(&one.spirv, ATOMIC_I_ADD), 2);
+        assert_eq!(ops(&translated_as(&code, &plan, false, ImageDim::D2).spirv, ATOMIC_I_ADD), 0);
+        // v_mov_b32 v17, 0 for the v_rndne_f32: proven, so nothing to check.
         words[at] = 0x7e220280;
         let (code, plan, facts) = facts_of(&words);
         assert!(!facts[&0].slice_unproven);
-        assert!(array_view_of_2d(ImageDim::D2, &facts[&0]));
-        // Not a 2D-array T#'s, a volume's or a plain 2D read's question.
-        assert!(!array_view_of_2d(ImageDim::D3, &facts[&0]));
-        assert!(!array_view_of_2d(ImageDim::D2Array, &facts[&0]));
-        let mut spec = ps_spec(&[(1, false), (0, false)]);
-        spec.user_sgprs = 2;
-        spec.resources = plan
-            .resources
-            .iter()
-            .map(|r| match r.kind {
-                ResKind::Image => ResSpec::Image { dim: ImageDim::D2Array, class: NumClass::Float, depth: false },
-                _ => ResSpec::Sampler,
-            })
-            .collect();
-        let out = translate(&code, &plan, &spec).unwrap();
-        assert!(out.bindings.iter().any(|b| matches!(b.kind, BindingKind::Image(_))));
+        // A slice the code proves needs no ring.
+        assert!(array_view_of_2d(ImageDim::D2, &facts[&0], false));
+        assert_eq!(ops(&translated(&code, &plan, true).spirv, IMAGE_QUERY_SIZE_LOD), 0);
+        assert_eq!(ops(&translated_as(&code, &plan, true, ImageDim::D2).spirv, ATOMIC_I_ADD), 0);
     }
 
     /// Two attributes on one parameter, one read per vertex and one flat (ps
@@ -7004,6 +7210,38 @@ mod tests {
                 && i.operands.iter().any(|o| matches!(o, rspirv::dr::Operand::BuiltIn(spirv::BuiltIn::ClipDistance)))).count()
         };
         assert_eq!((count(false), count(true)), (0, 1));
+    }
+
+    /// The Z export (target 8) of a pixel stage: depth to FragDepth, the stencil to FragStencilRefEXT (capability StencilExportEXT),
+    /// the sample mask to SampleMask; a compressed export takes the stencil from X[23:16] and the mask from Y[15:0] (Mesa
+    /// `ac_export_mrt_z`). The alpha channel and an invalid compressed EN stay warnings.
+    #[test]
+    fn mrtz_export_forms() {
+        let run = |en: u32, compr: bool| {
+            let words = [0xF800_0000 | (8 << 4) | en | (u32::from(compr) << 10) | (1 << 11), 0x0302_0100, 0xBF81_0000];
+            let code = crate::decode_program(&words).unwrap();
+            let plan = crate::analysis::analyze(&code, 2, 0);
+            let out = translate(&code, &plan, &ps_spec(&[])).unwrap();
+            let mut loader = rspirv::dr::Loader::new();
+            rspirv::binary::parse_words(&out.spirv, &mut loader).unwrap();
+            let m = loader.module();
+            let builtin = |b: spirv::BuiltIn| m.annotations.iter().filter(|i| i.class.opcode == spirv::Op::Decorate
+                && i.operands.iter().any(|o| matches!(o, rspirv::dr::Operand::BuiltIn(x) if *x == b))).count();
+            let stencil_cap = m.capabilities.iter().any(|c| matches!(c.operands.first(), Some(rspirv::dr::Operand::Capability(spirv::Capability::StencilExportEXT))));
+            (builtin(spirv::BuiltIn::FragDepth), builtin(spirv::BuiltIn::FragStencilRefEXT), builtin(spirv::BuiltIn::SampleMask), stencil_cap, out.warnings)
+        };
+        let (d, s, m, cap, w) = run(0x1, false);
+        assert_eq!((d, s, m, cap, w.is_empty()), (1, 0, 0, false, true));
+        let (d, s, m, cap, w) = run(0x7, false);
+        assert_eq!((d, s, m, cap, w.is_empty()), (1, 1, 1, true, true));
+        let (d, s, m, cap, w) = run(0x3, true);
+        assert_eq!((d, s, m, cap, w.is_empty()), (0, 1, 0, true, true));
+        let (d, s, m, cap, w) = run(0xF, true);
+        assert_eq!((d, s, m, cap, w.is_empty()), (0, 1, 1, true, true));
+        let (_, _, _, _, w) = run(0x8, false);
+        assert!(w.iter().any(|x| x.contains("mrtz alpha export")), "{w:?}");
+        let (_, _, _, _, w) = run(0x1, true);
+        assert!(w.iter().any(|x| x.contains("mrtz compressed export with EN")), "{w:?}");
     }
 
     /// The counting kernel (cs 0x10088aa500) sums the class masks with DPP

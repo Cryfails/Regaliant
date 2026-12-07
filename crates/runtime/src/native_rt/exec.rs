@@ -1239,6 +1239,12 @@ static VRAM_PRESSURE: AtomicBool = AtomicBool::new(false);
 /// executor's images kept however long unused (`Run`'s eviction rounds).
 static VRAM_ROOMY: AtomicBool = AtomicBool::new(false);
 const PRESSURE_MEMORY_MIB: u64 = 4096;
+/// The PC's memory short for this process (the memory thread's): under `PRESSURE_MEMORY_MIB`
+/// available, or this process's working set within 512 MiB of the cap it is held to (Windows
+/// then takes its least recently used pages out). The imports' locked pages are given back
+/// sooner then (`import_press_on`). Its changes so far (the log names the first ones).
+static PHYS_PRESSURE: AtomicBool = AtomicBool::new(false);
+static PHYS_PRESSURE_CHANGES: AtomicU64 = AtomicU64::new(0);
 
 /// Set while the every-frame executor sits out frames for memory.
 static EXEC_PAUSED: AtomicBool = AtomicBool::new(false);
@@ -4970,6 +4976,17 @@ fn mirror_trim_on() -> bool {
 fn import_idle_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var("DS_NATIVE_IMPORT_IDLE").ok().as_deref() != Some("0"))
+}
+
+/// Under the PC's memory pressure (`PHYS_PRESSURE`) imports given back once unused for 30 flips,
+/// looked at every 15, instead of 300 and 120 (`DS_NATIVE_IMPORT_PRESS=0` the same either way):
+/// an import's pages stay locked in memory. Held to 8.8 GB, what a 16 GB PC leaves the game
+/// beside Discord and Chrome, the imports locked 1.1-1.7 GB at the first arrival instead of
+/// 2.7-2.9 and 1.1 at the walk's end instead of 2.4, three times as many made again, our CPU the
+/// same (NATIVE-FINDINGS.md 2026-12-07).
+fn import_press_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_NATIVE_IMPORT_PRESS").ok().as_deref() != Some("0"))
 }
 
 /// Under video memory's pressure the mirror's emptiest blocks emptied for their memory
@@ -12251,10 +12268,13 @@ impl Run {
         }
         // (Every 120 flips: the imports nothing was copied from or landed in for 300 of the
         // executor's flips, made 300 or more of its flips before, given back, so their pages are
-        // not pinned (`Imports::idle`, `import_idle_on`). A new import is used at its first copy.)
-        if self.imports.is_some() && import_idle_on() && mirror_trim_on() && self.flips >= self.stats.last_import_idle + 120 {
+        // not locked (`Imports::idle`, `import_idle_on`); under the PC's memory pressure every 15
+        // flips after 30 (`import_press_on`). A new import is used at its first copy.)
+        let press = import_press_on() && PHYS_PRESSURE.load(Ordering::Relaxed);
+        let (every_i, keep_i) = if press { (15, 30) } else { (120, 300) };
+        if self.imports.is_some() && import_idle_on() && mirror_trim_on() && self.flips >= self.stats.last_import_idle + every_i {
             self.stats.last_import_idle = self.flips;
-            let keep = 300;
+            let keep = keep_i;
             if self.flips > keep {
                 let u = import_use_map();
                 let cut = (self.flips + 1 - keep) as u32;
@@ -18003,6 +18023,17 @@ fn run(rx: Receiver<Msg>) {
                 let vram_hot = commit_short || budget.is_some_and(|(u, b)| b > 0 && u * 100 > b * pressure_vram_pct());
                 let hot = vram_hot || phys < PRESSURE_MEMORY_MIB;
                 VRAM_PRESSURE.store(vram_hot, Ordering::Relaxed);
+                // (The PC's memory short for us: little of it available, or our working set at
+                // the cap it is held to.)
+                let cap = WS_CAP[0].load(Ordering::Relaxed);
+                let res = if cap > 0 { process_mib().1 } else { 0 };
+                let phys_hot = phys < PRESSURE_MEMORY_MIB || (cap > 0 && res + 512 >= cap);
+                if phys_hot != PHYS_PRESSURE.swap(phys_hot, Ordering::Relaxed) {
+                    let n = PHYS_PRESSURE_CHANGES.fetch_add(1, Ordering::Relaxed);
+                    if n < 12 || n % 100 == 0 {
+                        crate::info!("native exec: the PC's memory short for us {} ({phys} MiB available, {res} MiB resident of a cap of {cap} MiB; change {})", if phys_hot { "on" } else { "off" }, n + 1);
+                    }
+                }
                 let holes = EXEC_SLAB_FREE.load(Ordering::Relaxed);
                 VRAM_ROOMY.store(budget.is_some_and(|(u, b)| b > 0 && u.saturating_sub(holes) * 100 < b * room_vram_pct()), Ordering::Relaxed);
                 // (Every change logged: on even ticks only, the level load's spells went unseen in

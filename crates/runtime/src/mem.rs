@@ -2124,6 +2124,23 @@ fn save_pieces() -> Option<Vec<(u64, u64)>> {
     Some(out)
 }
 
+/// The guest memory a saved frame's hold copy can cover: the mapped Direct and Flexible memory the tool's takes watch
+/// (`save_pieces`), as sorted, disjoint [start, end) runs. Empty where the takes cannot be made (`save_ww_possible`): then
+/// no page is reported written and none needs its start copied. One pass over the mapping table, once per hold.
+pub fn save_copy_runs() -> Vec<(u64, u64)> {
+    if !save_ww_possible() {
+        return Vec::new();
+    }
+    let mut runs: Vec<(u64, u64)> = Vec::new();
+    for (a, e) in save_pieces().unwrap_or_default() {
+        match runs.last_mut() {
+            Some(l) if l.1 == a => l.1 = e,
+            _ => runs.push((a, e)),
+        }
+    }
+    runs
+}
+
 /// The resetting queries of `pieces` into `out`; false when one failed (the pages found before it are in `out`).
 fn save_take_pieces(pieces: &[(u64, u64)], out: &mut Vec<u64>) -> bool {
     let mut addrs = vec![std::ptr::null_mut::<std::ffi::c_void>(); 16384];

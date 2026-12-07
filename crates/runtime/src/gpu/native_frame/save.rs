@@ -55,6 +55,12 @@ pub trait GuestMem: Send + Sync {
     fn mapped(&self, a: u64, len: u64) -> bool;
     /// Reads `out.len()` bytes at `a` (the caller checked `mapped`).
     fn read(&self, a: u64, out: &mut [u8]);
+    /// Reads `out.len()` bytes at `a` only if every byte can be read without ever waiting on another thread (a page the host
+    /// holds is not read); false, and `out` unspecified, otherwise. For memory the tool copies that no command named.
+    fn read_unheld(&self, a: u64, out: &mut [u8]) -> bool {
+        self.read(a, out);
+        true
+    }
     /// The end of the run of adjacent accessible mappings holding `a`.
     fn span_end(&self, a: u64) -> Option<u64>;
     /// The end of the mapping holding `a`: the cap for pointers no descriptor sizes.
@@ -72,6 +78,9 @@ impl GuestMem for LiveMem {
     }
     fn read(&self, a: u64, out: &mut [u8]) {
         unsafe { std::ptr::copy_nonoverlapping(a as *const u8, out.as_mut_ptr(), out.len()) }
+    }
+    fn read_unheld(&self, a: u64, out: &mut [u8]) -> bool {
+        crate::gpu::replay::read_whole_unheld(a, out)
     }
     fn span_end(&self, a: u64) -> Option<u64> {
         crate::mem::readable_span(a).map(|(_, e)| e)
@@ -171,6 +180,63 @@ pub fn copy_blocks(cand: &BTreeMap<u64, u32>, mem: &dyn GuestMem, cap: u64, stal
         c.blocks.insert(addr, v);
     }
     c
+}
+
+/// What `fill_blocks` did.
+#[derive(Default, Debug, PartialEq, Eq)]
+pub struct FillStats {
+    /// Blocks added to the copy, and their bytes.
+    pub added: u64,
+    pub bytes: u64,
+    /// Blocks left out because the guest cannot be read there now (a page the host holds, an unreadable page).
+    pub skipped: u64,
+    /// The copy reached its cap: the blocks after the one that did not fit are not in it.
+    pub capped: bool,
+}
+
+/// Adds to `copy` every block of `runs` (sorted, disjoint [start, end) guest ranges: the memory the CPU's writes are
+/// watched in) that it does not hold, up to `cap` bytes in all. A saved frame reads memory no earlier frame touched, and
+/// the CPU may write a page of it after the read: the page's bytes at the hold are then the only source of what the read
+/// saw, and a block that is not in the copy names the page `cpu_start_not_saved`. Copying every block of the watched memory
+/// covers every page the CPU can be seen to write, whatever the frame reads. A block is left out where a page of it is
+/// held by the host or cannot be read (the blocks the frame touches there stay named by the analysis), and from the first
+/// block that does not fit the cap. A block starts at a 64 KiB multiple inside its run and is as long as `span_end` says
+/// (at most `BLOCK`), the length the analysis uses.
+pub fn fill_blocks(copy: &mut StartCopy, runs: &[(u64, u64)], mem: &dyn GuestMem, cap: u64, stale: &dyn Fn(u64, u64) -> bool) -> FillStats {
+    let mut st = FillStats::default();
+    let mut total: u64 = copy.blocks.values().map(|b| b.len() as u64).sum();
+    for &(s, e) in runs {
+        let mut key = s.div_ceil(BLOCK) * BLOCK;
+        while key < e {
+            let at = key;
+            key += BLOCK;
+            if copy.blocks.contains_key(&at) || !mem.mapped(at, 1) {
+                continue;
+            }
+            let len = (mem.span_end(at).unwrap_or(at + 1) - at).min(BLOCK);
+            if total + len > cap {
+                st.capped = true;
+                return st;
+            }
+            if !mem.mapped(at, len) {
+                st.skipped += 1;
+                continue;
+            }
+            let mut v = vec![0u8; len as usize];
+            if !mem.read_unheld(at, &mut v) {
+                st.skipped += 1;
+                continue;
+            }
+            total += len;
+            st.added += 1;
+            st.bytes += len;
+            if stale(at, len) {
+                copy.home_stale.insert(at);
+            }
+            copy.blocks.insert(at, v);
+        }
+    }
+    st
 }
 
 /// Sorts and merges ranges [start, end).
@@ -1508,11 +1574,13 @@ mod tests {
     struct FakeMem {
         pages: Mutex<HashMap<u64, Vec<u8>>>,
         runs: Vec<(u64, u64)>,
+        /// Pages (4 KiB) a `read_unheld` refuses.
+        held: Mutex<Vec<u64>>,
     }
 
     impl FakeMem {
         fn new(runs: &[(u64, u64)]) -> Arc<FakeMem> {
-            Arc::new(FakeMem { pages: Mutex::new(HashMap::new()), runs: runs.to_vec() })
+            Arc::new(FakeMem { pages: Mutex::new(HashMap::new()), runs: runs.to_vec(), held: Mutex::new(Vec::new()) })
         }
         fn put(&self, a: u64, bytes: &[u8]) {
             let mut g = self.pages.lock();
@@ -1541,6 +1609,14 @@ mod tests {
             for (i, o) in out.iter_mut().enumerate() {
                 *o = g.get(&((a + i as u64) / 4096)).map_or(0, |p| p[((a + i as u64) % 4096) as usize]);
             }
+        }
+        fn read_unheld(&self, a: u64, out: &mut [u8]) -> bool {
+            let held = self.held.lock().clone();
+            if (a / 4096..=(a + out.len() as u64 - 1) / 4096).any(|p| held.contains(&(p * 4096))) {
+                return false;
+            }
+            self.read(a, out);
+            true
         }
         fn span_end(&self, a: u64) -> Option<u64> {
             self.run(a).map(|r| r.1)
@@ -1919,6 +1995,62 @@ mod tests {
         input.start_copy = None;
         let d = analyse(&input, m.clone(), no_gpu_image(), no_display());
         assert_eq!(cpu_holes(&d), vec![("cpu_start_not_saved".to_string(), page)]);
+    }
+
+    /// A page a frame reads in a block no earlier frame touched, and the CPU writes after the read: the copy of the earlier
+    /// frames' blocks lacks it (`cpu_start_not_saved`); the copy of every block of the watched memory has its start bytes.
+    #[test]
+    fn a_page_in_a_block_no_earlier_frame_touched_is_saved_from_the_copy_of_all_the_watched_memory() {
+        let m = mem();
+        let (mut input, index) = frame_of(&m, &[false, true, false], 0x0B0B);
+        let page = index & !4095;
+        input.cpu = Some(Arc::new(CpuTakes { dirty: vec![(2, page, page_with(0x2222_2222))], ..Default::default() }));
+        let runs = [(BASE, BASE + 0x50_0000)];
+        let stale = |_: u64, _: u64| false;
+        // The earlier frames touched nothing here: the copy of their blocks is empty, and the page is named.
+        let mut early = copy_blocks(&BTreeMap::new(), &*m, u64::MAX, &stale);
+        assert!(early.blocks.is_empty());
+        input.start_copy = Some(Arc::new(StartCopy::default()));
+        let before = analyse(&input, m.clone(), no_gpu_image(), no_display());
+        assert_eq!(cpu_holes(&before), vec![("cpu_start_not_saved".to_string(), page)], "{:?}", before.holes);
+        // Every block of the watched runs is copied at the hold, then the CPU writes the page.
+        let st = fill_blocks(&mut early, &runs, &*m, u64::MAX, &stale);
+        assert_eq!((st.added, st.skipped, st.capped), (0x50_0000 / BLOCK, 0, false), "{st:?}");
+        m.put_words(index, &[0x2222_2222]);
+        input.start_copy = Some(Arc::new(early));
+        let after = analyse(&input, m.clone(), no_gpu_image(), no_display());
+        assert!(cpu_holes(&after).is_empty(), "{:?}", after.holes);
+        assert_eq!(saved_word(&after, &m, "fillcopy", index), 0x0B0B, "the word at the hold, not the CPU's later write");
+    }
+
+    #[test]
+    fn the_fill_keeps_what_the_copy_has_skips_held_and_unmapped_blocks_and_stops_at_its_cap() {
+        let m = FakeMem::new(&[(BASE, BASE + 3 * BLOCK), (BASE + 5 * BLOCK, BASE + 6 * BLOCK + 0x1000)]);
+        m.put_words(BASE, &[1]);
+        m.put_words(BASE + BLOCK, &[2]);
+        m.put_words(BASE + 2 * BLOCK, &[3]);
+        let none = |_: u64, _: u64| false;
+        // A block the copy holds is kept as it is; a held block is left out and counted; the unmapped gap holds none.
+        let mut c = StartCopy::default();
+        c.blocks.insert(BASE, vec![9u8; BLOCK as usize]);
+        c.home_stale.insert(BASE);
+        m.held.lock().push(BASE + BLOCK + 0x3000);
+        let runs = [(BASE, BASE + 3 * BLOCK), (BASE + 5 * BLOCK, BASE + 6 * BLOCK + 0x1000)];
+        let st = fill_blocks(&mut c, &runs, &*m, u64::MAX, &|a, _| a == BASE + 2 * BLOCK);
+        assert_eq!((st.added, st.skipped, st.capped), (3, 1, false), "{st:?}");
+        let mut keys: Vec<u64> = c.blocks.keys().copied().collect();
+        keys.sort_unstable();
+        assert_eq!(keys, vec![BASE, BASE + 2 * BLOCK, BASE + 5 * BLOCK, BASE + 6 * BLOCK], "the held block is not in it");
+        assert_eq!(c.blocks[&(BASE + 6 * BLOCK)].len(), 0x1000, "the last block is as long as its run");
+        assert_eq!(c.blocks[&BASE][0], 9, "an earlier frame's block is not copied again");
+        assert_eq!(c.blocks[&(BASE + 2 * BLOCK)][..4], 3u32.to_le_bytes());
+        assert_eq!(c.blocks[&(BASE + 5 * BLOCK)].len(), BLOCK as usize);
+        assert!(c.home_stale.contains(&(BASE + 2 * BLOCK)) && c.home_stale.contains(&BASE), "the stale mark is made per block copied");
+        // The cap: the blocks after the first that does not fit are not copied, and it says so.
+        let mut d = StartCopy::default();
+        m.held.lock().clear();
+        let st = fill_blocks(&mut d, &runs, &*m, 2 * BLOCK, &none);
+        assert_eq!((st.added, st.capped), (2, true), "{st:?}");
     }
 
     #[test]
@@ -2511,6 +2643,38 @@ mod tests {
         let page = PAGE as usize;
         assert_eq!(held_only, vec![(0x800, page - 0x800, 0x10, 0x10), (2 * PAGE, page, 0x12, 0x12), (4 * PAGE, page - 0x800, 0x14, 0x14)], "the held page and the one that failed keep nothing");
         assert_eq!(none, vec![(0, page, 0x10), (2 * PAGE, page, 0x12), (4 * PAGE, page, 0x14)]);
+    }
+
+    /// The hold copy's read of memory no command named (`GuestMem::read_unheld`): all of it or none, never a fault. Page 1 is
+    /// held (and truly no-access), page 3 is no-access with no hold marked (a race with the check).
+    #[test]
+    fn a_hold_copy_read_is_all_of_a_range_or_none() {
+        use crate::gpu::replay::set_held_for_test;
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, PAGE_READWRITE, VirtualAlloc, VirtualFree, VirtualProtect};
+        let _state = crate::mem::SAVE_STATE_TEST.lock();
+        let (base, size) = (0x6500_0000_0000u64, 5 * PAGE);
+        assert!(!unsafe { VirtualAlloc(base as _, size as usize, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) }.is_null());
+        for page in 0..5u64 {
+            unsafe { std::ptr::write_bytes((base + page * PAGE) as *mut u8, 0x20 + page as u8, PAGE as usize) };
+        }
+        let mut old = 0;
+        for page in [1u64, 3] {
+            assert_ne!(unsafe { VirtualProtect((base + page * PAGE) as _, PAGE as usize, PAGE_NOACCESS, &mut old) }, 0);
+        }
+        set_held_for_test(&[base + PAGE]);
+        let read = |from: u64, n: u64| {
+            let mut out = vec![0u8; n as usize];
+            LiveMem.read_unheld(base + from, &mut out).then_some((out[0], *out.last().unwrap()))
+        };
+        let results = (read(0, PAGE), read(0, 2 * PAGE), read(2 * PAGE, 2 * PAGE), read(4 * PAGE - 0x10, 0x20), read(2 * PAGE, PAGE), read(4 * PAGE, PAGE));
+        set_held_for_test(&[]);
+        unsafe { VirtualFree(base as _, 0, MEM_RELEASE) };
+        assert_eq!(results.0, Some((0x20, 0x20)));
+        assert_eq!(results.1, None, "a held page in the range: none of it");
+        assert_eq!(results.2, None, "a page that cannot be read (no hold marked): none of it, and no fault");
+        assert_eq!(results.3, None, "the range's first page is the unreadable one");
+        assert_eq!(results.4, Some((0x22, 0x22)));
+        assert_eq!(results.5, Some((0x24, 0x24)));
     }
 
     #[test]

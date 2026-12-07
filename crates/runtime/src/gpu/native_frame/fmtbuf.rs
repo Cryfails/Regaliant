@@ -177,7 +177,17 @@ pub fn map(format: u16, dst_sel: u16) -> Result<Mapped, &'static str> {
     if !identity_like(dst_sel, comps) {
         match (dst_sel & 0xFFF == BGRA, bgra(vkf)) {
             (true, Some(b)) => vkf = b,
-            _ => return Err(refusal::SWIZZLE_UNSUPPORTED),
+            _ => {
+                // (Named once for each format and swizzle: what the unit has no form for.)
+                static SEEN: std::sync::Mutex<Vec<(u16, u16)>> = std::sync::Mutex::new(Vec::new());
+                if let Ok(mut seen) = SEEN.lock() {
+                    if !seen.contains(&(format, dst_sel)) {
+                        seen.push((format, dst_sel));
+                        crate::info!("buffer_swizzle_unsupported: format {format:#x} ({} components) DST_SEL {dst_sel:#05x}", comps);
+                    }
+                }
+                return Err(refusal::SWIZZLE_UNSUPPORTED);
+            }
         }
     }
     let class = match f.num {

@@ -1881,6 +1881,42 @@ mod seam_consumer {
         assert_eq!(t.dispatch(&direct_packet([1, 1, 1], 0), p, &r), Verdict::Skip(crate::gpu::native_frame::draw::refusal::BUFFER_UNBOUNDED_GLOBAL));
     }
 
+    /// A buffer V# whose OOB_SELECT checks no offset (1, 2: RDNA 2 ISA, Table 35) is read by address in the bindless form: the dispatch
+    /// binds the arena run behind its base and the translation names a lane past the run to the refusal ring (`buffer_out_of_extent`).
+    /// Without the ring the old refusal stands; a V# that checks the offset (3, raw) needs neither.
+    #[test]
+    fn a_buffer_v_sharp_that_checks_no_offset_runs_by_address_with_the_ring_and_is_refused_without_it() {
+        // buffer_load_dword v0, v1, s[4:7], 0 offen ; s_waitcnt ; s_endpgm. The V# is the user data's s[4:7].
+        let words = vec![(0x38 << 26) | (12 << 18) | (1 << 12), 1 | 1 << 16 | 0x80 << 24, 0xBF8C_0F70, 0xBF81_0000];
+        let p = hash_of(&words);
+        let rsrc2 = (8 << 1) | (1 << 7);
+        let insts = rdna::decode_program(&words).unwrap();
+        let plan = rdna::analysis::analyze_opts(&insts, 8, 0, false);
+        assert!(plan.errors.is_empty() && rdna::translate::maybe_unchecked_buffer(&plan.resources[0]), "{:?}", plan.resources);
+        let run = |oob: u32, ring: u64| {
+            let mut t = bindless_rig(&words, p, rsrc2, vec![buffer(0, false)], vec![slot(0, 3, raw_buffer())], 1);
+            let mut r = regs_for(MEM + 0x800, TABLE + 0x200);
+            r.set(Space::Sh, REG_RSRC2, rsrc2);
+            let mut v = vsharp(BUFFER, 16);
+            v[3] = oob << 28;
+            for (i, w) in v.iter().enumerate() {
+                r.set(Space::Sh, REG_USER_DATA + 4 + i as u32, *w);
+            }
+            t.ring = ring;
+            let verdict = t.dispatch(&direct_packet([1, 1, 1], 0), p, &r);
+            let pushed = t.gpu.lock().pushes.last().map(|x| x.1);
+            (verdict, pushed)
+        };
+        for oob in [1, 2] {
+            assert_eq!(run(oob, 0xA000_0000), (Verdict::Done, Some(0xA000_0000)), "oob {oob}");
+            assert_eq!(run(oob, 0).0, Verdict::Skip(crate::gpu::native_frame::draw::refusal::BUFFER_UNBOUNDED), "oob {oob}");
+        }
+        // The V# that checks the offset: its 16 bytes are the range, with or without the ring.
+        for ring in [0xA000_0000, 0] {
+            assert_eq!(run(3, ring).0, Verdict::Done, "ring {ring:#x}");
+        }
+    }
+
     #[test]
     fn a_plain_program_never_touches_the_table() {
         // The case that must change nothing: the plain form pushes its views, binds no table and pushes no ring.

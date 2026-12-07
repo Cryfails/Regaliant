@@ -851,6 +851,7 @@ mod part_tests {
         draw_indirect_first_instance: true,
         fill_mode_non_solid: true,
         wide_lines: true,
+        legacy_vertex_attributes: false,
     };
     const WINDOW: Window = Window { flip: 25, priced: false, max_push: 32, ubo_align: 64 };
     const CBS: [u64; 2] = [0x71, 0x72];

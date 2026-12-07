@@ -28,7 +28,37 @@ pub(crate) struct Capabilities {
     pub depth_bias_clamp: bool,
     pub fill_mode_non_solid: bool,
     pub wide_lines: bool,
+    /// `VK_EXT_legacy_vertex_attributes` (`legacyVertexAttributes`, enabled): an attribute's address need not be a multiple of the
+    /// component size (or of a packed format's size) and its numeric type need not match the input variable's.
+    pub legacy_vertex_attributes: bool,
 }
+
+/// `VkPhysicalDeviceLegacyVertexAttributesFeaturesEXT` (VK_EXT_legacy_vertex_attributes). The `ash` this port builds with predates the
+/// extension, so the structure is declared here with the layout and `sType` the Vulkan registry gives it
+/// (`VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_LEGACY_VERTEX_ATTRIBUTES_FEATURES_EXT = 1000495000`).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(crate) struct LegacyVertexAttributesFeatures {
+    s_type: vk::StructureType,
+    p_next: *mut std::ffi::c_void,
+    legacy_vertex_attributes: vk::Bool32,
+}
+
+impl Default for LegacyVertexAttributesFeatures {
+    fn default() -> Self {
+        Self { s_type: <Self as vk::TaggedStructure>::STRUCTURE_TYPE, p_next: std::ptr::null_mut(), legacy_vertex_attributes: vk::FALSE }
+    }
+}
+
+// SAFETY: `#[repr(C)]` with `s_type` and `p_next` first, `s_type` the registry value; it extends the device create info and the
+// features query as the extension's specification says.
+unsafe impl vk::TaggedStructure for LegacyVertexAttributesFeatures {
+    const STRUCTURE_TYPE: vk::StructureType = vk::StructureType::from_raw(1000495000);
+}
+unsafe impl vk::ExtendsDeviceCreateInfo for LegacyVertexAttributesFeatures {}
+unsafe impl vk::ExtendsPhysicalDeviceFeatures2 for LegacyVertexAttributesFeatures {}
+
+const LEGACY_VERTEX_ATTRIBUTES: &CStr = c"VK_EXT_legacy_vertex_attributes";
 
 pub(crate) struct Device {
     pub shaders: ext::shader_object::Device,
@@ -44,6 +74,7 @@ pub(in crate::gpu) struct Enable {
     eds2: vk::PhysicalDeviceExtendedDynamicState2FeaturesEXT<'static>,
     eds3: vk::PhysicalDeviceExtendedDynamicState3FeaturesEXT<'static>,
     vertex: vk::PhysicalDeviceVertexInputDynamicStateFeaturesEXT<'static>,
+    legacy_vertex: LegacyVertexAttributesFeatures,
     clip: vk::PhysicalDeviceDepthClipEnableFeaturesEXT<'static>,
     has_eds3: bool,
     /// VK_EXT_shader_stencil_export (no feature structure): a pixel shader's export to the Z target writes the stencil reference
@@ -69,6 +100,7 @@ impl Enable {
         let mut eds3 = vk::PhysicalDeviceExtendedDynamicState3FeaturesEXT::default();
         let mut vertex = vk::PhysicalDeviceVertexInputDynamicStateFeaturesEXT::default();
         let mut clip = vk::PhysicalDeviceDepthClipEnableFeaturesEXT::default();
+        let mut legacy_vertex = LegacyVertexAttributesFeatures::default();
         let has_eds3 = has(ext::extended_dynamic_state3::NAME);
         {
             let mut features = vk::PhysicalDeviceFeatures2::default().push_next(&mut object);
@@ -87,6 +119,10 @@ impl Enable {
             if has(ext::depth_clip_enable::NAME) {
                 features = features.push_next(&mut clip);
             }
+            // (Only with the vertex input state dynamic: the extension's rules are about it.)
+            if has(LEGACY_VERTEX_ATTRIBUTES) && has(ext::vertex_input_dynamic_state::NAME) {
+                features = features.push_next(&mut legacy_vertex);
+            }
             unsafe { instance.get_physical_device_features2(physical, &mut features) };
         }
         if object.shader_object == vk::FALSE {
@@ -103,6 +139,7 @@ impl Enable {
             depth_bias_clamp: core.depth_bias_clamp != vk::FALSE,
             fill_mode_non_solid: core.fill_mode_non_solid != vk::FALSE,
             wide_lines: core.wide_lines != vk::FALSE,
+            legacy_vertex_attributes: vertex.vertex_input_dynamic_state != vk::FALSE && legacy_vertex.legacy_vertex_attributes != vk::FALSE,
             max_indirect_count: if core.multi_draw_indirect != vk::FALSE { limits.max_draw_indirect_count } else { 1 },
         };
         // Rebuild the feature structs to drop query links and any bits the emitter does not use.
@@ -125,6 +162,7 @@ impl Enable {
                 .extended_dynamic_state3_color_blend_equation(eds3.extended_dynamic_state3_color_blend_equation != vk::FALSE)
                 .extended_dynamic_state3_color_write_mask(eds3.extended_dynamic_state3_color_write_mask != vk::FALSE),
             vertex: vk::PhysicalDeviceVertexInputDynamicStateFeaturesEXT::default().vertex_input_dynamic_state(vertex.vertex_input_dynamic_state != vk::FALSE),
+            legacy_vertex: LegacyVertexAttributesFeatures { legacy_vertex_attributes: vk::Bool32::from(capabilities.legacy_vertex_attributes), ..Default::default() },
             clip: vk::PhysicalDeviceDepthClipEnableFeaturesEXT::default().depth_clip_enable(capabilities.depth_clip),
             capabilities,
             has_eds3,
@@ -140,6 +178,7 @@ impl Enable {
             (self.has_eds3, ext::extended_dynamic_state3::NAME),
             (self.vertex.vertex_input_dynamic_state != vk::FALSE, ext::vertex_input_dynamic_state::NAME),
             (self.capabilities.depth_clip, ext::depth_clip_enable::NAME),
+            (self.capabilities.legacy_vertex_attributes, LEGACY_VERTEX_ATTRIBUTES),
             (self.stencil_export, c"VK_EXT_shader_stencil_export"),
         ]
         .into_iter()
@@ -170,6 +209,9 @@ impl Enable {
         }
         if self.capabilities.depth_clip {
             info = info.push_next(&mut self.clip);
+        }
+        if self.capabilities.legacy_vertex_attributes {
+            info = info.push_next(&mut self.legacy_vertex);
         }
         info
     }

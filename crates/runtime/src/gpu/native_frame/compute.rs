@@ -2038,7 +2038,9 @@ impl SeamCompute {
                     // translated to append `global_out_of_extent` to the refusal ring for a lane whose offset leaves the arena run bound
                     // here (`translate::unproven_global`), so the run decides what the CPU holds instead of a guess of the span. The
                     // fixed layout has no ring: it keeps the refusal.
-                    let by_address = res.kind == ResKind::Global && size.is_none() && bindless && addressed && cx.ring != 0;
+                    // (A buffer V# that checks no offset (`isa_bytes` None) takes the same: the translation of a program with such a V# carries the
+                    // ring, `translate::buffer_ring`, and a lane past the run names `buffer_out_of_extent`.)
+                    let by_address = size.is_none() && bindless && addressed && cx.ring != 0 && (res.kind == ResKind::Global || tr::maybe_unchecked_buffer(res));
                     if size.is_none() && !run_all && !by_address {
                         let name = if res.kind == ResKind::Global { super::draw::refusal::BUFFER_UNBOUNDED_GLOBAL } else { super::draw::refusal::BUFFER_UNBOUNDED };
                         return Err(Why::at(name, base));

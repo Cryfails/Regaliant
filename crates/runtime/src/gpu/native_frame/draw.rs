@@ -285,6 +285,12 @@ pub struct StageIo {
     /// the refusal ring told of every lane outside the extent the CPU binds (`rdna::translate::unproven_global`): the span need
     /// not be guessed, the run reports what the arena did not hold.
     pub ring_global: bool,
+    /// The stage's translation carries the refusal ring for a buffer V# that checks no offset (`rdna::translate::buffer_ring`): such a
+    /// V# (OOB_SELECT 1 or 2) is bound as far as the arena run behind its base (`unchecked_runs`) and a lane past it names
+    /// `buffer_out_of_extent`.
+    pub ring_buffer: bool,
+    /// Per resource of an unchecked V#: the bytes of the arena run the draw bound (`global_extent_stand_in`).
+    pub unchecked_runs: Vec<(usize, u64)>,
     /// The image resources whose class the shader of a class-agnostic form reads from their info block's dword
     /// `tr::IMAGE_CLASS_INFO` (`rdna::translate::class_agnostic_images`), ascending. Written for every draw that binds the
     /// image, whatever form the program is in (a form with a concrete class never reads it).
@@ -355,6 +361,8 @@ impl StageIo {
             compare_pairs: Vec::new(),
             unbounded_store: None,
             ring_global: false,
+            ring_buffer: false,
+            unchecked_runs: Vec::new(),
             class_agnostic: std::sync::Arc::from([]),
             clip_info: None,
             fixed_end: tr::sgpr_data_dwords_bindless(plan) as usize,
@@ -415,6 +423,8 @@ impl StageIo {
             compare_pairs,
             unbounded_store: rdna::analysis::unbounded_store(insts),
             ring_global: tr.spec.bindless && tr.spec.addresses && tr.plan.resources.iter().any(rdna::translate::unproven_global),
+            ring_buffer: tr::buffer_ring(&tr.plan, &tr.spec),
+            unchecked_runs: Vec::new(),
             class_agnostic: tr.class_agnostic(insts),
             clip_info: tr.spec.clip_planes.then(|| tr::clip_info_offset(&tr.plan, tr.spec.bindless) as usize),
             fixed_end: tr::sgpr_data_dwords_bindless(&tr.plan) as usize,
@@ -1048,20 +1058,7 @@ impl DrawDevice for VkDraw {
     }
 
     fn fmt_limits(&self) -> super::fmtbuf::Limits {
-        let l = &crate::gpu::vk::ctx().limits;
-        // Without the texel buffer alignment feature the offset of a buffer view is a multiple of `minTexelBufferOffsetAlignment`
-        // (Vulkan, `VkBufferViewCreateInfo` valid usage).
-        super::fmtbuf::Limits {
-            max_texel_elements: l.max_texel_buffer_elements,
-            uniform_align: l.min_texel_buffer_offset_alignment,
-            uniform_single: false,
-            storage_align: l.min_texel_buffer_offset_alignment,
-            storage_single: false,
-            max_attr_offset: l.max_vertex_input_attribute_offset,
-            max_binding_stride: l.max_vertex_input_binding_stride,
-            max_attributes: l.max_vertex_input_attributes,
-            max_bindings: l.max_vertex_input_bindings,
-        }
+        super::fmtbuf::device_limits()
     }
 
     fn buffer_format_supports(&self, format: vk::Format, features: vk::FormatFeatureFlags) -> bool {
@@ -1428,7 +1425,7 @@ impl StageIo {
     /// The buffer a resource names: guest range, stride and the structured-range limit of its info block.
     pub(super) fn buffer(&self, res: usize) -> Result<(GuestRange, u32, u32), &'static str> {
         let (base, size, stride, limit, unbounded) = match self.resources.get(res) {
-            Some(Resolved::Buffer(v)) => (v.base, v.isa_bytes(), v.stride, v.index_limit(), refusal::BUFFER_UNBOUNDED),
+            Some(Resolved::Buffer(v)) => (v.base, v.isa_bytes().or_else(|| self.unchecked_runs.iter().find(|r| r.0 == res).map(|r| r.1)), v.stride, v.index_limit(), refusal::BUFFER_UNBOUNDED),
             Some(Resolved::Global(base, n)) => (*base, *n, 0, u32::MAX, refusal::BUFFER_UNBOUNDED_GLOBAL),
             _ => return Err(refusal::BINDING_MISMATCH),
         };
@@ -3846,23 +3843,44 @@ const STAND_IN_EXTENT_MAX: u64 = 1 << 27;
 /// the draw by it.
 fn global_extent_stand_in(pair: &mut StagePair, cx: &mut Ctx<'_>, run_all: bool) {
     let mut found: Vec<u64> = Vec::new();
+    // The longest range from the base the arena places in one buffer (a range grows by dwords; the run is contiguous).
+    let run_at = |cx: &Ctx<'_>, base: u64| {
+        let (mut lo, mut hi) = (0u64, STAND_IN_EXTENT_MAX / 4);
+        while lo < hi {
+            let mid = (lo + hi).div_ceil(2);
+            if cx.io.arena.locate(GuestRange { base, len: mid * 4 }).is_ok() {
+                lo = mid;
+            } else {
+                hi = mid - 1;
+            }
+        }
+        lo
+    };
     for io in std::iter::once(&mut pair.vertex).chain(pair.pixel.as_mut()) {
+        // A buffer V# that checks no offset (`isa_bytes` None: OOB_SELECT 1 or 2 with records) of a stage translated with the ring
+        // (`ring_buffer`) takes the arena run behind its base as its extent, as a global pointer with none does: a lane past the run
+        // names `buffer_out_of_extent`. A stage without the ring keeps `buffer_unbounded:v_sharp_no_range_check`.
+        if io.ring_buffer && cx.ring != 0 {
+            let mut runs = Vec::new();
+            for (i, r) in io.resources.iter().enumerate() {
+                if let Resolved::Buffer(v) = r {
+                    if v.isa_bytes().is_none() {
+                        let lo = run_at(cx, v.base);
+                        if lo > 0 {
+                            runs.push((i, lo * 4));
+                        }
+                    }
+                }
+            }
+            io.unchecked_runs = runs;
+        }
         let by_address = io.ring_global && cx.ring != 0;
         if !run_all && !by_address {
             continue;
         }
         for r in io.resources.iter_mut() {
             let Resolved::Global(base, extent @ None) = r else { continue };
-            // The longest range from the base the arena places in one buffer (a range grows by dwords; the run is contiguous).
-            let (mut lo, mut hi) = (0u64, STAND_IN_EXTENT_MAX / 4);
-            while lo < hi {
-                let mid = (lo + hi).div_ceil(2);
-                if cx.io.arena.locate(GuestRange { base: *base, len: mid * 4 }).is_ok() {
-                    lo = mid;
-                } else {
-                    hi = mid - 1;
-                }
-            }
+            let lo = run_at(cx, *base);
             if lo > 0 {
                 *extent = Some(lo * 4);
                 if !by_address {

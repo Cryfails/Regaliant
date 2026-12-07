@@ -555,6 +555,8 @@ fn io(code_hash: u64, bindings: Vec<tr::Binding>, resources: Vec<Resolved>) -> S
         compare_pairs: Vec::new(),
         unbounded_store: None,
         ring_global: false,
+        ring_buffer: false,
+        unchecked_runs: Vec::new(),
         class_agnostic: std::sync::Arc::from([]),
         clip_info: None,
         fixed_end: 0,

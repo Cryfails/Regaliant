@@ -252,6 +252,9 @@ pub struct Limits {
     pub max_binding_stride: u32,
     pub max_attributes: u32,
     pub max_bindings: u32,
+    /// `legacyVertexAttributes` is enabled (VK_EXT_legacy_vertex_attributes): an attribute's address need not be a multiple of the
+    /// format's component size (or a packed format's size), VUIDs `vkCmdDraw-format-10389` and `-10390`.
+    pub legacy_vertex: bool,
 }
 
 impl Limits {
@@ -266,6 +269,7 @@ impl Limits {
         max_binding_stride: 2048,
         max_attributes: 16,
         max_bindings: 16,
+        legacy_vertex: false,
     };
 }
 
@@ -283,6 +287,7 @@ pub fn device_limits() -> Limits {
         max_binding_stride: l.max_vertex_input_binding_stride,
         max_attributes: l.max_vertex_input_attributes,
         max_bindings: l.max_vertex_input_bindings,
+        legacy_vertex: crate::gpu::vk::ctx().direct.as_ref().is_some_and(|d| d.capabilities.legacy_vertex_attributes),
     }
 }
 
@@ -449,7 +454,9 @@ pub fn attribute(l: &Limits, m: &Mapped, class: NumClass, stride: u32, attr_offs
     if stride > l.max_binding_stride {
         return Err(refusal::VERTEX_STRIDE_OVER_LIMIT);
     }
-    if address % u64::from(m.align.max(1)) != 0 {
+    // (With `legacyVertexAttributes` the address of a format of components of 32 bits or less need not be a multiple of the component
+    // size: every format here has components of at most 32 bits. Vulkan, VUIDs `vkCmdDraw-format-10389` and `-10390`.)
+    if !l.legacy_vertex && address % u64::from(m.align.max(1)) != 0 {
         return Err(refusal::VERTEX_FETCH_MISALIGNED);
     }
     Ok(())
@@ -670,6 +677,20 @@ mod tests {
         let h = map(71, IDENTITY).unwrap();
         assert_eq!(h.align, 2);
         assert_eq!(attribute(&l, &h, NumClass::Float, 8, 0, 6), Ok(()));
+    }
+
+    /// With `legacyVertexAttributes` an attribute's address need not be a multiple of the component size (or a packed format's size);
+    /// the other checks (class, offset and stride limits) stay.
+    #[test]
+    fn a_misaligned_attribute_is_taken_with_legacy_vertex_attributes() {
+        let l = Limits { max_attr_offset: 100, max_binding_stride: 64, legacy_vertex: true, ..Limits::GUARANTEED };
+        let m = map(74, IDENTITY).unwrap();
+        assert_eq!(attribute(&l, &m, NumClass::Float, 12, 0, 18), Ok(()));
+        let p = map(54, IDENTITY).unwrap();
+        assert_eq!(attribute(&l, &p, NumClass::Uint, 4, 0, 2), Ok(()));
+        assert_eq!(attribute(&l, &m, NumClass::Uint, 12, 0, 18), Err(refusal::VERTEX_ATTR_CLASS_MISMATCH));
+        assert_eq!(attribute(&l, &m, NumClass::Float, 65, 0, 18), Err(refusal::VERTEX_STRIDE_OVER_LIMIT));
+        assert_eq!(attribute(&l, &m, NumClass::Float, 12, 101, 18), Err(refusal::VERTEX_OFFSET_OVER_LIMIT));
     }
 
     #[test]

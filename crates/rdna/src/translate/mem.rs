@@ -312,6 +312,21 @@ fn addr_ref(tr: &mut T, r: usize, off: Word, ty: Word, bytes: u32) -> R<(Word, W
         let rc = tr.u(r as u32);
         tr.guarded(out, &mut |tr| ring_hole(tr, super::ring::CODE_GLOBAL_OUT_OF_EXTENT, off, rc))?;
     }
+    // A buffer V# that checks no offset (`maybe_unchecked_buffer`; its OOB_SELECT and NumRecords as the program itself holds them,
+    // `buffer`) is bound as far as the arena holds memory behind its base: an access past that is no access the engine can make, so the
+    // lane says so in the refusal ring. A structured access past the V#'s index limit is out of range by the V#'s own check: no hole.
+    if let (true, Some(unchecked)) = (tr.ring_push.is_some(), tr.buf_unchecked) {
+        let act = tr.active()?;
+        let out = e(tr.b.logical_not(b, None, inr))?;
+        let out = e(tr.b.logical_and(b, None, out, act))?;
+        let out = e(tr.b.logical_and(b, None, out, unchecked))?;
+        let out = match tr.buf_index_ok {
+            Some(ok) => e(tr.b.logical_and(b, None, out, ok))?,
+            None => out,
+        };
+        let rc = tr.u(r as u32);
+        tr.guarded(out, &mut |tr| ring_hole(tr, super::ring::CODE_BUFFER_OUT_OF_EXTENT, off, rc))?;
+    }
     Ok((p, inr))
 }
 
@@ -1656,7 +1671,9 @@ fn buffer_addr(tr: &mut T, ins: &Inst, r: usize) -> R<Word> {
             Some(v) => v.limit,
             None => tr.res_info(r, 3)?,
         };
-        in_range = Some(e(tr.b.u_less_than(tr.t.bool_, None, idx, limit))?);
+        let ok = e(tr.b.u_less_than(tr.t.bool_, None, idx, limit))?;
+        tr.buf_index_ok = Some(ok);
+        in_range = Some(ok);
     }
     if ins.buf_offen() {
         let off = tr.vreg(vreg)?;
@@ -1678,6 +1695,28 @@ fn buffer_addr(tr: &mut T, ins: &Inst, r: usize) -> R<Word> {
         }
         None => Ok(addr),
     }
+}
+
+/// For a buffer instruction of a V# that may check no offset (`maybe_unchecked_buffer`), in a translation with the refusal ring
+/// (`buffer_ring`): whether this V# checks none, from its own words as the program holds them: OOB_SELECT (word 3, bits 29:28) is 1
+/// (the index only) or 2 (`NumRecords == 0` only), and it has records (with none every access is out of range by its own check;
+/// RDNA 2 ISA, Table 35).
+fn note_unchecked(tr: &mut T, ins: &Inst, r: usize) -> R<()> {
+    if tr.ring_push.is_none() || !tr.plan.resources.get(r).is_some_and(crate::translate::maybe_unchecked_buffer) {
+        return Ok(());
+    }
+    let (u, b) = (tr.t.u32, tr.t.bool_);
+    let w2 = tr.sreg(ins.buf_srsrc() as u32 + 2)?;
+    let w3 = tr.sreg(ins.buf_srsrc() as u32 + 3)?;
+    let (s28, k3, one, two, zero) = (tr.u(28), tr.u(3), tr.u(1), tr.u(2), tr.u(0));
+    let sh = e(tr.b.shift_right_logical(u, None, w3, s28))?;
+    let sel = e(tr.b.bitwise_and(u, None, sh, k3))?;
+    let s1 = e(tr.b.i_equal(b, None, sel, one))?;
+    let s2 = e(tr.b.i_equal(b, None, sel, two))?;
+    let s12 = e(tr.b.logical_or(b, None, s1, s2))?;
+    let has = e(tr.b.i_not_equal(b, None, w2, zero))?;
+    tr.buf_unchecked = Some(e(tr.b.logical_and(b, None, s12, has))?);
+    Ok(())
 }
 
 pub fn buffer(tr: &mut T, ins: &Inst) -> R<()> {
@@ -1702,6 +1741,9 @@ pub fn buffer(tr: &mut T, ins: &Inst) -> R<()> {
         check_rt_base(tr, v)?;
         tr.rt_vsharp = Some(v);
     }
+    if !gpu_resolved(tr, r) {
+        note_unchecked(tr, ins, r)?;
+    }
     let addr = buffer_addr(tr, ins, r)?;
     let (vfmt, dst_sel) = match tr.spec.resources.get(r) {
         Some(ResSpec::Buffer { format, dst_sel }) => (*format as u16, *dst_sel),
@@ -1715,6 +1757,8 @@ pub fn buffer(tr: &mut T, ins: &Inst) -> R<()> {
     let res = mem_access(tr, ins, name.trim_start_matches('t'), r, var, addr, fmt, dst_sel);
     tr.rt_vsharp = None;
     tr.rt_word3 = None;
+    tr.buf_unchecked = None;
+    tr.buf_index_ok = None;
     res
 }
 

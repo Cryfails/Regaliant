@@ -1057,7 +1057,7 @@ mod tests {
     const CAPS: Capabilities = Capabilities {
         geometry_shader: true, depth_bounds: true, depth_clamp: true, depth_bias_clamp: true, depth_clip: true,
         alpha_to_one: true, logic_op: true, max_indirect_count: 64, draw_indirect_first_instance: true,
-        fill_mode_non_solid: true, wide_lines: true,
+        fill_mode_non_solid: true, wide_lines: true, legacy_vertex_attributes: false,
     };
     const INDEX_BASE: u64 = 0x4_0010_0000;
     const USER_DATA: u64 = 0x50_0000;

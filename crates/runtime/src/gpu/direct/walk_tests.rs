@@ -50,6 +50,7 @@ const CAPS: Capabilities = Capabilities {
     draw_indirect_first_instance: true,
     fill_mode_non_solid: true,
     wide_lines: true,
+    legacy_vertex_attributes: false,
 };
 const WINDOW: Window = Window {
     flip: 25,

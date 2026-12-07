@@ -3837,6 +3837,107 @@ fn clip_distances(tr: &mut T, z: Word, w: Word) -> R<()> {
     ok(tr.b.store(var, v, None, []))
 }
 
+/// An export to the Z target (MRTZ, target 8): the pixel's depth, stencil reference and coverage mask.
+///
+/// The ISA guide defines the target ("8: Z") and the EN bits, and says nothing of what each channel carries. The channels are
+/// those of AMD's own compiler code, Mesa `src/amd/common/ac_shader_util.c`, `ac_export_mrt_z` (read from the Fuchsia mirror of that
+/// file): "All other formats" (32-bit data, COMPR 0): depth in `out[0]` (enabled-channels bit 0x1), stencil in `out[1]` (0x2),
+/// sample mask in `out[2]` (0x4); the `V_028710_SPI_SHADER_UINT16_ABGR` format (COMPR 1, stencil and sample mask only): stencil in
+/// X[23:16] ("Stencil should be in X[23:16]", `out[0]`, enabled channels 0x3) and the sample mask in Y[15:0] ("SampleMask should be
+/// in Y[15:0]", `out[1]`, 0xc), X and Y being the two dwords (VSRC0 and VSRC1) of a compressed export. The alpha channel (0x8) is
+/// Mesa's GFX11 alpha-to-coverage route only; no source here defines it for this hardware: it stays a warning (a refusal).
+///
+/// The stencil is Vulkan's `FragStencilRefEXT` (VK_EXT_shader_stencil_export, `StencilExportEXT`, SPV_EXT_shader_stencil_export)
+/// and the mask its `SampleMask` output, each a value for all samples of the fragment: Vulkan (chapters/builtins, FragStencilRefEXT):
+/// "will make that variable contain the new stencil reference value for all samples covered by the fragment. This value will be used
+/// as the stencil reference value used in stencil testing." and "Only the least significant s bits of the integer value of the
+/// variable decorated with FragStencilRefEXT are considered for stencil testing, where s is the number of bits in the stencil
+/// framebuffer attachment, and higher order bits are discarded." The value the guest exports is the stencil value and the mask as
+/// the compiler above emits them, so the same bits go to the same built-ins. Which channels the hardware reads is the stage's
+/// SPI_SHADER_Z_FORMAT (`Spec` does not carry it: the store build checks each MRTZ export against the format its pixel shader's
+/// header records, `wholeset::relayout`).
+fn mrtz(tr: &mut T, ins: &Inst, vals: &[Word], act: Word) -> R<()> {
+    let en = ins.exp_en();
+    let (u, f) = (tr.t.u32, tr.t.f32);
+    let (mut depth, mut stencil, mut mask): (Option<Word>, Option<Word>, Option<Word>) = (None, None, None);
+    if ins.exp_compr() {
+        // Valid EN for a compressed export: 0x0, 0x3, 0xC, 0xF (guide, Table 56): [0] enables VSRC0, [2] enables VSRC1.
+        if en & !0xF != 0 || (en & 3 != 0 && en & 3 != 3) || (en & 0xC != 0 && en & 0xC != 0xC) {
+            tr.warn(format!("{:#x}: mrtz compressed export with EN {en:#x}", ins.pc));
+            return Ok(());
+        }
+        if en & 3 != 0 {
+            let x = tr.to_u(vals[0])?;
+            let k16 = tr.u(16);
+            let k8 = tr.u(8);
+            stencil = Some(e(tr.b.bit_field_u_extract(u, None, x, k16, k8))?);
+        }
+        if en & 0xC != 0 {
+            let y = tr.to_u(vals[1])?;
+            let z = tr.u(0);
+            let k16 = tr.u(16);
+            mask = Some(e(tr.b.bit_field_u_extract(u, None, y, z, k16))?);
+        }
+    } else {
+        if en & 1 != 0 {
+            depth = Some(tr.to_f(vals[0])?);
+        }
+        if en & 2 != 0 {
+            stencil = Some(tr.to_u(vals[1])?);
+        }
+        if en & 4 != 0 {
+            mask = Some(tr.to_u(vals[2])?);
+        }
+        if en & 8 != 0 {
+            tr.warn(format!("{:#x}: mrtz alpha export (no source for this hardware)", ins.pc));
+        }
+    }
+    if let Some(d) = depth {
+        let var = match tr.out_depth {
+            Some(v) => v,
+            None => {
+                let v = tr.output(f, Some(BuiltIn::FragDepth), None);
+                tr.out_depth = Some(v);
+                v
+            }
+        };
+        tr.guarded(act, &mut |tr| ok(tr.b.store(var, d, None, [])))?;
+    }
+    if let Some(sv) = stencil {
+        let var = match tr.out_stencil {
+            Some(v) => v,
+            None => {
+                tr.b.capability(spirv::Capability::StencilExportEXT);
+                tr.b.extension("SPV_EXT_shader_stencil_export");
+                let v = tr.output(tr.t.i32, Some(BuiltIn::FragStencilRefEXT), None);
+                tr.out_stencil = Some(v);
+                v
+            }
+        };
+        let si = tr.to_i(sv)?;
+        tr.guarded(act, &mut |tr| ok(tr.b.store(var, si, None, [])))?;
+    }
+    if let Some(mv) = mask {
+        let var = match tr.out_smask {
+            Some(v) => v,
+            None => {
+                let one = tr.u(1);
+                let arr = tr.b.type_array(u, one);
+                let v = tr.output(arr, Some(BuiltIn::SampleMask), None);
+                tr.out_smask = Some(v);
+                v
+            }
+        };
+        let p = tr.b.type_pointer(None, StorageClass::Output, u);
+        let z = tr.u(0);
+        tr.guarded(act, &mut |tr| {
+            let elem = e(tr.b.access_chain(p, None, var, [z]))?;
+            ok(tr.b.store(elem, mv, None, []))
+        })?;
+    }
+    Ok(())
+}
+
 pub fn export(tr: &mut T, ins: &Inst) -> R<()> {
     let tgt = ins.exp_target();
     let en = ins.exp_en();
@@ -3953,23 +4054,7 @@ pub fn export(tr: &mut T, ins: &Inst) -> R<()> {
                 tr.guarded(act, &mut |tr| ok(tr.b.store(var, v, None, [])))?;
             }
         }
-        8 => {
-            if en & 1 != 0 {
-                let var = match tr.out_depth {
-                    Some(v) => v,
-                    None => {
-                        let v = tr.output(f, Some(BuiltIn::FragDepth), None);
-                        tr.out_depth = Some(v);
-                        v
-                    }
-                };
-                let d = tr.to_f(vals[0])?;
-                tr.guarded(act, &mut |tr| ok(tr.b.store(var, d, None, [])))?;
-            }
-            if en & 0xE != 0 {
-                tr.warn("mrtz stencil/sample-mask export ignored".into());
-            }
-        }
+        8 => mrtz(tr, ins, &vals, act)?,
         9 | 20 => {} // null; NGG primitive export
         12 => {
             let var = match tr.out_pos {

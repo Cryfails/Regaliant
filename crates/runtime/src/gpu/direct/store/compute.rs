@@ -399,7 +399,7 @@ fn binding_refusal(kind: BindingKind, bindless: bool, addresses: bool) -> Option
 }
 
 /// A short stable form of a translator error: its text with numbers and hex words dropped, cut at 60 bytes.
-fn normalized(text: &str) -> String {
+pub(super) fn normalized(text: &str) -> String {
     let mut out = String::new();
     let mut word = String::new();
     let mut flush = |word: &mut String, out: &mut String| {

@@ -58,7 +58,7 @@ pub(super) fn run(c: &runtime_vk::Ctx, d: &Device, identity: &Identity, input: &
     let start = Instant::now();
     let shared = SharedRoot::open(&root, identity, true)?;
     let mut list = KeyList::read(&root, name)?;
-    let (graphics, keyed) = graphics_keys(&shared, input)?;
+    let (graphics, keyed, translation_refused) = graphics_keys(&shared, input)?;
     let mut tally = graphics;
     list.graphics.extend(keyed.keys().copied());
     let mut compiled = 0u32;
@@ -74,6 +74,18 @@ pub(super) fn run(c: &runtime_vk::Ctx, d: &Device, identity: &Identity, input: &
         }
         if shared.has_refusal(k) {
             tally.have += 1;
+            continue;
+        }
+        if let Some(&reason) = translation_refused.get(&k) {
+            match shared::publish_refusal(&shared, k, reason) {
+                Ok(Added::New) => tally.refuse(reason),
+                Ok(Added::Already) => tally.have += 1,
+                Err(e) if e == shared::STORE_KEY_CONFLICT => tally.conflicts += 1,
+                Err(e) => {
+                    eprintln!("A7 SHARED_ERROR key={k:016x} {e}");
+                    tally.errors += 1;
+                }
+            }
             continue;
         }
         // A pixel stage whose one form needs more fragment output Locations than the device has (`rdna::translate::mrt_location_count`)
@@ -168,7 +180,7 @@ fn tool_refusal_name(canon: &Program) -> &'static str {
 
 /// The input's programs, canonical and keyed: one (row, record) per key. Programs refused before a key exists are
 /// counted by the name the per-save loader gives them (they have no key; a lookup computes the same name).
-fn graphics_keys(shared: &SharedRoot, input: &Path) -> Result<(Tally, BTreeMap<u64, (PairRow, Program)>), String> {
+fn graphics_keys(shared: &SharedRoot, input: &Path) -> Result<(Tally, BTreeMap<u64, (PairRow, Program)>, BTreeMap<u64, &'static str>), String> {
     let manifest = Manifest::read(input)?;
     let extra = Manifest::read_misses(input)?;
     let mut by_capture = BTreeMap::<u64, Vec<&PairRow>>::new();
@@ -179,6 +191,7 @@ fn graphics_keys(shared: &SharedRoot, input: &Path) -> Result<(Tally, BTreeMap<u
     }
     let mut tally = Tally::default();
     let mut keyed = BTreeMap::<u64, (PairRow, Program)>::new();
+    let mut named = BTreeMap::<u64, &'static str>::new();
     let mut unread = 0u32;
     for (captured, rows) in by_capture {
         let raw = match Program::read(input, captured) {
@@ -213,11 +226,14 @@ fn graphics_keys(shared: &SharedRoot, input: &Path) -> Result<(Tally, BTreeMap<u
         };
         // The one form: the layout and the modules are those of the one-form specs, not of the spec the capture was made under.
         let mut canon = canon;
-        if let Err(reason) = super::wholeset::relayout(&mut canon, crate::gpu::native_frame::stagedecode::push_fits) {
-            eprintln!("A7 PROGRAM_REFUSED prog={captured:016x} reason={reason}");
-            tally.refuse(reason);
-            continue;
-        }
+        let translation_refusal = match super::wholeset::relayout(&mut canon, crate::gpu::native_frame::stagedecode::push_fits) {
+            Ok(named) => named,
+            Err(reason) => {
+                eprintln!("A7 PROGRAM_REFUSED prog={captured:016x} reason={reason}");
+                tally.refuse(reason);
+                continue;
+            }
+        };
         let key = match SharedKey::of(&canon) {
             Ok(key) => key.0,
             Err(reason) => {
@@ -226,6 +242,12 @@ fn graphics_keys(shared: &SharedRoot, input: &Path) -> Result<(Tally, BTreeMap<u
                 continue;
             }
         };
+        // A translation that does not carry the program out as the guest does (a warning, an error) is refused under the key by its
+        // own name, as the compute lowering names it: the draw gives that name, not `store_miss`.
+        if let Some(reason) = translation_refusal {
+            eprintln!("A7 PROGRAM_REFUSED prog={captured:016x} key={key:016x} reason={reason}");
+            named.insert(key, reason);
+        }
         match keyed.get(&key) {
             // The same key from another record of this input: it must agree in the facts the key leaves out.
             Some((_, first)) => {
@@ -249,7 +271,7 @@ fn graphics_keys(shared: &SharedRoot, input: &Path) -> Result<(Tally, BTreeMap<u
     if unread != 0 {
         return Err(format!("A7 SHARED_INPUT unread={unread} (a record made under another translator is walked again first)"));
     }
-    Ok((tally, keyed))
+    Ok((tally, keyed, named))
 }
 
 fn keyed_programs(manifest: &Manifest, extra: &Manifest) -> usize {

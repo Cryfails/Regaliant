@@ -1282,6 +1282,15 @@ pub(in crate::gpu) fn state_of_faces(regs: &Regs, t: &Targets, facts: &DsFacts, 
     };
     let (depth_clamp, depth_clip, discard) =
         ds::clip_volume(ctx(regs, 0x28810), ctx(regs, 0x2800C), ctx(regs, 0x282D0), ctx(regs, 0x282D4), [viewport[4], viewport[5]])?;
+    // A clamp range that is not the viewport's is the draw's own (VK_EXT_depth_clamp_control, `drawstate::clamp_range`); outside [0, 1]
+    // a fixed-point depth attachment makes the clamped depth poison, as for the viewport's range.
+    let clamp_range = ds::clamp_range(ctx(regs, 0x28810), ctx(regs, 0x282D0), ctx(regs, 0x282D4), [viewport[4], viewport[5]]);
+    if let Some(r) = clamp_range {
+        let unit = |w: u32| (0.0..=1.0).contains(&f32::from_bits(w));
+        if !range_free && !(unit(r[0]) && unit(r[1])) {
+            return Err(ds::refusal::CLAMP_RANGE);
+        }
+    }
     // The seven fields: what the registers prove, or a refusal.
     let (bounds_on, depth_bounds) = ds::depth_bounds(dctl, ctx(regs, 0x28020), ctx(regs, 0x28024))?;
     let rop3 = (ctx(regs, 0x28808) >> 16) & 0xFF;
@@ -1305,6 +1314,7 @@ pub(in crate::gpu) fn state_of_faces(regs: &Regs, t: &Targets, facts: &DsFacts, 
     let mut state = EmitState::from_facts(topology, viewport, scissor, &raster, facts, depth_clamp, &seven, emission);
     state.clip_negative_one = negative_one;
     state.provoking_last = ds::provoking_last(mode);
+    state.clamp_range = clamp_range;
     let count = t.color_count();
     state.color_count = count as u8;
     // The logic op (one for the draw in Vulkan) applies to the slots whose CB_BLENDn_CONTROL.DISABLE_ROP3 (bit 31) is clear:

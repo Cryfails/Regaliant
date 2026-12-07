@@ -512,12 +512,25 @@ pub fn clip_volume(clip: u32, render_override: u32, zmin: u32, zmax: u32, depth:
     if render_override & (1 << 16) != 0 {
         return Err(refusal::CLAMP_OFF);
     }
-    let [a, b] = depth.map(f32::from_bits);
-    let (lo, hi) = (a.min(b), a.max(b));
-    if (f32::from_bits(zmin), f32::from_bits(zmax)) != (lo, hi) {
+    // The hardware clamps to PA_SC_VPORT_ZMIN_0 and ZMAX_0, which must be an ordered range of numbers; when it is not the
+    // viewport's, the draw has its own clamp range (`clamp_range`).
+    let _ = depth;
+    if !(f32::from_bits(zmin) <= f32::from_bits(zmax)) {
         return Err(refusal::CLAMP_RANGE);
     }
     Ok((true, false, discard))
+}
+
+/// The depth clamp range of a draw whose clamp is on (a Z clip disable is set, `clip_volume`) when it is not the viewport's range:
+/// `Some([min, max])` as f32 bits, Vulkan's VK_EXT_depth_clamp_control `USER_DEFINED_RANGE` with `minDepthClamp` and
+/// `maxDepthClamp`. RADV writes the clamp registers from it (`radv_get_viewport_zmin_zmax`: PA_SC_VPORT_ZMIN and ZMAX are the
+/// user range's two values for the user-defined mode and the viewport's min and max otherwise), so the hardware's clamp range and
+/// Vulkan's are the same two numbers. `None`: the viewport's range (the mode `VIEWPORT_RANGE`, which is Vulkan's default and
+/// what `clip_volume` accepted alone before). Pure.
+pub fn clamp_range(clip: u32, zmin: u32, zmax: u32, depth: [u32; 2]) -> Option<[u32; 2]> {
+    let [a, b] = depth.map(f32::from_bits);
+    let (lo, hi) = (a.min(b), a.max(b));
+    (clip & (3 << 26) != 0 && (f32::from_bits(zmin), f32::from_bits(zmax)) != (lo, hi)).then_some([zmin, zmax])
 }
 
 /// Whether the clip volume is -w <= z <= w (PA_CL_CLIP_CNTL.DX_CLIP_SPACE_DEF, bit 19, clear): Vulkan's `negativeOneToOne`.
@@ -1035,7 +1048,14 @@ mod tests {
         assert_eq!(clip_volume(dx | (3 << 26), 0, zmin, zmax, range), Ok((true, false, false)));
         assert_eq!(clip_volume(dx | (3 << 26), 0, zmin, zmax, [range[1], range[0]]), Ok((true, false, false)));
         assert_eq!(clip_volume(dx | (3 << 26), 1 << 16, zmin, zmax, range), Err(refusal::CLAMP_OFF));
-        assert_eq!(clip_volume(dx | (3 << 26), 0, 0.5f32.to_bits(), zmax, range), Err(refusal::CLAMP_RANGE));
+        // Another range than the viewport's is the draw's own clamp range; an unordered one or a NaN is not a range.
+        assert_eq!(clip_volume(dx | (3 << 26), 0, 0.5f32.to_bits(), zmax, range), Ok((true, false, false)));
+        assert_eq!(clamp_range(dx | (3 << 26), 0.5f32.to_bits(), zmax, range), Some([0.5f32.to_bits(), zmax]));
+        assert_eq!(clamp_range(dx | (3 << 26), zmin, zmax, range), None);
+        assert_eq!(clamp_range(dx | (3 << 26), zmin, zmax, [range[1], range[0]]), None, "the viewport's range, either order");
+        assert_eq!(clamp_range(dx, 0.5f32.to_bits(), zmax, range), None, "no clamp: no range");
+        assert_eq!(clip_volume(dx | (3 << 26), 0, 1f32.to_bits(), 0.5f32.to_bits(), range), Err(refusal::CLAMP_RANGE));
+        assert_eq!(clip_volume(dx | (3 << 26), 0, f32::NAN.to_bits(), zmax, range), Err(refusal::CLAMP_RANGE));
         // One disable alone: the clamp mapping, flagged as approximate.
         assert_eq!(clip_volume(dx | (1 << 26), 0, zmin, zmax, range), Ok((true, false, false)));
         assert!(clip_approximated(dx | (1 << 26)) && clip_approximated(dx | (1 << 27)));

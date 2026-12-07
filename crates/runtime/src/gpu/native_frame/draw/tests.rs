@@ -1453,6 +1453,28 @@ fn the_clip_space_and_the_provoking_vertex_are_states_of_the_draw() {
 }
 
 #[test]
+fn a_depth_clamp_range_that_is_not_the_viewports_is_the_draws_own() {
+    let base = regs_with(0x10d0980000);
+    // Both Z clip disables: the clamp is on. PA_SC_VPORT_ZMIN_0 and ZMAX_0 as the rig's viewport range [0, 1]: the viewport's.
+    let mut clamp = base.clone();
+    set(&mut clamp, 0x28810, (1 << 19) | (3 << 26));
+    set(&mut clamp, 0x282D0, 0f32.to_bits());
+    set(&mut clamp, 0x282D4, 1f32.to_bits());
+    let s = state(&clamp, 1).unwrap();
+    assert!(s.depth_clamp && s.clamp_range.is_none());
+    // Another range: the draw's own, in the units of the registers.
+    set(&mut clamp, 0x282D0, 0.25f32.to_bits());
+    let s = state(&clamp, 1).unwrap();
+    assert_eq!(s.clamp_range.map(|r| r.map(f32::from_bits)), Some([0.25, 1.0]));
+    // An unordered range is not one; the clamp off in DB_RENDER_OVERRIDE is still refused.
+    set(&mut clamp, 0x282D0, 2f32.to_bits());
+    assert_eq!(state(&clamp, 1).err(), Some(ds::refusal::CLAMP_RANGE));
+    set(&mut clamp, 0x282D0, 0f32.to_bits());
+    set(&mut clamp, 0x2800C, 1 << 16);
+    assert_eq!(state(&clamp, 1).err(), Some(ds::refusal::CLAMP_OFF));
+}
+
+#[test]
 fn a_logic_op_is_vulkans_on_a_target_that_takes_one_and_a_named_refusal_elsewhere() {
     let mut regs = regs_with(0x10d0980000);
     // ROP3 AND (0x88) on the unorm target of the rig: Vulkan's AND for the draw.

@@ -408,6 +408,8 @@ pub struct Table {
     shadow: Vec<u32>,
     /// Entries of the shadow the device buffer does not hold yet.
     dirty: BTreeSet<u32>,
+    /// A number that is another one each time an entry of the shadow changes (a batch of resolves stands on the table as flushed).
+    key_version: u64,
     /// The device buffer has been zeroed (the first flush does it).
     key_cleared: bool,
     key_live: u32,
@@ -541,6 +543,7 @@ impl Table {
                 key_addr,
                 shadow: vec![0u32; KEY_CAP as usize * KEY_ENTRY_DWORDS],
                 dirty: BTreeSet::new(),
+                key_version: 0,
                 key_cleared: false,
                 key_live: 0,
                 keys_of: HashMap::new(),
@@ -631,6 +634,11 @@ impl Table {
         }
     }
 
+    /// The version of the key table's CPU copy: another number after each change of an entry.
+    pub fn key_version(&self) -> u64 {
+        self.key_version
+    }
+
     /// Whether entry writes are queued (or the buffer is not zeroed yet): `flush_keys` would record something.
     pub fn keys_pending(&self) -> bool {
         !self.key_cleared || !self.dirty.is_empty()
@@ -643,6 +651,7 @@ impl Table {
         let pos = self.keys_mut().insert(&key, value, &mut live).unwrap();
         self.key_live = live;
         self.dirty.insert(pos);
+        self.key_version += 1;
     }
 
     /// The image `image` is now in `layout`: each entry of its slots is `layout_ok` exactly when its descriptor names that layout.
@@ -661,6 +670,7 @@ impl Table {
             if self.shadow[o] != ok {
                 self.shadow[o] = ok;
                 self.dirty.insert(pos);
+                self.key_version += 1;
             }
         }
     }
@@ -773,6 +783,7 @@ impl Table {
         let mut live = self.key_live;
         let pos = self.keys_mut().insert(&key, value, &mut live)?;
         self.dirty.insert(pos);
+        self.key_version += 1;
         self.key_live = live;
         self.keys_of.entry(slot).or_default().push(key);
         Ok(())
@@ -794,6 +805,7 @@ impl Table {
             let mut live = self.key_live;
             if let Some(pos) = self.keys_mut().remove_pos(&key, &mut live) {
                 self.dirty.insert(pos);
+                self.key_version += 1;
             }
             self.key_live = live;
         }

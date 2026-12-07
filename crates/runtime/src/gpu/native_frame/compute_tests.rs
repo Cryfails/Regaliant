@@ -886,9 +886,9 @@ mod seam_consumer {
         fn zero_page(&mut self, _cb: vk::CommandBuffer) -> Result<u64, &'static str> {
             Ok(0x7000)
         }
-        fn resolve(&mut self, _cb: vk::CommandBuffer, jobs: &[crate::gpu::native_frame::resolve::Job], _seq: u32, _queue: u32, _ring: u64, _runs: &crate::gpu::native_frame::issue::arena::DeviceRuns, _uses: bool) -> Result<(), &'static str> {
+        fn resolve(&mut self, _cb: vk::CommandBuffer, jobs: &[crate::gpu::native_frame::resolve::Job], _stamp: crate::gpu::native_frame::resolve::Stamp, _seq: u32, _queue: u32, _ring: u64, _runs: &crate::gpu::native_frame::issue::arena::DeviceRuns, _uses: bool) -> Result<bool, &'static str> {
             self.0.lock().resolved.push(jobs.to_vec());
-            Ok(())
+            Ok(true)
         }
         fn slot_sampled(&mut self, view: vk::ImageView, layout: vk::ImageLayout, binding: u32, key: crate::gpu::native_frame::bindless::Key) -> Result<crate::gpu::native_frame::bindless::Slot, &'static str> {
             Ok(self.0.lock().slot(view.as_raw(), layout.as_raw(), binding, key.purpose))
@@ -1375,7 +1375,7 @@ mod seam_consumer {
         let mut t = rig(vec![]);
         put(&mut t.arena.bytes, TABLE + 0x800, &vsharp(ARGS, 0x40));
         assert_eq!(t.dispatch(&direct_packet([1, 1, 1], 0), hash_of(&WRITER), &regs_for(WRITER_AT, TABLE + 0x800)), Verdict::Done);
-        assert_eq!(t.dispatch(&indirect, p, &regs_for(READER_AT, TABLE)), Verdict::Skip(refusal::DESC_GPU_WRITTEN_LOAD));
+        assert_eq!(t.dispatch(&indirect, p, &regs_for(READER_AT, TABLE)), Verdict::Skip(refusal::INDIRECT_ARGS_GPU_WRITTEN));
         assert!(t.gpu.lock().resolved.is_empty(), "the arguments are not a descriptor: no hint, no device check");
     }
 

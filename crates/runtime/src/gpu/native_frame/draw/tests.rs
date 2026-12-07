@@ -45,13 +45,13 @@ impl DrawDevice for FakeDev {
     fn upload_resolved(&mut self, _cb: vk::CommandBuffer, words: &[u32], align: u64) -> Result<BufRef, &'static str> {
         self.upload(words, align)
     }
-    fn resolve_loads(&mut self, _cb: vk::CommandBuffer, jobs: &[Job], _at: &At, _ring: u64, _runs: &super::super::issue::arena::DeviceRuns, _uses: bool) -> Result<(), &'static str> {
+    fn resolve_loads(&mut self, _cb: vk::CommandBuffer, jobs: &[Job], _stamp: super::super::resolve::Stamp, _at: &At, _ring: u64, _runs: &super::super::issue::arena::DeviceRuns, _uses: bool) -> Result<bool, &'static str> {
         let blocks = jobs.iter().map(|j| j.block.0.as_raw()).collect::<Vec<_>>();
         self.log.borrow_mut().push(format!("resolve {blocks:?}"));
         for j in jobs {
             self.log.borrow_mut().push(format!("job {:?} out={} expect={}", j.kind, j.out, j.expect));
         }
-        Ok(())
+        Ok(true)
     }
     fn reserve(&mut self, dwords: usize, _align: u64) -> Result<BufRef, &'static str> {
         self.log.borrow_mut().push(format!("reserve {dwords}"));

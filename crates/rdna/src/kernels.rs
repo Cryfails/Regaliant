@@ -2741,11 +2741,14 @@ pub const RESOLVE_LOCAL_SIZE: u32 = 64;
 /// Dwords of one job record: a header of [`RESOLVE_WORDS_AT`] dwords, then up to 8 word records of [`RESOLVE_WORD_DWORDS`].
 pub const RESOLVE_JOB_DWORDS: u32 = 80;
 pub const RESOLVE_WORDS_AT: u32 = 16;
+/// Dwords of a batch's header (see [`RESOLVE_PC_DWORDS`]).
+pub const RESOLVE_HEADER_DWORDS: u32 = 4;
 pub const RESOLVE_WORD_DWORDS: u32 = 8;
 /// The most chain ops a word record holds.
 pub const RESOLVE_MAX_OPS: usize = 5;
-/// Push constant dwords: `{jobs (low, high), job count, ring (low, high), seq, queue, runs (low, high), run count, keys (low, high),
-/// key entries, flags}`; bit 0 of the flags: write USE entries.
+/// Push constant dwords: `{batch header (low, high), unused, ring (low, high), unused, unused, runs (low, high), run count,
+/// keys (low, high), key entries, flags}`; bit 0 of the flags: write USE entries. The batch header is [`RESOLVE_HEADER_DWORDS`]
+/// dwords `{groups, 1, 1, job count}` (the dispatch's indirect arguments and the count), then the job records.
 pub const RESOLVE_PC_DWORDS: u32 = 14;
 /// Dwords of one run record `{guest start (low, high), guest end (low, high), device address (low, high), pad, pad}`.
 pub const RESOLVE_RUN_DWORDS: u32 = 8;
@@ -2782,6 +2785,9 @@ struct K {
     g_fail: Word,
     g_w: Word,
     g_run_end: Word,
+    /// The command (sequence number, queue) of the job the invocation resolves: the ring entries carry them.
+    g_seq: Word,
+    g_queue: Word,
     c32: std::collections::HashMap<u32, Word>,
     c64: std::collections::HashMap<u64, Word>,
     f_dev: Word,
@@ -3061,9 +3067,10 @@ fn build_desc_resolve() -> Rr<Vec<u32>> {
     let g_fail = global(&mut b, p_priv, StorageClass::Private);
     let g_w = global(&mut b, p_priv_arr, StorageClass::Private);
     let g_run_end = global(&mut b, p_priv64, StorageClass::Private);
+    let (g_seq, g_queue) = (global(&mut b, p_priv, StorageClass::Private), global(&mut b, p_priv, StorageClass::Private));
     let (f_dev, f_rd32, f_rd64, f_eval, f_put, f_lookup) = (b.id(), b.id(), b.id(), b.id(), b.id(), b.id());
     let mut k = K {
-        b, void, bool_, u32t, u64t, p_dev, p_pcu, pcv, p_priv: p_priv_arr_elem, g_fail, g_w, g_run_end,
+        b, void, bool_, u32t, u64t, p_dev, p_pcu, pcv, p_priv: p_priv_arr_elem, g_fail, g_w, g_run_end, g_seq, g_queue,
         c32: Default::default(), c64: Default::default(), f_dev, f_rd32, f_rd64, f_eval, f_put, f_lookup,
     };
 
@@ -3278,7 +3285,7 @@ fn build_desc_resolve() -> Rr<Vec<u32>> {
         k.b.begin_block(None)?;
         let (rlo, rhi) = (k.pc(3)?, k.pc(4)?);
         let ring = k.join(rlo, rhi)?;
-        let (seq, queue) = (k.pc(5)?, k.pc(6)?);
+        let (seq, queue) = (k.get32(k.g_seq)?, k.get32(k.g_queue)?);
         let cp = k.b.convert_u_to_ptr(k.p_dev, None, ring)?;
         let (scope, none) = (k.c(1), k.c(0));
         let one = k.c(1);
@@ -3423,11 +3430,14 @@ fn build_desc_resolve() -> Rr<Vec<u32>> {
     let entry_v = k.var64(z64)?;
     let g = k.b.load(v3, None, gid_v, None, [])?;
     let gx = k.b.composite_extract(u32t, None, g, [0])?;
-    let njobs = k.pc(2)?;
+    // The batch header (written by the host before the submit, the count grows while the batch is open): `{groups, 1, 1, jobs}`;
+    // the job records follow it.
+    let (jlo, jhi) = (k.pc(0)?, k.pc(1)?);
+    let header = k.join(jlo, jhi)?;
+    let njobs = k.ld_at(header, 12)?;
     let inside = k.b.u_less_than(k.bool_, None, gx, njobs)?;
     k.if_(inside, |k| {
-        let (jlo, jhi) = (k.pc(0)?, k.pc(1)?);
-        let jobs = k.join(jlo, jhi)?;
+        let jobs = k.at(header, u64::from(RESOLVE_HEADER_DWORDS) * 4)?;
         let gx64 = k.b.u_convert(k.u64t, None, gx)?;
         let jb = k.k64(u64::from(RESOLVE_JOB_DWORDS) * 4);
         let off = k.b.i_mul(k.u64t, None, gx64, jb)?;
@@ -3442,6 +3452,9 @@ fn build_desc_resolve() -> Rr<Vec<u32>> {
         let purp = k.ld_at(job, 28)?;
         let flags = k.ld_at(job, 32)?;
         let ldoff = k.ld_at(job, 36)?;
+        let (jseq, jqueue) = (k.ld_at(job, 40)?, k.ld_at(job, 44)?);
+        k.put32(k.g_seq, jseq)?;
+        k.put32(k.g_queue, jqueue)?;
         let zero = k.c(0);
         let z64 = k.k64(0);
         k.put32(k.g_fail, zero)?;

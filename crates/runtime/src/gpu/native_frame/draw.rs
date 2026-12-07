@@ -471,7 +471,15 @@ pub trait DrawDevice {
     fn upload_resolved(&mut self, _cb: vk::CommandBuffer, _words: &[u32], _align: u64) -> Result<BufRef, &'static str> {
         Err(resolve::refusal::RESOLVER_UNAVAILABLE)
     }
-    fn resolve_loads(&mut self, _cb: vk::CommandBuffer, _jobs: &[Job], _at: &At, _ring: u64, _runs: &super::issue::arena::DeviceRuns, _uses: bool) -> Result<(), &'static str> {
+    /// Whether `resolve_loads` of `jobs` jobs, now, would join the open batch of resolves (record no dispatch, so it may be
+    /// recorded inside a rendering instance: `Resolver::joins`).
+    fn resolve_joins(&self, _cb: vk::CommandBuffer, _stamp: resolve::Stamp, _jobs: usize, _ring: u64, _runs: &super::issue::arena::DeviceRuns, _uses: bool) -> bool {
+        false
+    }
+    /// Records the resolve of the jobs of a draw as part of a batch: Ok(true) when it recorded the batch's dispatch (outside a
+    /// rendering instance), Ok(false) when it joined the open batch (nothing recorded).
+    #[allow(clippy::too_many_arguments)]
+    fn resolve_loads(&mut self, _cb: vk::CommandBuffer, _jobs: &[Job], _stamp: resolve::Stamp, _at: &At, _ring: u64, _runs: &super::issue::arena::DeviceRuns, _uses: bool) -> Result<bool, &'static str> {
         Err(resolve::refusal::RESOLVER_UNAVAILABLE)
     }
     fn begin_rendering(&mut self, cb: vk::CommandBuffer, views: &PassViews);
@@ -535,9 +543,6 @@ pub struct VkDraw {
     ring: vk::Buffer,
     mapped: *mut u8,
     used: u64,
-    /// Device-local SGPR data that the resolver will complete. The ordinary mapped ring is used for CPU data.
-    resolved: Option<(vk::Buffer, vk::DeviceMemory)>,
-    resolved_used: u64,
     resolver: resolve::Resolver,
     /// The loop watchdog's buffer (`WATCHDOG_SLOTS` slots), made at the first draw that has a loop.
     #[cfg(feature = "loop-watchdog")]
@@ -551,19 +556,7 @@ impl VkDraw {
             return Err("the shader-object device is not up (direct::device::enable_tool before vk::init)".into());
         }
         let (ring, _mem, mapped) = c.host_buffer(RING_BYTES, vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::UNIFORM_BUFFER)?;
-        Ok(VkDraw { ring, mapped, used: 0, resolved: None, resolved_used: 0, resolver: resolve::Resolver::new(), #[cfg(feature = "loop-watchdog")] watchdog: None })
-    }
-}
-
-impl Drop for VkDraw {
-    fn drop(&mut self) {
-        if let Some((buffer, memory)) = self.resolved.take() {
-            let c = crate::gpu::vk::ctx();
-            unsafe {
-                c.device.destroy_buffer(buffer, None);
-                c.device.free_memory(memory, None);
-            }
-        }
+        Ok(VkDraw { ring, mapped, used: 0, resolver: resolve::Resolver::new(), #[cfg(feature = "loop-watchdog")] watchdog: None })
     }
 }
 
@@ -620,39 +613,19 @@ impl DrawDevice for VkDraw {
         Ok(at)
     }
 
-    fn upload_resolved(&mut self, cb: vk::CommandBuffer, words: &[u32], align: u64) -> Result<BufRef, &'static str> {
-        let len = std::mem::size_of_val(words) as u64;
-        let offset = self.resolved_used.next_multiple_of(align.max(16));
-        let end = offset + len.next_multiple_of(16);
-        // Vulkan, vkCmdUpdateBuffer: "This command must only be called outside of a render pass instance."
-        // VUIDs 00034, 00036–00038 and arraylength require TRANSFER_DST, dword alignment and 1–65536 bytes.
-        if end > RING_BYTES || len == 0 || len > 65536 {
-            return Err(refusal::SGPR_RING_FULL);
-        }
-        let c = crate::gpu::vk::ctx();
-        let buffer = if let Some((buffer, _)) = self.resolved {
-            buffer
-        } else {
-            let usage = vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::UNIFORM_BUFFER | vk::BufferUsageFlags::TRANSFER_DST;
-            let (buffer, memory, address) = c.device_buffer_addressed(RING_BYTES, usage).map_err(|_| refusal::SGPR_RING_FULL)?;
-            if address == 0 {
-                unsafe {
-                    c.device.destroy_buffer(buffer, None);
-                    c.device.free_memory(memory, None);
-                }
-                return Err(resolve::refusal::RESOLVER_UNAVAILABLE);
-            }
-            self.resolved = Some((buffer, memory));
-            buffer
-        };
-        let bytes = unsafe { std::slice::from_raw_parts(words.as_ptr().cast::<u8>(), len as usize) };
-        unsafe { c.device.cmd_update_buffer(cb, buffer, offset, bytes) };
-        self.resolved_used = end;
-        Ok(BufRef { buffer, offset, len })
+    /// A block the resolver kernel completes lives in the ordinary host-visible ring: the CPU wrote its words before the submit,
+    /// the kernel writes the resolved ones when the batch's dispatch executes (which may be before this draw's own place in the
+    /// stream), so neither overwrites the other, and nothing here is recorded inside a rendering instance.
+    fn upload_resolved(&mut self, _cb: vk::CommandBuffer, words: &[u32], align: u64) -> Result<BufRef, &'static str> {
+        self.upload(words, align)
     }
 
-    fn resolve_loads(&mut self, cb: vk::CommandBuffer, jobs: &[Job], at: &At, ring: u64, runs: &super::issue::arena::DeviceRuns, uses: bool) -> Result<(), &'static str> {
-        self.resolver.record(cb, jobs, at.seq as u32, at.queue, ring, runs, uses)
+    fn resolve_joins(&self, cb: vk::CommandBuffer, stamp: resolve::Stamp, jobs: usize, ring: u64, runs: &super::issue::arena::DeviceRuns, uses: bool) -> bool {
+        self.resolver.joins(cb, stamp, jobs, ring, runs, uses)
+    }
+
+    fn resolve_loads(&mut self, cb: vk::CommandBuffer, jobs: &[Job], stamp: resolve::Stamp, at: &At, ring: u64, runs: &super::issue::arena::DeviceRuns, uses: bool) -> Result<bool, &'static str> {
+        self.resolver.record(cb, jobs, stamp, at.seq as u32, at.queue, ring, runs, uses)
     }
 
     fn reserve(&mut self, dwords: usize, align: u64) -> Result<BufRef, &'static str> {
@@ -672,7 +645,6 @@ impl DrawDevice for VkDraw {
 
     fn begin_frame(&mut self) {
         self.used = 0;
-        self.resolved_used = 0;
         self.resolver.reset();
     }
 
@@ -1663,6 +1635,15 @@ impl DrawLane {
         self.group.is_some()
     }
 
+    /// Ends the rendering instance of the open group and keeps the group (its targets and declared uses): `open_group` begins
+    /// the instance again.
+    fn pause_group(&mut self) {
+        if let Some(g) = self.group.as_mut().filter(|g| g.rendering) {
+            self.dev.end_rendering(g.cb);
+            g.rendering = false;
+        }
+    }
+
     fn end_group(&mut self) {
         if let Some(g) = self.group.take() {
             if g.rendering {
@@ -2079,6 +2060,9 @@ impl DrawLane {
         &mut self, at: &At, c: &CommandCtx<'_>, cx: &mut Ctx<'_>, pair: &StagePair, program: &GraphicsProgram, tgt: &Targets, facts: &DsFacts,
         sel: ColorSelect, issue: &Issue,
     ) -> Result<bool, &'static str> {
+        // The recorder's write epoch before this command declares anything: a batch of resolves is joined only if nothing wrote
+        // memory since its last command (`resolve::Resolver::joins`).
+        let epoch0 = cx.io.rec.write_epoch();
         let regs = c.regs;
         let caps = self.dev.caps();
         let state = state_of(regs, tgt, facts, sel, issue.indexed())?;
@@ -2220,8 +2204,15 @@ impl DrawLane {
         // (a barrier or an upload cannot be recorded inside it). An index range or argument records not yet declared
         // may be declared inside it when the recorder says no barrier is owed for them.
         let cb = cx.io.rec.cmd();
+        // A draw whose descriptors the device resolves stays in the open instance when its resolve joins the open batch (no
+        // dispatch to record); it ends the instance (here or below, if the batch turns out closed) when it must dispatch.
+        let join_runs = if job_count != 0 { cx.io.arena.device_runs() } else { None };
+        let joinable = join_runs.as_ref().is_some_and(|runs| {
+            let stamp = resolve::Stamp { recording: cx.io.rec.recording(), start: epoch0, now: cx.io.rec.write_epoch() };
+            self.dev.resolve_joins(cb, stamp, job_count, cx.ring, runs, cx.unrun.is_replay())
+        });
         let same = self.group.as_ref().is_some_and(|g| {
-            job_count == 0 && g.rendering && g.cb == cb
+            (job_count == 0 || joinable) && g.rendering && g.cb == cb
                 && g.targets == *tgt
                 // A group that samples its own depth target keeps the depth attachment read-only: a draw that writes
                 // depth or stencil opens its own.
@@ -2240,7 +2231,7 @@ impl DrawLane {
             }
         } else {
             self.end_group();
-            self.begin_group(cx, regs, tgt, facts, &needs, &uses, cb, pair, &v_items, &p_items, job_count == 0)?;
+            self.begin_group(cx, regs, tgt, facts, &needs, &uses, cb, pair, &v_items, &p_items, job_count == 0 || joinable)?;
         }
         let reads = reads::reads_of(&state, tgt, sel);
         let (over, rect) = (reads::overwrites_of(&state, tgt, sel, &reads), reads::rect_of(&state));
@@ -2400,12 +2391,20 @@ impl DrawLane {
                 }
             }
             let uses = cx.unrun.is_replay();
-            self.dev.resolve_loads(cb, &jobs, at, cx.ring, &runs, uses)?;
+            let stamp = resolve::Stamp { recording: cx.io.rec.recording(), start: epoch0, now: cx.io.rec.write_epoch() };
+            // A dispatch cannot be recorded inside a rendering instance (Vulkan, vkCmdDispatch): if this resolve cannot join the
+            // open batch (a key or layout changed while the draw was prepared, say) the instance pauses and goes on after it.
+            if !self.dev.resolve_joins(cb, stamp, jobs.len(), cx.ring, &runs, uses) {
+                self.pause_group();
+            }
+            self.dev.resolve_loads(cb, &jobs, stamp, at, cx.ring, &runs, uses)?;
             cx.io.rec.read_unbounded();
             if uses {
                 resolve::note_proofs(cx, at, &jobs);
             }
-            self.open_group()?;
+            if self.group.as_ref().is_some_and(|g| !g.rendering) {
+                self.open_group()?;
+            }
         }
         // State, shaders, descriptors, the draw.
         let old = self.last.as_ref().filter(|(lcb, _)| *lcb == cb).map(|(_, s)| s);

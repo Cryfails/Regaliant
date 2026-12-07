@@ -10,6 +10,11 @@
 //!   entry's binding is the stored program's (`desc_gpu_spec_differs` otherwise), a miss is `desc_gpu_key_miss`, and an entry
 //!   whose image is out of its descriptor's layout is `desc_gpu_layout`;
 //! * a scalar load's data words are copied on the device into the command's SGPR block.
+//! One dispatch resolves a batch: the jobs of every command whose descriptors no command recorded since the batch began can have
+//! changed (see [`Resolver::joins`]). The job records are written by the CPU into a host-visible area, the dispatch is
+//! indirect and reads its job count from the batch header, so a command recorded later joins the open batch by appending its
+//! jobs: no dispatch, no barrier and no upload for it. A command's block is in host-visible memory too (the CPU wrote its
+//! own words before the submit, the kernel writes the resolved ones at the batch's dispatch, so neither overwrites the other).
 //! Every failure writes the null outcome (bindless slot 0, size 0) and appends one HOLE entry to the refusal ring. In a
 //! replay a success appends a USE entry, which the walk checks after the frame's fence (`World::holes_after_fence`).
 //!
@@ -17,7 +22,10 @@
 //! lane ends its group first, as `close` does for dispatches); `vkCmdUpdateBuffer` needs `TRANSFER_DST` usage, a 4-byte aligned
 //! offset and size, and at most 65536 bytes; a write is visible to a later read only through a memory dependency (the global
 //! barriers below, `src` the writer's stage and access, `dst` the reader's); a buffer address is used only while the buffer
-//! lives, so a run table buffer replaced by a larger one is kept until the frame is complete.
+//! lives, so a run table buffer replaced by a larger one is kept until the frame is complete; "Host Write Ordering Guarantees":
+//! a host write to coherent memory before `vkQueueSubmit` is visible to the device operations of that submit, so jobs and blocks
+//! written while the command buffer is still being recorded are seen by a dispatch recorded earlier in it; `vkCmdDispatchIndirect`
+//! reads its group counts from the buffer when the dispatch executes (the buffer needs `INDIRECT_BUFFER` usage).
 
 use super::issue::arena::{DevRun, DeviceRuns};
 use crate::gpu::native_pass::direct::work::{DeviceWork, Site};
@@ -53,12 +61,13 @@ pub mod refusal {
     pub const VARIANT_AMBIGUOUS: &str = "desc_gpu_variant_ambiguous";
 }
 
-/// Bytes of a lane's job buffer: a frame's job records are copied into it in order.
+/// Bytes of a lane's job area (host-visible): a frame's batches are written into it in order.
 const BUFFER_BYTES: u64 = 32 << 20;
 /// The most jobs of one command (every resource, and the scalar loads). The record format limits nothing here (a job is one work item
 /// of the kernel, the count a 32-bit push constant); what bounds a command is the job buffer: its records go to the buffer with
 /// `vkCmdUpdateBuffer` (65536 bytes a call, chunked) and must fit it with the rest of the frame's (`desc_gpu_resolver_full`), so the
 /// cap keeps one command from using up a frame's share of the buffer: 4096 jobs of 320 bytes are 1.25 MiB of the 32 MiB.
+/// A batch holds as many jobs as the area does (its group count is a 32-bit field; the job count of the header too).
 pub const MAX_JOBS: usize = 4096;
 /// A key of the pipeline cache file of the engine's own kernels ('i').
 const PIPELINE_KEY: u64 = 0x47_44_37_02;
@@ -206,8 +215,9 @@ impl Job {
     }
 }
 
-/// The words of `job` as the kernel reads them. Err: a chain the record cannot hold.
-pub fn encode(job: &Job, block_addr: u64) -> Result<Vec<u32>, &'static str> {
+/// The words of `job` as the kernel reads them, for the command `seq` of `queue` (the ring entries name it). Err: a chain the
+/// record cannot hold.
+pub fn encode(job: &Job, block_addr: u64, seq: u32, queue: u32) -> Result<Vec<u32>, &'static str> {
     let mut r = vec![0u32; rdna::kernels::RESOLVE_JOB_DWORDS as usize];
     if job.words.len() > 8 {
         return Err(refusal::REFUSED);
@@ -223,6 +233,8 @@ pub fn encode(job: &Job, block_addr: u64) -> Result<Vec<u32>, &'static str> {
     r[7] = u32::from(p[0]) | u32::from(p[1]) << 8 | u32::from(p[2]) << 16;
     r[8] = job.flags;
     r[9] = job.load_off;
+    r[10] = seq;
+    r[11] = queue;
     for (k, w) in job.words.iter().enumerate() {
         let at = rdna::kernels::RESOLVE_WORDS_AT as usize + k * rdna::kernels::RESOLVE_WORD_DWORDS as usize;
         match w {
@@ -368,18 +380,40 @@ pub fn available() -> bool {
 
 type Buf = (vk::Buffer, vk::DeviceMemory, u64);
 
-/// One lane's recorder of descriptor resolves: its job buffer (made at the first use, a position that starts over with each
-/// frame) and its copy of the run table.
-#[derive(Default)]
-pub struct Resolver {
-    buffer: Option<Buf>,
-    at: u64,
-    /// The run table's device buffer (with its capacity in bytes) and the version of the arena's table it holds.
-    runs: Option<(Buf, u64)>,
+/// A pointer to mapped memory the resolver's lane owns (written by the one thread that records).
+struct Mapped(*mut u8);
+// SAFETY: the pointer is to a mapping this resolver made and frees; only the recording thread writes through it.
+unsafe impl Send for Mapped {}
+
+/// What the recorder says about the command being recorded, for batching: the command buffer's recording number (another one
+/// after each submit) and the recorder's write epoch (the number of writes to buffers it was asked to order so far: any
+/// command that writes memory, a CP write, fill or copy) when the command began (`start`, before it declared its uses) and
+/// now (`now`, after).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Stamp {
+    pub recording: u64,
+    pub start: u64,
+    pub now: u64,
+}
+
+/// The batch the last dispatch of a lane resolves: while it is open (nothing it depends on changed), later commands add their
+/// jobs to it.
+struct Batch {
+    cb: vk::CommandBuffer,
+    recording: u64,
+    /// The write epoch after the last command of the batch was recorded.
+    epoch: u64,
+    /// No command of the batch wrote memory (a command that does may have written a word a later command's chain follows, after
+    /// the dispatch: nothing joins after it).
+    clean: bool,
+    ring: u64,
+    uses: bool,
     runs_version: u64,
-    runs_len: u32,
-    /// Run table buffers replaced by larger ones, freed when the frame is complete.
-    retired: Vec<Buf>,
+    keys: (u64, u32),
+    keys_version: u64,
+    /// Byte offset of the batch header in the job area.
+    header: u64,
+    jobs: u32,
 }
 
 fn free(b: Buf) {
@@ -390,33 +424,52 @@ fn free(b: Buf) {
     }
 }
 
+/// One lane's recorder of descriptor resolves: its job area (made at the first use, a position that starts over with each
+/// frame), its copy of the run table and the batch that is open.
+#[derive(Default)]
+pub struct Resolver {
+    /// The job area: host-visible, device-addressable, indirect-argument usage; with its mapping.
+    area: Option<(Buf, Mapped)>,
+    at: u64,
+    batch: Option<Batch>,
+    /// The run table's device buffer (with its capacity in bytes) and the version of the arena's table it holds.
+    runs: Option<(Buf, u64)>,
+    runs_version: u64,
+    runs_len: u32,
+    /// Run table buffers replaced by larger ones, freed when the frame is complete.
+    retired: Vec<Buf>,
+}
+
 impl Resolver {
     pub fn new() -> Resolver {
         Resolver::default()
     }
 
-    /// A new frame: the earlier one is complete, the job buffer starts over and replaced run tables are freed. The run table
+    /// A new frame: the earlier one is complete, the job area starts over and replaced run tables are freed. The run table
     /// the device holds is sent again for the next frame's first resolve (the arena's table changes at a frame load).
     pub fn reset(&mut self) {
         self.at = 0;
+        self.batch = None;
         self.runs_version = 0;
         for b in self.retired.drain(..) {
             free(b);
         }
     }
 
-    fn job_buffer(&mut self) -> Result<(vk::Buffer, u64), &'static str> {
-        if let Some((b, _, a)) = self.buffer {
-            return Ok((b, a));
+    fn job_area(&mut self) -> Result<(vk::Buffer, u64, *mut u8), &'static str> {
+        if let Some(((b, _, a), p)) = &self.area {
+            return Ok((*b, *a, p.0));
         }
         let c = ctx();
-        let (b, m, a) = c.device_buffer_addressed(BUFFER_BYTES, vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST).map_err(|_| refusal::RESOLVER_FULL)?;
+        let usage = vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::INDIRECT_BUFFER;
+        let (b, m, p) = c.host_buffer(BUFFER_BYTES, usage).map_err(|_| refusal::RESOLVER_FULL)?;
+        let a = c.buffer_address(b);
         if a == 0 {
             free((b, m, 0));
             return Err(refusal::RESOLVER_UNAVAILABLE);
         }
-        self.buffer = Some((b, m, a));
-        Ok((b, a))
+        self.area = Some(((b, m, a), Mapped(p)));
+        Ok((b, a, p))
     }
 
     /// Sends the run table to the device if the arena's changed since the last send (inside `record`, in stream order).
@@ -462,13 +515,44 @@ impl Resolver {
         Ok(*addr)
     }
 
-    /// Records the resolve of `jobs` before the command at `seq` on `queue`: the run table and the key table brought up to date
-    /// in the stream, the job records copied in, the kernel dispatched, the writes made visible to the command's own reads.
-    /// Outside a rendering instance. `ring` is the refusal ring's device address; `uses`: the kernel appends USE entries
-    /// (replay and test builds).
-    pub fn record(&mut self, cb: vk::CommandBuffer, jobs: &[Job], seq: u32, queue: u32, ring: u64, runs: &DeviceRuns, uses: bool) -> Result<(), &'static str> {
+    /// Whether a command with `jobs` more jobs, recorded now, would join the open batch (no dispatch of its own, so it may be
+    /// recorded inside a rendering instance). The batch's dispatch resolves every job at the point of the stream where it was
+    /// recorded, so a job can join only if everything its chains read is what it would read at its own command:
+    /// * the same command buffer and recording (no submit between), the same refusal ring, USE flag, run table (its version, as
+    ///   uploaded) and key table (address, size and its CPU-side version: no entry or layout change since the batch's flush, and
+    ///   none queued);
+    /// * no memory was written since the batch's last command was recorded (the recorder's write epoch now is the epoch then:
+    ///   this command declared no write either, neither its own nor a CP write it needed first), and no command of the batch
+    ///   writes memory (its epoch moved while it was recorded, `Stamp::start` to `Stamp::now`): a chain follows pointers through
+    ///   guest memory, and any write may have made one;
+    /// * the job area has room.
+    pub fn joins(&self, cb: vk::CommandBuffer, stamp: Stamp, jobs: usize, ring: u64, runs: &DeviceRuns, uses: bool) -> bool {
+        let Some(b) = &self.batch else { return false };
+        let Ok(t) = super::bindless::table() else { return false };
+        let room = self.at + (jobs as u64) * 4 * u64::from(rdna::kernels::RESOLVE_JOB_DWORDS) <= BUFFER_BYTES;
+        b.cb == cb
+            && b.recording == stamp.recording
+            && b.clean
+            && b.epoch == stamp.now
+            && b.ring == ring
+            && b.uses == uses
+            && b.runs_version == runs.version
+            && self.runs_version == runs.version
+            && b.keys == t.key_table()
+            && b.keys_version == t.key_version()
+            && !t.keys_pending()
+            && room
+    }
+
+    /// Records the resolve of `jobs` before the command at `seq` on `queue`, as part of a batch: it joins the open batch if
+    /// [`Resolver::joins`] (Ok(false): nothing recorded, the batch's dispatch does it), else it begins a new one (Ok(true)): the
+    /// run table and the key table brought up to date in the stream, the header and job records written, the kernel dispatched
+    /// indirectly, the writes made visible to the commands that follow. A new batch is recorded outside a rendering instance.
+    /// `ring` is the refusal ring's device address; `uses`: the kernel appends USE entries (replay and test builds).
+    #[allow(clippy::too_many_arguments)]
+    pub fn record(&mut self, cb: vk::CommandBuffer, jobs: &[Job], stamp: Stamp, seq: u32, queue: u32, ring: u64, runs: &DeviceRuns, uses: bool) -> Result<bool, &'static str> {
         if jobs.is_empty() {
-            return Ok(());
+            return Ok(false);
         }
         if ring == 0 {
             return Err(refusal::NO_RING);
@@ -478,17 +562,44 @@ impl Resolver {
         let mut words: Vec<u32> = Vec::with_capacity(jobs.len() * rdna::kernels::RESOLVE_JOB_DWORDS as usize);
         for j in jobs {
             let block_addr = c.buffer_address(j.block.0) + j.block.1;
-            words.extend(encode(j, block_addr)?);
+            words.extend(encode(j, block_addr, seq, queue)?);
         }
         let bytes = words.len() as u64 * 4;
-        let (buffer, base) = self.job_buffer()?;
-        let at = self.at.next_multiple_of(16);
-        if at + bytes > BUFFER_BYTES {
+        let (buffer, base, ptr) = self.job_area()?;
+        let joined = self.joins(cb, stamp, jobs.len(), ring, runs, uses);
+        let header_bytes = 4 * u64::from(rdna::kernels::RESOLVE_HEADER_DWORDS);
+        if joined {
+            let b = self.batch.as_mut().expect("joins says there is one");
+            let at = self.at;
+            if at + bytes > BUFFER_BYTES {
+                return Err(refusal::RESOLVER_FULL);
+            }
+            // SAFETY: `[at, at + bytes)` lies in the mapped area (checked above), after the records the open batch holds.
+            unsafe { std::ptr::copy_nonoverlapping(words.as_ptr().cast::<u8>(), ptr.add(at as usize), bytes as usize) };
+            b.jobs += jobs.len() as u32;
+            b.epoch = stamp.now;
+            b.clean &= stamp.now == stamp.start;
+            self.at = at + bytes;
+            let n = b.jobs;
+            let hp = unsafe { ptr.add(b.header as usize) }.cast::<u32>();
+            // SAFETY: the header is inside the area; the group count first, then the job count the kernel checks against.
+            unsafe {
+                hp.write(n.div_ceil(rdna::kernels::RESOLVE_LOCAL_SIZE));
+                hp.add(3).write(n);
+            }
+            let mut s = STATS.lock();
+            s.commands += 1;
+            s.jobs += jobs.len() as u64;
+            s.bytes += bytes;
+            return Ok(false);
+        }
+        let header = self.at.next_multiple_of(16);
+        if header + header_bytes + bytes > BUFFER_BYTES {
             return Err(refusal::RESOLVER_FULL);
         }
         let runs_addr = self.upload_runs(cb, runs)?;
         // The key table (C4): the entry writes the CPU queued, in stream order, before the lookup reads them.
-        let (keys, key_cap) = {
+        let (keys, key_cap, keys_version) = {
             let mut t = super::bindless::table().map_err(|_| refusal::RESOLVER_UNAVAILABLE)?;
             if t.keys_pending() {
                 let war = [vk::MemoryBarrier2::default()
@@ -500,21 +611,31 @@ impl Resolver {
                 STATS.lock().barriers += 1;
                 t.flush_keys(cb);
             }
-            t.key_table()
+            let (k, cap) = t.key_table();
+            (k, cap, t.key_version())
         };
         if keys == 0 {
             return Err(refusal::RESOLVER_UNAVAILABLE);
         }
-        let data: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
-        let jobs_addr = base + at;
+        // The header `{groups, 1, 1, jobs}`, then the records: written before the submit, read when the dispatch executes.
+        // SAFETY: `[header, header + header_bytes + bytes)` lies in the mapped area (checked above) and in no other batch.
+        unsafe {
+            let hp = ptr.add(header as usize).cast::<u32>();
+            hp.write(jobs.len().div_ceil(rdna::kernels::RESOLVE_LOCAL_SIZE as usize) as u32);
+            hp.add(1).write(1);
+            hp.add(2).write(1);
+            hp.add(3).write(jobs.len() as u32);
+            std::ptr::copy_nonoverlapping(words.as_ptr().cast::<u8>(), ptr.add((header + header_bytes) as usize), bytes as usize);
+        }
+        let header_addr = base + header;
         let pc_words: [u32; rdna::kernels::RESOLVE_PC_DWORDS as usize] = [
-            jobs_addr as u32,
-            (jobs_addr >> 32) as u32,
-            jobs.len() as u32,
+            header_addr as u32,
+            (header_addr >> 32) as u32,
+            0,
             ring as u32,
             (ring >> 32) as u32,
-            seq,
-            queue,
+            0,
+            0,
             runs_addr as u32,
             (runs_addr >> 32) as u32,
             self.runs_len,
@@ -524,37 +645,46 @@ impl Resolver {
             u32::from(uses),
         ];
         let pc: Vec<u8> = pc_words.iter().flat_map(|w| w.to_le_bytes()).collect();
-        let groups = (jobs.len() as u32).div_ceil(rdna::kernels::RESOLVE_LOCAL_SIZE);
         // Before: every earlier write (shader, copy, the table updates above) is visible to the kernel. After: the kernel's
-        // writes (the command's block, the ring) and everything before it are visible to the command.
+        // writes (the commands' blocks, the ring) and everything before it are visible to the commands that follow.
         let before = [vk::MemoryBarrier2::default()
             .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
             .src_access_mask(vk::AccessFlags2::MEMORY_WRITE)
-            .dst_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER | vk::PipelineStageFlags2::ALL_TRANSFER)
-            .dst_access_mask(vk::AccessFlags2::SHADER_STORAGE_READ | vk::AccessFlags2::SHADER_STORAGE_WRITE | vk::AccessFlags2::TRANSFER_WRITE)];
+            .dst_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
+            .dst_access_mask(vk::AccessFlags2::SHADER_STORAGE_READ | vk::AccessFlags2::SHADER_STORAGE_WRITE)];
         let after = [vk::MemoryBarrier2::default()
             .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
             .src_access_mask(vk::AccessFlags2::MEMORY_WRITE)
             .dst_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
             .dst_access_mask(vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE)];
         unsafe {
-            for (k, chunk) in data.chunks(65536).enumerate() {
-                c.device.cmd_update_buffer(cb, buffer, at + 65536 * k as u64, chunk);
-            }
             c.device.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(&before));
             c.device.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, pipe.pipeline);
             c.device.cmd_push_constants(cb, pipe.layout, vk::ShaderStageFlags::COMPUTE, 0, &pc);
-            c.device.cmd_dispatch(cb, groups, 1, 1);
+            c.device.cmd_dispatch_indirect(cb, buffer, header);
             c.device.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(&after));
         }
-        self.at = at + bytes;
+        self.at = header + header_bytes + bytes;
+        self.batch = Some(Batch {
+            cb,
+            recording: stamp.recording,
+            epoch: stamp.now,
+            clean: stamp.now == stamp.start,
+            ring,
+            uses,
+            runs_version: runs.version,
+            keys: (keys, key_cap),
+            keys_version,
+            header,
+            jobs: jobs.len() as u32,
+        });
         let mut s = STATS.lock();
         s.commands += 1;
         s.jobs += jobs.len() as u64;
-        s.bytes += bytes + pc.len() as u64;
+        s.bytes += bytes + header_bytes + pc.len() as u64;
         s.dispatches += 1;
         s.barriers += 2;
-        Ok(())
+        Ok(true)
     }
 }
 
@@ -563,7 +693,7 @@ impl Drop for Resolver {
         for b in self.retired.drain(..) {
             free(b);
         }
-        if let Some(b) = self.buffer.take() {
+        if let Some((b, _)) = self.area.take() {
             free(b);
         }
         if let Some((b, _)) = self.runs.take() {
@@ -762,17 +892,18 @@ mod tests {
             load_off: 0,
             block: (vk::Buffer::null(), 0),
         };
-        let r = encode(&job, 0x3_0000_1000).unwrap();
+        let r = encode(&job, 0x3_0000_1000, 5, 6).unwrap();
         assert_eq!(r.len(), 80);
+        assert_eq!(&r[10..12], &[5, 6], "the command the ring entries name");
         assert_eq!(&r[0..10], &[1, 2, 0x1000, 3, 5, 0, 7, u32::from(IMAGE_PURPOSES[0]) | u32::from(IMAGE_PURPOSES[1]) << 8 | u32::from(IMAGE_PURPOSES[2]) << 16, 0, 0]);
         assert_eq!(&r[16..24], &[1 | 2 << 8, 0x2345_6780, 1, 8, 1 << 30 | 0x20, 0, 0, 0]);
         assert_eq!(&r[24..26], &[0, 0xdead]);
         let mut long = job.clone();
         long.words = vec![chain(vec![Op::Deref64(0); 6])];
-        assert_eq!(encode(&long, 0), Err(refusal::REFUSED));
+        assert_eq!(encode(&long, 0, 0, 0), Err(refusal::REFUSED));
         let mut far = job.clone();
         far.words = vec![chain(vec![Op::Deref32(1 << 30)])];
-        assert_eq!(encode(&far, 0), Err(refusal::REFUSED));
+        assert_eq!(encode(&far, 0, 0, 0), Err(refusal::REFUSED));
     }
 
     #[test]
@@ -874,7 +1005,13 @@ mod tests {
         ];
         let cb = rec.cmd();
         let mut resolver = Resolver::new();
-        resolver.record(cb, &jobs, 41, 3, rec.ring().address(), &table, true).unwrap();
+        // Two commands, one batch: the second joins the first's dispatch (nothing recorded for it), and its jobs are resolved by it.
+        let stamp = Stamp { recording: 0, start: 0, now: 0 };
+        assert!(resolver.record(cb, &jobs[..4], stamp, 41, 3, rec.ring().address(), &table, true).unwrap(), "the first command dispatches");
+        assert!(resolver.joins(cb, stamp, jobs.len() - 4, rec.ring().address(), &table, true));
+        assert!(!resolver.joins(cb, Stamp { now: 1, ..stamp }, 1, rec.ring().address(), &table, true), "a write since the last command closes the batch");
+        assert!(!resolver.record(cb, &jobs[4..], stamp, 42, 3, rec.ring().address(), &table, true).unwrap(), "the second joins");
+        assert_eq!(resolver.batch.as_ref().map(|b| b.jobs), Some(jobs.len() as u32));
         rec.submit_wait().unwrap();
         let d: Vec<u32> = (0..40).map(|i| unsafe { kp.add(i).read() }).collect();
         // The V#: the same record as the CPU arm's (bias 0, stride 16, 128 bytes, limit 8) and the address entry.
@@ -959,7 +1096,7 @@ mod tests {
             unsafe { std::ptr::write_bytes(kp, 0, 1024) };
             let cb = rec.cmd();
             let mut resolver = Resolver::new();
-            resolver.record(cb, &jobs, 7, 0, rec.ring().address(), &table, false).unwrap();
+            resolver.record(cb, &jobs, Stamp::default(), 7, 0, rec.ring().address(), &table, false).unwrap();
             rec.submit_wait().unwrap();
             let d: Vec<u32> = (0..1024).map(|i| unsafe { kp.add(i).read() }).collect();
             let holes = rec.ring().holes_after_fence();

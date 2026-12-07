@@ -144,6 +144,11 @@ pub mod refusal {
     pub const UNRUN_WRITER_READ: &str = "unrun_writer_read";
     /// A skipped command may have written the indirect arguments the dispatch launches by.
     pub const INDIRECT_ARGS_UNRUN_WRITER: &str = "indirect_args_unrun_writer";
+    /// An indirect dispatch whose argument words a shader of the frame wrote, and the dispatch needs them on the CPU (thread
+    /// dimensions, a start offset, or the replay's count check): the CPU reads no word a shader wrote. A native engine passes
+    /// the buffer to `vkCmdDispatchIndirect`, which reads the counts when it executes; the arguments that need arithmetic
+    /// (thread dimensions, a start) are the compute dispatch part's (the group counts are computed on the device).
+    pub const INDIRECT_ARGS_GPU_WRITTEN: &str = "indirect_args_gpu_written";
     /// `--run-all`: the arguments a command that did not run may have written name a group count beyond the device's
     /// `maxComputeWorkGroupCount` (Vulkan's rule for a dispatch): refused, never clamped.
     pub const INDIRECT_GROUPS_OVER_LIMIT: &str = "indirect_groups_over_limit";
@@ -961,9 +966,17 @@ pub trait CsGpu {
     fn reset(&mut self);
     /// Records the check of the descriptor words a command stands on that a shader of the frame wrote (`resolve.rs`), after
     /// `upload` copied the command's block (each job's `block`) and before the dispatch. Nothing by default.
-    fn resolve(&mut self, cb: vk::CommandBuffer, jobs: &[Job], seq: u32, queue: u32, ring: u64, runs: &DeviceRuns, uses: bool) -> Result<(), &'static str> {
-        let _ = (cb, jobs, seq, queue, ring, runs, uses);
-        Ok(())
+    /// Ok(true): it recorded the batch's dispatch; Ok(false): it joined the open batch (or had no job), nothing recorded.
+    #[allow(clippy::too_many_arguments)]
+    fn resolve(&mut self, cb: vk::CommandBuffer, jobs: &[Job], stamp: super::resolve::Stamp, seq: u32, queue: u32, ring: u64, runs: &DeviceRuns, uses: bool) -> Result<bool, &'static str> {
+        let _ = (cb, jobs, stamp, seq, queue, ring, runs, uses);
+        Ok(false)
+    }
+    /// Like `upload`, for a block the resolver kernel completes: in host-visible memory, written by the CPU before the submit and
+    /// by the kernel when its batch's dispatch executes (possibly before this command's place in the stream: an update recorded
+    /// in the stream would overwrite what the kernel wrote).
+    fn upload_resolved(&mut self, cb: vk::CommandBuffer, words: &[u32]) -> Result<(vk::Buffer, u64), &'static str> {
+        self.upload(cb, words)
     }
     /// The device address of `buffer` (a program that reads its buffers by address, `ComputeObject::addresses`).
     fn address_of(&mut self, buffer: vk::Buffer) -> Result<u64, &'static str> {
@@ -1409,6 +1422,8 @@ impl SeamCompute {
     }
 
     fn run(&mut self, at: &At, d: &DispatchPacket, program: u64, regs: &Regs, cx: &mut Ctx<'_>, notes: &mut Vec<Hole>) -> Result<(), Why> {
+        // The recorder's write epoch before this command declares anything (`resolve::Stamp`).
+        let epoch0 = cx.io.rec.write_epoch();
         let run_all = cx.unrun.run_all();
         self.lax.borrow_mut().clear();
         if d.predicated {
@@ -1486,7 +1501,8 @@ impl SeamCompute {
                 if thread_dims || start != [0, 0, 0] || args_unproven {
                     let lax = run_all.then_some(&self.lax);
                     let g = Guest { arena: cx.io.arena, stale: &self.stale, unrun: cx.unrun.book(), blanket: true, log: None, sub: cx.io.arena.submission(at.queue, at.submit), lax };
-                    let words = [g.word(r.base)?, g.word(r.base + 4)?, g.word(r.base + 8)?];
+                    let word = |a: u64| g.word(a).map_err(|e| if e.verdict == refusal::DESC_GPU_WRITTEN_LOAD { Why { addr: e.addr, ..Why::new(refusal::INDIRECT_ARGS_GPU_WRITTEN) } } else { e });
+                    let words = [word(r.base)?, word(r.base + 4)?, word(r.base + 8)?];
                     if thread_dims || start != [0, 0, 0] {
                         words
                     } else {
@@ -1952,13 +1968,14 @@ impl SeamCompute {
             Some(cx.io.arena.device_runs().ok_or(Why::at(super::resolve::refusal::NO_RING, jobs[0].first_addr()))?)
         };
         let cb = cx.io.rec.cmd();
-        let (ring, ring_at) = self.gpu.upload(cb, &block).map_err(Why::new)?;
+        let (ring, ring_at) = if jobs.is_empty() { self.gpu.upload(cb, &block) } else { self.gpu.upload_resolved(cb, &block) }.map_err(Why::new)?;
         for j in &mut jobs {
             j.block = (ring, ring_at);
         }
         if let Some(runs) = &runs {
             let uses = cx.unrun.is_replay();
-            self.gpu.resolve(cb, &jobs, at.seq as u32, at.queue, cx.ring, runs, uses).map_err(Why::new)?;
+            let stamp = super::resolve::Stamp { recording: cx.io.rec.recording(), start: epoch0, now: cx.io.rec.write_epoch() };
+            self.gpu.resolve(cb, &jobs, stamp, at.seq as u32, at.queue, cx.ring, runs, uses).map_err(Why::new)?;
             // Memory no range names was read by address: a later write waits for it.
             cx.io.rec.read_unbounded();
             if uses {
@@ -2221,9 +2238,17 @@ pub struct VkGpu {
     table_in: Option<(vk::CommandBuffer, u64)>,
     /// The descriptor resolver of the dispatches' GPU-written descriptor words.
     resolver: super::resolve::Resolver,
+    /// The host-visible ring of the blocks the resolver completes (made at the first use), its mapping and fill.
+    host_ring: Option<(vk::Buffer, vk::DeviceMemory, HostMap)>,
+    host_at: u64,
     /// The zero page of the programs that read their buffers by address (made at the first use, zeroed in the stream).
     zero: Option<(vk::Buffer, vk::DeviceMemory, u64)>,
 }
+
+/// A pointer to a mapping the lane owns (written by the one thread that records).
+struct HostMap(*mut u8);
+// SAFETY: the mapping belongs to the lane's ring; only the recording thread writes through it.
+unsafe impl Send for HostMap {}
 
 /// Bytes of the zero page: covers the widest access (16 bytes) and then some.
 const ZERO_PAGE_BYTES: u64 = 4096;
@@ -2231,7 +2256,7 @@ const ZERO_PAGE_BYTES: u64 = 4096;
 impl VkGpu {
     pub fn new() -> VkGpu {
         let c = crate::gpu::vk::ctx();
-        VkGpu { shaders: ash::ext::shader_object::Device::new(&c.instance, &c.device), ring: None, at: 0, #[cfg(feature = "loop-watchdog")] watchdog: None, table_in: None, resolver: super::resolve::Resolver::new(), zero: None }
+        VkGpu { shaders: ash::ext::shader_object::Device::new(&c.instance, &c.device), ring: None, at: 0, #[cfg(feature = "loop-watchdog")] watchdog: None, table_in: None, resolver: super::resolve::Resolver::new(), host_ring: None, host_at: 0, zero: None }
     }
 
     fn ring(&mut self) -> Result<vk::Buffer, &'static str> {
@@ -2257,9 +2282,9 @@ impl Default for VkGpu {
 impl Drop for VkGpu {
     fn drop(&mut self) {
         #[cfg(feature = "loop-watchdog")]
-        let held = [self.ring.take(), self.watchdog.take(), self.zero.take().map(|(b, m, _)| (b, m))];
+        let held = [self.ring.take(), self.watchdog.take(), self.host_ring.take().map(|(b, m, _)| (b, m)), self.zero.take().map(|(b, m, _)| (b, m))];
         #[cfg(not(feature = "loop-watchdog"))]
-        let held = [self.ring.take(), self.zero.take().map(|(b, m, _)| (b, m))];
+        let held = [self.ring.take(), self.host_ring.take().map(|(b, m, _)| (b, m)), self.zero.take().map(|(b, m, _)| (b, m))];
         for (b, m) in held.into_iter().flatten() {
             let c = crate::gpu::vk::ctx();
             unsafe {
@@ -2380,15 +2405,36 @@ impl CsGpu for VkGpu {
 
     fn reset(&mut self) {
         self.at = 0;
+        self.host_at = 0;
         self.resolver.reset();
     }
 
-    fn resolve(&mut self, cb: vk::CommandBuffer, jobs: &[Job], seq: u32, queue: u32, ring: u64, runs: &DeviceRuns, uses: bool) -> Result<(), &'static str> {
-        if !jobs.is_empty() {
+    fn resolve(&mut self, cb: vk::CommandBuffer, jobs: &[Job], stamp: super::resolve::Stamp, seq: u32, queue: u32, ring: u64, runs: &DeviceRuns, uses: bool) -> Result<bool, &'static str> {
+        let recorded = self.resolver.record(cb, jobs, stamp, seq, queue, ring, runs, uses)?;
+        if recorded {
             // The pipeline bound here has no set 0: the next bindless dispatch binds the table again.
             self.table_in = None;
         }
-        self.resolver.record(cb, jobs, seq, queue, ring, runs, uses)
+        Ok(recorded)
+    }
+
+    fn upload_resolved(&mut self, _cb: vk::CommandBuffer, words: &[u32]) -> Result<(vk::Buffer, u64), &'static str> {
+        let c = crate::gpu::vk::ctx();
+        if self.host_ring.is_none() {
+            // Addressable (the kernel writes the block through its address), uniform and storage like the device ring.
+            let (b, m, p) = c.host_buffer(SGPR_RING_BYTES, vk::BufferUsageFlags::UNIFORM_BUFFER | vk::BufferUsageFlags::STORAGE_BUFFER).map_err(|_| refusal::SGPR_RING_FULL)?;
+            self.host_ring = Some((b, m, HostMap(p)));
+        }
+        let (buffer, _, map) = self.host_ring.as_ref().expect("made above");
+        let bytes = words.len() as u64 * 4;
+        let at = self.host_at.next_multiple_of(SGPR_ALIGN);
+        if at + bytes > SGPR_RING_BYTES {
+            return Err(refusal::SGPR_RING_FULL);
+        }
+        // SAFETY: `[at, at + bytes)` is inside the mapping (checked above) and no earlier block of the frame overlaps it.
+        unsafe { std::ptr::copy_nonoverlapping(words.as_ptr().cast::<u8>(), map.0.add(at as usize), bytes as usize) };
+        self.host_at = at + bytes;
+        Ok((*buffer, at))
     }
 
     fn address_of(&mut self, buffer: vk::Buffer) -> Result<u64, &'static str> {

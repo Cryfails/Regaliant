@@ -153,6 +153,8 @@ pub struct VkRecorder {
     ring_reset: bool,
     /// A command read memory no range names (a GPU-resolved read): the next write (a buffer's or an image's) waits for it.
     unbounded_read: bool,
+    /// The writes to buffers this recorder was asked to order (`Recorder::write_epoch`).
+    epoch: u64,
 }
 
 // SAFETY: the mapped pointer is the recorder's own staging memory; the walk is the only user.
@@ -188,7 +190,7 @@ impl VkRecorder {
                     return Err(format!("recorder ring: {e}"));
                 }
             };
-            Ok(VkRecorder { pool, cmd, fence, open: false, submitted: false, hazards: Hazards::default(), images: HashMap::new(), runs, written, dirty: RangeSet::default(), staging: None, submits: 0, ring, ring_reset: true, unbounded_read: false })
+            Ok(VkRecorder { pool, cmd, fence, open: false, submitted: false, hazards: Hazards::default(), images: HashMap::new(), runs, written, dirty: RangeSet::default(), staging: None, submits: 0, ring, ring_reset: true, unbounded_read: false, epoch: 0 })
         }
     }
 
@@ -411,8 +413,15 @@ impl Recorder for VkRecorder {
         self.submits
     }
 
+    fn write_epoch(&self) -> u64 {
+        self.epoch
+    }
+
     fn buffer_use(&mut self, b: BufRef, u: Use) {
         self.begin();
+        if writes(u) {
+            self.epoch += 1;
+        }
         if self.unbounded_read && writes(u) {
             // Something recorded earlier read memory by an address a resolver kernel found: this write waits for all of it.
             self.unbounded_read = false;

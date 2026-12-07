@@ -348,6 +348,12 @@ pub trait Recorder {
     fn recording(&self) -> u64 {
         0
     }
+    /// A number that grows with each write to a buffer the recorder was asked to order (every `buffer_use` that writes, so every
+    /// CP write, fill and copy and every command that writes a buffer): equal at two points of the stream when nothing recorded
+    /// between them wrote memory. Resolves of descriptor words are batched across commands only while it holds still.
+    fn write_epoch(&self) -> u64 {
+        0
+    }
     /// Declares the next command's use of a range: a barrier is recorded if an earlier command wrote it (or now
     /// writes what an earlier one read). Not inside a rendering instance.
     fn buffer_use(&mut self, b: BufRef, u: Use);

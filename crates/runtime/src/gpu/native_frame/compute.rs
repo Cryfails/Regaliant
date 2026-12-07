@@ -1184,7 +1184,7 @@ pub struct SeamCompute {
 
 /// A refusal name as the `&'static str` the taint book names it by (the names are a small fixed set: interned once each).
 fn intern_name(name: &str) -> &'static str {
-    crate::gpu::native_pass::direct::store::shared::intern(name)
+    super::savedstore::intern(name)
 }
 
 /// Program words are read in these sizes, the smallest first: a program ends at its own s_endpgm.

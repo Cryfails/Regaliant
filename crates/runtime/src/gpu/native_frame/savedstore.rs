@@ -95,6 +95,11 @@ fn kind_of(c: BindingClass) -> Option<BindKind> {
     }
 }
 
+/// A refusal or form name kept for the process (the store's own interner: a name seen again is the same `&'static str`).
+pub(super) fn intern(name: &str) -> &'static str {
+    crate::gpu::native_pass::direct::store::shared::intern(name)
+}
+
 fn program_of(e: GraphicsEntry) -> Result<GraphicsProgram, &'static str> {
     let o = e.objects;
     let bindings = [(GfxStage::Vertex, &e.vertex), (GfxStage::Pixel, &e.pixel)]

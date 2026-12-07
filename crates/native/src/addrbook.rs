@@ -36,6 +36,8 @@ pub enum Name {
     Buffer { bytes: u64, at: &'static std::panic::Location<'static> },
     /// Host memory imported as a buffer (its address and bytes).
     Import { ptr: u64, bytes: u64 },
+    /// A block of system memory pages are copied into, or its buffer (its id and bytes).
+    PageBlock { id: u32, bytes: u64 },
 }
 
 impl std::fmt::Display for Name {
@@ -52,6 +54,7 @@ impl std::fmt::Display for Name {
             Name::Slab { n, mt } => write!(f, "image slab {n} (memory type {mt})"),
             Name::Buffer { bytes, at } => write!(f, "a buffer of {bytes} bytes made at {}:{}", at.file(), at.line()),
             Name::Import { ptr, bytes } => write!(f, "an import of host memory {ptr:#x}+{bytes:#x}"),
+            Name::PageBlock { id, bytes } => write!(f, "pages' block {id} in system memory ({bytes} bytes)"),
         }
     }
 }

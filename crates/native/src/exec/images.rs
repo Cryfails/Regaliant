@@ -226,6 +226,268 @@ impl SlabHelper {
     }
 }
 
+/// A block of system memory pages are copied into (`PageArena`). A page is an image's levels: a
+/// texture's few MiB, a 2560x1440 target of 8 bytes a texel 28 MiB. A larger page is made in a
+/// buffer of its own.
+const PAGE_BLOCK: u64 = 64 << 20;
+/// The blocks held at most: the registry keeps 512 MiB of pages at most, dropping the longest
+/// held past it, and a block more covers the gaps between ranges. Past it a page that finds no
+/// room is made in a buffer of its own (the registry's dropping then gives ranges back).
+const PAGE_BLOCKS_MAX: usize = 9;
+
+fn page_usage() -> vk::BufferUsageFlags {
+    vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST
+}
+
+/// `DS_NATIVE_PAGE_ARENA=0`: every page in a buffer of its own, made on the executor's thread.
+fn page_arena_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_NATIVE_PAGE_ARENA").ok().as_deref() != Some("0"))
+}
+
+/// A block of the pages' arena: its id, buffer and memory, its free ranges by offset (adjacent
+/// ones joined) and the bytes given out.
+struct PageBlock {
+    id: u32,
+    buffer: vk::Buffer,
+    memory: vk::DeviceMemory,
+    free: std::collections::BTreeMap<u64, u64>,
+    used: u64,
+}
+
+enum PageJob {
+    Make,
+    Free(vk::Buffer, vk::DeviceMemory),
+}
+
+/// The pages' helper thread: blocks made (a buffer bound to its memory) and freed off the
+/// executor's thread, those made and not yet taken, and the blocks it could not make.
+struct PageHelper {
+    tx: std::sync::mpsc::Sender<PageJob>,
+    ready: std::sync::Arc<std::sync::Mutex<Vec<(vk::Buffer, vk::DeviceMemory)>>>,
+    failed: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl PageHelper {
+    fn start(d: ash::Device, families: Vec<u32>, mt: u32) -> PageHelper {
+        let (tx, rx) = std::sync::mpsc::channel::<PageJob>();
+        let ready: std::sync::Arc<std::sync::Mutex<Vec<(vk::Buffer, vk::DeviceMemory)>>> = Default::default();
+        let failed: std::sync::Arc<std::sync::atomic::AtomicU64> = Default::default();
+        let (r, fl) = (ready.clone(), failed.clone());
+        let thread = std::thread::Builder::new()
+            .name("native-page-blocks".into())
+            .spawn(move || {
+                for job in rx {
+                    match job {
+                        PageJob::Make => {
+                            let ci = vk::BufferCreateInfo::default().size(PAGE_BLOCK).usage(page_usage());
+                            let ci = if families.len() > 1 { ci.sharing_mode(vk::SharingMode::CONCURRENT).queue_family_indices(&families) } else { ci };
+                            let made = unsafe {
+                                d.create_buffer(&ci, None).ok().and_then(|b| {
+                                    let req = d.get_buffer_memory_requirements(b);
+                                    match d.allocate_memory(&vk::MemoryAllocateInfo::default().allocation_size(req.size).memory_type_index(mt), None) {
+                                        Ok(m) if d.bind_buffer_memory(b, m, 0).is_ok() => Some((b, m)),
+                                        Ok(m) => {
+                                            d.destroy_buffer(b, None);
+                                            d.free_memory(m, None);
+                                            None
+                                        }
+                                        Err(_) => {
+                                            d.destroy_buffer(b, None);
+                                            None
+                                        }
+                                    }
+                                })
+                            };
+                            match made {
+                                Some(x) => r.lock().unwrap_or_else(|e| e.into_inner()).push(x),
+                                None => {
+                                    fl.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                }
+                            }
+                        }
+                        PageJob::Free(b, m) => unsafe {
+                            d.destroy_buffer(b, None);
+                            d.free_memory(m, None);
+                        },
+                    }
+                }
+            })
+            .ok();
+        PageHelper { tx, ready, failed, thread }
+    }
+}
+
+/// Pages' system memory (`Exec::page_out`): blocks of `PAGE_BLOCK` bytes made on a thread of
+/// their own, each page a range of one (the fullest block with room first, its smallest fitting
+/// range), given back once the GPU has passed the page's last copy; a block left empty is freed
+/// while another empty one stays. A page in a buffer of its own took the executor's thread about
+/// 1 ms a MiB, the driver making system memory: a flip at the first arrival in an area, giving
+/// back the images unused there, spent 220-645 ms on it in every walk (NATIVE-FINDINGS
+/// 2026-12-07). A page that finds no room waits, its image kept a round more, while the helper
+/// makes the blocks asked for.
+#[derive(Default)]
+pub struct PageArena {
+    blocks: Vec<PageBlock>,
+    helper: Option<PageHelper>,
+    /// The blocks' memory type, once looked for (None in it: none found, every page then in a
+    /// buffer of its own).
+    mt: Option<Option<u32>>,
+    next_id: u32,
+    /// The blocks asked of the helper and not yet come, the helper's failures counted, and the
+    /// bytes of the pages that found no room at flip `short.0`.
+    asked: u32,
+    failed_seen: u64,
+    short: (u64, u64),
+    /// Ranges given back since the last submission (block, offset, bytes), and those submitted
+    /// with the timeline value after which the GPU is done with them.
+    pending: Vec<(u32, u64, u64)>,
+    queue: std::collections::VecDeque<(u64, (u32, u64, u64))>,
+    /// The blocks' bytes, the bytes given out, and the blocks made and freed so far.
+    pub bytes: u64,
+    pub used: u64,
+    pub made: u64,
+    pub freed: u64,
+    /// Page-outs that waited for a block, and those made in a buffer of their own (the arena
+    /// off, a page larger than a block, or the blocks at their most).
+    pub waited: u64,
+    pub own: u64,
+}
+
+impl PageArena {
+    /// The blocks the helper made, taken in.
+    fn take_ready(&mut self) {
+        let Some(h) = self.helper.as_ref() else { return };
+        let f = h.failed.load(std::sync::atomic::Ordering::Relaxed);
+        self.asked = self.asked.saturating_sub((f - self.failed_seen) as u32);
+        self.failed_seen = f;
+        let got = std::mem::take(&mut *h.ready.lock().unwrap_or_else(|e| e.into_inner()));
+        for (buffer, memory) in got {
+            let id = self.next_id;
+            self.next_id += 1;
+            crate::addrbook::name_of(buffer, || crate::addrbook::Name::PageBlock { id, bytes: PAGE_BLOCK });
+            crate::addrbook::name_of(memory, || crate::addrbook::Name::PageBlock { id, bytes: PAGE_BLOCK });
+            self.blocks.push(PageBlock { id, buffer, memory, free: std::collections::BTreeMap::from([(0, PAGE_BLOCK)]), used: 0 });
+            self.bytes += PAGE_BLOCK;
+            self.made += 1;
+            self.asked = self.asked.saturating_sub(1);
+        }
+    }
+
+    /// A range of `need` bytes for a page at flip `flip`: Ok(Some((block, offset, its buffer))),
+    /// Ok(None) for a buffer of its own, Err when it waits for a block asked for.
+    fn take(&mut self, gpu: &crate::gpu::Gpu, need: u64, flip: u64) -> Result<Option<(u32, u64, vk::Buffer)>, String> {
+        if !page_arena_on() || need > PAGE_BLOCK {
+            return Ok(None);
+        }
+        let Some(mt) = *self.mt.get_or_insert_with(|| gpu.system_copy_type(page_usage())) else { return Ok(None) };
+        if self.helper.is_none() {
+            self.helper = Some(PageHelper::start(gpu.device.clone(), gpu.share_families.clone(), mt));
+        }
+        self.take_ready();
+        let mut best: Option<(usize, (u64, u64, u64), (std::cmp::Reverse<u64>, u64))> = None;
+        for (i, b) in self.blocks.iter().enumerate() {
+            if PAGE_BLOCK - b.used < need {
+                continue;
+            }
+            if let Some(f) = fit(&b.free, need, 256) {
+                let key = (std::cmp::Reverse(b.used), f.1);
+                if best.is_none_or(|x| key < x.2) {
+                    best = Some((i, f, key));
+                }
+            }
+        }
+        if let Some((i, f, _)) = best {
+            let b = &mut self.blocks[i];
+            take_range(&mut b.free, f, need);
+            b.used += need;
+            self.used += need;
+            return Ok(Some((b.id, f.2, b.buffer)));
+        }
+        if self.blocks.len() >= PAGE_BLOCKS_MAX {
+            return Ok(None);
+        }
+        // (The blocks this flip's pages without room want, those still coming counted.)
+        if self.short.0 != flip {
+            self.short = (flip, 0);
+        }
+        self.short.1 += need;
+        let want = self.short.1.div_ceil(PAGE_BLOCK).min((PAGE_BLOCKS_MAX - self.blocks.len()) as u64) as u32;
+        let Some(h) = self.helper.as_ref() else { return Ok(None) };
+        while self.asked < want {
+            if h.tx.send(PageJob::Make).is_err() {
+                break;
+            }
+            self.asked += 1;
+        }
+        if self.asked == 0 {
+            return Ok(None);
+        }
+        self.waited += 1;
+        Err("waiting for a block of system memory".into())
+    }
+
+    /// A page's range back once the GPU has passed the work recorded so far.
+    fn release(&mut self, r: (u32, u64, u64)) {
+        self.pending.push(r);
+    }
+
+    /// The ranges given back since the last submission, submitted with timeline value `v`.
+    pub fn submitted(&mut self, v: u64) {
+        for r in self.pending.drain(..) {
+            self.queue.push_back((v, r));
+        }
+    }
+
+    /// The ranges whose submission the GPU has passed (`done`) back in their blocks: a block
+    /// left empty freed by the helper while another empty one stays.
+    pub fn passed(&mut self, done: u64) {
+        while self.queue.front().is_some_and(|q| q.0 <= done) {
+            let (_, (id, off, size)) = self.queue.pop_front().unwrap();
+            let Some(i) = self.blocks.iter().position(|b| b.id == id) else { continue };
+            let b = &mut self.blocks[i];
+            b.used = b.used.saturating_sub(size);
+            self.used = self.used.saturating_sub(size);
+            join_range(&mut b.free, off, size);
+            if b.used == 0 && self.blocks.iter().enumerate().any(|(j, x)| j != i && x.used == 0) {
+                if let Some(h) = self.helper.as_ref() {
+                    let b = self.blocks.swap_remove(i);
+                    let _ = h.tx.send(PageJob::Free(b.buffer, b.memory));
+                    self.bytes -= PAGE_BLOCK;
+                    self.freed += 1;
+                }
+            }
+        }
+    }
+
+    /// Everything freed (the GPU idle): the helper stopped, the blocks and the ranges to give
+    /// back dropped.
+    fn free(&mut self, d: &ash::Device) {
+        if let Some(h) = self.helper.take() {
+            drop(h.tx);
+            if let Some(t) = h.thread {
+                let _ = t.join();
+            }
+            for (b, m) in h.ready.lock().unwrap_or_else(|e| e.into_inner()).drain(..) {
+                unsafe {
+                    d.destroy_buffer(b, None);
+                    d.free_memory(m, None);
+                }
+            }
+        }
+        for b in self.blocks.drain(..) {
+            unsafe {
+                d.destroy_buffer(b.buffer, None);
+                d.free_memory(b.memory, None);
+            }
+        }
+        self.pending.clear();
+        self.queue.clear();
+        (self.bytes, self.used, self.asked, self.failed_seen, self.short) = (0, 0, 0, 0, (0, 0));
+    }
+}
+
 /// What a sparse texture's image is made with (`SparseAhead`'s jobs).
 #[derive(Clone, Copy)]
 struct SparseCreate {
@@ -355,6 +617,8 @@ pub struct ImageArena {
     pub retired: u64,
     pub retired_bytes: u64,
     pub bytes: u64,
+    /// Pages' system memory (`PageArena`).
+    pub pages: PageArena,
 }
 
 impl ImageArena {
@@ -412,6 +676,7 @@ impl ImageArena {
         if let Some(a) = self.sparse_ahead.take() {
             a.free(d);
         }
+        self.pages.free(d);
         if let Some(h) = self.helper.take() {
             drop(h.tx);
             if let Some(t) = h.thread {
@@ -515,12 +780,15 @@ fn is_depth(f: vk::Format) -> bool {
 }
 
 /// An image's content in system memory (`Exec::page_out`): the buffer, its memory, its bytes and
-/// the regions of its levels.
+/// the regions of its levels (their offsets in the buffer), and its range of a block of the
+/// pages' arena (block, offset, bytes; the buffer then the block's, the memory null) or None
+/// (a buffer of its own).
 pub struct Paged {
     pub buffer: vk::Buffer,
     pub memory: vk::DeviceMemory,
     pub bytes: u64,
     pub regions: Vec<vk::BufferImageCopy>,
+    range: Option<(u32, u64, u64)>,
 }
 
 /// Block-compressed formats: (block width, height, bytes).
@@ -1232,13 +1500,26 @@ impl Exec {
             regions.push(Self::level_region(img, level, 0, layers, at));
             at += Self::level_bytes(img, level, layers, texel).next_multiple_of(16);
         }
-        let b = self.gpu.buffer_system(at)?;
-        let paged = Paged { buffer: b.buffer, memory: b.memory, bytes: at, regions };
+        // (A range of the pages' arena, its offset in the regions, or a buffer of its own; Err
+        // while the arena's blocks asked for are being made.)
+        let paged = match self.images.pages.take(&self.gpu, at, self.flip_now)? {
+            Some((id, off, buffer)) => {
+                for r in &mut regions {
+                    r.buffer_offset += off;
+                }
+                Paged { buffer, memory: vk::DeviceMemory::null(), bytes: at, regions, range: Some((id, off, at)) }
+            }
+            None => {
+                let b = self.gpu.buffer_system(at)?;
+                self.images.pages.own += 1;
+                Paged { buffer: b.buffer, memory: b.memory, bytes: at, regions, range: None }
+            }
+        };
         self.need_full();
         let cb = match self.cb() {
             Ok(cb) => cb,
             Err(e) => {
-                self.retire_mem_pending.push((paged.memory, paged.buffer));
+                self.free_page(paged);
                 return Err(e);
             }
         };
@@ -1253,15 +1534,24 @@ impl Exec {
     /// far, its buffer freed once the GPU has passed it.
     pub fn page_in(&mut self, img: &NImage, p: Paged) -> Result<(), String> {
         if let Err(e) = self.make_resident(img) {
-            self.retire_mem_pending.push((p.memory, p.buffer));
+            self.free_page(p);
             return Err(e);
         }
         self.need_full();
         let r = self.cb().map(|cb| unsafe { self.rc.cmd_copy_buffer_to_image(cb, p.buffer, img.image, vk::ImageLayout::GENERAL, &p.regions) });
         self.need_full();
-        self.retire_mem_pending.push((p.memory, p.buffer));
+        self.free_page(p);
         self.stats.paged_in += 1;
         r
+    }
+
+    /// A page's memory given back once the GPU has passed the work recorded so far: its range
+    /// to its block of the pages' arena, or its buffer of its own freed.
+    fn free_page(&mut self, p: Paged) {
+        match p.range {
+            Some(r) => self.images.pages.release(r),
+            None => self.retire_mem_pending.push((p.memory, p.buffer)),
+        }
     }
 
     /// Part of a page copied into `img` by `regions` (in `img`'s terms) after the work recorded so
@@ -1280,7 +1570,7 @@ impl Exec {
     /// A page no longer needed (its image given up for good): freed once the GPU has passed the
     /// work recorded so far.
     pub fn drop_page(&mut self, p: Paged) {
-        self.retire_mem_pending.push((p.memory, p.buffer));
+        self.free_page(p);
     }
 
     /// Level 0 of `src` into level 0 of `dst` (the same size), `layers`

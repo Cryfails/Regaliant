@@ -4851,6 +4851,9 @@ static EXEC_IMG_CENSUS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 /// on the executor's thread, freed empty; and the images made with fewer levels than their T#s
 /// name, the uploads and stores past their chain left out (`images::chain_levels`).
 static EXEC_SLABS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+/// The pages' arena (`exec::images::PageArena`): its blocks' bytes, the bytes given out, the
+/// page-outs that waited for a block and those made in a buffer of their own.
+static EXEC_PAGES: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 /// The image slabs' free bytes (made and not given out): room for the next images, which take
 /// them first, so the room's check (`room_vram_pct`) does not count them as used. Counted, the
 /// holes textures given back left kept a walk past 75% of the budget, and textures kept going
@@ -5404,7 +5407,7 @@ fn memory_line_own(phys: u64, commit: u64) -> String {
     let (bl, bn, bm, bmn) = ::native::gpu::buffer_census();
     let ic = |i: usize| EXEC_IMG_CENSUS[i].load(Ordering::Relaxed);
     format!(
-        "{phys} MiB of memory and {commit} MiB of commit available; this process {private} MiB committed, {resident} MiB resident ({} page faults a second{}); video memory (the process) {vram}; the executor's images {} MiB (and {} MiB over main's memory; its image blocks and slabs {} MiB (the slabs' {} MiB given out, {} MiB free; slabs made ahead {} ({} held now, {} freed unused), on its thread {}, freed empty {}), {} images in memory of their own, {} made with fewer levels than their T#s name (their extent's chain; {} uploads past it left out), its imports of main's memory {} ({} MiB)), its mirror's pages {} MiB (in {} MiB of blocks; the written-bit map's {}; by owner: {}; bound so far by the records' V#s {} MiB, their global pointers with an extent {} MiB, without one {} MiB; records whose V#s claimed short of their range {}), its buffers {} MiB in video memory ({}) and {} MiB mapped ({}; the largest, MiB: {}), snapshots held {} MiB, queued uploads {} MiB",
+        "{phys} MiB of memory and {commit} MiB of commit available; this process {private} MiB committed, {resident} MiB resident ({} page faults a second{}); video memory (the process) {vram}; the executor's images {} MiB (and {} MiB over main's memory; its image blocks and slabs {} MiB (the slabs' {} MiB given out, {} MiB free; slabs made ahead {} ({} held now, {} freed unused), on its thread {}, freed empty {}), {} images in memory of their own, {} made with fewer levels than their T#s name (their extent's chain; {} uploads past it left out), its imports of main's memory {} ({} MiB)), its mirror's pages {} MiB (in {} MiB of blocks; the written-bit map's {}; by owner: {}; bound so far by the records' V#s {} MiB, their global pointers with an extent {} MiB, without one {} MiB; records whose V#s claimed short of their range {}), its buffers {} MiB in video memory ({}) and {} MiB mapped ({}; the largest, MiB: {}), snapshots held {} MiB, queued uploads {} MiB; pages' blocks in system memory {} MiB ({} MiB given out; page-outs that waited for a block {}, made in a buffer of their own {})",
         fault_rate(),
         ws_cap_note(),
         EXEC_IMAGE_BYTES.load(Ordering::Relaxed) >> 20,
@@ -5451,7 +5454,11 @@ fn memory_line_own(phys: u64, commit: u64) -> String {
         bmn,
         ::native::gpu::buffer_largest(8),
         snaps >> 20,
-        QUEUED_BYTES.load(Ordering::Relaxed) >> 20
+        QUEUED_BYTES.load(Ordering::Relaxed) >> 20,
+        EXEC_PAGES[0].load(Ordering::Relaxed) >> 20,
+        EXEC_PAGES[1].load(Ordering::Relaxed) >> 20,
+        EXEC_PAGES[2].load(Ordering::Relaxed),
+        EXEC_PAGES[3].load(Ordering::Relaxed)
     )
 }
 
@@ -14992,6 +14999,10 @@ impl Run {
                     EXEC_SLAB_FREE.store(self.ex.images.slab_bytes.saturating_sub(slab_used), Ordering::Relaxed);
                     for (i, v) in [slab_used, sc[0], sc[1], sc[2], self.ex.stats.levels_clamped, self.ex.stats.past_chain, self.ex.images.ahead_now(), self.ex.images.ahead_freed].into_iter().enumerate() {
                         EXEC_SLABS[i].store(v, Ordering::Relaxed);
+                    }
+                    let pa = &self.ex.images.pages;
+                    for (i, v) in [pa.bytes, pa.used, pa.waited, pa.own].into_iter().enumerate() {
+                        EXEC_PAGES[i].store(v, Ordering::Relaxed);
                     }
                     EXEC_MIRROR_BYTES.store(self.ex.mirror.pages * self.ex.mirror.page, Ordering::Relaxed);
                     // (Video memory's peak named as it rises, 128 MiB at a time: what holds it then.)

@@ -2297,6 +2297,7 @@ impl Exec {
         for m in self.retire_mem_pending.drain(..) {
             self.retire_mem_queue.push_back((self.value, m));
         }
+        self.images.pages.submitted(self.value);
         self.st_marks.submitted(self.st_head, self.value);
         self.ring_marks.submitted(self.ring_head, self.value);
         self.guard_submitted(self.value);
@@ -2346,6 +2347,7 @@ impl Exec {
         for m in self.retire_mem_pending.drain(..) {
             self.retire_mem_queue.push_back((jv, m));
         }
+        self.images.pages.submitted(jv);
         self.stats.joins += 1;
         Ok(())
     }
@@ -2472,6 +2474,7 @@ impl Exec {
                 self.gpu.device.free_memory(m, None);
             }
         }
+        self.images.pages.passed(rdone);
         while self.retire_queue.front().is_some_and(|r| r.0 <= rdone) {
             let (_, img, views) = self.retire_queue.pop_front().unwrap();
             unsafe {
@@ -3607,6 +3610,7 @@ impl Exec {
             for m in self.retire_mem_pending.drain(..) {
                 self.retire_mem_queue.push_back((self.value, m));
             }
+            self.images.pages.submitted(self.value);
         }
         self.st_marks.submitted(self.st_head, self.value);
         self.ring_marks.submitted(self.ring_head, self.value);

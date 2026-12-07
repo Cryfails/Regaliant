@@ -1603,6 +1603,23 @@ impl Gpu {
         Ok(b)
     }
 
+    /// The memory type of a copy buffer in system memory (host-visible, never device-local, as
+    /// `buffer_system`'s): the blocks pages are copied into, made on a thread of their own
+    /// (`exec::images::PageArena`). Found with a probe buffer: a buffer's memory types depend on
+    /// its usage and flags alone.
+    pub fn system_copy_type(&self, usage: vk::BufferUsageFlags) -> Option<u32> {
+        let ci = vk::BufferCreateInfo::default().size(1 << 16).usage(usage);
+        let ci = if self.share_families.len() > 1 { ci.sharing_mode(vk::SharingMode::CONCURRENT).queue_family_indices(&self.share_families) } else { ci };
+        let b = unsafe { self.device.create_buffer(&ci, None) }.ok()?;
+        let req = unsafe { self.device.get_buffer_memory_requirements(b) };
+        unsafe { self.device.destroy_buffer(b, None) };
+        let hv = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
+        (0..self.mem.memory_type_count).find(|&i| {
+            let f = self.mem.memory_types[i as usize].property_flags;
+            req.memory_type_bits & (1 << i) != 0 && f.contains(hv) && !f.intersects(vk::MemoryPropertyFlags::DEVICE_LOCAL)
+        })
+    }
+
     #[track_caller]
     fn buffer_in(&self, size: u64, want: vk::MemoryPropertyFlags, map: bool, extra: vk::BufferUsageFlags) -> Result<Buffer, String> {
         self.buffer_avoiding(size, want, vk::MemoryPropertyFlags::empty(), map, extra)

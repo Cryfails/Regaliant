@@ -972,6 +972,18 @@ impl ComputeIndex {
     }
 }
 
+impl ComputeIndex {
+    /// The stored program of `id` (by `specs` when the dispatch's own resource specs are given and the id is ambiguous), its
+    /// slots and its id: what the lax store answers a dispatch the strict store has no program for.
+    pub(crate) fn lax_lookup(&self, id: &ComputeId, specs: Option<&DispatchSpecs>) -> Result<(CsProgram, ComputeSlots, u64), &'static str> {
+        let facts = match specs {
+            Some(s) => self.facts_for(id, s)?,
+            None => self.facts(id)?,
+        };
+        Ok((self.program_of(facts)?, self.slots_of(facts)?, facts.program_id))
+    }
+}
+
 impl ComputeStore for ComputeIndex {
     fn compute(&self, id: &ComputeId) -> Result<CsProgram, &'static str> {
         self.program_of(self.facts(id)?)

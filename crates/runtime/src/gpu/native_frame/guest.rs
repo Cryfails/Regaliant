@@ -4,7 +4,7 @@
 
 use super::compute::{GuestRange, Verdict, refusal};
 use super::issue::arena::RangeSet;
-use super::issue::seam::{Arena, BufRef, Recorder, Unrun};
+use super::issue::seam::{Arena, BufRef, Recorder, Unrun, hole};
 use rdna::analysis::{Prov, Ptr};
 
 /// Why a dispatch is skipped: the verdict's name, the hole's name, and the address the hole is about.
@@ -59,6 +59,10 @@ pub(super) struct Guest<'a> {
     /// stands and noted here (address, the name it would have been refused by) instead of being refused. A word a
     /// recorded dispatch wrote that the CPU view has not been given is still not read (`desc_block_gpu_written`).
     pub(super) lax: Option<&'a std::cell::RefCell<Vec<(u64, &'static str)>>>,
+    /// `--run-all`, only with `lax` (after the asks to read device results back are used up): a word in a range device
+    /// work wrote reads as the CPU view holds it (the saved bytes), noted in `lax` as `desc_block_gpu_written`
+    /// (stand-in `desc_words_saved_bytes`).
+    pub(super) saved: bool,
 }
 
 /// The save hole kind whose pages the save holds versions of (`cpuv-<i>.bin`).
@@ -141,7 +145,10 @@ impl Guest<'_> {
         let r = GuestRange { base: addr, len: 4 };
         if self.log.is_none() {
             if self.stale.overlaps(addr, addr + 4) {
-                return Err(Why::at(refusal::DESC_BLOCK_GPU_WRITTEN, addr));
+                match self.lax {
+                    Some(l) if self.saved => l.borrow_mut().push((addr, refusal::DESC_BLOCK_GPU_WRITTEN)),
+                    _ => return Err(Why::at(refusal::DESC_BLOCK_GPU_WRITTEN, addr)),
+                }
             }
             // A word a skipped command may have written is not the save's.
             if self.unrun.is_some_and(|u| if self.blanket { u.covers(r) } else { u.covers_known(r) }) {
@@ -170,7 +177,27 @@ impl Guest<'_> {
             }
         }
         let mut b = [0u8; 4];
-        self.arena.read(r, &mut b).map_err(|n| Why::at(n, addr))?;
+        match self.lax {
+            // `--run-all` (stand-ins): a word device work wrote reads as the CPU view holds it; a word in no saved block
+            // (an arena gap: the save holds no byte there) reads as zero. Each is noted by the hole's name.
+            Some(l) => {
+                if self.saved && self.stale.overlaps(addr, addr + 4) {
+                    // (noted above)
+                } else if self.saved && self.arena.gpu_written(r) {
+                    l.borrow_mut().push((addr, refusal::DESC_BLOCK_GPU_WRITTEN));
+                }
+                let read = if self.saved { self.arena.read_stand_in(r, &mut b) } else { self.arena.read(r, &mut b) };
+                match read {
+                    Ok(()) => {}
+                    Err(hole::ARENA_GAP) => {
+                        l.borrow_mut().push((addr, hole::ARENA_GAP));
+                        b = [0u8; 4];
+                    }
+                    Err(n) => return Err(Why::at(n, addr)),
+                }
+            }
+            None => self.arena.read(r, &mut b).map_err(|n| Why::at(n, addr))?,
+        }
         self.note_read(addr);
         Ok(u32::from_le_bytes(b))
     }

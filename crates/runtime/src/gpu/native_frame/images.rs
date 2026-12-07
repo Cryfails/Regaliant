@@ -33,6 +33,7 @@
 
 mod envelope;
 mod sheet;
+mod standin;
 
 use super::dccextent;
 
@@ -1351,6 +1352,8 @@ pub struct NativeImages {
     overlap: HashMap<u64, Vec<u64>>,
     /// The surface a write was last reported for (consecutive writes of one surface report once).
     alias_last: u64,
+    /// `--run-all` stand-ins (`images/standin.rs`): off unless `ImageStore::set_run_all` turned them on.
+    stand: standin::State,
 }
 
 impl Default for NativeImages {
@@ -1759,7 +1762,7 @@ fn family_of_spec(s: &TextureSpec) -> Family {
 
 impl NativeImages {
     pub fn new() -> NativeImages {
-        NativeImages { lax_unread: false, last_sampler_field: "", surfaces: HashMap::new(), parked: HashMap::new(), grown: 0, ledger: WriteLedger::default(), samplers: HashMap::new(), compare_formats: HashMap::new(), staging: Vec::new(), frame_no: 0, graveyard: Vec::new(), stencil_of: HashMap::new(), touches: [0; 3], touches_native: [0; 3], fills: Vec::new(), fill_lines: Vec::new(), meta: metaclear::Pending::default(), overlap: HashMap::new(), alias_last: 0 }
+        NativeImages { lax_unread: false, last_sampler_field: "", surfaces: HashMap::new(), parked: HashMap::new(), grown: 0, ledger: WriteLedger::default(), samplers: HashMap::new(), compare_formats: HashMap::new(), staging: Vec::new(), frame_no: 0, graveyard: Vec::new(), stencil_of: HashMap::new(), touches: [0; 3], touches_native: [0; 3], fills: Vec::new(), fill_lines: Vec::new(), meta: metaclear::Pending::default(), overlap: HashMap::new(), alias_last: 0, stand: standin::State::default() }
     }
 
     /// Removes `lo..hi` from the proven fills (a write was recorded there).
@@ -2072,6 +2075,20 @@ impl NativeImages {
 
     /// Makes the image and fills it: clear and upload recorded through `io.rec`, holes named through `io.holes`.
     fn create(&mut self, io: &mut Io<'_>, p: Plan) -> Result<(), &'static str> {
+        let (entry, cleared, _) = self.build(io, &p, true)?;
+        self.surfaces.insert(p.base, entry);
+        if cleared {
+            // A clear of the whole surface wrote every level: the one per-level ledger records them all.
+            self.ledger.record_levels(p.base, 0, p.levels.saturating_sub(1), (0, p.layers));
+        }
+        self.link_overlaps(p.base);
+        Ok(())
+    }
+
+    /// [`NativeImages::create`] without taking the surface into the store: the entry, whether a recorded fill made it by a
+    /// clear, and (with `name_holes` false: a `--run-all` stand-in's image) the names of the holes it was made with, which the
+    /// caller notes as reasons of its command instead of naming them as holes of the frame.
+    fn build(&mut self, io: &mut Io<'_>, p: &Plan, name_holes: bool) -> Result<(Entry, bool, Vec<String>), &'static str> {
         let c = ctx();
         let depth = old::is_depth(p.format);
         let aspect = old::aspects(p.format);
@@ -2137,7 +2154,7 @@ impl NativeImages {
                 unsafe { c.device.cmd_clear_color_image(cmd, image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &value, &[full_range(aspect, p.levels, p.layers)]) };
                 Ok((Vec::new(), None))
             }
-            None => self.fill(io, image, &p, aspect, depth),
+            None => self.fill(io, image, p, aspect, depth),
         };
         let (names, uploaded) = match names {
             Ok(n) => n,
@@ -2159,22 +2176,26 @@ impl NativeImages {
             filled_interval(p.view.as_ref().map(|v| (v.base_level, v.last_level)), p.layout.is_ok(), p.start_hole.is_some(), !names.is_empty(), p.levels)
         };
         let mut named_any = false;
+        let mut unnamed: Vec<String> = Vec::new();
         let pending = if p.made == Made::Texture {
             // A texture is made by its first read: its holes are named now.
-            if names.iter().any(|n| n == hole::READ_BEFORE_WRITE) {
-                self.ledger.named.insert(p.base);
-            }
             named_any = !names.is_empty();
-            for n in names {
-                io.holes.hole(Hole { name: n, addr: p.base, at: None, area: Some(Area { surface: p.base, x: 0, y: 0, w: p.width, h: p.height }), detail: None });
+            if name_holes {
+                if names.iter().any(|n| n == hole::READ_BEFORE_WRITE) {
+                    self.ledger.named.insert(p.base);
+                }
+                for n in names {
+                    io.holes.hole(Hole { name: n, addr: p.base, at: None, area: Some(Area { surface: p.base, x: 0, y: 0, w: p.width, h: p.height }), detail: None });
+                }
+            } else {
+                unnamed = names;
             }
             Vec::new()
         } else {
             names
         };
         let created_holes = if p.made == Made::Texture { named_any } else { !pending.is_empty() };
-        self.surfaces.insert(
-            p.base,
+        Ok((
             Entry {
                 image,
                 memory,
@@ -2209,13 +2230,9 @@ impl NativeImages {
                 stencil_fill: None,
                 stencil_tiled: false,
             },
-        );
-        if filled_with.is_some() {
-            // A clear of the whole surface wrote every level: the one per-level ledger records them all.
-            self.ledger.record_levels(p.base, 0, p.levels.saturating_sub(1), (0, p.layers));
-        }
-        self.link_overlaps(p.base);
-        Ok(())
+            filled_with.is_some(),
+            unnamed,
+        ))
     }
 
     /// Notes which other surfaces share guest bytes with the surface at `base` (its range against theirs): the base of a
@@ -2359,6 +2376,11 @@ impl NativeImages {
 
     fn view(&mut self, base: u64, key: ViewKey) -> Result<vk::ImageView, &'static str> {
         let e = self.surfaces.get_mut(&base).ok_or(name::IMAGE_CREATE)?;
+        Self::view_in(e, key)
+    }
+
+    /// The view `key` of an entry's image, made once.
+    fn view_in(e: &mut Entry, key: ViewKey) -> Result<vk::ImageView, &'static str> {
         if let Some(&v) = e.views.get(&key) {
             return Ok(v);
         }
@@ -2972,11 +2994,23 @@ impl NativeImages {
 
     /// The surface of a T# (made at its first use), without the read check of [`ImageStore::texture`].
     fn texture_surface(&mut self, io: &mut Io<'_>, tsharp: &[u32; 8], write: bool, uses: ImageUses) -> Result<Surface, &'static str> {
+        match self.texture_surface_of(io, tsharp, write, uses) {
+            // `--run-all`: a reader of memory another description of it made or a buffer wrote gets an image of its own description
+            // made from the arena's bytes (`side_texture`); a strict run keeps the refusal.
+            Err(why) if self.stand.on && !write && matches!(why, name::SURFACE_ALIAS | name::IMAGE_PLANE_BUFFER_WRITE) => {
+                let s = self.spec_face(tsharp, uses, write)?;
+                self.side_texture(io, &s, why)
+            }
+            r => r,
+        }
+    }
+
+    fn texture_surface_of(&mut self, io: &mut Io<'_>, tsharp: &[u32; 8], write: bool, uses: ImageUses) -> Result<Surface, &'static str> {
         // A storage view reads existing contents only when its instructions also read.
         // The view reads when its uses say so; no declared use is taken as a read.
         let reads = uses.sample || uses.gather || uses.fetch || uses.other || uses == ImageUses::default();
         let uses = if write { ImageUses { store: true, ..uses } } else { uses };
-        let s = texture_spec_view(tsharp, self.lax_unread, uses, write)?;
+        let s = self.spec_face(tsharp, uses, write)?;
         let t = &s.t;
         // The view's minimum LOD (the T# MIN_LOD field): a clamp on the sampled view, or a named refusal.
         let min_lod = view_min_lod(t, s.view_levels, write, crate::gpu::vk::image_view_min_lod())?;
@@ -2984,7 +3018,11 @@ impl NativeImages {
         if let Some(&dbase) = self.stencil_of.get(&t.base) {
             self.touch(io, dbase, true, false);
             if let Some(f) = self.facts(dbase) {
-                return self.stencil_surface(io, &s, write, dbase, &f);
+                return match self.stencil_surface(io, &s, write, dbase, &f) {
+                    // `--run-all`: the reader gets an image of its own description made from the arena's bytes.
+                    Err(why) if self.stand.on && !write => self.side_texture(io, &s, why),
+                    r => r,
+                };
             }
         }
         // A T# of another format or size over memory an image of this base holds: see `reshape_of`.
@@ -3017,7 +3055,7 @@ impl NativeImages {
                 let end = texture_dcc_meta(&s).map_or(u64::MAX, |(lo, size)| lo + size);
                 self.meta.take(first, end);
             } else if self.surfaces.get(&t.base).is_some_and(|e| {
-                e.aspect == vk::ImageAspectFlags::COLOR && (e.volume, e.depth) == volume && (e.format, e.width, e.height, e.levels, e.layers) == (s.format, t.width, t.height, s.levels, s.layers)
+                e.aspect == vk::ImageAspectFlags::COLOR && (e.volume, e.depth) == (s.dim == Dim::D3, s.depth) && (e.format, e.width, e.height, e.levels, e.layers) == (s.format, t.width, t.height, s.levels, s.layers)
             }) {
                 if let Some(value) = self.texture_dcc_clear(&s) {
                     self.clear_texture_dcc(io, t.base, value);
@@ -3062,7 +3100,11 @@ impl NativeImages {
             // A level a command that ran wrote this frame holds data too (the ledger is the one record of that).
             let layers = (s.base_layer, s.view_layers);
             if let Some(refusal) = view_levels_check(e.filled, s.t.base_level, s.t.last_level, write, reads, |l| self.ledger.level_recorded(t.base, l, layers), |l| layer_span(layers).any(|y| self.ledger.refused.contains(&(t.base, l, y)))) {
-                return Err(refusal);
+                // `--run-all`: the view reads the hole pattern the levels hold, and the command is tainted by the refusal's name.
+                if !self.stand.on {
+                    return Err(refusal);
+                }
+                self.stand_note("view_unfilled_pattern", t.base, refusal);
             }
         } else {
             // A DCC texture whose old-core image the save holds whole: the native image is plain and takes the saved values.
@@ -3157,6 +3199,27 @@ impl NativeImages {
 }
 
 impl ImageStore for NativeImages {
+    fn set_run_all(&mut self, on: bool) {
+        self.stand.on = on;
+    }
+
+    fn take_stand_ins(&mut self) -> Vec<(String, u64)> {
+        std::mem::take(&mut self.stand.notes)
+    }
+
+    fn sampler_compare(&mut self, ssharp: &[u32; 4]) -> Result<vk::Sampler, &'static str> {
+        if !self.stand.on {
+            return Err("sampler_unresolved");
+        }
+        let smp = self.sampler_cmp(ssharp, true)?;
+        self.stand_note("compare_sampler_bound", 0, "compare_sampler");
+        Ok(smp)
+    }
+
+    fn texture_copy(&mut self, io: &mut Io<'_>, tsharp: &[u32; 8], uses: ImageUses) -> Result<Surface, &'static str> {
+        self.copy_for_target_read(io, tsharp, uses)
+    }
+
     fn texture(&mut self, io: &mut Io<'_>, tsharp: &[u32; 8], write: bool) -> Result<Surface, &'static str> {
         self.texture_used(io, tsharp, write, ImageUses::default())
     }
@@ -3252,6 +3315,7 @@ impl ImageStore for NativeImages {
     }
 
     fn mark_written(&mut self, base: u64) {
+        self.stand.epoch += 1;
         self.alias_write(base);
         let layers = self.whole_layers(base);
         self.ledger.record_levels(base, 0, 0, layers);
@@ -3262,6 +3326,7 @@ impl ImageStore for NativeImages {
     }
 
     fn memory_written(&mut self, r: GuestRange) {
+        self.stand.epoch += 1;
         self.shadow_parked(r.base, r.base.saturating_add(r.len));
         self.fills_subtract(r.base, r.base.saturating_add(r.len));
         self.meta.subtract(r.base, r.base.saturating_add(r.len));
@@ -3342,6 +3407,7 @@ impl ImageStore for NativeImages {
     }
 
     fn mark_written_levels(&mut self, base: u64, lo: u32, hi: u32, layers: (u32, u32)) {
+        self.stand.epoch += 1;
         self.alias_write(base);
         self.ledger.record_levels(base, lo, hi, layers);
     }
@@ -3461,6 +3527,7 @@ impl ImageStore for NativeImages {
         self.touches_native = [0; 3];
         // The uploads of the frame that ended completed with its final submit.
         self.release_staging();
+        self.stand_begin_frame();
         for (base, e) in self.surfaces.iter_mut() {
             // The frame's fills end with it: the stencil aspect no longer holds a fill's byte as a proof.
             e.stencil_fill = None;
@@ -3528,13 +3595,14 @@ pub fn meets_block(changed: &Arc<BTreeSet<u64>>, start: u64, len: u64) -> bool {
 
 impl Drop for NativeImages {
     fn drop(&mut self) {
-        if self.surfaces.is_empty() && self.parked.is_empty() && self.graveyard.is_empty() && self.samplers.is_empty() && self.staging.is_empty() {
+        if self.surfaces.is_empty() && self.parked.is_empty() && self.graveyard.is_empty() && self.samplers.is_empty() && self.staging.is_empty() && self.stand.side.is_empty() {
             return;
         }
         let c = ctx();
         unsafe {
             c.device.device_wait_idle().ok();
-            for e in self.graveyard.drain(..).chain(self.parked.drain().flat_map(|(_, v)| v.into_iter().map(|p| p.e))).chain(self.surfaces.drain().map(|(_, e)| e)) {
+            let sides: Vec<Entry> = self.stand.side.drain().map(|(_, sd)| sd.entry).collect();
+            for e in self.graveyard.drain(..).chain(self.parked.drain().flat_map(|(_, v)| v.into_iter().map(|p| p.e))).chain(sides).chain(self.surfaces.drain().map(|(_, e)| e)) {
                 for v in e.views.values() {
                     c.device.destroy_image_view(*v, None);
                 }

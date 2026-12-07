@@ -29,6 +29,8 @@ pub(crate) struct Request {
     compute: bool,
     /// `shared`: build the input's programs into the shared store (`sharedtool`), listing them under this save name.
     shared: Option<String>,
+    /// `lax` (test side only): the same into a NEW lax store root from a lax capture (`lax.rs`), each entry recording its forms.
+    lax: bool,
     input: PathBuf,
     store: PathBuf,
     family: Family,
@@ -36,13 +38,18 @@ pub(crate) struct Request {
 
 impl Request {
     pub(crate) fn parse(args: &mut impl Iterator<Item = String>) -> Result<Self, String> {
-        let usage = "usage: --native-objects build|reload <input> <store> <family> | prepare <input> <store> | compute <input> <store> | shared <input> <shared-root> <save-name>";
+        let usage = "usage: --native-objects build|reload <input> <store> <family> | prepare <input> <store> | compute <input> <store> | shared <input> <shared-root> <save-name> | lax <lax-input> <new-lax-root> <save-name>";
+        let mut lax = false;
         let (build, prepare, compute, shared) = match args.next().as_deref() {
             Some("build") => (true, false, false, false),
             Some("reload") => (false, false, false, false),
             Some("prepare") => (false, true, false, false),
             Some("compute") => (false, false, true, false),
             Some("shared") => (false, false, false, true),
+            Some("lax") => {
+                lax = true;
+                (false, false, false, true)
+            }
             _ => return Err(usage.into()),
         };
         let input = args.next().filter(|p| !p.is_empty() && !p.starts_with("--")).ok_or(usage)?.into();
@@ -50,7 +57,7 @@ impl Request {
         // The prepare verb covers every family of the capture, so it takes none; the shared verb takes a save name instead.
         let name = if shared { Some(args.next().filter(|n| !n.is_empty() && !n.starts_with("--")).ok_or(usage)?) } else { None };
         let family = if prepare || compute || shared { Family(0, 0) } else { args.next().ok_or(usage)?.parse()? };
-        Ok(Self { build, prepare, compute, shared: name, input, store, family })
+        Ok(Self { build, prepare, compute, shared: name, lax, input, store, family })
     }
 }
 
@@ -930,7 +937,7 @@ fn run(request: Request, protected: &Path, default_store: &Path) -> Result<(), S
         println!("A7 DRIVER uuid={} version={} vendor={:x} device={:x} driver_version={:x} driver_id={}",
             id.uuid_hex(), id.binary_version, id.vendor, id.device, id.driver_version, id.driver_id);
         if let Some(name) = &request.shared {
-            return super::sharedtool::run(c, d, &id, &input, &store, name);
+            return if request.lax { super::sharedtool::run_lax(c, d, &id, &input, &store, name) } else { super::sharedtool::run(c, d, &id, &input, &store, name) };
         }
         let folder = Folder::new(&store, &id)?;
         if request.compute {
@@ -1175,6 +1182,10 @@ mod tests {
         assert!(!request.build && !request.prepare && !request.compute);
         assert!(parse(&["shared", "in", "root"]).is_err());
         assert!(parse(&["shared", "in", "root", ""]).is_err());
+        // The lax verb is the shared one's form with a lax capture and a new root.
+        let request = parse(&["lax", "in", "root", "title-1"]).ok().unwrap();
+        assert_eq!((request.shared.as_deref(), request.lax), (Some("title-1"), true));
+        assert!(!parse(&["shared", "in", "root", "title-1"]).ok().unwrap().lax);
     }
 
     #[test]
@@ -1936,7 +1947,7 @@ mod tests {
         assert!(!output.exists(), "use a fresh B005 store folder");
         let reference_before = existing(&reference);
         for build in [true, false] {
-            run(Request { build, prepare: false, compute: false, shared: None, input: input.clone(), store: output.clone(), family }, &cache, &cache).unwrap();
+            run(Request { build, prepare: false, compute: false, shared: None, lax: false, input: input.clone(), store: output.clone(), family }, &cache, &cache).unwrap();
         }
 
         let identity = Identity::query(runtime_vk::ctx());

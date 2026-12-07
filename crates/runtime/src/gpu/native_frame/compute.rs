@@ -646,6 +646,16 @@ pub struct CsProgram {
     pub rsrc2: u32,
 }
 
+/// What the lax store gives a dispatch the strict store has no program for (`--run-all` only, `ShaderStore::lax_compute`): the
+/// program and slots as the strict store gives them, and the forms the program was translated with taken one stated way
+/// (`direct/store/lax.rs`). The dispatch is tainted `stand_in:lax_<form>` for each.
+#[derive(Clone, Debug)]
+pub struct LaxProgram {
+    pub program: CsProgram,
+    pub slots: ComputeSlots,
+    pub forms: Vec<&'static str>,
+}
+
 /// Contracts section 5, `ShaderStore::compute`. Lookup only: nothing compiles in a frame.
 pub trait ComputeStore: Send + Sync {
     fn compute(&self, id: &ComputeId) -> Result<CsProgram, &'static str>;
@@ -939,7 +949,7 @@ pub trait ComputeSlotSource: Send + Sync {
 }
 
 /// One descriptor of a dispatch's push set.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum Desc {
     Uniform { binding: u32, buffer: vk::Buffer, offset: u64, range: u64 },
     Storage { binding: u32, buffer: vk::Buffer, offset: u64, range: u64 },
@@ -1027,6 +1037,16 @@ enum Bound {
     /// The entries of an image table, read through its array binding.
     Table { binding: u32, surfaces: Vec<Surface> },
     Sampler { binding: u32, sampler: vk::Sampler },
+}
+
+impl Bound {
+    fn holds_image_base(&self, base: u64) -> bool {
+        match self {
+            Self::Image { surface, .. } => surface.base == base,
+            Self::Mips { surfaces, .. } | Self::Table { surfaces, .. } => surfaces.iter().any(|surface| surface.base == base),
+            _ => false,
+        }
+    }
 }
 
 impl Bound {
@@ -1157,6 +1177,14 @@ pub struct SeamCompute {
     /// `--run-all`: the words the guest reads of this command took as the arena holds them (address, what they would have
     /// been refused by).
     lax: std::cell::RefCell<Vec<(u64, &'static str)>>,
+    /// `--run-all`: the asks to read device results back are used up for this command: a word device work wrote reads as
+    /// the CPU view holds it (stand-in `desc_words_saved_bytes`). Set only while the command is run once more for it.
+    saved_bytes: bool,
+}
+
+/// A refusal name as the `&'static str` the taint book names it by (the names are a small fixed set: interned once each).
+fn intern_name(name: &str) -> &'static str {
+    crate::gpu::native_pass::direct::store::shared::intern(name)
 }
 
 /// Program words are read in these sizes, the smallest first: a program ends at its own s_endpgm.
@@ -1164,7 +1192,7 @@ pub(super) const CODE_READS: [u64; 5] = [512, 2048, 8192, 32768, 131072];
 
 impl SeamCompute {
     pub fn new(slots: Arc<dyn ComputeSlotSource>, gpu: Box<dyn CsGpu>) -> SeamCompute {
-        SeamCompute { slots, gpu, facts: HashMap::new(), written: Vec::new(), #[cfg(feature = "loop-watchdog")] watchdog: Vec::new(), stale: RangeSet::default(), wants: Vec::new(), asking: None, asked: Vec::new(), lax: std::cell::RefCell::new(Vec::new()) }
+        SeamCompute { slots, gpu, facts: HashMap::new(), written: Vec::new(), #[cfg(feature = "loop-watchdog")] watchdog: Vec::new(), stale: RangeSet::default(), wants: Vec::new(), asking: None, asked: Vec::new(), lax: std::cell::RefCell::new(Vec::new()), saved_bytes: false }
     }
 
     /// On the process's Vulkan device.
@@ -1300,7 +1328,7 @@ impl SeamCompute {
         let plan = &analysed.plan;
         let user: Vec<u32> = (0..user_sgprs).map(|i| regs.get(Space::Sh, REG_USER_DATA + i)).collect();
         let lax = unrun.is_some_and(|u| u.run_all).then_some(&self.lax);
-        let guest = Guest { arena, written: &self.written, stale: &self.stale, unrun, blanket: true, log: None, sub: arena.submission(at.queue, at.submit), lax };
+        let guest = Guest { arena, written: &self.written, stale: &self.stale, unrun, blanket: true, log: None, sub: arena.submission(at.queue, at.submit), lax, saved: self.saved_bytes };
         plan.resources.iter().map(|res| {
             if !matches!(res.kind, ResKind::Buffer | ResKind::Image) {
                 return Ok(None);
@@ -1320,6 +1348,10 @@ impl SeamCompute {
     fn run(&mut self, at: &At, d: &DispatchPacket, program: u64, regs: &Regs, cx: &mut Ctx<'_>, notes: &mut Vec<Hole>) -> Result<(), Why> {
         let run_all = cx.unrun.run_all();
         self.lax.borrow_mut().clear();
+        if run_all {
+            // `--run-all`: the image store's stand-ins of an earlier command are not this command's.
+            let _ = cx.images.take_stand_ins();
+        }
         if d.predicated {
             return Err(Why::new(refusal::PREDICATION_UNPROVEN));
         }
@@ -1332,13 +1364,33 @@ impl SeamCompute {
             refusal::STORE_MISS => Why::new(cx.shaders.compute_refusal(at.packet).unwrap_or(name)),
             _ => Why::new(name),
         };
+        // `--run-all`: a program the strict store lacks comes from the lax store, if there is one (`lax`: its forms and slots, the
+        // refusal it covers); the dispatch is tainted `stand_in:lax_<form>` below. Never outside `--run-all`.
+        let mut stand_in: Option<(LaxProgram, &'static str)> = None;
         let (prog, specs) = match cx.shaders.compute(&id) {
             Ok(p) => (p, None),
             Err(refusal::STORE_SPEC_AMBIGUOUS) => {
                 let specs = self.dispatch_specs(cx.io.arena, cx.unrun.book(), at, regs, program)?;
-                (cx.shaders.compute_for(&id, &specs).map_err(|n| missed(cx, n))?, Some(specs))
+                match cx.shaders.compute_for(&id, &specs) {
+                    Ok(p) => (p, Some(specs)),
+                    Err(n) => match run_all.then(|| cx.shaders.lax_compute(&id, Some(&specs[..]))).flatten() {
+                        Some(l) => {
+                            let covers = missed(cx, n).hole;
+                            stand_in = Some((l.clone(), intern_name(&covers)));
+                            (l.program, Some(specs))
+                        }
+                        None => return Err(missed(cx, n)),
+                    },
+                }
             }
-            Err(n) => return Err(missed(cx, n)),
+            Err(n) => match run_all.then(|| cx.shaders.lax_compute(&id, None)).flatten() {
+                Some(l) => {
+                    let covers = missed(cx, n).hole;
+                    stand_in = Some((l.clone(), intern_name(&covers)));
+                    (l.program, None)
+                }
+                None => return Err(missed(cx, n)),
+            },
         };
         let unknown = d.initiator & !INITIATOR_KNOWN;
         if unknown != 0 {
@@ -1384,16 +1436,22 @@ impl SeamCompute {
                 }
                 if thread_dims || start != [0, 0, 0] || args_unproven {
                     let lax = run_all.then_some(&self.lax);
-                    let g = Guest { arena: cx.io.arena, written: &self.written, stale: &self.stale, unrun: cx.unrun.book(), blanket: true, log: None, sub: cx.io.arena.submission(at.queue, at.submit), lax };
+                    let g = Guest { arena: cx.io.arena, written: &self.written, stale: &self.stale, unrun: cx.unrun.book(), blanket: true, log: None, sub: cx.io.arena.submission(at.queue, at.submit), lax, saved: self.saved_bytes };
                     let words = [g.word(r.base)?, g.word(r.base + 4)?, g.word(r.base + 8)?];
                     if thread_dims || start != [0, 0, 0] {
                         words
                     } else {
-                        args = Some(BufRef { len: 12, ..buf });
-                        if args_unproven {
-                            self.check_group_counts(words)?;
+                        // `--run-all`: a count over what the device may launch is clamped to it (the launch is then direct), and named.
+                        match args_unproven.then(|| self.clamp_group_counts(words)).flatten() {
+                            Some(clamped) => {
+                                cx.unrun.taint_stand_in(super::issue::taint::StandIn { name: "count_clamped", hole: refusal::INDIRECT_GROUPS_OVER_LIMIT, addr: r.base });
+                                clamped
+                            }
+                            None => {
+                                args = Some(BufRef { len: 12, ..buf });
+                                [0; 3]
+                            }
                         }
-                        [0; 3]
                     }
                 } else {
                     args = Some(BufRef { len: 12, ..buf });
@@ -1409,8 +1467,13 @@ impl SeamCompute {
                     groups[k] = groups[k].div_ceil(local[k].max(1));
                 }
             }
-            if (cx.unrun.is_replay() && matches!(d.indirect, Some(r) if cx.unrun.covers(r))) && run_all {
-                self.check_group_counts(groups)?;
+            if let (true, Some(r)) = (cx.unrun.is_replay() && run_all, d.indirect) {
+                if cx.unrun.covers(r) {
+                    if let Some(clamped) = self.clamp_group_counts(groups) {
+                        cx.unrun.taint_stand_in(super::issue::taint::StandIn { name: "count_clamped", hole: refusal::INDIRECT_GROUPS_OVER_LIMIT, addr: r.base });
+                        groups = clamped;
+                    }
+                }
             }
             if groups.contains(&0) {
                 // Nothing to run (the old core counts a no-op too).
@@ -1443,9 +1506,10 @@ impl SeamCompute {
         if !same {
             return Err(Why::new(refusal::PLAN_DIFFERS_STORE));
         }
-        let slots = match &specs {
-            Some(s) => self.slots.slots_for(&id, s),
-            None => self.slots.slots(&id),
+        let slots = match (&stand_in, &specs) {
+            (Some((l, _)), _) => Ok(l.slots.clone()),
+            (None, Some(s)) => self.slots.slots_for(&id, s),
+            (None, None) => self.slots.slots(&id),
         }.map_err(Why::new)?;
         let block_dwords = tr::sgpr_data_dwords(&plan);
         if block_dwords > SGPR_BLOCK_MAX {
@@ -1453,7 +1517,7 @@ impl SeamCompute {
         }
         let user: Vec<u32> = (0..user_sgprs).map(|i| regs.get(Space::Sh, REG_USER_DATA + i)).collect();
         let lax = run_all.then_some(&self.lax);
-        let guest = Guest { arena: cx.io.arena, written: &self.written, stale: &self.stale, unrun: cx.unrun.book(), blanket: true, log: None, sub: cx.io.arena.submission(at.queue, at.submit), lax };
+        let guest = Guest { arena: cx.io.arena, written: &self.written, stale: &self.stale, unrun: cx.unrun.book(), blanket: true, log: None, sub: cx.io.arena.submission(at.queue, at.submit), lax, saved: self.saved_bytes };
 
         // The SGPR block: user data, scalar loads the CPU resolves, resource info, the program's address.
         let mut block = vec![0u32; (block_dwords as usize).next_multiple_of(4).max(tr::SGPR_DATA_USER as usize)];
@@ -1483,8 +1547,14 @@ impl SeamCompute {
         let mut taints: Vec<(&'static str, u64, Vec<u64>)> = Vec::new();
         for (i, res) in plan.resources.iter().enumerate() {
             let slot = slots.res.iter().find(|s| s.res as usize == i).ok_or(Why::new(refusal::SLOT_MISSING))?;
+            // `--run-all` stand-ins for a binding the lowering made that a dispatch cannot fill: the Vulkan descriptor the shader
+            // declares for the slot, with the resource made from the descriptor's decoded fields. `image_alt` stays refused.
+            let mut stand_binding: Option<&'static str> = None;
             if let Some(n) = slot.unsupported {
-                return Err(Why::named(refusal::BINDING_UNSUPPORTED, n, at.packet));
+                if !(run_all && n == "compare_sampler") {
+                    return Err(Why::named(refusal::BINDING_UNSUPPORTED, n, at.packet));
+                }
+                stand_binding = Some(n);
             }
             let mut w = [0u32; 8];
             for (k, p) in res.dwords.iter().take(8).enumerate() {
@@ -1569,7 +1639,13 @@ impl SeamCompute {
                 }
                 ResKind::Sampler => {
                     let s = [w[0], w[1], w[2], w[3]];
-                    let sampler = cx.images.sampler(&s).map_err(|n| Why::named(refusal::SAMPLER_UNRESOLVED, n, at.packet))?;
+                    let sampler = if stand_binding == Some("compare_sampler") {
+                        // The S# bound as a comparing sampler (Vulkan `compareEnable`), the form the shader declares for the slot.
+                        cx.images.sampler_compare(&s)
+                    } else {
+                        cx.images.sampler(&s)
+                    }
+                    .map_err(|n| Why::named(refusal::SAMPLER_UNRESOLVED, n, at.packet))?;
                     bound.push(Bound::Sampler { binding: slot.binding, sampler });
                 }
                 ResKind::ImageTable => {
@@ -1618,9 +1694,23 @@ impl SeamCompute {
             for (addr, kind) in lax {
                 let roots = if kind == refusal::UNRUN_WRITER_READ { cx.unrun.roots_or_unknown(GuestRange { base: addr, len: 4 }) } else { Vec::new() };
                 cx.unrun.taint_note(kind, addr, &roots);
+                if let Some(s) = super::issue::taint::stand_in_of_lax(kind) {
+                    cx.unrun.taint_stand_in(super::issue::taint::StandIn { addr, ..s });
+                }
             }
             for (name, addr, roots) in &taints {
                 cx.unrun.taint_note(name, *addr, roots);
+            }
+            // The stand-ins the image store made for this dispatch's fetches (`images/standin.rs`).
+            for (kind, addr) in cx.images.take_stand_ins() {
+                cx.unrun.taint_note(&kind, addr, &[]);
+            }
+            // A stand-in names itself, beside the refusal it covers (the lax store's program; its forms).
+            if let Some((l, covers)) = &stand_in {
+                for form in &l.forms {
+                    cx.unrun.taint_note(&format!("{}{form}", super::issue::taint::STAND_IN_LAX), at.packet, &[]);
+                }
+                cx.unrun.taint_note(covers, at.packet, &[]);
             }
             if cx.unrun.unknown() > 0 {
                 let roots = cx.unrun.unknown_roots();
@@ -1782,13 +1872,14 @@ impl SeamCompute {
 
 impl SeamCompute {
     /// `--run-all`: the group counts of arguments a command that did not run may have written, against what the device may
-    /// launch (`maxComputeWorkGroupCount`): over it, the dispatch is refused by name (never clamped).
-    fn check_group_counts(&self, groups: [u32; 3]) -> Result<(), Why> {
+    /// launch (`maxComputeWorkGroupCount`).
+    ///
+    /// Test-only stand-in (`--run-all`, named `count_clamped`): the counts are cut to the limit, each dimension on its own
+    /// (Vulkan's `vkCmdDispatch` rule is `groupCount* <= maxComputeWorkGroupCount[*]`), and the dispatch runs with them
+    /// directly. None: no count is over the limit.
+    fn clamp_group_counts(&self, groups: [u32; 3]) -> Option<[u32; 3]> {
         let max = self.gpu.max_group_count();
-        if (0..3).any(|k| groups[k] > max[k]) {
-            return Err(Why::new(refusal::INDIRECT_GROUPS_OVER_LIMIT));
-        }
-        Ok(())
+        (0..3).any(|k| groups[k] > max[k]).then(|| std::array::from_fn(|k| groups[k].min(max[k])))
     }
 
     /// A descriptor or argument word a dispatch (or a draw) wrote: the range to ask the walk to read back, if this
@@ -1838,7 +1929,7 @@ impl SeamCompute {
         }
         let mut stores: Vec<Store> = Vec::new();
         {
-            let guest = Guest { arena: cx.io.arena, written: &self.written, stale: &self.stale, unrun: cx.unrun.book(), blanket: false, log: None, sub: cx.io.arena.submission(at.queue, at.submit), lax: None };
+            let guest = Guest { arena: cx.io.arena, written: &self.written, stale: &self.stale, unrun: cx.unrun.book(), blanket: false, log: None, sub: cx.io.arena.submission(at.queue, at.submit), lax: None, saved: false };
             for res in plan.resources.iter().filter(|r| r.written) {
                 let mut w = [0u32; 8];
                 let mut unread: Option<&'static str> = None;
@@ -1929,6 +2020,14 @@ impl DispatchConsumer for SeamCompute {
                 // Asking names no hole for this call: the walk calls again once the range is in the CPU view.
                 if self.ask_for(&why).is_some() {
                     return why.verdict();
+                }
+                // `--run-all` (stand-in `desc_words_saved_bytes`): the asks are used up; the dispatch runs once more with the word
+                // read as the CPU view holds it (named in the taint record).
+                if why.verdict == refusal::DESC_BLOCK_GPU_WRITTEN && cx.unrun.run_all() && !self.saved_bytes {
+                    self.saved_bytes = true;
+                    let v = self.dispatch(at, d, program, regs, cx);
+                    self.saved_bytes = false;
+                    return v;
                 }
                 // Report only, before its own unknown writes are booked: every other reason it fails for.
                 let reasons = cx.unrun.is_replay().then(|| self.survey(at, d, program, regs, cx, &why));
@@ -2102,7 +2201,7 @@ impl CsGpu for VkGpu {
             .iter()
             .enumerate()
             .map(|(i, d)| {
-                let w = vk::WriteDescriptorSet::default().dst_set(vk::DescriptorSet::null()).descriptor_count(1);
+                let w = vk::WriteDescriptorSet::default().descriptor_count(1);
                 match *d {
                     Desc::Uniform { binding, .. } => w.dst_binding(binding).descriptor_type(vk::DescriptorType::UNIFORM_BUFFER).buffer_info(std::slice::from_ref(&buffers[i])),
                     Desc::Storage { binding, .. } => w.dst_binding(binding).descriptor_type(vk::DescriptorType::STORAGE_BUFFER).buffer_info(std::slice::from_ref(&buffers[i])),

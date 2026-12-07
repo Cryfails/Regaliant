@@ -72,6 +72,9 @@ pub mod refusal {
     pub const DRAW_PREDICATED: &str = "draw_predicated_unproven";
     pub const DRAW_INSTANCES: &str = "draw_instances_unsupported";
     pub const STAGE_PREPARE_FAILED: &str = "stage_prepare_failed";
+    /// Not a refusal: `--run-all` asked the walk to read a range device work wrote back into the CPU view, and the draw is called
+    /// again for the same command afterwards (no hole, no book).
+    pub const READ_BACK_ASKED: &str = "read_back_asked";
     /// A stage address whose code hashed to another value in an earlier frame of the session: the registration the
     /// store's pair was built with is no longer proven for it.
     pub const STAGE_CODE_CHANGED: &str = "stage_code_changed";
@@ -447,6 +450,19 @@ pub trait Stages {
     /// `--run-all` (a replay only): a word the save does not prove is read as the arena holds it, and the lane names the
     /// taint from the ranges the stage's `reads` lists. Off by default.
     fn set_run_all(&mut self, _on: bool) {}
+    /// The guest address of the word the last refusal is about when it is `desc_block_gpu_written` (a range device work
+    /// wrote): `--run-all` asks the walk to read it back. None otherwise.
+    fn last_gpu_written(&self) -> Option<u64> {
+        None
+    }
+    /// `--run-all` (stand-in `desc_words_saved_bytes`): the asks to read device results back are used up; the next `prepare` reads
+    /// a stage's words in a range device work wrote as the CPU view holds them. The lane sets it for one retry.
+    fn set_saved_bytes(&mut self, _on: bool) {}
+    /// `--run-all`: the stand-ins the stages of the last `prepare` took (device-written words read as the CPU view holds them,
+    /// words in an arena gap read as zero, an unbounded pointer bound as far as the arena holds bytes).
+    fn stand_ins(&self) -> Vec<super::issue::taint::StandIn> {
+        Vec::new()
+    }
 }
 
 /// Whether a stage address's code hash `now` contradicts the one it had in an earlier frame (`seen`: hash and frame).
@@ -1095,6 +1111,13 @@ fn bind_texture(
             return Err(super::images::name::SURFACE_GROWN_IN_FETCH);
         }
     }
+    // `--run-all` stand-in `target_read_copy`: a read of a surface the draw renders into samples a copy of it.
+    let into_target = g.colors.iter().flatten().any(|a| a.image == s.image) || (g.depth.iter().any(|a| a.image == s.image) && (facts.z_write || facts.s_write || facts.clear_z || facts.clear_s));
+    if into_target && cx.unrun.run_all() {
+        let c = cx.images.texture_copy(&mut cx.io, &t, uses)?;
+        g.textures.push((t, c));
+        return Ok(());
+    }
     if g.colors.iter().flatten().any(|a| a.image == s.image) {
         return Err(refusal::TEXTURE_IS_TARGET);
     }
@@ -1152,7 +1175,21 @@ pub struct DrawLane {
     named: BTreeSet<(u64, String)>,
     /// What this frame's recorded draws wrote without reading (see `reads::Wrote`).
     wrote: reads::Wrote,
+    /// `--run-all`: ranges the draw asked the walk to read back (what recorded device work wrote there), for `take_wants`.
+    wants: Vec<GuestRange>,
+    /// The command the asks below belong to, the words already asked for in it, and the stand-ins it has taken so far (a
+    /// command is called again after each ask; the stand-ins taint it when it is recorded).
+    asking: Option<At>,
+    asked: Vec<u64>,
+    stood: Vec<taint::StandIn>,
+    /// `--run-all`: the parts of guest memory this frame's asks replaced in the CPU view with what recorded device work wrote
+    /// there (read back). A draw that reads any of it took the stand-in, whichever draw asked.
+    read_back: super::issue::arena::RangeSet,
 }
+
+/// The most ranges `--run-all` asks the walk to read back for one draw; after them a word in a range device work wrote
+/// reads as the CPU view holds it (stand-in `desc_words_saved_bytes`, `indirect_args_saved_bytes`).
+const MAX_ASKS: usize = 32;
 
 /// The loop watchdog's slots of the frame: the buffer is zeroed once, at the first draw that needs one, and each
 /// stage of a draw with a loop takes the next slot (the translation's record is `WATCHDOG_DWORDS` dwords at the
@@ -1607,7 +1644,7 @@ fn indirect_slot(pair: &StagePair, start_loc: u32) -> Result<bool, &'static str>
 
 impl DrawLane {
     pub fn new(dev: Box<dyn DrawDevice>, stages: Box<dyn Stages>) -> DrawLane {
-        DrawLane { dev, stages, group: None, last: None, #[cfg(feature = "loop-watchdog")] wd: WatchdogBook::default(), stored: Vec::new(), named: BTreeSet::new(), wrote: reads::Wrote::default() }
+        DrawLane { dev, stages, group: None, last: None, #[cfg(feature = "loop-watchdog")] wd: WatchdogBook::default(), stored: Vec::new(), named: BTreeSet::new(), wrote: reads::Wrote::default(), wants: Vec::new(), asking: None, asked: Vec::new(), stood: Vec::new(), read_back: Default::default() }
     }
 
     /// The real lane: the process's Vulkan device and the native stage decode.
@@ -1700,7 +1737,7 @@ impl DrawLane {
             // Not `blanket`: an unknown writer would block every word, and the cause named here is the draw's own (the
             // unknown only grows within a frame, so every reader is gated while it is above zero anyway). Words a
             // skipped command may have written, or the GPU wrote, are refused by name.
-            let guest = super::guest::Guest { arena: cx.io.arena, written: &[], stale: &Default::default(), unrun: cx.unrun.book(), blanket: false, log: None, sub: cx.io.arena.submission(at.queue, at.submit), lax: None };
+            let guest = super::guest::Guest { arena: cx.io.arena, written: &[], stale: &Default::default(), unrun: cx.unrun.book(), blanket: false, log: None, sub: cx.io.arena.submission(at.queue, at.submit), lax: None, saved: false };
             for s in &stores {
                 let mut w = [0u32; 8];
                 let mut unread: Option<&'static str> = None;
@@ -1800,7 +1837,7 @@ impl DrawLane {
     /// Payloads: [data offset, base vertex loc | start index loc << 16, start instance loc, initiator] and, multi,
     /// [data offset, locs, start instance loc, flags, count, count address lo, hi, stride, initiator] (AMD's packet
     /// layouts). None: nothing to draw.
-    fn plan_indirect(&self, c: &CommandCtx<'_>, cx: &mut Ctx<'_>) -> Result<Option<Issue>, Skip> {
+    fn plan_indirect(&mut self, c: &CommandCtx<'_>, cx: &mut Ctx<'_>) -> Result<Option<Issue>, Skip> {
         let regs = c.regs;
         let indexed = c.opcode != op::DRAW_INDIRECT;
         let multi = c.opcode == op::DRAW_INDEX_INDIRECT_MULTI;
@@ -1836,12 +1873,17 @@ impl DrawLane {
             if flags & (1 << 27) != 0 {
                 return Err(Skip::of(refusal::MULTI_USE_VGPRS));
             }
-            let (count, stride) = (p(4), p(7));
+            let (mut count, stride) = (p(4), p(7));
             if count == 0 {
                 return Ok(None);
             }
             if count > caps.max_indirect_count.max(1) {
-                return Err(Skip::of(refusal::MULTI_DRAW_INDIRECT_UNAVAILABLE));
+                // `--run-all` (stand-in `count_clamped`): the count is cut to the device's limit (`maxDrawIndirectCount`).
+                if !cx.unrun.run_all() {
+                    return Err(Skip::of(refusal::MULTI_DRAW_INDIRECT_UNAVAILABLE));
+                }
+                self.stood.push(taint::StandIn { name: "count_clamped", hole: refusal::MULTI_DRAW_INDIRECT_UNAVAILABLE, addr: c.index_base });
+                count = caps.max_indirect_count.max(1);
             }
             if count > 1 && (stride % 4 != 0 || u64::from(stride) < record) {
                 return Err(Skip::of(refusal::MULTI_STRIDE));
@@ -1889,9 +1931,38 @@ impl DrawLane {
     /// register a location names; the translation reads it back as `gl_BaseInstance` (the base-instance form), which is
     /// the record's start instance. So with a slot any record start instance is what the game asked for; with none, a
     /// nonzero one has nowhere to go.
-    fn check_indirect(&self, cx: &mut Ctx<'_>, pair: &StagePair, issue: &Issue) -> Result<Vec<&'static str>, Skip> {
+    /// [`instance_slot_of`]; under `--run-all` (stand-in `instance_slot_from_packet`) a slot the header did not give (or two reads of
+    /// the header that differ) is the packet's own start-instance location: a user word of the vertex stage, or none.
+    fn instance_slot_run(&mut self, cx: &Ctx<'_>, issue: &Issue, pair: &StagePair) -> Result<Option<u8>, &'static str> {
+        match instance_slot_of(issue, pair) {
+            Err(refusal::INSTANCE_SLOT_UNREAD) if cx.unrun.run_all() => {
+                let Issue::Indirect { start_loc, args, .. } = issue else { return Err(refusal::INSTANCE_SLOT_UNREAD) };
+                let s = taint::StandIn { name: "instance_slot_from_packet", hole: refusal::INSTANCE_SLOT_UNREAD, addr: args.range.base };
+                if !self.stood.contains(&s) {
+                    self.stood.push(s);
+                }
+                Ok((*start_loc != 0).then(|| (*start_loc - GS_USER_DATA) as u8))
+            }
+            r => r,
+        }
+    }
+
+    fn check_indirect(&mut self, at: &At, cx: &mut Ctx<'_>, pair: &StagePair, issue: &Issue) -> Result<Vec<&'static str>, Skip> {
+        let _ = at;
         let Issue::Indirect { indexed, args, count, stride, index, start_loc } = issue else { return Ok(Vec::new()) };
-        let slotted = indirect_slot(pair, *start_loc).map_err(Skip::of)?;
+        let slotted = match indirect_slot(pair, *start_loc) {
+            // `--run-all` (stand-in `instance_slot_from_packet`): the header's start-instance slot was not read; the packet's own
+            // start-instance location names the user word the CP writes the start instance to (0: none), which is what the
+            // draw's slot is (the packet checks above name the location a register of the vertex stage's user data).
+            Err(refusal::INSTANCE_SLOT_UNREAD) if cx.unrun.run_all() => {
+                let s = taint::StandIn { name: "instance_slot_from_packet", hole: refusal::INSTANCE_SLOT_UNREAD, addr: args.range.base };
+                if !self.stood.contains(&s) {
+                    self.stood.push(s);
+                }
+                *start_loc != 0
+            }
+            r => r.map_err(Skip::of)?,
+        };
         // The record words are read only in a replay (the save holds the arena); a live engine reads no record.
         if !cx.unrun.is_replay() {
             return Ok(Vec::new());
@@ -1928,7 +1999,21 @@ impl DrawLane {
         for i in 0..u64::from(*count) {
             let at = GuestRange { base: args.range.base + i * u64::from(*stride), len: record as u64 };
             let mut bytes = [0u8; 20];
-            match cx.io.arena.read(at, &mut bytes[..record]) {
+            let mut read = cx.io.arena.read(at, &mut bytes[..record]);
+            // `--run-all`: a record in a range recorded device work wrote is read back (the walk reads it and calls again, stand-in
+            // `indirect_args_read_back`); when the asks are used up it reads as the CPU view holds it (`indirect_args_saved_bytes`).
+            if read == Err(super::compute::refusal::DESC_BLOCK_GPU_WRITTEN) && run_all {
+                let hole = if args_tainted { refusal::INDIRECT_ARGS_TAINTED_UNREAD } else { cs_refusal::DESC_BLOCK_GPU_WRITTEN };
+                if let Some(ask) = self.ask_read_back(cx, at.base, "indirect_args_read_back", hole) {
+                    return Err(ask);
+                }
+                self.stood.push(taint::StandIn { name: "indirect_args_saved_bytes", hole, addr: at.base });
+                read = cx.io.arena.read_stand_in(at, &mut bytes[..record]);
+            }
+            if read.is_ok() && self.read_back.overlaps(at.base, at.base + at.len) && !self.stood.iter().any(|t| t.name == "indirect_args_read_back") {
+                self.stood.push(taint::StandIn { name: "indirect_args_read_back", hole: if args_tainted { refusal::INDIRECT_ARGS_TAINTED_UNREAD } else { cs_refusal::DESC_BLOCK_GPU_WRITTEN }, addr: at.base });
+            }
+            match read {
                 Ok(()) => {
                     let word = |k: usize| u32::from_le_bytes([bytes[4 * k], bytes[4 * k + 1], bytes[4 * k + 2], bytes[4 * k + 3]]);
                     if word(vertex_word) != 0 {
@@ -1966,6 +2051,25 @@ impl DrawLane {
         Ok(notes)
     }
 
+    /// `--run-all` (stand-in `name`, covering `desc_block_gpu_written`): the word at `addr` lies in a range recorded device work
+    /// wrote, so the CPU view holds the frame start's bytes there. The walk is asked to read the range back (the window the
+    /// dispatch lane asks for, narrowed where the arena does not place it whole) and to call the draw again; the stand-in is
+    /// named for the command. Some(the skip that returns for the call); None: this word was asked for already, or the command
+    /// has used its asks.
+    fn ask_read_back(&mut self, cx: &Ctx<'_>, addr: u64, name: &'static str, hole: &'static str) -> Option<Skip> {
+        if self.asked.len() >= MAX_ASKS || self.asked.contains(&addr) {
+            return None;
+        }
+        let want = [1u64 << 20, 1 << 16, 1 << 12].into_iter().map(|w| GuestRange { base: addr & !(w - 1), len: w }).find(|r| cx.io.arena.locate(*r).is_ok()).unwrap_or(GuestRange { base: addr & !3, len: 4 });
+        for (s, e) in cx.io.arena.gpu_written_pieces(want) {
+            self.read_back.add(s, e);
+        }
+        self.asked.push(addr);
+        self.wants.push(want);
+        self.stood.push(taint::StandIn { name, hole, addr });
+        Some(Skip::of(refusal::READ_BACK_ASKED))
+    }
+
     fn run(&mut self, at: &At, c: &CommandCtx<'_>, cx: &mut Ctx<'_>, prepared: &mut Option<StagePair>) -> Result<Drawn, Skip> {
         let _ = at;
         let direct = matches!(c.opcode, op::DRAW_INDEX_AUTO | op::DRAW_INDEX_OFFSET_2 | op::DRAW_INDEX_2);
@@ -1988,20 +2092,61 @@ impl DrawLane {
         let Some(issue) = planned else { return Ok(Drawn::default()) };
         let regs = c.regs;
         self.stored.clear();
-        let mem = StageMem { arena: cx.io.arena, images: &*cx.images, sub: cx.io.arena.submission(at.queue, at.submit) };
-        let pair: &StagePair = match self.stages.prepare(regs, &mem) {
-            Ok(pair) => prepared.insert(pair),
-            Err(e) => {
-                // A draw whose registers write nothing and whose stages' code stores nothing is a metadata draw whatever the
-                // descriptors its stages read are (a block the GPU wrote this frame cannot be read, and no pixel of this
-                // draw depends on it): the same inert draw as below, decided from the code alone.
-                if inert_regs(regs) && matches!(self.stages.code_only(regs, &mem), Ok(stores) if stores.is_empty()) {
-                    self.plan_inert_depth(regs, cx);
-                    return Ok(Drawn::default());
+        let run_all = cx.unrun.run_all();
+        let mut saved = false;
+        let made = loop {
+            match self.stages.prepare(regs, &StageMem { arena: cx.io.arena, images: &*cx.images, sub: cx.io.arena.submission(at.queue, at.submit) }) {
+                Ok(p) => break Ok(p),
+                Err(e) => {
+                    // `--run-all`: a stage word in a range device work wrote. The walk reads the range back (what the recorded work
+                    // wrote there) and calls again; when the asks are used up the word reads as the CPU view holds it.
+                    let gpu_written = if run_all && e == refusal::STAGE_PREPARE_FAILED { self.stages.last_gpu_written() } else { None };
+                    match gpu_written {
+                        Some(addr) if !saved => match self.ask_read_back(cx, addr, "desc_words_read_back", cs_refusal::DESC_BLOCK_GPU_WRITTEN) {
+                            Some(ask) => break Err(ask),
+                            None => {
+                                saved = true;
+                                self.stages.set_saved_bytes(true);
+                            }
+                        },
+                        _ => {
+                            // A draw whose registers write nothing and whose stages' code stores nothing is a metadata draw whatever the
+                            // descriptors its stages read are (a block the GPU wrote this frame cannot be read, and no pixel of this
+                            // draw depends on it): the same inert draw as below, decided from the code alone.
+                            let mem = StageMem { arena: cx.io.arena, images: &*cx.images, sub: cx.io.arena.submission(at.queue, at.submit) };
+                            if inert_regs(regs) && matches!(self.stages.code_only(regs, &mem), Ok(stores) if stores.is_empty()) {
+                                if saved {
+                                    self.stages.set_saved_bytes(false);
+                                }
+                                self.plan_inert_depth(regs, cx);
+                                return Ok(Drawn::default());
+                            }
+                            break Err(Skip::of(e));
+                        }
+                    }
                 }
-                return Err(Skip::of(e));
             }
         };
+        if saved {
+            self.stages.set_saved_bytes(false);
+        }
+        self.stood.extend(self.stages.stand_ins());
+        let mut made = made?;
+        if run_all {
+            // Test-only stand-in: bind an unknown extent to the end of its arena run.
+            let _ = cx.images.take_stand_ins();
+            global_extent_stand_in(&mut made, cx);
+        }
+        let pair: &StagePair = prepared.insert(made);
+        // Words that were read back in this frame (by this draw's asks or an earlier draw's) are device results read into the CPU view.
+        for io in [Some(&pair.vertex), pair.pixel.as_ref()].into_iter().flatten() {
+            if let Some(&(base, _)) = io.reads.iter().find(|&&(b, l)| self.read_back.overlaps(b, b + l)) {
+                let s = taint::StandIn { name: "desc_words_read_back", hole: cs_refusal::DESC_BLOCK_GPU_WRITTEN, addr: base };
+                if !self.stood.iter().any(|t| t.name == s.name) {
+                    self.stood.push(s);
+                }
+            }
+        }
         for io in [Some(&pair.vertex), pair.pixel.as_ref()].into_iter().flatten() {
             for b in &io.bindings {
                 if let BindingKind::StorageImage(res) = b.kind {
@@ -2039,7 +2184,7 @@ impl DrawLane {
         let regs = c.regs;
         let indexed = issue.indexed();
         let sel = ColorSelect::of(regs, pair.pixel.as_ref().map_or(0, |p| p.mrt_mask));
-        let mut notes = match self.check_indirect(cx, pair, &issue) {
+        let mut notes = match self.check_indirect(at, cx, pair, &issue) {
             Ok(n) => n,
             Err(mut s) => {
                 // Best effort: where on screen the draw would have been.
@@ -2047,13 +2192,17 @@ impl DrawLane {
                 return Err(s);
             }
         };
-        let instance_slot = match instance_slot_of(&issue, pair) {
+        let instance_slot = match self.instance_slot_run(cx, &issue, pair) {
             Ok(slot) => slot,
             Err(name) => {
                 let area = targets::decode(regs, sel).ok().and_then(|(t, f)| area_of(regs, &t, &f, sel, indexed));
                 return Err(Skip { area, ..Skip::of(name) });
             }
         };
+        // `--run-all`: what the draw took in place of a refusal taints it (before anything is recorded for it).
+        for s in std::mem::take(&mut self.stood) {
+            cx.unrun.taint_stand_in(s);
+        }
         // The shared store is asked by the key of the form the draw needs; a pair the key could not be made for is refused by its name.
         let shared = match if instance_slot.is_some() { pair.key_indirect } else { pair.key } {
             Some(Err(name)) => {
@@ -2255,6 +2404,12 @@ impl DrawLane {
         let reads = reads::reads_of(&state, tgt, sel);
         let (over, rect) = (reads::overwrites_of(&state, tgt, sel, &reads), reads::rect_of(&state));
         self.refuse_old_reads(cx, regs, &reads, rect)?;
+        // `--run-all`: the image store's stand-ins this draw's fetches made are reasons it is tainted.
+        if cx.unrun.run_all() {
+            for (kind, addr) in cx.images.take_stand_ins() {
+                cx.unrun.taint_note(&kind, addr, &[]);
+            }
+        }
         // Reads that follow a skipped writer (after the checks above, so those keep their names): the draw refuses.
         check_unrun_reads(cx, pair, [&v_items, &p_items], issue)?;
         let group = self.group.as_ref().expect("a group is open");
@@ -2639,6 +2794,40 @@ impl DrawLane {
     }
 }
 
+/// The most a stand-in extent covers: what a storage buffer binding may hold at least (Vulkan `maxStorageBufferRange` is
+/// at least 2^27).
+const STAND_IN_EXTENT_MAX: u64 = 1 << 27;
+
+/// `--run-all` stand-in `global_extent_to_run_end`: a buffer whose extent the code does not bound (`Resolved::Global` with no
+/// extent) is bound from its base to the end of the arena run that holds it (at most `STAND_IN_EXTENT_MAX`), where the strict
+/// path refuses `buffer_unbounded:global_extent_unknown`. The draw is tainted by the stand-in and the refusal's name.
+fn global_extent_stand_in(pair: &mut StagePair, cx: &mut Ctx<'_>) {
+    let mut found: Vec<u64> = Vec::new();
+    for io in std::iter::once(&mut pair.vertex).chain(pair.pixel.as_mut()) {
+        for r in io.resources.iter_mut() {
+            let Resolved::Global(base, extent @ None) = r else { continue };
+            // The longest range from the base the arena places in one buffer (a range grows by dwords; the run is contiguous).
+            let (mut lo, mut hi) = (0u64, STAND_IN_EXTENT_MAX / 4);
+            while lo < hi {
+                let mid = (lo + hi).div_ceil(2);
+                if cx.io.arena.locate(GuestRange { base: *base, len: mid * 4 }).is_ok() {
+                    lo = mid;
+                } else {
+                    hi = mid - 1;
+                }
+            }
+            if lo > 0 {
+                *extent = Some(lo * 4);
+                found.push(*base);
+            }
+        }
+    }
+    for base in found {
+        cx.unrun.taint_note("stand_in:global_extent_to_run_end", base, &[]);
+        cx.unrun.taint_note(refusal::BUFFER_UNBOUNDED_GLOBAL, base, &[]);
+    }
+}
+
 /// Places a buffer resource for the descriptor: the arena offset aligned down to the device's storage alignment,
 /// the bias that remains, and the resource's info block in the SGPR data (as the old core fills it:
 /// `[bias, stride, bound bytes, structured limit]`). Returns (buffer, offset, range).
@@ -2663,6 +2852,13 @@ fn place_buffer(
 
 impl DrawConsumer for DrawLane {
     fn draw(&mut self, at: &At, c: &CommandCtx<'_>, cx: &mut Ctx<'_>) -> Verdict {
+        // A command asked for ranges is called again: what it asked and took stays with it.
+        if self.asking != Some(*at) {
+            self.asking = Some(*at);
+            self.asked.clear();
+            self.stood.clear();
+            self.wants.clear();
+        }
         let mut prepared = None;
         cx.unrun.taint_begin();
         match self.run(at, c, cx, &mut prepared) {
@@ -2681,6 +2877,10 @@ impl DrawConsumer for DrawLane {
             Err(s) => {
                 // What was found for it as tainted is dropped: it does not run (the survey names its reasons).
                 cx.unrun.taint_discard();
+                // Asking names no hole for this call: the walk calls again once the range is in the CPU view.
+                if s.name == refusal::READ_BACK_ASKED {
+                    return Verdict::Skip(s.name);
+                }
                 // The stages the refusal's notes and the replay report need (prepared here once, as the notes did).
                 let fresh;
                 // (The stages' own refusal, when they did not prepare: a reason of its own for the report.)
@@ -2728,6 +2928,10 @@ impl DrawConsumer for DrawLane {
         }
     }
 
+    fn take_wants(&mut self) -> Vec<GuestRange> {
+        std::mem::take(&mut self.wants)
+    }
+
     fn close(&mut self, _cx: &mut Ctx<'_>) {
         self.end_group();
         // Command buffer state is undefined when recording begins again (Vulkan spec, vkBeginCommandBuffer), and the
@@ -2738,6 +2942,7 @@ impl DrawConsumer for DrawLane {
     fn begin_frame(&mut self) {
         self.end_group();
         self.last = None;
+        self.read_back = Default::default();
         self.named.clear();
         self.wrote.clear();
         self.dev.begin_frame();

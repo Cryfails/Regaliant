@@ -169,6 +169,10 @@ impl seam::Arena for Spy {
         }
         self.inner.read(r, out)
     }
+    fn read_stand_in(&self, r: GuestRange, out: &mut [u8]) -> Result<(), &'static str> {
+        self.reads.borrow_mut().push(r);
+        self.inner.read(r, out)
+    }
     fn save_hole(&self, r: GuestRange) -> Option<&str> {
         self.inner.save_hole(r)
     }
@@ -2136,6 +2140,39 @@ fn a_nonzero_base_vertex_or_start_instance_refuses_and_gpu_written_words_are_nam
     set(&mut off_screen, 0x28208, (20 << 16) | 6000);
     assert_eq!(r.indexed_indirect(&off_screen, 0x40), Verdict::Done);
     assert!(r.holes.0.is_empty());
+}
+
+#[test]
+fn run_all_asks_for_device_written_indirect_args_to_be_read_back_then_reads_them_as_the_cpu_view_holds_them() {
+    let regs = index_regs(1);
+    // The walk is asked for the range, and the draw is called again once it is in the CPU view: it is recorded, tainted by the
+    // stand-in that names it.
+    let mut r = indexed_rig();
+    r.unrun.run_all = true;
+    r.arena.gpu_written.push(GuestRange { base: ARGS_AT, len: 0x1000 });
+    assert_eq!(r.indexed_indirect(&regs, 0x40), Verdict::Skip(refusal::READ_BACK_ASKED));
+    let wants = r.lane.take_wants();
+    assert_eq!(wants.len(), 1);
+    assert!(wants[0].base <= ARGS_AT + 0x40 && ARGS_AT + 0x40 < wants[0].base + wants[0].len, "{wants:?}");
+    assert!(r.holes.0.is_empty() && r.unrun.taint.cmds.is_empty(), "asking names no hole and taints nothing");
+    r.arena.gpu_written.clear();
+    assert_eq!(r.indexed_indirect(&regs, 0x40), Verdict::Done);
+    let kinds: Vec<&str> = r.unrun.taint.cmds[&3].iter().map(|t| t.kind.as_str()).collect();
+    assert!(kinds.contains(&"stand_in:indirect_args_read_back"), "{kinds:?}");
+    // The same word is asked once: when it is still device-written the next call reads it as the CPU view holds it.
+    let mut r = indexed_rig();
+    r.unrun.run_all = true;
+    r.arena.gpu_written.push(GuestRange { base: ARGS_AT, len: 0x1000 });
+    assert_eq!(r.indexed_indirect(&regs, 0x40), Verdict::Skip(refusal::READ_BACK_ASKED));
+    let _ = r.lane.take_wants();
+    assert_eq!(r.indexed_indirect(&regs, 0x40), Verdict::Done);
+    let kinds: Vec<&str> = r.unrun.taint.cmds[&3].iter().map(|t| t.kind.as_str()).collect();
+    assert!(kinds.contains(&"stand_in:indirect_args_saved_bytes"), "{kinds:?}");
+    // Where it must change nothing: without run-all nothing is asked and the draw is as it was (drawn, the words named after it).
+    let mut r = indexed_rig();
+    r.arena.gpu_written.push(GuestRange { base: ARGS_AT, len: 0x1000 });
+    assert_eq!(r.indexed_indirect(&regs, 0x40), Verdict::Done);
+    assert!(r.lane.take_wants().is_empty() && r.unrun.taint.cmds.is_empty());
 }
 
 #[test]

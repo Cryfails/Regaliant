@@ -17,8 +17,48 @@ pub type Rect = (u32, u32, u32, u32);
 /// The whole surface.
 pub const ALL: Rect = (0, 0, u32::MAX, u32::MAX);
 
+/// The stand-ins of the lax compute store (`direct/store/lax.rs`): `stand_in:lax_<form>`.
+pub const STAND_IN_LAX: &str = "stand_in:lax_";
+
 /// The most roots one reason lists (the others are counted, not listed).
 pub const MAX_ROOTS: usize = 8;
+
+/// The prefix of a stand-in's name in the taint record (`--run-all`): a test-only substitute for what the strict path
+/// refuses, named beside the hole it covers. Reachable only when the replay was given `--run-all`.
+pub const STAND_IN: &str = "stand_in:";
+
+/// A stand-in a command used: its name, the hole it covers (the strict path's refusal name) and the address it is about.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StandIn {
+    pub name: &'static str,
+    pub hole: &'static str,
+    pub addr: u64,
+}
+
+/// The stand-in a word read in `Guest::word` under `--run-all` names (the hole it covered: the kind noted in the lane's
+/// scratch), if it is one: a word in a range device work wrote read as the CPU view holds it, or a word in an arena gap
+/// read as zero.
+pub fn stand_in_of_lax(kind: &str) -> Option<StandIn> {
+    match kind {
+        "desc_block_gpu_written" => Some(StandIn { name: "desc_words_saved_bytes", hole: "desc_block_gpu_written", addr: 0 }),
+        "arena_gap" => Some(StandIn { name: "arena_gap_zero_word", hole: "arena_gap", addr: 0 }),
+        _ => None,
+    }
+}
+
+/// Each stand-in the tainted commands used, with how many commands used it.
+pub fn stand_in_counts(t: &Taint) -> BTreeMap<String, u64> {
+    let mut out: BTreeMap<String, u64> = BTreeMap::new();
+    for reasons in t.cmds.values() {
+        let mut seen: BTreeSet<&str> = BTreeSet::new();
+        for r in reasons {
+            if r.kind.starts_with(STAND_IN) && seen.insert(r.kind.as_str()) {
+                *out.entry(r.kind[STAND_IN.len()..].to_string()).or_default() += 1;
+            }
+        }
+    }
+    out
+}
 
 /// One reason a command ran tainted: a refusal-like name, an address it is about, and the commands (`At::seq`) whose
 /// missing or unproven writes it comes from. `Unrun::NO_CMD` stands for a CP operation the walk did not record. No roots:
@@ -170,6 +210,9 @@ pub fn tables(t: &Taint) -> String {
         *sets.entry(names.join(" + ")).or_default() += 1;
     }
     let mut out = String::new();
+    for (n, c) in stand_in_counts(t) {
+        let _ = writeln!(out, "stand_in {n} {c}");
+    }
     let _ = writeln!(out, "tainted_commands {} ({} distinct reason sets)", t.cmds.len(), sets.len());
     let mut k: Vec<(&&str, &u64)> = kinds.iter().collect();
     k.sort_by(|a, b| b.1.cmp(a.1).then(a.0.cmp(b.0)));
@@ -210,6 +253,43 @@ mod tests {
         assert_eq!(t.origin[&12], BTreeSet::from([4, 6]), "10 is replaced by what it came from");
         assert!(t.is_tainted(10) && t.is_tainted(12) && !t.is_tainted(4));
         assert!(!t.finish(13), "nothing found: clean");
+    }
+
+    #[test]
+    fn stand_ins_are_counted_once_per_command_by_name() {
+        let mut t = Taint::default();
+        t.note("desc_block_gpu_written", 0x10, &[]);
+        t.note("stand_in:desc_words_read_back", 0x10, &[]);
+        t.note("stand_in:desc_words_read_back", 0x20, &[]);
+        assert!(t.finish(1));
+        t.note("stand_in:count_clamped", 0x30, &[]);
+        t.note("stand_in:desc_words_read_back", 0x40, &[]);
+        assert!(t.finish(2));
+        t.note("unrun_writer_read", 0, &[1]);
+        assert!(t.finish(3));
+        let c = stand_in_counts(&t);
+        assert_eq!(c.get("desc_words_read_back"), Some(&2));
+        assert_eq!(c.get("count_clamped"), Some(&1));
+        assert_eq!(c.len(), 2);
+        assert!(tables(&t).contains("stand_in desc_words_read_back 2
+"));
+    }
+
+    #[test]
+    fn a_stand_in_names_itself_and_is_counted_once_per_command() {
+        let mut t = Taint::default();
+        t.note("stand_in:lax_wave_mode", 0x10, &[]);
+        t.note("store_miss", 0x10, &[]);
+        assert!(t.finish(3));
+        t.note("stand_in:lax_wave_mode", 0x20, &[]);
+        t.note("stand_in:lax_cross_lane", 0x20, &[]);
+        assert!(t.finish(4));
+        t.note("read_before_write", 0x30, &[]);
+        assert!(t.finish(5));
+        let c = stand_in_counts(&t);
+        assert_eq!(c.get("lax_wave_mode"), Some(&2));
+        assert_eq!(c.get("lax_cross_lane"), Some(&1));
+        assert_eq!(c.len(), 2);
     }
 
     #[test]

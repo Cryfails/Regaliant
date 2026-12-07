@@ -12,6 +12,7 @@ use super::compute::{self, AgcRegistry, GuestRange, Lookup, ProgramRegistry, con
 use super::draw::{CodeStore, Instance, StageIo, StageMem, StagePair, Stages, code_changed, instance_of_header, refusal};
 use super::guest::{Guest, Why};
 use super::issue::seam::{Arena, BufRef, Unrun};
+use super::issue::taint::{StandIn, stand_in_of_lax};
 use super::regs::Regs;
 use super::targets;
 use crate::gpu::desc::{Resolved, Tsharp, Vsharp};
@@ -236,6 +237,8 @@ struct Planned {
 pub struct Refuse {
     pub name: &'static str,
     pub detail: &'static str,
+    /// The guest address of the word a `desc_block_gpu_written` refusal is about (`--run-all` asks for it to be read back).
+    pub addr: Option<u64>,
 }
 
 /// The refusal of a T# whose TYPE field no image instruction defines: 0 is a buffer (V#) and 1 to 7 are reserved
@@ -249,7 +252,7 @@ fn image_type_name(ty: u32) -> &'static str {
 }
 
 fn failed(detail: &'static str) -> Refuse {
-    Refuse { name: refusal::STAGE_PREPARE_FAILED, detail }
+    Refuse { name: refusal::STAGE_PREPARE_FAILED, detail, addr: None }
 }
 
 /// The detail of a `desc_not_proven` refusal: the save hole kind that names the word (a static match over the kinds
@@ -279,7 +282,7 @@ fn refused(w: Why) -> Refuse {
     } else if w.verdict == cs_refusal::DESC_UNRESOLVED {
         failed("resource_dword_unresolvable")
     } else {
-        failed(w.verdict)
+        Refuse { addr: w.addr, ..failed(w.verdict) }
     }
 }
 
@@ -367,11 +370,15 @@ fn translated(insts: &[rdna::Inst], out: Output, plan: &Arc<Plan>, plan_key: u64
 struct Tried<'a> {
     inner: &'a dyn Arena,
     ranges: RefCell<Vec<(u64, u64)>>,
+    /// `--run-all` (stand-in `desc_words_saved_bytes`): a range device work wrote reads as the CPU view holds it.
+    saved: bool,
+    /// The reads that took it (address, length).
+    stood: RefCell<Vec<(u64, u64)>>,
 }
 
 impl<'a> Tried<'a> {
-    fn new(inner: &'a dyn Arena) -> Tried<'a> {
-        Tried { inner, ranges: RefCell::new(Vec::new()) }
+    fn new(inner: &'a dyn Arena, saved: bool) -> Tried<'a> {
+        Tried { inner, ranges: RefCell::new(Vec::new()), saved, stood: RefCell::new(Vec::new()) }
     }
 
     fn note(&self, r: GuestRange) {
@@ -390,7 +397,19 @@ impl Arena for Tried<'_> {
     }
     fn read(&self, r: GuestRange, out: &mut [u8]) -> Result<(), &'static str> {
         self.note(r);
+        if self.saved {
+            if self.inner.gpu_written(r) && self.inner.locate(r).is_ok() {
+                self.stood.borrow_mut().push((r.base, r.len));
+            }
+            return self.inner.read_stand_in(r, out);
+        }
         self.inner.read(r, out)
+    }
+    fn gpu_written(&self, r: GuestRange) -> bool {
+        self.inner.gpu_written(r)
+    }
+    fn gpu_written_pieces(&self, r: GuestRange) -> Vec<(u64, u64)> {
+        self.inner.gpu_written_pieces(r)
     }
     fn save_hole(&self, r: GuestRange) -> Option<&str> {
         self.inner.save_hole(r)
@@ -433,6 +452,8 @@ struct Facts {
     resources: Vec<Resolved>,
     sgpr: Result<Vec<u32>, Refuse>,
     reads: Vec<(u64, u64)>,
+    /// `--run-all`: the stand-ins the reads took (none otherwise).
+    stood: Vec<StandIn>,
 }
 
 /// Everything the arena-reading part of a stage's decode is a function of: the program (by content hash, with the plan's
@@ -447,6 +468,8 @@ struct MemoKey {
     user: [u32; 32],
     /// The submission the draw is in: a page the CPU rewrote reads as that submission's version (a replay; None live).
     sub: Option<u32>,
+    /// `--run-all`: the decode is the one made with the stand-in that reads device-written ranges as the CPU view holds them.
+    saved: bool,
 }
 
 /// The answer for a key, with the arena stamp it was made at and every range it tried. It stands while no page of
@@ -583,6 +606,13 @@ pub struct NativeStages {
     /// `reads` lists, `Guest::lax`); the scratch is where the guest notes them.
     run_all: bool,
     lax_scratch: RefCell<Vec<(u64, &'static str)>>,
+    /// `--run-all`: the asks to read device results back are used up: a stage's words in device-written ranges read as the CPU
+    /// view holds them (stand-in `desc_words_saved_bytes`), set by the draw lane for one retry.
+    saved_bytes: bool,
+    /// The guest address of the word the last refusal is about, when it is a range device work wrote (`Refuse::addr`).
+    last_addr: Option<u64>,
+    /// The stand-ins the stages of the last `prepare` took (`--run-all`).
+    stand_now: Vec<StandIn>,
     /// The detail of the last refusal.
     pub last_error: Option<&'static str>,
 }
@@ -617,6 +647,9 @@ impl NativeStages {
             none: Unrun::default(),
             run_all: false,
             lax_scratch: RefCell::new(Vec::new()),
+            saved_bytes: false,
+            last_addr: None,
+            stand_now: Vec::new(),
             last_error: None,
         }
     }
@@ -635,7 +668,7 @@ impl NativeStages {
         }
         let stamp = mem.arena.content_stamp();
         let lookup = self.registry.lookup(addr);
-        let tried = Tried::new(mem.arena);
+        let tried = Tried::new(mem.arena, false);
         let made = self.read_program(&tried, addr, lookup);
         let seen = stamp.map(|s| (s, tried.ranges.take()));
         self.code.insert(addr, ProgramRead { result: made.clone(), lookup, seen });
@@ -835,6 +868,7 @@ impl NativeStages {
         let planned = self.plan(&code, spec.user_sgprs, spec.user_base)?;
         let plan = &planned.plan;
         let facts = self.facts(mem, &code, &planned, &user, addr, (spec.user_sgprs, spec.user_base))?;
+        self.stand_now.extend(facts.stood.iter().copied());
         spec.resources = facts.spec_resources.clone();
         let resources = facts.resources.clone();
         Self::depth_views(mem, &planned, &resources, &mut spec);
@@ -847,7 +881,8 @@ impl NativeStages {
     /// everything they are a function of ([`MemoKey`]) while no page of the ranges the earlier decode tried changed since
     /// (the arena's own stamps; an arena with none is read every time). The reads go through [`Guest`] as before, logged.
     fn facts(&mut self, mem: &StageMem<'_>, code: &Code, planned: &Planned, user: &[u32; 32], addr: u64, counts: (u16, u16)) -> Result<Arc<Facts>, Refuse> {
-        let key = MemoKey { code: code.hash, user_sgprs: counts.0, user_base: counts.1, addr, user: *user, sub: mem.sub };
+        let saved = self.run_all && self.saved_bytes;
+        let key = MemoKey { code: code.hash, user_sgprs: counts.0, user_base: counts.1, addr, user: *user, sub: mem.sub, saved };
         if let Some(m) = self.memo.get(&key) {
             if mem.arena.unchanged_since(&m.tried, m.stamp) {
                 return m.out.clone();
@@ -855,14 +890,21 @@ impl NativeStages {
         }
         // The stamp is taken before the first read: a change after it makes the answer stale, never fresh.
         let stamp = mem.arena.content_stamp();
-        let tried = Tried::new(mem.arena);
+        let tried = Tried::new(mem.arena, saved);
         self.log.borrow_mut().clear();
+        self.lax_scratch.borrow_mut().clear();
+        let stood_extent: RefCell<Vec<StandIn>> = RefCell::new(Vec::new());
         let out = (|| -> Result<Arc<Facts>, Refuse> {
-            let guest = Guest { arena: &tried, written: &[], stale: &Default::default(), unrun: Some(&self.none), blanket: false, log: Some(&self.log), sub: mem.sub, lax: self.run_all.then_some(&self.lax_scratch) };
-            let (spec_resources, resources) = self.resolve(&guest, planned, user, addr)?;
+            let guest = Guest { arena: &tried, written: &[], stale: &Default::default(), unrun: Some(&self.none), blanket: false, log: Some(&self.log), sub: mem.sub, lax: self.run_all.then_some(&self.lax_scratch), saved: false };
+            let (spec_resources, resources) = self.resolve(&guest, planned, user, addr, &stood_extent)?;
             let sgpr = Self::sgpr_block(&guest, &planned.plan, user, addr);
             let reads = std::mem::take(&mut *self.log.borrow_mut());
-            Ok(Arc::new(Facts { spec_resources, resources, sgpr, reads }))
+            // `--run-all`: what the reads took in place of a refusal (device-written words read as the CPU view holds them,
+            // words in an arena gap read as zero, an unbounded pointer given an extent).
+            let mut stood: Vec<StandIn> = tried.stood.borrow().iter().map(|&(a, _)| StandIn { addr: a, ..stand_in_of_lax("desc_block_gpu_written").unwrap() }).collect();
+            stood.extend(self.lax_scratch.borrow().iter().filter(|(_, k)| *k == "arena_gap").map(|&(a, k)| StandIn { addr: a, ..stand_in_of_lax(k).unwrap() }));
+            stood.extend(stood_extent.borrow().iter().copied());
+            Ok(Arc::new(Facts { spec_resources, resources, sgpr, reads, stood }))
         })();
         if let Some(stamp) = stamp {
             self.memo.insert(key, Memo { stamp, tried: tried.ranges.take(), out: out.clone() });
@@ -888,7 +930,7 @@ impl NativeStages {
     }
 
     /// The descriptors of the plan's resources, read through the arena, and their specs.
-    fn resolve(&self, guest: &Guest<'_>, planned: &Planned, user: &[u32; 32], addr: u64) -> Result<(Vec<ResSpec>, Vec<Resolved>), Refuse> {
+    fn resolve(&self, guest: &Guest<'_>, planned: &Planned, user: &[u32; 32], addr: u64, stood: &RefCell<Vec<StandIn>>) -> Result<(Vec<ResSpec>, Vec<Resolved>), Refuse> {
         let plan = &planned.plan;
         let mut resources = Vec::with_capacity(plan.resources.len());
         let mut specs: Vec<ResSpec> = Vec::with_capacity(plan.resources.len());
@@ -905,7 +947,17 @@ impl NativeStages {
                 }
                 ResKind::Global => {
                     specs.push(ResSpec::Global);
-                    resources.push(Resolved::Global(u64::from(w[0]) | (u64::from(w[1]) << 32), res.extent.map(u64::from)));
+                    let base = u64::from(w[0]) | (u64::from(w[1]) << 32);
+                    let mut extent = res.extent.map(u64::from);
+                    // `--run-all` (stand-in `global_extent_arena_run`): a pointer the analysis found no extent for is bound from its
+                    // base as far as the arena holds bytes behind it (as a dispatch's unbounded pointer is, `SeamCompute::place`).
+                    if extent.is_none() && self.run_all {
+                        extent = global_extent_stand_in(guest.arena, base);
+                        if extent.is_some() {
+                            stood.borrow_mut().push(StandIn { name: "global_extent_arena_run", hole: refusal::BUFFER_UNBOUNDED_GLOBAL, addr: base });
+                        }
+                    }
+                    resources.push(Resolved::Global(base, extent));
                 }
                 ResKind::Image => {
                     let t = Tsharp::decode(&w);
@@ -1011,12 +1063,15 @@ impl NativeStages {
     /// Prepares the draw's stages (`Stages::prepare`), with the cause of a refusal in `last_error`.
     pub fn prepare_stages(&mut self, regs: &Regs, mem: &StageMem<'_>) -> Result<(StagePair, Option<NativeStage>, Option<NativeStage>), &'static str> {
         self.last_error = None;
+        self.last_addr = None;
+        self.stand_now.clear();
         let vs_addr = program_addr(sh(regs, ES_PGM_LO), sh(regs, ES_PGM_HI));
         let ps_addr = program_addr(sh(regs, PS_PGM_LO), sh(regs, PS_PGM_HI));
         let (instance, vs_header) = self.book.register(vs_addr);
         let (_, ps_header) = self.book.register(ps_addr);
         let fail = |this: &mut Self, r: Refuse| {
             this.last_error = Some(r.detail);
+            this.last_addr = r.addr;
             r.name
         };
         let vs = self.stage(StageKind::Vertex, regs, mem, vs_addr, None).map_err(|r| fail(self, r))?;
@@ -1061,6 +1116,18 @@ impl Stages for NativeStages {
         self.run_all = on;
     }
 
+    fn last_gpu_written(&self) -> Option<u64> {
+        self.last_addr.filter(|_| self.last_error == Some(cs_refusal::DESC_BLOCK_GPU_WRITTEN))
+    }
+
+    fn set_saved_bytes(&mut self, on: bool) {
+        self.saved_bytes = on;
+    }
+
+    fn stand_ins(&self) -> Vec<StandIn> {
+        self.stand_now.clone()
+    }
+
     fn code_only(&mut self, regs: &Regs, mem: &StageMem<'_>) -> Result<Vec<CodeStore>, &'static str> {
         let vs_addr = program_addr(sh(regs, ES_PGM_LO), sh(regs, ES_PGM_HI));
         let ps_addr = program_addr(sh(regs, PS_PGM_LO), sh(regs, PS_PGM_HI));
@@ -1099,6 +1166,20 @@ impl Stages for NativeStages {
         // A plan that failed was judged on the memory of its frame: the next frame judges its own.
         self.plans.retain(|_, p| p.is_ok());
     }
+}
+
+/// `--run-all` (stand-in `global_extent_arena_run`): how many bytes behind `base` the arena holds, at most
+/// `compute::UNBOUNDED_MAX` (the dispatch lane's rule for an unbounded pointer): the longest of the halving lengths the
+/// arena places. None: not even four bytes (the refusal stays).
+fn global_extent_stand_in(arena: &dyn Arena, base: u64) -> Option<u64> {
+    let mut n = compute::UNBOUNDED_MAX;
+    while n >= 4 {
+        if arena.locate(GuestRange { base, len: n }).is_ok() {
+            return Some(n);
+        }
+        n /= 2;
+    }
+    None
 }
 
 fn sh(regs: &Regs, i: u32) -> u32 {

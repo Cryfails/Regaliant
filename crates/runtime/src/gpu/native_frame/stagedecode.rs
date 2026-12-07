@@ -2080,8 +2080,9 @@ mod tests {
         assert_eq!(s.sgpr_data[..2], [TABLE as u32, (TABLE >> 32) as u32]);
         let cb = translate::code_base_offset(&s.tr.plan) as usize;
         assert_eq!(s.sgpr_data[cb..cb + 2], [PROGRAM as u32, (PROGRAM >> 32) as u32]);
-        // The vertex stage's one form has the clip control dword after its data (`Spec::clip_planes`).
-        assert_eq!(s.sgpr_data.len(), translate::clip_data_dwords(&s.tr.plan, s.tr.spec.clip_planes) as usize);
+        // The vertex stage's one form has the clip control dword after its blocks (`Spec::clip_planes`); the draw adds the bind
+        // block, the table block and that dword (`draw.rs`), so the stage's own data is the SGPR data only.
+        assert_eq!(s.sgpr_data.len(), translate::sgpr_data_dwords(&s.tr.plan) as usize);
     }
 
     /// A refusal is kept with the ranges it tried, the refused read's included: the same answer without reading, and

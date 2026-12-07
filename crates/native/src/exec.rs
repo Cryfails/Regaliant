@@ -2468,7 +2468,7 @@ impl Exec {
             }
         }
         let done = vkr(unsafe { self.gpu.device.get_semaphore_counter_value(self.timeline) }, "timeline value")?;
-        self.tl_done[0] = self.tl_done[0].max(done);
+        self.note_done(0, done)?;
         // (Retirements keyed by the join's values when the lanes are joined there.)
         let rdone = match self.join.as_ref() {
             Some(j) => vkr(unsafe { self.gpu.device.get_semaphore_counter_value(j.sem) }, "the join's value")?,
@@ -3357,8 +3357,20 @@ impl Exec {
         unsafe { self.rc.cmd_set_checkpoint(cb, self.marked) };
     }
 
-    /// The last checkpoints the queue's work passed, by stage: the dispatch
-    /// or draw it had reached.
+    /// Lane `l`'s value `d` read done, kept in `tl_done`. A value past what the lane submitted is a
+    /// lost device's (this driver reads its timelines as the largest value, so waits pass at once):
+    /// an error naming the loss, before anything is retired by it. (The report of the work in
+    /// flight, 20 s after the loss, showed lane 0 done to that value and only the last submission
+    /// in flight, run -155703.)
+    fn note_done(&mut self, l: usize, d: u64) -> Result<(), String> {
+        let submitted = if l == 0 { self.value } else { self.l1_value };
+        if d > submitted {
+            return Err(format!("timeline value: ERROR_DEVICE_LOST (lane {l} read as {d}, past the {submitted} submitted)"));
+        }
+        self.tl_done[l] = self.tl_done[l].max(d);
+        Ok(())
+    }
+
     /// The submissions not yet seen done, for a lost device's report: the last values seen done
     /// (both lanes') and the oldest 8 in flight with what each held (`SubWhat`). (A loss at an
     /// arrival with no fault reported, a full wait run out after 20 s, told nothing of the work
@@ -3377,6 +3389,8 @@ impl Exec {
         )
     }
 
+    /// The last checkpoints the queue's work passed, by stage: the dispatch
+    /// or draw it had reached.
     pub fn checkpoint_report(&self) -> String {
         let Some(c) = &self.gpu.ckpt else { return "no checkpoints (DS_NATIVE_EXEC_CHECKPOINTS=1 turns them on, where the driver has them)".into() };
         let n = unsafe { c.get_queue_checkpoint_data_len(self.gpu.queue) };
@@ -3884,7 +3898,7 @@ impl Exec {
             return Ok(());
         }
         if let Ok(d) = unsafe { self.gpu.device.get_semaphore_counter_value(tl) } {
-            self.tl_done[l] = self.tl_done[l].max(d);
+            self.note_done(l, d)?;
             if d >= v {
                 return Ok(());
             }

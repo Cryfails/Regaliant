@@ -4400,6 +4400,18 @@ fn alone_dma_log(what: &str, dst: u64, bytes: u64, src: u64) {
 
 static GUEST_TX: OnceLock<parking_lot::Mutex<std::sync::mpsc::Sender<(u64, Vec<GuestDone>)>>> = OnceLock::new();
 
+/// The guest thread saw the device lost: the executor gives its account at its next op, and its
+/// wait for room in the flip queue ends. (Both losses of 2026-12-07 were seen by the guest thread
+/// first, its waits passing at once on work the GPU never ran, and told 20 s later, once the
+/// executor's own wait ran out, with nothing of the work in flight then: runs -135450, -155703.)
+static GUEST_SAW_LOST: AtomicBool = AtomicBool::new(false);
+
+fn guest_saw_lost(v: u64, how: &str) {
+    if !GUEST_SAW_LOST.swap(true, Ordering::Relaxed) {
+        crate::warn!("native exec: alone mode's guest thread: the device lost at timeline value {v} ({how})");
+    }
+}
+
 /// Alone mode's guest thread: each batch of effects made in order once the executor's timeline
 /// semaphore reaches its value.
 fn guest_send(dev: ash::Device, sem: ash::vk::Semaphore, v: u64, acts: Vec<GuestDone>) {
@@ -4418,8 +4430,20 @@ fn guest_send(dev: ash::Device, sem: ash::vk::Semaphore, v: u64, acts: Vec<Guest
                             Err(ash::vk::Result::TIMEOUT) if !crate::gpu::shutting_down() => continue,
                             Err(e) => {
                                 crate::warn!("native exec: alone mode's guest thread: waiting for the GPU failed ({e:?})");
+                                if e == ash::vk::Result::ERROR_DEVICE_LOST {
+                                    guest_saw_lost(v, "its wait failed");
+                                }
                                 break;
                             }
+                        }
+                    }
+                    // (A lost device's timeline reads as the largest value on this driver, and
+                    // waits on it pass at once: `GUEST_SAW_LOST`.)
+                    if !GUEST_SAW_LOST.load(Ordering::Relaxed) {
+                        match unsafe { dev.get_semaphore_counter_value(sem) } {
+                            Ok(u64::MAX) => guest_saw_lost(v, "the timeline read as the largest value"),
+                            Err(ash::vk::Result::ERROR_DEVICE_LOST) => guest_saw_lost(v, "the timeline's read failed"),
+                            _ => {}
                         }
                     }
                     let waited = tw.elapsed();
@@ -6258,6 +6282,17 @@ static ITEM_RUNS_PREV: parking_lot::Mutex<[u64; 15]> = parking_lot::Mutex::new([
 /// The walk's members with a written buffer of their own (`shadow::item_runs_written`).
 static ITEM_RUNS_WRITTEN: AtomicU64 = AtomicU64::new(0);
 static ITEM_RUNS_WRITTEN_PREV: AtomicU64 = AtomicU64::new(0);
+/// The executor's members run with their program's batched pipeline over a first that ran with
+/// its own (`Run::dispatch_member`), and their count at the last report.
+static MEMBERS_BATCHED: AtomicU64 = AtomicU64::new(0);
+static MEMBERS_BATCHED_PREV: AtomicU64 = AtomicU64::new(0);
+
+/// `DS_NATIVE_ITEM_RUNS_BATCHED=0`: a member always runs with its first's pipeline, as before
+/// 2026-12-07 evening (`MEMBERS_BATCHED`).
+fn members_batched_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_NATIVE_ITEM_RUNS_BATCHED").ok().as_deref() != Some("0"))
+}
 
 /// The item runs' report (`shadow::item_runs`): a flip's counts in the last `fl` flips.
 fn item_runs_report(fl: f64) {
@@ -6289,7 +6324,9 @@ fn item_runs_report(fl: f64) {
         let n = |k: usize| d[2 * k + 1] as f64 / fl.max(1.0);
         crate::info!("native exec: item runs' cost, a flip in the last {fl:.0} flips: the records' thread {:.2} us a member ({:.0}, {:.2} ms) and {:.2} us a whole dispatch ({:.0}, {:.2} ms); the walk {:.2} us a member ({:.0}, {:.2} ms) and {:.2} a whole dispatch ({:.0}, {:.2} ms); the executor {:.2} us a member ({:.0}, {:.2} ms) and {:.2} a whole dispatch ({:.0}, {:.2} ms), each from its op's start (its snapshot's part with it)", us(0), n(0), ms(0), us(1), n(1), ms(1), us(2), n(2), ms(2), us(3), n(3), ms(3), us(4), n(4), ms(4), us(5), n(5), ms(5));
     }
-    crate::info!("native exec: item runs, a flip in the last {fl:.0} flips: the records' thread {:.0} members, {:.0} runs begun; no member for the shape {:.1}, a failed read {:.1}, a written resource {:.1}, an image {:.1}, a format {:.1}, a buffer outside {:.1}; checked {:.0} as the whole writer's, {:.1} unlike it; the walk's members {:.0}; the executor's {:.0} over their run's first (checked {:.0} as the full path's, {:.1} unlike it), {:.1} run as any dispatch", d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7], d[8], d[9], d[10], d[11], d[12], d[13], d[14]);
+    let mb = MEMBERS_BATCHED.load(Ordering::Relaxed);
+    let mb = mb.saturating_sub(MEMBERS_BATCHED_PREV.swap(mb, Ordering::Relaxed)) as f64 / fl.max(1.0);
+    crate::info!("native exec: item runs, a flip in the last {fl:.0} flips: the records' thread {:.0} members, {:.0} runs begun; no member for the shape {:.1}, a failed read {:.1}, a written resource {:.1}, an image {:.1}, a format {:.1}, a buffer outside {:.1}; checked {:.0} as the whole writer's, {:.1} unlike it; the walk's members {:.0}; the executor's {:.0} over their run's first (checked {:.0} as the full path's, {:.1} unlike it; {mb:.0} with the batched pipeline over a first that ran with its own), {:.1} run as any dispatch", d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7], d[8], d[9], d[10], d[11], d[12], d[13], d[14]);
 }
 
 /// Records gathered before they go to the grave's thread (`Run::grave_flush`; at every flip too).
@@ -12358,7 +12395,7 @@ impl Run {
             if r == Err(videoout::ERR_FLIP_QUEUE_FULL) {
                 self.ex.flush()?;
                 let tq = Instant::now();
-                while r == Err(videoout::ERR_FLIP_QUEUE_FULL) && !crate::gpu::shutting_down() {
+                while r == Err(videoout::ERR_FLIP_QUEUE_FULL) && !crate::gpu::shutting_down() && !GUEST_SAW_LOST.load(Ordering::Relaxed) {
                     std::thread::sleep(Duration::from_micros(500));
                     r = videoout::reserve_flip(handle, index, arg, tag);
                 }
@@ -14422,6 +14459,9 @@ impl Run {
         doing(OP_KINDS[op_kind(&o)]);
         self.op_n += 1;
         // (Lost where main's code saw it first, an upload's submit: the account all the same.)
+        if self.lost.is_none() && GUEST_SAW_LOST.load(Ordering::Relaxed) {
+            self.report_lost(q, "lost as the guest thread saw it (ERROR_DEVICE_LOST)");
+        }
         if self.lost.is_none() && crate::gpu::exec::DEVICE_LOST.load(Ordering::Relaxed) {
             self.report_lost(q, "lost as main's code saw it");
         }
@@ -16523,6 +16563,23 @@ impl Run {
         let (key, pkey) = match self.member_tpl.as_ref() {
             Some(t) => (t.key, t.pkey),
             None => return Err(d),
+        };
+        // (A small direct member of a batchable program whose first ran with the program's own
+        // pipeline (its groups past a run's): the batched pipeline where it is made, so that the
+        // members join runs as small dispatches do (`Exec::dispatch`; the record is the same for
+        // both). Before, a run whose first was large ran every member alone: one program's ~1,000
+        // dispatches of 1-64 groups a flip, ~10 us each in the GPU profile of -103037.)
+        let key = match d.groups {
+            Groups::Direct(g) if !key.5 && g[1] == 1 && g[2] == 1 && g[0] >= 1 && g[0] <= ::native::exec::RUN_SMALL && members_batched_on() && runs_on() && alone() && runs_for(d.prog.hash) && self.batchable.contains(&pkey) => {
+                let b = (key.0, key.1, key.2, key.3, key.4, true);
+                if self.pipes.get(&b).is_some_and(|p| p.is_some()) {
+                    MEMBERS_BATCHED.fetch_add(1, Ordering::Relaxed);
+                    b
+                } else {
+                    key
+                }
+            }
+            _ => key,
         };
         if !self.pipes.get(&key).is_some_and(|p| p.is_some()) {
             return Err(d);

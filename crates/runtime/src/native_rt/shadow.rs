@@ -1425,6 +1425,11 @@ pub(crate) fn made_cs(id: u64) -> bool {
     MADE_CS.lock().as_ref().is_some_and(|a| a.contains(&id))
 }
 
+/// The compute programs made so far (`MADE_CS`).
+pub(crate) fn made_cs_ids() -> Vec<u64> {
+    MADE_CS.lock().as_ref().map(|a| a.iter().copied().collect()).unwrap_or_default()
+}
+
 fn decode_ahead_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| walk_thread() && std::env::var("DS_NATIVE_DECODE_AHEAD").ok().as_deref() != Some("0"))

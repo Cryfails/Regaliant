@@ -138,6 +138,32 @@ pub(super) enum Variant {
     Gfx { vs: u64, ps: Option<u64>, vclasses: Vec<(usize, NumClass)>, pclasses: Vec<(usize, NumClass)>, desc: ::native::exec::GfxDesc, ps_state: PsState, vs_wave64: bool, base_instance: Option<u16> },
 }
 
+/// The compute programs the title made in the last run (`made-cs.txt` beside the variants, an
+/// identity in hex a line), read once at the first call, before this run's are saved over them:
+/// the next form of the preparation in play starts the kept compute variants of these at the
+/// executor's start and the others at their making (NATIVE-DESIGN.md 11).
+pub(super) fn last_made_cs() -> &'static HashSet<u64> {
+    static LAST: OnceLock<HashSet<u64>> = OnceLock::new();
+    LAST.get_or_init(|| {
+        let Some(s) = STORE.get() else { return HashSet::new() };
+        std::fs::read_to_string(s.dir.join("made-cs.txt")).unwrap_or_default().lines().filter_map(|l| u64::from_str_radix(l.trim(), 16).ok()).collect()
+    })
+}
+
+/// This run's made compute programs saved for the next run (`last_made_cs`): whole under another
+/// name, then renamed.
+pub(super) fn save_made_cs(ids: &[u64]) {
+    let Some(s) = STORE.get() else { return };
+    let _ = last_made_cs();
+    let mut v = ids.to_vec();
+    v.sort_unstable();
+    let text: String = v.iter().map(|id| format!("{id:016x}\n")).collect();
+    let tmp = s.dir.join("made-cs.txt.tmp");
+    if std::fs::write(&tmp, text).is_ok() {
+        let _ = std::fs::rename(&tmp, s.dir.join("made-cs.txt"));
+    }
+}
+
 /// A variant the executor made, kept unless it already is.
 pub(super) fn note(v: &Variant) {
     let Some(s) = STORE.get() else { return };

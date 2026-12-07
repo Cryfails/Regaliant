@@ -15163,8 +15163,18 @@ impl Run {
                         let (vi, vs, ps, fo, lk, wh, cs) = (m(&h[0]), m(&h[1]), m(&h[2]), m(&h[3]), m(&linked), m(&whole), m(&comp));
                         let (acs, amet, amade, agx, gn) = (m(&ahead_cs), m(&ahead_met), m(&ahead_made), m(&ahead_gfx), m(&general));
                         let all = ::native::gpu::pipeline_mem(&[]).1;
+                        // (This run's made compute programs saved for the next run when they grew,
+                        // and those the last run did not make: the next form would build their
+                        // variants at their making.)
+                        let made = super::shadow::made_cs_ids();
+                        static SAVED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+                        if made.len() != SAVED.swap(made.len(), Ordering::Relaxed) {
+                            super::prep::save_made_cs(&made);
+                        }
+                        let last = super::prep::last_made_cs();
+                        let made_new = made.iter().filter(|id| !last.contains(id)).count();
                         let f = |x: (u64, u64), n: usize| format!("{:.1} MiB ({} of {n})", x.0 as f64 / (1u64 << 20) as f64, x.1);
-                        crate::info!("native exec: the pipelines' memory as the driver reports it: {:.1} MiB in {} pipelines; libraries: vertex stages {}, pixel stages {}, vertex inputs and fragment outputs {}; linked {}; whole {}; compute {} and their general forms {}; built ahead and not taken: compute {} of programs the look-ahead met, {} of programs the title made and it has not met, {} of {} programs the title has not made, graphics {} ({prep_left} of them the preparation's)", all.0 as f64 / (1u64 << 20) as f64, all.1, f(vs, h[1].len()), f(ps, h[2].len()), f((vi.0 + fo.0, vi.1 + fo.1), h[0].len() + h[3].len()), f(lk, linked.len()), f(wh, whole.len()), f(cs, comp.len()), f(gn, general.len()), f(amet, ahead_met.len()), f(amade, ahead_made.len()), f(acs, ahead_cs.len()), unmet.len(), f(agx, ahead_gfx.len()));
+                        crate::info!("native exec: the pipelines' memory as the driver reports it: {:.1} MiB in {} pipelines; libraries: vertex stages {}, pixel stages {}, vertex inputs and fragment outputs {}; linked {}; whole {}; compute {} and their general forms {}; built ahead and not taken: compute {} of programs the look-ahead met, {} of programs the title made and it has not met, {} of {} programs the title has not made, graphics {} ({prep_left} of them the preparation's); compute programs the title made {} ({made_new} not made by the last run)", all.0 as f64 / (1u64 << 20) as f64, all.1, f(vs, h[1].len()), f(ps, h[2].len()), f((vi.0 + fo.0, vi.1 + fo.1), h[0].len() + h[3].len()), f(lk, linked.len()), f(wh, whole.len()), f(cs, comp.len()), f(gn, general.len()), f(amet, ahead_met.len()), f(amade, ahead_made.len()), f(acs, ahead_cs.len()), unmet.len(), f(agx, ahead_gfx.len()), made.len());
                     }
                 } else if continuous() && !WINDOWS.load(Ordering::Relaxed) && (self.flips % 600 == 0 || self.last_rep.as_ref().is_none_or(|r| r.at.elapsed() >= Duration::from_secs(10))) {
                     self.report_time();
@@ -15725,6 +15735,14 @@ impl Run {
             self.prebuild = Some(Prebuild::start(self.ex.pipe_factory()));
         }
         let part = self.ex.gpu.partitioned;
+        // (The kept compute variants of programs the last run made: the next form's start,
+        // NATIVE-DESIGN.md 11.)
+        let last = super::prep::last_made_cs();
+        let (lc, lt) = vars.iter().fold((0u64, 0u64), |(a, b), v| match v {
+            super::prep::Variant::Cs { prog, .. } => (a + last.contains(prog) as u64, b + 1),
+            _ => (a, b),
+        });
+        crate::info!("native prep: {lc} of the {lt} kept compute variants are of programs the last run made ({} programs)", last.len());
         let Some(pb) = self.prebuild.as_mut() else { return };
         let (mut nc, mut ng) = (0u64, 0u64);
         for v in vars {

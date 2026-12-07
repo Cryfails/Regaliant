@@ -540,7 +540,7 @@ pub(super) fn image_dims(u: &ImageUse) -> Vec<ImageDim> {
 }
 
 /// The `ResSpec` choices of one image resource, in a fixed order: one for a plain image, whatever its T# is (the one form,
-/// `stagedecode::one_form_images`), a table keeps its three classes (it is the resource tables' part).
+/// `stagedecode::one_form_images`), a table too (an unfiltered one is of no one class: each entry names its own).
 ///
 /// * the dimension is the instruction's DIM, and a cube is always a cube array (a single cube reads layer 0: Vulkan,
 ///   textures.adoc, the layer is `clamp(RNE(a), 0, layerCount - 1)`; the draw makes a CUBE_ARRAY view of every cube T#);
@@ -553,8 +553,11 @@ pub(super) fn image_choices(u: &ImageUse, table: bool) -> Vec<ResSpec> {
     let mut out: Vec<ResSpec> = Vec::new();
     for dim in image_dims(u) {
         if table {
-            for &class in image_classes(u) {
-                out.push(ResSpec::Image { dim, class, depth: false });
+            // One form for a table too: an unfiltered table is of no one class (`NumClass::Any`, each entry names its own,
+            // `rdna::translate::TABLE_CLASS_SHIFT`), a filtered one is float.
+            let one = ResSpec::Image { dim, class: if u.class_agnostic() { NumClass::Any } else { NumClass::Float }, depth: false };
+            if !out.contains(&one) {
+                out.push(one);
             }
             continue;
         }
@@ -908,16 +911,17 @@ mod tests {
     }
 
     #[test]
-    fn a_plain_image_is_one_class_agnostic_form_and_a_table_keeps_its_classes() {
+    fn a_plain_image_and_a_table_are_one_class_agnostic_form() {
         // A load names no number type: one form whatever the T#'s format, and a cube is a cube array.
         let load = ImageUse { dims: [1u8].into(), ..ImageUse::default() };
         assert_eq!(image_choices(&load, false), vec![ResSpec::Image { dim: ImageDim::D2, class: NumClass::Any, depth: false }]);
         let cube_store = ImageUse { dims: [3u8].into(), written: true, ..ImageUse::default() };
         assert_eq!(image_choices(&cube_store, false), vec![ResSpec::Image { dim: ImageDim::CubeArray, class: NumClass::Any, depth: false }]);
-        // A filtered or compared image stays float; a table of plain images keeps three classes.
+        // A filtered or compared image stays float; a table of plain images is one form of no one class too.
         let filtered = ImageUse { dims: [1u8].into(), filtered: true, ..ImageUse::default() };
         assert_eq!(image_choices(&filtered, false), vec![ResSpec::Image { dim: ImageDim::D2, class: NumClass::Float, depth: false }]);
-        assert_eq!(image_choices(&load, true).len(), 3);
+        assert_eq!(image_choices(&load, true), vec![ResSpec::Image { dim: ImageDim::D2, class: NumClass::Any, depth: false }]);
+        assert_eq!(image_choices(&filtered, true), vec![ResSpec::Image { dim: ImageDim::D2, class: NumClass::Float, depth: false }]);
     }
 
     #[test]

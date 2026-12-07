@@ -127,7 +127,8 @@ pub mod refusal {
     pub const IMAGE_TABLE_UNCHECKED: &str = "image_table_extent_unknown:v_sharp_unchecked";
     /// An image table of no entry.
     pub const IMAGE_TABLE_EMPTY: &str = "image_table_entries_out_of_range:none";
-    /// An image table of more than the `IMAGE_TABLE_LEN` entries the translation indexes.
+    /// An image table of more than the `IMAGE_TABLE_MAX` entries a command's block holds (or, in a program of its own descriptor set, more than the
+    /// `IMAGE_TABLE_LEN` of its array).
     pub const IMAGE_TABLE_OVER: &str = "image_table_entries_out_of_range:over_limit";
     /// An image table the program writes (a table is read only).
     pub const IMAGE_TABLE_WRITTEN: &str = "image_table_written";
@@ -189,7 +190,7 @@ pub fn table_entries(ptr_form: bool, written: bool, bytes: Option<u64>) -> Resul
     let bytes = bytes.ok_or(if ptr_form { refusal::IMAGE_TABLE_EXTENT } else { refusal::IMAGE_TABLE_UNCHECKED })?;
     match bytes / 32 {
         0 => Err(refusal::IMAGE_TABLE_EMPTY),
-        n if n > u64::from(tr::IMAGE_TABLE_LEN) => Err(refusal::IMAGE_TABLE_OVER),
+        n if n > u64::from(tr::IMAGE_TABLE_MAX) => Err(refusal::IMAGE_TABLE_OVER),
         n => Ok(n),
     }
 }
@@ -1191,7 +1192,7 @@ enum Bound {
     Sampler { res: usize, binding: u32, sampler: vk::Sampler, words: [u32; 4] },
     /// An image table of a bindless program: `binding` is the array its entries are elements of; each usable entry has
     /// its surface, the others their reason (index, why, T# base) for the refusal ring's notes.
-    Table { res: usize, binding: u32, spec: ResSpec, entries: Vec<(u32, [u32; 8], Surface)>, failed: Vec<(u32, String, u64)>, len: u32 },
+    Table { res: usize, binding: u32, spec: ResSpec, entries: Vec<(u32, [u32; 8], Surface)>, failed: Vec<(u32, String, u64)>, len: u32, classed: Option<[u32; 3]>, over: u32 },
 }
 
 /// How an image table's entries are had: read by the CPU (every word of them in the save, or written by a command the CPU has the
@@ -1205,8 +1206,7 @@ pub(super) enum TableRead {
 }
 
 /// The entries of the image table resource `res`: T#s of 32 bytes from the table's base, as many as `table_entries` proves (a
-/// V#'s range check, or the length the analysis proved for a pointer; at most `tr::IMAGE_TABLE_LEN`, the length of the table
-/// block; a table whose length is not proven is refused by the name `table_entries` gives, never cut at a guess). The count
+/// V#'s range check, or the length the analysis proved for a pointer; at most `tr::IMAGE_TABLE_MAX`, the most a command's block holds; a table whose length is not proven is refused by the name `table_entries` gives, never cut at a guess). The count
 /// does not depend on the contents, so a table a shader wrote is resolved over the same count. An entry is usable when its
 /// words read, it has a base and a format the device has, a dimension, and the dimension of the first usable entry. A word the
 /// save does not prove refuses the dispatch (as every descriptor word does); any other unreadable word is an unusable entry,
@@ -1293,12 +1293,80 @@ pub(super) fn read_table(guest: &Guest<'_>, res: &rdna::analysis::Resource, user
     Ok(TableRead::Cpu(entries, unread))
 }
 
+/// Whether an image of spec `have` (the T#'s own, `image_spec`) is one the stored translation's spec `want` takes: the same spec, or a
+/// spec of no one class (`NumClass::Any`) of the same dimension (the shader picks the variable of the view's class).
+pub(super) fn spec_fits(want: ResSpec, have: ResSpec) -> bool {
+    match (want, have) {
+        (ResSpec::Image { dim, class: NumClass::Any, depth }, ResSpec::Image { dim: d, depth: dp, .. }) => dim == d && depth == dp,
+        _ => want == have,
+    }
+}
+
+/// Where entry `k` of an image table is in the command's block: in the table's fixed part from `at` (its first `IMAGE_TABLE_LEN`
+/// entries) or from `over` on (the rest: `table_rows`).
+pub(super) fn table_entry_at(at: u32, over: u32, k: u32) -> u32 {
+    if k < tr::IMAGE_TABLE_LEN { at + k } else { over + (k - tr::IMAGE_TABLE_LEN) }
+}
+
+/// The row of image table resource `res` in the bind block (`tr::TABLE_ROW_LEN`, `tr::TABLE_ROW_OVERFLOW`): the table's `n` entries,
+/// and where its entries past `IMAGE_TABLE_LEN` are, which the block is lengthened by (they go after everything the block has).
+/// Returns that place (0 for a table of no such entries). Cost: nothing for a table of up to `IMAGE_TABLE_LEN` entries, and one
+/// dword of the block for each entry past them.
+pub(super) fn table_rows(block: &mut Vec<u32>, plan: &Plan, res: usize, n: usize) -> u32 {
+    let row = tr::bind_info_offset(plan) as usize + tr::BIND_INFO_DWORDS as usize * res;
+    let over = if n > tr::IMAGE_TABLE_LEN as usize {
+        let at = block.len();
+        block.resize(at + n - tr::IMAGE_TABLE_LEN as usize, 0);
+        at as u32
+    } else {
+        0
+    };
+    block[row + tr::TABLE_ROW_OVERFLOW as usize] = over;
+    block[row + tr::TABLE_ROW_LEN as usize] = n as u32;
+    over
+}
+
 /// The jobs of a device-resolved image table: one per entry, each writing the bindless index of its T# into its entry of the
 /// command's table block (`bindless::table_block` writes the entries the CPU knows). An entry the device cannot have is the null
 /// slot and no hole (`Job::table_entry`): the shader's own refusal names the entry when a lane selects it.
-fn table_jobs(plan: &Plan, res: usize, binding: u32, entries: Vec<[Src; 8]>) -> Vec<Job> {
+fn table_jobs(plan: &Plan, res: usize, binding: u32, spec: ResSpec, over: u32, entries: Vec<[Src; 8]>) -> Vec<Job> {
     let at = tr::table_block_offset(plan) + tr::IMAGE_TABLE_LEN * tr::table_slot(plan, res);
-    entries.into_iter().enumerate().map(|(k, w)| Job::table_entry(w.to_vec(), at + k as u32, binding)).collect()
+    let classed = matches!(spec, ResSpec::Image { class: NumClass::Any, .. });
+    entries
+        .into_iter()
+        .enumerate()
+        .map(|(k, w)| {
+            let k = k as u32;
+            let out = table_entry_at(at, over, k);
+            if classed { Job::table_entry_classed(w.to_vec(), out, binding) } else { Job::table_entry(w.to_vec(), out, binding) }
+        })
+        .collect()
+}
+
+/// The mip block row of one storage image bound per level (`rdna::translate::mip_block_offset`): the bindless index of the storage view
+/// of each level from the T#'s base level, `views` in level order (the views past the T#'s last level repeat the last; the
+/// translation clamps the level to the row). Each view's entry is keyed by the T# words of its level (the T#'s base level field set to
+/// the level), as the CPU's decode of that level's descriptor makes it. Cost: one slot lookup per level, a descriptor write once per view.
+pub(super) fn mip_block_row(
+    words: &[u32; 8], views: &[vk::ImageView], binding: u32,
+    slot_of: &mut dyn FnMut(vk::ImageView, Key) -> Result<super::bindless::Slot, &'static str>,
+) -> Result<[u32; tr::MIP_VIEWS as usize], &'static str> {
+    let base_level = Tsharp::decode(words).base_level;
+    let mut row = [0u32; tr::MIP_VIEWS as usize];
+    let mut last = 0;
+    for (k, at) in row.iter_mut().enumerate() {
+        if let Some(&view) = views.get(k) {
+            let mut wk = *words;
+            wk[3] = (wk[3] & !(0xf << 12)) | ((base_level + k as u32) << 12);
+            let slot = slot_of(view, Key::tsharp(&wk, Purpose::Storage))?;
+            if slot.binding != binding {
+                return Err(super::bindless::BINDING_DIFFERS);
+            }
+            last = slot.index;
+        }
+        *at = last;
+    }
+    Ok(row)
 }
 
 impl Bound {
@@ -1922,6 +1990,10 @@ impl SeamCompute {
                         if !bindless {
                             return Err(Why::at(super::resolve::refusal::NOT_BINDLESS, first));
                         }
+                        // One index for the whole image: the per-level views of a mip-selecting storage image are not looked up by the device.
+                        if slot.mips {
+                            return Err(Why::named(refusal::STORAGE_MIPS, "storage_mips_gpu_words", first));
+                        }
                         let out = (tr::bind_info_offset(plan) as usize + tr::BIND_INFO_DWORDS as usize * i) as u32;
                         jobs.push(match (res.kind, res.written) {
                             (ResKind::Image, true) => Job::storage_image(gpu_words, out, slot.binding),
@@ -1936,7 +2008,7 @@ impl SeamCompute {
                             return Err(Why::at(super::resolve::refusal::NOT_BINDLESS, first));
                         }
                         match read_table(&guest, res, &user, code_base, false)? {
-                            TableRead::Device(entries) => jobs.extend(table_jobs(plan, i, slot.binding, entries)),
+                            TableRead::Device(entries) => jobs.extend(table_jobs(plan, i, slot.binding, slot.spec, table_rows(&mut block, plan, i, entries.len()), entries)),
                             TableRead::Cpu(..) => return Err(Why::at(super::resolve::refusal::REFUSED, first)),
                         }
                     }
@@ -2098,7 +2170,7 @@ impl SeamCompute {
                             if !bindless {
                                 return Err(Why::at(super::resolve::refusal::NOT_BINDLESS, at.packet));
                             }
-                            jobs.extend(table_jobs(plan, i, slot.binding, entries));
+                            jobs.extend(table_jobs(plan, i, slot.binding, slot.spec, table_rows(&mut block, plan, i, entries.len()), entries));
                             continue;
                         }
                     };
@@ -2114,7 +2186,7 @@ impl SeamCompute {
                         };
                         // An entry that is not the stored program's kind of view is never bound as another kind.
                         let bound_as = match image_spec(t) {
-                            Ok(spec) if spec == slot.spec => match super::draw::table_entry_unproven(&cx.unrun, &*cx.images, &t.raw) {
+                            Ok(spec) if spec_fits(slot.spec, spec) => match super::draw::table_entry_unproven(&cx.unrun, &*cx.images, &t.raw) {
                                 Some(name) => Err(name),
                                 None => cx.images.texture_used(&mut cx.io, &t.raw, false, uses),
                             },
@@ -2126,7 +2198,27 @@ impl SeamCompute {
                             Err(name) => failed.push((k, name.to_string(), t.base)),
                         }
                     }
-                    bound.push(Bound::Table { res: i, binding: slot.binding, spec: slot.spec, entries, failed, len: read.len() as u32 });
+                    // A table of no one class (`NumClass::Any`): the stored translation has the table's array of each class (three rows of the
+                    // resource), and each entry goes in the array of its own T#'s class.
+                    let classed = matches!(slot.spec, ResSpec::Image { class: NumClass::Any, .. }).then(|| {
+                        let mut by_class = [0u32; 3];
+                        for row in slots.res.iter().filter(|r| r.res as usize == i) {
+                            if let Some((_, class)) = super::bindless::array_dim_class(row.binding) {
+                                by_class[class as usize] = row.binding;
+                            }
+                        }
+                        by_class
+                    });
+                    // The table of a program with a descriptor set of its own is the set's array of `IMAGE_TABLE_LEN` elements; the fixed layout's
+                    // is as long as the table (`table_rows`).
+                    let over = if bindless {
+                        table_rows(&mut block, plan, i, read.len())
+                    } else if read.len() > tr::IMAGE_TABLE_LEN as usize {
+                        return Err(Why::at(refusal::IMAGE_TABLE_OVER, at.packet));
+                    } else {
+                        0
+                    };
+                    bound.push(Bound::Table { res: i, binding: slot.binding, spec: slot.spec, entries, failed, len: read.len() as u32, classed, over });
                 }
             }
         }
@@ -2139,7 +2231,7 @@ impl SeamCompute {
         // The set pushed is the whole layout: a binding the shader uses is never left unwritten. A bindless program's
         // images and samplers are elements of the bindless table, not bindings of its own set.
         // A program that reads its buffers by address has no descriptor for them either.
-        let pushed = bound.iter().filter(|b| match b { Bound::Buffer { texel, .. } => !addressed && texel.is_none(), Bound::Mips { .. } => true, _ => !bindless }).count();
+        let pushed = bound.iter().filter(|b| match b { Bound::Buffer { texel, .. } => !addressed && texel.is_none(), _ => !bindless }).count();
         // The fixed layout has no descriptor for the SGPR block either (its device address is a push constant).
         if usize::from(!bindless) + pushed + usize::from(slots.watchdog.is_some()) != slots.bindings as usize {
             return Err(Why::at(refusal::BINDING_UNFILLED, at.packet));
@@ -2254,7 +2346,7 @@ impl SeamCompute {
                         }
                         block[bind_at + tr::BIND_INFO_DWORDS as usize * res] = slot.index;
                     }
-                    Bound::Table { res, binding, entries, failed, len, .. } => {
+                    Bound::Table { res, binding, entries, failed, len, classed, over, .. } => {
                         let at_table = tr::table_block_offset(plan) as usize + tr::IMAGE_TABLE_LEN as usize * tr::table_slot(plan, *res) as usize;
                         let mut failed = failed.clone();
                         let known: Vec<super::bindless::TableEntry> = entries
@@ -2264,8 +2356,13 @@ impl SeamCompute {
                                 super::bindless::TableEntry { index: *k, words: *words, view: surface.view, layout, purpose, base: surface.base }
                             })
                             .collect();
-                        let (indices, slot_failed) = super::bindless::table_block_with(*binding, &known, &mut |view, layout, binding, key| self.gpu.slot_sampled(view, layout, binding, key));
-                        block[at_table..at_table + indices.len()].copy_from_slice(&indices);
+                        let (indices, slot_failed) = match classed {
+                            Some(by_class) => super::bindless::table_block_classed(by_class, &known, &mut |view, layout, binding, key| self.gpu.slot_sampled(view, layout, binding, key)),
+                            None => super::bindless::table_block_with(*binding, &known, &mut |view, layout, binding, key| self.gpu.slot_sampled(view, layout, binding, key)),
+                        };
+                        let fixed = indices.len().min(tr::IMAGE_TABLE_LEN as usize);
+                        block[at_table..at_table + fixed].copy_from_slice(&indices[..fixed]);
+                        block[*over as usize..*over as usize + indices.len() - fixed].copy_from_slice(&indices[fixed..]);
                         failed.extend(slot_failed);
                         if !failed.is_empty() || *len < tr::IMAGE_TABLE_LEN {
                             if let Some(notes) = &cx.notes {
@@ -2285,9 +2382,26 @@ impl SeamCompute {
                             block[bind_at + tr::BIND_INFO_DWORDS as usize * res + 1] = *c;
                         }
                     }
-                    Bound::Buffer { .. } | Bound::Mips { .. } => {}
+                    // A storage image bound per mip level: each level's view is an element of the table's storage array, and the mip block
+                    // holds their indices (`rdna::translate::mip_block_offset`: the shader's `image_store_mip` reads its level's
+                    // dword). The views past the T#'s last level repeat the last (the translation clamps the level to the block).
+                    // Each view's entry is keyed by the T# words of its level (the T#'s base level field set to the level), as the
+                    // CPU's decode of that level's descriptor makes it. Cost: one slot lookup per level, a descriptor write once per view.
+                    Bound::Mips { res, binding, surfaces, words, .. } => {
+                        let at_mips = (tr::mip_block_offset(plan) + tr::MIP_VIEWS * tr::mip_slot(plan, *res)) as usize;
+                        let views: Vec<vk::ImageView> = surfaces.iter().map(|s| s.view).collect();
+                        let row = mip_block_row(words, &views, *binding, &mut |view, key| self.gpu.slot_storage(view, *binding, key)).map_err(Why::new)?;
+                        block[at_mips..at_mips + row.len()].copy_from_slice(&row);
+                    }
+                    Bound::Buffer { .. } => {}
                 }
             }
+        }
+        // An image whose descriptor a shader wrote is reached with no use declared: the images written before are made visible and the
+        // images a descriptor can name are put in the layout it names (`Recorder::sync_unbounded_images`), before this command's own
+        // uses are declared (so the layouts it declares are the ones it ends in).
+        if jobs.iter().any(|j| j.kind == super::resolve::Kind::Image) {
+            cx.io.rec.sync_unbounded_images(jobs.iter().any(Job::is_storage_image));
         }
         for (surface, write) in &images {
             cx.io.rec.image_use(surface.image, surface.image_aspect, if *write { Use::Write } else { Use::Read });
@@ -2341,10 +2455,6 @@ impl SeamCompute {
         if let Some(runs) = &runs {
             let uses = cx.unrun.is_replay();
             let stamp = super::resolve::Stamp { recording: cx.io.rec.recording(), start: epoch0, now: cx.io.rec.write_epoch() };
-            // An image whose descriptor a shader wrote is read with no use declared: the images written before are made visible.
-            if jobs.iter().any(|j| j.kind == super::resolve::Kind::Image) {
-                cx.io.rec.sync_unbounded_images();
-            }
             self.gpu.resolve(cb, &jobs, stamp, at.seq as u32, at.queue, cx.ring, runs, uses).map_err(Why::new)?;
             // Memory no range names was read by address: a later write waits for it.
             cx.io.rec.read_unbounded();
@@ -2378,6 +2488,8 @@ impl SeamCompute {
                         Desc::Sampled { binding: *binding, view: surface.view, layout: if write { LAYOUT_WRITE } else if surface.image_aspect.intersects(vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL) { LAYOUT_DEPTH_READ } else { LAYOUT_READ } }
                     }
                 }
+                // Their indices are in the SGPR block's mip block.
+                Bound::Mips { .. } if bindless => continue,
                 Bound::Mips { binding, surfaces, .. } => {
                     // The views past the T#'s last level repeat the last (`BindingKind::StorageImageMips`).
                     let mut views = [vk::ImageView::null(); tr::MIP_VIEWS as usize];

@@ -1655,6 +1655,80 @@ mod seam_consumer {
         assert!(holes.iter().all(|h| h.at.is_some_and(|a| a.seq == at().seq)));
     }
 
+    /// A table of no one class (`NumClass::Any`): the stored translation has the table's array of each class, and an entry of any
+    /// class is taken (the other spec test of the table above names the uint entry of a float table): each entry goes in the array of
+    /// its own T#'s class and its table block word carries the class above `TABLE_CLASS_SHIFT`.
+    #[test]
+    fn a_table_of_no_one_class_takes_every_entry_in_the_array_of_its_class_and_names_the_class_in_the_word() {
+        use crate::gpu::native_frame::ring::Notes;
+        let words = table_program();
+        let p = hash_of(&words);
+        let insts = rdna::decode_program(&words).unwrap();
+        let plan = rdna::analysis::analyze_opts(&insts, 8, 0, false);
+        let rows: Vec<u32> = [NumClass::Float, NumClass::Sint, NumClass::Uint].iter().map(|&c| rdna::translate::bindless_sampled_binding(0, c)).collect();
+        let any2d = ResSpec::Image { dim: ImageDim::D2, class: NumClass::Any, depth: false };
+        let rsrc2 = (8 << 1) | (1 << 7);
+        let mut t = bindless_rig(&words, p, rsrc2,
+            vec![buffer(0, false), CsBinding { res: 1, kind: BindKind::ImageTable, writes: false }, buffer(2, true)],
+            vec![slot(0, 3, ResSpec::Global), slot(1, rows[0], any2d), slot(1, rows[1], any2d), slot(1, rows[2], any2d), slot(2, 2, raw_buffer())], 3);
+        let entries = TABLE + 0x200;
+        // A float 2D entry (format 1: 8_UNORM-like float class) and a uint 2D one (format 5), as the table above has them.
+        put(&mut t.arena.bytes, entries, &[0x1000, 1 << 20, 0, 9 << 28, 0, 0, 0, 0]);
+        put(&mut t.arena.bytes, entries + 32, &[0x2000, 5 << 20, 0, 9 << 28, 0, 0, 0, 0]);
+        let mut r = regs_for(MEM + 0x800, entries);
+        r.set(Space::Sh, REG_RSRC2, rsrc2);
+        r.set(Space::Sh, REG_USER_DATA + 2, 70 * 32);
+        for (i, w) in vsharp(BUFFER, 256).iter().enumerate() {
+            r.set(Space::Sh, REG_USER_DATA + 4 + i as u32, *w);
+        }
+        let notes = Notes::default();
+        t.ring = 0xA000_0000;
+        t.notes = Some(notes.clone());
+        assert_eq!(t.dispatch(&direct_packet([2, 1, 1], 0), p, &r), Verdict::Done, "{:?}", t.holes.0);
+        let g = t.gpu.lock();
+        let at_table = rdna::translate::table_block_offset(&plan) as usize;
+        let b = &g.blocks[0];
+        let class_of = |f: u16| crate::gpu::native_frame::compute::num_class(f).code();
+        let (c0, c1) = (class_of(1), class_of(5));
+        assert_ne!(c0, c1, "the two entries are of two classes");
+        assert_eq!(b[at_table] >> rdna::translate::TABLE_CLASS_SHIFT, c0);
+        assert_eq!(b[at_table + 1] >> rdna::translate::TABLE_CLASS_SHIFT, c1);
+        assert!(b[at_table] & ((1 << rdna::translate::TABLE_CLASS_SHIFT) - 1) != 0 && b[at_table + 1] & ((1 << rdna::translate::TABLE_CLASS_SHIFT) - 1) != 0);
+        // Each was asked of the array of its own class; none refused.
+        assert_eq!(g.requests.iter().map(|r| r.0).collect::<Vec<_>>(), vec![rows[c0 as usize], rows[c1 as usize]]);
+        assert!(notes.take().iter().all(|n| n.failed.iter().all(|f| f.0 >= 2)), "no entry of the two is refused");
+    }
+
+    /// A table of more than `IMAGE_TABLE_LEN` entries has the rest of them after the block's fixed part: the table's row of the bind
+    /// block holds its count and where the rest begin, the block is lengthened by exactly those entries, and a table of no more has
+    /// a row with its count and nothing else.
+    #[test]
+    fn a_table_of_more_than_the_fixed_length_has_its_rest_after_the_fixed_part_of_the_block() {
+        let words = table_program();
+        let insts = rdna::decode_program(&words).unwrap();
+        let plan = rdna::analysis::analyze_opts(&insts, 8, 0, false);
+        let fixed = rdna::translate::sgpr_data_dwords_bindless(&plan) as usize;
+        let row = rdna::translate::bind_info_offset(&plan) as usize + rdna::translate::BIND_INFO_DWORDS as usize;
+        let n_fixed = rdna::translate::IMAGE_TABLE_LEN;
+        let mut block = vec![0u32; fixed.next_multiple_of(4)];
+        let len = block.len();
+        assert_eq!(table_rows(&mut block, &plan, 1, 8), 0);
+        assert_eq!((block[row + rdna::translate::TABLE_ROW_OVERFLOW as usize], block[row + rdna::translate::TABLE_ROW_LEN as usize]), (0, 8));
+        assert_eq!(block.len(), len, "a table of up to the fixed length adds nothing");
+        assert_eq!(table_rows(&mut block, &plan, 1, 100), len as u32);
+        assert_eq!((block[row + rdna::translate::TABLE_ROW_OVERFLOW as usize], block[row + rdna::translate::TABLE_ROW_LEN as usize]), (len as u32, 100));
+        assert_eq!(block.len(), len + 100 - n_fixed as usize);
+        let at = rdna::translate::table_block_offset(&plan);
+        assert_eq!(table_entry_at(at, len as u32, 0), at);
+        assert_eq!(table_entry_at(at, len as u32, n_fixed - 1), at + n_fixed - 1);
+        assert_eq!(table_entry_at(at, len as u32, n_fixed), len as u32);
+        assert_eq!(table_entry_at(at, len as u32, 99), len as u32 + 99 - n_fixed);
+        // The most a table has is the most a block holds; more is refused by name.
+        assert_eq!(table_entries(true, false, Some(32 * u64::from(rdna::translate::IMAGE_TABLE_MAX))), Ok(u64::from(rdna::translate::IMAGE_TABLE_MAX)));
+        assert_eq!(table_entries(true, false, Some(32 * (u64::from(rdna::translate::IMAGE_TABLE_MAX) + 1))), Err(refusal::IMAGE_TABLE_OVER));
+        assert_eq!(table_entries(true, false, Some(32 * 100)), Ok(100));
+    }
+
     /// A table whose entries a shader of the frame wrote words of is resolved on the device over the extent the analysis proves: one
     /// job for each entry, the words the walk holds as the shader's chains and the others the save's own, each writing the slot index
     /// of its entry into the table block. Nothing is written to the table by the CPU and nothing of the shader's words is read.
@@ -1707,6 +1781,46 @@ mod seam_consumer {
         assert_eq!(g.slot_writes, 0);
         let b = &g.blocks[0];
         assert!(b[at_table as usize..at_table as usize + 64].iter().all(|&w| w == 0));
+    }
+
+    /// A table of no one class whose entries a shader wrote is resolved on the device by dimension: each job is flagged classed and
+    /// names the program's dimension, so the device takes the view of the entry in whichever array of that dimension its own class
+    /// puts it in (no variant of the program, no class read by the CPU from the words).
+    #[test]
+    fn a_table_of_no_one_class_a_shader_wrote_is_resolved_on_the_device_by_dimension() {
+        use crate::gpu::native_frame::resolve::Kind;
+        let words = table_program();
+        let p = hash_of(&words);
+        let array = rdna::translate::bindless_sampled_binding(0, NumClass::Float);
+        let any2d = ResSpec::Image { dim: ImageDim::D2, class: NumClass::Any, depth: false };
+        let rsrc2 = (8 << 1) | (1 << 7);
+        let mut t = bindless_rig(&words, p, rsrc2,
+            vec![buffer(0, false), CsBinding { res: 1, kind: BindKind::ImageTable, writes: false }, buffer(2, true)],
+            vec![slot(0, 3, ResSpec::Global), slot(1, array, any2d), slot(2, 2, raw_buffer())], 3);
+        let entries = TABLE + 0x200;
+        put(&mut t.arena.bytes, entries, &[0x1000, 1 << 20, 0, 9 << 28, 0, 0, 0, 0]);
+        let mut r = regs_for(MEM + 0x800, entries);
+        r.set(Space::Sh, REG_RSRC2, rsrc2);
+        r.set(Space::Sh, REG_USER_DATA + 2, 70 * 32);
+        for (i, w) in vsharp(BUFFER, 256).iter().enumerate() {
+            r.set(Space::Sh, REG_USER_DATA + 4 + i as u32, *w);
+        }
+        t.ring = 0xA000_0000;
+        let run = std::mem::replace(&mut t.arena, memory(vec![]));
+        let arena = StaleArena { run, stale: GuestRange { base: entries + 32, len: 32 } };
+        let d = direct_packet([2, 1, 1], 0);
+        {
+            let mut cx = Ctx::replay(Io { arena: &arena, rec: &mut t.rec, holes: &mut t.holes }, &mut t.images, &t.store, &mut t.unrun);
+            cx.ring = t.ring;
+            assert_eq!(t.c.dispatch(&at(), &d, p, &r, &mut cx), Verdict::Done, "{:?}", t.holes.0);
+        }
+        let g = t.gpu.lock();
+        let jobs: Vec<_> = g.resolved[0].iter().filter(|j| j.kind == Kind::Image).collect();
+        assert_eq!(jobs.len(), 4);
+        let want = rdna::kernels::JOB_FLAG_TABLE_ENTRY | rdna::kernels::JOB_FLAG_TABLE_CLASSED;
+        for (k, j) in jobs.iter().enumerate() {
+            assert_eq!((j.expect, j.flags, j.out2), (array, want, rdna::translate::bindless_dim(ImageDim::D2)), "entry {k}");
+        }
     }
 
     /// The extent of a pointer table the analysis cannot bound is never guessed: the dispatch is refused by name (the program with
@@ -2236,5 +2350,34 @@ mod seam_consumer {
         assert_eq!(global_extent(&res(Some(64), None)), None);
         assert_eq!(global_extent(&res(None, Some(816))), Some(816));
         assert_eq!(global_extent(&res(None, None)), None);
+    }
+
+    /// A storage image bound per mip level in the fixed layout: the mip block row holds the index of each level's storage view, the
+    /// views past the T#'s last level repeat the last, and each view's entry is keyed by the T# words of its level.
+    #[test]
+    fn a_mip_block_row_holds_each_levels_view_index_and_repeats_the_last() {
+        use crate::gpu::native_frame::bindless::{Purpose, Slot};
+        let binding = rdna::translate::bindless_storage_binding(0, NumClass::Float);
+        // A T# whose base level is 1, three levels.
+        let words = [0x1000u32, 0, 0, (9 << 28) | (1 << 12) | (3 << 16), 0, 0, 0, 0];
+        let views: Vec<vk::ImageView> = (0..3).map(|k| vk::ImageView::from_raw(100 + k)).collect();
+        let mut asked: Vec<(u64, [u32; 8], Purpose)> = Vec::new();
+        let row = mip_block_row(&words, &views, binding, &mut |view, key| {
+            asked.push((ash::vk::Handle::as_raw(view), key.words, key.purpose));
+            Ok(Slot { binding, index: 10 + (ash::vk::Handle::as_raw(view) - 100) as u32 })
+        }).unwrap();
+        let mut want = [12u32; rdna::translate::MIP_VIEWS as usize];
+        want[..3].copy_from_slice(&[10, 11, 12]);
+        assert_eq!(row, want);
+        // The level k view is keyed by the words with base level 1 + k, as a storage view.
+        assert_eq!(asked.len(), 3);
+        for (k, (_, w, p)) in asked.iter().enumerate() {
+            assert_eq!((w[3] >> 12) & 0xf, 1 + k as u32);
+            assert_eq!((w[3] & !(0xf << 12)), words[3] & !(0xf << 12));
+            assert_eq!(*p, Purpose::Storage);
+        }
+        // A slot of another array than the stored translation declared is refused by name; a table with no room is that name.
+        assert_eq!(mip_block_row(&words, &views, binding, &mut |_, _| Ok(Slot { binding: binding + 1, index: 1 })), Err(crate::gpu::native_frame::bindless::BINDING_DIFFERS));
+        assert_eq!(mip_block_row(&words, &views, binding, &mut |_, _| Err("array_full")), Err("array_full"));
     }
 }

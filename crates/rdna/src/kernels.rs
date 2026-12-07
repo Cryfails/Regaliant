@@ -2766,6 +2766,9 @@ pub const JOB_SAMPLER: u32 = 2;
 pub const JOB_LOAD: u32 = 3;
 /// Job flag (dword 8 of an image job): the job fills one entry of an image table. (A `static`: see `RESOLVE_HEADER_DWORDS`.)
 pub static JOB_FLAG_TABLE_ENTRY: u32 = 2;
+/// Job flag: the entry is of a table of no one class (`translate::TABLE_CLASS_SHIFT`): the view found need only be of the dimension
+/// the job's `out2` names (any array of it), and the written word is its index with its class above the class shift.
+pub static JOB_FLAG_TABLE_CLASSED: u32 = 4;
 /// Chain op codes (the top two bits of an op dword; the low 30 bits are the operand).
 pub const OP_DEREF64: u32 = 0;
 pub const OP_DEREF32: u32 = 1;
@@ -3896,7 +3899,19 @@ fn build_desc_resolve() -> Rr<Vec<u32>> {
                     let layout_ok = k.ld_at(e, 52)?;
                     let index = k.ld_at(e, 36)?;
                     k.put32(bind_v, binding)?;
-                    let wrong = k.ne(binding, expect)?;
+                    // A table of no one class: the entry's dimension must be the program's (`out2`), its class is the entry's own and goes
+                    // above the index in the word written.
+                    let fclass = k.shr(flags, 2)?;
+                    let fclass = k.mask(fclass, 1)?;
+                    let classed = k.ne(fclass, zero)?;
+                    let (vdim, vclass) = (k.ld_at(e, 40)?, k.ld_at(e, 44)?);
+                    let bad_bind = k.ne(binding, expect)?;
+                    let bad_dim = k.ne(vdim, out2)?;
+                    let wrong = k.b.select(k.bool_, None, classed, bad_dim, bad_bind)?;
+                    let cshift = k.c(30);
+                    let cbits = k.b.shift_left_logical(k.u32t, None, vclass, cshift)?;
+                    let tagged = k.or(index, cbits)?;
+                    let index = k.b.select(k.u32t, None, classed, tagged, index)?;
                     k.if_else(
                         wrong,
                         |k| k.set_fail_first(CODE_DESC_GPU_SPEC_DIFFERS),

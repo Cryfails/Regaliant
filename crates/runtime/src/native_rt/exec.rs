@@ -1353,7 +1353,7 @@ static ALONE_READ_WAITS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 /// Alone mode: a dispatch's ranges written back (`Disp::wb`): those of `WB_RANGE_MAX` or less, and
 /// the part of any other over the title's cull counts (`cullread::array_range`, 300 KB); their
 /// blocks' writer noted for the title's reads.
-fn alone_wb(wranges: &[(u64, u64)], queue: u32) -> Vec<(u64, u64)> {
+fn alone_wb(wranges: &[(u64, u64)], queue: u32) -> WbRanges {
     let out = wb_filter(wranges);
     if out.is_empty() {
         return out;
@@ -1375,9 +1375,13 @@ fn alone_wb(wranges: &[(u64, u64)], queue: u32) -> Vec<(u64, u64)> {
     out
 }
 
+/// A command's ranges written back (`alone_wb`): held in the op, two without a heap allocation (a
+/// list a written command was ~5% of the walk's busy time with the allocator's, run -133932).
+pub(super) type WbRanges = smallvec::SmallVec<[(u64, u64); 2]>;
+
 /// `alone_wb`'s ranges of a command's written ones (the pre-walk's too, `shadow::pre_stage`).
-pub(super) fn wb_filter(wranges: &[(u64, u64)]) -> Vec<(u64, u64)> {
-    let mut out = Vec::new();
+pub(super) fn wb_filter(wranges: &[(u64, u64)]) -> WbRanges {
+    let mut out = WbRanges::new();
     if !alone_wb_on() {
         return out;
     }
@@ -6302,7 +6306,7 @@ struct MemberTpl {
     pkey: (u64, bool, [u32; 3], u32, u64),
     op_n: u64,
     queue: u32,
-    wb: Vec<(u64, u64)>,
+    wb: WbRanges,
     placed: Option<Vec<u32>>,
 }
 
@@ -6328,7 +6332,7 @@ struct Disp {
     note: Option<Vec<(u64, u64)>>,
     /// Alone mode: its small written ranges, written back to guest memory at the next label or
     /// submission end (`Run::guest`).
-    wb: Vec<(u64, u64)>,
+    wb: WbRanges,
     /// The look clock at its submission's hand-over (`Run::loads_changed`).
     h: u64,
     /// (`gpu_loads_check`: its loads read on the GPU, with its program.)
@@ -6365,7 +6369,7 @@ struct DrawOp {
     args_log_at: usize,
     args_after: Vec<u64>,
     /// Alone mode: the buffer ranges its programs store to that are written back (`alone_wb`).
-    wb: Vec<(u64, u64)>,
+    wb: WbRanges,
     /// `Exec::draw_join`: whether it may share a rendering instance with draws before it that write
     /// memory, and the spans of the memory it reads and writes.
     join: (bool, Option<(u64, u64)>, Option<(u64, u64)>),
@@ -6953,7 +6957,7 @@ pub struct Front {
     /// Each heap index's image base ((storage, index) -> base).
     idx_base: HashMap<(bool, u32), u64>,
     /// The stages of the draw being walked.
-    stages: Vec<Stage>,
+    stages: smallvec::SmallVec<[Stage; 3]>,
     /// The COND_EXEC word the packets being walked run under (`cond`).
     cond: Option<u64>,
     /// Traced programs' read ranges and their hashes at the walk (`DS_NATIVE_EXEC_TRACE`).
@@ -7034,7 +7038,7 @@ impl Front {
         if ww_wanted() {
             super::ww::enable(SPAN_BASE, SPAN_END);
         }
-        Front { take_pages: Vec::new(), take_seen: vec![(0, 0, 0); 1024].into_boxed_slice(), take_gen: 1, stretch_takes: Vec::new(), stretch_start: 0, take_stamp: 0, load_h: 0, tx, rule: Rule::default(), queue: 0, ops: Vec::new(), ops_hint: HashMap::new(), upload_bytes: 0, flips: 0, check_due: None, checks: 0, compare_next: false, resync: false, resync_now: false, paused: false, pending: None, exact: false, dumps_done: false, target_dumped: false, depth_frames: 0, dumped: HashSet::new(), frame_ids: Vec::new(), last_unreadable: 0, flips_sent: 0, cmd_owners: Vec::new(), image_census: HashMap::new(), idx_base: HashMap::new(), stages: Vec::new(), cond: None, traced_ranges: Vec::new(), metas: BTreeMap::new(), meta_blocks: Default::default(), image_bases: BTreeSet::new(), conds: 0, cond_effects: 0, held: Vec::new(), frame_read: Pages::default(), release_due: false, rewritten: false, pending_views: (Vec::new(), Vec::new()), snap_of: HashMap::new(), sub_index: 0, sub_snap: None, own_memo: HashSet::new(), own_now_ver: 0, dead: false, stats: FStats::default() }
+        Front { take_pages: Vec::new(), take_seen: vec![(0, 0, 0); 1024].into_boxed_slice(), take_gen: 1, stretch_takes: Vec::new(), stretch_start: 0, take_stamp: 0, load_h: 0, tx, rule: Rule::default(), queue: 0, ops: Vec::new(), ops_hint: HashMap::new(), upload_bytes: 0, flips: 0, check_due: None, checks: 0, compare_next: false, resync: false, resync_now: false, paused: false, pending: None, exact: false, dumps_done: false, target_dumped: false, depth_frames: 0, dumped: HashSet::new(), frame_ids: Vec::new(), last_unreadable: 0, flips_sent: 0, cmd_owners: Vec::new(), image_census: HashMap::new(), idx_base: HashMap::new(), stages: Default::default(), cond: None, traced_ranges: Vec::new(), metas: BTreeMap::new(), meta_blocks: Default::default(), image_bases: BTreeSet::new(), conds: 0, cond_effects: 0, held: Vec::new(), frame_read: Pages::default(), release_due: false, rewritten: false, pending_views: (Vec::new(), Vec::new()), snap_of: HashMap::new(), sub_index: 0, sub_snap: None, own_memo: HashSet::new(), own_now_ver: 0, dead: false, stats: FStats::default() }
     }
 
     /// Whether the checked frame's flip was walked and its held submissions
@@ -8214,7 +8218,7 @@ impl Front {
     fn dispatch_member(&mut self, local: [u32; 3], rsrc2: u32, prog: &'static Prog, w: &'static Writer<'static>, pre: std::sync::Arc<super::shadow::PreRec>, groups: Groups, initiator: u32) {
         let t = Tick::now();
         let mut ups = Vec::new();
-        let mut wranges: Vec<(u64, u64)> = Vec::new();
+        let mut wranges: smallvec::SmallVec<[(u64, u64); 4]> = smallvec::SmallVec::new();
         if let Some(m) = pre.member.as_deref() {
             for &(r, base, size) in &pre.srcs.ranges {
                 if m.res.contains(&(r as u32)) {
@@ -8239,7 +8243,7 @@ impl Front {
         if prog_census() {
             prog_census_note(0, prog.hash, 0, true, false, false);
         }
-        let wb = if alone() && !wranges.is_empty() { alone_wb(&wranges, self.queue) } else { Vec::new() };
+        let wb = if alone() && !wranges.is_empty() { alone_wb(&wranges, self.queue) } else { WbRanges::new() };
         self.ops.push(Op::Dispatch(Box::new(Disp { prog, w, wave64: initiator & (1 << 15) == 0, local, rsrc2, rec: RecRef::new(pre), groups, cond: None, own_loads, snap: None, loads_done: false, note: None, wb, h: self.load_h, gpu: Vec::new() })));
         self.stats.dispatches += 1;
         ITEM_RUNS_X[0].fetch_add(1, Ordering::Relaxed);
@@ -8568,7 +8572,7 @@ impl Front {
         let t_u = Tick::now();
         self.upload(ups);
         self.stats.ns_upload += t_u.elapsed().as_nanos() as u64;
-        let wranges: Vec<(u64, u64)> = ranges.iter().filter(|&&(r, _, _)| prog.plan.resources.get(r).is_some_and(|x| x.written)).map(|&(_, b, n)| (b, n)).collect();
+        let wranges: smallvec::SmallVec<[(u64, u64); 4]> = ranges.iter().filter(|&&(r, _, _)| prog.plan.resources.get(r).is_some_and(|x| x.written)).map(|&(_, b, n)| (b, n)).collect();
         let t_o = Tick::now();
         let own_loads = self.own_loads(srcs);
         self.stats.ns_own += t_o.elapsed().as_nanos() as u64;
@@ -8594,7 +8598,7 @@ impl Front {
             let after = matches!(self.ops.last(), Some(Op::Dispatch(d)) if d.prog.hash == prog.hash);
             prog_census_note(0, prog.hash, 0, after, matches!(groups, Groups::Indirect(_)), false);
         }
-        self.ops.push(Op::Dispatch(Box::new(Disp { prog, w, wave64: initiator & (1 << 15) == 0, local, rsrc2, rec: RecRef::new(pre), groups, cond: self.cond, own_loads, snap, loads_done: false, note: (self.exact && super::images::traced(prog.hash)).then(|| wranges.clone()), wb: if alone() { alone_wb(&wranges, self.queue) } else { Vec::new() }, h: self.load_h, gpu })));
+        self.ops.push(Op::Dispatch(Box::new(Disp { prog, w, wave64: initiator & (1 << 15) == 0, local, rsrc2, rec: RecRef::new(pre), groups, cond: self.cond, own_loads, snap, loads_done: false, note: (self.exact && super::images::traced(prog.hash)).then(|| wranges.to_vec()), wb: if alone() { alone_wb(&wranges, self.queue) } else { WbRanges::new() }, h: self.load_h, gpu })));
         self.stats.dispatches += 1;
         let t_f = Tick::now();
         for (b, n) in wranges {
@@ -9137,7 +9141,7 @@ impl Front {
         // (Each stage's buffer ranges once, for the snapshot and the rule.)
         // (Borrowed from the stages, not copied: the walk's copies and allocations were ~35% of its
         // thread at the level load, run -155750.)
-        let stage_ranges: Vec<&[(usize, u64, u64)]> = stages.iter().map(|s| &s.sources().ranges[..]).collect();
+        let stage_ranges: smallvec::SmallVec<[&[(usize, u64, u64)]; 3]> = stages.iter().map(|s| &s.sources().ranges[..]).collect();
         // (Under a wait's snapshot, as for dispatches.)
         let t_s = Tick::now();
         let snap = match self.snap_of.get(&self.queue).copied().filter(|_| !exec_takes()) {
@@ -9364,7 +9368,7 @@ impl Front {
         drop(stage_ranges);
         let rec_of = |i: usize| (stages[i].prog, stages[i].w, RecRef::new(stages[i].pre.clone()));
         let (vsr, psr) = (rec_of(vs.unwrap()), ps.map(rec_of));
-        let op = DrawOp { vs: vsr, ps: psr, plan, cond: self.cond, vs_own_loads, ps_own_loads, snap, loads_done: false, h: self.load_h, xdump, args_writers, args_note, args_log_at: self.rule.log.len(), args_after: Vec::new(), wb: if alone() { alone_wb(&dwr, self.queue) } else { Vec::new() }, join, gpu: gl };
+        let op = DrawOp { vs: vsr, ps: psr, plan, cond: self.cond, vs_own_loads, ps_own_loads, snap, loads_done: false, h: self.load_h, xdump, args_writers, args_note, args_log_at: self.rule.log.len(), args_after: Vec::new(), wb: if alone() { alone_wb(&dwr, self.queue) } else { WbRanges::new() }, join, gpu: gl };
         if prog_census() {
             let ph = |p: &Option<(&'static Prog, &'static Writer<'static>, RecRef)>| p.as_ref().map_or(0, |x| x.0.hash);
             let after = matches!(self.ops.last(), Some(Op::Draw(d)) if d.vs.0.hash == op.vs.0.hash && ph(&d.ps) == ph(&op.ps));
@@ -16599,7 +16603,9 @@ impl Run {
                 }
             }
         }
-        self.ex.disp_writes = std::mem::take(&mut d.wb);
+        // (Copied into the executor's list, which keeps its room: the op's are inline.)
+        self.ex.disp_writes.clear();
+        self.ex.disp_writes.extend_from_slice(&d.wb);
         if let Some(t) = self.member_tpl.as_ref() {
             self.ex.disp_writes.extend_from_slice(&t.wb);
         }
@@ -16976,7 +16982,8 @@ impl Run {
         // (Its written ranges: a later dispatch of its run whose record's words they hold begins a
         // new run, `Exec::disp_writes`.)
         let wb_first = (run != 0 && !is_member).then(|| d.wb.clone());
-        self.ex.disp_writes = std::mem::take(&mut d.wb);
+        self.ex.disp_writes.clear();
+        self.ex.disp_writes.extend_from_slice(&d.wb);
         // (A member run as any dispatch: its run's written ranges, its first's, `dispatch_member`.)
         if is_member {
             if let Some(t) = self.member_tpl.as_ref().filter(|t| t.run == run) {

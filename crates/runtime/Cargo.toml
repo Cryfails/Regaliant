@@ -22,6 +22,8 @@ rdna = { path = "../rdna" }
 native = { path = "../native", default-features = false }
 rspirv = "0.13"
 parking_lot = "0.12"
+# (Small inline lists: the walk's per-command written ranges, without a heap allocation each.)
+smallvec = "1"
 ash = { version = "0.38", default-features = false, features = ["loaded", "std", "debug"] }
 miniz_oxide = "0.8"
 serde_json = "1"

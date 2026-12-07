@@ -863,10 +863,11 @@ pub(crate) fn one_form_mrt(mrt: &mut [MrtSpec; 8], code: &[rdna::Inst]) {
 /// resource, and `type` 9 (2d) is among the 128-bit resources ("1D-tex, 2d-tex, 2d-msaa"). No text of the ISA says what an image
 /// instruction of DIM 2D-array does with a T# of type 2D (whether the slice is clamped to the view's layers, or what a 128-bit
 /// resource holds as its layers); Mesa's resource builder (`si_state.c`, `si_make_texture_descriptor`) fills `depth` with the last
-/// layer for 2D types too but says nothing of the instruction side. Nothing proves what the hardware does with a slice other than 0 of a 2D T#, so a 2D T# read with DIM 2D-array
-/// is the one-layer 2D-array view only where the code proves every slice operand is 0 (`translate::array_view_of_2d`,
-/// `analysis::Plan::slice_zero`: a constant move, `dim_agrees`); the other slices (an interpolated attribute, a loaded value)
-/// and every other pair stay the named refusal, counted here.
+/// layer for 2D types too but says nothing of the instruction side. A 2D T# read only with DIM 2D-array is the one-layer 2D-array
+/// view of its layer (`translate::array_view_of_2d`, `dim_agrees`), whose slice 0 is the texel the console reads (Vulkan,
+/// textures.adoc, layer selection); the translated shader checks every slice the code does not prove is 0 against the view's
+/// layers when it runs and names a lane outside as `image_slice_out_of_range` (`translate::mem::slice_guard`), so nothing is drawn
+/// as a guess unseen. Every other pair stays the named refusal, counted here.
 static TYPE_DIM: std::sync::Mutex<Vec<(String, u32)>> = std::sync::Mutex::new(Vec::new());
 
 fn note_type_dim(dim: ImageDim, mimg: &std::collections::BTreeSet<u8>) {
@@ -886,9 +887,10 @@ pub fn take_type_dim() -> Vec<String> {
     v.into_iter().map(|(k, n)| format!("{k} n={n}")).collect()
 }
 
-/// Whether the instructions' DIM and the T#'s dimension `dim` agree, making the image's dimension the code's where the code proves
-/// a 2D T# is read as the one-layer array of its layer (`translate::array_view_of_2d`): the shader then declares a 2D array image
-/// and the draw views the T# as a 2D array of layerCount 1 (`ImageUses::array_form`). Any other pair is `image_type_not_dim`.
+/// Whether the instructions' DIM and the T#'s dimension `dim` agree, making the image's dimension the code's where a 2D T# is read as
+/// the one-layer array of its layer (`translate::array_view_of_2d`): the shader then declares a 2D array image, checks the slices it
+/// cannot prove are 0 when it runs, and the draw views the T# as a 2D array of layerCount 1 (`ImageUses::array_form`). Any other
+/// pair is `image_type_not_dim`.
 fn dim_agrees(dim: &mut ImageDim, f: &translate::MimgFacts) -> bool {
     if f.dims.iter().any(|&d| translate::dims_of_mimg(d).contains(dim)) {
         return true;
@@ -1690,11 +1692,11 @@ mod tests {
         }
     }
 
-    /// A 2D T# read by 2D-array instructions is the code's dimension (2D array) only where every slice is proven 0; a slice not
-    /// proven, a mixed DIM and any other pair keep `image_type_not_dim`.
+    /// A 2D T# read by 2D-array instructions is the code's dimension (2D array) where every instruction is a form the translation
+    /// checks the slice of; any other instruction, a mixed DIM and any other pair keep `image_type_not_dim`.
     #[test]
-    fn a_2d_t_sharp_read_with_the_2d_array_dim_agrees_only_with_a_proven_slice() {
-        let facts = |dims: &[u8], unproven: bool| translate::MimgFacts { dims: dims.iter().copied().collect(), filtered: true, compared: false, slice_unproven: unproven };
+    fn a_2d_t_sharp_read_with_the_2d_array_dim_agrees_where_the_translation_checks_the_slice() {
+        let facts = |dims: &[u8], unguarded: bool| translate::MimgFacts { dims: dims.iter().copied().collect(), filtered: true, compared: false, slice_unproven: unguarded, slice_unguarded: unguarded };
         let spec = |dim| vec![ResSpec::Image { dim, class: NumClass::Float, depth: false }];
         let run = |dim, f| {
             let mut r = spec(dim);

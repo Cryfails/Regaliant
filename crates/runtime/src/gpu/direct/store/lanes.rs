@@ -46,9 +46,9 @@
 //!   SGPR is a scalar value too: one value for the wave; EXEC and other special codes are `@lanesel_not_scalar`), FI (OP_SEL[0]) 1 under every EXEC, FI 0 under a full EXEC. Not directly after a
 //!   `v_cmpx` (6.10): `@after_cmpx`. Modifiers must be zero (12.12).
 //! - `v_readlane_b32` (12.12): a constant lane (an inline constant or a literal) or an SGPR lane (whole waves only), lane =
-//!   S1 mod the wave size, "ignores exec mask": every EXEC. Not where the lane has no work-item in the group's last wave
+//!   S1 mod the wave size, "Ignores exec mask": every EXEC. Not where the lane has no work-item in the group's last wave
 //!   (`@lane_absent`). Spill slots: see `Flow::slot_clean`.
-//! - `v_readfirstlane_b32` (12.8): the first set EXEC lane, lane 0 if EXEC is 0, "ignores exec mask for the access". Proven
+//! - `v_readfirstlane_b32` (12.8): the first set EXEC lane, lane 0 if EXEC is 0, "Ignores exec mask for the access". Proven
 //!   by how the translation read it (`first_lane_unproven`): the exchange path (both halves of a wave64) and the one-subgroup
 //!   path (a wave32, or a group of at most 32 threads) are exact for every EXEC and group size; the own-lane, subgroup-only,
 //!   subgroup-waves and append-leader paths are not.
@@ -113,8 +113,8 @@ impl Group {
 /// Whether a DPP16 control's source lane is always inside the row (Some(true)), may fall outside it (Some(false): the
 /// shifts), or the control is not defined by a source we hold (None). The guide's table 91 lists 0x000-0x0FF, 0x101-0x10F,
 /// 0x111-0x11F, 0x121-0x12F, 0x140 and 0x141. `row_share:n` (0x150-0x15F) and `row_xmask:n` (0x160-0x16F) are defined by the
-/// LLVM AMDGPU modifier syntax document (AMD's open compiler documentation, "dpp16_ctrl": row_share "Share the value from the
-/// specified lane with other lanes in the row", row_xmask "Fetch from XOR(<current lane id>,<specified lane id>)", operand 0 to
+/// LLVM AMDGPU modifier syntax document (AMD's open compiler documentation, dpp16_ctrl, a reference not held here: row_share shares the value from the
+/// specified lane with other lanes in the row, row_xmask fetches from the XOR of the current lane id and the specified lane id, operand 0 to
 /// 15): the source lane is lane n of the row, or the lane in the row xor n, always inside the row.
 fn dpp16_in_row(ctrl: u32) -> Option<bool> {
     match ctrl {
@@ -527,7 +527,7 @@ impl<'a> Flow<'a> {
     /// on every path from the start of the program: such a write is on every path, and no other instruction that may
     /// write `v` follows it (a constant-lane write to another lane of `v` does not touch this one). The translation keeps
     /// that write's value in a slot per (v, lane) and `v_readlane_b32` of the lane reads the slot (`T::lane_slots`).
-    /// Guide section 12.12: V_WRITELANE_B32 "ignores exec mask" and writes the lane, V_READLANE_B32 reads it.
+    /// Guide section 12.12: V_WRITELANE_B32 "Ignores exec mask" and writes the lane, V_READLANE_B32 reads it.
     fn slot_clean(&self, k: usize, v: u16, lane: u32) -> bool {
         if self.indirect {
             return false;

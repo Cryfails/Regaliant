@@ -386,8 +386,10 @@ pub extern "sysv64" fn tex_chunk_hook(regs: *const u64, _arg: u32) {
     }
     crate::gpu::images::stream_chunk_done(base + off, size as u64);
     // (The native renderer's alone mode: the texture at `base` asked of main's cache at the next
-    // flip, `native_rt::images::note_streamed`.)
+    // flip, `native_rt::images::note_streamed`; the chunk's write-watch marks taken ahead,
+    // `native_rt::tex::pre_take`.)
     crate::native_rt::images::note_streamed(base);
+    crate::native_rt::tex::pre_take(base + off, size as u64);
 }
 
 /// A NUL-terminated printable string of guest memory (at most 120 bytes).

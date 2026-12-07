@@ -2910,6 +2910,13 @@ fn take_dedupe() -> bool {
 /// heavy flip, 11% of the executor's thread in the system call (run -224612).
 static LOOK_CLOCK: AtomicU64 = AtomicU64::new(0);
 
+/// `DS_NATIVE_ZERO_ASK_ALL=1`: a take asks the OS about every run of its pages from here, marked
+/// zero or not, as before 2026-12-07 (for the A/B).
+fn zero_ask_all() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_NATIVE_ZERO_ASK_ALL").ok().as_deref() == Some("1"))
+}
+
 /// The takes' look clock now (`shadow::CUR_H`).
 pub(super) fn look_clock() -> u64 {
     LOOK_CLOCK.load(Ordering::SeqCst)
@@ -10468,6 +10475,8 @@ struct XStats {
     /// A take's pages from here not filled with zeros: the write watch could not tell, the OS
     /// marks them written now, GPU results pending, no zero mark.
     zero_rej: [u64; 4],
+    /// A take's pages in runs with no zero mark: copied, the OS not asked (`ww::zero_any`).
+    zero_unasked: u64,
     /// `DS_NATIVE_ZERO_WHY=1`: the pages left out for having no zero mark, by what last changed it
     /// (`ww::zero_why`).
     zero_nomark: [u64; 21],
@@ -12667,7 +12676,7 @@ impl Run {
                 crate::info!("native exec: alone mode: exact write-backs so far: {} gathers, {} pages ({} dwords) written to guest memory, {} pages dropped (the ring full; its peak {} of {} records), {} skipped (not wanted); {} effects held to a gather point, {} points forced by a blocked executor; the title's reads of GPU results that waited {} ({} ms, {} at the limit)", self.ex.stats.wb_gathers, WB_APPLIED[0].load(Ordering::Relaxed), WB_APPLIED[1].load(Ordering::Relaxed), WB_APPLIED[2].load(Ordering::Relaxed), WB_PEAK.load(Ordering::Relaxed), ::native::exec::WB_RING_N.load(Ordering::Relaxed), WB_APPLIED[3].load(Ordering::Relaxed), self.stats.held_acts, self.stats.forced_points, ALONE_READ_WAITS[0].load(Ordering::Relaxed), ALONE_READ_WAITS[1].load(Ordering::Relaxed) / 1000, ALONE_READ_WAITS[2].load(Ordering::Relaxed));
                 if let Some(im) = self.imports.as_ref() {
                     let direct = self.ex.wbg.as_ref().map_or(0, |g| unsafe { std::ptr::read_volatile((g.ring.ptr as *const u32).add(5)) });
-                    crate::info!("native exec: alone mode: imports: {} live ({} MiB), {} made ({} MiB), {} dropped, {} given back unused ({} MiB), {} failed, {} put off beside fresh unmaps, {} made over a mapping change before their install and freed unused, at most {} asks in a round of the import worker, {} with their table entries written once the work before them was done; {} pages stored straight into guest memory by the gather; {} copies from them into the mirror ({} MiB; {} of them a snapshot's pages), {} gathers before such a copy; takes at execution {} ({} looks of the write watch, {} pages copied by the GPU, {} from here, {} filled with zeros of {} marked zero at commits (left out: {:?} by not told, marked written, GPU results pending, no mark; marks cleared {:?} by OS takes, looks, host writes, mapping changes, untold looks, landed ranges, landed stamps, guest writes; without a mark by what last changed it {:?}; audited {:?}: read, holding data written since the look, holding data the marks missed), {} windows the write watch could not tell), {} records' load words read from guest memory, {} copied from the mirror; take checks {} ({} pages compared, {} differed: {} marked at the take, {} marked after it, {} marked by neither)", im.live(), super::imports::LIVE_BYTES.load(Ordering::Relaxed) >> 20, im.made(), im.made_bytes() >> 20, im.dropped, im.idle_released, im.idle_bytes >> 20, im.fails(), im.settles(), im.early, im.round_max(), im.entries_late, direct, self.ex.stats.import_copies, self.ex.stats.import_bytes >> 20, self.stats.snap_import_pages, self.stats.import_gathers, self.stats.takes, self.stats.take_looks, self.stats.take_gpu_pages, self.stats.take_cpu_pages, self.stats.take_zero_pages, super::ww::zero_stats()[0], self.stats.zero_rej, &super::ww::zero_clears()[..8], &self.stats.zero_nomark[..10], self.stats.zero_audit, self.stats.take_untold, self.stats.guest_words, self.stats.mirror_words, self.stats.take_checks, self.stats.check_pages, self.stats.check_differ, self.stats.check_at_take, self.stats.check_after, self.stats.check_unmarked);
+                    crate::info!("native exec: alone mode: imports: {} live ({} MiB), {} made ({} MiB), {} dropped, {} given back unused ({} MiB), {} failed, {} put off beside fresh unmaps, {} made over a mapping change before their install and freed unused, at most {} asks in a round of the import worker, {} with their table entries written once the work before them was done; {} pages stored straight into guest memory by the gather; {} copies from them into the mirror ({} MiB; {} of them a snapshot's pages), {} gathers before such a copy; takes at execution {} ({} looks of the write watch, {} pages copied by the GPU, {} from here, {} filled with zeros of {} marked zero at commits (left out: {:?} by not told, marked written, GPU results pending, no mark, and {} in runs with no mark, the OS not asked; marks cleared {:?} by OS takes, looks, host writes, mapping changes, untold looks, landed ranges, landed stamps, guest writes; without a mark by what last changed it {:?}; audited {:?}: read, holding data written since the look, holding data the marks missed), {} windows the write watch could not tell), {} records' load words read from guest memory, {} copied from the mirror; take checks {} ({} pages compared, {} differed: {} marked at the take, {} marked after it, {} marked by neither)", im.live(), super::imports::LIVE_BYTES.load(Ordering::Relaxed) >> 20, im.made(), im.made_bytes() >> 20, im.dropped, im.idle_released, im.idle_bytes >> 20, im.fails(), im.settles(), im.early, im.round_max(), im.entries_late, direct, self.ex.stats.import_copies, self.ex.stats.import_bytes >> 20, self.stats.snap_import_pages, self.stats.import_gathers, self.stats.takes, self.stats.take_looks, self.stats.take_gpu_pages, self.stats.take_cpu_pages, self.stats.take_zero_pages, super::ww::zero_stats()[0], self.stats.zero_rej, self.stats.zero_unasked, &super::ww::zero_clears()[..8], &self.stats.zero_nomark[..10], self.stats.zero_audit, self.stats.take_untold, self.stats.guest_words, self.stats.mirror_words, self.stats.take_checks, self.stats.check_pages, self.stats.check_differ, self.stats.check_at_take, self.stats.check_after, self.stats.check_unmarked);
                     {
                         let ld = |a: &[std::sync::atomic::AtomicU64; 3]| a.each_ref().map(|x| x.load(Ordering::Relaxed));
                         let (fa, fh, sv) = (ld(&super::imports::FREED_AHEAD), ld(&super::imports::FREED_HERE), ld(&super::imports::SERVICE));
@@ -13130,6 +13139,12 @@ impl Run {
                     e += 1;
                 }
                 let (p0, p1) = (cpu[k], cpu[e - 1] + 1);
+                if !zero_ask_all() && !super::ww::zero_any(p0, p1) {
+                    rest.extend_from_slice(&cpu[k..e]);
+                    self.stats.zero_unasked += (e - k) as u64;
+                    k = e;
+                    continue;
+                }
                 os.clear();
                 let told = crate::mem::written_pages(p0 << 12, p1 << 12, &mut os).is_some();
                 let mut oi = 0;

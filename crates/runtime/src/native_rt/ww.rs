@@ -467,6 +467,28 @@ pub fn zero_clears() -> [u64; 9] {
     std::array::from_fn(|i| ZERO_CLEARS[i].load(Ordering::Relaxed))
 }
 
+/// Whether any page of [p0, p1) (page numbers) still holds its zero mark, read and not taken: a
+/// take's run of pages with none is copied without asking the OS which of them were written
+/// (`exec`'s takes; that query was ~4% of the executor's thread over a walk, run -185726). A mark
+/// set just after this read (a fresh commit) only means the page is copied, as zeros.
+pub fn zero_any(p0: u64, p1: u64) -> bool {
+    let Some(z) = ZERO.get() else { return false };
+    let (b, e) = zero_span();
+    let (p0, p1) = (p0.max(b), p1.min(e));
+    let mut p = p0;
+    while p < p1 {
+        let i = (p - b) as usize;
+        let (w, o) = (i / 64, i % 64);
+        let k = (64 - o as u64).min(p1 - p);
+        let m = if k == 64 { u64::MAX } else { ((1u64 << k) - 1) << o };
+        if z[w].load(Ordering::Relaxed) & m != 0 {
+            return true;
+        }
+        p += k;
+    }
+    false
+}
+
 /// Whether page `p` (a page number) is still all zeros since its commit, its mark taken: the
 /// caller fills the page's mirror with zeros instead of copying it.
 pub fn zero_take(p: u64) -> bool {

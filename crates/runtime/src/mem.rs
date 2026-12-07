@@ -1712,6 +1712,8 @@ pub fn write_watch_state() -> String {
 pub static WRITE_WATCH_STATS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 /// Takes that the probe query found clean (`tune ww_probe`).
 pub static PROBE_CLEAN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Resetting write-watch queries made, and those that filled their page list.
+static WW_RESET_CALLS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 /// `take_written` by caller (`WW_WHO_NAMES`) and by size (log2 of the 4 KiB
 /// pages, the last bucket 2^20 and more): [calls, ns, found clean by the
 /// probe] (profile windows).
@@ -1784,12 +1786,12 @@ pub fn ww_lines() -> String {
         .filter(|(_, t)| t[0].load(Relaxed) > 0)
         .map(|(n, t)| format!("{n} {} (5 ms or more {}; {} ms, longest {:.1} ms)", t[0].load(Relaxed), t[1].load(Relaxed), t[2].load(Relaxed) / 1_000_000, t[3].load(Relaxed) as f64 / 1e6))
         .collect();
-    format!("    write-watch queries by caller: {}\n    by pages: {}\n    by other queries in flight when one began: {}\n    of 1 ms or more by caller: {}\n", who.join(", "), size.join(", "), conc.join(", "), tail.join(", ")) + &ww_census_lines()
+    format!("    write-watch queries by caller: {}\n    by pages: {}\n    by other queries in flight when one began: {}\n    of 1 ms or more by caller: {}\n    resetting calls {} ({} of them filling their list of 256 pages)\n", who.join(", "), size.join(", "), conc.join(", "), tail.join(", "), WW_RESET_CALLS[0].load(Relaxed), WW_RESET_CALLS[1].load(Relaxed)) + &ww_census_lines()
 }
 
 pub fn ww_reset() {
     use std::sync::atomic::Ordering::Relaxed;
-    for c in WW_BY_WHO.iter().chain(WW_BY_SIZE.iter()).chain(WW_BY_CONC.iter()).flatten().chain(WW_TAIL.iter().flatten()) {
+    for c in WW_BY_WHO.iter().chain(WW_BY_SIZE.iter()).chain(WW_BY_CONC.iter()).flatten().chain(WW_TAIL.iter().flatten()).chain(WW_RESET_CALLS.iter()) {
         c.store(0, Relaxed);
     }
 }
@@ -2074,6 +2076,8 @@ fn take_written_query(lo: u64, hi: u64, out: &mut Vec<u64>, who: usize) -> Optio
     use std::sync::atomic::Ordering::Relaxed;
     let inflight = InFlight::new();
     let t = std::time::Instant::now();
+    // (A list of 4,096 pages instead of 256 made every query ~1.6 us slower and took a page written
+    // no cheaper: NATIVE-TRIED.md 2026-12-07.)
     let mut addrs = [std::ptr::null_mut::<std::ffi::c_void>(); 256];
     let mut at = lo;
     // (The native executor's looks, `who` 7, `native_rt::ww::take`: no probe. A look of the
@@ -2102,6 +2106,7 @@ fn take_written_query(lo: u64, hi: u64, out: &mut Vec<u64>, who: usize) -> Optio
         let mut count: usize = addrs.len();
         let mut gran = 0u32;
         let r = unsafe { GetWriteWatch(WRITE_WATCH_FLAG_RESET, at as _, (hi - at) as usize, addrs.as_mut_ptr(), &mut count, &mut gran) };
+        WW_RESET_CALLS[0].fetch_add(1, Relaxed);
         if r != 0 {
             return None;
         }
@@ -2109,6 +2114,7 @@ fn take_written_query(lo: u64, hi: u64, out: &mut Vec<u64>, who: usize) -> Optio
         if count < addrs.len() {
             break;
         }
+        WW_RESET_CALLS[1].fetch_add(1, Relaxed);
         // More than fit: continue after the last page reported.
         at = addrs[count - 1] as u64 + 4096;
     }

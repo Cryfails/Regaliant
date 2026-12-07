@@ -53,7 +53,7 @@ pub fn on() -> bool {
 }
 
 /// Counts since boot (`line`).
-static STATS: [AtomicU64; 21] = [const { AtomicU64::new(0) }; 21];
+static STATS: [AtomicU64; 27] = [const { AtomicU64::new(0) }; 27];
 const FILLS: usize = 0;
 const FILL_BYTES: usize = 1;
 const FILL_US: usize = 2;
@@ -78,6 +78,56 @@ const FILL_ZEROED_BYTES: usize = 18;
 const ZEROED_IN_BYTES: usize = 19;
 /// The parts not mapped at a first fill zeroed by the GPU, not staged (`gpu_zeros`).
 const GPU_ZEROED_PARTS: usize = 20;
+/// The first fills' takes of the write watch over their textures: time, those finding pages
+/// written, and those pages.
+const FILL_TAKE_US: usize = 21;
+const FILL_TAKE_HIT: usize = 22;
+const FILL_TAKE_PAGES: usize = 23;
+/// The streamed chunks' marks taken ahead (`pre_take`): chunks, pages found written, their
+/// thread's time.
+const PRE_TAKES: usize = 24;
+const PRE_PAGES: usize = 25;
+const PRE_US: usize = 26;
+
+/// `DS_NATIVE_PRE_TAKE=0`: a streamed chunk's write-watch marks left to the texture's first fill
+/// (on the executor's thread) and its checks, as before 2026-12-07.
+fn pre_take_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_NATIVE_PRE_TAKE").ok().as_deref() != Some("0"))
+}
+
+/// The title's streaming copied a texture chunk into guest [base, base + size)
+/// (`engine::tex_chunk_hook`, on the title's thread right after the copy): the write watch's
+/// marks over it taken on a thread of their own and the textures' regions over it told, so the
+/// texture's first fill on the executor's thread finds them taken. Those takes reset ~550,000-
+/// 600,000 pages a walk there, 141-161 ms, ~0.25 us a page (runs -191259, -191526). A write after
+/// this take is marked as before, for the first fill's take or a check.
+pub fn pre_take(base: u64, size: u64) {
+    if size == 0 || !pre_take_on() || !super::own() || !super::exec::alone() {
+        return;
+    }
+    static TX: OnceLock<std::sync::mpsc::Sender<(u64, u64)>> = OnceLock::new();
+    let tx = TX.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel::<(u64, u64)>();
+        std::thread::Builder::new()
+            .name("native-pretake".into())
+            .spawn(move || {
+                crate::thread::pin_native();
+                let mut pages = Vec::new();
+                while let Ok((a, n)) = rx.recv() {
+                    let t0 = std::time::Instant::now();
+                    pages.clear();
+                    let _ = super::watch::take(a, n, &mut pages, None, 4);
+                    add(PRE_TAKES, 1);
+                    add(PRE_PAGES, pages.len() as u64);
+                    add(PRE_US, t0.elapsed().as_micros() as u64);
+                }
+            })
+            .expect("the streamed chunks' takes' thread");
+        tx
+    });
+    let _ = tx.send((base, size));
+}
 
 /// `DS_NATIVE_FILL_GPU_ZEROS=0`: a first fill's parts not mapped staged as zeros, as before
 /// 2026-12-06 night (for the A/B).
@@ -118,10 +168,16 @@ pub fn line() -> String {
     let s: Vec<u64> = STATS.iter().map(|a| a.load(Ordering::Relaxed)).collect();
     let (hw, hw_ns) = ::native::exec::host_writes::waited();
     format!(
-        "native textures: {} first fills ({} MiB, {:.0} ms on the executor's thread; {} pieces detiled by the fill thread, {:.0} ms, the submissions waiting for it {} times, {:.0} ms; {} parts not mapped zeroed ({} MiB, {} of them by the GPU, the rest sparse textures' left unbound), {} more found unmapped by the fill thread, {} MiB of them copied in once mapped), {} images made zeroed for the GPU's writes, {} textures not filled (no layout or T#); {} checks ({} where the write watch could not tell), {} parts read, {} changed ({} MiB detiled again; the checking thread {:.0} ms, {} batches put off while it was busy), {} copied in ({:.0} ms on the executor's thread)",
+        "native textures: {} first fills ({} MiB, {:.0} ms on the executor's thread, its takes of the write watch {:.0} ms, {} of them finding {} pages written; the streamed chunks' marks taken ahead {} times, {} pages found written, {:.0} ms on their thread; {} pieces detiled by the fill thread, {:.0} ms, the submissions waiting for it {} times, {:.0} ms; {} parts not mapped zeroed ({} MiB, {} of them by the GPU, the rest sparse textures' left unbound), {} more found unmapped by the fill thread, {} MiB of them copied in once mapped), {} images made zeroed for the GPU's writes, {} textures not filled (no layout or T#); {} checks ({} where the write watch could not tell), {} parts read, {} changed ({} MiB detiled again; the checking thread {:.0} ms, {} batches put off while it was busy), {} copied in ({:.0} ms on the executor's thread)",
         s[FILLS],
         s[FILL_BYTES] >> 20,
         s[FILL_US] as f64 / 1e3,
+        s[FILL_TAKE_US] as f64 / 1e3,
+        s[FILL_TAKE_HIT],
+        s[FILL_TAKE_PAGES],
+        s[PRE_TAKES],
+        s[PRE_PAGES],
+        s[PRE_US] as f64 / 1e3,
         s[FILLER_JOBS],
         s[FILLER_US] as f64 / 1e3,
         hw,
@@ -511,6 +567,11 @@ pub fn first_fill(ex: &mut Exec, img: &NImage, base: u64, plan: &Arc<Plan>, regi
     let mut pages = Vec::new();
     let _ = super::watch::take(base, plan.size, &mut pages, Some(region), 4);
     let _ = super::watch::take_dirty(region);
+    add(FILL_TAKE_US, t0.elapsed().as_micros() as u64);
+    if !pages.is_empty() {
+        add(FILL_TAKE_HIT, 1);
+        add(FILL_TAKE_PAGES, pages.len() as u64);
+    }
     let n = plan.parts();
     let (mut i, mut bytes, mut zeroed) = (0usize, 0u64, Vec::new());
     // (`DS_NATIVE_WATCH_INIT`: a watched base's bytes as filled, for their summary: here.)

@@ -16,8 +16,12 @@
 //! expandDivRem32`: an estimate of 2^32/d from `v_rcp_iflag_f32` scaled by 0x4F7FFFFE and converted, one Newton-Raphson round
 //! with `-d * z` and `mulhi`, the quotient estimate `mulhi(x, z)`, the remainder `x - q * d`, and two conditional corrections
 //! `r >= d ? r - d : r` and `r >= d ? q + 1 : q`). The expansion computes `x mod d` and `x div d` for every `x` and every `d > 0`;
-//! the proof recognises that exact dataflow only, and the dispatch requires `d > 0`. A value any instruction form without a rule
-//! makes is unknown, and a store or an address that depends on it is refused by name (`why::*`, with the instruction form).
+//! the proof recognises that exact dataflow only, and the dispatch requires `d > 0`. A division by a constant the compiler makes
+//! from a multiplier and a shift (`mulhi(x, m) >> s`) is the exact quotient `x / d` for every 32-bit `x` when `m * d = 2^(32 + s)
+//! + e` with `0 <= e <= 2^s` (`d` is the least integer with `m d >= 2^(32 + s)`; the remainder made from that quotient follows);
+//! a pair with the compiler's fix-up (a multiplier of more than 32 bits) fails that test and is not recognised. A value any
+//! instruction form without a rule makes is unknown, and a store or an address that depends on it is refused by name (`why::*`,
+//! with the instruction form).
 //!
 //! A copy program is one whose only memory effects are stores, each of dwords loaded by a load (typed or raw buffer loads, global
 //! loads with a scalar base, scalar loads of the dwords themselves), run by the lanes a prefix guard leaves on (`v_cmpx` or
@@ -33,8 +37,9 @@
 //! and writes are dropped) and the LLVM expansion above.
 //!
 //! Not covered, each a named refusal: a loop or any branch but the guard's, a scalar condition code, a float value, a
-//! constant-divisor magic sequence, a divisor the program computes, a store address that is not a dense layout of the lanes, a
-//! 64-bit vector address, flat and scratch memory, LDS, atomics, a partial last group, an index read from memory per lane.
+//! constant divisor whose multiplier and shift do not give the exact quotient (the compiler's fix-up form), a divisor the program
+//! computes, a store address that is not a dense layout of the lanes, a 64-bit vector address, flat and scratch memory, LDS,
+//! atomics, a partial last group, an index read from memory per lane.
 
 use super::compute::GuestRange;
 use crate::gpu::desc::Vsharp;

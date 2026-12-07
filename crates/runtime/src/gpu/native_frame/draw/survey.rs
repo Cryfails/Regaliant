@@ -152,7 +152,7 @@ impl DrawLane {
                 None
             }
         };
-        let state = decoded.as_ref().and_then(|(t, f)| match state_of(regs, t, f, sel, indexed) {
+        let state = decoded.as_ref().and_then(|(t, f)| match state_of_any(regs, t, f, sel, indexed) {
             Ok(s) => Some(s),
             Err(n) => {
                 out.push(Reason::own(n));

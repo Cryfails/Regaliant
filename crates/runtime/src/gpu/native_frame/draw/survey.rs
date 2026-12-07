@@ -80,16 +80,14 @@ impl DrawLane {
         let sel = ColorSelect::of(regs, pair.pixel.as_ref().map_or(0, |p| p.mrt_mask));
 
         // The start-instance form and the store's answer.
-        let slot: Option<Option<u8>> = if indirect {
-            match instance_slot_for(true, pair) {
-                Ok(s) => Some(s),
-                Err(n) => {
-                    out.push(Reason::own(n));
-                    None
-                }
+        // (The form the draw's run asks the store for: a direct draw of a stage that names a start-instance slot is the same
+        // base-instance form, `instance_slot_for`.)
+        let slot: Option<Option<u8>> = match instance_slot_for(indirect, pair) {
+            Ok(s) => Some(s),
+            Err(n) => {
+                out.push(Reason::own(n));
+                None
             }
-        } else {
-            Some(None)
         };
         if let Some(Issue::Indirect { start_loc, .. }) = &issue {
             if let Err(n) = indirect_slot(pair, *start_loc) {

@@ -983,6 +983,22 @@ fn compare_sampler_requires_a_pair_and_the_exact_store_slot() {
     assert_eq!(check_program(&program, GfxStage::Pixel, &items), Ok(()));
 }
 
+/// A bindless program's comparing sampler is an element of the table's sampler array, as a plain sampler is: the stage's own
+/// binding number (the push-set form's) names nothing of it, the stored row of the array does.
+#[test]
+fn a_bindless_comparing_sampler_is_named_by_its_stored_array_row() {
+    let mut stage = io(0, vec![bind(55, BindingKind::CompareSampler(13))], vec![]);
+    stage.compare_pairs.push((1, 13));
+    let items = stage.items().unwrap();
+    assert!(matches!(items.as_slice(), [Item::CompareSampler { binding: 55, res: 13 }]));
+    // The array's row for resource 13 (binding 0, not the stage's 55): named.
+    let program = bindless_program(Vec::new(), vec![(GfxStage::Pixel, 13, 0)], Vec::new());
+    assert_eq!(check_program(&program, GfxStage::Pixel, &items), Ok(()));
+    // A row of another resource, or of the other stage: the store does not name this one.
+    let other = bindless_program(Vec::new(), vec![(GfxStage::Pixel, 12, 0), (GfxStage::Vertex, 13, 0)], Vec::new());
+    assert_eq!(check_program(&other, GfxStage::Pixel, &items), Err(refusal::STORE_BINDINGS_DIFFER));
+}
+
 /// A pixel stage with a loop: its SGPR block and the translation's watchdog binding.
 fn looped(binding: u32) -> (StageIo, Option<StageIo>) {
     (io(0xaa, vec![], vec![]), Some(io(0xbb, vec![bind(2, BindingKind::SgprData), bind(binding, BindingKind::Watchdog)], vec![])))

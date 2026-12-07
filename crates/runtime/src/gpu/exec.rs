@@ -2459,9 +2459,9 @@ const DUMMY_BYTES: u64 = 64 << 10;
 const ZERO_PAGE_BYTES: u64 = 4 << 10;
 
 /// The bindings of a translation that are descriptors (address-mode buffers,
-/// `BindingKind::Address`, are not).
+/// `BindingKind::Address`, and the bindless table's texel buffers, `BindingKind::TexelBuffer`, are not).
 pub(super) fn descriptor_bindings(out: &rdna::translate::Output) -> impl Iterator<Item = &rdna::translate::Binding> {
-    out.bindings.iter().filter(|b| !matches!(b.kind, BindingKind::Address(_)))
+    out.bindings.iter().filter(|b| !matches!(b.kind, BindingKind::Address(_) | BindingKind::TexelBuffer(_)))
 }
 
 fn fixed() -> &'static Fixed {

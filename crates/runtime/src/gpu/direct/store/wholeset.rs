@@ -606,14 +606,14 @@ pub(super) fn output_locations(export_formats: u32, f: &Facts) -> u32 {
     rdna::translate::mrt_location_count(&mrt, u32::from(f.exports))
 }
 
-/// The resource spec vectors of a stage: every combination of its images' choices; a typed buffer is read at run time
-/// (`FORMAT_RT`), any other buffer has no format in its spec. None past `VARIANT_CAP`.
+/// The resource spec vectors of a stage: every combination of its images' choices; a formatted buffer is converted by the card's own
+/// units (`FORMAT_NATIVE`), any other buffer has no format in its spec. None past `VARIANT_CAP`.
 pub(super) fn resource_variants(f: &Facts) -> Option<Vec<Vec<ResSpec>>> {
     use rdna::analysis::ResKind;
     let mut axes: Vec<Vec<ResSpec>> = Vec::with_capacity(f.kinds.len());
     for (i, kind) in f.kinds.iter().enumerate() {
         axes.push(match kind {
-            ResKind::Buffer if f.formatted.contains(&i) => vec![ResSpec::Buffer { format: rdna::translate::FORMAT_RT, dst_sel: 0 }],
+            ResKind::Buffer if f.formatted.contains(&i) => vec![ResSpec::Buffer { format: rdna::translate::FORMAT_NATIVE, dst_sel: 0 }],
             ResKind::Buffer => vec![ResSpec::Buffer { format: 0, dst_sel: 0 }],
             ResKind::Global => vec![ResSpec::Global],
             ResKind::Sampler => vec![ResSpec::Sampler],

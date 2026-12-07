@@ -40,6 +40,8 @@ pub mod refusal {
     pub const VERTEX_FIRST_INSTANCE: &str = "vertex_first_instance";
     pub const VERTEX_INPUT_UNAVAILABLE: &str = "vertex_input_unavailable";
     pub const TEXEL_UNAVAILABLE: &str = "texel_buffer_unavailable";
+    /// A V# range shorter than one element of its format: a view of it has no texel.
+    pub const TEXEL_RANGE_EMPTY: &str = "texel_range_empty";
 }
 
 /// A V#'s format as the card's unit takes it.
@@ -228,6 +230,23 @@ impl Limits {
     };
 }
 
+/// The limits of the device in use. Without the texel buffer alignment feature the offset of a buffer view is a multiple of
+/// `minTexelBufferOffsetAlignment` (Vulkan, `VkBufferViewCreateInfo` valid usage).
+pub fn device_limits() -> Limits {
+    let l = &crate::gpu::vk::ctx().limits;
+    Limits {
+        max_texel_elements: l.max_texel_buffer_elements,
+        uniform_align: l.min_texel_buffer_offset_alignment,
+        uniform_single: false,
+        storage_align: l.min_texel_buffer_offset_alignment,
+        storage_single: false,
+        max_attr_offset: l.max_vertex_input_attribute_offset,
+        max_binding_stride: l.max_vertex_input_binding_stride,
+        max_attributes: l.max_vertex_input_attributes,
+        max_bindings: l.max_vertex_input_bindings,
+    }
+}
+
 /// The offset a buffer view of `bytes`-byte elements must be a multiple of (Vulkan, `VkBufferViewCreateInfo` offset: the
 /// alignment bytes, or with the single-texel property the lesser of them and the element size).
 pub fn view_alignment(l: &Limits, storage: bool, element: u32) -> u64 {
@@ -256,6 +275,38 @@ pub fn texel_binding(l: &Limits, storage: bool, m: &Mapped, stride: u32, offset:
         return Err(refusal::TEXEL_STORE_PARTIAL);
     }
     Ok(())
+}
+
+/// The texel buffer view a V# gives the accesses of a resource: its Vulkan format and the view's range in bytes (the whole elements
+/// of the V#'s range). Refused by name before any view is made (`texel_binding`, the format mapping, the class the code uses the value
+/// as against the V#'s format's, the device's format features for a sampled or a storage texel buffer). `mine`: the resource's
+/// accesses; `stride`, `len`, `offset`: the V#'s stride and range and the range's offset in its device buffer. The draw and the
+/// dispatch both make their views here.
+#[allow(clippy::too_many_arguments)]
+pub fn texel_view(
+    l: &Limits, supports: &dyn Fn(vk::Format, vk::FormatFeatureFlags) -> bool, v: &crate::gpu::desc::Vsharp, mine: &[&rdna::translate::fmtplan::TexelAccess],
+    class: NumClass, storage: bool, stride: u32, len: u64, offset: u64,
+) -> Result<(vk::Format, u64), &'static str> {
+    if swizzled(v) {
+        return Err(refusal::SWIZZLED_ADDRESSING);
+    }
+    let own = mine.iter().find_map(|t| t.own_format);
+    let m = map(own.unwrap_or(u16::from(v.format)), v.dst_sel)?;
+    if m.class != class {
+        return Err(refusal::TEXEL_CLASS_MISMATCH);
+    }
+    let want = if storage { vk::FormatFeatureFlags::STORAGE_TEXEL_BUFFER } else { vk::FormatFeatureFlags::UNIFORM_TEXEL_BUFFER };
+    if !supports(m.format, want) {
+        return Err(refusal::FORMAT_UNSUPPORTED);
+    }
+    let offsets: Vec<u32> = mine.iter().map(|t| t.offset).collect();
+    let stored = mine.iter().filter(|t| t.store).map(|t| t.comps).min();
+    texel_binding(l, storage, &m, stride, offset, len, &offsets, stored)?;
+    let range = len / u64::from(m.bytes) * u64::from(m.bytes);
+    if range == 0 {
+        return Err(refusal::TEXEL_RANGE_EMPTY);
+    }
+    Ok((m.format, range))
 }
 
 /// The checks of one vertex attribute: its class against the V#'s format, its constant offset against the device's limit, the

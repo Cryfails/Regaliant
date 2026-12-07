@@ -433,8 +433,8 @@ fn spec_field_differences(a: &rdna::translate::Spec, b: &rdna::translate::Spec) 
     out
 }
 
-/// The record as a draw's keys name it in the whole-game set: each typed buffer read at run time (`FORMAT_RT`), as
-/// `stagedecode::rt_stage` makes it. The count of buffers changed, and Err for a format with no run-time form.
+/// The record as a draw's keys name it in the whole-game set: each formatted buffer converted by the card's own units
+/// (`FORMAT_NATIVE`), as `stagedecode::rt_stage` makes it. The count of buffers changed.
 fn rt_form(rec: &Program) -> Result<(Program, usize), &'static str> {
     let mut out = rec.clone();
     let mut changed = 0;
@@ -442,11 +442,8 @@ fn rt_form(rec: &Program) -> Result<(Program, usize), &'static str> {
         let mut spec = stage.key_spec().map_err(|_| "spec_not_canonical")?;
         for r in spec.resources.iter_mut() {
             if let ResSpec::Buffer { format, .. } = *r {
-                if format != 0 && format != rdna::translate::FORMAT_RT {
-                    if rdna::translate::rt_format_entry(u16::from(format)) == 0 {
-                        return Err("buffer_format_no_run_time_form");
-                    }
-                    *r = ResSpec::Buffer { format: rdna::translate::FORMAT_RT, dst_sel: 0 };
+                if format != 0 && format != rdna::translate::FORMAT_NATIVE {
+                    *r = ResSpec::Buffer { format: rdna::translate::FORMAT_NATIVE, dst_sel: 0 };
                     changed += 1;
                 }
             }

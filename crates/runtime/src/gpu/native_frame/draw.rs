@@ -446,7 +446,7 @@ pub struct StagePair {
     /// resources a shader of the frame wrote the descriptors of, the cause being the name. Such a draw is decided by what it writes:
     /// one that writes nothing the native frame holds (`inert`) is done, any other is refused as `stage_prepare_failed` with this cause.
     pub deferred: Option<&'static str>,
-    /// The same keys with each typed buffer read at run time (`FORMAT_RT`), the form the whole-game set holds
+    /// The same keys with each formatted buffer converted by the card's own units (`FORMAT_NATIVE`), the form the whole-game set holds
     /// (`key_rt` for the plain form, `key_rt_indirect` for the base-instance one). None: the replay does not use the
     /// whole-game set, or no stage of the pair has a typed buffer. Err: the name of the buffer the form has none for.
     pub key_rt: Option<Result<u64, &'static str>>,
@@ -1544,33 +1544,14 @@ fn texel_index(
     program: &GraphicsProgram, stage: GfxStage, io: &StageIo, res: usize, len: u64, stride: u32, placed: BufRef, limits: &super::fmtbuf::Limits,
     supports: &dyn Fn(vk::Format, vk::FormatFeatureFlags) -> bool,
 ) -> Result<u32, &'static str> {
-    use super::fmtbuf as fb;
     let Some(Resolved::Buffer(v)) = io.resources.get(res) else { return Err(refusal::BINDING_MISMATCH) };
-    if fb::swizzled(v) {
-        return Err(fb::refusal::SWIZZLED_ADDRESSING);
-    }
     let binding = bindless_binding_of(&program.bindless_slots, stage, res, None).ok_or(refusal::STORE_BINDINGS_DIFFER)?;
     let storage = super::bindless::array_kind(binding) == Some(super::bindless::ArrayKind::Storage);
     let (class, _) = io.fmt.texel_of(res).ok_or(refusal::BINDING_MISMATCH)?;
     let mine: Vec<_> = io.fmt.texels.iter().filter(|t| t.res == res).collect();
-    let own = mine.iter().find_map(|t| t.own_format);
-    let m = fb::map(own.unwrap_or(u16::from(v.format)), v.dst_sel)?;
-    if m.class != class {
-        return Err(fb::refusal::TEXEL_CLASS_MISMATCH);
-    }
-    let want = if storage { vk::FormatFeatureFlags::STORAGE_TEXEL_BUFFER } else { vk::FormatFeatureFlags::UNIFORM_TEXEL_BUFFER };
-    if !supports(m.format, want) {
-        return Err(fb::refusal::FORMAT_UNSUPPORTED);
-    }
-    let offsets: Vec<u32> = mine.iter().map(|t| t.offset).collect();
-    let stored = mine.iter().filter(|t| t.store).map(|t| t.comps).min();
-    fb::texel_binding(limits, storage, &m, stride, placed.offset, len, &offsets, stored)?;
-    let range = len / u64::from(m.bytes) * u64::from(m.bytes);
-    if range == 0 {
-        return Err(refusal::BUFFER_EMPTY);
-    }
+    let (format, range) = super::fmtbuf::texel_view(limits, supports, v, &mine, class, storage, stride, len, placed.offset)?;
     let mut table = super::bindless::table().map_err(|_| super::bindless::UNAVAILABLE)?;
-    let slot = table.texel(placed.buffer, placed.offset, range, m.format, binding)?;
+    let slot = table.texel(placed.buffer, placed.offset, range, format, binding)?;
     Ok(slot.index)
 }
 

@@ -826,8 +826,8 @@ pub(crate) fn file_pixel_spec(
     spec
 }
 
-/// The run-time buffer form of the replay's keys (the whole-game store's): a stage whose typed buffers the draw's
-/// descriptors name by format is also keyed with each of them read at run time (`FORMAT_RT`), the form the whole set holds.
+/// The whole-game form of the replay's keys (the whole-game store's): a stage whose formatted buffers the draw's descriptors name by
+/// format is also keyed with each of them converted by the card's own units (`FORMAT_NATIVE`), the form the whole set holds.
 static WHOLE_RT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// The one form of every program (shader store lane `nv`, no variants): a stage is translated in the form that does not
@@ -1419,11 +1419,9 @@ impl NativeStages {
         Ok(SgprBlock { words: data, loads })
     }
 
-    /// The stage as the whole-game set holds it: each typed buffer read at run time (`FORMAT_RT`) and each unfiltered image
-    /// of the class its bound T# names (`NumClass::Any`). None when the stage is already in that form. Err: a buffer whose
-    /// format has no run-time form (`translate::rt_format_entry` is 0) stays keyed by its own format and is refused by that
-    /// name, and an image whose T# TYPE is not the dimension the code names (the MIMG DIM, `translate::dims_of_mimg`) is
-    /// `image_type_not_dim`.
+    /// The stage as the whole-game set holds it: each formatted buffer converted by the card's own units (`FORMAT_NATIVE`) and each
+    /// unfiltered image of the class its bound T# names (`NumClass::Any`). None when the stage is already in that form. Err: an
+    /// image whose T# TYPE is not the dimension the code names (the MIMG DIM, `translate::dims_of_mimg`) is `image_type_not_dim`.
     ///
     /// Per draw: one lookup by the stage's translation key; the form is made, translated and kept once per distinct spec.
     fn rt_stage(&mut self, stage: &NativeStage) -> Result<Option<KeyStage>, &'static str> {
@@ -1475,7 +1473,7 @@ impl NativeStages {
         Ok(Some(tr))
     }
 
-    /// The whole-game set's key of the pair (`Origin::GameFile`): each typed buffer of its stages read at run time (`FORMAT_RT`),
+    /// The whole-game set's key of the pair (`Origin::GameFile`): each formatted buffer of its stages converted by the card's own units (`FORMAT_NATIVE`),
     /// each unfiltered image of the class its T# names (`rt_stage`); a stage with none of these is keyed as it is.
     #[allow(clippy::too_many_arguments)]
     fn rt_key(

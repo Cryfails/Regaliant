@@ -303,7 +303,7 @@ impl ShaderStore for SavedStore {
         let entry = match (self.shared, key.key) {
             (true, Some(shared)) => {
                 let plain = self.store.graphics_by_key(shared, key.vertex, key.pixel, key.instance_slot);
-                // The whole-game set holds typed buffers at run time (`FORMAT_RT`): its key is asked when the plain one has no entry.
+                // The whole-game set holds formatted buffers converted by the card's own units (`FORMAT_NATIVE`): its key is asked when the plain one has no entry.
                 match (&plain, key.rt) {
                     (Err(miss), Some(Ok(rt))) if *miss == "store_miss" => self.store.graphics_by_key(rt, key.vertex, key.pixel, key.instance_slot),
                     (Err(miss), Some(Err(name))) if *miss == "store_miss" => Err(name),

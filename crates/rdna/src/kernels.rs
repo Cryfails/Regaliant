@@ -3617,7 +3617,7 @@ fn build_desc_resolve() -> Rr<Vec<u32>> {
     // Every function-scope variable of main is declared here, in the first block.
     let (ptr_v, dev_v, base_v) = (k.var64(z64)?, k.var64(z64)?, k.var64(z64)?);
     let (kv, kv2, size_v, lim_v, stride_v, slot_v, bind_v, i_v) = (k.var32(zero)?, k.var32(zero)?, k.var32(zero)?, k.var32(zero)?, k.var32(zero)?, k.var32(zero)?, k.var32(zero)?, k.var32(zero)?);
-    let entry_v = k.var64(z64)?;
+    let (entry_v, found_v) = (k.var64(z64)?, k.var64(z64)?);
     let (ai_v, an_v, w4_v) = (k.var32(zero)?, k.var32(zero)?, k.var32(zero)?);
     let g = k.b.load(v3, None, gid_v, None, [])?;
     let gx = k.b.composite_extract(u32t, None, g, [0])?;
@@ -3833,6 +3833,10 @@ fn build_desc_resolve() -> Rr<Vec<u32>> {
             })?;
             let z64 = k.k64(0);
             k.b.store(entry_v, z64, None, [])?;
+            k.b.store(found_v, z64, None, [])?;
+            // The purposes in order: the first entry whose image is in its descriptor's layout now is the one taken (a view has a slot
+            // in each layout a sampled read can be in, `bindless::Table::image`); when entries exist and none is in its layout, the
+            // first one found is taken, and the check below refuses it by name (`desc_gpu_layout`).
             for j in 0..3u32 {
                 let p = k.shr(purp, 8 * j)?;
                 let p = k.mask(p, 0xff)?;
@@ -3843,9 +3847,24 @@ fn build_desc_resolve() -> Rr<Vec<u32>> {
                 let go = k.and(have_p, none_yet)?;
                 k.if_(go, |k| {
                     let e = k.b.function_call(k.u64t, None, k.f_lookup, [p])?;
-                    k.b.store(entry_v, e, None, [])
+                    let hit = k.ne(e, z64)?;
+                    k.if_(hit, |k| {
+                        let f = k.get64(found_v)?;
+                        let first = k.eq(f, z64)?;
+                        k.if_(first, |k| k.b.store(found_v, e, None, []))?;
+                        let lok = k.ld_at(e, 52)?;
+                        let zero = k.c(0);
+                        let in_layout = k.ne(lok, zero)?;
+                        k.if_(in_layout, |k| k.b.store(entry_v, e, None, []))
+                    })
                 })?;
             }
+            let cur = k.get64(entry_v)?;
+            let none_in_layout = k.eq(cur, z64)?;
+            k.if_(none_in_layout, |k| {
+                let f = k.get64(found_v)?;
+                k.b.store(entry_v, f, None, [])
+            })?;
             let e = k.get64(entry_v)?;
             let miss = k.eq(e, z64)?;
             k.if_else(

@@ -155,6 +155,9 @@ pub struct VkRecorder {
     submitted: bool,
     hazards: Hazards,
     images: HashMap<vk::Image, ImgState>,
+    /// The color images now in a layout no read through a descriptor can have (an attachment's or a copy's), and their aspects: the
+    /// ones the bindless table can reach are put in GENERAL before a command that reads through a descriptor a shader wrote.
+    off_layout: HashMap<vk::Image, vk::ImageAspectFlags>,
     /// (buffer, guest base, length) of each arena run.
     runs: Vec<(vk::Buffer, u64, u64)>,
     written: Arc<Written>,
@@ -213,7 +216,7 @@ impl VkRecorder {
                     return Err(format!("recorder ring: {e}"));
                 }
             };
-            Ok(VkRecorder { pool, cmd, fence, open: false, submitted: false, hazards: Hazards::default(), images: HashMap::new(), runs, written, dirty: RangeSet::default(), staging: None, submits: 0, ring, ring_reset: true, unbounded_read: false, unbounded_write: false, all_dirty: false, all_written: false, epoch: 0 })
+            Ok(VkRecorder { pool, cmd, fence, open: false, submitted: false, hazards: Hazards::default(), images: HashMap::new(), off_layout: HashMap::new(), runs, written, dirty: RangeSet::default(), staging: None, submits: 0, ring, ring_reset: true, unbounded_read: false, unbounded_write: false, all_dirty: false, all_written: false, epoch: 0 })
         }
     }
 
@@ -496,18 +499,56 @@ impl Recorder for VkRecorder {
     }
 
     fn would_sync_unbounded_images(&self) -> bool {
-        self.hazards.image_sync_owed()
+        self.hazards.image_sync_owed() || (!self.off_layout.is_empty() && super::super::bindless::any_reachable(self.off_layout.keys().copied()))
     }
 
     /// Vulkan, "Memory Dependencies": a write is visible to a later read only through a dependency between them. A command that
     /// reads an image by a descriptor a shader wrote declares no use of it, so the per-image barriers of `image_use` never
     /// cover that read; one global barrier (all writes to all reads and writes, the images being in one layout) does, and only
     /// when an image was written since the last one.
+    ///
+    /// The layout of what such a read reaches: the descriptor says the layout (`bindless::Table::image`, one slot for each of
+    /// `SHADER_READ_ONLY_OPTIMAL` and `GENERAL`), and Vulkan requires the image to be in it at the access. A color image the table
+    /// can reach that rests in an attachment or copy layout is moved to GENERAL here, all in one `vkCmdPipelineBarrier2`
+    /// (Vulkan, "Image Layouts": GENERAL supports all types of device access), outside any rendering instance. Cost: one barrier
+    /// per such command with the reachable images in those layouts (none when nothing is: the set is empty), and a layout
+    /// change back at the image's next attachment or copy use, which the walk records as for any change of use.
     fn sync_unbounded_images(&mut self) {
-        if self.hazards.image_sync_owed() {
+        let moved: Vec<(vk::Image, vk::ImageAspectFlags)> = if self.off_layout.is_empty() {
+            Vec::new()
+        } else {
+            let reach = super::super::bindless::reachable_among(self.off_layout.keys().copied());
+            reach.into_iter().filter_map(|i| self.off_layout.remove(&i).map(|a| (i, a))).collect()
+        };
+        if self.hazards.image_sync_owed() || !moved.is_empty() {
             self.begin();
             self.memory_barrier();
             self.hazards.reset();
+        }
+        if moved.is_empty() {
+            return;
+        }
+        let ib: Vec<vk::ImageMemoryBarrier2> = moved
+            .iter()
+            .map(|&(image, aspect)| {
+                let old = self.images.get(&image).map_or(vk::ImageLayout::UNDEFINED, |s| s.layout);
+                vk::ImageMemoryBarrier2::default()
+                    .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+                    .src_access_mask(vk::AccessFlags2::MEMORY_WRITE)
+                    .dst_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+                    .dst_access_mask(vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE)
+                    .old_layout(old)
+                    .new_layout(vk::ImageLayout::GENERAL)
+                    .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .image(image)
+                    .subresource_range(vk::ImageSubresourceRange { aspect_mask: aspect, base_mip_level: 0, level_count: vk::REMAINING_MIP_LEVELS, base_array_layer: 0, layer_count: vk::REMAINING_ARRAY_LAYERS })
+            })
+            .collect();
+        unsafe { ctx().device.cmd_pipeline_barrier2(self.cmd, &vk::DependencyInfo::default().image_memory_barriers(&ib)) };
+        for &(image, _) in &moved {
+            self.images.insert(image, ImgState { layout: vk::ImageLayout::GENERAL, last: Some(Use::Write) });
+            super::super::bindless::note_layout(image, vk::ImageLayout::GENERAL);
         }
     }
 
@@ -533,6 +574,12 @@ impl Recorder for VkRecorder {
         self.hazards.note_image(u);
         // The bindless key table tracks each slot's image layout (`layout_ok`), from the order recorded.
         super::super::bindless::note_layout(image, after.layout);
+        // A color image in a layout no descriptor read can have is watched (see `sync_unbounded_images`).
+        if aspect.intersects(vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL) || matches!(after.layout, vk::ImageLayout::GENERAL | vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL) {
+            self.off_layout.remove(&image);
+        } else {
+            self.off_layout.insert(image, aspect);
+        }
         let Some(s) = step else { return };
         let c = ctx();
         let (src_access, src_stage) = if s.after_write { (vk::AccessFlags2::MEMORY_WRITE, vk::PipelineStageFlags2::ALL_COMMANDS) } else { (vk::AccessFlags2::empty(), vk::PipelineStageFlags2::ALL_COMMANDS) };

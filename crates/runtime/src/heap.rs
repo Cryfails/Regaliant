@@ -18,19 +18,6 @@ use std::sync::atomic::{AtomicU8, Ordering};
 
 pub struct HostAlloc;
 
-unsafe extern "C" {
-    /// mimalloc's own: its free pages given back to Windows (`force`: all of them now).
-    fn mi_collect(force: bool);
-}
-
-/// The heap's free pages given back to Windows (the commit guard, `exec::maybe_evict_pipes`): with
-/// mimalloc, its collection; Windows' heap keeps its own.
-pub fn give_back() {
-    if MODE.load(Ordering::Acquire) == MIMALLOC {
-        unsafe { mi_collect(true) };
-    }
-}
-
 const UNDECIDED: u8 = 0;
 const MIMALLOC: u8 = 1;
 const SYSTEM: u8 = 2;
@@ -60,6 +47,10 @@ fn decide() -> u8 {
             SYSTEM_FOR_RANGE.store(true, Ordering::Relaxed);
         }
         let m = if env_is_system() || for_range { SYSTEM } else { MIMALLOC };
+        if m == MIMALLOC {
+            // (Set before mimalloc takes its first page.)
+            set_options();
+        }
         MODE.store(m, Ordering::Release);
         return m;
     }
@@ -77,6 +68,54 @@ fn env_is_system() -> bool {
     crate::mem::env_is("DS_ALLOC", "system")
 }
 
+/// mimalloc v3's options (its `mi_option_t` by number, as `libmimalloc-sys` 0.1.49 builds it),
+/// set before its first page: its free pages given back to Windows after 100 ms instead of
+/// 1,000 (15, the purge delay; 24, the arenas' multiplier of it, stays 1) and a page's memory
+/// committed as it is used (40): ~330 MiB less commit at the walk's end in four walks of the
+/// main walk, our threads' CPU a flip the same (NATIVE-FINDINGS 2026-12-07). Then
+/// `DS_HEAP_OPTS=<option>=<value>,...` (tests; `15=1000,40=0` mimalloc's own defaults), read
+/// without allocating. Its option functions are compiled in without the crate's `extended`
+/// feature.
+fn set_options() {
+    unsafe {
+        mi_option_set(15, 100);
+        mi_option_set(40, 1);
+    }
+    use windows_sys::Win32::System::Environment::GetEnvironmentVariableW;
+    let name: [u16; 13] = [68, 83, 95, 72, 69, 65, 80, 95, 79, 80, 84, 83, 0];
+    let mut buf = [0u16; 128];
+    let len = unsafe { GetEnvironmentVariableW(name.as_ptr(), buf.as_mut_ptr(), buf.len() as u32) } as usize;
+    if len == 0 || len >= buf.len() {
+        return;
+    }
+    let mut n = 0usize;
+    for part in buf[..len].split(|&c| c == b',' as u16) {
+        let mut it = part.split(|&c| c == b'=' as u16);
+        let (Some(k), Some(v)) = (it.next(), it.next()) else { continue };
+        let num = |d: &[u16]| -> Option<i64> {
+            let (neg, d) = if d.first() == Some(&(b'-' as u16)) { (true, &d[1..]) } else { (false, d) };
+            if d.is_empty() || d.len() > 12 || !d.iter().all(|&c| (b'0' as u16..=b'9' as u16).contains(&c)) {
+                return None;
+            }
+            let x = d.iter().fold(0i64, |a, &c| a * 10 + (c - b'0' as u16) as i64);
+            Some(if neg { -x } else { x })
+        };
+        let (Some(k), Some(v)) = (num(k), num(v)) else { continue };
+        if (0..64).contains(&k) {
+            unsafe { mi_option_set(k as i32, v as core::ffi::c_long) };
+            n += 1;
+        }
+    }
+    OPTS_SET.store(n as u8, Ordering::Relaxed);
+}
+
+/// How many of `DS_HEAP_OPTS`'s options were set (the status line).
+static OPTS_SET: AtomicU8 = AtomicU8::new(0);
+
+unsafe extern "C" {
+    fn mi_option_set(option: i32, value: core::ffi::c_long);
+}
+
 /// Windows' heap was chosen because the guest range was not reserved at the first allocation.
 static SYSTEM_FOR_RANGE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -85,7 +124,8 @@ pub fn name() -> &'static str {
     match MODE.load(Ordering::Acquire) {
         SYSTEM if SYSTEM_FOR_RANGE.load(Ordering::Relaxed) => "Windows heap (the guest range was held at the first allocation, reserved later: slower)",
         SYSTEM => "Windows heap (DS_ALLOC=system)",
-        _ => "mimalloc",
+        _ if OPTS_SET.load(Ordering::Relaxed) > 0 => "mimalloc (its free pages given back after 100 ms, then options from DS_HEAP_OPTS)",
+        _ => "mimalloc (its free pages given back after 100 ms)",
     }
 }
 

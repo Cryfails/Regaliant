@@ -730,6 +730,8 @@ pub struct Touch {
     /// The T#s of textures whose base GPU work wrote (their guest bytes are not their contents), distinct by value.
     pub gpu_tex: Vec<crate::gpu::desc::Tsharp>,
     gpu_tex_seen: HashSet<crate::gpu::desc::Tsharp>,
+    /// The image a target's metadata address (DCC, HTILE) belongs to: (metadata address, the image's base).
+    pub meta_base: Vec<(u64, u64)>,
 }
 
 impl Touch {
@@ -929,9 +931,12 @@ impl Collector {
             if (info >> 2) & 0x1F == 0 || (mask >> (4 * i)) & 0xF == 0 {
                 continue;
             }
-            t.hole("target_contents", base(0x28C60 + 0x3C * i, 0x28E40 + 4 * i));
+            let color = base(0x28C60 + 0x3C * i, 0x28E40 + 4 * i);
+            t.hole("target_contents", color);
             if info & (1 << 28) != 0 {
-                t.hole("target_dcc", base(0x28C94 + 0x3C * i, 0x28EA0 + 4 * i));
+                let dcc = base(0x28C94 + 0x3C * i, 0x28EA0 + 4 * i);
+                t.hole("target_dcc", dcc);
+                t.meta_base.push((dcc, color));
             }
             let cmask = base(0x28C7C + 0x3C * i, 0x28E60 + 4 * i);
             if cmask != 0 {
@@ -940,10 +945,16 @@ impl Collector {
         }
         let zinfo = ctx(0x28040);
         if zinfo & 3 != 0 {
-            t.hole("target_depth", base(0x28048, 0x28068));
-            t.hole("target_stencil", base(0x2804C, 0x2806C));
+            let depth = base(0x28048, 0x28068);
+            t.hole("target_depth", depth);
+            // (DB_STENCIL_INFO.FORMAT, bit 0, says whether the target has a stencil plane: none is no plane, and no hole.)
+            if ctx(0x28044) & 1 != 0 {
+                t.hole("target_stencil", base(0x2804C, 0x2806C));
+            }
             if zinfo & (1 << 29) != 0 {
-                t.hole("target_htile", base(0x28014, 0x28078));
+                let htile = base(0x28014, 0x28078);
+                t.hole("target_htile", htile);
+                t.meta_base.push((htile, depth));
             }
         }
     }
@@ -1092,6 +1103,8 @@ pub struct Analysis {
     /// The T#s of the textures the frame reads that GPU work wrote (`gpu_image_contents`), distinct by value, in the order
     /// the walk met them: the save tool reads those images back (`gimg-<i>.bin`).
     pub gpu_textures: Vec<crate::gpu::desc::Tsharp>,
+    /// The image base each target metadata address belongs to (`Touch::meta_base`).
+    pub meta_bases: Vec<(u64, u64)>,
     start: Arc<StartView>,
 }
 
@@ -1258,7 +1271,7 @@ pub fn analyse(input: &FrameInput, mem: Arc<dyn GuestMem>, gpu_image: Arc<dyn Fn
         }
     }
     let bytes = std::mem::take(&mut *sink.0.lock());
-    Analysis { trace: bytes, blocks, holes, display, draws: t.draws, dispatches: t.dispatches, packets, start_regs: input.regs.clone(), end_regs, read_ranges, cpuv, gpu_textures: std::mem::take(&mut t.gpu_tex), start }
+    Analysis { trace: bytes, blocks, holes, display, draws: t.draws, dispatches: t.dispatches, packets, start_regs: input.regs.clone(), end_regs, read_ranges, cpuv, gpu_textures: std::mem::take(&mut t.gpu_tex), meta_bases: std::mem::take(&mut t.meta_base), start }
 }
 
 /// What each page the CPU wrote is saved as: the content its first read saw (`CpuIndex`), and the holes that remain.
@@ -1325,7 +1338,24 @@ fn resolve_cpu(ci: &CpuIndex, start: &StartView, mem: &dyn GuestMem, reads: &[(u
         }
         // A read after a wait the CPU releases may see what the CPU wrote up to the release, later than the submission's
         // queueing: a page written after the read's submission is not proven to be the version the read saw.
-        if post_page[i].iter().any(|&r| ci.written_after(i, r)) {
+        // A write after the read's submission that leaves the bytes as they were (a ring slot written again with its own words) is no
+        // different content: every later entry of the page is a kept version or the tail that equals the version the read is saved
+        // with, so whichever of them the read saw, it saw these bytes. A later take whose bytes were not kept proves nothing.
+        let unchanged_after = |r: u32| -> bool {
+            let here = sel_of(ci.at(i, r));
+            if !usable(here, page) {
+                return false;
+            }
+            ci.ents[ci.pages[i].1 as usize..ci.pages[i].2 as usize].iter().filter(|e| e.0 > r).all(|e| {
+                let later = sel_of(Some(*e));
+                match later {
+                    Sel::Ver(..) => !differs(page, here, later),
+                    Sel::Live if e.0 == TAIL => !differs(page, here, Sel::Live),
+                    _ => false,
+                }
+            })
+        };
+        if post_page[i].iter().any(|&r| ci.written_after(i, r) && !unchanged_after(r)) {
             holes.push(("read_after_cpu_wait".to_string(), page));
         }
     }
@@ -1337,9 +1367,9 @@ fn resolve_cpu(ci: &CpuIndex, start: &StartView, mem: &dyn GuestMem, reads: &[(u
 /// A page the frame reads in two submissions that see different bytes is saved as what the first read saw, and named. The
 /// walk's own model says what each submission sees (`CpuIndex::at`: interval `r` is the CPU's writes as of submission `r`'s
 /// queueing), so every usable version of the page is recorded with the submissions that see it: the hold's copy before the
-/// first write, then each kept take until the next one's interval. Recorded only where the layers above the CPU's add
-/// nothing: a page that overlaps the frame's effects (CP writes, undone bytes, GPU writes) or the command words as
-/// fetched is left out, so the version's bytes are what the page holds. A version that is not kept (`Live`, a lost take or
+/// first write, then each kept take until the next one's interval. A page the frame's effects (CP writes, undone bytes, GPU
+/// writes) overlap is recorded with them undone (the bytes the replay finds at the frame's start); a page the command words
+/// as fetched cover is left out. A version that is not kept (`Live`, a lost take or
 /// the tail), or whose bytes the save does not have in full, gets no record. The holes are not touched.
 fn cpu_versions(ci: &CpuIndex, start: &StartView, holes: &[(String, u64)]) -> Vec<CpuVer> {
     let mut pages: Vec<u64> = holes.iter().filter(|(n, _)| n == "cpu_rewrote_between_reads").map(|&(_, a)| a & !(PAGE - 1)).collect();
@@ -1352,7 +1382,8 @@ fn cpu_versions(ci: &CpuIndex, start: &StartView, holes: &[(String, u64)]) -> Ve
     let mut out = Vec::new();
     for page in pages {
         let Ok(i) = ci.pages.binary_search_by_key(&page, |p| p.0) else { continue };
-        if meets(&start.effects, page) || meets(&start.fetched_ranges, page) {
+        // (Command words the CP fetched stand over the page whatever the CPU wrote: the replay takes those from the fetch.)
+        if meets(&start.fetched_ranges, page) {
             continue;
         }
         let e = &ci.ents[ci.pages[i].1 as usize..ci.pages[i].2 as usize];
@@ -1378,8 +1409,14 @@ fn cpu_versions(ci: &CpuIndex, start: &StartView, holes: &[(String, u64)]) -> Ve
             if !usable {
                 continue;
             }
-            if let Some(b) = start.sel_bytes(ci, sel, page).filter(|b| b.len() == PAGE as usize) {
-                out.push(CpuVer { page, first_sub, last_sub, bytes: b.to_vec() });
+            if start.sel_bytes(ci, sel, page).is_some_and(|b| b.len() == PAGE as usize) {
+                // The page as the walk sees it for these submissions (`apply_mode`): the version's bytes with the frame's own
+                // effects laid over them as the start of the frame (a CP write undone, a GPU write undone from the hold's copy), so a
+                // page the GPU also writes holds what the CPU wrote and nothing the frame redoes. The replay swaps a page only
+                // while no device work of the frame has written it (`guest::rewrote_pages`), so the swap puts back no result.
+                let mut bytes = vec![0u8; PAGE as usize];
+                start.apply_mode(page, &mut bytes, CpuMode::One(sel));
+                out.push(CpuVer { page, first_sub, last_sub, bytes });
             }
         }
     }
@@ -1504,7 +1541,7 @@ pub fn write_frame(dir: &Path, i: usize, store: &mut BlockStore, a: &Analysis, m
 pub fn frame_meta(a: &Analysis, flip: u64, extra_holes: &[(String, u64)]) -> FrameMeta {
     let mut holes = a.holes.clone();
     holes.extend_from_slice(extra_holes);
-    FrameMeta { flip, display: a.display.map(|d| (d.width, d.height, d.pixel_format, d.address)), holes, cpuw: None, cpuv: (!a.cpuv.is_empty()).then_some(a.cpuv.len() as u64), gimg: None }
+    FrameMeta { flip, display: a.display.map(|d| (d.width, d.height, d.pixel_format, d.address)), holes, gpu: Vec::new(), cpuw: None, cpuv: (!a.cpuv.is_empty()).then_some(a.cpuv.len() as u64), gimg: None }
 }
 
 /// The pages the CPU wrote during a frame (armed saves only), sorted and distinct: every page of every submission
@@ -2128,25 +2165,33 @@ mod tests {
     }
 
     #[test]
-    fn a_page_in_the_frames_own_effects_gets_no_versions() {
+    fn a_page_in_the_frames_own_effects_gets_versions_as_the_frame_started() {
         let m = mem();
         let (mut input, index) = frame_of(&m, &[true, false, true], 0x2222);
         let page = index & !4095;
         input.start_copy = Some(copy_with(index, 0x0C0C));
         input.cpu = Some(Arc::new(CpuTakes { dirty: vec![(1, page, page_with(0x0B0B))], ..Default::default() }));
-        // A GPU write elsewhere on the page: the layers above the CPU's reach the page, the versions would not be its bytes.
+        // A GPU write elsewhere on the page: the versions are the CPU's bytes, the frame's effects undone as the frame starts them.
         input.gpu_writes = vec![(page + 0x800, 4)];
         let a = analyse(&input, m.clone(), no_gpu_image(), no_display());
         assert_eq!(cpu_holes(&a), vec![("cpu_rewrote_between_reads".to_string(), page)], "the hole stays: {:?}", a.holes);
-        assert!(a.cpuv.is_empty(), "{:?}", a.cpuv.len());
-        assert_eq!(frame_meta(&a, 1, &[]).cpuv, None);
-        // A CP write undone on it: the same.
+        assert_eq!(a.cpuv.len(), 2, "{:?}", a.cpuv.len());
+        assert_eq!(frame_meta(&a, 1, &[]).cpuv, Some(2));
+        // A CP write undone on it: the version holds the bytes the hold's copy has there (the frame's start), not the CPU's.
         input.gpu_writes.clear();
-        input.before = vec![(page + 0x900, vec![1, 2, 3, 4])];
+        input.before = vec![(page + 0x900, vec![7, 7, 7, 7])];
+        let mut c0 = StartCopy::default();
+        let mut blk = vec![0u8; BLOCK as usize];
+        blk[(index % BLOCK) as usize..][..4].copy_from_slice(&0x0C0Cu32.to_le_bytes());
+        blk[(page % BLOCK) as usize + 0x900..][..4].copy_from_slice(&[1, 2, 3, 4]);
+        c0.blocks.insert(index / BLOCK * BLOCK, blk);
+        input.start_copy = Some(Arc::new(c0));
         let b = analyse(&input, m.clone(), no_gpu_image(), no_display());
-        assert!(b.cpuv.is_empty());
+        assert_eq!(b.cpuv.len(), 2);
+        assert!(b.cpuv.iter().all(|v| v.bytes[0x900..0x904] == [1, 2, 3, 4]), "the effect is undone in every version");
         // Nothing on the page: the versions are recorded (the control of the same input).
         input.before.clear();
+        input.start_copy = Some(copy_with(index, 0x0C0C));
         let c = analyse(&input, m.clone(), no_gpu_image(), no_display());
         assert_eq!(c.cpuv.len(), 2);
     }
@@ -2166,6 +2211,15 @@ mod tests {
         let a = analyse(&input, m.clone(), no_gpu_image(), no_display());
         assert_eq!(cpu_holes(&a), vec![("read_after_cpu_wait".to_string(), page)], "{:?}", a.holes);
         assert_eq!(saved_word(&a, &m, "wait", index), 0x0A0A);
+        // A later write of the same bytes is no different content: every later entry equals the version the read is saved with.
+        input.cpu = Some(Arc::new(CpuTakes { dirty: vec![(1, page, page_with(0x2222)), (2, page, page_with(0x2222))], ..Default::default() }));
+        let same = analyse(&input, m.clone(), no_gpu_image(), no_display());
+        assert!(cpu_holes(&same).is_empty(), "{:?}", same.holes);
+        // A later take that was not kept proves nothing: the hole stays.
+        input.cpu = Some(Arc::new(CpuTakes { dirty: vec![(1, page, page_with(0x2222))], lost: vec![(2, page)], ..Default::default() }));
+        let lost = analyse(&input, m.clone(), no_gpu_image(), no_display());
+        assert_eq!(cpu_holes(&lost), vec![("read_after_cpu_wait".to_string(), page)], "{:?}", lost.holes);
+        input.cpu = Some(Arc::new(CpuTakes { dirty: vec![(1, page, page_with(0x0A0A)), (2, page, page_with(0x2222))], ..Default::default() }));
         // The same without the wait: none.
         input.subs[0].1 = vec![(BASE + 0x800, 1)];
         m.put_words(BASE + 0x800, &pkt(op::NOP, &[0]));

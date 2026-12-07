@@ -281,6 +281,11 @@ pub trait Arena {
     fn gpu_image(&self, _base: u64) -> Option<&SavedTexels> {
         None
     }
+    /// The saved image at `base` that `fits` (a base may hold several images: a second shape of the same memory); `fits` is
+    /// asked of each, in the order the save lists them. Same rules as [`Arena::gpu_image`].
+    fn gpu_image_where(&self, base: u64, fits: &dyn Fn(&SavedTexels) -> bool) -> Option<&SavedTexels> {
+        self.gpu_image(base).filter(|t| fits(t))
+    }
     /// Whether the texels [`Arena::gpu_image`] gives for a surface over `r` may be older than the device's contents: an
     /// earlier frame of the session had a command that did not run and may have written it (an unknown writer, a range that
     /// meets `r`, or a surface named by base). The texels are the session's start; a frame later than the first

@@ -525,6 +525,41 @@ pub fn hold() {
     g.held -= 1;
 }
 
+/// Keeps the bytes of the CPU-written `pages` (sorted page addresses) as version `interval`, in runs of adjacent pages. Never
+/// a plain read: a page the CPU wrote may have been written by GPU work since (a buffer the title fills and a shader then
+/// updates), and the host holds such a page (no-access while the GPU's newer words are elsewhere): a plain read of it stops
+/// the thread until front end 4's release thread serves it, and that release writes the GPU's words into the page, so the
+/// bytes kept would be a mixture and not the CPU's version. `read_whole_unheld` reads all of a run or none (one bit test a
+/// page, one kernel copy a run): a run that fails is tried page by page, and a page that is held, cannot be read or is past
+/// the cap is listed as lost (the version is not kept: `cpu_version_not_kept` names it where a read needs it).
+fn keep_pages(pages: &[u64], interval: u32, acc: &mut CpuAcc) {
+    let mut i = 0;
+    while i < pages.len() {
+        let mut j = i + 1;
+        while j < pages.len() && pages[j] == pages[j - 1] + 4096 && j - i < CPU_RUN_PAGES {
+            j += 1;
+        }
+        let (a, n) = (pages[i], (j - i) as u64 * 4096);
+        let mut run = vec![0u8; n as usize];
+        if acc.bytes + n <= CPU_VERSION_MAX_BYTES && read_whole_unheld(a, &mut run) {
+            acc.bytes += n;
+            acc.takes.dirty.push((interval, a, run.into_boxed_slice()));
+        } else {
+            // (A run that is not all readable: its readable pages one by one.)
+            for &p in &pages[i..j] {
+                let mut page = vec![0u8; 4096];
+                if acc.bytes + 4096 <= CPU_VERSION_MAX_BYTES && read_whole_unheld(p, &mut page) {
+                    acc.bytes += 4096;
+                    acc.takes.dirty.push((interval, p, page.into_boxed_slice()));
+                } else {
+                    acc.takes.lost.push((interval, p));
+                }
+            }
+        }
+        i = j;
+    }
+}
+
 /// (Saved-frame tool.) One take of the CPU's writes: the pages written since the last take (`mem::save_take`) are interval
 /// `interval` of the frame, and unless it is the tail their bytes now are kept (version `interval`). Pages that cannot be
 /// read, or past the cap, are listed as lost. A take that fails is listed too.
@@ -541,29 +576,7 @@ fn cpu_take(interval: u32, tail: bool) {
         acc.ns += t0.elapsed().as_nanos() as u64;
         return;
     }
-    let mut i = 0;
-    while i < pages.len() {
-        let mut j = i + 1;
-        while j < pages.len() && pages[j] == pages[j - 1] + 4096 && j - i < CPU_RUN_PAGES {
-            j += 1;
-        }
-        let (a, n) = (pages[i], (j - i) as u64 * 4096);
-        if acc.bytes + n <= CPU_VERSION_MAX_BYTES && super::cp::guest_readable(a, n) {
-            acc.bytes += n;
-            acc.takes.dirty.push((interval, a, read(a, n as usize).into_boxed_slice()));
-        } else {
-            // (A run that is not all readable: its readable pages one by one.)
-            for &p in &pages[i..j] {
-                if acc.bytes + 4096 <= CPU_VERSION_MAX_BYTES && super::cp::guest_readable(p, 4096) {
-                    acc.bytes += 4096;
-                    acc.takes.dirty.push((interval, p, read(p, 4096).into_boxed_slice()));
-                } else {
-                    acc.takes.lost.push((interval, p));
-                }
-            }
-        }
-        i = j;
-    }
+    keep_pages(&pages, interval, &mut acc);
     acc.ns += t0.elapsed().as_nanos() as u64;
 }
 
@@ -598,7 +611,17 @@ pub fn note_submitted(queue: u32, bufs: &[(u64, u32)]) {
                 let interval = g.frame.len() as u32;
                 cpu_take(interval, false);
             }
-            let copies = bufs.iter().map(|&(a, n)| if super::cp::guest_readable(a, 4 * n as u64) { read(a, 4 * n as usize) } else { Vec::new() }).collect();
+            // (Never a plain read: `guest_readable` looks at the mapping table, not at the host's hold, and a buffer the GPU wrote
+            // (one a shader filled for the CP) can lie on a held page: a plain read of it would stop this thread, which holds the
+            // queue's lock and `ST`, until the release thread serves it. `read_whole_unheld` reads all of it or none: a buffer on a
+            // held page has no copy, as an unreadable one has none.)
+            let copies = bufs
+                .iter()
+                .map(|&(a, n)| {
+                    let mut c = vec![0u8; 4 * n as usize];
+                    if super::cp::guest_readable(a, 4 * n as u64) && read_whole_unheld(a, &mut c) { c } else { Vec::new() }
+                })
+                .collect();
             g.frame.push((queue, bufs.to_vec(), copies));
             if g.phase == Phase::Recording && super::has_flip(bufs) {
                 g.phase = Phase::End;
@@ -1162,63 +1185,106 @@ struct FrameStart {
 /// The registered resources at a hold: (handle, owner, owner name, address, size, kind, name).
 type Registered = (u32, u32, String, u64, u64, u32, String);
 
-/// A save's cap on the texels it reads back from GPU images.
-const GIMG_CAP: u64 = 2 << 30;
+/// A save's cap on the texels it reads back from GPU images at one hold.
+const GIMG_CAP: u64 = 4 << 30;
 
 /// The GPU images read back at a hold, and the images refused with the hole name each carries: (name, base, why).
 #[derive(Default)]
 struct GimgRead {
     images: Vec<super::native_frame::savefmt::SavedTexels>,
-    /// Per image read: whether GPU work wrote it.
-    written: Vec<bool>,
     refused: Vec<(&'static str, u64, String)>,
 }
 
-/// Reads back the old core's exact image of each T# (the title is held and the queues are idle). One image per base: a
-/// second image at a base already read, or the same image met through another T#, is read once.
-fn read_gpu_images(texs: &[crate::gpu::desc::Tsharp]) -> GimgRead {
+/// Reads back every GPU-written image of the old core's cache (the title is held and the queues are idle): the device memory a
+/// native engine would hold at this hold, colour images, depth planes and stencil planes (`Images::read_back_cached`). Once a
+/// frame, at its hold; the frame's names (`plan_gimg`) say which of them its save keeps. Cost: one read of each image's
+/// bytes, up to `GIMG_CAP`, while the title is held; nothing in the frame path.
+fn read_gpu_images() -> GimgRead {
     let t0 = Instant::now();
-    let mut out = GimgRead::default();
-    let mut room = GIMG_CAP;
-    let mut seen_keys = std::collections::HashSet::new();
-    for t in texs {
-        if let Some(k) = crate::gpu::images::Images::key_of(t) {
-            if !seen_keys.insert(k) {
-                continue;
-            }
-        }
-        if out.images.iter().any(|i| i.base == t.base) {
-            out.refused.push(("gpu_image_second_at_base_not_saved", t.base, "another image at this base was read".to_string()));
-            continue;
-        }
-        match crate::gpu::images::with(|im| im.read_back_tsharp(t, room)) {
-            Ok((img, written)) => {
-                room -= img.data.len() as u64;
-                out.images.push(img);
-                out.written.push(written);
-            }
-            Err((name, why)) => out.refused.push((name, t.base, why)),
-        }
-    }
+    let (images, refused) = crate::gpu::images::with(|im| im.read_back_cached(GIMG_CAP));
+    let out = GimgRead { images, refused };
     let bytes: u64 = out.images.iter().map(|i| i.data.len() as u64).sum();
     crate::info!("save: gpu images: {} read ({:.1} MiB), {} refused; {:.1} s", out.images.len(), bytes as f64 / (1 << 20) as f64, out.refused.len(), t0.elapsed().as_secs_f64());
-    for (img, written) in out.images.iter().zip(&out.written) {
-        crate::info!(
-            "save:   gpu image {:#x} {:?} {}x{} levels {} layers {} {} bytes: exact{}",
-            img.base,
-            ash::vk::Format::from_raw(img.vkformat),
-            img.width,
-            img.height,
-            img.levels,
-            img.layers,
-            img.data.len(),
-            if *written { "" } else { " (not written by the GPU)" }
-        );
-    }
     for (name, base, why) in &out.refused {
         crate::info!("save:   gpu image {base:#x} refused {name}: {why}");
     }
     out
+}
+
+/// The meta kinds that name a GPU image's contents at a base the frame reads or draws to.
+fn image_kind(name: &str) -> bool {
+    matches!(name, "gpu_image_contents" | "target_contents" | "target_depth" | "target_stencil")
+}
+
+/// What a frame's images come to: `keep`, the indices of the images read at its hold that the frame names (written to
+/// `gimg-<i>.bin`); `holes`, the frame's holes that stay holes; `gpu`, the names the images now cover (not holes: the device
+/// holds them and the file has the texels); `extra`, the holes of the images the frame names that the read could not give.
+///
+/// A name of GPU contents at a base is covered when an image read at the hold lies at that base (a depth target's `target_depth`
+/// and a stencil `target_stencil`: the depth plane `R32_SFLOAT`/`R16_UNORM`, the stencil plane `R8_UINT`). A target's DCC or
+/// HTILE name is covered when its image is: the old core's image is plain, the metadata plane is no state of it, and a
+/// reader that makes the image from its texels needs no metadata (`images::NativeImages::target`, `dcc_saved`).
+#[derive(Default, Debug, PartialEq, Eq)]
+pub(super) struct GimgPlan {
+    pub keep: Vec<usize>,
+    pub holes: Vec<(String, u64)>,
+    pub gpu: Vec<(String, u64)>,
+    pub extra: Vec<(String, u64)>,
+}
+
+pub(super) fn plan_gimg(holes: &[(String, u64)], meta_bases: &[(u64, u64)], images: &[super::native_frame::savefmt::SavedTexels], also: &[(u64, i32)], refused: &[(&'static str, u64, String)]) -> GimgPlan {
+    use std::collections::{BTreeSet, HashMap};
+    let r32 = ash::vk::Format::R32_SFLOAT.as_raw();
+    let r16 = ash::vk::Format::R16_UNORM.as_raw();
+    let r8 = ash::vk::Format::R8_UINT.as_raw();
+    let mut by_base: HashMap<u64, Vec<usize>> = HashMap::new();
+    for (k, t) in images.iter().enumerate() {
+        by_base.entry(t.base).or_default().push(k);
+    }
+    // (`also`: the images of the save's first frame, which its `gimg-0.bin` holds: a base the device held then is covered too.)
+    let at = |base: u64, want: &dyn Fn(i32) -> bool| {
+        by_base.get(&base).is_some_and(|v| v.iter().any(|&k| want(images[k].vkformat))) || also.iter().any(|&(b, f)| b == base && want(f))
+    };
+    let covered = |name: &str, base: u64| -> bool {
+        base != 0
+            && match name {
+                "target_depth" => at(base, &|f| f == r32 || f == r16),
+                "target_stencil" => at(base, &|f| f == r8),
+                _ => at(base, &|_| true),
+            }
+    };
+    let mut plan = GimgPlan::default();
+    let mut keep: BTreeSet<usize> = BTreeSet::new();
+    let mut uncovered: BTreeSet<u64> = BTreeSet::new();
+    for (name, a) in holes {
+        if image_kind(name) {
+            if covered(name, *a) {
+                plan.gpu.push((name.clone(), *a));
+                keep.extend(by_base.get(a).into_iter().flatten().copied());
+            } else {
+                plan.holes.push((name.clone(), *a));
+                if *a != 0 {
+                    uncovered.insert(*a);
+                }
+            }
+        } else if matches!(name.as_str(), "target_htile" | "target_dcc") {
+            match meta_bases.iter().find(|m| m.0 == *a).map(|m| m.1) {
+                Some(base) if covered(if name == "target_htile" { "target_depth" } else { "target_contents" }, base) => plan.gpu.push((name.clone(), *a)),
+                _ => plan.holes.push((name.clone(), *a)),
+            }
+        } else {
+            plan.holes.push((name.clone(), *a));
+        }
+    }
+    let mut seen = BTreeSet::new();
+    for base in uncovered {
+        let (n, _) = refused.iter().find(|r| r.1 == base).map(|r| (r.0, r.1)).unwrap_or(("gpu_image_not_captured", base));
+        if seen.insert((n, base)) {
+            plan.extra.push((n.to_string(), base));
+        }
+    }
+    plan.keep = keep.into_iter().collect();
+    plan
 }
 
 /// One frame recorded for the save: from a held submission after a flip (the first frame waits for it; later frames
@@ -1228,9 +1294,9 @@ fn read_gpu_images(texs: &[crate::gpu::desc::Tsharp]) -> GimgRead {
 /// released: a submission noted late at the hold (`State::late`) drops the attempt, as a queue that does not go idle
 /// does.
 ///
-/// `gpu_tex`: the T#s whose GPU images are read back at this hold (None: none are; Some for the first saved frame of a
-/// save).
-fn record_save_frame(first: bool, shot: Option<&std::path::Path>, cand: &std::collections::BTreeMap<u64, u32>, gpu_tex: Option<&[crate::gpu::desc::Tsharp]>) -> Option<FrameStart> {
+/// `images`: the GPU images are read back at this hold (every saved frame of a save, not the lead frame). `resources`: the
+/// registered resources are taken at it (the first saved frame).
+fn record_save_frame(first: bool, shot: Option<&std::path::Path>, cand: &std::collections::BTreeMap<u64, u32>, images: bool, resources: bool) -> Option<FrameStart> {
     use super::native_frame::save;
     let mut at_end = !first;
     for attempt in 1..=3 {
@@ -1306,8 +1372,8 @@ fn record_save_frame(first: bool, shot: Option<&std::path::Path>, cand: &std::co
             }
             let copy = Arc::new(copy);
             // (Beside the blocks: the queues are idle and the title is held, so the images hold the frame's start.)
-            let gimg = gpu_tex.map(read_gpu_images).unwrap_or_default();
-            let resources = if gpu_tex.is_some() { crate::hle::libs::agcdriver::resources_snapshot() } else { Vec::new() };
+            let gimg = if images { read_gpu_images() } else { GimgRead::default() };
+            let resources = if resources { crate::hle::libs::agcdriver::resources_snapshot() } else { Vec::new() };
             FrameStart { regs, copy, gimg, resources }
         });
         let Some(start) = start else {
@@ -1420,15 +1486,18 @@ fn drive_save(mut target: Option<(std::path::PathBuf, super::native_frame::savef
     // The blocks the earlier frames of this run touched (address, length): copied at each hold.
     let mut cand: std::collections::BTreeMap<u64, u32> = std::collections::BTreeMap::new();
     let mut done = 0;
-    // The T#s of the GPU-written images the lead frame read: read back at the hold that starts saved frame 0.
-    let mut lead_tex: Vec<crate::gpu::desc::Tsharp> = Vec::new();
+    // The images read at the hold that starts saved frame 0 (the session's start state), and every base any frame names as GPU
+    // contents: `gimg-0.bin` is written once all frames are known, with the first for the second (a reader starts a session from
+    // frame 0's file alone, and a surface a later frame first reads was held by the device then).
+    let mut first_read: Option<Vec<super::native_frame::savefmt::SavedTexels>> = None;
+    let mut first_bases: Vec<(u64, i32)> = Vec::new();
+    let mut named_bases: std::collections::BTreeSet<u64> = std::collections::BTreeSet::new();
     // Step 0 is the lead frame; step k + 1 is saved frame k.
     for step in 0..=frames as usize {
         let lead = step == 0;
         let i = step.saturating_sub(1);
         let shot = if lead { None } else { target.as_ref().map(|(d, _)| d.join(format!("picture-{i}.png"))) };
-        let read_images = (step == 1 && target.is_some()).then_some(lead_tex.as_slice());
-        let Some(start) = record_save_frame(lead, shot.as_deref(), &cand, read_images) else { break };
+        let Some(start) = record_save_frame(lead, shot.as_deref(), &cand, !lead && target.is_some(), step == 1 && target.is_some()) else { break };
         let flip = super::FRAMES.load(Ordering::Relaxed);
         let subs: Vec<(u32, Vec<(u64, u32)>)> = {
             let mut g = ST.lock();
@@ -1446,7 +1515,7 @@ fn drive_save(mut target: Option<(std::path::PathBuf, super::native_frame::savef
             (std::mem::take(&mut g.takes), g.bytes as f64 / (1 << 20) as f64, g.ns as f64 / 1e6)
         };
         let cpu_note = format!("{} page runs ({:.1} MiB) kept over {} takes, {} pages tail, {:.1} ms in takes", cpu.dirty.len(), cpu_mib, subs.len() + 1, cpu.tail.len(), cpu_take_ms);
-        let (gimg, resources) = (start.gimg, start.resources);
+        let (mut gimg, resources) = (start.gimg, start.resources);
         let input = save::FrameInput { subs, fetched, before, unrestored, refetched_changed, regs: start.regs, start_copy: Some(start.copy), gpu_writes, gpu_before, cp_known, cpu: Some(Arc::new(cpu)) };
         let t0 = Instant::now();
         let mut a = save::analyse(&input, Arc::new(save::LiveMem), save::live_gpu_image(), save::live_display());
@@ -1455,7 +1524,6 @@ fn drive_save(mut target: Option<(std::path::PathBuf, super::native_frame::savef
             cand.insert(b.0, b.1);
         }
         if lead {
-            lead_tex = std::mem::take(&mut a.gpu_textures);
             crate::info!("save: lead frame (flip {flip}): {} blocks, {:.1} MiB raw; analysed in {:.1} s, not written", a.blocks.len(), a.bytes() as f64 / (1 << 20) as f64, took.as_secs_f64());
             continue;
         }
@@ -1475,36 +1543,47 @@ fn drive_save(mut target: Option<(std::path::PathBuf, super::native_frame::savef
                     break;
                 }
                 let mut extra: Vec<(String, u64)> = Vec::new();
-                // Saved frame 0 only: the GPU images read at its hold. Each base the frame names `gpu_image_contents` that no
-                // image was read for is `gpu_image_not_captured`; each refusal keeps its own name.
-                let gimg_meta = if step == 1 {
-                    extra.extend(gimg.refused.iter().map(|(n, b, _)| (n.to_string(), *b)));
-                    let captured: std::collections::HashSet<u64> = gimg.images.iter().map(|i| i.base).collect();
-                    let mut seen = std::collections::HashSet::new();
-                    for (n, b) in &a.holes {
-                        if n == "gpu_image_contents" && !captured.contains(b) && seen.insert(*b) {
-                            extra.push(("gpu_image_not_captured".to_string(), *b));
-                        }
+                // The GPU images read at this frame's hold (`read_gpu_images`): the frame keeps those it names (`plan_gimg`); what it
+                // names that no image covers stays a hole with the read's own refusal name.
+                let plan = plan_gimg(&a.holes, &a.meta_bases, &gimg.images, &first_bases, &gimg.refused);
+                for (n, ad) in &a.holes {
+                    if *ad != 0 && (image_kind(n) || matches!(n.as_str(), "target_htile" | "target_dcc")) {
+                        match a.meta_bases.iter().find(|m| m.0 == *ad) {
+                            Some(m) => named_bases.insert(m.1),
+                            None => named_bases.insert(*ad),
+                        };
                     }
+                }
+                if step == 1 {
                     log_target_registrations(&a.holes, &resources);
                     match write_resources(dir, &resources) {
                         Ok(()) => {}
                         Err(e) => crate::warn!("save: resources.txt not written: {e}"),
                     }
-                    if gimg.images.is_empty() {
-                        None
-                    } else {
-                        match savefmt::write_gimg(dir, i, &gimg.images) {
-                            Ok(m) => Some(m),
-                            Err(e) => {
-                                crate::warn!("save: frame {i}: gimg-{i}.bin not written: {e}");
-                                break;
-                            }
+                }
+                let kept: Vec<_> = plan.keep.iter().map(|&k| gimg.images[k].clone()).collect();
+                // (Frame 0's file is written at the end of the run, with the images every frame names: `first_read`.)
+                let gimg_meta = if kept.is_empty() || step == 1 {
+                    None
+                } else {
+                    match savefmt::write_gimg(dir, i, &kept) {
+                        Ok(m) => {
+                            crate::info!("save: frame {i}: {} of {} gpu images kept ({:.1} MiB), {} names covered, {} holes remain, {} refused", kept.len(), gimg.images.len(), m.bytes as f64 / (1 << 20) as f64, plan.gpu.len(), plan.holes.len(), plan.extra.len());
+                            Some(m)
+                        }
+                        Err(e) => {
+                            crate::warn!("save: frame {i}: gimg-{i}.bin not written: {e}");
+                            break;
                         }
                     }
-                } else {
-                    None
                 };
+                if step == 1 {
+                    first_bases = gimg.images.iter().map(|t| (t.base, t.vkformat)).collect();
+                    first_read = Some(std::mem::take(&mut gimg.images));
+                }
+                extra.extend(plan.extra.iter().cloned());
+                a.holes = plan.holes.clone();
+                let gpu_named = plan.gpu.clone();
                 if let Some(p) = &shot {
                     if !wait_picture(p) {
                         extra.push(("picture_not_taken".to_string(), flip));
@@ -1539,6 +1618,7 @@ fn drive_save(mut target: Option<(std::path::PathBuf, super::native_frame::savef
                 let mut fm = save::frame_meta(&a, flip, &extra);
                 fm.cpuw = Some((cpuw.len() as u64, failed_takes));
                 fm.gimg = gimg_meta;
+                fm.gpu = gpu_named;
                 meta.frames.push(fm);
                 if let Err(e) = meta.write(dir) {
                     crate::warn!("save: meta.txt not written: {e}");
@@ -1570,5 +1650,55 @@ fn drive_save(mut target: Option<(std::path::PathBuf, super::native_frame::savef
             }
         }
     }
+    // Frame 0's texels, now that every frame's names are known: the images the device held at the session's start that any frame
+    // names (a base a later frame names that frame 0 did not is read by the replay from this file at the session's start).
+    if let (Some(imgs), Some((dir, _))) = (first_read, &target) {
+        let keep: Vec<_> = imgs.into_iter().filter(|t| named_bases.contains(&t.base)).collect();
+        if !keep.is_empty() && !meta.frames.is_empty() {
+            match savefmt::write_gimg(dir, 0, &keep) {
+                Ok(m) => {
+                    crate::info!("save: gimg-0.bin: {} gpu images ({:.1} MiB) named by any frame", keep.len(), m.bytes as f64 / (1 << 20) as f64);
+                    meta.frames[0].gimg = Some(m);
+                    if let Err(e) = meta.write(dir) {
+                        crate::warn!("save: meta.txt not written: {e}");
+                    }
+                }
+                Err(e) => crate::warn!("save: gimg-0.bin (all frames' names) not written: {e}"),
+            }
+        }
+    }
     crate::info!("save: done ({done} frame(s) recorded, {} written)", meta.frames.len());
+}
+
+#[cfg(test)]
+mod plan_gimg_tests {
+    use super::*;
+    use super::super::native_frame::savefmt::SavedTexels;
+    use ash::vk::Format;
+
+    fn tex(base: u64, f: Format) -> SavedTexels {
+        SavedTexels { base, vkformat: f.as_raw(), width: 4, height: 4, layers: 1, depth: 1, levels: 1, data: vec![0; 64] }
+    }
+
+    #[test]
+    fn named_images_the_cache_holds_move_from_holes_to_gpu_lines_and_the_rest_stay() {
+        let images = vec![tex(0x1000, Format::R8G8B8A8_UNORM), tex(0x1000, Format::R16G16B16A16_SFLOAT), tex(0x2000, Format::R32_SFLOAT), tex(0x2000, Format::R8_UINT)];
+        let holes: Vec<(String, u64)> = [("target_contents", 0x1000), ("target_depth", 0x2000), ("target_stencil", 0x2000), ("target_depth", 0x3000), ("target_stencil", 0x1000), ("target_htile", 0x9000), ("target_dcc", 0x8000), ("texture_unmapped", 0x5000)]
+            .iter().map(|(n, a)| (n.to_string(), *a)).collect();
+        let plan = plan_gimg(&holes, &[(0x9000, 0x2000), (0x8000, 0x1000)], &images, &[], &[]);
+        let names = |v: &[(String, u64)]| v.iter().map(|(n, a)| format!("{n} {a:x}")).collect::<Vec<_>>();
+        // Both records at a base are kept; a depth name needs a depth format, a stencil name an R8_UINT record.
+        assert_eq!(names(&plan.gpu), ["target_contents 1000", "target_depth 2000", "target_stencil 2000", "target_htile 9000", "target_dcc 8000"]);
+        assert_eq!(plan.keep, vec![0, 1, 2, 3]);
+        assert_eq!(names(&plan.holes), ["target_depth 3000", "target_stencil 1000", "texture_unmapped 5000"]);
+        // An uncovered name is explained once per base: the read's refusal when there is one, else not captured.
+        let plan = plan_gimg(&holes, &[], &images, &[], &[("gpu_image_format_not_read_back", 0x3000, "BC1".into())]);
+        assert!(plan.extra.contains(&("gpu_image_format_not_read_back".to_string(), 0x3000)));
+        assert!(plan.extra.contains(&("gpu_image_not_captured".to_string(), 0x1000)));
+        // A base the first frame's read held covers the name in a later frame (the file of frame 0 has it).
+        let plan = plan_gimg(&holes, &[], &images, &[(0x3000, Format::R32_SFLOAT.as_raw())], &[]);
+        assert!(plan.gpu.contains(&("target_depth".to_string(), 0x3000)) && plan.keep == vec![0, 1, 2, 3], "{:?}", plan);
+        // A meta name whose surface is not covered stays a hole.
+        assert!(plan.holes.iter().any(|(n, a)| n == "target_htile" && *a == 0x9000));
+    }
 }

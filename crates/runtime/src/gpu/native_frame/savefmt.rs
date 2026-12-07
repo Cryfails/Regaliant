@@ -604,6 +604,10 @@ pub struct FrameMeta {
     pub display: Option<(u32, u32, u64, u64)>,
     /// Named holes: (name, address).
     pub holes: Vec<(String, u64)>,
+    /// What the frame names that the device holds and `gimg-<i>.bin` has the texels of (not holes): (the kind the reader gives
+    /// it, address), kinds as holes are named (`gpu_image_contents`, `target_contents`, `target_depth`, `target_stencil`,
+    /// `target_htile`, `target_dcc`). A reader that cannot use the texels names the hole itself.
+    pub gpu: Vec<(String, u64)>,
     /// The CPU-written page list written beside the frame (`cpuw-<i>.pages`): (pages listed, takes that failed).
     pub cpuw: Option<(u64, u32)>,
     /// The page versions written beside the frame (`cpuv-<i>.bin`): the count of records. None: no file.
@@ -631,8 +635,7 @@ impl Meta {
                 s.push_str(&format!("frame.{i}.cpuw=cpuw-{i}.pages pages={pages} failed_takes={failed}\n"));
             }
             if let Some(n) = f.cpuv {
-                s.push_str(&format!("frame.{i}.cpuv=cpuv-{i}.bin versions={n}
-"));
+                s.push_str(&format!("frame.{i}.cpuv=cpuv-{i}.bin versions={n}\n"));
             }
             if let Some(g) = &f.gimg {
                 s.push_str(&format!("frame.{i}.gimg=gimg-{i}.bin images={} bytes={}\n", g.recs.len(), g.bytes));
@@ -642,6 +645,10 @@ impl Meta {
             }
             for (k, (name, a)) in f.holes.iter().enumerate() {
                 s.push_str(&format!("hole.{i}.{k}={name} {a:x}\n"));
+            }
+            // What the device holds at a base and the file has the texels of: not a hole, read back as the frame's marker.
+            for (k, (name, a)) in f.gpu.iter().enumerate() {
+                s.push_str(&format!("gpu.{i}.{k}={name} {a:x}\n"));
             }
         }
         s
@@ -766,7 +773,7 @@ mod tests {
         let hb = s.add(0x20_0000, &b).unwrap();
         s.flush().unwrap();
         write_frame_blocks(&dir, 0, &[(0x10_0000, ha), (0x20_0000, hb)]).unwrap();
-        Meta { screen: "title".into(), exe: "dsport.exe".into(), frames: vec![FrameMeta { flip: 7, display: Some((1920, 1080, 0, 0x4_1000_0000)), holes: vec![("target_contents".into(), 0x4_1000_0000)], cpuw: None, cpuv: None, gimg: None }] }.write(&dir).unwrap();
+        Meta { screen: "title".into(), exe: "dsport.exe".into(), frames: vec![FrameMeta { flip: 7, display: Some((1920, 1080, 0, 0x4_1000_0000)), holes: vec![("target_contents".into(), 0x4_1000_0000)], gpu: vec![], cpuw: None, cpuv: None, gimg: None }] }.write(&dir).unwrap();
         let r = SaveReader::open(&dir).unwrap();
         assert_eq!(r.frames(), 1);
         assert_eq!(r.meta["screen"], "title");
@@ -804,7 +811,7 @@ mod tests {
         std::fs::write(dir.join("cpuw-1.pages"), raw).unwrap();
         assert!(read_cpuw_pages(&dir, 1).is_err());
         // The meta line names the file, its count and the failed takes.
-        let f = |c| FrameMeta { flip: 1, display: None, holes: vec![], cpuw: c, cpuv: None, gimg: None };
+        let f = |c| FrameMeta { flip: 1, display: None, holes: vec![], gpu: vec![], cpuw: c, cpuv: None, gimg: None };
         let text = Meta { screen: "s".into(), exe: "e".into(), frames: vec![f(Some((3, 0))), f(None)] }.render();
         assert!(text.contains("frame.0.cpuw=cpuw-0.pages pages=3 failed_takes=0\n"), "{text}");
         assert!(!text.contains("frame.1.cpuw"), "{text}");
@@ -826,7 +833,7 @@ mod tests {
         write_cpuv(&dir, 3, &[]).unwrap();
         assert_eq!(read_cpuv(&dir, 3).unwrap(), Vec::<CpuVer>::new());
         // The meta line names the file and its count; a frame with none says nothing.
-        let f = |c| FrameMeta { flip: 1, display: None, holes: vec![], cpuw: None, cpuv: c, gimg: None };
+        let f = |c| FrameMeta { flip: 1, display: None, holes: vec![], gpu: vec![], cpuw: None, cpuv: c, gimg: None };
         let text = Meta { screen: "s".into(), exe: "e".into(), frames: vec![f(Some(3)), f(None)] }.render();
         assert!(text.contains("frame.0.cpuv=cpuv-0.bin versions=3
 "), "{text}");
@@ -878,7 +885,7 @@ frame.2.cpuv=cpuv-2.bin versions=3
         imgs.push(v.clone());
         let m = write_gimg(&dir, 0, &imgs).unwrap();
         assert_eq!(read_gimg(&dir, 0, &m).unwrap(), imgs);
-        let f = FrameMeta { flip: 1, display: None, holes: vec![], cpuw: None, cpuv: None, gimg: Some(m.clone()) };
+        let f = FrameMeta { flip: 1, display: None, holes: vec![], gpu: vec![], cpuw: None, cpuv: None, gimg: Some(m.clone()) };
         let text = Meta { screen: "s".into(), exe: "e".into(), frames: vec![f] }.render();
         assert!(text.contains("layers=1 depth=5 levels=1"), "{text}");
         assert!(!text.lines().filter(|l| l.starts_with("gimg.0.0=") || l.starts_with("gimg.0.1=")).any(|l| l.contains("depth=")), "a 2D line has no depth: {text}");
@@ -913,7 +920,7 @@ frame.2.cpuv=cpuv-2.bin versions=3
         assert!(write_gimg(&dir, 0, &imgs).is_err());
         assert_eq!(read_gimg(&dir, 0, &m).unwrap(), imgs);
         // The meta text names the file, the count and the total, and one line per image; the reader follows it.
-        let f = |g| FrameMeta { flip: 1, display: None, holes: vec![], cpuw: None, cpuv: None, gimg: g };
+        let f = |g| FrameMeta { flip: 1, display: None, holes: vec![], gpu: vec![], cpuw: None, cpuv: None, gimg: g };
         let text = Meta { screen: "s".into(), exe: "e".into(), frames: vec![f(Some(m.clone())), f(None)] }.render();
         assert!(text.contains("frame.0.gimg=gimg-0.bin images=2 bytes=196\n"), "{text}");
         assert!(text.contains("gimg.0.1=base=400200000 vkformat=70 width=5 height=3 layers=1 levels=3 offset=160 bytes=36 fnv="), "{text}");

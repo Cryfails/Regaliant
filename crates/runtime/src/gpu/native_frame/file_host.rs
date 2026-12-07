@@ -147,13 +147,31 @@ impl Meta {
                     Some(n.ok_or_else(|| format!("meta.txt: frame.{i}.cpuv={v:?} is not cpuv-<i>.bin versions=<count>"))?)
                 }
             });
-            gimg.push(super::savefmt::parse_gimg(i, &|k| kv.get(k).copied())?);
+            let g = super::savefmt::parse_gimg(i, &|k| kv.get(k).copied())?;
             let mut hs = Vec::new();
             for k in 0.. {
                 let Some(v) = kv.get(format!("hole.{i}.{k}").as_str()) else { break };
                 let (name, addr) = v.split_once(' ').ok_or_else(|| format!("meta.txt: hole.{i}.{k}={v:?} is not <name> <address hex>"))?;
                 hs.push((name.trim().to_string(), parse_hex(addr).ok_or_else(|| format!("meta.txt: hole.{i}.{k}={v:?} has a bad address"))?));
             }
+            // What the device holds and the save has the texels of (`gpu.<i>.<k>`): the reader names it as the save named it
+            // before it held the texels, so a surface the texels do not fit is refused as it was.
+            for k in 0.. {
+                let Some(v) = kv.get(format!("gpu.{i}.{k}").as_str()) else { break };
+                let (name, addr) = v.split_once(' ').ok_or_else(|| format!("meta.txt: gpu.{i}.{k}={v:?} is not <name> <address hex>"))?;
+                hs.push((name.trim().to_string(), parse_hex(addr).ok_or_else(|| format!("meta.txt: gpu.{i}.{k}={v:?} has a bad address"))?));
+            }
+            // The device's image at a base the frame's file holds the texels of is GPU contents there: where no line names it, the
+            // frame names it `gpu_image_contents` (the guest bytes at the base are not its contents, the texels in `gimg-<i>.bin`
+            // are). A save written before the `gpu.<i>.<k>` lines, or one that lost them, reads the same.
+            if let Some(g) = &g {
+                for r in &g.recs {
+                    if r.base != 0 && !hs.iter().any(|(n, a)| *a == r.base && matches!(n.as_str(), "gpu_image_contents" | "target_contents" | "target_depth" | "target_stencil")) {
+                        hs.push(("gpu_image_contents".to_string(), r.base));
+                    }
+                }
+            }
+            gimg.push(g);
             holes.push(hs);
         }
         Ok(Meta { format: format.to_string(), screen: get("screen")?.to_string(), exe: get("exe")?.to_string(), frames, flip, display, holes, cpuv, gimg })
@@ -929,6 +947,23 @@ mod tests {
         let g = Meta::parse(&with).unwrap().gimg[0].clone().unwrap();
         assert_eq!((g.bytes, g.recs.len(), g.recs[0].base, g.recs[0].fnv), (64, 1, 0x4_0010_0000, 0xab));
         assert!(Meta::parse(&with.replace("images=1", "images=2")).is_err());
+        // The names the device's images cover (`gpu.<i>.<k>`) join the frame's holes after its hole lines, as the reader's markers.
+        let named = format!("{ok}hole.0.0=read_after_cpu_wait 1000
+gpu.0.0=target_depth 400100000
+gpu.0.1=target_dcc 7000
+");
+        let h = &Meta::parse(&named).unwrap().holes[0];
+        assert_eq!(h, &vec![("read_after_cpu_wait".to_string(), 0x1000), ("target_depth".to_string(), 0x4_0010_0000), ("target_dcc".to_string(), 0x7000)]);
+        assert!(Meta::parse(&format!("{ok}gpu.0.0=target_depth
+")).is_err());
+        // A frame whose file holds the texels of an image names its base GPU contents where no line does (`gpu_image_contents`).
+        let synth = Meta::parse(&with).unwrap();
+        assert_eq!(synth.holes[0], vec![("gpu_image_contents".to_string(), 0x4_0010_0000)]);
+        // The lines the save tool writes read back: `render` of a frame with covered names, `parse` of it.
+        let f = crate::gpu::native_frame::savefmt::FrameMeta { flip: 7, display: None, holes: vec![("cpu_rewrote_between_reads".into(), 0x2000)], gpu: vec![("target_depth".into(), 0x3000), ("target_dcc".into(), 0x4000)], cpuw: None, cpuv: None, gimg: None };
+        let text = crate::gpu::native_frame::savefmt::Meta { screen: "t".into(), exe: "x.exe".into(), frames: vec![f] }.render();
+        let back = Meta::parse(&text).unwrap();
+        assert_eq!(back.holes[0], vec![("cpu_rewrote_between_reads".to_string(), 0x2000), ("target_depth".to_string(), 0x3000), ("target_dcc".to_string(), 0x4000)]);
     }
 
     #[test]

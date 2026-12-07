@@ -373,8 +373,30 @@ pub fn clip_volume(clip: u32, render_override: u32, zmin: u32, zmax: u32, depth:
 }
 
 /// Whether the clip volume maps to Vulkan only approximately: exactly one of the two Z clip disables is set (see `clip_volume`).
+/// Only for a vertex stage without the clip planes as clip distances (`Spec::clip_planes`): with them, `clip_plane_bits` makes
+/// it exact.
 pub fn clip_approximated(clip: u32) -> bool {
     (clip >> 26) & 1 != (clip >> 27) & 1
+}
+
+/// The planes a vertex stage with `Spec::clip_planes` clips against as clip distances (bit 0 the near plane, bit 1 the far
+/// plane), for PA_CL_CLIP_CNTL's ZCLIP_NEAR_DISABLE (bit 26) and ZCLIP_FAR_DISABLE (bit 27), with the state `clip_volume` gives.
+///
+/// * both clear: Vulkan's own depth clip clips both planes (depth clamp off): no clip distance clips (0);
+/// * both set: nothing clips in z and the depth is clamped (depth clamp on, depth clip off): none (0);
+/// * the near plane's disable alone: the clamp is on and Vulkan's depth clip is off, so the far plane is the clip distance
+///   w - z (bit 1). A primitive is clipped to the half-space where the distance is not negative (Vulkan, clipping.adoc,
+///   Primitive Clipping), which is the hardware's clip against the plane, and the depth beyond the near plane is clamped to
+///   the viewport's range as the console clamps it (`clip_volume` refuses a clamp that is off or has another range);
+/// * the far plane's disable alone: the near plane is the clip distance z (bit 0).
+///
+/// Exact for every combination: no combination is a named hole.
+pub fn clip_plane_bits(clip: u32) -> u32 {
+    match ((clip >> 26) & 1 != 0, (clip >> 27) & 1 != 0) {
+        (true, false) => 0b10,
+        (false, true) => 0b01,
+        _ => 0,
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -800,6 +822,12 @@ mod tests {
         assert_eq!(clip_volume(dx | (1 << 26), 0, zmin, zmax, range), Ok((true, false, false)));
         assert!(clip_approximated(dx | (1 << 26)) && clip_approximated(dx | (1 << 27)));
         assert!(!clip_approximated(dx) && !clip_approximated(dx | (3 << 26)));
+        // The planes as clip distances: every combination of the two disables, with the clamp and clip state of each.
+        for (disables, clamp, clip, planes) in [(0u32, false, true, 0), (3, true, false, 0), (1, true, false, 0b10), (2, true, false, 0b01)] {
+            let word = dx | (disables << 26);
+            assert_eq!(clip_volume(word, 0, zmin, zmax, range), Ok((clamp, clip, false)), "disables {disables}");
+            assert_eq!(clip_plane_bits(word), planes, "disables {disables}");
+        }
         // The -1..1 clip space, the clip disable, a user plane and the edge flag.
         assert_eq!(clip_volume(0, 0, zmin, zmax, range), Err(refusal::CLIP_SPACE));
         assert_eq!(clip_volume(dx | (1 << 16), 0, zmin, zmax, range), Err(refusal::CLIP_DISABLED));

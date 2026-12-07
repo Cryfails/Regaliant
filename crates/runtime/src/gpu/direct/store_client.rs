@@ -314,6 +314,17 @@ pub(in crate::gpu) fn check_mrt_classes(classes: &MrtClasses, bound: &[Option<as
     Ok(())
 }
 
+/// The Location offset of a split colour slot's output for a target of this format: the float output's 0, the sint one's 1, the
+/// uint one's 2 (`rdna::translate::mrt_locations`).
+pub(in crate::gpu) fn split_class(format: ash::vk::Format) -> Result<u32, mrt::Refusal> {
+    match target_mrt_class(format) {
+        Some(MrtClass::Float) => Ok(0),
+        Some(MrtClass::Sint) => Ok(1),
+        Some(MrtClass::Uint) => Ok(2),
+        None => Err(mrt::Refusal::TargetClassUnknown { slot: 0 }),
+    }
+}
+
 fn target_mrt_class(format: ash::vk::Format) -> Option<MrtClass> {
     use ash::vk::Format as F;
     Some(match format {

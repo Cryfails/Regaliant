@@ -238,8 +238,49 @@ pub fn dims_of_mimg(dim: u8) -> Vec<ImageDim> {
 pub struct MrtSpec {
     /// SPI_SHADER_COL_FORMAT value for this target (0 = none).
     pub export_format: u8,
-    /// 0 float, 1 sint, 2 uint (render target number type).
+    /// 0 float, 1 sint, 2 uint (render target number type), [`MRT_SPLIT`]: the slot's export format names no type (the
+    /// 32-bit formats 1, 2, 3, 9), so the stage writes the colour as float, sint and uint outputs at three Locations
+    /// (`mrt_locations`) and the draw maps the target's attachment to the Location of the target's own class
+    /// (`vkCmdSetRenderingAttachmentLocations`).
     pub class: u8,
+}
+
+/// `MrtSpec::class` of an untyped export slot in the one-form pixel stage (see `MrtSpec`).
+pub const MRT_SPLIT: u8 = 3;
+
+/// The export formats (SPI_SHADER_COL_FORMAT) that name no number type: the 32-bit ones (1, 2, 3, 9).
+pub fn mrt_untyped(export_format: u8) -> bool {
+    matches!(export_format, 1 | 2 | 3 | 9)
+}
+
+/// The colour slots (bit each) a program exports (the export target field of EXP, RDNA 2 ISA section 13.8: 0 to 7).
+pub fn mrt_exports(code: &[Inst]) -> u32 {
+    code.iter().filter(|i| i.enc == crate::Enc::Exp && i.exp_target() < 8).fold(0u32, |m, i| m | 1 << i.exp_target())
+}
+
+/// The first output Location of each colour slot. A pixel stage with no split slot (`MRT_SPLIT`) writes slot n at
+/// Location n. With one, the exported slots take consecutive Locations in slot order, one for a typed slot and three
+/// (float, sint, uint) for a split one; a slot the program does not export has none (`u32::MAX`). The draw's location
+/// remap uses the same function over the same two inputs.
+pub fn mrt_locations(mrt: &[MrtSpec; 8], exported: u32) -> [u32; 8] {
+    if !mrt.iter().enumerate().any(|(n, m)| m.class == MRT_SPLIT && exported >> n & 1 != 0) {
+        return std::array::from_fn(|n| n as u32);
+    }
+    let mut at = 0u32;
+    std::array::from_fn(|n| {
+        if exported >> n & 1 == 0 {
+            return u32::MAX;
+        }
+        let first = at;
+        at += if mrt[n].class == MRT_SPLIT { 3 } else { 1 };
+        first
+    })
+}
+
+/// How many Locations the stage's colour outputs take (`mrt_locations`): the highest used plus one.
+pub fn mrt_location_count(mrt: &[MrtSpec; 8], exported: u32) -> u32 {
+    let at = mrt_locations(mrt, exported);
+    (0..8).filter(|&n| exported >> n & 1 != 0).map(|n| at[n] + if mrt[n].class == MRT_SPLIT { 3 } else { 1 }).max().unwrap_or(0)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -593,6 +634,12 @@ pub struct Spec {
     /// entries are indices in the table block ([`table_block_offset`]), and storage images with mip views keep their
     /// own pushed bindings.
     pub bindless: bool,
+    /// Vertex stage: the two Z clip planes are clip distances. The stage writes `ClipDistance[0]` (the near plane, the
+    /// position's z) and `ClipDistance[1]` (the far plane, its w minus z) and the draw says, in the dword at
+    /// [`clip_info_offset`] of the SGPR data (bit 0 the near plane, bit 1 the far plane), which of them clip: the one
+    /// stage serves every combination of PA_CL_CLIP_CNTL's two Z clip disables (a plane that does not clip writes 1.0,
+    /// which no primitive is clipped by). Part of the spec's words and hash only when set.
+    pub clip_planes: bool,
 }
 
 /// The guest page table of GPU-resolved chains (`Spec::gpu_loads`,
@@ -756,6 +803,9 @@ impl std::hash::Hash for Spec {
         }
         if self.bindless {
             0x424E_444Cu32.hash(state);
+        }
+        if self.clip_planes {
+            0x434C_4950u32.hash(state);
         }
         if let Some((t, tag)) = self.outlier {
             0x4F55_544Cu32.hash(state);
@@ -1154,6 +1204,18 @@ pub mod ring {
     pub const PUSH_ADDR: u32 = 16;
 }
 
+/// Dword offset of the clip control of a vertex stage translated with `Spec::clip_planes`: one dword after the
+/// SGPR data (bit 0: the near plane clips, bit 1: the far plane clips). The draw sizes the stage's data one dword
+/// longer (`clip_data_dwords`).
+pub fn clip_info_offset(plan: &Plan, bindless: bool) -> u32 {
+    if bindless { sgpr_data_dwords_bindless(plan) } else { sgpr_data_dwords(plan) }
+}
+
+/// The dwords of a stage's SGPR data with its clip control (`Spec::clip_planes`) when it has one.
+pub fn clip_data_dwords(plan: &Plan, bindless: bool, clip_planes: bool) -> u32 {
+    clip_info_offset(plan, bindless) + u32::from(clip_planes)
+}
+
 /// Total dwords of the SGPR data buffer.
 pub fn sgpr_data_dwords(plan: &Plan) -> u32 {
     addr_info_offset(plan) + ADDR_HEADER_DWORDS + ADDR_INFO_DWORDS * plan.resources.len() as u32
@@ -1255,6 +1317,12 @@ pub(crate) struct T<'a> {
     pub out_pos: Option<Word>,
     pub out_params: HashMap<u32, Word>,
     pub out_mrt: HashMap<u32, (Word, Word)>,
+    /// A split slot's three outputs (float, sint, uint), `MRT_SPLIT`.
+    pub out_mrt_split: HashMap<u32, [(Word, Word); 3]>,
+    /// The colour slots the program exports (`mrt_exports`) and their first Locations (`mrt_locations`).
+    pub mrt_at: [u32; 8],
+    /// The stage's ClipDistance output (`Spec::clip_planes`).
+    pub clip_var: Option<Word>,
     pub out_depth: Option<Word>,
     /// Fragment inputs by location (vertex parameter): one variable per
     /// location, shared by the attributes that read it.
@@ -3093,6 +3161,9 @@ pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
         out_pos: None,
         out_params: HashMap::default(),
         out_mrt: HashMap::default(),
+        out_mrt_split: HashMap::default(),
+        mrt_at: mrt_locations(&spec.mrt, mrt_exports(code)),
+        clip_var: None,
         out_depth: None,
         in_attrs: HashMap::default(),
         per_vertex_locs: pv_locs,
@@ -3179,7 +3250,7 @@ pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
         tr.warn(format!("{pc:#x}: lane-0 election of a wave-aggregated atomic taken by every lane (each appends itself)"));
     }
     // SGPR data buffer (binding base + 0).
-    let sgpr_dwords = if spec.bindless { sgpr_data_dwords_bindless(plan) } else { sgpr_data_dwords(plan) };
+    let sgpr_dwords = clip_data_dwords(plan, spec.bindless, spec.clip_planes);
     let window = spec.sgpr_ubo == 3 && spec.batched && spec.stage == Stage::Compute;
     let ubo = window || (spec.sgpr_ubo & 1 == 1 && !spec.batched && spec.sgpr_pc.is_none() && sgpr_dwords <= SGPR_UBO_MAX_DWORDS);
     let sd = if ubo { tr.sgpr_ubo_var(if window { SGPR_WINDOW_DWORDS } else { sgpr_dwords }) } else { tr.sb_var() };
@@ -4971,6 +5042,7 @@ impl Spec {
             outlier,
             pkrtz_rtz,
             bindless,
+            clip_planes,
         } = self;
         let flags = [
             *wave64,
@@ -5007,6 +5079,7 @@ impl Spec {
             *pt_linear,
             *pkrtz_rtz,
             *bindless,
+            *clip_planes,
         ];
         let mask: u64 = flags.iter().enumerate().fold(0, |m, (i, &f)| m | (f as u64) << i);
         let opt = |o: Option<String>| o.unwrap_or_else(|| "-".into());
@@ -5270,6 +5343,7 @@ impl Spec {
             outlier,
             pkrtz_rtz: f(32),
             bindless: f(33),
+            clip_planes: f(34),
         })
     }
 }
@@ -5277,6 +5351,22 @@ impl Spec {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `mrt_locations`: no split slot keeps slot n at Location n; a split slot takes three consecutive Locations and the
+    /// exported slots after it follow; an unexported slot has none.
+    #[test]
+    fn mrt_locations_are_slot_order_with_three_for_a_split_slot() {
+        let typed = MrtSpec { export_format: 4, class: 0 };
+        let split = MrtSpec { export_format: 9, class: MRT_SPLIT };
+        let mut mrt = [typed; 8];
+        assert_eq!(mrt_locations(&mrt, 0b1011), [0, 1, 2, 3, 4, 5, 6, 7]);
+        mrt[1] = split;
+        assert_eq!(mrt_locations(&mrt, 0b1011), [0, 1, u32::MAX, 4, u32::MAX, u32::MAX, u32::MAX, u32::MAX]);
+        assert_eq!(mrt_location_count(&mrt, 0b1011), 5);
+        // A split slot that the program does not export changes nothing.
+        assert_eq!(mrt_locations(&mrt, 0b1001), [0, 1, 2, 3, 4, 5, 6, 7]);
+        assert!(mrt_untyped(9) && !mrt_untyped(4));
+    }
 
     /// `Spec::to_words` and `from_words`: every field away from its default comes back.
     #[test]
@@ -5536,6 +5626,7 @@ mod tests {
             outlier: None,
             pkrtz_rtz: false,
             bindless: false,
+            clip_planes: false,
         }
     }
 
@@ -6251,6 +6342,27 @@ mod tests {
         rspirv::binary::parse_words(&out.spirv, &mut loader).unwrap();
         let ors = loader.module().functions.iter().flat_map(|f| f.blocks.iter()).flat_map(|b| b.instructions.iter()).filter(|i| i.class.opcode == spirv::Op::GroupNonUniformBitwiseOr).count();
         assert_eq!(ors, 2);
+    }
+
+    /// A vertex stage with `clip_planes` writes a two-element ClipDistance (near: z, far: w - z, each 1.0 when its bit of the clip
+    /// control dword is clear); without it the module has none.
+    #[test]
+    fn clip_planes_write_a_two_plane_clip_distance_only_when_asked() {
+        // exp pos0 v0, v1, v2, v3 done; s_endpgm
+        let words = [0xF800_0000 | (12 << 4) | 0xF | (1 << 11), 0x0302_0100, 0xBF81_0000];
+        let code = crate::decode_program(&words).unwrap();
+        let plan = crate::analysis::analyze(&code, 2, 0);
+        let count = |clip: bool| {
+            let mut spec = cs_spec([1, 1, 1]);
+            spec.stage = Stage::Vertex;
+            spec.clip_planes = clip;
+            let out = translate(&code, &plan, &spec).unwrap();
+            let mut loader = rspirv::dr::Loader::new();
+            rspirv::binary::parse_words(&out.spirv, &mut loader).unwrap();
+            loader.module().annotations.iter().filter(|i| i.class.opcode == spirv::Op::Decorate
+                && i.operands.iter().any(|o| matches!(o, rspirv::dr::Operand::BuiltIn(spirv::BuiltIn::ClipDistance)))).count()
+        };
+        assert_eq!((count(false), count(true)), (0, 1));
     }
 
     /// The counting kernel (cs 0x10088aa500) sums the class masks with DPP

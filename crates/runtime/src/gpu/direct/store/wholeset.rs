@@ -507,22 +507,30 @@ pub(super) fn image_dims(u: &ImageUse) -> Vec<ImageDim> {
     u.dims.iter().flat_map(|&d| rdna::translate::dims_of_mimg(d)).collect()
 }
 
-/// The `ResSpec` choices of one image resource, in a fixed order.
+/// The `ResSpec` choices of one image resource, in a fixed order: one for a plain image, whatever its T# is (the one form,
+/// `stagedecode::one_form_images`), a table keeps its three classes (it is the resource tables' part).
+///
+/// * the dimension is the instruction's DIM, and a cube is always a cube array (a single cube reads layer 0: Vulkan,
+///   textures.adoc, the layer is `clamp(RNE(a), 0, layerCount - 1)`; the draw makes a CUBE_ARRAY view of every cube T#);
+/// * an unfiltered image has the number class its T# names (`NumClass::Any`, the shader picks its variable at run time), a
+///   filtered or compared one is float;
+/// * a compared image is always a depth-comparison sample (`depth`): Vulkan makes a Dref invalid only on a depth or stencil
+///   view without its depth aspect, and the draw refuses a colour format without the depth-comparison feature by name
+///   (`compare_on_color_format`).
 pub(super) fn image_choices(u: &ImageUse, table: bool) -> Vec<ResSpec> {
-    let mut out = Vec::new();
+    let mut out: Vec<ResSpec> = Vec::new();
     for dim in image_dims(u) {
-        // A plain image is one class-agnostic form (`NumClass::Any`): the number class is the bound T#'s and the shader
-        // picks its variable of that class at run time. A table keeps its three classes (it is the resource tables' part).
-        if !table && u.class_agnostic() {
-            out.push(ResSpec::Image { dim, class: NumClass::Any, depth: false });
+        if table {
+            for &class in image_classes(u) {
+                out.push(ResSpec::Image { dim, class, depth: false });
+            }
             continue;
         }
-        for &class in image_classes(u) {
-            // `depth` is true only for a compared image (stagedecode::depth_views): a view of a depth surface.
-            out.push(ResSpec::Image { dim, class, depth: false });
-            if u.compared && !table {
-                out.push(ResSpec::Image { dim, class, depth: true });
-            }
+        let dim = if dim == ImageDim::Cube { ImageDim::CubeArray } else { dim };
+        let class = if u.class_agnostic() { NumClass::Any } else { NumClass::Float };
+        let one = ResSpec::Image { dim, class, depth: u.compared };
+        if !out.contains(&one) {
+            out.push(one);
         }
     }
     out
@@ -580,19 +588,19 @@ pub(super) type MrtClasses = [u8; 8];
 /// `mrt_untyped_classes_mixed` (`stagedecode::uniform_class_stage`). Typed slots keep their own class and an untyped slot
 /// the code does not export is 0. A stage with no untyped exported slot has one form.
 pub(super) fn mrt_variants(export_formats: u32, exports: u8) -> Vec<MrtClasses> {
-    let slots = mrt_slots(export_formats, exports);
-    let mut base = [0u8; 8];
-    for slot in 0..8 {
-        base[slot] = match ((export_formats >> (4 * slot)) & 0xf) as u8 {
-            7 => MrtClass::Uint.spec_value(),
-            8 => MrtClass::Sint.spec_value(),
-            _ => 0,
-        };
-    }
-    if slots.is_empty() {
-        return vec![base];
-    }
-    (0..3u8).map(|class| { let mut c = base; for &slot in &slots { c[slot] = class; } c }).collect()
+    let _ = exports;
+    // One form: every untyped slot writes all three classes (`MRT_SPLIT`) and the draw maps its attachment to the Location of its
+    // target's class (`stagedecode::one_form_mrt_class`); a typed slot has the class its export format names.
+    vec![std::array::from_fn(|slot| crate::gpu::native_frame::stagedecode::one_form_mrt_class(((export_formats >> (4 * slot)) & 0xf) as u8))]
+}
+
+/// How many fragment output Locations a pixel stage's one form takes (`rdna::translate::mrt_location_count`): one per typed
+/// exported slot, three (float, sint, uint) per untyped one. More than the device's fragment outputs is the named refusal
+/// `mrt_untyped_over_locations` (the pair is not built; the draw names the same).
+pub(super) fn output_locations(export_formats: u32, exports: u8) -> u32 {
+    let class = mrt_variants(export_formats, exports)[0];
+    let mrt: [rdna::translate::MrtSpec; 8] = std::array::from_fn(|n| rdna::translate::MrtSpec { export_format: ((export_formats >> (4 * n)) & 0xf) as u8, class: class[n] });
+    rdna::translate::mrt_location_count(&mrt, u32::from(exports))
 }
 
 /// The resource spec vectors of a stage: every combination of its images' choices; a typed buffer is read at run time
@@ -648,10 +656,9 @@ impl Entry {
     pub(super) fn of(stage: Arc<Stage>) -> Self {
         let (base, vertex) = match stage.kind { BUNDLE_VERTEX => (8, true), _ => (0, false) };
         let facts = facts_of(&stage.code, stage.view.user_sgprs, base);
-        let mut forms = vec![None];
-        if let Some(slot) = stage.view.vertex().and_then(|v| v.instance_location).filter(|_| vertex) {
-            forms.push(Some(slot));
-        }
+        // One form: the base-instance one when the object names a start-instance slot (the draw passes the first instance), else the
+        // plain one.
+        let forms = vec![stage.view.vertex().and_then(|v| v.instance_location).filter(|_| vertex)];
         let resources = if facts.plan_error.is_none() { resource_variants(&facts) } else { None };
         Self { stage, facts, forms, resources }
     }
@@ -681,6 +688,7 @@ pub(super) fn build_program(
     use super::{NativeTag, NativeTags, Program, StageRecord};
     let vertex = vs.stage.view.vertex().ok_or("object_stage_kind")?;
     let mut vspec = file_vertex_spec(device, vs.stage.view.user_sgprs, vertex.wave64, form);
+    vspec.clip_planes = true;
     vspec.resources = vs_resources.to_vec();
     let record = |stage: &Stage, spec: &rdna::translate::Spec| StageRecord {
         header: stage.view.header.clone(), code: stage.code.clone(), code_hash: stage.code_hash, spec: spec.to_words(),
@@ -702,6 +710,17 @@ pub(super) fn build_program(
     let mut canon = super::tool::canonical_program(program).map_err(|reason| {
         if reason == super::tool::PIXEL_INPUT_CONTROL { super::tool::PIXEL_INPUT_CONTROL } else { "annotation_differs" }
     })?;
+    relayout(&mut canon, push_fits)?;
+    Ok(canon)
+}
+
+/// A canonical program's translation, layout and module made again from its own specs: the push layout, the flags and bindings the
+/// translations give, each stage's module hash, write bits and original module. The whole-game set builds its programs from files and
+/// has no earlier layout; a program recorded from a saved frame has the layout of the spec the capture made it under, and the one
+/// form's spec (clip planes, split colour slots, cube array and depth-comparison images) is another.
+pub(super) fn relayout(canon: &mut super::Program, push_fits: super::fromsave::PushFits) -> Result<(), &'static str> {
+    use super::super::bindings::ResourceWriteBits;
+    use super::StageRecord;
     canon.vs.original_modules.clear();
     if let Some(ps) = &mut canon.ps {
         ps.original_modules.clear();
@@ -732,7 +751,7 @@ pub(super) fn build_program(
         finish(stage, t);
     }
     canon.encode().map_err(|_| "program_record_invalid")?;
-    Ok(canon)
+    Ok(())
 }
 
 #[cfg(test)]
@@ -788,52 +807,62 @@ mod tests {
     }
 
     #[test]
-    fn the_render_target_classes_are_three_uniform_forms_when_a_slot_is_untyped_and_exported_and_one_otherwise() {
-        // Slot 0 format 9 (32_ABGR) exported: float, sint, uint. Slot 1 format 4 (16_ABGR): typed, one class.
-        let formats = 9 | (4 << 4);
-        assert_eq!(mrt_variants(formats, 0b11).len(), 3);
-        // Slots 0 and 2 untyped (1, 3) and exported: still three forms, both slots in the same class.
-        let forms = mrt_variants(1 | (3 << 8), 0b101);
-        assert_eq!(forms.len(), 3);
-        assert_eq!(forms.iter().map(|c| (c[0], c[2])).collect::<Vec<_>>(), vec![(0, 0), (1, 1), (2, 2)]);
-        // A typed uint slot keeps its class beside the untyped ones.
+    fn a_pixel_stage_has_one_render_target_form_whatever_its_slots_and_targets_are() {
+        use rdna::translate::MRT_SPLIT;
+        // Slot 0 format 9 (32_ABGR) untyped: it writes all three classes. Slot 1 format 4 (16_ABGR): typed float.
+        let one = mrt_variants(9 | (4 << 4), 0b11);
+        assert_eq!(one.len(), 1);
+        assert_eq!((one[0][0], one[0][1]), (MRT_SPLIT, 0));
+        // Untyped slots (1, 3) beside a typed uint one: still one form; the typed slot keeps its own class.
         let mixed = mrt_variants(1 | (7 << 4) | (3 << 8), 0b111);
-        assert_eq!(mixed.iter().map(|c| (c[0], c[1], c[2])).collect::<Vec<_>>(), vec![(0, 2, 0), (1, 2, 1), (2, 2, 2)]);
-        // An untyped slot the code does not export has no class to choose.
-        assert_eq!(mrt_variants(9, 0).len(), 1);
+        assert_eq!(mixed.len(), 1);
+        assert_eq!((mixed[0][0], mixed[0][1], mixed[0][2]), (MRT_SPLIT, MrtClass::Uint.spec_value(), MRT_SPLIT));
+        // An untyped slot the code does not export is the same form (no output is written for it).
+        assert_eq!(mrt_variants(9, 0), mrt_variants(9, 1));
         assert_eq!(mrt_slots(9, 0b1), vec![0]);
         assert_eq!(mrt_unexported(9, 0), vec![0]);
         // Typed uint and sint export formats carry their own class.
         let classes = mrt_variants(7 | (8 << 4), 0b11);
         assert_eq!(classes.len(), 1);
         assert_eq!((classes[0][0], classes[0][1]), (MrtClass::Uint.spec_value(), MrtClass::Sint.spec_value()));
+        // The Locations: three for a split slot, one for a typed one, in slot order; a stage with no split slot is slot n at n.
+        let mrt = |formats: u32, exported: u32| {
+            let class = mrt_variants(formats, exported as u8)[0];
+            let spec: [rdna::translate::MrtSpec; 8] = std::array::from_fn(|n| rdna::translate::MrtSpec { export_format: ((formats >> (4 * n)) & 0xf) as u8, class: class[n] });
+            (rdna::translate::mrt_locations(&spec, exported), rdna::translate::mrt_location_count(&spec, exported))
+        };
+        let (at, count) = mrt(9 | (4 << 4) | (9 << 8), 0b111);
+        assert_eq!((at[0], at[1], at[2], count), (0, 3, 4, 7));
+        let (at, count) = mrt(4 | (4 << 4), 0b11);
+        assert_eq!((at[0], at[1], count), (0, 1, 2));
+        let (at, _) = mrt(9 | (9 << 4), 0b10);
+        assert_eq!((at[0], at[1]), (u32::MAX, 0));
     }
 
     #[test]
-    fn a_filtered_or_compared_image_is_float_only_and_a_depth_view_needs_a_comparison() {
+    fn a_filtered_or_compared_image_is_float_only_and_a_compared_image_is_always_a_depth_comparison() {
         let filtered = ImageUse { dims: [1u8].into(), filtered: true, ..ImageUse::default() };
         assert_eq!(image_classes(&filtered), &[NumClass::Float]);
         let load = ImageUse { dims: [1u8].into(), ..ImageUse::default() };
         assert_eq!(image_classes(&load).len(), 3);
+        // One form: a compared image is one depth-comparison form, a table of them one form per class.
         let compared = ImageUse { dims: [1u8].into(), compared: true, ..ImageUse::default() };
-        let choices = image_choices(&compared, false);
-        assert_eq!(choices.len(), 2);
-        assert!(choices.iter().any(|c| matches!(c, ResSpec::Image { depth: true, .. })));
+        assert_eq!(image_choices(&compared, false), vec![ResSpec::Image { dim: ImageDim::D2, class: NumClass::Float, depth: true }]);
         assert_eq!(image_choices(&compared, true).len(), 1);
-        // A cube dimension is a cube and a cube array; a 3D image one.
+        // A cube dimension is one cube array form; a 3D image one.
         let cube = ImageUse { dims: [3u8].into(), filtered: true, ..ImageUse::default() };
         assert_eq!(image_dims(&cube), vec![ImageDim::Cube, ImageDim::CubeArray]);
+        assert_eq!(image_choices(&cube, false), vec![ResSpec::Image { dim: ImageDim::CubeArray, class: NumClass::Float, depth: false }]);
         assert_eq!(image_dims(&ImageUse { dims: [2u8].into(), ..ImageUse::default() }), vec![ImageDim::D3]);
     }
 
     #[test]
-    fn a_plain_image_is_one_class_agnostic_form_per_dimension_and_a_table_keeps_its_classes() {
-        // A load names no number type: one form whatever the T#'s format, and a cube is the two dimension forms.
+    fn a_plain_image_is_one_class_agnostic_form_and_a_table_keeps_its_classes() {
+        // A load names no number type: one form whatever the T#'s format, and a cube is a cube array.
         let load = ImageUse { dims: [1u8].into(), ..ImageUse::default() };
         assert_eq!(image_choices(&load, false), vec![ResSpec::Image { dim: ImageDim::D2, class: NumClass::Any, depth: false }]);
         let cube_store = ImageUse { dims: [3u8].into(), written: true, ..ImageUse::default() };
-        assert_eq!(image_choices(&cube_store, false).len(), 2);
-        assert!(image_choices(&cube_store, false).iter().all(|c| matches!(c, ResSpec::Image { class: NumClass::Any, .. })));
+        assert_eq!(image_choices(&cube_store, false), vec![ResSpec::Image { dim: ImageDim::CubeArray, class: NumClass::Any, depth: false }]);
         // A filtered or compared image stays float; a table of plain images keeps three classes.
         let filtered = ImageUse { dims: [1u8].into(), filtered: true, ..ImageUse::default() };
         assert_eq!(image_choices(&filtered, false), vec![ResSpec::Image { dim: ImageDim::D2, class: NumClass::Float, depth: false }]);

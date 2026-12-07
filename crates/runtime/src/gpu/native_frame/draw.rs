@@ -154,6 +154,12 @@ pub mod refusal {
     pub const MULTI_DRAW_INDEX: &str = "multi_draw_index";
     pub const MULTI_USE_VGPRS: &str = "multi_use_vgprs";
     pub const MULTI_DRAW_INDIRECT_UNAVAILABLE: &str = "multi_draw_indirect_unavailable";
+    /// The device lacks `VK_KHR_dynamic_rendering_local_read` (the attachment location remap of an untyped colour output).
+    pub const ATTACHMENT_LOCATIONS_UNAVAILABLE: &str = "attachment_locations_unavailable";
+    /// The untyped colour outputs and the typed ones take more Locations than the device has fragment output attachments.
+    pub const MRT_UNTYPED_OVER_LOCATIONS: &str = "mrt_untyped_over_locations";
+    /// A depth comparison sampler on an image whose format has no depth-comparison feature (a colour format).
+    pub const COMPARE_ON_COLOR_FORMAT: &str = "compare_on_color_format";
     pub const MULTI_STRIDE: &str = "multi_stride";
     /// The device was not brought up with `drawIndirectFirstInstance`: records with a start instance are invalid.
     pub const INDIRECT_FIRST_INSTANCE_UNAVAILABLE: &str = "indirect_first_instance_unavailable";
@@ -274,6 +280,15 @@ pub struct StageIo {
     /// `tr::IMAGE_CLASS_INFO` (`rdna::translate::class_agnostic_images`), ascending. Written for every draw that binds the
     /// image, whatever form the program is in (a form with a concrete class never reads it).
     pub class_agnostic: std::sync::Arc<[usize]>,
+    /// A vertex stage translated with `Spec::clip_planes`: the dword of `sgpr_data` that holds the clip control
+    /// (`rdna::translate::clip_info_offset`), which the draw writes from PA_CL_CLIP_CNTL (`drawstate::clip_plane_bits`).
+    pub clip_info: Option<usize>,
+    /// A pixel stage with colour slots that name no type (`MRT_SPLIT`, exported): the slots (bit each), the first output Location
+    /// of every slot (`rdna::translate::mrt_locations`) and how many Locations the stage's colour outputs take. The draw maps
+    /// each such slot's attachment to the Location of its target's class.
+    pub mrt_split: u8,
+    pub mrt_at: [u32; 8],
+    pub mrt_count: u32,
 }
 
 /// A stage that reads its buffers by device address (`Spec::addresses`): the lane writes each resource's address entry into the
@@ -317,6 +332,10 @@ impl StageIo {
             compare_pairs: Vec::new(),
             unbounded_store: None,
             class_agnostic: std::sync::Arc::from([]),
+            clip_info: None,
+            mrt_split: 0,
+            mrt_at: [0; 8],
+            mrt_count: 0,
         }
     }
 
@@ -369,6 +388,10 @@ impl StageIo {
             compare_pairs,
             unbounded_store: rdna::analysis::unbounded_store(insts),
             class_agnostic: tr.class_agnostic(insts),
+            clip_info: tr.spec.clip_planes.then(|| tr::clip_info_offset(&tr.plan, tr.spec.bindless) as usize),
+            mrt_split: (0..8u8).filter(|&n| tr.spec.mrt[n as usize].class == tr::MRT_SPLIT && tr.out.mrt_mask >> n & 1 != 0).fold(0, |m, n| m | 1 << n),
+            mrt_at: tr::mrt_locations(&tr.spec.mrt, tr.out.mrt_mask),
+            mrt_count: tr::mrt_location_count(&tr.spec.mrt, tr.out.mrt_mask),
         }
     }
 }
@@ -466,6 +489,43 @@ pub(crate) fn compare_view_type(ty: u32) -> bool {
     matches!(ty, 9 | 11 | 13)
 }
 
+/// The first instance a direct draw passes: with the one form of the vertex stage (`stagedecode::one_form`) the stage reads its start
+/// instance from `gl_BaseInstance` (`Spec::base_instance_sgpr`), and the console's direct draw has it in the user word the
+/// stage's header names (the SGPR the stage would read), so that word is the first instance: the stage's SGPR then holds that
+/// word and its instance index (`InstanceIndex - BaseInstance`) counts from 0, as the plain form's did. Indirect draws take it
+/// from their records. Per draw: one read of a word of the stage's data.
+fn first_instance_of(issue: &Issue, pair: &StagePair) -> u32 {
+    match (issue, pair.instance) {
+        (Issue::Auto(_) | Issue::Indexed { .. }, Instance::Slot(slot)) if super::stagedecode::one_form() => pair.vertex.sgpr_data.get(usize::from(slot)).copied().unwrap_or(0),
+        _ => 0,
+    }
+}
+
+/// Whether the depth comparison takes a colour view that has the format feature (the one form, `stagedecode::one_form`).
+fn one_form_compare() -> bool {
+    super::stagedecode::one_form()
+}
+
+/// The attachment-to-Location map of a pixel stage with split colour slots (`StageIo::mrt_split`): attachment `i` is read at the
+/// stage's Location for slot `i` (its target's class picks one of the split slot's three: float, sint, uint), or not at all
+/// (`u32::MAX`) for a slot with no target or one the program does not export. Vulkan (interfaces.adoc, Fragment Output Interface):
+/// a fragment output Location with no attachment mapped to it is discarded.
+fn attachment_locations(p: &StageIo, tgt: &Targets) -> Result<Vec<u32>, &'static str> {
+    (0..tgt.color_count())
+        .map(|slot| {
+            let Some(target) = tgt.colors[slot] else { return Ok(u32::MAX) };
+            if p.mrt_mask >> slot & 1 == 0 {
+                return Ok(u32::MAX);
+            }
+            if p.mrt_split >> slot & 1 == 0 {
+                return Ok(p.mrt_at[slot]);
+            }
+            let class = crate::gpu::native_pass::direct::store_client::split_class(target.format).map_err(|r| r.name())?;
+            Ok(p.mrt_at[slot] + class)
+        })
+        .collect()
+}
+
 fn instance_slot_of(issue: &Issue, pair: &StagePair) -> Result<Option<u8>, &'static str> {
     instance_slot_for(matches!(issue, Issue::Indirect { .. }), pair)
 }
@@ -473,7 +533,12 @@ fn instance_slot_of(issue: &Issue, pair: &StagePair) -> Result<Option<u8>, &'sta
 /// [`instance_slot_of`] for a draw known to be indirect or not.
 fn instance_slot_for(indirect: bool, pair: &StagePair) -> Result<Option<u8>, &'static str> {
     if !indirect {
-        return Ok(None);
+        // The one form of the vertex stage (`stagedecode::one_form`) takes the start instance from its slot in every draw: a
+        // direct draw passes the slot's user word as its first instance (`first_instance_of`).
+        return Ok(match pair.instance {
+            Instance::Slot(slot) if super::stagedecode::one_form() => Some(slot),
+            _ => None,
+        });
     }
     let decoded = match pair.instance {
         Instance::Unread => return Err(refusal::INSTANCE_SLOT_UNREAD),
@@ -614,10 +679,27 @@ pub trait DrawDevice {
         self.push_sgpr_bases(cb, layout, bases);
     }
     fn draw(&mut self, cb: vk::CommandBuffer, vertices: u32, instances: u32);
+    /// `draw` with a first instance (`gl_BaseInstance`): a direct draw of a vertex stage that takes the start instance from a user
+    /// word (`Spec::base_instance_sgpr`) passes that word. A device that cannot record it draws from instance 0.
+    fn draw_first(&mut self, cb: vk::CommandBuffer, vertices: u32, instances: u32, _first_instance: u32) {
+        self.draw(cb, vertices, instances);
+    }
     /// Binds the index buffer: `offset` bytes into `buffer`, indices of type `ty`.
     fn bind_index(&mut self, cb: vk::CommandBuffer, buffer: vk::Buffer, offset: u64, ty: vk::IndexType);
     /// `count` indices from the bound index buffer's start, one instance (no first index, vertex offset or instance).
     fn draw_indexed(&mut self, cb: vk::CommandBuffer, count: u32, instances: u32);
+    /// `draw_indexed` with a first instance (`draw_first`).
+    fn draw_indexed_first(&mut self, cb: vk::CommandBuffer, count: u32, instances: u32, _first_instance: u32) {
+        self.draw_indexed(cb, count, instances);
+    }
+    /// Maps the pass's colour attachments to fragment output Locations (`vkCmdSetRenderingAttachmentLocations`): attachment `i`
+    /// reads Location `locations[i]`, `u32::MAX` none (its writes are disabled). Recorded inside the rendering instance.
+    fn set_attachment_locations(&mut self, _cb: vk::CommandBuffer, _locations: &[u32]) {}
+    /// Whether the device can map `count` Locations (`mrt_untyped_over_locations` when its fragment outputs are fewer,
+    /// `attachment_locations_unavailable` without the extension).
+    fn locations_ok(&self, _count: u32) -> Result<(), &'static str> {
+        Ok(())
+    }
     /// `count` records of 20 bytes `stride` apart from `buffer` at `offset`.
     fn draw_indexed_indirect(&mut self, cb: vk::CommandBuffer, buffer: vk::Buffer, offset: u64, count: u32, stride: u32);
     /// `count` records of 16 bytes `stride` apart from `buffer` at `offset`.
@@ -928,12 +1010,37 @@ impl DrawDevice for VkDraw {
         unsafe { crate::gpu::vk::ctx().device.cmd_draw(cb, vertices, instances, 0, 0) };
     }
 
+    fn draw_first(&mut self, cb: vk::CommandBuffer, vertices: u32, instances: u32, first_instance: u32) {
+        unsafe { crate::gpu::vk::ctx().device.cmd_draw(cb, vertices, instances, 0, first_instance) };
+    }
+
+    fn set_attachment_locations(&mut self, cb: vk::CommandBuffer, locations: &[u32]) {
+        if let Some(lr) = crate::gpu::vk::local_read() {
+            let info = vk::RenderingAttachmentLocationInfoKHR::default().color_attachment_locations(locations);
+            unsafe { lr.cmd_set_rendering_attachment_locations(cb, &info) };
+        }
+    }
+
+    fn locations_ok(&self, count: u32) -> Result<(), &'static str> {
+        if crate::gpu::vk::local_read().is_none() {
+            return Err(refusal::ATTACHMENT_LOCATIONS_UNAVAILABLE);
+        }
+        if count > crate::gpu::vk::ctx().limits.max_fragment_output_attachments {
+            return Err(refusal::MRT_UNTYPED_OVER_LOCATIONS);
+        }
+        Ok(())
+    }
+
     fn bind_index(&mut self, cb: vk::CommandBuffer, buffer: vk::Buffer, offset: u64, ty: vk::IndexType) {
         unsafe { crate::gpu::vk::ctx().device.cmd_bind_index_buffer(cb, buffer, offset, ty) };
     }
 
     fn draw_indexed(&mut self, cb: vk::CommandBuffer, count: u32, instances: u32) {
         unsafe { crate::gpu::vk::ctx().device.cmd_draw_indexed(cb, count, instances, 0, 0, 0) };
+    }
+
+    fn draw_indexed_first(&mut self, cb: vk::CommandBuffer, count: u32, instances: u32, first_instance: u32) {
+        unsafe { crate::gpu::vk::ctx().device.cmd_draw_indexed(cb, count, instances, 0, 0, first_instance) };
     }
 
     fn draw_indexed_indirect(&mut self, cb: vk::CommandBuffer, buffer: vk::Buffer, offset: u64, count: u32, stride: u32) {
@@ -1472,6 +1579,8 @@ struct Group {
     table_failed: Vec<([u32; 8], &'static str)>,
     /// The index buffer bound inside this instance: (buffer, offset, type).
     index: Option<(vk::Buffer, u64, vk::IndexType)>,
+    /// The attachment-to-Location map last recorded in this instance (None: the identity one a rendering begins with).
+    locations: Option<Vec<u32>>,
 }
 
 /// The draw consumer.
@@ -2466,7 +2575,7 @@ impl DrawLane {
             }
             Ok(true) => {
                 // The clip volume Vulkan holds only approximately (`drawstate::clip_volume`): drawn, with the named hole.
-                if super::drawstate::clip_approximated(targets::ctx(regs, 0x28810)) {
+                if pair.vertex.clip_info.is_none() && super::drawstate::clip_approximated(targets::ctx(regs, 0x28810)) {
                     notes.push(super::drawstate::refusal::CLIP_PLANES_DIFFER);
                 }
                 // The depth bias of the two faces, when Vulkan's one state is the front face's (`drawstate::depth_bias`).
@@ -2498,6 +2607,14 @@ impl DrawLane {
         // The class of each exported slot against the bound target's (a store record made from a saved frame knows it).
         let bound: [Option<vk::Format>; 8] = std::array::from_fn(|i| tgt.colors[i].map(|c| c.format));
         crate::gpu::native_pass::direct::store_client::check_mrt_classes(&program.mrt, &bound).map_err(|r| r.name())?;
+        // Untyped colour outputs (`MRT_SPLIT`): the attachment of each is mapped to the Location of its target's class.
+        let locations = match pair.pixel.as_ref() {
+            Some(p) if p.mrt_split != 0 => {
+                self.dev.locations_ok(p.mrt_count)?;
+                Some(attachment_locations(p, tgt)?)
+            }
+            _ => None,
+        };
         state.validate(caps, GraphicsShaders { vertex: program.vertex, geometry: vk::ShaderEXT::null(), fragment: program.pixel.unwrap_or_default() })?;
         if program.pixel.is_some() != pair.pixel.is_some() {
             return Err(refusal::STORE_BINDINGS_DIFFER);
@@ -2672,6 +2789,15 @@ impl DrawLane {
         }
         // Reads that follow a skipped writer (after the checks above, so those keep their names): the draw refuses.
         check_unrun_reads(cx, pair, [&v_items, &p_items], issue)?;
+        {
+            let count = tgt.color_count();
+            let g = self.group.as_mut().expect("a group is open");
+            if locations.as_deref() != g.locations.as_deref() {
+                let map: Vec<u32> = locations.clone().unwrap_or_else(|| (0..count as u32).collect());
+                self.dev.set_attachment_locations(cb, &map);
+                g.locations = locations;
+            }
+        }
         let group = self.group.as_ref().expect("a group is open");
         let mut jobs = Vec::with_capacity(job_count);
         let mut writes: Vec<DescWrite> = Vec::new();
@@ -2688,6 +2814,13 @@ impl DrawLane {
             if program.bindless {
                 let tables = io.resources.iter().filter(|r| matches!(r, Resolved::ImageTable(_))).count();
                 data.resize(table_at + tr::IMAGE_TABLE_LEN as usize * tables, 0);
+            }
+            // The clip control dword (`Spec::clip_planes`): after the SGPR data, and after a bindless stage's blocks.
+            if let Some(at) = io.clip_info {
+                if data.len() <= at {
+                    data.resize(at + 1, 0);
+                }
+                data[at] = super::drawstate::clip_plane_bits(targets::ctx(regs, 0x28810));
             }
             // A stage that reads its buffers by address has the zero page's address in the address block's header.
             if io.addressing.on {
@@ -2979,7 +3112,10 @@ impl DrawLane {
                 self.dev.bind_index(cb, bind.0, bind.1, ty);
             }
         }
+        let first = first_instance_of(issue, pair);
         match issue {
+            Issue::Auto(vertices) if first != 0 => self.dev.draw_first(cb, *vertices, c.num_instances, first),
+            Issue::Indexed { count, .. } if first != 0 => self.dev.draw_indexed_first(cb, *count, c.num_instances, first),
             Issue::Auto(vertices) => self.dev.draw(cb, *vertices, c.num_instances),
             Issue::Indexed { count, .. } => self.dev.draw_indexed(cb, *count, c.num_instances),
             // Vulkan: vkCmdDraw(Indexed)Indirect(Count) from the engine's ring (the args job's copy), the records `record` bytes apart;
@@ -3130,7 +3266,7 @@ impl DrawLane {
             None => None,
         };
         let mut grown = cx.images.grown();
-        let mut g = Group { cb, rendering: false, targets: *tgt, colors, depth, textures: Vec::new(), depth_read: Vec::new(), storage: Vec::new(), samplers: Vec::new(), buffers: Vec::new(), declared: Vec::new(), table_failed: Vec::new(), index: None };
+        let mut g = Group { cb, rendering: false, targets: *tgt, colors, depth, textures: Vec::new(), depth_read: Vec::new(), storage: Vec::new(), samplers: Vec::new(), buffers: Vec::new(), declared: Vec::new(), table_failed: Vec::new(), index: None, locations: None };
         // The images a stage stores to first: they are made for writing, and may be no target and no sampled texture.
         for (io, items) in [(Some(&pair.vertex), v_items), (pair.pixel.as_ref(), p_items)] {
             let Some(io) = io else { continue };
@@ -3205,10 +3341,20 @@ impl DrawLane {
                 }
                 let t = io.texture(img)?;
                 let (_, surface) = g.textures.iter().find(|(k, _)| *k == t).ok_or(refusal::COMPARE_SAMPLER)?;
-                if surface.aspect != vk::ImageAspectFlags::DEPTH || !compare_view_type(t[3] >> 28) {
+                if !compare_view_type(t[3] >> 28) {
                     return Err(refusal::COMPARE_SAMPLER_NOT_DEPTH);
                 }
-                if !cx.images.depth_compare_format(surface.format) {
+                if surface.aspect != vk::ImageAspectFlags::DEPTH {
+                    // A colour view: Vulkan (textures.adoc, depth comparison) makes a Dref invalid only on a depth/stencil view without the
+                    // depth aspect; a colour format that has SAMPLED_IMAGE_DEPTH_COMPARISON takes it, one that has not is the named hole.
+                    if one_form_compare() && cx.images.depth_compare_format(surface.format) {
+                        // taken
+                    } else if one_form_compare() {
+                        return Err(refusal::COMPARE_ON_COLOR_FORMAT);
+                    } else {
+                        return Err(refusal::COMPARE_SAMPLER_NOT_DEPTH);
+                    }
+                } else if !cx.images.depth_compare_format(surface.format) {
                     return Err(refusal::COMPARE_SAMPLER_FORMAT);
                 }
                 // Vulkan Sampling: opaque black with a non-identity component mapping produces poison.

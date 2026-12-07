@@ -68,7 +68,7 @@ const BYTES_PER_RECORD: u64 = 315_000;
 const STOP_BYTES: u64 = 60_000_000_000;
 
 /// The enumerator's version: part of the set id, so a change of the rule makes every record stale.
-const ENUMERATOR_VERSION: u32 = 4;
+const ENUMERATOR_VERSION: u32 = 5;
 
 /// The cap a build uses: `DS_WHOLE_PAIR_CAP` (records one pair may make), else `PAIR_CAP`.
 fn pair_cap() -> u64 {
@@ -168,8 +168,8 @@ pub(super) fn run_dry(game: &Path, existing: Option<&Path>, device: DeviceFacts)
     // The axes.
     let vs: Vec<&Entry> = all.iter().filter(|e| e.stage.kind == wholeset::BUNDLE_VERTEX && e.refusal().is_none()).collect();
     let ps: Vec<&Entry> = all.iter().filter(|e| e.stage.kind == wholeset::BUNDLE_PIXEL && e.refusal().is_none()).collect();
-    println!("A7 WHOLE_AXIS vertex_forms: plain_only={} with_instance_slot={}",
-        vs.iter().filter(|e| e.forms.len() == 1).count(), vs.iter().filter(|e| e.forms.len() == 2).count());
+    println!("A7 WHOLE_AXIS vertex_forms: one_form_each={}/{} base_instance_slot={} (the draw passes the first instance), plain={}",
+        vs.iter().filter(|e| e.forms.len() == 1).count(), vs.len(), vs.iter().filter(|e| e.forms[0].is_some()).count(), vs.iter().filter(|e| e.forms[0].is_none()).count());
     println!("A7 WHOLE_AXIS vertex_resource_variants {}", histogram(vs.iter().map(|e| e.resources.as_ref().map_or(0, |r| r.len() as u64)), &[1, 2, 4, 16, 64]));
     println!("A7 WHOLE_AXIS pixel_resource_variants {}", histogram(ps.iter().map(|e| e.resources.as_ref().map_or(0, |r| r.len() as u64)), &[1, 2, 4, 16, 64]));
     let mrt = |e: &Entry| {
@@ -189,6 +189,34 @@ pub(super) fn run_dry(game: &Path, existing: Option<&Path>, device: DeviceFacts)
     let typed_vs = vs.iter().filter(|e| !e.facts.formatted.is_empty()).count();
     let typed_ps = ps.iter().filter(|e| !e.facts.formatted.is_empty()).count();
     println!("A7 WHOLE_AXIS typed_buffers (read at run time): vertex_stages={typed_vs} pixel_stages={typed_ps}");
+    // The one-form axes: how many programs each rule covers, and the limits the draw side names a hole for.
+    {
+        let lim = crate::gpu::vk::ctx().limits.max_fragment_output_attachments;
+        let (mut split_stages, mut max_locations, mut over8, mut max_split) = (0u32, 0u32, 0u32, 0u32);
+        for e in &ps {
+            let px = e.stage.view.pixel().unwrap();
+            let class = wholeset::mrt_variants(px.export_formats, e.facts.exports)[0];
+            let mrt: [rdna::translate::MrtSpec; 8] = std::array::from_fn(|n| rdna::translate::MrtSpec { export_format: ((px.export_formats >> (4 * n)) & 0xf) as u8, class: class[n] });
+            let count = rdna::translate::mrt_location_count(&mrt, u32::from(e.facts.exports));
+            let split = (0..8).filter(|&n| mrt[n].class == rdna::translate::MRT_SPLIT && e.facts.exports >> n & 1 != 0).count() as u32;
+            split_stages += u32::from(split > 0);
+            max_split = max_split.max(split);
+            max_locations = max_locations.max(count);
+            over8 += u32::from(count > lim);
+        }
+        println!("A7 WHOLE_AXIS mrt_untyped_split: pixel_stages_with_split_slot={split_stages} max_split_slots={max_split} max_output_locations={max_locations} stages_over_device_limit({lim})={over8} (named hole mrt_untyped_over_locations: the pair is not built and the draw names the same)");
+        let (mut cube, mut compared, mut agnostic, mut tables, mut images) = (0u32, 0u32, 0u32, 0u32, 0u32);
+        for e in vs.iter().chain(ps.iter()) {
+            for (&i, u) in &e.facts.images {
+                images += 1;
+                tables += u32::from(e.facts.kinds[i] == rdna::analysis::ResKind::ImageTable);
+                cube += u32::from(wholeset::image_dims(u).iter().any(|d| matches!(d, rdna::translate::ImageDim::Cube | rdna::translate::ImageDim::CubeArray)));
+                compared += u32::from(u.compared);
+                agnostic += u32::from(u.class_agnostic());
+            }
+        }
+        println!("A7 WHOLE_AXIS image_forms: images={images} one_form_each=true cube_dim_images(always cube array)={cube} compared_images(always Dref)={compared} class_agnostic_images={agnostic} image_tables(three classes each, m2nw1)={tables}");
+    }
     let image_ps = ps.iter().filter(|e| !e.facts.images.is_empty()).count();
     let image_vs = vs.iter().filter(|e| !e.facts.images.is_empty()).count();
     println!("A7 WHOLE_AXIS image_stages vertex={image_vs} pixel={image_ps} max_images_vertex={} max_images_pixel={}",
@@ -207,6 +235,10 @@ pub(super) fn run_dry(game: &Path, existing: Option<&Path>, device: DeviceFacts)
             continue;
         }
         let px = pe.stage.view.pixel().unwrap();
+        if wholeset::output_locations(px.export_formats, pe.facts.exports) > crate::gpu::vk::ctx().limits.max_fragment_output_attachments {
+            *pair_refused.entry("mrt_untyped_over_locations").or_default() += 1;
+            continue;
+        }
         let plan = PairPlan { vs: ve, ps: Some(pe), mrt: wholeset::mrt_variants(px.export_formats, pe.facts.exports) };
         let n = plan.count();
         if n > pair_cap() {
@@ -662,6 +694,10 @@ fn run_build(game: &Path, root: &Path, device: DeviceFacts) -> Result<(), String
             continue;
         }
         let px = pe.stage.view.pixel().ok_or("object_stage_kind")?;
+        if wholeset::output_locations(px.export_formats, pe.facts.exports) > c.limits.max_fragment_output_attachments {
+            *refused_pairs.entry("mrt_untyped_over_locations").or_default() += 1;
+            continue;
+        }
         let plan = PairPlan { vs: ve, ps: Some(pe), mrt: wholeset::mrt_variants(px.export_formats, pe.facts.exports) };
         if plan.count() > cap {
             let name = plan.over_cap_name();

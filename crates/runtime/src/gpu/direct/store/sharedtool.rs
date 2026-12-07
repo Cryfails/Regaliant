@@ -84,6 +84,21 @@ pub(super) fn run(c: &runtime_vk::Ctx, d: &Device, identity: &Identity, input: &
             tally.have += 1;
             continue;
         }
+        // A pixel stage whose one form needs more fragment output Locations than the device has (`rdna::translate::mrt_location_count`)
+        // is not built: the named refusal `mrt_untyped_over_locations`, as the draw and the whole-game build name it.
+        if output_locations(canon) > c.limits.max_fragment_output_attachments {
+            let reason = crate::gpu::native_frame::draw::refusal::MRT_UNTYPED_OVER_LOCATIONS;
+            match shared::publish_refusal(&shared, k, reason) {
+                Ok(Added::New) => tally.refuse(reason),
+                Ok(Added::Already) => tally.have += 1,
+                Err(e) if e == shared::STORE_KEY_CONFLICT => tally.conflicts += 1,
+                Err(e) => {
+                    eprintln!("A7 SHARED_ERROR key={k:016x} {e}");
+                    tally.errors += 1;
+                }
+            }
+            continue;
+        }
         let begun = Instant::now();
         let stage = shared.new_stage(k)?;
         let folder = Folder { dir: stage.clone(), identity: shared.identity().to_owned() };
@@ -197,10 +212,24 @@ fn graphics_keys(shared: &SharedRoot, input: &Path) -> Result<(Tally, BTreeMap<u
             Ok(canon) => canon,
             Err(reason) => {
                 eprintln!("A7 PROGRAM_REFUSED prog={captured:016x} reason={reason}");
-                tally.refuse(if reason == tool::PIXEL_INPUT_CONTROL { tool::PIXEL_INPUT_CONTROL } else { "annotation_differs" });
+                // The names a canonical program has of its own: the pixel input control and the one form's image dimension.
+                tally.refuse(match reason.as_str() {
+                    r if r == tool::PIXEL_INPUT_CONTROL => tool::PIXEL_INPUT_CONTROL,
+                    "image_type_not_dim" => "image_type_not_dim",
+                    _ => "annotation_differs",
+                });
                 continue;
             }
         };
+        // The one form: the layout and the modules are those of the one-form specs, not of the spec the capture was made under.
+        let mut canon = canon;
+        if crate::gpu::native_frame::stagedecode::one_form() {
+            if let Err(reason) = super::wholeset::relayout(&mut canon, crate::gpu::native_frame::stagedecode::push_fits) {
+                eprintln!("A7 PROGRAM_REFUSED prog={captured:016x} reason={reason}");
+                tally.refuse(reason);
+                continue;
+            }
+        }
         let key = match SharedKey::of(&canon) {
             Ok(key) => key.0,
             Err(reason) => {
@@ -397,4 +426,12 @@ pub(super) fn run_lax(c: &runtime_vk::Ctx, d: &Device, identity: &Identity, inpu
         return Err(format!("A7 LAX errors={}", tally.errors));
     }
     Ok(())
+}
+
+/// How many fragment output Locations a program's pixel stage takes in its recorded form: the colour slots its code exports, one
+/// each, three for a split one (`rdna::translate::mrt_location_count`). 0 for a program with no pixel stage.
+fn output_locations(program: &super::Program) -> u32 {
+    let Some(ps) = &program.ps else { return 0 };
+    let (Ok(spec), Ok(code)) = (ps.key_spec(), rdna::decode_program(&ps.code)) else { return 0 };
+    rdna::translate::mrt_location_count(&spec.mrt, rdna::translate::mrt_exports(&code))
 }

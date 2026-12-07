@@ -299,6 +299,9 @@ const NON_SEAMLESS_EXT: &CStr = c"VK_EXT_non_seamless_cube_map";
 static IMAGE_VIEW_MIN_LOD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// The device has `VK_EXT_non_seamless_cube_map` with its `nonSeamlessCubeMap` feature enabled (the S# DISABLE_CUBE_WRAP bit).
 static NON_SEAMLESS_CUBE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// The device has `VK_KHR_dynamic_rendering_local_read` with its feature enabled: a colour attachment may be mapped to a
+/// fragment output Location other than its index (`vkCmdSetRenderingAttachmentLocations`).
+static LOCAL_READ: std::sync::OnceLock<ash::khr::dynamic_rendering_local_read::Device> = std::sync::OnceLock::new();
 /// The device waits for presents (`DS_PRESENT_STATS=1`: VK_KHR_present_id and present_wait).
 pub static PRESENT_WAIT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -346,6 +349,11 @@ pub fn sampler_anisotropy() -> bool {
 /// Whether a sampled image view may carry a minimum LOD (`VkImageViewMinLodCreateInfoEXT`, feature `minLod` enabled).
 pub fn image_view_min_lod() -> bool {
     IMAGE_VIEW_MIN_LOD.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// The attachment-location commands of `VK_KHR_dynamic_rendering_local_read`, when the device has them.
+pub fn local_read() -> Option<&'static ash::khr::dynamic_rendering_local_read::Device> {
+    LOCAL_READ.get()
 }
 
 /// Whether a sampler may turn seamless cube filtering off (`VK_SAMPLER_CREATE_NON_SEAMLESS_CUBE_MAP_BIT_EXT`, feature
@@ -730,6 +738,21 @@ fn init_inner() -> Result<(), String> {
             instance.get_physical_device_features2(pdev, &mut f2);
             (has(MIN_LOD_EXT) && ml.min_lod != 0, has(NON_SEAMLESS_EXT) && ns.non_seamless_cube_map != 0)
         };
+        // Attachment location remap (an untyped colour output is written at the Location of the target's class).
+        let has_local_read = {
+            let exts = instance.enumerate_device_extension_properties(pdev).unwrap_or_default();
+            let has_ext = exts.iter().any(|e| CStr::from_ptr(e.extension_name.as_ptr()) == ash::khr::dynamic_rendering_local_read::NAME);
+            let mut lr = vk::PhysicalDeviceDynamicRenderingLocalReadFeaturesKHR::default();
+            if has_ext {
+                let mut f2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut lr);
+                instance.get_physical_device_features2(pdev, &mut f2);
+            }
+            has_ext && lr.dynamic_rendering_local_read != 0
+        };
+        let mut local_read_f = vk::PhysicalDeviceDynamicRenderingLocalReadFeaturesKHR::default().dynamic_rendering_local_read(true);
+        if has_local_read {
+            dexts.push(ash::khr::dynamic_rendering_local_read::NAME.as_ptr());
+        }
         let mut min_lod_f = vk::PhysicalDeviceImageViewMinLodFeaturesEXT::default().min_lod(true);
         let mut nonseamless_f = vk::PhysicalDeviceNonSeamlessCubeMapFeaturesEXT::default().non_seamless_cube_map(true);
         if has_min_lod {
@@ -1146,6 +1169,9 @@ fn init_inner() -> Result<(), String> {
         if has_min_lod {
             dci = dci.push_next(&mut min_lod_f);
         }
+        if has_local_read {
+            dci = dci.push_next(&mut local_read_f);
+        }
         if has_nonseamless {
             dci = dci.push_next(&mut nonseamless_f);
         }
@@ -1175,6 +1201,9 @@ fn init_inner() -> Result<(), String> {
         // The upscalers get the device (Streamline's DLSS starts on a thread of its own).
         crate::gpu::upscale::device_created(&instance, pdev, &device, qf, qci.iter().find(|q| q.queue_family_index == qf).map_or(1, |q| q.queue_count));
         // Its command functions go through deferred recording's (`defer`).
+        if has_local_read {
+            let _ = LOCAL_READ.set(ash::khr::dynamic_rendering_local_read::Device::new(&instance, &device));
+        }
         let device = defer::install(device);
         init_stage(4);
         crate::info!(

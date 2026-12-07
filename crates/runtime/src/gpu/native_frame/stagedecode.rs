@@ -729,6 +729,7 @@ pub(crate) fn common_spec_of(device: &DeviceFacts, stage: StageKind) -> Spec {
         gpu_res: 0,
         pt_linear: false,
         outlier: None,
+        clip_planes: false,
     }
 }
 
@@ -793,6 +794,100 @@ fn uniform_mrt(mrt: &[MrtSpec; 8], select: &targets::ColorSelect) -> Result<[Mrt
 /// The run-time buffer form of the replay's keys (the whole-game store's): a stage whose typed buffers the draw's
 /// descriptors name by format is also keyed with each of them read at run time (`FORMAT_RT`), the form the whole set holds.
 static WHOLE_RT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The one form of every program (shader store lane `nv`, no variants): a stage is translated in the form that does not
+/// depend on what a draw binds, so one translation serves every draw of the program.
+///
+/// * a vertex stage takes its start instance from `gl_BaseInstance` whenever its object names a slot, and the draw passes it as
+///   the first instance (`draw::first_instance_of`);
+/// * a vertex stage writes the two Z clip planes as clip distances, the draw says which clip (`drawstate::clip_plane_bits`);
+/// * a pixel stage writes an untyped colour slot (export format 1, 2, 3, 9) as float, sint and uint at three Locations and the
+///   draw maps each attachment to the Location of its target's class (`rdna::translate::MRT_SPLIT`); a typed slot has the class
+///   its export format names;
+/// * a sampled image of cube dimension is a cube array (a single cube reads layer 0), a compared image is a depth-comparison
+///   (Dref) sample and an unfiltered one has the class its T# names (`NumClass::Any`).
+///
+/// Off, the stages are as they were (stores made before it hold those forms). On when the process starts with `DS_ONE_FORM=1`
+/// (the replay, the store input capture and the store tools) or when a tool sets it (`set_one_form`: the whole-game dry run).
+/// 0 not read yet, 1 off, 2 on.
+static ONE_FORM: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+pub fn set_one_form(on: bool) {
+    ONE_FORM.store(if on { 2 } else { 1 }, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub(crate) fn one_form() -> bool {
+    match ONE_FORM.load(std::sync::atomic::Ordering::Relaxed) {
+        0 => {
+            let on = std::env::var("DS_ONE_FORM").ok().as_deref() != Some("0");
+            set_one_form(on);
+            on
+        }
+        v => v == 2,
+    }
+}
+
+/// The render target class of an exported colour slot in the one form: the 32-bit export formats (1, 2, 3, 9) name no type and
+/// are split (`MRT_SPLIT`); a typed one has its own (`store_id::MrtClass::of_slot`: 7 uint, 8 sint, the others float).
+pub(crate) fn one_form_mrt_class(export_format: u8) -> u8 {
+    if translate::mrt_untyped(export_format) {
+        translate::MRT_SPLIT
+    } else {
+        match export_format {
+            7 => 2,
+            8 => 1,
+            _ => 0,
+        }
+    }
+}
+
+/// A stage's image resources in the one form (see `ONE_FORM`): an unfiltered image the class its T# names, a cube a cube array, a
+/// compared image a depth-comparison one, and the other images as they are. An image whose T# TYPE is not the dimension the code
+/// names is `image_type_not_dim` (the MIMG DIM, `translate::dims_of_mimg`). `compared`: the images comparisons sample (a bit each).
+pub(crate) fn one_form_images(resources: &mut [ResSpec], facts: &[(usize, translate::MimgFacts)], compared: u64) -> Result<(), &'static str> {
+    for (i, f) in facts {
+        let Some(ResSpec::Image { dim, class, .. }) = resources.get_mut(*i) else { continue };
+        if f.dims.is_empty() {
+            continue;
+        }
+        if !f.dims.iter().any(|&d| translate::dims_of_mimg(d).contains(dim)) {
+            return Err("image_type_not_dim");
+        }
+        if f.class_agnostic() {
+            *class = NumClass::Any;
+        }
+    }
+    for (i, r) in resources.iter_mut().enumerate() {
+        if let ResSpec::Image { dim, depth, .. } = r {
+            if *dim == ImageDim::Cube {
+                *dim = ImageDim::CubeArray;
+            }
+            *depth = i < 64 && compared & (1 << i) != 0;
+        }
+    }
+    Ok(())
+}
+
+/// The one form of a recorded stage's spec (the store tool's canonical program, `store::tool::canonical_program`): what `stage` gives a
+/// bound stage under the one form, made from the stage's code alone (the plan and the sampling instructions give the image facts,
+/// as `NativeStages::plan` does). The vertex stage writes its clip distances; the images are as `one_form_images` has them.
+pub(crate) fn one_form_recorded_spec(code: &[u32], spec: &mut Spec, vertex: bool) -> Result<(), String> {
+    let insts = rdna::decode_program(code).map_err(|e| format!("decode stored code: {}", e.0))?;
+    let plan = rdna::analysis::analyze_opts(&insts, spec.user_sgprs, spec.user_base, false);
+    if !plan.errors.is_empty() {
+        return Err("plan_errors".into());
+    }
+    let compared = compared_images(&insts, &plan);
+    let images: Vec<(usize, translate::MimgFacts)> = if plan.resources.iter().any(|r| r.kind == ResKind::Image) {
+        translate::mimg_facts(&insts, &plan).into_iter().filter(|(i, _)| plan.resources[*i].kind == ResKind::Image).collect()
+    } else {
+        Vec::new()
+    };
+    if vertex {
+        spec.clip_planes = true;
+    }
+    one_form_images(&mut spec.resources, &images, compared).map_err(str::to_string)
+}
 
 pub fn set_whole_rt(on: bool) {
     WHOLE_RT.store(on, std::sync::atomic::Ordering::Relaxed);
@@ -1001,75 +1096,32 @@ impl NativeStages {
         self.stand_now.extend(facts.stood.iter().copied());
         spec.resources = facts.spec_resources.clone();
         Self::depth_views(mem, &planned, &facts.resources, &mut spec);
+        if one_form() {
+            match kind {
+                StageKind::Vertex => spec.clip_planes = true,
+                _ => spec.mrt.iter_mut().for_each(|m| m.class = one_form_mrt_class(m.export_format)),
+            }
+            one_form_images(&mut spec.resources, &planned.images, planned.compared).map_err(failed)?;
+        }
         Ok(Pre { code, planned, spec, facts })
     }
 
-    /// The stage's translation and SGPR data block, with the specs (`gpu_specs`, by plan resource) of the images a shader of
-    /// the frame wrote the descriptors of.
-    fn stage_post(&mut self, pre: Pre, gpu_specs: &[(usize, ResSpec)], addressed: bool) -> Result<NativeStage, Refuse> {
-        let Pre { code, planned, mut spec, facts } = pre;
-        for &(res, s) in gpu_specs {
-            spec.resources[res] = s;
-        }
-        // The dyn_buffers form: a stage with a buffer or a global base reads them by device address (the draw whose V# a
-        // shader of the frame wrote has no descriptor to give the program), a stage with none is the same in both forms.
-        spec.addresses = addressed && addressable(&planned.plan);
+    /// The stage's translation and SGPR data block. One form for every draw of the program: its spec does not depend on what a
+    /// draw binds, so no pair of stages is searched for (no variants).
+    fn stage_post(&mut self, pre: Pre) -> Result<NativeStage, Refuse> {
+        let Pre { code, planned, spec, facts } = pre;
         let tr = self.translation(&code, &planned.plan, spec)?;
         let SgprBlock { words: sgpr_data, loads } = facts.sgpr.clone()?;
         Ok(NativeStage { code, tr, resources: facts.resources.clone(), reads: facts.reads.clone(), sgpr_data, loads, gpu: facts.gpu.clone() })
     }
 
-    /// The draw's two stages in one vertex form (`slot`: an indirect draw's start-instance slot). The specs of the images and buffers a
-    /// shader of the frame wrote the descriptors of are the stored pair's: of the pairs of these two programs and this form, the one
-    /// whose specs of every other resource are the draw's (`seam::GfxVariant`). A draw with a buffer a shader wrote the V# of takes
-    /// a pair in the dyn_buffers form (`Spec::addresses`: the stages read their buffers by device address), any other draw one in
-    /// the plain form. None: `desc_gpu_variant_missing`; two that differ in what they give those resources:
-    /// `desc_gpu_variant_ambiguous`. A pair that differs in anything else is no pair of the key.
-    /// `forms`: the vertex forms the stored pair may be in (the plain draw's stage is also the indirect one's: a pair of the
-    /// base-instance form gives the same specs).
-    fn stages(&mut self, regs: &Regs, mem: &StageMem<'_>, vs_addr: u64, ps_addr: u64, slot: Option<u8>, forms: &[Option<u8>]) -> Result<(NativeStage, Option<NativeStage>), Refuse> {
+    /// The draw's two stages (`slot`: a draw whose vertex object names a start-instance slot).
+    fn stages(&mut self, regs: &Regs, mem: &StageMem<'_>, vs_addr: u64, ps_addr: u64, slot: Option<u8>) -> Result<(NativeStage, Option<NativeStage>), Refuse> {
         let vs = self.stage_pre(StageKind::Vertex, regs, mem, vs_addr, slot.map(u16::from))?;
         let ps = if ps_addr != 0 { Some(self.stage_pre(StageKind::Fragment, regs, mem, ps_addr, None)?) } else { None };
-        let wild = |p: &Pre, kind: Kind| -> Vec<usize> { p.facts.gpu.iter().filter(|g| g.kind == kind).map(|g| g.res).collect() };
-        let (vwi, pwi) = (wild(&vs, Kind::Image), ps.as_ref().map(|p| wild(p, Kind::Image)).unwrap_or_default());
-        let (vwb, pwb) = (wild(&vs, Kind::Buffer), ps.as_ref().map(|p| wild(p, Kind::Buffer)).unwrap_or_default());
-        let addressed = !vwb.is_empty() || !pwb.is_empty();
-        let (mut vgpu, mut pgpu): (Vec<(usize, ResSpec)>, Vec<(usize, ResSpec)>) = (Vec::new(), Vec::new());
-        if !vwi.is_empty() || !pwi.is_empty() || addressed {
-            let store = mem.shaders.ok_or(failed(super::resolve::refusal::VARIANT_MISSING))?;
-            let (vw, pw): (Vec<usize>, Vec<usize>) = ([&vwi[..], &vwb[..]].concat(), [&pwi[..], &pwb[..]].concat());
-            let same = |spec: &[ResSpec], cand: &[ResSpec], wild: &[usize]| cand.len() == spec.len() && (0..spec.len()).all(|i| wild.contains(&i) || cand[i] == spec[i]);
-            // A resource the device resolves has the kind of spec its plan resource has in the stored pair.
-            let kinds = |cand: &[ResSpec], images: &[usize], buffers: &[usize]| images.iter().all(|&i| matches!(cand[i], ResSpec::Image { .. })) && buffers.iter().all(|&i| matches!(cand[i], ResSpec::Buffer { .. }));
-            let mut found: Vec<(Vec<(usize, ResSpec)>, Vec<(usize, ResSpec)>)> = Vec::new();
-            let cands: Vec<_> = forms.iter().flat_map(|&f| store.graphics_variants(vs.code.hash, ps.as_ref().map(|p| p.code.hash), f)).filter(|v| v.addresses == addressed).collect();
-            for v in cands {
-                let ok_v = same(&vs.spec.resources, &v.vertex, &vw) && kinds(&v.vertex, &vwi, &vwb);
-                let ok_p = match (&ps, &v.pixel) {
-                    (Some(p), Some(c)) => same(&p.spec.resources, c, &pw) && kinds(c, &pwi, &pwb),
-                    (None, None) => true,
-                    _ => false,
-                };
-                if ok_v && ok_p {
-                    let a = (vw.iter().map(|&i| (i, v.vertex[i])).collect(), pw.iter().map(|&i| (i, v.pixel.as_ref().map(|c| c[i]).unwrap_or(ResSpec::Sampler))).collect());
-                    if !found.contains(&a) {
-                        found.push(a);
-                    }
-                }
-            }
-            match found.len() {
-                0 => {
-                    // The store builder's row: this pair, in this form (`resolve::want_rows`).
-                    super::resolve::note_gfx_want(vs.code.hash, ps.as_ref().map(|p| p.code.hash), slot, addressed);
-                    return Err(failed(super::resolve::refusal::VARIANT_MISSING));
-                }
-                1 => (vgpu, pgpu) = found.remove(0),
-                _ => return Err(failed(super::resolve::refusal::VARIANT_AMBIGUOUS)),
-            }
-        }
-        let vs = self.stage_post(vs, &vgpu, addressed)?;
+        let vs = self.stage_post(vs)?;
         let ps = match ps {
-            Some(p) => Some(self.stage_post(p, &pgpu, addressed)?),
+            Some(p) => Some(self.stage_post(p)?),
             None => None,
         };
         Ok((vs, ps))
@@ -1412,7 +1464,7 @@ impl NativeStages {
     /// the start instance.
     fn indirect_vertex(&mut self, regs: &Regs, mem: &StageMem<'_>, addr: u64, slot: u8) -> Result<NativeStage, Refuse> {
         let ps_addr = program_addr(sh(regs, PS_PGM_LO), sh(regs, PS_PGM_HI));
-        self.stages(regs, mem, addr, ps_addr, Some(slot), &[Some(slot)]).map(|(vs, _)| vs)
+        self.stages(regs, mem, addr, ps_addr, Some(slot)).map(|(vs, _)| vs)
     }
 
     /// Prepares the draw's stages (`Stages::prepare`), with the cause of a refusal in `last_error`.
@@ -1429,28 +1481,12 @@ impl NativeStages {
             this.last_addr = r.addr;
             r.name
         };
-        let forms: &[Option<u8>] = match instance {
-            Instance::Slot(slot) => &[None, Some(slot)],
-            Instance::NoSlot | Instance::Unread => &[None],
+        // The one form (`ONE_FORM`): a vertex stage whose object names a start-instance slot is always the base-instance form.
+        let one_slot = match instance {
+            Instance::Slot(slot) if one_form() => Some(slot),
+            _ => None,
         };
-        let (vs, ps) = match self.stages(regs, mem, vs_addr, ps_addr, None, forms) {
-            Ok(stages) => stages,
-            // The store has no translation for the resources a shader of the frame wrote the descriptors of: what the draw writes
-            // still decides whether it needs one (`StagePair::deferred`).
-            Err(r) if r.detail == super::resolve::refusal::VARIANT_MISSING || r.detail == super::resolve::refusal::VARIANT_AMBIGUOUS => {
-                let marks = self.device.marks;
-                let vs_pre = self.stage_pre(StageKind::Vertex, regs, mem, vs_addr, None).map_err(|r| fail(self, r))?;
-                let ps_pre = if ps_addr != 0 { Some(self.stage_pre(StageKind::Fragment, regs, mem, ps_addr, None).map_err(|r| fail(self, r))?) } else { None };
-                self.last_error = Some(r.detail);
-                let pair = StagePair {
-                    vertex: StageIo::of_plan(vs_pre.code.hash, &vs_pre.planned.plan, marks),
-                    pixel: ps_pre.as_ref().map(|p| StageIo::of_plan(p.code.hash, &p.planned.plan, marks)),
-                    instance, header: vs_header.map(|h| h.0), key: None, key_indirect: None, key_rt: None, key_rt_indirect: None, deferred: Some(r.detail),
-                };
-                return Ok((pair, None, None));
-            }
-            Err(r) => return Err(fail(self, r)),
-        };
+        let (vs, ps) = self.stages(regs, mem, vs_addr, ps_addr, one_slot).map_err(|r| fail(self, r))?;
         self.book.note_code(vs_addr, vs.code.hash)?;
         if let Some(p) = &ps {
             self.book.note_code(ps_addr, p.code.hash)?;
@@ -1459,9 +1495,10 @@ impl NativeStages {
         let mut key_rt_indirect = None;
         let (key, key_indirect) = if self.shared_keys {
             let ps_view = ps.as_ref().map(|p| p as &dyn StageView);
-            let plain = self.book.shared_key(push_fits, regs, &vs, ps_view, vs_header, ps_header, None, false);
+            let plain = self.book.shared_key(push_fits, regs, &vs, ps_view, vs_header, ps_header, one_slot, false);
             // An indirect draw asks for the base-instance form of the vertex stage (the slot its header names).
             let indirect = match instance {
+                Instance::Slot(_) if one_slot.is_some() => Some(plain.clone()),
                 Instance::Slot(slot) => Some(match self.indirect_vertex(regs, mem, vs_addr, slot) {
                     Ok(based) => self.book.shared_key(push_fits, regs, &based, ps_view, vs_header, ps_header, Some(slot), false),
                     Err(r) => {

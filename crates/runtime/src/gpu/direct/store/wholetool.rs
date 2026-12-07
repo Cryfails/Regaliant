@@ -686,6 +686,10 @@ fn run_build(game: &Path, root: &Path, device: DeviceFacts) -> Result<(), String
         }
         plans.push(plan);
     }
+    // A probe of the build, never a store: every n-th listed pair (`DS_WHOLE_SAMPLE`), for a compile check before the whole build.
+    if let Some(n) = std::env::var("DS_WHOLE_SAMPLE").ok().and_then(|v| v.parse::<usize>().ok()).filter(|&n| n > 1) {
+        plans = plans.into_iter().enumerate().filter(|(i, _)| i % n == 0).map(|(_, plan)| plan).collect();
+    }
     println!("A7 WHOLE_PLAN cap={cap} pairs_listed={} refused_pairs=[{}]", plans.len(),
         refused_pairs.iter().map(|(k, n)| format!("{k}={n}")).collect::<Vec<_>>().join(","));
     let start = Instant::now();

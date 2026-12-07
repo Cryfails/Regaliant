@@ -3112,8 +3112,9 @@ impl NativeImages {
                 let (image, format, image_aspect) = (e.image, e.format, e.aspect);
                 let ty = match s.dim {
                     Dim::D2 => vk::ImageViewType::TYPE_2D,
-                    Dim::Cube => vk::ImageViewType::CUBE,
-                    Dim::CubeArray => vk::ImageViewType::CUBE_ARRAY,
+                    // The one form of a sampled cube is a cube array (`stagedecode::one_form`): a single cube is its layer 0.
+                    Dim::Cube if !super::stagedecode::one_form() => vk::ImageViewType::CUBE,
+                    Dim::Cube | Dim::CubeArray => vk::ImageViewType::CUBE_ARRAY,
                     _ => vk::ImageViewType::TYPE_2D_ARRAY,
                 };
                 let key = ViewKey {
@@ -3175,8 +3176,11 @@ impl NativeImages {
         let ty = match s.dim {
             Dim::D2 if !write => vk::ImageViewType::TYPE_2D,
             Dim::D2 | Dim::D2Array => if write && s.dim == Dim::D2 { vk::ImageViewType::TYPE_2D } else { vk::ImageViewType::TYPE_2D_ARRAY },
-            Dim::Cube if !write => vk::ImageViewType::CUBE,
-            Dim::CubeArray if !write => vk::ImageViewType::CUBE_ARRAY,
+            // The one form of a sampled cube is a cube array (`stagedecode::one_form`): a single cube is its layer 0 (Vulkan,
+            // textures.adoc: the layer is `clamp(RNE(a), 0, layerCount - 1)`; spirvenv.adoc: Dim Cube with Arrayed 1 reads a
+            // CUBE_ARRAY view).
+            Dim::Cube if !write && !super::stagedecode::one_form() => vk::ImageViewType::CUBE,
+            Dim::Cube | Dim::CubeArray if !write => vk::ImageViewType::CUBE_ARRAY,
             Dim::Cube | Dim::CubeArray => vk::ImageViewType::TYPE_2D_ARRAY,
             // A volume is viewed as a volume, sampled or stored.
             Dim::D3 => vk::ImageViewType::TYPE_3D,

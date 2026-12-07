@@ -454,6 +454,10 @@ fn io(code_hash: u64, bindings: Vec<tr::Binding>, resources: Vec<Resolved>) -> S
         compare_pairs: Vec::new(),
         unbounded_store: None,
         class_agnostic: std::sync::Arc::from([]),
+        clip_info: None,
+        mrt_split: 0,
+        mrt_at: [0; 8],
+        mrt_count: 0,
     }
 }
 

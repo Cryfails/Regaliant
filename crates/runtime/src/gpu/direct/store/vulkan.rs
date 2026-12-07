@@ -381,7 +381,7 @@ fn verify_original(stage: &super::StageRecord, rebuilt_hash: u64) -> Result<bool
 fn pixel_facts(stage: &super::StageRecord, t: &shaders::Translated, saved: bool) -> Result<PsFacts, String> {
     let mrt_mask = u8::try_from(t.out.mrt_mask).map_err(|_| "mrt_export_class_unknown")?;
     for (slot, mrt) in t.spec.mrt.iter().enumerate() {
-        if mrt_mask & (1 << slot) != 0 && MrtClass::of_slot(*mrt, saved).is_none() {
+        if mrt_mask & (1 << slot) != 0 && !(mrt.class == rdna::translate::MRT_SPLIT && rdna::translate::mrt_untyped(mrt.export_format)) && MrtClass::of_slot(*mrt, saved).is_none() {
             return Err(format!("mrt_export_class_unknown slot={slot} format={}", mrt.export_format));
         }
     }

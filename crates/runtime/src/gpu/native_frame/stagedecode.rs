@@ -710,6 +710,7 @@ pub(crate) fn common_spec_of(device: &DeviceFacts, stage: StageKind) -> Spec {
         gpu_res: 0,
         pt_linear: false,
         outlier: None,
+        clip_planes: false,
     }
 }
 
@@ -774,6 +775,79 @@ fn uniform_mrt(mrt: &[MrtSpec; 8], select: &targets::ColorSelect) -> Result<[Mrt
 /// The run-time buffer form of the replay's keys (the whole-game store's): a stage whose typed buffers the draw's
 /// descriptors name by format is also keyed with each of them read at run time (`FORMAT_RT`), the form the whole set holds.
 static WHOLE_RT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The one form of every program (shader store lane `nv`, no variants): a stage is translated in the form that does not
+/// depend on what a draw binds, so one translation serves every draw of the program.
+///
+/// * a vertex stage takes its start instance from `gl_BaseInstance` whenever its object names a slot, and the draw passes it as
+///   the first instance (`draw::first_instance_of`);
+/// * a vertex stage writes the two Z clip planes as clip distances, the draw says which clip (`drawstate::clip_plane_bits`);
+/// * a pixel stage writes an untyped colour slot (export format 1, 2, 3, 9) as float, sint and uint at three Locations and the
+///   draw maps each attachment to the Location of its target's class (`rdna::translate::MRT_SPLIT`); a typed slot has the class
+///   its export format names;
+/// * a sampled image of cube dimension is a cube array (a single cube reads layer 0), a compared image is a depth-comparison
+///   (Dref) sample and an unfiltered one has the class its T# names (`NumClass::Any`).
+///
+/// Off, the stages are as they were (stores made before it hold those forms). On when the process starts with `DS_ONE_FORM=1`
+/// (the replay, the store input capture and the store tools) or when a tool sets it (`set_one_form`: the whole-game dry run).
+/// 0 not read yet, 1 off, 2 on.
+static ONE_FORM: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+pub fn set_one_form(on: bool) {
+    ONE_FORM.store(if on { 2 } else { 1 }, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub(crate) fn one_form() -> bool {
+    match ONE_FORM.load(std::sync::atomic::Ordering::Relaxed) {
+        0 => {
+            let on = std::env::var("DS_ONE_FORM").ok().as_deref() == Some("1");
+            set_one_form(on);
+            on
+        }
+        v => v == 2,
+    }
+}
+
+/// The render target class of an exported colour slot in the one form: the 32-bit export formats (1, 2, 3, 9) name no type and
+/// are split (`MRT_SPLIT`); a typed one has its own (`store_id::MrtClass::of_slot`: 7 uint, 8 sint, the others float).
+pub(crate) fn one_form_mrt_class(export_format: u8) -> u8 {
+    if translate::mrt_untyped(export_format) {
+        translate::MRT_SPLIT
+    } else {
+        match export_format {
+            7 => 2,
+            8 => 1,
+            _ => 0,
+        }
+    }
+}
+
+/// A stage's image resources in the one form (see `ONE_FORM`): an unfiltered image the class its T# names, a cube a cube array, a
+/// compared image a depth-comparison one, and the other images as they are. An image whose T# TYPE is not the dimension the code
+/// names is `image_type_not_dim` (the MIMG DIM, `translate::dims_of_mimg`). `compared`: the images comparisons sample (a bit each).
+pub(crate) fn one_form_images(resources: &mut [ResSpec], facts: &[(usize, translate::MimgFacts)], compared: u64) -> Result<(), &'static str> {
+    for (i, f) in facts {
+        let Some(ResSpec::Image { dim, class, .. }) = resources.get_mut(*i) else { continue };
+        if f.dims.is_empty() {
+            continue;
+        }
+        if !f.dims.iter().any(|&d| translate::dims_of_mimg(d).contains(dim)) {
+            return Err("image_type_not_dim");
+        }
+        if f.class_agnostic() {
+            *class = NumClass::Any;
+        }
+    }
+    for (i, r) in resources.iter_mut().enumerate() {
+        if let ResSpec::Image { dim, depth, .. } = r {
+            if *dim == ImageDim::Cube {
+                *dim = ImageDim::CubeArray;
+            }
+            *depth = i < 64 && compared & (1 << i) != 0;
+        }
+    }
+    Ok(())
+}
 
 pub fn set_whole_rt(on: bool) {
     WHOLE_RT.store(on, std::sync::atomic::Ordering::Relaxed);
@@ -985,8 +1059,18 @@ impl NativeStages {
         spec.resources = facts.spec_resources.clone();
         let resources = facts.resources.clone();
         Self::depth_views(mem, &planned, &resources, &mut spec);
+        if one_form() {
+            match kind {
+                StageKind::Vertex => spec.clip_planes = true,
+                _ => spec.mrt.iter_mut().for_each(|m| m.class = one_form_mrt_class(m.export_format)),
+            }
+            one_form_images(&mut spec.resources, &planned.images, planned.compared).map_err(failed)?;
+        }
         let tr = self.translation(&code, plan, spec)?;
-        let sgpr_data = facts.sgpr.clone()?;
+        let mut sgpr_data = facts.sgpr.clone()?;
+        if tr.spec.clip_planes {
+            sgpr_data.resize(translate::clip_data_dwords(plan, true) as usize, 0);
+        }
         Ok(NativeStage { code, tr, resources, reads: facts.reads.clone(), sgpr_data })
     }
 
@@ -1287,7 +1371,12 @@ impl NativeStages {
             this.last_addr = r.addr;
             r.name
         };
-        let vs = self.stage(StageKind::Vertex, regs, mem, vs_addr, None).map_err(|r| fail(self, r))?;
+        // The one form (`ONE_FORM`): a vertex stage whose object names a start-instance slot is always the base-instance form.
+        let one_slot = match instance {
+            Instance::Slot(slot) if one_form() => Some(slot),
+            _ => None,
+        };
+        let vs = self.stage(StageKind::Vertex, regs, mem, vs_addr, one_slot.map(u16::from)).map_err(|r| fail(self, r))?;
         let ps = if ps_addr != 0 { Some(self.stage(StageKind::Fragment, regs, mem, ps_addr, None).map_err(|r| fail(self, r))?) } else { None };
         self.book.note_code(vs_addr, vs.code.hash)?;
         if let Some(p) = &ps {
@@ -1297,9 +1386,10 @@ impl NativeStages {
         let mut key_rt_indirect = None;
         let (key, key_indirect) = if self.shared_keys {
             let ps_view = ps.as_ref().map(|p| p as &dyn StageView);
-            let plain = self.book.shared_key(push_fits, regs, &vs, ps_view, vs_header, ps_header, None, false);
+            let plain = self.book.shared_key(push_fits, regs, &vs, ps_view, vs_header, ps_header, one_slot, false);
             // An indirect draw asks for the base-instance form of the vertex stage (the slot its header names).
             let indirect = match instance {
+                Instance::Slot(_) if one_slot.is_some() => Some(plain.clone()),
                 Instance::Slot(slot) => Some(match self.indirect_vertex(regs, mem, vs_addr, slot) {
                     Ok(based) => self.book.shared_key(push_fits, regs, &based, ps_view, vs_header, ps_header, Some(slot), false),
                     Err(r) => {

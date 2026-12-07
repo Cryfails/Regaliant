@@ -405,7 +405,9 @@ pub(super) fn canonical_program(mut program: Program) -> Result<Program, String>
         let original = spec.mrt;
         spec.mrt = std::array::from_fn(|slot| {
             let export_format = ((inputs.export_formats >> (4 * slot)) & 0xf) as u8;
-            let class = MrtClass::of_slot(MrtSpec { export_format, class: original[slot].class }, saved).map_or(0, MrtClass::spec_value);
+            // A split slot (`MRT_SPLIT`, the one form) has no class: it writes all three.
+            let split = original[slot].class == rdna::translate::MRT_SPLIT && rdna::translate::mrt_untyped(export_format);
+            let class = if split { rdna::translate::MRT_SPLIT } else { MrtClass::of_slot(MrtSpec { export_format, class: original[slot].class }, saved).map_or(0, MrtClass::spec_value) };
             MrtSpec { export_format, class }
         });
         stage.spec = spec.to_words();

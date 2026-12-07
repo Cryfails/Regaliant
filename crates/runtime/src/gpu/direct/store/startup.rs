@@ -899,6 +899,8 @@ fn stage_record<'a>(
     if let Some((spec, (_, facts))) = ps_spec.as_ref().zip(modules.fs) {
         for (slot, class) in mrt_classes.iter_mut().enumerate() {
             if facts.mrt_mask & (1 << slot) == 0 { continue; }
+            // A split slot (`MRT_SPLIT`) writes all three classes: no class to check the target against.
+            if spec.mrt[slot].class == rdna::translate::MRT_SPLIT && rdna::translate::mrt_untyped(spec.mrt[slot].export_format) { continue; }
             let Some(emitted) = MrtClass::of_slot(spec.mrt[slot], program.classes_explicit()) else {
                 *missing += 1;
                 return Ok(Err(Poison::MrtExportClassUnknown));

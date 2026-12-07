@@ -1656,6 +1656,9 @@ fn check_program(program: &GraphicsProgram, stage: GfxStage, items: &[Item]) -> 
             Item::Formatted { .. } => true,
             Item::Image { res, .. } => named(res, BindKind::Image),
             Item::Sampler { res, .. } => named(res, BindKind::Sampler),
+            // A bindless program's comparing sampler is an element of the table's sampler array, as a plain sampler is: the
+            // stored row names the array (the stage's own binding number is the push-set form's).
+            Item::CompareSampler { res, .. } if program.bindless => program.bindless_slots.iter().any(|(s, r, _)| *s == stage && *r as usize == res),
             Item::CompareSampler { binding, res } => program.compare_samplers.contains(&(stage, res as u32, binding)),
             #[cfg(feature = "loop-watchdog")]
             Item::Watchdog { binding } => program.watchdogs.contains(&(stage, binding)),

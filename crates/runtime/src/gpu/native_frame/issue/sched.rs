@@ -243,6 +243,15 @@ pub struct World {
     pub arena: GpuArena,
 }
 
+/// What the image store may hold only until a submit has completed before the walk settles (`World::settle_over_budget`): 1 GiB.
+pub const HELD_BUDGET: u64 = 1 << 30;
+
+/// `DS_HELD_BUDGET_MIB=<n>` (a test: a small budget makes the walk settle often, a huge one never): the budget in MiB.
+fn held_budget() -> u64 {
+    static B: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *B.get_or_init(|| std::env::var("DS_HELD_BUDGET_MIB").ok().and_then(|v| v.trim().parse::<u64>().ok()).map_or(HELD_BUDGET, |m| m << 20))
+}
+
 impl World {
     pub fn new(arena: GpuArena, rec: VkRecorder, c: Consumers) -> World {
         World { images: c.images, shaders: c.shaders, draw: c.draw, dispatch: c.dispatch, rec, holes: HoleBook::default(), draws: Tally::default(), dispatches: Tally::default(), unrun: Unrun::default(), tainted_at: Vec::new(), refused_at: Vec::new(), pending: None, arena }
@@ -267,6 +276,22 @@ impl World {
             }
         }
         result
+    }
+
+    /// Between two commands: when the image store holds more than [`HELD_BUDGET`] only until a submit has completed (host staging
+    /// of image uploads, plane copy buffers, images taken out of the store), submits what is recorded, waits for it and lets the store
+    /// free them. A frame is one command buffer and its uploads are all in it, so without this a frame holds every upload and every
+    /// replaced image until its end. Cost: one load per command; a submit and a wait each time the budget is passed (about every
+    /// GiB of uploaded texels). The walk's recorder already submits mid-frame for a read back; its bindings are re-made after one
+    /// (`Recorder::recording`).
+    pub fn settle_over_budget(&mut self) {
+        if self.images.held_bytes() <= held_budget() {
+            return;
+        }
+        self.close_draw();
+        if self.rec.settle().is_ok() {
+            self.images.settled(&mut self.rec);
+        }
     }
 
     /// Ends an open rendering instance (before anything the walk records itself).
@@ -552,6 +577,7 @@ impl CommandHook for Hook {
         }
         let mut w = self.sh.world();
         w.flush_pending();
+        w.settle_over_budget();
         w.unrun.cmd = at.cmd();
         w.images.set_command(at.cmd());
         let v = w.with_ctx(|cx, draw, _| draw.draw(&at, c, cx));
@@ -578,6 +604,7 @@ impl DispatchSink for DispatchAdapter {
         self.sh.baton.progress();
         let mut w = self.sh.world();
         w.flush_pending();
+        w.settle_over_budget();
         w.unrun.cmd = at.cmd();
         w.images.set_command(at.cmd());
         let v = w.with_ctx(|cx, draw, dispatch| {

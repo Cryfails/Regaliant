@@ -278,6 +278,7 @@ fn replay(a: &ReplayArgs) -> Result<(), String> {
         return Err("tune write_marks is not a switch".into());
     }
     crate::gpu::vk::init().map_err(|e| format!("Vulkan: {e}"))?;
+    super::memstat::start_trace();
     let host = Arc::new(FileHost::new(save.clone(), frames[0])?);
     // The native store of the saved frame, if its folders exist (else every draw is `store_miss`, named).
     // (The census and the store input map the frame themselves and need it untouched: they run without draws.)
@@ -352,6 +353,7 @@ fn replay(a: &ReplayArgs) -> Result<(), String> {
         std::fs::write(&txt, format!("{}{}\n", run.text, native.summary)).map_err(|e| format!("{}: {e}", txt.display()))?;
         let holes_txt = a.out.join(format!("holes-{i}.txt"));
         std::fs::write(&holes_txt, &native.holes_txt).map_err(|e| format!("{}: {e}", holes_txt.display()))?;
+        println!("frame {i}: memory at the frame's end: {}; {}", super::memstat::process_line(), super::memstat::report());
         let cost = super::resolve::take_stats();
         println!("frame {i}: resolver cost per frame: {} commands with GPU-written words, {} jobs, {} dispatches, {} barriers, {} bytes sent", cost.commands, cost.jobs, cost.dispatches, cost.barriers, cost.bytes);
         if a.census {

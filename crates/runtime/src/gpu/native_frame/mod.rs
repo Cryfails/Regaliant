@@ -36,6 +36,7 @@ pub mod fillproof;
 mod guest;
 pub mod images;
 pub mod issue;
+pub mod memstat;
 pub mod metaclear;
 pub mod mipproof;
 pub(crate) mod offscreen;

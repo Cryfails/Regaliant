@@ -5875,6 +5875,14 @@ mod tests {
                 assert_eq!(bindless_binding_shape(storage).map(|s| s.1), Some(2));
             }
         }
+        // The last array kind is the texel buffers (`BINDLESS_DIM_TEXEL`): a sampled and a storage array per class.
+        for class in [NumClass::Float, NumClass::Sint, NumClass::Uint] {
+            let (sampled, storage) = (bindless_sampled_binding(BINDLESS_DIM_TEXEL, class), bindless_storage_binding(BINDLESS_DIM_TEXEL, class));
+            assert!(seen.insert(sampled) && seen.insert(storage), "texel buffers {class:?}");
+            assert_eq!(bindless_binding_shape(sampled).map(|s| s.1), Some(1));
+            assert_eq!(bindless_binding_shape(storage).map(|s| s.1), Some(2));
+        }
+        assert_eq!(BINDLESS_DIM_TEXEL + 1, BINDLESS_DIMS);
         assert_eq!(seen.len() as u32, BINDLESS_BINDINGS);
         assert_eq!(seen.iter().copied().collect::<Vec<_>>(), (0..BINDLESS_BINDINGS).collect::<Vec<_>>());
         assert_eq!(bindless_binding_shape(BINDLESS_BINDINGS), None);

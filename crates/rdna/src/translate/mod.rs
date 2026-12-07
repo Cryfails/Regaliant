@@ -151,6 +151,17 @@ pub enum NumClass {
 /// a buffer's stride and is not read for an image).
 pub const IMAGE_CLASS_INFO: u32 = 1;
 
+/// Dword 1 of a formatted buffer resource's bind block (`Spec::bindless`): bits 0 to 3 the class code of a texel buffer the code gave
+/// no class (`NumClass::Any`: 0 float, 1 sint, 2 uint), bits `FMT_SWIZZLE_SHIFT` and up the V#'s DST_SEL xor [`FMT_IDENTITY_SEL`] (RDNA 2
+/// ISA, Table 37: 0 the constant 0, 1 the constant 1, 4 to 7 the components R, G, B, A), which the load applies when it is not 0.
+pub const FMT_SWIZZLE_SHIFT: u32 = 4;
+/// The 12 bits of the swizzle word, and where the elements a texel view starts before the V#'s range begin (bits `FMT_LEAD_SHIFT` and
+/// up: the alignment Vulkan wants of a view's offset, `fmtbuf::view_lead`; the load adds them to its texel index).
+pub const FMT_SWIZZLE_MASK: u32 = 0xFFF;
+pub const FMT_LEAD_SHIFT: u32 = 16;
+/// The DST_SEL that selects R, G, B, A (4, 5, 6, 7 in 3-bit fields).
+pub const FMT_IDENTITY_SEL: u32 = 0xFAC;
+
 impl NumClass {
     /// The class the draw writes for a bound T#: 0 float, 1 sint, 2 uint.
     pub fn code(self) -> u32 {
@@ -1638,6 +1649,8 @@ pub(crate) struct T<'a> {
     /// input variable and vector type.
     pub fmt_plan: Option<fmtplan::FormatPlan>,
     pub attr_vars: HashMap<u32, (Word, Word)>,
+    /// A vertex attribute of `NumClass::Any`: its sint and uint inputs (`attr_vars` holds the float one).
+    pub attr_alts: HashMap<u32, [(Word, Word); 2]>,
     /// `FORMAT_NATIVE`: the texel buffer array each texel resource reads or writes through (`bind`: its index dword).
     pub texel: HashMap<usize, ImageRes>,
     /// A texel buffer resource of `NumClass::Any` (the code does not say one class): its sint and uint variables (`texel` holds
@@ -3461,6 +3474,7 @@ pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
         fmt_table: None,
         fmt_plan: None,
         attr_vars: HashMap::default(),
+        attr_alts: HashMap::default(),
         texel: HashMap::default(),
         texel_alts: HashMap::default(),
         rt_word3: None,
@@ -3876,14 +3890,27 @@ pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
         // Each vertex attribute is an input of the class the code uses its value as (Vulkan: the variable's numeric type must
         // match the attribute format's).
         for a in &fp.attrs {
-            let ty = match a.class {
-                NumClass::Float => tr.t.v4f,
+            let ty_of = |class: NumClass, tr: &T| match class {
+                NumClass::Float | NumClass::Any => tr.t.v4f,
                 NumClass::Sint => tr.t.v4i,
                 NumClass::Uint => tr.t.v4u,
-                NumClass::Any => return Err("an attribute with no class".into()),
             };
-            let v = tr.input(ty, None, Some(a.location));
-            tr.attr_vars.insert(a.pc, (v, ty));
+            if a.class == NumClass::Any && tr.spec.bindless {
+                // A class the code does not say: one input of each class on three Locations (`AttrFetch::span`), the one the load reads
+                // chosen by the class word of the resource's bind block.
+                let mut vars = Vec::with_capacity(3);
+                for (k, class) in [NumClass::Float, NumClass::Sint, NumClass::Uint].into_iter().enumerate() {
+                    let ty = ty_of(class, &tr);
+                    vars.push((tr.input(ty, None, Some(a.location + k as u32)), ty));
+                }
+                tr.attr_vars.insert(a.pc, vars[0]);
+                tr.attr_alts.insert(a.pc, [vars[1], vars[2]]);
+            } else {
+                // (A program with no bind block has no word to choose by: the float input, and the draw names an integer V#.)
+                let ty = ty_of(a.class, &tr);
+                let v = tr.input(ty, None, Some(a.location));
+                tr.attr_vars.insert(a.pc, (v, ty));
+            }
         }
         // Each texel buffer resource is an element of the bindless table's array of its class (sampled, or storage when the
         // program stores through it).

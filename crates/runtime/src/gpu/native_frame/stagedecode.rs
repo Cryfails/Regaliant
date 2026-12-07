@@ -132,7 +132,7 @@ fn closed_prefix(insts: &[rdna::Inst]) -> bool {
 /// * A buffer the program reads or writes by format is converted by the card's own units (`FORMAT_NATIVE`): a vertex input
 ///   attribute or a texel buffer view, by what the code does with it (`translate::fmtplan`); the draw gives the unit the V#'s
 ///   format. A formatted access through a V# a shader wrote has no CPU words to give the unit: `desc_gpu_formatted_buffer_written`.
-///   A program whose formatted accesses no unit takes is the named refusal `fmtplan` gives (`vertex_attr_class_unknown`, ...).
+///   A program whose formatted accesses no unit takes is the named refusal `fmtplan` gives (`buffer_format_d16_unsupported`, ...).
 /// * An image whose T# a shader of the frame wrote has the dimension its MIMG instructions name (RDNA 2 ISA, MIMG DIM) and the
 ///   class its use gives (`one_form_images`: unfiltered `NumClass::Any`, a filtered sample or a comparison float). A dimension
 ///   that is not one, or a table whose class no T# the CPU read gives, is a named refusal.
@@ -1407,7 +1407,7 @@ impl NativeStages {
             // A refusal of the formatted-buffer plan keeps its own name (`rdna::translate::fmtplan::refusal`); any other translator
             // error is `translate_failed`, its text noted once for each.
             use translate::fmtplan::refusal as fr;
-            if let Some(name) = [fr::LDS_TFE, fr::D16, fr::ATTR_CLASS_UNKNOWN, fr::TEXEL_OFFSET_NOT_ELEMENT].into_iter().find(|n| *n == e) {
+            if let Some(name) = [fr::LDS_TFE, fr::D16, fr::TEXEL_OFFSET_NOT_ELEMENT].into_iter().find(|n| *n == e) {
                 return failed(name);
             }
             static SEEN: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());

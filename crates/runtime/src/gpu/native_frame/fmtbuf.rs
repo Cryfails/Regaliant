@@ -8,10 +8,15 @@
 //!
 //! * a format with no Vulkan format of the same bit layout (the blocks, the sRGB ones, the packed ones whose component order
 //!   Vulkan has no format for, 3-component 8 and 16 bit data) is `buffer_format_unsupported`;
-//! * a swizzle Vulkan cannot express (a buffer view and a vertex attribute have none) is `buffer_swizzle_unsupported`: the
-//!   identity, a component the format lacks selected as its default (0, 0, 0, 1: Vulkan's defaults for the missing components
-//!   of a texel or an attribute, the same ones a buffer format load gives), and for a four 8-bit component format the swizzle
-//!   B, G, R, A, which is the `B8G8R8A8` format;
+//! * a swizzle (a buffer view and a vertex attribute have none in Vulkan) is applied by the translated load from a word the draw or
+//!   dispatch writes in the resource's bind block, read at run time (`Mapped::swizzle`; `rdna::translate::FMT_SWIZZLE_SHIFT`): the
+//!   card's unit converts the format, the load only selects among the components the unit gave (RDNA 2 ISA, Table 37, DST_SEL: 0
+//!   the constant 0, 1 the constant 1, 4 to 7 the components R, G, B, A). Three swizzles need no word: the identity, a component
+//!   the format lacks selected as its default (0, 0, 0, 1: Vulkan's defaults for the missing components of a texel or an
+//!   attribute, the same ones a buffer format load gives), and for a four 8-bit component format the swizzle B, G, R, A, which is
+//!   the `B8G8R8A8` format. A value of 2 or 3 selects nothing the ISA table defines and a store applies no swizzle the ISA
+//!   defines: those stay `buffer_swizzle_unsupported`. An instruction that names its own format (MTBUF) has the identity DST_SEL
+//!   (RDNA 2 ISA, Table 31: "TBUFFER_LOAD_FORMAT_*  instruction  identity"), whatever the V# says;
 //! * a V# with `ADD_TID_ENABLE` or `SWIZZLE_ENABLE` (AMD's swizzled buffer layout) is `buffer_swizzled_addressing`.
 //!
 //! The device's own limits (`maxTexelBufferElements`, the texel buffer offset alignment, `maxVertexInputAttributeOffset`,
@@ -38,6 +43,8 @@ pub mod refusal {
     pub const VERTEX_FETCH_MISALIGNED: &str = "vertex_fetch_misaligned";
     pub const VERTEX_INPUT_OVER_LIMIT: &str = "vertex_input_over_limit";
     pub const VERTEX_FIRST_INSTANCE: &str = "vertex_first_instance";
+    /// A vertex fetch whose id plus the user word starts before the V#'s range or the buffer holding it.
+    pub const VERTEX_BASE_NEGATIVE: &str = "vertex_base_negative";
     pub const VERTEX_INPUT_UNAVAILABLE: &str = "vertex_input_unavailable";
     pub const TEXEL_UNAVAILABLE: &str = "texel_buffer_unavailable";
     /// A V# range shorter than one element of its format: a view of it has no texel.
@@ -56,6 +63,11 @@ pub struct Mapped {
     pub comps: u8,
     /// The alignment Vulkan wants of an attribute's address: the component size, the whole element for a packed format.
     pub align: u32,
+    /// The DST_SEL the unit's value still needs, as a word the load applies at run time: the V#'s DST_SEL xor the identity
+    /// (`IDENTITY`), 0 when the unit's own components already are what the V# selects (a plain format, or the BGRA twin).
+    pub swizzle: u16,
+    /// The unit's format is the BGRA twin of the V#'s (the swizzle B, G, R, A is the format, not a word).
+    pub twin: bool,
 }
 
 /// `DST_SEL` value of the data component `i` (0 R, 1 G, 2 B, 3 A): RDNA 2 ISA, Table 37.
@@ -169,6 +181,7 @@ pub fn map(format: u16, dst_sel: u16) -> Result<Mapped, &'static str> {
 }
 
 /// `map` for a program that takes the first `used` components of the V#'s value (1 to 4): the swizzle of the others is not seen.
+/// `Mapped::swizzle` is the word the load applies when the unit's components are not the ones the V# selects.
 pub fn map_used(format: u16, dst_sel: u16, used: u8) -> Result<Mapped, &'static str> {
     let f = format::gfx10(format).filter(|f| !f.block && f.components() > 0).ok_or(refusal::FORMAT_UNSUPPORTED)?;
     if f.num == Num::Srgb {
@@ -180,20 +193,16 @@ pub fn map_used(format: u16, dst_sel: u16, used: u8) -> Result<Mapped, &'static 
     if (0..4u32).any(|i| matches!((dst_sel >> (3 * i)) & 7, 2 | 3)) {
         return Err(refusal::SWIZZLE_UNSUPPORTED);
     }
+    let mut swizzle = 0;
+    let mut twin = false;
     if !identity_like(dst_sel, comps, used) {
         match (dst_sel & 0xFFF == BGRA, bgra(vkf)) {
-            (true, Some(b)) => vkf = b,
-            _ => {
-                // (Named once for each format and swizzle: what the unit has no form for.)
-                static SEEN: std::sync::Mutex<Vec<(u16, u16)>> = std::sync::Mutex::new(Vec::new());
-                if let Ok(mut seen) = SEEN.lock() {
-                    if !seen.contains(&(format, dst_sel)) {
-                        seen.push((format, dst_sel));
-                        crate::info!("buffer_swizzle_unsupported: format {format:#x} ({} components) DST_SEL {dst_sel:#05x}", comps);
-                    }
-                }
-                return Err(refusal::SWIZZLE_UNSUPPORTED);
+            (true, Some(b)) => {
+                vkf = b;
+                twin = true;
             }
+            // The unit has no form for it: the load selects the components itself.
+            _ => swizzle = (dst_sel ^ IDENTITY) & 0xFFF,
         }
     }
     let class = match f.num {
@@ -204,7 +213,21 @@ pub fn map_used(format: u16, dst_sel: u16, used: u8) -> Result<Mapped, &'static 
     let bytes = f.bytes();
     let packed = f.bits.iter().filter(|&&b| b != 0).any(|&b| b != 8 && b != 16 && b != 32);
     let align = if packed { bytes } else { u32::from(f.bits[0]) / 8 };
-    Ok(Mapped { format: vkf, class, bytes, comps, align })
+    Ok(Mapped { format: vkf, class, bytes, comps, align, swizzle, twin })
+}
+
+impl Mapped {
+    /// For a load: a component that selects the constant 1 is 1 even where the access is out of range ("Reads that go out-of-range
+    /// return zero (except for components with V#.dst_sel = SEL_1 that return 1)": RDNA 2 ISA, Table 35, note 1), which only the load's
+    /// swizzle word applies; so a DST_SEL with a SEL_1 among the `used` components is a word when the unit's own components would
+    /// make it none (a format's default component). A store applies no swizzle: it keeps `swizzle` as `map_used` gave it.
+    pub fn for_load(mut self, dst_sel: u16, used: u8) -> Mapped {
+        let selects_one = (0..u32::from(used)).any(|i| (dst_sel >> (3 * i)) & 7 == 1);
+        if self.swizzle == 0 && selects_one && dst_sel & 0xFFF != IDENTITY && !self.twin {
+            self.swizzle = (dst_sel ^ IDENTITY) & 0xFFF;
+        }
+        self
+    }
 }
 
 /// A V# in AMD's swizzled layout (`ADD_TID_ENABLE`, word 3 bit 23; `SWIZZLE_ENABLE`, word 1 bit 31; RDNA 2 ISA, Table 37, "Swizzle
@@ -271,43 +294,54 @@ pub fn view_alignment(l: &Limits, storage: bool, element: u32) -> u64 {
     if single { a.min(u64::from(element).max(1)) } else { a }
 }
 
+/// How far back from a V#'s range a texel buffer view must start so that its offset is a multiple of the device's alignment (Vulkan,
+/// `VkBufferViewCreateInfo` offset, `minTexelBufferOffsetAlignment`): the smallest whole number of elements `k * bytes` with
+/// `offset - k * bytes` a multiple of the alignment, within the device buffer (`k * bytes <= offset`); the shader adds `k` to its
+/// texel index (`FMT_LEAD_SHIFT` of the bind word), so the element it reads is the one at the V#'s own address. 0 for an offset already
+/// aligned. `None`: no whole number of elements reaches an aligned offset inside the buffer.
+pub fn view_lead(l: &Limits, storage: bool, element: u32, offset: u64) -> Option<u64> {
+    let a = view_alignment(l, storage, element);
+    if offset % a == 0 {
+        return Some(0);
+    }
+    let bytes = u64::from(element).max(1);
+    // (`a` is a power of two, so the residues of `k * bytes` repeat within `a` steps.)
+    (1..=a).find(|k| k * bytes <= offset && (offset - k * bytes) % a == 0)
+}
+
 /// The checks of one texel buffer binding: a V# range (`range` bytes at `offset` in its buffer) used by accesses at `offsets`
-/// (their constant byte offsets) with the V#'s `stride`, in a format of `m`. Checked in this order, each its own name.
-pub fn texel_binding(l: &Limits, storage: bool, m: &Mapped, stride: u32, offset: u64, range: u64, offsets: &[u32], stored_comps: Option<u8>) -> Result<(), &'static str> {
+/// (their constant byte offsets) with the V#'s `stride`, in a format of `m`. Checked in this order, each its own name. Returns the
+/// elements the view starts before the V#'s range (`view_lead`).
+pub fn texel_binding(l: &Limits, storage: bool, m: &Mapped, stride: u32, offset: u64, range: u64, offsets: &[u32], stored_comps: Option<u8>) -> Result<u64, &'static str> {
     // A stride of 0 adds no index term to the address (RDNA 2 ISA, Table 37, swizzle enable: "else linear (stride * index +
     // offset)") and counts NUM_RECORDS in bytes ("In units of stride if (stride >= 1), else in bytes"): the access is of the element at
-    // the constant offset, whatever the index. Any other stride that is not the element's is not a texel buffer.
-    if stride != m.bytes && stride != 0 {
+    // the constant offset, whatever the index. A stride that is a whole number of elements is an index scale (the record `stride`
+    // bytes apart is the element `stride / bytes` elements on: the records' own bytes, so each starts on an element boundary of
+    // the view); any other stride puts records between the view's elements and is not a texel buffer.
+    if stride != 0 && stride % m.bytes != 0 {
         return Err(refusal::TEXEL_STRIDE_NOT_ELEMENT);
     }
+    // (A constant offset reaches an element: a whole number of elements from the record's start.)
     if offsets.iter().any(|o| o % m.bytes != 0) {
         return Err(refusal::TEXEL_OFFSET_NOT_ELEMENT);
     }
-    if offset % view_alignment(l, storage, m.bytes) != 0 {
-        return Err(refusal::TEXEL_OFFSET_ALIGNMENT);
-    }
-    if range / u64::from(m.bytes) > u64::from(l.max_texel_elements) {
+    let lead = view_lead(l, storage, m.bytes, offset).ok_or(refusal::TEXEL_OFFSET_ALIGNMENT)?;
+    if (range + lead * u64::from(m.bytes)) / u64::from(m.bytes) > u64::from(l.max_texel_elements) {
         return Err(refusal::TEXEL_RANGE_OVER_LIMIT);
     }
     // The ISA gives a store with fewer data components than the format has no meaning for the rest: not guessed.
     if stored_comps.is_some_and(|c| c < m.comps) {
         return Err(refusal::TEXEL_STORE_PARTIAL);
     }
-    Ok(())
+    Ok(lead)
 }
 
-/// The checks of a V# whose MTBUF loads take raw dwords and a standard unpack (`fmtplan::Form::Unpacked`): its layout is the linear one,
-/// and its DST_SEL swizzle is the identity for the components each load takes (the shader applies none; a buffer format load's
-/// components the format lacks keep their defaults). Cost: a few comparisons per draw and resource.
-pub fn unpacked_ok(v: &crate::gpu::desc::Vsharp, mine: &[&rdna::translate::fmtplan::UnpackFetch]) -> Result<(), &'static str> {
+/// The checks of a V# whose MTBUF loads take raw dwords and a standard unpack (`fmtplan::Form::Unpacked`): its layout is the linear one.
+/// Its DST_SEL is not read: an MTBUF load's DST_SEL is the identity (RDNA 2 ISA, Table 31, "TBUFFER_LOAD_FORMAT_*  instruction
+/// identity"), and a component its format lacks keeps the default a buffer format load gives. Cost: a few comparisons per draw and resource.
+pub fn unpacked_ok(v: &crate::gpu::desc::Vsharp, _mine: &[&rdna::translate::fmtplan::UnpackFetch]) -> Result<(), &'static str> {
     if swizzled(v) {
         return Err(refusal::SWIZZLED_ADDRESSING);
-    }
-    for u in mine {
-        let comps = u.unpack.comps().min(4) as u8;
-        if (0..4u32).any(|i| matches!((v.dst_sel >> (3 * i)) & 7, 2 | 3)) || !identity_like(v.dst_sel, comps, u.comps) {
-            return Err(refusal::SWIZZLE_UNSUPPORTED);
-        }
     }
     Ok(())
 }
@@ -327,7 +361,18 @@ pub fn texel_view(
     }
     let own = mine.iter().find_map(|t| t.own_format);
     let used = mine.iter().map(|t| t.comps).max().unwrap_or(4);
-    let m = map_used(own.unwrap_or(u16::from(v.format)), v.dst_sel, used)?;
+    // An MTBUF access has the identity DST_SEL (Table 31); one view cannot serve it and an access that takes the V#'s.
+    let all_own = mine.iter().all(|t| t.own_format.is_some());
+    if own.is_some() && !all_own && (v.dst_sel & 0xFFF) != IDENTITY {
+        return Err(refusal::SWIZZLE_UNSUPPORTED);
+    }
+    let m = map_used(own.unwrap_or(u16::from(v.format)), if all_own { IDENTITY } else { v.dst_sel }, used)?;
+    let m = if all_own || mine.iter().any(|t| t.store) { m } else { m.for_load(v.dst_sel, used) };
+    // A store applies the swizzle of no instruction the ISA defines (DST_SEL is the resource's for the store-format instructions, with
+    // no text on what it does to the data written).
+    if m.swizzle != 0 && mine.iter().any(|t| t.store) {
+        return Err(refusal::SWIZZLE_UNSUPPORTED);
+    }
     // (`NumClass::Any`: the code says no one class, the V#'s own format's is the view's.)
     if class != NumClass::Any && m.class != class {
         return Err(refusal::TEXEL_CLASS_MISMATCH);
@@ -338,28 +383,64 @@ pub fn texel_view(
     }
     let offsets: Vec<u32> = mine.iter().map(|t| t.offset).collect();
     let stored = mine.iter().filter(|t| t.store).map(|t| t.comps).min();
-    texel_binding(l, storage, &m, stride, offset, len, &offsets, stored)?;
-    let range = len / u64::from(m.bytes) * u64::from(m.bytes);
+    let lead = texel_binding(l, storage, &m, stride, offset, len, &offsets, stored)?;
+    let bytes = u64::from(m.bytes);
+    let range = len / bytes * bytes;
     if range == 0 {
         return Err(refusal::TEXEL_RANGE_EMPTY);
     }
-    // What the shader's bind block says of the resource: the element's size as its stride and an index scale of 0 for a V# of stride 0.
-    let info = if stride == 0 { TexelInfo { stride: m.bytes, index_scale: 0 } } else { TexelInfo { stride, index_scale: 1 } };
-    Ok((m.format, range, m.class, info))
+    // The view starts `lead` elements before the V#'s range when the V#'s offset is not one a view may have (`view_lead`).
+    let back = lead * bytes;
+    // What the shader's bind block says of the resource: the element's size, the count of valid elements (the V#'s records, each
+    // `index_scale` elements long; NUM_RECORDS in bytes for stride 0, RDNA 2 ISA Table 33), the index scale (0 for a V# of stride 0:
+    // no index term in the address) and the elements before the range.
+    let (index_scale, count) = if stride == 0 { (0, len / bytes) } else { (stride / m.bytes, len / u64::from(stride) * u64::from(stride / m.bytes)) };
+    let info = TexelInfo { stride: m.bytes, index_scale, count: count.min(u64::from(u32::MAX)) as u32, swizzle: m.swizzle, lead: lead as u32, back };
+    Ok((m.format, range + back, m.class, info))
 }
 
 /// The stride and index scale words of a texel buffer resource's info block (`texel_access` reads them).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TexelInfo {
+    /// The element's size in bytes.
     pub stride: u32,
+    /// Elements from one index to the next (the V#'s stride over the element, 0 for a V# of stride 0).
     pub index_scale: u32,
+    /// The elements the V#'s range holds that an access can reach (`texel_view`).
+    pub count: u32,
+    /// The swizzle word the loads of the resource apply (`Mapped::swizzle`), written in the bind block (`bind_word`).
+    pub swizzle: u16,
+    /// The elements the view starts before the V#'s range (`view_lead`), added to the texel index by the shader (bind word,
+    /// `rdna::translate::FMT_LEAD_SHIFT`), and the same in bytes: the view's offset is the range's minus these.
+    pub lead: u32,
+    pub back: u64,
+}
+
+/// Dword 1 of a formatted buffer resource's bind block: the number class of a view the code gave no class (bits 0 to 3, the class
+/// code `texel_access` switches on), the swizzle word the load applies (`rdna::translate::FMT_SWIZZLE_SHIFT`, 12 bits) and the
+/// elements the view starts before the range (`FMT_LEAD_SHIFT` and up). 0 is class float, no swizzle, no lead.
+pub fn bind_word(class_word: Option<u32>, swizzle: u16, lead: u32) -> u32 {
+    class_word.unwrap_or(0) | u32::from(swizzle) << rdna::translate::FMT_SWIZZLE_SHIFT | lead << rdna::translate::FMT_LEAD_SHIFT
+}
+
+/// The swizzle word of a vertex stage's V# whose accesses are the attributes `mine` (`fmtplan::AttrFetch`), the number of
+/// components the accesses that take the V#'s DST_SEL take at most (an MTBUF access has the identity), and the class word the
+/// resource's bind block needs when an access is of `NumClass::Any` (the V#'s own format's class, which input the load reads).
+/// `v` is the V#.
+pub fn attribute_swizzle(v: &crate::gpu::desc::Vsharp, mine: &[&rdna::translate::fmtplan::AttrFetch]) -> Result<(u16, u8, Option<u32>), &'static str> {
+    let used = mine.iter().filter(|a| a.own_format.is_none()).map(|a| a.comps).max();
+    let Some(used) = used else { return Ok((0, 4, None)) };
+    let m = map_used(u16::from(v.format), v.dst_sel, used)?;
+    let any = mine.iter().any(|a| a.class == NumClass::Any);
+    Ok((m.swizzle, used, any.then(|| m.class.code())))
 }
 
 /// The checks of one vertex attribute: its class against the V#'s format, its constant offset against the device's limit, the
 /// binding's stride, and the address alignment Vulkan wants of the attribute (`address`: the guest range's device offset in its
 /// buffer plus the attribute offset).
 pub fn attribute(l: &Limits, m: &Mapped, class: NumClass, stride: u32, attr_offset: u32, address: u64) -> Result<(), &'static str> {
-    if m.class != class {
+    // (`NumClass::Any`: the code says none; the shader has an input of each class and reads the V#'s own.)
+    if class != NumClass::Any && m.class != class {
         return Err(refusal::VERTEX_ATTR_CLASS_MISMATCH);
     }
     if attr_offset > l.max_attr_offset {
@@ -473,29 +554,35 @@ mod tests {
     }
 
     #[test]
-    fn swizzles_vulkan_can_express_map_and_the_others_are_refused() {
-        // 8_8_8_8_UNORM (56): the identity and B, G, R, A.
+    fn swizzles_vulkan_can_express_map_and_the_rest_are_a_word_the_load_applies() {
+        // 8_8_8_8_UNORM (56): the identity and B, G, R, A are formats; no word.
         assert_eq!(map(56, IDENTITY).unwrap().format, vk::Format::R8G8B8A8_UNORM);
-        assert_eq!(map(56, BGRA).unwrap().format, vk::Format::B8G8R8A8_UNORM);
+        let b = map(56, BGRA).unwrap();
+        assert_eq!((b.format, b.swizzle), (vk::Format::B8G8R8A8_UNORM, 0));
         assert_eq!(map(60, BGRA).unwrap().format, vk::Format::B8G8R8A8_UINT);
-        // Other swizzles of it, and the BGRA swizzle of another format.
-        assert_eq!(map(56, 5 | 4 << 3 | 6 << 6 | 7 << 9), Err(refusal::SWIZZLE_UNSUPPORTED));
-        assert_eq!(map(56, 4 | 5 << 3 | 6 << 6 | 1 << 9), Err(refusal::SWIZZLE_UNSUPPORTED));
-        assert_eq!(map(64, BGRA), Err(refusal::SWIZZLE_UNSUPPORTED));
-        // A component the format lacks: itself or its default, not another.
+        // Other swizzles of it, and the BGRA swizzle of another format: the unit's own format, the load selects (the word is DST_SEL xor
+        // the identity, so that the identity is 0).
+        let m = map(56, 5 | 4 << 3 | 6 << 6 | 7 << 9).unwrap();
+        assert_eq!((m.format, m.swizzle), (vk::Format::R8G8B8A8_UNORM, (5 | 4 << 3 | 6 << 6 | 7 << 9) ^ IDENTITY));
+        assert_eq!(map(56, 4 | 5 << 3 | 6 << 6 | 1 << 9).unwrap().swizzle, (4 | 5 << 3 | 6 << 6 | 1 << 9) ^ IDENTITY);
+        let m = map(64, BGRA).unwrap();
+        assert_eq!((m.format, m.swizzle), (vk::Format::R32G32_SFLOAT, BGRA ^ IDENTITY));
+        // A component the format lacks: itself or its default is no word; another is one.
         let rg = |z: u16, w: u16| 4 | 5 << 3 | z << 6 | w << 9;
-        assert!(map(62, rg(6, 7)).is_ok());
-        assert!(map(62, rg(0, 1)).is_ok());
-        assert!(map(62, rg(0, 7)).is_ok());
-        assert_eq!(map(62, rg(1, 1)), Err(refusal::SWIZZLE_UNSUPPORTED));
-        assert_eq!(map(62, rg(0, 0)), Err(refusal::SWIZZLE_UNSUPPORTED));
-        assert_eq!(map(62, rg(4, 7)), Err(refusal::SWIZZLE_UNSUPPORTED));
-        // The reserved selects 2 and 3.
+        for (z, w, word) in [(6, 7, false), (0, 1, false), (0, 7, false), (1, 1, true), (0, 0, true), (4, 7, true)] {
+            assert_eq!(map(62, rg(z, w)).unwrap().swizzle != 0, word, "{z} {w}");
+        }
+        // The reserved selects 2 and 3 select nothing the ISA defines.
         assert_eq!(map(62, rg(2, 7)), Err(refusal::SWIZZLE_UNSUPPORTED));
         assert_eq!(map(62, rg(6, 3)), Err(refusal::SWIZZLE_UNSUPPORTED));
         // A one-component format with the identity (the rest default) and with X in every channel.
-        assert!(map(22, IDENTITY).is_ok());
-        assert_eq!(map(22, 4 | 4 << 3 | 4 << 6 | 4 << 9), Err(refusal::SWIZZLE_UNSUPPORTED));
+        assert_eq!(map(22, IDENTITY).unwrap().swizzle, 0);
+        assert_ne!(map(22, 4 | 4 << 3 | 4 << 6 | 4 << 9).unwrap().swizzle, 0);
+        // A load that selects the constant 1 where the format's default is 1 still says it (an access out of range reads 1 there: Table 35).
+        let plain = map(74, 4 | 5 << 3 | 6 << 6 | 1 << 9).unwrap();
+        assert_eq!(plain.swizzle, 0);
+        assert_ne!(plain.for_load(4 | 5 << 3 | 6 << 6 | 1 << 9, 4).swizzle, 0);
+        assert_eq!(plain.for_load(4 | 5 << 3 | 6 << 6 | 1 << 9, 3).swizzle, 0);
     }
 
     #[test]
@@ -518,45 +605,46 @@ mod tests {
         let l = Limits { max_texel_elements: 1000, uniform_align: 16, uniform_single: false, storage_align: 16, storage_single: true, ..Limits::GUARANTEED };
         let m = map(64, IDENTITY).unwrap();
         assert_eq!(m.bytes, 8);
-        assert_eq!(texel_binding(&l, false, &m, 8, 64, 800, &[0, 8, 16], None), Ok(()));
-        assert_eq!(texel_binding(&l, false, &m, 16, 64, 800, &[0], None), Err(refusal::TEXEL_STRIDE_NOT_ELEMENT));
+        assert_eq!(texel_binding(&l, false, &m, 8, 64, 800, &[0, 8, 16], None), Ok(0));
+        assert_eq!(texel_binding(&l, false, &m, 12, 64, 800, &[0], None), Err(refusal::TEXEL_STRIDE_NOT_ELEMENT));
+        // A stride of whole elements is an index scale (interleaved records).
+        assert_eq!(texel_binding(&l, false, &m, 16, 64, 800, &[0, 8], None), Ok(0));
+        assert_eq!(texel_binding(&l, false, &m, 16, 64, 800, &[12], None), Err(refusal::TEXEL_OFFSET_NOT_ELEMENT));
         // Stride 0: the constant-offset element, whatever the index; a stride that is neither 0 nor the element's is refused.
-        assert_eq!(texel_binding(&l, false, &m, 0, 64, 800, &[0], None), Ok(()));
+        assert_eq!(texel_binding(&l, false, &m, 0, 64, 800, &[0], None), Ok(0));
         assert_eq!(texel_binding(&l, false, &m, 12, 64, 800, &[0], None), Err(refusal::TEXEL_STRIDE_NOT_ELEMENT));
         assert_eq!(texel_binding(&l, false, &m, 8, 64, 800, &[4], None), Err(refusal::TEXEL_OFFSET_NOT_ELEMENT));
         // 8-byte aligned is not enough for a uniform view with 16-byte alignment; a storage view with the single-texel property needs 8.
-        assert_eq!(texel_binding(&l, false, &m, 8, 72, 800, &[0], None), Err(refusal::TEXEL_OFFSET_ALIGNMENT));
-        assert_eq!(texel_binding(&l, true, &m, 8, 72, 800, &[0], None), Ok(()));
+        // An offset that is not aligned starts the view that many elements before the range (the shader adds them).
+        assert_eq!(texel_binding(&l, false, &m, 8, 72, 800, &[0], None), Ok(1));
+        assert_eq!(texel_binding(&l, false, &m, 8, 8, 800, &[0], None), Ok(1));
+        // (Not before the buffer's start: an offset of 4, with 8-byte elements, has no element start that is aligned.)
+        assert_eq!(texel_binding(&l, false, &m, 8, 4, 800, &[0], None), Err(refusal::TEXEL_OFFSET_ALIGNMENT));
+        assert_eq!(texel_binding(&l, true, &m, 8, 72, 800, &[0], None), Ok(0));
         assert_eq!(texel_binding(&l, true, &m, 8, 68, 800, &[0], None), Err(refusal::TEXEL_OFFSET_ALIGNMENT));
+        assert_eq!(view_lead(&l, false, 12, 20), None);
+        assert_eq!(view_lead(&l, false, 12, 100), Some(3));
         // The element count: 1000 fits, 1001 does not.
-        assert_eq!(texel_binding(&l, false, &m, 8, 0, 8000, &[0], None), Ok(()));
+        assert_eq!(texel_binding(&l, false, &m, 8, 0, 8000, &[0], None), Ok(0));
         assert_eq!(texel_binding(&l, false, &m, 8, 0, 8008, &[0], None), Err(refusal::TEXEL_RANGE_OVER_LIMIT));
         // A store of fewer components than the format has.
         let m4 = map(77, IDENTITY).unwrap();
         assert_eq!(texel_binding(&l, true, &m4, 16, 0, 160, &[0], Some(2)), Err(refusal::TEXEL_STORE_PARTIAL));
-        assert_eq!(texel_binding(&l, true, &m4, 16, 0, 160, &[0], Some(4)), Ok(()));
-        assert_eq!(texel_binding(&l, true, &m, 8, 0, 160, &[0], Some(4)), Ok(()));
+        assert_eq!(texel_binding(&l, true, &m4, 16, 0, 160, &[0], Some(4)), Ok(0));
+        assert_eq!(texel_binding(&l, true, &m, 8, 0, 160, &[0], Some(4)), Ok(0));
     }
 
     #[test]
-    fn an_unpacked_load_needs_the_identity_swizzle_for_the_components_it_takes() {
+    fn an_unpacked_load_ignores_the_v_sharps_dst_sel_and_needs_the_linear_layout() {
         use rdna::translate::fmtplan::{Unpack, UnpackFetch};
         let mut v = crate::gpu::desc::Vsharp::decode(&[0, 0, 0, 0]);
         let rgba = UnpackFetch { pc: 0, res: 0, unpack: Unpack::Unorm8x4, comps: 4 };
         let rg = UnpackFetch { pc: 4, res: 0, unpack: Unpack::Unorm16 { dwords: 1 }, comps: 2 };
-        v.dst_sel = IDENTITY;
-        assert_eq!(unpacked_ok(&v, &[&rgba, &rg]), Ok(()));
-        // B, G, R, A: not expressible without a swizzle in the shader.
-        v.dst_sel = BGRA;
-        assert_eq!(unpacked_ok(&v, &[&rgba]), Err(refusal::SWIZZLE_UNSUPPORTED));
-        // A swap of the components the two-component load does not take does not matter; of ones it takes, it does.
-        v.dst_sel = sel(0) | sel(1) << 3 | sel(3) << 6 | sel(2) << 9;
-        assert_eq!(unpacked_ok(&v, &[&rg]), Ok(()));
-        v.dst_sel = sel(1) | sel(0) << 3 | sel(2) << 6 | sel(3) << 9;
-        assert_eq!(unpacked_ok(&v, &[&rg]), Err(refusal::SWIZZLE_UNSUPPORTED));
-        // The values 2 and 3 name nothing.
-        v.dst_sel = 2 | sel(1) << 3 | sel(2) << 6 | sel(3) << 9;
-        assert_eq!(unpacked_ok(&v, &[&rg]), Err(refusal::SWIZZLE_UNSUPPORTED));
+        // MTBUF's DST_SEL is the identity whatever the V# says (RDNA 2 ISA, Table 31).
+        for dst in [IDENTITY, BGRA, 2 | sel(1) << 3 | sel(2) << 6 | sel(3) << 9] {
+            v.dst_sel = dst;
+            assert_eq!(unpacked_ok(&v, &[&rgba, &rg]), Ok(()));
+        }
         // AMD's swizzled layout.
         v.dst_sel = IDENTITY;
         v.add_tid = true;
@@ -569,6 +657,7 @@ mod tests {
         let m = map(74, IDENTITY).unwrap();
         assert_eq!((m.bytes, m.align), (12, 4));
         assert_eq!(attribute(&l, &m, NumClass::Float, 12, 0, 16), Ok(()));
+        assert_eq!(attribute(&l, &m, NumClass::Any, 12, 0, 16), Ok(()));
         assert_eq!(attribute(&l, &m, NumClass::Uint, 12, 0, 16), Err(refusal::VERTEX_ATTR_CLASS_MISMATCH));
         assert_eq!(attribute(&l, &m, NumClass::Sint, 12, 0, 16), Err(refusal::VERTEX_ATTR_CLASS_MISMATCH));
         assert_eq!(attribute(&l, &m, NumClass::Float, 12, 101, 16), Err(refusal::VERTEX_OFFSET_OVER_LIMIT));
@@ -593,14 +682,14 @@ mod tests {
     }
 
     /// A swizzle of components the program does not take is not seen: R32_UINT read as `x` under (R, 0, 0, 0) is the plain format; read
-    /// as `xyzw` it needs the W the swizzle zeroes.
+    /// as `xyzw` it needs the W the swizzle zeroes (a word the load applies).
     #[test]
     fn a_swizzle_of_components_the_program_does_not_take_is_not_seen() {
         let dst = sel(0);
-        assert!(map_used(20, dst, 1).is_ok());
-        assert_eq!(map_used(20, dst, 4), Err(refusal::SWIZZLE_UNSUPPORTED));
+        assert_eq!(map_used(20, dst, 1).unwrap().swizzle, 0);
+        assert_ne!(map_used(20, dst, 4).unwrap().swizzle, 0);
         assert_eq!(map_used(20, dst, 1).unwrap().format, map(20, IDENTITY).unwrap().format);
-        // The component that is taken still has to select itself.
-        assert_eq!(map_used(20, sel(1), 1), Err(refusal::SWIZZLE_UNSUPPORTED));
+        // The component that is taken still has to select itself, or the load applies the word.
+        assert_ne!(map_used(20, sel(1), 1).unwrap().swizzle, 0);
     }
 }

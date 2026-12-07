@@ -924,6 +924,18 @@ pub(crate) fn one_form_recorded_spec(code: &[u32], spec: &mut Spec, vertex: bool
     if vertex {
         spec.clip_planes = true;
     }
+    // The rules `native_specs` gives a draw's stage: a typed buffer takes its format at run time, buffers are read by address.
+    for r in spec.resources.iter_mut() {
+        if let ResSpec::Buffer { format, dst_sel } = r {
+            if *format != 0 && *format != translate::FORMAT_RT && translate::rt_format_entry(u16::from(*format)) == 0 {
+                return Err("buffer_format_no_run_time_form".into());
+            }
+            if *format != 0 {
+                (*format, *dst_sel) = (translate::FORMAT_RT, 0);
+            }
+        }
+    }
+    spec.addresses = addressable(&plan);
     one_form_images(&mut spec.resources, &images, compared).map_err(str::to_string)
 }
 

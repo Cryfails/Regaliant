@@ -1200,6 +1200,22 @@ impl DrawDevice for VkDraw {
 /// seven fields a register file proves. A value Vulkan cannot express, or that no cited source defines, is a named refusal.
 /// Pure: a few dozen bit operations a draw, no allocation (the one string of a format name is made only for a logic op).
 pub(in crate::gpu) fn state_of(regs: &Regs, t: &Targets, facts: &DsFacts, sel: ColorSelect, indexed: bool) -> Result<EmitState, &'static str> {
+    state_of_faces(regs, t, facts, sel, indexed, None)
+}
+
+/// `state_of` for a reader that wants only the draw's scissor and the like (the survey of a skipped draw, a hole's area): a
+/// draw whose two faces have another polygon type each (`polygon_mode_faces_differ`) takes the front face's state.
+pub(in crate::gpu) fn state_of_any(regs: &Regs, t: &Targets, facts: &DsFacts, sel: ColorSelect, indexed: bool) -> Result<EmitState, &'static str> {
+    match state_of_faces(regs, t, facts, sel, indexed, None) {
+        Err(super::drawstate::refusal::POLYGON_FACES) => state_of_faces(regs, t, facts, sel, indexed, Some(super::drawstate::FRONT_FACES_ONLY)),
+        r => r,
+    }
+}
+
+/// `state_of` for one face of a draw whose two faces have different state (`drawstate::faces_differ`): `faces` is the
+/// culling the face's draw has (`drawstate::FRONT_FACES_ONLY` or `BACK_FACES_ONLY`, which replace the draw's two cull bits), so
+/// the cull mode, the depth bias and the polygon mode are the one face's. `None`: the draw's own.
+pub(in crate::gpu) fn state_of_faces(regs: &Regs, t: &Targets, facts: &DsFacts, sel: ColorSelect, indexed: bool, faces: Option<u32>) -> Result<EmitState, &'static str> {
     use super::drawstate as ds;
     use targets::ctx;
     let area = t.area().ok_or(targets::refusal::NO_TARGET)?;
@@ -1223,7 +1239,10 @@ pub(in crate::gpu) fn state_of(regs: &Regs, t: &Targets, facts: &DsFacts, sel: C
         offset: vk::Offset2D { x: s.0, y: s.1 },
         extent: vk::Extent2D { width: (s.2 - s.0).max(0) as u32, height: (s.3 - s.1).max(0) as u32 },
     };
-    let mode = ctx(regs, 0x28814);
+    let mode = match faces {
+        Some(only) => (ctx(regs, 0x28814) & !3) | only,
+        None => ctx(regs, 0x28814),
+    };
     let polygon = ds::polygon_mode(mode, false)?;
     let lines = matches!(topology, vk::PrimitiveTopology::LINE_LIST | vk::PrimitiveTopology::LINE_STRIP) || polygon == vk::PolygonMode::LINE;
     ds::points(topology, polygon)?;
@@ -1453,6 +1472,13 @@ impl StageIo {
 
     fn is_written(&self, res: usize) -> bool {
         self.written.get(res).copied().unwrap_or(false)
+    }
+
+    /// The stage's code writes no memory: no store, atomic or storage-image write to a resource (`written`), none through a
+    /// descriptor a shader of the frame wrote (`gpu_res`), none no descriptor bounds (`unbounded_store`). Such a stage can run
+    /// twice, or in another primitive order, and leave the same (`drawstate::faces_commute`).
+    fn is_inert(&self) -> bool {
+        self.unbounded_store.is_none() && !self.written.iter().any(|w| *w) && !self.gpu_res.iter().any(|g| g.written)
     }
 
     /// Whether the stage's code reads the resource (true when the stage does not say).
@@ -1828,6 +1854,16 @@ struct Place {
     buf: BufRef,
 }
 
+/// What `draw_checked` recorded for a draw.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Recorded {
+    /// Nothing of the draw is inside the scissor.
+    Nothing,
+    Drawn,
+    /// One draw call for each face (`drawstate::faces_differ`).
+    Split,
+}
+
 /// What one draw issues, with its ranges already placed.
 enum Issue {
     /// DRAW_INDEX_AUTO: this many vertices.
@@ -1926,7 +1962,7 @@ fn index_state_ok(regs: &Regs, width: u64) -> Result<(), &'static str> {
 fn area_of(regs: &Regs, tgt: &Targets, facts: &DsFacts, sel: ColorSelect, indexed: bool) -> Option<Area> {
     let mut a = tgt.first_base().zip(tgt.area()).map(|(surface, (w, h))| Area { surface, x: 0, y: 0, w, h })?;
     // The scissor of the draw is the area it would have touched.
-    if let Ok(s) = state_of(regs, tgt, facts, sel, indexed) {
+    if let Ok(s) = state_of_any(regs, tgt, facts, sel, indexed) {
         (a.x, a.y, a.w, a.h) = (s.scissor.offset.x.max(0) as u32, s.scissor.offset.y.max(0) as u32, s.scissor.extent.width, s.scissor.extent.height);
     }
     Some(a)
@@ -2758,7 +2794,7 @@ impl DrawLane {
         let (tgt, facts) = targets::decode(regs, sel)?;
         match self.draw_checked(at, c, cx, pair, &program, &tgt, &facts, sel, &issue) {
             Err(e) => Err(Skip { area: area_of(regs, &tgt, &facts, sel, indexed), ..Skip::of(e) }),
-            Ok(false) => {
+            Ok(Recorded::Nothing) => {
                 // Nothing is drawn, but the vertex stage runs whatever the scissor says: its stores are not recorded.
                 let mut unknown = None;
                 note_stage_writes(&pair.vertex, cx, &mut unknown);
@@ -2767,13 +2803,14 @@ impl DrawLane {
                 }
                 Ok(Drawn::default())
             }
-            Ok(true) => {
+            Ok(recorded) => {
                 // The clip volume Vulkan holds only approximately (`drawstate::clip_volume`): drawn, with the named hole.
                 if pair.vertex.clip_info.is_none() && super::drawstate::clip_approximated(targets::ctx(regs, 0x28810)) {
                     notes.push(super::drawstate::refusal::CLIP_PLANES_DIFFER);
                 }
-                // The depth bias of the two faces, when Vulkan's one state is the front face's (`drawstate::depth_bias`).
-                if super::drawstate::depth_bias(regs, targets::ctx(regs, 0x28814), false, tgt.depth.map(|d| d.format)).is_ok_and(|b| b.2) {
+                // The depth bias of the two faces, when Vulkan's one state is the front face's (`drawstate::depth_bias`): not a hole
+                // when the draw was made once for each face (`Recorded::Split`).
+                if recorded != Recorded::Split && super::drawstate::depth_bias(regs, targets::ctx(regs, 0x28814), false, tgt.depth.map(|d| d.format)).is_ok_and(|b| b.2) {
                     notes.push(super::drawstate::refusal::DEPTH_BIAS_FACES);
                 }
                 Ok(Drawn { area: if notes.is_empty() { None } else { area_of(regs, &tgt, &facts, sel, indexed) }, notes })
@@ -2781,22 +2818,37 @@ impl DrawLane {
         }
     }
 
-    /// Records the draw. Ok(true): drawn; Ok(false): nothing of it is inside the scissor.
+    /// Records the draw: what was recorded for it (`Recorded::Nothing`: nothing of it is inside the scissor).
     #[allow(clippy::too_many_arguments)]
     #[cfg_attr(not(feature = "loop-watchdog"), allow(unused_variables))]
     fn draw_checked(
         &mut self, at: &At, c: &CommandCtx<'_>, cx: &mut Ctx<'_>, pair: &StagePair, program: &GraphicsProgram, tgt: &Targets, facts: &DsFacts,
         sel: ColorSelect, issue: &Issue,
-    ) -> Result<bool, &'static str> {
+    ) -> Result<Recorded, &'static str> {
         // The recorder's write epoch before this command declares anything: a batch of resolves is joined only if nothing wrote
         // memory since its last command (`resolve::Resolver::joins`).
         let epoch0 = cx.io.rec.write_epoch();
         let regs = c.regs;
         let caps = self.dev.caps();
-        let state = state_of(regs, tgt, facts, sel, issue.indexed())?;
+        // A draw whose two faces have different state (`drawstate::faces_differ`) is two draws of the same command, one for each
+        // face, when no order of their fragments can show (`drawstate::faces_commute`, and stages that write nothing); else the
+        // one draw with the front face's state and its named hole (the polygon types: the refusal).
+        let mode = targets::ctx(regs, 0x28814);
+        let (state, back) = if super::drawstate::faces_differ(regs, mode, tgt.depth.map(|d| d.format)) {
+            let float = tgt.depth.is_some_and(|d| matches!(d.format, vk::Format::D32_SFLOAT | vk::Format::D32_SFLOAT_S8_UINT));
+            let front = state_of_faces(regs, tgt, facts, sel, issue.indexed(), Some(super::drawstate::FRONT_FACES_ONLY))?;
+            let back = state_of_faces(regs, tgt, facts, sel, issue.indexed(), Some(super::drawstate::BACK_FACES_ONLY))?;
+            if [Some(&pair.vertex), pair.pixel.as_ref()].into_iter().flatten().all(|io| io.is_inert()) && super::drawstate::faces_commute(&front, float) {
+                (front, Some(back))
+            } else {
+                (state_of(regs, tgt, facts, sel, issue.indexed())?, None)
+            }
+        } else {
+            (state_of(regs, tgt, facts, sel, issue.indexed())?, None)
+        };
         if state.scissor.extent.width == 0 || state.scissor.extent.height == 0 {
             // Nothing of the draw is inside the scissor: it draws no pixel.
-            return Ok(false);
+            return Ok(Recorded::Nothing);
         }
         // The class of each exported slot against the bound target's (a store record made from a saved frame knows it).
         let bound: [Option<vk::Format>; 8] = std::array::from_fn(|i| tgt.colors[i].map(|c| c.format));
@@ -2809,7 +2861,11 @@ impl DrawLane {
             }
             _ => None,
         };
-        state.validate(caps, GraphicsShaders { vertex: program.vertex, geometry: vk::ShaderEXT::null(), fragment: program.pixel.unwrap_or_default() })?;
+        let shaders = GraphicsShaders { vertex: program.vertex, geometry: vk::ShaderEXT::null(), fragment: program.pixel.unwrap_or_default() };
+        state.validate(caps, shaders)?;
+        if let Some(back) = &back {
+            back.validate(caps, shaders)?;
+        }
         if program.pixel.is_some() != pair.pixel.is_some() {
             return Err(refusal::STORE_BINDINGS_DIFFER);
         }
@@ -3320,6 +3376,7 @@ impl DrawLane {
         let had_state = old.is_some();
         self.dev.set_state(cb, old, &state);
         self.last = Some((cb, state));
+        let split = back.is_some();
         self.dev.bind_shaders(cb, program.vertex, program.pixel);
         // The vertex input: the vertex stage's attribute loads (`vtxin`), set when it or its buffers differ from what the command
         // buffer holds (a command buffer's first draw has the empty input `set_state` gave it).
@@ -3385,23 +3442,15 @@ impl DrawLane {
             }
         }
         let first = first_instance_of(issue, pair);
-        match issue {
-            Issue::Auto(vertices) if first != 0 => self.dev.draw_first(cb, *vertices, c.num_instances, first),
-            Issue::Indexed { count, .. } if first != 0 => self.dev.draw_indexed_first(cb, *count, c.num_instances, first),
-            Issue::Auto(vertices) => self.dev.draw(cb, *vertices, c.num_instances),
-            Issue::Indexed { count, .. } => self.dev.draw_indexed(cb, *count, c.num_instances),
-            // Vulkan: vkCmdDraw(Indexed)Indirect(Count) from the engine's ring (the args job's copy), the records `record` bytes apart;
-            // with a count word, the job wrote min(word, count) there and `count` is the most the draw may run.
-            Issue::Indirect { indexed, count, count_word, .. } => {
-                let (buffer, offset, _) = indirect_at.expect("the args job was made above");
-                let record = record_bytes(*indexed) as u32;
-                match (indexed, count_word) {
-                    (true, None) => self.dev.draw_indexed_indirect(cb, buffer, offset + 16, *count, record),
-                    (false, None) => self.dev.draw_indirect(cb, buffer, offset + 16, *count, record),
-                    (true, Some(_)) => self.dev.draw_indexed_indirect_count(cb, buffer, offset + 16, buffer, offset, *count, record),
-                    (false, Some(_)) => self.dev.draw_indirect_count(cb, buffer, offset + 16, buffer, offset, *count, record),
-                }
-            }
+        self.record_draw(cb, c, issue, first, indirect_at);
+        // The other face of a draw whose faces have different state (`drawstate::faces_differ`): the same command again with
+        // that face's state (the cull mode, and the bias or polygon mode that differ); the bindings stay as they are. One more
+        // draw call, up to three more state commands, and the vertex stage's work again for the draw.
+        if let Some(back) = back {
+            let (_, front) = self.last.take().expect("the front face's state was just set");
+            self.dev.set_state(cb, Some(&front), &back);
+            self.last = Some((cb, back));
+            self.record_draw(cb, c, issue, first, indirect_at);
         }
         // A store through a descriptor the device decoded: the draw may have written any byte of the arena. The next use of anything
         // waits for it (one global barrier, `Recorder::write_unbounded`), so the instance ends here; the CPU view of the arena is
@@ -3451,7 +3500,29 @@ impl DrawLane {
                 }
             }
         }
-        Ok(true)
+        Ok(if split { Recorded::Split } else { Recorded::Drawn })
+    }
+
+    /// The draw call of a prepared draw (the state, shaders, bindings and index buffer are set).
+    fn record_draw(&mut self, cb: vk::CommandBuffer, c: &CommandCtx<'_>, issue: &Issue, first: u32, indirect_at: Option<(vk::Buffer, u64, u64)>) {
+        match issue {
+            Issue::Auto(vertices) if first != 0 => self.dev.draw_first(cb, *vertices, c.num_instances, first),
+            Issue::Indexed { count, .. } if first != 0 => self.dev.draw_indexed_first(cb, *count, c.num_instances, first),
+            Issue::Auto(vertices) => self.dev.draw(cb, *vertices, c.num_instances),
+            Issue::Indexed { count, .. } => self.dev.draw_indexed(cb, *count, c.num_instances),
+            // Vulkan: vkCmdDraw(Indexed)Indirect(Count) from the engine's ring (the args job's copy), the records `record` bytes apart;
+            // with a count word, the job wrote min(word, count) there and `count` is the most the draw may run.
+            Issue::Indirect { indexed, count, count_word, .. } => {
+                let (buffer, offset, _) = indirect_at.expect("the args job was made above");
+                let record = record_bytes(*indexed) as u32;
+                match (indexed, count_word) {
+                    (true, None) => self.dev.draw_indexed_indirect(cb, buffer, offset + 16, *count, record),
+                    (false, None) => self.dev.draw_indirect(cb, buffer, offset + 16, *count, record),
+                    (true, Some(_)) => self.dev.draw_indexed_indirect_count(cb, buffer, offset + 16, buffer, offset, *count, record),
+                    (false, Some(_)) => self.dev.draw_indirect_count(cb, buffer, offset + 16, buffer, offset, *count, record),
+                }
+            }
+        }
     }
 
     /// A draw that reads the old contents of a target (see `reads`) whose frame-start contents the save does not prove

@@ -66,7 +66,7 @@ const BYTES_PER_RECORD: u64 = 315_000;
 const STOP_BYTES: u64 = 60_000_000_000;
 
 /// The enumerator's version: part of the set id, so a change of the rule makes every record stale.
-const ENUMERATOR_VERSION: u32 = 2;
+const ENUMERATOR_VERSION: u32 = 3;
 
 /// The cap a build uses: `DS_WHOLE_PAIR_CAP` (records one pair may make), else `PAIR_CAP`.
 fn pair_cap() -> u64 {
@@ -198,7 +198,7 @@ pub(super) fn run_dry(game: &Path, existing: Option<&Path>, device: DeviceFacts)
     let mut over = 0u32;
     let mut pair_refused: BTreeMap<&'static str, u32> = BTreeMap::new();
     let mut sizes = Vec::new();
-    for &(v, p) in &set.pairs {
+    for (v, p) in set.all_pairs() {
         let (ve, pe) = (&all[v], &all[p]);
         if let Some(name) = ve.refusal().or_else(|| pe.refusal()) {
             *pair_refused.entry(name).or_default() += 1;
@@ -218,7 +218,7 @@ pub(super) fn run_dry(game: &Path, existing: Option<&Path>, device: DeviceFacts)
         total += n;
     }
     println!("A7 WHOLE_PAIRS pairs={} listed={} records={total} over_pair_cap={over} refused=[{}] per_pair {}",
-        set.pairs.len(), sizes.len(), pair_refused.iter().map(|(k, n)| format!("{k}={n}")).collect::<Vec<_>>().join(","),
+        set.all_pairs().len(), sizes.len(), pair_refused.iter().map(|(k, n)| format!("{k}={n}")).collect::<Vec<_>>().join(","),
         histogram(sizes.iter().copied(), &[1, 2, 4, 16, 64, 256, 1024]));
     let by_cap: Vec<String> = [1u64, 2, 4, 16, 64, 256, 1024, 4096].iter().map(|&cap| {
         let (n, r) = sizes.iter().filter(|&&s| s <= cap).fold((0u64, 0u64), |(n, r), &s| (n + 1, r + s));
@@ -232,7 +232,7 @@ pub(super) fn run_dry(game: &Path, existing: Option<&Path>, device: DeviceFacts)
     let mut seen_ps: BTreeSet<usize> = BTreeSet::new();
     let mut seen_vs: BTreeSet<usize> = BTreeSet::new();
     let mut vs_variants = 0u64;
-    for &(v, p) in &set.pairs {
+    for (v, p) in set.all_pairs() {
         let (ve, pe) = (&all[v], &all[p]);
         if ve.refusal().is_some() || pe.refusal().is_some() { continue; }
         let px = pe.stage.view.pixel().unwrap();
@@ -653,7 +653,7 @@ fn run_build(game: &Path, root: &Path, device: DeviceFacts) -> Result<(), String
     // The pairs and their variants.
     let mut refused_pairs: BTreeMap<&'static str, u32> = BTreeMap::new();
     let mut plans: Vec<PairPlan<'_>> = Vec::new();
-    for &(v, p) in &set.pairs {
+    for (v, p) in set.all_pairs() {
         let (ve, pe) = (&all[v], &all[p]);
         if let Some(name) = ve.refusal().or_else(|| pe.refusal()) {
             *refused_pairs.entry(name).or_default() += 1;

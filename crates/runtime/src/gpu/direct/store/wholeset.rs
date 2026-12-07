@@ -281,6 +281,22 @@ pub(super) struct GameSet {
 }
 
 impl GameSet {
+    /// Every program a draw can join from the files: the pairs the bundles name, and each vertex stage that stands alone in its
+    /// bundle joined with each pixel stage that stands alone in its bundle (the game's programs take their two stages from
+    /// separate bundles; a pair of the two the files do not name together is still one the game can form, and the draw
+    /// side asks the store for it by the stages' code). A pair the translator cannot build is refused by name at the build.
+    pub(super) fn all_pairs(&self) -> Vec<(usize, usize)> {
+        let mut out: Vec<(usize, usize)> = self.pairs.iter().copied().collect();
+        for &v in &self.vertex_only {
+            for &p in &self.pixel_unpaired {
+                if !self.pairs.contains(&(v, p)) {
+                    out.push((v, p));
+                }
+            }
+        }
+        out
+    }
+
     fn add_stage(&mut self, raw: &RawStage) -> Result<usize, &'static str> {
         let stage = Stage::from_raw(raw)?;
         let key = stage.content.get();

@@ -334,7 +334,8 @@ fn global_access_extent(lm: &Lanes, ins: &Inst) -> Option<u32> {
 
 /// Whether the slice operand of a 2D-array image instruction is 0 in every lane that runs it (RDNA 2 ISA, section 8.2.3 Table
 /// 42 and 8.2.4 Table 43: `image_load` takes `x, y, slice` and the samples without an offset, bias, compare or gradient take `x,
-/// y, slice` (`_l`: then the lod) from the address VGPRs, in this order; an integer for a load, a float for a sample). The
+/// y, slice` (`_l`: then the lod) from the address VGPRs, in this order; an integer for a load, a float for a sample; Table 42
+/// gives `load / store / atomics` one address row and `load_mip / store_mip` the same with the level after the slice). The
 /// register's value range over the lanes that run the instruction is exactly 0, which is the integer 0 and the float +0.0.
 /// Another opcode, or 16-bit addresses (A16), is not proven.
 fn mimg_slice_zero(lm: &Lanes, ins: &Inst) -> bool {
@@ -343,7 +344,7 @@ fn mimg_slice_zero(lm: &Lanes, ins: &Inst) -> bool {
 
 /// The address VGPR that holds the slice of a 2D-array image instruction of the forms `mimg_slice_zero` reads, else None.
 pub(crate) fn slice_operand(ins: &Inst) -> Option<u16> {
-    if ins.mimg_dim() != 5 || ins.mimg_a16() || !matches!(ins.name(), Some("image_load" | "image_sample" | "image_sample_l" | "image_sample_lz")) {
+    if ins.mimg_dim() != 5 || ins.mimg_a16() || !matches!(ins.name(), Some("image_load" | "image_load_mip" | "image_store" | "image_store_mip" | "image_sample" | "image_sample_l" | "image_sample_lz")) {
         return None;
     }
     Some(ins.mimg_addr_vgpr(2) as u16)

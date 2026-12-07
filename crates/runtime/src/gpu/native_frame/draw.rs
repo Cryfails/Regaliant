@@ -1718,19 +1718,20 @@ enum UseKey {
 #[allow(clippy::too_many_arguments)]
 fn bind_texture(
     cx: &mut Ctx<'_>, g: &mut Group, grown: &mut u64, facts: &DsFacts, pair: &StagePair, v_items: &[Item], p_items: &[Item],
-    t: [u32; 8], table_uses: ImageUses,
+    t: [u32; 8], array: bool, table_uses: ImageUses,
 ) -> Result<(), &'static str> {
-    if g.textures.iter().any(|(k, _)| *k == t) {
+    if g.textures.iter().any(|(k, _)| *k == (t, array)) {
         return Ok(());
     }
-    // Every operation of both stages on this T# (a T# bound in two stages is made once).
+    // Every operation of both stages on this T# in this form (a T# bound in two stages is made once; one read in both forms, as a
+    // plain 2D image and as the one-layer 2D array, has a view of each: `Group::textures`).
     let mut uses = table_uses;
     for (o, its) in [(Some(&pair.vertex), v_items), (pair.pixel.as_ref(), p_items)] {
         let Some(o) = o else { continue };
         for it in its {
             match *it {
-                Item::Image { res, .. } if o.texture(res).is_ok_and(|w| w == t) => uses = uses.merge(o.image_uses_of(res)),
-                Item::ImageTable { res, .. } if o.table(res).is_ok_and(|e| e.iter().flatten().any(|x| x.raw == t)) => uses = uses.merge(o.image_uses_of(res)),
+                Item::Image { res, .. } if o.texture(res).is_ok_and(|w| w == t) && o.image_uses_of(res).array_form == array => uses = uses.merge(o.image_uses_of(res)),
+                Item::ImageTable { res, .. } if o.table(res).is_ok_and(|e| e.iter().flatten().any(|x| x.raw == t)) && o.image_uses_of(res).array_form == array => uses = uses.merge(o.image_uses_of(res)),
                 _ => {}
             }
         }
@@ -1748,7 +1749,7 @@ fn bind_texture(
     let into_target = g.colors.iter().flatten().any(|a| a.image == s.image) || (g.depth.iter().any(|a| a.image == s.image) && (facts.z_write || facts.s_write || facts.clear_z || facts.clear_s));
     if into_target && cx.unrun.run_all() {
         let c = cx.images.texture_copy(&mut cx.io, &t, uses)?;
-        g.textures.push((t, c));
+        g.textures.push(((t, array), c));
         return Ok(());
     }
     if g.colors.iter().flatten().any(|a| a.image == s.image) {
@@ -1769,7 +1770,7 @@ fn bind_texture(
     if g.storage.iter().any(|(_, w)| w.image == s.image) {
         return Err(refusal::STORAGE_IMAGE_ALIASED);
     }
-    g.textures.push((t, s));
+    g.textures.push(((t, array), s));
     Ok(())
 }
 
@@ -1780,11 +1781,13 @@ struct Group {
     targets: Targets,
     colors: Vec<Option<Surface>>,
     depth: Option<Surface>,
-    textures: Vec<([u32; 8], Surface)>,
+    /// By the T# and whether it is read as the one-layer 2D array of a 2D T# (`ImageUses::array_form`): a draw that reads one T# in both forms
+    /// has a view of each of the one image (the two views are told apart in the bindless table by `bindless::Purpose::array_of`).
+    textures: Vec<(([u32; 8], bool), Surface)>,
     /// The `textures` that are the depth target's own image, read while the depth attachment is read-only.
     depth_read: Vec<[u32; 8]>,
     /// The T#s the pixel stage stores to, resolved for writing.
-    storage: Vec<([u32; 8], Surface)>,
+    storage: Vec<(([u32; 8], bool), Surface)>,
     /// By the S# words, what the stage's instructions do with it, and whether it is the depth-compare variant.
     samplers: Vec<((([u32; 4], crate::gpu::native_pass::rres_sampler::SampleUses), bool), vk::Sampler)>,
     buffers: Vec<((u64, u64), BufRef)>,
@@ -3191,12 +3194,15 @@ impl DrawLane {
                     Item::Image { binding, res } => {
                         let t = io.texture(res)?;
                         put_image_class(io, res, &t, &mut data)?;
-                        let (_, s) = group.textures.iter().find(|(k, _)| *k == t).ok_or(refusal::BINDING_MISMATCH)?;
+                        let array = io.image_uses_of(res).array_form;
+                        let (_, s) = group.textures.iter().find(|(k, _)| *k == (t, array)).ok_or(refusal::BINDING_MISMATCH)?;
                         // A plane of a depth or stencil image is in DEPTH_STENCIL_READ_ONLY_OPTIMAL when read (`barrier.rs`
                         // `layout_of`), as the draw's own read-only depth target is: the descriptor names that layout.
                         let depth_image = s.image_aspect.intersects(vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL);
                         let depth = group.depth_read.contains(&t) || depth_image;
                         let (layout, purpose) = sampled_layout(depth);
+                        // The array form of a T# the draw also reads as a plain image: a key of its own.
+                        let purpose = if array && group.textures.iter().any(|(k, _)| *k == (t, false)) { purpose.array_of() } else { purpose };
                         if program.bindless {
                             data[bind_at + tr::BIND_INFO_DWORDS as usize * res] = bindless_index(program, stage, res, Bound::Sampled(s.view, layout, super::bindless::Key::tsharp(&t, purpose)), Some(super::compute::num_class(Tsharp::decode(&t).format).code()))?;
                         } else {
@@ -3224,9 +3230,11 @@ impl DrawLane {
                     Item::StorageImage { binding, res } => {
                         let t = io.storage_texture(res)?;
                         put_image_class(io, res, &t, &mut data)?;
-                        let (_, s) = group.storage.iter().find(|(k, _)| *k == t).ok_or(refusal::BINDING_MISMATCH)?;
+                        let array = io.image_uses_of(res).array_form;
+                        let (_, s) = group.storage.iter().find(|(k, _)| *k == (t, array)).ok_or(refusal::BINDING_MISMATCH)?;
+                        let purpose = if array && group.storage.iter().any(|(k, _)| *k == (t, false)) { super::bindless::Purpose::StorageArray } else { super::bindless::Purpose::Storage };
                         if program.bindless {
-                            data[bind_at + tr::BIND_INFO_DWORDS as usize * res] = bindless_index(program, stage, res, Bound::Storage(s.view, super::bindless::Key::tsharp(&t, super::bindless::Purpose::Storage)), Some(super::compute::num_class(Tsharp::decode(&t).format).code()))?;
+                            data[bind_at + tr::BIND_INFO_DWORDS as usize * res] = bindless_index(program, stage, res, Bound::Storage(s.view, super::bindless::Key::tsharp(&t, purpose)), Some(super::compute::num_class(Tsharp::decode(&t).format).code()))?;
                         } else {
                             stage_writes.push(DescWrite::StorageImage { binding, view: s.view });
                         }
@@ -3253,6 +3261,7 @@ impl DrawLane {
                         let binding = program.bindless_slots.iter().find(|(s, r, _)| *s == stage && *r as usize == res).map(|b| b.2).ok_or(refusal::STORE_BINDINGS_DIFFER)?;
                         let mut failed: Vec<(u32, String, u64)> = Vec::new();
                         let mut known = Vec::new();
+                        let array = io.image_uses_of(res).array_form;
                         for (k, entry) in entries.iter().enumerate().take(tr::IMAGE_TABLE_LEN as usize) {
                             let Some(t) = entry else {
                                 failed.push((k as u32, "unusable_in_prepare".to_string(), 0));
@@ -3260,9 +3269,10 @@ impl DrawLane {
                             };
                             if let Some(name) = table_entry_unproven(&cx.unrun, &*cx.images, &t.raw) {
                                 failed.push((k as u32, name.to_string(), t.base));
-                            } else if let Some((_, s)) = group.textures.iter().find(|(k, _)| *k == t.raw) {
+                            } else if let Some((_, s)) = group.textures.iter().find(|(k, _)| *k == (t.raw, array)) {
                                 let depth = group.depth_read.contains(&t.raw) || s.image_aspect.intersects(vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL);
                                 let (layout, purpose) = sampled_layout(depth);
+                                let purpose = if array && group.textures.iter().any(|(k, _)| *k == (t.raw, false)) { purpose.array_of() } else { purpose };
                                 known.push(super::bindless::TableEntry { index: k as u32, words: t.raw, view: s.view, layout, purpose, base: t.base });
                             } else {
                                 failed.push((k as u32, group.table_failed.iter().find(|(k, _)| *k == t.raw).map_or("texture_unresolved", |f| f.1).to_string(), t.base));
@@ -3524,7 +3534,7 @@ impl DrawLane {
             if let Item::StorageImage { res, .. } = *item {
                 if let Some(io) = pair.pixel.as_ref() {
                     let t = io.storage_texture(res)?;
-                    if let Some((_, s)) = group.storage.iter().find(|(k, _)| *k == t) {
+                    if let Some((_, s)) = group.storage.iter().find(|(k, _)| *k == (t, io.image_uses_of(res).array_form)) {
                         cx.images.mark_written_levels(s.base, 0, 0, super::images::texture_layers(&t));
                     }
                 }
@@ -3677,14 +3687,19 @@ impl DrawLane {
             for item in items {
                 if let Item::StorageImage { res, .. } = *item {
                     let t = io.storage_texture(res)?;
-                    if g.storage.iter().any(|(k, _)| *k == t) {
+                    // The form the binding reads the T# in (`ImageUses::array_form`, `plain_form`): a written 2D T# its stage reads as a
+                    // 2D array is the one-layer 2D-array storage view, as a sampled one is. A T# two bindings read in both forms has a
+                    // view of each (`Group::storage`).
+                    let u = io.image_uses_of(res);
+                    if g.storage.iter().any(|(k, _)| *k == (t, u.array_form)) {
                         continue;
                     }
-                    let s = cx.images.texture(&mut cx.io, &t, true)?;
+                    let forms = ImageUses { array_form: u.array_form, plain_form: u.plain_form, ..ImageUses::default() };
+                    let s = cx.images.texture_used(&mut cx.io, &t, true, forms)?;
                     if g.colors.iter().flatten().chain(g.depth.iter()).any(|a| a.image == s.image) {
                         return Err(refusal::STORAGE_IMAGE_ALIASED);
                     }
-                    g.storage.push((t, s));
+                    g.storage.push(((t, u.array_form), s));
                 }
             }
         }
@@ -3702,7 +3717,7 @@ impl DrawLane {
                     }
                     Item::Image { res, .. } => {
                         let t = io.texture(res)?;
-                        bind_texture(cx, &mut g, &mut grown, facts, pair, v_items, p_items, t, ImageUses::default())?;
+                        bind_texture(cx, &mut g, &mut grown, facts, pair, v_items, p_items, t, io.image_uses_of(res).array_form, ImageUses::default())?;
                     }
                     Item::Sampler { res, .. } | Item::CompareSampler { res, .. } => {
                         let compare = matches!(*item, Item::CompareSampler { .. });
@@ -3716,7 +3731,8 @@ impl DrawLane {
                     Item::ImageTable { res, .. } => {
                         // An entry that cannot be bound is the null slot with its reason (`table_failed`), not a refusal of the draw.
                         for t in io.table(res)?.iter().flatten().map(|t| t.raw) {
-                            if g.textures.iter().any(|(k, _)| *k == t) || g.table_failed.iter().any(|(k, _)| *k == t) {
+                            let array = io.image_uses_of(res).array_form;
+                            if g.textures.iter().any(|(k, _)| *k == (t, array)) || g.table_failed.iter().any(|(k, _)| *k == t) {
                                 continue;
                             }
                             let resolved = cx.images.texture_used(&mut cx.io, &t, false, io.image_uses_of(res)).and_then(|s| {
@@ -3724,7 +3740,7 @@ impl DrawLane {
                                 if aliased { Err(refusal::TEXTURE_IS_TARGET) } else { Ok(s) }
                             });
                             match resolved {
-                                Ok(s) => g.textures.push((t, s)),
+                                Ok(s) => g.textures.push(((t, array), s)),
                                 Err(name) => g.table_failed.push((t, name)),
                             }
                         }
@@ -3744,7 +3760,7 @@ impl DrawLane {
                     continue;
                 }
                 let t = io.texture(img)?;
-                let (_, surface) = g.textures.iter().find(|(k, _)| *k == t).ok_or(refusal::COMPARE_SAMPLER)?;
+                let (_, surface) = g.textures.iter().find(|(k, _)| *k == (t, io.image_uses_of(img).array_form)).ok_or(refusal::COMPARE_SAMPLER)?;
                 if !compare_view_type(t[3] >> 28) {
                     return Err(refusal::COMPARE_SAMPLER_NOT_DEPTH);
                 }
@@ -3779,14 +3795,14 @@ impl DrawLane {
                 UseKey::Texture(t) => {
                     // A depth-read texture is the depth attachment's image: its one use is the `Use::Depth` below, which
                     // already leaves it in DEPTH_STENCIL_READ_ONLY_OPTIMAL; a `Use::Read` would add a conflicting change.
-                    if let Some((_, s)) = g.textures.iter().find(|(k, _)| *k == t).filter(|_| !g.depth_read.contains(&t)) {
+                    for (_, s) in g.textures.iter().filter(|(k, _)| k.0 == t).filter(|_| !g.depth_read.contains(&t)) {
                         cx.io.rec.image_use(s.image, s.image_aspect, Use::Read);
                     }
                 }
                 // The draw's own ranges are in `uses`.
                 UseKey::Index { .. } | UseKey::Args { .. } => {}
                 UseKey::StorageTexture(t) => {
-                    if let Some((_, s)) = g.storage.iter().find(|(k, _)| *k == t) {
+                    for (_, s) in g.storage.iter().filter(|(k, _)| k.0 == t) {
                         cx.io.rec.image_use(s.image, s.image_aspect, Use::Write);
                     }
                 }

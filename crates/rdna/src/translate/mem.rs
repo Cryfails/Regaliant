@@ -3092,6 +3092,14 @@ fn image_with(tr: &mut T, ins: &Inst) -> R<()> {
                     tr.warn(format!("{:#x}: image_store_mip writes the bound mip level", ins.pc));
                 }
             }
+            if let (ImageDim::D2Array, ImageDim::D2Array | ImageDim::D2, Some(&l)) = (idim, rdim, cs.get(2)) {
+                if let Some(k) = slice_guard(tr, ins, image, l, false, Layers::of(rdim, storage))? {
+                    in_range = Some(match in_range {
+                        Some(m) => e(tr.b.logical_and(tr.t.bool_, None, m, k))?,
+                        None => k,
+                    });
+                }
+            }
             let coord = int_coord(tr, idim, rdim, cs)?;
             let mut comps = Vec::new();
             let mut k = 0;
@@ -3405,9 +3413,11 @@ impl Layers {
 /// translation serves a 2D T# and a real 2D-array T#; a storage image (a load of a written resource) is queried without a level. A lane outside appends `CODE_IMAGE_SLICE_OUT_OF_RANGE` to the refusal ring
 /// (`addr` the slice's bits, `extra` the layers) and the draw is marked, never silently drawn as a guess. Cost: one size query, two
 /// compares and a branch per such instruction; nothing when the slice is proven 0 or there is no ring (the layout without one).
-fn slice_guard(tr: &mut T, ins: &Inst, image: Word, slice: Word, float: bool, view: Layers) -> R<()> {
+/// Returns the lane's in-range condition when the check is emitted: a store takes it as its write condition, so a lane the ring
+/// names writes nothing (the texel it would hit is one nothing defines) instead of relying on the device's out-of-bounds rule.
+fn slice_guard(tr: &mut T, ins: &Inst, image: Word, slice: Word, float: bool, view: Layers) -> R<Option<Word>> {
     if tr.ring_push.is_none() || tr.plan.slice_zero.get(&ins.pc).copied().unwrap_or(false) {
-        return Ok(());
+        return Ok(None);
     }
     let (f, bt) = (tr.t.f32, tr.t.bool_);
     let z = tr.i(0);
@@ -3442,7 +3452,8 @@ fn slice_guard(tr: &mut T, ins: &Inst, image: Word, slice: Word, float: bool, vi
     let out = e(tr.b.logical_and(bt, None, out, act))?;
     let bits = tr.to_u(slice)?;
     let lu = tr.to_u(layers)?;
-    tr.guarded(out, &mut |tr| ring_hole(tr, super::ring::CODE_IMAGE_SLICE_OUT_OF_RANGE, bits, lu))
+    tr.guarded(out, &mut |tr| ring_hole(tr, super::ring::CODE_IMAGE_SLICE_OUT_OF_RANGE, bits, lu))?;
+    Ok(Some(in_range))
 }
 
 /// How a sampling instruction selects its level of detail (LOD statistics).

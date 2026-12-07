@@ -929,6 +929,27 @@ fn dim_agrees(dim: &mut ImageDim, f: &translate::MimgFacts, ring: bool) -> bool 
     false
 }
 
+/// The refusal of a stage whose 2D-array instruction (DIM 5) has a slice the code does not prove is inside the view's layers and no
+/// check runs: a translation without the GPU refusal ring (a layout without one, or a batched translation, `translate::slice_ring`). RDNA 2
+/// ISA, Table 45, gives the 2D-array type a first and a last slice and nothing in the ISA says what an instruction does with a slice
+/// outside them, and Vulkan's clamp of a layer to the view (textures.adoc, layer selection) is no definition of the console's, so a
+/// stage that cannot name the lane is refused instead of read clamped unseen. The fixed layout (the store's records are all of it) has the check.
+pub const SLICE_UNCHECKED: &str = "image_slice_unchecked";
+
+/// `dim_agrees` and the refusal of an unchecked slice of a 2D-array resource: `image_type_not_dim` (the pair is counted) or
+/// `SLICE_UNCHECKED`.
+fn form_agrees(dim: &mut ImageDim, f: &translate::MimgFacts, ring: bool) -> Result<(), &'static str> {
+    if !dim_agrees(dim, f, ring) {
+        note_type_dim(*dim, &f.dims);
+        return Err("image_type_not_dim");
+    }
+    // (A 2D T# read as the array is agreed only where the check runs, `array_view_of_2d`; this is the 2D-array T#'s own case.)
+    if *dim == ImageDim::D2Array && f.dims.contains(&5) && f.slice_unproven && !ring {
+        return Err(SLICE_UNCHECKED);
+    }
+    Ok(())
+}
+
 /// A stage's image resources in the one form (the one form): an unfiltered image the class its T# names, a cube a cube array, a
 /// compared image a depth-comparison one, and the other images as they are. An image whose T# TYPE is not the dimension the code
 /// names is `image_type_not_dim` (the MIMG DIM, `translate::dims_of_mimg`). `compared`: the images comparisons sample (a bit each).
@@ -938,10 +959,7 @@ pub(crate) fn one_form_images(resources: &mut [ResSpec], facts: &[(usize, transl
         if f.dims.is_empty() {
             continue;
         }
-        if !dim_agrees(dim, f, ring) {
-            note_type_dim(*dim, &f.dims);
-            return Err("image_type_not_dim");
-        }
+        form_agrees(dim, f, ring)?;
         if f.class_agnostic() {
             *class = NumClass::Any;
         }
@@ -1521,10 +1539,7 @@ impl NativeStages {
                     continue;
                 }
                 let before = *dim;
-                if !dim_agrees(dim, facts, ring) {
-                    note_type_dim(*dim, &facts.dims);
-                    return Err("image_type_not_dim");
-                }
+                form_agrees(dim, facts, ring)?;
                 changed |= *dim != before;
                 if facts.class_agnostic() && *class != NumClass::Any {
                     *class = NumClass::Any;
@@ -1737,7 +1752,7 @@ mod tests {
     }
 
     /// A 2D T# read by 2D-array instructions is the code's dimension (2D array) where every slice it does not prove is checked: each such
-    /// instruction is a form the translation checks (`slice_unguarded`) and the translation has the refusal ring. A proven slice needs
+    /// instruction is a form the translation checks (`slice_unguarded`: a load, store, sample or gather) and the translation has the refusal ring. A proven slice needs
     /// neither; any other instruction or layout, a mixed DIM and any other pair keep `image_type_not_dim`.
     #[test]
     fn a_2d_t_sharp_read_with_the_2d_array_dim_agrees_where_the_slice_is_checked() {
@@ -1757,7 +1772,7 @@ mod tests {
         let (out, r) = run(ImageDim::D2, facts(&[5], true, false), false);
         assert_eq!(out, Err("image_type_not_dim"));
         assert!(matches!(r[0], ResSpec::Image { dim: ImageDim::D2, .. }));
-        // An unproven slice of a form nothing checks (a store, an atomic, any access of a written image), ring or not.
+        // An unproven slice of a form nothing checks (an atomic, a resource info), ring or not.
         assert_eq!(run(ImageDim::D2, facts(&[5], true, true), true).0, Err("image_type_not_dim"));
         assert_eq!(run(ImageDim::D2, facts(&[5], true, true), false).0, Err("image_type_not_dim"));
         // A slice the code proves is 0 needs no check, so no ring.
@@ -1773,8 +1788,11 @@ mod tests {
         let (out, r) = run(ImageDim::D2, facts(&[1], false, false), false);
         assert_eq!(out, Ok(()));
         assert!(matches!(r[0], ResSpec::Image { dim: ImageDim::D2, .. }));
-        // A 2D-array T# is as before.
-        assert_eq!(run(ImageDim::D2Array, facts(&[5], true, true), false).0, Ok(()));
+        // A 2D-array T# with an unproven slice is checked where the ring is, and named where it is not (never read clamped unseen);
+        // a proven slice needs neither.
+        assert_eq!(run(ImageDim::D2Array, facts(&[5], true, false), true).0, Ok(()));
+        assert_eq!(run(ImageDim::D2Array, facts(&[5], true, false), false).0, Err(SLICE_UNCHECKED));
+        assert_eq!(run(ImageDim::D2Array, facts(&[5], false, false), false).0, Ok(()));
     }
 
     const NOP: u32 = 0xBF80_0000;

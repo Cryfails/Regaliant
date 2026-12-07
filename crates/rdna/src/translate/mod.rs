@@ -3789,14 +3789,12 @@ pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
             if form != fmtplan::Form::Texel {
                 continue;
             }
-            if !tr.spec.bindless {
-                return Err("texel buffers are elements of the bindless table".into());
-            }
             let (class, storage) = fp.texel_of(res).ok_or("a texel resource without accesses")?;
             // A class the code does not say (`NumClass::Any`): one variable of each class, each on its own class's array, and the
             // draw gives the view the array of the V#'s own format's class (the card's unit gives that class's value).
             let classes: &[NumClass] = if class == NumClass::Any { &[NumClass::Float, NumClass::Sint, NumClass::Uint] } else { std::slice::from_ref(&class) };
             let mut made: Vec<ImageRes> = Vec::with_capacity(3);
+            let mut plain_binding = None;
             for &class in classes {
                 let sampled_ty = match class {
                     NumClass::Float => tr.t.f32,
@@ -3805,10 +3803,23 @@ pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
                 };
                 tr.b.capability(if storage { Capability::ImageBuffer } else { Capability::SampledBuffer });
                 let img_ty = tr.b.type_image(sampled_ty, spirv::Dim::DimBuffer, 0, 0, 0, if storage { 2 } else { 1 }, spirv::ImageFormat::Unknown, None);
-                let binding = if storage { bindless_storage_binding(BINDLESS_DIM_TEXEL, class) } else { bindless_sampled_binding(BINDLESS_DIM_TEXEL, class) };
-                let v = tr.bindless_array(img_ty, binding);
-                tr.bindings.push(Binding { binding, kind: BindingKind::TexelBuffer(res) });
-                let bind = Some(bind_info_offset(plan) + BIND_INFO_DWORDS * res as u32);
+                let (v, bind) = if tr.spec.bindless {
+                    let binding = if storage { bindless_storage_binding(BINDLESS_DIM_TEXEL, class) } else { bindless_sampled_binding(BINDLESS_DIM_TEXEL, class) };
+                    let v = tr.bindless_array(img_ty, binding);
+                    tr.bindings.push(Binding { binding, kind: BindingKind::TexelBuffer(res) });
+                    (v, Some(bind_info_offset(plan) + BIND_INFO_DWORDS * res as u32))
+                } else {
+                    // The plain form (a stage's description for the engine; the store's bindless form is what runs): one variable on
+                    // a binding of the program's own set, the class variables sharing it.
+                    let pt = tr.b.type_pointer(None, StorageClass::UniformConstant, img_ty);
+                    let v = tr.global_var(pt, StorageClass::UniformConstant);
+                    let b = *plain_binding.get_or_insert_with(|| tr.alloc_binding(BindingKind::TexelBuffer(res)));
+                    tr.decorate_binding(v, b);
+                    if classes.len() > 1 {
+                        tr.b.decorate(v, Decoration::Aliased, []);
+                    }
+                    (v, None)
+                };
                 made.push(ImageRes { var: v, img_ty, dim: ImageDim::D2, class, storage, depth: false, mips: false, bind });
             }
             tr.texel.insert(res, made[0]);

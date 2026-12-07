@@ -213,6 +213,19 @@ pub fn swizzled(v: &crate::gpu::desc::Vsharp) -> bool {
     v.add_tid || v.swizzle_en()
 }
 
+/// The float format with the same bits as an integer format whose components are all 32 bits (`R32G32_UINT` and `R32G32_SINT` are
+/// both `R32G32_SFLOAT`): the vertex unit moves 32-bit components unchanged either way.
+pub fn float_twin(f: vk::Format) -> Option<vk::Format> {
+    use vk::Format as V;
+    Some(match f {
+        V::R32_UINT | V::R32_SINT => V::R32_SFLOAT,
+        V::R32G32_UINT | V::R32G32_SINT => V::R32G32_SFLOAT,
+        V::R32G32B32_UINT | V::R32G32B32_SINT => V::R32G32B32_SFLOAT,
+        V::R32G32B32A32_UINT | V::R32G32B32A32_SINT => V::R32G32B32A32_SFLOAT,
+        _ => return None,
+    })
+}
+
 /// The device limits the vertex and texel unit checks read.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Limits {

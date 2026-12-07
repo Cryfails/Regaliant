@@ -1676,7 +1676,8 @@ fn native_formatted(tr: &mut T, ins: &Inst, r: usize) -> R<()> {
         // block (0, 1, 2; another value takes the float one). One uniform switch per instruction, the path that runs is the instruction
         // translated for that class, as a resource of that class would have it.
         if let Some([sint, uint]) = tr.texel_alts.get(&r).copied() {
-            let at = ir.bind.ok_or("a texel buffer without its index")? + 1;
+            // (The plain form has no bind block; its class word is the resource's own info block's, never run.)
+            let at = ir.bind.map_or(tr.res_info + super::RES_INFO_DWORDS * r as u32 + super::IMAGE_CLASS_INFO, |b| b + 1);
             let class = tr.sgpr_data(at)?;
             let (merge, b_float, b_sint, b_uint) = (tr.b.id(), tr.b.id(), tr.b.id(), tr.b.id());
             ok(tr.b.selection_merge(merge, spirv::SelectionControl::NONE))?;
@@ -1741,8 +1742,11 @@ fn texel_access(tr: &mut T, ins: &Inst, r: usize, ir: super::ImageRes) -> R<()> 
     let at = e(tr.b.i_add(u, None, idx, off))?;
     let z = tr.u(0);
     let coord = e(tr.b.select(u, None, inr, at, z))?;
-    let p = tr.bindless_element(ir.var, ir.img_ty, ir.bind.ok_or("a texel buffer without its index")?)?;
-    if tr.spec.batched {
+    let p = match ir.bind {
+        Some(bind) => tr.bindless_element(ir.var, ir.img_ty, bind)?,
+        None => ir.var,
+    };
+    if ir.bind.is_some() && tr.spec.batched {
         tr.b.capability(if ir.storage { Capability::StorageTexelBufferArrayNonUniformIndexing } else { Capability::UniformTexelBufferArrayNonUniformIndexing });
     }
     let image = e(tr.b.load(ir.img_ty, None, p, None, []))?;

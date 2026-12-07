@@ -415,7 +415,7 @@ impl Verb {
 /// them): for each captured program, whether the file has it and whether the capture made from the file's object is the
 /// same record (`ComputeCapture::id`: header, code, modifier), or which field differs. Nothing is built or written.
 fn run_compute_proof(game: &Path, input: &Path) -> Result<(), String> {
-    use super::compute::{ComputeCapture, read_shapes};
+    use super::compute::ComputeCapture;
     let start = Instant::now();
     let mut by_code: BTreeMap<u64, Vec<ComputeCapture>> = BTreeMap::new();
     let (mut programs, mut refused) = (0u32, BTreeMap::<&'static str, u32>::new());
@@ -441,7 +441,12 @@ fn run_compute_proof(game: &Path, input: &Path) -> Result<(), String> {
     let mut seen: BTreeSet<u64> = BTreeSet::new();
     let mut tally: BTreeMap<String, u32> = BTreeMap::new();
     for dir in &dirs {
-        for shape in read_shapes(dir)? {
+        // A shape that does not read (made by another build's native spec) is counted, never guessed at.
+        let mut paths: Vec<_> = std::fs::read_dir(dir.join("compute")).map_err(|e| e.to_string())?.flatten().map(|e| e.path())
+            .filter(|p| p.extension().is_some_and(|x| x == "a7cd")).collect();
+        paths.sort();
+        for path in paths {
+            let Ok(shape) = super::compute::ComputeShape::read(&path) else { *tally.entry("shape_unreadable".into()).or_default() += 1; continue };
             let cap = &shape.capture;
             if !seen.insert(cap.id()) { continue; }
             let result = match by_code.get(&cap.code_hash) {

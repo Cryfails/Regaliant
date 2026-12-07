@@ -28,6 +28,7 @@ pub mod fmtbuf;
 pub mod vtxin;
 pub mod drawstate;
 pub mod dump;
+pub mod gimgcmp;
 pub mod compute;
 pub mod effects;
 pub mod file_host;

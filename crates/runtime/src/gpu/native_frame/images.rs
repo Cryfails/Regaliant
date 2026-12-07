@@ -41,7 +41,7 @@ use super::compute::GuestRange;
 use super::detile::{NativeLayout, Refusal, SurfaceDesc};
 use super::metaclear;
 use super::issue::arena::RangeSet;
-use super::issue::seam::{Arena, Area, DumpFacts, FrameStart, Hole, ImageStore, ImageUses, Io, PrevWrites, Surface, Unrun, Use, hole};
+use super::issue::seam::{Arena, Area, CompareFacts, DumpFacts, FrameStart, Hole, ImageStore, ImageUses, Io, PrevWrites, Surface, Unrun, Use, hole};
 use super::regs::Regs;
 use crate::gpu::desc::Tsharp;
 use crate::gpu::native_pass::rres_sampler::{self, SamplerCaps};
@@ -1107,6 +1107,8 @@ struct WriteLedger {
     log_on: bool,
     cmd: u64,
     writers: BTreeMap<(u64, u32, u32), BTreeSet<u64>>,
+    /// With `log_on` (`--compare-gimg`): the images (guest bases) each command read through a texture, by command key.
+    reads: BTreeMap<u64, BTreeSet<u64>>,
 }
 
 /// The ledger rows of one base: kept with an image that another shape of the base took the place of.
@@ -3572,6 +3574,10 @@ impl ImageStore for NativeImages {
         // A read of a surface only refused or skipped writers touched: the frame did not produce its contents. A depth
         // image's two planes are read by their own bases (the stencil plane's base is not the image's), each named once.
         let image = self.canon(s.base);
+        if self.ledger.log_on && !write {
+            let cmd = self.ledger.cmd;
+            self.ledger.reads.entry(cmd).or_default().insert(image);
+        }
         if (uses.sample || uses.gather || uses.fetch || uses.other || (!write && ImageUses { array_form: false, plain_form: false, ..uses } == ImageUses::default())) && image == s.base {
             if let Some(e) = self.surfaces.get_mut(&image).filter(|e| e.made == Made::Texture) {
                 if let Some(i) = e.pending.iter().position(|n| n == name::CARRY_INCOMPLETE) {
@@ -3782,6 +3788,28 @@ impl ImageStore for NativeImages {
             refused_writer: self.ledger.refused.contains(&key),
             start_holes: e.pending.clone(),
         })
+    }
+
+    fn compare_facts(&self, base: u64) -> Option<CompareFacts> {
+        let e = self.surfaces.get(&base)?;
+        let writers: BTreeSet<u64> = self.ledger.writers.range((base, 0, 0)..=(base, u32::MAX, u32::MAX)).flat_map(|(_, w)| w.iter().copied()).collect();
+        Some(CompareFacts {
+            image: e.image,
+            format: e.format,
+            aspect: e.aspect,
+            width: e.width,
+            height: e.height,
+            levels: e.levels,
+            layers: e.layers,
+            volume_depth: if e.volume { e.depth } else { 0 },
+            writers: writers.into_iter().collect(),
+            refused_writer: any_layer(&self.ledger.refused, base),
+            guest_range: e.range,
+        })
+    }
+
+    fn command_reads(&self) -> BTreeMap<u64, BTreeSet<u64>> {
+        self.ledger.reads.clone()
     }
 
     fn unproven_contents(&self, base: u64, lo: u32, hi: u32, layers: (u32, u32)) -> Option<(&'static str, u32)> {

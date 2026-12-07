@@ -536,6 +536,36 @@ pub fn run(plan: &ComparePlan, frame: usize, save: &Save, images: &dyn ImageStor
             }
         }
     }
+    // The frontier: in walk order, each checked image (written, with a next-frame reference) whose contents differ, with the images its
+    // last writer read and whether each of them matches (an image the frame did not write and the save has no row for is a texture
+    // from memory). A row whose reads all match is where the first wrong output starts: the cause is that command.
+    txt.push_str("
+# frontier: checked written images that differ, in walk order, with the last writer's reads (ok = matches the saved reference or a texture from memory; BAD = differs, hint only, or no native image)
+");
+    let ok_read = |base: u64| -> (bool, String) {
+        if let Some(s) = by_base.get(&base) {
+            return (s.ends_with(" match"), format!("{base:#x} {s}"));
+        }
+        match images.compare_facts(base) {
+            None => (false, format!("{base:#x} no native image")),
+            Some(f) if f.writers.is_empty() => (true, format!("{base:#x} texture from memory")),
+            Some(f) => (false, format!("{base:#x} transient (written by {}, no reference)", f.writers.len())),
+        }
+    };
+    for r in &rows {
+        if r.writers.is_empty() || r.short != "differs" {
+            continue;
+        }
+        let Some(c) = r.last else { continue };
+        let mut bad = Vec::new();
+        let mut ok = 0usize;
+        for b in reads.get(&c).into_iter().flatten() {
+            let (good, text) = ok_read(*b);
+            if good { ok += 1 } else { bad.push(text) }
+        }
+        let verdict = if bad.is_empty() { "INPUTS_OK: first wrong output" } else { "inputs not all ok" };
+        let _ = writeln!(txt, "{:#x} {:?} {} | {} | {verdict} | reads ok {ok}, not ok {}: {}", r.base, r.saved_format, r.extent, cmd_text(c, notes), bad.len(), bad.join("; "));
+    }
     std::fs::write(&path, &txt).map_err(|e| format!("{}: {e}", path.display()))?;
     let summary = counts.iter().map(|(k, v)| format!("{k} {v}")).collect::<Vec<_>>().join(", ");
     Ok((path, summary))

@@ -869,6 +869,8 @@ pub struct CompareFacts {
     pub writers: Vec<u64>,
     /// A refused or skipped writer of some level or layer is not followed by a recorded write.
     pub refused_writer: bool,
+    /// The surface's guest range (base, bytes) as the image store built it; None when `detile.rs` has no layout for it.
+    pub guest_range: Option<(u64, u64)>,
 }
 
 /// Lane D: surfaces from saved memory and registers. A surface is created at its first use and found again by its

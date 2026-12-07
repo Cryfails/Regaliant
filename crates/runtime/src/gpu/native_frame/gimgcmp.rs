@@ -4,23 +4,33 @@
 //! At the end of a replayed frame `N` (after the frame's final submit and fence), each image the save's `gimg-<N>.bin` holds
 //! (`savefmt`: the old core's GPU images at the hold that starts frame `N`; a record says base, `VkFormat`, extent, layers,
 //! levels) is looked up in the image store by its guest base, read back with `vkCmdCopyImageToBuffer` (all its levels and
-//! layers in one copy) and compared with the saved bytes. `<out>/gimg-compare-f<N>.txt` gets:
+//! layers in one copy) and compared with the old core's bytes. `<out>/gimg-compare-f<N>.txt` gets:
 //!
 //! 1. one row per saved image, ordered by the command that wrote it last (walk order): base, formats, extent, the writer
-//!    (walk index, command, kind, program, what the consumer said of it), and a status: `match`; `differs` with the share of
-//!    differing texels, the share beyond the tolerance, the largest difference, the first differing texel and the zero shares;
-//!    `no_native_image`; `native_other_format`; `native_other_extent`; `format_not_compared` (a format this tool has no
-//!    numeric reading of); `volume_not_compared`.
+//!    (walk index, command, kind, program, what the consumer said of it), the reference the native image was compared with,
+//!    and a status: `match`; `differs` with the share of differing texels, the share beyond the tolerance, the largest
+//!    difference, the first differing texel and the zero shares; `no_native_image`; `native_other_format`;
+//!    `native_other_extent`; `format_not_compared` (a format this tool has no numeric reading of); `volume_not_compared`.
+//!    The row ends with the old core's own change of that image from `gimg-<N>` to `gimg-<N+1>` (share of differing texels,
+//!    same tolerance) and, for an image the frame did not write, whether the CPU wrote pages of its guest range in between.
 //! 2. the walk back from the display image: the display's writers, and for each writer the images it read (through a
 //!    texture), each with its row's status or, for an image the table has no row for, whether the frame wrote it (a
-//!    transient) or not (a texture from memory), then the writers of those images that ran before the reader, and so on.
+//!    transient) or not (a texture from memory), then the writers of those that ran before the reader, and so on.
 //!
-//! What the numbers mean: `gimg-<N>` is the old core's contents at the START of frame `N`; the native image is read at the
-//! END of the frame. An image no command of the frame wrote (`writers none`) must match: a difference there is wrong
-//! contents the native session started the frame with. An image the frame wrote differs by design where the frame overwrote
-//! it; its row says `written` and the status is then a hint (the share that did not change), not a check. A transient target
-//! (written and read inside the frame) has no saved reference at all: the walk names it and the native target can be dumped
-//! with `--dump-image`.
+//! Pairing (what the numbers mean): `gimg-<N>` is the old core's contents at the START of frame `N`, so `gimg-<N+1>` (the saved
+//! frames are consecutive flips) is what frame `N` left behind. The native image is read at the END of the frame.
+//! - An image a command of the frame wrote (`writers >= 1`, row `written`) is compared with the `gimg-<N+1>` record of the same
+//!   base, `VkFormat`, extent, layers and levels (ref `gimg-<N+1>`): a real check. With no such record (the save has no frame
+//!   `N+1`, or `gimg-<N+1>` lacks the image or holds it in another shape) the row falls back to `gimg-<N>`, says "no next-frame
+//!   reference" and counts as `hint_<status>`: a hint (the share that did not change), not a check.
+//! - An image no command wrote (`writers none`, row `unwritten`) is compared with `gimg-<N>` and must match: a difference is
+//!   wrong contents the native session started the frame with. The row also says whether `gimg-<N>` and `gimg-<N+1>` of it are
+//!   equal; where they differ and the CPU wrote pages of its guest range, `cpu_written_between_frames`. The CPU's writes are
+//!   `cpuw-<N>.pages`: that list holds the pages written from the hold that starts frame `N` through the take after the frame
+//!   was written (`savefmt`), so it covers the time from `gimg-<N>` to `gimg-<N+1>`; a list with failed takes is incomplete and
+//!   says so, a save with no list or an image with no guest range says `cpu_written_unknown`.
+//! A transient target (written and read inside the frame) has no saved reference at all: the walk names it and the native target
+//! can be dumped with `--dump-image`.
 //!
 //! Numeric reading (Vulkan spec, "Numeric representation and computation"): 8, 16 and 32-bit components are compared as
 //! stored (unsigned, signed, 16-bit float, 32-bit float); the 10-10-10-2 and 11-11-10 packed formats per field. The
@@ -28,7 +38,9 @@
 //! point ones. An sRGB and a UNORM format of the same layout, and a colour float format and the depth format of the same width,
 //! are compared raw (the row names both formats).
 //!
-//! Cost (test tool only): one copy and one submit per saved image, the staging buffer of the largest, one pass over the texels.
+//! Cost (test tool only): per saved image one record read from `gimg-<N>`, one from `gimg-<N+1>` (seek by offset, never a whole
+//! file), one copy and one submit, the staging buffer of the largest, and two passes over its texels (native against the
+//! reference, `gimg-<N>` against `gimg-<N+1>`; a byte-equal pair is one memory compare). The CPU page list is read once.
 
 use super::dump::{half, ufloat};
 use super::file_host::Save;
@@ -230,8 +242,12 @@ struct Row {
     writers: Vec<u64>,
     last: Option<u64>,
     status: String,
-    /// `match` or `differs` for the walk's short tags.
+    /// `match` or `differs` for the walk's short tags (`hint_` first for a written image with no next-frame reference).
     short: String,
+    /// Which saved frame the native image was compared with.
+    refer: String,
+    /// The old core's own change of the image between the two saved frames, and what the CPU did in between.
+    change: String,
 }
 
 fn fnv1a64(data: &[u8]) -> u64 {
@@ -250,20 +266,88 @@ fn last_writer(writers: &[u64], notes: &BTreeMap<u64, CmdNote>) -> Option<u64> {
     writers.iter().copied().max_by_key(|c| notes.get(c).map_or(u64::MAX, |n| n.order))
 }
 
+/// The 4 KiB page of `cpuw-<i>.pages`.
+const PAGE: u64 = 4096;
+
+/// Whether the sorted page list holds any page of the guest range `[base, base + bytes)`.
+fn range_hits_pages(pages: &[u64], base: u64, bytes: u64) -> bool {
+    if bytes == 0 {
+        return false;
+    }
+    let (lo, hi) = (base & !(PAGE - 1), base.saturating_add(bytes - 1) & !(PAGE - 1));
+    let i = pages.partition_point(|&p| p < lo);
+    pages.get(i).is_some_and(|&p| p <= hi)
+}
+
+/// What the save says of the CPU's writes from the hold of frame `frame` to the take after it: the sorted pages and the count of
+/// failed takes (the list is then incomplete), or why there is none.
+fn cpuw_of(save: &Save, frame: usize) -> Result<(Vec<u64>, u32), String> {
+    let meta = std::fs::read_to_string(save.dir.join("meta.txt")).map_err(|e| format!("meta.txt: {e}"))?;
+    let key = format!("frame.{frame}.cpuw=");
+    let Some(line) = meta.lines().find_map(|l| l.strip_prefix(&key)) else { return Err(format!("the save has no cpuw list for frame {frame}")) };
+    let failed = line.split_whitespace().find_map(|t| t.strip_prefix("failed_takes=")).and_then(|v| v.parse::<u32>().ok()).ok_or_else(|| format!("meta.txt: {key}{line:?} has no failed_takes"))?;
+    Ok((super::savefmt::read_cpuw_pages(&save.dir, frame)?, failed))
+}
+
+/// The record of `next` (`gimg-<N+1>`) that is the same image as `r`: same base, `VkFormat`, extent, layers, levels and bytes; or
+/// why there is none.
+fn next_record<'a>(next: Option<&'a super::savefmt::GimgMeta>, frame: usize, r: &super::savefmt::GimgRec) -> Result<&'a super::savefmt::GimgRec, String> {
+    let Some(m) = next else { return Err(format!("the save holds no gimg for frame {}", frame + 1)) };
+    let Some(n) = m.recs.iter().find(|n| n.base == r.base) else { return Err(format!("gimg-{} has no record of this base", frame + 1)) };
+    let same = (n.vkformat, n.width, n.height, n.layers, n.depth, n.levels, n.bytes) == (r.vkformat, r.width, r.height, r.layers, r.depth, r.levels, r.bytes);
+    if same { Ok(n) } else { Err(format!("gimg-{} holds it as {:?} {}x{} l{} a{}", frame + 1, vk::Format::from_raw(n.vkformat), n.width, n.height, n.levels, n.layers)) }
+}
+
+/// One saved record's bytes, read by offset and checked against the meta line's fnv.
+fn read_saved(file: &mut std::fs::File, path: &std::path::Path, k: usize, r: &super::savefmt::GimgRec) -> Result<Vec<u8>, String> {
+    let mut b = vec![0u8; r.bytes as usize];
+    file.seek(SeekFrom::Start(r.offset)).map_err(|e| format!("{}: {e}", path.display()))?;
+    file.read_exact(&mut b).map_err(|e| format!("{}: image {k}: {e}", path.display()))?;
+    if fnv1a64(&b) != r.fnv {
+        return Err(format!("{}: image {k} ({:x}) does not match its fnv", path.display(), r.base));
+    }
+    Ok(b)
+}
+
+/// The old core's own change of an image between two saved frames (same shape): `equal`, or the share of differing texels.
+fn change_text(format: vk::Format, a: &[u8], b: &[u8], w: u32) -> String {
+    if a == b {
+        return "equal".to_string();
+    }
+    let Some((tb, comps, el)) = layout_of(format) else { return "differs (format not read numerically)".to_string() };
+    if a.len() % tb as usize != 0 || a.len() != b.len() {
+        return "differs (not a whole number of texels)".to_string();
+    }
+    let mut st = Stat::default();
+    compare_sub(el, tb as usize, comps as usize, a, b, w, 0, 0, &mut st);
+    if st.differing == 0 {
+        return "equal as numbers (bytes differ)".to_string();
+    }
+    format!("{:.2}% of {} texels differ, {:.2}% beyond tolerance, largest {:.6}", pct(st.differing, st.texels), st.texels, pct(st.beyond, st.texels), st.max)
+}
+
 /// Runs the comparison for `frame` and writes `<out>/gimg-compare-f<frame>.txt`. Needs the recorder idle (the frame's final submit
 /// done) and no rendering instance open. Returns the file and a one-line summary.
 pub fn run(plan: &ComparePlan, frame: usize, save: &Save, images: &dyn ImageStore, rec: &mut VkRecorder, unrun: &Unrun) -> Result<(PathBuf, String), String> {
     let empty = BTreeMap::new();
     let notes = unrun.notes.as_ref().unwrap_or(&empty);
     let path = plan.out.join(format!("gimg-compare-f{frame}.txt"));
-    let mut txt = format!("# gimg compare, frame {frame} of {}: native image at the end of the frame against the old core's image at the hold that starts it\n", save.dir.file_name().and_then(|n| n.to_str()).unwrap_or(""));
+    let mut txt = format!("# gimg compare, frame {frame} of {}: native image at the end of the frame against the old core's images (see the pairing line)\n", save.dir.file_name().and_then(|n| n.to_str()).unwrap_or(""));
     let Some(Some(meta)) = save.meta.gimg.get(frame) else {
         txt.push_str("the save holds no gimg for this frame\n");
         std::fs::write(&path, &txt).map_err(|e| format!("{}: {e}", path.display()))?;
         return Ok((path, "no gimg for the frame".to_string()));
     };
+    let next = save.meta.gimg.get(frame + 1).and_then(|m| m.as_ref());
     let gpath = save.dir.join(format!("gimg-{frame}.bin"));
     let mut file = std::fs::File::open(&gpath).map_err(|e| format!("{}: {e}", gpath.display()))?;
+    let npath = save.dir.join(format!("gimg-{}.bin", frame + 1));
+    let mut nfile = match next {
+        Some(_) => Some(std::fs::File::open(&npath).map_err(|e| format!("{}: {e}", npath.display()))?),
+        None => None,
+    };
+    // The CPU's writes from the hold of frame N to the take after it: read once, only when there is a next frame to pair with.
+    let cpuw = next.map(|_| cpuw_of(save, frame));
     let mut rows: Vec<Row> = Vec::new();
     let mut by_base: BTreeMap<u64, String> = BTreeMap::new();
     let mut counts: BTreeMap<String, u64> = BTreeMap::new();
@@ -272,8 +356,52 @@ pub fn run(plan: &ComparePlan, frame: usize, save: &Save, images: &dyn ImageStor
         let saved_format = vk::Format::from_raw(r.vkformat);
         let facts = images.compare_facts(r.base);
         let extent = format!("{}x{} l{} a{}{}", r.width, r.height, r.levels, r.layers, if r.depth > 1 { format!(" d{}", r.depth) } else { String::new() });
-        let mut row = Row { base: r.base, saved_format, native_format: facts.as_ref().map(|f| f.format), extent, writers: facts.as_ref().map(|f| f.writers.clone()).unwrap_or_default(), last: None, status: String::new(), short: String::new() };
+        let mut row = Row { base: r.base, saved_format, native_format: facts.as_ref().map(|f| f.format), extent, writers: facts.as_ref().map(|f| f.writers.clone()).unwrap_or_default(), last: None, status: String::new(), short: String::new(), refer: String::new(), change: String::new() };
         row.last = last_writer(&row.writers, notes);
+        let written = !row.writers.is_empty();
+        // The pairing: the next frame's record of a written image; the frame's own start otherwise (and for a written image with no next record, as a hint).
+        let pair = next_record(next, frame, r);
+        let this = read_saved(&mut file, &gpath, k, r)?;
+        let next_bytes = match (&pair, nfile.as_mut()) {
+            (Ok(n), Some(f)) => Some(read_saved(f, &npath, k, n)?),
+            _ => None,
+        };
+        let reference: &[u8] = match (&next_bytes, written) {
+            (Some(nb), true) => nb,
+            _ => &this,
+        };
+        let hint = written && next_bytes.is_none();
+        row.refer = match (&pair, written) {
+            (Ok(_), true) => format!("ref gimg-{}", frame + 1),
+            (Ok(_), false) => format!("ref gimg-{frame}"),
+            (Err(why), true) => format!("ref gimg-{frame} (hint, no next-frame reference: {why})"),
+            (Err(_), false) => format!("ref gimg-{frame}"),
+        };
+        row.change = match &next_bytes {
+            Some(nb) => format!("old core gimg-{frame} to gimg-{}: {}", frame + 1, change_text(saved_format, &this, nb, r.width)),
+            None => match &pair {
+                Err(why) => format!("old core change n/a ({why})"),
+                Ok(_) => "old core change n/a".to_string(),
+            },
+        };
+        if !written {
+            if let (Some(nb), Some(cw)) = (&next_bytes, &cpuw) {
+                if this != *nb {
+                    let hit = match (cw, facts.as_ref().and_then(|f| f.guest_range)) {
+                        (Ok((p, _)), Some((b, n))) => Some(range_hits_pages(p, b, n)),
+                        _ => None,
+                    };
+                    let failed = matches!(cw, Ok((_, f)) if *f > 0);
+                    row.change.push_str(match (cw, hit) {
+                        (Err(_), _) => "; cpu_written_unknown (no cpuw list)",
+                        (_, None) => "; cpu_written_unknown (no native image or guest range)",
+                        (_, Some(true)) => "; cpu_written_between_frames",
+                        (_, Some(false)) if failed => "; cpu_written_unknown (no listed page in its range, and the list is incomplete: failed takes)",
+                        (_, Some(false)) => "; no cpu write listed in its guest range",
+                    });
+                }
+            }
+        }
         let status = (|| -> Result<String, String> {
             let Some(f) = facts.as_ref() else { return Ok("no_native_image".to_string()) };
             if r.depth > 1 || f.volume_depth > 0 {
@@ -287,13 +415,7 @@ pub fn run(plan: &ComparePlan, frame: usize, save: &Save, images: &dyn ImageStor
             }
             let (Some((tb, comps, el)), Some(_)) = (layout_of(saved_format), layout_of(f.format)) else { return Ok("format_not_compared".to_string()) };
             let (levels, layers) = (r.levels.min(f.levels), r.layers.min(f.layers));
-            // The saved bytes, checked against the meta line, then the native copy in the same layout.
-            let mut saved = vec![0u8; r.bytes as usize];
-            file.seek(SeekFrom::Start(r.offset)).map_err(|e| format!("{}: {e}", gpath.display()))?;
-            file.read_exact(&mut saved).map_err(|e| format!("{}: image {k}: {e}", gpath.display()))?;
-            if fnv1a64(&saved) != r.fnv {
-                return Err(format!("{}: image {k} ({:x}) does not match its fnv", gpath.display(), r.base));
-            }
+            let saved = reference;
             let at = |l: u32| super::savefmt::level_extent(r.width, r.height, l);
             let mut regions = Vec::new();
             let mut off = 0u64;
@@ -334,11 +456,12 @@ pub fn run(plan: &ComparePlan, frame: usize, save: &Save, images: &dyn ImageStor
                 )
             })
         })()?;
-        row.short = status.split_whitespace().next().unwrap_or("").to_string();
-        let written = if row.writers.is_empty() { "unwritten" } else { "written" };
-        *counts.entry(format!("{written}:{}", row.short)).or_default() += 1;
+        let word = status.split_whitespace().next().unwrap_or("");
+        row.short = if hint { format!("hint_{word}") } else { word.to_string() };
+        let wtag = if written { "written" } else { "unwritten" };
+        *counts.entry(format!("{wtag}:{}", row.short)).or_default() += 1;
         row.status = status;
-        by_base.insert(r.base, format!("{} {}", written, row.short));
+        by_base.insert(r.base, format!("{} {}", wtag, row.short));
         max_shown = max_shown.max(row.writers.len());
         rows.push(row);
         // The staging buffer of a very large image is not kept for the next.
@@ -349,14 +472,21 @@ pub fn run(plan: &ComparePlan, frame: usize, save: &Save, images: &dyn ImageStor
     rec.release_read_staging();
     // Ordered by the last writer's place in the walk (images no command wrote first).
     rows.sort_by_key(|r| (r.last.map_or(0, |c| notes.get(&c).map_or(u64::MAX - 1, |n| n.order + 1)), r.base));
+    let n1 = frame + 1;
+    let pairing = if next.is_some() {
+        format!("# pairing: a written image (writers >= 1) is compared with gimg-{n1} (the old core at the start of frame {n1}, what frame {frame} left), same base, format and extent; an unwritten image with gimg-{frame}, and its row says whether gimg-{frame} and gimg-{n1} are equal and whether the CPU wrote pages of its range between (cpuw-{frame}); a written image with no gimg-{n1} record is a hint (counted hint_*)")
+    } else {
+        format!("# pairing: the save has no frame {n1}: no next-frame reference; every image is compared with gimg-{frame} (the old core at the start of frame {frame}); a written image is then a hint (counted hint_*), not a check; an unwritten image must match")
+    };
+    let _ = writeln!(txt, "{pairing}");
     let _ = writeln!(txt, "# {} saved images; {}", rows.len(), counts.iter().map(|(k, v)| format!("{k} {v}")).collect::<Vec<_>>().join(", "));
-    txt.push_str("# row: base | saved format | native format | extent (saved) | writers this frame (n, last) | status\n");
+    txt.push_str("# row: base | saved format | native format | extent (saved) | writers this frame (n, last) | reference | status | the old core's own change of the image between the two frames\n");
     for r in &rows {
         let w = match r.last {
             None => "writers none".to_string(),
             Some(c) => format!("writers {} last {}", r.writers.len(), cmd_text(c, notes)),
         };
-        let _ = writeln!(txt, "{:#x} | {:?} | {} | {} | {} | {}", r.base, r.saved_format, r.native_format.map_or("-".to_string(), |f| format!("{f:?}")), r.extent, w, r.status);
+        let _ = writeln!(txt, "{:#x} | {:?} | {} | {} | {} | {} | {} | {}", r.base, r.saved_format, r.native_format.map_or("-".to_string(), |f| format!("{f:?}")), r.extent, w, r.refer, r.status, r.change);
     }
     // The walk back from the display image.
     let reads = images.command_reads();
@@ -432,6 +562,38 @@ mod tests {
         assert_eq!(layout_of(vk::Format::B10G11R11_UFLOAT_PACK32), Some((4, 3, El::P111110)));
         assert_eq!(layout_of(vk::Format::BC1_RGB_UNORM_BLOCK), None);
         assert_eq!(layout_of(vk::Format::D24_UNORM_S8_UINT), None);
+    }
+
+    #[test]
+    fn page_ranges() {
+        let pages = [0x1000u64, 0x5000, 0x9000];
+        assert!(range_hits_pages(&pages, 0x1000, 1));
+        assert!(range_hits_pages(&pages, 0x0f00, 0x200), "a range that starts in the page before and ends inside the listed one");
+        assert!(!range_hits_pages(&pages, 0x2000, 0x3000), "pages 0x2000..0x4fff hold none");
+        assert!(range_hits_pages(&pages, 0x2000, 0x3001), "the last byte is in 0x5000");
+        assert!(!range_hits_pages(&pages, 0x9001, 0), "an empty range");
+        assert!(!range_hits_pages(&[], 0, 1 << 20));
+    }
+
+    #[test]
+    fn change_between_frames() {
+        let a: Vec<u8> = [0x3c00u16, 0x3800].iter().flat_map(|v| v.to_le_bytes()).collect();
+        let b: Vec<u8> = [0x3c00u16, 0x3400].iter().flat_map(|v| v.to_le_bytes()).collect();
+        assert_eq!(change_text(vk::Format::R16_SFLOAT, &a, &a, 2), "equal");
+        assert!(change_text(vk::Format::R16_SFLOAT, &a, &b, 2).starts_with("50.00% of 2 texels differ, 50.00% beyond tolerance"));
+        assert!(change_text(vk::Format::BC1_RGB_UNORM_BLOCK, &a, &b, 2).contains("format not read"));
+    }
+
+    #[test]
+    fn next_record_pairs_same_shape_only() {
+        use super::super::savefmt::{GimgMeta, GimgRec};
+        let rec = |base, fmt, w| GimgRec { base, vkformat: fmt, width: w, height: 4, layers: 1, depth: 1, levels: 1, offset: 0, bytes: 64, fnv: 0 };
+        let r = rec(0x1000, 37, 4);
+        let m = GimgMeta { bytes: 128, recs: vec![rec(0x1000, 37, 4), rec(0x2000, 37, 4)] };
+        assert!(next_record(Some(&m), 3, &r).is_ok());
+        assert!(next_record(Some(&m), 3, &rec(0x3000, 37, 4)).unwrap_err().contains("no record of this base"));
+        assert!(next_record(Some(&m), 3, &rec(0x1000, 38, 4)).unwrap_err().contains("holds it as"));
+        assert!(next_record(None, 3, &r).unwrap_err().contains("no gimg for frame 4"));
     }
 
     #[test]

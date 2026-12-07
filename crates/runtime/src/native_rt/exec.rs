@@ -3555,7 +3555,7 @@ fn exact_all() -> bool {
     (*ON.get_or_init(|| std::env::var("DS_NATIVE_ALONE_EXACT_ALL").ok().as_deref() == Some("1")) || COHERENT.load(Ordering::Relaxed)) && exact_wb()
 }
 
-/// `native set arm 0|1` (A/B; off by default, `DS_NATIVE_ARM=1` on): quiet take windows of the GPU-private allocators
+/// `native set arm 0|1` (A/B; on by default, `DS_NATIVE_ARM=0` off): quiet take windows of the GPU-private allocators
 /// (the engine map's GPU-type `PageAllocator`, `HeapAllocator` and `BucketAllocator`; not textures,
 /// render targets or the frame arena) armed through the host against CPU writes (`Run::arm_round`),
 /// and a take passes over the look of a window whose pages are all still armed: a CPU write there
@@ -3583,8 +3583,14 @@ fn arm_on() -> bool {
     // flips) held the executor's thread off its CPU for over half of its busy time in their slow
     // frames. Off, a walk's three arrivals ran 42.1, 43.9 and 38.6 flips a second against 36.3-38.1,
     // 33.5-36.5 and 37.0-37.8, the hitches over the median 807 ms against 2,612-2,765, the
-    // standing windows the same within 1-5% (runs -182722, -182056, -183138; NATIVE-FINDINGS.md).)
-    alone() && crate::hosted::on() && ::native::exec::ab(&AB_ARM, || std::env::var("DS_NATIVE_ARM").ok().as_deref() == Some("1"))
+    // standing windows the same within 1-5% (runs -182722, -182056, -183138; NATIVE-FINDINGS.md).
+    // Those storms came from the host answering a fault a page at a time (`arm_word`) and our own
+    // stores faulting through it (`own_store`). With both changed, on by default again since
+    // 2026-12-07 afternoon: in four pairs of walks in turn 4,790-5,258 faults a walk and no brake,
+    // the look thread 4.26 ms a flip against 5.98 and its windows 46% fewer, the hitches, the slow
+    // frames' time on a CPU and the windows' rates within the busy PC's spread, runs -123310 to
+    // -130032, NATIVE-FINDINGS.md.)
+    alone() && crate::hosted::on() && ::native::exec::ab(&AB_ARM, || std::env::var("DS_NATIVE_ARM").ok().as_deref() != Some("0"))
 }
 
 /// Flips a window must go unwritten before it is armed, doubled for it each time a CPU write ended
@@ -3626,6 +3632,33 @@ fn arm_budget() -> Duration {
 fn arm_census() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var("DS_NATIVE_ARM_CENSUS").ok().as_deref() == Some("1"))
+}
+
+/// `DS_NATIVE_ARM_WORD` (on; 0 off): with arming on, the host answers a write fault on an armed
+/// page for its whole 64-page word, the window's armed pages made writable at once
+/// (`hosted::set_word_mode`, as main's front end 2 has it). Before, it answered a page at a time,
+/// so a copy filling an armed window of 256 KiB faulted up to 64 times, each fault stopping the
+/// whole process: the arrivals' storms of 4,600-11,800 faults in 16 flips (NATIVE-FINDINGS.md
+/// 2026-12-07, run -122513).
+fn arm_word() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_NATIVE_ARM_WORD").ok().as_deref() != Some("0"))
+}
+
+/// Our own stores into guest memory with arming on (the guest thread's labels, timestamps,
+/// copies and write-backs): the windows they fall in disarmed in this process first
+/// (`hosted::disarm_if_armed`, a protection change of a few microseconds), so the stores do not
+/// fault through the host and stop the whole process (the write-backs' stores faulted 136-2,424
+/// times in 640 flips, run -122513). Whole windows, as a fault answers for one (`arm_word`): the
+/// take that finds the window no longer all armed looks at it from then on. `DS_NATIVE_ARM_OWN=0`:
+/// left to fault as before.
+pub fn own_store(a: u64, len: u64) {
+    static ON: OnceLock<bool> = OnceLock::new();
+    if ARM_IS_ON.load(Ordering::Relaxed) && *ON.get_or_init(|| std::env::var("DS_NATIVE_ARM_OWN").ok().as_deref() != Some("0")) {
+        let wb = 1u64 << (look_shift() + 12);
+        let (lo, hi) = (a & !(wb - 1), a.saturating_add(len.max(1)).next_multiple_of(wb));
+        crate::hosted::disarm_if_armed(lo, hi - lo);
+    }
 }
 
 /// `DS_NATIVE_ARM_PAUSE=<n>`: the brake's pause in flips (`ARM_PAUSE_FLIPS` by default).
@@ -3830,6 +3863,9 @@ fn wb_apply(ptr: usize, heads: usize, k: u64, v: u64) {
         // 2026-12-04 morning), main's caches invalidated once for the page's written span after
         // its stores.)
         let ok = crate::gpu::cp::valid(base, 4096);
+        if ok {
+            own_store(base, 4096);
+        }
         let (mut lo, mut hi) = (usize::MAX, 0usize);
         for w in 0..32usize {
             let mut m = unsafe { std::ptr::read_volatile(rec.add(1 + w)) };
@@ -4343,6 +4379,7 @@ fn guest_send(dev: ash::Device, sem: ash::vk::Semaphore, v: u64, acts: Vec<Guest
                                     let n = (::native::exec::LOD_STATS_BYTES / 4) as usize;
                                     let words: Vec<u32> = (0..n).map(|k| unsafe { std::ptr::read_volatile((p as *const u32).add(k)) }).collect();
                                     if crate::gpu::cp::guest_readable(buf, crate::gpu::lodstats::BUFFER_BYTES) {
+                                        own_store(buf, crate::gpu::lodstats::BUFFER_BYTES);
                                         let (sampled, by_mip) = unsafe { crate::gpu::lodstats::write_measured(buf, &words, slot, None) };
                                         static LOD_LOG: AtomicU64 = AtomicU64::new(0);
                                         let k = LOD_LOG.fetch_add(1, Ordering::Relaxed);
@@ -4358,6 +4395,7 @@ fn guest_send(dev: ash::Device, sem: ash::vk::Semaphore, v: u64, acts: Vec<Guest
                                 }
                                 None => {
                                     if crate::gpu::cp::guest_readable(buf, crate::gpu::lodstats::BUFFER_BYTES) {
+                                        own_store(buf, crate::gpu::lodstats::BUFFER_BYTES);
                                         unsafe { crate::gpu::lodstats::report(buf, 1, reset) };
                                     }
                                 }
@@ -12657,6 +12695,10 @@ impl Run {
                         continue;
                     }
                     self.win_set_armed(win, false);
+                    // (Its pages still armed in the host disarmed with it: left armed, each write to
+                    // one of them later faulted through the host on its own, the window no longer
+                    // ours to pass over.)
+                    crate::hosted::disarm_if_armed(win << sh << 12, 1u64 << sh << 12);
                     if let Some(i) = Self::arm_index(win) {
                         l.quiet[i].store(self.flips as u32 + 1, Ordering::Relaxed);
                         self.win_level[i] = (self.win_level[i] + 1).min(ARM_LEVEL_MAX);
@@ -13746,7 +13788,10 @@ impl Run {
             if self.win_level.len() != nwin {
                 self.win_level = vec![0u8; nwin];
             }
-            crate::info!("native exec: armed windows on");
+            if arm_word() {
+                crate::hosted::set_word_mode();
+            }
+            crate::info!("native exec: armed windows on{}", if arm_word() { " (a write fault answered for its whole window, DS_NATIVE_ARM_WORD=0: a page at a time)" } else { " (a write fault answered a page at a time)" });
         }
         // (The CPU-type heap's arming switched: everything disarmed and the targets made again at
         // this round, so an A/B's phases each start from the same state.)

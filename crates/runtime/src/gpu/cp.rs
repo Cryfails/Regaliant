@@ -1131,6 +1131,8 @@ pub fn native_guest_write(a: u64, data: &[u32]) {
     if !valid(a, 4 * data.len() as u64) {
         return;
     }
+    // (With arming on, the range disarmed here first rather than faulting through the host.)
+    crate::native_rt::exec::own_store(a, 4 * data.len() as u64);
     // (The caches' invalidation once for the slice, after its stores: a copy made meanwhile goes
     // with it. It was once a dword before each store (`wr32`), ~27 million times in a boot's first
     // 10 s; once a slice made no clear change to the gathers' 1-3.6 s, whose cause was their ring
@@ -1159,6 +1161,7 @@ pub fn native_timestamp(a: u64) {
     // (Native on its own: the store alone, without main's front ends and caches.)
     if crate::native_rt::own() {
         if valid(a, 8) {
+            crate::native_rt::exec::own_store(a, 8);
             unsafe { std::ptr::write_volatile(a as *mut u64, gpu_clock()) };
             TS_CPU.fetch_add(1, Ordering::Relaxed);
         }

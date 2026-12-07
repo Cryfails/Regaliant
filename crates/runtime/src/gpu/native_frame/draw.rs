@@ -264,10 +264,9 @@ impl StageIo {
     /// A prepared stage as the lane takes it: the program, its translation, the descriptors it read and the SGPR data.
     pub fn build(insts: &[rdna::Inst], tr: &Translated, code_hash: u64, resources: Vec<Resolved>, reads: Vec<(u64, u64)>, sgpr_data: Vec<u32>) -> StageIo {
         let d = tr.derived();
-        // A global base the old core leaves unsized takes the extent the shader's own loads prove (`proven_extent`:
-        // only this path reads it; the resolved resources the old core sizes its bindings by keep `extent`).
+        // The native range covers every access the shader analysis can prove.
         let resources = resources.into_iter().enumerate().map(|(i, r)| match (r, tr.plan.resources.get(i)) {
-            (Resolved::Global(base, None), Some(res)) if res.kind == rdna::analysis::ResKind::Global => Resolved::Global(base, res.proven_extent.map(u64::from)),
+            (Resolved::Global(base, _), Some(res)) if res.kind == rdna::analysis::ResKind::Global => Resolved::Global(base, res.proven_extent.map(u64::from)),
             (r, _) => r,
         }).collect();
         let mut compare_pairs = Vec::new();
@@ -426,6 +425,7 @@ pub struct StageMem<'a> {
 #[derive(Clone, Debug)]
 pub struct CodeStore {
     pub kind: rdna::analysis::ResKind,
+    pub proven_extent: Option<u32>,
     pub dwords: Vec<rdna::analysis::Prov>,
     pub user: [u32; 32],
     pub code_base: u64,
@@ -1543,6 +1543,9 @@ fn note_stage_writes(io: &StageIo, cx: &mut Ctx<'_>, unknown: &mut Option<&'stat
                 Some(n) => cx.unrun.note(GuestRange { base: v.base, len: n }),
                 None => { unknown.get_or_insert("stage_store_buffer_unbounded"); },
             },
+            Some(Resolved::Global(base, Some(n))) if base.checked_add(*n).is_some() => {
+                cx.unrun.note(GuestRange { base: *base, len: *n });
+            }
             Some(Resolved::Global(..)) => { unknown.get_or_insert("stage_store_pointer"); },
             Some(Resolved::Image(t)) => {
                 cx.images.refused_write_levels(t.base, 0, 0, super::images::texture_layers(&t.raw));
@@ -1763,7 +1766,14 @@ impl DrawLane {
                         }
                     }
                     rdna::analysis::ResKind::Image => found.push(Store::Image(w)),
-                    rdna::analysis::ResKind::Global => { unknown.get_or_insert("stage_store_pointer"); }
+                    rdna::analysis::ResKind::Global => {
+                        let base = u64::from(w[0]) | (u64::from(w[1]) << 32);
+                        if let Some(len) = s.proven_extent.map(u64::from).filter(|len| base.checked_add(*len).is_some()) {
+                            found.push(Store::Buffer(GuestRange { base, len }));
+                        } else {
+                            unknown.get_or_insert("stage_store_pointer");
+                        }
+                    }
                     rdna::analysis::ResKind::ImageTable => { unknown.get_or_insert("stage_store_image_table"); }
                     rdna::analysis::ResKind::Sampler => {}
                 }

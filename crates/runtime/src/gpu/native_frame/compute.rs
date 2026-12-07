@@ -885,6 +885,11 @@ pub const LAYOUT_WRITE: vk::ImageLayout = vk::ImageLayout::GENERAL;
 
 /// An unbounded base pointer is bound as far as the arena holds bytes behind it, at most this many.
 pub const UNBOUNDED_MAX: u64 = 256 << 20;
+
+/// The span from the global base that contains every access of it.
+pub(super) fn global_extent(res: &rdna::analysis::Resource) -> Option<u64> {
+    res.proven_extent.map(u64::from)
+}
 /// The most ranges a consumer asks the walk to read back for one dispatch.
 pub const MAX_ASKS: usize = 16;
 /// The largest range one ask names: the 1 MiB window of the refused word.
@@ -1569,8 +1574,12 @@ impl SeamCompute {
                         }
                         (v.base, v.byte_size(), v.stride, v.index_limit())
                     } else {
-                        (w[0] as u64 | (w[1] as u64) << 32, res.extent.map(u64::from), 0, u32::MAX)
+                        (w[0] as u64 | (w[1] as u64) << 32, global_extent(res), 0, u32::MAX)
                     };
+                    if size.is_none() && !run_all {
+                        let name = if res.kind == ResKind::Global { super::draw::refusal::BUFFER_UNBOUNDED_GLOBAL } else { super::draw::refusal::BUFFER_UNBOUNDED };
+                        return Err(Why::at(name, base));
+                    }
                     let placed = self.place(cx.io.arena, base, size)?;
                     let info = ri + tr::RES_INFO_DWORDS as usize * i;
                     block[info] = placed.bias as u32;
@@ -1953,7 +1962,13 @@ impl SeamCompute {
                         Some(n) => Store::Buffer(GuestRange { base: Vsharp::decode(&w).base, len: n }),
                         None => Store::Unknown("dispatch_store_buffer_unbounded"),
                     },
-                    ResKind::Global => Store::Unknown("dispatch_store_pointer"),
+                    ResKind::Global => {
+                        let base = u64::from(w[0]) | (u64::from(w[1]) << 32);
+                        match global_extent(res).filter(|len| base.checked_add(*len).is_some()) {
+                            Some(len) => Store::Buffer(GuestRange { base, len }),
+                            None => Store::Unknown("dispatch_store_pointer"),
+                        }
+                    }
                     ResKind::Image => Store::Image(w),
                     ResKind::ImageTable => Store::Unknown("dispatch_store_image_table"),
                     ResKind::Sampler => continue,

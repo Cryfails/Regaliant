@@ -455,6 +455,10 @@ mod tests {
 
     #[test]
     fn projection_matches_round9_and_allocates_nothing_after_install() {
+        // The stream selection field answers by the stream switch, a static the tests of the streams, bindings and
+        // proof groups turn on and off under this lock; without it the projection and the round 9 loop can read
+        // different answers for the same field.
+        let _serial = super::super::streams::serial();
         super::super::state::install();
         install();
         let gates = Gates { refused: 0b10, disabled: 0b100, topology: false };

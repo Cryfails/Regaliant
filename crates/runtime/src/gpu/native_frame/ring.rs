@@ -59,6 +59,9 @@ pub const CODE_DESC_GPU_REFUSED: u32 = rdna::translate::ring::CODE_DESC_GPU_REFU
 /// the CPU bound for it does not hold (`addr` is the byte offset from the pointer). The access read 0 or was dropped (the
 /// address form's rule); the hole names that the data was not there.
 pub const CODE_GLOBAL_OUT_OF_EXTENT: u32 = rdna::translate::ring::CODE_GLOBAL_OUT_OF_EXTENT;
+/// A lane gave a 2D-array image instruction a slice outside the layers of the view bound to the image (`addr` the slice's bits, `extra`
+/// the view's layer count): for a 2D T# read as a one-layer 2D array every slice but 0, a texel nothing defines. The draw is marked.
+pub const CODE_IMAGE_SLICE_OUT_OF_RANGE: u32 = rdna::translate::ring::CODE_IMAGE_SLICE_OUT_OF_RANGE;
 /// The hole that follows the first USE entry the replay's strict check after the fence fails: every picture from that command
 /// on rests on a read the CPU's own books do not prove (the replay counts it as not proven).
 pub const RING_TAINTS_AFTER: &str = "ring_taints_after";
@@ -77,6 +80,7 @@ pub fn code_name(code: u32) -> Option<&'static str> {
         CODE_DESC_GPU_LAYOUT => Some("desc_gpu_layout"),
         CODE_DESC_GPU_REFUSED => Some("desc_gpu_refused"),
         CODE_GLOBAL_OUT_OF_EXTENT => Some("global_out_of_extent"),
+        CODE_IMAGE_SLICE_OUT_OF_RANGE => Some("image_slice_out_of_range"),
         // The args job's refusals (`resolve.rs`, `rdna::kernels::JOB_ARGS`; statics, so guards and not patterns).
         c if c == rdna::kernels::CODE_ARGS_VERTEX_WORD => Some("indirect_base_vertex"),
         c if c == rdna::kernels::CODE_ARGS_INSTANCE_WORD => Some("indirect_start_instance"),

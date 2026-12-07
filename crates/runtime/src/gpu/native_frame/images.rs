@@ -105,6 +105,8 @@ pub mod name {
     pub const TARGET_VIEW: &str = "target_view_unmodeled";
     /// The Vulkan device refused the image, its memory or its views.
     pub const IMAGE_CREATE: &str = "image_create_failed";
+    /// More distinct sampler states than the device's `maxSamplerAllocationCount` (never a near sampler in their place).
+    pub const SAMPLER_ALLOCATION_LIMIT: &str = "sampler_allocation_limit";
     /// A cube T# (or a CUBE view of a square array) asks for an image the device does not support as cube compatible for the
     /// format and usage (`vkGetPhysicalDeviceImageFormatProperties` with `CUBE_COMPATIBLE` fails or its limits are short).
     pub const IMAGE_CUBE_UNSUPPORTED: &str = "image_cube_compatible_unsupported";
@@ -1332,6 +1334,9 @@ pub struct NativeImages {
     grown: u64,
     ledger: WriteLedger,
     samplers: HashMap<([u32; 4], bool), vk::Sampler>,
+    /// One VkSampler for each distinct Vulkan state (`rres_sampler::SamplerSpec`, which `create_info` is a function of), shared by every S# word
+    /// set that decodes to it: `samplers` maps words to these, `sampler_states` owns them.
+    sampler_states: HashMap<rres_sampler::SamplerSpec, vk::Sampler>,
     compare_formats: HashMap<vk::Format, bool>,
     staging: Vec<Staging>,
     /// The frame of a session the store is in (0 for the first).
@@ -1769,7 +1774,7 @@ fn family_of_spec(s: &TextureSpec) -> Family {
 
 impl NativeImages {
     pub fn new() -> NativeImages {
-        NativeImages { lax_unread: false, last_sampler_field: "", surfaces: HashMap::new(), parked: HashMap::new(), grown: 0, ledger: WriteLedger::default(), samplers: HashMap::new(), compare_formats: HashMap::new(), staging: Vec::new(), frame_no: 0, graveyard: Vec::new(), stencil_of: HashMap::new(), touches: [0; 3], touches_native: [0; 3], fills: Vec::new(), fill_lines: Vec::new(), meta: metaclear::Pending::default(), overlap: HashMap::new(), alias_last: 0, stand: standin::State::default(), cube_limits: HashMap::new() }
+        NativeImages { lax_unread: false, last_sampler_field: "", surfaces: HashMap::new(), parked: HashMap::new(), grown: 0, ledger: WriteLedger::default(), samplers: HashMap::new(), sampler_states: HashMap::new(), compare_formats: HashMap::new(), staging: Vec::new(), frame_no: 0, graveyard: Vec::new(), stencil_of: HashMap::new(), touches: [0; 3], touches_native: [0; 3], fills: Vec::new(), fill_lines: Vec::new(), meta: metaclear::Pending::default(), overlap: HashMap::new(), alias_last: 0, stand: standin::State::default(), cube_limits: HashMap::new() }
     }
 
     /// Removes `lo..hi` from the proven fills (a write was recorded there).
@@ -2062,11 +2067,22 @@ impl NativeImages {
             self.last_sampler_field = r.field;
             rres_sampler::refusal_name(r)
         })?;
+        // A state made before (another word set, the same Vulkan sampler): no new object.
+        if let Some(&v) = self.sampler_states.get(&spec) {
+            self.samplers.insert((*s, compare), v);
+            return Ok(v);
+        }
+        // Vulkan spec, `VkPhysicalDeviceLimits::maxSamplerAllocationCount`: "the maximum number of sampler objects, as created by
+        // vkCreateSampler, which can simultaneously exist on a device". A state past it is refused by name, never given a near sampler.
+        if self.sampler_states.len() as u64 >= u64::from(c.limits.max_sampler_allocation_count) {
+            return Err(name::SAMPLER_ALLOCATION_LIMIT);
+        }
         let ci = rres_sampler::create_info(&spec);
         let sampler = unsafe { c.device.create_sampler(&ci, None) }.map_err(|e| {
             crate::warn!("native images: vkCreateSampler: {e}");
             name::IMAGE_CREATE
         })?;
+        self.sampler_states.insert(spec, sampler);
         self.samplers.insert((*s, compare), sampler);
         Ok(sampler)
     }
@@ -3648,7 +3664,7 @@ pub fn meets_block(changed: &Arc<BTreeSet<u64>>, start: u64, len: u64) -> bool {
 
 impl Drop for NativeImages {
     fn drop(&mut self) {
-        if self.surfaces.is_empty() && self.parked.is_empty() && self.graveyard.is_empty() && self.samplers.is_empty() && self.staging.is_empty() && self.stand.side.is_empty() {
+        if self.surfaces.is_empty() && self.parked.is_empty() && self.graveyard.is_empty() && self.samplers.is_empty() && self.sampler_states.is_empty() && self.staging.is_empty() && self.stand.side.is_empty() {
             return;
         }
         let c = ctx();
@@ -3662,7 +3678,8 @@ impl Drop for NativeImages {
                 c.device.destroy_image(e.image, None);
                 c.device.free_memory(e.memory, None);
             }
-            for (_, s) in self.samplers.drain() {
+            self.samplers.clear();
+            for (_, s) in self.sampler_states.drain() {
                 c.device.destroy_sampler(s, None);
             }
         }

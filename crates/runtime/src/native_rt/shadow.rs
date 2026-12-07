@@ -1412,22 +1412,36 @@ static AHEAD_TX: OnceLock<Option<std::sync::mpsc::Sender<(u64, u8, u16)>>> = Onc
 pub(crate) static AHEAD_STATS: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
 
 /// Compute programs whose objects the title made (decoded ahead, `created`) or that the walk met,
-/// by identity (`prog_id`): the pipelines' census tells the preparation's pipelines built for
-/// programs the run never made (`made_cs`).
-static MADE_CS: Mutex<Option<std::collections::HashSet<u64>>> = Mutex::new(None);
+/// by identity (`prog_id`), each once, and those noted since the last `take_made_cs`: the
+/// preparation in play starts the kept variants of a program the last run did not make once the
+/// title makes it (`exec::Run::start_made`), and the pipelines' census tells the preparation's
+/// pipelines built for programs the run never made (`made_cs`).
+static MADE_CS: Mutex<Option<(std::collections::HashSet<u64>, Vec<u64>)>> = Mutex::new(None);
+pub(crate) static MADE_CS_ANY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 fn note_made_cs(id: u64) {
-    MADE_CS.lock().get_or_insert_with(Default::default).insert(id);
+    let mut g = MADE_CS.lock();
+    let (all, new) = g.get_or_insert_with(Default::default);
+    if all.insert(id) && new.len() < 1 << 16 {
+        new.push(id);
+        MADE_CS_ANY.store(true, std::sync::atomic::Ordering::Release);
+    }
+}
+
+/// The compute programs made since the last call (`MADE_CS`).
+pub(crate) fn take_made_cs() -> Vec<u64> {
+    MADE_CS_ANY.store(false, std::sync::atomic::Ordering::Release);
+    MADE_CS.lock().as_mut().map(|(_, new)| std::mem::take(new)).unwrap_or_default()
 }
 
 /// Whether the title has made an object of the compute program `id` (or the walk met it).
 pub(crate) fn made_cs(id: u64) -> bool {
-    MADE_CS.lock().as_ref().is_some_and(|a| a.contains(&id))
+    MADE_CS.lock().as_ref().is_some_and(|(a, _)| a.contains(&id))
 }
 
 /// The compute programs made so far (`MADE_CS`).
 pub(crate) fn made_cs_ids() -> Vec<u64> {
-    MADE_CS.lock().as_ref().map(|a| a.iter().copied().collect()).unwrap_or_default()
+    MADE_CS.lock().as_ref().map(|(a, _)| a.iter().copied().collect()).unwrap_or_default()
 }
 
 fn decode_ahead_on() -> bool {

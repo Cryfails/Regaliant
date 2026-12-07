@@ -1547,6 +1547,7 @@ impl NativeStages {
         let (key, key_indirect) = if self.shared_keys {
             let ps_view = ps.as_ref().map(|p| p as &dyn StageView);
             let plain = self.book.shared_key(push_fits, regs, &vs, ps_view, vs_header, ps_header, one_slot, false);
+            if std::env::var_os("DS_DBG_TR").is_some() { eprintln!("DBG draw key {:?} vs={:016x} ps={:016x?} vspec={}", plain, vs.code.hash, ps.as_ref().map(|p| p.code.hash), vs.tr.spec.to_words()); }
             // An indirect draw asks for the base-instance form of the vertex stage (the slot its header names).
             let indirect = match instance {
                 Instance::Slot(_) if one_slot.is_some() => Some(plain.clone()),

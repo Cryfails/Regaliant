@@ -31,10 +31,6 @@ pub mod refusal {
     pub const D16: &str = "buffer_format_d16_unsupported";
     /// A vertex attribute fetch whose value the code uses as no one class or as two.
     pub const ATTR_CLASS_UNKNOWN: &str = "vertex_attr_class_unknown";
-    /// A texel buffer access whose value the code uses as no one class or as two.
-    pub const TEXEL_CLASS_UNKNOWN: &str = "texel_class_unknown";
-    /// The accesses of one V# need two classes.
-    pub const TEXEL_CLASS_MIXED: &str = "texel_class_mixed";
     /// A texel buffer access with a VGPR byte offset, an SGPR byte offset or a stored-through resource whose accesses cannot be
     /// proven whole elements.
     pub const TEXEL_OFFSET_NOT_ELEMENT: &str = "texel_offset_not_element";
@@ -166,15 +162,20 @@ fn decide(accesses: &[Access], formatted: &[usize], res_of: &dyn Fn(u32) -> Opti
             }
         } else {
             out.forms.push((i, Form::Texel));
-            let mut first: Option<NumClass> = None;
-            for a in mine {
+            // One class for the resource: the one every access's code says; when the code says none or two (a value only copied, or
+            // used as two kinds), `NumClass::Any`: the V#'s own format's class decides at the draw, and its unit gives that class's bits.
+            let mut classes = Vec::new();
+            for a in &mine {
                 if a.offen || a.soffset != 128 {
                     return Err(refusal::TEXEL_OFFSET_NOT_ELEMENT);
                 }
-                let class = access_class(a).ok_or(refusal::TEXEL_CLASS_UNKNOWN)?;
-                if *first.get_or_insert(class) != class {
-                    return Err(refusal::TEXEL_CLASS_MIXED);
-                }
+                classes.push(access_class(a));
+            }
+            let class = match classes.first().copied().flatten() {
+                Some(c) if classes.iter().all(|k| *k == Some(c)) => c,
+                _ => NumClass::Any,
+            };
+            for a in mine {
                 out.texels.push(TexelAccess { pc: a.pc, res: i, store: a.store, class, comps: a.comps, idxen: a.idxen, offset: a.offset, own_format: a.own_format });
             }
         }
@@ -240,10 +241,11 @@ mod tests {
     }
 
     #[test]
-    fn a_class_the_code_does_not_name_is_refused_by_name_and_an_mtbuf_format_names_its_own() {
+    fn a_vertex_attribute_class_the_code_does_not_name_is_refused_and_a_texel_buffers_is_the_v_sharps() {
         assert_eq!(plan_of(&[access(2, ALL, IX_VERTEX)], true), Err(refusal::ATTR_CLASS_UNKNOWN));
         assert_eq!(plan_of(&[access(2, I, IX_VERTEX)], true), Err(refusal::ATTR_CLASS_UNKNOWN));
-        assert_eq!(plan_of(&[access(2, ALL, IX_OTHER)], true), Err(refusal::TEXEL_CLASS_UNKNOWN));
+        // A texel buffer's unknown class is the V#'s own (`NumClass::Any`).
+        assert_eq!(plan_of(&[access(2, ALL, IX_OTHER)], true).unwrap().texel_of(0), Some((NumClass::Any, false)));
         let mut m = access(2, ALL, IX_VERTEX);
         // An MTBUF instruction's own format says the class (a format whose number type is unsigned integer).
         let uint = (0..128u16).find(|&id| crate::format::gfx10(id).is_some_and(|f| f.num == crate::format::Num::Uint)).unwrap();
@@ -254,7 +256,7 @@ mod tests {
         x.srsrc = 8;
         let mut y = access(4, U, IX_OTHER);
         y.srsrc = 8;
-        assert_eq!(plan_of(&[x, y], true), Err(refusal::TEXEL_CLASS_MIXED));
+        assert_eq!(plan_of(&[x, y], true).unwrap().texel_of(2), Some((NumClass::Any, false)));
     }
 
     #[test]

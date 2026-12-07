@@ -1543,6 +1543,9 @@ pub(crate) struct T<'a> {
     pub attr_vars: HashMap<u32, (Word, Word)>,
     /// `FORMAT_NATIVE`: the texel buffer array each texel resource reads or writes through (`bind`: its index dword).
     pub texel: HashMap<usize, ImageRes>,
+    /// A texel buffer resource of `NumClass::Any` (the code does not say one class): its sint and uint variables (`texel` holds
+    /// the float one), picked by the class the draw wrote in the second dword of the resource's bind block.
+    pub texel_alts: HashMap<usize, [ImageRes; 2]>,
     pub rt_word3: Option<Word>,
     /// Wave-mask mode: pcs of the mask writes that produce complete masks.
     pub complete: crate::HashSet<u32>,
@@ -3359,6 +3362,7 @@ pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
         fmt_plan: None,
         attr_vars: HashMap::default(),
         texel: HashMap::default(),
+        texel_alts: HashMap::default(),
         rt_word3: None,
         vote: None,
         vote_ctr: None,
@@ -3789,19 +3793,28 @@ pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
                 return Err("texel buffers are elements of the bindless table".into());
             }
             let (class, storage) = fp.texel_of(res).ok_or("a texel resource without accesses")?;
-            let sampled_ty = match class {
-                NumClass::Float => tr.t.f32,
-                NumClass::Sint => tr.t.i32,
-                NumClass::Uint => tr.t.u32,
-                NumClass::Any => return Err("a texel buffer with no class".into()),
-            };
-            tr.b.capability(if storage { Capability::ImageBuffer } else { Capability::SampledBuffer });
-            let img_ty = tr.b.type_image(sampled_ty, spirv::Dim::DimBuffer, 0, 0, 0, if storage { 2 } else { 1 }, spirv::ImageFormat::Unknown, None);
-            let binding = if storage { bindless_storage_binding(BINDLESS_DIM_TEXEL, class) } else { bindless_sampled_binding(BINDLESS_DIM_TEXEL, class) };
-            let v = tr.bindless_array(img_ty, binding);
-            tr.bindings.push(Binding { binding, kind: BindingKind::TexelBuffer(res) });
-            let bind = Some(bind_info_offset(plan) + BIND_INFO_DWORDS * res as u32);
-            tr.texel.insert(res, ImageRes { var: v, img_ty, dim: ImageDim::D2, class, storage, depth: false, mips: false, bind });
+            // A class the code does not say (`NumClass::Any`): one variable of each class, each on its own class's array, and the
+            // draw gives the view the array of the V#'s own format's class (the card's unit gives that class's value).
+            let classes: &[NumClass] = if class == NumClass::Any { &[NumClass::Float, NumClass::Sint, NumClass::Uint] } else { std::slice::from_ref(&class) };
+            let mut made: Vec<ImageRes> = Vec::with_capacity(3);
+            for &class in classes {
+                let sampled_ty = match class {
+                    NumClass::Float => tr.t.f32,
+                    NumClass::Sint => tr.t.i32,
+                    _ => tr.t.u32,
+                };
+                tr.b.capability(if storage { Capability::ImageBuffer } else { Capability::SampledBuffer });
+                let img_ty = tr.b.type_image(sampled_ty, spirv::Dim::DimBuffer, 0, 0, 0, if storage { 2 } else { 1 }, spirv::ImageFormat::Unknown, None);
+                let binding = if storage { bindless_storage_binding(BINDLESS_DIM_TEXEL, class) } else { bindless_sampled_binding(BINDLESS_DIM_TEXEL, class) };
+                let v = tr.bindless_array(img_ty, binding);
+                tr.bindings.push(Binding { binding, kind: BindingKind::TexelBuffer(res) });
+                let bind = Some(bind_info_offset(plan) + BIND_INFO_DWORDS * res as u32);
+                made.push(ImageRes { var: v, img_ty, dim: ImageDim::D2, class, storage, depth: false, mips: false, bind });
+            }
+            tr.texel.insert(res, made[0]);
+            if made.len() == 3 {
+                tr.texel_alts.insert(res, [made[1], made[2]]);
+            }
         }
         tr.fmt_plan = Some(fp);
     }

@@ -1672,6 +1672,23 @@ pub fn buffer(tr: &mut T, ins: &Inst) -> R<()> {
 ///   format load does for the components its format lacks).
 fn native_formatted(tr: &mut T, ins: &Inst, r: usize) -> R<()> {
     if let Some(ir) = tr.texel.get(&r).copied() {
+        // A class the code does not say: the float, sint or uint variable by the class dword the draw wrote in the resource's bind
+        // block (0, 1, 2; another value takes the float one). One uniform switch per instruction, the path that runs is the instruction
+        // translated for that class, as a resource of that class would have it.
+        if let Some([sint, uint]) = tr.texel_alts.get(&r).copied() {
+            let at = ir.bind.ok_or("a texel buffer without its index")? + 1;
+            let class = tr.sgpr_data(at)?;
+            let (merge, b_float, b_sint, b_uint) = (tr.b.id(), tr.b.id(), tr.b.id(), tr.b.id());
+            ok(tr.b.selection_merge(merge, spirv::SelectionControl::NONE))?;
+            ok(tr.b.switch(class, b_float, [(Operand::LiteralBit32(1), b_sint), (Operand::LiteralBit32(2), b_uint)]))?;
+            for (block, variant) in [(b_float, ir), (b_sint, sint), (b_uint, uint)] {
+                e(tr.b.begin_block(Some(block)))?;
+                texel_access(tr, ins, r, variant)?;
+                ok(tr.b.branch(merge))?;
+            }
+            e(tr.b.begin_block(Some(merge)))?;
+            return Ok(());
+        }
         return texel_access(tr, ins, r, ir);
     }
     if !tr.attr_vars.contains_key(&ins.pc) {

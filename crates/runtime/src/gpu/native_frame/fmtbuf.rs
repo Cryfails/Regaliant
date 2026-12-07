@@ -279,20 +279,21 @@ pub fn texel_binding(l: &Limits, storage: bool, m: &Mapped, stride: u32, offset:
 
 /// The texel buffer view a V# gives the accesses of a resource: its Vulkan format and the view's range in bytes (the whole elements
 /// of the V#'s range). Refused by name before any view is made (`texel_binding`, the format mapping, the class the code uses the value
-/// as against the V#'s format's, the device's format features for a sampled or a storage texel buffer). `mine`: the resource's
+/// as against the V#'s format's (`Any`: the V#'s own, returned), the device's format features for a sampled or a storage texel buffer). `mine`: the resource's
 /// accesses; `stride`, `len`, `offset`: the V#'s stride and range and the range's offset in its device buffer. The draw and the
 /// dispatch both make their views here.
 #[allow(clippy::too_many_arguments)]
 pub fn texel_view(
     l: &Limits, supports: &dyn Fn(vk::Format, vk::FormatFeatureFlags) -> bool, v: &crate::gpu::desc::Vsharp, mine: &[&rdna::translate::fmtplan::TexelAccess],
     class: NumClass, storage: bool, stride: u32, len: u64, offset: u64,
-) -> Result<(vk::Format, u64), &'static str> {
+) -> Result<(vk::Format, u64, NumClass), &'static str> {
     if swizzled(v) {
         return Err(refusal::SWIZZLED_ADDRESSING);
     }
     let own = mine.iter().find_map(|t| t.own_format);
     let m = map(own.unwrap_or(u16::from(v.format)), v.dst_sel)?;
-    if m.class != class {
+    // (`NumClass::Any`: the code says no one class, the V#'s own format's is the view's.)
+    if class != NumClass::Any && m.class != class {
         return Err(refusal::TEXEL_CLASS_MISMATCH);
     }
     let want = if storage { vk::FormatFeatureFlags::STORAGE_TEXEL_BUFFER } else { vk::FormatFeatureFlags::UNIFORM_TEXEL_BUFFER };
@@ -306,7 +307,7 @@ pub fn texel_view(
     if range == 0 {
         return Err(refusal::TEXEL_RANGE_EMPTY);
     }
-    Ok((m.format, range))
+    Ok((m.format, range, m.class))
 }
 
 /// The checks of one vertex attribute: its class against the V#'s format, its constant offset against the device's limit, the

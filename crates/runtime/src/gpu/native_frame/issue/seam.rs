@@ -639,8 +639,21 @@ pub struct FrameStart {
     /// 64 KiB guest blocks whose bytes in this frame's list differ from the previous frame's: new, another hash, or
     /// no longer listed. A surface kept from an earlier frame whose range meets one is stale.
     pub changed: Arc<BTreeSet<u64>>,
-    /// The frame that just ended had any hole (a surface it wrote may be only partly right).
-    pub prev_incomplete: bool,
+    /// What the frame that just ended may have written without the image store's record of it (a surface it wrote may be
+    /// only partly right where one of these touched it).
+    pub prev: PrevWrites,
+}
+
+/// What the frame that ended left that the image store cannot see in its own write record: the commands that were refused
+/// or skipped (their writes are the unrun book's) and, in a `--run-all` replay, the commands that ran on unproven data.
+#[derive(Clone, Debug, Default)]
+pub struct PrevWrites {
+    /// A skipped command may have written anywhere (its written ranges are not known): no surface is known whole.
+    pub unknown_writer: bool,
+    /// Guest memory the refused or skipped commands are known to have written: buffer ranges and image memory.
+    pub ranges: Arc<super::arena::RangeSet>,
+    /// Surfaces (guest base) a refused, skipped or tainted command wrote or should have written (the replay's taint book).
+    pub surfaces: Arc<BTreeSet<u64>>,
 }
 
 /// The image operations a program applies to one image resource, by kind. All false: nothing is proven (a resource no
@@ -758,6 +771,8 @@ pub trait ImageStore {
     fn memory_written(&mut self, r: GuestRange) {
         let _ = r;
     }
+    /// A command with no bounded write set can invalidate any pending fill.
+    fn memory_write_unknown(&mut self) {}
     /// A recorded dispatch is proven to have stored `byte` in every byte of the guest range `r`
     /// (`native_frame/fillproof.rs`). A surface this frame has used whose whole extent lies in `r` is cleared to what
     /// the byte means in its format and counts as written; a surface made later in the frame from memory still so

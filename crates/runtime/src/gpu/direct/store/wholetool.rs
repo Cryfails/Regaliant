@@ -31,11 +31,34 @@ impl PairPlan<'_> {
         let ps = self.ps.map_or(1, |p| self.mrt.len() as u64 * p.resources.as_ref().map_or(0, |r| r.len() as u64));
         vs * ps
     }
+
+    /// The factors of the product: the pixel stage's resource variants (image classes and dimensions), its MRT forms, and the
+    /// vertex stage's forms times resource variants.
+    fn factors(&self) -> (u64, u64, u64) {
+        let pres = self.ps.map_or(1, |p| p.resources.as_ref().map_or(0, |r| r.len() as u64));
+        let vs = self.vs.forms.len() as u64 * self.vs.resources.as_ref().map_or(0, |r| r.len() as u64);
+        (pres, self.mrt.len().max(1) as u64, vs)
+    }
+
+    /// The refusal name of a pair over the cap: `image_product_unbuilt` when the pixel stage's image product is its largest factor.
+    pub(super) fn over_cap_name(&self) -> &'static str {
+        let (images, mrt, vs) = self.factors();
+        if images >= mrt && images >= vs { "image_product_unbuilt" } else { "variant_product_over_cap" }
+    }
+
+    /// The line that lists one unbuilt pair with its product (the owner's list of what the image lane must cut).
+    fn unbuilt_line(&self, name: &str) -> String {
+        let (images, mrt, vs) = self.factors();
+        format!("A7 WHOLE_UNBUILT {name} vs={:016x} ps={:016x} records={} pixel_image_variants={images} mrt_forms={mrt} vertex_forms_x_resources={vs} pixel_images={}",
+            self.vs.stage.code_hash, self.ps.map_or(0, |p| p.stage.code_hash), self.count(), self.ps.map_or(0, |p| p.facts.images.len()))
+    }
 }
 
-/// No pair cap: the per-pair limit was a build budget, not a rule of the game. `DS_WHOLE_PAIR_CAP` can still set one to
-/// try a smaller build (a pair over it is the named refusal `variant_product_over_cap`); the set id holds it.
-pub(super) const PAIR_CAP: u64 = u64::MAX;
+/// The records one pair may make in a build (the owner's decision of 12-06: build the 11,046 pairs of 16 records or fewer,
+/// 17.6 GB; the pairs over it stay a named refusal until the image lane cuts their mixes by rule). A pair over it whose largest
+/// factor is the pixel stage's image-class and dimension product is `image_product_unbuilt`, any other is
+/// `variant_product_over_cap`; each is listed with its product. `DS_WHOLE_PAIR_CAP` can set another; the set id holds it.
+pub(super) const PAIR_CAP: u64 = 16;
 
 /// What a record took in the earlier whole-game build (190 GB over 603,617 records), and the size past which a build is not
 /// started (the owner's limit for the store).
@@ -186,7 +209,9 @@ pub(super) fn run_dry(game: &Path, existing: Option<&Path>, device: DeviceFacts)
         let n = plan.count();
         if n > pair_cap() {
             over += 1;
-            *pair_refused.entry("variant_product_over_cap").or_default() += 1;
+            let name = plan.over_cap_name();
+            *pair_refused.entry(name).or_default() += 1;
+            println!("{}", plan.unbuilt_line(name));
             continue;
         }
         sizes.push(n);
@@ -637,7 +662,9 @@ fn run_build(game: &Path, root: &Path, device: DeviceFacts) -> Result<(), String
         let px = pe.stage.view.pixel().ok_or("object_stage_kind")?;
         let plan = PairPlan { vs: ve, ps: Some(pe), mrt: wholeset::mrt_variants(px.export_formats, pe.facts.exports) };
         if plan.count() > cap {
-            *refused_pairs.entry("variant_product_over_cap").or_default() += 1;
+            let name = plan.over_cap_name();
+            *refused_pairs.entry(name).or_default() += 1;
+            println!("{}", plan.unbuilt_line(name));
             continue;
         }
         plans.push(plan);
@@ -650,7 +677,9 @@ fn run_build(game: &Path, root: &Path, device: DeviceFacts) -> Result<(), String
         }
         let plan = PairPlan { vs: ve, ps: None, mrt: Vec::new() };
         if plan.count() > cap {
-            *refused_pairs.entry("variant_product_over_cap").or_default() += 1;
+            let name = plan.over_cap_name();
+            *refused_pairs.entry(name).or_default() += 1;
+            println!("{}", plan.unbuilt_line(name));
             continue;
         }
         plans.push(plan);

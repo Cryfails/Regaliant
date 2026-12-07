@@ -15047,6 +15047,8 @@ impl Run {
                     // (The textures' last uses in flips. Counted by time too (60 a second), under
                     // memory pressure at the load's ~1-3 flips a second every texture looked unused
                     // between two frames: ~20 GiB given back and filled again, run -173719.)
+                    self.img.views_collect(&mut self.ex);
+                    self.img.census_flip(self.ex.images.sparse_unready, self.ex.stats.sparse_made);
                     self.img.now = self.flips;
                     self.grave_flush();
                     // (The title's flip this one is, the numbering the comparison and the traces'

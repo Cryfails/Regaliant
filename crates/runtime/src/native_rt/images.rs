@@ -143,6 +143,58 @@ pub struct IStats {
     pub drain_gaveup: u64,
 }
 
+/// Diagnosis, `DS_NATIVE_VIEW_CENSUS=1`: the views `make_view` made at each flip, their time in
+/// `Exec::image_view`, how many were over an image made for them, at an index made before, and
+/// alike a view alive over the same image (`alive`, by the image's handle: its views' parameters).
+/// A flip of 32 views or 4 ms logged, the totals every 600 flips.
+#[derive(Default)]
+struct ViewCensus {
+    made: u32,
+    ns: u64,
+    alike: u32,
+    fresh: u32,
+    again: u32,
+    storage: u32,
+    total: [u64; 6],
+    heavy: u64,
+    /// By the image's kind (sparse, over main's memory, a slab's, its own memory, other) and
+    /// whether it was made for the view: views and their time; the slow ones (0.25 ms or more)
+    /// counted the same way, the first logged.
+    by_kind: [[u64; 3]; 10],
+    slow_logged: u32,
+    slow_early: u32,
+    /// The views by the long driver calls in progress on other threads while each was made
+    /// (`::native::gpu::DRIVER_CALLS`'s kinds, then none): views, their time, the slow ones.
+    overlap: [[u64; 3]; 5],
+    /// The slow views' time and the executor's thread's time on a CPU in them (ns).
+    slow_on_cpu: [u64; 2],
+    alive: HashMap<u64, Vec<[u32; 11]>>,
+    seen: HashSet<(u32, bool)>,
+}
+
+/// The calling thread's time on a CPU so far, in time-stamp counter cycles (the view census's).
+fn own_cycles() -> u64 {
+    use windows_sys::Win32::System::Threading::GetCurrentThread;
+    use windows_sys::Win32::System::WindowsProgramming::QueryThreadCycleTime;
+    let mut c = 0u64;
+    unsafe { QueryThreadCycleTime(GetCurrentThread(), &mut c) };
+    c
+}
+
+/// `::native::gpu::DRIVER_CALLS` now: each kind's calls done, then started.
+fn driver_calls() -> [[u64; 2]; 4] {
+    use std::sync::atomic::Ordering::Relaxed;
+    ::native::gpu::DRIVER_CALLS.each_ref().map(|k| {
+        let done = k[1].load(Relaxed);
+        [k[0].load(Relaxed), done]
+    })
+}
+
+fn view_census() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_NATIVE_VIEW_CENSUS").is_ok_and(|v| v == "1"))
+}
+
 /// The views and samplers made at heap indices (Ok) or that could not be (Err, with why), by
 /// (index, 0 sampled / 1 storage / 2 sampler); the made ones also flagged in dense tables by
 /// index, which every handle of every draw and dispatch asks (`ensure_view`, `ensure_sampler`)
@@ -277,6 +329,11 @@ pub struct Reg {
     /// Why views could not be made, counted.
     pub why: BTreeMap<String, u64>,
     pub stats: IStats,
+    vc: ViewCensus,
+    /// The views made ahead not yet collected (`views_collect`): each job's image, heap index and
+    /// whether storage; and each image's last job (`retire_one` waits for it).
+    pending_views: HashMap<u64, (ImageKey, u32, bool)>,
+    pending_by_key: HashMap<ImageKey, u64>,
     /// Images whose differing texels were written to the run's folder.
     dumped: HashSet<ImageKey>,
     /// The images at each base (one a class of format: `same_class`).
@@ -1047,6 +1104,10 @@ impl Reg {
     }
 
     pub fn release_unused(&mut self, ex: &mut Exec) -> (u64, u64, u64) {
+        if !self.pending_views.is_empty() {
+            ::native::exec::views_ahead::wait(::native::exec::views_ahead::mark());
+            self.views_collect(ex);
+        }
         let keep: Vec<ImageKey> = self.used.drain().filter(|k| self.images.contains_key(k)).collect();
         let released = self.images.len() as u64;
         unsafe {
@@ -1077,6 +1138,7 @@ impl Reg {
             self.unpin(p, false);
         }
         self.view_users.clear();
+        self.vc.alive.clear();
         self.idx_owner = Default::default();
         self.written_at.clear();
         self.carried.clear();
@@ -1855,6 +1917,11 @@ impl Reg {
     /// indices and attachment views over it made again at their next use. Its bytes, if any.
     /// (`why`: logged for an image over main's memory.)
     fn retire_one(&mut self, ex: &mut Exec, k: ImageKey, why: &str) -> Option<u64> {
+        // (Its views made ahead not yet collected: waited for, so that they go with it.)
+        if let Some(&n) = self.pending_by_key.get(&k) {
+            ::native::exec::views_ahead::wait(n);
+            self.views_collect(ex);
+        }
         let img = self.images.remove(&k)?;
         self.layout_gen += 1;
         self.written_at.remove(&k);
@@ -1897,6 +1964,9 @@ impl Reg {
         let gone: HashSet<vk::ImageView> = views.iter().copied().collect();
         self.views.retain(|v| !gone.contains(v));
         let bytes = img.n.held_bytes();
+        if view_census() {
+            self.vc.alive.remove(&vk::Handle::as_raw(img.n.image));
+        }
         ex.retire_image(img.n, views);
         Some(bytes)
     }
@@ -1990,7 +2060,7 @@ impl Reg {
         let v = self.dummy(ex, vt, storage, view.class)?;
         let binding = if storage { HEAP_STORAGE } else { HEAP_SAMPLED };
         for k in 0..if view.mips { MIP_VIEWS } else { 1 } {
-            ex.heap_put(binding, i + k, v, vk::Sampler::null());
+            ex.heap_put_ordered(binding, i + k, v, vk::Sampler::null());
         }
         self.dummy_at.insert((i, storage));
         self.idx_owner_clear(i, storage);
@@ -2007,6 +2077,7 @@ impl Reg {
     /// Makes the view of heap index `i` (`storage`: of the storage heap) and
     /// puts it there; for a mips view the `MIP_VIEWS` consecutive ones.
     fn make_view(&mut self, ex: &mut Exec, i: u32, storage: bool) -> Result<(), String> {
+        let imgs0 = self.stats.images;
         let (raw, view) = if storage { self.storage.get(&i) } else { self.sampled.get(&i) }.copied().ok_or_else(|| format!("index {i} not given by the registry"))?;
         if matches!(view.dim, ImageDim::D2Msaa | ImageDim::D2MsaaArray) {
             return Err("multisampled".into());
@@ -2090,7 +2161,7 @@ impl Reg {
                 self.views.push(v);
                 self.stats.views += 1;
                 self.stats.stencil_views += 1;
-                ex.heap_put(HEAP_SAMPLED, i, v, vk::Sampler::null());
+                ex.heap_put_ordered(HEAP_SAMPLED, i, v, vk::Sampler::null());
                 self.idx_owner_clear(i, false);
                 return Ok(());
             }
@@ -2210,6 +2281,8 @@ impl Reg {
                 self.dummy_at.insert((i + k, storage));
                 self.dummy(ex, vt, storage, view.class)?
             } else {
+                let ahead = ::native::exec::views_ahead_on();
+                let fallback = if ahead { self.dummy(ex, vt, storage, view.class)? } else { vk::ImageView::null() };
                 let img = &self.images[&key];
                 let (bl, nl) = if storage {
                     ((base_level + k).min(levels_avail - 1), 1)
@@ -2217,13 +2290,83 @@ impl Reg {
                     let last = (t.last_level + 1).clamp(base_level + 1, levels_avail);
                     (base_level, last - base_level)
                 };
+                // (Made on the ahead thread and written into the heap there, the dummy of its type
+                // where it cannot be made; it joins its image's views at the next collection,
+                // `views_collect`.)
+                if ahead {
+                    let tq = super::exec::Tick::now();
+                    let n = ex.image_view_ahead(&img.n, vt, fmt, comps, bl, nl, base_layer, layers, storage, binding, i + k, fallback)?;
+                    self.pending_views.insert(n, (key, i, storage));
+                    self.pending_by_key.insert(key, n);
+                    self.stats.views += 1;
+                    if view_census() {
+                        let c = if storage { [0; 4] } else { [comps.r, comps.g, comps.b, comps.a].map(|c| c.as_raw() as u32) };
+                        let p = [vt.as_raw() as u32, fmt.as_raw() as u32, c[0], c[1], c[2], c[3], bl, nl, base_layer, layers, storage as u32];
+                        let vimg = vk::Handle::as_raw(self.images[&key].n.image);
+                        self.vc_note(vimg, p, tq.elapsed().as_nanos() as u64, self.stats.images != imgs0, i + k, storage);
+                    }
+                    continue;
+                }
+                let (dc0, cy0, tsc0) = if view_census() { (driver_calls(), own_cycles(), unsafe { core::arch::x86_64::_rdtsc() }) } else { ([[0; 2]; 4], 0, 0) };
+                let (vimg, tv) = (vk::Handle::as_raw(img.n.image), super::exec::Tick::now());
                 let v = ex.image_view(&img.n, vt, fmt, comps, bl, nl, base_layer, layers, storage)?;
+                if view_census() {
+                    let (dc1, cy1, tsc1) = (driver_calls(), own_cycles(), unsafe { core::arch::x86_64::_rdtsc() });
+                    // (The thread's cycles against the counter's over the call: its share on a CPU.)
+                    let on_cpu = (cy1.saturating_sub(cy0) as f64 / tsc1.saturating_sub(tsc0).max(1) as f64).min(1.0);
+                    let over: Vec<usize> = (0..4).filter(|&k| dc0[k][0] > dc0[k][1] || dc1[k][0] > dc0[k][0]).collect();
+                    let c = if storage { [0; 4] } else { [comps.r, comps.g, comps.b, comps.a].map(|c| c.as_raw() as u32) };
+                    let p = [vt.as_raw() as u32, fmt.as_raw() as u32, c[0], c[1], c[2], c[3], bl, nl, base_layer, layers, storage as u32];
+                    let ns = tv.elapsed().as_nanos() as u64;
+                    let fresh = self.stats.images != imgs0;
+                    let n = &self.images[&key].n;
+                    let kind = if n.sparse.is_some() {
+                        0
+                    } else if n.pin.is_some() || n.shared {
+                        1
+                    } else if n.slab.is_some() {
+                        2
+                    } else if n.mem != vk::DeviceMemory::null() {
+                        3
+                    } else {
+                        4
+                    };
+                    let slow = ns >= 250_000;
+                    for k in if over.is_empty() { vec![4] } else { over.clone() } {
+                        let o = &mut self.vc.overlap[k];
+                        o[0] += 1;
+                        o[1] += ns;
+                        o[2] += slow as u64;
+                    }
+                    let e = &mut self.vc.by_kind[kind * 2 + fresh as usize];
+                    e[0] += 1;
+                    e[1] += ns;
+                    if slow {
+                        e[2] += 1;
+                        self.vc.slow_on_cpu[0] += ns;
+                        self.vc.slow_on_cpu[1] += (ns as f64 * on_cpu) as u64;
+                        // (The boot's first flips' few, the rest for play.)
+                        let early = self.now < 60;
+                        if (early && self.vc.slow_early < 12) || (!early && self.vc.slow_logged < 80) {
+                            if early {
+                                self.vc.slow_early += 1;
+                            } else {
+                                self.vc.slow_logged += 1;
+                            }
+                            let d = n.desc;
+                            let names = ["sparse binds", "sparse images made ahead", "memory allocations", "pipelines made"];
+                            let during: Vec<&str> = over.iter().map(|&k| names[k]).collect();
+                            crate::info!("native exec: a slow view: {:.2} ms, index {}{} at flip {}, {} image {:#x} {}x{}x{} {:?} ({} levels, {} bytes, {}), view {vt:?} {fmt:?} levels {bl}+{nl} layers {base_layer}+{layers}; on a CPU {:.0}% of it; during {}", ns as f64 / 1e6, i + k, if storage { " (storage)" } else { "" }, self.now, ["a sparse", "main's memory's", "a slab's", "an own memory's", "an"][kind], key.base, d.width, d.height, d.layers, d.format, d.levels, n.bytes, if fresh { "made for it" } else { "made before" }, on_cpu * 100.0, if during.is_empty() { "no long driver call".to_string() } else { during.join(", ") });
+                        }
+                    }
+                    self.vc_note(vimg, p, ns, fresh, i + k, storage);
+                }
                 self.views.push(v);
                 made_views.push(v);
                 self.stats.views += 1;
                 v
             };
-            ex.heap_put(binding, i + k, v, vk::Sampler::null());
+            ex.heap_put_ordered(binding, i + k, v, vk::Sampler::null());
         }
         let owners = &mut self.idx_owner[storage as usize];
         if owners.len() <= i as usize {
@@ -2815,6 +2958,91 @@ impl Reg {
             return None;
         }
         self.dense_get(i, storage).map(|(_, v)| v.class)
+    }
+
+    /// The views made ahead since the last call (`Exec::image_view_ahead`) put with their images'
+    /// (`view_users`, destroyed with them); one that could not be made is made again at its
+    /// index's next use, the dummy written there meanwhile.
+    pub fn views_collect(&mut self, ex: &mut Exec) {
+        if self.pending_views.is_empty() {
+            return;
+        }
+        for (n, r) in ex.views_made() {
+            let Some((key, i, st)) = self.pending_views.remove(&n) else {
+                continue;
+            };
+            if self.pending_by_key.get(&key).is_some_and(|&m| m <= n) {
+                self.pending_by_key.remove(&key);
+            }
+            match r {
+                Ok(v) => {
+                    self.views.push(v);
+                    let users = self.view_users.entry(key).or_default();
+                    match users.iter_mut().find(|e| e.0 == i && e.1 == st) {
+                        Some(e) => e.2.push(v),
+                        None => users.push((i, st, vec![v])),
+                    }
+                }
+                Err(e) => {
+                    self.stats.failed += 1;
+                    *self.why.entry(e.chars().take(60).collect()).or_insert(0) += 1;
+                    if self.stats.failed <= 16 {
+                        crate::warn!("native exec: a view made ahead at index {i}{} not made: {e}", if st { " (storage)" } else { "" });
+                    }
+                    self.made.remove(&(i, st as u32));
+                }
+            }
+        }
+    }
+
+    /// A view `make_view` made, in the census (`view_census`).
+    fn vc_note(&mut self, image: u64, p: [u32; 11], ns: u64, fresh: bool, i: u32, storage: bool) {
+        let vc = &mut self.vc;
+        vc.made += 1;
+        vc.ns += ns;
+        vc.fresh += fresh as u32;
+        vc.storage += storage as u32;
+        if !vc.seen.insert((i, storage)) {
+            vc.again += 1;
+        }
+        let a = vc.alive.entry(image).or_default();
+        if a.contains(&p) {
+            vc.alike += 1;
+        } else {
+            a.push(p);
+        }
+    }
+
+    /// At each flip, the census's (`view_census`): the views made since the last, logged when
+    /// many or slow, and the totals every 600 flips.
+    pub fn census_flip(&mut self, whole: u64, sparse: u64) {
+        if !view_census() {
+            return;
+        }
+        let vc = &mut self.vc;
+        let now = self.now;
+        if vc.made >= 32 || vc.ns >= 4_000_000 {
+            vc.heavy += 1;
+            crate::info!("native exec: views at flip {now} (title flip {}): {} made in {:.2} ms ({} storage), {} over images made for them, {} at indices made before, {} alike a view alive", self.title_flip, vc.made, vc.ns as f64 / 1e6, vc.storage, vc.fresh, vc.again, vc.alike);
+        }
+        let flip = [vc.made as u64, vc.ns, vc.fresh as u64, vc.again as u64, vc.alike as u64, vc.storage as u64];
+        for (t, x) in vc.total.iter_mut().zip(flip) {
+            *t += x;
+        }
+        (vc.made, vc.ns, vc.fresh, vc.again, vc.alike, vc.storage) = (0, 0, 0, 0, 0, 0);
+        if now % 600 == 0 && vc.total[0] > 0 {
+            let t = vc.total;
+            crate::info!("native exec: views by flip {now}: {} made in {:.1} ms ({} storage; {} flips of many), {} over images made for them, {} at indices made before, {} alike a view alive; {} images with views", t[0], t[1] as f64 / 1e6, t[5], vc.heavy, t[2], t[3], t[4], vc.alive.len());
+            let kinds = ["sparse", "main's memory", "slab", "own memory", "other"];
+            let by: Vec<String> = (0..10).filter(|&j| vc.by_kind[j][0] > 0).map(|j| format!("{} {}: {} in {:.1} ms ({} slow)", kinds[j / 2], if j % 2 == 1 { "made for it" } else { "made before" }, vc.by_kind[j][0], vc.by_kind[j][1] as f64 / 1e6, vc.by_kind[j][2])).collect();
+            crate::info!("native exec: views by flip {now}, by image: {}", by.join(", "));
+            let names = ["sparse binds", "sparse images made ahead", "memory allocations", "pipelines made", "no long driver call"];
+            let ov: Vec<String> = (0..5).filter(|&j| vc.overlap[j][0] > 0).map(|j| format!("{}: {} in {:.1} ms ({} slow)", names[j], vc.overlap[j][0], vc.overlap[j][1] as f64 / 1e6, vc.overlap[j][2])).collect();
+            crate::info!("native exec: views by flip {now}, by the driver calls on other threads during them: {}; the slow ones on a CPU {:.1} ms of {:.1}", ov.join(", "), vc.slow_on_cpu[1] as f64 / 1e6, vc.slow_on_cpu[0] as f64 / 1e6);
+            let ld = |a: &[std::sync::atomic::AtomicU64; 3]| a.each_ref().map(|x| x.load(std::sync::atomic::Ordering::Relaxed));
+            let (m, w) = (ld(&::native::exec::views_ahead::MADE), ld(&::native::exec::views_ahead::WAITS));
+            crate::info!("native exec: views by flip {now}: sparse textures made {sparse}, {whole} of them with none of their shape made ahead; views made ahead {} in {:.1} ms ({:.2} at most), the submissions' waits for them {} in {:.1} ms ({:.2} at most)", m[0], m[1] as f64 / 1e6, m[2] as f64 / 1e6, w[0], w[1] as f64 / 1e6, w[2] as f64 / 1e6);
+        }
     }
 
     fn ensure_view(&mut self, ex: &mut Exec, i: u32, storage: bool) -> Result<(), String> {

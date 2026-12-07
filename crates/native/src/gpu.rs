@@ -233,6 +233,34 @@ pub fn fallback_on() -> bool {
     *ON.get_or_init(|| std::env::var("DS_NATIVE_VRAM_FALLBACK").ok().as_deref() != Some("0"))
 }
 
+/// Driver calls that may hold the driver's locks for long, by kind (0 sparse binds, 1 sparse
+/// images made ahead, 2 memory allocations, 3 pipelines made): started and done, for the view
+/// census's overlaps (`DS_NATIVE_VIEW_CENSUS`, the runtime's `native_rt::images`).
+pub static DRIVER_CALLS: [[std::sync::atomic::AtomicU64; 2]; 4] = [const { [const { std::sync::atomic::AtomicU64::new(0) }; 2] }; 4];
+
+/// `f` counted in `DRIVER_CALLS` as kind `k`.
+#[inline]
+pub fn driver_call<T>(k: usize, f: impl FnOnce() -> T) -> T {
+    DRIVER_CALLS[k][0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let r = f();
+    DRIVER_CALLS[k][1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    r
+}
+
+/// Writes a view or sampler into the heap set `set` at `index` of `binding` (`Gpu::heap_put`; the
+/// views made ahead write theirs from their thread, the heap's bindings updated after binding and
+/// so each descriptor from any one thread).
+pub fn heap_write(device: &ash::Device, set: vk::DescriptorSet, binding: u32, index: u32, view: vk::ImageView, sampler: vk::Sampler) {
+    let (ty, layout) = match binding {
+        nabi::HEAP_SAMPLED => (vk::DescriptorType::SAMPLED_IMAGE, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL),
+        nabi::HEAP_STORAGE => (vk::DescriptorType::STORAGE_IMAGE, vk::ImageLayout::GENERAL),
+        _ => (vk::DescriptorType::SAMPLER, vk::ImageLayout::UNDEFINED),
+    };
+    let info = [vk::DescriptorImageInfo { sampler, image_view: view, image_layout: layout }];
+    let w = vk::WriteDescriptorSet::default().dst_set(set).dst_binding(binding).dst_array_element(index).descriptor_type(ty).image_info(&info);
+    unsafe { device.update_descriptor_sets(&[w], &[]) };
+}
+
 /// `vkAllocateMemory`, refused on purpose past `DS_NATIVE_VRAM_REFUSE_MIB` (`REFUSE_PAST`).
 pub fn alloc(d: &ash::Device, ai: &vk::MemoryAllocateInfo<'_>) -> Result<vk::DeviceMemory, vk::Result> {
     use std::sync::atomic::Ordering::Relaxed;
@@ -242,7 +270,7 @@ pub fn alloc(d: &ash::Device, ai: &vk::MemoryAllocateInfo<'_>) -> Result<vk::Dev
             return Err(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY);
         }
     }
-    unsafe { d.allocate_memory(ai, None) }
+    driver_call(2, || unsafe { d.allocate_memory(ai, None) })
 }
 
 /// Whether memory type `mt` is device-local (`LOCAL_TYPES`).
@@ -2286,14 +2314,7 @@ impl Gpu {
     /// Puts a view or sampler into the heap at `index` (`HEAP_SAMPLED`,
     /// `HEAP_STORAGE` or `HEAP_SAMPLERS`).
     pub fn heap_put(&self, binding: u32, index: u32, view: vk::ImageView, sampler: vk::Sampler) {
-        let (ty, layout) = match binding {
-            nabi::HEAP_SAMPLED => (vk::DescriptorType::SAMPLED_IMAGE, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL),
-            nabi::HEAP_STORAGE => (vk::DescriptorType::STORAGE_IMAGE, vk::ImageLayout::GENERAL),
-            _ => (vk::DescriptorType::SAMPLER, vk::ImageLayout::UNDEFINED),
-        };
-        let info = [vk::DescriptorImageInfo { sampler, image_view: view, image_layout: layout }];
-        let w = vk::WriteDescriptorSet::default().dst_set(self.heap_set).dst_binding(binding).dst_array_element(index).descriptor_type(ty).image_info(&info);
-        unsafe { self.device.update_descriptor_sets(&[w], &[]) };
+        heap_write(&self.device, self.heap_set, binding, index, view, sampler);
     }
 
     /// A mirror of guest bytes [base, base + size) (sparse binding needed).

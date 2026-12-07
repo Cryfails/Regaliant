@@ -50,7 +50,7 @@ pub fn submitted_at(value: u64) -> Option<u64> {
 }
 pub use share::{share_usage, SlotHandle, SHARE_SLOTS};
 pub use gfx::{build_gfx, gpl_in_play, shared_sets_on, BuiltGfx, DrawArgs, DynState, GfxDesc, GfxLibs, GfxPipe, Targets, JOIN_EXAMPLE, JOIN_WHY};
-pub use images::{block_of, tex_less, ImageArena, ImageDesc, NImage, Paged, SLAB_BYTES, TOP_ALONE_VIEWS};
+pub use images::{block_of, tex_less, views_ahead, views_ahead_on, ImageArena, ImageDesc, NImage, Paged, SLAB_BYTES, TOP_ALONE_VIEWS};
 use ash::vk;
 use defer::Cmds;
 use std::collections::VecDeque;
@@ -514,11 +514,11 @@ pub fn build_compute(f: &PipeFactory, hash: u64, insts: &[rdna::Inst], plan: &rd
                 s.make(d, 'c', k.get(), &|cache, flags| {
                     let mut i = info[0];
                     i.flags = flags;
-                    unsafe { d.create_compute_pipelines(cache, &[i], None) }.map(|v| v[0]).map_err(|(_, e)| e)
+                    crate::gpu::driver_call(3, || unsafe { d.create_compute_pipelines(cache, &[i], None) }).map(|v| v[0]).map_err(|(_, e)| e)
                 })
                 .map(|(p, _)| p)
             }
-            None => unsafe { d.create_compute_pipelines(f.pcache, &info, None) }.map(|v| v[0]).map_err(|(_, e)| e),
+            None => crate::gpu::driver_call(3, || unsafe { d.create_compute_pipelines(f.pcache, &info, None) }).map(|v| v[0]).map_err(|(_, e)| e),
         };
         unsafe { d.destroy_shader_module(sm, None) };
         r.map_err(|e| format!("compute pipeline: {e:?}"))
@@ -671,7 +671,8 @@ enum QOp {
     Bind { sb: crate::gpu::SparseBinds, sem: vk::Semaphore, value: u64, waits: Vec<(vk::Semaphore, u64)> },
     /// Command buffers on `queue` after `waits` (each before all commands), signalling `sem` at
     /// `value`, once the host writes begun before `host` are done (`host_writes`).
-    Submit { queue: vk::Queue, cbs: Vec<SubCb>, waits: Vec<(vk::Semaphore, u64)>, sem: vk::Semaphore, value: u64, host: u64 },
+    /// (And once the views made ahead sent before `views` are written, `images::views_ahead`.)
+    Submit { queue: vk::Queue, cbs: Vec<SubCb>, waits: Vec<(vk::Semaphore, u64)>, sem: vk::Semaphore, value: u64, host: u64, views: u64 },
     /// The recording worker's results (`RecWorker::rx`), handed over before the first submission
     /// with a batch of its: the thread waits for the batches, the executor goes on.
     Results(std::sync::mpsc::Receiver<(u64, Result<Vec<vk::CommandBuffer>, String>)>),
@@ -738,7 +739,7 @@ impl Submitter {
                             let tb = Instant::now();
                             let r = {
                                 let _q = crate::gpu::queue_lock();
-                                unsafe { device.queue_bind_sparse(bind_queue, &info, vk::Fence::null()) }.map_err(|e| format!("bind sparse: {e:?}"))
+                                crate::gpu::driver_call(0, || unsafe { device.queue_bind_sparse(bind_queue, &info, vk::Fence::null()) }).map_err(|e| format!("bind sparse: {e:?}"))
                             };
                             let ns = tb.elapsed().as_nanos() as u64;
                             BIND_TIMES[0].fetch_add(1, Ordering::Relaxed);
@@ -750,10 +751,12 @@ impl Submitter {
                             }
                             r
                         }
-                        QOp::Submit { queue, cbs: parts, waits, sem, value, host } => (|| {
-                            // (Its copies' bytes written first: a wait not in the thread's own time.)
+                        QOp::Submit { queue, cbs: parts, waits, sem, value, host, views } => (|| {
+                            // (Its copies' bytes written first, and its views: waits not in the
+                            // thread's own time.)
                             let th = Instant::now();
                             wait_host_writes(host);
+                            images::views_ahead::wait(views);
                             waited += th.elapsed().as_nanos() as u64;
                             let mut cbs = Vec::with_capacity(parts.len());
                             for p in parts {
@@ -2290,7 +2293,7 @@ impl Exec {
         self.value += 1;
         if submit_thread_on() {
             let (queue, sem, value) = (self.gpu.queue, self.timeline, self.value);
-            self.sub_send(QOp::Submit { queue, cbs: Vec::new(), waits: vec![(s, v)], sem, value, host: 0 })?;
+            self.sub_send(QOp::Submit { queue, cbs: Vec::new(), waits: vec![(s, v)], sem, value, host: 0, views: 0 })?;
         } else {
             let (ws, wv, ss, sv) = ([s], [v], [self.timeline], [self.value]);
             let stages = [vk::PipelineStageFlags::ALL_COMMANDS];
@@ -2335,7 +2338,7 @@ impl Exec {
         j.value += 1;
         let (sem, jv) = (j.sem, j.value);
         if submit_thread_on() {
-            self.sub_send(QOp::Submit { queue, cbs: Vec::new(), waits, sem, value: jv, host: 0 })?;
+            self.sub_send(QOp::Submit { queue, cbs: Vec::new(), waits, sem, value: jv, host: 0, views: 0 })?;
         } else {
             let ws: Vec<vk::Semaphore> = waits.iter().map(|w| w.0).collect();
             let wv: Vec<u64> = waits.iter().map(|w| w.1).collect();
@@ -3612,7 +3615,7 @@ impl Exec {
                 }
             }
             let waits: Vec<(vk::Semaphore, u64)> = wait_sems.iter().copied().zip(wait_vals.iter().copied()).collect();
-            self.sub_send(QOp::Submit { queue, cbs: all, waits, sem, value: val, host: host_writes::mark() })?;
+            self.sub_send(QOp::Submit { queue, cbs: all, waits, sem, value: val, host: host_writes::mark(), views: views_ahead::mark() })?;
         } else {
             let all: Vec<vk::CommandBuffer> = all.into_iter().filter_map(|c| if let SubCb::Cb(c) = c { Some(c) } else { None }).collect();
             let vals = [val];
@@ -3625,6 +3628,7 @@ impl Exec {
             }
             let si = [si0.push_next(&mut ts)];
             wait_host_writes(host_writes::mark());
+            views_ahead::wait(views_ahead::mark());
             let _q = crate::gpu::queue_lock();
             vkr(unsafe { self.gpu.device.queue_submit(queue, &si, vk::Fence::null()) }, "submit")?;
         }

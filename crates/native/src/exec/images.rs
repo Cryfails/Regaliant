@@ -498,6 +498,120 @@ impl PageArena {
     }
 }
 
+/// Views made on the ahead thread (`SparseAhead`, `views_ahead_on`): its view jobs sent and
+/// done (each a view made and written into the heap, or a view written), and a submission's wait
+/// for those sent before it (`wait`), as `host_writes` for the copies' bytes.
+pub mod views_ahead {
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::{Condvar, Mutex};
+    use std::time::{Duration, Instant};
+
+    static SENT: AtomicU64 = AtomicU64::new(0);
+    static DONE: AtomicU64 = AtomicU64::new(0);
+    static WAITING: AtomicBool = AtomicBool::new(false);
+    static LOCK: Mutex<()> = Mutex::new(());
+    static CV: Condvar = Condvar::new();
+    /// The waits that waited, their time and the longest (ns); the views made on the thread, their
+    /// time and the longest (ns).
+    pub static WAITS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+    pub static MADE: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+    /// A job's number, sent next.
+    pub(crate) fn next() -> u64 {
+        SENT.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    /// The jobs sent so far: a submission's mark.
+    pub fn mark() -> u64 {
+        SENT.load(Ordering::SeqCst)
+    }
+
+    /// The jobs done so far.
+    pub fn done() -> u64 {
+        DONE.load(Ordering::SeqCst)
+    }
+
+    /// Job `n` done (the jobs are done in order).
+    pub(crate) fn finish(n: u64) {
+        DONE.store(n, Ordering::SeqCst);
+        if WAITING.load(Ordering::SeqCst) {
+            let _g = LOCK.lock().unwrap_or_else(|p| p.into_inner());
+            CV.notify_all();
+        }
+    }
+
+    /// Waits until the jobs to `mark` are done. Whether it waited.
+    pub fn wait(mark: u64) -> bool {
+        if DONE.load(Ordering::SeqCst) >= mark {
+            return false;
+        }
+        let t = Instant::now();
+        let mut g = LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let mut said = false;
+        while DONE.load(Ordering::SeqCst) < mark {
+            WAITING.store(true, Ordering::SeqCst);
+            g = CV.wait_timeout(g, Duration::from_millis(20)).unwrap_or_else(|p| p.into_inner()).0;
+            if !said && t.elapsed() >= Duration::from_secs(5) {
+                said = true;
+                eprintln!("native exec: a submission waits {} s for the views made ahead (done to {} of {mark})", t.elapsed().as_secs(), DONE.load(Ordering::SeqCst));
+            }
+        }
+        WAITING.store(false, Ordering::SeqCst);
+        let ns = t.elapsed().as_nanos() as u64;
+        WAITS[0].fetch_add(1, Ordering::Relaxed);
+        WAITS[1].fetch_add(ns, Ordering::Relaxed);
+        WAITS[2].fetch_max(ns, Ordering::Relaxed);
+        true
+    }
+}
+
+/// `DS_NATIVE_DRY_WHOLE=1`: a sparse texture with none of its shape made ahead is made whole, as
+/// before (`Exec::make_image_as`).
+fn dry_whole() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_NATIVE_DRY_WHOLE").ok().as_deref() == Some("1"))
+}
+
+/// `DS_NATIVE_VIEWS_AHEAD=0`: the executor makes its views and writes the heap itself, as before
+/// (`SparseAhead`'s view jobs).
+pub fn views_ahead_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_NATIVE_VIEWS_AHEAD").ok().as_deref() != Some("0"))
+}
+
+/// A view as `Exec::image_view` makes it, its parameters worked out (`Exec::view_make`).
+#[derive(Clone, Copy)]
+pub struct ViewMake {
+    image: vk::Image,
+    view_type: vk::ImageViewType,
+    format: vk::Format,
+    components: vk::ComponentMapping,
+    range: vk::ImageSubresourceRange,
+    storage: bool,
+    /// A minimum level of detail of 1 (a texture held without its top level, `tex_less`).
+    min_lod: bool,
+}
+
+impl ViewMake {
+    fn make(&self, d: &ash::Device) -> Result<vk::ImageView, String> {
+        let mut usage = vk::ImageViewUsageCreateInfo::default().usage(if self.storage { vk::ImageUsageFlags::STORAGE } else { vk::ImageUsageFlags::SAMPLED });
+        let mut ci = vk::ImageViewCreateInfo::default().image(self.image).view_type(self.view_type).format(self.format).components(if self.storage { vk::ComponentMapping::default() } else { self.components }).subresource_range(self.range).push_next(&mut usage);
+        let mut min = vk::ImageViewMinLodCreateInfoEXT::default().min_lod(1.0);
+        if self.min_lod {
+            ci = ci.push_next(&mut min);
+        }
+        vkr(unsafe { d.create_image_view(&ci, None) }, "image view")
+    }
+}
+
+/// The ahead thread's jobs: a sparse texture's image of a shape, a view made and written into the
+/// heap (`fallback` written where it cannot be made), a view written.
+enum AheadJob {
+    Sparse(ImageDesc, SparseCreate),
+    View { n: u64, make: ViewMake, binding: u32, index: u32, fallback: vk::ImageView },
+    Write { n: u64, binding: u32, index: u32, view: vk::ImageView },
+}
+
 /// What a sparse texture's image is made with (`SparseAhead`'s jobs).
 #[derive(Clone, Copy)]
 struct SparseCreate {
@@ -505,6 +619,28 @@ struct SparseCreate {
     extent: vk::Extent3D,
     layers: u32,
     usage: vk::ImageUsageFlags,
+}
+
+impl SparseCreate {
+    /// The image's create info (shared by the queue families `families` where there are two).
+    fn info<'a>(&self, desc: &ImageDesc, families: &'a [u32]) -> vk::ImageCreateInfo<'a> {
+        let ci = vk::ImageCreateInfo::default()
+            .flags(self.flags)
+            .image_type(vk::ImageType::TYPE_2D)
+            .format(desc.format)
+            .extent(self.extent)
+            .mip_levels(desc.levels.max(1))
+            .array_layers(self.layers)
+            .samples(vk::SampleCountFlags::TYPE_1)
+            .tiling(vk::ImageTiling::OPTIMAL)
+            .usage(self.usage)
+            .initial_layout(vk::ImageLayout::UNDEFINED);
+        if families.len() > 1 {
+            ci.sharing_mode(vk::SharingMode::CONCURRENT).queue_family_indices(families)
+        } else {
+            ci
+        }
+    }
 }
 
 /// Sparse textures' images made ahead by shape on a thread of their own: creating one took the
@@ -516,41 +652,93 @@ struct SparseCreate {
 /// against 10 and 24 without sparse textures; made ahead 11 and 19 against 14 and 21 (runs
 /// -232753 to -235813, NATIVE-FINDINGS.md 2026-12-07).
 struct SparseAhead {
-    tx: std::sync::mpsc::Sender<(ImageDesc, SparseCreate)>,
+    tx: std::sync::mpsc::Sender<AheadJob>,
     ready: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<ImageDesc, Vec<vk::Image>>>>,
+    /// The views made by the view jobs, not yet taken (`Exec::views_made`): each job's number and
+    /// its view, or why it could not be made.
+    views: std::sync::Arc<std::sync::Mutex<Vec<(u64, Result<vk::ImageView, String>)>>>,
     /// Each shape's spares wanted, and those asked for not yet taken (ready or being made).
     want: std::collections::HashMap<ImageDesc, (u32, u32)>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
 impl SparseAhead {
-    fn start(d: ash::Device, families: Vec<u32>) -> SparseAhead {
-        let (tx, rx) = std::sync::mpsc::channel::<(ImageDesc, SparseCreate)>();
+    fn start(d: ash::Device, families: Vec<u32>, heap: vk::DescriptorSet) -> SparseAhead {
+        use std::sync::atomic::Ordering::Relaxed;
+        let (tx, rx) = std::sync::mpsc::channel::<AheadJob>();
         let ready: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<ImageDesc, Vec<vk::Image>>>> = Default::default();
-        let r = ready.clone();
+        let views: std::sync::Arc<std::sync::Mutex<Vec<(u64, Result<vk::ImageView, String>)>>> = Default::default();
+        let (r, vs) = (ready.clone(), views.clone());
         let thread = std::thread::Builder::new()
             .name("native-sparse-ahead".into())
             .spawn(move || {
-                for (desc, c) in rx {
-                    let ci = vk::ImageCreateInfo::default()
-                        .flags(c.flags)
-                        .image_type(vk::ImageType::TYPE_2D)
-                        .format(desc.format)
-                        .extent(c.extent)
-                        .mip_levels(desc.levels.max(1))
-                        .array_layers(c.layers)
-                        .samples(vk::SampleCountFlags::TYPE_1)
-                        .tiling(vk::ImageTiling::OPTIMAL)
-                        .usage(c.usage)
-                        .initial_layout(vk::ImageLayout::UNDEFINED);
-                    let ci = if families.len() > 1 { ci.sharing_mode(vk::SharingMode::CONCURRENT).queue_family_indices(&families) } else { ci };
-                    if let Ok(img) = unsafe { d.create_image(&ci, None) } {
+                // (The view jobs before the images: a view waits for no more than one image being
+                // made. Made by the executor while this thread made an image, a view waited for the
+                // driver's lock between them, ~0.27-0.35 ms against ~0.02 alone, ~0.9-1.0 s of the
+                // executor's thread a walk, runs -165053 and -170030. But an image of a shape with
+                // none left ready goes first, one a round: behind every view, 207 textures were
+                // made whole for want of one against 71, run -171307.)
+                let mut jobs: std::collections::VecDeque<AheadJob> = std::collections::VecDeque::new();
+                let mut images: std::collections::VecDeque<(ImageDesc, SparseCreate)> = std::collections::VecDeque::new();
+                let make_image = |desc: ImageDesc, c: SparseCreate| {
+                    let ci = c.info(&desc, &families);
+                    if let Ok(img) = crate::gpu::driver_call(1, || unsafe { d.create_image(&ci, None) }) {
                         r.lock().unwrap_or_else(|e| e.into_inner()).entry(desc).or_default().push(img);
+                    }
+                };
+                loop {
+                    if jobs.is_empty() && images.is_empty() {
+                        match rx.recv() {
+                            Ok(j) => jobs.push_back(j),
+                            Err(_) => break,
+                        }
+                    }
+                    while let Ok(j) = rx.try_recv() {
+                        match j {
+                            AheadJob::Sparse(desc, c) => images.push_back((desc, c)),
+                            j => jobs.push_back(j),
+                        }
+                    }
+                    let mut made = false;
+                    if !jobs.is_empty() {
+                        let none_ready = {
+                            let g = r.lock().unwrap_or_else(|e| e.into_inner());
+                            images.iter().position(|(d, _)| g.get(d).is_none_or(|v| v.is_empty()))
+                        };
+                        if let Some((desc, c)) = none_ready.and_then(|i| images.remove(i)) {
+                            make_image(desc, c);
+                            made = true;
+                        }
+                    }
+                    while let Some(j) = jobs.pop_front() {
+                        match j {
+                            AheadJob::Sparse(desc, c) => images.push_back((desc, c)),
+                            AheadJob::View { n, make, binding, index, fallback } => {
+                                let t = std::time::Instant::now();
+                                let v = make.make(&d);
+                                let ns = t.elapsed().as_nanos() as u64;
+                                views_ahead::MADE[0].fetch_add(1, Relaxed);
+                                views_ahead::MADE[1].fetch_add(ns, Relaxed);
+                                views_ahead::MADE[2].fetch_max(ns, Relaxed);
+                                crate::gpu::heap_write(&d, heap, binding, index, *v.as_ref().unwrap_or(&fallback), vk::Sampler::null());
+                                vs.lock().unwrap_or_else(|e| e.into_inner()).push((n, v));
+                                views_ahead::finish(n);
+                            }
+                            AheadJob::Write { n, binding, index, view } => {
+                                crate::gpu::heap_write(&d, heap, binding, index, view, vk::Sampler::null());
+                                views_ahead::finish(n);
+                            }
+                        }
+                    }
+                    if !made {
+                        if let Some((desc, c)) = images.pop_front() {
+                            make_image(desc, c);
+                        }
                     }
                 }
             })
             .ok();
-        SparseAhead { tx, ready, want: std::collections::HashMap::new(), thread }
+        SparseAhead { tx, ready, views, want: std::collections::HashMap::new(), thread }
     }
 
     /// A sparse image of `desc` made ahead, None when none is ready; more asked for either way.
@@ -562,7 +750,7 @@ impl SparseAhead {
             None => w.0 = (w.0 * 2).clamp(2, 32),
         }
         while w.1 < w.0 {
-            if self.tx.send((*desc, c)).is_err() {
+            if self.tx.send(AheadJob::Sparse(*desc, c)).is_err() {
                 break;
             }
             w.1 += 1;
@@ -574,6 +762,11 @@ impl SparseAhead {
         drop(self.tx);
         if let Some(t) = self.thread {
             let _ = t.join();
+        }
+        for (_, v) in self.views.lock().unwrap_or_else(|e| e.into_inner()).drain(..) {
+            if let Ok(v) = v {
+                unsafe { d.destroy_image_view(v, None) };
+            }
         }
         for (_, v) in self.ready.lock().unwrap_or_else(|e| e.into_inner()).drain() {
             for i in v {
@@ -594,7 +787,8 @@ pub struct ImageArena {
     helper: Option<SlabHelper>,
     /// Sparse textures' images made ahead (`SparseAhead`).
     sparse_ahead: Option<SparseAhead>,
-    /// Sparse textures made whole as none of their shape was made ahead yet.
+    /// Sparse textures with none of their shape made ahead yet (made here, or whole with
+    /// `DS_NATIVE_DRY_WHOLE=1`).
     pub sparse_unready: u64,
     /// The slab being drained (`set_draining`): no new image is placed there.
     draining: Option<u32>,
@@ -1025,11 +1219,21 @@ impl Exec {
         let tc = std::time::Instant::now();
         if sparse {
             let c = SparseCreate { flags, extent, layers, usage };
-            let (dev, fam) = (self.gpu.device.clone(), self.gpu.share_families.clone());
-            let image = self.images.sparse_ahead.get_or_insert_with(|| SparseAhead::start(dev, fam)).take(d, c);
-            let Some(image) = image else {
-                self.images.sparse_unready += 1;
-                return Err("none of its shape made ahead yet".into());
+            // (None of its shape ready: made here, sparse still, rather than whole: whole, its
+            // levels not streamed in held video memory too. `DS_NATIVE_DRY_WHOLE=1` makes it whole,
+            // as before: 71 textures a walk, 178-207 once the views went ahead of the images on
+            // the ahead thread, runs -171307 and -171741.)
+            let image = match self.ahead().take(d, c) {
+                Some(image) => image,
+                None if dry_whole() => {
+                    self.images.sparse_unready += 1;
+                    return Err("none of its shape made ahead yet".into());
+                }
+                None => {
+                    self.images.sparse_unready += 1;
+                    let ci = c.info(d, &self.gpu.share_families);
+                    vkr(crate::gpu::driver_call(1, || unsafe { self.gpu.device.create_image(&ci, None) }), "sparse image")?
+                }
             };
             self.stats.sparse_ns[0] += tc.elapsed().as_nanos() as u64;
             let r = self.sparse_setup(image, d, usage, depth);
@@ -1459,6 +1663,51 @@ impl Exec {
     /// A view of `img` (`storage`: a storage view, else sampled).
     #[allow(clippy::too_many_arguments)]
     pub fn image_view(&self, img: &NImage, view_type: vk::ImageViewType, format: vk::Format, components: vk::ComponentMapping, base_level: u32, levels: u32, base_layer: u32, layers: u32, storage: bool) -> Result<vk::ImageView, String> {
+        self.view_make(img, view_type, format, components, base_level, levels, base_layer, layers, storage).make(&self.gpu.device)
+    }
+
+    /// `image_view`'s view made on the ahead thread and written into the heap at `index` of
+    /// `binding` there (`fallback` where it cannot be made), before any submission sent after this
+    /// (`views_ahead::wait`): its job's number (`views_made`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn image_view_ahead(&mut self, img: &NImage, view_type: vk::ImageViewType, format: vk::Format, components: vk::ComponentMapping, base_level: u32, levels: u32, base_layer: u32, layers: u32, storage: bool, binding: u32, index: u32, fallback: vk::ImageView) -> Result<u64, String> {
+        let make = self.view_make(img, view_type, format, components, base_level, levels, base_layer, layers, storage);
+        let n = views_ahead::next();
+        self.ahead().tx.send(AheadJob::View { n, make, binding, index, fallback }).map_err(|_| "the ahead thread is gone".to_string())?;
+        Ok(n)
+    }
+
+    /// `heap_put`, the sampled and storage heaps' writes in order with the views made ahead
+    /// (`views_ahead_on`).
+    pub fn heap_put_ordered(&mut self, binding: u32, index: u32, view: vk::ImageView, sampler: vk::Sampler) {
+        if views_ahead_on() && binding != rdna::translate::native::HEAP_SAMPLERS {
+            let n = views_ahead::next();
+            if self.ahead().tx.send(AheadJob::Write { n, binding, index, view }).is_ok() {
+                return;
+            }
+            views_ahead::finish(n);
+        }
+        self.heap_put(binding, index, view, sampler);
+    }
+
+    /// The views the ahead thread made since the last call: each job's number and its view, or
+    /// why it could not be made (`image_view_ahead`).
+    pub fn views_made(&mut self) -> Vec<(u64, Result<vk::ImageView, String>)> {
+        match &self.images.sparse_ahead {
+            Some(a) => std::mem::take(&mut *a.views.lock().unwrap_or_else(|e| e.into_inner())),
+            None => Vec::new(),
+        }
+    }
+
+    /// The ahead thread, started at its first job.
+    fn ahead(&mut self) -> &mut SparseAhead {
+        let (dev, fam, heap) = (&self.gpu.device, &self.gpu.share_families, self.gpu.heap_set);
+        self.images.sparse_ahead.get_or_insert_with(|| SparseAhead::start(dev.clone(), fam.clone(), heap))
+    }
+
+    /// `image_view`'s parameters worked out.
+    #[allow(clippy::too_many_arguments)]
+    fn view_make(&self, img: &NImage, view_type: vk::ImageViewType, format: vk::Format, components: vk::ComponentMapping, base_level: u32, levels: u32, base_layer: u32, layers: u32, storage: bool) -> ViewMake {
         // (Levels past the image's chain, `chain_levels`: its last level, as 1x1 as theirs.)
         let have = img.desc.levels.max(1);
         let base_level = base_level.min(have - 1);
@@ -1473,13 +1722,7 @@ impl Exec {
             (base_level, levels)
         };
         let range = vk::ImageSubresourceRange { aspect_mask: img.aspect, base_mip_level: base_level, level_count: levels.max(1), base_array_layer: base_layer, layer_count: layers.max(1) };
-        let mut usage = vk::ImageViewUsageCreateInfo::default().usage(if storage { vk::ImageUsageFlags::STORAGE } else { vk::ImageUsageFlags::SAMPLED });
-        let mut ci = vk::ImageViewCreateInfo::default().image(img.image).view_type(view_type).format(format).components(if storage { vk::ComponentMapping::default() } else { components }).subresource_range(range).push_next(&mut usage);
-        let mut min = vk::ImageViewMinLodCreateInfoEXT::default().min_lod(1.0);
-        if top_left && base_level == 0 {
-            ci = ci.push_next(&mut min);
-        }
-        vkr(unsafe { self.gpu.device.create_image_view(&ci, None) }, "image view")
+        ViewMake { image: img.image, view_type, format, components, range, storage, min_lod: top_left && base_level == 0 }
     }
 
     /// A sampled view of a depth-stencil image's stencil aspect (read as an

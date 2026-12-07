@@ -281,7 +281,7 @@ fn stage_module(dev: &ash::Device, code: &[u32]) -> Result<vk::ShaderModule, Str
 }
 
 fn create_one(dev: &ash::Device, cache: vk::PipelineCache, info: vk::GraphicsPipelineCreateInfo) -> Result<vk::Pipeline, vk::Result> {
-    unsafe { dev.create_graphics_pipelines(cache, &[info], None) }.map(|v| v[0]).map_err(|(_, e)| e)
+    crate::gpu::driver_call(3, || unsafe { dev.create_graphics_pipelines(cache, &[info], None) }).map(|v| v[0]).map_err(|(_, e)| e)
 }
 
 /// Set 0's bindings a stage may take in the libraries' shared layout, from its base: the vertex
@@ -782,11 +782,11 @@ pub fn build_gfx(f: &super::PipeFactory, vh: u64, ph: u64, vs: (&[rdna::Inst], &
             s.make(dev, 'g', k.get(), &|cache, flags| {
                 let mut i = info[0];
                 i.flags = flags;
-                unsafe { dev.create_graphics_pipelines(cache, &[i], None) }.map(|v| v[0]).map_err(|(_, e)| e)
+                crate::gpu::driver_call(3, || unsafe { dev.create_graphics_pipelines(cache, &[i], None) }).map(|v| v[0]).map_err(|(_, e)| e)
             })
             .map(|(p, _)| p)
         }
-        None => unsafe { dev.create_graphics_pipelines(f.pcache, &info, None) }.map(|v| v[0]).map_err(|(_, e)| e),
+        None => crate::gpu::driver_call(3, || unsafe { dev.create_graphics_pipelines(f.pcache, &info, None) }).map(|v| v[0]).map_err(|(_, e)| e),
     };
     unsafe {
         dev.destroy_shader_module(vm, None);

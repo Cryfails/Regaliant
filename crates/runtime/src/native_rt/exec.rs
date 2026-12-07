@@ -15130,13 +15130,22 @@ impl Run {
                         let linked: Vec<u64> = self.gfx.values().flatten().filter(|g| g.shared).map(|g| g.pipeline.as_raw()).collect();
                         let whole: Vec<u64> = self.gfx.values().flatten().filter(|g| !g.shared).map(|g| g.pipeline.as_raw()).collect();
                         let comp: Vec<u64> = self.pipes.values().flatten().map(|p| p.pipeline.as_raw()).collect();
-                        // (Built ahead and not taken yet: the look-ahead's and the preparation's.)
-                        let (mut ahead_cs, mut ahead_gfx, mut prep_left) = (Vec::new(), Vec::new(), 0);
+                        // (Built ahead and not taken yet: the look-ahead's and the preparation's,
+                        // the dispatches' split by whether the look-ahead has met their program in
+                        // this run, else whether the title made an object of it, and the programs
+                        // not made.)
+                        let (mut ahead_cs, mut ahead_met, mut ahead_made, mut ahead_gfx, mut prep_left) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), 0);
+                        let mut unmet = HashSet::new();
                         if let Some(pb) = self.prebuild.as_ref() {
                             for (k, o) in pb.done.0.lock().iter() {
-                                match o {
-                                    PreOut::Cs(Ok(b)) => ahead_cs.push(b.pipeline.as_raw()),
-                                    PreOut::Gfx(Ok(b)) => ahead_gfx.push(b.pipeline.as_raw()),
+                                match (k, o) {
+                                    (PreKey::Cs(ck), PreOut::Cs(Ok(b))) if pb.seen.contains(&ck.0) => ahead_met.push(b.pipeline.as_raw()),
+                                    (PreKey::Cs(ck), PreOut::Cs(Ok(b))) if super::shadow::made_cs(ck.0) => ahead_made.push(b.pipeline.as_raw()),
+                                    (PreKey::Cs(ck), PreOut::Cs(Ok(b))) => {
+                                        ahead_cs.push(b.pipeline.as_raw());
+                                        unmet.insert(ck.0);
+                                    }
+                                    (_, PreOut::Gfx(Ok(b))) => ahead_gfx.push(b.pipeline.as_raw()),
                                     _ => {}
                                 }
                                 prep_left += pb.prep_keys.contains(k) as usize;
@@ -15144,10 +15153,10 @@ impl Run {
                         }
                         let m = |v: &[u64]| ::native::gpu::pipeline_mem(v).0;
                         let (vi, vs, ps, fo, lk, wh, cs) = (m(&h[0]), m(&h[1]), m(&h[2]), m(&h[3]), m(&linked), m(&whole), m(&comp));
-                        let (acs, agx) = (m(&ahead_cs), m(&ahead_gfx));
+                        let (acs, amet, amade, agx) = (m(&ahead_cs), m(&ahead_met), m(&ahead_made), m(&ahead_gfx));
                         let all = ::native::gpu::pipeline_mem(&[]).1;
                         let f = |x: (u64, u64), n: usize| format!("{:.1} MiB ({} of {n})", x.0 as f64 / (1u64 << 20) as f64, x.1);
-                        crate::info!("native exec: the pipelines' memory as the driver reports it: {:.1} MiB in {} pipelines; libraries: vertex stages {}, pixel stages {}, vertex inputs and fragment outputs {}; linked {}; whole {}; compute {}; built ahead and not taken: compute {}, graphics {} ({prep_left} of them the preparation's)", all.0 as f64 / (1u64 << 20) as f64, all.1, f(vs, h[1].len()), f(ps, h[2].len()), f((vi.0 + fo.0, vi.1 + fo.1), h[0].len() + h[3].len()), f(lk, linked.len()), f(wh, whole.len()), f(cs, comp.len()), f(acs, ahead_cs.len()), f(agx, ahead_gfx.len()));
+                        crate::info!("native exec: the pipelines' memory as the driver reports it: {:.1} MiB in {} pipelines; libraries: vertex stages {}, pixel stages {}, vertex inputs and fragment outputs {}; linked {}; whole {}; compute {}; built ahead and not taken: compute {} of programs the look-ahead met, {} of programs the title made and it has not met, {} of {} programs the title has not made, graphics {} ({prep_left} of them the preparation's)", all.0 as f64 / (1u64 << 20) as f64, all.1, f(vs, h[1].len()), f(ps, h[2].len()), f((vi.0 + fo.0, vi.1 + fo.1), h[0].len() + h[3].len()), f(lk, linked.len()), f(wh, whole.len()), f(cs, comp.len()), f(amet, ahead_met.len()), f(amade, ahead_made.len()), f(acs, ahead_cs.len()), unmet.len(), f(agx, ahead_gfx.len()));
                     }
                 } else if continuous() && !WINDOWS.load(Ordering::Relaxed) && (self.flips % 600 == 0 || self.last_rep.as_ref().is_none_or(|r| r.at.elapsed() >= Duration::from_secs(10))) {
                     self.report_time();

@@ -1411,6 +1411,20 @@ static AHEAD_TX: OnceLock<Option<std::sync::mpsc::Sender<(u64, u8, u16)>>> = Onc
 /// code had changed since (decoded again), and the time decoding ahead (ns).
 pub(crate) static AHEAD_STATS: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
 
+/// Compute programs whose objects the title made (decoded ahead, `created`) or that the walk met,
+/// by identity (`prog_id`): the pipelines' census tells the preparation's pipelines built for
+/// programs the run never made (`made_cs`).
+static MADE_CS: Mutex<Option<std::collections::HashSet<u64>>> = Mutex::new(None);
+
+fn note_made_cs(id: u64) {
+    MADE_CS.lock().get_or_insert_with(Default::default).insert(id);
+}
+
+/// Whether the title has made an object of the compute program `id` (or the walk met it).
+pub(crate) fn made_cs(id: u64) -> bool {
+    MADE_CS.lock().as_ref().is_some_and(|a| a.contains(&id))
+}
+
 fn decode_ahead_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| walk_thread() && std::env::var("DS_NATIVE_DECODE_AHEAD").ok().as_deref() != Some("0"))
@@ -1438,6 +1452,9 @@ pub(crate) fn created(addr: u64, kind: u8, rsrc2: u32) {
                     let t = Instant::now();
                     match read_and_make(key.1, key.0, key.2) {
                         Ok((mut p, end)) => {
+                            if key.1 == 0 {
+                                note_made_cs(p.id);
+                            }
                             p.insts = Vec::new();
                             AHEAD.lock().get_or_insert_with(HashMap::new).insert(key, (Box::new(p), end));
                             AHEAD_STATS[0].fetch_add(1, Relaxed);
@@ -1489,6 +1506,9 @@ fn program(st: &mut State, kind: u8, addr: u64, user_sgprs: u16) -> Option<(&'st
         if super::prep::on() && crate::gpu::cp::guest_readable(addr, size as u64) {
             super::prep::note_program(p.id, kind, user_sgprs, unsafe { std::slice::from_raw_parts(addr as *const u32, size / 4) });
         }
+    }
+    if let (0, Ok((p, _))) = (kind, &made) {
+        note_made_cs(p.id);
     }
     let made = match made {
         Ok(x) => Some(x),

@@ -29,6 +29,8 @@ pub(crate) struct Request {
     compute: bool,
     /// `shared`: build the input's programs into the shared store (`sharedtool`), listing them under this save name.
     shared: Option<String>,
+    /// `whole-dry <game-folder> [<existing-shared-root>]` or `whole <game-folder> <new-root>`: the whole-game store (`wholetool`).
+    whole: Option<super::wholetool::Verb>,
     /// `lax` (test side only): the same into a NEW lax store root from a lax capture (`lax.rs`), each entry recording its forms.
     lax: bool,
     input: PathBuf,
@@ -38,9 +40,19 @@ pub(crate) struct Request {
 
 impl Request {
     pub(crate) fn parse(args: &mut impl Iterator<Item = String>) -> Result<Self, String> {
-        let usage = "usage: --native-objects build|reload <input> <store> <family> | prepare <input> <store> | compute <input> <store> | shared <input> <shared-root> <save-name> | lax <lax-input> <new-lax-root> <save-name>";
+        let usage = "usage: --native-objects build|reload <input> <store> <family> | prepare <input> <store> | compute <input> <store> | shared <input> <shared-root> <save-name> | whole-dry <game-folder> [<shared-root>] | whole <game-folder> <new-root> | lax <lax-input> <new-lax-root> <save-name>";
+        let first = args.next();
+        if let Some(verb) = first.as_deref().and_then(super::wholetool::Verb::parse) {
+            let input: PathBuf = args.next().filter(|p| !p.is_empty() && !p.starts_with("--")).ok_or(usage)?.into();
+            let store: PathBuf = match (verb, args.next().filter(|p| !p.is_empty() && !p.starts_with("--"))) {
+                (_, Some(p)) => p.into(),
+                (super::wholetool::Verb::Dry, None) => PathBuf::new(),
+                (super::wholetool::Verb::Build | super::wholetool::Verb::Compute, None) => return Err(usage.into()),
+            };
+            return Ok(Self { build: false, prepare: false, compute: false, shared: None, whole: Some(verb), lax: false, input, store, family: Family(0, 0) });
+        }
         let mut lax = false;
-        let (build, prepare, compute, shared) = match args.next().as_deref() {
+        let (build, prepare, compute, shared) = match first.as_deref() {
             Some("build") => (true, false, false, false),
             Some("reload") => (false, false, false, false),
             Some("prepare") => (false, true, false, false),
@@ -57,7 +69,7 @@ impl Request {
         // The prepare verb covers every family of the capture, so it takes none; the shared verb takes a save name instead.
         let name = if shared { Some(args.next().filter(|n| !n.is_empty() && !n.starts_with("--")).ok_or(usage)?) } else { None };
         let family = if prepare || compute || shared { Family(0, 0) } else { args.next().ok_or(usage)?.parse()? };
-        Ok(Self { build, prepare, compute, shared: name, lax, input, store, family })
+        Ok(Self { build, prepare, compute, shared: name, whole: None, lax, input, store, family })
     }
 }
 
@@ -407,7 +419,7 @@ fn canonical_plain(mut program: Program) -> Result<Program, String> {
         vertex = Some(id.spec.vertex);
     }
     // Read before the ids are projected: only a record of a saved frame carries the draw's own render target classes.
-    let saved = program.from_saved_frame();
+    let saved = program.classes_explicit();
     program.store_ids = program.store_ids.into_iter().map(NativeTag::projected).collect();
     let ps_inputs = program.ps.as_ref().map(|ps| pixel_input_controls(&program.vs.header, &ps.header)).transpose()?;
     if let Some(inputs) = vertex {
@@ -943,6 +955,9 @@ fn run(request: Request, protected: &Path, default_store: &Path) -> Result<(), S
     translator_gate(trcache::translator_switch())?;
     if std::env::var_os("DS_SPIRV_NONCE").is_some() {
         return Err("DS_SPIRV_NONCE is set".into());
+    }
+    if let Some(verb) = request.whole {
+        return super::wholetool::run_verb(verb, &request.input, &request.store);
     }
     let input = independent_path(&independent_path(&request.input, protected)?, default_store)?;
     let store = independent_path(&independent_path(&request.store, protected)?, default_store)?;
@@ -1986,7 +2001,7 @@ mod tests {
         assert!(!output.exists(), "use a fresh B005 store folder");
         let reference_before = existing(&reference);
         for build in [true, false] {
-            run(Request { build, prepare: false, compute: false, shared: None, lax: false, input: input.clone(), store: output.clone(), family }, &cache, &cache).unwrap();
+            run(Request { build, prepare: false, compute: false, shared: None, whole: None, lax: false, input: input.clone(), store: output.clone(), family }, &cache, &cache).unwrap();
         }
 
         let identity = Identity::query(runtime_vk::ctx());

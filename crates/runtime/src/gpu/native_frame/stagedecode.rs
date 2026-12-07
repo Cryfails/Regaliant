@@ -235,6 +235,9 @@ struct Planned {
     formats: u64,
     /// The image resources depth-comparison sampling instructions use.
     compared: u64,
+    /// The instruction-side facts of the plan's plain image resources (`rdna::translate::mimg_facts`), by resource index:
+    /// the dimensions the code names and whether it samples with a filter or a comparison. Empty when the plan has none.
+    images: Vec<(usize, rdna::translate::MimgFacts)>,
 }
 
 /// Why a stage did not prepare: the draw's refusal name and the detail (the old core's text is gone: the detail names
@@ -333,6 +336,34 @@ impl StageView for NativeStage {
     }
 }
 
+/// A stage as the whole-game set's key sees it: the program and a translation (the key reads no descriptor and no data).
+#[derive(Clone)]
+pub(crate) struct KeyStage {
+    code: Arc<Code>,
+    tr: Arc<Translated>,
+}
+
+impl StageView for KeyStage {
+    fn insts(&self) -> &[rdna::Inst] {
+        &self.code.insts
+    }
+    fn code_hash(&self) -> u64 {
+        self.code.hash
+    }
+    fn spec(&self) -> &Spec {
+        &self.tr.spec
+    }
+    fn output(&self) -> &Output {
+        &self.tr.out
+    }
+    fn plan(&self) -> &Plan {
+        &self.tr.plan
+    }
+    fn translation_key(&self) -> u64 {
+        self.tr.key
+    }
+}
+
 impl NativeStage {
     pub fn io(&self) -> StageIo {
         let mut io = StageIo::build(&self.code.insts, &self.tr, self.code.hash, self.resources.clone(), self.reads.clone(), self.sgpr_data.clone());
@@ -351,7 +382,7 @@ pub fn push_fits(outs: &[&Output]) -> bool {
 /// The image resources (a bit each) that depth-comparison sampling instructions use: only for them does the
 /// translation depend on whether the image is a depth view. (`image_sample_c*` and `image_gather4_c*`, not
 /// `image_get_lod`.)
-fn compared_images(insts: &[rdna::Inst], plan: &Plan) -> u64 {
+pub(crate) fn compared_images(insts: &[rdna::Inst], plan: &Plan) -> u64 {
     let mut mask = 0u64;
     for i in insts {
         let Some(name) = i.name() else { continue };
@@ -377,7 +408,7 @@ fn translated(insts: &[rdna::Inst], out: Output, plan: &Arc<Plan>, plan_key: u64
         .collect();
     atomic_res.sort_unstable();
     atomic_res.dedup();
-    Translated { out, plan: Arc::clone(plan), key: plan_key ^ spec_hash.rotate_left(1), atomic_res, spec, derived: std::sync::OnceLock::new() }
+    Translated { out, plan: Arc::clone(plan), key: plan_key ^ spec_hash.rotate_left(1), atomic_res, spec, derived: std::sync::OnceLock::new(), agnostic: std::sync::OnceLock::new() }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -517,6 +548,8 @@ struct KeyInputs {
     pixel: Option<(u64, u64, Option<u64>)>,
     in_control: u32,
     controls: Vec<u32>,
+    /// The key names the whole-game set's entry (`Origin::GameFile`), not a saved frame's.
+    game_file: bool,
 }
 
 /// The shader objects found beside stage code, the keys made, and the code hashes seen (shared by the native stages
@@ -565,7 +598,7 @@ impl Book {
     #[allow(clippy::too_many_arguments)]
     pub fn shared_key(
         &mut self, push_fits: PushFits, regs: &Regs, vs: &dyn StageView, ps: Option<&dyn StageView>, vs_header: Option<(u64, u8)>,
-        ps_header: Option<(u64, u8)>, instance_slot: Option<u8>,
+        ps_header: Option<(u64, u8)>, instance_slot: Option<u8>, game_file: bool,
     ) -> Result<u64, &'static str> {
         // A shader object of another stage kind beside the code would be a different program: it has no record.
         if vs_header.is_some_and(|(_, kind)| kind != 2) || ps_header.is_some_and(|(_, kind)| kind != 1) {
@@ -582,13 +615,14 @@ impl Book {
             pixel: ps.map(|p| (p.code_hash(), p.translation_key(), ps_header.map(|h| h.0))),
             in_control,
             controls: (0..(in_control & 0x3f).min(32)).map(|i| ctx(0x191 + i)).collect(),
+            game_file,
         };
         if let Some(found) = self.keys.get(&inputs) {
             return *found;
         }
-        let made = fromsave::shared_key_with(
+        let made = fromsave::shared_key_origin(
             push_fits, prim, &Stage { prepared: vs, header: vs_header.map(|h| h.0) },
-            ps.map(|prepared| Stage { prepared, header: ps_header.map(|h| h.0) }).as_ref(), &ctx, instance_slot,
+            ps.map(|prepared| Stage { prepared, header: ps_header.map(|h| h.0) }).as_ref(), &ctx, instance_slot, game_file,
         );
         self.keys.insert(inputs, made);
         made
@@ -617,6 +651,8 @@ pub struct NativeStages {
     decoded: HashMap<u64, Arc<Code>>,
     plans: HashMap<(u64, u16, u16), Result<Arc<Planned>, &'static str>>,
     translations: HashMap<(u64, u64), Vec<Arc<Translated>>>,
+    /// A stage's whole-game form (`rt_form`) by its translation's key: a function of the stage's code and spec alone.
+    rt_forms: HashMap<u64, Result<Option<Arc<Translated>>, &'static str>>,
     /// The arena-reading part of the stage decodes of this frame, by everything it is a function of.
     memo: HashMap<MemoKey, Memo>,
     /// Words the decode reads, in order (address, bytes): one stage's.
@@ -633,6 +669,133 @@ pub struct NativeStages {
     stand_now: Vec<StandIn>,
     /// The detail of the last refusal.
     pub last_error: Option<&'static str>,
+}
+
+/// The fields every graphics stage's spec has from the engine's options and the device alone.
+pub(crate) fn common_spec_of(device: &DeviceFacts, stage: StageKind) -> Spec {
+    let o = &OPTIONS;
+    let marks = device.marks;
+    Spec {
+        stage,
+        user_sgprs: 0,
+        user_base: 0,
+        code_base: 0,
+        wave64: false,
+        ps_input_addr: 0,
+        ps_inputs: Vec::new(),
+        barycentric: false,
+        bary_gs: false,
+        mrt: [MrtSpec::default(); 8],
+        cs_local_size: [1, 1, 1],
+        cs_rsrc2: 0,
+        resources: Vec::new(),
+        binding_base: 0,
+        probe: None,
+        dump: None,
+        force_dispatcher: false,
+        dispatcher_for_loops: false,
+        dom_nest: o.dom_nest,
+        reg_vars: o.reg_vars,
+        lane_guards: o.lane_guards,
+        mip_views: o.mip_views,
+        lod_stats: false,
+        lod_lean: false,
+        early_tests: false,
+        early_ok: false,
+        per_lane: false,
+        lane_votes: false,
+        lockstep_off: false,
+        sg_waves: false,
+        sg_appends: false,
+        known_active: o.known_active,
+        hw_bounds: device.robust2_null,
+        base_instance_sgpr: None,
+        sgpr_pc: None,
+        addresses: false,
+        batched: false,
+        write_marks: marks,
+        marks_untouched: device.marks_untouched,
+        touch_test: device.touch_test,
+        pkrtz_rtz: o.pkrtz_rtz,
+        bindless: false,
+        mark_twice: false,
+        touch_twice: false,
+        part_twice: false,
+        dep_loads: false,
+        marks_part: device.marks_part,
+        marks_held: device.marks_held,
+        sgpr_ubo: o.sgpr_ubo,
+        gpu_loads: 0,
+        gpu_res: 0,
+        pt_linear: false,
+        outlier: None,
+    }
+}
+
+/// The spec of a vertex stage of the game's own shader file (no draw): the engine's options and the device as a draw's
+/// stage has them, the stage's own user data count and wave size, and its form (`instance_slot`: the plain form, or the
+/// base-instance form of an indirect draw, which takes the start instance from user SGPR `NGG_USER_BASE + slot`).
+pub(crate) fn file_vertex_spec(device: &DeviceFacts, user_sgprs: u16, wave64: bool, instance_slot: Option<u8>) -> Spec {
+    let mut spec = common_spec_of(device, StageKind::Vertex);
+    spec.user_sgprs = user_sgprs;
+    spec.user_base = NGG_USER_BASE;
+    spec.wave64 = wave64;
+    spec.base_instance_sgpr = instance_slot.map(|k| NGG_USER_BASE + u16::from(k));
+    spec
+}
+
+/// The spec of a pixel stage of the game's own shader file, as `pixel_spec` makes it from the registers: SPI_SHADER_COL_FORMAT
+/// (`export_formats`, four bits a slot) and the render target class of each slot (`classes`, the canonical form: a typed
+/// export format names its own, the 32-bit ones the render target's), the interpolants, the early test bit.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn file_pixel_spec(
+    device: &DeviceFacts, user_sgprs: u16, wave64: bool, input_addr: u32, early_tests: bool, export_formats: u32,
+    classes: [u8; 8], ps_inputs: Vec<PsInput>,
+) -> Spec {
+    let mut spec = common_spec_of(device, StageKind::Fragment);
+    spec.user_sgprs = user_sgprs;
+    spec.user_base = 0;
+    spec.wave64 = wave64;
+    spec.ps_input_addr = input_addr;
+    spec.barycentric = device.barycentric;
+    spec.bary_gs = device.bary_gs;
+    spec.binding_base = PS_BINDING_BASE;
+    spec.ps_inputs = ps_inputs;
+    for (m, slot) in spec.mrt.iter_mut().enumerate() {
+        *slot = MrtSpec { export_format: ((export_formats >> (4 * m)) & 0xF) as u8, class: classes[m] };
+    }
+    spec.early_tests = early_tests;
+    spec
+}
+
+/// The render target classes of a pixel stage in the form the whole-game set holds (`NativeStages::uniform_class_stage`):
+/// the slots with an untyped export format (1, 2, 3, 9) that the code exports take one class, the class of the slots that
+/// have a target (`ColorSelect::mask`), 0 when none has; an untyped slot the code does not export is 0. Targets of different
+/// classes are `mrt_untyped_classes_mixed`. Slots of any other export format are left as they are.
+fn uniform_mrt(mrt: &[MrtSpec; 8], select: &targets::ColorSelect) -> Result<[MrtSpec; 8], &'static str> {
+    let untyped = |m: usize| matches!(mrt[m].export_format, 1 | 2 | 3 | 9);
+    let mut uniform: Option<u8> = None;
+    for m in (0..8).filter(|&m| untyped(m) && select.mask(m) != 0) {
+        match uniform {
+            None => uniform = Some(mrt[m].class),
+            Some(u) if u != mrt[m].class => return Err("mrt_untyped_classes_mixed"),
+            Some(_) => {}
+        }
+    }
+    let uniform = uniform.unwrap_or(0);
+    let mut out = *mrt;
+    for m in (0..8).filter(|&m| untyped(m)) {
+        out[m].class = if select.mrt_mask & (1 << m) != 0 { uniform } else { 0 };
+    }
+    Ok(out)
+}
+
+/// The run-time buffer form of the replay's keys (the whole-game store's): a stage whose typed buffers the draw's
+/// descriptors name by format is also keyed with each of them read at run time (`FORMAT_RT`), the form the whole set holds.
+static WHOLE_RT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn set_whole_rt(on: bool) {
+    WHOLE_RT.store(on, std::sync::atomic::Ordering::Relaxed);
 }
 
 impl Default for NativeStages {
@@ -660,6 +823,7 @@ impl NativeStages {
             decoded: HashMap::new(),
             plans: HashMap::new(),
             translations: HashMap::new(),
+            rt_forms: HashMap::new(),
             memo: HashMap::new(),
             log: RefCell::new(Vec::new()),
             none: Unrun::default(),
@@ -757,7 +921,12 @@ impl NativeStages {
         let made = if plan.errors.is_empty() {
             let formats = if plan.resources.iter().any(|r| r.kind == ResKind::Buffer) { crate::gpu::desc::format_resources(&code.insts, &plan) } else { 0 };
             let compared = compared_images(&code.insts, &plan);
-            Ok(Arc::new(Planned { plan: Arc::new(plan), formats, compared }))
+            let images = if plan.resources.iter().any(|r| r.kind == ResKind::Image) {
+                rdna::translate::mimg_facts(&code.insts, &plan).into_iter().filter(|(i, _)| plan.resources[*i].kind == ResKind::Image).collect()
+            } else {
+                Vec::new()
+            };
+            Ok(Arc::new(Planned { plan: Arc::new(plan), formats, compared, images }))
         } else {
             Err("plan_errors")
         };
@@ -816,63 +985,7 @@ impl NativeStages {
 
     /// The fields every graphics stage's spec has from the engine's options and the device alone.
     fn common_spec(&self, stage: StageKind) -> Spec {
-        let o = &OPTIONS;
-        let marks = self.device.marks;
-        Spec {
-            stage,
-            user_sgprs: 0,
-            user_base: 0,
-            code_base: 0,
-            wave64: false,
-            ps_input_addr: 0,
-            ps_inputs: Vec::new(),
-            barycentric: false,
-            bary_gs: false,
-            mrt: [MrtSpec::default(); 8],
-            cs_local_size: [1, 1, 1],
-            cs_rsrc2: 0,
-            resources: Vec::new(),
-            binding_base: 0,
-            probe: None,
-            dump: None,
-            force_dispatcher: false,
-            dispatcher_for_loops: false,
-            dom_nest: o.dom_nest,
-            reg_vars: o.reg_vars,
-            lane_guards: o.lane_guards,
-            mip_views: o.mip_views,
-            lod_stats: false,
-            lod_lean: false,
-            early_tests: false,
-            early_ok: false,
-            per_lane: false,
-            lane_votes: false,
-            lockstep_off: false,
-            sg_waves: false,
-            sg_appends: false,
-            known_active: o.known_active,
-            hw_bounds: self.device.robust2_null,
-            base_instance_sgpr: None,
-            sgpr_pc: None,
-            addresses: false,
-            batched: false,
-            write_marks: marks,
-            marks_untouched: self.device.marks_untouched,
-            touch_test: self.device.touch_test,
-            pkrtz_rtz: o.pkrtz_rtz,
-            bindless: false,
-            mark_twice: false,
-            touch_twice: false,
-            part_twice: false,
-            dep_loads: false,
-            marks_part: self.device.marks_part,
-            marks_held: self.device.marks_held,
-            sgpr_ubo: o.sgpr_ubo,
-            gpu_loads: 0,
-            gpu_res: 0,
-            pt_linear: false,
-            outlier: None,
-        }
+        common_spec_of(&self.device, stage)
     }
 
     /// One stage up to its spec: its program, plan, the descriptors the CPU can read and their specs.
@@ -1195,6 +1308,106 @@ impl NativeStages {
         Ok(SgprBlock { words: data, loads })
     }
 
+    /// The stage as the whole-game set holds it: each typed buffer read at run time (`FORMAT_RT`) and each unfiltered image
+    /// of the class its bound T# names (`NumClass::Any`). None when the stage is already in that form. Err: a buffer whose
+    /// format has no run-time form (`translate::rt_format_entry` is 0) stays keyed by its own format and is refused by that
+    /// name, and an image whose T# TYPE is not the dimension the code names (the MIMG DIM, `translate::dims_of_mimg`) is
+    /// `image_type_not_dim`.
+    ///
+    /// Per draw: one lookup by the stage's translation key; the form is made, translated and kept once per distinct spec.
+    fn rt_stage(&mut self, stage: &NativeStage) -> Result<Option<KeyStage>, &'static str> {
+        let made = match self.rt_forms.get(&stage.tr.key) {
+            Some(found) => found.clone(),
+            None => {
+                let made = self.rt_form(stage);
+                self.rt_forms.insert(stage.tr.key, made.clone());
+                made
+            }
+        };
+        Ok(made?.map(|tr| KeyStage { code: stage.code.clone(), tr }))
+    }
+
+    fn rt_form(&mut self, stage: &NativeStage) -> Result<Option<Arc<Translated>>, &'static str> {
+        let mut spec = stage.tr.spec.clone();
+        let mut changed = false;
+        for r in spec.resources.iter_mut() {
+            if let ResSpec::Buffer { format, .. } = *r {
+                if format != 0 && format != translate::FORMAT_RT {
+                    if translate::rt_format_entry(u16::from(format)) == 0 {
+                        return Err("buffer_format_no_run_time_form");
+                    }
+                    *r = ResSpec::Buffer { format: translate::FORMAT_RT, dst_sel: 0 };
+                    changed = true;
+                }
+            }
+        }
+        if spec.resources.iter().any(|r| matches!(r, ResSpec::Image { .. })) {
+            let planned = self.plan(&stage.code, spec.user_sgprs, spec.user_base).map_err(|r| r.name)?;
+            for (i, facts) in &planned.images {
+                let Some(ResSpec::Image { dim, class, .. }) = spec.resources.get_mut(*i) else { continue };
+                if facts.dims.is_empty() {
+                    continue;
+                }
+                if !facts.dims.iter().any(|&d| translate::dims_of_mimg(d).contains(dim)) {
+                    return Err("image_type_not_dim");
+                }
+                if facts.class_agnostic() && *class != NumClass::Any {
+                    *class = NumClass::Any;
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            return Ok(None);
+        }
+        let planned = self.plan(&stage.code, spec.user_sgprs, spec.user_base).map_err(|r| r.name)?;
+        let tr = self.translation(&stage.code, &planned.plan, spec).map_err(|r| r.name)?;
+        Ok(Some(tr))
+    }
+
+    /// The pixel stage as the whole-game set holds it: every untyped exported colour slot (export format 1, 2, 3 or 9) in
+    /// one class, and every untyped slot the code does not export in class 0 (float).
+    ///
+    /// Those export formats pass the shader's 32-bit words through and name no type; the type is the bound target's
+    /// CB_COLORn_INFO.NUMBER_TYPE (`pixel_spec`: 4 uint, 5 sint, else float). Vulkan (chapters/interfaces.adoc, Fragment
+    /// Output Interface): "If the type of an output does not match the type of the corresponding attachment's format, the
+    /// resulting values are poison for those components", and an output with no attachment is discarded. So the class of
+    /// an exported slot that has a target (`ColorSelect::mask` not 0) is the one its target has, and the slots with no
+    /// target take whatever class the others have. The stage's untyped slots are all one class when the targets agree.
+    /// Targets of different classes would need an output type per slot: that draw is the named refusal
+    /// `mrt_untyped_classes_mixed`, never a mismatched output. None when the stage is already in that form.
+    ///
+    /// Per draw: one pass over 8 slots on fields already decoded; the translation of a changed form is memoized
+    /// (`translation`), at most three per stage.
+    fn uniform_class_stage(&mut self, regs: &Regs, stage: &KeyStage) -> Result<Option<KeyStage>, &'static str> {
+        let spec = &stage.tr.spec;
+        let select = targets::ColorSelect::of(regs, stage.tr.out.mrt_mask);
+        let mrt = uniform_mrt(&spec.mrt, &select)?;
+        if mrt == spec.mrt {
+            return Ok(None);
+        }
+        let mut next = spec.clone();
+        next.mrt = mrt;
+        let planned = self.plan(&stage.code, next.user_sgprs, next.user_base).map_err(|r| r.name)?;
+        let tr = self.translation(&stage.code, &planned.plan, next).map_err(|r| r.name)?;
+        Ok(Some(KeyStage { code: stage.code.clone(), tr }))
+    }
+
+    /// The whole-game set's key of the pair (`Origin::GameFile`): each typed buffer of its stages read at run time (`FORMAT_RT`),
+    /// each unfiltered image of the class its T# names (`rt_stage`) and the pixel stage's untyped colour slots in one class
+    /// (`uniform_class_stage`), the form the set holds; a stage with none of these is keyed as it is.
+    #[allow(clippy::too_many_arguments)]
+    fn rt_key(
+        &mut self, push_fits: PushFits, regs: &Regs, vs: &NativeStage, ps: Option<&NativeStage>, vs_header: Option<(u64, u8)>,
+        ps_header: Option<(u64, u8)>, slot: Option<u8>,
+    ) -> Option<Result<u64, &'static str>> {
+        let whole = |stage: &NativeStage| KeyStage { code: stage.code.clone(), tr: stage.tr.clone() };
+        let vs_key = match self.rt_stage(vs) { Ok(s) => s.unwrap_or_else(|| whole(vs)), Err(name) => return Some(Err(name)) };
+        let ps_key = match ps.map(|p| self.rt_stage(p).map(|s| s.unwrap_or_else(|| whole(p)))).transpose() { Ok(s) => s, Err(name) => return Some(Err(name)) };
+        let ps_key = match ps_key.map(|p| self.uniform_class_stage(regs, &p).map(|u| u.unwrap_or(p))).transpose() { Ok(s) => s, Err(name) => return Some(Err(name)) };
+        Some(self.book.shared_key(push_fits, regs, &vs_key, ps_key.as_ref().map(|p| p as &dyn StageView), vs_header, ps_header, slot, true))
+    }
+
     /// The start-instance form of the vertex stage (an indirect draw's): the same stage with user SGPR `slot` taking
     /// the start instance.
     fn indirect_vertex(&mut self, regs: &Regs, mem: &StageMem<'_>, addr: u64, slot: u8) -> Result<NativeStage, Refuse> {
@@ -1232,7 +1445,7 @@ impl NativeStages {
                 let pair = StagePair {
                     vertex: StageIo::of_plan(vs_pre.code.hash, &vs_pre.planned.plan, marks),
                     pixel: ps_pre.as_ref().map(|p| StageIo::of_plan(p.code.hash, &p.planned.plan, marks)),
-                    instance, header: vs_header.map(|h| h.0), key: None, key_indirect: None, deferred: Some(r.detail),
+                    instance, header: vs_header.map(|h| h.0), key: None, key_indirect: None, key_rt: None, key_rt_indirect: None, deferred: Some(r.detail),
                 };
                 return Ok((pair, None, None));
             }
@@ -1242,13 +1455,15 @@ impl NativeStages {
         if let Some(p) = &ps {
             self.book.note_code(ps_addr, p.code.hash)?;
         }
+        let mut key_rt = None;
+        let mut key_rt_indirect = None;
         let (key, key_indirect) = if self.shared_keys {
             let ps_view = ps.as_ref().map(|p| p as &dyn StageView);
-            let plain = self.book.shared_key(push_fits, regs, &vs, ps_view, vs_header, ps_header, None);
+            let plain = self.book.shared_key(push_fits, regs, &vs, ps_view, vs_header, ps_header, None, false);
             // An indirect draw asks for the base-instance form of the vertex stage (the slot its header names).
             let indirect = match instance {
                 Instance::Slot(slot) => Some(match self.indirect_vertex(regs, mem, vs_addr, slot) {
-                    Ok(based) => self.book.shared_key(push_fits, regs, &based, ps_view, vs_header, ps_header, Some(slot)),
+                    Ok(based) => self.book.shared_key(push_fits, regs, &based, ps_view, vs_header, ps_header, Some(slot), false),
                     Err(r) => {
                         self.last_error = Some(r.detail);
                         Err(refusal::STAGE_PREPARE_FAILED)
@@ -1256,11 +1471,19 @@ impl NativeStages {
                 }),
                 Instance::NoSlot | Instance::Unread => None,
             };
+            if WHOLE_RT.load(std::sync::atomic::Ordering::Relaxed) {
+                key_rt = self.rt_key(push_fits, regs, &vs, ps.as_ref(), vs_header, ps_header, None);
+                if let Instance::Slot(slot) = instance {
+                    if let Ok(based) = self.indirect_vertex(regs, mem, vs_addr, slot) {
+                        key_rt_indirect = self.rt_key(push_fits, regs, &based, ps.as_ref(), vs_header, ps_header, Some(slot));
+                    }
+                }
+            }
             (Some(plain), indirect)
         } else {
             (None, None)
         };
-        let pair = StagePair { vertex: vs.io(), pixel: ps.as_ref().map(NativeStage::io), instance, header: vs_header.map(|h| h.0), key, key_indirect, deferred: None };
+        let pair = StagePair { vertex: vs.io(), pixel: ps.as_ref().map(NativeStage::io), instance, header: vs_header.map(|h| h.0), key, key_indirect, key_rt, key_rt_indirect, deferred: None };
         Ok((pair, Some(vs), ps))
     }
 }
@@ -1380,6 +1603,39 @@ mod tests {
         fn save_hole(&self, _: GuestRange) -> Option<&str> {
             None
         }
+    }
+
+    /// Where the rule matters: untyped exported slots take the class of the slots that have a target, the slots with no
+    /// target follow, an unexported untyped slot is float, a typed slot is untouched, and targets of two classes are refused.
+    /// Where it must change nothing: a stage with no untyped slot, or already in that form, comes back as it is.
+    #[test]
+    fn untyped_colour_slots_take_the_class_their_targets_share_and_mixed_targets_are_refused() {
+        let slot = |export_format, class| MrtSpec { export_format, class };
+        let mut mrt = [MrtSpec::default(); 8];
+        // Slots 0, 1, 3 untyped and exported, slot 2 untyped and not exported, slot 4 typed uint.
+        mrt[0] = slot(1, 2);
+        mrt[1] = slot(9, 2);
+        mrt[2] = slot(1, 1);
+        mrt[3] = slot(3, 0);
+        mrt[4] = slot(7, 2);
+        // Slots 0, 1 and 4 have targets (colour write masks 0xF); slot 3 has none.
+        let select = targets::ColorSelect { write_masks: 0x000F_00FF, col_format: 1 | 9 << 4 | 1 << 8 | 3 << 12 | 7 << 16, mrt_mask: 0b1_1011 };
+        assert_eq!((select.mask(0), select.mask(1), select.mask(3), select.mask(4)), (0xF, 0xF, 0, 0xF));
+        let out = uniform_mrt(&mrt, &select).unwrap();
+        assert_eq!((out[0].class, out[1].class), (2, 2));
+        // The slot with no target follows the others; the unexported untyped slot is float; the typed slot is as it was.
+        assert_eq!((out[3].class, out[2].class, out[4].class), (2, 0, 2));
+        assert_eq!(uniform_mrt(&out, &select), Ok(out));
+        // A target of another class is the named refusal.
+        let mut mixed = mrt;
+        mixed[1].class = 1;
+        assert_eq!(uniform_mrt(&mixed, &select), Err("mrt_untyped_classes_mixed"));
+        // Disagreement among slots that have no target is not a disagreement.
+        let none = targets::ColorSelect { write_masks: 0, ..select };
+        assert_eq!(uniform_mrt(&mixed, &none).unwrap()[1].class, 0);
+        // No untyped slot: nothing changes.
+        let typed = [slot(4, 0), slot(7, 2), slot(0, 1), slot(0, 0), slot(0, 0), slot(0, 0), slot(0, 0), slot(0, 0)];
+        assert_eq!(uniform_mrt(&typed, &select), Ok(typed));
     }
 
     const NOP: u32 = 0xBF80_0000;

@@ -67,6 +67,7 @@ fn reason_name(reason: Unformed) -> &'static str {
         Unformed::CodeChanged => "code_changed",
         Unformed::CodeCapacity => "code_capacity",
         Unformed::SavedFrame => "saved_frame",
+        Unformed::GameFile => "game_file",
     }
 }
 
@@ -80,6 +81,7 @@ fn parse_reason(text: &str) -> Option<Unformed> {
         Unformed::CodeChanged,
         Unformed::CodeCapacity,
         Unformed::SavedFrame,
+        Unformed::GameFile,
     ]
     .into_iter()
     .find(|&reason| reason_name(reason) == text)

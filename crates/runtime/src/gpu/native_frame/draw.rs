@@ -270,6 +270,10 @@ pub struct StageIo {
     pub compare_pairs: Vec<(usize, usize)>,
     /// A write of the stage's code that no descriptor bounds (`rdna::analysis::unbounded_store`), by name.
     pub unbounded_store: Option<&'static str>,
+    /// The image resources whose class the shader of a class-agnostic form reads from their info block's dword
+    /// `tr::IMAGE_CLASS_INFO` (`rdna::translate::class_agnostic_images`), ascending. Written for every draw that binds the
+    /// image, whatever form the program is in (a form with a concrete class never reads it).
+    pub class_agnostic: std::sync::Arc<[usize]>,
 }
 
 /// A stage that reads its buffers by device address (`Spec::addresses`): the lane writes each resource's address entry into the
@@ -312,6 +316,7 @@ impl StageIo {
             image_uses: Vec::new(),
             compare_pairs: Vec::new(),
             unbounded_store: None,
+            class_agnostic: std::sync::Arc::from([]),
         }
     }
 
@@ -363,6 +368,7 @@ impl StageIo {
             image_uses: super::images::image_uses(insts, &tr.plan),
             compare_pairs,
             unbounded_store: rdna::analysis::unbounded_store(insts),
+            class_agnostic: tr.class_agnostic(insts),
         }
     }
 }
@@ -404,6 +410,11 @@ pub struct StagePair {
     /// resources a shader of the frame wrote the descriptors of, the cause being the name. Such a draw is decided by what it writes:
     /// one that writes nothing the native frame holds (`inert`) is done, any other is refused as `stage_prepare_failed` with this cause.
     pub deferred: Option<&'static str>,
+    /// The same keys with each typed buffer read at run time (`FORMAT_RT`), the form the whole-game set holds
+    /// (`key_rt` for the plain form, `key_rt_indirect` for the base-instance one). None: the replay does not use the
+    /// whole-game set, or no stage of the pair has a typed buffer. Err: the name of the buffer the form has none for.
+    pub key_rt: Option<Result<u64, &'static str>>,
+    pub key_rt_indirect: Option<Result<u64, &'static str>>,
 }
 
 impl StagePair {
@@ -1304,8 +1315,12 @@ enum Bound {
 
 /// The table index of resource `res` of `stage`: the slot of its view or sampler, which must be in the array the stored
 /// translation declared for the resource (an exact compare: any difference is a named refusal, never another array's slot).
-fn bindless_index(program: &GraphicsProgram, stage: GfxStage, res: usize, what: Bound) -> Result<u32, &'static str> {
-    let binding = program.bindless_slots.iter().find(|(s, r, _)| *s == stage && *r as usize == res).map(|b| b.2).ok_or(refusal::STORE_BINDINGS_DIFFER)?;
+fn bindless_index(program: &GraphicsProgram, stage: GfxStage, res: usize, what: Bound, class: Option<u32>) -> Result<u32, &'static str> {
+    // A class-agnostic image declares one array per class: the one of the bound T#'s class (`compute::num_class`: 0 float, 1 sint,
+    // 2 uint). Any other resource has one array, and a view of another class is `bindless_binding_differs` below.
+    let mut named = program.bindless_slots.iter().filter(|(s, r, _)| *s == stage && *r as usize == res).map(|b| b.2);
+    let first = named.clone().next();
+    let binding = class.and_then(|c| named.find(|&b| super::bindless::array_dim_class(b).is_some_and(|(_, k)| k == c))).or(first).ok_or(refusal::STORE_BINDINGS_DIFFER)?;
     let mut table = super::bindless::table().map_err(|_| super::bindless::UNAVAILABLE)?;
     let slot = match what {
         Bound::Sampled(view, layout, key) => table.sampled(view, layout, binding, Some(key))?,
@@ -2429,7 +2444,8 @@ impl DrawLane {
             Some(Ok(key)) => Some(key),
             None => None,
         };
-        let key = GraphicsKey { vertex: pair.vertex.code_hash, pixel: pair.pixel.as_ref().map(|p| p.code_hash), instance_slot, key: shared };
+        let rt = if instance_slot.is_some() { pair.key_rt_indirect } else { pair.key_rt };
+        let key = GraphicsKey { vertex: pair.vertex.code_hash, pixel: pair.pixel.as_ref().map(|p| p.code_hash), instance_slot, key: shared, rt };
         let program = cx.shaders.graphics(&key)?;
         let (tgt, facts) = targets::decode(regs, sel)?;
         match self.draw_checked(at, c, cx, pair, &program, &tgt, &facts, sel, &issue) {
@@ -2697,6 +2713,7 @@ impl DrawLane {
                     }
                     Item::Image { binding, res } => {
                         let t = io.texture(res)?;
+                        put_image_class(io, res, &t, &mut data)?;
                         let (_, s) = group.textures.iter().find(|(k, _)| *k == t).ok_or(refusal::BINDING_MISMATCH)?;
                         // A plane of a depth or stencil image is in DEPTH_STENCIL_READ_ONLY_OPTIMAL when read (`barrier.rs`
                         // `layout_of`), as the draw's own read-only depth target is: the descriptor names that layout.
@@ -2704,7 +2721,7 @@ impl DrawLane {
                         let depth = group.depth_read.contains(&t) || depth_image;
                         if program.bindless {
                             let layout = if depth { vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL } else { vk::ImageLayout::GENERAL };
-                            data[bind_at + tr::BIND_INFO_DWORDS as usize * res] = bindless_index(program, stage, res, Bound::Sampled(s.view, layout, super::bindless::Key::tsharp(&t, if depth { super::bindless::Purpose::DepthRead } else { super::bindless::Purpose::Sampled })))?;
+                            data[bind_at + tr::BIND_INFO_DWORDS as usize * res] = bindless_index(program, stage, res, Bound::Sampled(s.view, layout, super::bindless::Key::tsharp(&t, if depth { super::bindless::Purpose::DepthRead } else { super::bindless::Purpose::Sampled })), Some(super::compute::num_class(Tsharp::decode(&t).format).code()))?;
                         } else {
                             stage_writes.push(if depth { DescWrite::DepthRead { binding, view: s.view } } else { DescWrite::Image { binding, view: s.view } });
                         }
@@ -2713,7 +2730,7 @@ impl DrawLane {
                         let s = (io.sampler(res)?, io.uses_of(res));
                         let (_, smp) = group.samplers.iter().find(|(k, _)| *k == (s, false)).ok_or(refusal::BINDING_MISMATCH)?;
                         if program.bindless {
-                            data[bind_at + tr::BIND_INFO_DWORDS as usize * res] = bindless_index(program, stage, res, Bound::Sampler(*smp, super::bindless::Key::ssharp(&s.0, false)))?;
+                            data[bind_at + tr::BIND_INFO_DWORDS as usize * res] = bindless_index(program, stage, res, Bound::Sampler(*smp, super::bindless::Key::ssharp(&s.0, false)), None)?;
                         } else {
                             stage_writes.push(DescWrite::Sampler { binding, sampler: *smp });
                         }
@@ -2722,16 +2739,17 @@ impl DrawLane {
                         let s = (io.sampler(res)?, io.uses_of(res));
                         let (_, smp) = group.samplers.iter().find(|(k, _)| *k == (s, true)).ok_or(refusal::BINDING_MISMATCH)?;
                         if program.bindless {
-                            data[bind_at + tr::BIND_INFO_DWORDS as usize * res] = bindless_index(program, stage, res, Bound::Sampler(*smp, super::bindless::Key::ssharp(&s.0, true)))?;
+                            data[bind_at + tr::BIND_INFO_DWORDS as usize * res] = bindless_index(program, stage, res, Bound::Sampler(*smp, super::bindless::Key::ssharp(&s.0, true)), None)?;
                         } else {
                             stage_writes.push(DescWrite::Sampler { binding, sampler: *smp });
                         }
                     }
                     Item::StorageImage { binding, res } => {
                         let t = io.storage_texture(res)?;
+                        put_image_class(io, res, &t, &mut data)?;
                         let (_, s) = group.storage.iter().find(|(k, _)| *k == t).ok_or(refusal::BINDING_MISMATCH)?;
                         if program.bindless {
-                            data[bind_at + tr::BIND_INFO_DWORDS as usize * res] = bindless_index(program, stage, res, Bound::Storage(s.view, super::bindless::Key::tsharp(&t, super::bindless::Purpose::Storage)))?;
+                            data[bind_at + tr::BIND_INFO_DWORDS as usize * res] = bindless_index(program, stage, res, Bound::Storage(s.view, super::bindless::Key::tsharp(&t, super::bindless::Purpose::Storage)), Some(super::compute::num_class(Tsharp::decode(&t).format).code()))?;
                         } else {
                             stage_writes.push(DescWrite::StorageImage { binding, view: s.view });
                         }
@@ -3297,6 +3315,16 @@ fn global_extent_stand_in(pair: &mut StagePair, cx: &mut Ctx<'_>) {
         cx.unrun.taint_note("stand_in:global_extent_to_run_end", base, &[]);
         cx.unrun.taint_note(refusal::BUFFER_UNBOUNDED_GLOBAL, base, &[]);
     }
+}
+
+/// The class of a bound T# for a class-agnostic image: its format's number class (`compute::num_class`), as the info block
+/// word the shader's switch reads (0 float, 1 sint, 2 uint). Per draw: one dword written per class-agnostic image.
+fn put_image_class(io: &StageIo, res: usize, raw: &[u32; 8], data: &mut [u32]) -> Result<(), &'static str> {
+    if io.class_agnostic.binary_search(&res).is_ok() {
+        let at = io.res_info + tr::RES_INFO_DWORDS as usize * res + tr::IMAGE_CLASS_INFO as usize;
+        *data.get_mut(at).ok_or(refusal::BINDING_MISMATCH)? = super::compute::num_class(Tsharp::decode(raw).format).code();
+    }
+    Ok(())
 }
 
 /// Places a buffer resource for the descriptor: the arena offset aligned down to the device's storage alignment,

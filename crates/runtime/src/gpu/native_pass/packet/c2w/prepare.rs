@@ -1736,14 +1736,19 @@ fn resolve(
             let descriptor = vk::DescriptorBufferInfo { buffer, offset: offset - bias, range };
             Ok((Descriptor::Buffer(slot, descriptor), [bias as u32, v.stride, size as u32, v.index_limit()]))
         }
-        (lowering::Kind::Image, ResSpec::Image { dim, .. }, [_, _, _, _, _, _, _, _]) => {
+        (lowering::Kind::Image, ResSpec::Image { dim, class, .. }, [_, _, _, _, _, _, _, _]) => {
             let t = Tsharp::decode(raw);
             if ImageDim::from_type(t.ty, t.depth) != Some(*dim) { return Err(Refusal::BindUnknown); }
             let (view, image) = images::view_try(&t, crate::gpu::frame_now(), false)
                 .ok().flatten().filter(|&(v, i)| v != vk::ImageView::null() && i != vk::Image::null()).ok_or(Refusal::BindUnknown)?;
             sampled.push(image);
             if images::vk_format(t.format) == Some(vk::Format::R8_UINT) { stencil.push(image); }
-            Ok((Descriptor::Image(slot, ResolvedView { handle: view, layout: vk::ImageLayout::GENERAL }), [0; INFO_DWORDS]))
+            // A class-agnostic image (`NumClass::Any`) is read through the variable of the T#'s class: the info word names it.
+            let mut info = [0; INFO_DWORDS];
+            if *class == rdna::translate::NumClass::Any {
+                info[rdna::translate::IMAGE_CLASS_INFO as usize] = crate::gpu::native_frame::compute::num_class(t.format).code();
+            }
+            Ok((Descriptor::Image(slot, ResolvedView { handle: view, layout: vk::ImageLayout::GENERAL }), info))
         }
         (lowering::Kind::Sampler { compare }, ResSpec::Sampler, [a, b, c, d]) => {
             let sampler = images::sampler_try([*a, *b, *c, *d], compare).ok().flatten()

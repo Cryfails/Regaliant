@@ -131,6 +131,106 @@ pub enum NumClass {
     Float,
     Sint,
     Uint,
+    /// An unfiltered image resource (a load, store, atomic, size query or plain gather: `MimgFacts::class_agnostic`)
+    /// whose number class only the bound T# names: the MIMG instruction has no number-type field and the type is the
+    /// T#'s format (RDNA 2 ISA, section 8.2.6, Table 45: DATA_FORMAT/NUM_FORMAT, bits 60:52). The shader declares the
+    /// float, sint and uint variables of the image on one binding and picks one by the class dword the draw writes into
+    /// the resource's info block ([`IMAGE_CLASS_INFO`]; 0 float, 1 sint, 2 uint). Vulkan (chapters/interfaces.adoc,
+    /// Shader Interface Matching): "If multiple shader variables are declared with the same set and binding values, and
+    /// with the same underlying descriptor type, they can all be statically used within the same shader"; the format
+    /// against the Sampled Type is checked per access (VUID-vkCmdDraw-viewType-07752 / 07753 family), and only the
+    /// variable of the bound view's class is executed. Only the spec of a graphics image resource names it (never a
+    /// table, never a compute resource, never an image the code samples with a filter or a comparison).
+    Any,
+}
+
+/// Which dword of an image resource's info block holds the class of a [`NumClass::Any`] resource (the block's dword 1 is
+/// a buffer's stride and is not read for an image).
+pub const IMAGE_CLASS_INFO: u32 = 1;
+
+impl NumClass {
+    /// The class the draw writes for a bound T#: 0 float, 1 sint, 2 uint.
+    pub fn code(self) -> u32 {
+        match self {
+            NumClass::Float | NumClass::Any => 0,
+            NumClass::Sint => 1,
+            NumClass::Uint => 2,
+        }
+    }
+}
+
+/// How the MIMG instructions of a program use one image resource (RDNA 2 ISA, section 13.7 "Vector Memory Image Format",
+/// and the MIMG opcode names).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MimgFacts {
+    /// The dimensions the instructions name (the MIMG DIM field).
+    pub dims: std::collections::BTreeSet<u8>,
+    /// A filtered sample (`image_sample*` without a compare): the view's format must be a floating point or normalized one.
+    pub filtered: bool,
+    /// A depth-comparison sample or gather (`_c_`).
+    pub compared: bool,
+}
+
+impl MimgFacts {
+    /// The image has no filtered sample and no comparison: its class is the bound T#'s (`NumClass::Any`).
+    pub fn class_agnostic(&self) -> bool {
+        !self.filtered && !self.compared
+    }
+}
+
+/// The instruction-side facts of every image resource of the plan (kind `Image` or `ImageTable`), by resource index. The one
+/// reading the shader store's enumerator, the translator and the draw share.
+pub fn mimg_facts(insts: &[Inst], plan: &Plan) -> std::collections::BTreeMap<usize, MimgFacts> {
+    let mut out: std::collections::BTreeMap<usize, MimgFacts> = plan
+        .resources
+        .iter()
+        .enumerate()
+        .filter(|(_, r)| matches!(r.kind, ResKind::Image | ResKind::ImageTable))
+        .map(|(i, _)| (i, MimgFacts::default()))
+        .collect();
+    for inst in insts {
+        if inst.enc != Enc::Mimg {
+            continue;
+        }
+        let Some(&(r, _)) = plan.inst_res.get(&inst.pc) else { continue };
+        let Some(facts) = out.get_mut(&r) else { continue };
+        facts.dims.insert(inst.mimg_dim() as u8);
+        let name = inst.name().unwrap_or("");
+        let compare = name.trim_start_matches("image_sample").trim_start_matches("image_gather4").split('_').any(|m| m == "c");
+        if name.starts_with("image_sample") || name.starts_with("image_gather4") {
+            if compare {
+                facts.compared = true;
+            } else if name.starts_with("image_sample") && name != "image_get_lod" {
+                facts.filtered = true;
+            }
+        }
+    }
+    out
+}
+
+/// The resources of a graphics stage whose spec is `NumClass::Any`: the plain images (not tables) the code names a
+/// dimension of and neither samples with a filter nor compares. Ascending resource indices.
+pub fn class_agnostic_images(insts: &[Inst], plan: &Plan) -> Vec<usize> {
+    mimg_facts(insts, plan)
+        .into_iter()
+        .filter(|(i, f)| plan.resources[*i].kind == ResKind::Image && !f.dims.is_empty() && f.class_agnostic())
+        .map(|(i, _)| i)
+        .collect()
+}
+
+/// The image dimensions a MIMG DIM field allows (RDNA 2 ISA, MIMG DIM: "Set to bits [3:1] of the resource type field";
+/// `ImageDim::from_type`): the cube dimension is a cube and a cube array, which only the bound T#'s layer count tells apart.
+pub fn dims_of_mimg(dim: u8) -> Vec<ImageDim> {
+    match dim {
+        0 => vec![ImageDim::D1],
+        1 => vec![ImageDim::D2],
+        2 => vec![ImageDim::D3],
+        3 => vec![ImageDim::Cube, ImageDim::CubeArray],
+        4 => vec![ImageDim::D1Array],
+        5 => vec![ImageDim::D2Array],
+        6 => vec![ImageDim::D2Msaa],
+        _ => vec![ImageDim::D2MsaaArray],
+    }
 }
 
 /// Fragment output / export conversion for one MRT.
@@ -725,6 +825,7 @@ fn bindless_class(class: NumClass) -> u32 {
         NumClass::Float => 0,
         NumClass::Sint => 1,
         NumClass::Uint => 2,
+        NumClass::Any => unreachable!("a bindless array holds one concrete class"),
     }
 }
 
@@ -1127,6 +1228,9 @@ pub(crate) struct T<'a> {
     /// `ImageDim::D3OrD2` resources' 2D variables (`images` holds the 3D
     /// one).
     pub image_alts: HashMap<usize, ImageRes>,
+    /// `NumClass::Any` resources' sint and uint variables (`images` holds the float one): the same binding, picked by the
+    /// class dword of the resource's info block (`mem::image`).
+    pub image_class_alts: HashMap<usize, [ImageRes; 2]>,
     /// Image tables: resource -> pc of the load that reads its T#, and the
     /// byte offset each such load used (Function variables).
     pub image_tables: HashMap<usize, u32>,
@@ -2975,6 +3079,7 @@ pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
         buffers: HashMap::default(),
         images: HashMap::default(),
         image_alts: HashMap::default(),
+        image_class_alts: HashMap::default(),
         sampler_res: BTreeSet::new(),
         samplers: HashMap::default(),
         compare_sampler_vars: HashMap::default(),
@@ -3125,6 +3230,12 @@ pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
         .filter(|i| matches!(i.name(), Some("image_store_mip" | "image_load_mip")))
         .filter_map(|i| plan.inst_res.get(&i.pc).map(|&(ri, _)| ri))
         .collect();
+    // The resources a class-agnostic spec may name (`NumClass::Any`), found only when the spec has one.
+    let agnostic: BTreeSet<usize> = if spec.resources.iter().any(|r| matches!(r, ResSpec::Image { class: NumClass::Any, .. })) {
+        class_agnostic_images(code, plan).into_iter().collect()
+    } else {
+        BTreeSet::new()
+    };
     // Resource bindings in plan order.
     for (i, r) in plan.resources.iter().enumerate() {
         match (r.kind, spec.resources.get(i)) {
@@ -3150,6 +3261,7 @@ pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
                     NumClass::Float => tr.t.f32,
                     NumClass::Sint => tr.t.i32,
                     NumClass::Uint => tr.t.u32,
+                    NumClass::Any => return Err(format!("image resource {i}: a class-agnostic spec on a run-time dimension")),
                 };
                 for (alt, sd, dim) in [(false, spirv::Dim::Dim3D, ImageDim::D3), (true, spirv::Dim::Dim2D, ImageDim::D2)] {
                     let img_ty = tr.b.type_image(sampled_ty, sd, 0, 0, 0, 1, spirv::ImageFormat::Unknown, None);
@@ -3176,11 +3288,10 @@ pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
             }
             (ResKind::Image, Some(ResSpec::Image { dim, class, depth })) => {
                 let (dim, class, depth) = (*dim, *class, *depth);
-                let sampled_ty = match class {
-                    NumClass::Float => tr.t.f32,
-                    NumClass::Sint => tr.t.i32,
-                    NumClass::Uint => tr.t.u32,
-                };
+                let any = class == NumClass::Any;
+                if any && (dim == ImageDim::D3OrD2 || !agnostic.contains(&i)) {
+                    return Err(format!("image resource {i}: a class-agnostic spec on an image the code samples, or a run-time dimension"));
+                }
                 // 1D images are 2D images of height 1 on the host (so they can
                 // alias other images); coordinates get a zero y component.
                 let (sd, arrayed, ms) = match dim {
@@ -3194,38 +3305,58 @@ pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
                 };
                 let storage = r.written;
                 let mips = storage && spec.mip_views && mip_res.contains(&i);
-                let img_ty = tr.b.type_image(sampled_ty, sd, 0, arrayed, ms, if storage { 2 } else { 1 }, spirv::ImageFormat::Unknown, None);
-                let var_ty = if mips {
-                    // Indexed by each lane's mip operand.
-                    tr.b.extension("SPV_EXT_descriptor_indexing");
-                    tr.b.capability(Capability::ShaderNonUniform);
-                    tr.b.capability(Capability::StorageImageArrayNonUniformIndexing);
-                    let n = tr.u(MIP_VIEWS);
-                    tr.b.type_array(img_ty, n)
-                } else {
-                    img_ty
-                };
-                let kind = if mips {
-                    BindingKind::StorageImageMips(i)
-                } else if storage {
-                    BindingKind::StorageImage(i)
-                } else {
-                    BindingKind::Image(i)
-                };
-                let (v, bind) = if tr.spec.bindless && !mips {
-                    let d = bindless_dim(dim);
-                    let binding = if storage { bindless_storage_binding(d, class) } else { bindless_sampled_binding(d, class) };
-                    let v = tr.bindless_array(img_ty, binding);
-                    tr.bindings.push(Binding { binding, kind });
-                    (v, Some(bind_info_offset(plan) + BIND_INFO_DWORDS * i as u32))
-                } else {
-                    let pt = tr.b.type_pointer(None, StorageClass::UniformConstant, var_ty);
-                    let v = tr.global_var(pt, StorageClass::UniformConstant);
-                    let bnd = tr.alloc_binding(kind);
-                    tr.decorate_binding(v, bnd);
-                    (v, None)
-                };
-                tr.images.insert(i, ImageRes { var: v, img_ty, dim, class, storage, depth, mips, bind });
+                // One variable of the resource's class, or (`NumClass::Any`) one of each class: on one binding of the push set, or
+                // (the bindless table) each on its own class's array, the draw filling the array of the bound T#'s class.
+                let classes: &[NumClass] = if any { &[NumClass::Float, NumClass::Sint, NumClass::Uint] } else { std::slice::from_ref(&class) };
+                let mut made: Vec<ImageRes> = Vec::with_capacity(3);
+                let mut bnd = None;
+                for &class in classes {
+                    let sampled_ty = match class {
+                        NumClass::Float => tr.t.f32,
+                        NumClass::Sint => tr.t.i32,
+                        NumClass::Uint => tr.t.u32,
+                        NumClass::Any => return Err(format!("image resource {i}: no number class")),
+                    };
+                    let img_ty = tr.b.type_image(sampled_ty, sd, 0, arrayed, ms, if storage { 2 } else { 1 }, spirv::ImageFormat::Unknown, None);
+                    let var_ty = if mips {
+                        // Indexed by each lane's mip operand.
+                        tr.b.extension("SPV_EXT_descriptor_indexing");
+                        tr.b.capability(Capability::ShaderNonUniform);
+                        tr.b.capability(Capability::StorageImageArrayNonUniformIndexing);
+                        let n = tr.u(MIP_VIEWS);
+                        tr.b.type_array(img_ty, n)
+                    } else {
+                        img_ty
+                    };
+                    let kind = if mips {
+                        BindingKind::StorageImageMips(i)
+                    } else if storage {
+                        BindingKind::StorageImage(i)
+                    } else {
+                        BindingKind::Image(i)
+                    };
+                    let (v, bind) = if tr.spec.bindless && !mips {
+                        let d = bindless_dim(dim);
+                        let binding = if storage { bindless_storage_binding(d, class) } else { bindless_sampled_binding(d, class) };
+                        let v = tr.bindless_array(img_ty, binding);
+                        tr.bindings.push(Binding { binding, kind });
+                        (v, Some(bind_info_offset(plan) + BIND_INFO_DWORDS * i as u32))
+                    } else {
+                        let pt = tr.b.type_pointer(None, StorageClass::UniformConstant, var_ty);
+                        let v = tr.global_var(pt, StorageClass::UniformConstant);
+                        let b = *bnd.get_or_insert_with(|| tr.alloc_binding(kind));
+                        tr.decorate_binding(v, b);
+                        if any {
+                            tr.b.decorate(v, Decoration::Aliased, []);
+                        }
+                        (v, None)
+                    };
+                    made.push(ImageRes { var: v, img_ty, dim, class, storage, depth, mips, bind });
+                }
+                tr.images.insert(i, made[0]);
+                if any {
+                    tr.image_class_alts.insert(i, [made[1], made[2]]);
+                }
             }
             (ResKind::Sampler, _) => {
                 // Bound at first use (`sampler_var`), plain or comparing.
@@ -3240,6 +3371,7 @@ pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
                     NumClass::Float => tr.t.f32,
                     NumClass::Sint => tr.t.i32,
                     NumClass::Uint => tr.t.u32,
+                    NumClass::Any => return Err(format!("image table {i}: a class-agnostic spec on a table")),
                 };
                 let (sd, arrayed) = match dim {
                     ImageDim::D1 | ImageDim::D2 | ImageDim::D2Msaa => (spirv::Dim::Dim2D, 0),
@@ -4922,6 +5054,7 @@ impl Spec {
             NumClass::Float => 0,
             NumClass::Sint => 1,
             NumClass::Uint => 2,
+            NumClass::Any => 3,
         };
         w.push(if resources.is_empty() {
             "-".into()
@@ -5048,6 +5181,7 @@ impl Spec {
                 0 => NumClass::Float,
                 1 => NumClass::Sint,
                 2 => NumClass::Uint,
+                3 => NumClass::Any,
                 _ => return None,
             })
         };
@@ -5733,6 +5867,79 @@ mod tests {
             let bytes: Vec<u8> = o.spirv.iter().flat_map(|x| x.to_le_bytes()).collect();
             std::fs::write(std::path::Path::new(&dir).join("d3or2d.spv"), bytes).unwrap();
         }
+    }
+
+    /// `NumClass::Any`: an image_load whose class only the bound T# names gets a float, a sint and a uint variable on one
+    /// binding (Aliased) and one switch on the info block's class dword; the same program with a concrete class has one
+    /// variable and no switch, and the same bindings. A sampled image refuses the form.
+    #[test]
+    fn a_class_agnostic_image_has_one_variable_per_class_on_one_binding() {
+        use crate::tables::*;
+        use rspirv::spirv::Op;
+        let op = |t: &[(u16, &str)], n: &str| t.iter().find(|(_, x)| x.split('/').next() == Some(n)).unwrap().0 as u32;
+        // <name> v[4:7], v[0:1], s[0:7] (, s[8:11]) dmask 0xf dim 2D ; buffer_store_dwordx4 v[4:7], v0, s[12:15] idxen ; s_endpgm
+        let program = |name: &str| {
+            let words = [
+                (0x3C << 26) | (op(MIMG, name) << 18) | (0xF << 8) | (1 << 3),
+                4 << 8 | 2 << 21,
+                (0x38 << 26) | (op(MUBUF, "buffer_store_dwordx4") << 18) | (1 << 13),
+                4 << 8 | 3 << 16 | 0x80 << 24,
+                0xBF81_0000,
+            ];
+            let code = crate::decode_program(&words).unwrap();
+            let plan = crate::analysis::analyze(&code, 16, 0);
+            (code, plan)
+        };
+        let make = |name: &str, class: NumClass| {
+            let (code, plan) = program(name);
+            let mut spec = cs_spec([64, 1, 1]);
+            spec.user_sgprs = 16;
+            spec.resources = plan
+                .resources
+                .iter()
+                .map(|r| match r.kind {
+                    ResKind::Image => ResSpec::Image { dim: ImageDim::D2, class, depth: false },
+                    ResKind::Sampler => ResSpec::Sampler,
+                    _ => ResSpec::Buffer { format: 0, dst_sel: 0 },
+                })
+                .collect();
+            translate(&code, &plan, &spec)
+        };
+        let count = |o: &Output, of: Op| rspirv::dr::load_words(&o.spirv).unwrap().functions.iter().flat_map(|f| f.blocks.iter().flat_map(|b| b.instructions.iter())).filter(|i| i.class.opcode == of).count();
+        let variables = |o: &Output, deco: Decoration| {
+            let m = rspirv::dr::load_words(&o.spirv).unwrap();
+            m.annotations.iter().filter(|i| i.class.opcode == spirv::Op::Decorate && i.operands[1] == Operand::Decoration(deco)).count()
+        };
+        let any = make("image_load", NumClass::Any).unwrap();
+        let float = make("image_load", NumClass::Float).unwrap();
+        assert!(any.warnings.is_empty(), "{:?}", any.warnings);
+        // The same bindings; three fetches (one per class) behind one switch, and three variables decorated Aliased.
+        assert_eq!(any.bindings.iter().map(|b| b.kind).collect::<Vec<_>>(), float.bindings.iter().map(|b| b.kind).collect::<Vec<_>>());
+        assert_eq!((count(&any, Op::Switch), count(&any, Op::ImageFetch)), (1, 3));
+        assert_eq!((count(&float, Op::Switch), count(&float, Op::ImageFetch)), (0, 1));
+        assert_eq!(variables(&any, Decoration::Aliased), variables(&float, Decoration::Aliased) + 3);
+        // Each image variable of the class-agnostic form has the binding of the image's one descriptor.
+        let m = rspirv::dr::load_words(&any.spirv).unwrap();
+        let image_bindings: std::collections::BTreeSet<u32> = m
+            .annotations
+            .iter()
+            .filter(|i| i.class.opcode == spirv::Op::Decorate && i.operands[1] == Operand::Decoration(Decoration::Binding))
+            .map(|i| (i.operands[0].unwrap_id_ref(), i.operands[2].unwrap_literal_bit32()))
+            .filter(|(id, _)| m.types_global_values.iter().any(|v| v.class.opcode == Op::Variable && v.result_id == Some(*id) && v.operands[0] == Operand::StorageClass(StorageClass::UniformConstant)))
+            .map(|(_, b)| b)
+            .collect();
+        assert_eq!(image_bindings.len(), 1, "{image_bindings:?}");
+        // The facts the form is made from: a load is class-agnostic, a filtered sample is not.
+        let (code, plan) = program("image_load");
+        assert_eq!(class_agnostic_images(&code, &plan), vec![0]);
+        let (code, plan) = program("image_sample");
+        assert!(class_agnostic_images(&code, &plan).is_empty());
+        assert!(mimg_facts(&code, &plan)[&0].filtered);
+        assert!(make("image_sample", NumClass::Any).is_err());
+        // Its spec survives the words form.
+        let mut s = cs_spec([64, 1, 1]);
+        s.resources = vec![ResSpec::Image { dim: ImageDim::Cube, class: NumClass::Any, depth: false }];
+        assert_eq!(Spec::from_words(&s.to_words()).unwrap().resources, s.resources);
     }
 
     /// Resources of another kind than the instruction names (learned specs):

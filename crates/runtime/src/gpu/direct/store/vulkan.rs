@@ -351,7 +351,7 @@ impl Sources {
         let module = |t: &shaders::Translated| spirv_code::module_code_for_objects(&t.out.spirv).into_owned();
         let vs_words = module(&vs);
         let fs_words = fs.as_ref().map(module);
-        let ps_facts = program.ps.as_ref().zip(fs.as_ref()).map(|(stage, t)| pixel_facts(stage, t, program.from_saved_frame())).transpose()?;
+        let ps_facts = program.ps.as_ref().zip(fs.as_ref()).map(|(stage, t)| pixel_facts(stage, t, program.classes_explicit())).transpose()?;
         let translate_us = start.elapsed().as_micros();
         let vs_hash = words_hash(&vs_words);
         let fs_hash = fs_words.as_deref().map(words_hash);

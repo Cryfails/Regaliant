@@ -50,7 +50,7 @@ pub struct SavedStore {
     /// The programs the shared store's build refused at lowering, by id (`KeyList::refused`): a lookup that finds no
     /// program for the id gives back that name instead of `store_miss`. Empty for a per-save store.
     compute_refused: BTreeMap<(u64, bool), &'static str>,
-    found: Mutex<BTreeMap<(u64, Option<u64>, Option<u8>, Option<u64>), Result<Arc<GraphicsProgram>, &'static str>>>,
+    found: Mutex<BTreeMap<(u64, Option<u64>, Option<u8>, Option<u64>, Option<Result<u64, &'static str>>), Result<Arc<GraphicsProgram>, &'static str>>>,
     /// `--run-all --lax-store`: the lax store, asked only after this store has no program for a dispatch (`lax_compute`).
     lax: Option<LaxStore>,
 }
@@ -189,6 +189,9 @@ impl SavedStore {
     /// Loads the shared store's programs for the keys of save `name` (`shared/saves/<name>.keys`), graphics and
     /// compute, with no compile. Vulkan is up. The draws must carry their keys (`DrawLane::live_shared`).
     pub fn open_shared(root: &Path, name: &str) -> Result<SavedStore, String> {
+        // The whole-game set (`store::wholetool`) holds its typed buffers at run time and is keyed by the game file's origin:
+        // its draws are also keyed so (`stagedecode::set_whole_rt`). A per-save list is asked as before.
+        super::stagedecode::set_whole_rt(name == crate::gpu::native_pass::direct::store::wholetool::SET_NAME);
         let c = crate::gpu::vk::ctx();
         // A store of bindless programs (`m1-store/bindless-*`): the draws' keys are of the bindless form.
         crate::gpu::native_pass::direct::store::tool::set_bindless_records(crate::gpu::native_pass::direct::store::shared::is_bindless_root(root));
@@ -309,12 +312,20 @@ impl ShaderStore for SavedStore {
     }
 
     fn graphics(&self, key: &GraphicsKey) -> Result<Arc<GraphicsProgram>, &'static str> {
-        let k = (key.vertex, key.pixel, key.instance_slot, key.key);
+        let k = (key.vertex, key.pixel, key.instance_slot, key.key, key.rt);
         if let Some(hit) = self.found.lock().get(&k) {
             return hit.clone();
         }
         let entry = match (self.shared, key.key) {
-            (true, Some(shared)) => self.store.graphics_by_key(shared, key.vertex, key.pixel, key.instance_slot),
+            (true, Some(shared)) => {
+                let plain = self.store.graphics_by_key(shared, key.vertex, key.pixel, key.instance_slot);
+                // The whole-game set holds typed buffers at run time (`FORMAT_RT`): its key is asked when the plain one has no entry.
+                match (&plain, key.rt) {
+                    (Err(miss), Some(Ok(rt))) if *miss == "store_miss" => self.store.graphics_by_key(rt, key.vertex, key.pixel, key.instance_slot),
+                    (Err(miss), Some(Err(name))) if *miss == "store_miss" => Err(name),
+                    _ => plain,
+                }
+            }
             // The shared store is only asked by key: a draw without one has none to give.
             (true, None) => Err("store_miss"),
             (false, _) => self.store.graphics_by_code(key.vertex, key.pixel, key.instance_slot),

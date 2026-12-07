@@ -153,7 +153,7 @@ impl Stages for FakeStages {
     }
     fn prepare(&mut self, _regs: &Regs, _mem: &StageMem<'_>) -> Result<StagePair, &'static str> {
         match self.0.borrow().clone().expect("a stage script") {
-            Ok((vertex, pixel)) => Ok(StagePair { vertex, pixel, instance: self.1.get(), header: None, key: None, key_indirect: None, deferred: None }),
+            Ok((vertex, pixel)) => Ok(StagePair { vertex, pixel, instance: self.1.get(), header: None, key: None, key_indirect: None, key_rt: None, key_rt_indirect: None, deferred: None }),
             Err(e) => Err(e),
         }
     }
@@ -550,6 +550,7 @@ fn io(code_hash: u64, bindings: Vec<tr::Binding>, resources: Vec<Resolved>) -> S
         image_uses: Vec::new(),
         compare_pairs: Vec::new(),
         unbounded_store: None,
+        class_agnostic: std::sync::Arc::from([]),
     }
 }
 
@@ -2828,4 +2829,25 @@ fn a_depth_comparison_takes_2d_cube_and_array_views_and_nothing_else() {
     for ty in [0, 8, 10, 12, 14, 15] {
         assert!(!compare_view_type(ty), "TYPE {ty}");
     }
+}
+
+#[test]
+fn a_class_agnostic_image_gets_the_class_of_its_t_sharp_in_its_info_block_and_nothing_else_does() {
+    // FORMAT (word 1, bits 28:20): 20 is 32_UINT, 21 is 32_SINT, 22 is 32_FLOAT.
+    let raw = |format: u32| [0x1000, format << 20, 0, 9 << 28, 0, 0, 0, 0];
+    let mut s = io(0xcc, vec![], vec![Resolved::Image(Tsharp::decode(&raw(20))), Resolved::Image(Tsharp::decode(&raw(21))), Resolved::Image(Tsharp::decode(&raw(22)))]);
+    s.class_agnostic = std::sync::Arc::from([0usize, 1, 2]);
+    let mut data = vec![7u32; 64];
+    for res in 0..3 {
+        put_image_class(&s, res, &s.texture(res).unwrap(), &mut data).unwrap();
+    }
+    let at = |res: usize| 32 + tr::RES_INFO_DWORDS as usize * res + tr::IMAGE_CLASS_INFO as usize;
+    assert_eq!((data[at(0)], data[at(1)], data[at(2)]), (2, 1, 0));
+    // Only the class word is written: the rest of each block is as it was.
+    assert_eq!(data.iter().filter(|&&w| w != 7).count(), 3);
+    // An image the stage's code samples with a filter is not class-agnostic: nothing is written.
+    s.class_agnostic = std::sync::Arc::from([]);
+    let mut other = vec![7u32; 64];
+    put_image_class(&s, 0, &s.texture(0).unwrap(), &mut other).unwrap();
+    assert!(other.iter().all(|&w| w == 7));
 }

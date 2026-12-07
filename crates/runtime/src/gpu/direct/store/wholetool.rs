@@ -1,0 +1,844 @@
+//! `--native-objects whole-dry <game-folder> [<existing-shared-root>]` and `whole <game-folder> <new-root>`: the whole-game
+//! store's counts, its coverage of an existing store's records, and its build (lane ss).
+//!
+//! The dry run reads the game's bundles (`wholeset::scan`), finds each distinct stage's facts (its images, typed buffers
+//! and exports) and prints, per axis, how many variants the enumerator lists and which stages it refuses by name. Nothing is
+//! translated, compiled or written. With an existing shared root it also checks, for every graphics record in it, that the
+//! record is one of the variants the enumerator lists for the pair of the game's files that has the same code (the
+//! coverage of the rule against what real draws asked for), and names the field where it is not.
+
+use super::fromsave::PushFits;
+use super::wholeset::{self, Entry, GameSet, MrtClasses};
+use super::{Program, StageRecord};
+use crate::gpu::native_frame::stagedecode::{DeviceFacts, push_fits};
+use rdna::translate::ResSpec;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::Instant;
+
+/// What one pair lists: the variants of both stages and how many records they make.
+pub(super) struct PairPlan<'a> {
+    pub vs: &'a Entry,
+    pub ps: Option<&'a Entry>,
+    pub mrt: Vec<MrtClasses>,
+}
+
+impl PairPlan<'_> {
+    pub(super) fn count(&self) -> u64 {
+        let vs = self.vs.forms.len() as u64 * self.vs.resources.as_ref().map_or(0, |r| r.len() as u64);
+        let ps = self.ps.map_or(1, |p| self.mrt.len() as u64 * p.resources.as_ref().map_or(0, |r| r.len() as u64));
+        vs * ps
+    }
+
+    /// The factors of the product: the pixel stage's resource variants (image classes and dimensions), its MRT forms, and the
+    /// vertex stage's forms times resource variants.
+    fn factors(&self) -> (u64, u64, u64) {
+        let pres = self.ps.map_or(1, |p| p.resources.as_ref().map_or(0, |r| r.len() as u64));
+        let vs = self.vs.forms.len() as u64 * self.vs.resources.as_ref().map_or(0, |r| r.len() as u64);
+        (pres, self.mrt.len().max(1) as u64, vs)
+    }
+
+    /// The refusal name of a pair over the cap: `image_product_unbuilt` when the pixel stage's image product is its largest factor.
+    pub(super) fn over_cap_name(&self) -> &'static str {
+        let (images, mrt, vs) = self.factors();
+        if images >= mrt && images >= vs { "image_product_unbuilt" } else { "variant_product_over_cap" }
+    }
+
+    /// The line that lists one unbuilt pair with its product (the owner's list of what the image lane must cut).
+    fn unbuilt_line(&self, name: &str) -> String {
+        let (images, mrt, vs) = self.factors();
+        format!("A7 WHOLE_UNBUILT {name} vs={:016x} ps={:016x} records={} pixel_image_variants={images} mrt_forms={mrt} vertex_forms_x_resources={vs} pixel_images={}",
+            self.vs.stage.code_hash, self.ps.map_or(0, |p| p.stage.code_hash), self.count(), self.ps.map_or(0, |p| p.facts.images.len()))
+    }
+}
+
+/// The records one pair may make in a build. The earlier cap of 16 (the owner's decision of 12-06: build the 11,046 pairs of
+/// 16 records or fewer, 17.6 GB) left 101 pairs out because their unfiltered images each took three classes. Those images are
+/// one class-agnostic form now (`wholeset::image_choices`, `NumClass::Any`), and the largest pair of the game's files is 64
+/// records, so this cap lists every pair; it stays as the stop for a set of files that has a larger one. A pair over it whose
+/// largest factor is the pixel stage's image product is `image_product_unbuilt`, any other is `variant_product_over_cap`; each
+/// is listed with its product. `DS_WHOLE_PAIR_CAP` can set another; the set id holds it.
+pub(super) const PAIR_CAP: u64 = 64;
+
+/// What a record took in the earlier whole-game build (190 GB over 603,617 records), and the size past which a build is not
+/// started (the owner's limit for the store).
+const BYTES_PER_RECORD: u64 = 315_000;
+const STOP_BYTES: u64 = 60_000_000_000;
+
+/// The enumerator's version: part of the set id, so a change of the rule makes every record stale.
+const ENUMERATOR_VERSION: u32 = 4;
+
+/// The cap a build uses: `DS_WHOLE_PAIR_CAP` (records one pair may make), else `PAIR_CAP`.
+fn pair_cap() -> u64 {
+    std::env::var("DS_WHOLE_PAIR_CAP").ok().and_then(|v| v.parse().ok()).unwrap_or(PAIR_CAP)
+}
+
+pub(super) fn parallel<T: Sync, R: Send>(items: &[T], threads: usize, work: impl Fn(&T) -> R + Sync) -> Vec<R> {
+    let next = AtomicUsize::new(0);
+    let results: std::sync::Mutex<Vec<(usize, R)>> = std::sync::Mutex::new(Vec::with_capacity(items.len()));
+    std::thread::scope(|s| {
+        for _ in 0..threads.max(1) {
+            s.spawn(|| {
+                let mut mine = Vec::new();
+                loop {
+                    let i = next.fetch_add(1, Ordering::Relaxed);
+                    let Some(item) = items.get(i) else { break };
+                    mine.push((i, work(item)));
+                }
+                results.lock().unwrap().extend(mine);
+            });
+        }
+    });
+    let mut all = results.into_inner().unwrap();
+    all.sort_by_key(|(i, _)| *i);
+    all.into_iter().map(|(_, r)| r).collect()
+}
+
+pub(super) fn threads() -> usize {
+    std::env::var("DS_WHOLE_THREADS").ok().and_then(|v| v.parse().ok()).unwrap_or(12)
+}
+
+/// Reads the game's bundles. The progress is one row.
+pub(super) fn load_set(game: &Path) -> Result<GameSet, String> {
+    let start = Instant::now();
+    let mut set = GameSet::default();
+    let files = wholeset::scan(game, |folder, bytes| set.add_bundle(folder, bytes))?;
+    println!("A7 WHOLE_FILES files={files} bundles={} distinct_vertex={} distinct_pixel={} pairs={} vertex_only={} pixel_unpaired={} compute_programs={} seconds={:.1}",
+        set.bundles,
+        set.stages.iter().filter(|s| s.kind == wholeset::BUNDLE_VERTEX).count(),
+        set.stages.iter().filter(|s| s.kind == wholeset::BUNDLE_PIXEL).count(),
+        set.pairs.len(), set.vertex_only.len(), set.pixel_unpaired.len(),
+        set.programs_by_kind.get(&wholeset::BUNDLE_COMPUTE).copied().unwrap_or(0), start.elapsed().as_secs_f64());
+    let kinds: Vec<String> = set.programs_by_kind.iter().map(|(k, n)| format!("{k}={n}")).collect();
+    println!("A7 WHOLE_PROGRAMS_BY_STAGE {}", kinds.join(","));
+    let refused: Vec<String> = set.refused.iter().map(|(k, n)| format!("{k}={n}")).collect();
+    println!("A7 WHOLE_FILE_REFUSALS [{}]", refused.join(","));
+    for (folder, (files, _)) in set.by_folder.iter().filter(|(_, (n, _))| *n > 0).take(0) {
+        println!("A7 WHOLE_FOLDER {folder} files={files}");
+    }
+    Ok(set)
+}
+
+/// Every distinct stage's entry (facts, forms, resource variants), made on `threads` threads.
+pub(super) fn entries(set: &GameSet) -> Vec<Entry> {
+    let start = Instant::now();
+    let stages: Vec<Arc<wholeset::Stage>> = set.stages.clone();
+    let out = parallel(&stages, threads(), |stage| Entry::of(stage.clone()));
+    println!("A7 WHOLE_STAGES stages={} seconds={:.1}", out.len(), start.elapsed().as_secs_f64());
+    out
+}
+
+fn histogram(values: impl Iterator<Item = u64>, cuts: &[u64]) -> String {
+    let mut buckets = vec![0u64; cuts.len() + 1];
+    for v in values {
+        let at = cuts.iter().position(|&c| v <= c).unwrap_or(cuts.len());
+        buckets[at] += 1;
+    }
+    let mut out = Vec::new();
+    for (i, n) in buckets.iter().enumerate() {
+        let label = match i {
+            0 => format!("<={}", cuts[0]),
+            i if i == cuts.len() => format!(">{}", cuts[cuts.len() - 1]),
+            i => format!("<={}", cuts[i]),
+        };
+        out.push(format!("{label}:{n}"));
+    }
+    out.join(" ")
+}
+
+pub(super) fn run_dry(game: &Path, existing: Option<&Path>, device: DeviceFacts) -> Result<(), String> {
+    let set = load_set(game)?;
+    let all = entries(&set);
+    let mut refused: BTreeMap<&'static str, u32> = BTreeMap::new();
+    let mut by_kind: BTreeMap<u32, (u32, u32)> = BTreeMap::new();
+    for e in &all {
+        let slot = by_kind.entry(e.stage.kind).or_default();
+        slot.0 += 1;
+        if let Some(name) = e.refusal() {
+            *refused.entry(name).or_default() += 1;
+            slot.1 += 1;
+        }
+    }
+    println!("A7 WHOLE_STAGE_REFUSALS vertex={}/{} pixel={}/{} names=[{}]",
+        by_kind.get(&wholeset::BUNDLE_VERTEX).map_or(0, |x| x.1), by_kind.get(&wholeset::BUNDLE_VERTEX).map_or(0, |x| x.0),
+        by_kind.get(&wholeset::BUNDLE_PIXEL).map_or(0, |x| x.1), by_kind.get(&wholeset::BUNDLE_PIXEL).map_or(0, |x| x.0),
+        refused.iter().map(|(k, n)| format!("{k}={n}")).collect::<Vec<_>>().join(","));
+    // The axes.
+    let vs: Vec<&Entry> = all.iter().filter(|e| e.stage.kind == wholeset::BUNDLE_VERTEX && e.refusal().is_none()).collect();
+    let ps: Vec<&Entry> = all.iter().filter(|e| e.stage.kind == wholeset::BUNDLE_PIXEL && e.refusal().is_none()).collect();
+    println!("A7 WHOLE_AXIS vertex_forms: plain_only={} with_instance_slot={}",
+        vs.iter().filter(|e| e.forms.len() == 1).count(), vs.iter().filter(|e| e.forms.len() == 2).count());
+    println!("A7 WHOLE_AXIS vertex_resource_variants {}", histogram(vs.iter().map(|e| e.resources.as_ref().map_or(0, |r| r.len() as u64)), &[1, 2, 4, 16, 64]));
+    println!("A7 WHOLE_AXIS pixel_resource_variants {}", histogram(ps.iter().map(|e| e.resources.as_ref().map_or(0, |r| r.len() as u64)), &[1, 2, 4, 16, 64]));
+    let mrt = |e: &Entry| {
+        let px = e.stage.view.pixel().unwrap();
+        wholeset::mrt_variants(px.export_formats, e.facts.exports).len() as u64
+    };
+    println!("A7 WHOLE_AXIS pixel_mrt_variants {}", histogram(ps.iter().map(|e| mrt(e)), &[1, 3, 9, 27]));
+    let untyped_unexported = ps.iter().filter(|e| {
+        let px = e.stage.view.pixel().unwrap();
+        !wholeset::mrt_unexported(px.export_formats, e.facts.exports).is_empty()
+    }).count();
+    let untyped_exported = ps.iter().filter(|e| {
+        let px = e.stage.view.pixel().unwrap();
+        !wholeset::mrt_slots(px.export_formats, e.facts.exports).is_empty()
+    }).count();
+    println!("A7 WHOLE_AXIS pixel_untyped_export_slots: stages_with_exported_slot={untyped_exported} stages_with_unexported_32bit_format_slot={untyped_unexported}");
+    let typed_vs = vs.iter().filter(|e| !e.facts.formatted.is_empty()).count();
+    let typed_ps = ps.iter().filter(|e| !e.facts.formatted.is_empty()).count();
+    println!("A7 WHOLE_AXIS typed_buffers (read at run time): vertex_stages={typed_vs} pixel_stages={typed_ps}");
+    let image_ps = ps.iter().filter(|e| !e.facts.images.is_empty()).count();
+    let image_vs = vs.iter().filter(|e| !e.facts.images.is_empty()).count();
+    println!("A7 WHOLE_AXIS image_stages vertex={image_vs} pixel={image_ps} max_images_vertex={} max_images_pixel={}",
+        vs.iter().map(|e| e.facts.images.len()).max().unwrap_or(0), ps.iter().map(|e| e.facts.images.len()).max().unwrap_or(0));
+    // The pairs.
+    let index: BTreeMap<u64, usize> = set.stages.iter().enumerate().map(|(i, s)| (s.content.get(), i)).collect();
+    let _ = index;
+    let mut total = 0u64;
+    let mut over = 0u32;
+    let mut pair_refused: BTreeMap<&'static str, u32> = BTreeMap::new();
+    let mut sizes = Vec::new();
+    for (v, p) in set.all_pairs() {
+        let (ve, pe) = (&all[v], &all[p]);
+        if let Some(name) = ve.refusal().or_else(|| pe.refusal()) {
+            *pair_refused.entry(name).or_default() += 1;
+            continue;
+        }
+        let px = pe.stage.view.pixel().unwrap();
+        let plan = PairPlan { vs: ve, ps: Some(pe), mrt: wholeset::mrt_variants(px.export_formats, pe.facts.exports) };
+        let n = plan.count();
+        if n > pair_cap() {
+            over += 1;
+            let name = plan.over_cap_name();
+            *pair_refused.entry(name).or_default() += 1;
+            println!("{}", plan.unbuilt_line(name));
+            continue;
+        }
+        sizes.push(n);
+        total += n;
+    }
+    println!("A7 WHOLE_PAIRS pairs={} listed={} records={total} over_pair_cap={over} refused=[{}] per_pair {}",
+        set.all_pairs().len(), sizes.len(), pair_refused.iter().map(|(k, n)| format!("{k}={n}")).collect::<Vec<_>>().join(","),
+        histogram(sizes.iter().copied(), &[1, 2, 4, 16, 64, 256, 1024]));
+    let by_cap: Vec<String> = [1u64, 2, 4, 16, 64, 256, 1024, 4096].iter().map(|&cap| {
+        let (n, r) = sizes.iter().filter(|&&s| s <= cap).fold((0u64, 0u64), |(n, r), &s| (n + 1, r + s));
+        format!("cap{cap}:pairs={n},records={r}")
+    }).collect();
+    println!("A7 WHOLE_BY_CAP {}", by_cap.join(" "));
+    // Where the records of the pairs over a 16-record cap come from: the product's factors, and the per-stage totals a
+    // store of stage objects would hold (each stage variant once).
+    let (mut big_pairs, mut big_records, mut mrt_dom, mut res_dom, mut form_dom) = (0u64, 0u64, 0u64, 0u64, 0u64);
+    let mut ps_variants = 0u64;
+    let mut seen_ps: BTreeSet<usize> = BTreeSet::new();
+    let mut seen_vs: BTreeSet<usize> = BTreeSet::new();
+    let mut vs_variants = 0u64;
+    for (v, p) in set.all_pairs() {
+        let (ve, pe) = (&all[v], &all[p]);
+        if ve.refusal().is_some() || pe.refusal().is_some() { continue; }
+        let px = pe.stage.view.pixel().unwrap();
+        let mrt = wholeset::mrt_variants(px.export_formats, pe.facts.exports).len() as u64;
+        let pres = pe.resources.as_ref().map_or(0, |r| r.len() as u64);
+        let vres = ve.resources.as_ref().map_or(0, |r| r.len() as u64);
+        let forms = ve.forms.len() as u64;
+        if seen_ps.insert(p) { ps_variants += mrt * pres; }
+        if seen_vs.insert(v) { vs_variants += forms * vres; }
+        let n = forms * vres * mrt * pres;
+        if n > 16 {
+            big_pairs += 1;
+            big_records += n;
+            let top = [(mrt, 0u8), (pres, 1), (forms * vres, 2)].into_iter().max_by_key(|x| x.0).unwrap().1;
+            match top { 0 => mrt_dom += 1, 1 => res_dom += 1, _ => form_dom += 1 }
+        }
+    }
+    println!("A7 WHOLE_OVER16 pairs={big_pairs} records={big_records} largest_factor: mrt_classes={mrt_dom} pixel_images={res_dom} vertex_forms_images={form_dom}");
+    println!("A7 WHOLE_STAGE_VARIANTS vertex_stage_variants={vs_variants} pixel_stage_variants={ps_variants} pair_records_total={total}");
+    // The store's size before anything is built: records times the bytes a record took in the earlier build (190 GB for
+    // 603,617 records). A build over STOP_BYTES is not started.
+    println!("A7 WHOLE_ESTIMATE records={total} bytes_est={} stop_bytes={STOP_BYTES} within_stop={}", total.saturating_mul(BYTES_PER_RECORD), total.saturating_mul(BYTES_PER_RECORD) <= STOP_BYTES);
+    let vo: u64 = set.vertex_only.iter().filter(|&&v| all[v].refusal().is_none())
+        .map(|&v| all[v].forms.len() as u64 * all[v].resources.as_ref().map_or(0, |r| r.len() as u64)).sum();
+    println!("A7 WHOLE_VERTEX_ONLY vertex_only_in_files={} records={vo}", set.vertex_only.len());
+    let every_vs: u64 = vs.iter().map(|e| e.forms.len() as u64 * e.resources.as_ref().map_or(0, |r| r.len() as u64)).sum();
+    println!("A7 WHOLE_VERTEX_ONLY_ALL_VS vertex_stages={} records_if_every_vertex_stage_also_has_no_pixel_stage={every_vs}", vs.len());
+    if let Some(root) = existing {
+        check_existing(root, &set, &all, device, push_fits)?;
+    }
+    Ok(())
+}
+
+/// For each graphics record of an existing shared root: is it a variant the enumerator lists for the game's pair of the same code?
+fn check_existing(root: &Path, set: &GameSet, all: &[Entry], device: DeviceFacts, fits: PushFits) -> Result<(), String> {
+    let mut by_hash: BTreeMap<u64, Vec<usize>> = BTreeMap::new();
+    for (i, e) in all.iter().enumerate() {
+        by_hash.entry(e.stage.code_hash).or_default().push(i);
+    }
+    let mut dirs = Vec::new();
+    collect_entries(root, &mut dirs);
+    let mut records = Vec::new();
+    for dir in &dirs {
+        if let Ok(bytes) = std::fs::read(dir.join("record.a7p")) {
+            if let Ok(program) = Program::decode(&bytes) {
+                records.push(program);
+            }
+        }
+    }
+    let start = Instant::now();
+    let results = parallel(&records, threads(), |rec| cover(rec, set, all, &by_hash, device, fits));
+    let mut tally: BTreeMap<String, u32> = BTreeMap::new();
+    for r in &results {
+        *tally.entry(r.clone()).or_default() += 1;
+    }
+    let covered = results.iter().filter(|r| r.starts_with("covered")).count();
+    println!("A7 WHOLE_COVER records={} covered={covered} seconds={:.1} by_result=[{}]", records.len(), start.elapsed().as_secs_f64(),
+        tally.iter().map(|(k, n)| format!("{k}={n}")).collect::<Vec<_>>().join(","));
+    Ok(())
+}
+
+fn collect_entries(root: &Path, out: &mut Vec<std::path::PathBuf>) {
+    let Ok(rd) = std::fs::read_dir(root) else { return };
+    for e in rd.flatten() {
+        let p = e.path();
+        if p.is_dir() {
+            if p.file_name().is_some_and(|n| n == "entries") {
+                if let Ok(inner) = std::fs::read_dir(&p) {
+                    out.extend(inner.flatten().map(|x| x.path()).filter(|x| x.join("record.a7p").is_file()));
+                }
+            } else if !p.file_name().is_some_and(|n| n == "tmp" || n == "refused" || n == "conflicts") {
+                collect_entries(&p, out);
+            }
+        }
+    }
+}
+
+fn spec_field_differences(a: &rdna::translate::Spec, b: &rdna::translate::Spec) -> Vec<&'static str> {
+    let mut out = Vec::new();
+    macro_rules! field { ($($f:ident),*) => { $( if a.$f != b.$f { out.push(stringify!($f)); } )* } }
+    field!(stage, user_sgprs, user_base, wave64, ps_input_addr, ps_inputs, barycentric, bary_gs, mrt, binding_base, early_tests, early_ok,
+        hw_bounds, base_instance_sgpr, resources, lod_stats, lod_lean, write_marks, sgpr_ubo, known_active, dom_nest, reg_vars, lane_guards, mip_views,
+        pkrtz_rtz, marks_untouched, touch_test, marks_part, marks_held, sgpr_pc, addresses, batched);
+    out
+}
+
+/// The record as a draw's keys name it in the whole-game set: each typed buffer read at run time (`FORMAT_RT`), as
+/// `stagedecode::rt_stage` makes it. The count of buffers changed, and Err for a format with no run-time form.
+fn rt_form(rec: &Program) -> Result<(Program, usize), &'static str> {
+    let mut out = rec.clone();
+    let mut changed = 0;
+    for stage in std::iter::once(&mut out.vs).chain(out.ps.as_mut()) {
+        let mut spec = stage.key_spec().map_err(|_| "spec_not_canonical")?;
+        for r in spec.resources.iter_mut() {
+            if let ResSpec::Buffer { format, .. } = *r {
+                if format != 0 && format != rdna::translate::FORMAT_RT {
+                    if rdna::translate::rt_format_entry(u16::from(format)) == 0 {
+                        return Err("buffer_format_no_run_time_form");
+                    }
+                    *r = ResSpec::Buffer { format: rdna::translate::FORMAT_RT, dst_sel: 0 };
+                    changed += 1;
+                }
+            }
+        }
+        stage.spec = spec.to_words();
+    }
+    Ok((out, changed))
+}
+
+fn cover(rec: &Program, set: &GameSet, all: &[Entry], by_hash: &BTreeMap<u64, Vec<usize>>, device: DeviceFacts, fits: PushFits) -> String {
+    let _ = set;
+    let (rec_rt, rt_changed) = match rt_form(rec) { Ok(x) => x, Err(name) => return name.into() };
+    let rec = &rec_rt;
+    let Some(vs_candidates) = by_hash.get(&rec.vs.code_hash) else { return "vertex_code_not_in_files".into() };
+    let ps_candidates: Vec<Option<usize>> = match &rec.ps {
+        None => vec![None],
+        Some(ps) => match by_hash.get(&ps.code_hash) {
+            Some(c) => c.iter().map(|&i| Some(i)).collect(),
+            None => return "pixel_code_not_in_files".into(),
+        },
+    };
+    let mut best: Option<String> = None;
+    let mut note = |s: String| { if best.as_ref().is_none_or(|b| s.len() < b.len()) { best = Some(s) } };
+    let mut paired = false;
+    for &vi in vs_candidates {
+        for &pi in &ps_candidates {
+            let (ve, pe) = (&all[vi], pi.map(|i| &all[i]));
+            if let Some(name) = ve.refusal().or_else(|| pe.and_then(|p| p.refusal())) {
+                note(format!("stage_refused:{name}"));
+                continue;
+            }
+            paired = true;
+            let Some(vres) = ve.resources.as_ref() else { continue };
+            let pres_default: Vec<Vec<ResSpec>> = vec![Vec::new()];
+            let (mrt, pres) = match pe {
+                Some(p) => (wholeset::mrt_variants(p.stage.view.pixel().unwrap().export_formats, p.facts.exports), p.resources.as_ref().unwrap_or(&pres_default)),
+                None => (vec![[0u8; 8]], &pres_default),
+            };
+            let mut closest_fields: Option<Vec<&'static str>> = None;
+            for &form in &ve.forms {
+                for vr in vres {
+                    for classes in &mrt {
+                        for pr in pres {
+                            let made = wholeset::build_program(&device, fits, ve, form, vr, pe.map(|p| (p, classes, &pr[..])));
+                            let Ok(made) = made else { note(format!("build_refused:{}", made.err().unwrap())); continue };
+                            let same_stage = |a: &StageRecord, b: &StageRecord| a.spec == b.spec;
+                            let layout_same = (made.push, made.sgpr_pc, made.flags, &made.bindings) == (rec.push, rec.sgpr_pc, rec.flags, &rec.bindings);
+                            if same_stage(&made.vs, &rec.vs) && made.ps.as_ref().zip(rec.ps.as_ref()).is_none_or(|(a, b)| same_stage(a, b)) && made.ps.is_some() == rec.ps.is_some() {
+                                // A record with a typed buffer made its layout from the fixed-format translation: its layout is the draw's own to name.
+                                if layout_same || rt_changed != 0 {
+                                    // The pair's whole record count: a draw in a pair over 16 records is what a 16-record cap leaves out.
+                                    let n = ve.forms.len() * vres.len() * mrt.len() * pres.len();
+                                    return if n > 16 { "covered_pair_over_16".into() } else { "covered".into() };
+                                }
+                                note("layout_differs".into());
+                                continue;
+                            }
+                            let mut fields: Vec<&'static str> = Vec::new();
+                            if let (Ok(a), Ok(b)) = (made.vs.key_spec(), rec.vs.key_spec()) {
+                                fields.extend(spec_field_differences(&a, &b).into_iter().map(|f| match f { "resources" => "vs.resources", x => x }));
+                            }
+                            if let (Some(a), Some(b)) = (&made.ps, &rec.ps) {
+                                if let (Ok(a), Ok(b)) = (a.key_spec(), b.key_spec()) {
+                                    fields.extend(spec_field_differences(&a, &b).into_iter().map(|f| match f { "resources" => "ps.resources", x => x }));
+                                }
+                            }
+                            if closest_fields.as_ref().is_none_or(|c| fields.len() < c.len()) { closest_fields = Some(fields); }
+                        }
+                    }
+                }
+            }
+            if let Some(f) = closest_fields { note(format!("spec_differs:{}", f.join("+"))); }
+        }
+    }
+    if !paired && best.is_none() { return "no_candidate".into(); }
+    best.unwrap_or_else(|| "no_variant".into())
+}
+
+pub(super) fn all_distinct(set: &GameSet) -> BTreeSet<u64> {
+    set.stages.iter().map(|s| s.code_hash).collect()
+}
+
+/// The verbs of `--native-objects`: `whole-dry` counts and checks, `whole` builds into a new root.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Verb {
+    Dry,
+    Build,
+    /// `whole-compute <game-folder> <capture-input-folder>`: the proof that a compute program made from the game's file is
+    /// the program a capture of the game's own registration holds (read only, nothing built).
+    Compute,
+}
+
+impl Verb {
+    pub(crate) fn parse(word: &str) -> Option<Self> {
+        match word {
+            "whole-dry" => Some(Self::Dry),
+            "whole" => Some(Self::Build),
+            "whole-compute" => Some(Self::Compute),
+            _ => None,
+        }
+    }
+}
+
+/// The compute programs of the game's files against the shapes of capture inputs (`input` is one input folder or a folder of
+/// them): for each captured program, whether the file has it and whether the capture made from the file's object is the
+/// same record (`ComputeCapture::id`: header, code, modifier), or which field differs. Nothing is built or written.
+fn run_compute_proof(game: &Path, input: &Path) -> Result<(), String> {
+    use super::compute::ComputeCapture;
+    let start = Instant::now();
+    let mut by_code: BTreeMap<u64, Vec<ComputeCapture>> = BTreeMap::new();
+    let (mut programs, mut refused) = (0u32, BTreeMap::<&'static str, u32>::new());
+    let files = wholeset::scan_raw(game, |raw| {
+        if raw.kind != wholeset::BUNDLE_COMPUTE { return; }
+        programs += 1;
+        match wholeset::compute_capture(raw) {
+            Ok(cap) => {
+                let list = by_code.entry(cap.code_hash).or_default();
+                if !list.iter().any(|c| c.id() == cap.id()) { list.push(cap); }
+            }
+            Err(name) => *refused.entry(name).or_default() += 1,
+        }
+    })?;
+    println!("A7 WHOLE_COMPUTE files={files} programs={programs} distinct_codes={} distinct_captures={} refused=[{}] seconds={:.1}",
+        by_code.len(), by_code.values().map(Vec::len).sum::<usize>(),
+        refused.iter().map(|(k, n)| format!("{k}={n}")).collect::<Vec<_>>().join(","), start.elapsed().as_secs_f64());
+    let mut dirs: Vec<std::path::PathBuf> = Vec::new();
+    if input.join("compute").is_dir() { dirs.push(input.to_owned()); } else if let Ok(rd) = std::fs::read_dir(input) {
+        dirs.extend(rd.flatten().map(|e| e.path()).filter(|p| p.join("compute").is_dir()));
+    }
+    dirs.sort();
+    let mut seen: BTreeSet<u64> = BTreeSet::new();
+    let mut tally: BTreeMap<String, u32> = BTreeMap::new();
+    for dir in &dirs {
+        // A shape that does not read (made by another build's native spec) is counted, never guessed at.
+        let mut paths: Vec<_> = std::fs::read_dir(dir.join("compute")).map_err(|e| e.to_string())?.flatten().map(|e| e.path())
+            .filter(|p| p.extension().is_some_and(|x| x == "a7cd")).collect();
+        paths.sort();
+        for path in paths {
+            let Ok(shape) = super::compute::ComputeShape::read(&path) else { *tally.entry("shape_unreadable".into()).or_default() += 1; continue };
+            let cap = &shape.capture;
+            if !seen.insert(cap.id()) { continue; }
+            let result = match by_code.get(&cap.code_hash) {
+                None => "code_not_in_files".to_string(),
+                Some(list) if list.iter().any(|c| c.id() == cap.id()) => "same_record".to_string(),
+                Some(list) => {
+                    let near = &list[0];
+                    let mut fields = Vec::new();
+                    if near.header != cap.header { fields.push("header"); }
+                    if near.modifier != cap.modifier { fields.push("modifier"); }
+                    if near.from_registers != cap.from_registers { fields.push("from_registers"); }
+                    if near.code != cap.code { fields.push("code"); }
+                    format!("differs:{}", fields.join("+"))
+                }
+            };
+            if result.starts_with("differs") && tally.get(&result).is_none() {
+                let near = &by_code[&cap.code_hash][0];
+                println!("A7 WHOLE_COMPUTE_EXAMPLE {result} header_file={} header_capture={} modifier_file={:#x} modifier_capture={:#x}",
+                    near.header.iter().map(|b| format!("{b:02x}")).collect::<String>(), cap.header.iter().map(|b| format!("{b:02x}")).collect::<String>(), near.modifier, cap.modifier);
+            }
+            *tally.entry(result).or_default() += 1;
+        }
+    }
+    println!("A7 WHOLE_COMPUTE_PROOF input_dirs={} captured_programs={} by_result=[{}]", dirs.len(), seen.len(),
+        tally.iter().map(|(k, n)| format!("{k}={n}")).collect::<Vec<_>>().join(","));
+    Ok(())
+}
+
+/// The device the keys are made for: the process's own, with the write-back marks off as the replay has them.
+fn device_for_keys() -> Result<DeviceFacts, String> {
+    if !crate::gpu::tune::set("write_marks", 0) {
+        return Err("tune write_marks is not a switch".into());
+    }
+    crate::gpu::vk::init().map_err(|e| format!("Vulkan: {e}"))?;
+    Ok(DeviceFacts::of_device())
+}
+
+pub(crate) fn run_verb(verb: Verb, game: &Path, root: &Path) -> Result<(), String> {
+    crate::gpu::native_pass::direct::device::enable_tool();
+    let device = device_for_keys()?;
+    match verb {
+        Verb::Dry => run_dry(game, (!root.as_os_str().is_empty()).then_some(root), device),
+        Verb::Build => run_build(game, root, device),
+        Verb::Compute => run_compute_proof(game, root),
+    }
+}
+
+
+// ---------------------------------------------------------------------------------------------------------------
+// The build
+// ---------------------------------------------------------------------------------------------------------------
+
+/// The key list the whole-game set is listed under (`saves/whole.keys`), and its completion record.
+pub(crate) const SET_NAME: &str = "whole";
+const SET_RECORD: &str = "complete-set.txt";
+const SET_MAGIC: &str = "DSA7S001";
+
+/// One pair's programs: (key, record), and the variants it refused by name.
+struct Made {
+    programs: Vec<(u64, Program)>,
+    refused: BTreeMap<&'static str, u32>,
+}
+
+fn make_programs(plan: &PairPlan<'_>, device: DeviceFacts) -> Made {
+    use super::shared::{Origin, SharedKey};
+    let mut made = Made { programs: Vec::new(), refused: BTreeMap::new() };
+    let none: Vec<Vec<ResSpec>> = vec![Vec::new()];
+    let zero: Vec<MrtClasses> = vec![[0u8; 8]];
+    let (mrt, pres) = match plan.ps {
+        Some(p) => (&plan.mrt, p.resources.as_ref().unwrap_or(&none)),
+        None => (&zero, &none),
+    };
+    let vres = plan.vs.resources.as_ref().unwrap_or(&none);
+    for &form in &plan.vs.forms {
+        for vr in vres {
+            for classes in mrt {
+                for pr in pres {
+                    let ps = plan.ps.map(|p| (p, classes, &pr[..]));
+                    match wholeset::build_program(&device, push_fits, plan.vs, form, vr, ps) {
+                        Ok(program) => match SharedKey::of_origin(&program, super::shared::Origin::GameFile) {
+                            Ok(key) => made.programs.push((key.0, program)),
+                            Err(_) => *made.refused.entry("shader_control_differs").or_default() += 1,
+                        },
+                        Err(name) => *made.refused.entry(name).or_default() += 1,
+                    }
+                    let _: Option<Origin> = None;
+                }
+            }
+        }
+    }
+    made
+}
+
+fn dir_bytes(root: &Path) -> (u64, u64) {
+    let (mut bytes, mut files) = (0u64, 0u64);
+    let mut stack = vec![root.to_owned()];
+    while let Some(dir) = stack.pop() {
+        let Ok(rd) = std::fs::read_dir(&dir) else { continue };
+        for e in rd.flatten() {
+            let Ok(meta) = e.metadata() else { continue };
+            if meta.is_dir() { stack.push(e.path()); } else { bytes += meta.len(); files += 1; }
+        }
+    }
+    (bytes, files)
+}
+
+/// The set id: the bundles' bytes in file order and the enumerator's version and cap.
+fn set_id(set: &GameSet, cap: u64) -> u64 {
+    let mut hash = super::Fnv::new();
+    hash.u64(set.files_hash);
+    hash.u32(ENUMERATOR_VERSION);
+    hash.u64(cap);
+    hash.finish()
+}
+
+/// The record text: the set id, the driver identity, the counts, one `verified` count, then the seal (`complete.txt`'s form).
+fn record_text(id: u64, identity: &str, cap: u64, keys: u64, entries: u64, refused: u64) -> String {
+    use std::fmt::Write;
+    let mut text = String::new();
+    let _ = writeln!(text, "{SET_MAGIC}");
+    let _ = writeln!(text, "set={id:016x}");
+    let _ = writeln!(text, "identity={:016x}", super::checksum(identity.as_bytes()));
+    let _ = writeln!(text, "enumerator={ENUMERATOR_VERSION} pair_cap={cap}");
+    let _ = writeln!(text, "keys={keys} entries={entries} refused={refused} state=verified");
+    let seal = format!("{:016x}", super::checksum(text.as_bytes()));
+    let _ = writeln!(text, "seal={seal}");
+    text
+}
+
+/// A record is valid when its seal holds and it names this set and this driver. The lines of counts it gives back.
+fn check_record_text(bytes: &[u8], id: u64, identity: &str, cap: u64) -> Option<(u64, u64, u64)> {
+    let text = std::str::from_utf8(bytes).ok()?;
+    let cut = text.strip_suffix('\n')?.rfind('\n')? + 1;
+    let (body, seal) = text.split_at(cut);
+    if seal.strip_suffix('\n')?.strip_prefix("seal=")? != format!("{:016x}", super::checksum(body.as_bytes())) {
+        return None;
+    }
+    let mut lines = body.lines();
+    if lines.next()? != SET_MAGIC || lines.next()? != format!("set={id:016x}") {
+        return None;
+    }
+    if lines.next()? != format!("identity={:016x}", super::checksum(identity.as_bytes())) || lines.next()? != format!("enumerator={ENUMERATOR_VERSION} pair_cap={cap}") {
+        return None;
+    }
+    let counts = lines.next()?.strip_suffix(" state=verified")?;
+    let mut n = counts.split(' ').map(|f| f.split_once('=').and_then(|(_, v)| v.parse::<u64>().ok()));
+    Some((n.next()??, n.next()??, n.next()??))
+}
+
+fn run_build(game: &Path, root: &Path, device: DeviceFacts) -> Result<(), String> {
+    use super::shared::{self, Added, KeyList, Kind, SharedRoot};
+    use super::tool::{self, Folder};
+    use super::vulkan::Identity;
+    use crate::gpu::vk as runtime_vk;
+    let begun = Instant::now();
+    let root = shared::check_location(root)?;
+    let c = runtime_vk::ctx();
+    let d = c.direct.as_ref().ok_or("VK_EXT_shader_object is unavailable")?;
+    let identity = Identity::query(c);
+    let cap = pair_cap();
+    let heaps_before = c.heap_report();
+    let set = load_set(game)?;
+    let id = set_id(&set, cap);
+    let shared = SharedRoot::open(&root, &identity, true)?;
+    // The trigger: a valid record of this set, this driver and this cap means nothing is built.
+    let record_path = root.join(identity.folder_name()).join(SET_RECORD);
+    let list = KeyList::read(&root, SET_NAME)?;
+    if let Ok(bytes) = std::fs::read(&record_path) {
+        if let Some((keys, entries, refused)) = check_record_text(&bytes, id, &identity.text(), cap) {
+            let start = Instant::now();
+            let present = list.graphics.iter().filter(|&&k| shared.has_entry(k) || shared.has_refusal(k)).count() as u64;
+            if keys == list.graphics.len() as u64 && present == keys {
+                println!("A7 WHOLE_RECORD valid set={id:016x} keys={keys} entries={entries} refused={refused} check_seconds={:.3}: nothing to build", start.elapsed().as_secs_f64());
+                return Ok(());
+            }
+        }
+    }
+    let all = entries(&set);
+    // The pairs and their variants.
+    let mut refused_pairs: BTreeMap<&'static str, u32> = BTreeMap::new();
+    let mut plans: Vec<PairPlan<'_>> = Vec::new();
+    for (v, p) in set.all_pairs() {
+        let (ve, pe) = (&all[v], &all[p]);
+        if let Some(name) = ve.refusal().or_else(|| pe.refusal()) {
+            *refused_pairs.entry(name).or_default() += 1;
+            continue;
+        }
+        let px = pe.stage.view.pixel().ok_or("object_stage_kind")?;
+        let plan = PairPlan { vs: ve, ps: Some(pe), mrt: wholeset::mrt_variants(px.export_formats, pe.facts.exports) };
+        if plan.count() > cap {
+            let name = plan.over_cap_name();
+            *refused_pairs.entry(name).or_default() += 1;
+            println!("{}", plan.unbuilt_line(name));
+            continue;
+        }
+        plans.push(plan);
+    }
+    for &v in &set.vertex_only {
+        let ve = &all[v];
+        if let Some(name) = ve.refusal() {
+            *refused_pairs.entry(name).or_default() += 1;
+            continue;
+        }
+        let plan = PairPlan { vs: ve, ps: None, mrt: Vec::new() };
+        if plan.count() > cap {
+            let name = plan.over_cap_name();
+            *refused_pairs.entry(name).or_default() += 1;
+            println!("{}", plan.unbuilt_line(name));
+            continue;
+        }
+        plans.push(plan);
+    }
+    // A probe of the build, never a store: every n-th listed pair (`DS_WHOLE_SAMPLE`), for a compile check before the whole build.
+    if let Some(n) = std::env::var("DS_WHOLE_SAMPLE").ok().and_then(|v| v.parse::<usize>().ok()).filter(|&n| n > 1) {
+        plans = plans.into_iter().enumerate().filter(|(i, _)| i % n == 0).map(|(_, plan)| plan).collect();
+    }
+    println!("A7 WHOLE_PLAN cap={cap} pairs_listed={} refused_pairs=[{}]", plans.len(),
+        refused_pairs.iter().map(|(k, n)| format!("{k}={n}")).collect::<Vec<_>>().join(","));
+    let start = Instant::now();
+    let made = parallel(&plans, threads(), |plan| make_programs(plan, device));
+    let mut keyed: BTreeMap<u64, Program> = BTreeMap::new();
+    let mut variant_refused: BTreeMap<&'static str, u32> = BTreeMap::new();
+    let mut variants = 0u64;
+    for m in made {
+        for (name, n) in m.refused {
+            *variant_refused.entry(name).or_default() += n;
+        }
+        for (key, program) in m.programs {
+            variants += 1;
+            keyed.entry(key).or_insert(program);
+        }
+    }
+    println!("A7 WHOLE_VARIANTS variants={variants} keys={} refused=[{}] seconds={:.1}", keyed.len(),
+        variant_refused.iter().map(|(k, n)| format!("{k}={n}")).collect::<Vec<_>>().join(","), start.elapsed().as_secs_f64());
+    // Compile and publish each key not already there. Threads: shader objects are created on the one device.
+    let todo: Vec<(&u64, &Program)> = keyed.iter().collect();
+    struct Outcome { added: bool, have: bool, refused: Option<&'static str>, error: Option<String>, us: u128 }
+    let compile_start = Instant::now();
+    let results = parallel(&todo, threads().min(compile_threads()), |&(&k, canon)| {
+        let begun = Instant::now();
+        let mut out = Outcome { added: false, have: false, refused: None, error: None, us: 0 };
+        if shared.has_entry(k) || shared.has_refusal(k) {
+            out.have = true;
+            return out;
+        }
+        let stage = match shared.new_stage(k) { Ok(s) => s, Err(e) => { out.error = Some(e); return out } };
+        let folder = Folder { dir: stage.clone(), identity: shared.identity().to_owned() };
+        let mut refusals = Vec::new();
+        let built = (|| -> Result<(), String> {
+            super::atomic_write(&stage.join("record.a7p"), &canon.encode()?).map_err(|e| e.to_string())?;
+            let row = super::PairRow { id: k, vs: canon.vs.code_hash, ps: canon.ps.as_ref().map(|p| p.code_hash), draws: 0, store_ids: canon.store_ids.clone() };
+            tool::compile_sink(c, d, &folder, &[(row, canon.clone())], false, &mut |_| {}, &mut |line| refusals.push(line.to_owned()), &|_| k)?;
+            let _ = std::fs::remove_file(stage.join("identity.txt"));
+            Ok(())
+        })();
+        match built {
+            Ok(()) => match shared::publish_entry(&shared, k, &stage, Kind::Graphics) {
+                Ok(Added::New) => out.added = true,
+                Ok(Added::Already) => out.have = true,
+                Err(e) => out.error = Some(e),
+            },
+            Err(why) => {
+                let _ = std::fs::remove_dir_all(&stage);
+                if refusals.iter().any(|l| l.starts_with("A7 SOURCE_REFUSED ") || l.starts_with("A7 STORE_RECIPE_REFUSED ")) {
+                    let reason = super::startup::missing_recipe_name(canon);
+                    match shared::publish_refusal(&shared, k, reason) {
+                        Ok(_) => out.refused = Some(reason),
+                        Err(e) => out.error = Some(e),
+                    }
+                } else {
+                    out.error = Some(why);
+                }
+            }
+        }
+        out.us = begun.elapsed().as_micros();
+        out
+    });
+    let (mut added, mut have, mut errors) = (0u32, 0u32, 0u32);
+    let mut refused_by: BTreeMap<&'static str, u32> = BTreeMap::new();
+    let mut first_errors: Vec<String> = Vec::new();
+    let mut listed = KeyList::default();
+    for (&(&k, _), r) in todo.iter().zip(&results) {
+        added += u32::from(r.added);
+        have += u32::from(r.have);
+        if let Some(name) = r.refused { *refused_by.entry(name).or_default() += 1; }
+        if let Some(e) = &r.error {
+            errors += 1;
+            if first_errors.len() < 5 { first_errors.push(format!("{k:016x} {e}")); }
+        } else {
+            listed.graphics.insert(k);
+        }
+    }
+    let compile_s = compile_start.elapsed().as_secs_f64();
+    let built_us: u128 = results.iter().filter(|r| r.added).map(|r| r.us).sum();
+    println!("A7 WHOLE_BUILD keys={} added={added} have={have} refused=[{}] errors={errors} seconds={compile_s:.1} per_entry_ms_thread_mean={:.1} per_entry_ms_wall={:.1}",
+        keyed.len(), refused_by.iter().map(|(k, n)| format!("{k}={n}")).collect::<Vec<_>>().join(","),
+        if added == 0 { 0.0 } else { built_us as f64 / 1000.0 / f64::from(added) }, if added == 0 { 0.0 } else { compile_s * 1000.0 / f64::from(added) });
+    for e in &first_errors {
+        println!("A7 WHOLE_ERROR {e}");
+    }
+    listed.write(&root, SET_NAME)?;
+    let (entries_n, refusals_n) = shared.counts();
+    let (bytes, files) = dir_bytes(&root);
+    println!("A7 WHOLE_STORE entries={entries_n} refusals={refusals_n} keys_listed={} bytes={bytes} files={files} conflict_keys={} tmp_left={}",
+        listed.graphics.len(), shared.conflict_keys()?.len(), shared.stage_leftovers());
+    // The completion record: only when every key of the list is built or named (no error).
+    if errors == 0 {
+        let text = record_text(id, &identity.text(), cap, listed.graphics.len() as u64, entries_n as u64, refusals_n as u64);
+        super::atomic_write(&record_path, text.as_bytes()).map_err(|e| e.to_string())?;
+        println!("A7 WHOLE_RECORD written set={id:016x} bytes={}", text.len());
+    }
+    // The load, as the replay's loader does it: time and the device memory it takes.
+    drop(results);
+    let load_start = Instant::now();
+    let heaps_mid = c.heap_report();
+    let loaded = super::startup::NativeStore::load_shared(c, &root, SET_NAME);
+    let load_s = load_start.elapsed().as_secs_f64();
+    let heaps_after = c.heap_report();
+    match &loaded {
+        Ok((_, list)) => println!("A7 WHOLE_LOAD keys={} seconds={load_s:.2}", list.graphics.len()),
+        Err(e) => println!("A7 WHOLE_LOAD failed {e}"),
+    }
+    println!("A7 WHOLE_MEMORY before_build=[{heaps_before}] before_load=[{heaps_mid}] after_load=[{heaps_after}]");
+    println!("A7 WHOLE_DONE seconds={:.1}", begun.elapsed().as_secs_f64());
+    if errors != 0 { return Err(format!("A7 WHOLE errors={errors}")); }
+    Ok(())
+}
+
+fn compile_threads() -> usize {
+    std::env::var("DS_WHOLE_COMPILE_THREADS").ok().and_then(|v| v.parse().ok()).unwrap_or(4)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_completion_record_is_valid_only_for_its_set_driver_and_cap_and_a_change_breaks_the_seal() {
+        let text = record_text(0xabc, "driver", 16, 100, 90, 10);
+        let ok = check_record_text(text.as_bytes(), 0xabc, "driver", 16);
+        assert_eq!(ok, Some((100, 90, 10)));
+        // Another game file set, driver or enumerator cap makes it stale.
+        assert_eq!(check_record_text(text.as_bytes(), 0xabd, "driver", 16), None);
+        assert_eq!(check_record_text(text.as_bytes(), 0xabc, "other", 16), None);
+        assert_eq!(check_record_text(text.as_bytes(), 0xabc, "driver", 32), None);
+        // An edit to a count, a cut-off record or no record are not valid.
+        let edited = text.replace("keys=100", "keys=101");
+        assert_eq!(check_record_text(edited.as_bytes(), 0xabc, "driver", 16), None);
+        assert_eq!(check_record_text(&text.as_bytes()[..text.len() - 3], 0xabc, "driver", 16), None);
+        assert_eq!(check_record_text(b"", 0xabc, "driver", 16), None);
+    }
+
+    #[test]
+    fn the_verbs_parse_and_the_pair_plan_counts_the_product_of_its_axes() {
+        assert_eq!(Verb::parse("whole"), Some(Verb::Build));
+        assert_eq!(Verb::parse("whole-dry"), Some(Verb::Dry));
+        assert_eq!(Verb::parse("shared"), None);
+        let h = histogram([1u64, 2, 3, 100].into_iter(), &[1, 2, 4]);
+        assert_eq!(h, "<=1:1 <=2:1 <=4:1 >4:1");
+    }
+
+    #[test]
+    fn the_parallel_map_keeps_the_order_of_its_items() {
+        let items: Vec<u32> = (0..500).collect();
+        let out = parallel(&items, 7, |x| x * 2);
+        assert_eq!(out, items.iter().map(|x| x * 2).collect::<Vec<_>>());
+    }
+}

@@ -2314,6 +2314,7 @@ fn d16_component(tr: &mut T, vd: u32, k: u32, class: NumClass) -> R<Word> {
     let hi = k % 2 == 1;
     Ok(match class {
         NumClass::Float => super::alu::half_to_f(tr, raw, hi)?,
+        NumClass::Any => unreachable!("an image variable has a concrete class"),
         NumClass::Uint => {
             if hi {
                 let k16 = tr.u(16);
@@ -2436,6 +2437,28 @@ fn cube_dir(tr: &mut T, s: Word, t: Word, face: Word) -> R<Word> {
 }
 
 pub fn image(tr: &mut T, ins: &Inst) -> R<()> {
+    // A `NumClass::Any` resource: the float, sint or uint variable by the class dword the draw wrote into the resource's
+    // info block (0, 1, 2; any other value takes the float one). One uniform switch per instruction; the path that runs is
+    // the instruction translated for that class, as a resource of that class would have it.
+    if let Some(&(ri, _)) = tr.plan.inst_res.get(&ins.pc) {
+        if let Some([sint, uint]) = tr.image_class_alts.get(&ri).copied() {
+            let main = tr.images[&ri];
+            let class = tr.res_info(ri, super::IMAGE_CLASS_INFO)?;
+            let (merge, b_float, b_sint, b_uint) = (tr.b.id(), tr.b.id(), tr.b.id(), tr.b.id());
+            ok(tr.b.selection_merge(merge, spirv::SelectionControl::NONE))?;
+            ok(tr.b.switch(class, b_float, [(Operand::LiteralBit32(1), b_sint), (Operand::LiteralBit32(2), b_uint)]))?;
+            for (block, variant) in [(b_float, main), (b_sint, sint), (b_uint, uint)] {
+                e(tr.b.begin_block(Some(block)))?;
+                tr.images.insert(ri, variant);
+                let r = image_with(tr, ins);
+                tr.images.insert(ri, main);
+                r?;
+                ok(tr.b.branch(merge))?;
+            }
+            e(tr.b.begin_block(Some(merge)))?;
+            return Ok(());
+        }
+    }
     // An `ImageDim::D3OrD2` resource: the 3D variable when the T#'s TYPE
     // (word 3 bits 28-31) is 3D (10), else its 2D one.
     if let Some(&(ri, _)) = tr.plan.inst_res.get(&ins.pc) {
@@ -2490,11 +2513,13 @@ fn image_with(tr: &mut T, ins: &Inst) -> R<()> {
         NumClass::Float => tr.t.v4f,
         NumClass::Sint => tr.t.v4i,
         NumClass::Uint => tr.t.v4u,
+        NumClass::Any => unreachable!("an image variable has a concrete class"),
     };
     let comp_ty = match class {
         NumClass::Float => f,
         NumClass::Sint => tr.t.i32,
         NumClass::Uint => u,
+        NumClass::Any => unreachable!("an image variable has a concrete class"),
     };
     let table = tr.image_tables.get(&ri).copied();
     let image = match table {
@@ -2638,6 +2663,7 @@ fn image_with(tr: &mut T, ins: &Inst) -> R<()> {
                             NumClass::Float => tr.f(0.0),
                             NumClass::Sint => tr.i(0),
                             NumClass::Uint => tr.u(0),
+                            NumClass::Any => unreachable!("an image variable has a concrete class"),
                         }
                     };
                     comps.push(v);
@@ -2654,6 +2680,7 @@ fn image_with(tr: &mut T, ins: &Inst) -> R<()> {
                     NumClass::Float => tr.to_f(v)?,
                     NumClass::Sint => tr.to_i(v)?,
                     NumClass::Uint => v,
+                    NumClass::Any => unreachable!("an image variable has a concrete class"),
                 });
             }
             let texel = e(tr.b.composite_construct(res_ty, None, comps))?;

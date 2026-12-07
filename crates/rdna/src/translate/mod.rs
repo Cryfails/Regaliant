@@ -1271,9 +1271,15 @@ pub fn table_slot(plan: &Plan, r: usize) -> u32 {
 }
 
 /// Dwords per resource in the address block (`Spec::addresses`): the
-/// address of the bound range (low, high dword), its size in bytes, and its
-/// first word in the written-bit map (`Spec::write_marks`).
-pub const ADDR_INFO_DWORDS: u32 = 4;
+/// address of the bound range (low, high dword), its size in bytes, its
+/// first word in the written-bit map (`Spec::write_marks`), and the range's
+/// kind ([`ADDR_RANGE_UNCHECKED`] or 0).
+pub const ADDR_INFO_DWORDS: u32 = 5;
+/// The range-kind word of an address entry (dword 4) when the buffer's V# does not check the byte offset (RDNA2 ISA 8.1,
+/// Table 35, OOB_SELECT 1 and 2): the range is the bytes the V# states, and a lane that leaves it is not out of range on the
+/// hardware (it reads memory there): it names itself to the refusal ring (`ring::CODE_BUFFER_UNCHECKED_OUT_OF_EXTENT`) and
+/// reads 0 or drops its write, as the engine has nothing to give it.
+pub const ADDR_RANGE_UNCHECKED: u32 = 1;
 /// Dwords before the resources' entries in the address block: the zero
 /// page's address (low, high; out-of-range reads load from it), the page
 /// table's.
@@ -1335,6 +1341,10 @@ pub mod ring {
     /// range the engine bound (from the pointer to the end of the memory the arena holds behind it): the load reads 0 and the store
     /// is dropped, and the lane appends this HOLE. `addr` is the byte offset from the pointer, `extra` the plan's resource index.
     pub const CODE_GLOBAL_OUT_OF_EXTENT: u32 = 27;
+    /// An access through a buffer whose V# does not check the byte offset (OOB_SELECT 1 or 2, `ADDR_RANGE_UNCHECKED`), outside the
+    /// bytes the V# states: the hardware reads or writes memory there, the engine bound only the stated range, so the load reads 0 and
+    /// the store is dropped, and the lane appends this HOLE. `addr` is the byte offset from the V#'s base, `extra` the plan's resource index.
+    pub const CODE_BUFFER_UNCHECKED_OUT_OF_EXTENT: u32 = 28;
     /// Several stored variants fit the program (named by the CPU, never written by a shader).
     /// `kind` of an entry that records what a GPU-resolved read bound (replay and test builds only).
     pub const KIND_USE: u32 = 1;
@@ -1470,6 +1480,9 @@ pub(crate) struct T<'a> {
     /// `ring_writes`: the push constant block variable holding the command's sequence number and the refusal ring's
     /// address (`ring::PUSH_SEQ`, `ring::PUSH_ADDR`), and the members of the two in it.
     pub ring_push: Option<(Word, u32, u32)>,
+    /// The instruction being translated is a scalar memory read: it uses only a V#'s base, stride and record count, so a lane out of
+    /// the bound range is not named for an unchecked V# (`ring::CODE_BUFFER_UNCHECKED_OUT_OF_EXTENT`).
+    pub scalar_access: bool,
     /// The member of the push constant block holding the command's queue (the fixed layout's pad word), written to a HOLE's `detail`.
     pub ring_queue: Option<u32>,
     pub table_offsets: HashMap<u32, Word>,
@@ -3279,7 +3292,9 @@ pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
     // A bindless image table's refusals are appended to the GPU refusal ring through its device address.
     // A global pointer with no proven extent is bound as far as the arena holds memory behind it, and an access past that appends a
     // HOLE to the ring (`ring::CODE_GLOBAL_OUT_OF_EXTENT`) instead of reading 0 unseen (fixed layout with addresses only).
-    let ring_writes = spec.bindless && plan.resources.iter().any(|x| x.kind == ResKind::ImageTable || (spec.addresses && unproven_global(x)));
+    // A buffer read or written by address names a lane that leaves the bytes of a V# that does not check the byte offset too
+    // (`ring::CODE_BUFFER_UNCHECKED_OUT_OF_EXTENT`): which V# that is is known only when the command runs.
+    let ring_writes = spec.bindless && plan.resources.iter().any(|x| x.kind == ResKind::ImageTable || (spec.addresses && (unproven_global(x) || x.kind == ResKind::Buffer)));
     // A batched translation's commands share one dispatch: its push constants cannot name one command's sequence number.
     if ring_writes && spec.batched {
         return Err("a bindless image table is not a batched translation's (the refusal ring's push constants name one command)".into());
@@ -3446,6 +3461,7 @@ pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
         lane_slots: HashMap::default(),
         image_tables: HashMap::default(),
         ring_push: None,
+        scalar_access: false,
         ring_queue: None,
         table_offsets: HashMap::default(),
         // In wave-mask mode lane reads and elections are exact.

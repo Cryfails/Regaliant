@@ -59,6 +59,10 @@ pub const CODE_DESC_GPU_REFUSED: u32 = rdna::translate::ring::CODE_DESC_GPU_REFU
 /// the CPU bound for it does not hold (`addr` is the byte offset from the pointer). The access read 0 or was dropped (the
 /// address form's rule); the hole names that the data was not there.
 pub const CODE_GLOBAL_OUT_OF_EXTENT: u32 = rdna::translate::ring::CODE_GLOBAL_OUT_OF_EXTENT;
+/// A lane of a program read or wrote through a buffer whose V# does not check the byte offset (OOB_SELECT 1 or 2), at an offset past the
+/// bytes the V# states (`addr` is the byte offset from the V#'s base, `extra` the plan's resource index). The hardware reads memory
+/// there; the engine bound only the stated bytes, so the access read 0 or was dropped and the hole names that the data was not given.
+pub const CODE_BUFFER_UNCHECKED_OUT_OF_EXTENT: u32 = rdna::translate::ring::CODE_BUFFER_UNCHECKED_OUT_OF_EXTENT;
 /// The hole that follows the first USE entry the replay's strict check after the fence fails: every picture from that command
 /// on rests on a read the CPU's own books do not prove (the replay counts it as not proven).
 pub const RING_TAINTS_AFTER: &str = "ring_taints_after";
@@ -77,6 +81,7 @@ pub fn code_name(code: u32) -> Option<&'static str> {
         CODE_DESC_GPU_LAYOUT => Some("desc_gpu_layout"),
         CODE_DESC_GPU_REFUSED => Some("desc_gpu_refused"),
         CODE_GLOBAL_OUT_OF_EXTENT => Some("global_out_of_extent"),
+        CODE_BUFFER_UNCHECKED_OUT_OF_EXTENT => Some("buffer_unchecked_out_of_extent"),
         // The args job's refusals (`resolve.rs`, `rdna::kernels::JOB_ARGS`; statics, so guards and not patterns).
         c if c == rdna::kernels::CODE_ARGS_VERTEX_WORD => Some("indirect_base_vertex"),
         c if c == rdna::kernels::CODE_ARGS_INSTANCE_WORD => Some("indirect_start_instance"),

@@ -278,6 +278,7 @@ impl SeamCompute {
                         (v.base, v.byte_size())
                     };
                     match super::table_entries(res.dwords.len() == 2, res.written, bytes) {
+                        Err(super::refusal::IMAGE_TABLE_EXTENT) if res.dwords.len() == 2 => {}
                         Err(n) => out.push(Reason::own(n)),
                         Ok(n) => {
                             let uses = image_uses.get(i).copied().unwrap_or_default();

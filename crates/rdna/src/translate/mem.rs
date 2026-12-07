@@ -312,6 +312,22 @@ fn addr_ref(tr: &mut T, r: usize, off: Word, ty: Word, bytes: u32) -> R<(Word, W
         let rc = tr.u(r as u32);
         tr.guarded(out, &mut |tr| ring_hole(tr, super::ring::CODE_GLOBAL_OUT_OF_EXTENT, off, rc))?;
     }
+    // A buffer whose V# does not check the byte offset (`ADDR_RANGE_UNCHECKED`, known when the command runs): a vector access past the
+    // bytes it states is no hardware out-of-range (RDNA2 ISA 8.1, Table 35, OOB_SELECT 1 and 2), so the lane names itself. The
+    // range-kind word is read only by a lane that is out of range: an access inside its range costs nothing more. A scalar load
+    // (SMEM) uses only the V#'s base, stride and record count (ISA 7.2.1, "Reads using Buffer Constant"): it is not checked here.
+    if tr.ring_push.is_some() && !tr.scalar_access && tr.plan.resources.get(r).is_some_and(|x| x.kind == crate::analysis::ResKind::Buffer) {
+        let act = tr.active()?;
+        let out = e(tr.b.logical_not(b, None, inr))?;
+        let out = e(tr.b.logical_and(b, None, out, act))?;
+        let rc = tr.u(r as u32);
+        tr.guarded(out, &mut |tr| {
+            let kind = tr.addr_info(r, 4)?;
+            let unchecked = tr.u(super::ADDR_RANGE_UNCHECKED);
+            let set = e(tr.b.i_equal(tr.t.bool_, None, kind, unchecked))?;
+            tr.guarded(set, &mut |tr| ring_hole(tr, super::ring::CODE_BUFFER_UNCHECKED_OUT_OF_EXTENT, off, rc))
+        })?;
+    }
     Ok((p, inr))
 }
 
@@ -923,6 +939,7 @@ pub fn smem(tr: &mut T, ins: &Inst) -> R<()> {
             }
             return Ok(());
         }
+        tr.scalar_access = true;
         let bias = tr.res_info(r, 0)?;
         // Out-of-range dwords read 0: checked here, or by the device past the
         // binding's range (`Spec::hw_bounds`, a buffer only scalar loads
@@ -952,6 +969,7 @@ pub fn smem(tr: &mut T, ins: &Inst) -> R<()> {
             };
             tr.set_sreg(d + j, v)?;
         }
+        tr.scalar_access = false;
         return Ok(());
     }
     match name {

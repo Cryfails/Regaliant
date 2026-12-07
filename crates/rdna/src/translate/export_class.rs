@@ -46,6 +46,39 @@ pub fn meet(a: u8, b: u8) -> u8 {
     }
 }
 
+/// A set of lanes the pass can name: every lane the program started with, a mask an instruction made (`Mask`: the result of the
+/// scalar instruction at that pc, such as the kill mask `s_andn2_b64 s26, s26, vcc`), the whole quads of such a mask (`Wqm`, RDNA 2
+/// ISA S_WQM_B64: "Computes whole quad mode for an EXEC mask": a lane of the mask turns on its quad), or a set not named.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Lanes {
+    Top,
+    Full,
+    Mask(u32),
+    Wqm(u32),
+}
+
+impl Lanes {
+    /// Whether every lane of `self` is a lane of `of`: all lanes contain every set, a set contains itself, and a quad-widened
+    /// mask contains the mask it was made from.
+    fn within(self, of: Lanes) -> bool {
+        match (self, of) {
+            (_, Lanes::Full) => true,
+            (Lanes::Top, _) => false,
+            (a, b) if a == b => true,
+            (Lanes::Mask(a), Lanes::Wqm(b)) => a == b,
+            _ => false,
+        }
+    }
+
+    /// The same set with a mask value replaced: a mask made again at `pc` is not the one made before at it.
+    fn without(self, pc: u32) -> Lanes {
+        match self {
+            Lanes::Mask(k) | Lanes::Wqm(k) if k == pc => Lanes::Top,
+            other => other,
+        }
+    }
+}
+
 #[derive(Clone, PartialEq, Eq)]
 struct St {
     v: [u8; 256],
@@ -56,6 +89,13 @@ struct St {
     full: bool,
     /// SGPR pairs (bit of the first register) that hold the full mask.
     masks: u128,
+    /// The lanes EXEC holds when `full` is not proven.
+    exec: Lanes,
+    /// The lanes each SGPR pair (by its first register) holds as a mask.
+    sym: [Lanes; 108],
+    /// For each VGPR the class its last write gave it and the lanes that write ran on: on those lanes the register has that class
+    /// whatever it held before (`v` also meets the old value, for the lanes the write did not run on).
+    fresh: [Option<(u8, Lanes)>; 256],
 }
 
 impl St {
@@ -79,12 +119,44 @@ impl St {
                 *a = b;
             }
         }
+        let exec = if self.cur_exec() == o.cur_exec() { self.cur_exec() } else { Lanes::Top };
         let full = self.full && o.full;
         let masks = self.masks & o.masks;
-        changed |= full != self.full || masks != self.masks;
+        changed |= full != self.full || masks != self.masks || (!full && exec != self.exec);
         self.full = full;
         self.masks = masks;
+        self.exec = exec;
+        for (a, b) in self.sym.iter_mut().zip(&o.sym) {
+            if *a != *b && *a != Lanes::Top {
+                *a = Lanes::Top;
+                changed = true;
+            }
+        }
+        for (a, b) in self.fresh.iter_mut().zip(&o.fresh) {
+            if *a != *b && a.is_some() {
+                *a = None;
+                changed = true;
+            }
+        }
         changed
+    }
+
+    /// The lanes EXEC holds now.
+    fn cur_exec(&self) -> Lanes {
+        if self.full { Lanes::Full } else { self.exec }
+    }
+
+    /// Forgets every lane set made by the instruction at `pc`: it is made again.
+    fn forget(&mut self, pc: u32) {
+        self.exec = self.exec.without(pc);
+        for l in self.sym.iter_mut() {
+            *l = l.without(pc);
+        }
+        for f in self.fresh.iter_mut() {
+            if let Some((_, l)) = f {
+                *l = l.without(pc);
+            }
+        }
     }
 
     /// The class of a 32-bit source operand.
@@ -109,8 +181,10 @@ impl St {
     }
 
     fn put_v(&mut self, r: u16, n: u16, c: u8, why: &'static str) {
+        let ran = self.cur_exec();
         for k in r..(r + n).min(256) {
             let k = k as usize;
+            self.fresh[k] = (ran != Lanes::Top).then_some((c, ran));
             self.v[k] = if self.full { c } else { meet(self.v[k], c) };
             if self.v[k] == ALL {
                 self.why[k] = if c == ALL { why } else { "partial_exec_disagree" };
@@ -122,6 +196,7 @@ impl St {
         for k in r..(r + n).min(108) {
             self.s[k as usize] = c;
             self.masks &= !(1u128 << k);
+            self.sym[k as usize] = Lanes::Top;
         }
     }
 }
@@ -169,8 +244,22 @@ fn is_exec(op: u16) -> bool {
     op == OP_EXEC_LO || op == OP_EXEC_LO + 1
 }
 
-/// The state of EXEC after a scalar instruction that wrote it (`name` the opcode, `a` and `b` its sources, `d` its destination).
-fn exec_after(st: &mut St, name: &str, a: u16, b: u16, d: u16) {
+/// The lanes a scalar source operand holds as a mask: EXEC's now, an SGPR pair's, and the inline constant -1 (every lane).
+fn lanes_of(st: &St, op: u16) -> Lanes {
+    if is_exec(op) {
+        st.cur_exec()
+    } else if op < 108 {
+        st.sym[op as usize]
+    } else if op == 193 {
+        Lanes::Full
+    } else {
+        Lanes::Top
+    }
+}
+
+/// The state of EXEC after a scalar instruction that wrote it (`name` the opcode, `a` and `b` its sources, `d` its destination, `pc`
+/// its address).
+fn exec_after(st: &mut St, name: &str, a: u16, b: u16, d: u16, pc: u32) {
     let is_full_src = |st: &St, op: u16| -> bool {
         (op < 108 && st.masks >> op & 1 != 0) || op == 193 || (is_exec(op) && st.full)
     };
@@ -183,14 +272,32 @@ fn exec_after(st: &mut St, name: &str, a: u16, b: u16, d: u16) {
         "s_or_saveexec" => st.full,
         _ => false,
     };
+    // The lanes it leaves in EXEC, where it makes a set the pass can name: a move copies the mask it names, `s_wqm` widens a mask
+    // to its quads, and an AND (or AND-NOT) of EXEC is a new set, named by the instruction.
+    let was = st.cur_exec();
+    let lanes = match stem {
+        "s_mov" => lanes_of(st, a),
+        "s_wqm" => match lanes_of(st, a) {
+            Lanes::Full => Lanes::Full,
+            Lanes::Mask(k) | Lanes::Wqm(k) => Lanes::Wqm(k),
+            Lanes::Top => Lanes::Top,
+        },
+        "s_and" | "s_andn2" | "s_and_saveexec" | "s_andn2_saveexec" => {
+            st.forget(pc);
+            Lanes::Mask(pc)
+        }
+        _ => Lanes::Top,
+    };
     if name.contains("saveexec") && d < 108 {
         let old = st.full;
         st.put_s(d, 2, ALL);
+        st.sym[d as usize] = was;
         if old {
             st.masks |= 1u128 << d;
         }
     }
     st.full = full;
+    st.exec = lanes;
 }
 
 fn step(st: &mut St, ins: &Inst) {
@@ -199,18 +306,23 @@ fn step(st: &mut St, ins: &Inst) {
         Enc::Sop2 => {
             let (d, a, b) = (ins.sdst(), ins.ssrc0(), ins.ssrc1());
             if is_exec(d) {
-                exec_after(st, name, a, b, d);
+                exec_after(st, name, a, b, d, ins.pc);
                 return;
             }
             let (ty, w) = dest_type(name);
             let wide = name.ends_with("_b64") || name.ends_with("_u64") || name.ends_with("_i64");
             let c = if name.starts_with("s_cselect") { meet(st.read(a), st.read(b)) } else { ty.unwrap_or(ALL) };
             st.put_s(d, if wide { 2 } else { w }, c);
+            // An AND (or AND-NOT) of two masks is a set of its own, a subset of the first (the kill mask of a discard).
+            if wide && d < 108 && matches!(name.trim_end_matches("_b64"), "s_and" | "s_andn2") {
+                st.forget(ins.pc);
+                st.sym[d as usize] = Lanes::Mask(ins.pc);
+            }
         }
         Enc::Sop1 => {
             let (d, a) = (ins.sdst(), ins.ssrc0());
             if is_exec(d) || name.contains("saveexec") {
-                exec_after(st, name, a, 0, d);
+                exec_after(st, name, a, 0, d, ins.pc);
                 return;
             }
             if matches!(name, "s_setpc_b64" | "s_rfe_b64" | "s_set_gpr_idx_idx" | "s_sethalt") {
@@ -226,6 +338,9 @@ fn step(st: &mut St, ins: &Inst) {
                     }
                     if w == 2 && d < 108 && ((a < 108 && st.masks >> a & 1 != 0) || (is_exec(a) && st.full)) {
                         st.masks |= 1u128 << d;
+                    }
+                    if w == 2 && d < 108 {
+                        st.sym[d as usize] = lanes_of(st, a);
                     }
                 }
                 "s_cmov_b32" | "s_cmov_b64" => {
@@ -266,6 +381,7 @@ fn step(st: &mut St, ins: &Inst) {
         Enc::Vopc => {
             if name.starts_with("v_cmpx") {
                 st.full = false;
+                st.exec = Lanes::Top;
             }
         }
         Enc::Vop1 | Enc::Vop2 | Enc::Vop3 | Enc::Vop3p => valu(st, ins, name),
@@ -332,6 +448,7 @@ fn valu(st: &mut St, ins: &Inst, name: &'static str) {
     if name.starts_with("v_cmp") {
         if name.starts_with("v_cmpx") {
             st.full = false;
+            st.exec = Lanes::Top;
         }
         if ins.enc == Enc::Vop3 {
             st.put_s(ins.vdst(), 2, ALL);
@@ -356,6 +473,7 @@ fn valu(st: &mut St, ins: &Inst, name: &'static str) {
             let d = ins.vdst() as usize & 255;
             let c = meet(st.v[d], st.read(ins.src(0)));
             st.v[d] = c;
+            st.fresh[d] = None;
         }
         "v_mov_b32" | "v_cndmask_b32" => {
             let (c, why) = if odd {
@@ -403,7 +521,7 @@ pub fn slot_classes_causes(code: &[Inst], cause: &mut dyn FnMut(usize, &'static 
     }
     let cfg = Cfg::new(code);
     let nb = cfg.starts.len();
-    let start = St { v: [ALL; 256], s: [ALL; 128], why: [""; 256], full: true, masks: 0 };
+    let start = St { v: [ALL; 256], s: [ALL; 128], why: [""; 256], full: true, masks: 0, exec: Lanes::Full, sym: [Lanes::Top; 108], fresh: [None; 256] };
     let mut entry: Vec<Option<St>> = vec![None; nb];
     entry[0] = Some(start);
     let mut work: std::collections::VecDeque<usize> = std::collections::VecDeque::from([0]);
@@ -438,8 +556,13 @@ pub fn slot_classes_causes(code: &[Inst], cause: &mut dyn FnMut(usize, &'static 
                 for k in 0..4 {
                     if ins.exp_en() >> k & 1 != 0 {
                         let r = ins.exp_src(k) as usize & 255;
-                        c = meet(c, st.v[r]);
-                        if st.v[r] == ALL && why[t].is_empty() {
+                        // The lanes that export are within the lanes the last write ran on: the register has that write's class.
+                        let rc = match st.fresh[r] {
+                            Some((fc, ran)) if st.cur_exec().within(ran) => fc,
+                            _ => st.v[r],
+                        };
+                        c = meet(c, rc);
+                        if rc == ALL && why[t].is_empty() {
                             why[t] = if st.why[r].is_empty() { "unknown" } else { st.why[r] };
                         }
                     }
@@ -559,6 +682,33 @@ mod tests {
         let classes = slot_classes(&code);
         assert_eq!(classes[0], Some(ALL));
         assert_eq!(classes[1], Some(F));
+    }
+
+    /// A write under the widened quads of a kill mask, exported under the kill mask itself: the export's lanes all ran the write, so the
+    /// register has the write's class (the pixel shaders that discard end this way). A write under a set the pass cannot name keeps
+    /// meeting with the old value.
+    #[test]
+    fn a_register_written_under_the_wider_quads_is_what_the_kill_mask_exports() {
+        let mul = name_of("v_mul_f32", Enc::Vop2);
+        let cvt = name_of("v_cvt_u32_f32", Enc::Vop1);
+        let float = vop2(mul, 1, 256, 2);
+        let cvt_u = 0x7E00_0000u32 | 1 << 17 | (cvt as u32) << 9 | 256;
+        let mov = name_of("s_mov_b64", Enc::Sop1);
+        let wqm = name_of("s_wqm_b64", Enc::Sop1);
+        let andn2 = name_of("s_andn2_b64", Enc::Sop2);
+        // SOP1: 0xBE80_0000 | sdst << 16 | op << 8 | ssrc; EXEC is 126, VCC 106.
+        let sop1 = |op: u16, d: u32, src: u32| 0xBE80_0000u32 | d << 16 | (op as u32) << 8 | src;
+        // s_andn2_b64 s26, s26, vcc  ->  SOP2: 0x8000_0000 | op << 23 | sdst << 16 | ssrc1 << 8 | ssrc0
+        let kill = 0x8000_0000u32 | (andn2 as u32) << 23 | 26 << 16 | 106 << 8 | 26;
+        let a = exp(0, 0b0001, [1, 0, 0, 0]);
+        let body = |restore: u32| program(&[
+            &[sop1(mov, 26, 126)], &[float], &[kill], &[sop1(wqm, 126, 26)], &[cvt_u], &[restore], &a, &[END],
+        ]);
+        // Exported under the kill mask (s_mov_b64 exec, s26): within the quads the conversion ran on.
+        assert_eq!(slot_classes(&body(sop1(mov, 126, 26)))[0], Some(U));
+        // Under a mask made by something else: not proven; under the same widened quads the write ran on: its class.
+        assert_eq!(slot_classes(&body(sop1(mov, 126, 27)))[0], Some(ALL));
+        assert_eq!(slot_classes(&body(sop1(wqm, 126, 26)))[0], Some(U));
     }
 
     /// A write while EXEC is only part of the lanes meets with the old value; after `s_or_b64 exec, exec, <the saved mask>` the

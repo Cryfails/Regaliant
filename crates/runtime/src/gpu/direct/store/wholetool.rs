@@ -324,6 +324,7 @@ pub(super) fn run_dry(game: &Path, existing: Option<&Path>, device: DeviceFacts)
         let mut before: BTreeMap<usize, std::collections::HashSet<Vec<rdna::translate::PsInput>>> = BTreeMap::new();
         let mut after: BTreeMap<usize, std::collections::HashSet<Vec<rdna::translate::PsInput>>> = BTreeMap::new();
         let mut vs_after: BTreeMap<usize, BTreeSet<Vec<(u8, u8)>>> = BTreeMap::new();
+        let mut exported: BTreeMap<usize, usize> = BTreeMap::new();
         for (v, p) in set.all_pairs() {
             let (vh, ph) = (&all[v].stage.view.header, &all[p].stage.view.header);
             let (Some(outputs), Some(inputs)) = (recorded_semantics(vh), recorded_semantics(ph)) else {
@@ -336,6 +337,7 @@ pub(super) fn run_dry(game: &Path, existing: Option<&Path>, device: DeviceFacts)
                 before.entry(p).or_default().insert(old);
             }
             vs_after.entry(v).or_default().insert(sem::out_semantics(&outputs));
+            exported.insert(v, sem::out_semantics(&outputs).iter().filter(|&&(p, _)| p != sem::ZERO_PARAM).count());
             if sem::presence(&outputs, &inputs).count_ones() as usize != inputs.len().min(32) {
                 absent += 1;
             }
@@ -347,6 +349,8 @@ pub(super) fn run_dry(game: &Path, existing: Option<&Path>, device: DeviceFacts)
                 Err(_) => {}
             }
         }
+        println!("A7 WHOLE_AXIS semantic_vertex_exports: vertex_stages={} exported_semantics: avg={:.1} max={} written_zero_by_the_interface_each=limit-exported (limit={})",
+            exported.len(), exported.values().sum::<usize>() as f64 / exported.len().max(1) as f64, exported.values().max().copied().unwrap_or(0), sem::SEMANTIC_LOCATIONS);
         let worst = |m: &BTreeMap<usize, std::collections::HashSet<Vec<rdna::translate::PsInput>>>| m.values().map(|s| s.len()).max().unwrap_or(0);
         let more = |m: &BTreeMap<usize, std::collections::HashSet<Vec<rdna::translate::PsInput>>>| m.values().filter(|s| s.len() > 1).count();
         println!("A7 WHOLE_AXIS semantic_interface: pairs={} pixel_stages_variants_before: stages_with_more_than_one={} max={}; after: stages_with_more_than_one={} max={}; vertex_stages_variants_after: max={};             max_semantic={max_sem} max_output_semantic={max_out} limit={}; pairs_with_inputs_the_vertex_stage_lacks(DEFAULT_VAL by the presence word, not refused)={absent} pairs_semantic_over_locations={over} pairs_without_semantic_arrays={no_arrays}",

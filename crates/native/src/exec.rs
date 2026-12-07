@@ -3359,6 +3359,24 @@ impl Exec {
 
     /// The last checkpoints the queue's work passed, by stage: the dispatch
     /// or draw it had reached.
+    /// The submissions not yet seen done, for a lost device's report: the last values seen done
+    /// (both lanes') and the oldest 8 in flight with what each held (`SubWhat`). (A loss at an
+    /// arrival with no fault reported, a full wait run out after 20 s, told nothing of the work
+    /// it waited for, run -135450.)
+    pub fn in_flight_report(&self) -> String {
+        let v: Vec<String> = self.in_flight.iter().take(8).map(|f| format!("value {}: {}", f.value, f.what)).collect();
+        format!(
+            "lane 0 done to value {} of {} submitted, lane 1 to {} of {}; {} submissions in flight{}{}",
+            self.tl_done[0],
+            self.value,
+            self.tl_done[1],
+            self.l1_value,
+            self.in_flight.len(),
+            if v.is_empty() { String::new() } else { format!(", the oldest: {}", v.join("; ")) },
+            if self.l1_in_flight.is_empty() { String::new() } else { format!("; lane 1's in flight: values {:?}", self.l1_in_flight.iter().take(8).map(|f| f.0).collect::<Vec<_>>()) }
+        )
+    }
+
     pub fn checkpoint_report(&self) -> String {
         let Some(c) = &self.gpu.ckpt else { return "no checkpoints (DS_NATIVE_EXEC_CHECKPOINTS=1 turns them on, where the driver has them)".into() };
         let n = unsafe { c.get_queue_checkpoint_data_len(self.gpu.queue) };

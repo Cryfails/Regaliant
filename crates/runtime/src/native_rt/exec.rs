@@ -14397,6 +14397,7 @@ impl Run {
             format!("{a:#x} at guest {g:#x} (its page bound now: {})", m.is_bound(g))
         }).collect();
         crate::error!("native exec: the faulting addresses in the mirror: {}", if in_mirror.is_empty() { "none".to_string() } else { in_mirror.join("; ") });
+        crate::error!("native exec: the work in flight when the device was lost: {}", self.ex.in_flight_report());
         // (Alone mode: whether a faulting address lies in an import, live, dropped or freed: the
         // losses at the title's remaps wrote past the mirror, NATIVE-FINDINGS.md.)
         if let Some(im) = self.imports.as_ref() {

@@ -272,6 +272,9 @@ pub mod name {
     /// An opcode the reader does not know; its length is known from the header; the name carries the opcode (`unknown_op_0x45`).
     pub const UNKNOWN_OP_PREFIX: &str = "unknown_op_";
     pub const UNKNOWN_PRIVATE_PREFIX: &str = "unknown_private_op_";
+    /// A SET_BASE the reader does not decode (a base index other than 1, or a reserved address bit set); the detail is
+    /// `base index | shader type << 4`.
+    pub const SET_BASE_UNKNOWN: &str = "set_base_unknown";
     pub const TYPE0_PACKET: &str = "type0_packet";
     pub const SET_CONFIG_REG: &str = "set_config_reg";
     pub const SET_SH_REG_OFFSET: &str = "set_sh_reg_offset";

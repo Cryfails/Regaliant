@@ -59,14 +59,18 @@ pub mod refusal {
     pub const VARIANT_MISSING: &str = "desc_gpu_variant_missing";
     /// Two pairs of the store agree on every resource the CPU knows and differ in an image a shader wrote the T# of.
     pub const VARIANT_AMBIGUOUS: &str = "desc_gpu_variant_ambiguous";
+    /// The frame's indirect arguments outgrew the lane's ring of them (`Resolver::args_alloc`).
+    pub const ARGS_RING_FULL: &str = "indirect_args_ring_full";
 }
 
 /// Bytes of a lane's job area (host-visible): a frame's batches are written into it in order.
-const BUFFER_BYTES: u64 = 32 << 20;
+const BUFFER_BYTES: u64 = 128 << 20;
 /// The most jobs of one command (every resource, and the scalar loads). The record format limits nothing here (a job is one work item
 /// of the kernel, the count a 32-bit push constant); what bounds a command is the job buffer: its records go to the buffer with
 /// `vkCmdUpdateBuffer` (65536 bytes a call, chunked) and must fit it with the rest of the frame's (`desc_gpu_resolver_full`), so the
-/// cap keeps one command from using up a frame's share of the buffer: 4096 jobs of 320 bytes are 1.25 MiB of the 32 MiB.
+/// cap keeps one command from using up a frame's share of the buffer: 4096 jobs of 320 bytes are 1.25 MiB of the 128 MiB. A frame whose
+/// indirect draws all run (one args job each beside their descriptor jobs) sends about 55 MiB; the area is host-visible and its pages
+/// are touched only as the frame's batches fill it.
 /// A batch holds as many jobs as the area does (its group count is a 32-bit field; the job count of the header too).
 pub const MAX_JOBS: usize = 4096;
 /// A key of the pipeline cache file of the engine's own kernels ('i').
@@ -126,6 +130,9 @@ pub enum Kind {
     Sampler,
     /// A scalar load: the device copies the data words into the command's SGPR block.
     Load,
+    /// The argument records of an indirect draw or dispatch: copied into the engine's indirect ring and checked on the device
+    /// ([`ArgsJob`]).
+    Args,
 }
 
 impl Kind {
@@ -135,6 +142,7 @@ impl Kind {
             Kind::Image => rdna::kernels::JOB_IMAGE,
             Kind::Sampler => rdna::kernels::JOB_SAMPLER,
             Kind::Load => rdna::kernels::JOB_LOAD,
+            Kind::Args => rdna::kernels::JOB_ARGS,
         }
     }
 }
@@ -175,13 +183,45 @@ pub struct Job {
     pub flags: u32,
     /// Load: the byte offset added to the pointer.
     pub load_off: u32,
-    /// The command's SGPR block (buffer, byte offset), once it has a place.
+    /// The command's SGPR block (buffer, byte offset), once it has a place. An args job: where its records go (the engine's
+    /// indirect ring).
     pub block: (vk::Buffer, u64),
+    /// An args job's parameters.
+    pub args: Option<ArgsJob>,
+}
+
+/// What an args job copies and checks (the kernel is `rdna::kernels::desc_resolve`, `JOB_ARGS`): `count` records of `form` from
+/// the device address `src`, `src_stride` bytes apart, into the job's block (the ring) `dst_stride` apart. The Vulkan structs
+/// they are (VkDrawIndirectCommand 16 bytes, VkDrawIndexedIndirectCommand 20, VkDispatchIndirectCommand 12) are the layouts of
+/// the game's argument records (PAL `DrawIndirectArgs`, `DrawIndexedIndirectArgs`, `DispatchIndirectArgs`, `palCmdBuffer.h`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ArgsJob {
+    pub src: u64,
+    /// The guest address of the arguments (the ring entry's address).
+    pub guest: u64,
+    pub form: u32,
+    pub count: u32,
+    pub flags: u32,
+    pub src_stride: u32,
+    pub dst_stride: u32,
+    /// Elements of the index buffer the draw binds (indexed form).
+    pub index_elems: u32,
+    /// The device address of the count word (flag `ARGS_COUNT_WORD`), and where the job writes the count it uses.
+    pub count_src: u64,
+    pub count_dst: u64,
+    /// `maxComputeWorkGroupCount` and the program's local size (dispatch).
+    pub limits: [u32; 3],
+    pub local: [u32; 3],
 }
 
 impl Job {
     fn with(kind: Kind, words: Vec<Src>) -> Job {
-        Job { kind, words, out: 0, out2: 0, expect: 0, purposes: [0; 3], flags: 0, load_off: 0, block: (vk::Buffer::null(), 0) }
+        Job { kind, words, out: 0, out2: 0, expect: 0, purposes: [0; 3], flags: 0, load_off: 0, block: (vk::Buffer::null(), 0), args: None }
+    }
+
+    /// The arguments of an indirect command, copied to `dst` (a place in the engine's indirect ring).
+    pub fn args(a: ArgsJob, dst: (vk::Buffer, u64)) -> Job {
+        Job { block: dst, args: Some(a), ..Job::with(Kind::Args, Vec::new()) }
     }
 
     /// A V# (4 words) of a resource: its resource info block starts at dword `out` of the command's SGPR block, its address
@@ -208,6 +248,9 @@ impl Job {
 
     /// The guest address the job's first chain starts at (the ring entry's address), 0 for none.
     pub fn first_addr(&self) -> u64 {
+        if let Some(a) = &self.args {
+            return a.guest;
+        }
         match self.words.first() {
             Some(Src::Chain(c)) => c.base,
             _ => 0,
@@ -235,6 +278,28 @@ pub fn encode(job: &Job, block_addr: u64, seq: u32, queue: u32) -> Result<Vec<u3
     r[9] = job.load_off;
     r[10] = seq;
     r[11] = queue;
+    if let Some(a) = &job.args {
+        let k = |name: u32| name as usize;
+        r[k(rdna::kernels::ARGS_SRC)] = a.src as u32;
+        r[k(rdna::kernels::ARGS_SRC) + 1] = (a.src >> 32) as u32;
+        r[k(rdna::kernels::ARGS_FORM)] = a.form;
+        r[k(rdna::kernels::ARGS_COUNT)] = a.count;
+        r[k(rdna::kernels::ARGS_FLAGS)] = a.flags;
+        r[k(rdna::kernels::ARGS_SRC_STRIDE)] = a.src_stride;
+        r[k(rdna::kernels::ARGS_DST_STRIDE)] = a.dst_stride;
+        r[k(rdna::kernels::ARGS_INDEX_ELEMS)] = a.index_elems;
+        r[k(rdna::kernels::ARGS_COUNT_SRC)] = a.count_src as u32;
+        r[k(rdna::kernels::ARGS_COUNT_SRC) + 1] = (a.count_src >> 32) as u32;
+        r[k(rdna::kernels::ARGS_GUEST)] = a.guest as u32;
+        r[k(rdna::kernels::ARGS_GUEST) + 1] = (a.guest >> 32) as u32;
+        for j in 0..3 {
+            r[k(rdna::kernels::ARGS_LIMITS) + j] = a.limits[j];
+            r[k(rdna::kernels::ARGS_LOCAL) + j] = a.local[j].max(1);
+        }
+        r[k(rdna::kernels::ARGS_COUNT_DST)] = a.count_dst as u32;
+        r[k(rdna::kernels::ARGS_COUNT_DST) + 1] = (a.count_dst >> 32) as u32;
+        return Ok(r);
+    }
     for (k, w) in job.words.iter().enumerate() {
         let at = rdna::kernels::RESOLVE_WORDS_AT as usize + k * rdna::kernels::RESOLVE_WORD_DWORDS as usize;
         match w {
@@ -438,7 +503,15 @@ pub struct Resolver {
     runs_len: u32,
     /// Run table buffers replaced by larger ones, freed when the frame is complete.
     retired: Vec<Buf>,
+    /// The ring of indirect arguments the args jobs write and the draws and dispatches read (`vkCmdDraw*Indirect*`,
+    /// `vkCmdDispatchIndirect`): device-local, made at the first use; `args_at` is the next free byte, starting over each frame.
+    args: Option<Buf>,
+    args_at: u64,
 }
+
+/// Bytes of a lane's ring of indirect arguments: 8 MiB hold 400,000 indexed records; a frame past it is refused by name
+/// (`indirect_args_ring_full`).
+const ARGS_RING_BYTES: u64 = 8 << 20;
 
 impl Resolver {
     pub fn new() -> Resolver {
@@ -449,11 +522,36 @@ impl Resolver {
     /// the device holds is sent again for the next frame's first resolve (the arena's table changes at a frame load).
     pub fn reset(&mut self) {
         self.at = 0;
+        self.args_at = 0;
         self.batch = None;
         self.runs_version = 0;
         for b in self.retired.drain(..) {
             free(b);
         }
+    }
+
+    /// A place for `bytes` of indirect arguments in the frame's ring: (buffer, byte offset, device address of the place). A place
+    /// is used once in a frame, so no earlier command reads what a later job writes. The offset is a multiple of 16 (Vulkan
+    /// needs 4 for an indirect offset and a count offset).
+    pub fn args_alloc(&mut self, bytes: u64) -> Result<(vk::Buffer, u64, u64), &'static str> {
+        if self.args.is_none() {
+            let c = ctx();
+            let usage = vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::INDIRECT_BUFFER;
+            let (b, m, a) = c.device_buffer_addressed(ARGS_RING_BYTES, usage).map_err(|_| refusal::ARGS_RING_FULL)?;
+            if a == 0 {
+                free((b, m, 0));
+                return Err(refusal::RESOLVER_UNAVAILABLE);
+            }
+            self.args = Some((b, m, a));
+        }
+        let (b, _, a) = self.args.expect("made above");
+        let at = self.args_at.next_multiple_of(16);
+        let end = at.checked_add(bytes).ok_or(refusal::ARGS_RING_FULL)?;
+        if end > ARGS_RING_BYTES {
+            return Err(refusal::ARGS_RING_FULL);
+        }
+        self.args_at = end;
+        Ok((b, at, a + at))
     }
 
     fn job_area(&mut self) -> Result<(vk::Buffer, u64, *mut u8), &'static str> {
@@ -699,6 +797,9 @@ impl Drop for Resolver {
         if let Some((b, _)) = self.runs.take() {
             free(b);
         }
+        if let Some(b) = self.args.take() {
+            free(b);
+        }
     }
 }
 
@@ -912,6 +1013,7 @@ mod tests {
             flags: 0,
             load_off: 0,
             block: (vk::Buffer::null(), 0),
+            args: None,
         };
         let r = encode(&job, 0x3_0000_1000, 5, 6).unwrap();
         assert_eq!(r.len(), 80);
@@ -1012,7 +1114,7 @@ mod tests {
         }
         let ptr = Chain { base: ga + 0x100, ops: vec![Op::Deref64(0)] };
         let word = |off: u32, k: u32| Src::Chain(Chain { base: ptr.base, ops: vec![Op::Deref64(0), Op::Deref32(off + 4 * k)] });
-        let job = |kind, words: Vec<Src>, out, out2, expect, purposes| Job { kind, words, out, out2, expect, purposes, flags: 0, load_off: 0, block: (block, 0) };
+        let job = |kind, words: Vec<Src>, out, out2, expect, purposes| Job { kind, words, out, out2, expect, purposes, flags: 0, load_off: 0, block: (block, 0), args: None };
         let jobs = vec![
             job(Kind::Buffer, (0..4).map(|k| word(0, k)).collect(), 0, 8, 0, [0; 3]),
             // A hit; a key no entry holds; a hit whose binding is not the program's; an unmapped chain; a key out of layout.
@@ -1022,7 +1124,7 @@ mod tests {
             job(Kind::Image, (0..8).map(|k| Src::Chain(Chain { base: ga + 0x5000, ops: vec![Op::Deref32(4 * k)] })).collect(), 23, 0, 1, IMAGE_PURPOSES),
             job(Kind::Image, (0..8).map(|k| word(0x100, k)).collect(), 24, 0, 1, IMAGE_PURPOSES),
             job(Kind::Sampler, (0..4).map(|k| word(0x80, k)).collect(), 25, 0, 0, SAMPLER_PURPOSES),
-            Job { kind: Kind::Load, words: vec![Src::Chain(ptr.clone())], out: 30, out2: 3, expect: 0, purposes: [0; 3], flags: 0, load_off: 0x2C0, block: (block, 0) },
+            Job { kind: Kind::Load, words: vec![Src::Chain(ptr.clone())], out: 30, out2: 3, expect: 0, purposes: [0; 3], flags: 0, load_off: 0x2C0, block: (block, 0), args: None },
         ];
         let cb = rec.cmd();
         let mut resolver = Resolver::new();
@@ -1049,6 +1151,69 @@ mod tests {
         assert_eq!(h, ["desc_gpu_key_miss", "desc_gpu_layout", "desc_gpu_spec_differs", "desc_gpu_unmapped"]);
         assert!(!rec.ring().after_fence().1.is_empty(), "successes leave USE entries");
         sweep_against_the_cpu_rule();
+    }
+
+    /// Needs a device: `cargo test ... the_args_job_on_the_device -- --ignored`. The args job (`rdna::kernels::JOB_ARGS`): indexed
+    /// records with a vertex word, a start instance and a range past the index buffer; a counted draw whose count word is below
+    /// its count; a dispatch of thread dimensions, and one past `maxComputeWorkGroupCount`.
+    #[test]
+    #[ignore]
+    fn the_args_job_on_the_device() {
+        use super::super::issue::seam::Recorder;
+        use rdna::kernels as k;
+        crate::gpu::vk::init().unwrap();
+        let written = std::sync::Arc::new(super::super::issue::arena::Written::default());
+        let mut rec = super::super::issue::barrier::VkRecorder::new(vec![], written).unwrap();
+        let c = ctx();
+        let usage = vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST | vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::INDIRECT_BUFFER;
+        let mem = |bytes: u64| {
+            let (b, _, p) = c.host_buffer(bytes, usage).unwrap();
+            unsafe { std::ptr::write_bytes(p, 0xEE, bytes as usize) };
+            (b, p.cast::<u32>(), c.buffer_address(b))
+        };
+        let (_sb, sp, sa) = mem(4096);
+        let (db, dp, da) = mem(4096);
+        let put = |p: *mut u32, at: usize, w: &[u32]| unsafe { w.iter().enumerate().for_each(|(i, v)| p.add(at + i).write(*v)) };
+        // Source: four indexed records 28 bytes apart (dwords 0, 7, 14, 21), a counted draw's two 16-byte records and the count word
+        // 2 (dwords 40..), a thread-dimension dispatch (dword 60) and one of 70000 groups (dword 64).
+        put(sp, 0, &[10, 2, 5, 0, 0]);
+        put(sp, 7, &[10, 1, 0, 3, 0]);
+        put(sp, 14, &[100, 1, 50, 0, 0]);
+        put(sp, 21, &[6, 1, 58, 0, 9]);
+        put(sp, 40, &[3, 4, 0, 0, 3, 4, 0, 7]);
+        put(sp, 50, &[2]);
+        put(sp, 60, &[1000, 3, 1]);
+        put(sp, 64, &[70000, 1, 1]);
+        let base = ArgsJob { src: sa, guest: 0xA000, form: k::ARGS_FORM_INDEXED, count: 4, flags: k::ARGS_ZERO_VERTEX | k::ARGS_ZERO_INSTANCE, src_stride: 28, dst_stride: 20, index_elems: 64, count_src: 0, count_dst: 0, limits: [65535; 3], local: [1; 3] };
+        let jobs = vec![
+            Job::args(base.clone(), (db, 0)),
+            Job::args(ArgsJob { src: sa + 160, guest: 0xB000, form: k::ARGS_FORM_DRAW, count: 5, flags: k::ARGS_ZERO_VERTEX | k::ARGS_ZERO_INSTANCE | k::ARGS_COUNT_WORD, src_stride: 16, dst_stride: 16, index_elems: 0, count_src: sa + 200, count_dst: da + 256, ..base.clone() }, (db, 272)),
+            Job::args(ArgsJob { src: sa + 240, guest: 0xC000, form: k::ARGS_FORM_DISPATCH, count: 1, flags: k::ARGS_THREAD_DIMS, src_stride: 12, dst_stride: 12, local: [64, 1, 1], ..base.clone() }, (db, 512)),
+            Job::args(ArgsJob { src: sa + 256, guest: 0xD000, form: k::ARGS_FORM_DISPATCH, count: 1, flags: 0, src_stride: 12, dst_stride: 12, ..base.clone() }, (db, 528)),
+        ];
+        let table = DeviceRuns { version: 1, runs: std::sync::Arc::new(Vec::new()) };
+        drop(super::super::bindless::table().unwrap());
+        let cb = rec.cmd();
+        let mut resolver = Resolver::new();
+        assert!(resolver.record(cb, &jobs, Stamp::default(), 9, 0, rec.ring().address(), &table, false).unwrap());
+        rec.submit_wait().unwrap();
+        let d: Vec<u32> = (0..160).map(|i| unsafe { dp.add(i).read() }).collect();
+        // The four records: a record the packet or Vulkan does not allow keeps its words and draws no instance.
+        assert_eq!(&d[0..5], &[10, 2, 5, 0, 0]);
+        assert_eq!(&d[5..10], &[10, 0, 0, 3, 0], "a vertex word where the packet has no location");
+        assert_eq!(&d[10..15], &[100, 0, 50, 0, 0], "firstIndex + indexCount 150 past 64 elements");
+        assert_eq!(&d[15..20], &[6, 0, 58, 0, 9], "a start instance where the stage has no slot");
+        // The counted draw: min(2, 5) written to the ring and two records copied (the second refused); the rest untouched.
+        assert_eq!(d[64], 2);
+        assert_eq!(&d[68..72], &[3, 4, 0, 0]);
+        assert_eq!(&d[72..76], &[3, 0, 0, 7]);
+        assert_eq!(d[76], 0xEEEE_EEEE);
+        // The dispatches: ceil(1000 / 64) = 16 groups of 3 x 1; and 70000 over the limit launches none.
+        assert_eq!(&d[128..131], &[16, 3, 1]);
+        assert_eq!(&d[132..135], &[0, 0, 0]);
+        let mut h: Vec<(u64, String)> = rec.ring().holes_after_fence().iter().map(|h| (h.addr, h.name.clone())).collect();
+        h.sort();
+        assert_eq!(h, [(0xA000, "indirect_base_vertex".to_string()), (0xB000, "indirect_start_instance".to_string()), (0xD000, "indirect_groups_over_limit".to_string())]);
     }
 
     /// The kernel against the CPU's rule over descriptor words swept through their fields (every combination of base, record

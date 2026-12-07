@@ -72,6 +72,11 @@ pub fn code_name(code: u32) -> Option<&'static str> {
         CODE_DESC_GPU_LAYOUT => Some("desc_gpu_layout"),
         CODE_DESC_GPU_REFUSED => Some("desc_gpu_refused"),
         CODE_DESC_GPU_VARIANT_AMBIGUOUS => Some("desc_gpu_variant_ambiguous"),
+        // The args job's refusals (`resolve.rs`, `rdna::kernels::JOB_ARGS`; statics, so guards and not patterns).
+        c if c == rdna::kernels::CODE_ARGS_VERTEX_WORD => Some("indirect_base_vertex"),
+        c if c == rdna::kernels::CODE_ARGS_INSTANCE_WORD => Some("indirect_start_instance"),
+        c if c == rdna::kernels::CODE_ARGS_PAST_INDEX => Some("indirect_args_past_index_buffer"),
+        c if c == rdna::kernels::CODE_ARGS_GROUPS_OVER_LIMIT => Some("indirect_groups_over_limit"),
         _ => None,
     }
 }

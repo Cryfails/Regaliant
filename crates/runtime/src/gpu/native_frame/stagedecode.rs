@@ -929,18 +929,14 @@ impl NativeStages {
             // A resource the device resolves has the kind of spec its plan resource has in the stored pair.
             let kinds = |cand: &[ResSpec], images: &[usize], buffers: &[usize]| images.iter().all(|&i| matches!(cand[i], ResSpec::Image { .. })) && buffers.iter().all(|&i| matches!(cand[i], ResSpec::Buffer { .. }));
             let mut found: Vec<(Vec<(usize, ResSpec)>, Vec<(usize, ResSpec)>)> = Vec::new();
-            let all: Vec<_> = forms.iter().flat_map(|&f| store.graphics_variants(vs.code.hash, ps.as_ref().map(|p| p.code.hash), f)).collect();
-            let cands: Vec<_> = all.iter().filter(|v| v.addresses == addressed).cloned().collect();
-            let (mut dbg_v, mut dbg_p) = (0, 0);
-            for v in cands.clone() {
+            let cands: Vec<_> = forms.iter().flat_map(|&f| store.graphics_variants(vs.code.hash, ps.as_ref().map(|p| p.code.hash), f)).filter(|v| v.addresses == addressed).collect();
+            for v in cands {
                 let ok_v = same(&vs.spec.resources, &v.vertex, &vw) && kinds(&v.vertex, &vwi, &vwb);
                 let ok_p = match (&ps, &v.pixel) {
                     (Some(p), Some(c)) => same(&p.spec.resources, c, &pw) && kinds(c, &pwi, &pwb),
                     (None, None) => true,
                     _ => false,
                 };
-                dbg_v += usize::from(ok_v);
-                dbg_p += usize::from(ok_p);
                 if ok_v && ok_p {
                     let a = (vw.iter().map(|&i| (i, v.vertex[i])).collect(), pw.iter().map(|&i| (i, v.pixel.as_ref().map(|c| c[i]).unwrap_or(ResSpec::Sampler))).collect());
                     if !found.contains(&a) {
@@ -952,7 +948,6 @@ impl NativeStages {
                 0 => {
                     // The store builder's row: this pair, in this form (`resolve::want_rows`).
                     super::resolve::note_gfx_want(vs.code.hash, ps.as_ref().map(|p| p.code.hash), slot, addressed);
-                    crate::info!("PTBL-DIAG want vs={:x} ps={:x?} slot={slot:?} addressed={addressed} forms={forms:?} all={} ({} addressed) cands={} ok_v={dbg_v} ok_p={dbg_p} wild_i={:?}/{:?} wild_b={:?}/{:?}", vs.code.hash, ps.as_ref().map(|p| p.code.hash), all.len(), all.iter().filter(|v| v.addresses).count(), cands.len(), vwi, pwi, vwb, pwb);
                     return Err(failed(super::resolve::refusal::VARIANT_MISSING));
                 }
                 1 => (vgpu, pgpu) = found.remove(0),

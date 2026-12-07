@@ -2375,7 +2375,14 @@ impl SeamCompute {
                         Err(e) => {
                             // The cause by its own name (the descriptor words the program names are not readable).
                             // A word the save does not prove is named by the save's own kind of hole.
-                            unread.get_or_insert(if e.verdict == refusal::DESC_NOT_PROVEN { super::draw::save_kind_name(&e.hole) } else { e.verdict });
+                            // A store's descriptor word a shader of the frame wrote: the write goes where the device resolves, which the CPU cannot bound.
+                            unread.get_or_insert(if e.verdict == refusal::DESC_NOT_PROVEN {
+                                super::draw::save_kind_name(&e.hole)
+                            } else if e.verdict == refusal::DESC_GPU_WRITTEN_LOAD {
+                                refusal::DESC_GPU_WRITTEN_STORE
+                            } else {
+                                e.verdict
+                            });
                         }
                     }
                 }

@@ -745,6 +745,23 @@ mod tests {
         assert_eq!(root.counts().0, 1);
     }
 
+    /// The pairs every save's capture made (the replay's store admits the pairs of all of them): the union of every list, none for a
+    /// store with no lists, and a file that is not a list of a save's name is not read.
+    #[test]
+    fn every_saves_graphics_keys_are_the_store_index_of_pairs() {
+        let temp = Temp::new();
+        let root = temp.0.clone();
+        assert!(all_graphics_keys(&root).unwrap().is_empty());
+        KeyList { graphics: [1, 2].into(), compute: [9].into(), ..Default::default() }.write(&root, "a-save").unwrap();
+        KeyList { graphics: [2, 3].into(), ..Default::default() }.write(&root, "title.sess").unwrap();
+        KeyList { graphics: [4].into(), ..Default::default() }.write(&root, GPU_VARIANTS).unwrap();
+        fs::write(root.join("saves").join("not a list.keys"), "g 99
+").unwrap();
+        fs::write(root.join("saves").join("readme.txt"), "g 98
+").unwrap();
+        assert_eq!(all_graphics_keys(&root).unwrap(), [1, 2, 3, 4].into());
+    }
+
     #[test]
     fn the_key_list_round_trips_and_the_shared_folder_is_the_only_place_it_lives() {
         let list = KeyList { graphics: [3, 1].into(), compute: [2].into(), ..Default::default() };

@@ -189,13 +189,14 @@ pub(super) fn run_dry(game: &Path, existing: Option<&Path>, device: DeviceFacts)
     // The vertex attribute fetches of the refused stages, by what leaves their class unknown (the stages are not in `vs`).
     let mut unknown: BTreeMap<&'static str, u32> = BTreeMap::new();
     let mut unknown_stages = 0u32;
-    for e in all.iter().filter(|e| e.stage.kind == wholeset::BUNDLE_VERTEX && e.facts.fmt_refusal == Some("vertex_attr_class_unknown")) {
+    let typed_vs_all = all.iter().filter(|e| e.stage.kind == wholeset::BUNDLE_VERTEX && !e.facts.formatted.is_empty()).count();
+    for e in all.iter().filter(|e| e.stage.kind == wholeset::BUNDLE_VERTEX && !e.facts.fmt_unknown.is_empty()) {
         unknown_stages += 1;
         for why in &e.facts.fmt_unknown {
             *unknown.entry(why).or_default() += 1;
         }
     }
-    println!("A7 WHOLE_AXIS vertex_attr_class_unknown: stages={unknown_stages} fetches_without_a_class_by_cause=[{}]", unknown.iter().map(|(k, n)| format!("{k}={n}")).collect::<Vec<_>>().join(","));
+    println!("A7 WHOLE_AXIS vertex_attr_class_unknown (float input, integer V# refused at the draw): stages={unknown_stages} of {typed_vs_all} fetches_without_a_class_by_cause=[{}]", unknown.iter().map(|(k, n)| format!("{k}={n}")).collect::<Vec<_>>().join(","));
     let typed_vs = vs.iter().filter(|e| !e.facts.formatted.is_empty()).count();
     let typed_ps = ps.iter().filter(|e| !e.facts.formatted.is_empty()).count();
     println!("A7 WHOLE_AXIS typed_buffers (read at run time): vertex_stages={typed_vs} pixel_stages={typed_ps}");

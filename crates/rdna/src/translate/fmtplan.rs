@@ -35,9 +35,8 @@ pub mod refusal {
     pub const LDS_TFE: &str = "buffer_format_lds_tfe_unsupported";
     /// A 16-bit-data formatted access (`buffer_load_format_d16_*`): the data layout of D16 is not translated.
     pub const D16: &str = "buffer_format_d16_unsupported";
-    /// A vertex attribute fetch whose value the code uses as no one class or as two (the Input variable's numeric type must match
-    /// the attribute format's class, and a class key would be a variant). The draw names a V# of another class
-    /// `vertex_attr_class_mismatch`.
+    /// A vertex attribute fetch whose value the code uses as no one class or as two (`unknown_why`): a float input, and the draw
+    /// names a V# of another class `vertex_attr_class_mismatch`.
     pub const ATTR_CLASS_UNKNOWN: &str = "vertex_attr_class_unknown";
     /// A texel buffer access with a VGPR byte offset, an SGPR byte offset or a stored-through resource whose accesses cannot be
     /// proven whole elements.
@@ -260,10 +259,11 @@ fn decide(accesses: &[Access], formatted: &[usize], res_of: &dyn Fn(u32) -> Opti
         if !attr.is_empty() {
             out.forms.push((i, Form::Attribute));
             for a in attr {
-                // A value the code uses as no one class (or as two) has no Input type: refused by name. (Reading integer data
-                // as the float format of the same bits is not done: Vulkan does not say a float vertex attribute keeps every NaN
-                // or denormal bit pattern, so the bits would not be the game's.)
-                let class = access_class(a).ok_or(refusal::ATTR_CLASS_UNKNOWN)?;
+                // A value the code uses as no one class (or as two: only moved on, to an export) is declared a float input, and the draw
+                // gives it only a V# whose format's values are floats (UNORM, SNORM, SCALED, FLOAT); an integer V# is the named refusal
+                // `vertex_attr_class_mismatch`, never a conversion (integer data is not read as the float format of the same bits: Vulkan
+                // does not say a float vertex attribute keeps every NaN or denormal bit pattern).
+                let class = access_class(a).unwrap_or(NumClass::Float);
                 out.attrs.push(AttrFetch { pc: a.pc, res: i, location: 0, class, comps: a.comps, instance: a.index == IX_INSTANCE, offset: a.offset, own_format: a.own_format });
             }
         }
@@ -346,9 +346,9 @@ mod tests {
 
     #[test]
     fn a_vertex_attribute_class_the_code_does_not_name_is_refused_and_a_texel_buffers_is_the_v_sharps() {
-        // A vertex attribute the code types as no one class (or as two) has no Input type: refused by name.
+        // A vertex attribute the code types as no one class (or as two) is a float input (the draw refuses an integer V# by name).
         for class in [ALL, I] {
-            assert_eq!(plan_of(&[access(2, class, IX_VERTEX)], true), Err(refusal::ATTR_CLASS_UNKNOWN));
+            assert_eq!(plan_of(&[access(2, class, IX_VERTEX)], true).unwrap().attrs[0].class, NumClass::Float);
         }
         // A texel buffer's unknown class is the V#'s own (`NumClass::Any`).
         assert_eq!(plan_of(&[access(2, ALL, IX_OTHER)], true).unwrap().texel_of(0), Some((NumClass::Any, false)));

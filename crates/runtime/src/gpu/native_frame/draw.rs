@@ -2914,7 +2914,10 @@ impl DrawLane {
     #[allow(clippy::too_many_arguments)]
     fn second_form(&self, cx: &Ctx<'_>, pair: &StagePair, program: &Arc<GraphicsProgram>, key: &GraphicsKey, tgt: &Targets, state: &EmitState, sel: ColorSelect) -> Result<Option<Arc<GraphicsProgram>>, &'static str> {
         let Some(p) = pair.pixel.as_ref() else { return Ok(None) };
-        let Some((classes, dual)) = form_need(p, tgt, state, sel)? else { return Ok(None) };
+        let need = form_need(p, tgt, state, sel)?;
+        #[cfg(feature = "form-probe")]
+        let need = forms::probe::apply(need, p, tgt, key, program, cx.shaders);
+        let Some((classes, dual)) = need else { return Ok(None) };
         if dual {
             self.dev.dual_source_ok()?;
         }

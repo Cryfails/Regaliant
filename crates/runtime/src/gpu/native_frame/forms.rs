@@ -325,6 +325,73 @@ pub fn form_classes(base: &crate::gpu::native_pass::direct::store_id::MrtClasses
     out
 }
 
+/// The `form-probe` test build (see the feature in `Cargo.toml`): research only, absent from the default build.
+#[cfg(feature = "form-probe")]
+pub mod probe {
+    use super::*;
+    use crate::gpu::native_frame::draw::StageIo;
+    use crate::gpu::native_frame::targets::Targets;
+    use std::sync::OnceLock;
+
+    fn mode() -> u8 {
+        static MODE: OnceLock<u8> = OnceLock::new();
+        *MODE.get_or_init(|| match std::env::var("DS_FORM_PROBE").as_deref() {
+            Ok("class") => 1,
+            Ok("dual") => 2,
+            Ok("both") => 3,
+            _ => 0,
+        })
+    }
+
+    static BUILT_DUAL: AtomicU64 = AtomicU64::new(0);
+    static REFUSED_DUAL: Mutex<Vec<(&'static str, u64)>> = Mutex::new(Vec::new());
+
+    /// Changes what a draw asks for: `class` types every split slot of the draw by its target even where the stored form has the class;
+    /// `dual` also asks the store for the dual-source form of every program that exports slots 0 and 1 and discards the answer.
+    pub fn apply(need: Option<(u16, bool)>, p: &StageIo, tgt: &Targets, key: &crate::gpu::native_frame::issue::seam::GraphicsKey, base: &Arc<GraphicsProgram>, store: &dyn crate::gpu::native_frame::issue::seam::ShaderStore) -> Option<(u16, bool)> {
+        let mode = mode();
+        if mode == 0 || matches!(need, Some((_, true))) {
+            return need;
+        }
+        let class_of = |slot: usize| tgt.colors[slot].and_then(|t| crate::gpu::native_pass::direct::store_client::split_class(t.format).ok());
+        if mode & 2 != 0 && p.mrt_mask & 3 == 3 && tgt.colors[0].is_some() {
+            if let Some(src) = p.form.as_ref() {
+                let typed = if p.mrt_split & 1 != 0 { class_of(0).map_or(0, |c| FormKey::pack([(0, c as u8)])) } else { 0 };
+                let fk = FormKey { vertex: key.vertex, pixel: p.code_hash, instance_slot: key.instance_slot, shared: key.key, rt: key.rt.and_then(Result::ok), classes: typed, dual: true };
+                match store.second_form(&FormRequest { key: fk, src, base }) {
+                    Form::Ready(_) => {
+                        BUILT_DUAL.fetch_add(1, Ordering::Relaxed);
+                    }
+                    Form::Refused(name) => {
+                        let mut r = REFUSED_DUAL.lock();
+                        match r.iter_mut().find(|(n, _)| *n == name) {
+                            Some((_, c)) => *c += 1,
+                            None => r.push((name, 1)),
+                        }
+                    }
+                    Form::Pending => {}
+                }
+            }
+        }
+        if mode & 1 != 0 && need.is_none() {
+            let mut classes = 0u16;
+            for slot in (0..tgt.color_count()).filter(|&s| p.mrt_split >> s & 1 != 0 && p.mrt_mask >> s & 1 != 0) {
+                match class_of(slot) {
+                    Some(c) => classes |= FormKey::pack([(slot, c as u8)]),
+                    None => return need,
+                }
+            }
+            return (classes != 0).then_some((classes, false));
+        }
+        need
+    }
+
+    /// (dual-source forms built and discarded, refusals of them by name).
+    pub fn dual_counts() -> (u64, Vec<(&'static str, u64)>) {
+        (BUILT_DUAL.load(Ordering::Relaxed), REFUSED_DUAL.lock().clone())
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;

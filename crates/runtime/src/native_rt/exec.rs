@@ -7106,6 +7106,7 @@ impl Front {
 
     pub fn new() -> Front {
         let _ = ::native::exec::THREAD_START.set(crate::thread::pin_native);
+        let _ = ::native::gpu::LOG.set(native_log);
         if global_records() {
             let _ = ::native::record::GLOBAL_EXTENT.set(crate::engine::record_extent);
         }
@@ -18324,7 +18325,13 @@ impl Run {
     }
 }
 
+/// The native crate's messages in the log (`native::gpu::LOG`: the validation layer's).
+fn native_log(s: &str) {
+    crate::warn!("{s}");
+}
+
 fn run(rx: Receiver<Msg>) {
+    let _ = ::native::gpu::LOG.set(native_log);
     // The native device only after the translated renderer's (livecheck.rs); on its own there is
     // none (NATIVE-DESIGN.md 7o).
     let t0 = Instant::now();

@@ -534,9 +534,17 @@ impl MarksMap {
         self.cover(gpu, (lo - self.window) / 32, (hi - self.window).div_ceil(32))
     }
 
-    /// The map's ranges newly bound since the last call, (offset, bytes), to be zeroed.
+    /// The map's ranges newly bound since the last call, (offset, bytes), to be zeroed: within
+    /// the buffer (its tail's last page reaches past its end, where a fill of the whole page wrote
+    /// 65,504 bytes past it: the validation layer, NATIVE-FINDINGS.md 2026-12-07 night).
     pub fn take_fills(&mut self) -> Vec<(u64, u64)> {
-        std::mem::take(&mut self.fills)
+        let size = self.size;
+        let mut f = std::mem::take(&mut self.fills);
+        f.retain_mut(|x| {
+            x.1 = x.1.min(size.saturating_sub(x.0)) & !3;
+            x.1 > 0
+        });
+        f
     }
 
     /// The bit-word pages serving guest bytes [guest, guest + len) given back where `bound(lo,
@@ -1384,6 +1392,73 @@ fn pick_device(instance: &ash::Instance, pdevs: &[vk::PhysicalDevice]) -> (Optio
     (best.map(|b| b.1), report.join("; "))
 }
 
+/// Where the native crate's messages go (the runtime's log, set before the device is made): the
+/// validation layer's (`validation_callback`).
+pub static LOG: std::sync::OnceLock<fn(&str)> = std::sync::OnceLock::new();
+
+/// `DS_NATIVE_VALIDATION` (a diagnosis, for the device losses' hunt, NATIVE-FINDINGS.md
+/// 2026-12-07 night): the Khronos validation layer on the executor's device, its errors and
+/// warnings logged (`validation_callback`). `1`: its default checks but the shaders' (the
+/// translated modules, thousands, are checked by spvval; the layer's own reading of them made
+/// boots slow); `sync`: its synchronization checks too; `gpuav`: its GPU-assisted checks of the
+/// indirect draws' and dispatches' arguments, index buffers and copies, no shader instrumented;
+/// `gpuav_shaders`: with every shader instrumented too (descriptors and device addresses
+/// checked as they are used). 0 off (the default).
+pub fn validation() -> u8 {
+    static V: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *V.get_or_init(|| match std::env::var("DS_NATIVE_VALIDATION").ok().as_deref() {
+        Some("1") => 1,
+        Some("sync") => 2,
+        Some("gpuav") => 3,
+        Some("gpuav_shaders") => 4,
+        _ => 0,
+    })
+}
+
+/// The newest copy of LunarG's SDK layers under the checkout's local-data/research/vulkan-sdk
+/// (`<version>/Bin`, files only, nothing registered with the system), for `validation`.
+fn sdk_layer_path() -> Option<std::path::PathBuf> {
+    let mut d = std::env::current_exe().ok()?.parent()?.to_path_buf();
+    loop {
+        let sdk = d.join("local-data").join("research").join("vulkan-sdk");
+        if let Ok(rd) = std::fs::read_dir(&sdk) {
+            let mut vs: Vec<std::path::PathBuf> = rd.filter_map(|e| e.ok()).map(|e| e.path().join("Bin")).filter(|p| p.join("VkLayer_khronos_validation.json").is_file()).collect();
+            vs.sort();
+            return vs.pop();
+        }
+        d = d.parent()?.to_path_buf();
+    }
+}
+
+/// Each kind of the validation layer's messages seen so far (by its number), for `LOG`'s limit.
+static VAL_SEEN: std::sync::Mutex<Option<std::collections::HashMap<i32, u64>>> = std::sync::Mutex::new(None);
+
+/// The validation layer's messages (`validation`): each kind (its number) logged the first 5
+/// times, then every 1,000th with its count.
+unsafe extern "system" fn validation_callback(sev: vk::DebugUtilsMessageSeverityFlagsEXT, types: vk::DebugUtilsMessageTypeFlagsEXT, data: *const vk::DebugUtilsMessengerCallbackDataEXT<'_>, _user: *mut std::ffi::c_void) -> vk::Bool32 {
+    if data.is_null() || !types.intersects(vk::DebugUtilsMessageTypeFlagsEXT::VALIDATION | vk::DebugUtilsMessageTypeFlagsEXT::GENERAL | vk::DebugUtilsMessageTypeFlagsEXT::PERFORMANCE) {
+        return vk::FALSE;
+    }
+    let d = unsafe { &*data };
+    let n = {
+        let mut g = VAL_SEEN.lock().unwrap_or_else(|e| e.into_inner());
+        let c = g.get_or_insert_with(Default::default).entry(d.message_id_number).or_insert(0);
+        *c += 1;
+        *c
+    };
+    if n > 5 && n % 1000 != 0 {
+        return vk::FALSE;
+    }
+    let id = unsafe { d.message_id_name_as_c_str() }.map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+    let msg = unsafe { d.message_as_c_str() }.map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+    let msg: String = msg.chars().take(1200).collect();
+    let line = format!("vulkan: {} {id} (#{n} of its kind): {msg}", if sev.contains(vk::DebugUtilsMessageSeverityFlagsEXT::ERROR) { "error" } else { "warning" });
+    if let Some(f) = LOG.get() {
+        f(&line);
+    }
+    vk::FALSE
+}
+
 /// How the translated modules are given to the device (`decl`), decided once from the device
 /// `Gpu::new` takes (NATIVE-DESIGN.md 11: what main's player reports showed, native's own code).
 #[derive(Clone, Debug)]
@@ -1480,6 +1555,14 @@ fn decide(instance: &ash::Instance, p: vk::PhysicalDevice) -> Decl {
 impl Gpu {
     /// The device (`pick_device`), with the native modules' features.
     pub fn new() -> Result<Gpu, String> {
+        // (The validation layer's copy for the loader, `validation`.)
+        if validation() > 0 && std::env::var_os("VK_ADD_LAYER_PATH").is_none() {
+            if let Some(p) = sdk_layer_path() {
+                // SAFETY: set before this process's Vulkan instance reads it, by the one thread
+                // making the device.
+                unsafe { std::env::set_var("VK_ADD_LAYER_PATH", &p) };
+            }
+        }
         let entry = unsafe { ash::Entry::load() }.map_err(|e| format!("Vulkan loader: {e}"))?;
         let app = vk::ApplicationInfo::default().application_name(c"regaliant-native").api_version(vk::API_VERSION_1_3);
         // (The window's surface where the loader offers it: the native presenter shows the
@@ -1490,10 +1573,76 @@ impl Gpu {
         let mut iexts: Vec<*const std::ffi::c_char> = if want_surface { vec![ash::khr::surface::NAME.as_ptr(), ash::khr::win32_surface::NAME.as_ptr()] } else { Vec::new() };
         // (The device's address bindings reported to the book through a messenger, `addrbook`.)
         let want_book = crate::addrbook::on() && inst_has(ash::ext::debug_utils::NAME);
-        if want_book {
+        // (The validation layer, `validation`: its settings through VK_EXT_layer_settings, which
+        // the layer itself offers.)
+        let layers = unsafe { entry.enumerate_instance_layer_properties() }.unwrap_or_default();
+        let want_val = validation() > 0 && layers.iter().any(|l| l.layer_name_as_c_str().is_ok_and(|x| x == c"VK_LAYER_KHRONOS_validation"));
+        if validation() > 0 {
+            if let Some(f) = LOG.get() {
+                f(&format!(
+                    "vulkan: the validation layer {} (VK_ADD_LAYER_PATH {:?}){}",
+                    if want_val { "on" } else { "asked for but not found" },
+                    std::env::var_os("VK_ADD_LAYER_PATH"),
+                    match validation() {
+                        2 => ", with its synchronization checks",
+                        3 => ", with its GPU-assisted checks of arguments and copies",
+                        4 => ", with its GPU-assisted checks and every shader instrumented",
+                        _ => "",
+                    }
+                ));
+            }
+        }
+        let val_exts: Vec<ash::vk::ExtensionProperties> = if want_val { unsafe { entry.enumerate_instance_extension_properties(Some(c"VK_LAYER_KHRONOS_validation")) }.unwrap_or_default() } else { Vec::new() };
+        let want_settings = val_exts.iter().any(|e| e.extension_name_as_c_str().is_ok_and(|x| x == ash::ext::layer_settings::NAME));
+        if want_book || want_val {
             iexts.push(ash::ext::debug_utils::NAME.as_ptr());
         }
-        let instance = vkr(unsafe { entry.create_instance(&vk::InstanceCreateInfo::default().application_info(&app).enabled_extension_names(&iexts), None) }, "instance")?;
+        if want_settings {
+            iexts.push(ash::ext::layer_settings::NAME.as_ptr());
+        }
+        let layer_names = [c"VK_LAYER_KHRONOS_validation".as_ptr()];
+        let v = validation();
+        let b = |x: bool| if x { vk::TRUE } else { vk::FALSE };
+        let (f32b, t32b, sync32b, gpuav, shaders, limit) = (vk::FALSE, vk::TRUE, b(v == 2), b(v >= 3), b(v == 4), 0i32);
+        let setting = |name: &'static std::ffi::CStr, ty: vk::LayerSettingTypeEXT, v: *const std::ffi::c_void| vk::LayerSettingEXT { p_layer_name: c"VK_LAYER_KHRONOS_validation".as_ptr(), p_setting_name: name.as_ptr(), ty, value_count: 1, p_values: v, ..Default::default() };
+        let settings = [
+            setting(c"check_shaders", vk::LayerSettingTypeEXT::BOOL32, (&f32b as *const u32).cast()),
+            setting(c"validate_sync", vk::LayerSettingTypeEXT::BOOL32, (&sync32b as *const u32).cast()),
+            setting(c"thread_safety", vk::LayerSettingTypeEXT::BOOL32, (&t32b as *const u32).cast()),
+            setting(c"object_lifetime", vk::LayerSettingTypeEXT::BOOL32, (&t32b as *const u32).cast()),
+            // (Its own limit off: `validation_callback` keeps the counts.)
+            setting(c"enable_message_limit", vk::LayerSettingTypeEXT::BOOL32, (&f32b as *const u32).cast()),
+            setting(c"duplicate_message_limit", vk::LayerSettingTypeEXT::INT32, (&limit as *const i32).cast()),
+            // (GPU-assisted: the indirect arguments, index buffers and copies checked on the GPU;
+            // with `gpuav_shaders` every shader instrumented, its sanitizer and shared-memory race
+            // checks off.)
+            setting(c"gpuav_enable", vk::LayerSettingTypeEXT::BOOL32, (&gpuav as *const u32).cast()),
+            setting(c"gpuav_shader_instrumentation", vk::LayerSettingTypeEXT::BOOL32, (&shaders as *const u32).cast()),
+            setting(c"gpuav_shader_sanitizer", vk::LayerSettingTypeEXT::BOOL32, (&f32b as *const u32).cast()),
+            setting(c"gpuav_shared_memory_data_race", vk::LayerSettingTypeEXT::BOOL32, (&f32b as *const u32).cast()),
+            setting(c"gpuav_vertex_attribute_fetch_oob", vk::LayerSettingTypeEXT::BOOL32, (&f32b as *const u32).cast()),
+        ];
+        let mut lsci = vk::LayerSettingsCreateInfoEXT::default().settings(&settings);
+        let mut ici = vk::InstanceCreateInfo::default().application_info(&app).enabled_extension_names(&iexts);
+        if want_val {
+            ici = ici.enabled_layer_names(&layer_names);
+            if want_settings {
+                ici = ici.push_next(&mut lsci);
+            }
+        }
+        let instance = vkr(unsafe { entry.create_instance(&ici, None) }, "instance")?;
+        let val_messenger = if want_val {
+            let du = ash::ext::debug_utils::Instance::new(&entry, &instance);
+            let ci = vk::DebugUtilsMessengerCreateInfoEXT::default()
+                .message_severity(vk::DebugUtilsMessageSeverityFlagsEXT::WARNING | vk::DebugUtilsMessageSeverityFlagsEXT::ERROR)
+                .message_type(vk::DebugUtilsMessageTypeFlagsEXT::VALIDATION | vk::DebugUtilsMessageTypeFlagsEXT::GENERAL | vk::DebugUtilsMessageTypeFlagsEXT::PERFORMANCE)
+                .pfn_user_callback(Some(validation_callback));
+            unsafe { du.create_debug_utils_messenger(&ci, None) }.ok()
+        } else {
+            None
+        };
+        // (Never destroyed: the device's messages to the process's end.)
+        let _ = val_messenger;
         let mut book = if want_book {
             let du = ash::ext::debug_utils::Instance::new(&entry, &instance);
             let sev = vk::DebugUtilsMessageSeverityFlagsEXT::VERBOSE | vk::DebugUtilsMessageSeverityFlagsEXT::INFO | vk::DebugUtilsMessageSeverityFlagsEXT::WARNING | vk::DebugUtilsMessageSeverityFlagsEXT::ERROR;
@@ -2474,7 +2623,7 @@ impl Gpu {
         let Some(f) = &self.fault else { return Vec::new() };
         let get = f.fp().get_device_fault_info_ext;
         let mut counts = vk::DeviceFaultCountsEXT::default();
-        let r = unsafe { get(self.device.handle(), &mut counts, std::ptr::null_mut()) };
+        let r = fault_counts(|c| unsafe { get(self.device.handle(), c, std::ptr::null_mut()) }, &mut counts);
         if r != vk::Result::SUCCESS && r != vk::Result::INCOMPLETE {
             return Vec::new();
         }
@@ -2497,9 +2646,9 @@ impl Gpu {
         let Some(f) = &self.fault else { return "no fault report (VK_EXT_device_fault unavailable)".into() };
         let get = f.fp().get_device_fault_info_ext;
         let mut counts = vk::DeviceFaultCountsEXT::default();
-        let r = unsafe { get(self.device.handle(), &mut counts, std::ptr::null_mut()) };
+        let r = fault_counts(|c| unsafe { get(self.device.handle(), c, std::ptr::null_mut()) }, &mut counts);
         if r != vk::Result::SUCCESS && r != vk::Result::INCOMPLETE {
-            return format!("no fault report ({r:?})");
+            return format!("no fault report ({r:?}, asked 10 times over a second)");
         }
         let mut addrs = vec![vk::DeviceFaultAddressInfoEXT::default(); counts.address_info_count as usize];
         let mut vendors = vec![vk::DeviceFaultVendorInfoEXT::default(); counts.vendor_info_count as usize];
@@ -2516,6 +2665,24 @@ impl Gpu {
         let v: Vec<String> = vendors.iter().take(counts.vendor_info_count as usize).map(|v| format!("\"{}\" code {:#x} data {:#x}", text(&v.description), v.vendor_fault_code, v.vendor_fault_data)).collect();
         format!("\"{}\"; addresses: {}; vendor: {}", text(&info.description), if a.is_empty() { "none".to_string() } else { a.join(", ") }, if v.is_empty() { "none".to_string() } else { v.join(", ") })
     }
+}
+
+/// The fault report's counts (VK_EXT_device_fault), asked again for up to a second while the
+/// driver answers ERROR_UNKNOWN: it did so 4 ms after a loss whose shader faults it had logged
+/// 10 s before, run -193155, where an earlier loss's report named its addresses.
+fn fault_counts(mut ask: impl FnMut(&mut vk::DeviceFaultCountsEXT) -> vk::Result, counts: &mut vk::DeviceFaultCountsEXT) -> vk::Result {
+    let mut r = vk::Result::ERROR_UNKNOWN;
+    for k in 0..10 {
+        if k > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        *counts = vk::DeviceFaultCountsEXT::default();
+        r = ask(counts);
+        if r == vk::Result::SUCCESS || r == vk::Result::INCOMPLETE {
+            break;
+        }
+    }
+    r
 }
 
 /// What importing host memory needs from the device, for threads other than the device's owner
